@@ -1,0 +1,162 @@
+import { encodeUrlComponent } from "std/url"
+import { matchPath, pathWithoutQuery, queryParam, routeParam } from "std/router"
+import { WorkspaceTab } from "@infrawrench/ship-ui-core/models"
+import { isAppWindow } from "./apps/model"
+import { resourcePath } from "./resources/model"
+
+// The same resource payload can pin a dashboard card or open a workspace
+// tab. Keep account credentials and resource fields out of the drag data.
+export func resourceDrag(org: string, id: string, title: string, accountId: string, pluginId: string, resourceTypeId: string) string {
+    return Json { kind: "resource", org, id, title, accountId, pluginId, resourceTypeId }.encode()
+}
+
+func resourceView(path: string) string {
+    view := queryParam(path,"view")
+    return view == "details" ? "" : view
+}
+
+// Mirrors getWorkspaceTabId. A tool remembers its selected report or editor,
+// while products, conversations, resource views and agent sessions have their own tabs.
+func sameTarget(path: string, dest: string) bool {
+    if path == dest { return true }
+    resource := "/resource/:accountId/:resourceId"
+    if matchPath(resource,dest) {
+        if !matchPath(resource,path) || routeParam(resource,path,"accountId") != routeParam(resource,dest,"accountId") ||
+            routeParam(resource,path,"resourceId") != routeParam(resource,dest,"resourceId") || resourceView(path) != resourceView(dest) { return false }
+        if isAppWindow(dest) { return queryParam(path,"session") == queryParam(dest,"session") && queryParam(path,"window") == queryParam(dest,"window") }
+        return resourceView(path) != "ssh" || queryParam(path,"agentSession") == queryParam(dest,"agentSession")
+    }
+    if pathWithoutQuery(path) != pathWithoutQuery(dest) { return false }
+    if matchPath("/home",dest) { return queryParam(path,"product") == queryParam(dest,"product") }
+    if matchPath("/chat",dest) { return queryParam(path,"conversation") == queryParam(dest,"conversation") }
+    return true
+}
+
+export func matchingTab(tabs: WorkspaceTab[], active: string, dest: string) string {
+    var existing = ""
+    for tab in tabs {
+        if (existing == "" || tab.id == active) && sameTarget(tab.path,dest) { existing = tab.id }
+    }
+    return existing
+}
+
+// Return the existing tab's ID when possible. A new target is inserted
+// next to the active tab, regardless of where on the strip it was dropped.
+export func droppedTab(item: Json, org: string, tabs: WorkspaceTab[], active: string) WorkspaceTab {
+    empty := WorkspaceTab { id: "", title: "", path: "" }
+    id := item.text("id")
+    title := item.text("title")
+    if id == "" || title == "" || item.text("org") != org || !item.get("org").present() { return empty }
+    kind := item.text("kind")
+    var path = ""
+    if kind == "account" { path = "/accounts/" + encodeUrlComponent(id) }
+    if kind == "dashboard" { path = "/dashboard/" + encodeUrlComponent(id) }
+    if kind == "resource" && item.text("accountId") != "" { path = resourcePath(item.encode()) }
+    if path == "" { return empty }
+    return WorkspaceTab { id: matchingTab(tabs,active,path), title, path }
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson } from "std/json"
+    import { replace } from "std/str"
+    import { insertNewTab } from "@infrawrench/ship-ui-core/navigation"
+    import { assertEq } from "std/testing"
+
+    func sampleTabs() WorkspaceTab[] {
+        return [
+            WorkspaceTab { id: "a", title: "a", path: "/dashboard/a" },
+            WorkspaceTab { id: "b", title: "b", path: "/dashboard/b" },
+            WorkspaceTab { id: "c", title: "c", path: "/dashboard/c" },
+            WorkspaceTab { id: "d", title: "d", path: "/dashboard/d" }
+        ]
+    }
+
+    [test]
+    func drops_reuse_existing_target_or_pin_after_active_tab_without_leaking_workspaces() {
+        tabs := sampleTabs()
+        payload := Json { kind: "dashboard", id: "b", title: "Operations", org: "green" }
+
+        matched := droppedTab(payload, "green", tabs, "c")
+        assertEq(matched.id, "b")
+        assertEq(matched.path, "/dashboard/b")
+        assertEq(matched.title, "Operations")
+
+        invalidPayloads := [
+            payload.set("org", "other"),
+            payload.dropKey("org"),
+            payload.set("kind", "workflow"),
+            payload.set("id", ""),
+            payload.set("kind", "resource")
+        ]
+        for item in invalidPayloads {
+            assertEq(droppedTab(item, "green", tabs, "c").path, "")
+        }
+
+        account := droppedTab(payload.set("kind", "account").set("id", "tenant/1"), "green", tabs, "c")
+        assertEq(account.path, "/accounts/tenant%2F1")
+        assertEq(account.id, "")
+
+        pinned := insertNewTab(tabs, "b", "pinned", account.path, account.title)
+        var ids: string[] = []
+        for tab in pinned { ids.push(tab.id) }
+        assertEq(ids, ["a", "b", "pinned", "c", "d"])
+
+        assertEq(droppedTab(payload.set("org", ""), "", tabs, "a").id, "b")
+    }
+
+    [test]
+    func resource_drops_carry_routing_metadata_respect_account_scope_and_preserve_terminals() {
+        item := readJson(resourceDrag("green", "a/b", "DB", "acct", "example", "server"))
+        path := "/resource/acct/a%2Fb?plugin=example&type=server"
+        var rows: WorkspaceTab[] = [
+            WorkspaceTab { id: "terminal", path: path + "&view=ssh", title: "SSH" },
+            WorkspaceTab { id: "other", path: replace(path, "acct", "other"), title: "Another DB" }
+        ]
+
+        fresh := droppedTab(item, "green", rows, "terminal")
+        assertEq(fresh.id, "")
+        assertEq(fresh.title, "DB")
+        assertEq(fresh.path, path)
+
+        rows.push(WorkspaceTab { id: "first", path, title: "First" })
+        rows.push(WorkspaceTab { id: "second", path, title: "Second" })
+        assertEq(droppedTab(item, "green", rows, "terminal").id, "first")
+        assertEq(droppedTab(item, "green", rows, "second").id, "second")
+    }
+
+    [test]
+    func palette_target_reuse_distinguishes_workspaces_conversations_and_product_homes() {
+        paths := [
+            "/dashboard/ops",
+            "/dashboard/sales",
+            "/home",
+            "/home?product=costs",
+            "/chat?conversation=one",
+            "/chat?conversation=two",
+            "/chat",
+            "/settings?section=team",
+            "/workflows?workflow=one",
+            "/cost-reports?report=two"
+        ]
+        var rows: WorkspaceTab[] = []
+        for index, path := range paths {
+            rows.push(WorkspaceTab { id: "t" + index, title: path, path })
+        }
+
+        for tab in rows {
+            assertEq(matchingTab(rows, "t0", tab.path), tab.id)
+        }
+        for unmatched in ["/dashboard/other", "/home?product=security", "/chat?conversation=three", "/calendar"] {
+            assertEq(matchingTab(rows, "t1", unmatched), "")
+        }
+
+        assertEq(matchingTab(rows, "t1", "/workflows?workflow=other"), "t8")
+        assertEq(matchingTab(rows, "t1", "/settings?section=general"), "t7")
+        assertEq(matchingTab(rows, "t1", "/cost-reports"), "t9")
+
+        rows.push(WorkspaceTab { id: "duplicate", title: "Home", path: "/home" })
+        assertEq(matchingTab(rows, "duplicate", "/home"), "duplicate")
+        assertEq(matchingTab(rows, "t1", "/home"), "t2")
+    }
+}

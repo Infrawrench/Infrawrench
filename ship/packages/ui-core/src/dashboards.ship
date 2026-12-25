@@ -1,0 +1,269 @@
+import { Dashboard } from "@infrawrench/ship-storage/schema/dashboards"
+import { sql, readRows, writeRows } from "std/sqlite"
+import { asciiSlug, trim } from "std/str"
+import { downloadPdf } from "std/dialog"
+import { encodeUrlComponent } from "std/url"
+import { httpDelete, httpGet, httpPost } from "std/http"
+import { jsonArrayItems, jsonField, jsonQuote } from "std/json"
+import { localTimeZone } from "std/time"
+import { uuid } from "std/crypto"
+import { dashboardPosition, reorderDashboard, updateDashboardPin } from "./desktop/dashboard"
+import { cloudBaseUrl, infrawrenchDbPath } from "./index"
+import { DashboardCardItem, DashboardRow } from "./models"
+import { settingsApiDelete, settingsApiPut } from "./settings-api"
+
+export func loadDashboards(activeOrgId: string, bearerToken: string) DashboardRow[] {
+    if activeOrgId != "" {
+        if bearerToken == "" { return [] }
+        raw := httpGet(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(activeOrgId) + "/dashboards", bearerToken)
+        var out: DashboardRow[] = []
+        for item in jsonArrayItems(raw) {
+            id := jsonField(item, "id")
+            name := jsonField(item, "name")
+            if id != "" {
+                out.push(DashboardRow {
+                    id: id,
+                    name: name,
+                    isDefault: jsonField(item, "isDefault") == "true",
+                })
+            }
+        }
+        return out
+    }
+    return loadLocalDashboards()
+}
+
+export func loadLocalDashboards() DashboardRow[] {
+    raw := readRows(infrawrenchDbPath(),
+        sql`SELECT id, name, is_default FROM ${Dashboard}
+            WHERE deleted_at IS NULL ORDER BY is_default DESC, created_at ASC`)
+    var out: DashboardRow[] = []
+    for row in raw.rows("rows") {
+        out.push(DashboardRow { id: row.text("id"), name: row.text("name"), isDefault: row.num("is_default") == 1 })
+    }
+    return out
+}
+
+export func createDashboardRow(name: string) DashboardRow {
+    trimmed := trim(name)
+    newId := "dash-" + uuid()
+    if trimmed == "" {
+        return DashboardRow { id: "", name: "", isDefault: false }
+    }
+    insert := sql`INSERT INTO ${Dashboard}(id, name, is_default) VALUES (${newId}, ${trimmed}, 0)`
+    if writeRows(infrawrenchDbPath(), insert).num("changes") != 1 {
+        return DashboardRow { id: "", name: "", isDefault: false }
+    }
+    return DashboardRow { id: newId, name: trimmed, isDefault: false }
+}
+
+export func deleteDashboardRow(dashboardId: string) string {
+    remove := sql`UPDATE ${Dashboard} SET deleted_at = datetime('now'), updated_at = datetime('now')
+        WHERE id = ${dashboardId} AND is_default = 0 AND deleted_at IS NULL`
+    result := writeRows(infrawrenchDbPath(), remove)
+    return result.num("changes") == 1 ? "ok" : "Could not delete this dashboard."
+}
+
+export func createDashboardSmart(activeOrgId: string, bearerToken: string, name: string) DashboardRow {
+    trimmed := trim(name)
+    if trimmed == "" {
+        return DashboardRow { id: "", name: "", isDefault: false }
+    }
+    if activeOrgId == "" { return createDashboardRow(trimmed) }
+    if bearerToken == "" { return DashboardRow { id: "", name: "", isDefault: false } }
+    raw := httpPost(dashboardApi(activeOrgId),bearerToken,"{\"name\":" + jsonQuote(trimmed) + "}")
+    return DashboardRow {id:jsonField(raw,"id"), name:trimmed, isDefault:false}
+}
+
+export func dashboardApi(org: string) string {
+    return cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + "/dashboards"
+}
+
+export func exportOrgPdf(org: string, token: string, endpoint: string, name: string, fallback: string) bool {
+    if org == "" || token == "" || endpoint == "" { return false }
+    slug := asciiSlug(name,80)
+    url := cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + endpoint + "/pdf?tz=" + encodeUrlComponent(localTimeZone())
+    return downloadPdf(url, token, (slug == "" ? fallback : slug) + ".pdf")
+}
+
+func dashboardStatus(raw: string) string {
+    if jsonField(raw,"ok") == "true" { return "ok" }
+    return "Could not update this dashboard. Check your permissions and try again."
+}
+
+export func renameDashboardSmart(activeOrgId: string, bearerToken: string, dashboardId: string, newName: string) string {
+    trimmed := trim(newName)
+    if trimmed == "" || dashboardId == "" { return "Enter a dashboard name." }
+    if activeOrgId != "" {
+        if bearerToken == "" { return "Sign in to rename this dashboard." }
+        return dashboardStatus(httpPost(dashboardApi(activeOrgId) + "/" + encodeUrlComponent(dashboardId) + "/rename",bearerToken,"{\"name\":" + jsonQuote(trimmed) + "}"))
+    }
+    rename := sql`UPDATE ${Dashboard} SET name = ${trimmed}, updated_at = datetime('now')
+        WHERE id = ${dashboardId} AND deleted_at IS NULL`
+    result := writeRows(infrawrenchDbPath(), rename)
+    return result.num("changes") == 1 ? "ok" : "Could not rename this dashboard."
+}
+
+export func deleteDashboardSmart(activeOrgId: string, bearerToken: string, dashboardId: string) string {
+    if activeOrgId != "" {
+        if bearerToken == "" { return "Sign in to delete this dashboard." }
+        return dashboardStatus(httpDelete(dashboardApi(activeOrgId) + "/" + encodeUrlComponent(dashboardId),bearerToken))
+    }
+    return deleteDashboardRow(dashboardId)
+}
+
+export func deleteDashboardWidgetSmart(activeOrgId: string, bearerToken: string, dashboardId: string, cardKind: string, resourceOrWidgetId: string) string {
+    if cardKind == "workflow" || cardKind == "resource" {
+        return changeDashboardPin(activeOrgId,bearerToken,dashboardId,cardKind,resourceOrWidgetId,false)
+    }
+    if activeOrgId == "" || bearerToken == "" { return "Sign in to remove a widget." }
+    return dashboardStatus(httpDelete(dashboardApi(activeOrgId) + "/widgets/" + encodeUrlComponent(resourceOrWidgetId),bearerToken))
+}
+
+export func changeMyDashboardDefault(org: string, token: string, dashboardId: string, clear: bool) string {
+    if org == "" || token == "" || dashboardId == "" { return "" }
+    if clear { return settingsApiDelete(org,token,"/dashboards/default/me") }
+    return settingsApiPut(org,token,"/dashboards/default/me","{\"dashboardId\":" + jsonQuote(dashboardId) + "}")
+}
+
+export func dashboardSlot(cards: DashboardCardItem[], id: string) number {
+    if id == "" { return -1 }
+    var i = 0
+    for card in cards {
+        if card.id == id { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+// Dashboard cards form a single sequence. A drop replaces the target slot,
+// shifting the intervening positions left or right, including adjacent cards.
+export func moveDashboardCard(cards: DashboardCardItem[], draggedId: string, targetId: string) DashboardCardItem[] {
+    source := dashboardSlot(cards,draggedId)
+    destination := dashboardSlot(cards,targetId)
+    if source < 0 || destination < 0 || source == destination { return cards }
+    var next: DashboardCardItem[] = []
+    var index = 0
+    for index < cards.length {
+        offset := index < destination && index >= source ? 1 : index > destination && index <= source ? -1 : 0
+        card := cards[index == destination ? source : index+offset]
+        next.push(DashboardCardItem {
+            id: card.id, kind: card.kind, title: card.title, subtitle: card.subtitle, detail: card.detail,
+            accountId: card.accountId, resourceId: card.resourceId, gridX: index, gridW: card.gridW,
+            gridH: card.gridH, config: card.config, pluginId: card.pluginId, graphId: card.graphId
+        })
+        index = index + 1
+    }
+    return next
+}
+
+export func persistDashboardOrder(activeOrgId: string, bearerToken: string, dashboardId: string, cards: DashboardCardItem[]) string {
+    var positions: Json[] = []
+    for c in cards {
+        positions.push(dashboardPosition(c.kind,c.resourceId))
+    }
+    if activeOrgId == "" { return reorderDashboard(infrawrenchDbPath(),dashboardId,positions) }
+    if bearerToken == "" { return "Sign in to reorder this dashboard." }
+    body := Json { cards: positions }.encode()
+    return dashboardStatus(httpPost(dashboardApi(activeOrgId) + "/" + encodeUrlComponent(dashboardId) + "/reorder",bearerToken,body))
+}
+
+export func changeDashboardPin(org: string, token: string, dashboardId: string, kind: string, target: string, add: bool) string {
+    if dashboardId == "" || target == "" || (kind != "workflow" && kind != "resource") { return "Invalid dashboard pin." }
+    action := add ? "pin" : "unpin"
+    if org == "" {
+        return updateDashboardPin(infrawrenchDbPath(),dashboardId,kind,target,add)
+    }
+    if token == "" { return "Sign in to update this dashboard." }
+    path := dashboardApi(org) + "/" + (kind == "workflow" ? "workflow-" : "") + action
+    payload := "{\"dashboardId\":" + jsonQuote(dashboardId) + "," + jsonQuote(kind + "Id") + ":" + jsonQuote(target) + "}"
+    return dashboardStatus(httpPost(path,token,payload))
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func makeCard(id: string, kind: string, gridX: number, gridW: number, gridH: number) DashboardCardItem {
+        prefix := kind == "resource" ? "pin-" : kind == "workflow" ? "wf-" : "wg-"
+        return DashboardCardItem {
+            id: prefix + id,
+            kind,
+            title: "Card " + id,
+            subtitle: kind,
+            detail: "Details for " + id,
+            accountId: "demo",
+            resourceId: id,
+            gridX,
+            gridW,
+            gridH,
+            config: "{}",
+            pluginId: "sample",
+            graphId: "",
+        }
+    }
+
+    func cardRefId(item: DashboardCardItem) string {
+        refKind := item.kind == "resource" || item.kind == "workflow" ? item.kind : "widget"
+        return refKind + ":" + item.resourceId
+    }
+
+    func expectedRefOrder(items: DashboardCardItem[], fromIdx: number, toIdx: number) string[] {
+        var ids: string[] = []
+        for c in items { ids.push(cardRefId(c)) }
+        if fromIdx == toIdx { return ids }
+        moved := ids[fromIdx]
+        var without: string[] = []
+        var i = 0
+        for i < ids.length {
+            if i != fromIdx { without.push(ids[i]) }
+            i = i + 1
+        }
+        var out: string[] = []
+        var j = 0
+        for j <= without.length {
+            if j == toIdx { out.push(moved) }
+            if j < without.length { out.push(without[j]) }
+            j = j + 1
+        }
+        return out
+    }
+
+    [test]
+    func drop_into_any_slot_matches_shared_order_and_renumbers_without_mutating_input() {
+        cards := [
+            makeCard("one", "resource", 0, 1, 1),
+            makeCard("two", "workflow", 1, 1, 1),
+            makeCard("three", "cost_graph", 2, 2, 1),
+            makeCard("four", "budget", 3, 1, 1),
+        ]
+        var si = 0
+        for source in cards {
+            var ti = 0
+            for target in cards {
+                result := moveDashboardCard(cards, source.id, target.id)
+                var gotRefs: string[] = []
+                var gotGridX: number[] = []
+                for item in result {
+                    gotRefs.push(cardRefId(item))
+                    gotGridX.push(item.gridX)
+                }
+                assertEq(gotRefs, expectedRefOrder(cards, si, ti))
+                assertEq(gotGridX, [0, 1, 2, 3])
+                landed := result[dashboardSlot(cards, target.id)]
+                assertEq(landed.id, source.id)
+                assertEq(landed.gridX, target.gridX)
+                ti = ti + 1
+            }
+            si = si + 1
+        }
+        assertEq(cards[0].gridX, 0)
+        assertEq(cards[1].gridX, 1)
+        assertEq(cards[2].gridX, 2)
+        assertEq(cards[3].gridX, 3)
+        assertEq(moveDashboardCard(cards, cards[0].id, "missing"), cards)
+        assertEq(moveDashboardCard(cards, "", cards[0].id), cards)
+        var empty: DashboardCardItem[] = []
+        assertEq(moveDashboardCard(empty, "one", "two"), empty)
+    }
+}

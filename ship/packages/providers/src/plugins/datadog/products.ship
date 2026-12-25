@@ -1,0 +1,89 @@
+import { trim, toLower, toUpper, substring, len, join, replace, split } from "std/str"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+
+func knownProduct(id: string) string {
+    if id == "infra_host" { return "Infrastructure Hosts" }
+    if id == "infra_container" { return "Containers" }
+    if id == "infra_container_excl_agent" { return "Containers" }
+    if id == "apm_host" { return "APM Hosts" }
+    if id == "apm_host_enterprise" { return "APM Enterprise Hosts" }
+    if id == "apm_fargate" { return "APM Fargate Tasks" }
+    if id == "apm_trace_search" { return "Indexed Spans" }
+    if id == "ingested_spans" { return "Ingested Spans" }
+    if id == "indexed_spans" { return "Indexed Spans" }
+    if id == "logs_ingested" { return "Log Ingestion" }
+    if id == "ingested_logs" { return "Log Ingestion" }
+    if id == "logs_indexed" { return "Indexed Logs" }
+    if id == "custom_event" { return "Custom Events" }
+    if id == "timeseries" { return "Custom Metrics" }
+    if id == "custom_metrics" { return "Custom Metrics" }
+    if id == "synthetics_api_tests" { return "Synthetics API Tests" }
+    if id == "synthetics_browser_checks" { return "Synthetics Browser Tests" }
+    if id == "synthetics_mobile" { return "Synthetics Mobile Tests" }
+    if id == "rum" { return "RUM Sessions" }
+    if id == "rum_browser_sessions" { return "RUM Browser Sessions" }
+    if id == "rum_mobile_sessions" { return "RUM Mobile Sessions" }
+    if id == "rum_replay" { return "RUM Session Replay" }
+    if id == "serverless_apm" { return "Serverless APM" }
+    if id == "serverless_infra" { return "Serverless Functions" }
+    if id == "serverless_apps" { return "Serverless Apps" }
+    if id == "fargate_container" { return "Fargate Tasks" }
+    if id == "npm_host" { return "Cloud Network Monitoring Hosts" }
+    if id == "network_hosts" { return "Cloud Network Monitoring Hosts" }
+    if id == "network_flows" { return "Network Flows" }
+    if id == "network_device" { return "Network Devices" }
+    if id == "snmp" { return "Network Devices" }
+    if id == "dbm_host" { return "Database Monitoring Hosts" }
+    if id == "dbm_queries" { return "Database Monitoring Queries" }
+    if id == "profiling_host" { return "Continuous Profiler Hosts" }
+    if id == "profiled_host" { return "Continuous Profiler Hosts" }
+    if id == "profiled_container" { return "Continuous Profiler Containers" }
+    if id == "siem" { return "Cloud SIEM" }
+    if id == "cspm_host" { return "CSM Hosts" }
+    if id == "cws_host" { return "Workload Protection Hosts" }
+    if id == "ci_pipeline" { return "CI Visibility Pipelines" }
+    if id == "ci_testing" { return "Test Optimization" }
+    if id == "incident_management" { return "Incident Management" }
+    if id == "observability_pipeline" { return "Observability Pipelines" }
+    if id == "online_archive" { return "Online Archives" }
+    if id == "sensitive_data_scanner" { return "Sensitive Data Scanner" }
+    if id == "audit_trail" { return "Audit Trail" }
+    if id == "error_tracking" { return "Error Tracking" }
+    if id == "llm_observability" { return "LLM Observability" }
+    if id == "iot" { return "IoT Devices" }
+    if id == "cloud_cost_management" { return "Cloud Cost Management" }
+    if id == "application_security_host" { return "App and API Protection Hosts" }
+    if id == "workflow_executions" { return "Workflow Automation" }
+    return ""
+}
+
+func upperAcronyms() string[] {
+    return [
+        "apm", "rum", "ci", "cd", "csm", "cspm", "cws", "dbm", "siem",
+        "llm", "npm", "ndm", "api", "iot", "aws", "gcp", "sds", "snmp",
+        "ai", "oci", "asm"
+    ]
+}
+
+export func productLabel(product: string) string {
+    id := trim(product)
+    if id == "" { return "Other" }
+    known := knownProduct(id)
+    if known != "" { return known }
+    norm := replace(replace(replace(replace(id, "_", " "), "-", " "), "\t", " "), "\n", " ")
+    var words: string[] = []
+    acronyms := upperAcronyms()
+    for w in split(norm, " ") {
+        if w == "" { continue }
+        lower := toLower(w)
+        if includes(acronyms, lower) {
+            words.push(toUpper(lower))
+        } else if testPattern("^\\d+day$", "", lower) {
+            words.push(substring(lower, 0, len(lower) - 3) + "-Day")
+        } else {
+            words.push(toUpper(substring(lower, 0, 1)) + substring(lower, 1, len(lower)))
+        }
+    }
+    return join(words, " ")
+}

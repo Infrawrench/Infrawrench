@@ -1,0 +1,112 @@
+import { indexBy } from "std/json"
+import { includes, unique } from "std/collections"
+import { join } from "std/str"
+import { strings, nullable } from "../records"
+import { folderTree, folderProblem, bulkProblem } from "./folders"
+import { bulk } from "./selection"
+
+export func subject(input: Json) Json {
+    key := input.get("event").text("key")
+    if key == "" { return Json {} }
+    for item in input.get("data").rows("folders") {
+        if "folder/" + item.text("id") == key { return Json { folder: item } }
+    }
+    for item in input.get("data").rows("reports") {
+        if "report/" + item.text("id") == key { return Json { report: item } }
+    }
+    return Json { error: "This item is no longer available." }
+}
+
+func alreadyHere(rows: Json, ids: string[], field: string, target: string) bool {
+    for id in ids {
+        row := rows.get(id)
+        if !row.present() || row.text(field) != target { return false }
+    }
+    return true
+}
+
+func blocker(item: Json, folders: Json[], reportsById: Json, foldersById: Json, selection: Json, target: string) string {
+    folder := item.get("folder")
+    if folder.present() {
+        if folder.text("parentFolderId") == target { return "Already here" }
+        return folderProblem(folders,folder.text("id"),target)
+    }
+    report := item.get("report")
+    if report.present() { return report.text("folderId") == target ? "Already here" : "" }
+    reportIds := strings(selection.rows("reportIds"))
+    folderIds := strings(selection.rows("folderIds"))
+    if reportIds.length + folderIds.length == 0 { return "Select at least one item." }
+    if alreadyHere(reportsById,reportIds,"folderId",target) && alreadyHere(foldersById,folderIds,"parentFolderId",target) {
+        return "Already here"
+    }
+    return bulkProblem(folders,folderIds,target)
+}
+
+export func moveTargets(input: Json) Json {
+    item := subject(input)
+    if item.get("error").present() { return item }
+    data := input.get("data")
+    folders := data.rows("folders")
+    keys := strings(input.get("selection").rows("keys"))
+    selected := bulk(keys)
+    reportsById := indexBy(data.rows("reports"),"id")
+    foldersById := indexBy(folders,"id")
+    var choices = [Json { id: "", name: "Top level (no folder)", depth: 0 }]
+    for entry in folderTree(folders) {
+        folder := entry.get("node")
+        choices.push(Json { id: folder.text("id"), name: folder.text("name"), depth: entry.num("depth")+1 })
+    }
+    for i, choice := range choices {
+        problem := blocker(item,folders,reportsById,foldersById,selected,choice.text("id"))
+        choices[i] = choice.set("blocked",nullable(problem))
+    }
+    var name = "" + keys.length + " selected items"
+    if item.get("folder").present() { name = item.get("folder").text("name") }
+    if item.get("report").present() { name = item.get("report").text("name") }
+    return selected.merge(Json { choices, subject: name })
+}
+
+export func deletion(input: Json) Json {
+    key := input.get("event").text("key")
+    keys := key == "" ? unique(strings(input.get("selection").rows("keys"))) : [key]
+    var names: string[] = []
+    var cards: string[] = []
+    var reports = 0
+    var folders = 0
+    var items = 0
+    var sub = 0
+    for report in input.get("data").rows("reports") {
+        if includes(keys,"report/" + report.text("id")) {
+            reports = reports + 1
+            names.push(report.text("name"))
+            for card in report.rows("placements") { cards.push(card.text("dashboardName")) }
+        } else if includes(keys,"folder/" + report.text("folderId")) {
+            items = items + 1
+        }
+    }
+    for folder in input.get("data").rows("folders") {
+        if includes(keys,"folder/" + folder.text("id")) {
+            folders = folders + 1
+            names.push(folder.text("name"))
+        } else if includes(keys,"folder/" + folder.text("parentFolderId")) {
+            sub = sub + 1
+        }
+    }
+    if names.length == 0 || names.length != keys.length {
+        return Json { error: "The selection is no longer available." }
+    }
+    var consequences: string[] = []
+    if cards.length > 0 {
+        consequences.push(key != "" ? "Its card will also be removed from " + join(cards,", ") + "." :
+            "" + cards.length + " dashboard cards showing these reports are removed too, and their delivery schedules stop.")
+    }
+    if items+sub > 0 {
+        consequences.push("" + items + " other reports and " + sub + " subfolders inside the deleted folders move to the top level. They are kept.")
+    }
+    if key != "" {
+        title := "Delete the " + (folders > 0 ? "folder" : "report") + " “" + names[0] + "”?"
+        return Json { title, names: [], consequences }
+    }
+    consequences.push("Everything is deleted together, or nothing is.")
+    return Json { title: "Delete " + reports + " reports and " + folders + " folders?", names, consequences }
+}

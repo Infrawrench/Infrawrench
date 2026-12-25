@@ -1,0 +1,269 @@
+import { jsonValue, readJson } from "std/json"
+import { join, startsWith, substring, len } from "std/str"
+import {
+    appendQuery,
+    requireListPage,
+    followableLink,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func makeHoneycombContext(region: Json, managementToken: string, caCert: string) Json {
+    return Json {
+        region,
+        managementToken,
+        caCert
+    }
+}
+
+export func honeycombMessage(rawBody: string) string {
+    parsed := readJson(rawBody)
+    if parsed.kind() != "object" {
+        return rawBody
+    }
+    var details: string[] = []
+    for d in parsed.rows("type_detail") {
+        fName := d.text("field")
+        desc := d.text("description")
+        if fName != "" && desc != "" {
+            details.push(fName + ": " + desc)
+        } else if fName != "" {
+            details.push(fName)
+        } else if desc != "" {
+            details.push(desc)
+        }
+    }
+    if details.length > 0 {
+        return join(details, "; ")
+    }
+    errs := parsed.rows("errors")
+    if errs.length > 0 {
+        var msgs: string[] = []
+        for e in errs {
+            detail := e.text("detail")
+            title := e.text("title")
+            if detail != "" {
+                msgs.push(detail)
+            } else if title != "" {
+                msgs.push(title)
+            }
+        }
+        if msgs.length > 0 {
+            return join(msgs, "; ")
+        }
+    }
+    if parsed.get("error").kind() == "string" && parsed.text("error") != "" {
+        return parsed.text("error")
+    }
+    if parsed.get("title").kind() == "string" && parsed.text("title") != "" {
+        return parsed.text("title")
+    }
+    return rawBody
+}
+
+func formatHoneycombError(res: Json, errorPath: string) Json {
+    status := res.num("status")
+    rawErr := res.text("error")
+    prefix := "Honeycomb API error " + status + " for " + errorPath + ": "
+    if startsWith(rawErr, prefix) {
+        bodyText := substring(rawErr, len(prefix), len(rawErr))
+        return res.set("error", jsonValue(prefix + honeycombMessage(bodyText)))
+    }
+    return res
+}
+
+func v1Headers(key: string) Json {
+    return Json {
+        Accept: "application/json",
+        "X-Honeycomb-Team": key
+    }
+}
+
+func v2Headers(token: string) Json {
+    return Json {
+        Accept: "application/vnd.api+json",
+        "Content-Type": "application/vnd.api+json",
+        Authorization: "Bearer " + token
+    }
+}
+
+export func v1Request(ctx: Json, key: string, httpService: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    baseUrl := ctx.get("region").text("apiUrl")
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "Honeycomb",
+        url: baseUrl + fullPath,
+        errorPath: path,
+        method,
+        headers: v1Headers(key),
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        return formatHoneycombError(res, path)
+    }
+    return res
+}
+
+export func v1Get(ctx: Json, key: string, httpService: HttpHostServices, path: string, query: Json) Json {
+    return v1Request(ctx, key, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func v1Post(ctx: Json, key: string, httpService: HttpHostServices, path: string, body: Json) Json {
+    return v1Request(ctx, key, httpService, "POST", path, Json {}, body)
+}
+
+export func v1Put(ctx: Json, key: string, httpService: HttpHostServices, path: string, body: Json) Json {
+    return v1Request(ctx, key, httpService, "PUT", path, Json {}, body)
+}
+
+export func v1Patch(ctx: Json, key: string, httpService: HttpHostServices, path: string, body: Json) Json {
+    return v1Request(ctx, key, httpService, "PATCH", path, Json {}, body)
+}
+
+export func v1Delete(ctx: Json, key: string, httpService: HttpHostServices, path: string) Json {
+    return v1Request(ctx, key, httpService, "DELETE", path, Json {}, jsonValue(null))
+}
+
+func requireManagementToken(ctx: Json) Json {
+    token := ctx.text("managementToken")
+    if token == "" {
+        return Json {
+            ok: false,
+            status: 401,
+            error: "This account has no Honeycomb management key. Edit the account's credentials and add one to manage environments and API keys."
+        }
+    }
+    return Json { ok: true, token }
+}
+
+export func v2Request(ctx: Json, httpService: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    tokCheck := requireManagementToken(ctx)
+    if !tokCheck.flag("ok") {
+        return tokCheck
+    }
+    baseUrl := ctx.get("region").text("apiUrl")
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "Honeycomb",
+        url: baseUrl + fullPath,
+        errorPath: fullPath,
+        method,
+        headers: v2Headers(tokCheck.text("token")),
+        body: encodedBody,
+        bodyType: "application/vnd.api+json",
+        caCert: ctx.text("caCert"),
+        contentType: "always",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        return formatHoneycombError(res, fullPath)
+    }
+    return res
+}
+
+export func v2Get(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return v2Request(ctx, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func v2Post(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return v2Request(ctx, httpService, "POST", path, Json {}, body)
+}
+
+export func v2Patch(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return v2Request(ctx, httpService, "PATCH", path, Json {}, body)
+}
+
+export func v2Delete(ctx: Json, httpService: HttpHostServices, path: string) Json {
+    return v2Request(ctx, httpService, "DELETE", path, Json {}, jsonValue(null))
+}
+
+func getAllLinked(ctx: Json, httpService: HttpHostServices, headers: Json, bodyType: string, contentType: string, path: string, listKey: string) Json {
+    baseUrl := ctx.get("region").text("apiUrl")
+    firstTarget := appendQuery(path, Json { "page[size]": 100 })
+    var currentUrl = baseUrl + firstTarget
+    var errorPath = firstTarget
+    var all: Json[] = []
+    var pages = 0
+    maxPages := 100
+
+    for pages < maxPages {
+        res := typedRestRequest(Json {
+            vendor: "Honeycomb",
+            url: currentUrl,
+            errorPath,
+            method: "GET",
+            headers,
+            caCert: ctx.text("caCert"),
+            bodyType,
+            contentType,
+            responseAs: "json"
+        }, httpService)
+        if !res.flag("ok") {
+            return formatHoneycombError(res, errorPath)
+        }
+        body := res.get("body")
+        checked := requireListPage(body, "Honeycomb", path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        for row in checked.rows("items") {
+            all.push(row)
+        }
+        links := body.get("links")
+        nextLink := links.kind() == "object" && links.get("next").kind() == "string" ? links.text("next") : ""
+        pages = pages + 1
+        if nextLink == "" {
+            return Json { ok: true, items: all }
+        }
+        if pages >= maxPages {
+            errObj := listTruncatedError("Honeycomb", path, all.length, maxPages, 0)
+            return Json { ok: false, status: 0, error: errObj.errorMessage() }
+        }
+        followed := followableLink(nextLink, currentUrl, "Honeycomb", path, [])
+        if !followed.flag("ok") {
+            return Json { ok: false, status: 0, error: followed.text("error") }
+        }
+        currentUrl = followed.text("url")
+        errorPath = nextLink
+    }
+
+    return Json { ok: true, items: all }
+}
+
+export func v2GetAll(ctx: Json, httpService: HttpHostServices, path: string, listKey: string) Json {
+    tokCheck := requireManagementToken(ctx)
+    if !tokCheck.flag("ok") {
+        return tokCheck
+    }
+    return getAllLinked(
+        ctx,
+        httpService,
+        v2Headers(tokCheck.text("token")),
+        "application/vnd.api+json",
+        "always",
+        path,
+        listKey
+    )
+}
+
+export func v1GetAll(ctx: Json, key: string, httpService: HttpHostServices, path: string, listKey: string) Json {
+    return getAllLinked(
+        ctx,
+        httpService,
+        v1Headers(key),
+        "application/json",
+        "with-body",
+        path,
+        listKey
+    )
+}
+
+export func listRows(body: Json, path: string) Json {
+    return requireListPage(body, "Honeycomb", path, "")
+}

@@ -1,0 +1,122 @@
+import { trim, split, toLower, words, stripPrefix, stripSuffix } from "std/str"
+import { findMatches, testPattern } from "std/regex"
+import { readJson } from "std/json"
+import { dict, sorted, compareText, includes, unique } from "std/collections"
+import { toolLabel } from "./commands/shared"
+
+export func versionNumber(input: string, language: string) string {
+    value := toLower(trim(input))
+    for q in ["'","\""] { value = stripSuffix(stripPrefix(value,q),q) }
+    value = stripPrefix(value,"v")
+    if language == "go" { value = stripPrefix(value,"go") }
+    value = stripPrefix(value,"ruby-")
+    return findMatches("^([0-9]+(\\.[0-9]+){0,2})(\\s|$)","",value).at(0).at(1).asText()
+}
+
+func languageFor(name: string) string {
+    if name == "nodejs" { return "node" }
+    if name == "golang" { return "go" }
+    return includes(["node","go","php","ruby"],name) ? name : ""
+}
+
+export func detectRuntimes(files: Json, tool: string) Json[] {
+    candidates := dict<Json>()
+    reasons := dict<string[]>()
+    add := (language: string, reason: string, raw: string, source: string) => {
+        if language == "" { return }
+        reasons.append(language,reason)
+        current := candidates.getOr(language,Json {})
+        value := versionNumber(raw,language)
+        if !candidates.has(language) || current.text("raw") == "" || (current.text("version") == "" && value != "") {
+            candidates.put(language,Json { language,raw,source,version: value })
+        }
+    }
+    for line in split(files.text(".tool-versions"),"\n") {
+        parts := words(split(line,"#")[0])
+        if parts.length >= 2 { add(languageFor(parts[0]),".tool-versions declares this runtime",parts[1],".tool-versions") }
+    }
+    for name in ["node","nodejs","php","ruby","go","golang"] {
+        value := findMatches("^\\s*" + name + "\\s*=\\s*[\"']?([^\"',\\]\\s]+)","m",files.text(".mise.toml")).at(0).at(1).asText()
+        if value != "" { add(languageFor(name),".mise.toml declares this runtime",value,".mise.toml") }
+    }
+    versionFile := (language: string, path: string) => {
+        version := trim(split(files.text(path),"\n")[0])
+        if version != "" { add(language,path + " exists",version,path) }
+    }
+    versionFile("node",".nvmrc")
+    versionFile("node",".node-version")
+    pkg := readJson(files.text("package.json"))
+    if pkg.kind() == "object" {
+        pinned := pkg.get("volta").text("node")
+        add("node","package.json exists",pinned == "" ? pkg.get("engines").text("node") : pinned,
+            pinned == "" ? "package.json engines.node" : "package.json volta.node")
+    }
+    go := files.text("go.mod")
+    if go != "" {
+        toolchain := findMatches("^toolchain\\s+go([0-9][^\\s]*)","m",go).at(0).at(1).asText()
+        declared := findMatches("^go\\s+([0-9][^\\s]*)","m",go).at(0).at(1).asText()
+        add("go","go.mod exists",toolchain == "" ? declared : toolchain,toolchain == "" ? "go.mod go" : "go.mod toolchain")
+    }
+    versionFile("ruby",".ruby-version")
+    if files.text("Gemfile") != "" {
+        v := findMatches("^\\s*ruby\\s+[\"']([^\"']+)[\"']","m",files.text("Gemfile")).at(0).at(1).asText()
+        add("ruby","Gemfile exists",v,"Gemfile ruby")
+    }
+    if files.flag("gemspec") { add("ruby","gemspec exists","","") }
+    versionFile("php",".php-version")
+    composer := readJson(files.text("composer.json"))
+    if composer.kind() == "object" {
+        platform := composer.get("config").get("platform").text("php")
+        add("php","composer.json exists",platform == "" ? composer.get("require").text("php") : platform,
+            platform == "" ? "composer.json require.php" : "composer.json config.platform.php")
+    }
+    if files.flag("php") { add("php","PHP files exist","","") }
+    if candidates.size() == 0 { return [] }
+    add("node",toolLabel(tool) + " requires Node for its CLI package","","")
+    var result: Json[] = []
+    for name in candidates.keys() {
+        result.push(candidates.getOr(name,Json {}).set("reasons",unique(reasons.getOr(name,[]))))
+    }
+    return result
+}
+
+export func packageManagers(files: Json) string[] {
+    found := dict<string>()
+    spec := split(trim(readJson(files.text("package.json")).text("packageManager")),"+")[0]
+    if testPattern("^(npm|pnpm|yarn|bun|composer|bundler|go)(@[a-zA-Z0-9_.-]+)?$","",spec) {
+        found.put(split(spec,"@")[0],spec)
+    }
+    sources := Json {
+        "pnpm-lock.yaml":"pnpm","yarn.lock":"yarn","package-lock.json":"npm","bun.lock":"bun","bun.lockb":"bun",
+        "composer.lock":"composer","composer.json":"composer","Gemfile.lock":"bundler","Gemfile":"bundler","go.sum":"go","go.mod":"go"
+    }
+    for file in sources.keys() {
+        name := sources.text(file)
+        if files.get(file).exists() && !found.has(name) { found.put(name,name) }
+    }
+    return sorted(found.values(),(a: string,b: string) => compareText(a,b))
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { map } from "std/collections"
+
+    [test]
+    func runtime_discovery_uses_exact_overrides_and_validates_package_managers() {
+        files := Json {
+            ".tool-versions": "nodejs >=20\nruby ruby-3.4.2",
+            ".mise.toml": "[tools]\nnode = \"22\"\ngolang = \"1.22.4\"",
+            "package.json": Json { packageManager: "pnpm@10+abc" }.encode(),
+            "yarn.lock": true,
+            "composer.json": Json { config: Json { platform: Json { php: "8.3.2" } } }.encode()
+        }
+        versions := map(detectRuntimes(files, "codex"), (item: Json) => item.text("version"))
+        assertEq(versions, ["22", "3.4.2", "1.22.4", "8.3.2"])
+        assertEq(packageManagers(files), ["composer", "pnpm@10", "yarn"])
+        assertEq(
+            packageManagers(Json { "package.json": "{\"packageManager\":\"pnpm@8 && exit\"}" }),
+            []
+        )
+    }
+}

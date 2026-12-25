@@ -1,0 +1,272 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, trimEndChars, startsWith, split, join, contains, toBase64
+} from "std/str"
+import { resolveUrl, encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func makeCloudContext(
+    apiKeyId: string,
+    apiKeySecret: string,
+    organizationId: string,
+    chHost: string,
+    chPort: string,
+    chUser: string,
+    chPassword: string,
+    caCert: string
+) Json {
+    return Json {
+        apiKeyId,
+        apiKeySecret,
+        organizationId,
+        chHost: trimEndChars(chHost, "/"),
+        chPort: chPort != "" ? chPort : "8443",
+        chUser: chUser != "" ? chUser : "default",
+        chPassword,
+        caCert
+    }
+}
+
+export func normalizeChUrl(rawHost: string, chPort: string) string {
+    trimmed := trimEndChars(trim(rawHost), "/")
+    if trimmed == "" { return "" }
+    withScheme := startsWith(trimmed, "http://") || startsWith(trimmed, "https://")
+        ? trimmed
+        : "https://" + trimmed
+    parsed := resolveUrl(withScheme, "")
+    if parsed.kind() != "object" { return withScheme }
+    scheme := parsed.text("scheme")
+    hostname := parsed.text("hostname")
+    port := parsed.text("port") != "" ? parsed.text("port") : chPort
+    pathVal := trimEndChars(parsed.text("path"), "/")
+    hostPart := contains(hostname, ":") ? "[" + hostname + "]" : hostname
+    portPart := port != "" ? ":" + port : ""
+    return scheme + "://" + hostPart + portPart + pathVal
+}
+
+export func sqlHostname(rawHost: string, chPort: string) string {
+    url := normalizeChUrl(rawHost, chPort)
+    if url == "" { return "" }
+    parsed := resolveUrl(url, "")
+    return parsed.kind() == "object" ? parsed.text("hostname") : url
+}
+
+export func cloudRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    body: Json
+) Json {
+    url := "https://api.clickhouse.cloud" + path
+    authHeader := "Basic " + toBase64(ctx.text("apiKeyId") + ":" + ctx.text("apiKeySecret"))
+    sendBody := (method == "POST" || method == "PUT" || method == "PATCH") && body.present() && body.kind() != "null"
+    encodedBody := sendBody ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "ClickHouse Cloud",
+        url,
+        errorPath: path,
+        method,
+        headers: Json {
+            Authorization: authHeader,
+            "Content-Type": "application/json"
+        },
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "always",
+        responseAs: "text"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        return Json {
+            ok: false,
+            status,
+            text: "",
+            error: "ClickHouse Cloud " + method + " " + path + " failed: " + status + " " + rawErr
+        }
+    }
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        text: res.text("body"),
+        error: ""
+    }
+}
+
+export func cloudApi(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    body: Json
+) Json {
+    res := cloudRequest(ctx, httpService, method, path, body)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), body: null, error: res.text("error") }
+    }
+    rawText := res.text("text")
+    if rawText == "" {
+        return Json { ok: true, status: res.num("status"), body: Json {}, error: "" }
+    }
+    return Json { ok: true, status: res.num("status"), body: readJson(rawText), error: "" }
+}
+
+func extractExceptionCode(headers: Json, errMsg: string) string {
+    hdrCode := headers.text("x-clickhouse-exception-code")
+    if hdrCode != "" { return hdrCode }
+    matches := findMatches("Code:\\s*(\\d+)", "", errMsg).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        return matches[0].list()[1].asText()
+    }
+    return ""
+}
+
+func parseJsonEachRow(rawText: string) Json[] {
+    trimmed := trim(rawText)
+    if trimmed == "" { return [] }
+    if startsWith(trimmed, "[") {
+        parsedArr := readJson(trimmed)
+        if parsedArr.kind() == "array" {
+            return parsedArr.list()
+        }
+    }
+    var rows: Json[] = []
+    for line in split(trimmed, "\n") {
+        t := trim(line)
+        if t == "" { continue }
+        item := readJson(t)
+        if item.kind() == "object" {
+            rows.push(item)
+        }
+    }
+    return rows
+}
+
+export func chHttpQuery(
+    ctx: Json,
+    httpService: HttpHostServices,
+    rawHost: string,
+    sql: string,
+    opts: Json
+) Json {
+    baseUrl := normalizeChUrl(rawHost, ctx.text("chPort"))
+    if baseUrl == "" {
+        return Json { ok: false, status: 0, code: "", rows: [], summaryHeader: "", error: "no host configured" }
+    }
+    isCommand := opts.kind() == "object" && opts.flag("command")
+    var qParts: string[] = []
+    if !isCommand {
+        qParts.push("default_format=JSONEachRow")
+    }
+    if opts.kind() == "object" {
+        db := trim(opts.text("database"))
+        if db != "" { qParts.push("database=" + encodeUrlComponent(db)) }
+        settings := opts.get("settings")
+        if settings.kind() == "object" {
+            for sk in settings.keys() {
+                sv := settings.get(sk)
+                if !sv.present() || sv.kind() == "null" { continue }
+                sText := sv.kind() == "number" ? "" + sv.asNum() : sv.kind() == "boolean" ? (sv.asBool() ? "1" : "0") : sv.asText()
+                qParts.push(encodeUrlComponent(sk) + "=" + encodeUrlComponent(sText))
+            }
+        }
+        qParams := opts.get("queryParams")
+        if qParams.kind() == "object" {
+            for pk in qParams.keys() {
+                pv := qParams.get(pk)
+                if !pv.present() || pv.kind() == "null" { continue }
+                qParts.push(encodeUrlComponent("param_" + pk) + "=" + encodeUrlComponent(pv.asText()))
+            }
+        }
+    }
+    fullUrl := qParts.length > 0 ? baseUrl + "/?" + join(qParts, "&") : baseUrl + "/"
+    var headers = Json {
+        "X-ClickHouse-User": ctx.text("chUser")
+    }
+    if ctx.text("chPassword") != "" {
+        headers = headers.set("X-ClickHouse-Key", jsonValue(ctx.text("chPassword")))
+    }
+    res := typedRestRequest(Json {
+        vendor: "ClickHouse",
+        url: fullUrl,
+        errorPath: "/",
+        method: "POST",
+        headers,
+        bodyType: "text/plain; charset=utf-8",
+        body: sql,
+        caCert: ctx.text("caCert"),
+        responseAs: "text"
+    }, httpService)
+    resHeaders := res.get("headers")
+    if !res.flag("ok") {
+        errMsg := res.text("error")
+        code := extractExceptionCode(resHeaders, errMsg)
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            code,
+            rows: [],
+            summaryHeader: "",
+            error: errMsg
+        }
+    }
+    rows := isCommand ? [] : parseJsonEachRow(res.text("body"))
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        code: "",
+        rows,
+        summaryHeader: resHeaders.text("x-clickhouse-summary"),
+        error: ""
+    }
+}
+
+export func isSqlAccessDenied(res: Json) bool {
+    if res.text("code") == "497" { return true }
+    return testPattern("ACCESS_DENIED|Code:\\s*497\\b", "i", res.text("error"))
+}
+
+export func isReadonlySettingRefusal(res: Json) bool {
+    if res.text("code") == "164" { return true }
+    return testPattern("READONLY|setting in readonly mode|Code:\\s*164\\b", "i", res.text("error"))
+}
+
+export func chQueryAt(ctx: Json, httpService: HttpHostServices, rawHost: string, sql: string) Json {
+    if trim(rawHost) == "" {
+        return Json { ok: true, code: "", rows: [], error: "" }
+    }
+    res := chHttpQuery(ctx, httpService, rawHost, sql, Json {})
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            code: res.text("code"),
+            rows: [],
+            error: "ClickHouse query failed: " + res.text("error")
+        }
+    }
+    return Json { ok: true, code: "", rows: res.get("rows"), error: "" }
+}
+
+export func chCommandAt(
+    ctx: Json,
+    httpService: HttpHostServices,
+    rawHost: string,
+    sql: string,
+    queryParams: Json
+) Json {
+    if trim(rawHost) == "" {
+        return Json { ok: false, code: "", error: "ClickHouse query failed: no host configured" }
+    }
+    var opts = Json { command: true }
+    if queryParams.kind() == "object" {
+        opts = opts.set("queryParams", queryParams)
+    }
+    res := chHttpQuery(ctx, httpService, rawHost, sql, opts)
+    if !res.flag("ok") {
+        return Json { ok: false, code: res.text("code"), error: "ClickHouse query failed: " + res.text("error") }
+    }
+    return Json { ok: true, code: "", error: "" }
+}

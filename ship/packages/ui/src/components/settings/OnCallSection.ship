@@ -1,0 +1,124 @@
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { uuid } from "std/crypto"
+import { SettingsHost, readSettings, writeSettings } from "./operations"
+import { rotationDraft, scheduleAction } from "./oncall/rotation"
+import { onCallSaveStyle } from "./oncall/people"
+import { CoverEditor, RotationEditor } from "./oncall/Editor"
+import { OnCallNow, RotationSummary, ShiftPreview } from "./oncall/Rows"
+import { PagingProvidersPanel } from "./oncall/Providers"
+
+export func OnCallSettingsSection(host: SettingsHost) {
+    read := hasOrgPermission(host.grants,"team:read")
+    write := hasOrgPermission(host.grants,"org:settings:write")
+    scope := host.scope
+    var owner = ""
+    var requested = ""
+    var refresh = 0
+    var data = Json {}
+    var members: Json[] = []
+    var loading = true
+    var issue = ""
+    var actionIssue = ""
+    var busy = false
+    var draft = Json {}
+    var editing = ""
+    var expanded = Json {}
+    var coverFor = ""
+    var cover = Json {}
+    if owner != scope {
+        owner = scope
+        requested = ""; data = Json {}; members = []
+        loading = true; issue = ""; actionIssue = ""; busy = false
+        draft = Json {}; editing = ""; expanded = Json {}; coverFor = ""; cover = Json {}
+        if read {
+            spawn (() => {
+                result := readSettings(host,"/team/members")
+                if owner == scope { members = result.kind() == "array" ? result.list() : result.rows("members") }
+            })()
+        }
+    }
+    if !read { return <p class="text-sm text-on-surface-muted">Your role does not include team:read, so you cannot see the organization’s on-call rotations.</p> }
+    key := scope + "/" + refresh
+    if requested != key {
+        requested = key
+        ticket := key
+        issue = ""
+        spawn (() => {
+            schedules := readSettings(host,"/on-call/schedules")
+            if requested != ticket { return }
+            current := readSettings(host,"/on-call/now")
+            if requested != ticket { return }
+            overrides := readSettings(host,"/on-call/overrides")
+            if requested != ticket { return }
+            loading = false; busy = false
+            for result in [schedules,current,overrides] {
+                if result.text("error") != "" { issue = result.text("error"); return }
+            }
+            if schedules.get("schedules").kind() != "array" || current.get("onCall").kind() != "array" || overrides.get("overrides").kind() != "array" {
+                issue = "Failed to load the on-call rotations"
+                return
+            }
+            data = Json { ticket, schedules: schedules.rows("schedules"), now: current.rows("onCall"), overrides: overrides.rows("overrides") }
+        })()
+    }
+    run := (operation: string, id: string) => {
+        if owner != scope || busy || loading { return }
+        action := scheduleAction(operation,id,operation == "cover" ? cover : draft,write)
+        actionIssue = action.problem
+        if action.problem != "" || action.path == "" { return }
+        busy = true
+        spawn (() => {
+            result := writeSettings(host,action.method,action.path,action.body)
+            if owner != scope { return }
+            actionIssue = result.text("error")
+            if actionIssue != "" { busy = false; return }
+            if operation == "cover" { coverFor = ""; cover = Json {} }
+            draft = Json {}; editing = ""
+            refresh = refresh + 1
+        })()
+    }
+    editingRotation := draft.get("participantUserIds").present()
+    return (
+        <div class="flex flex-col gap-6 shrink-0">
+            <div class="flex flex-col">
+                <h2 class="text-lg font-semibold mb-1">On-call</h2>
+                <p class="text-sm text-on-surface-muted whitespace-normal">Rotations of people with a shift length and handover time. Alert routing rules can send to whoever is on call.</p>
+            </div>
+            {issue != "" ? (<p role="alert" class="text-sm text-danger whitespace-normal">{issue}</p>) : null}
+            {actionIssue != "" ? (<p role="alert" class="text-xs text-danger whitespace-normal">{actionIssue}</p>) : null}
+            {loading ? (<p role="status" class="text-sm text-on-surface-faint">Loading rotations…</p>) : null}
+            {!loading && data.rows("now").length > 0 ? (<OnCallNow rows={data.rows("now")} />) : null}
+            {write && !editingRotation ? (
+                <div class="flex items-center">
+                    <button class={onCallSaveStyle()} disabled={busy} onClick={() => {
+                        draft = rotationDraft(Json {}); editing = ""; actionIssue = ""
+                    }}>New rotation</button>
+                </div>
+            ) : null}
+            {write && editingRotation ? (
+                <RotationEditor draft={draft} members={members} busy={busy || loading} change={(next: Json) => { draft = next }}
+                    save={() => { run("save",editing) }} cancel={() => { draft = Json {}; editing = ""; actionIssue = "" }} />
+            ) : null}
+            {!loading && data.rows("schedules").length == 0 && !editingRotation ? (<p class="text-sm text-on-surface-faint">No rotations yet.</p>) : null}
+            <div class="flex flex-col gap-2">
+                {data.rows("schedules").map((row) => (
+                    <div class="rounded-xl border border-border p-4 flex flex-col shrink-0">
+                        <RotationSummary row={row} expanded={expanded.text("id") == row.text("id")} write={write} busy={busy} run={run}
+                            expand={() => { expanded = expanded.text("id") == row.text("id") ? Json {} : Json { id: row.text("id"), instance: uuid() } }}
+                            arrange={() => { coverFor = coverFor == row.text("id") ? "" : row.text("id"); actionIssue = "" }}
+                            edit={() => { draft = rotationDraft(row); editing = row.text("id"); actionIssue = "" }} />
+                        {coverFor == row.text("id") ? (
+                            <CoverEditor members={members} draft={cover} busy={busy} change={(next: Json) => { cover = next }}
+                                save={() => { run("cover",row.text("id")) }} />
+                        ) : null}
+                        {expanded.text("id") == row.text("id") ? (
+                            <ShiftPreview host={host} instance={expanded.text("instance") + "/" + data.text("ticket")} schedule={row.text("id")} overrides={data.rows("overrides")} busy={busy} run={run} />
+                        ) : null}
+                    </div>
+                ))}
+            </div>
+            <p class="text-xs text-on-surface-faint whitespace-normal">{"Handovers follow the rotation's time zone, including daylight-saving changes. A rotation that is off, empty or not yet started resolves to nobody; routing rules still deliver to their other destinations."}</p>
+            {write ? (<PagingProvidersPanel host={host} />) : null}
+        </div>
+    )
+}

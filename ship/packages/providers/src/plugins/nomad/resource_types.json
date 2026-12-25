@@ -1,0 +1,1249 @@
+[
+  {
+    "id": "nomad-cluster",
+    "accountRoot": true,
+    "description": "The Nomad cluster this address reaches: version, region and datacenter, leader and Raft peers, servers, regions, and how many nodes and jobs it runs. The Metrics tab charts scheduler and runtime gauges.",
+    "secretExportTemplates": [
+      {
+        "id": "nomad-addr",
+        "displayName": "Nomad address",
+        "entries": [
+          {
+            "envKey": "NOMAD_ADDR",
+            "outputKey": "address"
+          },
+          {
+            "envKey": "NOMAD_REGION",
+            "outputKey": "region"
+          }
+        ]
+      }
+    ],
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "server",
+    "displayName": "Cluster",
+    "pluralDisplayName": "Clusters",
+    "fields": [
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "datacenter",
+        "label": "Datacenter",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "leader",
+        "label": "Leader",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "raftPeers",
+        "label": "Raft Peers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "servers",
+        "label": "Servers",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "aclEnabled",
+        "label": "ACLs Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodes",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "nodesReady",
+        "label": "Nodes Ready",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobs",
+        "label": "Jobs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobsRunning",
+        "label": "Jobs Running",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobsPending",
+        "label": "Jobs Pending",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "Nomad address",
+        "sensitive": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nomad-namespace",
+    "description": "A namespace jobs, variables and volumes live in. Create, edit its description and metadata, or delete it once it is empty.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Namespace",
+    "pluralDisplayName": "Namespaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "quota",
+        "label": "Quota",
+        "kind": "string",
+        "required": false,
+        "description": "Nomad Enterprise only."
+      },
+      {
+        "key": "meta",
+        "label": "Metadata",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value pairs."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Namespace name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nomad-node-pool",
+    "description": "A node pool: a set of client nodes jobs can be placed on. Create, edit its description, scheduler algorithm and metadata, or delete it (all and default are built in).",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "layers",
+    "displayName": "Node Pool",
+    "pluralDisplayName": "Node Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "schedulerAlgorithm",
+        "label": "Scheduler Algorithm",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["", "binpack", "spread"],
+        "description": "Empty uses the cluster default."
+      },
+      {
+        "key": "meta",
+        "label": "Metadata",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value pairs."
+      },
+      {
+        "key": "nodes",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Node pool name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nomad-node",
+    "description": "A client node: datacenter, class, pool, status, drain and scheduling eligibility, drivers and resources. Drain it, cancel a drain, mark it eligible or ineligible, or purge it once it is down. The Metrics tab shows its CPU, memory and disk use.",
+    "dependsOn": [
+      {
+        "fieldKey": "nodePool",
+        "targetTypeId": "nomad-node-pool",
+        "targetKey": "name",
+        "label": "in"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "down"
+        }
+      ],
+      "reason": "The node is down; purge it once it is not coming back."
+    },
+    "supportsMetrics": true,
+    "supportsDelete": true,
+    "iconKey": "server",
+    "displayName": "Node",
+    "pluralDisplayName": "Nodes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "datacenter",
+        "label": "Datacenter",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodeClass",
+        "label": "Class",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodePool",
+        "label": "Node Pool",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "drain",
+        "label": "Draining",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "eligibility",
+        "label": "Scheduling Eligibility",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Nomad Version",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "drivers",
+        "label": "Healthy Drivers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cpuMhz",
+        "label": "CPU (MHz)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cores",
+        "label": "Cores",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "diskMb",
+        "label": "Disk (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allocations",
+        "label": "Running Allocations",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "Address",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Node name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nomad-job",
+    "description": "A service, batch, system or sysbatch job, periodic or parameterized: status, type, priority, version and task group counts. Run one from HCL, edit and resubmit its specification, stop, start, scale a group, dispatch, force a periodic run, revert to an earlier version, or stop and purge it.",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "nomad-namespace",
+        "targetKey": "name",
+        "label": "in"
+      },
+      {
+        "fieldKey": "nodePool",
+        "targetTypeId": "nomad-node-pool",
+        "targetKey": "name",
+        "label": "on"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "box",
+    "displayName": "Job",
+    "pluralDisplayName": "Jobs",
+    "fields": [
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "id",
+        "label": "ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "statusDescription",
+        "label": "Status Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "datacenters",
+        "label": "Datacenters",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodePool",
+        "label": "Node Pool",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "stopped",
+        "label": "Stopped",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "periodic",
+        "label": "Periodic",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "parameterized",
+        "label": "Parameterized",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "parentId",
+        "label": "Parent Job",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groups",
+        "label": "Task Groups",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "running",
+        "label": "Running",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "queued",
+        "label": "Queued",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "failed",
+        "label": "Failed",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lost",
+        "label": "Lost",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "submitTime",
+        "label": "Submitted",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "id",
+        "label": "Job ID",
+        "sensitive": false
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nomad-allocation",
+    "parentTypeId": "nomad-job",
+    "showInSidebar": true,
+    "description": "A placement of a task group on a node: client and desired status, tasks and restarts, deployment health. Read task logs in the Logs tab, restart its tasks, or stop it so the scheduler replaces it. The Metrics tab shows its CPU and memory.",
+    "dependsOn": [
+      {
+        "fieldKey": "nodeId",
+        "targetTypeId": "nomad-node",
+        "label": "on"
+      }
+    ],
+    "supportsMetrics": true,
+    "iconKey": "cpu",
+    "displayName": "Allocation",
+    "pluralDisplayName": "Allocations",
+    "fields": [
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "id",
+        "label": "ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobId",
+        "label": "Job",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobVersion",
+        "label": "Job Version",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "taskGroup",
+        "label": "Task Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "node",
+        "label": "Node",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "nodeId",
+        "label": "Node ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clientStatus",
+        "label": "Client Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "desiredStatus",
+        "label": "Desired Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tasks",
+        "label": "Tasks",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "restarts",
+        "label": "Restarts",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentHealthy",
+        "label": "Deployment Health",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "modifyTime",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "nomad-deployment",
+    "parentTypeId": "nomad-job",
+    "showInSidebar": true,
+    "description": "A rolling or canary deployment of a job version: status and per-group placed, healthy and unhealthy counts. Promote canaries, pause or resume, or fail it (which rolls back when auto-revert is set).",
+    "iconKey": "rocket",
+    "displayName": "Deployment",
+    "pluralDisplayName": "Deployments",
+    "fields": [
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "id",
+        "label": "ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobId",
+        "label": "Job",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "jobVersion",
+        "label": "Job Version",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "statusDescription",
+        "label": "Status Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groups",
+        "label": "Task Groups",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "desired",
+        "label": "Desired",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "placed",
+        "label": "Placed",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "healthy",
+        "label": "Healthy",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "unhealthy",
+        "label": "Unhealthy",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "canariesPending",
+        "label": "Canaries Awaiting Promotion",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "nomad-variable",
+    "apiDocsUrl": "https://developer.hashicorp.com/nomad/api-docs/variables/variables#create-variable",
+    "description": "A Nomad variable: an encrypted set of key-value items at a path, readable by jobs through templates. The Items tab reveals and edits them; create or delete a variable.",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "nomad-namespace",
+        "targetKey": "name",
+        "label": "in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Variable",
+    "pluralDisplayName": "Variables",
+    "fields": [
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "path",
+        "label": "Path",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keys",
+        "label": "Item Keys",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "items",
+        "label": "Items",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "modifyTime",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "path",
+        "label": "Variable path",
+        "sensitive": false
+      },
+      {
+        "key": "items",
+        "label": "Items (JSON)",
+        "sensitive": true,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "nomad-acl-policy",
+    "description": "An ACL policy. Read and edit its HCL rules, create policies, or delete them.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "ACL Policy",
+    "pluralDisplayName": "ACL Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Policy name",
+        "sensitive": false
+      },
+      {
+        "key": "rules",
+        "label": "Rules (HCL)",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nomad-acl-token",
+    "description": "An ACL token by accessor: type, policies and roles, whether it is global and when it expires. Create one, change its name and policies, or revoke it. Listing tokens needs a management token.",
+    "expiryFields": [
+      {
+        "fieldKey": "expirationTime",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Token expires"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "nomad-management-token",
+        "title": "Management token",
+        "severity": "medium",
+        "category": "credential-age",
+        "conditions": [
+          {
+            "fieldKey": "type",
+            "when": "equals",
+            "value": "management"
+          }
+        ],
+        "reason": "Management tokens bypass every ACL policy. Keep them few and short-lived."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "ACL Token",
+    "pluralDisplayName": "ACL Tokens",
+    "fields": [
+      {
+        "key": "accessorId",
+        "label": "Accessor ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "policies",
+        "label": "Policies",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated policy names."
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "global",
+        "label": "Global",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "expirationTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "accessorId",
+        "label": "Accessor ID",
+        "sensitive": false
+      },
+      {
+        "key": "secretId",
+        "label": "Secret ID",
+        "sensitive": true,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "nomad-volume",
+    "description": "A CSI volume or a dynamic host volume: plugin, provider, access and attachment modes, capacity, health and state. Deregister a CSI volume or delete a host volume.",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "nomad-namespace",
+        "targetKey": "name",
+        "label": "in"
+      },
+      {
+        "fieldKey": "pluginId",
+        "targetTypeId": "nomad-csi-plugin",
+        "label": "via"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "hard-drive",
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "id",
+        "label": "ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "pluginId",
+        "label": "Plugin",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Provider",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "schedulable",
+        "label": "Schedulable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accessMode",
+        "label": "Access Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "attachmentMode",
+        "label": "Attachment Mode",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "capacityBytes",
+        "label": "Capacity (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodeId",
+        "label": "Node",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "health",
+        "label": "Controllers / Nodes Healthy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "nomad-csi-plugin",
+    "description": "A CSI storage plugin and the health of its controller and node instances.",
+    "iconKey": "plug",
+    "displayName": "CSI Plugin",
+    "pluralDisplayName": "CSI Plugins",
+    "fields": [
+      {
+        "key": "id",
+        "label": "ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Provider",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "controllerRequired",
+        "label": "Controller Required",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "controllers",
+        "label": "Controllers Healthy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nodes",
+        "label": "Nodes Healthy",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "nomad-service",
+    "description": "A service registered in Nomad's native service discovery, with its tags and every registered instance (address, port, allocation and node).",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "nomad-namespace",
+        "targetKey": "name",
+        "label": "in"
+      }
+    ],
+    "iconKey": "globe",
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instances",
+        "label": "Instances",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

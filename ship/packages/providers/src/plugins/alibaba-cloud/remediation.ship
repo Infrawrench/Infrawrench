@@ -1,0 +1,150 @@
+import { trim, indexOf, substring, len, contains } from "std/str"
+import { jsonValue } from "std/json"
+import {
+    remediationDateStamp,
+    remediationField,
+    shellQuote
+} from "@infrawrench/ship-plugin-base"
+
+func aliyunCmd(command: string, description: string, destructive: bool) Json {
+    return Json { tool: "aliyun", command, description, destructive }
+}
+
+func regionalRef(resource: Json) Json {
+    ext := trim(resource.text("externalId"))
+    slash := indexOf(ext, "/")
+    id := slash >= 0 ? substring(ext, slash + 1, len(ext)) : ext
+    var region = slash >= 0 ? substring(ext, 0, slash) : ""
+    if region == "" {
+        region = remediationField(resource.get("fields"), "region")
+    }
+    if id == "" || region == "" || contains(id, "/") {
+        return jsonValue(null)
+    }
+    return Json { region, id }
+}
+
+export func alibabaRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    ref := regionalRef(resource)
+    if ref.kind() != "object" { return [] }
+    r := shellQuote(ref.text("region"))
+    id := shellQuote(ref.text("id"))
+    prepaid := remediationField(resource.get("fields"), "chargeType") == "PrePaid"
+    rtId := resource.text("resourceTypeId")
+
+    if kind == "oversized" {
+        targetSize := finding.text("targetSize")
+        if rtId != "ecs-instance" || targetSize == "" { return [] }
+        target := shellQuote(targetSize)
+        resize := prepaid ?
+            aliyunCmd(
+                "aliyun ecs ModifyPrepayInstanceSpec --RegionId " + r + " --InstanceId " + id + " --InstanceType " + target + " --AutoPay true",
+                "Change the subscription instance to " + targetSize + "; the price difference of a downgrade is refunded.",
+                false
+            ) :
+            aliyunCmd(
+                "aliyun ecs ModifyInstanceSpec --RegionId " + r + " --InstanceId " + id + " --InstanceType " + target,
+                "Change the pay-as-you-go instance type to " + targetSize + ".",
+                false
+            )
+        return [
+            aliyunCmd(
+                "aliyun ecs StopInstance --RegionId " + r + " --InstanceId " + id,
+                "Stop the instance; a downgrade needs it stopped, which causes downtime.",
+                false
+            ),
+            resize,
+            aliyunCmd(
+                "aliyun ecs StartInstance --RegionId " + r + " --InstanceId " + id,
+                "Start the instance again; ECS does not restart it on its own.",
+                false
+            )
+        ]
+    }
+
+    if kind == "sleep-schedule" {
+        if rtId == "ecs-instance" {
+            modeSuffix := prepaid ? "" : " --StoppedMode StopCharging"
+            stopDesc := prepaid ?
+                "Stop the instance. A subscription instance is prepaid, so stopping it saves nothing on compute." :
+                "Stop the instance in economical mode, which releases its vCPUs and memory from billing (disks keep billing)."
+            return [
+                aliyunCmd("aliyun ecs StopInstance --RegionId " + r + " --InstanceId " + id + modeSuffix, stopDesc, false),
+                aliyunCmd("aliyun ecs StartInstance --RegionId " + r + " --InstanceId " + id, "Start the instance again.", false)
+            ]
+        }
+        if rtId == "slb" {
+            return [
+                aliyunCmd(
+                    "aliyun slb SetLoadBalancerStatus --RegionId " + r + " --LoadBalancerId " + id + " --LoadBalancerStatus inactive",
+                    "Stop the load balancer forwarding traffic. Alibaba keeps billing a stopped CLB's instance fee until it is released.",
+                    false
+                ),
+                aliyunCmd(
+                    "aliyun slb SetLoadBalancerStatus --RegionId " + r + " --LoadBalancerId " + id + " --LoadBalancerStatus active",
+                    "Start forwarding again.",
+                    false
+                )
+            ]
+        }
+        return []
+    }
+
+    // orphan
+    stamp := remediationDateStamp()
+    if rtId == "ecs-instance" {
+        if prepaid {
+            return [
+                aliyunCmd(
+                    "aliyun ecs ModifyInstanceAutoRenewAttribute --RegionId " + r + " --InstanceId " + id + " --RenewalStatus NotRenewal",
+                    "Turn off renewal so the subscription instance is released when its term ends; a prepaid instance cannot be deleted before then from the CLI.",
+                    false
+                )
+            ]
+        }
+        return [
+            aliyunCmd(
+                "aliyun ecs CreateImage --RegionId " + r + " --InstanceId " + id + " --ImageName " + shellQuote("iw-" + ref.text("id") + "-" + stamp),
+                "Create a custom image of the instance (all its disks) so it can be recreated later.",
+                false
+            ),
+            aliyunCmd(
+                "aliyun ecs DeleteInstance --RegionId " + r + " --InstanceId " + id + " --Force true",
+                "Delete the stopped instance; disks set to delete with it go too.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "disk" {
+        return [
+            aliyunCmd(
+                "aliyun ecs CreateSnapshot --RegionId " + r + " --DiskId " + id + " --SnapshotName " + shellQuote("iw-" + ref.text("id") + "-" + stamp),
+                "Snapshot the disk before deleting it.",
+                false
+            ),
+            aliyunCmd(
+                "aliyun ecs DeleteDisk --RegionId " + r + " --DiskId " + id,
+                "Delete the unattached disk and all of its data.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "eip" {
+        if prepaid { return [] }
+        return [
+            aliyunCmd(
+                "aliyun vpc ReleaseEipAddress --RegionId " + r + " --AllocationId " + id,
+                "Release the unassociated Elastic IP; the address cannot be got back.",
+                true
+            )
+        ]
+    }
+
+    return []
+}

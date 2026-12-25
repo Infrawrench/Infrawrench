@@ -1,0 +1,1717 @@
+import { jsonValue } from "std/json"
+import { fromBase64 } from "std/bytes"
+import {
+    trim, split, join, len, substring, replace, contains, toLower
+} from "std/str"
+import { floor, ceil, round, max, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { numberText } from "std/intl"
+import { dict, sorted, compareText } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    requireListPage,
+    listTruncatedError,
+    withAiCostTags
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    HttpHostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import {
+    inferenceBase,
+    managementBase,
+    keyCannotRead,
+    xaiRequest,
+    xaiPostMultipart
+} from "./api"
+import { managementList, readTokenPages, dedupeByKey } from "./paging"
+import {
+    formatUsd,
+    invoiceStatusDot,
+    mapInvoice,
+    mapSpendingLimit,
+    prepaidBalances
+} from "./billing"
+import {
+    documentStatusDot,
+    documentStatusLabel,
+    mapCollection,
+    mapCollectionDocument,
+    splitDocumentId
+} from "./collections"
+import {
+    fallbackBuiltinVoices,
+    ttsMaxCharacters,
+    sttMaxAudioBytes,
+    batchRequestsPreview,
+    isAudioModel,
+    renderXaiDetail,
+    renderXaiSidebar
+} from "./render"
+
+const AUDIT_PAGE_SIZE = 200
+const AUDIT_MAX_PAGES = 20
+const AUDIT_TRUNCATED_ID = "__truncated__"
+const LIST_PAGE_SIZE = 100
+const LIST_MAX_PAGES = 500
+const VOICE_PAGE_SIZE = 1000
+const VOICE_MAX_PAGES = 50
+const DOCUMENT_MAX_PAGES = 100
+const INVOICE_HISTORY_MONTHS = 24
+const HOUR_MS = 60 * 60 * 1000
+const DAY_MS = 24 * HOUR_MS
+const TOP_LINE_ITEMS = 5
+
+func formatEpochSeconds(val: Json) string {
+    if val.kind() != "number" || val.asNum() == 0 { return "" }
+    return isoFromMillis(val.asNum() * 1000)
+}
+
+func isoDate(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func nextDay(date: string) string {
+    ms := isoMillis(date + "T00:00:00Z")
+    if !finite(ms) { return date }
+    return isoDate(ms + DAY_MS)
+}
+
+func usageTimestamp(ms: number) string {
+    iso := isoFromMillis(ms)
+    return replace(substring(iso, 0, 19), "T", " ")
+}
+
+func fileNameForMime(mimeType: string) string {
+    parts := split(mimeType, ";")
+    base := parts.length > 0 ? toLower(trim(parts[0])) : ""
+    if base == "audio/webm" { return "clip.webm" }
+    if base == "audio/ogg" { return "clip.ogg" }
+    if base == "audio/mp4" { return "clip.mp4" }
+    if base == "audio/mpeg" { return "clip.mp3" }
+    if base == "audio/wav" || base == "audio/x-wav" { return "clip.wav" }
+    if base == "audio/flac" { return "clip.flac" }
+    if base == "audio/aac" { return "clip.aac" }
+    return "clip.bin"
+}
+
+func joinStrings(arr: Json, sep: string) string {
+    if arr.kind() != "array" { return "" }
+    var out: string[] = []
+    for item in arr.list() { out.push(item.asText()) }
+    return join(out, sep)
+}
+
+func makeModel(accountId: string, nowIso: string, id: string, kind: string, extra: Json) Json {
+    fields := Json { modelId: id, kind }.merge(extra)
+    return Json {
+        id: accountId + ":model:" + id,
+        pluginId: "xai",
+        resourceTypeId: "model",
+        accountId,
+        displayName: id,
+        externalId: id,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapBatch(accountId: string, nowIso: string, b: Json) Json {
+    bId := b.text("batch_id")
+    bName := b.text("name")
+    st := b.get("state")
+    return Json {
+        id: accountId + ":batch:" + bId,
+        pluginId: "xai",
+        resourceTypeId: "batch",
+        accountId,
+        displayName: bName != "" ? bName : bId,
+        externalId: bId,
+        fields: Json {
+            batchId: bId,
+            name: bName,
+            createTime: b.text("create_time"),
+            expireTime: b.text("expire_time"),
+            cancelTime: b.text("cancel_time"),
+            cancelMessage: b.text("cancel_by_xai_message"),
+            createApiKeyId: b.text("create_api_key_id"),
+            numRequests: st.kind() == "object" ? st.num("num_requests") : 0,
+            numPending: st.kind() == "object" ? st.num("num_pending") : 0,
+            numSuccess: st.kind() == "object" ? st.num("num_success") : 0,
+            numError: st.kind() == "object" ? st.num("num_error") : 0,
+            numCancelled: st.kind() == "object" ? st.num("num_cancelled") : 0
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapApiKey(accountId: string, nowIso: string, k: Json) Json {
+    id := k.text("apiKeyId")
+    aclsVal := k.get("aclStrings").kind() == "array" ? k.get("aclStrings") : k.get("acl_strings")
+    disVal := k.get("disabled")
+    disabled := (disVal.kind() == "boolean" && disVal.asBool()) || (disVal.kind() == "string" && disVal.asText() == "true")
+    name := k.text("name")
+    redacted := k.text("redactedApiKey")
+    disp := name != "" ? name : (redacted != "" ? redacted : id)
+    return Json {
+        id: accountId + ":api-key:" + id,
+        pluginId: "xai",
+        resourceTypeId: "api-key",
+        accountId,
+        displayName: disp,
+        externalId: id,
+        fields: Json {
+            apiKeyId: id,
+            name,
+            redactedApiKey: redacted,
+            disabled,
+            acls: joinStrings(aclsVal, ", "),
+            qps: k.get("qps").kind() == "number" ? k.num("qps") : 0,
+            qpm: k.get("qpm").kind() == "number" ? k.num("qpm") : 0,
+            tpm: k.text("tpm"),
+            expireTime: k.text("expireTime"),
+            createTime: k.text("createTime"),
+            modifyTime: k.text("modifyTime"),
+            userId: k.text("userId"),
+            teamId: k.text("teamId")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func mapAuditEvent(accountId: string, nowIso: string, e: Json) Json {
+    id := e.text("eventId")
+    user := e.get("user")
+    given := user.kind() == "object" ? user.text("givenName") : ""
+    family := user.kind() == "object" ? user.text("familyName") : ""
+    var nameParts: string[] = []
+    if given != "" { nameParts.push(given) }
+    if family != "" { nameParts.push(family) }
+    desc := e.text("description")
+    return Json {
+        id: accountId + ":audit-event:" + id,
+        pluginId: "xai",
+        resourceTypeId: "audit-event",
+        accountId,
+        displayName: desc != "" ? desc : id,
+        externalId: id,
+        fields: Json {
+            eventId: id,
+            eventTime: e.text("eventTime"),
+            description: desc,
+            userId: user.kind() == "object" ? user.text("userId") : "",
+            userEmail: user.kind() == "object" ? user.text("email") : "",
+            userName: join(nameParts, " ")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func auditTruncationMarker(accountId: string, nowIso: string, fetched: number) Json {
+    note := "Older events not shown; only the " + numberText(fetched, "en-US", "", -1, -1) + " most recent are synced."
+    return Json {
+        id: accountId + ":audit-event:" + AUDIT_TRUNCATED_ID,
+        pluginId: "xai",
+        resourceTypeId: "audit-event",
+        accountId,
+        displayName: note,
+        externalId: AUDIT_TRUNCATED_ID,
+        fields: Json {
+            eventId: "",
+            eventTime: "",
+            description: note,
+            userId: "",
+            userEmail: "",
+            userName: ""
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func teamSpendSeries(usage: Json) Json[] {
+    totalByTs := dict<number>()
+    var totalTsList: number[] = []
+    var items: Json[] = []
+
+    for s in usage.rows("timeSeries") {
+        gLabels := s.rows("groupLabels")
+        gKeys := s.rows("group")
+        label := gLabels.length > 0 ? gLabels[0].asText()
+            : (gKeys.length > 0 ? gKeys[0].asText() : "xAI API")
+        var points: Json[] = []
+        var sum = 0
+        for p in s.rows("dataPoints") {
+            tsStr := p.text("timestamp")
+            if tsStr == "" { continue }
+            tMs := isoMillis(tsStr)
+            if !finite(tMs) { continue }
+            vals := p.rows("values")
+            val := vals.length > 0 ? vals[0].asNum() : 0
+            points.push(Json { timestamp: tMs, value: val })
+            k := "" + tMs
+            if !totalByTs.has(k) {
+                totalTsList.push(tMs)
+                totalByTs.put(k, val)
+            } else {
+                totalByTs.put(k, totalByTs.getOr(k, 0) + val)
+            }
+            sum = sum + val
+        }
+        if sum > 0 {
+            orderedPts := sorted(points, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+            items.push(Json { label, sum, points: orderedPts })
+        }
+    }
+
+    if totalTsList.length == 0 { return [] }
+    orderedTs := sorted(totalTsList, (a: number, b: number) => a - b)
+    var totalPts: Json[] = []
+    for tMs in orderedTs {
+        totalPts.push(Json { timestamp: tMs, value: totalByTs.getOr("" + tMs, 0) })
+    }
+    var out: Json[] = [
+        Json { label: "Total spend", unit: "USD", points: totalPts }
+    ]
+    orderedItems := sorted(items, (a: Json, b: Json) => b.num("sum") - a.num("sum"))
+    var idx = 0
+    for idx < orderedItems.length && idx < TOP_LINE_ITEMS {
+        it := orderedItems[idx]
+        out.push(Json { label: it.text("label"), unit: "USD", points: it.rows("points") })
+        idx = idx + 1
+    }
+    return out
+}
+
+func queryUsageBetweenReq(
+    managementKey: string,
+    caCert: string,
+    teamId: string,
+    startTime: string,
+    endTime: string,
+    timeUnit: string,
+    http: HttpHostServices
+) Json {
+    path := "/v1/billing/teams/" + pathEncode(teamId) + "/usage"
+    body := Json {
+        analyticsRequest: Json {
+            timeRange: Json { startTime, endTime, timezone: "Etc/GMT" },
+            timeUnit,
+            values: [Json { name: "usd", aggregation: "AGGREGATION_SUM" }],
+            groupBy: ["description"],
+            filters: []
+        }
+    }
+    return xaiRequest("xAI Management", managementBase(), managementKey, caCert, path, "POST", Json {}, body, true, http)
+}
+
+func fetchDailyCostRows(
+    managementKey: string,
+    caCert: string,
+    teamId: string,
+    fromDate: string,
+    toDate: string,
+    http: HttpHostServices
+) Json {
+    docPath := "/v1/billing/teams/{team_id}/usage"
+    res := queryUsageBetweenReq(
+        managementKey,
+        caCert,
+        teamId,
+        fromDate + " 00:00:00",
+        nextDay(toDate) + " 00:00:00",
+        "TIME_UNIT_DAY",
+        http
+    )
+    if !res.flag("ok") { return res }
+    series := res.get("body")
+    if series.kind() == "object" && series.flag("limitReached") {
+        if fromDate >= toDate {
+            itemsCount := series.rows("timeSeries").length
+            truncErr := listTruncatedError("xAI Management", docPath, itemsCount, 0, 0)
+            return Json { ok: false, error: truncErr.errorMessage() }
+        }
+        fromMs := isoMillis(fromDate + "T00:00:00Z")
+        toMs := isoMillis(toDate + "T00:00:00Z")
+        days := (toMs - fromMs) / DAY_MS
+        middle := isoDate(fromMs + floor(days / 2) * DAY_MS)
+        leftRes := fetchDailyCostRows(managementKey, caCert, teamId, fromDate, middle, http)
+        if !leftRes.flag("ok") { return leftRes }
+        rightRes := fetchDailyCostRows(managementKey, caCert, teamId, nextDay(middle), toDate, http)
+        if !rightRes.flag("ok") { return rightRes }
+        var combined: Json[] = []
+        for r in leftRes.rows("rows") { combined.push(r) }
+        for r in rightRes.rows("rows") { combined.push(r) }
+        return Json { ok: true, rows: combined }
+    }
+
+    checked := managementList(series, "timeSeries", docPath, ["limitReached"])
+    if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+
+    var rows: Json[] = []
+    for s in checked.rows("items") {
+        gLabels := s.rows("groupLabels")
+        gKeys := s.rows("group")
+        service := gLabels.length > 0 ? gLabels[0].asText()
+            : (gKeys.length > 0 ? gKeys[0].asText() : "xAI API")
+        for point in s.rows("dataPoints") {
+            tsStr := point.text("timestamp")
+            vals := point.rows("values")
+            if tsStr == "" || vals.length == 0 { continue }
+            date := substring(tsStr, 0, 10)
+            if date < fromDate || date > toDate { continue }
+            rows.push(Json {
+                date,
+                service,
+                currency: "USD",
+                amount: vals[0].asNum()
+            })
+        }
+    }
+    return Json { ok: true, rows }
+}
+
+export func createXaiClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    managementKey := credentials.text("managementKey")
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    teamCache := dict<string>()
+
+    infReq := (path: string, method: string, query: Json, body: Json, hasBody: bool) => {
+        return xaiRequest("xAI", inferenceBase(), apiKey, caCert, path, method, query, body, hasBody, http)
+    }
+
+    mgmtReq := (path: string, method: string, query: Json, body: Json, hasBody: bool) => {
+        if managementKey == "" {
+            return Json {
+                ok: false,
+                status: 0,
+                error: "xAI plugin: this operation needs a management key. Add one under the account's credentials (console.x.ai → Settings → Management Keys)."
+            }
+        }
+        return xaiRequest("xAI Management", managementBase(), managementKey, caCert, path, method, query, body, hasBody, http)
+    }
+
+    getTeamId := () => {
+        if teamCache.has("teamId") {
+            return Json { ok: true, teamId: teamCache.getOr("teamId", "") }
+        }
+        if managementKey != "" {
+            vRes := mgmtReq("/auth/management-keys/validation", "GET", Json {}, jsonValue(null), false)
+            if !vRes.flag("ok") { return vRes }
+            vBody := vRes.get("body")
+            tid := vBody.text("scopeId") != "" ? vBody.text("scopeId") : vBody.text("teamId")
+            if tid != "" {
+                teamCache.put("teamId", tid)
+                return Json { ok: true, teamId: tid }
+            }
+        }
+        iRes := infReq("/v1/api-key", "GET", Json {}, jsonValue(null), false)
+        if !iRes.flag("ok") { return iRes }
+        tid := iRes.get("body").text("team_id")
+        if tid == "" {
+            return Json { ok: false, error: "xAI plugin: could not determine the team id for this key" }
+        }
+        teamCache.put("teamId", tid)
+        return Json { ok: true, teamId: tid }
+    }
+
+    listModels := (accountId: string) => {
+        langRes := infReq("/v1/language-models", "GET", Json {}, jsonValue(null), false)
+        if !langRes.flag("ok") { return langRes }
+        langPage := requireListPage(langRes.get("body"), "xAI", "/v1/language-models", "models")
+        if !langPage.flag("ok") { return Json { ok: false, error: langPage.text("error") } }
+
+        var imgItems: Json[] = []
+        imgRes := infReq("/v1/image-generation-models", "GET", Json {}, jsonValue(null), false)
+        if imgRes.flag("ok") {
+            imgPage := requireListPage(imgRes.get("body"), "xAI", "/v1/image-generation-models", "models")
+            if !imgPage.flag("ok") { return Json { ok: false, error: imgPage.text("error") } }
+            imgItems = imgPage.rows("items")
+        } else if !keyCannotRead(imgRes) {
+            return imgRes
+        }
+
+        var vidItems: Json[] = []
+        vidRes := infReq("/v1/video-generation-models", "GET", Json {}, jsonValue(null), false)
+        if vidRes.flag("ok") {
+            vidPage := requireListPage(vidRes.get("body"), "xAI", "/v1/video-generation-models", "models")
+            if !vidPage.flag("ok") { return Json { ok: false, error: vidPage.text("error") } }
+            vidItems = vidPage.rows("items")
+        } else if !keyCannotRead(vidRes) {
+            return vidRes
+        }
+
+        var embItems: Json[] = []
+        embRes := infReq("/v1/embedding-models", "GET", Json {}, jsonValue(null), false)
+        if embRes.flag("ok") {
+            embPage := requireListPage(embRes.get("body"), "xAI", "/v1/embedding-models", "models")
+            if !embPage.flag("ok") { return Json { ok: false, error: embPage.text("error") } }
+            embItems = embPage.rows("items")
+        } else if !keyCannotRead(embRes) {
+            return embRes
+        }
+
+        nowIso := isoFromMillis(now())
+        var rows: Json[] = []
+
+        for m in langPage.rows("items") {
+            caps := m.get("capabilities")
+            rows.push(makeModel(accountId, nowIso, m.text("id"), "language", Json {
+                ownedBy: m.text("owned_by"),
+                version: m.text("version"),
+                fingerprint: m.text("fingerprint"),
+                aliases: joinStrings(m.get("aliases"), ", "),
+                inputModalities: joinStrings(m.get("input_modalities"), ", "),
+                outputModalities: joinStrings(m.get("output_modalities"), ", "),
+                created: formatEpochSeconds(m.get("created")),
+                longContextThreshold: m.num("long_context_threshold"),
+                promptTextTokenPrice: m.num("prompt_text_token_price"),
+                completionTextTokenPrice: m.num("completion_text_token_price"),
+                cachedPromptTextTokenPrice: m.num("cached_prompt_text_token_price"),
+                promptTextTokenPriceLongContext: m.num("prompt_text_token_price_long_context"),
+                completionTextTokenPriceLongContext: m.num("completion_text_token_price_long_context"),
+                cachedPromptTextTokenPriceLongContext: m.num("cached_prompt_text_token_price_long_context"),
+                promptImageTokenPrice: m.num("prompt_image_token_price"),
+                searchPrice: m.num("search_price"),
+                reasoningEfforts: caps.kind() == "object" ? joinStrings(caps.get("reasoning_effort"), ", ") : "",
+                defaultReasoningEffort: caps.kind() == "object" ? caps.text("default_reasoning_effort") : ""
+            }))
+        }
+
+        for m in imgItems {
+            pricing := m.get("pricing")
+            tiers := (pricing.kind() == "array" && pricing.list().length > 0) ? pricing.encode() : ""
+            rows.push(makeModel(accountId, nowIso, m.text("id"), "image-generation", Json {
+                ownedBy: m.text("owned_by"),
+                version: m.text("version"),
+                fingerprint: m.text("fingerprint"),
+                aliases: joinStrings(m.get("aliases"), ", "),
+                inputModalities: joinStrings(m.get("input_modalities"), ", "),
+                outputModalities: joinStrings(m.get("output_modalities"), ", "),
+                created: formatEpochSeconds(m.get("created")),
+                imagePrice: m.num("image_price"),
+                maxPromptLength: m.num("max_prompt_length"),
+                imagePricingTiers: tiers
+            }))
+        }
+
+        for m in vidItems {
+            rows.push(makeModel(accountId, nowIso, m.text("id"), "video-generation", Json {
+                ownedBy: m.text("owned_by"),
+                version: m.text("version"),
+                fingerprint: m.text("fingerprint"),
+                aliases: joinStrings(m.get("aliases"), ", "),
+                inputModalities: joinStrings(m.get("input_modalities"), ", "),
+                outputModalities: joinStrings(m.get("output_modalities"), ", "),
+                created: formatEpochSeconds(m.get("created"))
+            }))
+        }
+
+        for m in embItems {
+            rows.push(makeModel(accountId, nowIso, m.text("id"), "embedding", Json {
+                ownedBy: m.text("owned_by"),
+                version: m.text("version"),
+                fingerprint: m.text("fingerprint"),
+                aliases: joinStrings(m.get("aliases"), ", "),
+                inputModalities: joinStrings(m.get("input_modalities"), ", "),
+                outputModalities: joinStrings(m.get("output_modalities"), ", "),
+                created: formatEpochSeconds(m.get("created")),
+                promptTextTokenPrice: m.num("prompt_text_token_price"),
+                promptImageTokenPrice: m.num("prompt_image_token_price")
+            }))
+        }
+
+        return Json { ok: true, items: rows }
+    }
+
+    listFiles := (accountId: string, maxPages: number, partial: bool) => {
+        nowIso := isoFromMillis(now())
+        path := "/v1/files"
+        pRes := readTokenPages("xAI", path, LIST_PAGE_SIZE, maxPages, partial, (token: string) => {
+            var q = Json { limit: LIST_PAGE_SIZE, order: "desc", sort_by: "created_at" }
+            if token != "" { q = q.set("pagination_token", jsonValue(token)) }
+            res := infReq(path, "GET", q, jsonValue(null), false)
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            checked := requireListPage(body, "xAI", path, "data")
+            if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+            return Json {
+                ok: true,
+                rows: checked.rows("items"),
+                next: body.text("pagination_token"),
+                hasMoreDefined: false
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var out: Json[] = []
+        for fItem in pRes.rows("items") {
+            fId := fItem.text("id")
+            fName := fItem.text("filename")
+            out.push(Json {
+                id: accountId + ":file:" + fId,
+                pluginId: "xai",
+                resourceTypeId: "file",
+                accountId,
+                displayName: fName != "" ? fName : fId,
+                externalId: fId,
+                fields: Json {
+                    fileId: fId,
+                    filename: fName,
+                    bytes: fItem.num("bytes"),
+                    purpose: fItem.text("purpose"),
+                    createdAt: formatEpochSeconds(fItem.get("created_at")),
+                    expiresAt: formatEpochSeconds(fItem.get("expires_at")),
+                    publicUrl: fItem.text("public_url"),
+                    publicUrlExpiresAt: formatEpochSeconds(fItem.get("public_url_expires_at"))
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                createdAt: nowIso,
+                updatedAt: nowIso
+            })
+        }
+        return Json { ok: true, items: dedupeByKey(out, "id") }
+    }
+
+    listBatches := (accountId: string) => {
+        nowIso := isoFromMillis(now())
+        path := "/v1/batches"
+        pRes := readTokenPages("xAI", path, LIST_PAGE_SIZE, LIST_MAX_PAGES, false, (token: string) => {
+            var q = Json { limit: LIST_PAGE_SIZE }
+            if token != "" { q = q.set("pagination_token", jsonValue(token)) }
+            res := infReq(path, "GET", q, jsonValue(null), false)
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            checked := requireListPage(body, "xAI", path, "batches")
+            if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+            return Json {
+                ok: true,
+                rows: checked.rows("items"),
+                next: body.text("pagination_token"),
+                hasMoreDefined: false
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var out: Json[] = []
+        for b in pRes.rows("items") {
+            out.push(mapBatch(accountId, nowIso, b))
+        }
+        return Json { ok: true, items: dedupeByKey(out, "id") }
+    }
+
+    fetchBuiltInVoices := () => {
+        path := "/v1/tts/voices"
+        res := infReq(path, "GET", Json {}, jsonValue(null), false)
+        if !res.flag("ok") {
+            if keyCannotRead(res) {
+                return Json { ok: true, voices: fallbackBuiltinVoices() }
+            }
+            return res
+        }
+        checked := requireListPage(res.get("body"), "xAI", path, "voices")
+        if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+        items := checked.rows("items")
+        return Json { ok: true, voices: items.length > 0 ? items : fallbackBuiltinVoices() }
+    }
+
+    fetchCustomVoices := (maxPages: number, partial: bool) => {
+        path := "/v1/custom-voices"
+        pRes := readTokenPages("xAI", path, VOICE_PAGE_SIZE, maxPages, partial, (token: string) => {
+            var q = Json { limit: VOICE_PAGE_SIZE }
+            if token != "" { q = q.set("pagination_token", jsonValue(token)) }
+            res := infReq(path, "GET", q, jsonValue(null), false)
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            checked := requireListPage(body, "xAI", path, "voices")
+            if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+            return Json {
+                ok: true,
+                rows: checked.rows("items"),
+                next: body.text("pagination_token"),
+                hasMoreDefined: false
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        return Json { ok: true, voices: dedupeByKey(pRes.rows("items"), "voice_id") }
+    }
+
+    listVoices := (accountId: string) => {
+        bRes := fetchBuiltInVoices()
+        if !bRes.flag("ok") { return bRes }
+        cRes := fetchCustomVoices(VOICE_MAX_PAGES, false)
+        if !cRes.flag("ok") { return cRes }
+        nowIso := isoFromMillis(now())
+        var rows: Json[] = []
+        for v in bRes.rows("voices") {
+            vId := v.text("voice_id")
+            vName := v.text("name")
+            rows.push(Json {
+                id: accountId + ":custom-voice:" + vId,
+                pluginId: "xai",
+                resourceTypeId: "custom-voice",
+                accountId,
+                displayName: vName != "" ? vName : vId,
+                externalId: vId,
+                fields: Json {
+                    voiceId: vId,
+                    name: vName,
+                    builtIn: true,
+                    description: "",
+                    gender: "",
+                    accent: "",
+                    age: "",
+                    language: v.text("language"),
+                    useCase: "",
+                    tone: "",
+                    createdAt: ""
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                createdAt: nowIso,
+                updatedAt: nowIso
+            })
+        }
+        for v in cRes.rows("voices") {
+            vId := v.text("voice_id")
+            vName := v.text("name")
+            rows.push(Json {
+                id: accountId + ":custom-voice:" + vId,
+                pluginId: "xai",
+                resourceTypeId: "custom-voice",
+                accountId,
+                displayName: vName != "" ? vName : vId,
+                externalId: vId,
+                fields: Json {
+                    voiceId: vId,
+                    name: vName,
+                    builtIn: false,
+                    description: v.text("description"),
+                    gender: v.text("gender"),
+                    accent: v.text("accent"),
+                    age: v.text("age"),
+                    language: v.text("language"),
+                    useCase: v.text("use_case"),
+                    tone: v.text("tone"),
+                    createdAt: v.text("created_at")
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                createdAt: nowIso,
+                updatedAt: nowIso
+            })
+        }
+        return Json { ok: true, items: rows }
+    }
+
+    listApiKeys := (accountId: string) => {
+        tRes := getTeamId()
+        if !tRes.flag("ok") { return tRes }
+        nowIso := isoFromMillis(now())
+        path := "/auth/teams/" + pathEncode(tRes.text("teamId")) + "/api-keys"
+        pRes := readTokenPages("xAI Management", path, LIST_PAGE_SIZE, LIST_MAX_PAGES, false, (token: string) => {
+            var q = Json { pageSize: LIST_PAGE_SIZE }
+            if token != "" { q = q.set("paginationToken", jsonValue(token)) }
+            res := mgmtReq(path, "GET", q, jsonValue(null), false)
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            checked := managementList(body, "apiKeys", path, ["paginationToken"])
+            if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+            return Json {
+                ok: true,
+                rows: checked.rows("items"),
+                next: body.text("paginationToken"),
+                hasMoreDefined: false
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var out: Json[] = []
+        for kItem in pRes.rows("items") {
+            out.push(mapApiKey(accountId, nowIso, kItem))
+        }
+        return Json { ok: true, items: dedupeByKey(out, "id") }
+    }
+
+    listAuditEvents := (accountId: string) => {
+        tRes := getTeamId()
+        if !tRes.flag("ok") { return tRes }
+        nowIso := isoFromMillis(now())
+        path := "/audit/teams/" + pathEncode(tRes.text("teamId")) + "/events"
+        var out: Json[] = []
+        var token = ""
+        var seenToken = ""
+        var page = 0
+        for page < AUDIT_MAX_PAGES {
+            var q = Json { pageSize: AUDIT_PAGE_SIZE, orderBy: "TIME_DESCENDING" }
+            if token != "" { q = q.set("pageToken", jsonValue(token)) }
+            res := mgmtReq(path, "GET", q, jsonValue(null), false)
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            checked := managementList(body, "events", path, ["nextPageToken"])
+            if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+            for e in checked.rows("items") {
+                out.push(mapAuditEvent(accountId, nowIso, e))
+            }
+            nextTok := body.text("nextPageToken")
+            token = nextTok
+            if token == "" || token == seenToken { break }
+            seenToken = token
+            page = page + 1
+        }
+        if token != "" {
+            out.push(auditTruncationMarker(accountId, nowIso, out.length))
+        }
+        return Json { ok: true, items: dedupeByKey(out, "id") }
+    }
+
+    listSkills := (accountId: string) => {
+        nowIso := isoFromMillis(now())
+        path := "/v1/skills"
+        pRes := readTokenPages("xAI", path, LIST_PAGE_SIZE, LIST_MAX_PAGES, false, (after: string) => {
+            var q = Json { limit: LIST_PAGE_SIZE, order: "desc" }
+            if after != "" { q = q.set("after", jsonValue(after)) }
+            res := infReq(path, "GET", q, jsonValue(null), false)
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            checked := requireListPage(body, "xAI", path, "data")
+            if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+            return Json {
+                ok: true,
+                rows: checked.rows("items"),
+                next: body.text("last_id"),
+                hasMoreDefined: true,
+                hasMore: body.flag("has_more")
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var out: Json[] = []
+        for sItem in pRes.rows("items") {
+            sId := sItem.text("id")
+            sName := sItem.text("name")
+            createdAt := formatEpochSeconds(sItem.get("created_at"))
+            out.push(Json {
+                id: accountId + ":skill:" + sId,
+                pluginId: "xai",
+                resourceTypeId: "skill",
+                accountId,
+                displayName: sName != "" ? sName : sId,
+                externalId: sId,
+                fields: Json {
+                    skillId: sId,
+                    name: sName,
+                    description: sItem.text("description"),
+                    defaultVersion: sItem.text("default_version"),
+                    latestVersion: sItem.text("latest_version"),
+                    createdAt
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                createdAt: createdAt != "" ? createdAt : nowIso,
+                updatedAt: nowIso
+            })
+        }
+        return Json { ok: true, items: dedupeByKey(out, "id") }
+    }
+
+    fetchCollections := (maxPages: number, partial: bool) => {
+        path := "/v1/collections"
+        pRes := readTokenPages("xAI Management", path, LIST_PAGE_SIZE, maxPages, partial, (token: string) => {
+            var q = Json { limit: LIST_PAGE_SIZE }
+            if token != "" { q = q.set("pagination_token", jsonValue(token)) }
+            res := mgmtReq(path, "GET", q, jsonValue(null), false)
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            checked := managementList(body, "collections", path, ["pagination_token"])
+            if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+            return Json {
+                ok: true,
+                rows: checked.rows("items"),
+                next: body.text("pagination_token"),
+                hasMoreDefined: false
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var nonEmpty: Json[] = []
+        for c in pRes.rows("items") {
+            if c.text("collection_id") != "" { nonEmpty.push(c) }
+        }
+        return Json { ok: true, collections: dedupeByKey(nonEmpty, "collection_id") }
+    }
+
+    listCollections := (accountId: string) => {
+        cRes := fetchCollections(LIST_MAX_PAGES, false)
+        if !cRes.flag("ok") { return cRes }
+        nowIso := isoFromMillis(now())
+        var out: Json[] = []
+        for c in cRes.rows("collections") {
+            out.push(mapCollection(accountId, nowIso, c))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    fetchCollectionDocuments := (collectionId: string) => {
+        path := "/v1/collections/" + pathEncode(collectionId) + "/documents"
+        return readTokenPages("xAI Management", path, LIST_PAGE_SIZE, DOCUMENT_MAX_PAGES, false, (token: string) => {
+            var q = Json { limit: LIST_PAGE_SIZE }
+            if token != "" { q = q.set("pagination_token", jsonValue(token)) }
+            res := mgmtReq(path, "GET", q, jsonValue(null), false)
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            checked := managementList(body, "documents", path, ["pagination_token"])
+            if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+            return Json {
+                ok: true,
+                rows: checked.rows("items"),
+                next: body.text("pagination_token"),
+                hasMoreDefined: false
+            }
+        })
+    }
+
+    listCollectionDocuments := (accountId: string) => {
+        cRes := fetchCollections(LIST_MAX_PAGES, false)
+        if !cRes.flag("ok") { return cRes }
+        nowIso := isoFromMillis(now())
+        var out: Json[] = []
+        for c in cRes.rows("collections") {
+            if c.get("documents_count").kind() == "number" && c.num("documents_count") == 0 {
+                continue
+            }
+            cId := c.text("collection_id")
+            colInfo := Json { id: cId, name: c.text("collection_name") }
+            dRes := fetchCollectionDocuments(cId)
+            if !dRes.flag("ok") { return dRes }
+            for doc in dRes.rows("items") {
+                mapped := mapCollectionDocument(accountId, nowIso, colInfo, doc)
+                if mapped.present() { out.push(mapped) }
+            }
+        }
+        return Json { ok: true, items: dedupeByKey(out, "id") }
+    }
+
+    listInvoices := (accountId: string) => {
+        tRes := getTeamId()
+        if !tRes.flag("ok") { return tRes }
+        nowIso := isoFromMillis(now())
+        curYear := parseNumber(substring(nowIso, 0, 4))
+        curMonth := parseNumber(substring(nowIso, 5, 7))
+        totalMonths := curYear * 12 + (curMonth - 1) - INVOICE_HISTORY_MONTHS
+        sinceYear := floor(totalMonths / 12)
+        sinceMonth := (totalMonths % 12) + 1
+        path := "/v1/billing/teams/" + pathEncode(tRes.text("teamId")) + "/invoices"
+        res := mgmtReq(path, "GET", Json { "since.year": sinceYear, "since.month": sinceMonth }, jsonValue(null), false)
+        if !res.flag("ok") { return res }
+        checked := managementList(res.get("body"), "invoices", path, [])
+        if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+        var out: Json[] = []
+        for inv in checked.rows("items") {
+            if inv.text("invoiceId") == "" { continue }
+            out.push(mapInvoice(accountId, nowIso, inv))
+        }
+        ordered := sorted(out, (a: Json, b: Json) => compareText(b.get("fields").text("createTime"), a.get("fields").text("createTime")))
+        return Json { ok: true, items: ordered }
+    }
+
+    listSpendingLimit := (accountId: string) => {
+        tRes := getTeamId()
+        if !tRes.flag("ok") { return tRes }
+        tidEnc := pathEncode(tRes.text("teamId"))
+        lRes := mgmtReq("/v1/billing/teams/" + tidEnc + "/postpaid/spending-limits", "GET", Json {}, jsonValue(null), false)
+        if !lRes.flag("ok") { return lRes }
+        pRes := mgmtReq("/v1/billing/teams/" + tidEnc + "/postpaid/invoice/preview", "GET", Json {}, jsonValue(null), false)
+        preview := pRes.flag("ok") ? pRes.get("body") : jsonValue(null)
+        limitsBody := lRes.get("body")
+        limits := limitsBody.kind() == "object" && limitsBody.get("spendingLimits").kind() == "object"
+            ? limitsBody.get("spendingLimits")
+            : Json {}
+        return Json { ok: true, items: [mapSpendingLimit(accountId, isoFromMillis(now()), limits, preview)] }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "model" { return listModels(accountId) }
+        if typeId == "file" { return listFiles(accountId, LIST_MAX_PAGES, false) }
+        if typeId == "batch" { return listBatches(accountId) }
+        if typeId == "custom-voice" { return listVoices(accountId) }
+        if typeId == "api-key" { return managementKey != "" ? listApiKeys(accountId) : Json { ok: true, items: [] } }
+        if typeId == "audit-event" { return managementKey != "" ? listAuditEvents(accountId) : Json { ok: true, items: [] } }
+        if typeId == "skill" { return listSkills(accountId) }
+        if typeId == "collection" { return managementKey != "" ? listCollections(accountId) : Json { ok: true, items: [] } }
+        if typeId == "collection-document" { return managementKey != "" ? listCollectionDocuments(accountId) : Json { ok: true, items: [] } }
+        if typeId == "invoice" { return managementKey != "" ? listInvoices(accountId) : Json { ok: true, items: [] } }
+        if typeId == "spending-limit" { return managementKey != "" ? listSpendingLimit(accountId) : Json { ok: true, items: [] } }
+        return Json { ok: false, error: "xAI plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    speechVoiceOptions := () => {
+        bRes := fetchBuiltInVoices()
+        builtIn := bRes.flag("ok") ? bRes.rows("voices") : fallbackBuiltinVoices()
+        cRes := fetchCustomVoices(10, true)
+        custom := cRes.flag("ok") ? cRes.rows("voices") : []
+        var opts: Json[] = []
+        for v in builtIn {
+            vId := v.text("voice_id")
+            vName := v.text("name")
+            lang := v.text("language")
+            opts.push(Json {
+                id: vId,
+                label: vName != "" ? vName : vId,
+                description: lang != "" ? "Built-in · " + lang : "Built-in"
+            })
+        }
+        for v in custom {
+            vId := v.text("voice_id")
+            vName := v.text("name")
+            var bits: string[] = []
+            if v.text("gender") != "" { bits.push(v.text("gender")) }
+            if v.text("accent") != "" { bits.push(v.text("accent")) }
+            if v.text("tone") != "" { bits.push(v.text("tone")) }
+            if v.text("language") != "" { bits.push(v.text("language")) }
+            desc := bits.length > 0 ? "Custom · " + join(bits, " · ") : "Custom"
+            opts.push(Json {
+                id: vId,
+                label: vName != "" ? vName : vId,
+                description: desc
+            })
+        }
+        return opts
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        lRes := listResourcesInternal(typeId, accountId)
+        if !lRes.flag("ok") { return lRes }
+        var found = jsonValue(null)
+        for r in lRes.rows("items") {
+            if r.text("id") == resourceId { found = r; break }
+        }
+        if !found.present() {
+            return Json { ok: false, error: "xAI plugin: resource " + typeId + "/" + resourceId + " not found" }
+        }
+        if typeId == "custom-voice" || (typeId == "model" && isAudioModel(found)) {
+            voices := speechVoiceOptions()
+            outs := found.get("resolvedOutputs").set("__voices__", jsonValue(jsonValue(voices).encode()))
+            found = found.set("resolvedOutputs", outs)
+        }
+        if typeId == "batch" {
+            bId := found.text("externalId")
+            rRes := infReq("/v1/batches/" + pathEncode(bId) + "/requests", "GET", Json { limit: batchRequestsPreview() }, jsonValue(null), false)
+            if rRes.flag("ok") {
+                reqs := rRes.get("body").rows("batch_request_metadata")
+                outs := found.get("resolvedOutputs").set("__requests__", jsonValue(jsonValue(reqs).encode()))
+                found = found.set("resolvedOutputs", outs)
+            }
+        }
+        return Json { ok: true, item: found }
+    }
+
+    // ── Exported client capabilities & PluginClient ─────────────────────────
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("synthesizeSpeech", (args: Json[]) => {
+        payload := args.length > 3 ? args[3] : (args.length > 0 ? args[0] : Json {})
+        rawText := payload.text("text")
+        text := len(rawText) > ttsMaxCharacters() ? substring(rawText, 0, ttsMaxCharacters()) : rawText
+        voiceId := payload.text("voiceId") != "" ? payload.text("voiceId") : "eve"
+        language := payload.text("modelId") != "" ? payload.text("modelId") : "auto"
+        started := now()
+
+        res := infReq("/v1/tts", "POST", Json {}, Json {
+            text,
+            voice_id: voiceId,
+            language,
+            output_format: Json { codec: "mp3", sample_rate: 24000, bit_rate: 128000 }
+        }, true)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        body := res.get("body")
+        elapsed := now() - started
+        duration := body.num("duration")
+        var summaryParts: string[] = [numberText(len(text), "en-US", "", -1, -1) + " characters"]
+        if duration > 0 { summaryParts.push(fixed(duration, 2) + "s audio") }
+        summaryParts.push("voice " + voiceId)
+        summaryParts.push("" + elapsed + " ms")
+
+        ct := body.text("content_type") != "" ? body.text("content_type") : "audio/mpeg"
+        return ClientReply.Ok(Json {
+            audioBase64: body.text("audio"),
+            mimeType: ct,
+            fileName: "xai-" + voiceId + ".mp3",
+            summary: join(summaryParts, " · "),
+            characters: len(text)
+        })
+    })
+
+    capabilities.put("transcribeAudio", (args: Json[]) => {
+        payload := args.length > 3 ? args[3] : (args.length > 0 ? args[0] : Json {})
+        b64 := payload.text("audioBase64")
+        bytes := fromBase64(b64)
+        byteLen := bytes.present() ? bytes.size() : 0
+        if byteLen > sttMaxAudioBytes() {
+            return ClientReply.Err("xAI plugin: clip is " + fixed(byteLen / 1024 / 1024, 1) + " MB, over the " + (sttMaxAudioBytes() / 1024 / 1024) + " MB limit", 0)
+        }
+
+        var parts: Json[] = []
+        lang := payload.text("language")
+        if lang != "" && lang != "auto" {
+            parts.push(Json { kind: "field", name: "language", value: lang })
+            parts.push(Json { kind: "field", name: "format", value: "true" })
+        }
+        parts.push(Json { kind: "field", name: "diarize", value: "true" })
+        mimeType := payload.text("mimeType") != "" ? payload.text("mimeType") : "application/octet-stream"
+        fileName := payload.text("fileName") != "" ? payload.text("fileName") : fileNameForMime(mimeType)
+        parts.push(Json {
+            kind: "file",
+            name: "file",
+            fileName,
+            contentType: mimeType,
+            dataBase64: b64
+        })
+
+        started := now()
+        res := xaiPostMultipart(apiKey, caCert, "/v1/stt", parts, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        body := res.get("body")
+        elapsed := now() - started
+
+        var words: Json[] = []
+        var confSum = 0
+        var confCount = 0
+        for w in body.rows("words") {
+            var item = Json { text: w.text("text") }
+            if w.get("start").kind() == "number" { item = item.set("start", w.get("start")) }
+            if w.get("end").kind() == "number" { item = item.set("end", w.get("end")) }
+            if w.get("speaker").kind() == "number" {
+                item = item.set("speaker", jsonValue("Speaker " + (w.num("speaker") + 1)))
+            }
+            if w.get("confidence").kind() == "number" {
+                confSum = confSum + w.num("confidence")
+                confCount = confCount + 1
+            }
+            words.push(item)
+        }
+
+        durVal := body.get("duration")
+        hasDur := durVal.kind() == "number"
+        var summaryParts: string[] = []
+        if hasDur && durVal.asNum() > 0 { summaryParts.push(fixed(durVal.asNum(), 2) + "s audio") }
+        summaryParts.push(fixed(byteLen / 1024, 0) + " KB uploaded")
+        if words.length > 0 { summaryParts.push("" + words.length + " words") }
+        summaryParts.push("" + elapsed + " ms")
+
+        var out = Json {
+            text: body.text("text"),
+            summary: join(summaryParts, " · ")
+        }
+        if body.text("language") != "" { out = out.set("language", jsonValue(body.text("language"))) }
+        if hasDur { out = out.set("durationSeconds", durVal) }
+        if confCount > 0 { out = out.set("confidence", jsonValue(confSum / confCount)) }
+        if words.length > 0 { out = out.set("words", jsonValue(words)) }
+        return ClientReply.Ok(out)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.rows("items")))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            val := res.get("item").get("fields").get(outputKey)
+            if val.exists() { return ClientReply.Ok(jsonValue(val.asText())) }
+            return ClientReply.Err("xAI plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resObj := opts.get("resource")
+            var typeId = opts.text("resourceTypeId")
+            if typeId == "" { typeId = opts.text("typeId") }
+            if typeId == "" { typeId = resObj.text("resourceTypeId") }
+            var resourceId = opts.text("resourceId")
+            if resourceId == "" { resourceId = opts.text("id") }
+            if resourceId == "" { resourceId = resObj.text("id") }
+            accountId := opts.text("accountId")
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("item").get("fields")
+
+            if typeId == "model" {
+                inp := f.get("prompt").exists() ? f.text("prompt") : f.text("inputModalities")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Kind", value: f.text("kind") },
+                    Json { label: "Owner", value: f.text("ownedBy") },
+                    Json { label: "Input", value: inp }
+                ]))
+            }
+            if typeId == "batch" {
+                errored := f.num("numError")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Requests", value: "" + f.num("numRequests") },
+                    Json { label: "Succeeded", value: "" + f.num("numSuccess") },
+                    Json { label: "Errored", value: "" + errored, variant: errored > 0 ? "status-error" : "default" }
+                ]))
+            }
+            if typeId == "custom-voice" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Voice ID", value: f.text("voiceId") },
+                    Json { label: "Source", value: f.flag("builtIn") ? "Built-in" : "Custom" }
+                ]))
+            }
+            if typeId == "collection" {
+                emb := f.text("embeddingModel") != "" ? f.text("embeddingModel") : "default"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Documents", value: numberText(f.num("documentsCount"), "en-US", "", -1, -1) },
+                    Json { label: "Embedding", value: emb }
+                ]))
+            }
+            if typeId == "collection-document" {
+                status := f.text("status")
+                dot := documentStatusDot(status)
+                variant := dot == "healthy" ? "status-healthy" : (dot == "error" ? "status-error" : "default")
+                col := f.text("collectionName") != "" ? f.text("collectionName") : f.text("collectionId")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: documentStatusLabel(status), variant },
+                    Json { label: "Collection", value: col }
+                ]))
+            }
+            if typeId == "invoice" {
+                status := f.text("status")
+                dot := invoiceStatusDot(status)
+                variant := dot == "healthy" ? "status-healthy"
+                    : (dot == "error" ? "status-error" : (dot == "degraded" ? "status-degraded" : "default"))
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Total", value: formatUsd(f.num("total")) },
+                    Json { label: "Status", value: status != "" ? status : "unknown", variant }
+                ]))
+            }
+            if typeId == "spending-limit" {
+                spend := f.num("currentSpend")
+                eff := f.num("effectiveLimit")
+                limit := eff > 0 ? eff : f.num("softLimit")
+                prepaidLeft := max(0, f.num("prepaidCredits") - f.num("prepaidCreditsUsed"))
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "This period", value: formatUsd(spend) },
+                    Json { label: "Limit", value: formatUsd(limit), variant: (limit > 0 && spend >= limit * 0.9) ? "status-degraded" : "default" },
+                    Json { label: "Prepaid left", value: formatUsd(prepaidLeft) }
+                ]))
+            }
+            if typeId == "skill" {
+                ver := f.text("latestVersion") != "" ? f.text("latestVersion") : "1"
+                return ClientReply.Ok(jsonValue([Json { label: "Version", value: ver }]))
+            }
+            if typeId == "api-key" {
+                disabled := f.flag("disabled")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Key", value: f.text("redactedApiKey") },
+                    Json { label: "Status", value: disabled ? "disabled" : "active", variant: disabled ? "status-degraded" : "status-healthy" }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchCreditBalance: (_opts: Json) => {
+            if managementKey == "" {
+                return ClientReply.Err("xAI reports prepaid credit only through its Management API. Add a management key to this account to track the balance.", 0)
+            }
+            tRes := getTeamId()
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            pRes := mgmtReq("/v1/billing/teams/" + pathEncode(tRes.text("teamId")) + "/postpaid/invoice/preview", "GET", Json {}, jsonValue(null), false)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(jsonValue(prepaidBalances(pRes.get("body"))))
+        },
+        fetchCostData: (opts: Json) => {
+            dateRange := opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("costRange").kind() == "object"
+                    ? opts.get("costRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            if managementKey == "" {
+                return ClientReply.Err("xAI billing needs a management key. Add one to this account to collect usage and spend.", 0)
+            }
+            tRes := getTeamId()
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            dRes := fetchDailyCostRows(managementKey, caCert, tRes.text("teamId"), dateRange.text("fromDate"), dateRange.text("toDate"), http)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            var tagged: Json[] = []
+            for r in dRes.rows("rows") {
+                tagged.push(withAiCostTags(r, Json { provider: "xai" }))
+            }
+            return ClientReply.Ok(jsonValue(tagged))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resObj := opts.get("resource")
+            var typeId = opts.text("resourceTypeId")
+            if typeId == "" { typeId = opts.text("typeId") }
+            if typeId == "" { typeId = resObj.text("resourceTypeId") }
+            var resourceId = opts.text("resourceId")
+            if resourceId == "" { resourceId = opts.text("id") }
+            if resourceId == "" { resourceId = resObj.text("id") }
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if (typeId != "model" && typeId != "spending-limit") || managementKey == "" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            tRes := getTeamId()
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            endMs := timeRange.kind() == "object" && timeRange.num("endMs") > 0 ? timeRange.num("endMs") : now()
+            startMs := timeRange.kind() == "object" && timeRange.num("startMs") > 0 ? timeRange.num("startMs") : endMs - 30 * DAY_MS
+            hourly := endMs - startMs <= 2 * DAY_MS
+            bucket := hourly ? HOUR_MS : DAY_MS
+            fromMs := floor(startMs / bucket) * bucket
+            toMs := max(ceil(endMs / bucket) * bucket, fromMs + bucket)
+            uRes := queryUsageBetweenReq(
+                managementKey,
+                caCert,
+                tRes.text("teamId"),
+                usageTimestamp(fromMs),
+                usageTimestamp(toMs),
+                hourly ? "TIME_UNIT_HOUR" : "TIME_UNIT_DAY",
+                http
+            )
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            usage := uRes.get("body")
+            if typeId == "spending-limit" {
+                return ClientReply.Ok(jsonValue(teamSpendSeries(usage)))
+            }
+            modelId := externalIdOf(resourceId)
+            byTs := dict<number>()
+            var tsList: number[] = []
+            for s in usage.rows("timeSeries") {
+                gLabels := s.rows("groupLabels")
+                gKeys := s.rows("group")
+                label := gLabels.length > 0 ? gLabels[0].asText()
+                    : (gKeys.length > 0 ? gKeys[0].asText() : "")
+                if modelId != "" && !contains(label, modelId) { continue }
+                for p in s.rows("dataPoints") {
+                    tsStr := p.text("timestamp")
+                    if tsStr == "" { continue }
+                    tMs := isoMillis(tsStr)
+                    if !finite(tMs) { continue }
+                    vals := p.rows("values")
+                    val := vals.length > 0 ? vals[0].asNum() : 0
+                    k := "" + tMs
+                    if !byTs.has(k) {
+                        tsList.push(tMs)
+                        byTs.put(k, val)
+                    } else {
+                        byTs.put(k, byTs.getOr(k, 0) + val)
+                    }
+                }
+            }
+            if tsList.length == 0 { return ClientReply.Ok(jsonValue([])) }
+            orderedTs := sorted(tsList, (a: number, b: number) => a - b)
+            var points: Json[] = []
+            for tMs in orderedTs {
+                points.push(Json { timestamp: tMs, value: byTs.getOr("" + tMs, 0) })
+            }
+            return ClientReply.Ok(jsonValue([Json { label: modelId + " spend", unit: "USD", points }]))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "api-key" {
+                var modelOpts: Json[] = [Json { id: "*", label: "All models" }]
+                mRes := infReq("/v1/language-models", "GET", Json {}, jsonValue(null), false)
+                if mRes.flag("ok") {
+                    for m in mRes.get("body").rows("models") {
+                        mId := m.text("id")
+                        if mId != "" { modelOpts.push(Json { id: mId, label: mId }) }
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "modelAcl", label: "Models", kind: "select", required: true, options: modelOpts, defaultValue: "*", description: "Which models this key may call." },
+                        Json {
+                            key: "endpointAcl",
+                            label: "Endpoints",
+                            kind: "select",
+                            required: true,
+                            options: [
+                                Json { id: "*", label: "All endpoints" },
+                                Json { id: "chat", label: "Chat & vision" },
+                                Json { id: "image", label: "Image generation" }
+                            ],
+                            defaultValue: "*"
+                        },
+                        Json { key: "qps", label: "Queries per second", kind: "number", required: false, description: "Leave blank for no per-second limit." },
+                        Json { key: "qpm", label: "Queries per minute", kind: "number", required: false, description: "Leave blank for no per-minute limit." },
+                        Json { key: "tpm", label: "Tokens per minute", kind: "number", required: false, description: "Leave blank for no token limit." }
+                    ]
+                })
+            }
+
+            if typeId == "batch" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Name",
+                            kind: "text",
+                            required: true,
+                            description: "Creates an empty batch. Add requests to it from your code with POST /v1/batches/{batch_id}/requests."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "collection" {
+                var embOpts: Json[] = [Json { id: "", label: "xAI default" }]
+                eRes := infReq("/v1/embedding-models", "GET", Json {}, jsonValue(null), false)
+                if eRes.flag("ok") {
+                    for m in eRes.get("body").rows("models") {
+                        mId := m.text("id")
+                        if mId != "" { embOpts.push(Json { id: mId, label: mId }) }
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json { key: "embeddingModel", label: "Embedding model", kind: "select", required: false, options: embOpts, defaultValue: "", description: "Fixed once the collection exists." },
+                        Json { key: "maxChunkTokens", label: "Max chunk size (tokens)", kind: "number", required: false, minValue: 1, description: "Leave blank for xAI's default chunking." },
+                        Json { key: "chunkOverlapTokens", label: "Chunk overlap (tokens)", kind: "number", required: false, minValue: 0, description: "Only used when a max chunk size is set." }
+                    ]
+                })
+            }
+
+            if typeId == "collection-document" {
+                cRes := fetchCollections(20, true)
+                cols := cRes.flag("ok") ? cRes.rows("collections") : []
+                fRes := listFiles("picker", 20, true)
+                files := fRes.flag("ok") ? fRes.rows("items") : []
+                var colOpts: Json[] = []
+                for c in cols {
+                    cId := c.text("collection_id")
+                    cName := c.text("collection_name")
+                    colOpts.push(Json {
+                        id: cId,
+                        label: cName != "" ? cName : cId,
+                        description: numberText(c.num("documents_count"), "en-US", "", -1, -1) + " documents"
+                    })
+                }
+                var fileOpts: Json[] = []
+                for fItem in files {
+                    ff := fItem.get("fields")
+                    fileOpts.push(Json {
+                        id: ff.text("fileId"),
+                        label: fItem.text("displayName"),
+                        description: ff.text("createdAt")
+                    })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "collectionId", label: "Collection", kind: "select", required: true, options: colOpts },
+                        Json { key: "fileId", label: "File", kind: "select", required: true, options: fileOpts, description: "An uploaded xAI file. It is indexed into the collection, not copied." }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("xAI plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "batch" {
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("xAI plugin: missing batch name", 0) }
+                res := infReq("/v1/batches", "POST", Json {}, Json { name }, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapBatch(accountId, isoFromMillis(now()), res.get("body")))
+            }
+
+            if typeId == "collection" {
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("xAI plugin: missing collection name", 0) }
+                var body = Json { collection_name: name }
+                if fields.text("description") != "" {
+                    body = body.set("collection_description", jsonValue(fields.text("description")))
+                }
+                if fields.text("embeddingModel") != "" {
+                    body = body.set("index_configuration", Json { model_name: fields.text("embeddingModel") })
+                }
+                maxTok := parseNumber(fields.text("maxChunkTokens"))
+                if finite(maxTok) && maxTok > 0 {
+                    var tokCfg = Json { max_chunk_size_tokens: maxTok }
+                    overlap := parseNumber(fields.text("chunkOverlapTokens"))
+                    if finite(overlap) && overlap > 0 {
+                        tokCfg = tokCfg.set("chunk_overlap_tokens", jsonValue(overlap))
+                    }
+                    body = body.set("chunk_configuration", Json { tokens_configuration: tokCfg })
+                }
+                res := mgmtReq("/v1/collections", "POST", Json {}, body, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapCollection(accountId, isoFromMillis(now()), res.get("body")))
+            }
+
+            if typeId == "collection-document" {
+                colId := fields.text("collectionId")
+                fileId := fields.text("fileId")
+                if colId == "" || fileId == "" {
+                    return ClientReply.Err("xAI plugin: pick both a collection and a file", 0)
+                }
+                path := "/v1/collections/" + pathEncode(colId) + "/documents/" + pathEncode(fileId)
+                pRes := mgmtReq(path, "POST", Json {}, Json {}, true)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                dRes := mgmtReq(path, "GET", Json {}, jsonValue(null), false)
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                cRes := mgmtReq("/v1/collections/" + pathEncode(colId), "GET", Json {}, jsonValue(null), false)
+                colName := cRes.flag("ok") ? cRes.get("body").text("collection_name") : ""
+                doc := dRes.get("body")
+                meta := doc.get("file_metadata").kind() == "object" ? doc.get("file_metadata") : Json {}
+                finalMeta := meta.text("file_id") != "" ? meta : meta.set("file_id", jsonValue(fileId))
+                finalDoc := (doc.kind() == "object" ? doc : Json {}).set("file_metadata", finalMeta)
+                mapped := mapCollectionDocument(accountId, isoFromMillis(now()), Json { id: colId, name: colName }, finalDoc)
+                if !mapped.present() { return ClientReply.Err("xAI plugin: the attached document could not be read back", 0) }
+                return ClientReply.Ok(mapped)
+            }
+
+            if typeId == "api-key" {
+                tRes := getTeamId()
+                if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+                name := fields.text("name")
+                if name == "" { return ClientReply.Err("xAI plugin: missing API key name", 0) }
+                modelAcl := fields.text("modelAcl") != "" ? fields.text("modelAcl") : "*"
+                endpointAcl := fields.text("endpointAcl") != "" ? fields.text("endpointAcl") : "*"
+                var body = Json {
+                    name,
+                    acls: ["api-key:model:" + modelAcl, "api-key:endpoint:" + endpointAcl]
+                }
+                if fields.text("qps") != "" { body = body.set("qps", jsonValue(parseNumber(fields.text("qps")))) }
+                if fields.text("qpm") != "" { body = body.set("qpm", jsonValue(parseNumber(fields.text("qpm")))) }
+                if fields.text("tpm") != "" { body = body.set("tpm", jsonValue(fields.text("tpm"))) }
+                res := mgmtReq("/auth/teams/" + pathEncode(tRes.text("teamId")) + "/api-keys", "POST", Json {}, body, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                created := res.get("body")
+                var resource = mapApiKey(accountId, isoFromMillis(now()), created)
+                if created.text("apiKey") != "" {
+                    resource = resource.set("resolvedOutputs", Json { apiKey: created.text("apiKey") })
+                }
+                return ClientReply.Ok(resource)
+            }
+
+            return ClientReply.Err("xAI plugin: cannot create type \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            extId := externalIdOf(resourceId)
+            if extId == "" { return ClientReply.Err("xAI plugin: " + typeId + " " + resourceId + " has no id to update", 0) }
+
+            if typeId == "api-key" {
+                var apiKeyObj = Json {}
+                var mask: string[] = []
+                if fields.get("name").exists() {
+                    apiKeyObj = apiKeyObj.set("name", jsonValue(fields.text("name")))
+                    mask.push("name")
+                }
+                if fields.get("disabled").exists() {
+                    dVal := fields.get("disabled")
+                    isDis := (dVal.kind() == "boolean" && dVal.asBool()) || (dVal.kind() == "string" && dVal.asText() == "true")
+                    apiKeyObj = apiKeyObj.set("disabled", jsonValue(isDis))
+                    mask.push("disabled")
+                }
+                if fields.get("qps").exists() {
+                    apiKeyObj = apiKeyObj.set("qps", jsonValue(parseNumber(fields.text("qps"))))
+                    mask.push("qps")
+                }
+                if fields.get("qpm").exists() {
+                    apiKeyObj = apiKeyObj.set("qpm", jsonValue(parseNumber(fields.text("qpm"))))
+                    mask.push("qpm")
+                }
+                if fields.get("tpm").exists() {
+                    apiKeyObj = apiKeyObj.set("tpm", jsonValue(fields.text("tpm")))
+                    mask.push("tpm")
+                }
+                if fields.get("acls").exists() {
+                    var acls: string[] = []
+                    for part in split(fields.text("acls"), ",") {
+                        s := trim(part)
+                        if s != "" { acls.push(s) }
+                    }
+                    apiKeyObj = apiKeyObj.set("aclStrings", jsonValue(acls))
+                    mask.push("acl_strings")
+                }
+                if mask.length == 0 {
+                    gRes := getResourceInternal(typeId, resourceId, accountId)
+                    if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                    return ClientReply.Ok(gRes.get("item"))
+                }
+                uRes := mgmtReq("/auth/api-keys/" + pathEncode(extId), "PUT", Json {}, Json {
+                    apiKey: apiKeyObj,
+                    fieldMask: join(mask, ",")
+                }, true)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Ok(mapApiKey(accountId, isoFromMillis(now()), uRes.get("body")))
+            }
+
+            if typeId == "custom-voice" {
+                var body = Json {}
+                for k in ["name", "description", "gender", "accent", "age", "language", "tone"] {
+                    if fields.get(k).exists() {
+                        body = body.set(k, jsonValue(fields.text(k)))
+                    }
+                }
+                if fields.get("useCase").exists() {
+                    body = body.set("use_case", jsonValue(fields.text("useCase")))
+                }
+                if body.keys().length > 0 {
+                    pRes := infReq("/v1/custom-voices/" + pathEncode(extId), "PATCH", Json {}, body, true)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+
+            if typeId == "collection" {
+                var body = Json {}
+                if fields.get("name").exists() && trim(fields.text("name")) != "" {
+                    body = body.set("collection_name", jsonValue(trim(fields.text("name"))))
+                }
+                if fields.get("description").exists() {
+                    body = body.set("collection_description", jsonValue(fields.text("description")))
+                }
+                if body.keys().length == 0 {
+                    gRes := getResourceInternal(typeId, resourceId, accountId)
+                    if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                    return ClientReply.Ok(gRes.get("item"))
+                }
+                uRes := mgmtReq("/v1/collections/" + pathEncode(extId), "PUT", Json {}, body, true)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Ok(mapCollection(accountId, isoFromMillis(now()), uRes.get("body")))
+            }
+
+            if typeId == "spending-limit" {
+                if !fields.get("softLimit").exists() {
+                    gRes := getResourceInternal(typeId, resourceId, accountId)
+                    if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                    return ClientReply.Ok(gRes.get("item"))
+                }
+                dollars := parseNumber(fields.text("softLimit"))
+                if !finite(dollars) || dollars < 0 {
+                    return ClientReply.Err("xAI plugin: the spending limit must be a non-negative dollar amount", 0)
+                }
+                tRes := getTeamId()
+                if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+                centsStr := "" + round(dollars * 100)
+                pRes := mgmtReq("/v1/billing/teams/" + pathEncode(tRes.text("teamId")) + "/postpaid/spending-limits", "POST", Json {}, Json {
+                    desiredSoftSpendingLimit: Json { val: centsStr }
+                }, true)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("item"))
+            }
+
+            return ClientReply.Err("xAI plugin: cannot update type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extId := externalIdOf(resourceId)
+            if extId == "" { return ClientReply.Err("xAI plugin: " + typeId + " " + resourceId + " has no id to delete", 0) }
+
+            if typeId == "api-key" {
+                res := mgmtReq("/auth/api-keys/" + pathEncode(extId), "DELETE", Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "file" {
+                res := infReq("/v1/files/" + pathEncode(extId), "DELETE", Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                body := res.get("body")
+                if body.kind() == "object" && body.get("deleted").kind() == "boolean" && !body.flag("deleted") {
+                    return ClientReply.Err("xAI plugin: file " + extId + " was not deleted", 0)
+                }
+                return ClientReply.Void
+            }
+            if typeId == "custom-voice" {
+                res := infReq("/v1/custom-voices/" + pathEncode(extId), "DELETE", Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "skill" {
+                res := infReq("/v1/skills/" + pathEncode(extId), "DELETE", Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                body := res.get("body")
+                if body.kind() == "object" && body.get("deleted").kind() == "boolean" && !body.flag("deleted") {
+                    return ClientReply.Err("xAI plugin: skill " + extId + " was not deleted", 0)
+                }
+                return ClientReply.Void
+            }
+            if typeId == "collection" {
+                res := mgmtReq("/v1/collections/" + pathEncode(extId), "DELETE", Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "collection-document" {
+                sRes := splitDocumentId(extId)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                path := "/v1/collections/" + pathEncode(sRes.text("collectionId")) + "/documents/" + pathEncode(sRes.text("fileId"))
+                res := mgmtReq(path, "DELETE", Json {}, jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("xAI plugin: cannot delete type \"" + typeId + "\"", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            var typeId = resource.text("resourceTypeId")
+            if typeId == "" { typeId = resource.text("typeId") }
+            var resourceId = resource.text("id")
+            if resourceId == "" { resourceId = resource.text("resourceId") }
+            var extId = resource.text("externalId")
+            if extId == "" { extId = externalIdOf(resourceId) }
+            if extId == "" { return ClientReply.Err("xAI plugin: " + typeId + " " + resourceId + " has no id to act on", 0) }
+
+            if typeId == "api-key" && actionId == "rotate" {
+                res := mgmtReq("/auth/api-keys/" + pathEncode(extId) + "/rotate", "POST", Json {}, Json {}, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "batch" && actionId == "cancel" {
+                res := infReq("/v1/batches/" + pathEncode(extId) + ":cancel", "POST", Json {}, Json {}, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "file" && actionId == "create-public-url" {
+                res := infReq("/v1/files/" + pathEncode(extId) + "/public-url", "POST", Json {}, Json {}, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "file" && actionId == "revoke-public-url" {
+                res := infReq("/v1/files/" + pathEncode(extId) + "/public-url/revoke", "POST", Json {}, Json {}, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "collection-document" && actionId == "reindex" {
+                sRes := splitDocumentId(extId)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+                path := "/v1/collections/" + pathEncode(sRes.text("collectionId")) + "/documents/" + pathEncode(sRes.text("fileId"))
+                res := mgmtReq(path, "PATCH", Json {}, Json {}, true)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("xAI plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderXaiDetail(resource)),
+        renderSidebarItem: (resource: Json) => renderXaiSidebar(resource),
+        capabilities
+    }
+}

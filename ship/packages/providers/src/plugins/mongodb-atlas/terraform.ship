@@ -1,0 +1,100 @@
+import { jsonValue } from "std/json"
+import { startsWith, contains } from "std/str"
+import { fieldString, tfStr, tfBool, tfRef, tfMap } from "@infrawrench/ship-plugin-base"
+
+export func mapMongoDBAtlasTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "project" {
+        groupId := fieldString(fields, "groupId")
+        orgId := fieldString(fields, "orgId")
+        pName := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        if groupId == "" || orgId == "" || pName == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "mongodbatlas_project",
+                name: pName,
+                attributes: Json {
+                    name: tfStr(pName),
+                    org_id: tfStr(orgId)
+                },
+                importId: groupId
+            }
+        }
+    }
+
+    if rtId == "ip-access-entry" {
+        groupId := fieldString(fields, "groupId")
+        entry := fieldString(fields, "entry")
+        if groupId == "" || entry == "" { return jsonValue(null) }
+        var attributes = Json { project_id: tfStr(groupId) }
+        if startsWith(entry, "sg-") {
+            attributes = attributes.set("aws_security_group", tfStr(entry))
+        } else {
+            cidr := contains(entry, "/") ? entry : entry + "/32"
+            attributes = attributes.set("cidr_block", tfStr(cidr))
+        }
+        comment := fieldString(fields, "comment")
+        if comment != "" {
+            attributes = attributes.set("comment", tfStr(comment))
+        }
+        pLabel := fieldString(fields, "projectName") != "" ? fieldString(fields, "projectName") : groupId
+        return Json {
+            resource: Json {
+                "type": "mongodbatlas_project_ip_access_list",
+                name: pLabel + "-" + entry,
+                attributes,
+                importId: groupId + "-" + entry
+            }
+        }
+    }
+
+    if rtId == "flex-cluster" {
+        groupId := fieldString(fields, "groupId")
+        cName := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        provider := fieldString(fields, "provider")
+        region := fieldString(fields, "region")
+        if groupId == "" || cName == "" || provider == "" || region == "" { return jsonValue(null) }
+        var attributes = Json {
+            project_id: tfStr(groupId),
+            name: tfStr(cName),
+            provider_settings: tfMap(Json {
+                backing_provider_name: tfStr(provider),
+                region_name: tfStr(region)
+            })
+        }
+        if fields.flag("terminationProtectionEnabled") {
+            attributes = attributes.set("termination_protection_enabled", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "mongodbatlas_flex_cluster",
+                name: cName,
+                attributes,
+                importId: groupId + "-" + cName
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func mongodbAtlasTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "mongodbatlas",
+            source: "mongodb/mongodbatlas",
+            version: "~> 2.0"
+        },
+        providerConfig: Json {
+            client_id: tfRef("var.mongodbatlas_client_id"),
+            client_secret: tfRef("var.mongodbatlas_client_secret")
+        },
+        variables: [
+            Json { name: "mongodbatlas_client_id", description: "Atlas service account client ID" },
+            Json { name: "mongodbatlas_client_secret", description: "Atlas service account client secret", sensitive: true }
+        ],
+        supportedResourceTypeIds: ["project", "ip-access-entry", "flex-cluster"]
+    }
+}

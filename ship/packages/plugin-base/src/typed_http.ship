@@ -1,0 +1,94 @@
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8 } from "std/bytes"
+import { readJson, jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { HttpHostServices } from "./types"
+
+func mergeHeaders(base: Json, extra: Json, contentType: string) Json {
+    var out = Json {}
+    if contentType != "" { out = out.set("Content-Type", jsonValue(contentType)) }
+    if base.kind() == "object" {
+        for key in base.keys() {
+            out = out.set(key, jsonValue(base.text(key)))
+        }
+    }
+    if extra.kind() == "object" {
+        for key in extra.keys() {
+            out = out.set(key, jsonValue(extra.text(key)))
+        }
+    }
+    return out
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for key in headers.keys() {
+        out = out.set(toLower(key), jsonValue(headers.text(key)))
+    }
+    return out
+}
+
+// Pure cross-target REST helper (zero std/js) taking typed HttpHostServices.
+// Returns Json { ok, status, headers, body, error }.
+export func typedRestRequest(opts: Json, httpService: HttpHostServices) Json {
+    vendor := opts.text("vendor")
+    url := opts.text("url")
+    errorPath := opts.text("errorPath") != "" ? opts.text("errorPath") : url
+    method := opts.text("method") != "" ? opts.text("method") : "GET"
+    bodyType := opts.text("bodyType") != "" ? opts.text("bodyType") : "application/json"
+    withBodyOnly := opts.text("contentType") == "with-body"
+    hasBody := opts.get("body").present() && opts.text("body") != ""
+    ct := !withBodyOnly ? bodyType : (hasBody ? bodyType : "")
+    headers := mergeHeaders(opts.get("headers"), opts.get("extraHeaders"), ct)
+    caCert := opts.text("caCert")
+    responseAs := opts.text("responseAs")
+
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", opts.get("body")) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, headers: Json {}, error: vendor + " network error for " + errorPath }
+        }
+        status := res.num("status")
+        rawBody := res.text("body")
+        if status < 200 || status >= 300 {
+            return Json { ok: false, status, headers: lowerHeaders(res.get("headers")), error: vendor + " API error " + status + " for " + errorPath + ": " + rawBody }
+        }
+        if responseAs == "text" {
+            return Json { ok: true, status, headers: lowerHeaders(res.get("headers")), body: rawBody }
+        }
+        if status == 204 || rawBody == "" {
+            return Json { ok: true, status, headers: lowerHeaders(res.get("headers")), body: null }
+        }
+        return Json { ok: true, status, headers: lowerHeaders(res.get("headers")), body: readJson(rawBody) }
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(opts.text("body")).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, headers: Json {}, error: vendor + " network error for " + errorPath }
+    }
+    status := res.num("status")
+    bytes := fromBase64(res.text("bodyBase64"))
+    rawBody := bytes.present() ? bytes.text() : ""
+    if status < 200 || status >= 300 {
+        return Json { ok: false, status, headers: lowerHeaders(res.get("headers")), error: vendor + " API error " + status + " for " + errorPath + ": " + rawBody }
+    }
+    if responseAs == "text" {
+        return Json { ok: true, status, headers: lowerHeaders(res.get("headers")), body: rawBody }
+    }
+    if status == 204 || rawBody == "" {
+        return Json { ok: true, status, headers: lowerHeaders(res.get("headers")), body: null }
+    }
+    return Json { ok: true, status, headers: lowerHeaders(res.get("headers")), body: readJson(rawBody) }
+}
+
+export func typedJsonRestFetch(opts: Json, httpService: HttpHostServices) Json {
+    return typedRestRequest(opts, httpService)
+}

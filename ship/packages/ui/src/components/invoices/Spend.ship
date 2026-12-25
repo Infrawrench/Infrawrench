@@ -1,0 +1,136 @@
+import { jsonField, jsonSet, jsonSubArray, jsonArrayItems, jsonQuote } from "std/json"
+import { setText, hasChoice, toggleChoice, indexed } from "../services/form"
+import { invoiceButton, invoiceField, modalData, unassignedSpend } from "./model"
+
+func startAssignment(keys: string, target: string, first: string, last: string) string {
+    var item = setText(setText(jsonSet("{}","keys",keys),"from",first),"to",last)
+    if target != "" { item = setText(item,"target",target) }
+    return modalData("assign",item)
+}
+
+func SpendTable(data: string, customers: string[], selected: string[], write: bool, change: (value: string) => void, assign: (key: string, id: string) => void) {
+    keys := jsonSubArray(data,"keys")
+    return (
+        <div class="flex flex-col rounded-lg border border-border">
+            <div class="flex items-center text-xs tracking-wide text-on-surface-faint py-2">
+                {write ? (
+                    <div class="w-9 flex justify-center">
+                        <input type="checkbox" id="spend-select-all" ariaLabel="Select every row" class="size-[13px]" checked={keys.length > 0 && selected.length == keys.length}
+                            onChange={(v: bool) => { change(v ? jsonField(data,"keys") : "[]") }} />
+                    </div>
+                ) : null}
+                <span class="flex-1 px-3">COST CENTRE OR ACCOUNT</span>
+                <span class="w-56 px-3 text-right">SPEND</span>
+                {write ? (<span class="w-[284px] px-3 text-right">ASSIGN</span>) : null}
+            </div>
+            {indexed(jsonSubArray(data,"entries")).map((entry) => (
+                <div class={"flex items-center py-2 text-sm text-on-surface " + (entry.index > 0 ? "border-t border-border" : "")}>
+                    {write ? (
+                        <div class="w-9 flex justify-center">
+                            {jsonField(entry.data,"kind") != "unallocated" ? (
+                                <input type="checkbox" class="size-[13px]" id={"spend-select-" + entry.index} ariaLabel={"Select " + jsonField(entry.data,"name")}
+                                    checked={hasChoice(selected,jsonField(entry.data,"key"))} onChange={(v: bool) => { change(toggleChoice(selected,jsonField(entry.data,"key"))) }} />
+                            ) : null}
+                        </div>
+                    ) : null}
+                    <div class="flex flex-1 min-w-0 px-3 items-center gap-2">
+                        {jsonField(entry.data,"kind") == "unallocated" ? (
+                            <span title="Spend from accounts that are no longer connected, or uploaded costs with no account. It can't be assigned to a customer." class="whitespace-normal">
+                                Not attributable to a connected account
+                            </span>
+                        ) : (
+                            <div class="flex items-center gap-2">
+                                <span class="whitespace-normal">{jsonField(entry.data,"name")}</span>
+                                <span class="text-xs text-on-surface-faint">{jsonField(entry.data,"kind") == "cost_centre" ? "cost centre" : jsonField(entry.data,"pluginId")}</span>
+                            </div>
+                        )}
+                    </div>
+                    <span class="w-56 px-3 text-right tabular-nums whitespace-normal">{jsonField(entry.data,"amount")}</span>
+                    {write ? (
+                        <div class="w-[284px] flex justify-end px-3">
+                            {jsonField(entry.data,"kind") != "unallocated" && customers.length > 0 ? (
+                                <select id={"assign-to-" + entry.index} class={invoiceField()} value="" ariaLabel={"Assign " + jsonField(entry.data,"name") + " to a customer"} onChange={(v: string) => {
+                                    if v != "" { assign(jsonField(entry.data,"key"),v) }
+                                }}>
+                                    <option value="">Assign to…</option>
+                                    {customers.map((c) => (<option value={jsonField(c,"id")}>{jsonField(c,"name")}</option>))}
+                                </select>
+                            ) : null}
+                        </div>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func UnassignedSpend(org: string, token: string, scope: string, revision: number, view: string, write: bool, modal: (payload: string) => void) {
+    var owner = ""
+    var loaded = ""
+    var first = ""
+    var last = ""
+    var refresh = 0
+    var selected = "[]"
+    var data = ""
+    var busy = false
+    var message = ""
+    if owner != scope {
+        owner = scope
+        first = jsonField(jsonField(view,"period"),"from")
+        last = jsonField(jsonField(view,"period"),"to")
+        data = ""
+        selected = "[]"
+        refresh = refresh + 1
+    }
+    valid := first != "" && last >= first
+    version := scope + "/" + revision + "/" + first + "/" + last + "/" + refresh
+    if loaded != version {
+        ticket := version
+        loaded = ticket
+        busy = valid
+        message = valid ? "" : "Choose a valid period."
+        if valid {
+            start := first
+            end := last
+            spawn (() => {
+                result := unassignedSpend(org,token,start,end)
+                if loaded != ticket { return }
+                busy = false
+                message = jsonField(result,"error")
+                if message == "" { data = result; selected = "[]" }
+            })()
+        }
+    }
+    count := jsonArrayItems(selected).length
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex flex-col">
+                <span class="text-base font-semibold text-on-surface">Unassigned spend</span>
+                <span class="text-xs text-on-surface-faint whitespace-normal">Spend in the period that no customer is billed for, by cost centre and cloud account. Amortized, before billing rules.</span>
+            </div>
+            <div class="flex flex-wrap items-end gap-3">
+                <div class="flex flex-col gap-1">
+                    <span class="text-xs text-on-surface-faint">From</span>
+                    <input type="date" id="spend-from" ariaLabel="From" class={invoiceField() + " w-36"} value={first} onInput={(v: string) => { first = v }} />
+                </div>
+                <div class="flex flex-col gap-1">
+                    <span class="text-xs text-on-surface-faint">To</span>
+                    <input type="date" id="spend-to" ariaLabel="To" class={invoiceField() + " w-36"} value={last} onInput={(v: string) => { last = v }} />
+                </div>
+                <button class={invoiceButton()} disabled={busy || !valid} onClick={() => { refresh = refresh + 1 }}>{busy ? "Loading…" : "Refresh"}</button>
+                {write && count > 0 ? (
+                    <button class={invoiceButton()} disabled={busy || message != ""} onClick={() => { modal(startAssignment(selected,"",first,last)) }}>{"Assign " + count + " selected…"}</button>
+                ) : null}
+            </div>
+            {message != "" ? (<span class="text-sm text-danger" role="alert">{message}</span>) : data != "" ? (
+                <div class="flex flex-col gap-3">
+                    <span class="text-sm text-on-surface">{jsonField(data,"summary")}</span>
+                    {jsonSubArray(data,"entries").length > 0 ? (
+                        <SpendTable data={data} customers={jsonSubArray(view,"customers")} selected={jsonArrayItems(selected)} write={write}
+                            change={(value: string) => { selected = value }} assign={(key: string, target: string) => { if !busy { modal(startAssignment("[" + jsonQuote(key) + "]",target,first,last)) } }} />
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}

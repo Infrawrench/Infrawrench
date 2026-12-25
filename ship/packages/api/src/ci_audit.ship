@@ -1,0 +1,14 @@
+import { ApiServices, Principal } from "./types"
+import { recordAuditEvent } from "./auth"
+
+// An audit entry for something no person did.
+export func recordSystemEvent(services: ApiServices, orgId: string, action: string, targetType: string, targetId: string, details: Json) void {
+    recordAllowedEvent(services, orgId, "", action, targetType, targetId, details)
+}
+
+// The same, for something a person allowed beforehand.
+export func recordAllowedEvent(services: ApiServices, orgId: string, userId: string, action: string, targetType: string, targetId: string, details: Json) void {
+    var none: string[] = []
+    nobody := Principal { authenticated: false, kind: "system", userId, email: "", sessionId: "", orgId, role: "", permissions: none, apiKeyId: "", agentId: "", scopes: none, refreshedSessionCookie: "" }
+    recordAuditEvent(services, orgId, nobody, action, targetType, targetId, details)
+}

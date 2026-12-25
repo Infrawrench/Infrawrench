@@ -1,0 +1,1002 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf,
+    startsWith, replace, toLower, toUpper, stripPrefix
+} from "std/str"
+import { min, max, ceil, round, floor, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, sleep, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { dict, Dict, includes, unique, sorted, compareText } from "std/collections"
+import { ciComputeKey, parseCiContainerSize } from "@infrawrench/ship-plugin-base"
+import {
+    gcpAuthRequest, fetchAccessTokenRaw, lastSegment, stripZoneLetter
+} from "./api"
+
+const COMPUTE = "https://compute.googleapis.com/compute/v1"
+export const CI_DEFAULT_REGION = "us-central1"
+export const COMPUTE_DEFAULT_MACHINE = "e2-standard-2"
+export const COMPUTE_DEFAULT_IMAGE = "Ubuntu 24.04"
+export const RUN_DEFAULT_MACHINE = "2vcpu-4gb"
+export const RUN_DEFAULT_IMAGE = "docker.io/library/buildpack-deps:noble-curl"
+export const BUILD_DEFAULT_MACHINE = "e2-standard-2"
+export const BUILD_DEFAULT_IMAGE = "gcr.io/cloud-builders/docker"
+export const CI_SERVICE_ACCOUNT_ID = "infrawrench-ci-runner"
+export const GKE_TOKEN_SCOPE = "https://www.googleapis.com/auth/userinfo.email"
+
+const TAGS_METADATA = "infrawrench-ci-tags"
+const TAGS_ANNOTATION = "infrawrench.com/ci-tags"
+const TAGS_SUBSTITUTION = "_INFRAWRENCH_CI_TAGS"
+const JOB_PREFIX = "iwci-"
+const DISK_GB = "40"
+const MAX_RUN_TIMEOUT_SECONDS = 604800
+const MAX_BUILD_TIMEOUT_SECONDS = 86400
+const ONE_HOUR = 3600
+const MAX_LEND_SECONDS = 43200
+
+const PD_BALANCED_SERIES = ["e2", "n1", "n2", "n2d", "t2d", "t2a", "c2", "c2d", "c3", "c3d", "a2", "g2"]
+const ARM_SERIES = ["t2a", "c4a", "n4a"]
+const BUILD_MACHINES = ["e2-standard-2", "e2-medium", "e2-highcpu-8", "e2-highcpu-32", "n1-highcpu-8", "n1-highcpu-32"]
+
+// ---------------------------------------------------------------------------
+// Shared CI helpers
+// ---------------------------------------------------------------------------
+
+func ciCall(ctx: Json, httpService: HttpHostServices, method: string, url: string, body: Json, hasBody: bool) Json {
+    return gcpAuthRequest(ctx, httpService, method, url, hasBody ? body.encode() : "", hasBody, Json {})
+}
+
+func sanitizeAlnumDashUnder(raw: string) string {
+    chars := split(toLower(raw), "")
+    var out = ""
+    for ch in chars {
+        if testPattern("^[a-z0-9_-]$", "", ch) {
+            out = out + ch
+        } else {
+            out = out + "_"
+        }
+    }
+    return len(out) > 63 ? substring(out, 0, 63) : out
+}
+
+export func labelKey(key: string) string {
+    safe := sanitizeAlnumDashUnder(key)
+    if testPattern("^[a-z]", "", safe) { return safe }
+    prefixed := "t" + safe
+    return len(prefixed) > 63 ? substring(prefixed, 0, 63) : prefixed
+}
+
+export func labelValue(value: string) string {
+    return sanitizeAlnumDashUnder(value)
+}
+
+export func labelsOf(tags: Json) Json {
+    var out = Json {}
+    if tags.kind() != "object" { return out }
+    for k in tags.keys() {
+        out = out.set(labelKey(k), jsonValue(labelValue(tags.text(k))))
+    }
+    return out
+}
+
+export func parseTags(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return jsonValue(null) }
+    var out = Json {}
+    for k in parsed.keys() {
+        if parsed.get(k).kind() == "string" {
+            out = out.set(k, jsonValue(parsed.text(k)))
+        }
+    }
+    return out
+}
+
+export func uuidOf(key: string) string {
+    var h = key
+    for len(h) < 32 { h = h + "0" }
+    h = substring(h, 0, 32)
+    hex16 := substring(h, 16, 17)
+    nibble := indexOf("0123456789abcdef", toLower(hex16))
+    vIdx := nibble >= 0 ? nibble % 4 : 0
+    vChar := substring("89ab", vIdx, vIdx + 1)
+    h2 := substring(h, 0, 12) + "4" + substring(h, 13, 16) + vChar + substring(h, 17, 32)
+    return substring(h2, 0, 8) + "-" + substring(h2, 8, 12) + "-" + substring(h2, 12, 16) + "-" + substring(h2, 16, 20) + "-" + substring(h2, 20, 32)
+}
+
+export func serviceAccountEmail(project: string) string {
+    colon := indexOf(project, ":")
+    if colon > 0 {
+        return CI_SERVICE_ACCOUNT_ID + "@" + substring(project, colon + 1, len(project)) + "." + substring(project, 0, colon) + ".iam.gserviceaccount.com"
+    }
+    return CI_SERVICE_ACCOUNT_ID + "@" + project + ".iam.gserviceaccount.com"
+}
+
+func serviceAccountUrl(project: string) string {
+    return "https://iam.googleapis.com/v1/projects/" + encodeUrlComponent(project) + "/serviceAccounts/" + encodeUrlComponent(serviceAccountEmail(project))
+}
+
+func missingOnProject(ctx: Json, httpService: HttpHostServices, needed: Json[]) Json {
+    var permIds: string[] = []
+    for p in needed { permIds.push(p.text("permission")) }
+    res := ciCall(
+        ctx,
+        httpService,
+        "POST",
+        "https://cloudresourcemanager.googleapis.com/v3/projects/" + encodeUrlComponent(ctx.text("project")) + ":testIamPermissions",
+        Json { permissions: unique(permIds) },
+        true
+    )
+    if !res.flag("ok") { return res }
+    var granted: Dict<bool> = dict<bool>()
+    for g in res.get("data").rows("permissions") { granted.put(g.asText(), true) }
+    var missing: Json[] = []
+    for p in needed {
+        if !granted.has(p.text("permission")) { missing.push(p) }
+    }
+    return Json { ok: true, missing }
+}
+
+func serviceAccountExists(ctx: Json, httpService: HttpHostServices) Json {
+    res := ciCall(ctx, httpService, "GET", serviceAccountUrl(ctx.text("project")), Json {}, false)
+    if res.flag("ok") { return Json { ok: true, exists: true, known: true } }
+    if res.num("status") == 404 { return Json { ok: true, exists: false, known: true } }
+    if res.flag("apiDisabled") { return res }
+    return Json { ok: true, exists: false, known: false }
+}
+
+func ensureServiceAccount(ctx: Json, httpService: HttpHostServices) Json {
+    ex := serviceAccountExists(ctx, httpService)
+    if !ex.flag("ok") { return ex }
+    if ex.flag("exists") { return Json { ok: true, fresh: false } }
+    res := ciCall(
+        ctx,
+        httpService,
+        "POST",
+        "https://iam.googleapis.com/v1/projects/" + encodeUrlComponent(ctx.text("project")) + "/serviceAccounts",
+        Json {
+            accountId: CI_SERVICE_ACCOUNT_ID,
+            serviceAccount: Json {
+                displayName: "Infrawrench CI jobs",
+                description: "Cloud Run jobs and Cloud Build builds started for Infrawrench CI run as this account. It has no roles: do not grant it any."
+            }
+        },
+        true
+    )
+    if res.flag("ok") { return Json { ok: true, fresh: true } }
+    if res.num("status") == 409 { return Json { ok: true, fresh: false } }
+    return res
+}
+
+func missingServiceAccountPermissions(ctx: Json, httpService: HttpHostServices) Json {
+    saPerms := [
+        Json { permission: "iam.serviceAccounts.get", label: "Find the job's service account" },
+        Json { permission: "iam.serviceAccounts.create", label: "Make the job's service account, which has no roles, on first use" },
+        Json { permission: "iam.serviceAccounts.actAs", label: "Run the job as that service account" }
+    ]
+    ex := serviceAccountExists(ctx, httpService)
+    if !ex.flag("ok") { return ex }
+    if ex.flag("exists") {
+        res := ciCall(
+            ctx,
+            httpService,
+            "POST",
+            serviceAccountUrl(ctx.text("project")) + ":testIamPermissions",
+            Json { permissions: ["iam.serviceAccounts.actAs"] },
+            true
+        )
+        if !res.flag("ok") { return res }
+        var hasActAs = false
+        for g in res.get("data").rows("permissions") {
+            if g.asText() == "iam.serviceAccounts.actAs" { hasActAs = true }
+        }
+        return Json { ok: true, missing: hasActAs ? [] : [saPerms[2]] }
+    }
+    return missingOnProject(ctx, httpService, saPerms)
+}
+
+func isSettlingErr(res: Json) bool {
+    st := res.num("status")
+    if st != 400 && st != 403 && st != 404 { return false }
+    return testPattern("service ?account|serviceAccount|does not exist|not found", "i", res.text("error"))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Compute Engine VM CI Executor
+// ---------------------------------------------------------------------------
+
+func computeProjectUrl(project: string) string {
+    return COMPUTE + "/projects/" + encodeUrlComponent(project)
+}
+
+func seriesOf(machine: string) string {
+    parts := split(toLower(machine), "-")
+    return parts.length > 0 ? parts[0] : ""
+}
+
+export func sourceImage(machine: string, image: string) string {
+    if image != "" && image != COMPUTE_DEFAULT_IMAGE { return image }
+    family := includes(ARM_SERIES, seriesOf(machine)) ? "ubuntu-2404-lts-arm64" : "ubuntu-2404-lts-amd64"
+    return "projects/ubuntu-os-cloud/global/images/family/" + family
+}
+
+export func startupScript(bootstrap: string) string {
+    var body = bootstrap
+    if startsWith(body, "#!") {
+        nl := indexOf(body, "\n")
+        if nl >= 0 { body = substring(body, nl + 1, len(body)) }
+    }
+    return join(["#!/bin/bash", "(", body, ")", "shutdown -h now", ""], "\n")
+}
+
+export func instanceName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+func computeHandleOf(name: string, zone: string) Json {
+    return Json {
+        id: name,
+        region: stripZoneLetter(zone),
+        label: "gcp compute " + name + " (" + zone + ")",
+        data: Json { kind: "vm", zone }
+    }
+}
+
+func computeInstanceUrl(project: string, zone: string, name: string) string {
+    return computeProjectUrl(project) + "/zones/" + encodeUrlComponent(zone) + "/instances/" + encodeUrlComponent(name)
+}
+
+func computePermissions() Json[] {
+    return [
+        Json { permission: "compute.instances.create", label: "Start the job's instance" },
+        Json { permission: "compute.disks.create", label: "Give it a boot disk" },
+        Json { permission: "compute.subnetworks.use", label: "Put it on the default network" },
+        Json { permission: "compute.subnetworks.useExternalIp", label: "Give it a public address to reach the internet" },
+        Json { permission: "compute.instances.setMetadata", label: "Hand it the startup script" },
+        Json { permission: "compute.instances.setLabels", label: "Label it as a CI job's" },
+        Json { permission: "compute.regions.get", label: "Pick a zone in the region" },
+        Json { permission: "compute.zoneOperations.get", label: "Wait for it to be created" },
+        Json { permission: "compute.instances.get", label: "Follow it" },
+        Json { permission: "compute.instances.list", label: "Find leftovers" },
+        Json { permission: "compute.instances.delete", label: "Delete it when the job ends" }
+    ]
+}
+
+func computePreflight(ctx: Json, httpService: HttpHostServices, region: string) Json {
+    var problems: string[] = []
+    var missing: Json[] = []
+    mRes := missingOnProject(ctx, httpService, computePermissions())
+    if !mRes.flag("ok") {
+        if mRes.flag("apiDisabled") {
+            problems.push(mRes.text("error"))
+        } else {
+            return mRes
+        }
+    } else {
+        missing = mRes.rows("missing")
+    }
+    netRes := ciCall(ctx, httpService, "GET", computeProjectUrl(ctx.text("project")) + "/global/networks/default", Json {}, false)
+    if !netRes.flag("ok") {
+        if netRes.num("status") == 404 {
+            problems.push("The project has no network named `default`, which a CI instance starts on. Create a VPC network named default with automatic subnets, or use another project.")
+        } else if netRes.flag("apiDisabled") {
+            msg := netRes.text("error")
+            if !includes(problems, msg) { problems.push(msg) }
+        }
+    }
+    return Json { ok: true, result: Json { ok: missing.length == 0 && problems.length == 0, missing, problems, region } }
+}
+
+func zoneFor(ctx: Json, httpService: HttpHostServices, region: string) Json {
+    if testPattern("^[a-z]+-[a-z]+\\d+-[a-z]$", "", region) {
+        return Json { ok: true, zone: region }
+    }
+    res := ciCall(ctx, httpService, "GET", computeProjectUrl(ctx.text("project")) + "/regions/" + encodeUrlComponent(region), Json {}, false)
+    if !res.flag("ok") { return res }
+    var zones: string[] = []
+    for z in res.get("data").rows("zones") {
+        seg := lastSegment(z.asText())
+        if seg != "" { zones.push(seg) }
+    }
+    zones = sorted(zones, compareText)
+    if zones.length == 0 {
+        return Json { ok: false, error: "Compute Engine has no zones in " + region }
+    }
+    return Json { ok: true, zone: zones[0] }
+}
+
+func computeStart(ctx: Json, httpService: HttpHostServices, region: string, spec: Json) Json {
+    zRes := zoneFor(ctx, httpService, region)
+    if !zRes.flag("ok") { return zRes }
+    zone := zRes.text("zone")
+    name := instanceName(spec)
+    key := ciComputeKey(spec)
+    machine := spec.text("machine") != "" ? spec.text("machine") : COMPUTE_DEFAULT_MACHINE
+    labels := labelsOf(spec.get("tags"))
+    series := seriesOf(machine)
+    specGpu := spec.text("gpu")
+
+    var gpuList: Json[] = []
+    if specGpu != "" {
+        parts := split(specGpu, ":")
+        gType := parts.length > 0 ? parts[0] : ""
+        cntRaw := parts.length > 1 ? parts[1] : "1"
+        cnt := parseNumber(cntRaw)
+        if gType == "" || !finite(cnt) || floor(cnt) != cnt || cnt < 1 {
+            return Json { ok: false, error: "`cloud.gpu` is `<type>[:<count>]`, e.g. nvidia-l4:1, not `" + specGpu + "`." }
+        }
+        gpuList.push(Json { acceleratorType: "zones/" + zone + "/acceleratorTypes/" + gType, acceleratorCount: cnt })
+    }
+
+    var initParams = Json {
+        sourceImage: sourceImage(machine, spec.text("image")),
+        diskSizeGb: DISK_GB,
+        labels
+    }
+    if includes(PD_BALANCED_SERIES, series) {
+        initParams = initParams.set("diskType", jsonValue("zones/" + zone + "/diskTypes/pd-balanced"))
+    }
+    maxSec := max(30, ceil(spec.num("maxSeconds")))
+    var scheduling = Json {
+        provisioningModel: "STANDARD",
+        maxRunDuration: Json { seconds: "" + maxSec },
+        instanceTerminationAction: "DELETE"
+    }
+    if gpuList.length > 0 {
+        scheduling = scheduling.set("onHostMaintenance", jsonValue("TERMINATE")).set("automaticRestart", jsonValue(false))
+    }
+    desc := spec.text("name")
+    var body = Json {
+        name,
+        description: len(desc) > 2048 ? substring(desc, 0, 2048) : desc,
+        machineType: "zones/" + zone + "/machineTypes/" + machine,
+        labels,
+        disks: [Json { boot: true, autoDelete: true, initializeParams: initParams }],
+        networkInterfaces: [Json {
+            network: "global/networks/default",
+            accessConfigs: [Json { "type": "ONE_TO_ONE_NAT", name: "External NAT" }]
+        }],
+        serviceAccounts: [],
+        metadata: Json {
+            items: [
+                Json { key: "startup-script", value: startupScript(spec.text("bootstrap")) },
+                Json { key: TAGS_METADATA, value: spec.get("tags").encode() }
+            ]
+        },
+        scheduling
+    }
+    if gpuList.length > 0 {
+        body = body.set("guestAccelerators", jsonValue(gpuList))
+    }
+
+    insRes := ciCall(
+        ctx,
+        httpService,
+        "POST",
+        computeProjectUrl(ctx.text("project")) + "/zones/" + encodeUrlComponent(zone) + "/instances?requestId=" + uuidOf(key),
+        body,
+        true
+    )
+    if !insRes.flag("ok") {
+        if insRes.num("status") == 409 {
+            return Json { ok: true, handle: computeHandleOf(name, zone) }
+        }
+        return insRes
+    }
+    var op = insRes.get("data")
+    opName := op.text("name")
+    if opName != "" && op.text("status") != "DONE" {
+        wRes := ciCall(
+            ctx,
+            httpService,
+            "POST",
+            computeProjectUrl(ctx.text("project")) + "/zones/" + encodeUrlComponent(zone) + "/operations/" + encodeUrlComponent(opName) + "/wait",
+            Json {},
+            false
+        )
+        if wRes.flag("ok") { op = wRes.get("data") }
+    }
+    errs := op.get("error").rows("errors")
+    if errs.length > 0 {
+        var msgs: string[] = []
+        for e in errs {
+            msgs.push(e.text("message") != "" ? e.text("message") : e.text("code"))
+        }
+        return Json { ok: false, error: "Compute Engine could not create " + name + " in " + zone + ": " + join(msgs, "; ") }
+    }
+    return Json { ok: true, handle: computeHandleOf(name, zone) }
+}
+
+func computeStatus(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    zone := handle.get("data").text("zone")
+    if zone == "" { return Json { ok: true, status: Json { state: "gone" } } }
+    res := ciCall(ctx, httpService, "GET", computeInstanceUrl(ctx.text("project"), zone, handle.text("id")), Json {}, false)
+    if !res.flag("ok") {
+        if res.num("status") == 404 { return Json { ok: true, status: Json { state: "gone" } } }
+        return res
+    }
+    st := res.get("data").text("status")
+    state := (st == "PROVISIONING" || st == "STAGING" || st == "PENDING") ? "starting" : (st == "RUNNING" ? "running" : "stopped")
+    return Json { ok: true, status: Json { state, detail: st } }
+}
+
+func computeTeardown(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    zone := handle.get("data").text("zone")
+    if zone == "" { return Json { ok: true } }
+    res := ciCall(ctx, httpService, "DELETE", computeInstanceUrl(ctx.text("project"), zone, handle.text("id")), Json {}, false)
+    if !res.flag("ok") && res.num("status") != 404 { return res }
+    return Json { ok: true }
+}
+
+func computeListTagged(ctx: Json, httpService: HttpHostServices, tagKey: string, regions: string[]) Json {
+    var out: Json[] = []
+    var pageToken = ""
+    for true {
+        var url = computeProjectUrl(ctx.text("project")) + "/aggregated/instances?filter=" +
+            encodeUrlComponent("labels." + labelKey(tagKey) + ":*") +
+            "&returnPartialSuccess=true&maxResults=500"
+        if pageToken != "" { url = url + "&pageToken=" + encodeUrlComponent(pageToken) }
+        res := ciCall(ctx, httpService, "GET", url, Json {}, false)
+        if !res.flag("ok") { return res }
+        page := res.get("data")
+        itemsObj := page.get("items")
+        if itemsObj.kind() == "object" {
+            for scope in itemsObj.keys() {
+                zone := stripPrefix(scope, "zones/")
+                if regions.length > 0 && !includes(regions, stripZoneLetter(zone)) { continue }
+                for inst in itemsObj.get(scope).rows("instances") {
+                    iName := inst.text("name")
+                    if iName == "" { continue }
+                    var rawTags = ""
+                    for item in inst.get("metadata").rows("items") {
+                        if item.text("key") == TAGS_METADATA { rawTags = item.text("value") }
+                    }
+                    tags := parseTags(rawTags)
+                    if tags.kind() != "object" || !tags.get(tagKey).exists() { continue }
+                    st := inst.text("status")
+                    var entry = Json {
+                        handle: computeHandleOf(iName, zone),
+                        tags,
+                        live: st != "TERMINATED" && st != "STOPPED" && st != "SUSPENDED"
+                    }
+                    if inst.text("creationTimestamp") != "" {
+                        entry = entry.set("createdAt", jsonValue(inst.text("creationTimestamp")))
+                    }
+                    out.push(entry)
+                }
+            }
+        }
+        pageToken = page.text("nextPageToken")
+        if pageToken == "" { break }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Cloud Run Jobs CI Executor
+// ---------------------------------------------------------------------------
+
+func runJobsUrl(project: string, region: string) string {
+    return "https://run.googleapis.com/v2/projects/" + encodeUrlComponent(project) + "/locations/" + encodeUrlComponent(region) + "/jobs"
+}
+
+export func runResources(machine: string) Json {
+    size := parseCiContainerSize(machine)
+    if size.kind() == "object" {
+        vcpus := size.num("vcpus")
+        memGb := size.num("memoryGb")
+        var minMem = -1
+        var maxMem = -1
+        if vcpus == 1 { minMem = 0.5; maxMem = 4 }
+        if vcpus == 2 { minMem = 0.5; maxMem = 8 }
+        if vcpus == 4 { minMem = 2; maxMem = 16 }
+        if vcpus == 6 { minMem = 4; maxMem = 24 }
+        if vcpus == 8 { minMem = 4; maxMem = 32 }
+        if minMem > 0 && memGb >= minMem && memGb <= maxMem {
+            mib := round(memGb * 1024)
+            memStr := mib % 1024 == 0 ? "" + (mib / 1024) + "Gi" : "" + mib + "Mi"
+            return Json { ok: true, cpu: "" + vcpus, memory: memStr }
+        }
+    }
+    return Json {
+        ok: false,
+        error: "Cloud Run sizes a job by vCPUs (1, 2, 4, 6 or 8) and memory, as `<vCPUs>vcpu-<GiB>gb` (e.g. " + RUN_DEFAULT_MACHINE + " or 4vcpu-16gb), not `" + machine + "`."
+    }
+}
+
+func runHandleOf(name: string, region: string) Json {
+    return Json {
+        id: name,
+        region,
+        label: "gcp run job " + name + " (" + region + ")",
+        data: Json { kind: "container" }
+    }
+}
+
+func runPermissions() Json[] {
+    return [
+        Json { permission: "run.jobs.create", label: "Create the job's Cloud Run job" },
+        Json { permission: "run.jobs.run", label: "Start it" },
+        Json { permission: "run.jobs.get", label: "Follow it" },
+        Json { permission: "run.jobs.list", label: "Find leftovers" },
+        Json { permission: "run.executions.list", label: "Follow its execution" },
+        Json { permission: "run.jobs.delete", label: "Delete it when the job ends" }
+    ]
+}
+
+func runPreflight(ctx: Json, httpService: HttpHostServices, region: string) Json {
+    var problems: string[] = []
+    var missing: Json[] = []
+    m1 := missingOnProject(ctx, httpService, runPermissions())
+    if !m1.flag("ok") {
+        if m1.flag("apiDisabled") { problems.push(m1.text("error")) } else { return m1 }
+    } else {
+        for p in m1.rows("missing") { missing.push(p) }
+    }
+    m2 := missingServiceAccountPermissions(ctx, httpService)
+    if !m2.flag("ok") {
+        if m2.flag("apiDisabled") {
+            msg := m2.text("error")
+            if !includes(problems, msg) { problems.push(msg) }
+        } else {
+            return m2
+        }
+    } else {
+        for p in m2.rows("missing") { missing.push(p) }
+    }
+    jRes := ciCall(ctx, httpService, "GET", runJobsUrl(ctx.text("project"), region) + "?pageSize=1", Json {}, false)
+    if !jRes.flag("ok") && jRes.flag("apiDisabled") {
+        msg := jRes.text("error")
+        if !includes(problems, msg) { problems.push(msg) }
+    }
+    return Json { ok: true, result: Json { ok: missing.length == 0 && problems.length == 0, missing, problems, region } }
+}
+
+func runStart(ctx: Json, httpService: HttpHostServices, region: string, spec: Json) Json {
+    if spec.text("gpu") != "" {
+        return Json { ok: false, error: "Cloud Run jobs here have no GPUs: use the `vm` kind (Compute Engine) for a GPU job." }
+    }
+    resSpec := runResources(spec.text("machine") != "" ? spec.text("machine") : RUN_DEFAULT_MACHINE)
+    if !resSpec.flag("ok") { return resSpec }
+    project := ctx.text("project")
+    var anns = Json {}
+    anns = anns.set(TAGS_ANNOTATION, jsonValue(spec.get("tags").encode()))
+    timeoutSec := min(MAX_RUN_TIMEOUT_SECONDS, max(60, ceil(spec.num("maxSeconds"))))
+    body := Json {
+        labels: labelsOf(spec.get("tags")),
+        annotations: anns,
+        startExecutionToken: "run",
+        template: Json {
+            taskCount: 1,
+            template: Json {
+                containers: [Json {
+                    image: spec.text("image") != "" ? spec.text("image") : RUN_DEFAULT_IMAGE,
+                    command: ["/bin/sh", "-c"],
+                    args: [spec.text("bootstrap")],
+                    resources: Json { limits: Json { cpu: resSpec.text("cpu"), memory: resSpec.text("memory") } }
+                }],
+                timeout: "" + timeoutSec + "s",
+                maxRetries: 0,
+                serviceAccount: serviceAccountEmail(project)
+            }
+        }
+    }
+    saRes := ensureServiceAccount(ctx, httpService)
+    if !saRes.flag("ok") { return saRes }
+    fresh := saRes.flag("fresh")
+    name := JOB_PREFIX + ciComputeKey(spec)
+
+    var attempt = 0
+    for true {
+        cRes := ciCall(ctx, httpService, "POST", runJobsUrl(project, region) + "?jobId=" + name, body, true)
+        if cRes.flag("ok") || cRes.num("status") == 409 {
+            return Json { ok: true, handle: runHandleOf(name, region) }
+        }
+        if fresh && attempt < 8 && isSettlingErr(cRes) {
+            sleep(10000)
+            attempt = attempt + 1
+            continue
+        }
+        return cRes
+    }
+    return Json { ok: true, handle: runHandleOf(name, region) }
+}
+
+func runStatus(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    res := ciCall(ctx, httpService, "GET", runJobsUrl(ctx.text("project"), handle.text("region")) + "/" + encodeUrlComponent(handle.text("id")) + "/executions", Json {}, false)
+    if !res.flag("ok") {
+        if res.num("status") == 404 { return Json { ok: true, status: Json { state: "gone" } } }
+        return res
+    }
+    execs := res.get("data").rows("executions")
+    if execs.length == 0 { return Json { ok: true, status: Json { state: "starting" } } }
+    ex := execs[0]
+    if ex.text("completionTime") != "" {
+        how := ex.num("succeededCount") > 0 ? "succeeded" : "failed or was cancelled"
+        return Json { ok: true, status: Json { state: "stopped", detail: "The execution " + how + "." } }
+    }
+    state := ex.num("runningCount") > 0 ? "running" : "starting"
+    return Json { ok: true, status: Json { state } }
+}
+
+func runTeardown(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    res := ciCall(ctx, httpService, "DELETE", runJobsUrl(ctx.text("project"), handle.text("region")) + "/" + encodeUrlComponent(handle.text("id")), Json {}, false)
+    if !res.flag("ok") && res.num("status") != 404 { return res }
+    return Json { ok: true }
+}
+
+func runListTagged(ctx: Json, httpService: HttpHostServices, tagKey: string, regions: string[]) Json {
+    var out: Json[] = []
+    for region in unique(regions) {
+        var pageToken = ""
+        for true {
+            var url = runJobsUrl(ctx.text("project"), region) + "?pageSize=100"
+            if pageToken != "" { url = url + "&pageToken=" + encodeUrlComponent(pageToken) }
+            res := ciCall(ctx, httpService, "GET", url, Json {}, false)
+            if !res.flag("ok") {
+                if res.flag("apiDisabled") { break }
+                return res
+            }
+            page := res.get("data")
+            for job in page.rows("jobs") {
+                jId := lastSegment(job.text("name"))
+                if !startsWith(jId, JOB_PREFIX) { continue }
+                tags := parseTags(job.get("annotations").text(TAGS_ANNOTATION))
+                if tags.kind() != "object" || !tags.get(tagKey).exists() { continue }
+                var entry = Json {
+                    handle: runHandleOf(jId, region),
+                    tags,
+                    live: job.get("latestCreatedExecution").text("completionTime") == ""
+                }
+                if job.text("createTime") != "" { entry = entry.set("createdAt", jsonValue(job.text("createTime"))) }
+                out.push(entry)
+            }
+            pageToken = page.text("nextPageToken")
+            if pageToken == "" { break }
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Cloud Build CI Executor
+// ---------------------------------------------------------------------------
+
+func buildsUrl(project: string, region: string) string {
+    return "https://cloudbuild.googleapis.com/v1/projects/" + encodeUrlComponent(project) + "/locations/" + encodeUrlComponent(region) + "/builds"
+}
+
+export func buildMachineType(machine: string) Json {
+    normal := replace(toLower(trim(machine)), "_", "-")
+    if !includes(BUILD_MACHINES, normal) {
+        return Json { ok: false, error: "Cloud Build runs on " + join(BUILD_MACHINES, ", ") + ", not `" + machine + "`." }
+    }
+    return Json { ok: true, machineType: replace(toUpper(normal), "-", "_") }
+}
+
+export func buildTag(text: string) string {
+    chars := split(text, "")
+    var out = ""
+    for ch in chars {
+        if testPattern("^[A-Za-z0-9_.-]$", "", ch) {
+            out = out + ch
+        } else {
+            out = out + "_"
+        }
+    }
+    if len(out) > 128 { out = substring(out, 0, 128) }
+    if testPattern("^[A-Za-z0-9_]", "", out) { return out }
+    pref := "_" + out
+    return len(pref) > 128 ? substring(pref, 0, 128) : pref
+}
+
+func buildHandleOf(id: string, region: string) Json {
+    return Json { id, region, label: "gcp cloud build " + id + " (" + region + ")", data: Json { kind: "build" } }
+}
+
+func buildPermissions() Json[] {
+    return [
+        Json { permission: "cloudbuild.builds.create", label: "Start the job's build" },
+        Json { permission: "cloudbuild.builds.get", label: "Follow it" },
+        Json { permission: "cloudbuild.builds.list", label: "Find leftovers" },
+        Json { permission: "cloudbuild.builds.update", label: "Cancel it when the job ends" }
+    ]
+}
+
+func listBuildsPaged(ctx: Json, httpService: HttpHostServices, region: string, filter: string) Json {
+    var out: Json[] = []
+    var pageToken = ""
+    for true {
+        var url = buildsUrl(ctx.text("project"), region) + "?filter=" + encodeUrlComponent(filter) + "&pageSize=100"
+        if pageToken != "" { url = url + "&pageToken=" + encodeUrlComponent(pageToken) }
+        res := ciCall(ctx, httpService, "GET", url, Json {}, false)
+        if !res.flag("ok") { return res }
+        page := res.get("data")
+        for b in page.rows("builds") { out.push(b) }
+        pageToken = page.text("nextPageToken")
+        if pageToken == "" { break }
+    }
+    return Json { ok: true, builds: out }
+}
+
+func buildPreflight(ctx: Json, httpService: HttpHostServices, region: string) Json {
+    var problems: string[] = []
+    var missing: Json[] = []
+    m1 := missingOnProject(ctx, httpService, buildPermissions())
+    if !m1.flag("ok") {
+        if m1.flag("apiDisabled") { problems.push(m1.text("error")) } else { return m1 }
+    } else {
+        for p in m1.rows("missing") { missing.push(p) }
+    }
+    m2 := missingServiceAccountPermissions(ctx, httpService)
+    if !m2.flag("ok") {
+        if m2.flag("apiDisabled") {
+            msg := m2.text("error")
+            if !includes(problems, msg) { problems.push(msg) }
+        } else {
+            return m2
+        }
+    } else {
+        for p in m2.rows("missing") { missing.push(p) }
+    }
+    bRes := ciCall(ctx, httpService, "GET", buildsUrl(ctx.text("project"), region) + "?pageSize=1", Json {}, false)
+    if !bRes.flag("ok") && bRes.flag("apiDisabled") {
+        msg := bRes.text("error")
+        if !includes(problems, msg) { problems.push(msg) }
+    }
+    return Json { ok: true, result: Json { ok: missing.length == 0 && problems.length == 0, missing, problems, region } }
+}
+
+func buildStart(ctx: Json, httpService: HttpHostServices, region: string, spec: Json) Json {
+    if spec.text("gpu") != "" {
+        return Json { ok: false, error: "Cloud Build has no GPUs: use the `vm` kind (Compute Engine) for a GPU job." }
+    }
+    mtRes := buildMachineType(spec.text("machine") != "" ? spec.text("machine") : BUILD_DEFAULT_MACHINE)
+    if !mtRes.flag("ok") { return mtRes }
+    project := ctx.text("project")
+    kTag := "iwci-" + ciComputeKey(spec)
+
+    earlierRes := listBuildsPaged(ctx, httpService, region, "tags=\"" + kTag + "\"")
+    if !earlierRes.flag("ok") { return earlierRes }
+    for b in earlierRes.rows("builds") {
+        if b.text("id") != "" {
+            return Json { ok: true, handle: buildHandleOf(b.text("id"), region) }
+        }
+    }
+
+    var bTags: string[] = []
+    specTags := spec.get("tags")
+    if specTags.kind() == "object" {
+        for k in specTags.keys() { bTags.push(buildTag(k)) }
+    }
+    bTags.push(kTag)
+
+    var subs = Json {}
+    subs = subs.set(TAGS_SUBSTITUTION, jsonValue(specTags.encode()))
+    timeoutSec := min(MAX_BUILD_TIMEOUT_SECONDS, max(60, ceil(spec.num("maxSeconds"))))
+    body := Json {
+        steps: [Json {
+            name: spec.text("image") != "" ? spec.text("image") : BUILD_DEFAULT_IMAGE,
+            script: spec.text("bootstrap")
+        }],
+        timeout: "" + timeoutSec + "s",
+        tags: unique(bTags),
+        substitutions: subs,
+        serviceAccount: "projects/" + project + "/serviceAccounts/" + serviceAccountEmail(project),
+        options: Json {
+            machineType: mtRes.text("machineType"),
+            logging: "NONE",
+            substitutionOption: "ALLOW_LOOSE"
+        }
+    }
+
+    saRes := ensureServiceAccount(ctx, httpService)
+    if !saRes.flag("ok") { return saRes }
+    fresh := saRes.flag("fresh")
+
+    var attempt = 0
+    for true {
+        cRes := ciCall(ctx, httpService, "POST", buildsUrl(project, region), body, true)
+        if cRes.flag("ok") {
+            bId := cRes.get("data").get("metadata").get("build").text("id")
+            if bId == "" { return Json { ok: false, error: "Cloud Build started no build" } }
+            return Json { ok: true, handle: buildHandleOf(bId, region) }
+        }
+        if fresh && attempt < 8 && isSettlingErr(cRes) {
+            sleep(10000)
+            attempt = attempt + 1
+            continue
+        }
+        return cRes
+    }
+    return Json { ok: false, error: "Cloud Build started no build" }
+}
+
+func buildStatus(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    res := ciCall(ctx, httpService, "GET", buildsUrl(ctx.text("project"), handle.text("region")) + "/" + encodeUrlComponent(handle.text("id")), Json {}, false)
+    if !res.flag("ok") {
+        if res.num("status") == 404 { return Json { ok: true, status: Json { state: "gone" } } }
+        return res
+    }
+    st := res.get("data").text("status")
+    if st == "WORKING" { return Json { ok: true, status: Json { state: "running", detail: st } } }
+    if includes(["PENDING", "QUEUED", "WORKING", "STATUS_UNKNOWN"], st) {
+        return Json { ok: true, status: Json { state: "starting", detail: st } }
+    }
+    return Json { ok: true, status: Json { state: "gone", detail: st } }
+}
+
+func buildTeardown(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    url := buildsUrl(ctx.text("project"), handle.text("region")) + "/" + encodeUrlComponent(handle.text("id"))
+    res := ciCall(ctx, httpService, "POST", url + ":cancel", Json {}, true)
+    if res.flag("ok") || res.num("status") == 404 { return Json { ok: true } }
+    stRes := buildStatus(ctx, httpService, handle)
+    if stRes.flag("ok") && stRes.get("status").text("state") == "gone" { return Json { ok: true } }
+    return res
+}
+
+func buildListTagged(ctx: Json, httpService: HttpHostServices, tagKey: string, regions: string[]) Json {
+    var out: Json[] = []
+    filter := "tags=\"" + buildTag(tagKey) + "\" AND (status=\"PENDING\" OR status=\"QUEUED\" OR status=\"WORKING\")"
+    for region in unique(regions) {
+        bRes := listBuildsPaged(ctx, httpService, region, filter)
+        if !bRes.flag("ok") {
+            if bRes.flag("apiDisabled") { continue }
+            return bRes
+        }
+        for build in bRes.rows("builds") {
+            bId := build.text("id")
+            tags := parseTags(build.get("substitutions").text(TAGS_SUBSTITUTION))
+            if bId == "" || tags.kind() != "object" || !tags.get(tagKey).exists() { continue }
+            var entry = Json { handle: buildHandleOf(bId, region), tags, live: true }
+            if build.text("createTime") != "" { entry = entry.set("createdAt", jsonValue(build.text("createTime"))) }
+            out.push(entry)
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Unified CI Executor Entrypoints
+// ---------------------------------------------------------------------------
+
+func handleKindOf(handle: Json) string {
+    k := handle.get("data").text("kind")
+    if k == "container" || k == "build" { return k }
+    return "vm"
+}
+
+export func gcpCiPreflight(ctx: Json, httpService: HttpHostServices, kind: string, region: string) Json {
+    where := region != "" ? region : CI_DEFAULT_REGION
+    if kind == "vm" { return computePreflight(ctx, httpService, where) }
+    if kind == "container" { return runPreflight(ctx, httpService, where) }
+    if kind == "build" { return buildPreflight(ctx, httpService, where) }
+    return Json { ok: false, error: "Google Cloud runs CI jobs of kind `vm`, `container` and `build`, not `" + kind + "`." }
+}
+
+export func gcpCiStart(ctx: Json, httpService: HttpHostServices, spec: Json) Json {
+    region := spec.text("region") != "" ? spec.text("region") : CI_DEFAULT_REGION
+    kind := spec.text("kind")
+    if kind == "vm" { return computeStart(ctx, httpService, region, spec) }
+    if kind == "container" { return runStart(ctx, httpService, region, spec) }
+    if kind == "build" { return buildStart(ctx, httpService, region, spec) }
+    return Json { ok: false, error: "Google Cloud runs CI jobs of kind `vm`, `container` and `build`, not `" + kind + "`." }
+}
+
+export func gcpCiStatus(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    kind := handleKindOf(handle)
+    if kind == "container" { return runStatus(ctx, httpService, handle) }
+    if kind == "build" { return buildStatus(ctx, httpService, handle) }
+    return computeStatus(ctx, httpService, handle)
+}
+
+export func gcpCiTeardown(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    kind := handleKindOf(handle)
+    if kind == "container" { return runTeardown(ctx, httpService, handle) }
+    if kind == "build" { return buildTeardown(ctx, httpService, handle) }
+    return computeTeardown(ctx, httpService, handle)
+}
+
+export func gcpCiListTagged(ctx: Json, httpService: HttpHostServices, tagKey: string, regions: string[]) Json {
+    where := regions.length > 0 ? regions : [CI_DEFAULT_REGION]
+    var out: Json[] = []
+    r1 := computeListTagged(ctx, httpService, tagKey, where)
+    if r1.flag("ok") {
+        for x in r1.rows("items") { out.push(x) }
+    } else if !r1.flag("apiDisabled") && r1.num("status") != 403 {
+        return r1
+    }
+    r2 := runListTagged(ctx, httpService, tagKey, where)
+    if r2.flag("ok") {
+        for x in r2.rows("items") { out.push(x) }
+    } else if !r2.flag("apiDisabled") && r2.num("status") != 403 {
+        return r2
+    }
+    r3 := buildListTagged(ctx, httpService, tagKey, where)
+    if r3.flag("ok") {
+        for x in r3.rows("items") { out.push(x) }
+    } else if !r3.flag("apiDisabled") && r3.num("status") != 403 {
+        return r3
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// 5. CI Credential Lending & GKE Scoped CI Token
+// ---------------------------------------------------------------------------
+
+func freshToken(ctx: Json, httpService: HttpHostServices, scope: string) Json {
+    res := fetchAccessTokenRaw(ctx.get("key"), httpService, scope)
+    if !res.flag("ok") { return res }
+    return Json {
+        ok: true,
+        token: res.text("token"),
+        expiresAt: isoFromMillis(now() + res.num("expiresInSec") * 1000)
+    }
+}
+
+func generateScopedToken(ctx: Json, httpService: HttpHostServices, bearer: string, seconds: number, scopes: string[]) Json {
+    email := ctx.get("key").text("client_email")
+    url := "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/" + encodeUrlComponent(email) + ":generateAccessToken"
+    res := gcpAuthRequest(
+        ctx,
+        httpService,
+        "POST",
+        url,
+        Json { scope: scopes, lifetime: "" + seconds + "s" }.encode(),
+        true,
+        Json { Authorization: "Bearer " + bearer }
+    )
+    if !res.flag("ok") { return res }
+    data := res.get("data")
+    tok := data.text("accessToken")
+    exp := data.text("expireTime")
+    if tok == "" || exp == "" {
+        return Json { ok: false, error: "generateAccessToken answered without a token" }
+    }
+    return Json { ok: true, token: tok, expiresAt: exp }
+}
+
+export func gkeCiToken(ctx: Json, httpService: HttpHostServices, seconds: number) Json {
+    wanted := min(MAX_LEND_SECONDS, max(ONE_HOUR, ceil(seconds)))
+    bearerRes := freshToken(ctx, httpService, "")
+    if bearerRes.flag("ok") {
+        lifetimes := wanted > ONE_HOUR ? [wanted, ONE_HOUR] : [ONE_HOUR]
+        for lt in lifetimes {
+            minted := generateScopedToken(ctx, httpService, bearerRes.text("token"), lt, [GKE_TOKEN_SCOPE])
+            if minted.flag("ok") { return minted }
+        }
+    }
+    return freshToken(ctx, httpService, GKE_TOKEN_SCOPE)
+}
+
+export func lendGcpToken(ctx: Json, httpService: HttpHostServices, request: Json) Json {
+    var minted = freshToken(ctx, httpService, "")
+    if !minted.flag("ok") { return minted }
+    wanted := min(MAX_LEND_SECONDS, ceil(request.num("ttlSeconds")))
+    if wanted > ONE_HOUR {
+        genRes := generateScopedToken(ctx, httpService, minted.text("token"), wanted, ["https://www.googleapis.com/auth/cloud-platform"])
+        if genRes.flag("ok") { minted = genRes }
+    }
+    expMs := isoMillis(minted.text("expiresAt"))
+    lasts := max(1, round((expMs - now()) / 60000))
+    alias := request.text("alias")
+    tokenFile := "/root/.config/gcloud/" + alias + ".token"
+    project := ctx.text("project")
+    tok := minted.text("token")
+    return Json {
+        ok: true,
+        material: Json {
+            env: Json {
+                CLOUDSDK_AUTH_ACCESS_TOKEN_FILE: [Json { text: tokenFile }],
+                GOOGLE_OAUTH_ACCESS_TOKEN: tok,
+                CLOUDSDK_CORE_PROJECT: [Json { text: project }],
+                GOOGLE_CLOUD_PROJECT: [Json { text: project }]
+            },
+            files: [Json { path: tokenFile, mode: "600", content: tok }],
+            expiresAt: minted.text("expiresAt"),
+            summary: "an access token for the service account, " + lasts + " minutes"
+        }
+    }
+}

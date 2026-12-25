@@ -1,0 +1,154 @@
+import { jsonValue, readJson } from "std/json"
+import { toUpper } from "std/str"
+import { testPattern } from "std/regex"
+import { includes, sorted, compareText } from "std/collections"
+
+func regionForGroup(group: string) string {
+    if group == "US West (California, USA)" { return "us-west2" }
+    if group == "US East (Virginia, USA)" { return "us-east4-eqdc4a" }
+    if group == "EU West (Amsterdam, Netherlands)" { return "europe-west4-drams3a" }
+    if group == "Southeast Asia (Singapore)" { return "asia-southeast1-eqsg3a" }
+    return ""
+}
+
+func componentTypesFor(name: string) string[] {
+    if name == "Builds" || name == "Deployments" { return ["service", "deployment"] }
+    if name == "Compute" || name == "Networking — Private" { return ["service"] }
+    if name == "Storage" { return ["volume"] }
+    if name == "Networking — Public" { return ["service", "domain", "tcp-proxy"] }
+    return []
+}
+
+func normalizeState(s: string) string {
+    u := toUpper(s)
+    if u == "IDENTIFIED" { return "identified" }
+    if u == "MONITORING" { return "monitoring" }
+    if u == "RESOLVED" || u == "COMPLETED" { return "resolved" }
+    return "investigating"
+}
+
+func impactRank(imp: string) number {
+    if imp == "maintenance" { return 0 }
+    if imp == "minor" { return 1 }
+    if imp == "major" { return 2 }
+    if imp == "critical" { return 3 }
+    return 1
+}
+
+func impactOf(components: Json[]) string {
+    var worst = "minor"
+    for c in components {
+        i := toUpper(c.text("impact"))
+        var mapped = "minor"
+        if i == "MAJOR_OUTAGE" || i == "FULL_OUTAGE" {
+            mapped = "critical"
+        } else if i == "PARTIAL_OUTAGE" {
+            mapped = "major"
+        } else if i == "UNDER_MAINTENANCE" {
+            mapped = "maintenance"
+        }
+        if impactRank(mapped) > impactRank(worst) {
+            worst = mapped
+        }
+    }
+    return worst
+}
+
+func toIncident(raw: Json, maintenance: bool) Json {
+    components := raw.rows("components")
+    var regions: string[] = []
+    var services: string[] = []
+    var types: string[] = []
+    var providerWide = false
+    var relevant = components.length == 0
+    ignored := ["Authentication", "Payments & Billing"]
+
+    for c in components {
+        group := c.text("groupName")
+        name := c.text("name")
+        if includes(ignored, group) || includes(ignored, name) { continue }
+        relevant = true
+        region := regionForGroup(group)
+        if region != "" && !includes(regions, region) {
+            regions.push(region)
+        }
+        var svcLabel = name
+        if region == "" {
+            if group != "" && name != "" {
+                svcLabel = group + ": " + name
+            } else if group != "" {
+                svcLabel = group
+            }
+        }
+        if svcLabel != "" && !includes(services, svcLabel) {
+            services.push(svcLabel)
+        }
+        for t in componentTypesFor(name) {
+            if !includes(types, t) { types.push(t) }
+        }
+        if group == "Railway" && testPattern("^(API|Dashboard)\\b", "", name) {
+            providerWide = true
+        }
+    }
+
+    if !relevant { return jsonValue(null) }
+    if components.length == 0 { providerWide = true }
+
+    updates := sorted(raw.rows("updates"), (a: Json, b: Json) => compareText(b.text("createdAt"), a.text("createdAt")))
+    hasLatest := updates.length > 0
+    latest := hasLatest ? updates[0] : Json {}
+    st := normalizeState(raw.text("status"))
+    extId := raw.text("id") != "" ? raw.text("id") : (raw.text("slug") != "" ? raw.text("slug") : raw.text("title"))
+    slug := raw.text("slug")
+    url := slug != "" ? "https://status.railway.com/incident/" + slug : "https://status.railway.com"
+    startedAt := raw.text("createdAt") != "" ? raw.text("createdAt") : "1970-01-01T00:00:00.000Z"
+
+    var out = Json {
+        externalId: extId,
+        title: raw.text("title") != "" ? raw.text("title") : "Railway incident",
+        state: st,
+        impact: maintenance ? "maintenance" : impactOf(components),
+        url,
+        startedAt,
+        regions,
+        services
+    }
+    if raw.text("resolvedAt") != "" && st == "resolved" {
+        out = out.set("resolvedAt", jsonValue(raw.text("resolvedAt")))
+    }
+    if hasLatest && latest.text("createdAt") != "" {
+        out = out.set("lastUpdateAt", jsonValue(latest.text("createdAt")))
+    }
+    if hasLatest && latest.text("message") != "" {
+        out = out.set("lastUpdateText", jsonValue(latest.text("message")))
+    }
+    if types.length > 0 {
+        out = out.set("resourceTypes", jsonValue(types))
+    }
+    if providerWide {
+        out = out.set("providerWide", jsonValue(true))
+    }
+    return out
+}
+
+export func parseStatusFeed(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() != "object" || parsed.get("activeIncidents").kind() != "array" {
+        return Json { ok: false, error: "Railway status feed: unexpected body", incidents: [] }
+    }
+    var out: Json[] = []
+    for item in parsed.rows("activeIncidents") {
+        inc := toIncident(item, false)
+        if inc.kind() == "object" && inc.text("state") != "resolved" && inc.text("externalId") != "" {
+            out.push(inc)
+        }
+    }
+    for m in parsed.rows("maintenances") {
+        if !testPattern("IN_PROGRESS|ACTIVE", "i", m.text("status")) { continue }
+        inc := toIncident(m.set("status", jsonValue("MONITORING")), true)
+        if inc.kind() == "object" && inc.text("externalId") != "" {
+            out.push(inc)
+        }
+    }
+    return Json { ok: true, incidents: out }
+}

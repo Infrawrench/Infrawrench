@@ -1,0 +1,136 @@
+import { dict } from "std/collections"
+import { postNotification } from "std/host"
+import { jsonValue } from "std/json"
+import { withTimeout } from "std/time"
+import { listPings, markPing, rangeText } from "@infrawrench/ship-storage/pings"
+import { ClientReply, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { openClient } from "../clients"
+import { Directory, directory } from "../metadata"
+import { accountPlugins } from "../registry"
+
+// Watches metrics of local accounts and says so on this computer when one
+// leaves its range.
+
+const FETCH_MS = 25000
+
+func series(catalog: Directory, target: Json) ClientReply {
+    accountId := target.text("accountId")
+    return match openClient(catalog, accountId) {
+        client: PluginClient => {
+            if client.fetchMetricSeries == null { return ClientReply.Err("This plugin does not expose metric series", 400) }
+            fetch := client.fetchMetricSeries
+            return withTimeout(FETCH_MS, () => fetch(Json { resourceTypeId: target.text("resourceTypeId"), resourceId: target.text("resourceId"), accountId }), ClientReply.Err("The provider did not answer in time.", 504))
+        },
+        _ => ClientReply.Err("Could not read this account's credentials.", 400),
+    }
+}
+
+func listed(reply: ClientReply) Json[] {
+    value := replyJson(reply)
+    return value.kind() == "array" ? value.list() : value.rows("series")
+}
+
+// {series: [{label, unit, latest}]}, or {error}.
+[host]
+export func metricSeries(input: Json) Json {
+    path := input.text("path")
+    reply := series(directory(path, accountPlugins(path)), input)
+    if !replyOk(reply) { return Json { "error": replyError(reply) } }
+    var found: Json[] = []
+    for one in listed(reply) {
+        points := one.rows("points")
+        found.push(Json { label: one.get("label"), unit: one.text("unit"), latest: points.length > 0 ? points[points.length - 1].get("value") : jsonValue(null) })
+    }
+    return Json { series: found }
+}
+
+func stateOf(value: number, ping: Json) string {
+    if ping.get("min").kind() == "number" && value < ping.num("min") { return "below" }
+    return ping.get("max").kind() == "number" && value > ping.num("max") ? "above" : "ok"
+}
+
+func compare(path: string, pings: Json[], found: Json[], tell: async (title: string, message: string) => bool) {
+    for ping in pings {
+        for one in found {
+            points := one.rows("points")
+            if one.text("label") != ping.text("label") || points.length == 0 { continue }
+            value := points[points.length - 1].num("value")
+            state := stateOf(value, ping)
+            // Said once, and again only after it was back in range or on the other side.
+            if state == ping.text("state") { continue }
+            unit := one.text("unit") == "" ? "" : " " + one.text("unit")
+            if state != "ok" { _told := tell(ping.text("name") + ": " + ping.text("label") + " " + state + " range", "Latest " + value + unit + " (allowed " + rangeText(ping) + unit + ")") }
+            markPing(path, ping.text("id"), state)
+        }
+    }
+}
+
+export func checkPings(catalog: Directory, tell: async (title: string, message: string) => bool) {
+    groups := dict<Json[]>()
+    for ping in listPings(catalog.path, "") { groups.append(Json { account: ping.get("accountId"), kind: ping.get("resourceTypeId"), id: ping.get("resourceId") }.encode(), ping) }
+    var pending: Task<void>[] = []
+    for key in groups.keys() {
+        pings := groups.getOr(key, [])
+        job := spawn (() => {
+            reply := series(catalog, pings[0])
+            if replyOk(reply) { compare(catalog.path, pings, listed(reply), tell) }
+        })()
+        pending.push(job)
+    }
+    for job in pending { job.result() }
+}
+
+[host]
+export func checkMetricPings(input: Json) Json {
+    path := input.text("path")
+    checkPings(directory(path, accountPlugins(path)), (title: string, message: string) => postNotification(title, message))
+    return Json { ok: true }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { tempFolder } from "std/fs"
+    import { HostServices, Plugin, emptyClient } from "@infrawrench/ship-plugin-base/types"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import { savePing } from "@infrawrench/ship-storage/pings"
+    import { testVaultReset } from "@infrawrench/ship-storage/vault"
+
+    [test]
+    func a_metric_out_of_range_is_said_once() {
+        testVaultReset()
+        folder := tempFolder("iw-ping-")
+        path := folder.path() + "/data.db"
+        var reading = 95
+        var fetched = 0
+        plugins := dict<Plugin>()
+        plugins.put("p", Plugin {
+            manifest: Json { id: "p" }, resourceTypes: [Json { id: "vm" }],
+            createClient: (_credentials: Json, _services: HostServices) => PluginClient {
+                listResources: emptyClient().listResources, getResource: emptyClient().getResource, renderDetail: emptyClient().renderDetail,
+                fetchMetricSeries: (_opts: Json) => {
+                    fetched = fetched + 1
+                    return ClientReply.Ok(jsonValue([Json { label: "CPU", unit: "%", points: [Json { value: 1 }, Json { value: reading }] }, Json { label: "Disk", points: [] }]))
+                }
+            }
+        })
+        account := manageAccount(path, "create", Json { pluginId: "p", displayName: "P", credentials: Json {} }.encode())
+        ping := Json { accountId: account, resourceId: account + ":vm:1", pluginId: "p", resourceTypeId: "vm", name: "web", min: 10, max: 80 }
+        assert(savePing(path, ping.set("label", jsonValue("CPU"))) && savePing(path, ping.set("label", jsonValue("Disk"))))
+        said: string[] = []
+        check := () => { checkPings(directory(path, plugins), (title: string, message: string) => { said.push(title + " | " + message); return true }) }
+        check()
+        check()
+        assertEq(said, ["web: CPU above range | Latest 95 % (allowed 10–80 %)"])
+        assertEq(fetched, 2)
+        reading = 5
+        check()
+        reading = 50
+        check()
+        reading = 90
+        check()
+        assertEq(said.length, 3)
+        assertEq(said[1], "web: CPU below range | Latest 5 % (allowed 10–80 %)")
+        folder.close()
+    }
+}

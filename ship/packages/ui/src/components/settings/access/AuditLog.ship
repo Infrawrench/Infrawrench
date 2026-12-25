@@ -1,0 +1,161 @@
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { ceil } from "std/math"
+import { SettingsHost, readSettings } from "../operations"
+import { textOr } from "../../records"
+import { Feedback } from "../trackers/Common"
+import { actorOptions, auditPath, auditRows } from "./audit"
+
+func Actor(entry: Json, filter: (key: Json) => void) {
+    if entry.text("key") == "" { return <span class="whitespace-normal">{textOr(entry.text("owner"),"System")}</span> }
+    return (
+        <div class="flex flex-col items-start gap-0.5 min-w-0">
+            <button title="Show only this API key" class="flex max-w-full items-center gap-1.5 rounded-md border border-border-strong bg-surface-overlay py-0.5 pr-2 pl-1.5 hover:bg-surface-raised"
+                onClick={() => { filter(Json { id: entry.get("key"), label: entry.get("keyLabel") }) }}>
+                <span class="text-[10px] font-medium tracking-wide text-on-surface-muted rounded-md bg-surface-raised px-1.5 py-px">API KEY</span>
+                <span class="text-xs text-on-surface-secondary truncate">{entry.text("name")}</span>
+                {entry.text("prefix") != "" ? <span class="font-mono text-[11px] text-on-surface-muted">{entry.text("prefix") + "…"}</span> : null}
+            </button>
+            {entry.text("owner") != "" ? <span class="text-xs text-on-surface-muted whitespace-normal">{"Owned by " + entry.text("owner")}</span> : null}
+        </div>
+    )
+}
+
+func AuditTable(entries: Json[], loading: bool, filter: (key: Json) => void) {
+    return (
+        <div role="table" ariaLabel="Audit Log" class="flex flex-col border border-border rounded-xl overflow-x-auto">
+            <div role="row" class="flex min-w-[640px] items-center border-b border-border text-xs text-on-surface-muted font-medium">
+                <span class="w-48 px-4 py-2 shrink-0">Time</span>
+                <span class="flex-1 px-4 py-2">User</span>
+                <span class="flex-1 px-4 py-2">Action</span>
+                <span class="flex-1 px-4 py-2">Entity</span>
+            </div>
+            {loading || entries.length == 0 ? (
+                <span class="px-4 py-8 text-center text-sm text-on-surface-faint">{loading ? "Loading…" : "No audit events found."}</span>
+            ) : entries.map((entry) => (
+                <div role="row" class="flex min-w-[640px] items-center border-b border-border/50 hover:bg-surface-raised/50 text-sm text-on-surface-secondary">
+                    <span class="w-48 shrink-0 px-4 py-2 text-xs text-on-surface-tertiary whitespace-normal">{entry.text("time")}</span>
+                    <div class="flex-1 min-w-0 px-4 py-2"><Actor entry={entry} filter={filter} /></div>
+                    <span class="flex-1 min-w-0 px-4 py-2 whitespace-normal break-words">{entry.text("action")}</span>
+                    <span class="flex-1 min-w-0 px-4 py-2 text-xs font-mono text-on-surface-muted whitespace-normal break-all">{entry.text("entity")}</span>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func AuditLogSettingsSection(host: SettingsHost) {
+    read := hasOrgPermission(host.grants,"audit:read")
+    listKeys := hasOrgPermission(host.grants,"apikeys:read")
+    var scope = ""
+    var page = 1
+    var entity = ""
+    var selected = Json {}
+    var keys = Json {}
+    var result = Json {}
+    var requested = ""
+    var revision = 0
+    var loading = false
+    context := host.scope
+    if scope != context {
+        scope = context
+        page = 1
+        entity = ""
+        selected = Json {}
+        keys = Json {}
+        result = Json {}
+        requested = ""
+        revision = revision + 1
+        if read && listKeys {
+            spawn (() => {
+                data := readSettings(host,"/api-keys")
+                if scope == context && data.kind() == "array" { keys = data }
+            })()
+        }
+    }
+    if !read { return <p class="text-sm text-on-surface-muted">Viewing the audit log needs audit:read.</p> }
+    path := auditPath(page,entity,selected.text("id"))
+    if requested != path {
+        requested = path
+        revision = revision + 1
+        ticket := revision
+        query := path
+        loading = true
+        result = Json {}
+        spawn (() => {
+            data := auditRows(readSettings(host,query))
+            if ticket != revision { return }
+            result = data
+            loading = false
+        })()
+    }
+    choices := actorOptions(keys,selected)
+    pages := ceil(result.num("total")/25)
+    dropdown := "bg-surface-overlay border border-border-strong rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary"
+    button := "px-3 py-1 text-sm border border-border-strong rounded-lg text-on-surface-tertiary hover:text-on-surface-secondary disabled:opacity-30"
+    return (
+        <div class="flex flex-col gap-4 shrink-0 mt-1">
+            <div class="flex flex-wrap gap-3">
+                <select id="audit-entity-filter" ariaLabel="Filter by type" class={dropdown} value={entity}
+                    onChange={(value: string) => { entity = value; page = 1 }}>
+                    <option value="">All types</option>
+                    {["account","resource","dashboard","api_key","member","subscription"].map((kind) => <option value={kind}>{kind}</option>)}
+                </select>
+                {choices.length > 0 ? (
+                    <select id="audit-api-key-filter" ariaLabel="Filter by API key" value={selected.text("id")} class={dropdown} onChange={(value: string) => {
+                        selected = Json {}
+                        for key in choices { if key.text("id") == value { selected = key } }
+                        page = 1
+                    }}>
+                        <option value="">All API keys</option>
+                        {choices.map((key) => <option value={key.text("id")}>{key.text("label")}</option>)}
+                    </select>
+                ) : null}
+            </div>
+            {result.text("error") != "" ? (
+                <Feedback problem={result.text("error")} notice="" retry={true} onRetry={() => { requested = "" }} />
+            ) : (
+                <AuditTable entries={result.rows("entries")} loading={loading} filter={(choice: Json) => { selected = choice; page = 1 }} />
+            )}
+            {!loading && result.text("error") == "" && (pages > 1 || page > 1) ? (
+                <div class="flex items-center justify-between">
+                    <span class="text-xs text-on-surface-muted">{result.text("total") + " events"}</span>
+                    <div class="flex gap-2">
+                        <button class={button} disabled={page <= 1} ariaLabel="Previous page" onClick={() => { if page > 1 { page = page - 1 } }}>Previous</button>
+                        <span class="px-3 py-1 text-sm text-on-surface-tertiary" ariaLabel={"Page " + page + " of " + pages}>{"" + page + " / " + pages}</span>
+                        <button class={button} disabled={page >= pages} ariaLabel="Next page" onClick={() => { if page < pages { page = page + 1 } }}>Next</button>
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertContains, renderHtml } from "std/testing"
+    import { settingsHost } from "../operations"
+    import { BastionsSettingsSection } from "./Bastions"
+    import { SshHostKeysSettingsSection } from "./SshHostKeys"
+    import { SessionRecordingsSettingsSection } from "../recordings/Section"
+
+    func assertRestrictedHtml(html: string, required: string) {
+        assertContains(html, required)
+        assert(!contains(html, "<input"))
+        assert(!contains(html, "<button"))
+        assert(!contains(html, "<select"))
+        assert(!contains(html, "<table"))
+    }
+
+    [test]
+    func write_grant_alone_never_exposes_restricted_data_or_controls() {
+        host := settingsHost("", "", 1, 1, ["\"*:write\""])
+        ignoreEdit := (req: Json) => {
+            if req.text("never") == "unreachable" { return }
+        }
+        assertRestrictedHtml(renderHtml(<AuditLogSettingsSection host={host} />), "audit:read")
+        assertRestrictedHtml(renderHtml(BastionsSettingsSection(host, ignoreEdit)), "bastions:read")
+        assertRestrictedHtml(renderHtml(SshHostKeysSettingsSection(host, ignoreEdit)), "accounts:read")
+        assertRestrictedHtml(renderHtml(<SessionRecordingsSettingsSection host={host} />), "session-recordings:read")
+    }
+}

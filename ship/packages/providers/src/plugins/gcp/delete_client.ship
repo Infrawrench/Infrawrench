@@ -1,0 +1,873 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    split, join, len, substring, indexOf, endsWith
+} from "std/str"
+import { testPattern } from "std/regex"
+import {
+    gcpAuthRequest, gcpGet, gcpPaginatePlain, lastSegment
+} from "./api"
+
+func fieldStr(obj: Json, key: string) string {
+    v := obj.get(key)
+    if !v.present() { return "" }
+    k := v.kind()
+    if k == "string" { return v.asText() }
+    if k == "number" { return "" + v.asNum() }
+    if k == "boolean" { return v.asBool() ? "true" : "false" }
+    return v.encode()
+}
+
+func apiErr(apiLabel: string, res: Json) Json {
+    st := res.num("status")
+    if st == 0 {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: false, error: apiLabel + " " + st + ": " + res.text("rawBody") }
+}
+
+func doDelete(ctx: Json, httpService: HttpHostServices, url: string, apiLabel: string) Json {
+    res := gcpAuthRequest(ctx, httpService, "DELETE", url, "", false, Json {})
+    if !res.flag("ok") { return apiErr(apiLabel, res) }
+    return Json { ok: true }
+}
+
+func doJsonMethod(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    url: string,
+    body: Json,
+    apiLabel: string
+) Json {
+    res := gcpAuthRequest(ctx, httpService, method, url, body.encode(), true, Json {})
+    if !res.flag("ok") { return apiErr(apiLabel, res) }
+    return Json { ok: true }
+}
+
+func loadResource(
+    loadOne: (typeId: string, resourceId: string, accountId: string) => Json,
+    typeId: string,
+    resourceId: string,
+    accountId: string
+) Json {
+    res := loadOne(typeId, resourceId, accountId)
+    if !res.flag("ok") {
+        msg := res.text("error") != "" ? res.text("error") : ("Resource not found: " + resourceId)
+        return Json { ok: false, error: msg }
+    }
+    return Json { ok: true, resource: res.get("resource") }
+}
+
+export func deleteResource(
+    ctx: Json,
+    httpService: HttpHostServices,
+    loadOne: (typeId: string, resourceId: string, accountId: string) => Json,
+    typeId: string,
+    resourceId: string,
+    accountId: string
+) Json {
+    p := ctx.text("project")
+
+    if typeId == "cloudsql-instance" {
+        parts := split(resourceId, ":")
+        var tailParts: string[] = []
+        var idx = 2
+        for idx < parts.length {
+            tailParts.push(parts[idx])
+            idx = idx + 1
+        }
+        name := join(tailParts, ":")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine Cloud SQL instance name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://sqladmin.googleapis.com/v1/projects/" + p + "/instances/" + name,
+            "Cloud SQL API"
+        )
+    }
+
+    if typeId == "kms-key-ring" {
+        return Json {
+            ok: false,
+            error: "Cloud KMS does not support deleting key rings. Key rings remain in the project indefinitely; you can only destroy the keys inside them."
+        }
+    }
+
+    if typeId == "gce-instance" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        fields := resource.get("fields")
+        zone := fieldStr(fields, "zone")
+        extOrDisp := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("displayName")
+        name := fieldStr(fields, "name") != "" ? fieldStr(fields, "name") : lastSegment(extOrDisp)
+        if zone == "" || name == "" {
+            return Json { ok: false, error: "Cannot determine zone or instance name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/zones/" + zone + "/instances/" + name,
+            "GCP Compute API"
+        )
+    }
+
+    if typeId == "gke-cluster" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        location := fieldStr(resource.get("fields"), "location")
+        name := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("displayName")
+        if location == "" || name == "" {
+            return Json { ok: false, error: "Cannot determine location or cluster name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://container.googleapis.com/v1/projects/" + p + "/locations/" + location + "/clusters/" + name,
+            "GKE API"
+        )
+    }
+
+    if typeId == "gce-disk" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fields := loaded.get("resource").get("fields")
+        zone := fieldStr(fields, "zone")
+        name := fieldStr(fields, "name")
+        if zone == "" || name == "" {
+            return Json { ok: false, error: "Cannot determine zone or disk name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/zones/" + zone + "/disks/" + name,
+            "GCP Compute API"
+        )
+    }
+
+    if typeId == "cloud-run-service" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        return doDelete(ctx, httpService, "https://run.googleapis.com/v2/" + fullName, "Cloud Run API")
+    }
+
+    if typeId == "cloud-function" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        return doDelete(ctx, httpService, "https://cloudfunctions.googleapis.com/v2/" + fullName, "Cloud Functions API")
+    }
+
+    if typeId == "pubsub-topic" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        return doDelete(ctx, httpService, "https://pubsub.googleapis.com/v1/" + fullName, "Pub/Sub API")
+    }
+
+    if typeId == "pubsub-subscription" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        return doDelete(ctx, httpService, "https://pubsub.googleapis.com/v1/" + fullName, "Pub/Sub API")
+    }
+
+    if typeId == "secret-manager-secret" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        return doDelete(ctx, httpService, "https://secretmanager.googleapis.com/v1/" + fullName, "Secret Manager API")
+    }
+
+    if typeId == "firewall-rule" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        name := fieldStr(resource.get("fields"), "name") != "" ? fieldStr(resource.get("fields"), "name") : resource.text("externalId")
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/firewalls/" + name,
+            "GCP Compute API"
+        )
+    }
+
+    if typeId == "static-ip" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fields := loaded.get("resource").get("fields")
+        name := fieldStr(fields, "name")
+        region := fieldStr(fields, "region")
+        if name == "" || region == "" {
+            return Json { ok: false, error: "Cannot determine name or region for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/regions/" + region + "/addresses/" + name,
+            "GCP Compute API"
+        )
+    }
+
+    if typeId == "cloud-scheduler-job" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        return doDelete(ctx, httpService, "https://cloudscheduler.googleapis.com/v1/" + fullName, "Cloud Scheduler API")
+    }
+
+    if typeId == "cloud-tasks-queue" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        return doDelete(ctx, httpService, "https://cloudtasks.googleapis.com/v2/" + fullName, "Cloud Tasks API")
+    }
+
+    if typeId == "artifact-registry-repo" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        return doDelete(ctx, httpService, "https://artifactregistry.googleapis.com/v1/" + fullName, "Artifact Registry API")
+    }
+
+    if typeId == "workflow" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        return doDelete(ctx, httpService, "https://workflows.googleapis.com/v1/" + fullName, "Workflows API")
+    }
+
+    if typeId == "filestore-instance" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        return doDelete(ctx, httpService, "https://file.googleapis.com/v1/" + fullName, "Filestore API")
+    }
+
+    if typeId == "gcs-bucket" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        name := fieldStr(resource.get("fields"), "name") != "" ? fieldStr(resource.get("fields"), "name") : resource.text("externalId")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine bucket name for deletion" }
+        }
+        return doDelete(ctx, httpService, "https://storage.googleapis.com/storage/v1/b/" + name, "GCS API")
+    }
+
+    if typeId == "spanner-instance" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        name := resource.text("externalId") != "" ? resource.text("externalId") : fieldStr(resource.get("fields"), "name")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine Spanner instance name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://spanner.googleapis.com/v1/projects/" + p + "/instances/" + name,
+            "Spanner API"
+        )
+    }
+
+    if typeId == "spanner-database" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        extId := loaded.get("resource").text("externalId")
+        parts := split(extId, "/")
+        instName := parts.length > 0 ? parts[0] : ""
+        dbName := parts.length > 1 ? parts[1] : ""
+        if instName == "" || dbName == "" {
+            return Json { ok: false, error: "Cannot determine Spanner database identity for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://spanner.googleapis.com/v1/projects/" + p + "/instances/" + instName + "/databases/" + dbName,
+            "Spanner API"
+        )
+    }
+
+    if typeId == "spanner-backup" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        extId := loaded.get("resource").text("externalId")
+        parts := split(extId, "/")
+        instName := parts.length > 0 ? parts[0] : ""
+        bkName := parts.length > 1 ? parts[1] : ""
+        if instName == "" || bkName == "" {
+            return Json { ok: false, error: "Cannot determine Spanner backup identity for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://spanner.googleapis.com/v1/projects/" + p + "/instances/" + instName + "/backups/" + bkName,
+            "Spanner API"
+        )
+    }
+
+    if typeId == "bigtable-instance" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        name := resource.text("externalId") != "" ? resource.text("externalId") : fieldStr(resource.get("fields"), "name")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine Bigtable instance name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://bigtableadmin.googleapis.com/v2/projects/" + p + "/instances/" + name,
+            "Bigtable API"
+        )
+    }
+
+    if typeId == "firestore-database" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        name := resource.text("externalId") != "" ? resource.text("externalId") : fieldStr(resource.get("fields"), "name")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine Firestore database name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://firestore.googleapis.com/v1/projects/" + p + "/databases/" + name,
+            "Firestore API"
+        )
+    }
+
+    if typeId == "memorystore-redis" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        if fullName == "" {
+            return Json { ok: false, error: "Cannot determine Redis instance name for deletion" }
+        }
+        return doDelete(ctx, httpService, "https://redis.googleapis.com/v1/" + fullName, "Memorystore Redis API")
+    }
+
+    if typeId == "memorystore-valkey" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        if fullName == "" {
+            return Json { ok: false, error: "Cannot determine Valkey instance name for deletion" }
+        }
+        return doDelete(ctx, httpService, "https://memorystore.googleapis.com/v1/" + fullName, "Memorystore for Valkey API")
+    }
+
+    if typeId == "cloud-run-job" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        if fullName == "" {
+            return Json { ok: false, error: "Cannot determine Cloud Run job name for deletion" }
+        }
+        return doDelete(ctx, httpService, "https://run.googleapis.com/v2/" + fullName, "Cloud Run API")
+    }
+
+    if typeId == "alloydb-cluster" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        if fullName == "" {
+            return Json { ok: false, error: "Cannot determine AlloyDB cluster name for deletion" }
+        }
+        return doDelete(ctx, httpService, "https://alloydb.googleapis.com/v1/" + fullName + "?force=true", "AlloyDB API")
+    }
+
+    if typeId == "alloydb-instance" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        if fullName == "" {
+            return Json { ok: false, error: "Cannot determine AlloyDB instance name for deletion" }
+        }
+        return doDelete(ctx, httpService, "https://alloydb.googleapis.com/v1/" + fullName, "AlloyDB API")
+    }
+
+    if typeId == "memorystore-memcached" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        if fullName == "" {
+            return Json { ok: false, error: "Cannot determine Memcached instance name for deletion" }
+        }
+        return doDelete(ctx, httpService, "https://memcache.googleapis.com/v1/" + fullName, "Memorystore Memcached API")
+    }
+
+    if typeId == "vpc-network" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        name := fieldStr(loaded.get("resource").get("fields"), "name")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine VPC network name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/networks/" + name,
+            "GCP Compute API"
+        )
+    }
+
+    if typeId == "subnet" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fields := loaded.get("resource").get("fields")
+        name := fieldStr(fields, "name")
+        region := fieldStr(fields, "region")
+        if name == "" || region == "" {
+            return Json { ok: false, error: "Cannot determine name or region for subnet deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/regions/" + region + "/subnetworks/" + name,
+            "GCP Compute API"
+        )
+    }
+
+    if typeId == "cloud-router" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fields := loaded.get("resource").get("fields")
+        name := fieldStr(fields, "name")
+        region := fieldStr(fields, "region")
+        if name == "" || region == "" {
+            return Json { ok: false, error: "Cannot determine name or region for router deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/regions/" + region + "/routers/" + name,
+            "GCP Compute API"
+        )
+    }
+
+    if typeId == "cloud-nat" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fields := loaded.get("resource").get("fields")
+        region := fieldStr(fields, "region")
+        routerName := fieldStr(fields, "router")
+        natName := fieldStr(fields, "name")
+        if region == "" || routerName == "" || natName == "" {
+            return Json { ok: false, error: "Cannot determine region, router, or NAT name for deletion" }
+        }
+        routerUrl := "https://compute.googleapis.com/compute/v1/projects/" + p + "/regions/" + region + "/routers/" + routerName
+        routerRes := gcpGet(ctx, httpService, routerUrl)
+        if !routerRes.flag("ok") { return apiErr("GCP Compute API", routerRes) }
+        var routerData = routerRes.get("data")
+        var keptNats: Json[] = []
+        for n in routerData.rows("nats") {
+            if n.text("name") != natName {
+                keptNats.push(n)
+            }
+        }
+        routerData = routerData.set("nats", jsonValue(keptNats))
+        return doJsonMethod(ctx, httpService, "PATCH", routerUrl, routerData, "GCP Compute API")
+    }
+
+    if typeId == "cloud-armor-policy" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        name := fieldStr(loaded.get("resource").get("fields"), "name")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine Cloud Armor policy name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/securityPolicies/" + name,
+            "GCP Compute API"
+        )
+    }
+
+    if typeId == "backend-service" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        name := fieldStr(resource.get("fields"), "name") != "" ? fieldStr(resource.get("fields"), "name") : resource.text("externalId")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine backend service name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/backendServices/" + name,
+            "GCP Compute API"
+        )
+    }
+
+    if typeId == "forwarding-rule" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fields := loaded.get("resource").get("fields")
+        name := fieldStr(fields, "name")
+        region := fieldStr(fields, "region")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine forwarding rule name for deletion" }
+        }
+        url := (region != "" && region != "global")
+            ? ("https://compute.googleapis.com/compute/v1/projects/" + p + "/regions/" + region + "/forwardingRules/" + name)
+            : ("https://compute.googleapis.com/compute/v1/projects/" + p + "/global/forwardingRules/" + name)
+        return doDelete(ctx, httpService, url, "GCP Compute API")
+    }
+
+    if typeId == "health-check" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        name := fieldStr(resource.get("fields"), "name") != "" ? fieldStr(resource.get("fields"), "name") : resource.text("externalId")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine health check name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/healthChecks/" + name,
+            "GCP Compute API"
+        )
+    }
+
+    if typeId == "ssl-certificate" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        name := fieldStr(resource.get("fields"), "name") != "" ? fieldStr(resource.get("fields"), "name") : resource.text("externalId")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine SSL certificate name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/sslCertificates/" + name,
+            "GCP Compute API"
+        )
+    }
+
+    if typeId == "ssl-policy" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        path := loaded.get("resource").text("externalId")
+        if !testPattern("^(global|regions/[^/]+)/sslPolicies/[^/]+$", "", path) {
+            return Json { ok: false, error: "Cannot determine SSL policy for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/" + path,
+            "GCP Compute API"
+        )
+    }
+
+    if typeId == "certificate-manager-certificate" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        if !testPattern("^projects/[^/]+/locations/[^/]+/certificates/[^/]+$", "", fullName) {
+            return Json { ok: false, error: "Cannot determine certificate for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://certificatemanager.googleapis.com/v1/" + fullName,
+            "Certificate Manager API"
+        )
+    }
+
+    if typeId == "cloud-dns-zone" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        name := resource.text("externalId") != "" ? resource.text("externalId") : fieldStr(resource.get("fields"), "name")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine DNS zone name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://dns.googleapis.com/dns/v1/projects/" + p + "/managedZones/" + name,
+            "Cloud DNS API"
+        )
+    }
+
+    if typeId == "cloud-dns-record-set" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        extId := loaded.get("resource").text("externalId")
+        slashIdx := indexOf(extId, "/")
+        if slashIdx <= 0 {
+            return Json { ok: false, error: "Cannot determine zone, type, or name for DNS record set deletion" }
+        }
+        zoneName := substring(extId, 0, slashIdx)
+        rest := substring(extId, slashIdx + 1, len(extId))
+        colonIdx := indexOf(rest, ":")
+        if colonIdx <= 0 {
+            return Json { ok: false, error: "Cannot determine zone, type, or name for DNS record set deletion" }
+        }
+        rrType := substring(rest, 0, colonIdx)
+        rrName := substring(rest, colonIdx + 1, len(rest))
+        if zoneName == "" || rrType == "" || rrName == "" {
+            return Json { ok: false, error: "Cannot determine zone, type, or name for DNS record set deletion" }
+        }
+        fqdn := endsWith(rrName, ".") ? rrName : (rrName + ".")
+        return doDelete(
+            ctx,
+            httpService,
+            "https://dns.googleapis.com/dns/v1/projects/" + p + "/managedZones/" + zoneName + "/rrsets/" + fqdn + "/" + rrType,
+            "Cloud DNS API"
+        )
+    }
+
+    if typeId == "bigquery-dataset" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        extId := resource.text("externalId")
+        dsParts := split(extId, ":")
+        lastPart := dsParts.length > 0 ? dsParts[dsParts.length - 1] : ""
+        datasetId := lastPart != "" ? lastPart : fieldStr(resource.get("fields"), "name")
+        if datasetId == "" {
+            return Json { ok: false, error: "Cannot determine dataset ID for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://bigquery.googleapis.com/bigquery/v2/projects/" + p + "/datasets/" + datasetId + "?deleteContents=true",
+            "BigQuery API"
+        )
+    }
+
+    if typeId == "bigquery-table" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        extId := loaded.get("resource").text("externalId")
+        colonIdx := indexOf(extId, ":")
+        projectPart := colonIdx >= 0 ? substring(extId, 0, colonIdx) : extId
+        rest := colonIdx >= 0 ? substring(extId, colonIdx + 1, len(extId)) : ""
+        rParts := split(rest, "/")
+        datasetId := rParts.length > 0 ? rParts[0] : ""
+        tableId := rParts.length > 1 ? rParts[1] : ""
+        proj := projectPart != "" ? projectPart : p
+        if datasetId == "" || tableId == "" {
+            return Json { ok: false, error: "Cannot determine table ID for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://bigquery.googleapis.com/bigquery/v2/projects/" + proj + "/datasets/" + datasetId + "/tables/" + tableId,
+            "BigQuery API"
+        )
+    }
+
+    if typeId == "dataflow-job" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        jobId := resource.text("externalId")
+        region := fieldStr(resource.get("fields"), "region")
+        if jobId == "" {
+            return Json { ok: false, error: "Cannot determine Dataflow job ID for cancellation" }
+        }
+        url := region != ""
+            ? ("https://dataflow.googleapis.com/v1b3/projects/" + p + "/locations/" + region + "/jobs/" + jobId)
+            : ("https://dataflow.googleapis.com/v1b3/projects/" + p + "/jobs/" + jobId)
+        return doJsonMethod(
+            ctx,
+            httpService,
+            "PUT",
+            url,
+            Json { requestedState: "JOB_STATE_CANCELLED" },
+            "Dataflow API"
+        )
+    }
+
+    if typeId == "cloud-build-trigger" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        externalId := loaded.get("resource").text("externalId")
+        if externalId == "" {
+            return Json { ok: false, error: "Cannot determine Cloud Build trigger ID for deletion" }
+        }
+        slashIdx := indexOf(externalId, "/")
+        region := slashIdx > 0 ? substring(externalId, 0, slashIdx) : "global"
+        triggerId := slashIdx > 0 ? substring(externalId, slashIdx + 1, len(externalId)) : externalId
+        url := region == "global"
+            ? ("https://cloudbuild.googleapis.com/v1/projects/" + p + "/triggers/" + triggerId)
+            : ("https://cloudbuild.googleapis.com/v1/projects/" + p + "/locations/" + region + "/triggers/" + triggerId)
+        return doDelete(ctx, httpService, url, "Cloud Build API")
+    }
+
+    if typeId == "cloud-deploy-pipeline" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        if fullName == "" {
+            return Json { ok: false, error: "Cannot determine Cloud Deploy pipeline name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://clouddeploy.googleapis.com/v1/" + fullName + "?force=true",
+            "Cloud Deploy API"
+        )
+    }
+
+    if typeId == "composer-environment" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        if fullName == "" {
+            return Json { ok: false, error: "Cannot determine Composer environment name for deletion" }
+        }
+        return doDelete(ctx, httpService, "https://composer.googleapis.com/v1/" + fullName, "Composer API")
+    }
+
+    if typeId == "vertex-ai-endpoint" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        fullName := resource.text("externalId")
+        var region = fieldStr(resource.get("fields"), "region")
+        if region == "" {
+            locParts := split(fullName, "/locations/")
+            if locParts.length > 1 {
+                sub := split(locParts[1], "/")
+                if sub.length > 0 { region = sub[0] }
+            }
+        }
+        if fullName == "" || region == "" {
+            return Json { ok: false, error: "Cannot determine Vertex AI endpoint name or region for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://" + region + "-aiplatform.googleapis.com/v1/" + fullName,
+            "Vertex AI API"
+        )
+    }
+
+    if typeId == "gcp-service-account" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        email := resource.text("externalId") != "" ? resource.text("externalId") : fieldStr(resource.get("fields"), "email")
+        if email == "" {
+            return Json { ok: false, error: "Cannot determine service account email for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://iam.googleapis.com/v1/projects/" + p + "/serviceAccounts/" + email,
+            "IAM API"
+        )
+    }
+
+    if typeId == "log-sink" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        name := resource.text("externalId") != "" ? resource.text("externalId") : fieldStr(resource.get("fields"), "name")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine log sink name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://logging.googleapis.com/v2/projects/" + p + "/sinks/" + name,
+            "Logging API"
+        )
+    }
+
+    if typeId == "alert-policy" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fullName := loaded.get("resource").text("externalId")
+        if fullName == "" {
+            return Json { ok: false, error: "Cannot determine alert policy name for deletion" }
+        }
+        return doDelete(ctx, httpService, "https://monitoring.googleapis.com/v3/" + fullName, "Monitoring API")
+    }
+
+    if typeId == "instance-group" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        fields := loaded.get("resource").get("fields")
+        name := fieldStr(fields, "name")
+        zone := fieldStr(fields, "zone")
+        region := fieldStr(fields, "region")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine instance group name for deletion" }
+        }
+        if zone == "" && region == "" {
+            return Json { ok: false, error: "Cannot determine zone or region for instance group deletion" }
+        }
+        url := zone != ""
+            ? ("https://compute.googleapis.com/compute/v1/projects/" + p + "/zones/" + zone + "/instanceGroupManagers/" + name)
+            : ("https://compute.googleapis.com/compute/v1/projects/" + p + "/regions/" + region + "/instanceGroupManagers/" + name)
+        return doDelete(ctx, httpService, url, "GCP Compute API")
+    }
+
+    if typeId == "kms-key" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        keyName := loaded.get("resource").text("externalId")
+        if keyName == "" {
+            return Json { ok: false, error: "Cannot determine KMS key name for deletion" }
+        }
+        vRes := gcpPaginatePlain(
+            ctx,
+            httpService,
+            "https://cloudkms.googleapis.com/v1/" + keyName + "/cryptoKeyVersions",
+            "cryptoKeyVersions",
+            Json {}
+        )
+        if !vRes.flag("ok") {
+            return Json { ok: false, error: vRes.text("error") }
+        }
+        for ver in vRes.rows("items") {
+            st := ver.text("state")
+            vName := ver.text("name")
+            if st != "DESTROYED" && st != "DESTROY_SCHEDULED" && vName != "" {
+                dRes := doJsonMethod(
+                    ctx,
+                    httpService,
+                    "POST",
+                    "https://cloudkms.googleapis.com/v1/" + vName + ":destroy",
+                    Json {},
+                    "KMS API"
+                )
+                if !dRes.flag("ok") { return dRes }
+            }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "instance-template" {
+        loaded := loadResource(loadOne, typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return loaded }
+        resource := loaded.get("resource")
+        name := resource.text("externalId") != "" ? resource.text("externalId") : fieldStr(resource.get("fields"), "name")
+        if name == "" {
+            return Json { ok: false, error: "Cannot determine instance template name for deletion" }
+        }
+        return doDelete(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/instanceTemplates/" + name,
+            "GCP Compute API"
+        )
+    }
+
+    return Json { ok: false, error: "GCP plugin: deleteResource not supported for type \"" + typeId + "\"" }
+}

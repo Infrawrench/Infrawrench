@@ -1,0 +1,1266 @@
+import { jsonValue } from "std/json"
+import { trim, substring, len } from "std/str"
+import { round, finite, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { numberText } from "std/intl"
+import { sorted } from "std/collections"
+import { externalIdOf, pathEncode, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { makeContext, apiV4Get, apiV4Post, apiV5Get, apiV5Post, apiV5Put, apiV5Delete, isPermissionError, listIn } from "./api"
+import { resolveRegion } from "./regions"
+import { fetchCoralogixCostData, parseUnitPrice } from "./cost_data"
+import {
+    alertPriorityValue,
+    instance,
+    mapAlert,
+    mapCustomEnrichment,
+    mapDashboard,
+    mapE2M,
+    mapEnrichment,
+    mapPolicy,
+    mapQuotaRule,
+    mapRuleGroup,
+    mapWebhook,
+    policyPriorityValue
+} from "./mappers"
+import {
+    alertMetricsWindowMs,
+    teamMetricsWindowMs,
+    alertSeries,
+    policySeries,
+    rangeOrDefault,
+    teamSeries
+} from "./metrics"
+import { verifyCoralogixCredentials } from "./preflight"
+import { teamSummaryKey, renderCoralogixDetail, renderCoralogixSidebar } from "./render"
+import { pillarLabel, priorityLabel, fetchUsageCells } from "./usage"
+
+const ALERT_PAGE = 100
+const ALERT_MAX_PAGES = 100
+const TEAM_EXTERNAL_ID = "team"
+
+func round2(n: number) number {
+    return round(n * 100) / 100
+}
+
+func requiredId(typeId: string, resourceId: string) Json {
+    id := externalIdOf(resourceId)
+    if trim(id) == "" {
+        return Json { ok: false, id: "", error: "Coralogix plugin: " + typeId + " \"" + resourceId + "\" has no id" }
+    }
+    return Json { ok: true, id }
+}
+
+func formatNum(val: Json, digits: number) string {
+    if val.kind() != "number" || !finite(val.asNum()) { return "—" }
+    return numberText(val.asNum(), "en-US", "", 0, digits)
+}
+
+func fetchAlerts(ctx: Json, httpService: HttpHostServices) Json {
+    var out: Json[] = []
+    var token = ""
+    var page = 0
+    for page < ALERT_MAX_PAGES {
+        var pagination = Json { pageSize: ALERT_PAGE }
+        if token != "" {
+            pagination = pagination.set("pageToken", jsonValue(token))
+        }
+        res := apiV5Get(ctx, httpService, "/alerts/alerts/v3", Json { pagination })
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] }
+        }
+        body := res.get("body")
+        listed := listIn(body, "alertDefs", "/alerts/alerts/v3")
+        if !listed.flag("ok") {
+            return Json { ok: false, incompleteList: true, status: 200, error: listed.text("error"), items: [] }
+        }
+        for item in listed.rows("items") { out.push(item) }
+        nextTok := body.kind() == "object" && body.get("pagination").kind() == "object" ? body.get("pagination").text("nextPageToken") : ""
+        if nextTok == "" {
+            return Json { ok: true, items: out }
+        }
+        token = nextTok
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Coralogix", "/alerts/alerts/v3", out.length, ALERT_MAX_PAGES, 0)
+    return Json { ok: false, incompleteList: true, status: 200, error: truncErr.errorMessage(), items: [] }
+}
+
+func fetchPolicies(ctx: Json, httpService: HttpHostServices) Json {
+    path := "/dataplans/policies/v1"
+    res := apiV5Get(ctx, httpService, path, Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] }
+    }
+    listed := listIn(res.get("body"), "policies", path)
+    if !listed.flag("ok") {
+        return Json { ok: false, incompleteList: true, status: 200, error: listed.text("error"), items: [] }
+    }
+    return Json { ok: true, items: listed.get("items") }
+}
+
+func fetchEnrichments(ctx: Json, httpService: HttpHostServices) Json {
+    path := "/enrichment-rules/enrichment-rules/v1"
+    res := apiV5Get(ctx, httpService, path, Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] }
+    }
+    listed := listIn(res.get("body"), "enrichments", path)
+    if !listed.flag("ok") {
+        return Json { ok: false, incompleteList: true, status: 200, error: listed.text("error"), items: [] }
+    }
+    return Json { ok: true, items: listed.get("items") }
+}
+
+func fetchCustomEnrichments(ctx: Json, httpService: HttpHostServices) Json {
+    path := "/enrichment-rules/custom-enrichment-rules/v1"
+    res := apiV5Get(ctx, httpService, path, Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] }
+    }
+    listed := listIn(res.get("body"), "customEnrichments", path)
+    if !listed.flag("ok") {
+        return Json { ok: false, incompleteList: true, status: 200, error: listed.text("error"), items: [] }
+    }
+    return Json { ok: true, items: listed.get("items") }
+}
+
+func fetchQuotaRuleSet(ctx: Json, httpService: HttpHostServices) Json {
+    res := apiV5Get(ctx, httpService, "/dataplan/quota-rules/v1", Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), error: res.text("error"), ruleSet: null }
+    }
+    body := res.get("body")
+    rs := body.kind() == "object" ? body.get("ruleSet") : jsonValue(null)
+    return Json { ok: true, ruleSet: rs }
+}
+
+func fetchE2Ms(ctx: Json, httpService: HttpHostServices) Json {
+    path := "/events2metrics/events2metrics/v2"
+    res := apiV5Get(ctx, httpService, path, Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] }
+    }
+    listed := listIn(res.get("body"), "e2m", path)
+    if !listed.flag("ok") {
+        return Json { ok: false, incompleteList: true, status: 200, error: listed.text("error"), items: [] }
+    }
+    return Json { ok: true, items: listed.get("items") }
+}
+
+func resolveTeamId(ctx: Json, httpService: HttpHostServices) Json {
+    e2mRes := apiV5Get(ctx, httpService, "/events2metrics/limits/v2", Json {})
+    if e2mRes.flag("ok") && e2mRes.get("body").kind() == "object" {
+        cid := e2mRes.get("body").text("companyId")
+        if cid != "" { return Json { ok: true, teamId: cid } }
+    }
+    parsingRes := apiV5Post(ctx, httpService, "/parsing-rules/limits/v1", Json {}, Json {})
+    if parsingRes.flag("ok") && parsingRes.get("body").kind() == "object" {
+        cid := parsingRes.get("body").text("companyId")
+        if cid != "" { return Json { ok: true, teamId: cid } }
+    }
+    polRes := fetchPolicies(ctx, httpService)
+    if !polRes.flag("ok") && polRes.flag("incompleteList") {
+        return Json { ok: false, incompleteList: true, error: polRes.text("error"), teamId: "" }
+    }
+    if polRes.flag("ok") {
+        for p in polRes.rows("items") {
+            cid := p.text("companyId")
+            if cid != "" { return Json { ok: true, teamId: cid } }
+        }
+    }
+    return Json { ok: true, teamId: "" }
+}
+
+func teamInfo(ctx: Json, httpService: HttpHostServices) Json {
+    tidRes := resolveTeamId(ctx, httpService)
+    if !tidRes.flag("ok") && tidRes.flag("incompleteList") {
+        return Json { ok: false, incompleteList: true, error: tidRes.text("error") }
+    }
+    teamId := tidRes.text("teamId")
+    listRes := apiV5Get(ctx, httpService, "/aaa/teams/v2", Json {})
+    var teams: Json[] = []
+    if listRes.flag("ok") && listRes.get("body").kind() == "object" {
+        body := listRes.get("body")
+        for t in body.rows("teams") { teams.push(t) }
+        if body.get("defaultTeam").kind() == "object" {
+            teams.push(body.get("defaultTeam"))
+        }
+    }
+    var team = jsonValue(null)
+    if teamId != "" {
+        for t in teams {
+            tid := t.get("teamId").kind() == "object" ? t.get("teamId").text("id") : ""
+            if tid == teamId {
+                team = t
+                break
+            }
+        }
+    } else if teams.length == 1 {
+        team = teams[0]
+    }
+    var resolvedId = teamId
+    if resolvedId == "" && team.kind() == "object" && team.get("teamId").kind() == "object" {
+        resolvedId = team.get("teamId").text("id")
+    }
+    var out = Json { ok: true }
+    if resolvedId != "" { out = out.set("teamId", jsonValue(resolvedId)) }
+    if team.kind() == "object" { out = out.set("team", team) }
+    return out
+}
+
+func fetchLimits(ctx: Json, httpService: HttpHostServices) Json[] {
+    e2mRes := apiV5Get(ctx, httpService, "/events2metrics/limits/v2", Json {})
+    parsingRes := apiV5Post(ctx, httpService, "/parsing-rules/limits/v1", Json {}, Json {})
+    enrichRes := apiV5Get(ctx, httpService, "/enrichment-rules/enrichment-rules/v1/limit", Json {})
+
+    var out: Json[] = []
+    if e2mRes.flag("ok") && e2mRes.get("body").kind() == "object" {
+        b := e2mRes.get("body")
+        ml := b.get("metricsLimit")
+        if ml.kind() == "object" && ml.get("limit").kind() == "number" && ml.num("limit") > 0 {
+            out.push(Json { name: "Events2Metrics metrics", used: ml.num("used"), limit: ml.num("limit") })
+        }
+        pl := b.get("permutationsLimit")
+        if pl.kind() == "object" && pl.get("limit").kind() == "number" && pl.num("limit") > 0 {
+            out.push(Json { name: "Events2Metrics label permutations", used: pl.num("used"), limit: pl.num("limit") })
+        }
+    }
+    if parsingRes.flag("ok") && parsingRes.get("body").kind() == "object" {
+        b := parsingRes.get("body")
+        usage := b.get("usage")
+        lims := b.get("limits")
+        if lims.kind() == "object" && lims.get("groups").kind() == "number" && lims.num("groups") > 0 {
+            usedG := usage.kind() == "object" ? usage.num("groups") : 0
+            out.push(Json { name: "Parsing rule groups", used: usedG, limit: lims.num("groups") })
+        }
+        if lims.kind() == "object" && lims.get("rules").kind() == "number" && lims.num("rules") > 0 {
+            usedR := usage.kind() == "object" ? usage.num("rules") : 0
+            out.push(Json { name: "Parsing rules", used: usedR, limit: lims.num("rules") })
+        }
+    }
+    if enrichRes.flag("ok") && enrichRes.get("body").kind() == "object" {
+        b := enrichRes.get("body")
+        if b.get("limit").kind() == "number" && b.num("limit") > 0 {
+            out.push(Json { name: "Enrichment rules", used: b.num("used"), limit: b.num("limit") })
+        }
+    }
+    return out
+}
+
+func foldUsageBreakdown(cells: Json[], unitPrice: number, byPriority: bool) Json[] {
+    var byLabel = Json {}
+    var labelOrder: string[] = []
+    for c in cells {
+        lbl := byPriority ?
+            (c.text("priority") != "" ? priorityLabel(c.text("priority")) : "") :
+            pillarLabel(c.text("pillar"))
+        if lbl == "" { continue }
+        u := c.num("units")
+        g := c.get("gb").kind() == "number" ? c.num("gb") : 0
+        existing := byLabel.get(lbl)
+        if existing.kind() == "object" {
+            byLabel = byLabel.set(lbl, Json {
+                label: lbl,
+                units: existing.num("units") + u,
+                gb: existing.num("gb") + g,
+                cost: existing.num("cost") + u * unitPrice
+            })
+        } else {
+            byLabel = byLabel.set(lbl, Json {
+                label: lbl,
+                units: u,
+                gb: g,
+                cost: u * unitPrice
+            })
+            labelOrder.push(lbl)
+        }
+    }
+    var rows: Json[] = []
+    for lbl in labelOrder {
+        rows.push(byLabel.get(lbl))
+    }
+    return sorted(rows, (a: Json, b: Json) => b.num("units") - a.num("units"))
+}
+
+func fetchTeamSummary(ctx: Json, httpService: HttpHostServices, unitPrice: number, hasDailyQuota: bool, dailyQuota: number) Json {
+    todayIso := isoFromMillis(now())
+    today := len(todayIso) >= 10 ? substring(todayIso, 0, 10) : ""
+    fromDate := len(today) >= 7 ? substring(today, 0, 7) + "-01" : today
+
+    cellsRes := fetchUsageCells(ctx, httpService, Json { fromDate, toDate: today })
+    if !cellsRes.flag("ok") {
+        if isPermissionError(cellsRes) {
+            return Json { ok: true, summary: null }
+        }
+        return Json { ok: false, error: cellsRes.text("error"), summary: null }
+    }
+    cells := cellsRes.rows("cells")
+    var totalUnits = 0
+    var totalGb = 0
+    var totalCost = 0
+    var todayUnits = 0
+    var todayGb = 0
+    for c in cells {
+        u := c.num("units")
+        g := c.get("gb").kind() == "number" ? c.num("gb") : 0
+        totalUnits = totalUnits + u
+        totalGb = totalGb + g
+        totalCost = totalCost + u * unitPrice
+        if c.text("date") == today {
+            todayUnits = todayUnits + u
+            todayGb = todayGb + g
+        }
+    }
+    limits := fetchLimits(ctx, httpService)
+    exportRes := apiV4Get(ctx, httpService, "/dataplans/data-usage/v2/export-status", Json {})
+
+    var summary = Json {
+        "from": fromDate,
+        through: today,
+        unitPrice,
+        totals: Json { units: totalUnits, gb: totalGb, cost: totalCost },
+        today: Json { units: todayUnits, gb: todayGb },
+        byPillar: foldUsageBreakdown(cells, unitPrice, false),
+        byPriority: foldUsageBreakdown(cells, unitPrice, true),
+        limits
+    }
+    if hasDailyQuota {
+        summary = summary.set("dailyQuota", jsonValue(dailyQuota))
+    }
+    if exportRes.flag("ok") && exportRes.get("body").kind() == "object" && exportRes.get("body").get("enabled").kind() == "boolean" {
+        summary = summary.set("usageMetricsExport", exportRes.get("body").get("enabled"))
+    }
+    return Json { ok: true, summary }
+}
+
+func buildTeamInstance(ctx: Json, httpService: HttpHostServices, unitPrice: number, accountId: string, summary: Json, infoOverride: Json) Json {
+    info := infoOverride.kind() == "object" ? infoOverride : teamInfo(ctx, httpService)
+    if !info.flag("ok") && info.flag("incompleteList") {
+        return Json { ok: false, error: info.text("error") }
+    }
+    region := ctx.get("region")
+    team := info.get("team")
+    teamName := team.kind() == "object" ? team.text("teamName") : ""
+    name := teamName != "" ? teamName : ("Coralogix (" + region.text("label") + ")")
+    teamId := info.text("teamId")
+
+    var fields = Json {
+        name,
+        region: region.text("label") + " (" + region.text("domain") + ")",
+        unitPrice
+    }
+    if teamId != "" { fields = fields.set("teamId", jsonValue(teamId)) }
+    if team.kind() == "object" && team.get("dailyQuota").kind() == "number" {
+        fields = fields.set("dailyQuota", team.get("dailyQuota"))
+    }
+    if team.kind() == "object" && team.get("retention").kind() == "number" {
+        fields = fields.set("retentionDays", team.get("retention"))
+    }
+    if summary.kind() == "object" {
+        fields = fields.set("todayUnits", jsonValue(round2(summary.get("today").num("units"))))
+        fields = fields.set("monthToDateUnits", jsonValue(round2(summary.get("totals").num("units"))))
+        fields = fields.set("monthToDateGb", jsonValue(round2(summary.get("totals").num("gb"))))
+        fields = fields.set("monthToDateCost", jsonValue(round2(summary.get("totals").num("cost"))))
+        if summary.get("usageMetricsExport").kind() == "boolean" {
+            fields = fields.set("usageMetricsExport", summary.get("usageMetricsExport"))
+        }
+    }
+
+    var outputs = Json {}
+    if teamId != "" { outputs = outputs.set("teamId", jsonValue(teamId)) }
+    if summary.kind() == "object" {
+        outputs = outputs.set(teamSummaryKey(), jsonValue(summary.encode()))
+    }
+    return Json {
+        ok: true,
+        resource: instance(accountId, "team", TEAM_EXTERNAL_ID, name, fields, outputs)
+    }
+}
+
+func scopedErrorOrEmpty(res: Json) Json {
+    if !res.flag("incompleteList") && res.num("status") == 403 {
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: false, error: res.text("error"), items: [] }
+}
+
+func listResourcesImpl(ctx: Json, httpService: HttpHostServices, unitPriceRaw: string, typeId: string, accountId: string) Json {
+    if typeId == "team" {
+        priceRes := parseUnitPrice(unitPriceRaw)
+        if !priceRes.flag("ok") { return Json { ok: false, error: priceRes.text("error"), items: [] } }
+        res := buildTeamInstance(ctx, httpService, priceRes.num("price"), accountId, jsonValue(null), jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error"), items: [] } }
+        return Json { ok: true, items: [res.get("resource")] }
+    }
+
+    if typeId == "alert" {
+        res := fetchAlerts(ctx, httpService)
+        if !res.flag("ok") { return scopedErrorOrEmpty(res) }
+        var out: Json[] = []
+        for a in res.rows("items") { out.push(mapAlert(accountId, a)) }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "dashboard" {
+        path := "/dashboards/dashboards/v1/catalog/list"
+        res := apiV5Get(ctx, httpService, path, Json {})
+        if !res.flag("ok") { return scopedErrorOrEmpty(res) }
+        listed := listIn(res.get("body"), "items", path)
+        if !listed.flag("ok") { return Json { ok: false, error: listed.text("error"), items: [] } }
+        var out: Json[] = []
+        for d in listed.rows("items") { out.push(mapDashboard(accountId, d)) }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "tco-policy" {
+        res := fetchPolicies(ctx, httpService)
+        if !res.flag("ok") { return scopedErrorOrEmpty(res) }
+        var out: Json[] = []
+        for p in res.rows("items") {
+            if !p.flag("deleted") { out.push(mapPolicy(accountId, p)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "parsing-rule-group" {
+        path := "/parsing-rules/rule-groups/v1"
+        res := apiV5Get(ctx, httpService, path, Json {})
+        if !res.flag("ok") { return scopedErrorOrEmpty(res) }
+        listed := listIn(res.get("body"), "ruleGroups", path)
+        if !listed.flag("ok") { return Json { ok: false, error: listed.text("error"), items: [] } }
+        var out: Json[] = []
+        for g in listed.rows("items") {
+            if !g.flag("hidden") { out.push(mapRuleGroup(accountId, g)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "enrichment" {
+        enrRes := fetchEnrichments(ctx, httpService)
+        if !enrRes.flag("ok") { return scopedErrorOrEmpty(enrRes) }
+        customRes := fetchCustomEnrichments(ctx, httpService)
+        if !customRes.flag("ok") && customRes.flag("incompleteList") {
+            return Json { ok: false, error: customRes.text("error"), items: [] }
+        }
+        var names = Json {}
+        if customRes.flag("ok") {
+            for c in customRes.rows("items") {
+                cid := c.text("id")
+                cname := c.text("name")
+                if cid != "" && cname != "" {
+                    names = names.set(cid, jsonValue(cname))
+                }
+            }
+        }
+        var out: Json[] = []
+        for e in enrRes.rows("items") {
+            out.push(mapEnrichment(accountId, e, names))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "custom-enrichment" {
+        res := fetchCustomEnrichments(ctx, httpService)
+        if !res.flag("ok") { return scopedErrorOrEmpty(res) }
+        var out: Json[] = []
+        for c in res.rows("items") { out.push(mapCustomEnrichment(accountId, c)) }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "outgoing-webhook" {
+        path := "/integrations/webhooks/v1"
+        res := apiV5Get(ctx, httpService, path, Json {})
+        if !res.flag("ok") { return scopedErrorOrEmpty(res) }
+        listed := listIn(res.get("body"), "deployed", path)
+        if !listed.flag("ok") { return Json { ok: false, error: listed.text("error"), items: [] } }
+        var out: Json[] = []
+        for w in listed.rows("items") { out.push(mapWebhook(accountId, w)) }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "quota-rule" {
+        path := "/dataplan/quota-rules/v1"
+        res := apiV5Get(ctx, httpService, path, Json {})
+        if !res.flag("ok") { return scopedErrorOrEmpty(res) }
+        body := res.get("body")
+        target := body.kind() == "object" ? (body.get("ruleSet").kind() == "object" ? body.get("ruleSet") : Json {}) : body
+        listed := listIn(target, "rules", path)
+        if !listed.flag("ok") { return Json { ok: false, error: listed.text("error"), items: [] } }
+        var out: Json[] = []
+        for r in listed.rows("items") {
+            if r.text("entityType") != "" { out.push(mapQuotaRule(accountId, r)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "events2metrics" {
+        res := fetchE2Ms(ctx, httpService)
+        if !res.flag("ok") { return scopedErrorOrEmpty(res) }
+        var out: Json[] = []
+        for e in res.rows("items") {
+            if !e.flag("isInternal") { out.push(mapE2M(accountId, e)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    return Json { ok: false, error: "Coralogix plugin: unknown resource type \"" + typeId + "\"", items: [] }
+}
+
+func getResourceImpl(ctx: Json, httpService: HttpHostServices, unitPriceRaw: string, typeId: string, resourceId: string, accountId: string) Json {
+    id := externalIdOf(resourceId)
+    if typeId == "team" {
+        priceRes := parseUnitPrice(unitPriceRaw)
+        if !priceRes.flag("ok") { return Json { ok: false, error: priceRes.text("error") } }
+        price := priceRes.num("price")
+        info := teamInfo(ctx, httpService)
+        if !info.flag("ok") && info.flag("incompleteList") {
+            return Json { ok: false, error: info.text("error") }
+        }
+        team := info.get("team")
+        hasQuota := team.kind() == "object" && team.get("dailyQuota").kind() == "number"
+        dailyQuota := hasQuota ? team.num("dailyQuota") : 0
+        sumRes := fetchTeamSummary(ctx, httpService, price, hasQuota, dailyQuota)
+        if !sumRes.flag("ok") { return Json { ok: false, error: sumRes.text("error") } }
+        return buildTeamInstance(ctx, httpService, price, accountId, sumRes.get("summary"), info)
+    }
+
+    if typeId == "alert" {
+        res := apiV5Get(ctx, httpService, "/alerts/alerts/v3/" + pathEncode(id), Json {})
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        if res.get("body").kind() == "object" && res.get("body").get("alertDef").kind() == "object" {
+            return Json { ok: true, resource: mapAlert(accountId, res.get("body").get("alertDef")) }
+        }
+    } else if typeId == "tco-policy" {
+        res := apiV5Get(ctx, httpService, "/dataplans/policies/v1/" + pathEncode(id), Json {})
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        if res.get("body").kind() == "object" && res.get("body").get("policy").kind() == "object" {
+            return Json { ok: true, resource: mapPolicy(accountId, res.get("body").get("policy")) }
+        }
+    } else if typeId == "parsing-rule-group" {
+        res := apiV5Get(ctx, httpService, "/parsing-rules/rule-groups/v1/" + pathEncode(id), Json {})
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        if res.get("body").kind() == "object" && res.get("body").get("ruleGroup").kind() == "object" {
+            return Json { ok: true, resource: mapRuleGroup(accountId, res.get("body").get("ruleGroup")) }
+        }
+    } else if typeId == "events2metrics" {
+        res := apiV5Get(ctx, httpService, "/events2metrics/events2metrics/v2/" + pathEncode(id), Json {})
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        if res.get("body").kind() == "object" && res.get("body").get("e2m").kind() == "object" {
+            return Json { ok: true, resource: mapE2M(accountId, res.get("body").get("e2m")) }
+        }
+    }
+
+    listed := listResourcesImpl(ctx, httpService, unitPriceRaw, typeId, accountId)
+    if !listed.flag("ok") { return Json { ok: false, error: listed.text("error") } }
+    for r in listed.rows("items") {
+        if r.text("id") == resourceId || r.text("externalId") == id {
+            return Json { ok: true, resource: r }
+        }
+    }
+    return Json { ok: false, error: "Coralogix plugin: resource " + typeId + "/" + resourceId + " not found" }
+}
+
+func replaceAlert(ctx: Json, httpService: HttpHostServices, id: string, patchProps: (props: Json) => Json) Json {
+    res := apiV5Get(ctx, httpService, "/alerts/alerts/v3/" + pathEncode(id), Json {})
+    if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+    body := res.get("body")
+    if body.kind() != "object" || body.get("alertDef").kind() != "object" {
+        return Json { ok: false, error: "Coralogix plugin: alert " + id + " not found" }
+    }
+    alertDef := body.get("alertDef")
+    origProps := alertDef.get("alertDefProperties").kind() == "object" ? alertDef.get("alertDefProperties") : Json {}
+    nextProps := patchProps(origProps)
+    putRes := apiV5Put(ctx, httpService, "/alerts/alerts/v3", Json {}, Json { id, alertDefProperties: nextProps })
+    if !putRes.flag("ok") { return Json { ok: false, error: putRes.text("error") } }
+    outBody := putRes.get("body")
+    if outBody.kind() == "object" && outBody.get("alertDef").kind() == "object" {
+        return Json { ok: true, alertDef: outBody.get("alertDef") }
+    }
+    return Json { ok: true, alertDef: alertDef.set("alertDefProperties", nextProps) }
+}
+
+func replacePolicy(ctx: Json, httpService: HttpHostServices, id: string, patchBody: (body: Json) => Json) Json {
+    res := apiV5Get(ctx, httpService, "/dataplans/policies/v1/" + pathEncode(id), Json {})
+    if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+    body := res.get("body")
+    if body.kind() != "object" || body.get("policy").kind() != "object" {
+        return Json { ok: false, error: "Coralogix plugin: policy " + id + " not found" }
+    }
+    p := body.get("policy")
+    var reqBody = Json { id }
+    copyKeys := [
+        "name", "description", "priority", "enabled",
+        "applicationRule", "subsystemRule", "archiveRetention",
+        "logRules", "spanRules", "rumRules", "priorityOverride", "targets"
+    ]
+    for k in copyKeys {
+        v := p.get(k)
+        if v.exists() && v.kind() != "missing" {
+            reqBody = reqBody.set(k, v)
+        }
+    }
+    patched := patchBody(reqBody)
+    if patched.kind() == "object" && patched.text("__error__") != "" {
+        return Json { ok: false, error: patched.text("__error__") }
+    }
+    putRes := apiV5Put(ctx, httpService, "/dataplans/policies/v1", Json {}, patched)
+    if !putRes.flag("ok") { return Json { ok: false, error: putRes.text("error") } }
+    outBody := putRes.get("body")
+    if outBody.kind() == "object" && outBody.get("policy").kind() == "object" {
+        return Json { ok: true, policy: outBody.get("policy") }
+    }
+    return Json { ok: true, policy: p.merge(patched) }
+}
+
+func setRuleGroupEnabled(ctx: Json, httpService: HttpHostServices, id: string, enabled: bool) Json {
+    res := apiV5Get(ctx, httpService, "/parsing-rules/rule-groups/v1/" + pathEncode(id), Json {})
+    if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+    body := res.get("body")
+    if body.kind() != "object" || body.get("ruleGroup").kind() != "object" {
+        return Json { ok: false, error: "Coralogix plugin: rule group " + id + " not found" }
+    }
+    g := body.get("ruleGroup")
+    var subgroups: Json[] = []
+    for s in g.rows("ruleSubgroups") {
+        var cleanedRules: Json[] = []
+        for r in s.rows("rules") {
+            cleanedRules.push(r.dropKey("id"))
+        }
+        var sg = Json { rules: cleanedRules }
+        if s.get("enabled").exists() { sg = sg.set("enabled", s.get("enabled")) }
+        if s.get("order").exists() { sg = sg.set("order", s.get("order")) }
+        subgroups.push(sg)
+    }
+    var putBody = Json {
+        name: g.text("name"),
+        enabled,
+        ruleMatchers: g.get("ruleMatchers").kind() == "array" ? g.get("ruleMatchers") : jsonValue([]),
+        ruleSubgroups: subgroups
+    }
+    if g.get("description").exists() { putBody = putBody.set("description", g.get("description")) }
+    if g.get("creator").exists() { putBody = putBody.set("creator", g.get("creator")) }
+    if g.get("hidden").exists() { putBody = putBody.set("hidden", g.get("hidden")) }
+    if g.get("order").exists() { putBody = putBody.set("order", g.get("order")) }
+
+    putRes := apiV5Put(ctx, httpService, "/parsing-rules/rule-groups/v1/" + pathEncode(id), Json {}, putBody)
+    if !putRes.flag("ok") { return Json { ok: false, error: putRes.text("error") } }
+    return Json { ok: true }
+}
+
+export func createCoralogixClient(creds: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    apiKey := trim(creds.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    regionRes := resolveRegion(creds.text("region"))
+    if !regionRes.flag("ok") {
+        return null
+    }
+    region := regionRes.get("region")
+    caCert := creds.text("caCert")
+    unitPriceRaw := creds.text("unitPrice")
+    httpService := httpOf(services)
+    ctx := makeContext(apiKey, region, caCert)
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesImpl(ctx, httpService, unitPriceRaw, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceImpl(ctx, httpService, unitPriceRaw, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceImpl(ctx, httpService, unitPriceRaw, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            r := res.get("resource")
+            ro := r.get("resolvedOutputs").get(outputKey)
+            if ro.exists() && ro.kind() != "null" { return ClientReply.Ok(jsonValue(ro.asText())) }
+            fv := r.get("fields").get(outputKey)
+            if fv.exists() && fv.kind() != "null" { return ClientReply.Ok(jsonValue(fv.asText())) }
+            return ClientReply.Err("Coralogix plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceImpl(ctx, httpService, unitPriceRaw, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            f := res.get("resource").get("fields")
+
+            if typeId == "team" {
+                hasQuota := f.get("dailyQuota").kind() == "number" && f.num("dailyQuota") > 0
+                hasToday := f.get("todayUnits").kind() == "number"
+                hasShare := hasQuota && hasToday
+                share := hasShare ? f.num("todayUnits") / f.num("dailyQuota") : 0
+                variant := !hasShare ? "default" :
+                    share >= 1 ? "status-error" :
+                    share >= 0.8 ? "status-degraded" :
+                    "status-healthy"
+                costVal := f.get("monthToDateCost").kind() == "number" ? ("$" + formatNum(f.get("monthToDateCost"), 2)) : "—"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Estimated This Month", value: costVal },
+                    Json { label: "Units This Month", value: formatNum(f.get("monthToDateUnits"), 1) },
+                    Json {
+                        label: "Quota Used Today",
+                        value: hasShare ? (fixed(share * 100, 0) + "%") : "—",
+                        variant
+                    }
+                ]))
+            }
+
+            if typeId == "alert" {
+                st := f.text("status")
+                disabled := f.get("enabled").kind() == "boolean" && !f.flag("enabled")
+                val := disabled ? "Disabled" : (st != "" ? st : "—")
+                variant := st == "Alerting" ? "status-error" : (st == "OK" ? "status-healthy" : "default")
+                prio := f.text("priority") != "" ? f.text("priority") : "—"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: val, variant },
+                    Json { label: "Priority", value: prio }
+                ]))
+            }
+
+            if typeId == "tco-policy" {
+                prioLbl := f.text("priorityLabel") != "" ? f.text("priorityLabel") : "—"
+                src := f.text("source") != "" ? f.text("source") : "—"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Priority", value: prioLbl },
+                    Json { label: "Source", value: src }
+                ]))
+            }
+
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : jsonValue(null)
+            id := externalIdOf(resourceId)
+
+            if typeId == "team" {
+                info := teamInfo(ctx, httpService)
+                dailyQuota := info.flag("ok") && info.get("team").kind() == "object" ? info.get("team").num("dailyQuota") : 0
+                res := teamSeries(ctx, httpService, rangeOrDefault(timeRange, teamMetricsWindowMs()), dailyQuota)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+
+            if typeId == "alert" {
+                aRes := getResourceImpl(ctx, httpService, unitPriceRaw, "alert", resourceId, accountId)
+                if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), 0) }
+                a := aRes.get("resource")
+                verId := a.get("resolvedOutputs").text("alertVersionId")
+                if verId == "" { verId = a.get("fields").text("alertVersionId") }
+                res := alertSeries(ctx, httpService, verId, rangeOrDefault(timeRange, alertMetricsWindowMs()))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+
+            if typeId == "tco-policy" {
+                pRes := apiV5Get(ctx, httpService, "/dataplans/policies/v1/" + pathEncode(id), Json {})
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+                if pRes.get("body").kind() == "object" && pRes.get("body").get("policy").kind() == "object" {
+                    res := policySeries(ctx, httpService, pRes.get("body").get("policy"))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                    return ClientReply.Ok(res.get("series"))
+                }
+                return ClientReply.Ok(jsonValue([]))
+            }
+
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchCostData: (opts: Json) => {
+            dateRange := opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("costRange").kind() == "object"
+                    ? opts.get("costRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            priceRes := parseUnitPrice(unitPriceRaw)
+            if !priceRes.flag("ok") { return ClientReply.Err(priceRes.text("error"), 0) }
+            res := fetchCoralogixCostData(ctx, httpService, dateRange, priceRes.num("price"))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+
+        fetchQuotas: (_opts: Json) => {
+            var out: Json[] = []
+            var anyReadable = false
+
+            info := teamInfo(ctx, httpService)
+            if !info.flag("ok") && info.flag("incompleteList") {
+                return ClientReply.Err(info.text("error"), 0)
+            }
+            e2mRes := apiV5Get(ctx, httpService, "/events2metrics/limits/v2", Json {})
+            if e2mRes.flag("ok") {
+                anyReadable = true
+            } else if !isPermissionError(e2mRes) {
+                return ClientReply.Err(e2mRes.text("error"), e2mRes.num("status"))
+            }
+
+            parsingRes := apiV5Post(ctx, httpService, "/parsing-rules/limits/v1", Json {}, Json {})
+            if parsingRes.flag("ok") {
+                anyReadable = true
+            } else if !isPermissionError(parsingRes) {
+                return ClientReply.Err(parsingRes.text("error"), parsingRes.num("status"))
+            }
+
+            enrichRes := apiV5Get(ctx, httpService, "/enrichment-rules/enrichment-rules/v1/limit", Json {})
+            if enrichRes.flag("ok") {
+                anyReadable = true
+            } else if !isPermissionError(enrichRes) {
+                return ClientReply.Err(enrichRes.text("error"), enrichRes.num("status"))
+            }
+
+            team := info.get("team")
+            if team.kind() == "object" && team.get("dailyQuota").kind() == "number" && team.num("dailyQuota") > 0 {
+                quota := team.num("dailyQuota")
+                todayIso := isoFromMillis(now())
+                today := len(todayIso) >= 10 ? substring(todayIso, 0, 10) : ""
+                cellsRes := fetchUsageCells(ctx, httpService, Json { fromDate: today, toDate: today })
+                if cellsRes.flag("ok") {
+                    anyReadable = true
+                    var usedUnits = 0
+                    for c in cellsRes.rows("cells") { usedUnits = usedUnits + c.num("units") }
+                    out.push(Json {
+                        id: "team/daily-units",
+                        service: "Data usage",
+                        name: "Daily unit quota",
+                        used: usedUnits,
+                        limit: quota,
+                        unit: "units",
+                        adjustable: true,
+                        docsUrl: "https://coralogix.com/docs/user-guides/account-management/payment-and-billing/quota-rules/"
+                    })
+                } else if !isPermissionError(cellsRes) {
+                    return ClientReply.Err(cellsRes.text("error"), cellsRes.num("status"))
+                }
+            }
+
+            if e2mRes.flag("ok") && e2mRes.get("body").kind() == "object" {
+                b := e2mRes.get("body")
+                ml := b.get("metricsLimit")
+                if ml.kind() == "object" && ml.get("limit").kind() == "number" && ml.num("limit") > 0 {
+                    out.push(Json {
+                        id: "e2m/metrics",
+                        service: "Events2Metrics",
+                        name: "Events2Metrics metrics",
+                        used: ml.num("used"),
+                        limit: ml.num("limit"),
+                        unit: "metrics",
+                        adjustable: true
+                    })
+                }
+                pl := b.get("permutationsLimit")
+                if pl.kind() == "object" && pl.get("limit").kind() == "number" && pl.num("limit") > 0 {
+                    out.push(Json {
+                        id: "e2m/permutations",
+                        service: "Events2Metrics",
+                        name: "Events2Metrics label permutations",
+                        used: pl.num("used"),
+                        limit: pl.num("limit"),
+                        unit: "permutations",
+                        adjustable: true
+                    })
+                }
+            }
+
+            if parsingRes.flag("ok") && parsingRes.get("body").kind() == "object" {
+                b := parsingRes.get("body")
+                usage := b.get("usage")
+                lims := b.get("limits")
+                if lims.kind() == "object" && lims.get("groups").kind() == "number" && lims.num("groups") > 0 {
+                    out.push(Json {
+                        id: "parsing/groups",
+                        service: "Parsing rules",
+                        name: "Parsing rule groups",
+                        used: usage.kind() == "object" ? usage.num("groups") : 0,
+                        limit: lims.num("groups"),
+                        unit: "groups",
+                        adjustable: true
+                    })
+                }
+                if lims.kind() == "object" && lims.get("rules").kind() == "number" && lims.num("rules") > 0 {
+                    out.push(Json {
+                        id: "parsing/rules",
+                        service: "Parsing rules",
+                        name: "Parsing rules",
+                        used: usage.kind() == "object" ? usage.num("rules") : 0,
+                        limit: lims.num("rules"),
+                        unit: "rules",
+                        adjustable: true
+                    })
+                }
+            }
+
+            if enrichRes.flag("ok") && enrichRes.get("body").kind() == "object" {
+                b := enrichRes.get("body")
+                if b.get("limit").kind() == "number" && b.num("limit") > 0 {
+                    out.push(Json {
+                        id: "enrichments/rules",
+                        service: "Enrichments",
+                        name: "Enrichment rules",
+                        used: b.num("used"),
+                        limit: b.num("limit"),
+                        unit: "rules",
+                        adjustable: true
+                    })
+                }
+            }
+
+            if !anyReadable && out.length == 0 {
+                return ClientReply.Err("The Coralogix API key may not read any limits. Attach the DataUsage, Events2Metrics, ParsingRules and Enrichments presets to the key.", 0)
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+
+        verifyCredentials: () => ClientReply.Ok(verifyCoralogixCredentials(ctx, httpService)),
+
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId != "enrichment" {
+                return ClientReply.Err("Coralogix plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+            }
+            customRes := fetchCustomEnrichments(ctx, httpService)
+            custom := customRes.flag("ok") ? customRes.rows("items") : []
+
+            var kindOptions: Json[] = [
+                Json {
+                    id: "geo-ip",
+                    label: "Geo IP",
+                    description: "Country, city and coordinates for an IP address."
+                },
+                Json {
+                    id: "geo-ip-asn",
+                    label: "Geo IP with ASN",
+                    description: "Geo IP plus the network (autonomous system) the address belongs to."
+                },
+                Json {
+                    id: "suspicious-ip",
+                    label: "Suspicious IP",
+                    description: "Flags addresses that appear in threat intelligence feeds."
+                }
+            ]
+            if custom.length > 0 {
+                kindOptions.push(Json {
+                    id: "custom",
+                    label: "Custom lookup",
+                    description: "Adds columns from a custom enrichment table you uploaded."
+                })
+            }
+
+            var customOptions: Json[] = []
+            for c in custom {
+                cid := c.text("id")
+                if cid == "" { continue }
+                var opt = Json {
+                    id: cid,
+                    label: c.text("name") != "" ? c.text("name") : cid
+                }
+                if c.text("fileName") != "" {
+                    opt = opt.set("description", jsonValue(c.text("fileName")))
+                }
+                customOptions.push(opt)
+            }
+
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "kind",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "geo-ip",
+                        options: kindOptions
+                    },
+                    Json {
+                        key: "customEnrichmentId",
+                        label: "Custom enrichment",
+                        kind: "select",
+                        required: false,
+                        showWhen: Json { fieldKey: "kind", fieldValue: "custom" },
+                        options: customOptions
+                    },
+                    Json {
+                        key: "fieldName",
+                        label: "Log field",
+                        kind: "text",
+                        required: true,
+                        placeholder: "client_ip",
+                        description: "The field in your logs that holds the value to look up, for example client_ip or request.source.ip."
+                    },
+                    Json {
+                        key: "enrichedFieldName",
+                        label: "Enriched field name",
+                        kind: "text",
+                        required: false,
+                        description: "Where the added data is written. Leave empty to let Coralogix name it after the log field."
+                    }
+                ]
+            })
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId != "enrichment" {
+                return ClientReply.Err("Coralogix plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+            }
+            fieldName := trim(fields.text("fieldName"))
+            if fieldName == "" { return ClientReply.Err("Pick the log field to enrich.", 0) }
+            kind := fields.text("kind") != "" ? fields.text("kind") : "geo-ip"
+            var enrichmentType = Json {}
+            if kind == "geo-ip" {
+                enrichmentType = Json { geoIp: Json { withAsn: false } }
+            } else if kind == "geo-ip-asn" {
+                enrichmentType = Json { geoIp: Json { withAsn: true } }
+            } else if kind == "suspicious-ip" {
+                enrichmentType = Json { suspiciousIp: Json {} }
+            } else if kind == "custom" {
+                cidRaw := trim(fields.text("customEnrichmentId"))
+                cid := cidRaw != "" ? parseNumber(cidRaw) : parseNumber("NaN")
+                if !finite(cid) { return ClientReply.Err("Pick the custom enrichment to look up.", 0) }
+                enrichmentType = Json { customEnrichment: Json { id: cid } }
+            } else {
+                return ClientReply.Err("Unknown enrichment type \"" + kind + "\".", 0)
+            }
+
+            enrichedFieldName := trim(fields.text("enrichedFieldName"))
+            var reqItem = Json { fieldName, enrichmentType }
+            if enrichedFieldName != "" {
+                reqItem = reqItem.set("enrichedFieldName", jsonValue(enrichedFieldName))
+            }
+            res := apiV5Post(ctx, httpService, "/enrichment-rules/enrichment-rules/v1", Json {}, Json {
+                requestEnrichments: [reqItem]
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            enrichments := res.get("body").kind() == "object" ? res.get("body").rows("enrichments") : []
+            var created = jsonValue(null)
+            for e in enrichments {
+                if e.text("fieldName") == fieldName && e.get("enrichmentType").equivalent(enrichmentType) {
+                    created = e
+                    break
+                }
+            }
+            if !created.present() && enrichments.length > 0 {
+                created = enrichments[enrichments.length - 1]
+            }
+            if !created.present() {
+                return ClientReply.Err("Coralogix plugin: enrichment create returned no rule", 0)
+            }
+            customRes := fetchCustomEnrichments(ctx, httpService)
+            var names = Json {}
+            if customRes.flag("ok") {
+                for c in customRes.rows("items") {
+                    cid := c.text("id")
+                    cname := c.text("name")
+                    if cid != "" && cname != "" { names = names.set(cid, jsonValue(cname)) }
+                }
+            }
+            return ClientReply.Ok(mapEnrichment(accountId, created, names))
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            reqId := requiredId(typeId, resourceId)
+            if !reqId.flag("ok") { return ClientReply.Err(reqId.text("error"), 0) }
+            id := reqId.text("id")
+
+            if typeId == "alert" {
+                res := replaceAlert(ctx, httpService, id, (props: Json) => {
+                    var next = props
+                    name := trim(fields.text("name"))
+                    if name != "" { next = next.set("name", jsonValue(name)) }
+                    if fields.get("description").exists() {
+                        next = next.set("description", jsonValue(fields.text("description")))
+                    }
+                    if fields.get("priority").exists() && fields.text("priority") != "" {
+                        next = next.set("priority", jsonValue(alertPriorityValue(fields.text("priority"))))
+                    }
+                    return next
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(mapAlert(accountId, res.get("alertDef")))
+            }
+
+            if typeId == "tco-policy" {
+                res := replacePolicy(ctx, httpService, id, (body: Json) => {
+                    var next = body
+                    if fields.get("name").exists() {
+                        trimmed := trim(fields.text("name"))
+                        if trimmed != "" { next = next.set("name", jsonValue(trimmed)) }
+                    }
+                    if fields.get("description").exists() {
+                        next = next.set("description", jsonValue(fields.text("description")))
+                    }
+                    if fields.get("priority").exists() {
+                        p := policyPriorityValue(fields.text("priority"))
+                        if p == "" { return Json { __error__: "Pick High, Medium, Low or Block." } }
+                        next = next.set("priority", jsonValue(p))
+                    }
+                    return next
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(mapPolicy(accountId, res.get("policy")))
+            }
+
+            if typeId == "quota-rule" {
+                rsRes := fetchQuotaRuleSet(ctx, httpService)
+                if !rsRes.flag("ok") { return ClientReply.Err(rsRes.text("error"), 0) }
+                ruleSet := rsRes.get("ruleSet")
+                if ruleSet.kind() != "object" || ruleSet.get("rules").kind() != "array" {
+                    return ClientReply.Err("Coralogix plugin: the team has no quota rule set", 0)
+                }
+                var rules: Json[] = []
+                for r in ruleSet.rows("rules") {
+                    if r.text("entityType") != id {
+                        rules.push(r)
+                        continue
+                    }
+                    var next = r
+                    if fields.get("allocation").exists() && fields.text("allocation") != "" {
+                        n := parseNumber(fields.text("allocation"))
+                        if !finite(n) || n < 0 {
+                            return ClientReply.Err("Allocation must be a number of 0 or more.", 0)
+                        }
+                        if next.text("allocationType") != "QUOTA_ALLOCATION_TYPE_LOCKED_UNITS" && n > 100 {
+                            return ClientReply.Err("A percentage allocation cannot be more than 100.", 0)
+                        }
+                        next = next.set("allocation", jsonValue(n))
+                    }
+                    if fields.get("canOverflow").exists() {
+                        next = next.set("canOverflow", jsonValue(fields.text("canOverflow") == "true"))
+                    }
+                    if fields.get("enabled").exists() {
+                        next = next.set("enabled", jsonValue(fields.text("enabled") == "true"))
+                    }
+                    rules.push(next)
+                }
+                var nextSet = Json { rules }
+                if ruleSet.text("id") != "" {
+                    nextSet = nextSet.set("id", jsonValue(ruleSet.text("id")))
+                }
+                putRes := apiV5Put(ctx, httpService, "/dataplan/quota-rules/v1", Json {}, Json { ruleSet: nextSet })
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                outBody := putRes.get("body")
+                returnedRules := outBody.kind() == "object" && outBody.get("ruleSet").kind() == "object" && outBody.get("ruleSet").get("rules").kind() == "array" ?
+                    outBody.get("ruleSet").rows("rules") : rules
+                for r in returnedRules {
+                    if r.text("entityType") == id {
+                        return ClientReply.Ok(mapQuotaRule(accountId, r))
+                    }
+                }
+                return ClientReply.Err("Coralogix plugin: quota rule \"" + id + "\" not found", 0)
+            }
+
+            return ClientReply.Err("Coralogix plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            reqId := requiredId(typeId, resourceId)
+            if !reqId.flag("ok") { return ClientReply.Err(reqId.text("error"), 0) }
+            raw := reqId.text("id")
+            id := pathEncode(raw)
+
+            var res = Json { ok: false, error: "Coralogix plugin: \"" + typeId + "\" cannot be deleted from Infrawrench" }
+            if typeId == "alert" {
+                res = apiV5Delete(ctx, httpService, "/alerts/alerts/v3/" + id, Json {})
+            } else if typeId == "dashboard" {
+                res = apiV5Delete(ctx, httpService, "/dashboards/dashboards/v1/" + id, Json {})
+            } else if typeId == "tco-policy" {
+                res = apiV5Delete(ctx, httpService, "/dataplans/policies/v1/" + id, Json {})
+            } else if typeId == "parsing-rule-group" {
+                res = apiV5Delete(ctx, httpService, "/parsing-rules/rule-groups/v1/" + id, Json {})
+            } else if typeId == "enrichment" {
+                res = apiV5Delete(ctx, httpService, "/enrichment-rules/enrichment-rules/v1", Json { enrichment_ids: [raw] })
+            } else if typeId == "custom-enrichment" {
+                res = apiV5Delete(ctx, httpService, "/enrichment-rules/custom-enrichment-rules/v1/" + id, Json {})
+            } else if typeId == "outgoing-webhook" {
+                res = apiV5Delete(ctx, httpService, "/integrations/webhooks/v1/" + id, Json {})
+            } else if typeId == "events2metrics" {
+                res = apiV5Delete(ctx, httpService, "/events2metrics/events2metrics/v2/" + id, Json {})
+            }
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            reqId := requiredId(typeId, resourceId)
+            if !reqId.flag("ok") { return ClientReply.Err(reqId.text("error"), 0) }
+            id := reqId.text("id")
+
+            toggle := actionId == "enable" || actionId == "disable"
+            enabled := actionId == "enable"
+
+            if typeId == "alert" && toggle {
+                res := replaceAlert(ctx, httpService, id, (props: Json) => props.set("enabled", jsonValue(enabled)))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Void
+            }
+            if typeId == "tco-policy" && toggle {
+                res := replacePolicy(ctx, httpService, id, (body: Json) => body.set("enabled", jsonValue(enabled)))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Void
+            }
+            if typeId == "parsing-rule-group" && toggle {
+                res := setRuleGroupEnabled(ctx, httpService, id, enabled)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Void
+            }
+            if typeId == "dashboard" {
+                if actionId == "pin" {
+                    res := apiV5Put(ctx, httpService, "/dashboards/pinned/v1/" + pathEncode(id), Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "unpin" {
+                    res := apiV5Delete(ctx, httpService, "/dashboards/pinned/v1/" + pathEncode(id), Json {})
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "make-default" {
+                    res := apiV5Put(ctx, httpService, "/dashboards/dashboards/v1/" + pathEncode(id) + "/default", Json {}, Json {
+                        requestId: uuid()
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+            if typeId == "outgoing-webhook" && actionId == "test" {
+                res := apiV5Get(ctx, httpService, "/integrations/webhooks/v1/" + pathEncode(id) + "/test", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                body := res.get("body")
+                if body.kind() == "object" && body.get("failure").kind() == "object" {
+                    fail := body.get("failure")
+                    codeStr := fail.get("statusCode").present() && fail.text("statusCode") != "" ? (" (HTTP " + fail.text("statusCode") + ")") : ""
+                    detail := fail.text("displayMessage") != "" ? fail.text("displayMessage") :
+                        fail.text("errorMessage") != "" ? fail.text("errorMessage") :
+                        "no details"
+                    return ClientReply.Err("The test notification failed" + codeStr + ": " + detail, 0)
+                }
+                return ClientReply.Void
+            }
+            if typeId == "team" && (actionId == "enable-usage-metrics" || actionId == "disable-usage-metrics") {
+                res := apiV4Post(ctx, httpService, "/dataplans/data-usage/v2/export-status", Json {}, Json {
+                    enabled: actionId == "enable-usage-metrics"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Coralogix plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderCoralogixDetail(resource, resourceTypes)),
+
+        renderSidebarItem: (resource: Json) => renderCoralogixSidebar(resource)
+    }
+}

@@ -1,0 +1,791 @@
+import { jsonValue } from "std/json"
+import {
+    split, join, len, substring, indexOf, toLower, toUpper, replace
+} from "std/str"
+import { round, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { perRegion, readOvhList } from "./lists"
+
+func splitRegional(resourceId: string) Json {
+    extId := externalIdOf(resourceId)
+    slash := indexOf(extId, "/")
+    if slash < 0 {
+        return Json { ok: false, region: "", id: "", error: "Cannot parse OVH resource ID \"" + resourceId + "\"" }
+    }
+    return Json {
+        ok: true,
+        region: substring(extId, 0, slash),
+        id: substring(extId, slash + 1, len(extId))
+    }
+}
+
+func lbBase(region: string) string {
+    return "/region/" + encodeUrlComponent(region) + "/loadbalancing"
+}
+
+func snapshotStamp() string {
+    iso := isoFromMillis(now())
+    head := len(iso) >= 19 ? substring(iso, 0, 19) : iso
+    return "infrawrench-" + replace(head, ":", "-")
+}
+
+// ── Octavia load balancers ───────────────────────────────────────────────────
+
+func mapOctaviaLb(lb: Json, region: string, hasFlavors: bool, flavorNames: Dict<string>, accountId: string) Json {
+    lbRegion := lb.text("region") != "" ? lb.text("region") : region
+    created := lb.text("createdAt") != "" ? lb.text("createdAt") : isoFromMillis(now())
+    fipObj := lb.get("floatingIp")
+    floatingIp := fipObj.kind() == "object" ? fipObj.text("ip") : ""
+    id := lb.text("id")
+    name := lb.text("name")
+    vipAddress := lb.text("vipAddress")
+
+    var fields = Json {
+        name,
+        region: lbRegion,
+        provisioningStatus: lb.text("provisioningStatus"),
+        operatingStatus: lb.text("operatingStatus"),
+        vipAddress,
+        floatingIp,
+        vipNetworkId: lb.text("vipNetworkId")
+    }
+    if hasFlavors {
+        fid := lb.text("flavorId")
+        fname := fid != "" && flavorNames.has(fid) ? flavorNames.getOr(fid, fid) : fid
+        fields = fields.set("flavor", jsonValue(fname))
+    }
+    return Json {
+        id: accountId + ":octavia-load-balancer:" + lbRegion + "/" + id,
+        pluginId: "ovh",
+        resourceTypeId: "octavia-load-balancer",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields,
+        resolvedOutputs: Json { vipAddress, floatingIp },
+        secretStates: [],
+        externalId: lbRegion + "/" + id,
+        createdAt: created,
+        updatedAt: lb.text("updatedAt") != "" ? lb.text("updatedAt") : created
+    }
+}
+
+export func listOctaviaLoadBalancers(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    listUpRegions: () => Json,
+    accountId: string
+) Json {
+    rRes := listUpRegions()
+    if !rRes.flag("ok") { return rRes }
+    var regions: string[] = []
+    for r in rRes.rows("items") { regions.push(r.asText()) }
+
+    return perRegion(regions, "octavia-load-balancer", accountId, (region: string) => {
+        lbPath := cloudPath(lbBase(region) + "/loadbalancer")
+        lbRes := readOvhList(ovhFetch(lbPath, "GET", ""), lbPath)
+        if !lbRes.flag("ok") { return lbRes }
+
+        fRes := ovhFetch(cloudPath(lbBase(region) + "/flavor"), "GET", "")
+        var hasFlavors = false
+        flavorNames := dict<string>()
+        if fRes.flag("ok") && fRes.get("body").kind() == "array" {
+            hasFlavors = true
+            for f in fRes.get("body").list() {
+                if f.text("id") != "" { flavorNames.put(f.text("id"), f.text("name")) }
+            }
+        } else if !fRes.flag("ok") && fRes.flag("incompleteList") {
+            return fRes
+        }
+
+        var out: Json[] = []
+        for lb in lbRes.rows("items") {
+            out.push(mapOctaviaLb(lb, region, hasFlavors, flavorNames, accountId))
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+export func updateOctaviaLoadBalancer(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    current: Json,
+    fields: Json
+) Json {
+    sp := splitRegional(current.text("id"))
+    if !sp.flag("ok") { return sp }
+    region := sp.text("region")
+    id := sp.text("id")
+
+    var body = Json {}
+    if fields.text("name") != "" {
+        body = body.set("name", jsonValue(fields.text("name")))
+    }
+
+    wantsFlavor := fields.text("flavor") != ""
+    fRes := ovhFetch(cloudPath(lbBase(region) + "/flavor"), "GET", "")
+    if wantsFlavor && !fRes.flag("ok") { return fRes }
+
+    var hasFlavors = false
+    flavorNames := dict<string>()
+    var flavorRows: Json[] = []
+    if fRes.flag("ok") && fRes.get("body").kind() == "array" {
+        hasFlavors = true
+        flavorRows = fRes.get("body").list()
+        for f in flavorRows {
+            if f.text("id") != "" { flavorNames.put(f.text("id"), f.text("name")) }
+        }
+    }
+
+    if wantsFlavor {
+        want := fields.text("flavor")
+        wantLower := toLower(want)
+        var matchedId = ""
+        var availNames: string[] = []
+        for f in flavorRows {
+            availNames.push(f.text("name"))
+            if toLower(f.text("name")) == wantLower || f.text("id") == want {
+                matchedId = f.text("id")
+            }
+        }
+        if matchedId == "" {
+            return Json {
+                ok: false,
+                error: "OVH plugin: unknown load balancer size \"" + want + "\" in " + region + "; available: " + join(availNames, ", ")
+            }
+        }
+        body = body.set("flavorId", jsonValue(matchedId))
+    }
+
+    if body.keys().length == 0 {
+        return Json { ok: true, resource: current }
+    }
+    lbPath := cloudPath(lbBase(region) + "/loadbalancer/" + encodeUrlComponent(id))
+    putRes := ovhFetch(lbPath, "PUT", body.encode())
+    if !putRes.flag("ok") { return putRes }
+    getRes := ovhFetch(lbPath, "GET", "")
+    if !getRes.flag("ok") { return getRes }
+    return Json {
+        ok: true,
+        resource: mapOctaviaLb(getRes.get("body"), region, hasFlavors, flavorNames, current.text("accountId"))
+    }
+}
+
+export func deleteOctaviaLoadBalancer(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    resourceId: string
+) Json {
+    sp := splitRegional(resourceId)
+    if !sp.flag("ok") { return sp }
+    return ovhFetch(cloudPath(lbBase(sp.text("region")) + "/loadbalancer/" + encodeUrlComponent(sp.text("id"))), "DELETE", "")
+}
+
+export func octaviaStats(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    resourceId: string
+) Json {
+    sp := splitRegional(resourceId)
+    if !sp.flag("ok") { return Json { ok: true, stats: [] } }
+    res := ovhFetch(cloudPath(lbBase(sp.text("region")) + "/loadbalancer/" + encodeUrlComponent(sp.text("id")) + "/stats"), "GET", "")
+    if !res.flag("ok") { return Json { ok: true, stats: [] } }
+    s := res.get("body")
+    reqErrs := s.num("requestErrors")
+    var errStat = Json { label: "Request Errors", value: "" + reqErrs }
+    if reqErrs > 0 { errStat = errStat.set("variant", jsonValue("status-degraded")) }
+    return Json {
+        ok: true,
+        stats: [
+            Json { label: "Active Connections", value: "" + s.num("activeConnections") },
+            Json { label: "Total Connections", value: "" + s.num("totalConnections") },
+            Json { label: "Bytes In", value: fixed(s.num("bytesIn") / 1000000000, 2) + " GB" },
+            Json { label: "Bytes Out", value: fixed(s.num("bytesOut") / 1000000000, 2) + " GB" },
+            errStat
+        ]
+    }
+}
+
+// ── Volume snapshots ─────────────────────────────────────────────────────────
+
+export func listVolumeSnapshots(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    accountId: string
+) Json {
+    res := ovhFetch(cloudPath("/volume/snapshot"), "GET", "")
+    if !res.flag("ok") { return res }
+    rows := res.get("body").kind() == "array" ? res.get("body").list() : []
+    nowIso := isoFromMillis(now())
+    var out: Json[] = []
+    for s in rows {
+        id := s.text("id")
+        name := s.text("name")
+        created := s.text("creationDate") != "" ? s.text("creationDate") : nowIso
+        out.push(Json {
+            id: accountId + ":volume-snapshot:" + id,
+            pluginId: "ovh",
+            resourceTypeId: "volume-snapshot",
+            accountId,
+            displayName: name != "" ? name : id,
+            fields: Json {
+                name,
+                description: s.text("description"),
+                region: s.text("region"),
+                sizeGb: s.num("size"),
+                status: s.text("status"),
+                volumeId: s.text("volumeId"),
+                createdAt: s.text("creationDate")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: id,
+            createdAt: created,
+            updatedAt: created
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func deleteVolumeSnapshot(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    resourceId: string
+) Json {
+    return ovhFetch(cloudPath("/volume/snapshot/" + encodeUrlComponent(externalIdOf(resourceId))), "DELETE", "")
+}
+
+// ── Managed Private Registry ─────────────────────────────────────────────────
+
+func mapRegistry(r: Json, accountId: string, plan: Json) Json {
+    id := r.text("id")
+    name := r.text("name")
+    created := r.text("createdAt") != "" ? r.text("createdAt") : isoFromMillis(now())
+    sizeVal := r.get("size")
+    hasSize := sizeVal.kind() == "number"
+    sizeNum := hasSize ? sizeVal.asNum() : 0
+    sizeGb := hasSize && sizeNum != 0 ? round((sizeNum / 1000000000) * 100) / 100 : 0
+
+    var fields = Json {
+        name,
+        region: r.text("region"),
+        status: r.text("status"),
+        sizeGb,
+        version: r.text("version"),
+        iamEnabled: r.get("iamEnabled").kind() == "boolean" && r.flag("iamEnabled")
+    }
+    if hasSize { fields = fields.set("usedBytes", jsonValue(sizeNum)) }
+    if plan.kind() == "object" {
+        if plan.text("name") != "" { fields = fields.set("plan", jsonValue(plan.text("name"))) }
+        limits := plan.get("registryLimits")
+        if limits.kind() == "object" && limits.num("imageStorage") > 0 {
+            fields = fields.set("storageLimitBytes", jsonValue(limits.num("imageStorage")))
+        }
+    }
+    return Json {
+        id: accountId + ":container-registry:" + id,
+        pluginId: "ovh",
+        resourceTypeId: "container-registry",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json { url: r.text("url") },
+        secretStates: [],
+        externalId: id,
+        createdAt: created,
+        updatedAt: r.text("updatedAt") != "" ? r.text("updatedAt") : created
+    }
+}
+
+export func listRegistries(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    accountId: string
+) Json {
+    res := ovhFetch(cloudPath("/containerRegistry"), "GET", "")
+    if !res.flag("ok") { return res }
+    rows := res.get("body").kind() == "array" ? res.get("body").list() : []
+    var out: Json[] = []
+    for r in rows {
+        pRes := ovhFetch(cloudPath("/containerRegistry/" + encodeUrlComponent(r.text("id")) + "/plan"), "GET", "")
+        plan := pRes.flag("ok") ? pRes.get("body") : jsonValue(null)
+        out.push(mapRegistry(r, accountId, plan))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func registryCreateConfig(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string
+) Json {
+    res := ovhFetch(cloudPath("/capabilities/containerRegistry"), "GET", "")
+    if !res.flag("ok") { return res }
+    caps := res.get("body").kind() == "array" ? res.get("body").list() : []
+
+    seenPlans := dict<bool>()
+    var plans: Json[] = []
+    var regionOpts: Json[] = []
+    for cap in caps {
+        rName := cap.text("regionName")
+        regionOpts.push(Json { id: rName, label: rName })
+        for plan in cap.rows("plans") {
+            pName := plan.text("name")
+            if pName == "" || seenPlans.has(pName) { continue }
+            seenPlans.put(pName, true)
+            limits := plan.get("registryLimits")
+            storage := limits.kind() == "object" ? limits.num("imageStorage") : 0
+            label := storage > 0 ? pName + " · " + round(storage / 1000000000) + " GB" : pName
+            plans.push(Json { id: pName, label })
+        }
+    }
+
+    var regionField = Json {
+        key: "region",
+        label: "Region",
+        kind: "region-picker",
+        required: true,
+        regions: regionOpts
+    }
+    if regionOpts.length > 0 { regionField = regionField.set("defaultValue", jsonValue(regionOpts[0].text("id"))) }
+
+    var planField = Json {
+        key: "plan",
+        label: "Plan",
+        kind: "select",
+        required: true,
+        options: plans
+    }
+    if plans.length > 0 { planField = planField.set("defaultValue", jsonValue(plans[0].text("id"))) }
+
+    return Json {
+        ok: true,
+        config: Json {
+            fields: [
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                regionField,
+                planField
+            ]
+        }
+    }
+}
+
+export func createRegistry(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    accountId: string,
+    fields: Json
+) Json {
+    region := fields.text("region")
+    var planID = ""
+    if fields.text("plan") != "" {
+        cRes := ovhFetch(cloudPath("/capabilities/containerRegistry"), "GET", "")
+        if !cRes.flag("ok") { return cRes }
+        caps := cRes.get("body").kind() == "array" ? cRes.get("body").list() : []
+        for cap in caps {
+            if cap.text("regionName") != region { continue }
+            for p in cap.rows("plans") {
+                if p.text("name") == fields.text("plan") {
+                    planID = p.text("id")
+                    break
+                }
+            }
+        }
+    }
+    var body = Json { name: fields.text("name"), region }
+    if planID != "" { body = body.set("planID", jsonValue(planID)) }
+    res := ovhFetch(cloudPath("/containerRegistry"), "POST", body.encode())
+    if !res.flag("ok") { return res }
+    return Json { ok: true, resource: mapRegistry(res.get("body"), accountId, jsonValue(null)) }
+}
+
+export func deleteRegistry(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    resourceId: string
+) Json {
+    return ovhFetch(cloudPath("/containerRegistry/" + encodeUrlComponent(externalIdOf(resourceId))), "DELETE", "")
+}
+
+// ── Instance actions and edits ───────────────────────────────────────────────
+
+export func isInstanceAction(actionId: string) bool {
+    return includes(["start", "stop", "reboot", "reboot_hard", "shelve", "unshelve", "snapshot"], actionId)
+}
+
+export func invokeInstanceAction(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    resourceId: string,
+    actionId: string
+) Json {
+    id := encodeUrlComponent(externalIdOf(resourceId))
+    if actionId == "reboot" || actionId == "reboot_hard" {
+        rType := actionId == "reboot_hard" ? "hard" : "soft"
+        return ovhFetch(cloudPath("/instance/" + id + "/reboot"), "POST", Json { "type": rType }.encode())
+    }
+    if actionId == "snapshot" {
+        return ovhFetch(cloudPath("/instance/" + id + "/snapshot"), "POST", Json { snapshotName: snapshotStamp() }.encode())
+    }
+    return ovhFetch(cloudPath("/instance/" + id + "/" + actionId), "POST", "")
+}
+
+export func updateInstance(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    current: Json,
+    fields: Json
+) Json {
+    id := encodeUrlComponent(externalIdOf(current.text("id")))
+    var failures: string[] = []
+    if fields.text("name") != "" {
+        res := ovhFetch(cloudPath("/instance/" + id), "PUT", Json { instanceName: fields.text("name") }.encode())
+        if !res.flag("ok") { failures.push("rename failed: " + res.text("error")) }
+    }
+    if fields.text("flavorName") != "" {
+        region := current.get("fields").text("region")
+        fRes := ovhFetch(cloudPath("/flavor?region=" + encodeUrlComponent(region)), "GET", "")
+        if !fRes.flag("ok") {
+            failures.push("resize failed: " + fRes.text("error"))
+        } else {
+            flavors := fRes.get("body").kind() == "array" ? fRes.get("body").list() : []
+            var matchedId = ""
+            for fl in flavors {
+                if fl.text("name") == fields.text("flavorName") {
+                    matchedId = fl.text("id")
+                    break
+                }
+            }
+            if matchedId == "" {
+                failures.push("resize failed: flavor \"" + fields.text("flavorName") + "\" is not offered in " + region)
+            } else {
+                rzRes := ovhFetch(cloudPath("/instance/" + id + "/resize"), "POST", Json { flavorId: matchedId }.encode())
+                if !rzRes.flag("ok") { failures.push("resize failed: " + rzRes.text("error")) }
+            }
+        }
+    }
+    if failures.length > 0 {
+        return Json { ok: false, error: "OVH instance update: " + join(failures, "; ") }
+    }
+    var updated = current.set("updatedAt", jsonValue(isoFromMillis(now())))
+    var nextFields = current.get("fields")
+    if fields.text("name") != "" {
+        updated = updated.set("displayName", jsonValue(fields.text("name")))
+        nextFields = nextFields.set("name", jsonValue(fields.text("name")))
+    }
+    if fields.text("flavorName") != "" {
+        nextFields = nextFields.set("flavorName", jsonValue(fields.text("flavorName"))).set("status", jsonValue("RESIZE"))
+    }
+    return Json { ok: true, resource: updated.set("fields", nextFields) }
+}
+
+// ── Volume edits ─────────────────────────────────────────────────────────────
+
+export func updateVolume(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    current: Json,
+    fields: Json
+) Json {
+    id := encodeUrlComponent(externalIdOf(current.text("id")))
+    var failures: string[] = []
+    var meta = Json {}
+    if fields.text("name") != "" { meta = meta.set("name", jsonValue(fields.text("name"))) }
+    if fields.get("description").exists() { meta = meta.set("description", jsonValue(fields.text("description"))) }
+
+    if meta.keys().length > 0 {
+        res := ovhFetch(cloudPath("/volume/" + id), "PUT", meta.encode())
+        if !res.flag("ok") { failures.push("update failed: " + res.text("error")) }
+    }
+
+    hasSize := fields.text("sizeGb") != ""
+    var parsedSize = 0
+    if hasSize {
+        parsedSize = parseNumber(fields.text("sizeGb"))
+        currentSize := current.get("fields").num("sizeGb")
+        if !finite(parsedSize) || parsedSize < currentSize {
+            failures.push("upsize failed: OVH volumes can only grow (current size " + currentSize + " GB)")
+        } else if parsedSize > currentSize {
+            uRes := ovhFetch(cloudPath("/volume/" + id + "/upsize"), "POST", Json { size: parsedSize }.encode())
+            if !uRes.flag("ok") { failures.push("upsize failed: " + uRes.text("error")) }
+        }
+    }
+
+    if failures.length > 0 {
+        return Json { ok: false, error: "OVH volume update: " + join(failures, "; ") }
+    }
+    var updated = current.set("updatedAt", jsonValue(isoFromMillis(now())))
+    var nextFields = current.get("fields").merge(meta)
+    if meta.text("name") != "" { updated = updated.set("displayName", jsonValue(meta.text("name"))) }
+    if hasSize { nextFields = nextFields.set("sizeGb", jsonValue(parsedSize)) }
+    return Json { ok: true, resource: updated.set("fields", nextFields) }
+}
+
+export func snapshotVolume(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    resourceId: string
+) Json {
+    return ovhFetch(
+        cloudPath("/volume/" + encodeUrlComponent(externalIdOf(resourceId)) + "/snapshot"),
+        "POST",
+        Json { name: snapshotStamp() }.encode()
+    )
+}
+
+// ── Managed Kubernetes ───────────────────────────────────────────────────────
+
+export func kubeVersions() string[] {
+    return ["1.35", "1.34", "1.33", "1.32", "1.31"]
+}
+
+export func isKubeAction(actionId: string) bool {
+    return includes(["update_patch", "update_minor", "reset_kubeconfig"], actionId)
+}
+
+export func invokeKubeAction(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    resourceId: string,
+    actionId: string
+) Json {
+    id := encodeUrlComponent(externalIdOf(resourceId))
+    if actionId == "reset_kubeconfig" {
+        return ovhFetch(cloudPath("/kube/" + id + "/kubeconfig/reset"), "POST", "")
+    }
+    strategy := actionId == "update_minor" ? "NEXT_MINOR" : "LATEST_PATCH"
+    return ovhFetch(cloudPath("/kube/" + id + "/update"), "POST", Json { strategy }.encode())
+}
+
+export func updateKube(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    current: Json,
+    fields: Json
+) Json {
+    id := encodeUrlComponent(externalIdOf(current.text("id")))
+    var failures: string[] = []
+    var body = Json {}
+    if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+    if fields.text("updatePolicy") != "" { body = body.set("updatePolicy", jsonValue(fields.text("updatePolicy"))) }
+
+    if body.keys().length > 0 {
+        res := ovhFetch(cloudPath("/kube/" + id), "PUT", body.encode())
+        if !res.flag("ok") { failures.push("update failed: " + res.text("error")) }
+    }
+
+    hasNodeCount := fields.text("nodeCount") != ""
+    var parsedCount = 0
+    if hasNodeCount {
+        parsedCount = parseNumber(fields.text("nodeCount"))
+        pRes := ovhFetch(cloudPath("/kube/" + id + "/nodepool"), "GET", "")
+        if !pRes.flag("ok") {
+            failures.push("resize failed: " + pRes.text("error"))
+        } else {
+            pools := pRes.get("body").kind() == "array" ? pRes.get("body").list() : []
+            if pools.length == 0 {
+                failures.push("resize failed: the cluster has no node pool")
+            } else {
+                first := pools[0]
+                var others = 0
+                var i = 1
+                for i < pools.length {
+                    others = others + pools[i].num("desiredNodes")
+                    i = i + 1
+                }
+                desired := parsedCount - others
+                if !finite(desired) || desired < 0 {
+                    failures.push("resize failed: the other pools already hold " + others + " nodes")
+                } else {
+                    var npBody = Json { desiredNodes: desired }
+                    if first.get("minNodes").kind() == "number" && first.num("minNodes") > desired {
+                        npBody = npBody.set("minNodes", jsonValue(desired))
+                    }
+                    if first.get("maxNodes").kind() == "number" && first.num("maxNodes") < desired {
+                        npBody = npBody.set("maxNodes", jsonValue(desired))
+                    }
+                    uRes := ovhFetch(cloudPath("/kube/" + id + "/nodepool/" + encodeUrlComponent(first.text("id"))), "PUT", npBody.encode())
+                    if !uRes.flag("ok") { failures.push("resize failed: " + uRes.text("error")) }
+                }
+            }
+        }
+    }
+
+    if failures.length > 0 {
+        return Json { ok: false, error: "OVH Kubernetes update: " + join(failures, "; ") }
+    }
+    var updated = current.set("updatedAt", jsonValue(isoFromMillis(now())))
+    var nextFields = current.get("fields").merge(body)
+    if body.text("name") != "" { updated = updated.set("displayName", jsonValue(body.text("name"))) }
+    if hasNodeCount { nextFields = nextFields.set("nodeCount", jsonValue(parsedCount)) }
+    return Json { ok: true, resource: updated.set("fields", nextFields) }
+}
+
+// ── Managed databases ────────────────────────────────────────────────────────
+
+func isOrderable(lifecycle: Json) bool {
+    if lifecycle.kind() != "object" { return true }
+    st := lifecycle.text("status")
+    return st == "" || st == "STABLE" || st == "BETA"
+}
+
+func toGb(unitValue: Json, fallback: number) number {
+    if unitValue.kind() != "object" || unitValue.num("value") == 0 { return fallback }
+    val := unitValue.num("value")
+    unit := unitValue.text("unit") != "" ? toUpper(unitValue.text("unit")) : "GB"
+    if unit == "MB" { return round(val / 1024) }
+    if unit == "TB" { return val * 1024 }
+    return val
+}
+
+func compareVersionsDesc(a: string, b: string) number {
+    na := parseNumber(a)
+    nb := parseNumber(b)
+    if finite(na) && finite(nb) && na != nb {
+        return nb > na ? 1 : -1
+    }
+    return compareText(b, a)
+}
+
+export func databaseCreateConfig(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string
+) Json {
+    res := ovhFetch(cloudPath("/database/capabilities"), "GET", "")
+    if !res.flag("ok") { return Json { ok: false } }
+    caps := res.get("body")
+    if caps.kind() != "object" { return Json { ok: false } }
+
+    var engineOptions: Json[] = []
+    var rawVersions: string[] = []
+    var pgDefaultVersion = ""
+    var hasPg = false
+    for eng in caps.rows("engines") {
+        vers := eng.rows("versions")
+        if vers.length == 0 { continue }
+        eName := eng.text("name")
+        engineOptions.push(Json { id: eName, label: eName })
+        if eName == "postgresql" {
+            hasPg = true
+            pgDefaultVersion = eng.text("defaultVersion")
+        }
+        for v in vers {
+            vs := v.asText()
+            if vs != "" && !includes(rawVersions, vs) { rawVersions.push(vs) }
+        }
+    }
+    sortedVers := sorted(rawVersions, compareVersionsDesc)
+    var versionOptions: Json[] = []
+    for v in sortedVers { versionOptions.push(Json { id: v, label: v }) }
+
+    var planOptions: Json[] = []
+    for p in caps.rows("plans") {
+        if !isOrderable(p.get("lifecycle")) { continue }
+        pName := p.text("name")
+        pDesc := p.text("description")
+        planOptions.push(Json { id: pName, label: pDesc != "" ? pName + " · " + pDesc : pName })
+    }
+
+    var flavors: Json[] = []
+    for f in caps.rows("flavors") {
+        if !isOrderable(f.get("lifecycle")) { continue }
+        fName := f.text("name")
+        specs := f.get("specifications")
+        vcpus := specs.kind() == "object" && specs.num("core") > 0 ? specs.num("core") : f.num("core")
+        memGb := toGb(specs.kind() == "object" ? specs.get("memory") : jsonValue(null), f.num("memory"))
+        diskGb := toGb(specs.kind() == "object" ? specs.get("storage") : jsonValue(null), f.num("storage"))
+        fParts := split(fName, "-")
+        cat := fParts.length > 0 && fParts[0] != "" ? fParts[0] : "Other"
+        flavors.push(Json {
+            id: fName,
+            label: fName,
+            vcpus,
+            memoryMb: memGb * 1024,
+            diskGb,
+            category: cat
+        })
+    }
+
+    var regionOptions: Json[] = []
+    for r in caps.rows("regions") {
+        rs := r.asText()
+        regionOptions.push(Json { id: rs, label: rs })
+    }
+
+    var engField = Json { key: "engine", label: "Engine", kind: "select", required: true, options: engineOptions }
+    if engineOptions.length > 0 {
+        engField = engField.set("defaultValue", jsonValue(hasPg ? "postgresql" : engineOptions[0].text("id")))
+    }
+
+    var verField = Json {
+        key: "version",
+        label: "Version",
+        kind: "select",
+        required: true,
+        options: versionOptions,
+        description: "Must be a version the chosen engine offers"
+    }
+    if pgDefaultVersion != "" { verField = verField.set("defaultValue", jsonValue(pgDefaultVersion)) }
+
+    var planField = Json { key: "plan", label: "Plan", kind: "select", required: true, options: planOptions }
+    if planOptions.length > 0 { planField = planField.set("defaultValue", jsonValue(planOptions[0].text("id"))) }
+
+    var flavField = Json {
+        key: "flavor",
+        label: "Flavor",
+        kind: "size-picker",
+        required: true,
+        sizes: flavors,
+        description: "Available flavors depend on the engine and plan"
+    }
+    if flavors.length > 0 { flavField = flavField.set("defaultValue", jsonValue(flavors[0].text("id"))) }
+
+    var regField = Json { key: "region", label: "Region", kind: "select", required: true, options: regionOptions }
+    if regionOptions.length > 0 { regField = regField.set("defaultValue", jsonValue(regionOptions[0].text("id"))) }
+
+    return Json {
+        ok: true,
+        config: Json {
+            fields: [
+                Json { key: "description", label: "Name / Description", kind: "text", required: true },
+                engField,
+                verField,
+                planField,
+                flavField,
+                Json { key: "nodeCount", label: "Node Count", kind: "number", required: true, defaultValue: "1", minValue: 1 },
+                regField
+            ]
+        }
+    }
+}
+
+export func updateDatabase(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    current: Json,
+    fields: Json
+) Json {
+    id := encodeUrlComponent(externalIdOf(current.text("id")))
+    engine := toLower(current.get("fields").text("engine"))
+    if engine == "" { return Json { ok: false, error: "OVH plugin: managed database engine is unknown" } }
+
+    var body = Json {}
+    for key in ["description", "version", "plan", "flavor"] {
+        if fields.text(key) != "" { body = body.set(key, jsonValue(fields.text(key))) }
+    }
+    if fields.get("deletionProtection").exists() {
+        dp := fields.get("deletionProtection").kind() == "boolean" ?
+            fields.flag("deletionProtection") :
+            fields.text("deletionProtection") == "true"
+        body = body.set("deletionProtection", jsonValue(dp))
+    }
+    if body.keys().length == 0 { return Json { ok: true, resource: current } }
+
+    res := ovhFetch(cloudPath("/database/" + encodeUrlComponent(engine) + "/" + id), "PUT", body.encode())
+    if !res.flag("ok") { return res }
+
+    var updated = current.set("updatedAt", jsonValue(isoFromMillis(now())))
+    if body.text("description") != "" { updated = updated.set("displayName", jsonValue(body.text("description"))) }
+    return Json { ok: true, resource: updated.set("fields", current.get("fields").merge(body)) }
+}

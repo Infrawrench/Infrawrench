@@ -1,0 +1,56 @@
+import { split, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func tokenPlaceholders() Json[] {
+    return [
+        Json {
+            name: "PULUMI_ACCESS_TOKEN",
+            description: "A Pulumi Cloud access token with admin rights on this organization"
+        }
+    ]
+}
+
+export func pulumiCloudRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    rt := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if rt == "stack" {
+        fqn := remediationField(fields, "fullyQualifiedName")
+        var segs: string[] = []
+        for p in split(fqn, "/") {
+            if p != "" { segs.push(p) }
+        }
+        if segs.length != 3 { return [] }
+        return [
+            Json {
+                tool: "pulumi",
+                command: "pulumi stack rm --yes --preserve-config --stack " + shellQuote(fqn),
+                description: "Delete the empty stack and its update history from Pulumi Cloud; Pulumi refuses if it still manages resources.",
+                destructive: true
+            }
+        ]
+    }
+
+    if rt == "access-token" {
+        org := remediationField(fields, "organization")
+        var tokenId = remediationField(fields, "tokenId")
+        if tokenId == "" { tokenId = trim(resource.text("externalId")) }
+        if org == "" || tokenId == "" { return [] }
+        url := "https://api.pulumi.com/api/orgs/" + encodeUrlComponent(org) + "/tokens/" + encodeUrlComponent(tokenId)
+        return [
+            Json {
+                tool: "curl",
+                command: "curl -sS -X DELETE " + shellQuote(url) + " -H \"Authorization: token $PULUMI_ACCESS_TOKEN\"",
+                description: "Revoke the never-used organization token. On a self-hosted Pulumi Cloud, swap api.pulumi.com for your API host.",
+                destructive: true,
+                placeholders: tokenPlaceholders()
+            }
+        ]
+    }
+
+    return []
+}

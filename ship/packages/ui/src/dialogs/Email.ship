@@ -1,0 +1,37 @@
+import { profileRequest } from "../components/settings/profile/model"
+import { emailChanged } from "../components/settings/actions/Profile"
+import { ChangeEmail } from "../components/settings/GeneralSection"
+import { Workspace } from "../state/Workspace"
+
+export func EmailEditor(app: Workspace) {
+    return (
+        <ChangeEmail profile={app.profile.details} pending={app.profile.pendingEmail} busy={app.profile.busy} problem={app.profile.issue}
+            onClose={() => { app.profile.emailDialog = false; app.profile.busy = false; app.profile.revision = app.profile.revision + 1 }}
+            onRequest={(action: string, value: string) => {
+                if app.profile.busy || !app.profile.emailDialog { return }
+                app.profile.issue = ""
+                if action == "reset" { app.profile.pendingEmail = "" } else {
+                    app.profile.busy = true
+                    tok := app.session.token
+                    request := app.profile.revision
+                    task := action
+                    input := value
+                    spawn (() => {
+                        response := profileRequest(tok,task,input)
+                        if request == app.profile.revision && tok == app.session.token && app.profile.emailDialog {
+                            app.profile.busy = false
+                            if response.text("error") != "" {
+                                app.profile.issue = response.text("error")
+                            } else if task == "email" {
+                                if response.text("newEmail") != "" && response.text("expiresAt") != "" {
+                                    app.profile.pendingEmail = response.encode()
+                                } else { app.profile.issue = "Couldn’t send the confirmation code." }
+                            } else {
+                                emailChanged(app,response.text("email"))
+                            }
+                        }
+                    })()
+                }
+            }} />
+    )
+}

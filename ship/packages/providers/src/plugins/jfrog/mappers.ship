@@ -1,0 +1,564 @@
+import { jsonValue } from "std/json"
+import {
+    split, join, len, substring, lastIndexOf, contains, replace, toLower, toUpper
+} from "std/str"
+import { round, finite, pow, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { dict } from "std/collections"
+import { decodeUriPart } from "./api"
+
+export func jfrogPluginId() string {
+    return "jfrog"
+}
+
+func unitMultiplier(unit: string) number {
+    if unit == "B" || unit == "BYTES" { return 1 }
+    if unit == "KB" { return 1024 }
+    if unit == "MB" { return pow(1024, 2) }
+    if unit == "GB" { return pow(1024, 3) }
+    if unit == "TB" { return pow(1024, 4) }
+    if unit == "PB" { return pow(1024, 5) }
+    return -1
+}
+
+export func parseSize(raw: Json) Json {
+    if raw.kind() == "number" {
+        n := raw.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if raw.kind() != "string" { return jsonValue(null) }
+    text := raw.asText()
+    if text == "" { return jsonValue(null) }
+    matches := findMatches("^\\s*([\\d.,]+)\\s*([a-z]+)?", "i", text).list()
+    if matches.length == 0 { return jsonValue(null) }
+    parts := matches[0].list()
+    if parts.length < 2 { return jsonValue(null) }
+    numStr := replace(parts[1].asText(), ",", "")
+    n := parseNumber(numStr)
+    if !finite(n) { return jsonValue(null) }
+    unit := parts.length > 2 && parts[2].kind() == "string" ? toUpper(parts[2].asText()) : ""
+    if unit == "" { return jsonValue(n) }
+    mult := unitMultiplier(unit)
+    if mult < 0 { return jsonValue(null) }
+    return jsonValue(round(n * mult))
+}
+
+export func parsePercent(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    matches := findMatches("([\\d.]+)\\s*%", "", raw).list()
+    if matches.length == 0 { return jsonValue(null) }
+    parts := matches[0].list()
+    if parts.length < 2 { return jsonValue(null) }
+    n := parseNumber(parts[1].asText())
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+export func lastSegment(uri: string) string {
+    if uri == "" { return "" }
+    var kept: string[] = []
+    for p in split(uri, "/") {
+        if p != "" { kept.push(p) }
+    }
+    if kept.length == 0 { return "" }
+    return decodeUriPart(kept[kept.length - 1])
+}
+
+export func epochToIso(seconds: Json) string {
+    if seconds.kind() != "number" { return "" }
+    n := seconds.asNum()
+    if !finite(n) || n <= 0 { return "" }
+    return isoFromMillis(n * 1000)
+}
+
+export func repoClass(raw: string) string {
+    return toLower(raw)
+}
+
+func putIfDefined(fields: Json, key: string, val: Json) Json {
+    if !val.exists() || val.kind() == "null" || val.kind() == "missing" { return fields }
+    if val.kind() == "number" && !finite(val.asNum()) { return fields }
+    return fields.set(key, val)
+}
+
+func putNonEmptyStr(fields: Json, key: string, val: string) Json {
+    if val == "" { return fields }
+    return fields.set(key, jsonValue(val))
+}
+
+func makeInstance(accountId: string, typeId: string, externalId: string, displayName: string, fields: Json, extra: Json) Json {
+    nowIso := isoFromMillis(now())
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: jfrogPluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if extra.kind() == "object" {
+        for k in extra.keys() {
+            inst = inst.set(k, extra.get(k))
+        }
+    }
+    return inst
+}
+
+func stripScheme(url: string) string {
+    matches := findMatches("^https?://", "i", url).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        prefix := matches[0].list()[0].asText()
+        return substring(url, len(prefix), len(url))
+    }
+    return url
+}
+
+func stringList(arr: Json) string[] {
+    var out: string[] = []
+    if arr.kind() != "array" { return out }
+    for item in arr.list() {
+        s := item.asText()
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+export func mapPlatform(accountId: string, baseUrl: string, version: Json, storage: Json) Json {
+    host := stripScheme(baseUrl)
+    b := storage.kind() == "object" ? storage.get("binariesSummary") : Json {}
+    fs := storage.kind() == "object" ? storage.get("fileStoreSummary") : Json {}
+
+    var fields = Json { baseUrl }
+    if version.kind() == "object" {
+        fields = putIfDefined(fields, "version", version.get("version"))
+        fields = putIfDefined(fields, "revision", version.get("revision"))
+        fields = putIfDefined(fields, "license", version.get("license"))
+        addons := join(stringList(version.get("addons")), ", ")
+        fields = putNonEmptyStr(fields, "addons", addons)
+    }
+    if storage.kind() == "object" && storage.get("repositoriesSummaryList").kind() == "array" {
+        var repoCount = 0
+        for r in storage.rows("repositoriesSummaryList") {
+            if r.text("repoKey") != "TOTAL" { repoCount = repoCount + 1 }
+        }
+        fields = fields.set("repositories", jsonValue(repoCount))
+    }
+    if b.kind() == "object" {
+        fields = putIfDefined(fields, "binariesCount", parseSize(b.get("binariesCount")))
+        fields = putIfDefined(fields, "binariesSize", b.get("binariesSize"))
+        fields = putIfDefined(fields, "artifactsSize", b.get("artifactsSize"))
+        fields = putIfDefined(fields, "artifactsCount", parseSize(b.get("artifactsCount")))
+        fields = putIfDefined(fields, "itemsCount", parseSize(b.get("itemsCount")))
+        fields = putIfDefined(fields, "optimization", b.get("optimization"))
+    }
+    if fs.kind() == "object" {
+        fields = putIfDefined(fields, "storageType", fs.get("storageType"))
+        fields = putIfDefined(fields, "totalSpace", fs.get("totalSpace"))
+        fields = putIfDefined(fields, "usedSpace", fs.get("usedSpace"))
+        fields = putIfDefined(fields, "freeSpace", fs.get("freeSpace"))
+        fields = putIfDefined(fields, "fileStoreUsedBytes", parseSize(fs.get("usedSpace")))
+        fields = putIfDefined(fields, "fileStoreTotalBytes", parseSize(fs.get("totalSpace")))
+    }
+    return makeInstance(
+        accountId,
+        "jfrog-platform",
+        host,
+        host,
+        fields,
+        Json {
+            resolvedOutputs: Json {
+                baseUrl,
+                artifactoryUrl: baseUrl + "/artifactory"
+            }
+        }
+    )
+}
+
+export func mapRepository(accountId: string, baseUrl: string, summary: Json, config: Json, storage: Json) Json {
+    key := summary.text("key")
+    hasConfig := config.kind() == "object"
+    hasStorage := storage.kind() == "object"
+    rawClass := hasConfig && config.text("rclass") != "" ? config.text("rclass") : summary.text("type")
+    rclass := repoClass(rawClass)
+    url := baseUrl + "/artifactory/" + encodeUrlComponent(key)
+    usedBytes := hasStorage && storage.get("usedSpaceInBytes").kind() == "number" ?
+        storage.get("usedSpaceInBytes") :
+        (hasStorage ? parseSize(storage.get("usedSpace")) : jsonValue(null))
+
+    rawPkg := hasConfig && config.text("packageType") != "" ? config.text("packageType") : summary.text("packageType")
+    pkg := toLower(rawPkg)
+
+    var desc = ""
+    if hasConfig && config.get("description").kind() == "string" {
+        desc = config.text("description")
+    } else if summary.get("description").kind() == "string" {
+        desc = summary.text("description")
+    }
+
+    var fields = Json {
+        key,
+        rclass,
+        description: desc
+    }
+    fields = putNonEmptyStr(fields, "packageType", pkg)
+    if hasConfig {
+        fields = putIfDefined(fields, "notes", config.get("notes"))
+        fields = putIfDefined(fields, "includesPattern", config.get("includesPattern"))
+        fields = putIfDefined(fields, "excludesPattern", config.get("excludesPattern"))
+        fields = putIfDefined(fields, "repoLayoutRef", config.get("repoLayoutRef"))
+        fields = putNonEmptyStr(fields, "projectKey", config.text("projectKey"))
+        envs := join(stringList(config.get("environments")), ", ")
+        fields = putNonEmptyStr(fields, "environments", envs)
+        fields = putIfDefined(fields, "xrayIndex", config.get("xrayIndex"))
+        fields = putIfDefined(fields, "blackedOut", config.get("blackedOut"))
+    }
+    if rclass == "remote" {
+        remoteUrlVal := hasConfig && config.get("url").present() ? config.get("url") : summary.get("url")
+        fields = putIfDefined(fields, "remoteUrl", remoteUrlVal)
+        if hasConfig {
+            fields = putIfDefined(fields, "offline", config.get("offline"))
+            fields = putIfDefined(fields, "retrievalCachePeriodSecs", config.get("retrievalCachePeriodSecs"))
+        }
+    }
+    if rclass == "virtual" {
+        var members = ""
+        if hasConfig {
+            members = join(stringList(config.get("repositories")), ", ")
+        }
+        fields = fields.set("repositories", jsonValue(members))
+        if hasConfig {
+            fields = putIfDefined(fields, "defaultDeploymentRepo", config.get("defaultDeploymentRepo"))
+        }
+    }
+    if hasStorage {
+        fields = putIfDefined(fields, "filesCount", storage.get("filesCount"))
+        fields = putIfDefined(fields, "foldersCount", storage.get("foldersCount"))
+        fields = putIfDefined(fields, "itemsCount", storage.get("itemsCount"))
+        fields = putIfDefined(fields, "usedSpace", storage.get("usedSpace"))
+        fields = putIfDefined(fields, "usedSpaceBytes", usedBytes)
+        fields = putIfDefined(fields, "storagePercentage", storage.get("percentage"))
+    }
+
+    return makeInstance(
+        accountId,
+        "jfrog-repository",
+        key,
+        key,
+        fields,
+        Json {
+            resolvedOutputs: Json { key, url }
+        }
+    )
+}
+
+export func mapBuild(accountId: string, name: string, lastStarted: string, runs: Json, latestNumber: string) Json {
+    var fields = Json { name }
+    fields = putNonEmptyStr(fields, "lastStarted", lastStarted)
+    fields = putIfDefined(fields, "runs", runs)
+    fields = putNonEmptyStr(fields, "latestNumber", latestNumber)
+    return makeInstance(accountId, "jfrog-build", name, name, fields, Json {})
+}
+
+export func buildRunExternalId(name: string, numStr: string) string {
+    return name + "/" + numStr
+}
+
+export func parseBuildRunId(id: string) Json {
+    idx := lastIndexOf(id, "/")
+    if idx <= 0 {
+        return Json { ok: false, name: "", number: "", error: "JFrog plugin: \"" + id + "\" is not a build run id" }
+    }
+    return Json {
+        ok: true,
+        name: substring(id, 0, idx),
+        number: substring(id, idx + 1, len(id)),
+        error: ""
+    }
+}
+
+export func mapBuildRun(accountId: string, name: string, numStr: string, started: string, info: Json) Json {
+    hasInfo := info.kind() == "object"
+    vcsList := hasInfo ? info.rows("vcs") : []
+    vcs := vcsList.length > 0 ? vcsList[0] : Json {}
+    modules := hasInfo ? info.rows("modules") : []
+    var artifactsCount = 0
+    var depsCount = 0
+    for m in modules {
+        artifactsCount = artifactsCount + m.rows("artifacts").length
+        depsCount = depsCount + m.rows("dependencies").length
+    }
+    agentObj := hasInfo && info.get("agent").kind() == "object" ? info.get("agent") : (hasInfo ? info.get("buildAgent") : Json {})
+    agentName := agentObj.kind() == "object" ? agentObj.text("name") : ""
+    agentVer := agentObj.kind() == "object" ? agentObj.text("version") : ""
+    agentStr := agentName != "" ? (agentVer != "" ? agentName + " " + agentVer : agentName) : ""
+
+    startedVal := hasInfo && info.text("started") != "" ? info.text("started") : started
+    var fields = Json {
+        buildName: name,
+        number: numStr
+    }
+    fields = putNonEmptyStr(fields, "started", startedVal)
+    if hasInfo && info.get("durationMillis").kind() == "number" {
+        dur := round(info.num("durationMillis") / 100) / 10
+        fields = fields.set("durationSeconds", jsonValue(dur))
+    }
+    fields = putNonEmptyStr(fields, "agent", agentStr)
+    if hasInfo {
+        fields = putIfDefined(fields, "principal", info.get("artifactoryPrincipal"))
+        fields = putIfDefined(fields, "ciUrl", info.get("url"))
+    }
+    if vcs.kind() == "object" {
+        fields = putIfDefined(fields, "vcsRevision", vcs.get("revision"))
+        fields = putIfDefined(fields, "vcsBranch", vcs.get("branch"))
+        fields = putIfDefined(fields, "vcsUrl", vcs.get("url"))
+        fields = putIfDefined(fields, "vcsMessage", vcs.get("message"))
+    }
+    if hasInfo {
+        fields = fields.set("modules", jsonValue(modules.length))
+        fields = fields.set("artifacts", jsonValue(artifactsCount))
+        fields = fields.set("dependencies", jsonValue(depsCount))
+    }
+    return makeInstance(
+        accountId,
+        "jfrog-build-run",
+        buildRunExternalId(name, numStr),
+        name + " #" + numStr,
+        fields,
+        Json { parentResourceId: accountId + ":jfrog-build:" + name }
+    )
+}
+
+export func mapWatch(accountId: string, w: Json) Json {
+    gd := w.get("general_data")
+    name := gd.text("name")
+    pr := w.get("project_resources")
+    resources := pr.rows("resources")
+
+    var resParts: string[] = []
+    var watchedRepos: string[] = []
+    for r in resources {
+        rName := r.text("name")
+        rType := r.text("type")
+        if rName != "" {
+            labelType := rType != "" ? rType : "resource"
+            resParts.push(labelType + ": " + rName)
+        } else if rType != "" {
+            resParts.push(rType)
+        }
+        if rType == "repository" && rName != "" {
+            watchedRepos.push(rName)
+        }
+    }
+
+    var policyNames: string[] = []
+    for p in w.rows("assigned_policies") {
+        pName := p.text("name")
+        if pName != "" { policyNames.push(pName) }
+    }
+
+    recipients := join(stringList(w.get("watch_recipients")), ", ")
+    fields := Json {
+        name,
+        description: gd.text("description"),
+        active: gd.flag("active"),
+        resources: join(resParts, ", "),
+        watchedRepositories: join(watchedRepos, ", "),
+        policies: join(policyNames, ", "),
+        recipients
+    }
+    return makeInstance(accountId, "jfrog-xray-watch", name, name, fields, Json {})
+}
+
+export func mapPolicy(accountId: string, p: Json) Json {
+    name := p.text("name")
+    rules := p.rows("rules")
+    var blocks = false
+    var fails = false
+    var sevs: string[] = []
+    for r in rules {
+        actions := r.get("actions")
+        if actions.kind() == "object" {
+            if actions.get("block_download").flag("active") { blocks = true }
+            if actions.flag("fail_build") { fails = true }
+        }
+        crit := r.get("criteria")
+        if crit.kind() == "object" && crit.text("min_severity") != "" {
+            sevs.push(crit.text("min_severity"))
+        }
+    }
+    var fields = Json {
+        name,
+        "type": p.text("type"),
+        description: p.text("description"),
+        rules: rules.length,
+        minSeverity: join(sevs, ", "),
+        blocksDownload: blocks,
+        failsBuild: fails,
+        watches: join(stringList(p.get("watches")), ", ")
+    }
+    fields = putIfDefined(fields, "author", p.get("author"))
+    fields = putIfDefined(fields, "created", p.get("created"))
+    fields = putIfDefined(fields, "modified", p.get("modified"))
+    fields = putNonEmptyStr(fields, "projectKey", p.text("project_key"))
+    return makeInstance(accountId, "jfrog-xray-policy", name, name, fields, Json {})
+}
+
+export func violationId(v: Json) string {
+    fromUrl := lastSegment(v.text("violation_details_url"))
+    if fromUrl != "" { return fromUrl }
+    artifacts := v.rows("impacted_artifacts")
+    firstArt := artifacts.length > 0 ? artifacts[0].asText() : ""
+    return v.text("issue_id") + "|" + v.text("watch_name") + "|" + firstArt
+}
+
+export func mapViolation(accountId: string, v: Json) Json {
+    id := violationId(v)
+    issueId := v.text("issue_id")
+    watchName := v.text("watch_name")
+    display := issueId != "" ? issueId + " (" + (watchName != "" ? watchName : "watch") + ")" : id
+
+    var fields = Json {
+        severity: v.text("severity"),
+        "type": v.text("type"),
+        description: v.text("description"),
+        watchName,
+        infectedComponents: join(stringList(v.get("infected_components")), ", "),
+        impactedArtifacts: join(stringList(v.get("impacted_artifacts")), ", ")
+    }
+    fields = putIfDefined(fields, "issueId", v.get("issue_id"))
+    fields = putIfDefined(fields, "created", v.get("created"))
+    fields = putIfDefined(fields, "detailsUrl", v.get("violation_details_url"))
+    return makeInstance(accountId, "jfrog-xray-violation", id, display, fields, Json {})
+}
+
+export func mapToken(accountId: string, t: Json) Json {
+    tokenId := t.text("token_id")
+    subject := t.text("subject")
+    var user = ""
+    if contains(subject, "/users/") {
+        uParts := split(subject, "/users/")
+        user = uParts[uParts.length - 1]
+    }
+    desc := t.text("description")
+    shortId := len(tokenId) > 8 ? substring(tokenId, 0, 8) : tokenId
+    who := user != "" ? user : subject
+    display := desc != "" ? desc : who + " (" + shortId + ")"
+    scope := t.text("scope")
+    expiryVal := t.get("expiry")
+    neverExpires := expiryVal.kind() != "number" || expiryVal.asNum() == 0
+
+    var fields = Json {
+        tokenId,
+        subject,
+        description: desc,
+        scope,
+        refreshable: t.flag("refreshable"),
+        createdAt: epochToIso(t.get("issued_at")),
+        expiresAt: epochToIso(expiryVal),
+        lastUsedAt: epochToIso(t.get("last_used")),
+        neverExpires,
+        admin: testPattern("applied-permissions/admin", "", scope)
+    }
+    fields = putNonEmptyStr(fields, "username", user)
+    fields = putIfDefined(fields, "issuer", t.get("issuer"))
+    return makeInstance(accountId, "jfrog-access-token", tokenId, display, fields, Json {})
+}
+
+export func mapUser(accountId: string, u: Json) Json {
+    username := u.text("username")
+    var fields = Json {
+        username,
+        email: u.text("email"),
+        admin: u.flag("admin"),
+        realm: u.text("realm"),
+        status: u.text("status"),
+        groups: join(stringList(u.get("groups")), ", ")
+    }
+    fields = putIfDefined(fields, "effectiveAdmin", u.get("effective_admin"))
+    fields = putIfDefined(fields, "lastLoggedIn", u.get("last_logged_in"))
+    fields = putIfDefined(fields, "lastUsedAt", u.get("last_logged_in"))
+    fields = putIfDefined(fields, "profileUpdatable", u.get("profile_updatable"))
+    fields = putIfDefined(fields, "disableUiAccess", u.get("disable_ui_access"))
+    fields = putIfDefined(fields, "internalPasswordDisabled", u.get("internal_password_disabled"))
+    return makeInstance(accountId, "jfrog-user", username, username, fields, Json {})
+}
+
+export func mapGroup(accountId: string, g: Json) Json {
+    name := g.text("name")
+    membersVal := g.get("members")
+    membersArr := stringList(membersVal)
+    var fields = Json {
+        name,
+        description: g.text("description"),
+        autoJoin: g.flag("auto_join"),
+        adminPrivileges: g.flag("admin_privileges"),
+        realm: g.text("realm"),
+        members: join(membersArr, ", ")
+    }
+    fields = putIfDefined(fields, "externalId", g.get("external_id"))
+    if membersVal.kind() == "array" {
+        fields = fields.set("memberCount", jsonValue(membersVal.list().length))
+    }
+    return makeInstance(accountId, "jfrog-group", name, name, fields, Json {})
+}
+
+export func mapPermission(accountId: string, p: Json) Json {
+    name := p.text("name")
+    resObj := p.get("resources")
+    var rtKeys: string[] = []
+    var targetList: string[] = []
+    userSeen := dict<bool>()
+    var userList: string[] = []
+    groupSeen := dict<bool>()
+    var groupList: string[] = []
+
+    if resObj.kind() == "object" {
+        for rType in resObj.keys() {
+            r := resObj.get(rType)
+            if r.kind() != "object" { continue }
+            rtKeys.push(rType)
+            actions := r.get("actions")
+            if actions.kind() == "object" {
+                usersObj := actions.get("users")
+                if usersObj.kind() == "object" {
+                    for u in usersObj.keys() {
+                        if !userSeen.has(u) {
+                            userSeen.put(u, true)
+                            userList.push(u)
+                        }
+                    }
+                }
+                groupsObj := actions.get("groups")
+                if groupsObj.kind() == "object" {
+                    for g in groupsObj.keys() {
+                        if !groupSeen.has(g) {
+                            groupSeen.put(g, true)
+                            groupList.push(g)
+                        }
+                    }
+                }
+            }
+            targetsObj := r.get("targets")
+            if targetsObj.kind() == "object" {
+                for tKey in targetsObj.keys() {
+                    targetList.push(rType + ": " + tKey)
+                }
+            }
+        }
+    }
+
+    fields := Json {
+        name,
+        resourceTypes: join(rtKeys, ", "),
+        targets: join(targetList, ", "),
+        users: join(userList, ", "),
+        groups: join(groupList, ", ")
+    }
+    return makeInstance(accountId, "jfrog-permission", name, name, fields, Json {})
+}

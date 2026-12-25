@@ -1,0 +1,185 @@
+import { jsonValue } from "std/json"
+import { join, words } from "std/str"
+import { includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { fastlyFetch, isPermissionStatus } from "./api"
+
+func tokensUrl() string { return "https://manage.fastly.com/account/personal/tokens" }
+
+func permRead() Json { return Json { id: "scope:global:read", label: "Token scope global:read (or global)" } }
+func permGlobal() Json { return Json { id: "scope:global", label: "Token scope global" } }
+func permPurgeSelect() Json { return Json { id: "scope:purge_select", label: "Token scope purge_select (or global)" } }
+func permPurgeAll() Json { return Json { id: "scope:purge_all", label: "Token scope purge_all (or global)" } }
+func permBillingRole() Json { return Json { id: "role:billing", label: "Owner role Billing or Superuser" } }
+func permEngineerRole() Json { return Json { id: "role:engineer", label: "Owner role Engineer or Superuser" } }
+
+func capabilityIds() string[] {
+    return ["inventory", "costs", "purge", "manage"]
+}
+
+export func scopesOf(scope: string) string[] {
+    raw := scope != "" ? scope : "global"
+    var out: string[] = []
+    for tok in words(raw) {
+        if tok != "" && !includes(out, tok) { out.push(tok) }
+    }
+    return out
+}
+
+func makeCheck(capabilityId: string, missingPerms: Json[], message: string) Json {
+    if missingPerms.length == 0 {
+        return Json { capabilityId, status: "ok" }
+    }
+    var out = Json {
+        capabilityId,
+        status: "missing",
+        missingPermissions: missingPerms,
+        helpLink: Json { label: "Manage API tokens", url: tokensUrl() }
+    }
+    if message != "" { out = out.set("message", jsonValue(message)) }
+    return out
+}
+
+export func evaluate(scopes: string[], role: string) Json[] {
+    isGlobal := includes(scopes, "global")
+    canRead := isGlobal || includes(scopes, "global:read")
+    canPurgeSelect := isGlobal || includes(scopes, "purge_select") || includes(scopes, "purge_all")
+    canPurgeAll := isGlobal || includes(scopes, "purge_all")
+    isBilling := role == "billing" || role == "superuser"
+    isEngineer := role == "engineer" || role == "superuser"
+
+    var invPerms: Json[] = []
+    if !canRead { invPerms.push(permRead()) }
+
+    var costPerms: Json[] = []
+    if !canRead { costPerms.push(permRead()) }
+    if !isBilling && role != "" { costPerms.push(permBillingRole()) }
+    costMsg := !isBilling && role != "" ? "The token's owner has the " + role + " role." : ""
+
+    var purgePerms: Json[] = []
+    if !canPurgeSelect { purgePerms.push(permPurgeSelect()) }
+    if !canPurgeAll { purgePerms.push(permPurgeAll()) }
+    purgeMsg := canPurgeSelect && !canPurgeAll ? "URL and surrogate-key purges work; purging everything needs purge_all." : ""
+
+    var managePerms: Json[] = []
+    if !isGlobal { managePerms.push(permGlobal()) }
+    if !isEngineer && role != "" { managePerms.push(permEngineerRole()) }
+    manageMsg := !isEngineer && role != "" ? "The token's owner has the " + role + " role." : ""
+
+    return [
+        makeCheck("inventory", invPerms, ""),
+        makeCheck("costs", costPerms, costMsg),
+        makeCheck("purge", purgePerms, purgeMsg),
+        makeCheck("manage", managePerms, manageMsg)
+    ]
+}
+
+export func verifyFastlyCredentials(ctx: Json, httpService: HttpHostServices) Json {
+    tokRes := fastlyFetch(ctx, "/tokens/self", Json {}, httpService)
+    if !tokRes.flag("ok") {
+        var msg = "Could not reach Fastly: " + tokRes.text("error")
+        if tokRes.num("status") == 401 {
+            msg = "Fastly rejected the token. Check it was copied in full and has not expired or been revoked."
+        }
+        var checks: Json[] = []
+        for cid in capabilityIds() {
+            checks.push(Json {
+                capabilityId: cid,
+                status: "unknown",
+                message: msg
+            })
+        }
+        return Json { checks }
+    }
+
+    token := tokRes.get("data")
+    userRes := fastlyFetch(ctx, "/current_user", Json {}, httpService)
+    user := userRes.flag("ok") && userRes.get("data").kind() == "object" ? userRes.get("data") : Json {}
+    role := user.text("role")
+    var checks = evaluate(scopesOf(token.text("scope")), role)
+
+    // Billing probe if costs evaluated to ok
+    var costIdx = -1
+    var i = 0
+    for i < checks.length {
+        if checks[i].text("capabilityId") == "costs" {
+            costIdx = i
+            break
+        }
+        i = i + 1
+    }
+    if costIdx >= 0 && checks[costIdx].text("status") == "ok" {
+        probeRes := fastlyFetch(ctx, "/billing/v3/invoices", Json { query: Json { limit: 1 } }, httpService)
+        if !probeRes.flag("ok") {
+            if isPermissionStatus(probeRes.num("status")) {
+                checks[costIdx] = Json {
+                    capabilityId: "costs",
+                    status: "missing",
+                    missingPermissions: [permBillingRole()],
+                    message: "Fastly refused the invoices request for this token.",
+                    helpLink: Json { label: "Manage API tokens", url: tokensUrl() }
+                }
+            } else {
+                checks[costIdx] = Json {
+                    capabilityId: "costs",
+                    status: "unknown",
+                    message: probeRes.text("error")
+                }
+            }
+        }
+    }
+
+    var idParts: string[] = []
+    login := user.text("login")
+    if login != "" {
+        idParts.push(role != "" ? login + " (" + role + ")" : login)
+    }
+    if token.text("name") != "" {
+        idParts.push("token \"" + token.text("name") + "\"")
+    }
+    if token.text("scope") != "" {
+        idParts.push("scope " + token.text("scope"))
+    }
+    svcCount := token.rows("services").length
+    if svcCount > 0 {
+        idParts.push("limited to " + svcCount + " service(s)")
+    }
+    identity := join(idParts, ", ")
+    var out = Json { checks }
+    if identity != "" { out = out.set("identity", jsonValue(identity)) }
+    return out
+}
+
+export func fastlyPolicyTemplate(capIds: string[]) Json {
+    var scopes: string[] = []
+    var role = ""
+    if includes(capIds, "manage") {
+        scopes.push("global")
+        role = "Engineer (or Superuser)"
+    } else {
+        if includes(capIds, "inventory") || includes(capIds, "costs") {
+            scopes.push("global:read")
+        }
+        if includes(capIds, "purge") {
+            scopes.push("purge_all")
+        }
+    }
+    if includes(capIds, "costs") {
+        role = role != "" ? "Superuser" : "Billing (or Superuser)"
+    }
+    scopeLine := scopes.length > 0 ? join(scopes, " ") : "global:read"
+    roleLine := role != "" ? role : "any (User is enough)"
+    lines := [
+        "Scope: " + scopeLine,
+        "Owner role: " + roleLine,
+        "Services: all services (or only the services you want Infrawrench to see)",
+        "Expiration: optional; Infrawrench shows the date on the Expiring page"
+    ]
+    return Json {
+        formatLabel: "API token settings",
+        language: "text",
+        document: join(lines, "\n"),
+        instructions: "In Fastly, open Account, API tokens, Create Token, and choose these settings. A token can only do what its owner's role allows, so create it as a user with the role shown. purge_all also allows URL and surrogate-key purges.",
+        helpLink: Json { label: "Create a Fastly API token", url: tokensUrl() }
+    }
+}

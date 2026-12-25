@@ -1,0 +1,40 @@
+import { trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { shellQuote } from "@infrawrench/ship-plugin-base"
+
+func adminKeyPlaceholder() Json {
+    return Json {
+        name: "ANTHROPIC_ADMIN_KEY",
+        description: "An Admin API key for this Claude Enterprise organization with the write:members scope, created in claude.ai organization settings"
+    }
+}
+
+export func anthropicSeatRemediationCommands(finding: Json) Json[] {
+    if finding.kind() != "object" { return [] }
+    if finding.text("reason") == "downgrade" { return [] }
+    seat := finding.get("seat")
+    if seat.kind() != "object" { return [] }
+    id := trim(seat.text("memberId"))
+    if id == "" { return [] }
+
+    url := shellQuote("https://api.anthropic.com/v1/organizations/users/" + encodeUrlComponent(id))
+    headers := "-H \"x-api-key: $ANTHROPIC_ADMIN_KEY\" -H 'anthropic-version: 2023-06-01'"
+    placeholder := adminKeyPlaceholder()
+
+    return [
+        Json {
+            tool: "curl",
+            command: "curl -sS " + url + " " + headers,
+            description: "Show the member's email, role and join date before removing them.",
+            destructive: false,
+            placeholders: [placeholder]
+        },
+        Json {
+            tool: "curl",
+            command: "curl -sS -X DELETE " + url + " " + headers,
+            description: "Remove the member from the organization; their seat returns to the pool, so lower the seat count in claude.ai billing to stop paying for it. They can be invited again later.",
+            destructive: false,
+            placeholders: [placeholder]
+        }
+    ]
+}

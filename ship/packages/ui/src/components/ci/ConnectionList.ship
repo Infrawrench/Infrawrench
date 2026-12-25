@@ -1,0 +1,62 @@
+import { jsonField } from "std/json"
+import { containsText, toLower, trim } from "std/str"
+import { Tile } from "./Scope"
+
+export func draftOf(connection: string, drafts: string) string {
+    value := jsonField(drafts,jsonField(connection,"accountId"))
+    return value == "" ? jsonField(connection,"settings") : value
+}
+
+export func dirty(connection: string, drafts: string) bool {
+    return draftOf(connection,drafts) != jsonField(connection,"settings")
+}
+
+export func anyDirty(connections: string[], drafts: string) bool {
+    for row in connections { if dirty(row,drafts) { return true } }
+    return false
+}
+
+func isOn(data: string) bool { return jsonField(data,"jobsEnabled") == "true" || jsonField(data,"lendEnabled") == "true" }
+
+func visible(items: string[], query: string) string[] {
+    var shown: string[] = []
+    term := toLower(trim(query))
+    for row in items {
+        if term == "" || containsText(toLower(jsonField(row,"accountName")),term) || containsText(toLower(jsonField(row,"pluginName")),term) {
+            shown.push(row)
+        }
+    }
+    return shown
+}
+
+export func ConnectionList(connections: string[], drafts: string, selected: string, query: string, narrow: bool,
+    choose: (id: string) => void, search: (query: string) => void) {
+    items := visible(connections,query)
+    return (
+        <div class={"min-w-0 flex flex-col bg-surface " + (narrow ? "w-full" : "w-72 shrink-0 border-r border-border")}>
+            <div class="p-3 shrink-0">
+                <div class="flex items-center gap-2 rounded-lg border border-border-strong bg-surface-raised py-1.5 px-2.5">
+                    <icon name="search" class="size-3.5 shrink-0 text-on-surface-faint" />
+                    <input type="search" class="flex-1 min-w-0 text-sm text-on-surface placeholder:text-on-surface-faint"
+                        id="ci-connections-query" ariaLabel="Search connections" placeholder="Search connections" autoComplete="off" value={query} onInput={search} />
+                </div>
+            </div>
+            <div class="min-h-0 flex flex-col flex-1 gap-0.5 overflow-y-auto px-2 pb-3">
+                {items.map((row) => (
+                    <button class={"flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left " + (selected == jsonField(row,"accountId") ? "bg-surface-overlay" : "hover:bg-surface-overlay/60")}
+                        ariaPressed={selected == jsonField(row,"accountId")} onClick={() => { choose(jsonField(row,"accountId")) }}>
+                        <Tile plugin={jsonField(row,"pluginId")} small={true} keyIcon={false} />
+                        <div class="flex flex-col min-w-0 flex-1">
+                            <span class="truncate text-sm text-on-surface">{jsonField(row,"accountName")}</span>
+                            <span class="truncate text-[11px] text-on-surface-faint">{jsonField(row,"pluginName")}</span>
+                        </div>
+                        {dirty(row,drafts) ? <span class="text-[10px] text-warning">Unsaved</span> : null}
+                        <span ariaLabel={isOn(draftOf(row,drafts)) ? "On" : "Off"} class={"size-2 shrink-0 rounded-full " + (isOn(draftOf(row,drafts)) ? "bg-success" : "border border-border-strong")} />
+                        {narrow ? <icon name="chevron-right" class="size-3.5 shrink-0 text-on-surface-faint" /> : null}
+                    </button>
+                ))}
+                {items.length == 0 ? <p class="px-2.5 py-3 text-xs text-on-surface-muted">No connection matches.</p> : null}
+            </div>
+        </div>
+    )
+}

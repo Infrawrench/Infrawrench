@@ -1,0 +1,50 @@
+import { sql } from "std/sqlite"
+import { AgentSession } from "@infrawrench/ship-storage/agentSchema"
+import { readJson, jsonValue, indexBy } from "std/json"
+import { PluginClient, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { AgentContext, reviewKey, save, notify } from "./context"
+import { logStep } from "./sessions"
+import { installAccounts } from "./catalog"
+import { openClient } from "../clients"
+import { installService } from "../ssh/service"
+
+export func attach(ctx: AgentContext, row: Json, config: Json) string {
+    id := row.text("id")
+    var installs = readJson(row.text("service_installs_json")).list()
+    available := indexBy(installAccounts(ctx.catalog),"accountId")
+    for account in readJson(row.text("service_account_ids_json")).list() {
+        key := account.asText()
+        if indexBy(installs,"accountId").get(key).present() { continue }
+        service := available.get(key)
+        if !service.present() {
+            return "An attached service account is gone or cannot install over SSH."
+        }
+        label := service.text("serviceName")
+        notify(ctx,"Installing " + label + " on the VM.")
+        logStep(ctx,id,"Installing " + label + " on the VM.","")
+        result := installService(ctx.catalog,key,config,reviewKey(ctx))
+        if result.text("error") != "" { return result.text("error") }
+        installs.push(result)
+        if !save(ctx,sql`UPDATE ${AgentSession} SET service_installs_json=${jsonValue(installs).encode()},
+            updated_at=datetime('now') WHERE id=${row.get("id")}`) { return "Could not save the service installation." }
+        logStep(ctx,id,label + ": " + result.text("message"),"")
+        if result.text("address") != "" { logStep(ctx,id,label + " address: " + result.text("address"),"") }
+        notify(ctx,"Refreshing local resources…")
+    }
+    return ""
+}
+
+export func release(ctx: AgentContext, row: Json) bool {
+    var released = true
+    for item in readJson(row.text("service_installs_json")).list() {
+        if !item.get("ref").present() { continue }
+        account := item.text("accountId")
+        if ctx.catalog.accounts.getOr(account,Json {}).text("pluginId") != item.text("pluginId") { released = false; continue }
+        didRelease := match openClient(ctx.catalog,account) {
+            client: PluginClient => client.releaseSshInstall == null || replyOk(client.releaseSshInstall(item.get("ref"))),
+            null => false,
+        }
+        if !didRelease { released = false }
+    }
+    return released
+}

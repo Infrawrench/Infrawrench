@@ -1,0 +1,290 @@
+import { Bytes, fromBase64, noBytes, utf8 } from "std/bytes"
+import { get as envGet } from "std/env"
+import { createFile, tempFolder, TempFolder } from "std/fs"
+import { jsonValue } from "std/json"
+import { floor, parseNumber } from "std/math"
+import { TcpConn, dialTcp, tcpRead, tcpWrite } from "std/net"
+import { ChildProcess, startProcess } from "std/process"
+import { findMatches } from "std/regex"
+import { startsWith } from "std/str"
+import { uuid } from "std/crypto"
+import { sleep } from "std/time"
+import { WebSocket } from "std/ws"
+import { replyError, replyJson, replyOk, ClientReply, Plugin, PluginClient } from "@infrawrench/ship-plugin-base/types"
+import { serverKubeconfigError } from "@infrawrench/ship-providers/plugins/kubernetes/kubeconfig_policy"
+import { withResourceCredentials } from "./provider_call"
+import { ApiServices } from "./types"
+
+// A shell in a pod, k9s, and port forwarding: kubectl or k9s run here, one per
+// session, and speak to the browser through its live connection.
+
+const FULL = 4194304
+const ROOM = 1048576
+const DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+struct Session {
+    kind: string
+    folder: TempFolder
+    child: ChildProcess
+    conns: TcpConn[]
+    over: bool
+    waiting: bool
+}
+
+export struct KubeSessions {
+    running: Session[]
+    // The browser has gone, perhaps while a session was still being started.
+    closed: bool
+}
+
+export func noKubeSessions() KubeSessions { return KubeSessions { running: [], closed: false } }
+
+func say(socket: WebSocket, frame: Json) void { _sent := socket.send(frame.encode()) }
+
+func sayError(socket: WebSocket, kind: string, problem: string) void { say(socket, Json { "type": kind + ":error", error: problem }) }
+
+// The kubeconfig of the cluster a resource is, or "".
+func kubeconfigOf(services: ApiServices, orgId: string, msg: Json) string {
+    reply := withResourceCredentials(services, orgId, msg.text("accountId"), msg.text("peerPluginId"), msg.text("resourceId"), (_plugin: Plugin, _client: PluginClient, credentials: Json) => {
+        return ClientReply.Ok(Json { kubeconfig: credentials.text("kubeconfig") })
+    })
+    return replyOk(reply) ? replyJson(reply).text("kubeconfig") : ""
+}
+
+// Every organization's sessions run on this machine, so a child gets nothing
+// of the server's own environment, and keeps its files in a folder of its own.
+func childEnv(folder: string) Json {
+    path := envGet("PATH")
+    return Json {
+        "PATH": path != "" ? path : DEFAULT_PATH,
+        "HOME": folder, "TMPDIR": folder,
+        "XDG_CONFIG_HOME": folder + "/.config", "XDG_CACHE_HOME": folder + "/.cache",
+        "XDG_STATE_HOME": folder + "/.local/state", "XDG_DATA_HOME": folder + "/.local/share",
+        "KUBECONFIG": folder + "/kubeconfig.yaml", "TERM": "xterm-256color", "LANG": "C.UTF-8",
+        // An editor opened from k9s would run here, not in the cluster, and
+        // most can start a shell.
+        "EDITOR": "false", "VISUAL": "false", "KUBE_EDITOR": "false", "K9S_EDITOR": "false",
+    }
+}
+
+func finish(session: Session) void {
+    if session.over { return }
+    session.over = true
+    session.child.kill()
+    for conn in session.conns { conn.close() }
+    session.folder.close()
+}
+
+export func closeKubeSessions(sessions: KubeSessions) void {
+    sessions.closed = true
+    for session in sessions.running { finish(session) }
+    sessions.running = []
+}
+
+// Hold the program back while the browser catches up.
+func waitForRoom(socket: WebSocket, session: Session) void {
+    for socket.isOpen() && socket.bufferedAmount() > ROOM { sleep(50) }
+    session.child.pause(false)
+    session.waiting = false
+}
+
+// A name that would be read as an option could make kubectl open files here.
+func notNames(names: string[]) bool {
+    for name in names { if startsWith(name, "-") { return true } }
+    return false
+}
+
+func sized(value: number, usual: number) number { return value >= 1 && value <= 10000 ? floor(value) : usual }
+
+// Resolve the kubeconfig and put it in a folder. "" when something was wrong,
+// which the browser has then been told.
+func prepare(services: ApiServices, socket: WebSocket, orgId: string, msg: Json, kind: string, folder: TempFolder) bool {
+    if notNames([msg.text("podName"), msg.text("namespace"), msg.text("containerName"), msg.text("resourceType"), msg.text("resourceName")]) {
+        sayError(socket, kind, "That is not a valid Kubernetes name.")
+        return false
+    }
+    kubeconfig := kubeconfigOf(services, orgId, msg)
+    problem := kubeconfig == "" ? "Could not resolve kubeconfig" : serverKubeconfigError(kubeconfig)
+    if problem != "" {
+        sayError(socket, kind, problem)
+        return false
+    }
+    if folder.path() == "" || !createFile(folder.path() + "/kubeconfig.yaml", utf8(kubeconfig), false) {
+        sayError(socket, kind, "The kubeconfig could not be saved.")
+        return false
+    }
+    return true
+}
+
+func inTerminal(services: ApiServices, socket: WebSocket, orgId: string, msg: Json, sessions: KubeSessions, kind: string, program: string, args: string[]) void {
+    folder := tempFolder("iw-kube-")
+    if !prepare(services, socket, orgId, msg, kind, folder) {
+        folder.close()
+        return
+    }
+    var found: Session[] = []
+    options := Json { "env": childEnv(folder.path()), "cwd": folder.path(), "cols": sized(msg.num("cols"), 80), "rows": sized(msg.num("rows"), 24) }
+    child := startProcess(program, args, options, (data: Bytes, _isError: bool) => {
+        say(socket, Json { "type": kind + ":data", "data": data.base64() })
+        if found.length > 0 && !found[0].waiting && socket.bufferedAmount() > FULL {
+            session := found[0]
+            session.waiting = true
+            session.child.pause(true)
+            _room := spawn waitForRoom(socket, session)
+        }
+    }, (code: number) => {
+        say(socket, Json { "type": kind + ":closed", code })
+        for session in found { finish(session) }
+    })
+    if !child.present() {
+        folder.close()
+        return sayError(socket, kind, kind == "k9s" ? "k9s:unavailable" : "Failed to launch " + program + ": " + child.failure())
+    }
+    session := Session { kind, folder, child, conns: [], over: false, waiting: false }
+    found.push(session)
+    sessions.running.push(session)
+    if sessions.closed { return finish(session) }
+    if kind == "k8s:exec" { say(socket, Json { "type": "k8s:exec:connected", sessionId: uuid() }) }
+}
+
+// Pass what the pod sends to the browser until either side stops.
+func relay(socket: WebSocket, session: Session, port: number) void {
+    return match dialTcp("127.0.0.1", port, Json { timeoutMs: 5000 }) {
+        ok(conn) => passOn(socket, session, conn),
+        err(problem) => {
+            sayError(socket, "k8s:pf", problem.message)
+            finish(session)
+        },
+    }
+}
+
+func passOn(socket: WebSocket, session: Session, conn: TcpConn) void {
+    session.conns.push(conn)
+    if session.over {
+        conn.close()
+        return
+    }
+    say(socket, Json { "type": "k8s:pf:ready" })
+    for !session.over {
+        var data = noBytes()
+        var idle = false
+        match tcpRead(conn, 65536) {
+            ok(part) => { data = part },
+            // Nothing for a while is not the end of a connection.
+            err(e) => { idle = e.code == "TIMEOUT" },
+        }
+        if idle { continue }
+        if !data.present() || data.size() == 0 { break }
+        say(socket, Json { "type": "k8s:pf:data", "data": data.base64() })
+        for socket.isOpen() && socket.bufferedAmount() > FULL { sleep(50) }
+    }
+    finish(session)
+}
+
+func forwardedPort(text: string) number {
+    found := findMatches("Forwarding from 127\\.0\\.0\\.1:([0-9]+)", "", text)
+    return found.present() && found.list().length > 0 ? parseNumber(found.at(0).at(1).asText()) : 0
+}
+
+func forward(services: ApiServices, socket: WebSocket, orgId: string, msg: Json, sessions: KubeSessions) void {
+    folder := tempFolder("iw-k8s-pf-")
+    if !prepare(services, socket, orgId, msg, "k8s:pf", folder) {
+        folder.close()
+        return
+    }
+    var found: Session[] = []
+    var said = ""
+    var port = 0
+    begin := () => {
+        if port > 0 && found.length > 0 { _relay := spawn relay(socket, found[0], port) }
+    }
+    namespace := msg.text("namespace") != "" ? msg.text("namespace") : "default"
+    args := ["port-forward", msg.text("resourceType") + "/" + msg.text("resourceName"), "0:" + floor(msg.num("remotePort")), "-n", namespace, "--address", "127.0.0.1", "--kubeconfig", folder.path() + "/kubeconfig.yaml"]
+    child := startProcess("kubectl", args, Json { "env": childEnv(folder.path()), "cwd": folder.path() }, (data: Bytes, isError: bool) => {
+        if port > 0 { return }
+        if isError { return sayError(socket, "k8s:pf", data.text()) }
+        said = said + data.text()
+        port = forwardedPort(said)
+        begin()
+    }, (_code: number) => {
+        say(socket, Json { "type": "k8s:pf:close" })
+        for session in found { finish(session) }
+    })
+    if !child.present() {
+        folder.close()
+        return sayError(socket, "k8s:pf", "Failed to launch kubectl: " + child.failure())
+    }
+    session := Session { kind: "k8s:pf", folder, child, conns: [], over: false, waiting: false }
+    found.push(session)
+    sessions.running.push(session)
+    if sessions.closed { return finish(session) }
+    begin()
+}
+
+// Whether the message was one of these.
+export func kubeSaid(services: ApiServices, socket: WebSocket, orgId: string, msg: Json, sessions: KubeSessions) bool {
+    kind := msg.text("type")
+    if !startsWith(kind, "k8s:") && !startsWith(kind, "k9s:") { return false }
+    known := msg.text("accountId") != "" && msg.text("resourceId") != "" && msg.text("peerPluginId") != ""
+    if kind == "k8s:exec:open" {
+        if !known || msg.text("podName") == "" { return true }
+        namespace := msg.text("namespace") != "" ? msg.text("namespace") : "default"
+        var args = ["exec", "-it", msg.text("podName"), "-n", namespace]
+        if msg.text("containerName") != "" {
+            args.push("-c")
+            args.push(msg.text("containerName"))
+        }
+        args.push("--")
+        args.push("/bin/sh")
+        inTerminal(services, socket, orgId, msg, sessions, "k8s:exec", "kubectl", args)
+        return true
+    }
+    if kind == "k9s:open" {
+        if known { inTerminal(services, socket, orgId, msg, sessions, "k9s", "k9s", msg.text("namespace") != "" ? ["--namespace", msg.text("namespace")] : []) }
+        return true
+    }
+    if kind == "k8s:pf:open" {
+        if known && msg.text("resourceType") != "" && msg.text("resourceName") != "" && msg.num("remotePort") >= 1 { forward(services, socket, orgId, msg, sessions) }
+        return true
+    }
+    for session in sessions.running {
+        if session.over { continue }
+        if kind == session.kind + ":data" && msg.text("data") != "" {
+            data := fromBase64(msg.text("data"))
+            if session.kind != "k8s:pf" { _typed := session.child.write(data) }
+            for conn in session.conns { _passed := tcpWrite(conn, data) }
+        } else if kind == session.kind + ":resize" && msg.num("cols") >= 1 && msg.num("rows") >= 1 {
+            _resized := session.child.resize(sized(msg.num("cols"), 80), sized(msg.num("rows"), 24))
+        } else if kind == "k8s:pf:close" && session.kind == "k8s:pf" { finish(session) }
+    }
+    return true
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func the_port_is_read_from_what_kubectl_says() {
+        assertEq(forwardedPort("Forwarding from 127.0.0.1:50123 -> 80\nForwarding from [::1]:50123 -> 80"), 50123)
+        assertEq(forwardedPort("Forwarding from 127.0.0.1:"), 0)
+        assertEq(forwardedPort(""), 0)
+    }
+
+    [test]
+    func names_cannot_be_options_and_sizes_stay_sensible() {
+        assert(notNames(["web", "--filename=/etc/passwd"]), "an option")
+        assert(!notNames(["web-1", "", "kube-system"]), "names")
+        assertEq(sized(0, 80), 80)
+        assertEq(sized(1000000, 24), 24)
+        assertEq(sized(120.7, 80), 120)
+    }
+
+    [test]
+    func a_child_is_given_none_of_the_servers_secrets() {
+        env := childEnv("/tmp/x")
+        assertEq(env.text("ENCRYPTION_MASTER_KEY") + env.text("DATABASE_URL"), "")
+        assertEq(env.text("HOME"), "/tmp/x")
+        assertEq(env.text("K9S_EDITOR"), "false")
+    }
+}

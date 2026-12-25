@@ -1,0 +1,60 @@
+import { trim, toLower } from "std/str"
+
+// Depot's Hardware enum (depot.core.v1.Hardware): builder size as vCPUs x GB memory.
+export func hardwareOptions() Json[] {
+    return [
+        Json { value: "default", wire: "HARDWARE_UNSPECIFIED", label: "Depot default" },
+        Json { value: "4x4", wire: "HARDWARE_4X4", label: "4 vCPU, 4 GB" },
+        Json { value: "4x8", wire: "HARDWARE_4X8", label: "4 vCPU, 8 GB" },
+        Json { value: "8x8", wire: "HARDWARE_8X8", label: "8 vCPU, 8 GB" },
+        Json { value: "8x16", wire: "HARDWARE_8X16", label: "8 vCPU, 16 GB" },
+        Json { value: "16x32", wire: "HARDWARE_16X32", label: "16 vCPU, 32 GB" },
+        Json { value: "32x64", wire: "HARDWARE_32X64", label: "32 vCPU, 64 GB" },
+        Json { value: "64x128", wire: "HARDWARE_64X128", label: "64 vCPU, 128 GB" },
+        Json { value: "96x192", wire: "HARDWARE_96X192", label: "96 vCPU, 192 GB" },
+        Json { value: "192x384", wire: "HARDWARE_192X384", label: "192 vCPU, 384 GB" },
+        Json { value: "384x768", wire: "HARDWARE_384X768", label: "384 vCPU, 768 GB" }
+    ]
+}
+
+export func hardwareFromWire(wire: string) string {
+    for opt in hardwareOptions() {
+        if opt.text("wire") == wire { return opt.text("value") }
+    }
+    return "default"
+}
+
+// Empty string for "default": field is left out and Depot keeps its own choice.
+export func hardwareToWire(value: string) string {
+    norm := toLower(trim(value))
+    for opt in hardwareOptions() {
+        if opt.text("value") == norm {
+            return opt.text("value") != "default" ? opt.text("wire") : ""
+        }
+    }
+    return ""
+}
+
+export func hardwareLabel(value: string) string {
+    for opt in hardwareOptions() {
+        if opt.text("value") == value { return opt.text("label") }
+    }
+    return value
+}
+
+export func depotRegions() Json[] {
+    return [
+        Json {
+            id: "us-east-1",
+            label: "US East (us-east-1)",
+            location: "Virginia, United States",
+            flag: "🇺🇸"
+        },
+        Json {
+            id: "eu-central-1",
+            label: "EU Central (eu-central-1)",
+            location: "Frankfurt, Germany",
+            flag: "🇩🇪"
+        }
+    ]
+}

@@ -1,0 +1,265 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { split, join } from "std/str"
+import {
+    civoList,
+    civoSend,
+    intOrDefault,
+    intOrNull,
+    listValue,
+    regional,
+    trailingId
+} from "./api"
+import { recordBody } from "./create"
+
+func hasField(fields: Json, key: string) bool {
+    return fields.kind() == "object" && fields.get(key).exists()
+}
+
+export func applyUpdate(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string, fields: Json) Json {
+    regObj := regional(resourceId)
+    region := regObj.text("region")
+    id := regObj.text("id")
+
+    if typeId == "instance" {
+        var basic = Json {}
+        var hasBasic = false
+        if hasField(fields, "hostname") {
+            basic = basic.set("hostname", jsonValue(fields.text("hostname")))
+            hasBasic = true
+        }
+        if hasField(fields, "reverseDns") {
+            basic = basic.set("reverse_dns", jsonValue(fields.text("reverseDns")))
+            hasBasic = true
+        }
+        if hasField(fields, "notes") {
+            basic = basic.set("notes", jsonValue(fields.text("notes")))
+            hasBasic = true
+        }
+        if hasBasic {
+            res := civoSend(cfg, http, "PUT", "/instances/" + id, region, basic)
+            if !res.flag("ok") { return res }
+        }
+        if hasField(fields, "tags") {
+            res := civoSend(cfg, http, "PUT", "/instances/" + id + "/tags", region, Json {
+                tags: join(listValue(fields.text("tags")), " ")
+            })
+            if !res.flag("ok") { return res }
+        }
+        if hasField(fields, "size") && fields.text("size") != "" {
+            res := civoSend(cfg, http, "PUT", "/instances/" + id + "/resize", region, Json {
+                size: fields.text("size")
+            })
+            if !res.flag("ok") { return res }
+        }
+        if hasField(fields, "allowedIps") {
+            res := civoSend(cfg, http, "PUT", "/instances/" + id + "/allowed_ips", region, Json {
+                allowed_ips: listValue(fields.text("allowedIps"))
+            })
+            if !res.flag("ok") { return res }
+        }
+        if hasField(fields, "bandwidthLimit") {
+            res := civoSend(cfg, http, "PUT", "/instances/" + id + "/network_bandwidth_limit", region, Json {
+                network_bandwidth_limit: intOrDefault(fields.text("bandwidthLimit"), 0)
+            })
+            if !res.flag("ok") { return res }
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "volume" {
+        if hasField(fields, "sizeGb") {
+            sizeVal := intOrNull(fields.text("sizeGb"))
+            var body = Json {}
+            if sizeVal.kind() == "number" { body = body.set("size_gb", sizeVal) }
+            return civoSend(cfg, http, "PUT", "/volumes/" + id + "/resize", region, body)
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "instance-snapshot" {
+        parts := split(id, "/")
+        instanceId := parts.length > 0 ? parts[0] : ""
+        snapshotId := parts.length > 1 ? parts[1] : ""
+        var body = Json {}
+        var anyField = false
+        if hasField(fields, "name") {
+            body = body.set("name", jsonValue(fields.text("name")))
+            anyField = true
+        }
+        if hasField(fields, "description") {
+            body = body.set("description", jsonValue(fields.text("description")))
+            anyField = true
+        }
+        if anyField {
+            return civoSend(cfg, http, "PUT", "/instances/" + instanceId + "/snapshots/" + snapshotId, region, body)
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "kubernetes-cluster" {
+        var body = Json {}
+        var anyField = false
+        if hasField(fields, "name") {
+            body = body.set("name", jsonValue(fields.text("name")))
+            anyField = true
+        }
+        if hasField(fields, "tags") {
+            body = body.set("tags", jsonValue(join(listValue(fields.text("tags")), " ")))
+            anyField = true
+        }
+        if anyField {
+            return civoSend(cfg, http, "PUT", "/kubernetes/clusters/" + id, region, body)
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "node-pool" {
+        parts := split(id, "/")
+        clusterId := parts.length > 0 ? parts[0] : ""
+        poolId := parts.length > 1 ? parts[1] : ""
+        if hasField(fields, "count") {
+            return civoSend(cfg, http, "PUT", "/kubernetes/clusters/" + clusterId + "/pools/" + poolId, region, Json {
+                count: intOrDefault(fields.text("count"), 1)
+            })
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "database" {
+        var body = Json {}
+        var anyField = false
+        if hasField(fields, "name") {
+            body = body.set("name", jsonValue(fields.text("name")))
+            anyField = true
+        }
+        if hasField(fields, "nodes") {
+            body = body.set("nodes", jsonValue(intOrDefault(fields.text("nodes"), 1)))
+            anyField = true
+        }
+        if anyField {
+            return civoSend(cfg, http, "PUT", "/databases/" + id, region, body)
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "database-backup" {
+        parts := split(id, "/")
+        databaseId := parts.length > 0 ? parts[0] : ""
+        backupId := parts.length > 1 ? parts[1] : ""
+        if hasField(fields, "schedule") {
+            return civoSend(cfg, http, "PUT", "/databases/" + databaseId + "/backups/" + backupId, region, Json {
+                schedule: fields.text("schedule")
+            })
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "load-balancer" {
+        var body = Json {}
+        var anyField = false
+        if hasField(fields, "name") {
+            body = body.set("name", jsonValue(fields.text("name")))
+            anyField = true
+        }
+        if hasField(fields, "algorithm") {
+            body = body.set("algorithm", jsonValue(fields.text("algorithm")))
+            anyField = true
+        }
+        if hasField(fields, "externalTrafficPolicy") {
+            body = body.set("external_traffic_policy", jsonValue(fields.text("externalTrafficPolicy")))
+            anyField = true
+        }
+        if hasField(fields, "sessionAffinity") {
+            body = body.set("session_affinity", jsonValue(fields.text("sessionAffinity")))
+            anyField = true
+        }
+        if hasField(fields, "proxyProtocol") {
+            body = body.set("enable_proxy_protocol", jsonValue(fields.text("proxyProtocol")))
+            anyField = true
+        }
+        if hasField(fields, "maxConcurrentRequests") {
+            mcr := intOrNull(fields.text("maxConcurrentRequests"))
+            if mcr.kind() == "number" { body = body.set("max_concurrent_requests", mcr) }
+            anyField = true
+        }
+        if anyField {
+            return civoSend(cfg, http, "PUT", "/loadbalancers/" + id, region, body)
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "firewall" {
+        if hasField(fields, "name") {
+            return civoSend(cfg, http, "PUT", "/firewalls/" + id, region, Json { name: fields.text("name") })
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "network" {
+        if hasField(fields, "label") {
+            return civoSend(cfg, http, "PUT", "/networks/" + id, region, Json { label: fields.text("label") })
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "reserved-ip" {
+        if hasField(fields, "name") {
+            return civoSend(cfg, http, "PUT", "/ips/" + id, region, Json { name: fields.text("name") })
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "domain" {
+        if hasField(fields, "name") {
+            return civoSend(cfg, http, "PUT", "/dns/" + trailingId(resourceId), "", Json { name: fields.text("name") })
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "dns-record" {
+        parts := split(trailingId(resourceId), "/")
+        domainId := parts.length > 0 ? parts[0] : ""
+        recordId := parts.length > 1 ? parts[1] : ""
+        listRes := civoList(cfg, http, "/dns/" + domainId + "/records", Json {})
+        if !listRes.flag("ok") { return listRes }
+        var current = Json {}
+        for r in listRes.rows("items") {
+            if r.text("id") == recordId {
+                current = r
+                break
+            }
+        }
+        baseType := current.text("type") != "" ? current.text("type") : "A"
+        baseName := current.text("name") != "" ? current.text("name") : "@"
+        baseVal := current.text("value")
+        baseTtl := current.get("ttl").present() ? current.text("ttl") : "600"
+        basePrio := current.get("priority").present() ? current.text("priority") : "0"
+        merged := Json {
+            "type": baseType,
+            name: baseName,
+            value: baseVal,
+            ttl: baseTtl,
+            priority: basePrio
+        }.merge(fields)
+        return civoSend(cfg, http, "PUT", "/dns/" + domainId + "/records/" + recordId, "", recordBody(merged))
+    }
+
+    if typeId == "object-store" {
+        if hasField(fields, "maxSizeGb") {
+            return civoSend(cfg, http, "PUT", "/objectstores/" + id, region, Json {
+                max_size_gb: intOrDefault(fields.text("maxSizeGb"), 500)
+            })
+        }
+        return Json { ok: true }
+    }
+
+    if typeId == "ssh-key" {
+        if hasField(fields, "name") {
+            return civoSend(cfg, http, "PUT", "/sshkeys/" + trailingId(resourceId), "", Json { name: fields.text("name") })
+        }
+        return Json { ok: true }
+    }
+
+    return Json { ok: false, error: "Civo plugin: \"" + typeId + "\" cannot be edited" }
+}

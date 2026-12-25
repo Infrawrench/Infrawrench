@@ -177,3 +177,22 @@ describe("runWithConcurrency", () => {
     expect(await runWithConcurrency([], 8, async (i) => i)).toEqual([]);
   });
 });
+
+it("preserves both sides of a large diff without allocating a quadratic table", () => {
+  const before = "a\n".repeat(20000) + "old\n" + "c\n".repeat(20000);
+  const after = before.replace("old", "new\nnewer");
+  const lines = diffLines(before, after);
+  expect(
+    lines
+      .filter((v) => v.type !== "added")
+      .map((v) => v.line)
+      .join("\n"),
+  ).toBe(before);
+  expect(
+    lines
+      .filter((v) => v.type !== "removed")
+      .map((v) => v.line)
+      .join("\n"),
+  ).toBe(after);
+  expect(compactDiff(lines).length).toBeLessThan(12);
+});

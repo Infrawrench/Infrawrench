@@ -1,0 +1,171 @@
+import { SshClient, dialSsh, dialSshThrough, fingerprint, sshExec } from "std/ssh"
+import { eprintln } from "std/io"
+import { uuid } from "std/crypto"
+import { awaitOneshotTimeout, oneshot } from "std/sync"
+import { jsonValue } from "std/json"
+import { replyError, replyJson, replyOk, sshOf } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+import { currentUnixSec, isoAt } from "./auth"
+import { findRow } from "./found"
+
+const OUTPUT_LIMIT = 262144
+const CONNECT_MS = 30000
+const COMMAND_MS = 120000
+
+export struct Target {
+    host: string
+    port: number
+    user: string
+    privateKey: string
+}
+
+export struct Ran {
+    // Why it did not run, or did not finish. Empty when there is an exit code.
+    problem: string
+    code: number
+    stdout: string
+    stderr: string
+    // The host's key, when somebody has to accept it first.
+    trust: Json
+}
+
+export struct StoredKey {
+    fingerprint: string
+    problem: string
+}
+
+// The key the organization has accepted for a host. Empty when there is none.
+export func storedKey(services: ApiServices, orgId: string, host: string, port: number) StoredKey {
+    known := findRow(services.db, "SELECT fingerprint FROM ssh_host_keys WHERE organization_id = $1 AND host = $2 AND port = $3", [jsonValue(orgId), jsonValue(host), jsonValue(port)])
+    return StoredKey { fingerprint: known.row.text("fingerprint"), problem: known.problem != "" ? "The host's key could not be checked." : "" }
+}
+
+// What somebody has to look at before a host's key is accepted.
+export func untrustedKey(host: string, port: number, stored: string, shown: string) Json {
+    return Json {
+        kind: stored == "" ? "unknown" : "mismatch",
+        host,
+        port,
+        presentedFingerprint: shown,
+        storedFingerprint: stored != "" ? jsonValue(stored) : jsonValue(null)
+    }
+}
+
+export func untrustedText(trust: Json) string {
+    where := trust.text("host") + ":" + trust.num("port")
+    shown := trust.text("presentedFingerprint")
+    return trust.text("kind") == "unknown" ? "SSH host " + where + " has not been trusted yet (fingerprint=" + shown + ")." : "SSH host key for " + where + " changed (stored=" + trust.text("storedFingerprint") + ", presented=" + shown + "). Confirm the new key before connecting."
+}
+
+func failed(problem: string, trust: Json) Ran { return Ran { problem, code: -1, stdout: "", stderr: "", trust } }
+
+// Runs one command on a host whose key the organization has already accepted.
+export func runRemote(services: ApiServices, orgId: string, target: Target, command: string, stdin: string) Ran {
+    dial := dialAddress("SSH host", target.host)
+    if dial.problem != "" { return failed(dial.problem, jsonValue(null)) }
+    return runAt(services, orgId, dial.address, target, command, stdin)
+}
+
+func runAt(services: ApiServices, orgId: string, address: string, target: Target, command: string, stdin: string) Ran {
+    known := storedKey(services, orgId, target.host, target.port)
+    if known.problem != "" { return failed(known.problem, jsonValue(null)) }
+    stored := known.fingerprint
+    var trust = jsonValue(null)
+    done := oneshot()
+    accept := (hostKey: string) => {
+        shown := fingerprint(hostKey)
+        if shown != "" && shown == stored { return true }
+        trust = untrustedKey(target.host, target.port, stored, shown)
+        return false
+    }
+    ready := (client: SshClient) => {
+        done.resolve(sshExec(client, command, stdin, stdin != "", OUTPUT_LIMIT, (_text: string) => true))
+    }
+    client := dialSsh(Json {
+        host: address,
+        port: target.port,
+        username: target.user,
+        privateKey: target.privateKey,
+        readyTimeoutMs: CONNECT_MS
+    }, accept, ready, (reason: string) => { done.resolve(Json { error: reason != "" ? reason : "The SSH connection closed." }) })
+    if !client.present() { return failed("The SSH key could not be used.", jsonValue(null)) }
+    result := awaitOneshotTimeout(done, COMMAND_MS)
+    client.destroy()
+    if trust.present() { return failed(untrustedText(trust), trust) }
+    if !result.present() { return failed("Command timed out after 120s", jsonValue(null)) }
+    if result.text("error") != "" { return failed("SSH error: " + (client.failure() != "" ? client.failure() : result.text("error")), jsonValue(null)) }
+    if result.num("code") < 0 { return failed("Command ended without an exit status", jsonValue(null)) }
+    return Ran { problem: "", code: result.num("code"), stdout: result.text("stdout"), stderr: result.text("stderr"), trust }
+}
+
+// The same, through the host's own SSH when the caller supplies one.
+export func runCommand(services: ApiServices, orgId: string, target: Target, command: string, stdin: string) Ran {
+    own := sshOf(services.hostServices)
+    if own.exec == null { return runRemote(services, orgId, target, command, stdin) }
+    run := own.exec
+    reply := run(command, Json { orgId, host: target.host, port: target.port, username: target.user, privateKey: target.privateKey, stdin })
+    if !replyOk(reply) { return failed(replyError(reply), jsonValue(null)) }
+    body := replyJson(reply)
+    if body.kind() == "string" { return Ran { problem: "", code: 0, stdout: body.asText(), stderr: "", trust: jsonValue(null) } }
+    return Ran { problem: "", code: body.get("code").present() ? body.num("code") : body.num("exitCode"), stdout: body.text("stdout"), stderr: body.text("stderr"), trust: jsonValue(null) }
+}
+
+// What to do about a host's key: ask somebody to accept one that is new, trust
+// the first one seen and hold the host to it, or take any. The policy is
+// "ask", "first use" or "any".
+const FIRST_USE = "first use"
+const ANY_KEY = "any"
+
+const HANDSHAKE_MS = 20000
+
+export struct Connected {
+    client: SshClient
+    problem: string
+    trust: Json
+}
+
+func remember(services: ApiServices, orgId: string, host: string, port: number, shown: string) void {
+    at := jsonValue(isoAt(currentUnixSec(services)))
+    saved := findRow(services.db, "INSERT INTO ssh_host_keys (id, organization_id, host, port, fingerprint, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING RETURNING id", [jsonValue(uuid()), jsonValue(orgId), jsonValue(host), jsonValue(port), jsonValue(shown), at, at])
+    if saved.problem != "" { eprintln("A host's key could not be saved: " + saved.problem) }
+}
+
+// `before` is the host to go through, when there is one.
+export func connectHost(services: ApiServices, orgId: string, policy: string, before: SshClient[], address: string, target: Target, extra: Json, lost: async () => void) Connected {
+    known := storedKey(services, orgId, target.host, target.port)
+    done := oneshot()
+    var trust = jsonValue(null)
+    var ready = false
+    check := (hostKey: string) => {
+        if policy == ANY_KEY { return true }
+        shown := fingerprint(hostKey)
+        if known.problem == "" && shown != "" {
+            if shown == known.fingerprint { return true }
+            if policy == FIRST_USE && known.fingerprint == "" {
+                remember(services, orgId, target.host, target.port, shown)
+                return true
+            }
+        }
+        trust = untrustedKey(target.host, target.port, known.fingerprint, shown)
+        return false
+    }
+    opened := (_client: SshClient) => {
+        ready = true
+        done.resolve(jsonValue("ready"))
+    }
+    closed := (reason: string) => {
+        if ready { lost() }
+        done.resolve(jsonValue(reason))
+    }
+    options := extra.merge(Json { host: address, port: target.port, username: target.user, privateKey: target.privateKey, readyTimeoutMs: HANDSHAKE_MS })
+    client := before.length > 0 ? dialSshThrough(before[before.length - 1], options, check, opened, closed) : dialSsh(options, check, opened, closed)
+    if !client.present() { return Connected { client, problem: "Agent forwarding requested but the SSH key could not be parsed.", trust } }
+    how := awaitOneshotTimeout(done, HANDSHAKE_MS + 5000)
+    if how.asText() == "ready" { return Connected { client, problem: "", trust } }
+    client.destroy()
+    if known.problem != "" && policy != ANY_KEY { return Connected { client, problem: known.problem, trust: jsonValue(null) } }
+    if trust.present() { return Connected { client, problem: untrustedText(trust), trust } }
+    why := client.failure() != "" ? client.failure() : how.asText()
+    return Connected { client, problem: why != "" ? why : "Timed out while waiting for handshake", trust }
+}

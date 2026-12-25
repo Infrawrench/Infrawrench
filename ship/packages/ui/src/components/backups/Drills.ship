@@ -1,0 +1,89 @@
+import { jsonField, jsonStrings, jsonSubArray } from "std/json"
+import { setText } from "../services/form"
+import { Cards, tone } from "./model"
+
+func Record(draft: string, options: string[], busy: bool, change: (value: string) => void, submit: () => void) {
+    control := "rounded-lg border border-border bg-surface px-2 py-1 text-sm text-on-surface"
+    field := "flex flex-col gap-1 text-xs text-on-surface-tertiary"
+    return (
+        <div class="mt-3 flex flex-wrap items-end gap-2 rounded-lg border border-border p-3">
+            <div class={field}>
+                <label htmlFor="drill-outcome">What happened</label>
+                <select class={control + " w-[184px]"} id="drill-outcome" ariaLabel="What happened" disabled={busy} value={jsonField(draft,"outcome")}
+                    onChange={(v: string) => { change(setText(draft,"outcome",v)) }}>
+                    {options.map((opt) => (<option value={jsonField(opt,"id")}>{jsonField(opt,"label")}</option>))}
+                </select>
+            </div>
+            {jsonField(draft,"outcome") != "blocked" ? (
+                <div class={field}>
+                    <label htmlFor="drill-minutes">Minutes to restore</label>
+                    <input id="drill-minutes" ariaLabel="Minutes to restore" disabled={busy} type="number" min={0} class={control + " w-32"}
+                        value={jsonField(draft,"rtoMinutes")} onInput={(v: string) => { change(setText(draft,"rtoMinutes",v)) }} />
+                </div>
+            ) : null}
+            <div class={field}>
+                <label htmlFor="drill-source">Restored from</label>
+                <input id="drill-source" ariaLabel="Restored from" disabled={busy} class={control + " w-[174px]"} placeholder="snapshot id, key, date…"
+                    value={jsonField(draft,"restoredFrom")} onInput={(v: string) => { change(setText(draft,"restoredFrom",v)) }} />
+            </div>
+            <div class={field + " flex-1 min-w-[240px]"}>
+                <label htmlFor="drill-notes">What you checked, or what went wrong</label>
+                <input id="drill-notes" ariaLabel="What you checked, or what went wrong" disabled={busy} class={control}
+                    value={jsonField(draft,"notes")} onInput={(v: string) => { change(setText(draft,"notes",v)) }} />
+            </div>
+            <button disabled={busy} onClick={submit} class="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent disabled:opacity-50">Save drill</button>
+        </div>
+    )
+}
+
+export func Drills(view: string, draft: string, issue: string, busy: bool, expanded: bool, toggle: () => void,
+    change: (value: string) => void, submit: (op: string, draft: string) => void, open: (resource: string) => void) {
+    rows := jsonSubArray(view,"drills")
+    history := jsonStrings(jsonField(view,"history"))
+    selected := jsonField(draft,"resourceId")
+    return (
+        <div class="flex flex-col gap-4 shrink-0">
+            <p class="max-w-[768px] text-sm text-on-surface-muted whitespace-normal">Record each restore drill (what you restored, how long it took, whether you verified it). This page flags drills that have gone stale.</p>
+            <Cards cards={jsonSubArray(view,"drillCards")} />
+            <p class="text-xs text-on-surface-faint">{"A verified drill counts for " + jsonField(view,"validDays") + " days."}</p>
+            {issue != "" ? (<p role="alert" class="text-xs text-danger whitespace-normal">{issue}</p>) : null}
+            {rows.length == 0 ? (<p class="text-sm text-on-surface-faint">Nothing to drill yet. Resources appear here once something backs them up.</p>) : (
+                <div class="flex flex-col gap-2">
+                    {rows.map((row) => (
+                        <div class="flex flex-col rounded-xl border border-border p-4">
+                            <div class="flex flex-wrap items-center gap-3">
+                                {jsonField(row,"accountId") != "" ? (
+                                    <button class="text-sm font-medium hover:underline" onClick={() => { open(row) }}>{jsonField(row,"displayName")}</button>
+                                ) : (<span class="text-sm font-medium">{jsonField(row,"displayName")}</span>)}
+                                <span class={"rounded-md px-2 py-0.5 text-xs " + tone(jsonField(row,"tone"))}>{jsonField(row,"badge")}</span>
+                                {jsonField(row,"accountName") != "" ? (<span class="text-xs text-on-surface-faint">{jsonField(row,"accountName")}</span>) : null}
+                                <span class="text-xs text-on-surface-tertiary">{jsonField(row,"detail")}</span>
+                                <button class="ml-auto rounded-lg border border-border px-2.5 py-1 text-xs text-on-surface-tertiary"
+                                    disabled={busy} ariaExpanded={selected == jsonField(row,"resourceId")}
+                                    onClick={() => {
+                                        id := jsonField(row,"resourceId")
+                                        change(setText(draft,"resourceId",selected == id ? "" : id))
+                                    }}>Record a drill</button>
+                            </div>
+                            {selected == jsonField(row,"resourceId") ? (
+                                <Record draft={draft} options={jsonSubArray(view,"outcomes")} busy={busy} change={change} submit={() => { submit("drill",draft) }} />
+                            ) : null}
+                        </div>
+                    ))}
+                </div>
+            )}
+            {history.length > 0 ? (
+                <div class="flex flex-col text-xs text-on-surface-tertiary">
+                    <button ariaExpanded={expanded} class="self-start" onClick={toggle}>
+                        {(expanded ? "▼ " : "▶ ") + history.length + " drills against resources that are no longer here"}
+                    </button>
+                    {expanded ? (
+                        <div class="mt-2 flex flex-col gap-1">
+                            {history.map((item) => (<p class="whitespace-normal">{item}</p>))}
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}

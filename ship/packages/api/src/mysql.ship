@@ -1,0 +1,516 @@
+import { Bytes, bytesOf, concatBytes, utf8 } from "std/bytes"
+import { digestBytes, rsaOaepEncrypt } from "std/crypto"
+import { jsonValue, readJson } from "std/json"
+import { finite, floor, parseNumber } from "std/math"
+import { TcpConn, tcpReadExact, tcpStartTls, tcpWrite } from "std/net"
+import { contains, len, replace, startsWith, substring, toLower, trim } from "std/str"
+import { ClientReply, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { Endpoint, endpointOf, onEndpoint } from "@infrawrench/ship-providers/drivers/endpoints"
+
+// MySQL and MariaDB: one connection for each call. Several statements in one
+// are never asked for, so the server itself refuses them.
+
+const LARGEST_ANSWER = 67108864
+const WHOLE = 16777215
+
+const FOUND_ROWS = 2
+const LONG_FLAG = 4
+const WITH_DATABASE = 8
+const PROTOCOL_41 = 512
+const SECURE = 2048
+const TRANSACTIONS = 8192
+const LONG_PASSWORDS = 32768
+const MANY_RESULTS = 131072
+const NAMED_LOGIN = 524288
+
+// Reading ------------------------------------------------------------------
+
+func little(value: number, size: number) number[] {
+    var out: number[] = []
+    var left = value
+    for out.length < size {
+        out.push(left % 256)
+        left = floor(left / 256)
+    }
+    return out
+}
+
+func int(b: Bytes, at: number, size: number) number {
+    var out = 0
+    var i = size - 1
+    for i >= 0 {
+        out = out * 256 + b.at(at + i)
+        i = i - 1
+    }
+    return out
+}
+
+struct Cursor {
+    body: Bytes
+    at: number
+}
+
+func fixed(c: Cursor, size: number) number {
+    value := int(c.body, c.at, size)
+    c.at = c.at + size
+    return value
+}
+
+// A length, or -1 for NULL.
+func length(c: Cursor) number {
+    first := fixed(c, 1)
+    if first < 251 { return first }
+    if first == 251 { return -1 }
+    return fixed(c, first == 252 ? 2 : (first == 253 ? 3 : 8))
+}
+
+func piece(c: Cursor, size: number) Bytes {
+    value := c.body.slice(c.at, c.at + size)
+    c.at = c.at + size
+    return value
+}
+
+// Up to a zero, or the end.
+func untilZero(c: Cursor) Bytes {
+    start := c.at
+    for c.body.at(c.at) > 0 { c.at = c.at + 1 }
+    value := c.body.slice(start, c.at)
+    c.at = c.at + 1
+    return value
+}
+
+struct Packet {
+    body: Bytes
+    order: number
+    problem: string
+}
+
+struct Link {
+    conn: TcpConn
+    order: number
+    read: number
+}
+
+func receive(link: Link) Packet {
+    lost := (problem: string) => Packet { body: utf8(""), order: 0, problem }
+    var parts: Bytes[] = []
+    for true {
+        head := match tcpReadExact(link.conn, 4) { ok(b) => Packet { body: b, order: 0, problem: "" }, err(e) => lost(e.message), }
+        if head.problem != "" { return head }
+        size := int(head.body, 0, 3)
+        link.order = (head.body.at(3) + 1) % 256
+        link.read = link.read + size
+        if link.read > LARGEST_ANSWER { return lost("The answer is larger than 64 MB. Ask for fewer rows.") }
+        body := match tcpReadExact(link.conn, size) { ok(b) => Packet { body: b, order: 0, problem: "" }, err(e) => lost(e.message), }
+        if body.problem != "" { return body }
+        parts.push(body.body)
+        // A full packet is continued in the next.
+        if size < WHOLE { break }
+    }
+    return Packet { body: parts.length == 1 ? parts[0] : concatBytes(parts), order: 0, problem: "" }
+}
+
+// Why it did not work, or nothing.
+func transmit(link: Link, body: Bytes) string {
+    if body.size() >= WHOLE { return "The statement is longer than 16 MB" }
+    head := little(body.size(), 3)
+    head.push(link.order)
+    link.order = (link.order + 1) % 256
+    return match tcpWrite(link.conn, concatBytes([bytesOf(head), body])) { ok(_) => "", err(e) => e.message, }
+}
+
+func refusal(body: Bytes) string {
+    code := int(body, 1, 2)
+    text := body.slice(body.at(3) == 35 ? 9 : 3, body.size())
+    return (text.validUtf8() ? text.text() : "The server refused") + " (" + code + ")"
+}
+
+// Logging in ---------------------------------------------------------------
+
+func mixed(a: Bytes, b: Bytes) Bytes {
+    var out: number[] = []
+    var i = 0
+    for i < a.size() {
+        out.push(a.at(i) ^ b.at(i % b.size()))
+        i = i + 1
+    }
+    return bytesOf(out)
+}
+
+func proofOf(way: string, password: string, nonce: Bytes) Bytes {
+    if password == "" { return utf8("") }
+    secret := utf8(password)
+    if way == "mysql_native_password" {
+        once := digestBytes("sha1", secret)
+        return mixed(once, digestBytes("sha1", concatBytes([nonce, digestBytes("sha1", once)])))
+    }
+    once := digestBytes("sha256", secret)
+    return mixed(once, digestBytes("sha256", concatBytes([digestBytes("sha256", digestBytes("sha256", once)), nonce])))
+}
+
+struct Login {
+    user: string
+    password: string
+    database: string
+    // "" for none, "open" to encrypt without checking whom, "checked"
+    tls: string
+    caCert: string
+    host: string
+}
+
+const KNOWN = ["mysql_native_password", "caching_sha2_password"]
+
+func known(way: string) bool {
+    for k in KNOWN { if k == way { return true } }
+    return false
+}
+
+func authenticate(link: Link, login: Login) string {
+    hello := receive(link)
+    if hello.problem != "" { return hello.problem }
+    if hello.body.at(0) == 255 { return refusal(hello.body) }
+    if hello.body.at(0) != 10 { return "The server does not speak the MySQL protocol" }
+    c := Cursor { body: hello.body, at: 1 }
+    _version := untilZero(c)
+    c.at = c.at + 4
+    first := piece(c, 8)
+    c.at = c.at + 1
+    var offered = fixed(c, 2)
+    c.at = c.at + 3
+    offered = offered + fixed(c, 2) * 65536
+    c.at = c.at + 11
+    var nonce = concatBytes([first, piece(c, 12)])
+    c.at = c.at + 1
+    var way = untilZero(c).text()
+    if !known(way) { way = "mysql_native_password" }
+
+    secure := login.tls != ""
+    flags := FOUND_ROWS + LONG_FLAG + PROTOCOL_41 + TRANSACTIONS + LONG_PASSWORDS + MANY_RESULTS + NAMED_LOGIN + (login.database != "" ? WITH_DATABASE : 0) + (secure ? SECURE : 0)
+    var opening = little(flags, 4)
+    for b in little(WHOLE, 4) { opening.push(b) }
+    // utf8mb4
+    opening.push(45)
+    for opening.length < 32 { opening.push(0) }
+    if secure {
+        if floor(offered / SECURE) % 2 == 0 { return "The server does not offer TLS" }
+        asked := transmit(link, bytesOf(opening))
+        if asked != "" { return asked }
+        // A customer's own authority is enough. Cloud SQL, for one, issues
+        // certificates that name the instance and not the host.
+        problem := match tcpStartTls(link.conn, Json { serverName: login.host, caCert: login.caCert, skipVerify: login.tls == "open", anyName: true }) { ok(_) => "", err(e) => e.message, }
+        if problem != "" { return "TLS: " + problem }
+    }
+    zero := bytesOf([0])
+    proof := proofOf(way, login.password, nonce)
+    var parts: Bytes[] = [bytesOf(opening), utf8(login.user), zero, bytesOf([proof.size()]), proof]
+    if login.database != "" {
+        parts.push(utf8(login.database))
+        parts.push(zero)
+    }
+    parts.push(utf8(way))
+    parts.push(zero)
+    sent := transmit(link, concatBytes(parts))
+    if sent != "" { return sent }
+
+    var turns = 0
+    for turns < 8 {
+        turns = turns + 1
+        next := receive(link)
+        if next.problem != "" { return next.problem }
+        kind := next.body.at(0)
+        if kind == 0 { return "" }
+        if kind == 255 { return refusal(next.body) }
+        var answer = utf8("")
+        if kind == 254 {
+            again := Cursor { body: next.body, at: 1 }
+            way = untilZero(again).text()
+            nonce = piece(again, 20)
+            if way == "mysql_clear_password" {
+                if login.tls != "checked" { return "The server asks for the password in the clear, which is only sent over TLS with a certificate that checks out" }
+                answer = utf8(login.password + "\0")
+            } else if !known(way) || !nonce.present() { return "The server logs people in with " + way + ", which is not supported" } else { answer = proofOf(way, login.password, nonce) }
+        } else if kind == 1 && next.body.at(1) == 3 {
+            // The password was recognised, and the outcome follows.
+            continue
+        } else if kind == 1 && next.body.at(1) == 4 {
+            // The server needs the password itself: under TLS as it is, and
+            // otherwise only for the holder of the server's key.
+            plain := utf8(login.password + "\0")
+            if secure { answer = plain } else {
+                asked := transmit(link, bytesOf([2]))
+                if asked != "" { return asked }
+                key := receive(link)
+                if key.problem != "" { return key.problem }
+                if key.body.at(0) == 255 { return refusal(key.body) }
+                answer = rsaOaepEncrypt(key.body.slice(1, key.body.size()).text(), mixed(plain, nonce))
+                if !answer.present() { return "The server's public key could not be used" }
+            }
+        } else { return "The server asked for something unexpected while logging in" }
+        given := transmit(link, answer)
+        if given != "" { return given }
+    }
+    return "The server did not finish logging in"
+}
+
+// Answers ------------------------------------------------------------------
+
+struct Column {
+    name: string
+    kind: number
+    binary: bool
+}
+
+func columnOf(body: Bytes) Column {
+    c := Cursor { body, at: 0 }
+    var skipped = 0
+    for skipped < 4 {
+        _part := piece(c, length(c))
+        skipped = skipped + 1
+    }
+    name := piece(c, length(c)).text()
+    _original := piece(c, length(c))
+    c.at = c.at + 1
+    charset := fixed(c, 2)
+    c.at = c.at + 4
+    return Column { name, kind: fixed(c, 1), binary: charset == 63 }
+}
+
+export func rawBytes(value: Bytes) Json {
+    var data: number[] = []
+    var i = 0
+    for i < value.size() {
+        data.push(value.at(i))
+        i = i + 1
+    }
+    return Json { type: "Buffer", data }
+}
+
+export func instant(text: string) Json {
+    if startsWith(text, "0000-00-00") { return jsonValue(null) }
+    if len(text) == 10 { return jsonValue(text + "T00:00:00.000Z") }
+    parts := replace(text, " ", "T")
+    millis := len(parts) > 20 ? substring(parts + "000", 20, 23) : "000"
+    return jsonValue(substring(parts, 0, 19) + "." + millis + "Z")
+}
+
+func valueOf(column: Column, value: Bytes) Json {
+    k := column.kind
+    // Whole numbers, years and floating point. One that a number cannot hold
+    // exactly keeps every digit as text, as a decimal always does.
+    if k <= 5 && k >= 1 || k == 8 || k == 9 || k == 13 {
+        n := parseNumber(value.text())
+        return k == 8 && (n > 9007199254740991 || n < -9007199254740991) || !finite(n) ? jsonValue(value.text()) : jsonValue(n)
+    }
+    if k == 7 || k == 10 || k == 12 || k == 14 { return instant(value.text()) }
+    if k == 245 { return readJson(value.text()) }
+    if k == 16 || k == 255 || column.binary && (k >= 249 || k == 15) && k != 246 { return rawBytes(value) }
+    return value.validUtf8() ? jsonValue(value.text()) : rawBytes(value)
+}
+
+struct Answer {
+    rows: Json[]
+    changed: number
+    problem: string
+}
+
+func broken(problem: string) Answer { return Answer { rows: [], changed: 0, problem } }
+
+func finished(body: Bytes) bool { return body.at(0) == 254 && body.size() < 9 }
+
+// The first result of what was just asked, reading past any others.
+func collect(link: Link) Answer {
+    var first: Answer[] = []
+    for true {
+        head := receive(link)
+        if head.problem != "" { return broken(head.problem) }
+        kind := head.body.at(0)
+        if kind == 255 { return broken(refusal(head.body)) }
+        if kind == 251 { return broken("The server asked for a file, which is not allowed") }
+        var status = 0
+        if kind == 0 {
+            c := Cursor { body: head.body, at: 1 }
+            changed := length(c)
+            _inserted := length(c)
+            status = fixed(c, 2)
+            if first.length == 0 { first.push(Answer { rows: [], changed, problem: "" }) }
+        } else {
+            count := length(Cursor { body: head.body, at: 0 })
+            var columns: Column[] = []
+            for columns.length < count {
+                next := receive(link)
+                if next.problem != "" { return broken(next.problem) }
+                columns.push(columnOf(next.body))
+            }
+            _end := receive(link)
+            var rows: Json[] = []
+            for true {
+                next := receive(link)
+                if next.problem != "" { return broken(next.problem) }
+                if next.body.at(0) == 255 { return broken(refusal(next.body)) }
+                if finished(next.body) {
+                    status = int(next.body, 3, 2)
+                    break
+                }
+                c := Cursor { body: next.body, at: 0 }
+                var row = Json {}
+                for column in columns {
+                    size := length(c)
+                    row = row.set(column.name, size < 0 ? jsonValue(null) : valueOf(column, piece(c, size)))
+                }
+                rows.push(row)
+            }
+            if first.length == 0 { first.push(Answer { rows, changed: 0, problem: "" }) }
+        }
+        // More results follow, from a procedure.
+        if floor(status / 8) % 2 == 0 { break }
+    }
+    return first[0]
+}
+
+func ask(link: Link, sql: string) Answer {
+    link.order = 0
+    sent := transmit(link, concatBytes([bytesOf([3]), utf8(sql)]))
+    return sent != "" ? broken(sent) : collect(link)
+}
+
+func text(value: Json) string {
+    if value.kind() == "boolean" { return value.asBool() ? "1" : "0" }
+    return value.kind() == "string" ? value.asText() : value.encode()
+}
+
+func sized(body: Bytes) Bytes {
+    size := body.size()
+    var head: number[] = [size]
+    if size >= 251 {
+        head = [size < 65536 ? 252 : 253]
+        for b in little(size, size < 65536 ? 2 : 3) { head.push(b) }
+    }
+    return concatBytes([bytesOf(head), body])
+}
+
+// A statement whose values travel apart from it.
+func execute(link: Link, sql: string, params: Json[]) Answer {
+    if params.length == 0 { return ask(link, sql) }
+    link.order = 0
+    sent := transmit(link, concatBytes([bytesOf([22]), utf8(sql)]))
+    if sent != "" { return broken(sent) }
+    head := receive(link)
+    if head.problem != "" { return broken(head.problem) }
+    if head.body.at(0) == 255 { return broken(refusal(head.body)) }
+    id := head.body.slice(1, 5)
+    columns := int(head.body, 5, 2)
+    wanted := int(head.body, 7, 2)
+    if wanted != params.length { return broken("The statement takes " + wanted + " values, and " + params.length + " were given") }
+    if columns > 0 { return broken("Use a query to read rows. This statement was not run.") }
+    var described = 0
+    for described <= wanted {
+        next := receive(link)
+        if next.problem != "" { return broken(next.problem) }
+        described = described + 1
+    }
+    var nulls: number[] = []
+    for nulls.length < floor((wanted + 7) / 8) { nulls.push(0) }
+    var kinds: number[] = []
+    var values: Bytes[] = []
+    for i, p := range params {
+        kinds.push(p.present() ? 253 : 6)
+        kinds.push(0)
+        if p.present() { values.push(sized(utf8(text(p)))) } else { nulls[floor(i / 8)] = nulls[floor(i / 8)] + (1 << i % 8) }
+    }
+    link.order = 0
+    var parts: Bytes[] = [bytesOf([23]), id, bytesOf([0, 1, 0, 0, 0]), bytesOf(nulls), bytesOf([1]), bytesOf(kinds)]
+    for v in values { parts.push(v) }
+    run := transmit(link, concatBytes(parts))
+    return run != "" ? broken(run) : collect(link)
+}
+
+// Connecting ---------------------------------------------------------------
+
+func loginOf(to: Endpoint, caCert: string) Login {
+    var tls = trim(caCert) != "" ? "checked" : ""
+    given := to.query.text("ssl")
+    if tls == "" && given != "" && given != "false" {
+        options := readJson(given)
+        tls = options.kind() == "object" && options.get("rejectUnauthorized").kind() == "boolean" && !options.flag("rejectUnauthorized") ? "open" : "checked"
+    }
+    mode := toLower(to.query.text("ssl-mode") != "" ? to.query.text("ssl-mode") : to.query.text("sslmode"))
+    if tls == "" && mode != "" && mode != "disabled" && mode != "disable" { tls = startsWith(mode, "verify") ? "checked" : "open" }
+    return Login { user: to.user, password: to.password, database: to.path, tls, caCert: trim(caCert), host: to.host }
+}
+
+func explained(message: string, to: Endpoint) string {
+    if contains(message, "Timed out connecting") { return "Couldn't connect to MySQL at " + to.host + ":" + to.port + " within 10s. Check that the server accepts connections from this network." }
+    return message
+}
+
+// `steps` returns the reply of the last thing it did.
+func onMysql(url: string, caCert: string, steps: async (link: Link) => Answer, shape: (answer: Answer) => Json) ClientReply {
+    to := endpointOf(url, ["mysql", "mariadb"], 3306)
+    if to.query.get("socketPath").present() { return ClientReply.Err("MySQL connection string rejected: it names a unix socket.", 400) }
+    return onEndpoint("Database host", to, Json { connectTimeoutMs: 10000, timeoutMs: 60000 }, (message: string) => explained(message, to), (conn: TcpConn) => {
+        link := Link { conn, order: 0, read: 0 }
+        refused := authenticate(link, loginOf(to, caCert))
+        if refused != "" { return ClientReply.Err(refused, 400) }
+        answer := steps(link)
+        if answer.problem != "" { return ClientReply.Err(answer.problem, 400) }
+        link.order = 0
+        _bye := transmit(link, bytesOf([1]))
+        return ClientReply.Ok(shape(answer))
+    })
+}
+
+export func mysqlQuery(url: string, caCert: string, sql: string, params: Json[]) ClientReply {
+    if params.length > 0 { return ClientReply.Err("MySQL queries take no separate values here", 400) }
+    return onMysql(url, caCert, (link: Link) => ask(link, sql), (a: Answer) => jsonValue(a.rows))
+}
+
+export func mysqlExecute(url: string, caCert: string, sql: string, params: Json[]) ClientReply {
+    return onMysql(url, caCert, (link: Link) => execute(link, sql, params), (a: Answer) => jsonValue(a.changed))
+}
+
+// The session as well as the transaction, because a statement that changes the
+// schema would end the transaction and begin another.
+export func mysqlReadOnly(url: string, caCert: string, sql: string) ClientReply {
+    return onMysql(url, caCert, (link: Link) => {
+        for before in ["SET SESSION TRANSACTION READ ONLY", "START TRANSACTION READ ONLY"] {
+            ready := ask(link, before)
+            if ready.problem != "" { return ready }
+        }
+        answer := ask(link, sql)
+        if answer.problem == "" { _undone := ask(link, "ROLLBACK") }
+        return answer
+    }, (a: Answer) => jsonValue(a.rows))
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func lengths_come_in_four_sizes() {
+        assertEq(length(Cursor { body: bytesOf([250]), at: 0 }), 250)
+        assertEq(length(Cursor { body: bytesOf([251]), at: 0 }), -1)
+        assertEq(length(Cursor { body: bytesOf([252, 1, 2]), at: 0 }), 513)
+        assertEq(length(Cursor { body: bytesOf([253, 0, 0, 1]), at: 0 }), 65536)
+        assertEq(length(Cursor { body: bytesOf([254, 0, 0, 0, 0, 1, 0, 0, 0]), at: 0 }), 4294967296)
+        assertEq(sized(utf8("abc")).size(), 4)
+    }
+
+    [test]
+    func times_are_instants() {
+        assertEq(instant("2024-02-29").asText(), "2024-02-29T00:00:00.000Z")
+        assertEq(instant("2024-02-29 10:20:30.5").asText(), "2024-02-29T10:20:30.500Z")
+        assert(!instant("0000-00-00 00:00:00").present())
+    }
+
+    [test]
+    func tls_follows_the_connection_string() {
+        mode := (query: string, ca: string) => loginOf(endpointOf("mysql://u:p@h.example.com/db" + query, ["mysql"], 3306), ca).tls
+        assertEq(mode("", ""), "")
+        assertEq(mode("", "PEM"), "checked")
+        assertEq(mode("?ssl=%7B%22rejectUnauthorized%22%3Afalse%7D", ""), "open")
+        assertEq(mode("?ssl=%7B%22rejectUnauthorized%22%3Afalse%7D", "PEM"), "checked")
+        assertEq(mode("?ssl=true", ""), "checked")
+        assertEq(mode("?ssl-mode=REQUIRED", ""), "open")
+        assertEq(mode("?ssl-mode=VERIFY_IDENTITY", ""), "checked")
+    }
+}

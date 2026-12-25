@@ -1,0 +1,115 @@
+import { encodeUrlComponent } from "std/url"
+import { httpGet } from "std/http"
+import { readJson } from "std/json"
+import { cloudBaseUrl } from "./index"
+import { DashboardCardItem } from "./models"
+
+export struct OrgBudgets {
+    cards: DashboardCardItem[]
+    error: string
+}
+
+export func budgetList(raw: string) OrgBudgets {
+    var out: DashboardCardItem[] = []
+    data := readJson(raw)
+    if data.kind() != "array" {
+        message := data.text("error") != "" ? data.text("error") : data.text("message")
+        return OrgBudgets { cards: out, error: message == "" ? "Invalid response from the server." : message }
+    }
+    for budget in data.list() {
+        id := budget.text("id")
+        if id == "" || budget.text("name") == "" {
+            return OrgBudgets { cards: [], error: "Invalid budget in the server response." }
+        }
+        out.push(DashboardCardItem {
+            id, kind: "budget", title: budget.text("name"), subtitle: "Budget",
+            detail: budget.encode(), accountId: "", resourceId: id, config: "",
+            gridX: out.length, gridW: 1, gridH: 1, pluginId: "", graphId: "",
+        })
+    }
+    return OrgBudgets { cards: out, error: "" }
+}
+
+export func costsSignIn() string {
+    return "Costs require cloud mode: sign in to sync."
+}
+
+export func loadOrgBudgetsCards(activeOrgId: string, bearerToken: string) OrgBudgets {
+    if activeOrgId == "" || bearerToken == "" { return OrgBudgets { cards: [], error: costsSignIn() } }
+    return budgetList(httpGet(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(activeOrgId) + "/budgets",bearerToken))
+}
+
+export func costSummaryCard(groupBy: string, adjusted: bool) DashboardCardItem {
+    dimension := groupBy == "service" || groupBy == "account" ? groupBy : "provider"
+    var config = Json { version: 1, chartType: "stacked_bar", binning: "daily", dateRange: Json { kind: "relative", preset: "mtd" },
+        groupBy: dimension, filters: [], topN: 5, comparePreviousPeriod: false, showForecast: true }
+    if adjusted { config = config.set("adjusted",true) }
+    return DashboardCardItem {
+        id: "org-costs", kind: "cost_graph", title: "Month to date", subtitle: "Month to date · by " + dimension,
+        detail: "", accountId: "", resourceId: "", gridX: 0, gridW: 2, gridH: 1, config: config.encode(),
+        pluginId: "", graphId: "",
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func cost_summary_card_builds_mtd_forecast_config_with_optional_adjustments() {
+        for groupBy in ["provider", "service", "account"] {
+            for adjusted in [false, true] {
+                config := readJson(costSummaryCard(groupBy, adjusted).config)
+                var expected = Json {
+                    version: 1,
+                    chartType: "stacked_bar",
+                    binning: "daily",
+                    dateRange: Json { kind: "relative", preset: "mtd" },
+                    groupBy,
+                    filters: [],
+                    topN: 5,
+                    comparePreviousPeriod: false,
+                    showForecast: true,
+                }
+                if adjusted { expected = expected.set("adjusted", true) }
+                assert(config.equivalent(expected))
+            }
+        }
+        assertEq(readJson(costSummaryCard("unknown", false).config).text("groupBy"), "provider")
+    }
+
+    [test]
+    func only_successful_empty_budget_reads_produce_an_empty_state() {
+        empty := budgetList("[]")
+        assertEq(empty.error, "")
+        assertEq(empty.cards.length, 0)
+
+        for raw in [
+            "",
+            "null",
+            "{",
+            "{}",
+            "[null]",
+            "[{\"name\":\"Missing ID\"}]",
+            "{\"message\":\"Permission denied.\"}",
+            "{\"error\":\"Unauthorised.\"}",
+        ] {
+            bad := budgetList(raw)
+            assert(bad.error != "")
+            assertEq(bad.cards.length, 0)
+        }
+        assertEq(budgetList("{\"error\":\"Unauthorised.\"}").error, "Unauthorised.")
+        assertEq(budgetList("{\"message\":\"Permission denied.\"}").error, "Permission denied.")
+
+        originalRaw := "[{\"id\":\"b-api\",\"name\":\"Application services\",\"amountCents\":100000,\"currency\":\"USD\",\"filters\":[],\"thresholds\":[{\"type\":\"actual\",\"percent\":80},{\"type\":\"forecast\",\"percent\":90}],\"costBasis\":\"cash\",\"month\":\"2026-12\",\"actualCents\":84200,\"forecastCents\":92400,\"currentMonthEvents\":[],\"placements\":[],\"measure\":\"cost\"}," +
+            "{\"id\":\"b-db\",\"name\":\"Managed storage\",\"amountCents\":7000,\"currency\":\"USD\",\"filters\":[],\"thresholds\":[{\"type\":\"actual\",\"percent\":80},{\"type\":\"forecast\",\"percent\":90}],\"costBasis\":\"cash\",\"month\":\"2026-12\",\"actualCents\":2100,\"forecastCents\":4500,\"currentMonthEvents\":[],\"placements\":[],\"measure\":\"cost\"}]"
+        original := readJson(originalRaw).list()
+        listed := budgetList(originalRaw)
+        assertEq(listed.error, "")
+        assertEq(listed.cards.length, 2)
+        assert(readJson(listed.cards[0].detail).equivalent(original[0]))
+        assert(readJson(listed.cards[1].detail).equivalent(original[1]))
+        assertEq(listed.cards[0].title, "Application services")
+        assertEq(listed.cards[1].title, "Managed storage")
+    }
+}

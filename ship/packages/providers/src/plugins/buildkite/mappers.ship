@@ -1,0 +1,790 @@
+import { jsonValue } from "std/json"
+import {
+    trim, trimStart, split, join, len, substring, startsWith, replace, indexOf
+} from "std/str"
+import { max, round, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { includes } from "std/collections"
+
+const PLUGIN_ID = "buildkite"
+
+export func pluginId() string { return PLUGIN_ID }
+
+export func toIso(value: string) string {
+    if value == "" { return "" }
+    norm := replace(replace(value, " UTC", "Z"), " ", "T")
+    t1 := isoMillis(norm)
+    if finite(t1) { return isoFromMillis(t1) }
+    t2 := isoMillis(value)
+    if finite(t2) { return isoFromMillis(t2) }
+    return value
+}
+
+export func secondsBetween(a: string, b: string) Json {
+    if a == "" || b == "" { return jsonValue(null) }
+    x := isoMillis(a)
+    y := isoMillis(b)
+    if !finite(x) || !finite(y) { return jsonValue(null) }
+    return jsonValue(max(0, round((y - x) / 1000)))
+}
+
+export func envToLines(env: Json) string {
+    if env.kind() != "object" { return "" }
+    var lines: string[] = []
+    for k in env.keys() {
+        lines.push(k + "=" + env.text(k))
+    }
+    return join(lines, "\n")
+}
+
+func splitLineByEnvCommas(line: string) string[] {
+    var parts: string[] = []
+    var start = 0
+    n := len(line)
+    var i = 0
+    for i < n {
+        if substring(line, i, i + 1) == "," {
+            rest := trimStart(substring(line, i + 1, n))
+            if testPattern("^[A-Za-z_][A-Za-z0-9_]*=", "", rest) {
+                parts.push(substring(line, start, i))
+                start = i + 1
+            }
+        }
+        i = i + 1
+    }
+    parts.push(substring(line, start, n))
+    return parts
+}
+
+export func linesToEnv(raw: string, label: string) Json {
+    lbl := label != "" ? label : "Environment"
+    var env = Json {}
+    for line in split(raw, "\n") {
+        for entry in splitLineByEnvCommas(line) {
+            t := trim(entry)
+            if t == "" || startsWith(t, "#") { continue }
+            eq := indexOf(t, "=")
+            if eq <= 0 {
+                return Json {
+                    ok: false,
+                    env: Json {},
+                    error: "Buildkite plugin: \"" + lbl + "\" lines must look like KEY=value, got \"" + t + "\""
+                }
+            }
+            k := trim(substring(t, 0, eq))
+            v := substring(t, eq + 1, len(t))
+            env = env.set(k, jsonValue(v))
+        }
+    }
+    return Json { ok: true, env, error: "" }
+}
+
+export func jobLabel(j: Json) string {
+    if j.text("name") != "" { return trim(j.text("name")) }
+    if j.text("label") != "" { return trim(j.text("label")) }
+    if j.text("step_key") != "" { return trim(j.text("step_key")) }
+    if j.text("type") != "" { return trim(j.text("type")) }
+    return trim(j.text("id"))
+}
+
+export func splitFirst(id: string) string[] {
+    i := indexOf(id, "/")
+    if i < 0 { return [id, ""] }
+    return [substring(id, 0, i), substring(id, i + 1, len(id))]
+}
+
+func cleanFields(input: Json) Json {
+    var out = Json {}
+    if input.kind() != "object" { return out }
+    for k in input.keys() {
+        v := input.get(k)
+        kind := v.kind()
+        if kind == "missing" || kind == "null" { continue }
+        if kind == "string" || kind == "number" || kind == "boolean" {
+            out = out.set(k, v)
+        } else {
+            out = out.set(k, jsonValue(v.encode()))
+        }
+    }
+    return out
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentTypeId: string,
+    parentExternalId: string,
+    createdAt: string
+) Json {
+    nowStr := isoFromMillis(now())
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.text(k)
+            if v != "" { resolved = resolved.set(k, jsonValue(v)) }
+        }
+    }
+    created := createdAt != "" ? toIso(createdAt) : nowStr
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: PLUGIN_ID,
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: created,
+        updatedAt: nowStr
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+export func mapOrganization(accountId: string, org: Json, stats: Json) Json {
+    slug := org.text("slug")
+    name := org.text("name")
+    url := org.text("web_url") != "" ? org.text("web_url") : "https://buildkite.com/" + slug
+    var fields = Json {
+        name,
+        slug,
+        organizationId: org.text("id"),
+        createdAt: toIso(org.text("created_at"))
+    }
+    if org.text("graphql_id") != "" { fields = fields.set("graphqlId", jsonValue(org.text("graphql_id"))) }
+    if stats.kind() == "object" {
+        for k in ["activeUsers", "pipelineCount", "agentCount", "busyAgents", "clusterCount", "runningBuilds", "scheduledBuilds", "waitingJobs", "rateLimit", "rateLimitUsed"] {
+            if stats.get(k).kind() == "number" {
+                fields = fields.set(k, stats.get(k))
+            }
+        }
+    }
+    return makeInstance(
+        accountId,
+        "organization",
+        slug,
+        name,
+        fields,
+        Json {
+            slug,
+            url,
+            organizationId: org.text("id"),
+            graphqlId: org.text("graphql_id")
+        },
+        "",
+        "",
+        org.text("created_at")
+    )
+}
+
+export func mapPipeline(accountId: string, p: Json, clusterName: string, clusterGraphqlId: string) Json {
+    var tagList: string[] = []
+    for item in p.rows("tags") {
+        t := item.asText()
+        if t != "" { tagList.push(t) }
+    }
+    provider := p.get("provider")
+    providerId := provider.kind() == "object" ? provider.text("id") : ""
+    webhookUrl := provider.kind() == "object" ? provider.text("webhook_url") : ""
+    hasConfig := p.get("configuration").kind() == "string"
+    allowRebuilds := p.get("allow_rebuilds").kind() == "boolean" ? p.flag("allow_rebuilds") : true
+
+    var fields = Json {
+        name: p.text("name"),
+        slug: p.text("slug"),
+        description: p.text("description"),
+        repository: p.text("repository"),
+        defaultBranch: p.text("default_branch"),
+        branchConfiguration: p.text("branch_configuration"),
+        skipQueuedBranchBuilds: p.flag("skip_queued_branch_builds"),
+        skipQueuedBranchBuildsFilter: p.text("skip_queued_branch_builds_filter"),
+        cancelRunningBranchBuilds: p.flag("cancel_running_branch_builds"),
+        cancelRunningBranchBuildsFilter: p.text("cancel_running_branch_builds_filter"),
+        allowRebuilds,
+        visibility: p.text("visibility") != "" ? p.text("visibility") : "private",
+        tags: join(tagList, ", "),
+        clusterId: p.text("cluster_id"),
+        clusterName,
+        clusterGraphqlId,
+        pipelineTemplateUuid: p.text("pipeline_template_uuid"),
+        provider: providerId,
+        archived: p.text("archived_at") != "",
+        yamlSteps: hasConfig,
+        pipelineId: p.text("id"),
+        createdAt: toIso(p.text("created_at"))
+    }
+    if p.get("default_command_step_timeout").kind() == "number" {
+        fields = fields.set("defaultTimeoutMinutes", p.get("default_command_step_timeout"))
+    }
+    if p.get("maximum_command_step_timeout").kind() == "number" {
+        fields = fields.set("maximumTimeoutMinutes", p.get("maximum_command_step_timeout"))
+    }
+    if p.get("emoji").kind() == "string" { fields = fields.set("emoji", p.get("emoji")) }
+    if p.get("color").kind() == "string" { fields = fields.set("color", p.get("color")) }
+    if p.get("running_builds_count").kind() == "number" { fields = fields.set("runningBuilds", p.get("running_builds_count")) }
+    if p.get("scheduled_builds_count").kind() == "number" { fields = fields.set("scheduledBuilds", p.get("scheduled_builds_count")) }
+    if p.get("running_jobs_count").kind() == "number" { fields = fields.set("runningJobs", p.get("running_jobs_count")) }
+    if p.get("scheduled_jobs_count").kind() == "number" { fields = fields.set("scheduledJobs", p.get("scheduled_jobs_count")) }
+    if p.get("waiting_jobs_count").kind() == "number" { fields = fields.set("waitingJobs", p.get("waiting_jobs_count")) }
+    if hasConfig { fields = fields.set("configuration", p.get("configuration")) }
+    if p.text("graphql_id") != "" { fields = fields.set("graphqlId", p.get("graphql_id")) }
+
+    return makeInstance(
+        accountId,
+        "pipeline",
+        p.text("slug"),
+        p.text("name"),
+        fields,
+        Json {
+            slug: p.text("slug"),
+            url: p.text("web_url"),
+            badgeUrl: p.text("badge_url"),
+            webhookUrl,
+            pipelineId: p.text("id"),
+            graphqlId: p.text("graphql_id")
+        },
+        "",
+        "",
+        p.text("created_at")
+    )
+}
+
+export func buildDisplayName(pipelineSlug: string, b: Json) string {
+    msgLines := split(b.text("message"), "\n")
+    firstLine := msgLines.length > 0 ? trim(msgLines[0]) : ""
+    shortMsg := len(firstLine) > 60 ? substring(firstLine, 0, 57) + "..." : firstLine
+    pObj := b.get("pipeline")
+    pName := pObj.kind() == "object" && pObj.text("name") != "" ? pObj.text("name") : pipelineSlug
+    numStr := "" + b.num("number")
+    return pName + " #" + numStr + (shortMsg != "" ? " " + shortMsg : "")
+}
+
+export func mapBuild(accountId: string, pipelineSlug: string, b: Json) Json {
+    hasJobs := b.get("jobs").kind() == "array"
+    jobs := b.rows("jobs")
+    var maxWait = -1
+    var failedCount = 0
+    for j in jobs {
+        jState := j.text("state")
+        if includes(["failed", "timed_out", "broken"], jState) {
+            failedCount = failedCount + 1
+        }
+        if j.text("type") == "script" && j.text("started_at") != "" && j.text("runnable_at") != "" {
+            w := secondsBetween(j.text("runnable_at"), j.text("started_at"))
+            if w.kind() == "number" && w.asNum() > maxWait {
+                maxWait = w.asNum()
+            }
+        }
+    }
+    pObj := b.get("pipeline")
+    pName := pObj.kind() == "object" && pObj.text("name") != "" ? pObj.text("name") : pipelineSlug
+    creatorObj := b.get("creator")
+    creator := creatorObj.kind() == "object" ? (creatorObj.text("name") != "" ? creatorObj.text("name") : creatorObj.text("email")) : ""
+    msgLines := split(b.text("message"), "\n")
+    firstMsg := msgLines.length > 0 ? msgLines[0] : ""
+    numVal := b.num("number")
+    numStr := "" + numVal
+
+    var fields = Json {
+        number: numVal,
+        pipelineSlug,
+        pipelineName: pName,
+        state: b.text("state"),
+        branch: b.text("branch"),
+        commit: b.text("commit"),
+        message: firstMsg,
+        source: b.text("source"),
+        creator,
+        blocked: b.flag("blocked"),
+        createdAt: toIso(b.text("created_at")),
+        startedAt: toIso(b.text("started_at")),
+        finishedAt: toIso(b.text("finished_at")),
+        buildId: b.text("id")
+    }
+    if b.get("cancel_reason").kind() == "string" {
+        fields = fields.set("cancelReason", b.get("cancel_reason"))
+    }
+    prObj := b.get("pull_request")
+    if prObj.kind() == "object" && prObj.text("id") != "" {
+        fields = fields.set("pullRequest", jsonValue(prObj.text("id")))
+    }
+    rebuiltObj := b.get("rebuilt_from")
+    if rebuiltObj.kind() == "object" && rebuiltObj.get("number").kind() == "number" {
+        fields = fields.set("rebuiltFrom", rebuiltObj.get("number"))
+    }
+    if hasJobs {
+        fields = fields.set("jobCount", jsonValue(jobs.length))
+        fields = fields.set("failedJobs", jsonValue(failedCount))
+    }
+    dur := secondsBetween(b.text("started_at"), b.text("finished_at"))
+    if dur.kind() == "number" { fields = fields.set("durationSecs", dur) }
+    if maxWait >= 0 { fields = fields.set("waitSecs", jsonValue(maxWait)) }
+
+    return makeInstance(
+        accountId,
+        "build",
+        pipelineSlug + "/" + numStr,
+        buildDisplayName(pipelineSlug, b),
+        fields,
+        Json {
+            url: b.text("web_url"),
+            buildId: b.text("id"),
+            number: numStr
+        },
+        "pipeline",
+        pipelineSlug,
+        b.text("created_at")
+    )
+}
+
+export func mapJob(accountId: string, pipelineSlug: string, buildNumber: number, j: Json) Json {
+    lbl := jobLabel(j)
+    var rules: string[] = []
+    for item in j.rows("agent_query_rules") {
+        r := item.asText()
+        if r != "" { rules.push(r) }
+    }
+    agentObj := j.get("agent")
+    prioObj := j.get("priority")
+
+    var fields = Json {
+        name: lbl,
+        "type": j.text("type"),
+        state: j.text("state"),
+        pipelineSlug,
+        buildNumber,
+        softFailed: j.flag("soft_failed"),
+        agentQueryRules: join(rules, ", "),
+        retried: j.flag("retried"),
+        startedAt: toIso(j.text("started_at")),
+        finishedAt: toIso(j.text("finished_at")),
+        jobId: j.text("id")
+    }
+    if j.get("step_key").kind() == "string" { fields = fields.set("stepKey", j.get("step_key")) }
+    if j.get("command").kind() == "string" { fields = fields.set("command", j.get("command")) }
+    if j.get("exit_status").kind() == "number" { fields = fields.set("exitStatus", j.get("exit_status")) }
+    if agentObj.kind() == "object" {
+        if agentObj.text("name") != "" { fields = fields.set("agentName", jsonValue(agentObj.text("name"))) }
+        if agentObj.text("id") != "" { fields = fields.set("agentId", jsonValue(agentObj.text("id"))) }
+    }
+    if j.get("cluster_queue_id").kind() == "string" { fields = fields.set("queueId", j.get("cluster_queue_id")) }
+    if j.get("retries_count").kind() == "number" { fields = fields.set("retriesCount", j.get("retries_count")) }
+    if j.get("unblockable").kind() == "boolean" { fields = fields.set("unblockable", j.get("unblockable")) }
+    if prioObj.kind() == "object" && prioObj.get("number").kind() == "number" {
+        fields = fields.set("priority", prioObj.get("number"))
+    }
+    waitSecs := secondsBetween(j.text("runnable_at"), j.text("started_at"))
+    if waitSecs.kind() == "number" { fields = fields.set("waitSecs", waitSecs) }
+    durSecs := secondsBetween(j.text("started_at"), j.text("finished_at"))
+    if durSecs.kind() == "number" { fields = fields.set("durationSecs", durSecs) }
+
+    numStr := "" + buildNumber
+    return makeInstance(
+        accountId,
+        "job",
+        pipelineSlug + "/" + numStr + "/" + j.text("id"),
+        lbl + " (#" + numStr + ")",
+        fields,
+        Json {
+            url: j.text("web_url"),
+            jobId: j.text("id")
+        },
+        "build",
+        pipelineSlug + "/" + numStr,
+        j.text("created_at")
+    )
+}
+
+export func agentPlacement(a: Json) Json {
+    webUrl := a.text("web_url")
+    matches := findMatches("/clusters/([^/]+)/queues/([^/]+)/", "", webUrl).list()
+    if matches.length > 0 && matches[0].list().length > 2 {
+        parts := matches[0].list()
+        return Json { clusterId: parts[1].asText(), queueId: parts[2].asText() }
+    }
+    return Json {}
+}
+
+export func mapAgent(accountId: string, a: Json) Json {
+    place := agentPlacement(a)
+    jobObj := a.get("job")
+    isBusy := jobObj.kind() == "object"
+    var tags: string[] = []
+    for item in a.rows("meta_data") {
+        t := item.asText()
+        if t != "" { tags.push(t) }
+    }
+    var fields = Json {
+        name: a.text("name"),
+        connectionState: a.text("connection_state"),
+        busy: isBusy,
+        hostname: a.text("hostname"),
+        ipAddress: a.text("ip_address"),
+        version: a.text("version"),
+        os: a.text("os_id"),
+        arch: a.text("arch"),
+        queue: a.text("queue"),
+        tags: join(tags, ", "),
+        connectedAt: toIso(a.text("connected_at")),
+        lastJobFinishedAt: toIso(a.text("last_job_finished_at")),
+        agentId: a.text("id")
+    }
+    if isBusy {
+        cur := jobObj.text("name") != "" ? jobObj.text("name") : jobObj.text("id")
+        if cur != "" { fields = fields.set("currentJob", jsonValue(cur)) }
+    }
+    if place.text("clusterId") != "" {
+        fields = fields.set("clusterId", jsonValue(place.text("clusterId")))
+        if place.text("queueId") != "" {
+            fields = fields.set("queueRef", jsonValue(place.text("clusterId") + "/" + place.text("queueId")))
+        }
+    }
+    if a.get("priority").kind() == "number" {
+        fields = fields.set("priority", a.get("priority"))
+    }
+    return makeInstance(
+        accountId,
+        "agent",
+        a.text("id"),
+        a.text("name"),
+        fields,
+        Json {
+            url: a.text("web_url"),
+            hostname: a.text("hostname"),
+            ipAddress: a.text("ip_address")
+        },
+        "",
+        "",
+        a.text("created_at")
+    )
+}
+
+export func mapCluster(accountId: string, c: Json, extra: Json) Json {
+    var fields = Json {
+        name: c.text("name"),
+        description: c.text("description"),
+        emoji: c.text("emoji"),
+        color: c.text("color"),
+        defaultQueueId: c.text("default_queue_id"),
+        clusterId: c.text("id"),
+        createdAt: toIso(c.text("created_at"))
+    }
+    if c.get("hosted_git_mirror_enabled").kind() == "boolean" {
+        fields = fields.set("hostedGitMirror", c.get("hosted_git_mirror_enabled"))
+    }
+    if c.get("hosted_container_cache_enabled").kind() == "boolean" {
+        fields = fields.set("hostedContainerCache", c.get("hosted_container_cache_enabled"))
+    }
+    if c.text("graphql_id") != "" {
+        fields = fields.set("graphqlId", c.get("graphql_id"))
+    }
+    if extra.kind() == "object" {
+        if extra.get("queueCount").kind() == "number" { fields = fields.set("queueCount", extra.get("queueCount")) }
+        if extra.get("agentCount").kind() == "number" { fields = fields.set("agentCount", extra.get("agentCount")) }
+        if extra.get("defaultQueueKey").kind() == "string" { fields = fields.set("defaultQueue", extra.get("defaultQueueKey")) }
+    }
+    return makeInstance(
+        accountId,
+        "cluster",
+        c.text("id"),
+        c.text("name"),
+        fields,
+        Json {
+            clusterId: c.text("id"),
+            url: c.text("web_url"),
+            graphqlId: c.text("graphql_id")
+        },
+        "",
+        "",
+        c.text("created_at")
+    )
+}
+
+export func mapQueue(accountId: string, clusterId: string, q: Json, extra: Json) Json {
+    hostedAgents := q.get("hosted_agents")
+    shape := hostedAgents.kind() == "object" ? hostedAgents.get("instance_shape") : Json {}
+    hasShape := shape.kind() == "object" && shape.keys().length > 0
+    isHosted := q.get("hosted").kind() == "boolean" ? q.flag("hosted") : hasShape
+    cName := extra.kind() == "object" ? extra.text("clusterName") : ""
+    qKey := q.text("key")
+
+    var fields = Json {
+        key: qKey,
+        description: q.text("description"),
+        hosted: isHosted,
+        instanceShape: shape.kind() == "object" ? shape.text("name") : "",
+        dispatchPaused: q.flag("dispatch_paused"),
+        pausedAt: toIso(q.text("dispatch_paused_at")),
+        retryAgentAffinity: q.text("retry_agent_affinity") != "" ? q.text("retry_agent_affinity") : "prefer-warmest",
+        clusterId,
+        queueId: q.text("id")
+    }
+    if shape.kind() == "object" {
+        if shape.get("cpu").kind() == "number" { fields = fields.set("vcpus", shape.get("cpu")) }
+        if shape.get("memory").kind() == "number" { fields = fields.set("memoryGb", shape.get("memory")) }
+    }
+    if q.get("dispatch_paused_note").kind() == "string" {
+        fields = fields.set("pausedNote", q.get("dispatch_paused_note"))
+    }
+    if extra.kind() == "object" {
+        if extra.get("agentCount").kind() == "number" { fields = fields.set("agentCount", extra.get("agentCount")) }
+        if cName != "" { fields = fields.set("clusterName", jsonValue(cName)) }
+        if extra.text("clusterGraphqlId") != "" { fields = fields.set("clusterGraphqlId", jsonValue(extra.text("clusterGraphqlId"))) }
+    }
+    if q.text("graphql_id") != "" { fields = fields.set("graphqlId", q.get("graphql_id")) }
+
+    return makeInstance(
+        accountId,
+        "queue",
+        clusterId + "/" + q.text("id"),
+        cName != "" ? qKey + " (" + cName + ")" : qKey,
+        fields,
+        Json {
+            key: qKey,
+            queueId: q.text("id"),
+            url: q.text("web_url")
+        },
+        "cluster",
+        clusterId,
+        q.text("created_at")
+    )
+}
+
+export func mapAgentToken(accountId: string, clusterId: string, t: Json, clusterName: string) Json {
+    createdByObj := t.get("created_by")
+    createdBy := createdByObj.kind() == "object" ? (createdByObj.text("name") != "" ? createdByObj.text("name") : createdByObj.text("email")) : ""
+    var fields = Json {
+        description: t.text("description"),
+        allowedIpAddresses: t.text("allowed_ip_addresses"),
+        expiresAt: toIso(t.text("expires_at")),
+        createdBy,
+        createdAt: toIso(t.text("created_at")),
+        clusterId,
+        tokenId: t.text("id")
+    }
+    if clusterName != "" { fields = fields.set("clusterName", jsonValue(clusterName)) }
+    return makeInstance(
+        accountId,
+        "agent-token",
+        clusterId + "/" + t.text("id"),
+        t.text("description") != "" ? t.text("description") : t.text("id"),
+        fields,
+        Json { tokenId: t.text("id") },
+        "cluster",
+        clusterId,
+        t.text("created_at")
+    )
+}
+
+export func mapSecret(accountId: string, clusterId: string, s: Json, clusterName: string) Json {
+    var fields = Json {
+        key: s.text("key"),
+        description: s.text("description"),
+        policy: s.text("policy"),
+        lastReadAt: toIso(s.text("last_read_at")),
+        updatedAt: toIso(s.text("updated_at")),
+        createdAt: toIso(s.text("created_at")),
+        clusterId,
+        secretId: s.text("id")
+    }
+    if clusterName != "" { fields = fields.set("clusterName", jsonValue(clusterName)) }
+    return makeInstance(
+        accountId,
+        "cluster-secret",
+        clusterId + "/" + s.text("id"),
+        s.text("key"),
+        fields,
+        Json { key: s.text("key") },
+        "cluster",
+        clusterId,
+        s.text("created_at")
+    )
+}
+
+export func mapSchedule(accountId: string, pipelineSlug: string, s: Json, pipelineGraphqlId: string) Json {
+    enabled := s.get("enabled").kind() == "boolean" ? s.flag("enabled") : true
+    var fields = Json {
+        label: s.text("label"),
+        cronline: s.text("cronline"),
+        branch: s.text("branch"),
+        commit: s.text("commit") != "" ? s.text("commit") : "HEAD",
+        message: s.text("message"),
+        env: envToLines(s.get("env")),
+        enabled,
+        nextBuildAt: toIso(s.text("next_build_at")),
+        failedAt: toIso(s.text("failed_at")),
+        pipelineSlug,
+        scheduleId: s.text("id")
+    }
+    if s.get("failed_message").kind() == "string" {
+        fields = fields.set("failedMessage", s.get("failed_message"))
+    }
+    if pipelineGraphqlId != "" {
+        fields = fields.set("pipelineGraphqlId", jsonValue(pipelineGraphqlId))
+    }
+    if s.text("graphql_id") != "" {
+        fields = fields.set("graphqlId", s.get("graphql_id"))
+    }
+    return makeInstance(
+        accountId,
+        "schedule",
+        pipelineSlug + "/" + s.text("id"),
+        s.text("label") != "" ? s.text("label") : s.text("cronline"),
+        fields,
+        Json { scheduleId: s.text("id") },
+        "pipeline",
+        pipelineSlug,
+        s.text("created_at")
+    )
+}
+
+export func countSteps(yaml: string) Json {
+    if yaml == "" { return jsonValue(null) }
+    lines := split(yaml, "\n")
+    var start = -1
+    var idx = 0
+    for idx < lines.length {
+        if testPattern("^steps:\\s*$", "", lines[idx]) {
+            start = idx
+            break
+        }
+        idx = idx + 1
+    }
+    if start < 0 { return jsonValue(null) }
+    var indent = -1
+    var count = 0
+    var j = start + 1
+    for j < lines.length {
+        line := lines[j]
+        if testPattern("^\\S", "", line) { break }
+        matches := findMatches("^(\\s*)-\\s", "", line).list()
+        if matches.length > 0 && matches[0].list().length > 1 {
+            width := len(matches[0].list()[1].asText())
+            if indent < 0 { indent = width }
+            if width == indent { count = count + 1 }
+        }
+        j = j + 1
+    }
+    return jsonValue(count)
+}
+
+export func mapTemplate(accountId: string, t: Json) Json {
+    cfg := t.text("configuration")
+    var fields = Json {
+        name: t.text("name"),
+        description: t.text("description"),
+        available: t.flag("available"),
+        updatedAt: toIso(t.text("updated_at")),
+        templateUuid: t.text("uuid")
+    }
+    steps := countSteps(cfg)
+    if steps.kind() == "number" { fields = fields.set("stepCount", steps) }
+    if t.get("configuration").kind() == "string" { fields = fields.set("configuration", t.get("configuration")) }
+    if t.text("graphql_id") != "" { fields = fields.set("graphqlId", t.get("graphql_id")) }
+    return makeInstance(
+        accountId,
+        "pipeline-template",
+        t.text("uuid"),
+        t.text("name"),
+        fields,
+        Json {
+            templateUuid: t.text("uuid"),
+            url: t.text("web_url"),
+            graphqlId: t.text("graphql_id")
+        },
+        "",
+        "",
+        t.text("created_at")
+    )
+}
+
+export func mapSuite(accountId: string, s: Json, stats: Json) Json {
+    var fields = Json {
+        name: s.text("name"),
+        slug: s.text("slug"),
+        defaultBranch: s.text("default_branch"),
+        applicationName: s.text("application_name"),
+        emoji: s.text("emoji"),
+        color: s.text("color"),
+        suiteId: s.text("id")
+    }
+    if stats.kind() == "object" && stats.get("flakyCount").kind() == "number" {
+        fields = fields.set("flakyTests", stats.get("flakyCount"))
+    }
+    if s.text("graphql_id") != "" { fields = fields.set("graphqlId", s.get("graphql_id")) }
+    return makeInstance(
+        accountId,
+        "test-suite",
+        s.text("slug"),
+        s.text("name"),
+        fields,
+        Json {
+            slug: s.text("slug"),
+            suiteId: s.text("id"),
+            url: s.text("web_url")
+        },
+        "",
+        "",
+        ""
+    )
+}
+
+export func mapTest(accountId: string, suiteSlug: string, t: Json) Json {
+    byResult := t.get("executions_count_by_result")
+    scope := t.text("scope")
+    tName := t.text("name")
+    fullName := scope != "" ? scope + " " + tName : tName
+    display := len(fullName) > 90 ? substring(fullName, 0, 87) + "..." : fullName
+    var labels: string[] = []
+    for item in t.rows("labels") {
+        l := item.asText()
+        if l != "" { labels.push(l) }
+    }
+    var fields = Json {
+        name: tName,
+        scope,
+        location: t.text("location"),
+        state: t.text("state") != "" ? t.text("state") : "enabled",
+        labels: join(labels, ", "),
+        suiteSlug,
+        testId: t.text("id")
+    }
+    if t.get("reliability").kind() == "number" {
+        fields = fields.set("reliability", jsonValue(round(t.num("reliability") * 1000) / 10))
+    }
+    if t.get("executions_count").kind() == "number" {
+        fields = fields.set("executions", t.get("executions_count"))
+    }
+    if byResult.kind() == "object" {
+        if byResult.get("failed").kind() == "number" { fields = fields.set("failed", byResult.get("failed")) }
+        if byResult.get("passed").kind() == "number" { fields = fields.set("passed", byResult.get("passed")) }
+    }
+    if t.get("duration_avg").kind() == "number" {
+        fields = fields.set("durationAvgSecs", t.get("duration_avg"))
+    }
+    if t.get("duration_max").kind() == "number" {
+        fields = fields.set("durationMaxSecs", t.get("duration_max"))
+    }
+    return makeInstance(
+        accountId,
+        "test",
+        suiteSlug + "/" + t.text("id"),
+        display,
+        fields,
+        Json {
+            url: t.text("web_url"),
+            testId: t.text("id")
+        },
+        "test-suite",
+        suiteSlug,
+        ""
+    )
+}

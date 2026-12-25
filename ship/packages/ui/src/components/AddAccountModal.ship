@@ -1,0 +1,444 @@
+import { ConnectProvider, ConnectedProvider } from "./accounts/Connection"
+import { connectionPayload } from "./accounts/oauth"
+import { AccountPicker, ProviderChoices, accountReferences } from "./AccountChoices"
+import { AccountRow } from "@infrawrench/ship-ui-core/models"
+import { AccountChecks } from "./AccountChecks"
+import { AccountRegion } from "./AccountRegion"
+import { AccountProducts, hasChoice, chosenIds, offeredApps, accountOptions } from "./AccountProducts"
+import { jsonSubArray, jsonQuote } from "std/json"
+import { trim } from "std/str"
+import { openExternalUrl } from "std/app"
+import { findPlugin, pluginLogoSvg, searchPlugins, getPluginCredFields, getPluginPreflight } from "@infrawrench/ship-plugins"
+import { PluginCredField } from "@infrawrench/ship-plugins/credentials"
+
+export struct CredentialDraft {
+    key: string
+    value: string
+    revision: number
+}
+
+export func credentialDefaults(pluginId: string) CredentialDraft[] {
+    var out: CredentialDraft[] = []
+    for field in getPluginCredFields(pluginId) {
+        out.push(CredentialDraft { key: field.key, value: field.defaultValue, revision: 0 })
+    }
+    return out
+}
+
+export func editCredential(values: CredentialDraft[], key: string, value: string) CredentialDraft[] {
+    var out: CredentialDraft[] = []
+    for draft in values {
+        out.push(CredentialDraft {key: draft.key, value: draft.key == key ? value : draft.value, revision: draft.revision + (draft.key == key ? 1 : 0)})
+    }
+    return out
+}
+
+export func credentialValue(values: CredentialDraft[], key: string) string {
+    for draft in values {
+        if draft.key == key { return draft.value }
+    }
+    return ""
+}
+
+export func applyIdentity(values: CredentialDraft[], plugin: string, grant: Json, tokenKey: string) CredentialDraft[] {
+    var next = editCredential(values,tokenKey,"")
+    for field in getPluginCredFields(plugin) {
+        if !field.sensitive && grant.get(field.key).kind() == "string" {
+            next = editCredential(next,field.key,grant.text(field.key))
+        }
+    }
+    return next
+}
+
+func credentialsReady(fields: PluginCredField[], values: CredentialDraft[], connection: Json) bool {
+    for field in fields {
+        if connection.flag("fresh") && connection.text("key") == field.key { continue }
+        if !field.optional && field.defaultValue == "" && trim(credentialValue(values,field.key)) == "" { return false }
+    }
+    return true
+}
+
+func credentialPayload(fields: PluginCredField[], values: CredentialDraft[]) string {
+    var out = "{"
+    for field in fields {
+        value := trim(credentialValue(values,field.key))
+        if out != "{" { out = out + "," }
+        out = out + jsonQuote(field.key) + ":" + jsonQuote(value == "" ? field.defaultValue : value)
+    }
+    return out + "}"
+}
+
+export func credentialGroup(fields: PluginCredField[], advanced: bool) PluginCredField[] {
+    var out: PluginCredField[] = []
+    for field in fields {
+        if field.advanced == advanced { out.push(field) }
+    }
+    return out
+}
+
+func advancedPopulated(fields: PluginCredField[], values: CredentialDraft[]) bool {
+    for field in fields {
+        if trim(credentialValue(values,field.key)) != "" { return true }
+    }
+    return false
+}
+
+// Only the declared inputs invalidate a provider list. A per-field revision
+// keeps the secret itself out of both the reload key and component ids.
+func optionDependencies(options: string, drafts: CredentialDraft[], accountId: string, plugin: string, connection: Json) string {
+    demands := jsonSubArray(options,"dependsOn")
+    var key = "ready"
+    var matched = 0
+    for draft in drafts {
+        if hasChoice(demands,jsonQuote(draft.key)) {
+            if trim(draft.value) == "" {
+                isToken := draft.key == connection.text("key")
+                var stored = isToken && connection.flag("fresh")
+                if accountId != "" && !(isToken && connection.flag("manual")) {
+                    for field in getPluginCredFields(plugin) {
+                        if field.key == draft.key && field.sensitive { stored = true }
+                    }
+                }
+                if !stored { return "" }
+            }
+            key = key + ":" + draft.revision
+            matched = matched + 1
+        }
+    }
+    return matched == demands.length ? key : ""
+}
+
+export func CredentialField(
+    connection: Json, request: (action: string) => void,
+    scope: string,
+    accountId: string,
+    plugin: string,
+    desktop: bool,
+    org: string,
+    token: string,
+    accounts: AccountRow[],
+    drafts: CredentialDraft[],
+    payload: string,
+    field: PluginCredField,
+    value: string,
+    saving: bool,
+    edit: (key: string, value: string) => void,
+) {
+    useGrant := connection.flag("connected") && field.key == connection.text("key")
+    preserve := accountId != "" && field.sensitive && !(connection.flag("manual") && field.key == connection.text("key"))
+    return (
+        <div class="flex flex-col gap-1 shrink-0">
+            <span class="text-xs text-on-surface-tertiary">{field.label}</span>
+            {!useGrant && field.description != "" ? (
+                <span class="text-xs text-on-surface-faint whitespace-normal">{field.description}</span>
+            ) : <div class="hidden" />}
+            {!useGrant && field.helpUrl != "" ? (
+                <button class="flex items-center gap-1 text-xs text-info hover:text-info-strong" onClick={() => { openExternalUrl(field.helpUrl) }}>
+                    <span>{field.helpLabel}</span>
+                    <icon name="external-link" class="size-3" />
+                </button>
+            ) : <div class="hidden" />}
+            {useGrant ? (
+                <ConnectedProvider plugin={plugin} label={field.label} editing={accountId != ""} connection={connection} saving={saving} request={request} />
+            ) : field.providerOptions != "" ? (
+                <ProviderChoices accountId={accountId} scope={scope} plugin={plugin} desktop={desktop} org={org} token={token}
+                    credentials={payload} dependencies={optionDependencies(field.providerOptions,drafts,accountId,plugin,connection)}
+                    field={field} value={value} saving={saving} edit={edit} />
+            ) : field.reference != "" ? (
+                <AccountPicker scope={scope} fieldKey={field.key} label={field.label}
+                    options={accountReferences(accounts,field.reference)} value={value}
+                    multiple={false} empty="None (direct)" disabled={saving} change={edit} />
+            ) : field.regions != "" ? (
+                <AccountRegion scope={scope} fieldKey={field.key} label={field.label} data={field.regions} value={value} saving={saving} edit={edit} />
+            ) : field.multiline ? (
+                <textarea
+                    id={(accountId == "" ? "add-account-field-" : "edit-account-field-") + field.key}
+                    ariaLabel={field.label}
+                    rows={6}
+                    value={value}
+                    disabled={saving}
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder={preserve ? "Leave blank to keep current value" : field.placeholder}
+                    onInput={(v: string) => { edit(field.key,v) }}
+                    class="w-full bg-surface-overlay border border-border-strong rounded-lg px-3 py-2 text-xs font-mono text-on-surface-secondary h-28"
+                />
+            ) : (
+                <input
+                    id={(accountId == "" ? "add-account-field-" : "edit-account-field-") + field.key}
+                    ariaLabel={field.label}
+                    type={field.sensitive ? "password" : "text"}
+                    value={value}
+                    disabled={saving}
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder={preserve ? "Leave blank to keep current value" : field.placeholder}
+                    onInput={(v: string) => { edit(field.key,v) }}
+                    class="w-full bg-surface-overlay border border-border-strong rounded-lg px-3 py-2 text-sm text-on-surface-secondary"
+                />
+            )}
+        </div>
+    )
+}
+
+export func AddAccountModal(
+    connection: Json, request: (action: string) => void,
+    scope: string,
+    editRevision: number,
+    accounts: AccountRow[],
+    desktop: bool,
+    org: string,
+    token: string,
+    disabledProducts: string[],
+    selectedPluginId: string,
+    pluginSearch: string,
+    newAccountName: string,
+    credentials: CredentialDraft[],
+    saving: bool,
+    issue: string,
+    onSearchChange: (val: string) => void,
+    onSelectPlugin: (pluginId: string) => void,
+    onNameChange: (val: string) => void,
+    onCredentialChange: (session: string, key: string, value: string) => void,
+    onSave: (payload: string, options: string) => void,
+    onClose: () => void,
+) {
+    var advancedOverride = ""
+    var lastSelection = ""
+    var chosen: string[] = []
+    checks := getPluginPreflight(selectedPluginId)
+    offered := offeredApps(checks,disabledProducts)
+    accountKey := scope + selectedPluginId
+    selectionKey := accountKey + chosenIds(offered)
+    if lastSelection != selectionKey {
+        lastSelection = selectionKey
+        chosen = offered
+        advancedOverride = ""
+    }
+    pl := findPlugin(selectedPluginId)
+    allFields := getPluginCredFields(selectedPluginId)
+    fields := credentialPayload(allFields,credentials)
+    payload := connectionPayload(fields,connection,false)
+    regFields := credentialGroup(allFields,false)
+    advFields := credentialGroup(allFields,true)
+    showAdvanced := advancedOverride == "" ? advancedPopulated(advFields,credentials) : advancedOverride == "open"
+    ready := !saving && selectedPluginId != "" && trim(newAccountName) != "" && credentialsReady(allFields,credentials,connection) && connection.text("pending") == ""
+
+    return (
+        <div role="dialog" ariaModal ariaLabel={selectedPluginId == "" ? "Add account" : "Add " + pl.displayName + " account"} class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-8">
+            <div
+                class="absolute inset-0"
+                onClick={() => { onClose() }}
+            />
+            <div class="relative pointer-events-auto w-fit min-w-56 max-w-md max-h-full rounded-xl border border-border-strong bg-surface-raised flex flex-col overflow-hidden">
+                <div class="flex items-center justify-between px-5 py-4 border-b border-border shrink-0">
+                    <span class="text-sm font-semibold text-on-surface-secondary">
+                        {selectedPluginId == "" ? "Add account" : "Add " + pl.displayName + " account"}
+                    </span>
+                    <button
+                        ariaLabel="Close" class="h-4.5 flex items-center text-lg leading-none text-on-surface-faint hover:text-on-surface-tertiary"
+                        onClick={() => { onClose() }}
+                    >
+                        ×
+                    </button>
+                </div>
+
+                {selectedPluginId == "" ? (
+                    <div class="p-5 flex flex-col min-h-0 overflow-y-auto">
+                        <input autoFocus
+                            id="add-account-plugin-search" ariaLabel="Search plugins"
+                            value={pluginSearch}
+                            placeholder="Search plugins..."
+                            onInput={(v: string) => { onSearchChange(v) }}
+                            class="w-full bg-surface-overlay border border-border-strong rounded-lg px-3 py-2 text-sm text-on-surface-secondary mb-3"
+                        />
+                        <div class="flex flex-wrap gap-2 max-h-80 overflow-y-auto">
+                            {searchPlugins(pluginSearch).map((item) => (
+                                <button
+                                    class="flex items-center gap-2 px-3 py-2 rounded-md border border-border-strong hover:bg-surface-overlay"
+                                    onClick={() => { onSelectPlugin(item.id) }}
+                                >
+                                    <icon svg={pluginLogoSvg(item.id)} class="size-5 shrink-0" />
+                                    <span class="text-sm font-medium text-on-surface-secondary whitespace-nowrap">{item.displayName}</span>
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                ) : (
+                    <div id={accountKey + "-fields"} class="overflow-y-auto min-h-0 flex flex-col">
+                        <div class="p-5 flex flex-col gap-4 shrink-0">
+                            <div class="flex flex-col gap-1 shrink-0">
+                                <span class="text-xs text-on-surface-tertiary">Account name</span>
+                                <input
+                                    id="add-account-name" ariaLabel="Account name" disabled={saving}
+                                    value={newAccountName}
+                                    placeholder={"My " + pl.displayName + " account"}
+                                    onInput={(v: string) => { onNameChange(v) }}
+                                    class="w-full bg-surface-overlay border border-border-strong rounded-lg px-3 py-2 text-sm text-on-surface-secondary"
+                                />
+                            </div>
+
+                            {connection.flag("available") && !connection.flag("connected") ? (
+                                <ConnectProvider plugin={selectedPluginId} connection={connection} saving={saving} request={request} />
+                            ) : null}
+                            {regFields.map((field) => (
+                                <CredentialField connection={connection} request={request} accountId="" scope={accountKey} plugin={selectedPluginId} desktop={desktop} org={org} token={token}
+                                    accounts={accounts} drafts={credentials} payload={payload}
+                                    field={field} value={credentialValue(credentials,field.key)} saving={saving}
+                                    edit={(key: string, value: string) => { onCredentialChange(scope,key,value) }} />
+                            ))}
+                            {advFields.length > 0 ? (
+                                <div class="flex flex-col gap-3 shrink-0">
+                                    <button
+                                        class="flex self-start items-center gap-1 text-xs text-on-surface-tertiary hover:text-on-surface-secondary"
+                                        ariaExpanded={showAdvanced} ariaControls={accountKey + "-advanced"}
+                                        onClick={() => { advancedOverride = showAdvanced ? "closed" : "open" }}
+                                    >
+                                        <icon name={showAdvanced ? "chevron-down" : "chevron-right"} class="size-3" />
+                                        <span>Advanced options</span>
+                                    </button>
+                                    {showAdvanced ? (
+                                        <div id={accountKey + "-advanced"} class="flex flex-col gap-4">
+                                            {advFields.map((field) => (
+                                                <CredentialField connection={connection} request={request} accountId="" scope={accountKey} plugin={selectedPluginId} desktop={desktop} org={org} token={token}
+                                                    accounts={accounts} drafts={credentials} payload={payload}
+                                                    field={field} value={credentialValue(credentials,field.key)} saving={saving}
+                                                    edit={(key: string, value: string) => { onCredentialChange(scope,key,value) }} />
+                                            ))}
+                                        </div>
+                                    ) : <div class="hidden" />}
+                                </div>
+                            ) : <div class="hidden" />}
+                            {offered.length > 1 ? (
+                                <AccountProducts offered={offered} chosen={chosen} locked={saving} change={(ids: string[]) => { chosen = ids }} />
+                            ) : <div class="hidden" />}
+                            {checks != "" ? (
+                                <AccountChecks accountId="" scope={accountKey} editRevision={editRevision} desktop={desktop} org={org} token={token} plugin={selectedPluginId}
+                                    declaration={checks} byProduct={true} chosen={chosen} credentials={payload} canCheck={credentialsReady(allFields,credentials,connection) && connection.text("pending") == "" && !saving} />
+                            ) : <div class="hidden" />}
+                            {issue != "" ? (
+                                <span role="alert" class="text-xs text-danger whitespace-normal">{issue}</span>
+                            ) : <div class="hidden" />}
+                            <div class="flex gap-2 pt-1 shrink-0">
+                                <button
+                                    disabled={saving}
+                                    class="flex-1 px-3 py-2 text-sm text-on-surface-tertiary hover:text-on-surface-secondary border border-border-strong rounded-lg justify-center"
+                                    onClick={() => { if !saving { onSelectPlugin("") } }}
+                                >
+                                    Back
+                                </button>
+                                <button
+                                    disabled={!ready}
+                                    class={ready ? "flex-1 px-3 py-2 text-sm font-medium bg-accent hover:bg-accent-hover text-on-accent rounded-lg justify-center" : "flex-1 px-3 py-2 text-sm font-medium bg-accent/50 text-on-accent/90 rounded-lg justify-center"}
+                                    onClick={() => { if ready { onSave(connectionPayload(fields,connection,true),accountOptions(checks,chosen)) } }}
+                                >
+                                    {saving ? "Saving..." : "Add account"}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { contains } from "std/str"
+    import { readJson } from "std/json"
+    import { authorizationResult, connectionState } from "./accounts/oauth"
+
+    [test]
+    func plugin_search_and_fresh_credential_defaults_match_picker() {
+        matched := searchPlugins("amazon WEB")
+        assertEq(matched.length, 1)
+        assertEq(matched[0].id, "aws")
+        assertEq(searchPlugins(" Amazon Web").length, 0)
+
+        source := credentialDefaults("aws")
+        edited := editCredential(source, "region", "us-east-2")
+
+        var foundRegion = false
+        var foundSecret = false
+        for field in edited {
+            if field.key == "region" {
+                foundRegion = true
+                assertEq(field.value, "us-east-2")
+                assertEq(field.revision, 1)
+            }
+            if field.key == "secretAccessKey" {
+                foundSecret = true
+                assertEq(field.revision, 0)
+            }
+        }
+        assert(foundRegion)
+        assert(foundSecret)
+        assertEq(credentialValue(source, "region"), "us-east-1")
+
+        fresh := credentialDefaults("aws")
+        assertEq(fresh.length, source.length)
+        var i = 0
+        for i < source.length {
+            assertEq(fresh[i].key, source[i].key)
+            assertEq(fresh[i].value, source[i].value)
+            assertEq(fresh[i].revision, source[i].revision)
+            i = i + 1
+        }
+    }
+
+    [test]
+    func no_secrets_enter_interactive_draft_and_only_save_includes_sealed_grant() {
+        catalog := Json {
+            github: Json { oauth: Json { access: "read-only", tokenField: "token" } }
+        }
+        credentials := Json {
+            "__oauth": "sealed-fixture",
+            token: "temporary-fixture",
+            owner: "org",
+            host: "github.com",
+        }
+        callback := Json {
+            "type": "infrawrench:provider-oauth",
+            "ok": true,
+            pluginId: "github",
+            credentials,
+            accountName: "Team ✈️",
+        }
+        reply := authorizationResult(Json { message: callback }, false, "github", "", "token")
+        state := connectionState(catalog, "github", "reconnect_required", reply)
+        assertEq(state.flag("connected"), true)
+        assertEq(state.flag("broken"), false)
+        assertEq(state.flag("fresh"), true)
+
+        draft := applyIdentity(credentialDefaults("github"), "github", credentials, "token")
+        assertEq(credentialValue(draft, "owner"), "org")
+        for row in draft {
+            assert(!contains(row.value, "fixture"))
+            assert(!contains(row.key, "fixture"))
+        }
+
+        changed := Json { token: "", owner: "edited", "__oauth": "wrong" }.encode()
+        preview := readJson(connectionPayload(changed, state, false))
+        expectedPreview := Json {
+            host: "github.com",
+            token: "temporary-fixture",
+            owner: "edited",
+        }
+        assert(preview.equivalent(expectedPreview))
+
+        saved := readJson(connectionPayload(changed, state, true))
+        expectedSaved := Json {
+            host: "github.com",
+            token: "temporary-fixture",
+            owner: "edited",
+            "__oauth": "sealed-fixture",
+        }
+        assert(saved.equivalent(expectedSaved))
+
+        manual := connectionState(catalog, "github", "connected", Json { manual: true })
+        manualPayload := readJson(connectionPayload(changed, manual, true))
+        assert(manualPayload.equivalent(Json { token: "", owner: "edited" }))
+    }
+}

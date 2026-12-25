@@ -1,0 +1,203 @@
+import { configView } from "./config"
+import { sleep } from "std/time"
+import { jsonField, jsonStrings } from "std/json"
+import { orgRequest } from "../organization"
+import { primary, secondary } from "../migration/Common"
+import { reportRows, reportPath, reportOptions, saveReport, exportReport, reportDialog, reportSelection } from "./model"
+import { ReportTable, PageControls } from "./Table"
+
+func Actions(saved: string, view: string, selection: string, dirty: bool, saving: bool, exporting: bool,
+    back: () => void, action: (name: string) => void) {
+    title := jsonField(saved,"name")
+    count := jsonStrings(selection).length
+    filters := jsonField(view,"filterCount")
+    return (
+        <div class="mb-3 flex flex-wrap items-center gap-2 shrink-0">
+            <button class={secondary()} onClick={back}>Back to reports</button>
+            <span role="heading" class="flex-1 min-w-0 truncate text-lg font-semibold text-on-surface">{title == "" ? "New resource report" : title}</span>
+            {count > 0 ? (
+                <button class={secondary()} onClick={() => { action("migration") }}>{"Estimate migration (" + count + ")"}</button>
+            ) : null}
+            <button class={secondary()} onClick={() => { action("columns") }}>Columns</button>
+            <button class={secondary()} onClick={() => { action("filters") }}>{filters == "0" ? "Filters" : "Filters (" + filters + ")"}</button>
+            <button class={secondary()} disabled={exporting} onClick={() => { action("csv") }}>{exporting ? "Exporting…" : "Export CSV"}</button>
+            {saved != "" ? (
+                <div class="flex gap-2">
+                    <button class={secondary()} onClick={() => { action("share") }}>Share</button>
+                    <button class={secondary()} disabled={saving} onClick={() => { action("details") }}>Details</button>
+                    <button class={secondary()} disabled={saving} onClick={() => { action("delete") }}>Delete</button>
+                </div>
+            ) : null}
+            <button class={primary()} disabled={!dirty || saving} onClick={() => { action(saved == "" ? "details" : "save") }}>{saved == "" ? "Save report" : "Save"}</button>
+        </div>
+    )
+}
+
+export func ReportDetail(org: string, token: string, id: string, scope: string, update: string, back: () => void,
+    open: (path: string, title: string) => void, modal: (kind: string, data: string) => void) {
+    var loaded = ""
+    var saved = ""
+    var original = ""
+    var view = ""
+    var draft = ""
+    var applied = ""
+    var changed = ""
+    var choices = ""
+    var choiceKey = ""
+    var result = ""
+    var offset = 0
+    var selected = "[]"
+    var request = ""
+    var running = false
+    var revision = 0
+    var saving = false
+    var exporting = false
+    var issue = ""
+    var runError = ""
+    var loadError = ""
+    var pending = ""
+    oid := org
+    tok := token
+    current := scope
+    if loaded != scope {
+        loaded = scope
+        saved = ""
+        original = ""
+        view = ""
+        draft = ""
+        applied = ""
+        choices = ""
+        choiceKey = ""
+        result = ""
+        offset = 0
+        selected = "[]"
+        request = ""
+        running = false
+        saving = false
+        exporting = false
+        issue = ""
+        runError = ""
+        loadError = ""
+        pending = ""
+        changed = update
+        spawn (() => {
+            data := id == "" ? "" : orgRequest(oid,tok,"GET",reportPath(id),"")
+            if loaded != current { return }
+            if jsonField(data,"error") != "" { loadError = jsonField(data,"error"); return }
+            next := configView(jsonField(data,"config"))
+            if loaded != current { return }
+            loadError = jsonField(next,"error")
+            saved = data
+            original = jsonField(next,"config")
+            draft = original
+            applied = original
+            view = next
+        })()
+    }
+    if changed != update {
+        changed = update
+        if jsonField(update,"scope") == scope {
+            draft = jsonField(update,"config")
+            offset = 0
+        }
+    }
+    if draft != "" && applied != draft {
+        applied = draft
+        offset = 0
+        running = true
+        nextConfig := draft
+        spawn (() => {
+            next := configView(nextConfig)
+            if loaded != current || draft != nextConfig { return }
+            issue = jsonField(next,"error")
+            if issue != "" { running = false; return }
+            view = next
+            request = ""
+        })()
+    }
+    config := jsonField(view,"config")
+    types := jsonField(view,"types")
+    optionsKey := scope + "/" + types
+    if config != "" && choiceKey != optionsKey {
+        choiceKey = optionsKey
+        spawn (() => {
+            data := reportOptions(oid,tok,types)
+            if choiceKey == optionsKey { choices = data }
+        })()
+    }
+    key := config + "/" + offset
+    if config != "" && key != request {
+        request = key
+        running = true
+        revision = revision + 1
+        page := offset
+        sequence := revision
+        spawn (() => {
+            sleep(200)
+            if loaded != current || sequence != revision { return }
+            data := reportRows(oid,tok,config,page)
+            if loaded != current || sequence != revision { return }
+            runError = jsonField(data,"error")
+            if runError == "" { result = data }
+            running = false
+        })()
+    }
+    if pending != "" {
+        action := pending
+        pending = ""
+        record := saved
+        name := jsonField(record,"name")
+        if action == "save" || action == "csv" {
+            issue = ""
+            if action == "csv" {
+                exporting = true
+                spawn (() => {
+                    failure := exportReport(oid,tok,config,name)
+                    if loaded != current { return }
+                    issue = failure
+                    exporting = false
+                })()
+            } else {
+                saving = true
+                spawn (() => {
+                    answer := saveReport(oid,tok,id,config,name,jsonField(record,"description"),jsonField(record,"folderId"))
+                    if loaded != current { return }
+                    saving = false
+                    issue = jsonField(answer,"error")
+                    if issue == "" { saved = answer; original = config }
+                })()
+            }
+        } else if action == "migration" {
+            modal("migration",reportSelection(selected))
+        } else if action == "share" {
+            modal("report-share",record)
+        } else {
+            payload := reportDialog(config,record,choices,scope)
+            modal("report-" + action,payload)
+        }
+    }
+    return (
+        <div class="flex flex-col shrink-0">
+            {loadError != "" ? (
+                <div class="flex flex-col items-start gap-4">
+                    <button class={secondary()} onClick={back}>Back to reports</button>
+                    <span role="alert" class="text-sm text-danger whitespace-normal">{loadError}</span>
+                </div>
+            ) : config == "" ? (<span class="text-sm text-on-surface-faint">Loading report…</span>) : (
+                <div class="flex flex-col shrink-0">
+                    <Actions saved={saved} view={view} selection={selected} dirty={saved == "" || config != original}
+                        saving={saving} exporting={exporting} back={back} action={(name: string) => { pending = name }} />
+                    {jsonField(saved,"description") != "" ? (<span class="mb-2 text-sm text-on-surface-secondary whitespace-normal">{jsonField(saved,"description")}</span>) : null}
+                    {issue != "" ? (<span role="alert" class="mb-3 text-sm text-danger whitespace-normal">{issue}</span>) : null}
+                    {jsonField(result,"note") != "" ? (<span class="mb-3 text-xs text-on-surface-faint whitespace-normal">{jsonField(result,"note")}</span>) : null}
+                    {runError != "" ? (<span role="alert" class="mb-3 text-sm text-danger whitespace-normal">{runError}</span>) : null}
+                    <ReportTable view={view} result={result} selection={selected} running={running} open={open}
+                        configure={(next: string) => { draft = next }} change={(ids: string) => { selected = ids }} />
+                    <PageControls view={view} result={result} offset={offset} running={running}
+                        configure={(next: string) => { draft = next }} go={(page: number) => { offset = page }} />
+                    {jsonField(result,"warning") != "" ? (<span class="mt-2 text-xs text-warning whitespace-normal">{jsonField(result,"warning")}</span>) : null}
+                </div>
+            )}
+        </div>
+    )
+}

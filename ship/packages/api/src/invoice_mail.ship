@@ -1,0 +1,141 @@
+import { Bytes, utf8 } from "std/bytes"
+import { includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { fixed } from "std/math"
+import { join, toLower, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { ApiServices } from "./types"
+import { termsText } from "./billing_profiles"
+import { cellText } from "./cost_files"
+import { Enclosure, appUrl, emailConfigured, escapeHtml, sendEmailWith } from "./deliver"
+import { invoiceFile } from "./invoice_pdf"
+
+// An invoice as a spreadsheet, and the email that carries it.
+
+export func invoiceCsv(invoice: Json) string {
+    number := invoice.text("number") != "" ? invoice.text("number") : "(draft)"
+    b := invoice.get("billing")
+    derivation := invoice.get("derivation")
+    head := [jsonValue(number), invoice.get("managedAccountName"), invoice.get("periodFrom"), invoice.get("periodTo")]
+    issued := b.text("issueDate") != "" ? b.text("issueDate") : (invoice.text("issuedAt") != "" ? invoice.text("issuedAt").slice(0, 10) : "")
+    tail := [
+        b.text("legalName") != "" ? b.get("legalName") : invoice.get("managedAccountName"), b.get("taxId"), b.get("poNumber"), jsonValue(issued), b.get("dueDate"),
+        jsonValue(termsText(b.get("paymentTermsDays")))
+    ]
+    var out = ["invoice_number,customer,period_from,period_to,line_kind,line_label,collected_currency,collected,adjustment,adjusted,rate,rate_date,rate_source,rate_effective_from,invoice_currency,billed,bill_to,tax_id,po_number,issue_date,due_date,payment_terms"]
+    push := (middle: Json[]) => {
+        var cells: string[] = []
+        for part in [head, middle, tail] { for value in part { cells.push(cellText(value)) } }
+        out.push(join(cells, ","))
+    }
+    none := jsonValue(null)
+    for line in invoice.rows("lines") {
+        var source = none
+        var since = none
+        for r in derivation.rows("rates") {
+            if r.text("currency") == line.text("currency") && line.text("currency") != invoice.text("currency") {
+                source = r.text("source") != "" ? r.get("source") : jsonValue("manual")
+                since = r.get("effectiveFrom")
+            }
+        }
+        push([
+            line.get("kind"), line.get("label"), line.get("currency"), line.get("collected"), line.get("adjustment"), line.get("adjusted"), line.get("rate"),
+            derivation.get("rateDate"), source, since, invoice.get("currency"), line.get("billed")
+        ])
+    }
+    billed := invoice.get("totals").get("billed")
+    for code in billed.keys() {
+        push([jsonValue("total"), jsonValue("Invoice total"), none, none, none, none, none, derivation.get("rateDate"), none, none, jsonValue(code), billed.get(code)])
+    }
+    return join(out, "\n") + "\n"
+}
+
+func totalText(invoice: Json) string {
+    billed := invoice.get("totals").get("billed")
+    currency := invoice.text("currency")
+    var parts: string[] = []
+    for code in sorted(billed.keys(), (a: string, b: string) => a == currency ? -1 : (b == currency ? 1 : compareLabels(a, b))) {
+        if billed.num(code) != 0 { parts.push(fixed(billed.num(code), 2) + " " + code) }
+    }
+    return parts.length > 0 ? join(parts, " + ") : "0 " + currency
+}
+
+func linesOf(invoice: Json, org: string) string[] {
+    number := invoice.text("number") != "" ? invoice.text("number") : "(draft)"
+    b := invoice.get("billing")
+    derivation := invoice.get("derivation")
+    var out = [
+        "Invoice " + number + " for " + invoice.text("managedAccountName"),
+        "Period " + invoice.text("periodFrom") + " to " + invoice.text("periodTo") + ", on the " + derivation.text("costBasis") + " cost basis.",
+        "Total due: " + totalText(invoice)
+    ]
+    terms := termsText(b.get("paymentTermsDays"))
+    if b.text("dueDate") != "" { out.push("Payment due by " + b.text("dueDate") + (terms != "" ? " (" + terms + ")" : "") + ".") }
+    if b.text("poNumber") != "" { out.push("PO number: " + b.text("poNumber")) }
+    var rates: string[] = []
+    for r in derivation.rows("rates") { rates.push(r.text("currency") + " × " + r.num("rate")) }
+    if rates.length > 0 { out.push("Converted at the rates stated for " + derivation.text("rateDate") + ": " + join(rates, ", ")) }
+    if invoice.text("notes") != "" { out.push(invoice.text("notes")) }
+    out.push("The attached " + invoiceFile(invoice, "csv") + " carries the full derivation: what each cost centre collected, what the billing rules added, the exchange rate and the day it was read, and the invoiced figure: every column needed to check the arithmetic.")
+    if org != "" { out.push("Sent by " + org + " via Infrawrench.") }
+    return out
+}
+
+func htmlOf(lines: string[], url: string) string {
+    var body: string[] = []
+    for i, line := range lines {
+        text := i == 0 || i == 2 ? "<strong>" + escapeHtml(line) + "</strong>" : escapeHtml(line)
+        body.push("<p style=\"margin:0 0 12px;\">" + text + "</p>")
+    }
+    open := "<div style=\"font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5;color:#1f2937;max-width:640px;\">"
+    button := url == "" ? "" : "<p style=\"margin:24px 0 0;\"><a href=\"" + escapeHtml(url) + "\" style=\"display:inline-block;padding:10px 16px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;\">View this invoice</a></p>\n"
+    return open + "\n" + join(body, "\n") + "\n" + button + "</div>"
+}
+
+func outcomeOf(attempted: number, delivered: number, bad: string[]) Json {
+    none := jsonValue(null)
+    if attempted == 0 {
+        why := bad.length > 0
+            ? "This customer's contact email holds no usable address (" + join(bad, ", ") + "). Fix it on the customer, then send again."
+            : "This customer has no contact email, so there was nowhere to send the invoice. Add one on the customer, then send again."
+        return Json { status: "no_targets", delivered: 0, error: why }
+    }
+    if delivered == 0 {
+        why := emailConfigured()
+            ? "None of the " + attempted + " recipient(s) could be reached. See the server logs for the per-address error, fix it, and send again. Nothing was delivered, so nothing is duplicated."
+            : "This deployment has no mail provider configured (MAILGUN_API_KEY, MAILGUN_DOMAIN, EMAIL_FROM), so nothing was sent. The invoice is still recorded as issued."
+        return Json { status: "failed", delivered: 0, error: why }
+    }
+    if delivered < attempted {
+        return Json { status: "partial", delivered, error: "Delivered to " + delivered + " of " + attempted + " recipients; the rest failed. Not retried automatically: that would put a second copy of this bill in the inboxes that already have it. Fix the failing address and use “Send again” if the customer needs another copy." }
+    }
+    skipped := "Delivered to all " + delivered + " usable recipient(s). " + bad.length + " entry in the customer's contact email is not an address and was skipped: " + join(bad, ", ") + "."
+    return Json { status: "succeeded", delivered, error: bad.length > 0 ? jsonValue(skipped) : none }
+}
+
+// Gives {status, recipients, delivered, error}.
+export func mailInvoice(services: ApiServices, orgId: string, org: string, invoice: Json, to: string[], pdf: Bytes, attempt: number, log: (string) => void) Json {
+    var good: string[] = []
+    var bad: string[] = []
+    for raw in to {
+        email := toLower(trim(raw))
+        if email == "" { continue }
+        if email.length > 320 || !testPattern("^[^\\s@,;]+@[^\\s@,;.]+(\\.[^\\s@,;.]+)+$", "", email) { bad.push(trim(raw)) } else if !includes(good, email) { good.push(email) }
+    }
+    number := invoice.text("number") != "" ? invoice.text("number") : "(draft)"
+    lines := linesOf(invoice, org)
+    url := appUrl(services, "/org/" + orgId + "/invoices/" + invoice.text("id"))
+    var files = [Enclosure { name: invoiceFile(invoice, "csv"), contentType: "text/csv; charset=utf-8", content: utf8(invoiceCsv(invoice)) }]
+    if pdf.present() { files.push(Enclosure { name: invoiceFile(invoice, "pdf"), contentType: "application/pdf", content: pdf }) }
+    text := join(lines, "\n\n") + (url != "" ? "\n\nView it online: " + url : "")
+    var delivered = 0
+    for address in good {
+        problem := sendEmailWith(services, {
+            to: address, subject: (org != "" ? org + ": " : "") + "Invoice " + number + " · " + invoice.text("periodFrom") + " to " + invoice.text("periodTo"),
+            text, html: htmlOf(lines, url), traceKey: "invoice:" + invoice.text("id") + ":" + attempt + ":" + address, unsubscribe: ""
+        }, files)
+        if problem == "" { delivered = delivered + 1 } else { log(address + ": " + problem) }
+    }
+    return outcomeOf(good.length, delivered, bad).set("recipients", jsonValue(good))
+}

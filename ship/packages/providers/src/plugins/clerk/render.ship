@@ -1,0 +1,594 @@
+import { jsonValue, readJson } from "std/json"
+import { endsWith, stripSuffix } from "std/str"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+export func metricsDefaultRangeMs() number {
+    return 1209600000
+}
+
+func dashboardUrl() string {
+    return "https://dashboard.clerk.com"
+}
+
+func stashedList(resource: Json, key: string) Json[] {
+    raw := resource.get("resolvedOutputs").text(key)
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func prettyJson(text: string) string {
+    parsed := readJson(text != "" ? text : "{}")
+    if parsed.kind() == "missing" { return text }
+    return parsed.pretty()
+}
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { type: "refresh-resource" }
+    }
+}
+
+func openDashboardAction() Json {
+    return Json {
+        kind: "action",
+        label: "Open Clerk Dashboard",
+        action: Json { type: "open-url", url: dashboardUrl() }
+    }
+}
+
+func overviewSection(resource: Json, title: string, skip: string[], resourceTypes: Json[]) Json {
+    rawFields := resource.get("fields")
+    var filtered = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            if includes(skip, k) { continue }
+            filtered = filtered.set(k, rawFields.get(k))
+        }
+    }
+    rawItems := labeledFieldItems(filtered, resourceTypes, resource.text("resourceTypeId"))
+    var items: Json[] = []
+    for item in rawItems {
+        if endsWith(item.text("key"), " ID") {
+            items.push(item.set("copyable", jsonValue(true)))
+        } else {
+            items.push(item)
+        }
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [Json { kind: "key-value-list", items }]
+    }
+}
+
+func pluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var act = Json { type: "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func selectField(key: string, label: string, options: Json[]) Json {
+    var f = Json {
+        key,
+        label,
+        kind: "select",
+        required: true,
+        options
+    }
+    if options.length > 0 && options[0].text("id") != "" {
+        f = f.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return f
+}
+
+func promptAction(label: string, command: string, title: string, fields: Json[], danger: bool) Json {
+    var act = Json {
+        type: "prompt-nosql-command",
+        command,
+        title,
+        fields,
+        submitLabel: stripSuffix(label, "…")
+    }
+    if danger { act = act.set("danger", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func tableSection(title: string, columns: Json[], rows: Json[]) Json {
+    var wrappedRows: Json[] = []
+    for cells in rows {
+        wrappedRows.push(Json { cells })
+    }
+    return Json {
+        kind: "section",
+        title: title + " (" + rows.length + ")",
+        children: [
+            Json {
+                kind: "table",
+                columns,
+                rows: wrappedRows
+            }
+        ]
+    }
+}
+
+export func statusOf(resource: Json) Json {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "user" {
+        if f.flag("banned") { return Json { status: "error", label: "Banned" } }
+        if f.flag("locked") { return Json { status: "degraded", label: "Locked" } }
+        return Json { status: "healthy" }
+    }
+    if typeId == "enterprise-connection" {
+        if !f.flag("active") { return Json { status: "degraded", label: "Inactive" } }
+        expStr := f.text("idpCertificateExpiresAt")
+        if expStr != "" {
+            at := isoMillis(expStr)
+            if finite(at) && at <= now() {
+                return Json { status: "error", label: "IdP certificate expired" }
+            }
+        }
+        return Json { status: "healthy" }
+    }
+    if typeId == "invitation" {
+        st := f.text("status")
+        return Json {
+            status: st == "pending" ? "provisioning" : "info",
+            label: st
+        }
+    }
+    if typeId == "instance" {
+        return Json { status: "healthy", label: f.text("environmentType") }
+    }
+    return Json { status: "healthy" }
+}
+
+func statusDot(stObj: Json) Json {
+    var dot = Json {
+        kind: "status-dot",
+        status: stObj.text("status")
+    }
+    lbl := stObj.text("label")
+    if lbl != "" { dot = dot.set("label", jsonValue(lbl)) }
+    return dot
+}
+
+export func renderClerkSidebar(resource: Json) Json {
+    stObj := statusOf(resource)
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: statusDot(stObj)
+    }
+}
+
+func buildDetail(resource: Json, resourceTypes: Json[]) Json {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    dot := statusDot(statusOf(resource))
+    title := resource.text("displayName")
+
+    if typeId == "instance" {
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Clerk instance", f.text("environmentType")]),
+            sections: [overviewSection(resource, "Instance", [], resourceTypes)],
+            settingsEditor: Json {
+                tabLabel: "Restrictions",
+                description: "Sign-up restrictions, organization defaults and bot protection for this instance."
+            },
+            headerActions: [
+                refreshAction(),
+                pluginAction(
+                    "Enable webhooks",
+                    "enable-webhooks",
+                    "Create the Svix app that delivers this instance's webhooks? Do this once.",
+                    "Webhooks enabled. Use Get credentials to open the webhooks dashboard.",
+                    false
+                ),
+                openDashboardAction()
+            ]
+        }
+    }
+
+    if typeId == "user" {
+        sessions := stashedList(resource, "__sessions__")
+        memberships := stashedList(resource, "__memberships__")
+        orgs := stashedList(resource, "__orgOptions__")
+        roles := stashedList(resource, "__roleOptions__")
+
+        var memberOrgIds: string[] = []
+        for m in memberships { memberOrgIds.push(m.text("id")) }
+
+        var actions: Json[] = [refreshAction()]
+        if f.flag("banned") {
+            actions.push(pluginAction("Unban", "unban", "", "User unbanned.", false))
+        } else {
+            actions.push(pluginAction(
+                "Ban",
+                "ban",
+                "Ban this user? Their sessions end and they cannot sign in.",
+                "User banned.",
+                true
+            ))
+        }
+        if f.flag("locked") {
+            actions.push(pluginAction("Unlock", "unlock", "", "User unlocked.", false))
+        } else {
+            actions.push(pluginAction(
+                "Lock",
+                "lock",
+                "Lock this user out temporarily?",
+                "User locked.",
+                true
+            ))
+        }
+        if f.flag("twoFactorEnabled") {
+            actions.push(pluginAction(
+                "Reset MFA",
+                "disable-mfa",
+                "Remove every second factor this user enrolled?",
+                "MFA reset.",
+                true
+            ))
+        }
+        if sessions.length > 0 {
+            actions.push(pluginAction(
+                "Sign out everywhere",
+                "revoke-sessions",
+                "Revoke all of this user's active sessions?",
+                "Sessions revoked.",
+                true
+            ))
+            var sessionOpts: Json[] = []
+            for s in sessions {
+                lastAct := s.text("lastActive") != "" ? s.text("lastActive") : "?"
+                sessionOpts.push(Json {
+                    id: s.text("id"),
+                    label: s.text("id") + " (active " + lastAct + ")"
+                })
+            }
+            actions.push(promptAction(
+                "Revoke session…",
+                "revoke-session",
+                "Revoke one session",
+                [selectField("sessionId", "Session", sessionOpts)],
+                true
+            ))
+        }
+        var joinable: Json[] = []
+        for o in orgs {
+            if !includes(memberOrgIds, o.text("id")) { joinable.push(o) }
+        }
+        if joinable.length > 0 && roles.length > 0 {
+            actions.push(promptAction(
+                "Add to organization…",
+                "add-to-organization",
+                "Add to an organization",
+                [
+                    selectField("organizationId", "Organization", joinable),
+                    selectField("role", "Role", roles)
+                ],
+                false
+            ))
+        }
+        if memberships.length > 0 {
+            actions.push(promptAction(
+                "Remove from organization…",
+                "remove-from-organization",
+                "Remove from an organization",
+                [selectField("organizationId", "Organization", memberships)],
+                true
+            ))
+        }
+
+        var sessionRows: Json[] = []
+        for s in sessions {
+            sessionRows.push(Json {
+                id: s.text("id"),
+                lastActive: s.text("lastActive"),
+                expires: s.text("expires")
+            })
+        }
+        var membershipRows: Json[] = []
+        for m in memberships {
+            membershipRows.push(Json {
+                name: m.text("label"),
+                role: m.text("role")
+            })
+        }
+
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Clerk user", f.text("signInMethods")]),
+            sections: [
+                overviewSection(resource, "User", [], resourceTypes),
+                tableSection(
+                    "Active sessions",
+                    [
+                        Json { key: "id", label: "Session" },
+                        Json { key: "lastActive", label: "Last active" },
+                        Json { key: "expires", label: "Expires" }
+                    ],
+                    sessionRows
+                ),
+                tableSection(
+                    "Organizations",
+                    [
+                        Json { key: "name", label: "Organization" },
+                        Json { key: "role", label: "Role" }
+                    ],
+                    membershipRows
+                )
+            ],
+            headerActions: actions
+        }
+    }
+
+    if typeId == "organization" {
+        members := stashedList(resource, "__members__")
+        users := stashedList(resource, "__userOptions__")
+        roles := stashedList(resource, "__roleOptions__")
+        invitations := stashedList(resource, "__invitations__")
+
+        var memberIds: string[] = []
+        for m in members { memberIds.push(m.text("id")) }
+
+        var addable: Json[] = []
+        for u in users {
+            if !includes(memberIds, u.text("id")) { addable.push(u) }
+        }
+
+        var actions: Json[] = [refreshAction()]
+        if roles.length > 0 {
+            if addable.length > 0 {
+                actions.push(promptAction(
+                    "Add member…",
+                    "add-member",
+                    "Add a member",
+                    [
+                        selectField("userId", "User", addable),
+                        selectField("role", "Role", roles)
+                    ],
+                    false
+                ))
+            }
+            if members.length > 0 {
+                actions.push(promptAction(
+                    "Change role…",
+                    "change-role",
+                    "Change a member's role",
+                    [
+                        selectField("userId", "Member", members),
+                        selectField("role", "Role", roles)
+                    ],
+                    false
+                ))
+            }
+            actions.push(promptAction(
+                "Invite…",
+                "invite",
+                "Invite to this organization",
+                [
+                    Json { key: "email", label: "Email", kind: "text", required: true },
+                    selectField("role", "Role", roles)
+                ],
+                false
+            ))
+        }
+        if members.length > 0 {
+            actions.push(promptAction(
+                "Remove member…",
+                "remove-member",
+                "Remove a member",
+                [selectField("userId", "Member", members)],
+                true
+            ))
+        }
+        if invitations.length > 0 {
+            actions.push(promptAction(
+                "Revoke invitation…",
+                "revoke-invitation",
+                "Revoke a pending invitation",
+                [selectField("invitationId", "Invitation", invitations)],
+                true
+            ))
+        }
+
+        var memberRows: Json[] = []
+        for m in members {
+            memberRows.push(Json { member: m.text("label"), role: m.text("role") })
+        }
+        var inviteRows: Json[] = []
+        for inv in invitations {
+            inviteRows.push(Json { email: inv.text("label"), role: inv.text("role") })
+        }
+
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Organization", f.text("slug")]),
+            sections: [
+                overviewSection(resource, "Organization", [], resourceTypes),
+                tableSection(
+                    "Members",
+                    [
+                        Json { key: "member", label: "Member" },
+                        Json { key: "role", label: "Role" }
+                    ],
+                    memberRows
+                ),
+                tableSection(
+                    "Pending invitations",
+                    [
+                        Json { key: "email", label: "Email" },
+                        Json { key: "role", label: "Role" }
+                    ],
+                    inviteRows
+                )
+            ],
+            headerActions: actions
+        }
+    }
+
+    if typeId == "domain" {
+        records := stashedList(resource, "__records__")
+        var recordRows: Json[] = []
+        for rec in records {
+            recordRows.push(Json {
+                cells: Json {
+                    type: rec.text("type"),
+                    host: rec.text("host"),
+                    value: rec.text("value"),
+                    required: rec.flag("required") ? "yes" : "no"
+                }
+            })
+        }
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle([f.flag("isSatellite") ? "Satellite domain" : "Primary domain"]),
+            sections: [
+                overviewSection(resource, "Domain", ["dnsRecords"], resourceTypes),
+                Json {
+                    kind: "section",
+                    title: "DNS records to publish",
+                    children: [
+                        Json {
+                            kind: "table",
+                            columns: [
+                                Json { key: "type", label: "Type", width: "narrow" },
+                                Json { key: "host", label: "Name", mono: true },
+                                Json { key: "value", label: "Value", mono: true },
+                                Json { key: "required", label: "Required", width: "narrow" }
+                            ],
+                            rows: recordRows
+                        }
+                    ]
+                }
+            ],
+            headerActions: [refreshAction(), openDashboardAction()]
+        }
+    }
+
+    if typeId == "jwt-template" {
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["JWT template", f.text("signingAlgorithm")]),
+            sections: [
+                overviewSection(resource, "Template", ["claims"], resourceTypes),
+                Json {
+                    kind: "section",
+                    title: "Claims",
+                    children: [
+                        Json {
+                            kind: "text",
+                            variant: "mono",
+                            copyable: true,
+                            content: prettyJson(f.text("claims"))
+                        }
+                    ]
+                },
+                Json {
+                    kind: "section",
+                    title: "Use it",
+                    children: [
+                        Json {
+                            kind: "text",
+                            variant: "mono",
+                            copyable: true,
+                            content: "await getToken({ template: \"" + f.text("name") + "\" })"
+                        }
+                    ]
+                }
+            ],
+            headerActions: [refreshAction()]
+        }
+    }
+
+    if typeId == "machine" {
+        scoped := stashedList(resource, "__scoped__")
+        options := stashedList(resource, "__machineOptions__")
+        var scopedIds: string[] = []
+        for s in scoped { scopedIds.push(s.text("id")) }
+        var addable: Json[] = []
+        for m in options {
+            if !includes(scopedIds, m.text("id")) { addable.push(m) }
+        }
+        var actions: Json[] = [refreshAction()]
+        if addable.length > 0 {
+            actions.push(promptAction(
+                "Allow calling…",
+                "allow-machine",
+                "Let this machine request tokens for another machine",
+                [selectField("machineId", "Machine", addable)],
+                false
+            ))
+        }
+        if scoped.length > 0 {
+            actions.push(promptAction(
+                "Remove access…",
+                "disallow-machine",
+                "Stop this machine calling another",
+                [selectField("machineId", "Machine", scoped)],
+                true
+            ))
+        }
+        return Json {
+            title,
+            status: dot,
+            subtitle: "Machine",
+            sections: [overviewSection(resource, "Machine", [], resourceTypes)],
+            headerActions: actions
+        }
+    }
+
+    var displayName = ""
+    for t in resourceTypes {
+        if t.text("id") == typeId {
+            displayName = t.text("displayName")
+            break
+        }
+    }
+    return Json {
+        title,
+        status: dot,
+        subtitle: displayName,
+        sections: [
+            overviewSection(
+                resource,
+                displayName != "" ? displayName : "Resource",
+                [],
+                resourceTypes
+            )
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderClerkDetail(resource: Json, resourceTypes: Json[]) Json {
+    return withDetailMetricsCapability(
+        buildDetail(resource, resourceTypes),
+        resourceTypes,
+        resource.text("resourceTypeId"),
+        metricsDefaultRangeMs()
+    )
+}

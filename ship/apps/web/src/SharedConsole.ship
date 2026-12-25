@@ -1,0 +1,267 @@
+import { utf8 } from "std/bytes"
+import { filter } from "std/collections"
+import { readJson } from "std/json"
+import { floor, max, min } from "std/math"
+import { len } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { terminalRead, terminalWrite } from "std/terminal"
+import { uuid } from "std/crypto"
+import { sleep } from "std/time"
+import { WebSocket, connectWebSocket, emptyWebSocket } from "std/ws"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { ask } from "./cloud"
+
+// The server that runs a terminal is found by chance. Missing it four times
+// means something is wrong, not unlucky.
+const MAX_TRIES = 4
+const KEPT_OUTPUT = 1048576
+const FONT = 13
+
+// What the terminal has been sent, to draw it again at another size.
+struct Screen {
+    id: string
+    ready: bool
+    packets: string[]
+    size: number
+    cols: number
+    rows: number
+    font: number
+    driving: bool
+    tries: number
+    socket: WebSocket
+    // A ticket to connect with, once.
+    pass: string
+}
+
+// The grid is the driver's. A smaller window gets smaller letters, never other
+// line breaks: a full-screen editor has to look the same to everyone.
+func fontFor(cols: number, rows: number, width: number, height: number) number {
+    if cols <= 0 || rows <= 0 || width <= 0 || height <= 0 { return FONT }
+    return max(4, min(FONT, floor(min(width / (cols * 0.62), height / (rows * 1.25)) * 2) / 2))
+}
+
+// The colors of this app's other terminals (providers/src/ssh/presentation),
+// which a browser build cannot import.
+func theme() Json {
+    return Json {
+        background: "#0d0d0d", foreground: "#d4d4d4", cursor: "#d4d4d4", cursorAccent: "#0d0d0d", selectionBackground: "#4a4a51",
+        black: "#1e1e1e", red: "#f44747", green: "#4ec9b0", yellow: "#dcdcaa", blue: "#569cd6",
+        magenta: "#c586c0", cyan: "#9cdcfe", white: "#d4d4d4", brightBlack: "#808080", brightRed: "#f44747",
+        brightGreen: "#4ec9b0", brightYellow: "#dcdcaa", brightBlue: "#569cd6", brightMagenta: "#c586c0", brightCyan: "#9cdcfe", brightWhite: "#ffffff"
+    }
+}
+
+func resized(cols: number, rows: number) string { return Json { "type": "resize", cols, rows }.encode() }
+
+func keep(screen: Screen, packet: string) {
+    screen.packets.push(packet)
+    screen.size = screen.size + len(packet)
+    if screen.size > KEPT_OUTPUT {
+        half := floor(screen.packets.length / 2)
+        var kept = [resized(screen.cols, screen.rows)]
+        var size = 0
+        for i, old := range screen.packets { if i >= half { kept.push(old); size = size + len(old) } }
+        screen.packets = kept
+        screen.size = size
+    }
+    if screen.ready { _written := terminalWrite(screen.id, packet) }
+}
+
+func roleOf(people: Json[], id: string) string {
+    for person in people { if person.text("id") == id { return person.text("role") } }
+    return ""
+}
+
+func isDriver(people: Json[], id: string) bool {
+    for person in people { if person.text("role") == "driver" && person.text("status") == "joined" { return person.text("id") == id } }
+    return false
+}
+
+func hasAsked(people: Json[], id: string) bool {
+    for person in people { if person.text("id") == id { return person.text("driverRequestedAt") != "" } }
+    return false
+}
+
+func Role(role: string) {
+    return (
+        <span class={"text-[10px] px-1.5 py-0.5 rounded " + (role == "driver" ? "bg-green-500/15 text-success" : "bg-surface-overlay text-on-surface-tertiary")}
+            title={role == "driver" ? "Holds the keyboard. Everyone else's keystrokes are dropped by the server." : "Watching. Their keystrokes never reach the host."}>{role}</span>
+    )
+}
+
+// Somebody else's terminal, live. Whether this person may type is the server's
+// decision: what is shown here only explains it.
+export func SharedConsole(orgId: string, joined: Json, ticket: string, leave: () => void) {
+    me := joined.get("you").text("id")
+    base := "/api/org/" + encodeUrlComponent(orgId)
+    shared := base + "/shared-consoles/" + encodeUrlComponent(joined.get("share").text("id"))
+    var share = joined.get("share")
+    var people = joined.rows("participants")
+    var status = "Connecting…"
+    var over = ""
+    var busy = false
+    var width = 0
+    var height = 0
+    var surface = ""
+    var options = ""
+    var started = false
+    var screen: Screen = Screen { id: "", ready: false, packets: [], size: 0, cols: 0, rows: 0, font: 0, driving: false, tries: 0, socket: emptyWebSocket(), pass: ticket }
+
+    draw := () => {
+        if screen.cols <= 0 || screen.rows <= 0 || width <= 0 { return }
+        font := fontFor(screen.cols, screen.rows, width - 16, height - 16)
+        if surface != "" && font == screen.font { return }
+        screen.font = font
+        screen.ready = false
+        screen.id = uuid()
+        options = Json { label: "SSH terminal, " + share.text("username") + "@" + share.text("host"), theme: theme(), fontSize: font, lineHeight: 1.2,
+            fontFamily: "\"JetBrains Mono\", \"Fira Code\", \"Cascadia Code\", Menlo, Monaco, monospace",
+            cols: screen.cols, rows: screen.rows, scrollback: 10000 }.encode()
+        surface = screen.id
+    }
+    fit := (cols: number, rows: number) => {
+        if cols <= 0 || rows <= 0 { return }
+        screen.cols = cols
+        screen.rows = rows
+        keep(screen, resized(cols, rows))
+        draw()
+    }
+    connect := (pass: string) => {
+        screen.tries = screen.tries + 1
+        // The owner's own key, so both reach the server that has the terminal.
+        url := "ws" + cloudBaseUrl().slice(4) + "/api/ws?token=" + encodeUrlComponent(pass) + "&sid=" + encodeUrlComponent(joined.text("routingKey"))
+        var socket = emptyWebSocket()
+        socket = connectWebSocket(url,
+            () => { _sent := socket.send(Json { "type": "console:attach", sharedConsoleId: share.text("id") }.encode()) },
+            (data: string, isText: bool) => {
+                if !isText { return }
+                message := readJson(data)
+                kind := message.text("type")
+                if kind == "console:attached" {
+                    status = "Watching"
+                    screen.driving = message.text("role") == "driver"
+                    fit(message.get("ptySize").num("cols"), message.get("ptySize").num("rows"))
+                } else if kind == "console:data" {
+                    if message.text("data") != "" { keep(screen, Json { "type": "output", data: message.text("data") }.encode()) }
+                } else if kind == "console:state" {
+                    if message.get("share").present() { share = message.get("share") }
+                    if message.get("participants").kind() == "array" {
+                        people = message.rows("participants")
+                        screen.driving = roleOf(people, me) == "driver"
+                    }
+                } else if kind == "console:pty-size" {
+                    fit(message.num("cols"), message.num("rows"))
+                } else if kind == "console:detached" || kind == "console:ended" {
+                    over = message.text("message") != "" ? message.text("message") : "This session ended."
+                    status = "Disconnected"
+                } else if kind == "console:error" {
+                    missed := message.text("code") == "console_not_here"
+                    if missed && screen.tries < MAX_TRIES {
+                        status = "Finding this session…"
+                        spawn (() => {
+                            next := ask("POST", base + "/ws-token", Json {})
+                            if next.problem == "" { screen.pass = next.data.text("token") } else { over = "Could not reach this session." }
+                        })()
+                        return
+                    }
+                    over = missed ? "This session is being served by a server instance we could not reach. Ask the sharer to reopen the terminal and send a new link."
+                        : message.text("error") != "" ? message.text("error") : "Could not join that session."
+                    status = "Disconnected"
+                }
+            },
+            () => {},
+            () => { status = "Connection failed" }
+        )
+        screen.socket = socket
+    }
+    if !started {
+        started = true
+        spawn (() => {
+            for true {
+                if screen.pass != "" {
+                    pass := screen.pass
+                    screen.pass = ""
+                    connect(pass)
+                }
+                event := screen.id != "" ? readJson(terminalRead(screen.id)) : Json {}
+                kind := event.text("type")
+                if kind == "ready" {
+                    for packet in screen.packets { _written := terminalWrite(screen.id, packet) }
+                    screen.ready = true
+                } else if (kind == "input" || kind == "binary") && screen.driving && screen.socket.isOpen() {
+                    _sent := screen.socket.send(Json { "type": "console:input", data: kind == "input" ? utf8(event.text("data")).base64() : event.text("data") }.encode())
+                } else if kind == "" { sleep(16) }
+            }
+        })()
+    }
+    act := (path: string, then: () => void) => {
+        busy = true
+        spawn (() => {
+            _done := ask("POST", shared + path, Json {})
+            busy = false
+            then()
+        })()
+    }
+    driving := isDriver(people, me)
+    asked := hasAsked(people, me)
+    owner := share.text("ownerName") != "" ? share.text("ownerName") : "a colleague"
+    return (
+        <div class="flex h-screen flex-col bg-[#0d0d0d]">
+            <div class="shrink-0 flex items-center gap-3 px-3 py-1.5 border-b border-border/60 bg-surface">
+                <span class="font-mono text-xs text-on-surface">{share.text("username") + "@" + share.text("host")}</span>
+                <span class="text-[11px] text-on-surface-tertiary">{"shared by " + owner + " · " + status}</span>
+                <div class="flex-1" />
+                <div class="flex items-center gap-2">
+                    {filter(people, (person: Json) => person.text("status") == "joined").map((person) => (
+                        <span class="flex items-center gap-1 text-[11px] text-on-surface-muted">
+                            {(person.text("userName") != "" ? person.text("userName") : person.text("userId")) + (person.text("id") == me ? " (you)" : "")}
+                            <Role role={person.text("role")} />
+                        </span>
+                    ))}
+                </div>
+                {share.flag("allowHandover") && !driving && roleOf(people, me) != "" ? (
+                    <button type="button" disabled={busy || asked} onClick={() => { act("/request-driver", () => {}) }}
+                        class="px-2 py-1 text-[11px] border border-border rounded-lg text-on-surface-secondary hover:bg-surface-overlay disabled:opacity-50">{asked ? "Asked for keyboard" : "Ask for keyboard"}</button>
+                ) : null}
+                <button type="button" disabled={busy} onClick={() => { act("/leave", leave) }}
+                    class="px-2 py-1 text-[11px] border border-border rounded-lg text-on-surface-secondary hover:bg-surface-overlay disabled:opacity-50">Leave</button>
+            </div>
+            {!driving && over == "" ? (
+                <div class="shrink-0 px-3 py-1 text-[11px] text-on-surface-tertiary bg-surface/60 border-b border-border/40">Read-only: the server drops your keystrokes. Shown at the driver’s window size.</div>
+            ) : null}
+            <div class="relative flex-1 min-h-0 overflow-hidden" onResize={(w: number, h: number) => { width = w; height = h; draw() }}>
+                <div role="status" ariaLive="polite" class="absolute w-px h-px overflow-hidden opacity-0">{over != "" ? over : status}</div>
+                {surface != "" ? <terminal key={surface} id={surface} options={options} active={over == ""} class="absolute top-2 left-2 right-2 bottom-2" /> : null}
+                {over != "" ? (
+                    <div class="absolute inset-0 flex items-center justify-center bg-black/70 px-6 text-center">
+                        <div class="max-w-md flex flex-col items-center gap-3">
+                            <p class="text-sm text-on-surface">{over}</p>
+                            <button type="button" onClick={() => { leave() }}
+                                class="px-3 py-1.5 text-sm font-medium border border-border rounded-lg text-on-surface-secondary hover:bg-surface-overlay">Back to the dashboard</button>
+                        </div>
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func letters_shrink_to_fit_and_never_grow() {
+        assertEq(fontFor(80, 24, 1400, 900), 13)
+        small := fontFor(200, 50, 800, 600)
+        assert(small < 13 && small * 0.62 * 200 <= 800)
+        assertEq(fontFor(4000, 50, 100, 600), 4)
+        assertEq(fontFor(0, 0, 800, 600), 13)
+    }
+
+    [test]
+    func only_a_driver_who_is_still_here_has_the_keyboard() {
+        people := [Json { id: "a", role: "driver", status: "left" }, Json { id: "b", role: "driver", status: "joined" }]
+        assert(isDriver(people, "b") && !isDriver(people, "a"))
+    }
+}

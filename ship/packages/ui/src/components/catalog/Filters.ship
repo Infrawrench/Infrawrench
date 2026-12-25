@@ -1,0 +1,122 @@
+import { jsonField, jsonSet, jsonSubArray, jsonStrings } from "std/json"
+import { setText, itemBy } from "../services/form"
+import { priceField, priceLabel, priceLink } from "./model"
+
+func Bounds(label: string, unit: string, low: string, high: string, draft: string, change: (v: string) => void) {
+    return (
+        <div class="flex flex-col shrink-0">
+            <span class={priceLabel()}>{label}</span>
+            <div class="flex items-center gap-1">
+                <input id={"pc-" + low} class={priceField() + " w-16"} ariaLabel={"Minimum " + unit} placeholder="min" value={jsonField(draft,low)}
+                    onInput={(v: string) => { change(setText(draft,low,v)) }} />
+                <input id={"pc-" + high} class={priceField() + " w-16"} ariaLabel={"Maximum " + unit} placeholder="max" value={jsonField(draft,high)}
+                    onInput={(v: string) => { change(setText(draft,high,v)) }} />
+            </div>
+        </div>
+    )
+}
+
+func Box(label: string, id: string, field: string, width: string, hint: string, draft: string, change: (v: string) => void) {
+    return (
+        <div class="flex flex-col shrink-0">
+            <span class={priceLabel()}>{label}</span>
+            <input id={id} ariaLabel={label} class={priceField() + " " + width} placeholder={hint} value={jsonField(draft,field)}
+                onInput={(v: string) => { change(setText(draft,field,v)) }} />
+        </div>
+    )
+}
+
+export func Filters(draft: string, options: string, view: string, change: (v: string) => void) {
+    search := jsonField(draft,"mode") == "search"
+    providers := jsonSubArray(view,"providers")
+    provider := itemBy(providers,"id",jsonField(draft,"pluginId"))
+    models := jsonStrings(jsonField(view,"models"))
+    selected := jsonField(draft,"region")
+    return (
+        <div class="flex flex-wrap items-end gap-3">
+            <div class="flex flex-col shrink-0">
+                <span class={priceLabel()}>Area</span>
+                <select id="pc-area" ariaLabel="Area" class={priceField() + " w-[137px]"} value={jsonField(draft,"area")}
+                    onChange={(v: string) => { change(setText(setText(draft,"area",v),"region","")) }}>
+                    {jsonSubArray(options,"areas").map((a) => (<option value={jsonField(a,"id")}>{jsonField(a,"label")}</option>))}
+                </select>
+            </div>
+            <div class="flex flex-col shrink-0">
+                <span class={priceLabel()}>Rate</span>
+                <select id="pc-rate" ariaLabel="Rate" class={priceField() + " w-[124px]"} value={jsonField(draft,"rateType")}
+                    onChange={(v: string) => { change(setText(draft,"rateType",v)) }}>
+                    {jsonSubArray(options,"rates").map((r) => (<option value={jsonField(r,"id")}>{jsonField(r,"label")}</option>))}
+                </select>
+            </div>
+            {search ? (
+                <Box label="Search" id="pc-q" field="q" width="w-48" hint="Instance type, family, GPU" draft={draft} change={change} />
+            ) : null}
+            {search ? (
+                <div class="flex flex-col shrink-0">
+                    <span class={priceLabel()}>Provider</span>
+                    <select id="pc-provider" ariaLabel="Provider" class={priceField() + " min-w-[136px] max-w-64"} value={jsonField(draft,"pluginId")}
+                        onChange={(v: string) => { change(setText(setText(draft,"pluginId",v),"region","")) }}>
+                        <option value="">All providers</option>
+                        {providers.map((p) => (<option value={jsonField(p,"id")}>{jsonField(p,"name")}</option>))}
+                    </select>
+                </div>
+            ) : null}
+            {search && provider != "" ? (
+                <div class="flex flex-col shrink-0">
+                    <span class={priceLabel()}>Region</span>
+                    <select id="pc-region" ariaLabel="Region" class={priceField() + " min-w-[108px] max-w-64"} value={selected == "" ? jsonField(provider,"region") : selected}
+                        onChange={(v: string) => { change(setText(draft,"region",v)) }}>
+                        {jsonSubArray(provider,"regions").map((r) => (<option value={jsonField(r,"id")}>{jsonField(r,"label")}</option>))}
+                    </select>
+                </div>
+            ) : null}
+            {search ? (<Bounds label="vCPUs" unit="vCPUs" low="minVcpus" high="maxVcpus" draft={draft} change={change} />) : null}
+            {search ? (<Bounds label="Memory (GB)" unit="memory in GB" low="minMemoryGb" high="maxMemoryGb" draft={draft} change={change} />) : null}
+            {search ? (
+                <div class="flex flex-col shrink-0">
+                    <span class={priceLabel()}>GPU</span>
+                    <select id="pc-gpu" ariaLabel="GPU" class={priceField() + " w-[126px]"} value={jsonField(draft,"gpu")}
+                        onChange={(v: string) => {
+                            next := setText(draft,"gpu",v)
+                            change(v == "none" ? setText(next,"gpuModel","") : next)
+                        }}>
+                        <option value="any">Any</option>
+                        <option value="required">With GPU</option>
+                        <option value="none">Without GPU</option>
+                    </select>
+                </div>
+            ) : null}
+            {search && jsonField(draft,"gpu") != "none" && models.length > 0 ? (
+                <div class="flex flex-col shrink-0">
+                    <span class={priceLabel()}>GPU model</span>
+                    <select id="pc-gpu-model" ariaLabel="GPU model" class={priceField() + " min-w-[110px] max-w-64"} value={jsonField(draft,"gpuModel")}
+                        onChange={(v: string) => { change(setText(draft,"gpuModel",v)) }}>
+                        <option value="">Any model</option>
+                        {models.map((m) => (<option value={m}>{m}</option>))}
+                    </select>
+                </div>
+            ) : null}
+            {search ? (<Box label="Max per month" id="pc-max-price" field="maxMonthlyPrice" width="w-24" hint="" draft={draft} change={change} />) : null}
+        </div>
+    )
+}
+
+export func CompareInputs(draft: string, change: (data: string) => void) {
+    row := jsonField(draft,"reference")
+    if row != "" {
+        return (
+            <div class="flex flex-wrap gap-1 items-center">
+                <span class="text-sm text-on-surface whitespace-normal">{"Equivalents of " + jsonField(row,"name") + " (" + jsonField(row,"specs") + ")"}</span>
+                <button class={priceLink()} onClick={() => { change(jsonSet(draft,"reference","null")) }}>Enter specs instead</button>
+            </div>
+        )
+    }
+    return (
+        <div class="flex flex-wrap items-end gap-3">
+            <Box label="At least vCPUs" id="pc-c-vcpus" field="vcpus" width="w-20" hint="" draft={draft} change={change} />
+            <Box label="At least memory (GB)" id="pc-c-memory" field="memoryGb" width="w-20" hint="" draft={draft} change={change} />
+            <Box label="GPUs" id="pc-c-gpus" field="gpuCount" width="w-16" hint="" draft={draft} change={change} />
+            <Box label="GPU model" id="pc-c-gpu-model" field="model" width="w-28" hint="e.g. L4" draft={draft} change={change} />
+        </div>
+    )
+}

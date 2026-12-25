@@ -1,0 +1,509 @@
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { SqlDb } from "std/sql"
+import { dict, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { compareLabels } from "std/intl"
+import { floor, parseNumber, round } from "std/math"
+import { len, padStart, substring, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { Outcome, broken, done, findRow, findRows, refusal, refused, rowsOrLog } from "./found"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+import { Finding, resolveFindingIssues } from "./issue_filing"
+import { CostView, viewOf } from "./cost_rows"
+import { Rise, causesOf } from "./anomaly_causes"
+import { dayOf, dayPlus } from "./ranges"
+import { realDay } from "./config_rules"
+import { isTrue } from "./team"
+
+// What people say about unusual spending: whether it was expected, why it
+// happened, and which patterns to stop reporting.
+
+const DAY_MS = 86400000
+const MOST_ACTIVE = 100
+const MOST_SHOWN = 200
+const MOST_SUPPRESSIONS = 500
+const WINDOW_DAYS = 90
+// Older findings have no breakdown. A few get one at each read.
+const FILLED_AT_ONCE = 4
+
+func nullable(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func listOf(value: Json) Json { return value.kind() == "array" ? value : jsonValue([]) }
+
+func limited(ctx: RouteContext, orgId: string) bool { return viewOf(ctx, orgId).layers.length > 0 }
+
+// ---------------------------------------------------------------------------
+// The findings
+// ---------------------------------------------------------------------------
+
+func selectFindings() string {
+    return "SELECT a.*, COALESCE(u.display_name, u.email) AS answered_by, n.id AS note_id, s.id AS quieted_by, f.id AS own_rule FROM cost_anomalies a LEFT JOIN users u ON u.id = a.feedback_by_user_id LEFT JOIN cost_annotations n ON n.id = a.annotation_id LEFT JOIN cost_anomaly_suppressions s ON s.id = a.suppressed_by_id LEFT JOIN cost_anomaly_suppressions f ON f.id = a.feedback_suppression_id WHERE a.organization_id = $1"
+}
+
+func findingWire(row: Json) Json {
+    // An explanation stays when its note on the chart is deleted.
+    explained := timeOrNull(row, "acknowledged_at")
+    answered := timeOrNull(row, "feedback_at")
+    return Json {
+        id: row.text("id"), day: substring(row.text("day"), 0, 10), kind: row.text("kind"), dimension: row.text("dimension"), dimensionKey: row.text("dimension_key"), currency: row.text("currency"),
+        actualCents: row.num("actual_amount_cents"), baselineCents: row.num("baseline_amount_cents"), thresholdCents: row.num("threshold_amount_cents"),
+        detectedAt: timeOrNull(row, "detected_at"), notifiedAt: timeOrNull(row, "notified_at"), hints: listOf(jsonColumn(row, "hints")), contributors: listOf(jsonColumn(row, "contributors")),
+        acknowledgement: explained.present() ? Json { explanation: row.text("explanation"), acknowledgedAt: explained, acknowledgedByUserId: row.get("acknowledged_by_user_id"), annotationId: row.get("note_id") } : jsonValue(null),
+        feedback: answered.present() && row.text("feedback_verdict") != "" ? Json { verdict: row.text("feedback_verdict"), reason: row.get("feedback_reason"), note: row.get("feedback_note"), at: answered, byUserId: row.get("feedback_by_user_id"), byName: row.get("answered_by"), suppressionId: row.get("own_rule") } : jsonValue(null),
+        suppressionId: row.get("quieted_by")
+    }
+}
+
+// The findings of the last days, newest first and then the most spent. Someone
+// who sees part of the costs doesn't see findings about all of them.
+export func findings(view: CostView, days: number, nowSec: number) Json[] {
+    var out: Json[] = []
+    if view.layers.length > 0 { return out }
+    since := dayPlus(dayOf(nowSec * 1000), -days)
+    for row in rowsOrLog(view.db, "Anomalies", selectFindings() + " AND a.day >= $2 ORDER BY a.day DESC, a.actual_amount_cents DESC LIMIT " + MOST_SHOWN, [jsonValue(view.orgId), jsonValue(since)]) { out.push(findingWire(row)) }
+    return out
+}
+
+func fillCauses(services: ApiServices, orgId: string) void {
+    rows := rowsOrLog(services.db, "Anomalies", "SELECT id, day, dimension, dimension_key, currency FROM cost_anomalies WHERE organization_id = $1 AND contributors_computed_at IS NULL ORDER BY day DESC, actual_amount_cents DESC LIMIT " + FILLED_AT_ONCE, [jsonValue(orgId)])
+    for row in rows {
+        found := causesOf(services.db, Rise { orgId, day: row.text("day"), dimension: row.text("dimension"), key: row.text("dimension_key"), currency: row.text("currency") })
+        if found.problem != "" {
+            eprintln("Anomaly " + row.text("id") + ": " + found.problem)
+            continue
+        }
+        kept := findRows(services.db, "UPDATE cost_anomalies SET contributors = $2, contributors_computed_at = $3 WHERE id = $1 RETURNING id", [row.get("id"), jsonValue(jsonValue(found.rows).encode()), jsonValue(isoFromMillis(currentMillis(services)))])
+        if kept.problem != "" { eprintln("Anomaly " + row.text("id") + ": " + kept.problem) }
+    }
+}
+
+export func findingNow(db: SqlDb, orgId: string, id: string) Json {
+    row := findRow(db, selectFindings() + " AND a.id = $2", [jsonValue(orgId), jsonValue(id)]).row
+    return row.present() ? findingWire(row) : Json {}
+}
+
+// ---------------------------------------------------------------------------
+// Patterns that are not reported
+// ---------------------------------------------------------------------------
+
+func rulesOf(db: SqlDb, orgId: string, id: string) Json[] {
+    args := [jsonValue(orgId)]
+    if id != "" { args.push(jsonValue(id)) }
+    return rowsOrLog(
+        db,
+        "Anomaly suppressions",
+        "SELECT s.id, s.scope, s.scope_key, s.tag_key, s.recurrence, CAST(s.anchor_day AS TEXT) AS anchor_day, CAST(s.starts_on AS TEXT) AS starts_on, CAST(s.expires_on AS TEXT) AS expires_on, s.reason, s.note, s.source_anomaly_id, s.created_by_user_id, s.created_at, s.updated_at, COALESCE(u.display_name, u.email) AS made_by, CASE WHEN s.scope = 'account' THEN a.display_name WHEN s.scope = 'cost_centre' THEN c.name END AS label, (SELECT COUNT(*) FROM cost_anomalies n WHERE n.suppressed_by_id = s.id) AS quieted FROM cost_anomaly_suppressions s LEFT JOIN users u ON u.id = s.created_by_user_id LEFT JOIN accounts a ON a.id = s.scope_key AND a.organization_id = s.organization_id LEFT JOIN cost_centres c ON c.id = s.scope_key AND c.organization_id = s.organization_id WHERE s.organization_id = $1" + (id != "" ? " AND s.id = $2" : "") + " ORDER BY s.expires_on, s.created_at LIMIT " + MOST_SUPPRESSIONS,
+        args
+    )
+}
+
+func ruleWire(row: Json, today: string) Json {
+    return Json {
+        id: row.text("id"), scope: row.text("scope"), scopeKey: row.text("scope_key"), tagKey: row.get("tag_key"), scopeLabel: row.get("label"), recurrence: row.text("recurrence"),
+        anchorDay: row.text("anchor_day"), startsOn: row.text("starts_on"), expiresOn: row.text("expires_on"), reason: row.get("reason"), note: row.get("note"), sourceAnomalyId: row.get("source_anomaly_id"),
+        createdByUserId: row.get("created_by_user_id"), createdByName: row.get("made_by"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at"),
+        active: row.text("expires_on") >= today, suppressedCount: row.num("quieted")
+    }
+}
+
+func ruleNow(ctx: RouteContext, orgId: string, id: string) Json {
+    if id == "" { return jsonValue(null) }
+    rows := rulesOf(ctx.db, orgId, id)
+    return rows.length > 0 ? ruleWire(rows[0], dayOf(currentMillis(ctx.services))) : jsonValue(null)
+}
+
+// The soonest to end first, then the ones that ended, latest first.
+func allRules(ctx: RouteContext, orgId: string) Json[] {
+    var active: Json[] = []
+    var over: Json[] = []
+    for row in rulesOf(ctx.db, orgId, "") {
+        rule := ruleWire(row, dayOf(currentMillis(ctx.services)))
+        if rule.flag("active") { active.push(rule) } else { over.push(rule) }
+    }
+    var i = over.length - 1
+    for i >= 0 {
+        active.push(over[i])
+        i = i - 1
+    }
+    return active
+}
+
+func daysLong(first: string, last: string) number {
+    var n = 0
+    var day = first
+    for day < last && n < 1100 {
+        day = dayPlus(day, 1)
+        n = n + 1
+    }
+    return n
+}
+
+func ruleProblem(rule: Json) string {
+    if !includes(["provider", "service", "account", "tag", "cost_centre"], rule.text("scope")) { return "Unknown scope" }
+    if rule.text("scopeKey") == "" { return "Choose what the suppression covers" }
+    if len(rule.text("scopeKey")) > 256 { return "Scope value is too long" }
+    if rule.text("scope") == "tag" && rule.text("tagKey") == "" { return "A tag suppression needs a tag key" }
+    if !includes(["one_off", "weekly", "monthly", "seasonal"], rule.text("recurrence")) { return "Unknown recurrence" }
+    if !realDay(rule.text("anchorDay")) { return "The anchor day must be a YYYY-MM-DD date" }
+    if !realDay(rule.text("startsOn")) { return "The start must be a YYYY-MM-DD date" }
+    if !realDay(rule.text("expiresOn")) { return "The expiry must be a YYYY-MM-DD date" }
+    if rule.text("expiresOn") < rule.text("startsOn") { return "The expiry must be on or after the start" }
+    if daysLong(rule.text("startsOn"), rule.text("expiresOn")) > 1096 { return "A suppression can last at most three years" }
+    return len(rule.text("note")) > 500 ? "The note is too long" : ""
+}
+
+func ruleOf(body: Json) Json {
+    return Json {
+        scope: body.text("scope"), scopeKey: trim(body.text("scopeKey")), tagKey: body.text("scope") == "tag" ? trim(body.text("tagKey")) : "", recurrence: body.text("recurrence"), anchorDay: body.text("anchorDay"),
+        startsOn: body.get("startsOn").present() ? body.text("startsOn") : body.text("anchorDay"), expiresOn: body.text("expiresOn"), reason: body.text("reason"), note: trim(body.text("note"))
+    }
+}
+
+struct Kept {
+    id: string
+    refusal: Outcome
+}
+
+func turned(status: number, problem: string) Kept { return Kept { id: "", refusal: refused(status, problem) } }
+
+// Changes the rule `id`, or adds one when there is none by that id and `adds`.
+// An empty id in the answer without a refusal means it was not there.
+func keepRule(ctx: RouteContext, batch: Batch, orgId: string, id: string, rule: Json, source: string, adds: bool) Kept {
+    wrong := ruleProblem(rule)
+    if wrong != "" { return turned(400, wrong) }
+    if rule.text("scope") == "account" && rowsIn(batch, "SELECT id FROM accounts WHERE id = $1 AND organization_id = $2", [rule.get("scopeKey"), jsonValue(orgId)]).length == 0 { return turned(400, "That account is not in this organization") }
+    if rule.text("scope") == "cost_centre" && rowsIn(batch, "SELECT id FROM cost_centres WHERE id = $1 AND organization_id = $2", [rule.get("scopeKey"), jsonValue(orgId)]).length == 0 { return turned(400, "That cost centre is not in this organization") }
+    now := currentMillis(ctx.services)
+    args := [jsonValue(id != "" ? id : uuid()), jsonValue(orgId), rule.get("scope"), rule.get("scopeKey"), nullable(rule.text("tagKey")), rule.get("recurrence"), rule.get("anchorDay"), rule.get("startsOn"), rule.get("expiresOn"), nullable(rule.text("reason")), nullable(rule.text("note")), jsonValue(isoFromMillis(now))]
+    if id != "" {
+        changed := rowsIn(batch, "UPDATE cost_anomaly_suppressions SET scope = $3, scope_key = $4, tag_key = $5, recurrence = $6, anchor_day = $7, starts_on = $8, expires_on = $9, reason = $10, note = $11, updated_at = $12 WHERE id = $1 AND organization_id = $2 RETURNING id", args)
+        if changed.length > 0 || !adds { return Kept { id: changed.length > 0 ? id : "", refusal: refused(200, "") } }
+        args[0] = jsonValue(uuid())
+    }
+    takeTurn(batch, "anomaly-suppressions:" + orgId)
+    active := rowsIn(batch, "SELECT id FROM cost_anomaly_suppressions WHERE organization_id = $1 AND expires_on >= $2", [jsonValue(orgId), jsonValue(dayOf(now))])
+    if active.length >= MOST_ACTIVE { return turned(409, "An organization can hold at most " + MOST_ACTIVE + " active suppressions. Delete or shorten one first.") }
+    args.push(nullable(source))
+    args.push(nullable(ctx.principal.userId))
+    changeIn(batch, "INSERT INTO cost_anomaly_suppressions (id, organization_id, scope, scope_key, tag_key, recurrence, anchor_day, starts_on, expires_on, reason, note, created_at, updated_at, source_anomaly_id, created_by_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14)", args)
+    return Kept { id: args[0].asText(), refusal: refused(200, "") }
+}
+
+// What it kept quiet stays, and may be told about again.
+func dropRule(batch: Batch, orgId: string, id: string) bool {
+    args := [jsonValue(orgId), jsonValue(id)]
+    changeIn(batch, "UPDATE cost_anomalies SET suppressed_by_id = NULL WHERE organization_id = $1 AND suppressed_by_id = $2", args)
+    changeIn(batch, "UPDATE cost_anomalies SET feedback_suppression_id = NULL WHERE organization_id = $1 AND feedback_suppression_id = $2", args)
+    return rowsIn(batch, "DELETE FROM cost_anomaly_suppressions WHERE organization_id = $1 AND id = $2 RETURNING id", args).length > 0
+}
+
+func saveRule(ctx: RouteContext, orgId: string, id: string) HttpReply {
+    var kept = Kept { id: "", refusal: refused(200, "") }
+    failed := together(ctx.db, (batch: Batch) => { kept = keepRule(ctx, batch, orgId, id, ruleOf(ctx.bodyJson), "", id == "") })
+    if failed != "" { return refusal(broken("[anomalies] suppression", failed)) }
+    if kept.refusal.problem != "" { return refusal(kept.refusal) }
+    if kept.id == "" { return jsonError(404, "Not found") }
+    rule := ruleNow(ctx, orgId, kept.id)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_anomaly_suppression." + (id == "" ? "create" : "update"), "cost_anomaly_suppression", kept.id, Json { scope: rule.get("scope"), scopeKey: rule.get("scopeKey"), expiresOn: rule.get("expiresOn") })
+    return httpJson(id == "" ? 201 : 200, rule, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+func explanationProblem(text: string) string {
+    if text == "" { return "An annotation needs some text; that is the whole point of it." }
+    return len(text) > 500 ? "Keep the note under 500 characters." : ""
+}
+
+// The sentence goes on the finding and, the first time, on the charts as a
+// note. A note somebody deleted afterwards is not put back.
+func explain(ctx: RouteContext, batch: Batch, orgId: string, row: Json, text: string) void {
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    who := nullable(ctx.principal.userId)
+    var noteId = row.text("annotation_id")
+    if noteId != "" {
+        // Only the words. Its dates may have been moved on purpose.
+        changed := rowsIn(batch, "UPDATE cost_annotations SET text = $3, updated_at = $4 WHERE id = $1 AND organization_id = $2 RETURNING id", [jsonValue(noteId), jsonValue(orgId), jsonValue(text), now])
+        if changed.length == 0 { noteId = "" }
+    } else if row.text("acknowledged_at") == "" {
+        noteId = uuid()
+        changeIn(batch, "INSERT INTO cost_annotations (id, organization_id, start_date, text, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6)", [jsonValue(noteId), jsonValue(orgId), row.get("day"), jsonValue(text), who, now])
+    }
+    changeIn(batch, "UPDATE cost_anomalies SET explanation = $2, acknowledged_at = $3, acknowledged_by_user_id = $4, annotation_id = $5 WHERE id = $1", [row.get("id"), jsonValue(text), now, who, nullable(noteId)])
+}
+
+// An explained anomaly is settled, and so is the GitHub issue filed for it.
+func settled(ctx: RouteContext, orgId: string, anomalyId: string, explanation: string) void {
+    _settled := resolveFindingIssues(ctx.services, orgId, [Finding { kind: "cost_anomaly", id: anomalyId }], "it was explained in Infrawrench: \"" + substring(explanation, 0, 300) + "\"")
+}
+
+// Two answers to one finding take turns, so neither leaves a second note or
+// rule behind.
+func lockedFinding(batch: Batch, orgId: string, id: string) Json {
+    takeTurn(batch, "cost-anomaly:" + id)
+    rows := rowsIn(batch, "SELECT id, day, dimension, dimension_key, CAST(acknowledged_at AS TEXT) AS acknowledged_at, annotation_id, feedback_suppression_id FROM cost_anomalies WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)])
+    return rows.length > 0 ? rows[0] : Json {}
+}
+
+func acknowledge(ctx: RouteContext, orgId: string, id: string) HttpReply {
+    text := trim(ctx.bodyJson.text("explanation"))
+    var row = Json {}
+    var wrong = ""
+    if limited(ctx, orgId) { return jsonError(404, "Not found") }
+    failed := together(ctx.db, (batch: Batch) => {
+        row = lockedFinding(batch, orgId, id)
+        wrong = explanationProblem(text)
+        if row.text("id") != "" && wrong == "" { explain(ctx, batch, orgId, row, text) }
+    })
+    if failed != "" { return refusal(broken("[anomalies] acknowledge", failed)) }
+    if row.text("id") == "" { return jsonError(404, "Not found") }
+    if wrong != "" { return jsonError(400, wrong) }
+    if row.text("acknowledged_at") == "" { _told := spawn settled(ctx, orgId, id, text) }
+    finding := findingNow(ctx.db, orgId, id)
+    said := finding.get("acknowledgement")
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_anomaly.acknowledge", "cost_anomaly", id, Json { day: finding.get("day"), dimension: finding.get("dimension"), dimensionKey: finding.get("dimensionKey"), explanation: said.get("explanation"), annotationId: said.get("annotationId") })
+    return httpJson(200, finding, Json {})
+}
+
+func lifetime(recurrence: string) number {
+    return match recurrence { "weekly" => 90, "monthly" => 180, "seasonal" => 730, _ => 7 }
+}
+
+// The rule asked for with an "expected". It lasts from the later of the
+// finding's day and today, or a late answer would make one that is over.
+func ruleFrom(asked: Json, row: Json, today: string, reason: string, note: string) Json {
+    scope := asked.text("scope") != "" ? asked.text("scope") : row.text("dimension")
+    day := substring(row.text("day"), 0, 10)
+    ends := dayPlus(day > today ? day : today, lifetime(asked.text("recurrence")))
+    return ruleOf(Json {
+        scope, scopeKey: asked.get("scopeKey").present() ? asked.text("scopeKey") : (scope == row.text("dimension") ? row.text("dimension_key") : ""), tagKey: asked.text("tagKey"),
+        recurrence: asked.text("recurrence"), anchorDay: day, startsOn: day, expiresOn: asked.get("expiresOn").present() ? asked.text("expiresOn") : ends, reason, note
+    })
+}
+
+func answer(ctx: RouteContext, orgId: string, id: string) HttpReply {
+    if limited(ctx, orgId) { return jsonError(404, "Not found") }
+    body := ctx.bodyJson
+    verdict := body.text("verdict")
+    note := trim(body.text("note"))
+    asked := body.get("suppress")
+    now := currentMillis(ctx.services)
+    explains := body.flag("explain") && note != ""
+    var row = Json {}
+    var kept = Kept { id: "", refusal: refused(200, "") }
+    failed := together(ctx.db, (batch: Batch) => {
+        row = lockedFinding(batch, orgId, id)
+        if row.text("id") == "" { return }
+        if asked.present() && verdict != "expected" {
+            kept = turned(400, "Only an expected anomaly can create a suppression")
+            return
+        }
+        kept.id = row.text("feedback_suppression_id")
+        if verdict == "expected" && asked.present() {
+            kept = keepRule(ctx, batch, orgId, kept.id, ruleFrom(asked, row, dayOf(now), body.text("reason"), note), id, true)
+            if kept.refusal.problem != "" { return }
+        } else if verdict == "unexpected" && kept.id != "" {
+            _gone := dropRule(batch, orgId, kept.id)
+            kept.id = ""
+        }
+        changeIn(batch, "UPDATE cost_anomalies SET feedback_verdict = $2, feedback_reason = $3, feedback_note = $4, feedback_at = $5, feedback_by_user_id = $6, feedback_suppression_id = $7 WHERE id = $1", [jsonValue(id), jsonValue(verdict), nullable(body.text("reason")), nullable(note), jsonValue(isoFromMillis(now)), nullable(ctx.principal.userId), nullable(kept.id)])
+        if explains { explain(ctx, batch, orgId, row, note) }
+    })
+    if failed != "" { return refusal(broken("[anomalies] feedback", failed)) }
+    if row.text("id") == "" { return jsonError(404, "Not found") }
+    if kept.refusal.problem != "" { return refusal(kept.refusal) }
+    if explains && row.text("acknowledged_at") == "" { _told := spawn settled(ctx, orgId, id, note) }
+    anomaly := findingNow(ctx.db, orgId, id)
+    suppression := ruleNow(ctx, orgId, kept.id)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_anomaly.feedback", "cost_anomaly", id, Json { day: anomaly.get("day"), dimension: anomaly.get("dimension"), dimensionKey: anomaly.get("dimensionKey"), verdict, reason: nullable(body.text("reason")), suppressionId: suppression.present() ? suppression.get("id") : jsonValue(null) })
+    return httpJson(200, Json { anomaly, suppression }, Json {})
+}
+
+func withdraw(ctx: RouteContext, orgId: string, id: string) HttpReply {
+    if limited(ctx, orgId) { return jsonError(404, "Not found") }
+    var row = Json {}
+    failed := together(ctx.db, (batch: Batch) => {
+        row = lockedFinding(batch, orgId, id)
+        if row.text("id") == "" { return }
+        if row.text("feedback_suppression_id") != "" { _gone := dropRule(batch, orgId, row.text("feedback_suppression_id")) }
+        changeIn(batch, "UPDATE cost_anomalies SET feedback_verdict = NULL, feedback_reason = NULL, feedback_note = NULL, feedback_at = NULL, feedback_by_user_id = NULL, feedback_suppression_id = NULL WHERE id = $1", [jsonValue(id)])
+    })
+    if failed != "" { return refusal(broken("[anomalies] clear feedback", failed)) }
+    if row.text("id") == "" { return jsonError(404, "Not found") }
+    anomaly := findingNow(ctx.db, orgId, id)
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_anomaly.feedback_clear", "cost_anomaly", id, Json { day: anomaly.get("day"), dimension: anomaly.get("dimension"), dimensionKey: anomaly.get("dimensionKey") })
+    return httpJson(200, anomaly, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// What the answers add up to
+// ---------------------------------------------------------------------------
+
+func counted(n: number, word: string) string { return n + " " + word + (n == 1 ? "" : "s") }
+
+func sensitivityText(key: string, fine: number, bad: number, base: number, sigmas: number) string {
+    if bad > 0 { return "Held at " + base + "σ: " + counted(bad, "anomaly") + " on " + key + " in the last " + WINDOW_DAYS + " days " + (bad == 1 ? "was" : "were") + " marked unexpected." }
+    if sigmas <= base { return "Unchanged at " + base + "σ: " + counted(fine, "expected verdict") + " in the last " + WINDOW_DAYS + " days; sensitivity moves from the second one." }
+    return "Raised from " + base + "σ to " + sigmas + "σ: " + counted(fine, "anomaly") + " on " + key + " in the last " + WINDOW_DAYS + " days " + (fine == 1 ? "was" : "were") + " marked expected."
+}
+
+// Marking something expected twice or more raises what it takes to report it
+// again. One "unexpected" undoes that.
+export func effectiveSigmas(base: number, fine: number, bad: number) number {
+    steps := bad > 0 || fine < 2 ? 0 : (fine - 1) * 0.5
+    raised := round((base + (steps > 2 ? 2 : steps)) * 10) / 10
+    return raised > 10 ? 10 : raised
+}
+
+func sensitivity(ctx: RouteContext, orgId: string) Json {
+    settings := findRow(ctx.db, "SELECT sigmas, feedback_tuning FROM org_cost_anomaly_settings WHERE organization_id = $1", [jsonValue(orgId)]).row
+    base := settings.present() ? settings.num("sigmas") : 3
+    var adjustments: Json[] = []
+    if !limited(ctx, orgId) {
+        since := isoFromMillis(currentMillis(ctx.services) - WINDOW_DAYS * DAY_MS)
+        for row in rowsOrLog(ctx.db, "Anomaly feedback", "SELECT dimension, dimension_key, SUM(CASE WHEN feedback_verdict = 'expected' THEN 1 ELSE 0 END) AS fine, SUM(CASE WHEN feedback_verdict = 'unexpected' THEN 1 ELSE 0 END) AS bad FROM cost_anomalies WHERE organization_id = $1 AND feedback_verdict IS NOT NULL AND feedback_at >= $2 GROUP BY dimension, dimension_key", [jsonValue(orgId), jsonValue(since)]) {
+            fine := row.num("fine")
+            bad := row.num("bad")
+            key := row.text("dimension_key")
+            sigmas := effectiveSigmas(base, fine, bad)
+            adjustments.push(Json { dimension: row.get("dimension"), dimensionKey: key, baseSigmas: base, sigmas, expectedCount: fine, unexpectedCount: bad, explanation: sensitivityText(key, fine, bad, base, sigmas) })
+        }
+    }
+    return Json {
+        enabled: !settings.present() || isTrue(settings, "feedback_tuning"), windowDays: WINDOW_DAYS, baseSigmas: base,
+        adjustments: sorted(adjustments, (a: Json, b: Json) => a.num("sigmas") != b.num("sigmas") ? b.num("sigmas") - a.num("sigmas") : compareLabels(a.text("dimensionKey"), b.text("dimensionKey")))
+    }
+}
+
+func share(expected: number, unexpected: number) Json {
+    return expected + unexpected == 0 ? jsonValue(null) : jsonValue(round(unexpected / (expected + unexpected) * 1000) / 1000)
+}
+
+// How many findings were real problems, of those somebody gave a verdict, for
+// this month and the ones before it. Every month is there, also a quiet one.
+func precision(ctx: RouteContext, orgId: string, months: number) Json {
+    today := dayOf(currentMillis(ctx.services))
+    var at = parseNumber(substring(today, 0, 4)) * 12 + parseNumber(substring(today, 5, 7)) - months
+    var keys: string[] = []
+    for keys.length < months {
+        keys.push("" + floor(at / 12) + "-" + padStart("" + (at % 12 + 1), 2, "0"))
+        at = at + 1
+    }
+    byMonth := dict<Json>()
+    var reasons: Json[] = []
+    if !limited(ctx, orgId) {
+        args := [jsonValue(orgId), jsonValue(keys[0] + "-01")]
+        for row in rowsOrLog(ctx.db, "Anomaly precision", "SELECT substr(day, 1, 7) AS month, COUNT(*) AS detected, SUM(CASE WHEN suppressed_by_id IS NOT NULL THEN 1 ELSE 0 END) AS suppressed, SUM(CASE WHEN feedback_verdict = 'expected' THEN 1 ELSE 0 END) AS expected, SUM(CASE WHEN feedback_verdict = 'unexpected' THEN 1 ELSE 0 END) AS unexpected FROM cost_anomalies WHERE organization_id = $1 AND day >= $2 GROUP BY substr(day, 1, 7)", args) { byMonth.put(row.text("month"), row) }
+        for row in rowsOrLog(ctx.db, "Anomaly reasons", "SELECT feedback_reason AS reason, COUNT(*) AS n FROM cost_anomalies WHERE organization_id = $1 AND day >= $2 AND feedback_reason IS NOT NULL GROUP BY feedback_reason ORDER BY COUNT(*) DESC, feedback_reason", args) { reasons.push(Json { reason: row.get("reason"), count: row.num("n") }) }
+    }
+    var periods: Json[] = []
+    var totals = Json { detected: 0, suppressed: 0, expected: 0, unexpected: 0 }
+    for month in keys {
+        row := byMonth.getOr(month, Json {})
+        var period = Json { month }
+        for kind in ["detected", "suppressed", "expected", "unexpected"] {
+            period = period.set(kind, jsonValue(row.num(kind)))
+            totals = totals.set(kind, jsonValue(totals.num(kind) + row.num(kind)))
+        }
+        periods.push(period.set("precision", share(period.num("expected"), period.num("unexpected"))))
+    }
+    return Json { months, periods, totals: totals.set("precision", share(totals.num("expected"), totals.num("unexpected"))), reasons }
+}
+
+// A whole number from the query, or -1.
+func wholeQuery(ctx: RouteContext, name: string, usual: number) number {
+    asked := ctx.req.queryParam(name)
+    n := asked == "" ? usual : parseNumber(asked)
+    return floor(n) == n ? n : -1
+}
+
+export func anomalyAnswerRoutes() Route[] {
+    base := "/api/org/:orgId/costs"
+    one := base + "/anomalies/:anomalyId"
+    rules := base + "/anomaly-suppressions"
+    return [
+        Route {
+            method: "GET", pattern: base + "/anomalies", auth: "org", permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                days := wholeQuery(ctx, "days", 30)
+                if !(days >= 1 && days <= 90) { return jsonError(400, "days must be an integer between 1 and 90") }
+                view := viewOf(ctx, orgId)
+                if view.layers.length == 0 { fillCauses(ctx.services, orgId) }
+                return httpJson(200, Json { anomalies: findings(view, days, currentMillis(ctx.services) / 1000) }, Json {})
+            }
+        },
+        Route { method: "POST", pattern: one + "/acknowledge", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => acknowledge(ctx, paramOf(ctx, "orgId"), paramOf(ctx, "anomalyId")) },
+        Route { method: "POST", pattern: one + "/feedback", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => answer(ctx, paramOf(ctx, "orgId"), paramOf(ctx, "anomalyId")) },
+        Route { method: "DELETE", pattern: one + "/feedback", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => withdraw(ctx, paramOf(ctx, "orgId"), paramOf(ctx, "anomalyId")) },
+        Route {
+            method: "GET", pattern: base + "/anomaly-precision", auth: "org", permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                months := wholeQuery(ctx, "months", 6)
+                return months >= 1 && months <= 24 ? httpJson(200, precision(ctx, paramOf(ctx, "orgId"), months), Json {}) : jsonError(400, "months must be an integer between 1 and 24")
+            }
+        },
+        Route { method: "GET", pattern: base + "/anomaly-sensitivity", auth: "org", permission: "costs:read", handler: (ctx: RouteContext) => httpJson(200, sensitivity(ctx, paramOf(ctx, "orgId")), Json {}) },
+        Route {
+            method: "GET", pattern: rules, auth: "org", permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                var none: Json[] = []
+                return httpJson(200, Json { suppressions: limited(ctx, orgId) ? none : allRules(ctx, orgId) }, Json {})
+            }
+        },
+        Route { method: "POST", pattern: rules, auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => limited(ctx, paramOf(ctx, "orgId")) ? jsonError(404, "Not found") : saveRule(ctx, paramOf(ctx, "orgId"), "") },
+        Route {
+            method: "GET", pattern: rules + "/:suppressionId", auth: "org", permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rule := limited(ctx, orgId) ? jsonValue(null) : ruleNow(ctx, orgId, paramOf(ctx, "suppressionId"))
+                return rule.present() ? httpJson(200, rule, Json {}) : jsonError(404, "Not found")
+            }
+        },
+        Route { method: "PUT", pattern: rules + "/:suppressionId", auth: "org", permission: "costs:write", handler: (ctx: RouteContext) => limited(ctx, paramOf(ctx, "orgId")) ? jsonError(404, "Not found") : saveRule(ctx, paramOf(ctx, "orgId"), paramOf(ctx, "suppressionId")) },
+        Route {
+            method: "DELETE", pattern: rules + "/:suppressionId", auth: "org", permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "suppressionId")
+                if limited(ctx, orgId) { return jsonError(404, "Not found") }
+                var gone = false
+                failed := together(ctx.db, (batch: Batch) => { gone = dropRule(batch, orgId, id) })
+                if failed != "" { return refusal(broken("[anomalies] delete suppression", failed)) }
+                if !gone { return jsonError(404, "Not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_anomaly_suppression.delete", "cost_anomaly_suppression", id, Json {})
+                return httpReply(204, Json {}, "")
+            }
+        }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_late_answer_still_makes_a_rule_that_works() {
+        row := Json { day: "2026-03-01", dimension: "service", dimension_key: "S3" }
+        rule := ruleFrom(Json { recurrence: "one_off" }, row, "2026-04-10", "", "")
+        assertEq(rule.text("scopeKey") + " " + rule.text("startsOn") + " " + rule.text("expiresOn"), "S3 2026-03-01 2026-04-17")
+        assertEq(ruleProblem(ruleFrom(Json { recurrence: "weekly", scope: "account" }, row, "2026-04-10", "", "")), "Choose what the suppression covers")
+        assertEq(ruleProblem(rule.set("expiresOn", jsonValue("2029-03-03"))), "A suppression can last at most three years")
+    }
+
+    [test]
+    func two_expected_answers_make_a_thing_harder_to_report() {
+        assertEq(effectiveSigmas(3, 1, 0), 3)
+        assertEq(effectiveSigmas(3, 2, 0), 3.5)
+        assertEq(effectiveSigmas(3, 9, 0), 5)
+        assertEq(effectiveSigmas(9.5, 9, 0), 10)
+        assertEq(effectiveSigmas(3, 9, 1), 3)
+    }
+}

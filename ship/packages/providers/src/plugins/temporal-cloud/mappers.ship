@@ -1,0 +1,470 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, lastIndexOf, replace, toLower, stripPrefix } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { utf8, fromBase64 } from "std/bytes"
+import { sorted, compareText, Dict } from "std/collections"
+
+export func pluginId() string { return "temporal-cloud" }
+export func searchAttributesKey() string { return "__searchAttributes__" }
+export func replicasKey() string { return "__replicas__" }
+export func capacityKey() string { return "__capacity__" }
+export func connectivityKey() string { return "__connectivityRules__" }
+export func regionsKey() string { return "__regions__" }
+export func namespaceIdsKey() string { return "__namespaceIds__" }
+export func accessKey() string { return "__access__" }
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string
+) Json {
+    timestamp := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            clean = clean.set(k, v)
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.get(k)
+            if v.present() && v.asText() != "" {
+                resolved = resolved.set(k, jsonValue(v.asText()))
+            }
+        }
+    }
+    var res = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+    if parentResourceId != "" {
+        res = res.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return res
+}
+
+// ROLE_FINANCE_ADMIN -> financeadmin
+export func roleName(role: string) string {
+    if role == "" || role == "ROLE_UNSPECIFIED" { return "" }
+    return toLower(replace(stripPrefix(role, "ROLE_"), "_", ""))
+}
+
+export func roleEnum(role: string) Json {
+    lower := toLower(trim(role))
+    if lower == "owner" { return Json { ok: true, value: "ROLE_OWNER", error: "" } }
+    if lower == "admin" { return Json { ok: true, value: "ROLE_ADMIN", error: "" } }
+    if lower == "developer" { return Json { ok: true, value: "ROLE_DEVELOPER", error: "" } }
+    if lower == "financeadmin" { return Json { ok: true, value: "ROLE_FINANCE_ADMIN", error: "" } }
+    if lower == "read" { return Json { ok: true, value: "ROLE_READ", error: "" } }
+    if lower == "metricsread" { return Json { ok: true, value: "ROLE_METRICS_READ", error: "" } }
+    return Json { ok: false, value: "", error: "Unknown account role \"" + role + "\"" }
+}
+
+// PERMISSION_WRITE -> write
+export func permissionName(permission: string) string {
+    if permission == "" || permission == "PERMISSION_UNSPECIFIED" { return "" }
+    return toLower(stripPrefix(permission, "PERMISSION_"))
+}
+
+// RESOURCE_STATE_UPDATE_FAILED -> update failed
+export func stateName(state: string) string {
+    if state == "" { return "" }
+    var out = stripPrefix(state, "RESOURCE_STATE_")
+    out = stripPrefix(out, "REPLICA_STATE_")
+    out = stripPrefix(out, "STATE_")
+    out = stripPrefix(out, "HEALTH_")
+    return toLower(replace(out, "_", " "))
+}
+
+export func searchAttributeTypeName(attrType: string) string {
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_TEXT" { return "Text" }
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_KEYWORD" { return "Keyword" }
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_INT" { return "Int" }
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_DOUBLE" { return "Double" }
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_BOOL" { return "Bool" }
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_DATETIME" { return "Datetime" }
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_KEYWORD_LIST" { return "KeywordList" }
+    return stripPrefix(attrType, "SEARCH_ATTRIBUTE_TYPE_")
+}
+
+export func formatTags(tags: Json) string {
+    if tags.kind() != "object" { return "" }
+    keys := sorted(tags.keys(), compareText)
+    var parts: string[] = []
+    for k in keys {
+        parts.push(k + "=" + tags.text(k))
+    }
+    return join(parts, ", ")
+}
+
+func accessSummary(access: Json) string {
+    nsAccess := access.get("namespaceAccesses")
+    if nsAccess.kind() != "object" { return "" }
+    var entries: string[] = []
+    for ns in nsAccess.keys() {
+        perm := permissionName(nsAccess.get(ns).text("permission"))
+        entries.push(ns + ": " + (perm != "" ? perm : "none"))
+    }
+    return join(sorted(entries, compareText), ", ")
+}
+
+export func mapNamespace(accountId: string, ns: Json) Json {
+    spec := ns.get("spec")
+    id := ns.text("namespace") != "" ? ns.text("namespace") : spec.text("name")
+    var regions: string[] = []
+    for r in spec.rows("regions") {
+        if r.asText() != "" { regions.push(r.asText()) }
+    }
+    if regions.length == 0 {
+        for rep in ns.rows("replicas") {
+            if rep.text("region") != "" { regions.push(rep.text("region")) }
+        }
+    }
+    searchAttrs := spec.get("searchAttributes")
+    searchAttrsObj := searchAttrs.kind() == "object" ? searchAttrs : Json {}
+
+    var capacityMode = ""
+    capObj := ns.get("capacity")
+    if capObj.get("provisioned").present() {
+        cv := capObj.get("provisioned").get("currentValue")
+        capacityMode = "Provisioned (" + (cv.present() ? cv.asText() : "?") + " TRU)"
+    } else if capObj.get("onDemand").present() {
+        capacityMode = "On demand"
+    }
+
+    var saList: string[] = []
+    for saName in searchAttrsObj.keys() {
+        saList.push(saName + " (" + searchAttributeTypeName(searchAttrsObj.text(saName)) + ")")
+    }
+    saText := join(sorted(saList, compareText), ", ")
+
+    activeRegion := ns.text("activeRegion") != "" ? ns.text("activeRegion") : (regions.length > 0 ? regions[0] : "")
+    mtlsObj := spec.get("mtlsAuth")
+    mtlsEnabled := mtlsObj.get("enabled").kind() == "boolean" ? mtlsObj.flag("enabled") : mtlsObj.text("acceptedClientCa") != ""
+    idParts := split(id, ".")
+    shortName := spec.text("name") != "" ? spec.text("name") : (idParts.length > 0 ? idParts[0] : "")
+
+    var replicasJson: Json[] = []
+    if ns.rows("replicas").length > 0 {
+        replicasJson = ns.rows("replicas")
+    } else {
+        regStatus := ns.get("regionStatus")
+        for reg in regions {
+            var repItem = Json {
+                region: reg,
+                isPrimary: reg == activeRegion
+            }
+            st := regStatus.get(reg).text("state")
+            if st != "" { repItem = repItem.set("state", jsonValue(st)) }
+            replicasJson.push(repItem)
+        }
+    }
+
+    var fields = Json {
+        namespaceId: id,
+        name: shortName,
+        description: spec.text("description"),
+        deleteProtection: spec.get("lifecycle").flag("enableDeleteProtection"),
+        apiKeyAuth: spec.get("apiKeyAuth").flag("enabled"),
+        mtlsAuth: mtlsEnabled,
+        codecServerEndpoint: spec.get("codecServer").text("endpoint"),
+        taskQueueFairness: spec.get("fairness").flag("taskQueueFairnessEnabled"),
+        tags: formatTags(ns.get("tags")),
+        state: stateName(ns.text("state")),
+        regions: join(regions, ", "),
+        region: activeRegion,
+        multiRegion: regions.length > 1,
+        grpcAddress: ns.get("endpoints").text("grpcAddress"),
+        mtlsGrpcAddress: ns.get("endpoints").text("mtlsGrpcAddress"),
+        webAddress: ns.get("endpoints").text("webAddress"),
+        capacityMode,
+        searchAttributes: saText,
+        projectId: ns.text("projectId"),
+        createdAt: ns.text("createdTime"),
+        modifiedAt: ns.text("lastModifiedTime")
+    }
+    if spec.get("retentionDays").present() {
+        fields = fields.set("retentionDays", spec.get("retentionDays"))
+    }
+    if ns.get("limits").get("actionsPerSecondLimit").present() {
+        fields = fields.set("apsLimit", ns.get("limits").get("actionsPerSecondLimit"))
+    }
+
+    var outputs = Json {
+        namespaceId: id,
+        grpcAddress: ns.get("endpoints").text("grpcAddress"),
+        mtlsGrpcAddress: ns.get("endpoints").text("mtlsGrpcAddress"),
+        webAddress: ns.get("endpoints").text("webAddress")
+    }
+    outputs = outputs.set(searchAttributesKey(), jsonValue(searchAttrsObj.encode()))
+    outputs = outputs.set(replicasKey(), jsonValue(jsonValue(replicasJson).encode()))
+    connIds := spec.get("connectivityRuleIds").kind() == "array" ? spec.get("connectivityRuleIds") : jsonValue([])
+    outputs = outputs.set(connectivityKey(), jsonValue(connIds.encode()))
+
+    return makeInstance(
+        accountId,
+        "namespace",
+        id,
+        spec.text("name") != "" ? spec.text("name") : id,
+        fields,
+        outputs,
+        ""
+    )
+}
+
+export func exportSinkExternalId(namespaceId: string, name: string) string {
+    return namespaceId + "/" + name
+}
+
+export func parseExportSinkId(externalId: string) Json {
+    slash := lastIndexOf(externalId, "/")
+    nsId := slash > 0 ? substring(externalId, 0, slash) : ""
+    name := slash >= 0 ? substring(externalId, slash + 1, len(externalId)) : ""
+    if nsId == "" || name == "" {
+        return Json {
+            ok: false,
+            namespaceId: "",
+            name: "",
+            error: "Temporal Cloud plugin: \"" + externalId + "\" is not an export sink id"
+        }
+    }
+    return Json { ok: true, namespaceId: nsId, name, error: "" }
+}
+
+export func mapExportSink(accountId: string, namespaceId: string, sink: Json) Json {
+    spec := sink.get("spec")
+    name := sink.text("name") != "" ? sink.text("name") : spec.text("name")
+    s3 := spec.get("s3")
+    gcs := spec.get("gcs")
+    azure := spec.get("azureBlob")
+    hasS3 := s3.present() && s3.kind() == "object"
+    hasGcs := gcs.present() && gcs.kind() == "object"
+    hasAzure := azure.present() && azure.kind() == "object"
+    dest := hasS3 ? "S3" : (hasGcs ? "GCS" : (hasAzure ? "Azure Blob" : ""))
+    bucket := hasS3 ? s3.text("bucketName") : (hasGcs ? gcs.text("bucketName") : azure.text("containerName"))
+    bucketRegion := hasS3 ? s3.text("region") : (hasGcs ? gcs.text("region") : azure.text("region"))
+
+    fields := Json {
+        name,
+        namespaceId,
+        enabled: spec.flag("enabled"),
+        destination: dest,
+        bucketName: bucket,
+        bucketRegion,
+        roleName: s3.text("roleName"),
+        awsAccountId: s3.text("awsAccountId"),
+        kmsArn: s3.text("kmsArn"),
+        gcpProjectId: gcs.text("gcpProjectId"),
+        serviceAccountId: gcs.text("saId"),
+        azureTenantId: azure.text("tenantId"),
+        azureSubscriptionId: azure.text("subscriptionId"),
+        azureResourceGroup: azure.text("resourceGroup"),
+        azureStorageAccount: azure.text("storageAccount"),
+        health: stateName(sink.text("health")),
+        errorMessage: sink.text("errorMessage"),
+        state: stateName(sink.text("state")),
+        latestExportAt: sink.text("latestDataExportTime"),
+        lastHealthCheckAt: sink.text("lastHealthCheckTime")
+    }
+    return makeInstance(
+        accountId,
+        "export-sink",
+        exportSinkExternalId(namespaceId, name),
+        name,
+        fields,
+        Json { name },
+        accountId + ":namespace:" + namespaceId
+    )
+}
+
+export func mapUser(accountId: string, u: Json) Json {
+    id := u.text("id")
+    spec := u.get("spec")
+    email := spec.text("email")
+    acc := spec.get("access")
+    var customRoles: string[] = []
+    for cr in acc.get("accountAccess").rows("customRoles") {
+        if cr.asText() != "" { customRoles.push(cr.asText()) }
+    }
+    nsAccess := acc.get("namespaceAccesses")
+    nsAccessObj := nsAccess.kind() == "object" ? nsAccess : Json {}
+    fields := Json {
+        email,
+        accountRole: roleName(acc.get("accountAccess").text("role")),
+        namespaceAccess: accessSummary(acc),
+        customRoles: join(customRoles, ", "),
+        state: stateName(u.text("state")),
+        invitedAt: u.get("invitation").text("createdTime"),
+        inviteExpiresAt: u.get("invitation").text("expiredTime"),
+        createdAt: u.text("createdTime"),
+        modifiedAt: u.text("lastModifiedTime")
+    }
+    var outputs = Json { userId: id, email }
+    outputs = outputs.set(accessKey(), jsonValue(nsAccessObj.encode()))
+    return makeInstance(accountId, "user", id, email != "" ? email : id, fields, outputs, "")
+}
+
+export func mapServiceAccount(accountId: string, sa: Json) Json {
+    id := sa.text("id")
+    spec := sa.get("spec")
+    scoped := spec.get("namespaceScopedAccess")
+    scopedNs := scoped.text("namespace")
+    var nsAccessSummary = ""
+    var accessMap = Json {}
+    if scopedNs != "" {
+        perm := permissionName(scoped.get("access").text("permission"))
+        nsAccessSummary = scopedNs + ": " + (perm != "" ? perm : "none")
+        scopedAcc := scoped.get("access").kind() == "object" ? scoped.get("access") : Json {}
+        accessMap = accessMap.set(scopedNs, scopedAcc)
+    } else {
+        nsAccessSummary = accessSummary(spec.get("access"))
+        rawMap := spec.get("access").get("namespaceAccesses")
+        if rawMap.kind() == "object" { accessMap = rawMap }
+    }
+    fields := Json {
+        name: spec.text("name"),
+        description: spec.text("description"),
+        accountRole: scopedNs != "" ? "" : roleName(spec.get("access").get("accountAccess").text("role")),
+        scope: scopedNs != "" ? "Namespace" : "Account",
+        scopedNamespace: scopedNs,
+        namespaceAccess: nsAccessSummary,
+        state: stateName(sa.text("state")),
+        createdAt: sa.text("createdTime"),
+        modifiedAt: sa.text("lastModifiedTime")
+    }
+    var outputs = Json { serviceAccountId: id }
+    outputs = outputs.set(accessKey(), jsonValue(accessMap.encode()))
+    return makeInstance(accountId, "service-account", id, spec.text("name") != "" ? spec.text("name") : id, fields, outputs, "")
+}
+
+export func mapApiKey(accountId: string, k: Json, owners: Dict<string>) Json {
+    id := k.text("id")
+    spec := k.get("spec")
+    rawOwnerType := spec.text("ownerType")
+    ownerType := rawOwnerType == "OWNER_TYPE_SERVICE_ACCOUNT" ? "Service account" : (rawOwnerType == "OWNER_TYPE_USER" ? "User" : "")
+    ownerId := spec.text("ownerId")
+    ownerName := ownerId != "" ? owners.getOr(ownerId, ownerId) : ""
+    fields := Json {
+        displayName: spec.text("displayName"),
+        description: spec.text("description"),
+        ownerType,
+        owner: ownerName,
+        disabled: spec.flag("disabled"),
+        expiresAt: spec.text("expiryTime"),
+        state: stateName(k.text("state")),
+        createdAt: k.text("createdTime"),
+        modifiedAt: k.text("lastModifiedTime")
+    }
+    return makeInstance(accountId, "api-key", id, spec.text("displayName") != "" ? spec.text("displayName") : id, fields, Json { keyId: id }, "")
+}
+
+func padBase64(input: string) string {
+    var cleaned = replace(input, "\r", "")
+    cleaned = replace(cleaned, "\n", "")
+    cleaned = replace(cleaned, " ", "")
+    cleaned = replace(cleaned, "\t", "")
+    rem := len(cleaned) % 4
+    if rem == 2 { return cleaned + "==" }
+    if rem == 3 { return cleaned + "=" }
+    return cleaned
+}
+
+export func decodePayload(data: string) string {
+    if data == "" { return "" }
+    decoded := fromBase64(padBase64(data))
+    if !decoded.present() { return "" }
+    text := decoded.text()
+    parsed := readJson(text)
+    if parsed.kind() == "string" {
+        return parsed.asText()
+    }
+    return text
+}
+
+export func encodePayload(text: string) Json {
+    return Json {
+        data: utf8(jsonValue(text).encode()).base64(),
+        metadata: Json {
+            encoding: utf8("json/plain").base64()
+        }
+    }
+}
+
+export func mapNexusEndpoint(accountId: string, e: Json) Json {
+    id := e.text("id")
+    spec := e.get("spec")
+    target := spec.get("targetSpec").get("workerTargetSpec")
+    descData := spec.get("description").text("data")
+    description := descData != "" ? decodePayload(descData) : ""
+    var callers: string[] = []
+    for p in spec.rows("policySpecs") {
+        nsId := p.get("allowedCloudNamespacePolicySpec").text("namespaceId")
+        if nsId != "" { callers.push(nsId) }
+    }
+    fields := Json {
+        name: spec.text("name"),
+        targetNamespace: target.text("namespaceId"),
+        taskQueue: target.text("taskQueue"),
+        allowedCallers: join(callers, ", "),
+        description,
+        state: stateName(e.text("state")),
+        createdAt: e.text("createdTime"),
+        modifiedAt: e.text("lastModifiedTime")
+    }
+    return makeInstance(accountId, "nexus-endpoint", id, spec.text("name") != "" ? spec.text("name") : id, fields, Json { endpointId: id, name: spec.text("name") }, "")
+}
+
+export func mapConnectivityRule(accountId: string, r: Json, attached: Dict<string[]>) Json {
+    id := r.text("id")
+    spec := r.get("spec")
+    priv := spec.get("privateRule")
+    pub := spec.get("publicRule")
+    hasPriv := priv.present() && priv.kind() == "object"
+    hasPub := pub.present() && pub.kind() == "object"
+    ruleType := hasPriv ? "Private" : (hasPub ? "Public" : "")
+    var endpoint = ""
+    if hasPriv {
+        az := priv.text("azurePeResourceId")
+        if az != "" {
+            azParts := split(az, "/")
+            endpoint = azParts.length > 0 ? azParts[azParts.length - 1] : ""
+        } else {
+            endpoint = priv.text("connectionId")
+        }
+    }
+    label := hasPriv ?
+        trim("Private " + priv.text("region") + " " + endpoint) :
+        ("Public" + (pub.flag("enableStableIps") ? " (stable IPs)" : ""))
+
+    var fields = Json {
+        "type": ruleType,
+        region: priv.text("region"),
+        connectionId: priv.text("connectionId"),
+        azurePeResourceId: priv.text("azurePeResourceId"),
+        gcpProjectId: priv.text("gcpProjectId"),
+        namespaces: join(attached.getOr(id, []), ", "),
+        state: stateName(r.text("state")),
+        createdAt: r.text("createdTime")
+    }
+    if hasPub {
+        fields = fields.set("stableIps", jsonValue(pub.flag("enableStableIps")))
+    }
+    return makeInstance(accountId, "connectivity-rule", id, label != "" ? label : id, fields, Json { ruleId: id }, "")
+}

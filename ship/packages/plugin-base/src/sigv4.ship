@@ -1,0 +1,335 @@
+import { sha256, sha256Bytes, hmacSha256Raw, hmacSha256Hex } from "std/crypto"
+import { Bytes, utf8, fromBase64, concatBytes } from "std/bytes"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl, encodeUrlComponent } from "std/url"
+import {
+    trim, split, join, len, substring, indexOf,
+    startsWith, endsWith, contains, replace, toLower, toUpper, stripPrefix
+} from "std/str"
+import { floor } from "std/math"
+import { sorted, compareText } from "std/collections"
+import { jsonValue } from "std/json"
+
+const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const HEX_DIGITS = "0123456789abcdef"
+
+func hexValue(ch: string) number {
+    if len(ch) != 1 { return -1 }
+    return indexOf(HEX_DIGITS, toLower(ch))
+}
+
+func bytesToBase64(vals: number[]) string {
+    var out = ""
+    var i = 0
+    n := vals.length
+    for i < n {
+        b0 := vals[i]
+        has1 := i + 1 < n
+        has2 := i + 2 < n
+        b1 := has1 ? vals[i + 1] : 0
+        b2 := has2 ? vals[i + 2] : 0
+        c0 := floor(b0 / 4)
+        c1 := (b0 % 4) * 16 + floor(b1 / 16)
+        c2 := (b1 % 16) * 4 + floor(b2 / 64)
+        c3 := b2 % 64
+        out = out + substring(BASE64_ALPHABET, c0, c0 + 1)
+        out = out + substring(BASE64_ALPHABET, c1, c1 + 1)
+        out = out + (has1 ? substring(BASE64_ALPHABET, c2, c2 + 1) : "=")
+        out = out + (has2 ? substring(BASE64_ALPHABET, c3, c3 + 1) : "=")
+        i = i + 3
+    }
+    return out
+}
+
+func tryPercentDecode(raw: string) Json {
+    if !contains(raw, "%") {
+        return Json { ok: true, text: raw }
+    }
+    var parts: Bytes[] = []
+    var pctBytes: number[] = []
+    var literalStart = 0
+    var i = 0
+    n := len(raw)
+    for i < n {
+        if substring(raw, i, i + 1) == "%" {
+            if i + 2 >= n {
+                return Json { ok: false, text: raw }
+            }
+            hi := hexValue(substring(raw, i + 1, i + 2))
+            lo := hexValue(substring(raw, i + 2, i + 3))
+            if hi < 0 || lo < 0 {
+                return Json { ok: false, text: raw }
+            }
+            if i > literalStart {
+                parts.push(utf8(substring(raw, literalStart, i)))
+            }
+            pctBytes.push(hi * 16 + lo)
+            i = i + 3
+            literalStart = i
+        } else {
+            if pctBytes.length > 0 {
+                chunk := fromBase64(bytesToBase64(pctBytes))
+                if !chunk.present() { return Json { ok: false, text: raw } }
+                parts.push(chunk)
+                pctBytes = []
+            }
+            i = i + 1
+        }
+    }
+    if pctBytes.length > 0 {
+        chunk := fromBase64(bytesToBase64(pctBytes))
+        if !chunk.present() { return Json { ok: false, text: raw } }
+        parts.push(chunk)
+    }
+    if literalStart < n {
+        parts.push(utf8(substring(raw, literalStart, n)))
+    }
+    combined := concatBytes(parts)
+    if !combined.present() || !combined.validUtf8() {
+        return Json { ok: false, text: raw }
+    }
+    return Json { ok: true, text: combined.text() }
+}
+
+func percentDecodeOrRaw(raw: string) string {
+    decoded := tryPercentDecode(raw)
+    return decoded.flag("ok") ? decoded.text("text") : raw
+}
+
+func trimTrailingSlash(s: string) string {
+    var out = s
+    for endsWith(out, "/") {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+func normalizeHeaderValue(raw: string) string {
+    trimmed := trim(raw)
+    var out = ""
+    var inSpace = false
+    var i = 0
+    n := len(trimmed)
+    for i < n {
+        ch := substring(trimmed, i, i + 1)
+        if ch == " " || ch == "\t" || ch == "\r" || ch == "\n" {
+            if !inSpace {
+                out = out + " "
+                inSpace = true
+            }
+        } else {
+            out = out + ch
+            inSpace = false
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func isoToAmzDate(iso: string) string {
+    var clean = trim(iso)
+    if clean == "" { return "" }
+    dot := indexOf(clean, ".")
+    if dot >= 0 {
+        clean = substring(clean, 0, dot) + "Z"
+    }
+    clean = replace(clean, "-", "")
+    clean = replace(clean, ":", "")
+    return clean
+}
+
+func compareQueryPair(a: Json, b: Json) number {
+    cmp := compareText(a.text("k"), b.text("k"))
+    return cmp != 0 ? cmp : compareText(a.text("v"), b.text("v"))
+}
+
+func canonicalQueryString(rawQuery: string) string {
+    if rawQuery == "" { return "" }
+    var pairs: Json[] = []
+    for part in split(rawQuery, "&") {
+        if part == "" { continue }
+        eqIdx := indexOf(part, "=")
+        rawK := eqIdx < 0 ? part : substring(part, 0, eqIdx)
+        rawV := eqIdx < 0 ? "" : substring(part, eqIdx + 1, len(part))
+        k := percentDecodeOrRaw(replace(rawK, "+", " "))
+        v := percentDecodeOrRaw(replace(rawV, "+", " "))
+        pairs.push(Json { k: uriEncodeRfc3986(k), v: uriEncodeRfc3986(v) })
+    }
+    ordered := sorted(pairs, (a: Json, b: Json) => compareQueryPair(a, b))
+    var encoded: string[] = []
+    for pair in ordered {
+        encoded.push(pair.text("k") + "=" + pair.text("v"))
+    }
+    return join(encoded, "&")
+}
+
+func encodeS3Key(key: string) string {
+    if key == "" { return "" }
+    var parts: string[] = []
+    for seg in split(key, "/") {
+        parts.push(uriEncodeRfc3986(seg))
+    }
+    return join(parts, "/")
+}
+
+func joinS3Query(query: Json) string {
+    if !query.present() || query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        parts.push(uriEncodeRfc3986(k) + "=" + uriEncodeRfc3986(val.asText()))
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+// RFC 3986 encoding: unreserved characters stay, everything else is %XX.
+export func uriEncodeRfc3986(s: string) string {
+    var out = encodeUrlComponent(s)
+    out = replace(out, "!", "%21")
+    out = replace(out, "'", "%27")
+    out = replace(out, "(", "%28")
+    out = replace(out, ")", "%29")
+    out = replace(out, "*", "%2A")
+    return out
+}
+
+// Canonical S3 path: decode each segment and RFC 3986 encode it exactly once.
+export func canonicalS3Path(pathname: string) string {
+    var encoded: string[] = []
+    for seg in split(pathname, "/") {
+        if seg == "" {
+            encoded.push("")
+        } else {
+            decoded := tryPercentDecode(seg)
+            if decoded.flag("ok") {
+                encoded.push(uriEncodeRfc3986(decoded.text("text")))
+            } else {
+                encoded.push(seg)
+            }
+        }
+    }
+    path := join(encoded, "/")
+    return path != "" ? path : "/"
+}
+
+// Pure ShipScript AWS Signature Version 4 request signer.
+// Returns Json { url, headers } (and error on invalid URL).
+export func signAwsV4(opts: Json) Json {
+    accessKey := opts.text("accessKey")
+    secretKey := opts.text("secretKey")
+    region := opts.text("region")
+    service := opts.text("service") != "" ? opts.text("service") : "s3"
+    method := opts.text("method") != "" ? toUpper(opts.text("method")) : "GET"
+    rawUrl := opts.text("url")
+
+    parsed := resolveUrl(rawUrl, "")
+    if !parsed.present() {
+        return Json { url: rawUrl, headers: Json {}, error: "Invalid URL: " + rawUrl }
+    }
+
+    hostname := parsed.text("hostname")
+    port := parsed.text("port")
+    hostHeader := port != "" ? hostname + ":" + port : hostname
+    canonPath := canonicalS3Path(parsed.text("path"))
+    rawQuery := parsed.text("query")
+    canonQuery := canonicalQueryString(rawQuery)
+    signedUrl := parsed.text("origin") + canonPath + (rawQuery != "" ? "?" + rawQuery : "")
+
+    var signedHeadersMap = Json { host: hostHeader }
+    inputHeaders := opts.get("headers")
+    if inputHeaders.present() && inputHeaders.kind() == "object" {
+        for hk in inputHeaders.keys() {
+            lk := toLower(trim(hk))
+            if lk == "" || lk == "authorization" { continue }
+            signedHeadersMap = signedHeadersMap.set(lk, jsonValue(inputHeaders.text(hk)))
+        }
+    }
+
+    sessionToken := opts.text("sessionToken")
+    if sessionToken != "" && !signedHeadersMap.get("x-amz-security-token").present() {
+        signedHeadersMap = signedHeadersMap.set("x-amz-security-token", jsonValue(sessionToken))
+    }
+
+    var amzDate = ""
+    explicitDate := trim(opts.text("amzDate"))
+    isoDate := trim(opts.text("isoDate"))
+    if explicitDate != "" {
+        amzDate = contains(explicitDate, "-") || contains(explicitDate, ":") ? isoToAmzDate(explicitDate) : explicitDate
+    } else if isoDate != "" {
+        amzDate = isoToAmzDate(isoDate)
+    } else if opts.get("nowMs").kind() == "number" {
+        amzDate = isoToAmzDate(isoFromMillis(opts.num("nowMs")))
+    } else if len(trim(signedHeadersMap.text("x-amz-date"))) == 16 {
+        amzDate = trim(signedHeadersMap.text("x-amz-date"))
+    } else {
+        amzDate = isoToAmzDate(isoFromMillis(now()))
+    }
+    dateStamp := substring(amzDate, 0, 8)
+    signedHeadersMap = signedHeadersMap.set("x-amz-date", jsonValue(amzDate))
+
+    var payloadHash = trim(signedHeadersMap.text("x-amz-content-sha256"))
+    if payloadHash == "" {
+        if opts.get("bodyBase64").kind() == "string" && opts.text("bodyBase64") != "" {
+            payloadBytes := fromBase64(opts.text("bodyBase64"))
+            payloadHash = payloadBytes.present() ? sha256Bytes(payloadBytes) : EMPTY_SHA256
+        } else if opts.get("body").kind() == "string" && opts.text("body") != "" {
+            payloadHash = sha256(opts.text("body"))
+        } else {
+            payloadHash = EMPTY_SHA256
+        }
+        signedHeadersMap = signedHeadersMap.set("x-amz-content-sha256", jsonValue(payloadHash))
+    }
+
+    sortedKeys := sorted(signedHeadersMap.keys(), (a: string, b: string) => compareText(a, b))
+    var canonicalHeaders = ""
+    for k in sortedKeys {
+        canonicalHeaders = canonicalHeaders + k + ":" + normalizeHeaderValue(signedHeadersMap.text(k)) + "\n"
+    }
+    signedHeadersList := join(sortedKeys, ";")
+
+    canonicalRequest := method + "\n" + canonPath + "\n" + canonQuery + "\n" + canonicalHeaders + "\n" + signedHeadersList + "\n" + payloadHash
+    credentialScope := dateStamp + "/" + region + "/" + service + "/aws4_request"
+    stringToSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + credentialScope + "\n" + sha256(canonicalRequest)
+
+    kDate := hmacSha256Raw(utf8("AWS4" + secretKey), utf8(dateStamp))
+    kRegion := hmacSha256Raw(kDate, utf8(region))
+    kService := hmacSha256Raw(kRegion, utf8(service))
+    kSigning := hmacSha256Raw(kService, utf8("aws4_request"))
+    signature := hmacSha256Hex(kSigning, utf8(stringToSign))
+
+    authHeader := "AWS4-HMAC-SHA256 Credential=" + accessKey + "/" + credentialScope + ", SignedHeaders=" + signedHeadersList + ", Signature=" + signature
+    outHeaders := signedHeadersMap.set("Authorization", jsonValue(authHeader))
+
+    return Json { url: signedUrl, headers: outHeaders }
+}
+
+// Build a virtual-hosted-style URL: https://{bucket}.{baseHost}/{key}?qs
+export func virtualHostedS3Url(baseHost: string, bucket: string, key: string, query: Json) string {
+    var scheme = "https://"
+    var bareHost = baseHost
+    if startsWith(baseHost, "http://") {
+        scheme = "http://"
+        bareHost = stripPrefix(baseHost, "http://")
+    } else if startsWith(baseHost, "https://") {
+        bareHost = stripPrefix(baseHost, "https://")
+    }
+    bareHost = trimTrailingSlash(bareHost)
+    encodedKey := encodeS3Key(key)
+    path := encodedKey != "" ? "/" + encodedKey : "/"
+    return scheme + bucket + "." + bareHost + path + joinS3Query(query)
+}
+
+// Build a path-style URL: https://{host}/{bucket}/{key}?qs
+export func pathStyleS3Url(host: string, bucket: string, key: string, query: Json) string {
+    var origin = ""
+    if startsWith(host, "http://") || startsWith(host, "https://") {
+        origin = trimTrailingSlash(host)
+    } else {
+        origin = "https://" + trimTrailingSlash(host)
+    }
+    encodedKey := encodeS3Key(key)
+    path := encodedKey != "" ? "/" + bucket + "/" + encodedKey : "/" + bucket
+    return origin + path + joinS3Query(query)
+}

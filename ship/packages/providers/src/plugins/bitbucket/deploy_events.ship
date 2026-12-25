@@ -1,0 +1,67 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { deployTime } from "@infrawrench/ship-plugin-base"
+
+func readField(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+func readOutput(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    outs := resource.get("resolvedOutputs")
+    if outs.kind() != "object" { return "" }
+    val := outs.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+func mapPipelineDeployStatus(raw: string) string {
+    s := toLower(trim(raw))
+    if s == "successful" { return "success" }
+    if s == "failed" || s == "error" { return "failure" }
+    if s == "stopped" { return "canceled" }
+    return "in_progress"
+}
+
+export func toBitbucketDeployEvent(resource: Json) Json {
+    if readField(resource, "refType") == "pullrequest" {
+        return jsonValue(null)
+    }
+    fields := resource.get("fields")
+    var at = deployTime(fields.get("completedAt"))
+    if at == "" {
+        at = deployTime(fields.get("createdAt"))
+    }
+    if at == "" { return jsonValue(null) }
+
+    repo := readField(resource, "repository")
+    selector := readField(resource, "selector")
+    name := selector != "" && repo != "" ? repo + " " + selector :
+        (repo != "" ? repo : resource.text("displayName"))
+    commitSha := readField(resource, "commit")
+    webUrl := readOutput(resource, "webUrl")
+
+    return Json {
+        kind: "pipeline",
+        name,
+        environment: null,
+        repository: repo != "" ? jsonValue(repo) : jsonValue(null),
+        commitSha: commitSha != "" ? jsonValue(commitSha) : jsonValue(null),
+        commitAt: null,
+        deployedAt: at,
+        status: mapPipelineDeployStatus(readField(resource, "result")),
+        isRollback: false,
+        url: webUrl != "" ? jsonValue(webUrl) : jsonValue(null)
+    }
+}
+
+export func bitbucketDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["pipeline"]
+    }
+}

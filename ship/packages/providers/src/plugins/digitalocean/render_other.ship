@@ -1,0 +1,362 @@
+import { jsonValue } from "std/json"
+import { split, substring } from "std/str"
+import { isoFromMillis, now } from "std/time"
+import { randomBytesHex } from "std/crypto"
+import { includes } from "std/collections"
+import {
+    formatDnsTtl,
+    renderDnsRecordDetail as sharedRenderDnsRecordDetail
+} from "@infrawrench/ship-plugin-base"
+import { parseJsonArray } from "./service_listers"
+import { kafkaAclFields } from "./create_shared"
+
+export func applyManagedDatabaseDetail(detail: Json, resource: Json) Json {
+    var next = detail
+    fields := resource.get("fields")
+    status := fields.text("status")
+    online := status == "online"
+    engine := fields.text("engine")
+    needsMintButton := online && includes(["mongodb", "redis", "valkey", "opensearch", "kafka"], engine)
+
+    if engine != "mongodb" {
+        next = next.set("logs", Json { defaultTailLines: 200 })
+    }
+
+    if needsMintButton {
+        var promptFields: Json[] = [
+            Json {
+                key: "name",
+                label: "Username",
+                kind: "text",
+                required: true,
+                defaultValue: "infrawrench-" + randomBytesHex(3),
+                description: "Letters, digits, and `_-` only. Must be unique within the cluster."
+            }
+        ]
+        if engine == "kafka" {
+            for kf in kafkaAclFields() { promptFields.push(kf) }
+        }
+        var headerActions = next.rows("headerActions")
+        headerActions.push(Json {
+            kind: "action",
+            label: "+ Make connection user",
+            variant: "ghost",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "make-db-user",
+                title: "Create connection user",
+                description: "DigitalOcean reveals a database user's credential exactly once, at creation. Infrawrench creates the user, captures that credential, and stores it locally so this cluster's peer-pane connection works.",
+                submitLabel: "Create user",
+                fields: promptFields
+            }
+        })
+        next = next.set("headerActions", jsonValue(headerActions))
+    }
+    return next
+}
+
+export func applyDatabaseUserDetail(detail: Json, resource: Json) Json {
+    role := resource.get("fields").text("role")
+    var sections = detail.rows("sections")
+    sections.push(Json {
+        kind: "section",
+        title: "Credential",
+        children: [
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "The password DO returned at create time is stored locally and used to fill in the cluster's connection string. DO doesn't expose passwords for users it didn't create via this flow, so pre-existing users (including `doadmin`) show no stored password."
+            }
+        ]
+    })
+    return detail.set("subtitle", jsonValue("Database user · " + (role != "" ? role : "user"))).set("sections", jsonValue(sections))
+}
+
+export func renderDomainDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "DNS Domain",
+        status: Json { kind: "status-dot", status: "healthy", label: "Active" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Domain Info",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Domain", value: fields.text("name"), copyable: true },
+                            Json { key: "Default TTL", value: formatDnsTtl(fields.num("ttl")) }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Nameservers",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "NS 1", value: "ns1.digitalocean.com", copyable: true },
+                            Json { key: "NS 2", value: "ns2.digitalocean.com", copyable: true },
+                            Json { key: "NS 3", value: "ns3.digitalocean.com", copyable: true }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        content: "Point your domain registrar to these nameservers to use DigitalOcean DNS.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+export func renderDnsRecordDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var extraInfoItems: Json[] = []
+    if fields.get("port").present() {
+        extraInfoItems.push(Json { key: "Port", value: fields.get("port").asText() })
+    }
+    if fields.get("weight").present() {
+        extraInfoItems.push(Json { key: "Weight", value: fields.get("weight").asText() })
+    }
+    if fields.text("tag") != "" {
+        extraInfoItems.push(Json { key: "Tag", value: fields.text("tag") })
+    }
+    extra := extraInfoItems.length > 0 ? Json { extraInfoItems } : Json {}
+    return sharedRenderDnsRecordDetail(resource, extra)
+}
+
+export func applyVolumeDetail(detail: Json, resource: Json) Json {
+    fields := resource.get("fields")
+    var dropletIds: string[] = []
+    for part in split(fields.text("dropletIds"), ",") {
+        if part != "" { dropletIds.push(part) }
+    }
+    isAttached := dropletIds.length > 0
+    today := substring(isoFromMillis(now()), 0, 10)
+    volName := fields.text("name") != "" ? fields.text("name") : "vol"
+    sizeGb := fields.text("sizeGb") != "" ? fields.text("sizeGb") : "100"
+
+    var headerActions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } },
+        Json {
+            kind: "action",
+            label: "Take Snapshot…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "volume-snapshot",
+                title: "Snapshot volume",
+                description: "Captures a point-in-time copy of this volume. Snapshots inherit the volume's region but can be used to create volumes in any DO region.",
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Snapshot Name",
+                        kind: "text",
+                        required: true,
+                        defaultValue: volName + "-" + today
+                    }
+                ],
+                submitLabel: "Snapshot"
+            }
+        },
+        Json {
+            kind: "action",
+            label: "Resize…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "volume-resize",
+                title: "Resize volume",
+                description: "Volumes can only grow; shrinking is not supported. The filesystem may need a manual `resize2fs` / `xfs_growfs` afterwards.",
+                fields: [
+                    Json {
+                        key: "sizeGb",
+                        label: "New Size (GiB)",
+                        kind: "number",
+                        required: true,
+                        defaultValue: sizeGb,
+                        description: "Must be greater than the current size."
+                    }
+                ],
+                submitLabel: "Resize"
+            }
+        }
+    ]
+    if isAttached {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Detach",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "detach",
+                confirmMessage: "Detach this volume from droplet " + dropletIds[0] + "? Make sure the filesystem is unmounted first.",
+                successMessage: "Detach queued."
+            }
+        })
+    }
+    return detail.set("headerActions", jsonValue(headerActions))
+}
+
+export func applySnapshotDetail(detail: Json, _resource: Json) Json {
+    return detail.set("headerActions", jsonValue([
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]))
+}
+
+export func applyImageDetail(detail: Json, _resource: Json) Json {
+    return detail.set("headerActions", jsonValue([
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]))
+}
+
+export func applyNfsShareDetail(detail: Json, resource: Json) Json {
+    fields := resource.get("fields")
+    out := resource.get("resolvedOutputs")
+    mountTarget := out.text("mountTarget") != "" ? out.text("mountTarget") : fields.text("mountTarget")
+    mountCmd := out.text("mountCommand")
+    if mountTarget == "" && mountCmd == "" { return detail }
+    var items: Json[] = [Json { key: "NFS Server", value: mountTarget, copyable: true }]
+    if mountCmd != "" {
+        items.push(Json { key: "Mount Command", value: mountCmd, copyable: true })
+    }
+    var sections = detail.rows("sections")
+    sections.push(Json {
+        kind: "section",
+        title: "Mount",
+        children: [
+            Json { kind: "key-value-list", items },
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "The mount target is only reachable from droplets and DOKS nodes in a VPC listed on this share. NFSv4.1 only."
+            }
+        ]
+    })
+    return detail.set("sections", jsonValue(sections))
+}
+
+export func applyReservedIpDetail(detail: Json, resource: Json) Json {
+    fields := resource.get("fields")
+    region := fields.text("region")
+    dropletId := fields.text("dropletId")
+    dropletName := fields.text("dropletName")
+    isAssigned := dropletId != ""
+    lockedVal := fields.get("locked")
+    locked := (lockedVal.kind() == "boolean" && lockedVal.asBool()) || lockedVal.asText() == "true"
+
+    var droplets: Json[] = []
+    for d in parseJsonArray(resource.get("resolvedOutputs").text("__droplets__")) {
+        if d.text("id") != dropletId { droplets.push(d) }
+    }
+
+    var headerActions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]
+    var sections = detail.rows("sections")
+
+    if locked {
+        sections.push(Json {
+            kind: "section",
+            title: "Pending action",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "This address is locked while DigitalOcean finishes a pending action. Refresh in a moment."
+                }
+            ]
+        })
+        return detail.set("sections", jsonValue(sections)).set("headerActions", jsonValue(headerActions))
+    }
+
+    ipLabel := fields.text("ip") != "" ? fields.text("ip") : "this address"
+    if droplets.length > 0 {
+        var pickField = Json {
+            key: "dropletId",
+            label: "Droplet",
+            kind: "select",
+            required: true,
+            options: droplets,
+            defaultValue: droplets[0].text("id"),
+            description: "Only Droplets in " + region + " are listed; cross-region assignment is rejected."
+        }
+        headerActions.push(Json {
+            kind: "action",
+            label: isAssigned ? "Reassign…" : "Assign to Droplet…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "reserved-ip-assign",
+                title: isAssigned ? "Reassign reserved IP" : "Assign reserved IP",
+                description: isAssigned ? "Moves " + ipLabel + " to another Droplet in " + region + ". The current Droplet loses the address and traffic follows within seconds." : "Assigns " + ipLabel + " to a Droplet in " + region + ". Assigned reserved IPs are free; DigitalOcean bills unassigned ones.",
+                fields: [pickField],
+                submitLabel: "Assign"
+            }
+        })
+    } else {
+        headerActions.push(Json {
+            kind: "action",
+            label: isAssigned ? "Reassign…" : "Assign to Droplet…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "reserved-ip-assign",
+                title: "Assign reserved IP",
+                description: "No other Droplet in " + region + ". Reserved IPs can only be assigned within their region; create one there first.",
+                descriptionVariant: "error",
+                blocked: true,
+                fields: []
+            }
+        })
+    }
+
+    if isAssigned {
+        targetLabel := dropletName != "" ? dropletName : "Droplet " + dropletId
+        headerActions.push(Json {
+            kind: "action",
+            label: "Unassign",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "reserved-ip-unassign",
+                confirmMessage: "Unassign " + ipLabel + " from " + targetLabel + "? Traffic to the address stops reaching the Droplet, and DigitalOcean starts billing the address while it sits unassigned.",
+                successMessage: "Unassign queued."
+            }
+        })
+    }
+
+    var assignChildren: Json[] = [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "IP Address", value: fields.text("ip"), copyable: true },
+                Json { key: "Region", value: region },
+                Json {
+                    key: "Assigned To",
+                    value: isAssigned ? (dropletName != "" ? dropletName : "Droplet " + dropletId) : "Not assigned"
+                },
+                Json { key: "Billing", value: isAssigned ? "Free while assigned" : "Billed while unassigned" }
+            ]
+        }
+    ]
+    if !isAssigned {
+        assignChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "A reserved IPv4 not assigned to a Droplet costs $5.00/month ($0.01/hour). Assign or delete it to stop the charge."
+        })
+    }
+    sections.push(Json {
+        kind: "section",
+        title: "Assignment",
+        children: assignChildren
+    })
+
+    return detail.set("sections", jsonValue(sections)).set("headerActions", jsonValue(headerActions))
+}

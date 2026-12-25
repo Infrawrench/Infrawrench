@@ -1,0 +1,250 @@
+import { jsonValue } from "std/json"
+import { substring, len } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { includes, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { apiV5Get, apiV5Post } from "./api"
+import { pillarLabel, priorityLabel, fetchUsageCells } from "./usage"
+
+const DAY_MS = 86400000
+const HOUR_MS = 3600000
+const MAX_EVENT_PAGES = 10
+const POLICY_BUCKET_MS = 21600000
+
+export func teamMetricsWindowMs() number {
+    return 30 * DAY_MS
+}
+
+export func alertMetricsWindowMs() number {
+    return 7 * DAY_MS
+}
+
+export func policyMetricsWindowMs() number {
+    return 7 * DAY_MS
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+func dayStr(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+}
+
+func dayMs(date: string) number {
+    return isoMillis(date + "T00:00:00Z")
+}
+
+func uniqueSortedDays(cells: Json[]) string[] {
+    var days: string[] = []
+    for c in cells {
+        d := c.text("date")
+        if d != "" && !includes(days, d) {
+            days.push(d)
+        }
+    }
+    return sorted(days, compareText)
+}
+
+func buildGroupedSeries(cells: Json[], allDays: string[], mode: string) Json[] {
+    var byKey = Json {}
+    var keyOrder: string[] = []
+
+    for c in cells {
+        var key = ""
+        var hasVal = false
+        var val = 0
+        if mode == "pillar-units" {
+            key = c.text("pillar")
+            val = c.num("units")
+            hasVal = c.get("units").kind() == "number"
+        } else if mode == "priority-units" {
+            key = c.text("priority")
+            val = c.num("units")
+            hasVal = key != "" && c.get("units").kind() == "number"
+        } else if mode == "pillar-gb" {
+            key = c.text("pillar")
+            hasVal = c.get("gb").kind() == "number"
+            val = hasVal ? c.num("gb") : 0
+        }
+        if key == "" || !hasVal { continue }
+        d := c.text("date")
+        var dayMap = byKey.get(key)
+        if dayMap.kind() != "object" {
+            dayMap = Json {}
+            keyOrder.push(key)
+        }
+        prev := dayMap.get(d).kind() == "number" ? dayMap.num(d) : 0
+        dayMap = dayMap.set(d, jsonValue(prev + val))
+        byKey = byKey.set(key, dayMap)
+    }
+
+    var out: Json[] = []
+    for k in keyOrder {
+        dayMap := byKey.get(k)
+        var points: Json[] = []
+        var anyPositive = false
+        for d in allDays {
+            v := dayMap.get(d).kind() == "number" ? dayMap.num(d) : 0
+            if v > 0 { anyPositive = true }
+            points.push(Json { timestamp: dayMs(d), value: v })
+        }
+        if !anyPositive { continue }
+        label := mode == "pillar-units" ? ("Units: " + pillarLabel(k)) :
+            mode == "priority-units" ? ("Units: " + priorityLabel(k)) :
+            ("GB: " + pillarLabel(k))
+        unit := mode == "pillar-gb" ? "GB" : "units"
+        out.push(Json { label, unit, points })
+    }
+    return out
+}
+
+export func teamSeries(ctx: Json, httpService: HttpHostServices, timeRange: Json, dailyQuota: number) Json {
+    res := fetchUsageCells(ctx, httpService, Json {
+        fromDate: dayStr(timeRange.num("startMs")),
+        toDate: dayStr(timeRange.num("endMs"))
+    })
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error"), series: [] }
+    }
+    cells := res.rows("cells")
+    allDays := uniqueSortedDays(cells)
+    var out: Json[] = []
+    for s in buildGroupedSeries(cells, allDays, "pillar-units") { out.push(s) }
+    for s in buildGroupedSeries(cells, allDays, "priority-units") { out.push(s) }
+    for s in buildGroupedSeries(cells, allDays, "pillar-gb") { out.push(s) }
+    if dailyQuota > 0 && cells.length > 0 {
+        var qPoints: Json[] = []
+        for d in allDays {
+            qPoints.push(Json { timestamp: dayMs(d), value: dailyQuota })
+        }
+        out.push(Json {
+            label: "Daily quota",
+            unit: "units",
+            points: qPoints
+        })
+    }
+    return Json { ok: true, series: out }
+}
+
+export func alertSeries(ctx: Json, httpService: HttpHostServices, alertVersionId: string, timeRange: Json) Json {
+    if alertVersionId == "" {
+        return Json { ok: true, series: [] }
+    }
+    startMs := timeRange.num("startMs")
+    endMs := timeRange.num("endMs")
+    bucketMs := endMs - startMs > 3 * DAY_MS ? DAY_MS : HOUR_MS
+    var counts = Json {}
+    var token = ""
+    var page = 0
+    for page < MAX_EVENT_PAGES {
+        var pagination = Json { pageSize: 500 }
+        if token != "" {
+            pagination = pagination.set("pageToken", jsonValue(token))
+        }
+        res := apiV5Get(ctx, httpService, "/alerts/alerts/v3/all/events", Json {
+            alert_ids: [alertVersionId],
+            timestamp_range: Json {
+                "from": isoFromMillis(startMs),
+                to: isoFromMillis(endMs)
+            },
+            pagination
+        })
+        if !res.flag("ok") {
+            return Json { ok: false, error: res.text("error"), series: [] }
+        }
+        body := res.get("body")
+        if body.kind() == "object" {
+            for ev in body.rows("events") {
+                ms := isoMillis(ev.text("cxEventTimestamp"))
+                if !finite(ms) { continue }
+                b := floor(ms / bucketMs) * bucketMs
+                bKey := "" + b
+                prev := counts.get(bKey).kind() == "number" ? counts.num(bKey) : 0
+                counts = counts.set(bKey, jsonValue(prev + 1))
+            }
+            nextTok := body.get("pagination").kind() == "object" ? body.get("pagination").text("nextPageToken") : ""
+            if nextTok == "" { break }
+            token = nextTok
+        } else {
+            break
+        }
+        page = page + 1
+    }
+
+    var points: Json[] = []
+    var t = floor(startMs / bucketMs) * bucketMs
+    for t <= endMs {
+        tKey := "" + t
+        val := counts.get(tKey).kind() == "number" ? counts.num(tKey) : 0
+        points.push(Json { timestamp: t, value: val })
+        t = t + bucketMs
+    }
+    return Json {
+        ok: true,
+        series: [Json { label: "Trigger events", unit: "events", points }]
+    }
+}
+
+export func forecastBody(p: Json, bucketMs: number) Json {
+    var body = Json {
+        week: Json {},
+        timeBucketMs: "" + bucketMs
+    }
+    if p.get("applicationRule").present() && p.get("applicationRule").kind() == "object" {
+        body = body.set("applicationRule", p.get("applicationRule"))
+    }
+    if p.get("subsystemRule").present() && p.get("subsystemRule").kind() == "object" {
+        body = body.set("subsystemRule", p.get("subsystemRule"))
+    }
+    if p.get("logRules").present() && p.get("logRules").kind() == "object" {
+        body = body.set("logRules", p.get("logRules"))
+    }
+    if p.get("spanRules").present() && p.get("spanRules").kind() == "object" {
+        body = body.set("spanRules", p.get("spanRules"))
+    }
+    if p.get("rumRules").present() && p.get("rumRules").kind() == "object" {
+        body = body.set("rumRules", p.get("rumRules"))
+    }
+    return body
+}
+
+func numFromJson(v: Json) number {
+    if v.kind() == "number" { return v.asNum() }
+    if v.kind() == "string" && v.asText() != "" { return parseNumber(v.asText()) }
+    return parseNumber("NaN")
+}
+
+export func policySeries(ctx: Json, httpService: HttpHostServices, p: Json) Json {
+    res := apiV5Post(ctx, httpService, "/dataplans/policies/v1/all/forecast-usage", Json {}, forecastBody(p, POLICY_BUCKET_MS))
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error"), series: [] }
+    }
+    body := res.get("body")
+    var points: Json[] = []
+    if body.kind() == "object" {
+        for b in body.rows("usageBuckets") {
+            timestamp := numFromJson(b.get("bucketStartMs"))
+            bytesVal := numFromJson(b.get("bytes"))
+            if finite(timestamp) && finite(bytesVal) {
+                points.push(Json { timestamp, value: bytesVal / 1000000000 })
+            }
+        }
+    }
+    sortedPoints := sorted(points, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    if sortedPoints.length == 0 {
+        return Json { ok: true, series: [] }
+    }
+    return Json {
+        ok: true,
+        series: [Json { label: "Matched volume", unit: "GB", points: sortedPoints }]
+    }
+}

@@ -1,0 +1,66 @@
+import { jsonField, jsonSet, jsonSubArray, jsonArrayItems, jsonFieldKind } from "std/json"
+import { setText, itemBy, hasChoice, toggleChoice } from "../services/form"
+
+export func account(settings: string, data: string) string {
+    id := jsonField(settings,"accountId") + ":" + jsonField(settings,"pluginId") + ":" + jsonField(settings,"resourceTypeId")
+    return itemBy(jsonSubArray(data,"accounts"),"id",id)
+}
+
+export func surface(settings: string) string {
+    value := jsonField(settings,"surface")
+    return value == "" ? "terminal" : value
+}
+
+export func toolName(settings: string) string {
+    return jsonField(settings,"tool") == "claude-code" ? "Claude Code" : "Codex"
+}
+
+export func attached(services: string[], settings: string) string[] {
+    ids := jsonSubArray(settings,"serviceAccountIds")
+    var rows: string[] = []
+    for service in services {
+        if hasChoice(ids,jsonField(service,"accountId")) { rows.push(service) }
+    }
+    return rows
+}
+
+export func update(settings: string, data: string, key: string, value: string) string {
+    if key == "account" {
+        row := itemBy(jsonSubArray(data,"accounts"),"id",value)
+        var next = jsonField(row,"defaults")
+        if next == "" { return settings }
+        next = setText(setText(next,"tool",jsonField(settings,"tool")),"surface",surface(settings))
+        if jsonField(settings,"t3Access") != "" { next = setText(next,"t3Access",jsonField(settings,"t3Access")) }
+        if jsonField(settings,"serviceAccountIds") != "" { next = jsonSet(next,"serviceAccountIds",jsonField(settings,"serviceAccountIds")) }
+        if jsonField(settings,"t3Policy") != "" { next = jsonSet(next,"t3Policy",jsonField(settings,"t3Policy")) }
+        return next
+    }
+    if key == "service" {
+        choices := toggleChoice(jsonSubArray(settings,"serviceAccountIds"),value)
+        next := jsonSet(settings,"serviceAccountIds",choices)
+        for service in attached(jsonSubArray(data,"services"),next) {
+            if jsonField(service,"pluginId") == "tailscale" { return next }
+        }
+        return setText(next,"t3Access","t3-connect")
+    }
+    if key == "surface" || key == "tool" || key == "t3Access" { return setText(settings,key,value) }
+    return settings
+}
+
+export func summary(settings: string, selected: string, services: string[]) string {
+    kind := surface(settings)
+    var title = kind == "nibblets" ? "Nibblets" : (kind == "t3-code" ? "T3 Code + " : "") + toolName(settings)
+    for service in attached(services,settings) { title = title + " · " + jsonField(service,"serviceName") }
+    fields := jsonField(settings,"fields")
+    var count = 0
+    for field in jsonSubArray(selected,"fields") {
+        key := jsonField(field,"key")
+        if count < 3 && jsonFieldKind(fields,key) != "" {
+            value := jsonField(fields,key)
+            title = title + " · " + jsonField(field,"label")
+            if value != "" { title = title + ": " + value + (jsonField(field,"gb") == "true" ? "GB" : "") }
+            count = count + 1
+        }
+    }
+    return title
+}

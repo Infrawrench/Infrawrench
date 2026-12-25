@@ -1,0 +1,135 @@
+import { jsonField, jsonSet, jsonStrings, jsonSubArray } from "std/json"
+import { toLower, trim, containsText } from "std/str"
+import { parseNumber } from "std/math"
+import { sleep } from "std/time"
+import { setText, itemBy } from "../services/form"
+import { orgRequest } from "../organization"
+import { invoiceLabel, invoiceField, invoiceModel } from "./model"
+import { SubmitRow, ScopeItems } from "./Fields"
+
+func matching(items: string[], needle: string) string[] {
+    if needle == "" { return items }
+    var matches: string[] = []
+    for row in items {
+        if containsText(toLower(jsonField(row,"name")),needle) || containsText(toLower(jsonField(row,"pluginId")),needle) { matches.push(row) }
+    }
+    return matches
+}
+
+func previewAssignment(org: string, token: string, draft: string) string {
+    prepared := invoiceModel("assign",jsonSet(jsonSet("{}","draft",draft),"preview","true"))
+    if jsonField(prepared,"error") != "" { return prepared }
+    result := orgRequest(org,token,"POST","/managed-accounts/assignments/preview",jsonField(prepared,"body"))
+    if jsonField(result,"error") != "" { return result }
+    return invoiceModel("preview",jsonSet("{}","result",result))
+}
+
+func AssignmentPreview(data: string) {
+    return (
+        <div class="flex flex-col gap-2 text-xs">
+            <div class="flex flex-col">
+                <div class="flex py-1 text-on-surface-faint">
+                    <span class="flex-1">Item</span><span class="flex-1">Billed to now</span><span class="flex-1 text-right">Spend in period</span>
+                </div>
+                {jsonSubArray(data,"items").map((row) => (
+                    <div class={"flex py-0.5 text-on-surface " + (jsonField(row,"unchanged") == "true" ? "opacity-50" : "")}>
+                        <div class="flex-1 min-w-0 flex items-center gap-2">
+                            <span class="min-w-0 whitespace-normal break-words">{jsonField(row,"name")}</span>
+                            <span class={invoiceLabel()}>{jsonField(row,"kind") == "cost_centre" ? "cost centre" : "account"}</span>
+                        </div>
+                        <span class="flex-1 min-w-0 text-on-surface-faint whitespace-normal break-words">{jsonField(row,"was")}</span>
+                        <span class="flex-1 min-w-0 text-right tabular-nums whitespace-normal">{jsonField(row,"amount")}</span>
+                    </div>
+                ))}
+            </div>
+            <div class="flex flex-col gap-0.5 text-xs text-on-surface-secondary">
+                {jsonStrings(jsonField(data,"moves")).map((line) => (<span class="whitespace-normal">{line}</span>))}
+            </div>
+            {jsonStrings(jsonField(data,"warnings")).map((warning) => (<span class="text-xs text-warning whitespace-normal">{warning}</span>))}
+        </div>
+    )
+}
+
+export func AssignForm(org: string, token: string, instance: string, view: string, draft: string, busy: bool, failure: string,
+    update: (v: string) => void, cancel: () => void, submit: () => void) {
+    var owner = ""
+    var filter = ""
+    var sample = ""
+    var generation = 0
+    var preview = ""
+    customers := jsonSubArray(view,"customers")
+    centres := jsonSubArray(draft,"costCentreIds")
+    accounts := jsonSubArray(draft,"accountIds")
+    selected := centres.length + accounts.length
+    if owner != instance {
+        owner = instance
+        sample = ""
+        filter = ""
+    }
+    if sample != draft {
+        sample = draft
+        generation = generation + 1
+        preview = ""
+        if selected > 0 {
+            ticket := generation
+            spawn (() => {
+                sleep(350)
+                if ticket != generation { return }
+                data := previewAssignment(org,token,draft)
+                if ticket == generation { preview = data }
+            })()
+        }
+    }
+    needle := toLower(trim(filter))
+    target := jsonField(itemBy(customers,"id",jsonField(draft,"target")),"name")
+    problem := jsonField(preview,"error")
+    count := preview == "" || problem != "" ? selected : parseNumber(jsonField(preview,"changing"))
+    return (
+        <div class="flex flex-col gap-4">
+            <div class="flex flex-col gap-1">
+                <span class="text-base font-semibold text-on-surface">Assign cost centres and accounts</span>
+                <span class="text-xs text-on-surface-faint whitespace-normal">Each item is taken off whichever customer has it and given to the one you choose. Only draft invoices change; approved invoices keep their own copy of the scope.</span>
+            </div>
+            <div class="flex flex-col gap-1">
+                <label htmlFor="invoice-assign" class={invoiceLabel()}>Assign to</label>
+                <select id="invoice-assign" class={invoiceField() + " w-full"} ariaLabel="Assign to" value={jsonField(draft,"target")} onChange={(v: string) => { update(setText(draft,"target",v)) }}>
+                    {customers.map((c) => (<option value={jsonField(c,"id")}>{jsonField(c,"name")}</option>))}
+                    <option value="">No customer (unassign)</option>
+                </select>
+            </div>
+            <div class="flex flex-col gap-2">
+                <input class={invoiceField() + " w-full"} value={filter} placeholder="Filter cost centres and accounts" ariaLabel="Filter cost centres and accounts" onInput={(v: string) => { filter = v }} />
+                <div class="flex gap-3">
+                    <div class="flex-1 min-w-0 flex flex-col gap-1">
+                        <span class={invoiceLabel()}>{"Cost centres (" + centres.length + " selected)"}</span>
+                        <ScopeItems items={matching(jsonSubArray(view,"centres"),needle)} selected={centres} owners={true} filtered={needle != ""}
+                            empty="No cost centres match." update={(v: string) => { update(jsonSet(draft,"costCentreIds",v)) }} />
+                    </div>
+                    <div class="flex-1 min-w-0 flex flex-col gap-1">
+                        <span class={invoiceLabel()}>{"Cloud accounts (" + accounts.length + " selected)"}</span>
+                        <ScopeItems items={matching(jsonSubArray(view,"accounts"),needle)} selected={accounts} owners={true} filtered={needle != ""}
+                            empty="No accounts match." update={(v: string) => { update(jsonSet(draft,"accountIds",v)) }} />
+                    </div>
+                </div>
+            </div>
+            <div class="flex flex-col gap-2 rounded-lg border border-border bg-surface-sunken p-3">
+                <div class="flex flex-wrap items-end gap-3">
+                    <span class="text-xs font-medium text-on-surface">Spend that moves</span>
+                    <div class="flex items-center gap-1">
+                        <label htmlFor="invoice-from" class={invoiceLabel()}>From</label>
+                        <input id="invoice-from" type="date" ariaLabel="From" class={invoiceField() + " w-36"} value={jsonField(draft,"from")} onInput={(v: string) => { update(setText(draft,"from",v)) }} />
+                    </div>
+                    <div class="flex items-center gap-1">
+                        <label htmlFor="invoice-to" class={invoiceLabel()}>To</label>
+                        <input id="invoice-to" type="date" ariaLabel="To" class={invoiceField() + " w-36"} value={jsonField(draft,"to")} onInput={(v: string) => { update(setText(draft,"to",v)) }} />
+                    </div>
+                </div>
+                {selected == 0 ? (<span class={invoiceLabel()}>Select cost centres or accounts to see what moves.</span>)
+                    : problem != "" ? (<span role="alert" class="text-xs text-danger">{problem}</span>)
+                    : preview == "" ? (<span class={invoiceLabel()}>Working it out…</span>) : (<AssignmentPreview data={preview} />)}
+            </div>
+            <SubmitRow label={target == "" ? "Unassign " + count : "Assign " + count + " to " + target} pending="Assigning…"
+                busy={busy} disabled={count == 0 || preview == "" || problem != ""} failure={failure} cancel={cancel} submit={submit} />
+        </div>
+    )
+}

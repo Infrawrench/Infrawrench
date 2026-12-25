@@ -1,0 +1,494 @@
+import { jsonValue, readJson } from "std/json"
+import { toLower } from "std/str"
+import { round, fixed } from "std/math"
+import { testPattern } from "std/regex"
+import { joinSubtitle, labeledFieldItems, resourceTypeDisplayName } from "@infrawrench/ship-plugin-base"
+import {
+    clusterType,
+    datastoreType,
+    hostType,
+    libraryItemType,
+    resourcePoolType,
+    vcenterType,
+    vmType
+} from "./resources"
+
+export func enrichKey() string { return "__vsphere" }
+
+func readEnrichment(r: Json) Json {
+    raw := r.get("resolvedOutputs").text(enrichKey())
+    if raw == "" { return Json {} }
+    parsed := readJson(raw)
+    return parsed.kind() == "object" ? parsed : Json {}
+}
+
+func actNode(label: string, actionId: string, opts: Json) Json {
+    var actionObj = Json {
+        "type": "plugin-action",
+        actionId
+    }
+    if opts.text("confirm") != "" { actionObj = actionObj.set("confirmMessage", jsonValue(opts.text("confirm"))) }
+    if opts.text("success") != "" { actionObj = actionObj.set("successMessage", jsonValue(opts.text("success"))) }
+    if opts.flag("destructive") { actionObj = actionObj.set("destructive", jsonValue(true)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action: actionObj
+    }
+    if opts.flag("danger") { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func promptNode(label: string, command: string, title: string, fields: Json[], submitLabel: string, description: string) Json {
+    var actionObj = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        fields,
+        submitLabel
+    }
+    if description != "" { actionObj = actionObj.set("description", jsonValue(description)) }
+    return Json {
+        kind: "action",
+        label,
+        action: actionObj
+    }
+}
+
+export func pickField(key: string, label: string, options: Json[], required: bool, emptyLabel: string) Json {
+    if options.length > 0 {
+        var opts: Json[] = []
+        if !required {
+            opts.push(Json { id: "", label: emptyLabel != "" ? emptyLabel : "Default" })
+        }
+        for opt in options {
+            oid := opt.text("id")
+            olabel := opt.text("label")
+            opts.push(Json { id: oid, label: olabel, description: oid })
+        }
+        var field = Json {
+            key,
+            label,
+            kind: "select",
+            required,
+            options: opts
+        }
+        if !required { field = field.set("defaultValue", jsonValue("")) }
+        return field
+    }
+    return Json { key, label, kind: "text", required }
+}
+
+export func placementFields(d: Json, withCluster: bool) Json[] {
+    var out: Json[] = []
+    if withCluster {
+        out.push(pickField("cluster", "Cluster", d.rows("clusters"), false, "Same as source"))
+    }
+    out.push(pickField("host", "Host", d.rows("hosts"), false, "Same as source / let DRS pick"))
+    out.push(pickField("resourcePool", "Resource Pool", d.rows("pools"), false, "Same as source"))
+    out.push(pickField("datastore", "Datastore", d.rows("datastores"), false, "Same as source"))
+    out.push(pickField("folder", "Folder", d.rows("folders"), false, "Same as source"))
+    return out
+}
+
+export func statusOf(r: Json) string {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    if rtId == vmType() {
+        ps := f.text("powerState")
+        if ps == "POWERED_ON" { return "healthy" }
+        if ps == "SUSPENDED" { return "degraded" }
+        return "unknown"
+    }
+    if rtId == hostType() {
+        cs := f.text("connectionState")
+        if cs == "CONNECTED" { return "healthy" }
+        if cs == "NOT_RESPONDING" { return "error" }
+        return "unknown"
+    }
+    if rtId == datastoreType() {
+        acc := f.get("accessible")
+        if acc.kind() == "boolean" && !acc.asBool() { return "error" }
+        return "healthy"
+    }
+    if rtId == vcenterType() {
+        h := f.text("health")
+        if h == "green" { return "healthy" }
+        if h == "yellow" || h == "orange" { return "degraded" }
+        if h == "red" { return "error" }
+        return "unknown"
+    }
+    return "info"
+}
+
+export func renderVsphereSidebar(r: Json) Json {
+    label := r.text("displayName") != "" ? r.text("displayName") : (r.text("externalId") != "" ? r.text("externalId") : r.text("id"))
+    return Json {
+        id: r.text("id"),
+        label,
+        status: Json { kind: "status-dot", status: statusOf(r) }
+    }
+}
+
+func detailsSection(r: Json, resourceTypes: Json[]) Json {
+    return Json {
+        kind: "section",
+        title: "Details",
+        children: [
+            Json {
+                kind: "key-value-list",
+                items: labeledFieldItems(r.get("fields"), resourceTypes, r.text("resourceTypeId"))
+            }
+        ]
+    }
+}
+
+func vmTableSection(vms: Json[]) Json {
+    var rows: Json[] = []
+    for v in vms {
+        rows.push(Json {
+            id: v.text("id"),
+            cells: Json {
+                name: v.text("name"),
+                power: v.text("power"),
+                id: v.text("id")
+            }
+        })
+    }
+    return Json {
+        kind: "section",
+        title: "Virtual machines",
+        children: [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Name" },
+                    Json { key: "power", label: "Power" },
+                    Json { key: "id", label: "ID", mono: true, width: "narrow" }
+                ],
+                rows
+            }
+        ]
+    }
+}
+
+export func renderVsphereDetail(r: Json, baseUrl: string, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    d := readEnrichment(r)
+    rtId := r.text("resourceTypeId")
+    typeName := resourceTypeDisplayName(resourceTypes, rtId)
+    title := r.text("displayName") != "" ? r.text("displayName") : typeName
+
+    refresh := Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+    openClient := Json {
+        kind: "action",
+        label: "Open vSphere Client",
+        action: Json { "type": "open-url", url: baseUrl + "/ui/" }
+    }
+    base := Json {
+        title,
+        subtitle: typeName,
+        status: Json { kind: "status-dot", status: statusOf(r) },
+        sections: [detailsSection(r, resourceTypes)],
+        headerActions: [refresh]
+    }
+
+    if rtId == vmType() {
+        power := f.text("powerState")
+        var actions: Json[] = []
+        if power != "POWERED_ON" {
+            actions.push(actNode("Power on", "start", Json { success: "Power on requested." }))
+        }
+        if power == "POWERED_ON" {
+            actions.push(actNode("Shut down guest", "guest-shutdown", Json {
+                confirm: "Ask VMware Tools to shut the guest OS down?",
+                success: "Guest shutdown requested."
+            }))
+            actions.push(actNode("Restart guest", "guest-reboot", Json {
+                confirm: "Ask VMware Tools to restart the guest OS?",
+                success: "Guest restart requested."
+            }))
+            actions.push(actNode("Suspend", "suspend", Json { success: "Suspend requested." }))
+            actions.push(actNode("Power off", "stop", Json {
+                confirm: "Power the VM off immediately? Unsaved guest data is lost.",
+                success: "Power off requested.",
+                danger: true
+            }))
+            actions.push(actNode("Reset", "reset", Json {
+                confirm: "Hard reset the VM?",
+                success: "Reset requested.",
+                danger: true
+            }))
+            ticket := d.text("consoleTicket")
+            if ticket != "" {
+                actions.push(Json {
+                    kind: "action",
+                    label: "Open remote console",
+                    action: Json { "type": "open-url", url: ticket }
+                })
+            }
+            toolsStatus := d.text("toolsVersionStatus")
+            if toolsStatus != "" && testPattern("UNSUPPORTED|TOO_OLD|NEEDS?_UPGRADE|OLD", "i", toolsStatus) {
+                actions.push(actNode("Upgrade VMware Tools", "tools-upgrade", Json {
+                    confirm: "Upgrade VMware Tools in this VM? The guest may reboot.",
+                    success: "Tools upgrade started."
+                }))
+            }
+        }
+
+        var cloneFields: Json[] = [
+            Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: true,
+                defaultValue: f.text("name") + "-clone"
+            }
+        ]
+        for pf in placementFields(d, false) { cloneFields.push(pf) }
+        specs := d.rows("specs")
+        if specs.length > 0 {
+            var specOpts: Json[] = [Json { id: "", label: "None" }]
+            for s in specs {
+                sv := s.asText()
+                specOpts.push(Json { id: sv, label: sv })
+            }
+            cloneFields.push(Json {
+                key: "spec",
+                label: "Guest Customization",
+                kind: "select",
+                required: false,
+                defaultValue: "",
+                options: specOpts
+            })
+        }
+        cloneFields.push(Json {
+            key: "powerOn",
+            label: "Power on",
+            kind: "select",
+            required: false,
+            defaultValue: "false",
+            options: [
+                Json { id: "false", label: "No" },
+                Json { id: "true", label: "Yes" }
+            ]
+        })
+        actions.push(promptNode("Clone…", "clone", "Clone virtual machine", cloneFields, "Clone", ""))
+
+        actions.push(promptNode(
+            "Migrate…",
+            "relocate",
+            "Migrate virtual machine",
+            placementFields(d, false),
+            "Migrate",
+            "vMotion to another host, resource pool or datastore. Empty picks stay where they are."
+        ))
+
+        actions.push(promptNode(
+            "Add disk…",
+            "add-disk",
+            "Add a virtual disk",
+            [
+                Json {
+                    key: "sizeGb",
+                    label: "Size (GiB)",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "20",
+                    minValue: 1
+                }
+            ],
+            "Add disk",
+            "Creates a new thin disk on the VM's datastore."
+        ))
+
+        isos := d.rows("isos")
+        if isos.length > 0 {
+            actions.push(promptNode(
+                "Mount ISO…",
+                "mount-iso",
+                "Mount ISO from content library",
+                [pickField("item", "ISO", isos, true, "Default")],
+                "Mount",
+                ""
+            ))
+        }
+        availTags := d.rows("availableTags")
+        if availTags.length > 0 {
+            actions.push(promptNode(
+                "Add tag…",
+                "attach-tag",
+                "Attach tag",
+                [pickField("tag", "Tag", availTags, true, "Default")],
+                "Attach",
+                ""
+            ))
+        }
+
+        var sections: Json[] = [detailsSection(r, resourceTypes)]
+        outputs := r.get("resolvedOutputs")
+        var conn: Json[] = []
+        if outputs.text("ipAddress") != "" {
+            conn.push(Json { key: "IP Address", value: outputs.text("ipAddress"), copyable: true })
+        }
+        if outputs.text("guestHostname") != "" {
+            conn.push(Json { key: "Guest Hostname", value: outputs.text("guestHostname"), copyable: true })
+        }
+        if d.text("guestFullName") != "" {
+            conn.push(Json { key: "Guest OS (reported)", value: d.text("guestFullName") })
+        }
+        if d.text("toolsRunState") != "" {
+            ver := d.text("toolsVersionStatus")
+            toolsVal := ver != "" ? d.text("toolsRunState") + " (" + ver + ")" : d.text("toolsRunState")
+            conn.push(Json { key: "VMware Tools", value: toolsVal })
+        }
+        if conn.length > 0 {
+            sections.push(Json {
+                kind: "section",
+                title: "Guest",
+                children: [Json { kind: "key-value-list", items: conn }]
+            })
+        }
+
+        attached := d.rows("attachedTags")
+        if attached.length > 0 {
+            var tagRows: Json[] = []
+            for t in attached {
+                tid := t.text("id")
+                tagRows.push(Json {
+                    id: tid,
+                    cells: Json {
+                        tag: t.text("label"),
+                        remove: actNode("Detach", "detach-tag:" + tid, Json { success: "Tag detached." })
+                    }
+                })
+            }
+            sections.push(Json {
+                kind: "section",
+                title: "Tags",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "tag", label: "Tag" },
+                            Json { key: "remove", label: "", width: "narrow" }
+                        ],
+                        rows: tagRows
+                    }
+                ]
+            })
+        }
+
+        var headerActions: Json[] = []
+        for a in actions { headerActions.push(a) }
+        headerActions.push(openClient)
+        headerActions.push(refresh)
+
+        return base.merge(Json {
+            subtitle: joinSubtitle([typeName, f.text("guestOs")]),
+            sections,
+            headerActions
+        })
+    }
+
+    if rtId == hostType() {
+        connected := f.text("connectionState") == "CONNECTED"
+        var sections: Json[] = [detailsSection(r, resourceTypes)]
+        vms := d.rows("vms")
+        if vms.length > 0 { sections.push(vmTableSection(vms)) }
+        toggleAct := connected ?
+            actNode("Disconnect", "disconnect", Json {
+                confirm: "Disconnect this host from vCenter? Its VMs keep running but are unmanaged until reconnected.",
+                success: "Disconnect requested.",
+                danger: true
+            }) :
+            actNode("Connect", "connect", Json { success: "Connect requested." })
+        return base.merge(Json {
+            sections,
+            headerActions: [toggleAct, openClient, refresh]
+        })
+    }
+
+    if rtId == clusterType() || rtId == resourcePoolType() {
+        var sections: Json[] = [detailsSection(r, resourceTypes)]
+        vms := d.rows("vms")
+        if vms.length > 0 { sections.push(vmTableSection(vms)) }
+        return base.merge(Json {
+            sections,
+            headerActions: [openClient, refresh]
+        })
+    }
+
+    if rtId == datastoreType() {
+        usage := d.get("datastoreUsage")
+        if usage.kind() == "object" {
+            capGb := usage.num("capacityGb")
+            freeGb := usage.num("freeGb")
+            used := round((capGb - freeGb) * 10) / 10
+            pct := capGb > 0 ? fixed((used / capGb) * 100, 1) + "%" : "-"
+            return base.merge(Json {
+                sections: [
+                    Json {
+                        kind: "section",
+                        title: "Usage",
+                        children: [
+                            Json {
+                                kind: "key-value-list",
+                                items: [
+                                    Json { key: "Used", value: "" + used + " GiB" },
+                                    Json { key: "Free", value: "" + freeGb + " GiB" },
+                                    Json { key: "Capacity", value: "" + capGb + " GiB" },
+                                    Json { key: "Usage", value: pct }
+                                ]
+                            }
+                        ]
+                    },
+                    detailsSection(r, resourceTypes)
+                ]
+            })
+        }
+    }
+
+    if rtId == libraryItemType() {
+        itemType := toLower(f.text("type"))
+        if itemType == "vm-template" || itemType == "ovf" {
+            var deployFields: Json[] = [
+                Json { key: "name", label: "VM Name", kind: "text", required: true }
+            ]
+            for pf in placementFields(d, true) { deployFields.push(pf) }
+            if itemType == "vm-template" {
+                deployFields.push(Json { key: "cpuCount", label: "vCPUs", kind: "number", required: false })
+                deployFields.push(Json { key: "memoryMb", label: "Memory (MiB)", kind: "number", required: false })
+                deployFields.push(Json {
+                    key: "powerOn",
+                    label: "Power on",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "true",
+                    options: [
+                        Json { id: "true", label: "Yes" },
+                        Json { id: "false", label: "No" }
+                    ]
+                })
+            }
+            desc := itemType == "ovf" ? "OVF deployments need a cluster or resource pool." : ""
+            return base.merge(Json {
+                subtitle: joinSubtitle([typeName, itemType == "ovf" ? "OVF package" : "VM template"]),
+                headerActions: [
+                    promptNode("Deploy VM…", "deploy", "Deploy a VM from this item", deployFields, "Deploy", desc),
+                    refresh
+                ]
+            })
+        }
+    }
+
+    if rtId == vcenterType() {
+        return base.merge(Json { headerActions: [openClient, refresh] })
+    }
+
+    return base
+}

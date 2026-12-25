@@ -1,0 +1,43 @@
+import { jsonField } from "std/json"
+import { Confirm, SmallDialog } from "./SmallDialogs"
+import { Picker } from "./Picker"
+import { Download } from "./Download"
+import { NewSecret } from "./Secret"
+import { Commit } from "./Commit"
+
+func heading(op: string) string {
+    if op == "resource" { return "Pick a resource output" }
+    if op == "download" { return "Download .env" }
+    if op == "new-secret" { return "New secret" }
+    if op == "commit" { return "Commit" }
+    if op == "add-env" { return "Add environment" }
+    if op == "rename" { return "Rename environment" }
+    if op == "import-dialog" { return "Import" }
+    return "Confirm"
+}
+
+export func EnvFileEditor(org: string, token: string, instance: string, payload: string, secret: string, change: (value: string) => void,
+    busy: bool, changeBusy: (value: bool) => void, commit: bool, resolve: bool, create: bool, writeFile: (data: string) => bool,
+    committed: () => void, finish: (command: string) => void) {
+    op := jsonField(payload,"op")
+    return (
+        <div role="dialog" ariaModal ariaLabel={heading(op)} class="absolute inset-0 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+            <div class="absolute inset-0" onClick={() => { if !busy { finish("") } }} />
+            <div class="w-[512px] max-w-92/100 max-h-95/100 flex flex-col overflow-y-auto rounded-2xl border border-border bg-surface p-5 shadow-xl">
+                {op == "resource" ? (
+                    <Picker org={org} token={token} instance={instance} payload={payload} finish={finish} />
+                ) : op == "new-secret" && create ? (
+                    <NewSecret org={org} token={token} instance={instance} payload={payload} value={secret} change={change} changeBusy={changeBusy} finish={finish} />
+                ) : op == "download" && resolve ? (
+                    <Download org={org} token={token} instance={instance} payload={payload} writeFile={writeFile} changeBusy={changeBusy} finish={finish} />
+                ) : op == "commit" && commit ? (
+                    <Commit org={org} token={token} instance={instance} payload={payload} changeBusy={changeBusy} committed={committed} finish={finish} />
+                ) : op == "confirm" ? (
+                    <Confirm payload={payload} finish={finish} />
+                ) : op == "rename" || op == "add-env" || op == "import-dialog" ? (
+                    <SmallDialog instance={instance} payload={payload} finish={finish} />
+                ) : (<button class="text-sm" onClick={() => { finish("") }}>Close</button>)}
+            </div>
+        </div>
+    )
+}

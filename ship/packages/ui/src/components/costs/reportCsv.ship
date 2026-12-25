@@ -1,0 +1,165 @@
+import { round, clamp } from "std/math"
+import { join, substring, replace, startsWith } from "std/str"
+import { includes, map } from "std/collections"
+import { filenameSlug } from "../csv"
+import { textOr } from "../records"
+
+// The saved-report contracts quote every string (including an empty group)
+// and guard spreadsheet formulas with a tab. Null ratios remain empty cells.
+func reportText(value: string) string {
+    guarded := startsWith(value,"=") || startsWith(value,"+") || startsWith(value,"-") ||
+        startsWith(value,"@") || startsWith(value,"\t") || startsWith(value,"\r")
+    return "\"" + (guarded ? "\t" : "") + replace(value,"\"","\"\"") + "\""
+}
+
+func csvRow(row: Json, keys: string[]) string {
+    return join(map(keys,(key: string) => {
+        value := row.get(key)
+        if !value.present() { return "" }
+        return value.kind() == "string" ? reportText(value.asText()) : value.asText()
+    }),",")
+}
+
+func header(columns: string) string {
+    return "\"" + replace(columns,",","\",\"") + "\""
+}
+
+export func ratioMetric(key: string) bool {
+    return includes(["coverage","eligibleCoverage","utilization","effectiveSavingsRate","savingsMeasuredShare"],key)
+}
+
+func seriesRow(grouped: bool, series: Json, point: Json, bucket: string, network: bool) string {
+    var fields = [reportText(bucket),reportText(grouped ? series.text("label") : ""),reportText(series.text("currency"))]
+    if network {
+        bytes := point.num("bytes")
+        share := bytes > 0 ? clamp(point.num("sampledBytes")/bytes,0,1) : 0
+        fields.push("" + round(bytes))
+        fields.push("" + round(point.num("estimatedCost")*100)/100)
+        fields.push("" + round(share*1e6)/1e6)
+        fields.push("" + round(point.num("unattributedBytes")))
+        fields.push("" + round(point.num("truncatedBytes")))
+    } else {
+        metrics := point.get("metrics")
+        for key in ["coverage","eligibleCoverage","utilization","effectiveSavingsRate","netSavings","onDemandRemainder","commitmentCost",
+            "usedCommitmentCost","unusedCommitmentCost","onDemandEquivalent","savingsMeasuredShare"] {
+            scale := ratioMetric(key) ? 1e6 : 100
+            fields.push(metrics.get(key).present() ? "" + round(metrics.num(key)*scale)/scale : "")
+        }
+    }
+    return join(fields,",")
+}
+
+func pairsCsv(run: Json) string {
+    var lines = [header("source,source_ref,source_zone,source_region,source_network,destination,destination_ref,destination_zone,destination_region,destination_network,traffic_class,direction,attribution,account,bytes,estimated_cost,currency,days,sampled")]
+    for pair in run.rows("topTalkers") {
+        keys := ["label","ref","zone","region","network"]
+        detail := pair.set("account",textOr(pair.text("accountName"),pair.text("accountId"))).set("bytes",round(pair.num("bytes")))
+            .set("estimatedCost",round(pair.num("estimatedCost")*100)/100)
+        lines.push(csvRow(pair.get("source"),keys) + "," + csvRow(pair.get("destination"),keys) + "," +
+            csvRow(detail,["scope","direction","attribution","account","bytes","estimatedCost","currency","days","sampled"]))
+    }
+    return join(lines,"\r\n")+"\r\n"
+}
+
+export func reportFile(run: Json, name: string, network: bool, pairs: bool) Json {
+    slug := textOr(substring(filenameSlug(name),0,60),network ? "network-flow-report" : "commitment-report")
+    filename := slug + (pairs ? "-pairs" : "") + "-" + run.text("from") + "-to-" + run.text("to") + ".csv"
+    if pairs { return Json { filename, body: pairsCsv(run) } }
+    grouped := run.text("groupBy") != "none"
+    source := run.rows(grouped ? "series" : "overall")
+    var lines = [header(network ? "bucket,group,currency,bytes,estimated_cost,sampled_share,unattributed_bytes,outside_top_pairs_bytes" :
+        "bucket,group,currency,coverage,eligibleCoverage,utilization,effectiveSavingsRate,netSavings,onDemandRemainder,commitmentCost,usedCommitmentCost,unusedCommitmentCost,onDemandEquivalent,savingsMeasuredShare")]
+    for series in source {
+        for point in series.rows("points") { lines.push(seriesRow(grouped,series,point,point.text("bucket"),network)) }
+    }
+    for series in source { lines.push(seriesRow(grouped,series,series.get("total"),"total",network)) }
+    return Json { filename, body: join(lines,"\r\n")+"\r\n" }
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assertEq } from "std/testing"
+
+    [test]
+    func network_and_commitment_csv_files_preserve_missing_ratios_and_separate_currencies() {
+        bucket := "2026-12-01"
+        name := "Scoped Transfer"
+        point := Json {
+            bucket,
+            bytes: 1500,
+            sampledBytes: 200,
+            estimatedCost: 5.625,
+            unattributedBytes: 100,
+            truncatedBytes: 50
+        }
+        flows := Json {
+            from: bucket,
+            to: "2026-12-22",
+            groupBy: "account",
+            series: [Json { label: "Web, QA", currency: "USD", points: [point], total: point }],
+            topTalkers: [Json {
+                source: Json { label: "API worker", ref: "worker", zone: "a", region: "eu-west-1", network: "Core" },
+                destination: Json { label: "Orders DB", ref: "db", zone: "b", region: "eu-west-1", network: "=Unsafe()" },
+                scope: "cross_zone",
+                direction: "egress",
+                attribution: "resolved",
+                bytes: 76000000000,
+                estimatedCost: 0.76,
+                currency: "USD",
+                accountId: "cloud-qa",
+                days: 3,
+                sampled: false
+            }]
+        }
+        series := reportFile(flows, name, true, false)
+        assertEq(
+            series.text("body"),
+            "\"bucket\",\"group\",\"currency\",\"bytes\",\"estimated_cost\",\"sampled_share\",\"unattributed_bytes\",\"outside_top_pairs_bytes\"\r\n" +
+            "\"2026-12-01\",\"Web, QA\",\"USD\",1500,5.63,0.133333,100,50\r\n" +
+            "\"total\",\"Web, QA\",\"USD\",1500,5.63,0.133333,100,50\r\n"
+        )
+        assertEq(series.text("filename"), "scoped-transfer-2026-12-01-to-2026-12-22.csv")
+
+        pairs := reportFile(flows, name, true, true)
+        assertEq(
+            pairs.text("body"),
+            "\"source\",\"source_ref\",\"source_zone\",\"source_region\",\"source_network\",\"destination\",\"destination_ref\",\"destination_zone\",\"destination_region\",\"destination_network\",\"traffic_class\",\"direction\",\"attribution\",\"account\",\"bytes\",\"estimated_cost\",\"currency\",\"days\",\"sampled\"\r\n" +
+            "\"API worker\",\"worker\",\"a\",\"eu-west-1\",\"Core\",\"Orders DB\",\"db\",\"b\",\"eu-west-1\",\"\t=Unsafe()\",\"cross_zone\",\"egress\",\"resolved\",\"cloud-qa\",76000000000,0.76,\"USD\",3,false\r\n"
+        )
+        assertEq(pairs.text("filename"), "scoped-transfer-pairs-2026-12-01-to-2026-12-22.csv")
+
+        metrics := Json {
+            coverage: 0.1256789,
+            eligibleCoverage: jsonValue(null),
+            utilization: 0,
+            effectiveSavingsRate: jsonValue(null),
+            netSavings: -2.75,
+            onDemandRemainder: 9.99,
+            commitmentCost: 8,
+            usedCommitmentCost: 7,
+            unusedCommitmentCost: 1,
+            onDemandEquivalent: jsonValue(null),
+            savingsMeasuredShare: 0.7456789
+        }
+        commitments := Json {
+            from: bucket,
+            to: "2026-12-22",
+            groupBy: "none",
+            overall: [
+                Json { currency: "USD", points: [Json { bucket, metrics }], total: Json { metrics } },
+                Json { currency: "EUR", points: [Json { bucket, metrics }], total: Json { metrics } }
+            ]
+        }
+        csv := reportFile(commitments, name, false, false)
+        assertEq(
+            csv.text("body"),
+            "\"bucket\",\"group\",\"currency\",\"coverage\",\"eligibleCoverage\",\"utilization\",\"effectiveSavingsRate\",\"netSavings\",\"onDemandRemainder\",\"commitmentCost\",\"usedCommitmentCost\",\"unusedCommitmentCost\",\"onDemandEquivalent\",\"savingsMeasuredShare\"\r\n" +
+            "\"2026-12-01\",\"\",\"USD\",0.125679,,0,,-2.75,9.99,8,7,1,,0.745679\r\n" +
+            "\"2026-12-01\",\"\",\"EUR\",0.125679,,0,,-2.75,9.99,8,7,1,,0.745679\r\n" +
+            "\"total\",\"\",\"USD\",0.125679,,0,,-2.75,9.99,8,7,1,,0.745679\r\n" +
+            "\"total\",\"\",\"EUR\",0.125679,,0,,-2.75,9.99,8,7,1,,0.745679\r\n"
+        )
+        assertEq(csv.text("filename"), "scoped-transfer-2026-12-01-to-2026-12-22.csv")
+    }
+}

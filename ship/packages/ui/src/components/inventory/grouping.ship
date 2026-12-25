@@ -1,0 +1,23 @@
+import { groupBy } from "std/collections"
+
+// Keep opaque account ids as keys. Display names can collide or change.
+export func inventoryGroups(items: Json[], by: string, titles: Json, ordered: bool) Json[] {
+    account := by == "account"
+    field := account ? "accountId" : by
+    groups := groupBy(items,(row: Json) => row.text(field))
+    var result: Json[] = []
+    var named = Json {}
+    for rows in groups {
+        first := rows[0]
+        key := first.text(field)
+        title := account ? first.text("accountName") : titles.text(key)
+        group := Json { title, subtitle: account ? first.text("pluginName") : "", items: rows }
+        if ordered { named = named.set(key,group) } else { result.push(group) }
+    }
+    if ordered {
+        for name in titles.keys() {
+            if named.get(name).exists() { result.push(named.get(name)) }
+        }
+    }
+    return result
+}

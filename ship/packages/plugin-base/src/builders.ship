@@ -1,0 +1,186 @@
+import { encodeUrlComponent } from "std/url"
+import { indexOf, lastIndexOf, substring, len, join, trim } from "std/str"
+import { floor, log, min, pow, fixed, finite } from "std/math"
+import { jsonValue, readJson } from "std/json"
+import { findMatches } from "std/regex"
+
+export func f(key: string, label: string, opts: Json) Json {
+    kind := opts.text("kind") == "" ? "string" : opts.text("kind")
+    required := opts.get("required").kind() == "boolean" ? opts.flag("required") : true
+    base := Json { key, label, kind, required }
+    return opts.kind() == "object" ? opts.merge(base) : base
+}
+
+export func o(key: string, label: string, opts: Json) Json {
+    sensitive := opts.get("sensitive").kind() == "boolean" ? opts.flag("sensitive") : false
+    base := Json { key, label, sensitive }
+    return opts.kind() == "object" ? opts.merge(base) : base
+}
+
+export func rt(def: Json) Json {
+    name := def.text("name")
+    plural := def.text("plural") == "" ? name + "s" : def.text("plural")
+    pinnable := def.get("pinnable").kind() == "boolean" ? def.flag("pinnable") : true
+    fields := def.get("fields").kind() == "array" ? def.get("fields") : jsonValue([])
+    outputs := def.get("outputs").kind() == "array" ? def.get("outputs") : jsonValue([])
+    return def.merge(Json {
+        displayName: name,
+        pluralDisplayName: plural,
+        fields,
+        outputs,
+        dashboardPinnable: pinnable
+    })
+}
+
+export func defineCredential(field: Json) Json {
+    return field
+}
+
+export func defineCredentials(fields: Json[]) Json[] {
+    return fields
+}
+
+export func caCertCredentialField() Json {
+    return Json {
+        key: "caCert",
+        label: "CA Certificate (optional)",
+        description: "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+        sensitive: false,
+        optional: true,
+        advanced: true,
+        multiline: true,
+        placeholder: "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+}
+
+export func pathEncode(value: string) string {
+    return encodeUrlComponent(value)
+}
+
+export func externalIdOf(resourceId: string) string {
+    first := indexOf(resourceId, ":")
+    if first < 0 { return resourceId }
+    rest := substring(resourceId, first + 1, len(resourceId))
+    second := indexOf(rest, ":")
+    if second < 0 { return resourceId }
+    return substring(rest, second + 1, len(rest))
+}
+
+export func joinSubtitle(parts: string[]) string {
+    var kept: string[] = []
+    for part in parts {
+        if part != "" { kept.push(part) }
+    }
+    return join(kept, " · ")
+}
+
+export func formatBytes(bytes: number) string {
+    if !finite(bytes) || bytes <= 0 { return "0 B" }
+    units := ["B", "KB", "MB", "GB", "TB"]
+    idx := min(floor(log(bytes) / log(1024)), units.length - 1)
+    value := bytes / pow(1024, idx)
+    return fixed(value, idx == 0 ? 0 : 1) + " " + units[idx]
+}
+
+export func withMetricsCapability(capabilities: Json[], metrics: Json) Json[] {
+    var out: Json[] = []
+    for item in capabilities { out.push(item) }
+    out.push(metrics)
+    return out
+}
+
+export func hostPortDialTarget(token: string, defaultPort: number) Json {
+    trimmed := trim(token)
+    at := lastIndexOf(trimmed, "@")
+    hostPort := at < 0 ? trimmed : substring(trimmed, at + 1, len(trimmed))
+    bracketed := findMatches("^\\[([^\\]]+)\\](?::(\\d+))?$", "", hostPort).list()
+    if bracketed.length > 0 {
+        parts := bracketed[0].list()
+        host := parts[1].asText()
+        port := parts.length > 2 && parts[2].kind() == "string" && parts[2].asText() != "" ? readJson(parts[2].asText()).asNum() : defaultPort
+        return Json { kind: "host", host, port }
+    }
+    plain := findMatches("^([^:/\\s]+)(?::(\\d+))?$", "", hostPort).list()
+    if plain.length == 0 {
+        return Json { kind: "local", reason: "unrecognised server address \"" + hostPort + "\"" }
+    }
+    parts := plain[0].list()
+    host := parts[1].asText()
+    port := parts.length > 2 && parts[2].kind() == "string" && parts[2].asText() != "" ? readJson(parts[2].asText()).asNum() : defaultPort
+    return Json { kind: "host", host, port }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+
+    [test]
+    func host_port_dial_target_parses_user_ipv4_ipv6_and_invalid() {
+        assertJsonEq(
+            hostPortDialTarget("user@db.example.com:5433", 5432),
+            Json { kind: "host", host: "db.example.com", port: 5433 }
+        )
+        assertJsonEq(
+            hostPortDialTarget("[::1]:6379", 6379),
+            Json { kind: "host", host: "::1", port: 6379 }
+        )
+        assertJsonEq(
+            hostPortDialTarget("cache.internal", 6379),
+            Json { kind: "host", host: "cache.internal", port: 6379 }
+        )
+        assertJsonEq(
+            hostPortDialTarget("[::1]", 5432),
+            Json { kind: "host", host: "::1", port: 5432 }
+        )
+        bad := hostPortDialTarget("http://not/a/host", 80)
+        assertEq(bad.text("kind"), "local")
+    }
+
+    [test]
+    func format_bytes_and_join_subtitle() {
+        assertEq(formatBytes(0), "0 B")
+        assertEq(formatBytes(-10), "0 B")
+        assertEq(formatBytes(512), "512 B")
+        assertEq(formatBytes(1572864), "1.5 MB")
+        assertEq(joinSubtitle(["Alpha", "", "Beta"]), "Alpha · Beta")
+        assertEq(joinSubtitle(["", ""]), "")
+    }
+
+    [test]
+    func field_output_and_resource_type_builders() {
+        fieldDef := f("region", "Region", Json { required: false, placeholder: "us-east-1" })
+        assertEq(fieldDef.text("key"), "region")
+        assertEq(fieldDef.text("kind"), "string")
+        assert(!fieldDef.flag("required"), "explicit required: false should be preserved")
+        assertEq(fieldDef.text("placeholder"), "us-east-1")
+
+        outDef := o("endpoint", "Endpoint", Json { sensitive: true })
+        assertEq(outDef.text("key"), "endpoint")
+        assert(outDef.flag("sensitive"), "sensitive flag should be preserved")
+
+        resType := rt(Json { id: "db", name: "Database" })
+        assertEq(resType.text("displayName"), "Database")
+        assertEq(resType.text("pluralDisplayName"), "Databases")
+        assert(resType.flag("dashboardPinnable"), "pinnable defaults to true")
+
+        caField := caCertCredentialField()
+        assertEq(caField.text("key"), "caCert")
+        assert(caField.flag("optional"), "caCert field should be optional")
+        assert(!caField.flag("sensitive"), "caCert field should not be sensitive")
+
+        creds := defineCredentials([defineCredential(caField)])
+        assertEq(creds.length, 1)
+    }
+
+    [test]
+    func path_encode_external_id_and_metrics_capability() {
+        assertEq(pathEncode("a/b c"), "a%2Fb%20c")
+        assertEq(externalIdOf("aws:ec2:i-12345"), "i-12345")
+        assertEq(externalIdOf("aws:ec2:arn:aws:s3:::bucket"), "arn:aws:s3:::bucket")
+        assertEq(externalIdOf("plain-id"), "plain-id")
+
+        caps := withMetricsCapability([Json { id: "logs" }], Json { id: "metrics" })
+        assertEq(caps.length, 2)
+        assertEq(caps[1].text("id"), "metrics")
+    }
+}

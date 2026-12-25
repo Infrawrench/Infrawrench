@@ -1,0 +1,37 @@
+import { jsonValue } from "std/json"
+import { findMatches, testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+func coreComponents() string[] {
+    return [
+        "Builds",
+        "CDN",
+        "Serverless Functions",
+        "Edge Functions",
+        "Domain Registration",
+        "DNS",
+        "API"
+    ]
+}
+
+export func mapVercelComponent(name: string) Json {
+    edgeMatches := findMatches("^([A-Z]{3}\\d+) - ", "", name).list()
+    if edgeMatches.length > 0 && edgeMatches[0].list().length > 1 {
+        code := edgeMatches[0].list()[1].asText()
+        if code != "" {
+            return Json { services: ["Edge (" + code + ")"] }
+        }
+    }
+    if includes(coreComponents(), name) {
+        return Json { services: [name], providerWide: true }
+    }
+    if name == "Dashboard" || testPattern("integration|marketplace", "i", name) {
+        return jsonValue(null)
+    }
+    return Json { services: [name] }
+}
+
+export func parseVercelStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, "https://www.vercel-status.com", mapVercelComponent)
+}

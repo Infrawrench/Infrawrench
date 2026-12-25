@@ -1,0 +1,88 @@
+import { jsonValue } from "std/json"
+import { replace } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+import { restoreAnnotation } from "./mappers"
+
+func kubeContextPlaceholder() Json {
+    return Json {
+        name: "KUBE_CONTEXT",
+        description: "The kubectl context for this pool's CKS cluster"
+    }
+}
+
+func startCommand(fields: Json, pool: string, ctxArg: string, sizeUnknown: bool) Json {
+    if sizeUnknown {
+        path := "{.metadata.annotations." + replace(restoreAnnotation(), ".", "\\.") + "}"
+        return Json {
+            tool: "kubectl",
+            command: "kubectl " + ctxArg + " get " + pool + " -o jsonpath=" + shellQuote(path),
+            description: "Show the size the pool had before it was scaled to zero, to scale it back with kubectl scale or patch.",
+            destructive: false,
+            placeholders: [kubeContextPlaceholder()]
+        }
+    }
+    targetVal := fields.get("targetNodes")
+    target := targetVal.kind() == "number" ? targetVal.asNum() : parseNumber(targetVal.asText())
+    if fields.flag("autoscaling") {
+        var spec = Json { autoscaling: true, targetNodes: target }
+        minVal := fields.get("minNodes")
+        if minVal.exists() && minVal.present() {
+            m := minVal.kind() == "number" ? minVal.asNum() : parseNumber(minVal.asText())
+            if finite(m) { spec = spec.set("minNodes", jsonValue(m)) }
+        }
+        maxVal := fields.get("maxNodes")
+        if maxVal.exists() && maxVal.present() {
+            m := maxVal.kind() == "number" ? maxVal.asNum() : parseNumber(maxVal.asText())
+            if finite(m) { spec = spec.set("maxNodes", jsonValue(m)) }
+        }
+        payload := Json { spec }
+        return Json {
+            tool: "kubectl",
+            command: "kubectl " + ctxArg + " patch " + pool + " --type merge -p " + shellQuote(payload.encode()),
+            description: "Restore the pool to " + target + " Nodes with the autoscaler back on.",
+            destructive: false,
+            placeholders: [kubeContextPlaceholder()]
+        }
+    }
+    return Json {
+        tool: "kubectl",
+        command: "kubectl " + ctxArg + " scale " + pool + " --replicas " + target,
+        description: "Scale the pool back to " + target + " Nodes.",
+        destructive: false,
+        placeholders: [kubeContextPlaceholder()]
+    }
+}
+
+export func coreweaveRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.text("resourceTypeId") != "node-pool" { return [] }
+    fields := resource.get("fields")
+    pName := remediationField(fields, "name")
+    if pName == "" { return [] }
+    pool := "nodepool " + shellQuote(pName)
+    ctxArg := "--context \"$KUBE_CONTEXT\""
+    autoscaling := fields.flag("autoscaling")
+    targetVal := fields.get("targetNodes")
+    target := targetVal.kind() == "number" ? targetVal.asNum() : (targetVal.present() ? parseNumber(targetVal.asText()) : 0)
+    scaledToZero := remediationField(fields, "state") == "scaled-to-zero"
+
+    stopPayload := Json { spec: Json { autoscaling: false, minNodes: 0, targetNodes: 0 } }
+    stop := autoscaling ? Json {
+        tool: "kubectl",
+        command: "kubectl " + ctxArg + " patch " + pool + " --type merge -p " + shellQuote(stopPayload.encode()),
+        description: "Turn the autoscaler off and scale the pool to zero Nodes, which stops instance billing.",
+        destructive: false,
+        placeholders: [kubeContextPlaceholder()]
+    } : Json {
+        tool: "kubectl",
+        command: "kubectl " + ctxArg + " scale " + pool + " --replicas 0",
+        description: "Scale the pool to zero Nodes, which stops instance billing.",
+        destructive: false,
+        placeholders: [kubeContextPlaceholder()]
+    }
+
+    sizeUnknown := scaledToZero || !finite(target) || target <= 0
+    return [stop, startCommand(fields, pool, ctxArg, sizeUnknown)]
+}

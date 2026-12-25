@@ -1,0 +1,81 @@
+import { SqlDb, sqlQuery, sqlQueryOne } from "std/sql"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { decrypt } from "std/crypto"
+import { HttpReply, httpJson } from "std/http"
+import { contains, toLower } from "std/str"
+
+// Answers that carry their own error. Inside a `match`, `return` gives a value
+// to the match and does not leave the function, so callers check `problem`.
+
+export struct Found {
+    row: Json
+    problem: string
+}
+
+export func findRow(db: SqlDb, sql: string, args: Json[]) Found {
+    return match sqlQueryOne(db, sql, args) {
+        ok(row) => Found { row, problem: "" },
+        err(e) => Found { row: jsonValue(null), problem: e.message != "" ? e.message : "The database did not answer" },
+    }
+}
+
+export struct Opened {
+    text: string
+    problem: string
+}
+
+export func openSecret(sealed: string, iv: string, key: string, aad: string) Opened {
+    return match decrypt(sealed, iv, key, aad) {
+        ok(text) => Opened { text, problem: "" },
+        err(e) => Opened { text: "", problem: e.message != "" ? e.message : "It could not be decrypted" },
+    }
+}
+
+// For background work: a failed read is logged and gives nothing to do.
+export func rowsOrLog(db: SqlDb, what: string, sql: string, args: Json[]) Json[] {
+    var none: Json[] = []
+    return match sqlQuery(db, sql, args) {
+        ok(rows) => rows,
+        err(e) => {
+            eprintln(what + ": " + e.message)
+            return none
+        },
+    }
+}
+
+export struct FoundRows {
+    rows: Json[]
+    problem: string
+}
+
+export func findRows(db: SqlDb, sql: string, args: Json[]) FoundRows {
+    var none: Json[] = []
+    return match sqlQuery(db, sql, args) {
+        ok(rows) => FoundRows { rows, problem: "" },
+        err(e) => FoundRows { rows: none, problem: e.message != "" ? e.message : "The database did not answer" },
+    }
+}
+
+// Whether a write failed because something with that name or number exists.
+export func alreadyThere(problem: string) bool { return contains(toLower(problem), "unique constraint") }
+
+// What a request came to: a value, or why not and with which status.
+export struct Outcome {
+    value: Json
+    status: number
+    problem: string
+    // Anything else the refusal carries.
+    more: Json
+}
+
+export func done(value: Json) Outcome { return Outcome { value, status: 200, problem: "", more: Json {} } }
+export func refused(status: number, problem: string) Outcome { return Outcome { value: Json {}, status, problem, more: Json {} } }
+
+// The database let us down. The reason is for the log, not for the caller.
+export func broken(what: string, problem: string) Outcome {
+    eprintln(what + ": " + problem)
+    return refused(500, "Internal server error")
+}
+
+export func refusal(outcome: Outcome) HttpReply { return httpJson(outcome.status, Json { error: outcome.problem }.merge(outcome.more), Json {}) }

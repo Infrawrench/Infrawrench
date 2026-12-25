@@ -1,0 +1,213 @@
+import { jsonField, jsonQuote } from "std/json"
+import { numberText } from "std/intl"
+import { len, trim } from "std/str"
+import { workflowTrigger } from "@infrawrench/ship-ui-core/workflows/editor"
+import { finite, round, parseNumber } from "std/math"
+
+export func triggerName(kind: string) string {
+    if kind == "manual" { return "Manual" }
+    if kind == "cron" { return "Cron" }
+    if kind == "git" { return "Git" }
+    if kind == "budget" { return "Budget" }
+    return kind
+}
+
+export func triggerOptions(cloud: bool, current: string) string[] {
+    if cloud { return ["manual","cron","git","budget"] }
+    if current == "git" || current == "budget" { return ["manual","cron",current] }
+    return ["manual","cron"]
+}
+
+// Compare normalized drafts so saving unrelated fields can omit the cloud trigger.
+export func storedTrigger(saved: string) string {
+    kind := jsonField(saved,"kind")
+    if kind == "git" { return gitTrigger(saved,jsonField(saved,"branch"),saved) }
+    if kind == "budget" {
+        percent := jsonField(saved,"percent")
+        return budgetTrigger(jsonField(saved,"budgetId"),percent == "" ? "100" : percent,jsonField(saved,"metric") == "forecast")
+    }
+    return workflowTrigger(kind,jsonField(saved,"expression"),jsonField(saved,"timezone"))
+}
+
+export func budgetTrigger(id: string, percent: string, forecast: bool) string {
+    value := parseNumber(percent)
+    if id == "" || !finite(value) || !(value > 0) { return "" }
+    return "{\"kind\":\"budget\",\"budgetId\":" + jsonQuote(id) + ",\"percent\":" + value + ",\"metric\":" + jsonQuote(forecast ? "forecast" : "actual") + "}"
+}
+
+export func gitTrigger(repo: string, branch: string, saved: string) string {
+    name := jsonField(repo,"fullName")
+    installation := jsonField(repo,"installationId")
+    provider := name != "" ? "github" : jsonField(repo,"provider")
+    target := name != "" ? name : jsonField(repo,"repo")
+    if target == "" { return "" }
+    events := jsonField(saved,"events")
+    raw := "{\"kind\":\"git\",\"repo\":" + jsonQuote(target)
+    if provider != "" { raw = raw + ",\"provider\":" + jsonQuote(provider) }
+    if installation != "" { raw = raw + ",\"installationId\":" + installation }
+    if trim(branch) != "" { raw = raw + ",\"branch\":" + jsonQuote(trim(branch)) }
+    return raw + ",\"events\":" + (events == "" ? "[\"push\"]" : events) + "}"
+}
+
+func budgetAmount(amount: number, currency: string, locale: string) string {
+    formatted := numberText(round(amount) / 100,locale,currency,0,0)
+    if formatted != "" { return formatted }
+    return "" + round(amount / 100) + " " + currency
+}
+
+func budgetCaption(options: string[], id: string, percent: string, forecast: bool, locale: string) string {
+    value := parseNumber(percent)
+    if !finite(value) || !(value > 0) { return "Enter a percentage greater than zero." }
+    for b in options {
+        if jsonField(b,"id") == id {
+            amount := parseNumber(jsonField(b,"amountCents"))
+            currency := jsonField(b,"currency")
+            if !finite(amount) || currency == "" { return "" }
+            return "Runs once a month, when " + (forecast ? "the month-end forecast" : "spend") + " reaches " + budgetAmount(amount * value / 100,currency,locale) + " of " + budgetAmount(amount,currency,locale) + "."
+        }
+    }
+    return "Select a budget to watch."
+}
+
+func budgetName(options: string[], id: string) string {
+    for b in options {
+        if jsonField(b,"id") == id { return jsonField(b,"name") }
+    }
+    return id == "" ? "Select a budget…" : "Budget unavailable"
+}
+
+export func WorkflowBudgetFields(
+    locale: string, options: string[], selected: string, percent: string, forecast: bool,
+    locked: bool, loading: bool, onEdit: (key: string, value: string) => void,
+) {
+    name := budgetName(options,selected)
+    return (
+        <div class="flex flex-col shrink-0 border-b border-border gap-2 px-3 pb-2 text-xs">
+            {options.length == 0 ? (
+                <span class="opacity-60">{loading ? "Loading budgets…" : "No budgets yet. Create one on a dashboard first."}</span>
+            ) : (
+                <div class="flex flex-wrap items-center gap-2">
+                    <select id="wf-budget" ariaLabel="Budget" value={selected} disabled={locked}
+                        class={(len(name) > 15 ? "w-56" : "w-[137px]") + " rounded border border-on-surface/15 px-2 py-1 text-xs"}
+                        onChange={(id: string) => { onEdit("budget",id) }}>
+                        <option value="">Select a budget…</option>
+                        {options.map((item) => (
+                            <option value={jsonField(item,"id")}>{jsonField(item,"name")}</option>
+                        ))}
+                    </select>
+                    <span class="opacity-60">goes over</span>
+                    <input id="wf-percent" type="number" min="1" ariaLabel="Budget threshold percent" value={percent} readOnly={locked}
+                        class="w-16 rounded border border-on-surface/15 bg-surface-overlay text-right font-mono text-xs px-2 py-1"
+                        onInput={(v) => { onEdit("percent",v) }} />
+                    <span class="opacity-60">% of</span>
+                    <select id="wf-budget-measure" ariaLabel="Budget measure" disabled={locked} value={forecast ? "forecast" : "actual"}
+                        class="w-[123px] rounded border border-on-surface/15 px-2 py-1 text-xs" onChange={(v: string) => { onEdit("metric",v) }}>
+                        <option value="actual">spend so far</option>
+                        <option value="forecast">forecast spend</option>
+                    </select>
+                    <span class="text-[11px] text-on-surface-muted whitespace-normal">{budgetCaption(options,selected,percent,forecast,locale)}</span>
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func WorkflowGitFields(
+    options: string[], repo: string, branch: string, configured: bool, loading: bool,
+    signed: bool, mode: string, secret: string, locked: bool,
+    onEdit: (key: string, value: string) => void,
+) {
+    target := jsonField(repo,"fullName") == "" ? jsonField(repo,"repo") : jsonField(repo,"fullName")
+    return (
+        <div class="flex flex-col gap-2 shrink-0 border-b border-border px-3 pb-2 text-xs">
+            <div class="flex flex-wrap items-center gap-2">
+                {configured && options.length > 0 ? (
+                    <div class="flex items-center gap-2">
+                        <select id="wf-repository" ariaLabel="Repository" value={target} disabled={locked}
+                            class={(len(target) > 12 ? "w-56" : "w-[122px]") + " rounded border border-on-surface/15 px-2 py-1 text-xs"}
+                            onChange={(name: string) => {
+                                for item in options {
+                                    if jsonField(item,"fullName") == name { onEdit("repo",item); return }
+                                }
+                                onEdit("repo","")
+                            }}>
+                            <option value="">Select a repo…</option>
+                            {options.map((item) => (
+                                <option value={jsonField(item,"fullName")}>{jsonField(item,"fullName")}</option>
+                            ))}
+                        </select>
+                        <input id="wf-branch" ariaLabel="Branch" value={branch} readOnly={locked} placeholder="branch" class="w-28 border border-on-surface/15 rounded px-2 py-1 text-xs font-mono" onInput={(v) => { onEdit("branch",v) }} />
+                    </div>
+                ) : <div class="hidden" />}
+                {configured ? <button class="px-1.5 py-1 opacity-60 hover:opacity-100 rounded hover:bg-on-surface/10" title="Add or remove repositories on GitHub" onClick={() => { onEdit("connect","") }}>{options.length == 0 ? "Connect GitHub" : "+ repos"}</button> : <div class="hidden" />}
+                <span class="opacity-50 whitespace-normal">{!configured ? "GitHub isn’t configured on this server." : options.length == 0 ? (loading ? "Loading…" : "Install the app and pick repos to watch.") : "Runs on each new commit to the branch."}</span>
+            </div>
+            <div class="flex items-center gap-1.5">
+                {signed && mode != "replace" ? (
+                    <div class="flex items-center gap-1.5">
+                        {mode == "remove" ? (
+                            <div class="flex items-center gap-1.5">
+                                <span class="text-warning">Signing secret will be removed on Save.</span>
+                                <button class="px-1.5 py-1 rounded hover:bg-surface-overlay" onClick={() => { if !locked { onEdit("mode","") } }}>Cancel</button>
+                            </div>
+                        ) : (
+                            <div class="flex items-center gap-1.5">
+                                <span class="text-success">Signed ✓</span>
+                                <button class="px-1.5 py-1 rounded hover:bg-surface-overlay" onClick={() => { if !locked { onEdit("mode","replace") } }}>Replace</button>
+                                <button class="text-danger px-1.5 py-1 rounded hover:bg-surface-overlay" onClick={() => { if !locked { onEdit("mode","remove") } }}>Remove</button>
+                            </div>
+                        )}
+                    </div>
+                ) : (
+                    <div class="flex items-center gap-1.5">
+                        <span class="opacity-60">Signing secret</span>
+                        <input id="wf-signing-secret" ariaLabel="Signing secret" type="password" autoComplete="new-password" spellCheck="false"
+                            readOnly={locked} value={secret} placeholder="optional, but recommended"
+                            class="bg-surface-overlay border border-on-surface/15 rounded px-2 py-1 w-44 text-xs font-mono"
+                            onInput={(v) => { onEdit("signing",v) }} />
+                        {signed ? <button class="px-1.5 py-1 rounded hover:bg-surface-overlay" onClick={() => { if !locked { onEdit("mode","") } }}>Cancel</button> : <div class="hidden" />}
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson } from "std/json"
+    import { assert, assertEq, assertContains, renderHtml, controlChange } from "std/testing"
+
+    [test]
+    func workflow_budgets_show_threshold_in_budget_currency_and_persist_measure() {
+        var edits: string[] = []
+        fields := WorkflowBudgetFields(
+            "en-GB",
+            [Json { id: "monthly", name: "Monthly", amountCents: 500000, currency: "USD" }.encode()],
+            "monthly",
+            "80",
+            true,
+            false,
+            false,
+            (key: string, value: string) => {
+                edits.push(key + "=" + value)
+            },
+        )
+        assertContains(renderHtml(fields), "the month-end forecast reaches US$4,000 of US$5,000")
+
+        controlChange(fields, "wf-budget", "")
+        controlChange(fields, "wf-budget", "monthly")
+        controlChange(fields, "wf-budget-measure", "actual")
+        assertEq(edits, ["budget=", "budget=monthly", "metric=actual"])
+
+        assert(readJson(budgetTrigger("monthly", "80", true)).equivalent(Json {
+            kind: "budget",
+            budgetId: "monthly",
+            percent: 80,
+            metric: "forecast",
+        }))
+        for invalid in ["", "0", "-1", "NaN", "Infinity"] {
+            assertEq(budgetTrigger("monthly", invalid, false), "")
+        }
+    }
+}

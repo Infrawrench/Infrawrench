@@ -1,0 +1,178 @@
+import { trim, toLower, startsWith } from "std/str"
+import { testPattern } from "std/regex"
+import { includes, sorted, compareText } from "std/collections"
+
+export func totalCategory() string {
+    return "totalprice"
+}
+
+func explicitRollupChildren(key: string) string[] {
+    if key == "pv" {
+        return [
+            "group-rooms",
+            "group-rooms-participant-minutes",
+            "group-rooms-data-track",
+            "group-rooms-recorded-minutes",
+            "group-rooms-encrypted-media-recorded",
+            "group-rooms-media-stored",
+            "group-rooms-media-downloaded",
+            "small-group-rooms",
+            "small-group-rooms-participant-minutes",
+            "small-group-rooms-data-track",
+            "pv-rooms",
+            "peer-to-peer-rooms-participant-minutes",
+            "video-recordings",
+            "pv-composition-minutes",
+            "turnmegabytes"
+        ]
+    }
+    if key == "video-recordings" {
+        return [
+            "group-rooms-recorded-minutes",
+            "pv-composition-minutes",
+            "group-rooms-encrypted-media-recorded",
+            "group-rooms-media-stored",
+            "group-rooms-media-downloaded"
+        ]
+    }
+    if key == "recordings" {
+        return ["calls-recordings", "trunking-recordings"]
+    }
+    if key == "lookups" {
+        return [
+            "carrier-lookups",
+            "calleridlookups",
+            "number-format-lookups",
+            "call-forwarding-lookups",
+            "sim-swap-lookups",
+            "live-activity-lookups",
+            "enhanced-line-type-lookups",
+            "identity-match"
+        ]
+    }
+    if key == "programmablevoiceconnectivity" {
+        return [
+            "pstnconnectivity",
+            "pstnconnectivity-inbound",
+            "pstnconnectivity-outbound",
+            "programmablevoiceconn-sip",
+            "programmablevoiceconn-sip-inbound",
+            "programmablevoiceconn-sip-outbound",
+            "programmablevoiceconn-clientsdk"
+        ]
+    }
+    if key == "usage-rcs-messages" {
+        return [
+            "usage-rcs-basic-messages-outbound",
+            "usage-rcs-single-messages-outbound",
+            "usage-rcs-messages-inbound"
+        ]
+    }
+    return []
+}
+
+func isDuplicateCategory(key: string) bool {
+    return key == "authy-sms-outbound" || key == "authy-calls-outbound"
+}
+
+func excludedChildren(key: string) string[] {
+    if key == "calls" {
+        return ["calls-sip", "calls-client", "calls-globalconference", "calls-media-stream-minutes"]
+    }
+    return []
+}
+
+func normCategory(category: string) string {
+    return toLower(trim(category))
+}
+
+export func selectLeafCategories(priced: Json) string[] {
+    var names: string[] = []
+    var lowerKeys: string[] = []
+    if priced.kind() == "object" {
+        for cat in priced.keys() {
+            if priced.num(cat) != 0 {
+                names.push(cat)
+                lowerKeys.push(normCategory(cat))
+            }
+        }
+    }
+
+    var leaves: string[] = []
+    for name in names {
+        key := normCategory(name)
+        if key == totalCategory() || isDuplicateCategory(key) { continue }
+        explicit := explicitRollupChildren(key)
+        var hasExplicitChild = false
+        for child in explicit {
+            if includes(lowerKeys, child) {
+                hasExplicitChild = true
+                break
+            }
+        }
+        if hasExplicitChild { continue }
+
+        excluded := excludedChildren(key)
+        prefix := key + "-"
+        var refined = false
+        for other in lowerKeys {
+            if other == key || !startsWith(other, prefix) { continue }
+            var isExcluded = false
+            for x in excluded {
+                if other == x || startsWith(other, x + "-") {
+                    isExcluded = true
+                    break
+                }
+            }
+            if !isExcluded {
+                refined = true
+                break
+            }
+        }
+        if refined { continue }
+        leaves.push(name)
+    }
+    return sorted(leaves, (a: string, b: string) => compareText(a, b))
+}
+
+export func productOf(category: string) string {
+    key := normCategory(category)
+    if testPattern("^sms|^a2p-registration-fees$", "", key) { return "SMS" }
+    if testPattern("^mms|^mediastorage$", "", key) { return "MMS" }
+    if testPattern("^verify|^authy", "", key) { return "Verify" }
+    if testPattern("^channels-whatsapp", "", key) { return "WhatsApp" }
+    if testPattern("^channels-", "", key) { return "Messaging Channels" }
+    if testPattern("^usage-rcs|^rcs-", "", key) { return "RCS" }
+    if testPattern("^phonenumbers|^shortcodes", "", key) { return "Phone Numbers" }
+    if testPattern("lookups$|^identity-match$", "", key) { return "Lookup" }
+    if testPattern("^trunking|sip-trunking", "", key) { return "Elastic SIP Trunking" }
+    if testPattern("^pv|^group-rooms|^small-group-rooms|^peer-to-peer-rooms|^video-recordings|^turnmegabytes", "", key) { return "Video" }
+    if testPattern("^pchat|^conversations", "", key) { return "Conversations" }
+    if testPattern("^sync", "", key) { return "Sync" }
+    if testPattern("^taskrouter", "", key) { return "TaskRouter" }
+    if testPattern("^studio", "", key) { return "Studio" }
+    if testPattern("^monitor-", "", key) { return "Monitor" }
+    if testPattern("^events$", "", key) { return "Event Streams" }
+    if testPattern("^pfax", "", key) { return "Programmable Fax" }
+    if testPattern("^engagement-suite|features-engagement-suite", "", key) { return "Engagement Suite" }
+    if testPattern("^premiumsupport$", "", key) { return "Support" }
+    if testPattern("^wireless|^iot", "", key) { return "IoT" }
+    if testPattern("^flex|^programmablevoice|^pstnconnectivity", "", key) { return "Flex" }
+    if testPattern("^calls|^call-|^agent-conference|^answering-machine|^amazon-polly|^tts-|^recording|^transcriptions|^speech-recognition|^virtual-agent|^ivr-|^voice-", "", key) { return "Voice" }
+    return "Other"
+}
+
+export func commonTriggerCategories() Json[] {
+    return [
+        Json { id: "totalprice", label: "Total spend (all usage)" },
+        Json { id: "sms", label: "SMS (all)" },
+        Json { id: "mms", label: "MMS (all)" },
+        Json { id: "calls", label: "Voice calls" },
+        Json { id: "phonenumbers", label: "Phone numbers" },
+        Json { id: "channels-whatsapp-template-marketing", label: "WhatsApp marketing templates" },
+        Json { id: "authy-phone-verifications", label: "Verify SMS and voice verifications" },
+        Json { id: "lookups", label: "Lookups (all)" },
+        Json { id: "recordings", label: "Recordings" },
+        Json { id: "pv", label: "Video (all)" }
+    ]
+}

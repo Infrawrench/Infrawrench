@@ -1,0 +1,1228 @@
+[
+  {
+    "id": "mailgun-account",
+    "description": "The Mailgun account: the custom monthly sending limit and how much of it is used, the webhook signing key, and daily sending metrics across every domain.",
+    "secretExportTemplates": [
+      {
+        "id": "webhook-signing-key",
+        "displayName": "Webhook signing key",
+        "entries": [
+          {
+            "envKey": "MAILGUN_WEBHOOK_SIGNING_KEY",
+            "outputKey": "webhookSigningKey"
+          }
+        ]
+      }
+    ],
+    "accountRoot": true,
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "domainCount",
+        "label": "Domains",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "monthlyLimit",
+        "label": "Custom Monthly Limit",
+        "kind": "number",
+        "required": false,
+        "description": "A hard cap on messages per calendar month. Mailgun emails you at 50% and 75% and disables sending at 100% until next month. 0 removes the limit."
+      },
+      {
+        "key": "monthlySent",
+        "label": "Sent This Month",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "monthlyLimit"
+          },
+          "unit": "emails",
+          "cycle": {
+            "period": "monthly",
+            "anchorDay": 1
+          },
+          "label": "Custom monthly limit"
+        }
+      },
+      {
+        "key": "limitPeriod",
+        "label": "Limit Period",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "webhookSigningKey",
+        "label": "Webhook Signing Key",
+        "sensitive": true,
+        "description": "Verifies that webhook requests came from Mailgun."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "mailgun-domain",
+    "description": "A sending domain in the US or EU region, with its DNS records, verification state, tracking and security settings, suppressions and daily metrics. Verify it, edit it, or create and delete domains.",
+    "dependsOn": [
+      {
+        "fieldKey": "ipPoolId",
+        "targetTypeId": "mailgun-ip-pool",
+        "label": "sends through"
+      },
+      {
+        "fieldKey": "subaccountId",
+        "targetTypeId": "mailgun-subaccount",
+        "label": "owned by"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "mailgun-domain-unverified",
+        "title": "Mailgun domain not verified",
+        "severity": "medium",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "state",
+            "when": "equals",
+            "value": "unverified"
+          }
+        ],
+        "reason": "Mailgun has not found this domain's SPF and DKIM records, so it cannot send from it with your domain's authentication."
+      },
+      {
+        "id": "mailgun-domain-tracking-http",
+        "title": "Mailgun tracking links use plain HTTP",
+        "severity": "low",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "webScheme",
+            "when": "equals",
+            "value": "http"
+          }
+        ],
+        "reason": "Open and click tracking links on this domain are served over unencrypted HTTP."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "globe",
+    "displayName": "Domain",
+    "pluralDisplayName": "Domains",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["us", "eu"],
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "spamAction",
+        "label": "Inbound Spam Action",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["disabled", "tag", "block"],
+        "description": "What happens to inbound spam: nothing, tag it, or block it."
+      },
+      {
+        "key": "webScheme",
+        "label": "Tracking Scheme",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["https", "http"],
+        "description": "Whether open and click tracking links use HTTPS (needs a certificate for the tracking host)."
+      },
+      {
+        "key": "webPrefix",
+        "label": "Tracking Subdomain",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "trackingHost",
+        "label": "Tracking Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "trackOpens",
+        "label": "Track Opens",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "trackClicks",
+        "label": "Track Clicks",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "trackUnsubscribes",
+        "label": "Unsubscribe Links",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "wildcard",
+        "label": "Accept Subdomains",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "requireTls",
+        "label": "Require TLS",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "skipVerification",
+        "label": "Skip TLS Certificate Verification",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "automaticSenderSecurity",
+        "label": "Automatic Sender Security",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "messageTtl",
+        "label": "Message Retention (seconds)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "archiveTo",
+        "label": "Archive To",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "smtpLogin",
+        "label": "Default SMTP Login",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabledReason",
+        "label": "Disabled Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ipPoolId",
+        "label": "Dedicated IP Pool",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subaccountId",
+        "label": "Subaccount",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "domainId",
+        "label": "Domain ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "sensitive": false
+      },
+      {
+        "key": "smtpHost",
+        "label": "SMTP Host",
+        "sensitive": false
+      },
+      {
+        "key": "apiBaseUrl",
+        "label": "API Base URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "mailgun-dns-record",
+    "description": "A DNS record Mailgun needs at your DNS provider for a domain: SPF and DKIM TXT records and the tracking CNAME for sending, MX records for receiving, with whether Mailgun found it.",
+    "parentTypeId": "mailgun-domain",
+    "dependsOn": [
+      {
+        "fieldKey": "domainName",
+        "targetTypeId": "mailgun-domain",
+        "targetKey": "name",
+        "label": "for domain"
+      }
+    ],
+    "dnsRole": {
+      "role": "record",
+      "priorityKey": "priority"
+    },
+    "supportsDelete": false,
+    "iconKey": "dns-record",
+    "displayName": "Required DNS Record",
+    "pluralDisplayName": "Required DNS Records",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Host",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "content",
+        "label": "Value",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "purpose",
+        "label": "Purpose",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "valid",
+        "label": "Valid",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "cached",
+        "label": "Currently Published",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "domainName",
+        "label": "Domain",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["us", "eu"],
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "content",
+        "label": "Value",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "mailgun-api-key",
+    "description": "A Mailgun API key: account keys with a role (admin, developer, analyst, support) and domain sending keys that can only send for one domain. Create keys (the secret is shown once) or delete them to revoke.",
+    "secretExportTemplates": [
+      {
+        "id": "api-key",
+        "displayName": "Mailgun API key",
+        "description": "The key, as MAILGUN_API_KEY (available right after creating it)",
+        "entries": [
+          {
+            "envKey": "MAILGUN_API_KEY",
+            "outputKey": "secret"
+          }
+        ]
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "domainName",
+        "targetTypeId": "mailgun-domain",
+        "targetKey": "name",
+        "label": "sends for"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "API key expires"
+      },
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "access-key",
+        "label": "Key due for rotation"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "role",
+      "adminValues": ["admin"],
+      "parentKey": "userName"
+    },
+    "supportsCreate": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "domainName",
+        "label": "Domain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userName",
+        "label": "User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "disabledReason",
+        "label": "Disabled Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "secret",
+        "label": "Secret",
+        "sensitive": true,
+        "description": "Only returned when the key is created."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "mailgun-webhook",
+    "apiDocsUrl": "https://documentation.mailgun.com/docs/mailgun/api-reference/send/mailgun/domain-webhooks/post-v4-domains--domain--webhooks",
+    "description": "A URL Mailgun posts a domain's events to (delivered, opened, clicked, failures, complaints, unsubscribes). Change its events, or create and delete webhooks.",
+    "parentTypeId": "mailgun-domain",
+    "dependsOn": [
+      {
+        "fieldKey": "domainName",
+        "targetTypeId": "mailgun-domain",
+        "targetKey": "name",
+        "label": "for domain"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "hook",
+    "displayName": "Domain Webhook",
+    "pluralDisplayName": "Domain Webhooks",
+    "fields": [
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "domainName",
+        "label": "Domain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["us", "eu"],
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "accepted",
+        "label": "Accepted",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "delivered",
+        "label": "Delivered",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "opened",
+        "label": "Opened",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "clicked",
+        "label": "Clicked",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "unsubscribed",
+        "label": "Unsubscribed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "complained",
+        "label": "Complained",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "temporaryFail",
+        "label": "Temporary failure",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "permanentFail",
+        "label": "Permanent failure",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "mailgun-account-webhook",
+    "description": "An account-level webhook: events from every domain on the account, posted to one URL. Edit its URL, events and description, or create and delete them.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "hook",
+    "displayName": "Account Webhook",
+    "pluralDisplayName": "Account Webhooks",
+    "fields": [
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "accepted",
+        "label": "Accepted",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "delivered",
+        "label": "Delivered",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "opened",
+        "label": "Opened",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "clicked",
+        "label": "Clicked",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "unsubscribed",
+        "label": "Unsubscribed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "complained",
+        "label": "Complained",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "temporaryFail",
+        "label": "Temporary failure",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "permanentFail",
+        "label": "Permanent failure",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "webhookId",
+        "label": "Webhook ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "mailgun-route",
+    "description": "An inbound route: a filter expression and the actions Mailgun takes on matching mail (forward, store, stop). Edit, create and delete routes.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "route",
+    "displayName": "Route",
+    "pluralDisplayName": "Routes",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expression",
+        "label": "Filter Expression",
+        "kind": "string",
+        "required": true,
+        "description": "For example match_recipient(\".*@example.com\") or catch_all()."
+      },
+      {
+        "key": "actions",
+        "label": "Actions",
+        "kind": "string",
+        "required": true,
+        "description": "One per line, for example forward(\"https://example.com/inbound\") and stop()."
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Lower runs first. Routes with the same priority run in creation order."
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["us", "eu"],
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "routeId",
+        "label": "Route ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "routeId",
+        "label": "Route ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "mailgun-mailing-list",
+    "description": "A mailing list address that fans mail out to its members. Edit its name, description, access level and reply handling, see recent members, add or remove members, or create and delete lists.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "users",
+    "displayName": "Mailing List",
+    "pluralDisplayName": "Mailing Lists",
+    "fields": [
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "accessLevel",
+        "label": "Who Can Post",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["readonly", "members", "everyone"],
+        "description": "readonly: only through the API. members: list members. everyone: anyone."
+      },
+      {
+        "key": "replyPreference",
+        "label": "Replies Go To",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["list", "sender"]
+      },
+      {
+        "key": "membersCount",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["us", "eu"],
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "mailgun-smtp-credential",
+    "description": "An SMTP login for a domain. Reset its password or create and delete logins.",
+    "parentTypeId": "mailgun-domain",
+    "dependsOn": [
+      {
+        "fieldKey": "domainName",
+        "targetTypeId": "mailgun-domain",
+        "targetKey": "name",
+        "label": "for domain"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "access-key",
+        "label": "SMTP password due for rotation"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "key",
+    "displayName": "SMTP Credential",
+    "pluralDisplayName": "SMTP Credentials",
+    "fields": [
+      {
+        "key": "login",
+        "label": "Login",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "kind": "password",
+        "required": false,
+        "description": "Set a new password. Leave blank to keep the current one."
+      },
+      {
+        "key": "domainName",
+        "label": "Domain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["us", "eu"],
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "login",
+        "label": "Login",
+        "sensitive": false
+      },
+      {
+        "key": "smtpHost",
+        "label": "SMTP Host",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "mailgun-ip-pool",
+    "description": "A dedicated IP pool (DIPP): a named group of dedicated IPs that linked domains send from. Rename, add or remove IPs, link domains, or create and delete pools.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "displayName": "IP Pool",
+    "pluralDisplayName": "IP Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ips",
+        "label": "IPs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ipCount",
+        "label": "IP Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "linked",
+        "label": "Linked to Domains",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inherited",
+        "label": "Inherited from Parent",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "poolId",
+        "label": "Pool ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "poolId",
+        "label": "Pool ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "mailgun-ip",
+    "description": "A sending IP on the account: whether it is dedicated, enabled and warming up, and its reverse DNS.",
+    "dependsOn": [
+      {
+        "fieldKey": "pools",
+        "targetTypeId": "mailgun-ip-pool",
+        "label": "in pool"
+      }
+    ],
+    "supportsDelete": false,
+    "iconKey": "network",
+    "displayName": "IP Address",
+    "pluralDisplayName": "IP Addresss",
+    "fields": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dedicated",
+        "label": "Dedicated",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "warmingUp",
+        "label": "Warming Up",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pools",
+        "label": "IP Pools",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "mailgun-tag",
+    "description": "A message tag with its description and when it was first and last seen. Edit the description or delete the tag.",
+    "supportsUpdate": true,
+    "iconKey": "tag",
+    "displayName": "Tag",
+    "pluralDisplayName": "Tags",
+    "fields": [
+      {
+        "key": "tag",
+        "label": "Tag",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "firstSeen",
+        "label": "First Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSeen",
+        "label": "Last Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["us", "eu"],
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "tag",
+        "label": "Tag",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "mailgun-subaccount",
+    "description": "A subaccount of the primary account, with its own domains and custom sending limit. Enable or disable it, change its limit, or create and delete subaccounts.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "users",
+    "displayName": "Subaccount",
+    "pluralDisplayName": "Subaccounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "monthlyLimit",
+        "label": "Custom Monthly Limit",
+        "kind": "number",
+        "required": false,
+        "description": "A hard cap on messages per calendar month for this subaccount. 0 removes it."
+      },
+      {
+        "key": "monthlySent",
+        "label": "Sent This Month",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subaccountId",
+        "label": "Subaccount ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "subaccountId",
+        "label": "Subaccount ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

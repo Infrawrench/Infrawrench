@@ -1,0 +1,73 @@
+import { jsonValue, readJson } from "std/json"
+import { sorted, compareText, map } from "std/collections"
+import { toLower, join } from "std/str"
+import { findMatches } from "std/regex"
+import { csvRow } from "../csv"
+import { textOr } from "../records"
+
+export func partialPoint(point: Json) bool {
+    return point.get("value").present() && point.num("reportedDays") > 0 && point.num("reportedDays") < point.num("bucketDays")
+}
+
+func optional(v: Json) Json {
+    return v.present() ? v : jsonValue(null)
+}
+
+func exportRow(response: Json, series: Json, point: Json) Json {
+    label := series.get("label")
+    metric := response.get("metric")
+    return Json {
+        bucket: point.get("bucket"), bucket_days: point.get("bucketDays"), reported_days: point.get("reportedDays"),
+        partial: partialPoint(point),
+        label_key: label.get("key").present() ? label.get("key") : optional(response.get("groupByLabel")),
+        label_value: label.flag("other") ? jsonValue(null) : optional(label.get("value")),
+        label_other: label.flag("other"), currency: series.get("currency"),
+        mode: response.get("mode"), scale: response.get("scale"),
+        metric_key: optional(metric.get("key")), metric_unit: optional(metric.get("unit")), usage_unit: optional(response.get("usageUnit")),
+        cost: point.get("cost"), metric_value: point.get("metricValue"), value: point.get("value"),
+        absolute_margin: optional(point.get("absoluteMargin")), gap: optional(point.get("gap"))
+    }
+}
+
+export func unitFile(raw: string, format: string) string {
+    if format != "ndjson" && format != "csv" { return Json { "error": "Unknown export format." }.encode() }
+    result := readJson(raw)
+    response := result.get("response")
+    request := result.get("request")
+    subject := textOr(response.get("metric").text("key"),textOr(response.text("usageUnit"),"usage"))
+    words := findMatches("[a-z0-9]+","",toLower(subject)).list()
+    slug := join(map(words,(m: Json) => m.at(0).asText()),"-")
+    filename := "unit-costs-" + textOr(slug,"metric") + "-" + request.text("from") + "-to-" + request.text("to") + "." + format
+    columns := ["bucket","bucket_days","reported_days","partial","label_key","label_value","label_other","currency",
+        "mode","scale","metric_key","metric_unit","usage_unit","cost","metric_value","value","absolute_margin","gap"]
+    var lines: string[] = []
+    if format == "csv" { lines.push(join(columns,",") + "\n") }
+    for series in response.rows("series") {
+        points := sorted(series.rows("points"),(a: Json,b: Json) => compareText(a.text("bucket"),b.text("bucket")))
+        for p in points {
+            row := exportRow(response,series,p)
+            lines.push((format == "csv" ? csvRow(row,columns) : row.encode()) + "\n")
+        }
+    }
+    return Json { filename, body: join(lines,"") }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assertContains } from "std/testing"
+
+    [test]
+    func csv_protects_formula_like_text_and_keeps_negative_values_numeric() {
+        response := readJson(
+            "{\"metric\":null,\"mode\":\"usage_unit_cost\",\"scale\":1,\"binning\":\"daily\",\"gapBuckets\":0,\"partialBuckets\":0," +
+            "\"series\":[{\"currency\":\"USD\",\"label\":{\"key\":\"env\",\"value\":\"=SUM(1,2)\"}," +
+            "\"points\":[{\"bucket\":\"2026-12-01\",\"metricValue\":12,\"cost\":8,\"value\":-1.25,\"reportedDays\":1,\"bucketDays\":1}]}],\"usageUnit\":\"GB\"}",
+        )
+        file := readJson(unitFile(
+            Json { response, request: Json { from: "2026-12-01", to: "2026-12-07" } }.encode(),
+            "csv",
+        ))
+        assertContains(file.text("body"), "\"'=SUM(1,2)\"")
+        assertContains(file.text("body"), ",-1.25,")
+    }
+}

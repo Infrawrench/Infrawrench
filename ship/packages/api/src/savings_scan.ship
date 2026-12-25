@@ -1,0 +1,226 @@
+import { sqlExec } from "std/sql"
+import { includes, slice, sorted } from "std/collections"
+import { numberText } from "std/intl"
+import { jsonValue } from "std/json"
+import { eprintln } from "std/io"
+import { abs, fixed, parseNumber, round } from "std/math"
+import { len, toLower, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { findRows, rowsOrLog } from "./found"
+import { Alert, appUrl, nobodyElse, routeAlert } from "./deliver"
+import { Finding, reopenResolvedLinks, resolveFindingIssues } from "./issue_filing"
+import { findingKey, record, settled, sightings } from "./savings_findings"
+import { computeExtendedSupportList, computeOrphansList, computeRightsizingList, orgSpend } from "./domains/wave3_finops_optimization"
+import { computeSeatList } from "./seats"
+
+// The regular look for waste. It dates each finding, completes the ones that
+// went away, and tells people about new ones, dearest first.
+
+const EVERY_MS = 6 * 60 * 60 * 1000
+const MOST_ALERTS = 25
+
+func money(amount: number, currency: string) string {
+    shown := numberText(amount, "en-US", currency, -1, -1)
+    return shown != "" ? shown : numberText(amount, "en-US", "", 2, 2) + " " + currency
+}
+
+// Up to two decimals, without closing zeros.
+func shortNumber(value: number) string { return "" + parseNumber(fixed(value, 2)) }
+
+func shownValue(value: number, unit: string) string {
+    if unit == "bytes" {
+        units := ["B", "KB", "MB", "GB", "TB", "PB"]
+        var v = value
+        var at = 0
+        for abs(v) >= 1000 && at < units.length - 1 {
+            v = v / 1000
+            at = at + 1
+        }
+        return fixed(v, at == 0 || v >= 100 ? 0 : 1) + " " + units[at]
+    }
+    if unit == "percent" { return shortNumber(value) + "%" }
+    if unit == "days" { return round(value) + " d" }
+    return abs(value) >= 1000 ? numberText(round(value), "en-US", "", 0, 0) : shortNumber(value)
+}
+
+// The commands that fix it, if it has any.
+func withCommands(finding: Json, r: Json) Json {
+    var lines: string[] = []
+    for list in [r.get("remediation").get("iac"), r.get("remediation")] { for c in list.rows("commands") { if trim(c.text("command")) != "" && len(c.text("command")) <= 2000 && lines.length < 20 { lines.push(c.text("command")) } } }
+    return lines.length > 0 ? finding.set("remediation", jsonValue(lines)) : finding
+}
+
+func orphanFinding(r: Json, group: Json, title: string, idle: bool, billed: bool, priced: bool, amount: number, currency: string) Json {
+    details := [
+        Json { label: "Resource", value: r.get("displayName") }, Json { label: "Type", value: r.get("resourceTypeName") }, Json { label: "Provider", value: group.get("pluginName") },
+        Json { label: "Account", value: group.get("accountName") }, Json { label: "Provider id", value: r.get("externalId") }, Json { label: "Last synced", value: r.get("lastSyncedAt") }
+    ]
+    if idle {
+        details.push(Json { label: "Idle rule", value: r.get("idle").get("ruleLabel") })
+        details.push(Json { label: "Lookback", value: r.get("idle").num("lookbackDays") + " days" })
+        for e in r.get("idle").rows("evidence") {
+            limit := e.get("threshold").kind() == "number" ? ", flags at " + (e.text("comparison") == "atLeast" ? "\u2265 " : "\u2264 ") + shownValue(e.num("threshold"), e.text("unit")) : ""
+            details.push(Json { label: "Evidence", value: e.text("label") + " (" + e.text("metric") + ", " + e.text("statistic") + "): " + (e.get("value").kind() == "number" ? shownValue(e.num("value"), e.text("unit")) : "no data") + limit })
+        }
+    }
+    if priced && !billed { details.push(Json { label: "Saving basis", value: "Published list price (estimate)" }) }
+    var out = Json { sourceKind: "orphan", sourceId: r.get("id"), title, details, note: r.get("reason") }
+    if !idle || r.get("idle").flag("hasResource") { out = out.set("resourceId", r.get("id")) }
+    if priced { out = out.set("monthlyCost", Json { amount, currency }) }
+    return withCommands(out, r)
+}
+
+func oversizedFinding(r: Json, group: Json, title: string, days: number, priced: bool) Json {
+    measured := r.flag("memoryMeasured") && r.get("memoryP95").kind() == "number"
+    var out = Json {
+        sourceKind: "oversized", sourceId: r.get("id"), title, resourceId: r.get("id"),
+        details: [
+            Json { label: "Resource", value: r.get("displayName") }, Json { label: "Type", value: r.get("resourceTypeName") }, Json { label: "Account", value: group.get("accountName") },
+            Json { label: "Current size", value: r.get("currentSize").get("label") }, Json { label: "Recommended size", value: r.get("recommendedSize").get("label") },
+            Json { label: "p95 CPU (" + days + "d)", value: r.num("cpuP95") + "%" }, Json { label: "p95 memory", value: measured ? r.num("memoryP95") + "%" : "not measured" },
+            Json { label: "Projected p95 CPU", value: r.num("projectedCpuP95") + "%" }
+        ]
+    }
+    if r.text("resizeNote") != "" { out = out.set("note", r.get("resizeNote")) }
+    if priced { out = out.set("monthlyCost", Json { amount: r.num("monthlySaving"), currency: r.get("currency") }) }
+    return withCommands(out, r)
+}
+
+// What an alert would say of each unused or oversized resource.
+func newsOf(orphans: Json, big: Json) Json[] {
+    var out: Json[] = []
+    for group in orphans.rows("accounts") {
+        for r in group.rows("resources") {
+            idle := r.get("idle").kind() == "object"
+            cost := r.get("cost")
+            estimate := r.get("estimate")
+            billed := cost.kind() == "object" && orphans.num("costWindowDays") > 0
+            priced := billed || estimate.kind() == "object"
+            amount := billed ? round(cost.num("amount") * 30 / orphans.num("costWindowDays") * 100) / 100 : estimate.num("monthlyAmount")
+            currency := billed ? cost.text("currency") : estimate.text("currency")
+            name := r.text("displayName") + " (" + r.text("resourceTypeName") + ")"
+            title := idle ? name + ": " + toLower(r.get("idle").text("ruleLabel")) : name + " looks orphaned"
+            out.push(Json {
+                kind: "orphan", id: r.text("id"), accountId: group.text("accountId"), pluginId: group.text("pluginId"), resourceTypeId: r.text("resourceTypeId"), key: title,
+                title: (idle ? "Idle: " : "Orphaned: ") + title, context: idle ? "Savings · idle" : "Savings · orphaned",
+                body: r.text("reason") + (priced ? " About " + money(amount, currency) + "/month" + (billed ? "" : " at list price (estimate)") + "." : ""),
+                priced, amount, currency, finding: orphanFinding(r, group, title, idle, billed, priced, amount, currency)
+            })
+        }
+    }
+    for group in big.rows("accounts") {
+        for r in group.rows("resources") {
+            priced := r.get("monthlySaving").kind() == "number"
+            title := "Right-size " + r.text("displayName") + " from " + r.get("currentSize").text("label") + " to " + r.get("recommendedSize").text("label")
+            out.push(Json {
+                kind: "oversized", id: r.text("id"), accountId: group.text("accountId"), pluginId: r.text("pluginId"), resourceTypeId: r.text("resourceTypeId"), key: title,
+                title, context: "Savings · oversized",
+                body: "p95 CPU " + r.num("cpuP95") + "% over " + big.num("windowDays") + " days" + (priced ? "; saves about " + money(r.num("monthlySaving"), r.text("currency")) + "/month." : "."),
+                priced, amount: r.num("monthlySaving"), currency: r.text("currency"), finding: oversizedFinding(r, group, title, big.num("windowDays"), priced)
+            })
+        }
+    }
+    return out
+}
+
+// The new ones worth a message now. The rest wait for the next look.
+func toTell(news: Json[], pending: string[]) Json[] {
+    var fresh: Json[] = []
+    for n in news { if includes(pending, findingKey(n.text("kind"), n.text("id"))) { fresh.push(n) } }
+    return slice(sorted(fresh, (a: Json, b: Json) => (b.flag("priced") ? b.num("amount") : 0) - (a.flag("priced") ? a.num("amount") : 0)), 0, MOST_ALERTS)
+}
+
+func tell(services: ApiServices, orgId: string, n: Json, url: string) void {
+    var facts = Json { accountId: n.get("accountId"), pluginId: n.get("pluginId"), resourceTypeId: n.get("resourceTypeId"), resourceId: n.get("id"), key: n.get("key") }
+    facts = facts.set("finding", n.get("finding").set("appUrl", jsonValue(url)))
+    if n.flag("priced") { facts = facts.merge(Json { amountCents: round(n.num("amount") * 100), currency: n.get("currency") }) }
+    _routed := routeAlert(services, Alert {
+        orgId, trigger: "savingsFindings", severity: "info", title: n.text("title"), body: n.text("body"), context: n.text("context"), url,
+        pushData: Json { "type": "savings_finding", orgId, kind: n.get("kind"), resourceId: n.get("id") }, facts
+    }, nobodyElse(), "", false)
+}
+
+func scanOrg(services: ApiServices, orgId: string, first: bool, now: string) void {
+    url := appUrl(services, "/org/" + orgId + "/savings")
+    orphans := computeOrphansList(services, orgId, orgSpend(services, orgId))
+    big := computeRightsizingList(services, orgId)
+    support := computeExtendedSupportList(services, orgId)
+    found := sightings(services, orgId, orphans, big, support, computeSeatList(services, orgId))
+    // The finders show an unreadable database as nothing found, which must not
+    // pass for everything being fixed.
+    readable := findRows(services.db, "SELECT id FROM resources WHERE organization_id = $1 LIMIT 1", [jsonValue(orgId)])
+    if readable.problem != "" {
+        eprintln("[savings-scan] " + orgId + ": " + readable.problem)
+        return
+    }
+    seen := record(services, orgId, found, true, true, url)
+    if seen.problem != "" {
+        eprintln("[savings-scan] " + orgId + ": " + seen.problem)
+        return
+    }
+    var gone: Finding[] = []
+    for row in seen.plan.gone { if includes(["orphan", "oversized"], row.text("source_kind")) { gone.push(Finding { kind: row.text("source_kind"), id: row.text("source_id") }) } }
+    _told := resolveFindingIssues(services, orgId, gone, "the resource was resized, removed or is in use again.")
+    news := newsOf(orphans, big)
+    var here: Finding[] = []
+    for n in news { here.push(Finding { kind: n.text("kind"), id: n.text("id") }) }
+    reopenResolvedLinks(services, orgId, here)
+
+    // The other two have messages of their own.
+    for f in seen.plan.fresh { if includes(["extended_support", "seat"], f.text("kind")) { settled(services, orgId, f.text("kind"), f.text("id")) } }
+    var pending: string[] = []
+    for row in rowsOrLog(services.db, "[savings-scan] pending", "SELECT source_kind, source_id FROM savings_finding_states WHERE organization_id = $1 AND alert_pending = TRUE AND gone_at IS NULL AND source_kind IN ('orphan', 'oversized')", [jsonValue(orgId)]) {
+        pending.push(findingKey(row.text("source_kind"), row.text("source_id")))
+        // What was already there when we started looking is not news.
+        if first { settled(services, orgId, row.text("source_kind"), row.text("source_id")) }
+    }
+    if first {
+        match sqlExec(services.db, "UPDATE savings_finding_scans SET baselined_at = $2, updated_at = $3 WHERE organization_id = $1", [jsonValue(orgId), jsonValue(now), jsonValue(now)]) {
+            ok(_) => {},
+            err(e) => { eprintln("[savings-scan] " + orgId + ": " + e.message) },
+        }
+        return
+    }
+    for n in toTell(news, pending) {
+        tell(services, orgId, n, url)
+        // Told once, even if nobody could be reached: a broken destination must
+        // not bring the same message back every six hours.
+        settled(services, orgId, n.text("kind"), n.text("id"))
+    }
+}
+
+export func scanSavings(services: ApiServices) void {
+    now := currentMillis(services)
+    before := jsonValue(isoFromMillis(now - EVERY_MS))
+    due := "SELECT DISTINCT a.organization_id FROM accounts a LEFT JOIN savings_finding_scans s ON s.organization_id = a.organization_id WHERE a.deleted_at IS NULL AND (s.last_scan_at IS NULL OR s.last_scan_at <= $1) ORDER BY a.organization_id LIMIT 3"
+    for row in rowsOrLog(services.db, "[savings-scan]", due, [before]) {
+        orgId := row.text("organization_id")
+        stamp := isoFromMillis(now)
+        // One statement, so that of several servers one looks.
+        won := rowsOrLog(services.db, "[savings-scan] claim", "INSERT INTO savings_finding_scans (organization_id, last_scan_at, updated_at) VALUES ($1, $2, $3) ON CONFLICT (organization_id) DO UPDATE SET last_scan_at = excluded.last_scan_at, updated_at = excluded.updated_at WHERE savings_finding_scans.last_scan_at IS NULL OR savings_finding_scans.last_scan_at <= $4 RETURNING baselined_at", [jsonValue(orgId), jsonValue(stamp), jsonValue(stamp), before])
+        if won.length > 0 { scanOrg(services, orgId, !won[0].get("baselined_at").present(), stamp) }
+    }
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func row(id: string, more: Json) Json { return Json { id, displayName: id, resourceTypeName: "Volume", reason: "Attached to nothing." }.merge(more) }
+
+    [test]
+    func billed_spend_beats_an_estimate_and_the_dearest_comes_first() {
+        orphans := Json { costWindowDays: 15, accounts: [Json { resources: [
+            row("a", Json { estimate: Json { monthlyAmount: 4, currency: "USD" }, idle: Json { ruleLabel: "Idle Disk" } }),
+            row("b", Json { cost: Json { amount: 10, currency: "USD" }, estimate: Json { monthlyAmount: 99, currency: "USD" } }),
+            row("c", Json {}),
+            row("old", Json { cost: Json { amount: 500, currency: "USD" } })
+        ] }] }
+        told := toTell(newsOf(orphans, Json {}), ["orphan:a", "orphan:b", "orphan:c"])
+        assertEq(told.length, 3)
+        assertEq(told[0].text("body"), "Attached to nothing. About $20.00/month.")
+        assertEq(told[1].text("title") + "|" + told[1].text("body"), "Idle: a (Volume): idle disk|Attached to nothing. About $4.00/month at list price (estimate).")
+        assertEq(told[2].text("title") + "|" + told[2].text("body"), "Orphaned: c (Volume) looks orphaned|Attached to nothing.")
+    }
+}

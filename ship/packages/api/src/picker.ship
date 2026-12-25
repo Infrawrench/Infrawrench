@@ -1,0 +1,69 @@
+import { concat } from "std/collections"
+import { HttpReply, httpJson } from "std/http"
+import { jsonValue } from "std/json"
+import { ClientReply, Plugin, PluginClient, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { rowsOrLog } from "./found"
+import { withAccount } from "./provider_call"
+import { RouteContext, paramOf } from "./types"
+
+// The options of a create form's resource picker, asked of the provider rather
+// than read from what was last synced: something made a minute ago has to be
+// in the list. What cannot be read is left out, so the rest still shows.
+
+func outputText(value: Json) string {
+    if !value.present() { return "" }
+    return value.kind() == "string" ? value.asText() : value.encode()
+}
+
+// A region, or for a Kubernetes service its namespace. A resource that says
+// neither may be anywhere, so it stays.
+func elsewhere(resource: Json, hint: string) bool {
+    if hint == "" { return false }
+    fields := resource.get("fields")
+    for key in ["region", "namespace"] { if fields.text(key) != "" { return fields.text(key) != hint } }
+    return false
+}
+
+func optionsIn(ctx: RouteContext, orgId: string, accountId: string, source: Json, suffix: string) Json[] {
+    typeId := source.text("resourceTypeId")
+    key := source.text("outputKey")
+    reply := withAccount(ctx.services, orgId, accountId, (plugin: Plugin, client: PluginClient) => {
+        if plugin.manifest.text("id") != source.text("pluginId") { return ClientReply.Void }
+        listed := client.listResources(typeId, accountId)
+        if !replyOk(listed) || replyJson(listed).kind() != "array" { return listed }
+        var out: Json[] = []
+        for resource in replyJson(listed).list() {
+            if elsewhere(resource, ctx.bodyJson.text("regionHint")) { continue }
+            var value = outputText(resource.get("resolvedOutputs").get(key))
+            if value == "" && client.resolveOutput != null {
+                resolve := client.resolveOutput
+                output := resolve(typeId, resource.text("id"), key, accountId)
+                if replyOk(output) { value = outputText(replyJson(output)) }
+            }
+            if value == "" { continue }
+            out.push(Json {
+                id: resource.get("id"), label: resource.text("displayName") + suffix, pluginId: source.get("pluginId"), resourceTypeId: typeId,
+                accountId, outputKey: key, outputValue: value
+            })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    })
+    var none: Json[] = []
+    return replyOk(reply) && replyJson(reply).kind() == "array" ? replyJson(reply).list() : none
+}
+
+export func pickerOptions(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    var out: Json[] = []
+    if !ctx.bodyJson.flag("crossAccount") {
+        for source in ctx.bodyJson.rows("sources") { out = concat(out, optionsIn(ctx, orgId, ctx.bodyJson.text("accountId"), source, "")) }
+        return httpJson(200, jsonValue(out), Json {})
+    }
+    accounts := rowsOrLog(ctx.db, "[picker] accounts", "SELECT id, plugin_id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+    for source in ctx.bodyJson.rows("sources") {
+        for account in accounts {
+            if account.text("plugin_id") == source.text("pluginId") { out = concat(out, optionsIn(ctx, orgId, account.text("id"), source, " · " + account.text("display_name"))) }
+        }
+    }
+    return httpJson(200, jsonValue(out), Json {})
+}

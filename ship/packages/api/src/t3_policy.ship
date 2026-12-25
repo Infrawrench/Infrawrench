@@ -1,0 +1,317 @@
+import { indexBy, jsonValue } from "std/json"
+import { dict, includes, map } from "std/collections"
+import { trunc } from "std/math"
+import { testPattern } from "std/regex"
+import { join, len, split, startsWith, trim } from "std/str"
+import { driver, drivers, knownSettings, modes } from "@infrawrench/ship-agents/policy/schema"
+
+// Checks an organization's T3 Code policy. Pages show each issue in the
+// reader's language by its code and path, so both are part of the answer.
+
+const MAX_LENGTH = 65536
+
+export struct Checked {
+    // Null when it is not a policy at all.
+    policy: Json
+    issues: Json[]
+    valid: bool
+    // The first error, or "".
+    first: string
+}
+
+struct Report { issues: Json[] }
+
+func note(report: Report, level: string, code: string, path: string, message: string, detail: string) void {
+    issue := Json { level, code, path, message }
+    report.issues.push(detail != "" ? issue.set("detail", jsonValue(detail)) : issue)
+}
+
+func bad(report: Report, code: string, path: string, message: string, detail: string) void { note(report, "error", code, path, message, detail) }
+
+func onlyKeys(report: Report, value: Json, path: string, allowed: string[]) void {
+    for key in value.keys() {
+        if !includes(allowed, key) { bad(report, "unknown-key", path != "" ? path + "." + key : key, "T3 Code does not know \"" + key + "\" here and would refuse to start.", key) }
+    }
+}
+
+// Copies an optional text or true/false value over.
+func option(report: Report, target: Json, source: Json, path: string, key: string, kind: string) Json {
+    value := source.get(key)
+    if !value.exists() { return target }
+    full := path != "" ? path + "." + key : key
+    if value.kind() != kind {
+        bad(report, "wrong-type", full, full + (kind == "string" ? " must be text." : " must be true or false."), kind)
+        return target
+    }
+    if kind == "string" && trim(value.asText()) == "" { bad(report, "empty-string", full, full + " cannot be empty.", "") }
+    return target.set(key, value)
+}
+
+func ids(items: Json[]) string[] { return map(items, (item: Json) => item.text("id")) }
+
+func rank(mode: Json) number {
+    if mode.kind() != "string" { return -1 }
+    for i, id := range ids(modes()) { if id == mode.asText() { return i } }
+    return -1
+}
+
+func written(value: Json) string {
+    if value.kind() == "object" { return "[object Object]" }
+    if value.kind() == "array" { return join(map(value.list(), (item: Json) => item.present() ? written(item) : ""), ",") }
+    return value.kind() == "null" ? "null" : value.asText()
+}
+
+// A list of known names, each once.
+func names(report: Report, source: Json, path: string, key: string, known: string[], code: string, what: string, empty: string) string[] {
+    seen := dict<bool>()
+    var out: string[] = []
+    if source.kind() != "array" {
+        bad(report, "wrong-type", path, key + " must be a list.", "array")
+        return out
+    }
+    if source.list().length == 0 { bad(report, "empty-list", path, empty, "") }
+    for item in source.list() {
+        name := written(item)
+        text := item.kind() == "string"
+        if !text || !includes(known, name) { bad(report, code, path, "Unknown " + what + " \"" + name + "\".", name) }
+        else if seen.has(name) { bad(report, "duplicate", path, "\"" + name + "\" is listed twice.", name) }
+        if text {
+            seen.put(name, true)
+            out.push(name)
+        }
+    }
+    return out
+}
+
+func variables(report: Report, source: Json, path: string) Json[] {
+    seen := dict<bool>()
+    var out: Json[] = []
+    for index, entry := range source.list() {
+        at := path + "." + index
+        if entry.kind() != "object" {
+            bad(report, "wrong-type", at, "Each variable needs a name and a value.", "")
+            continue
+        }
+        onlyKeys(report, entry, at, ["name", "value"])
+        name := entry.get("name").kind() == "string" ? trim(entry.text("name")) : ""
+        if !testPattern("^[a-zA-Z_][a-zA-Z0-9_]*$", "", name) || len(name) > 128 { bad(report, "invalid-env-name", at + ".name", "\"" + name + "\" is not a valid environment variable name.", name) }
+        else if seen.has(name) { bad(report, "duplicate", at + ".name", name + " is set twice.", name) }
+        seen.put(name, true)
+        value := entry.get("value")
+        if value.kind() != "string" {
+            bad(report, "wrong-type", at + ".value", name + " needs a text value.", "")
+            continue
+        }
+        if testPattern("KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH", "i", name) && trim(value.asText()) != "" {
+            note(report, "warning", "secret-in-policy", at + ".value", name + " looks like a credential. Every user on the server can read the policy.", name)
+        }
+        out.push(Json { name, value })
+    }
+    return out
+}
+
+func instances(report: Report, source: Json, known: string[]) Json {
+    var out = Json {}
+    for name in source.keys() {
+        path := "limits.providers.instances." + name
+        entry := source.get(name)
+        if !includes(known, name) { bad(report, "unknown-driver", path, "Unknown provider \"" + name + "\".", name) }
+        if entry.kind() != "object" {
+            bad(report, "wrong-type", path, path + " must be an object.", "object")
+            continue
+        }
+        onlyKeys(report, entry, path, ["locked", "environment", "binaryPath", "launchArgs"])
+        if entry.get("locked").kind() != "boolean" { bad(report, "wrong-type", path + ".locked", path + ".locked must be true or false.", "") }
+        var made = Json { locked: entry.flag("locked") }
+        for key in ["binaryPath", "launchArgs"] { made = option(report, made, entry, path, key, "string") }
+        env := entry.get("environment")
+        if env.kind() == "array" { made = made.set("environment", jsonValue(variables(report, env, path + ".environment"))) }
+        else if env.exists() { bad(report, "wrong-type", path + ".environment", "environment must be a list.", "array") }
+        out = out.set(name, made)
+    }
+    return out
+}
+
+func providers(report: Report, source: Json) Json {
+    path := "limits.providers"
+    known := ids(drivers())
+    onlyKeys(report, source, path, ["allowedDrivers", "instances"])
+    var out = Json {}
+    allowed := source.get("allowedDrivers")
+    if allowed.exists() {
+        listed := names(report, allowed, path + ".allowedDrivers", "allowedDrivers", known, "unknown-driver", "provider", "allowedDrivers cannot be empty; leave it out to allow every provider.")
+        if allowed.kind() == "array" && allowed.list().length > 0 { out = out.set("allowedDrivers", jsonValue(listed)) }
+    }
+    each := source.get("instances")
+    if each.kind() == "object" { out = out.set("instances", instances(report, each, known)) }
+    else if each.exists() { bad(report, "wrong-type", path + ".instances", "instances must be an object keyed by provider.", "object") }
+    return out
+}
+
+func updates(report: Report, source: Json) Json {
+    path := "limits.updates"
+    onlyKeys(report, source, path, ["mode", "feedUrl", "allowNightly"])
+    mode := source.get("mode").kind() == "string" ? source.text("mode") : ""
+    if mode != "auto" && mode != "off" { bad(report, "updates-mode-required", path + ".mode", "updates.mode must be \"auto\" or \"off\".", "") }
+    out := option(report, Json { mode: mode == "off" ? "off" : "auto" }, source, path, "feedUrl", "string")
+    if out.get("feedUrl").exists() {
+        if !testPattern("^https://[^\\s/]+", "i", trim(out.text("feedUrl"))) { bad(report, "https-required", path + ".feedUrl", "feedUrl must be an https URL.", "") }
+        note(report, "warning", "feed-url-desktop-only", path + ".feedUrl", "Only the T3 Code desktop app reads feedUrl; the server on an agent VM updates through npm.", "")
+    }
+    return option(report, out, source, path, "allowNightly", "boolean")
+}
+
+func limitsOf(report: Report, source: Json) Json {
+    onlyKeys(report, source, "limits", ["maxRuntimeMode", "clients", "connect", "webhookTasks", "telemetry", "browserCookieImport", "providers", "updates"])
+    var out = Json {}
+    mode := source.get("maxRuntimeMode")
+    if mode.exists() {
+        if rank(mode) >= 0 { out = out.set("maxRuntimeMode", mode) }
+        else { bad(report, "unknown-runtime-mode", "limits.maxRuntimeMode", "maxRuntimeMode must be one of " + join(ids(modes()), ", ") + ".", "") }
+    }
+    clients := source.get("clients")
+    if clients.exists() {
+        known := ["desktop", "local-browser", "remote"]
+        listed := names(report, clients, "limits.clients", "clients", known, "unknown-client", "client", "clients cannot be empty; leave it out instead.")
+        var kept: string[] = []
+        for name in listed { if includes(known, name) { kept.push(name) } }
+        if clients.kind() == "array" && clients.list().length > 0 { out = out.set("clients", jsonValue(kept)) }
+    }
+    for key in ["connect", "webhookTasks", "telemetry", "browserCookieImport"] { out = option(report, out, source, "limits", key, "boolean") }
+    who := source.get("providers")
+    if who.kind() == "object" { out = out.set("providers", providers(report, who)) }
+    else if who.exists() { bad(report, "wrong-type", "limits.providers", "providers must be an object.", "object") }
+    how := source.get("updates")
+    if how.kind() == "object" { out = out.set("updates", updates(report, how)) }
+    else if how.exists() { bad(report, "wrong-type", "limits.updates", "updates must be an object.", "object") }
+    return out
+}
+
+func fits(spec: Json, value: Json) bool {
+    kind := spec.text("kind")
+    if kind == "days" {
+        if value.kind() == "null" { return true }
+        days := value.asNum()
+        return value.kind() == "number" && trunc(days) == days && days >= spec.num("min") && days <= spec.num("max")
+    }
+    if kind == "enum" { return value.kind() == "string" && includes(ids(spec.rows("options")), value.asText()) }
+    return value.kind() == kind
+}
+
+func checkSetting(report: Report, settings: Json, known: Json, name: string) void {
+    path := "settings." + name
+    setting := settings.get(name)
+    if name == "" || testPattern("^[.]|[.]$|[.][.]|\\s", "", name) {
+        bad(report, "invalid-setting-path", path, "\"" + name + "\" is not a setting path.", name)
+        return
+    }
+    parts := split(name, ".")
+    head := parts[0]
+    if includes(["projectSettingsOverrides", "projectAgentBrowserAccessOverrides", "projectAutoPullOverrides", "projectScriptOverrides"], head) {
+        bad(report, "unmanageable-setting", path, head + " holds per-project values and cannot be managed; manage the top-level setting instead.", head)
+    }
+    if head == "compactIdleThreads" { bad(report, "derived-setting", path, "Manage idleCompaction, not the older compactIdleThreads.", "") }
+    if head == "providerInstances" {
+        if parts.length > 2 { bad(report, "provider-instance-field-lock", path, "Lock a provider instance as a whole (providerInstances.<id>), or pin single fields under limits.providers.instances.", "") }
+        else if !setting.flag("locked") { bad(report, "provider-instance-default", path, "A default cannot add a provider instance, because users could never remove it. Lock it instead.", "") }
+    }
+    if setting.flag("locked") && (name == "storageCleanup" || startsWith(name, "storageCleanup.worktree")) && !settings.get("worktreeCleanup").flag("locked") {
+        bad(report, "worktree-lock-incomplete", path, "worktreeCleanup overrides the worktree cleanup rules, so lock it along with them.", "")
+    }
+    spec := known.get(name)
+    value := setting.get("value")
+    if spec.present() && value.exists() && !fits(spec, value) { bad(report, "setting-value-type", path, name + " has a value of the wrong type.", spec.text("kind")) }
+}
+
+func settingsOf(report: Report, source: Json) Json {
+    var out = Json {}
+    for name in source.keys() {
+        path := "settings." + name
+        setting := source.get(name)
+        if setting.kind() != "object" {
+            bad(report, "wrong-type", path, name + " needs a value and locked.", "")
+            continue
+        }
+        onlyKeys(report, setting, path, ["value", "locked"])
+        if setting.get("locked").kind() != "boolean" { bad(report, "wrong-type", path + ".locked", name + ".locked must be true or false.", "") }
+        value := setting.get("value")
+        if !value.exists() { bad(report, "setting-value-required", path, name + " needs a value.", "") }
+        kept := Json { locked: setting.flag("locked") }
+        out = out.set(name, value.exists() ? Json { value, locked: setting.flag("locked") } : kept)
+    }
+    known := indexBy(knownSettings(), "path")
+    for name in out.keys() { checkSetting(report, out, known, name) }
+    return out
+}
+
+func finished(report: Report, policy: Json) Checked {
+    var first = ""
+    for issue in report.issues { if first == "" && issue.text("level") == "error" { first = issue.text("message") } }
+    return Checked { policy, issues: report.issues, valid: policy.kind() == "object" && first == "", first }
+}
+
+// `tool` and `access` describe the server it is for, when there is one.
+export func checkPolicy(raw: Json, tool: string, access: string) Checked {
+    var none: Json[] = []
+    report := Report { issues: none }
+    if raw.kind() != "object" {
+        bad(report, "not-an-object", "", "The policy must be a JSON object.", "")
+        return finished(report, jsonValue(null))
+    }
+    if len(raw.encode()) > MAX_LENGTH {
+        bad(report, "too-large", "", "The policy is larger than 64 KB.", "")
+        return finished(report, jsonValue(null))
+    }
+    onlyKeys(report, raw, "", ["schemaVersion", "organization", "supportUrl", "settings", "limits"])
+    if raw.get("schemaVersion").kind() != "number" || raw.num("schemaVersion") != 1 { bad(report, "schema-version", "schemaVersion", "schemaVersion must be 1.", "") }
+    organization := raw.get("organization").kind() == "string" ? raw.text("organization") : ""
+    if trim(organization) == "" { bad(report, "organization-required", "organization", "Name the organization users see.", "") }
+    var policy = option(report, Json { schemaVersion: 1, organization }, raw, "", "supportUrl", "string")
+    limited := raw.get("limits")
+    if limited.kind() == "object" { policy = policy.set("limits", limitsOf(report, limited)) }
+    else if limited.exists() { bad(report, "wrong-type", "limits", "limits must be an object.", "object") }
+    chosen := raw.get("settings")
+    if chosen.kind() == "object" { policy = policy.set("settings", settingsOf(report, chosen)) }
+    else if chosen.exists() { bad(report, "wrong-type", "settings", "settings must be an object keyed by setting path.", "") }
+
+    limits := policy.get("limits")
+    most := rank(limits.get("maxRuntimeMode"))
+    if most >= 0 && rank(policy.get("settings").get("defaultRuntimeMode").get("value")) > most {
+        bad(report, "default-above-max-runtime-mode", "settings.defaultRuntimeMode", "The default permission mode cannot be broader than the maximum.", "")
+    }
+    if limits.get("clients").kind() == "array" && !includes(map(limits.rows("clients"), (c: Json) => c.asText()), "remote") {
+        bad(report, "remote-client-required", "limits.clients", "An agent VM is only reachable remotely, so clients must include remote.", "")
+    }
+    if access == "t3-connect" && limits.get("connect").exists() && !limits.flag("connect") {
+        bad(report, "connect-off-with-t3-connect", "limits.connect", "This server is reached through T3 Connect, which the policy turns off.", "")
+    }
+    allowed := limits.get("providers").get("allowedDrivers")
+    if allowed.kind() == "array" {
+        may := map(allowed.list(), (d: Json) => d.asText())
+        if tool != "" && !includes(may, driver(tool)) {
+            bad(report, "tool-driver-not-allowed", "limits.providers.allowedDrivers", "The policy does not allow " + (tool == "claude-code" ? "Claude" : "Codex") + ", the provider this server runs.", driver(tool))
+        }
+        if !includes(may, "codex") {
+            note(report, "warning", "codex-not-allowed", "limits.providers.allowedDrivers", "T3 Code generates thread titles with Codex by default; without it, set textGenerationModelSelection to an allowed provider.", "")
+        }
+    }
+    return finished(report, policy)
+}
+
+// What is stored, or null when it is no policy.
+export func storedPolicy(raw: Json) Json { return raw.kind() == "object" ? checkPolicy(raw, "", "").policy : jsonValue(null) }
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_policy_is_checked_against_the_server_it_is_for() {
+        policy := Json { schemaVersion: 1, organization: "Farm", limits: Json { connect: false, providers: Json { allowedDrivers: ["claudeAgent"] } } }
+        assertEq(checkPolicy(policy, "", "").valid, true)
+        assertEq(checkPolicy(policy, "claude-code", "tailscale").valid, true)
+        assertEq(checkPolicy(policy, "codex", "tailscale").first, "The policy does not allow Codex, the provider this server runs.")
+        assertEq(checkPolicy(policy, "claude-code", "t3-connect").issues[0].text("code"), "connect-off-with-t3-connect")
+        assertEq(checkPolicy(jsonValue("x"), "", "").policy.present(), false)
+    }
+}

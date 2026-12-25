@@ -1,0 +1,87 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { civoGet } from "./api"
+
+func quotaDefs() Json[] {
+    return [
+        Json { key: "instance_count", service: "Compute", name: "Instances", unit: "" },
+        Json { key: "cpu_core", service: "Compute", name: "vCPUs", unit: "cores" },
+        Json { key: "ram_mb", service: "Compute", name: "Memory", unit: "MB" },
+        Json { key: "disk_gb", service: "Storage", name: "Instance disk", unit: "GB" },
+        Json { key: "disk_volume_count", service: "Storage", name: "Volumes", unit: "" },
+        Json { key: "disk_snapshot_count", service: "Storage", name: "Volume snapshots", unit: "" },
+        Json { key: "public_ip_address", service: "Networking", name: "Public IP addresses", unit: "" },
+        Json { key: "network_count", service: "Networking", name: "Networks", unit: "" },
+        Json { key: "subnet_count", service: "Networking", name: "Subnets", unit: "" },
+        Json { key: "security_group", service: "Networking", name: "Firewalls", unit: "" },
+        Json { key: "security_group_rule", service: "Networking", name: "Firewall rules", unit: "" },
+        Json { key: "port_count", service: "Networking", name: "Ports", unit: "" },
+        Json { key: "loadbalancer_count", service: "Networking", name: "Load balancers", unit: "" },
+        Json { key: "objectstore_gb", service: "Object Storage", name: "Object store capacity", unit: "GB" },
+        Json { key: "database_count", service: "Databases", name: "Databases", unit: "" },
+        Json { key: "database_snapshot_count", service: "Databases", name: "Database snapshots", unit: "" },
+        Json { key: "database_cpu_core", service: "Databases", name: "Database vCPUs", unit: "cores" },
+        Json { key: "database_ram_mb", service: "Databases", name: "Database memory", unit: "MB" },
+        Json { key: "database_disk_gb", service: "Databases", name: "Database disk", unit: "GB" }
+    ]
+}
+
+func numField(q: Json, key: string) Json {
+    val := q.get(key)
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+export func quotasFrom(q: Json) Json[] {
+    var out: Json[] = []
+    if q.kind() != "object" { return out }
+    for def in quotaDefs() {
+        key := def.text("key")
+        limitVal := numField(q, key + "_limit")
+        usedVal := numField(q, key + "_usage")
+        if limitVal.kind() != "number" || usedVal.kind() != "number" { continue }
+        limit := limitVal.asNum()
+        used := usedVal.asNum()
+        if !finite(limit) || limit <= 0 || !finite(used) { continue }
+        var entry = Json {
+            id: key,
+            service: def.text("service"),
+            name: def.text("name"),
+            limit,
+            used,
+            adjustable: true,
+            docsUrl: "https://dashboard.civo.com/quota"
+        }
+        unit := def.text("unit")
+        if unit != "" {
+            entry = entry.set("unit", jsonValue(unit))
+        }
+        out.push(entry)
+    }
+    return out
+}
+
+export func fetchQuotas(cfg: Json, http: HttpHostServices) Json {
+    res := civoGet(cfg, http, "/quota", Json {})
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 401 || status == 403 {
+            return Json {
+                ok: false,
+                isQuotaAccessError: true,
+                error: "This API key cannot read the account quota."
+            }
+        }
+        return res
+    }
+    return Json { ok: true, quotas: quotasFrom(res.get("body")) }
+}

@@ -1,0 +1,90 @@
+import { join } from "std/str"
+import { finite } from "std/math"
+import { jsonValue } from "std/json"
+import { formatDailyCost, formatEfficiency, isOverRequested, workloadKey } from "./cost_model"
+
+export func idleBucketLabel() string { return "(idle · unallocated capacity)" }
+export func systemReservedBucketLabel() string { return "(system reserved · kubelet)" }
+export func controlPlaneBucketLabel() string { return "(control plane · managed cluster fee)" }
+export func gpuIdleBucketLabel() string { return "(idle GPUs · requested by nothing)" }
+export func unattachedStorageBucketLabel() string { return "(unattached volumes · mounted by nothing)" }
+
+func isNum(j: Json) bool {
+    return j.kind() == "number" && finite(j.asNum())
+}
+
+export func buildCostIndex(
+    cluster: Json,
+    rateSource: string,
+    utilizationStatus: Json,
+    generatedAt: string,
+    gpuMetrics: Json
+) Json {
+    var pods = Json {}
+    for pod in cluster.rows("pods") {
+        pods = pods.set(pod.text("namespace") + "/" + pod.text("name"), pod)
+    }
+    var workloads = Json {}
+    for w in cluster.rows("workloads") {
+        workloads = workloads.set(w.text("key"), w)
+    }
+    var namespaces = Json {}
+    for ns in cluster.rows("namespaces") {
+        namespaces = namespaces.set(ns.text("namespace"), ns)
+    }
+
+    return Json {
+        cluster,
+        currency: cluster.text("currency"),
+        rateSource,
+        unpriced: cluster.num("pricedNodeCount") == 0,
+        utilizationAvailable: utilizationStatus.flag("available"),
+        utilizationStatus,
+        generatedAt,
+        gpuMetrics,
+        pods,
+        workloads,
+        namespaces
+    }
+}
+
+export func tightestEfficiency(efficiency: Json) string {
+    if efficiency.kind() != "object" { return "" }
+    cpu := efficiency.get("cpu")
+    mem := efficiency.get("memory")
+    hasCpu := isNum(cpu)
+    hasMem := isNum(mem)
+    if !hasCpu && !hasMem { return "" }
+    if !hasCpu { return formatEfficiency(Json { cpu: null, memory: mem }) }
+    if !hasMem { return formatEfficiency(Json { cpu, memory: null }) }
+    if cpu.asNum() <= mem.asNum() {
+        return formatEfficiency(Json { cpu, memory: null })
+    }
+    return formatEfficiency(Json { cpu: null, memory: mem })
+}
+
+export func costSubtitleSuffix(entry: Json, currency: string) string {
+    if !entry.present() || entry.kind() != "object" { return "" }
+    var parts: string[] = []
+    money := formatDailyCost(entry.get("dailyCost"), currency)
+    if money != "" { parts.push(money) }
+    eff := tightestEfficiency(entry.get("efficiency"))
+    if eff != "" { parts.push(eff) }
+    return parts.length > 0 ? " · " + join(parts, " · ") : ""
+}
+
+export func applyCostStatus(baseStatus: string, entry: Json, utilizationAvailable: bool) string {
+    if !utilizationAvailable || !entry.present() || entry.kind() != "object" { return baseStatus }
+    if baseStatus != "healthy" { return baseStatus }
+    return isOverRequested(entry.get("efficiency"), 0.2) ? "degraded" : baseStatus
+}
+
+export func workloadEntry(index: Json, namespace: string, kind: string, name: string) Json {
+    if !index.present() || index.kind() != "object" { return jsonValue(null) }
+    return index.get("workloads").get(workloadKey(namespace, kind, name))
+}
+
+export func podEntry(index: Json, namespace: string, name: string) Json {
+    if !index.present() || index.kind() != "object" { return jsonValue(null) }
+    return index.get("pods").get(namespace + "/" + name)
+}

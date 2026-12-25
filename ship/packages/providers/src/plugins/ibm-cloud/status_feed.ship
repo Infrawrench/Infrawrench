@@ -1,0 +1,133 @@
+import { trim, split, len, substring, indexOf, toLower, replace } from "std/str"
+import { min, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { jsonValue } from "std/json"
+import { parseStatusFeedXml, stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string { return "https://cloud.ibm.com/status" }
+
+func collapseSpaces(text: string) string {
+    var out = text
+    ws := findMatches("\\s+", "", out).list()
+    for m in ws {
+        parts := m.list()
+        if parts.length > 0 && parts[0].asText() != " " {
+            out = replace(out, parts[0].asText(), " ")
+        }
+    }
+    return trim(out)
+}
+
+// Extract the value after `<label>:` up to the next known labelled field or end of string.
+// Implemented without lookaheads for RE2 compatibility.
+func labelled(text: string, label: string) string {
+    lower := toLower(text)
+    needle := toLower(label) + ":"
+    startIdx := indexOf(lower, needle)
+    if startIdx < 0 { return "" }
+    valStart := startIdx + len(needle)
+    restLower := substring(lower, valStart, len(lower))
+    restOrig := substring(text, valStart, len(text))
+
+    stops := [
+        " type:",
+        " regions:",
+        " resources:",
+        " outage start:",
+        " outage end:",
+        " update time:"
+    ]
+    var endIdx = len(restOrig)
+    for stop in stops {
+        pos := indexOf(restLower, stop)
+        if pos >= 0 && pos < endIdx {
+            endIdx = pos
+        }
+    }
+    return trim(substring(restOrig, 0, endIdx))
+}
+
+func stateOf(title: string, body: string, hasEnd: bool, endMs: number) string {
+    if hasEnd && endMs <= now() { return "resolved" }
+    if testPattern("\\b(resolved|completed)\\b", "i", title) { return "resolved" }
+    head := substring(body, 0, min(len(body), 300))
+    if testPattern("monitoring", "i", title) || testPattern("\\bmonitoring\\b", "i", head) {
+        return "monitoring"
+    }
+    if testPattern("identified|mitigat", "i", head) { return "identified" }
+    return "investigating"
+}
+
+func splitCommaSpace(raw: string) string[] {
+    if trim(raw) == "" { return [] }
+    cleaned := collapseSpaces(replace(raw, ",", " "))
+    if cleaned == "" { return [] }
+    var out: string[] = []
+    for part in split(cleaned, " ") {
+        p := trim(part)
+        if p != "" { out.push(p) }
+    }
+    return out
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    var out: Json[] = []
+    for item in parseStatusFeedXml(body) {
+        text := collapseSpaces(stripStatusHtml(item.text("description")))
+        typeField := toLower(labelled(text, "Type"))
+        typeTokens := splitCommaSpace(typeField)
+        typeVal := typeTokens.length > 0 ? typeTokens[0] : ""
+        if typeVal != "incident" && typeVal != "maintenance" { continue }
+
+        startRaw := labelled(text, "Outage Start")
+        endRaw := labelled(text, "Outage End")
+        startMs := startRaw != "" ? isoMillis(startRaw) : 0
+        hasStart := startRaw != "" && finite(startMs)
+        endMs := endRaw != "" ? isoMillis(endRaw) : 0
+        hasEnd := endRaw != "" && finite(endMs)
+
+        title := item.text("title")
+        state := stateOf(title, text, hasEnd, endMs)
+        if state == "resolved" { continue }
+
+        var regions: string[] = []
+        for r in splitCommaSpace(labelled(text, "Regions")) {
+            if testPattern("^[a-z]{2}-[a-z]+$", "", r) {
+                regions.push(r)
+            }
+        }
+        services := splitCommaSpace(labelled(text, "Resources"))
+
+        pubRaw := item.text("publishedAt")
+        pubMs := pubRaw != "" ? isoMillis(pubRaw) : 0
+        published := pubRaw != "" && finite(pubMs) ? isoFromMillis(pubMs) : isoFromMillis(now())
+
+        updateRaw := labelled(text, "Update Time")
+        updMs := updateRaw != "" ? isoMillis(updateRaw) : 0
+        updated := updateRaw != "" && finite(updMs) ? isoFromMillis(updMs) : published
+
+        startedAt := hasStart ? isoFromMillis(startMs) : published
+        extId := item.text("guid") != "" ? item.text("guid") : (item.text("link") != "" ? item.text("link") : title)
+        url := item.text("link") != "" ? item.text("link") : statusPageUrl()
+        lastUpdateText := substring(text, 0, min(len(text), 500))
+
+        var entry = Json {
+            externalId: extId,
+            title,
+            state,
+            impact: typeVal == "maintenance" ? "maintenance" : "major",
+            url,
+            startedAt,
+            lastUpdateAt: updated,
+            lastUpdateText,
+            regions,
+            services
+        }
+        if regions.length == 0 {
+            entry = entry.set("providerWide", jsonValue(true))
+        }
+        out.push(entry)
+    }
+    return out
+}

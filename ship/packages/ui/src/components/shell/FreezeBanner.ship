@@ -1,0 +1,20 @@
+import { dateText, systemLocale } from "std/intl"
+import { isoMillis } from "std/time"
+
+func freezeEnd(endsAt: string) string {
+    return endsAt == "" ? "until ended by an admin" : "until " + dateText(isoMillis(endsAt), "short-time", systemLocale(), "")
+}
+
+export func FreezeBanner(freeze: Json, manage: () => void) {
+    if freeze.text("name") == "" { return <div class="hidden" /> }
+    return (
+        <div role="status" class="shrink-0 flex items-center gap-2 px-4 py-1.5 text-sm bg-amber-500/15 text-warning border-b border-amber-500/30">
+            <span ariaHidden class="font-semibold">❄</span>
+            <div class="min-w-0 flex-1 flex flex-wrap gap-x-2">
+                <span class="font-medium">{"Change freeze: " + freeze.text("name")}</span>
+                <span class="whitespace-normal opacity-80">{"Destructive actions are blocked " + freezeEnd(freeze.text("endsAt")) + "." + (freeze.text("reason") != "" ? " " + freeze.text("reason") : "")}</span>
+            </div>
+            <button class="shrink-0 underline underline-offset-2 hover:opacity-80" onClick={manage}>Manage</button>
+        </div>
+    )
+}

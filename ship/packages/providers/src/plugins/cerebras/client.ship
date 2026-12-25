@@ -1,0 +1,1175 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, stripPrefix, startsWith, endsWith, replace, indexOf, substring, len } from "std/str"
+import { findMatches } from "std/regex"
+import { round, floor, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { numberText } from "std/intl"
+import { dict, sorted } from "std/collections"
+import { joinSubtitle, formatBytes } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { parsePrometheus } from "./prometheus"
+
+export func apiBase() string { return "https://api.cerebras.ai" }
+func v1Base() string { return "https://api.cerebras.ai/v1" }
+func mgmtBase() string { return "https://api.cerebras.ai/management/v1" }
+func metricsBase() string { return "https://cloud.cerebras.ai/api/v1/metrics/organizations" }
+func consoleUrl() string { return "https://cloud.cerebras.ai" }
+
+func isoFromSeconds(raw: Json) string {
+    if !raw.present() || raw.kind() != "number" { return "" }
+    sec := raw.asNum()
+    if !finite(sec) || sec <= 0 { return "" }
+    return isoFromMillis(sec * 1000)
+}
+
+func perMillion(raw: Json) Json {
+    if !raw.present() || raw.kind() == "null" { return jsonValue("") }
+    var n = 0
+    if raw.kind() == "number" {
+        n = raw.asNum()
+    } else if raw.kind() == "string" {
+        txt := trim(raw.asText())
+        if txt == "" { return jsonValue("") }
+        n = parseNumber(txt)
+    } else {
+        return jsonValue("")
+    }
+    if !finite(n) { return jsonValue("") }
+    return jsonValue(round(n * 1000000 * 10000) / 10000)
+}
+
+func textOf(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    if v.kind() == "string" { return v.asText() }
+    if v.kind() == "number" { return "" + v.asNum() }
+    if v.kind() == "boolean" { return v.asBool() ? "true" : "false" }
+    return ""
+}
+
+func dash(v: Json) string {
+    t := textOf(v)
+    return t == "" ? "—" : t
+}
+
+func dashText(s: string) string {
+    return s == "" ? "—" : s
+}
+
+func extractExternalId(resourceId: string, accountId: string, typeId: string) string {
+    prefix := accountId + ":" + typeId + ":"
+    if startsWith(resourceId, prefix) {
+        return stripPrefix(resourceId, prefix)
+    }
+    marker := ":" + typeId + ":"
+    at := indexOf(resourceId, marker)
+    if at >= 0 {
+        return substring(resourceId, at + len(marker), len(resourceId))
+    }
+    return resourceId
+}
+
+export func parseVersionName(name: string) Json {
+    matches := findMatches("^orgs/([^/]+)/models/([^/]+)/versions/([^/]+)$", "", name).list()
+    if matches.length == 0 {
+        return Json { org: "", arch: "", version: "" }
+    }
+    parts := matches[0].list()
+    if parts.length < 4 {
+        return Json { org: "", arch: "", version: "" }
+    }
+    return Json {
+        org: parts[1].asText(),
+        arch: parts[2].asText(),
+        version: parts[3].asText()
+    }
+}
+
+export func batchStatus(status: string) string {
+    if status == "completed" { return "healthy" }
+    if status == "failed" || status == "expired" { return "error" }
+    if status == "cancelled" || status == "cancelling" { return "degraded" }
+    if status == "queued" || status == "validating" || status == "in_progress" || status == "finalizing" {
+        return "provisioning"
+    }
+    return "info"
+}
+
+func splitList(value: string) string[] {
+    var out: string[] = []
+    for part in split(value, ",") {
+        cleaned := trim(part)
+        if cleaned != "" { out.push(cleaned) }
+    }
+    return out
+}
+
+func kvItem(key: string, val: string, copyable: bool) Json {
+    if copyable && val != "" {
+        return Json { key, value: val, copyable: true }
+    }
+    return Json { key, value: dashText(val) }
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json
+) Json {
+    timestamp := isoFromMillis(now())
+    created := fields.text("createdAt")
+    if created == "" { created = fields.text("created") }
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "cerebras",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName == "" ? externalId : displayName,
+        externalId,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        createdAt: created == "" ? timestamp : created,
+        updatedAt: timestamp
+    }
+}
+
+func mapModel(accountId: string, m: Json) Json {
+    id := m.text("id")
+    var caps: string[] = []
+    capsObj := m.get("capabilities")
+    if capsObj.kind() == "object" {
+        for k in capsObj.keys() {
+            if capsObj.flag(k) {
+                caps.push(replace(k, "_", " "))
+            }
+        }
+    }
+    pricing := m.get("pricing")
+    limits := m.get("limits")
+    ctxRaw := limits.get("max_context_length")
+    maxRaw := limits.get("max_completion_tokens")
+    name := m.text("name")
+    return makeInstance(
+        accountId,
+        "cerebras-model",
+        id,
+        name == "" ? id : name,
+        Json {
+            modelId: id,
+            name,
+            ownedBy: m.text("owned_by"),
+            description: m.text("description"),
+            huggingFaceId: m.text("hugging_face_id"),
+            inputPricePerMillion: perMillion(pricing.get("prompt")),
+            outputPricePerMillion: perMillion(pricing.get("completion")),
+            contextLength: ctxRaw.present() && ctxRaw.kind() != "null" ? ctxRaw : jsonValue(""),
+            maxCompletionTokens: maxRaw.present() && maxRaw.kind() != "null" ? maxRaw : jsonValue(""),
+            capabilities: join(caps, ", "),
+            quantization: m.text("quantization"),
+            preview: m.flag("preview"),
+            deprecated: m.flag("deprecated"),
+            created: isoFromSeconds(m.get("created"))
+        },
+        Json { modelId: id, baseUrl: v1Base() }
+    )
+}
+
+func mapBatch(accountId: string, b: Json) Json {
+    id := b.text("id")
+    counts := b.get("request_counts")
+    errorsRaw := b.get("errors")
+    var errorsStr = ""
+    if errorsRaw.present() && errorsRaw.kind() != "null" {
+        errorsStr = errorsRaw.kind() == "string" ? errorsRaw.asText() : errorsRaw.encode()
+    }
+    outputFileId := b.text("output_file_id")
+    return makeInstance(
+        accountId,
+        "cerebras-batch",
+        id,
+        id,
+        Json {
+            batchId: id,
+            status: b.text("status"),
+            endpoint: b.text("endpoint"),
+            completionWindow: b.text("completion_window"),
+            inputFileId: b.text("input_file_id"),
+            outputFileId,
+            errorFileId: b.text("error_file_id"),
+            totalRequests: counts.num("total"),
+            completedRequests: counts.num("completed"),
+            failedRequests: counts.num("failed"),
+            errors: errorsStr,
+            createdAt: isoFromSeconds(b.get("created_at")),
+            completedAt: isoFromSeconds(b.get("completed_at"))
+        },
+        Json { batchId: id, outputFileId }
+    )
+}
+
+func mapFile(accountId: string, f: Json) Json {
+    id := f.text("id")
+    filename := f.text("filename")
+    return makeInstance(
+        accountId,
+        "cerebras-file",
+        id,
+        filename == "" ? id : filename,
+        Json {
+            fileId: id,
+            filename,
+            purpose: f.text("purpose"),
+            bytes: f.num("bytes"),
+            createdAt: isoFromSeconds(f.get("created_at")),
+            expiresAt: isoFromSeconds(f.get("expires_at"))
+        },
+        Json { fileId: id }
+    )
+}
+
+func mapEndpoint(accountId: string, e: Json) Json {
+    id := e.text("name")
+    deployedList := e.rows("deployed_models")
+    ordered := sorted(deployedList, (a: Json, b: Json) => b.num("created") - a.num("created"))
+    hasDeployed := ordered.length > 0
+    deployed := hasDeployed ? ordered[0] : Json {}
+    deployedModel := deployed.text("model")
+    parsed := parseVersionName(deployedModel)
+    arch := parsed.text("arch")
+    versionKey := arch == "" ? "" : arch + "/" + parsed.text("version")
+    return makeInstance(
+        accountId,
+        "cerebras-endpoint",
+        id,
+        id,
+        Json {
+            endpointId: id,
+            modelArchitecture: e.text("model_arch_id"),
+            deployedModel,
+            deployedAlias: deployed.text("version_alias"),
+            deployedVersionKey: versionKey,
+            deploymentState: deployed.text("state"),
+            orgName: e.text("managing_org_name"),
+            createdAt: isoFromSeconds(e.get("created")),
+            updatedAt: isoFromSeconds(e.get("updated"))
+        },
+        Json { endpointId: id, baseUrl: v1Base() }
+    )
+}
+
+func mapVersion(accountId: string, v: Json) Json {
+    name := v.text("name")
+    parsed := parseVersionName(name)
+    arch := parsed.text("arch")
+    version := parsed.text("version")
+    key := arch + "/" + version
+    resp := v.get("response")
+    var aliases: string[] = []
+    for a in resp.rows("version_aliases") {
+        t := a.asText()
+        if t != "" { aliases.push(t) }
+    }
+    return makeInstance(
+        accountId,
+        "cerebras-model-version",
+        key,
+        arch + " v" + version,
+        Json {
+            modelArchitecture: arch,
+            versionId: version,
+            aliases: join(aliases, ", "),
+            weightUri: resp.text("customer_s3_uri"),
+            syncStatus: resp.text("sync_status"),
+            resourceName: name,
+            done: v.flag("done")
+        },
+        Json { resourceName: name }
+    )
+}
+
+func statusFor(r: Json) string {
+    typeId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    if typeId == "cerebras-model" {
+        return fields.flag("deprecated") ? "degraded" : "healthy"
+    }
+    if typeId == "cerebras-batch" {
+        return batchStatus(fields.text("status"))
+    }
+    if typeId == "cerebras-endpoint" {
+        st := fields.text("deploymentState")
+        if st == "complete" { return "healthy" }
+        if st == "failed" { return "error" }
+        return st != "" ? "provisioning" : "info"
+    }
+    if typeId == "cerebras-model-version" {
+        st := fields.text("syncStatus")
+        if st == "done" { return "healthy" }
+        if st == "failed" { return "error" }
+        return "provisioning"
+    }
+    return "info"
+}
+
+func formatLocaleInt(raw: Json) string {
+    if !raw.present() || raw.kind() == "null" { return "" }
+    n := raw.kind() == "number" ? raw.asNum() : parseNumber(raw.asText())
+    if !finite(n) || n == 0 { return "" }
+    return numberText(n, "en-US")
+}
+
+func renderDetailView(r: Json, organizationId: string) Json {
+    typeId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    st := statusFor(r)
+    refreshAction := Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+
+    if typeId == "cerebras-model" {
+        id := fields.text("modelId")
+        if id == "" { id = r.text("externalId") }
+        label := fields.flag("deprecated") ? "Deprecated" : fields.flag("preview") ? "Preview" : "Available"
+        var modelChildren: Json[] = [
+            Json {
+                kind: "key-value-list",
+                items: [
+                    kvItem("Model ID", id, true),
+                    kvItem("Owned By", fields.text("ownedBy"), false),
+                    kvItem("Hugging Face", fields.text("huggingFaceId"), false),
+                    kvItem("Quantization", fields.text("quantization"), false),
+                    kvItem("Capabilities", fields.text("capabilities"), false)
+                ]
+            }
+        ]
+        desc := fields.text("description")
+        if desc != "" {
+            modelChildren.push(Json { kind: "text", variant: "muted", content: desc })
+        }
+        inPrice := textOf(fields.get("inputPricePerMillion"))
+        outPrice := textOf(fields.get("outputPricePerMillion"))
+        var chatPanel = Json { subtitle: id + " on Cerebras Inference" }
+        if fields.flag("deprecated") {
+            chatPanel = chatPanel.set("disabledReason", jsonValue("This model is deprecated."))
+        }
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Cerebras Model", id]),
+            status: Json { kind: "status-dot", status: st, label },
+            sections: [
+                Json { kind: "section", title: "Model", children: modelChildren },
+                Json {
+                    kind: "section",
+                    title: "Pricing & Limits",
+                    children: [Json {
+                        kind: "key-value-list",
+                        items: [
+                            kvItem("Input", inPrice != "" ? "$" + inPrice + " / 1M tokens" : "", false),
+                            kvItem("Output", outPrice != "" ? "$" + outPrice + " / 1M tokens" : "", false),
+                            kvItem("Context Length", formatLocaleInt(fields.get("contextLength")), false),
+                            kvItem("Max Completion", formatLocaleInt(fields.get("maxCompletionTokens")), false)
+                        ]
+                    }]
+                },
+                Json {
+                    kind: "section",
+                    title: "Endpoint",
+                    children: [
+                        Json { kind: "text", variant: "mono", copyable: true, content: v1Base() + "/chat/completions" },
+                        Json {
+                            kind: "text",
+                            variant: "muted",
+                            content: "Cerebras publishes no usage, billing or API-key API: spend, request logs and rate limits stay in the Cloud console."
+                        }
+                    ]
+                }
+            ],
+            headerActions: [
+                refreshAction,
+                Json {
+                    kind: "action",
+                    label: "Usage in console",
+                    variant: "ghost",
+                    action: Json { type: "open-url", url: consoleUrl() }
+                }
+            ],
+            chatPanel
+        }
+    }
+
+    if typeId == "cerebras-batch" {
+        batchSt := fields.text("status")
+        cancellable := batchSt == "queued" || batchSt == "validating" || batchSt == "in_progress" || batchSt == "finalizing"
+        var sections: Json[] = [
+            Json {
+                kind: "section",
+                title: "Progress",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        kvItem("Status", batchSt, false),
+                        kvItem("Total Requests", textOf(fields.get("totalRequests")), false),
+                        kvItem("Completed", textOf(fields.get("completedRequests")), false),
+                        kvItem("Failed", textOf(fields.get("failedRequests")), false),
+                        kvItem("Completion Window", fields.text("completionWindow"), false)
+                    ]
+                }]
+            },
+            Json {
+                kind: "section",
+                title: "Files",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        kvItem("Input", fields.text("inputFileId"), false),
+                        kvItem("Output", fields.text("outputFileId"), false),
+                        kvItem("Errors", fields.text("errorFileId"), false)
+                    ]
+                }]
+            }
+        ]
+        errs := fields.text("errors")
+        if errs != "" {
+            sections.push(Json {
+                kind: "section",
+                title: "Errors",
+                children: [Json { kind: "text", variant: "mono", content: errs }]
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Timeline",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    kvItem("Created", fields.text("createdAt"), false),
+                    kvItem("Completed", fields.text("completedAt"), false)
+                ]
+            }]
+        })
+        var headerActions: Json[] = [refreshAction]
+        if cancellable {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Cancel batch",
+                action: Json {
+                    type: "plugin-action",
+                    actionId: "cancel",
+                    confirmMessage: "Cancel this batch? Completed requests are still billed.",
+                    successMessage: "Batch cancellation requested."
+                }
+            })
+        }
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Cerebras Batch", fields.text("endpoint")]),
+            status: Json { kind: "status-dot", status: st, label: batchSt == "" ? "unknown" : batchSt },
+            sections,
+            headerActions
+        }
+    }
+
+    if typeId == "cerebras-file" {
+        bytesVal := fields.num("bytes")
+        sizeText := bytesVal > 0 ? formatBytes(bytesVal) : ""
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Cerebras File", fields.text("purpose")]),
+            status: Json { kind: "status-dot", status: st },
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "File",
+                    children: [Json {
+                        kind: "key-value-list",
+                        items: [
+                            kvItem("File ID", fields.text("fileId"), true),
+                            kvItem("Filename", fields.text("filename"), false),
+                            kvItem("Purpose", fields.text("purpose"), false),
+                            kvItem("Size", sizeText, false),
+                            kvItem("Created", fields.text("createdAt"), false),
+                            kvItem("Expires", fields.text("expiresAt"), false)
+                        ]
+                    }]
+                }
+            ],
+            headerActions: [refreshAction]
+        }
+    }
+
+    if typeId == "cerebras-endpoint" {
+        rawVersions := r.get("resolvedOutputs").text("__versions__")
+        parsedVersions := rawVersions != "" ? readJson(rawVersions) : jsonValue([])
+        var options: Json[] = []
+        for v in parsedVersions.list() {
+            vName := v.text("name")
+            resp := v.get("response")
+            if vName != "" && resp.text("sync_status") == "done" {
+                var aliases: string[] = []
+                for a in resp.rows("version_aliases") {
+                    t := a.asText()
+                    if t != "" { aliases.push(t) }
+                }
+                ver := parseVersionName(vName).text("version")
+                options.push(Json {
+                    id: vName,
+                    label: "Version " + ver,
+                    description: join(aliases, ", ")
+                })
+            }
+        }
+        id := fields.text("endpointId")
+        if id == "" { id = r.text("externalId") }
+        depState := fields.text("deploymentState")
+        var headerActions: Json[] = [refreshAction]
+        if options.length > 0 {
+            headerActions.push(Json {
+                kind: "action",
+                label: "Deploy version",
+                action: Json {
+                    type: "prompt-nosql-command",
+                    command: "deployModel",
+                    title: "Deploy a model version",
+                    description: "Replaces what " + id + " serves. The endpoint id, and so every caller, stays the same.",
+                    fields: [Json {
+                        key: "model",
+                        label: "Version",
+                        kind: "select",
+                        required: true,
+                        defaultValue: options[0].text("id"),
+                        options
+                    }],
+                    submitLabel: "Deploy"
+                }
+            })
+        }
+        metricsNote := organizationId != ""
+            ? "Metrics come from the last complete minute; Cerebras keeps no history behind this API."
+            : "Add your organization ID (org_…) to the account to see this endpoint's metrics."
+        return Json {
+            title: id,
+            subtitle: joinSubtitle(["Dedicated Endpoint", fields.text("modelArchitecture")]),
+            status: Json { kind: "status-dot", status: st, label: depState == "" ? "unknown" : depState },
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Endpoint",
+                    children: [
+                        Json {
+                            kind: "key-value-list",
+                            items: [
+                                kvItem("Endpoint ID", id, true),
+                                kvItem("Architecture", fields.text("modelArchitecture"), false),
+                                kvItem("Deployed Version", fields.text("deployedModel"), false),
+                                kvItem("Alias", fields.text("deployedAlias"), false),
+                                kvItem("Deployment State", depState, false),
+                                kvItem("Organization", fields.text("orgName"), false),
+                                kvItem("Created", fields.text("createdAt"), false),
+                                kvItem("Updated", fields.text("updatedAt"), false)
+                            ]
+                        },
+                        Json { kind: "text", variant: "muted", content: metricsNote }
+                    ]
+                }
+            ],
+            headerActions,
+            chatPanel: Json { subtitle: id + " (Dedicated Inference)" },
+            metricsCapability: Json { defaultTimeRangeMs: 60000 }
+        }
+    }
+
+    if typeId == "cerebras-model-version" {
+        syncSt := fields.text("syncStatus")
+        return Json {
+            title: r.text("displayName"),
+            subtitle: "Model Version",
+            status: Json { kind: "status-dot", status: st, label: syncSt == "" ? "unknown" : syncSt },
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Version",
+                    children: [Json {
+                        kind: "key-value-list",
+                        items: [
+                            kvItem("Architecture", fields.text("modelArchitecture"), false),
+                            kvItem("Version", fields.text("versionId"), false),
+                            kvItem("Aliases", fields.text("aliases"), false),
+                            kvItem("Weights", fields.text("weightUri"), false),
+                            kvItem("Sync Status", syncSt, false),
+                            kvItem("Resource Name", fields.text("resourceName"), true)
+                        ]
+                    }]
+                }
+            ],
+            headerActions: [refreshAction]
+        }
+    }
+
+    return Json { title: r.text("displayName"), subtitle: "Cerebras", sections: [] }
+}
+
+func checkListKey(body: Json, key: string, path: string) Json {
+    field := body.get(key)
+    if field.kind() == "null" {
+        return Json { ok: true, items: [] }
+    }
+    if field.kind() != "array" {
+        return Json {
+            ok: false,
+            error: "Cerebras API response for " + path + " field \"" + key + "\" is not a list"
+        }
+    }
+    return Json { ok: true, items: field }
+}
+
+export func createCerebrasClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    managementKey := trim(credentials.text("managementKey"))
+    orgName := trim(credentials.text("orgName"))
+    organizationId := trim(credentials.text("organizationId"))
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    hasManagement := managementKey != "" && orgName != ""
+
+    formatError := (res: Json) => {
+        status := res.num("status")
+        msg := res.text("error")
+        if status == 401 {
+            return msg + " Check the API key in the Cerebras Cloud console under API Keys."
+        }
+        if status == 403 {
+            return msg + " This feature is in Private Preview or not enabled for your organization."
+        }
+        return msg
+    }
+
+    fetchJson := (token: string, url: string, errorPath: string, method: string, body: string) => {
+        var headers = Json { Accept: "application/json" }
+        if token != "" {
+            headers = headers.set("Authorization", jsonValue("Bearer " + token))
+        }
+        return typedRestRequest(Json {
+            vendor: "Cerebras",
+            url,
+            errorPath,
+            method,
+            headers,
+            body,
+            caCert
+        }, http)
+    }
+
+    apiFetch := (path: string, method: string, body: string) => {
+        return fetchJson(apiKey, v1Base() + path, "/v1" + path, method, body)
+    }
+
+    mgmtFetch := (path: string, method: string, body: string) => {
+        if !hasManagement {
+            return Json {
+                ok: false,
+                status: 400,
+                error: "Cerebras plugin: Dedicated Inference needs a management API key and your organization name on the account."
+            }
+        }
+        return fetchJson(managementKey, mgmtBase() + path, "/management/v1" + path, method, body)
+    }
+
+    readPages := (path: string, picker: bool) => {
+        maxPages := picker ? 20 : 1000
+        var out: Json[] = []
+        var after = ""
+        var page = 0
+        for page < maxPages {
+            qs := "?limit=100" + (after != "" ? "&after=" + encodeUrlComponent(after) : "")
+            res := apiFetch(path + qs, "GET", "")
+            if !res.flag("ok") {
+                return Json { ok: false, status: res.num("status"), error: formatError(res) }
+            }
+            body := res.get("body")
+            checked := checkListKey(body, "data", "/v1" + path)
+            if !checked.flag("ok") {
+                return Json { ok: false, status: 0, error: checked.text("error") }
+            }
+            rows := checked.rows("items")
+            for row in rows { out.push(row) }
+            if !body.flag("has_more") {
+                return Json { ok: true, items: out }
+            }
+            if rows.length == 0 {
+                return Json {
+                    ok: false,
+                    status: 0,
+                    error: "Cerebras API response for /v1" + path + " says there is more, with no rows"
+                }
+            }
+            lastId := rows[rows.length - 1].text("id")
+            if lastId == "" {
+                return Json {
+                    ok: false,
+                    status: 0,
+                    error: "Cerebras API response for /v1" + path + " says there is more, with no cursor"
+                }
+            }
+            after = lastId
+            page = page + 1
+        }
+        if picker {
+            return Json { ok: true, items: out }
+        }
+        return Json {
+            ok: false,
+            status: 0,
+            error: "Cerebras API list for /v1" + path + " has more than Infrawrench reads (" + out.length + " items across " + maxPages + " pages)"
+        }
+    }
+
+    listModels := (accountId: string) => {
+        mineRes := apiFetch("/models", "GET", "")
+        if !mineRes.flag("ok") {
+            return Json { ok: false, status: mineRes.num("status"), error: formatError(mineRes) }
+        }
+        checked := checkListKey(mineRes.get("body"), "data", "/v1/models")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        catRes := fetchJson("", apiBase() + "/public/v1/models", "/public/v1/models", "GET", "")
+        meta := dict<Json>()
+        if catRes.flag("ok") {
+            for item in catRes.get("body").rows("data") {
+                mid := item.text("id")
+                if mid != "" { meta.put(mid, item) }
+            }
+        }
+        var out: Json[] = []
+        for m in checked.rows("items") {
+            mid := m.text("id")
+            if mid != "" {
+                merged := meta.has(mid) ? meta.getOr(mid, Json {}).merge(m) : m
+                out.push(mapModel(accountId, merged))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listBatches := (accountId: string) => {
+        res := readPages("/batches", false)
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 403 || st == 404 { return Json { ok: true, items: [] } }
+            return Json { ok: false, status: st, error: res.text("error") }
+        }
+        var out: Json[] = []
+        for b in res.rows("items") {
+            if b.text("id") != "" { out.push(mapBatch(accountId, b)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listFiles := (accountId: string, picker: bool) => {
+        res := readPages("/files", picker)
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 403 || st == 404 { return Json { ok: true, items: [] } }
+            return Json { ok: false, status: st, error: res.text("error") }
+        }
+        var out: Json[] = []
+        for f in res.rows("items") {
+            if f.text("id") != "" { out.push(mapFile(accountId, f)) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listEndpoints := (accountId: string) => {
+        if !hasManagement { return Json { ok: true, items: [] } }
+        path := "/orgs/" + encodeUrlComponent(orgName) + "/endpoints"
+        res := mgmtFetch(path, "GET", "")
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: formatError(res) }
+        }
+        checked := checkListKey(res.get("body"), "endpoints", "/management/v1" + path)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        var out: Json[] = []
+        for ep in checked.rows("items") {
+            epId := ep.text("endpoint_id")
+            if epId == "" { continue }
+            var statusObj = Json { name: epId }
+            if ep.text("model_arch_id") != "" { statusObj = statusObj.set("model_arch_id", ep.get("model_arch_id")) }
+            if ep.text("org_name") != "" { statusObj = statusObj.set("managing_org_name", ep.get("org_name")) }
+            if ep.get("created").present() && ep.get("created").kind() != "null" { statusObj = statusObj.set("created", ep.get("created")) }
+            if ep.get("updated").present() && ep.get("updated").kind() != "null" { statusObj = statusObj.set("updated", ep.get("updated")) }
+            out.push(mapEndpoint(accountId, statusObj))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listVersions := (accountId: string) => {
+        if !hasManagement { return Json { ok: true, items: [] } }
+        archPath := "/orgs/" + encodeUrlComponent(orgName) + "/models"
+        res := mgmtFetch(archPath, "GET", "")
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: formatError(res) }
+        }
+        checked := checkListKey(res.get("body"), "model_architectures", "/management/v1" + archPath)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        var out: Json[] = []
+        for archVal in checked.rows("items") {
+            arch := archVal.asText()
+            vPath := archPath + "/" + encodeUrlComponent(arch) + "/versions"
+            vRes := mgmtFetch(vPath, "GET", "")
+            if !vRes.flag("ok") {
+                if vRes.num("status") == 404 { continue }
+                return Json { ok: false, status: vRes.num("status"), error: formatError(vRes) }
+            }
+            vChecked := checkListKey(vRes.get("body"), "model_versions", "/management/v1" + vPath)
+            if !vChecked.flag("ok") {
+                return Json { ok: false, status: 0, error: vChecked.text("error") }
+            }
+            for v in vChecked.rows("items") {
+                if v.text("name") != "" { out.push(mapVersion(accountId, v)) }
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    fetchResource := (typeId: string, resourceId: string, accountId: string) => {
+        id := extractExternalId(resourceId, accountId, typeId)
+        if typeId == "cerebras-batch" {
+            res := apiFetch("/batches/" + encodeUrlComponent(id), "GET", "")
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: formatError(res) } }
+            return Json { ok: true, item: mapBatch(accountId, res.get("body")) }
+        }
+        if typeId == "cerebras-file" {
+            res := apiFetch("/files/" + encodeUrlComponent(id), "GET", "")
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: formatError(res) } }
+            return Json { ok: true, item: mapFile(accountId, res.get("body")) }
+        }
+        if typeId == "cerebras-endpoint" {
+            res := mgmtFetch("/endpoints/" + encodeUrlComponent(id), "GET", "")
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: formatError(res) } }
+            return Json { ok: true, item: mapEndpoint(accountId, res.get("body")) }
+        }
+        if typeId == "cerebras-model-version" {
+            parts := split(id, "/")
+            arch := parts.length > 0 ? parts[0] : ""
+            version := parts.length > 1 ? parts[1] : ""
+            path := "/orgs/" + encodeUrlComponent(orgName) + "/models/" + encodeUrlComponent(arch) + "/versions/" + encodeUrlComponent(version)
+            res := mgmtFetch(path, "GET", "")
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: formatError(res) } }
+            return Json { ok: true, item: mapVersion(accountId, res.get("body")) }
+        }
+        if typeId == "cerebras-model" {
+            listed := listModels(accountId)
+            if !listed.flag("ok") { return Json { ok: false, status: listed.num("status"), error: listed.text("error") } }
+            for item in listed.rows("items") {
+                if item.text("externalId") == id {
+                    return Json { ok: true, item }
+                }
+            }
+            return Json { ok: false, status: 404, error: "Cerebras plugin: " + typeId + "/" + id + " not found" }
+        }
+        return Json { ok: false, status: 0, error: "Cerebras plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4].list() : []
+        if typeId != "cerebras-endpoint" || command != "deployModel" {
+            return ClientReply.Err("Cerebras plugin: unknown command \"" + command + "\"", 0)
+        }
+        var form = Json {}
+        if cmdArgs.length > 0 && cmdArgs[0].kind() == "string" {
+            parsed := readJson(cmdArgs[0].asText())
+            if parsed.kind() == "object" { form = parsed }
+        } else if cmdArgs.length > 0 && cmdArgs[0].kind() == "object" {
+            form = cmdArgs[0]
+        }
+        model := form.text("model")
+        if model == "" { return ClientReply.Err("Cerebras plugin: pick a model version", 0) }
+        id := extractExternalId(resourceId, accountId, typeId)
+        res := mgmtFetch("/endpoints/" + encodeUrlComponent(id) + ":deployModel", "POST", Json { model }.encode())
+        if !res.flag("ok") { return ClientReply.Err(formatError(res), res.num("status")) }
+        return ClientReply.Ok(res.get("body"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            var res = Json { ok: false, status: 0, error: "Cerebras plugin: unknown resource type \"" + typeId + "\"" }
+            if typeId == "cerebras-model" { res = listModels(accountId) }
+            else if typeId == "cerebras-batch" { res = listBatches(accountId) }
+            else if typeId == "cerebras-file" { res = listFiles(accountId, false) }
+            else if typeId == "cerebras-endpoint" { res = listEndpoints(accountId) }
+            else if typeId == "cerebras-model-version" { res = listVersions(accountId) }
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := fetchResource(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if outputKey == "baseUrl" { return ClientReply.Ok(jsonValue(v1Base())) }
+            res := fetchResource(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            item := res.get("item")
+            outVal := item.get("resolvedOutputs").get(outputKey)
+            if outVal.present() && outVal.kind() != "null" { return ClientReply.Ok(jsonValue(textOf(outVal))) }
+            fieldVal := item.get("fields").get(outputKey)
+            return ClientReply.Ok(jsonValue(textOf(fieldVal)))
+        },
+        enrichDetail: (resource: Json) => {
+            if resource.text("resourceTypeId") != "cerebras-endpoint" || !hasManagement {
+                return ClientReply.Ok(resource)
+            }
+            arch := resource.get("fields").text("modelArchitecture")
+            if arch == "" { return ClientReply.Ok(resource) }
+            path := "/orgs/" + encodeUrlComponent(orgName) + "/models/" + encodeUrlComponent(arch) + "/versions"
+            res := mgmtFetch(path, "GET", "")
+            versions := res.flag("ok") && res.get("body").get("model_versions").kind() == "array"
+                ? res.get("body").get("model_versions")
+                : jsonValue([])
+            outputs := resource.get("resolvedOutputs").set("__versions__", jsonValue(versions.encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "cerebras-batch" {
+                listed := listFiles("x", true)
+                if !listed.flag("ok") { return ClientReply.Err(listed.text("error"), listed.num("status")) }
+                var options: Json[] = []
+                for f in listed.rows("items") {
+                    purpose := f.get("fields").text("purpose")
+                    if purpose != "" && purpose != "batch" { continue }
+                    fid := f.text("externalId")
+                    fname := f.get("fields").text("filename")
+                    bSize := f.get("fields").num("bytes")
+                    options.push(Json {
+                        id: fid,
+                        label: fname == "" ? fid : fname,
+                        description: bSize > 0 ? formatBytes(bSize) : ""
+                    })
+                }
+                var field = Json {
+                    key: "inputFileId",
+                    label: "Input File",
+                    kind: "select",
+                    required: true,
+                    options,
+                    description: options.length > 0
+                        ? "A JSONL file uploaded with purpose \"batch\": at most 50,000 requests and 200 MB."
+                        : "No batch files uploaded yet. Upload a JSONL request file to Cerebras first."
+                }
+                if options.length > 0 {
+                    field = field.set("defaultValue", jsonValue(options[0].text("id")))
+                }
+                return ClientReply.Ok(Json { fields: [field] })
+            }
+            if typeId == "cerebras-model-version" {
+                path := "/orgs/" + encodeUrlComponent(orgName) + "/models"
+                res := mgmtFetch(path, "GET", "")
+                if !res.flag("ok") { return ClientReply.Err(formatError(res), res.num("status")) }
+                var options: Json[] = []
+                for a in res.get("body").rows("model_architectures") {
+                    t := a.asText()
+                    if t != "" { options.push(Json { id: t, label: t }) }
+                }
+                var archField = Json {
+                    key: "modelArchitecture",
+                    label: "Architecture",
+                    kind: "select",
+                    required: true,
+                    options,
+                    description: "The weights must be compatible with this architecture."
+                }
+                if options.length > 0 {
+                    archField = archField.set("defaultValue", jsonValue(options[0].text("id")))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        archField,
+                        Json {
+                            key: "weightUri",
+                            label: "Weights Location",
+                            kind: "text",
+                            required: true,
+                            placeholder: "s3://my-bucket/model-weights",
+                            description: "An S3 prefix shared with Cerebras through the cross-account bucket policy they provide."
+                        },
+                        Json { key: "aliases", label: "Aliases", kind: "string-list", required: false },
+                        Json {
+                            key: "systemFingerprintSuffix",
+                            label: "Fingerprint Suffix (optional)",
+                            kind: "text",
+                            required: false,
+                            placeholder: "my-custom-suffix"
+                        }
+                    ]
+                })
+            }
+            return ClientReply.Err("Cerebras plugin: " + typeId + " cannot be created", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "cerebras-batch" {
+                inputFileId := fields.text("inputFileId")
+                if inputFileId == "" { return ClientReply.Err("Cerebras plugin: pick an input file", 0) }
+                body := Json {
+                    input_file_id: inputFileId,
+                    endpoint: "/v1/chat/completions",
+                    completion_window: "24h"
+                }.encode()
+                res := apiFetch("/batches", "POST", body)
+                if !res.flag("ok") { return ClientReply.Err(formatError(res), res.num("status")) }
+                return ClientReply.Ok(mapBatch(accountId, res.get("body")))
+            }
+            if typeId == "cerebras-model-version" {
+                arch := fields.text("modelArchitecture")
+                weightUri := trim(fields.text("weightUri"))
+                if arch == "" || weightUri == "" {
+                    return ClientReply.Err("Cerebras plugin: architecture and weights are required", 0)
+                }
+                var modelObj = Json {
+                    weight_uri: weightUri,
+                    version_aliases: splitList(fields.text("aliases"))
+                }
+                suffix := fields.text("systemFingerprintSuffix")
+                if suffix != "" {
+                    modelObj = modelObj.set("system_fingerprint_suffix", jsonValue(suffix))
+                }
+                body := Json { model_arch_id: arch, model: modelObj }.encode()
+                path := "/orgs/" + encodeUrlComponent(orgName) + "/models:upload"
+                res := mgmtFetch(path, "POST", body)
+                if !res.flag("ok") { return ClientReply.Err(formatError(res), res.num("status")) }
+                return ClientReply.Ok(mapVersion(accountId, res.get("body")))
+            }
+            return ClientReply.Err("Cerebras plugin: " + typeId + " cannot be created", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            if typeId != "cerebras-model-version" {
+                return ClientReply.Err("Cerebras plugin: " + typeId + " cannot be edited", 0)
+            }
+            id := extractExternalId(resourceId, accountId, typeId)
+            parts := split(id, "/")
+            arch := parts.length > 0 ? parts[0] : ""
+            version := parts.length > 1 ? parts[1] : ""
+            path := "/orgs/" + encodeUrlComponent(orgName) + "/models/" + encodeUrlComponent(arch) + "/versions/" + encodeUrlComponent(version)
+            body := Json { version_aliases: splitList(fields.text("aliases")) }.encode()
+            res := mgmtFetch(path, "PATCH", body)
+            if !res.flag("ok") { return ClientReply.Err(formatError(res), res.num("status")) }
+            refreshed := fetchResource(typeId, resourceId, accountId)
+            if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), refreshed.num("status")) }
+            return ClientReply.Ok(refreshed.get("item"))
+        },
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => {
+            id := extractExternalId(resourceId, accountId, typeId)
+            if typeId == "cerebras-file" {
+                res := apiFetch("/files/" + encodeUrlComponent(id), "DELETE", "")
+                if !res.flag("ok") { return ClientReply.Err(formatError(res), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "cerebras-model-version" {
+                parts := split(id, "/")
+                arch := parts.length > 0 ? parts[0] : ""
+                version := parts.length > 1 ? parts[1] : ""
+                path := "/orgs/" + encodeUrlComponent(orgName) + "/models/" + encodeUrlComponent(arch) + "/versions/" + encodeUrlComponent(version)
+                res := mgmtFetch(path, "DELETE", "")
+                if !res.flag("ok") { return ClientReply.Err(formatError(res), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Cerebras plugin: " + typeId + " cannot be deleted", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, args: Json) => {
+            var typeId = resource.text("resourceTypeId")
+            if typeId == "" { typeId = resource.text("typeId") }
+            var accountId = resource.text("accountId")
+            if accountId == "" { accountId = args.text("accountId") }
+            var extId = resource.text("externalId")
+            if extId == "" {
+                var rid = resource.text("id")
+                if rid == "" { rid = resource.text("resourceId") }
+                extId = extractExternalId(rid, accountId, typeId)
+            }
+            if typeId == "cerebras-batch" && actionId == "cancel" {
+                res := apiFetch("/batches/" + encodeUrlComponent(extId), "DELETE", "")
+                if !res.flag("ok") { return ClientReply.Err(formatError(res), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Cerebras plugin: unknown action \"" + actionId + "\" for " + typeId, 0)
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resObj := opts.get("resource")
+            var resourceTypeId = opts.text("resourceTypeId")
+            if resourceTypeId == "" { resourceTypeId = opts.text("typeId") }
+            if resourceTypeId == "" { resourceTypeId = resObj.text("resourceTypeId") }
+            var resourceId = opts.text("resourceId")
+            if resourceId == "" { resourceId = opts.text("id") }
+            if resourceId == "" { resourceId = resObj.text("id") }
+            var accountId = opts.text("accountId")
+            if accountId == "" { accountId = resObj.text("accountId") }
+            if resourceTypeId != "cerebras-endpoint" || organizationId == "" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            var id = resObj.text("externalId")
+            if id == "" { id = extractExternalId(resourceId, accountId, resourceTypeId) }
+            url := metricsBase() + "/" + encodeUrlComponent(organizationId)
+            res := typedRestRequest(Json {
+                vendor: "Cerebras",
+                url,
+                errorPath: "/api/v1/metrics/organizations/" + encodeUrlComponent(organizationId),
+                method: "GET",
+                headers: Json { Authorization: "Bearer " + apiKey, Accept: "text/plain" },
+                contentType: "with-body",
+                responseAs: "text",
+                caCert
+            }, http)
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 403 || st == 404 || st == 429 { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(formatError(res), st)
+            }
+            atMillis := floor(now() / 60000) * 60000
+            var out: Json[] = []
+            for sample in parsePrometheus(res.text("body")) {
+                labels := sample.get("labels")
+                if labels.text("endpoint") != id { continue }
+                var qualifier = labels.text("statistic")
+                if qualifier == "" { qualifier = labels.text("percentile") }
+                if qualifier == "" { qualifier = labels.text("code") }
+                sampleName := sample.text("name")
+                label := qualifier != "" ? sampleName + " " + qualifier : sampleName
+                var entry = Json {
+                    label,
+                    points: [Json { timestamp: atMillis, value: sample.num("value") }]
+                }
+                if endsWith(sampleName, "_seconds") {
+                    entry = entry.set("unit", jsonValue("s"))
+                }
+                out.push(entry)
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        renderSidebarItem: (resource: Json) => {
+            label := resource.text("displayName")
+            if label == "" { label = resource.text("id") }
+            return Json {
+                id: resource.text("id"),
+                label,
+                status: Json { kind: "status-dot", status: statusFor(resource) }
+            }
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderDetailView(resource, organizationId)),
+        capabilities
+    }
+}

@@ -1,0 +1,308 @@
+import { trim, len, toUpper, join } from "std/str"
+import { abs, max } from "std/math"
+import { jsonValue, indexBy } from "std/json"
+import { testPattern } from "std/regex"
+import { concat, includes, map, slice } from "std/collections"
+import { nullable, strings, textOr } from "../../records"
+import { optionalNumber, removeRow, replaceRow, swapRows } from "./form"
+import { expressionProblem } from "./expression"
+
+export func invoiceOnly(kind: string) bool { return kind == "tiered" || kind == "expression" }
+
+export func billingDraft(row: Json) Json {
+    a := row.get("adjustment")
+    defaults := [Json { upTo: 10000, percent: 8 },Json { upTo: 50000, percent: 5 },Json { upTo: null, percent: 3 }]
+    return Json { name: row.text("name"), description: row.text("description"), match: row.get("match"), kind: textOr(a.text("kind"),"percentage"),
+        percent: textOr(a.text("percent"),"10"), amount: textOr(a.text("amount"),"1000"), currency: textOr(a.text("currency"),"USD"),
+        period: textOr(a.text("period"),"monthly"), targetKind: textOr(a.text("targetKind"),"cost_centre"), targetId: a.text("targetId"),
+        tiers: a.rows("tiers").length > 0 ? a.rows("tiers") : defaults, tierMode: textOr(a.text("tierMode"),"marginal"),
+        tierScope: textOr(a.text("tierScope"),"overall"), expression: a.text("expression"), managedAccountIds: row.rows("managedAccountIds") }
+}
+
+export func addTier(tiers: Json[]) Json[] {
+    last := tiers.length-1
+    if last < 0 { return [Json { upTo: null, percent: 0 }] }
+    prior := last == 0 ? 0 : optionalNumber(tiers[last-1].text("upTo")).asNum()
+    next := prior > 0 ? prior*2 : 10000
+    return concat(slice(tiers,0,last),[tiers[last].set("upTo",next),tiers[last]])
+}
+
+export func dropTier(tiers: Json[], index: number) Json[] {
+    if tiers.length < 2 { return tiers }
+    rows := removeRow(tiers,index)
+    last := rows.length-1
+    return replaceRow(rows,last,rows[last].set("upTo",jsonValue(null)))
+}
+
+func tierInput(draft: Json) Json {
+    rows := draft.rows("tiers")
+    if rows.length == 0 { return Json { error: "A tiered rule needs at least one tier." } }
+    if rows.length > 20 { return Json { error: "A tiered rule can have at most 20 tiers." } }
+    var previous = 0
+    var tiers: Json[] = []
+    for i, row := range rows {
+        prefix := "Tier " + (i+1)
+        percent := optionalNumber(row.text("percent"))
+        upTo := optionalNumber(row.text("upTo"))
+        if !percent.present() { return Json { error: prefix + " needs a percentage." } }
+        if percent.asNum() < -100 || percent.asNum() > 1000 { return Json { error: prefix + "'s percentage must be between -100% and 1000%." } }
+        if i+1 == rows.length {
+            if upTo.present() { return Json { error: "The last tier must be open-ended (no upper bound)." } }
+        } else {
+            if !upTo.present() { return Json { error: prefix + " needs an upper bound. Only the last tier is open-ended." } }
+            if upTo.asNum() <= previous { return Json { error: prefix + "'s upper bound must be greater than " + previous + "." } }
+            if upTo.asNum() > 1000000000 { return Json { error: prefix + "'s upper bound must be at most 1000000000." } }
+            previous = upTo.asNum()
+        }
+        tiers.push(Json { upTo, percent })
+    }
+    if !includes(["volume","marginal"],draft.text("tierMode")) { return Json { error: "A tiered rule must be marginal or whole-volume." } }
+    if !includes(["overall","per_service"],draft.text("tierScope")) { return Json { error: "A tiered rule must measure overall spend or each service's spend." } }
+    return Json { tiers, tierMode: draft.text("tierMode"), tierScope: draft.text("tierScope") }
+}
+
+func adjustmentInput(draft: Json) Json {
+    kind := draft.text("kind")
+    var a = Json { kind, percent: null, amount: null, currency: null, period: null, targetKind: null, targetId: null,
+        tiers: null, tierMode: null, tierScope: null, expression: null }
+    if kind == "percentage" {
+        pct := optionalNumber(draft.text("percent"))
+        if !pct.present() { return Json { error: "A markup or discount needs a percentage." } }
+        if pct.asNum() < -100 || pct.asNum() > 1000 { return Json { error: "A percentage must be between -100% and 1000%." } }
+        if pct.asNum() == 0 { return Json { error: "A markup or discount of 0% changes nothing. Delete the rule or give it a percentage." } }
+        return a.set("percent",pct)
+    }
+    if kind == "expression" {
+        source := trim(draft.text("expression"))
+        if source == "" { return Json { error: "An expression rule needs an expression." } }
+        issue := expressionProblem(source)
+        if issue.text("error") != "" { return issue }
+        return a.set("expression",source)
+    }
+    if kind == "fixed" || kind == "tiered" {
+        currency := toUpper(trim(draft.text("currency")))
+        validCurrency := testPattern("^[A-Z]{3}$","",currency)
+        a = a.set("currency",currency)
+        if kind == "tiered" {
+            tier := tierInput(draft)
+            if tier.text("error") != "" { return tier }
+            if !validCurrency { return Json { error: "A tiered rule needs the three-letter currency its thresholds are stated in." } }
+            return a.merge(tier)
+        }
+        amount := optionalNumber(draft.text("amount"))
+        if amount.asNum() == 0 { return Json { error: "A fixed-amount rule needs a non-zero amount." } }
+        if abs(amount.asNum()) > 1000000000 { return Json { error: "A fixed amount must be within ±1000000000." } }
+        if !validCurrency { return Json { error: "A fixed-amount rule needs a three-letter currency code." } }
+        if !includes(["daily","monthly"],draft.text("period")) { return Json { error: "A fixed-amount rule must recur daily or monthly." } }
+        a = a.set("amount",amount).set("period",draft.text("period"))
+    } else if kind != "reallocation" { return Json { error: "Choose an adjustment." } }
+    id := trim(draft.text("targetId"))
+    if id != "" && includes(["account","cost_centre"],draft.text("targetKind")) {
+        return a.set("targetId",id).set("targetKind",draft.text("targetKind"))
+    }
+    if kind == "reallocation" { return Json { error: "A reallocation rule must move spend onto a cost centre or an account." } }
+    return a
+}
+
+export func billingInput(draft: Json, existing: Json, rows: Json[]) Json {
+    name := trim(draft.text("name"))
+    description := nullable(draft.text("description"))
+    if name == "" { return Json { error: "A billing rule needs a name." } }
+    if len(name) > 120 { return Json { error: "A billing rule's name can be at most 120 characters." } }
+    if len(description.asText()) > 2000 { return Json { error: "A billing rule's description can be at most 2000 characters." } }
+    var priority = 0
+    for row in rows { priority = max(priority,row.num("priority")+1) }
+    id := existing.text("id")
+    if id != "" { priority = existing.num("priority") }
+    if priority < 0 || priority > 100000 || priority%1 != 0 { return Json { error: "Priority must be a whole number between 0 and 100000." } }
+    var criteria = Json {}
+    for key in ["tagKey","tagValue","accountId","pluginId","service","chargeType"] {
+        value := trim(draft.get("match").text(key))
+        if value != "" && (key != "tagValue" || criteria.text("tagKey") != "") { criteria = criteria.set(key,value) }
+    }
+    adjustment := adjustmentInput(draft)
+    if adjustment.text("error") != "" { return Json { error: adjustment.text("error") } }
+    var customers: string[] = []
+    if invoiceOnly(draft.text("kind")) {
+        for raw in strings(draft.rows("managedAccountIds")) {
+            item := trim(raw)
+            if item != "" && !includes(customers,item) { customers.push(item) }
+        }
+    }
+    if customers.length > 100 { return Json { error: "A rule can name at most 100 customers." } }
+    body := Json { name, description, priority, enabled: id == "" || existing.flag("enabled"), match: criteria, adjustment, managedAccountIds: customers }
+    return Json { action: id == "" ? "add" : "update", id, body }
+}
+
+export func billingToggle(row: Json) Json {
+    return Json { action: "toggle", id: row.text("id"), body: Json { name: row.text("name"), description: row.get("description"), enabled: !row.flag("enabled"),
+        priority: row.num("priority"), match: row.get("match"), adjustment: row.get("adjustment"), managedAccountIds: row.rows("managedAccountIds") } }
+}
+
+export func reorderRules(rows: Json[], index: number, delta: number) Json {
+    if index+delta < 0 || index+delta >= rows.length { return Json { error: "This rule cannot move any further." } }
+    ids := map(swapRows(rows,index,index+delta),(row: Json) => row.text("id"))
+    return Json { action: "reorder", body: Json { ids } }
+}
+
+export func pricingRequest(input: Json, month: string, customer: string) Json {
+    if !input.get("body").present() { return input }
+    if !testPattern("^[0-9]{4}-(0[1-9]|1[0-2])$","",month) { return Json { error: "Choose a preview month." } }
+    var body = Json { month, rule: input.get("body") }
+    if input.text("id") != "" { body = body.set("ruleId",input.text("id")) }
+    if customer != "" { body = body.set("managedAccountId",customer) }
+    return Json { body }
+}
+
+func signedPercent(row: Json) string { return (row.num("percent") > 0 ? "+" : "") + row.text("percent") + "%" }
+
+func describeAdjustment(a: Json) string {
+    kind := a.text("kind")
+    if kind == "percentage" { return signedPercent(a) }
+    if kind == "fixed" { return a.text("amount") + " " + a.text("currency") + (a.text("period") == "daily" ? "/day" : "/month") }
+    if kind == "reallocation" { return "move to " + (a.text("targetKind") == "account" ? "account " : "cost centre ") + a.text("targetId") }
+    if kind == "expression" { return "expression: " + a.text("expression") }
+    var tiers: string[] = []
+    for tier in a.rows("tiers") {
+        tiers.push((tier.get("upTo").present() ? "to " + tier.text("upTo") : "above") + " " + signedPercent(tier))
+    }
+    return (a.text("tierMode") == "volume" ? "whole-volume" : "marginal") + " tiers on " +
+        (a.text("tierScope") == "per_service" ? "per-service" : "monthly") + " spend (" + a.text("currency") + "): " + join(tiers,", ")
+}
+
+export func ruleLabel(row: Json, page: Json) string {
+    a := row.get("adjustment")
+    id := a.text("targetId")
+    account := indexBy(page.rows("account"),"value").get(id).text("label")
+    centre := indexBy(page.rows("centres"),"id").get(id).text("path")
+    target := id == "" ? "" : " → " + textOr(a.text("targetKind") == "account" ? account : centre,id)
+    var parts: string[] = []
+    m := row.get("match")
+    tag := m.text("tagKey")
+    if tag != "" { parts.push(m.text("tagValue") == "" ? "has tag " + tag : "tag " + tag + "=" + m.text("tagValue")) }
+    labels := Json { accountId: "account", pluginId: "provider", service: "service", chargeType: "charge type" }
+    for key in ["accountId","pluginId","service","chargeType"] {
+        if m.text(key) != "" { parts.push(labels.text(key) + " " + m.text(key)) }
+    }
+    return describeAdjustment(a) + target + " on " + textOr(join(parts," and "),"all spend")
+}
+
+export func customerLabel(row: Json, customers: Json[]) string {
+    byId := indexBy(customers,"id")
+    names := map(strings(row.rows("managedAccountIds")),(id: string) => textOr(byId.get(id).text("name"),id))
+    return "Invoices only · " + textOr(join(names,", "),"every customer")
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertContains, assertEq } from "std/testing"
+
+    [test]
+    func all_five_adjustments_produce_normalized_requests_with_stable_priority_and_previews() {
+        empty := Json {}
+        prior := Json {
+            id: "prior",
+            priority: 4,
+            enabled: false,
+            adjustment: Json { kind: "percentage", percent: 10 }
+        }
+        kinds := ["percentage", "fixed", "tiered", "reallocation", "expression"]
+        for kind in kinds {
+            draft := billingDraft(empty).merge(Json {
+                name: " Test ",
+                kind,
+                expression: "if provider == \"aws\" then cost * 0.9",
+                managedAccountIds: ["customer", "customer"],
+                targetId: "ops",
+                match: Json { accountId: "account", tagValue: "ignored" }
+            })
+            added := billingInput(draft, empty, [prior])
+            assertEq(added.text("error"), "")
+            body := added.get("body")
+            assertEq(body.text("name"), "Test")
+            assertEq(body.get("description").kind(), "null")
+            assertEq(body.num("priority"), 5)
+            assertEq(body.flag("enabled"), true)
+            assert(body.get("match").equivalent(Json { accountId: "account" }))
+            var expectedCustomers: string[] = []
+            if kind == "tiered" || kind == "expression" {
+                expectedCustomers = ["customer"]
+            }
+            assert(body.get("managedAccountIds").equivalent(jsonValue(expectedCustomers)))
+
+            adj := body.get("adjustment")
+            assertEq(adj.text("kind"), kind)
+            if kind == "percentage" {
+                assertEq(adj.num("percent"), 10)
+                assertEq(adj.get("targetId").kind(), "null")
+            } else if kind == "fixed" {
+                assertEq(adj.num("amount"), 1000)
+                assertEq(adj.text("currency"), "USD")
+                assertEq(adj.text("period"), "monthly")
+                assertEq(adj.text("targetKind"), "cost_centre")
+                assertEq(adj.text("targetId"), "ops")
+            } else if kind == "tiered" {
+                assertEq(adj.text("currency"), "USD")
+                assertEq(adj.text("tierMode"), "marginal")
+                assertEq(adj.text("tierScope"), "overall")
+                assertEq(adj.rows("tiers").length, 3)
+            } else if kind == "reallocation" {
+                assertEq(adj.text("targetKind"), "cost_centre")
+                assertEq(adj.text("targetId"), "ops")
+            } else {
+                assertEq(adj.text("expression"), "if provider == \"aws\" then cost * 0.9")
+            }
+
+            edit := billingInput(draft, prior, [prior])
+            assertEq(edit.get("body").num("priority"), 4)
+            assertEq(edit.get("body").flag("enabled"), false)
+            preview := pricingRequest(edit, "2025-03", "customer").get("body")
+            assertEq(preview.text("month"), "2025-03")
+            assertEq(preview.text("managedAccountId"), "customer")
+            assertEq(preview.text("ruleId"), "prior")
+        }
+        assertEq(billingToggle(prior).get("body").flag("enabled"), true)
+        assert(reorderRules([prior, Json { id: "new" }], 1, -1).get("body").get("ids").equivalent(jsonValue(["new", "prior"])))
+    }
+
+    [test]
+    func tier_changes_keep_one_open_end_and_reject_zero_adjustments_stale_targets_and_invalid_rates() {
+        empty := Json {}
+        var noRows: Json[] = []
+        draft := billingDraft(empty).set("name", "Discount")
+        issueFor := (partial: Json) => billingInput(draft.merge(partial), empty, noRows).text("error")
+
+        tiers := addTier(draft.rows("tiers"))
+        assertEq(tiers.length, 4)
+        assertEq(tiers[0].num("upTo"), 10000)
+        assertEq(tiers[1].num("upTo"), 50000)
+        assertEq(tiers[2].num("upTo"), 100000)
+        assertEq(tiers[3].get("upTo").kind(), "null")
+
+        dropped := dropTier(tiers, 3)
+        assertEq(dropped.length, 3)
+        assertEq(dropped[0].num("upTo"), 10000)
+        assertEq(dropped[1].num("upTo"), 50000)
+        assertEq(dropped[2].get("upTo").kind(), "null")
+
+        assertContains(issueFor(Json { percent: "0" }), "changes nothing")
+        assertContains(issueFor(Json { kind: "reallocation", targetId: "" }), "move")
+        assertContains(
+            issueFor(Json {
+                kind: "tiered",
+                tiers: [
+                    Json { upTo: 50, percent: 10 },
+                    Json { upTo: 20, percent: 2 },
+                    Json { upTo: jsonValue(null), percent: 4 }
+                ]
+            }),
+            "greater"
+        )
+        assertContains(
+            issueFor(Json { kind: "tiered", tiers: [Json { upTo: 10, percent: 4 }] }),
+            "open-ended"
+        )
+        assertContains(issueFor(Json { kind: "fixed", currency: "GBP", amount: "0" }), "non-zero")
+    }
+}

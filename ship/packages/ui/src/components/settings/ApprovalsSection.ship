@@ -1,0 +1,105 @@
+import { readJson } from "std/json"
+import { awaitRefresh } from "../live/watch"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { ApprovalCard, approvalPath, pendingApprovals, removeDecision } from "../WorkflowApprovals"
+import { textOr } from "../records"
+import { SettingsHeader, SettingsHost, readSettings, writeSettings } from "./operations"
+
+func ApprovalsInbox(host: SettingsHost, canDecide: bool, onOpen: () => void) {
+    scope := host.scope
+    var owner = ""
+    var requested = ""
+    var rows: string[] = []
+    var loaded = false
+    var loading = true
+    var loadIssue = ""
+    var decisionIssue = ""
+    var pending = Json {}
+    var generation = 0
+    var refresh = 0
+    var tick = 0
+    var armed = -1
+    if owner != scope {
+        owner = scope
+        requested = ""; rows = []; pending = Json {}
+        loaded = false; loading = true; loadIssue = ""; decisionIssue = ""
+    }
+    // Re-arm only when mounted. A failed refresh must not hide a pending decision.
+    if armed != tick {
+        armed = tick
+        spawn (() => { awaitRefresh(host.org, host.token, "workflow-approvals", Json {}, 15000, 60000); tick = tick + 1 })()
+    }
+    key := scope + "/" + tick + "/" + refresh
+    if requested != key {
+        requested = key
+        ticket := key
+        before := generation
+        spawn (() => {
+            result := readSettings(host,"/workflow-approvals?status=pending")
+            if requested != ticket || before != generation { return }
+            loading = false
+            if result.kind() == "array" {
+                rows = pendingApprovals(result.encode())
+                loaded = true
+                loadIssue = ""
+            } else if !loaded {
+                loadIssue = textOr(result.text("error"),"Failed to load approval requests")
+            }
+        })()
+    }
+    decide := (id: string, action: string) => {
+        path := approvalPath(id,action)
+        if owner != scope || !canDecide || pending.flag(id) || path == "" { return }
+        pending = pending.set(id,true)
+        decisionIssue = ""
+        spawn (() => {
+            result := writeSettings(host,"POST",path,"")
+            if owner != scope { return }
+            generation = generation + 1
+            pending = pending.dropKey(id)
+            if result.text("error") != "" { decisionIssue = result.text("error") }
+            else { rows = removeDecision(rows,id) }
+            // A 409 means another person may have decided first. Re-list on either outcome.
+            refresh = refresh + 1
+        })()
+    }
+    issue := textOr(decisionIssue,loadIssue)
+    return (
+        <div class="flex flex-col min-h-0">
+            {issue != "" ? (
+                <div role="alert" class="mx-3 mt-3 px-3 py-2 text-xs text-danger border border-red-900/50 bg-red-950/20 rounded-lg whitespace-normal">{issue}</div>
+            ) : null}
+            {loading && rows.length == 0 ? (
+                <p class="px-3 py-3 text-xs opacity-60">Loading…</p>
+            ) : rows.length == 0 ? (
+                <p class="px-3 py-3 text-xs opacity-60 whitespace-normal">Nothing waiting. Requests appear here while a workflow run is suspended on infra.waitForApproval(...).</p>
+            ) : (
+                <div class="flex flex-col border-t border-amber-400/30 bg-amber-400/5 overflow-auto">
+                    {rows.map((item) => (
+                        <ApprovalCard item={item} canDecide={canDecide} busy={pending.flag(readJson(item).text("id"))}
+                            link={true} onOpen={onOpen} decide={decide} />
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func ApprovalsSettingsSection(host: SettingsHost, onOpen: () => void) {
+    canDecide := hasOrgPermission(host.grants,"workflows:approve")
+    return (
+        <div class="flex flex-col gap-6 shrink-0">
+            <SettingsHeader title="Approvals" description="Workflow runs waiting on a human. A run that calls infra.waitForApproval(...) waits until someone approves or denies it here. If the request expires, the run fails." />
+            {!hasOrgPermission(host.grants,"workflows:read") ? (
+                <p class="text-sm text-on-surface-muted whitespace-normal">Your role does not include workflows:read, so you cannot see the organization’s approval requests.</p>
+            ) : (
+                <div class="border border-border rounded-xl overflow-hidden flex flex-col">
+                    {!canDecide ? (
+                        <p class="px-3 py-2 text-xs text-on-surface-muted border-b border-border">You can see what is waiting, but deciding needs workflows:approve.</p>
+                    ) : null}
+                    <ApprovalsInbox host={host} canDecide={canDecide} onOpen={onOpen} />
+                </div>
+            )}
+        </div>
+    )
+}

@@ -1,0 +1,113 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, indexOf, substring, len } from "std/str"
+import { findMatches } from "std/regex"
+import { pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedApiCall } from "@infrawrench/ship-plugin-base/typed_api_client"
+
+export func AIVEN_API() string { return "https://api.aiven.io/v1" }
+
+export func enc(value: string) string {
+    return pathEncode(value)
+}
+
+export func friendlyError(status: number, raw: string) string {
+    var detail = raw
+    prefixMatches := findMatches("^Aiven API error \\d{3} for [^:]*: ", "", detail).list()
+    if prefixMatches.length > 0 {
+        matched := prefixMatches[0].list()[0].asText()
+        detail = substring(detail, len(matched), len(detail))
+    }
+    jsonStart := indexOf(detail, "{")
+    if jsonStart >= 0 {
+        parsed := readJson(substring(detail, jsonStart, len(detail)))
+        if parsed.kind() == "object" {
+            if parsed.get("message").kind() == "string" && parsed.text("message") != "" {
+                detail = parsed.text("message")
+            } else {
+                errs := parsed.rows("errors")
+                if errs.length > 0 && errs[0].get("message").kind() == "string" && errs[0].text("message") != "" {
+                    detail = errs[0].text("message")
+                }
+            }
+        }
+    }
+    hint := status == 401
+        ? " Check the token in Aiven (User profile, Tokens); tokens can expire after their maximum age or idle timeout."
+        : status == 403
+            ? " The token's user lacks the project or organisation permission for this."
+            : ""
+    trimmed := trim(detail)
+    msg := trimmed != "" ? trimmed : "(empty)"
+    return "Aiven API error " + status + ": " + msg + hint
+}
+
+export func makeAivenConfig(token: string, caCert: string, baseUrl: string) Json {
+    effectiveBase := baseUrl != "" ? baseUrl : AIVEN_API()
+    var cfg = Json {
+        vendor: "Aiven",
+        baseUrl: effectiveBase,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "aivenv1 " + token
+        },
+        contentType: "with-body"
+    }
+    if caCert != "" {
+        cfg = cfg.set("caCert", jsonValue(caCert))
+    }
+    return cfg
+}
+
+func wrapResponse(res: Json) Json {
+    if res.flag("ok") {
+        return res
+    }
+    status := res.num("status")
+    raw := res.text("error")
+    if status > 0 {
+        return Json {
+            ok: false,
+            status,
+            error: friendlyError(status, raw)
+        }
+    }
+    return Json {
+        ok: false,
+        status: 0,
+        error: raw
+    }
+}
+
+export func aivenGet(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return wrapResponse(typedApiCall(cfg, httpService, "GET", path, query, jsonValue(null), "json"))
+}
+
+export func aivenPost(cfg: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return wrapResponse(typedApiCall(cfg, httpService, "POST", path, Json {}, body, "json"))
+}
+
+export func aivenPut(cfg: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return wrapResponse(typedApiCall(cfg, httpService, "PUT", path, Json {}, body, "json"))
+}
+
+export func aivenPatch(cfg: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return wrapResponse(typedApiCall(cfg, httpService, "PATCH", path, Json {}, body, "json"))
+}
+
+export func aivenDelete(cfg: Json, httpService: HttpHostServices, path: string) Json {
+    return wrapResponse(typedApiCall(cfg, httpService, "DELETE", path, Json {}, jsonValue(null), "json"))
+}
+
+export func aivenListOf(body: Json, path: string, key: string) Json {
+    res := requireListPage(body, "Aiven", path, key)
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            incompleteList: true,
+            status: 0,
+            error: res.text("error")
+        }
+    }
+    return res
+}

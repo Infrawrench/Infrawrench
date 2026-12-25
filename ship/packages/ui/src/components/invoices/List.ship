@@ -1,0 +1,142 @@
+import { jsonField, jsonSubArray, jsonStrings } from "std/json"
+import { indexed } from "../services/form"
+import { invoiceButton, modalData } from "./model"
+
+export func StatusChip(row: string) {
+    status := jsonField(row,"status")
+    return (
+        <span class={"text-xs tracking-wide " + (status == "draft" ? "text-on-surface-faint" : status == "approved" ? "text-info" : status == "sent" ? "text-success" : "text-danger")}>
+            {jsonField(row,"label")}
+        </span>
+    )
+}
+
+func rowClass(index: number) string {
+    return "flex items-center gap-3 px-3 py-2.5 text-left " + (index > 0 ? "border-t border-border" : "")
+}
+
+func CustomerRows(items: string[], write: bool, modal: (data: string) => void) {
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex items-center justify-between">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <span class="text-base font-semibold text-on-surface">Customers</span>
+                    <span class="text-xs text-on-surface-faint whitespace-normal">Each customer is billed for the cost centres they own. Allocation rules decide which spend lands in each centre.</span>
+                </div>
+                {write ? (
+                    <div class="flex shrink-0 gap-2">
+                        <button class={invoiceButton()} onClick={() => { modal(modalData("assign","")) }}>Assign in bulk</button>
+                        <button class={invoiceButton()} onClick={() => { modal(modalData("customer","")) }}>New customer</button>
+                    </div>
+                ) : null}
+            </div>
+            {items.length == 0 ? (
+                <span class="text-sm text-on-surface-faint whitespace-normal">No managed accounts yet. Add one to bill a customer for the infrastructure you run on their behalf.</span>
+            ) : (
+                <div class="flex flex-col rounded-lg border border-border">
+                    {indexed(items).map((row) => (
+                        <div class={rowClass(row.index)}>
+                            <div class="min-w-0 flex flex-col flex-1">
+                                <div class="flex items-center gap-2">
+                                    <span class="truncate text-sm text-on-surface">{jsonField(row.data,"name")}</span>
+                                    <span class="truncate text-xs text-on-surface-faint">{jsonField(row.data,"facts")}</span>
+                                </div>
+                                <span class="truncate text-xs text-on-surface-faint">{jsonField(row.data,"scope")}</span>
+                                {jsonStrings(jsonField(row.data,"pricing")).map((line) => (<span class="truncate text-xs text-info">{line}</span>))}
+                            </div>
+                            <span class="text-xs text-on-surface-faint">{jsonField(row.data,"invoices")}</span>
+                            {write ? (
+                                <div class="flex gap-3 shrink-0">
+                                    <button class={invoiceButton()} onClick={() => { modal(modalData("raise",row.data)) }}>Raise invoice</button>
+                                    <button class={invoiceButton()} onClick={() => { modal(modalData("customer",row.data)) }}>Edit</button>
+                                    <button class={invoiceButton()} onClick={() => { modal(modalData("retire",row.data)) }}>Retire</button>
+                                </div>
+                            ) : null}
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+func InvoiceRows(items: string[], open: (id: string) => void) {
+    return (
+        <div class="flex flex-col gap-3">
+            <span class="text-base font-semibold text-on-surface">Invoices</span>
+            {items.length == 0 ? (<span class="text-sm text-on-surface-faint">No invoices yet.</span>) : (
+                <div class="flex flex-col rounded-lg border border-border overflow-hidden">
+                    {indexed(items).map((row) => (
+                        <button class={rowClass(row.index) + " hover:bg-surface-raised"} onClick={() => { open(jsonField(row.data,"id")) }}>
+                            <span class={"w-32 shrink-0 text-sm " + (jsonField(row.data,"number") == "" ? "text-on-surface-faint" : "text-on-surface")}>
+                                {jsonField(row.data,"number") == "" ? "draft" : jsonField(row.data,"number")}
+                            </span>
+                            <span class="min-w-0 flex-1 truncate text-sm text-on-surface">{jsonField(row.data,"name")}</span>
+                            <span class="text-xs text-on-surface-faint">{jsonField(row.data,"period")}</span>
+                            <span class="w-36 shrink-0 text-right text-sm text-on-surface whitespace-normal">{jsonField(row.data,"total")}</span>
+                            <div class="flex w-28 shrink-0 items-center justify-end gap-2">
+                                {jsonField(row.data,"retry") != "" ? (<span class="text-xs tracking-wide text-danger whitespace-normal">{jsonField(row.data,"retry")}</span>) : null}
+                                <StatusChip row={row.data} />
+                            </div>
+                        </button>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func Ledger(view: string, write: bool, review: () => void, open: (id: string) => void, modal: (data: string) => void) {
+    return (
+        <div class="flex flex-col gap-6">
+            {jsonField(view,"notice") != "" ? (
+                <div class="flex items-center justify-between gap-3 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-sm text-on-surface">
+                    <span class="flex-1 whitespace-normal">{jsonField(view,"notice")}</span>
+                    <button class={invoiceButton()} onClick={review}>Review</button>
+                </div>
+            ) : null}
+            <CustomerRows items={jsonSubArray(view,"customers")} write={write} modal={modal} />
+            <InvoiceRows items={jsonSubArray(view,"invoices")} open={open} />
+        </div>
+    )
+}
+
+export func ProfileList(items: string[], write: bool, modal: (data: string) => void) {
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex items-center justify-between gap-4">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <span class="text-base font-semibold text-on-surface">Billing profiles</span>
+                    <span class="text-xs text-on-surface-faint whitespace-normal">Who invoices are addressed to, who receives them, tax, payment terms, bank details and numbering, shared by every customer assigned to the profile. Approved invoices keep the settings they were issued with.</span>
+                </div>
+                {write ? (<button class={invoiceButton() + " w-20 text-center whitespace-normal"} onClick={() => { modal(modalData("profile","")) }}>New profile</button>) : null}
+            </div>
+            {items.length == 0 ? (<span class="text-sm text-on-surface-faint whitespace-normal">No billing profiles yet. Create one to add tax lines, payment terms and remittance details to your invoices.</span>) : (
+                <div class="flex flex-col rounded-lg border border-border">
+                    {indexed(items).map((row) => (
+                        <div class={rowClass(row.index)}>
+                            {jsonField(jsonField(row.data,"draft"),"logo") != "" ? (
+                                <img class="h-8 w-16 shrink-0 object-contain" src={jsonField(jsonField(row.data,"draft"),"logo")} alt={jsonField(row.data,"name") + " logo"} />
+                            ) : null}
+                            <div class="min-w-0 flex flex-col flex-1">
+                                <div class="flex items-center gap-2">
+                                    <span class="truncate text-sm text-on-surface">{jsonField(row.data,"name")}</span>
+                                    <span class="truncate text-xs text-on-surface-faint">{jsonField(jsonField(row.data,"draft"),"legalName")}</span>
+                                </div>
+                                <span class="truncate text-xs text-on-surface-faint">{jsonField(row.data,"facts")}</span>
+                                <span class="truncate text-xs text-on-surface-faint">{jsonField(row.data,"assigned")}</span>
+                            </div>
+                            {write ? (
+                                <div class="flex gap-3 shrink-0">
+                                    <button class={invoiceButton()} onClick={() => { modal(modalData("profile",row.data)) }}>Edit</button>
+                                    <button class={invoiceButton()} disabled={jsonField(row.data,"active") == "true"} title={jsonField(row.data,"active") == "true" ? "Assign its customers another profile before deleting it" : "Delete this profile"}
+                                        onClick={() => { modal(modalData("remove-profile",row.data)) }}>Delete</button>
+                                </div>
+                            ) : null}
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}

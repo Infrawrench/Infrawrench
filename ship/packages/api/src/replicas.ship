@@ -1,0 +1,169 @@
+import { fromBase64, utf8 } from "std/bytes"
+import { dict } from "std/collections"
+import { timingSafeEqual } from "std/crypto"
+import { get as envGet } from "std/env"
+import { fetchOnce } from "std/host"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { floor, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { split, startsWith, substring, trim, len } from "std/str"
+import { isoFromMillis, now } from "std/time"
+import { currentMillis } from "./auth"
+import { findRow } from "./found"
+import { ApiServices } from "./types"
+
+// Some sessions live in the memory of one server. When there are several, the
+// one that has a session keeps a lease on it in the database, and the others
+// pass their calls on. Only on when a server knows its own address and the
+// secret they share.
+
+const LEASE_MS = 60000
+const HEARTBEAT_MS = 15000
+const FORWARD_MS = 60000
+const WORK = "background:work"
+
+const heartbeats = dict<number>()
+
+// Only a private address: the secret goes there.
+export func canForwardTo(address: string) bool {
+    if !testPattern("^[0-9]{1,3}[.][0-9]{1,3}[.][0-9]{1,3}[.][0-9]{1,3}:[0-9]{1,5}$", "", address) { return false }
+    halves := split(address, ":")
+    var octets: number[] = []
+    for part in split(halves[0], ".") {
+        if parseNumber(part) > 255 { return false }
+        octets.push(parseNumber(part))
+    }
+    port := parseNumber(halves[1])
+    if port < 1 || port > 65535 { return false }
+    return octets[0] == 10 || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] == 192 && octets[1] == 168)
+}
+
+func secret() string { return trim(envGet("INTERNAL_RELAY_SECRET")) }
+
+// "" when this server works alone.
+func ownAddress() string {
+    ip := trim(envGet("POD_IP"))
+    if ip == "" { return "" }
+    port := trim(envGet("PORT"))
+    address := ip + ":" + (port != "" ? port : "3000")
+    if !canForwardTo(address) { return "" }
+    if secret() == "" {
+        if !heartbeats.has("") { eprintln("[relay] POD_IP is set but INTERNAL_RELAY_SECRET is not; sessions held by another replica will fail rather than being forwarded to it.") }
+        heartbeats.put("", 0)
+        return ""
+    }
+    return address
+}
+
+func stamp(services: ApiServices, ago: number) Json { return jsonValue(isoFromMillis(currentMillis(services) - ago)) }
+
+func release(services: ApiServices, id: string, address: string) void {
+    gone := findRow(services.db, "DELETE FROM replica_session_owners WHERE id = $1 AND owner_address = $2 RETURNING id", [jsonValue(id), jsonValue(address)])
+    if gone.problem != "" { eprintln("[relay] could not release " + id + ": " + gone.problem) }
+}
+
+struct Claim {
+    // Who has the session; "" when it is this server.
+    address: string
+    problem: string
+}
+
+func claim(services: ApiServices, kind: string, id: string) Claim {
+    me := ownAddress()
+    mine := Claim { address: "", problem: "" }
+    if me == "" { return mine }
+    // Again once, for a lease that goes between the two questions.
+    for _attempt in [1, 2] {
+        at := stamp(services, 0)
+        taken := findRow(services.db, "INSERT INTO replica_session_owners (id, kind, owner_address, claimed_at, heartbeat_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO UPDATE SET owner_address = excluded.owner_address, claimed_at = excluded.claimed_at, heartbeat_at = excluded.heartbeat_at WHERE replica_session_owners.owner_address = excluded.owner_address OR replica_session_owners.heartbeat_at < $6 RETURNING id", [jsonValue(id), jsonValue(kind), jsonValue(me), at, at, stamp(services, LEASE_MS)])
+        if taken.problem != "" { return Claim { address: "", problem: "The session's server could not be looked up" } }
+        if taken.row.present() {
+            heartbeats.put(id, now())
+            return mine
+        }
+        held := findRow(services.db, "SELECT owner_address FROM replica_session_owners WHERE id = $1", [jsonValue(id)]).row.text("owner_address")
+        if held == me { return mine }
+        if canForwardTo(held) { return Claim { address: held, problem: "" } }
+        if held != "" { release(services, id, held) }
+    }
+    return mine
+}
+
+// Whether this server does the background work. One of them has it at a time;
+// another takes over once its lease runs out. A server alone always does.
+export func leadsWork(services: ApiServices) bool {
+    owner := claim(services, "background", WORK)
+    return owner.address == "" && owner.problem == ""
+}
+
+export func leaveWork(services: ApiServices) void {
+    me := ownAddress()
+    if me != "" { release(services, WORK, me) }
+}
+
+export func releaseSession(services: ApiServices, kind: string, key: string) void {
+    me := ownAddress()
+    if me == "" { return }
+    heartbeats.remove(kind + ":" + key)
+    release(services, kind + ":" + key, me)
+}
+
+export func touchSession(services: ApiServices, kind: string, key: string) void {
+    me := ownAddress()
+    id := kind + ":" + key
+    if me == "" || now() - heartbeats.getOr(id, 0) < HEARTBEAT_MS { return }
+    heartbeats.put(id, now())
+    beat := findRow(services.db, "UPDATE replica_session_owners SET heartbeat_at = $1 WHERE id = $2 AND owner_address = $3 RETURNING id", [stamp(services, 0), jsonValue(id), jsonValue(me)])
+    if beat.problem != "" { eprintln("[relay] heartbeat for " + id + " failed: " + beat.problem) }
+}
+
+export func isReplica(header: string) bool {
+    offered := startsWith(header, "Bearer ") ? trim(substring(header, 7, len(header))) : ""
+    return secret() != "" && offered != "" && timingSafeEqual(offered, secret())
+}
+
+export struct Relayed {
+    value: Json
+    problem: string
+    // The server that had the session is gone.
+    unreachable: bool
+}
+
+func forward(address: string, sent: Json) Relayed {
+    lost := Relayed { value: jsonValue(null), problem: "the replica holding this session (" + address + ") did not answer", unreachable: true }
+    reply := fetchOnce(Json { url: "http://" + address + "/api/internal/relay", method: "POST", headers: Json { "content-type": "application/json", authorization: "Bearer " + secret() }, bodyBase64: utf8(sent.encode()).base64(), maxBytes: 67108864, timeoutMs: FORWARD_MS })
+    if !reply.present() { return lost }
+    status := reply.num("status")
+    // What a server says while it is stopping, or once it has lost the session.
+    if status == 502 || status == 503 || status == 504 || status == 409 { return lost }
+    body := readJson(fromBase64(reply.text("bodyBase64")).text())
+    if status >= 200 && status < 300 { return Relayed { value: body, problem: "", unreachable: false } }
+    return Relayed { value: body, problem: body.text("error") != "" ? body.text("error") : "the replica holding this session answered " + floor(status), unreachable: false }
+}
+
+// Runs a call on the server that has the session, which may be this one.
+export func runOnOwner(services: ApiServices, kind: string, key: string, op: string, payload: Json, here: async () => Relayed) Relayed {
+    id := kind + ":" + key
+    var last = Relayed { value: jsonValue(null), problem: "", unreachable: false }
+    for _attempt in [1, 2] {
+        owner := claim(services, kind, id)
+        if owner.problem != "" { return Relayed { value: jsonValue(null), problem: owner.problem, unreachable: false } }
+        if owner.address == "" { return here() }
+        last = forward(owner.address, Json { kind, key, op, payload })
+        if !last.unreachable { return last }
+        release(services, id, owner.address)
+    }
+    return last
+}
+
+[cfg(test)]
+mod tests {
+    import { assert } from "std/testing"
+
+    [test]
+    func the_secret_only_goes_to_private_addresses() {
+        for address in ["10.0.0.4:3000", "172.16.0.1:1", "172.31.255.255:65535", "192.168.1.2:80"] { assert(canForwardTo(address), address) }
+        for address in ["8.8.8.8:80", "127.0.0.1:80", "172.32.0.1:80", "169.254.169.254:80", "10.0.0.4", "10.0.0.4:0", "10.0.0.4:70000", "10.0.0.256:80", "evil.example:80", "10.0.0.4:80/x"] { assert(!canForwardTo(address), address) }
+    }
+}

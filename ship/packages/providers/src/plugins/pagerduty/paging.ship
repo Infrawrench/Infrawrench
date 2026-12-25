@@ -1,0 +1,642 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, startsWith, stripPrefix, toLower } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { hmacSha256, timingSafeEqual } from "std/crypto"
+import { dict, Dict, sorted, includes } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { pdGet, pdPost, pdPut, pdDelete, pdGetAll, pdSendEvent } from "./api"
+import { toPagingIncident } from "./mappers"
+
+export func orchestrationPrefix() string {
+    return "orchestration:"
+}
+
+export func schedulePrefix() string {
+    return "schedule:"
+}
+
+export func policyPrefix() string {
+    return "policy:"
+}
+
+export func integrationName() string {
+    return "Infrawrench"
+}
+
+export func eventsV2Type() string {
+    return "events_api_v2_inbound_integration"
+}
+
+export func webhookEvents() string[] {
+    return [
+        "incident.triggered",
+        "incident.acknowledged",
+        "incident.unacknowledged",
+        "incident.resolved",
+        "incident.reopened",
+        "incident.reassigned",
+        "incident.escalated",
+        "incident.delegated",
+        "incident.priority_updated",
+        "incident.annotated"
+    ]
+}
+
+func summaryLimit() number {
+    return 1024
+}
+
+func incidentIncludes() string[] {
+    return ["assignees", "acknowledgers", "services"]
+}
+
+export func dateMs(val: Json, fallback: number) number {
+    if val.kind() == "number" && finite(val.asNum()) {
+        return val.asNum()
+    }
+    if val.kind() == "string" && val.asText() != "" {
+        parsed := isoMillis(val.asText())
+        if finite(parsed) { return parsed }
+    }
+    return fallback
+}
+
+export func listTargets(ctx: Json, http: HttpHostServices) Json {
+    svcRes := pdGetAll(
+        ctx,
+        http,
+        "/services",
+        "services",
+        Json { "include[]": ["teams"], sort_by: "name" },
+        0,
+        true
+    )
+    if !svcRes.flag("ok") { return svcRes }
+
+    orchRes := pdGetAll(ctx, http, "/event_orchestrations", "orchestrations", Json {}, 0, true)
+    orchItems := orchRes.flag("ok") ? orchRes.rows("items") : []
+
+    var out: Json[] = []
+    for s in svcRes.rows("items") {
+        if s.text("status") == "disabled" { continue }
+        sid := s.text("id")
+        var tNames: string[] = []
+        for t in s.rows("teams") {
+            if t.text("summary") != "" { tNames.push(t.text("summary")) }
+        }
+        var target = Json {
+            id: sid,
+            name: s.text("name") != "" ? s.text("name") : sid,
+            url: s.text("html_url") != "" ? jsonValue(s.text("html_url")) : jsonValue(null)
+        }
+        if tNames.length > 0 {
+            target = target.set("description", jsonValue(join(tNames, ", ")))
+        }
+        out.push(target)
+    }
+    for o in orchItems {
+        oid := o.text("id")
+        out.push(Json {
+            id: orchestrationPrefix() + oid,
+            name: o.text("name") != "" ? o.text("name") : oid,
+            description: "Event orchestration"
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func serviceRoutingKey(ctx: Json, http: HttpHostServices, serviceId: string, allowCreate: bool) Json {
+    idEnc := pathEncode(serviceId)
+    res := pdGet(ctx, http, "/services/" + idEnc, Json { "include[]": ["integrations"] }, Json {})
+    if !res.flag("ok") { return res }
+
+    listed := res.get("body").get("service").rows("integrations")
+    var preferred: Json[] = []
+    var others: Json[] = []
+    for integ in listed {
+        iType := integ.text("type")
+        if iType != eventsV2Type() && iType != eventsV2Type() + "_reference" {
+            continue
+        }
+        if integ.text("name") == integrationName() || integ.text("summary") == integrationName() {
+            preferred.push(integ)
+        } else {
+            others.push(integ)
+        }
+    }
+    var ordered: Json[] = []
+    for p in preferred { ordered.push(p) }
+    for o in others { ordered.push(o) }
+
+    for candidate in ordered {
+        if candidate.text("integration_key") != "" {
+            return Json { ok: true, key: candidate.text("integration_key") }
+        }
+        cid := candidate.text("id")
+        if cid == "" { continue }
+        fullRes := pdGet(
+            ctx,
+            http,
+            "/services/" + idEnc + "/integrations/" + pathEncode(cid),
+            Json {},
+            Json {}
+        )
+        if !fullRes.flag("ok") { return fullRes }
+        k := fullRes.get("body").get("integration").text("integration_key")
+        if k != "" {
+            return Json { ok: true, key: k }
+        }
+    }
+
+    if !allowCreate {
+        return Json { ok: true, key: "" }
+    }
+
+    createdRes := pdPost(
+        ctx,
+        http,
+        "/services/" + idEnc + "/integrations",
+        Json {},
+        Json {
+            integration: Json {
+                "type": eventsV2Type(),
+                name: integrationName(),
+                service: Json { id: serviceId, "type": "service_reference" }
+            }
+        },
+        Json {}
+    )
+    if !createdRes.flag("ok") { return createdRes }
+    newKey := createdRes.get("body").get("integration").text("integration_key")
+    if newKey == "" {
+        return Json {
+            ok: false,
+            status: 502,
+            error: "PagerDuty created the Events API integration but returned no integration key"
+        }
+    }
+    return Json { ok: true, key: newKey }
+}
+
+export func orchestrationRoutingKey(ctx: Json, http: HttpHostServices, orchestrationId: string) Json {
+    res := pdGet(
+        ctx,
+        http,
+        "/event_orchestrations/" + pathEncode(orchestrationId) + "/integrations",
+        Json {},
+        Json {}
+    )
+    if !res.flag("ok") { return res }
+    for integ in res.get("body").rows("integrations") {
+        rk := integ.get("parameters").text("routing_key")
+        if rk != "" {
+            return Json { ok: true, key: rk }
+        }
+    }
+    return Json {
+        ok: false,
+        status: 404,
+        error: "That event orchestration has no routing key"
+    }
+}
+
+func routingKeyFor(ctx: Json, http: HttpHostServices, cache: Dict<string>, targetId: string) Json {
+    if cache.has(targetId) {
+        return Json { ok: true, key: cache.getOr(targetId, "") }
+    }
+    res := startsWith(targetId, orchestrationPrefix())
+        ? orchestrationRoutingKey(ctx, http, stripPrefix(targetId, orchestrationPrefix()))
+        : serviceRoutingKey(ctx, http, targetId, true)
+    if !res.flag("ok") {
+        cache.remove(targetId)
+        return res
+    }
+    k := res.text("key")
+    cache.put(targetId, k)
+    return Json { ok: true, key: k }
+}
+
+export func buildEventBody(routingKey: string, event: Json) Json {
+    rawDedup := event.text("dedupKey")
+    dedupKey := len(rawDedup) > 255 ? substring(rawDedup, 0, 255) : rawDedup
+    action := event.text("action")
+    var body = Json {
+        routing_key: routingKey,
+        event_action: action,
+        dedup_key: dedupKey
+    }
+    if action != "trigger" {
+        return body
+    }
+    rawSummary := event.text("summary")
+    summary := len(rawSummary) > summaryLimit()
+        ? substring(rawSummary, 0, summaryLimit() - 1) + "…"
+        : rawSummary
+    var customDetails = Json {}
+    if event.text("body") != "" {
+        customDetails = customDetails.set("details", jsonValue(event.text("body")))
+    }
+    details := event.get("details")
+    if details.kind() == "object" {
+        for k in details.keys() {
+            customDetails = customDetails.set(k, details.get(k))
+        }
+    }
+    var payload = Json {
+        summary,
+        source: event.text("source"),
+        severity: event.text("severity"),
+        component: "infrawrench",
+        custom_details: customDetails
+    }
+    if event.text("timestamp") != "" {
+        payload = payload.set("timestamp", jsonValue(event.text("timestamp")))
+    }
+    if details.kind() == "object" && details.text("trigger") != "" {
+        payload = payload.set("class", jsonValue(details.text("trigger")))
+    }
+    body = body.set("payload", payload).set("client", jsonValue("Infrawrench"))
+    url := event.text("url")
+    if url != "" {
+        body = body.set("client_url", jsonValue(url))
+        body = body.set("links", jsonValue([Json { href: url, text: "Open in Infrawrench" }]))
+    }
+    return body
+}
+
+export func sendPagingEvent(ctx: Json, http: HttpHostServices, cache: Dict<string>, targetId: string, event: Json) Json {
+    rkRes := routingKeyFor(ctx, http, cache, targetId)
+    if !rkRes.flag("ok") { return rkRes }
+    body := buildEventBody(rkRes.text("key"), event)
+    res := pdSendEvent(ctx, http, body)
+    if !res.flag("ok") {
+        st := res.num("status")
+        if st == 400 || st == 404 {
+            cache.remove(targetId)
+        }
+        return res
+    }
+    return Json { ok: true, result: Json { dedupKey: res.text("dedupKey") } }
+}
+
+export func listOnCallSources(ctx: Json, http: HttpHostServices) Json {
+    schedRes := pdGetAll(ctx, http, "/schedules", "schedules", Json {}, 0, true)
+    if !schedRes.flag("ok") { return schedRes }
+    polRes := pdGetAll(ctx, http, "/escalation_policies", "escalation_policies", Json { sort_by: "name" }, 0, true)
+    if !polRes.flag("ok") { return polRes }
+
+    var out: Json[] = []
+    for s in schedRes.rows("items") {
+        sid := s.text("id")
+        out.push(Json {
+            id: schedulePrefix() + sid,
+            name: s.text("name") != "" ? s.text("name") : sid,
+            kind: "schedule"
+        })
+    }
+    for p in polRes.rows("items") {
+        pid := p.text("id")
+        out.push(Json {
+            id: policyPrefix() + pid,
+            name: p.text("name") != "" ? p.text("name") : pid,
+            kind: "escalation-policy"
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func resolveOnCall(ctx: Json, http: HttpHostServices, sourceId: string, atMs: number) Json {
+    since := isoFromMillis(atMs)
+    until := isoFromMillis(atMs + 60000)
+
+    if startsWith(sourceId, schedulePrefix()) {
+        id := stripPrefix(sourceId, schedulePrefix())
+        res := pdGet(ctx, http, "/schedules/" + pathEncode(id) + "/users", Json { since, until }, Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for u in res.get("body").rows("users") {
+            out.push(Json {
+                userId: u.text("id"),
+                name: u.text("name") != "" ? jsonValue(u.text("name")) : jsonValue(null),
+                email: u.text("email") != "" ? jsonValue(u.text("email")) : jsonValue(null),
+                level: 1
+            })
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if startsWith(sourceId, policyPrefix()) {
+        id := stripPrefix(sourceId, policyPrefix())
+        res := pdGetAll(
+            ctx,
+            http,
+            "/oncalls",
+            "oncalls",
+            Json { "escalation_policy_ids[]": [id], "include[]": ["users"], since, until },
+            0,
+            false
+        )
+        if !res.flag("ok") { return res }
+        ordered := sorted(res.rows("items"), (a: Json, b: Json) => {
+            al := a.get("escalation_level").kind() == "number" ? a.num("escalation_level") : 1
+            bl := b.get("escalation_level").kind() == "number" ? b.num("escalation_level") : 1
+            return al - bl
+        })
+        var seen: string[] = []
+        var out: Json[] = []
+        for oc in ordered {
+            user := oc.get("user")
+            uid := user.text("id")
+            if uid == "" || includes(seen, uid) { continue }
+            seen.push(uid)
+            nm := user.text("name") != "" ? user.text("name") : user.text("summary")
+            lvl := oc.get("escalation_level").kind() == "number" ? oc.num("escalation_level") : 1
+            out.push(Json {
+                userId: uid,
+                name: nm != "" ? jsonValue(nm) : jsonValue(null),
+                email: user.text("email") != "" ? jsonValue(user.text("email")) : jsonValue(null),
+                until: oc.text("end") != "" ? jsonValue(oc.text("end")) : jsonValue(null),
+                level: lvl
+            })
+        }
+        return Json { ok: true, items: out }
+    }
+
+    return Json { ok: false, status: 400, error: "Unknown on-call source \"" + sourceId + "\"" }
+}
+
+export func listIncidents(ctx: Json, http: HttpHostServices, query: Json) Json {
+    openRes := pdGetAll(
+        ctx,
+        http,
+        "/incidents",
+        "incidents",
+        Json {
+            "statuses[]": ["triggered", "acknowledged"],
+            date_range: "all",
+            "include[]": incidentIncludes()
+        },
+        0,
+        false
+    )
+    if !openRes.flag("ok") { return openRes }
+
+    includeResolved := !(query.get("includeResolved").kind() == "boolean" && !query.flag("includeResolved"))
+    var recentItems: Json[] = []
+    if includeResolved {
+        sinceMs := dateMs(query.get("since"), now())
+        recentRes := pdGetAll(
+            ctx,
+            http,
+            "/incidents",
+            "incidents",
+            Json {
+                since: isoFromMillis(sinceMs),
+                until: isoFromMillis(now()),
+                "statuses[]": ["resolved"],
+                "include[]": incidentIncludes()
+            },
+            0,
+            false
+        )
+        if !recentRes.flag("ok") { return recentRes }
+        recentItems = recentRes.rows("items")
+    }
+
+    byId := dict<Json>()
+    var order: string[] = []
+    for inc in recentItems {
+        iid := inc.text("id")
+        if iid != "" {
+            if !byId.has(iid) { order.push(iid) }
+            byId.put(iid, inc)
+        }
+    }
+    for inc in openRes.rows("items") {
+        iid := inc.text("id")
+        if iid != "" {
+            if !byId.has(iid) { order.push(iid) }
+            byId.put(iid, inc)
+        }
+    }
+    var out: Json[] = []
+    for iid in order {
+        out.push(toPagingIncident(byId.getOr(iid, Json {})))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func getIncident(ctx: Json, http: HttpHostServices, incidentId: string) Json {
+    res := pdGet(
+        ctx,
+        http,
+        "/incidents/" + pathEncode(incidentId),
+        Json { "include[]": incidentIncludes() },
+        Json {}
+    )
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, incident: null }
+        }
+        return res
+    }
+    inc := res.get("body").get("incident")
+    if inc.kind() != "object" {
+        return Json { ok: true, incident: null }
+    }
+    return Json { ok: true, incident: toPagingIncident(inc) }
+}
+
+export func withFrom(fromEmail: string, actorEmail: string, run: (sender: string) => Json) Json {
+    var candidates: string[] = []
+    if actorEmail != "" { candidates.push(actorEmail) }
+    if fromEmail != "" && !includes(candidates, fromEmail) { candidates.push(fromEmail) }
+    if candidates.length == 0 {
+        return Json {
+            ok: false,
+            status: 400,
+            error: "PagerDuty needs to know which user is acting. Set the account's Default Acting User in its credentials."
+        }
+    }
+    var lastRes = Json { ok: false, status: 400, error: "Request failed" }
+    for sender in candidates {
+        res := run(sender)
+        if res.flag("ok") { return res }
+        lastRes = res
+        st := res.num("status")
+        if st != 400 && st != 404 {
+            return res
+        }
+    }
+    return lastRes
+}
+
+export func updateIncident(ctx: Json, http: HttpHostServices, fromEmail: string, incidentId: string, update: Json) Json {
+    status := update.text("action") == "resolve" ? "resolved" : "acknowledged"
+    idEnc := pathEncode(incidentId)
+    actorEmail := update.text("actorEmail")
+    note := update.text("note")
+
+    noteState := dict<bool>()
+    res := withFrom(fromEmail, actorEmail, (sender: string) => {
+        if note != "" && !noteState.getOr("posted", false) {
+            nRes := pdPost(
+                ctx,
+                http,
+                "/incidents/" + idEnc + "/notes",
+                Json {},
+                Json { note: Json { content: note } },
+                Json { From: sender }
+            )
+            if !nRes.flag("ok") { return nRes }
+            noteState.put("posted", true)
+        }
+        return pdPut(
+            ctx,
+            http,
+            "/incidents/" + idEnc,
+            Json {},
+            Json { incident: Json { "type": "incident_reference", status } },
+            Json { From: sender }
+        )
+    })
+    if !res.flag("ok") { return res }
+
+    refetched := getIncident(ctx, http, incidentId)
+    if refetched.flag("ok") && refetched.get("incident").kind() == "object" {
+        return Json { ok: true, incident: refetched.get("incident") }
+    }
+    incBody := res.get("body").get("incident")
+    if incBody.kind() == "object" {
+        return Json { ok: true, incident: toPagingIncident(incBody) }
+    }
+    return Json { ok: true, incident: toPagingIncident(Json { id: incidentId, status }) }
+}
+
+export func registerWebhook(ctx: Json, http: HttpHostServices, url: string) Json {
+    res := pdPost(
+        ctx,
+        http,
+        "/webhook_subscriptions",
+        Json {},
+        Json {
+            webhook_subscription: Json {
+                "type": "webhook_subscription",
+                active: true,
+                description: "Infrawrench: mirrors incidents and acknowledgements",
+                delivery_method: Json { "type": "http_delivery_method", url },
+                events: webhookEvents(),
+                filter: Json { "type": "account_reference" }
+            }
+        },
+        Json {}
+    )
+    if !res.flag("ok") { return res }
+    sub := res.get("body").get("webhook_subscription")
+    wid := sub.text("id")
+    secret := sub.get("delivery_method").text("secret")
+    if wid == "" || secret == "" {
+        return Json {
+            ok: false,
+            status: 502,
+            error: "PagerDuty created the webhook but returned no signing secret"
+        }
+    }
+    return Json { ok: true, registration: Json { webhookId: wid, secret } }
+}
+
+export func removeWebhook(ctx: Json, http: HttpHostServices, webhookId: string) Json {
+    res := pdDelete(ctx, http, "/webhook_subscriptions/" + pathEncode(webhookId), Json {}, Json {})
+    if !res.flag("ok") && res.num("status") != 404 {
+        return res
+    }
+    return Json { ok: true }
+}
+
+func headerLookup(headers: Json, target: string) string {
+    if headers.kind() != "object" { return "" }
+    direct := headers.text(target)
+    if direct != "" { return direct }
+    wanted := toLower(target)
+    for k in headers.keys() {
+        if toLower(k) == wanted {
+            return headers.text(k)
+        }
+    }
+    return ""
+}
+
+func rejectedWebhook() Json {
+    return Json {
+        valid: false,
+        incidentIds: [],
+        acknowledgedDedupKeys: [],
+        resolvedDedupKeys: []
+    }
+}
+
+export func verifyWebhook(request: Json) Json {
+    header := headerLookup(request.get("headers"), "x-pagerduty-signature")
+    secret := request.text("secret")
+    if header == "" || secret == "" { return rejectedWebhook() }
+
+    var signatures: string[] = []
+    for part in split(header, ",") {
+        t := trim(part)
+        if startsWith(t, "v1=") {
+            signatures.push(toLower(stripPrefix(t, "v1=")))
+        }
+    }
+    if signatures.length == 0 { return rejectedWebhook() }
+
+    expected := hmacSha256(request.text("body"), secret)
+    var matched = false
+    for sig in signatures {
+        if timingSafeEqual(sig, expected) {
+            matched = true
+            break
+        }
+    }
+    if !matched { return rejectedWebhook() }
+
+    envelope := readJson(request.text("body"))
+    if envelope.kind() != "object" {
+        return Json {
+            valid: true,
+            incidentIds: [],
+            acknowledgedDedupKeys: [],
+            resolvedDedupKeys: []
+        }
+    }
+
+    event := envelope.get("event")
+    data := event.get("data")
+    actorEmail := event.get("agent").text("email")
+
+    var incidentIds: string[] = []
+    var acknowledgedDedupKeys: string[] = []
+    var resolvedDedupKeys: string[] = []
+
+    if event.text("resource_type") == "incident" && data.text("id") != "" {
+        incidentIds.push(data.text("id"))
+        incKey := data.text("incident_key")
+        if incKey != "" {
+            if event.text("event_type") == "incident.acknowledged" {
+                acknowledgedDedupKeys.push(incKey)
+            }
+            if event.text("event_type") == "incident.resolved" {
+                resolvedDedupKeys.push(incKey)
+            }
+        }
+    }
+
+    return Json {
+        valid: true,
+        incidentIds,
+        acknowledgedDedupKeys,
+        resolvedDedupKeys,
+        actorEmail: actorEmail != "" ? jsonValue(actorEmail) : jsonValue(null)
+    }
+}

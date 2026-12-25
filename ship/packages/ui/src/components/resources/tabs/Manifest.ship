@@ -1,0 +1,85 @@
+import { readJson } from "std/json"
+import { sleep } from "std/time"
+import { toLower, toUpper } from "std/str"
+import { Target } from "../../consoles/model"
+import { askResource } from "./ask"
+import { Failed, Waiting, bar, heading, quiet, strong } from "./look"
+
+// The resource as its provider writes it down, to read and to change.
+export func Manifest(target: Target, scope: string, capability: Json, write: bool) {
+    var current = ""
+    var turn = 0
+    var held = ""
+    var text = ""
+    var loading = false
+    var problem = ""
+    var applying = false
+    var applied = false
+    var refused = ""
+    load := () => {
+        loading = true
+        problem = ""
+        refused = ""
+        applied = false
+        turn = turn + 1
+        ticket := turn
+        spawn (() => {
+            answer := askResource(target, "manifest", Json {})
+            if ticket != turn { return }
+            loading = false
+            problem = answer.problem
+            held = answer.value.text("manifest")
+            text = held
+        })()
+    }
+    if current != scope {
+        current = scope
+        applying = false
+        held = ""
+        text = ""
+        load()
+    }
+    locked := capability.flag("readOnly") || !write
+    dirty := text != held
+    apply := () => {
+        if locked || applying || !dirty { return }
+        if capability.text("language") == "json" && !readJson(text).exists() { refused = "This is not valid JSON."; return }
+        applying = true
+        applied = false
+        refused = ""
+        mine := scope
+        sent := text
+        spawn (() => {
+            answer := askResource(target, "manifest-apply", Json { manifest: sent })
+            if current != mine { return }
+            applying = false
+            refused = answer.problem
+            if answer.problem != "" { return }
+            held = sent
+            applied = true
+            sleep(3000)
+            if current == mine { applied = false }
+        })()
+    }
+    kind := capability.text("resourceKind") == "" ? "Manifest" : capability.text("resourceKind")
+    if loading { return <Waiting text={"Loading " + toLower(kind) + " manifest…"} /> }
+    if problem != "" { return <Failed text={problem} retry={() => { load() }} /> }
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-hidden">
+            <div class={bar()}>
+                <span class={heading()}>{toUpper(kind)}</span>
+                {locked ? <span class="text-xs text-on-surface-faint bg-surface-overlay rounded px-1.5 py-0.5">Read-only</span> : null}
+                <div class="ml-auto flex items-center gap-2 min-w-0">
+                    {dirty && !locked ? <span class="text-xs text-warning">Unsaved changes</span> : null}
+                    {applied ? <span role="status" class="text-xs text-success">Applied</span> : null}
+                    {refused != "" ? <span role="alert" class="text-xs text-danger max-w-lg whitespace-normal">{refused}</span> : null}
+                    <button class={quiet()} disabled={applying} onClick={() => { load() }}>Reload</button>
+                    {!locked ? <button class={strong()} disabled={applying || !dirty} title="Cmd+S or Ctrl+S" onClick={() => { apply() }}>{applying ? "Applying..." : "Apply"}</button> : null}
+                </div>
+            </div>
+            <textarea codeEditor id="resource-manifest" ariaLabel={kind} spellCheck="false" readOnly={locked || applying} value={text}
+                class="bg-surface-sunken text-on-surface flex-1 min-h-0 w-full resize-none text-xs font-mono px-4 py-3"
+                onInput={(v: string) => { text = v; refused = "" }} onKeyDown={(key: string) => { if key == "cmd+s" || key == "ctrl+s" { apply() } }} />
+        </div>
+    )
+}

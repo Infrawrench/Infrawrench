@@ -1,0 +1,56 @@
+import { jsonValue } from "std/json"
+import { eprintln } from "std/io"
+import { min } from "std/math"
+import { substring } from "std/str"
+import { sqlQueryOne } from "std/sql"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt } from "./auth"
+import { planOf } from "./team"
+
+const FREE_CAP_MICROS = 5000000
+
+export struct Spend {
+    micros: number
+    capped: bool
+    cap: number
+    exceeded: bool
+    free: bool
+    complimentary: bool
+    // Set when the figures could not be read. Callers must not spend then.
+    problem: string
+}
+
+// What the organization has spent on AI this month, holds included, and its cap.
+export func aiSpend(services: ApiServices, orgId: string) Spend {
+    now := isoAt(currentUnixSec(services))
+    month := substring(now, 0, 7) + "-01T00:00:00.000Z"
+    var problem = ""
+    var row = jsonValue(null)
+    match sqlQueryOne(
+        services.db,
+        "SELECT chat_monthly_cap_micros AS cap, (SELECT COALESCE(SUM(cost_micros), 0) FROM chat_usage WHERE organization_id = $1 AND created_at >= $2) AS chat, (SELECT COALESCE(SUM(cost_micros), 0) FROM workflow_ai_usage WHERE organization_id = $1 AND created_at >= $2) AS workflows, (SELECT COALESCE(SUM(estimated_cost_micros), 0) FROM ai_spend_reservations WHERE organization_id = $1 AND expires_at >= $3) AS held FROM organizations WHERE id = $1",
+        [jsonValue(orgId), jsonValue(month), jsonValue(now)]
+    ) {
+        ok(found) => { row = found },
+        err(e) => {
+            problem = e.message
+            eprintln("AI spend could not be read: " + e.message)
+        },
+    }
+    plan := planOf(services, orgId)
+    set := row.get("cap").present()
+    micros := row.num("chat") + row.num("workflows") + row.num("held")
+    cap := plan.paid ? row.num("cap") : (set ? min(row.num("cap"), FREE_CAP_MICROS) : FREE_CAP_MICROS)
+    capped := !plan.paid || set
+    return Spend { micros, capped, cap, exceeded: capped && micros >= cap, free: !plan.paid, complimentary: plan.reason == "complimentary", problem }
+}
+
+export func spendJson(spend: Spend) Json {
+    return Json {
+        monthToDateMicros: spend.micros,
+        monthlyCapMicros: spend.capped ? jsonValue(spend.cap) : jsonValue(null),
+        exceeded: spend.exceeded,
+        freeTier: spend.free,
+        complimentary: spend.complimentary
+    }
+}

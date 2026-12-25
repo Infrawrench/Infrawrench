@@ -1,0 +1,28 @@
+import { textOr } from "../../records"
+
+export func compactInput() string {
+    return "px-2.5 py-1.5 text-sm bg-surface border border-border rounded-lg focus:border-border-strong disabled:opacity-60"
+}
+
+export func Alert(page: Json, onAction: (job: Json) => void) {
+    if page.text("error") != "" {
+        return (
+            <div class="flex items-center gap-3 px-3 py-2 text-sm text-danger border border-red-900/50 bg-red-950/20 rounded-lg" role="alert">
+                <span class="flex-1 whitespace-normal">{page.text("error")}</span>
+                <button class="underline" onClick={() => { onAction(Json { action: "refresh" }) }}>Retry</button>
+            </div>
+        )
+    }
+    if page.text("notice") != "" {
+        return <div role="status" class="px-3 py-2 text-sm text-success border border-emerald-900/50 bg-emerald-950/20 rounded-lg whitespace-normal">{page.text("notice")}</div>
+    }
+    if !page.flag("loaded") { return <span class="text-sm text-on-surface-faint">Loading…</span> }
+    return <div class="hidden" />
+}
+
+export func selectName(rows: Json[], id: string) string {
+    for item in rows {
+        if item.text("id") == id { return textOr(item.text("path"),item.text("name")) }
+    }
+    return id
+}

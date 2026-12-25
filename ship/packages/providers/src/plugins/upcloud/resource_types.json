@@ -1,0 +1,1758 @@
+[
+  {
+    "id": "server",
+    "description": "An UpCloud cloud server",
+    "equivalence": "vm",
+    "iconKey": "server",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "sshEndpoint": {
+      "hostOutputKey": "ipv4",
+      "privateHostOutputKey": "ipv4Private",
+      "runningWhen": {
+        "fieldKey": "state",
+        "value": "started"
+      },
+      "defaultUsername": "root"
+    },
+    "agentVm": {
+      "sshKeyFieldKey": "sshPublicKey",
+      "defaultUsername": "root",
+      "defaultFields": {
+        "zone": "fi-hel1",
+        "plan": "2xCPU-4GB"
+      },
+      "hiddenFieldKeys": ["sshPublicKey", "userData"]
+    },
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["started"],
+      "stoppedValues": ["stopped"]
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "state",
+          "when": "equals",
+          "value": "stopped"
+        }
+      ],
+      "reason": "Server is stopped; UpCloud still bills its storage and IP addresses"
+    },
+    "backupPolicy": {
+      "protectedBy": ["backup"],
+      "automatedBackupFieldKey": "backupsOn"
+    },
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "cores"
+      }
+    },
+    "postureChecks": [
+      {
+        "id": "upcloud-server-firewall-off",
+        "title": "Server firewall is off",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "firewall",
+            "when": "falsy"
+          }
+        ],
+        "reason": "The server's firewall is off, so every port it listens on is reachable from the internet."
+      }
+    ],
+    "displayName": "Server",
+    "pluralDisplayName": "Servers",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": true,
+        "description": "Simple plan, e.g. 2xCPU-4GB. Changing it needs the server to be stopped",
+        "sizing": "instance-type"
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "cores",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "firewall",
+        "label": "Firewall",
+        "kind": "boolean",
+        "required": false,
+        "description": "Whether the server's own firewall rules are enforced"
+      },
+      {
+        "key": "simpleBackup",
+        "label": "Simple Backup",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["no", "dailies", "weeklies", "monthlies"],
+        "description": "Daily backup plan taken at 04:00 UTC (billed on top of the plan)"
+      },
+      {
+        "key": "backupsOn",
+        "label": "Automatic Backups",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storages",
+        "label": "Storage Devices",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverGroup",
+        "label": "Server Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "metadata",
+        "label": "Metadata Service",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "Public IPv4",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "ipv4Private",
+        "label": "Utility IPv4",
+        "sensitive": false
+      },
+      {
+        "key": "ipv6",
+        "label": "IPv6",
+        "sensitive": false,
+        "dnsValue": "ipv6"
+      },
+      {
+        "key": "serverId",
+        "label": "Server ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "storage",
+    "description": "An UpCloud block storage device",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "serverIds",
+        "targetTypeId": "server",
+        "label": "attached to"
+      }
+    ],
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "serverIds",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Storage is not attached to any server but is still billed per GB"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "upcloud",
+        "resourceTypeId": "server",
+        "matchField": "region",
+        "verb": "Attach"
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": ["backup"],
+      "automatedBackupFieldKey": "backupRule",
+      "automatedBackupWhen": "present"
+    },
+    "postureChecks": [
+      {
+        "id": "upcloud-storage-unencrypted",
+        "title": "Storage not encrypted at rest",
+        "severity": "low",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "encrypted",
+            "when": "falsy"
+          }
+        ],
+        "reason": "This storage device is not encrypted at rest."
+      }
+    ],
+    "displayName": "Storage",
+    "pluralDisplayName": "Storages",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb",
+        "description": "Storage can grow but never shrink"
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["maxiops", "standard", "hdd"],
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serverIds",
+        "label": "Attached Servers",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "IDs of the servers this storage is attached to; empty when detached"
+      },
+      {
+        "key": "encrypted",
+        "label": "Encrypted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "backupRule",
+        "label": "Backup Rule",
+        "kind": "string",
+        "required": false,
+        "description": "Automatic backup rule as interval,HHMM,retention-days, e.g. daily,0430,7; empty for none"
+      },
+      {
+        "key": "backupCount",
+        "label": "Backups",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "storageId",
+        "label": "Storage ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "backup",
+    "description": "A backup of an UpCloud storage device",
+    "dependsOn": [
+      {
+        "fieldKey": "origin",
+        "targetTypeId": "storage",
+        "label": "backup of"
+      }
+    ],
+    "iconKey": "archive",
+    "supportsCreate": true,
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "origin",
+      "createdKey": "createdAt",
+      "sizeKey": "sizeGb"
+    },
+    "displayName": "Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "origin",
+        "label": "Source Storage",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "template",
+    "description": "A private template made from one of your storages",
+    "iconKey": "image",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Template",
+    "pluralDisplayName": "Templates",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "templateType",
+        "label": "Template Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "templateId",
+        "label": "Template ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "network",
+    "description": "An UpCloud private network (SDN)",
+    "dependsOn": [
+      {
+        "fieldKey": "router",
+        "targetTypeId": "router",
+        "label": "routed by"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Network",
+    "pluralDisplayName": "Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "cidr",
+        "label": "IPv4 Range",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dhcp",
+        "label": "DHCP",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "router",
+        "label": "Router",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serverCount",
+        "label": "Servers",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "networkId",
+        "label": "Network ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "router",
+    "description": "An UpCloud router connecting private networks",
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Router",
+    "pluralDisplayName": "Routers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "networkCount",
+        "label": "Networks",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "staticRoutes",
+        "label": "Static Routes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "routerId",
+        "label": "Router ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "floating-ip",
+    "description": "A floating IP address that can move between servers",
+    "equivalence": "static-ip",
+    "dependsOn": [
+      {
+        "fieldKey": "serverId",
+        "targetTypeId": "server",
+        "label": "assigned to"
+      }
+    ],
+    "iconKey": "ip",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "serverId",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Floating IP is not assigned to a server but is still billed"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "upcloud",
+        "resourceTypeId": "server",
+        "matchField": "region",
+        "verb": "Assign"
+      }
+    ],
+    "displayName": "Floating IP",
+    "pluralDisplayName": "Floating IPs",
+    "fields": [
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "family",
+        "label": "Family",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "serverId",
+        "label": "Assigned Server",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "ID of the server holding the address; empty when unassigned"
+      },
+      {
+        "key": "ptrRecord",
+        "label": "Reverse DNS",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "kubernetes-cluster",
+    "description": "An UpCloud Managed Kubernetes cluster",
+    "equivalence": "kubernetes-cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "network",
+        "targetTypeId": "network",
+        "label": "in"
+      }
+    ],
+    "iconKey": "kubernetes",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "carbon": {
+      "role": "aggregate",
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "size",
+        "catalogueTypeId": "server",
+        "catalogueFieldKey": "plan",
+        "sizeFieldKey": "nodePlan"
+      },
+      "countFieldKey": "nodeCount"
+    },
+    "credentialFormats": [
+      {
+        "id": "kubeconfig",
+        "label": "Kubeconfig",
+        "description": "The cluster's kubeconfig file for kubectl",
+        "mediaType": "text",
+        "filenameTemplate": "{name}-kubeconfig.yaml"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          }
+        ],
+        "tabLabel": "Kubernetes",
+        "exposeMetricsToParent": true
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "upcloud-k8s-api-open",
+        "title": "Kubernetes API open to the internet",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "controlPlaneIpFilter",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          }
+        ],
+        "reason": "The control plane accepts connections from any address."
+      }
+    ],
+    "displayName": "Kubernetes Cluster",
+    "pluralDisplayName": "Kubernetes Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "version",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Control Plane Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "network",
+        "label": "Network",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "networkCidr",
+        "label": "Network Range",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "privateNodeGroups",
+        "label": "Private Node Groups",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "controlPlaneIpFilter",
+        "label": "API Allowed IPs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated CIDRs allowed to reach the Kubernetes API; 0.0.0.0/0 for anywhere"
+      },
+      {
+        "key": "nodeGroupCount",
+        "label": "Node Groups",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "node-count"
+      },
+      {
+        "key": "nodePlan",
+        "label": "Node Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Kubeconfig YAML"
+      },
+      {
+        "key": "apiEndpoint",
+        "label": "API Endpoint",
+        "sensitive": false,
+        "hidden": true
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "node-group",
+    "description": "A group of identical worker nodes in an UpCloud Kubernetes cluster",
+    "equivalence": "kubernetes-node-pool",
+    "parentTypeId": "kubernetes-cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "clusterId",
+        "targetTypeId": "kubernetes-cluster",
+        "label": "group of"
+      }
+    ],
+    "iconKey": "layers",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "carbon": {
+      "role": "aggregate",
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "size",
+        "catalogueTypeId": "server",
+        "catalogueFieldKey": "plan",
+        "sizeFieldKey": "plan"
+      },
+      "countFieldKey": "count"
+    },
+    "displayName": "Node Group",
+    "pluralDisplayName": "Node Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Node Plan",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "count",
+        "label": "Nodes",
+        "kind": "number",
+        "required": true,
+        "sizing": "node-count"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "antiAffinity",
+        "label": "Anti-affinity",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "database",
+    "description": "An UpCloud Managed Database (PostgreSQL, MySQL, Valkey or OpenSearch)",
+    "equivalence": [
+      {
+        "category": "managed-postgres",
+        "when": {
+          "fieldKey": "type",
+          "oneOf": ["pg"]
+        },
+        "createFields": {
+          "type": "pg"
+        }
+      },
+      {
+        "category": "managed-mysql",
+        "when": {
+          "fieldKey": "type",
+          "oneOf": ["mysql"]
+        },
+        "createFields": {
+          "type": "mysql"
+        }
+      },
+      {
+        "category": "managed-redis",
+        "when": {
+          "fieldKey": "type",
+          "oneOf": ["valkey", "redis"]
+        },
+        "createFields": {
+          "type": "valkey"
+        }
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk Used",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "power-on",
+      "stopActionId": "power-off",
+      "statusFieldKey": "powered",
+      "runningValues": ["true"],
+      "stoppedValues": ["false"]
+    },
+    "backupPolicy": {
+      "protectedBy": [],
+      "automatedBackupFieldKey": "backupCount",
+      "automatedBackupWhen": "truthy"
+    },
+    "postureChecks": [
+      {
+        "id": "upcloud-database-open-to-all",
+        "title": "Database accepts connections from anywhere",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "publicAccess",
+            "when": "truthy"
+          },
+          {
+            "fieldKey": "ipFilter",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          }
+        ],
+        "reason": "Public access is on and the IP filter allows every address."
+      },
+      {
+        "id": "upcloud-database-no-termination-protection",
+        "title": "Termination protection off",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "terminationProtection",
+            "when": "falsy"
+          }
+        ],
+        "reason": "The database can be deleted without first turning termination protection off."
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "showWhen": {
+          "fieldKey": "type",
+          "equals": "pg"
+        }
+      },
+      {
+        "pluginId": "mysql",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MySQL",
+        "showWhen": {
+          "fieldKey": "type",
+          "equals": "mysql"
+        }
+      },
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Valkey",
+        "showWhen": {
+          "fieldKey": "type",
+          "equals": "valkey"
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "Single DATABASE_URL containing the full connection string",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "displayName": "Managed Database",
+    "pluralDisplayName": "Managed Databases",
+    "fields": [
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Engine",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["pg", "mysql", "valkey", "opensearch"],
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "powered",
+        "label": "Powered On",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": true,
+        "description": "Changing the plan resizes the service",
+        "sizing": "instance-type"
+      },
+      {
+        "key": "nodeCount",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicAccess",
+        "label": "Public Access",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "ipFilter",
+        "label": "Allowed IPs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated CIDRs allowed to connect; 0.0.0.0/0 allows everyone"
+      },
+      {
+        "key": "maintenanceDow",
+        "label": "Maintenance Day",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+      },
+      {
+        "key": "maintenanceTime",
+        "label": "Maintenance Time (UTC)",
+        "kind": "string",
+        "required": false,
+        "description": "hh:mm:ss"
+      },
+      {
+        "key": "terminationProtection",
+        "label": "Termination Protection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "backupCount",
+        "label": "Backups",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "Service URI for the admin user"
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "database",
+        "label": "Database Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "database-user",
+    "description": "A user of an UpCloud Managed Database",
+    "parentTypeId": "database",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseId",
+        "targetTypeId": "database",
+        "label": "user of"
+      }
+    ],
+    "iconKey": "user",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "Database User",
+    "pluralDisplayName": "Database Users",
+    "fields": [
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "kind": "password",
+        "required": false,
+        "description": "Leave empty to keep it"
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "databaseId",
+        "label": "Database",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "database-db",
+    "description": "A database inside an UpCloud PostgreSQL or MySQL service",
+    "parentTypeId": "database",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseId",
+        "targetTypeId": "database",
+        "label": "in"
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "displayName": "Logical Database",
+    "pluralDisplayName": "Logical Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "databaseId",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "load-balancer",
+    "description": "An UpCloud Managed Load Balancer",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "network",
+        "targetTypeId": "network",
+        "label": "routes into"
+      }
+    ],
+    "iconKey": "load-balancer",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "memberCount",
+          "when": "equals",
+          "value": "0"
+        }
+      ],
+      "reason": "Load balancer has no backend members, so it serves nothing but is still billed"
+    },
+    "dnsServiceHosts": [
+      {
+        "id": "upcloud-load-balancer",
+        "label": "UpCloud load balancer hostname",
+        "hostPattern": "(lb-[0-9a-f]+-\\d+)\\.upcloudlb\\.com",
+        "labelIs": "opaque",
+        "hostKeys": ["dnsName"],
+        "reason": "The record points at an UpCloud load balancer hostname no synced load balancer owns."
+      }
+    ],
+    "displayName": "Load Balancer",
+    "pluralDisplayName": "Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["development", "production-small", "production-medium", "production-large"]
+      },
+      {
+        "key": "configuredStatus",
+        "label": "Configured Status",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["started", "stopped"]
+      },
+      {
+        "key": "operationalState",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dnsName",
+        "label": "DNS Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "frontendCount",
+        "label": "Frontends",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "backendCount",
+        "label": "Backends",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memberCount",
+        "label": "Backend Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "network",
+        "label": "Private Network",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maintenanceDow",
+        "label": "Maintenance Day",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostname",
+        "label": "DNS Name",
+        "sensitive": false,
+        "dnsValue": "hostname",
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "object-storage",
+    "apiDocsUrl": "https://developers.upcloud.com/1.3/21-managed-object-storage/#create-service",
+    "description": "An UpCloud Managed Object Storage service (S3-compatible)",
+    "equivalence": "object-storage",
+    "iconKey": "storage",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "displayName": "Object Storage",
+    "pluralDisplayName": "Object Storage Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "configuredStatus",
+        "label": "Configured Status",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["started", "stopped"]
+      },
+      {
+        "key": "operationalState",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpoint",
+        "label": "Public Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalObjects",
+        "label": "Objects",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalSizeGb",
+        "label": "Stored (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value labels"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "S3 Endpoint",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "bucket",
+    "description": "A bucket in an UpCloud Managed Object Storage service",
+    "parentTypeId": "object-storage",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "object-storage",
+        "label": "in"
+      }
+    ],
+    "iconKey": "storage",
+    "supportsCreate": true,
+    "displayName": "Bucket",
+    "pluralDisplayName": "Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalObjects",
+        "label": "Objects",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalSizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "object-storage-user",
+    "description": "A user with access keys for an UpCloud Managed Object Storage service",
+    "parentTypeId": "object-storage",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "object-storage",
+        "label": "user of"
+      }
+    ],
+    "iconKey": "key",
+    "supportsCreate": true,
+    "credentialFormats": [
+      {
+        "id": "access-key",
+        "label": "Access key",
+        "description": "A new S3 access key ID and secret for this user",
+        "mediaType": "ini",
+        "filenameTemplate": "{name}-credentials.ini"
+      }
+    ],
+    "displayName": "Object Storage User",
+    "pluralDisplayName": "Object Storage Users",
+    "fields": [
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "policies",
+        "label": "Policies",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accessKeyCount",
+        "label": "Access Keys",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "account",
+    "description": "The UpCloud account's credit balance and resource limits",
+    "iconKey": "account",
+    "supportsDelete": false,
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "username",
+        "label": "Username",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "credits",
+        "label": "Credits",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "currency",
+        "label": "Currency",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "limits",
+        "label": "Resource Limits",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

@@ -1,0 +1,111 @@
+import { reportingPeriod } from "./periods"
+import { evidence, decision } from "./controls"
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { measureText } from "std/app"
+import { downloadData } from "std/dialog"
+import { now } from "std/time"
+import { max } from "std/math"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+
+export func resolvePeriod(framework: string, preset: string, fromDate: string, toDate: string) string {
+    return reportingPeriod(framework,preset,fromDate,toDate,now())
+}
+
+export func status(org: string, token: string, id: string, period: string) string {
+    result := orgRequest(org,token,"GET","/compliance?" + jsonField(period,"query"),"")
+    if jsonField(result,"error") != "" { return result }
+    if jsonField(jsonField(result,"framework"),"id") != id { return "{\"error\":\"The status was returned for a different framework.\"}" }
+    return evidence(result)
+}
+
+export func download(org: string, token: string, period: string) bool {
+    query := jsonField(period,"query")
+    file := jsonField(period,"file")
+    if org == "" || token == "" || file == "" || query == "" { return false }
+    url := cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + "/compliance/pack?" + query
+    return downloadData("GET",url,token,"",file)
+}
+
+export func controlPath(framework: string, id: string) string {
+    return "/compliance/controls/" + encodeUrlComponent(framework) + "/" + encodeUrlComponent(id)
+}
+
+export func saveDecision(org: string, token: string, framework: string, id: string, draft: string) string {
+    input := decision(draft)
+    if jsonField(input,"error") != "" { return input }
+    return orgRequest(org,token,"PUT",controlPath(framework,id),input)
+}
+
+export func schedulePath(id: string) string {
+    root := "/compliance/schedules"
+    return id == "" ? root : root + "/" + encodeUrlComponent(id)
+}
+
+export func target(action: string, framework: string, id: string) string {
+    return setText(setText(setText("{}","action",action),"framework",framework),"id",id)
+}
+
+export func scheduleTarget(frameworks: string, framework: string, row: string) string {
+    options := jsonSet(target("edit",framework,jsonField(row,"id")),"frameworks",jsonField(frameworks,"frameworks"))
+    if row == "" { return options }
+    return jsonSet(options,"row",row)
+}
+
+export func controls(view: string, filter: string) string[] {
+    var selected: string[] = []
+    for row in jsonSubArray(view,"controls") {
+        if filter == "all" || jsonField(row,"status") == filter || (filter == "unowned" && jsonField(row,"unowned") == "true") {
+            selected.push(row)
+        }
+    }
+    return selected
+}
+
+export func style(status: string) string {
+    if status == "present" || status == "evidence" { return "bg-green-500/10 text-success" }
+    if status == "gap" || status == "gaps" { return "bg-red-500/10 text-danger" }
+    if status == "no-data" { return "bg-amber-500/10 text-warning" }
+    if status == "unavailable" { return "bg-surface-overlay text-on-surface-faint" }
+    return "bg-surface-overlay text-on-surface-tertiary"
+}
+
+export func chipTone(key: string) string {
+    if key == "evidence" { return "text-success" }
+    if key == "gaps" { return "text-danger" }
+    if key == "unowned" { return "text-warning" }
+    return "text-on-surface-tertiary"
+}
+
+export struct Columns {
+    id: number
+    title: number
+    state: number
+    owner: number
+    sources: number
+    total: number
+}
+
+export func sizes(rows: string[]) Columns {
+    var id = 32 + measureText("Control",12,500)
+    var title = 24 + measureText("Title",12,500)
+    var state = 24 + measureText("Status",12,500)
+    var owner = 24 + measureText("Owner",12,500)
+    var sources = 24 + measureText("Evidence sources",12,500)
+    for row in rows {
+        id = max(id,48 + jsonField(row,"id").length * 7.22)
+        title = max(title,24 + measureText(jsonField(row,"title"),14,400))
+        state = max(state,40 + measureText(jsonField(row,"badge"),11,500))
+        owner = max(owner,24 + measureText(jsonField(row,"owner"),12,400))
+        var sum = 20
+        for item in jsonSubArray(row,"sources") {
+            sum = sum + 18 + measureText(jsonField(item,"label"),11,400)
+        }
+        sources = max(sources,sum)
+    }
+    total := id + title + state + owner + sources
+    unit := 100 / total
+    return Columns { id: id * unit, title: title * unit, state: state * unit, owner: owner * unit, sources: sources * unit, total: total }
+}

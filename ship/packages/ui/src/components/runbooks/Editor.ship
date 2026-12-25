@@ -1,0 +1,104 @@
+import { jsonField, jsonSubArray, jsonSet } from "std/json"
+import { serviceLimit, indexed, setText, addItem, withItem } from "../services/form"
+import { reorder, editButton } from "./model"
+
+func EditStep(step: string, numberText: string, view: string, busy: bool, change: (next: string) => void, shift: (offset: number) => void) {
+    arrow := "rounded border border-border px-1.5 py-0.5 text-xs text-on-surface-tertiary"
+    field := "rounded-lg border border-border bg-surface px-2 py-1 text-sm text-on-surface"
+    kind := jsonField(step,"kind")
+    options := jsonSubArray(view,"choices")
+    return (
+        <div class="flex flex-col gap-2 rounded-lg border border-border p-3 shrink-0">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs tabular-nums text-on-surface-faint">{numberText}</span>
+                <input id={"step-title-" + numberText} ariaLabel={"Step " + numberText + " title"} placeholder="What to do" class={"min-w-40 flex-1 " + field} value={jsonField(step,"title")}
+                    maxLength={serviceLimit(view,"stepTitleMaxLength")} onInput={(text: string) => { change(setText(step,"title",text)) }} disabled={busy} />
+                <select ariaLabel="Step kind" id={"step-kind-" + numberText} class="rounded-lg border border-border bg-surface px-2 py-1 text-xs text-on-surface"
+                    value={kind} onChange={(v: string) => { change(setText(step,"kind",v)) }} disabled={busy}>
+                    <option value="manual">Manual</option>
+                    <option value="workflow">Workflow</option>
+                    <option value="link">Link</option>
+                </select>
+                <button ariaLabel="Move step up" class={arrow} disabled={busy} onClick={() => { shift(-1) }}><icon name="arrow-up" class="size-3" /></button>
+                <button ariaLabel="Move step down" class={arrow} disabled={busy} onClick={() => { shift(1) }}><icon name="arrow-down" class="size-3" /></button>
+                <button class="text-xs text-danger underline" disabled={busy} onClick={() => { shift(0) }}>Remove</button>
+            </div>
+            {kind == "workflow" ? (
+                <div class="flex flex-col gap-1 text-xs text-on-surface-tertiary">
+                    <span>Workflow</span>
+                    <select ariaLabel="Workflow" id={"step-workflow-" + numberText} class={field} value={jsonField(step,"workflowId")}
+                        onChange={(v: string) => { change(setText(step,"workflowId",v)) }} disabled={busy}>
+                        <option value="">{options.length == 0 ? "No workflows in this organization yet" : "Choose a workflow…"}</option>
+                        {options.map((option) => (<option value={jsonField(option,"id")}>{jsonField(option,"name")}</option>))}
+                    </select>
+                </div>
+            ) : null}
+            {kind == "link" ? (
+                <div class="flex flex-col gap-1 text-xs text-on-surface-tertiary">
+                    <span>URL (https only)</span>
+                    <input placeholder="https://" ariaLabel="URL (https only)" id={"step-url-" + numberText} class={field} disabled={busy}
+                        value={jsonField(step,"url")} onInput={(text: string) => { change(setText(step,"url",text)) }} />
+                </div>
+            ) : null}
+            <textarea rows={2} id={"step-detail-" + numberText} ariaLabel={"Step " + numberText + " detail"} class="h-[42px] rounded-lg border border-border bg-surface px-2 py-1 text-xs text-on-surface"
+                placeholder="Detail, commands, what 'done' looks like (Markdown)" value={jsonField(step,"body")} maxLength={serviceLimit(view,"stepBodyMaxLength")}
+                disabled={busy} onInput={(text: string) => { change(setText(step,"body",text)) }} />
+        </div>
+    )
+}
+
+export func RunbookEditor(draft: string, view: string, busy: bool, change: (value: string) => void, save: () => void, cancel: () => void) {
+    input := "rounded-lg border border-border bg-surface px-2.5 py-1.5 text-sm text-on-surface"
+    label := "flex flex-col gap-1 text-xs text-on-surface-tertiary"
+    enabled := jsonField(draft,"enabled") == "true"
+    return (
+        <div class="mb-4 flex flex-col gap-3 rounded-xl border border-border p-4 shrink-0">
+            <div class={label}>
+                <span>Name</span>
+                <input id="runbook-name" ariaLabel="Name" class={input} disabled={busy} placeholder="Fail over the primary database"
+                    value={jsonField(draft,"name")} maxLength={serviceLimit(view,"nameMaxLength")} onInput={(text: string) => { change(setText(draft,"name",text)) }} />
+            </div>
+            <div class={label}>
+                <span>When to use this</span>
+                <textarea id="runbook-description" ariaLabel="When to use this" rows={2} class={input + " h-[54px]"} disabled={busy}
+                    value={jsonField(draft,"description")} maxLength={serviceLimit(view,"descriptionMaxLength")} onInput={(text: string) => { change(setText(draft,"description",text)) }} />
+            </div>
+            <div class="flex flex-col gap-2">
+                <span class="text-xs text-on-surface-tertiary">Applies to (leave empty for any resource)</span>
+                <div class="flex gap-3">
+                    <div class={"flex-1 " + label}>
+                        <span>Tag key (optional)</span>
+                        <input id="runbook-tag" ariaLabel="Tag key (optional)" class={input} disabled={busy} value={jsonField(draft,"tagKey")} onInput={(text: string) => { change(setText(draft,"tagKey",text)) }} />
+                    </div>
+                    <div class={"flex-1 " + label}>
+                        <span>Tag value (optional)</span>
+                        <input id="runbook-value" ariaLabel="Tag value (optional)" class={input} disabled={busy} value={jsonField(draft,"tagValue")} onInput={(text: string) => { change(setText(draft,"tagValue",text)) }} />
+                    </div>
+                </div>
+            </div>
+            <div class="flex flex-col gap-2">
+                <span class="text-xs text-on-surface-tertiary">Steps</span>
+                {indexed(jsonSubArray(draft,"steps")).map((row) => (
+                    <EditStep step={row.data} numberText={"" + (row.index + 1)} view={view} busy={busy}
+                        shift={(n: number) => { change(reorder(draft,row.index,n)) }}
+                        change={(next: string) => { change(withItem(draft,"steps",row.index,next)) }} />
+                ))}
+                <div class="flex">
+                    <button class={editButton()} disabled={busy} onClick={() => {
+                        steps := addItem(jsonField(draft,"steps"),"{\"kind\":\"manual\",\"title\":\"\",\"body\":\"\"}")
+                        change(jsonSet(draft,"steps",steps))
+                    }}>Add step</button>
+                </div>
+            </div>
+            <div class="flex items-center gap-2 text-xs text-on-surface-tertiary">
+                <input type="checkbox" id="offer-runbook" ariaLabel="Offer this runbook" class="size-[13px]" checked={enabled} disabled={busy}
+                    onChange={(v: bool) => { change(jsonSet(draft,"enabled",v ? "true" : "false")) }} />
+                <button disabled={busy} onClick={() => { change(jsonSet(draft,"enabled",enabled ? "false" : "true")) }}>Offer this runbook</button>
+            </div>
+            <div class="flex gap-2">
+                <button class="rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent disabled:opacity-50" disabled={busy} onClick={save}>Save</button>
+                <button class="rounded-lg border border-border px-3 py-1.5 text-xs text-on-surface-tertiary" disabled={busy} onClick={cancel}>Cancel</button>
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,48 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { fixed, parseNumber } from "std/math"
+import { concat } from "std/collections"
+import { csvCell, filenameSlug } from "../csv"
+import { textOr } from "../records"
+
+// Export dimensions as literal spreadsheet text and amounts as numbers.
+func record(currency: string, row: Json, period: string, category: string, figures: Json) string {
+    var cells = [
+        csvCell(jsonValue(currency)), csvCell(jsonValue(period)), csvCell(row.get("label")),
+        csvCell(row.get("kind")), csvCell(jsonValue(category))
+    ]
+    for field in ["total","used","unused","unmeasured","idle","overhead","allocated","efficiency","measuredShare"] {
+        value := figures.get(field)
+        if value.kind() == "number" {
+            cells.push("" + parseNumber(fixed(value.asNum(),6)))
+        } else {
+            cells.push(csvCell(value))
+        }
+    }
+    return join(cells,",")
+}
+
+export func efficiencyDownload(name: string, result: Json, perPeriod: bool) Json {
+    slug := textOr(filenameSlug(name),"efficiency")
+    filename := slug + "-" + result.text("from") + "-" + result.text("to") + (perPeriod ? "-by-period" : "") + ".csv"
+    var lines = ["currency,period,group,group_kind,category,total,used,unused,unmeasured,idle,overhead,allocated,efficiency,measured_share"]
+    for block in result.rows("currencies") {
+        currency := block.text("currency")
+        total := Json { label: "Total", kind: "total", figures: block.get("totals"), categories: block.rows("categories"), points: block.rows("points") }
+        rows := concat(block.rows("rows"),[total])
+        for row in rows {
+            lines.push(record(currency,row,"","",row.get("figures")))
+            for category in row.rows("categories") {
+                lines.push(record(currency,row,"",category.text("category"),category.get("figures")))
+            }
+        }
+        if perPeriod {
+            for row in rows {
+                for point in row.rows("points") {
+                    lines.push(record(currency,row,point.text("bucket"),"",point))
+                }
+            }
+        }
+    }
+    return Json { name: filename, body: join(lines,"\r\n") + "\r\n" }
+}

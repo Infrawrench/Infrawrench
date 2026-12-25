@@ -1,0 +1,131 @@
+import { jsonValue } from "std/json"
+import { trim, join, len, substring, contains } from "std/str"
+import { min, max, abs, fixed } from "std/math"
+import { sorted, reversed, compareText } from "std/collections"
+import { appendQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+const MAX_ROWS = 100
+
+export func insightsLogContainers() string[] {
+    return ["query-errors", "anomalies"]
+}
+
+func oneLine(text: string) string {
+    var out = ""
+    var inSpace = false
+    n := len(text)
+    var i = 0
+    for i < n {
+        ch := substring(text, i, i + 1)
+        if contains(" \t\r\n", ch) {
+            if !inSpace && out != "" {
+                out = out + " "
+                inSpace = true
+            }
+        } else {
+            out = out + ch
+            inSpace = false
+        }
+        i = i + 1
+    }
+    return trim(out)
+}
+
+func formatError(e: Json) string {
+    count := e.get("error_count").kind() == "number" ? e.num("error_count") : 0
+    avg := e.get("time_per_query").kind() == "number" ? (", avg " + fixed(e.num("time_per_query"), 1) + " ms") : ""
+    return trim(e.text("started_at") + "  ERROR  x" + count + avg + "  " + oneLine(e.text("error_message")))
+}
+
+func formatAnomaly(a: Json) string {
+    active := a.flag("active")
+    state := active ? "ACTIVE" : "resolved"
+    pStart := a.text("period_start") != "" ? a.text("period_start") : "?"
+    pEnd := active ? "now" : (a.text("period_end") != "" ? a.text("period_end") : "?")
+    window := pStart + " to " + pEnd
+    minutes := a.get("minutes_in_violation").kind() == "number" ? a.num("minutes_in_violation") : 0
+
+    corrs := a.rows("correlations")
+    var cause = ""
+    if corrs.length > 0 {
+        ordered := sorted(corrs, (x: Json, y: Json) => abs(y.num("r")) - abs(x.num("r")))
+        top := ordered[0]
+        sql := top.text("normalized_sql")
+        if sql != "" {
+            rVal := top.get("r").kind() == "number" ? top.num("r") : 0
+            cause = "  likely cause (r=" + fixed(rVal, 2) + "): " + oneLine(sql)
+        }
+    }
+    return a.text("period_start") + "  ANOMALY " + state + "  " + window + ", " + minutes + " min over baseline" + cause
+}
+
+export func fetchInsightsLog(cfg: Json, httpService: HttpHostServices, branchPath: string, params: Json) Json {
+    container := params.text("container") == "anomalies" ? "anomalies" : "query-errors"
+    rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 50
+    perPage := min(max(rawTail, 1), MAX_ROWS)
+
+    var lines: string[] = []
+    if container == "anomalies" {
+        path := appendQuery(branchPath + "/insights/anomalies", Json {
+            period: "1d",
+            per_page: "" + perPage
+        })
+        res := typedRestRequest(Json {
+            vendor: "PlanetScale",
+            url: cfg.text("baseUrl") + path,
+            errorPath: path,
+            method: "GET",
+            headers: cfg.get("headers"),
+            caCert: cfg.text("caCert"),
+            contentType: "with-body",
+            responseAs: "json"
+        }, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, error: res.text("error") }
+        }
+        items := res.get("body").kind() == "object" ? res.get("body").rows("data") : []
+        ordered := sorted(items, (a: Json, b: Json) => compareText(a.text("period_start"), b.text("period_start")))
+        for a in ordered {
+            lines.push(formatAnomaly(a))
+        }
+    } else {
+        path := appendQuery(branchPath + "/insights/errors", Json {
+            period: "1d",
+            per_page: "" + perPage,
+            sort: "lastRun",
+            dir: "desc"
+        })
+        res := typedRestRequest(Json {
+            vendor: "PlanetScale",
+            url: cfg.text("baseUrl") + path,
+            errorPath: path,
+            method: "GET",
+            headers: cfg.get("headers"),
+            caCert: cfg.text("caCert"),
+            contentType: "with-body",
+            responseAs: "json"
+        }, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, error: res.text("error") }
+        }
+        items := res.get("body").kind() == "object" ? res.get("body").rows("data") : []
+        for e in reversed(items) {
+            lines.push(formatError(e))
+        }
+    }
+
+    empty := container == "anomalies" ?
+        "No latency anomalies on this branch in the last day.\n" :
+        "No query errors on this branch in the last day.\n"
+    text := lines.length > 0 ? (join(lines, "\n") + "\n") : empty
+    return Json {
+        ok: true,
+        result: Json {
+            text,
+            containers: insightsLogContainers(),
+            activeContainer: container
+        }
+    }
+}

@@ -1,0 +1,140 @@
+import { indexBy } from "std/json"
+import { trim, len } from "std/str"
+import { max } from "std/math"
+import { reversed } from "std/collections"
+import { nullable, textOr } from "../../records"
+import { centreTree } from "../../hierarchy"
+
+// See client-core/tag-policy.ts. A move has to fit the entire subtree at
+// its new depth. Compute heights once, working back through the sorted tree.
+export func centreRows(centres: Json[], rules: Json[]) Json[] {
+    ordered := centreTree(centres)
+    var heights = Json {}
+    var counts = Json {}
+    var children = Json {}
+    for rule in rules {
+        id := rule.text("costCentreId")
+        counts = counts.set(id,counts.num(id)+1)
+    }
+    for entry in reversed(ordered) {
+        row := entry.get("node")
+        id := row.text("id")
+        parent := row.text("parentId")
+        if parent != "" && parent != id {
+            heights = heights.set(parent,max(heights.num(parent),heights.num(id)+1))
+            children = children.set(parent,children.num(parent)+1)
+        }
+    }
+    var rows: Json[] = []
+    for entry in ordered {
+        row := entry.get("node")
+        id := row.text("id")
+        kids := children.num(id)
+        total := counts.num(id)
+        label := (total == 0 ? "" : "" + total + (total == 1 ? " rule" : " rules")) +
+            (total > 0 && kids > 0 ? " · " : "") + (kids == 0 ? "" : "" + kids + (kids == 1 ? " child" : " children"))
+        rows.push(row.merge(Json { path: entry.text("path"), depth: entry.num("depth"), height: heights.num(id)+1, kids, total, label }))
+    }
+    return rows
+}
+
+export func parentProblem(byId: Json, subject: string, parent: string) string {
+    if parent != "" && !byId.get(parent).present() { return "Unknown parent cost centre." }
+    if subject != "" && !byId.get(subject).present() { return "Unknown cost centre." }
+    var cursor = parent
+    var seen = Json {}
+    for cursor != "" && !seen.flag(cursor) {
+        if cursor == subject { return "A cost centre cannot be moved inside itself or one of its own children." }
+        seen = seen.set(cursor,true)
+        cursor = byId.get(cursor).text("parentId")
+    }
+    depth := parent == "" ? 0 : byId.get(parent).num("depth")+1
+    height := subject == "" ? 1 : byId.get(subject).num("height")
+    return depth+height > 4 ? "Cost centres can be nested at most 4 levels deep." : ""
+}
+
+export func centreInput(rows: Json[], action: string, id: string, name: string, parent: string) Json {
+    byId := indexBy(rows,"id")
+    centre := byId.get(id)
+    if action != "add" && !centre.present() { return Json { error: "Unknown cost centre." } }
+    trimmed := action == "move" ? centre.text("name") : trim(name)
+    if trimmed == "" || len(trimmed) > 120 { return Json { error: "Enter a cost centre name of up to 120 characters." } }
+    var body = Json { name: trimmed }
+    if centre.text("description") != "" { body = body.set("description",centre.text("description")) }
+    // Omitting parentId leaves a renamed centre in place. Null moves it to the root.
+    if action != "rename" {
+        problem := parentProblem(byId,id,parent)
+        if problem != "" { return Json { error: problem } }
+        body = body.set("parentId",nullable(parent))
+    }
+    return Json { body, action, id, method: action == "add" ? "POST" : "PUT" }
+}
+
+export func centreRemoval(rows: Json[], row: Json) string {
+    var lines = "Delete cost centre \"" + row.text("name") + "\"?"
+    if row.num("kids") > 0 {
+        parent := row.text("parentId")
+        name := textOr(indexBy(rows,"id").get(parent).text("name"),"its parent")
+        destination := parent == "" ? "become top-level centres" : "move up under \"" + name + "\""
+        lines = lines + "\n\nIts " + row.num("kids") + " child centre(s) " + destination + ". They are not deleted."
+    }
+    if row.num("total") > 0 {
+        lines = lines + "\n\nIts " + row.num("total") + " allocation rule(s) are deleted. Their spend falls through to the next matching rule or \"Unallocated\"."
+    }
+    return lines + "\n\nNo spend history is deleted."
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertContains, assertEq } from "std/testing"
+
+    [test]
+    func cost_centres_count_children_and_rules_and_reject_cycles_or_over_deep_subtrees() {
+        centres := [
+            Json { id: "r", name: "Root", parentId: jsonValue(null) },
+            Json { id: "a", name: "A", parentId: "r", description: "Include support" },
+            Json { id: "b", name: "B", parentId: "a" },
+            Json { id: "c", name: "C", parentId: "b" },
+            Json { id: "s", name: "Second", parentId: jsonValue(null) },
+            Json { id: "d", name: "D", parentId: "s" }
+        ]
+        rules := [
+            Json { costCentreId: "a" },
+            Json { costCentreId: "a" },
+            Json { costCentreId: "b" }
+        ]
+        rows := centreRows(centres, rules)
+        var rowA = Json {}
+        for row in rows {
+            if row.text("id") == "a" { rowA = row }
+        }
+        assertEq(rowA.num("height"), 3)
+        assertEq(rowA.num("depth"), 1)
+        assertEq(rowA.num("kids"), 1)
+        assertEq(rowA.num("total"), 2)
+        assertEq(rowA.text("label"), "2 rules · 1 child")
+
+        assert(centreInput(rows, "add", "", " Platform ", "").get("body").equivalent(Json {
+            name: "Platform",
+            parentId: jsonValue(null)
+        }))
+        assert(centreInput(rows, "rename", "a", "Payments", "").get("body").equivalent(Json {
+            name: "Payments",
+            description: "Include support"
+        }))
+        assert(centreInput(rows, "move", "a", "", "").get("body").equivalent(Json {
+            name: "A",
+            description: "Include support",
+            parentId: jsonValue(null)
+        }))
+        assertEq(centreInput(rows, "move", "a", "", "s").get("body").text("parentId"), "s")
+        assertContains(centreInput(rows, "move", "a", "", "d").text("error"), "4 levels")
+        assertContains(centreInput(rows, "move", "r", "", "c").text("error"), "itself")
+        assertContains(centreInput(rows, "add", "", "Fifth", "c").text("error"), "4 levels")
+
+        removal := centreRemoval(rows, rowA)
+        assertContains(removal, "move up under \"Root\"")
+        assertContains(removal, "2 allocation rule(s)")
+    }
+}

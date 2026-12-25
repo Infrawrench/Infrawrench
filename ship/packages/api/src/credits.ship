@@ -1,0 +1,161 @@
+import { Dict, dict, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { max } from "std/math"
+import { jsonValue } from "std/json"
+import { isoFromMillis, isoMillis } from "std/time"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { timeOrNull } from "./auth"
+import { CostView, seesWhole } from "./cost_rows"
+import { rowsOrLog } from "./found"
+
+// Prepaid credit, and when it runs out at the rate it has been going down.
+
+const BURN_DAYS = 30
+// Less than this is an afternoon's spending, not a rate.
+const LEAST_DAYS = 3
+const DAY_MS = 86400000
+
+struct CreditReading {
+    at: number
+    remaining: number
+}
+
+struct CreditBurn {
+    // Null until there is enough to go by, which is not the same as 0.
+    perDay: Json
+    days: number
+    readings: number
+    topUps: number
+}
+
+// `readings` oldest first. What was added counts as a top-up, not as less spent.
+func burnOf(readings: CreditReading[]) CreditBurn {
+    if readings.length < 2 { return CreditBurn { perDay: jsonValue(null), days: 0, readings: readings.length, topUps: 0 } }
+    var spent = 0
+    var topUps = 0
+    var i = 1
+    for i < readings.length {
+        change := readings[i].remaining - readings[i - 1].remaining
+        if change < 0 { spent = spent - change }
+        if change > 0 { topUps = topUps + 1 }
+        i = i + 1
+    }
+    days := (readings[readings.length - 1].at - readings[0].at) / DAY_MS
+    return CreditBurn { perDay: days >= LEAST_DAYS ? jsonValue(spent / days) : jsonValue(null), days, readings: readings.length, topUps }
+}
+
+func runwayOf(remaining: number, burn: CreditBurn, expires: string, nowMs: number) Json {
+    ends := (days: number, byExpiry: bool) => Json { runwayDays: days, exhaustedAt: isoFromMillis(nowMs + days * DAY_MS), neverEmpties: false, limitedByExpiry: byExpiry }
+    open := (never: bool) => Json { runwayDays: jsonValue(null), exhaustedAt: jsonValue(null), neverEmpties: never, limitedByExpiry: false }
+    left := expires != "" ? max(0, (isoMillis(expires) - nowMs) / DAY_MS) : -1
+    if !burn.perDay.present() { return left >= 0 ? ends(left, true) : open(false) }
+    if remaining <= 0 { return ends(0, false) }
+    if burn.perDay.asNum() <= 0 { return left >= 0 ? ends(left, true) : open(true) }
+    lasts := remaining / burn.perDay.asNum()
+    return left >= 0 && left < lasts ? ends(left, true) : ends(lasts, false)
+}
+
+func urgencyOf(runway: Json) string {
+    if runway.flag("neverEmpties") { return "ok" }
+    if !runway.get("runwayDays").present() { return "unknown" }
+    days := runway.num("runwayDays")
+    return days <= 7 ? "critical" : days <= 30 ? "warning" : "ok"
+}
+
+func urgencyRank(urgency: string) number {
+    return match urgency { "critical" => 0, "warning" => 1, "unknown" => 2, _ => 3 }
+}
+
+export func creditBurndown(view: CostView, nowMs: number) Json {
+    args := [jsonValue(view.orgId)]
+    offers := dict<Json>()
+    for plugin in installedPlugins().values() {
+        if plugin.manifest.get("credits").kind() == "object" { offers.put(plugin.manifest.text("id"), plugin.manifest.get("credits")) }
+    }
+    accounts := dict<Json>()
+    for account in rowsOrLog(view.db, "[credits] accounts", "SELECT id, plugin_id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", args) {
+        if offers.has(account.text("plugin_id")) && seesWhole(view, account.text("id")) { accounts.put(account.text("id"), account) }
+    }
+
+    readings := dict<CreditReading[]>()
+    var none: CreditReading[] = []
+    for row in rowsOrLog(view.db, "[credits] readings", "SELECT account_id, pot_key, remaining, observed_at FROM account_credit_snapshots WHERE organization_id = $1 AND observed_at >= $2 ORDER BY observed_at", [args[0], jsonValue(isoFromMillis(nowMs - BURN_DAYS * DAY_MS))]) {
+        key := row.text("account_id") + ":" + row.text("pot_key")
+        var held: CreditReading[] = readings.has(key) ? readings.getOr(key, none) : []
+        held.push(CreditReading { at: isoMillis(row.text("observed_at")), remaining: row.num("remaining") })
+        readings.put(key, held)
+    }
+
+    known := dict<bool>()
+    var pots: Json[] = []
+    for row in rowsOrLog(view.db, "[credits] balances", "SELECT * FROM account_credit_balances WHERE organization_id = $1", args) {
+        id := row.text("account_id")
+        known.put(id, true)
+        if !accounts.has(id) { continue }
+        account := accounts.getOr(id, Json {})
+        offer := offers.getOr(account.text("plugin_id"), Json {})
+        burn := burnOf(readings.getOr(id + ":" + row.text("pot_key"), none))
+        runway := runwayOf(row.num("remaining"), burn, timeOrNull(row, "credit_expires_at").asText(), nowMs)
+        pots.push(Json {
+            accountId: id, accountName: account.text("display_name"), pluginId: account.text("plugin_id"),
+            capabilityLabel: offer.text("label") != "" ? offer.text("label") : "Credits",
+            topUpUrl: offer.text("topUpUrl") != "" ? offer.get("topUpUrl") : jsonValue(null),
+            potKey: row.text("pot_key"), label: row.text("label"), remaining: row.num("remaining"), currency: row.text("currency"),
+            granted: row.get("granted").present() ? jsonValue(row.num("granted")) : jsonValue(null),
+            creditExpiresAt: timeOrNull(row, "credit_expires_at"), observedAt: timeOrNull(row, "observed_at"),
+            burnPerDay: burn.perDay, burnSpanDays: burn.days, observations: burn.readings, topUps: burn.topUps
+        }.merge(runway).set("urgency", jsonValue(urgencyOf(runway))))
+    }
+    pots = sorted(pots, (a: Json, b: Json) => {
+        rank := urgencyRank(a.text("urgency")) - urgencyRank(b.text("urgency"))
+        if rank != 0 { return rank }
+        days := (pot: Json) => pot.get("runwayDays").present() ? pot.num("runwayDays") : 1000000000
+        return days(a) != days(b) ? days(a) - days(b) : compareLabels(a.text("accountName"), b.text("accountName"))
+    })
+
+    var failures: Json[] = []
+    for poll in rowsOrLog(view.db, "[credits] polls", "SELECT account_id, last_error, last_error_help_label, last_error_help_url, failure_count FROM account_credit_polls WHERE organization_id = $1", args) {
+        id := poll.text("account_id")
+        known.put(id, true)
+        if !accounts.has(id) || poll.text("last_error") == "" { continue }
+        text := (column: string) => poll.text(column) != "" ? poll.get(column) : jsonValue(null)
+        failures.push(Json {
+            accountId: id, accountName: accounts.getOr(id, Json {}).text("display_name"), pluginId: accounts.getOr(id, Json {}).text("plugin_id"),
+            "error": poll.text("last_error"), helpLabel: text("last_error_help_label"), helpUrl: text("last_error_help_url"), failureCount: poll.num("failure_count")
+        })
+    }
+    var pending: string[] = []
+    for id in accounts.keys() { if !known.has(id) { pending.push(id) } }
+    return Json { pots, failures, pendingAccountIds: pending, burnWindowDays: BURN_DAYS }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func readings(values: number[]) CreditReading[] {
+        var out: CreditReading[] = []
+        for v in values { out.push(CreditReading { at: out.length * DAY_MS, remaining: v }) }
+        return out
+    }
+
+    [test]
+    func a_top_up_does_not_hide_what_was_spent() {
+        burn := burnOf(readings([100, 90, 190, 170]))
+        assertEq(burn.perDay.asNum(), 10)
+        assertEq(burn.topUps, 1)
+        assert(!burnOf(readings([100, 50])).perDay.present(), "one day is not a rate")
+    }
+
+    [test]
+    func credit_runs_out_at_whichever_comes_first() {
+        burn := burnOf(readings([130, 120, 110, 100]))
+        assertEq(runwayOf(100, burn, "", 0).num("runwayDays"), 10)
+        sooner := runwayOf(100, burn, "1970-01-06T00:00:00.000Z", 0)
+        assertEq(sooner.num("runwayDays"), 5)
+        assert(sooner.flag("limitedByExpiry"), "the expiry is what ends it")
+        assertEq(urgencyOf(sooner), "critical")
+        assertEq(urgencyOf(runwayOf(0, burnOf(readings([0])), "", 0)), "unknown")
+        assertEq(urgencyOf(runwayOf(100, burnOf(readings([5, 5, 5, 5])), "", 0)), "ok")
+    }
+}

@@ -1,0 +1,119 @@
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite, floor } from "std/math"
+import { len, toLower, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { SqlDb } from "std/sql"
+import { wallMillis } from "std/time"
+import { emailConfigured } from "./deliver"
+import { Outcome, done, findRows, refused, rowsOrLog } from "./found"
+import { slackConfigured } from "./slack"
+
+// When and to whom a dashboard is sent.
+
+const MOST = 20
+const CHANNELS = "SELECT c.id, c.channel_name FROM slack_channels c JOIN slack_installations i ON i.id = c.installation_id WHERE c.organization_id = $1 AND i.deleted_at IS NULL ORDER BY c.channel_name"
+const WEBHOOKS = "SELECT id, label FROM msteams_webhooks WHERE organization_id = $1 ORDER BY label"
+
+// Where a schedule may send to. A webhook is named by its label: its address is
+// a secret.
+export func deliveryTargets(db: SqlDb, orgId: string) Json {
+    var slackChannels: Json[] = []
+    if slackConfigured() { for row in rowsOrLog(db, "Slack channels", CHANNELS, [jsonValue(orgId)]) { slackChannels.push(Json { id: row.get("id"), label: "#" + row.text("channel_name") }) } }
+    var teamsWebhooks: Json[] = []
+    for row in rowsOrLog(db, "Teams webhooks", WEBHOOKS, [jsonValue(orgId)]) { teamsWebhooks.push(Json { id: row.get("id"), label: row.get("label") }) }
+    return Json { slackChannels, teamsWebhooks, emailAvailable: emailConfigured() }
+}
+
+func isWhole(value: Json, least: number, most: number) bool {
+    return value.kind() == "number" && finite(value.asNum()) && floor(value.asNum()) == value.asNum() && value.asNum() >= least && value.asNum() <= most
+}
+
+func addressProblem(address: string) string {
+    if address == "" { return "Email address is required" }
+    if len(address) > 320 { return "That email address is too long" }
+    return testPattern("^[^\\s@,;]+@[^\\s@,;.]+(\\.[^\\s@,;.]+)+$", "", address) ? "" : "That doesn't look like an email address"
+}
+
+func textsOf(value: Json) string[] {
+    var out: string[] = []
+    if value.kind() == "array" { for one in value.list() { if !includes(out, one.asText()) { out.push(one.asText()) } } }
+    return out
+}
+
+// A schedule only sends to places somebody connected.
+func strangerIn(db: SqlDb, sql: string, orgId: string, ids: string[]) Outcome {
+    if ids.length == 0 { return done(jsonValue(false)) }
+    found := findRows(db, sql, [jsonValue(orgId)])
+    if found.problem != "" { return refused(500, "The schedule could not be saved.") }
+    var known: string[] = []
+    for row in found.rows { known.push(row.text("id")) }
+    for id in ids { if !includes(known, id) { return done(jsonValue(true)) } }
+    return done(jsonValue(false))
+}
+
+// The schedule a request asks for, with what it leaves out filled in.
+export func readSchedule(db: SqlDb, orgId: string, body: Json) Outcome {
+    if !includes(["daily", "weekly", "monthly"], body.text("cadence")) { return refused(400, "cadence must be one of: daily, weekly, monthly") }
+    sendDay := body.get("sendDay").present() ? body.get("sendDay") : jsonValue(1)
+    if !isWhole(sendDay, 1, 7) { return refused(400, "sendDay must be 1 (Monday) through 7 (Sunday)") }
+    sendDayOfMonth := body.get("sendDayOfMonth").present() ? body.get("sendDayOfMonth") : jsonValue(1)
+    if !isWhole(sendDayOfMonth, 1, 31) { return refused(400, "sendDayOfMonth must be 1 through 31 (31 clamps to the month's last day)") }
+    if !isWhole(body.get("hour"), 0, 23) { return refused(400, "hour must be an integer from 0 to 23") }
+    timezone := body.text("timezone")
+    if trim(timezone) == "" || !finite(wallMillis(0, timezone)) { return refused(400, "Unknown time zone: " + (body.get("timezone").exists() ? timezone : "undefined")) }
+    var emails: string[] = []
+    for sent in textsOf(body.get("emailRecipients")) {
+        address := toLower(trim(sent))
+        problem := addressProblem(address)
+        if problem != "" { return refused(400, problem) }
+        if !includes(emails, address) { emails.push(address) }
+    }
+    if emails.length > MOST { return refused(400, "At most " + MOST + " email recipients per schedule") }
+    slack := textsOf(body.get("slackChannelIds"))
+    if slack.length > MOST { return refused(400, "At most " + MOST + " Slack channels per schedule") }
+    strangeChannel := strangerIn(db, CHANNELS, orgId, slack)
+    if strangeChannel.problem != "" { return strangeChannel }
+    if strangeChannel.value.asBool() { return refused(400, "One or more Slack channels are unknown or their workspace was disconnected") }
+    teams := textsOf(body.get("teamsWebhookIds"))
+    if teams.length > MOST { return refused(400, "At most " + MOST + " Teams webhooks per schedule") }
+    strangeWebhook := strangerIn(db, WEBHOOKS, orgId, teams)
+    if strangeWebhook.problem != "" { return strangeWebhook }
+    if strangeWebhook.value.asBool() { return refused(400, "One or more Teams webhooks are unknown") }
+    if slack.length + teams.length + emails.length == 0 { return refused(400, "A schedule needs at least one destination; a Slack channel, a Teams webhook, or an email address") }
+    isOn := (key: string) => !(body.get(key).kind() == "boolean" && !body.flag(key))
+    return done(Json {
+        cadence: body.get("cadence"), sendDay, sendDayOfMonth, hour: body.get("hour"), timezone,
+        slackChannelIds: slack, teamsWebhookIds: teams, emailRecipients: emails, enabled: isOn("enabled"), attachPdf: isOn("attachPdf")
+    })
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+
+    [test]
+    func a_schedule_only_sends_to_connected_places() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        for sql in [
+            "CREATE TABLE slack_channels (id TEXT, channel_name TEXT, installation_id TEXT, organization_id TEXT)",
+            "CREATE TABLE slack_installations (id TEXT, deleted_at TEXT)",
+            "CREATE TABLE msteams_webhooks (id TEXT, label TEXT, organization_id TEXT)",
+            "INSERT INTO slack_installations VALUES ('live', NULL), ('gone', '2026-01-01')",
+            "INSERT INTO slack_channels VALUES ('c1', 'ops', 'live', 'o'), ('c2', 'old', 'gone', 'o')",
+        ] { _made := sqlExec(db, sql, []) }
+        base := Json { cadence: "weekly", hour: 8, timezone: "Europe/Paris" }
+        said := (more: Json) => readSchedule(db, "o", base.merge(more)).problem
+        assertEq(said(Json { slackChannelIds: ["c1"] }), "")
+        assertEq(said(Json { slackChannelIds: ["c1", "c2"] }), "One or more Slack channels are unknown or their workspace was disconnected")
+        assertEq(said(Json { teamsWebhookIds: ["w"] }), "One or more Teams webhooks are unknown")
+        assertEq(said(Json { emailRecipients: ["nobody"] }), "That doesn't look like an email address")
+        assertEq(said(Json { timezone: "Mars/Base" }), "Unknown time zone: Mars/Base")
+        saved := readSchedule(db, "o", base.merge(Json { emailRecipients: [" A@b.co ", "a@b.co"], attachPdf: false })).value
+        assertEq(saved.rows("emailRecipients").length, 1)
+        assertEq(saved.flag("attachPdf"), false)
+        assertEq(saved.flag("enabled"), true)
+    }
+}

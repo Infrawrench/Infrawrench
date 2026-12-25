@@ -1,0 +1,756 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join } from "std/str"
+import { finite } from "std/math"
+import { numberText } from "std/intl"
+import { sorted } from "std/collections"
+import {
+    formatBytes,
+    joinSubtitle,
+    pathEncode,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { codespaceStaleDays, seatIdleDays } from "./mappers"
+import { metricsWindowMs } from "./metrics"
+import { productLabel, skuLabel } from "./products"
+
+export func summaryKey() string { return "__summary__" }
+export func premiumKey() string { return "__premiumRequests__" }
+export func aiCreditKey() string { return "__aiCredits__" }
+export func seatBreakdownKey() string { return "__seatBreakdown__" }
+export func cachesKey() string { return "__caches__" }
+
+func asFiniteNumber(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" {
+        return finite(val.asNum()) ? val : jsonValue(null)
+    }
+    if val.kind() == "string" {
+        s := trim(val.asText())
+        if s == "" { return jsonValue(null) }
+        parsed := readJson(s)
+        if parsed.kind() == "number" && finite(parsed.asNum()) { return parsed }
+    }
+    return jsonValue(null)
+}
+
+func usd(val: Json) string {
+    n := asFiniteNumber(val)
+    if n.kind() != "number" { return "" }
+    return "$" + numberText(n.asNum(), "en-US", "", 2, 2)
+}
+
+func fmtNum(val: Json) string {
+    n := asFiniteNumber(val)
+    if n.kind() != "number" { return "" }
+    return numberText(n.asNum(), "en-US", "", 0, 2)
+}
+
+func kvRow(key: string, val: Json, copyable: bool) Json {
+    return Json { key, val, copyable }
+}
+
+func kvText(key: string, val: string, copyable: bool) Json {
+    return Json { key, val: jsonValue(val), copyable }
+}
+
+func kvList(rows: Json[]) Json {
+    var items: Json[] = []
+    for row in rows {
+        v := row.get("val")
+        var text = ""
+        if !v.present() || v.kind() == "null" {
+            text = ""
+        } else if v.kind() == "boolean" {
+            text = v.asBool() ? "Yes" : "No"
+        } else {
+            text = v.asText()
+        }
+        if text == "" { continue }
+        var item = Json { key: row.text("key"), value: text }
+        if row.flag("copyable") {
+            item = item.set("copyable", jsonValue(true))
+        }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func section(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func muted(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openLink(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json { type: "open-url", url }
+    }
+}
+
+func statusDot(status: string, label: string) Json {
+    return Json { kind: "status-dot", status, label }
+}
+
+export func ownerUrls(host: Json, owner: Json) Json {
+    slug := pathEncode(owner.text("slug"))
+    webUrl := host.text("webUrl")
+    if owner.text("kind") == "org" {
+        base := webUrl + "/organizations/" + slug + "/settings"
+        return Json {
+            billing: base + "/billing",
+            budgets: base + "/billing/budgets",
+            copilot: base + "/copilot/seat_management",
+            runners: base + "/actions/runners",
+            costCenters: base + "/billing"
+        }
+    }
+    base := webUrl + "/enterprises/" + slug
+    return Json {
+        billing: base + "/billing",
+        budgets: base + "/billing/budgets",
+        copilot: base + "/settings/copilot",
+        runners: base + "/settings/actions/runners",
+        costCenters: base + "/billing/cost_centers"
+    }
+}
+
+func renderModelTable(title: string, items: Json[], unit: string) Json {
+    ordered := sorted(items, (a: Json, b: Json) => b.num("grossQuantity") - a.num("grossQuantity"))
+    var rows: Json[] = []
+    for i in ordered {
+        m := i.text("model") != "" ? i.text("model") : skuLabel(i.text("sku"))
+        rows.push(Json {
+            cells: Json {
+                model: m,
+                quantity: fmtNum(i.get("grossQuantity")),
+                included: fmtNum(i.get("discountQuantity")),
+                net: usd(i.get("netAmount"))
+            }
+        })
+    }
+    return section(title, [
+        Json {
+            kind: "table",
+            columns: [
+                Json { key: "model", label: "Model", width: "wide" },
+                Json { key: "quantity", label: "Gross (" + unit + ")" },
+                Json { key: "included", label: "Included (" + unit + ")" },
+                Json { key: "net", label: "Net cost" }
+            ],
+            rows
+        }
+    ])
+}
+
+func renderBillingAccount(r: Json, host: Json, owner: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    summaryRaw := outs.text(summaryKey())
+    summary := summaryRaw != "" ? readJson(summaryRaw) : jsonValue(null)
+    premiumRaw := outs.text(premiumKey())
+    premium := premiumRaw != "" ? readJson(premiumRaw) : jsonValue(null)
+    creditsRaw := outs.text(aiCreditKey())
+    credits := creditsRaw != "" ? readJson(creditsRaw) : jsonValue(null)
+    seatsRaw := outs.text(seatBreakdownKey())
+    seats := seatsRaw != "" ? readJson(seatsRaw) : jsonValue(null)
+    urls := ownerUrls(host, owner)
+
+    var spendChildren: Json[] = [
+        kvList([
+            kvText("Net", usd(f.get("monthToDate")), false),
+            kvText("Gross", usd(f.get("grossToDate")), false),
+            kvText("Discounts and included usage", usd(f.get("discountToDate")), false)
+        ])
+    ]
+    if summary.kind() == "array" && summary.list().length > 0 {
+        ordered := sorted(summary.list(), (a: Json, b: Json) => b.num("grossAmount") - a.num("grossAmount"))
+        var rows: Json[] = []
+        for i in ordered {
+            skuLbl := skuLabel(i.text("sku"))
+            rows.push(Json {
+                cells: Json {
+                    product: productLabel(i.text("product"), i.text("sku")),
+                    sku: skuLbl != "" ? skuLbl : i.text("sku"),
+                    quantity: trim(fmtNum(i.get("grossQuantity")) + " " + i.text("unitType")),
+                    gross: usd(i.get("grossAmount")),
+                    discount: usd(i.get("discountAmount")),
+                    net: usd(i.get("netAmount"))
+                }
+            })
+        }
+        spendChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "product", label: "Product" },
+                Json { key: "sku", label: "SKU", width: "wide" },
+                Json { key: "quantity", label: "Quantity" },
+                Json { key: "gross", label: "Gross" },
+                Json { key: "discount", label: "Discount" },
+                Json { key: "net", label: "Net" }
+            ],
+            rows
+        })
+    } else {
+        spendChildren.push(muted("No usage is billed yet this month, or the token cannot read billing usage. Run Check credentials to see which."))
+    }
+
+    acctTitle := f.text("kind") == "Enterprise" ? "Enterprise" : "Organization"
+    nameVal := f.text("name") != "" ? f.text("name") : r.text("displayName")
+    var sections: Json[] = [
+        section(acctTitle, [
+            kvList([
+                kvText("Name", nameVal, false),
+                kvRow("Slug", f.get("slug"), true),
+                kvRow("Plan", f.get("plan"), false),
+                kvText("Host", host.text("host"), false)
+            ])
+        ]),
+        section("Spend this month", spendChildren)
+    ]
+
+    if premium.kind() == "array" && premium.list().length > 0 {
+        sections.push(renderModelTable("Premium requests by model this month", premium.list(), "requests"))
+    }
+    if credits.kind() == "array" && credits.list().length > 0 {
+        sections.push(renderModelTable("AI credits by model this month", credits.list(), "credits"))
+    }
+    if seats.kind() == "object" {
+        sections.push(section("Copilot seats", [
+            kvList([
+                kvText("Total", fmtNum(seats.get("total")), false),
+                kvText("Active this cycle", fmtNum(seats.get("active_this_cycle")), false),
+                kvText("Inactive this cycle", fmtNum(seats.get("inactive_this_cycle")), false),
+                kvText("Added this cycle", fmtNum(seats.get("added_this_cycle")), false),
+                kvText("Pending cancellation", fmtNum(seats.get("pending_cancellation")), false),
+                kvText("Pending invitation", fmtNum(seats.get("pending_invitation")), false)
+            ])
+        ]))
+    }
+    if f.get("cacheSizeGb").present() && f.get("cacheSizeGb").kind() != "null" {
+        sections.push(section("Actions cache", [
+            kvList([kvText("Total size", fmtNum(f.get("cacheSizeGb")) + " GB", false)])
+        ]))
+    }
+
+    schema := Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([f.text("kind"), host.flag("dataResidency") ? host.text("host") : ""]),
+        status: statusDot("healthy", f.text("kind") != "" ? f.text("kind") : "GitHub"),
+        sections,
+        headerActions: [openLink("Open billing in GitHub", urls.text("billing"))]
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, r.text("resourceTypeId"), metricsWindowMs())
+}
+
+func seatStatusInfo(f: Json) Json {
+    cancelDate := f.text("pendingCancellationDate")
+    if cancelDate != "" {
+        return Json { status: "info", label: "Cancels " + cancelDate }
+    }
+    if f.get("idle").kind() == "boolean" && f.flag("idle") {
+        return Json { status: "degraded", label: "Idle" }
+    }
+    return Json { status: "healthy", label: "Active" }
+}
+
+func renderCopilotSeat(r: Json, host: Json, owner: Json) Json {
+    f := r.get("fields")
+    s := seatStatusInfo(f)
+    viaTeam := f.text("assigningTeam")
+    pending := f.text("pendingCancellationDate") != ""
+    priceText := f.get("monthlyPrice").kind() == "number" ? usd(f.get("monthlyPrice")) + " / month" : ""
+    lastAct := f.text("lastActivityAt") != "" ? f.text("lastActivityAt") : "Never"
+
+    var actChildren: Json[] = [
+        kvList([
+            kvText("Last activity", lastAct, false),
+            kvRow("Editor", f.get("lastActivityEditor"), false),
+            kvRow("Last authenticated", f.get("lastAuthenticatedAt"), false),
+            kvText("Days since activity", fmtNum(f.get("idleDays")), false)
+        ])
+    ]
+    if f.get("idle").kind() == "boolean" && f.flag("idle") {
+        actChildren.push(muted("No Copilot activity for " + seatIdleDays() + " days or more. Removing the seat stops the charge from the next billing cycle."))
+    }
+    if viaTeam != "" {
+        actChildren.push(muted("This seat comes from membership of the " + viaTeam + " team. Removing it here only works for seats assigned directly; otherwise remove the user from the team or the team from Copilot."))
+    }
+
+    var headerActions: Json[] = []
+    if !pending {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Remove seat",
+            variant: "danger",
+            action: Json {
+                type: "plugin-action",
+                actionId: "remove-seat",
+                confirmMessage: "Remove " + r.text("displayName") + "'s Copilot seat? They keep access until the end of the current billing cycle, then lose it, and the seat stops being billed.",
+                successMessage: "Seat set to cancel at the end of the billing cycle.",
+                destructive: true
+            }
+        })
+    }
+    headerActions.push(openLink("Manage seats in GitHub", ownerUrls(host, owner).text("copilot")))
+
+    planType := f.text("planType")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Copilot seat", planType != "" ? planType + " plan" : ""]),
+        status: statusDot(s.text("status"), s.text("label")),
+        sections: [
+            section("Seat", [
+                kvList([
+                    kvRow("User", f.get("login"), true),
+                    kvRow("Name", f.get("name"), false),
+                    kvRow("Plan", f.get("planType"), false),
+                    kvRow("Organization", f.get("organization"), false),
+                    kvText("Assigned through team", viaTeam, false),
+                    kvRow("Assigned", f.get("createdAt"), false),
+                    kvText("Seat price", priceText, false),
+                    kvRow("Cancels on", f.get("pendingCancellationDate"), false)
+                ])
+            ]),
+            section("Activity", actChildren)
+        ],
+        headerActions
+    }
+}
+
+func hostedRunnerStatus(status: string) string {
+    if status == "Ready" { return "healthy" }
+    if status == "Provisioning" { return "provisioning" }
+    if status == "Stuck" { return "error" }
+    if status == "Shutdown" || status == "Deleting" { return "unknown" }
+    return "info"
+}
+
+func renderHostedRunner(r: Json, host: Json, owner: Json) Json {
+    f := r.get("fields")
+    sku := f.text("sku")
+    memText := f.get("memoryGb").kind() == "number" ? fmtNum(f.get("memoryGb")) + " GB" : ""
+    stoText := f.get("storageGb").kind() == "number" ? fmtNum(f.get("storageGb")) + " GB" : ""
+    statusStr := f.text("status")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Larger runner", f.text("platform"), f.text("size")]),
+        status: statusDot(hostedRunnerStatus(statusStr), statusStr != "" ? statusStr : "Runner"),
+        sections: [
+            section("Runner", [
+                kvList([
+                    kvRow("Name", f.get("name"), false),
+                    kvRow("Platform", f.get("platform"), false),
+                    kvRow("Image", f.get("image"), false),
+                    kvRow("Runner group", f.get("runnerGroupId"), false),
+                    kvText("Maximum concurrent jobs", fmtNum(f.get("maximumRunners")), false),
+                    kvRow("Static public IP", f.get("enableStaticIp"), false),
+                    kvRow("Last active", f.get("lastActiveOn"), false)
+                ])
+            ]),
+            section("Machine", [
+                kvList([
+                    kvRow("Size", f.get("size"), false),
+                    kvText("CPU cores", fmtNum(f.get("cpuCores")), false),
+                    kvText("Memory", memText, false),
+                    kvText("Storage", stoText, false)
+                ])
+            ]),
+            section("Cost", [
+                kvList([
+                    kvText("Billing SKU", sku != "" ? skuLabel(sku) + " (" + sku + ")" : "", false),
+                    kvText("Price per minute", usd(f.get("pricePerMinute")), false),
+                    kvText("SKU spend this month", usd(f.get("skuMonthToDate")), false)
+                ]),
+                muted("Larger runners bill per minute of job time; an idle runner costs nothing. Spend is reported per SKU, so runners of the same size share this figure.")
+            ])
+        ],
+        headerActions: [openLink("Open runners in GitHub", ownerUrls(host, owner).text("runners"))]
+    }
+}
+
+func renderRunner(r: Json, host: Json, owner: Json) Json {
+    f := r.get("fields")
+    online := f.text("status") == "online"
+    busy := f.get("busy").kind() == "boolean" && f.flag("busy")
+    dotStatus := online ? (busy ? "info" : "healthy") : "error"
+    dotLabel := online ? (busy ? "Busy" : "Idle") : "Offline"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Self-hosted runner", f.text("os")]),
+        status: statusDot(dotStatus, dotLabel),
+        sections: [
+            section("Runner", [
+                kvList([
+                    kvRow("Name", f.get("name"), false),
+                    kvRow("OS", f.get("os"), false),
+                    kvRow("Status", f.get("status"), false),
+                    kvRow("Busy", f.get("busy"), false),
+                    kvRow("Labels", f.get("labels"), false),
+                    kvRow("Ephemeral", f.get("ephemeral"), false),
+                    kvRow("Runner group", f.get("runnerGroupId"), false),
+                    kvRow("Version", f.get("version"), false)
+                ])
+            ])
+        ],
+        headerActions: [openLink("Open runners in GitHub", ownerUrls(host, owner).text("runners"))]
+    }
+}
+
+func renderActionsCache(r: Json, host: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    cachesRaw := outs.text(cachesKey())
+    caches := cachesRaw != "" ? readJson(cachesRaw) : jsonValue(null)
+    repo := f.text("repository")
+    count := f.get("cacheCount").kind() == "number" ? f.num("cacheCount") : 0
+
+    var sections: Json[] = [
+        section("Usage", [
+            kvList([
+                kvText("Repository", repo, true),
+                kvText("Active caches", fmtNum(jsonValue(count)), false),
+                kvRow("Size", f.get("size"), false)
+            ]),
+            muted("Each repository gets 10 GB of cache storage (unless you buy more) before the oldest caches are evicted. Deleting caches frees space at once; workflows rebuild what they need.")
+        ])
+    ]
+
+    if caches.kind() == "array" && caches.list().length > 0 {
+        var rows: Json[] = []
+        for c in caches.list() {
+            cKey := c.text("key")
+            cIdVal := c.get("id")
+            cIdStr := cIdVal.present() && cIdVal.kind() != "null" ? cIdVal.asText() : ""
+            cBytes := c.get("size_in_bytes").kind() == "number" ? c.num("size_in_bytes") : 0
+            rows.push(Json {
+                cells: Json {
+                    key: cKey,
+                    ref: c.text("ref"),
+                    size: formatBytes(cBytes),
+                    lastUsed: c.text("last_accessed_at"),
+                    delete: Json {
+                        kind: "action",
+                        label: "Delete",
+                        variant: "danger",
+                        action: Json {
+                            type: "plugin-action",
+                            actionId: "delete-cache:" + cIdStr,
+                            confirmMessage: "Delete the cache \"" + cKey + "\"?",
+                            successMessage: "Cache deleted.",
+                            destructive: true
+                        }
+                    }
+                }
+            })
+        }
+        sections.push(section("Largest caches", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "key", label: "Key", width: "wide", mono: true },
+                    Json { key: "ref", label: "Ref" },
+                    Json { key: "size", label: "Size" },
+                    Json { key: "lastUsed", label: "Last used" },
+                    Json { key: "delete", label: "", width: "narrow" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    var headerActions: Json[] = []
+    if count > 0 {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Delete all caches",
+            variant: "danger",
+            action: Json {
+                type: "plugin-action",
+                actionId: "delete-all-caches",
+                confirmMessage: "Delete all " + fmtNum(jsonValue(count)) + " Actions caches in " + repo + "? Workflows will rebuild them on their next run.",
+                successMessage: "Caches deleted.",
+                destructive: true
+            }
+        })
+    }
+    headerActions.push(openLink("Open caches in GitHub", host.text("webUrl") + "/" + repo + "/actions/caches"))
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Actions cache", f.text("size")]),
+        status: statusDot("info", fmtNum(jsonValue(count)) + " caches"),
+        sections,
+        headerActions
+    }
+}
+
+func codespaceStatus(state: string) string {
+    if state == "Available" { return "healthy" }
+    if state == "Starting" || state == "Provisioning" || state == "Queued" || state == "Created" ||
+        state == "Rebuilding" || state == "Updating" || state == "Exporting" || state == "ShuttingDown" {
+        return "provisioning"
+    }
+    if state == "Failed" || state == "Unavailable" { return "error" }
+    if state == "Shutdown" || state == "Archived" { return "unknown" }
+    return "info"
+}
+
+func renderCodespace(r: Json) Json {
+    f := r.get("fields")
+    state := f.text("state")
+    running := state == "Available" || state == "Starting" || state == "Rebuilding"
+    webUrl := r.get("resolvedOutputs").text("webUrl")
+    timeoutText := f.get("idleTimeoutMinutes").kind() == "number"
+        ? fmtNum(f.get("idleTimeoutMinutes")) + " minutes"
+        : ""
+
+    var idleChildren: Json[] = [
+        kvList([
+            kvRow("Last used", f.get("lastUsedAt"), false),
+            kvText("Days since use", fmtNum(f.get("idleDays")), false),
+            kvText("Idle timeout", timeoutText, false),
+            kvRow("Auto-deletes", f.get("retentionExpiresAt"), false)
+        ])
+    ]
+    if f.get("stale").kind() == "boolean" && f.flag("stale") {
+        idleChildren.push(muted("Not used for " + codespaceStaleDays() + " days or more. A stopped codespace keeps billing for storage until it is deleted."))
+    }
+
+    var headerActions: Json[] = []
+    if running {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Stop",
+            action: Json {
+                type: "plugin-action",
+                actionId: "stop",
+                confirmMessage: "Stop " + r.text("displayName") + "? Unsaved work in open editors may be lost; files on disk are kept.",
+                successMessage: "Codespace stopping."
+            }
+        })
+    }
+    if webUrl != "" {
+        headerActions.push(openLink("Open in GitHub", webUrl))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Codespace", f.text("repository")]),
+        status: statusDot(codespaceStatus(state), state != "" ? state : "Codespace"),
+        sections: [
+            section("Codespace", [
+                kvList([
+                    kvRow("Owner", f.get("owner"), false),
+                    kvRow("Billed to", f.get("billableOwner"), false),
+                    kvRow("Repository", f.get("repository"), false),
+                    kvText("State", state, false),
+                    kvRow("Location", f.get("location"), false),
+                    kvRow("Dev container", f.get("devcontainerPath"), false),
+                    kvRow("Created", f.get("createdAt"), false),
+                    kvRow("Codespace ID", f.get("codespaceName"), true)
+                ])
+            ]),
+            section("Machine", [
+                kvList([
+                    kvRow("Machine type", f.get("machine"), false),
+                    kvText("CPUs", fmtNum(f.get("cpus")), false),
+                    kvRow("Memory", f.get("memory"), false),
+                    kvRow("Storage", f.get("storage"), false)
+                ])
+            ]),
+            section("Idle", idleChildren)
+        ],
+        headerActions
+    }
+}
+
+func renderBudget(r: Json, host: Json, owner: Json) Json {
+    f := r.get("fields")
+    hasPct := f.get("percentUsed").kind() == "number"
+    pct := hasPct ? f.num("percentUsed") : 0
+    dotStatus := !hasPct ? "info" : (pct >= 100 ? "error" : (pct >= 80 ? "degraded" : "healthy"))
+    dotLabel := hasPct ? fmtNum(jsonValue(pct)) + "% used" : "Budget"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Budget", f.text("scope"), f.text("entity")]),
+        status: statusDot(dotStatus, dotLabel),
+        sections: [
+            section("Budget", [
+                kvList([
+                    kvRow("Product or SKU", f.get("product"), false),
+                    kvRow("ID", f.get("productSku"), true),
+                    kvRow("Type", f.get("budgetType"), false),
+                    kvRow("Scope", f.get("scope"), false),
+                    kvRow("Applies to", f.get("entity"), false),
+                    kvText("Amount", usd(f.get("budgetAmount")), false),
+                    kvRow("Stop usage when exceeded", f.get("preventFurtherUsage"), false),
+                    kvRow("Expires", f.get("expiresAt"), false)
+                ])
+            ]),
+            section("This month", [
+                kvList([
+                    kvText("Spent", usd(f.get("spentThisMonth")), false),
+                    kvText("Used", hasPct ? fmtNum(jsonValue(pct)) + "%" : "", false)
+                ]),
+                muted("Spend is this month's net usage for the budget's product or SKU within its scope, from the usage report. GitHub's own figure can lag by a few hours.")
+            ]),
+            section("Alerts", [
+                kvList([
+                    kvRow("Send alerts", f.get("willAlert"), false),
+                    kvRow("Recipients", f.get("alertRecipients"), false)
+                ])
+            ])
+        ],
+        headerActions: [openLink("Open budgets in GitHub", ownerUrls(host, owner).text("budgets"))]
+    }
+}
+
+func renderCostCenter(r: Json, host: Json, owner: Json) Json {
+    f := r.get("fields")
+    state := f.text("state")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Cost center", state]),
+        status: statusDot(state == "deleted" ? "unknown" : "healthy", state != "" ? state : "Cost center"),
+        sections: [
+            section("Cost center", [
+                kvList([
+                    kvRow("Name", f.get("name"), false),
+                    kvRow("State", f.get("state"), false),
+                    kvText("Net spend this month", usd(f.get("monthToDate")), false),
+                    kvRow("Draws from AI credit pool", f.get("aiCreditPoolEnabled"), false),
+                    kvRow("Azure subscription", f.get("azureSubscription"), true)
+                ])
+            ]),
+            section("Members", [
+                kvList([
+                    kvRow("Users", f.get("users"), false),
+                    kvRow("Organizations", f.get("organizations"), false),
+                    kvRow("Repositories", f.get("repositories"), false),
+                    kvRow("Enterprise teams", f.get("enterpriseTeams"), false)
+                ]),
+                muted("Usage by these members is billed to this cost centre. Edit the lists to move members in or out.")
+            ])
+        ],
+        headerActions: [openLink("Open cost centers in GitHub", ownerUrls(host, owner).text("costCenters"))]
+    }
+}
+
+func renderDeployKey(r: Json, host: Json) Json {
+    f := r.get("fields")
+    repo := f.text("repository")
+    write := f.get("writeAccess").kind() == "boolean" && f.flag("writeAccess")
+    disabled := f.get("enabled").kind() == "boolean" && !f.flag("enabled")
+    dotStatus := disabled ? "unknown" : (write ? "info" : "healthy")
+    dotLabel := disabled ? "Disabled by policy" : (write ? "Read and write" : "Read only")
+
+    var headerActions: Json[] = []
+    if repo != "" {
+        var encSegs: string[] = []
+        for seg in split(repo, "/") {
+            encSegs.push(pathEncode(seg))
+        }
+        headerActions.push(openLink(
+            "Open deploy keys in GitHub",
+            host.text("webUrl") + "/" + join(encSegs, "/") + "/settings/keys"
+        ))
+    }
+
+    title := f.text("title") != "" ? f.text("title") : r.text("displayName")
+    return Json {
+        title,
+        subtitle: joinSubtitle(["Deploy key", repo]),
+        status: statusDot(dotStatus, dotLabel),
+        sections: [
+            section("Deploy key", [
+                kvList([
+                    kvRow("Title", f.get("title"), false),
+                    kvText("Repository", repo, true),
+                    kvRow("Key type", f.get("keyType"), false),
+                    kvRow("Write access", f.get("writeAccess"), false),
+                    kvRow("Verified", f.get("verified"), false),
+                    kvRow("Enabled", f.get("enabled"), false),
+                    kvRow("Added by", f.get("addedBy"), false),
+                    kvRow("Last used", f.get("lastUsed"), false),
+                    kvRow("Created", f.get("createdAt"), false)
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderMemberSshKey(r: Json, host: Json) Json {
+    f := r.get("fields")
+    login := f.text("login")
+    var headerActions: Json[] = []
+    if login != "" {
+        headerActions.push(openLink("Open profile in GitHub", host.text("webUrl") + "/" + pathEncode(login)))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Member SSH key", f.text("keyType")]),
+        sections: [
+            section("SSH key", [
+                kvList([
+                    kvText("Member", login, false),
+                    kvRow("Key type", f.get("keyType"), false),
+                    kvRow("Fingerprint", f.get("fingerprint"), true)
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+export func renderGitHubDetail(r: Json, host: Json, owner: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    if typeId == "billing-account" { return renderBillingAccount(r, host, owner, resourceTypes) }
+    if typeId == "copilot-seat" { return renderCopilotSeat(r, host, owner) }
+    if typeId == "hosted-runner" { return renderHostedRunner(r, host, owner) }
+    if typeId == "runner" { return renderRunner(r, host, owner) }
+    if typeId == "actions-cache" { return renderActionsCache(r, host) }
+    if typeId == "codespace" { return renderCodespace(r) }
+    if typeId == "budget" { return renderBudget(r, host, owner) }
+    if typeId == "cost-center" { return renderCostCenter(r, host, owner) }
+    if typeId == "deploy-key" { return renderDeployKey(r, host) }
+    if typeId == "member-ssh-key" { return renderMemberSshKey(r, host) }
+
+    fields := r.get("fields")
+    var rows: Json[] = []
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            rows.push(kvRow(k, fields.get(k), false))
+        }
+    }
+    return Json {
+        title: r.text("displayName"),
+        sections: [section("Details", [kvList(rows)])]
+    }
+}
+
+export func renderGitHubSidebar(r: Json) Json {
+    f := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    if typeId == "copilot-seat" {
+        s := seatStatusInfo(f)
+        return Json { id: r.text("id"), label: r.text("displayName"), status: statusDot(s.text("status"), s.text("label")) }
+    }
+    if typeId == "hosted-runner" {
+        st := f.text("status")
+        return Json { id: r.text("id"), label: r.text("displayName"), status: statusDot(hostedRunnerStatus(st), st) }
+    }
+    if typeId == "runner" {
+        st := f.text("status")
+        return Json { id: r.text("id"), label: r.text("displayName"), status: statusDot(st == "online" ? "healthy" : "error", st) }
+    }
+    if typeId == "codespace" {
+        st := f.text("state")
+        return Json { id: r.text("id"), label: r.text("displayName"), status: statusDot(codespaceStatus(st), st) }
+    }
+    return Json { id: r.text("id"), label: r.text("displayName") }
+}

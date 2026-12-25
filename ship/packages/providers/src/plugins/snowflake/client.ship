@@ -1,0 +1,1395 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toUpper, toLower, split, join, startsWith, substring, len } from "std/str"
+import { floor, round, max, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { Dict, dict, includes } from "std/collections"
+import {
+    decodePromptArgs,
+    externalIdOf,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { parseAccount, snowsightUrl } from "./account"
+import {
+    ident,
+    isNotAuthorized,
+    isPrivilegeDenied,
+    literal,
+    numVal,
+    qualified,
+    runSql,
+    strVal
+} from "./api"
+import { parseCredential } from "./auth"
+import { warehouseSizes, findSize, parseRates } from "./catalog"
+import {
+    listSnowflakeBusinessMetricOptions,
+    runSnowflakeBusinessMetricSource
+} from "./business_metric_source"
+import { fetchSnowflakeCostData, summarizeMonth } from "./cost_data"
+import {
+    fetchAttribution,
+    fetchBalances,
+    fetchMonitorQuotas,
+    fetchWarehouseActivity,
+    monitorTriggers,
+    recommendWarehouse,
+    warehousesByMonitor
+} from "./insights"
+import {
+    decodeId,
+    encodeId,
+    makeInstance,
+    mapDatabase,
+    mapDynamicTable,
+    mapPipe,
+    mapResourceMonitor,
+    mapRole,
+    mapSchema,
+    mapTask,
+    mapUser,
+    mapWarehouse,
+    typeAccount,
+    typeDatabase,
+    typeDynamicTable,
+    typePipe,
+    typeResourceMonitor,
+    typeRole,
+    typeSchema,
+    typeTask,
+    typeUser,
+    typeWarehouse
+} from "./mappers"
+import {
+    accountMetricsWindowMs,
+    accountSeries,
+    databaseSeries,
+    rangeOrDefault,
+    warehouseMetricsWindowMs,
+    warehouseSeries
+} from "./metrics"
+import {
+    outInsights,
+    outMonitors,
+    outSummary,
+    outWarehouses,
+    renderSnowflakeDetail,
+    renderSnowflakeSidebar
+} from "./render"
+import {
+    reportUnreadPrefix,
+    showAcrossAccount,
+    showRecordLimit,
+    whole
+} from "./show"
+import {
+    listSnowflakeTargetOptions,
+    loadSnowflakeRows,
+    snowflakeSetupGuide
+} from "./warehouse_sink"
+
+const CACHE_TTL_MS = 1800000
+
+func schemaObjMeta(typeId: string) Json {
+    if typeId == typeTask() {
+        return Json { ok: true, show: "TASKS", sql: "TASK", pageable: true }
+    }
+    if typeId == typePipe() {
+        return Json { ok: true, show: "PIPES", sql: "PIPE", pageable: false }
+    }
+    if typeId == typeDynamicTable() {
+        return Json { ok: true, show: "DYNAMIC TABLES", sql: "DYNAMIC TABLE", pageable: true }
+    }
+    return Json { ok: false }
+}
+
+func mapSchemaObj(typeId: string, accountId: string, row: Json) Json {
+    if typeId == typeTask() { return mapTask(accountId, row) }
+    if typeId == typePipe() { return mapPipe(accountId, row, jsonValue(null)) }
+    return mapDynamicTable(accountId, row)
+}
+
+func dropKeywordFor(typeId: string) string {
+    if typeId == typeWarehouse() { return "WAREHOUSE" }
+    if typeId == typeDatabase() { return "DATABASE" }
+    if typeId == typeSchema() { return "SCHEMA" }
+    if typeId == typeResourceMonitor() { return "RESOURCE MONITOR" }
+    if typeId == typeRole() { return "ROLE" }
+    if typeId == typeTask() { return "TASK" }
+    if typeId == typePipe() { return "PIPE" }
+    if typeId == typeDynamicTable() { return "DYNAMIC TABLE" }
+    return ""
+}
+
+func withOutput(r: Json, key: string, value: Json) Json {
+    outs := r.get("resolvedOutputs").kind() == "object" ? r.get("resolvedOutputs") : Json {}
+    return r.set("resolvedOutputs", outs.set(key, jsonValue(value.encode())))
+}
+
+func cacheGet(cache: Dict<Json>, key: string) Json {
+    if !cache.has(key) { return Json { hit: false } }
+    entry := cache.getOr(key, Json {})
+    if entry.kind() == "object" && now() - entry.num("at") < CACHE_TTL_MS {
+        return Json { hit: true, value: entry.get("value") }
+    }
+    cache.remove(key)
+    return Json { hit: false }
+}
+
+func cachePut(cache: Dict<Json>, key: string, value: Json) void {
+    cache.put(key, Json { at: now(), value })
+    if cache.size() > 500 {
+        var oldestKey = ""
+        var oldestAt = 99999999999999
+        for k in cache.keys() {
+            at := cache.getOr(k, Json {}).num("at")
+            if at < oldestAt {
+                oldestAt = at
+                oldestKey = k
+            }
+        }
+        if oldestKey != "" { cache.remove(oldestKey) }
+    }
+}
+
+export func createSnowflakeClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    acctRes := parseAccount(credentials.text("account"))
+    if !acctRes.flag("ok") { return null }
+    account := acctRes.get("account")
+
+    user := trim(credentials.text("user"))
+    if user == "" { return null }
+
+    credRes := parseCredential(credentials.text("credential"))
+    if !credRes.flag("ok") { return null }
+    credential := credRes.get("credential")
+
+    caCert := credentials.text("caCert")
+    role := trim(credentials.text("role"))
+    warehouse := trim(credentials.text("warehouse"))
+    httpService := httpOf(services)
+    rates := parseRates(credentials)
+
+    var ctx = Json {
+        account,
+        credential,
+        user
+    }
+    if role != "" { ctx = ctx.set("role", jsonValue(role)) }
+    if warehouse != "" { ctx = ctx.set("warehouse", jsonValue(warehouse)) }
+    if caCert != "" { ctx = ctx.set("caCert", jsonValue(caCert)) }
+
+    cacheScope := account.text("host") + "|" + toUpper(user) + "|" + role + "|" + warehouse
+    authCache := dict<Json>()
+    detailCache := dict<Json>()
+
+    sql := (statement: string, opts: Json) => runSql(ctx, httpService, authCache, statement, opts)
+
+    rowsLimited := (statement: string) => {
+        res := sql(statement, Json { everyRow: true })
+        if !res.flag("ok") { return res }
+        rows := res.rows("rows")
+        if rows.length >= showRecordLimit() {
+            errJs := listTruncatedError("Snowflake", statement, rows.length, 0, showRecordLimit())
+            return Json { ok: false, rows: [], error: errJs.errorMessage(), isIncompleteList: true }
+        }
+        return res
+    }
+
+    optionalRows := (statement: string) => {
+        res := rowsLimited(statement)
+        if !res.flag("ok") && isPrivilegeDenied(res) {
+            return Json { ok: true, rows: [], error: "" }
+        }
+        return res
+    }
+
+    accountInstance := (accountId: string) => {
+        res := sql(
+            "SELECT CURRENT_ACCOUNT() AS LOCATOR, CURRENT_ACCOUNT_NAME() AS NAME,\n" +
+            "  CURRENT_ORGANIZATION_NAME() AS ORG, CURRENT_REGION() AS REGION, CURRENT_ROLE() AS ROLE,\n" +
+            "  CURRENT_WAREHOUSE() AS WAREHOUSE",
+            Json { everyRow: true }
+        )
+        if !res.flag("ok") { return res }
+        rows := res.rows("rows")
+        r := rows.length > 0 ? rows[0] : Json {}
+        nameRaw := strVal(r.get("name"))
+        name := nameRaw != "" ? nameRaw : account.text("display")
+        org := strVal(r.get("org"))
+        disp := org != "" ? toLower(org + "-" + name) : account.text("display")
+        inst := makeInstance(
+            accountId,
+            typeAccount(),
+            account.text("display"),
+            disp,
+            Json {
+                name,
+                organization: org,
+                accountLocator: strVal(r.get("locator")),
+                region: strVal(r.get("region")),
+                currentRole: strVal(r.get("role")),
+                currentWarehouse: strVal(r.get("warehouse"))
+            },
+            Json {
+                accountUrl: snowsightUrl(account),
+                accountLocator: strVal(r.get("locator"))
+            },
+            "",
+            ""
+        )
+        return Json { ok: true, resource: inst, error: "" }
+    }
+
+    acrossAccount := (accountId: string, typeId: string, objKeyword: string, depth: number, unpaged: bool) => {
+        return showAcrossAccount(
+            ctx,
+            httpService,
+            authCache,
+            objKeyword,
+            depth,
+            unpaged,
+            (scope: string[]) => reportUnreadPrefix(accountId + ":" + typeId + ":" + encodeId(scope) + ".")
+        )
+    }
+
+    showOne := (typeId: string, extId: string) => {
+        parts := decodeId(extId)
+        var statement = ""
+        if typeId == typeWarehouse() {
+            statement = "SHOW WAREHOUSES LIKE " + literal(parts[0])
+        } else if typeId == typeDatabase() {
+            statement = "SHOW DATABASES LIKE " + literal(parts[0])
+        } else if typeId == typeSchema() {
+            statement = "SHOW SCHEMAS LIKE " + literal(parts[1]) + " IN DATABASE " + ident(parts[0])
+        } else if typeId == typeResourceMonitor() {
+            statement = "SHOW RESOURCE MONITORS LIKE " + literal(parts[0])
+        } else if typeId == typeUser() {
+            statement = "SHOW USERS LIKE " + literal(parts[0])
+        } else if typeId == typeRole() {
+            statement = "SHOW ROLES LIKE " + literal(parts[0])
+        } else {
+            meta := schemaObjMeta(typeId)
+            if !meta.flag("ok") {
+                return Json { ok: false, row: null, error: "Snowflake plugin: unknown resource type \"" + typeId + "\"" }
+            }
+            statement = "SHOW " + meta.text("show") + " LIKE " + literal(parts[2]) + " IN SCHEMA " + qualified([parts[0], parts[1]])
+        }
+        res := rowsLimited(statement)
+        if !res.flag("ok") { return res }
+        wanted := parts[parts.length - 1]
+        for row in res.rows("rows") {
+            if strVal(row.get("name")) == wanted {
+                return Json { ok: true, row, error: "" }
+            }
+        }
+        return Json { ok: false, row: null, error: "Snowflake plugin: " + typeId + " \"" + join(parts, ".") + "\" not found" }
+    }
+
+    getLight := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        if typeId == typeAccount() { return accountInstance(accountId) }
+        oneRes := showOne(typeId, extId)
+        if !oneRes.flag("ok") { return oneRes }
+        row := oneRes.get("row")
+        if typeId == typeWarehouse() { return Json { ok: true, resource: mapWarehouse(accountId, row, jsonValue(null)) } }
+        if typeId == typeDatabase() { return Json { ok: true, resource: mapDatabase(accountId, row, jsonValue(null)) } }
+        if typeId == typeSchema() { return Json { ok: true, resource: mapSchema(accountId, row) } }
+        if typeId == typeResourceMonitor() {
+            whRes := rowsLimited("SHOW WAREHOUSES")
+            whRows := whRes.flag("ok") ? whRes.rows("rows") : []
+            byMon := warehousesByMonitor(whRows)
+            return Json {
+                ok: true,
+                resource: mapResourceMonitor(accountId, row, byMon.getOr(strVal(row.get("name")), []))
+            }
+        }
+        if typeId == typeUser() { return Json { ok: true, resource: mapUser(accountId, row) } }
+        if typeId == typeRole() { return Json { ok: true, resource: mapRole(accountId, row) } }
+        return Json { ok: true, resource: mapSchemaObj(typeId, accountId, row) }
+    }
+
+    accountSummary := () => {
+        cKey := cacheScope + "|summary"
+        hit := cacheGet(detailCache, cKey)
+        if hit.flag("hit") { return hit.get("value") }
+
+        nowIsoStr := isoFromMillis(now())
+        month := substring(nowIsoStr, 0, 7)
+        today := substring(nowIsoStr, 0, 10)
+
+        costRes := fetchSnowflakeCostData(ctx, httpService, authCache, rates, month + "-01", today)
+        balRes := fetchBalances(ctx, httpService, authCache)
+        attrRes := fetchAttribution(ctx, httpService, authCache, 30)
+        whRes := rowsLimited("SHOW WAREHOUSES")
+
+        var whFlags: Json[] = []
+        if whRes.flag("ok") {
+            for w in whRes.rows("rows") {
+                asVal := numVal(w.get("auto_suspend"))
+                recs := recommendWarehouse(
+                    Json {
+                        size: strVal(w.get("size")),
+                        autoSuspend: asVal.kind() == "number" ? asVal.asNum() : 0
+                    },
+                    jsonValue(null)
+                )
+                for rec in recs {
+                    whFlags.push(Json { warehouse: strVal(w.get("name")), title: rec.text("title") })
+                }
+            }
+        }
+
+        var summary = Json { warehouseFlags: whFlags }
+        if costRes.flag("ok") {
+            summary = summary.set("month", summarizeMonth(month, costRes))
+        } else {
+            summary = summary.set("monthError", jsonValue("Spend could not be read: " + costRes.text("error")))
+        }
+        if balRes.flag("ok") {
+            summary = summary.set("balances", balRes.get("balances"))
+        } else {
+            summary = summary.set("balanceError", jsonValue(balRes.text("error")))
+        }
+        if attrRes.flag("ok") {
+            summary = summary.set("attribution", attrRes.get("report"))
+        } else {
+            attrErr := attrRes.flag("notAuthorized")
+                ? "The connection's role cannot read SNOWFLAKE.ACCOUNT_USAGE.QUERY_ATTRIBUTION_HISTORY. Grant it the SNOWFLAKE database role USAGE_VIEWER (or IMPORTED PRIVILEGES on the SNOWFLAKE database)."
+                : "Attribution could not be read: " + attrRes.text("error")
+            summary = summary.set("attributionError", jsonValue(attrErr))
+        }
+
+        cachePut(detailCache, cKey, summary)
+        return summary
+    }
+
+    enrichWarehouse := (base: Json) => {
+        f := base.get("fields")
+        name := f.text("name")
+        actKey := cacheScope + "|activity|" + name
+        actHit := cacheGet(detailCache, actKey)
+        var actRes = Json {}
+        if actHit.flag("hit") {
+            actRes = Json { ok: true, activity: actHit.get("value") }
+        } else {
+            actRes = fetchWarehouseActivity(ctx, httpService, authCache, name, 14)
+            if actRes.flag("ok") {
+                cachePut(detailCache, actKey, actRes.get("activity"))
+            }
+        }
+        monRes := rowsLimited("SHOW RESOURCE MONITORS")
+
+        actObj := actRes.flag("ok") ? actRes.get("activity") : jsonValue(null)
+        autoSusp := f.get("autoSuspend").kind() == "number" ? f.num("autoSuspend") : 0
+        maxC := f.get("maxClusterCount").kind() == "number" ? f.num("maxClusterCount") : 1
+        recs := recommendWarehouse(
+            Json {
+                size: f.text("size"),
+                autoSuspend: autoSusp,
+                autoResume: f.flag("autoResume"),
+                maxClusterCount: maxC
+            },
+            actObj
+        )
+        var insights = Json { recommendations: recs }
+        var r = base
+        if actRes.flag("ok") {
+            insights = insights.set("activity", actObj)
+            r = r.set("fields", f.set("credits30d", jsonValue(round(actObj.num("credits") * 100) / 100)))
+        } else {
+            errText := actRes.flag("notAuthorized")
+                ? "Grant the connection's role the SNOWFLAKE database role USAGE_VIEWER to see load history and sizing advice."
+                : "Load history could not be read: " + actRes.text("error")
+            insights = insights.set("activityError", jsonValue(errText))
+        }
+        r = withOutput(r, outInsights(), insights)
+        var monNames: string[] = []
+        if monRes.flag("ok") {
+            for m in monRes.rows("rows") { monNames.push(strVal(m.get("name"))) }
+        }
+        return withOutput(r, outMonitors(), jsonValue(monNames))
+    }
+
+    enrichDatabase := (base: Json) => {
+        f := base.get("fields")
+        name := f.text("name")
+        dbKey := cacheScope + "|dbstorage|" + name
+        hit := cacheGet(detailCache, dbKey)
+        var row = Json {}
+        if hit.flag("hit") {
+            row = hit.get("value")
+        } else {
+            res := sql(
+                "SELECT AVERAGE_DATABASE_BYTES AS DB, AVERAGE_FAILSAFE_BYTES AS FAILSAFE\n" +
+                "FROM SNOWFLAKE.ACCOUNT_USAGE.DATABASE_STORAGE_USAGE_HISTORY\n" +
+                "WHERE DATABASE_NAME = " + literal(name) + " AND DELETED IS NULL\n" +
+                "ORDER BY USAGE_DATE DESC LIMIT 1",
+                Json {}
+            )
+            if !res.flag("ok") { return base }
+            rows := res.rows("rows")
+            if rows.length == 0 { return base }
+            row = rows[0]
+            cachePut(detailCache, dbKey, row)
+        }
+        var nextFields = f
+        dbVal := numVal(row.get("db"))
+        fsVal := numVal(row.get("failsafe"))
+        if dbVal.kind() == "number" { nextFields = nextFields.set("storageBytes", dbVal) }
+        if fsVal.kind() == "number" { nextFields = nextFields.set("failsafeBytes", fsVal) }
+        return base.set("fields", nextFields)
+    }
+
+    enrichPipe := (accountId: string, base: Json) => {
+        extId := externalIdOf(base.text("id"))
+        parts := decodeId(extId)
+        res := sql("SELECT SYSTEM$PIPE_STATUS(" + literal(qualified(parts)) + ") AS S", Json {})
+        if !res.flag("ok") { return base }
+        rows := res.rows("rows")
+        rawStr := rows.length > 0 ? strVal(rows[0].get("s")) : "{}"
+        parsed := readJson(rawStr != "" ? rawStr : "{}")
+        if parsed.kind() != "object" { return base }
+        oneRes := showOne(typePipe(), extId)
+        if !oneRes.flag("ok") { return base }
+        var statusObj = Json {}
+        if parsed.text("executionState") != "" {
+            statusObj = statusObj.set("executionState", parsed.get("executionState"))
+        }
+        if parsed.get("pendingFileCount").kind() == "number" {
+            statusObj = statusObj.set("pendingFileCount", parsed.get("pendingFileCount"))
+        }
+        if parsed.text("lastIngestedTimestamp") != "" {
+            statusObj = statusObj.set("lastIngested", parsed.get("lastIngestedTimestamp"))
+        }
+        return mapPipe(accountId, oneRes.get("row"), statusObj)
+    }
+
+    setWarehouse := (name: string, clause: string) => sql("ALTER WAREHOUSE " + ident(name) + " " + clause, Json {})
+
+    queryContext := (resourceId: string) => {
+        idParts := split(resourceId, ":")
+        typeId := idParts.length > 1 ? idParts[1] : ""
+        parts := typeId != "" ? decodeId(externalIdOf(resourceId)) : []
+        if typeId == typeWarehouse() && parts.length >= 1 {
+            return Json { warehouse: parts[0] }
+        }
+        if typeId == typeDatabase() && parts.length >= 1 {
+            return Json { database: parts[0] }
+        }
+        if (typeId == typeSchema() || typeId == typeTask() || typeId == typePipe() || typeId == typeDynamicTable()) && parts.length >= 2 {
+            return Json { database: parts[0], schema: parts[1] }
+        }
+        return Json {}
+    }
+
+    // -------------------------------------------------------------------------
+    // Client callbacks
+    // -------------------------------------------------------------------------
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        if typeId == typeAccount() {
+            res := accountInstance(accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(jsonValue([res.get("resource")]))
+        }
+        if typeId == typeWarehouse() {
+            res := rowsLimited("SHOW WAREHOUSES")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            var out: Json[] = []
+            for r in res.rows("rows") { out.push(mapWarehouse(accountId, r, jsonValue(null))) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == typeDatabase() {
+            res := whole(ctx, httpService, authCache, "SHOW DATABASES", false)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            var out: Json[] = []
+            for r in res.rows("rows") { out.push(mapDatabase(accountId, r, jsonValue(null))) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == typeSchema() {
+            res := acrossAccount(accountId, typeId, "SCHEMAS", 1, false)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            var out: Json[] = []
+            for r in res.rows("rows") {
+                if toUpper(strVal(r.get("name"))) == "INFORMATION_SCHEMA" { continue }
+                out.push(mapSchema(accountId, r))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == typeResourceMonitor() {
+            monRes := rowsLimited("SHOW RESOURCE MONITORS")
+            if !monRes.flag("ok") { return ClientReply.Err(monRes.text("error"), 0) }
+            whRes := optionalRows("SHOW WAREHOUSES")
+            if !whRes.flag("ok") { return ClientReply.Err(whRes.text("error"), 0) }
+            byMon := warehousesByMonitor(whRes.rows("rows"))
+            var out: Json[] = []
+            for r in monRes.rows("rows") {
+                out.push(mapResourceMonitor(accountId, r, byMon.getOr(strVal(r.get("name")), [])))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == typeUser() {
+            res := whole(ctx, httpService, authCache, "SHOW USERS", true)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            var out: Json[] = []
+            for r in res.rows("rows") { out.push(mapUser(accountId, r)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == typeRole() {
+            res := whole(ctx, httpService, authCache, "SHOW ROLES", false)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            var out: Json[] = []
+            for r in res.rows("rows") { out.push(mapRole(accountId, r)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        meta := schemaObjMeta(typeId)
+        if !meta.flag("ok") {
+            return ClientReply.Err("Snowflake plugin: unknown resource type \"" + typeId + "\"", 0)
+        }
+        res := acrossAccount(accountId, typeId, meta.text("show"), 2, !meta.flag("pageable"))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        var out: Json[] = []
+        for r in res.rows("rows") { out.push(mapSchemaObj(typeId, accountId, r)) }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        baseRes := getLight(typeId, resourceId, accountId)
+        if !baseRes.flag("ok") { return ClientReply.Err(baseRes.text("error"), 0) }
+        base := baseRes.get("resource")
+
+        if typeId == typeAccount() {
+            return ClientReply.Ok(withOutput(base, outSummary(), accountSummary()))
+        }
+        if typeId == typeWarehouse() {
+            return ClientReply.Ok(enrichWarehouse(base))
+        }
+        if typeId == typeDatabase() {
+            return ClientReply.Ok(enrichDatabase(base))
+        }
+        if typeId == typeResourceMonitor() {
+            whRes := rowsLimited("SHOW WAREHOUSES")
+            var whNames: string[] = []
+            if whRes.flag("ok") {
+                for w in whRes.rows("rows") { whNames.push(strVal(w.get("name"))) }
+            }
+            return ClientReply.Ok(withOutput(base, outWarehouses(), jsonValue(whNames)))
+        }
+        if typeId == typePipe() {
+            return ClientReply.Ok(enrichPipe(accountId, base))
+        }
+        return ClientReply.Ok(base)
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        res := getLight(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        r := res.get("resource")
+        resolved := r.get("resolvedOutputs").get(outputKey)
+        if resolved.present() { return ClientReply.Ok(jsonValue(resolved.asText())) }
+        field := r.get("fields").get(outputKey)
+        if field.present() { return ClientReply.Ok(jsonValue(field.asText())) }
+        return ClientReply.Err("Snowflake plugin: cannot resolve output \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        if rtId == typeAccount() { return ClientReply.Ok(jsonValue([])) }
+        res := getLight(rtId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        f := res.get("resource").get("fields")
+
+        if rtId == typeWarehouse() {
+            state := f.text("state")
+            running := f.get("running").present() ? f.text("running") : "0"
+            queuedNum := f.get("queued").kind() == "number" ? f.num("queued") : 0
+            queuedStr := f.get("queued").present() ? f.text("queued") : "0"
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    label: "State",
+                    value: toLower(state),
+                    variant: state == "STARTED" ? "status-healthy" : "default"
+                },
+                Json { label: "Size", value: f.text("size") },
+                Json { label: "Running", value: running },
+                Json {
+                    label: "Queued",
+                    value: queuedStr,
+                    variant: queuedNum > 0 ? "status-degraded" : "default"
+                }
+            ]))
+        }
+        if rtId == typeResourceMonitor() {
+            quota := f.get("creditQuota").kind() == "number" ? f.num("creditQuota") : 0
+            used := f.get("usedCredits").kind() == "number" ? f.num("usedCredits") : 0
+            hasPct := quota > 0
+            pct := hasPct ? round((used / quota) * 100) : 0
+            var variant = "default"
+            if hasPct {
+                if pct >= 100 {
+                    variant = "status-error"
+                } else if pct >= 80 {
+                    variant = "status-degraded"
+                } else {
+                    variant = "status-healthy"
+                }
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Used", value: fixed(used, 1) + " credits" },
+                Json {
+                    label: "Of quota",
+                    value: hasPct ? "" + pct + "%" : "No quota",
+                    variant
+                }
+            ]))
+        }
+        if rtId == typeTask() {
+            return ClientReply.Ok(jsonValue([Json { label: "State", value: f.text("state") }]))
+        }
+        if rtId == typeDynamicTable() {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "State", value: toLower(f.text("schedulingState")) },
+                Json { label: "Target lag", value: f.text("targetLag") }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        extId := externalIdOf(resourceId)
+        bucketOf := (ms: number) => floor(ms / CACHE_TTL_MS)
+
+        if rtId == typeWarehouse() {
+            name := decodeId(extId)[0]
+            tr := rangeOrDefault(timeRange, warehouseMetricsWindowMs())
+            cKey := cacheScope + "|wh|" + name + "|" + bucketOf(tr.num("startMs")) + "|" + bucketOf(tr.num("endMs"))
+            hit := cacheGet(detailCache, cKey)
+            if hit.flag("hit") { return ClientReply.Ok(hit.get("value")) }
+            res := warehouseSeries(ctx, httpService, authCache, name, tr)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            cachePut(detailCache, cKey, res.get("series"))
+            return ClientReply.Ok(res.get("series"))
+        }
+        if rtId == typeAccount() {
+            tr := rangeOrDefault(timeRange, accountMetricsWindowMs())
+            cKey := cacheScope + "|acct|" + bucketOf(tr.num("startMs")) + "|" + bucketOf(tr.num("endMs"))
+            hit := cacheGet(detailCache, cKey)
+            if hit.flag("hit") { return ClientReply.Ok(hit.get("value")) }
+            res := accountSeries(ctx, httpService, authCache, tr)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            cachePut(detailCache, cKey, res.get("series"))
+            return ClientReply.Ok(res.get("series"))
+        }
+        if rtId == typeDatabase() {
+            name := decodeId(extId)[0]
+            tr := rangeOrDefault(timeRange, accountMetricsWindowMs())
+            cKey := cacheScope + "|db|" + name + "|" + bucketOf(tr.num("startMs")) + "|" + bucketOf(tr.num("endMs"))
+            hit := cacheGet(detailCache, cKey)
+            if hit.flag("hit") { return ClientReply.Ok(hit.get("value")) }
+            res := databaseSeries(ctx, httpService, authCache, name, tr)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            cachePut(detailCache, cKey, res.get("series"))
+            return ClientReply.Ok(res.get("series"))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        res := fetchSnowflakeCostData(
+            ctx,
+            httpService,
+            authCache,
+            rates,
+            costRange.text("fromDate"),
+            costRange.text("toDate")
+        )
+        if !res.flag("ok") {
+            if isNotAuthorized(res) {
+                return ClientReply.Err("The connection's role cannot read Snowflake usage. Grant it the SNOWFLAKE database role USAGE_VIEWER (or IMPORTED PRIVILEGES on the SNOWFLAKE database) for estimated cost, or use a role with the organization usage views for billed cost.", 0)
+            }
+            return ClientReply.Err(res.text("error"), 0)
+        }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        res := fetchBalances(ctx, httpService, authCache)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("balances"))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        res := fetchMonitorQuotas(ctx, httpService, authCache)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("quotas"))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        var sizeOpts: Json[] = []
+        for s in warehouseSizes() {
+            c := s.num("credits")
+            sizeOpts.push(Json {
+                id: s.text("sql"),
+                label: s.text("show"),
+                description: "" + c + " credit" + (c == 1 ? "" : "s") + " per hour"
+            })
+        }
+
+        if typeId == typeWarehouse() {
+            var asOpts: Json[] = []
+            for s in [60, 300, 600, 1800, 3600] {
+                asOpts.push(Json { id: "" + s, label: s < 60 ? "" + s + " s" : "" + (s / 60) + " min" })
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "ANALYTICS_WH" },
+                    Json { key: "size", label: "Size", kind: "select", required: true, defaultValue: "XSMALL", options: sizeOpts },
+                    Json {
+                        key: "autoSuspend",
+                        label: "Auto-suspend",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "60",
+                        options: asOpts,
+                        description: "Suspend after this long with no queries. Every resume bills at least 60 seconds."
+                    },
+                    Json {
+                        key: "maxClusterCount",
+                        label: "Max clusters",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "1",
+                        minValue: 1,
+                        maxValue: 300,
+                        description: "Above 1 adds clusters when queries queue (Enterprise edition and up)."
+                    },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ]
+            })
+        }
+
+        if typeId == typeDatabase() {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "ANALYTICS" },
+                    Json {
+                        key: "transient",
+                        label: "Kind",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "Permanent", description: "Time Travel and 7 days of Fail-safe" },
+                            Json { id: "true", label: "Transient", description: "No Fail-safe, cheaper storage for data you can reload" }
+                        ]
+                    },
+                    Json {
+                        key: "retentionTime",
+                        label: "Time Travel retention (days)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "1",
+                        minValue: 0,
+                        maxValue: 90
+                    },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ]
+            })
+        }
+
+        if typeId == typeSchema() {
+            var fields: Json[] = []
+            if parentStr == "" {
+                dbRes := rowsLimited("SHOW DATABASES")
+                var dbOpts: Json[] = []
+                if dbRes.flag("ok") {
+                    for d in dbRes.rows("rows") {
+                        if testPattern("IMPORTED|APPLICATION", "i", strVal(d.get("kind"))) { continue }
+                        nm := strVal(d.get("name"))
+                        dbOpts.push(Json { id: nm, label: nm })
+                    }
+                }
+                fields.push(Json { key: "database", label: "Database", kind: "select", required: true, options: dbOpts })
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "STAGING" })
+            fields.push(Json {
+                key: "managedAccess",
+                label: "Access",
+                kind: "select",
+                required: true,
+                defaultValue: "false",
+                options: [
+                    Json { id: "false", label: "Standard", description: "Object owners grant access" },
+                    Json { id: "true", label: "Managed access", description: "Only the schema owner grants access" }
+                ]
+            })
+            fields.push(Json { key: "comment", label: "Comment", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == typeResourceMonitor() {
+            whRes := rowsLimited("SHOW WAREHOUSES")
+            var assignOpts: Json[] = [
+                Json { id: "", label: "Nothing yet" },
+                Json { id: "__account__", label: "The whole account" }
+            ]
+            if whRes.flag("ok") {
+                for w in whRes.rows("rows") {
+                    nm := strVal(w.get("name"))
+                    assignOpts.push(Json { id: nm, label: nm, description: "Warehouse" })
+                }
+            }
+            var freqOpts: Json[] = []
+            for v in ["MONTHLY", "WEEKLY", "DAILY", "YEARLY", "NEVER"] {
+                freqOpts.push(Json {
+                    id: v,
+                    label: substring(v, 0, 1) + toLower(substring(v, 1, len(v)))
+                })
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "MONTHLY_LIMIT" },
+                    Json { key: "creditQuota", label: "Credit quota", kind: "number", required: true, minValue: 1, description: "Credits allowed per interval." },
+                    Json { key: "frequency", label: "Resets", kind: "select", required: true, defaultValue: "MONTHLY", options: freqOpts },
+                    Json { key: "notifyAt", label: "Notify at (%)", kind: "text", required: false, defaultValue: "75,90", description: "Comma-separated percentages that send an email to account administrators." },
+                    Json { key: "suspendAt", label: "Suspend at (%)", kind: "number", required: false, defaultValue: "100", description: "Suspend assigned warehouses once running queries finish." },
+                    Json { key: "suspendImmediatelyAt", label: "Suspend immediately at (%)", kind: "number", required: false, defaultValue: "110", description: "Suspend and cancel running queries." },
+                    Json { key: "assignTo", label: "Apply to", kind: "select", required: false, defaultValue: "", options: assignOpts, description: "Creating and assigning monitors needs the ACCOUNTADMIN role." }
+                ]
+            })
+        }
+
+        if typeId == typeRole() {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "ANALYST" },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ]
+            })
+        }
+
+        return ClientReply.Err("Snowflake plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+
+        name := trim(fields.text("name"))
+        if name == "" { return ClientReply.Err("Snowflake plugin: a name is required", 0) }
+        comment := trim(fields.text("comment"))
+        commentSql := comment != "" ? " COMMENT = " + literal(comment) : ""
+
+        if typeId == typeWarehouse() {
+            sz := findSize(fields.text("size"))
+            sizeSql := sz.kind() == "object" ? sz.text("sql") : "XSMALL"
+            rawAs := fields.get("autoSuspend").present() ? parseNumber(fields.text("autoSuspend")) : 60
+            autoSusp := finite(rawAs) && floor(rawAs) > 0 ? floor(rawAs) : 60
+            rawMc := fields.text("maxClusterCount") != "" ? parseNumber(fields.text("maxClusterCount")) : 1
+            maxClusters := finite(rawMc) ? max(1, floor(rawMc)) : 1
+            mcSql := maxClusters > 1 ? " MAX_CLUSTER_COUNT = " + maxClusters : ""
+            res := sql(
+                "CREATE WAREHOUSE " + ident(name) + " WITH WAREHOUSE_SIZE = " + sizeSql +
+                " AUTO_SUSPEND = " + autoSusp + " AUTO_RESUME = TRUE INITIALLY_SUSPENDED = TRUE" +
+                mcSql + commentSql,
+                Json {}
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        } else if typeId == typeDatabase() {
+            transSql := fields.text("transient") == "true" ? "TRANSIENT " : ""
+            retRaw := fields.text("retentionTime")
+            retNum := retRaw != "" ? parseNumber(retRaw) : -1
+            retSql := finite(retNum) && retNum == floor(retNum) && retNum >= 0
+                ? " DATA_RETENTION_TIME_IN_DAYS = " + retNum
+                : ""
+            res := sql("CREATE " + transSql + "DATABASE " + ident(name) + retSql + commentSql, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        } else if typeId == typeSchema() {
+            dbField := trim(fields.text("database"))
+            database := dbField != "" ? dbField : (parentStr != "" ? decodeId(externalIdOf(parentStr))[0] : "")
+            if database == "" { return ClientReply.Err("Snowflake plugin: pick a database", 0) }
+            maSql := fields.text("managedAccess") == "true" ? " WITH MANAGED ACCESS" : ""
+            res := sql("CREATE SCHEMA " + qualified([database, name]) + maSql + commentSql, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            oneRes := showOne(typeSchema(), encodeId([database, name]))
+            if !oneRes.flag("ok") { return ClientReply.Err(oneRes.text("error"), 0) }
+            return ClientReply.Ok(mapSchema(accountId, oneRes.get("row")))
+        } else if typeId == typeResourceMonitor() {
+            quota := parseNumber(fields.text("creditQuota"))
+            if !finite(quota) || quota <= 0 {
+                return ClientReply.Err("Snowflake plugin: enter a credit quota above zero", 0)
+            }
+            freqRaw := fields.text("frequency")
+            freq := includes(["MONTHLY", "WEEKLY", "DAILY", "YEARLY", "NEVER"], freqRaw) ? freqRaw : "MONTHLY"
+            triggers := monitorTriggers(fields)
+            trigSql := triggers != "" ? " " + triggers : ""
+            res := sql(
+                "CREATE RESOURCE MONITOR " + ident(name) + " WITH CREDIT_QUOTA = " + quota +
+                " FREQUENCY = " + freq + " START_TIMESTAMP = IMMEDIATELY" + trigSql,
+                Json {}
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            assign := trim(fields.text("assignTo"))
+            if assign == "__account__" {
+                aRes := sql("ALTER ACCOUNT SET RESOURCE_MONITOR = " + ident(name), Json {})
+                if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), 0) }
+            } else if assign != "" {
+                aRes := sql("ALTER WAREHOUSE " + ident(assign) + " SET RESOURCE_MONITOR = " + ident(name), Json {})
+                if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), 0) }
+            }
+        } else if typeId == typeRole() {
+            res := sql("CREATE ROLE " + ident(name) + commentSql, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        } else {
+            return ClientReply.Err("Snowflake plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        }
+
+        createdRes := getLight(typeId, accountId + ":" + typeId + ":" + encodeId([name]), accountId)
+        if !createdRes.flag("ok") { return ClientReply.Err(createdRes.text("error"), 0) }
+        return ClientReply.Ok(createdRes.get("resource"))
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        parts := decodeId(externalIdOf(resourceId))
+        has := (k: string) => fields.kind() == "object" && fields.get(k).exists()
+        hasComment := has("comment")
+        commentTrim := trim(fields.text("comment"))
+        commentSet := hasComment && commentTrim != "" ? "COMMENT = " + literal(commentTrim) : ""
+        unsetComment := hasComment && commentTrim == ""
+
+        intOf := (k: string) => {
+            raw := fields.text(k)
+            if !fields.get(k).present() || raw == "" { return Json { ok: false, val: 0 } }
+            n := parseNumber(raw)
+            return finite(n) ? Json { ok: true, val: floor(n) } : Json { ok: false, val: 0 }
+        }
+
+        if typeId == typeWarehouse() {
+            var sets: string[] = []
+            if has("size") {
+                sz := findSize(fields.text("size"))
+                if sz.kind() != "object" {
+                    return ClientReply.Err("Snowflake plugin: unknown warehouse size \"" + fields.text("size") + "\"", 0)
+                }
+                sets.push("WAREHOUSE_SIZE = " + sz.text("sql"))
+            }
+            if has("autoSuspend") {
+                asInt := intOf("autoSuspend")
+                sVal := asInt.flag("ok") ? asInt.num("val") : 0
+                sets.push("AUTO_SUSPEND = " + (sVal > 0 ? "" + sVal : "NULL"))
+            }
+            if has("autoResume") {
+                sets.push("AUTO_RESUME = " + (fields.text("autoResume") == "true" ? "TRUE" : "FALSE"))
+            }
+            if has("maxClusterCount") {
+                mc := intOf("maxClusterCount")
+                if mc.flag("ok") && mc.num("val") != 0 {
+                    sets.push("MAX_CLUSTER_COUNT = " + mc.num("val"))
+                }
+            }
+            if has("minClusterCount") {
+                mn := intOf("minClusterCount")
+                if mn.flag("ok") && mn.num("val") != 0 {
+                    sets.push("MIN_CLUSTER_COUNT = " + mn.num("val"))
+                }
+            }
+            if has("scalingPolicy") && testPattern("^(STANDARD|ECONOMY)$", "", fields.text("scalingPolicy")) {
+                sets.push("SCALING_POLICY = " + fields.text("scalingPolicy"))
+            }
+            if has("queryAcceleration") {
+                sets.push("ENABLE_QUERY_ACCELERATION = " + (fields.text("queryAcceleration") == "true" ? "TRUE" : "FALSE"))
+            }
+            if commentSet != "" { sets.push(commentSet) }
+            if sets.length > 0 {
+                r := sql("ALTER WAREHOUSE " + ident(parts[0]) + " SET " + join(sets, " "), Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+            if unsetComment {
+                r := sql("ALTER WAREHOUSE " + ident(parts[0]) + " UNSET COMMENT", Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+        } else if typeId == typeDatabase() || typeId == typeSchema() {
+            kind := typeId == typeDatabase() ? "DATABASE" : "SCHEMA"
+            target := typeId == typeDatabase() ? ident(parts[0]) : qualified([parts[0], parts[1]])
+            var sets: string[] = []
+            if has("retentionTime") {
+                rt := intOf("retentionTime")
+                if rt.flag("ok") { sets.push("DATA_RETENTION_TIME_IN_DAYS = " + rt.num("val")) }
+            }
+            if commentSet != "" { sets.push(commentSet) }
+            if sets.length > 0 {
+                r := sql("ALTER " + kind + " " + target + " SET " + join(sets, " "), Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+            if unsetComment {
+                r := sql("ALTER " + kind + " " + target + " UNSET COMMENT", Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+        } else if typeId == typeResourceMonitor() {
+            curRes := getLight(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+            curFields := curRes.get("resource").get("fields")
+            var sets: string[] = []
+            if has("creditQuota") {
+                q := parseNumber(fields.text("creditQuota"))
+                sets.push("CREDIT_QUOTA = " + (finite(q) && q > 0 ? "" + q : "NULL"))
+            }
+            if has("frequency") && testPattern("^(MONTHLY|WEEKLY|DAILY|YEARLY|NEVER)$", "", fields.text("frequency")) {
+                sets.push("FREQUENCY = " + fields.text("frequency") + " START_TIMESTAMP = IMMEDIATELY")
+            }
+            triggersChanged := has("notifyAt") || has("suspendAt") || has("suspendImmediatelyAt")
+            var triggers = ""
+            if triggersChanged {
+                triggers = monitorTriggers(Json {
+                    notifyAt: has("notifyAt") ? fields.text("notifyAt") : curFields.text("notifyAt"),
+                    suspendAt: has("suspendAt") ? fields.text("suspendAt") : curFields.text("suspendAt"),
+                    suspendImmediatelyAt: has("suspendImmediatelyAt") ? fields.text("suspendImmediatelyAt") : curFields.text("suspendImmediatelyAt")
+                })
+            }
+            if sets.length > 0 || triggers != "" {
+                setClause := sets.length > 0 ? " SET " + join(sets, " ") : ""
+                trigClause := triggers != "" ? " " + triggers : ""
+                r := sql("ALTER RESOURCE MONITOR " + ident(parts[0]) + setClause + trigClause, Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+        } else if typeId == typeUser() {
+            var sets: string[] = []
+            if has("defaultRole") { sets.push("DEFAULT_ROLE = " + literal(trim(fields.text("defaultRole")))) }
+            if has("defaultWarehouse") { sets.push("DEFAULT_WAREHOUSE = " + literal(trim(fields.text("defaultWarehouse")))) }
+            if has("comment") { sets.push("COMMENT = " + literal(trim(fields.text("comment")))) }
+            if sets.length > 0 {
+                r := sql("ALTER USER " + ident(parts[0]) + " SET " + join(sets, " "), Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+        } else if typeId == typeRole() {
+            if commentSet != "" {
+                r := sql("ALTER ROLE " + ident(parts[0]) + " SET " + commentSet, Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+            if unsetComment {
+                r := sql("ALTER ROLE " + ident(parts[0]) + " UNSET COMMENT", Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+        } else if typeId == typeTask() {
+            target := qualified(parts)
+            if has("schedule") {
+                curRes := getLight(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                wasStarted := curRes.get("resource").get("fields").text("state") == "started"
+                if wasStarted {
+                    sr := sql("ALTER TASK " + target + " SUSPEND", Json {})
+                    if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), 0) }
+                }
+                sched := trim(fields.text("schedule"))
+                schedStmt := sched != ""
+                    ? "ALTER TASK " + target + " SET SCHEDULE = " + literal(sched)
+                    : "ALTER TASK " + target + " UNSET SCHEDULE"
+                ur := sql(schedStmt, Json {})
+                if !ur.flag("ok") { return ClientReply.Err(ur.text("error"), 0) }
+                if wasStarted {
+                    rr := sql("ALTER TASK " + target + " RESUME", Json {})
+                    if !rr.flag("ok") { return ClientReply.Err(rr.text("error"), 0) }
+                }
+            }
+            if commentSet != "" {
+                r := sql("ALTER TASK " + target + " SET " + commentSet, Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+            if unsetComment {
+                r := sql("ALTER TASK " + target + " UNSET COMMENT", Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+        } else if typeId == typePipe() {
+            target := qualified(parts)
+            if commentSet != "" {
+                r := sql("ALTER PIPE " + target + " SET " + commentSet, Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+            if unsetComment {
+                r := sql("ALTER PIPE " + target + " UNSET COMMENT", Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+        } else if typeId == typeDynamicTable() {
+            target := qualified(parts)
+            var sets: string[] = []
+            if has("targetLag") {
+                lag := trim(fields.text("targetLag"))
+                if lag != "" {
+                    lagExpr := testPattern("^downstream$", "i", lag) ? "DOWNSTREAM" : literal(lag)
+                    sets.push("TARGET_LAG = " + lagExpr)
+                }
+            }
+            if commentSet != "" { sets.push(commentSet) }
+            if sets.length > 0 {
+                r := sql("ALTER DYNAMIC TABLE " + target + " SET " + join(sets, " "), Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+            if unsetComment {
+                r := sql("ALTER DYNAMIC TABLE " + target + " UNSET COMMENT", Json {})
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            }
+        } else {
+            return ClientReply.Err("Snowflake plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+        }
+
+        updatedRes := getLight(typeId, resourceId, accountId)
+        if !updatedRes.flag("ok") { return ClientReply.Err(updatedRes.text("error"), 0) }
+        return ClientReply.Ok(updatedRes.get("resource"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        kind := dropKeywordFor(typeId)
+        if kind == "" {
+            return ClientReply.Err("Snowflake plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        }
+        parts := decodeId(externalIdOf(resourceId))
+        res := sql("DROP " + kind + " " + qualified(parts), Json {})
+        return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        parts := decodeId(externalIdOf(resourceId))
+        target := qualified(parts)
+
+        if typeId == typeWarehouse() {
+            name := parts[0]
+            if actionId == "resume" {
+                r := setWarehouse(name, "RESUME IF SUSPENDED")
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), 0)
+            }
+            if actionId == "suspend" {
+                r := setWarehouse(name, "SUSPEND")
+                if !r.flag("ok") {
+                    errText := r.text("error")
+                    if testPattern("suspend", "i", errText) && testPattern("cannot|already|not", "i", errText) {
+                        return ClientReply.Void
+                    }
+                    return ClientReply.Err(errText, 0)
+                }
+                return ClientReply.Void
+            }
+            if startsWith(actionId, "resize:") {
+                sz := findSize(substring(actionId, len("resize:"), len(actionId)))
+                if sz.kind() != "object" { return ClientReply.Err("Snowflake plugin: unknown size", 0) }
+                r := setWarehouse(name, "SET WAREHOUSE_SIZE = " + sz.text("sql"))
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), 0)
+            }
+            if startsWith(actionId, "auto-suspend:") {
+                s := floor(parseNumber(substring(actionId, len("auto-suspend:"), len(actionId))))
+                if !finite(s) || s < 0 { return ClientReply.Err("Snowflake plugin: invalid auto-suspend", 0) }
+                r := setWarehouse(name, "SET AUTO_SUSPEND = " + (s > 0 ? "" + s : "NULL"))
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), 0)
+            }
+        }
+
+        if typeId == typeUser() && (actionId == "disable" || actionId == "enable") {
+            r := sql("ALTER USER " + target + " SET DISABLED = " + (actionId == "disable" ? "TRUE" : "FALSE"), Json {})
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), 0)
+        }
+
+        if typeId == typeTask() {
+            if actionId == "suspend" || actionId == "resume" {
+                r := sql("ALTER TASK " + target + " " + toUpper(actionId), Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), 0)
+            }
+            if actionId == "execute" {
+                r := sql("EXECUTE TASK " + target, Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), 0)
+            }
+        }
+
+        if typeId == typePipe() {
+            if actionId == "pause" || actionId == "resume" {
+                r := sql("ALTER PIPE " + target + " SET PIPE_EXECUTION_PAUSED = " + (actionId == "pause" ? "TRUE" : "FALSE"), Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), 0)
+            }
+            if actionId == "refresh" {
+                r := sql("ALTER PIPE " + target + " REFRESH", Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), 0)
+            }
+        }
+
+        if typeId == typeDynamicTable() && includes(["suspend", "resume", "refresh"], actionId) {
+            r := sql("ALTER DYNAMIC TABLE " + target + " " + toUpper(actionId), Json {})
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), 0)
+        }
+
+        if typeId == typeResourceMonitor() && actionId == "set-account-monitor" {
+            r := sql("ALTER ACCOUNT SET RESOURCE_MONITOR = " + target, Json {})
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), 0)
+        }
+
+        return ClientReply.Err("Snowflake plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    renderDetailFn := (resource: Json) => ClientReply.Ok(renderSnowflakeDetail(resource, rates, resourceTypes))
+
+    renderSidebarItemFn := (resource: Json) => renderSnowflakeSidebar(resource)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("listBusinessMetricSourceOptions", (args: Json[]) => {
+        fieldKey := args.length > 1 ? args[1].asText() : (args.length > 0 ? args[0].asText() : "")
+        params := args.length > 2 ? args[2] : Json {}
+        res := listSnowflakeBusinessMetricOptions(ctx, httpService, authCache, fieldKey, params)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("options"))
+    })
+
+    capabilities.put("runBusinessMetricSource", (args: Json[]) => {
+        params := args.length > 1 ? args[1] : Json {}
+        rangeVal := args.length > 2 ? args[2] : Json {}
+        res := runSnowflakeBusinessMetricSource(ctx, httpService, authCache, params, rangeVal)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("listWarehouseTargetOptions", (args: Json[]) => {
+        fieldKey := args.length > 1 ? args[1].asText() : ""
+        target := args.length > 2 ? args[2] : Json {}
+        res := listSnowflakeTargetOptions(ctx, httpService, authCache, fieldKey, target)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("options"))
+    })
+
+    capabilities.put("loadWarehouseRows", (args: Json[]) => {
+        req := args.length > 1 ? args[1] : Json {}
+        res := loadSnowflakeRows(ctx, httpService, authCache, req)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("describeWarehouseSetup", (args: Json[]) => {
+        target := args.length > 1 ? args[1] : Json {}
+        var effRole = role
+        if effRole == "" {
+            rRes := sql("SELECT CURRENT_ROLE() AS ROLE", Json {})
+            if rRes.flag("ok") && rRes.rows("rows").length > 0 {
+                effRole = strVal(rRes.rows("rows")[0].get("role"))
+            }
+        }
+        return ClientReply.Ok(snowflakeSetupGuide(target, effRole, user))
+    })
+
+    capabilities.put("executeQuery", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        statement := args.length > 2 ? args[2].asText() : ""
+        start := now()
+        opts := queryContext(resourceId)
+            .set("keepColumnCase", jsonValue(true))
+            .set("maxRows", jsonValue(10000))
+            .set("timeoutSec", jsonValue(600))
+        res := sql(statement, opts)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(Json { rows: res.get("rows"), durationMs: now() - start })
+    })
+
+    capabilities.put("introspectResource", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        idParts := split(resourceId, ":")
+        typeId := idParts.length > 1 ? idParts[1] : ""
+        if typeId != typeDatabase() && typeId != typeSchema() {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        parts := decodeId(externalIdOf(resourceId))
+        scope := typeId == typeDatabase()
+            ? "IN DATABASE " + ident(parts[0])
+            : "IN SCHEMA " + qualified([parts[0], parts[1]])
+        res := sql("SHOW COLUMNS " + scope, Json { maxRows: 5000 })
+        if !res.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+        tableCols := dict<Json[]>()
+        var order: string[] = []
+        for r in res.rows("rows") {
+            sch := strVal(r.get("schema_name"))
+            if toUpper(sch) == "INFORMATION_SCHEMA" { continue }
+            tblName := typeId == typeDatabase() ? sch + "." + strVal(r.get("table_name")) : strVal(r.get("table_name"))
+            if !tableCols.has(tblName) {
+                order.push(tblName)
+                tableCols.put(tblName, [])
+            }
+            var dataType = strVal(r.get("data_type"))
+            parsedType := readJson(dataType)
+            if parsedType.kind() == "object" && parsedType.text("type") != "" {
+                dataType = parsedType.text("type")
+            }
+            tableCols.append(tblName, Json { name: strVal(r.get("column_name")), "type": dataType })
+        }
+        var out: Json[] = []
+        for name in order {
+            out.push(Json { name, columns: tableCols.getOr(name, []) })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 ? args[4] : jsonValue([])
+        parts := decodeId(externalIdOf(resourceId))
+        form := decodePromptArgs(rawArgs)
+
+        if typeId == typeWarehouse() {
+            name := parts[0]
+            if command == "resize" {
+                sz := findSize(form.text("size"))
+                if sz.kind() != "object" { return ClientReply.Err("Pick a size", 0) }
+                r := setWarehouse(name, "SET WAREHOUSE_SIZE = " + sz.text("sql"))
+                return r.flag("ok") ? ClientReply.Ok(Json { ok: true }) : ClientReply.Err(r.text("error"), 0)
+            }
+            if command == "set-auto-suspend" {
+                s := floor(parseNumber(form.text("seconds")))
+                if !finite(s) || s < 0 { return ClientReply.Err("Pick a duration", 0) }
+                r := setWarehouse(name, "SET AUTO_SUSPEND = " + (s > 0 ? "" + s : "NULL"))
+                return r.flag("ok") ? ClientReply.Ok(Json { ok: true }) : ClientReply.Err(r.text("error"), 0)
+            }
+            if command == "assign-monitor" {
+                monitor := trim(form.text("monitor"))
+                clause := monitor != "" ? "SET RESOURCE_MONITOR = " + ident(monitor) : "UNSET RESOURCE_MONITOR"
+                r := setWarehouse(name, clause)
+                return r.flag("ok") ? ClientReply.Ok(Json { ok: true }) : ClientReply.Err(r.text("error"), 0)
+            }
+        }
+
+        if typeId == typeResourceMonitor() && command == "assign-warehouse" {
+            wh := trim(form.text("warehouse"))
+            if wh == "" { return ClientReply.Err("Pick a warehouse", 0) }
+            r := setWarehouse(wh, "SET RESOURCE_MONITOR = " + ident(parts[0]))
+            return r.flag("ok") ? ClientReply.Ok(Json { ok: true }) : ClientReply.Err(r.text("error"), 0)
+        }
+
+        return ClientReply.Err("Snowflake plugin: command \"" + command + "\" not supported for \"" + typeId + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchQuotas: (opts: Json) => fetchQuotasFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        capabilities
+    }
+}

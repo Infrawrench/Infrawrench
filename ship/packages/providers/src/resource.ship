@@ -1,0 +1,360 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { min } from "std/math"
+import { ClientReply, PluginClient, emptyClient, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { Directory, scopedId, resourceTypes, safeFields, safeOutputs } from "./metadata"
+import { openClient, ownedBy, resolveClient } from "./clients"
+
+export struct Resource {
+    client: PluginClient
+    kind: Json
+    row: Json
+}
+
+export func publicResource(row: Json, kind: Json) Json {
+    return Json {
+        id: row.text("id"), accountId: row.text("accountId"), pluginId: row.text("pluginId"),
+        resourceTypeId: row.text("resourceTypeId"), displayName: row.text("displayName"),
+        externalId: row.get("externalId"), fields: safeFields(kind,row.get("fields")),
+        resolvedOutputs: safeOutputs(kind,row.get("resolvedOutputs"))
+    }
+}
+
+func listSection(client: PluginClient, accountId: string, pluginId: string, kind: Json) Json {
+    typeId := kind.text("id")
+    rows := replyJson(client.listResources(typeId, accountId))
+    if rows.kind() != "array" { return jsonValue(null) }
+    var result: Json[] = []
+    for item in rows.list() {
+        if !ownedBy(accountId,pluginId,typeId,item) { return jsonValue(null) }
+        result.push(publicResource(item,kind).set("parentResourceId",item.get("parentResourceId")))
+    }
+    return jsonValue(result)
+}
+
+export func unavailable() Json {
+    return Json { "error": "Could not load resources. Check the connection and account permissions." }
+}
+
+// Keep successful sections in declaration order and bound concurrent
+// provider requests so a single unavailable type does not hide the rest.
+export func sections(catalog: Directory, accountId: string, topLevel: bool) Json {
+    return match openClient(catalog,accountId) {
+        client: PluginClient => {
+            pluginId := catalog.accounts.getOr(accountId,Json {}).text("pluginId")
+            types := resourceTypes(catalog,pluginId)
+            var visible: Json[] = []
+            for key in types.keys() {
+                kind := types.get(key)
+                if key == "__account__" || (topLevel && kind.text("parentTypeId") != "" && !kind.flag("showInSidebar")) { continue }
+                visible.push(kind)
+            }
+            return Json { groups: loadSections(client,accountId,pluginId,visible) }
+        },
+        null => unavailable(),
+    }
+}
+
+export func loadSections(client: PluginClient, accountId: string, pluginId: string, visible: Json[]) Json {
+    var groups = Json {}
+    for start := 0; start < visible.length; start = start + 6 {
+        var pending: Task<Json>[] = []
+        for i := start; i < min(visible.length,start + 6); i++ {
+            kind := visible[i]
+            work := spawn listSection(client,accountId,pluginId,kind)
+            pending.push(work)
+        }
+        for slot, work := range pending {
+            rows := work.result()
+            groups = groups.set(visible[start + slot].text("id"),rows)
+        }
+    }
+    return groups
+}
+
+export func listResources(catalog: Directory, accountId: string, topLevel: bool) Json {
+    result := sections(catalog,accountId,topLevel)
+    if !result.get("groups").present() { return unavailable() }
+    types := resourceTypes(catalog,catalog.accounts.getOr(accountId,Json {}).text("pluginId"))
+    groups := result.get("groups")
+    var items: Json[] = []
+    var failed: string[] = []
+    synced := isoFromMillis(now())
+    for key in groups.keys() {
+        if !groups.get(key).present() { failed.push(types.get(key).text("displayName")) }
+        for row in groups.rows(key) {
+            items.push(row.dropKey("fields").dropKey("resolvedOutputs").merge(Json {
+                fieldsJson: row.get("fields").encode(), outputsJson: row.get("resolvedOutputs").encode(), lastSyncedAt: synced
+            }))
+        }
+    }
+    return Json { items, failed }
+}
+
+export func currentResource(catalog: Directory, request: Json) Resource {
+    missing := Resource { client: emptyClient(), kind: jsonValue(null), row: jsonValue(null) }
+    accountId := request.text("accountId")
+    resourceId := request.text("resourceId")
+    owner := catalog.accounts.getOr(accountId,Json {}).text("pluginId")
+    if owner == "" { return missing }
+    pluginId := request.text("pluginId") == "" ? owner : request.text("pluginId")
+    kinds := resourceTypes(catalog,pluginId)
+    var typeId = request.text("resourceTypeId")
+    if typeId == "" {
+        for key in kinds.keys() {
+            if scopedId(accountId,key,resourceId) { typeId = key; break }
+        }
+    }
+    parentId := request.text("parentId")
+    // A child of the same plugin uses its owning account's connection.
+    // A peer integration instead derives credentials from a parent output.
+    parentType := kinds.get(typeId).text("parentTypeId")
+    child := pluginId == owner && parentId != "" && parentType != ""
+    if child && !scopedId(accountId,parentType,parentId) { return missing }
+    return match resolveClient(catalog,accountId,pluginId,typeId,resourceId,child ? "" : parentId) {
+        client: PluginClient => {
+            var row = replyJson(client.getResource(typeId, resourceId, accountId))
+            if !ownedBy(accountId,pluginId,typeId,row) || row.text("id") != resourceId { return missing }
+            if child && row.text("parentResourceId") != parentId { return missing }
+            if client.enrichDetail != null {
+                match client.enrichDetail(row) {
+                    ClientReply.Ok(enriched) => { row = enriched },
+                    ClientReply.Void => {},
+                    ClientReply.Err(_, _) => {},
+                }
+                if !ownedBy(accountId,pluginId,typeId,row) || row.text("id") != resourceId { return missing }
+                if child && row.text("parentResourceId") != parentId { return missing }
+            }
+            return Resource { client, kind: kinds.get(typeId), row }
+        },
+        null => missing,
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { contains } from "std/str"
+    import { tempFolder } from "std/fs"
+    import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import { testVaultReset } from "@infrawrench/ship-storage/vault"
+    import { directory } from "./metadata"
+
+    func sampleVmTypes() Json[] {
+        return [
+            Json {
+                id: "vm",
+                displayName: "Machine",
+                fields: [
+                    Json { key: "password", kind: "password" },
+                    Json { key: "secret", kind: "secret" },
+                    Json { key: "status", kind: "string" },
+                    Json { key: "username", kind: "string" },
+                    Json { key: "nestedObj", kind: "string" }
+                ],
+                outputs: [
+                    Json { key: "host", sensitive: false },
+                    Json { key: "privateKey", sensitive: true },
+                    Json { key: "hiddenOut", sensitive: false, hidden: true },
+                    Json { key: "noFlag" },
+                    Json { key: "constructor", sensitive: false }
+                ]
+            },
+            Json {
+                id: "disk",
+                displayName: "Disk",
+                parentTypeId: "vm",
+                fields: [],
+                outputs: []
+            }
+        ]
+    }
+
+    [test]
+    func public_resource_strips_sensitive_fields_and_outputs() {
+        kind := sampleVmTypes()[0]
+        raw := Json {
+            id: "acc:vm:1",
+            accountId: "acc",
+            pluginId: "test",
+            resourceTypeId: "vm",
+            displayName: "work",
+            externalId: "ext-1",
+            fields: Json {
+                status: "Running",
+                username: "ops",
+                password: "secret-password",
+                secret: "secret-value",
+                nestedObj: Json { leak: "private" },
+                unlisted: "private-unlisted"
+            },
+            resolvedOutputs: Json {
+                host: "example.invalid",
+                privateKey: "secret-private-key",
+                hiddenOut: "private-hidden",
+                noFlag: "private-noflag",
+                constructor: "private-ctor",
+                unlisted: "private-extra"
+            }
+        }
+        sanitized := publicResource(raw, kind)
+        assertEq(sanitized.text("id"), "acc:vm:1")
+        assertEq(sanitized.get("fields").text("status"), "Running")
+        assertEq(sanitized.get("fields").text("username"), "ops")
+        assertEq(sanitized.get("fields").keys().length, 2)
+        assertEq(sanitized.get("resolvedOutputs").text("host"), "example.invalid")
+        assertEq(sanitized.get("resolvedOutputs").keys().length, 1)
+        encoded := sanitized.encode()
+        assert(!contains(encoded, "secret"))
+        assert(!contains(encoded, "private"))
+    }
+
+    [test]
+    func list_resources_scopes_sidebar_and_preserves_successful_sections() {
+        testVaultReset()
+        dir := tempFolder("ship-res-list-")
+        path := dir.path() + "/data.db"
+        accountId := manageAccount(path, "create", Json {
+            displayName: "Local test",
+            pluginId: "test",
+            credentials: Json { token: "secret token" }
+        }.encode())
+        assert(accountId != "")
+        resourceId := accountId + ":vm:test"
+        row := Json {
+            accountId,
+            id: resourceId,
+            resourceTypeId: "vm",
+            pluginId: "test",
+            displayName: "work",
+            fields: Json {
+                status: "Running",
+                username: "ops",
+                password: "secret password",
+                unknown: "private value"
+            },
+            resolvedOutputs: Json {
+                host: "example.invalid",
+                privateKey: "secret private key"
+            }
+        }
+        var trace: string[] = []
+        testPlugin := Plugin {
+            manifest: Json { id: "test", displayName: "Test" },
+            resourceTypes: sampleVmTypes(),
+            createClient: (creds: Json, _services: HostServices) => {
+                if creds.text("token") != "secret token" { return null }
+                return PluginClient {
+                    listResources: (typeId: string, _accId: string) => {
+                        trace.push("list:" + typeId)
+                        if typeId != "vm" { return ClientReply.Err("secret provider details", 500) }
+                        return ClientReply.Ok(jsonValue([row]))
+                    },
+                    getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(row),
+                    renderDetail: (r: Json) => ClientReply.Ok(Json { title: r.text("displayName") })
+                }
+            }
+        }
+        plugins := dict<Plugin>()
+        plugins.put("test", testPlugin)
+        catalog := directory(path, plugins)
+
+        topOnly := listResources(catalog, accountId, true)
+        assertEq(trace.length, 1)
+        assertEq(trace[0], "list:vm")
+        assertEq(topOnly.rows("failed").length, 0)
+        assertEq(topOnly.rows("items").length, 1)
+
+        allTypes := listResources(catalog, accountId, false)
+        assertEq(allTypes.rows("items").length, 1)
+        failed := allTypes.rows("failed")
+        assertEq(failed.length, 1)
+        assertEq(failed[0].asText(), "Disk")
+        encoded := allTypes.encode()
+        assert(!contains(encoded, "private"))
+        assert(!contains(encoded, "secret"))
+        assert(!contains(encoded, "password"))
+        assert(!contains(encoded, "unknown"))
+
+        missingAcc := listResources(catalog, "nonexistent", true)
+        assertEq(missingAcc.text("error"), unavailable().text("error"))
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func current_resource_enriches_owned_row_and_fails_closed_on_mismatches() {
+        testVaultReset()
+        dir := tempFolder("ship-res-cur-")
+        path := dir.path() + "/data.db"
+        accountId := manageAccount(path, "create", Json {
+            displayName: "Local test",
+            pluginId: "test",
+            credentials: Json { token: "secret token" }
+        }.encode())
+        resourceId := accountId + ":vm:test"
+        var rowAccount = accountId
+        var trace: string[] = []
+        testPlugin := Plugin {
+            manifest: Json { id: "test", displayName: "Test" },
+            resourceTypes: sampleVmTypes(),
+            createClient: (_creds: Json, _services: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([
+                    Json {
+                        accountId: rowAccount,
+                        id: resourceId,
+                        resourceTypeId: "vm",
+                        pluginId: "test",
+                        displayName: "work",
+                        fields: Json {},
+                        resolvedOutputs: Json {}
+                    }
+                ])),
+                getResource: (typeId: string, id: string, _a: string) => {
+                    trace.push("read:" + typeId)
+                    if id != resourceId { return ClientReply.Err("Wrong VM", 404) }
+                    return ClientReply.Ok(Json {
+                        accountId: rowAccount,
+                        id: resourceId,
+                        resourceTypeId: "vm",
+                        pluginId: "test",
+                        displayName: "work",
+                        fields: Json { status: "Running" },
+                        resolvedOutputs: Json { host: "example.invalid" }
+                    })
+                },
+                enrichDetail: (r: Json) => ClientReply.Ok(r.set("displayName", jsonValue("Live VM"))),
+                renderDetail: (r: Json) => ClientReply.Ok(Json { title: r.text("displayName") })
+            }
+        }
+        plugins := dict<Plugin>()
+        plugins.put("test", testPlugin)
+        catalog := directory(path, plugins)
+
+        // Foreign resource ID or unrelated plugin fails closed before calling provider.
+        alien := currentResource(catalog, Json { accountId, resourceId: "alien:vm:test" })
+        assert(!alien.row.present())
+        unrelated := currentResource(catalog, Json { accountId, resourceId, pluginId: "unrelated" })
+        assert(!unrelated.row.present())
+        assertEq(trace.length, 0)
+
+        // Valid owned resource resolves and runs enrichDetail.
+        found := currentResource(catalog, Json { accountId, resourceId })
+        assert(found.row.present())
+        assertEq(found.row.text("displayName"), "Live VM")
+        assertEq(found.kind.text("id"), "vm")
+
+        // Spoofed accountId in provider response fails closed for both detail and listing.
+        rowAccount = "another"
+        spoofed := currentResource(catalog, Json { accountId, resourceId })
+        assert(!spoofed.row.present())
+        spoofedList := listResources(catalog, accountId, true)
+        assertEq(spoofedList.rows("items").length, 0)
+
+        dir.close()
+        testVaultReset()
+    }
+}

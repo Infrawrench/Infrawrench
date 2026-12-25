@@ -1,0 +1,426 @@
+import { jsonValue } from "std/json"
+import { join, toLower } from "std/str"
+import { round, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { Dict, includes } from "std/collections"
+import { joinId } from "./api"
+import {
+    rtProject,
+    rtCluster,
+    rtAppService,
+    rtBucket,
+    rtCredential,
+    rtCidr,
+    rtBackup,
+    rtUser,
+    rtApiKey
+} from "./catalog"
+
+export func compact(fields: Json) Json {
+    var out = Json {}
+    if fields.kind() != "object" { return out }
+    for key in fields.keys() {
+        val := fields.get(key)
+        if !val.present() { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        if val.kind() == "number" && !finite(val.asNum()) { continue }
+        out = out.set(key, val)
+    }
+    return out
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    nowStr := isoFromMillis(now())
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "couchbase-capella",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+func withAudit(fields: Json, obj: Json) Json {
+    audit := obj.get("audit")
+    if audit.kind() != "object" { return fields }
+    var out = fields
+    if audit.text("createdAt") != "" { out = out.set("createdAt", jsonValue(audit.text("createdAt"))) }
+    if audit.text("createdBy") != "" { out = out.set("createdBy", jsonValue(audit.text("createdBy"))) }
+    return out
+}
+
+export func isFreeTier(c: Json) bool {
+    sup := c.get("support")
+    plan := sup.kind() == "object" ? sup.text("plan") : ""
+    return toLower(plan) == "free"
+}
+
+export func mapProject(accountId: string, p: Json) Json {
+    id := p.text("id")
+    name := p.text("name")
+    fields := withAudit(Json {
+        name,
+        description: p.text("description"),
+        projectId: id
+    }, p)
+    return makeInstance(accountId, rtProject(), id, name != "" ? name : id, compact(fields), "", "")
+}
+
+export func mapCluster(accountId: string, projectId: string, c: Json, stats: Json) Json {
+    groups := c.rows("serviceGroups")
+    var first = jsonValue(null)
+    var totalNodes = 0
+    var groupDescs: string[] = []
+    for g in groups {
+        nNodes := g.get("numOfNodes").kind() == "number" ? g.num("numOfNodes") : 0
+        totalNodes = totalNodes + nNodes
+        var svcs: string[] = []
+        for s in g.rows("services") { svcs.push(s.asText()) }
+        if !first.present() && includes(svcs, "data") {
+            first = g
+        }
+        node := g.get("node")
+        comp := node.kind() == "object" ? node.get("compute") : jsonValue(null)
+        nStr := g.get("numOfNodes").present() ? g.text("numOfNodes") : "?"
+        cpuStr := comp.kind() == "object" && comp.get("cpu").present() ? comp.text("cpu") : "?"
+        ramStr := comp.kind() == "object" && comp.get("ram").present() ? comp.text("ram") : "?"
+        groupDescs.push(nStr + " × " + cpuStr + " vCPU/" + ramStr + " GB (" + join(svcs, ", ") + ")")
+    }
+    if !first.present() && groups.length > 0 {
+        first = groups[0]
+    }
+
+    var cpuVal = jsonValue(null)
+    var ramVal = jsonValue(null)
+    var firstNodes = jsonValue(null)
+    if first.present() {
+        firstNodes = first.get("numOfNodes")
+        node := first.get("node")
+        comp := node.kind() == "object" ? node.get("compute") : jsonValue(null)
+        if comp.kind() == "object" {
+            cpuVal = comp.get("cpu")
+            ramVal = comp.get("ram")
+        }
+    }
+    var computeStr = ""
+    if cpuVal.kind() == "number" && cpuVal.asNum() > 0 && ramVal.kind() == "number" && ramVal.asNum() > 0 {
+        computeStr = "" + cpuVal.asNum() + "/" + ramVal.asNum()
+    }
+
+    cp := c.get("cloudProvider")
+    cs := c.get("couchbaseServer")
+    av := c.get("availability")
+    sup := c.get("support")
+
+    var memTotal = jsonValue(null)
+    var memUsed = jsonValue(null)
+    if stats.kind() == "object" {
+        if stats.get("totalMemoryInMb").kind() == "number" {
+            memTotal = stats.get("totalMemoryInMb")
+            if stats.get("freeMemoryInMb").kind() == "number" {
+                memUsed = jsonValue(stats.num("totalMemoryInMb") - stats.num("freeMemoryInMb"))
+            }
+        }
+    }
+
+    id := c.text("id")
+    name := c.text("name")
+    var fields = Json {
+        name,
+        description: c.text("description"),
+        clusterId: id,
+        projectId,
+        state: c.text("currentState"),
+        cloud: cp.kind() == "object" ? cp.text("type") : "",
+        region: cp.kind() == "object" ? cp.text("region") : "",
+        cidr: cp.kind() == "object" ? cp.text("cidr") : "",
+        version: cs.kind() == "object" ? cs.text("version") : "",
+        configurationType: c.text("configurationType"),
+        availability: av.kind() == "object" ? av.text("type") : "",
+        supportPlan: sup.kind() == "object" ? sup.text("plan") : "",
+        supportTimezone: sup.kind() == "object" ? sup.text("timezone") : "",
+        freeTier: isFreeTier(c),
+        nodes: firstNodes,
+        compute: computeStr,
+        vcpus: cpuVal,
+        totalNodes: totalNodes > 0 ? jsonValue(totalNodes) : jsonValue(null),
+        serviceGroups: join(groupDescs, "; "),
+        serviceGroupsJson: groups.length > 0 ? jsonValue(jsonValue(groups).encode()) : jsonValue(null),
+        deletionProtection: c.get("deletionProtection"),
+        connectionString: c.text("connectionString"),
+        appServiceId: c.text("appServiceId"),
+        memoryTotalMb: memTotal,
+        memoryUsedMb: memUsed
+    }
+    fields = withAudit(fields, c)
+    return makeInstance(
+        accountId,
+        rtCluster(),
+        joinId([projectId, id]),
+        name != "" ? name : id,
+        compact(fields),
+        rtProject(),
+        projectId
+    )
+}
+
+export func mapAppService(accountId: string, projectId: string, a: Json) Json {
+    comp := a.get("compute")
+    cpuVal := comp.kind() == "object" ? comp.get("cpu") : jsonValue(null)
+    ramVal := comp.kind() == "object" ? comp.get("ram") : jsonValue(null)
+    var computeStr = ""
+    if cpuVal.kind() == "number" && cpuVal.asNum() > 0 && ramVal.kind() == "number" && ramVal.asNum() > 0 {
+        computeStr = "" + cpuVal.asNum() + "/" + ramVal.asNum()
+    }
+    id := a.text("id")
+    clusterId := a.text("clusterId")
+    name := a.text("name")
+    fields := withAudit(Json {
+        name,
+        description: a.text("description"),
+        appServiceId: id,
+        clusterId,
+        projectId,
+        state: a.text("currentState"),
+        cloud: a.text("cloudProvider"),
+        version: a.text("version"),
+        plan: a.text("plan"),
+        nodes: a.get("nodes"),
+        compute: computeStr,
+        vcpus: cpuVal
+    }, a)
+    return makeInstance(
+        accountId,
+        rtAppService(),
+        joinId([projectId, clusterId, id]),
+        name != "" ? name : id,
+        compact(fields),
+        rtCluster(),
+        joinId([projectId, clusterId])
+    )
+}
+
+export func mapBucket(accountId: string, projectId: string, clusterId: string, b: Json) Json {
+    id := b.text("id")
+    name := b.text("name")
+    stats := b.get("stats")
+    flushVal := b.get("flushEnabled").present() ? b.get("flushEnabled") : b.get("flush")
+    repVal := b.get("replicas").present() ? jsonValue(b.text("replicas")) : jsonValue(null)
+    fields := Json {
+        name,
+        bucketId: id,
+        clusterId,
+        projectId,
+        "type": b.text("type"),
+        storageBackend: b.text("storageBackend"),
+        memoryAllocationInMb: b.get("memoryAllocationInMb"),
+        replicas: repVal,
+        durabilityLevel: b.text("durabilityLevel"),
+        timeToLiveInSeconds: b.get("timeToLiveInSeconds"),
+        flushEnabled: flushVal,
+        evictionPolicy: b.text("evictionPolicy"),
+        conflictResolution: b.text("bucketConflictResolution"),
+        itemCount: stats.kind() == "object" ? stats.get("itemCount") : jsonValue(null),
+        opsPerSecond: stats.kind() == "object" ? stats.get("opsPerSecond") : jsonValue(null),
+        diskUsedMib: stats.kind() == "object" ? stats.get("diskUsedInMib") : jsonValue(null),
+        memoryUsedMib: stats.kind() == "object" ? stats.get("memoryUsedInMib") : jsonValue(null)
+    }
+    return makeInstance(
+        accountId,
+        rtBucket(),
+        joinId([projectId, clusterId, id]),
+        name != "" ? name : id,
+        compact(fields),
+        rtCluster(),
+        joinId([projectId, clusterId])
+    )
+}
+
+export func describeAccess(c: Json) string {
+    var parts: string[] = []
+    for a in c.rows("access") {
+        var privs: string[] = []
+        for p in a.rows("privileges") { privs.push(p.asText()) }
+        resObj := a.get("resources")
+        var bucketDescs: string[] = []
+        if resObj.kind() == "object" {
+            for b in resObj.rows("buckets") {
+                var scopeDescs: string[] = []
+                for s in b.rows("scopes") {
+                    var cols: string[] = []
+                    for col in s.rows("collections") { cols.push(col.asText()) }
+                    sDesc := s.text("name") + (cols.length > 0 ? "(" + join(cols, "|") + ")" : "")
+                    scopeDescs.push(sDesc)
+                }
+                bDesc := b.text("name") + (scopeDescs.length > 0 ? "." + join(scopeDescs, "+") : "")
+                bucketDescs.push(bDesc)
+            }
+        }
+        bTarget := bucketDescs.length > 0 ? join(bucketDescs, ", ") : "all buckets"
+        parts.push(join(privs, "+") + " on " + bTarget)
+    }
+    return join(parts, "; ")
+}
+
+export func mapCredential(accountId: string, projectId: string, clusterId: string, c: Json) Json {
+    id := c.text("id")
+    name := c.text("name")
+    var roles: string[] = []
+    for r in c.rows("userRoles") { roles.push(r.asText()) }
+    fields := withAudit(Json {
+        name,
+        credentialId: id,
+        clusterId,
+        projectId,
+        access: describeAccess(c),
+        userRoles: join(roles, ", ")
+    }, c)
+    return makeInstance(
+        accountId,
+        rtCredential(),
+        joinId([projectId, clusterId, id]),
+        name != "" ? name : id,
+        compact(fields),
+        rtCluster(),
+        joinId([projectId, clusterId])
+    )
+}
+
+export func mapCidr(accountId: string, projectId: string, clusterId: string, c: Json) Json {
+    id := c.text("id")
+    cidr := c.text("cidr")
+    comment := c.text("comment")
+    label := comment != "" ? cidr + " (" + comment + ")" : (cidr != "" ? cidr : id)
+    fields := withAudit(Json {
+        cidr,
+        comment,
+        clusterId,
+        status: c.text("status"),
+        "type": c.text("type"),
+        expiresAt: c.text("expiresAt")
+    }, c)
+    return makeInstance(
+        accountId,
+        rtCidr(),
+        joinId([projectId, clusterId, id]),
+        label,
+        compact(fields),
+        rtCluster(),
+        joinId([projectId, clusterId])
+    )
+}
+
+export func mapBackup(accountId: string, projectId: string, clusterId: string, b: Json) Json {
+    id := b.text("id")
+    bucketName := b.text("bucketName")
+    dateVal := b.text("date")
+    label := (bucketName != "" ? bucketName : "bucket") + " · " + (dateVal != "" ? dateVal : id)
+    stats := b.get("stats")
+    var sizeGb = jsonValue(null)
+    if stats.kind() == "object" && stats.get("sizeInMb").kind() == "number" {
+        sizeGb = jsonValue(round((stats.num("sizeInMb") / 1024) * 1000) / 1000)
+    }
+    fields := Json {
+        backupId: id,
+        bucketName,
+        clusterKey: joinId([projectId, clusterId]),
+        status: b.text("status"),
+        method: b.text("method"),
+        source: b.text("source"),
+        createdAt: dateVal,
+        restoreBefore: b.text("restoreBefore"),
+        sizeGb,
+        items: stats.kind() == "object" ? stats.get("items") : jsonValue(null),
+        elapsedSeconds: b.get("elapsedTimeInSeconds")
+    }
+    return makeInstance(
+        accountId,
+        rtBackup(),
+        joinId([projectId, clusterId, id]),
+        label,
+        compact(fields),
+        rtCluster(),
+        joinId([projectId, clusterId])
+    )
+}
+
+func formatProjectRoles(resources: Json[], projectNames: Dict<string>) string {
+    var parts: string[] = []
+    for r in resources {
+        rid := r.text("id")
+        rName := projectNames.getOr(rid, rid)
+        var roles: string[] = []
+        for role in r.rows("roles") { roles.push(role.asText()) }
+        parts.push(rName + ": " + join(roles, ", "))
+    }
+    return join(parts, "; ")
+}
+
+export func mapUser(accountId: string, u: Json, projectNames: Dict<string>) Json {
+    id := u.text("id")
+    email := u.text("email")
+    name := u.text("name")
+    var orgRoleList: string[] = []
+    for r in u.rows("organizationRoles") { orgRoleList.push(r.asText()) }
+    label := email != "" ? email : (name != "" ? name : id)
+    fields := withAudit(Json {
+        email,
+        name,
+        userId: id,
+        status: u.text("status"),
+        inactive: u.get("inactive"),
+        organizationRoles: join(orgRoleList, ", "),
+        projectRoles: formatProjectRoles(u.rows("resources"), projectNames),
+        isOwner: includes(orgRoleList, "organizationOwner"),
+        lastLogin: u.text("lastLogin")
+    }, u)
+    return makeInstance(accountId, rtUser(), id, label, compact(fields), "", "")
+}
+
+export func mapApiKey(accountId: string, k: Json, projectNames: Dict<string>) Json {
+    id := k.text("id")
+    name := k.text("name")
+    audit := k.get("audit")
+    createdStr := audit.kind() == "object" ? audit.text("createdAt") : ""
+    createdMs := createdStr != "" ? isoMillis(createdStr) : -1
+    expiryDays := k.get("expiry").kind() == "number" ? k.num("expiry") : 0
+    var expiresAt = ""
+    if expiryDays > 0 && createdStr != "" && finite(createdMs) {
+        expiresAt = isoFromMillis(createdMs + expiryDays * 86400000)
+    }
+
+    var orgRoleList: string[] = []
+    for r in k.rows("organizationRoles") { orgRoleList.push(r.asText()) }
+    var cidrs: string[] = []
+    for c in k.rows("allowedCIDRs") { cidrs.push(c.asText()) }
+
+    fields := withAudit(Json {
+        name,
+        keyId: id,
+        description: k.text("description"),
+        organizationRoles: join(orgRoleList, ", "),
+        projectRoles: formatProjectRoles(k.rows("resources"), projectNames),
+        allowedCidrs: join(cidrs, ", "),
+        expiresAt,
+        isOwner: includes(orgRoleList, "organizationOwner")
+    }, k)
+    return makeInstance(accountId, rtApiKey(), id, name != "" ? name : id, compact(fields), "", "")
+}

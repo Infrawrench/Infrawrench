@@ -106,8 +106,25 @@ export function diffLines(base: string, other: string): DiffLine[] {
   const b = other === "" ? [] : other.split("\n");
   const n = a.length;
   const m = b.length;
-  // LCS table (n+1 x m+1). Outputs are capped upstream, so O(n*m) is fine.
-  const lcs: number[] = new Array((n + 1) * (m + 1)).fill(0);
+  // A byte cap still permits thousands of very short lines. Keep the LCS
+  // table under 8 MiB. For a larger pair, retain both common ends and
+  // present the middle as a replacement, without losing either output.
+  const cells = (n + 1) * (m + 1);
+  if (cells > 4 * 1024 * 1024) {
+    const lines: DiffLine[] = [];
+    let first = 0;
+    let last = 0;
+    while (first < Math.min(n, m) && a[first] === b[first]) {
+      lines.push({ type: "same", line: a[first++]! });
+    }
+    while (last < Math.min(n, m) - first && a[n - 1 - last] === b[m - 1 - last]) last++;
+    for (let i = first; i < n - last; i++) lines.push({ type: "removed", line: a[i]! });
+    for (let i = first; i < m - last; i++) lines.push({ type: "added", line: b[i]! });
+    for (let i = n - last; i < n; i++) lines.push({ type: "same", line: a[i]! });
+    return lines;
+  }
+  // The maximum LCS length is min(n,m), at most 2047 under the bound.
+  const lcs = new Uint16Array(cells);
   const at = (i: number, j: number) => lcs[i * (m + 1) + j] ?? 0;
   for (let i = n - 1; i >= 0; i--) {
     for (let j = m - 1; j >= 0; j--) {

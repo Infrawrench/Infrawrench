@@ -1,0 +1,1562 @@
+import { jsonValue, jsonQuote } from "std/json"
+import { utf8 } from "std/bytes"
+import { trim, join, len, substring, indexOf } from "std/str"
+import { min, round, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { numberText } from "std/intl"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted } from "std/collections"
+import {
+    externalIdOf,
+    reportUnreadListPart
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import {
+    typedListS3Objects,
+    typedUploadS3Object,
+    typedMakeS3Folder,
+    typedDeleteS3Object
+} from "@infrawrench/ship-plugin-base/typed_sigv4"
+import { apiServerOrigin, cloudList, cwFetch } from "./api"
+import {
+    instanceTypes,
+    kubernetesVersions,
+    zones,
+    instanceSpec,
+    isRackScale
+} from "./catalog"
+import {
+    buildCostRows,
+    exportWindow,
+    fetchCoreWeaveCostData,
+    fetchPlanRows,
+    summarise
+} from "./cost_data"
+import { fetchFocusRows } from "./focus"
+import {
+    mapAccessKey,
+    mapBucket,
+    mapCluster,
+    mapInstanceType,
+    mapNodePool,
+    mapVpc,
+    parsePrefixes,
+    pluginId,
+    targetNodesOf
+} from "./mappers"
+import {
+    defaultMetricsWindowMs,
+    usageMetricsWindowMs,
+    clusterSelector,
+    gpuHourSeries,
+    gpuHourSeriesFromRows,
+    gpuSeries,
+    nodesSelector,
+    rangeOrDefault,
+    spendSeries
+} from "./metrics"
+import {
+    createNodePool,
+    deleteNodePool,
+    getNodePool,
+    listNodePools,
+    nodeNamesInPool,
+    patchNodePool,
+    restorePatch,
+    scaleToZeroPatch,
+    validatePoolName,
+    validatePoolSize,
+    buildNodePoolSpec,
+    wholeNumber
+} from "./node_pools"
+import {
+    createBucket,
+    deleteBucket,
+    getBucket,
+    listAccessKeys,
+    listBuckets,
+    s3ConfigFor,
+    s3Endpoint,
+    setBucketSettings,
+    setPrincipalKeyStatus,
+    validateBucketName
+} from "./object_storage"
+import { verifyCoreWeaveCredentials } from "./preflight"
+import {
+    hasNegotiatedRates,
+    instanceHourRate,
+    nodeHourlyRatesJson,
+    parseNegotiatedRates
+} from "./rates"
+import { summaryKey, renderCoreWeaveDetail, renderCoreWeaveSidebar } from "./render"
+
+const LIST_TTL_MS = 30000
+const ORG_ID = "organization"
+const DEFAULT_VPC_PREFIXES = "pod cidr=10.0.0.0/13, service cidr=10.16.0.0/22, internal lb cidr=10.32.4.0/22"
+
+func parseBool(raw: string) bool {
+    return raw == "true" || raw == "yes" || raw == "1"
+}
+
+func yesNoField(key: string, label: string, def: bool, description: string) Json {
+    var field = Json {
+        key,
+        label,
+        kind: "select",
+        required: true,
+        defaultValue: def ? "true" : "false",
+        options: [
+            Json { id: "true", label: "Yes" },
+            Json { id: "false", label: "No" }
+        ]
+    }
+    if description != "" {
+        field = field.set("description", jsonValue(description))
+    }
+    return field
+}
+
+func zoneField(description: string) Json {
+    var opts: Json[] = []
+    for z in zones() {
+        opts.push(Json { id: z, label: z })
+    }
+    return Json {
+        key: "zone",
+        label: "Zone",
+        kind: "select",
+        required: true,
+        description,
+        options: opts
+    }
+}
+
+func splitPoolId(resourceId: string) Json {
+    ext := externalIdOf(resourceId)
+    slash := indexOf(ext, "/")
+    if slash < 0 {
+        return Json { ok: false, clusterId: "", name: "", error: "CoreWeave plugin: malformed Node Pool id \"" + ext + "\"" }
+    }
+    return Json {
+        ok: true,
+        clusterId: substring(ext, 0, slash),
+        name: substring(ext, slash + 1, len(ext)),
+        error: ""
+    }
+}
+
+func isIncompleteListMessage(msg: string) bool {
+    return testPattern("page that is not a list|has more than Infrawrench reads|Refusing to send the account's credentials", "", msg)
+}
+
+func keepRowsThroughMissedZone(missedZones: bool, path: string) Json {
+    if missedZones && !reportUnreadListPart(Json { idPrefixes: [""] }) {
+        return Json {
+            ok: false,
+            error: "CoreWeave answered " + path + " without some zones it could not reach, so the list is not whole."
+        }
+    }
+    return Json { ok: true, error: "" }
+}
+
+func formatDashUsd(val: Json) string {
+    if val.kind() != "number" || !finite(val.asNum()) { return "—" }
+    return "$" + numberText(val.asNum(), "en-US", "", 0, 2)
+}
+
+export func createCoreWeaveClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    token := trim(credentials.text("apiToken"))
+    if token == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    httpService := httpOf(services)
+    ctx := Json { token, caCert }
+    rates := parseNegotiatedRates(credentials.text("negotiatedRates"))
+    s3CredCache := dict<Json>()
+    listCache := dict<Json>()
+    bucketZones := dict<string>()
+
+    invalidate := () => {
+        listCache.remove("clusters")
+        listCache.remove("vpcs")
+        listCache.remove("pools")
+    }
+
+    clusterList := () => {
+        if listCache.has("clusters") {
+            entry := listCache.getOr("clusters", Json {})
+            if now() - entry.num("at") < LIST_TTL_MS {
+                return entry.get("val")
+            }
+        }
+        path := "/v1beta1/cks/clusters"
+        res := cwFetch(ctx, path, Json { query: Json { returnPartialSuccess: true } }, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], missedZones: false, error: res.text("error") }
+        }
+        body := res.get("body")
+        checked := cloudList(body, "items", path, ["unreachable"])
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], missedZones: false, error: checked.text("error") }
+        }
+        val := Json {
+            ok: true,
+            status: 200,
+            items: checked.get("items"),
+            missedZones: body.rows("unreachable").length > 0,
+            error: ""
+        }
+        listCache.put("clusters", Json { at: now(), val })
+        return val
+    }
+
+    vpcList := () => {
+        if listCache.has("vpcs") {
+            entry := listCache.getOr("vpcs", Json {})
+            if now() - entry.num("at") < LIST_TTL_MS {
+                return entry.get("val")
+            }
+        }
+        path := "/v1beta1/networking/vpcs"
+        res := cwFetch(ctx, path, Json {}, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], missedZones: false, error: res.text("error") }
+        }
+        body := res.get("body")
+        checked := cloudList(body, "items", path, ["warnings"])
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], missedZones: false, error: checked.text("error") }
+        }
+        val := Json {
+            ok: true,
+            status: 200,
+            items: checked.get("items"),
+            missedZones: body.rows("warnings").length > 0,
+            error: ""
+        }
+        listCache.put("vpcs", Json { at: now(), val })
+        return val
+    }
+
+    allPools := () => {
+        if listCache.has("pools") {
+            entry := listCache.getOr("pools", Json {})
+            if now() - entry.num("at") < LIST_TTL_MS {
+                return entry.get("val")
+            }
+        }
+        cRes := clusterList()
+        if !cRes.flag("ok") {
+            return Json { ok: false, status: cRes.num("status"), pools: Json {}, unread: [], failure: cRes.text("error"), error: cRes.text("error") }
+        }
+        var poolsMap = Json {}
+        var unread: string[] = []
+        var failure = ""
+        for c in cRes.rows("items") {
+            cid := c.text("id")
+            if cid == "" { continue }
+            ep := c.text("apiServerEndpoint")
+            if ep == "" {
+                unread.push(cid)
+                if failure == "" {
+                    cLabel := c.text("name") != "" ? c.text("name") : cid
+                    failure = "CoreWeave: the Node Pools of cluster " + cLabel + " cannot be read yet, as it has no API server endpoint."
+                }
+                continue
+            }
+            pRes := listNodePools(ctx, ep, httpService)
+            if !pRes.flag("ok") {
+                if isIncompleteListMessage(pRes.text("error")) {
+                    return Json { ok: false, status: 0, pools: Json {}, unread: [], failure: pRes.text("error"), error: pRes.text("error") }
+                }
+                unread.push(cid)
+                if failure == "" { failure = pRes.text("error") }
+                continue
+            }
+            poolsMap = poolsMap.set(cid, pRes.get("items"))
+        }
+        val := Json { ok: true, status: 200, pools: poolsMap, unread, failure, error: "" }
+        listCache.put("pools", Json { at: now(), val })
+        return val
+    }
+
+    poolsForRollup := () => {
+        pRes := allPools()
+        if !pRes.flag("ok") {
+            if isIncompleteListMessage(pRes.text("error")) {
+                return Json { ok: false, pools: Json {}, error: pRes.text("error") }
+            }
+            return Json { ok: true, pools: Json {}, error: "" }
+        }
+        return Json { ok: true, pools: pRes.get("pools"), error: "" }
+    }
+
+    clusterById := (id: string) => {
+        res := cwFetch(ctx, "/v1beta1/cks/clusters/" + encodeUrlComponent(id), Json {}, httpService)
+        if res.flag("ok") {
+            cluster := res.get("body").get("cluster")
+            if cluster.present() && cluster.kind() == "object" {
+                return Json { ok: true, status: 200, cluster, error: "" }
+            }
+        } else if res.num("status") != 404 {
+            return Json { ok: false, status: res.num("status"), cluster: null, error: res.text("error") }
+        }
+        return Json { ok: false, status: 404, cluster: null, error: "CoreWeave plugin: cluster " + id + " not found" }
+    }
+
+    computeRollup := (pools: Json) => {
+        if !pools.present() || pools.kind() != "array" { return jsonValue(null) }
+        list := pools.list()
+        var nodeCount = 0
+        var gpuCount = 0
+        var rate = 0
+        var priced = false
+        for p in list {
+            current := p.get("status").num("currentNodes")
+            instType := p.get("spec").text("instanceType")
+            spec := instanceSpec(instType)
+            nodeCount = nodeCount + current
+            if spec.present() {
+                gpuCount = gpuCount + current * spec.num("gpuCount")
+            }
+            plan := p.get("spec").text("computeClass") == "spot" ? "spot" : "on-demand"
+            r := instanceHourRate(rates, instType, plan)
+            if r.text("source") != "unpriced" {
+                priced = true
+                rate = rate + r.num("rate") * current
+            }
+        }
+        var out = Json {
+            nodePoolCount: list.length,
+            nodeCount,
+            gpuCount
+        }
+        if priced {
+            out = out.set("hourlyRunRate", jsonValue(rate))
+        }
+        return out
+    }
+
+    mapClusters := (accountId: string, clusters: Json[]) => {
+        vRes := vpcList()
+        if !vRes.flag("ok") && isIncompleteListMessage(vRes.text("error")) {
+            return Json { ok: false, items: [], error: vRes.text("error") }
+        }
+        pRes := poolsForRollup()
+        if !pRes.flag("ok") {
+            return Json { ok: false, items: [], error: pRes.text("error") }
+        }
+        vpcNames := dict<string>()
+        if vRes.flag("ok") {
+            for v in vRes.rows("items") {
+                vpcNames.put(v.text("id"), v.text("name"))
+            }
+        }
+        poolsMap := pRes.get("pools")
+        var out: Json[] = []
+        for c in clusters {
+            cid := c.text("id")
+            vName := vpcNames.getOr(c.text("vpcId"), "")
+            out.push(mapCluster(accountId, c, vName, computeRollup(poolsMap.get(cid))))
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+
+    organizationRow := (accountId: string) => {
+        nowStr := isoFromMillis(now())
+        pricingDesc := hasNegotiatedRates(rates) ? "Negotiated rates, list prices for the rest" : "Published on-demand list prices"
+        return Json {
+            id: accountId + ":organization:" + ORG_ID,
+            pluginId: pluginId(),
+            resourceTypeId: "organization",
+            accountId,
+            displayName: "CoreWeave organization",
+            fields: Json {
+                name: "CoreWeave organization",
+                pricing: pricingDesc
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: ORG_ID,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        }
+    }
+
+    organizationDetail := (accountId: string) => {
+        row := organizationRow(accountId)
+        today := substring(isoFromMillis(now()), 0, 10)
+        fromDate := substring(today, 0, 7) + "-01"
+        win := exportWindow(Json { fromDate, toDate: today }, now())
+        if !win.flag("ok") { return row }
+        locRes := fetchFocusRows(ctx, Json {
+            startTime: win.text("start"),
+            endTime: win.text("end"),
+            groupBy: "location"
+        }, httpService)
+        if !locRes.flag("ok") {
+            exportStatus := locRes.num("status") == 403 ? "Not enabled for this organization (ask CoreWeave Support to enable FOCUS export)" : "Unavailable"
+            return row.set("fields", row.get("fields").set("usageExport", jsonValue(exportStatus)))
+        }
+        planRes := fetchPlanRows(ctx, win, httpService)
+        if !planRes.flag("ok") {
+            exportStatus := planRes.num("status") == 403 ? "Not enabled for this organization (ask CoreWeave Support to enable FOCUS export)" : "Unavailable"
+            return row.set("fields", row.get("fields").set("usageExport", jsonValue(exportStatus)))
+        }
+        location := locRes.rows("rows")
+        summary := summarise(buildCostRows(location, planRes.rows("rows"), rates), location, win)
+        fields := row.get("fields").merge(Json {
+            gpuHoursMtd: summary.num("gpuHours"),
+            estimatedMtd: summary.num("estimatedUsd"),
+            usageExport: "Enabled"
+        })
+        var outputs = Json {}
+        outputs = outputs.set(summaryKey(), jsonValue(summary.encode()))
+        return row.set("fields", fields).set("resolvedOutputs", outputs)
+    }
+
+    scopedResult := (res: Json) => {
+        if res.flag("ok") { return res }
+        if res.num("status") == 403 && reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: true, status: 200, items: [], error: "" }
+        }
+        return res
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == "organization" {
+            return Json { ok: true, status: 200, items: [organizationRow(accountId)], error: "" }
+        }
+        if typeId == "cks-cluster" {
+            cRes := clusterList()
+            if !cRes.flag("ok") { return scopedResult(cRes) }
+            missedCheck := keepRowsThroughMissedZone(cRes.flag("missedZones"), "/v1beta1/cks/clusters")
+            if !missedCheck.flag("ok") { return Json { ok: false, status: 0, items: [], error: missedCheck.text("error") } }
+            return scopedResult(mapClusters(accountId, cRes.rows("items")))
+        }
+        if typeId == "node-pool" {
+            cRes := clusterList()
+            if !cRes.flag("ok") { return scopedResult(cRes) }
+            pRes := allPools()
+            if !pRes.flag("ok") { return scopedResult(pRes) }
+            missedCheck := keepRowsThroughMissedZone(cRes.flag("missedZones"), "/v1beta1/cks/clusters")
+            if !missedCheck.flag("ok") { return Json { ok: false, status: 0, items: [], error: missedCheck.text("error") } }
+            unread := pRes.rows("unread")
+            if unread.length > 0 {
+                var parentIds: string[] = []
+                for u in unread {
+                    parentIds.push(accountId + ":cks-cluster:" + u.asText())
+                }
+                if !reportUnreadListPart(Json { parentResourceIds: parentIds }) {
+                    return Json { ok: false, status: 0, items: [], error: pRes.text("failure") }
+                }
+            }
+            poolsMap := pRes.get("pools")
+            var out: Json[] = []
+            for c in cRes.rows("items") {
+                cid := c.text("id")
+                cName := c.text("name")
+                for p in poolsMap.rows(cid) {
+                    out.push(mapNodePool(accountId, Json { id: cid, name: cName }, p, rates))
+                }
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "instance-type" {
+            inUse := dict<number>()
+            pRes := poolsForRollup()
+            if !pRes.flag("ok") { return Json { ok: false, status: 0, items: [], error: pRes.text("error") } }
+            poolsMap := pRes.get("pools")
+            for cid in poolsMap.keys() {
+                for p in poolsMap.rows(cid) {
+                    t := p.get("spec").text("instanceType")
+                    inUse.put(t, inUse.getOr(t, 0) + p.get("status").num("currentNodes"))
+                }
+            }
+            var out: Json[] = []
+            for s in instanceTypes() {
+                out.push(mapInstanceType(accountId, s, rates, inUse.getOr(s.text("id"), 0)))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "vpc" {
+            vRes := vpcList()
+            if !vRes.flag("ok") { return scopedResult(vRes) }
+            missedCheck := keepRowsThroughMissedZone(vRes.flag("missedZones"), "/v1beta1/networking/vpcs")
+            if !missedCheck.flag("ok") { return Json { ok: false, status: 0, items: [], error: missedCheck.text("error") } }
+            var out: Json[] = []
+            for v in vRes.rows("items") {
+                out.push(mapVpc(accountId, v))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "bucket" {
+            bRes := listBuckets(ctx, httpService)
+            if !bRes.flag("ok") { return scopedResult(bRes) }
+            var out: Json[] = []
+            for b in bRes.rows("items") {
+                bName := b.text("name")
+                bLoc := b.text("location")
+                if bName != "" && bLoc != "" { bucketZones.put(bName, bLoc) }
+                out.push(mapBucket(accountId, b, rates))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        if typeId == "access-key" {
+            kRes := listAccessKeys(ctx, httpService)
+            if !kRes.flag("ok") { return scopedResult(kRes) }
+            var out: Json[] = []
+            for k in kRes.rows("items") {
+                out.push(mapAccessKey(accountId, k))
+            }
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        return Json { ok: false, status: 0, items: [], error: "CoreWeave plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "organization" {
+            return Json { ok: true, resource: organizationDetail(accountId), error: "" }
+        }
+        if typeId == "cks-cluster" {
+            cRes := clusterById(id)
+            if !cRes.flag("ok") { return Json { ok: false, resource: null, error: cRes.text("error") } }
+            mRes := mapClusters(accountId, [cRes.get("cluster")])
+            if !mRes.flag("ok") { return Json { ok: false, resource: null, error: mRes.text("error") } }
+            if mRes.rows("items").length > 0 {
+                return Json { ok: true, resource: mRes.rows("items")[0], error: "" }
+            }
+        }
+        if typeId == "node-pool" {
+            sp := splitPoolId(resourceId)
+            if !sp.flag("ok") { return Json { ok: false, resource: null, error: sp.text("error") } }
+            cid := sp.text("clusterId")
+            pName := sp.text("name")
+            cRes := clusterById(cid)
+            if !cRes.flag("ok") { return Json { ok: false, resource: null, error: cRes.text("error") } }
+            cluster := cRes.get("cluster")
+            pRes := getNodePool(ctx, cluster.text("apiServerEndpoint"), pName, httpService)
+            if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+            return Json {
+                ok: true,
+                resource: mapNodePool(accountId, Json { id: cid, name: cluster.text("name") }, pRes.get("pool"), rates),
+                error: ""
+            }
+        }
+        if typeId == "vpc" {
+            res := cwFetch(ctx, "/v1beta1/networking/vpcs/" + encodeUrlComponent(id), Json {}, httpService)
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            vpc := res.get("body").get("vpc")
+            if vpc.present() && vpc.kind() == "object" {
+                return Json { ok: true, resource: mapVpc(accountId, vpc), error: "" }
+            }
+        }
+        if typeId == "bucket" {
+            bRes := getBucket(ctx, id, httpService)
+            if !bRes.flag("ok") { return Json { ok: false, resource: null, error: bRes.text("error") } }
+            b := bRes.get("bucket")
+            if b.text("location") != "" { bucketZones.put(id, b.text("location")) }
+            return Json { ok: true, resource: mapBucket(accountId, b, rates), error: "" }
+        }
+        allRes := listResourcesImpl(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, resource: null, error: allRes.text("error") } }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, resource: r, error: "" }
+            }
+        }
+        return Json { ok: false, resource: null, error: "CoreWeave plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    bucketZone := (bucket: string) => {
+        if bucketZones.has(bucket) {
+            return Json { ok: true, zone: bucketZones.getOr(bucket, ""), error: "" }
+        }
+        bRes := getBucket(ctx, bucket, httpService)
+        if !bRes.flag("ok") { return Json { ok: false, zone: "", error: bRes.text("error") } }
+        loc := bRes.get("bucket").text("location")
+        if loc == "" {
+            return Json { ok: false, zone: "", error: "CoreWeave plugin: bucket \"" + bucket + "\" reported no zone" }
+        }
+        bucketZones.put(bucket, loc)
+        return Json { ok: true, zone: loc, error: "" }
+    }
+
+    kubeconfigFor := (cluster: Json) => {
+        server := apiServerOrigin(cluster.text("apiServerEndpoint"))
+        if server == "" {
+            return Json { ok: false, yaml: "", error: "CoreWeave plugin: this cluster has no API server endpoint yet. It appears once the control plane is Healthy." }
+        }
+        cName := cluster.text("name") != "" ? cluster.text("name") : (cluster.text("id") != "" ? cluster.text("id") : "cks")
+        user := "infrawrench-" + cName
+        lines := [
+            "apiVersion: v1",
+            "kind: Config",
+            "clusters:",
+            "  - name: " + jsonQuote(cName),
+            "    cluster:",
+            "      server: " + jsonQuote(server),
+            "contexts:",
+            "  - name: " + jsonQuote(cName),
+            "    context:",
+            "      cluster: " + jsonQuote(cName),
+            "      user: " + jsonQuote(user),
+            "current-context: " + jsonQuote(cName),
+            "users:",
+            "  - name: " + jsonQuote(user),
+            "    user:",
+            "      token: " + jsonQuote(token),
+            ""
+        ]
+        return Json { ok: true, yaml: join(lines, "\n"), error: "" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesImpl(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "cks-cluster" {
+            if outputKey == "nodeHourlyRates" {
+                var skus: string[] = []
+                for t in instanceTypes() { skus.push(t.text("id")) }
+                for k in rates.get("instance").keys() { skus.push(k) }
+                for k in rates.get("byPlan").get("on-demand").keys() { skus.push(k) }
+                return ClientReply.Ok(jsonValue(nodeHourlyRatesJson(rates, skus)))
+            }
+            if outputKey == "clusterId" { return ClientReply.Ok(jsonValue(id)) }
+            cRes := clusterById(id)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            cluster := cRes.get("cluster")
+            if outputKey == "apiServerEndpoint" {
+                return ClientReply.Ok(jsonValue(apiServerOrigin(cluster.text("apiServerEndpoint"))))
+            }
+            if outputKey == "kubeconfig" {
+                kc := kubeconfigFor(cluster)
+                if !kc.flag("ok") { return ClientReply.Err(kc.text("error"), 0) }
+                return ClientReply.Ok(jsonValue(kc.text("yaml")))
+            }
+        }
+        if typeId == "bucket" {
+            if outputKey == "bucketName" { return ClientReply.Ok(jsonValue(id)) }
+            if outputKey == "endpoint" { return ClientReply.Ok(jsonValue(s3Endpoint())) }
+            if outputKey == "region" {
+                zRes := bucketZone(id)
+                if !zRes.flag("ok") { return ClientReply.Err(zRes.text("error"), 0) }
+                return ClientReply.Ok(jsonValue(zRes.text("zone")))
+            }
+        }
+        if typeId == "vpc" && outputKey == "vpcId" { return ClientReply.Ok(jsonValue(id)) }
+        if typeId == "node-pool" && outputKey == "nodePoolName" {
+            sp := splitPoolId(resourceId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(sp.text("name")))
+        }
+        gRes := getResourceImpl(typeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+        r := gRes.get("resource")
+        ro := r.get("resolvedOutputs").get(outputKey)
+        if ro.present() { return ClientReply.Ok(jsonValue(ro.asText())) }
+        fv := r.get("fields").get(outputKey)
+        if fv.present() { return ClientReply.Ok(jsonValue(fv.asText())) }
+        return ClientReply.Err("CoreWeave plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        gRes := getResourceImpl(rtId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+        f := gRes.get("resource").get("fields")
+
+        if rtId == "organization" {
+            gpuMtd := f.get("gpuHoursMtd").present() ? f.get("gpuHoursMtd").asText() : "—"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "GPU-hours (MTD)", value: gpuMtd },
+                Json { label: "Estimated (MTD)", value: formatDashUsd(f.get("estimatedMtd")) }
+            ]))
+        }
+        if rtId == "cks-cluster" {
+            st := f.get("status").present() ? f.text("status") : "—"
+            gpus := f.get("gpuCount").present() ? f.get("gpuCount").asText() : "—"
+            runRate := f.get("hourlyRunRate").kind() == "number" ? formatDashUsd(f.get("hourlyRunRate")) + "/h" : "—"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st },
+                Json { label: "GPUs", value: gpus },
+                Json { label: "Run rate", value: runRate }
+            ]))
+        }
+        if rtId == "node-pool" {
+            cur := f.get("currentNodes").present() ? f.get("currentNodes").asText() : "0"
+            tgt := f.get("targetNodes").present() ? f.get("targetNodes").asText() : "0"
+            runRate := f.get("hourlyRunRate").kind() == "number" ? formatDashUsd(f.get("hourlyRunRate")) + "/h" : "—"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Nodes", value: cur + " / " + tgt },
+                Json { label: "Run rate", value: runRate }
+            ]))
+        }
+        if rtId == "bucket" {
+            sz := f.get("size").present() ? f.text("size") : "—"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Size", value: sz },
+                Json { label: "Est. monthly", value: formatDashUsd(f.get("estimatedMonthlyUsd")) }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+
+        if rtId == "organization" {
+            tr := rangeOrDefault(timeRange, usageMetricsWindowMs())
+            costRange := Json {
+                fromDate: substring(isoFromMillis(tr.num("startMs")), 0, 10),
+                toDate: substring(isoFromMillis(tr.num("endMs")), 0, 10)
+            }
+            win := exportWindow(costRange, now())
+            if !win.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            locRes := fetchFocusRows(ctx, Json {
+                startTime: win.text("start"),
+                endTime: win.text("end"),
+                groupBy: "location",
+                partial: true
+            }, httpService)
+            planRes := fetchFocusRows(ctx, Json {
+                startTime: win.text("start"),
+                endTime: win.text("end"),
+                groupBy: "capacity_plan",
+                partial: true
+            }, httpService)
+            var emptyRows: Json[] = []
+            locRows := locRes.flag("ok") ? locRes.rows("rows") : emptyRows
+            planRows := planRes.flag("ok") ? planRes.rows("rows") : emptyRows
+            var out: Json[] = []
+            for s in gpuHourSeriesFromRows(locRows) { out.push(s) }
+            for s in spendSeries(buildCostRows(locRows, planRows, rates)) { out.push(s) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if rtId == "cks-cluster" {
+            tr := rangeOrDefault(timeRange, defaultMetricsWindowMs())
+            id := externalIdOf(resourceId)
+            cRes := clusterById(id)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            cluster := cRes.get("cluster")
+            var out: Json[] = []
+            for s in gpuSeries(ctx, clusterSelector(cluster.text("name")), tr, httpService) {
+                out.push(s)
+            }
+            widened := Json {
+                startMs: min(tr.num("startMs"), tr.num("endMs") - 7 * 86400000),
+                endMs: tr.num("endMs")
+            }
+            for s in gpuHourSeries(ctx, widened, id, httpService) {
+                out.push(s)
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if rtId == "node-pool" {
+            tr := rangeOrDefault(timeRange, defaultMetricsWindowMs())
+            sp := splitPoolId(resourceId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            cRes := clusterById(sp.text("clusterId"))
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            cluster := cRes.get("cluster")
+            nRes := nodeNamesInPool(ctx, cluster.text("apiServerEndpoint"), sp.text("name"), httpService)
+            if !nRes.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            var nodes: string[] = []
+            for n in nRes.rows("nodes") { nodes.push(n.asText()) }
+            if nodes.length == 0 { return ClientReply.Ok(jsonValue([])) }
+            return ClientReply.Ok(jsonValue(gpuSeries(ctx, nodesSelector(cluster.text("name"), nodes), tr, httpService)))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        dateRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object"
+                ? opts.get("range")
+                : (opts.get("dateRange").kind() == "object" ? opts.get("dateRange") : opts))
+        res := fetchCoreWeaveCostData(ctx, rates, dateRange, now(), httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    verifyCredentialsFn := () => {
+        return ClientReply.Ok(verifyCoreWeaveCredentials(ctx, httpService))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() ? parentResourceIdArg.asText() : ""
+
+        if typeId == "cks-cluster" {
+            vRes := vpcList()
+            cRes := clusterList()
+            var emptyList: Json[] = []
+            vpcs := vRes.flag("ok") ? vRes.rows("items") : emptyList
+            clusters := cRes.flag("ok") ? cRes.rows("items") : emptyList
+            var versions: string[] = []
+            for kv in kubernetesVersions() { versions.push(kv) }
+            for c in clusters {
+                ver := c.text("version")
+                if ver != "" && !includes(versions, ver) { versions.push(ver) }
+            }
+            var prefixOptions: Json[] = []
+            for v in vpcs {
+                vid := v.text("id")
+                vLabel := v.text("name") != "" ? v.text("name") : vid
+                for p in v.rows("vpcPrefixes") {
+                    pName := p.text("name")
+                    if pName == "" { continue }
+                    var opt = Json { id: vid + "/" + pName, label: vLabel + ": " + pName }
+                    if p.text("value") != "" {
+                        opt = opt.set("description", jsonValue(p.text("value")))
+                    }
+                    prefixOptions.push(opt)
+                }
+            }
+            makePrefixField := (key: string, label: string, description: string, pattern: string) => {
+                var defVal = ""
+                for o in prefixOptions {
+                    if testPattern(pattern, "i", o.text("label")) {
+                        defVal = o.text("id")
+                        break
+                    }
+                }
+                var f = Json {
+                    key,
+                    label,
+                    kind: "select",
+                    required: true,
+                    description,
+                    options: prefixOptions
+                }
+                if defVal != "" { f = f.set("defaultValue", jsonValue(defVal)) }
+                return f
+            }
+            var vpcOpts: Json[] = []
+            for v in vpcs {
+                vid := v.text("id")
+                vLabel := v.text("name") != "" ? v.text("name") : vid
+                vpcOpts.push(Json { id: vid, label: vLabel + " (" + v.text("zone") + ")" })
+            }
+            var verOpts: Json[] = []
+            for ver in versions { verOpts.push(Json { id: ver, label: ver }) }
+
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "1 to 30 lowercase letters, numbers and hyphens. Cannot be changed later."
+                    },
+                    Json {
+                        key: "vpcId",
+                        label: "VPC",
+                        kind: "select",
+                        required: true,
+                        description: "The cluster is created in this VPC's zone. No VPC yet? Create one first under VPCs; the default prefixes cover a cluster.",
+                        options: vpcOpts
+                    },
+                    Json {
+                        key: "version",
+                        label: "Kubernetes Version",
+                        kind: "select",
+                        required: true,
+                        defaultValue: versions.length > 0 ? versions[0] : "",
+                        options: verOpts
+                    },
+                    yesNoField("public", "Public API Server", true, "Reachable from the Internet. Infrawrench needs this (or a bastion in the VPC) to show the cluster's workloads."),
+                    makePrefixField("podCidrName", "Pod CIDR Prefix", "Must belong to the VPC you picked.", "pod"),
+                    makePrefixField("serviceCidrName", "Service CIDR Prefix", "Must belong to the VPC you picked.", "service"),
+                    makePrefixField("internalLbCidrName", "Internal Load Balancer Prefix", "Must belong to the VPC you picked. More can be added later in the CoreWeave Console.", "lb|load")
+                ]
+            })
+        }
+
+        if typeId == "node-pool" {
+            var fields: Json[] = []
+            var zone = ""
+            if parentResourceId != "" {
+                cRes := clusterById(externalIdOf(parentResourceId))
+                if cRes.flag("ok") { zone = cRes.get("cluster").text("zone") }
+            } else {
+                cRes := clusterList()
+                var cOpts: Json[] = []
+                if cRes.flag("ok") {
+                    for c in cRes.rows("items") {
+                        cid := c.text("id")
+                        cLabel := c.text("name") != "" ? c.text("name") : cid
+                        cOpts.push(Json { id: cid, label: cLabel + " (" + c.text("zone") + ")" })
+                    }
+                }
+                fields.push(Json {
+                    key: "clusterId",
+                    label: "Cluster",
+                    kind: "select",
+                    required: true,
+                    options: cOpts
+                })
+            }
+            specHasZone := (spec: Json, z: string) => {
+                if z == "" { return false }
+                for item in spec.rows("zones") {
+                    if item.asText() == z { return true }
+                }
+                return false
+            }
+            sortedTypes := sorted(instanceTypes(), (a: Json, b: Json) => {
+                az := specHasZone(a, zone) ? 0 : 1
+                bz := specHasZone(b, zone) ? 0 : 1
+                if az != bz { return az - bz }
+                af := a.text("family")
+                bf := b.text("family")
+                if af == bf { return 0 }
+                return af == "gpu" ? -1 : 1
+            })
+            var typeOpts: Json[] = []
+            for t in sortedTypes {
+                tid := t.text("id")
+                rate := instanceHourRate(rates, tid, "on-demand")
+                hw := t.text("gpuModel") != "" ? ("" + t.num("gpuCount") + "× " + t.text("gpuModel")) : ("" + t.num("vcpus") + " vCPU")
+                price := rate.text("source") == "unpriced" ? "price on request" : ("$" + fixed(rate.num("rate"), 2) + "/h")
+                where := (zone != "" && !specHasZone(t, zone)) ? (", not listed in " + zone) : ""
+                typeOpts.push(Json {
+                    id: tid,
+                    label: t.text("name") + " (" + tid + ")",
+                    description: hw + ", " + price + where
+                })
+            }
+            fields.push(Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: true,
+                description: "Lowercase letters, numbers and hyphens."
+            })
+            fields.push(Json {
+                key: "instanceType",
+                label: "Instance Type",
+                kind: "select",
+                required: true,
+                description: "Cannot be changed later. Types offered in the cluster's zone are listed first; rack-scale NVL72 types are sized in racks of 18 Nodes.",
+                options: typeOpts
+            })
+            fields.push(Json {
+                key: "computeClass",
+                label: "Compute Class",
+                kind: "select",
+                required: true,
+                defaultValue: "default",
+                options: [
+                    Json { id: "default", label: "Reserved or On-Demand", description: "Standard capacity." },
+                    Json { id: "spot", label: "Spot", description: "Preemptible, with a 7-minute warning." }
+                ]
+            })
+            fields.push(Json {
+                key: "targetNodes",
+                label: "Target Nodes",
+                kind: "number",
+                required: false,
+                defaultValue: "1",
+                minValue: 0,
+                description: "Multiples of 18 for rack-scale types. With autoscaling, between the bounds below."
+            })
+            fields.push(yesNoField("autoscaling", "Autoscaling", false, ""))
+            fields.push(Json {
+                key: "minNodes",
+                label: "Autoscaler Minimum",
+                kind: "number",
+                required: false,
+                minValue: 0,
+                showWhen: Json { fieldKey: "autoscaling", fieldValue: "true" }
+            })
+            fields.push(Json {
+                key: "maxNodes",
+                label: "Autoscaler Maximum",
+                kind: "number",
+                required: false,
+                minValue: 0,
+                showWhen: Json { fieldKey: "autoscaling", fieldValue: "true" }
+            })
+            fields.push(Json {
+                key: "gpuDriver",
+                label: "GPU Driver Major Version",
+                kind: "text",
+                required: false,
+                placeholder: "Leave empty for the CKS default"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "vpc" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Up to 30 characters."
+                    },
+                    zoneField("A cluster can only use a VPC in its own zone."),
+                    Json {
+                        key: "prefixes",
+                        label: "VPC Prefixes",
+                        kind: "text",
+                        required: false,
+                        defaultValue: DEFAULT_VPC_PREFIXES,
+                        description: "Named ranges as name=CIDR, comma separated. A CKS cluster needs one for pods, one for services and one for internal load balancers; these defaults are the ones CoreWeave's own examples use."
+                    },
+                    yesNoField("disablePublicServices", "Block Public Ingress", false, ""),
+                    yesNoField("disablePublicAccess", "Block Internet Egress", false, "")
+                ]
+            })
+        }
+
+        if typeId == "bucket" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Globally unique. Lowercase letters, numbers, dots and hyphens; cannot start with cw- or vip-."
+                    },
+                    zoneField("Where the bucket's data lives. Put it in the same zone as the clusters that read it.")
+                ]
+            })
+        }
+
+        return ClientReply.Err("CoreWeave plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdArg: Json) => {
+        parentResourceId := parentResourceIdArg.present() ? parentResourceIdArg.asText() : ""
+        rName := trim(fields.text("name"))
+
+        if typeId == "cks-cluster" {
+            if !testPattern("^[a-z0-9]([-a-z0-9]{0,28}[a-z0-9])?$", "", rName) {
+                return ClientReply.Err("Cluster names are 1 to 30 lowercase letters, numbers and hyphens, and cannot start or end with a hyphen.", 0)
+            }
+            vpcId := trim(fields.text("vpcId"))
+            vRes := vpcList()
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            var foundVpc = jsonValue(null)
+            for v in vRes.rows("items") {
+                if v.text("id") == vpcId {
+                    foundVpc = v
+                    break
+                }
+            }
+            if !foundVpc.present() { return ClientReply.Err("Pick the VPC the cluster runs in.", 0) }
+            resolvePrefix := (key: string, label: string) => {
+                raw := trim(fields.text(key))
+                slash := indexOf(raw, "/")
+                owner := slash >= 0 ? substring(raw, 0, slash) : vpcId
+                prefixName := slash >= 0 ? substring(raw, slash + 1, len(raw)) : raw
+                if prefixName == "" { return Json { ok: false, name: "", error: "Pick the " + label + "." } }
+                var hasPref = false
+                for p in foundVpc.rows("vpcPrefixes") {
+                    if p.text("name") == prefixName { hasPref = true }
+                }
+                if owner != vpcId || !hasPref {
+                    vLabel := foundVpc.text("name") != "" ? foundVpc.text("name") : vpcId
+                    return Json {
+                        ok: false,
+                        name: "",
+                        error: "The " + label + " \"" + prefixName + "\" is not a prefix of VPC " + vLabel + ". Pick one of that VPC's prefixes, or add it to the VPC first."
+                    }
+                }
+                return Json { ok: true, name: prefixName, error: "" }
+            }
+            podP := resolvePrefix("podCidrName", "pod CIDR prefix")
+            if !podP.flag("ok") { return ClientReply.Err(podP.text("error"), 0) }
+            svcP := resolvePrefix("serviceCidrName", "service CIDR prefix")
+            if !svcP.flag("ok") { return ClientReply.Err(svcP.text("error"), 0) }
+            lbP := resolvePrefix("internalLbCidrName", "internal load balancer prefix")
+            if !lbP.flag("ok") { return ClientReply.Err(lbP.text("error"), 0) }
+
+            pubRaw := fields.get("public").exists() ? fields.text("public") : "true"
+            verRaw := trim(fields.text("version"))
+            version := verRaw != "" ? verRaw : kubernetesVersions()[0]
+            body := Json {
+                name: rName,
+                zone: foundVpc.text("zone"),
+                vpcId,
+                public: parseBool(pubRaw),
+                version,
+                network: Json {
+                    podCidrName: podP.text("name"),
+                    serviceCidrName: svcP.text("name"),
+                    internalLbCidrNames: [lbP.text("name")]
+                }
+            }
+            res := cwFetch(ctx, "/v1beta1/cks/clusters", Json { method: "POST", body }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            created := res.get("body").get("cluster")
+            if !created.present() || created.kind() != "object" {
+                return ClientReply.Err("CoreWeave plugin: cluster create returned no cluster", 0)
+            }
+            return ClientReply.Ok(mapCluster(accountId, created, foundVpc.text("name"), jsonValue(null)))
+        }
+
+        if typeId == "node-pool" {
+            cid := parentResourceId != "" ? externalIdOf(parentResourceId) : trim(fields.text("clusterId"))
+            if cid == "" { return ClientReply.Err("Pick the cluster the Node Pool belongs to.", 0) }
+            nameErr := validatePoolName(rName)
+            if nameErr != "" { return ClientReply.Err(nameErr, 0) }
+            instType := trim(fields.text("instanceType"))
+            if instType == "" { return ClientReply.Err("Pick an instance type.", 0) }
+            autoscaling := parseBool(fields.text("autoscaling"))
+            tRes := wholeNumber("Target Nodes", fields.text("targetNodes"))
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            var sizeObj = Json {
+                instanceType: instType,
+                autoscaling,
+                computeClass: fields.text("computeClass")
+            }
+            if tRes.flag("hasValue") { sizeObj = sizeObj.set("targetNodes", tRes.get("value")) }
+            if autoscaling {
+                minR := wholeNumber("Autoscaler minimum", fields.text("minNodes"))
+                if !minR.flag("ok") { return ClientReply.Err(minR.text("error"), 0) }
+                maxR := wholeNumber("Autoscaler maximum", fields.text("maxNodes"))
+                if !maxR.flag("ok") { return ClientReply.Err(maxR.text("error"), 0) }
+                if minR.flag("hasValue") { sizeObj = sizeObj.set("minNodes", minR.get("value")) }
+                if maxR.flag("hasValue") { sizeObj = sizeObj.set("maxNodes", maxR.get("value")) }
+            }
+            specRes := buildNodePoolSpec(sizeObj, trim(fields.text("gpuDriver")))
+            if !specRes.flag("ok") { return ClientReply.Err(specRes.text("error"), 0) }
+            cRes := clusterById(cid)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            cluster := cRes.get("cluster")
+            pRes := createNodePool(ctx, cluster.text("apiServerEndpoint"), Json {
+                metadata: Json { name: rName },
+                spec: specRes.get("spec")
+            }, httpService)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            invalidate()
+            return ClientReply.Ok(mapNodePool(accountId, Json { id: cid, name: cluster.text("name") }, pRes.get("pool"), rates))
+        }
+
+        if typeId == "vpc" {
+            if rName == "" || len(rName) > 30 { return ClientReply.Err("VPC names are 1 to 30 characters.", 0) }
+            zone := trim(fields.text("zone"))
+            if zone == "" { return ClientReply.Err("Pick a zone.", 0) }
+            pRes := parsePrefixes(fields.text("prefixes"))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            var body = Json {
+                name: rName,
+                zone,
+                ingress: Json { disablePublicServices: parseBool(fields.text("disablePublicServices")) },
+                egress: Json { disablePublicAccess: parseBool(fields.text("disablePublicAccess")) }
+            }
+            if pRes.rows("prefixes").length > 0 {
+                body = body.set("vpcPrefixes", pRes.get("prefixes"))
+            }
+            res := cwFetch(ctx, "/v1beta1/networking/vpcs", Json { method: "POST", body }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            created := res.get("body").get("vpc")
+            if !created.present() || created.kind() != "object" {
+                return ClientReply.Err("CoreWeave plugin: VPC create returned no VPC", 0)
+            }
+            return ClientReply.Ok(mapVpc(accountId, created))
+        }
+
+        if typeId == "bucket" {
+            bErr := validateBucketName(rName)
+            if bErr != "" { return ClientReply.Err(bErr, 0) }
+            zone := trim(fields.text("zone"))
+            if zone == "" { return ClientReply.Err("Pick a zone.", 0) }
+            cRes := createBucket(ctx, s3CredCache, rName, zone, httpService)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+            bucketZones.put(rName, zone)
+            gRes := getBucket(ctx, rName, httpService)
+            bObj := gRes.flag("ok") ? gRes.get("bucket") : Json { name: rName, location: zone }
+            return ClientReply.Ok(mapBucket(accountId, bObj, rates))
+        }
+
+        return ClientReply.Err("CoreWeave plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "cks-cluster" {
+            cRes := clusterById(id)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            current := cRes.get("cluster")
+            var mask: string[] = []
+            var body = Json { id, version: current.text("version") }
+            if fields.get("version").exists() {
+                ver := trim(fields.text("version"))
+                if !testPattern("^v\\d+\\.\\d+$", "", ver) {
+                    return ClientReply.Err("Use a minor version such as v1.36.", 0)
+                }
+                body = body.set("version", jsonValue(ver))
+                mask.push("version")
+            }
+            if fields.get("public").exists() {
+                body = body.set("public", jsonValue(parseBool(fields.text("public"))))
+                mask.push("public")
+            }
+            if mask.length > 0 {
+                body = body.set("updateMask", jsonValue(join(mask, ",")))
+                pRes := cwFetch(ctx, "/v1beta1/cks/clusters/" + encodeUrlComponent(id), Json { method: "PATCH", body }, httpService)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                invalidate()
+            }
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+
+        if typeId == "node-pool" {
+            sp := splitPoolId(resourceId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            cid := sp.text("clusterId")
+            pName := sp.text("name")
+            cRes := clusterById(cid)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            cluster := cRes.get("cluster")
+            endpoint := cluster.text("apiServerEndpoint")
+            pRes := getNodePool(ctx, endpoint, pName, httpService)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            pool := pRes.get("pool")
+            spec := pool.get("spec")
+            autoscaling := fields.get("autoscaling").exists() ? parseBool(fields.text("autoscaling")) : spec.flag("autoscaling")
+
+            var targetVal = jsonValue(targetNodesOf(pool))
+            if fields.get("targetNodes").exists() {
+                tR := wholeNumber("Target Nodes", fields.text("targetNodes"))
+                if !tR.flag("ok") { return ClientReply.Err(tR.text("error"), 0) }
+                targetVal = tR.flag("hasValue") ? tR.get("value") : jsonValue(null)
+            }
+            var minVal = spec.get("minNodes")
+            if fields.get("minNodes").exists() {
+                mR := wholeNumber("Autoscaler minimum", fields.text("minNodes"))
+                if !mR.flag("ok") { return ClientReply.Err(mR.text("error"), 0) }
+                minVal = mR.flag("hasValue") ? mR.get("value") : jsonValue(null)
+            }
+            var maxVal = spec.get("maxNodes")
+            if fields.get("maxNodes").exists() {
+                mR := wholeNumber("Autoscaler maximum", fields.text("maxNodes"))
+                if !mR.flag("ok") { return ClientReply.Err(mR.text("error"), 0) }
+                maxVal = mR.flag("hasValue") ? mR.get("value") : jsonValue(null)
+            }
+            instType := spec.text("instanceType")
+            var sizeCheck = Json {
+                instanceType: instType,
+                autoscaling,
+                computeClass: spec.text("computeClass")
+            }
+            if targetVal.kind() == "number" { sizeCheck = sizeCheck.set("targetNodes", targetVal) }
+            if minVal.kind() == "number" { sizeCheck = sizeCheck.set("minNodes", minVal) }
+            if maxVal.kind() == "number" { sizeCheck = sizeCheck.set("maxNodes", maxVal) }
+            vErr := validatePoolSize(sizeCheck)
+            if vErr != "" { return ClientReply.Err(vErr, 0) }
+
+            var patch = Json {}
+            if fields.get("targetNodes").exists() && targetVal.kind() == "number" {
+                usesRacks := spec.get("targetRacks").kind() == "number" && spec.get("targetNodes").kind() != "number"
+                if usesRacks && isRackScale(instType) {
+                    patch = patch.set("targetRacks", jsonValue(targetVal.asNum() / 18))
+                } else {
+                    patch = patch.set("targetNodes", targetVal)
+                }
+            }
+            if fields.get("autoscaling").exists() {
+                patch = patch.set("autoscaling", jsonValue(autoscaling))
+            }
+            if autoscaling && (fields.get("minNodes").exists() || fields.get("autoscaling").exists()) && minVal.kind() == "number" {
+                patch = patch.set("minNodes", minVal)
+            }
+            if autoscaling && (fields.get("maxNodes").exists() || fields.get("autoscaling").exists()) && maxVal.kind() == "number" {
+                patch = patch.set("maxNodes", maxVal)
+            }
+            if fields.get("scaleDownStrategy").exists() && fields.text("scaleDownStrategy") != "" {
+                patch = patch.set("lifecycle", Json { scaleDownStrategy: fields.text("scaleDownStrategy") })
+            }
+            if patch.keys().length == 0 {
+                return ClientReply.Ok(mapNodePool(accountId, Json { id: cid, name: cluster.text("name") }, pool, rates))
+            }
+            uRes := patchNodePool(ctx, endpoint, pName, Json { spec: patch }, httpService)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            invalidate()
+            return ClientReply.Ok(mapNodePool(accountId, Json { id: cid, name: cluster.text("name") }, uRes.get("pool"), rates))
+        }
+
+        if typeId == "vpc" {
+            vRes := cwFetch(ctx, "/v1beta1/networking/vpcs/" + encodeUrlComponent(id), Json {}, httpService)
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            vpc := vRes.get("body").get("vpc")
+            if !vpc.present() || vpc.kind() != "object" {
+                return ClientReply.Err("CoreWeave plugin: VPC " + id + " not found", 404)
+            }
+            var mask: string[] = []
+            var body = Json { id }
+            if fields.get("prefixes").exists() {
+                pRes := parsePrefixes(fields.text("prefixes"))
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+                body = body.set("vpcPrefixes", pRes.get("prefixes"))
+                mask.push("vpcPrefixes")
+            }
+            if fields.get("disablePublicServices").exists() {
+                body = body.set("ingress", Json { disablePublicServices: parseBool(fields.text("disablePublicServices")) })
+                mask.push("ingress")
+            }
+            if fields.get("disablePublicAccess").exists() {
+                body = body.set("egress", Json { disablePublicAccess: parseBool(fields.text("disablePublicAccess")) })
+                mask.push("egress")
+            }
+            if mask.length > 0 {
+                body = body.set("updateMask", jsonValue(join(mask, ",")))
+                uRes := cwFetch(ctx, "/v1beta1/networking/vpcs/" + encodeUrlComponent(id), Json { method: "PATCH", body }, httpService)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                invalidate()
+            }
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+
+        if typeId == "bucket" {
+            bRes := getBucket(ctx, id, httpService)
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+            current := bRes.get("bucket")
+            var settings = Json {}
+            if fields.get("auditLogging").exists() {
+                settings = settings.set("auditLoggingEnabled", jsonValue(parseBool(fields.text("auditLogging"))))
+            }
+            archiveOn := fields.get("archiveEnabled").exists() ? parseBool(fields.text("archiveEnabled")) : current.get("settings").flag("archiveEnabled")
+            if fields.get("archiveEnabled").exists() {
+                settings = settings.set("archiveEnabled", jsonValue(archiveOn))
+            }
+            if fields.get("archiveAfterDays").exists() || (fields.get("archiveEnabled").exists() && archiveOn) {
+                dR := wholeNumber("Archive after", fields.text("archiveAfterDays"))
+                if !dR.flag("ok") { return ClientReply.Err(dR.text("error"), 0) }
+                curDays := current.get("settings").get("archiveAfterLastAccessDays")
+                hasDays := dR.flag("hasValue") || curDays.kind() == "number"
+                days := dR.flag("hasValue") ? dR.num("value") : curDays.asNum()
+                if archiveOn && (!hasDays || days < 1) {
+                    return ClientReply.Err("Archiving needs the number of days without access, 1 or more.", 0)
+                }
+                if hasDays {
+                    settings = settings.set("archiveAfterLastAccessDays", jsonValue(days))
+                }
+            }
+            if fields.get("capacityCapGb").exists() {
+                raw := trim(fields.text("capacityCapGb"))
+                if raw != "" {
+                    gb := parseNumber(raw)
+                    if !finite(gb) || gb < 0 {
+                        return ClientReply.Err("The capacity cap must be 0 GB or more.", 0)
+                    }
+                    settings = settings.set("capacityCapBytes", jsonValue("" + round(gb * 1000000000)))
+                }
+            }
+            if settings.keys().length > 0 {
+                sRes := setBucketSettings(ctx, id, settings, httpService)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            }
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+
+        return ClientReply.Err("CoreWeave plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "cks-cluster" {
+            res := cwFetch(ctx, "/v1beta1/cks/clusters/" + encodeUrlComponent(id), Json { method: "DELETE" }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Void
+        }
+        if typeId == "node-pool" {
+            sp := splitPoolId(resourceId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            cRes := clusterById(sp.text("clusterId"))
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            dRes := deleteNodePool(ctx, cRes.get("cluster").text("apiServerEndpoint"), sp.text("name"), httpService)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            invalidate()
+            return ClientReply.Void
+        }
+        if typeId == "vpc" {
+            res := cwFetch(ctx, "/v1beta1/networking/vpcs/" + encodeUrlComponent(id), Json { method: "DELETE" }, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Void
+        }
+        if typeId == "bucket" {
+            zRes := bucketZone(id)
+            if !zRes.flag("ok") { return ClientReply.Err(zRes.text("error"), 0) }
+            dRes := deleteBucket(ctx, s3CredCache, id, zRes.text("zone"), httpService)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+            bucketZones.remove(id)
+            invalidate()
+            return ClientReply.Void
+        }
+        return ClientReply.Err("CoreWeave plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : (resource.text("resourceId") != "" ? resource.text("resourceId") : resource.text("externalId"))
+        accountId := resource.text("accountId")
+
+        if typeId == "node-pool" && (actionId == "scale-to-zero" || actionId == "restore") {
+            sp := splitPoolId(resourceId)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            cRes := clusterById(sp.text("clusterId"))
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            endpoint := cRes.get("cluster").text("apiServerEndpoint")
+            pRes := getNodePool(ctx, endpoint, sp.text("name"), httpService)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            pool := pRes.get("pool")
+            if actionId == "scale-to-zero" {
+                if targetNodesOf(pool) == 0 && !pool.get("spec").flag("autoscaling") {
+                    return ClientReply.Void
+                }
+                uRes := patchNodePool(ctx, endpoint, sp.text("name"), scaleToZeroPatch(pool), httpService)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            } else {
+                rp := restorePatch(pool)
+                if !rp.flag("ok") { return ClientReply.Err(rp.text("error"), 0) }
+                uRes := patchNodePool(ctx, endpoint, sp.text("name"), rp.get("patch"), httpService)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            }
+            invalidate()
+            return ClientReply.Void
+        }
+
+        if typeId == "access-key" && (actionId == "suspend-principal" || actionId == "activate-principal") {
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            principal := gRes.get("resource").get("fields").text("principal")
+            if principal == "" {
+                return ClientReply.Err("CoreWeave did not report an owner for this access key.", 0)
+            }
+            statusVal := actionId == "suspend-principal" ? "SUSPENDED" : "ACTIVE"
+            sRes := setPrincipalKeyStatus(ctx, principal, statusVal, httpService)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("CoreWeave plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    listStorageObjectsFn := (bucket: string, prefixArg: Json) => {
+        prefix := prefixArg.present() ? prefixArg.asText() : ""
+        zRes := bucketZone(bucket)
+        if !zRes.flag("ok") { return ClientReply.Err(zRes.text("error"), 0) }
+        cfgRes := s3ConfigFor(ctx, s3CredCache, zRes.text("zone"), httpService)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+        res := typedListS3Objects(cfgRes.get("cfg"), bucket, prefix, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("objects"))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        zRes := bucketZone(bucket)
+        if !zRes.flag("ok") { return ClientReply.Err(zRes.text("error"), 0) }
+        cfgRes := s3ConfigFor(ctx, s3CredCache, zRes.text("zone"), httpService)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+        var bodyBase64 = ""
+        var contentType = ""
+        if file.kind() == "object" {
+            contentType = file.text("type") != "" ? file.text("type") : file.text("contentType")
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+            } else if file.get("body").kind() == "string" {
+                bodyBase64 = utf8(file.text("body")).base64()
+            }
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+        }
+        res := typedUploadS3Object(cfgRes.get("cfg"), bucket, key, bodyBase64, contentType, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        zRes := bucketZone(bucket)
+        if !zRes.flag("ok") { return ClientReply.Err(zRes.text("error"), 0) }
+        cfgRes := s3ConfigFor(ctx, s3CredCache, zRes.text("zone"), httpService)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+        res := typedMakeS3Folder(cfgRes.get("cfg"), bucket, key, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        zRes := bucketZone(bucket)
+        if !zRes.flag("ok") { return ClientReply.Err(zRes.text("error"), 0) }
+        cfgRes := s3ConfigFor(ctx, s3CredCache, zRes.text("zone"), httpService)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+        res := typedDeleteS3Object(cfgRes.get("cfg"), bucket, key, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        verifyCredentials: () => verifyCredentialsFn(),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        listStorageObjects: (bucket: string, prefix: Json) => listStorageObjectsFn(bucket, prefix),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderCoreWeaveDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderCoreWeaveSidebar(resource),
+        capabilities
+    }
+}

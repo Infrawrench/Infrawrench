@@ -1,0 +1,1788 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, toUpper, indexOf, substring, len, contains } from "std/str"
+import { min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { dict, includes, sorted, reversed, slice, compareText } from "std/collections"
+import { externalIdOf, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, keepIfAble, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    axiomListOf,
+    edgeDeploymentLabel,
+    isPersonalToken,
+    makeAxiomConfig,
+    mgmtDelete,
+    mgmtGet,
+    mgmtListOffset,
+    mgmtPost,
+    mgmtPut,
+    orgRefusedApiToken
+} from "./api"
+import { aplDataset, firstRows, runApl } from "./apl"
+import {
+    datasetEdgeUrl,
+    mapAnnotation,
+    mapDashboard,
+    mapDataset,
+    mapField,
+    mapMonitor,
+    mapNotifier,
+    mapOrganization,
+    mapStarredQuery,
+    mapToken,
+    mapUser,
+    mapView,
+    mapVirtualField,
+    notifierChannel,
+    resourceIdFor
+} from "./mappers"
+import {
+    aplSeries,
+    auditTotal,
+    datasetSeries,
+    defaultMetricsWindowMs,
+    ingestTotalApl,
+    organizationSeries,
+    queryTotalApl,
+    rangeOrDefault,
+    usageMetricsWindowMs
+} from "./metrics"
+import { readAxiomOrg, tokenAccepted, verifyAxiomCredentials } from "./preflight"
+import { monitorHistoryKey, renderAxiomDetail, renderAxiomSidebar } from "./render"
+
+func tokenSecretField() string { return "token" }
+func refusedTokenMemoryMs() number { return 60000 }
+
+func optItem(id: string, label: string) Json {
+    return Json { id, label: label != "" ? label : id }
+}
+
+func trimmedField(fields: Json, key: string) string {
+    return trim(fields.text(key))
+}
+
+func parseOptNum(raw: string, hasFallback: bool, fallback: number) Json {
+    t := trim(raw)
+    if t == "" {
+        return hasFallback ? Json { ok: true, value: fallback } : Json { ok: false, value: 0 }
+    }
+    n := parseNumber(t)
+    if finite(n) { return Json { ok: true, value: n } }
+    return hasFallback ? Json { ok: true, value: fallback } : Json { ok: false, value: 0 }
+}
+
+func parseBoolField(raw: string) bool {
+    return raw == "true" || raw == "yes" || raw == "1"
+}
+
+func csvList(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+func parseJsonOrCsvStrings(raw: string) string[] {
+    t := trim(raw)
+    if t == "" { return [] }
+    parsed := readJson(t)
+    if parsed.kind() == "array" {
+        var out: string[] = []
+        for item in parsed.list() {
+            s := item.asText()
+            if s != "" { out.push(s) }
+        }
+        return out
+    }
+    return csvList(t)
+}
+
+func writeIdCheck(resourceId: string) Json {
+    id := externalIdOf(resourceId)
+    if id == "" {
+        return Json { ok: false, error: "Axiom plugin: refusing to act on \"" + resourceId + "\" without an id" }
+    }
+    return Json { ok: true, id }
+}
+
+func parseFieldKey(id: string) Json {
+    slash := indexOf(id, "/")
+    if slash <= 0 || slash >= len(id) - 1 {
+        return Json { ok: false, error: "Axiom plugin: refusing field \"" + id + "\" without an id" }
+    }
+    return Json {
+        ok: true,
+        dataset: substring(id, 0, slash),
+        name: substring(id, slash + 1, len(id))
+    }
+}
+
+func orgCapabilityNames() string[] {
+    return [
+        "annotations",
+        "apiTokens",
+        "auditLog",
+        "billing",
+        "dashboards",
+        "datasets",
+        "endpoints",
+        "flows",
+        "integrations",
+        "monitors",
+        "notifiers",
+        "rbac",
+        "sharedAccessKeys",
+        "users",
+        "views"
+    ]
+}
+
+// Build notifier properties for a channel, merging with current properties.
+// Returns Json { ok, properties, error }
+export func notifierProperties(channel: string, fields: Json, current: Json) Json {
+    target := trimmedField(fields, "target")
+    secret := trimmedField(fields, "secret")
+    cur := current.kind() == "object" ? current : Json {}
+
+    if channel == "email" {
+        curEmail := cur.get("email").kind() == "object" ? cur.get("email") : Json {}
+        var emails: string[] = []
+        if target != "" {
+            emails = csvList(target)
+        } else {
+            for e in curEmail.rows("emails") { emails.push(e.asText()) }
+        }
+        return Json { ok: true, properties: Json { email: curEmail.set("emails", jsonValue(emails)) } }
+    }
+    if channel == "slack" {
+        curSlack := cur.get("slack").kind() == "object" ? cur.get("slack") : Json {}
+        url := target != "" ? target : curSlack.text("slackUrl")
+        return Json { ok: true, properties: Json { slack: curSlack.set("slackUrl", jsonValue(url)) } }
+    }
+    if channel == "webhook" {
+        curWh := cur.get("webhook").kind() == "object" ? cur.get("webhook") : Json {}
+        url := target != "" ? target : curWh.text("url")
+        return Json { ok: true, properties: Json { webhook: curWh.set("url", jsonValue(url)) } }
+    }
+    if channel == "microsoftTeams" {
+        curTeams := cur.get("microsoftTeams").kind() == "object" ? cur.get("microsoftTeams") : Json {}
+        url := target != "" ? target : curTeams.text("microsoftTeamsUrl")
+        return Json { ok: true, properties: Json { microsoftTeams: curTeams.set("microsoftTeamsUrl", jsonValue(url)) } }
+    }
+    if channel == "discordWebhook" {
+        curDw := cur.get("discordWebhook").kind() == "object" ? cur.get("discordWebhook") : Json {}
+        url := target != "" ? target : curDw.text("discordWebhookUrl")
+        return Json { ok: true, properties: Json { discordWebhook: curDw.set("discordWebhookUrl", jsonValue(url)) } }
+    }
+    if channel == "pagerduty" {
+        curPd := cur.get("pagerduty").kind() == "object" ? cur.get("pagerduty") : Json {}
+        routingKey := secret != "" ? secret : curPd.text("routingKey")
+        if routingKey == "" {
+            return Json { ok: false, error: "A PagerDuty notifier needs a routing key." }
+        }
+        return Json { ok: true, properties: Json { pagerduty: curPd.set("routingKey", jsonValue(routingKey)) } }
+    }
+    if channel == "opsgenie" {
+        curOg := cur.get("opsgenie").kind() == "object" ? cur.get("opsgenie") : Json {}
+        apiKey := secret != "" ? secret : curOg.text("apiKey")
+        if apiKey == "" {
+            return Json { ok: false, error: "An Opsgenie notifier needs an API key." }
+        }
+        isEu := fields.get("isEU").exists() ? parseBoolField(fields.text("isEU")) : curOg.flag("isEU")
+        return Json {
+            ok: true,
+            properties: Json {
+                opsgenie: curOg.set("apiKey", jsonValue(apiKey)).set("isEU", jsonValue(isEu))
+            }
+        }
+    }
+    if channel == "customWebhook" {
+        curCw := cur.get("customWebhook").kind() == "object" ? cur.get("customWebhook") : Json {}
+        url := target != "" ? target : curCw.text("url")
+        bodyVal := curCw.get("body").present() ? curCw.get("body") : jsonValue("{}")
+        return Json {
+            ok: true,
+            properties: Json {
+                customWebhook: curCw.set("url", jsonValue(url)).set("body", bodyVal)
+            }
+        }
+    }
+    if channel == "discord" {
+        curD := cur.get("discord").kind() == "object" ? cur.get("discord") : Json {}
+        chVal := target != "" ? target : curD.text("discordChannel")
+        tokVal := secret != "" ? secret : curD.text("discordToken")
+        return Json {
+            ok: true,
+            properties: Json {
+                discord: curD.set("discordChannel", jsonValue(chVal)).set("discordToken", jsonValue(tokVal))
+            }
+        }
+    }
+    if channel == "jiraServiceManagement" {
+        curJira := cur.get("jiraServiceManagement").kind() == "object" ? cur.get("jiraServiceManagement") : Json {}
+        apiKey := secret != "" ? secret : curJira.text("apiKey")
+        if apiKey == "" {
+            return Json { ok: false, error: "A Jira Service Management notifier needs an API key." }
+        }
+        return Json {
+            ok: true,
+            properties: Json { jiraServiceManagement: curJira.set("apiKey", jsonValue(apiKey)) }
+        }
+    }
+    if channel == "amp" {
+        curAmp := cur.get("amp").kind() == "object" ? cur.get("amp") : Json {}
+        url := target != "" ? target : curAmp.text("webhookUrl")
+        return Json { ok: true, properties: Json { amp: curAmp.set("webhookUrl", jsonValue(url)) } }
+    }
+    if channel == "cursor" {
+        curCur := cur.get("cursor").kind() == "object" ? cur.get("cursor") : Json {}
+        url := target != "" ? target : curCur.text("webhookUrl")
+        tok := secret != "" ? secret : curCur.text("token")
+        return Json {
+            ok: true,
+            properties: Json { cursor: curCur.set("webhookUrl", jsonValue(url)).set("token", jsonValue(tok)) }
+        }
+    }
+    if channel == "claudeCode" {
+        curCc := cur.get("claudeCode").kind() == "object" ? cur.get("claudeCode") : Json {}
+        routine := target != "" ? target : curCc.text("routineId")
+        tok := secret != "" ? secret : curCc.text("token")
+        return Json {
+            ok: true,
+            properties: Json { claudeCode: curCc.set("routineId", jsonValue(routine)).set("token", jsonValue(tok)) }
+        }
+    }
+    if channel == "chatgptWorkspaceAgent" {
+        curCg := cur.get("chatgptWorkspaceAgent").kind() == "object" ? cur.get("chatgptWorkspaceAgent") : Json {}
+        trig := target != "" ? target : curCg.text("triggerId")
+        tok := secret != "" ? secret : curCg.text("token")
+        return Json {
+            ok: true,
+            properties: Json { chatgptWorkspaceAgent: curCg.set("triggerId", jsonValue(trig)).set("token", jsonValue(tok)) }
+        }
+    }
+    suffix := channel != "" ? " \"" + channel + "\"" : ""
+    return Json {
+        ok: false,
+        error: "Infrawrench cannot change this notifier's channel" + suffix + ", so edit it in Axiom. Renaming it still works."
+    }
+}
+
+export func monitorBody(m: Json) Json {
+    if m.kind() != "object" { return Json {} }
+    return m.dropKey("id").dropKey("createdAt").dropKey("createdBy").dropKey("updatedAt")
+}
+
+export func logLine(row: Json) string {
+    timeStr := row.text("_time")
+    var msg = ""
+    for k in ["message", "msg", "body", "log"] {
+        v := row.get(k)
+        if v.kind() == "string" && v.asText() != "" {
+            msg = v.asText()
+            break
+        }
+    }
+    if msg != "" {
+        var lvl = ""
+        for k in ["level", "severity", "severity_text"] {
+            v := row.get(k)
+            if v.present() && v.asText() != "" {
+                lvl = toUpper(v.asText())
+                break
+            }
+        }
+        return timeStr + "  " + (lvl != "" ? lvl + "  " : "") + msg
+    }
+    var rest = Json {}
+    for k in row.keys() {
+        if k == "_time" || k == "_sysTime" { continue }
+        v := row.get(k)
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        rest = rest.set(k, v)
+    }
+    return timeStr + "  " + rest.encode()
+}
+
+export func createAxiomClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    token := trim(credentials.text("token"))
+    if token == "" {
+        return null
+    }
+    orgId := trim(credentials.text("orgId"))
+    if isPersonalToken(token) && orgId == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    secrets := secretsOf(services)
+    cfg := makeAxiomConfig(token, orgId, caCert)
+
+    var hasOrgCache = false
+    var cachedOrg = jsonValue(null)
+    var hasDatasetCache = false
+    var datasetCacheAt = 0
+    var cachedDatasets = jsonValue([])
+    var tokenRefusedAt = 0
+
+    loadOrg := () => {
+        if hasOrgCache { return Json { ok: true, org: cachedOrg } }
+        res := readAxiomOrg(cfg, http, false)
+        if !res.flag("ok") { return res }
+        org := res.get("org")
+        if !org.present() {
+            return Json { ok: false, status: 404, error: "Axiom plugin: the token sees no organization" }
+        }
+        hasOrgCache = true
+        cachedOrg = org
+        return Json { ok: true, org }
+    }
+
+    loadOrgOptional := () => {
+        res := loadOrg()
+        return res.flag("ok") ? res.get("org") : jsonValue(null)
+    }
+
+    loadDatasets := () => {
+        if hasDatasetCache && now() - datasetCacheAt < 60000 {
+            return Json { ok: true, items: cachedDatasets }
+        }
+        res := mgmtGet(cfg, http, "/datasets", Json {})
+        if !res.flag("ok") { return res }
+        checked := axiomListOf(res.get("body"), "/datasets")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        hasDatasetCache = true
+        datasetCacheAt = now()
+        cachedDatasets = checked.get("items")
+        return Json { ok: true, items: cachedDatasets }
+    }
+
+    edgeUrlFor := (dataset: string) => {
+        dsRes := loadDatasets()
+        org := loadOrgOptional()
+        defaultEdge := org.kind() == "object" ? org.text("defaultEdgeDeployment") : ""
+        if dsRes.flag("ok") {
+            for s in dsRes.rows("items") {
+                if s.text("id") == dataset || s.text("name") == dataset {
+                    return datasetEdgeUrl(s, defaultEdge)
+                }
+            }
+        }
+        return ""
+    }
+
+    checkTokenWorks := () => {
+        if tokenRefusedAt > 0 && now() - tokenRefusedAt < refusedTokenMemoryMs() {
+            return false
+        }
+        works := tokenAccepted(cfg, http)
+        tokenRefusedAt = works ? 0 : now()
+        return works
+    }
+
+    handleScopedError := (res: Json) => {
+        if res.num("status") == 403 && checkTokenWorks() {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+
+    loadNotifierNames := () => {
+        res := mgmtGet(cfg, http, "/notifiers", Json {})
+        var names = Json {}
+        if !res.flag("ok") { return names }
+        for n in res.get("body").list() {
+            nId := n.text("id")
+            if nId != "" {
+                nName := n.text("name")
+                names = names.set(nId, jsonValue(nName != "" ? nName : nId))
+            }
+        }
+        return names
+    }
+
+    datasetOptions := () => {
+        dsRes := loadDatasets()
+        var opts: Json[] = []
+        if dsRes.flag("ok") {
+            for d in dsRes.rows("items") {
+                nm := d.text("name") != "" ? d.text("name") : d.text("id")
+                opts.push(optItem(nm, nm))
+            }
+        }
+        return opts
+    }
+
+    notifierOptions := () => {
+        names := loadNotifierNames()
+        var opts: Json[] = []
+        for id in names.keys() {
+            opts.push(optItem(id, names.text(id)))
+        }
+        return opts
+    }
+
+    isIgnoredFieldError := (status: number, dataset: Json) => {
+        if status == 403 || status == 404 { return true }
+        if status == 400 && dataset.text("kind") == "otel:metrics:v1" { return true }
+        return false
+    }
+
+    getResourceInner := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        enc := pathEncode(id)
+        if typeId == "organization" {
+            res := loadOrg()
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapOrganization(accountId, res.get("org")) }
+        }
+        if typeId == "dataset" {
+            res := mgmtGet(cfg, http, "/datasets/" + enc, Json {})
+            if !res.flag("ok") { return res }
+            org := loadOrgOptional()
+            defaultEdge := org.kind() == "object" ? org.text("defaultEdgeDeployment") : ""
+            return Json { ok: true, resource: mapDataset(accountId, res.get("body"), defaultEdge) }
+        }
+        if typeId == "field" {
+            fk := parseFieldKey(id)
+            if !fk.flag("ok") { return fk }
+            ds := fk.text("dataset")
+            nm := fk.text("name")
+            res := mgmtGet(cfg, http, "/datasets/" + pathEncode(ds) + "/fields/" + pathEncode(nm), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapField(accountId, ds, res.get("body")) }
+        }
+        if typeId == "virtual-field" {
+            res := mgmtGet(cfg, http, "/vfields/" + enc, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapVirtualField(accountId, res.get("body")) }
+        }
+        if typeId == "monitor" {
+            res := mgmtGet(cfg, http, "/monitors/" + enc, Json {})
+            if !res.flag("ok") { return res }
+            names := loadNotifierNames()
+            return Json { ok: true, resource: mapMonitor(accountId, res.get("body"), names, "") }
+        }
+        if typeId == "notifier" {
+            res := mgmtGet(cfg, http, "/notifiers/" + enc, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapNotifier(accountId, res.get("body")) }
+        }
+        if typeId == "dashboard" {
+            res := mgmtGet(cfg, http, "/dashboards/uid/" + enc, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapDashboard(accountId, res.get("body")) }
+        }
+        if typeId == "view" {
+            res := mgmtGet(cfg, http, "/views/" + enc, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapView(accountId, res.get("body")) }
+        }
+        if typeId == "starred-query" {
+            res := mgmtGet(cfg, http, "/apl-starred-queries/" + enc, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapStarredQuery(accountId, res.get("body")) }
+        }
+        if typeId == "annotation" {
+            res := mgmtGet(cfg, http, "/annotations/" + enc, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapAnnotation(accountId, res.get("body")) }
+        }
+        if typeId == "api-token" {
+            res := mgmtGet(cfg, http, "/tokens/" + enc, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapToken(accountId, res.get("body")) }
+        }
+        if typeId == "user" {
+            res := mgmtGet(cfg, http, "/users/" + enc, Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapUser(accountId, res.get("body")) }
+        }
+        return Json { ok: false, error: "Axiom plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    updateMonitorWith := (accountId: string, id: string, mutateFn: (m: Json) => Json) => {
+        enc := pathEncode(id)
+        curRes := mgmtGet(cfg, http, "/monitors/" + enc, Json {})
+        if !curRes.flag("ok") { return curRes }
+        mutated := mutateFn(curRes.get("body"))
+        putRes := mgmtPut(cfg, http, "/monitors/" + enc, Json {}, monitorBody(mutated))
+        if !putRes.flag("ok") { return putRes }
+        names := loadNotifierNames()
+        return Json { ok: true, resource: mapMonitor(accountId, putRes.get("body"), names, "") }
+    }
+
+    // ---- Domain-specific capabilities ----------------------------------------
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeQuery", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        sql := args.length > 2 ? args[2].asText() : (args.length > 1 ? args[1].asText() : "")
+        dataset := externalIdOf(resourceId)
+        started := now()
+        edgeUrl := edgeUrlFor(dataset)
+        var opts = Json {
+            endTime: isoFromMillis(now()),
+            startTime: isoFromMillis(now() - 30 * 86400000)
+        }
+        if edgeUrl != "" { opts = opts.set("edgeUrl", jsonValue(edgeUrl)) }
+        qRes := runApl(cfg, http, sql, opts)
+        if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), qRes.num("status")) }
+        return ClientReply.Ok(Json {
+            rows: firstRows(qRes.get("body")),
+            durationMs: now() - started
+        })
+    })
+
+    capabilities.put("introspectResource", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        dataset := externalIdOf(resourceId)
+        fRes := mgmtGet(cfg, http, "/datasets/" + pathEncode(dataset) + "/fields", Json {})
+        if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), fRes.num("status")) }
+        var cols: Json[] = [Json { name: "_time", "type": "datetime" }]
+        for f in fRes.get("body").list() {
+            cols.push(Json { name: f.text("name"), "type": f.text("type") })
+        }
+        return ClientReply.Ok(jsonValue([
+            Json { name: aplDataset(dataset), columns: cols }
+        ]))
+    })
+
+    // ---- Typed PluginClient --------------------------------------------------
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "organization" {
+                res := loadOrg()
+                if !res.flag("ok") {
+                    if orgRefusedApiToken(token, res.num("status")) && checkTokenWorks() {
+                        return ClientReply.Ok(jsonValue([]))
+                    }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                return ClientReply.Ok(jsonValue([mapOrganization(accountId, res.get("org"))]))
+            }
+
+            if typeId == "dataset" {
+                dsRes := loadDatasets()
+                if !dsRes.flag("ok") {
+                    handled := handleScopedError(dsRes)
+                    if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                    return ClientReply.Ok(handled.get("items"))
+                }
+                org := loadOrgOptional()
+                defaultEdge := org.kind() == "object" ? org.text("defaultEdgeDeployment") : ""
+                var out: Json[] = []
+                for d in dsRes.rows("items") {
+                    out.push(mapDataset(accountId, d, defaultEdge))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "field" {
+                dsRes := loadDatasets()
+                if !dsRes.flag("ok") {
+                    handled := handleScopedError(dsRes)
+                    if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                    return ClientReply.Ok(handled.get("items"))
+                }
+                var out: Json[] = []
+                for d in dsRes.rows("items") {
+                    dId := d.text("id") != "" ? d.text("id") : d.text("name")
+                    fPath := "/datasets/" + pathEncode(dId) + "/fields"
+                    fRes := mgmtGet(cfg, http, fPath, Json {})
+                    if !fRes.flag("ok") {
+                        if isIgnoredFieldError(fRes.num("status"), d) { continue }
+                        handled := handleScopedError(fRes)
+                        if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                        return ClientReply.Ok(handled.get("items"))
+                    }
+                    checked := axiomListOf(fRes.get("body"), "/datasets/" + dId + "/fields")
+                    if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                    for f in checked.rows("items") {
+                        out.push(mapField(accountId, dId, f))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "virtual-field" {
+                dsRes := loadDatasets()
+                if !dsRes.flag("ok") {
+                    handled := handleScopedError(dsRes)
+                    if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                    return ClientReply.Ok(handled.get("items"))
+                }
+                var out: Json[] = []
+                for d in dsRes.rows("items") {
+                    dsQuery := d.text("name") != "" ? d.text("name") : d.text("id")
+                    dsFallback := d.text("id") != "" ? d.text("id") : d.text("name")
+                    vRes := mgmtGet(cfg, http, "/vfields", Json { dataset: dsQuery })
+                    if !vRes.flag("ok") {
+                        if isIgnoredFieldError(vRes.num("status"), d) { continue }
+                        handled := handleScopedError(vRes)
+                        if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                        return ClientReply.Ok(handled.get("items"))
+                    }
+                    checked := axiomListOf(vRes.get("body"), "/vfields")
+                    if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                    for v in checked.rows("items") {
+                        withDs := v.text("dataset") != "" ? v : v.set("dataset", jsonValue(dsFallback))
+                        out.push(mapVirtualField(accountId, withDs))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "monitor" {
+                mRes := mgmtGet(cfg, http, "/monitors", Json {})
+                if !mRes.flag("ok") {
+                    handled := handleScopedError(mRes)
+                    if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                    return ClientReply.Ok(handled.get("items"))
+                }
+                checked := axiomListOf(mRes.get("body"), "/monitors")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                names := loadNotifierNames()
+                var out: Json[] = []
+                for m in checked.rows("items") {
+                    out.push(mapMonitor(accountId, m, names, ""))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "notifier" {
+                nRes := mgmtGet(cfg, http, "/notifiers", Json {})
+                if !nRes.flag("ok") {
+                    handled := handleScopedError(nRes)
+                    if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                    return ClientReply.Ok(handled.get("items"))
+                }
+                checked := axiomListOf(nRes.get("body"), "/notifiers")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                var out: Json[] = []
+                for n in checked.rows("items") { out.push(mapNotifier(accountId, n)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "dashboard" {
+                dRes := mgmtListOffset(cfg, http, "/dashboards", Json {})
+                if !dRes.flag("ok") {
+                    handled := handleScopedError(dRes)
+                    if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                    return ClientReply.Ok(handled.get("items"))
+                }
+                var out: Json[] = []
+                for d in dRes.rows("items") { out.push(mapDashboard(accountId, d)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "view" {
+                vRes := mgmtGet(cfg, http, "/views", Json {})
+                if !vRes.flag("ok") {
+                    handled := handleScopedError(vRes)
+                    if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                    return ClientReply.Ok(handled.get("items"))
+                }
+                checked := axiomListOf(vRes.get("body"), "/views")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                var out: Json[] = []
+                for v in checked.rows("items") { out.push(mapView(accountId, v)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "starred-query" {
+                qRes := mgmtListOffset(cfg, http, "/apl-starred-queries", Json { who: "all" })
+                if !qRes.flag("ok") {
+                    handled := handleScopedError(qRes)
+                    if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                    return ClientReply.Ok(handled.get("items"))
+                }
+                var out: Json[] = []
+                for q in qRes.rows("items") { out.push(mapStarredQuery(accountId, q)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "annotation" {
+                aRes := mgmtGet(cfg, http, "/annotations", Json {})
+                if !aRes.flag("ok") {
+                    handled := handleScopedError(aRes)
+                    if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                    return ClientReply.Ok(handled.get("items"))
+                }
+                checked := axiomListOf(aRes.get("body"), "/annotations")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                var out: Json[] = []
+                for a in checked.rows("items") { out.push(mapAnnotation(accountId, a)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "api-token" {
+                tRes := mgmtGet(cfg, http, "/tokens", Json {})
+                if !tRes.flag("ok") {
+                    handled := handleScopedError(tRes)
+                    if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                    return ClientReply.Ok(handled.get("items"))
+                }
+                checked := axiomListOf(tRes.get("body"), "/tokens")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                var out: Json[] = []
+                for t in checked.rows("items") { out.push(mapToken(accountId, t)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "user" {
+                uRes := mgmtGet(cfg, http, "/users", Json {})
+                if !uRes.flag("ok") {
+                    handled := handleScopedError(uRes)
+                    if !handled.flag("ok") { return ClientReply.Err(handled.text("error"), handled.num("status")) }
+                    return ClientReply.Ok(handled.get("items"))
+                }
+                checked := axiomListOf(uRes.get("body"), "/users")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                var out: Json[] = []
+                for u in checked.rows("items") { out.push(mapUser(accountId, u)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            return ClientReply.Err("Axiom plugin: unknown resource type \"" + typeId + "\"", 0)
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInner(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "api-token" && outputKey == "token" {
+                kept := readKept(secrets, resourceId, tokenSecretField())
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                secret := trim(kept.text("value"))
+                if secret != "" { return ClientReply.Ok(jsonValue(secret)) }
+                return ClientReply.Err("Axiom shows a token only when it is created or regenerated. Regenerate it from Infrawrench to store a new value.", 0)
+            }
+            res := getResourceInner(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("resource")
+            outVal := r.get("resolvedOutputs").get(outputKey)
+            if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fldVal := r.get("fields").get(outputKey)
+            if fldVal.present() { return ClientReply.Ok(jsonValue(fldVal.asText())) }
+            return ClientReply.Err("Axiom plugin: cannot resolve output \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+        },
+
+        enrichDetail: (resource: Json) => {
+            extId := resource.text("externalId")
+            if resource.text("resourceTypeId") != "monitor" || extId == "" {
+                return ClientReply.Ok(resource)
+            }
+            endMs := now()
+            startMs := endMs - 7 * 86400000
+            hRes := mgmtGet(cfg, http, "/monitors/" + pathEncode(extId) + "/history", Json {
+                startTime: isoFromMillis(startMs),
+                endTime: isoFromMillis(endMs)
+            })
+            if !hRes.flag("ok") { return ClientReply.Err(hRes.text("error"), hRes.num("status")) }
+            history := hRes.get("body").list()
+            sortedHist := sorted(history, (a: Json, b: Json) => compareText(b.text("timestamp"), a.text("timestamp")))
+            capped := sortedHist.length > 50 ? slice(sortedHist, 0, 50) : sortedHist
+            var nextFields = resource.get("fields")
+            if sortedHist.length > 0 && sortedHist[0].text("state") != "" {
+                nextFields = nextFields.set("state", jsonValue(sortedHist[0].text("state")))
+            }
+            nextOutputs := resource.get("resolvedOutputs").set(monitorHistoryKey(), jsonValue(jsonValue(capped).encode()))
+            return ClientReply.Ok(resource.set("fields", nextFields).set("resolvedOutputs", nextOutputs))
+        },
+
+        getLogs: (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+            if typeId != "dataset" {
+                return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+            }
+            dataset := externalIdOf(resourceId)
+            rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+            limit := min(max(rawTail, 1), 2000)
+            edgeUrl := edgeUrlFor(dataset)
+            var opts = Json {
+                startTime: isoFromMillis(now() - 7 * 86400000),
+                endTime: isoFromMillis(now())
+            }
+            if edgeUrl != "" { opts = opts.set("edgeUrl", jsonValue(edgeUrl)) }
+            qRes := runApl(cfg, http, aplDataset(dataset) + " | sort by _time desc | take " + limit, opts)
+            if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), qRes.num("status")) }
+            rows := reversed(firstRows(qRes.get("body")))
+            var lines: string[] = []
+            for row in rows { lines.push(logLine(row)) }
+            text := lines.length > 0 ? join(lines, "\n") + "\n" : "No events in the last 7 days.\n"
+            return ClientReply.Ok(Json { text, containers: [], activeContainer: "" })
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            gRes := getResourceInner(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            f := gRes.get("resource").get("fields")
+            if typeId == "monitor" {
+                disabled := f.get("disabled").kind() == "boolean" && f.flag("disabled")
+                threshStr := trim(f.text("operator") + " " + f.text("threshold"))
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "State", value: disabled ? "Disabled" : "Enabled" },
+                    Json { label: "Threshold", value: threshStr != "" ? threshStr : "—" }
+                ]))
+            }
+            if typeId == "dataset" {
+                kindStr := f.text("kind") != "" ? f.text("kind") : "—"
+                retStr := f.get("useRetentionPeriod").kind() == "boolean" && f.flag("useRetentionPeriod") ?
+                    (f.text("retentionDays") != "" ? f.text("retentionDays") : "?") + " days" :
+                    "Plan default"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Kind", value: kindStr },
+                    Json { label: "Retention", value: retStr }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            tr := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            id := externalIdOf(resourceId)
+
+            if typeId == "organization" {
+                res := organizationSeries(cfg, http, rangeOrDefault(tr, usageMetricsWindowMs()))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if typeId == "dataset" {
+                res := datasetSeries(cfg, http, id, edgeUrlFor(id), rangeOrDefault(tr, defaultMetricsWindowMs()))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if typeId == "monitor" {
+                mRes := mgmtGet(cfg, http, "/monitors/" + pathEncode(id), Json {})
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                m := mRes.get("body")
+                aplQ := m.text("aplQuery")
+                if aplQ == "" { return ClientReply.Ok(jsonValue([])) }
+                var threshold = jsonValue(null)
+                if m.text("type") == "Threshold" && m.get("threshold").kind() == "number" {
+                    threshold = Json {
+                        value: m.num("threshold"),
+                        label: "Threshold (" + m.text("operator") + " " + m.num("threshold") + ")"
+                    }
+                }
+                res := aplSeries(cfg, http, aplQ, rangeOrDefault(tr, defaultMetricsWindowMs()), threshold)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if typeId == "starred-query" {
+                gRes := getResourceInner(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                aplQ := gRes.get("resource").get("fields").text("apl")
+                if aplQ == "" { return ClientReply.Ok(jsonValue([])) }
+                res := aplSeries(cfg, http, aplQ, rangeOrDefault(tr, defaultMetricsWindowMs()), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchQuotas: (_opts: Json) => {
+            orgRes := loadOrg()
+            if !orgRes.flag("ok") {
+                st := orgRes.num("status")
+                if orgRefusedApiToken(token, st) {
+                    return ClientReply.Err("Axiom shows plan limits to a personal access token, and this API token cannot read the organization.", st)
+                }
+                if st == 403 {
+                    return ClientReply.Err("The Axiom token cannot read the organization.", st)
+                }
+                return ClientReply.Err(orgRes.text("error"), st)
+            }
+            org := orgRes.get("org")
+            lic := org.get("license").kind() == "object" ? org.get("license") : Json {}
+            var out: Json[] = []
+
+            addQuota := (id: string, name: string, limitVal: Json, hasUsed: bool, used: number, unit: string) => {
+                if limitVal.kind() == "number" && limitVal.asNum() > 0 && hasUsed {
+                    var item = Json { id, service: "license", name, limit: limitVal.asNum(), used }
+                    if unit != "" { item = item.set("unit", jsonValue(unit)) }
+                    out.push(item)
+                }
+            }
+
+            dsRes := mgmtGet(cfg, http, "/datasets", Json {})
+            if dsRes.flag("ok") {
+                addQuota("datasets", "Datasets", lic.get("maxDatasets"), true, dsRes.get("body").list().length, "datasets")
+            }
+            monRes := mgmtGet(cfg, http, "/monitors", Json {})
+            if monRes.flag("ok") {
+                addQuota("monitors", "Monitors", lic.get("maxMonitors"), true, monRes.get("body").list().length, "monitors")
+            }
+            usrRes := mgmtGet(cfg, http, "/users", Json {})
+            if usrRes.flag("ok") {
+                addQuota("users", "Users", lic.get("maxUsers"), true, usrRes.get("body").list().length, "users")
+            }
+
+            since := lic.text("billingPeriodStart")
+            if since != "" {
+                ing := auditTotal(cfg, http, ingestTotalApl(), since)
+                qry := auditTotal(cfg, http, queryTotalApl(), since)
+                addQuota("monthly-ingest", "Ingest this billing period", lic.get("monthlyIngestGb"), ing.flag("hasValue"), ing.num("value"), "GB")
+                addQuota("monthly-query", "Query compute this billing period", lic.get("monthlyQueryGbHours"), qry.flag("hasValue"), qry.num("value"), "GB-hours")
+            }
+
+            return ClientReply.Ok(jsonValue(out))
+        },
+
+        verifyCredentials: () => ClientReply.Ok(verifyAxiomCredentials(cfg, http)),
+
+        getCreateConfig: (typeId: string, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() ? parentResourceIdJson.asText() : ""
+
+            if typeId == "dataset" {
+                org := loadOrgOptional()
+                var edges: string[] = []
+                if org.kind() == "object" {
+                    lic := org.get("license")
+                    if lic.kind() == "object" && lic.get("edgeDeployments").kind() == "array" {
+                        for e in lic.rows("edgeDeployments") { edges.push(e.asText()) }
+                    } else if org.text("defaultEdgeDeployment") != "" {
+                        edges.push(org.text("defaultEdgeDeployment"))
+                    }
+                }
+                var fields: Json[] = [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "http-logs" },
+                    Json {
+                        key: "kind",
+                        label: "Kind",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "axiom:events:v1",
+                        options: [
+                            optItem("axiom:events:v1", "Events"),
+                            optItem("otel:logs:v1", "OpenTelemetry logs"),
+                            optItem("otel:traces:v1", "OpenTelemetry traces"),
+                            optItem("otel:metrics:v1", "OpenTelemetry metrics")
+                        ]
+                    },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+                if edges.length > 1 {
+                    var edgeOpts: Json[] = []
+                    for e in edges {
+                        lbl := edgeDeploymentLabel(e)
+                        edgeOpts.push(optItem(e, lbl != "" ? lbl : e))
+                    }
+                    fields.push(Json {
+                        key: "edgeDeployment",
+                        label: "Edge deployment",
+                        kind: "select",
+                        required: false,
+                        defaultValue: org.kind() == "object" ? org.text("defaultEdgeDeployment") : "",
+                        options: edgeOpts,
+                        description: "Where events are stored and queried. It cannot be changed later."
+                    })
+                }
+                fields.push(Json {
+                    key: "retentionDays",
+                    label: "Retention (days)",
+                    kind: "number",
+                    required: false,
+                    minValue: 1,
+                    description: "Leave empty to keep events for the plan's default."
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "virtual-field" {
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    fields.push(Json {
+                        key: "dataset",
+                        label: "Dataset",
+                        kind: "select",
+                        required: true,
+                        options: datasetOptions()
+                    })
+                }
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "is_error" })
+                fields.push(Json {
+                    key: "expression",
+                    label: "Expression",
+                    kind: "text",
+                    multiline: true,
+                    required: true,
+                    placeholder: "toint(status) >= 500",
+                    description: "An APL expression evaluated on every event."
+                })
+                fields.push(Json { key: "type", label: "Type", kind: "text", required: false, placeholder: "boolean" })
+                fields.push(Json { key: "unit", label: "Unit", kind: "text", required: false })
+                fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "monitor" {
+                var dsOpts: Json[] = [optItem("", "Write the query myself")]
+                for o in datasetOptions() { dsOpts.push(o) }
+                var opOpts: Json[] = []
+                for o in ["Above", "AboveOrEqual", "Below", "BelowOrEqual", "AboveOrBelow"] {
+                    opOpts.push(optItem(o, o))
+                }
+                var notPolicies: Json[] = []
+                for n in notifierOptions() {
+                    notPolicies.push(Json { id: n.text("id"), label: n.text("label"), category: "Notifiers" })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "type",
+                            label: "Type",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "Threshold",
+                            options: [
+                                optItem("Threshold", "Threshold: compare a value with a threshold"),
+                                optItem("MatchEvent", "Match event: alert on every matching event"),
+                                optItem("AnomalyDetection", "Anomaly detection: compare with past days")
+                            ]
+                        },
+                        Json {
+                            key: "dataset",
+                            label: "Dataset",
+                            kind: "select",
+                            required: false,
+                            options: dsOpts,
+                            description: "Pick a dataset to start from a count of its events, or write the APL below."
+                        },
+                        Json {
+                            key: "aplQuery",
+                            label: "APL query",
+                            kind: "text",
+                            multiline: true,
+                            required: false,
+                            placeholder: "['http-logs'] | where status >= 500 | summarize count() by bin_auto(_time)"
+                        },
+                        Json {
+                            key: "operator",
+                            label: "Alert when the value is",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "Above",
+                            options: opOpts,
+                            showWhen: Json { fieldKey: "type", fieldValues: ["Threshold", "AnomalyDetection"] }
+                        },
+                        Json {
+                            key: "threshold",
+                            label: "Threshold",
+                            kind: "number",
+                            required: false,
+                            showWhen: Json { fieldKey: "type", fieldValue: "Threshold" }
+                        },
+                        Json {
+                            key: "compareDays",
+                            label: "Compare with the last (days)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "7",
+                            showWhen: Json { fieldKey: "type", fieldValue: "AnomalyDetection" }
+                        },
+                        Json {
+                            key: "tolerance",
+                            label: "Tolerance (%)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "25",
+                            showWhen: Json { fieldKey: "type", fieldValue: "AnomalyDetection" }
+                        },
+                        Json { key: "intervalMinutes", label: "Run every (minutes)", kind: "number", required: true, defaultValue: "5", minValue: 1 },
+                        Json { key: "rangeMinutes", label: "Look back (minutes)", kind: "number", required: true, defaultValue: "5", minValue: 1 },
+                        Json { key: "notifierIds", label: "Notifiers", kind: "policy-picker", required: false, policies: notPolicies }
+                    ]
+                })
+            }
+
+            if typeId == "notifier" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json {
+                            key: "channel",
+                            label: "Channel",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "email",
+                            options: [
+                                optItem("email", "Email"),
+                                optItem("slack", "Slack (incoming webhook)"),
+                                optItem("pagerduty", "PagerDuty"),
+                                optItem("opsgenie", "Opsgenie"),
+                                optItem("microsoftTeams", "Microsoft Teams"),
+                                optItem("discordWebhook", "Discord webhook"),
+                                optItem("webhook", "Webhook")
+                            ]
+                        },
+                        Json {
+                            key: "target",
+                            label: "Addresses or URL",
+                            kind: "text",
+                            required: false,
+                            description: "Email: comma-separated addresses. Slack, Teams, Discord and webhook: the URL.",
+                            showWhen: Json { fieldKey: "channel", fieldValuesNot: ["pagerduty", "opsgenie"] }
+                        },
+                        Json {
+                            key: "secret",
+                            label: "Routing key or API key",
+                            kind: "text",
+                            required: false,
+                            showWhen: Json { fieldKey: "channel", fieldValues: ["pagerduty", "opsgenie"] }
+                        },
+                        Json {
+                            key: "isEU",
+                            label: "Opsgenie region",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "false",
+                            options: [optItem("false", "US"), optItem("true", "EU")],
+                            showWhen: Json { fieldKey: "channel", fieldValue: "opsgenie" }
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "dashboard" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false }
+                    ]
+                })
+            }
+
+            if typeId == "view" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json {
+                            key: "aplQuery",
+                            label: "APL query",
+                            kind: "text",
+                            multiline: true,
+                            required: true,
+                            placeholder: "['http-logs'] | where team == \"payments\""
+                        },
+                        Json { key: "description", label: "Description", kind: "text", required: false }
+                    ]
+                })
+            }
+
+            if typeId == "starred-query" {
+                var dsOpts: Json[] = [optItem("", "None")]
+                for o in datasetOptions() { dsOpts.push(o) }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "dataset", label: "Dataset", kind: "select", required: false, options: dsOpts },
+                        Json {
+                            key: "apl",
+                            label: "APL",
+                            kind: "text",
+                            multiline: true,
+                            required: true,
+                            placeholder: "['http-logs'] | summarize count() by bin_auto(_time), status"
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "annotation" {
+                var dsPolicies: Json[] = []
+                for d in datasetOptions() {
+                    dsPolicies.push(Json { id: d.text("id"), label: d.text("label"), category: "Datasets" })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "datasets", label: "Datasets", kind: "policy-picker", required: true, policies: dsPolicies },
+                        Json { key: "type", label: "Type", kind: "text", required: true, placeholder: "deploy" },
+                        Json { key: "title", label: "Title", kind: "text", required: false, placeholder: "Deploy v1.42" },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json { key: "url", label: "Link", kind: "text", required: false },
+                        Json { key: "time", label: "Time", kind: "datetime", required: false, description: "Leave empty for now." },
+                        Json { key: "endTime", label: "End", kind: "datetime", required: false }
+                    ]
+                })
+            }
+
+            if typeId == "api-token" {
+                var dsPolicies: Json[] = []
+                for d in datasetOptions() {
+                    dsPolicies.push(Json { id: d.text("id"), label: d.text("label"), category: "Datasets" })
+                }
+                var orgPolicies: Json[] = []
+                for c in orgCapabilityNames() {
+                    orgPolicies.push(Json { id: c, label: c, category: "Organization (read)" })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json { key: "expiresAt", label: "Expires", kind: "datetime", required: false, description: "Leave empty for no expiry." },
+                        Json { key: "datasets", label: "Datasets", kind: "policy-picker", required: false, policies: dsPolicies },
+                        Json {
+                            key: "datasetAccess",
+                            label: "On those datasets",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "ingest",
+                            options: [
+                                optItem("ingest", "Ingest"),
+                                optItem("query", "Query"),
+                                optItem("ingest+query", "Ingest and query")
+                            ]
+                        },
+                        Json { key: "orgRead", label: "Read access to", kind: "policy-picker", required: false, policies: orgPolicies }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("Axiom plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() ? parentResourceIdJson.asText() : ""
+
+            if typeId == "dataset" {
+                kindVal := trimmedField(fields, "kind")
+                var body = Json {
+                    name: trimmedField(fields, "name"),
+                    kind: kindVal != "" ? kindVal : "axiom:events:v1"
+                }
+                if fields.text("description") != "" {
+                    body = body.set("description", jsonValue(fields.text("description")))
+                }
+                if trimmedField(fields, "edgeDeployment") != "" {
+                    body = body.set("edgeDeployment", jsonValue(trimmedField(fields, "edgeDeployment")))
+                }
+                ret := parseOptNum(fields.text("retentionDays"), false, 0)
+                if ret.flag("ok") && ret.num("value") > 0 {
+                    body = body.set("retentionDays", jsonValue(ret.num("value"))).set("useRetentionPeriod", jsonValue(true))
+                }
+                res := mgmtPost(cfg, http, "/datasets", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                hasDatasetCache = false
+                org := loadOrgOptional()
+                defaultEdge := org.kind() == "object" ? org.text("defaultEdgeDeployment") : ""
+                return ClientReply.Ok(mapDataset(accountId, res.get("body"), defaultEdge))
+            }
+
+            if typeId == "virtual-field" {
+                dataset := trimmedField(fields, "dataset") != "" ? trimmedField(fields, "dataset") : (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+                var body = Json {
+                    dataset,
+                    name: trimmedField(fields, "name"),
+                    expression: trimmedField(fields, "expression")
+                }
+                if fields.text("type") != "" { body = body.set("type", jsonValue(trimmedField(fields, "type"))) }
+                if fields.text("unit") != "" { body = body.set("unit", jsonValue(trimmedField(fields, "unit"))) }
+                if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+                res := mgmtPost(cfg, http, "/vfields", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                v := res.get("body")
+                withDs := v.text("dataset") != "" ? v : v.set("dataset", jsonValue(dataset))
+                return ClientReply.Ok(mapVirtualField(accountId, withDs))
+            }
+
+            if typeId == "monitor" {
+                mType := trimmedField(fields, "type") != "" ? trimmedField(fields, "type") : "Threshold"
+                dataset := trimmedField(fields, "dataset")
+                aplQ := trimmedField(fields, "aplQuery") != "" ? trimmedField(fields, "aplQuery") :
+                    (dataset != "" ? aplDataset(dataset) + " | summarize count() by bin_auto(_time)" : "")
+                if aplQ == "" { return ClientReply.Err("Write an APL query or pick a dataset.", 0) }
+                notifierIds := parseJsonOrCsvStrings(fields.text("notifierIds"))
+                interval := parseOptNum(fields.text("intervalMinutes"), true, 5).num("value")
+                rangeMins := parseOptNum(fields.text("rangeMinutes"), true, 5).num("value")
+                var body = Json {
+                    name: trimmedField(fields, "name"),
+                    "type": mType,
+                    aplQuery: aplQ,
+                    intervalMinutes: interval,
+                    rangeMinutes: rangeMins,
+                    notifierIds
+                }
+                if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+                if mType != "MatchEvent" {
+                    op := trimmedField(fields, "operator")
+                    body = body.set("operator", jsonValue(op != "" ? op : "Above"))
+                }
+                if mType == "Threshold" {
+                    body = body.set("threshold", jsonValue(parseOptNum(fields.text("threshold"), true, 0).num("value")))
+                }
+                if mType == "AnomalyDetection" {
+                    body = body.set("compareDays", jsonValue(parseOptNum(fields.text("compareDays"), true, 7).num("value")))
+                    body = body.set("tolerance", jsonValue(parseOptNum(fields.text("tolerance"), true, 25).num("value")))
+                }
+                res := mgmtPost(cfg, http, "/monitors", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapMonitor(accountId, res.get("body"), loadNotifierNames(), ""))
+            }
+
+            if typeId == "notifier" {
+                channel := trimmedField(fields, "channel") != "" ? trimmedField(fields, "channel") : "email"
+                propsRes := notifierProperties(channel, fields, Json {})
+                if !propsRes.flag("ok") { return ClientReply.Err(propsRes.text("error"), 0) }
+                res := mgmtPost(cfg, http, "/notifiers", Json {}, Json {
+                    name: trimmedField(fields, "name"),
+                    properties: propsRes.get("properties")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapNotifier(accountId, res.get("body")))
+            }
+
+            if typeId == "dashboard" {
+                userRes := mgmtGet(cfg, http, "/user", Json {})
+                owner := userRes.flag("ok") && userRes.get("body").text("id") != "" ? userRes.get("body").text("id") : "X-AXIOM-EVERYONE"
+                var dash = Json {
+                    name: trimmedField(fields, "name"),
+                    owner,
+                    charts: [],
+                    layout: [],
+                    refreshTime: 60,
+                    schemaVersion: 2,
+                    timeWindowStart: "qr-now-1h",
+                    timeWindowEnd: "qr-now"
+                }
+                if fields.text("description") != "" {
+                    dash = dash.set("description", jsonValue(fields.text("description")))
+                }
+                res := mgmtPost(cfg, http, "/dashboards", Json {}, Json { dashboard: dash })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                createdDash := res.get("body").get("dashboard")
+                if !createdDash.present() { return ClientReply.Err("Axiom returned no dashboard", 0) }
+                return ClientReply.Ok(mapDashboard(accountId, createdDash))
+            }
+
+            if typeId == "view" {
+                var body = Json {
+                    name: trimmedField(fields, "name"),
+                    aplQuery: trimmedField(fields, "aplQuery")
+                }
+                if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+                res := mgmtPost(cfg, http, "/views", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapView(accountId, res.get("body")))
+            }
+
+            if typeId == "starred-query" {
+                userRes := mgmtGet(cfg, http, "/user", Json {})
+                me := userRes.flag("ok") ? userRes.get("body").text("id") : ""
+                var body = Json {
+                    name: trimmedField(fields, "name"),
+                    kind: "apl",
+                    query: Json { apl: trimmedField(fields, "apl") },
+                    metadata: Json {},
+                    who: me
+                }
+                if trimmedField(fields, "dataset") != "" {
+                    body = body.set("dataset", jsonValue(trimmedField(fields, "dataset")))
+                }
+                res := mgmtPost(cfg, http, "/apl-starred-queries", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapStarredQuery(accountId, res.get("body")))
+            }
+
+            if typeId == "annotation" {
+                datasets := parseJsonOrCsvStrings(fields.text("datasets"))
+                aType := trimmedField(fields, "type")
+                var body = Json {
+                    datasets,
+                    "type": aType != "" ? aType : "deploy"
+                }
+                if fields.text("title") != "" { body = body.set("title", jsonValue(fields.text("title"))) }
+                if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+                if fields.text("url") != "" { body = body.set("url", jsonValue(trimmedField(fields, "url"))) }
+                if fields.text("time") != "" { body = body.set("time", jsonValue(trimmedField(fields, "time"))) }
+                if fields.text("endTime") != "" { body = body.set("endTime", jsonValue(trimmedField(fields, "endTime"))) }
+                res := mgmtPost(cfg, http, "/annotations", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapAnnotation(accountId, res.get("body")))
+            }
+
+            if typeId == "api-token" {
+                access := trimmedField(fields, "datasetAccess") != "" ? trimmedField(fields, "datasetAccess") : "ingest"
+                var dsCaps = Json {}
+                for ds in parseJsonOrCsvStrings(fields.text("datasets")) {
+                    var cap = Json {}
+                    if contains(access, "ingest") { cap = cap.set("ingest", jsonValue(["create"])) }
+                    if contains(access, "query") { cap = cap.set("query", jsonValue(["read"])) }
+                    dsCaps = dsCaps.set(ds, cap)
+                }
+                var orgCaps = Json {}
+                for c in parseJsonOrCsvStrings(fields.text("orgRead")) {
+                    orgCaps = orgCaps.set(c, jsonValue(["read"]))
+                }
+                var body = Json {
+                    name: trimmedField(fields, "name"),
+                    datasetCapabilities: dsCaps,
+                    orgCapabilities: orgCaps
+                }
+                if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+                if fields.text("expiresAt") != "" { body = body.set("expiresAt", jsonValue(trimmedField(fields, "expiresAt"))) }
+                res := mgmtPost(cfg, http, "/tokens", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                t := res.get("body")
+                if t.text("id") != "" && t.text("token") != "" {
+                    _kept := keepIfAble(secrets, resourceIdFor(accountId, "api-token", t.text("id")), tokenSecretField(), t.text("token"))
+                }
+                return ClientReply.Ok(mapToken(accountId, t))
+            }
+
+            return ClientReply.Err("Axiom plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            wRes := writeIdCheck(resourceId)
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            id := wRes.text("id")
+            enc := pathEncode(id)
+
+            if typeId == "organization" {
+                res := mgmtPut(cfg, http, "/orgs/" + enc, Json {}, Json { name: trimmedField(fields, "name") })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                hasOrgCache = false
+                return ClientReply.Ok(mapOrganization(accountId, res.get("body")))
+            }
+
+            if typeId == "dataset" {
+                curRes := mgmtGet(cfg, http, "/datasets/" + enc, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                cur := curRes.get("body")
+                desc := fields.get("description").exists() ? fields.text("description") : cur.text("description")
+                useRet := fields.get("useRetentionPeriod").exists() ? parseBoolField(fields.text("useRetentionPeriod")) : cur.flag("useRetentionPeriod")
+                retDays := fields.get("retentionDays").exists() ?
+                    parseOptNum(fields.text("retentionDays"), true, 0).num("value") :
+                    (cur.get("retentionDays").kind() == "number" ? cur.num("retentionDays") : 0)
+                putRes := mgmtPut(cfg, http, "/datasets/" + enc, Json {}, Json {
+                    description: desc,
+                    useRetentionPeriod: useRet,
+                    retentionDays: retDays
+                })
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                hasDatasetCache = false
+                org := loadOrgOptional()
+                defaultEdge := org.kind() == "object" ? org.text("defaultEdgeDeployment") : ""
+                return ClientReply.Ok(mapDataset(accountId, putRes.get("body"), defaultEdge))
+            }
+
+            if typeId == "field" {
+                fk := parseFieldKey(id)
+                if !fk.flag("ok") { return ClientReply.Err(fk.text("error"), 0) }
+                ds := fk.text("dataset")
+                nm := fk.text("name")
+                fPath := "/datasets/" + pathEncode(ds) + "/fields/" + pathEncode(nm)
+                curRes := mgmtGet(cfg, http, fPath, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                cur := curRes.get("body")
+                putRes := mgmtPut(cfg, http, fPath, Json {}, Json {
+                    name: cur.text("name") != "" ? cur.text("name") : nm,
+                    "type": cur.text("type") != "" ? cur.text("type") : "string",
+                    unit: fields.get("unit").exists() ? fields.text("unit") : cur.text("unit"),
+                    description: fields.get("description").exists() ? fields.text("description") : cur.text("description"),
+                    hidden: fields.get("hidden").exists() ? parseBoolField(fields.text("hidden")) : cur.flag("hidden")
+                })
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(mapField(accountId, ds, putRes.get("body")))
+            }
+
+            if typeId == "virtual-field" {
+                curRes := mgmtGet(cfg, http, "/vfields/" + enc, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                cur := curRes.get("body")
+                var body = cur.dropKey("id")
+                for k in ["name", "expression", "type", "unit", "description"] {
+                    if fields.get(k).exists() { body = body.set(k, jsonValue(fields.text(k))) }
+                }
+                putRes := mgmtPut(cfg, http, "/vfields/" + enc, Json {}, body)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                v := putRes.get("body")
+                withDs := v.text("dataset") != "" ? v : v.set("dataset", jsonValue(cur.text("dataset")))
+                return ClientReply.Ok(mapVirtualField(accountId, withDs))
+            }
+
+            if typeId == "monitor" {
+                uRes := updateMonitorWith(accountId, id, (m: Json) => {
+                    var next = m
+                    for k in ["name", "description", "aplQuery", "operator"] {
+                        if fields.get(k).exists() {
+                            val := fields.text(k)
+                            next = val != "" ? next.set(k, jsonValue(val)) : next.dropKey(k)
+                        }
+                    }
+                    for k in ["threshold", "intervalMinutes", "rangeMinutes"] {
+                        if fields.get(k).exists() {
+                            parsed := parseOptNum(fields.text(k), false, 0)
+                            if parsed.flag("ok") { next = next.set(k, jsonValue(parsed.num("value"))) }
+                        }
+                    }
+                    for k in ["alertOnNoData", "notifyByGroup", "notifyEveryRun"] {
+                        if fields.get(k).exists() {
+                            next = next.set(k, jsonValue(parseBoolField(fields.text(k))))
+                        }
+                    }
+                    return next
+                })
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Ok(uRes.get("resource"))
+            }
+
+            if typeId == "notifier" {
+                curRes := mgmtGet(cfg, http, "/notifiers/" + enc, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                cur := curRes.get("body")
+                ch := notifierChannel(cur.get("properties")).text("channel")
+                changesTarget := fields.get("target").exists() || fields.get("secret").exists()
+                var nextProps = cur.get("properties")
+                if changesTarget {
+                    pRes := notifierProperties(ch, fields, cur.get("properties"))
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+                    nextProps = pRes.get("properties")
+                }
+                var body = Json {
+                    name: fields.get("name").exists() ? fields.text("name") : cur.text("name"),
+                    properties: nextProps
+                }
+                if cur.text("disabledUntil") != "" {
+                    body = body.set("disabledUntil", jsonValue(cur.text("disabledUntil")))
+                }
+                putRes := mgmtPut(cfg, http, "/notifiers/" + enc, Json {}, body)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(mapNotifier(accountId, putRes.get("body")))
+            }
+
+            if typeId == "dashboard" {
+                curRes := mgmtGet(cfg, http, "/dashboards/uid/" + enc, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                cur := curRes.get("body")
+                var dash = cur.get("dashboard").kind() == "object" ? cur.get("dashboard") : Json {}
+                if fields.get("name").exists() { dash = dash.set("name", jsonValue(fields.text("name"))) }
+                if fields.get("description").exists() { dash = dash.set("description", jsonValue(fields.text("description"))) }
+                var body = Json { dashboard: dash, message: "Edited from Infrawrench" }
+                if cur.get("version").present() { body = body.set("version", cur.get("version")) }
+                putRes := mgmtPut(cfg, http, "/dashboards/uid/" + enc, Json {}, body)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                updated := putRes.get("body").get("dashboard").present() ? putRes.get("body").get("dashboard") : cur
+                return ClientReply.Ok(mapDashboard(accountId, updated))
+            }
+
+            if typeId == "view" {
+                curRes := mgmtGet(cfg, http, "/views/" + enc, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                cur := curRes.get("body")
+                var body = Json {
+                    name: cur.get("name"),
+                    aplQuery: fields.get("aplQuery").exists() ? jsonValue(fields.text("aplQuery")) : cur.get("aplQuery"),
+                    description: fields.get("description").exists() ? fields.text("description") : cur.text("description")
+                }
+                if cur.get("datasets").present() { body = body.set("datasets", cur.get("datasets")) }
+                putRes := mgmtPut(cfg, http, "/views/" + enc, Json {}, body)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(mapView(accountId, putRes.get("body")))
+            }
+
+            if typeId == "starred-query" {
+                curRes := mgmtGet(cfg, http, "/apl-starred-queries/" + enc, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                cur := curRes.get("body")
+                body := cur.dropKey("id").set("name", fields.get("name").exists() ? jsonValue(fields.text("name")) : cur.get("name"))
+                putRes := mgmtPut(cfg, http, "/apl-starred-queries/" + enc, Json {}, body)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(mapStarredQuery(accountId, putRes.get("body")))
+            }
+
+            if typeId == "annotation" {
+                curRes := mgmtGet(cfg, http, "/annotations/" + enc, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                cur := curRes.get("body")
+                var body = cur.dropKey("id")
+                for k in ["title", "description", "url"] {
+                    if fields.get(k).exists() { body = body.set(k, jsonValue(fields.text(k))) }
+                }
+                putRes := mgmtPut(cfg, http, "/annotations/" + enc, Json {}, body)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Ok(mapAnnotation(accountId, putRes.get("body")))
+            }
+
+            return ClientReply.Err("Axiom plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            wRes := writeIdCheck(resourceId)
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            id := wRes.text("id")
+            enc := pathEncode(id)
+
+            if typeId == "dataset" {
+                res := mgmtDelete(cfg, http, "/datasets/" + enc, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                hasDatasetCache = false
+                return ClientReply.Void
+            }
+            if typeId == "field" {
+                fk := parseFieldKey(id)
+                if !fk.flag("ok") { return ClientReply.Err(fk.text("error"), 0) }
+                res := mgmtDelete(cfg, http, "/datasets/" + pathEncode(fk.text("dataset")) + "/fields/" + pathEncode(fk.text("name")), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "virtual-field" {
+                res := mgmtDelete(cfg, http, "/vfields/" + enc, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "monitor" {
+                res := mgmtDelete(cfg, http, "/monitors/" + enc, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "notifier" {
+                res := mgmtDelete(cfg, http, "/notifiers/" + enc, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "dashboard" {
+                res := mgmtDelete(cfg, http, "/dashboards/uid/" + enc, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "view" {
+                res := mgmtDelete(cfg, http, "/views/" + enc, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "starred-query" {
+                res := mgmtDelete(cfg, http, "/apl-starred-queries/" + enc, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "annotation" {
+                res := mgmtDelete(cfg, http, "/annotations/" + enc, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "api-token" {
+                res := mgmtDelete(cfg, http, "/tokens/" + enc, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "user" {
+                res := mgmtDelete(cfg, http, "/users/" + enc, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Axiom plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            var accountId = resource.text("accountId") != "" ? resource.text("accountId") : args.text("accountId")
+            if accountId == "" {
+                firstColon := indexOf(resourceId, ":")
+                if firstColon > 0 { accountId = substring(resourceId, 0, firstColon) }
+            }
+            wRes := writeIdCheck(resourceId)
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            id := wRes.text("id")
+            enc := pathEncode(id)
+            laterIso := (hours: number) => isoFromMillis(now() + hours * 3600000)
+
+            if typeId == "dataset" {
+                if actionId == "trim-30d" || actionId == "trim-7d" {
+                    dur := actionId == "trim-30d" ? "720h" : "168h"
+                    res := mgmtPost(cfg, http, "/datasets/" + enc + "/trim", Json {}, Json { maxDuration: dur })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "vacuum" {
+                    res := mgmtPost(cfg, http, "/datasets/" + enc + "/vacuum", Json {}, Json {})
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+
+            if typeId == "monitor" {
+                if actionId == "enable" {
+                    res := updateMonitorWith(accountId, id, (m: Json) => m.set("disabled", jsonValue(false)))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "disable" {
+                    res := updateMonitorWith(accountId, id, (m: Json) => m.set("disabled", jsonValue(true)))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "snooze-1h" {
+                    res := updateMonitorWith(accountId, id, (m: Json) => m.set("disabledUntil", jsonValue(laterIso(1))))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "snooze-1d" {
+                    res := updateMonitorWith(accountId, id, (m: Json) => m.set("disabledUntil", jsonValue(laterIso(24))))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "unsnooze" {
+                    res := updateMonitorWith(accountId, id, (m: Json) => m.dropKey("disabledUntil"))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+
+            if typeId == "notifier" && includes(["snooze-1h", "snooze-1d", "unsnooze"], actionId) {
+                curRes := mgmtGet(cfg, http, "/notifiers/" + enc, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                cur := curRes.get("body")
+                var body = Json { name: cur.get("name"), properties: cur.get("properties") }
+                if actionId != "unsnooze" {
+                    body = body.set("disabledUntil", jsonValue(laterIso(actionId == "snooze-1h" ? 1 : 24)))
+                }
+                putRes := mgmtPut(cfg, http, "/notifiers/" + enc, Json {}, body)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "api-token" && actionId == "regenerate" {
+                res := mgmtPost(cfg, http, "/tokens/" + enc + "/regenerate", Json {}, Json {
+                    existingTokenExpiresAt: laterIso(1)
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                t := res.get("body")
+                newId := t.text("id") != "" ? t.text("id") : id
+                if t.text("token") != "" {
+                    kept := keepIfAble(secrets, resourceIdFor(accountId, "api-token", newId), tokenSecretField(), t.text("token"))
+                    if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                }
+                return ClientReply.Void
+            }
+
+            return ClientReply.Err("Axiom plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderAxiomDetail(resource, resourceTypes)),
+
+        renderSidebarItem: (resource: Json) => renderAxiomSidebar(resource),
+
+        capabilities
+    }
+}

@@ -1,0 +1,68 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://status.linode.com"
+}
+
+export func regionFromComponent(name: string) string {
+    matches := findMatches("^([A-Z]{2}(?:-[A-Z0-9]+)+)\\s*\\(", "i", trim(name)).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    if parts.length < 2 { return "" }
+    code := toLower(parts[1].asText())
+    if code == "ap-northeast-2" { return "ap-northeast" }
+    return code
+}
+
+func mapComponent(name: string) Json {
+    region := regionFromComponent(name)
+
+    if testPattern("block storage$", "i", name) {
+        var out = Json { services: ["Block Storage"], resourceTypes: ["volume"] }
+        if region != "" { out = out.set("regions", jsonValue([region])) }
+        return out
+    }
+    if testPattern("nodebalancers?$", "i", name) {
+        var out = Json { services: ["NodeBalancers"], resourceTypes: ["nodebalancer"] }
+        if region != "" { out = out.set("regions", jsonValue([region])) }
+        return out
+    }
+    if testPattern("backups$", "i", name) {
+        var out = Json { services: ["Backups"], resourceTypes: ["linode"] }
+        if region != "" { out = out.set("regions", jsonValue([region])) }
+        return out
+    }
+    if testPattern("object storage$", "i", name) {
+        var out = Json { services: ["Object Storage"], resourceTypes: ["bucket"] }
+        if region != "" { out = out.set("regions", jsonValue([region])) }
+        return out
+    }
+    if testPattern("linode kubernetes engine$", "i", name) {
+        var out = Json { services: ["Linode Kubernetes Engine"], resourceTypes: ["lke-cluster", "lke-node-pool"] }
+        if region != "" { out = out.set("regions", jsonValue([region])) }
+        return out
+    }
+    if region != "" {
+        return Json { regions: [region] }
+    }
+    if name == "Cloud Manager and API" {
+        return Json { services: [name], providerWide: true }
+    }
+    if name == "Hosted DNS Service" {
+        return Json { services: [name], resourceTypes: ["domain", "domain-record"] }
+    }
+    if name == "Managed Databases" {
+        return Json { services: [name], resourceTypes: ["database"] }
+    }
+    if name == "Linode.com" || name == "Longview" {
+        return jsonValue(null)
+    }
+    return Json { services: [name] }
+}
+
+export func parseLinodeStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, statusPageUrl(), (name: string) => mapComponent(name))
+}

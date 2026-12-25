@@ -1,0 +1,217 @@
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { floor, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { Dict, dict, sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { literal, numVal, runSql, strVal } from "./api"
+import { serviceGroup } from "./catalog"
+
+export func warehouseMetricsWindowMs() number { return 604800000 }
+export func accountMetricsWindowMs() number { return 2592000000 }
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+func sqlTimestamp(ms: number) string {
+    return "TO_TIMESTAMP_LTZ(" + floor(ms / 1000) + ")"
+}
+
+export func seriesFrom(rows: Json[], metrics: Json[], groupColumn: string) Json[] {
+    pointsByLabel := dict<Json[]>()
+    unitByLabel := dict<string>()
+    var order: string[] = []
+
+    for row in rows {
+        tMs := isoMillis(strVal(row.get("t")))
+        if !finite(tMs) { continue }
+        group := groupColumn != "" ? strVal(row.get(groupColumn)) : ""
+        for m in metrics {
+            val := numVal(row.get(m.text("column")))
+            if val.kind() != "number" { continue }
+            baseLabel := m.text("label")
+            label := group != "" ? baseLabel + " (" + group + ")" : baseLabel
+            if !pointsByLabel.has(label) {
+                order.push(label)
+                pointsByLabel.put(label, [])
+                if m.text("unit") != "" {
+                    unitByLabel.put(label, m.text("unit"))
+                }
+            }
+            pointsByLabel.append(label, Json { timestamp: tMs, value: val.asNum() })
+        }
+    }
+
+    var out: Json[] = []
+    for label in order {
+        pts := pointsByLabel.getOr(label, [])
+        if pts.length == 0 { continue }
+        orderedPts := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        var s = Json { label, points: orderedPts }
+        u := unitByLabel.getOr(label, "")
+        if u != "" { s = s.set("unit", jsonValue(u)) }
+        out.push(s)
+    }
+    return out
+}
+
+export func warehouseSeries(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, warehouse: string, timeRange: Json) Json {
+    nameLit := literal(warehouse)
+    windowClause := "START_TIME >= " + sqlTimestamp(timeRange.num("startMs")) + " AND START_TIME < " + sqlTimestamp(timeRange.num("endMs"))
+
+    creditsRes := runSql(
+        ctx,
+        httpService,
+        authCache,
+        "SELECT START_TIME AS T, CREDITS_USED AS CREDITS, CREDITS_USED_CLOUD_SERVICES AS CLOUD\n" +
+        "FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_METERING_HISTORY\n" +
+        "WHERE WAREHOUSE_NAME = " + nameLit + " AND " + windowClause + "\n" +
+        "ORDER BY START_TIME",
+        Json {}
+    )
+    if !creditsRes.flag("ok") { return creditsRes }
+
+    loadRes := runSql(
+        ctx,
+        httpService,
+        authCache,
+        "SELECT DATE_TRUNC('hour', START_TIME) AS T, AVG(AVG_RUNNING) AS RUNNING,\n" +
+        "  AVG(AVG_QUEUED_LOAD + AVG_QUEUED_PROVISIONING) AS QUEUED, AVG(AVG_BLOCKED) AS BLOCKED\n" +
+        "FROM SNOWFLAKE.ACCOUNT_USAGE.WAREHOUSE_LOAD_HISTORY\n" +
+        "WHERE WAREHOUSE_NAME = " + nameLit + " AND " + windowClause + "\n" +
+        "GROUP BY 1 ORDER BY 1",
+        Json {}
+    )
+    if !loadRes.flag("ok") { return loadRes }
+
+    var out: Json[] = []
+    for s in seriesFrom(
+        creditsRes.rows("rows"),
+        [
+            Json { column: "credits", label: "Credits used", unit: "credits" },
+            Json { column: "cloud", label: "Cloud services credits", unit: "credits" }
+        ],
+        ""
+    ) {
+        out.push(s)
+    }
+    for s in seriesFrom(
+        loadRes.rows("rows"),
+        [
+            Json { column: "running", label: "Running query load" },
+            Json { column: "queued", label: "Queued query load" },
+            Json { column: "blocked", label: "Blocked query load" }
+        ],
+        ""
+    ) {
+        out.push(s)
+    }
+    return Json { ok: true, series: out, error: "" }
+}
+
+export func accountSeries(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, timeRange: Json) Json {
+    fromDay := substring(isoFromMillis(timeRange.num("startMs")), 0, 10)
+    toDay := substring(isoFromMillis(timeRange.num("endMs")), 0, 10)
+
+    meteringRes := runSql(
+        ctx,
+        httpService,
+        authCache,
+        "SELECT TO_VARCHAR(USAGE_DATE, 'YYYY-MM-DD') AS T, SERVICE_TYPE AS ST, SUM(CREDITS_BILLED) AS CREDITS\n" +
+        "FROM SNOWFLAKE.ACCOUNT_USAGE.METERING_DAILY_HISTORY\n" +
+        "WHERE USAGE_DATE BETWEEN '" + fromDay + "' AND '" + toDay + "'\n" +
+        "GROUP BY 1, 2",
+        Json {}
+    )
+    if !meteringRes.flag("ok") { return meteringRes }
+
+    storageRes := runSql(
+        ctx,
+        httpService,
+        authCache,
+        "SELECT TO_VARCHAR(USAGE_DATE, 'YYYY-MM-DD') AS T, STORAGE_BYTES AS DB, STAGE_BYTES AS STAGE,\n" +
+        "  FAILSAFE_BYTES AS FAILSAFE\n" +
+        "FROM SNOWFLAKE.ACCOUNT_USAGE.STORAGE_USAGE\n" +
+        "WHERE USAGE_DATE BETWEEN '" + fromDay + "' AND '" + toDay + "'\n" +
+        "ORDER BY USAGE_DATE",
+        Json {}
+    )
+    if !storageRes.flag("ok") { return storageRes }
+
+    grouped := dict<Json>()
+    var keys: string[] = []
+    for r in meteringRes.rows("rows") {
+        group := serviceGroup(strVal(r.get("st")), "")
+        tStr := strVal(r.get("t"))
+        key := tStr + "|" + group
+        cVal := numVal(r.get("credits"))
+        addCred := cVal.kind() == "number" ? cVal.asNum() : 0
+        if !grouped.has(key) {
+            keys.push(key)
+            grouped.put(key, Json { t: tStr, group, credits: addCred })
+        } else {
+            cur := grouped.getOr(key, Json {})
+            grouped.put(key, cur.set("credits", jsonValue(cur.num("credits") + addCred)))
+        }
+    }
+    var groupedRows: Json[] = []
+    for k in keys { groupedRows.push(grouped.getOr(k, Json {})) }
+
+    var out: Json[] = []
+    for s in seriesFrom(
+        groupedRows,
+        [Json { column: "credits", label: "Credits", unit: "credits" }],
+        "group"
+    ) {
+        out.push(s)
+    }
+    for s in seriesFrom(
+        storageRes.rows("rows"),
+        [
+            Json { column: "db", label: "Database storage", unit: "bytes" },
+            Json { column: "stage", label: "Stage storage", unit: "bytes" },
+            Json { column: "failsafe", label: "Fail-safe storage", unit: "bytes" }
+        ],
+        ""
+    ) {
+        out.push(s)
+    }
+    return Json { ok: true, series: out, error: "" }
+}
+
+export func databaseSeries(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, database: string, timeRange: Json) Json {
+    fromDay := substring(isoFromMillis(timeRange.num("startMs")), 0, 10)
+    toDay := substring(isoFromMillis(timeRange.num("endMs")), 0, 10)
+    res := runSql(
+        ctx,
+        httpService,
+        authCache,
+        "SELECT TO_VARCHAR(USAGE_DATE, 'YYYY-MM-DD') AS T, AVERAGE_DATABASE_BYTES AS DB,\n" +
+        "  AVERAGE_FAILSAFE_BYTES AS FAILSAFE\n" +
+        "FROM SNOWFLAKE.ACCOUNT_USAGE.DATABASE_STORAGE_USAGE_HISTORY\n" +
+        "WHERE DATABASE_NAME = " + literal(database) + " AND DELETED IS NULL\n" +
+        "  AND USAGE_DATE BETWEEN '" + fromDay + "' AND '" + toDay + "'\n" +
+        "ORDER BY USAGE_DATE",
+        Json {}
+    )
+    if !res.flag("ok") { return res }
+    return Json {
+        ok: true,
+        series: seriesFrom(
+            res.rows("rows"),
+            [
+                Json { column: "db", label: "Database storage", unit: "bytes" },
+                Json { column: "failsafe", label: "Fail-safe storage", unit: "bytes" }
+            ],
+            ""
+        ),
+        error: ""
+    }
+}

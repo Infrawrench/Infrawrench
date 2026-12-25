@@ -1,0 +1,229 @@
+import { decrypt, buildAad } from "std/crypto"
+import { jsonValue } from "std/json"
+import { join, len, split, substring, toLower, trim } from "std/str"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { findRow } from "./found"
+import { Target, runCommand } from "./remote"
+
+export struct Reach {
+    target: Target
+    problem: string
+}
+
+export func noReach(problem: string) Reach { return Reach { target: Target { host: "", port: 22, user: "", privateKey: "" }, problem } }
+
+export struct KeyText {
+    text: string
+    problem: string
+}
+
+export func keyText(services: ApiServices, orgId: string, keyId: string) KeyText {
+    if keyId == "" { return KeyText { text: "", problem: "Plugin does not support SSH and no SSH key/host provided" } }
+    found := findRow(services.db, "SELECT encrypted_private_key AS sealed, private_key_iv AS iv FROM ssh_keys WHERE id = $1 AND organization_id = $2", [jsonValue(keyId), jsonValue(orgId)])
+    if found.problem != "" { return KeyText { text: "", problem: "The SSH key could not be read" } }
+    if !found.row.present() { return KeyText { text: "", problem: "SSH key not found" } }
+    if found.row.text("sealed") == "" || found.row.text("iv") == "" { return KeyText { text: "", problem: "SSH key has no private key data" } }
+    return match decrypt(found.row.text("sealed"), found.row.text("iv"), services.encryptionKey, buildAad("sshKey", keyId, "privateKey")) {
+        ok(text) => KeyText { text, problem: "" },
+        err(_) => KeyText { text: "", problem: "The SSH key could not be decrypted" },
+    }
+}
+
+// How to reach a resource, asking its provider for the current address.
+// `wanted` may carry sshKeyId, username and port.
+export func reachResource(services: ApiServices, orgId: string, plugin: Plugin, client: PluginClient, typeId: string, resourceId: string, accountId: string, wanted: Json) Reach {
+    if client.getSshConfig != null {
+        own := client.getSshConfig()
+        if !replyOk(own) { return noReach(replyError(own)) }
+        config := replyJson(own)
+        return Reach { target: Target { host: config.text("host"), port: config.num("port") > 0 ? config.num("port") : 22, user: config.text("username"), privateKey: config.text("privateKey") }, problem: "" }
+    }
+    var kind = Json {}
+    for item in plugin.resourceTypes { if item.text("id") == typeId { kind = item } }
+    end := kind.get("sshEndpoint")
+    if end.kind() != "object" { return noReach("This resource does not expose SSH.") }
+    reply := client.getResource(typeId, resourceId, accountId)
+    if !replyOk(reply) { return noReach(replyError(reply)) }
+    live := replyJson(reply)
+    fields := live.get("fields")
+    when := end.get("runningWhen")
+    if when.present() && toLower(fields.get(when.text("fieldKey")).asText()) != toLower(when.text("value")) { return noReach("Start this server first.") }
+    key := end.text("hostOutputKey")
+    var host = live.get("resolvedOutputs").text(key)
+    if host == "" { host = fields.text(key) }
+    if host == "" && client.resolveOutput != null {
+        resolved := client.resolveOutput(typeId, resourceId, key, accountId)
+        if replyOk(resolved) { host = replyJson(resolved).asText() }
+    }
+    if host == "" { return noReach("Could not resolve the host's SSH address (is it running?)") }
+    var user = wanted.text("username")
+    if user == "" && end.text("usernameFieldKey") != "" { user = fields.text(end.text("usernameFieldKey")) }
+    if user == "" { user = end.text("defaultUsername") != "" ? end.text("defaultUsername") : "root" }
+    secret := keyText(services, orgId, wanted.text("sshKeyId"))
+    if secret.problem != "" { return noReach(secret.problem) }
+    return Reach { target: Target { host, port: wanted.num("port") > 0 ? wanted.num("port") : 22, user, privateKey: secret.text }, problem: "" }
+}
+
+// ---------------------------------------------------------------------------
+// A service on a host, served over a Cloudflare tunnel
+// ---------------------------------------------------------------------------
+
+func installScript(token: string) string {
+    return join([
+        "set -e",
+        "ARCH=$(uname -m); case \"$ARCH\" in x86_64) P=amd64;; aarch64|arm64) P=arm64;; armv7l) P=arm;; *) P=amd64;; esac",
+        "BASE=https://github.com/cloudflare/cloudflared/releases/latest/download",
+        "if command -v dpkg >/dev/null 2>&1; then",
+        "  curl -fsSL -o /tmp/cloudflared.deb \"$BASE/cloudflared-linux-$P.deb\"",
+        "  sudo dpkg -i /tmp/cloudflared.deb",
+        "else",
+        "  sudo curl -fsSL -o /usr/local/bin/cloudflared \"$BASE/cloudflared-linux-$P\"",
+        "  sudo chmod +x /usr/local/bin/cloudflared",
+        "fi",
+        "sudo cloudflared service install " + token,
+        "echo \"cloudflared installed\""
+    ], "\n")
+}
+
+func connectCommand(service: string, hostname: string, user: string, port: string) string {
+    if service == "http" || service == "https" { return "https://" + hostname }
+    if service == "tcp" { return "cloudflared access tcp --hostname " + hostname + " --url localhost:" + port }
+    return "ssh -o ProxyCommand=\"cloudflared access ssh --hostname " + hostname + "\" " + user + "@" + hostname
+}
+
+func lastLines(text: string) string {
+    lines := split(trim(text), "\n")
+    var out: string[] = []
+    var i = 0
+    for i < lines.length {
+        if i >= lines.length - 6 { out.push(lines[i]) }
+        i = i + 1
+    }
+    return join(out, "\n")
+}
+
+func step(label: string, problem: string) Json {
+    return problem == "" ? Json { label, ok: true } : Json { label, ok: false, detail: problem }
+}
+
+func defaultPort(service: string) string {
+    if service == "http" { return "80" }
+    if service == "https" { return "443" }
+    return service == "tcp" ? "0" : "22"
+}
+
+export struct Served {
+    steps: Json[]
+    command: string
+}
+
+// `reach` is only asked for once the tunnel itself is ready.
+export func serveOverTunnel(services: ApiServices, orgId: string, tunnels: PluginClient, wanted: Json, reach: async () => Reach) Served {
+    var steps: Json[] = []
+    tunnel := wanted.get("tunnel")
+    id := tunnel.text("resourceId")
+    account := tunnel.text("accountId")
+    parts := split(id, ":")
+    short := parts.length > 2 ? substring(id, len(parts[0]) + len(parts[1]) + 2, len(id)) : ""
+    kind := wanted.text("serviceType") != "" ? wanted.text("serviceType") : "ssh"
+    port := wanted.text("port") != "" ? wanted.text("port") : defaultPort(kind)
+    hostname := wanted.text("hostname")
+    service := kind + "://localhost:" + port
+
+    var problem = "Cloudflare plugin can't update the tunnel"
+    if tunnels.updateResource != null {
+        reply := tunnels.updateResource("tunnel", id, account, Json { ingressHostname: hostname, ingressService: service })
+        problem = replyOk(reply) ? "" : replyError(reply)
+    }
+    steps.push(step(problem == "" ? "Set tunnel ingress → " + service + " for " + hostname : "Set tunnel ingress", problem))
+    if problem != "" { return Served { steps, command: "" } }
+
+    // The record often exists already, so the rest still goes ahead.
+    problem = "Cloudflare plugin can't create DNS records"
+    if tunnels.createResource != null {
+        reply := tunnels.createResource("dns-record", account, Json { zoneId: wanted.text("zoneId"), type: "CNAME", name: hostname, content: short + ".cfargotunnel.com", proxied: "true" }, jsonValue(null))
+        problem = replyOk(reply) ? "" : replyError(reply)
+    }
+    steps.push(step(problem == "" ? "Create DNS CNAME " + hostname + " → " + short + ".cfargotunnel.com" : "Create routing DNS record", problem))
+
+    var token = ""
+    problem = "Cloudflare plugin can't export the tunnel token"
+    if tunnels.capabilities != null {
+        table := tunnels.capabilities
+        if table.has("exportCredential") {
+            exportIt := table.getOr("exportCredential", (_args: Json[]) => ClientReply.Err("Cloudflare plugin can't export the tunnel token", 0))
+            reply := exportIt([jsonValue("tunnel"), jsonValue(id), jsonValue(account), jsonValue("tunnel-token")])
+            problem = replyOk(reply) ? "" : replyError(reply)
+            token = replyJson(reply).text("content")
+            if problem == "" && token == "" { problem = "Cloudflare did not return the tunnel's token" }
+        }
+    }
+    steps.push(step("Fetch tunnel run token", problem))
+    if problem != "" { return Served { steps, command: "" } }
+
+    found := reach()
+    problem = found.problem
+    var log = ""
+    if problem == "" {
+        ran := runCommand(services, orgId, found.target, installScript(token), "")
+        problem = ran.problem
+        if problem == "" && ran.code != 0 { problem = "Command exited with code " + ran.code + ": " + (ran.stderr != "" ? ran.stderr : ran.stdout) }
+        log = ran.stdout
+    }
+    if problem != "" {
+        steps.push(step("Install cloudflared on the host", problem))
+        return Served { steps, command: "" }
+    }
+    steps.push(Json { label: "Install & run cloudflared on the host", ok: true, detail: lastLines(log) })
+    return Served { steps, command: connectCommand(kind, hostname, wanted.text("sshUsername"), port) }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { HostServices, SshHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { openSql } from "std/sql"
+
+    func servicesRunning(code: number, scripts: string[]) ApiServices {
+        return ApiServices {
+            db: openSql(":memory:", Json {}), production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "",
+            hostServices: HostServices { ssh: SshHostServices { exec: (script: string, _options: Json) => {
+                scripts.push(script)
+                return ClientReply.Ok(Json { code, stdout: "installed", stderr: "no sudo" })
+            } } }
+        }
+    }
+
+    func cloudflare(token: string) PluginClient {
+        table := dict<async (args: Json[]) => ClientReply>()
+        table.put("exportCredential", (_args: Json[]) => ClientReply.Ok(Json { content: token }))
+        return PluginClient {
+            listResources: (_t: string, _a: string) => ClientReply.Void,
+            getResource: (_t: string, _r: string, _a: string) => ClientReply.Void,
+            renderDetail: (_r: Json) => ClientReply.Void,
+            updateResource: (_t: string, _r: string, _a: string, _f: Json) => ClientReply.Void,
+            createResource: (_t: string, _a: string, _f: Json, _p: Json) => ClientReply.Err("Record already exists", 409),
+            capabilities: table
+        }
+    }
+
+    [test]
+    func a_tunnel_is_only_ready_when_the_host_is() {
+        wanted := Json { tunnel: Json { accountId: "a", resourceId: "a:tunnel:t-1" }, hostname: "box.example.com", zoneId: "z", sshUsername: "root" }
+        there := () => Reach { target: Target { host: "203.0.113.9", port: 22, user: "root", privateKey: "" }, problem: "" }
+        var scripts: string[] = []
+        good := serveOverTunnel(servicesRunning(0, scripts), "org", cloudflare("tok"), wanted, there)
+        assertEq(good.steps.length, 4)
+        // An existing DNS record does not stop the setup.
+        assert(!good.steps[1].flag("ok"))
+        assertEq(good.command, "ssh -o ProxyCommand=\"cloudflared access ssh --hostname box.example.com\" root@box.example.com")
+        assertEq(scripts.length, 1)
+        failing := serveOverTunnel(servicesRunning(1, scripts), "org", cloudflare("tok"), wanted, there)
+        assertEq(failing.command, "")
+        assertEq(failing.steps[3].text("detail"), "Command exited with code 1: no sudo")
+        // Without a token nothing touches the host.
+        assertEq(serveOverTunnel(servicesRunning(0, scripts), "org", cloudflare(""), wanted, there).steps.length, 3)
+        assertEq(scripts.length, 2)
+    }
+}

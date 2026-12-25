@@ -1,0 +1,278 @@
+import { compareText, includes, sorted } from "std/collections"
+import { readJson, jsonField } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { splitOrEmpty, trim } from "std/str"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { RoleSettingsData } from "@infrawrench/ship-ui-core/models"
+import { orgRequest } from "../../organization"
+import { nullable } from "../../records"
+import { validTeamId } from "./model"
+
+func validPermissionList(row: Json) bool {
+    if row.get("permissions").kind() != "array" { return false }
+    for permission in row.rows("permissions") {
+        if permission.kind() != "string" || trim(permission.asText()) == "" { return false }
+    }
+    return true
+}
+
+// Never present a partial role as an editable role with zero permissions.
+export func roleCatalogIssue(roles: Json, catalog: Json) string {
+    if roles.text("error") != "" { return roles.text("error") }
+    if roles.kind() != "array" { return "Couldn’t load roles." }
+    for role in roles.list() {
+        if role.get("id").kind() != "string" || !validTeamId(role.text("id")) ||
+            role.get("name").kind() != "string" || !validPermissionList(role) {
+            return "Couldn’t load roles."
+        }
+    }
+    if catalog.text("error") != "" { return catalog.text("error") }
+    if !validPermissionList(catalog) { return "Couldn’t load role permissions." }
+    return ""
+}
+
+export func loadRoleSettings(oid: string, tok: string) RoleSettingsData {
+    pending := spawn orgRequest(oid,tok,"GET","/team/roles","")
+    permissions := orgRequest(oid,tok,"GET","/team/permissions","")
+    roles := pending.result()
+    issue := roleCatalogIssue(readJson(roles),readJson(permissions))
+    if issue != "" {
+        return RoleSettingsData { roles: Json { error: issue }.encode(), permissions: "", dashboards: "", defaults: "" }
+    }
+    return RoleSettingsData { roles, permissions, dashboards: "", defaults: "" }
+}
+
+// Dashboard visibility has its own permission. The editor should still work
+// when either optional endpoint is unavailable, or while it is loading.
+export func loadRoleDashboards(oid: string, tok: string, data: RoleSettingsData) RoleSettingsData {
+    pending := spawn orgRequest(oid,tok,"GET","/dashboards","")
+    defaults := orgRequest(oid,tok,"GET","/dashboards/role-defaults","")
+    dashboards := pending.result()
+    return RoleSettingsData { roles: data.roles, permissions: data.permissions, dashboards, defaults }
+}
+
+export func systemRole(role: string) bool {
+    return jsonField(role,"isSystem") == "true" || jsonField(role,"systemKey") != ""
+}
+
+// Check the current role list as well as the dialog snapshot. Dashboard
+// defaults are organization settings and have their own permission below.
+export func roleTarget(grants: string[], mode: string, role: string, roles: string) Json {
+    if !hasOrgPermission(grants,"team:role:write") || readJson(roles).kind() != "array" { return Json {} }
+    if mode == "new" && role == "" { return Json { method: "POST", path: "/team/roles" } }
+    id := jsonField(role,"id")
+    if !validTeamId(id) || systemRole(role) || (mode != "edit" && mode != "delete") { return Json {} }
+    for entry in readJson(roles).list() {
+        if entry.text("id") == id && !entry.flag("isSystem") && entry.text("systemKey") == "" {
+            return Json { method: mode == "edit" ? "PATCH" : "DELETE", path: "/team/roles/" + encodeUrlComponent(id) }
+        }
+    }
+    return Json {}
+}
+
+export func defaultTarget(grants: string[], id: string, selected: string, dashboards: string[]) Json {
+    if !hasOrgPermission(grants,"org:settings:write") || !validTeamId(id) { return Json {} }
+    path := "/dashboards/role-defaults/" + encodeUrlComponent(id)
+    if selected == "" { return Json { method: "DELETE", path } }
+    if visibleDashboard(dashboards,selected) {
+        return Json { method: "PUT", path, body: Json { dashboardId: selected }.encode() }
+    }
+    return Json {}
+}
+
+export func visibleDashboard(list: string[], selected: string) bool {
+    for row in list { if selected != "" && jsonField(row,"id") == selected { return true } }
+    return false
+}
+
+export func dashboardName(list: string[], selected: string) string {
+    var fallback = "Organization default"
+    for row in list {
+        if selected != "" && jsonField(row,"id") == selected { return jsonField(row,"name") }
+        if jsonField(row,"isDefault") == "true" { fallback = "Organization default (" + jsonField(row,"name") + ")" }
+    }
+    return fallback
+}
+
+export func dashboardForRole(defaults: string[], id: string) string {
+    for item in defaults {
+        if jsonField(item,"roleId") == id { return jsonField(item,"dashboardId") }
+    }
+    return ""
+}
+
+export func permissionList(raw: string) string[] {
+    var out: string[] = []
+    for entry in readJson(raw).rows("permissions") {
+        key := entry.asText()
+        if key != "" && !includes(out,key) { out.push(key) }
+    }
+    return out
+}
+
+export func togglePermission(list: string[], key: string) string[] {
+    var result: string[] = []
+    for value in list { if value != key { result.push(value) } }
+    if result.length == list.length { result.push(key) }
+    return result
+}
+
+export func permissionGroups(catalog: string[]) string[] {
+    var result: string[] = []
+    for key in catalog {
+        parts := splitOrEmpty(key,":")
+        if parts.length > 0 && !includes(result,parts[0]) { result.push(parts[0]) }
+    }
+    return sorted(result,(a: string,b: string) => compareText(a,b))
+}
+
+export func permissionSubset(catalog: string[], category: string) string[] {
+    var result: string[] = []
+    for key in catalog {
+        parts := splitOrEmpty(key,":")
+        if parts.length > 0 && parts[0] == category { result.push(key) }
+    }
+    return sorted(result,(a: string,b: string) => compareText(a,b))
+}
+
+export func extras(catalog: string[], selected: string[]) string[] {
+    var result: string[] = []
+    for key in selected { if !includes(catalog,key) { result.push(key) } }
+    return result
+}
+
+export func rolePayload(name: string, description: string, selected: string[]) string {
+    if trim(name) == "" { return "" }
+    return Json { name: trim(name), description: nullable(description), permissions: selected }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq } from "std/testing"
+
+    func roleOwnerFixture() Json {
+        return Json { id: "owner", systemKey: "owner", name: "Owner", isSystem: true }
+    }
+
+    func roleMemberFixture() Json {
+        return Json { id: "member", systemKey: "member", name: "Member", isSystem: true }
+    }
+
+    func roleReviewerFixture() Json {
+        return Json { id: "custom/reviewer", systemKey: null, name: "Reviewer", isSystem: false }
+    }
+
+    [test]
+    func role_editor_accepts_empty_lists_and_refuses_incomplete_permissions() {
+        reviewer := roleReviewerFixture()
+        catalog := Json { permissions: ["team:read", "resources:read"] }
+        row := reviewer.set("permissions", ["resources:read"])
+        var emptyStrs: string[] = []
+
+        assertEq(roleCatalogIssue(readJson("[]"), Json { permissions: emptyStrs }), "")
+        assertEq(roleCatalogIssue(jsonValue([row]), catalog), "")
+        assertEq(roleCatalogIssue(Json { "error": "Denied" }, catalog), "Denied")
+        assertEq(roleCatalogIssue(jsonValue([row]), Json { "error": "Offline" }), "Offline")
+
+        malformedRoles := [
+            Json {},
+            jsonValue([reviewer]),
+            readJson("[null]"),
+            jsonValue([row.set("id", "..")]),
+            jsonValue([row.set("permissions", [false])]),
+        ]
+        for malformed in malformedRoles {
+            assertEq(roleCatalogIssue(malformed, catalog), "Couldn’t load roles.")
+        }
+
+        badCatalogs := [
+            Json { permissions: null },
+            Json { permissions: Json {} },
+            Json { permissions: [" "] },
+            Json { permissions: [1] },
+        ]
+        for badCatalog in badCatalogs {
+            assertEq(roleCatalogIssue(jsonValue([row]), badCatalog), "Couldn’t load role permissions.")
+        }
+
+        writer := ["\"team:role:write\""]
+        for invalidRaw in ["", "{}", "{\"error\":\"Offline\"}"] {
+            assert(roleTarget(writer, "new", "", invalidRaw).equivalent(Json {}))
+        }
+    }
+
+    [test]
+    func system_roles_cannot_be_edited_or_deleted_even_from_stale_dialog() {
+        owner := roleOwnerFixture()
+        member := roleMemberFixture()
+        reviewer := roleReviewerFixture()
+        raw := jsonValue([owner, member, reviewer]).encode()
+        writer := ["\"team:role:write\""]
+        settings := ["\"org:settings:write\""]
+
+        assert(roleTarget(writer, "new", "", raw).equivalent(Json { method: "POST", path: "/team/roles" }))
+        assert(roleTarget(settings, "new", "", raw).equivalent(Json {}))
+
+        blocked := [
+            owner,
+            member,
+            Json { id: "owner" },
+            Json { id: "stale" },
+            reviewer.set("isSystem", true),
+            reviewer.set("systemKey", "admin"),
+        ]
+        for mode in ["edit", "delete"] {
+            for role in blocked {
+                assert(roleTarget(writer, mode, role.encode(), raw).equivalent(Json {}))
+            }
+            assert(roleTarget(writer, mode, reviewer.encode(), raw).equivalent(Json {
+                method: mode == "edit" ? "PATCH" : "DELETE",
+                path: "/team/roles/custom%2Freviewer",
+            }))
+            assert(roleTarget(settings, mode, reviewer.encode(), raw).equivalent(Json {}))
+        }
+    }
+
+    [test]
+    func role_catalog_is_sorted_extras_stay_distinct_and_names_normalized() {
+        catalog := permissionList(Json { permissions: ["team:b", "accounts:a", "team:a", "team:b"] }.encode())
+        assertEq(permissionGroups(catalog), ["accounts", "team"])
+        assertEq(permissionSubset(catalog, "team"), ["team:a", "team:b"])
+
+        selected := togglePermission(["team:a"], "logs:*")
+        assertEq(extras(catalog, selected), ["logs:*"])
+        assertEq(togglePermission(selected, "logs:*"), ["team:a"])
+
+        assertEq(rolePayload("  ", "", selected), "")
+        assert(readJson(rolePayload(" Reviewer ", "  ", selected)).equivalent(Json {
+            name: "Reviewer",
+            description: null,
+            permissions: selected,
+        }))
+        var emptyPerms: string[] = []
+        assertEq(readJson(rolePayload("Name", "  A \"draft\"  ", emptyPerms)).text("description"), "A \"draft\"")
+    }
+
+    [test]
+    func dashboard_authority_is_separate_from_editing_roles_including_owner() {
+        writer := ["\"team:role:write\""]
+        settings := ["\"org:settings:write\""]
+        list := [Json { id: "home", name: "Home", isDefault: true }.encode()]
+        hidden := dashboardForRole([Json { roleId: "owner", dashboardId: "hidden" }.encode()], "owner")
+
+        assertEq(visibleDashboard(list, hidden), false)
+        assertEq(dashboardName(list, hidden), "Organization default (Home)")
+        assert(defaultTarget(writer, "owner", "home", list).equivalent(Json {}))
+        assert(defaultTarget(settings, "owner", hidden, list).equivalent(Json {}))
+        assert(defaultTarget(settings, "owner", "home", list).equivalent(Json {
+            method: "PUT",
+            path: "/dashboards/role-defaults/owner",
+            body: Json { dashboardId: "home" }.encode(),
+        }))
+        assert(defaultTarget(settings, "owner", "", list).equivalent(Json {
+            method: "DELETE",
+            path: "/dashboards/role-defaults/owner",
+        }))
+    }
+}

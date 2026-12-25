@@ -1,0 +1,91 @@
+import { jsonField, jsonSubArray, jsonStrings } from "std/json"
+import { MetricChart } from "../resources/MetricChart"
+import { sloButton } from "./model"
+
+func Statistic(stat: string) {
+    return (
+        <div class="flex-1 min-w-0 flex flex-col rounded-xl border border-border bg-surface-raised px-3 py-2">
+            <span class="text-[11px] tracking-wide text-on-surface-faint">{jsonField(stat,"label")}</span>
+            <span class="text-lg font-semibold text-on-surface whitespace-normal">{jsonField(stat,"value")}</span>
+            {jsonField(stat,"hint") != "" ? (<span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(stat,"hint")}</span>) : null}
+        </div>
+    )
+}
+
+func BurnRates(view: string) {
+    return (
+        <div class="flex flex-col">
+            <h3 class="text-sm font-semibold text-on-surface mb-1">Burn rates</h3>
+            <span class="text-xs text-on-surface-faint mb-2 whitespace-normal">1× spends exactly the budget over the window. Alerts need both the long and the short window over the threshold.</span>
+            <div class="flex gap-2">
+                {jsonSubArray(view,"rates").map((rate) => (
+                    <div class="flex-1 min-w-0 flex flex-col items-center rounded-lg border border-border px-2 py-1.5">
+                        <span class="text-[11px] text-on-surface-faint">{jsonField(rate,"window")}</span>
+                        <span class="text-sm font-medium text-on-surface">{jsonField(rate,"value")}</span>
+                    </div>
+                ))}
+            </div>
+            <div class="mt-2 flex flex-col gap-0.5 text-xs text-on-surface-secondary">
+                {jsonStrings(jsonField(view,"policies")).map((policy) => (<span class="whitespace-normal">{policy}</span>))}
+            </div>
+            {jsonField(view,"alerts") == "false" ? (<span class="mt-1 text-xs text-on-surface-faint">Alerts are off for this SLO; the burn rates are still computed.</span>) : null}
+        </div>
+    )
+}
+
+export func SloDetail(view: string, busy: bool, write: bool, freeze: bool, starred: bool, starDisabled: bool,
+    star: () => void, back: () => void, act: (action: string) => void) {
+    var narrow = false
+    name := jsonField(view,"name")
+    action := "px-2 py-1 rounded-lg text-xs text-on-surface-secondary hover:bg-surface-sunken"
+    stats := jsonSubArray(view,"stats")
+    charts := jsonSubArray(view,"charts")
+    return (
+        <div class="flex flex-col gap-5" onResize={(w: number, h: number) => { if w > 0 { narrow = w < 660 } }}>
+            <div class="flex flex-col">
+                <div class="flex items-center h-6">
+                    <button class="text-xs text-on-surface-secondary hover:text-on-surface" onClick={back}>← All SLOs</button>
+                </div>
+                <div class="mt-1 flex items-start gap-3">
+                    <div class="flex-1 min-w-0 flex flex-col">
+                        <div class="flex items-center gap-1">
+                            <h2 class="text-base font-semibold text-on-surface">{name}</h2>
+                            <button ariaPressed={starred} ariaLabel={(starred ? "Unstar " : "Star ") + name} title={starred ? "Starred: listed first in ⌘K" : "Star to list it first in ⌘K"}
+                                disabled={starDisabled} onClick={star} class={"size-7 flex items-center justify-center rounded-md text-base hover:bg-surface-overlay " + (starred ? "text-warning" : "text-on-surface-faint hover:text-on-surface-secondary")}>
+                                <span>{starred ? "★" : "☆"}</span>
+                            </button>
+                        </div>
+                        <span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(view,"source") + " · " + jsonField(view,"target") + " over " + jsonField(view,"days") + " days"}</span>
+                        {jsonField(view,"description") != "" ? (<span class="mt-1 text-sm text-on-surface-secondary whitespace-normal">{jsonField(view,"description")}</span>) : null}
+                    </div>
+                    {write ? (
+                        <div class="flex items-center gap-1.5 shrink-0">
+                            <button class={action} disabled={busy} onClick={() => { act("toggle") }}>{jsonField(view,"enabled") == "true" ? "Disable" : "Enable"}</button>
+                            <button class={action} disabled={busy} onClick={() => { act("edit") }}>Edit</button>
+                            <button class="px-2 py-1 rounded-lg text-xs text-danger hover:bg-surface-sunken" disabled={busy} onClick={() => { act("delete") }}>Delete</button>
+                        </div>
+                    ) : null}
+                </div>
+            </div>
+            {jsonField(view,"lastError") != "" ? (<span class="text-sm text-warning whitespace-normal">{"Last evaluation could not measure this SLO: " + jsonField(view,"lastError")}</span>) : null}
+            {freeze && jsonField(view,"freeze") == "true" ? (
+                <div class="rounded-xl border border-danger/40 bg-danger/10 px-4 py-3 flex items-center gap-3">
+                    <div class="flex-1 min-w-0 flex flex-col"><span class="text-sm text-danger whitespace-normal">The error budget is spent. Consider a change freeze until reliability recovers, so nothing else spends what is not there.</span></div>
+                    <button class={sloButton()} disabled={busy} onClick={() => { act("freeze") }}>Start a change freeze</button>
+                </div>
+            ) : null}
+            {jsonField(view,"active") != "" ? (<span class="text-sm text-on-surface-secondary">{"Change freeze in effect: " + jsonField(view,"active")}</span>) : null}
+            {narrow && stats.length == 4 ? (
+                <div class="flex flex-col gap-2">
+                    <div class="flex gap-2"><Statistic stat={stats[0]} /><Statistic stat={stats[1]} /></div>
+                    <div class="flex gap-2"><Statistic stat={stats[2]} /><Statistic stat={stats[3]} /></div>
+                </div>
+            ) : (<div class="flex gap-2">{stats.map((stat) => (<Statistic stat={stat} />))}</div>)}
+            <BurnRates view={view} />
+            <div class="flex flex-col gap-4">
+                {charts.length == 0 ? (<span class="text-sm text-on-surface-faint">No events in the window yet, so there is nothing to chart.</span>) : null}
+                {charts.map((chart) => (<MetricChart node={chart} />))}
+            </div>
+        </div>
+    )
+}

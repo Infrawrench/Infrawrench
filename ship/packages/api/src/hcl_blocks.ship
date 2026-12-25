@@ -1,0 +1,209 @@
+// The top-level resource, module and moved blocks of a Terraform file, read
+// with the same scan the edits use. Only literals become values; anything else
+// stays an expression.
+import { Dict, compareText, dict, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { max } from "std/math"
+import { findMatches, testPattern } from "std/regex"
+import { endsWith, indexOf, join, len, split, startsWith, substring, trim, words } from "std/str"
+import { Scan, literalOf, scan } from "./hcl"
+
+const CODE = 0
+const COMMENT = 2
+
+export struct HclBlock {
+    // The Terraform type, such as aws_instance.
+    kind: string
+    address: string
+    line: number
+    // name -> { kind: string|number|bool|map|expression, raw, value | entries }
+    attributes: Dict<Json>
+    nested: Dict<string>
+}
+
+export struct HclMove {
+    was: string
+    now: string
+}
+
+export struct HclFile {
+    resources: HclBlock[]
+    moves: HclMove[]
+    modules: string[]
+    errors: string[]
+}
+
+func flat(raw: string) string { return join(words(raw), " ") }
+
+func valueOf(given: string) Json {
+    raw := trim(given)
+    if raw == "true" || raw == "false" { return Json { kind: "bool", value: raw == "true", raw } }
+    plain := literalOf(raw)
+    if plain.kind() == "number" || plain.kind() == "string" { return Json { kind: plain.kind(), value: plain, raw } }
+    unknown := Json { kind: "expression", raw }
+    if !startsWith(raw, "{") || !endsWith(raw, "}") || len(raw) < 2 { return unknown }
+    var entries = Json {}
+    for line in split(substring(raw, 1, len(raw) - 1), "\n") {
+        for piece in split(line, ",") {
+            part := trim(piece)
+            if part == "" || startsWith(part, "#") || startsWith(part, "//") { continue }
+            found := findMatches("^(?:\"([^\"\\\\]*)\"|([A-Za-z_][A-Za-z0-9_.:/-]*))\\s*[=:]\\s*(.+)$", "", part).list()
+            if found.length == 0 { return unknown }
+            value := literalOf(found[0].at(3).asText())
+            if value.kind() != "number" && value.kind() != "string" { return unknown }
+            name := startsWith(part, "\"") ? found[0].at(1).asText() : found[0].at(2).asText()
+            entries = entries.set(name, jsonValue(value.kind() == "string" ? value.asText() : value.encode()))
+        }
+    }
+    return Json { kind: "map", entries, raw }
+}
+
+func lineEndAt(s: Scan, start: number, limit: number) number {
+    var at = start
+    for at < limit && s.chars[at] != "\n" { at = at + 1 }
+    return at
+}
+
+// Where the value that starts here stops: the first line end outside brackets.
+func valueEnd(s: Scan, start: number, limit: number) number {
+    var balance = 0
+    var at = start
+    for at < limit {
+        c := s.chars[at]
+        if s.kind[at] == CODE {
+            if c == "{" || c == "[" || c == "(" { balance = balance + 1 }
+            if c == "}" || c == "]" || c == ")" { balance = balance - 1 }
+            if c == "\n" && balance <= 0 { return at }
+        }
+        at = at + 1
+    }
+    return limit
+}
+
+func withoutComment(src: string, s: Scan, start: number, end: number) string {
+    var line = end
+    for line > start && s.chars[line - 1] != "\n" { line = line - 1 }
+    var at = max(start, line)
+    for at < end && s.kind[at] != COMMENT { at = at + 1 }
+    return trim(substring(src, start, at))
+}
+
+func readBody(src: string, s: Scan, open: number, close: number, block: HclBlock) void {
+    var at = open + 1
+    for at < close {
+        if s.kind[at] != CODE || trim(s.chars[at]) == "" || s.depth[at] != 1 {
+            at = at + 1
+            continue
+        }
+        end := lineEndAt(s, at, close)
+        line := substring(src, at, end)
+        set := findMatches("^([A-Za-z_][A-Za-z0-9_-]*)[ \\t]*=[ \\t]*", "", line).list()
+        if set.length > 0 {
+            size := len(set[0].at(0).asText())
+            sign := indexOf(line, "=")
+            if substring(line, sign + 1, sign + 2) != "=" {
+                stop := valueEnd(s, at + size, close)
+                block.attributes.put(set[0].at(1).asText(), valueOf(withoutComment(src, s, at + size, stop)))
+                at = stop + 1
+                continue
+            }
+        }
+        opens := findMatches("^([A-Za-z_][A-Za-z0-9_-]*)[ \\t]*(?:\"[^\"\\n]*\"[ \\t]*)*\\{", "", line).list()
+        if opens.length > 0 {
+            var stop = at + len(opens[0].at(0).asText())
+            for stop < close && !(s.kind[stop] == CODE && s.chars[stop] == "}" && s.depth[stop] == 2) { stop = stop + 1 }
+            name := opens[0].at(1).asText()
+            raw := flat(substring(src, at, stop + 1))
+            block.nested.put(name, block.nested.has(name) ? block.nested.getOr(name, "") + " " + raw : raw)
+            at = stop + 1
+            continue
+        }
+        at = end + 1
+    }
+}
+
+export func parseHcl(src: string) HclFile {
+    s := scan(src)
+    out := HclFile { resources: [], moves: [], modules: [], errors: [] }
+    seen := dict<bool>()
+    n := s.chars.length
+    var start = 0
+    var line = 1
+    // Nothing inside a block that was read is looked at again.
+    var past = 0
+    for start < n {
+        end := lineEndAt(s, start, n)
+        if start >= past {
+            found := findMatches("^([ \\t]*)(resource|module|moved)\\b[ \\t]*(?:\"([^\"\\n]*)\"[ \\t]*)?(?:\"([^\"\\n]*)\"[ \\t]*)?\\{", "", substring(src, start, end)).list()
+            if found.length > 0 {
+                m := found[0]
+                word := start + len(m.at(1).asText())
+                if s.kind[word] == CODE && s.depth[word] == 0 {
+                    open := start + len(m.at(0).asText()) - 1
+                    var close = open + 1
+                    for close < n && !(s.kind[close] == CODE && s.chars[close] == "}" && s.depth[close] == 1) { close = close + 1 }
+                    if close >= n {
+                        out.errors.push("The block on line " + line + " is not closed.")
+                        break
+                    }
+                    first := m.at(3).asText()
+                    second := m.at(4).asText()
+                    block := HclBlock { kind: first, address: first + "." + second, line, attributes: dict<Json>(), nested: dict<string>() }
+                    keyword := m.at(2).asText()
+                    if keyword == "module" && first != "" { out.modules.push(first) }
+                    if keyword == "moved" {
+                        readBody(src, s, open, close, block)
+                        was := block.attributes.getOr("from", Json {}).text("raw")
+                        now := block.attributes.getOr("to", Json {}).text("raw")
+                        if was != "" && now != "" { out.moves.push(HclMove { was, now }) }
+                    }
+                    if keyword == "resource" && first != "" && second != "" {
+                        if seen.has(block.address) { out.errors.push(block.address + " is declared more than once.") } else {
+                            seen.put(block.address, true)
+                            readBody(src, s, open, close, block)
+                            out.resources.push(block)
+                        }
+                    }
+                    past = close + 1
+                }
+            }
+        }
+        start = end + 1
+        line = line + 1
+    }
+    return out
+}
+
+// The attributes set to plain values, as text.
+export func literals(block: HclBlock) Json {
+    var out = Json {}
+    for key in block.attributes.keys() {
+        held := block.attributes.getOr(key, Json {})
+        if held.text("kind") == "string" { out = out.set(key, held.get("value")) }
+        if held.text("kind") == "number" || held.text("kind") == "bool" { out = out.set(key, jsonValue(held.get("value").encode())) }
+    }
+    return out
+}
+
+// How many instances the block makes, or -1 when only a plan can tell.
+export func blockCount(block: HclBlock) number {
+    if block.attributes.has("for_each") { return -1 }
+    if !block.attributes.has("count") { return 1 }
+    held := block.attributes.getOr("count", Json {})
+    return held.text("kind") == "number" && testPattern("^[0-9]+$", "", held.get("value").encode()) ? held.num("value") : -1
+}
+
+export func changedAttributes(before: HclBlock, after: HclBlock) string[] {
+    changed := dict<bool>()
+    for side in [before, after] {
+        for key in side.attributes.keys() {
+            a := before.attributes.getOr(key, Json {})
+            b := after.attributes.getOr(key, Json {})
+            if !a.get("raw").exists() || !b.get("raw").exists() || flat(a.text("raw")) != flat(b.text("raw")) { changed.put(key, true) }
+        }
+        for key in side.nested.keys() {
+            if before.nested.getOr(key, "") != after.nested.getOr(key, "") { changed.put(key, true) }
+        }
+    }
+    return sorted(changed.keys(), compareText)
+}

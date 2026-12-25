@@ -1,0 +1,150 @@
+import { jsonField, jsonSubArray, jsonFieldKind, jsonStrings } from "std/json"
+import { floor, round, parseNumber } from "std/math"
+import { sleep, now, isoMillis } from "std/time"
+import { wallboard } from "./wallboardData"
+import { orgRequest } from "./organization"
+
+func readWallboard(org: string, token: string) string {
+    data := orgRequest(org,token,"GET","/wallboard","")
+    if jsonField(data,"error") != "" { return data }
+    if jsonFieldKind(data,"tiles") != "array" { return "{\"error\":\"Could not read the wallboard.\"}" }
+    return wallboard(data)
+}
+
+func elapsed(since: string, stamp: number) string {
+    if since == "" { return "" }
+    start := isoMillis(since)
+    if start != start { return "" }
+    minutes := start > stamp ? 0 : round((stamp - start) / 60000)
+    if minutes < 60 { return "" + minutes + "m" }
+    hours := floor(minutes / 60)
+    if hours < 24 { return "" + hours + "h" + (minutes % 60 == 0 ? "" : " " + (minutes % 60) + "m") }
+    return "" + floor(hours / 24) + "d" + (hours % 24 == 0 ? "" : " " + (hours % 24) + "h")
+}
+
+func accent(status: string) string {
+    return status == "ok" ? "text-success" : status == "down" ? "text-danger" : "text-warning"
+}
+
+func Tiles(row: string) {
+    return (
+        <div class="flex flex-1 min-h-0 gap-6">
+            {jsonSubArray(row,"tiles").map((tile) => (
+                <div class="flex flex-col flex-1 min-w-0 justify-center rounded-2xl border border-border p-6">
+                    <span class="text-xl opacity-70 whitespace-normal">{jsonField(tile,"label")}</span>
+                    <span class={"mt-2 text-[72px] leading-[72px] font-semibold " + accent(jsonField(tile,"status"))}>{jsonField(tile,"value")}</span>
+                    {jsonField(tile,"detail") != "" ? (<span class="mt-2 text-lg opacity-70 whitespace-normal">{jsonField(tile,"detail")}</span>) : null}
+                </div>
+            ))}
+            {jsonStrings(jsonField(row,"empty")).map((key) => (<div class="flex-1 min-w-0" />))}
+        </div>
+    )
+}
+
+func Lines(data: string, incidents: bool, stamp: number) {
+    return (
+        <div class="flex flex-1 flex-col gap-4">
+            <h2 class="text-2xl opacity-70">{incidents ? "Open incidents" : "Not healthy"}</h2>
+            <div class="flex flex-col gap-3">
+                {jsonSubArray(data,incidents ? "incidents" : "failures").map((line) => (
+                    <div class="flex flex-wrap items-baseline gap-4">
+                        {incidents ? (<span class="rounded-lg border border-border px-3 py-1 text-2xl">{jsonField(line,"severity")}</span>) : null}
+                        <span class="text-4xl font-medium">{jsonField(line,incidents ? "title" : "label")}</span>
+                        <span class="text-2xl opacity-70">{incidents ? "for " + elapsed(jsonField(line,"startedAt"),stamp) : jsonField(line,"detail")}</span>
+                        {!incidents && jsonField(line,"since") != "" ? (<span class="text-2xl opacity-50">{elapsed(jsonField(line,"since"),stamp)}</span>) : null}
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func WallboardPanel(org: string, token: string, workspace: number, collapsed: bool) {
+    var scope = ""
+    var data = ""
+    var issue = ""
+    var busy = false
+    var request = 0
+    var paused = false
+    var wide = true
+    var next = 0
+    var tick = 0
+    var armed = -1
+    var stamp = 0
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        busy = false
+        data = ""
+        issue = ""
+        paused = false
+        next = 0
+        stamp = now()
+    }
+    if org == "" || token == "" {
+        return (
+            <div class="flex-1 overflow-y-auto flex flex-col p-6">
+                <h1 class="text-xl font-semibold mb-1 text-on-surface">Wallboard</h1>
+                <span class="text-sm text-on-surface-muted">The wallboard is a cloud feature. Sign in to an organization to use it.</span>
+            </div>
+        )
+    }
+    // Schedule only the next render. An unmounted tab cannot keep a polling
+    // loop running with the previous organization's token.
+    if armed != tick {
+        armed = tick
+        stamp = now()
+        spawn (() => {
+            sleep(1000)
+            tick = tick + 1
+        })()
+    }
+    if !busy && stamp >= next {
+        busy = true
+        request = request + 1
+        ticket := request
+        started := stamp
+        spawn (() => {
+            response := readWallboard(org,token)
+            if scope != context || request != ticket { return }
+            issue = jsonField(response,"error")
+            if issue == "" { data = response }
+            next = started + (data == "" ? 60000 : parseNumber(jsonField(data,"refresh")))
+            busy = false
+        })()
+    }
+    status := jsonField(data,"status")
+    headline := data == "" ? "Connecting…" : status == "ok" ? "All clear" : status == "down" ? "Something is down" : "Needs a look"
+    panels := jsonStrings(jsonField(data,"panels"))
+    index := paused || panels.length == 0 ? 0 : floor(stamp / parseNumber(jsonField(data,"rotate"))) % panels.length
+    panel := panels.length == 0 ? "" : panels[index]
+    stale := data != "" && stamp - parseNumber(jsonField(data,"generated")) > 3 * parseNumber(jsonField(data,"refresh"))
+    return (
+        <div class={"flex flex-1 min-w-0 min-h-0 flex-col gap-6 overflow-hidden p-8 text-on-surface " + (status == "ok" ? "bg-emerald-500/10" : status == "down" ? "bg-red-500/15" : "bg-amber-500/10")}
+            onResize={(w: number, h: number) => { if w > 0 { wide = w + (collapsed ? 0 : 240) >= 1280 } }}>
+            <header class="flex flex-wrap items-baseline gap-4">
+                <h1 class={"text-4xl font-semibold tracking-tight " + accent(status)}>{headline}</h1>
+                {data != "" ? (<span class="text-lg opacity-70">{jsonField(data,"time")}</span>) : null}
+                {stale ? (<span class="text-lg text-warning" role="status">· not updating</span>) : null}
+                {issue != "" && data == "" ? (<span class="text-lg text-danger" role="alert">{issue}</span>) : null}
+                <div class="flex-1" />
+                <button class="rounded-lg border border-border px-3 py-1 text-sm opacity-60 hover:opacity-100" onClick={() => { paused = !paused }}>
+                    {paused ? "Resume rotation" : "Hold this panel"}
+                </button>
+            </header>
+            {jsonField(data,"failed") != "" ? (<span class="text-xl text-warning">{"Could not read: " + jsonField(data,"failed")}</span>) : null}
+            {panel == "overview" ? (
+                <div class="flex flex-1 flex-col gap-6 min-h-0">
+                    {jsonSubArray(data,wide ? "wide" : "compact").map((row) => (<Tiles row={row} />))}
+                </div>
+            ) : panel != "" ? (
+                <Lines data={data} incidents={panel == "incidents"} stamp={stamp} />
+            ) : null}
+            {panels.length > 1 ? (
+                <footer class="flex justify-center gap-2" ariaHidden>
+                    {panels.map((name) => (<span class={"h-2 w-8 rounded-full " + (panel == name ? "bg-on-surface/100" : "bg-on-surface/25")} />))}
+                </footer>
+            ) : null}
+        </div>
+    )
+}

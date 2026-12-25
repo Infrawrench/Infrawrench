@@ -1,0 +1,290 @@
+import { jsonValue, readJson } from "std/json"
+import { substring, len, indexOf, join, contains } from "std/str"
+import { testPattern } from "std/regex"
+import { appendQuery, pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func restBase() string {
+    return "https://api.runpod.io"
+}
+
+export func graphqlUrl() string {
+    return "https://api.runpod.io/graphql"
+}
+
+export func serverlessBase() string {
+    return "https://api.runpod.ai/v2"
+}
+
+func pageSize() number {
+    return 1000
+}
+
+func maxPages() number {
+    return 100
+}
+
+export func runpodApiConfig(apiKey: string, caCert: string) Json {
+    return Json { apiKey, caCert }
+}
+
+// REST v2 errors are RFC 9457 ({title, status, detail, errors: ["..."]}),
+// GraphQL {errors: [{message}]}, Serverless {error: "..."}; show the message.
+export func summarizeBody(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        failures := parsed.rows("errors")
+        detailVal := parsed.get("detail")
+        if detailVal.kind() == "string" && detailVal.asText() != "" {
+            var reasons: string[] = []
+            for entry in failures {
+                if entry.kind() == "string" && entry.asText() != "" {
+                    reasons.push(entry.asText())
+                }
+            }
+            return reasons.length > 0 ? detailVal.asText() + ": " + join(reasons, "; ") : detailVal.asText()
+        }
+        errVal := parsed.get("error")
+        if errVal.kind() == "string" && errVal.asText() != "" {
+            return errVal.asText()
+        }
+        msgVal := parsed.get("message")
+        if msgVal.kind() == "string" && msgVal.asText() != "" {
+            return msgVal.asText()
+        }
+        if failures.length > 0 {
+            first := failures[0]
+            if first.kind() == "string" && first.asText() != "" {
+                return first.asText()
+            }
+            if first.kind() == "object" && first.get("message").kind() == "string" && first.text("message") != "" {
+                return first.text("message")
+            }
+        }
+    }
+    if body == "" { return "(empty response)" }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+func extractRawBodyFromRestError(errMsg: string, label: string) string {
+    marker := " for " + label + ": "
+    idx := indexOf(errMsg, marker)
+    if idx >= 0 {
+        return substring(errMsg, idx + len(marker), len(errMsg))
+    }
+    colonIdx := indexOf(errMsg, ": ")
+    if colonIdx >= 0 {
+        return substring(errMsg, colonIdx + 2, len(errMsg))
+    }
+    return errMsg
+}
+
+func sendRaw(cfg: Json, httpService: HttpHostServices, url: string, label: string, method: string, authorization: string, body: Json) Json {
+    hasBody := body.present() && body.kind() != "null"
+    var opts = Json {
+        vendor: "Runpod",
+        url,
+        errorPath: label,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: authorization
+        },
+        contentType: "with-body",
+        responseAs: "text"
+    }
+    if hasBody {
+        opts = opts.set("body", jsonValue(body.encode()))
+    }
+    caCert := cfg.text("caCert")
+    if caCert != "" {
+        opts = opts.set("caCert", jsonValue(caCert))
+    }
+    res := typedRestRequest(opts, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawBody := extractRawBodyFromRestError(res.text("error"), label)
+        return Json {
+            ok: false,
+            status,
+            rawBody,
+            error: "Runpod API error " + status + " for " + label + ": " + summarizeBody(rawBody)
+        }
+    }
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        rawBody: res.text("body")
+    }
+}
+
+export func runpodRest(cfg: Json, httpService: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    fullPath := appendQuery(path, query)
+    res := sendRaw(
+        cfg,
+        httpService,
+        restBase() + fullPath,
+        path,
+        method,
+        "Bearer " + cfg.text("apiKey"),
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), body: null, error: res.text("error") }
+    }
+    raw := res.text("rawBody")
+    if raw == "" {
+        return Json { ok: true, status: res.num("status"), body: null }
+    }
+    return Json { ok: true, status: res.num("status"), body: readJson(raw) }
+}
+
+export func runpodGet(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return runpodRest(cfg, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func runpodPost(cfg: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return runpodRest(cfg, httpService, "POST", path, Json {}, body)
+}
+
+export func runpodPut(cfg: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return runpodRest(cfg, httpService, "PUT", path, Json {}, body)
+}
+
+export func runpodPatch(cfg: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return runpodRest(cfg, httpService, "PATCH", path, Json {}, body)
+}
+
+export func runpodDelete(cfg: Json, httpService: HttpHostServices, path: string) Json {
+    return runpodRest(cfg, httpService, "DELETE", path, Json {}, jsonValue(null))
+}
+
+// Every item of a cursor-paged list. Fails rather than returning a partial list.
+export func runpodListAll(cfg: Json, httpService: HttpHostServices, path: string, listKey: string) Json {
+    var items: Json[] = []
+    var cursor = ""
+    var n = 0
+    limit := maxPages()
+    for n < limit {
+        var q = Json { limit: pageSize() }
+        if cursor != "" {
+            q = q.set("cursor", jsonValue(cursor))
+        }
+        res := runpodGet(cfg, httpService, path, q)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        page := res.get("body")
+        batch := page.kind() == "object" ? page.get(listKey) : jsonValue(null)
+        pagination := page.kind() == "object" ? page.get("pagination") : jsonValue(null)
+        moreVal := pagination.kind() == "object" ? pagination.get("hasNextPage") : jsonValue(null)
+        if batch.kind() != "array" || moreVal.kind() != "boolean" {
+            return Json {
+                ok: false,
+                status: 0,
+                items: [],
+                error: "Runpod answered " + path + " with an unexpected page after " + items.length + " items, so the list was not read"
+            }
+        }
+        for row in batch.list() {
+            items.push(row)
+        }
+        if !moreVal.asBool() {
+            return Json { ok: true, status: 200, items }
+        }
+        nextCursor := pagination.text("nextCursor")
+        if nextCursor == "" || nextCursor == cursor {
+            return Json {
+                ok: false,
+                status: 0,
+                items: [],
+                error: "Runpod said " + path + " has more after " + items.length + " items but gave no new cursor, so the list was not read"
+            }
+        }
+        cursor = nextCursor
+        n = n + 1
+    }
+    return Json {
+        ok: false,
+        status: 0,
+        items: [],
+        error: "Runpod's " + path + " did not finish within " + limit + " pages (" + items.length + " items), so the list was not read"
+    }
+}
+
+// GraphQL call. Application errors in HTTP 200 become status 400 (or 401/403).
+export func runpodGraphql(cfg: Json, httpService: HttpHostServices, queryStr: string, variables: Json) Json {
+    var payload = Json { query: queryStr }
+    if variables.kind() == "object" && variables.keys().length > 0 {
+        payload = payload.set("variables", variables)
+    }
+    res := sendRaw(
+        cfg,
+        httpService,
+        graphqlUrl(),
+        "graphql",
+        "POST",
+        "Bearer " + cfg.text("apiKey"),
+        payload
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), data: null, error: res.text("error") }
+    }
+    rawText := res.text("rawBody")
+    parsed := rawText != "" ? readJson(rawText) : Json {}
+    errs := parsed.rows("errors")
+    if errs.length > 0 {
+        first := errs[0]
+        ext := first.get("extensions")
+        code := ext.kind() == "object" ? ext.text("code") : ""
+        msg := first.text("message")
+        var status = 400
+        if code == "UNAUTHENTICATED" || testPattern("unauthori[sz]ed|api key", "i", msg) {
+            status = 401
+        } else if code == "FORBIDDEN" || testPattern("permission|forbidden", "i", msg) {
+            status = 403
+        }
+        return Json {
+            ok: false,
+            status,
+            data: null,
+            error: "Runpod API error " + status + " for graphql: " + summarizeBody(rawText)
+        }
+    }
+    return Json { ok: true, status: 200, data: parsed.get("data") }
+}
+
+// Serverless endpoint operation (api.runpod.ai/v2/{id}/{op}), bare API key auth.
+export func runpodServerless(cfg: Json, httpService: HttpHostServices, endpointId: string, op: string, method: string) Json {
+    path := "/" + pathEncode(endpointId) + "/" + op
+    body := method == "POST" ? Json {} : jsonValue(null)
+    res := sendRaw(
+        cfg,
+        httpService,
+        serverlessBase() + path,
+        path,
+        method,
+        cfg.text("apiKey"),
+        body
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), body: null, error: res.text("error") }
+    }
+    raw := res.text("rawBody")
+    if raw == "" {
+        return Json { ok: true, status: res.num("status"), body: null }
+    }
+    return Json { ok: true, status: res.num("status"), body: readJson(raw) }
+}
+
+export func createdPod(res: Json) Json {
+    if res.kind() == "object" && res.get("queue").exists() {
+        return Json {
+            ok: false,
+            pod: null,
+            error: "Runpod queued pod request " + res.text("id") + " instead of creating the pod"
+        }
+    }
+    return Json { ok: true, pod: res }
+}

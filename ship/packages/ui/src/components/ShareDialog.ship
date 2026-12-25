@@ -1,0 +1,235 @@
+import { jsonField, jsonFieldKind, jsonQuote, jsonArrayItems, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { loadSettingsRawJson, settingsApiPut } from "@infrawrench/ship-ui-core/settings-api"
+
+struct SharedWith {
+    kind: string
+    id: string
+    label: string
+    level: string
+}
+
+func explicitGrants(document: string) SharedWith[] {
+    var rows: SharedWith[] = []
+    for entry in jsonSubArray(document,"grants") {
+        if jsonField(entry,"implicit") != "true" {
+            id := jsonField(entry,"principalId")
+            label := jsonField(entry,"principalLabel")
+            rows.push(SharedWith {kind:jsonField(entry,"principalKind"),id:id,label:label == "" ? id : label,level:jsonField(entry,"level")})
+        }
+    }
+    return rows
+}
+
+func sharingOptions(kind: string, members: string[], roles: string[], grants: SharedWith[]) SharedWith[] {
+    var choices: SharedWith[] = []
+    for item in (kind == "role" ? roles : members) {
+        id := jsonField(item,"id")
+        var taken = false
+        for grant in grants {
+            if grant.kind == kind && grant.id == id { taken = true }
+        }
+        if !taken && id != "" {
+            name := jsonField(item,"displayName")
+            email := jsonField(item,"email")
+            label := kind == "role" ? jsonField(item,"name") : (name == "" ? email : name + " (" + email + ")")
+            choices.push(SharedWith {kind:kind,id:id,label:label,level:"viewer"})
+        }
+    }
+    return choices
+}
+
+func updateGrant(grants: SharedWith[], target: SharedWith, level: string) SharedWith[] {
+    var out: SharedWith[] = []
+    var matched = false
+    for grant in grants {
+        if target.kind == grant.kind && target.id == grant.id {
+            matched = true
+            if level != "" { out.push(SharedWith {kind:grant.kind, id:grant.id, label:grant.label, level:level}) }
+        } else { out.push(grant) }
+    }
+    if !matched && level != "" { out.push(SharedWith {kind:target.kind, id:target.id, label:target.label, level:level}) }
+    return out
+}
+
+func sharingPayload(access: string, grants: SharedWith[]) string {
+    var rows = ""
+    for g in grants {
+        if rows != "" { rows = rows + "," }
+        rows = rows + "{\"principalKind\":" + jsonQuote(g.kind) + ",\"principalId\":" + jsonQuote(g.id) + ",\"level\":" + jsonQuote(g.level) + "}"
+    }
+    return "{\"orgAccess\":" + jsonQuote(access) + ",\"grants\":[" + rows + "]}"
+}
+
+func sharedTypeLabel(kind: string) string {
+    if kind == "dashboard" { return "dashboard" }
+    if kind == "cost_report_folder" { return "folder" }
+    if kind == "cost_canvas" { return "canvas" }
+    if kind == "kubernetes_efficiency_report" { return "efficiency report" }
+    if kind == "savings_view" { return "view" }
+    if kind == "network_flow_report" { return "network flow report" }
+    if kind == "commitment_report" { return "commitment report" }
+    return "report"
+}
+
+export func ShareDialog(instance: string, org: string, token: string, kind: string, objectId: string, name: string, onClose: () => void) {
+    var current = ""
+    var document = ""
+    var members: string[] = []
+    var roles: string[] = []
+    var grants: SharedWith[] = []
+    var access = ""
+    var addKind = "member"
+    var addId = ""
+    var addLevel = "viewer"
+    var saving = false
+    var issue = ""
+    path := "/sharing/" + encodeUrlComponent(kind) + "/" + encodeUrlComponent(objectId)
+    scope := instance + org + path
+    if scope != current {
+        current = scope
+        document = ""
+        saving = false
+        addKind = "member"
+        addLevel = "viewer"
+        issue = ""
+        addId = ""
+        spawn (() => {
+            doc := loadSettingsRawJson(org,token,path)
+            if current != scope { return }
+            if jsonFieldKind(doc,"grants") != "array" || jsonField(doc,"orgAccess") == "" {
+                message := jsonField(doc,"error")
+                issue = message == "" ? "Failed to load sharing" : message
+                return
+            }
+            people := jsonArrayItems(loadSettingsRawJson(org,token,"/team/members"))
+            groups := jsonArrayItems(loadSettingsRawJson(org,token,"/team/roles"))
+            if current == scope {
+                members = people
+                roles = groups
+                access = jsonField(doc,"orgAccess")
+                grants = explicitGrants(doc)
+                document = doc
+            }
+        })()
+    }
+    choices := sharingOptions(addKind,members,roles,grants)
+    canEdit := jsonField(document,"callerLevel") == "owner"
+    inherited := jsonField(jsonField(document,"inheritedFrom"),"folderName")
+    return (
+        <div class="absolute inset-0 bg-black/60 flex items-center justify-center p-6" role="dialog" ariaModal ariaLabel={"Share " + name}>
+            <div class="absolute inset-0" onClick={() => { if !saving { onClose() } }} />
+            <div class="relative max-w-full max-h-full overflow-y-auto bg-surface-raised border border-border-strong rounded-xl shadow-2xl">
+                <div class="p-5 flex flex-col gap-4 shrink-0">
+                    <div class="flex flex-col gap-1">
+                        <h2 class="text-base font-semibold text-on-surface">Share {name}</h2>
+                        <p class="text-xs text-on-surface-faint whitespace-normal">{"Sharing decides who can open or edit this " + sharedTypeLabel(kind) + ". It never goes beyond someone's role: editing still needs cost or dashboard write permission."}</p>
+                    </div>
+                    {issue != "" ? <div role="alert" class="text-sm text-danger whitespace-normal">{issue}</div> : <div class="hidden" />}
+                    {document == "" ? (
+                        <div class="flex items-center justify-between">
+                            <span class="text-sm text-on-surface-faint">{issue == "" ? "Loading…" : ""}</span>
+                            <button class="rounded-lg border border-border px-3 py-1.5 text-sm" onClick={() => { onClose() }}>Close</button>
+                        </div>
+                    ) : (
+                        <div class="flex flex-col gap-4">
+                            <div class="flex items-center justify-between gap-3">
+                                <span class="text-sm text-on-surface-secondary">Everyone in the organization</span>
+                                <select id="sharing-access" ariaLabel="Everyone in the organization" disabled={!canEdit || saving}
+                                    class="w-26.5 bg-surface-overlay border border-border-strong rounded-lg px-2 py-1.5 text-sm text-on-surface-secondary"
+                                    value={access} onChange={(value: string) => { access = value }}>
+                                    <option value="editor">Can edit</option>
+                                    <option value="viewer">Can view</option>
+                                    <option value="none">No access</option>
+                                </select>
+                            </div>
+                            <div class="flex flex-col border border-border rounded-lg">
+                                {grants.length == 0 ? (
+                                    <div class="px-3 py-2 text-xs text-on-surface-faint">No one has been added individually.</div>
+                                ) : <div class="hidden" />}
+                                {grants.map((grant) => (
+                                    <div class="flex items-center gap-2 px-3 py-2 border-b border-border/50">
+                                        <span class="text-xs text-on-surface-faint w-14 shrink-0">{grant.kind == "member" ? "Member" : "Role"}</span>
+                                        <span class="flex-1 min-w-0 truncate text-sm text-on-surface-secondary">{grant.label}</span>
+                                        <select id={"sharing-" + grant.kind + "-" + grant.id} ariaLabel={"Access for " + grant.label} disabled={!canEdit || saving}
+                                            value={grant.level} onChange={(level: string) => { grants = updateGrant(grants,grant,level) }}
+                                            class="w-24.5 bg-surface-overlay border border-border-strong rounded-lg px-2 py-1.5 text-sm text-on-surface-secondary">
+                                            <option value="owner">Owner</option>
+                                            <option value="editor">Can edit</option>
+                                            <option value="viewer">Can view</option>
+                                        </select>
+                                        {canEdit ? (
+                                            <button disabled={saving} class="text-xs text-danger hover:text-danger-strong"
+                                                onClick={() => { grants = updateGrant(grants,grant,"") }}>Remove</button>
+                                        ) : <div class="hidden" />}
+                                    </div>
+                                ))}
+                            </div>
+                            {canEdit ? (
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <select id="sharing-kind" ariaLabel="Add a member or a role" disabled={saving}
+                                        class="w-23 bg-surface-overlay border border-border-strong rounded-lg px-2 py-1.5 text-sm text-on-surface-secondary"
+                                        value={addKind} onChange={(value: string) => { addKind = value; addId = "" }}>
+                                        <option value="member">Member</option>
+                                        <option value="role">Role</option>
+                                    </select>
+                                    <select id="sharing-who" ariaLabel="Who" disabled={saving} value={addId}
+                                        class="flex-1 min-w-40 bg-surface-overlay border border-border-strong rounded-lg px-2 py-1.5 text-sm text-on-surface-secondary"
+                                        onChange={(id: string) => { addId = id }}>
+                                        <option value="">Choose…</option>
+                                        {choices.map((choice) => <option value={choice.id}>{choice.label}</option>)}
+                                    </select>
+                                    <select id="sharing-level" ariaLabel="Access level" disabled={saving}
+                                        class="w-24.5 bg-surface-overlay border border-border-strong rounded-lg px-2 py-1.5 text-sm text-on-surface-secondary"
+                                        value={addLevel} onChange={(level: string) => { addLevel = level }}>
+                                        <option value="viewer">Can view</option>
+                                        <option value="editor">Can edit</option>
+                                        <option value="owner">Owner</option>
+                                    </select>
+                                    <button disabled={addId == "" || saving} class={addId == "" || saving ? "rounded-lg border border-border px-3 py-1.5 text-sm opacity-50" : "rounded-lg border border-border px-3 py-1.5 text-sm hover:border-border-strong"}
+                                        onClick={() => {
+                                            for choice in choices {
+                                                if choice.id == addId {
+                                                    grants = updateGrant(grants,choice,addLevel)
+                                                    addId = ""
+                                                }
+                                            }
+                                        }}>Add</button>
+                                </div>
+                            ) : null}
+                            {inherited != "" ? <p class="text-xs text-on-surface-faint whitespace-normal">{"Also shared through the folder " + inherited + "."}</p> : null}
+                            {!canEdit ? (
+                                <p class="text-xs text-on-surface-faint whitespace-normal">{"Only an owner of this " + sharedTypeLabel(kind) + " can change who it is shared with."}</p>
+                            ) : null}
+                            <div class="flex justify-end gap-2">
+                                <button class="rounded-lg border border-border px-3 py-1.5 text-sm hover:border-border-strong"
+                                    disabled={saving} onClick={() => { onClose() }}>{canEdit ? "Cancel" : "Close"}</button>
+                                {canEdit ? (
+                                    <button class="rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-sm font-medium text-on-accent"
+                                        disabled={saving}
+                                        onClick={() => {
+                                            if saving || !canEdit { return }
+                                            saving = true
+                                            issue = ""
+                                            body := sharingPayload(access,grants)
+                                            spawn (() => {
+                                                result := settingsApiPut(org,token,path,body)
+                                                if current != scope { return }
+                                                saving = false
+                                                if jsonFieldKind(result,"grants") == "array" && jsonField(result,"orgAccess") != "" {
+                                                    onClose()
+                                                } else {
+                                                    message := jsonField(result,"error")
+                                                    issue = message == "" ? "Failed to save sharing" : message
+                                                }
+                                            })()
+                                        }}>{saving ? "Saving…" : "Save"}</button>
+                                ) : <div class="hidden" />}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            </div>
+        </div>
+    )
+}

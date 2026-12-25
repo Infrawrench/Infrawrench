@@ -1,0 +1,40 @@
+import { pushPath, queryParam } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { ChatPanel } from "../components/panels/ChatPanel"
+import { Workspace } from "../state/Workspace"
+
+export func LocalChatRoute(app: Workspace) {
+    return (
+        <div class="flex-1 flex items-center justify-center p-6">
+            <div class="text-sm text-on-surface-muted max-w-sm text-center whitespace-normal">Chat runs through Infrawrench Cloud. Sign in and select an organization to ask the agent about your infrastructure.</div>
+        </div>
+    )
+}
+
+export func ChatRoute(app: Workspace) {
+    // Archiving the last open conversation removes its tab. The URL stays
+    // in history, but there is no conversation to mount or fetch again.
+    if app.nav.tabs.length == 0 { return <div class="flex-1" /> }
+    return (
+        <ChatPanel
+            hasCloudOrg={app.session.orgId != ""}
+            conversationId={queryParam(app.nav.route, "conversation")}
+            conversations={app.chat.sessions}
+            loading={app.chat.loading} failed={app.chat.failed} busy={app.chat.busy}
+            org={app.session.orgId} token={app.session.token} scope={"" + app.session.revision} activity={() => { app.chat.refresh = true }}
+            onNewChat={(choice: string) => { if !app.chat.busy { app.chat.model = choice } }}
+            onOpenChat={(cid: string, ctitle: string) => {
+                dest := "/chat?conversation=" + encodeUrlComponent(cid)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, ctitle)
+            }}
+            onArchiveChat={(cid: string) => {
+                if !app.chat.busy {
+                    app.chat.fromList = true
+                    app.chat.archiveId = cid
+                }
+            }}
+        />
+    )
+}

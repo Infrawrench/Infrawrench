@@ -1,0 +1,998 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    trim, split, join, len, substring, toLower, toUpper, words, startsWith
+} from "std/str"
+import { min, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
+import { testPattern, findMatches } from "std/regex"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import {
+    ibmGet,
+    ibmPost,
+    ibmRequestXml,
+    accountIdOf
+} from "./api"
+import {
+    isCodeEngineRegion,
+    vpcQuery,
+    vpcBase,
+    codeEngineBase,
+    resourceControllerBase,
+    cosEndpoint,
+    crnService,
+    validateHostRegion,
+    regionInfo
+} from "./regions"
+import {
+    inventoryUsableRegions,
+    vpcList,
+    listKeysIn,
+    fetchResourceGroups,
+    fetchResourceInstances,
+    getInstance,
+    makeResource,
+    mapProject,
+    mapApp,
+    pluginId
+} from "./listers"
+
+func nameField(label: string, description: string) Json {
+    var field = Json {
+        key: "name",
+        label: label != "" ? label : "Name",
+        kind: "text",
+        required: true
+    }
+    if description != "" { field = field.set("description", jsonValue(description)) }
+    return field
+}
+
+func regionOption(id: string) Json {
+    info := regionInfo(id)
+    if info.kind() == "object" {
+        return Json {
+            id,
+            label: info.text("label"),
+            location: info.text("location"),
+            flag: info.text("flag")
+        }
+    }
+    return Json { id, label: id }
+}
+
+func usableRegionsOrHome(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[]
+) string[] {
+    res := inventoryUsableRegions(state, invCache, http, homeRegion, configured)
+    if res.flag("ok") {
+        var out: string[] = []
+        for r in res.rows("regions") { out.push(r.asText()) }
+        if out.length > 0 { return out }
+    }
+    return [homeRegion]
+}
+
+func regionField(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    ceOnly: bool
+) Json {
+    all := usableRegionsOrHome(state, invCache, http, homeRegion, configured)
+    var regions: string[] = []
+    for r in all {
+        if !ceOnly || isCodeEngineRegion(r) {
+            regions.push(r)
+        }
+    }
+    var opts: Json[] = []
+    for r in regions { opts.push(regionOption(r)) }
+    var field = Json {
+        key: "region",
+        label: "Region",
+        kind: "region-picker",
+        required: true,
+        regions: opts
+    }
+    if includes(regions, homeRegion) {
+        field = field.set("defaultValue", jsonValue(homeRegion))
+    } else if regions.length > 0 {
+        field = field.set("defaultValue", jsonValue(regions[0]))
+    }
+    return field
+}
+
+func zoneField(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[]
+) Json {
+    regions := usableRegionsOrHome(state, invCache, http, homeRegion, configured)
+    var zones: Json[] = []
+    for region in regions {
+        baseRes := vpcBase(region)
+        if !baseRes.flag("ok") { continue }
+        res := ibmGet(state, http, baseRes.text("url"), "/regions/" + pathEncode(region) + "/zones", vpcQuery())
+        if !res.flag("ok") { continue }
+        for z in res.get("body").rows("zones") {
+            zname := z.text("name")
+            if zname == "" { continue }
+            zones.push(Json { id: zname, label: zname, availableFor: [region] })
+        }
+    }
+    return Json {
+        key: "zone",
+        label: "Zone",
+        kind: "region-picker",
+        required: true,
+        filterByFieldKey: "region",
+        regions: zones
+    }
+}
+
+func resourceGroupField(state: Dict<Json>, http: HttpHostServices) Json {
+    res := fetchResourceGroups(state, http)
+    groups := res.flag("ok") ? res.rows("items") : []
+    var opts: Json[] = []
+    var defId = ""
+    for g in groups {
+        gid := g.text("id")
+        opts.push(Json { id: gid, label: g.text("name") })
+        if g.flag("default") && defId == "" { defId = gid }
+    }
+    if defId == "" && groups.length > 0 { defId = groups[0].text("id") }
+    var field = Json {
+        key: "resourceGroupId",
+        label: "Resource Group",
+        kind: "select",
+        required: false,
+        options: opts
+    }
+    if defId != "" { field = field.set("defaultValue", jsonValue(defId)) }
+    return field
+}
+
+func pickerField(key: string, label: string, typeId: string, required: bool, description: string) Json {
+    var field = Json {
+        key,
+        label,
+        kind: "resource-picker",
+        required,
+        associationSources: [Json { pluginId: pluginId(), resourceTypeId: typeId, outputKey: "id" }],
+        scopeFromFieldKey: "region"
+    }
+    if description != "" { field = field.set("description", jsonValue(description)) }
+    return field
+}
+
+export func listProfiles(state: Dict<Json>, http: HttpHostServices, homeRegion: string) Json {
+    return vpcList(state, http, homeRegion, "/instance/profiles", "profiles", Json {})
+}
+
+func profileSizes(profiles: Json[]) Json[] {
+    var filtered: Json[] = []
+    for p in profiles {
+        vcpus := p.get("vcpu_count").num("value")
+        mem := p.get("memory").num("value")
+        if vcpus > 0 && mem > 0 && vcpus <= 64 {
+            filtered.push(p)
+        }
+    }
+    ordered := sorted(filtered, (a: Json, b: Json) => {
+        fc := compareText(a.text("family"), b.text("family"))
+        if fc != 0 { return fc }
+        vc := a.get("vcpu_count").num("value") - b.get("vcpu_count").num("value")
+        if vc != 0 { return vc }
+        return a.get("memory").num("value") - b.get("memory").num("value")
+    })
+    var out: Json[] = []
+    for p in ordered {
+        fam := p.text("family")
+        cat := fam != "" ? toUpper(substring(fam, 0, 1)) + substring(fam, 1, len(fam)) : "Other"
+        out.push(Json {
+            id: p.text("name"),
+            label: p.text("name"),
+            vcpus: p.get("vcpu_count").num("value"),
+            memoryMb: p.get("memory").num("value") * 1024,
+            category: cat
+        })
+    }
+    return out
+}
+
+func publicImages(state: Dict<Json>, http: HttpHostServices, region: string) Json {
+    return vpcList(state, http, region, "/images", "images", Json {
+        visibility: "public",
+        status: ["available"]
+    })
+}
+
+func imageOptions(state: Dict<Json>, http: HttpHostServices, homeRegion: string) Json[] {
+    res := publicImages(state, http, homeRegion)
+    if !res.flag("ok") { return [] }
+    seen := dict<bool>()
+    var out: Json[] = []
+    for img in res.rows("items") {
+        os := img.get("operating_system")
+        osName := os.text("name")
+        if osName == "" || seen.has(osName) { continue }
+        seen.put(osName, true)
+        var opt = Json {
+            id: osName,
+            label: os.text("display_name") != "" ? os.text("display_name") : osName
+        }
+        if os.text("family") != "" { opt = opt.set("category", jsonValue(os.text("family"))) }
+        out.push(opt)
+    }
+    return sorted(out, (a: Json, b: Json) => {
+        cc := compareText(a.text("category"), b.text("category"))
+        if cc != 0 { return cc }
+        return compareText(a.text("label"), b.text("label"))
+    })
+}
+
+export func resolveImage(state: Dict<Json>, http: HttpHostServices, region: string, osName: string) Json {
+    if testPattern("^r\\d{3}-", "", osName) {
+        return Json { ok: true, id: osName }
+    }
+    res := publicImages(state, http, region)
+    if !res.flag("ok") { return res }
+    var matched: Json[] = []
+    for img in res.rows("items") {
+        if img.get("operating_system").text("name") == osName {
+            matched.push(img)
+        }
+    }
+    if matched.length == 0 {
+        return Json { ok: false, status: 400, error: "No public " + osName + " image is available in " + region + "." }
+    }
+    ordered := sorted(matched, (a: Json, b: Json) => compareText(b.text("created_at"), a.text("created_at")))
+    return Json { ok: true, id: ordered[0].text("id") }
+}
+
+func ceResourceOptions() Json[] {
+    return [
+        Json { id: "0.25|0.5G", label: "0.25 vCPU, 0.5 GB" },
+        Json { id: "0.5|1G", label: "0.5 vCPU, 1 GB" },
+        Json { id: "1|4G", label: "1 vCPU, 4 GB" },
+        Json { id: "2|4G", label: "2 vCPU, 4 GB" },
+        Json { id: "2|8G", label: "2 vCPU, 8 GB" },
+        Json { id: "4|16G", label: "4 vCPU, 16 GB" }
+    ]
+}
+
+func cosLocationOptions() Json[] {
+    var out: Json[] = [
+        Json { id: "us", label: "US cross-region" },
+        Json { id: "eu", label: "EU cross-region" },
+        Json { id: "ap", label: "AP cross-region" }
+    ]
+    regional := ["us-south", "us-east", "ca-tor", "br-sao", "eu-gb", "eu-de", "eu-es", "jp-tok", "jp-osa", "au-syd"]
+    for r in regional {
+        info := regionInfo(r)
+        lbl := info.kind() == "object" ? info.text("label") : r
+        out.push(Json { id: r, label: lbl, description: r })
+    }
+    return out
+}
+
+export func getCreateConfig(
+    state: Dict<Json>,
+    invCache: Dict<Json>,
+    http: HttpHostServices,
+    homeRegion: string,
+    configured: string[],
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if typeId == "resource-group" {
+        return Json { ok: true, config: Json { fields: [nameField("", "")] } }
+    }
+    if typeId == "instance" {
+        regF := regionField(state, invCache, http, homeRegion, configured, false)
+        profRes := listProfiles(state, http, homeRegion)
+        sizes := profRes.flag("ok") ? profileSizes(profRes.rows("items")) : []
+        images := imageOptions(state, http, homeRegion)
+        rgF := resourceGroupField(state, http)
+
+        var defImg = ""
+        for img in images {
+            if testPattern("ubuntu-24-04-amd64", "", img.text("id")) {
+                defImg = img.text("id")
+                break
+            }
+        }
+        if defImg == "" {
+            for img in images {
+                if testPattern("ubuntu", "", img.text("id")) {
+                    defImg = img.text("id")
+                    break
+                }
+            }
+        }
+        if defImg == "" && images.length > 0 { defImg = images[0].text("id") }
+
+        var hasBx2 = false
+        for s in sizes {
+            if s.text("id") == "bx2-2x8" { hasBx2 = true }
+        }
+        var profileField = Json {
+            key: "profile",
+            label: "Profile",
+            kind: "size-picker",
+            required: true,
+            sizes
+        }
+        if hasBx2 { profileField = profileField.set("defaultValue", jsonValue("bx2-2x8")) }
+
+        var imageField = Json {
+            key: "image",
+            label: "Image",
+            kind: "image-picker",
+            required: true,
+            images
+        }
+        if defImg != "" { imageField = imageField.set("defaultValue", jsonValue(defImg)) }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Name", "Lower-case letters, digits and hyphens"),
+                    regF,
+                    pickerField("subnetId", "Subnet", "subnet", true, "The server's zone and VPC are the subnet's"),
+                    profileField,
+                    imageField,
+                    Json {
+                        key: "bootVolumeGb",
+                        label: "Boot Volume",
+                        kind: "disk-slider",
+                        required: false,
+                        minGb: 100,
+                        maxGb: 250,
+                        defaultGb: 100,
+                        stepGb: 10
+                    },
+                    Json {
+                        key: "floatingIp",
+                        label: "Public IP",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "true",
+                        options: [
+                            Json { id: "true", label: "Reserve and bind a floating IP" },
+                            Json { id: "false", label: "Private only" }
+                        ]
+                    },
+                    Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: true },
+                    rgF
+                ]
+            }
+        }
+    }
+    if typeId == "volume" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("", ""),
+                    regionField(state, invCache, http, homeRegion, configured, false),
+                    zoneField(state, invCache, http, homeRegion, configured),
+                    Json {
+                        key: "capacityGb",
+                        label: "Capacity",
+                        kind: "disk-slider",
+                        required: true,
+                        minGb: 10,
+                        maxGb: 16000,
+                        defaultGb: 100,
+                        stepGb: 10
+                    },
+                    Json {
+                        key: "profile",
+                        label: "Performance",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "general-purpose",
+                        options: [
+                            Json { id: "general-purpose", label: "3 IOPS/GB (general purpose)" },
+                            Json { id: "5iops-tier", label: "5 IOPS/GB" },
+                            Json { id: "10iops-tier", label: "10 IOPS/GB" },
+                            Json { id: "sdp", label: "Second generation (sdp)" }
+                        ]
+                    },
+                    resourceGroupField(state, http)
+                ]
+            }
+        }
+    }
+    if typeId == "vpc" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("", ""),
+                    regionField(state, invCache, http, homeRegion, configured, false),
+                    resourceGroupField(state, http)
+                ]
+            }
+        }
+    }
+    if typeId == "subnet" {
+        var ipOpts: Json[] = []
+        for n in ["64", "128", "256", "512", "1024", "2048"] {
+            ipOpts.push(Json { id: n, label: n + " addresses" })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("", ""),
+                    regionField(state, invCache, http, homeRegion, configured, false),
+                    pickerField("vpcId", "VPC", "vpc", true, ""),
+                    zoneField(state, invCache, http, homeRegion, configured),
+                    Json {
+                        key: "ipCount",
+                        label: "Addresses",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "256",
+                        options: ipOpts,
+                        description: "IBM Cloud picks a free block in the VPC's address prefix for the zone"
+                    },
+                    resourceGroupField(state, http)
+                ]
+            }
+        }
+    }
+    if typeId == "security-group" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("", ""),
+                    regionField(state, invCache, http, homeRegion, configured, false),
+                    pickerField("vpcId", "VPC", "vpc", true, ""),
+                    Json {
+                        key: "rules",
+                        label: "Inbound Rules",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "ssh",
+                        options: [
+                            Json { id: "ssh", label: "SSH (22) from anywhere" },
+                            Json { id: "web", label: "SSH, HTTP and HTTPS from anywhere" },
+                            Json { id: "none", label: "No inbound rules" }
+                        ],
+                        description: "All outbound traffic is allowed"
+                    },
+                    resourceGroupField(state, http)
+                ]
+            }
+        }
+    }
+    if typeId == "floating-ip" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("", ""),
+                    regionField(state, invCache, http, homeRegion, configured, false),
+                    zoneField(state, invCache, http, homeRegion, configured),
+                    resourceGroupField(state, http)
+                ]
+            }
+        }
+    }
+    if typeId == "ssh-key" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("", ""),
+                    regionField(state, invCache, http, homeRegion, configured, false),
+                    Json { key: "publicKey", label: "Public Key", kind: "ssh-key-picker", required: true },
+                    resourceGroupField(state, http)
+                ]
+            }
+        }
+    }
+    if typeId == "code-engine-project" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("", ""),
+                    regionField(state, invCache, http, homeRegion, configured, true),
+                    resourceGroupField(state, http)
+                ]
+            }
+        }
+    }
+    if typeId == "code-engine-app" {
+        var fields: Json[] = [nameField("Name", "Lower-case letters, digits and hyphens")]
+        if parentResourceId == "" {
+            fields.push(regionField(state, invCache, http, homeRegion, configured, true))
+            fields.push(pickerField("projectId", "Project", "code-engine-project", true, ""))
+        }
+        fields.push(Json {
+            key: "image",
+            label: "Image",
+            kind: "text",
+            required: true,
+            defaultValue: "icr.io/codeengine/helloworld",
+            description: "A public container image, or one in IBM Cloud Container Registry"
+        })
+        fields.push(Json { key: "port", label: "Port", kind: "number", required: false, defaultValue: "8080" })
+        fields.push(Json {
+            key: "resources",
+            label: "Resources per Instance",
+            kind: "select",
+            required: true,
+            defaultValue: "1|4G",
+            options: ceResourceOptions()
+        })
+        fields.push(Json { key: "minInstances", label: "Minimum Instances", kind: "number", required: false, defaultValue: "0", minValue: 0 })
+        fields.push(Json { key: "maxInstances", label: "Maximum Instances", kind: "number", required: false, defaultValue: "10", minValue: 1 })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "cos-bucket" {
+        riRes := fetchResourceInstances(state, http)
+        var instOpts: Json[] = []
+        var firstGuid = ""
+        if riRes.flag("ok") {
+            for r in riRes.rows("items") {
+                crn := r.text("crn") != "" ? r.text("crn") : r.text("id")
+                guid := r.text("guid")
+                if crnService(crn) == "cloud-object-storage" && guid != "" {
+                    instOpts.push(Json { id: guid, label: r.text("name") })
+                    if firstGuid == "" { firstGuid = guid }
+                }
+            }
+        }
+        var instField = Json {
+            key: "serviceInstanceId",
+            label: "Object Storage Instance",
+            kind: "select",
+            required: true,
+            options: instOpts
+        }
+        if firstGuid != "" { instField = instField.set("defaultValue", jsonValue(firstGuid)) }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    nameField("Bucket Name", "3 to 63 lower-case letters, digits, dots and hyphens; unique across all of COS"),
+                    instField,
+                    Json {
+                        key: "location",
+                        label: "Location",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "us-south",
+                        options: cosLocationOptions()
+                    },
+                    Json {
+                        key: "storageClass",
+                        label: "Storage Class",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "smart",
+                        options: [
+                            Json { id: "smart", label: "Smart Tier", description: "Priced by how often objects are read" },
+                            Json { id: "standard", label: "Standard" },
+                            Json { id: "vault", label: "Vault", description: "Read about once a month" },
+                            Json { id: "cold", label: "Cold Vault", description: "Read rarely" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+    return Json { ok: false, status: 400, error: "IBM Cloud plugin: \"" + typeId + "\" cannot be created" }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+
+func requiredField(fields: Json, key: string, label: string) Json {
+    v := trim(fields.text(key))
+    if v == "" {
+        return Json { ok: false, status: 400, error: (label != "" ? label : key) + " is required" }
+    }
+    return Json { ok: true, value: v }
+}
+
+func withRgRef(body: Json, fields: Json) Json {
+    rg := fields.text("resourceGroupId")
+    if rg == "" { return body }
+    return body.set("resource_group", Json { id: rg })
+}
+
+export func normaliseKey(key: string) string {
+    parts := words(trim(key))
+    if parts.length == 0 { return "" }
+    if parts.length == 1 { return parts[0] }
+    return parts[0] + " " + parts[1]
+}
+
+func sanitizeKeyName(name: string) string {
+    raw := toLower(name + "-key")
+    var out = ""
+    var i = 0
+    n := len(raw)
+    for i < n && len(out) < 63 {
+        ch := substring(raw, i, i + 1)
+        if testPattern("^[a-z0-9-]$", "", ch) {
+            out = out + ch
+        } else {
+            out = out + "-"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func ensureKey(state: Dict<Json>, http: HttpHostServices, region: string, publicKey: string, name: string, fields: Json) Json {
+    wanted := normaliseKey(publicKey)
+    keysRes := listKeysIn(state, http, region)
+    if !keysRes.flag("ok") { return keysRes }
+    for k in keysRes.rows("items") {
+        pk := k.text("public_key")
+        if pk != "" && normaliseKey(pk) == wanted {
+            return Json { ok: true, id: k.text("id") }
+        }
+    }
+    baseRes := vpcBase(region)
+    if !baseRes.flag("ok") { return baseRes }
+    body := withRgRef(Json { name: sanitizeKeyName(name), public_key: wanted }, fields)
+    created := ibmPost(state, http, baseRes.text("url"), "/keys", vpcQuery(), body, Json {})
+    if !created.flag("ok") { return created }
+    return Json { ok: true, id: created.get("body").text("id") }
+}
+
+func numOrDefault(raw: string, fallback: number) number {
+    if trim(raw) == "" { return fallback }
+    n := parseNumber(raw)
+    return finite(n) ? n : fallback
+}
+
+func eventuallyGet(readFn: () => Json) Json {
+    var last = Json { ok: false, error: "Resource creation lookup failed" }
+    var i = 0
+    for i < 5 {
+        res := readFn()
+        if res.flag("ok") { return res }
+        last = res
+        if i < 4 { sleep(2000) }
+        i = i + 1
+    }
+    return last
+}
+
+export func createResource(
+    state: Dict<Json>,
+    http: HttpHostServices,
+    acctId: string,
+    typeId: string,
+    fields: Json,
+    parentResourceId: string,
+    getByExt: (t: string, ext: string) => Json
+) Json {
+    region := fields.text("region")
+
+    if typeId == "resource-group" {
+        nRes := requiredField(fields, "name", "Name")
+        if !nRes.flag("ok") { return nRes }
+        ibmAcct := accountIdOf(state, http)
+        if !ibmAcct.flag("ok") { return ibmAcct }
+        res := ibmPost(state, http, resourceControllerBase(), "/v2/resource_groups", Json {}, Json {
+            name: nRes.text("value"),
+            account_id: ibmAcct.text("accountId")
+        }, Json {})
+        if !res.flag("ok") { return res }
+        gid := res.get("body").text("id")
+        return eventuallyGet(() => getByExt("resource-group", gid))
+    }
+
+    if typeId == "instance" {
+        nRes := requiredField(fields, "name", "Name")
+        if !nRes.flag("ok") { return nRes }
+        subReq := requiredField(fields, "subnetId", "Subnet")
+        if !subReq.flag("ok") { return subReq }
+        sshReq := requiredField(fields, "sshPublicKey", "SSH key")
+        if !sshReq.flag("ok") { return sshReq }
+        imgReq := requiredField(fields, "image", "Image")
+        if !imgReq.flag("ok") { return imgReq }
+        profReq := requiredField(fields, "profile", "Profile")
+        if !profReq.flag("ok") { return profReq }
+
+        baseRes := vpcBase(region)
+        if !baseRes.flag("ok") { return baseRes }
+        baseUrl := baseRes.text("url")
+        subRes := ibmGet(state, http, baseUrl, "/subnets/" + pathEncode(subReq.text("value")), vpcQuery())
+        if !subRes.flag("ok") { return subRes }
+        subnet := subRes.get("body")
+
+        keyRes := ensureKey(state, http, region, sshReq.text("value"), nRes.text("value"), fields)
+        if !keyRes.flag("ok") { return keyRes }
+        imgRes := resolveImage(state, http, region, imgReq.text("value"))
+        if !imgRes.flag("ok") { return imgRes }
+
+        instBody := withRgRef(Json {
+            name: nRes.text("value"),
+            profile: Json { name: profReq.text("value") },
+            image: Json { id: imgRes.text("id") },
+            zone: Json { name: subnet.get("zone").text("name") },
+            vpc: Json { id: subnet.get("vpc").text("id") },
+            keys: [Json { id: keyRes.text("id") }],
+            primary_network_interface: Json { subnet: Json { id: subnet.text("id") } },
+            boot_volume_attachment: Json {
+                delete_volume_on_instance_delete: true,
+                volume: Json {
+                    capacity: numOrDefault(fields.text("bootVolumeGb"), 100),
+                    profile: Json { name: "general-purpose" }
+                }
+            }
+        }, fields)
+        created := ibmPost(state, http, baseUrl, "/instances", vpcQuery(), instBody, Json {})
+        if !created.flag("ok") { return created }
+        inst := created.get("body")
+        nicId := inst.get("primary_network_interface").text("id")
+        if fields.text("floatingIp") != "false" && nicId != "" {
+            fipName := substring(nRes.text("value") + "-ip", 0, min(len(nRes.text("value") + "-ip"), 63))
+            fipBody := withRgRef(Json {
+                name: fipName,
+                target: Json { id: nicId }
+            }, fields)
+            fipRes := ibmPost(state, http, baseUrl, "/floating_ips", vpcQuery(), fipBody, Json {})
+            if !fipRes.flag("ok") { return fipRes }
+        }
+        instId := inst.text("id")
+        return eventuallyGet(() => getInstance(state, http, acctId, region, instId))
+    }
+
+    if typeId == "volume" {
+        nRes := requiredField(fields, "name", "Name")
+        if !nRes.flag("ok") { return nRes }
+        capRes := requiredField(fields, "capacityGb", "Capacity")
+        if !capRes.flag("ok") { return capRes }
+        zoneRes := requiredField(fields, "zone", "Zone")
+        if !zoneRes.flag("ok") { return zoneRes }
+        baseRes := vpcBase(region)
+        if !baseRes.flag("ok") { return baseRes }
+        prof := fields.text("profile") != "" ? fields.text("profile") : "general-purpose"
+        body := withRgRef(Json {
+            name: nRes.text("value"),
+            capacity: numOrDefault(capRes.text("value"), 100),
+            profile: Json { name: prof },
+            zone: Json { name: zoneRes.text("value") }
+        }, fields)
+        res := ibmPost(state, http, baseRes.text("url"), "/volumes", vpcQuery(), body, Json {})
+        if !res.flag("ok") { return res }
+        vid := res.get("body").text("id")
+        return eventuallyGet(() => getByExt("volume", region + "/" + vid))
+    }
+
+    if typeId == "vpc" {
+        nRes := requiredField(fields, "name", "Name")
+        if !nRes.flag("ok") { return nRes }
+        baseRes := vpcBase(region)
+        if !baseRes.flag("ok") { return baseRes }
+        body := withRgRef(Json { name: nRes.text("value") }, fields)
+        res := ibmPost(state, http, baseRes.text("url"), "/vpcs", vpcQuery(), body, Json {})
+        if !res.flag("ok") { return res }
+        vid := res.get("body").text("id")
+        return eventuallyGet(() => getByExt("vpc", region + "/" + vid))
+    }
+
+    if typeId == "subnet" {
+        nRes := requiredField(fields, "name", "Name")
+        if !nRes.flag("ok") { return nRes }
+        vpcReq := requiredField(fields, "vpcId", "VPC")
+        if !vpcReq.flag("ok") { return vpcReq }
+        zoneReq := requiredField(fields, "zone", "Zone")
+        if !zoneReq.flag("ok") { return zoneReq }
+        baseRes := vpcBase(region)
+        if !baseRes.flag("ok") { return baseRes }
+        body := withRgRef(Json {
+            name: nRes.text("value"),
+            vpc: Json { id: vpcReq.text("value") },
+            zone: Json { name: zoneReq.text("value") },
+            total_ipv4_address_count: numOrDefault(fields.text("ipCount"), 256)
+        }, fields)
+        res := ibmPost(state, http, baseRes.text("url"), "/subnets", vpcQuery(), body, Json {})
+        if !res.flag("ok") { return res }
+        sid := res.get("body").text("id")
+        return eventuallyGet(() => getByExt("subnet", region + "/" + sid))
+    }
+
+    if typeId == "security-group" {
+        nRes := requiredField(fields, "name", "Name")
+        if !nRes.flag("ok") { return nRes }
+        vpcReq := requiredField(fields, "vpcId", "VPC")
+        if !vpcReq.flag("ok") { return vpcReq }
+        baseRes := vpcBase(region)
+        if !baseRes.flag("ok") { return baseRes }
+        rulePreset := fields.text("rules") != "" ? fields.text("rules") : "ssh"
+        var ports: number[] = []
+        if rulePreset == "ssh" { ports = [22] }
+        else if rulePreset == "web" { ports = [22, 80, 443] }
+        var rules: Json[] = [
+            Json { direction: "outbound", protocol: "any", remote: Json { cidr_block: "0.0.0.0/0" } }
+        ]
+        for p in ports {
+            rules.push(Json {
+                direction: "inbound",
+                protocol: "tcp",
+                port_min: p,
+                port_max: p,
+                remote: Json { cidr_block: "0.0.0.0/0" }
+            })
+        }
+        body := withRgRef(Json {
+            name: nRes.text("value"),
+            vpc: Json { id: vpcReq.text("value") },
+            rules
+        }, fields)
+        res := ibmPost(state, http, baseRes.text("url"), "/security_groups", vpcQuery(), body, Json {})
+        if !res.flag("ok") { return res }
+        sgId := res.get("body").text("id")
+        return eventuallyGet(() => getByExt("security-group", region + "/" + sgId))
+    }
+
+    if typeId == "floating-ip" {
+        nRes := requiredField(fields, "name", "Name")
+        if !nRes.flag("ok") { return nRes }
+        zoneReq := requiredField(fields, "zone", "Zone")
+        if !zoneReq.flag("ok") { return zoneReq }
+        baseRes := vpcBase(region)
+        if !baseRes.flag("ok") { return baseRes }
+        body := withRgRef(Json {
+            name: nRes.text("value"),
+            zone: Json { name: zoneReq.text("value") }
+        }, fields)
+        res := ibmPost(state, http, baseRes.text("url"), "/floating_ips", vpcQuery(), body, Json {})
+        if !res.flag("ok") { return res }
+        fid := res.get("body").text("id")
+        return eventuallyGet(() => getByExt("floating-ip", region + "/" + fid))
+    }
+
+    if typeId == "ssh-key" {
+        nRes := requiredField(fields, "name", "Name")
+        if !nRes.flag("ok") { return nRes }
+        pkReq := requiredField(fields, "publicKey", "Public key")
+        if !pkReq.flag("ok") { return pkReq }
+        baseRes := vpcBase(region)
+        if !baseRes.flag("ok") { return baseRes }
+        body := withRgRef(Json {
+            name: nRes.text("value"),
+            public_key: normaliseKey(pkReq.text("value"))
+        }, fields)
+        res := ibmPost(state, http, baseRes.text("url"), "/keys", vpcQuery(), body, Json {})
+        if !res.flag("ok") { return res }
+        kid := res.get("body").text("id")
+        return eventuallyGet(() => getByExt("ssh-key", region + "/" + kid))
+    }
+
+    if typeId == "code-engine-project" {
+        nRes := requiredField(fields, "name", "Name")
+        if !nRes.flag("ok") { return nRes }
+        baseRes := codeEngineBase(region)
+        if !baseRes.flag("ok") { return baseRes }
+        var body = Json { name: nRes.text("value") }
+        if fields.text("resourceGroupId") != "" {
+            body = body.set("resource_group_id", jsonValue(fields.text("resourceGroupId")))
+        }
+        res := ibmPost(state, http, baseRes.text("url"), "/projects", Json {}, body, Json {})
+        if !res.flag("ok") { return res }
+        proj := res.get("body").set("resource_group_id", jsonValue(fields.text("resourceGroupId")))
+        return Json { ok: true, resource: mapProject(acctId, region, proj) }
+    }
+
+    if typeId == "code-engine-app" {
+        var appRegion = region
+        var projectId = fields.text("projectId")
+        if parentResourceId != "" {
+            pParts := split(parentResourceId, ":")
+            var extParts: string[] = []
+            var idx = 2
+            for idx < pParts.length {
+                extParts.push(pParts[idx])
+                idx = idx + 1
+            }
+            ext := join(extParts, ":")
+            sl := split(ext, "/")
+            appRegion = sl.length > 0 ? sl[0] : ""
+            projectId = sl.length > 1 ? sl[1] : ""
+        }
+        if appRegion == "" || projectId == "" {
+            return Json { ok: false, status: 400, error: "Pick a project" }
+        }
+        nRes := requiredField(fields, "name", "Name")
+        if !nRes.flag("ok") { return nRes }
+        imgReq := requiredField(fields, "image", "Image")
+        if !imgReq.flag("ok") { return imgReq }
+        baseRes := codeEngineBase(appRegion)
+        if !baseRes.flag("ok") { return baseRes }
+        resStr := fields.text("resources") != "" ? fields.text("resources") : "1|4G"
+        resParts := split(resStr, "|")
+        cpu := resParts.length > 0 ? resParts[0] : "1"
+        memory := resParts.length > 1 ? resParts[1] : "4G"
+        body := Json {
+            name: nRes.text("value"),
+            image_reference: imgReq.text("value"),
+            image_port: numOrDefault(fields.text("port"), 8080),
+            scale_cpu_limit: cpu,
+            scale_memory_limit: memory,
+            scale_min_instances: numOrDefault(fields.text("minInstances"), 0),
+            scale_max_instances: numOrDefault(fields.text("maxInstances"), 10)
+        }
+        res := ibmPost(state, http, baseRes.text("url"), "/projects/" + pathEncode(projectId) + "/apps", Json {}, body, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapApp(acctId, appRegion, projectId, res.get("body")) }
+    }
+
+    if typeId == "cos-bucket" {
+        nRes := requiredField(fields, "name", "Bucket name")
+        if !nRes.flag("ok") { return nRes }
+        locReq := requiredField(fields, "location", "Location")
+        if !locReq.flag("ok") { return locReq }
+        svcReq := requiredField(fields, "serviceInstanceId", "Object Storage instance")
+        if !svcReq.flag("ok") { return svcReq }
+        locCheck := validateHostRegion(locReq.text("value"))
+        if !locCheck.flag("ok") { return locCheck }
+        bname := toLower(nRes.text("value"))
+        location := locCheck.text("region")
+        storageClass := fields.text("storageClass") != "" ? fields.text("storageClass") : "smart"
+        xmlBody := "<CreateBucketConfiguration><LocationConstraint>" + location + "-" + storageClass + "</LocationConstraint></CreateBucketConfiguration>"
+        res := ibmRequestXml(
+            state,
+            http,
+            "https://" + cosEndpoint(location) + "/" + encodeUrlComponent(bname),
+            "PUT",
+            Json {},
+            Json {
+                "ibm-service-instance-id": svcReq.text("value"),
+                "content-type": "text/plain"
+            },
+            xmlBody,
+            true
+        )
+        if !res.flag("ok") { return res }
+        createdAt := isoFromMillis(now())
+        return Json {
+            ok: true,
+            resource: makeResource(
+                acctId,
+                "cos-bucket",
+                location + "/" + bname,
+                bname,
+                Json {
+                    name: bname,
+                    location,
+                    storageClass,
+                    serviceInstanceId: svcReq.text("value"),
+                    createdAt
+                },
+                Json { name: bname, endpoint: cosEndpoint(location) },
+                createdAt,
+                "",
+                ""
+            )
+        }
+    }
+
+    return Json { ok: false, status: 400, error: "IBM Cloud plugin: \"" + typeId + "\" cannot be created" }
+}

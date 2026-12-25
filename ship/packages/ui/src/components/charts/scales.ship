@@ -1,0 +1,176 @@
+import { sorted, compareText, groupBy, reversed, map, concat } from "std/collections"
+import { min, max, ceil, floor, log10, pow, clamp } from "std/math"
+import { len, join } from "std/str"
+import { Axis, num, niceAxis } from "./geometry"
+import { startsWithDate, money, valueLabel } from "./values"
+
+// Numeric and time axes sort by value. Mixed and categorical axes keep the
+// order supplied by the graph. A numeric key and its text are distinct.
+export func pivot(series: Json[], stacked: bool, stacks: Json) Json[] {
+    var samples: Json[] = []
+    var numbers = true
+    var dates = true
+    for i, item := range series {
+        for point in item.rows("points") {
+            x := point.get("x")
+            if x.kind() != "number" { numbers = false }
+            if x.kind() != "string" || !startsWithDate(x.asText()) { dates = false }
+            samples.push(Json { x, key: "" + i, value: point.get("y") })
+        }
+    }
+    var rows: Json[] = []
+    for group in groupBy(samples,(p: Json) => p.get("x").encode()) {
+        var row = Json { x: group[0].get("x") }
+        for cell in group { row = row.set(cell.text("key"),cell.get("value")) }
+        var high = 0
+        var low = 0
+        var levels = Json {}
+        for j, item := range series {
+            key := "" + j
+            if row.get(key).kind() != "number" { continue }
+            value := row.num(key)
+            // Separate stack baselines per currency. Keep the full column's
+            // extent for the common axis, as in NetworkFlowReportView.
+            extent := stacked ? (value < 0 ? low : high) : 0
+            if stacked && stacks.present() {
+                level := (value < 0 ? "-" : "+")+stacks.at(j).asNum()
+                base := levels.num(level)
+                levels = levels.set(level,base+value)
+                row = row.set("base"+key,base)
+            } else if stacked { row = row.set("base"+key,extent) }
+            low = min(low,extent+value)
+            high = max(high,extent+value)
+        }
+        rows.push(row.merge(Json { high, low }))
+    }
+    if numbers { return sorted(rows,(a: Json,b: Json) => a.num("x")-b.num("x")) }
+    if dates { return sorted(rows,(a: Json,b: Json) => compareText(a.text("x"),b.text("x"))) }
+    return rows
+}
+
+export func scale(rows: Json[], lines: Json[], band: Json[], percent: bool) Axis {
+    var low = 0
+    var high = 0
+    for row in rows {
+        low = min(low,row.num("low"))
+        high = max(high,row.num("high"))
+    }
+    for line in lines {
+        for point in line.rows("values") {
+            if point.kind() != "number" { continue }
+            low = min(low,point.asNum())
+            high = max(high,point.asNum())
+        }
+    }
+    for bounds in band {
+        for point in bounds.list() {
+            low = min(low,point.asNum())
+            high = max(high,point.asNum())
+        }
+    }
+    // Line up the money ticks with 0, 25, 50, 75 and 100 percent.
+    if percent && low >= 0 && high > 0 {
+        rough := high/4
+        factor := pow(10,floor(log10(rough)))
+        step := factor == 1 ? 1 : factor/2
+        interval := ceil(rough/step-0.0000000001)*step
+        return Axis { low: 0, high: 4*interval, ticks: [0,interval,2*interval,3*interval,4*interval] }
+    }
+    return niceAxis(low,high,5)
+}
+
+export struct Frame {
+    left: number
+    right: number
+    bottom: number
+    count: number
+    bar: bool
+    stacked: bool
+    stacks: Json
+    paired: bool
+    dx: number
+    gap: number
+    width: number
+    group: number
+    main: Axis
+    extra: Axis
+}
+
+export func frame(w: number, h: number, rows: Json[], kind: string, columns: number, cost: Json, spend: Json[], paired: bool, legend: bool) Frame {
+    bar := kind == "stacked_bar" || kind == "multi_bar"
+    stacked := kind == "stacked_bar" || kind == "area"
+    percent := cost.get("percentLine").present()
+    bottom := h-30-(legend ? 17 : 0)
+    left := min(w*(spend.length > 0 ? 0.33 : 0.55),cost.num("axisWidth") > 0 ? cost.num("axisWidth")+4 : 74)
+    right := w-(percent ? min(44,w*0.35) : spend.length > 0 ? left : 4)
+    dx := (right-left)/(bar ? rows.length : max(1,rows.length-1))
+    groups := (stacked ? max(1,min(columns,cost.num("stackCount"))) : columns)+(paired ? 1 : 0)
+    gap := groups <= 1 ? 0 : min(4,dx*0.25/groups)
+    width := min(percent || cost.flag("wideBars") ? w : 40,(dx*0.8-gap*(groups-1))/max(1,groups))
+    group := groups*width+(groups-1)*gap
+    // A ratio chart should show 100% even if all measured values are low.
+    // This row contributes to the axis range only, never the plotted points.
+    domain := cost.flag("ratioAxis") ? concat(rows,[Json { high: 1 }]) : rows
+    main := scale(domain,cost.rows("overlays"),cost.rows("band"),percent)
+    extra := percent ? Axis { low: 0, high: 100, ticks: [0,25,50,75,100] } : scale([],spend,[],false)
+    return Frame { left, right, bottom, count: rows.length, bar, stacked, stacks: cost.get("stacks"), paired, dx, gap, width, group, main, extra }
+}
+
+export func x(f: Frame, i: number) number {
+    if f.count == 1 { return (f.left+f.right)/2 }
+    return f.left+(i+(f.bar ? 0.5 : 0))*f.dx
+}
+
+export func y(f: Frame, value: number, right: bool) number {
+    axis := right ? f.extra : f.main
+    span := axis.high-axis.low
+    return f.bottom-(value-axis.low)/(span == 0 ? 1 : span)*(f.bottom-4)
+}
+
+export func ordinates(f: Frame, chart: Json, cost: Json, spend: Json[], locale: string) Json {
+    var labels: Json[] = []
+    var rightLabels: Json[] = []
+    for tick in f.main.ticks {
+        labels.push(Json { text: valueLabel(tick,chart.get("yAxis"),cost,locale), y: num(y(f,tick,false)) })
+    }
+    percent := cost.get("percentLine").present()
+    if percent || spend.length > 0 {
+        for tick in f.extra.ticks {
+            label := percent ? "" + tick + "%" : money(tick,spend[0].text("currency"),locale)
+            rightLabels.push(Json { text: label, y: num(y(f,tick,true)) })
+        }
+    }
+    return Json { labels, rightLabels }
+}
+
+export func abscissas(points: Json[], width: number, dimension: bool) Json[] {
+    var ticks: Json[] = []
+    var limit = width
+    // Lay out from the right so the last sample always has a tick.
+    for point in reversed(points) {
+        text := point.text("text")
+        size := min(width,max(24,len(text)*6.2+4))
+        center := clamp(point.num("x"),size/2,width-size/2)
+        if center+size/2 <= limit {
+            ticks.push(Json { text, x: num(center), width: num(size) })
+            limit = center-size/2-(dimension ? 8 : 24)
+        }
+    }
+    return reversed(ticks)
+}
+
+export func grid(f: Frame, vertical: Json, axis: Json[]) string[] {
+    labels := vertical.rows("labels")
+    right := vertical.rows("rightLabels")
+    guides := map(labels,(t: Json) => "M"+f.left+" "+t.num("y")+"H"+f.right)
+    ticks := map(labels,(t: Json) => "M"+f.left+" "+t.num("y")+"h-6")
+    bottom := map(axis,(t: Json) => "M"+t.num("x")+" "+f.bottom+"v6")
+    line := "<path fill=\"none\" stroke=\"#62626a\" d=\"M"
+    var paths = ["<path fill=\"none\" stroke=\"#48484f\" stroke-dasharray=\"3 3\" d=\"" + join(guides,"") + "\"/>",
+        line + f.left + " 4V" + f.bottom + "H" + f.right + join(ticks,"") + join(bottom,"") + "\"/>"]
+    if right.length > 0 {
+        ends := map(right,(t: Json) => "M"+f.right+" "+t.num("y")+"h6")
+        paths.push(line + f.right + " 4V" + f.bottom + join(ends,"") + "\"/>")
+    }
+    return paths
+}

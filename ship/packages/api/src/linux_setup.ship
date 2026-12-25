@@ -1,0 +1,179 @@
+import { dict, includes, unique } from "std/collections"
+import { embed } from "std/embed"
+import { noBytes } from "std/bytes"
+import { jsonValue } from "std/json"
+import { floor, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { indexOf, join, len, replace, split, startsWith, substring, trim } from "std/str"
+import { stringsOf } from "./auth"
+import { HostShell, shellQuote } from "./linux_host"
+
+// What a host needs before it can run applications, and putting it there. A
+// request names what it wants fixed, never a command: the commands come from
+// here, after a look at the host.
+
+const MANAGERS = ["apt-get", "dnf", "yum", "apk", "pacman", "zypper"]
+
+const NEEDS = [
+    ["gzip", "required", "gzip", "Unpacks the app server after it is uploaded. Nothing starts without it."],
+    ["xkb", "required", "Keyboard layout data", "xkeyboard-config. Without it the compositor cannot build a keymap and typing does nothing."],
+    ["dbus", "required", "Session D-Bus", "GTK applications wait for a session bus before showing a window, and never say they are waiting."],
+    ["fonts", "required", "Fonts", "Qt exits and GTK draws empty boxes when the host has no fonts installed."],
+    ["mesa", "recommended", "Software OpenGL", "Browsers and Electron applications need a GL driver; GTK and Qt are pushed onto Cairo instead."],
+    ["icons", "recommended", "Icon theme", "Without one the launcher shows initials instead of icons, and toolbar buttons show nothing."]
+]
+
+export func needIds() string[] {
+    var out: string[] = []
+    for need in NEEDS { out.push(need[0]) }
+    return out
+}
+
+func packagesFor(id: string, manager: string) string[] {
+    debian := manager == "apt-get"
+    redhat := manager == "dnf" || manager == "yum"
+    if id == "gzip" { return ["gzip"] }
+    if id == "xkb" { return [debian ? "xkb-data" : "xkeyboard-config"] }
+    // Enterprise Linux 7 has it in dbus-x11, later ones in dbus-daemon. The
+    // installer passes over the one that isn't there.
+    if id == "dbus" { return manager == "yum" ? ["dbus-x11", "dbus-daemon"] : [manager == "dnf" ? "dbus-daemon" : (manager == "zypper" ? "dbus-1" : "dbus")] }
+    if id == "fonts" { return ["fontconfig", debian ? "fonts-dejavu-core" : (redhat ? "dejavu-sans-fonts" : (manager == "apk" ? "font-dejavu" : (manager == "pacman" ? "ttf-dejavu" : "dejavu-fonts")))] }
+    if id == "mesa" { return [debian ? "libgl1-mesa-dri" : (redhat ? "mesa-dri-drivers" : (manager == "apk" ? "mesa-dri-gallium" : (manager == "pacman" ? "mesa" : "Mesa-dri")))] }
+    return ["hicolor-icon-theme", "adwaita-icon-theme"]
+}
+
+// Finds a directory a program can be put in and run from, and prints it.
+export func stagingScript() string { return trim(embed<string>("./linux_staging.sh")) }
+
+func probeScript() string { return trim(replace(embed<string>("./linux_probe.sh"), "{{staging}}", stagingScript())) }
+
+export struct Looked {
+    preflight: Json
+    problem: string
+}
+
+// Asks the host what it has. Changes nothing.
+export func probeHost(shell: HostShell) Looked {
+    said := shell.run("sh -c " + shellQuote(probeScript()), noBytes())
+    if said.problem != "" { return Looked { preflight: Json {}, problem: said.problem } }
+    fields := dict<string>()
+    for line in split(said.stdout, "\n") {
+        // Anything else is a greeting the host prints.
+        at := indexOf(line, "=")
+        if at <= 0 { continue }
+        key := trim(substring(line, 0, at))
+        if testPattern("^[a-z_]+$", "", key) { fields.put(key, trim(substring(line, at + 1, len(line)))) }
+    }
+    if !fields.has("staging") && !fields.has("gzip") {
+        why := trim(said.stderr)
+        return Looked { preflight: Json {}, problem: "could not check what this host has installed: " + (why != "" ? why : "exit " + (said.code < 0 ? "null" : "" + said.code)) }
+    }
+    given := (key: string) => fields.getOr(key, "") != "" ? fields.getOr(key, "") : "unknown"
+    var requirements: Json[] = []
+    staging := fields.getOr("staging", "") == "1"
+    var ready = staging
+    for need in NEEDS {
+        fine := fields.getOr(need[0], "") == "1"
+        requirements.push(Json { id: need[0], severity: need[1], title: need[2], summary: need[3], "ok": fine })
+        if need[1] == "required" && !fine { ready = false }
+    }
+    manager := fields.getOr("pm", "")
+    privilege := fields.getOr("priv", "")
+    count := fields.getOr("apps", "0")
+    return Looked { preflight: Json {
+        arch: given("arch"),
+        osId: given("os_id"),
+        osName: given("os_name"),
+        packageManager: includes(MANAGERS, manager) ? jsonValue(manager) : jsonValue(null),
+        privilege: includes(["root", "sudo", "sudo-password"], privilege) ? privilege : "none",
+        requirements,
+        staging,
+        appCount: testPattern("^[0-9]+$", "", count) ? floor(parseNumber(count)) : 0,
+        ready
+    }, problem: "" }
+}
+
+// `env NAME=…` and not `NAME=… sudo`: the value has to get through sudo.
+func installer(manager: string, prefix: string) string {
+    if manager == "apt-get" { return prefix + "env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends" }
+    if manager == "dnf" || manager == "yum" { return prefix + manager + " install -y" }
+    if manager == "apk" { return prefix + "apk add --no-cache" }
+    if manager == "pacman" { return prefix + "pacman -Sy --noconfirm --needed" }
+    return prefix + "zypper --non-interactive --gpg-auto-import-keys install"
+}
+
+func updater(manager: string, prefix: string) string { return manager == "apt-get" ? prefix + "apt-get update -qq" : "" }
+
+// From here sudo must fail rather than wait for a password. In a command for
+// somebody to copy, it may ask.
+func prefixFor(privilege: string) string { return privilege == "root" ? "" : (privilege == "sudo" ? "sudo -n " : "sudo ") }
+
+// What it takes to fix the host; null when there is nothing to do. `wanted`
+// names what to fix; when it is empty, everything required that is missing.
+export func planInstall(preflight: Json, wanted: string[]) Json {
+    var missing: string[] = []
+    order := wanted.length > 0 ? wanted : needIds()
+    for id in order {
+        for need in preflight.rows("requirements") {
+            if need.text("id") == id && !need.flag("ok") && (wanted.length > 0 || need.text("severity") == "required") { missing.push(id) }
+        }
+    }
+    if missing.length == 0 { return jsonValue(null) }
+    known := preflight.text("packageManager")
+    manager := known != "" ? known : "apt-get"
+    privilege := preflight.text("privilege")
+    var packages: string[] = []
+    for id in missing { for name in packagesFor(id, manager) { packages.push(name) } }
+    var commands: string[] = []
+    if known == "" {
+        return Json { packageManager: manager, privilege, requirements: missing, packages, commands, canInstall: false, blockedReason: "No package manager we recognise (apt, dnf, yum, apk, pacman or zypper) is on this host." }
+    }
+    packages = unique(packages)
+    prefix := prefixFor(privilege)
+    if updater(manager, prefix) != "" { commands.push(updater(manager, prefix)) }
+    commands.push(installer(manager, prefix) + " " + join(packages, " "))
+    plan := Json { packageManager: manager, privilege, requirements: missing, packages, commands, canInstall: privilege == "root" || privilege == "sudo" }
+    if plan.flag("canInstall") { return plan }
+    return plan.set("blockedReason", jsonValue(privilege == "sudo-password" ? "This login needs a password for sudo, which cannot be asked for over this connection." : "This login cannot install packages: it is not root and has no sudo."))
+}
+
+// All at once first, which is much faster. When that fails, one at a time, so
+// that a name this distribution doesn't have costs only itself.
+export func installScript(plan: Json) string {
+    prefix := prefixFor(plan.text("privilege"))
+    manager := plan.text("packageManager")
+    var quoted: string[] = []
+    for name in stringsOf(plan.get("packages")) { quoted.push(shellQuote(name)) }
+    names := join(quoted, " ")
+    var lines = ["iw_install() { " + installer(manager, prefix) + " \"$@\"; }"]
+    if updater(manager, prefix) != "" { lines.push(updater(manager, prefix) + " || echo 'iw: could not refresh the package index, trying anyway' >&2") }
+    for line in [
+        "if iw_install " + names + "; then exit 0; fi",
+        "echo 'iw: installing one at a time' >&2",
+        "rc=0",
+        "for p in " + names + "; do iw_install \"$p\" || { echo \"iw-failed: $p\"; rc=1; }; done",
+        "exit $rc"
+    ] { lines.push(line) }
+    return join(lines, "\n")
+}
+
+export struct Installed {
+    // {log, failed, preflight}
+    outcome: Json
+    problem: string
+}
+
+// Installs, then looks again: only that says whether it helped.
+export func installNeeds(shell: HostShell, plan: Json, line: (text: string) => void) Installed {
+    if !plan.flag("canInstall") { return Installed { outcome: Json {}, problem: "cannot install packages on this host: " + (plan.text("blockedReason") != "" ? plan.text("blockedReason") : "no privileges") } }
+    var log: string[] = []
+    var failed: string[] = []
+    problem := shell.follow("sh -c " + shellQuote(installScript(plan)), (text: string) => {
+        log.push(text)
+        if startsWith(text, "iw-failed: ") { failed.push(trim(substring(text, 11, len(text)))) }
+        line(text)
+    })
+    if problem != "" { return Installed { outcome: Json {}, problem } }
+    after := probeHost(shell)
+    return Installed { outcome: Json { log, failed, preflight: after.preflight }, problem: after.problem }
+}

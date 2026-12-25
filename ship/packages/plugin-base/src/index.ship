@@ -1,0 +1,176 @@
+import { findUnsafeSvgConstructs as svgProblems, isInertSvg as svgInert } from "./svg_safety"
+import { validateManifest as checkManifest } from "./contract"
+import {
+    f as mkField, o as mkOutput, rt as mkType,
+    defineCredential as mkCred, defineCredentials as mkCreds, caCertCredentialField as mkCaCert,
+    pathEncode as encPath, externalIdOf as extId, joinSubtitle as mkSubtitle,
+    formatBytes as fmtBytes, withMetricsCapability as addMetrics,
+    hostPortDialTarget as dialHostPort
+} from "./builders"
+import { stripStatusHtml as cleanHtml, parseStatuspageIncidents as parseStatuspage, parseStatusFeedXml as parseXmlFeed, brokenFeed as feedBroken, feedProblem as problemOfFeed, feedRows as rowsOfFeed } from "./status_feed"
+import { buildQuery as mkQuery, appendQuery as addQuery } from "./api_client"
+import {
+    ListError,
+    setUnreadListPartHook as doSetUnreadHook, clearUnreadListPartHook as doClearUnreadHook,
+    setIncompleteListHook as doSetIncompleteHook, clearIncompleteListHook as doClearIncompleteHook,
+    reportUnreadListPart as doReportUnread, noteIncompleteList as doNoteIncomplete,
+    listPageError as mkListPageErr, listTruncatedError as mkListTruncErr,
+    requireListPage as doRequireListPage, withinListCap as doWithinListCap,
+    isSameOrigin as doSameOrigin, linkHostMatches as doLinkHostMatches,
+    followableLink as doFollowableLink
+} from "./list_errors"
+import {
+    camelToTitle as doCamelToTitle, fieldString as doFieldString, fieldNumber as doFieldNumber, fieldBool as doFieldBool,
+    labeledFieldItems as doLabeledFields, labeledOutputItems as doLabeledOutputs,
+    resourceTypeDisplayName as doRtDisplayName, resourceTypeHasMetrics as doRtHasMetrics,
+    withDetailMetricsCapability as doWithDetailMetrics, shellQuote as doShellQuote,
+    remediationId as doRemediationId, remediationDateStamp as doRemediationDateStamp,
+    remediationField as doRemediationField, decodePromptArgs as doDecodePromptArgs
+} from "./render_helpers"
+import {
+    uriEncodeRfc3986 as doUriEncode3986, canonicalS3Path as doCanonS3Path,
+    signAwsV4 as doSignAwsV4,
+    virtualHostedS3Url as doVhostS3Url, pathStyleS3Url as doPathS3Url
+} from "./sigv4"
+import {
+    tfStr as doTfStr, tfNum as doTfNum, tfBool as doTfBool, tfRef as doTfRef,
+    tfList as doTfList, tfMap as doTfMap, tfBlock as doTfBlock,
+    sanitizeTerraformName as doSanitizeTfName,
+    dnsContentField as doDnsContentField, dnsZoneStatus as doDnsZoneStatus,
+    formatDnsTtl as doFormatDnsTtl, dnsRecordBadgeColor as doDnsBadgeColor,
+    renderDnsRecordDetail as doRenderDnsDetail, renderDnsRecordSidebar as doRenderDnsSidebar
+} from "./terraform"
+import {
+    buildMultipartBody as doBuildMultipart, oauthCredentialKey as doOAuthCredKey,
+    readOAuthGrantState as doReadOAuthGrant, parseOAuthTokenResponse as doParseOAuthToken,
+    deployField as doDeployField, deployOutput as doDeployOutput,
+    deployTime as doDeployTime, deployStatusFrom as doDeployStatusFrom,
+    unbracketHost as doUnbracketHost, urlDialTarget as doUrlDialTarget,
+    parseOpenAiSseChunks as doParseOpenAiSse
+} from "./multipart_oauth"
+import {
+    ciTag as doCiTag, ciJobTag as doCiJobTag, ciRunTag as doCiRunTag, ciLendSeconds as doCiLendSec,
+    ciComputeKey as doCiComputeKey, ciMachineName as doCiMachineName, ciShellQuote as doCiShellQuote,
+    ciTagStrings as doCiTagStrings, ciTagsFromStrings as doCiTagsFromStrings,
+    parseCiGpu as doParseCiGpu, ciGpuMatches as doCiGpuMatches,
+    parseCiContainerSize as doParseCiSize, ciThrowawaySshKey as doCiThrowawaySsh,
+    buildCostEstimate as doBuildCostEst, withAiCostTags as doWithAiCostTags,
+    normalizeQuotaUsage as doNormQuota, normalizeVulnerabilitySeverity as doNormVulnSev,
+    normalizeVulnerabilityFindings as doNormVulnFindings
+} from "./ci_cost_helpers"
+import {
+    AiTally, newAiTally as startTally, countAiRequest as countRequest, aiTallyResult as tallyResult, aiSetupProblem as setupProblem, aiRequestOfLine as requestOfLine,
+    normalizeAiModel as plainModel, normalizeAiProvider as plainProvider
+} from "./ai_requests"
+
+export func newAiTally(day: string, keys: string[]) AiTally { return startTally(day, keys) }
+export func countAiRequest(tally: AiTally, record: Json) void { countRequest(tally, record) }
+export func aiTallyResult(tally: AiTally, degraded: bool) Json { return tallyResult(tally, degraded) }
+export func aiSetupProblem(problem: string, helpUrl: string) Json { return setupProblem(problem, helpUrl) }
+export func aiRequestOfLine(line: string) Json { return requestOfLine(line) }
+export func normalizeAiModel(raw: string) string { return plainModel(raw) }
+export func normalizeAiProvider(raw: string) string { return plainProvider(raw) }
+export func findUnsafeSvgConstructs(svg: string) string[] { return svgProblems(svg) }
+export func isInertSvg(svg: string) bool { return svgInert(svg) }
+export func validateManifest(manifest: Json) Json { return checkManifest(manifest) }
+export func f(key: string, label: string, opts: Json) Json { return mkField(key, label, opts) }
+export func o(key: string, label: string, opts: Json) Json { return mkOutput(key, label, opts) }
+export func rt(def: Json) Json { return mkType(def) }
+export func defineCredential(field: Json) Json { return mkCred(field) }
+export func defineCredentials(fields: Json[]) Json[] { return mkCreds(fields) }
+export func caCertCredentialField() Json { return mkCaCert() }
+export func pathEncode(value: string) string { return encPath(value) }
+export func externalIdOf(resourceId: string) string { return extId(resourceId) }
+export func joinSubtitle(parts: string[]) string { return mkSubtitle(parts) }
+export func formatBytes(bytes: number) string { return fmtBytes(bytes) }
+export func withMetricsCapability(capabilities: Json[], metrics: Json) Json[] { return addMetrics(capabilities, metrics) }
+export func hostPortDialTarget(token: string, defaultPort: number) Json { return dialHostPort(token, defaultPort) }
+export func stripStatusHtml(html: string) string { return cleanHtml(html) }
+export func parseStatuspageIncidents(body: string, statusPageUrl: string, mapComponent: (name: string) => Json) Json[] { return parseStatuspage(body, statusPageUrl, mapComponent) }
+export func parseStatusFeedXml(body: string) Json[] { return parseXmlFeed(body) }
+export func brokenFeed(why: string) Json[] { return feedBroken(why) }
+export func feedProblem(incidents: Json[]) string { return problemOfFeed(incidents) }
+export func feedRows(read: Json) Json[] { return rowsOfFeed(read) }
+export func buildQuery(params: Json) string { return mkQuery(params) }
+export func appendQuery(path: string, params: Json) string { return addQuery(path, params) }
+
+export func setUnreadListPartHook(fn: (part: Json) => bool) void { doSetUnreadHook(fn) }
+export func clearUnreadListPartHook() void { doClearUnreadHook() }
+export func setIncompleteListHook(fn: (errInfo: Json) => void) void { doSetIncompleteHook(fn) }
+export func clearIncompleteListHook() void { doClearIncompleteHook() }
+export func reportUnreadListPart(part: Json) bool { return doReportUnread(part) }
+export func noteIncompleteList(errVal: Json) void { doNoteIncomplete(errVal) }
+export func listPageError(vendor: string, path: string, key: string, found: Json, page: Json) ListError { return mkListPageErr(vendor, path, key, found, page) }
+export func listTruncatedError(vendor: string, path: string, items: number, maxPages: number, maxItems: number) ListError { return mkListTruncErr(vendor, path, items, maxPages, maxItems) }
+export func requireListPage(body: Json, vendor: string, path: string, key: string) Json { return doRequireListPage(body, vendor, path, key) }
+export func withinListCap(items: Json[], maxItems: number, vendor: string, path: string) Json { return doWithinListCap(items, maxItems, vendor, path) }
+export func isSameOrigin(link: string, pageUrl: string) bool { return doSameOrigin(link, pageUrl) }
+export func linkHostMatches(link: string, domains: string[]) bool { return doLinkHostMatches(link, domains) }
+export func followableLink(link: string, pageUrl: string, vendor: string, path: string, allowedDomains: string[]) Json { return doFollowableLink(link, pageUrl, vendor, path, allowedDomains) }
+
+export func camelToTitle(key: string) string { return doCamelToTitle(key) }
+export func fieldString(fields: Json, key: string) string { return doFieldString(fields, key) }
+export func fieldNumber(fields: Json, key: string) Json { return doFieldNumber(fields, key) }
+export func fieldBool(fields: Json, key: string) bool { return doFieldBool(fields, key) }
+export func labeledFieldItems(fields: Json, resourceTypes: Json[], resourceTypeId: string) Json[] { return doLabeledFields(fields, resourceTypes, resourceTypeId) }
+export func labeledOutputItems(resolvedOutputs: Json, resourceTypes: Json[], resourceTypeId: string) Json[] { return doLabeledOutputs(resolvedOutputs, resourceTypes, resourceTypeId) }
+export func resourceTypeDisplayName(resourceTypes: Json[], resourceTypeId: string) string { return doRtDisplayName(resourceTypes, resourceTypeId) }
+export func resourceTypeHasMetrics(typeDef: Json) bool { return doRtHasMetrics(typeDef) }
+export func withDetailMetricsCapability(schema: Json, resourceTypes: Json[], resourceTypeId: string, defaultTimeRangeMs: number) Json { return doWithDetailMetrics(schema, resourceTypes, resourceTypeId, defaultTimeRangeMs) }
+export func shellQuote(value: string) string { return doShellQuote(value) }
+export func remediationId(prefix: string, resourceId: string) string { return doRemediationId(prefix, resourceId) }
+export func remediationDateStamp() string { return doRemediationDateStamp() }
+export func remediationField(fields: Json, key: string) string { return doRemediationField(fields, key) }
+export func decodePromptArgs(raw: Json) Json { return doDecodePromptArgs(raw) }
+
+export func uriEncodeRfc3986(s: string) string { return doUriEncode3986(s) }
+export func canonicalS3Path(pathname: string) string { return doCanonS3Path(pathname) }
+export func signAwsV4(opts: Json) Json { return doSignAwsV4(opts) }
+export func virtualHostedS3Url(baseHost: string, bucket: string, key: string, query: Json) string { return doVhostS3Url(baseHost, bucket, key, query) }
+export func pathStyleS3Url(host: string, bucket: string, key: string, query: Json) string { return doPathS3Url(host, bucket, key, query) }
+
+export func tfStr(v: string) Json { return doTfStr(v) }
+export func tfNum(v: number) Json { return doTfNum(v) }
+export func tfBool(v: bool) Json { return doTfBool(v) }
+export func tfRef(expr: string) Json { return doTfRef(expr) }
+export func tfList(items: Json[]) Json { return doTfList(items) }
+export func tfMap(entries: Json) Json { return doTfMap(entries) }
+export func tfBlock(attributes: Json) Json { return doTfBlock(attributes) }
+export func sanitizeTerraformName(raw: string) string { return doSanitizeTfName(raw) }
+export func dnsContentField(opts: Json) Json[] { return doDnsContentField(opts) }
+export func dnsZoneStatus(raw: string) Json { return doDnsZoneStatus(raw) }
+export func formatDnsTtl(ttl: number) string { return doFormatDnsTtl(ttl) }
+export func dnsRecordBadgeColor(recordType: string) string { return doDnsBadgeColor(recordType) }
+export func renderDnsRecordDetail(resource: Json, extra: Json) Json { return doRenderDnsDetail(resource, extra) }
+export func renderDnsRecordSidebar(resource: Json) Json { return doRenderDnsSidebar(resource) }
+
+export func buildMultipartBody(parts: Json[]) Json { return doBuildMultipart(parts) }
+export func oauthCredentialKey() string { return doOAuthCredKey() }
+export func readOAuthGrantState(credentials: Json) Json { return doReadOAuthGrant(credentials) }
+export func parseOAuthTokenResponse(body: Json, nowMs: number) Json { return doParseOAuthToken(body, nowMs) }
+export func deployField(key: string, label: string, opts: Json) Json { return doDeployField(key, label, opts) }
+export func deployOutput(key: string, label: string, opts: Json) Json { return doDeployOutput(key, label, opts) }
+export func deployTime(raw: Json) string { return doDeployTime(raw) }
+export func deployStatusFrom(raw: string) string { return doDeployStatusFrom(raw) }
+export func unbracketHost(host: string) string { return doUnbracketHost(host) }
+export func urlDialTarget(rawUrl: string, defaultPort: number) Json { return doUrlDialTarget(rawUrl, defaultPort) }
+export func parseOpenAiSseChunks(rawText: string) Json[] { return doParseOpenAiSse(rawText) }
+
+export func ciTag() string { return doCiTag() }
+export func ciJobTag() string { return doCiJobTag() }
+export func ciRunTag() string { return doCiRunTag() }
+export func ciLendSeconds() number { return doCiLendSec() }
+export func ciComputeKey(spec: Json) string { return doCiComputeKey(spec) }
+export func ciMachineName(prefix: string, jobId: string) string { return doCiMachineName(prefix, jobId) }
+export func ciShellQuote(s: string) string { return doCiShellQuote(s) }
+export func ciTagStrings(tags: Json) string[] { return doCiTagStrings(tags) }
+export func ciTagsFromStrings(items: string[]) Json { return doCiTagsFromStrings(items) }
+export func parseCiGpu(raw: string) Json { return doParseCiGpu(raw) }
+export func ciGpuMatches(have: Json, want: Json) bool { return doCiGpuMatches(have, want) }
+export func parseCiContainerSize(raw: string) Json { return doParseCiSize(raw) }
+export func ciThrowawaySshKey(comment: string) Json { return doCiThrowawaySsh(comment) }
+export func buildCostEstimate(items: Json[], currency: string, note: string) Json { return doBuildCostEst(items, currency, note) }
+export func withAiCostTags(row: Json, tags: Json) Json { return doWithAiCostTags(row, tags) }
+export func normalizeQuotaUsage(items: Json[]) Json[] { return doNormQuota(items) }
+export func normalizeVulnerabilitySeverity(raw: string) string { return doNormVulnSev(raw) }
+export func normalizeVulnerabilityFindings(items: Json[]) Json[] { return doNormVulnFindings(items) }

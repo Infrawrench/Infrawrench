@@ -1,0 +1,247 @@
+import { readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { systemLocale } from "std/intl"
+import { trim, len } from "std/str"
+import { filter } from "std/collections"
+import { orgRequest } from "../organization"
+import { textOr } from "../records"
+import { savingsRows } from "../dashboard/kpi/savings"
+import { SavingsBars } from "../dashboard/SavingsBars"
+import { savingsSettings, savingsDefaults } from "./realizedModel"
+import { field, primary, secondary } from "./Labels"
+
+func LinkedResource(org: string, token: string, item: Json, change: (next: Json) => void) {
+    var requested = ""
+    var search = ""
+    var results = Json {}
+    var loading = false
+    var version = 0
+    query := trim(search)
+    key := org + "/" + query
+    if requested != key {
+        requested = key
+        version = version+1
+        ticket := version
+        loading = false
+        results = Json {}
+        if org != "" && len(query) >= 2 {
+            loading = true
+            spawn (() => {
+                result := readJson(orgRequest(org,token,"GET","/search?q=" + encodeUrlComponent(query),""))
+                if ticket == version && requested == key { results = result; loading = false }
+            })()
+        }
+    }
+    hits := filter(results.list(),(entry: Json) => entry.text("id") != "" && entry.text("accountId") != "" &&
+        entry.text("pluginId") != "__workflows__" && (entry.text("kind") == "" || entry.text("kind") == "resource"))
+    return (
+        <div class="flex flex-col gap-1 text-xs">
+            <span>Linked resource (optional)</span>
+            {item.text("resourceId") != "" ? (
+                <div class="flex items-center justify-between gap-2 text-sm">
+                    <span>{textOr(item.text("resourceName"),item.text("resourceId")) + " · " + item.text("accountName")}</span>
+                    <button class="underline" onClick={() => { change(item.dropKey("resourceId").dropKey("accountId").dropKey("resourceName").dropKey("accountName")) }}>Unlink</button>
+                </div>
+            ) : (
+                <div class="flex flex-col gap-1">
+                    <input ariaLabel="Search resources" placeholder="Search resources…" value={search} class={field()} onInput={(v) => { search = v }} />
+                    {loading ? <span role="status">Searching…</span> : results.text("error") != "" ? (
+                        <div class="flex gap-2 text-danger" role="alert">
+                            <span>{results.text("error")}</span>
+                            <button class="underline" onClick={() => { requested = "" }}>Retry</button>
+                        </div>
+                    ) : len(query) >= 2 && hits.length == 0 ? <span>No resources found.</span> : null}
+                    {hits.map((entry) => (
+                        <button class="px-2 py-1 text-sm text-left hover:bg-surface-overlay" onClick={() => {
+                            search = ""
+                            change(item.set("resourceId",entry.text("id")).set("accountId",entry.text("accountId"))
+                                .set("resourceName",entry.text("displayName")).set("accountName",entry.text("accountName")))
+                        }}>{entry.text("displayName") + " · " + entry.text("accountName")}</button>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func Attribution(org: string, token: string, item: Json, change: (next: Json) => void) {
+    var owner = ""
+    var data = Json {}
+    if owner != org && org != "" {
+        owner = org
+        spawn (() => {
+            results := readJson(orgRequest(org,token,"GET","/cost-centres",""))
+            if owner == org { data = results }
+        })()
+    }
+    return (
+        <div class="flex flex-col gap-2">
+            {item.text("editable") != "annotate" ? <LinkedResource org={org} token={token} item={item} change={change} /> : null}
+            <div class="flex gap-2 text-xs">
+                <div class="flex flex-col gap-1 flex-1">
+                    <span>Cost centre</span>
+                    <select ariaLabel="Cost centre" value={item.text("costCentreId")} class={field()} onChange={(v: string) => { change(item.set("costCentreId",v)) }}>
+                        <option value="">Automatic</option>
+                        {data.list().map((centre) => (<option value={centre.text("id")}>{centre.text("name")}</option>))}
+                    </select>
+                    {data.text("error") != "" ? <span role="alert" class="text-danger">{data.text("error")}</span> : null}
+                </div>
+                <div class="flex flex-col gap-1 flex-1">
+                    <span>Horizon (months)</span>
+                    <input type="number" min={1} max={36} ariaLabel="Horizon (months)" class={field()} placeholder="Organization default"
+                        value={item.text("horizonMonths")} onInput={(v) => { change(item.set("horizonMonths",v)) }} />
+                </div>
+            </div>
+        </div>
+    )
+}
+
+export func SavingsSettings(settings: Json, save: (job: Json) => void, close: () => void) {
+    var draft = Json {}
+    var loaded = false
+    if !loaded { loaded = true; draft = settings }
+    labels := Json { horizonMonths: "Horizon (months)", shortfallThresholdPercent: "Shortfall threshold (%)", baselineWindowDays: "Baseline window (days)" }
+    descriptions := Json { horizonMonths: "How long a one-off action keeps counting. Sleep schedules count while they run.",
+        shortfallThresholdPercent: "Flag an action realizing less than this share of its projection.",
+        baselineWindowDays: "Days of spend before the action that make up its baseline." }
+    job := savingsSettings(draft)
+    return (
+        <div class="flex flex-col gap-3 p-4 bg-surface-raised border border-border rounded-xl">
+            <div class="grid grid-cols-3 gap-3">
+                {labels.keys().map((key) => (
+                    <div class="flex flex-col gap-1 text-xs">
+                        <span>{labels.text(key)}</span>
+                        <input type="number" ariaLabel={labels.text(key)} value={draft.text(key)} class={field()} onInput={(v) => { draft = draft.set(key,v) }} />
+                        <p class="text-xs text-on-surface-faint whitespace-normal">{descriptions.text(key)}</p>
+                    </div>
+                ))}
+            </div>
+            {job.text("error") != "" ? <span role="alert" class="text-sm text-danger">{job.text("error")}</span> : null}
+            <div class="flex justify-end gap-2">
+                <button class="text-xs mr-auto text-on-surface-secondary underline" onClick={() => { draft = savingsDefaults() }}>Reset to defaults</button>
+                <button class={secondary()} onClick={close}>Cancel</button>
+                <button class={primary()} disabled={job.text("error") != ""} onClick={() => { save(job) }}>Save</button>
+            </div>
+        </div>
+    )
+}
+
+export func SavingsBreakdown(data: Json) {
+    var grouping = "month"
+    var currency = ""
+    labels := Json { month: "Month", kind: "Action type", costCentre: "Cost centre", account: "Account" }
+    code := textOr(currency,data.get("totals").at(0).text("currency"))
+    rows := savingsRows(data,grouping,code,systemLocale())
+    return (
+        <div class="flex flex-col gap-3 rounded-xl border border-border bg-surface-raised p-4">
+            <div class="flex flex-wrap gap-2 items-center text-xs">
+                <span class="text-on-surface-secondary">Break down by</span>
+                <div role="tablist" ariaLabel="Break down by" class="flex gap-1">
+                    {labels.keys().map((id) => (
+                        <button role="tab" class={grouping == id ? "px-2 py-1 rounded-md bg-surface-overlay text-on-surface" : "px-2 py-1 text-on-surface-muted hover:text-on-surface"}
+                            ariaSelected={grouping == id} onClick={() => { grouping = id }}>{labels.text(id)}</button>
+                    ))}
+                </div>
+                {data.rows("totals").length > 1 ? (
+                    <select ariaLabel="Currency" class={field()+" ml-auto"} value={code} onChange={(v: string) => { currency = v }}>
+                        {data.rows("totals").map((item) => (<option value={item.text("currency")}>{item.text("currency")}</option>))}
+                    </select>
+                ) : null}
+            </div>
+            <SavingsBars rows={rows} />
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { abs, max } from "std/math"
+    import { assertEq, assertContains, fail, renderHtml } from "std/testing"
+    import { savingsView } from "../dashboard/kpi/savings"
+
+    [test]
+    func realized_savings_bars_match_dashboard_calculation_across_groupings_and_currencies() {
+        usd := Json { currency: "USD", realized: 40, projected: 50 }
+        eur := Json { currency: "EUR", realized: 95, projected: 110 }
+        fixture := Json {
+            totals: [usd, eur],
+            byMonth: [
+                usd.set("month", "2024-01"),
+                eur.set("month", "2024-01"),
+                usd.set("month", "2024-02").set("realized", -100).set("projected", 0),
+            ],
+            byKind: [usd.set("key", "manual").set("label", "manual")],
+            byCostCentre: [usd.set("key", "").set("label", "")],
+            byAccount: [usd.set("key", "").set("label", "")],
+        }
+
+        groupings := ["month", "kind", "costCentre", "account"]
+        bucketKeys := ["byMonth", "byKind", "byCostCentre", "byAccount"]
+        var gi = 0
+        for gi < groupings.length {
+            group := groupings[gi]
+            sourceRows := fixture.rows(bucketKeys[gi])
+            for currency in ["USD", "EUR", "GBP"] {
+                var entries: Json[] = []
+                var peak = 1
+                for entry in sourceRows {
+                    if entry.text("currency") == currency {
+                        entries.push(entry)
+                        peak = max(peak, max(abs(entry.num("realized")), entry.num("projected")))
+                    }
+                }
+                rows := savingsRows(fixture, group, currency, "en-US")
+                assertEq(rows.length, entries.length)
+                var idx = 0
+                for idx < entries.length {
+                    realized := entries[idx].num("realized")
+                    projected := entries[idx].num("projected")
+                    assertEq(rows[idx].num("width"), 100 * max(0, realized) / peak)
+                    assertEq(rows[idx].num("outline"), 100 * max(0, projected) / peak)
+                    assertEq(rows[idx].text("target") == "", projected <= 0)
+                    idx = idx + 1
+                }
+                if currency == "USD" {
+                    card := readJson(savingsView(
+                        Json { version: 1, grouping: group, months: 12 }.encode(),
+                        fixture.encode(),
+                        "en-US",
+                    ))
+                    cardRows := card.rows("rows")
+                    assertEq(rows.length, cardRows.length)
+                    var ci = 0
+                    for ci < rows.length {
+                        assertEq(rows[ci].encode(), cardRows[ci].encode())
+                        ci = ci + 1
+                    }
+                }
+            }
+            gi = gi + 1
+        }
+
+        html := renderHtml(<SavingsBreakdown data={fixture} />)
+        for label in [
+            "Realized",
+            "Projected",
+            "Action type",
+            "Account",
+            "Currency",
+            "Cost centre",
+        ] {
+            assertContains(html, label)
+        }
+
+        defaults := savingsDefaults()
+        assertEq(defaults.num("horizonMonths"), 12)
+        assertEq(defaults.num("shortfallThresholdPercent"), 70)
+        assertEq(defaults.num("baselineWindowDays"), 14)
+
+        panel := renderHtml(SavingsSettings(
+            defaults,
+            (_job: Json) => { fail("Unexpected mutation") },
+            () => {},
+        ))
+        assertContains(panel, "Reset to defaults")
+        assertContains(panel, "Baseline window")
+    }
+}

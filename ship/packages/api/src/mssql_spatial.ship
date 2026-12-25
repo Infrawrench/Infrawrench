@@ -1,0 +1,93 @@
+import { Bytes } from "std/bytes"
+import { jsonValue } from "std/json"
+import { int32 } from "@infrawrench/ship-providers/drivers/bson"
+
+// SQL Server's geography and geometry values, taken apart the way the customer
+// already sees them elsewhere: points, the figures they form, and the shapes.
+
+struct Reader {
+    body: Bytes
+    at: number
+    short: bool
+}
+
+// Whether that many bytes are left. A value that ends early is not read.
+func has(r: Reader, size: number) bool {
+    if size > r.body.size() - r.at { r.short = true }
+    return !r.short
+}
+
+func number_(r: Reader) number {
+    value := r.body.float64(r.at)
+    r.at = r.at + 8
+    return value
+}
+
+func count(r: Reader) number {
+    if !has(r, 4) { return 0 }
+    r.at = r.at + 4
+    value := int32(r.body, r.at - 4)
+    if value < 0 { r.short = true }
+    return value
+}
+
+func flat(x: number, y: number, geometry: bool) Json {
+    point := Json { x, y, z: jsonValue(null), m: jsonValue(null) }
+    return geometry ? point : point.set("lat", x).set("lng", y)
+}
+
+// Nothing when it cannot be read. The caller then shows its bytes.
+export func spatial(body: Bytes, geometry: bool) Json {
+    r := Reader { body, at: 6, short: body.size() < 6 }
+    if r.short { return Json {}.get("none") }
+    srid := int32(body, 0)
+    if srid == -1 { return jsonValue(null) }
+    version := body.at(4)
+    flags := body.at(5)
+    single := (flags & 8) != 0
+    line := !single && (flags & 16) != 0
+    simple := single || line
+
+    points := single ? 1 : (line ? 2 : count(r))
+    if !has(r, points * 16) { return Json {}.get("none") }
+    var places: Json[] = []
+    for places.length < points {
+        x := number_(r)
+        y := number_(r)
+        places.push(flat(x, y, geometry))
+    }
+    for i, extra := range ["z", "m"] {
+        if (flags & (i + 1)) == 0 { continue }
+        if !has(r, points * 8) { return Json {}.get("none") }
+        for at, place := range places { places[at] = place.set(extra, jsonValue(number_(r))) }
+    }
+
+    figures := simple ? 1 : count(r)
+    var drawn: Json[] = []
+    if simple { drawn.push(Json { attribute: 1, pointOffset: 0 }) } else if has(r, figures * 5) {
+        for drawn.length < figures {
+            drawn.push(Json { attribute: body.at(r.at), pointOffset: int32(body, r.at + 1) })
+            r.at = r.at + 5
+        }
+    }
+    shapes := simple ? 1 : count(r)
+    var formed: Json[] = []
+    if simple { formed.push(Json { parentOffset: -1, figureOffset: 0, type: single ? 1 : 2 }) } else if has(r, shapes * 9) {
+        for formed.length < shapes {
+            formed.push(Json { parentOffset: int32(body, r.at), figureOffset: int32(body, r.at + 4), type: body.at(r.at + 8) })
+            r.at = r.at + 9
+        }
+    }
+    var segments: Json[] = []
+    if version == 2 && !r.short && r.at + 4 <= body.size() {
+        wanted := count(r)
+        if has(r, wanted) {
+            for segments.length < wanted {
+                segments.push(Json { type: body.at(r.at) })
+                r.at = r.at + 1
+            }
+        }
+    }
+    if r.short { return Json {}.get("none") }
+    return Json { srid, version, points: jsonValue(places), figures: jsonValue(drawn), shapes: jsonValue(formed), segments: jsonValue(segments) }
+}

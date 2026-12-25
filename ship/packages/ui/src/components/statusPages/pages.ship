@@ -1,0 +1,107 @@
+import { readJson } from "std/json"
+import { map, includes } from "std/collections"
+import { resolveUrl, encodeUrlComponent } from "std/url"
+import { trim, len, endsWith, stripSuffix } from "std/str"
+import { invalid, nullable } from "../records"
+
+func limits() Json {
+    return Json { maxPerOrg: 20, maxComponents: 50, maxTitleLength: 120, maxDescriptionLength: 1000, maxLabelLength: 80, maxGroupNameLength: 80, historyDays: 90 }
+}
+
+func fields(page: Json) Json {
+    var components: Json[] = []
+    for row in page.rows("components") {
+        components.push(Json { probeId: row.text("probeId"), probeName: row.text("probeName"), label: row.text("label"), groupName: row.text("groupName") })
+    }
+    return Json {
+        title: page.text("title"), description: page.text("description"), supportUrl: page.text("supportUrl"),
+        showHistory: !page.get("showHistory").present() || page.flag("showHistory"),
+        showUptime: !page.get("showUptime").present() || page.flag("showUptime"), components
+    }
+}
+
+func pageView(page: Json, origin: string) Json {
+    title := page.text("title")
+    rows := page.rows("components")
+    count := "" + rows.length + (rows.length == 1 ? " component" : " components")
+    var paused = false
+    for row in rows {
+        if !row.flag("probeEnabled") { paused = true }
+    }
+    slug := page.text("slug")
+    link := slug == "" ? "" : origin + "/status/" + encodeUrlComponent(slug)
+    return Json {
+        id: page.text("id"), title, published: page.flag("published"), count, paused, link, fields: fields(page),
+        publish: "Publish \"" + title + "\"? Anyone with its link will be able to see the state of its " + count + ", without signing in.",
+        rotate: "Issue a new link for \"" + title + "\"? The current link stops working immediately, and anyone who needs access will have to be sent the new one.",
+        delete: "Delete \"" + title + "\"? Its link stops working. The probes are kept."
+    }
+}
+
+export func statusPageList(raw: string, catalog: string, base: string) string {
+    var origin = base
+    for endsWith(origin,"/") { origin = stripSuffix(origin,"/") }
+    pages := map(readJson(raw).rows("pages"), (page: Json) => pageView(page,origin))
+    var probes: Json[] = []
+    for probe in readJson(catalog).rows("probes") {
+        probes.push(Json { probeId: probe.text("id"), probeName: probe.text("name"), label: "", groupName: "" })
+    }
+    return Json { pages, probes, limits: limits(), draft: fields(Json {}) }.encode()
+}
+
+// The public page can contain the editor's labels, never private probe names.
+// Publication itself requires a separate confirmation.
+export func pageInput(raw: string) string {
+    draft := readJson(raw)
+    title := trim(draft.text("title"))
+    description := trim(draft.text("description"))
+    support := trim(draft.text("supportUrl"))
+    cap := limits()
+    if title == "" { return invalid("A title is required.") }
+    if len(title) > cap.num("maxTitleLength") { return invalid("Titles are limited to " + cap.num("maxTitleLength") + " characters.") }
+    if len(description) > cap.num("maxDescriptionLength") { return invalid("Descriptions are limited to " + cap.num("maxDescriptionLength") + " characters.") }
+    if support != "" {
+        url := resolveUrl(support,"")
+        if !url.present() { return invalid("The support link must be a full URL, e.g. https://acme.com/support.") }
+        if !includes(["http","https"],url.text("scheme")) { return invalid("Support links must be http or https.") }
+    }
+    rows := draft.rows("components")
+    if rows.length > cap.num("maxComponents") { return invalid("A page can publish at most " + cap.num("maxComponents") + " components.") }
+    var seen: string[] = []
+    var components: Json[] = []
+    for row in rows {
+        probeId := row.text("probeId")
+        if row.get("probeId").kind() != "string" || probeId == "" { return invalid("Every component must name a probe.") }
+        if includes(seen,probeId) { return invalid("The same probe is listed twice.") }
+        seen.push(probeId)
+        label := trim(row.text("label"))
+        group := trim(row.text("groupName"))
+        if len(label) > cap.num("maxLabelLength") { return invalid("Component names are limited to " + cap.num("maxLabelLength") + " characters.") }
+        if len(group) > cap.num("maxGroupNameLength") { return invalid("Group names are limited to " + cap.num("maxGroupNameLength") + " characters.") }
+        components.push(Json { probeId, label: nullable(label), groupName: nullable(group) })
+    }
+    body := Json { title, description: nullable(description), supportUrl: nullable(support), showHistory: draft.flag("showHistory"), showUptime: draft.flag("showUptime"), components }
+    return Json { body }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert } from "std/testing"
+
+    [test]
+    func public_status_input_omits_private_names_publishing_flags_and_presentation_metadata() {
+        draft := readJson(statusPageList("{}", "{}", "")).get("draft")
+        assert(readJson(pageInput(draft.encode())).text("error") != "")
+
+        filled := draft.set("title", " Platform ").set("components", [
+            Json { probeId: "edge", probeName: "internal", label: "Public", groupName: " " }
+        ])
+        body := readJson(pageInput(filled.encode())).get("body")
+        expectedComponents := jsonValue([
+            Json { probeId: "edge", label: "Public", groupName: jsonValue(null) }
+        ])
+        assert(body.get("components").equivalent(expectedComponents))
+        assert(!body.get("published").exists())
+    }
+}

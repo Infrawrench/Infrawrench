@@ -1,0 +1,595 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, len, substring } from "std/str"
+import { floor, round } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { includes } from "std/collections"
+import { findMatches } from "std/regex"
+import { joinId } from "./api"
+
+const PLUGIN_ID = "rabbitmq"
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    extra: Json
+) Json {
+    nowIso := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if v.present() {
+                clean = clean.set(k, v)
+            }
+        }
+    }
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: PLUGIN_ID,
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if extra.kind() == "object" {
+        inst = inst.merge(extra)
+    }
+    return inst
+}
+
+export func rateOf(details: Json) Json {
+    if details.kind() != "object" { return jsonValue(null) }
+    rVal := details.get("rate")
+    if rVal.kind() != "number" { return jsonValue(null) }
+    return jsonValue(round(rVal.asNum() * 100) / 100)
+}
+
+export func tagList(tagsVal: Json) string[] {
+    var out: string[] = []
+    if !tagsVal.present() { return out }
+    if tagsVal.kind() == "array" {
+        for item in tagsVal.list() {
+            t := item.asText()
+            if t != "" { out.push(t) }
+        }
+        return out
+    }
+    if tagsVal.kind() == "string" {
+        for part in split(tagsVal.asText(), ",") {
+            t := trim(part)
+            if t != "" { out.push(t) }
+        }
+    }
+    return out
+}
+
+export func jsonText(obj: Json) Json {
+    if obj.kind() != "object" { return jsonValue(null) }
+    if obj.keys().length == 0 { return jsonValue(null) }
+    return jsonValue(obj.encode())
+}
+
+export func vhostId(name: string) string {
+    return joinId([name])
+}
+
+export func vhostParent(accountId: string, vhost: string) string {
+    return accountId + ":rabbitmq-vhost:" + vhostId(vhost)
+}
+
+func strField(v: Json) Json {
+    if v.kind() == "string" { return v }
+    if v.kind() == "number" { return jsonValue(v.asText()) }
+    return jsonValue(null)
+}
+
+func firstUriOf(v: Json) string {
+    if v.kind() == "array" {
+        if v.list().length == 0 { return "" }
+        s := strField(v.at(0))
+        return s.present() ? s.asText() : ""
+    }
+    s := strField(v)
+    return s.present() ? s.asText() : ""
+}
+
+// Strip the password from an amqp://user:pass@host URI before it is stored.
+export func redactUri(uri: string) string {
+    if uri == "" { return "" }
+    matches := findMatches("^(amqps?://[^:/@]*):[^@]*@", "i", uri).list()
+    if matches.length == 0 { return uri }
+    caps := matches[0].list()
+    if caps.length < 2 { return uri }
+    fullMatch := caps[0].asText()
+    prefix := caps[1].asText()
+    rest := substring(uri, len(fullMatch), len(uri))
+    return prefix + ":•••@" + rest
+}
+
+export func mapCluster(
+    accountId: string,
+    baseUrl: string,
+    o: Json,
+    nodesCount: Json,
+    alarms: string
+) Json {
+    listeners := o.rows("listeners")
+    parsedUrl := resolveUrl(baseUrl, "")
+    host := parsedUrl.kind() == "object" ? parsedUrl.text("hostname") : ""
+
+    var amqpListener = jsonValue(null)
+    for l in listeners {
+        if l.text("protocol") == "amqp/ssl" {
+            amqpListener = l
+            break
+        }
+    }
+    if !amqpListener.present() {
+        for l in listeners {
+            if l.text("protocol") == "amqp" {
+                amqpListener = l
+                break
+            }
+        }
+    }
+    var amqpUrl = ""
+    if amqpListener.present() && host != "" {
+        scheme := amqpListener.text("protocol") == "amqp/ssl" ? "amqps" : "amqp"
+        amqpUrl = scheme + "://" + host + ":" + amqpListener.get("port").asText()
+    }
+
+    var listenerLabels: string[] = []
+    for l in listeners {
+        lbl := l.text("protocol") + ":" + l.get("port").asText()
+        if !includes(listenerLabels, lbl) {
+            listenerLabels.push(lbl)
+        }
+    }
+
+    objTotals := o.get("object_totals")
+    qTotals := o.get("queue_totals")
+    mStats := o.get("message_stats")
+
+    var fields = Json {
+        clusterName: o.get("cluster_name"),
+        rabbitmqVersion: o.get("rabbitmq_version"),
+        erlangVersion: o.get("erlang_version"),
+        managementVersion: o.get("management_version"),
+        node: o.get("node"),
+        nodes: nodesCount,
+        connections: objTotals.get("connections"),
+        channels: objTotals.get("channels"),
+        exchanges: objTotals.get("exchanges"),
+        queues: objTotals.get("queues"),
+        consumers: objTotals.get("consumers"),
+        messages: qTotals.get("messages"),
+        messagesReady: qTotals.get("messages_ready"),
+        messagesUnacked: qTotals.get("messages_unacknowledged"),
+        publishRate: rateOf(mStats.get("publish_details")),
+        deliverRate: rateOf(mStats.get("deliver_get_details")),
+        ackRate: rateOf(mStats.get("ack_details")),
+        alarms: jsonValue(alarms),
+        listeners: jsonValue(join(listenerLabels, ", ")),
+        ratesMode: o.get("rates_mode")
+    }
+
+    var outputs = Json { managementUrl: baseUrl }
+    if amqpUrl != "" {
+        outputs = outputs.set("amqpUrl", jsonValue(amqpUrl))
+    }
+    cName := o.text("cluster_name")
+    disp := cName != "" ? cName : (host != "" ? host : "RabbitMQ")
+    return makeInstance(accountId, "rabbitmq-cluster", "cluster", disp, fields, Json {
+        resolvedOutputs: outputs
+    })
+}
+
+export func mapNode(accountId: string, n: Json) Json {
+    name := n.text("name")
+    uptimeVal := n.get("uptime")
+    uptimeSec := uptimeVal.kind() == "number" ? jsonValue(floor(uptimeVal.asNum() / 1000)) : jsonValue(null)
+    var partList: string[] = []
+    for p in n.rows("partitions") { partList.push(p.asText()) }
+    var pluginList: string[] = []
+    for pl in n.rows("enabled_plugins") { pluginList.push(pl.asText()) }
+
+    fields := Json {
+        name,
+        "type": n.get("type"),
+        running: n.get("running"),
+        uptimeSeconds: uptimeSec,
+        memUsed: n.get("mem_used"),
+        memLimit: n.get("mem_limit"),
+        memAlarm: n.get("mem_alarm"),
+        diskFree: n.get("disk_free"),
+        diskFreeLimit: n.get("disk_free_limit"),
+        diskFreeAlarm: n.get("disk_free_alarm"),
+        fdUsed: n.get("fd_used"),
+        fdTotal: n.get("fd_total"),
+        socketsUsed: n.get("sockets_used"),
+        socketsTotal: n.get("sockets_total"),
+        procUsed: n.get("proc_used"),
+        procTotal: n.get("proc_total"),
+        runQueue: n.get("run_queue"),
+        processors: n.get("processors"),
+        partitions: join(partList, ", "),
+        enabledPlugins: join(pluginList, ", ")
+    }
+    return makeInstance(accountId, "rabbitmq-node", name, name, fields, Json {})
+}
+
+export func mapVhost(accountId: string, v: Json, limits: Json) Json {
+    name := v.text("name")
+    meta := v.get("metadata")
+    descVal := meta.kind() == "object" && meta.get("description").present() ? meta.get("description") : v.get("description")
+    tagsSrc := meta.kind() == "object" && meta.get("tags").present() ? meta.get("tags") : v.get("tags")
+    dqtVal := meta.kind() == "object" && meta.get("default_queue_type").present() ? meta.get("default_queue_type") : v.get("default_queue_type")
+
+    cState := v.get("cluster_state")
+    var stateVal = jsonValue(null)
+    if cState.kind() == "object" {
+        var states: string[] = []
+        var allRunning = true
+        for k in cState.keys() {
+            sv := cState.text(k)
+            if sv != "running" { allRunning = false }
+            if !includes(states, sv) { states.push(sv) }
+        }
+        if states.length > 0 {
+            stateVal = jsonValue(allRunning ? "running" : join(states, ", "))
+        }
+    }
+
+    mStats := v.get("message_stats")
+    fields := Json {
+        name,
+        description: descVal,
+        tags: join(tagList(tagsSrc), ", "),
+        defaultQueueType: dqtVal,
+        tracing: v.get("tracing"),
+        protectedFromDeletion: v.get("protected_from_deletion"),
+        maxConnections: limits.kind() == "object" ? limits.get("max-connections") : jsonValue(null),
+        maxQueues: limits.kind() == "object" ? limits.get("max-queues") : jsonValue(null),
+        messages: v.get("messages"),
+        messagesReady: v.get("messages_ready"),
+        messagesUnacked: v.get("messages_unacknowledged"),
+        publishRate: rateOf(mStats.get("publish_details")),
+        deliverRate: rateOf(mStats.get("deliver_get_details")),
+        state: stateVal
+    }
+    return makeInstance(accountId, "rabbitmq-vhost", vhostId(name), name, fields, Json {})
+}
+
+export func mapExchange(accountId: string, x: Json) Json {
+    vhost := x.text("vhost") != "" ? x.text("vhost") : "/"
+    name := x.text("name")
+    mStats := x.get("message_stats")
+    pol := x.text("policy")
+    fields := Json {
+        vhost,
+        name,
+        "type": x.get("type"),
+        durable: x.get("durable"),
+        autoDelete: x.get("auto_delete"),
+        internal: x.get("internal"),
+        arguments: jsonText(x.get("arguments")),
+        policy: pol != "" ? jsonValue(pol) : jsonValue(null),
+        publishInRate: rateOf(mStats.get("publish_in_details")),
+        publishOutRate: rateOf(mStats.get("publish_out_details"))
+    }
+    return makeInstance(accountId, "rabbitmq-exchange", joinId([vhost, name]), name, fields, Json {
+        parentResourceId: vhostParent(accountId, vhost)
+    })
+}
+
+export func mapQueue(accountId: string, q: Json) Json {
+    vhost := q.text("vhost") != "" ? q.text("vhost") : "/"
+    name := q.text("name")
+    capVal := q.get("consumer_capacity").present() ? q.get("consumer_capacity") : q.get("consumer_utilisation")
+    capRounded := capVal.kind() == "number" ? jsonValue(round(capVal.asNum() * 100) / 100) : jsonValue(null)
+    nodeVal := q.get("leader").present() ? q.get("leader") : q.get("node")
+
+    var memStrings: string[] = []
+    for m in q.rows("members") { memStrings.push(m.asText()) }
+    membersVal := memStrings.length > 0 ? jsonValue(join(memStrings, ", ")) : jsonValue(null)
+
+    pol := q.text("policy")
+    opPol := q.text("operator_policy")
+    mStats := q.get("message_stats")
+
+    fields := Json {
+        vhost,
+        name,
+        queueType: q.get("type"),
+        state: q.get("state"),
+        durable: q.get("durable"),
+        autoDelete: q.get("auto_delete"),
+        exclusive: q.get("exclusive"),
+        arguments: jsonText(q.get("arguments")),
+        node: nodeVal,
+        members: membersVal,
+        messages: q.get("messages"),
+        messagesReady: q.get("messages_ready"),
+        messagesUnacked: q.get("messages_unacknowledged"),
+        messageBytes: q.get("message_bytes"),
+        consumers: q.get("consumers"),
+        consumerCapacity: capRounded,
+        memory: q.get("memory"),
+        policy: pol != "" ? jsonValue(pol) : jsonValue(null),
+        operatorPolicy: opPol != "" ? jsonValue(opPol) : jsonValue(null),
+        effectivePolicy: jsonText(q.get("effective_policy_definition")),
+        idleSince: q.get("idle_since"),
+        publishRate: rateOf(mStats.get("publish_details")),
+        deliverRate: rateOf(mStats.get("deliver_get_details")),
+        ackRate: rateOf(mStats.get("ack_details")),
+        redeliverRate: rateOf(mStats.get("redeliver_details"))
+    }
+    return makeInstance(accountId, "rabbitmq-queue", joinId([vhost, name]), name, fields, Json {
+        parentResourceId: vhostParent(accountId, vhost)
+    })
+}
+
+export func bindingId(b: Json) string {
+    vhost := b.text("vhost") != "" ? b.text("vhost") : "/"
+    source := b.text("source")
+    destKind := b.text("destination_type") == "exchange" ? "e" : "q"
+    dest := b.text("destination")
+    props := b.text("properties_key") != "" ? b.text("properties_key") : "~"
+    return joinId([vhost, source, destKind, dest, props])
+}
+
+export func mapBinding(accountId: string, b: Json) Json {
+    vhost := b.text("vhost") != "" ? b.text("vhost") : "/"
+    source := b.text("source")
+    dest := b.text("destination")
+    toExchange := b.text("destination_type") == "exchange"
+    rKey := b.text("routing_key")
+    disp := source + " → " + dest + (rKey != "" ? " (" + rKey + ")" : "")
+
+    fields := Json {
+        vhost,
+        source,
+        destinationType: b.get("destination_type"),
+        destination: dest,
+        routingKey: rKey,
+        arguments: jsonText(b.get("arguments")),
+        propertiesKey: b.get("properties_key"),
+        sourceRef: joinId([vhost, source]),
+        destinationQueueRef: toExchange ? jsonValue(null) : jsonValue(joinId([vhost, dest])),
+        destinationExchangeRef: toExchange ? jsonValue(joinId([vhost, dest])) : jsonValue(null)
+    }
+    return makeInstance(accountId, "rabbitmq-binding", bindingId(b), disp, fields, Json {
+        parentResourceId: vhostParent(accountId, vhost)
+    })
+}
+
+export func mapPolicy(accountId: string, typeId: string, p: Json) Json {
+    vhost := p.text("vhost") != "" ? p.text("vhost") : "/"
+    name := p.text("name")
+    defObj := p.get("definition").kind() == "object" ? p.get("definition") : Json {}
+    fields := Json {
+        vhost,
+        name,
+        pattern: p.get("pattern"),
+        applyTo: p.get("apply-to"),
+        priority: p.get("priority"),
+        definition: defObj.encode(),
+        keys: defObj.keys().length
+    }
+    return makeInstance(accountId, typeId, joinId([vhost, name]), name, fields, Json {
+        parentResourceId: vhostParent(accountId, vhost),
+        resolvedOutputs: Json { name }
+    })
+}
+
+export func mapUser(accountId: string, u: Json, vhosts: string[], selfName: string) Json {
+    name := u.text("name")
+    hasPassVal := u.get("password_hash").exists() ? jsonValue(u.text("password_hash") != "") : jsonValue(null)
+    limits := u.get("limits")
+    isSelfVal := selfName != "" ? jsonValue(selfName == name) : jsonValue(null)
+    fields := Json {
+        name,
+        tags: join(tagList(u.get("tags")), ", "),
+        hasPassword: hasPassVal,
+        hashingAlgorithm: u.get("hashing_algorithm"),
+        maxConnections: limits.kind() == "object" ? limits.get("max-connections") : jsonValue(null),
+        maxChannels: limits.kind() == "object" ? limits.get("max-channels") : jsonValue(null),
+        vhosts: join(vhosts, ", "),
+        isSelf: isSelfVal
+    }
+    return makeInstance(accountId, "rabbitmq-user", joinId([name]), name, fields, Json {})
+}
+
+export func mapPermission(accountId: string, p: Json) Json {
+    vhost := p.text("vhost") != "" ? p.text("vhost") : "/"
+    user := p.text("user")
+    fields := Json {
+        vhost,
+        user,
+        configure: p.get("configure"),
+        write: p.get("write"),
+        read: p.get("read")
+    }
+    return makeInstance(accountId, "rabbitmq-permission", joinId([vhost, user]), user + " @ " + vhost, fields, Json {
+        parentResourceId: vhostParent(accountId, vhost)
+    })
+}
+
+export func mapTopicPermission(accountId: string, p: Json) Json {
+    vhost := p.text("vhost") != "" ? p.text("vhost") : "/"
+    user := p.text("user")
+    exchange := p.text("exchange")
+    fields := Json {
+        vhost,
+        user,
+        exchange,
+        write: p.get("write"),
+        read: p.get("read")
+    }
+    return makeInstance(accountId, "rabbitmq-topic-permission", joinId([vhost, user, exchange]), user + " @ " + exchange, fields, Json {
+        parentResourceId: vhostParent(accountId, vhost)
+    })
+}
+
+export func mapConnection(accountId: string, c: Json) Json {
+    name := c.text("name")
+    cp := c.get("client_properties")
+    var clientParts: string[] = []
+    if cp.kind() == "object" {
+        if cp.text("product") != "" { clientParts.push(cp.text("product")) }
+        if cp.text("version") != "" { clientParts.push(cp.text("version")) }
+    }
+    clientStr := join(clientParts, " ")
+    connName := cp.kind() == "object" ? cp.text("connection_name") : ""
+    peerHost := c.text("peer_host")
+    peerVal := peerHost != "" ? jsonValue(peerHost + ":" + (c.get("peer_port").present() ? c.get("peer_port").asText() : "")) : jsonValue(null)
+    connAtVal := c.get("connected_at")
+    connAtStr := connAtVal.kind() == "number" ? isoFromMillis(connAtVal.asNum()) : ""
+
+    fields := Json {
+        name,
+        vhost: c.get("vhost"),
+        user: c.get("user"),
+        protocol: c.get("protocol"),
+        peer: peerVal,
+        client: clientStr != "" ? jsonValue(clientStr) : jsonValue(null),
+        connectionName: cp.kind() == "object" ? cp.get("connection_name") : jsonValue(null),
+        state: c.get("state"),
+        tls: c.get("ssl"),
+        channels: c.get("channels"),
+        recvRate: rateOf(c.get("recv_oct_details")),
+        sendRate: rateOf(c.get("send_oct_details")),
+        connectedAt: connAtStr,
+        node: c.get("node")
+    }
+    return makeInstance(accountId, "rabbitmq-connection", joinId([name]), connName != "" ? connName : name, fields, Json {})
+}
+
+export func mapChannel(accountId: string, ch: Json) Json {
+    name := ch.text("name")
+    cd := ch.get("connection_details")
+    conn := cd.kind() == "object" ? cd.text("name") : ""
+    mStats := ch.get("message_stats")
+    fields := Json {
+        name,
+        vhost: ch.get("vhost"),
+        user: ch.get("user"),
+        connection: conn,
+        number: ch.get("number"),
+        state: ch.get("state"),
+        prefetch: ch.get("prefetch_count"),
+        unacked: ch.get("messages_unacknowledged"),
+        consumers: ch.get("consumer_count"),
+        confirm: ch.get("confirm"),
+        transactional: ch.get("transactional"),
+        publishRate: rateOf(mStats.get("publish_details")),
+        deliverRate: rateOf(mStats.get("deliver_get_details"))
+    }
+    var extra = Json {}
+    if conn != "" {
+        extra = extra.set("parentResourceId", jsonValue(accountId + ":rabbitmq-connection:" + joinId([conn])))
+    }
+    return makeInstance(accountId, "rabbitmq-channel", joinId([name]), name, fields, extra)
+}
+
+export func mapShovel(accountId: string, vhost: string, name: string, defObj: Json, statusObj: Json) Json {
+    d := defObj.kind() == "object" ? defObj : Json {}
+    hasDef := defObj.kind() == "object"
+    st := statusObj.kind() == "object" ? statusObj : Json {}
+
+    stateVal := st.get("state").present() ? st.get("state") : (hasDef ? jsonValue("not running") : jsonValue(null))
+    typeVal := st.get("type").present() ? st.get("type") : jsonValue("dynamic")
+
+    rawSrcUri := firstUriOf(d.get("src-uri"))
+    if rawSrcUri == "" { rawSrcUri = st.text("src_uri") }
+    rawDestUri := firstUriOf(d.get("dest-uri"))
+    if rawDestUri == "" { rawDestUri = st.text("dest_uri") }
+
+    srcProto := strField(d.get("src-protocol")).present() ? strField(d.get("src-protocol")) : st.get("src_protocol")
+    srcQ := strField(d.get("src-queue")).present() ? strField(d.get("src-queue")) : (strField(d.get("src-address")).present() ? strField(d.get("src-address")) : st.get("src_queue"))
+    srcEx := strField(d.get("src-exchange")).present() ? strField(d.get("src-exchange")) : st.get("src_exchange")
+    destProto := strField(d.get("dest-protocol")).present() ? strField(d.get("dest-protocol")) : st.get("dest_protocol")
+    destQ := strField(d.get("dest-queue")).present() ? strField(d.get("dest-queue")) : (strField(d.get("dest-address")).present() ? strField(d.get("dest-address")) : st.get("dest_queue"))
+    destEx := strField(d.get("dest-exchange")).present() ? strField(d.get("dest-exchange")) : st.get("dest_exchange")
+
+    fields := Json {
+        vhost,
+        name,
+        state: stateVal,
+        "type": typeVal,
+        node: st.get("node"),
+        srcProtocol: srcProto,
+        srcUri: rawSrcUri != "" ? jsonValue(redactUri(rawSrcUri)) : jsonValue(null),
+        srcQueue: srcQ,
+        srcExchange: srcEx,
+        srcExchangeKey: strField(d.get("src-exchange-key")),
+        destProtocol: destProto,
+        destUri: rawDestUri != "" ? jsonValue(redactUri(rawDestUri)) : jsonValue(null),
+        destQueue: destQ,
+        destExchange: destEx,
+        ackMode: strField(d.get("ack-mode")),
+        forwarded: st.get("forwarded"),
+        remaining: st.get("remaining"),
+        reason: st.get("reason")
+    }
+    return makeInstance(accountId, "rabbitmq-shovel", joinId([vhost, name]), name, fields, Json {
+        parentResourceId: vhostParent(accountId, vhost)
+    })
+}
+
+export func mapFederationUpstream(accountId: string, p: Json, links: Json[]) Json {
+    vhost := p.text("vhost") != "" ? p.text("vhost") : "/"
+    name := p.text("name")
+    v := p.get("value").kind() == "object" ? p.get("value") : Json {}
+
+    var mineCount = 0
+    var statuses: string[] = []
+    var linkErrVal = jsonValue(null)
+    for l in links {
+        lVhost := l.text("vhost") != "" ? l.text("vhost") : "/"
+        if l.text("upstream") == name && lVhost == vhost {
+            mineCount = mineCount + 1
+            st := l.text("status")
+            if st != "" && !includes(statuses, st) {
+                statuses.push(st)
+            }
+            if !linkErrVal.present() && l.text("error") != "" {
+                linkErrVal = l.get("error")
+            }
+        }
+    }
+
+    rawUri := firstUriOf(v.get("uri"))
+    numOf := (k: string) => v.get(k).kind() == "number" ? v.get(k) : jsonValue(null)
+    trustVal := v.get("trust-user-id").kind() == "boolean" ? v.get("trust-user-id") : jsonValue(null)
+
+    fields := Json {
+        vhost,
+        name,
+        uri: rawUri != "" ? jsonValue(redactUri(rawUri)) : jsonValue(null),
+        exchange: strField(v.get("exchange")),
+        queue: strField(v.get("queue")),
+        prefetchCount: numOf("prefetch-count"),
+        reconnectDelay: numOf("reconnect-delay"),
+        ackMode: strField(v.get("ack-mode")),
+        trustUserId: trustVal,
+        maxHops: numOf("max-hops"),
+        expires: numOf("expires"),
+        messageTtl: numOf("message-ttl"),
+        links: mineCount,
+        linkStatus: statuses.length > 0 ? jsonValue(join(statuses, ", ")) : jsonValue(null),
+        linkError: linkErrVal
+    }
+    return makeInstance(accountId, "rabbitmq-federation-upstream", joinId([vhost, name]), name, fields, Json {
+        parentResourceId: vhostParent(accountId, vhost)
+    })
+}

@@ -1,0 +1,77 @@
+import { compareText, filter, map } from "std/collections"
+import { readJson } from "std/json"
+import { join } from "std/str"
+import { max, min } from "std/math"
+import { strings } from "../records"
+
+func fromFeed(rate: Json) bool { return rate.text("source") == "ecb" }
+
+func ratesText(rates: Json[]) string {
+    var said = map(filter(rates,(rate: Json) => !fromFeed(rate)),(rate: Json) => rate.text("rate") + " from " + rate.text("effectiveFrom") + " (your rate)")
+    feed := filter(rates,(rate: Json) => fromFeed(rate))
+    own := join(said,", ")
+    if feed.length == 0 { return own }
+    var low = feed[0].num("rate")
+    var high = low
+    var first = feed[0].text("effectiveFrom")
+    var last = first
+    for rate in feed {
+        low = min(low,rate.num("rate"))
+        high = max(high,rate.num("rate"))
+        day := rate.text("effectiveFrom")
+        if compareText(day,first) < 0 { first = day }
+        if compareText(day,last) > 0 { last = day }
+    }
+    published := feed.length == 1 ? "" + low + " (ECB reference rate, " + first + ")" : "" + low + " to " + high + " (ECB reference rates, " + first + " to " + last + ")"
+    return own == "" ? published : own + "; " + published
+}
+
+// Which rates a converted total was made with, and which spend it leaves out.
+export func ConversionNotice(rates: string) {
+    data := readJson(rates)
+    converted := data.rows("converted")
+    left := strings(data.rows("unconverted"))
+    shown := data.text("displayCurrency")
+    var own = false
+    var feed = false
+    for entry in converted { for rate in entry.rows("rates") { if fromFeed(rate) { feed = true } else { own = true } } }
+    them := left.length == 1 ? "it" : "them"
+    if converted.length == 0 && left.length == 0 { return <div class="hidden" /> }
+    return (
+        <div class="flex flex-col gap-4 shrink-0">
+            {converted.length > 0 ? (
+                <div role="status" class="flex flex-col gap-1.5 rounded-xl border border-border bg-surface-overlay px-4 py-3 text-sm">
+                    <p class="font-medium text-on-surface">{"Amounts are converted to " + shown}</p>
+                    {converted.map((entry) => (
+                        <div class="flex flex-wrap gap-1 text-on-surface-secondary">
+                            <span class="text-on-surface-muted">{entry.text("currency") + " → " + shown}</span>
+                            <span class="whitespace-normal">{ratesText(entry.rows("rates"))}</span>
+                            {entry.rows("rates").length > 1 ? <span class="text-on-surface-muted">(rate changed mid-period)</span> : null}
+                        </div>
+                    ))}
+                    {own ? <p class="text-xs text-on-surface-faint whitespace-normal">“Your rate” is set in Settings → Currency and overrides automatic rates.</p> : null}
+                    {feed ? <p class="text-xs text-on-surface-faint whitespace-normal">Automatic rates are the European Central Bank's euro reference rates. Weekends and holidays use the last published rate.</p> : null}
+                    <p class="text-xs text-on-surface-faint">{"Spend already in " + shown + " is not converted."}</p>
+                </div>
+            ) : null}
+            {left.length > 0 ? (
+                <div role="status" class="flex flex-col gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm">
+                    <p class="font-medium text-warning whitespace-normal">{"Spend in " + (left.length == 1 ? left[0] : "" + left.length + " currencies") + " is not included in the " + shown + " figure"}</p>
+                    {left.length > 1 ? <span class="text-on-surface-secondary whitespace-normal">{join(left,", ")}</span> : null}
+                    <p class="text-xs text-on-surface-faint whitespace-normal">{"No exchange rate covers this whole range for " + them + ", so they are shown separately. Add a rate in Settings → Currency to include " + them + "."}</p>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func feed_rates_are_a_range_and_stated_ones_are_listed() {
+        assertEq(ratesText([Json { rate: "0.1", effectiveFrom: "2026-03-05", source: "manual" }]), "0.1 from 2026-03-05 (your rate)")
+        assertEq(ratesText([Json { rate: 1.2, effectiveFrom: "2026-03-06", source: "ecb" }, Json { rate: 1.1, effectiveFrom: "2026-03-05", source: "ecb" }]), "1.1 to 1.2 (ECB reference rates, 2026-03-05 to 2026-03-06)")
+    }
+}

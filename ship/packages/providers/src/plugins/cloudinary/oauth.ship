@@ -1,0 +1,90 @@
+import { jsonValue, readJson } from "std/json"
+import { fromBase64 } from "std/bytes"
+import { trim, split, replace, len, decodeBase64Url } from "std/str"
+import { testPattern } from "std/regex"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+func cloudNameKeys() string[] {
+    return ["cloud_name", "cloudName", "cloud"]
+}
+
+export func cloudNameIn(value: Json, depth: number) string {
+    if !value.present() || value.kind() != "object" || depth > 2 {
+        return ""
+    }
+    for key in cloudNameKeys() {
+        v := value.get(key)
+        if v.kind() == "string" {
+            t := trim(v.asText())
+            if testPattern("^[A-Za-z0-9_-]+$", "", t) {
+                return t
+            }
+        }
+    }
+    for key in value.keys() {
+        found := cloudNameIn(value.get(key), depth + 1)
+        if found != "" { return found }
+    }
+    return ""
+}
+
+func decodeJwtPayload(part: string) string {
+    decoded := decodeBase64Url(part)
+    if decoded != "" { return decoded }
+    var b64 = replace(part, "-", "+")
+    b64 = replace(b64, "_", "/")
+    rem := len(b64) % 4
+    if rem == 2 { b64 = b64 + "==" }
+    else if rem == 3 { b64 = b64 + "=" }
+    bytes := fromBase64(b64)
+    return bytes.present() && bytes.validUtf8() ? bytes.text() : ""
+}
+
+export func jwtClaims(token: string) Json {
+    if token == "" { return jsonValue(null) }
+    parts := split(token, ".")
+    if parts.length < 2 || parts[1] == "" { return jsonValue(null) }
+    text := decodeJwtPayload(parts[1])
+    if text == "" { return jsonValue(null) }
+    parsed := readJson(text)
+    return parsed.kind() == "object" ? parsed : jsonValue(null)
+}
+
+export func completeCloudinaryOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    raw := tokens.get("raw")
+    accessToken := tokens.text("accessToken")
+    var cloudName = cloudNameIn(raw, 0)
+    if cloudName == "" {
+        cloudName = cloudNameIn(jwtClaims(accessToken), 0)
+    }
+    if cloudName == "" && raw.kind() == "object" {
+        cloudName = cloudNameIn(jwtClaims(raw.text("id_token")), 0)
+    }
+    if cloudName == "" && accessToken != "" {
+        res := typedRestRequest(Json {
+            vendor: "Cloudinary",
+            url: "https://api.cloudinary.com/v1_1/token/info",
+            errorPath: "/token/info",
+            method: "GET",
+            headers: Json {
+                Authorization: "Bearer " + accessToken,
+                Accept: "application/json"
+            },
+            contentType: "with-body",
+            responseAs: "json"
+        }, httpService)
+        if res.flag("ok") {
+            cloudName = cloudNameIn(res.get("body"), 0)
+        }
+    }
+    if cloudName != "" {
+        return Json {
+            credentials: Json { cloudName, apiKey: "" },
+            accountName: cloudName
+        }
+    }
+    return Json {
+        credentials: Json { apiKey: "" }
+    }
+}

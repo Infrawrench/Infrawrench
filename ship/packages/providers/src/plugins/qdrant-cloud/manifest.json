@@ -1,0 +1,71 @@
+{
+  "id": "qdrant-cloud",
+  "egressHosts": ["api.cloud.qdrant.io", "*.cloud.qdrant.io"],
+  "displayName": "Qdrant Cloud",
+  "description": "Managed Qdrant vector database. Create, resize, scale, upgrade, suspend and restart clusters with region and package pickers; manage database API keys, backups, backup schedules and restores, hybrid cloud environments and collections. Billed spend from Qdrant's metering, credits, quotas, cluster metrics, logs and alerts.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#DC244C\"/><path transform=\"translate(20,20) scale(2.5)\" fill=\"#FFFFFF\" d=\"m12 16.5 3.897-2.25v-4.5L12 7.5 8.103 9.75v4.5zM1.607 18 12 24l3.897-2.25v-4.5L12 19.5l-6.495-3.75v-7.5L12 4.5l6.495 3.75v15L22.393 21V6L12 0 1.607 6Z\"/></svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "Cloud Management Key",
+      "description": "In the Qdrant Cloud console open Access Management, Cloud Management Keys, and create a key. Give its role read and write access to clusters, backups, API keys and hybrid cloud, plus read:payment_information for costs and credits. This is not a database API key.",
+      "sensitive": true,
+      "placeholder": "Cloud Management Key from Access Management",
+      "helpLink": {
+        "label": "Create a Cloud Management Key",
+        "url": "https://cloud.qdrant.io/"
+      }
+    },
+    {
+      "key": "accountId",
+      "label": "Account",
+      "description": "The Qdrant Cloud account the key belongs to, listed from the key.",
+      "sensitive": false,
+      "placeholder": "8f4e8b4a-0000-0000-0000-000000000000",
+      "providerOptions": {
+        "dependsOn": ["apiKey"]
+      }
+    },
+    {
+      "key": "clusterHosts",
+      "providerHost": true,
+      "label": "Hybrid Cluster Endpoints",
+      "description": "Only needed behind a bastion, for hybrid cloud clusters, whose database endpoint is on your own host rather than cloud.qdrant.io. Pick those hosts so the bastion lets collection reads and edits through. Public addresses only.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "providerOptions": {
+        "dependsOn": ["apiKey", "accountId"],
+        "multiple": true
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3
+  },
+  "credits": {
+    "label": "Qdrant Cloud credits",
+    "topUpUrl": "https://cloud.qdrant.io/billing"
+  },
+  "quotas": {
+    "label": "Account quotas",
+    "increaseUrl": "https://qdrant.tech/documentation/support/"
+  },
+  "statusFeed": {
+    "url": "https://status.qdrant.io/index.json",
+    "format": "custom-json",
+    "statusPageUrl": "https://status.qdrant.io"
+  }
+}

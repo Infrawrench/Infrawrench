@@ -1,0 +1,152 @@
+import { HostServices, HttpHostServices, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join, len } from "std/str"
+import { finite } from "std/math"
+import { dict, includes } from "std/collections"
+import { makeApiConfig, linodeGetAll } from "./api"
+import { planCategory, regionalPrice } from "./pricing"
+import { knownRegions } from "./regions"
+
+export func linodePriceCatalogService() string {
+    return "linodes"
+}
+
+export func declaredRegionIds() string[] {
+    preferred := ["us-east", "eu-central"]
+    var all: string[] = []
+    for r in knownRegions() {
+        all.push(r.text("id"))
+    }
+    var out: string[] = []
+    for p in preferred {
+        if includes(all, p) { out.push(p) }
+    }
+    for id in all {
+        if !includes(preferred, id) { out.push(id) }
+    }
+    return out
+}
+
+export func linodeTypeToProduct(t: Json, regions: string[]) Json {
+    var prices: Json[] = []
+    for region in regions {
+        p := regionalPrice(t, region)
+        m := p.get("monthly")
+        h := p.get("hourly")
+        if m.kind() == "number" && finite(m.asNum()) {
+            prices.push(Json {
+                region,
+                rateType: "on-demand",
+                unit: "month",
+                amount: m.asNum(),
+                currency: "USD"
+            })
+        } else if h.kind() == "number" && finite(h.asNum()) {
+            prices.push(Json {
+                region,
+                rateType: "on-demand",
+                unit: "hour",
+                amount: h.asNum(),
+                currency: "USD"
+            })
+        }
+    }
+    if prices.length == 0 { return jsonValue(null) }
+
+    gpusVal := t.get("gpus")
+    gpus := gpusVal.kind() == "number" && finite(gpusVal.asNum()) && gpusVal.asNum() > 0 ? gpusVal.asNum() : 0
+
+    var netParts: string[] = []
+    trVal := t.get("transfer")
+    if trVal.kind() == "number" && finite(trVal.asNum()) && trVal.asNum() > 0 {
+        netParts.push("" + (trVal.asNum() / 1000) + " TB transfer")
+    }
+    noVal := t.get("network_out")
+    if noVal.kind() == "number" && finite(noVal.asNum()) && noVal.asNum() > 0 {
+        netParts.push("" + (noVal.asNum() / 1000) + " Gbps out")
+    }
+    network := join(netParts, ", ")
+
+    var specs = Json {}
+    vcpusVal := t.get("vcpus")
+    if vcpusVal.kind() == "number" && finite(vcpusVal.asNum()) {
+        specs = specs.set("vcpus", jsonValue(vcpusVal.asNum()))
+    }
+    memVal := t.get("memory")
+    if memVal.kind() == "number" && finite(memVal.asNum()) {
+        specs = specs.set("memoryGb", jsonValue(memVal.asNum() / 1024))
+    }
+    diskVal := t.get("disk")
+    if diskVal.kind() == "number" && finite(diskVal.asNum()) {
+        specs = specs.set("storageGb", jsonValue(diskVal.asNum() / 1024))
+    }
+    if gpus > 0 {
+        specs = specs.set("gpuCount", jsonValue(gpus))
+    }
+    if network != "" {
+        specs = specs.set("network", jsonValue(network))
+    }
+
+    id := t.text("id")
+    label := t.text("label") != "" ? t.text("label") : id
+    return Json {
+        sku: id,
+        name: label,
+        serviceId: linodePriceCatalogService(),
+        family: gpus > 0 ? "gpu" : "compute",
+        series: planCategory(t.text("class")),
+        specs,
+        prices,
+        estimate: Json {
+            resourceTypeId: "linode",
+            fields: Json { "type": id, region: "{region}" }
+        }
+    }
+}
+
+func normalizePriceCatalogProducts(products: Json[]) Json[] {
+    var out: Json[] = []
+    seen := dict<bool>()
+    for product in products {
+        if product.kind() != "object" { continue }
+        sku := product.text("sku")
+        if sku == "" || seen.has(sku) { continue }
+        var validPrices: Json[] = []
+        for p in product.rows("prices") {
+            amtVal := p.get("amount")
+            curr := p.text("currency")
+            reg := p.text("region")
+            if amtVal.kind() == "number" && finite(amtVal.asNum()) && amtVal.asNum() >= 0 && len(curr) == 3 && reg != "" {
+                validPrices.push(p)
+            }
+        }
+        if validPrices.length == 0 { continue }
+        seen.put(sku, true)
+        out.push(product.set("prices", jsonValue(validPrices)))
+    }
+    return out
+}
+
+export func fetchLinodePriceCatalogWith(cfg: Json, http: HttpHostServices, request: Json) Json {
+    if request.text("serviceId") != linodePriceCatalogService() {
+        return Json { ok: true, result: Json { products: [] } }
+    }
+    res := linodeGetAll(cfg, http, "/linode/types", "data", Json {}, Json {}, false)
+    if !res.flag("ok") { return res }
+    regions := declaredRegionIds()
+    var products: Json[] = []
+    for t in res.rows("items") {
+        prod := linodeTypeToProduct(t, regions)
+        if prod.present() { products.push(prod) }
+    }
+    return Json {
+        ok: true,
+        result: Json { products: normalizePriceCatalogProducts(products) }
+    }
+}
+
+export func fetchLinodePriceCatalog(request: Json, services: HostServices) Json {
+    http := httpOf(services)
+    cfg := makeApiConfig("", "", "")
+    return fetchLinodePriceCatalogWith(cfg, http, request)
+}

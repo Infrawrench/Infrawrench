@@ -1,0 +1,350 @@
+import { eprintln } from "std/io"
+import { includes, sorted } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { floor, min } from "std/math"
+import { toLower } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn } from "./auth"
+import { isoFromMillis } from "std/time"
+import { proxyAsk } from "./ci_base"
+import { completed, upsertCheck, Check } from "./ci_checks"
+import { findRow, rowsOrLog } from "./found"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+
+// Concurrency groups: which run of a repository goes ahead, which waits, and
+// which an newer one replaces. Also what the runners say a commit would run.
+
+const MOST_CORES = 4096
+
+export struct Resolved {
+    // {file, pipeline, group, cancelInProgress, platforms, cores}
+    entries: Json[]
+    // What each job asks to be lent.
+    access: Json[]
+    nothing: bool
+    // Why to try again later, or "".
+    retry: string
+}
+
+func texts(value: Json) Json[] {
+    var out: Json[] = []
+    if value.kind() == "array" { for one in value.list() { if one.kind() == "string" && one.asText() != "" { out.push(one) } } }
+    return out
+}
+
+func platformsOf(value: Json) string[] {
+    var out: string[] = []
+    for one in texts(value) { if one.asText() != "wasm" && !includes(out, one.asText()) { out.push(one.asText()) } }
+    return sorted(out, (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0)
+}
+
+func entriesFrom(answer: Json) Json[] {
+    var out: Json[] = []
+    for p in answer.rows("pipelines") {
+        if p.get("file").kind() == "string" {
+            group := p.get("concurrency").text("group")
+            var entry = Json {
+                file: p.text("file"),
+                pipeline: p.get("name").kind() == "string" ? p.text("name") : p.text("file"),
+                group: group != "" ? jsonValue(group) : jsonValue(null),
+                cancelInProgress: p.get("concurrency").flag("cancel-in-progress")
+            }
+            platforms := platformsOf(p.get("platforms"))
+            if platforms.length > 0 { entry = entry.set("platforms", jsonValue(platforms)) }
+            cores := p.num("cores")
+            if cores >= 1 && floor(cores) == cores { entry = entry.set("cores", jsonValue(min(cores, MOST_CORES))) }
+            out.push(entry)
+        }
+    }
+    return out
+}
+
+func textMap(value: Json) Json {
+    var out = Json {}
+    if value.kind() == "object" { for key in value.keys() { if value.get(key).kind() == "string" { out = out.set(key, value.get(key)) } } }
+    return out
+}
+
+func jobAccess(file: string, job: Json) Json {
+    var out = Json { pipeline: file, job: job.text("key") }
+    var connections: Json[] = []
+    if job.get("connections").kind() == "array" {
+        for c in job.rows("connections") {
+            if c.kind() == "string" { connections.push(Json { name: c.asText() }) }
+            if c.kind() == "object" && c.get("name").kind() == "string" {
+                connections.push(c.get("namespace").kind() == "string" ? Json { name: c.text("name"), namespace: c.text("namespace") } : Json { name: c.text("name") })
+            }
+        }
+    }
+    if connections.length > 0 { out = out.set("connections", jsonValue(connections)) }
+    keys := texts(job.get("ssh-keys"))
+    if keys.length > 0 { out = out.set("sshKeys", jsonValue(keys)) }
+    var resources = Json {}
+    asked := job.get("resources")
+    if asked.kind() == "object" { for name in asked.keys() { if asked.get(name).kind() == "array" { resources = resources.set(name, jsonValue(texts(asked.get(name)))) } } }
+    if resources.keys().length > 0 { out = out.set("resources", resources) }
+    envFrom := texts(job.get("env-from"))
+    if envFrom.length > 0 { out = out.set("envFrom", jsonValue(envFrom)) }
+    token := textMap(job.get("github-token"))
+    if token.keys().length > 0 { out = out.set("githubToken", token) }
+    file_ := job.get("env-file")
+    if file_.text("path") != "" {
+        var use = Json { path: file_.text("path") }
+        if file_.get("environment").kind() == "string" { use = use.set("environment", file_.get("environment")) }
+        vars := textMap(file_.get("vars"))
+        if vars.keys().length > 0 { use = use.set("vars", vars) }
+        out = out.set("envFile", use)
+    }
+    var paths: string[] = []
+    for p in texts(job.get("secret-files")) { if !includes(paths, p.asText()) { paths.push(p.asText()) } }
+    if paths.length > 0 { out = out.set("secretFiles", jsonValue(paths)) }
+    return job.get("cloud").kind() == "object" ? out.set("cloud", textMap(job.get("cloud"))) : out
+}
+
+func accessFrom(answer: Json) Json[] {
+    var out: Json[] = []
+    for p in answer.rows("pipelines") {
+        if p.get("file").kind() == "string" && p.get("jobs").kind() == "array" {
+            for job in p.rows("jobs") { if job.get("key").kind() == "string" { out.push(jobAccess(p.text("file"), job)) } }
+        }
+    }
+    return out
+}
+
+// Asks the runners to read the commit's pipelines, before anything runs.
+export func resolvePipelines(services: ApiServices, body: Json) Resolved {
+    var none: Json[] = []
+    reply := proxyAsk(services, "POST", "/v1/concurrency", body.encode())
+    status := reply.num("status")
+    if status == 0 { return Resolved { entries: none, access: none, nothing: false, retry: "The CI proxy did not answer: " + reply.text("error") } }
+    if status == 429 || status >= 500 { return Resolved { entries: none, access: none, nothing: false, retry: "The runners could not read the pipelines (" + status + ")." } }
+    if status < 200 || status >= 300 { return Resolved { entries: none, access: none, nothing: false, retry: "" } }
+    answer := readJson(reply.text("body"))
+    empty := answer.get("pipelines").kind() == "array" && answer.rows("pipelines").length == 0 && answer.get("invalid").kind() == "array" && answer.rows("invalid").length == 0
+    return Resolved { entries: entriesFrom(answer), access: accessFrom(answer), nothing: empty, retry: "" }
+}
+
+// The body with what its live pipelines need of a runner.
+export func withPlatforms(body: Json, entries: Json[]) Json {
+    var platforms: Json[] = []
+    var cores = 0
+    for e in entries {
+        if !e.flag("cancelled") {
+            for p in e.rows("platforms") { platforms.push(p) }
+            cores = cores + e.num("cores")
+        }
+    }
+    all := platformsOf(jsonValue(platforms))
+    out := all.length > 0 ? body.set("platforms", jsonValue(all)) : body
+    return cores > 0 ? out.set("cores", jsonValue(min(cores, MOST_CORES))) : out
+}
+
+export func entriesOf(row: Json) Json[] {
+    held := jsonColumn(row, "concurrency")
+    var none: Json[] = []
+    return held.kind() == "array" ? held.list() : none
+}
+
+// A fork's pull request shares groups only with itself.
+func scopeOf(row: Json) string { return row.flag("from_fork") || row.num("from_fork") == 1 ? "fork:pull/" + row.num("pull_number") + ":" : "" }
+
+// Each live group a run holds, and whether it cancels what is in progress.
+func groupsOf(entries: Json[], scope: string) Json {
+    var out = Json {}
+    for e in entries {
+        if e.text("group") != "" && !e.flag("cancelled") {
+            key := scope + toLower(e.text("group"))
+            out = out.set(key, jsonValue(out.flag(key) || e.flag("cancelInProgress")))
+        }
+    }
+    return out
+}
+
+export struct Decision {
+    // "admit", "wait" or "superseded".
+    outcome: string
+    group: string
+    dropWaiting: string[]
+    // {runId, files}: pipelines of an older run this one replaces.
+    cancel: Json[]
+}
+
+// `runs` are the repository's live runs, oldest first, this one among them.
+export func decide(selfId: string, entries: Json[], runs: Json[]) Decision {
+    var none: string[] = []
+    var noCancel: Json[] = []
+    out := Decision { outcome: "admit", group: "", dropWaiting: none, cancel: noCancel }
+    var scope = ""
+    for run in runs { if run.text("id") == selfId { scope = scopeOf(run) } }
+    mine := groupsOf(entries, scope)
+    if mine.keys().length == 0 { return out }
+    var newer = false
+    for run in runs {
+        if run.text("id") == selfId {
+            newer = true
+        } else {
+            theirs := groupsOf(entriesOf(run), scopeOf(run))
+            var shared: string[] = []
+            for key in theirs.keys() { if includes(mine.keys(), key) { shared.push(key) } }
+            if shared.length > 0 {
+                first := shared[0].slice(scope.length)
+                if newer { return Decision { outcome: "superseded", group: first, dropWaiting: none, cancel: noCancel } }
+                if run.text("status") == "pending" {
+                    out.dropWaiting.push(run.text("id"))
+                } else {
+                    var files: string[] = []
+                    for e in entriesOf(run) {
+                        key := scopeOf(run) + toLower(e.text("group"))
+                        if e.text("group") != "" && !e.flag("cancelled") && includes(shared, key) && mine.flag(key) { files.push(e.text("file")) }
+                    }
+                    if files.length > 0 { out.cancel.push(Json { runId: run.text("id"), files }) }
+                    for key in shared { if !mine.flag(key) && out.outcome == "admit" {
+                        out.outcome = "wait"
+                        out.group = key.slice(scope.length)
+                    } }
+                }
+            }
+        }
+    }
+    return out
+}
+
+export func sendCancel(services: ApiServices, proxyRunId: string, files: string[]) bool {
+    status := proxyAsk(services, "POST", "/v1/runs/" + encodeUrlComponent(proxyRunId) + "/cancel", (files.length > 0 ? Json { pipelines: files } : Json {}).encode()).num("status")
+    return status > 0 && status < 500
+}
+
+// In a transaction, so a change made meanwhile is not lost.
+func markSent(services: ApiServices, id: string, files: string[]) void {
+    problem := together(services.db, (batch: Batch) => {
+        takeTurn(batch, "ci-cancel:" + id)
+        for row in rowsIn(batch, "SELECT concurrency FROM ci_runs WHERE id = $1", [jsonValue(id)]) {
+            var next: Json[] = []
+            for e in entriesOf(row) { next.push(includes(files, e.text("file")) ? e.set("cancelSent", jsonValue(true)) : e) }
+            changeIn(batch, "UPDATE ci_runs SET concurrency = $1 WHERE id = $2", [jsonValue(jsonValue(next).encode()), jsonValue(id)])
+        }
+    })
+    if problem != "" { eprintln("[ci] could not note the cancels of run " + id + ": " + problem) }
+}
+
+// Sends again any cancel the runner has not taken.
+export func resendCancels(services: ApiServices, row: Json) void {
+    if row.text("status") != "running" || row.text("proxy_run_id") == "" { return }
+    var none: string[] = []
+    if row.text("cancel_requested_at") != "" && row.text("cancel_sent_at") == "" {
+        if sendCancel(services, row.text("proxy_run_id"), none) {
+            _kept := rowsOrLog(services.db, "ci", "UPDATE ci_runs SET cancel_sent_at = $1 WHERE id = $2", [jsonValue(isoFromMillis(currentMillis(services))), jsonValue(row.text("id"))])
+        }
+        return
+    }
+    var files: string[] = []
+    for e in entriesOf(row) { if e.flag("cancelled") && !e.flag("cancelSent") { files.push(e.text("file")) } }
+    if files.length > 0 && sendCancel(services, row.text("proxy_run_id"), files) { markSent(services, row.text("id"), files) }
+}
+
+struct Applied {
+    outcome: string
+    waiting: Json
+    // {row, reason}
+    ended: Json[]
+    // {id, proxyRunId, files}
+    cancel: Json[]
+}
+
+// Whether a run may start now. `entries` null means the ones it already has.
+export func admitRun(services: ApiServices, row: Json, given: Json) bool {
+    id := row.text("id")
+    var ended: Json[] = []
+    var cancel: Json[] = []
+    done := Applied { outcome: "gone", waiting: Json {}, ended, cancel }
+    now := isoFromMillis(currentMillis(services))
+    problem := together(services.db, (batch: Batch) => {
+        takeTurn(batch, "ci-concurrency:" + row.num("installation_id") + ":" + toLower(row.text("repo_full_name")))
+        runs := rowsIn(batch, "SELECT * FROM ci_runs WHERE installation_id = $1 AND lower(repo_full_name) = $2 AND status IN ('queued', 'pending', 'running') AND (concurrency IS NOT NULL OR id = $3) ORDER BY created_at, id", [jsonValue(row.num("installation_id")), jsonValue(toLower(row.text("repo_full_name"))), jsonValue(id)])
+        var self = Json {}
+        for run in runs { if run.text("id") == id { self = run } }
+        if self.text("status") == "queued" || self.text("status") == "pending" {
+            entries := given.kind() == "array" ? given.list() : entriesOf(self)
+            held := jsonValue(jsonValue(entries).encode())
+            decision := decide(id, entries, runs)
+            done.outcome = decision.outcome
+            for other in decision.dropWaiting {
+                reason := "A newer run joined its concurrency group, and only the newest waits."
+                for gone in rowsIn(batch, "UPDATE ci_runs SET status = 'cancelled', status_reason = $1, finished_at = $2, updated_at = $2 WHERE id = $3 AND status = 'pending' RETURNING *", [jsonValue(reason), jsonValue(now), jsonValue(other)]) { done.ended.push(Json { row: gone, reason }) }
+            }
+            for one in decision.cancel {
+                var files: string[] = []
+                for f in one.rows("files") { files.push(f.asText()) }
+                for run in runs {
+                    if run.text("id") == one.text("runId") {
+                        var next: Json[] = []
+                        var live = false
+                        var group = ""
+                        for e in entriesOf(run) {
+                            hit := includes(files, e.text("file"))
+                            if hit && group == "" { group = e.text("group") }
+                            if !hit && !e.flag("cancelled") { live = true }
+                            next.push(hit ? e.merge(Json { cancelled: true, cancelSent: false }) : e)
+                        }
+                        text := jsonValue(jsonValue(next).encode())
+                        if run.text("status") == "queued" && !live {
+                            reason := "Cancelled by a newer run of its concurrency group `" + group + "`."
+                            for gone in rowsIn(batch, "UPDATE ci_runs SET status = 'cancelled', status_reason = $1, concurrency = $2, finished_at = $3, updated_at = $3 WHERE id = $4 AND status = 'queued' RETURNING *", [jsonValue(reason), text, jsonValue(now), jsonValue(run.text("id"))]) { done.ended.push(Json { row: gone, reason }) }
+                        } else {
+                            changeIn(batch, "UPDATE ci_runs SET concurrency = $1, updated_at = $2 WHERE id = $3", [text, jsonValue(now), jsonValue(run.text("id"))])
+                            if run.text("status") == "running" && run.text("proxy_run_id") != "" { done.cancel.push(Json { id: run.text("id"), proxyRunId: run.text("proxy_run_id"), files }) }
+                        }
+                    }
+                }
+            }
+            if decision.outcome == "superseded" {
+                reason := "A newer run of its concurrency group `" + decision.group + "` went ahead."
+                for gone in rowsIn(batch, "UPDATE ci_runs SET status = 'cancelled', status_reason = $1, concurrency = $2, finished_at = $3, updated_at = $3 WHERE id = $4 RETURNING *", [jsonValue(reason), held, jsonValue(now), jsonValue(id)]) { done.ended.push(Json { row: gone, reason }) }
+            } else {
+                if decision.outcome == "wait" {
+                    reason := "Waiting for its concurrency group `" + decision.group + "`, which an older run holds."
+                    for kept in rowsIn(batch, "UPDATE ci_runs SET status = 'pending', status_reason = $1, concurrency = $2, updated_at = $3 WHERE id = $4 RETURNING *", [jsonValue(reason), held, jsonValue(now), jsonValue(id)]) { done.waiting = kept }
+                } else {
+                    changeIn(batch, "UPDATE ci_runs SET status = 'queued', status_reason = NULL, concurrency = $1, next_attempt_at = CASE WHEN status = 'pending' THEN $2 ELSE next_attempt_at END, updated_at = $3 WHERE id = $4", [held, jsonValue(now), jsonValue(now), jsonValue(id)])
+                }
+            }
+        }
+    })
+    if problem != "" {
+        eprintln("[ci] admitting run " + id + " failed: " + problem)
+        return false
+    }
+    for one in done.ended { upsertCheck(services, one.get("row"), completed("cancelled", "Cancelled", one.text("reason"))) }
+    for one in done.cancel {
+        var files: string[] = []
+        for f in one.rows("files") { files.push(f.asText()) }
+        if sendCancel(services, one.text("proxyRunId"), files) { markSent(services, one.text("id"), files) }
+    }
+    if done.waiting.text("id") != "" { upsertCheck(services, done.waiting, Check { status: "queued", conclusion: "", title: "Waiting for its concurrency group", summary: done.waiting.text("status_reason") }) }
+    return done.outcome == "admit"
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func held(id: string, status: string, group: string, cancels: bool) Json {
+        return Json { id, status, concurrency: [Json { file: id + ".yml", group, cancelInProgress: cancels }] }
+    }
+
+    [test]
+    func an_older_run_is_waited_for_or_replaced_and_a_newer_one_wins() {
+        old := held("a", "running", "Deploy", false)
+        me := held("b", "queued", "deploy", false)
+        assertEq(decide("b", entriesOf(me), [old, me]).outcome, "wait")
+        eager := held("b", "queued", "deploy", true)
+        replaced := decide("b", entriesOf(eager), [old, eager])
+        assertEq(replaced.outcome + " " + replaced.cancel[0].encode(), "admit {\"runId\":\"a\",\"files\":[\"a.yml\"]}")
+        assertEq(decide("a", entriesOf(old), [old, me]).outcome, "superseded")
+        waiting := decide("b", entriesOf(me), [held("a", "pending", "deploy", false), me])
+        assertEq(waiting.outcome + " " + waiting.dropWaiting.length, "admit 1")
+        fork := me.set("from_fork", jsonValue(true)).set("pull_number", jsonValue(4))
+        assertEq(decide("b", entriesOf(fork), [old, fork]).outcome, "admit")
+    }
+}

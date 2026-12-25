@@ -1,0 +1,350 @@
+import { Plugin, PluginClient, ClientReply, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { Dict, dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { max, min, round } from "std/math"
+import { findMatches } from "std/regex"
+import { toLower, trim } from "std/str"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, timeOrNull } from "./auth"
+import { rowsOrLog } from "./found"
+import { Spread, spreads } from "./metrics"
+import { accountPlugin, withAccount } from "./provider_call"
+
+// Waste a provider's own rules can see: things nothing uses, and machines far
+// bigger than their work.
+
+const WINDOW_DAYS = 14
+const DAY_MS = 86400000
+// Three days of minutes, or there is too little to judge by.
+const LEAST_SAMPLES = 4320
+const CPU_BELOW = 20
+const MEMORY_BELOW = 40
+const FILL = 0.7
+
+func round2(v: number) number { return round(v * 100) / 100 }
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func plain(v: Json) string { return !v.present() || v.kind() == "null" ? "" : (v.kind() == "string" ? v.asText() : v.encode()) }
+
+// Why nothing uses a resource, by the rule its type declares, or "".
+export func orphanReason(rule: Json, fields: Json) string {
+    conditions := rule.rows("conditions")
+    if conditions.length == 0 { return "" }
+    for c in conditions {
+        actual := plain(fields.get(c.text("fieldKey")))
+        if c.text("when") == "empty" {
+            if actual != "" { return "" }
+            continue
+        }
+        held := fields.get(c.text("fieldKey"))
+        if !held.present() || held.kind() == "null" { return "" }
+        same := toLower(actual) == toLower(c.text("value"))
+        if same != (c.text("when") == "equals") { return "" }
+    }
+    return rule.text("reason")
+}
+
+export func typeOf(plugin: Plugin, typeId: string) Json {
+    for t in plugin.resourceTypes { if t.text("id") == typeId { return t } }
+    return Json {}
+}
+
+export func simpleFields(fields: Json) Json {
+    var out = Json {}
+    for k in fields.keys() { if includes(["string", "number", "boolean"], fields.get(k).kind()) { out = out.set(k, fields.get(k)) } }
+    return out
+}
+
+func tidied(written: Json[]) Json {
+    var commands: Json[] = []
+    var blanks: Json[] = []
+    for c in written {
+        if c.text("tool") == "" || trim(c.text("command")) == "" || c.get("description").kind() != "string" || commands.length >= 12 { continue }
+        var one = Json { tool: c.text("tool"), command: c.text("command"), description: c.text("description"), destructive: c.flag("destructive") }
+        if c.rows("placeholders").length > 0 { one = one.set("placeholders", c.get("placeholders")) }
+        commands.push(one)
+        for p in c.rows("placeholders") {
+            var known = false
+            for b in blanks { if b.text("name") == p.text("name") { known = true } }
+            if !known { blanks.push(p) }
+        }
+    }
+    return Json { commands, placeholders: blanks, iac: jsonValue(null) }
+}
+
+// The commands that fix a finding, as the provider writes them.
+export func fixFor(plugin: Plugin, finding: Json) Json {
+    if plugin.remediationCommands == null { return tidied([]) }
+    write := plugin.remediationCommands
+    return tidied(write(finding))
+}
+
+// The same for a wasted seat.
+export func seatFix(plugin: Plugin, seat: Json, finding: Json) Json {
+    if plugin.seatRemediationCommands == null { return tidied([]) }
+    write := plugin.seatRemediationCommands
+    var who = Json { targetSeatType: finding.get("targetSeatType").present() ? finding.get("targetSeatType") : jsonValue(null) }
+    for key in ["memberId", "seatKey", "email", "login", "name", "seatType", "context"] { who = who.set(key, seat.get(key)) }
+    return tidied(write(Json { reason: finding.get("kind"), seat: who }))
+}
+
+// Too big --------------------------------------------------------------------
+
+struct Use {
+    cpu: number
+    // -1 when the provider keeps no memory readings.
+    memory: number
+}
+
+func percent(v: number) number { return min(100, max(0, v)) }
+
+func familyOf(pattern: string, size: string) string {
+    if pattern == "" { return "" }
+    found := findMatches(pattern, "", size).list()
+    if found.length == 0 { return "" }
+    var parts: Json[] = []
+    for i, g := range found[0].list() { if i > 0 { parts.push(g) } }
+    return jsonValue(parts).encode()
+}
+
+func priced(size: Json) bool { return size.get("priceMonthly").kind() == "number" }
+
+// The cheapest size that still leaves room for the busiest moments, or an
+// empty value when this one should be left alone.
+export func smallerSize(current: Json, sizes: Json[], cpu: number, memory: number, region: string, diskGb: number, pattern: string) Json {
+    if current.num("vcpus") <= 0 || current.num("memoryMb") <= 0 || cpu >= CPU_BELOW || memory >= MEMORY_BELOW { return Json {} }
+    family := familyOf(pattern, current.text("id"))
+    leastDisk := diskGb > 0 ? diskGb : current.num("diskGb")
+    var best = Json {}
+    for s in sizes {
+        cores := s.num("vcpus")
+        ram := s.num("memoryMb")
+        price := s.num("priceMonthly")
+        if s.text("id") == current.text("id") || cores <= 0 || ram <= 0 || cores > current.num("vcpus") || ram > current.num("memoryMb") { continue }
+        if cores == current.num("vcpus") && ram == current.num("memoryMb") { continue }
+        if !priced(s) || price <= 0 || (priced(current) && price >= current.num("priceMonthly")) { continue }
+        if family != "" && familyOf(pattern, s.text("id")) != family { continue }
+        if region != "" && s.get("availableFor").kind() == "array" {
+            var sold = false
+            for r in s.get("availableFor").list() { if r.asText() == region { sold = true } }
+            if !sold { continue }
+        }
+        // A disk never shrinks, so neither may the one that comes with the size.
+        if s.get("diskGb").kind() == "number" && leastDisk > 0 && s.num("diskGb") < leastDisk { continue }
+        if cpu * current.num("vcpus") / cores > FILL * 100 { continue }
+        if memory >= 0 {
+            if memory / 100 * current.num("memoryMb") > FILL * ram { continue }
+        } else if ram < current.num("memoryMb") / 2 { continue }
+        b := best.num("priceMonthly")
+        if best.text("id") == "" || price < b || (price == b && (cores < best.num("vcpus") || (cores == best.num("vcpus") && ram < best.num("memoryMb")))) { best = s }
+    }
+    return best
+}
+
+func summary(s: Json) Json { return Json { id: s.text("id"), label: s.text("label"), vcpus: s.num("vcpus"), memoryMb: s.num("memoryMb"), priceMonthly: priced(s) ? s.get("priceMonthly") : jsonValue(null) } }
+
+func stopped(kind: Json, fields: Json) bool {
+    life := kind.get("lifecycle")
+    if life.text("statusFieldKey") == "" { return false }
+    now := toLower(plain(fields.get(life.text("statusFieldKey"))))
+    for v in life.get("stoppedValues").list() { if toLower(v.asText()) == now { return true } }
+    return false
+}
+
+// The sizes an account can choose from in a region, with that region's prices.
+func sizesFor(services: ApiServices, orgId: string, accountId: string, typeId: string, declared: Json, region: string) Json[] {
+    said := withAccount(services, orgId, accountId, (_plugin: Plugin, client: PluginClient) => {
+        var none: Json[] = []
+        if client.getCreateConfig == null { return ClientReply.Ok(jsonValue(none)) }
+        config := client.getCreateConfig
+        offered := config(typeId, jsonValue(null))
+        if !replyOk(offered) { return offered }
+        key := declared.text("createSizeFieldKey") != "" ? declared.text("createSizeFieldKey") : declared.text("sizeFieldKey")
+        var sizes: Json[] = []
+        for f in replyJson(offered).rows("fields") { if f.text("key") == key && f.text("kind") == "size-picker" { sizes = f.rows("sizes") } }
+        if sizes.length == 0 || client.getCreateSizePricing == null { return ClientReply.Ok(jsonValue(sizes)) }
+        price := client.getCreateSizePricing
+        var wanted: Json[] = []
+        for s in sizes { wanted.push(Json { id: s.text("id"), vcpus: s.num("vcpus"), memoryMb: s.num("memoryMb") }) }
+        given := Json { sizes: wanted }
+        prices := price(typeId, region != "" ? given.set("regionId", region) : given)
+        if !replyOk(prices) {
+            eprintln("[rightsizing] prices for account " + accountId + ": " + replyError(prices))
+            return ClientReply.Ok(jsonValue(sizes))
+        }
+        var out: Json[] = []
+        for s in sizes {
+            found := replyJson(prices).get(s.text("id"))
+            out.push(found.kind() == "number" ? s.set("priceMonthly", found) : s)
+        }
+        return ClientReply.Ok(jsonValue(out))
+    })
+    // One account's broken credentials cost only its own rows.
+    if !replyOk(said) { eprintln("[rightsizing] sizes for account " + accountId + ": " + replyError(said)) }
+    return replyOk(said) ? replyJson(said).list() : []
+}
+
+func accountsOf(services: ApiServices, orgId: string) Dict<Json> {
+    out := dict<Json>()
+    for a in rowsOrLog(services.db, "savings", "SELECT id, display_name, plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)]) { out.put(a.text("id"), a) }
+    return out
+}
+
+// Rows grouped by account, everything in name order.
+export func byAccount(accounts: Dict<Json>, items: Json[], nameOf: (pluginId: string) => string) Json[] {
+    groups := dict<Json[]>()
+    for item in items {
+        id := item.text("accountId")
+        var list = groups.getOr(id, [])
+        list.push(item.dropKey("accountId"))
+        groups.put(id, list)
+    }
+    var out: Json[] = []
+    for id in groups.keys() {
+        account := accounts.getOr(id, Json {})
+        rows := sorted(groups.getOr(id, []), (a: Json, b: Json) => {
+            kind := compareLabels(a.text("resourceTypeName"), b.text("resourceTypeName"))
+            return kind != 0 ? kind : compareLabels(a.text("displayName"), b.text("displayName"))
+        })
+        out.push(Json { accountId: id, accountName: account.text("display_name"), pluginId: account.text("plugin_id"), pluginName: nameOf(account.text("plugin_id")), resources: rows })
+    }
+    return sorted(out, (a: Json, b: Json) => compareLabels(a.text("accountName"), b.text("accountName")))
+}
+
+// Machines whose busiest moments would fit a smaller, cheaper size. `carbon`
+// says what the change saves: { currentMonthlyKgCo2e, monthlyKgCo2eSaving }.
+export func oversized(services: ApiServices, orgId: string, carbon: (grid: string, region: string, now: number, after: number) => Json) Json[] {
+    accounts := accountsOf(services, orgId)
+    kinds := dict<Json>()
+    var candidates: Json[] = []
+    wanted := dict<string[]>()
+    for r in rowsOrLog(services.db, "savings", "SELECT id, plugin_id, resource_type_id, account_id, display_name, external_id, fields_json, last_synced_at FROM resources WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)]) {
+        key := r.text("plugin_id") + "/" + r.text("resource_type_id")
+        if !kinds.has(key) {
+            declaredKind := match accountPlugin(services, r.text("plugin_id")) {
+                p: Plugin => typeOf(p, r.text("resource_type_id")),
+                _ => Json {},
+            }
+            kinds.put(key, declaredKind)
+        }
+        kind := kinds.getOr(key, Json {})
+        declared := kind.get("rightsizing")
+        if declared.text("sizeFieldKey") == "" || !accounts.has(r.text("account_id")) || stopped(kind, jsonColumn(r, "fields_json")) { continue }
+        candidates.push(r)
+        for label in [declared.get("cpuMetric").text("seriesLabel"), declared.get("memoryMetric").text("seriesLabel")] {
+            if label == "" { continue }
+            var ids = wanted.getOr(label, [])
+            ids.push(r.text("id"))
+            wanted.put(label, ids)
+        }
+    }
+    until := currentMillis(services)
+    readings := dict<Spread>()
+    for label in wanted.keys() {
+        found := spreads(services.db, orgId, label, wanted.getOr(label, []), until - WINDOW_DAYS * DAY_MS, until)
+        for id in found.keys() { readings.put(label + "\n" + id, found.getOr(id, Spread { low: 0, high: 0, samples: 0 })) }
+    }
+    offered := dict<Json[]>()
+    nothing := Spread { low: 0, high: 0, samples: 0 }
+    var out: Json[] = []
+    for r in candidates {
+        kind := kinds.getOr(r.text("plugin_id") + "/" + r.text("resource_type_id"), Json {})
+        declared := kind.get("rightsizing")
+        fields := jsonColumn(r, "fields_json")
+        id := r.text("id")
+        read := (label: string) => readings.getOr(label + "\n" + id, nothing)
+        cpuRead := read(declared.get("cpuMetric").text("seriesLabel"))
+        cpu := percent(cpuRead.high * (declared.get("cpuMetric").text("scale") == "fraction" ? 100 : 1))
+        sizeId := plain(fields.get(declared.text("sizeFieldKey")))
+        if cpuRead.samples < LEAST_SAMPLES || cpu >= CPU_BELOW || sizeId == "" { continue }
+        region := declared.text("regionFieldKey") != "" ? plain(fields.get(declared.text("regionFieldKey"))) : ""
+        place := r.text("account_id") + "\n" + r.text("resource_type_id") + "\n" + region
+        if !offered.has(place) { offered.put(place, sizesFor(services, orgId, r.text("account_id"), r.text("resource_type_id"), declared, region)) }
+        sizes := offered.getOr(place, [])
+        var current = Json {}
+        for s in sizes { if s.text("id") == sizeId { current = s } }
+        var memory = -1
+        how := declared.get("memoryMetric")
+        memoryRead := read(how.text("seriesLabel"))
+        capacity := current.num("memoryMb") * 1048576
+        if how.text("seriesLabel") != "" && memoryRead.samples > 0 {
+            if how.text("interpretation") == "percent" { memory = percent(memoryRead.high) }
+            // Memory is fullest when the least of it is free.
+            if capacity > 0 && how.text("interpretation") == "used-bytes" { memory = percent(memoryRead.high / capacity * 100) }
+            if capacity > 0 && how.text("interpretation") == "available-bytes" { memory = percent((capacity - memoryRead.low) / capacity * 100) }
+        }
+        best := smallerSize(current, sizes, cpu, memory, region, fields.num(declared.text("diskFieldKey")), declared.text("sizeFamilyPattern"))
+        if best.text("id") == "" { continue }
+        fix := match accountPlugin(services, r.text("plugin_id")) {
+            p: Plugin => fixFor(p, Json {
+                kind: "oversized",
+                resource: Json { resourceTypeId: r.text("resource_type_id"), displayName: r.text("display_name"), externalId: orNull(r.text("external_id")), fields: simpleFields(fields) },
+                sizeFieldKey: declared.text("sizeFieldKey"),
+                currentSize: sizeId,
+                targetSize: best.text("id"),
+                region: orNull(region)
+            }),
+            _ => Json {},
+        }
+        saved := carbon(kind.get("carbon").text("grid") != "" ? kind.get("carbon").text("grid") : r.text("plugin_id"), region, current.num("vcpus"), best.num("vcpus"))
+        out.push(Json {
+            accountId: r.text("account_id"),
+            id,
+            pluginId: r.text("plugin_id"),
+            resourceTypeId: r.text("resource_type_id"),
+            resourceTypeName: kind.text("displayName"),
+            displayName: r.text("display_name"),
+            externalId: orNull(r.text("external_id")),
+            sizeFieldKey: declared.text("sizeFieldKey"),
+            region: orNull(region),
+            currentSize: summary(current),
+            recommendedSize: summary(best),
+            cpuP95: round2(cpu),
+            memoryP95: memory >= 0 ? jsonValue(round2(memory)) : jsonValue(null),
+            memoryMeasured: memory >= 0,
+            projectedCpuP95: round2(cpu * current.num("vcpus") / best.num("vcpus")),
+            currency: declared.text("priceCurrency") != "" ? declared.text("priceCurrency") : "USD",
+            monthlySaving: priced(current) ? jsonValue(round2(current.num("priceMonthly") - best.num("priceMonthly"))) : jsonValue(null),
+            currentMonthlyKgCo2e: saved.get("currentMonthlyKgCo2e"),
+            monthlyKgCo2eSaving: saved.get("monthlyKgCo2eSaving"),
+            resizeNote: orNull(declared.text("resizeNote")),
+            lastSyncedAt: timeOrNull(r, "last_synced_at"),
+            remediation: fix
+        })
+    }
+    return out
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_rule_needs_all_its_conditions() {
+        rule := Json { conditions: [Json { fieldKey: "server", when: "empty" }, Json { fieldKey: "state", when: "not-equals", value: "Creating" }], reason: "Unused" }
+        assertEq(orphanReason(rule, Json { server: "", state: "ready" }), "Unused")
+        assertEq(orphanReason(rule, Json { server: jsonValue(null), state: "creating" }), "")
+        assertEq(orphanReason(rule, Json { server: 7, state: "ready" }), "")
+        // Unknown is not the same as different.
+        assertEq(orphanReason(rule, Json {}), "")
+        assertEq(orphanReason(Json {}, Json {}), "")
+    }
+
+    func size(id: string, vcpus: number, memoryMb: number, priceMonthly: number) Json { return Json { id, label: id, vcpus, memoryMb, priceMonthly, diskGb: 40 } }
+
+    [test]
+    func a_smaller_size_keeps_room_to_spare() {
+        big := size("a-8", 8, 16384, 80)
+        sizes := [big, size("a-1", 1, 2048, 10), size("a-2", 2, 8192, 20), size("b-2", 2, 8192, 5), size("a-4", 4, 8192, 40)]
+        pick := (cpu: number, memory: number) => smallerSize(big, sizes, cpu, memory, "", 0, "^([a-z]+)-").text("id")
+        assertEq(pick(10, -1), "a-2")
+        // 19% of eight cores is 76% of two.
+        assertEq(pick(19, -1), "a-4")
+        assertEq(pick(25, -1), "")
+        assertEq(pick(5, 10), "a-2")
+        assertEq(pick(5, 5), "a-1")
+        assertEq(smallerSize(big, sizes, 5, 5, "", 80, "^([a-z]+)-").text("id"), "")
+    }
+}

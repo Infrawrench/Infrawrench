@@ -1,0 +1,93 @@
+import { readJson, indexBy, jsonValue } from "std/json"
+import { map, includes } from "std/collections"
+import { join, toLower, trimEndChars, startsWith, stripPrefix } from "std/str"
+import { findMatches } from "std/regex"
+import { strings, textOr } from "../records"
+import { checkTypes, defaultLevels, scoreLimits } from "./definitions"
+
+export func levelKey(name: string, taken: string[]) string {
+    // Keep literal dashes alongside the separators generated for punctuation.
+    // Trimming only the ends preserves the keys stored by the desktop editor.
+    var parts: string[] = []
+    for item in findMatches("[a-z0-9_-]+","",toLower(name)).list() {
+        parts.push(item.at(0).asText())
+    }
+    var stem = trimEndChars(join(parts,"-"),"-")
+    for startsWith(stem,"-") { stem = stripPrefix(stem,"-") }
+    base := textOr(stem,"level")
+    if !includes(taken,base) { return base }
+    var n = 2
+    for includes(taken,base + "-" + n) { n = n + 1 }
+    return base + "-" + n
+}
+
+export func defaultParams(definition: Json) Json {
+    var params = Json {}
+    for item in definition.rows("params") {
+        params = params.set(item.text("key"),item.get("default"))
+    }
+    return params
+}
+
+func listDraft(value: Json) Json {
+    if value.kind() != "array" { return jsonValue(null) }
+    for entry in value.list() {
+        if entry.kind() != "string" { return jsonValue(null) }
+    }
+    return jsonValue(join(strings(value.list()),", "))
+}
+
+func checkDraft(check: Json, definition: Json) Json {
+    schema := indexBy(definition.rows("params"),"key")
+    var params = Json {}
+    for key in check.get("params").keys() {
+        value := check.get("params").get(key)
+        kind := schema.get(key).text("kind")
+        if kind == "string_list" { params = params.set(key,listDraft(value)) }
+        else if kind == "number" { params = params.set(key,value.asText()) }
+        else { params = params.set(key,value) }
+    }
+    return check.merge(Json { weight: check.text("weight"), params })
+}
+
+export func scorecardDraft(raw: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    existing := data.get("card")
+    schema := checkTypes()
+    var definitions: Json[] = []
+    var defaults: Json[] = []
+    for def in schema {
+        check := Json {
+            id: def.get("type"), "type": def.get("type"), name: null,
+            weight: def.get("defaultWeight"), params: defaultParams(def)
+        }
+        defaults.push(check)
+        definitions.push(def.set("initial",checkDraft(check,def)))
+    }
+    draft := existing.present() ? existing : Json {
+        name: "", description: "Ownership, reliability, recoverability, security and cost basics for every service.",
+        checks: defaults, levels: defaultLevels(), applicableTiers: [], enabled: true, alertOnLevelDrop: true
+    }
+    byType := indexBy(schema,"type")
+    checks := map(draft.rows("checks"),(c: Json) => checkDraft(c,byType.get(c.text("type"))))
+    levels := map(draft.rows("levels"),(level: Json) => level.set("minScore",level.text("minScore")))
+    return Json {
+        name: draft.get("name"), description: draft.get("description"), enabled: draft.get("enabled"),
+        alertOnLevelDrop: draft.get("alertOnLevelDrop"), applicableTiers: strings(draft.rows("applicableTiers")),
+        levels, checks, definitions, limits: scoreLimits()
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func derived_level_keys_preserve_literal_dashes_and_trim_only_outer_separators() {
+        var emptyTaken: string[] = []
+        assertEq(levelKey("--- Gold -- tier! --", emptyTaken), "gold----tier")
+        assertEq(levelKey("Gold / Tag 2", ["gold-tag-2", "gold-tag-2-2"]), "gold-tag-2-3")
+        assertEq(levelKey(" -- / -- ", ["level"]), "level-2")
+    }
+}

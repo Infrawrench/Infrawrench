@@ -1,0 +1,215 @@
+import { jsonValue } from "std/json"
+import { split, trim, stripPrefix, toLower, len, substring, contains } from "std/str"
+import { finite, parseNumber } from "std/math"
+import {
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+import { tAclRule, tAclRole, tAclUser, tSubscription, tDatabase } from "./constants"
+import { parseRuleSpec } from "./mappers"
+
+func slug(name: string) string {
+    lower := toLower(name)
+    var out = ""
+    var pendingSep = false
+    var i = 0
+    n := len(lower)
+    for i < n {
+        ch := substring(lower, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyz0123456789", ch) {
+            if pendingSep && out != "" { out = out + "_" }
+            out = out + ch
+            pendingSep = false
+        } else {
+            pendingSep = true
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func numFromField(fields: Json, key: string) Json {
+    v := fields.get(key)
+    if v.kind() == "number" && finite(v.asNum()) { return v }
+    if v.kind() == "string" && trim(v.asText()) != "" {
+        n := parseNumber(v.asText())
+        if finite(n) { return jsonValue(n) }
+    }
+    return jsonValue(null)
+}
+
+export func mapRedisCloudTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+    ext := resource.text("externalId")
+
+    if typeId == tAclRule() {
+        if fields.get("isDefault").kind() == "boolean" && fields.flag("isDefault") {
+            return jsonValue(null)
+        }
+        rule := fieldString(fields, "rule")
+        if rule == "" { return jsonValue(null) }
+        var resObj = Json {
+            "type": "rediscloud_acl_rule",
+            name,
+            attributes: Json {
+                name: tfStr(name),
+                rule: tfStr(rule)
+            }
+        }
+        if ext != "" { resObj = resObj.set("importId", jsonValue(ext)) }
+        return Json { resource: resObj }
+    }
+
+    if typeId == tAclRole() {
+        spec := parseRuleSpec(fields.get("ruleSpec"))
+        if spec.length == 0 { return jsonValue(null) }
+        var rules: Json[] = []
+        for r in spec {
+            var dbs: Json[] = []
+            for keyVal in r.rows("databases") {
+                parts := split(keyVal.asText(), "/")
+                sub := parts.length > 0 ? parts[0] : ""
+                dbNum := parts.length > 1 ? parseNumber(parts[1]) : 0
+                dbs.push(tfBlock(Json {
+                    subscription: tfStr(sub),
+                    database: tfNum(finite(dbNum) ? dbNum : 0)
+                }))
+            }
+            rules.push(tfBlock(Json {
+                name: tfStr(r.text("ruleName")),
+                database: tfList(dbs)
+            }))
+        }
+        var resObj = Json {
+            "type": "rediscloud_acl_role",
+            name,
+            attributes: Json {
+                name: tfStr(name),
+                rule: tfList(rules)
+            }
+        }
+        if ext != "" { resObj = resObj.set("importId", jsonValue(ext)) }
+        return Json { resource: resObj }
+    }
+
+    if typeId == tAclUser() {
+        role := fieldString(fields, "role")
+        if role == "" { return jsonValue(null) }
+        variable := "rediscloud_acl_user_" + slug(name) + "_password"
+        var resObj = Json {
+            "type": "rediscloud_acl_user",
+            name,
+            attributes: Json {
+                name: tfStr(name),
+                role: tfStr(role),
+                password: tfRef("var." + variable)
+            }
+        }
+        if ext != "" { resObj = resObj.set("importId", jsonValue(ext)) }
+        return Json {
+            resource: resObj,
+            variables: [
+                Json {
+                    name: variable,
+                    description: "Password for ACL user " + name,
+                    sensitive: true
+                }
+            ]
+        }
+    }
+
+    if typeId == tSubscription() {
+        if fieldString(fields, "plan") != "Essentials" { return jsonValue(null) }
+        planId := fieldString(fields, "planId")
+        if planId == "" { return jsonValue(null) }
+        planNum := parseNumber(planId)
+        var attrs = Json {
+            name: tfStr(name),
+            plan_id: tfNum(finite(planNum) ? planNum : 0)
+        }
+        pm := fieldString(fields, "paymentMethodId")
+        if pm != "" { attrs = attrs.set("payment_method_id", tfStr(pm)) }
+        var resObj = Json {
+            "type": "rediscloud_essentials_subscription",
+            name,
+            attributes: attrs
+        }
+        if ext != "" { resObj = resObj.set("importId", jsonValue(stripPrefix(ext, "ess-"))) }
+        return Json { resource: resObj }
+    }
+
+    if typeId == tDatabase() {
+        if fieldString(fields, "plan") != "Pro" { return jsonValue(null) }
+        subscriptionId := fieldString(fields, "subscriptionId")
+        datasetVal := numFromField(fields, "datasetSizeGb")
+        opsVal := numFromField(fields, "throughputOpsPerSec")
+        if subscriptionId == "" || datasetVal.kind() != "number" || opsVal.kind() != "number" {
+            return jsonValue(null)
+        }
+        var attrs = Json {
+            subscription_id: tfStr(subscriptionId),
+            name: tfStr(name),
+            dataset_size_in_gb: tfNum(datasetVal.asNum()),
+            throughput_measurement_by: tfStr("operations-per-second"),
+            throughput_measurement_value: tfNum(opsVal.asNum())
+        }
+        persistence := fieldString(fields, "dataPersistence")
+        if persistence != "" { attrs = attrs.set("data_persistence", tfStr(persistence)) }
+        eviction := fieldString(fields, "dataEvictionPolicy")
+        if eviction != "" { attrs = attrs.set("data_eviction", tfStr(eviction)) }
+        if fields.get("replication").kind() == "boolean" {
+            attrs = attrs.set("replication", tfBool(fields.flag("replication")))
+        }
+        if fields.get("enableTls").kind() == "boolean" {
+            attrs = attrs.set("enable_tls", tfBool(fields.flag("enableTls")))
+        }
+        var ips: Json[] = []
+        for part in split(fieldString(fields, "sourceIps"), ",") {
+            s := trim(part)
+            if s != "" { ips.push(tfStr(s)) }
+        }
+        if ips.length > 0 {
+            attrs = attrs.set("source_ips", tfList(ips))
+        }
+        return Json {
+            resource: Json {
+                "type": "rediscloud_subscription_database",
+                name,
+                attributes: attrs,
+                importId: subscriptionId + "/" + ext,
+                comments: [
+                    "Modules, alerts and backup settings are not carried over.",
+                    "Import first and review `terraform plan` before applying."
+                ]
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func redisCloudTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "rediscloud",
+            source: "RedisLabs/rediscloud",
+            version: "~> 2.0"
+        },
+        providerConfig: Json {
+            api_key: tfRef("var.rediscloud_api_key"),
+            secret_key: tfRef("var.rediscloud_secret_key")
+        },
+        variables: [
+            Json { name: "rediscloud_api_key", description: "Redis Cloud account key", sensitive: true },
+            Json { name: "rediscloud_secret_key", description: "Redis Cloud user key", sensitive: true }
+        ],
+        supportedResourceTypeIds: [tAclRule(), tAclRole(), tAclUser(), tSubscription(), tDatabase()]
+    }
+}

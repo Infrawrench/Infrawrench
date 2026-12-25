@@ -1,0 +1,433 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { contains, split, trim } from "std/str"
+import { finite, trunc } from "std/math"
+import { isoFromMillis, now } from "std/time"
+import { dict } from "std/collections"
+import { doGet, doGetAll, doPost, pickerOpts } from "./api"
+import { regionDisplay } from "./constants"
+import { buildProjectField } from "./create_shared"
+
+export func computeGetCreateConfig(cfg: Json, http: HttpHostServices, typeId: string, parentResourceId: string) Json {
+    if typeId == "droplet" {
+        regRes := doGetAll(cfg, http, "/regions", "regions", pickerOpts())
+        if !regRes.flag("ok") { return regRes }
+        szRes := doGetAll(cfg, http, "/sizes", "sizes", pickerOpts())
+        if !szRes.flag("ok") { return szRes }
+        pubImgRes := doGetAll(cfg, http, "/images", "images", pickerOpts().set("query", Json { "type": "distribution" }))
+        if !pubImgRes.flag("ok") { return pubImgRes }
+        privImgRes := doGetAll(cfg, http, "/images", "images", pickerOpts().set("query", Json { private: true }))
+        if !privImgRes.flag("ok") { return privImgRes }
+        projectField := buildProjectField(cfg, http, parentResourceId)
+
+        var regions: Json[] = []
+        for r in regRes.rows("items") {
+            if !r.flag("available") { continue }
+            slug := r.text("slug")
+            info := regionDisplay(slug)
+            var opt = Json { id: slug, label: r.text("name") }
+            if info.present() {
+                opt = opt.set("location", jsonValue(info.text("location")))
+                opt = opt.set("flag", jsonValue(info.text("flag")))
+            }
+            regions.push(opt)
+        }
+
+        sizesByCat := dict<Json[]>()
+        var catOrder: string[] = []
+        for s in szRes.rows("items") {
+            if !s.flag("available") { continue }
+            cat := s.text("description") != "" ? s.text("description") : "Standard"
+            if !sizesByCat.has(cat) {
+                catOrder.push(cat)
+                sizesByCat.put(cat, [])
+            }
+            price := s.num("price_monthly")
+            var item = Json {
+                id: s.text("slug"),
+                label: s.text("slug"),
+                vcpus: s.num("vcpus"),
+                memoryMb: s.num("memory"),
+                diskGb: s.num("disk"),
+                category: cat
+            }
+            if finite(price) && price > 0 {
+                item = item.set("priceMonthly", jsonValue(price))
+            }
+            sRegs := s.rows("regions")
+            if sRegs.length > 0 {
+                item = item.set("availableFor", jsonValue(sRegs))
+            }
+            arr := sizesByCat.getOr(cat, [])
+            arr.push(item)
+            sizesByCat.put(cat, arr)
+        }
+        var sizes: Json[] = []
+        for cat in catOrder {
+            for item in sizesByCat.getOr(cat, []) { sizes.push(item) }
+        }
+
+        imgByCat := dict<Json[]>()
+        var imgCatOrder: string[] = []
+        for img in pubImgRes.rows("items") {
+            if img.text("status") != "available" { continue }
+            cat := img.text("distribution")
+            if !imgByCat.has(cat) {
+                imgCatOrder.push(cat)
+                imgByCat.put(cat, [])
+            }
+            arr := imgByCat.getOr(cat, [])
+            arr.push(Json {
+                id: img.text("slug") != "" ? img.text("slug") : img.text("id"),
+                label: img.text("name"),
+                category: cat
+            })
+            imgByCat.put(cat, arr)
+        }
+        var images: Json[] = []
+        for cat in imgCatOrder {
+            for item in imgByCat.getOr(cat, []) { images.push(item) }
+        }
+        for img in privImgRes.rows("items") {
+            if img.text("status") != "available" { continue }
+            images.push(Json {
+                id: img.text("id"),
+                label: img.text("name"),
+                category: "My Snapshots",
+                isOwned: true
+            })
+        }
+
+        var defaultImage = ""
+        for i in images {
+            if i.text("category") == "Ubuntu" {
+                defaultImage = i.text("id")
+                break
+            }
+        }
+        if defaultImage == "" && images.length > 0 { defaultImage = images[0].text("id") }
+
+        var fields: Json[] = [
+            Json { key: "name", label: "Name", kind: "text", required: true }
+        ]
+        for pf in projectField { fields.push(pf) }
+
+        var regField = Json {
+            key: "region",
+            label: "Region",
+            kind: "region-picker",
+            required: true,
+            regions
+        }
+        if regions.length > 0 { regField = regField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+        fields.push(regField)
+
+        var szField = Json {
+            key: "size",
+            label: "Size",
+            kind: "size-picker",
+            required: true,
+            sizes
+        }
+        if sizes.length > 0 { szField = szField.set("defaultValue", jsonValue(sizes[0].text("id"))) }
+        fields.push(szField)
+
+        var imgField = Json {
+            key: "image",
+            label: "Image",
+            kind: "image-picker",
+            required: true,
+            images
+        }
+        if defaultImage != "" { imgField = imgField.set("defaultValue", jsonValue(defaultImage)) }
+        fields.push(imgField)
+
+        fields.push(Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false })
+        fields.push(Json {
+            key: "addExtraDisk",
+            label: "Extra Volume",
+            kind: "select",
+            required: false,
+            defaultValue: "false",
+            options: [
+                Json { id: "false", label: "None" },
+                Json { id: "true", label: "Create and attach a volume" }
+            ]
+        })
+        fields.push(Json {
+            key: "extraDiskSizeGb",
+            label: "Volume Size",
+            kind: "disk-slider",
+            required: false,
+            minGb: 1,
+            maxGb: 16384,
+            defaultGb: 100,
+            stepGb: 1,
+            showWhen: Json { fieldKey: "addExtraDisk", fieldValue: "true" }
+        })
+        fields.push(Json {
+            key: "extraDiskFormat",
+            label: "Filesystem",
+            kind: "select",
+            required: false,
+            defaultValue: "ext4",
+            options: [
+                Json { id: "ext4", label: "ext4" },
+                Json { id: "xfs", label: "xfs" }
+            ],
+            showWhen: Json { fieldKey: "addExtraDisk", fieldValue: "true" }
+        })
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    if typeId == "doks-cluster" {
+        optsRes := doGet(cfg, http, "/kubernetes/options", Json {})
+        if !optsRes.flag("ok") { return optsRes }
+        szRes := doGetAll(cfg, http, "/sizes", "sizes", pickerOpts())
+        if !szRes.flag("ok") { return szRes }
+        projectField := buildProjectField(cfg, http, parentResourceId)
+
+        kOpts := optsRes.get("body").get("options")
+        var regions: Json[] = []
+        for r in kOpts.rows("regions") {
+            slug := r.text("slug")
+            info := regionDisplay(slug)
+            var opt = Json { id: slug, label: r.text("name") }
+            if info.present() {
+                opt = opt.set("location", jsonValue(info.text("location")))
+                opt = opt.set("flag", jsonValue(info.text("flag")))
+            }
+            regions.push(opt)
+        }
+
+        availSlugs := dict<bool>()
+        for s in kOpts.rows("sizes") {
+            if s.text("slug") != "" { availSlugs.put(s.text("slug"), true) }
+        }
+        sizesByCat := dict<Json[]>()
+        var catOrder: string[] = []
+        for s in szRes.rows("items") {
+            slug := s.text("slug")
+            if !s.flag("available") || !availSlugs.has(slug) { continue }
+            cat := s.text("description") != "" ? s.text("description") : "Standard"
+            if !sizesByCat.has(cat) {
+                catOrder.push(cat)
+                sizesByCat.put(cat, [])
+            }
+            price := s.num("price_monthly")
+            var item = Json {
+                id: slug,
+                label: slug,
+                vcpus: s.num("vcpus"),
+                memoryMb: s.num("memory"),
+                diskGb: s.num("disk"),
+                category: cat
+            }
+            if finite(price) && price > 0 {
+                item = item.set("priceMonthly", jsonValue(price))
+            }
+            arr := sizesByCat.getOr(cat, [])
+            arr.push(item)
+            sizesByCat.put(cat, arr)
+        }
+        var sizes: Json[] = []
+        for cat in catOrder {
+            for item in sizesByCat.getOr(cat, []) { sizes.push(item) }
+        }
+
+        var versions: Json[] = []
+        for v in kOpts.rows("versions") {
+            versions.push(Json {
+                id: v.text("slug"),
+                label: v.text("kubernetes_version") + " (" + v.text("slug") + ")"
+            })
+        }
+
+        var fields: Json[] = [
+            Json { key: "name", label: "Name", kind: "text", required: true }
+        ]
+        for pf in projectField { fields.push(pf) }
+
+        var regField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions }
+        if regions.length > 0 { regField = regField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+        fields.push(regField)
+
+        var verField = Json { key: "version", label: "Kubernetes Version", kind: "select", required: true, options: versions }
+        if versions.length > 0 { verField = verField.set("defaultValue", jsonValue(versions[0].text("id"))) }
+        fields.push(verField)
+
+        var szField = Json { key: "nodePoolSize", label: "Node Pool Size", kind: "size-picker", required: true, sizes }
+        if sizes.length > 0 { szField = szField.set("defaultValue", jsonValue(sizes[0].text("id"))) }
+        fields.push(szField)
+
+        fields.push(Json {
+            key: "nodeCount",
+            label: "Node Count",
+            kind: "number",
+            required: true,
+            defaultValue: "3",
+            minValue: 1,
+            stepValue: 1,
+            description: "Initial number of nodes in the default node pool."
+        })
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    return Json { ok: true, handled: false }
+}
+
+export func computeCreateResource(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    effectiveParentId: string,
+    assignToProjectIfNeeded: (urn: string) => void
+) Json {
+    if typeId == "droplet" {
+        var sshKeyIds: Json[] = []
+        sshPub := trim(fields.text("sshPublicKey"))
+        if sshPub != "" {
+            parts := split(sshPub, " ")
+            comment := parts.length > 2 && parts[2] != "" ? parts[2] : "infrawrench"
+            var keyId = jsonValue(null)
+            created := doPost(cfg, http, "/account/keys", Json {}, Json {
+                name: comment,
+                public_key: sshPub
+            })
+            if created.flag("ok") {
+                keyId = created.get("body").get("ssh_key").get("id")
+            } else {
+                if !contains(created.text("error"), "422") && created.num("status") != 422 {
+                    return Json { ok: false, error: "Failed to attach SSH key to DigitalOcean Droplet: " + created.text("error") }
+                }
+                keysRes := doGetAll(cfg, http, "/account/keys", "ssh_keys", Json {})
+                if !keysRes.flag("ok") {
+                    return Json { ok: false, error: "Failed to attach SSH key to DigitalOcean Droplet: " + keysRes.text("error") }
+                }
+                for k in keysRes.rows("items") {
+                    if trim(k.text("public_key")) == sshPub {
+                        keyId = k.get("id")
+                        break
+                    }
+                }
+            }
+            if !keyId.present() {
+                return Json { ok: false, error: "Failed to attach SSH key to DigitalOcean Droplet: DigitalOcean did not return an id for the uploaded SSH key" }
+            }
+            sshKeyIds.push(keyId)
+        }
+
+        var createBody = Json {
+            name: fields.text("name"),
+            region: fields.text("region"),
+            size: fields.text("size"),
+            image: fields.text("image")
+        }
+        if sshKeyIds.length > 0 { createBody = createBody.set("ssh_keys", jsonValue(sshKeyIds)) }
+
+        postRes := doPost(cfg, http, "/droplets", Json {}, createBody)
+        if !postRes.flag("ok") { return postRes }
+        d := postRes.get("body").get("droplet")
+        dIdStr := d.text("id")
+        nets := d.get("networks")
+        v4 := nets.kind() == "object" ? nets.rows("v4") : []
+        var publicIp = ""
+        var privateIp = ""
+        for n in v4 {
+            if n.text("type") == "public" && publicIp == "" { publicIp = n.text("ip_address") }
+            if n.text("type") == "private" && privateIp == "" { privateIp = n.text("ip_address") }
+        }
+
+        if fields.text("addExtraDisk") == "true" {
+            szParsed := fields.text("extraDiskSizeGb") != "" ? readJson(trim(fields.text("extraDiskSizeGb"))) : jsonValue(100)
+            szNum := szParsed.kind() == "number" ? szParsed.asNum() : 100
+            dNum := readJson(dIdStr)
+            volRes := doPost(cfg, http, "/volumes", Json {}, Json {
+                name: fields.text("name") + "-data",
+                region: fields.text("region"),
+                size_gigabytes: szNum,
+                filesystem_type: fields.text("extraDiskFormat") != "" ? fields.text("extraDiskFormat") : "ext4",
+                droplet_ids: [dNum.kind() == "number" ? dNum.asNum() : 0]
+            })
+            if !volRes.flag("ok") { return volRes }
+        }
+
+        assignToProjectIfNeeded("do:droplet:" + dIdStr)
+        nowStr := isoFromMillis(now())
+        createdAt := d.text("created_at") != "" ? d.text("created_at") : nowStr
+        var inst = Json {
+            id: accountId + ":droplet:" + dIdStr,
+            pluginId: "digitalocean",
+            resourceTypeId: "droplet",
+            accountId,
+            displayName: d.text("name"),
+            fields: Json {
+                name: d.text("name"),
+                region: d.get("region").text("slug") != "" ? d.get("region").text("slug") : fields.text("region"),
+                size: d.get("size").text("slug") != "" ? d.get("size").text("slug") : fields.text("size"),
+                image: d.get("image").text("slug") != "" ? d.get("image").text("slug") : fields.text("image")
+            },
+            resolvedOutputs: Json { ipv4: publicIp, ipv4Private: privateIp },
+            secretStates: [],
+            externalId: dIdStr,
+            createdAt,
+            updatedAt: createdAt
+        }
+        if effectiveParentId != "" { inst = inst.set("parentResourceId", jsonValue(effectiveParentId)) }
+        return Json { ok: true, handled: true, item: inst }
+    }
+
+    if typeId == "doks-cluster" {
+        ncParsed := fields.text("nodeCount") != "" ? readJson(trim(fields.text("nodeCount"))) : jsonValue(3)
+        nodeCount := ncParsed.kind() == "number" && finite(ncParsed.asNum()) && ncParsed.asNum() > 0 ? trunc(ncParsed.asNum()) : 3
+        nameBase := trim(fields.text("name")) != "" ? trim(fields.text("name")) : "cluster"
+        var pool = Json {
+            name: nameBase + "-default-pool",
+            count: nodeCount
+        }
+        if fields.get("nodePoolSize").exists() {
+            pool = pool.set("size", jsonValue(fields.text("nodePoolSize")))
+        }
+        postRes := doPost(cfg, http, "/kubernetes/clusters", Json {}, Json {
+            name: fields.text("name"),
+            region: fields.text("region"),
+            version: fields.text("version") != "" ? fields.text("version") : "latest",
+            node_pools: [pool]
+        })
+        if !postRes.flag("ok") { return postRes }
+        cluster := postRes.get("body").get("kubernetes_cluster")
+        cid := cluster.text("id")
+        pools := cluster.rows("node_pools")
+        firstPool := pools.length > 0 ? pools[0] : Json {}
+        assignToProjectIfNeeded("do:kubernetes:" + cid)
+        nowStr := isoFromMillis(now())
+        createdAt := cluster.text("created_at") != "" ? cluster.text("created_at") : nowStr
+        updatedAt := cluster.text("updated_at") != "" ? cluster.text("updated_at") : createdAt
+        disp := cluster.text("name") != "" ? cluster.text("name") : (fields.text("name") != "" ? fields.text("name") : "DOKS Cluster")
+        var inst = Json {
+            id: accountId + ":doks-cluster:" + cid,
+            pluginId: "digitalocean",
+            resourceTypeId: "doks-cluster",
+            accountId,
+            displayName: disp,
+            fields: Json {
+                name: cluster.text("name") != "" ? cluster.text("name") : fields.text("name"),
+                region: cluster.text("region") != "" ? cluster.text("region") : fields.text("region"),
+                version: cluster.text("version") != "" ? cluster.text("version") : fields.text("version"),
+                nodePoolSize: firstPool.text("size") != "" ? firstPool.text("size") : fields.text("nodePoolSize"),
+                nodeCount: firstPool.get("count").kind() == "number" ? firstPool.num("count") : nodeCount
+            },
+            resolvedOutputs: Json { clusterEndpoint: cluster.text("endpoint") },
+            secretStates: [],
+            externalId: cid,
+            createdAt,
+            updatedAt
+        }
+        if effectiveParentId != "" { inst = inst.set("parentResourceId", jsonValue(effectiveParentId)) }
+        return Json { ok: true, handled: true, item: inst }
+    }
+
+    return Json { ok: true, handled: false }
+}

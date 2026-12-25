@@ -1,0 +1,390 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { Bytes, utf8, fromBase64 } from "std/bytes"
+import { toUpper, toLower, join } from "std/str"
+import { min, pow } from "std/math"
+import { sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { serviceHost } from "./regions"
+import { signRequest } from "./signer"
+
+func vendorName() string {
+    return "Oracle Cloud"
+}
+
+export func encodeQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        var textVal = ""
+        if val.kind() == "boolean" {
+            textVal = val.asBool() ? "true" : "false"
+        } else if val.kind() == "number" {
+            textVal = "" + val.asNum()
+        } else {
+            textVal = val.asText()
+        }
+        if textVal == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(textVal))
+    }
+    return parts.length > 0 ? "?" + join(parts, "&") : ""
+}
+
+export func ociUrl(service: string, region: string, path: string, query: Json) string {
+    return "https://" + serviceHost(service, region) + path + encodeQuery(query)
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for k in headers.keys() {
+        out = out.set(toLower(k), jsonValue(headers.text(k)))
+    }
+    return out
+}
+
+func parseOciErrorBody(rawBody: string) Json {
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        code := parsed.text("code")
+        msg := parsed.text("message") != "" ? parsed.text("message") : rawBody
+        return Json { code, message: msg }
+    }
+    return Json { code: "", message: rawBody }
+}
+
+func formatOciError(status: number, code: string, msg: string, path: string) string {
+    codePart := code != "" ? " " + code : ""
+    return "Oracle Cloud API error " + status + codePart + " for " + path + ": " + msg
+}
+
+export func isAuthorizationGap(res: Json) bool {
+    status := res.num("status")
+    return status == 403 || (status == 404 && res.text("code") == "NotAuthorizedOrNotFound")
+}
+
+export func isNotFound(res: Json) bool {
+    return res.num("status") == 404
+}
+
+export func isOutOfCapacity(res: Json) bool {
+    return testPattern("out of (host )?capacity", "i", res.text("serviceMessage"))
+}
+
+func sendHttpText(
+    caCert: string,
+    http: HttpHostServices,
+    url: string,
+    method: string,
+    headers: Json,
+    bodyText: string,
+    hasBody: bool
+) Json {
+    if http.request != null {
+        var reqObj = Json { url, method, headers }
+        if hasBody { reqObj = reqObj.set("body", jsonValue(bodyText)) }
+        if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+        res := http.request(reqObj)
+        if !res.present() {
+            return Json {
+                ok: false,
+                status: 0,
+                headers: Json {},
+                rawBody: "",
+                error: "Oracle Cloud network error"
+            }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            headers: lowerHeaders(res.get("headers")),
+            rawBody: res.text("body")
+        }
+    }
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyText).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, headers: Json {}, rawBody: "", error: "Oracle Cloud network error" }
+    }
+    bytes := fromBase64(res.text("bodyBase64"))
+    rawBody := bytes.present() ? bytes.text() : ""
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: lowerHeaders(res.get("headers")),
+        rawBody
+    }
+}
+
+func sendHttpBytes(
+    caCert: string,
+    http: HttpHostServices,
+    url: string,
+    method: string,
+    headers: Json,
+    bodyBytes: Bytes
+) Json {
+    if http.requestBytes != null || http.request != null {
+        var reqObj = Json { url, method, headers }
+        if caCert != "" {
+            reqObj = reqObj.set("caCert", jsonValue(caCert))
+        }
+        var res = Json {}
+        if http.requestBytes != null {
+            res = http.requestBytes(reqObj, bodyBytes)
+        } else if http.request != null {
+            reqObj = reqObj.set("bodyBase64", jsonValue(bodyBytes.base64()))
+            res = http.request(reqObj)
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, headers: Json {}, rawBody: "", error: "Oracle Cloud network error" }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            headers: lowerHeaders(res.get("headers")),
+            rawBody: res.text("body")
+        }
+    }
+    reqInput := Json {
+        url,
+        method,
+        headers,
+        bodyBase64: bodyBytes.base64(),
+        maxBytes: 16777216,
+        timeoutMs: 60000
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, headers: Json {}, rawBody: "", error: "Oracle Cloud network error" }
+    }
+    bytes := fromBase64(res.text("bodyBase64"))
+    rawBody := bytes.present() ? bytes.text() : ""
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: lowerHeaders(res.get("headers")),
+        rawBody
+    }
+}
+
+// Signed OCI JSON/text request with retry on 429/500/503.
+// req: { service, region, method?, path, query?, body?, rawResponse?, headers? }
+export func ociRequest(apiCfg: Json, http: HttpHostServices, req: Json) Json {
+    method := toUpper(req.text("method") != "" ? req.text("method") : "GET")
+    service := req.text("service")
+    region := req.text("region")
+    path := req.text("path")
+    query := req.get("query")
+    url := ociUrl(service, region, path, query)
+
+    bodyVal := req.get("body")
+    hasExplicitBody := bodyVal.exists() && bodyVal.kind() != "missing"
+    needsEmptyBody := !hasExplicitBody && (method == "POST" || method == "PUT" || method == "PATCH")
+    hasBody := hasExplicitBody || needsEmptyBody
+    bodyText := hasExplicitBody ? bodyVal.encode() : (needsEmptyBody ? "" : "")
+
+    var extraHeaders = Json { accept: "application/json" }
+    reqHeaders := req.get("headers")
+    if reqHeaders.kind() == "object" {
+        for k in reqHeaders.keys() {
+            extraHeaders = extraHeaders.set(k, jsonValue(reqHeaders.text(k)))
+        }
+    }
+
+    caCert := apiCfg.text("caCert")
+    rawResponse := req.flag("rawResponse")
+    maxAttempts := 4
+    var attempt = 1
+    for attempt <= maxAttempts {
+        var signReqObj = Json { method, url, headers: extraHeaders }
+        if hasBody { signReqObj = signReqObj.set("body", jsonValue(bodyText)) }
+        signed := signRequest(apiCfg, signReqObj)
+        if !signed.flag("ok") {
+            return Json {
+                ok: false,
+                status: 0,
+                code: "OciKeyError",
+                serviceMessage: signed.text("error"),
+                headers: Json {},
+                data: null,
+                error: signed.text("error")
+            }
+        }
+        res := sendHttpText(caCert, http, url, method, signed.get("headers"), bodyText, hasBody)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: 0,
+                code: "",
+                serviceMessage: res.text("error"),
+                headers: Json {},
+                data: null,
+                error: res.text("error")
+            }
+        }
+        status := res.num("status")
+        rawBody := res.text("rawBody")
+        if status >= 200 && status < 300 {
+            dataVal := rawResponse ? jsonValue(rawBody) : (rawBody != "" ? readJson(rawBody) : jsonValue(null))
+            return Json {
+                ok: true,
+                status,
+                code: "",
+                serviceMessage: "",
+                headers: res.get("headers"),
+                data: dataVal,
+                error: ""
+            }
+        }
+        errInfo := parseOciErrorBody(rawBody)
+        code := errInfo.text("code")
+        msg := errInfo.text("message")
+        retryable := status == 429 || status == 500 || status == 503
+        if retryable && attempt < maxAttempts {
+            delayMs := min(8000, 500 * pow(2, attempt - 1))
+            sleep(delayMs)
+            attempt = attempt + 1
+            continue
+        }
+        return Json {
+            ok: false,
+            status,
+            code,
+            serviceMessage: msg,
+            headers: res.get("headers"),
+            data: null,
+            error: formatOciError(status, code, msg, path)
+        }
+    }
+    return Json {
+        ok: false,
+        status: 0,
+        code: "",
+        serviceMessage: "Oracle Cloud request exhausted retries",
+        headers: Json {},
+        data: null,
+        error: "Oracle Cloud request exhausted retries"
+    }
+}
+
+export func ociGet(apiCfg: Json, http: HttpHostServices, service: string, region: string, path: string, query: Json) Json {
+    return ociRequest(apiCfg, http, Json { service, region, method: "GET", path, query })
+}
+
+export func ociPutObject(
+    apiCfg: Json,
+    http: HttpHostServices,
+    region: string,
+    path: string,
+    bodyBytes: Bytes,
+    contentType: string
+) Json {
+    url := ociUrl("objectstorage", region, path, Json {})
+    ct := contentType != "" ? contentType : "application/octet-stream"
+    signed := signRequest(apiCfg, Json {
+        method: "PUT",
+        url,
+        excludeBody: true,
+        headers: Json { "content-type": ct }
+    })
+    if !signed.flag("ok") {
+        return Json { ok: false, status: 0, code: "OciKeyError", serviceMessage: signed.text("error"), error: signed.text("error") }
+    }
+    res := sendHttpBytes(apiCfg.text("caCert"), http, url, "PUT", signed.get("headers"), bodyBytes)
+    if !res.flag("ok") {
+        return Json { ok: false, status: 0, code: "", serviceMessage: res.text("error"), error: res.text("error") }
+    }
+    status := res.num("status")
+    if status < 200 || status >= 300 {
+        errInfo := parseOciErrorBody(res.text("rawBody"))
+        code := errInfo.text("code")
+        msg := errInfo.text("message")
+        return Json {
+            ok: false,
+            status,
+            code,
+            serviceMessage: msg,
+            error: formatOciError(status, code, msg, path)
+        }
+    }
+    return Json { ok: true, status, code: "", serviceMessage: "", error: "" }
+}
+
+// Follow opc-next-page to the end. Accepts either a bare array or { items: [...] }.
+export func ociListAll(apiCfg: Json, http: HttpHostServices, req: Json, maxPages: number) Json {
+    limitPages := maxPages > 0 ? maxPages : 100
+    path := req.text("path")
+    baseQuery := req.get("query").kind() == "object" ? req.get("query") : Json {}
+    var out: Json[] = []
+    var pageToken = ""
+    var i = 0
+    for i < limitPages {
+        q := pageToken != "" ? baseQuery.set("page", jsonValue(pageToken)) : baseQuery
+        res := ociRequest(apiCfg, http, req.set("query", q))
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                status: res.num("status"),
+                code: res.text("code"),
+                serviceMessage: res.text("serviceMessage"),
+                incompleteList: false,
+                error: res.text("error")
+            }
+        }
+        dataVal := res.get("data")
+        var pageItems: Json[] = []
+        if dataVal.kind() == "array" {
+            pageItems = dataVal.list()
+        } else {
+            checked := requireListPage(dataVal, vendorName(), path, "items")
+            if !checked.flag("ok") {
+                return Json {
+                    ok: false,
+                    items: [],
+                    status: 0,
+                    code: "ListPageError",
+                    serviceMessage: checked.text("error"),
+                    incompleteList: true,
+                    error: checked.text("error")
+                }
+            }
+            pageItems = checked.rows("items")
+        }
+        for item in pageItems {
+            out.push(item)
+        }
+        pageToken = res.get("headers").text("opc-next-page")
+        if pageToken == "" {
+            return Json {
+                ok: true,
+                items: out,
+                status: 200,
+                code: "",
+                serviceMessage: "",
+                incompleteList: false,
+                error: ""
+            }
+        }
+        i = i + 1
+    }
+    truncErr := listTruncatedError(vendorName(), path, out.length, limitPages, 0)
+    return Json {
+        ok: false,
+        items: [],
+        status: 0,
+        code: "ListTruncatedError",
+        serviceMessage: truncErr.errorMessage(),
+        incompleteList: true,
+        error: truncErr.errorMessage()
+    }
+}

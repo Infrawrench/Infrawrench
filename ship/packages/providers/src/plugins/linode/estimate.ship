@@ -1,0 +1,168 @@
+import { jsonValue } from "std/json"
+import { split } from "std/str"
+import { fixed } from "std/math"
+import { buildCostEstimate } from "@infrawrench/ship-plugin-base"
+import { parseIntOr } from "./api"
+import {
+    backupsPrice,
+    databasePrice,
+    findLinodeType,
+    monthlyOf,
+    regionalPrice,
+    simpleType
+} from "./pricing"
+
+func truthy(v: string) bool {
+    return v == "true" || v == "1" || v == "yes"
+}
+
+func positiveIntOr(v: string, fallback: number) number {
+    n := parseIntOr(v, fallback)
+    return n > 0 ? n : fallback
+}
+
+func planLine(catalog: Json, typeId: string, region: string, count: number) Json {
+    t := findLinodeType(catalog, typeId)
+    if !t.present() { return jsonValue(null) }
+    mVal := monthlyOf(regionalPrice(t, region))
+    if mVal.kind() != "number" { return jsonValue(null) }
+    monthly := mVal.asNum()
+    label := t.text("label") != "" ? t.text("label") : t.text("id")
+    if count == 1 {
+        return Json {
+            label: "Linode " + label,
+            monthlyAmount: monthly
+        }
+    }
+    return Json {
+        label: "" + count + " × " + label,
+        monthlyAmount: monthly * count,
+        quantity: count,
+        unit: "nodes",
+        detail: "" + count + " × $" + fixed(monthly, 2) + "/month"
+    }
+}
+
+export func estimateFromCatalog(catalog: Json, typeId: string, fields: Json) Json {
+    region := fields.text("region")
+
+    if typeId == "linode" {
+        t := findLinodeType(catalog, fields.text("type"))
+        var items: Json[] = []
+        pLine := planLine(catalog, fields.text("type"), region, 1)
+        if pLine.present() { items.push(pLine) }
+        if truthy(fields.text("backupsEnabled")) {
+            bVal := monthlyOf(backupsPrice(t, region))
+            if bVal.kind() == "number" {
+                items.push(Json { label: "Backups add-on", monthlyAmount: bVal.asNum() })
+            }
+        }
+        return buildCostEstimate(
+            items,
+            "USD",
+            "Linode bills hourly up to this monthly cap, and keeps billing while powered off. Transfer beyond the pool is extra."
+        )
+    }
+
+    if typeId == "volume" {
+        size := positiveIntOr(fields.text("sizeGb"), 20)
+        perGbVal := monthlyOf(regionalPrice(simpleType(catalog.rows("volumeTypes"), "volume"), region))
+        if perGbVal.kind() != "number" { return jsonValue(null) }
+        perGb := perGbVal.asNum()
+        return buildCostEstimate([
+            Json {
+                label: "Block Storage (" + size + " GB)",
+                monthlyAmount: perGb * size,
+                quantity: size,
+                unit: "GB",
+                detail: "" + size + " GB × $" + fixed(perGb, 2) + "/GB"
+            }
+        ], "USD", "")
+    }
+
+    if typeId == "nodebalancer" {
+        mVal := monthlyOf(regionalPrice(simpleType(catalog.rows("nodeBalancerTypes"), "nodebalancer"), region))
+        if mVal.kind() != "number" { return jsonValue(null) }
+        return buildCostEstimate([
+            Json { label: "NodeBalancer", monthlyAmount: mVal.asNum() }
+        ], "USD", "")
+    }
+
+    if typeId == "lke-cluster" {
+        count := positiveIntOr(fields.text("nodeCount"), 3)
+        var items: Json[] = []
+        pLine := planLine(catalog, fields.text("nodeType"), region, count)
+        if pLine.present() { items.push(pLine) }
+        if truthy(fields.text("highAvailability")) {
+            haVal := monthlyOf(regionalPrice(simpleType(catalog.rows("lkeTypes"), "lke-ha"), region))
+            if haVal.kind() == "number" {
+                items.push(Json { label: "HA control plane", monthlyAmount: haVal.asNum() })
+            }
+        }
+        return buildCostEstimate(
+            items,
+            "USD",
+            "The standard control plane is free; node pools you add later are billed on top."
+        )
+    }
+
+    if typeId == "lke-node-pool" {
+        var items: Json[] = []
+        pLine := planLine(catalog, fields.text("type"), region, positiveIntOr(fields.text("count"), 3))
+        if pLine.present() { items.push(pLine) }
+        return buildCostEstimate(items, "USD", "")
+    }
+
+    if typeId == "database" {
+        engRaw := fields.text("engineVersion") != "" ? fields.text("engineVersion") : fields.text("engine")
+        engParts := split(engRaw, "/")
+        engine := engParts.length > 0 ? engParts[0] : ""
+        size := positiveIntOr(fields.text("clusterSize"), 1)
+        mVal := monthlyOf(databasePrice(catalog, fields.text("type"), engine, size))
+        if mVal.kind() != "number" { return jsonValue(null) }
+        label := size == 1 ? "Managed Database (1 node)" : "Managed Database (" + size + " nodes)"
+        return buildCostEstimate([
+            Json {
+                label,
+                monthlyAmount: mVal.asNum(),
+                quantity: size,
+                unit: "nodes"
+            }
+        ], "USD", "")
+    }
+
+    if typeId == "bucket" {
+        baseVal := monthlyOf(regionalPrice(simpleType(catalog.rows("objectStorageTypes"), "objectstorage"), region))
+        if baseVal.kind() != "number" { return jsonValue(null) }
+        est := buildCostEstimate(
+            [Json { label: "Object Storage subscription", monthlyAmount: baseVal.asNum() }],
+            "USD",
+            "One subscription covers every bucket on the account; storage and transfer beyond the included amount are extra."
+        )
+        return est.present() ? est.set("partial", jsonValue(true)) : est
+    }
+
+    if typeId == "reserved-ip" {
+        mVal := monthlyOf(regionalPrice(simpleType(catalog.rows("reservedIpTypes"), "reserved-ipv4"), region))
+        if mVal.kind() != "number" { return jsonValue(null) }
+        return buildCostEstimate(
+            [Json { label: "Reserved IPv4", monthlyAmount: mVal.asNum() }],
+            "USD",
+            "Billed whether or not the address is assigned."
+        )
+    }
+
+    return jsonValue(null)
+}
+
+export func sizePricing(catalog: Json, regionId: string, sizeIds: string[]) Json {
+    var out = Json {}
+    for id in sizeIds {
+        t := findLinodeType(catalog, id)
+        mVal := monthlyOf(regionalPrice(t, regionId))
+        if mVal.kind() == "number" {
+            out = out.set(id, jsonValue(mVal.asNum()))
+        }
+    }
+    return out
+}

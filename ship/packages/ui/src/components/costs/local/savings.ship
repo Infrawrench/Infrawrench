@@ -1,0 +1,11 @@
+import { now } from "std/time"
+import { infrawrenchDbPath } from "@infrawrench/ship-ui-core"
+import { readLocalSavings } from "@infrawrench/ship-ui-core/desktop/savings"
+import { localSupport } from "./support"
+import { localOrphans } from "./orphans"
+
+export func loadLocalSavings(topic: string) Json {
+    snapshot := readLocalSavings(infrawrenchDbPath(),topic)
+    if snapshot.text("error") != "" { return snapshot }
+    return topic == "orphans" ? localOrphans(snapshot,now()) : localSupport(snapshot,now(),90)
+}

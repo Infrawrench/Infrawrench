@@ -1,0 +1,188 @@
+import { jsonValue, readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { join, len, substring, stripPrefix, trimEndChars } from "std/str"
+import { requireListPage, listPageError, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func convexApiBase() string {
+    return "https://api.convex.dev/v1"
+}
+
+func maxPages() number {
+    return 500
+}
+
+export func stripTrailingSlashes(url: string) string {
+    return trimEndChars(url, "/")
+}
+
+export func toError(status: number, label: string, raw: string) Json {
+    var code = ""
+    var message = ""
+    parsed := readJson(raw)
+    if parsed.kind() == "object" {
+        if parsed.get("code").kind() == "string" {
+            code = parsed.text("code")
+        }
+        if parsed.get("message").kind() == "string" {
+            message = parsed.text("message")
+        }
+    } else {
+        message = len(raw) > 300 ? substring(raw, 0, 300) : raw
+    }
+    if status == 401 {
+        return Json {
+            ok: false,
+            status: 401,
+            code,
+            error: "Convex API error 401: the access token was rejected. Create a new team access token under Team Settings > Access Tokens and update the account."
+        }
+    }
+    codePart := code != "" ? " (" + code + ")" : ""
+    msgPart := message != "" ? ": " + message : ""
+    return Json {
+        ok: false,
+        status,
+        code,
+        error: "Convex API error " + status + " for " + label + codePart + msgPart
+    }
+}
+
+export func convexQueryString(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in query.keys() {
+        val := query.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        strVal := val.kind() == "number" ? "" + val.asNum() : val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText()
+        parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(strVal))
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+func convexCall(ctx: Json, http: HttpHostServices, baseUrl: string, headers: Json, method: string, path: string, query: Json, body: Json) Json {
+    qs := convexQueryString(query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "Convex",
+        url: baseUrl + path + qs,
+        errorPath: path,
+        method,
+        headers,
+        body: encodedBody,
+        contentType: "with-body",
+        caCert: ctx.text("caCert"),
+        responseAs: "text"
+    }, http)
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 0 {
+            return Json { ok: false, status: 0, code: "", error: res.text("error") }
+        }
+        prefix := "Convex API error " + status + " for " + path + ": "
+        rawBody := stripPrefix(res.text("error"), prefix)
+        return toError(status, path, rawBody)
+    }
+    status := res.num("status")
+    raw := res.text("body")
+    if status == 204 || raw == "" {
+        return Json { ok: true, status, body: null }
+    }
+    parsed := readJson(raw)
+    if parsed.exists() {
+        return Json { ok: true, status, body: parsed }
+    }
+    return Json { ok: true, status, body: jsonValue(raw) }
+}
+
+func mgmtBase(ctx: Json) string {
+    custom := ctx.text("baseUrl")
+    return custom != "" ? stripTrailingSlashes(custom) : convexApiBase()
+}
+
+func mgmtHeaders(ctx: Json) Json {
+    return Json {
+        Authorization: "Bearer " + ctx.text("token"),
+        Accept: "application/json"
+    }
+}
+
+func deployHeaders(ctx: Json) Json {
+    return Json {
+        Authorization: "Convex " + ctx.text("token"),
+        Accept: "application/json"
+    }
+}
+
+export func mgmtGet(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return convexCall(ctx, http, mgmtBase(ctx), mgmtHeaders(ctx), "GET", path, query, jsonValue(null))
+}
+
+export func mgmtPost(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return convexCall(ctx, http, mgmtBase(ctx), mgmtHeaders(ctx), "POST", path, query, body)
+}
+
+export func mgmtPatch(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return convexCall(ctx, http, mgmtBase(ctx), mgmtHeaders(ctx), "PATCH", path, query, body)
+}
+
+export func deployGet(ctx: Json, http: HttpHostServices, deploymentUrl: string, path: string, query: Json) Json {
+    base := stripTrailingSlashes(deploymentUrl) + "/api/v1"
+    return convexCall(ctx, http, base, deployHeaders(ctx), "GET", path, query, jsonValue(null))
+}
+
+export func deployPost(ctx: Json, http: HttpHostServices, deploymentUrl: string, path: string, query: Json, body: Json) Json {
+    base := stripTrailingSlashes(deploymentUrl) + "/api/v1"
+    return convexCall(ctx, http, base, deployHeaders(ctx), "POST", path, query, body)
+}
+
+export func rowsOf(body: Json, route: string, key: string) Json {
+    check := requireListPage(body, "Convex", route, key)
+    if !check.flag("ok") {
+        return Json { ok: false, status: 0, incomplete: true, items: [], error: check.text("error") }
+    }
+    return Json { ok: true, items: check.get("items") }
+}
+
+export func paged(ctx: Json, http: HttpHostServices, route: string, path: string, extraQuery: Json) Json {
+    var all: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < maxPages() {
+        var q = extraQuery.kind() == "object" ? extraQuery : Json {}
+        q = q.set("limit", jsonValue(100))
+        if cursor != "" {
+            q = q.set("cursor", jsonValue(cursor))
+        }
+        res := mgmtGet(ctx, http, path, q)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := rowsOf(body, route, "items")
+        if !checked.flag("ok") { return checked }
+        for row in checked.rows("items") { all.push(row) }
+        pagination := body.get("pagination")
+        hasMore := pagination.kind() == "object" && pagination.flag("hasMore")
+        nextVal := pagination.kind() == "object" ? pagination.get("nextCursor") : jsonValue(null)
+        nextCursor := nextVal.present() ? nextVal.asText() : ""
+        if !hasMore || nextCursor == "" {
+            return Json { ok: true, items: all }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Convex", route, all.length, maxPages(), 0)
+    return Json { ok: false, status: 0, incomplete: true, items: [], error: truncErr.errorMessage() }
+}
+
+export func environmentVariablesOf(body: Json) Json {
+    vars := body.get("environmentVariables")
+    if vars.kind() == "null" {
+        return Json { ok: true, vars: Json {} }
+    }
+    if vars.kind() == "object" {
+        return Json { ok: true, vars }
+    }
+    errJs := listPageError("Convex", "/list_environment_variables", "environmentVariables", vars, body)
+    return Json { ok: false, status: 0, incomplete: true, error: errJs.errorMessage() }
+}

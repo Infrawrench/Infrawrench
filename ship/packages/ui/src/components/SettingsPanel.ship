@@ -1,0 +1,244 @@
+import { queryParam } from "std/router"
+import { toUpper } from "std/str"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { settingsGroupProductId } from "@infrawrench/ship-ui-core/navigation"
+import { findSettingsSection, settingsGroups, settingsSectionsForGroup } from "@infrawrench/ship-ui-core/settings"
+import { Workspace } from "../state/Workspace"
+import { Policies } from "./jit/Settings"
+import { AgentsSettingsSection } from "./settings/AgentsSection"
+import { AiAttributionSettingsSection } from "./settings/AiAttribution"
+import { AppsSection } from "./settings/AppsSection"
+import { BillingSettingsSection } from "./settings/BillingSection"
+import { ConfigAsCodeSettingsSection } from "./settings/ConfigSection"
+import { CostVisibilitySettingsSection } from "./settings/CostVisibilitySection"
+import { CurrencySettingsSection } from "./settings/CurrencySection"
+import { FreezesSettingsSection } from "./settings/FreezesSection"
+import { GeneralSection } from "./settings/GeneralSection"
+import { GitSettingsSection } from "./settings/GitSection"
+import { GithubIssues } from "./settings/GithubIssues"
+import { HostingSettingsSection } from "./settings/HostingSection"
+import { CostSettings } from "./settings/costs/Panel"
+import { isCostSetting } from "./settings/costs/access"
+import { TrackerSection } from "./settings/IssueTracker"
+import { NotificationsSection } from "./settings/NotificationsSection"
+import { isAccessSetting } from "./settings/access/requests"
+import { AuditLogSettingsSection } from "./settings/access/AuditLog"
+import { BastionsSettingsSection } from "./settings/access/Bastions"
+import { openAccessDialog } from "./settings/access/Dialog"
+import { SshHostKeysSettingsSection } from "./settings/access/SshHostKeys"
+import { SessionRecordingsSettingsSection } from "./settings/recordings/Section"
+import { PrChecksSettingsSection } from "./settings/PrChecksSection"
+import { RolesSettingsSection } from "./settings/RolesSection"
+import { AccessRequestsSettingsSection } from "./settings/AccessRequestsSection"
+import { ApprovalsSettingsSection } from "./settings/ApprovalsSection"
+import { CredentialHygieneSettingsSection } from "./settings/CredentialHygieneSection"
+import { OnCallSettingsSection } from "./settings/OnCallSection"
+import { isOperationsSetting, settingsHost } from "./settings/operations"
+import { TagKeysSettingsSection } from "./settings/TagKeysSection"
+import { TagPolicySettingsSection } from "./settings/TagPolicySection"
+import { TeamSection } from "./settings/TeamSection"
+import { toggleProduct } from "./settings/actions/Apps"
+import { aiQuery } from "./settings/actions/Integrations"
+import {
+    keyDialog,
+    notificationView,
+    openWorkflows,
+    removeJitPolicy,
+    openTeamChecklist,
+    roleDialog,
+    selectSection,
+} from "./settings/actions/Navigation"
+import { account, saveProfile, selectLocale } from "./settings/actions/Profile"
+import { submitSettings } from "./settings/actions/Submit"
+import { openNotificationTarget, updateNotificationDraft } from "./settings/actions/Notifications"
+import { channelNames } from "./settings/notifications/model"
+import { includes } from "std/collections"
+import { KeyTable } from "./settings/keys/Table"
+
+export func SettingsPanel(app: Workspace, dialogScopeKey: string) {
+    if app.session.orgId == "" {
+        return (
+            <div class="flex-1 flex items-center justify-center p-8">
+                <div class="text-sm text-on-surface-muted max-w-sm text-center whitespace-normal">
+                    Organization settings live in Infrawrench Cloud. Sign in and pick an organization to manage them.
+                </div>
+            </div>
+        )
+    }
+
+    groups := settingsGroups(app.session.disabledProducts,app.session.grants)
+    notificationPane := app.settings.notificationView
+    sec := findSettingsSection(queryParam(app.nav.route,"section"))
+    settingsSection := sec.key
+    onSettingsAction := (method: string, path: string, body: string, message: string) => {
+        submitSettings(app,settingsSection,method,path,body,message)
+    }
+    host := settingsHost(app.session.orgId,app.session.token,app.session.revision,app.settings.revision,app.session.grants)
+    // Route navigation can render before the workspace watcher advances the
+    // revision. Mount request-owning panels only once the new visit is ready.
+    opening := (isOperationsSetting(settingsSection) || isAccessSetting(settingsSection)) && app.settings.loaded != app.session.orgId + ":" + settingsSection
+    inlineHeader := isOperationsSetting(settingsSection) || isCostSetting(settingsSection) || settingsSection == "session-recordings" || settingsSection == "bastions" || settingsSection == "ssh-host-keys" || settingsSection == "jit-access" || settingsSection == "git" || settingsSection == "roles" || settingsSection == "api-keys" || settingsSection == "ssh-keys"
+    compactHeader := settingsSection == "cost-visibility" || settingsSection == "tag-policy" || settingsSection == "paging" || settingsSection == "currency" || settingsSection == "ai-attribution" || settingsSection == "config" || settingsSection == "github-issues" || settingsSection == "jira" || settingsSection == "linear" || settingsSection == "pr-checks"
+
+    return (
+        <div class="flex flex-1 min-h-0 overflow-hidden">
+            <div class="w-48 shrink-0 border-r border-border p-4 flex flex-col overflow-y-auto">
+                <div class="flex items-center gap-2 text-on-surface-secondary mb-4 shrink-0">
+                    <icon name="settings" class="size-4 shrink-0" />
+                    <span class="text-sm font-semibold">Settings</span>
+                </div>
+                {groups.map((grp,index) => (
+                    <div class={index + 1 == groups.length ? "flex flex-col shrink-0" : "flex flex-col shrink-0 mb-4"}>
+                        <div class="mb-1 flex items-center gap-1.5 px-3">
+                            {settingsGroupProductId(grp) != "" ? (
+                                <icon name={settingsGroupProductId(grp)} class="size-3 text-on-surface-muted shrink-0" />
+                            ) : null}
+                            <span class="text-[11px] font-medium tracking-wide text-on-surface-muted">{grp == "Incidents" ? "INCIDENT RESPONSE" : toUpper(grp)}</span>
+                        </div>
+                        <div class="flex flex-col gap-1">
+                            {settingsSectionsForGroup(grp, app.session.grants).map((s) => (
+                                <button
+                                    class={settingsSection == s.key
+                                        ? "w-full text-left rounded-lg px-3 py-1.5 text-sm bg-surface-overlay text-on-surface"
+                                        : "w-full text-left rounded-lg px-3 py-1.5 text-sm text-on-surface-tertiary hover:text-on-surface-secondary hover:bg-surface-overlay"
+                                    }
+                                    onClick={() => { selectSection(app, s.key) }}
+                                >
+                                    <span class="flex-1 min-w-0 whitespace-normal">{s.label}</span>
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+                ))}
+            </div>
+
+            <div class="flex-1 min-w-0 overflow-y-auto p-6 flex flex-col">
+                {!inlineHeader && (settingsSection != "" || (!app.settings.loading && app.profile.loadIssue == "")) ? (
+                    <div class={settingsSection == "billing" || settingsSection == "team" || settingsSection == "apps" || settingsSection == "" ? "flex flex-col mb-6" : compactHeader ? "flex flex-col mb-1" : "flex flex-col mb-5"}>
+                        <h1 class="text-xl font-semibold text-on-surface">{sec.label}</h1>
+                        {settingsSection == "apps" || settingsSection == "" ? (
+                            <span class="mt-1 text-sm text-on-surface-muted whitespace-normal">
+                                {settingsSection == "apps" ? "An app that is off is hidden for everyone, and chat and MCP cannot use its tools. Its data is kept." : "Your personal account. These settings follow you across every organization you belong to."}
+                            </span>
+                        ) : <div />}
+                    </div>
+                ) : <div />}
+
+                {settingsSection == "" && app.settings.loading ? (
+                    <span role="status" class="text-sm text-on-surface-muted animate-pulse">Loading…</span>
+                ) : app.settings.loading || opening ? (
+                    <div class="border border-border rounded-xl p-6 text-xs text-on-surface-muted max-w-3xl">Loading {sec.label}…</div>
+                ) : settingsSection == "" && (app.profile.loadIssue != "" || app.profile.details.id == "" || app.profile.details.email == "") ? (
+                    <div class="flex items-center gap-3">
+                        <span role="alert" class="text-sm text-danger whitespace-normal">{app.profile.loadIssue == "" ? "Failed to load your profile." : app.profile.loadIssue}</span>
+                        <button class="text-sm text-info hover:text-info-strong underline shrink-0" onClick={() => { app.settings.loaded = "" }}>Retry</button>
+                    </div>
+                ) : settingsSection == "" ? (
+                    <GeneralSection
+                        activeOrgId={app.session.orgId}
+                        access={app.profile.access} onSecurity={(action: Json) => { app.profile.securityIntent = action }}
+                        profile={app.profile.details} saving={app.profile.saving} feedback={app.profile.feedback}
+                        currentLocale={app.session.locale}
+                        onSelectLocale={(code: string) => { selectLocale(app, code) }}
+                        emailDialog={app.profile.emailDialog} resending={app.profile.resending}
+                        passwordBusy={app.profile.passwordBusy} passwordIssue={app.profile.passwordIssue}
+                        onAccount={(action: string) => { account(app, action) }}
+                        onSaveProfile={(first: string, last: string) => { saveProfile(app, first, last) }}
+                    />
+                ) : settingsSection == "apps" ? (
+                    <AppsSection host={host} issue={app.settings.appsIssue}
+                        disabledProducts={app.session.disabledProducts}
+                        canEdit={hasOrgPermission(app.session.grants, "org:apps:write")}
+                        saving={app.session.savingApps}
+                        onToggleProduct={(productId: string) => { toggleProduct(app, productId) }}
+                    />
+                ) : settingsSection == "team" ? (
+                    <TeamSection host={host} directory={app.team.directory}
+                        upgrade={() => { selectSection(app,"billing") }}
+                        openChecklist={(id: string) => { openTeamChecklist(app,host.scope,id) }} />
+                ) : settingsSection == "roles" ? (
+                    <RolesSettingsSection data={app.team.roles} host={host} retry={() => { app.settings.loaded = "" }}
+                        onDialog={(mode: string, role: string) => { roleDialog(app, mode, role) }} />
+                ) : settingsSection == "api-keys" || settingsSection == "ssh-keys" ? (
+                    <KeyTable data={app.settings.rawJson} ssh={settingsSection == "ssh-keys"} canLend={hasOrgPermission(app.session.grants,"ssh-keys:write")} busy={(app.dialog.kind == "access-key")} edit={(target: string) => { keyDialog(app, dialogScopeKey, target) }} notify={(msg: string) => { app.nav.toast = msg }} retry={() => { app.settings.loaded = "" }} />
+                ) : settingsSection == "agents" ? (
+                    <AgentsSettingsSection host={host} />
+                ) : settingsSection == "billing" ? (
+                    <BillingSettingsSection raw={app.settings.rawJson} grants={app.session.grants} busy={app.settings.billingBusy} onAction={onSettingsAction} />
+                ) : settingsSection == "audit-log" ? (
+                    <AuditLogSettingsSection host={host} />
+                ) : settingsSection == "config" ? (
+                    <ConfigAsCodeSettingsSection grants={app.session.grants} exportStatus={app.settings.configExport} failure={app.settings.configIssue} busy={app.settings.configBusy} preview={app.settings.configPreview} result={app.settings.rawJson} onAction={onSettingsAction} />
+                ) : settingsSection == "paging" ? (
+                    <NotificationsSection view={notificationPane} channel={app.settings.notificationChannel}
+                        draft={app.settings.notificationDrafts.get(notificationPane)} feedback={app.settings.notificationFeedback}
+                        update={(patch: Json) => { updateNotificationDraft(app,notificationPane,patch) }}
+                        navigate={(target: string) => { openNotificationTarget(app,target) }}
+                        onView={(view: string) => {
+                            if includes(channelNames(),view) { app.settings.notificationChannel = view }
+                            notificationView(app,view)
+                        }} data={app.settings.rawJson} grants={app.session.grants} onAction={onSettingsAction} />
+                ) : settingsSection == "git" ? (
+                    <GitSettingsSection overview={app.settings.rawJson} repositories={app.settings.gitRepositories} canAdmin={hasOrgPermission(app.session.grants,"git:admin")}
+                        busy={app.settings.gitBusy} issue={app.settings.gitIssue} onUpgrade={() => { selectSection(app, "billing") }} onAction={onSettingsAction} />
+                ) : settingsSection == "hosting" ? (
+                    <HostingSettingsSection host={host} />
+                ) : settingsSection == "jira" || settingsSection == "linear" ? (
+                    <TrackerSection org={app.session.orgId} token={app.session.token} instance={app.settings.revision} provider={settingsSection} raw={app.settings.rawJson}
+                        canEdit={hasOrgPermission(app.session.grants,settingsSection + ":write")}
+                        retry={() => { app.settings.loaded = "" }} changed={() => { app.issues.filingScope = "" }} />
+                ) : settingsSection == "github-issues" ? (
+                    <GithubIssues org={app.session.orgId} token={app.session.token} instance={app.settings.revision} raw={app.settings.rawJson}
+                        canEdit={hasOrgPermission(app.session.grants,"org:settings:write")} canInstall={hasOrgPermission(app.session.grants,"dashboards:write")}
+                        retry={() => { app.settings.loaded = "" }} changed={() => { app.issues.filingScope = "" }} />
+                ) : settingsSection == "ssh-host-keys" ? (
+                    <SshHostKeysSettingsSection host={host} edit={(request: Json) => { openAccessDialog(app,dialogScopeKey,settingsSection,request) }} />
+                ) : settingsSection == "bastions" ? (
+                    <BastionsSettingsSection host={host} edit={(request: Json) => { openAccessDialog(app,dialogScopeKey,settingsSection,request) }} />
+                ) : settingsSection == "tag-policy" ? (
+                    <TagPolicySettingsSection retry={() => { app.settings.loaded = "" }} raw={app.settings.rawJson} grants={app.session.grants}
+                        report={app.allocation.policyReport} saving={app.allocation.policySaving} version={app.allocation.policyVersion} saveError={app.allocation.policyError}
+                        rules={app.allocation.rules} busy={app.allocation.busy} added={app.allocation.added} virtualValues={app.settings.editor}
+                        onManage={() => { selectSection(app, "cost-centres") }} onAction={onSettingsAction} />
+                ) : settingsSection == "tag-keys" ? (
+                    <TagKeysSettingsSection host={host} />
+                ) : settingsSection == "cost-visibility" ? (
+                    <CostVisibilitySettingsSection saving={app.allocation.scopeSaving} failure={app.allocation.scopeFailure} editing={app.settings.editor} onEdit={(value: string) => { app.settings.editor = value }} raw={app.settings.rawJson} editable={hasOrgPermission(app.session.grants,"team:role:write")} onAction={onSettingsAction} />
+                ) : isCostSetting(settingsSection) ? (
+                    <CostSettings app={app} section={settingsSection} dialogScope={dialogScopeKey} />
+                ) : settingsSection == "ai-attribution" ? (
+                    <AiAttributionSettingsSection scope={host.scope} sourceSaved={app.ai.sourceSaved} dimensionSaved={app.ai.dimensionSaved} refreshed={app.ai.refreshed} pending={app.ai.pending} problem={app.ai.problem} sources={app.settings.rawJson} dimensions={app.ai.dimensions} kinds={app.ai.kinds} stats={app.ai.stats} spend={app.ai.spend} locations={app.ai.locations} grants={app.session.grants} onQuery={(path: string) => { aiQuery(app, path) }} onAction={onSettingsAction} />
+                ) : settingsSection == "currency" ? (
+                    <CurrencySettingsSection rawJson={app.settings.rawJson} pending={app.currency.pending} failure={app.currency.failure}
+                        imported={app.currency.import} importIssue={app.currency.importIssue} previewCsv={app.currency.previewCsv}
+                        version={app.currency.version} action={app.currency.action} canEdit={hasOrgPermission(app.session.grants, "org:settings:write")}
+                        onAction={(method: string, path: string, body: string, message: string) => {
+                            current := settingsHost(app.session.orgId,app.session.token,app.session.revision,app.settings.revision,app.session.grants)
+                            if current.scope == host.scope { onSettingsAction(method,path,body,message) }
+                        }} />
+                ) : settingsSection == "on-call" ? (
+                    <OnCallSettingsSection host={host} />
+                ) : settingsSection == "access-requests" ? (
+                    <AccessRequestsSettingsSection host={host} />
+                ) : settingsSection == "jit-access" ? (
+                    <Policies org={app.session.orgId} token={app.session.token} revision={app.tools.panelRevision} workspace={app.settings.revision} remove={(id: string) => { removeJitPolicy(app, dialogScopeKey, id) }}
+                        read={hasOrgPermission(app.session.grants,"access:read")} write={hasOrgPermission(app.session.grants,"org:settings:write")} />
+                ) : settingsSection == "session-recordings" ? (
+                    <SessionRecordingsSettingsSection host={host} />
+                ) : settingsSection == "credential-hygiene" ? (
+                    <CredentialHygieneSettingsSection host={host} open={(target: string) => { selectSection(app,target) }} />
+                ) : settingsSection == "freezes" ? (
+                    <FreezesSettingsSection host={host} changed={() => { app.notices.freezeChanged = app.notices.freezeChanged + 1 }} />
+                ) : settingsSection == "pr-checks" ? (
+                    <PrChecksSettingsSection org={app.session.orgId} token={app.session.token} instance={app.settings.revision} raw={app.settings.rawJson}
+                        canEdit={hasOrgPermission(app.session.grants,"org:settings:write")} canInstall={hasOrgPermission(app.session.grants,"dashboards:write")}
+                        retry={() => { app.settings.loaded = "" }} />
+                ) : settingsSection == "approvals" ? (
+                    <ApprovalsSettingsSection host={host} onOpen={() => { openWorkflows(app) }} />
+                ) : (
+                    <span class="text-sm text-on-surface-muted">This settings section is unavailable.</span>
+                )}
+            </div>
+        </div>
+    )
+}

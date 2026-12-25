@@ -1,0 +1,67 @@
+{
+  "id": "fly",
+  "egressHosts": ["api.machines.dev", "api.fly.io"],
+  "displayName": "Fly.io",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#7B3BE2\"/>\n    <g transform=\"translate(15,18) scale(0.7)\">\n      <path d=\"M50 10 L85 35 L85 70 L50 95 L15 70 L15 35 Z\" fill=\"white\" opacity=\"0.9\"/>\n      <path d=\"M50 25 L72 40 L72 62 L50 78 L28 62 L28 40 Z\" fill=\"#7B3BE2\"/>\n      <path d=\"M50 38 L60 45 L60 57 L50 64 L40 57 L40 45 Z\" fill=\"white\"/>\n    </g>\n  </svg>",
+  "credentialFields": [
+    {
+      "key": "apiToken",
+      "label": "API Token",
+      "description": "A Fly.io API token. Generate one with `fly tokens create` or from the Fly.io dashboard under Account → Access Tokens.",
+      "sensitive": true,
+      "placeholder": ""
+    },
+    {
+      "key": "orgSlug",
+      "label": "Organization Slug",
+      "description": "The Fly.io organization slug. Use \"personal\" for your personal account, or the org slug from your Fly.io dashboard.",
+      "sensitive": false,
+      "placeholder": "personal",
+      "defaultValue": "personal"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "statusFeed": {
+    "url": "https://status.flyio.net/api/v2/incidents.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.flyio.net"
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "container",
+        "label": "Fly Machine",
+        "defaults": {
+          "machine": "performance-2x",
+          "image": "docker.io/library/buildpack-deps:noble-curl",
+          "region": "iad"
+        },
+        "typicalStartSeconds": 20,
+        "machineSuggestions": [
+          "shared-cpu-2x",
+          "shared-cpu-4x",
+          "shared-cpu-8x",
+          "performance-1x",
+          "performance-2x",
+          "performance-4x",
+          "performance-8x",
+          "performance-4x-16gb",
+          "performance-16x"
+        ]
+      }
+    ],
+    "helpLink": {
+      "label": "Make an organization token with fly tokens create org",
+      "url": "https://docs.fly.io/security/tokens"
+    }
+  }
+}

@@ -1,0 +1,134 @@
+[cfg(target = "ts")]
+import { JsValue, construct, jsGlobal, jsListener, jsUndefined, sync } from "std/js"
+import { floor } from "std/math"
+[cfg(target = "ts")]
+import { Sound, samplesOf } from "@infrawrench/ship-appstream/audio"
+
+// Plays a session's sound. The host mixes all its applications into one stream,
+// so there is one of these for a session however many windows are open.
+
+// Sound shares its connection with the pictures, so it is played this many
+// seconds after it could be. That grows if it still comes too late.
+const LEAD = 0.15
+const LONGEST_LEAD = 0.5
+const LATE = 0.02
+
+[cfg(target = "ts")]
+export struct Speaker {
+    // Tells the host whether to send any.
+    stream: (on: bool) => void
+    context: JsValue
+    volume: JsValue
+    resume: JsValue
+    next: number
+    lead: number
+    // The last piece played, or -1.
+    seq: number
+    muted: bool
+    playing: bool
+}
+
+[cfg(target = "ts")]
+export func speaker(stream: (on: bool) => void) Speaker {
+    return Speaker { stream, context: jsUndefined(), volume: jsUndefined(), resume: jsUndefined(), next: 0, lead: LEAD, seq: 0 - 1, muted: false, playing: false }
+}
+
+[cfg(target = "ts")]
+func onGestures(out: Speaker, method: string) void {
+    page := jsGlobal("window")
+    for name in ["pointerdown", "keydown"] {
+        if method == "add" { sync(page.addEventListener(name, out.resume)) } else { sync(page.removeEventListener(name, out.resume)) }
+    }
+}
+
+[cfg(target = "ts")]
+func quiet(out: Speaker) void {
+    out.seq = 0 - 1
+    if out.resume.present() { onGestures(out, "remove") }
+    out.resume = jsUndefined()
+    if out.context.present() { sync(out.context.close()) }
+    out.context = jsUndefined()
+    out.volume = jsUndefined()
+    out.next = 0
+    out.lead = LEAD
+}
+
+// Nobody is there to hear it once the last window is gone.
+[cfg(target = "ts")]
+export func setPlaying(out: Speaker, playing: bool) void {
+    if out.playing == playing { return }
+    out.playing = playing
+    if playing {
+        if !out.muted { out.stream(true) }
+        return
+    }
+    out.stream(false)
+    quiet(out)
+}
+
+[cfg(target = "ts")]
+export func setMuted(out: Speaker, muted: bool) void {
+    out.muted = muted
+    if out.volume.present() { sync(jsGlobal("Reflect").set(out.volume.get("gain"), "value", muted ? 0 : 1)) }
+    out.stream(!muted)
+}
+
+[cfg(target = "ts")]
+func opened(out: Speaker) bool {
+    if out.context.present() { return true }
+    context := construct(jsGlobal("AudioContext")())
+    if context.failed() { return false }
+    out.context = context
+    out.volume = sync(context.createGain())
+    sync(out.volume.connect(context.get("destination")))
+    return true
+}
+
+[cfg(target = "ts")]
+export func playSound(out: Speaker, sound: Sound) void {
+    // A piece can still be on its way after somebody muted it.
+    if out.muted || !out.playing || !opened(out) { return }
+    context := out.context
+    if context.text("state") == "suspended" {
+        // A page may not make a sound until somebody touches it. Its clock
+        // stands still too, so anything scheduled now would come out at once.
+        if !out.resume.present() {
+            out.resume = jsListener((_args: JsValue[]) => { sync(context.resume()) }, () => {})
+            onGestures(out, "add")
+        }
+        sync(context.resume())
+        out.seq = 0 - 1
+        return
+    }
+    samples := samplesOf(sound)
+    channels := sound.channels > 0 ? sound.channels : 1
+    frames := floor(samples.values.length / channels)
+    if samples.problem != "" || frames == 0 { return }
+    buffer := sync(context.createBuffer(channels, frames, sound.sampleRate))
+    if buffer.failed() { return }
+    var channel = 0
+    for channel < channels {
+        var values: number[] = []
+        var at = channel
+        for at < frames * channels {
+            values.push(samples.values[at] / 32768)
+            at = at + channels
+        }
+        target := sync(buffer.getChannelData(channel))
+        sync(target.set(values))
+        channel = channel + 1
+    }
+    gap := out.seq >= 0 && sound.seq != (out.seq + 1) % 4294967296
+    out.seq = sound.seq
+    clock := context.num("currentTime")
+    late := out.next < clock + LATE
+    if sound.reset || gap || late {
+        if late && !sound.reset && !gap && out.next > 0 { out.lead = out.lead * 1.5 < LONGEST_LEAD ? out.lead * 1.5 : LONGEST_LEAD }
+        out.next = clock + out.lead
+    }
+    source := sync(context.createBufferSource())
+    sync(jsGlobal("Reflect").set(source, "buffer", buffer))
+    sync(source.connect(out.volume))
+    sync(source.start(out.next))
+    out.next = out.next + frames / sound.sampleRate
+}

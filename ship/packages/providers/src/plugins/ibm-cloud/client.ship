@@ -1,0 +1,872 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, endsWith, contains, replace
+} from "std/str"
+import { finite, parseNumber } from "std/math"
+import { utf8, fromBase64 } from "std/bytes"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes } from "std/collections"
+import { findMatches } from "std/regex"
+import {
+    externalIdOf,
+    pathEncode,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    createIbmApiState,
+    ibmGet,
+    ibmPost,
+    ibmPatch,
+    ibmDelete,
+    ibmRequestXml,
+    ibmRequestBytes,
+    isPermissionGapStatus
+} from "./api"
+import {
+    defaultRegion,
+    vpcQuery,
+    vpcBase,
+    codeEngineBase,
+    databasesBase,
+    resourceControllerBase,
+    containersBase,
+    cosEndpoint,
+    validateHostRegion
+} from "./regions"
+import {
+    listAccount,
+    listResourceGroups,
+    listInstances,
+    getInstance,
+    listVolumes,
+    listVpcs,
+    listSubnets,
+    listSecurityGroups,
+    listFloatingIps,
+    listLoadBalancers,
+    listKeys,
+    listClusters,
+    getCluster,
+    poolsOf,
+    listWorkerPools,
+    listProjects,
+    listApps,
+    listServiceInstances,
+    databaseResource,
+    listDatabases,
+    listBuckets,
+    mapApp,
+    mapServiceInstance,
+    splitRegional,
+    splitPool,
+    splitApp,
+    malformedIdError,
+    notFoundError,
+    xmlValue
+} from "./listers"
+import {
+    getCreateConfig as buildCreateConfig,
+    createResource as runCreateResource
+} from "./create"
+import {
+    fetchCostData as runFetchCostData,
+    fetchCredits as runFetchCredits,
+    monthToDate
+} from "./billing"
+import {
+    ibmCiPreflight,
+    ibmCiStart,
+    ibmCiStatus,
+    ibmCiTeardown,
+    ibmCiListTagged
+} from "./ci_executor"
+import { renderDetail as renderIbmDetail, renderSidebarItem as renderIbmSidebar } from "./render"
+
+func mergePatchHeaders() Json {
+    return Json { "content-type": "application/merge-patch+json" }
+}
+
+func isVpcListerType(typeId: string) bool {
+    return includes([
+        "volume",
+        "vpc",
+        "subnet",
+        "security-group",
+        "floating-ip",
+        "load-balancer",
+        "ssh-key"
+    ], typeId)
+}
+
+func isInstanceAction(actionId: string) bool {
+    return includes(["start", "stop", "stop-force", "reboot"], actionId)
+}
+
+func appPath(projectId: string, name: string) string {
+    return "/projects/" + pathEncode(projectId) + "/apps/" + pathEncode(name)
+}
+
+func decodeXml(s: string) string {
+    var out = replace(s, "&lt;", "<")
+    out = replace(out, "&gt;", ">")
+    out = replace(out, "&quot;", "\"")
+    out = replace(out, "&apos;", "'")
+    out = replace(out, "&amp;", "&")
+    return out
+}
+
+func maxBrowsePages() number { return 50 }
+func maxFolderDeletePages() number { return 100 }
+func cosPlacePath() string { return "/{bucket}?list-type=2" }
+
+func nextObjectToken(xml: string) Json {
+    if xmlValue(xml, "IsTruncated") != "true" {
+        return Json { ok: true, token: "" }
+    }
+    token := xmlValue(xml, "NextContinuationToken")
+    if token == "" {
+        errVal := listPageError("IBM Cloud", cosPlacePath(), "NextContinuationToken", jsonValue(null), jsonValue(xml))
+        return Json { ok: false, error: errVal.errorMessage() }
+    }
+    return Json { ok: true, token: decodeXml(token) }
+}
+
+func firstHost(connection: Json) Json {
+    if connection.kind() != "object" { return jsonValue(null) }
+    for key in connection.keys() {
+        val := connection.get(key)
+        if val.kind() != "object" { continue }
+        hosts := val.rows("hosts")
+        if hosts.length > 0 && hosts[0].kind() == "object" {
+            return hosts[0]
+        }
+    }
+    return jsonValue(null)
+}
+
+func splitRegionsCsv(raw: string) string[] {
+    if trim(raw) == "" { return [] }
+    var out: string[] = []
+    for part in split(replace(raw, ",", " "), " ") {
+        p := trim(part)
+        if p != "" { out.push(p) }
+    }
+    return out
+}
+
+func bucketUrlOf(bucket: string, key: string) Json {
+    sp := splitRegional(bucket)
+    if !sp.flag("ok") { return sp }
+    locCheck := validateHostRegion(sp.text("region"))
+    if !locCheck.flag("ok") { return locCheck }
+    var path = ""
+    if key != "" {
+        var segs: string[] = []
+        for s in split(key, "/") {
+            segs.push(encodeUrlComponent(s))
+        }
+        path = "/" + join(segs, "/")
+    }
+    return Json {
+        ok: true,
+        url: "https://" + cosEndpoint(locCheck.text("region")) + "/" + encodeUrlComponent(sp.text("id")) + path
+    }
+}
+
+export func createIbmCloudClient(creds: Json, types: Json[], services: HostServices) PluginClient | null {
+    apiKey := trim(creds.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    homeRegion := trim(creds.text("region")) != "" ? trim(creds.text("region")) : defaultRegion()
+    configuredRegions := splitRegionsCsv(creds.text("regions"))
+    caCert := creds.text("caCert")
+    http := httpOf(services)
+
+    apiState := createIbmApiState(apiKey, caCert)
+    invCache := dict<Json>()
+
+    runList := (typeId: string, acctId: string, regionHint: string) => {
+        if typeId == "account" { return listAccount(apiState, invCache, http, homeRegion, configuredRegions, acctId) }
+        if typeId == "resource-group" { return listResourceGroups(apiState, http, acctId) }
+        if typeId == "instance" { return listInstances(apiState, invCache, http, homeRegion, configuredRegions, acctId, regionHint) }
+        if typeId == "volume" { return listVolumes(apiState, invCache, http, homeRegion, configuredRegions, acctId, regionHint) }
+        if typeId == "vpc" { return listVpcs(apiState, invCache, http, homeRegion, configuredRegions, acctId, regionHint) }
+        if typeId == "subnet" { return listSubnets(apiState, invCache, http, homeRegion, configuredRegions, acctId, regionHint) }
+        if typeId == "security-group" { return listSecurityGroups(apiState, invCache, http, homeRegion, configuredRegions, acctId, regionHint) }
+        if typeId == "floating-ip" { return listFloatingIps(apiState, invCache, http, homeRegion, configuredRegions, acctId, regionHint) }
+        if typeId == "load-balancer" { return listLoadBalancers(apiState, invCache, http, homeRegion, configuredRegions, acctId, regionHint) }
+        if typeId == "ssh-key" { return listKeys(apiState, invCache, http, homeRegion, configuredRegions, acctId, regionHint) }
+        if typeId == "kubernetes-cluster" { return listClusters(apiState, http, acctId, regionHint) }
+        if typeId == "worker-pool" { return listWorkerPools(apiState, http, acctId, regionHint) }
+        if typeId == "code-engine-project" { return listProjects(apiState, invCache, http, homeRegion, configuredRegions, acctId, regionHint) }
+        if typeId == "code-engine-app" { return listApps(apiState, invCache, http, homeRegion, configuredRegions, acctId, regionHint) }
+        if typeId == "cos-bucket" { return listBuckets(apiState, http, acctId) }
+        if typeId == "database" { return listDatabases(apiState, http, acctId, regionHint) }
+        if typeId == "service-instance" { return listServiceInstances(apiState, http, acctId) }
+        return Json { ok: false, status: 400, error: "IBM Cloud plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    findInList := (typeId: string, ext: string, listRes: Json) => {
+        if !listRes.flag("ok") { return listRes }
+        for item in listRes.rows("items") {
+            if item.text("externalId") == ext {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return notFoundError(typeId, ext)
+    }
+
+    getByExt := (typeId: string, ext: string, acctId: string) => {
+        if typeId == "instance" {
+            sp := splitRegional(ext)
+            if !sp.flag("ok") { return sp }
+            return getInstance(apiState, http, acctId, sp.text("region"), sp.text("id"))
+        }
+        if typeId == "kubernetes-cluster" {
+            return getCluster(apiState, http, acctId, ext)
+        }
+        if typeId == "worker-pool" {
+            sp := splitPool(ext)
+            if !sp.flag("ok") { return sp }
+            return findInList(typeId, ext, poolsOf(apiState, http, acctId, sp.text("cluster")))
+        }
+        if typeId == "code-engine-app" {
+            sp := splitApp(ext)
+            if !sp.flag("ok") { return sp }
+            baseRes := codeEngineBase(sp.text("region"))
+            if !baseRes.flag("ok") { return baseRes }
+            res := ibmGet(apiState, http, baseRes.text("url"), appPath(sp.text("projectId"), sp.text("name")), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapApp(acctId, sp.text("region"), sp.text("projectId"), res.get("body")) }
+        }
+        if typeId == "code-engine-project" {
+            sp := splitRegional(ext)
+            if !sp.flag("ok") { return sp }
+            return findInList(typeId, ext, listProjects(apiState, invCache, http, homeRegion, configuredRegions, acctId, sp.text("region")))
+        }
+        if typeId == "database" || typeId == "service-instance" {
+            res := ibmGet(apiState, http, resourceControllerBase(), "/v2/resource_instances/" + pathEncode(ext), Json {})
+            if !res.flag("ok") { return res }
+            r := res.get("body")
+            mapped := typeId == "database" ? databaseResource(apiState, http, acctId, r) : mapServiceInstance(acctId, r)
+            return Json { ok: true, resource: mapped }
+        }
+        if typeId == "account" || typeId == "resource-group" || typeId == "cos-bucket" {
+            return findInList(typeId, ext, runList(typeId, acctId, ""))
+        }
+        if isVpcListerType(typeId) {
+            sp := splitRegional(ext)
+            if !sp.flag("ok") { return sp }
+            return findInList(typeId, ext, runList(typeId, acctId, sp.text("region")))
+        }
+        return Json { ok: false, status: 400, error: "IBM Cloud plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    databaseHost := (crn: string) => {
+        rRes := ibmGet(apiState, http, resourceControllerBase(), "/v2/resource_instances/" + pathEncode(crn), Json {})
+        if !rRes.flag("ok") { return rRes }
+        region := rRes.get("body").text("region_id") != "" ? rRes.get("body").text("region_id") : defaultRegion()
+        dbBaseRes := databasesBase(region)
+        if !dbBaseRes.flag("ok") { return dbBaseRes }
+        dbBase := dbBaseRes.text("url")
+        infoRes := ibmGet(apiState, http, dbBase, "/deployments/" + pathEncode(crn), Json {})
+        if !infoRes.flag("ok") { return infoRes }
+        adminUsers := infoRes.get("body").get("deployment").get("admin_usernames")
+        user := adminUsers.text("database") != "" ? adminUsers.text("database") : "admin"
+        for endpoint in ["public", "private"] {
+            connRes := ibmGet(
+                apiState,
+                http,
+                dbBase,
+                "/deployments/" + pathEncode(crn) + "/users/database/" + pathEncode(user) + "/connections/" + pathEncode(endpoint),
+                Json {}
+            )
+            if connRes.flag("ok") {
+                host := firstHost(connRes.get("body").get("connection"))
+                if host.kind() == "object" && host.text("hostname") != "" {
+                    return Json { ok: true, found: true, host }
+                }
+            }
+        }
+        return Json { ok: true, found: false, host: null }
+    }
+
+    patchVpcResource := (typeId: string, sp: Json, fields: Json) => {
+        baseRes := vpcBase(sp.text("region"))
+        if !baseRes.flag("ok") { return baseRes }
+        baseUrl := baseRes.text("url")
+        seg := pathEncode(sp.text("id"))
+        if typeId == "instance" {
+            var body = Json {}
+            if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.text("profile") != "" { body = body.set("profile", Json { name: fields.text("profile") }) }
+            if body.keys().length == 0 { return Json { ok: true } }
+            return ibmPatch(apiState, http, baseUrl, "/instances/" + seg, vpcQuery(), body, mergePatchHeaders())
+        }
+        if typeId == "volume" {
+            var body = Json {}
+            if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.text("capacityGb") != "" {
+                cap := parseNumber(fields.text("capacityGb"))
+                if finite(cap) { body = body.set("capacity", jsonValue(cap)) }
+            }
+            if body.keys().length == 0 { return Json { ok: true } }
+            return ibmPatch(apiState, http, baseUrl, "/volumes/" + seg, vpcQuery(), body, mergePatchHeaders())
+        }
+        if fields.text("name") == "" { return Json { ok: true } }
+        body := Json { name: fields.text("name") }
+        var col = ""
+        if typeId == "vpc" { col = "/vpcs/" }
+        else if typeId == "subnet" { col = "/subnets/" }
+        else if typeId == "security-group" { col = "/security_groups/" }
+        else if typeId == "floating-ip" { col = "/floating_ips/" }
+        else if typeId == "load-balancer" { col = "/load_balancers/" }
+        else if typeId == "ssh-key" { col = "/keys/" }
+        if col == "" { return Json { ok: true } }
+        return ibmPatch(apiState, http, baseUrl, col + seg, vpcQuery(), body, mergePatchHeaders())
+    }
+
+    deleteVpcResource := (typeId: string, sp: Json) => {
+        baseRes := vpcBase(sp.text("region"))
+        if !baseRes.flag("ok") { return baseRes }
+        baseUrl := baseRes.text("url")
+        seg := pathEncode(sp.text("id"))
+        var col = ""
+        if typeId == "instance" { col = "/instances/" }
+        else if typeId == "volume" { col = "/volumes/" }
+        else if typeId == "vpc" { col = "/vpcs/" }
+        else if typeId == "subnet" { col = "/subnets/" }
+        else if typeId == "security-group" { col = "/security_groups/" }
+        else if typeId == "floating-ip" { col = "/floating_ips/" }
+        else if typeId == "load-balancer" { col = "/load_balancers/" }
+        else if typeId == "ssh-key" { col = "/keys/" }
+        if col == "" { return Json { ok: true } }
+        return ibmDelete(apiState, http, baseUrl, col + seg, vpcQuery())
+    }
+
+    listCosPage := (bucket: string, prefix: string, token: string, delimiter: bool) => {
+        uRes := bucketUrlOf(bucket, "")
+        if !uRes.flag("ok") { return uRes }
+        var q = Json { "list-type": 2, prefix, "max-keys": 1000 }
+        if delimiter { q = q.set("delimiter", jsonValue("/")) }
+        if token != "" { q = q.set("continuation-token", jsonValue(token)) }
+        res := ibmRequestXml(apiState, http, uRes.text("url"), "GET", q, Json { accept: "application/xml" }, "", false)
+        if !res.flag("ok") { return res }
+        xml := res.text("rawBody")
+        if !contains(xml, "<ListBucketResult") {
+            errVal := listPageError("IBM Cloud", cosPlacePath(), "ListBucketResult", jsonValue(null), jsonValue(xml))
+            return Json { ok: false, error: errVal.errorMessage() }
+        }
+        return Json { ok: true, xml }
+    }
+
+    // -------------------------------------------------------------------------
+    // Exported client methods
+
+    listResourcesFn := (typeId: string, acctId: string) => {
+        res := runList(typeId, acctId, "")
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, acctId: string) => {
+        res := getByExt(typeId, externalIdOf(resourceId), acctId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, acctId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == "database" && (outputKey == "host" || outputKey == "port") {
+            hRes := databaseHost(ext)
+            if !hRes.flag("ok") { return ClientReply.Err(hRes.text("error"), hRes.num("status")) }
+            if hRes.flag("found") {
+                host := hRes.get("host")
+                if outputKey == "host" && host.text("hostname") != "" {
+                    return ClientReply.Ok(jsonValue(host.text("hostname")))
+                }
+                if outputKey == "port" && host.get("port").present() {
+                    return ClientReply.Ok(jsonValue(host.text("port")))
+                }
+            }
+            return ClientReply.Err("The database has no connection endpoint yet", 0)
+        }
+        gRes := getByExt(typeId, ext, acctId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        outs := gRes.get("resource").get("resolvedOutputs")
+        if !outs.get(outputKey).exists() {
+            return ClientReply.Err("IBM Cloud plugin: cannot resolve output \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+        }
+        return ClientReply.Ok(jsonValue(outs.text(outputKey)))
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        if rtId == "account" {
+            mRes := monthToDate(apiState, http)
+            if mRes.flag("ok") {
+                fields := resource.get("fields").set("_mtd", jsonValue(mRes.get("mtd").encode()))
+                return ClientReply.Ok(resource.set("fields", fields))
+            }
+            return ClientReply.Ok(resource)
+        }
+        if rtId == "database" && resource.text("externalId") != "" {
+            hRes := databaseHost(resource.text("externalId"))
+            if hRes.flag("ok") && hRes.flag("found") {
+                host := hRes.get("host")
+                var outs = resource.get("resolvedOutputs")
+                outs = outs.set("host", jsonValue(host.text("hostname")))
+                if host.get("port").present() {
+                    outs = outs.set("port", jsonValue(host.text("port")))
+                }
+                return ClientReply.Ok(resource.set("resolvedOutputs", outs))
+            }
+        }
+        return ClientReply.Ok(resource)
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        res := buildCreateConfig(apiState, invCache, http, homeRegion, configuredRegions, typeId, parentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    createResourceFn := (typeId: string, acctId: string, fields: Json, parentResourceId: Json) => {
+        parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        res := runCreateResource(apiState, http, acctId, typeId, fields, parentId, (t: string, ext: string) => getByExt(t, ext, acctId))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, acctId: string, fields: Json) => {
+        ext := externalIdOf(resourceId)
+        if ext == "" { return ClientReply.Err(malformedIdError(ext).text("error"), 400) }
+
+        if isVpcListerType(typeId) || typeId == "instance" {
+            sp := splitRegional(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            pRes := patchVpcResource(typeId, sp, fields)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            gRes := getByExt(typeId, ext, acctId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+        if typeId == "resource-group" {
+            pRes := ibmPatch(apiState, http, resourceControllerBase(), "/v2/resource_groups/" + pathEncode(ext), Json {}, Json { name: fields.text("name") }, Json {})
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+        } else if typeId == "kubernetes-cluster" {
+            if fields.text("version") != "" {
+                pRes := ibmPost(apiState, http, containersBase(), "/v2/updateMaster", Json {}, Json { cluster: ext, version: fields.text("version") }, Json {})
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else if typeId == "worker-pool" {
+            sp := splitPool(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            if fields.text("sizePerZone") != "" {
+                sz := parseNumber(fields.text("sizePerZone"))
+                pRes := ibmPost(apiState, http, containersBase(), "/v2/resizeWorkerPool", Json {}, Json {
+                    cluster: sp.text("cluster"),
+                    workerpool: sp.text("pool"),
+                    size: finite(sz) ? sz : 0
+                }, Json {})
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else if typeId == "code-engine-app" {
+            sp := splitApp(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            baseRes := codeEngineBase(sp.text("region"))
+            if !baseRes.flag("ok") { return ClientReply.Err(baseRes.text("error"), baseRes.num("status")) }
+            path := appPath(sp.text("projectId"), sp.text("name"))
+            curRes := ibmGet(apiState, http, baseRes.text("url"), path, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            etag := curRes.get("headers").text("etag")
+            if etag == "" { etag = curRes.get("body").text("entity_tag") }
+            if etag == "" { etag = "*" }
+            var body = Json {}
+            if fields.text("image") != "" { body = body.set("image_reference", jsonValue(fields.text("image"))) }
+            if fields.text("port") != "" { body = body.set("image_port", jsonValue(parseNumber(fields.text("port")))) }
+            if fields.text("minInstances") != "" { body = body.set("scale_min_instances", jsonValue(parseNumber(fields.text("minInstances")))) }
+            if fields.text("maxInstances") != "" { body = body.set("scale_max_instances", jsonValue(parseNumber(fields.text("maxInstances")))) }
+            if fields.text("cpu") != "" { body = body.set("scale_cpu_limit", jsonValue(fields.text("cpu"))) }
+            if fields.text("memory") != "" { body = body.set("scale_memory_limit", jsonValue(fields.text("memory"))) }
+            pRes := ibmPatch(
+                apiState,
+                http,
+                baseRes.text("url"),
+                path,
+                Json {},
+                body,
+                mergePatchHeaders().set("if-match", jsonValue(etag))
+            )
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+        } else if typeId == "database" {
+            if fields.text("name") != "" {
+                nRes := ibmPatch(apiState, http, resourceControllerBase(), "/v2/resource_instances/" + pathEncode(ext), Json {}, Json { name: fields.text("name") }, Json {})
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+            }
+            var group = Json {}
+            if fields.text("memoryMb") != "" { group = group.set("memory", Json { allocation_mb: parseNumber(fields.text("memoryMb")) }) }
+            if fields.text("diskMb") != "" { group = group.set("disk", Json { allocation_mb: parseNumber(fields.text("diskMb")) }) }
+            if fields.text("cpu") != "" { group = group.set("cpu", Json { allocation_count: parseNumber(fields.text("cpu")) }) }
+            if group.keys().length > 0 {
+                curRes := getByExt(typeId, ext, acctId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                dbReg := curRes.get("resource").get("fields").text("region")
+                if dbReg == "" { dbReg = defaultRegion() }
+                dbBaseRes := databasesBase(dbReg)
+                if !dbBaseRes.flag("ok") { return ClientReply.Err(dbBaseRes.text("error"), dbBaseRes.num("status")) }
+                pRes := ibmPatch(apiState, http, dbBaseRes.text("url"), "/deployments/" + pathEncode(ext) + "/groups/member", Json {}, Json { group }, Json {})
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+        } else if typeId == "service-instance" {
+            pRes := ibmPatch(apiState, http, resourceControllerBase(), "/v2/resource_instances/" + pathEncode(ext), Json {}, Json { name: fields.text("name") }, Json {})
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+        } else {
+            return ClientReply.Err("IBM Cloud plugin: \"" + typeId + "\" cannot be edited", 0)
+        }
+        gRes := getByExt(typeId, ext, acctId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        return ClientReply.Ok(gRes.get("resource"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _acctId: string) => {
+        ext := externalIdOf(resourceId)
+        if ext == "" { return ClientReply.Err(malformedIdError(ext).text("error"), 400) }
+
+        if isVpcListerType(typeId) || typeId == "instance" {
+            sp := splitRegional(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            dRes := deleteVpcResource(typeId, sp)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "resource-group" {
+            dRes := ibmDelete(apiState, http, resourceControllerBase(), "/v2/resource_groups/" + pathEncode(ext), Json {})
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "kubernetes-cluster" {
+            dRes := ibmDelete(apiState, http, containersBase(), "/v1/clusters/" + pathEncode(ext), Json {})
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "worker-pool" {
+            sp := splitPool(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            dRes := ibmDelete(apiState, http, containersBase(), "/v1/clusters/" + pathEncode(sp.text("cluster")) + "/workerpools/" + pathEncode(sp.text("pool")), Json {})
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "code-engine-project" {
+            sp := splitRegional(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            baseRes := codeEngineBase(sp.text("region"))
+            if !baseRes.flag("ok") { return ClientReply.Err(baseRes.text("error"), baseRes.num("status")) }
+            dRes := ibmDelete(apiState, http, baseRes.text("url"), "/projects/" + pathEncode(sp.text("id")), Json {})
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "code-engine-app" {
+            sp := splitApp(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            baseRes := codeEngineBase(sp.text("region"))
+            if !baseRes.flag("ok") { return ClientReply.Err(baseRes.text("error"), baseRes.num("status")) }
+            dRes := ibmDelete(apiState, http, baseRes.text("url"), appPath(sp.text("projectId"), sp.text("name")), Json {})
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "cos-bucket" {
+            uRes := bucketUrlOf(ext, "")
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            dRes := ibmRequestXml(apiState, http, uRes.text("url"), "DELETE", Json {}, Json {}, "", false)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "database" || typeId == "service-instance" {
+            dRes := ibmDelete(apiState, http, resourceControllerBase(), "/v2/resource_instances/" + pathEncode(ext), Json {})
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("IBM Cloud plugin: \"" + typeId + "\" cannot be deleted", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        if resourceId == "" { resourceId = resource.text("externalId") }
+        if typeId != "instance" || !isInstanceAction(actionId) {
+            return ClientReply.Err("IBM Cloud plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+        }
+        sp := splitRegional(externalIdOf(resourceId))
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+        baseRes := vpcBase(sp.text("region"))
+        if !baseRes.flag("ok") { return ClientReply.Err(baseRes.text("error"), baseRes.num("status")) }
+        var body = Json { "type": actionId == "stop-force" ? "stop" : actionId }
+        if actionId == "stop-force" { body = body.set("force", jsonValue(true)) }
+        res := ibmPost(apiState, http, baseRes.text("url"), "/instances/" + pathEncode(sp.text("id")) + "/actions", vpcQuery(), body, Json {})
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        timeRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object"
+                ? opts.get("range")
+                : (opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts))
+        res := runFetchCostData(apiState, http, timeRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        res := runFetchCredits(apiState, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("credits"))
+    }
+
+    listStorageObjectsFn := (bucket: string, prefixVal: Json) => {
+        prefix := prefixVal.present() && prefixVal.kind() == "string" ? prefixVal.asText() : ""
+        var out: Json[] = []
+        var token = ""
+        var page = 0
+        for page < maxBrowsePages() {
+            pRes := listCosPage(bucket, prefix, token, true)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            xml := pRes.text("xml")
+            for m in findMatches("<CommonPrefixes>\\s*<Prefix>([^<]*)</Prefix>", "", xml).list() {
+                parts := m.list()
+                if parts.length < 2 { continue }
+                key := decodeXml(parts[1].asText())
+                var name = substring(key, len(prefix), len(key))
+                if endsWith(name, "/") { name = substring(name, 0, len(name) - 1) }
+                out.push(Json { key, name, size: 0, lastModified: "", isDirectory: true })
+            }
+            for m in findMatches("<Contents>([\\s\\S]*?)</Contents>", "", xml).list() {
+                parts := m.list()
+                if parts.length < 2 { continue }
+                block := parts[1].asText()
+                key := decodeXml(xmlValue(block, "Key"))
+                if key == prefix { continue }
+                sz := parseNumber(xmlValue(block, "Size"))
+                out.push(Json {
+                    key,
+                    name: substring(key, len(prefix), len(key)),
+                    size: finite(sz) ? sz : 0,
+                    lastModified: xmlValue(block, "LastModified"),
+                    isDirectory: false
+                })
+            }
+            tokRes := nextObjectToken(xml)
+            if !tokRes.flag("ok") { return ClientReply.Err(tokRes.text("error"), 0) }
+            token = tokRes.text("token")
+            if token == "" { return ClientReply.Ok(jsonValue(out)) }
+            page = page + 1
+        }
+        truncErr := listTruncatedError("IBM Cloud", cosPlacePath(), out.length, maxBrowsePages(), 0)
+        return ClientReply.Err(truncErr.errorMessage(), 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        if targetTypeId != "instance" {
+            return ClientReply.Err("IBM Cloud plugin: cannot attach " + sourceTypeId + " to " + targetTypeId, 0)
+        }
+        src := splitRegional(externalIdOf(sourceResourceId))
+        if !src.flag("ok") { return ClientReply.Err(src.text("error"), src.num("status")) }
+        tgt := splitRegional(externalIdOf(targetResourceId))
+        if !tgt.flag("ok") { return ClientReply.Err(tgt.text("error"), tgt.num("status")) }
+        if sourceTypeId == "volume" {
+            baseRes := vpcBase(tgt.text("region"))
+            if !baseRes.flag("ok") { return ClientReply.Err(baseRes.text("error"), baseRes.num("status")) }
+            res := ibmPost(
+                apiState,
+                http,
+                baseRes.text("url"),
+                "/instances/" + pathEncode(tgt.text("id")) + "/volume_attachments",
+                vpcQuery(),
+                Json { volume: Json { id: src.text("id") }, delete_volume_on_instance_delete: false },
+                Json {}
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if sourceTypeId == "floating-ip" {
+            tBaseRes := vpcBase(tgt.text("region"))
+            if !tBaseRes.flag("ok") { return ClientReply.Err(tBaseRes.text("error"), tBaseRes.num("status")) }
+            instRes := ibmGet(apiState, http, tBaseRes.text("url"), "/instances/" + pathEncode(tgt.text("id")), vpcQuery())
+            if !instRes.flag("ok") { return ClientReply.Err(instRes.text("error"), instRes.num("status")) }
+            nic := instRes.get("body").get("primary_network_interface").text("id")
+            if nic == "" { return ClientReply.Err("The server has no primary network interface to bind to", 0) }
+            sBaseRes := vpcBase(src.text("region"))
+            if !sBaseRes.flag("ok") { return ClientReply.Err(sBaseRes.text("error"), sBaseRes.num("status")) }
+            pRes := ibmPatch(
+                apiState,
+                http,
+                sBaseRes.text("url"),
+                "/floating_ips/" + pathEncode(src.text("id")),
+                vpcQuery(),
+                Json { target: Json { id: nic } },
+                mergePatchHeaders()
+            )
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("IBM Cloud plugin: cannot attach " + sourceTypeId + " to " + targetTypeId, 0)
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := ibmCiPreflight(apiState, http, homeRegion, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := ibmCiStart(apiState, http, homeRegion, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := ibmCiStatus(apiState, http, homeRegion, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := ibmCiTeardown(apiState, http, homeRegion, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        var regions: string[] = []
+        if args.length > 1 {
+            for r in args[1].list() { regions.push(r.asText()) }
+        }
+        res := ibmCiListTagged(apiState, http, homeRegion, tagKey, regions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        uRes := bucketUrlOf(bucket, key)
+        if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        var bodyBytes = utf8("")
+        var ct = "application/octet-stream"
+        if file.kind() == "object" {
+            if file.text("bodyBase64") != "" {
+                dec := fromBase64(file.text("bodyBase64"))
+                if !dec.present() { return ClientReply.Err("IBM Cloud plugin: invalid base64 file content", 0) }
+                bodyBytes = dec
+            } else if file.text("contentBase64") != "" {
+                dec := fromBase64(file.text("contentBase64"))
+                if !dec.present() { return ClientReply.Err("IBM Cloud plugin: invalid base64 file content", 0) }
+                bodyBytes = dec
+            } else if file.get("body").kind() == "string" {
+                bodyBytes = utf8(file.text("body"))
+            }
+            if file.text("contentType") != "" { ct = file.text("contentType") }
+            else if file.text("type") != "" { ct = file.text("type") }
+        } else if file.kind() == "string" {
+            dec := fromBase64(file.asText())
+            bodyBytes = dec.present() ? dec : utf8(file.asText())
+        }
+        res := ibmRequestBytes(apiState, http, uRes.text("url"), "PUT", Json { "content-type": ct }, bodyBytes)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        folderKey := endsWith(key, "/") ? key : key + "/"
+        uRes := bucketUrlOf(bucket, folderKey)
+        if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        res := ibmRequestBytes(apiState, http, uRes.text("url"), "PUT", Json { "content-type": "application/octet-stream" }, utf8(""))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        var keys: string[] = [key]
+        if endsWith(key, "/") {
+            var token = ""
+            var complete = false
+            var page = 0
+            for page < maxFolderDeletePages() && !complete {
+                pRes := listCosPage(bucket, key, token, false)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                xml := pRes.text("xml")
+                for m in findMatches("<Key>([^<]*)</Key>", "", xml).list() {
+                    parts := m.list()
+                    if parts.length > 1 {
+                        k := decodeXml(parts[1].asText())
+                        if !includes(keys, k) { keys.push(k) }
+                    }
+                }
+                tokRes := nextObjectToken(xml)
+                if !tokRes.flag("ok") { return ClientReply.Err(tokRes.text("error"), 0) }
+                token = tokRes.text("token")
+                complete = token == ""
+                page = page + 1
+            }
+            if !complete {
+                truncErr := listTruncatedError("IBM Cloud", cosPlacePath(), keys.length, maxFolderDeletePages(), 0)
+                return ClientReply.Err(truncErr.errorMessage(), 0)
+            }
+        }
+        for k in keys {
+            uRes := bucketUrlOf(bucket, k)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            dRes := ibmRequestXml(apiState, http, uRes.text("url"), "DELETE", Json {}, Json {}, "", false)
+            if !dRes.flag("ok") {
+                if k == key && endsWith(key, "/") && !isPermissionGapStatus(dRes.num("status")) {
+                    continue
+                }
+                return ClientReply.Err(dRes.text("error"), dRes.num("status"))
+            }
+        }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderIbmDetail(resource, types)),
+        renderSidebarItem: (resource: Json) => renderIbmSidebar(resource),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        listStorageObjects: (bucket: string, prefix: Json) => listStorageObjectsFn(bucket, prefix),
+        capabilities
+    }
+}

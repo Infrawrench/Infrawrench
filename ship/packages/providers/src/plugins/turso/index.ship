@@ -1,0 +1,88 @@
+import { embed } from "std/embed"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createTursoClient } from "./client"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func plugin() Plugin {
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: resourceTypes(),
+        createClient: (creds: Json, services: HostServices) => createTursoClient(creds, services),
+        testCredentials: testCredentials()
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "turso")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"groups\":[]}"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "empty credentials should return null")
+
+        firstTypeId := p.resourceTypes[0].text("id")
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed with mock response")
+                assertEq(replyJson(listReply).kind(), "array")
+                assertEq(replyJson(listReply).list().length, 0)
+
+                detailReply := client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":default",
+                    pluginId: "turso",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    displayName: "default",
+                    status: "healthy",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                })
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => {
+                fail("expected PluginClient")
+            },
+        }
+    }
+
+    [test]
+    func rejects_partial_credentials() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        assert(p.createClient(Json { apiToken: "only-token" }, mock.services) == null, "missing organizationName should return null")
+        assert(p.createClient(Json { organizationName: "only-org" }, mock.services) == null, "missing apiToken should return null")
+    }
+}

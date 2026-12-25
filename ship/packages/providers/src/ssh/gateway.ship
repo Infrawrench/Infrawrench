@@ -1,0 +1,528 @@
+import { Session, sendEvent } from "std/session"
+import { WebSocket, connectWebSocket, emptyWebSocket } from "std/ws"
+import { awaitOneshotTimeout } from "std/sync"
+import { readJson, jsonValue } from "std/json"
+import { Dict, dict } from "std/collections"
+import { resolveUrl, withQueryParam } from "std/url"
+import { uuid } from "std/crypto"
+import { testPattern } from "std/regex"
+import { len, replace, startsWith } from "std/str"
+import { floor } from "std/math"
+import { Terminal, Shell, Transport, startTerminal, drive } from "./terminal"
+
+export struct WebSocketConnector {
+    connect: (url: string, onOpen: () => void, onMessage: async (data: string, isText: bool) => void, onClose: () => void, onError: () => void) => WebSocket
+}
+
+struct Gateway {
+    port: Session
+    // Names this session to a server that runs as several instances.
+    route: string
+    // Whose window sets the size, once it is shared.
+    driving: bool
+    address: string
+    input: Json
+    shell: Shell
+    sockets: Dict<WebSocket>
+    connector: WebSocketConnector
+}
+
+func active(gateway: Gateway, socket: WebSocket) bool {
+    return !gateway.shell.closed() && gateway.sockets.getOr("active", emptyWebSocket()) == socket
+}
+
+func disconnect(gateway: Gateway) {
+    socket := gateway.sockets.getOr("active", emptyWebSocket())
+    gateway.sockets.remove("active")
+    if socket.present() { socket.close() }
+}
+
+func write(gateway: Gateway, socket: WebSocket, frame: Json) {
+    if !active(gateway,socket) || !socket.isOpen() { return }
+    if socket.bufferedAmount() > 8388608 {
+        gateway.shell.finish("SSH connection is not accepting input.")
+    } else if !socket.send(frame.encode()) {
+        gateway.shell.finish("WebSocket connection failed")
+    }
+}
+
+// The address of the app's live connection, or "" for one that would carry
+// the ticket in the clear. Only this computer may be reached without TLS.
+export func liveAddress(origin: string) string {
+    url := resolveUrl(origin,"")
+    if url.flag("credentials") { return "" }
+    if url.text("scheme") == "https" { return replace(url.text("origin"),"https:","wss:") + "/api/ws" }
+    if url.text("scheme") == "http" && testPattern("^http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[0-9]+)?$","",url.text("origin")) {
+        return replace(url.text("origin"),"http:","ws:") + "/api/ws"
+    }
+    return ""
+}
+
+export func liveUrl(address: string, ticket: string, route: string) string {
+    url := withQueryParam(address,"token",ticket)
+    return url == "" || route == "" ? url : withQueryParam(url,"sid",route)
+}
+
+func openFrame(input: Json, size: Json) Json {
+    var frame = size.merge(Json { type: "ssh:open", accountId: input.text("accountId"), resourceId: input.text("resourceId") })
+    if input.text("sshKeyId") != "" {
+        frame = frame.merge(Json { sshKeyId: input.text("sshKeyId"), sshHost: input.text("sshHost"), sshUsername: input.text("sshUsername") })
+    }
+    if input.flag("agentForward") { frame = frame.set("agentForward",true) }
+    if input.text("connectThroughAccountId") != "" { frame = frame.set("connectThroughAccountId",input.text("connectThroughAccountId")) }
+    return frame
+}
+
+func challenge(message: Json) Json {
+    host := message.text("host")
+    port := message.get("port").present() ? message.num("port") : 22
+    fingerprint := message.text("presentedFingerprint")
+    previous := message.get("storedFingerprint")
+    if host == "" || len(host) > 253 || testPattern("[\\x00-\\x20\\x7f]","",host) || port != floor(port) || port <= 0 || port > 65535 {
+        return jsonValue(null)
+    }
+    pattern := "^SHA256:[A-Za-z0-9+/]+$"
+    if !testPattern(pattern,"",fingerprint) || (previous.present() && !testPattern(pattern,"",previous.asText())) { return jsonValue(null) }
+    return Json { id: uuid(), host, port, fingerprint, previous: previous.present() ? previous : jsonValue(null) }
+}
+
+func receive(gateway: Gateway, socket: WebSocket, data: string, isText: bool) {
+    if !active(gateway,socket) { return }
+    shell := gateway.shell
+    if !isText || len(data) > 2097152 {
+        shell.finish("Invalid SSH gateway response.")
+        return
+    }
+    message := readJson(data)
+    kind := message.text("type")
+    if kind == "ssh:connected" {
+        transport := Transport {
+            write: (bytes: string) => { write(gateway,socket,Json { type: "ssh:data", data: bytes }) },
+            resize: (size: Json) => {
+                if size.flag("viewport") {
+                    write(gateway,socket,Json { type: "console:viewport", cols: size.num("cols"), rows: size.num("rows") })
+                } else if gateway.driving { write(gateway,socket,size.set("type","ssh:resize")) }
+            },
+            close: () => { disconnect(gateway) }
+        }
+        shell.connected(transport)
+        sendEvent(gateway.port,Json { type: "shareable", liveConsoleId: message.text("liveConsoleId"), routingKey: gateway.route })
+    } else if startsWith(kind,"console:") {
+        if kind == "console:pty-size" { gateway.driving = message.flag("youAreDriver") }
+        if kind == "console:ended" { gateway.driving = true }
+        sendEvent(gateway.port,Json { type: "console", frame: message })
+        if kind == "console:detached" { shell.finish(message.text("message")) }
+    } else if kind == "ssh:data" && message.get("data").kind() == "string" {
+        shell.output(message.text("data"))
+    } else if kind == "ssh:closed" {
+        shell.finish("")
+    } else if kind == "ssh:error" {
+        if message.text("code") != "ssh_host_key_trust_required" {
+            shell.finish(message.text("error") == "" ? "SSH error" : message.text("error"))
+            return
+        }
+        question := challenge(message)
+        if !question.present() { shell.finish("Invalid SSH host key challenge."); return }
+        // The old socket cannot deliver any more data or accept a reused
+        // ticket while the parent displays the fingerprint.
+        disconnect(gateway)
+        response := shell.review(question)
+        ticket := awaitOneshotTimeout(response, 90000).asText()
+        if shell.closed() { return }
+        if ticket == "" { shell.finish("SSH host key was not accepted."); return }
+        connect(gateway,ticket)
+    } else if !message.present() {
+        shell.finish("Invalid SSH gateway response.")
+    }
+}
+
+func connect(gateway: Gateway, ticket: string) {
+    shell := gateway.shell
+    if shell.closed() { return }
+    if ticket == "" { shell.finish("Could not authorize SSH."); return }
+    url := liveUrl(gateway.address,ticket,gateway.route)
+    if url == "" { shell.finish("Invalid cloud origin."); return }
+    var socket = emptyWebSocket()
+    open := () => {
+        write(gateway,socket,openFrame(gateway.input,shell.size()).set("routingKey",gateway.route))
+    }
+    message := (data: string, isText: bool) => {
+        receive(gateway,socket,data,isText)
+    }
+    failure := () => {
+        if active(gateway,socket) { shell.finish("WebSocket connection failed") }
+    }
+    close := () => {
+        if active(gateway,socket) { shell.finish("") }
+    }
+    socket = gateway.connector.connect(url, open, message, close, failure)
+    if !socket.present() { shell.finish("WebSocket connection failed"); return }
+    gateway.sockets.put("active",socket)
+}
+
+export func cloudTerminal(input: Json, port: Session, connector: WebSocketConnector) Terminal {
+    return startTerminal(input,port,(shell: Shell) => {
+        address := liveAddress(input.text("origin"))
+        key := input.text("sshKeyId")
+        if address == "" || input.text("accountId") == "" || input.text("resourceId") == "" ||
+            (input.flag("agent") && key == "") || (key != "" && (input.text("sshHost") == "" || input.text("sshUsername") == "")) {
+            shell.finish("Could not open the SSH session.")
+            return () => {}
+        }
+        gateway := Gateway { port, route: replace(uuid(),"-",""), driving: true, address, input, shell, sockets: dict<WebSocket>(), connector }
+        connect(gateway,input.text("ticket"))
+        return () => { disconnect(gateway) }
+    })
+}
+
+[worker]
+[channel]
+export func gatewaySession(input: Json, port: Session) string {
+    connector := WebSocketConnector {
+        connect: (url: string, onOpen: () => void, onMessage: async (data: string, isText: bool) => void, onClose: () => void, onError: () => void) =>
+            connectWebSocket(url, onOpen, onMessage, onClose, onError)
+    }
+    return drive(cloudTerminal(input,port,connector),port)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { session } from "std/session"
+    import { createWebSocket } from "std/ws"
+    import { oneshot } from "std/sync"
+    import { contains } from "std/str"
+    import { Bytes, fromBase64, concatBytes, utf8Decoder } from "std/bytes"
+
+    struct MockSocket {
+        url: string
+        open: () => void
+        message: async (payload: Json) => bool
+        close: () => void
+        isClosed: () => bool
+        sent: () => Json[]
+    }
+
+    struct GatewayHarness {
+        terminal: Terminal
+        sockets: MockSocket[]
+        replies: Json[]
+        nextReview: async () => Json
+    }
+
+    func baseSettings() Json {
+        return Json {
+            origin: "https://fixture.invalid/",
+            ticket: "opening ticket",
+            agent: true,
+            accountId: "demo",
+            resourceId: "vm",
+            sshKeyId: "key",
+            sshHost: "vm.example",
+            sshUsername: "ops",
+            cwd: "~/code/$(whoami)",
+            command: "agent --resume 'id'"
+        }
+    }
+
+    func hostKeyChallenge() Json {
+        return Json {
+            type: "ssh:error",
+            error: "Verify fingerprint",
+            code: "ssh_host_key_trust_required",
+            host: "vm.example",
+            port: 22,
+            presentedFingerprint: "SHA256:NEW",
+            storedFingerprint: "SHA256:OLD"
+        }
+    }
+
+    func decodeBase64Text(encoded: string) string {
+        dec := utf8Decoder()
+        return dec.decode(fromBase64(encoded)) + dec.finish()
+    }
+
+    func deliverSocketMessage(sock: MockSocket, payload: Json) bool {
+        return sock.message(payload)
+    }
+
+    func makeHarness(overrides: Json) GatewayHarness {
+        var sockets: MockSocket[] = []
+        var replies: Json[] = []
+        var reviewSlot = oneshot()
+        port := session(
+            (line: string) => {
+                parsed := readJson(line)
+                replies.push(parsed)
+                if parsed.text("type") == "review" {
+                    reviewSlot.resolve(parsed)
+                }
+                return true
+            },
+            () => ""
+        )
+        connector := WebSocketConnector {
+            connect: (
+                url: string,
+                onOpen: () => void,
+                onMessage: async (data: string, isText: bool) => void,
+                onClose: () => void,
+                _onError: () => void
+            ) => {
+                var readyState = 0
+                var sent: Json[] = []
+                doOpen := () => {
+                    readyState = 1
+                    onOpen()
+                }
+                doClose := () => {
+                    readyState = 3
+                    onClose()
+                }
+                doMessage := (payload: Json) => {
+                    onMessage(payload.encode(), true)
+                    return true
+                }
+                sockets.push(MockSocket {
+                    url,
+                    open: doOpen,
+                    message: doMessage,
+                    close: doClose,
+                    isClosed: () => readyState == 3,
+                    sent: () => sent
+                })
+                return createWebSocket(
+                    () => readyState == 1,
+                    () => 0,
+                    (payload: string) => {
+                        sent.push(readJson(payload))
+                        return true
+                    },
+                    doClose
+                )
+            }
+        }
+        terminal := cloudTerminal(baseSettings().merge(overrides), port, connector)
+        return GatewayHarness {
+            terminal,
+            sockets,
+            replies,
+            nextReview: () => awaitOneshotTimeout(reviewSlot, 5000)
+        }
+    }
+
+    func openFirstSocket(h: GatewayHarness) MockSocket {
+        h.terminal.receive(Json { type: "ready", cols: 90, rows: 36 })
+        sock := h.sockets[h.sockets.length - 1]
+        sock.open()
+        return sock
+    }
+
+    [test]
+    func no_command_before_connected_and_duplicate_connected_cannot_replay() {
+        h := makeHarness(Json {})
+        assertEq(h.sockets.length, 0)
+        assertContains(h.replies[0].get("options").text("label"), "ops@vm.example")
+        assertEq(h.replies[0].get("options").num("scrollback"), 0)
+        assert(!contains(jsonValue(h.replies).encode(), "ticket"))
+
+        sock := openFirstSocket(h)
+        assertContains(sock.url, "wss://fixture.invalid/api/ws?token=opening+ticket&sid=")
+        h.terminal.receive(Json { type: "input", data: "ignored while disconnected" })
+
+        sentBefore := sock.sent()
+        assertEq(sentBefore.length, 1)
+        assertEq(sentBefore[0].text("type"), "ssh:open")
+        assertEq(sentBefore[0].num("cols"), 90)
+        assertEq(sentBefore[0].num("rows"), 36)
+        assertEq(sentBefore[0].text("accountId"), "demo")
+        assertEq(sentBefore[0].text("resourceId"), "vm")
+        assertEq(sentBefore[0].text("sshHost"), "vm.example")
+        assertEq(sentBefore[0].text("sshUsername"), "ops")
+        assertEq(sentBefore[0].text("sshKeyId"), "key")
+
+        h.terminal.receive(Json { type: "resize", cols: 125, rows: 55 })
+        assert(sock.message(Json { type: "ssh:connected" }))
+        assert(sock.message(Json { type: "ssh:connected" }))
+
+        sentAfter := sock.sent()
+        assertEq(sentAfter.length, 3)
+        assertEq(sentAfter[1].text("type"), "ssh:resize")
+        assertEq(sentAfter[1].num("cols"), 125)
+        assertEq(sentAfter[1].num("rows"), 55)
+        assertEq(decodeBase64Text(sentAfter[2].text("data")), "cd ~/\"code/\\$(whoami)\" && agent --resume 'id'\n")
+        assert(!contains(jsonValue(h.replies).encode(), "resume"))
+
+        h.terminal.receive(Json { type: "input", data: "π\n" })
+        sentInput := sock.sent()
+        assertEq(decodeBase64Text(sentInput[sentInput.length - 1].text("data")), "π\n")
+
+        h.terminal.receive(Json { type: "binary", data: "/w==" })
+        sentBin := sock.sent()
+        assertEq(sentBin[sentBin.length - 1].text("type"), "ssh:data")
+        assertEq(sentBin[sentBin.length - 1].text("data"), "/w==")
+
+        assert(sock.message(Json { type: "ssh:data", data: "wA==" }))
+        lastReply := h.replies[h.replies.length - 1]
+        assertEq(lastReply.text("type"), "output")
+        assertEq(lastReply.text("data"), "wA==")
+
+        // Somebody else has the keyboard: this window's size is only noted.
+        assert(sock.message(Json { type: "console:pty-size", cols: 80, rows: 24, youAreDriver: false }))
+        held := sock.sent().length
+        h.terminal.receive(Json { type: "resize", cols: 80, rows: 24 })
+        assertEq(sock.sent().length, held)
+        h.terminal.receive(Json { type: "viewport", cols: 130, rows: 50 })
+        assertEq(sock.sent()[held].text("type") + sock.sent()[held].num("cols"), "console:viewport130")
+        assert(sock.message(Json { type: "console:pty-size", cols: 130, rows: 50, youAreDriver: true }))
+        h.terminal.receive(Json { type: "resize", cols: 130, rows: 50 })
+        assertEq(sock.sent()[held + 1].text("type"), "ssh:resize")
+
+        h.terminal.receive(Json { type: "close" })
+        assert(sock.isClosed())
+    }
+
+    [test]
+    func host_key_mismatch_requires_exact_prompt_and_fresh_ticket() {
+        h := makeHarness(Json {})
+        sock := openFirstSocket(h)
+
+        attempt := spawn deliverSocketMessage(sock, hostKeyChallenge())
+        reviewEvent := h.nextReview()
+        question := reviewEvent.get("question")
+        assertEq(question.text("host"), "vm.example")
+        assertEq(question.num("port"), 22)
+        assertEq(question.text("previous"), "SHA256:OLD")
+        assertEq(question.text("fingerprint"), "SHA256:NEW")
+
+        h.terminal.receive(Json { type: "trust", id: "stale", ticket: "wrong" })
+        assertEq(h.sockets.length, 1)
+
+        h.terminal.receive(Json { type: "trust", id: question.text("id"), ticket: "renewed" })
+        assert(attempt.result())
+
+        assertEq(h.sockets.length, 2)
+        replacement := h.sockets[1]
+        assertContains(replacement.url, "token=renewed&sid=" + sock.sent()[0].text("routingKey"))
+        replacement.open()
+        sock.close()
+        assert(sock.message(Json { type: "ssh:connected" }))
+        assertEq(replacement.sent().length, 1)
+
+        assert(replacement.message(Json { type: "ssh:connected" }))
+        repSent := replacement.sent()
+        assertEq(repSent[repSent.length - 1].text("type"), "ssh:data")
+    }
+
+    [test]
+    func declining_pin_or_closing_tab_never_reconnects() {
+        for cancel in [false, true] {
+            h := makeHarness(Json {})
+            sock := openFirstSocket(h)
+            attempt := spawn deliverSocketMessage(sock, hostKeyChallenge())
+            reviewEvent := h.nextReview()
+            promptId := reviewEvent.get("question").text("id")
+            if cancel {
+                h.terminal.receive(Json { type: "close" })
+            } else {
+                h.terminal.receive(Json { type: "trust", id: promptId })
+            }
+            h.terminal.receive(Json { type: "trust", id: promptId, ticket: "late" })
+            assert(attempt.result())
+            assertEq(h.sockets.length, 1)
+            assertEq(sock.sent().length, 1)
+            assertEq(h.replies[h.replies.length - 1].text("type"), "closed")
+        }
+    }
+
+    [test]
+    func rejects_missing_key_cleartext_gateway_and_unsafe_links() {
+        invalidConfigs := [
+            Json { sshKeyId: "" },
+            Json { origin: "http://remote.test" }
+        ]
+        for invalid in invalidConfigs {
+            h := makeHarness(invalid)
+            h.terminal.receive(Json { type: "ready", cols: 90, rows: 36 })
+            assertEq(h.sockets.length, 0)
+            assertEq(h.replies[h.replies.length - 1].text("type"), "closed")
+        }
+
+        h := makeHarness(Json {})
+        h.terminal.receive(Json { type: "link", url: "file:///tmp/test" })
+        assertEq(h.replies.length, 1)
+        h.terminal.receive(Json { type: "link", url: "https://example.org/" })
+        lastLink := h.replies[h.replies.length - 1]
+        assertEq(lastLink.text("type"), "link")
+        assertEq(lastLink.text("url"), "https://example.org/")
+    }
+
+    [test]
+    func only_this_computer_is_reached_without_tls() {
+        assertEq(liveAddress("https://app.test/x"), "wss://app.test/api/ws")
+        assertEq(liveAddress("http://127.0.0.1:3000"), "ws://127.0.0.1:3000/api/ws")
+        for origin in ["http://app.test", "http://127.0.0.1.app.test", "http://localhost.app.test:80", "https://a:b@app.test", "ftp://localhost", ""] {
+            assertEq(liveAddress(origin), "")
+        }
+    }
+
+    [test]
+    func clipboard_paste_preserves_utf8_across_base64_frame_boundaries() {
+        h := makeHarness(Json {})
+        sock := openFirstSocket(h)
+        assert(sock.message(Json { type: "ssh:connected" }))
+        before := sock.sent().length
+
+        var repeated = "🌍漢字\r\n"
+        for i := 0; i < 13; i++ {
+            repeated = repeated + repeated
+        }
+        paste := repeated + "🌍漢字\r\n"
+
+        h.terminal.receive(Json { type: "input", data: paste })
+        allSent := sock.sent()
+        frameCount := allSent.length - before
+        assert(frameCount > 1, "large clipboard paste must span multiple frames")
+
+        var byteChunks: Bytes[] = []
+        for idx := before; idx < allSent.length; idx++ {
+            frame := allSent[idx]
+            assertEq(frame.text("type"), "ssh:data")
+            dataStr := frame.text("data")
+            assert(len(dataStr) <= 65536, "frame data must stay within 64 KiB base64 quantum")
+            byteChunks.push(fromBase64(dataStr))
+        }
+        dec := utf8Decoder()
+        combined := dec.decode(concatBytes(byteChunks)) + dec.finish()
+        assertEq(combined, paste)
+
+        h.terminal.receive(Json { type: "close" })
+    }
+
+    [test]
+    func challenge_validates_host_port_and_fingerprint_formats() {
+        valid := challenge(Json {
+            host: "node-1.example.test",
+            port: 2222,
+            presentedFingerprint: "SHA256:AbCdEf0123456789+/",
+            storedFingerprint: null
+        })
+        assert(valid.present())
+        assertEq(valid.text("host"), "node-1.example.test")
+        assertEq(valid.num("port"), 2222)
+        assertEq(valid.get("previous").kind(), "null")
+
+        badCases := [
+            Json { host: "", port: 22, presentedFingerprint: "SHA256:AAAA" },
+            Json { host: "bad host", port: 22, presentedFingerprint: "SHA256:AAAA" },
+            Json { host: "vm.test", port: 0, presentedFingerprint: "SHA256:AAAA" },
+            Json { host: "vm.test", port: 70000, presentedFingerprint: "SHA256:AAAA" },
+            Json { host: "vm.test", port: 22.5, presentedFingerprint: "SHA256:AAAA" },
+            Json { host: "vm.test", port: 22, presentedFingerprint: "MD5:deadbeef" },
+            Json { host: "vm.test", port: 22, presentedFingerprint: "SHA256:AAAA", storedFingerprint: "invalid" }
+        ]
+        for bad in badCases {
+            assert(!challenge(bad).present(), "malformed challenge must be rejected")
+        }
+    }
+}

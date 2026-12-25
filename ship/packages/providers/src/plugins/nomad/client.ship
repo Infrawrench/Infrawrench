@@ -1,0 +1,1704 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, endsWith, substring, len, trimEndChars } from "std/str"
+import { floor, min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { utf8 } from "std/bytes"
+import { testPattern, findMatches } from "std/regex"
+import { resolveUrl } from "std/url"
+import { dict, includes, sorted, compareText } from "std/collections"
+import {
+    decodePromptArgs,
+    externalIdOf,
+    pathEncode,
+    requireListPage,
+    withinListCap
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    buildContext,
+    decodeUrlPart,
+    encodePath,
+    joinId,
+    nomadDelete,
+    nomadGet,
+    nomadGetText,
+    nomadPost,
+    nomadPut,
+    splitId
+} from "./api"
+import {
+    jobRow,
+    mapAllocation,
+    mapCsiPlugin,
+    mapDeployment,
+    mapJob,
+    mapNamespace,
+    mapNode,
+    mapPolicy,
+    mapPool,
+    mapService,
+    mapToken,
+    mapVariable,
+    mapVolume,
+    nodeRow,
+    parseMeta
+} from "./mappers"
+import {
+    cmdDispatch,
+    cmdDrain,
+    cmdEditRules,
+    cmdRevert,
+    cmdScale,
+    cmdSignal,
+    renderNomadDetail,
+    renderNomadSidebar
+} from "./render"
+import {
+    nomadCiListTagged,
+    nomadCiPreflight,
+    nomadCiStart,
+    nomadCiStatus,
+    nomadCiTeardown
+} from "./ci_executor"
+
+func maxListed() number { return 50000 }
+func maxPolicyReads() number { return 1000 }
+func allNs() Json { return Json { namespace: "*" } }
+
+export func jobTemplate() string {
+    return join([
+        "job \"example\" {",
+        "  type = \"service\"",
+        "",
+        "  group \"web\" {",
+        "    count = 1",
+        "",
+        "    network {",
+        "      port \"http\" { to = 8080 }",
+        "    }",
+        "",
+        "    task \"server\" {",
+        "      driver = \"docker\"",
+        "",
+        "      config {",
+        "        image = \"hashicorp/http-echo:1.0\"",
+        "        args  = [\"-listen\", \":8080\", \"-text\", \"hello\"]",
+        "        ports = [\"http\"]",
+        "      }",
+        "",
+        "      resources {",
+        "        cpu    = 100",
+        "        memory = 64",
+        "      }",
+        "    }",
+        "  }",
+        "}",
+        ""
+    ], "\n")
+}
+
+export func policyTemplate() string {
+    return join([
+        "namespace \"default\" {",
+        "  policy = \"read\"",
+        "}",
+        "",
+        "node {",
+        "  policy = \"read\"",
+        "}",
+        ""
+    ], "\n")
+}
+
+export func parseItems(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return Json { ok: true, items: Json {}, error: "" } }
+    if startsWith(t, "{") {
+        parsed := readJson(t)
+        if !parsed.exists() {
+            return Json { ok: false, items: Json {}, error: "Nomad plugin: the items are not valid JSON" }
+        }
+        if parsed.kind() != "object" {
+            return Json { ok: false, items: Json {}, error: "Nomad plugin: the items must be a JSON object" }
+        }
+        var out = Json {}
+        for k in parsed.keys() {
+            v := parsed.get(k)
+            out = out.set(k, jsonValue(v.kind() == "string" ? v.asText() : v.encode()))
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+    var out = Json {}
+    for line in split(t, "\n") {
+        cleaned := trimEndChars(line, "\r")
+        matches := findMatches("^\\s*([^=#\\s][^=]*?)\\s*=\\s*(.*)$", "", cleaned).list()
+        if matches.length == 0 { continue }
+        caps := matches[0].list()
+        if caps.length < 3 { continue }
+        k := caps[1].asText()
+        var v = caps[2].asText()
+        if startsWith(v, "\"") && endsWith(v, "\"") && len(v) >= 2 {
+            v = substring(v, 1, len(v) - 1)
+        }
+        out = out.set(k, jsonValue(v))
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func durationNs(raw: string) Json {
+    matches := findMatches("^(\\d+)\\s*([smhd])$", "", trim(raw)).list()
+    if matches.length == 0 || matches[0].list().length < 3 {
+        return Json { ok: false, value: 0, error: "Nomad plugin: \"" + raw + "\" is not a duration like 30m or 1h" }
+    }
+    caps := matches[0].list()
+    qty := parseNumber(caps[1].asText())
+    unit := caps[2].asText()
+    mult := unit == "s" ? 1000000000 : (unit == "m" ? 60000000000 : (unit == "h" ? 3600000000000 : 86400000000000))
+    return Json { ok: true, value: qty * mult, error: "" }
+}
+
+export func parsePolicyList(raw: string) string[] {
+    t := trim(raw)
+    if t == "" { return [] }
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    var out: string[] = []
+    for part in split(t, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+func nomadRows(path: string, res: Json) Json {
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+    }
+    body := res.get("body")
+    if !res.flag("empty") && body.kind() == "null" {
+        return Json { ok: true, status: 200, items: [], error: "" }
+    }
+    page := requireListPage(body, "Nomad", path, "")
+    if !page.flag("ok") {
+        return Json { ok: false, status: 0, items: [], error: page.text("error") }
+    }
+    return Json { ok: true, status: 200, items: page.get("items"), error: "" }
+}
+
+func nomadOptionalRows(path: string, res: Json) Json {
+    if !res.flag("ok") {
+        if res.num("status") == 400 && testPattern("ACL support disabled|unknown volume type", "i", res.text("error")) {
+            return Json { ok: true, status: 200, items: [], error: "" }
+        }
+        return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+    }
+    return nomadRows(path, res)
+}
+
+func hostFromAddress(address: string) string {
+    parsed := resolveUrl(address, "")
+    if parsed.kind() != "object" { return address }
+    h := parsed.text("hostname")
+    if h == "" { return address }
+    p := parsed.text("port")
+    return p != "" ? h + ":" + p : h
+}
+
+func trimLeadingTrailingSlashes(raw: string) string {
+    var out = raw
+    for startsWith(out, "/") { out = substring(out, 1, len(out)) }
+    return trimEndChars(out, "/")
+}
+
+export func createNomadClient(credentials: Json, types: Json[], services: HostServices) PluginClient | null {
+    ctx := buildContext(credentials)
+    if !ctx.flag("ok") {
+        return null
+    }
+    httpService := httpOf(services)
+
+    loadCluster := (accountId: string) => {
+        leaderRes := nomadGet(ctx, httpService, "/status/leader", Json {})
+        if !leaderRes.flag("ok") {
+            return Json { ok: false, resource: null, error: leaderRes.text("error") }
+        }
+        peersRes := nomadGet(ctx, httpService, "/status/peers", Json {})
+        selfRes := nomadGet(ctx, httpService, "/agent/self", Json {})
+        membersRes := nomadGet(ctx, httpService, "/agent/members", Json {})
+        regionsRes := nomadGet(ctx, httpService, "/regions", Json {})
+        nodesRes := nomadGet(ctx, httpService, "/nodes", Json {})
+        jobsRes := nomadGet(ctx, httpService, "/jobs", allNs())
+
+        nowIso := isoFromMillis(now())
+        address := ctx.text("address")
+        leader := leaderRes.get("body").asText()
+        var fields = Json { address, leader }
+
+        selfBody := selfRes.flag("ok") ? selfRes.get("body") : jsonValue(null)
+        selfCfg := selfBody.kind() == "object" ? selfBody.get("config") : jsonValue(null)
+        selfMember := selfBody.kind() == "object" ? selfBody.get("member") : jsonValue(null)
+
+        var version = ""
+        if selfCfg.kind() == "object" && selfCfg.get("Version").kind() == "object" {
+            version = selfCfg.get("Version").text("Version")
+        }
+        if version == "" && selfMember.kind() == "object" && selfMember.get("Tags").kind() == "object" {
+            version = selfMember.get("Tags").text("build")
+        }
+        if version != "" { fields = fields.set("version", jsonValue(version)) }
+
+        region := selfCfg.kind() == "object" && selfCfg.text("Region") != "" ? selfCfg.text("Region") : ctx.text("region")
+        if region != "" { fields = fields.set("region", jsonValue(region)) }
+
+        if selfCfg.kind() == "object" && selfCfg.text("Datacenter") != "" {
+            fields = fields.set("datacenter", jsonValue(selfCfg.text("Datacenter")))
+        }
+        if peersRes.flag("ok") && peersRes.get("body").kind() == "array" {
+            fields = fields.set("raftPeers", jsonValue(peersRes.get("body").list().length))
+        }
+        if membersRes.flag("ok") && membersRes.get("body").kind() == "object" && membersRes.get("body").get("Members").kind() == "array" {
+            fields = fields.set("servers", jsonValue(membersRes.get("body").rows("Members").length))
+        }
+        if regionsRes.flag("ok") && regionsRes.get("body").kind() == "array" {
+            var regStrs: string[] = []
+            for reg in regionsRes.get("body").list() { regStrs.push(reg.asText()) }
+            if regStrs.length > 0 { fields = fields.set("regions", jsonValue(join(regStrs, ", "))) }
+        }
+        if selfCfg.kind() == "object" && selfCfg.get("ACL").kind() == "object" && selfCfg.get("ACL").get("Enabled").kind() == "boolean" {
+            fields = fields.set("aclEnabled", selfCfg.get("ACL").get("Enabled"))
+        }
+        if nodesRes.flag("ok") && nodesRes.get("body").kind() == "array" {
+            nodeList := nodesRes.get("body").list()
+            var ready = 0
+            for n in nodeList {
+                if n.text("Status") == "ready" { ready = ready + 1 }
+            }
+            fields = fields.set("nodes", jsonValue(nodeList.length))
+            fields = fields.set("nodesReady", jsonValue(ready))
+        }
+        if jobsRes.flag("ok") && jobsRes.get("body").kind() == "array" {
+            jobList := jobsRes.get("body").list()
+            var running = 0
+            var pending = 0
+            for j in jobList {
+                if j.text("Status") == "running" { running = running + 1 }
+                if j.text("Status") == "pending" { pending = pending + 1 }
+            }
+            fields = fields.set("jobs", jsonValue(jobList.length))
+            fields = fields.set("jobsRunning", jsonValue(running))
+            fields = fields.set("jobsPending", jsonValue(pending))
+        }
+
+        displayRegion := region != "" ? region : "nomad"
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":nomad-cluster:cluster",
+                pluginId: "nomad",
+                resourceTypeId: "nomad-cluster",
+                accountId,
+                displayName: displayRegion + " · " + hostFromAddress(address),
+                fields,
+                resolvedOutputs: Json { address, region },
+                secretStates: [],
+                externalId: "cluster",
+                createdAt: nowIso,
+                updatedAt: nowIso
+            },
+            error: ""
+        }
+    }
+
+    loadJobVersions := () => {
+        versions := dict<number>()
+        res := nomadGet(ctx, httpService, "/jobs/statuses", Json { namespace: "*", include_children: true })
+        if !res.flag("ok") || res.get("body").kind() != "array" { return versions }
+        for r in res.get("body").list() {
+            if r.get("Version").kind() == "number" {
+                ns := r.text("Namespace") != "" ? r.text("Namespace") : "default"
+                versions.put(joinId([ns, r.text("ID")]), r.num("Version"))
+            }
+        }
+        return versions
+    }
+
+    doGetResource := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "nomad-cluster" {
+            return loadCluster(accountId)
+        }
+        if typeId == "nomad-namespace" {
+            res := nomadGet(ctx, httpService, "/namespace/" + id, Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapNamespace(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "nomad-node-pool" {
+            pRes := nomadGet(ctx, httpService, "/node/pool/" + id, Json {})
+            if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+            nRes := nomadGet(ctx, httpService, "/node/pool/" + id + "/nodes", Json {})
+            hasNodes := nRes.flag("ok") && nRes.get("body").kind() == "array"
+            count := hasNodes ? nRes.get("body").list().length : 0
+            return Json { ok: true, resource: mapPool(accountId, pRes.get("body"), hasNodes, count), error: "" }
+        }
+        if typeId == "nomad-node" {
+            nRes := nomadGet(ctx, httpService, "/node/" + pathEncode(id), Json {})
+            if !nRes.flag("ok") { return Json { ok: false, resource: null, error: nRes.text("error") } }
+            aRes := nomadGet(ctx, httpService, "/node/" + pathEncode(id) + "/allocations", Json {})
+            hasAllocs := aRes.flag("ok") && aRes.get("body").kind() == "array"
+            var running = 0
+            if hasAllocs {
+                for a in aRes.get("body").list() {
+                    if a.text("ClientStatus") == "running" { running = running + 1 }
+                }
+            }
+            return Json { ok: true, resource: mapNode(accountId, nodeRow(nRes.get("body")), hasAllocs, running), error: "" }
+        }
+        if typeId == "nomad-job" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return Json { ok: false, resource: null, error: sp.text("error") } }
+            parts := sp.rows("parts")
+            ns := parts[0].asText()
+            jId := parts[1].asText()
+            jRes := nomadGet(ctx, httpService, "/job/" + pathEncode(jId), Json { namespace: ns })
+            if !jRes.flag("ok") { return Json { ok: false, resource: null, error: jRes.text("error") } }
+            sRes := nomadGet(ctx, httpService, "/job/" + pathEncode(jId) + "/summary", Json { namespace: ns })
+            summary := sRes.flag("ok") ? sRes.get("body") : jsonValue(null)
+            return Json { ok: true, resource: mapJob(accountId, jobRow(jRes.get("body"), summary)), error: "" }
+        }
+        if typeId == "nomad-allocation" {
+            res := nomadGet(ctx, httpService, "/allocation/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapAllocation(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "nomad-deployment" {
+            res := nomadGet(ctx, httpService, "/deployment/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapDeployment(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "nomad-variable" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return Json { ok: false, resource: null, error: sp.text("error") } }
+            parts := sp.rows("parts")
+            ns := parts[0].asText()
+            path := parts[1].asText()
+            res := nomadGet(ctx, httpService, "/var/" + encodePath(path), Json { namespace: ns })
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapVariable(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "nomad-acl-policy" {
+            res := nomadGet(ctx, httpService, "/acl/policy/" + id, Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapPolicy(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "nomad-acl-token" {
+            res := nomadGet(ctx, httpService, "/acl/token/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapToken(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "nomad-volume" {
+            sp := splitId(id, 3)
+            if !sp.flag("ok") { return Json { ok: false, resource: null, error: sp.text("error") } }
+            parts := sp.rows("parts")
+            volType := parts[0].asText()
+            ns := parts[1].asText()
+            volId := parts[2].asText()
+            res := nomadGet(ctx, httpService, "/volume/" + volType + "/" + pathEncode(volId), Json { namespace: ns })
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapVolume(accountId, res.get("body"), volType), error: "" }
+        }
+        if typeId == "nomad-csi-plugin" {
+            res := nomadGet(ctx, httpService, "/plugin/csi/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapCsiPlugin(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "nomad-service" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return Json { ok: false, resource: null, error: sp.text("error") } }
+            parts := sp.rows("parts")
+            ns := parts[0].asText()
+            name := parts[1].asText()
+            res := nomadGet(ctx, httpService, "/service/" + pathEncode(name), Json { namespace: ns })
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            regs := res.get("body").kind() == "array" ? res.get("body").list() : []
+            var tags: string[] = []
+            for r in regs {
+                for t in r.rows("Tags") {
+                    tagStr := t.asText()
+                    if !includes(tags, tagStr) { tags.push(tagStr) }
+                }
+            }
+            return Json { ok: true, resource: mapService(accountId, ns, name, tags, true, regs.length), error: "" }
+        }
+        return Json { ok: false, resource: null, error: "Nomad plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    registerJob := (spec: string, namespace: string) => {
+        t := trim(spec)
+        if t == "" {
+            return Json { ok: false, ns: "", id: "", error: "Nomad plugin: the job specification is empty" }
+        }
+        var job = Json {}
+        var subFormat = "hcl2"
+        if startsWith(t, "{") {
+            parsed := readJson(t)
+            if !parsed.exists() || parsed.kind() != "object" {
+                return Json { ok: false, ns: "", id: "", error: "Nomad plugin: the job specification is not valid JSON" }
+            }
+            job = parsed.get("Job").kind() == "object" ? parsed.get("Job") : parsed
+            subFormat = "json"
+        } else {
+            pRes := nomadPost(ctx, httpService, "/jobs/parse", Json {}, Json { JobHCL: t, Canonicalize: true })
+            if !pRes.flag("ok") { return Json { ok: false, ns: "", id: "", error: pRes.text("error") } }
+            job = pRes.get("body")
+            subFormat = "hcl2"
+        }
+        if namespace != "" {
+            job = job.set("Namespace", jsonValue(namespace))
+        }
+        ns := job.text("Namespace") != "" ? job.text("Namespace") : "default"
+        var sub = Json { Source: t, Format: subFormat, Namespace: ns }
+        if job.get("ID").present() {
+            sub = sub.set("JobID", job.get("ID"))
+        }
+        regRes := nomadPost(ctx, httpService, "/jobs", Json { namespace: ns }, Json {
+            Job: job,
+            Submission: sub
+        })
+        if !regRes.flag("ok") {
+            return Json { ok: false, ns: "", id: "", error: regRes.text("error") }
+        }
+        return Json { ok: true, ns, id: job.text("ID"), error: "" }
+    }
+
+    namespacePicker := () => {
+        res := nomadGet(ctx, httpService, "/namespaces", Json {})
+        var names: string[] = []
+        if res.flag("ok") && res.get("body").kind() == "array" {
+            for n in res.get("body").list() { names.push(n.text("Name")) }
+        }
+        if names.length == 0 { names = ["default"] }
+        defaultVal := includes(names, "default") ? "default" : names[0]
+        var opts: Json[] = []
+        for n in names { opts.push(Json { id: n, label: n }) }
+        return Json {
+            key: "namespace",
+            label: "Namespace",
+            kind: "select",
+            required: true,
+            defaultValue: defaultVal,
+            options: opts
+        }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        if typeId == "nomad-cluster" {
+            cRes := loadCluster(accountId)
+            return cRes.flag("ok") ? ClientReply.Ok(jsonValue([cRes.get("resource")])) : ClientReply.Err(cRes.text("error"), 0)
+        }
+        if typeId == "nomad-namespace" {
+            r := nomadRows("/namespaces", nomadGet(ctx, httpService, "/namespaces", Json {}))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            var out: Json[] = []
+            for n in r.rows("items") { out.push(mapNamespace(accountId, n)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "nomad-node-pool" {
+            pRes := nomadRows("/node/pools", nomadGet(ctx, httpService, "/node/pools", Json {}))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            nRes := nomadGet(ctx, httpService, "/nodes", Json {})
+            hasNodes := nRes.flag("ok") && nRes.get("body").kind() == "array"
+            nodeList := hasNodes ? nRes.get("body").list() : []
+            var out: Json[] = []
+            for p in pRes.rows("items") {
+                pName := p.text("Name")
+                var count = 0
+                if hasNodes {
+                    for n in nodeList {
+                        if n.text("NodePool") == pName { count = count + 1 }
+                    }
+                }
+                out.push(mapPool(accountId, p, hasNodes, count))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "nomad-node" {
+            r := nomadRows("/nodes", nomadGet(ctx, httpService, "/nodes", Json { resources: true }))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            var out: Json[] = []
+            for n in r.rows("items") { out.push(mapNode(accountId, n, false, 0)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "nomad-job" {
+            r := nomadRows("/jobs", nomadGet(ctx, httpService, "/jobs", allNs()))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            capped := withinListCap(r.rows("items"), maxListed(), "Nomad", "/jobs")
+            if !capped.flag("ok") { return ClientReply.Err(capped.text("error"), 0) }
+            versions := loadJobVersions()
+            var out: Json[] = []
+            for j in capped.rows("items") {
+                ns := j.text("Namespace") != "" ? j.text("Namespace") : "default"
+                jKey := joinId([ns, j.text("ID")])
+                row := versions.has(jKey) ? j.set("Version", jsonValue(versions.getOr(jKey, 0))) : j
+                out.push(mapJob(accountId, row))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "nomad-allocation" {
+            r := nomadRows("/allocations", nomadGet(ctx, httpService, "/allocations", Json { namespace: "*", resources: false }))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            capped := withinListCap(r.rows("items"), maxListed(), "Nomad", "/allocations")
+            if !capped.flag("ok") { return ClientReply.Err(capped.text("error"), 0) }
+            ordered := sorted(capped.rows("items"), (a: Json, b: Json) => {
+                aLive := (a.text("ClientStatus") == "running" || a.text("ClientStatus") == "pending") ? 1 : 0
+                bLive := (b.text("ClientStatus") == "running" || b.text("ClientStatus") == "pending") ? 1 : 0
+                if aLive != bLive { return bLive - aLive }
+                return b.num("ModifyTime") - a.num("ModifyTime")
+            })
+            var out: Json[] = []
+            for a in ordered { out.push(mapAllocation(accountId, a)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "nomad-deployment" {
+            r := nomadRows("/deployments", nomadGet(ctx, httpService, "/deployments", allNs()))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            capped := withinListCap(r.rows("items"), maxListed(), "Nomad", "/deployments")
+            if !capped.flag("ok") { return ClientReply.Err(capped.text("error"), 0) }
+            var out: Json[] = []
+            for d in capped.rows("items") { out.push(mapDeployment(accountId, d)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "nomad-variable" {
+            r := nomadRows("/vars", nomadGet(ctx, httpService, "/vars", allNs()))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            var out: Json[] = []
+            for v in r.rows("items") { out.push(mapVariable(accountId, v)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "nomad-acl-policy" {
+            r := nomadOptionalRows("/acl/policies", nomadGet(ctx, httpService, "/acl/policies", Json {}))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            capped := withinListCap(r.rows("items"), maxPolicyReads(), "Nomad", "/acl/policies")
+            if !capped.flag("ok") { return ClientReply.Err(capped.text("error"), 0) }
+            var out: Json[] = []
+            for p in capped.rows("items") {
+                fullRes := nomadGet(ctx, httpService, "/acl/policy/" + pathEncode(p.text("Name")), Json {})
+                polObj := fullRes.flag("ok") && fullRes.get("body").kind() == "object" ? fullRes.get("body") : p
+                out.push(mapPolicy(accountId, polObj))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "nomad-acl-token" {
+            r := nomadOptionalRows("/acl/tokens", nomadGet(ctx, httpService, "/acl/tokens", Json {}))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            var out: Json[] = []
+            for t in r.rows("items") { out.push(mapToken(accountId, t)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "nomad-volume" {
+            csiRes := nomadOptionalRows("/volumes", nomadGet(ctx, httpService, "/volumes", Json { namespace: "*", "type": "csi" }))
+            if !csiRes.flag("ok") { return ClientReply.Err(csiRes.text("error"), 0) }
+            rawHost := nomadGet(ctx, httpService, "/volumes", Json { namespace: "*", "type": "host" })
+            var hostItems: Json[] = []
+            if rawHost.flag("ok") && rawHost.flag("empty") {
+                hostItems = []
+            } else {
+                hostRes := nomadOptionalRows("/volumes", rawHost)
+                if !hostRes.flag("ok") { return ClientReply.Err(hostRes.text("error"), 0) }
+                hostItems = hostRes.rows("items")
+            }
+            var out: Json[] = []
+            for v in csiRes.rows("items") { out.push(mapVolume(accountId, v, "csi")) }
+            for v in hostItems { out.push(mapVolume(accountId, v, "host")) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "nomad-csi-plugin" {
+            r := nomadOptionalRows("/plugins", nomadGet(ctx, httpService, "/plugins", Json { "type": "csi" }))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            var out: Json[] = []
+            for p in r.rows("items") { out.push(mapCsiPlugin(accountId, p)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "nomad-service" {
+            r := nomadRows("/services", nomadGet(ctx, httpService, "/services", allNs()))
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), 0) }
+            var out: Json[] = []
+            for g in r.rows("items") {
+                ns := g.text("Namespace") != "" ? g.text("Namespace") : "default"
+                for s in g.rows("Services") {
+                    var tags: string[] = []
+                    for t in s.rows("Tags") { tags.push(t.asText()) }
+                    out.push(mapService(accountId, ns, s.text("ServiceName"), tags, false, 0))
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := doGetResource(typeId, resourceId, accountId)
+        return res.flag("ok") ? ClientReply.Ok(res.get("resource")) : ClientReply.Err(res.text("error"), 0)
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "nomad-acl-token" && outputKey == "secretId" {
+            res := nomadGet(ctx, httpService, "/acl/token/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(res.get("body").text("SecretID")))
+        }
+        if typeId == "nomad-variable" && outputKey == "items" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            res := nomadGet(ctx, httpService, "/var/" + encodePath(parts[1].asText()), Json { namespace: parts[0].asText() })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            items := res.get("body").get("Items")
+            return ClientReply.Ok(jsonValue(items.kind() == "object" ? items.encode() : "{}"))
+        }
+        if typeId == "nomad-acl-policy" && outputKey == "rules" {
+            res := nomadGet(ctx, httpService, "/acl/policy/" + id, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(res.get("body").text("Rules")))
+        }
+        rRes := doGetResource(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+        resObj := rRes.get("resource")
+        outVal := resObj.get("resolvedOutputs").get(outputKey)
+        if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+        fldVal := resObj.get("fields").get(outputKey)
+        return ClientReply.Ok(jsonValue(fldVal.present() ? fldVal.asText() : ""))
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+        var fields = resource.get("fields")
+        var outputs = resource.get("resolvedOutputs")
+
+        if rtId == "nomad-job" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Ok(resource) }
+            parts := sp.rows("parts")
+            ns := parts[0].asText()
+            jId := parts[1].asText()
+            vRes := nomadGet(ctx, httpService, "/job/" + pathEncode(jId) + "/versions", Json { namespace: ns })
+            jRes := nomadGet(ctx, httpService, "/job/" + pathEncode(jId), Json { namespace: ns })
+            if !vRes.flag("ok") || !jRes.flag("ok") { return ClientReply.Ok(resource) }
+            job := jRes.get("body")
+            if job.get("Version").kind() == "number" {
+                fields = fields.set("version", job.get("Version"))
+            }
+            var vers: Json[] = []
+            for v in vRes.get("body").rows("Versions") {
+                vers.push(Json { version: v.num("Version"), stable: v.flag("Stable") })
+            }
+            var groups: Json[] = []
+            for g in job.rows("TaskGroups") {
+                groups.push(Json { name: g.text("Name"), count: g.num("Count") })
+            }
+            outputs = outputs.set("__versions__", jsonValue(jsonValue(vers).encode()))
+            outputs = outputs.set("__groups__", jsonValue(jsonValue(groups).encode()))
+        } else if rtId == "nomad-service" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Ok(resource) }
+            parts := sp.rows("parts")
+            ns := parts[0].asText()
+            name := parts[1].asText()
+            sRes := nomadGet(ctx, httpService, "/service/" + pathEncode(name), Json { namespace: ns })
+            if !sRes.flag("ok") { return ClientReply.Ok(resource) }
+            var regs: Json[] = []
+            if sRes.get("body").kind() == "array" {
+                for r in sRes.get("body").list() {
+                    allocId := r.text("AllocID")
+                    nodeId := r.text("NodeID")
+                    regs.push(Json {
+                        address: r.text("Address") + ":" + r.text("Port"),
+                        job: r.text("JobID"),
+                        alloc: len(allocId) > 8 ? substring(allocId, 0, 8) : allocId,
+                        node: len(nodeId) > 8 ? substring(nodeId, 0, 8) : nodeId,
+                        dc: r.text("Datacenter")
+                    })
+                }
+            }
+            outputs = outputs.set("__registrations__", jsonValue(jsonValue(regs).encode()))
+        } else if rtId == "nomad-acl-policy" {
+            pRes := nomadGet(ctx, httpService, "/acl/policy/" + id, Json {})
+            if !pRes.flag("ok") { return ClientReply.Ok(resource) }
+            outputs = outputs.set("rules", jsonValue(pRes.get("body").text("Rules")))
+        } else if rtId == "nomad-acl-token" {
+            pRes := nomadGet(ctx, httpService, "/acl/policies", Json {})
+            if pRes.flag("ok") && pRes.get("body").kind() == "array" {
+                var polNames: string[] = []
+                for p in pRes.get("body").list() { polNames.push(p.text("Name")) }
+                outputs = outputs.set("__policies__", jsonValue(jsonValue(polNames).encode()))
+            }
+        }
+        return ClientReply.Ok(resource.set("fields", fields).set("resolvedOutputs", outputs))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        if typeId != "nomad-allocation" {
+            return ClientReply.Err("Nomad plugin: logs are per allocation", 0)
+        }
+        id := externalIdOf(resourceId)
+        aRes := nomadGet(ctx, httpService, "/allocation/" + pathEncode(id), Json {})
+        if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), 0) }
+        taskStates := aRes.get("body").get("TaskStates")
+        tasks := taskStates.kind() == "object" ? sorted(taskStates.keys(), (a: string, b: string) => compareText(a, b)) : []
+        var containers: string[] = []
+        for t in tasks {
+            containers.push(t + " (stdout)")
+            containers.push(t + " (stderr)")
+        }
+        reqContainer := params.text("container")
+        active := (reqContainer != "" && includes(containers, reqContainer)) ? reqContainer : (containers.length > 0 ? containers[0] : "")
+        if active == "" {
+            return ClientReply.Ok(Json { text: "", containers, activeContainer: "" })
+        }
+        matches := findMatches("^(.*) \\((stdout|stderr)\\)$", "", active).list()
+        if matches.length == 0 || matches[0].list().length < 3 {
+            return ClientReply.Ok(Json { text: "", containers, activeContainer: active })
+        }
+        caps := matches[0].list()
+        taskName := caps[1].asText()
+        streamType := caps[2].asText()
+        rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+        tail := max(1, min(rawTail, 5000))
+        logRes := nomadGetText(ctx, httpService, "/client/fs/logs/" + pathEncode(id), Json {
+            task: taskName,
+            "type": streamType,
+            origin: "end",
+            offset: tail * 300,
+            plain: true,
+            follow: false
+        })
+        var text = ""
+        if !logRes.flag("ok") {
+            if logRes.num("status") != 404 { return ClientReply.Err(logRes.text("error"), 0) }
+        } else {
+            text = logRes.text("body")
+        }
+        lines := split(text, "\n")
+        if lines.length > tail + 1 {
+            var trimmed: string[] = []
+            var i = lines.length - tail - 1
+            for i < lines.length {
+                trimmed.push(lines[i])
+                i = i + 1
+            }
+            text = join(trimmed, "\n")
+        }
+        return ClientReply.Ok(Json { text, containers, activeContainer: active })
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        var typeId = opts.text("resourceTypeId")
+        if typeId == "" { typeId = opts.text("typeId") }
+        var resourceId = opts.text("resourceId")
+        if resourceId == "" { resourceId = opts.text("id") }
+        accountId := opts.text("accountId")
+        if !includes(["nomad-cluster", "nomad-job", "nomad-node"], typeId) {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        rRes := doGetResource(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+        f := rRes.get("resource").get("fields")
+        if typeId == "nomad-cluster" {
+            nr := f.get("nodesReady").present() ? f.text("nodesReady") : "?"
+            nt := f.get("nodes").present() ? f.text("nodes") : "?"
+            jr := f.get("jobsRunning").present() ? f.text("jobsRunning") : "?"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Nodes ready", value: nr + "/" + nt },
+                Json { label: "Jobs running", value: jr }
+            ]))
+        }
+        if typeId == "nomad-node" {
+            st := f.get("status").present() ? f.text("status") : "?"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st, variant: st == "ready" ? "status-healthy" : "status-error" }
+            ]))
+        }
+        runningVal := f.get("running").present() ? f.text("running") : "0"
+        failedVal := f.get("failed").present() ? f.text("failed") : "0"
+        return ClientReply.Ok(jsonValue([
+            Json { label: "Running", value: runningVal },
+            Json { label: "Failed", value: failedVal, variant: f.num("failed") > 0 ? "status-degraded" : "default" }
+        ]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        var typeId = opts.text("resourceTypeId")
+        if typeId == "" { typeId = opts.text("typeId") }
+        var resourceId = opts.text("resourceId")
+        if resourceId == "" { resourceId = opts.text("id") }
+        accountId := opts.text("accountId")
+        timestamp := now()
+        id := externalIdOf(resourceId)
+        var series: Json[] = []
+
+        addPt := (label: string, unit: string, val: Json) => {
+            if val.kind() == "number" && finite(val.asNum()) {
+                series.push(Json { label, unit, points: [Json { timestamp, value: val.asNum() }] })
+            }
+        }
+
+        if typeId == "nomad-cluster" {
+            mRes := nomadGet(ctx, httpService, "/metrics", Json {})
+            if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+            wantedKeys := [
+                "nomad.broker.total_ready",
+                "nomad.broker.total_unacked",
+                "nomad.blocked_evals.total_blocked",
+                "nomad.plan.queue_depth",
+                "nomad.heartbeat.active",
+                "runtime.num_goroutines",
+                "runtime.alloc_bytes"
+            ]
+            wantedLabels := Json {
+                "nomad.broker.total_ready": "Evaluations ready",
+                "nomad.broker.total_unacked": "Evaluations unacked",
+                "nomad.blocked_evals.total_blocked": "Blocked evaluations",
+                "nomad.plan.queue_depth": "Plan queue depth",
+                "nomad.heartbeat.active": "Active heartbeats",
+                "runtime.num_goroutines": "Goroutines",
+                "runtime.alloc_bytes": "Memory allocated"
+            }
+            wantedUnits := Json {
+                "nomad.broker.total_ready": "count",
+                "nomad.broker.total_unacked": "count",
+                "nomad.blocked_evals.total_blocked": "count",
+                "nomad.plan.queue_depth": "count",
+                "nomad.heartbeat.active": "count",
+                "runtime.num_goroutines": "count",
+                "runtime.alloc_bytes": "bytes"
+            }
+            sums := dict<number>()
+            for g in mRes.get("body").rows("Gauges") {
+                gName := g.text("Name")
+                if gName == "" || g.get("Value").kind() != "number" { continue }
+                for wk in wantedKeys {
+                    if gName == wk || endsWith(gName, "." + wk) {
+                        sums.put(wk, sums.getOr(wk, 0) + g.num("Value"))
+                        break
+                    }
+                }
+            }
+            for k in sums.keys() {
+                addPt(wantedLabels.text(k), wantedUnits.text(k), jsonValue(sums.getOr(k, 0)))
+            }
+            return ClientReply.Ok(jsonValue(series))
+        }
+        if typeId == "nomad-node" {
+            sRes := nomadGet(ctx, httpService, "/client/stats", Json { node_id: id })
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            s := sRes.get("body")
+            cpus := s.rows("CPU")
+            if cpus.length > 0 {
+                var cpuSum = 0
+                for c in cpus { cpuSum = cpuSum + c.num("Total") }
+                addPt("CPU", "%", jsonValue(cpuSum / cpus.length))
+            }
+            addPt("Memory used", "bytes", s.get("Memory").get("Used"))
+            addPt("Alloc dir used", "%", s.get("AllocDirStats").get("UsedPercent"))
+            return ClientReply.Ok(jsonValue(series))
+        }
+        if typeId == "nomad-allocation" {
+            sRes := nomadGet(ctx, httpService, "/client/allocation/" + pathEncode(id) + "/stats", Json {})
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            ru := sRes.get("body").get("ResourceUsage")
+            addPt("CPU", "%", ru.get("CpuStats").get("Percent"))
+            memStats := ru.get("MemoryStats")
+            memVal := memStats.num("RSS") > 0 ? memStats.get("RSS") : memStats.get("Usage")
+            addPt("Memory (RSS)", "bytes", memVal)
+            return ClientReply.Ok(jsonValue(series))
+        }
+        if typeId == "nomad-job" {
+            rRes := doGetResource(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+            f := rRes.get("resource").get("fields")
+            addPt("Running", "count", f.get("running"))
+            addPt("Queued", "count", f.get("queued"))
+            addPt("Failed", "count", f.get("failed"))
+            return ClientReply.Ok(jsonValue(series))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    verifyCredentialsFn := () => {
+        var checks: Json[] = []
+        probeDefs := [
+            Json {
+                id: "jobs",
+                path: "/jobs",
+                query: allNs(),
+                perms: [Json { id: "namespace \"*\" { policy = \"write\" }", label: "namespace write" }]
+            },
+            Json {
+                id: "nodes",
+                path: "/nodes",
+                query: Json {},
+                perms: [Json { id: "node { policy = \"write\" }", label: "node write" }]
+            },
+            Json {
+                id: "variables",
+                path: "/vars",
+                query: allNs(),
+                perms: [Json { id: "namespace \"*\" { variables { path \"*\" { capabilities = [\"write\", \"read\", \"list\", \"destroy\"] } } }", label: "variables" }]
+            },
+            Json {
+                id: "acl",
+                path: "/acl/tokens",
+                query: Json {},
+                perms: [Json { id: "management", label: "Management token" }]
+            },
+            Json {
+                id: "agent",
+                path: "/agent/self",
+                query: Json {},
+                perms: [Json { id: "agent { policy = \"read\" }", label: "agent read" }]
+            }
+        ]
+        for p in probeDefs {
+            res := nomadGet(ctx, httpService, p.text("path"), p.get("query"))
+            if res.flag("ok") {
+                checks.push(Json { capabilityId: p.text("id"), status: "ok" })
+            } else {
+                st := res.num("status")
+                msg := res.text("error")
+                if st == 400 && testPattern("ACL support disabled", "i", msg) {
+                    checks.push(Json { capabilityId: p.text("id"), status: "ok" })
+                } else if st == 403 || st == 401 {
+                    checks.push(Json {
+                        capabilityId: p.text("id"),
+                        status: "missing",
+                        missingPermissions: p.get("perms")
+                    })
+                } else {
+                    checks.push(Json {
+                        capabilityId: p.text("id"),
+                        status: "unknown",
+                        message: msg
+                    })
+                }
+            }
+        }
+        var out = Json { checks }
+        selfRes := nomadGet(ctx, httpService, "/acl/token/self", Json {})
+        if selfRes.flag("ok") && selfRes.get("body").kind() == "object" {
+            selfTok := selfRes.get("body")
+            accId := selfTok.text("AccessorID")
+            if accId != "" {
+                tokName := selfTok.text("Name") != "" ? selfTok.text("Name") : accId
+                tokType := selfTok.text("Type") != "" ? selfTok.text("Type") : "client"
+                out = out.set("identity", jsonValue(tokName + " (" + tokType + ")"))
+            }
+        }
+        return ClientReply.Ok(out)
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        if typeId == "nomad-namespace" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "team-a" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json { key: "meta", label: "Metadata", kind: "text", required: false, placeholder: "owner=platform" }
+                ]
+            })
+        }
+        if typeId == "nomad-node-pool" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "gpu" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "schedulerAlgorithm",
+                        label: "Scheduler algorithm",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "",
+                        options: [
+                            Json { id: "", label: "Cluster default" },
+                            Json { id: "binpack", label: "Bin pack" },
+                            Json { id: "spread", label: "Spread" }
+                        ]
+                    }
+                ]
+            })
+        }
+        if typeId == "nomad-job" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    namespacePicker(),
+                    Json {
+                        key: "jobspec",
+                        label: "Job specification (HCL)",
+                        kind: "code",
+                        codeLanguage: "hcl",
+                        required: true,
+                        defaultValue: jobTemplate(),
+                        description: "Parsed by the Nomad server, then registered. A namespace set in the file is replaced by the one picked here."
+                    }
+                ]
+            })
+        }
+        if typeId == "nomad-variable" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    namespacePicker(),
+                    Json {
+                        key: "path",
+                        label: "Path",
+                        kind: "text",
+                        required: true,
+                        placeholder: "nomad/jobs/web",
+                        description: "Letters, digits, - _ ~ and /. nomad/jobs/<job> is readable by that job automatically."
+                    },
+                    Json {
+                        key: "items",
+                        label: "Items",
+                        kind: "text",
+                        multiline: true,
+                        required: true,
+                        placeholder: "DB_PASSWORD=…\nAPI_KEY=…  (or a JSON object)"
+                    }
+                ]
+            })
+        }
+        if typeId == "nomad-acl-policy" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "readonly" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json { key: "rules", label: "Rules (HCL)", kind: "code", codeLanguage: "hcl", required: true, defaultValue: policyTemplate() }
+                ]
+            })
+        }
+        if typeId == "nomad-acl-token" {
+            pRes := nomadGet(ctx, httpService, "/acl/policies", Json {})
+            var polOpts: Json[] = []
+            if pRes.flag("ok") && pRes.get("body").kind() == "array" {
+                for p in pRes.get("body").list() {
+                    pn := p.text("Name")
+                    polOpts.push(Json { id: pn, label: pn })
+                }
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: false, placeholder: "ci-deployer" },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "client",
+                        options: [
+                            Json { id: "client", label: "Client", description: "Limited to its policies." },
+                            Json { id: "management", label: "Management", description: "Full access; ignores policies." }
+                        ]
+                    },
+                    Json {
+                        key: "policies",
+                        label: "Policies",
+                        kind: "policy-picker",
+                        required: false,
+                        options: polOpts,
+                        showWhen: Json { fieldKey: "type", fieldValue: "client" }
+                    },
+                    Json {
+                        key: "global",
+                        label: "Global (replicated to every region)",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "No" },
+                            Json { id: "true", label: "Yes" }
+                        ]
+                    },
+                    Json { key: "ttl", label: "Expires after", kind: "text", required: false, placeholder: "720h (empty: never)" }
+                ]
+            })
+        }
+        return ClientReply.Err("Nomad plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        if typeId == "nomad-namespace" {
+            name := trim(fields.text("name"))
+            if name == "" { return ClientReply.Err("Nomad plugin: a name is required", 0) }
+            res := nomadPost(ctx, httpService, "/namespace", Json {}, Json {
+                Name: name,
+                Description: trim(fields.text("description")),
+                Meta: parseMeta(fields.text("meta"))
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            gRes := doGetResource(typeId, accountId + ":" + typeId + ":" + pathEncode(name), accountId)
+            return gRes.flag("ok") ? ClientReply.Ok(gRes.get("resource")) : ClientReply.Err(gRes.text("error"), 0)
+        }
+        if typeId == "nomad-node-pool" {
+            name := trim(fields.text("name"))
+            if name == "" { return ClientReply.Err("Nomad plugin: a name is required", 0) }
+            var body = Json {
+                Name: name,
+                Description: trim(fields.text("description"))
+            }
+            algo := trim(fields.text("schedulerAlgorithm"))
+            if algo != "" {
+                body = body.set("SchedulerConfiguration", Json { SchedulerAlgorithm: algo })
+            }
+            res := nomadPost(ctx, httpService, "/node/pools", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            gRes := doGetResource(typeId, accountId + ":" + typeId + ":" + pathEncode(name), accountId)
+            return gRes.flag("ok") ? ClientReply.Ok(gRes.get("resource")) : ClientReply.Err(gRes.text("error"), 0)
+        }
+        if typeId == "nomad-job" {
+            regRes := registerJob(fields.text("jobspec"), trim(fields.text("namespace")))
+            if !regRes.flag("ok") { return ClientReply.Err(regRes.text("error"), 0) }
+            ext := joinId([regRes.text("ns"), regRes.text("id")])
+            gRes := doGetResource(typeId, accountId + ":" + typeId + ":" + ext, accountId)
+            return gRes.flag("ok") ? ClientReply.Ok(gRes.get("resource")) : ClientReply.Err(gRes.text("error"), 0)
+        }
+        if typeId == "nomad-variable" {
+            ns := trim(fields.text("namespace")) != "" ? trim(fields.text("namespace")) : "default"
+            rawPath := trim(fields.text("path"))
+            if rawPath == "" { return ClientReply.Err("Nomad plugin: a path is required", 0) }
+            path := trimLeadingTrailingSlashes(rawPath)
+            if !testPattern("^[a-zA-Z0-9\\-_~/]{1,128}$", "", path) {
+                return ClientReply.Err("Nomad plugin: variable paths use letters, digits, - _ ~ and / (up to 128)", 0)
+            }
+            parsedItems := parseItems(fields.text("items"))
+            if !parsedItems.flag("ok") { return ClientReply.Err(parsedItems.text("error"), 0) }
+            items := parsedItems.get("items")
+            if items.keys().length == 0 {
+                return ClientReply.Err("Nomad plugin: add at least one item", 0)
+            }
+            res := nomadPut(ctx, httpService, "/var/" + encodePath(path), Json { namespace: ns, cas: 0 }, Json {
+                Namespace: ns,
+                Path: path,
+                Items: items
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            ext := joinId([ns, path])
+            gRes := doGetResource(typeId, accountId + ":" + typeId + ":" + ext, accountId)
+            return gRes.flag("ok") ? ClientReply.Ok(gRes.get("resource")) : ClientReply.Err(gRes.text("error"), 0)
+        }
+        if typeId == "nomad-acl-policy" {
+            name := trim(fields.text("name"))
+            if name == "" { return ClientReply.Err("Nomad plugin: a name is required", 0) }
+            res := nomadPost(ctx, httpService, "/acl/policy/" + pathEncode(name), Json {}, Json {
+                Name: name,
+                Description: trim(fields.text("description")),
+                Rules: fields.text("rules")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            gRes := doGetResource(typeId, accountId + ":" + typeId + ":" + pathEncode(name), accountId)
+            return gRes.flag("ok") ? ClientReply.Ok(gRes.get("resource")) : ClientReply.Err(gRes.text("error"), 0)
+        }
+        if typeId == "nomad-acl-token" {
+            tokType := trim(fields.text("type")) != "" ? trim(fields.text("type")) : "client"
+            policies := parsePolicyList(fields.text("policies"))
+            if tokType == "client" && policies.length == 0 {
+                return ClientReply.Err("Nomad plugin: a client token needs at least one policy", 0)
+            }
+            var body = Json {
+                Name: trim(fields.text("name")),
+                Type: tokType,
+                Policies: tokType == "client" ? policies : [],
+                Global: trim(fields.text("global")) == "true"
+            }
+            ttl := trim(fields.text("ttl"))
+            if ttl != "" { body = body.set("ExpirationTTL", jsonValue(ttl)) }
+            res := nomadPost(ctx, httpService, "/acl/token", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            tok := res.get("body")
+            var inst = mapToken(accountId, tok)
+            secretId := tok.text("SecretID")
+            if secretId != "" {
+                inst = inst.set("secretStates", jsonValue([
+                    Json {
+                        fieldKey: "secretId",
+                        resolution: Json { kind: "plaintext", value: secretId }
+                    }
+                ]))
+            }
+            return ClientReply.Ok(inst)
+        }
+        return ClientReply.Err("Nomad plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    doUpdateResource := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+        if typeId == "nomad-namespace" {
+            curRes := nomadGet(ctx, httpService, "/namespace/" + id, Json {})
+            if !curRes.flag("ok") { return Json { ok: false, resource: null, error: curRes.text("error") } }
+            cur := curRes.get("body")
+            var next = cur.set("Name", cur.get("Name"))
+            if fields.get("description").exists() { next = next.set("Description", jsonValue(trim(fields.text("description")))) }
+            if fields.get("meta").exists() { next = next.set("Meta", parseMeta(fields.text("meta"))) }
+            if fields.get("quota").exists() { next = next.set("Quota", jsonValue(trim(fields.text("quota")))) }
+            pRes := nomadPost(ctx, httpService, "/namespace/" + id, Json {}, next)
+            if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+        } else if typeId == "nomad-node-pool" {
+            curRes := nomadGet(ctx, httpService, "/node/pool/" + id, Json {})
+            if !curRes.flag("ok") { return Json { ok: false, resource: null, error: curRes.text("error") } }
+            var next = curRes.get("body")
+            if fields.get("description").exists() { next = next.set("Description", jsonValue(trim(fields.text("description")))) }
+            if fields.get("meta").exists() { next = next.set("Meta", parseMeta(fields.text("meta"))) }
+            if fields.get("schedulerAlgorithm").exists() {
+                algo := trim(fields.text("schedulerAlgorithm"))
+                next = next.set("SchedulerConfiguration", algo != "" ? Json { SchedulerAlgorithm: algo } : jsonValue(null))
+            }
+            pRes := nomadPost(ctx, httpService, "/node/pools", Json {}, next)
+            if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+        } else if typeId == "nomad-acl-policy" {
+            curRes := nomadGet(ctx, httpService, "/acl/policy/" + id, Json {})
+            if !curRes.flag("ok") { return Json { ok: false, resource: null, error: curRes.text("error") } }
+            cur := curRes.get("body")
+            desc := fields.get("description").exists() ? trim(fields.text("description")) : cur.text("Description")
+            rules := fields.get("rules").exists() ? fields.text("rules") : cur.text("Rules")
+            pRes := nomadPost(ctx, httpService, "/acl/policy/" + id, Json {}, Json {
+                Name: cur.text("Name"),
+                Description: desc,
+                Rules: rules
+            })
+            if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+        } else if typeId == "nomad-acl-token" {
+            curRes := nomadGet(ctx, httpService, "/acl/token/" + pathEncode(id), Json {})
+            if !curRes.flag("ok") { return Json { ok: false, resource: null, error: curRes.text("error") } }
+            cur := curRes.get("body")
+            tokName := fields.get("name").exists() ? trim(fields.text("name")) : cur.text("Name")
+            pols := fields.get("policies").exists() ? jsonValue(parsePolicyList(fields.text("policies"))) : cur.get("Policies")
+            roles := cur.get("Roles").kind() == "array" ? cur.get("Roles") : jsonValue([])
+            pRes := nomadPost(ctx, httpService, "/acl/token/" + pathEncode(id), Json {}, Json {
+                AccessorID: id,
+                Name: tokName,
+                Type: cur.text("Type"),
+                Policies: pols,
+                Roles: roles,
+                Global: cur.flag("Global")
+            })
+            if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+        } else {
+            return Json { ok: false, resource: null, error: "Nomad plugin: \"" + typeId + "\" cannot be edited from Infrawrench" }
+        }
+        return doGetResource(typeId, resourceId, accountId)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        res := doUpdateResource(typeId, resourceId, accountId, fields)
+        return res.flag("ok") ? ClientReply.Ok(res.get("resource")) : ClientReply.Err(res.text("error"), 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "nomad-namespace" {
+            if decodeUrlPart(id) == "default" {
+                return ClientReply.Err("Nomad plugin: the default namespace cannot be deleted", 0)
+            }
+            res := nomadDelete(ctx, httpService, "/namespace/" + id, Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if typeId == "nomad-node-pool" {
+            decoded := decodeUrlPart(id)
+            if decoded == "all" || decoded == "default" {
+                return ClientReply.Err("Nomad plugin: the all and default node pools are built in", 0)
+            }
+            res := nomadDelete(ctx, httpService, "/node/pool/" + id, Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if typeId == "nomad-node" {
+            res := nomadPost(ctx, httpService, "/node/" + pathEncode(id) + "/purge", Json {}, Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if typeId == "nomad-job" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            res := nomadDelete(ctx, httpService, "/job/" + pathEncode(parts[1].asText()), Json { namespace: parts[0].asText(), purge: true })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if typeId == "nomad-variable" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            res := nomadDelete(ctx, httpService, "/var/" + encodePath(parts[1].asText()), Json { namespace: parts[0].asText() })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if typeId == "nomad-acl-policy" {
+            res := nomadDelete(ctx, httpService, "/acl/policy/" + id, Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if typeId == "nomad-acl-token" {
+            res := nomadDelete(ctx, httpService, "/acl/token/" + pathEncode(id), Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if typeId == "nomad-volume" {
+            sp := splitId(id, 3)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            volType := parts[0].asText()
+            ns := parts[1].asText()
+            volId := parts[2].asText()
+            path := volType == "csi" ? "/volume/csi/" + pathEncode(volId) : "/volume/host/" + pathEncode(volId) + "/delete"
+            res := nomadDelete(ctx, httpService, path, Json { namespace: ns })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        return ClientReply.Err("Nomad plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+        key := typeId + ":" + actionId
+
+        if key == "nomad-job:stop" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            res := nomadDelete(ctx, httpService, "/job/" + pathEncode(parts[1].asText()), Json { namespace: parts[0].asText(), purge: false })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-job:start" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            ns := parts[0].asText()
+            jId := parts[1].asText()
+            jRes := nomadGet(ctx, httpService, "/job/" + pathEncode(jId), Json { namespace: ns })
+            if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), 0) }
+            res := nomadPost(ctx, httpService, "/jobs", Json { namespace: ns }, Json {
+                Job: jRes.get("body").set("Stop", jsonValue(false))
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-job:force-periodic" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            res := nomadPost(ctx, httpService, "/job/" + pathEncode(parts[1].asText()) + "/periodic/force", Json { namespace: parts[0].asText() }, Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-job:evaluate" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            ns := parts[0].asText()
+            jId := parts[1].asText()
+            res := nomadPost(ctx, httpService, "/job/" + pathEncode(jId) + "/evaluate", Json { namespace: ns }, Json {
+                JobID: jId,
+                EvalOptions: Json { ForceReschedule: true }
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-allocation:restart" {
+            res := nomadPost(ctx, httpService, "/client/allocation/" + pathEncode(id) + "/restart", Json {}, Json { AllTasks: true })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-allocation:stop" {
+            res := nomadPost(ctx, httpService, "/allocation/" + pathEncode(id) + "/stop", Json {}, Json {})
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-deployment:promote" {
+            res := nomadPost(ctx, httpService, "/deployment/promote/" + pathEncode(id), Json {}, Json { DeploymentID: id, All: true })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-deployment:fail" {
+            res := nomadPost(ctx, httpService, "/deployment/fail/" + pathEncode(id), Json {}, Json { DeploymentID: id })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-deployment:pause" || key == "nomad-deployment:resume" {
+            res := nomadPost(ctx, httpService, "/deployment/pause/" + pathEncode(id), Json {}, Json {
+                DeploymentID: id,
+                Pause: actionId == "pause"
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-node:cancel-drain" {
+            res := nomadPost(ctx, httpService, "/node/" + pathEncode(id) + "/drain", Json {}, Json {
+                DrainSpec: null,
+                MarkEligible: true
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-node:eligible" || key == "nomad-node:ineligible" {
+            res := nomadPost(ctx, httpService, "/node/" + pathEncode(id) + "/eligibility", Json {}, Json {
+                Eligibility: actionId
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        return ClientReply.Err("Nomad plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawCmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        v := decodePromptArgs(rawCmdArgs)
+        id := externalIdOf(resourceId)
+        key := typeId + ":" + command
+
+        if key == "nomad-job:" + cmdScale() {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            ns := parts[0].asText()
+            jId := parts[1].asText()
+            countRaw := trim(v.text("count"))
+            parsedCount := readJson(countRaw)
+            if parsedCount.kind() != "number" || !finite(parsedCount.asNum()) || floor(parsedCount.asNum()) != parsedCount.asNum() || parsedCount.asNum() < 0 {
+                return ClientReply.Err("Nomad plugin: the count must be a whole number", 0)
+            }
+            msg := trim(v.text("message")) != "" ? trim(v.text("message")) : "Scaled from Infrawrench"
+            res := nomadPost(ctx, httpService, "/job/" + pathEncode(jId) + "/scale", Json { namespace: ns }, Json {
+                Count: parsedCount.asNum(),
+                Target: Json { Group: v.text("group") },
+                Message: msg
+            })
+            return res.flag("ok") ? ClientReply.Ok(Json { ok: true }) : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-job:" + cmdDispatch() {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            ns := parts[0].asText()
+            jId := parts[1].asText()
+            payload := v.text("payload")
+            var body = Json { Meta: parseMeta(v.text("meta")) }
+            if payload != "" {
+                body = body.set("Payload", jsonValue(utf8(payload).base64()))
+            }
+            res := nomadPost(ctx, httpService, "/job/" + pathEncode(jId) + "/dispatch", Json { namespace: ns }, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(Json { dispatchedJobId: res.get("body").text("DispatchedJobID") })
+        }
+        if key == "nomad-job:" + cmdRevert() {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            ns := parts[0].asText()
+            jId := parts[1].asText()
+            verNum := parseNumber(v.text("version"))
+            res := nomadPost(ctx, httpService, "/job/" + pathEncode(jId) + "/revert", Json { namespace: ns }, Json {
+                JobID: jId,
+                JobVersion: verNum
+            })
+            return res.flag("ok") ? ClientReply.Ok(Json { ok: true }) : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-node:" + cmdDrain() {
+            dlRaw := v.text("deadline")
+            var dlVal = -1
+            if dlRaw != "force" {
+                dRes := durationNs(dlRaw != "" ? dlRaw : "1h")
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+                dlVal = dRes.num("value")
+            }
+            msg := trim(v.text("message")) != "" ? trim(v.text("message")) : "Drained from Infrawrench"
+            res := nomadPost(ctx, httpService, "/node/" + pathEncode(id) + "/drain", Json {}, Json {
+                DrainSpec: Json {
+                    Deadline: dlVal,
+                    IgnoreSystemJobs: v.text("ignoreSystemJobs") == "true"
+                },
+                MarkEligible: false,
+                Meta: Json { message: msg }
+            })
+            return res.flag("ok") ? ClientReply.Ok(Json { ok: true }) : ClientReply.Err(res.text("error"), 0)
+        }
+        if key == "nomad-acl-policy:" + cmdEditRules() {
+            uRes := doUpdateResource(typeId, resourceId, "", Json { rules: v.text("rules") })
+            return uRes.flag("ok") ? ClientReply.Ok(Json { ok: true }) : ClientReply.Err(uRes.text("error"), 0)
+        }
+        if key == "nomad-allocation:" + cmdSignal() {
+            sig := trim(v.text("signal")) != "" ? trim(v.text("signal")) : "SIGHUP"
+            var body = Json { Signal: sig }
+            task := trim(v.text("task"))
+            if task != "" { body = body.set("Task", jsonValue(task)) }
+            res := nomadPost(ctx, httpService, "/client/allocation/" + pathEncode(id) + "/signal", Json {}, body)
+            return res.flag("ok") ? ClientReply.Ok(Json { ok: true }) : ClientReply.Err(res.text("error"), 0)
+        }
+        return ClientReply.Err("Nomad plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    capabilities.put("describeResource", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        id := externalIdOf(resourceId)
+
+        if typeId == "nomad-job" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            ns := parts[0].asText()
+            jId := parts[1].asText()
+            jRes := nomadGet(ctx, httpService, "/job/" + pathEncode(jId), Json { namespace: ns })
+            if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), 0) }
+            ver := jRes.get("body").num("Version")
+            sRes := nomadGet(ctx, httpService, "/job/" + pathEncode(jId) + "/submission", Json { namespace: ns, version: ver })
+            if sRes.flag("ok") && sRes.get("body").kind() == "object" && sRes.get("body").text("Source") != "" {
+                sub := sRes.get("body")
+                fmt := sub.text("Format") != "" ? sub.text("Format") : "hcl2"
+                return ClientReply.Ok(jsonValue("# Submitted source (" + fmt + "), version " + ver + "\n\n" + sub.text("Source")))
+            }
+            return ClientReply.Ok(jsonValue("# No source was stored with version " + ver + "; the Manifest tab shows the registered JSON.\n"))
+        }
+        if typeId == "nomad-allocation" {
+            aRes := nomadGet(ctx, httpService, "/allocation/" + pathEncode(id), Json {})
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), 0) }
+            taskStates := aRes.get("body").get("TaskStates")
+            var lines: string[] = []
+            if taskStates.kind() == "object" {
+                for task in taskStates.keys() {
+                    s := taskStates.get(task)
+                    st := s.text("State") != "" ? s.text("State") : "?"
+                    lines.push("Task " + task + ": " + st)
+                    events := s.rows("Events")
+                    startIdx := events.length > 20 ? events.length - 20 : 0
+                    var idx = startIdx
+                    for idx < events.length {
+                        e := events[idx]
+                        tStr := e.get("Time").kind() == "number" && e.num("Time") > 0 ? isoFromMillis(floor(e.num("Time") / 1000000)) : ""
+                        lines.push("  " + tStr + "  " + e.text("Type") + "  " + e.text("DisplayMessage"))
+                        idx = idx + 1
+                    }
+                    lines.push("")
+                }
+            }
+            joined := join(lines, "\n")
+            return ClientReply.Ok(jsonValue(joined != "" ? joined : "No task events."))
+        }
+        rRes := doGetResource(typeId, resourceId, accountId)
+        if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+        f := rRes.get("resource").get("fields")
+        var lines: string[] = []
+        for k in f.keys() {
+            lines.push(k + ": " + f.get(k).asText())
+        }
+        return ClientReply.Ok(jsonValue(join(lines, "\n")))
+    })
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        rParts := split(resourceId, ":")
+        typeId := rParts.length > 1 ? rParts[1] : ""
+        id := externalIdOf(resourceId)
+        sp := splitId(id, 2)
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+        parts := sp.rows("parts")
+        ns := parts[0].asText()
+        rest := parts[1].asText()
+        if typeId == "nomad-variable" {
+            res := nomadGet(ctx, httpService, "/var/" + encodePath(rest), Json { namespace: ns })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            items := res.get("body").get("Items")
+            return ClientReply.Ok(jsonValue(items.kind() == "object" ? items.pretty() : "{}"))
+        }
+        jRes := nomadGet(ctx, httpService, "/job/" + pathEncode(rest), Json { namespace: ns })
+        if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), 0) }
+        return ClientReply.Ok(jsonValue(jRes.get("body").pretty()))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestText := args.length > 2 ? args[2].asText() : ""
+        rParts := split(resourceId, ":")
+        typeId := rParts.length > 1 ? rParts[1] : ""
+        id := externalIdOf(resourceId)
+        sp := splitId(id, 2)
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+        parts := sp.rows("parts")
+        ns := parts[0].asText()
+        rest := parts[1].asText()
+
+        if typeId == "nomad-variable" {
+            curRes := nomadGet(ctx, httpService, "/var/" + encodePath(rest), Json { namespace: ns })
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+            parsedItems := parseItems(manifestText)
+            if !parsedItems.flag("ok") { return ClientReply.Err(parsedItems.text("error"), 0) }
+            var q = Json { namespace: ns }
+            modIdx := curRes.get("body").num("ModifyIndex")
+            if modIdx > 0 { q = q.set("cas", jsonValue(modIdx)) }
+            putRes := nomadPut(ctx, httpService, "/var/" + encodePath(rest), q, Json {
+                Namespace: ns,
+                Path: rest,
+                Items: parsedItems.get("items")
+            })
+            return putRes.flag("ok") ? ClientReply.Void : ClientReply.Err(putRes.text("error"), 0)
+        }
+        regRes := registerJob(manifestText, ns)
+        if !regRes.flag("ok") { return ClientReply.Err(regRes.text("error"), 0) }
+        newId := regRes.text("id")
+        if newId != rest {
+            return ClientReply.Err("Nomad plugin: registered job \"" + newId + "\", not \"" + rest + "\"; the ID cannot change here", 0)
+        }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := nomadCiPreflight(ctx, httpService, kind, region)
+        return res.flag("ok") ? ClientReply.Ok(res.get("result")) : ClientReply.Err(res.text("error"), 0)
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := nomadCiStart(ctx, httpService, spec)
+        return res.flag("ok") ? ClientReply.Ok(res.get("handle")) : ClientReply.Err(res.text("error"), 0)
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := nomadCiStatus(ctx, httpService, handle)
+        return res.flag("ok") ? ClientReply.Ok(res.get("status")) : ClientReply.Err(res.text("error"), 0)
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := nomadCiTeardown(ctx, httpService, handle)
+        return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := nomadCiListTagged(ctx, httpService, tagKey)
+        return res.flag("ok") ? ClientReply.Ok(res.get("items")) : ClientReply.Err(res.text("error"), 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderNomadDetail(resource, types, ctx.text("address"))),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        verifyCredentials: () => verifyCredentialsFn(),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderSidebarItem: (resource: Json) => renderNomadSidebar(resource),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        capabilities
+    }
+}

@@ -1,0 +1,116 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { field, event, action } from "./model"
+import { fieldClass, inputClass, secondary, quiet, chip } from "./styles"
+import { Value } from "./Value"
+
+func Shared(row: string, substitution: bool, busy: bool, send: (command: string) => void) {
+    return (
+        <div class="flex items-center gap-3">
+            <span class={"truncate font-mono text-sm shrink-0 text-on-surface-secondary " + (substitution ? "w-40" : "w-48")}>{jsonField(row,"key")}</span>
+            {!substitution ? (<span class="w-32 shrink-0 text-xs text-on-surface-faint">{jsonField(row,"kindLabel")}</span>) : null}
+            <span class={"min-w-0 flex-1 truncate text-sm text-on-surface-secondary " + (substitution ? "font-mono" : "")}>{jsonField(row,substitution ? "value" : "summary")}</span>
+            <span class="text-xs text-on-surface-faint shrink-0">Shared</span>
+            <button class={quiet()} disabled={busy} onClick={() => { send(event(substitution ? "override-var" : "override",-1,jsonField(row,"key"))) }}>Override</button>
+        </div>
+    )
+}
+
+func Editable(row: string, substitution: bool, edits: string, secrets: string, create: bool, busy: bool, update: (id: string, value: string) => void, send: (command: string) => void) {
+    index := parseNumber(jsonField(row,"index"))
+    keyId := (substitution ? "var-key-" : "key-") + index
+    valueId := (substitution ? "var-value-" : "value-") + index
+    name := field(edits,keyId,jsonField(row,"key"))
+    invalid := name != "" && (jsonField(row,"keyInvalid") == "true" || (substitution && jsonField(row,"problem") != ""))
+    overrides := jsonField(row,"overrides") == "true"
+    return (
+        <div class="flex items-center gap-2">
+            <input class={fieldClass() + " shrink-0 font-mono " + (substitution ? "w-40" : "w-56") + (invalid ? " border-danger" : "")}
+                id={"env-files-" + keyId} value={name} maxLength={256} spellCheck="false" disabled={busy} ariaInvalid={invalid}
+                placeholder={substitution ? "stage" : "DATABASE_URL"} ariaLabel={substitution ? "Substitution name" : "Variable name"}
+                onInput={(v: string) => { update(keyId,v) }} />
+            {!substitution ? (
+                <select id={"env-files-source-" + index} class={fieldClass() + " w-40 shrink-0 h-[33px]"} ariaLabel="Source" disabled={busy}
+                    value={jsonField(row,"kind")} onChange={(v: string) => { send(event("kind",index,v)) }}>
+                    <option value="literal">Value</option>
+                    <option value="resource">Resource output</option>
+                    <option value="secret">Secret</option>
+                </select>
+            ) : null}
+            <div class="min-w-0 flex-1 flex flex-col">
+                {substitution ? (
+                    <input id={"env-files-" + valueId} class={inputClass() + " font-mono"} value={field(edits,valueId,jsonField(row,"value"))}
+                        spellCheck="false" ariaLabel="Substitution value" disabled={busy} onInput={(v: string) => { update(valueId,v) }} />
+                ) : (
+                    <Value row={row} index={index} edits={edits} secrets={secrets} create={create} busy={busy} change={(v: string) => { update(valueId,v) }} send={send} />
+                )}
+            </div>
+            {overrides ? (<span class="shrink-0 text-xs text-on-surface-faint">Overrides shared</span>) : null}
+            <button class={quiet() + " hover:text-danger"} disabled={busy}
+                ariaLabel={"Remove " + (name != "" ? name : substitution ? "substitution" : "variable")}
+                onClick={() => { send(event(substitution ? "remove-var" : "remove",index,"")) }}>{overrides ? "Use shared" : "Remove"}</button>
+        </div>
+    )
+}
+
+func Rows(rows: string[], substitution: bool, edits: string, secrets: string, create: bool, busy: bool, update: (id: string, value: string) => void, send: (command: string) => void) {
+    return (
+        <div class="flex flex-col rounded-xl border border-border bg-surface-raised shadow-card shrink-0">
+            {rows.map((row,i) => (
+                <div class={"px-3 flex flex-col shrink-0 " + (substitution ? "py-1.5" : "py-2") + (i == 0 ? "" : " border-t border-border")}>
+                    {jsonField(row,"inherited") == "true" ? (
+                        <Shared row={row} substitution={substitution} busy={busy} send={send} />
+                    ) : (
+                        <Editable row={row} substitution={substitution} edits={edits} secrets={secrets} create={create} busy={busy} update={update} send={send} />
+                    )}
+                    {jsonField(row,"problem") != "" ? (
+                        <span role="alert" class="mt-1 text-xs text-danger">{jsonField(row,"problem")}</span>
+                    ) : jsonField(row,"warning") != "" ? (
+                        <span class="mt-1 text-xs text-warning">{jsonField(row,"warning")}</span>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func Variables(view: string, edits: string, secrets: string, create: bool, busy: bool, update: (id: string, value: string) => void, send: (command: string) => void) {
+    scope := jsonField(view,"scope")
+    vars := jsonSubArray(view,"vars")
+    rows := jsonSubArray(view,"rows")
+    return (
+        <div class="flex flex-col gap-4 shrink-0">
+            <div class="flex flex-wrap items-center gap-1.5">
+                <button class={chip(scope == "")} ariaPressed={scope == ""} disabled={busy} onClick={() => { send(action("scope")) }}>Shared</button>
+                {jsonSubArray(view,"scopes").map((env) => (
+                    <button class={chip(jsonField(env,"name") == scope)} disabled={busy} ariaPressed={jsonField(env,"name") == scope}
+                        onClick={() => { send(event("scope",-1,jsonField(env,"name"))) }}>{jsonField(env,"name")}</button>
+                ))}
+                <button class={quiet()} disabled={busy} onClick={() => { send(action("add-env")) }}>Add environment</button>
+                {scope != "" ? (
+                    <div class="flex gap-1.5 items-center">
+                        <div class="mx-1 h-4 w-px bg-border" />
+                        <button class={quiet()} disabled={busy} onClick={() => { send(action("rename")) }}>Rename</button>
+                        <button class={quiet() + " hover:text-danger"} disabled={busy} onClick={() => { send(event("remove-scope",-1,scope)) }}>Remove</button>
+                    </div>
+                ) : null}
+            </div>
+            <div class="flex flex-col gap-1.5">
+                <div class="flex items-center gap-2">
+                    <h3 class="text-xs font-medium text-on-surface-secondary">Substitutions</h3>
+                    <button class={quiet()} disabled={busy} onClick={() => { send(action("add-var")) }}>Add substitution</button>
+                </div>
+                {vars.length > 0 ? (<Rows rows={vars} substitution={true} edits={edits} secrets="" create={false} busy={busy} update={update} send={send} />) : null}
+            </div>
+            <div class="flex flex-col gap-2">
+                {rows.length == 0 ? (<p class="text-sm text-on-surface-faint">No variables yet.</p>) : (
+                    <Rows rows={rows} substitution={false} edits={edits} secrets={secrets} create={create} busy={busy} update={update} send={send} />
+                )}
+                <div class="flex flex-wrap gap-2">
+                    <button class={secondary()} disabled={busy} onClick={() => { send(action("add")) }}>Add variable</button>
+                    <button class={secondary()} disabled={busy} onClick={() => { send(action("resource")) }}>Add resource output</button>
+                </div>
+            </div>
+        </div>
+    )
+}

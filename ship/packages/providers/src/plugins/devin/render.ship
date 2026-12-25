@@ -1,0 +1,463 @@
+import { jsonValue, readJson } from "std/json"
+import { replace } from "std/str"
+import { finite, fixed, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { devinAppBase } from "./api"
+import { isActiveSessionStatus, pullRequestsKey, summaryKey } from "./mappers"
+import { defaultMetricsWindowMs } from "./metrics"
+
+func formatUsd(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    var n = 0
+    if val.kind() == "number" {
+        n = val.asNum()
+    } else {
+        raw := val.asText()
+        if raw == "" { return "" }
+        n = parseNumber(raw)
+    }
+    if !finite(n) { return "" }
+    return "$" + numberText(n, "en-US", "", 2, 2)
+}
+
+func kvFromPairs(pairs: Json[]) Json {
+    var items: Json[] = []
+    for p in pairs {
+        val := p.get("value")
+        if !val.present() || val.kind() == "null" { continue }
+        text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+        if text == "" { continue }
+        var item = Json { key: p.text("key"), value: text }
+        if p.flag("copyable") {
+            item = item.set("copyable", jsonValue(true))
+        }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvEntry(key: string, value: Json, copyable: bool) Json {
+    return Json { key, value, copyable }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func muted(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openUrl(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json { type: "open-url", url }
+    }
+}
+
+func priceNote(acuPrice: number) Json {
+    return muted("Estimated at $" + acuPrice + " per ACU. Devin's API reports ACUs but not prices; set your contract's rate under Edit credentials.")
+}
+
+export func sessionStatus(status: string, detail: string) Json {
+    if status == "running" {
+        if detail == "waiting_for_user" || detail == "waiting_for_approval" {
+            return Json { kind: "status-dot", status: "degraded", label: "Waiting for input" }
+        }
+        return Json { kind: "status-dot", status: "healthy", label: "Running" }
+    }
+    if status == "new" || status == "claimed" || status == "resuming" {
+        return Json { kind: "status-dot", status: "provisioning", label: "Starting" }
+    }
+    if status == "suspended" {
+        return Json { kind: "status-dot", status: "info", label: "Sleeping" }
+    }
+    if status == "error" {
+        return Json { kind: "status-dot", status: "error", label: "Error" }
+    }
+    if status == "exit" {
+        return Json { kind: "status-dot", status: "unknown", label: "Finished" }
+    }
+    return Json { kind: "status-dot", status: "unknown", label: status != "" ? status : "Unknown" }
+}
+
+func renderOrganization(r: Json, acuPrice: number) Json {
+    f := r.get("fields")
+    summaryRaw := r.get("resolvedOutputs").text(summaryKey())
+    summary := summaryRaw != "" ? readJson(summaryRaw) : jsonValue(null)
+    var sections: Json[] = [
+        makeSection("Organization", [
+            kvFromPairs([
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Organization ID", f.get("orgId"), true),
+                kvEntry("ACU limit per session", f.get("sessionAcuLimit"), false),
+                kvEntry("ACU limit per cycle", f.get("cycleAcuLimit"), false)
+            ])
+        ])
+    ]
+    if summary.kind() == "object" {
+        var productRows: Json[] = []
+        for p in summary.rows("byProduct") {
+            productRows.push(Json {
+                cells: Json {
+                    product: p.text("product"),
+                    acus: fixed(p.num("acus"), 2),
+                    cost: formatUsd(p.get("cost"))
+                }
+            })
+        }
+        sections.push(makeSection("Consumption this month (" + summary.text("month") + ")", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "product", label: "Product", width: "wide" },
+                    Json { key: "acus", label: "ACUs" },
+                    Json { key: "cost", label: "Estimated cost" }
+                ],
+                rows: productRows
+            },
+            kvFromPairs([
+                kvEntry("Total ACUs", jsonValue(fixed(summary.num("totalAcus"), 2)), false),
+                kvEntry("Estimated total", jsonValue(formatUsd(summary.get("totalCost"))), false)
+            ]),
+            priceNote(acuPrice)
+        ]))
+        usage := summary.get("usage")
+        if usage.kind() == "object" {
+            sections.push(makeSection("Activity this month", [
+                kvFromPairs([
+                    kvEntry("Sessions", usage.get("sessions"), false),
+                    kvEntry("Pull requests created", usage.get("prs_created"), false),
+                    kvEntry("Pull requests merged", usage.get("prs_merged"), false),
+                    kvEntry("Searches", usage.get("searches"), false)
+                ])
+            ]))
+        }
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Organization",
+        status: Json { kind: "status-dot", status: "healthy", label: "Connected" },
+        sections,
+        headerActions: [openUrl("Open in Devin", devinAppBase() + "/settings")]
+    }
+}
+
+func renderSession(r: Json, acuPrice: number) Json {
+    f := r.get("fields")
+    status := f.text("status")
+    url := r.get("resolvedOutputs").text("url")
+    prsRaw := r.get("resolvedOutputs").text(pullRequestsKey())
+    prs := prsRaw != "" ? readJson(prsRaw).list() : []
+
+    var sections: Json[] = [
+        makeSection("Session", [
+            kvFromPairs([
+                kvEntry("Status", jsonValue(status), false),
+                kvEntry("Detail", jsonValue(replace(f.text("statusDetail"), "_", " ")), false),
+                kvEntry("Started by", f.get("user"), false),
+                kvEntry("Playbook", f.get("playbook"), false),
+                kvEntry("Tags", f.get("tags"), false),
+                kvEntry("Origin", f.get("origin"), false),
+                kvEntry("Category", jsonValue(replace(f.text("category"), "_", " ")), false),
+                kvEntry("Mode", f.get("mode"), false),
+                kvEntry("Archived", f.get("archived"), false),
+                kvEntry("Created", f.get("createdAt"), false),
+                kvEntry("Updated", f.get("updatedAt"), false),
+                kvEntry("Session ID", f.get("sessionId"), true),
+                kvEntry("Organization", f.get("orgName"), false)
+            ])
+        ]),
+        makeSection("Consumption", [
+            kvFromPairs([
+                kvEntry("ACUs consumed", f.get("acus"), false),
+                kvEntry("Estimated cost", jsonValue(formatUsd(f.get("estimatedCost"))), false)
+            ]),
+            priceNote(acuPrice)
+        ])
+    ]
+    if prs.length > 0 {
+        var prRows: Json[] = []
+        for pr in prs {
+            prRows.push(Json {
+                cells: Json {
+                    url: pr.text("url"),
+                    state: pr.text("state"),
+                    open: openUrl("Open", pr.text("url"))
+                }
+            })
+        }
+        sections.push(makeSection("Pull requests", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "url", label: "Pull request", width: "wide", mono: true },
+                    Json { key: "state", label: "State" },
+                    Json { key: "open", label: "" }
+                ],
+                rows: prRows
+            }
+        ]))
+    }
+
+    var actions: Json[] = []
+    if url != "" {
+        actions.push(openUrl("Open in Devin", url))
+    }
+    if isActiveSessionStatus(status) {
+        actions.push(Json {
+            kind: "action",
+            label: "Terminate",
+            variant: "danger",
+            action: Json {
+                type: "plugin-action",
+                actionId: "terminate",
+                confirmMessage: "Terminate this Devin session? Devin stops working immediately and the session cannot be resumed.",
+                successMessage: "Session terminated",
+                destructive: true
+            }
+        })
+    }
+    if f.flag("archived") {
+        actions.push(Json {
+            kind: "action",
+            label: "Unarchive",
+            action: Json {
+                type: "plugin-action",
+                actionId: "unarchive",
+                successMessage: "Session unarchived"
+            }
+        })
+    } else {
+        actions.push(Json {
+            kind: "action",
+            label: "Archive",
+            action: Json {
+                type: "plugin-action",
+                actionId: "archive",
+                successMessage: "Session archived"
+            }
+        })
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Session", f.text("orgName")]),
+        status: sessionStatus(status, f.text("statusDetail")),
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderPlaybook(r: Json) Json {
+    f := r.get("fields")
+    statsRaw := r.get("resolvedOutputs").text(summaryKey())
+    stats := statsRaw != "" ? readJson(statsRaw) : jsonValue(null)
+    var sections: Json[] = [
+        makeSection("Playbook", [
+            kvFromPairs([
+                kvEntry("Title", f.get("title"), false),
+                kvEntry("Macro", f.get("macro"), true),
+                kvEntry("Scope", f.get("accessType"), false),
+                kvEntry("Updated", f.get("updatedAt"), false),
+                kvEntry("Playbook ID", f.get("playbookId"), true),
+                kvEntry("Organization", f.get("orgName"), false)
+            ])
+        ])
+    ]
+    if stats.kind() == "object" {
+        sections.push(makeSection("Last 30 days", [
+            kvFromPairs([
+                kvEntry("Sessions run", stats.get("sessions"), false),
+                kvEntry("Pull requests merged", stats.get("prsMerged"), false)
+            ])
+        ]))
+    }
+    sections.push(makeSection("Instructions", [
+        Json { kind: "text", variant: "mono", content: f.text("body") }
+    ]))
+    if f.text("structuredOutputSchema") != "" {
+        sections.push(makeSection("Structured output schema", [
+            Json {
+                kind: "text",
+                variant: "mono",
+                content: f.text("structuredOutputSchema"),
+                copyable: true
+            }
+        ]))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Playbook", f.text("macro")]),
+        sections,
+        headerActions: [openUrl("Open in Devin", devinAppBase() + "/settings/playbooks")]
+    }
+}
+
+func renderNote(r: Json) Json {
+    f := r.get("fields")
+    enabled := f.get("enabled").kind() == "boolean" ? f.flag("enabled") : true
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Knowledge", f.text("folder")]),
+        status: Json {
+            kind: "status-dot",
+            status: enabled ? "healthy" : "unknown",
+            label: enabled ? "Enabled" : "Disabled"
+        },
+        sections: [
+            makeSection("Note", [
+                kvFromPairs([
+                    kvEntry("Trigger", f.get("trigger"), false),
+                    kvEntry("Pinned repository", f.get("pinnedRepo"), false),
+                    kvEntry("Folder", f.get("folder"), false),
+                    kvEntry("Scope", f.get("accessType"), false),
+                    kvEntry("Updated", f.get("updatedAt"), false),
+                    kvEntry("Note ID", f.get("noteId"), true),
+                    kvEntry("Organization", f.get("orgName"), false)
+                ])
+            ]),
+            makeSection("Content", [
+                Json { kind: "text", variant: "mono", content: f.text("body") }
+            ])
+        ],
+        headerActions: [
+            Json {
+                kind: "action",
+                label: enabled ? "Disable" : "Enable",
+                action: Json {
+                    type: "plugin-action",
+                    actionId: enabled ? "disable" : "enable",
+                    successMessage: enabled ? "Note disabled" : "Note enabled"
+                }
+            },
+            openUrl("Open in Devin", devinAppBase() + "/settings/knowledge")
+        ]
+    }
+}
+
+func renderSecret(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Secret", f.text("secretType")]),
+        sections: [
+            makeSection("Secret", [
+                kvFromPairs([
+                    kvEntry("Name", f.get("key"), true),
+                    kvEntry("Type", f.get("secretType"), false),
+                    kvEntry("Note", f.get("note"), false),
+                    kvEntry("Sensitive", f.get("sensitive"), false),
+                    kvEntry("Scope", f.get("accessType"), false),
+                    kvEntry("Created by", f.get("createdBy"), false),
+                    kvEntry("Created", f.get("createdAt"), false),
+                    kvEntry("Updated", f.get("updatedAt"), false),
+                    kvEntry("Organization", f.get("orgName"), false)
+                ]),
+                muted("Devin never returns secret values. To change one, delete it and add it again.")
+            ])
+        ]
+    }
+}
+
+func renderMember(r: Json, acuPrice: number) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Member", f.text("orgName")]),
+        sections: [
+            makeSection("Member", [
+                kvFromPairs([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Email", f.get("email"), true),
+                    kvEntry("Roles", f.get("roles"), false),
+                    kvEntry("User ID", f.get("userId"), true)
+                ])
+            ]),
+            makeSection("Last 30 days", [
+                kvFromPairs([
+                    kvEntry("ACUs consumed", f.get("acus30d"), false),
+                    kvEntry("Estimated cost", jsonValue(formatUsd(f.get("cost30d"))), false)
+                ]),
+                priceNote(acuPrice)
+            ])
+        ]
+    }
+}
+
+func renderAutomation(r: Json) Json {
+    f := r.get("fields")
+    enabled := f.flag("enabled")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Automation", f.text("orgName")]),
+        status: Json {
+            kind: "status-dot",
+            status: enabled ? "healthy" : "unknown",
+            label: enabled ? "Enabled" : "Disabled"
+        },
+        sections: [
+            makeSection("Automation", [
+                kvFromPairs([
+                    kvEntry("Triggers", f.get("triggers"), false),
+                    kvEntry("Last run", f.get("lastRunAt"), false),
+                    kvEntry("Last run status", f.get("lastRunStatus"), false),
+                    kvEntry("Next run", f.get("nextRunAt"), false),
+                    kvEntry("Created by", f.get("createdBy"), false),
+                    kvEntry("Automation ID", f.get("automationId"), true)
+                ])
+            ])
+        ],
+        headerActions: [
+            Json {
+                kind: "action",
+                label: enabled ? "Disable" : "Enable",
+                action: Json {
+                    type: "plugin-action",
+                    actionId: enabled ? "disable" : "enable",
+                    successMessage: enabled ? "Automation disabled" : "Automation enabled"
+                }
+            },
+            openUrl("Open in Devin", devinAppBase() + "/automations")
+        ]
+    }
+}
+
+export func renderDevinDetail(r: Json, acuPrice: number, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    var schema = Json { title: r.text("displayName"), sections: [] }
+    if typeId == "organization" {
+        schema = renderOrganization(r, acuPrice)
+    } else if typeId == "session" {
+        schema = renderSession(r, acuPrice)
+    } else if typeId == "playbook" {
+        schema = renderPlaybook(r)
+    } else if typeId == "knowledge-note" {
+        schema = renderNote(r)
+    } else if typeId == "secret" {
+        schema = renderSecret(r)
+    } else if typeId == "member" {
+        schema = renderMember(r, acuPrice)
+    } else if typeId == "automation" {
+        schema = renderAutomation(r)
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, defaultMetricsWindowMs())
+}
+
+export func renderDevinSidebar(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    f := r.get("fields")
+    var item = Json { id: r.text("id"), label: r.text("displayName") }
+    if typeId == "session" {
+        item = item.set("status", sessionStatus(f.text("status"), f.text("statusDetail")))
+    } else if typeId == "automation" || typeId == "knowledge-note" {
+        enabled := typeId == "automation" ? f.flag("enabled") : (f.get("enabled").kind() == "boolean" ? f.flag("enabled") : true)
+        item = item.set("status", Json {
+            kind: "status-dot",
+            status: enabled ? "healthy" : "unknown",
+            label: enabled ? "Enabled" : "Disabled"
+        })
+    }
+    return item
+}

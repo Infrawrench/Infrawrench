@@ -1,0 +1,1146 @@
+import { SqlDb, sqlExec, sqlQuery, sqlQueryOne } from "std/sql"
+import { jsonValue, readJson } from "std/json"
+import { Bytes, concatBytes, utf8, fromBase64 } from "std/bytes"
+import { buildAad, hmacSha256Raw, uuid } from "std/crypto"
+import { dict, Dict, includes } from "std/collections"
+import { abs, floor, max, min, parseNumber } from "std/math"
+import { isoFromMillis, sleep, wallMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { get as envGet } from "std/env"
+import { eprintln } from "std/io"
+import { contains, indexOf, join, len, replace, split, startsWith, substring, toLower, trim, trimEndChars } from "std/str"
+import { testPattern } from "std/regex"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, stringsOf } from "./auth"
+import { getDomainRecord, listDomainRecords, upsertDomainRecord } from "./store"
+import { findRow, openSecret } from "./found"
+import { fileFromAlert } from "./github_filing"
+import { accepted, request, requestBytes } from "./outbound"
+import { resolveOnCallShift, wallInstant } from "./oncall"
+import { htmlText, plainText } from "./alert_text"
+import { servicesByResource } from "./service_members"
+import { Page, pageSettled, providerOnCall, raisePage } from "./paging"
+
+// Telling people things: Slack, Teams, email and phones, and the rules that say
+// who hears about what. A message counts as delivered only when the other side
+// took it.
+
+export struct Delivery {
+    attempted: number
+    succeeded: number
+}
+
+export struct Alert {
+    orgId: string
+    trigger: string
+    severity: string
+    title: string
+    body: string
+    context: string
+    url: string
+    // What a tap on a phone opens. Without it no phone is told.
+    pushData: Json
+    // What the rules match on: accountId, pluginId, resourceTypeId, resourceId, amountCents, key.
+    // `managePage` is where the people named on the thing itself change that list.
+    // `finding` is what a GitHub issue would be filed about.
+    // `slackButtons` and `teamsActions` go before the link to the page.
+    // `seenBy` is the person whose limited view of costs the figures were worked out in.
+    // A `pushBody` is what phones show instead of the body, and a `teamsBody` what Teams does.
+    facts: Json
+}
+
+export struct Routed {
+    attempted: number
+    succeeded: number
+    held: number
+    slack: Delivery
+    msTeams: Delivery
+    push: Delivery
+    email: Delivery
+    // Where it landed, for whoever has something to add later.
+    slackMessages: Json[]
+    webhooks: string[]
+}
+
+export struct Recipients {
+    userIds: string[]
+    addresses: string[]
+}
+
+func nobody() Delivery { return Delivery { attempted: 0, succeeded: 0 } }
+
+func plus(a: Delivery, b: Delivery) Delivery {
+    return Delivery { attempted: a.attempted + b.attempted, succeeded: a.succeeded + b.succeeded }
+}
+
+export struct Outcome {
+    // "succeeded", "partial", "failed" or "no_targets"
+    status: string
+    error: string
+    routed: Routed
+}
+
+// How a send went, in words. `thing` is what was sent: "digest", "report".
+export func outcomeOf(routed: Routed, nowhere: string, thing: string) Outcome {
+    if routed.attempted == 0 { return Outcome { status: "no_targets", error: nowhere, routed } }
+    if routed.succeeded == 0 { return Outcome { status: "failed", error: "All " + routed.attempted + " deliveries failed. See the poller logs for the per-" + (thing == "digest" ? "channel" : "destination") + " errors.", routed } }
+    if routed.succeeded < routed.attempted {
+        return Outcome {
+            status: "partial",
+            error: "Delivered to " + routed.succeeded + " of " + routed.attempted + " destinations; the rest failed. Not retried automatically, as that would post the " + thing + " twice where it already landed. Use “Send now” once the failing destination is fixed.",
+            routed
+        }
+    }
+    return Outcome { status: "succeeded", error: "", routed }
+}
+
+// Delivered, or safely waiting for quiet hours to end.
+export func reached(routed: Routed) bool { return routed.succeeded > 0 || routed.held > 0 }
+
+func rowsOf(db: SqlDb, sql: string, args: Json[]) Json[] {
+    return match sqlQuery(db, sql, args) {
+        ok(rows) => rows,
+        err(e) => {
+            eprintln("[alerts] " + e.message)
+            var none: Json[] = []
+            return none
+        },
+    }
+}
+
+func shorten(text: string, limit: number) string {
+    return len(text) <= limit ? text : substring(text, 0, limit - 1) + "…"
+}
+
+export func appUrl(services: ApiServices, path: string) string {
+    return services.baseUrl == "" ? "" : trimEndChars(services.baseUrl, "/") + path
+}
+
+// ---------------------------------------------------------------------------
+// Slack
+// ---------------------------------------------------------------------------
+
+export func slackText(text: string) string {
+    return replace(replace(replace(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+}
+
+export func slackBlocks(alert: Alert, buttons: Json[]) Json {
+    title := shorten(alert.title, 150)
+    body := shorten(alert.body, 2800)
+    var blocks: Json[] = [Json { type: "section", text: Json { type: "mrkdwn", text: "*" + slackText(title) + "*\n" + slackText(body) } }]
+    var elements: Json[] = []
+    for button in buttons { elements.push(button) }
+    if alert.url != "" {
+        elements.push(Json { type: "button", text: Json { type: "plain_text", text: "View in Infrawrench" }, url: alert.url })
+    }
+    if elements.length > 0 { blocks.push(Json { type: "actions", elements }) }
+    if alert.context != "" {
+        blocks.push(Json { type: "context", elements: [Json { type: "mrkdwn", text: slackText(shorten(alert.context, 150)) }] })
+    }
+    return Json { text: title + ": " + body, blocks }
+}
+
+func slackError(reply: Json) string {
+    if reply.num("status") == 0 { return "Slack did not answer" }
+    if !accepted(reply) { return "Slack answered HTTP " + reply.num("status") }
+    body := readJson(reply.text("body"))
+    if body.flag("ok") { return "" }
+    return body.text("error") != "" ? "Slack refused it: " + body.text("error") : "Slack refused it"
+}
+
+export struct Enclosure {
+    name: string
+    contentType: string
+    content: Bytes
+}
+
+struct Channel {
+    token: string
+    id: string
+    installation: string
+    problem: string
+}
+
+func channelOf(services: ApiServices, orgId: string, rowId: string) Channel {
+    lost := (problem: string) => Channel { token: "", id: "", installation: "", problem }
+    found := findRow(
+        services.db,
+        "SELECT c.channel_id, i.id AS installation, i.encrypted_bot_token, i.bot_token_iv FROM slack_channels c JOIN slack_installations i ON i.id = c.installation_id WHERE c.id = $1 AND c.organization_id = $2 AND i.deleted_at IS NULL",
+        [jsonValue(rowId), jsonValue(orgId)]
+    )
+    if found.problem != "" { return lost(found.problem) }
+    row := found.row
+    if !row.present() { return lost("The channel's workspace is not connected") }
+    opened := openSecret(row.text("encrypted_bot_token"), row.text("bot_token_iv"), services.encryptionKey, buildAad("slack", orgId, "botToken"))
+    return opened.problem != "" ? lost("The Slack token could not be read") : Channel { token: opened.text, id: row.text("channel_id"), installation: row.text("installation"), problem: "" }
+}
+
+func callSlack(services: ApiServices, token: string, method: string, body: Json) Json {
+    return request(services, "POST", "https://slack.com/api/" + method, Json { Authorization: "Bearer " + token, "Content-Type": "application/json; charset=utf-8" }, body.encode())
+}
+
+func quietly(message: Json, channel: string) Json { return message.merge(Json { channel, unfurl_links: false, unfurl_media: false }) }
+
+struct Landed {
+    message: Json
+    problem: string
+}
+
+func land(services: ApiServices, orgId: string, rowId: string, message: Json) Landed {
+    channel := channelOf(services, orgId, rowId)
+    if channel.problem != "" { return Landed { message: Json {}, problem: channel.problem } }
+    reply := callSlack(services, channel.token, "chat.postMessage", quietly(message, channel.id))
+    posted := readJson(reply.text("body"))
+    return Landed { message: Json { installationId: channel.installation, channelId: posted.text("channel"), ts: posted.text("ts") }, problem: slackError(reply) }
+}
+
+// Post to one stored channel. Returns what went wrong, or nothing.
+export func postSlack(services: ApiServices, orgId: string, rowId: string, message: Json) string { return land(services, orgId, rowId, message).problem }
+
+// Answer messages posted earlier, in their threads. Returns how many worked.
+export func replyInThreads(services: ApiServices, orgId: string, messages: Json[], text: string) number {
+    var done = 0
+    for m in messages {
+        row := findRow(services.db, "SELECT encrypted_bot_token, bot_token_iv FROM slack_installations WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [m.get("installationId"), jsonValue(orgId)]).row
+        opened := openSecret(row.text("encrypted_bot_token"), row.text("bot_token_iv"), services.encryptionKey, buildAad("slack", orgId, "botToken"))
+        var problem = opened.problem
+        if problem == "" { problem = slackError(callSlack(services, opened.text, "chat.postMessage", quietly(Json { text: slackText(text), thread_ts: m.text("ts") }, m.text("channelId")))) }
+        if problem == "" { done = done + 1 } else { eprintln("[alerts] " + problem) }
+    }
+    return done
+}
+
+// Say how a request that was posted with buttons ended, in place of the buttons.
+export func settleSlackMessages(services: ApiServices, orgId: string, kind: string, id: string, title: string, body: string, line: string) void {
+    rows := rowsOf(services.db, "SELECT m.channel_id, m.message_ts, i.encrypted_bot_token, i.bot_token_iv FROM slack_approval_messages m JOIN slack_installations i ON i.id = m.installation_id WHERE m.organization_id = $1 AND m.kind = $2 AND m.approval_id = $3 AND i.deleted_at IS NULL", [jsonValue(orgId), jsonValue(kind), jsonValue(id)])
+    for row in rows {
+        opened := openSecret(row.text("encrypted_bot_token"), row.text("bot_token_iv"), services.encryptionKey, buildAad("slack", orgId, "botToken"))
+        if opened.problem != "" { continue }
+        blocks := [
+            Json { type: "section", text: Json { type: "mrkdwn", text: "*" + slackText(title) + "*\n" + slackText(body) } },
+            Json { type: "context", elements: [Json { type: "mrkdwn", text: slackText(line) }] }
+        ]
+        for problem in [
+            slackError(callSlack(services, opened.text, "chat.update", Json { channel: row.text("channel_id"), ts: row.text("message_ts"), text: title + ": " + line, blocks })),
+            slackError(callSlack(services, opened.text, "chat.postMessage", quietly(Json { text: slackText(line), thread_ts: row.text("message_ts") }, row.text("channel_id"))))
+        ] { if problem != "" { eprintln("[approvals] " + problem) } }
+    }
+}
+
+export struct Posted {
+    // The message itself arrived, whatever happened to its files.
+    taken: bool
+    files: number
+    problem: string
+}
+
+// Post a message and put files in its thread.
+export func postSlackFile(services: ApiServices, orgId: string, rowId: string, message: Json, files: Enclosure[]) Posted {
+    channel := channelOf(services, orgId, rowId)
+    if channel.problem != "" { return Posted { taken: false, files: 0, problem: channel.problem } }
+    reply := callSlack(services, channel.token, "chat.postMessage", quietly(message, channel.id))
+    refused := slackError(reply)
+    if refused != "" { return Posted { taken: false, files: 0, problem: refused } }
+    posted := readJson(reply.text("body"))
+    var uploaded = 0
+    var problem = ""
+    for file in files {
+        ticketReply := request(
+            services, "POST", "https://slack.com/api/files.getUploadURLExternal",
+            Json { Authorization: "Bearer " + channel.token, "Content-Type": "application/x-www-form-urlencoded" },
+            "filename=" + encodeUrlComponent(file.name) + "&length=" + file.content.size()
+        )
+        problem = slackError(ticketReply)
+        if problem != "" { break }
+        ticket := readJson(ticketReply.text("body"))
+        if !accepted(requestBytes(services, "POST", ticket.text("upload_url"), Json { "Content-Type": "application/octet-stream" }, file.content)) {
+            problem = "Slack did not take the file"
+            break
+        }
+        problem = slackError(callSlack(services, channel.token, "files.completeUploadExternal", Json {
+            files: [Json { id: ticket.text("file_id"), title: file.name }], channel_id: posted.text("channel"), thread_ts: posted.text("ts")
+        }))
+        if problem != "" { break }
+        uploaded = uploaded + 1
+    }
+    return Posted { taken: true, files: uploaded, problem }
+}
+
+// ---------------------------------------------------------------------------
+// Teams
+// ---------------------------------------------------------------------------
+
+func teamsText(text: string) string {
+    var out = text
+    for mark in ["\\", "*", "_", "[", "]"] { out = replace(out, mark, "\\" + mark) }
+    return out
+}
+
+export func teamsCard(alert: Alert) Json {
+    said := alert.facts.text("teamsBody") != "" ? alert.facts.text("teamsBody") : alert.body
+    var body: Json[] = [
+        Json { type: "TextBlock", text: teamsText(shorten(alert.title, 150)), weight: "Bolder", size: "Medium", wrap: true },
+        Json { type: "TextBlock", text: teamsText(shorten(said, 2800)), wrap: true }
+    ]
+    if alert.context != "" {
+        body.push(Json { type: "TextBlock", text: teamsText(shorten(alert.context, 150)), wrap: true, isSubtle: true, spacing: "Small" })
+    }
+    var card = Json { "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", type: "AdaptiveCard", version: "1.4", body }
+    var actions: Json[] = []
+    for action in alert.facts.rows("teamsActions") { actions.push(Json { type: "Action.OpenUrl", title: shorten(action.text("title"), 40), url: action.text("url") }) }
+    if alert.url != "" { actions.push(Json { type: "Action.OpenUrl", title: "View in Infrawrench", url: alert.url }) }
+    if actions.length > 0 { card = card.set("actions", jsonValue(actions)) }
+    return Json {
+        type: "message",
+        attachments: [Json { contentType: "application/vnd.microsoft.card.adaptive", contentUrl: jsonValue(null), content: card }]
+    }
+}
+
+export func postTeams(services: ApiServices, orgId: string, rowId: string, card: Json) string {
+    found := findRow(
+        services.db,
+        "SELECT encrypted_url, url_iv FROM msteams_webhooks WHERE id = $1 AND organization_id = $2",
+        [jsonValue(rowId), jsonValue(orgId)]
+    )
+    if found.problem != "" { return found.problem }
+    row := found.row
+    if !row.present() { return "The Teams channel is no longer connected" }
+    opened := openSecret(row.text("encrypted_url"), row.text("url_iv"), services.encryptionKey, buildAad("msteams", orgId, "webhookUrl"))
+    if opened.problem != "" { return "The webhook address could not be read" }
+    url := opened.text
+    headers := Json { "Content-Type": "application/json; charset=utf-8" }
+    var reply = request(services, "POST", url, headers, card.encode())
+    if reply.num("status") == 429 {
+        seconds := parseNumber(reply.get("headers").text("retry-after"))
+        sleep(seconds > 0 ? min(seconds * 1000, 5000) : 1000)
+        reply = request(services, "POST", url, headers, card.encode())
+    }
+    if accepted(reply) { return "" }
+    return reply.num("status") == 0 ? "Teams did not answer" : trim("Teams answered HTTP " + reply.num("status") + " " + shorten(reply.text("body"), 200))
+}
+
+// ---------------------------------------------------------------------------
+// Email, through Mailgun
+// ---------------------------------------------------------------------------
+
+export func emailConfigured() bool {
+    return trim(envGet("MAILGUN_API_KEY")) != "" && trim(envGet("MAILGUN_DOMAIN")) != "" && trim(envGet("EMAIL_FROM")) != ""
+}
+
+export struct Email {
+    to: string
+    subject: string
+    text: string
+    html: string
+    traceKey: string
+    unsubscribe: string
+}
+
+// Returns what went wrong, or nothing.
+export func sendEmail(services: ApiServices, email: Email) string { return sendEmailWith(services, email, []) }
+
+export func sendEmailWith(services: ApiServices, email: Email, files: Enclosure[]) string {
+    if !emailConfigured() { return "Email is not configured on this server" }
+    var form: string[] = []
+    boundary := "infrawrench-" + uuid()
+    var parts: Bytes[] = []
+    add := (name: string, value: string) => {
+        if value != "" {
+            form.push(encodeUrlComponent(name) + "=" + encodeUrlComponent(value))
+            parts.push(utf8("--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n"))
+        }
+    }
+    add("from", envGet("EMAIL_FROM"))
+    add("to", email.to)
+    add("subject", replace(replace(email.subject, "\r", " "), "\n", " "))
+    add("text", email.text)
+    add("html", email.html)
+    add("v:infrawrench-key", substring(email.traceKey, 0, min(256, len(email.traceKey))))
+    if email.unsubscribe != "" {
+        add("h:List-Unsubscribe", "<" + email.unsubscribe + ">")
+        add("h:List-Unsubscribe-Post", "List-Unsubscribe=One-Click")
+    }
+    base := trim(envGet("MAILGUN_API_BASE")) != "" ? trimEndChars(trim(envGet("MAILGUN_API_BASE")), "/") : "https://api.mailgun.net"
+    for file in files {
+        name := replace(replace(replace(file.name, "\"", ""), "\r", ""), "\n", "")
+        parts.push(utf8("--" + boundary + "\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"" + name + "\"\r\nContent-Type: " + file.contentType + "\r\n\r\n"))
+        parts.push(file.content)
+        parts.push(utf8("\r\n"))
+    }
+    parts.push(utf8("--" + boundary + "--\r\n"))
+    reply := requestBytes(
+        services,
+        "POST",
+        base + "/v3/" + encodeUrlComponent(envGet("MAILGUN_DOMAIN")) + "/messages",
+        Json {
+            Authorization: "Basic " + utf8("api:" + envGet("MAILGUN_API_KEY")).base64(),
+            "Content-Type": files.length > 0 ? "multipart/form-data; boundary=" + boundary : "application/x-www-form-urlencoded"
+        },
+        files.length > 0 ? concatBytes(parts) : utf8(join(form, "&"))
+    )
+    if accepted(reply) { return "" }
+    return reply.num("status") == 0 ? "The mail service did not answer" : trim("The mail service answered HTTP " + reply.num("status") + " " + shorten(reply.text("body"), 200))
+}
+
+export func escapeHtml(text: string) string { return replace(slackText(text), "\"", "&quot;") }
+
+export func unsubscribeSignature(services: ApiServices, payload: string) string {
+    if services.encryptionKey == "" { return "" }
+    raw := fromBase64(services.encryptionKey)
+    key := hmacSha256Raw(raw.present() ? raw : utf8(services.encryptionKey), utf8("infrawrench:alert-email-unsubscribe:v1"))
+    if !key.present() { return "" }
+    signature := urlBase64(hmacSha256Raw(key, utf8(payload)).base64())
+    return substring(signature, 0, min(32, len(signature)))
+}
+
+func urlBase64(text: string) string { return trimEndChars(replace(replace(text, "+", "-"), "/", "_"), "=") }
+
+func unsubscribeUrl(services: ApiServices, orgId: string, address: string) string {
+    payload := urlBase64(utf8(orgId + "\n" + toLower(address)).base64())
+    return appUrl(services, "/api/alert-email/unsubscribe?t=" + encodeUrlComponent(payload + "." + unsubscribeSignature(services, payload)))
+}
+
+func domainOf(address: string) string {
+    at := indexOf(address, "@")
+    return at < 0 ? "" : toLower(substring(address, at + 1, len(address)))
+}
+
+func severityWord(severity: string) string {
+    if severity == "critical" { return "Critical" }
+    return severity == "warning" ? "Warning" : "Info"
+}
+
+func subjectLine(text: string) string {
+    var words: string[] = []
+    for word in split(replace(replace(text, "\n", " "), "\t", " "), " ") { if word != "" { words.push(word) } }
+    line := join(words, " ")
+    return len(line) > 200 ? substring(line, 0, 197) + "..." : line
+}
+
+func alertEmail(services: ApiServices, alert: Alert, orgName: string, address: string, reason: string, page: string) Email {
+    unsubscribe := unsubscribeUrl(services, alert.orgId, address)
+    manage := page != "" ? page : appUrl(services, "/org/" + alert.orgId + "/settings/paging")
+    word := severityWord(alert.severity)
+    label := triggerLabel(alert.trigger)
+    color := alert.severity == "critical" ? "#dc2626" : (alert.severity == "warning" ? "#d97706" : "#2563eb")
+    title := plainText(alert.title)
+    var text = word + " · " + label + " · " + orgName + "\n\n" + title + "\n\n" + plainText(alert.body)
+    if alert.context != "" { text = text + "\n\n" + plainText(alert.context) }
+    if alert.url != "" { text = text + "\n\nView in Infrawrench: " + alert.url }
+    text = text + "\n\n--\nSent to " + address + " because " + reason + "."
+    if manage != "" { text = text + "\nManage alert email: " + manage + "\nUnsubscribe: " + unsubscribe }
+
+    var html = "<div style=\"font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5;color:#1f2937;max-width:640px;\">\n"
+    html = html + "<p style=\"margin:0 0 8px;font-size:12px;letter-spacing:0.02em;color:#6b7280;\"><span style=\"display:inline-block;padding:2px 8px;border-radius:999px;background:" + color + ";color:#ffffff;font-weight:600;\">" + word + "</span>&nbsp; " + escapeHtml(label) + " · " + escapeHtml(orgName) + "</p>\n"
+    html = html + "<h1 style=\"margin:0 0 12px;font-size:18px;line-height:1.35;color:#111827;border-left:4px solid " + color + ";padding-left:10px;\">" + escapeHtml(title) + "</h1>\n"
+    html = html + "<p style=\"margin:0;\">" + htmlText(alert.body) + "</p>\n"
+    if alert.context != "" { html = html + "<p style=\"margin:12px 0 0;font-size:12px;color:#6b7280;\">" + htmlText(alert.context) + "</p>\n" }
+    if alert.url != "" {
+        html = html + "<p style=\"margin:24px 0 0;\"><a href=\"" + escapeHtml(alert.url) + "\" style=\"display:inline-block;padding:10px 16px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;\">View in Infrawrench</a></p>\n"
+    }
+    html = html + "<hr style=\"margin:28px 0 12px;border:none;border-top:1px solid #e5e7eb;\">\n<p style=\"margin:0;font-size:12px;color:#6b7280;\">Sent to " + escapeHtml(address) + " because " + escapeHtml(reason) + "."
+    if manage != "" {
+        html = html + "<br><a href=\"" + escapeHtml(manage) + "\" style=\"color:#6b7280;\">Manage alert email</a> &nbsp;·&nbsp; <a href=\"" + escapeHtml(unsubscribe) + "\" style=\"color:#6b7280;\">Unsubscribe</a>"
+    }
+    html = html + "</p>\n</div>"
+    return Email {
+        to: address,
+        subject: subjectLine("[" + orgName + "] " + word + ": " + title),
+        text,
+        html,
+        traceKey: "alert:" + alert.orgId + ":" + alert.trigger + ":" + address,
+        unsubscribe
+    }
+}
+
+// The addresses that may be written to: members, and outside addresses the
+// organization's policy allows, without anyone who unsubscribed.
+export func emailTargets(services: ApiServices, orgId: string, recipients: Recipients) string[] {
+    members := rowsOf(services.db, "SELECT u.id, u.email FROM organization_members m JOIN users u ON u.id = m.user_id WHERE m.organization_id = $1", [jsonValue(orgId)])
+    settings := getDomainRecord(services.db, "alert_email_settings", orgId, "default")
+    var domains = stringsOf(settings.get("allowedDomains"))
+    var wanted: string[] = []
+    for member in members {
+        domains.push(domainOf(member.text("email")))
+        if includes(recipients.userIds, member.text("id")) { wanted.push(toLower(member.text("email"))) }
+    }
+    for raw in recipients.addresses {
+        address := toLower(trim(raw))
+        if settings.text("externalPolicy") == "any" || includes(domains, domainOf(address)) { wanted.push(address) }
+    }
+    var refused: string[] = []
+    for row in rowsOf(services.db, "SELECT email FROM alert_email_suppressions WHERE organization_id = $1", [jsonValue(orgId)]) { refused.push(toLower(row.text("email"))) }
+    var out: string[] = []
+    for address in wanted {
+        if contains(address, "@") && !includes(refused, address) && !includes(out, address) { out.push(address) }
+    }
+    return out
+}
+
+export struct Kept {
+    recipients: Json
+    problem: string
+}
+
+// A list of people to email, checked against what the organization allows.
+export func keepRecipients(db: SqlDb, orgId: string, raw: Json) Kept {
+    members := rowsOf(db, "SELECT u.id, u.email FROM organization_members m JOIN users u ON u.id = m.user_id WHERE m.organization_id = $1", [jsonValue(orgId)])
+    settings := getDomainRecord(db, "alert_email_settings", orgId, "default")
+    var known: string[] = []
+    var domains = stringsOf(settings.get("allowedDomains"))
+    for member in members {
+        known.push(member.text("id"))
+        domains.push(domainOf(member.text("email")))
+    }
+    var userIds: string[] = []
+    var strangers: string[] = []
+    for id in stringsOf(raw.get("userIds")) {
+        if id == "" || includes(userIds, id) { continue }
+        userIds.push(id)
+        if !includes(known, id) { strangers.push(id) }
+    }
+    var addresses: string[] = []
+    for text in stringsOf(raw.get("addresses")) {
+        address := toLower(trim(text))
+        if address != "" && !includes(addresses, address) { addresses.push(address) }
+    }
+    var problem = ""
+    if userIds.length > 50 { problem = "At most 50 members per recipient list" }
+    if problem == "" && addresses.length > 20 { problem = "At most 20 extra addresses per recipient list" }
+    if problem == "" && strangers.length > 0 { problem = "Not a member of this organization: " + join(strangers, ", ") }
+    for address in addresses {
+        if problem != "" { break }
+        if !testPattern("^[^\\s@,;<>\"]+@[^\\s@,;<>\".]+(\\.[^\\s@,;<>\".]+)+$", "", address) { problem = "\"" + address + "\" doesn't look like an email address" }
+        else if settings.text("externalPolicy") != "any" && !includes(domains, domainOf(address)) { problem = address + " is outside the domains this organization allows for alert email. An admin can allow its domain in Settings → Notifications → Email." }
+    }
+    return Kept { recipients: Json { userIds, addresses }, problem }
+}
+
+export func recipientsOf(saved: Json) Recipients { return Recipients { userIds: stringsOf(saved.get("userIds")), addresses: stringsOf(saved.get("addresses")) } }
+
+func emailAlert(services: ApiServices, alert: Alert, recipients: Recipients, reason: string, page: string, sent: Dict<bool>) Delivery {
+    if recipients.userIds.length + recipients.addresses.length == 0 { return nobody() }
+    org := match sqlQueryOne(services.db, "SELECT display_name FROM organizations WHERE id = $1", [jsonValue(alert.orgId)]) {
+        ok(row) => row.present() ? row.text("display_name") : "Infrawrench",
+        err(_) => "Infrawrench",
+    }
+    var out = nobody()
+    for address in emailTargets(services, alert.orgId, recipients) {
+        if sent.has(address) { continue }
+        sent.put(address, true)
+        problem := sendEmail(services, alertEmail(services, alert, org, address, reason, page))
+        if problem != "" { eprintln("[alerts] email: " + problem) }
+        out = plus(out, Delivery { attempted: 1, succeeded: problem == "" ? 1 : 0 })
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Phones, through Expo
+// ---------------------------------------------------------------------------
+
+const PUSH_BATCH = 100
+const PUSH_MAX_FAILURES = 5
+
+// Triggers that show money, which people with a limited view of costs must not get.
+func showsCosts(trigger: string) bool {
+    return includes(["budgetAlerts", "anomalyAlerts", "costChangeAlerts", "commitmentExpiryAlerts", "commitmentIdleAlerts", "unitCostRegressionAlerts", "savingsFindings"], trigger)
+}
+
+func pushDevices(services: ApiServices, alert: Alert, userId: string) Json[] {
+    orgId := alert.orgId
+    trigger := alert.trigger
+    var out: Json[] = []
+    rows := rowsOf(
+        services.db,
+        "SELECT d.id, d.expo_push_token, d.failure_count, m.user_id, m.role_id FROM organization_members m JOIN push_devices d ON d.user_id = m.user_id WHERE m.organization_id = $1 AND d.disabled_at IS NULL",
+        [jsonValue(orgId)]
+    )
+    muted := dict<Json>()
+    for preference in listDomainRecords(services.db, "push_preferences", orgId) { muted.put(preference.text("userId"), preference.get("mutedTriggers")) }
+    limited := showsCosts(trigger) ? rowsOf(services.db, "SELECT principal_kind, principal_id FROM cost_visibility_scopes WHERE organization_id = $1", [jsonValue(orgId)]) : []
+    for row in rows {
+        person := row.text("user_id")
+        if userId != "" && person != userId { continue }
+        if muted.has(person) {
+            if includes(stringsOf(muted.getOr(person, Json {})), trigger) { continue }
+        } else if trigger == "resourceDrift" || trigger == "savingsFindings" { continue }
+        var hidden = false
+        for scope in limited {
+            if scope.text("principal_id") == (scope.text("principal_kind") == "role" ? row.text("role_id") : person) { hidden = true }
+        }
+        // Worked out from what this person may see, so they may be told.
+        if !hidden || person == alert.facts.text("seenBy") { out.push(row) }
+    }
+    return out
+}
+
+export func pushTo(services: ApiServices, devices: Json[], alert: Alert) Delivery {
+    if devices.length == 0 { return nobody() }
+    var headers = Json { "Content-Type": "application/json", Accept: "application/json" }
+    if envGet("EXPO_ACCESS_TOKEN") != "" { headers = headers.set("Authorization", jsonValue("Bearer " + envGet("EXPO_ACCESS_TOKEN"))) }
+    level := alert.trigger == "workflowPages" && envGet("PUSH_CRITICAL_ALERTS") == "1" ? "critical" : "time-sensitive"
+    var succeeded = 0
+    var start = 0
+    for start < devices.length {
+        var messages: Json[] = []
+        var i = start
+        for i < min(start + PUSH_BATCH, devices.length) {
+            messages.push(Json {
+                to: devices[i].text("expo_push_token"),
+                title: alert.title,
+                body: alert.facts.text("pushBody") != "" ? alert.facts.text("pushBody") : alert.body,
+                data: alert.pushData,
+                sound: "default",
+                channelId: "incidents",
+                priority: "high",
+                interruptionLevel: level
+            })
+            i = i + 1
+        }
+        reply := request(services, "POST", "https://exp.host/--/api/v2/push/send", headers, jsonValue(messages).encode())
+        tickets := accepted(reply) ? readJson(reply.text("body")).rows("data") : []
+        var n = 0
+        for n < messages.length {
+            device := devices[start + n]
+            id := jsonValue(device.text("id"))
+            ticket := n < tickets.length ? tickets[n] : Json {}
+            if ticket.text("status") == "ok" {
+                succeeded = succeeded + 1
+                if device.num("failure_count") > 0 { _ok := sqlExec(services.db, "UPDATE push_devices SET failure_count = 0, updated_at = $2 WHERE id = $1", [id, jsonValue(isoAt(currentUnixSec(services)))]) }
+            } else if ticket.get("details").text("error") == "DeviceNotRegistered" {
+                _gone := sqlExec(services.db, "DELETE FROM push_devices WHERE id = $1", [id])
+            } else {
+                failures := device.num("failure_count") + 1
+                stopped := failures >= PUSH_MAX_FAILURES ? jsonValue(isoAt(currentUnixSec(services))) : jsonValue(null)
+                _bad := sqlExec(services.db, "UPDATE push_devices SET failure_count = $1, disabled_at = $2, updated_at = $4 WHERE id = $3", [jsonValue(failures), stopped, id, jsonValue(isoAt(currentUnixSec(services)))])
+            }
+            n = n + 1
+        }
+        start = start + PUSH_BATCH
+    }
+    return Delivery { attempted: devices.length, succeeded }
+}
+
+// ---------------------------------------------------------------------------
+// Rules
+// ---------------------------------------------------------------------------
+
+export func triggerLabel(trigger: string) string {
+    labels := Json {
+        syncIncidents: "Sync failures", budgetAlerts: "Budgets", anomalyAlerts: "Anomalies", costChangeAlerts: "Cost changes",
+        commitmentExpiryAlerts: "Commitment expiry", commitmentIdleAlerts: "Idle commitments", unitCostRegressionAlerts: "Unit-cost alerts",
+        savingsFindings: "Savings findings", metricAlerts: "Metric alerts", resourceDrift: "Drift", workflowPages: "Pages",
+        providerIncidents: "Provider incidents", expiryAlerts: "Expiry", logMatchAlerts: "Log matches", postureAlerts: "Posture",
+        leakedSecretAlerts: "Leaked credentials", vulnerabilityAlerts: "Vulnerabilities", probeAlerts: "Probes", heartbeatAlerts: "Heartbeats",
+        sloAlerts: "SLOs", scorecardAlerts: "Scorecards", quotaAlerts: "Quotas", extendedSupportAlerts: "Extended support",
+        incidentAlerts: "Incidents", weeklyDigest: "Weekly digest"
+    }
+    return labels.text(trigger) != "" ? labels.text(trigger) : trigger
+}
+
+func rank(severity: string) number {
+    if severity == "critical" { return 2 }
+    return severity == "warning" ? 1 : 0
+}
+
+func conditionHolds(condition: Json, alert: Alert) bool {
+    field := condition.text("field")
+    op := condition.text("op")
+    if field == "trigger" { return includes(stringsOf(condition.get("values")), alert.trigger) == (op == "in") }
+    if field == "severity" {
+        return op == "gte" ? rank(alert.severity) >= rank(condition.text("severity")) : alert.severity == condition.text("severity")
+    }
+    if field == "accountId" || field == "pluginId" || field == "resourceTypeId" {
+        fact := alert.facts.text(field)
+        return fact != "" && includes(stringsOf(condition.get("values")), fact) == (op == "in")
+    }
+    if field == "amountCents" {
+        if alert.facts.get("amountCents").kind() != "number" { return false }
+        amount := alert.facts.num("amountCents")
+        return op == "gte" ? amount >= condition.num("cents") : amount < condition.num("cents")
+    }
+    wanted := toLower(condition.text("value"))
+    if field == "key" {
+        if alert.facts.get("key").kind() != "string" { return false }
+        key := toLower(alert.facts.text("key"))
+        if op == "eq" { return key == wanted }
+        return contains(key, wanted) == (op == "contains")
+    }
+    if field == "text" { return contains(toLower(alert.title + "\n" + alert.body), wanted) == (op == "contains") }
+    return false
+}
+
+// When quiet hours that cover this moment end, or 0 when none do.
+export func quietUntil(quiet: Json, severity: string, atMs: number) number {
+    if quiet.kind() != "object" { return 0 }
+    urgent := quiet.text("urgentOverride")
+    if urgent != "" && rank(severity) >= rank(urgent) { return 0 }
+    zone := quiet.text("timezone")
+    wall := wallMillis(atMs, zone)
+    if !(wall > 0) { return 0 }
+    start := quiet.num("startMinute")
+    end := quiet.num("endMinute")
+    if start == end { return 0 }
+    minute := floor(wall / 60000) % 1440
+    // 1 January 1970 was a Thursday, and Monday is 1.
+    weekday := (floor(wall / 86400000) + 3) % 7 + 1
+    wraps := end < start
+    covered := wraps ? minute >= start || minute < end : minute >= start && minute < end
+    if !covered { return 0 }
+    opened := wraps && minute < end ? (weekday + 5) % 7 + 1 : weekday
+    days := quiet.get("days").list()
+    var listed = days.length == 0
+    for day in days { if day.asNum() == opened { listed = true } }
+    if !listed { return 0 }
+    midnight := floor(wall / 86400000) * 86400000
+    return wallInstant(midnight + end * 60000 + (end <= minute ? 86400000 : 0), zone)
+}
+
+// The organization's rules in order, or everything it has connected when it
+// has never written any.
+func rulesOf(services: ApiServices, orgId: string) Json[] {
+    stored := rowsOf(services.db, "SELECT id FROM alert_rules WHERE organization_id = $1 ORDER BY position ASC, id ASC", [jsonValue(orgId)])
+    var out: Json[] = []
+    for row in stored { out.push(getDomainRecord(services.db, "alert_rules", orgId, row.text("id"))) }
+    if out.length > 0 { return out }
+    var places: Json[] = [Json { kind: "push" }]
+    for row in rowsOf(services.db, "SELECT c.id FROM slack_channels c JOIN slack_installations i ON i.id = c.installation_id WHERE c.organization_id = $1 AND i.deleted_at IS NULL", [jsonValue(orgId)]) {
+        places.push(Json { kind: "slack", channelId: row.text("id") })
+    }
+    for row in rowsOf(services.db, "SELECT id FROM msteams_webhooks WHERE organization_id = $1", [jsonValue(orgId)]) {
+        places.push(Json { kind: "msteams", webhookId: row.text("id") })
+    }
+    out.push(Json {
+        id: "",
+        name: "All alerts",
+        enabled: true,
+        conditions: [Json { field: "trigger", op: "notIn", values: ["resourceDrift", "savingsFindings"] }],
+        destinations: places
+    })
+    return out
+}
+
+func placeKey(place: Json) string {
+    return place.text("kind") + ":" + toLower(place.text("channelId") + place.text("webhookId") + place.text("scheduleId") + place.text("userId") + place.text("address") + place.text("accountId") + ":" + place.text("targetId") + place.text("sourceId"))
+}
+
+// Who is on call for a rota now, covers counted, or "".
+export func onCallNow(services: ApiServices, orgId: string, scheduleId: string) string {
+    schedule := getDomainRecord(services.db, "on_call_schedules", orgId, scheduleId)
+    if schedule.text("id") == "" { return "" }
+    var people: Json[] = []
+    for id in schedule.rows("participantUserIds") { people.push(Json { userId: id.asText() }) }
+    shift := resolveOnCallShift(schedule.set("participants", jsonValue(people)), listDomainRecords(services.db, "on_call_overrides", orgId), currentUnixSec(services) * 1000)
+    return shift.present() ? shift.text("userId") : ""
+}
+
+export func nothingRouted() Routed {
+    return Routed { attempted: 0, succeeded: 0, held: 0, slack: nobody(), msTeams: nobody(), push: nobody(), email: nobody(), slackMessages: [], webhooks: [] }
+}
+
+// "acknowledged" or "resolved" for news about something already told, from
+// facts.phase.
+func laterPhase(alert: Alert) string {
+    phase := alert.facts.text("phase")
+    return phase == "resolved" || phase == "acknowledged" ? phase : ""
+}
+
+// One person's phones.
+export func pushToPerson(services: ApiServices, userId: string, alert: Alert) Delivery {
+    return pushTo(services, pushDevices(services, alert, userId), alert)
+}
+
+func sendTo(services: ApiServices, alert: Alert, places: Json[], ruleName: string, ackId: string, sent: Dict<bool>) Routed {
+    var out = nothingRouted()
+    var people = Recipients { userIds: [], addresses: [] }
+    paged := dict<bool>()
+    phones := alert.trigger != "weeklyDigest" && alert.pushData.present()
+    var buttons = alert.facts.rows("slackButtons")
+    if ackId != "" {
+        buttons.push(Json {
+            type: "button",
+            text: Json { type: "plain_text", text: "Acknowledge" },
+            action_id: "infrawrench_alert_ack",
+            value: Json { o: alert.orgId, d: ackId }.encode(),
+            style: "primary"
+        })
+    }
+    var others = nobody()
+    for place in places {
+        kind := place.text("kind")
+        if kind == "slack" {
+            landed := land(services, alert.orgId, place.text("channelId"), slackBlocks(alert, buttons))
+            problem := landed.problem
+            if problem != "" { eprintln("[alerts] " + problem) } else { out.slackMessages.push(landed.message) }
+            out.slack = plus(out.slack, Delivery { attempted: 1, succeeded: problem == "" ? 1 : 0 })
+        } else if kind == "msteams" {
+            problem := postTeams(services, alert.orgId, place.text("webhookId"), teamsCard(alert))
+            if problem != "" { eprintln("[alerts] " + problem) } else { out.webhooks.push(place.text("webhookId")) }
+            out.msTeams = plus(out.msTeams, Delivery { attempted: 1, succeeded: problem == "" ? 1 : 0 })
+        } else if kind == "email-member" {
+            people.userIds.push(place.text("userId"))
+        } else if kind == "email-address" {
+            people.addresses.push(place.text("address"))
+        } else if kind == "push" {
+            if phones {
+                out.push = pushTo(services, pushDevices(services, alert, ""), alert)
+                others = plus(others, Delivery { attempted: 1, succeeded: out.push.succeeded > 0 ? 1 : 0 })
+            }
+        } else if kind == "on-call" {
+            person := phones ? onCallNow(services, alert.orgId, place.text("scheduleId")) : ""
+            if person != "" && !paged.has(person) {
+                paged.put(person, true)
+                told := pushTo(services, pushDevices(services, alert, person), alert)
+                others = plus(others, Delivery { attempted: 1, succeeded: told.succeeded > 0 ? 1 : 0 })
+            }
+        } else if kind == "provider-on-call" {
+            for person in phones ? providerOnCall(services, alert.orgId, place.text("accountId"), place.text("sourceId")) : [] {
+                if paged.has(person) { continue }
+                paged.put(person, true)
+                told := pushTo(services, pushDevices(services, alert, person), alert)
+                others = plus(others, Delivery { attempted: 1, succeeded: told.succeeded > 0 ? 1 : 0 })
+            }
+        } else if kind == "paging-provider" {
+            // Later news moves on what was opened, below, and pages nobody.
+            if laterPhase(alert) != "" { continue }
+            page := Page { orgId: alert.orgId, trigger: alert.trigger, severity: alert.severity, title: alert.title, body: alert.body, context: alert.context, url: alert.url, facts: alert.facts }
+            raised := raisePage(services, page, place.text("accountId"), place.text("targetId"), ackId)
+            others = plus(others, Delivery { attempted: 1, succeeded: raised ? 1 : 0 })
+        } else if kind == "github-issues" {
+            // Only some alerts are about a thing that can be fixed.
+            finding := alert.facts.get("finding")
+            if finding.kind() == "object" { others = plus(others, Delivery { attempted: 1, succeeded: fileFromAlert(services, alert.orgId, finding) ? 1 : 0 }) }
+        } else {
+            eprintln("[alerts] this server cannot deliver to " + kind + " yet")
+            others = plus(others, Delivery { attempted: 1, succeeded: 0 })
+        }
+    }
+    label := toLower(triggerLabel(alert.trigger))
+    out.email = emailAlert(services, alert, people, ruleName != "" ? "the alert routing rule \"" + ruleName + "\" sends " + label + " alerts to you" : "an alert routing rule sends " + label + " alerts to you", "", sent)
+    out.attempted = others.attempted + out.slack.attempted + out.msTeams.attempted + out.email.attempted
+    out.succeeded = others.succeeded + out.slack.succeeded + out.msTeams.succeeded + out.email.succeeded
+    return out
+}
+
+func combine(a: Routed, b: Routed) Routed {
+    var slackMessages: Json[] = []
+    var webhooks: string[] = []
+    for side in [a, b] {
+        for m in side.slackMessages { slackMessages.push(m) }
+        for id in side.webhooks { webhooks.push(id) }
+    }
+    return Routed {
+        attempted: a.attempted + b.attempted,
+        succeeded: a.succeeded + b.succeeded,
+        held: a.held + b.held,
+        slack: plus(a.slack, b.slack),
+        msTeams: plus(a.msTeams, b.msTeams),
+        push: plus(a.push, b.push),
+        email: plus(a.email, b.email),
+        slackMessages,
+        webhooks
+    }
+}
+
+// What an alert carries for the ways of telling it, under the names the stored
+// message has for them. The rest of its facts are what rules match on.
+const CARRIED = ["pushBody", "teamsBody", "teamsActions", "finding", "slackButtons"]
+
+func alertJson(alert: Alert) Json {
+    var out = Json { organizationId: alert.orgId, trigger: alert.trigger, severity: alert.severity, title: alert.title, body: alert.body }
+    if alert.context != "" { out = out.set("context", jsonValue(alert.context)) }
+    if alert.url != "" { out = out.set("url", jsonValue(alert.url)) }
+    if alert.pushData.present() { out = out.set("pushData", alert.pushData) }
+    var facts = alert.facts.dropKey("lifecycleKey").dropKey("phase").dropKey("seenBy").dropKey("managePage")
+    for key in CARRIED {
+        if facts.get(key).present() { out = out.set(key, facts.get(key)) }
+        facts = facts.dropKey(key)
+    }
+    if alert.facts.text("lifecycleKey") != "" { out = out.set("lifecycle", Json { key: alert.facts.get("lifecycleKey"), phase: alert.facts.get("phase") }) }
+    if alert.facts.get("seenBy").present() { out = out.set("costVisibilityUserId", alert.facts.get("seenBy")) }
+    return facts.keys().length > 0 ? out.set("facts", facts) : out
+}
+
+func alertOf(row: Json) Alert {
+    saved := row.get("payload")
+    var facts = saved.get("facts").kind() == "object" ? saved.get("facts") : Json {}
+    for key in CARRIED { if saved.get(key).present() { facts = facts.set(key, saved.get(key)) } }
+    if saved.get("lifecycle").present() { facts = facts.merge(Json { lifecycleKey: saved.get("lifecycle").get("key"), phase: saved.get("lifecycle").get("phase") }) }
+    if saved.get("costVisibilityUserId").present() { facts = facts.set("seenBy", saved.get("costVisibilityUserId")) }
+    return Alert {
+        orgId: saved.text("organizationId"),
+        trigger: saved.text("trigger"),
+        severity: row.text("severity"),
+        title: saved.text("title"),
+        body: saved.text("body"),
+        context: saved.text("context"),
+        url: saved.text("url"),
+        pushData: saved.get("pushData").kind() == "object" ? saved.get("pushData") : jsonValue(null),
+        facts
+    }
+}
+
+// Keep a message that needs following up. Returns its id, or nothing if it
+// could not be kept.
+func remember(services: ApiServices, alert: Alert, rule: Json, places: Json[], state: string, atMs: number) string {
+    id := uuid()
+    saved := upsertDomainRecord(services.db, "alert_deliveries", alert.orgId, id, Json {
+        state,
+        ruleId: rule.text("id") != "" ? rule.get("id") : jsonValue(null),
+        ruleName: rule.text("name"),
+        trigger: alert.trigger,
+        severity: alert.severity,
+        payload: alertJson(alert),
+        destinations: places,
+        escalation: rule.get("escalation"),
+        deliverAfter: state == "held" ? jsonValue(isoFromMillis(atMs)) : jsonValue(null),
+        escalateAt: state == "awaiting_ack" ? jsonValue(isoFromMillis(atMs)) : jsonValue(null),
+        attemptCount: 0
+    }, currentUnixSec(services))
+    return saved.text("id") != "" ? id : ""
+}
+
+func escalates(rule: Json) bool {
+    return rule.get("escalation").kind() == "object" && rule.get("escalation").rows("destinations").length > 0
+}
+
+// Send now, and if the rule asks for an answer, start waiting for one.
+func sendLeg(services: ApiServices, alert: Alert, rule: Json, places: Json[], sent: Dict<bool>) Routed {
+    var ackId = ""
+    if escalates(rule) {
+        due := (currentUnixSec(services) + rule.get("escalation").num("afterMinutes") * 60) * 1000
+        ackId = remember(services, alert, rule, places, "awaiting_ack", due)
+    }
+    out := sendTo(services, alert, places, rule.text("name"), ackId, sent)
+    // Nobody can acknowledge what nobody got.
+    if ackId != "" && out.succeeded == 0 {
+        _dropped := sqlExec(services.db, "DELETE FROM alert_deliveries WHERE id = $1", [jsonValue(ackId)])
+    }
+    return out
+}
+
+struct Owned {
+    at: number
+    byResource: Dict<Json[]>
+}
+
+// A burst of alerts must not read the whole catalog each time.
+const owned = dict<Owned>()
+
+// The body, with the services the resource belongs to on a last line.
+func withServices(services: ApiServices, alert: Alert, nowMs: number) string {
+    resourceId := alert.facts.text("resourceId")
+    if resourceId == "" { return alert.body }
+    if !owned.has(alert.orgId) || abs(nowMs - owned.getOr(alert.orgId, Owned { at: 0, byResource: dict<Json[]>() }).at) >= 60000 {
+        owned.put(alert.orgId, Owned { at: nowMs, byResource: servicesByResource(services.db, alert.orgId, nowMs) })
+    }
+    var names: string[] = []
+    for s in owned.getOr(alert.orgId, Owned { at: 0, byResource: dict<Json[]>() }).byResource.getOr(resourceId, []) { names.push(s.text("name")) }
+    if names.length == 0 { return alert.body }
+    line := (names.length == 1 ? "Service: " : "Services: ") + join(names, ", ")
+    return contains(alert.body, line) ? alert.body : alert.body + "\n" + line
+}
+
+export func routeAlert(services: ApiServices, given: Alert, always: Recipients, reason: string, ignoreQuietHours: bool) Routed {
+    nowMs := currentUnixSec(services) * 1000
+    alert := Alert { orgId: given.orgId, trigger: given.trigger, severity: given.severity, title: given.title, body: withServices(services, given, nowMs), context: given.context, url: given.url, pushData: given.pushData, facts: given.facts }
+    if laterPhase(alert) != "" && alert.facts.text("lifecycleKey") != "" { pageSettled(services, alert.orgId, alert.facts.text("lifecycleKey"), laterPhase(alert)) }
+    sent := dict<bool>()
+    // People put on the object itself hear about it whatever the rules say.
+    direct := emailAlert(services, alert, always, reason, alert.facts.text("managePage"), sent)
+    var out = nothingRouted()
+    out.email = direct
+    out.attempted = direct.attempted
+    out.succeeded = direct.succeeded
+    seen := dict<bool>()
+    for rule in rulesOf(services, alert.orgId) {
+        if !rule.flag("enabled") { continue }
+        var holds = true
+        for condition in rule.rows("conditions") { if !conditionHolds(condition, alert) { holds = false } }
+        if !holds { continue }
+        var places: Json[] = []
+        for place in rule.rows("destinations") {
+            if !seen.has(placeKey(place)) {
+                seen.put(placeKey(place), true)
+                places.push(place)
+            }
+        }
+        if places.length > 0 {
+            until := ignoreQuietHours ? 0 : quietUntil(rule.get("quietHours"), alert.severity, nowMs)
+            if until > nowMs && remember(services, alert, rule, places, "held", until) != "" {
+                out.held = out.held + 1
+            } else {
+                out = combine(out, sendLeg(services, alert, rule, places, sent))
+            }
+        }
+        if !rule.flag("continueOnMatch") { break }
+    }
+    return out
+}
+
+// To the places somebody picked on the thing itself. No rule has a say, and
+// nothing waits for the morning.
+export func routeTo(services: ApiServices, alert: Alert, places: Json[], name: string) Routed { return sendTo(services, alert, places, name, "", dict<bool>()) }
+
+export func nobodyElse() Recipients { return Recipients { userIds: [], addresses: [] } }
+
+const FOLLOW_UPS_AT_ONCE = 50
+const FOLLOW_UP_ATTEMPTS = 5
+// How long one server has a message to itself. If it dies the message is due
+// again after this.
+const FOLLOW_UP_LEASE_SECONDS = 300
+
+func settleDelivery(services: ApiServices, id: string, state: string) void {
+    kept := findRow(services.db, "UPDATE alert_deliveries SET state = $1, deliver_after = NULL, escalate_at = NULL, updated_at = $2 WHERE id = $3 RETURNING id", [jsonValue(state), jsonValue(isoAt(currentUnixSec(services))), jsonValue(id)])
+    if kept.problem != "" { eprintln("[alerts] " + kept.problem) }
+}
+
+// The messages in this state whose time, in this column, has come. Each is
+// moved ahead as it is taken, so that two servers never both send it.
+func takeDue(services: ApiServices, state: string, column: string) Json[] {
+    now := currentUnixSec(services)
+    var out: Json[] = []
+    for row in rowsOf(services.db, "SELECT id, organization_id FROM alert_deliveries WHERE state = $1 AND " + column + " <= $2 LIMIT " + FOLLOW_UPS_AT_ONCE, [jsonValue(state), jsonValue(isoAt(now))]) {
+        taken := findRow(services.db, "UPDATE alert_deliveries SET " + column + " = $1, attempt_count = attempt_count + 1, updated_at = $2 WHERE id = $3 AND state = $4 AND " + column + " <= $2 RETURNING id", [jsonValue(isoAt(now + FOLLOW_UP_LEASE_SECONDS)), jsonValue(isoAt(now)), row.get("id"), jsonValue(state)])
+        if !taken.row.present() { continue }
+        record := getDomainRecord(services.db, "alert_deliveries", row.text("organization_id"), row.text("id"))
+        if record.num("attemptCount") <= FOLLOW_UP_ATTEMPTS && record.get("payload").text("organizationId") != "" { out.push(record) continue }
+        eprintln("[alerts] gave up on alert " + row.text("id"))
+        settleDelivery(services, row.text("id"), "expired")
+    }
+    return out
+}
+
+// Send what quiet hours held back, and pass on what nobody acknowledged. What
+// reaches nobody stays due.
+export func followUpAlerts(services: ApiServices) void {
+    for record in takeDue(services, "held", "deliver_after") {
+        id := record.text("id")
+        waits := escalates(record)
+        name := record.text("ruleName") != "" ? record.text("ruleName") : "Quiet hours"
+        if sendTo(services, alertOf(record), record.rows("destinations"), name, waits ? id : "", dict<bool>()).succeeded == 0 { continue }
+        if !waits { settleDelivery(services, id, "sent") continue }
+        // Nobody could answer before it was sent, so the wait starts now.
+        now := currentUnixSec(services)
+        armed := findRow(services.db, "UPDATE alert_deliveries SET state = 'awaiting_ack', deliver_after = NULL, escalate_at = $1, attempt_count = 0, updated_at = $2 WHERE id = $3 RETURNING id", [jsonValue(isoAt(now + record.get("escalation").num("afterMinutes") * 60)), jsonValue(isoAt(now)), jsonValue(id)])
+        if armed.problem != "" { eprintln("[alerts] " + armed.problem) }
+    }
+    for record in takeDue(services, "awaiting_ack", "escalate_at") {
+        if !escalates(record) { settleDelivery(services, record.text("id"), "expired") continue }
+        told := alertOf(record)
+        minutes := record.get("escalation").num("afterMinutes")
+        spell := minutes + (minutes == 1 ? " minute" : " minutes")
+        short := told.facts.text("pushBody") != "" ? told.facts.text("pushBody") : told.body
+        louder := Alert {
+            orgId: told.orgId, trigger: told.trigger, severity: "critical", title: "Unacknowledged: " + told.title, body: told.body + "\n\nNobody acknowledged this within " + spell + ".",
+            context: told.context, url: told.url, pushData: told.pushData, facts: told.facts.set("pushBody", jsonValue("Unacknowledged after " + spell + ". " + short))
+        }
+        name := record.text("ruleName") != "" ? record.text("ruleName") + " (escalation)" : "Escalation"
+        if sendTo(services, louder, record.get("escalation").rows("destinations"), name, "", dict<bool>()).succeeded > 0 { settleDelivery(services, record.text("id"), "escalated") }
+    }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { encrypt, generateKey } from "std/crypto"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    func alertNow(severity: string) Alert {
+        return Alert {
+            orgId: "o", trigger: "expiryAlerts", severity, title: "Lease <soon>", body: "It ends", context: "", url: "",
+            pushData: jsonValue(null), facts: Json { accountId: "acc" }
+        }
+    }
+
+    [test]
+    func only_an_accepted_message_counts_as_delivered() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        posted := dict<string>()
+        answers := dict<string>()
+        answers.put("slack", "{\"ok\":true}")
+        services := ApiServices {
+            db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "https://app.test",
+            hostServices: HostServices { http: HttpHostServices {
+                request: (req: Json) => {
+                    place := contains(req.text("url"), "slack.com") ? "slack" : "teams"
+                    posted.put(place, req.text("body"))
+                    return answers.has(place) ? Json { status: 200, body: answers.getOr(place, "") } : Json { status: 0, body: "" }
+                }
+            } },
+            // Monday 5 January 2026, 23:00 UTC
+            nowSec: () => 1767654000
+        }
+        token := match encrypt("xoxb", key, buildAad("slack", "o", "botToken")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        hook := match encrypt("https://hook.test", key, buildAad("msteams", "o", "webhookUrl")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO slack_installations (id, organization_id, team_id, team_name, bot_user_id, scopes, encrypted_bot_token, bot_token_iv) VALUES ('i', 'o', 'T', 'Team', 'B', '', '" + token.ciphertext + "', '" + token.iv + "')",
+            "INSERT INTO slack_channels (id, organization_id, installation_id, channel_id, channel_name) VALUES ('c', 'o', 'i', 'C1', 'ops')",
+            "INSERT INTO msteams_webhooks (id, organization_id, label, encrypted_url, url_iv, url_digest, url_host, url_hint) VALUES ('w', 'o', 'Ops', '" + hook.ciphertext + "', '" + hook.iv + "', 'd', 'hook.test', 'x')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+
+        // Slack took it and Teams never answered.
+        first := routeAlert(services, alertNow("warning"), nobodyElse(), "", false)
+        assertEq(first.slack.succeeded, 1)
+        assertEq(first.msTeams.attempted, 1)
+        assertEq(first.msTeams.succeeded, 0)
+        assertEq(first.push.attempted, 0)
+        assert(contains(posted.getOr("slack", ""), "Lease &lt;soon&gt;"))
+
+        // HTTP 200 with a refusal inside is a refusal.
+        answers.put("slack", "{\"ok\":false,\"error\":\"channel_not_found\"}")
+        assertEq(routeAlert(services, alertNow("warning"), nobodyElse(), "", false).succeeded, 0)
+        answers.put("slack", "{\"ok\":true}")
+
+        var rule = Json {
+            name: "Nights", enabled: true, position: 0, continueOnMatch: false,
+            conditions: [Json { field: "accountId", op: "in", values: ["acc"] }],
+            destinations: [Json { kind: "slack", channelId: "c" }],
+            quietHours: Json { timezone: "UTC", startMinute: 1320, endMinute: 480, days: [1], urgentOverride: "critical" },
+            escalation: jsonValue(null)
+        }
+        assertEq(upsertDomainRecord(db, "alert_rules", "o", "r", rule, 1767654000).text("id"), "r")
+        assertEq(isoFromMillis(quietUntil(rule.get("quietHours"), "warning", 1767654000000)), "2026-01-06T08:00:00.000Z")
+        posted.remove("slack")
+        waiting := routeAlert(services, alertNow("warning"), nobodyElse(), "", false)
+        assertEq(waiting.held, 1)
+        assert(reached(waiting) && !posted.has("slack"))
+        assertEq(routeAlert(services, alertNow("critical"), nobodyElse(), "", false).succeeded, 1)
+
+        posted.remove("slack")
+        followUpAlerts(services)
+        assert(!posted.has("slack"), "it is still night")
+        services.nowSec = () => 1767686460
+        followUpAlerts(services)
+        assert(posted.has("slack"))
+        posted.remove("slack")
+        followUpAlerts(services)
+        assert(!posted.has("slack"), "it is only sent once")
+
+        rule = rule.set("escalation", Json { afterMinutes: 5, destinations: [Json { kind: "slack", channelId: "c" }] })
+        assertEq(upsertDomainRecord(db, "alert_rules", "o", "r", rule, 1767686460).text("id"), "r")
+        assertEq(routeAlert(services, alertNow("warning"), nobodyElse(), "", false).succeeded, 1)
+        posted.remove("slack")
+        answers.remove("slack")
+        services.nowSec = () => 1767686760
+        followUpAlerts(services)
+        answers.put("slack", "{\"ok\":true}")
+        followUpAlerts(services)
+        posted.remove("slack")
+        services.nowSec = () => 1767687060
+        followUpAlerts(services)
+        assert(contains(posted.getOr("slack", ""), "Unacknowledged: Lease"), "what reached nobody is tried again")
+        posted.remove("slack")
+        services.nowSec = () => 1767690000
+        followUpAlerts(services)
+        assert(!posted.has("slack"), "it is passed on once")
+    }
+}
+
+export func slackReady() bool { return trim(envGet("SLACK_CLIENT_ID")) != "" && trim(envGet("SLACK_CLIENT_SECRET")) != "" }

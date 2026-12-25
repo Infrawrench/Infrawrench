@@ -1,0 +1,51 @@
+import { readJson } from "std/json"
+import { join, replace, startsWith, len, substring } from "std/str"
+import { map } from "std/collections"
+import { aliases, keyed } from "./dimensions"
+import { invalid, strings } from "../../records"
+
+func quote(value: string) string {
+    escaped := replace(replace(value,"\\","\\\\"),"'","\\'")
+    return "'" + replace(replace(escaped,"\n","\\n"),"\t","\\t") + "'"
+}
+
+func dimensionName(name: string, key: string) string {
+    if !keyed(name) { return name }
+    if name == "tag" {
+        for alias in aliases() {
+            prefix := alias + ":"
+            if startsWith(key,prefix) && len(key) > len(prefix) {
+                return alias + "[" + quote(substring(key,len(prefix),len(key))) + "]"
+            }
+        }
+    }
+    return name + "[" + quote(key) + "]"
+}
+
+func condition(op: string, values: string[]) string {
+    if op == "is_set" { return "IS SET" }
+    if op == "is_not_set" { return "IS NOT SET" }
+    labels := Json { "in": "IN", not_in: "NOT IN", flexible_match: "~=", contains: "CONTAINS", not_contains: "NOT CONTAINS", starts_with: "STARTS WITH" }
+    if values.length == 1 {
+        symbol := op == "in" ? "=" : op == "not_in" ? "!=" : labels.text(op)
+        return symbol + " " + quote(values[0])
+    }
+    return labels.text(op) + " (" + join(map(values,(v: string) => quote(v)),", ") + ")"
+}
+
+export func formatCostQuery(raw: string) string {
+    var terms: string[] = []
+    for i, row := range readJson(raw).list() {
+        name := row.text("dimension")
+        key := row.text("tagKey")
+        values := strings(row.rows("values"))
+        op := row.text("op")
+        if values.length == 0 && op != "is_set" && op != "is_not_set" { continue }
+        if keyed(name) && key == "" {
+            label := name == "tag" ? "tag" : "virtual tag"
+            return invalid("A " + label + " filter needs a key before it can be written as a query. (filter " + (i + 1) + ")")
+        }
+        terms.push(dimensionName(name,key) + " " + condition(op,values))
+    }
+    return Json { text: join(terms," AND ") }.encode()
+}

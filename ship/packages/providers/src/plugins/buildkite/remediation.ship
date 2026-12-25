@@ -1,0 +1,73 @@
+import { trim, split, len, substring, contains } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { remediationDateStamp, remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func sanitizeBackupSlug(slug: string) string {
+    allowed := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+    var out = ""
+    var i = 0
+    n := len(slug)
+    for i < n {
+        ch := substring(slug, i, i + 1)
+        out = out + (contains(allowed, ch) ? ch : "_")
+        i = i + 1
+    }
+    return out
+}
+
+export func buildkiteRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if kind == "orphan" && rtId == "pipeline" {
+        fSlug := remediationField(fields, "slug")
+        slug := fSlug != "" ? fSlug : trim(resource.text("externalId"))
+        if slug == "" { return [] }
+        backup := sanitizeBackupSlug(slug) + "-pipeline-" + remediationDateStamp() + ".json"
+        return [
+            Json {
+                tool: "bk",
+                command: "bk pipeline view " + shellQuote(slug) + " -o json > " + shellQuote(backup),
+                description: "Save the pipeline's definition and steps to a file.",
+                destructive: false
+            },
+            Json {
+                tool: "bk",
+                command: "bk api --method DELETE " + shellQuote("/pipelines/" + encodeUrlComponent(slug)),
+                description: "Delete the archived pipeline and its build history.",
+                destructive: true
+            }
+        ]
+    }
+
+    if kind == "sleep-schedule" && rtId == "queue" {
+        extParts := split(resource.text("externalId"), "/")
+        idCluster := extParts.length > 0 ? trim(extParts[0]) : ""
+        idQueue := extParts.length > 1 ? trim(extParts[1]) : ""
+        fCluster := remediationField(fields, "clusterId")
+        fQueue := remediationField(fields, "queueId")
+        cluster := fCluster != "" ? fCluster : idCluster
+        queue := fQueue != "" ? fQueue : idQueue
+        if cluster == "" || queue == "" { return [] }
+        argStr := shellQuote(cluster) + " " + shellQuote(queue)
+        return [
+            Json {
+                tool: "bk",
+                command: "bk queue pause " + argStr + " --note 'Sleep schedule'",
+                description: "Pause dispatch: queued jobs wait and no new jobs reach agents.",
+                destructive: false
+            },
+            Json {
+                tool: "bk",
+                command: "bk queue resume " + argStr,
+                description: "Resume dispatch to the queue's agents.",
+                destructive: false
+            }
+        ]
+    }
+
+    return []
+}

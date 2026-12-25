@@ -1,0 +1,256 @@
+import { readJson, jsonValue, indexBy } from "std/json"
+import { abs, ceil } from "std/math"
+import { map, slice } from "std/collections"
+import { join, toUpper } from "std/str"
+import { dateLabel, ellipsize, estimate, helpLink, invalid, strings } from "../records"
+
+export func changeValue(value: Json) string {
+    if !value.present() { return "—" }
+    text := value.kind() == "object" || value.kind() == "array" ? value.encode() : value.asText()
+    return ellipsize(text,120)
+}
+
+func refusal(kind: string, reverted: string, count: number) Json {
+    if reverted != "" { return jsonValue("Already reverted on " + reverted + ".") }
+    if kind == "created" { return jsonValue("Appearances can't be reverted. Delete the resource from the resource itself instead.") }
+    if kind == "deleted" { return jsonValue("Disappearances can't be reverted; a resource that's gone upstream has to be recreated.") }
+    if count == 0 { return jsonValue("This event recorded no field-level differences to put back.") }
+    return jsonValue(null)
+}
+
+func change(row: Json) Json {
+    kind := row.text("changeKind")
+    label := kind == "created" ? "Appeared" : kind == "updated" ? "Changed" : "Disappeared"
+    var diff: Json[] = []
+    var names: string[] = []
+    if kind == "updated" {
+        for item in row.rows("diff") {
+            names.push(item.text("field"))
+            diff.push(Json { field: item.get("field"), prior: changeValue(item.get("from")), next: changeValue(item.get("to")) })
+        }
+    }
+    more := names.length > 3 ? " and " + (names.length-3) + " more" : ""
+    summary := names.length == 0 ? label : join(slice(names,0,3),", ") + more
+    reverted := dateLabel(row.text("revertedAt"),"instant")
+    return Json {
+        id: row.get("id"), accountId: row.get("accountId"), resourceId: row.get("resourceId"), resourceTypeId: row.get("resourceTypeId"),
+        pluginId: row.get("pluginId"), displayName: row.get("displayName"), accountName: row.get("accountName"), origin: row.get("origin"),
+        changeKind: kind, label, when: dateLabel(row.text("createdAt"),"instant"), summary, reverted,
+        refusal: refusal(kind,reverted,diff.length), diff
+    }
+}
+
+export func changeTable(raw: string) string {
+    page := readJson(raw)
+    total := page.num("total")
+    entries := page.rows("entries")
+    rows := map(entries,(item: Json) => change(item))
+    ids := map(entries,(item: Json) => item.text("id"))
+    return Json { total, pages: ceil(total/50), rows, ids }.encode()
+}
+
+func delta(entry: Json) Json {
+    n := entry.num("deltaPerDay")
+    sign := n > 0 ? "+" : n < 0 ? "−" : ""
+    amount := sign + estimate(abs(n),entry.text("currency")) + "/day"
+    pct := entry.get("deltaPercent")
+    text := amount + (pct.present() ? " (" + (pct.asNum() > 0 ? "+" : "") + pct.asText() + "%)" : "")
+    return Json { text, tone: n > 0 ? "text-danger" : n < 0 ? "text-success" : "text-on-surface-muted" }
+}
+
+func impact(row: Json) Json {
+    data := row.get("impact")
+    base := Json { changeId: row.get("changeId"), resourceId: row.get("resourceId"), measured: data.text("status") == "measured" }
+    if !base.flag("measured") { return base }
+    count := data.num("overlappingChanges")
+    basis := data.text("costBasis")
+    label := basis == "blended" || basis == "amortized" ? basis : "cash"
+    before := data.get("before")
+    after := data.get("after")
+    span := before.present() && after.present() ? before.text("from") + "–" + before.text("to") + " vs " + after.text("from") + "–" + after.text("to") : ""
+    level := data.text("confidence")
+    confidence := "· " + (level == "none" ? "no" : level) + " confidence" + (count > 0 ? " (contested)" : "")
+    caveat := count > 0 ? "" + count + " other change" + (count == 1 ? "" : "s") + " touched this resource in the window, so this delta is correlation, not proof." : ""
+    return base.merge(Json {
+        series: map(data.rows("series"),(item: Json) => delta(item)),
+        window: label + " basis, " + data.text("effectiveWindowDays") + "d before/after", span, confidence, caveat
+    })
+}
+
+export func impactTable(raw: string) string {
+    return Json { rows: map(readJson(raw).rows("impacts"),(item: Json) => impact(item)) }.encode()
+}
+
+export func incidentSummary(row: Json) string {
+    regions := strings(row.rows("affectedRegions"))
+    services := strings(row.rows("services"))
+    var place = ""
+    if regions.length > 0 { place = " " + join(regions,", ") }
+    else if !row.flag("providerWide") && services.length > 0 { place = " " + join(slice(services,0,3),", ") }
+    what := row.text("impact") == "maintenance" ? "under maintenance" : "degraded"
+    count := row.num("affectedResourceCount")
+    base := row.text("pluginName") + place + " " + what
+    if count == 0 { return base }
+    return base + ": " + count + " of your " + (count == 1 ? "resource" : "resources") + (regions.length > 0 ? " there" : " may be affected")
+}
+
+export func providerTable(raw: string) string {
+    var rows: Json[] = []
+    for item in readJson(raw).rows("incidents") {
+        n := item.num("overlappingChangeCount")
+        if n > 0 || item.num("affectedResourceCount") > 0 {
+            label := item.text("resolvedAt") == "" ? toUpper(item.text("impact")) : "RESOLVED"
+            title := item.text("title") + (n == 0 ? "" : " · " + n + (n == 1 ? " change" : " changes") + " during this incident")
+            rows.push(Json { id: item.get("id"), summary: incidentSummary(item), impact: item.get("impact"), url: helpLink(item.text("url")), label, title })
+        }
+    }
+    return Json { rows }.encode()
+}
+
+export func revertPlan(target: string, raw: string) string {
+    change := readJson(target)
+    reply := readJson(raw)
+    for field in ["id","accountId","resourceId","resourceTypeId","pluginId"] {
+        if change.text(field) == "" || change.text(field) != reply.text(field == "id" ? "changeId" : field) {
+            return invalid("This plan belongs to a different change. Refresh the feed.")
+        }
+    }
+    plan := reply.get("plan")
+    labels := Json { revertible: "Will revert", "already-reverted": "No change needed", conflict: "Changed since", "not-writable": "Not writable", "provider-derived": "Provider-derived" }
+    names := strings(plan.rows("revertibleFields"))
+    fields := indexBy(plan.rows("fields"),"field")
+    count := names.length
+    var allowed = count > 0 && plan.flag("revertible") && reply.text("revertedAt") == "" && plan.text("blockedReason") == ""
+    for name in names {
+        if fields.get(name).text("status") != "revertible" { allowed = false }
+    }
+    var rows: Json[] = []
+    for item in plan.rows("fields") {
+        rows.push(Json {
+            field: item.get("field"), status: item.get("status"), reason: item.get("reason"), label: labels.get(item.text("status")),
+            prior: changeValue(item.get("changedTo")), next: changeValue(item.get("revertTo")), current: changeValue(item.get("current"))
+        })
+    }
+    action := count == 1 ? "Revert 1 field" : count > 0 ? "Revert " + count + " fields" : "Revert fields"
+    return Json { allowed, blocked: plan.get("blockedReason"), action, rows }.encode()
+}
+
+export func appliedChanges(target: string, raw: string) string {
+    change := readJson(target)
+    reply := readJson(raw)
+    if change.text("id") == "" || change.text("id") != reply.text("changeId") || change.text("resourceId") != reply.text("resourceId") || reply.get("appliedFields").kind() != "array" {
+        return invalid("Could not verify the result. Reload the feed to check the change.")
+    }
+    fields := strings(reply.rows("appliedFields"))
+    if fields.length == 0 { return Json { done: "Already at the previous value." }.encode() }
+    prefix := fields.length == 1 ? "" : "" + fields.length + " fields: "
+    return Json { done: "Reverted " + prefix + join(fields,", ") + "." }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func revert_preview_requires_matching_resource_and_fields_and_impacts_are_measured() {
+        target := Json {
+            id: "30000000-0000-4000-8000-000000000032",
+            resourceId: "network",
+            accountId: "20000000-0000-4000-8000-000000000032",
+            pluginId: "aws",
+            resourceTypeId: "vpc",
+            displayName: "Payments network",
+            changeKind: "updated",
+            diff: [
+                Json { field: "name", from: "Billing", to: "Payments" },
+                Json { field: "dnsSupport", from: false, to: true }
+            ],
+            createdAt: "2026-12-15T10:00:00Z",
+            accountName: "Production"
+        }
+        reply := Json {
+            changeId: "30000000-0000-4000-8000-000000000032",
+            resourceId: "network",
+            displayName: "Payments network",
+            pluginId: "aws",
+            resourceTypeId: "vpc",
+            accountId: "20000000-0000-4000-8000-000000000032",
+            plan: Json {
+                fields: [
+                    Json {
+                        field: "name",
+                        status: "revertible",
+                        reason: "This field is editable.",
+                        revertTo: "Billing",
+                        changedTo: "Payments",
+                        current: "Payments"
+                    },
+                    Json {
+                        field: "dnsSupport",
+                        status: "conflict",
+                        reason: "The setting changed after this event.",
+                        revertTo: false,
+                        changedTo: true,
+                        current: "inherited"
+                    }
+                ],
+                revertibleFields: ["name"],
+                revertible: true,
+                blockedReason: null
+            },
+            revertedAt: null
+        }
+
+        preview := readJson(revertPlan(target.encode(), reply.encode()))
+        assertEq(preview.flag("allowed"), true)
+        assertEq(preview.text("action"), "Revert 1 field")
+
+        for key in ["accountId", "resourceTypeId", "pluginId", "resourceId", "id"] {
+            mismatched := readJson(revertPlan(target.set(key, "other").encode(), reply.encode()))
+            assert(mismatched.text("error") != "")
+        }
+
+        conflictPlan := reply.set("plan", reply.get("plan").set("revertibleFields", ["dnsSupport"]))
+        assertEq(readJson(revertPlan(target.encode(), conflictPlan.encode())).flag("allowed"), false)
+
+        alreadyReverted := reply.set("revertedAt", "2026-12-19T00:00:00Z")
+        assertEq(readJson(revertPlan(target.encode(), alreadyReverted.encode())).flag("allowed"), false)
+
+        unrelatedApply := reply.set("resourceId", "unrelated").set("appliedFields", ["name"])
+        assert(readJson(appliedChanges(target.encode(), unrelatedApply.encode())).text("error") != "")
+
+        impactsPayload := Json {
+            impacts: [
+                Json {
+                    changeId: "30000000-0000-4000-8000-000000000032",
+                    resourceId: "network",
+                    impact: Json {
+                        status: "measured",
+                        costBasis: "cash",
+                        windowDays: 7,
+                        effectiveWindowDays: 5,
+                        eventDay: "2026-12-15",
+                        before: null,
+                        after: null,
+                        series: [
+                            Json {
+                                currency: "USD",
+                                beforePerDay: 5,
+                                afterPerDay: 8.5,
+                                deltaPerDay: 3.5,
+                                deltaPercent: 70,
+                                beforeTotal: 25,
+                                afterTotal: 42.5
+                            }
+                        ],
+                        confidence: "high",
+                        reasons: [],
+                        overlappingChanges: 0
+                    }
+                }
+            ]
+        }
+        measured := readJson(impactTable(impactsPayload.encode()))
+        assertEq(measured.rows("rows")[0].flag("measured"), true)
+    }
+}

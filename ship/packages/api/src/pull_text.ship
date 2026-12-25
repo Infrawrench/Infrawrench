@@ -1,0 +1,204 @@
+// A pull request check in words: the title, the summary, the notes beside the
+// lines, and the comment.
+import { abs } from "std/math"
+import { numberText } from "std/intl"
+import { join, len, replace, substring } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { appUrl } from "./deliver"
+import { ApiServices } from "./types"
+
+const MARKER = "<!-- infrawrench-pr-check -->"
+const LONGEST = 65535
+const MOST_ROWS = 60
+
+export func commentMarker() string { return MARKER }
+
+export func cellText(value: string) string { return replace(replace(replace(value, "|", "\\|"), "\r\n", " "), "\n", " ") }
+
+export func clampText(text: string) string {
+    tail := "\n\n…truncated."
+    return len(text) <= LONGEST ? text : substring(text, 0, LONGEST - len(tail)) + tail
+}
+
+export func plural(count: number, one: string, many: string) string { return count + " " + (count == 1 ? one : many) }
+
+func money(amount: number, currency: string) string {
+    digits := amount % 1 == 0 ? 0 : 2
+    return numberText(amount, "en-US", currency != "" ? currency : "USD", digits, digits)
+}
+
+func deltaText(amount: number, currency: string) string {
+    if amount == 0 { return "no change" }
+    return (amount > 0 ? "+" : "−") + money(abs(amount), currency)
+}
+
+func isPriced(c: Json) bool { return c.get("monthlyDelta").kind() == "number" && c.text("currency") != "" }
+
+func verb(action: string) string { return action == "create" ? "add" : (action == "delete" ? "remove" : "change") }
+
+func sideText(c: Json, which: string) string {
+    side := c.get(which)
+    if side.present() { return money(side.num("monthlyAmount"), side.text("currency")) + (side.flag("partial") ? "+" : "") }
+    return (which == "before" && c.text("action") == "create") || (which == "after" && c.text("action") == "delete") ? "-" : "?"
+}
+
+func deltaCell(c: Json) string {
+    if !isPriced(c) { return "not priced" }
+    many := c.get("count").kind() == "number" && c.num("count") != 1 ? " (×" + c.num("count") + ")" : ""
+    return "**" + deltaText(c.num("monthlyDelta"), c.text("currency")) + "**" + many
+}
+
+func blastCell(c: Json) string {
+    if c.text("action") == "create" { return "new" }
+    if c.text("resourceId") == "" { return "not matched" }
+    b := c.get("blastRadius")
+    if !b.present() { return "unknown" }
+    refs := b.num("references")
+    return b.text("severity") + ": " + plural(b.num("directDependants") + b.num("transitiveDependants"), "dependant", "dependants") + (refs > 0 ? ", " + plural(refs, "reference", "references") : "")
+}
+
+func pageUrl(services: ApiServices, orgId: string, page: string) string { return appUrl(services, "/org/" + orgId + "/" + page) }
+
+export func checksUrl(services: ApiServices, orgId: string) string { return pageUrl(services, orgId, "settings/pr-checks") }
+
+func resourceCell(services: ApiServices, orgId: string, c: Json) string {
+    address := "`" + cellText(c.text("address")) + "`"
+    if c.text("resourceId") == "" || c.text("displayName") == "" { return address }
+    name := cellText(c.text("displayName"))
+    url := pageUrl(services, orgId, "resources/" + encodeUrlComponent(c.text("pluginId")) + "/" + encodeUrlComponent(c.text("resourceTypeId")) + "/" + encodeUrlComponent(c.text("resourceId")))
+    return url != "" ? address + " ([" + name + "](" + url + "))" : address + " (" + name + ")"
+}
+
+func headline(report: Json) string {
+    totals := report.get("totals")
+    changes := report.rows("changes")
+    if report.rows("files").length == 0 { return "This pull request changes no infrastructure files." }
+    if changes.length == 0 { return "Infrastructure files changed, but no Terraform resource block did." }
+    var parts: string[] = []
+    if isPriced(totals) {
+        parts.push("Estimated monthly cost change: **" + (totals.flag("partial") && totals.num("monthlyDelta") > 0 ? "at least " : "") + deltaText(totals.num("monthlyDelta"), totals.text("currency")) + "**")
+    } else { parts.push("Estimated monthly cost change: **unknown** (nothing could be priced)") }
+    if totals.num("unpricedChanges") > 0 { parts.push(plural(totals.num("unpricedChanges"), "change", "changes") + " not priced") }
+    blast := report.get("blast")
+    if blast.num("touchedResources") > 0 {
+        parts.push(plural(blast.num("touchedResources"), "existing resource", "existing resources") + " touched, " + plural(blast.num("dependants"), "dependant", "dependants") + " downstream")
+    }
+    return join(parts, " · ") + "."
+}
+
+func risky(c: Json) bool { return c.get("blastRadius").text("severity") == "high" || c.get("blastRadius").text("severity") == "medium" }
+
+func firstOf(items: Json[], most: number) Json[] {
+    var out: Json[] = []
+    for item in items { if out.length < most { out.push(item) } }
+    return out
+}
+
+func kept(items: Json[], wanted: (item: Json) => bool) Json[] {
+    var out: Json[] = []
+    for item in items { if wanted(item) { out.push(item) } }
+    return out
+}
+
+export func costMarkdown(services: ApiServices, orgId: string, report: Json) string {
+    var lines = [headline(report), ""]
+    changes := report.rows("changes")
+    if changes.length > 0 {
+        lines.push("| Resource | Action | Before | After | Monthly change | Blast radius |")
+        lines.push("| --- | --- | ---: | ---: | ---: | --- |")
+        for c in firstOf(changes, MOST_ROWS) {
+            lines.push("| " + resourceCell(services, orgId, c) + " | " + verb(c.text("action")) + " | " + sideText(c, "before") + " | " + sideText(c, "after") + " | " + deltaCell(c) + " | " + cellText(blastCell(c)) + " |")
+        }
+        if changes.length > MOST_ROWS {
+            lines.push("")
+            lines.push("…and " + (changes.length - MOST_ROWS) + " more changes.")
+        }
+        lines.push("")
+    }
+    dangerous := kept(changes, risky)
+    if dangerous.length > 0 {
+        lines.push("### Blast radius")
+        lines.push("")
+        for c in firstOf(dangerous, 15) {
+            var top: string[] = []
+            for d in c.get("blastRadius").get("topDependants").list() { top.push(cellText(d.asText())) }
+            lines.push("- `" + c.text("address") + "` (" + verb(c.text("action")) + "): " + c.get("blastRadius").text("headline") + (top.length > 0 ? " Directly: " + join(top, ", ") + "." : ""))
+        }
+        lines.push("")
+    }
+    warned := kept(changes, (c: Json) => c.rows("warnings").length > 0)
+    if warned.length > 0 {
+        lines.push("### Warnings")
+        lines.push("")
+        for c in firstOf(warned, 30) {
+            for w in c.rows("warnings") { lines.push("- " + (w.text("severity") == "warning" ? "⚠️" : "ℹ️") + " `" + c.text("address") + "`: " + w.text("message")) }
+        }
+        lines.push("")
+    }
+    folded := (title: string, rows: string[]) => {
+        if rows.length == 0 { return }
+        lines.push("<details><summary>" + title + "</summary>")
+        lines.push("")
+        for i, row := range rows { if i < 30 { lines.push(row) } }
+        lines.push("")
+        lines.push("</details>")
+        lines.push("")
+    }
+    var unpriced: string[] = []
+    for c in changes { if c.text("unpricedReason") != "" { unpriced.push("- `" + c.text("address") + "`: " + c.text("unpricedReason")) } }
+    folded("Why some changes are not priced", unpriced)
+    var skipped: string[] = []
+    for f in report.rows("files") { if !f.flag("analysed") { skipped.push("- `" + f.text("path") + "`: " + f.text("note")) } }
+    folded("Files recognised but not analysed", skipped)
+    notes := report.get("notes").list()
+    if notes.length > 0 {
+        lines.push("**Notes**")
+        lines.push("")
+        for n in notes { lines.push("- " + n.asText()) }
+        lines.push("")
+    }
+    url := checksUrl(services, orgId)
+    lines.push("<sub>Estimates use each provider's list prices for the literal values in the code; variables, modules and usage-based charges are not included." + (url != "" ? " [Open in Infrawrench](" + url + ")" : "") + "</sub>")
+    return clampText(join(lines, "\n"))
+}
+
+export func costAnnotations(report: Json) Json[] {
+    var out: Json[] = []
+    for c in report.rows("changes") {
+        if c.num("line") <= 0 || c.text("action") == "delete" || out.length >= 50 { continue }
+        var said: string[] = []
+        var level = "notice"
+        if isPriced(c) && c.num("monthlyDelta") != 0 { said.push("Estimated " + deltaText(c.num("monthlyDelta"), c.text("currency")) + "/month.") }
+        for w in c.rows("warnings") {
+            said.push(w.text("message"))
+            if w.text("severity") == "warning" { level = "warning" }
+        }
+        if risky(c) { said.push(c.get("blastRadius").text("headline")) }
+        if said.length == 0 { continue }
+        out.push(Json { path: c.text("path"), start_line: c.num("line"), end_line: c.num("line"), annotation_level: level, title: substring(c.text("address"), 0, 255), message: join(said, "\n") })
+    }
+    return out
+}
+
+export func costTitle(report: Json) string {
+    if report.rows("files").length == 0 { return "No infrastructure changes" }
+    totals := report.get("totals")
+    none := report.rows("changes").length == 0
+    var parts: string[] = []
+    if isPriced(totals) { parts.push((totals.flag("partial") && totals.num("monthlyDelta") > 0 ? "at least " : "") + deltaText(totals.num("monthlyDelta"), totals.text("currency")) + "/month") } else if !none { parts.push("cost not priced") }
+    touched := report.get("blast").num("touchedResources")
+    if touched > 0 { parts.push(plural(touched, "existing resource", "existing resources") + " touched") }
+    if none { parts.push("no resource blocks changed") }
+    return substring(join(parts, ", "), 0, 200)
+}
+
+export func costConclusion(report: Json, repository: Json) string {
+    delta := report.get("totals").get("monthlyDelta")
+    limit := repository.get("costThreshold")
+    if limit.kind() != "number" || delta.kind() != "number" || delta.asNum() <= limit.asNum() { return "success" }
+    return repository.text("thresholdConclusion") != "" ? repository.text("thresholdConclusion") : "neutral"
+}
+
+export func commentText(body: string, headSha: string) string {
+    return clampText(MARKER + "\n### Infrawrench: cost and blast radius\n\n" + body + "\n\n<sub>Updated for " + substring(headSha, 0, 7) + ".</sub>")
+}

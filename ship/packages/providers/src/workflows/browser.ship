@@ -1,0 +1,16 @@
+import { readJson } from "std/json"
+import { checkSource } from "./checker"
+import { draftDeclarations } from "./declarations"
+import { validCheck, feedback, checkOptions, failure } from "./feedback"
+[bundle]
+import { compilerLibraries } from "./compilerLibraries"
+
+[host]
+[worker]
+export func browserFeedback(input: Json) Json {
+    if !validCheck(input) || !input.get("cloudTypes").present() || !input.get("editor").present() { return failure(input) }
+    libraries := readJson(compilerLibraries())
+    if !libraries.present() { return failure(input) }
+    options := checkOptions(input,draftDeclarations(input))
+    return feedback(input,checkSource(options,libraries))
+}

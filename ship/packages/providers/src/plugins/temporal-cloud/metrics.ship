@@ -1,0 +1,189 @@
+import { jsonValue } from "std/json"
+import { trim, split, len, indexOf, lastIndexOf, substring, startsWith, words } from "std/str"
+import { max, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { findMatches } from "std/regex"
+import { Dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { buildTemporalQuery, fetchText, metricsApiBase } from "./api"
+
+export func metricsWindowMs() number { return 60 * 60 * 1000 }
+func cacheTtlMs() number { return 60000 }
+
+export func namespaceSeriesSpecs() Json[] {
+    return [
+        Json { metric: "temporal_cloud_v1_total_action_count", label: "Actions/s", unit: "/s", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_billable_action_count", label: "Billable actions/s", unit: "/s", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_action_limit", label: "Actions/s limit", unit: "/s", agg: "max", scale: 1 },
+        Json { metric: "temporal_cloud_v1_total_action_throttled_count", label: "Throttled actions/s", unit: "/s", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_workflow_success_count", label: "Workflows succeeded/s", unit: "/s", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_workflow_failed_count", label: "Workflows failed/s", unit: "/s", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_workflow_timeout_count", label: "Workflows timed out/s", unit: "/s", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_workflow_cancel_count", label: "Workflows canceled/s", unit: "/s", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_workflow_terminate_count", label: "Workflows terminated/s", unit: "/s", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_namespace_open_workflows", label: "Open workflows", unit: "", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_activity_fail_count", label: "Activities failed/s", unit: "/s", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_workflow_schedule_to_close_latency_p95", label: "Workflow schedule-to-close p95", unit: "ms", agg: "max", scale: 1000 },
+        Json { metric: "temporal_cloud_v1_service_latency_p95", label: "Service latency p95 (slowest operation)", unit: "ms", agg: "max", scale: 1000 },
+        Json { metric: "temporal_cloud_v1_service_latency_p99", label: "Service latency p99 (slowest operation)", unit: "ms", agg: "max", scale: 1000 },
+        Json { metric: "temporal_cloud_v1_service_error_count", label: "Service errors/s", unit: "/s", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_approximate_backlog_count", label: "Task backlog", unit: "", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_no_poller_tasks_count", label: "Tasks with no poller/s", unit: "/s", agg: "sum", scale: 1 },
+        Json { metric: "temporal_cloud_v1_schedule_action_e2e_delay_p95", label: "Schedule start delay p95", unit: "ms", agg: "max", scale: 1000 },
+        Json { metric: "temporal_cloud_v1_replication_lag_p95", label: "Replication lag p95", unit: "ms", agg: "max", scale: 1000 }
+    ]
+}
+
+func unescapeLabelValue(raw: string) string {
+    var out = ""
+    n := len(raw)
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if ch == "\\" && i + 1 < n {
+            next := substring(raw, i + 1, i + 2)
+            out = out + (next == "n" ? "\n" : next)
+            i = i + 2
+        } else {
+            out = out + ch
+            i = i + 1
+        }
+    }
+    return out
+}
+
+export func parseOpenMetrics(text: string) Json[] {
+    var out: Json[] = []
+    for rawLine in split(text, "\n") {
+        line := trim(rawLine)
+        if line == "" || startsWith(line, "#") { continue }
+        brace := indexOf(line, "{")
+        sp := indexOf(line, " ")
+        var name = ""
+        var labelText = ""
+        var rest = ""
+        if brace >= 0 && (sp < 0 || brace < sp) {
+            close := lastIndexOf(line, "}")
+            if close < brace { continue }
+            name = substring(line, 0, brace)
+            labelText = substring(line, brace + 1, close)
+            rest = trim(substring(line, close + 1, len(line)))
+        } else {
+            if sp < 0 { continue }
+            name = substring(line, 0, sp)
+            rest = trim(substring(line, sp + 1, len(line)))
+        }
+        tokens := words(rest)
+        if tokens.length == 0 { continue }
+        val := parseNumber(tokens[0])
+        if !finite(val) { continue }
+        var labels = Json {}
+        if labelText != "" {
+            matches := findMatches("([a-zA-Z_][a-zA-Z0-9_]*)=\"((?:[^\"\\\\]|\\\\.)*)\"", "", labelText).list()
+            for m in matches {
+                parts := m.list()
+                if parts.length >= 3 {
+                    labels = labels.set(parts[1].asText(), jsonValue(unescapeLabelValue(parts[2].asText())))
+                }
+            }
+        }
+        var sample = Json {
+            name,
+            labels,
+            value: val
+        }
+        if tokens.length >= 2 {
+            tsNum := parseNumber(tokens[1])
+            if finite(tsNum) {
+                tsMs := tsNum > 100000000000 ? tsNum : tsNum * 1000
+                sample = sample.set("timestampMs", jsonValue(tsMs))
+            }
+        }
+        out.push(sample)
+    }
+    return out
+}
+
+export func matchesNamespace(label: string, namespaceId: string) bool {
+    if label == "" { return false }
+    if label == namespaceId { return true }
+    parts := split(namespaceId, ".")
+    return parts.length > 0 && label == parts[0]
+}
+
+export func namespaceSeries(samples: Json[], namespaceId: string) Json[] {
+    var out: Json[] = []
+    nowMs := now()
+    for spec in namespaceSeriesSpecs() {
+        metricName := spec.text("metric")
+        scale := spec.num("scale")
+        agg := spec.text("agg")
+        var matched: Json[] = []
+        for s in samples {
+            if s.text("name") == metricName && matchesNamespace(s.get("labels").text("temporal_namespace"), namespaceId) {
+                matched.push(s)
+            }
+        }
+        if matched.length == 0 { continue }
+        var aggVal = 0
+        var maxTs = 0
+        var first = true
+        for s in matched {
+            scaled := s.num("value") * scale
+            if first {
+                aggVal = scaled
+                first = false
+            } else if agg == "sum" {
+                aggVal = aggVal + scaled
+            } else {
+                aggVal = max(aggVal, scaled)
+            }
+            tsVal := s.get("timestampMs")
+            sampleTs := tsVal.kind() == "number" ? tsVal.asNum() : nowMs
+            if sampleTs > maxTs { maxTs = sampleTs }
+        }
+        var series = Json {
+            label: spec.text("label"),
+            points: [Json { timestamp: maxTs, value: aggVal }]
+        }
+        unit := spec.text("unit")
+        if unit != "" {
+            series = series.set("unit", jsonValue(unit))
+        }
+        out.push(series)
+    }
+    return out
+}
+
+export func scrapeMetrics(ctx: Json, httpService: HttpHostServices, cache: Dict<Json>) Json {
+    key := ctx.text("metricsApiKey")
+    nowMs := now()
+    if cache.has(key) {
+        hit := cache.getOr(key, Json {})
+        if nowMs - hit.num("at") < cacheTtlMs() {
+            return Json { ok: true, status: 200, samples: hit.rows("samples"), error: "" }
+        }
+    }
+    var metricNames: string[] = []
+    for spec in namespaceSeriesSpecs() {
+        metricNames.push(spec.text("metric"))
+    }
+    url := metricsApiBase() + "/v1/metrics" + buildTemporalQuery(Json { metrics: metricNames })
+    res := fetchText(ctx, httpService, url, Json {
+        Authorization: "Bearer " + key,
+        Accept: "application/openmetrics-text, text/plain"
+    })
+    if !res.flag("ok") {
+        return Json { ok: false, status: 0, samples: [], error: res.text("error") }
+    }
+    st := res.num("status")
+    if st < 200 || st >= 300 {
+        msg := (st == 401 || st == 403) ?
+            "The metrics endpoint refused this API key. It needs a service account key with the Metrics Read-Only role (or an admin role); add one as the Metrics API key on the account." :
+            "Temporal Cloud metrics endpoint answered HTTP " + st
+        return Json { ok: false, status: st, samples: [], error: msg }
+    }
+    samples := parseOpenMetrics(res.text("body"))
+    cache.put(key, Json { at: nowMs, samples })
+    return Json { ok: true, status: st, samples, error: "" }
+}

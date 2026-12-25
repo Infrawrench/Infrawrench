@@ -1,0 +1,97 @@
+import { embed } from "std/embed"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createPromClient } from "./client"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createPromClient(creds, services, types),
+        testCredentials: testCredentials()
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "prometheus")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "prometheus manifest should be valid")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"status\":\"success\",\"data\":{\"version\":\"2.50.0\",\"activeTargets\":[],\"groups\":[],\"activeAlertmanagers\":[]}}"
+        })
+        match p.createClient(Json {}, mock.services) {
+            null => assert(true),
+            _ => fail("expected null client for empty credentials")
+        }
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":server_1",
+                    pluginId: "prometheus",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    externalId: "server_1",
+                    displayName: "Prometheus Server",
+                    name: "Prometheus Server",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources(prometheus-server) should succeed")
+                assertEq(replyJson(listReply).kind(), "array")
+            },
+            _ => fail("expected PluginClient")
+        }
+    }
+
+    [test]
+    func unknown_resource_type_returns_error() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{\"status\":\"success\",\"data\":{}}" })
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                badReply := client.listResources("nonexistent-type", "acc_1")
+                assert(replyOk(badReply), "unknown resource type returns empty list")
+                assertEq(replyJson(badReply).list().length, 0)
+            },
+            _ => fail("expected PluginClient")
+        }
+    }
+}

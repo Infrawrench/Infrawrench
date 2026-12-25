@@ -1,0 +1,408 @@
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, join } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+
+export func pluginId() string {
+    return "posthog"
+}
+
+export func rolloutAction() string {
+    return "rollout-all"
+}
+
+export func levelLabel(levelNum: number) string {
+    if levelNum == 1 { return "member" }
+    if levelNum == 8 { return "admin" }
+    if levelNum == 15 { return "owner" }
+    return "" + levelNum
+}
+
+export func levelIdOf(label: string) number {
+    if label == "member" { return 1 }
+    if label == "admin" { return 8 }
+    if label == "owner" { return 15 }
+    return -1
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    rawFields: Json,
+    rawOutputs: Json,
+    parentTypeId: string,
+    parentId: string
+) Json {
+    stamp := isoFromMillis(now())
+    var cleanFields = Json {}
+    if rawFields.kind() == "object" {
+        for key in rawFields.keys() {
+            val := rawFields.get(key)
+            if !val.present() || val.kind() == "null" { continue }
+            if val.kind() == "string" && val.asText() == "" { continue }
+            cleanFields = cleanFields.set(key, val)
+        }
+    }
+    var resolved = Json {}
+    if rawOutputs.kind() == "object" {
+        for key in rawOutputs.keys() {
+            val := rawOutputs.text(key)
+            if val != "" {
+                resolved = resolved.set(key, jsonValue(val))
+            }
+        }
+    }
+    var out = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+    if parentTypeId != "" && parentId != "" {
+        out = out.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentId))
+    }
+    return out
+}
+
+func joinTags(tagsField: Json) string {
+    if tagsField.kind() != "array" { return "" }
+    var parts: string[] = []
+    for item in tagsField.list() {
+        s := item.asText()
+        if s != "" { parts.push(s) }
+    }
+    return join(parts, ", ")
+}
+
+export func splitScoped(externalId: string) Json {
+    idx := indexOf(externalId, "/")
+    if idx <= 0 {
+        return Json {
+            ok: false,
+            projectId: "",
+            id: "",
+            error: "PostHog plugin: \"" + externalId + "\" is not a PostHog id."
+        }
+    }
+    projectId := substring(externalId, 0, idx)
+    id := substring(externalId, idx + 1, len(externalId))
+    if projectId == "" || id == "" {
+        return Json {
+            ok: false,
+            projectId: "",
+            id: "",
+            error: "PostHog plugin: \"" + externalId + "\" is not a PostHog id."
+        }
+    }
+    return Json { ok: true, projectId, id, error: "" }
+}
+
+export func variantKeys(filters: Json) string[] {
+    if filters.kind() != "object" { return [] }
+    mv := filters.get("multivariate")
+    if mv.kind() != "object" { return [] }
+    var out: string[] = []
+    for v in mv.rows("variants") {
+        k := v.text("key")
+        if k != "" { out.push(k) }
+    }
+    return out
+}
+
+export func rolloutOf(filters: Json) Json {
+    if filters.kind() != "object" { return jsonValue(null) }
+    groups := filters.rows("groups")
+    if groups.length == 0 { return jsonValue(null) }
+    g := groups[0]
+    r := g.get("rollout_percentage")
+    if r.kind() == "number" { return jsonValue(r.asNum()) }
+    if r.kind() == "null" { return jsonValue(100) }
+    return jsonValue(null)
+}
+
+export func mapProjectObject(
+    accountId: string,
+    typeId: string,
+    projectId: string,
+    x: Json,
+    baseUrl: string,
+    region: string
+) Json {
+    id := x.text("id")
+    ext := projectId + "/" + id
+    app := baseUrl + "/project/" + projectId
+    createdAt := x.get("created_at")
+
+    if typeId == "feature-flag" {
+        filters := x.get("filters").kind() == "object" ? x.get("filters") : Json {}
+        var variants: string[] = []
+        for v in filters.get("multivariate").rows("variants") {
+            variants.push(v.text("key") + " " + v.num("rollout_percentage") + "%")
+        }
+        groups := filters.rows("groups")
+        fields := Json {
+            name: x.get("name"),
+            active: x.flag("active"),
+            rolloutPercentage: rolloutOf(filters),
+            tags: joinTags(x.get("tags")),
+            key: x.get("key"),
+            variants: join(variants, ", "),
+            conditionCount: groups.length,
+            status: x.get("status"),
+            lastCalledAt: x.get("last_called_at"),
+            filtersJson: filters.encode(),
+            projectId,
+            region,
+            createdAt
+        }
+        displayName := x.text("key") != "" ? x.text("key") : id
+        return makeInstance(accountId, typeId, ext, displayName, fields, Json { key: x.text("key") }, "project", projectId)
+    }
+
+    if typeId == "experiment" {
+        var expStatus = x.text("status")
+        if expStatus == "" {
+            if x.text("end_date") != "" { expStatus = "stopped" }
+            else if x.text("start_date") != "" { expStatus = "running" }
+            else { expStatus = "draft" }
+        }
+        flagKey := x.text("feature_flag_key") != "" ? x.text("feature_flag_key") : x.get("feature_flag").text("key")
+        fields := Json {
+            name: x.get("name"),
+            description: x.get("description"),
+            status: expStatus,
+            featureFlagKey: flagKey,
+            "type": x.get("type"),
+            startDate: x.get("start_date"),
+            endDate: x.get("end_date"),
+            conclusion: x.get("conclusion"),
+            archived: x.flag("archived"),
+            projectId,
+            region,
+            createdAt
+        }
+        displayName := x.text("name") != "" ? x.text("name") : id
+        return makeInstance(accountId, typeId, ext, displayName, fields, Json {}, "project", projectId)
+    }
+
+    if typeId == "cohort" {
+        filtersJson := x.get("filters").present() ? x.get("filters").encode() : ""
+        fields := Json {
+            name: x.get("name"),
+            description: x.get("description"),
+            count: x.get("count"),
+            isStatic: x.flag("is_static"),
+            isCalculating: x.flag("is_calculating"),
+            lastCalculation: x.get("last_calculation"),
+            filtersJson,
+            projectId,
+            region,
+            createdAt
+        }
+        displayName := x.text("name") != "" ? x.text("name") : id
+        return makeInstance(accountId, typeId, ext, displayName, fields, Json {}, "project", projectId)
+    }
+
+    if typeId == "dashboard" {
+        fields := Json {
+            name: x.get("name"),
+            description: x.get("description"),
+            pinned: x.flag("pinned"),
+            tags: joinTags(x.get("tags")),
+            lastAccessedAt: x.get("last_accessed_at"),
+            projectId,
+            region,
+            createdAt
+        }
+        displayName := x.text("name") != "" ? x.text("name") : id
+        return makeInstance(accountId, typeId, ext, displayName, fields, Json { url: app + "/dashboard/" + id }, "project", projectId)
+    }
+
+    if typeId == "insight" {
+        var dashboards: string[] = []
+        var dashboardRefs: string[] = []
+        for d in x.rows("dashboards") {
+            did := d.kind() == "object" ? d.text("id") : d.asText()
+            if did != "" {
+                dashboards.push(did)
+                dashboardRefs.push(projectId + "/" + did)
+            }
+        }
+        qObj := x.get("query")
+        kind := qObj.get("source").text("kind") != "" ? qObj.get("source").text("kind") : qObj.text("kind")
+        shortId := x.text("short_id")
+        var displayName = x.text("name")
+        if displayName == "" { displayName = x.text("derived_name") }
+        if displayName == "" { displayName = shortId }
+        if displayName == "" { displayName = id }
+        fields := Json {
+            name: x.get("name"),
+            description: x.get("description"),
+            kind,
+            shortId,
+            dashboards: join(dashboards, ", "),
+            dashboardRefs: join(dashboardRefs, ", "),
+            lastRefresh: x.get("last_refresh"),
+            projectId,
+            region,
+            createdAt
+        }
+        outUrl := shortId != "" ? app + "/insights/" + shortId : ""
+        return makeInstance(accountId, typeId, ext, displayName, fields, Json { url: outUrl }, "project", projectId)
+    }
+
+    if typeId == "action" {
+        steps := x.rows("steps")
+        stepsJson := x.get("steps").present() ? x.get("steps").encode() : ""
+        fields := Json {
+            name: x.get("name"),
+            description: x.get("description"),
+            stepCount: steps.length,
+            postToSlack: x.flag("post_to_slack"),
+            stepsJson,
+            projectId,
+            region,
+            createdAt
+        }
+        displayName := x.text("name") != "" ? x.text("name") : id
+        return makeInstance(accountId, typeId, ext, displayName, fields, Json {}, "project", projectId)
+    }
+
+    if typeId == "annotation" {
+        rawContent := x.text("content") != "" ? x.text("content") : id
+        displayName := len(rawContent) > 80 ? substring(rawContent, 0, 80) : rawContent
+        fields := Json {
+            content: x.get("content"),
+            dateMarker: x.get("date_marker"),
+            scope: x.get("scope"),
+            creationType: x.get("creation_type"),
+            projectId,
+            region,
+            createdAt
+        }
+        return makeInstance(accountId, typeId, ext, displayName, fields, Json {}, "project", projectId)
+    }
+
+    if typeId == "hog-function" {
+        tpl := x.get("template")
+        tplName := tpl.text("name") != "" ? tpl.text("name") : tpl.text("id")
+        stObj := x.get("status")
+        stateVal := stObj.get("state").present() ? stObj.text("state") : ""
+        fields := Json {
+            name: x.get("name"),
+            "type": x.get("type"),
+            enabled: x.flag("enabled"),
+            template: tplName,
+            state: stateVal,
+            description: x.get("description"),
+            projectId,
+            region,
+            createdAt
+        }
+        displayName := x.text("name") != "" ? x.text("name") : id
+        return makeInstance(accountId, typeId, ext, displayName, fields, Json {}, "project", projectId)
+    }
+
+    // batch-export
+    runs := x.rows("latest_runs")
+    last := runs.length > 0 ? runs[0] : Json {}
+    lastRunAt := last.text("created_at") != "" ? last.text("created_at") : last.text("data_interval_end")
+    fields := Json {
+        name: x.get("name"),
+        destination: x.get("destination").text("type"),
+        model: x.get("model"),
+        interval: x.get("interval"),
+        paused: x.flag("paused"),
+        lastRunStatus: last.get("status"),
+        lastRunAt,
+        projectId,
+        region,
+        createdAt
+    }
+    displayName := x.text("name") != "" ? x.text("name") : id
+    return makeInstance(accountId, typeId, ext, displayName, fields, Json {}, "project", projectId)
+}
+
+export func mapProject(accountId: string, p: Json, baseUrl: string, region: string) Json {
+    id := p.text("id")
+    displayName := p.text("name") != "" ? p.text("name") : id
+    fields := Json {
+        name: p.get("name"),
+        timezone: p.get("timezone"),
+        ingestedEvent: p.flag("ingested_event"),
+        isDemo: p.flag("is_demo"),
+        projectId: id,
+        region
+    }
+    outputs := Json {
+        projectApiKey: p.text("api_token"),
+        apiHost: baseUrl,
+        projectId: id
+    }
+    return makeInstance(accountId, "project", id, displayName, fields, outputs, "", "")
+}
+
+export func mapMember(accountId: string, m: Json) Json {
+    user := m.get("user")
+    uuid := user.text("uuid")
+    id := uuid != "" ? uuid : m.text("id")
+    first := user.text("first_name")
+    last := user.text("last_name")
+    var nameParts: string[] = []
+    if first != "" { nameParts.push(first) }
+    if last != "" { nameParts.push(last) }
+    fullName := join(nameParts, " ")
+    email := user.text("email")
+    displayName := fullName != "" ? fullName : (email != "" ? email : id)
+    levelVal := m.get("level")
+    levelStr := levelVal.kind() == "number" ? levelLabel(levelVal.asNum()) : levelVal.asText()
+    fields := Json {
+        level: levelStr,
+        email,
+        name: fullName,
+        twoFactor: m.flag("is_2fa_enabled"),
+        lastLogin: m.get("last_login"),
+        joinedAt: m.get("joined_at")
+    }
+    return makeInstance(accountId, "member", id, displayName, fields, Json {}, "", "")
+}
+
+export func productUsage(products: Json) Json {
+    var out = Json {}
+    if products.kind() != "array" { return out }
+    tracked := [
+        Json { pType: "product_analytics", usedKey: "eventsUsed", limitKey: "eventsLimit" },
+        Json { pType: "session_replay", usedKey: "recordingsUsed", limitKey: "recordingsLimit" },
+        Json { pType: "feature_flags", usedKey: "flagRequestsUsed", limitKey: "flagRequestsLimit" },
+        Json { pType: "error_tracking", usedKey: "exceptionsUsed", limitKey: "exceptionsLimit" },
+        Json { pType: "surveys", usedKey: "surveyResponsesUsed", limitKey: "surveyResponsesLimit" }
+    ]
+    rows := products.list()
+    for spec in tracked {
+        pType := spec.text("pType")
+        usedKey := spec.text("usedKey")
+        limitKey := spec.text("limitKey")
+        for prod in rows {
+            if prod.text("type") != pType { continue }
+            used := prod.get("current_usage")
+            limit := prod.get("usage_limit")
+            if used.kind() == "number" && finite(used.asNum()) {
+                out = out.set(usedKey, jsonValue(used.asNum()))
+            }
+            if limit.kind() == "number" && finite(limit.asNum()) {
+                out = out.set(limitKey, jsonValue(limit.asNum()))
+            }
+            break
+        }
+    }
+    return out
+}

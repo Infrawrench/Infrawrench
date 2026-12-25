@@ -1,0 +1,461 @@
+import { Dict, compareText, dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { fixed, floor, max, min, parseNumber } from "std/math"
+import { contains, join, len, replace, startsWith, substring } from "std/str"
+import { jsonValue } from "std/json"
+import { readCosts, readOnly, rowMatchesSingleFilter, viewOf } from "./cost_rows"
+import { FoundRows, findRows } from "./found"
+import { dayMillis, dayPlus, savedWindow } from "./ranges"
+import { nowUnix } from "./store"
+import { RouteContext } from "./types"
+
+// What Kubernetes clusters spent and how much of it was used, from the cost
+// rows the Kubernetes plugin writes. Nothing computed is stored.
+
+const PLUGIN = "kubernetes"
+const DAY_MS = 86400000
+const EPSILON = 0.000000001
+const MOST_VALUES = 500
+const MOST_KEYS = 1000
+
+func categories() string[] { return ["cpu", "memory", "gpu", "storage", "network", "control_plane", "compute"] }
+
+func states() string[] { return ["used", "unused", "unmeasured", "idle", "overhead"] }
+
+struct K8sRow {
+    bucket: string
+    group: string
+    accountId: string
+    category: string
+    state: string
+    amount: number
+}
+
+struct K8sKind {
+    category: string
+    state: string
+    legacy: bool
+}
+
+// Rows written before the two tags existed are placed by their service alone.
+func kindOf(service: string, resource: string, usage: string) K8sKind {
+    known := includes(categories(), resource)
+    told := includes(states(), usage)
+    var category = resource
+    if !known {
+        category = "compute"
+        if includes(["kubernetes-gpu", "kubernetes-gpu-idle"], service) { category = "gpu" }
+        if includes(["kubernetes-storage", "kubernetes-storage-idle"], service) { category = "storage" }
+        if service == "kubernetes-load-balancer" { category = "network" }
+        if service == "kubernetes-control-plane" { category = "control_plane" }
+    }
+    var state = usage
+    if !told {
+        state = "unmeasured"
+        if includes(["kubernetes-idle", "kubernetes-gpu-idle", "kubernetes-storage-idle"], service) { state = "idle" }
+        if includes(["kubernetes-system-reserved", "kubernetes-control-plane"], service) { state = "overhead" }
+        if includes(["kubernetes-storage", "kubernetes-load-balancer"], service) { state = "used" }
+    }
+    return K8sKind { category, state, legacy: !known || !told }
+}
+
+func bucketOf(day: string, granularity: string) string {
+    if granularity == "month" { return substring(day, 0, 7) + "-01" }
+    // 1 January 1970 was a Thursday; weeks start on Monday.
+    return granularity == "week" ? dayPlus(day, 0 - (floor(dayMillis(day) / DAY_MS) + 3) % 7) : day
+}
+
+func bucketsOf(first: string, last: string, granularity: string) string[] {
+    var out: string[] = []
+    var day = first
+    for compareText(day, last) <= 0 && out.length < 4000 {
+        bucket := bucketOf(day, granularity)
+        if out.length == 0 || out[out.length - 1] != bucket { out.push(bucket) }
+        day = dayPlus(day, 1)
+    }
+    return out
+}
+
+// A workload is named with its namespace, so two `web`s stay apart.
+func groupOf(row: Json, config: Json, category: string) string {
+    tags := row.get("tags")
+    by := config.text("groupBy")
+    if by == "category" { return category }
+    if by == "cluster" { return row.text("accountId") }
+    if by == "label" { return tags.text(config.text("groupByLabelKey")) }
+    if by != "workload" { return tags.text(by) }
+    if tags.text("namespace") == "" || tags.text("workload") == "" { return "" }
+    return tags.text("namespace") + "/" + tags.text("workload_kind") + "/" + tags.text("workload")
+}
+
+// ---------------------------------------------------------------------------
+// Adding up
+// ---------------------------------------------------------------------------
+
+// Amounts by state, for each category and each bucket of one group.
+struct K8sTally {
+    kind: string
+    byCategory: Dict<number[]>
+    byBucket: Dict<number[]>
+}
+
+func freshTally(kind: string) K8sTally { return K8sTally { kind, byCategory: dict<number[]>(), byBucket: dict<number[]>() } }
+
+func addTo(held: Dict<number[]>, key: string, amounts: number[]) {
+    before := held.getOr(key, [0, 0, 0, 0, 0])
+    var sum: number[] = []
+    for i, n := range before { sum.push(n + amounts[i]) }
+    held.put(key, sum)
+}
+
+func bump(groups: Dict<K8sTally>, key: string, kind: string, row: K8sRow, amount: number) {
+    if !groups.has(key) { groups.put(key, freshTally(kind)) }
+    tally := groups.getOr(key, freshTally(kind))
+    var amounts: number[] = []
+    for state in states() { amounts.push(state == row.state ? amount : 0) }
+    addTo(tally.byCategory, row.category, amounts)
+    addTo(tally.byBucket, row.bucket, amounts)
+}
+
+func within01(n: number) Json { return jsonValue(min(1, max(0, n))) }
+
+func figures(amounts: number[], basis: string) Json {
+    used := amounts[0]
+    measured := used + amounts[1]
+    allocated := measured + amounts[2]
+    total := allocated + amounts[3] + amounts[4]
+    // Of the whole cluster, or of what workloads asked for.
+    universe := basis == "allocated" ? allocated : total
+    known := basis == "allocated" ? measured : total - amounts[2]
+    return Json {
+        total,
+        used,
+        unused: amounts[1],
+        unmeasured: amounts[2],
+        idle: amounts[3],
+        overhead: amounts[4],
+        allocated,
+        efficiency: known <= EPSILON ? jsonValue(null) : within01(used / known),
+        measuredShare: universe <= EPSILON ? jsonValue(null) : within01(known / universe)
+    }
+}
+
+func categoryFigures(held: Dict<number[]>, basis: string) Json[] {
+    var out: Json[] = []
+    for category in categories() {
+        if held.has(category) { out.push(Json { category, figures: figures(held.getOr(category, []), basis) }) }
+    }
+    return out
+}
+
+func points(held: Dict<number[]>, basis: string) Json[] {
+    var out: Json[] = []
+    for bucket in sorted(held.keys(), compareText) { out.push(Json { bucket }.merge(figures(held.getOr(bucket, []), basis))) }
+    return out
+}
+
+func slotOf(row: K8sRow) string { return row.accountId + " " + row.bucket }
+
+// Idle and overhead have no group of their own. Spread, each cluster's share
+// goes to what ran in that cluster in that period, by what it was allocated.
+func grouped(rows: K8sRow[], spread: bool) Dict<K8sTally> {
+    groups := dict<K8sTally>()
+    var unassigned: K8sRow[] = []
+    weights := dict<Dict<number> >()
+    for row in rows {
+        shared := row.state == "idle" || row.state == "overhead"
+        if row.group != "" {
+            bump(groups, "=" + row.group, "group", row, row.amount)
+            if spread && !shared {
+                if !weights.has(slotOf(row)) { weights.put(slotOf(row), dict<number>()) }
+                slot := weights.getOr(slotOf(row), dict<number>())
+                slot.put(row.group, slot.getOr(row.group, 0) + row.amount)
+            }
+        } else if shared {
+            unassigned.push(row)
+        } else {
+            bump(groups, "unattributed", "unattributed", row, row.amount)
+        }
+    }
+    for row in unassigned {
+        slot := weights.getOr(slotOf(row), dict<number>())
+        var total = 0
+        for group in slot.keys() { total = total + slot.getOr(group, 0) }
+        // Nobody to share it with: it stays a row of its own.
+        if total <= EPSILON { bump(groups, row.state, row.state, row, row.amount) }
+        else { for group in slot.keys() { bump(groups, "=" + group, "group", row, row.amount * slot.getOr(group, 0) / total) } }
+    }
+    return groups
+}
+
+func rank(kind: string) number {
+    for i, k := range ["group", "unattributed", "idle", "overhead"] { if k == kind { return i } }
+    return 4
+}
+
+func kindLabel(kind: string) string {
+    if kind == "idle" { return "Idle capacity" }
+    return kind == "overhead" ? "Cluster overhead" : "(no value)"
+}
+
+func currencyResult(currency: string, rows: K8sRow[], config: Json, names: Dict<string>) Json {
+    basis := config.text("basis")
+    groups := grouped(rows, config.text("idle") == "spread")
+    all := freshTally("total")
+    var total = [0, 0, 0, 0, 0]
+    var out: Json[] = []
+    for key in groups.keys() {
+        tally := groups.getOr(key, freshTally(""))
+        own := dict<number[]>()
+        for category in tally.byCategory.keys() {
+            addTo(own, "", tally.byCategory.getOr(category, []))
+            addTo(all.byCategory, category, tally.byCategory.getOr(category, []))
+        }
+        for bucket in tally.byBucket.keys() { addTo(all.byBucket, bucket, tally.byBucket.getOr(bucket, [])) }
+        amounts := own.getOr("", [0, 0, 0, 0, 0])
+        var sum: number[] = []
+        for i, n := range total { sum.push(n + amounts[i]) }
+        total = sum
+        real := tally.kind == "group"
+        shown := real ? substring(key, 1, len(key)) : "__" + tally.kind + "__"
+        out.push(Json {
+            key: shown,
+            kind: tally.kind,
+            label: real ? names.getOr(shown, shown) : kindLabel(tally.kind),
+            figures: figures(amounts, basis),
+            categories: categoryFigures(tally.byCategory, basis),
+            points: points(tally.byBucket, basis)
+        })
+    }
+    return Json {
+        currency,
+        totals: figures(total, basis),
+        categories: categoryFigures(all.byCategory, basis),
+        points: points(all.byBucket, basis),
+        rows: sorted(out, (a: Json, b: Json) => {
+            if a.text("kind") != b.text("kind") { return rank(a.text("kind")) - rank(b.text("kind")) }
+            more := b.get("figures").num("total") - a.get("figures").num("total")
+            return more != 0 ? more : compareLabels(a.text("label"), b.text("label"))
+        })
+    }
+}
+
+export struct EfficiencyRun {
+    result: Json
+    problem: string
+}
+
+// `rows` are cost rows of the Kubernetes plugin inside the window.
+func efficiencyOf(rows: Json[], config: Json, first: string, last: string, names: Dict<string>) Json {
+    var wanted: string[] = []
+    for c in config.rows("categories") { wanted.push(c.asText()) }
+    granularity := config.text("granularity")
+    byCurrency := dict<K8sRow[]>()
+    var legacy = false
+    for row in rows {
+        amount := row.num("amount")
+        if amount == 0 { continue }
+        tags := row.get("tags")
+        kind := kindOf(row.text("service"), tags.text("k8s_resource"), tags.text("k8s_usage"))
+        if wanted.length > 0 && !includes(wanted, kind.category) { continue }
+        if kind.legacy { legacy = true }
+        currency := row.text("currency")
+        byCurrency.append(currency, K8sRow {
+            bucket: bucketOf(row.text("date"), granularity),
+            group: groupOf(row, config, kind.category),
+            accountId: row.text("accountId"),
+            category: kind.category,
+            state: kind.state,
+            amount
+        })
+    }
+    var currencies: Json[] = []
+    for currency in sorted(byCurrency.keys(), compareLabels) { currencies.push(currencyResult(currency, byCurrency.getOr(currency, []), config, names)) }
+    out := Json {
+        "from": first,
+        to: last,
+        granularity,
+        groupBy: config.text("groupBy"),
+        idle: config.text("idle"),
+        basis: config.text("basis"),
+        buckets: bucketsOf(first, last, granularity),
+        currencies,
+        includesLegacyRows: legacy
+    }
+    return config.text("groupBy") == "label" ? out.set("groupByLabelKey", config.get("groupByLabelKey")) : out
+}
+
+func clustersOf(ctx: RouteContext, orgId: string) FoundRows {
+    return findRows(ctx.db, "SELECT id, display_name FROM accounts WHERE organization_id = $1 AND plugin_id = $2", [jsonValue(orgId), jsonValue(PLUGIN)])
+}
+
+export func runEfficiency(ctx: RouteContext, orgId: string, config: Json) EfficiencyRun {
+    window := savedWindow(config.get("dateRange"), nowUnix(ctx))
+    read := readCosts(viewOf(ctx, orgId), window.first, window.last, true)
+    if read.problem != "" { return EfficiencyRun { result: Json {}, problem: read.problem } }
+    var rows: Json[] = []
+    for row in read.rows {
+        if row.text("pluginId") != PLUGIN { continue }
+        var kept = true
+        for f in config.rows("filters") { if !rowMatchesSingleFilter(row, f) { kept = false } }
+        if kept { rows.push(row) }
+    }
+    names := dict<string>()
+    if config.text("groupBy") == "cluster" {
+        clusters := clustersOf(ctx, orgId)
+        if clusters.problem != "" { return EfficiencyRun { result: Json {}, problem: clusters.problem } }
+        for c in clusters.rows { names.put(c.text("id"), c.text("display_name")) }
+    }
+    return EfficiencyRun { result: efficiencyOf(rows, config, window.first, window.last, names), problem: "" }
+}
+
+// ---------------------------------------------------------------------------
+// What the editor's pickers offer
+// ---------------------------------------------------------------------------
+
+func tagGroup(key: string) string {
+    for prefix in ["k8s_node_label", "k8s_pvc_label", "k8s_pod_label"] {
+        if startsWith(key, prefix + ":") && len(key) > len(prefix) + 1 { return prefix }
+    }
+    own := ["node_pool", "capacity_type", "instance_type", "zone", "namespace", "workload", "workload_kind", "storage_class", "gpu_model", "k8s_resource", "k8s_usage"]
+    return includes(own, key) ? "k8s" : "tag"
+}
+
+func offered(values: Dict<bool>, most: number) string[] {
+    var out: string[] = []
+    for value in sorted(values.keys(), compareLabels) { if value != "" && out.length < most { out.push(value) } }
+    return out
+}
+
+export func efficiencyOptions(ctx: RouteContext, orgId: string) EfficiencyRun {
+    clusters := clustersOf(ctx, orgId)
+    read := readOnly(viewOf(ctx, orgId), ["plugin_id", "region", "tags"], "", "", "plugin_id", [PLUGIN])
+    problem := clusters.problem != "" ? clusters.problem : read.problem
+    if problem != "" { return EfficiencyRun { result: Json {}, problem } }
+    var named: Json[] = []
+    for c in clusters.rows { named.push(Json { id: c.text("id"), name: c.text("display_name") }) }
+    regions := dict<bool>()
+    namespaces := dict<bool>()
+    pools := dict<bool>()
+    keys := dict<bool>()
+    for row in read.rows {
+        if row.text("pluginId") != PLUGIN { continue }
+        regions.put(row.text("region"), true)
+        namespaces.put(row.get("tags").text("namespace"), true)
+        pools.put(row.get("tags").text("node_pool"), true)
+        for key in row.get("tags").keys() { keys.put(key, true) }
+    }
+    var labelKeys: Json[] = []
+    tags := offered(keys, MOST_KEYS)
+    for group in ["tag", "k8s", "k8s_pod_label", "k8s_node_label", "k8s_pvc_label"] {
+        var held: Json[] = []
+        for key in tags {
+            // The report reads these itself; nobody groups by them.
+            if tagGroup(key) != group || includes(["k8s_resource", "k8s_usage", "system"], key) { continue }
+            held.push(Json { key, group, name: startsWith(group, "k8s_") ? substring(key, len(group) + 1, len(key)) : key })
+        }
+        if held.length > 0 { labelKeys.push(Json { group, keys: sorted(held, (a: Json, b: Json) => compareLabels(a.text("name"), b.text("name"))) }) }
+    }
+    return EfficiencyRun {
+        result: Json {
+            clusters: sorted(named, (a: Json, b: Json) => compareLabels(a.text("name"), b.text("name"))),
+            regions: offered(regions, MOST_VALUES),
+            namespaces: offered(namespaces, MOST_VALUES),
+            nodePools: offered(pools, MOST_VALUES),
+            labelKeys
+        },
+        problem: ""
+    }
+}
+
+export func efficiencyValues(ctx: RouteContext, orgId: string, tagKey: string) EfficiencyRun {
+    read := readOnly(viewOf(ctx, orgId), ["plugin_id", "tags"], "", "", "plugin_id", [PLUGIN])
+    values := dict<bool>()
+    for row in read.rows { if row.text("pluginId") == PLUGIN { values.put(row.get("tags").text(tagKey), true) } }
+    return EfficiencyRun { result: Json { values: offered(values, MOST_VALUES) }, problem: read.problem }
+}
+
+// ---------------------------------------------------------------------------
+// As a file
+// ---------------------------------------------------------------------------
+
+func record(currency: string, period: string, group: string, groupKind: string, category: string, f: Json) Json {
+    out := Json { currency, period, group, groupKind, category }
+    return out.merge(f.dropKey("bucket"))
+}
+
+export func efficiencyRecords(result: Json, perPeriod: bool) Json[] {
+    var out: Json[] = []
+    for block in result.rows("currencies") {
+        currency := block.text("currency")
+        for row in block.rows("rows") {
+            out.push(record(currency, "", row.text("label"), row.text("kind"), "", row.get("figures")))
+            for c in row.rows("categories") { out.push(record(currency, "", row.text("label"), row.text("kind"), c.text("category"), c.get("figures"))) }
+        }
+        out.push(record(currency, "", "Total", "total", "", block.get("totals")))
+        for c in block.rows("categories") { out.push(record(currency, "", "Total", "total", c.text("category"), c.get("figures"))) }
+        if !perPeriod { continue }
+        for row in block.rows("rows") {
+            for p in row.rows("points") { out.push(record(currency, p.text("bucket"), row.text("label"), row.text("kind"), "", p)) }
+        }
+        for p in block.rows("points") { out.push(record(currency, p.text("bucket"), "Total", "total", "", p)) }
+    }
+    return out
+}
+
+func cell(value: Json) string {
+    if value.kind() == "number" { return "" + parseNumber(fixed(value.asNum(), 6)) }
+    if value.kind() != "string" { return "" }
+    text := value.asText()
+    // A spreadsheet would run a label that starts like a formula.
+    safe := text != "" && contains("=+-@\t\r\n", substring(text, 0, 1)) ? "'" + text : text
+    return contains(safe, "\"") || contains(safe, ",") || contains(safe, "\n") || contains(safe, "\r") ? "\"" + replace(safe, "\"", "\"\"") + "\"" : safe
+}
+
+export func efficiencyCsv(records: Json[]) string {
+    var lines = ["currency,period,group,group_kind,category,total,used,unused,unmeasured,idle,overhead,allocated,efficiency,measured_share"]
+    for r in records {
+        var cells: string[] = []
+        for key in ["currency", "period", "group", "groupKind", "category", "total", "used", "unused", "unmeasured", "idle", "overhead", "allocated", "efficiency", "measuredShare"] { cells.push(cell(r.get(key))) }
+        lines.push(join(cells, ","))
+    }
+    return join(lines, "\r\n") + "\r\n"
+}
+
+[cfg(test)]
+mod tests {
+    import { dict } from "std/collections"
+    import { assert, assertEq } from "std/testing"
+
+    func spent(account: string, namespace: string, usage: string, amount: number) Json {
+        return Json { accountId: account, date: "2026-12-10", service: "kubernetes-compute", currency: "USD", amount, tags: Json { namespace, k8s_resource: "cpu", k8s_usage: usage } }
+    }
+
+    func asked(idle: string) Json { return Json { granularity: "week", groupBy: "namespace", idle, basis: "total" } }
+
+    [test]
+    func idle_is_shared_inside_the_cluster_that_paid_for_it() {
+        rows := [spent("a", "web", "used", 30), spent("a", "db", "unused", 10), spent("a", "", "idle", 8), spent("b", "", "idle", 5)]
+        block := efficiencyOf(rows, asked("spread"), "2026-12-08", "2026-12-14", dict<string>()).rows("currencies")[0]
+        shown := block.rows("rows")
+        assertEq(shown.length, 3)
+        assertEq(shown[0].get("figures").num("idle"), 6)
+        assertEq(shown[1].get("figures").num("idle"), 2)
+        // Nothing ran in the other cluster.
+        assertEq(shown[2].text("key"), "__idle__")
+        assertEq(shown[2].get("figures").num("total"), 5)
+        assertEq(block.get("totals").num("total"), 53)
+    }
+
+    [test]
+    func rows_without_the_new_tags_are_placed_by_service() {
+        old := Json { accountId: "a", date: "2026-12-10", service: "kubernetes-gpu-idle", currency: "USD", amount: 4, tags: Json {} }
+        out := efficiencyOf([old], asked("separate"), "2026-12-08", "2026-12-14", dict<string>())
+        assert(out.flag("includesLegacyRows"), "marked")
+        assertEq(out.rows("currencies")[0].rows("categories")[0].text("category"), "gpu")
+        assertEq(out.rows("currencies")[0].get("totals").num("idle"), 4)
+        // 8 December 2026 is a Tuesday.
+        assertEq(out.rows("buckets")[0].asText(), "2026-12-07")
+        assertEq(out.rows("buckets").length, 2)
+    }
+}

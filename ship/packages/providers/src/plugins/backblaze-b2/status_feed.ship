@@ -1,0 +1,91 @@
+import { jsonValue } from "std/json"
+import { len, substring, trim } from "std/str"
+import { finite, min } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { parseStatusFeedXml } from "@infrawrench/ship-plugin-base"
+
+const INCIDENT_ACTIVE_MS = 24 * 60 * 60 * 1000
+const STATUS_PAGE_URL = "https://status.backblaze.com"
+
+func regionsIn(text: string) string[] {
+    var out: string[] = []
+    if testPattern("US West Region", "i", text) { out.push("us-west") }
+    if testPattern("US East Region", "i", text) { out.push("us-east") }
+    if testPattern("EU Central Region", "i", text) { out.push("eu-central") }
+    if testPattern("CA East Region", "i", text) { out.push("ca-east") }
+    return out
+}
+
+func stripScheduledPrefix(title: string) string {
+    matches := findMatches("^scheduled maintenance:\\s*", "i", title).list()
+    if matches.length == 0 { return title }
+    parts := matches[0].list()
+    if parts.length == 0 { return title }
+    prefix := parts[0].asText()
+    return substring(title, len(prefix), len(title))
+}
+
+export func parseB2StatusFeed(body: string, nowMs: number) Json {
+    if !testPattern("<rss[\\s>]", "i", body) && !testPattern("<channel[\\s>]", "i", body) {
+        return Json { ok: false, incidents: [], error: "Backblaze status feed: not an RSS document" }
+    }
+    clockMs := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    var out: Json[] = []
+    for item in parseStatusFeedXml(body) {
+        title := item.text("title")
+        desc := item.text("description")
+        text := title + " " + desc
+        pubStr := item.text("publishedAt")
+        published := pubStr != "" ? isoMillis(pubStr) : -1
+        hasPublished := pubStr != "" && finite(published)
+        maintenance := testPattern("^scheduled maintenance", "i", title)
+        var startedAt = hasPublished ? published : clockMs
+
+        if maintenance {
+            winMatches := findMatches(
+                "maintenance window:\\s*(.+?)\\s+-\\s+(\\w{3}, \\d{1,2} \\w{3} \\d{4} [\\d:]+ [+-]\\d{4})",
+                "i",
+                desc
+            ).list()
+            if winMatches.length == 0 { continue }
+            wParts := winMatches[0].list()
+            if wParts.length < 3 { continue }
+            startMs := isoMillis(trim(wParts[1].asText()))
+            endMs := isoMillis(trim(wParts[2].asText()))
+            if !finite(startMs) || !finite(endMs) || clockMs < startMs || clockMs > endMs { continue }
+            startedAt = startMs
+        } else {
+            if !hasPublished || clockMs - published > INCIDENT_ACTIVE_MS { continue }
+            if testPattern("\\bresolved\\b", "i", desc) { continue }
+        }
+
+        regions := regionsIn(text)
+        impact := maintenance ? "maintenance"
+            : (testPattern("critical|unavailable|outage", "i", text) ? "major" : "minor")
+        linkUrl := item.text("link") != "" ? item.text("link") : STATUS_PAGE_URL
+        var services: string[] = []
+        if testPattern("B2|Storage Pods|bucket", "i", text) {
+            services.push("B2 Cloud Storage")
+        }
+
+        var inc = Json {
+            externalId: item.text("guid"),
+            title: stripScheduledPrefix(title),
+            state: "investigating",
+            impact,
+            url: linkUrl,
+            startedAt: isoFromMillis(startedAt),
+            regions,
+            services
+        }
+        if desc != "" {
+            inc = inc.set("lastUpdateText", jsonValue(substring(desc, 0, min(len(desc), 500))))
+        }
+        if regions.length == 0 {
+            inc = inc.set("providerWide", jsonValue(true))
+        }
+        out.push(inc)
+    }
+    return Json { ok: true, incidents: out, error: "" }
+}

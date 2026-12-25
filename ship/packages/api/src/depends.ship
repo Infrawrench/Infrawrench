@@ -1,0 +1,270 @@
+// What depends on what. An edge is something somebody wired up, a field its
+// provider says points at another resource, a parent and its child, or a field
+// that happens to hold exactly one other resource's identity.
+import { Dict, dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite } from "std/math"
+import { findMatches, testPattern } from "std/regex"
+import { len, split, startsWith, replace, toLower, trim } from "std/str"
+import { ApiServices } from "./types"
+import { namesItself } from "./dns"
+import { rowsOrLog } from "./found"
+import { Item, written } from "./inventory"
+
+const MOST_EDGES = 4000
+// A value this many resources share identifies none of them.
+const MOST_CLAIMS = 64
+const MOST_OF_A_KIND = 4
+// Everyday words that may happen to match a name, and never point at one.
+const WORDS = ["status", "state", "health", "region", "location", "size", "tier", "plan", "class", "type", "kind", "version", "engine", "tags", "labels", "description", "comment", "notes", "instruction", "createdat", "updatedat", "lastseen", "displayname"]
+
+struct Claim {
+    item: Item
+    keys: string[]
+}
+
+func lower(value: string) string { return toLower(trim(value)) }
+
+func tokensOf(value: Json, shortest: number) string[] {
+    var out: string[] = []
+    if value.kind() == "number" {
+        text := written(value)
+        if len(text) >= shortest && testPattern("^-?\\d+$", "", text) { out.push(text) }
+    } else if value.kind() == "string" {
+        whole := lower(value.asText())
+        if whole != "" { out.push(whole) }
+        parts := split(whole, ",")
+        if parts.length > 1 { for part in parts { if trim(part) != "" { out.push(trim(part)) } } }
+    }
+    return out
+}
+
+func claim(index: Dict<Claim[]>, token: string, item: Item, key: string) {
+    if token == "" { return }
+    var none: Claim[] = []
+    held := index.getOr(token, none)
+    var alike = 0
+    for c in held {
+        if c.item.id == item.id {
+            if !includes(c.keys, key) { c.keys.push(key) }
+            return
+        }
+        if c.item.typeId == item.typeId { alike = alike + 1 }
+    }
+    if held.length >= MOST_CLAIMS || alike >= MOST_OF_A_KIND { return }
+    held.push(Claim { item, keys: [key] })
+    index.put(token, held)
+}
+
+// Fields a rule elsewhere looks this resource up by, beyond the usual ones.
+func lookedUpBy(items: Item[]) Dict<bool> {
+    out := dict<bool>()
+    seen := dict<bool>()
+    for item in items {
+        kind := item.pluginId + ":" + item.typeId
+        if seen.has(kind) { continue }
+        seen.put(kind, true)
+        for rule in item.declared.rows("dependsOn") {
+            key := toLower(rule.text("targetKey"))
+            if key == "" || key == "externalid" { continue }
+            plugin := rule.text("targetPluginId") != "" ? rule.text("targetPluginId") : item.pluginId
+            out.put(plugin + ":" + rule.text("targetTypeId") + ":" + key, true)
+        }
+    }
+    return out
+}
+
+func identities(items: Item[]) Dict<Claim[]> {
+    extra := lookedUpBy(items)
+    index := dict<Claim[]>()
+    for item in items {
+        claim(index, lower(item.externalId), item, "externalId")
+        for bag in [item.fields, item.outputs] {
+            if bag.kind() != "object" { continue }
+            for key in bag.keys() {
+                low := toLower(key)
+                if !namesItself(low) && !extra.has(item.pluginId + "::" + low) && !extra.has(item.pluginId + ":" + item.typeId + ":" + low) { continue }
+                for token in tokensOf(bag.get(key), 1) { claim(index, token, item, key) }
+            }
+        }
+    }
+    return index
+}
+
+// "{project}/{name}" filled in from a resource's own fields. One placeholder
+// may hold a list, giving a value for each; anything missing gives none.
+func composed(template: string, bag: Json) string[] {
+    var out: string[] = [template]
+    var none: string[] = []
+    var lists = 0
+    done := dict<bool>()
+    for found in findMatches("\\{([^{}]+)\\}", "", template).list() {
+        key := trim(found.at(1).asText())
+        if done.has(found.at(0).asText()) { continue }
+        done.put(found.at(0).asText(), true)
+        value := bag.get(key)
+        var parts: string[] = []
+        if value.kind() == "string" {
+            for p in split(value.asText(), ",") { if trim(p) != "" { parts.push(trim(p)) } }
+        } else if value.kind() == "number" && finite(value.asNum()) { parts.push(written(value)) }
+        if parts.length == 0 { return none }
+        if parts.length > 1 { lists = lists + 1 }
+        if lists > 1 { return none }
+        var next: string[] = []
+        for text in out { for p in parts { next.push(replace(text, found.at(0).asText(), p)) } }
+        out = next
+    }
+    return out
+}
+
+func holdsKey(keys: string[], wanted: string) bool {
+    for k in keys { if toLower(k) == wanted { return true } }
+    return false
+}
+
+// The one resource a declared rule means, preferring its own account. "" when
+// there is none, or no telling which.
+func meant(claims: Claim[], rule: Json, item: Item) string {
+    plugin := rule.text("targetPluginId") != "" ? rule.text("targetPluginId") : item.pluginId
+    wanted := rule.text("targetKey") != "" ? toLower(rule.text("targetKey")) : "externalid"
+    var any: string[] = []
+    var near: string[] = []
+    for c in claims {
+        if c.item.id == item.id || !holdsKey(c.keys, wanted) { continue }
+        if rule.text("targetTypeId") != "" && c.item.typeId != rule.text("targetTypeId") { continue }
+        if c.item.pluginId != plugin { continue }
+        any.push(c.item.id)
+        if c.item.accountId == item.accountId { near.push(c.item.id) }
+    }
+    if any.length == 1 { return any[0] }
+    return near.length == 1 ? near[0] : ""
+}
+
+export struct Edges {
+    list: Json[]
+    truncated: bool
+}
+
+// `wired` holds the edges already known. With a focus, only edges touching it.
+export func inferEdges(items: Item[], wired: Json[], focus: string) Edges {
+    index := identities(items)
+    here := dict<bool>()
+    for item in items { here.put(item.id, true) }
+    seen := dict<bool>()
+    for e in wired { seen.put(e.text("consumerResourceId") + " " + e.text("providerResourceId"), true) }
+    found := Edges { list: [], truncated: false }
+    add := (consumer: string, key: string, provider: string, output: string, kind: string, label: string) => {
+        pair := consumer + " " + provider
+        if consumer == provider || seen.has(pair) { return }
+        if focus != "" && consumer != focus && provider != focus { return }
+        seen.put(pair, true)
+        if found.list.length >= MOST_EDGES {
+            found.truncated = true
+            return
+        }
+        edge := Json { consumerResourceId: consumer, consumerFieldKey: key, providerResourceId: provider, providerOutputKey: output, kind }
+        found.list.push(label != "" ? edge.set("label", jsonValue(label)) : edge)
+    }
+    var none: Claim[] = []
+    declared := dict<bool>()
+    for item in items {
+        for rule in item.declared.rows("dependsOn") {
+            outward := rule.text("from") == "outputs"
+            bag := outward ? item.outputs : item.fields
+            key := rule.text("fieldKey")
+            if !outward { declared.put(item.id + "|" + key, true) }
+            values := rule.text("matchTemplate") != "" ? composed(rule.text("matchTemplate"), bag) : tokensOf(bag.get(key), 1)
+            for value in values {
+                target := meant(index.getOr(lower(value), none), rule, item)
+                if target != "" { add(item.id, key, target, rule.text("targetKey") != "" ? rule.text("targetKey") : "externalId", "declared", rule.text("label")) }
+            }
+        }
+    }
+    for item in items { if item.parentId != "" && here.has(item.parentId) { add(item.id, "parent", item.parentId, "id", "containment", "") } }
+    for item in items {
+        if item.fields.kind() != "object" { continue }
+        for key in item.fields.keys() {
+            if includes(WORDS, toLower(key)) || declared.has(item.id + "|" + key) { continue }
+            for token in tokensOf(item.fields.get(key), 7) {
+                if len(token) < 3 { continue }
+                claims := index.getOr(token, none)
+                if claims.length != 1 { continue }
+                target := claims[0]
+                // Between accounts, only something that could not be a plain word.
+                if target.item.accountId != item.accountId && !(len(token) >= 7 && testPattern("[0-9]", "", token) && testPattern("[-.:_/]", "", token)) { continue }
+                add(item.id, key, target.item.id, includes(target.keys, "externalId") ? "externalId" : target.keys[0], "field-match", "")
+            }
+        }
+    }
+    return found
+}
+
+func wiredEdges(services: ApiServices, orgId: string, here: Dict<Item>) Json[] {
+    var rows = rowsOrLog(services.db, "[dependencies]", "SELECT a.consumer_resource_id, a.consumer_field_key, a.provider_resource_id, a.provider_output_key FROM associations a JOIN resources r ON r.id = a.consumer_resource_id WHERE r.organization_id = $1 AND r.deleted_at IS NULL AND a.deleted_at IS NULL", [jsonValue(orgId)])
+    for row in rowsOrLog(services.db, "[dependencies]", "SELECT s.resource_id AS consumer_resource_id, s.field_key AS consumer_field_key, s.source_resource_id AS provider_resource_id, s.source_output_key AS provider_output_key FROM secret_field_states s JOIN resources r ON r.id = s.resource_id WHERE r.organization_id = $1 AND r.deleted_at IS NULL AND s.resolution_kind = 'output-ref'", [jsonValue(orgId)]) { rows.push(row) }
+    var out: Json[] = []
+    seen := dict<bool>()
+    for row in rows {
+        consumer := row.text("consumer_resource_id")
+        provider := row.text("provider_resource_id")
+        if provider == "" || row.text("provider_output_key") == "" || provider == consumer || !here.has(provider) { continue }
+        key := consumer + " " + row.text("consumer_field_key") + " " + provider
+        if seen.has(key) { continue }
+        seen.put(key, true)
+        out.push(Json { consumerResourceId: consumer, consumerFieldKey: row.text("consumer_field_key"), providerResourceId: provider, providerOutputKey: row.text("provider_output_key"), kind: "output-ref" })
+    }
+    return out
+}
+
+export func nodeOf(item: Item, logo: string) Json {
+    return Json {
+        id: item.id, displayName: item.name, pluginId: item.pluginId, pluginDisplayName: item.pluginName, pluginLogoSvg: logo,
+        resourceTypeId: item.typeId, resourceTypeLabel: item.typeName, accountId: item.accountId, accountName: item.accountName
+    }
+}
+
+// `logoOf` gives a provider's logo. With a focus, only what touches it.
+export func dependencyGraph(services: ApiServices, orgId: string, items: Item[], logoOf: (pluginId: string) => string, focus: string) Json {
+    here := dict<Item>()
+    for item in items { here.put(item.id, item) }
+    var edges: Json[] = []
+    wired := wiredEdges(services, orgId, here)
+    for e in wired { if focus == "" || e.text("consumerResourceId") == focus || e.text("providerResourceId") == focus { edges.push(e) } }
+    inferred := inferEdges(items, wired, focus)
+    for e in inferred.list { edges.push(e) }
+    var nodes: Json[] = []
+    shown := dict<bool>()
+    for e in edges {
+        for id in [e.text("consumerResourceId"), e.text("providerResourceId")] {
+            if shown.has(id) || !here.has(id) { continue }
+            shown.put(id, true)
+            for item in [here.getOr(id, items[0])] { nodes.push(nodeOf(item, logoOf(item.pluginId))) }
+        }
+    }
+    return Json { nodes: jsonValue(nodes), edges: jsonValue(edges), truncated: inferred.truncated }
+}
+
+[cfg(test)]
+mod tests {
+    import { inferEdges } from "./depends"
+    import { Item } from "./inventory"
+    import { assertEq } from "std/testing"
+
+    func thing(id: string, accountId: string, declared: Json, fields: Json) Item {
+        return Item { id, pluginId: "p", pluginName: "P", typeId: declared.text("t"), typeName: "T", declared, accountId, accountName: "A", connected: true, name: id, externalId: "ext-" + id, parentId: "", fields, outputs: Json {} }
+    }
+
+    [test]
+    func a_declared_rule_beats_a_lucky_match() {
+        vm := Json { t: "vm", dependsOn: [Json { fieldKey: "network", targetTypeId: "net", targetKey: "ref", label: "in network" }] }
+        net := Json { t: "net" }
+        items := [thing("vm1", "a", vm, Json { network: "prod", image: "ext-img" }), thing("net1", "a", net, Json { ref: "prod" }), thing("net2", "b", net, Json { ref: "prod" }), thing("img", "a", Json { t: "img" }, Json { size: "ext-vm1" })]
+        found := inferEdges(items, [], "").list
+        assertEq(found.length, 2)
+        assertEq(found[0].text("providerResourceId"), "net1")
+        assertEq(found[0].text("label"), "in network")
+        assertEq(found[1].text("providerResourceId"), "img")
+        assertEq(found[1].text("kind"), "field-match")
+        assertEq(inferEdges(items, [], "net1").list.length, 1)
+    }
+}

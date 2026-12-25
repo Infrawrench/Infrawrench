@@ -1,0 +1,81 @@
+import { readJson } from "std/json"
+import { trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { importPeerYaml } from "@infrawrench/ship-providers/live/peers"
+import { orgRequest } from "../organization"
+import { primary, secondary } from "../services/form"
+import { chooseYaml } from "./yamlFile"
+
+const EXAMPLE = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: example\n  namespace: default\ndata:\n  key: value"
+
+func applied(org: string, token: string, target: Json, yaml: string) Json {
+    if org == "" { return importPeerYaml(target.merge(Json { path: localAccountDbPath(), yaml })) }
+    return readJson(orgRequest(org, token, "POST", "/resources/" + encodeUrlComponent(target.text("peerPluginId")) + "/import-yaml",
+        Json { accountId: target.get("accountId"), parentResourceId: target.get("resourceId"), yaml }.encode()))
+}
+
+// Documents to apply to a cluster. `target` is {accountId, resourceId, peerPluginId}
+// and, for an account of this computer, what else finds the cluster.
+export func ImportYaml(org: string, token: string, instance: string, target: string, changeBusy: (busy: bool) => void, close: () => void) {
+    var current = ""
+    var yaml = ""
+    var busy = false
+    var problem = ""
+    var done = ""
+    if current != instance {
+        current = instance
+        yaml = ""
+        busy = false
+        problem = ""
+        done = ""
+    }
+    load := () => {
+        mine := instance
+        spawn (() => {
+            chosen := chooseYaml()
+            if current != mine || busy { return }
+            problem = chosen.problem
+            if chosen.text != "" { yaml = chosen.text }
+        })()
+    }
+    apply := () => {
+        if busy || trim(yaml) == "" { return }
+        mine := instance
+        busy = true
+        problem = ""
+        done = ""
+        changeBusy(true)
+        spawn (() => {
+            reply := applied(org, token, readJson(target), yaml)
+            if current != mine { return }
+            busy = false
+            changeBusy(false)
+            if reply.get("applied").kind() == "number" {
+                count := reply.num("applied")
+                done = "Applied " + count + (count == 1 ? " document." : " documents.")
+            } else { problem = reply.text("error") == "" ? "YAML import failed" : reply.text("error") }
+        })()
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel="Import YAML" class="absolute inset-0 z-40 bg-black/60 flex items-center justify-center p-6">
+            <div class="w-full max-w-[900px] h-full max-h-[700px] overflow-hidden rounded-xl border border-border-strong bg-surface flex flex-col">
+                <div class="shrink-0 flex items-center justify-between border-b border-border px-4 py-3">
+                    <h2 class="text-sm font-semibold text-on-surface">Import YAML</h2>
+                    <button ariaLabel="Close" disabled={busy} class="p-1 rounded text-on-surface-muted hover:text-on-surface disabled:opacity-50" onClick={() => { close() }}><icon name="close" class="size-4" /></button>
+                </div>
+                <div class="shrink-0 flex items-center gap-2 px-4 py-2 border-b border-border">
+                    <button disabled={busy} class="px-2.5 py-1 rounded-lg border border-border-strong bg-surface-overlay text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50" onClick={() => { load() }}>Load from file</button>
+                    <span class="text-xs text-on-surface-muted">Multi-document YAML supported (separate with ---).</span>
+                </div>
+                <textarea ariaLabel="YAML content" autoFocus spellCheck="false" disabled={busy} placeholder={EXAMPLE} value={yaml} class="flex-1 min-h-0 w-full resize-none bg-surface-sunken text-on-surface font-mono text-xs px-4 py-3 disabled:opacity-50" onInput={(v: string) => { yaml = v }} />
+                {problem != "" ? <span role="alert" class="shrink-0 px-4 py-2 border-t border-border text-xs text-danger whitespace-pre-wrap">{problem}</span> : null}
+                {done != "" ? <span role="status" class="shrink-0 px-4 py-2 border-t border-border text-xs text-success">{done}</span> : null}
+                <div class="shrink-0 flex justify-end gap-2 border-t border-border px-4 py-3">
+                    <button class={secondary()} disabled={busy} onClick={() => { close() }}>{done != "" ? "Close" : "Cancel"}</button>
+                    <button class={primary()} disabled={busy || trim(yaml) == ""} onClick={() => { apply() }}>{busy ? "Applying…" : "Apply"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

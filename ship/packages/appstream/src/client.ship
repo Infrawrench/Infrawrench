@@ -1,0 +1,302 @@
+import { Bytes } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import { round } from "std/math"
+import { startsWith } from "std/str"
+import { awaitOneshotTimeout, oneshot, Oneshot } from "std/sync"
+import { now } from "std/time"
+import { InputEvent, encodeInput } from "./input"
+import { Picture, decodePicture } from "./pixels"
+import { Sound, decodeSound } from "./audio"
+import { Frame, FrameReader, clipFrame, controlFrame, decodeClip, frameReader, inputFrame, nextFrame, pushFrames, readable } from "./wire"
+
+// Our side of a session with the program that runs applications on a host.
+// How the bytes travel is somebody else's business.
+
+const PROTOCOL = 1
+const WAIT = "wait"
+
+export struct ClientEvents {
+    send: (data: Bytes) => void
+    // Asks for the connection to be closed.
+    hangUp: () => void
+    ready: () => void
+    apps: (found: Json[], complete: bool) => void
+    // A window opened, or its title or icon changed.
+    window: (row: Json) => void
+    // `reason` is "crashed" when the application fell over.
+    gone: (windowId: number, reason: string) => void
+    // The host sends the next picture once this one is said to be drawn, which
+    // is when this returns.
+    picture: async (windowId: number, picture: Picture) => void
+    cursor: (windowId: number, shape: string) => void
+    clipboard: (mimeType: string, data: Bytes) => void
+    sound: (sound: Sound) => void
+    // How one launch went. A failure leaves everything else running.
+    launched: (fine: bool, message: string) => void
+    problem: (message: string) => void
+}
+
+struct Asking {
+    id: number
+    answer: Oneshot
+}
+
+export struct AppClient {
+    events: ClientEvents
+    reader: FrameReader
+    // {windowId, title, width, height, appId?, icon?, parentWindowId?}
+    windows: Json[]
+    ready: bool
+    closed: bool
+    sessionId: string
+    canReadTrees: bool
+    hasSound: bool
+    // What was said before the host greeted us; it refuses anything earlier.
+    early: Json[]
+    asking: Asking[]
+    asked: number
+    reading: bool
+}
+
+export func startClient(events: ClientEvents, caps: Json, ratio: number) AppClient {
+    var windows: Json[] = []
+    var early: Json[] = []
+    var asking: Asking[] = []
+    client := AppClient { events, reader: frameReader(), windows, ready: false, closed: false, sessionId: "", canReadTrees: false, hasSound: false, early, asking, asked: 0, reading: false }
+    events.send(controlFrame(Json { "type": "hello", protocol: PROTOCOL, caps, devicePixelRatio: ratio }))
+    return client
+}
+
+export func tell(client: AppClient, message: Json) void {
+    if client.closed { return }
+    if client.ready { client.events.send(controlFrame(message)) } else { client.early.push(message) }
+}
+
+export func sendInput(client: AppClient, windowId: number, events: InputEvent[]) void {
+    if events.length > 0 && client.ready && !client.closed { client.events.send(inputFrame(windowId, encodeInput(events))) }
+}
+
+export func offerClip(client: AppClient, mimeType: string, data: Bytes) void {
+    if client.ready && !client.closed { client.events.send(clipFrame(mimeType, data)) }
+}
+
+export func windowOf(client: AppClient, windowId: number) Json {
+    for row in client.windows { if row.num("windowId") == windowId { return row } }
+    return jsonValue(null)
+}
+
+func answerAll(client: AppClient, reason: string) void {
+    waiting := client.asking
+    client.asking = []
+    for entry in waiting { entry.answer.resolve(Json { "error": reason }) }
+}
+
+// The connection is gone.
+export func clientEnded(client: AppClient) void {
+    client.closed = true
+    answerAll(client, "session closed")
+}
+
+export func hangUp(client: AppClient) void {
+    clientEnded(client)
+    client.events.hangUp()
+}
+
+// What a window's application tells a screen reader: {tree, caveat?} or {error}.
+export func askTree(client: AppClient, windowId: number, ms: number) Json {
+    if client.closed { return Json { "error": "session closed" } }
+    if client.ready && !client.canReadTrees { return Json { "error": "this host does not expose accessibility trees" } }
+    client.asked = client.asked + 1
+    id := client.asked
+    answer := oneshot()
+    client.asking.push(Asking { id, answer })
+    tell(client, Json { "type": "a11yTree", windowId, requestId: id })
+    got := awaitOneshotTimeout(answer, ms)
+    settle(client, id, got)
+    return got.present() ? got : Json { "error": "accessibility request timed out" }
+}
+
+func settle(client: AppClient, id: number, value: Json) void {
+    var rest: Asking[] = []
+    for entry in client.asking { if entry.id == id { entry.answer.resolve(value) } else { rest.push(entry) } }
+    client.asking = rest
+}
+
+func copied(message: Json, keys: string[], onto: Json) Json {
+    var out = onto
+    for key in keys { if message.get(key).exists() { out = out.set(key, message.get(key)) } }
+    return out
+}
+
+func keepWindow(client: AppClient, row: Json) void {
+    var rows: Json[] = []
+    var found = false
+    for old in client.windows {
+        same := old.num("windowId") == row.num("windowId")
+        rows.push(same ? row : old)
+        found = found || same
+    }
+    if !found { rows.push(row) }
+    client.windows = rows
+    client.events.window(row)
+}
+
+func heard(client: AppClient, message: Json) void {
+    events := client.events
+    kind := message.text("type")
+    windowId := message.num("windowId")
+    if kind == "welcome" {
+        if message.num("protocol") != PROTOCOL {
+            events.problem("host speaks protocol " + message.num("protocol") + ", this client speaks " + PROTOCOL)
+            hangUp(client)
+            return
+        }
+        client.ready = true
+        client.sessionId = message.text("sessionId")
+        client.canReadTrees = message.get("caps").flag("a11y")
+        client.hasSound = message.get("caps").flag("audio")
+        early := client.early
+        client.early = []
+        for entry in early { tell(client, entry) }
+        events.ready()
+    } else if kind == "apps" { events.apps(message.rows("apps"), message.flag("complete")) } else if kind == "windowOpen" {
+        keepWindow(client, copied(message, ["windowId", "title", "width", "height", "appId", "icon", "parentWindowId"], Json {}))
+    } else if kind == "windowMeta" {
+        old := windowOf(client, windowId)
+        if old.present() { keepWindow(client, copied(message, ["title", "appId", "icon"], old)) }
+    } else if kind == "windowClose" {
+        var rest: Json[] = []
+        for row in client.windows { if row.num("windowId") != windowId { rest.push(row) } }
+        client.windows = rest
+        events.gone(windowId, message.text("reason"))
+    } else if kind == "cursor" { events.cursor(windowId, message.text("shape")) } else if kind == "launchResult" {
+        events.launched(message.flag("ok"), message.text("message"))
+    } else if kind == "error" {
+        // These two are about one launch; the session is fine.
+        code := message.text("code")
+        if code == "unknownApp" || code == "launchFailed" { events.launched(false, message.text("message")) } else { events.problem(message.text("message")) }
+    } else if kind == "clipboardOffer" {
+        // Fetched now, so that a paste doesn't have to wait. Text only: a
+        // picture would be megabytes nobody asked for.
+        for mimeType in message.rows("mimeTypes") {
+            if startsWith(mimeType.asText(), "text/plain") {
+                tell(client, Json { "type": "clipboardRequest", mimeType })
+                break
+            }
+        }
+    } else if kind == "a11yTree" {
+        if message.flag("ok") && message.get("tree").present() {
+            settle(client, message.num("requestId"), message.text("message") != "" ? Json { tree: message.get("tree"), caveat: message.text("message") } : Json { tree: message.get("tree") })
+        } else { settle(client, message.num("requestId"), Json { "error": message.text("message") != "" ? message.text("message") : "no accessibility tree" }) }
+    }
+}
+
+// Gives what is wrong with the frame, or "".
+func handle(client: AppClient, frame: Frame) string {
+    if frame.kind == "control" {
+        message := readJson(readable(frame.payload))
+        if message.kind() != "object" { return "the host sent a message that is not JSON" }
+        heard(client, message)
+    } else if frame.kind == "pixels" {
+        picture := decodePicture(frame.payload)
+        if picture.problem != "" { return picture.problem }
+        started := now()
+        client.events.picture(frame.windowId, picture)
+        tell(client, Json { "type": "ack", windowId: frame.windowId, seq: picture.seq, decodeMs: round(now() - started) })
+    } else if frame.kind == "clipboard" {
+        clip := decodeClip(frame.payload)
+        if clip.problem != "" { return clip.problem }
+        client.events.clipboard(clip.mimeType, clip.data)
+    } else if frame.kind == "audio" {
+        sound := decodeSound(frame.payload)
+        if sound.problem != "" { return sound.problem }
+        client.events.sound(sound)
+    } else { client.events.problem("unexpected frame kind") }
+    return ""
+}
+
+// Whether there may be another frame to read.
+func step(client: AppClient) bool {
+    problem := match nextFrame(client.reader) {
+        frame: Frame => handle(client, frame),
+        _ => client.reader.problem != "" ? client.reader.problem : WAIT,
+    }
+    if problem == "" { return !client.closed }
+    if problem != WAIT {
+        // Nothing after this can be made sense of.
+        client.events.problem(problem)
+        hangUp(client)
+    }
+    return false
+}
+
+// What arrived from the host. Pictures can take a moment to draw, so whatever
+// comes meanwhile waits its turn.
+export func clientHeard(client: AppClient, data: Bytes) void {
+    if client.closed { return }
+    pushFrames(client.reader, data)
+    if client.reading { return }
+    client.reading = true
+    for step(client) {}
+    client.reading = false
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { utf8 } from "std/bytes"
+    import { hostFrame } from "./wire"
+
+    // Notes what goes to the host and what the session reports.
+    func noted(log: string[]) ClientEvents {
+        reader := frameReader()
+        return ClientEvents {
+            send: (data: Bytes) => {
+                pushFrames(reader, data)
+                match nextFrame(reader) {
+                    frame: Frame => { log.push("> " + readJson(frame.payload.text()).text("type")) },
+                    _ => {},
+                }
+            },
+            hangUp: () => { log.push("hang up") },
+            ready: () => { log.push("ready") },
+            apps: (_found: Json[], _complete: bool) => {},
+            window: (row: Json) => { log.push("window " + row.text("title")) },
+            gone: (windowId: number, reason: string) => { log.push("gone " + windowId + " " + reason) },
+            picture: (_windowId: number, _picture: Picture) => {},
+            cursor: (_windowId: number, _shape: string) => {},
+            clipboard: (_mimeType: string, _data: Bytes) => {},
+            sound: (_sound: Sound) => {},
+            launched: (fine: bool, message: string) => { log.push("launched " + fine + " " + message) },
+            problem: (message: string) => { log.push("problem " + message) }
+        }
+    }
+
+    [test]
+    func nothing_is_said_before_the_host_has_greeted() {
+        var log: string[] = []
+        client := startClient(noted(log), Json {}, 1)
+        tell(client, Json { "type": "listApps" })
+        sendInput(client, 1, [])
+        assertEq(log, ["> hello"])
+        clientHeard(client, hostFrame(Json { "type": "welcome", protocol: 1, sessionId: "s", caps: Json { audio: true } }))
+        assertEq(log, ["> hello", "> listApps", "ready"])
+        assert(client.hasSound && !client.canReadTrees)
+    }
+
+    [test]
+    func a_launch_that_fails_leaves_the_session_alone_but_garbage_ends_it() {
+        var log: string[] = []
+        client := startClient(noted(log), Json {}, 1)
+        clientHeard(client, hostFrame(Json { "type": "welcome", protocol: 1, sessionId: "s", caps: Json {} }))
+        clientHeard(client, hostFrame(Json { "type": "error", code: "launchFailed", message: "no such file" }))
+        assert(!client.closed)
+        clientHeard(client, hostFrame(Json { "type": "windowOpen", windowId: 3, title: "Paint" }))
+        clientHeard(client, hostFrame(Json { "type": "windowClose", windowId: 3, reason: "crashed" }))
+        assertEq(client.windows.length, 0)
+        assertEq(log, ["> hello", "ready", "launched false no such file", "window Paint", "gone 3 crashed"])
+        clientHeard(client, utf8("this is not a frame at all"))
+        assert(client.closed)
+        assertEq(log[log.length - 1], "hang up")
+    }
+}

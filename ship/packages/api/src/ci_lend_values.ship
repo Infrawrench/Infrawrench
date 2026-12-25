@@ -1,0 +1,264 @@
+import { utf8 } from "std/bytes"
+import { includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { compareLabels } from "std/intl"
+import { contains, join, split, startsWith, substring, toUpper } from "std/str"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { stringsOf, jsonColumn } from "./auth"
+import { scopeRefusal } from "./ci_scope"
+import { withoutLentNames } from "@infrawrench/ship-providers/drivers/dial"
+import { findRow, findRows } from "./found"
+import { accountPlugin, withResourceCredentials } from "./provider_call"
+import { ApiServices } from "./types"
+
+// What a run is lent out of an organization's resources, and what every kind
+// of lending shares. A value is read for each run and kept nowhere here.
+
+export struct Lending {
+    services: ApiServices
+    run: Json
+    orgId: string
+    // The run is of a person's own repository.
+    personal: bool
+    // For a Terraform workspace's run, who linked each account it uses. The
+    // link is the grant, so those need no other.
+    linked: Json
+    // What was lent, for the audit log: {kind, name, entityId, allowedBy, summary}.
+    records: Json[]
+    // Why it could not be told what may be lent, or "".
+    problem: string
+}
+
+// The runners take at most this many of each kind.
+export func mostEntries() number { return 64 }
+
+export func refusedLend(why: string) Json { return Json { refused: substring(why, 0, 1024) } }
+
+func plain(value: Json) string {
+    if value.kind() == "string" { return value.asText() }
+    var out = ""
+    for part in value.list() { out = out + (part.get("text").exists() ? part.text("text") : part.text("secret")) }
+    return out
+}
+
+// Why the runners would refuse a value, or "".
+export func valueProblem(value: Json) string {
+    text := plain(value)
+    if contains(text, "\u0000") { return "holds a NUL character" }
+    return utf8(text).size() > 65536 ? "is larger than 64 KiB" : ""
+}
+
+export func holders(first: number, count: number) string {
+    var out: string[] = []
+    var i = 0
+    for i < count {
+        out.push("$" + (first + i))
+        i = i + 1
+    }
+    return join(out, ", ")
+}
+
+export func argsWith(orgId: string, names: string[]) Json[] {
+    var args = [jsonValue(orgId)]
+    for name in names { args.push(jsonValue(name)) }
+    return args
+}
+
+// Rows about what may be lent. Not being able to read them is no refusal: the
+// run waits.
+export func lendingRows(lending: Lending, sql: string, args: Json[]) Json[] {
+    found := findRows(lending.services.db, sql, args)
+    if found.problem != "" { lending.problem = "What its jobs may be lent could not be read." }
+    return found.rows
+}
+
+export func whoAllowed(grant: Json) Json { return grant.text("updated_by_user_id") != "" ? grant.get("updated_by_user_id") : grant.get("created_by_user_id") }
+
+export func branchColumn(row: Json, column: string) Json { return row.get(column).kind() == "string" ? row.get(column) : jsonValue(null) }
+
+export struct ReadValue {
+    value: string
+    problem: string
+}
+
+func textOf(value: Json) string {
+    inner := value.kind() == "object" ? value.get("value") : value
+    return inner.present() ? inner.asText() : ""
+}
+
+func readFrom(client: PluginClient, grant: Json, resource: Json, output: string) ClientReply {
+    typeId := resource.get("resource_type_id")
+    id := resource.get("id")
+    accountId := resource.get("account_id")
+    if output != "value" || grant.text("secret_version") == "" {
+        if client.resolveOutput == null { return ClientReply.Err("its provider hands out no values", 0) }
+        resolve := client.resolveOutput
+        return resolve(typeId.asText(), id.asText(), output, accountId.asText())
+    }
+    stale := ClientReply.Err("its provider no longer reads secret versions", 0)
+    if client.capabilities == null { return stale }
+    capabilities := client.capabilities
+    if !capabilities.has("accessSecretVersion") || !capabilities.has("listSecretVersions") { return stale }
+    list := capabilities.getOr("listSecretVersions", (_args: Json[]) => stale)
+    access := capabilities.getOr("accessSecretVersion", (_args: Json[]) => stale)
+    var version = grant.text("secret_version")
+    if version == "latest" {
+        listed := list([typeId, id, accountId])
+        if !replyOk(listed) { return listed }
+        given := replyJson(listed)
+        var enabled: Json[] = []
+        for v in (given.kind() == "array" ? given : given.get("versions")).list() { if v.text("state") == "enabled" { enabled.push(v) } }
+        if enabled.length == 0 { return ClientReply.Err("it has no enabled version", 0) }
+        version = sorted(enabled, (a: Json, b: Json) => compareLabels(b.text("createdAt"), a.text("createdAt")))[0].text("id")
+        for v in enabled {
+            if v.flag("isLatest") {
+                version = v.text("id")
+                break
+            }
+        }
+    }
+    return access([typeId, id, accountId, jsonValue(version)])
+}
+
+// One granted output of a resource, read now. `resource` is its row.
+export func readGranted(services: ApiServices, orgId: string, grant: Json, resource: Json, output: string) ReadValue {
+    var asked = false
+    reply := withResourceCredentials(services, orgId, resource.text("account_id"), resource.text("plugin_id"), resource.text("parent_resource_id"), (_plugin: Plugin, client: PluginClient, _credentials: Json) => {
+        asked = true
+        return readFrom(client, grant, resource, output)
+    })
+    if replyOk(reply) { return ReadValue { value: textOf(replyJson(reply)), problem: "" } }
+    return ReadValue { value: "", problem: asked ? withoutLentNames(replyError(reply)) : "its connection is gone" }
+}
+
+func upperSnake(key: string) string {
+    var out = ""
+    var before = ""
+    for c in split(key, "") {
+        if !testPattern("^[A-Za-z0-9]$", "", c) {
+            if before != "_" { out = out + "_" }
+            before = "_"
+            continue
+        }
+        if testPattern("^[A-Z]$", "", c) && testPattern("^[a-z0-9]$", "", before) { out = out + "_" }
+        out = out + toUpper(c)
+        before = c
+    }
+    return testPattern("^[0-9]", "", out) ? "_" + out : out
+}
+
+// The variables a resource's type says it is used as, or null.
+func envTemplate(services: ApiServices, pluginId: string, typeId: string) Json {
+    types := match accountPlugin(services, pluginId) { plugin: Plugin => plugin.resourceTypes, _ => noRows(), }
+    for t in types { if t.text("id") == typeId && t.rows("secretExportTemplates").length > 0 { return t.rows("secretExportTemplates")[0].get("entries") } }
+    return jsonValue(null)
+}
+
+func noRows() Json[] {
+    var none: Json[] = []
+    return none
+}
+
+export func resourceColumns() string { return "id, plugin_id, resource_type_id, account_id, parent_resource_id, display_name, CAST(incarnation AS double precision) AS incarnation" }
+
+// A resource that is still there, or null.
+export func grantedResource(lending: Lending, id: string) Json {
+    found := findRow(lending.services.db, "SELECT " + resourceColumns() + " FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(id), jsonValue(lending.orgId)])
+    if found.problem != "" { lending.problem = "What its jobs may be lent could not be read." }
+    return found.row
+}
+
+struct Outputs {
+    given: Json
+    refused: Json
+}
+
+// Reads one output into `held`, or says why not; "" when it was not read.
+func readInto(lending: Lending, held: Outputs, name: string, grant: Json, resource: Json, output: string) string {
+    var why = ""
+    var value = ""
+    if !includes(stringsOf(jsonColumn(grant, "outputs")), output) { why = "is not granted to CI" } else {
+        read := readGranted(lending.services, lending.orgId, grant, resource, output)
+        value = read.value
+        problem := valueProblem(jsonValue(value))
+        why = read.problem != "" ? "could not be read: " + read.problem : value == "" ? "is empty" : problem
+    }
+    if why == "" { return value }
+    held.refused = held.refused.set(output, jsonValue(substring(output + " of " + name + " " + why, 0, 1024)))
+    return ""
+}
+
+func lendResource(lending: Lending, name: string, grant: Json, wanted: string[], asEnv: bool) Json {
+    if !grant.present() { return refusedLend(name + " is not granted to CI") }
+    run := lending.run
+    if scopeRefusal("", run, lending.personal, jsonColumn(grant, "repos"), branchColumn(grant, "branch_pattern")) != "" { return refusedLend(name + " is not granted to CI for " + run.text("repo_full_name") + " on " + run.text("head_ref")) }
+    resource := grantedResource(lending, grant.text("resource_id"))
+    if !resource.present() { return refusedLend("the resource " + name + " is granted for no longer exists") }
+    // The same id, another resource: what was granted to the old one is not its.
+    if resource.num("incarnation") != grant.num("resource_incarnation") { return refusedLend("the resource " + name + " was granted for was deleted, and the one there now has not been granted; grant it again") }
+    granted := stringsOf(jsonColumn(grant, "outputs"))
+    held := Outputs { given: Json {}, refused: Json {} }
+    for output in wanted {
+        value := readInto(lending, held, name, grant, resource, output)
+        if value != "" { held.given = held.given.set(output, jsonValue(value)) }
+    }
+    var env = Json {}
+    if asEnv {
+        var entries: Json[] = []
+        template := envTemplate(lending.services, resource.text("plugin_id"), resource.text("resource_type_id"))
+        if template.kind() == "array" {
+            for e in template.list() { if includes(granted, e.text("outputKey")) { entries.push(e) } }
+        } else {
+            for o in granted { entries.push(Json { envKey: upperSnake(o), outputKey: o }) }
+        }
+        for e in entries {
+            key := e.text("envKey")
+            known := held.given.text(e.text("outputKey"))
+            value := known != "" ? known : readInto(lending, held, name, grant, resource, e.text("outputKey"))
+            if value != "" && !startsWith(key, "IWCI_") && testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", key) { env = env.set(key, jsonValue(value)) }
+        }
+        if env.keys().length == 0 { return refusedLend("none of " + name + "'s granted outputs could be read for env-from") }
+    }
+    var out = Json {}
+    if held.given.keys().length > 0 { out = out.set("outputs", held.given) }
+    if held.refused.keys().length > 0 { out = out.set("refused-outputs", held.refused) }
+    if env.keys().length > 0 { out = out.set("env", env) }
+    var lent = held.given.keys()
+    if asEnv { for o in granted { if !includes(lent, o) { lent.push(o) } } }
+    if lent.length > 0 { lending.records.push(Json { kind: "resource", name, entityId: grant.get("id"), allowedBy: whoAllowed(grant), summary: "outputs " + join(lent, ", ") }) }
+    return out
+}
+
+// `wanted` is the outputs some job reads, by the resource's name; `envFrom`
+// the resources some job takes whole.
+export func lendResources(lending: Lending, wanted: Json, envFrom: string[]) Json {
+    var names = wanted.keys()
+    for name in envFrom { if !includes(names, name) { names.push(name) } }
+    names = first(names, mostEntries())
+    var out = Json {}
+    if names.length == 0 { return out }
+    grants := lendingRows(lending, "SELECT * FROM ci_resource_grants WHERE organization_id = $1 AND ci_name IN (" + holders(2, names.length) + ")", argsWith(lending.orgId, names))
+    for name in names {
+        var grant = jsonValue(null)
+        for g in grants { if g.text("ci_name") == name && !grant.present() { grant = g } }
+        out = out.set(name, lendResource(lending, name, grant, stringsOf(wanted.get(name)), includes(envFrom, name)))
+    }
+    return out
+}
+
+export func first(items: string[], most: number) string[] {
+    var out: string[] = []
+    for item in items { if out.length < most { out.push(item) } }
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func an_output_becomes_a_variable_name() {
+        for pair in [["connectionString", "CONNECTION_STRING"], ["db.host-name", "DB_HOST_NAME"], ["ipV4", "IP_V4"], ["2fa", "_2FA"], ["URL", "URL"]] { assertEq(upperSnake(pair[0]), pair[1]) }
+    }
+}

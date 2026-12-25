@@ -1,0 +1,284 @@
+import { readJson, jsonValue } from "std/json"
+import { includes, sorted, compareText, map } from "std/collections"
+import { dayInZone, isoMillis, localTimeZone } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dateText } from "std/intl"
+import { finite } from "std/math"
+import { join } from "std/str"
+import { helpLink, externalLink, textOr } from "../records"
+
+func destination(event: Json) string {
+    link := event.get("link")
+    if link.text("url") != "" { return externalLink(link.text("url")) }
+    if link.text("kind") == "resource" {
+        account := event.text("accountId")
+        resource := event.text("resourceId")
+        plugin := event.text("pluginId")
+        kind := event.text("resourceTypeId")
+        if account == "" || resource == "" || plugin == "" || kind == "" { return "" }
+        return "/resource/" + encodeUrlComponent(account) + "/" + encodeUrlComponent(resource) + "?plugin=" + encodeUrlComponent(plugin) + "&type=" + encodeUrlComponent(kind)
+    }
+    paths := Json { "workflow-run": "/workflows", changes: "/changes", incident: "/changes", costs: "/costs", expiring: "/expiring" }
+    return paths.text(link.text("kind"))
+}
+
+func compareEvent(a: Json, b: Json) number {
+    at := isoMillis(a.text("timestamp"))
+    bt := isoMillis(b.text("timestamp"))
+    if finite(at) != finite(bt) { return finite(at) ? -1 : 1 }
+    if finite(at) && at != bt { return at - bt }
+    order := Json { changes: 0, statusIncidents: 1, costAnomalies: 2, workflowRuns: 3, audit: 4, freezes: 5, driftAlerts: 6, expiryAlerts: 7 }
+    left := order.get(a.text("feed"))
+    right := order.get(b.text("feed"))
+    diff := (left.exists() ? left.asNum() : 99) - (right.exists() ? right.asNum() : 99)
+    return diff != 0 ? diff : compareText(a.text("id"),b.text("id"))
+}
+
+func badge(events: Json[], incidents: Json[]) Json {
+    var names: string[] = []
+    for incident in incidents {
+        start := isoMillis(incident.text("startedAt"))
+        end := isoMillis(incident.text("resolvedAt"))
+        name := incident.text("pluginName")
+        for event in events {
+            stamp := isoMillis(event.text("timestamp"))
+            if stamp >= start && (!finite(end) || stamp <= end) && !includes(names,name) { names.push(name) }
+        }
+    }
+    if names.length == 0 { return jsonValue(null) }
+    return jsonValue("during " + join(names,", ") + (names.length == 1 ? " incident" : " incidents"))
+}
+
+func eventRow(event: Json, labels: Json, style: string, locale: string) Json {
+    feed := event.text("feed")
+    return Json {
+        time: dateText(isoMillis(event.text("timestamp")),style,locale,""), title: event.get("title"), detail: event.get("detail"),
+        resource: event.get("resourceName"), severity: event.get("severity"), feed: textOr(labels.text(feed),feed),
+        target: destination(event), external: event.get("link").text("url") != ""
+    }
+}
+
+func adjacent(a: Json, b: Json) bool {
+    if b.text("resourceId") == "" || a.text("resourceId") != b.text("resourceId") { return false }
+    return isoMillis(b.text("timestamp")) - isoMillis(a.text("timestamp")) <= 600000
+}
+
+func timeline(events: Json[], incidents: Json[], labels: Json, style: string, locale: string) Json[] {
+    ordered := sorted(events,(a: Json, b: Json) => compareEvent(a,b))
+    var items: Json[] = []
+    var i = 0
+    for i < ordered.length {
+        first := ordered[i]
+        var run: Json[] = [first]
+        i++
+        for i < ordered.length && adjacent(ordered[i-1],ordered[i]) {
+            run.push(ordered[i])
+            i++
+        }
+        if run.length >= 3 {
+            children := map(run,(event: Json) => eventRow(event,labels,style,locale))
+            label := "" + run.length + " events on " + textOr(first.text("resourceName"),first.text("resourceId"))
+            items.push(Json { key: "burst:" + first.text("id"), badge: badge(run,incidents), time: children[0].get("time"), children, label })
+        } else {
+            for entry in run {
+                items.push(Json { key: entry.get("id"), badge: badge([entry],incidents), event: eventRow(entry,labels,style,locale) })
+            }
+        }
+    }
+    return items
+}
+
+func feedIssue(row: Json, labels: Json) Json {
+    status := row.text("status")
+    name := textOr(labels.text(row.text("feed")),row.text("feed"))
+    if status == "error" {
+        return Json { error: true, hint: textOr(row.text("error"),"The feed's query failed."), label: name + " unavailable" }
+    }
+    if status == "omitted" {
+        return Json { error: false, hint: "Your role lacks this feed's read permission.", label: name + " omitted" }
+    }
+    return Json { error: false, hint: "This feed had more events than the window returns.", label: name + " truncated" }
+}
+
+export func momentView(raw: string, locale: string) string {
+    data := readJson(raw)
+    labels := Json {
+        changes: "Resource changes", statusIncidents: "Provider incidents", costAnomalies: "Cost anomalies", workflowRuns: "Workflow runs",
+        audit: "Audit log", freezes: "Change freezes", driftAlerts: "Drift alerts", expiryAlerts: "Expiry alerts"
+    }
+    fromTime := isoMillis(data.text("from"))
+    toTime := isoMillis(data.text("to"))
+    zone := localTimeZone()
+    style := dayInZone(fromTime,zone) == dayInZone(toTime,zone) ? "clock" : "instant"
+    events := data.rows("events")
+    incidents := data.rows("incidents")
+    items := timeline(events,incidents,labels,style,locale)
+    var issues: Json[] = []
+    for feed in data.rows("feeds") {
+        if feed.text("status") != "ok" || feed.flag("truncated") { issues.push(feedIssue(feed,labels)) }
+    }
+    var providers: Json[] = []
+    for item in incidents {
+        label := item.text("pluginName") + ": " + item.text("title")
+        providers.push(Json { label, url: helpLink(item.text("url")), active: item.text("resolvedAt") == "" })
+    }
+    heading := "Provider incident" + (incidents.length == 1 ? "" : "s") + " overlapping this window:"
+    window := dateText(fromTime,"instant",locale,"") + " to " + dateText(toTime,"instant",locale,"") + " · " + events.length + (events.length == 1 ? " event" : " events")
+    return Json { items, issues, providers, heading, range: window }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func moment_links_encoded_by_segment_hidden_for_incomplete_identities_and_restricted() {
+        resourceEvent := Json {
+            id: "changes598",
+            feed: "changes",
+            kind: "changes",
+            timestamp: "2026-12-15T09:58:00.000Z",
+            title: "Network created",
+            severity: "info",
+            link: Json { kind: "resource" },
+            accountId: "example",
+            pluginId: "aws",
+            resourceTypeId: "vpc",
+            resourceId: "network",
+            resourceName: "Payments network"
+        }
+        data := Json {
+            at: "2026-12-15T10:00:00.000Z",
+            windowMinutes: 60,
+            generatedAt: "2026-12-15T11:40:00.000Z",
+            from: "2026-12-15T09:00:00.000Z",
+            to: "2026-12-15T11:00:00.000Z",
+            feeds: [
+                Json { feed: "changes", status: "ok" },
+                Json { feed: "costAnomalies", status: "ok", truncated: true },
+                Json { feed: "audit", status: "omitted" },
+                Json { feed: "freezes", status: "error", error: "Feed offline" }
+            ],
+            incidents: [
+                Json {
+                    id: "provider",
+                    pluginId: "aws",
+                    pluginName: "AWS",
+                    title: "Elevated latency",
+                    impact: "major",
+                    startedAt: "2026-12-15T09:56:00.000Z",
+                    url: "https://status.example.org/event"
+                }
+            ],
+            events: [
+                Json {
+                    id: "workflowRuns595",
+                    feed: "workflowRuns",
+                    kind: "workflowRuns",
+                    timestamp: "2026-12-15T09:55:00.000Z",
+                    title: "Deploy to production",
+                    severity: "info",
+                    link: Json { kind: "workflow-run" },
+                    detail: "Success"
+                },
+                Json {
+                    id: "statusIncidents596",
+                    feed: "statusIncidents",
+                    kind: "statusIncidents",
+                    timestamp: "2026-12-15T09:56:00.000Z",
+                    title: "Elevated latency",
+                    severity: "critical",
+                    link: Json { kind: "incident" },
+                    detail: "us-east-1"
+                },
+                resourceEvent,
+                Json {
+                    id: "changes600",
+                    feed: "changes",
+                    kind: "changes",
+                    timestamp: "2026-12-15T10:00:00.000Z",
+                    title: "Name updated",
+                    severity: "info",
+                    link: Json { kind: "resource" },
+                    accountId: "example",
+                    pluginId: "aws",
+                    resourceTypeId: "vpc",
+                    resourceId: "network",
+                    resourceName: "Payments network"
+                },
+                Json {
+                    id: "changes603",
+                    feed: "changes",
+                    kind: "changes",
+                    timestamp: "2026-12-15T10:03:00.000Z",
+                    title: "Network policy changed",
+                    severity: "warning",
+                    link: Json { kind: "resource" },
+                    accountId: "example",
+                    pluginId: "aws",
+                    resourceTypeId: "vpc",
+                    resourceId: "network",
+                    resourceName: "Payments network"
+                },
+                Json {
+                    id: "costAnomalies608",
+                    feed: "costAnomalies",
+                    kind: "costAnomalies",
+                    timestamp: "2026-12-15T10:08:00.000Z",
+                    title: "Unusual spend",
+                    severity: "warning",
+                    link: Json { kind: "costs" },
+                    detail: "$45.00"
+                }
+            ]
+        }
+
+        view := readJson(momentView(data.encode(), "en-GB"))
+        var burst = jsonValue(null)
+        for item in view.rows("items") {
+            if item.rows("children").length > 0 {
+                burst = item
+                break
+            }
+        }
+        assert(burst.present())
+        assertEq(burst.rows("children").length, 3)
+        assertEq(burst.text("badge"), "during AWS incident")
+
+        var issueLabels: string[] = []
+        for issue in view.rows("issues") {
+            issueLabels.push(issue.text("label"))
+        }
+        assertEq(issueLabels, [
+            "Cost anomalies truncated",
+            "Audit log omitted",
+            "Change freezes unavailable"
+        ])
+
+        encodedTarget := readJson(
+            momentView(data.set("events", [resourceEvent.set("resourceId", "/a&b")]).encode(), "en-GB")
+        ).rows("items")[0].get("event").text("target")
+        assertContains(encodedTarget, "%2Fa%26b?")
+
+        missingPlugin := readJson(
+            momentView(data.set("events", [resourceEvent.set("pluginId", jsonValue(null))]).encode(), "en-GB")
+        ).rows("items")[0].get("event").text("target")
+        assertEq(missingPlugin, "")
+
+        unsafeUrl := readJson(
+            momentView(
+                data.set("events", [resourceEvent.set("link", Json { kind: "incident", url: "file:///example" })]).encode(),
+                "en-GB"
+            )
+        ).rows("items")[0].get("event").text("target")
+        assertEq(unsafeUrl, "")
+
+        expiringLink := readJson(
+            momentView(
+                data.set("events", [resourceEvent.set("link", Json { kind: "expiring" })]).encode(),
+                "en-GB"
+            )
+        ).rows("items")[0].get("event").text("target")
+        assertEq(expiringLink, "/expiring")
+    }
+}

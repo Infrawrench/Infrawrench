@@ -1,0 +1,576 @@
+import { jsonValue, readJson } from "std/json"
+import { toLower, toUpper } from "std/str"
+import { round, fixed } from "std/math"
+import { numberText } from "std/intl"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { parseNumVal } from "./mappers"
+import { metricsWindowMs } from "./metrics"
+
+export func spendThisMonthKey() string { return "__spendThisMonth__" }
+export func spendLastMonthKey() string { return "__spendLastMonth__" }
+export func verifySummaryKey() string { return "__verifySummary__" }
+
+func consoleHost() string { return "https://console.twilio.com" }
+
+func valToText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "boolean" { return val.asBool() ? "Yes" : "No" }
+    return val.asText()
+}
+
+export func money(val: Json, currency: string) string {
+    parsed := parseNumVal(val)
+    if parsed.kind() != "number" { return "" }
+    n := parsed.asNum()
+    code := currency != "" ? toUpper(currency) : "USD"
+    formatted := numberText(n, "en-US", code, 2, 2)
+    if formatted != "" { return formatted }
+    return fixed(n, 2) + " " + code
+}
+
+func formatCount(n: number) string {
+    formatted := numberText(n, "en-US", "", -1, -1)
+    return formatted != "" ? formatted : "" + n
+}
+
+func kvEntry(key: string, val: Json, copyable: bool) Json {
+    textVal := valToText(val)
+    if textVal == "" { return jsonValue(null) }
+    var item = Json { key, value: textVal }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvList(entries: Json[]) Json {
+    var items: Json[] = []
+    for entry in entries {
+        if entry.kind() == "object" { items.push(entry) }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openInConsole(url: string) Json[] {
+    return [
+        Json {
+            kind: "action",
+            label: "Open in Twilio Console",
+            action: Json { "type": "open-url", url }
+        }
+    ]
+}
+
+func parseStashed(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.kind() == "object" ? parsed : jsonValue(null)
+}
+
+func spendSection(title: string, spend: Json) Json {
+    if spend.kind() != "object" { return jsonValue(null) }
+    currency := spend.text("currency") != "" ? spend.text("currency") : "USD"
+    var children: Json[] = [
+        kvList([kvEntry("Total billed", jsonValue(money(spend.get("total"), currency)), false)])
+    ]
+    products := spend.rows("products")
+    if products.length > 0 {
+        var prodRows: Json[] = []
+        for p in products {
+            prodRows.push(Json {
+                cells: Json {
+                    product: p.text("product"),
+                    price: money(p.get("price"), currency)
+                }
+            })
+        }
+        children.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "product", label: "Product", width: "wide" },
+                Json { key: "price", label: "Billed" }
+            ],
+            rows: prodRows
+        })
+    }
+    categories := spend.rows("categories")
+    if categories.length > 0 {
+        var catRows: Json[] = []
+        var i = 0
+        for i < categories.length && i < 40 {
+            c := categories[i]
+            usageVal := c.get("usage")
+            var quantity = ""
+            if usageVal.kind() == "number" {
+                unit := c.text("usageUnit")
+                quantity = formatCount(usageVal.asNum()) + (unit != "" ? " " + unit : "")
+            }
+            catRows.push(Json {
+                cells: Json {
+                    description: c.text("description"),
+                    quantity,
+                    price: money(c.get("price"), currency)
+                }
+            })
+            i = i + 1
+        }
+        children.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "description", label: "Usage category", width: "wide" },
+                Json { key: "quantity", label: "Usage" },
+                Json { key: "price", label: "Billed" }
+            ],
+            rows: catRows
+        })
+    }
+    if spend.num("total") == 0 {
+        children.push(mutedNode("Nothing billed in this period."))
+    }
+    return sectionNode(title, children)
+}
+
+func accountStatus(status: string) Json {
+    s := toLower(status)
+    dot := s == "active" ? "healthy" : s == "suspended" ? "degraded" : s == "closed" ? "error" : "info"
+    return Json { kind: "status-dot", status: dot, label: status != "" ? status : "Account" }
+}
+
+func renderAccount(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    thisMonth := parseStashed(outputs.text(spendThisMonthKey()))
+    lastMonth := parseStashed(outputs.text(spendLastMonthKey()))
+    unit := fields.text("priceUnit") != "" ? fields.text("priceUnit") : "USD"
+    curr := fields.text("currency") != "" ? fields.text("currency") : "USD"
+    nameVal := fields.get("friendlyName").present() ? fields.get("friendlyName") : r.get("displayName")
+
+    var sections: Json[] = [
+        sectionNode("Account", [
+            kvList([
+                kvEntry("Name", nameVal, false),
+                kvEntry("Account SID", fields.get("accountSid"), true),
+                kvEntry("Type", fields.get("type"), false),
+                kvEntry("Status", fields.get("status"), false),
+                kvEntry("Subaccounts", fields.get("subaccountCount"), false),
+                kvEntry("Signed in with", fields.get("authMode"), false),
+                kvEntry("Created", fields.get("createdAt"), false)
+            ])
+        ]),
+        sectionNode("Balance and spend", [
+            kvList([
+                kvEntry("Balance", jsonValue(money(fields.get("balance"), curr)), false),
+                kvEntry("Spend this month", jsonValue(money(fields.get("monthToDate"), unit)), false),
+                kvEntry("Spend last month", jsonValue(money(fields.get("lastMonth"), unit)), false)
+            ]),
+            mutedNode("Spend is what Twilio billed, from the Usage Records API, including every subaccount. Set a usage trigger on Total spend to have Twilio call a webhook when a month's spend crosses a threshold.")
+        ])
+    ]
+    tm := spendSection("This month by product and category", thisMonth)
+    if tm.kind() == "object" { sections.push(tm) }
+    lm := spendSection("Last month by product and category", lastMonth)
+    if lm.kind() == "object" { sections.push(lm) }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Twilio account", fields.text("type")]),
+        status: accountStatus(fields.text("status")),
+        sections,
+        headerActions: openInConsole(consoleHost() + "/us1/billing/manage-billing/billing-overview")
+    }
+}
+
+func renderSubaccount(r: Json) Json {
+    fields := r.get("fields")
+    status := fields.text("status")
+    thisMonth := parseStashed(r.get("resolvedOutputs").text(spendThisMonthKey()))
+    var sections: Json[] = [
+        sectionNode("Subaccount", [
+            kvList([
+                kvEntry("Name", fields.get("friendlyName"), false),
+                kvEntry("Account SID", fields.get("accountSid"), true),
+                kvEntry("Status", jsonValue(status), false),
+                kvEntry("Type", fields.get("type"), false),
+                kvEntry("Parent account", fields.get("ownerAccountSid"), true),
+                kvEntry("Created", fields.get("createdAt"), false)
+            ]),
+            mutedNode("Deleting a subaccount closes it: Twilio releases all of its phone numbers and the subaccount can never be reopened. Suspend it instead to stop calls and messages while keeping its numbers (which are still billed).")
+        ])
+    ]
+    tm := spendSection("This month by product and category", thisMonth)
+    if tm.kind() == "object" {
+        sections.push(tm)
+    } else {
+        sections.push(sectionNode("Spend", [
+            mutedNode("A subaccount's spend can only be read with the parent account's auth token, not an API key.")
+        ]))
+    }
+
+    actions := status == "suspended" ? [
+        Json {
+            kind: "action",
+            label: "Reactivate",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "reactivate",
+                successMessage: "Subaccount reactivated."
+            }
+        }
+    ] : [
+        Json {
+            kind: "action",
+            label: "Suspend",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "suspend",
+                confirmMessage: "Suspend this subaccount? Calls and messages stop until you reactivate it; its phone numbers are kept and still billed.",
+                successMessage: "Subaccount suspended."
+            }
+        }
+    ]
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Subaccount", status]),
+        status: accountStatus(status),
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderPhoneNumber(r: Json) Json {
+    fields := r.get("fields")
+    hasTrunk := fields.text("trunkSid") != ""
+    hasAppOrSvc := fields.text("messagingServiceSid") != "" || fields.text("voiceApplicationSid") != "" || fields.text("smsApplicationSid") != ""
+    hasHook := fields.text("voiceUrl") != "" || fields.text("smsUrl") != ""
+    handler := hasTrunk ? "SIP trunk" : hasAppOrSvc ? "Configured" : hasHook ? "Webhooks" : "Unconfigured"
+    unit := fields.text("priceUnit") != "" ? fields.text("priceUnit") : "USD"
+    subDisplay := fields.get("subaccountName").present() ? fields.get("subaccountName") : fields.get("subaccountSid")
+    svcDisplay := fields.get("messagingServiceName").present() ? fields.get("messagingServiceName") : fields.get("messagingServiceSid")
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Phone number", fields.text("type"), fields.text("isoCountry")]),
+        status: Json {
+            kind: "status-dot",
+            status: handler == "Unconfigured" ? "degraded" : "healthy",
+            label: handler
+        },
+        sections: [
+            sectionNode("Number", [
+                kvList([
+                    kvEntry("Phone number", fields.get("phoneNumber"), true),
+                    kvEntry("Friendly name", fields.get("friendlyName"), false),
+                    kvEntry("Type", fields.get("type"), false),
+                    kvEntry("Country", fields.get("isoCountry"), false),
+                    kvEntry("Capabilities", fields.get("capabilities"), false),
+                    kvEntry("Monthly price", jsonValue(money(fields.get("monthlyPrice"), unit)), false),
+                    kvEntry("Subaccount", subDisplay, false),
+                    kvEntry("Origin", fields.get("origin"), false),
+                    kvEntry("Status", fields.get("status"), false),
+                    kvEntry("Emergency calling", fields.get("emergencyStatus"), false),
+                    kvEntry("Address requirement", fields.get("addressRequirements"), false),
+                    kvEntry("Purchased", fields.get("createdAt"), false),
+                    kvEntry("Phone number SID", r.get("externalId"), true)
+                ])
+            ]),
+            sectionNode("Voice", [
+                kvList([
+                    kvEntry("Webhook", fields.get("voiceUrl"), false),
+                    kvEntry("Method", fields.get("voiceMethod"), false),
+                    kvEntry("Fallback", fields.get("voiceFallbackUrl"), false),
+                    kvEntry("TwiML app", fields.get("voiceApplicationSid"), true),
+                    kvEntry("SIP trunk", fields.get("trunkSid"), true)
+                ])
+            ]),
+            sectionNode("Messaging", [
+                kvList([
+                    kvEntry("Messaging service", svcDisplay, false),
+                    kvEntry("Webhook", fields.get("smsUrl"), false),
+                    kvEntry("Method", fields.get("smsMethod"), false),
+                    kvEntry("Fallback", fields.get("smsFallbackUrl"), false),
+                    kvEntry("TwiML app", fields.get("smsApplicationSid"), true),
+                    kvEntry("Status callback", fields.get("statusCallback"), false)
+                ]),
+                mutedNode("Deleting a phone number releases it back to Twilio: billing stops, and the number may be given to someone else.")
+            ])
+        ],
+        headerActions: openInConsole(consoleHost() + "/us1/develop/phone-numbers/manage/incoming")
+    }
+}
+
+func renderMessagingService(r: Json) Json {
+    fields := r.get("fields")
+    senderLabel := (fields.text("senderCount") != "" ? fields.text("senderCount") : "0") + " senders"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Messaging service", fields.text("usecase")]),
+        status: Json { kind: "status-dot", status: "healthy", label: senderLabel },
+        sections: [
+            sectionNode("Service", [
+                kvList([
+                    kvEntry("Name", fields.get("friendlyName"), false),
+                    kvEntry("Service SID", fields.get("serviceSid"), true),
+                    kvEntry("Use case", fields.get("usecase"), false),
+                    kvEntry("Phone number senders", fields.get("senderCount"), false),
+                    kvEntry("US A2P 10DLC registered", fields.get("usA2pRegistered"), false),
+                    kvEntry("Created", fields.get("createdAt"), false)
+                ])
+            ]),
+            sectionNode("Integration", [
+                kvList([
+                    kvEntry("Inbound webhook", fields.get("inboundRequestUrl"), false),
+                    kvEntry("Inbound fallback", fields.get("fallbackUrl"), false),
+                    kvEntry("Use each number's own webhook", fields.get("useInboundWebhookOnNumber"), false),
+                    kvEntry("Delivery status callback", fields.get("statusCallback"), false),
+                    kvEntry("Validity period (s)", fields.get("validityPeriod"), false)
+                ])
+            ]),
+            sectionNode("Sender features", [
+                kvList([
+                    kvEntry("Sticky sender", fields.get("stickySender"), false),
+                    kvEntry("Smart encoding", fields.get("smartEncoding"), false),
+                    kvEntry("MMS converter", fields.get("mmsConverter"), false),
+                    kvEntry("Fallback to long code", fields.get("fallbackToLongCode"), false),
+                    kvEntry("Area code geomatch", fields.get("areaCodeGeomatch"), false)
+                ])
+            ])
+        ],
+        headerActions: openInConsole(consoleHost() + "/us1/develop/sms/services")
+    }
+}
+
+func renderVerifyService(r: Json) Json {
+    fields := r.get("fields")
+    summary := parseStashed(r.get("resolvedOutputs").text(verifySummaryKey()))
+    var sections: Json[] = [
+        sectionNode("Service", [
+            kvList([
+                kvEntry("Name", fields.get("friendlyName"), false),
+                kvEntry("Service SID", fields.get("serviceSid"), true),
+                kvEntry("Code length", fields.get("codeLength"), false),
+                kvEntry("Look up numbers first", fields.get("lookupEnabled"), false),
+                kvEntry("Skip SMS to landlines", fields.get("skipSmsToLandlines"), false),
+                kvEntry("Require keypress on voice", fields.get("dtmfInputRequired"), false),
+                kvEntry("Do-not-share warning", fields.get("doNotShareWarningEnabled"), false),
+                kvEntry("Custom codes", fields.get("customCodeEnabled"), false),
+                kvEntry("PSD2", fields.get("psd2Enabled"), false),
+                kvEntry("Default template", fields.get("defaultTemplateSid"), false),
+                kvEntry("Created", fields.get("createdAt"), false)
+            ])
+        ])
+    ]
+    if summary.kind() == "object" {
+        convRate := summary.text("conversionRate")
+        sections.push(sectionNode("Last 30 days", [
+            kvList([
+                kvEntry("Verification attempts", jsonValue(formatCount(summary.num("totalAttempts"))), false),
+                kvEntry("Converted", jsonValue(formatCount(summary.num("totalConverted"))), false),
+                kvEntry("Not converted", jsonValue(formatCount(summary.num("totalUnconverted"))), false),
+                kvEntry("Conversion rate", jsonValue(convRate != "" ? convRate + "%" : ""), false)
+            ])
+        ]))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Verify service",
+        status: Json { kind: "status-dot", status: "healthy", label: "Verify" },
+        sections,
+        headerActions: openInConsole(consoleHost() + "/us1/develop/verify/services")
+    }
+}
+
+func renderTwimlApp(r: Json) Json {
+    fields := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "TwiML app",
+        status: Json { kind: "status-dot", status: "info", label: "TwiML app" },
+        sections: [
+            sectionNode("Application", [
+                kvList([
+                    kvEntry("Name", fields.get("friendlyName"), false),
+                    kvEntry("Application SID", fields.get("appSid"), true),
+                    kvEntry("Created", fields.get("createdAt"), false)
+                ])
+            ]),
+            sectionNode("Voice", [
+                kvList([
+                    kvEntry("URL", fields.get("voiceUrl"), false),
+                    kvEntry("Method", fields.get("voiceMethod"), false),
+                    kvEntry("Fallback", fields.get("voiceFallbackUrl"), false),
+                    kvEntry("Status callback", fields.get("statusCallback"), false)
+                ])
+            ]),
+            sectionNode("Messaging", [
+                kvList([
+                    kvEntry("URL", fields.get("smsUrl"), false),
+                    kvEntry("Method", fields.get("smsMethod"), false),
+                    kvEntry("Fallback", fields.get("smsFallbackUrl"), false),
+                    kvEntry("Status callback", fields.get("smsStatusCallback"), false)
+                ])
+            ])
+        ]
+    }
+}
+
+export func triggerProgress(fields: Json) Json {
+    current := parseNumVal(fields.get("currentValue"))
+    threshold := parseNumVal(fields.get("triggerValue"))
+    if current.kind() != "number" || threshold.kind() != "number" || threshold.asNum() <= 0 {
+        return jsonValue(null)
+    }
+    return jsonValue(current.asNum() / threshold.asNum())
+}
+
+func renderUsageTrigger(r: Json) Json {
+    fields := r.get("fields")
+    prog := triggerProgress(fields)
+    hasProg := prog.kind() == "number"
+    p := hasProg ? prog.asNum() : 0
+    fired := fields.text("dateFired")
+    statusDot := (hasProg && p >= 1) ? "error" : (hasProg && p >= 0.8) ? "degraded" : "healthy"
+    statusLabel := hasProg ? "" + round(p * 100) + "% of threshold" : "Usage trigger"
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Usage trigger", fields.text("usageCategory"), fields.text("recurring")]),
+        status: Json { kind: "status-dot", status: statusDot, label: statusLabel },
+        sections: [
+            sectionNode("Trigger", [
+                kvList([
+                    kvEntry("Name", fields.get("friendlyName"), false),
+                    kvEntry("Usage category", fields.get("usageCategory"), false),
+                    kvEntry("Measure", fields.get("triggerBy"), false),
+                    kvEntry("Threshold", fields.get("triggerValue"), false),
+                    kvEntry("Current value", fields.get("currentValue"), false),
+                    kvEntry("Repeats", fields.get("recurring"), false),
+                    kvEntry("Last fired", jsonValue(fired != "" ? fired : "Never"), false),
+                    kvEntry("Webhook", fields.get("callbackUrl"), false),
+                    kvEntry("Webhook method", fields.get("callbackMethod"), false),
+                    kvEntry("Trigger SID", fields.get("triggerSid"), true),
+                    kvEntry("Created", fields.get("createdAt"), false)
+                ]),
+                mutedNode("Twilio fires a trigger at most once per period. The category, measure, threshold and period cannot be changed after creation; delete the trigger and create a new one instead.")
+            ])
+        ]
+    }
+}
+
+func renderApiKey(r: Json) Json {
+    fields := r.get("fields")
+    inUse := fields.flag("inUse")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "API key",
+        status: Json {
+            kind: "status-dot",
+            status: inUse ? "healthy" : "info",
+            label: inUse ? "Used by this connection" : "API key"
+        },
+        sections: [
+            sectionNode("Key", [
+                kvList([
+                    kvEntry("Name", fields.get("friendlyName"), false),
+                    kvEntry("Key SID", fields.get("keySid"), true),
+                    kvEntry("Used by this connection", fields.get("inUse"), false),
+                    kvEntry("Created", fields.get("createdAt"), false),
+                    kvEntry("Updated", fields.get("updatedAt"), false)
+                ]),
+                mutedNode("Twilio shows a key's secret only when it is created. Deleting a key revokes it at once for everything that uses it; the key this connection signs in with cannot be deleted from here.")
+            ])
+        ],
+        headerActions: openInConsole(consoleHost() + "/us1/account/keys-credentials/api-keys")
+    }
+}
+
+export func renderTwilioDetail(r: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    var schema = Json {}
+    if typeId == "account" {
+        schema = renderAccount(r)
+    } else if typeId == "subaccount" {
+        schema = renderSubaccount(r)
+    } else if typeId == "phone-number" {
+        schema = renderPhoneNumber(r)
+    } else if typeId == "messaging-service" {
+        schema = renderMessagingService(r)
+    } else if typeId == "verify-service" {
+        schema = renderVerifyService(r)
+    } else if typeId == "twiml-app" {
+        schema = renderTwimlApp(r)
+    } else if typeId == "usage-trigger" {
+        schema = renderUsageTrigger(r)
+    } else if typeId == "api-key" {
+        schema = renderApiKey(r)
+    } else {
+        fields := r.get("fields")
+        var entries: Json[] = []
+        if fields.kind() == "object" {
+            for k in fields.keys() {
+                entries.push(kvEntry(k, fields.get(k), false))
+            }
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvList(entries)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, metricsWindowMs())
+}
+
+func sidebarItem(r: Json, status: string, label: string) Json {
+    display := r.text("displayName") != "" ? r.text("displayName") : r.text("id")
+    return Json {
+        id: r.text("id"),
+        label: display,
+        status: Json { kind: "status-dot", status, label }
+    }
+}
+
+export func renderTwilioSidebar(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    if typeId == "account" {
+        hasBal := fields.get("balance").present()
+        label := hasBal ? money(fields.get("balance"), fields.text("currency")) : "Account"
+        return sidebarItem(r, "healthy", label)
+    }
+    if typeId == "subaccount" {
+        s := fields.text("status")
+        dot := s == "active" ? "healthy" : s == "suspended" ? "degraded" : "info"
+        return sidebarItem(r, dot, s != "" ? s : "Subaccount")
+    }
+    if typeId == "phone-number" {
+        configured := fields.text("voiceUrl") != "" || fields.text("smsUrl") != "" ||
+            fields.text("voiceApplicationSid") != "" || fields.text("smsApplicationSid") != "" ||
+            fields.text("trunkSid") != "" || fields.text("messagingServiceSid") != ""
+        caps := fields.text("capabilities")
+        return sidebarItem(r, configured ? "healthy" : "degraded", caps != "" ? caps : "Number")
+    }
+    if typeId == "usage-trigger" {
+        prog := triggerProgress(fields)
+        hasProg := prog.kind() == "number"
+        p := hasProg ? prog.asNum() : 0
+        dot := (hasProg && p >= 1) ? "error" : (hasProg && p >= 0.8) ? "degraded" : "healthy"
+        cat := fields.text("usageCategory")
+        label := hasProg ? "" + round(p * 100) + "%" : (cat != "" ? cat : "Trigger")
+        return sidebarItem(r, dot, label)
+    }
+    if typeId == "messaging-service" {
+        sc := fields.text("senderCount")
+        return sidebarItem(r, "healthy", (sc != "" ? sc : "0") + " senders")
+    }
+    if typeId == "api-key" {
+        inUse := fields.flag("inUse")
+        return sidebarItem(r, inUse ? "healthy" : "info", inUse ? "In use" : "Key")
+    }
+    return sidebarItem(r, "info", typeId)
+}

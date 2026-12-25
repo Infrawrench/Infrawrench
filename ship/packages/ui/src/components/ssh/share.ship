@@ -1,0 +1,127 @@
+import { jsonValue } from "std/json"
+import { round } from "std/math"
+import { isoMillis } from "std/time"
+
+// Who is on a shared console, and how much room each window has for it.
+
+export func currentDriver(people: Json[]) Json {
+    for person in people { if person.text("role") == "driver" && person.text("status") == "joined" { return person } }
+    return jsonValue(null)
+}
+
+export func joinedPeople(people: Json[]) Json[] {
+    var here: Json[] = []
+    for person in people { if person.text("status") == "joined" { here.push(person) } }
+    return here
+}
+
+export func personCalled(person: Json) string { return person.text("userName") == "" ? person.text("userId") : person.text("userName") }
+
+export func inviteExpiry(expiresAt: string, now: number) string {
+    at := expiresAt == "" ? 0 : isoMillis(expiresAt)
+    if !(at > 0) { return "no open invite" }
+    if at <= now { return "expired" }
+    seconds := round((at - now) / 1000)
+    return seconds < 90 ? "expires in " + seconds + "s" : "expires in " + round(seconds / 60) + " min"
+}
+
+// A terminal draws as many characters as fit in its box. To draw exactly as
+// many as somebody else's window, give it a box of that size and correct it by
+// what it reports back.
+export struct Box {
+    width: number
+    height: number
+}
+
+func corrected(size: number, wanted: number, got: number, cell: number) number { return got <= 0 ? size : size + (wanted - got) * cell }
+
+// `cell` is one character, `got` what `box` drew. An empty box is a first guess.
+export func boxFor(room: Box, cell: Box, wanted: Json, box: Box, got: Json) Box {
+    width := box.width <= 0 ? cell.width * (wanted.num("cols") + 0.5) : corrected(box.width, wanted.num("cols"), got.num("cols"), cell.width)
+    height := box.height <= 0 ? cell.height * (wanted.num("rows") + 0.5) : corrected(box.height, wanted.num("rows"), got.num("rows"), cell.height)
+    return Box { width: width > room.width ? room.width : width, height: height > room.height ? room.height : height }
+}
+
+// A terminal's row after its grid, its pane or its share changed. While
+// somebody else drives, their window decides the size.
+export func refit(row: Json, room: Box) Json {
+    wanted := row.get("pty")
+    got := row.get("got")
+    if row.text("driving") != "no" || wanted.num("cols") <= 0 { return row.dropKey("box").dropKey("cell") }
+    if got.num("cols") <= 0 || got.num("rows") <= 0 || room.width <= 0 { return row }
+    cell := row.get("cell").present() ? row.get("cell") : Json { width: room.width / got.num("cols"), height: room.height / got.num("rows") }
+    old := row.get("box")
+    box := boxFor(room, Box { width: cell.num("width"), height: cell.num("height") }, wanted, Box { width: old.num("width"), height: old.num("height") }, got)
+    return row.set("cell", cell).set("box", Json { width: box.width, height: box.height })
+}
+
+// A new pane is measured again from a terminal that fills it.
+export func roomChanged(row: Json) Json {
+    boxed := row.get("box").present()
+    next := row.dropKey("box").dropKey("cell")
+    return boxed ? next.dropKey("got") : next
+}
+
+// What the server said about sharing this terminal.
+export func shareEvent(row: Json, event: Json) Json {
+    if event.text("type") == "shareable" { return row.set("live", Json { liveConsoleId: event.text("liveConsoleId"), routingKey: event.text("routingKey") }).dropKey("share").dropKey("pty").dropKey("driving") }
+    frame := event.get("frame")
+    kind := frame.text("type")
+    if kind == "console:state" { return row.set("share", frame) }
+    if kind == "console:pty-size" { return row.set("driving", frame.flag("youAreDriver") ? "yes" : "no").set("pty", Json { cols: frame.num("cols"), rows: frame.num("rows") }) }
+    if kind == "console:ended" { return row.dropKey("share").dropKey("driving").dropKey("pty") }
+    return row
+}
+
+// What the terminal itself says it draws.
+export func sizeEvent(row: Json, event: Json) Json {
+    if event.text("type") != "ready" && event.text("type") != "resize" { return row }
+    return row.set("got", Json { cols: event.num("cols"), rows: event.num("rows") })
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { floor } from "std/math"
+
+    [test]
+    func an_invite_says_how_long_it_lasts() {
+        now := isoMillis("2026-01-01T00:00:00.000Z")
+        assertEq(inviteExpiry("2026-01-01T00:01:29.000Z", now), "expires in 89s")
+        assertEq(inviteExpiry("2026-01-01T00:10:00.000Z", now), "expires in 10 min")
+        assertEq(inviteExpiry("2025-12-31T00:00:00.000Z", now), "expired")
+        assertEq(inviteExpiry("", now), "no open invite")
+    }
+
+    // What a terminal with these cells draws in a box, less its scroll bar.
+    func drawn(box: Box) Json { return Json { cols: floor((box.width - 14) / 7.8), rows: floor(box.height / 17) } }
+
+    [test]
+    func somebody_elses_window_is_matched_exactly() {
+        room := Box { width: 1205, height: 703 }
+        for cols in [40, 80, 111, 150] {
+            var row = Json { driving: "no", pty: Json { cols, rows: 24 }, got: drawn(room) }
+            for i := 0; i < 6; i++ {
+                row = refit(row, room)
+                row = row.set("got", drawn(Box { width: row.get("box").num("width"), height: row.get("box").num("height") }))
+            }
+            assertEq(row.get("got").encode(), Json { cols, rows: 24 }.encode())
+            assert(!refit(row.set("driving", "yes"), room).get("box").present(), "the whole pane again")
+        }
+    }
+
+    [test]
+    func a_larger_window_is_not_drawn_past_the_pane() {
+        room := Box { width: 700, height: 300 }
+        box := refit(Json { driving: "no", pty: Json { cols: 200, rows: 60 }, got: drawn(room) }, room).get("box")
+        assert(box.num("width") == 700 && box.num("height") == 300, "stays inside")
+    }
+
+    [test]
+    func only_somebody_who_is_there_drives() {
+        people := [Json { id: "a", role: "driver", status: "left" }, Json { id: "b", role: "driver", status: "joined", userId: "u", userName: "Sam" }]
+        assertEq(currentDriver(people).text("id"), "b")
+        assertEq(joinedPeople(people).length, 1)
+        assertEq(personCalled(people[1]), "Sam")
+    }
+}

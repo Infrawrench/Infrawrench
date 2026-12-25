@@ -1,0 +1,116 @@
+import { floor } from "std/math"
+import { now } from "std/time"
+import { sorted, slice } from "std/collections"
+import { reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+
+export func maxFanoutReads() number {
+    return 40
+}
+
+// Returns Json { now: Json[], later: Json[] }
+export func fanOutWindow(parents: Json[], idOf: (p: Json) => string, maxCount: number) Json {
+    limit := maxCount > 0 ? maxCount : maxFanoutReads()
+    if parents.length <= limit {
+        return Json { now: parents, later: [] }
+    }
+    ordered := sorted(parents, (a: Json, b: Json) => {
+        ka := idOf(a)
+        kb := idOf(b)
+        return ka < kb ? -1 : ka > kb ? 1 : 0
+    })
+    minute := floor(now() / 60000)
+    frac := (minute * 0.61803398875) - floor(minute * 0.61803398875)
+    start := floor(frac * ordered.length)
+    var rotated: Json[] = []
+    for item in slice(ordered, start, ordered.length) { rotated.push(item) }
+    for item in slice(ordered, 0, start) { rotated.push(item) }
+    return Json {
+        now: slice(rotated, 0, limit),
+        later: slice(rotated, limit, rotated.length)
+    }
+}
+
+// Read read(parent) for the parents inside this poll's window, or for every parent when whole == true.
+// read(parent) returns Json { ok, items: Json[], status: number, incomplete?: bool, error?: string }
+// Returns Json { ok, rows: Json[], unread: string[], refusalError: string, refusalStatus: number, status: number, error: string }
+export func readPerParent(
+    parents: Json[],
+    idOf: (p: Json) => string,
+    readFn: (p: Json) => Json,
+    whole: bool
+) Json {
+    limit := whole ? (parents.length + 1) : maxFanoutReads()
+    win := fanOutWindow(parents, idOf, limit)
+    nowItems := win.rows("now")
+    laterItems := win.rows("later")
+
+    var rows: Json[] = []
+    var unread: string[] = []
+    for lp in laterItems {
+        unread.push(idOf(lp))
+    }
+    var refusalError = ""
+    var refusalStatus = 0
+
+    for p in nowItems {
+        res := readFn(p)
+        if res.flag("ok") {
+            for item in res.rows("items") {
+                rows.push(item)
+            }
+        } else {
+            st := res.num("status")
+            if st == 404 { continue }
+            if st != 403 {
+                return Json {
+                    ok: false,
+                    rows: [],
+                    unread: [],
+                    refusalError: "",
+                    refusalStatus: 0,
+                    status: st,
+                    incomplete: res.flag("incomplete"),
+                    error: res.text("error")
+                }
+            }
+            unread.push(idOf(p))
+            if refusalError == "" {
+                refusalError = res.text("error")
+                refusalStatus = st
+            }
+        }
+    }
+    return Json {
+        ok: true,
+        rows,
+        unread,
+        refusalError,
+        refusalStatus,
+        status: 200,
+        error: ""
+    }
+}
+
+// Returns Json { ok, tracked, status, error }
+export func reportUnreadParents(fan: Json, parentId: (id: string) => string) Json {
+    unreadRows := fan.rows("unread")
+    if unreadRows.length == 0 {
+        return Json { ok: true, tracked: true }
+    }
+    var parentIds: string[] = []
+    for u in unreadRows {
+        parentIds.push(parentId(u.asText()))
+    }
+    if reportUnreadListPart(Json { parentResourceIds: parentIds }) {
+        return Json { ok: true, tracked: true }
+    }
+    if fan.text("refusalError") != "" {
+        return Json {
+            ok: false,
+            tracked: false,
+            status: fan.num("refusalStatus"),
+            error: fan.text("refusalError")
+        }
+    }
+    return Json { ok: true, tracked: false }
+}

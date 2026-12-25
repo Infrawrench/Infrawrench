@@ -1,0 +1,602 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { min } from "std/math"
+import { trim, join, substring } from "std/str"
+import { findMatches } from "std/regex"
+import { dict, includes, reversed } from "std/collections"
+import {
+    buildCostEstimate,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    HttpHostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import {
+    createUpCloudConfig,
+    upcloudGet,
+    upcloudSend,
+    splitPair,
+    trailingId,
+    strVal,
+    parseNumberText
+} from "./api"
+import {
+    listServers,
+    listStorages,
+    listBackups,
+    listTemplates,
+    listNetworks,
+    listRouters,
+    listFloatingIps,
+    listClusters,
+    listNodeGroups,
+    listDatabases,
+    listDatabaseUsers,
+    listLogicalDbs,
+    listLoadBalancers,
+    listObjectStorages,
+    listBuckets,
+    listOsUsers,
+    listAccount,
+    mapServer,
+    mapStorage,
+    mapDatabase,
+    mapCluster,
+    mapLoadBalancer,
+    publicEndpoint
+} from "./listers"
+import {
+    loadCatalog,
+    planMonthly,
+    getCreateConfig as buildCreateConfig,
+    createResource as doCreateResource
+} from "./create"
+import { applyUpdate } from "./update"
+import {
+    deleteResource as doDeleteResource,
+    attachResource as doAttachResource,
+    invokeAction as doInvokeAction,
+    executeCommand as doExecuteCommand
+} from "./actions"
+import { enrichDetail as doEnrichDetail } from "./enrich"
+import {
+    renderDetail as buildDetail,
+    renderSidebarItem as buildSidebarItem,
+    dashboardStats as buildDashboardStats
+} from "./render"
+import {
+    defaultMetricsWindowMs,
+    fetchDatabaseMetrics,
+    fetchServerTransfer,
+    fetchObjectStorageMetrics
+} from "./metrics"
+import { fetchUpCloudCostData } from "./cost_data"
+import { fetchCredits, fetchQuotas as doFetchQuotas } from "./credits_quotas"
+import {
+    upcloudCiPreflight,
+    upcloudCiStart,
+    upcloudCiStatus,
+    upcloudCiTeardown,
+    upcloudCiListTagged
+} from "./ci_executor"
+
+func listByType(cfg: Json, http: HttpHostServices, typeId: string, accountId: string) Json {
+    if typeId == "server" { return listServers(cfg, http, accountId) }
+    if typeId == "storage" { return listStorages(cfg, http, accountId) }
+    if typeId == "backup" { return listBackups(cfg, http, accountId) }
+    if typeId == "template" { return listTemplates(cfg, http, accountId) }
+    if typeId == "network" { return listNetworks(cfg, http, accountId) }
+    if typeId == "router" { return listRouters(cfg, http, accountId) }
+    if typeId == "floating-ip" { return listFloatingIps(cfg, http, accountId) }
+    if typeId == "kubernetes-cluster" { return listClusters(cfg, http, accountId) }
+    if typeId == "node-group" { return listNodeGroups(cfg, http, accountId) }
+    if typeId == "database" { return listDatabases(cfg, http, accountId) }
+    if typeId == "database-user" { return listDatabaseUsers(cfg, http, accountId) }
+    if typeId == "database-db" { return listLogicalDbs(cfg, http, accountId) }
+    if typeId == "load-balancer" { return listLoadBalancers(cfg, http, accountId) }
+    if typeId == "object-storage" { return listObjectStorages(cfg, http, accountId) }
+    if typeId == "bucket" { return listBuckets(cfg, http, accountId) }
+    if typeId == "object-storage-user" { return listOsUsers(cfg, http, accountId) }
+    if typeId == "account" { return listAccount(cfg, http, accountId) }
+    return Json { ok: false, error: "UpCloud plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func getSingleResource(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string, accountId: string) Json {
+    id := trailingId(resourceId)
+    if typeId == "server" {
+        res := upcloudGet(cfg, http, "/server/" + id)
+        if !res.flag("ok") { return res }
+        srv := res.get("body").get("server")
+        if srv.kind() == "object" { return Json { ok: true, resource: mapServer(srv, accountId) } }
+    }
+    if typeId == "storage" {
+        res := upcloudGet(cfg, http, "/storage/" + id)
+        if !res.flag("ok") { return res }
+        st := res.get("body").get("storage")
+        if st.kind() == "object" { return Json { ok: true, resource: mapStorage(st, accountId) } }
+    }
+    if typeId == "database" {
+        res := upcloudGet(cfg, http, "/database/" + id)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapDatabase(res.get("body"), accountId) }
+    }
+    if typeId == "kubernetes-cluster" {
+        res := upcloudGet(cfg, http, "/kubernetes/" + id)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapCluster(res.get("body"), accountId) }
+    }
+    if typeId == "load-balancer" {
+        res := upcloudGet(cfg, http, "/load-balancer/" + id)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapLoadBalancer(res.get("body"), accountId) }
+    }
+    allRes := listByType(cfg, http, typeId, accountId)
+    if !allRes.flag("ok") { return allRes }
+    for item in allRes.rows("items") {
+        if item.text("id") == resourceId {
+            return Json { ok: true, resource: item }
+        }
+    }
+    return Json { ok: false, status: 404, error: "UpCloud plugin: " + typeId + " " + id + " not found" }
+}
+
+func fetchKubeconfig(cfg: Json, http: HttpHostServices, id: string) Json {
+    res := upcloudGet(cfg, http, "/kubernetes/" + id + "/kubeconfig")
+    if !res.flag("ok") { return res }
+    return Json { ok: true, kubeconfig: strVal(res.get("body").get("kubeconfig")) }
+}
+
+export func createUpCloudClient(creds: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    cfg := createUpCloudConfig(creds)
+    if !cfg.flag("ok") {
+        return null
+    }
+    http := httpOf(services)
+
+    var cacheAt = 0
+    var cacheLoaded = false
+    var cacheData = Json {}
+
+    getCatalog := () => {
+        nowMs := now()
+        if !cacheLoaded || nowMs - cacheAt > 6 * 3600000 {
+            cacheData = loadCatalog(cfg, http)
+            cacheAt = nowMs
+            cacheLoaded = true
+        }
+        return cacheData
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listByType(cfg, http, typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getSingleResource(cfg, http, typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        id := trailingId(resourceId)
+
+        if typeId == "kubernetes-cluster" && (outputKey == "kubeconfig" || outputKey == "apiEndpoint") {
+            kRes := fetchKubeconfig(cfg, http, id)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            kc := kRes.text("kubeconfig")
+            if outputKey == "kubeconfig" { return ClientReply.Ok(jsonValue(kc)) }
+            matches := findMatches("server:\\s*(\\S+)", "", kc).list()
+            if matches.length > 0 && matches[0].list().length > 1 {
+                return ClientReply.Ok(jsonValue(matches[0].list()[1].asText()))
+            }
+            return ClientReply.Ok(jsonValue(""))
+        }
+
+        if typeId == "database" {
+            dRes := upcloudGet(cfg, http, "/database/" + id)
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            db := dRes.get("body")
+            params := db.get("service_uri_params").kind() == "object" ? db.get("service_uri_params") : Json {}
+            if outputKey == "connectionString" { return ClientReply.Ok(jsonValue(strVal(db.get("service_uri")))) }
+            if outputKey == "host" { return ClientReply.Ok(jsonValue(strVal(params.get("host")))) }
+            if outputKey == "port" { return ClientReply.Ok(jsonValue(strVal(params.get("port")))) }
+            if outputKey == "username" { return ClientReply.Ok(jsonValue(strVal(params.get("user")))) }
+            if outputKey == "password" { return ClientReply.Ok(jsonValue(strVal(params.get("password")))) }
+            if outputKey == "database" { return ClientReply.Ok(jsonValue(strVal(params.get("dbname")))) }
+        }
+
+        if typeId == "database-user" && outputKey == "password" {
+            pair := splitPair(id)
+            uRes := upcloudGet(cfg, http, "/database/" + pair[0] + "/users/" + encodeUrlComponent(pair[1]))
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            return ClientReply.Ok(jsonValue(strVal(uRes.get("body").get("password"))))
+        }
+
+        res := getSingleResource(cfg, http, typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        outputs := res.get("resource").get("resolvedOutputs")
+        if outputs.kind() == "object" && outputs.get(outputKey).exists() {
+            return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+        }
+        return ClientReply.Err("UpCloud plugin: cannot resolve output \"" + outputKey + "\" for " + typeId, 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        return ClientReply.Ok(doEnrichDetail(cfg, http, getCatalog, resource))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        schema := buildDetail(resource, resourceTypes)
+        return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), defaultMetricsWindowMs()))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return buildSidebarItem(resource)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := getSingleResource(cfg, http, typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(buildDashboardStats(res.get("resource"))))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        id := trailingId(resourceId)
+        if typeId == "database" {
+            return ClientReply.Ok(jsonValue(fetchDatabaseMetrics(cfg, http, id, timeRange)))
+        }
+        if typeId == "server" {
+            return ClientReply.Ok(jsonValue(fetchServerTransfer(cfg, http, id, timeRange)))
+        }
+        if typeId == "object-storage" {
+            return ClientReply.Ok(jsonValue(fetchObjectStorageMetrics(cfg, http, id)))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        if typeId != "database" {
+            return ClientReply.Err("UpCloud plugin: logs are available for databases only", 0)
+        }
+        id := trailingId(resourceId)
+        tailVal := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+        limit := min(tailVal, 1000)
+        res := upcloudGet(cfg, http, "/database/" + id + "/logs?limit=" + limit + "&order=desc")
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        rawLogs := reversed(res.get("body").rows("logs"))
+        var lines: string[] = []
+        for entry in rawLogs {
+            lines.push(trim(strVal(entry.get("time")) + " " + strVal(entry.get("hostname")) + " " + strVal(entry.get("msg"))))
+        }
+        text := lines.length > 0 ? join(lines, "\n") + "\n" : ""
+        return ClientReply.Ok(Json {
+            text,
+            containers: ["database"],
+            activeContainer: "database"
+        })
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+        res := buildCreateConfig(cfg, http, getCatalog, typeId, parentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+        res := doCreateResource(cfg, http, getCatalog, typeId, accountId, fields, parentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        uRes := applyUpdate(cfg, http, typeId, resourceId, fields)
+        if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        gRes := getSingleResource(cfg, http, typeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        return ClientReply.Ok(gRes.get("resource"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        res := doDeleteResource(cfg, http, typeId, resourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        res := doInvokeAction(cfg, http, typeId, resourceId, actionId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    getCreateSizePricingFn := (typeId: string, request: Json) => {
+        if !includes(["server", "kubernetes-cluster", "node-group"], typeId) {
+            return ClientReply.Ok(Json {})
+        }
+        cat := getCatalog()
+        regionId := request.text("regionId")
+        var out = Json {}
+        for s in request.rows("sizes") {
+            sid := s.text("id")
+            price := planMonthly(cat, sid, regionId)
+            if price.kind() == "number" {
+                out = out.set(sid, price)
+            }
+        }
+        return ClientReply.Ok(out)
+    }
+
+    estimateCostFn := (typeId: string, fields: Json) => {
+        cat := getCatalog()
+        zone := fields.text("zone") != "" ? fields.text("zone") : fields.text("region")
+
+        if typeId == "server" {
+            plan := fields.text("plan")
+            monthly := planMonthly(cat, plan, zone)
+            if monthly.kind() != "number" { return ClientReply.Ok(jsonValue(null)) }
+            var items: Json[] = [Json { label: "Plan " + plan, monthlyAmount: monthly.asNum() }]
+            rawBk := fields.text("simpleBackup")
+            backup := rawBk != "" && rawBk != "no" ? rawBk : ""
+            if backup != "" && zone != "" {
+                zObj := cat.get("prices").get(zone)
+                bkItem := zObj.kind() == "object" ? zObj.get("simple_backup_" + backup + "_" + plan) : jsonValue(null)
+                if bkItem.kind() == "object" && bkItem.get("price").kind() == "number" {
+                    items.push(Json {
+                        label: "Simple backup (" + backup + ")",
+                        monthlyAmount: (bkItem.num("price") / 100) * 672
+                    })
+                }
+            }
+            est := buildCostEstimate(items, "EUR", "List prices in EUR; UpCloud bills in the account currency.")
+            return ClientReply.Ok(est)
+        }
+
+        if typeId == "node-group" || typeId == "kubernetes-cluster" {
+            plan := typeId == "node-group" && fields.text("plan") != "" ? fields.text("plan") : fields.text("nodePlan")
+            rawCnt := fields.text("count") != "" ? fields.text("count") : fields.text("nodeCount")
+            parsedCnt := parseNumberText(rawCnt)
+            count := parsedCnt.kind() == "number" && parsedCnt.asNum() > 0 ? parsedCnt.asNum() : 1
+            monthly := planMonthly(cat, plan, zone)
+            if monthly.kind() != "number" { return ClientReply.Ok(jsonValue(null)) }
+            est := buildCostEstimate([
+                Json {
+                    label: plan + " nodes",
+                    monthlyAmount: monthly.asNum() * count,
+                    quantity: count,
+                    unit: "node"
+                }
+            ], "EUR", "")
+            if est.kind() == "object" && typeId == "kubernetes-cluster" {
+                return ClientReply.Ok(est.set("partial", jsonValue(true)))
+            }
+            return ClientReply.Ok(est)
+        }
+
+        return ClientReply.Ok(jsonValue(null))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        res := fetchUpCloudCostData(cfg, http, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("rows")))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        res := fetchCredits(cfg, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        res := doFetchQuotas(cfg, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    verifyCredentialsFn := () => {
+        var identity = ""
+        accRes := upcloudGet(cfg, http, "/account")
+        if accRes.flag("ok") {
+            acc := accRes.get("body").get("account")
+            if acc.kind() == "object" { identity = strVal(acc.get("username")) }
+        }
+        ym := substring(isoFromMillis(now()), 0, 7)
+        probes := [
+            Json { id: "servers", path: "/server", permission: "Server and storage access" },
+            Json { id: "managed", path: "/database?limit=1&offset=0", permission: "Managed service access" },
+            Json { id: "costs", path: "/account/billing/summary/" + ym, permission: "Billing role" }
+        ]
+        var checks: Json[] = []
+        for p in probes {
+            pRes := upcloudGet(cfg, http, p.text("path"))
+            if pRes.flag("ok") {
+                checks.push(Json { capabilityId: p.text("id"), status: "ok" })
+            } else {
+                st := pRes.num("status")
+                if st == 401 || st == 403 {
+                    msg := st == 401 ?
+                        "UpCloud rejected the credentials. Check the token, or that the user has API access and the address you connect from is allowed." :
+                        "The user is not allowed to do this. Grant the permission (or the Billing role for costs) under People in the UpCloud Hub."
+                    checks.push(Json {
+                        capabilityId: p.text("id"),
+                        status: "missing",
+                        missingPermissions: [Json { id: p.text("id"), label: p.text("permission") }],
+                        message: msg,
+                        helpLink: Json { label: "Manage UpCloud users", url: "https://hub.upcloud.com/people" }
+                    })
+                } else {
+                    checks.push(Json {
+                        capabilityId: p.text("id"),
+                        status: "unknown",
+                        message: pRes.text("error")
+                    })
+                }
+            }
+        }
+        var out = Json { checks }
+        if identity != "" { out = out.set("identity", jsonValue(identity)) }
+        return ClientReply.Ok(out)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        res := doAttachResource(cfg, http, sourceTypeId, sourceResourceId, targetTypeId, targetResourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        res := doExecuteCommand(cfg, http, typeId, resourceId, command, cmdArgs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("body"))
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        id := trailingId(resourceId)
+
+        if typeId == "kubernetes-cluster" && formatId == "kubeconfig" {
+            kRes := fetchKubeconfig(cfg, http, id)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            content := kRes.text("kubeconfig")
+            if content == "" {
+                return ClientReply.Err("UpCloud has not issued a kubeconfig for this cluster yet; try again once it is running.", 0)
+            }
+            return ClientReply.Ok(Json {
+                content,
+                filename: "upcloud-" + id + "-kubeconfig.yaml",
+                mimeType: "application/yaml",
+                warning: "This file grants full administrative access to the cluster."
+            })
+        }
+
+        if typeId == "object-storage-user" && formatId == "access-key" {
+            pair := splitPair(id)
+            serviceId := pair[0]
+            username := pair[1]
+            kRes := upcloudSend(
+                cfg,
+                http,
+                "POST",
+                "/object-storage-2/" + serviceId + "/users/" + encodeUrlComponent(username) + "/access-keys",
+                Json {}
+            )
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            key := kRes.get("body")
+            sRes := upcloudGet(cfg, http, "/object-storage-2/" + serviceId)
+            endpoint := sRes.flag("ok") ? publicEndpoint(sRes.get("body")) : ""
+            accessKey := strVal(key.get("access_key_id"))
+            secret := strVal(key.get("secret_access_key"))
+            var fields: Json[] = [
+                Json { label: "Access Key ID", value: accessKey },
+                Json { label: "Secret Access Key", value: secret, sensitive: true, hint: "Only shown once" }
+            ]
+            if endpoint != "" {
+                fields.push(Json { label: "Endpoint", value: endpoint })
+            }
+            content := "[default]\naws_access_key_id = " + accessKey + "\naws_secret_access_key = " + secret + "\n" +
+                (endpoint != "" ? "endpoint_url = " + endpoint + "\n" : "")
+            return ClientReply.Ok(Json {
+                content,
+                filename: username + "-credentials.ini",
+                mimeType: "text/plain",
+                fields,
+                warning: "UpCloud shows the secret only once. Save it now; a new access key can be created at any time."
+            })
+        }
+
+        return ClientReply.Err("UpCloud plugin: no credential format \"" + formatId + "\" for " + typeId, 0)
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := upcloudCiPreflight(cfg, http, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := upcloudCiStart(cfg, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := upcloudCiStatus(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := upcloudCiTeardown(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := upcloudCiListTagged(cfg, http, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        getLogs: (typeId: string, resourceId: string, accountId: string, params: Json) => getLogsFn(typeId, resourceId, accountId, params),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        getCreateSizePricing: (typeId: string, request: Json) => getCreateSizePricingFn(typeId, request),
+        estimateCost: (typeId: string, fields: Json) => estimateCostFn(typeId, fields),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        fetchQuotas: (opts: Json) => fetchQuotasFn(opts),
+        verifyCredentials: () => verifyCredentialsFn(),
+        capabilities
+    }
+}

@@ -1,0 +1,389 @@
+// Paying for Infrawrench: subscriptions, prepaid seats, and what Stripe tells
+// us of them afterwards.
+
+import { eprintln, println } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { floor, parseNumber } from "std/math"
+import { HttpReply, httpJson } from "std/http"
+import { uuid } from "std/crypto"
+import { isoFromMillis, utcMillis, isoMillis } from "std/time"
+import { get as envGet } from "std/env"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, currentUnixSec, recordAuditEvent, timeOrNull } from "./auth"
+import { appUrl } from "./deliver"
+import { Outcome, broken, done, findRow, findRows, refusal, refused } from "./found"
+import { orNull } from "./inventory"
+import { openSourceStatus, openSourceSummary, verifyOpenSource } from "./open_source"
+import { changeConsent, keepHandoff, measurementIn, queuePurchase } from "./revnu"
+import { settleUsername, settleWorkspace, sellsUsername, sellsWorkspace } from "./git_checkouts"
+import { Stripe, stripe, stripeConfigured, stripeId, stripePrice, stripeSigned } from "./stripe"
+import { applyCheckout, openProCheckout, seatsIn, timeOf } from "./subscription_checkout"
+import { isTrue } from "./team"
+
+const TERM_MONTHS = 24
+const SEAT_PRICE_USD = 400
+const MOST_SEATS = 25
+
+func stamp(services: ApiServices) Json { return jsonValue(isoFromMillis(currentMillis(services))) }
+
+func subscriptionOf(services: ApiServices, orgId: string) Outcome {
+    found := findRow(services.db, "SELECT * FROM subscriptions WHERE organization_id = $1", [jsonValue(orgId)])
+    return found.problem != "" ? broken("[billing]", found.problem) : done(found.row)
+}
+
+func complimentary(services: ApiServices, orgId: string) Outcome {
+    found := findRow(services.db, "SELECT complimentary FROM organizations WHERE id = $1", [jsonValue(orgId)])
+    return found.problem != "" ? broken("[billing]", found.problem) : done(jsonValue(isTrue(found.row, "complimentary")))
+}
+
+// Stripe refused or could not be reached. Why is for the log.
+func unpaid(s: Stripe) Outcome { return broken("[billing]", s.message) }
+
+func status(services: ApiServices, orgId: string) Outcome {
+    free := complimentary(services, orgId)
+    if free.problem != "" { return free }
+    sub := subscriptionOf(services, orgId)
+    if sub.problem != "" { return sub }
+    openSource := openSourceSummary(services, orgId)
+    if openSource.problem != "" { return openSource }
+    bought := findRows(services.db, "SELECT * FROM capacity_slots WHERE organization_id = $1 ORDER BY starts_at DESC", [jsonValue(orgId)])
+    if bought.problem != "" { return broken("[billing]", bought.problem) }
+    var slots: Json[] = []
+    var seats = 0
+    for row in bought.rows {
+        if row.text("status") == "active" && isoMillis(row.text("expires_at")) > currentMillis(services) { seats = seats + row.num("quantity") }
+        slots.push(Json {
+            id: row.get("id"), quantity: row.num("quantity"), status: row.get("status"), startsAt: timeOrNull(row, "starts_at"), expiresAt: timeOrNull(row, "expires_at"),
+            termMonths: row.num("term_months"), amountPaidCents: row.get("amount_paid_cents").present() ? jsonValue(row.num("amount_paid_cents")) : jsonValue(null)
+        })
+    }
+    row := sub.value
+    // One that was only started is not a subscription yet.
+    real := row.present() && row.text("status") != "incomplete" && !(row.text("status") == "trialing" && row.text("stripe_subscription_id") == "")
+    return done(Json {
+        complimentary: free.value, openSource: openSource.value,
+        subscription: real ? Json { status: row.get("status"), seatCount: row.num("seat_count"), currentPeriodEnd: timeOrNull(row, "current_period_end"), stripeCustomerId: row.get("stripe_customer_id") } : jsonValue(null),
+        capacity: Json { purchasable: stripePrice("CAPACITY_SLOT") != "", termMonths: TERM_MONTHS, priceUsd: SEAT_PRICE_USD, seats, slots }
+    })
+}
+
+// { customer, returning }: who Stripe knows the organization as.
+func customerOf(services: ApiServices, orgId: string, email: string) Outcome {
+    sub := subscriptionOf(services, orgId)
+    if sub.problem != "" { return sub }
+    if sub.value.present() { return done(Json { customer: sub.value.get("stripe_customer_id"), returning: sub.value.text("stripe_subscription_id") != "" }) }
+    made := stripe(services, "POST", "customers", [["email", email], ["metadata[organizationId]", orgId]], "")
+    if !made.done { return unpaid(made) }
+    saved := findRow(
+        services.db,
+        "INSERT INTO subscriptions (id, organization_id, stripe_customer_id, status, seat_count, created_at, updated_at) VALUES ($1, $2, $3, 'incomplete', 1, $4, $5) ON CONFLICT (organization_id) DO NOTHING RETURNING id",
+        [jsonValue(uuid()), jsonValue(orgId), made.value.get("id"), stamp(services), stamp(services)]
+    )
+    if saved.problem != "" { return broken("[billing]", saved.problem) }
+    if saved.row.present() { return done(Json { customer: made.value.get("id"), returning: false }) }
+    // Someone else in the organization got there first.
+    kept := subscriptionOf(services, orgId)
+    return kept.problem != "" ? kept : done(Json { customer: kept.value.get("stripe_customer_id"), returning: kept.value.text("stripe_subscription_id") != "" })
+}
+
+func billingPage(services: ApiServices, orgId: string) string { return appUrl(services, "/org/" + orgId + "/settings/billing") }
+
+func opened(ctx: RouteContext, orgId: string, session: Stripe) Outcome {
+    if !session.done { return unpaid(session) }
+    keepHandoff(ctx.services, orgId, ctx.principal.userId, session.value.text("id"), measurementIn(ctx.bodyJson))
+    return session.value.text("url") != "" ? done(Json { url: session.value.get("url") }) : refused(500, "Failed to create checkout session")
+}
+
+func visitorFields(ctx: RouteContext) string[][] {
+    var out: string[][] = []
+    visitor := measurementIn(ctx.bodyJson).text("visitor")
+    if visitor != "" { out.push(["metadata[revnu_anonymous_id]", visitor]) }
+    return out
+}
+
+func payingFor(ctx: RouteContext) Outcome {
+    free := complimentary(ctx.services, paramOf(ctx, "orgId"))
+    if free.problem != "" { return free }
+    return free.value.asBool() ? refused(400, "This organization has complimentary access; nothing to buy") : done(Json {})
+}
+
+func checkout(ctx: RouteContext) Outcome {
+    orgId := paramOf(ctx, "orgId")
+    may := payingFor(ctx)
+    if may.problem != "" { return may }
+    who := customerOf(ctx.services, orgId, ctx.principal.email)
+    if who.problem != "" { return who }
+    page := billingPage(ctx.services, orgId)
+    return opened(ctx, orgId, openProCheckout(ctx.services, who.value.text("customer"), orgId, !who.value.flag("returning"), page + "?success=true", page, visitorFields(ctx), ""))
+}
+
+func seatCheckout(ctx: RouteContext) Outcome {
+    orgId := paramOf(ctx, "orgId")
+    may := payingFor(ctx)
+    if may.problem != "" { return may }
+    price := stripePrice("CAPACITY_SLOT")
+    if price == "" { return refused(503, "Prepaid capacity slots are not configured on this deployment") }
+    asked := ctx.bodyJson.get("quantity")
+    quantity := asked.exists() ? (asked.kind() == "number" ? asked.asNum() : 0) : 1
+    if quantity < 1 || quantity > MOST_SEATS || floor(quantity) != quantity { return refused(400, "quantity must be a whole number between 1 and " + MOST_SEATS) }
+    who := customerOf(ctx.services, orgId, ctx.principal.email)
+    if who.problem != "" { return who }
+    page := billingPage(ctx.services, orgId)
+    var fields = [
+        ["customer", who.value.text("customer")], ["mode", "payment"], ["line_items[0][price]", price], ["line_items[0][quantity]", "" + quantity],
+        ["line_items[0][adjustable_quantity][enabled]", "true"], ["line_items[0][adjustable_quantity][minimum]", "1"], ["line_items[0][adjustable_quantity][maximum]", "" + MOST_SEATS],
+        ["invoice_creation[enabled]", "true"], ["allow_promotion_codes", "true"], ["metadata[organizationId]", orgId], ["metadata[kind]", "capacity_slot"],
+        ["payment_intent_data[metadata][organizationId]", orgId], ["payment_intent_data[metadata][kind]", "capacity_slot"], ["success_url", page + "?capacity=purchased"], ["cancel_url", page]
+    ]
+    for field in visitorFields(ctx) { fields.push(field) }
+    return opened(ctx, orgId, stripe(ctx.services, "POST", "checkout/sessions", fields, ""))
+}
+
+func portal(ctx: RouteContext) Outcome {
+    orgId := paramOf(ctx, "orgId")
+    if !stripeConfigured() { return broken("[billing]", "STRIPE_SECRET_KEY environment variable is required") }
+    sub := subscriptionOf(ctx.services, orgId)
+    if sub.problem != "" { return sub }
+    if !sub.value.present() { return refused(404, "No subscription found") }
+    page := stripe(ctx.services, "POST", "billing_portal/sessions", [["customer", sub.value.text("stripe_customer_id")], ["return_url", billingPage(ctx.services, orgId)]], "")
+    return page.done ? done(Json { url: page.value.get("url") }) : unpaid(page)
+}
+
+func verify(ctx: RouteContext) Outcome {
+    orgId := paramOf(ctx, "orgId")
+    said := verifyOpenSource(ctx.services, orgId, ctx.principal.userId, ctx.bodyJson.num("installationId"))
+    if said.problem == "" && said.value.flag("granted") {
+        recordAuditEvent(ctx.services, orgId, ctx.principal, "open_source_plan.grant", "organization", orgId, Json { githubOrganization: said.value.get("githubLogin"), repository: said.value.get("program").get("repository").get("fullName") })
+    }
+    return said
+}
+
+// What Stripe tells us -------------------------------------------------------
+
+func changed(services: ApiServices, sql: string, args: Json[]) string { return findRows(services.db, sql, args).problem }
+
+// Two years on. A leap day ends on the first of March.
+func seatExpiry(start: number) string {
+    at := isoFromMillis(start)
+    day := utcMillis(parseNumber(at.slice(0, 4)) + TERM_MONTHS / 12, parseNumber(at.slice(5, 7)), parseNumber(at.slice(8, 10)))
+    return isoFromMillis(day + start - isoMillis(at.slice(0, 10) + "T00:00:00.000Z"))
+}
+
+struct Granted {
+    problem: string
+    // Whether the buyer has the seats now, from this delivery or an earlier one.
+    bought: bool
+}
+
+func grantSeats(services: ApiServices, session: Json) Granted {
+    id := session.text("id")
+    orgId := session.get("metadata").text("organizationId")
+    if orgId == "" {
+        eprintln("[billing] seat purchase " + id + " carries no organizationId")
+        return Granted { problem: "", bought: false }
+    }
+    lines := stripe(services, "GET", "checkout/sessions/" + id + "/line_items", [["limit", "100"]], "")
+    if !lines.done { return Granted { problem: lines.message, bought: false } }
+    var quantity = 0
+    for line in lines.value.rows("data") { quantity = quantity + line.num("quantity") }
+    if quantity < 1 {
+        eprintln("[billing] seat purchase " + id + " settled with no seats")
+        return Granted { problem: "", bought: false }
+    }
+    now := currentMillis(services)
+    expires := seatExpiry(now)
+    added := findRow(
+        services.db,
+        "INSERT INTO capacity_slots (id, organization_id, quantity, status, stripe_checkout_session_id, stripe_payment_intent_id, amount_paid_cents, term_months, starts_at, expires_at, created_at, updated_at) VALUES ($1, $2, $3, 'active', $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (stripe_checkout_session_id) DO NOTHING RETURNING id",
+        [jsonValue(uuid()), jsonValue(orgId), jsonValue(quantity), jsonValue(id), orNull(stripeId(session.get("payment_intent"))), session.get("amount_total").present() ? session.get("amount_total") : jsonValue(null), jsonValue(TERM_MONTHS), stamp(services), jsonValue(expires), stamp(services), stamp(services)]
+    )
+    if added.problem != "" { return Granted { problem: added.problem, bought: false } }
+    println(added.row.present() ? "[billing] granted " + quantity + " seat(s) to " + orgId + " until " + expires : "[billing] seat purchase " + id + " was already granted")
+    return Granted { problem: "", bought: true }
+}
+
+func checkedOut(services: ApiServices, session: Json, at: Json) string {
+    kind := session.get("metadata").text("kind")
+    mode := session.text("mode")
+    paid := session.text("payment_status") == "paid"
+    // A person's purchase, not an organization's: nothing below is about it.
+    if sellsUsername(session) { return settleUsername(services, session).problem }
+    var bought = paid
+    var problem = ""
+    if mode == "payment" && kind == "capacity_slot" && (paid || session.text("payment_status") == "no_payment_required") {
+        granted := grantSeats(services, session)
+        problem = granted.problem
+        bought = granted.bought
+    } else if sellsWorkspace(session) {
+        problem = settleWorkspace(services, session).problem
+    } else { problem = applyCheckout(services, session) }
+    if problem == "" && bought { queuePurchase(services, session, at) }
+    return problem
+}
+
+// "" once it is applied. Every one may arrive twice, and in any order.
+func applyEvent(services: ApiServices, event: Json) string {
+    it := event.get("data").get("object")
+    kind := event.text("type")
+    if kind == "checkout.session.completed" || kind == "checkout.session.async_payment_succeeded" { return checkedOut(services, it, event.get("created")) }
+    if kind == "charge.refunded" {
+        payment := stripeId(it.get("payment_intent"))
+        return payment == "" ? "" : changed(services, "UPDATE capacity_slots SET status = 'refunded', updated_at = $1 WHERE stripe_payment_intent_id = $2 AND status = 'active' RETURNING id", [stamp(services), jsonValue(payment)])
+    }
+    if kind == "invoice.paid" || kind == "invoice.payment_failed" {
+        id := stripeId(it.get("subscription"))
+        if id == "" { return "" }
+        if kind == "invoice.payment_failed" { return changed(services, "UPDATE subscriptions SET status = 'past_due', updated_at = $1 WHERE stripe_subscription_id = $2 RETURNING id", [stamp(services), jsonValue(id)]) }
+        sub := stripe(services, "GET", "subscriptions/" + id, [], "")
+        if !sub.done { return sub.message }
+        return changed(
+            services, "UPDATE subscriptions SET current_period_start = $1, current_period_end = $2, status = $3, updated_at = $4 WHERE stripe_subscription_id = $5 RETURNING id",
+            [timeOf(sub.value.get("current_period_start")), timeOf(sub.value.get("current_period_end")), sub.value.get("status"), stamp(services), jsonValue(id)]
+        )
+    }
+    if kind == "customer.subscription.deleted" { return changed(services, "UPDATE subscriptions SET status = 'canceled', updated_at = $1 WHERE stripe_subscription_id = $2 RETURNING id", [stamp(services), it.get("id")]) }
+    if kind == "customer.subscription.updated" {
+        return changed(
+            services, "UPDATE subscriptions SET status = $1, seat_count = $2, current_period_start = $3, current_period_end = $4, updated_at = $5 WHERE stripe_subscription_id = $6 RETURNING id",
+            [it.get("status"), jsonValue(seatsIn(it)), timeOf(it.get("current_period_start")), timeOf(it.get("current_period_end")), stamp(services), it.get("id")]
+        )
+    }
+    return ""
+}
+
+func hear(ctx: RouteContext) HttpReply {
+    if !stripeConfigured() { return refusal(broken("[billing]", "STRIPE_SECRET_KEY environment variable is required")) }
+    signature := ctx.req.header("stripe-signature")
+    if signature == "" { return jsonError(400, "Missing signature") }
+    body := ctx.req.text()
+    if !stripeSigned(signature, body, envGet("STRIPE_WEBHOOK_SECRET"), currentUnixSec(ctx.services)) { return jsonError(400, "Invalid signature") }
+    event := readJson(body)
+    if event.kind() != "object" { return jsonError(400, "Invalid signature") }
+    problem := applyEvent(ctx.services, event)
+    if problem != "" {
+        eprintln("[billing] " + event.text("type") + ": " + problem)
+        return jsonError(500, "Webhook handler error")
+    }
+    return httpJson(200, Json { received: true }, Json {})
+}
+
+func route(method: string, path: string, permission: string, work: async (ctx: RouteContext) => Outcome) Route {
+    return Route {
+        method, pattern: "/api/org/:orgId/billing" + path, auth: "org", permission,
+        handler: (ctx: RouteContext) => {
+            said := work(ctx)
+            return said.problem != "" ? refusal(said) : httpJson(200, said.value, Json {})
+        }
+    }
+}
+
+export func billingRoutes() Route[] {
+    return [
+        route("GET", "/status", "billing:read", (ctx: RouteContext) => status(ctx.services, paramOf(ctx, "orgId"))),
+        route("POST", "/checkout", "billing:write", (ctx: RouteContext) => checkout(ctx)),
+        route("POST", "/capacity/checkout", "billing:write", (ctx: RouteContext) => seatCheckout(ctx)),
+        route("POST", "/portal", "billing:write", (ctx: RouteContext) => portal(ctx)),
+        route("POST", "/measurement-consent", "billing:write", (ctx: RouteContext) => changeConsent(ctx.services, paramOf(ctx, "orgId"), ctx.principal.userId, measurementIn(ctx.bodyJson))),
+        route("GET", "/open-source", "billing:read", (ctx: RouteContext) => openSourceStatus(ctx.services, paramOf(ctx, "orgId"))),
+        route("POST", "/open-source/verify", "billing:write", (ctx: RouteContext) => verify(ctx)),
+        Route { method: "POST", pattern: "/api/v1/webhooks/stripe", auth: "public", permission: "", handler: (ctx: RouteContext) => hear(ctx) }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { utf8 } from "std/bytes"
+    import { hmacSha256Hex, jwtSignHs256 } from "std/crypto"
+    import { set as envSet } from "std/env"
+    import { makeHttpRequest } from "std/http"
+    import { openSql, sqlClose } from "std/sql"
+    import { contains, endsWith } from "std/str"
+    import { assert, assertEq } from "std/testing"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { reportPurchases } from "./revnu"
+    import { makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+    import { Domain } from "./types"
+
+    [test]
+    func seats_last_two_years() {
+        assertEq(seatExpiry(isoMillis("2025-12-25T10:20:30.400Z")), "2027-12-25T10:20:30.400Z")
+        assertEq(seatExpiry(isoMillis("2024-02-29T00:00:00Z")), "2026-03-01T00:00:00.000Z")
+    }
+
+    [test]
+    func a_purchase_goes_through_stripe_and_counts_once() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        for name in ["PRICE_ID", "CHAT_PRICE_ID", "CAPACITY_SLOT_PRICE_ID", "WEBHOOK_SECRET", "SECRET_KEY"] { envSet("STRIPE_" + name, "x_" + name) }
+        envSet("REVNU_EVENT_KEY", "rk")
+        var sent: string[] = []
+        var told: Json[] = []
+        down := [false]
+        now := 1766656800
+        services := ApiServices {
+            db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "",
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                url := req.text("url")
+                said := (body: Json) => Json { status: 200, body: body.encode() }
+                if contains(url, "revnu.com") {
+                    told.push(readJson(req.text("body")))
+                    return Json { status: 202, body: "" }
+                }
+                sent.push(req.text("method") + " " + url.slice(26) + " " + req.text("body"))
+                if down[0] { return Json { status: 402, body: "{\"error\":{\"message\":\"no\"}}" } }
+                assertEq(req.get("headers").text("stripe-version"), "2025-02-24.acacia")
+                if endsWith(url, "/customers") { return said(Json { id: "cus_1" }) }
+                if contains(url, "/line_items") { return said(Json { data: [Json { quantity: 3 }] }) }
+                if endsWith(url, "/subscriptions/sub_1") { return said(Json { id: "sub_1", status: "trialing", current_period_start: now, current_period_end: now + 86400, items: Json { data: [Json { id: "m" }, Json { id: "i", quantity: 4 }] } }) }
+                return said(Json { id: "cs_1", url: "https://stripe.test/pay" })
+            } } },
+            nowSec: () => now
+        }
+        addUser(services, "u", "u@app.test", "U")
+        addOrganization(services, "o", "Org", 0)
+        addMember(services, "o", "u", "owner")
+        router := makeApiRouter([Domain { name: "billing", routes: billingRoutes() }], services)
+        ask := (method: string, path: string, body: Json) => router.handle(makeHttpRequest(method, "https://app.test/api/org/o/billing" + path, Json { authorization: "Bearer " + jwtSignHs256(Json { sub: "u", email: "u@app.test", exp: now + 600 }, "s", Json {}), "content-type": "application/json" }, body.encode()))
+        event := (kind: string, thing: Json, secret: string) => {
+            body := Json { "type": kind, created: now, data: Json { object: thing } }.encode()
+            return router.handle(makeHttpRequest("POST", "https://app.test/api/v1/webhooks/stripe", Json { "stripe-signature": "t=" + now + ",v1=" + hmacSha256Hex(utf8(secret), utf8("" + now + "." + body)) }, body)).status()
+        }
+        state := () => readJson(ask("GET", "/status", Json {}).bodyText())
+
+        visitor := "ra_0123456789abcdef0123456789abcdef"
+        assertEq(readJson(ask("POST", "/checkout", Json { measurement: Json { anonymousId: visitor, consentState: "granted" } }).bodyText()).text("url"), "https://stripe.test/pay")
+        assertEq(sent[0], "POST customers email=u%40app.test&metadata%5BorganizationId%5D=o")
+        assert(contains(sent[1], "subscription_data%5Btrial_period_days%5D=30") && contains(sent[1], "line_items%5B1%5D%5Bprice%5D=x_CHAT_PRICE_ID"))
+        // Opened, but not paid for.
+        assert(!state().get("subscription").present())
+        session := Json { id: "cs_1", mode: "subscription", customer: "cus_1", subscription: "sub_1", payment_status: "paid", amount_total: 1999, currency: "usd", metadata: Json { organizationId: "o" } }
+        assertEq(event("checkout.session.completed", session, "wrong"), 400)
+        assert(!state().get("subscription").present())
+        // Refused, so Stripe sends it again.
+        down[0] = true
+        assertEq(event("checkout.session.completed", session, "x_WEBHOOK_SECRET"), 500)
+        down[0] = false
+        for _twice in [1, 2] { assertEq(event("checkout.session.completed", session, "x_WEBHOOK_SECRET"), 200) }
+        assertEq(state().get("subscription").encode(), "{\"status\":\"trialing\",\"seatCount\":4,\"currentPeriodEnd\":\"2025-12-26T10:00:00.000Z\",\"stripeCustomerId\":\"cus_1\"}")
+        reportPurchases(services)
+        reportPurchases(services)
+        assertEq(told.length, 1)
+        assertEq(told[0].text("anonymous_id") + told[0].num("amount") + told[0].get("properties").text("purchase_kind"), visitor + "19.99subscription")
+
+        seats := Json { id: "cs_2", mode: "payment", payment_status: "paid", payment_intent: "pi_1", amount_total: 120000, metadata: Json { organizationId: "o", kind: "capacity_slot" } }
+        for _twice in [1, 2] { assertEq(event("checkout.session.completed", seats, "x_WEBHOOK_SECRET"), 200) }
+        assertEq(state().get("capacity").num("seats"), 3)
+        assertEq(state().get("capacity").rows("slots").length, 1)
+        assertEq(event("charge.refunded", Json { payment_intent: "pi_1" }, "x_WEBHOOK_SECRET"), 200)
+        assertEq(state().get("capacity").num("seats"), 0)
+        assertEq(event("invoice.payment_failed", Json { subscription: "sub_1" }, "x_WEBHOOK_SECRET"), 200)
+        assertEq(state().get("subscription").text("status"), "past_due")
+        // Someone who has paid before gets no second trial.
+        _again := ask("POST", "/checkout", Json {})
+        assert(!contains(sent[sent.length - 1], "trial_period_days"))
+        assertEq(ask("POST", "/capacity/checkout", Json { quantity: 26 }).status(), 400)
+    }
+}

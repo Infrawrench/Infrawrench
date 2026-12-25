@@ -1,0 +1,169 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, substring, len } from "std/str"
+import { ceil, min, max, round, finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { includes } from "std/collections"
+
+export func seatProduct() string { return "Claude" }
+export func seatType() string { return "Claude Enterprise" }
+export func enterpriseSeatPrice() number { return 20 }
+export func analyticsEarliestDay() string { return "2026-01-01" }
+export func analyticsMaxRangeDays() number { return 366 }
+export func analyticsLagDays() number { return 2 }
+
+func dayMs() number { return 86400000 }
+
+func enterprisePriceNote() string {
+    return "claude.com/pricing, 2026-10 (Enterprise, billed annually; usage is billed separately at API rates)"
+}
+
+func consoleOnlyRoles() string[] {
+    return ["developer", "billing", "admin", "claude_code_user"]
+}
+
+func enterpriseOnlyRoles() string[] {
+    return ["managed", "owner", "membership_admin", "primary_owner"]
+}
+
+func removableRoles() string[] {
+    return ["user", "managed"]
+}
+
+export func organizationKind(users: Json[]) string {
+    var enterprise = false
+    var consoleOrg = false
+    for u in users {
+        if u.kind() != "object" { continue }
+        role := toLower(u.text("role"))
+        if includes(enterpriseOnlyRoles(), role) { enterprise = true }
+        if includes(consoleOnlyRoles(), role) { consoleOrg = true }
+    }
+    if enterprise == consoleOrg { return "unknown" }
+    return enterprise ? "enterprise" : "console"
+}
+
+func isoDay(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : iso
+}
+
+export func analyticsWindow(lookbackDays: number, nowMs: number) Json {
+    wanted := ceil(finite(lookbackDays) ? lookbackDays : 30) + analyticsLagDays()
+    days := min(analyticsMaxRangeDays(), max(1 + analyticsLagDays(), wanted))
+    endingDate := isoDay(nowMs)
+    var startingDate = isoDay(nowMs - days * dayMs())
+    if startingDate < analyticsEarliestDay() {
+        startingDate = analyticsEarliestDay()
+    }
+    span := round((isoMillis(endingDate + "T00:00:00Z") - isoMillis(startingDate + "T00:00:00Z")) / dayMs())
+    return Json {
+        startingDate,
+        endingDate,
+        windowDays: max(0, span - analyticsLagDays())
+    }
+}
+
+export func analyticsEvidence(rows: Json[], windowDays: number) Json {
+    if windowDays <= 0 { return jsonValue(null) }
+    var reported: Json[] = []
+    for r in rows {
+        if r.kind() == "object" && r.get("last_activity_date").exists() {
+            reported.push(r)
+        }
+    }
+    if reported.length == 0 { return jsonValue(null) }
+
+    var byId = Json {}
+    var byEmail = Json {}
+    for row in reported {
+        rawDay := row.get("last_activity_date")
+        dayVal := rawDay.kind() == "string" && rawDay.asText() != "" ? rawDay : jsonValue(null)
+        userObj := row.get("user")
+        if userObj.kind() == "object" {
+            uid := trim(userObj.text("id"))
+            email := toLower(trim(userObj.text("email_address")))
+            if uid != "" { byId = byId.set(uid, dayVal) }
+            if email != "" { byEmail = byEmail.set(email, dayVal) }
+        }
+    }
+    return Json { windowDays, byId, byEmail }
+}
+
+func lookupEvidence(evidence: Json, id: string, email: string) Json {
+    if evidence.kind() != "object" { return jsonValue(null) }
+    byId := evidence.get("byId")
+    if byId.kind() == "object" && byId.get(id).exists() {
+        val := byId.get(id)
+        return Json { day: val.kind() == "string" ? val : jsonValue(null) }
+    }
+    byEmail := evidence.get("byEmail")
+    if email != "" && byEmail.kind() == "object" && byEmail.get(email).exists() {
+        val := byEmail.get(email)
+        return Json { day: val.kind() == "string" ? val : jsonValue(null) }
+    }
+    return jsonValue(null)
+}
+
+export func buildClaudeSeats(users: Json[], evidence: Json, hasAnalyticsKey: bool) Json[] {
+    if organizationKind(users) != "enterprise" { return [] }
+    price := Json {
+        monthly: enterpriseSeatPrice(),
+        currency: "USD",
+        source: "list-price",
+        note: enterprisePriceNote()
+    }
+    var out: Json[] = []
+    for u in users {
+        if u.kind() != "object" { continue }
+        id := trim(u.text("id"))
+        if id == "" { continue }
+        emailStr := toLower(trim(u.text("email")))
+        nameStr := trim(u.text("name"))
+        addedStr := trim(u.text("added_at"))
+        role := toLower(u.text("role"))
+        seen := lookupEvidence(evidence, id, emailStr)
+        removable := includes(removableRoles(), role)
+
+        var activity = Json {}
+        if evidence.kind() == "object" && seen.kind() == "object" {
+            activity = Json {
+                basis: "usage-window",
+                lastActiveAt: seen.get("day"),
+                windowDays: evidence.num("windowDays"),
+                source: "Claude Enterprise analytics (chat, Claude Code, Cowork and other products)"
+            }
+        } else {
+            sourceMsg := !hasAnalyticsKey
+                ? "Add a Claude Enterprise Analytics API key to see activity"
+                : (evidence.kind() == "object"
+                    ? "Not in Claude Enterprise analytics"
+                    : "Claude Enterprise analytics reports no last activity for this organization")
+            activity = Json {
+                basis: "none",
+                lastActiveAt: null,
+                source: sourceMsg
+            }
+        }
+
+        removalNote := removable
+            ? "Removes the member and returns the seat to the organization's pool; lower the seat count in claude.ai billing to stop paying for it. Members managed by SCIM are removed in your identity provider."
+            : "Owners, membership admins and the primary owner are removed in claude.ai organization settings, not through the API."
+
+        out.push(Json {
+            memberId: id,
+            name: nameStr != "" ? jsonValue(nameStr) : jsonValue(null),
+            email: emailStr != "" ? jsonValue(emailStr) : jsonValue(null),
+            product: seatProduct(),
+            category: "ai-assistant",
+            seatType: seatType(),
+            price,
+            activity,
+            assignedAt: addedStr != "" ? jsonValue(addedStr) : jsonValue(null),
+            removable,
+            removalNote,
+            downgrade: null,
+            resource: Json { resourceTypeId: "organization-user", externalId: id }
+        })
+    }
+    return out
+}

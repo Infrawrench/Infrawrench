@@ -1,0 +1,313 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, indexOf, lastIndexOf, substring, len } from "std/str"
+import { testPattern } from "std/regex"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HttpHostServices, SshExecHost } from "@infrawrench/ship-plugin-base/types"
+import {
+    tsGet,
+    tsPost,
+    tsDelete,
+    isNotFoundError,
+    redactTailscaleSecrets
+} from "./api"
+
+export func installMessages() string[] {
+    return [
+        "This server is already connected to this tailnet.",
+        "Tailscale is installed, but this account could not approve the device. Approve it in your tailnet to finish connecting.",
+        "Tailscale is installed and connected to your tailnet.",
+        "The temporary enrollment key could not be revoked. It expires automatically after five minutes.",
+        "Tailscale is installed and the device is approved. It shows as connected within a few seconds."
+    ]
+}
+
+func marker() string { return "__INFRAWRENCH_TAILSCALE_STATUS__" }
+func upErrorMarker() string { return "__INFRAWRENCH_TAILSCALE_UP_ERROR__" }
+func statusCommand() string { return "printf '\\n" + marker() + "\\n'; tailscale status --json </dev/null || true" }
+func notRunningMsg() string {
+    return "Tailscale did not report its status. Check that the tailscaled service is running on this server (it needs systemd or another init system to start it)."
+}
+func customSettingsMsg() string {
+    return "Tailscale on this server was previously configured with custom settings, so it will not accept new ones without them. Run `tailscale up` there with its existing flags (or `--reset` to discard them), then try again."
+}
+
+func asRoot(script: string) string {
+    return "set -eu\n" +
+        "if [ \"$(uname -s)\" != Linux ]; then echo 'Automatic Tailscale installation requires Linux.' >&2; exit 1; fi\n" +
+        "if [ \"$(id -u)\" = 0 ]; then\n" +
+        "  sh -s <<'INFRAWRENCH_TAILSCALE_SCRIPT'\n" +
+        script + "\n" +
+        "INFRAWRENCH_TAILSCALE_SCRIPT\n" +
+        "else\n" +
+        "  sudo -n sh -s <<'INFRAWRENCH_TAILSCALE_SCRIPT'\n" +
+        script + "\n" +
+        "INFRAWRENCH_TAILSCALE_SCRIPT\n" +
+        "fi"
+}
+
+export func installAndInspectScript() string {
+    return asRoot(
+        "set -eu\n" +
+        "umask 077\n" +
+        "if ! command -v tailscale >/dev/null 2>&1; then\n" +
+        "  installer=$(mktemp)\n" +
+        "  trap 'rm -f \"$installer\"' EXIT HUP INT TERM\n" +
+        "  if command -v curl >/dev/null 2>&1; then\n" +
+        "    curl -fsSL --connect-timeout 15 --max-time 120 https://tailscale.com/install.sh > \"$installer\"\n" +
+        "  elif command -v wget >/dev/null 2>&1; then\n" +
+        "    wget -q -T 120 -O \"$installer\" https://tailscale.com/install.sh\n" +
+        "  else\n" +
+        "    echo 'Install curl or wget before installing Tailscale.' >&2; exit 1\n" +
+        "  fi\n" +
+        "  # The script reaches this shell on stdin; where sh is bash, a package\n" +
+        "  # manager reading stdin would swallow the rest of it.\n" +
+        "  sh \"$installer\" </dev/null\n" +
+        "fi\n" +
+        statusCommand()
+    )
+}
+
+export func parseStatus(output: string) Json {
+    m := marker()
+    start := lastIndexOf(output, m)
+    if start < 0 {
+        return Json { ok: false, "error": "Tailscale did not return its status." }
+    }
+    raw := trim(substring(output, start + len(m), len(output)))
+    parsed := readJson(raw)
+    if parsed.kind() != "object" || parsed.get("BackendState").kind() != "string" {
+        return Json { ok: false, "error": notRunningMsg() }
+    }
+    return Json { ok: true, status: parsed }
+}
+
+export func parseUpError(output: string) string {
+    um := upErrorMarker()
+    start := indexOf(output, um)
+    if start < 0 { return "" }
+    afterStart := substring(output, start + len(um), len(output))
+    endRel := indexOf(afterStart, marker())
+    text := endRel < 0 ? trim(afterStart) : trim(substring(afterStart, 0, endRel))
+    return text
+}
+
+export func enrollmentScript(key: string) Json {
+    if !testPattern("^tskey-auth-[A-Za-z0-9-]+$", "", key) {
+        return Json { ok: false, "error": "Invalid Tailscale enrollment key." }
+    }
+    script := asRoot(
+        "set -eu\n" +
+        "set +x\n" +
+        "umask 077\n" +
+        "key_file=$(mktemp)\n" +
+        "trap 'rm -f \"$key_file\"' EXIT HUP INT TERM\n" +
+        "printf '%s' '" + key + "' > \"$key_file\"\n" +
+        "# Do not enable Tailscale SSH, reset preferences, or take over DNS on the host.\n" +
+        "err_file=$(mktemp)\n" +
+        "trap 'rm -f \"$key_file\" \"$err_file\"' EXIT HUP INT TERM\n" +
+        "tailscale up --auth-key=\"file:$key_file\" --accept-dns=false --timeout=60s </dev/null 2>\"$err_file\" || {\n" +
+        "  printf '\\n" + upErrorMarker() + "\\n'; tail -c 4000 \"$err_file\"\n" +
+        "  " + statusCommand() + "\n" +
+        "  exit 0\n" +
+        "}\n" +
+        "rm -f \"$key_file\"\n" +
+        statusCommand()
+    )
+    return Json { ok: true, script }
+}
+
+func addressResult(message: string, statusObj: Json) Json {
+    var out = Json { message }
+    selfObj := statusObj.get("Self")
+    if selfObj.kind() == "object" {
+        ips := selfObj.rows("TailscaleIPs")
+        if ips.length > 0 && ips[0].asText() != "" {
+            out = out.set("address", jsonValue(ips[0].asText()))
+        }
+        selfId := selfObj.text("ID")
+        if selfId != "" {
+            out = out.set("ref", jsonValue(selfId))
+        }
+    }
+    return out
+}
+
+func loadNonExternalDevices(apiKey: string, http: HttpHostServices, tailnetEncoded: string) Json {
+    res := tsGet(apiKey, http, "/tailnet/" + tailnetEncoded + "/devices", Json { fields: "all" })
+    if !res.flag("ok") { return Json { ok: false, "error": res.text("error") } }
+    devs := res.get("body").get("devices")
+    if devs.kind() != "array" {
+        return Json { ok: false, "error": "Tailscale returned an invalid device list." }
+    }
+    var kept: Json[] = []
+    for d in devs.list() {
+        if !d.flag("isExternal") { kept.push(d) }
+    }
+    return Json { ok: true, devices: kept }
+}
+
+func hasDevice(devices: Json[], selfId: string) bool {
+    for d in devices {
+        if d.text("nodeId") == selfId || d.text("id") == selfId {
+            return true
+        }
+    }
+    return false
+}
+
+func approveDevice(apiKey: string, http: HttpHostServices, tailnetEncoded: string, selfId: string) bool {
+    if selfId == "" { return false }
+    devRes := loadNonExternalDevices(apiKey, http, tailnetEncoded)
+    if !devRes.flag("ok") { return false }
+    var targetId = ""
+    for d in devRes.rows("devices") {
+        if d.text("nodeId") == selfId || d.text("id") == selfId {
+            targetId = d.text("nodeId") != "" ? d.text("nodeId") : d.text("id")
+            break
+        }
+    }
+    if targetId == "" { return false }
+    apRes := tsPost(apiKey, http, "/device/" + pathEncode(targetId) + "/authorized", Json {}, Json { authorized: true })
+    return apRes.flag("ok")
+}
+
+func runExec(host: SshExecHost, script: string) Json {
+    reply := host.exec(script)
+    return match reply {
+        ClientReply.Ok(val) => Json { ok: true, output: val.asText() },
+        ClientReply.Void => Json { ok: true, output: "" },
+        ClientReply.Err(msg, _) => Json { ok: false, "error": msg },
+    }
+}
+
+export func runInstallOnSsh(host: SshExecHost, apiKey: string, tailnetEncoded: string, http: HttpHostServices) Json {
+    msgs := installMessages()
+    exec1 := runExec(host, installAndInspectScript())
+    if !exec1.flag("ok") {
+        return Json { ok: false, "error": redactTailscaleSecrets(exec1.text("error"), apiKey) }
+    }
+    beforeRes := parseStatus(exec1.text("output"))
+    if !beforeRes.flag("ok") { return Json { ok: false, "error": beforeRes.text("error") } }
+    before := beforeRes.get("status")
+    beforeState := before.text("BackendState")
+    beforeSelf := before.get("Self")
+    beforeSelfId := beforeSelf.kind() == "object" ? beforeSelf.text("ID") : ""
+
+    if beforeSelfId != "" {
+        devRes := loadNonExternalDevices(apiKey, http, tailnetEncoded)
+        if !devRes.flag("ok") { return Json { ok: false, "error": devRes.text("error") } }
+        if !hasDevice(devRes.rows("devices"), beforeSelfId) {
+            return Json {
+                ok: false,
+                "error": "This server already belongs to another tailnet. Disconnect it there before enrolling it here."
+            }
+        }
+        if beforeState == "Running" || beforeState == "Starting" {
+            return Json { ok: true, result: addressResult(msgs[0], before) }
+        }
+        if beforeState == "NeedsMachineAuth" {
+            approved := approveDevice(apiKey, http, tailnetEncoded, beforeSelfId)
+            return Json { ok: true, result: addressResult(approved ? msgs[4] : msgs[1], before) }
+        }
+        if beforeState == "Stopped" {
+            return Json {
+                ok: false,
+                "error": "Tailscale is stopped on this server. Start it before enrolling it again."
+            }
+        }
+    }
+
+    if beforeState != "NeedsLogin" && beforeState != "NoState" {
+        return Json {
+            ok: false,
+            "error": "Tailscale is " + beforeState + ". Resolve its current state before enrolling this server."
+        }
+    }
+
+    keyRes := tsPost(apiKey, http, "/tailnet/" + tailnetEncoded + "/keys", Json {}, Json {
+        capabilities: Json {
+            devices: Json {
+                create: Json { reusable: false, ephemeral: false, preauthorized: true }
+            }
+        },
+        expirySeconds: 300,
+        description: "Infrawrench server enrollment"
+    })
+    if !keyRes.flag("ok") { return Json { ok: false, "error": keyRes.text("error") } }
+    keyObj := keyRes.get("body")
+    keyId := keyObj.text("id")
+    keySecret := keyObj.text("key")
+
+    var failureMsg = ""
+    var resultObj = jsonValue(null)
+
+    scriptRes := enrollmentScript(keySecret)
+    if !scriptRes.flag("ok") {
+        failureMsg = scriptRes.text("error")
+    } else {
+        exec2 := runExec(host, scriptRes.text("script"))
+        if !exec2.flag("ok") {
+            failureMsg = exec2.text("error")
+        } else {
+            out2 := exec2.text("output")
+            afterRes := parseStatus(out2)
+            if !afterRes.flag("ok") {
+                failureMsg = afterRes.text("error")
+            } else {
+                after := afterRes.get("status")
+                afterState := after.text("BackendState")
+                if afterState != "Running" && afterState != "NeedsMachineAuth" {
+                    upErr := parseUpError(out2)
+                    if upErr != "" && testPattern("non-default flags|--reset", "", upErr) {
+                        failureMsg = customSettingsMsg()
+                    } else {
+                        failureMsg = "Tailscale enrollment did not finish (" + afterState + ")." + (upErr != "" ? "\n" + upErr : "")
+                    }
+                } else {
+                    afterSelf := after.get("Self")
+                    afterSelfId := afterSelf.kind() == "object" ? afterSelf.text("ID") : ""
+                    if afterState == "Running" {
+                        verifyRes := loadNonExternalDevices(apiKey, http, tailnetEncoded)
+                        if !verifyRes.flag("ok") {
+                            failureMsg = verifyRes.text("error")
+                        } else if afterSelfId == "" || !hasDevice(verifyRes.rows("devices"), afterSelfId) {
+                            failureMsg = "Could not verify that this server joined the selected tailnet. Refresh the account and check the device before retrying."
+                        } else {
+                            resultObj = addressResult(msgs[2], after)
+                        }
+                    } else {
+                        approved := approveDevice(apiKey, http, tailnetEncoded, afterSelfId)
+                        resultObj = addressResult(approved ? msgs[4] : msgs[1], after)
+                    }
+                }
+            }
+        }
+    }
+
+    if failureMsg != "" {
+        failureMsg = redactTailscaleSecrets(failureMsg, keySecret)
+        failureMsg = redactTailscaleSecrets(failureMsg, apiKey)
+    }
+
+    var cleanupFailed = false
+    if keyId != "" {
+        revRes := tsDelete(apiKey, http, "/tailnet/" + tailnetEncoded + "/keys/" + pathEncode(keyId), Json {})
+        if !revRes.flag("ok") && !isNotFoundError(revRes.text("error")) {
+            cleanupFailed = true
+        }
+    }
+
+    if failureMsg != "" {
+        return Json {
+            ok: false,
+            "error": failureMsg + (cleanupFailed ? " " + msgs[3] : "")
+        }
+    }
+    if !resultObj.present() {
+        return Json { ok: false, "error": "Tailscale did not return an installation result." }
+    }
+    if cleanupFailed {
+        resultObj = resultObj.set("warnings", jsonValue([msgs[3]]))
+    }
+    return Json { ok: true, result: resultObj }
+}

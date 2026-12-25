@@ -1,0 +1,62 @@
+import { trim } from "std/str"
+import {
+    remediationDateStamp,
+    remediationField,
+    shellQuote
+} from "@infrawrench/ship-plugin-base"
+
+func koyebCmd(command: string, description: string, destructive: bool) Json {
+    return Json {
+        tool: "koyeb",
+        command,
+        description,
+        destructive
+    }
+}
+
+export func koyebRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind != "orphan" && kind != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    id := trim(resource.text("externalId"))
+    if id == "" { return [] }
+    rt := resource.text("resourceTypeId")
+
+    if kind == "sleep-schedule" {
+        group := rt == "app" ? "apps" : (rt == "service" ? "services" : "")
+        if group == "" { return [] }
+        what := group == "apps" ? "every service in the app" : "the service"
+        return [
+            koyebCmd(
+                "koyeb " + group + " pause " + shellQuote(id),
+                "Pause " + what + "; paused instances stop billing.",
+                false
+            ),
+            koyebCmd(
+                "koyeb " + group + " resume " + shellQuote(id),
+                "Resume " + what + ".",
+                false
+            )
+        ]
+    }
+
+    if kind == "orphan" && rt == "volume" {
+        volName := remediationField(resource.get("fields"), "name")
+        base := volName != "" ? volName : "volume"
+        snapshot := base + "-before-delete-" + remediationDateStamp()
+        return [
+            koyebCmd(
+                "koyeb snapshots create " + shellQuote(snapshot) + " " + shellQuote(id),
+                "Snapshot the volume before deleting it (snapshots are billed per GB until deleted).",
+                false
+            ),
+            koyebCmd(
+                "koyeb volumes delete " + shellQuote(id),
+                "Delete the detached volume and its data.",
+                true
+            )
+        ]
+    }
+
+    return []
+}

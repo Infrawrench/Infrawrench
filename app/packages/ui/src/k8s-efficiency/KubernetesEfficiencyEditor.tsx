@@ -2,6 +2,11 @@ import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from
 import { useGT } from "gt-react";
 import {
   COST_RANGE_PRESET_LABELS,
+  costReportFolderPaths,
+  effectiveEfficiencyConfig,
+  toEfficiencyDraft,
+  type EfficiencyDraftFilter as DraftFilter,
+  type EfficiencyFilterKind as FilterKind,
   COST_RANGE_PRESETS,
   K8S_COST_CATEGORIES,
   K8S_EFFICIENCY_LIMITS,
@@ -19,64 +24,6 @@ import { labelClass, selectClass } from "../cost/form-styles.js";
 import { useDataString } from "../i18n/data-strings.js";
 import { useK8sEfficiencyLabels } from "./labels.js";
 import type { KubernetesEfficiencyClient, KubernetesEfficiencyOptions } from "./types.js";
-
-/** The editor's own filter kinds; each is one `CostFilter` on the wire. */
-type FilterKind = "cluster" | "region" | "namespace" | "workload" | "node_pool" | "label";
-
-interface DraftFilter {
-  kind: FilterKind;
-  /** The label key for `label`; ignored otherwise. */
-  labelKey: string;
-  op: CostFilter["op"];
-  values: string[];
-}
-
-const FIXED_TAG_KEYS: Partial<Record<FilterKind, string>> = {
-  namespace: "namespace",
-  workload: "workload",
-  node_pool: "node_pool",
-};
-
-function toDraft(f: CostFilter): DraftFilter {
-  if (f.dimension === "account")
-    return { kind: "cluster", labelKey: "", op: f.op, values: f.values };
-  if (f.dimension === "region") return { kind: "region", labelKey: "", op: f.op, values: f.values };
-  const key = f.tagKey ?? "";
-  const fixed = (Object.entries(FIXED_TAG_KEYS) as Array<[FilterKind, string]>).find(
-    ([, tagKey]) => tagKey === key,
-  );
-  return fixed
-    ? { kind: fixed[0], labelKey: "", op: f.op, values: f.values }
-    : { kind: "label", labelKey: key, op: f.op, values: f.values };
-}
-
-function fromDraft(d: DraftFilter): CostFilter | null {
-  if (d.values.length === 0) return null;
-  if (d.kind === "cluster") return { dimension: "account", op: d.op, values: d.values };
-  if (d.kind === "region") return { dimension: "region", op: d.op, values: d.values };
-  const tagKey = d.kind === "label" ? d.labelKey.trim() : FIXED_TAG_KEYS[d.kind]!;
-  if (!tagKey) return null;
-  return { dimension: "tag", tagKey, op: d.op, values: d.values };
-}
-
-/** Folders as "Parent / Child" paths, for a flat select. */
-function folderPaths(folders: CostReportFolder[]): Array<{ id: string; path: string }> {
-  const byId = new Map(folders.map((f) => [f.id, f]));
-  const pathOf = (f: CostReportFolder): string => {
-    const parts = [f.name];
-    const seen = new Set([f.id]);
-    let parent = f.parentFolderId ? byId.get(f.parentFolderId) : undefined;
-    while (parent && !seen.has(parent.id)) {
-      parts.unshift(parent.name);
-      seen.add(parent.id);
-      parent = parent.parentFolderId ? byId.get(parent.parentFolderId) : undefined;
-    }
-    return parts.join(" / ");
-  };
-  return folders
-    .map((f) => ({ id: f.id, path: pathOf(f) }))
-    .sort((a, b) => a.path.localeCompare(b.path));
-}
 
 export interface KubernetesEfficiencyEditorProps {
   client: KubernetesEfficiencyClient;
@@ -102,7 +49,9 @@ export function KubernetesEfficiencyEditor({
   const [description, setDescription] = useState(initial.description ?? "");
   const [folderId, setFolderId] = useState<string | null>(initial.folderId ?? null);
   const [config, setConfig] = useState<KubernetesEfficiencyConfig>(initial.config);
-  const [filters, setFilters] = useState<DraftFilter[]>(() => initial.config.filters.map(toDraft));
+  const [filters, setFilters] = useState<DraftFilter[]>(() =>
+    initial.config.filters.map(toEfficiencyDraft),
+  );
   const [options, setOptions] = useState<KubernetesEfficiencyOptions | null>(null);
   const [optionsError, setOptionsError] = useState<string | null>(null);
   const [folders, setFolders] = useState<CostReportFolder[]>([]);
@@ -139,13 +88,14 @@ export function KubernetesEfficiencyEditor({
   const set = (patch: Partial<KubernetesEfficiencyConfig>) =>
     setConfig((prev) => ({ ...prev, ...patch }));
 
-  const effective: KubernetesEfficiencyConfig = useMemo(() => {
-    const wire = filters.map(fromDraft).filter((f): f is CostFilter => f !== null);
-    const next: KubernetesEfficiencyConfig = { ...config, filters: wire };
-    if (next.groupBy !== "label") delete next.groupByLabelKey;
-    if (next.categories && next.categories.length === 0) delete next.categories;
-    return next;
-  }, [config, filters]);
+  const effective = useMemo(() => effectiveEfficiencyConfig(config, filters), [config, filters]);
+  const folderPaths = useMemo(
+    () =>
+      Array.from(costReportFolderPaths(folders), ([id, path]) => ({ id, path })).sort((a, b) =>
+        a.path.localeCompare(b.path),
+      ),
+    [folders],
+  );
 
   const problem = kubernetesEfficiencyConfigProblem(effective);
   const trimmedName = name.trim();
@@ -251,7 +201,7 @@ export function KubernetesEfficiencyEditor({
                 onChange={(e) => setFolderId(e.target.value || null)}
               >
                 <option value="">{gt("No folder")}</option>
-                {folderPaths(folders).map((f) => (
+                {folderPaths.map((f) => (
                   <option key={f.id} value={f.id}>
                     {f.path}
                   </option>

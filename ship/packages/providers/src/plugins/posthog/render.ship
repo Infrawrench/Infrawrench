@@ -1,0 +1,409 @@
+import { jsonValue, readJson } from "std/json"
+import { split } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { rolloutAction, variantKeys } from "./mappers"
+import { metricsWindowMs } from "./query"
+
+export func baseKey() string {
+    return "__base__"
+}
+
+func kvPush(items: Json[], key: string, val: Json, copyable: bool) Json[] {
+    if !val.present() || val.kind() == "null" { return items }
+    var text = ""
+    if val.kind() == "boolean" {
+        text = val.asBool() ? "Yes" : "No"
+    } else {
+        text = val.asText()
+    }
+    if text == "" { return items }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    items.push(item)
+    return items
+}
+
+func kvPushStr(items: Json[], key: string, text: string, copyable: bool) Json[] {
+    if text == "" { return items }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    items.push(item)
+    return items
+}
+
+func kvNode(items: Json[]) Json {
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func actNode(label: string, actionId: string, confirmMsg: string, successMsg: string, destructive: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    return Json { kind: "action", label, action: act }
+}
+
+func pushOpenUrl(actions: Json[], label: string, url: string) Json[] {
+    if url != "" {
+        actions.push(Json {
+            kind: "action",
+            label,
+            action: Json { "type": "open-url", url }
+        })
+    }
+    return actions
+}
+
+func usdText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "string" && val.asText() == "" { return "" }
+    n := val.kind() == "number" ? val.asNum() : parseNumber(val.asText())
+    if !finite(n) { return "" }
+    return "$" + numberText(n, "en-US", "", 2, 2)
+}
+
+func rolloutActions(filtersJson: string) Json[] {
+    success := "Rolled out to everyone"
+    parsed := filtersJson != "" ? readJson(filtersJson) : Json {}
+    keys := variantKeys(parsed)
+    if keys.length == 0 {
+        return [
+            actNode(
+                "Roll out to everyone",
+                rolloutAction(),
+                "Roll this flag out to 100% of users?",
+                success,
+                false
+            )
+        ]
+    }
+    var out: Json[] = []
+    for k in keys {
+        out.push(actNode(
+            "Roll out " + k + " to everyone",
+            rolloutAction() + ":" + k,
+            "Give every user the " + k + " variant? It gets 100% of the split and every other variant 0%, and removing the new condition later does not bring the old split back.",
+            success,
+            false
+        ))
+    }
+    return out
+}
+
+export func statusFor(r: Json, types: Json[]) Json {
+    fields := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    if rtId == "feature-flag" {
+        if fields.flag("active") {
+            return Json { status: "healthy", label: "Enabled" }
+        }
+        return Json { status: "unknown", label: "Disabled" }
+    }
+    if rtId == "experiment" {
+        s := fields.text("status")
+        var st = "unknown"
+        if s == "running" { st = "healthy" }
+        else if s == "paused" { st = "degraded" }
+        else if s == "draft" { st = "info" }
+        return Json { status: st, label: s != "" ? s : "Experiment" }
+    }
+    if rtId == "hog-function" {
+        if fields.flag("enabled") {
+            t := fields.text("type")
+            return Json { status: "healthy", label: t != "" ? t : "Enabled" }
+        }
+        return Json { status: "unknown", label: "Disabled" }
+    }
+    if rtId == "batch-export" {
+        if fields.flag("paused") {
+            return Json { status: "unknown", label: "Paused" }
+        }
+        last := fields.text("lastRunStatus")
+        st := last == "Failed" || last == "FailedRetryable" ? "error" : "healthy"
+        return Json { status: st, label: last != "" ? last : "Active" }
+    }
+    if rtId == "cohort" {
+        if fields.flag("isCalculating") {
+            return Json { status: "provisioning", label: "Calculating" }
+        }
+        cnt := fields.text("count")
+        return Json { status: "info", label: (cnt != "" ? cnt : "0") + " persons" }
+    }
+    return Json { status: "info", label: resourceTypeDisplayName(types, rtId) }
+}
+
+func projectApp(r: Json) string {
+    base := r.get("resolvedOutputs").text(baseKey())
+    project := r.get("fields").text("projectId")
+    return base != "" && project != "" ? base + "/project/" + project : ""
+}
+
+func lastSlashPart(s: string) string {
+    if s == "" { return "" }
+    parts := split(s, "/")
+    return parts.length > 0 ? parts[parts.length - 1] : ""
+}
+
+func findFieldLabel(types: Json[], rtId: string, fieldKey: string) string {
+    for rt in types {
+        if rt.text("id") != rtId { continue }
+        for fDef in rt.rows("fields") {
+            if fDef.text("key") == fieldKey {
+                lbl := fDef.text("label")
+                if lbl != "" { return lbl }
+            }
+        }
+    }
+    return fieldKey
+}
+
+export func renderPostHogDetail(r: Json, types: Json[]) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    rtId := r.text("resourceTypeId")
+    st := statusFor(r, types)
+    app := projectApp(r)
+    id := lastSlashPart(r.text("externalId"))
+    typeName := resourceTypeDisplayName(types, rtId)
+    base := outputs.text(baseKey())
+
+    var sections: Json[] = []
+    var actions: Json[] = []
+    var hasSqlEditor = false
+    var sqlEditor = Json {}
+
+    if rtId == "organization" {
+        var orgItems: Json[] = []
+        orgItems = kvPush(orgItems, "Name", fields.get("name"), false)
+        orgItems = kvPush(orgItems, "Slug", fields.get("slug"), true)
+        orgItems = kvPush(orgItems, "Plan", fields.get("plan"), false)
+        orgItems = kvPush(orgItems, "Members", fields.get("memberCount"), false)
+        orgItems = kvPush(orgItems, "Projects", fields.get("projectCount"), false)
+        orgItems = kvPush(orgItems, "Region", fields.get("region"), false)
+        orgItems = kvPushStr(orgItems, "Organization ID", r.text("externalId"), true)
+
+        var billItems: Json[] = []
+        billItems = kvPushStr(billItems, "Spend so far", usdText(fields.get("currentTotalUsd")), false)
+        billItems = kvPushStr(billItems, "Projected", usdText(fields.get("projectedTotalUsd")), false)
+        billItems = kvPush(billItems, "Period ends", fields.get("periodEnd"), false)
+
+        sections = [
+            sectionNode("Organization", [kvNode(orgItems)]),
+            sectionNode("Billing period", [
+                kvNode(billItems),
+                mutedNode("Spend comes from PostHog's billing service and needs the billing:read scope. Self-hosted instances have none.")
+            ])
+        ]
+        actions = pushOpenUrl(actions, "Open billing", base != "" ? base + "/organization/billing" : "")
+    } else if rtId == "project" {
+        var pItems: Json[] = []
+        pItems = kvPush(pItems, "Project ID", fields.get("projectId"), true)
+        pItems = kvPush(pItems, "Time zone", fields.get("timezone"), false)
+        pItems = kvPush(pItems, "Has events", jsonValue(fields.flag("ingestedEvent")), false)
+        if fields.flag("isDemo") {
+            pItems = kvPush(pItems, "Demo", jsonValue(true), false)
+        }
+        pItems = kvPush(pItems, "Region", fields.get("region"), false)
+        pItems = kvPush(pItems, "API host", outputs.get("apiHost"), true)
+        pItems = kvPush(pItems, "Project API key", outputs.get("projectApiKey"), true)
+
+        sections = [
+            sectionNode("Project", [
+                kvNode(pItems),
+                mutedNode("Run HogQL against this project from the SQL Editor tab, for example SELECT event, count() FROM events GROUP BY event.")
+            ])
+        ]
+        actions = pushOpenUrl(actions, "Open PostHog", base != "" ? base + "/project/" + fields.text("projectId") : "")
+        hasSqlEditor = true
+        sqlEditor = Json {
+            connectionStringOutputKey: "projectId",
+            defaultQuery: "SELECT event, count() AS c FROM events WHERE timestamp > now() - INTERVAL 1 DAY GROUP BY event ORDER BY c DESC LIMIT 50"
+        }
+    } else if rtId == "feature-flag" {
+        active := fields.flag("active")
+        var fItems: Json[] = []
+        fItems = kvPush(fItems, "Key", fields.get("key"), true)
+        fItems = kvPush(fItems, "Description", fields.get("name"), false)
+        fItems = kvPush(fItems, "Enabled", jsonValue(active), false)
+        rolloutField := fields.get("rolloutPercentage")
+        if rolloutField.present() {
+            fItems = kvPushStr(fItems, "Rollout", rolloutField.asText() + "%", false)
+        }
+        fItems = kvPush(fItems, "Release conditions", fields.get("conditionCount"), false)
+        fItems = kvPush(fItems, "Variants", fields.get("variants"), false)
+        fItems = kvPush(fItems, "Tags", fields.get("tags"), false)
+        fItems = kvPush(fItems, "Status", fields.get("status"), false)
+        fItems = kvPush(fItems, "Last evaluated", fields.get("lastCalledAt"), false)
+        fItems = kvPush(fItems, "Created", fields.get("createdAt"), false)
+
+        filtersStr := fields.text("filtersJson")
+        sections = [
+            sectionNode("Feature flag", [kvNode(fItems)]),
+            sectionNode("Filters", [
+                Json { kind: "text", variant: "mono", content: filtersStr != "" ? filtersStr : "{}", copyable: true }
+            ])
+        ]
+        actions = pushOpenUrl(actions, "Open in PostHog", app != "" ? app + "/feature_flags/" + id : "")
+        if active {
+            actions.push(actNode(
+                "Turn off",
+                "disable",
+                "Turn this flag off? Every user gets the off value until it is turned back on.",
+                "Flag turned off",
+                false
+            ))
+        } else {
+            actions.push(actNode("Turn on", "enable", "", "Flag turned on", false))
+        }
+        for ra in rolloutActions(filtersStr) {
+            actions.push(ra)
+        }
+    } else if rtId == "experiment" {
+        s := fields.text("status")
+        var eItems: Json[] = []
+        eItems = kvPush(eItems, "Description", fields.get("description"), false)
+        eItems = kvPushStr(eItems, "Status", s, false)
+        eItems = kvPush(eItems, "Feature flag", fields.get("featureFlagKey"), true)
+        eItems = kvPush(eItems, "Type", fields.get("type"), false)
+        eItems = kvPush(eItems, "Started", fields.get("startDate"), false)
+        eItems = kvPush(eItems, "Ended", fields.get("endDate"), false)
+        eItems = kvPush(eItems, "Conclusion", fields.get("conclusion"), false)
+        if fields.flag("archived") {
+            eItems = kvPush(eItems, "Archived", jsonValue(true), false)
+        }
+        sections = [sectionNode("Experiment", [kvNode(eItems)])]
+        actions = pushOpenUrl(actions, "Open in PostHog", app != "" ? app + "/experiments/" + id : "")
+        if s == "draft" {
+            actions.push(actNode(
+                "Launch",
+                "launch",
+                "Launch this experiment? Its flag turns on and users start getting variants.",
+                "Experiment launched",
+                false
+            ))
+        }
+        if s == "running" {
+            actions.push(actNode(
+                "Pause",
+                "pause",
+                "Pause this experiment? Its flag is turned off.",
+                "Experiment paused",
+                false
+            ))
+            actions.push(actNode(
+                "End",
+                "end",
+                "End this experiment? Results stop at now; the flag is left as it is.",
+                "Experiment ended",
+                false
+            ))
+        }
+        if s == "paused" {
+            actions.push(actNode("Resume", "resume", "", "Experiment resumed", false))
+        }
+        if s == "stopped" && !fields.flag("archived") {
+            actions.push(actNode("Archive", "archive", "", "Experiment archived", false))
+        }
+    } else if rtId == "batch-export" {
+        paused := fields.flag("paused")
+        var bItems: Json[] = []
+        bItems = kvPush(bItems, "Destination", fields.get("destination"), false)
+        bItems = kvPush(bItems, "Model", fields.get("model"), false)
+        bItems = kvPush(bItems, "Interval", fields.get("interval"), false)
+        bItems = kvPush(bItems, "Paused", jsonValue(paused), false)
+        bItems = kvPushStr(bItems, "Last run", joinSubtitle([fields.text("lastRunStatus"), fields.text("lastRunAt")]), false)
+        sections = [sectionNode("Batch export", [kvNode(bItems)])]
+        actions = pushOpenUrl(actions, "Open in PostHog", app != "" ? app + "/pipeline/batch-exports/" + id : "")
+        if paused {
+            actions.push(actNode("Resume", "unpause", "", "Batch export resumed", false))
+        } else {
+            actions.push(actNode(
+                "Pause",
+                "pause",
+                "Pause this batch export? Missed intervals are not backfilled automatically.",
+                "Batch export paused",
+                false
+            ))
+        }
+    } else if rtId == "hog-function" {
+        enabled := fields.flag("enabled")
+        var hItems: Json[] = []
+        hItems = kvPush(hItems, "Type", fields.get("type"), false)
+        hItems = kvPush(hItems, "Template", fields.get("template"), false)
+        hItems = kvPush(hItems, "Enabled", jsonValue(enabled), false)
+        hItems = kvPush(hItems, "State", fields.get("state"), false)
+        hItems = kvPush(hItems, "Description", fields.get("description"), false)
+        sections = [sectionNode("Destination", [kvNode(hItems)])]
+        actions = pushOpenUrl(actions, "Open in PostHog", app != "" ? app + "/pipeline/destinations/hog-" + id : "")
+        if enabled {
+            actions.push(actNode(
+                "Turn off",
+                "disable",
+                "Turn this off? Events stop flowing to it.",
+                "Turned off",
+                false
+            ))
+        } else {
+            actions.push(actNode("Turn on", "enable", "", "Turned on", false))
+        }
+    } else {
+        skip := ["projectId", "region", "filtersJson", "stepsJson", "dashboardRefs"]
+        var rows: Json[] = []
+        if fields.kind() == "object" {
+            for k in fields.keys() {
+                if includes(skip, k) { continue }
+                rows = kvPush(rows, findFieldLabel(types, rtId, k), fields.get(k), false)
+            }
+        }
+        sections = [sectionNode(typeName, [kvNode(rows)])]
+        actions = pushOpenUrl(actions, "Open in PostHog", outputs.text("url"))
+    }
+
+    pid := fields.text("projectId")
+    subSecond := pid != "" ? "project " + pid : fields.text("region")
+    var schema = Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([typeName, subSecond]),
+        status: Json {
+            kind: "status-dot",
+            status: st.text("status"),
+            label: st.text("label")
+        },
+        sections,
+        headerActions: actions
+    }
+    if hasSqlEditor {
+        schema = schema.set("sqlEditor", sqlEditor)
+    }
+    return withDetailMetricsCapability(schema, types, rtId, metricsWindowMs())
+}
+
+export func renderPostHogSidebar(r: Json, types: Json[]) Json {
+    st := statusFor(r, types)
+    displayName := r.text("displayName")
+    rid := r.text("id")
+    return Json {
+        id: rid,
+        label: displayName != "" ? displayName : rid,
+        status: Json {
+            kind: "status-dot",
+            status: st.text("status"),
+            label: st.text("label")
+        }
+    }
+}

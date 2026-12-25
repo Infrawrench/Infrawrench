@@ -1,0 +1,301 @@
+import { readJson, indexBy, jsonValue } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { contains, join, startsWith, trim } from "std/str"
+import { filter, map } from "std/collections"
+import { invalid, textOr } from "../records"
+import { parseQuestions } from "./answers"
+
+// Older rows stored the entire block array as a JSON string.
+func blocks(message: Json) Json[] {
+    var content = message.get("content")
+    if content.kind() == "string" {
+        text := content.asText()
+        if startsWith(trim(text),"[") { content = readJson(text) }
+        if content.kind() != "array" { return [Json { type: "text", text }] }
+    }
+    var items: Json[] = []
+    if content.kind() != "array" && message.get("text").kind() == "string" {
+        items.push(Json { type: "text", text: message.text("text") })
+    }
+    for block in content.list() {
+        if block.get("type").kind() == "string" { items.push(block) }
+    }
+    return items
+}
+
+func toolOutput(result: Json) Json {
+    content := result.get("content")
+    if content.kind() != "array" { return content }
+    return jsonValue(join(map(content.list(),(part: Json) => part.text("text")),"\n"))
+}
+
+func toolCard(block: Json, action: Json, secret: Json, result: Json) Json {
+    key := block.text("id")
+    name := block.text("name")
+    input := block.get("input")
+    if name == "sleep" {
+        seconds := parseNumber(input.text("seconds"))
+        return Json { key, name, kind: "sleep", seconds: finite(seconds) ? "" + seconds : "a few" }
+    }
+    // A secret request can only display the server's prompt. Neither side of the tool exchange is displayable.
+    if name == "write_workflow_secret" {
+        if !secret.present() { return jsonValue(null) }
+        return Json {
+            key, name, kind: "secret", id: secret.get("id"), title: textOr(secret.text("title"),"Enter " + secret.text("name")),
+            description: secret.get("description"), status: secret.get("status")
+        }
+    }
+    if name == "ask_question" {
+        parsed := parseQuestions(action.get("toolInput").present() ? action.get("toolInput") : input)
+        status := action.text("status")
+        resolved := status == "executed" || (status != "pending" && result.present())
+        return Json {
+            key, name, kind: "questions", id: action.get("id"), status, resolved,
+            questions: parsed.rows("questions"), result: action.get("result").present() ? action.get("result") : toolOutput(result)
+        }
+    }
+    var fields = Json {}
+    var snippets: Json[] = []
+    for field in input.keys() {
+        value := input.get(field)
+        if value.kind() == "string" && contains(value.asText(),"\n") {
+            snippets.push(Json { key: field, text: value })
+        } else { fields = fields.set(field,value) }
+    }
+    status := textOr(action.text("status"),result.flag("is_error") ? "errored" : "executed")
+    return Json {
+        key, name, kind: "tool", id: action.get("id"), status, summary: action.get("summary"),
+        fields: fields.keys().length > 0 || snippets.length == 0 ? fields.pretty() : "", blocks: snippets,
+        result: action.get("result").present() ? action.get("result") : toolOutput(result),
+        isError: action.get("isError").present() ? action.get("isError") : result.get("is_error")
+    }
+}
+
+func matches(request: Json, id: string, message: string) bool {
+    thread := request.text("conversationId")
+    owner := request.text("messageId")
+    return (thread == "" || thread == id) && (owner == "" || owner == message)
+}
+
+func assistant(row: Json, thread: string, actions: Json, secrets: Json, results: Json) Json[] {
+    var parts: Json[] = []
+    var index = 0
+    id := row.text("id")
+    for block in row.rows("content") {
+        if block.text("type") == "text" && block.text("text") != "" {
+            parts.push(Json { kind: "text", key: id + "-" + index, text: block.text("text") })
+        }
+        if block.text("type") == "tool_use" {
+            key := block.text("id")
+            action := actions.get(key)
+            secret := secrets.get(key)
+            allowed := matches(action,thread,id) && action.text("toolName") == block.text("name")
+            card := toolCard(block,allowed ? action : jsonValue(null),matches(secret,thread,id) ? secret : jsonValue(null),results.get(key))
+            if card.present() { parts.push(card) }
+        }
+        index++
+    }
+    return parts
+}
+
+export func historyView(raw: string, id: string) string {
+    history := readJson(raw)
+    conversation := history.get("conversation")
+    if id == "" || (conversation.text("id") != "" && conversation.text("id") != id) || history.get("messages").kind() != "array" {
+        return invalid(textOr(history.text("error"),"Couldn’t load the conversation."))
+    }
+    var messages: Json[] = []
+    var output: Json[] = []
+    for message in history.rows("messages") {
+        if message.text("conversationId") != "" && message.text("conversationId") != id {
+            return invalid("The message does not belong to this conversation.")
+        }
+        content := blocks(message)
+        messages.push(Json { id: message.get("id"), role: message.text("role"), content })
+        for block in content {
+            if block.text("type") == "tool_result" { output.push(block) }
+        }
+    }
+    results := indexBy(output,"tool_use_id")
+    // Scope before indexing as well as rendering. An action from another
+    // thread cannot replace a valid tool, block this thread or trigger resume.
+    belongs := (request: Json) => request.text("conversationId") == "" || request.text("conversationId") == id
+    pending := filter(history.rows("pendingActions"),belongs)
+    requests := filter(history.rows("pendingSecretRequests"),belongs)
+    actions := indexBy(pending,"toolUseId")
+    secrets := indexBy(requests,"toolUseId")
+    var blocked = false
+    for action in pending {
+        if action.text("status") == "pending" || action.text("status") == "approved" { blocked = true }
+    }
+    for request in requests {
+        if request.text("status") == "pending" || request.text("status") == "submitting" { blocked = true }
+    }
+    var rows: Json[] = []
+    for row in messages {
+        if row.text("role") == "user" {
+            var lines: string[] = []
+            for block in row.rows("content") {
+                if block.text("type") == "text" { lines.push(block.text("text")) }
+            }
+            text := join(lines,"\n")
+            if text != "" { rows.push(Json { id: row.get("id"), user: true, text }) }
+        } else if row.text("role") == "assistant" {
+            parts := assistant(row,id,actions,secrets,results)
+            if parts.length > 0 { rows.push(Json { id: row.get("id"), parts }) }
+        }
+    }
+    return Json {
+        conversation, rows, count: rows.length, empty: messages.length == 0, blocked, canResume: !blocked && pending.length + requests.length > 0
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func viewFor(payload: Json, threadId: string) Json {
+        base := Json { messages: [] }
+        return readJson(historyView(base.merge(payload).encode(), threadId))
+    }
+
+    [test]
+    func rich_history_hides_thinking_and_tool_only_messages_and_preserves_multiline_code() {
+        conversation := viewFor(Json {
+            messages: [
+                Json { role: "user", content: "[{\"type\":\"text\",\"text\":\"hello\"}]" },
+                Json {
+                    role: "assistant",
+                    id: "m",
+                    content: [
+                        Json { "type": "thinking", thinking: "private" },
+                        Json { "type": "text", text: "**Reply**" },
+                        Json { "type": "tool_use", id: "c", name: "create", input: Json { source: "let a=2;\nreturn a;" } }
+                    ]
+                },
+                Json {
+                    role: "user",
+                    content: [
+                        Json { "type": "tool_result", tool_use_id: "c", content: [Json { text: "Executed" }] }
+                    ]
+                }
+            ]
+        }, "thread")
+
+        rows := conversation.rows("rows")
+        assertEq(rows.length, 2)
+        assertEq(rows[0].text("text"), "hello")
+        parts := rows[1].rows("parts")
+        assertEq(parts[0].text("text"), "**Reply**")
+        assertEq(parts[1].text("result"), "Executed")
+        assertContains(parts[1].rows("blocks")[0].text("text"), "\nreturn")
+        assert(!contains(conversation.encode(), "private"))
+    }
+
+    [test]
+    func resume_checks_include_in_flight_requests_and_never_cross_conversations() {
+        rejected := [Json { status: "rejected" }]
+        assertEq(viewFor(Json { pendingActions: rejected }, "thread").flag("canResume"), true)
+
+        for status in ["approved", "pending"] {
+            assertEq(viewFor(Json { pendingActions: [Json { status }] }, "thread").flag("canResume"), false)
+        }
+        for status in ["pending", "submitting"] {
+            assertEq(viewFor(Json {
+                pendingActions: rejected,
+                pendingSecretRequests: [Json { status }]
+            }, "thread").flag("canResume"), false)
+        }
+        assertEq(viewFor(Json {}, "thread").flag("canResume"), false)
+        assert(viewFor(Json { conversation: Json { id: "old" } }, "thread").text("error") != "")
+        assert(viewFor(Json { messages: [Json { conversationId: "old" }] }, "thread").text("error") != "")
+    }
+
+    [test]
+    func secret_requests_have_own_controls_and_never_display_tool_input_or_results() {
+        tool := Json {
+            "type": "tool_use",
+            id: "t",
+            name: "write_workflow_secret",
+            input: Json { value: "not-for-display" }
+        }
+        model := viewFor(Json {
+            messages: [
+                Json { id: "m", role: "assistant", content: [tool] },
+                Json {
+                    role: "user",
+                    content: [Json { "type": "tool_result", tool_use_id: "t", content: "not-for-display" }]
+                }
+            ],
+            pendingSecretRequests: [
+                Json { id: "s", name: "token", status: "pending", toolUseId: "t", messageId: "m" }
+            ]
+        }, "thread")
+
+        assertEq(model.rows("rows")[0].rows("parts")[0].text("kind"), "secret")
+        assert(!contains(model.encode(), "not-for-display"))
+    }
+
+    [test]
+    func question_cards_use_recorded_reply_and_never_display_foreign_pending_action() {
+        conversation := Json {
+            id: "abc",
+            model: "claude-sonnet-5-5",
+            title: "Questions",
+            updatedAt: "2026-01-11T10:00:00Z"
+        }
+        question := Json {
+            "type": "tool_use",
+            name: "ask_question",
+            id: "q",
+            input: Json {
+                questions: [Json { id: "name", "type": "text", prompt: "Name?" }]
+            }
+        }
+        messages := [
+            Json { id: "assistant", role: "assistant", content: [question] },
+            Json {
+                id: "tool",
+                role: "user",
+                content: [Json { "type": "tool_result", tool_use_id: "q", content: "Demo" }]
+            }
+        ]
+        action := Json {
+            id: "pending",
+            toolUseId: "q",
+            toolName: "ask_question",
+            messageId: "assistant",
+            status: "executed",
+            result: "Recorded answer",
+            conversationId: "abc"
+        }
+
+        recorded := readJson(historyView(Json {
+            conversation,
+            messages,
+            pendingActions: [action]
+        }.encode(), "abc"))
+        recordedCard := recorded.rows("rows")[0].rows("parts")[0]
+        assertEq(recordedCard.flag("resolved"), true)
+        assertEq(recordedCard.text("result"), "Recorded answer")
+
+        foreign := readJson(historyView(Json {
+            conversation,
+            messages,
+            pendingActions: [action.set("conversationId", "foreign")]
+        }.encode(), "abc"))
+        foreignCard := foreign.rows("rows")[0].rows("parts")[0]
+        assertEq(foreignCard.flag("resolved"), true)
+        assertEq(foreignCard.text("result"), "Demo")
+        assert(!contains(foreign.encode(), "Recorded answer"))
+        assertEq(foreign.flag("canResume"), false)
+
+        blockedElsewhere := readJson(historyView(Json {
+            conversation,
+            messages,
+            pendingActions: [action],
+            pendingSecretRequests: [Json { status: "pending", conversationId: "foreign" }]
+        }.encode(), "abc"))
+        assertEq(blockedElsewhere.flag("canResume"), true)
+    }
+}

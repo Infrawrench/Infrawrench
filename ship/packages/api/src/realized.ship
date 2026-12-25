@@ -1,0 +1,493 @@
+import { Dict, compareText, dict, includes, slice, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs, fixed, max, min, round } from "std/math"
+import { len, split, substring } from "std/str"
+import { isoFromMillis } from "std/time"
+import { jsonColumn, timeOrNull } from "./auth"
+import { chargesByPeriod } from "./change_impact"
+import { CostView, allocationRules, readOnly, rowAmountForBasis, seesWhole } from "./cost_rows"
+import { rowsOrLog } from "./found"
+import { Window, dayOf, dayPlus } from "./ranges"
+
+// What the savings somebody made came to. Nothing is stored: bills arrive late
+// and are corrected, so every reading is worked out from them again.
+
+const MONTH_DAYS = 30.437
+// The fewest billed days before an action that say what a thing cost.
+const FEWEST_BASELINE_DAYS = 3
+// How many of the last days the current cost is read from.
+const RATE_DAYS = 7
+const FEWEST_SHORTFALL_DAYS = 3
+const OLDEST_DAYS = 1098
+const MOST_EVENTS = 5000
+
+func cents(value: number) number { return round(value * 100) / 100 }
+
+func earliest(days: string[]) string {
+    var out = ""
+    for day in days { if day != "" && (out == "" || day < out) { out = day } }
+    return out
+}
+
+func latest(days: string[]) string {
+    var out = ""
+    for day in days { if day > out { out = day } }
+    return out
+}
+
+func daysIn(first: string, last: string) string[] {
+    var out: string[] = []
+    var day = first
+    for day <= last {
+        out.push(day)
+        day = dayPlus(day, 1)
+    }
+    return out
+}
+
+func none() Json { return jsonValue(null) }
+
+func or(text: string) Json { return text != "" ? jsonValue(text) : none() }
+
+func known(value: Json) bool { return value.present() && value.kind() == "number" }
+
+// The rows a day's figure is made of, by resource, then by currency and day.
+struct Billed {
+    byDay: Dict<number>
+    // How much each currency came to, whichever way it went.
+    sizes: Dict<number>
+}
+
+struct Rule {
+    // The day it stops counting by age, or "".
+    until: string
+    settings: Json
+    today: string
+    w: Window
+    // The first and last days the account was billed for.
+    covered: Json
+    billed: Billed
+    // Whether there is anything on the bill to look at.
+    measurable: bool
+}
+
+struct Month {
+    realized: number
+    projected: number
+}
+
+struct Realized {
+    figures: Json
+    months: Dict<Month>
+}
+
+func statusOf(event: Json, rule: Rule, basis: string, accrued: number) string {
+    if event.text("endedOn") != "" && event.text("endedOn") < rule.today { return "ended" }
+    if rule.until != "" && rule.until < rule.today { return "complete" }
+    if basis == "unmeasured" || basis == "billing" && accrued == 0 { return "pending" }
+    return "accruing"
+}
+
+// What is saved each day going by what was expected, and what is still paid.
+func estimated(event: Json, projected: Json) Json {
+    kind := event.text("kind")
+    base := event.get("baselineDailyEstimate")
+    later := event.get("postDailyEstimate")
+    off := event.get("offFraction")
+    if known(base) {
+        if kind == "orphan_deletion" { return Json { saved: base, current: 0 } }
+        if (kind == "rightsizing" || kind == "saas_seat") && known(later) { return Json { saved: base.asNum() - later.asNum(), current: later } }
+        if kind == "sleep_schedule" && known(off) { return Json { saved: base.asNum() * off.asNum(), current: base.asNum() * (1 - off.asNum()) } }
+    }
+    return known(projected) ? Json { saved: projected, current: none() } : Json {}
+}
+
+func realization(event: Json, rule: Rule) Realized {
+    months := dict<Month>()
+    monthly := event.get("projectedMonthlyAmount")
+    var projected = known(monthly) && monthly.asNum() > 0 ? jsonValue(monthly.asNum() / MONTH_DAYS) : none()
+    manual := event.text("kind") == "manual"
+    acted := event.text("occurredOn")
+    // On the day itself the bill is partly before and partly after.
+    start := manual ? acted : dayPlus(acted, 1)
+    end := earliest([dayPlus(rule.today, -1), event.text("endedOn"), rule.until])
+
+    var currency = ""
+    var most = -1
+    for code in rule.billed.sizes.keys() {
+        if rule.billed.sizes.getOr(code, 0) > most {
+            currency = code
+            most = rule.billed.sizes.getOr(code, 0)
+        }
+    }
+    paid := (day: string) => rule.billed.byDay.getOr(currency + "\t" + day, 0)
+    window := rule.settings.num("baselineWindowDays")
+    var basis = ""
+    var baseline = none()
+    var accrued: string[] = []
+    if rule.measurable && currency != "" && rule.covered.text("first") != "" {
+        before := daysIn(latest([dayPlus(acted, -window), rule.covered.text("first")]), earliest([dayPlus(acted, -1), rule.covered.text("last")]))
+        var total = 0
+        for day in before { total = total + paid(day) }
+        if before.length > 0 && before.length >= min(FEWEST_BASELINE_DAYS, window) && total > 0 {
+            basis = "billing"
+            baseline = jsonValue(total / before.length)
+            accrued = daysIn(latest([start, rule.covered.text("first")]), earliest([end, rule.covered.text("last")]))
+            if event.text("currency") != "" && event.text("currency") != currency { projected = none() }
+        }
+    }
+    var guess = Json {}
+    if basis == "" {
+        guess = manual ? (known(projected) ? Json { saved: projected, current: none() } : Json {}) : estimated(event, projected)
+        currency = event.text("currency")
+        if guess.get("saved").present() {
+            basis = manual ? "manual" : "estimate"
+            baseline = known(event.get("baselineDailyEstimate")) ? event.get("baselineDailyEstimate") : none()
+            accrued = daysIn(start, end)
+        }
+    }
+    if basis == "" {
+        return Realized {
+            figures: Json { basis: "unmeasured", status: statusOf(event, rule, "unmeasured", 0), realizedCurrency: none(), baselinePerDay: none(), currentPerDay: none(), realizedToDate: none(), realizedInRange: none(), projectedInRange: none(), accruedDays: 0, horizonEndsOn: or(rule.until), shortfall: none() },
+            months
+        }
+    }
+
+    billing := basis == "billing"
+    var toDate = 0
+    var inRange = 0
+    var expected = 0
+    for day in accrued {
+        saved := billing ? baseline.asNum() - paid(day) : guess.num("saved")
+        toDate = toDate + saved
+        if day < rule.w.first || day > rule.w.last { continue }
+        inRange = inRange + saved
+        expected = expected + projected.asNum()
+        month := substring(day, 0, 7)
+        so := months.getOr(month, Month { realized: 0, projected: 0 })
+        months.put(month, Month { realized: so.realized + saved, projected: so.projected + projected.asNum() })
+    }
+    for month in months.keys() {
+        so := months.getOr(month, Month { realized: 0, projected: 0 })
+        months.put(month, Month { realized: cents(so.realized), projected: cents(so.projected) })
+    }
+    recent := slice(accrued, max(0, accrued.length - RATE_DAYS), accrued.length)
+    var current = none()
+    if recent.length > 0 && (billing || known(guess.get("current"))) {
+        var sum = 0
+        for day in recent { sum = sum + (billing ? paid(day) : guess.num("current")) }
+        current = jsonValue(sum / recent.length)
+    }
+    var shortfall = none()
+    if billing && known(current) && accrued.length >= FEWEST_SHORTFALL_DAYS {
+        rate := baseline.asNum() - current.asNum()
+        grew := rate < 0
+        if grew || known(projected) && rate < rule.settings.num("shortfallThresholdPercent") / 100 * projected.asNum() {
+            shortfall = Json { kind: grew ? "grew_back" : "below_projection", realizedPerDay: cents(rate), projectedPerDay: known(projected) ? jsonValue(cents(projected.asNum())) : none() }
+        }
+    }
+    return Realized {
+        figures: Json {
+            basis, status: statusOf(event, rule, basis, accrued.length), realizedCurrency: or(currency),
+            baselinePerDay: known(baseline) ? jsonValue(cents(baseline.asNum())) : none(), currentPerDay: known(current) ? jsonValue(cents(current.asNum())) : none(),
+            realizedToDate: cents(toDate), realizedInRange: cents(inRange), projectedInRange: known(projected) ? jsonValue(cents(expected)) : none(),
+            accruedDays: accrued.length, horizonEndsOn: or(rule.until), shortfall
+        },
+        months
+    }
+}
+
+// The cost centre an action belongs to. It is about a thing and not a service,
+// so a rule that names a service says nothing about it.
+func centreFor(rules: Json[], accountId: string, pluginId: string, tags: Json) string {
+    for rule in rules {
+        m := rule.get("match")
+        if m.text("service") != "" || m.text("accountId") + m.text("pluginId") + m.text("tagKey") == "" { continue }
+        if m.text("accountId") != "" && m.text("accountId") != accountId { continue }
+        if m.text("pluginId") != "" && m.text("pluginId") != pluginId { continue }
+        if m.text("tagKey") != "" {
+            if !tags.get(m.text("tagKey")).exists() { continue }
+            if m.get("tagValue").exists() && m.text("tagValue") != tags.text(m.text("tagKey")) { continue }
+        }
+        return rule.text("cost_centre_id")
+    }
+    return ""
+}
+
+func kindLabel(kind: string) string {
+    labels := Json { rightsizing: "Right-sizing", orphan_deletion: "Orphan cleanup", sleep_schedule: "Sleep schedule", commitment: "Commitments", saas_seat: "SaaS seats", manual: "Logged manually" }
+    return labels.text(kind)
+}
+
+// ---------------------------------------------------------------------------
+// Adding up
+// ---------------------------------------------------------------------------
+
+// Sums by currency and by something else, in the order they first turn up.
+struct Sums {
+    rows: Dict<Json>
+}
+
+func add(sums: Sums, key: string, fresh: Json, realized: number, projected: number, count: number) void {
+    so := sums.rows.getOr(key, fresh.merge(Json { realized: 0, projected: 0, events: 0 }))
+    sums.rows.put(key, so.merge(Json { realized: so.num("realized") + realized, projected: so.num("projected") + projected, events: so.num("events") + count }))
+}
+
+func summed(sums: Sums, counted: bool) Json[] {
+    var out: Json[] = []
+    for row in sums.rows.values() {
+        rounded := row.merge(Json { realized: cents(row.num("realized")), projected: cents(row.num("projected")) })
+        out.push(counted ? rounded : rounded.dropKey("events"))
+    }
+    return out
+}
+
+func byRealized(rows: Json[]) Json[] { return sorted(rows, (a: Json, b: Json) => b.num("realized") - a.num("realized")) }
+
+// ---------------------------------------------------------------------------
+// The report
+// ---------------------------------------------------------------------------
+
+func newBilled() Billed { return Billed { byDay: dict<number>(), sizes: dict<number>() } }
+
+func eventOf(row: Json, accountName: string) Json {
+    return Json {
+        id: row.get("id"), kind: row.get("kind"), source: row.get("source"), title: row.get("title"), note: or(row.text("note")),
+        occurredOn: substring(row.text("occurred_on"), 0, 10), endedOn: or(substring(row.text("ended_on"), 0, 10)), accountId: or(row.text("account_id")), accountName: or(accountName),
+        pluginId: or(row.text("plugin_id")), resourceTypeId: or(row.text("resource_type_id")), resourceId: or(row.text("resource_id")), resourceName: or(row.text("resource_name")),
+        costCentreId: or(row.text("cost_centre_id")), projectedMonthlyAmount: row.text("projected_monthly_amount") != "" ? jsonValue(row.num("projected_monthly_amount")) : none(), currency: or(row.text("currency")),
+        horizonMonths: row.text("horizon_months") != "" ? jsonValue(row.num("horizon_months")) : none(), costAnnotationId: or(row.text("cost_annotation_id")), createdByUserId: or(row.text("created_by_user_id")),
+        createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func numberOr(row: Json, column: string) Json { return row.text(column) != "" ? jsonValue(row.num(column)) : none() }
+
+export func realizedReport(view: CostView, w: Window, settings: Json, nowMs: number) Json {
+    db := view.db
+    orgId := view.orgId
+    today := dayOf(nowMs)
+    yesterday := dayPlus(today, -1)
+    accounts := dict<Json>()
+    for a in rowsOrLog(db, "Savings accounts", "SELECT id, display_name, plugin_id FROM accounts WHERE organization_id = $1", [jsonValue(orgId)]) { accounts.put(a.text("id"), a) }
+    centres := dict<string>()
+    for c in rowsOrLog(db, "Savings cost centres", "SELECT id, name FROM cost_centres WHERE organization_id = $1", [jsonValue(orgId)]) { centres.put(c.text("id"), c.text("name")) }
+    rules := allocationRules(db, orgId)
+    limited := view.layers.length > 0
+    // An action has no cost row to hold against somebody's limits, so it is
+    // seen by those who see all of its account.
+    seen := (accountId: string) => !limited || accountId != "" && seesWhole(view, accountId)
+
+    var events: Json[] = []
+    var from_ = w.first
+    for row in rowsOrLog(db, "Savings", "SELECT * FROM savings_events WHERE organization_id = $1 AND occurred_on <= $2 ORDER BY occurred_on DESC, created_at DESC LIMIT " + MOST_EVENTS, [jsonValue(orgId), jsonValue(w.last)]) {
+        if !seen(row.text("account_id")) { continue }
+        events.push(row)
+        from_ = earliest([from_, dayPlus(substring(row.text("occurred_on"), 0, 10), -settings.num("baselineWindowDays"))])
+    }
+    from_ = latest([from_, dayPlus(today, -OLDEST_DAYS)])
+
+    coverage := dict<Json>()
+    for row in rowsOrLog(db, "Savings coverage", "SELECT account_id, CAST(MIN(day) AS TEXT) AS first, CAST(MAX(day) AS TEXT) AS last FROM cost_daily WHERE organization_id = $1 GROUP BY account_id", [jsonValue(orgId)]) {
+        coverage.put(row.text("account_id"), Json { first: substring(row.text("first"), 0, 10), last: substring(row.text("last"), 0, 10) })
+    }
+    var wanted: string[] = []
+    var held: string[] = []
+    for e in events {
+        if e.text("external_id") != "" && !includes(wanted, e.text("external_id")) { wanted.push(e.text("external_id")) }
+        if e.text("account_id") != "" && !includes(held, e.text("account_id")) { held.push(e.text("account_id")) }
+    }
+    spend := dict<Billed>()
+    discounts := dict<number>()
+    fees := dict<number>()
+    read := readOnly(view, ["account_id", "day", "resource_id", "currency"], from_ <= yesterday ? from_ : yesterday, yesterday, "resource_id", wanted)
+    kept := readOnly(view, ["account_id", "day", "currency", "charge_type"], w.first, w.last, "charge_type", ["commitment_discount", "commitment_fee"])
+    if read.problem != "" || kept.problem != "" { return Json { error: "Cost data could not be read. Try again shortly." } }
+    for row in read.rows {
+        day := row.text("date")
+        id := row.text("resourceId")
+        currency := row.text("currency")
+        if id != "" && includes(wanted, id) && (held.length == 0 || includes(held, row.text("accountId"))) {
+            if !spend.has(id) { spend.put(id, newBilled()) }
+            so := spend.getOr(id, newBilled())
+            key := currency + "\t" + day
+            amount := rowAmountForBasis(row, "cash")
+            so.sizes.put(currency, so.sizes.getOr(currency, 0) - abs(so.byDay.getOr(key, 0)) + abs(so.byDay.getOr(key, 0) + amount))
+            so.byDay.put(key, so.byDay.getOr(key, 0) + amount)
+        }
+    }
+    for row in kept.rows {
+        day := row.text("date")
+        currency := row.text("currency")
+        if day < w.first || day > w.last || day > yesterday { continue }
+        at := row.text("accountId") + "\t" + currency + "\t" + day
+        // A discount is billed as less than nothing.
+        if row.text("chargeType") == "commitment_discount" { discounts.put(at, discounts.getOr(at, 0) - rowAmountForBasis(row, "cash")) }
+        if row.text("chargeType") == "commitment_fee" { fees.put(at, fees.getOr(at, 0) + rowAmountForBasis(row, "amortized")) }
+    }
+
+    totals := Sums { rows: dict<Json>() }
+    months := Sums { rows: dict<Json>() }
+    kinds := Sums { rows: dict<Json>() }
+    byCentre := Sums { rows: dict<Json>() }
+    byAccount := Sums { rows: dict<Json>() }
+    count := (event: Json, done: Realized) => {
+        if done.figures.text("basis") == "unmeasured" { return }
+        paidIn := done.figures.text("realizedCurrency")
+        plannedIn := event.text("currency") != "" ? event.text("currency") : paidIn
+        same := paidIn != "" && paidIn == plannedIn
+        put := (currency: string, realized: number, projected: number, events: number) => {
+            if currency == "" { return }
+            add(totals, currency, Json { currency }, realized, projected, 0)
+            kind := event.text("kind")
+            add(kinds, kind + "\t" + currency, Json { key: kind, label: kindLabel(kind), currency }, realized, projected, events)
+            centre := event.text("attributedCostCentreId")
+            add(byCentre, centre + "\t" + currency, Json { key: centre, label: event.text("attributedCostCentreName") != "" ? event.text("attributedCostCentreName") : "Unallocated", currency }, realized, projected, events)
+            account := event.text("accountId")
+            add(byAccount, account + "\t" + currency, Json { key: account, label: event.text("accountName") != "" ? event.text("accountName") : "No account", currency }, realized, projected, events)
+        }
+        realized := done.figures.num("realizedInRange")
+        projected := done.figures.num("projectedInRange")
+        if same { put(paidIn, realized, projected, 1) } else {
+            put(paidIn, realized, 0, 1)
+            put(plannedIn, 0, projected, paidIn == "" ? 1 : 0)
+        }
+        for month in done.months.keys() {
+            so := done.months.getOr(month, Month { realized: 0, projected: 0 })
+            if paidIn != "" { add(months, month + "\t" + paidIn, Json { month, currency: paidIn }, so.realized, same ? so.projected : 0, 0) }
+            if !same && plannedIn != "" { add(months, month + "\t" + plannedIn, Json { month, currency: plannedIn }, 0, so.projected, 0) }
+        }
+    }
+
+    var out: Json[] = []
+    for row in events {
+        accountId := row.text("account_id")
+        event := eventOf(row, accounts.getOr(accountId, Json {}).text("display_name"))
+        acted := event.text("occurredOn")
+        horizon := row.text("horizon_months") != "" ? row.num("horizon_months") : settings.num("horizonMonths")
+        onBill := row.text("external_id") != "" && accountId != "" && !chargesByPeriod(row.text("plugin_id"))
+        rule := Rule {
+            until: row.text("kind") == "sleep_schedule" ? "" : dayPlus(acted, max(1, round(horizon * MONTH_DAYS))),
+            settings, today, w, covered: accountId != "" ? coverage.getOr(accountId, Json {}) : Json {},
+            billed: spend.getOr(row.text("external_id"), newBilled()), measurable: onBill
+        }
+        done := realization(event.merge(Json { baselineDailyEstimate: numberOr(row, "baseline_daily_estimate"), postDailyEstimate: numberOr(row, "post_daily_estimate"), offFraction: numberOr(row, "off_fraction") }), rule)
+        centre := row.text("cost_centre_id") != "" ? row.text("cost_centre_id") : centreFor(rules, accountId, row.text("plugin_id"), jsonColumn(row, "tags"))
+        whole := event.merge(done.figures).merge(Json { attributedCostCentreId: or(centre), attributedCostCentreName: or(centres.getOr(centre, "")), editable: row.text("kind") == "manual" ? "full" : "annotate" })
+        count(whole, done)
+        out.push(whole)
+    }
+
+    // Commitments are read off the bill: what they took off, less what they cost.
+    holders := dict<string[]>()
+    for at in sorted(discounts.keys(), (a: string, b: string) => compareText(a, b)) {
+        cut := len(at) - 11
+        key := substring(at, 0, cut)
+        var days = holders.getOr(key, [])
+        days.push(substring(at, cut + 1, cut + 11))
+        holders.put(key, days)
+    }
+    for key in holders.keys() {
+        parts := split(key, "\t")
+        accountId := parts[0]
+        currency := parts[1]
+        if !seen(accountId) { continue }
+        spread := dict<Month>()
+        var saved = 0
+        var fee = 0
+        var measured = 0
+        var began = ""
+        for day in holders.getOr(key, []) {
+            took := discounts.getOr(key + "\t" + day, 0)
+            if took <= 0 { continue }
+            cost := fees.getOr(key + "\t" + day, 0)
+            saved = saved + took
+            fee = fee + cost
+            measured = measured + 1
+            if began == "" { began = day }
+            so := spread.getOr(substring(day, 0, 7), Month { realized: 0, projected: 0 })
+            spread.put(substring(day, 0, 7), Month { realized: so.realized + took - cost, projected: 0 })
+        }
+        if measured == 0 { continue }
+        for month in spread.keys() { spread.put(month, Month { realized: cents(spread.getOr(month, Month { realized: 0, projected: 0 }).realized), projected: 0 }) }
+        account := accounts.getOr(accountId, Json {})
+        named := account.text("display_name")
+        centre := centreFor(rules, accountId, account.text("plugin_id"), Json {})
+        at := isoFromMillis(nowMs)
+        net := cents(saved - fee)
+        event := Json {
+            id: "commitment:" + accountId + ":" + currency, kind: "commitment", source: "derived", title: "Commitment discounts on " + (named != "" ? named : accountId),
+            note: "On-demand value offset " + fixed(cents(saved), 2) + " " + currency + ", less " + fixed(cents(fee), 2) + " " + currency + " of amortized commitment fees, over " + measured + " days with a discount line. Reservations whose discount is built into the rate write no such line and are not counted.",
+            occurredOn: began, endedOn: none(), accountId, accountName: or(named), pluginId: or(account.text("plugin_id")), resourceTypeId: none(), resourceId: none(), resourceName: none(), costCentreId: none(),
+            projectedMonthlyAmount: none(), currency, horizonMonths: none(), costAnnotationId: none(), createdByUserId: none(), createdAt: at, updatedAt: at
+        }
+        done := Realized {
+            figures: Json { basis: "billing", status: "accruing", realizedCurrency: currency, baselinePerDay: none(), currentPerDay: none(), realizedToDate: net, realizedInRange: net, projectedInRange: none(), accruedDays: measured, horizonEndsOn: none(), shortfall: none() },
+            months: spread
+        }
+        whole := event.merge(done.figures).merge(Json { attributedCostCentreId: or(centre), attributedCostCentreName: or(centres.getOr(centre, "")), editable: "none" })
+        count(whole, done)
+        out.push(whole)
+    }
+
+    var short = 0
+    var unmeasured = 0
+    for e in out {
+        if e.get("shortfall").present() { short = short + 1 }
+        if e.text("basis") == "unmeasured" { unmeasured = unmeasured + 1 }
+    }
+    return Json {
+        "from": w.first, to: w.last, settings,
+        totals: byRealized(summed(totals, false)), byMonth: sorted(summed(months, false), (a: Json, b: Json) => compareText(a.text("month"), b.text("month"))),
+        byKind: byRealized(summed(kinds, true)), byCostCentre: byRealized(summed(byCentre, true)), byAccount: byRealized(summed(byAccount, true)),
+        events: sorted(out, (a: Json, b: Json) => compareText(b.text("occurredOn"), a.text("occurredOn"))), shortfallCount: short, unmeasuredCount: unmeasured
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    const TODAY = "2026-03-20"
+
+    func rule(billed: Billed, until: string) Rule {
+        return Rule {
+            until, settings: Json { baselineWindowDays: 14, shortfallThresholdPercent: 70 }, today: TODAY, w: Window { first: "2026-02-01", last: "2026-03-19" },
+            covered: Json { first: "2026-01-01", last: "2026-03-15" }, billed, measurable: true
+        }
+    }
+
+    // $10 a day, and `after` a day from the 1st of March.
+    func bill(after: number) Billed {
+        billed := newBilled()
+        billed.sizes.put("USD", 1)
+        for day in daysIn("2026-02-01", "2026-03-15") { billed.byDay.put("USD\t" + day, day < "2026-03-01" ? 10 : after) }
+        return billed
+    }
+
+    func resized() Json { return Json { kind: "rightsizing", occurredOn: "2026-03-01", endedOn: jsonValue(null), currency: "USD", projectedMonthlyAmount: 8 * MONTH_DAYS } }
+
+    [test]
+    func the_bill_says_what_was_saved() {
+        done := realization(resized(), rule(bill(4), "2027-03-01")).figures
+        // Neither the day itself nor days nobody has been billed for count.
+        assertEq(done.num("accruedDays"), 14)
+        assertEq(done.num("realizedInRange"), 84)
+        assertEq(done.num("projectedInRange"), 112)
+        assertEq(done.text("basis") + " " + done.text("status") + " " + done.get("shortfall").present(), "billing accruing false")
+        // Costing more than before is a loss, not nothing.
+        worse := realization(resized(), rule(bill(12), "2027-03-01")).figures
+        assertEq(worse.num("realizedInRange"), -28)
+        assertEq(worse.get("shortfall").text("kind"), "grew_back")
+    }
+
+    [test]
+    func what_was_logged_by_hand_counts_from_its_day_until_it_ends() {
+        logged := Json { kind: "manual", occurredOn: "2026-02-10", endedOn: "2026-02-19", currency: "EUR", projectedMonthlyAmount: 3 * MONTH_DAYS }
+        done := realization(logged, rule(newBilled(), ""))
+        assertEq(done.figures.num("realizedInRange"), 30)
+        assertEq(done.figures.text("status"), "ended")
+        assertEq(done.months.keys().length, 1)
+        assertEq(realization(logged.dropKey("projectedMonthlyAmount"), rule(newBilled(), "")).figures.text("basis"), "unmeasured")
+    }
+}

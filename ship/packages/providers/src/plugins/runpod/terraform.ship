@@ -1,0 +1,305 @@
+import { jsonValue, readJson } from "std/json"
+import { indexOf, substring, len, startsWith, toLower, contains, trim } from "std/str"
+import {
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+import { splitList } from "./mappers"
+
+func noImportComments() string[] {
+    return [
+        "The runpod/runpod provider cannot import registry credentials: applying this",
+        "creates a new one. Delete the original afterwards if you are migrating."
+    ]
+}
+
+func podImportComments() string[] {
+    return [
+        "Check `terraform plan` shows no replacement before applying: replacing a pod",
+        "destroys it. Environment variable values are not synced. If you add `env`, list",
+        "every key: the first apply removes any it leaves out."
+    ]
+}
+
+func strListVal(value: string) Json {
+    var items: Json[] = []
+    for v in splitList(value) {
+        items.push(tfStr(v))
+    }
+    return tfList(items)
+}
+
+func persistentVolumeVal(size: number, pathVal: string) Json {
+    return tfMap(Json {
+        size: tfNum(size),
+        path: tfStr(pathVal != "" ? pathVal : "/workspace")
+    })
+}
+
+func cpuConfigsVal(value: string) Json {
+    var items: Json[] = []
+    for config in splitList(value) {
+        colon := indexOf(config, ":")
+        id := colon < 0 ? config : substring(config, 0, colon)
+        vcpusStr := colon < 0 ? "" : trim(substring(config, colon + 1, len(config)))
+        vcpusParsed := vcpusStr != "" ? readJson(vcpusStr) : jsonValue(0)
+        vcpusNum := vcpusParsed.kind() == "number" ? vcpusParsed.asNum() : 0
+        items.push(tfMap(Json {
+            cpu_type_id: tfStr(id),
+            vcpu_count: tfNum(vcpusNum)
+        }))
+    }
+    return tfList(items)
+}
+
+func sanitizeVarSegment(raw: string) string {
+    lower := toLower(raw)
+    var out = ""
+    var i = 0
+    n := len(lower)
+    for i < n {
+        ch := substring(lower, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyz0123456789_", ch) {
+            out = out + ch
+        } else {
+            out = out + "_"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+export func mapRunpodTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+
+    if typeId == "network-volume" {
+        sizeVal := fieldNumber(fields, "sizeGb")
+        size := sizeVal.kind() == "number" ? sizeVal.asNum() : 0
+        region := fieldString(fields, "region")
+        if size == 0 || region == "" { return jsonValue(null) }
+        storage := fieldString(fields, "storageType")
+        var attrs = Json {
+            name: tfStr(name),
+            size: tfNum(size),
+            data_center: tfStr(region)
+        }
+        if storage != "" {
+            attrs = attrs.set("type", tfStr(storage))
+        }
+        return Json {
+            resource: Json {
+                "type": "runpod_network_volume",
+                name,
+                attributes: attrs,
+                importId: resource.text("externalId")
+            }
+        }
+    }
+
+    if typeId == "template" {
+        image := fieldString(fields, "imageName")
+        if image == "" { return jsonValue(null) }
+        ports := fieldString(fields, "ports")
+        category := fieldString(fields, "category")
+        auth := fieldString(fields, "containerRegistryAuthId")
+        volVal := fieldNumber(fields, "volumeGb")
+        vol := volVal.kind() == "number" ? volVal.asNum() : 0
+        diskVal := fieldNumber(fields, "containerDiskGb")
+        disk := diskVal.kind() == "number" ? diskVal.asNum() : 0
+        isServerless := fields.get("isServerless").kind() == "boolean" && fields.flag("isServerless")
+
+        var attrs = Json {
+            name: tfStr(name),
+            image: tfStr(image),
+            serverless: tfBool(isServerless),
+            disk: tfNum(disk)
+        }
+        if category != "" { attrs = attrs.set("category", tfStr(category)) }
+        if vol != 0 {
+            attrs = attrs.set("persistent_volume", persistentVolumeVal(vol, fieldString(fields, "volumeMountPath")))
+        }
+        if ports != "" { attrs = attrs.set("ports", strListVal(ports)) }
+        if auth != "" { attrs = attrs.set("registry", tfStr(auth)) }
+
+        return Json {
+            resource: Json {
+                "type": "runpod_template",
+                name,
+                attributes: attrs,
+                importId: resource.text("externalId"),
+                comments: ["Environment variable values are not synced: add `env = { ... }` by hand."]
+            }
+        }
+    }
+
+    if typeId == "serverless-endpoint" {
+        image := fieldString(fields, "imageName")
+        routing := fieldString(fields, "endpointType")
+        scaler := fieldString(fields, "scalerType")
+        if image == "" || routing == "" || scaler == "" { return jsonValue(null) }
+        pools := fieldString(fields, "gpuPools")
+        cpus := fieldString(fields, "cpuConfigs")
+        dcs := fieldString(fields, "dataCenters")
+        vol := fieldString(fields, "networkVolumeId")
+        flashboot := fieldString(fields, "flashboot")
+        idleVal := fieldNumber(fields, "idleTimeout")
+        idle := idleVal.kind() == "number" ? idleVal.asNum() : 0
+        gpuCountVal := fieldNumber(fields, "gpuCount")
+        gpuCount := gpuCountVal.kind() == "number" ? gpuCountVal.asNum() : 1
+        wMinVal := fieldNumber(fields, "workersMin")
+        wMin := wMinVal.kind() == "number" ? wMinVal.asNum() : 0
+        wMaxVal := fieldNumber(fields, "workersMax")
+        wMax := wMaxVal.kind() == "number" ? wMaxVal.asNum() : 1
+        sVal := fieldNumber(fields, "scalerValue")
+        scalerNum := sVal.kind() == "number" ? sVal.asNum() : 4
+
+        var attrs = Json {
+            name: tfStr(name),
+            endpoint_type: tfStr(routing),
+            image: tfStr(image),
+            workers_min: tfNum(wMin),
+            workers_max: tfNum(wMax),
+            scaling_type: tfStr(scaler),
+            scaling_value: tfNum(scalerNum)
+        }
+        if pools != "" {
+            attrs = attrs.set("gpu_pools", strListVal(pools))
+            attrs = attrs.set("gpu_count", tfNum(gpuCount))
+        }
+        if cpus != "" { attrs = attrs.set("cpu", cpuConfigsVal(cpus)) }
+        if idle != 0 { attrs = attrs.set("idle_timeout", tfNum(idle)) }
+        if flashboot != "" { attrs = attrs.set("flashboot", tfStr(flashboot)) }
+        if dcs != "" { attrs = attrs.set("data_center_ids", strListVal(dcs)) }
+        if vol != "" { attrs = attrs.set("network_volumes", tfList([tfStr(vol)])) }
+
+        return Json {
+            resource: Json {
+                "type": "runpod_serverless_endpoint",
+                name,
+                attributes: attrs,
+                importId: resource.text("externalId"),
+                comments: ["Environment variable values are not synced: add `env = { ... }` by hand."]
+            }
+        }
+    }
+
+    if typeId == "pod" {
+        image := fieldString(fields, "imageName")
+        if image == "" { return jsonValue(null) }
+        gpu := fieldString(fields, "gpuTypeId")
+        flavor := fieldString(fields, "cpuFlavorId")
+        ports := fieldString(fields, "ports")
+        mount := fieldString(fields, "volumeMountPath")
+        vol := fieldString(fields, "networkVolumeId")
+        diskVolVal := fieldNumber(fields, "volumeGb")
+        diskVol := diskVolVal.kind() == "number" ? diskVolVal.asNum() : 0
+        cloud := fieldString(fields, "cloudType")
+        more := fieldString(fields, "additionalNetworkVolumes")
+        cDiskVal := fieldNumber(fields, "containerDiskGb")
+        cDisk := cDiskVal.kind() == "number" ? cDiskVal.asNum() : 0
+        gpuCountVal := fieldNumber(fields, "gpuCount")
+        gpuCount := gpuCountVal.kind() == "number" ? gpuCountVal.asNum() : 1
+        vcpusVal := fieldNumber(fields, "vcpus")
+        vcpus := vcpusVal.kind() == "number" ? vcpusVal.asNum() : 2
+
+        var attrs = Json {
+            name: tfStr(name),
+            image: tfStr(image),
+            disk: tfNum(cDisk)
+        }
+        if gpu != "" {
+            attrs = attrs.set("gpu_type_id", tfStr(gpu))
+            attrs = attrs.set("gpu_count", tfNum(gpuCount))
+        } else if flavor != "" {
+            attrs = attrs.set("cpu_type_id", tfStr(flavor))
+            attrs = attrs.set("vcpu_count", tfNum(vcpus))
+        }
+        if cloud != "" {
+            attrs = attrs.set("cloud", tfStr(startsWith(cloud, "Community") ? "COMMUNITY" : "SECURE"))
+        }
+        if diskVol != 0 {
+            attrs = attrs.set("persistent_volume", persistentVolumeVal(diskVol, mount))
+        }
+        if vol != "" {
+            attrs = attrs.set("network_volumes", tfList([
+                tfMap(Json {
+                    volume_id: tfStr(vol),
+                    path: tfStr(mount != "" ? mount : "/workspace")
+                })
+            ]))
+        }
+        if ports != "" { attrs = attrs.set("ports", strListVal(ports)) }
+
+        var comments = podImportComments()
+        if more != "" {
+            comments.push("Also mounts " + more + ": add them to `network_volumes` by hand.")
+        }
+
+        return Json {
+            resource: Json {
+                "type": "runpod_pod",
+                name,
+                attributes: attrs,
+                importId: resource.text("externalId"),
+                comments
+            }
+        }
+    }
+
+    if typeId == "container-registry-auth" {
+        extId := resource.text("externalId") != "" ? resource.text("externalId") : "auth"
+        variable := sanitizeVarSegment("runpod_registry_password_" + extId)
+        return Json {
+            resource: Json {
+                "type": "runpod_registry",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    username: tfRef("var." + variable + "_username"),
+                    password: tfRef("var." + variable)
+                },
+                comments: noImportComments()
+            },
+            variables: [
+                Json {
+                    name: variable + "_username",
+                    description: "Registry username for \"" + name + "\""
+                },
+                Json {
+                    name: variable,
+                    description: "Registry password or token for \"" + name + "\"",
+                    sensitive: true
+                }
+            ]
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func runpodTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "runpod",
+            source: "runpod/runpod",
+            version: "~> 2.0"
+        },
+        providerConfig: Json {},
+        variables: [],
+        supportedResourceTypeIds: [
+            "pod",
+            "serverless-endpoint",
+            "template",
+            "network-volume",
+            "container-registry-auth"
+        ]
+    }
+}

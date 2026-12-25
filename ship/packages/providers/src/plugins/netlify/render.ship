@@ -1,0 +1,743 @@
+import { jsonValue, readJson } from "std/json"
+import { join, len, substring } from "std/str"
+import { fixed, finite, parseNumber } from "std/math"
+import {
+    joinSubtitle,
+    renderDnsRecordDetail,
+    renderDnsRecordSidebar
+} from "@infrawrench/ship-plugin-base"
+import {
+    mapDeployState,
+    mapSiteState,
+    mapDbState,
+    hookEventLabel
+} from "./mappers"
+
+func parseJsonList(raw: Json) Json[] {
+    if raw.kind() != "string" || raw.asText() == "" { return [] }
+    parsed := readJson(raw.asText())
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func formatDbBytes(raw: Json) string {
+    if !raw.present() || raw.kind() == "null" { return "unknown" }
+    if raw.kind() == "string" && raw.asText() == "" { return "unknown" }
+    n := raw.kind() == "number" ? raw.asNum() : parseNumber(raw.asText())
+    if !finite(n) { return "unknown" }
+    if n < 1024 { return "" + n + " B" }
+    units := ["KB", "MB", "GB", "TB"]
+    var v = n / 1024
+    var i = 0
+    for v >= 1024 && i < units.length - 1 {
+        v = v / 1024
+        i = i + 1
+    }
+    return fixed(v, 1) + " " + units[i]
+}
+
+func tlsItems(raw: Json) Json[] {
+    if raw.kind() != "string" || raw.asText() == "" { return [] }
+    cert := readJson(raw.asText())
+    if cert.kind() != "object" { return [] }
+    var items: Json[] = []
+    if cert.text("state") != "" {
+        items.push(Json { key: "Certificate", value: cert.text("state") })
+    }
+    domains := cert.rows("domains")
+    if domains.length > 0 {
+        var names: string[] = []
+        for d in domains { names.push(d.asText()) }
+        items.push(Json { key: "Covers", value: join(names, ", ") })
+    }
+    if cert.text("expires_at") != "" {
+        items.push(Json { key: "Certificate Expires", value: cert.text("expires_at") })
+    }
+    return items
+}
+
+func renderSiteDetail(resource: Json) Json {
+    fObj := resource.get("fields")
+    state := fObj.text("state") != "" ? fObj.text("state") : "unknown"
+    var siteUrl = fObj.text("sslUrl")
+    if siteUrl == "" { siteUrl = fObj.text("url") }
+
+    var infoItems: Json[] = [
+        Json { key: "Name", value: fObj.text("name"), copyable: true }
+    ]
+    if fObj.text("customDomain") != "" {
+        infoItems.push(Json { key: "Custom Domain", value: fObj.text("customDomain"), copyable: true })
+    }
+    infoItems.push(Json { key: "URL", value: siteUrl, copyable: true })
+    infoItems.push(Json { key: "State", value: state })
+    if fObj.text("plan") != "" {
+        infoItems.push(Json { key: "Plan", value: fObj.text("plan") })
+    }
+    if fObj.text("accountName") != "" {
+        infoItems.push(Json { key: "Team", value: fObj.text("accountName") })
+    }
+    if fObj.text("functionsRegion") != "" {
+        infoItems.push(Json { key: "Functions Region", value: fObj.text("functionsRegion") })
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Site Info",
+            children: [Json { kind: "key-value-list", items: infoItems }]
+        }
+    ]
+
+    if fObj.text("repoUrl") != "" || fObj.text("buildCommand") != "" {
+        var buildItems: Json[] = []
+        if fObj.text("repoUrl") != "" {
+            buildItems.push(Json { key: "Repository", value: fObj.text("repoUrl"), copyable: true })
+        }
+        if fObj.text("repoBranch") != "" {
+            buildItems.push(Json { key: "Production Branch", value: fObj.text("repoBranch") })
+        }
+        if fObj.text("buildCommand") != "" {
+            buildItems.push(Json { key: "Build Command", value: fObj.text("buildCommand") })
+        }
+        if fObj.text("publishDir") != "" {
+            buildItems.push(Json { key: "Publish Directory", value: fObj.text("publishDir") })
+        }
+        if fObj.text("functionsDir") != "" {
+            buildItems.push(Json { key: "Functions Directory", value: fObj.text("functionsDir") })
+        }
+        if fObj.flag("stopBuilds") {
+            buildItems.push(Json { key: "Automatic Builds", value: "Stopped" })
+        }
+        if fObj.text("framework") != "" {
+            buildItems.push(Json { key: "Framework", value: fObj.text("framework") })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Build Settings",
+            children: [Json { kind: "key-value-list", items: buildItems }]
+        })
+    }
+
+    var secItems: Json[] = [
+        Json { key: "SSL", value: fObj.flag("ssl") ? "Enabled" : "Disabled" },
+        Json { key: "Force SSL", value: fObj.flag("forceSsl") ? "Yes" : "No" },
+        Json { key: "Managed DNS", value: fObj.flag("managedDns") ? "Yes" : "No" }
+    ]
+    for item in tlsItems(fObj.get("__tls__")) {
+        secItems.push(item)
+    }
+    sections.push(Json {
+        kind: "section",
+        title: "Security",
+        children: [Json { kind: "key-value-list", items: secItems }]
+    })
+
+    var timeItems: Json[] = []
+    if fObj.text("createdAt") != "" {
+        timeItems.push(Json { key: "Created", value: fObj.text("createdAt") })
+    }
+    if fObj.text("updatedAt") != "" {
+        timeItems.push(Json { key: "Updated", value: fObj.text("updatedAt") })
+    }
+    sections.push(Json {
+        kind: "section",
+        title: "Timestamps",
+        children: [Json { kind: "key-value-list", items: timeItems }]
+    })
+
+    var headerActions: Json[] = [
+        Json {
+            kind: "action",
+            label: "Trigger Deploy",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "build",
+                successMessage: "Build started from the production branch."
+            }
+        },
+        Json {
+            kind: "action",
+            label: "Clear Cache and Deploy",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "build-clear-cache",
+                successMessage: "Build started with a cleared cache."
+            }
+        },
+        Json {
+            kind: "action",
+            label: "Roll Back",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "rollback",
+                confirmMessage: "Publish the previous production deploy again?",
+                successMessage: "Rolled back to the previous deploy."
+            }
+        },
+        Json {
+            kind: "action",
+            label: "Purge CDN Cache",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "purge-cache",
+                confirmMessage: "Purge every cached response for this site from Netlify's CDN?",
+                successMessage: "Cache purge requested."
+            }
+        },
+        Json {
+            kind: "action",
+            label: "Renew Certificate",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "provision-ssl",
+                successMessage: "Certificate provisioning requested."
+            }
+        },
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]
+    if siteUrl != "" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Open Site",
+            action: Json { "type": "open-url", url: siteUrl }
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Netlify Site",
+        status: Json { kind: "status-dot", status: mapSiteState(state), label: state },
+        sections,
+        headerActions
+    }
+}
+
+func renderDeployDetail(resource: Json) Json {
+    fObj := resource.get("fields")
+    state := fObj.text("state") != "" ? fObj.text("state") : "unknown"
+    inProgress := mapDeployState(state) == "provisioning"
+    var actions: Json[] = []
+    if inProgress {
+        actions.push(Json {
+            kind: "action",
+            label: "Cancel",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel this deploy?",
+                successMessage: "Deploy canceled."
+            }
+        })
+    }
+    if state == "ready" {
+        actions.push(Json {
+            kind: "action",
+            label: "Publish",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "publish",
+                confirmMessage: "Make this deploy the live production deploy?",
+                successMessage: "Deploy published."
+            }
+        })
+    }
+    if fObj.flag("locked") {
+        actions.push(Json {
+            kind: "action",
+            label: "Unlock Publishing",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "unlock",
+                successMessage: "Auto publishing resumed."
+            }
+        })
+    } else {
+        actions.push(Json {
+            kind: "action",
+            label: "Lock Publishing",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "lock",
+                confirmMessage: "Lock this deploy? New builds keep running but are not published until you unlock.",
+                successMessage: "Publishing locked to this deploy."
+            }
+        })
+    }
+    actions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+    if fObj.text("url") != "" {
+        actions.push(Json {
+            kind: "action",
+            label: "Open",
+            action: Json { "type": "open-url", url: fObj.text("url") }
+        })
+    }
+
+    var items: Json[] = [Json { key: "State", value: state }]
+    if fObj.text("context") != "" {
+        items.push(Json { key: "Context", value: fObj.text("context") })
+    }
+    if fObj.text("branch") != "" {
+        items.push(Json { key: "Branch", value: fObj.text("branch") })
+    }
+    commitRef := fObj.text("commitRef")
+    if commitRef != "" {
+        shortCommit := len(commitRef) > 8 ? substring(commitRef, 0, 8) : commitRef
+        items.push(Json { key: "Commit", value: shortCommit, copyable: true })
+    }
+    if fObj.text("title") != "" {
+        items.push(Json { key: "Title", value: fObj.text("title") })
+    }
+    if fObj.text("framework") != "" {
+        items.push(Json { key: "Framework", value: fObj.text("framework") })
+    }
+    if fObj.text("errorMessage") != "" {
+        items.push(Json { key: "Error", value: fObj.text("errorMessage") })
+    }
+    if fObj.text("url") != "" {
+        items.push(Json { key: "Deploy URL", value: fObj.text("url"), copyable: true })
+    }
+    items.push(Json { key: "Draft", value: fObj.flag("draft") ? "Yes" : "No" })
+    items.push(Json { key: "Locked", value: fObj.flag("locked") ? "Yes" : "No" })
+    if fObj.text("createdAt") != "" {
+        items.push(Json { key: "Created", value: fObj.text("createdAt") })
+    }
+    if fObj.text("publishedAt") != "" {
+        items.push(Json { key: "Published", value: fObj.text("publishedAt") })
+    }
+
+    ctxLabel := fObj.text("context") != "" ? fObj.text("context") : "deploy"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([ctxLabel, fObj.text("branch")]),
+        status: Json { kind: "status-dot", status: mapDeployState(state), label: state },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Deploy Info",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: actions
+    }
+}
+
+func renderFormDetail(resource: Json) Json {
+    fObj := resource.get("fields")
+    submissions := parseJsonList(fObj.get("__submissions__"))
+    var infoItems: Json[] = [
+        Json { key: "Name", value: fObj.text("name"), copyable: true },
+        Json { key: "Submissions", value: fObj.get("submissionCount").present() ? fObj.text("submissionCount") : "0" }
+    ]
+    if fObj.text("paths") != "" {
+        infoItems.push(Json { key: "Paths", value: fObj.text("paths") })
+    }
+    if fObj.text("createdAt") != "" {
+        infoItems.push(Json { key: "Created", value: fObj.text("createdAt") })
+    }
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Form Info",
+            children: [Json { kind: "key-value-list", items: infoItems }]
+        }
+    ]
+    if submissions.length > 0 {
+        var rows: Json[] = []
+        for sub in submissions {
+            numText := sub.get("number").present() && sub.get("number").kind() != "null" ? sub.text("number") : ""
+            rows.push(Json {
+                cells: Json {
+                    number: numText,
+                    name: sub.text("name"),
+                    email: sub.text("email"),
+                    summary: sub.text("summary"),
+                    created: sub.text("created_at")
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Recent Submissions",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "number", label: "#", width: "narrow" },
+                        Json { key: "name", label: "Name" },
+                        Json { key: "email", label: "Email" },
+                        Json { key: "summary", label: "Summary", width: "wide" },
+                        Json { key: "created", label: "Received" }
+                    ],
+                    rows
+                }
+            ]
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Netlify Form",
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+func renderDnsZoneDetail(resource: Json) Json {
+    fObj := resource.get("fields")
+    var items: Json[] = [
+        Json { key: "Name", value: fObj.text("name"), copyable: true }
+    ]
+    if fObj.text("domain") != "" {
+        items.push(Json { key: "Domain", value: fObj.text("domain"), copyable: true })
+    }
+    if fObj.text("dnsServers") != "" {
+        items.push(Json { key: "DNS Servers", value: fObj.text("dnsServers") })
+    }
+    if fObj.text("supportedRecordTypes") != "" {
+        items.push(Json { key: "Supported Records", value: fObj.text("supportedRecordTypes") })
+    }
+    items.push(Json { key: "IPv6", value: fObj.flag("ipv6Enabled") ? "Enabled" : "Disabled" })
+    items.push(Json { key: "Dedicated", value: fObj.flag("dedicated") ? "Yes" : "No" })
+    if fObj.text("accountName") != "" {
+        items.push(Json { key: "Team", value: fObj.text("accountName") })
+    }
+    if fObj.text("createdAt") != "" {
+        items.push(Json { key: "Created", value: fObj.text("createdAt") })
+    }
+    if fObj.text("updatedAt") != "" {
+        items.push(Json { key: "Updated", value: fObj.text("updatedAt") })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Netlify DNS Zone",
+        status: Json { kind: "status-dot", status: "healthy", label: "Active" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Zone Info",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+func renderBuildHookDetail(resource: Json) Json {
+    fObj := resource.get("fields")
+    var items: Json[] = [
+        Json { key: "Title", value: fObj.text("title"), copyable: true }
+    ]
+    if fObj.text("branch") != "" {
+        items.push(Json { key: "Branch", value: fObj.text("branch") })
+    }
+    if fObj.text("url") != "" {
+        items.push(Json { key: "URL", value: fObj.text("url"), copyable: true })
+    }
+    if fObj.text("createdAt") != "" {
+        items.push(Json { key: "Created", value: fObj.text("createdAt") })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Build Hook",
+        sections: [
+            Json {
+                kind: "section",
+                title: "Hook Info",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+func renderEnvVarDetail(resource: Json) Json {
+    fObj := resource.get("fields")
+    isSecret := fObj.flag("isSecret")
+    envKey := fObj.text("key")
+    var items: Json[] = [
+        Json { key: "Key", value: envKey, copyable: true }
+    ]
+    if fObj.text("scopes") != "" {
+        items.push(Json { key: "Scopes", value: fObj.text("scopes") })
+    }
+    if fObj.text("contexts") != "" {
+        items.push(Json { key: "Contexts", value: fObj.text("contexts") })
+    }
+    items.push(Json { key: "Secret", value: isSecret ? "Yes" : "No" })
+    if fObj.text("updatedAt") != "" {
+        items.push(Json { key: "Updated", value: fObj.text("updatedAt") })
+    }
+    return Json {
+        title: envKey != "" ? envKey : resource.text("displayName"),
+        subtitle: "Environment Variable" + (isSecret ? " (secret)" : ""),
+        status: Json {
+            kind: "status-dot",
+            status: "healthy",
+            label: isSecret ? "Secret" : "Visible"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Variable Info",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+func renderHookDetail(resource: Json) Json {
+    fObj := resource.get("fields")
+    disabled := fObj.flag("disabled")
+    var actions: Json[] = []
+    if disabled {
+        actions.push(Json {
+            kind: "action",
+            label: "Re-enable",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "enable",
+                successMessage: "Notification re-enabled."
+            }
+        })
+    }
+    actions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Deploy notification", fObj.text("type")]),
+        status: Json { kind: "status-dot", status: disabled ? "degraded" : "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Notification",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Event", value: hookEventLabel(fObj.text("event")) },
+                            Json { key: "Type", value: fObj.text("type") },
+                            Json { key: "Destination", value: fObj.text("target"), copyable: true },
+                            Json { key: "Status", value: disabled ? "Disabled after repeated failures" : "Active" }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: actions
+    }
+}
+
+func renderSnippetDetail(resource: Json) Json {
+    fObj := resource.get("fields")
+    posText := fObj.text("position") == "footer" ? "before </body>" : "before </head>"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Snippet", posText]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Snippet",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Title", value: fObj.text("title") },
+                            Json { key: "HTML", value: fObj.text("code"), copyable: true }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+func renderDatabaseDetail(resource: Json) Json {
+    fObj := resource.get("fields")
+    state := fObj.text("state")
+    var prodItems: Json[] = [
+        Json { key: "Site", value: fObj.text("siteName") },
+        Json { key: "State", value: state != "" ? state : "unknown" },
+        Json { key: "Size", value: formatDbBytes(fObj.get("sizeBytes")) },
+        Json { key: "Compute", value: fObj.text("computeState") != "" ? fObj.text("computeState") : "unknown" }
+    ]
+    if fObj.get("minCu").present() || fObj.get("maxCu").present() {
+        minStr := fObj.get("minCu").present() ? fObj.text("minCu") : "?"
+        maxStr := fObj.get("maxCu").present() ? fObj.text("maxCu") : "?"
+        prodItems.push(Json { key: "Autoscaling", value: minStr + " to " + maxStr + " CU" })
+    }
+    if fObj.get("suspendTimeoutSeconds").present() {
+        prodItems.push(Json { key: "Suspends After", value: fObj.text("suspendTimeoutSeconds") + " s idle" })
+    }
+    if fObj.text("lastActiveAt") != "" {
+        prodItems.push(Json { key: "Last Active", value: fObj.text("lastActiveAt") })
+    }
+    prodItems.push(Json { key: "Branches", value: fObj.get("branchCount").present() ? fObj.text("branchCount") : "0" })
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Production Branch",
+            children: [Json { kind: "key-value-list", items: prodItems }]
+        }
+    ]
+
+    branches := parseJsonList(fObj.get("__branches__"))
+    if branches.length > 0 {
+        var bRows: Json[] = []
+        for b in branches {
+            bName := b.text("name") != "" ? b.text("name") : b.text("branch_id")
+            compute := b.get("compute")
+            bRows.push(Json {
+                cells: Json {
+                    name: bName,
+                    state: b.text("state"),
+                    compute: compute.kind() == "object" ? compute.text("current_state") : "",
+                    size: formatDbBytes(b.get("logical_size_bytes")),
+                    lastActive: b.text("last_active_at")
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Branches",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: "Branch" },
+                        Json { key: "state", label: "State" },
+                        Json { key: "compute", label: "Compute" },
+                        Json { key: "size", label: "Size" },
+                        Json { key: "lastActive", label: "Last Active" }
+                    ],
+                    rows: bRows
+                }
+            ]
+        })
+    }
+
+    snapshots := parseJsonList(fObj.get("__snapshots__"))
+    if snapshots.length > 0 {
+        var sRows: Json[] = []
+        for snap in snapshots {
+            sRows.push(Json {
+                cells: Json {
+                    id: snap.text("id"),
+                    kind: snap.flag("manual") ? "Manual" : "Automatic",
+                    created: snap.text("created_at"),
+                    expires: snap.text("expires_at")
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Snapshots",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "id", label: "Snapshot", mono: true },
+                        Json { key: "kind", label: "Kind" },
+                        Json { key: "created", label: "Created" },
+                        Json { key: "expires", label: "Expires" }
+                    ],
+                    rows: sRows
+                }
+            ]
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Netlify DB",
+        status: Json { kind: "status-dot", status: mapDbState(state) },
+        sections,
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Snapshot Now",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "snapshot",
+                    successMessage: "Snapshot of the production branch requested."
+                }
+            },
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+export func renderNetlifyDetail(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "netlify-site" { return renderSiteDetail(resource) }
+    if rtId == "netlify-deploy" { return renderDeployDetail(resource) }
+    if rtId == "netlify-form" { return renderFormDetail(resource) }
+    if rtId == "netlify-dns-zone" { return renderDnsZoneDetail(resource) }
+    if rtId == "netlify-dns-record" { return renderDnsRecordDetail(resource, Json {}) }
+    if rtId == "netlify-build-hook" { return renderBuildHookDetail(resource) }
+    if rtId == "netlify-env-var" { return renderEnvVarDetail(resource) }
+    if rtId == "netlify-notification-hook" { return renderHookDetail(resource) }
+    if rtId == "netlify-snippet" { return renderSnippetDetail(resource) }
+    if rtId == "netlify-database" { return renderDatabaseDetail(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: rtId,
+        sections: [],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+export func renderNetlifySidebarItem(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fObj := resource.get("fields")
+    if rtId == "netlify-dns-record" {
+        return renderDnsRecordSidebar(resource)
+    }
+    if rtId == "netlify-deploy" {
+        state := fObj.text("state") != "" ? fObj.text("state") : "unknown"
+        ctx := fObj.text("context") != "" ? fObj.text("context") : "deploy"
+        return Json {
+            id: resource.text("id"),
+            label: ctx + " · " + resource.text("displayName"),
+            status: Json { kind: "status-dot", status: mapDeployState(state) }
+        }
+    }
+    if rtId == "netlify-notification-hook" {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: fObj.flag("disabled") ? "degraded" : "healthy" }
+        }
+    }
+    if rtId == "netlify-snippet" {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "healthy" }
+        }
+    }
+    if rtId == "netlify-database" {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: mapDbState(fObj.text("state")) }
+        }
+    }
+    if rtId == "netlify-env-var" {
+        isSecret := fObj.flag("isSecret")
+        envKey := fObj.text("key") != "" ? fObj.text("key") : resource.text("displayName")
+        return Json {
+            id: resource.text("id"),
+            label: envKey + (isSecret ? " (secret)" : ""),
+            status: Json { kind: "status-dot", status: "healthy" }
+        }
+    }
+    stateVal := fObj.get("state")
+    statusStr := stateVal.kind() == "string" ? mapSiteState(stateVal.asText()) : "info"
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: statusStr }
+    }
+}

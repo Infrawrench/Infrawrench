@@ -1,0 +1,779 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { join, split, stripPrefix, trim } from "std/str"
+import { isoFromMillis, now } from "std/time"
+import { dict, includes } from "std/collections"
+import { doGet, doGetAll, doPost, idSegment, pickerOpts, tailExternalId } from "./api"
+import { regionDisplay } from "./constants"
+import { buildProjectField, vpcOptions } from "./create_shared"
+
+func providerName(provider: Json) string {
+    if !provider.present() { return "" }
+    if provider.kind() == "object" { return provider.text("name") }
+    raw := provider.asText()
+    if raw == "MODEL_PROVIDER_DIGITALOCEAN" { return "DigitalOcean" }
+    if raw == "MODEL_PROVIDER_ANTHROPIC" { return "Anthropic" }
+    if raw == "MODEL_PROVIDER_OPENAI" { return "OpenAI" }
+    return stripPrefix(raw, "MODEL_PROVIDER_")
+}
+
+func defaultVpcIn(cfg: Json, http: HttpHostServices, region: string) Json {
+    res := doGetAll(cfg, http, "/vpcs", "vpcs", pickerOpts())
+    if !res.flag("ok") { return res }
+    for v in res.rows("items") {
+        if v.flag("default") && v.text("region") == region && v.text("id") != "" {
+            return Json { ok: true, id: v.text("id") }
+        }
+    }
+    return Json { ok: false, error: "Choose a VPC: DigitalOcean reports no default VPC in " + region + "." }
+}
+
+export func genaiGetCreateConfig(cfg: Json, http: HttpHostServices, typeId: string, parentResourceId: string) Json {
+    if typeId == "gen-ai-agent" {
+        modelsRes := doGetAll(cfg, http, "/gen-ai/models", "models", pickerOpts().set("query", Json { usecases: ["MODEL_USECASE_AGENT"] }))
+        routersRes := doGetAll(cfg, http, "/gen-ai/models/routers", "model_routers", pickerOpts())
+        regionsRes := doGet(cfg, http, "/gen-ai/regions", Json {})
+        wsRes := doGet(cfg, http, "/gen-ai/workspaces", Json {})
+        projectField := buildProjectField(cfg, http, parentResourceId)
+
+        var modelOptions: Json[] = []
+        if modelsRes.flag("ok") {
+            for m in modelsRes.rows("items") {
+                pName := providerName(m.get("provider"))
+                lbl := pName != "" ? m.text("name") + " (" + pName + ")" : m.text("name")
+                modelOptions.push(Json { id: m.text("uuid"), label: lbl })
+            }
+        }
+        var routerOptions: Json[] = []
+        if routersRes.flag("ok") {
+            for r in routersRes.rows("items") {
+                routerOptions.push(Json { id: r.text("uuid"), label: r.text("name") != "" ? r.text("name") : r.text("uuid") })
+            }
+        }
+        var workspaceOptions: Json[] = []
+        if wsRes.flag("ok") {
+            for w in wsRes.get("body").rows("workspaces") {
+                workspaceOptions.push(Json { id: w.text("uuid"), label: w.text("name") != "" ? w.text("name") : w.text("uuid") })
+            }
+        }
+        var regionOptions: Json[] = []
+        if regionsRes.flag("ok") {
+            for r in regionsRes.get("body").rows("regions") {
+                if r.get("serves_inference").kind() == "boolean" && !r.flag("serves_inference") { continue }
+                reg := r.text("region")
+                info := regionDisplay(reg)
+                var opt = Json { id: reg, label: reg }
+                if info.present() {
+                    opt = opt.set("location", jsonValue(info.text("location")))
+                    opt = opt.set("flag", jsonValue(info.text("flag")))
+                }
+                regionOptions.push(opt)
+            }
+        }
+
+        hasRouters := routerOptions.length > 0
+        var fields: Json[] = [
+            Json { key: "name", label: "Agent Name", kind: "text", required: true }
+        ]
+        for pf in projectField { fields.push(pf) }
+
+        var wsField = Json {
+            key: "workspaceUuid",
+            label: "Workspace",
+            kind: "select",
+            required: false,
+            options: workspaceOptions,
+            description: workspaceOptions.length == 0 ? "No workspaces yet. Leave empty to create a 'default' workspace, or click '+ New workspace'." : "Workspace this agent will belong to. Use '+ New workspace' to create another.",
+            actions: [
+                Json {
+                    id: "create-workspace",
+                    label: "+ New workspace",
+                    description: "Create a new GenAI workspace and attach this agent to it.",
+                    submitLabel: "Create workspace",
+                    formFields: [
+                        Json { key: "name", label: "Workspace Name", kind: "text", required: true, placeholder: "default" },
+                        Json { key: "description", label: "Description", kind: "text", required: false }
+                    ]
+                }
+            ]
+        }
+        if workspaceOptions.length > 0 { wsField = wsField.set("defaultValue", jsonValue(workspaceOptions[0].text("id"))) }
+        fields.push(wsField)
+
+        var regField = Json {
+            key: "region",
+            label: "Region",
+            kind: "region-picker",
+            required: true,
+            regions: regionOptions
+        }
+        if regionOptions.length > 0 { regField = regField.set("defaultValue", jsonValue(regionOptions[0].text("id"))) }
+        fields.push(regField)
+
+        fields.push(Json {
+            key: "modelSource",
+            label: "Model Source",
+            kind: "select",
+            required: true,
+            defaultValue: "model",
+            options: [
+                Json { id: "model", label: "Single foundation model" },
+                Json {
+                    id: "router",
+                    label: hasRouters ? "Inference Router (auto-pick model per call)" : "Inference Router (none configured yet, create one first)"
+                }
+            ],
+            description: "Pick one foundation model, or route requests through an Inference Router that picks the right model per call based on prompt complexity."
+        })
+
+        var modelField = Json {
+            key: "modelUuid",
+            label: "Foundation Model",
+            kind: "select",
+            required: false,
+            options: modelOptions,
+            description: "Foundation model that powers the agent's responses.",
+            showWhen: Json { fieldKey: "modelSource", fieldValue: "model" }
+        }
+        if modelOptions.length > 0 { modelField = modelField.set("defaultValue", jsonValue(modelOptions[0].text("id"))) }
+        fields.push(modelField)
+
+        var routerField = Json {
+            key: "modelRouterUuid",
+            label: "Inference Router",
+            kind: "select",
+            required: false,
+            options: routerOptions,
+            description: "Pick an existing Inference Router or create a new one inline.",
+            showWhen: Json { fieldKey: "modelSource", fieldValue: "router" },
+            actions: [
+                Json {
+                    id: "create-inference-router",
+                    label: "+ New router",
+                    description: "Create a new Inference Router and attach it to this agent in one step.",
+                    submitLabel: "Create router",
+                    formFields: [
+                        Json { key: "name", label: "Router Name", kind: "text", required: true, placeholder: "my-router" },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "fallbackModels",
+                            label: "Fallback Models",
+                            kind: "select",
+                            required: false,
+                            options: modelOptions,
+                            description: "Comma-separated fallback model UUIDs. Optional; can be set later."
+                        }
+                    ]
+                }
+            ]
+        }
+        if routerOptions.length > 0 { routerField = routerField.set("defaultValue", jsonValue(routerOptions[0].text("id"))) }
+        fields.push(routerField)
+
+        fields.push(Json {
+            key: "instruction",
+            label: "Instruction",
+            kind: "text",
+            required: false,
+            multiline: true,
+            description: "System prompt: guidance for the agent's behaviour and persona."
+        })
+        fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    if typeId == "gen-ai-knowledge-base" {
+        modelsRes := doGetAll(cfg, http, "/gen-ai/models", "models", pickerOpts().set("query", Json { usecases: ["MODEL_USECASE_KNOWLEDGEBASE"] }))
+        regionsRes := doGet(cfg, http, "/gen-ai/regions", Json {})
+        projectField := buildProjectField(cfg, http, parentResourceId)
+
+        var modelOptions: Json[] = []
+        if modelsRes.flag("ok") {
+            for m in modelsRes.rows("items") {
+                modelOptions.push(Json { id: m.text("uuid"), label: m.text("name") })
+            }
+        }
+        var regionOptions: Json[] = []
+        if regionsRes.flag("ok") {
+            for r in regionsRes.get("body").rows("regions") {
+                if r.get("serves_inference").kind() == "boolean" && !r.flag("serves_inference") { continue }
+                reg := r.text("region")
+                info := regionDisplay(reg)
+                var opt = Json { id: reg, label: reg }
+                if info.present() {
+                    opt = opt.set("location", jsonValue(info.text("location")))
+                    opt = opt.set("flag", jsonValue(info.text("flag")))
+                }
+                regionOptions.push(opt)
+            }
+        }
+
+        var fields: Json[] = [
+            Json { key: "name", label: "Knowledge Base Name", kind: "text", required: true }
+        ]
+        for pf in projectField { fields.push(pf) }
+        var regField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: regionOptions }
+        if regionOptions.length > 0 { regField = regField.set("defaultValue", jsonValue(regionOptions[0].text("id"))) }
+        fields.push(regField)
+
+        var embField = Json {
+            key: "embeddingModelUuid",
+            label: "Embedding Model",
+            kind: "select",
+            required: true,
+            options: modelOptions,
+            description: "Embedding model used to vectorize indexed documents."
+        }
+        if modelOptions.length > 0 { embField = embField.set("defaultValue", jsonValue(modelOptions[0].text("id"))) }
+        fields.push(embField)
+
+        fields.push(Json {
+            key: "tags",
+            label: "Tags",
+            kind: "string-list",
+            required: false,
+            placeholder: "tag",
+            addLabel: "+ Add tag",
+            description: "Tags for organisation."
+        })
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    if typeId == "gen-ai-model-router" {
+        presetsRes := doGetAll(cfg, http, "/gen-ai/models/routers/presets", "presets", pickerOpts())
+        var presetOptions: Json[] = []
+        if presetsRes.flag("ok") {
+            for p in presetsRes.rows("items") {
+                slug := p.text("slug")
+                if slug == "" { continue }
+                presetOptions.push(Json {
+                    id: slug,
+                    label: p.text("display_name") != "" ? p.text("display_name") : slug
+                })
+            }
+        }
+        var fields: Json[] = [
+            Json { key: "name", label: "Router Name", kind: "text", required: true },
+            Json { key: "description", label: "Description", kind: "text", required: false }
+        ]
+        if presetOptions.length > 0 {
+            var allOpts: Json[] = [Json { id: "", label: "None (configure models later)" }]
+            for po in presetOptions { allOpts.push(po) }
+            fields.push(Json {
+                key: "presetSlug",
+                label: "Routing preset",
+                kind: "select",
+                required: false,
+                options: allOpts,
+                defaultValue: presetOptions[0].text("id"),
+                description: "Prefills the router with DigitalOcean's recommended models and routing policies. You can refine them later in the DO console."
+            })
+        }
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    if typeId == "dedicated-inference" {
+        sizesRes := doGet(cfg, http, "/dedicated-inferences/sizes", Json {})
+        if !sizesRes.flag("ok") { return sizesRes }
+        gpuModelsRes := doGet(cfg, http, "/dedicated-inferences/gpu-model-config", Json {})
+        if !gpuModelsRes.flag("ok") { return gpuModelsRes }
+        vpcs := vpcOptions(cfg, http)
+
+        sizesBody := sizesRes.get("body")
+        sizeRows := sizesBody.rows("sizes")
+        var regionSlugs: string[] = []
+        for er in sizesBody.rows("enabled_regions") {
+            s := er.asText()
+            if s != "" && !includes(regionSlugs, s) { regionSlugs.push(s) }
+        }
+        for s in sizeRows {
+            r := s.text("region")
+            if r != "" && !includes(regionSlugs, r) { regionSlugs.push(r) }
+        }
+        var regionOptions: Json[] = []
+        for reg in regionSlugs {
+            info := regionDisplay(reg)
+            var opt = Json { id: reg, label: reg }
+            if info.present() {
+                opt = opt.set("location", jsonValue(info.text("location")))
+                opt = opt.set("flag", jsonValue(info.text("flag")))
+            }
+            regionOptions.push(opt)
+        }
+
+        seenSlugs := dict<bool>()
+        var sizeOptions: Json[] = []
+        for s in sizeRows {
+            slug := s.text("gpu_slug")
+            if slug == "" || seenSlugs.has(slug) { continue }
+            seenSlugs.put(slug, true)
+            curr := s.text("currency") != "" && s.text("currency") != "USD" ? " " + s.text("currency") : ""
+            var opt = Json { id: slug, label: slug }
+            if s.text("price_per_hour") != "" {
+                opt = opt.set("description", jsonValue("$" + s.text("price_per_hour") + "/hr" + curr))
+            }
+            sizeOptions.push(opt)
+        }
+
+        var modelOptions: Json[] = []
+        for m in gpuModelsRes.get("body").rows("gpu_model_configs") {
+            slug := m.text("model_slug")
+            if slug == "" { continue }
+            var descParts: string[] = []
+            var gpus: string[] = []
+            for g in m.rows("gpu_slugs") { gpus.push(g.asText()) }
+            if gpus.length > 0 { descParts.push("Runs on " + join(gpus, ", ")) }
+            if m.flag("is_gated_model") { descParts.push("Gated: needs a Hugging Face token") }
+            var opt = Json { id: slug, label: m.text("model_name") != "" ? m.text("model_name") : slug }
+            if descParts.length > 0 { opt = opt.set("description", jsonValue(join(descParts, ". "))) }
+            modelOptions.push(opt)
+        }
+
+        var regField = Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: regionOptions }
+        if regionOptions.length > 0 { regField = regField.set("defaultValue", jsonValue(regionOptions[0].text("id"))) }
+
+        return Json {
+            ok: true,
+            handled: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Deployment Name", kind: "text", required: true },
+                    regField,
+                    Json {
+                        key: "size",
+                        label: "GPU Size",
+                        kind: "select",
+                        required: true,
+                        options: sizeOptions,
+                        description: "Accelerator size and hourly price. It has to be one the model runs on."
+                    },
+                    Json {
+                        key: "scale",
+                        label: "GPU Count",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "1",
+                        description: "How many of this GPU size to run the model on."
+                    },
+                    Json {
+                        key: "modelId",
+                        label: "Model",
+                        kind: "select",
+                        required: true,
+                        options: modelOptions,
+                        description: "Model deployed on this dedicated inference instance."
+                    },
+                    Json {
+                        key: "enablePublicEndpoint",
+                        label: "Public Endpoint",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "true", label: "Public + VPC" },
+                            Json { id: "false", label: "VPC only" }
+                        ],
+                        description: "Expose a public HTTPS endpoint in addition to the private VPC FQDN."
+                    },
+                    Json {
+                        key: "vpcUuid",
+                        label: "VPC",
+                        kind: "select",
+                        required: false,
+                        options: vpcs,
+                        description: "Has to be in the chosen region. Defaults to that region's default VPC."
+                    },
+                    Json {
+                        key: "huggingFaceToken",
+                        label: "Hugging Face Token",
+                        kind: "text",
+                        required: false,
+                        description: "Required only for gated Hugging Face models."
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "agent-api-key" {
+        if parentResourceId == "" {
+            agentsRes := doGetAll(cfg, http, "/gen-ai/agents", "agents", pickerOpts())
+            var options: Json[] = []
+            if agentsRes.flag("ok") {
+                for a in agentsRes.rows("items") {
+                    options.push(Json { id: a.text("uuid"), label: a.text("name") != "" ? a.text("name") : a.text("uuid") })
+                }
+            }
+            var agentField = Json {
+                key: "agentUuid",
+                label: "Agent",
+                kind: "select",
+                required: true,
+                options,
+                description: "Agent this access key will authenticate against."
+            }
+            if options.length > 0 { agentField = agentField.set("defaultValue", jsonValue(options[0].text("id"))) }
+            return Json {
+                ok: true,
+                handled: true,
+                config: Json {
+                    fields: [
+                        agentField,
+                        Json { key: "name", label: "Key Name", kind: "text", required: true }
+                    ]
+                }
+            }
+        }
+        return Json {
+            ok: true,
+            handled: true,
+            config: Json {
+                fields: [Json { key: "name", label: "Key Name", kind: "text", required: true }]
+            }
+        }
+    }
+
+    return Json { ok: true, handled: false }
+}
+
+export func genaiCreateResource(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string,
+    parentExternalId: string
+) Json {
+    if typeId == "gen-ai-agent" {
+        useRouter := fields.text("modelSource") == "router"
+        var hasModelSrc = false
+        var body = Json {
+            name: fields.text("name"),
+            region: fields.text("region")
+        }
+        if useRouter {
+            if fields.text("modelRouterUuid") != "" {
+                body = body.set("model_router_uuid", jsonValue(fields.text("modelRouterUuid")))
+                hasModelSrc = true
+            }
+        } else {
+            if fields.text("modelUuid") != "" {
+                body = body.set("model_uuid", jsonValue(fields.text("modelUuid")))
+                hasModelSrc = true
+            }
+        }
+        if !hasModelSrc {
+            return Json {
+                ok: false,
+                error: useRouter ? "Pick an Inference Router (or switch the Model Source back to a foundation model)." : "Pick a Foundation Model (or switch the Model Source to an Inference Router)."
+            }
+        }
+
+        var workspaceUuid = trim(fields.text("workspaceUuid"))
+        if workspaceUuid == "" {
+            wsList := doGet(cfg, http, "/gen-ai/workspaces", Json {})
+            if wsList.flag("ok") {
+                wsRows := wsList.get("body").rows("workspaces")
+                if wsRows.length > 0 { workspaceUuid = wsRows[0].text("uuid") }
+            }
+            if workspaceUuid == "" {
+                createdWs := doPost(cfg, http, "/gen-ai/workspaces", Json {}, Json {
+                    name: "default",
+                    description: "Auto-created by Infrawrench for first agent"
+                })
+                if !createdWs.flag("ok") { return createdWs }
+                workspaceUuid = createdWs.get("body").get("workspace").text("uuid")
+                if workspaceUuid == "" {
+                    return Json {
+                        ok: false,
+                        error: "DigitalOcean returned no workspace UUID. Create a workspace in the DO console (Agent Platform, Workspaces) and try again."
+                    }
+                }
+            }
+        }
+
+        body = body.set("workspace_uuid", jsonValue(workspaceUuid))
+        if fields.text("instruction") != "" { body = body.set("instruction", jsonValue(fields.text("instruction"))) }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        if parentExternalId != "" { body = body.set("project_id", jsonValue(parentExternalId)) }
+
+        postRes := doPost(cfg, http, "/gen-ai/agents", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        a := postRes.get("body").get("agent")
+        uuid := a.text("uuid")
+        dep := a.get("deployment")
+        deploymentUrl := dep.kind() == "object" ? dep.text("url") : ""
+        respRouter := a.get("model_router")
+        respModel := a.get("model")
+        nowStr := isoFromMillis(now())
+        var outputs = Json {}
+        if deploymentUrl != "" {
+            outputs = Json { deploymentUrl, agentEndpoint: deploymentUrl }
+        }
+        return Json {
+            ok: true,
+            handled: true,
+            item: Json {
+                id: accountId + ":gen-ai-agent:" + uuid,
+                pluginId: "digitalocean",
+                resourceTypeId: "gen-ai-agent",
+                accountId,
+                displayName: a.text("name") != "" ? a.text("name") : fields.text("name"),
+                fields: Json {
+                    name: a.text("name") != "" ? a.text("name") : fields.text("name"),
+                    region: a.text("region") != "" ? a.text("region") : fields.text("region"),
+                    description: a.text("description") != "" ? a.text("description") : fields.text("description"),
+                    instruction: a.text("instruction") != "" ? a.text("instruction") : fields.text("instruction"),
+                    modelUuid: respModel.kind() == "object" && respModel.text("uuid") != "" ? respModel.text("uuid") : (useRouter ? "" : fields.text("modelUuid")),
+                    modelName: respModel.kind() == "object" ? respModel.text("name") : "",
+                    modelRouterUuid: respRouter.kind() == "object" && respRouter.text("uuid") != "" ? respRouter.text("uuid") : (useRouter ? fields.text("modelRouterUuid") : ""),
+                    modelRouterName: respRouter.kind() == "object" ? respRouter.text("name") : "",
+                    projectId: parentExternalId,
+                    temperature: 0,
+                    maxTokens: 0,
+                    k: 0,
+                    status: dep.kind() == "object" && dep.text("status") != "" ? dep.text("status") : "provisioning",
+                    knowledgeBaseCount: 0,
+                    knowledgeBaseUuids: "",
+                    deploymentUrl
+                },
+                resolvedOutputs: outputs,
+                secretStates: [],
+                externalId: uuid,
+                createdAt: a.text("created_at") != "" ? a.text("created_at") : nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "gen-ai-knowledge-base" {
+        var body = Json {
+            name: fields.text("name"),
+            region: fields.text("region"),
+            embedding_model_uuid: fields.text("embeddingModelUuid")
+        }
+        if parentExternalId != "" { body = body.set("project_id", jsonValue(parentExternalId)) }
+        if fields.text("tags") != "" {
+            var tagList: string[] = []
+            for t in split(fields.text("tags"), ",") {
+                tt := trim(t)
+                if tt != "" { tagList.push(tt) }
+            }
+            body = body.set("tags", jsonValue(tagList))
+        }
+        postRes := doPost(cfg, http, "/gen-ai/knowledge_bases", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        kb := postRes.get("body").get("knowledge_base")
+        uuid := kb.text("uuid")
+        nowStr := isoFromMillis(now())
+        var outputs = Json {}
+        if uuid != "" {
+            outputs = Json { retrievalEndpoint: "https://kbaas.do-ai.run/v1/" + uuid + "/retrieve" }
+        }
+        return Json {
+            ok: true,
+            handled: true,
+            item: Json {
+                id: accountId + ":gen-ai-knowledge-base:" + uuid,
+                pluginId: "digitalocean",
+                resourceTypeId: "gen-ai-knowledge-base",
+                accountId,
+                displayName: kb.text("name") != "" ? kb.text("name") : fields.text("name"),
+                fields: Json {
+                    name: kb.text("name") != "" ? kb.text("name") : fields.text("name"),
+                    region: kb.text("region") != "" ? kb.text("region") : fields.text("region"),
+                    embeddingModelUuid: kb.text("embedding_model_uuid") != "" ? kb.text("embedding_model_uuid") : fields.text("embeddingModelUuid"),
+                    databaseId: kb.text("database_id"),
+                    projectId: kb.text("project_id") != "" ? kb.text("project_id") : parentExternalId,
+                    isPublic: "no",
+                    lastIndexingStatus: "",
+                    dataSourceCount: 0,
+                    tags: fields.text("tags")
+                },
+                resolvedOutputs: outputs,
+                secretStates: [],
+                externalId: uuid,
+                createdAt: kb.text("created_at") != "" ? kb.text("created_at") : nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "gen-ai-model-router" {
+        presetSlug := trim(fields.text("presetSlug"))
+        var presetCfg = jsonValue(null)
+        if presetSlug != "" {
+            pRes := doGetAll(cfg, http, "/gen-ai/models/routers/presets", "presets", pickerOpts())
+            if pRes.flag("ok") {
+                for p in pRes.rows("items") {
+                    if p.text("slug") == presetSlug {
+                        presetCfg = p.get("config")
+                        break
+                    }
+                }
+            }
+        }
+        var body = Json { name: fields.text("name") }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        if presetCfg.kind() == "object" {
+            fb := presetCfg.rows("fallback_models")
+            if fb.length > 0 { body = body.set("fallback_models", jsonValue(fb)) }
+            pols := presetCfg.rows("policies")
+            if pols.length > 0 { body = body.set("policies", jsonValue(pols)) }
+        }
+        postRes := doPost(cfg, http, "/gen-ai/models/routers", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        r := postRes.get("body").get("model_router")
+        uuid := r.text("uuid")
+        nowStr := isoFromMillis(now())
+        rCfg := r.get("config")
+        var fbStrs: string[] = []
+        if rCfg.kind() == "object" {
+            for f in rCfg.rows("fallback_models") { fbStrs.push(f.asText()) }
+        }
+        return Json {
+            ok: true,
+            handled: true,
+            item: Json {
+                id: accountId + ":gen-ai-model-router:" + uuid,
+                pluginId: "digitalocean",
+                resourceTypeId: "gen-ai-model-router",
+                accountId,
+                displayName: r.text("name") != "" ? r.text("name") : fields.text("name"),
+                fields: Json {
+                    name: r.text("name") != "" ? r.text("name") : fields.text("name"),
+                    description: r.text("description") != "" ? r.text("description") : fields.text("description"),
+                    regions: "all",
+                    fallbackModels: join(fbStrs, ","),
+                    policyCount: rCfg.kind() == "object" ? rCfg.rows("policies").length : 0
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: uuid,
+                createdAt: r.text("created_at") != "" ? r.text("created_at") : nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "dedicated-inference" {
+        name := fields.text("name")
+        region := fields.text("region")
+        var vpcUuid = fields.text("vpcUuid")
+        if vpcUuid == "" {
+            dv := defaultVpcIn(cfg, http, region)
+            if !dv.flag("ok") { return dv }
+            vpcUuid = dv.text("id")
+        }
+        scaleParsed := fields.text("scale") != "" ? readJson(trim(fields.text("scale"))) : jsonValue(1)
+        scale := scaleParsed.kind() == "number" && scaleParsed.asNum() > 0 ? scaleParsed.asNum() : 1
+        var body = Json {
+            spec: Json {
+                version: 1,
+                name,
+                region,
+                enable_public_endpoint: fields.text("enablePublicEndpoint") == "true",
+                vpc: Json { uuid: vpcUuid },
+                model_deployments: [
+                    Json {
+                        model_slug: fields.text("modelId"),
+                        model_provider: "hugging_face",
+                        accelerators: [
+                            Json {
+                                scale,
+                                "type": "prefill_decode",
+                                accelerator_slug: fields.text("size")
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+        if fields.text("huggingFaceToken") != "" {
+            body = body.set("access_tokens", Json { hugging_face_token: fields.text("huggingFaceToken") })
+        }
+        postRes := doPost(cfg, http, "/dedicated-inferences", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        d := postRes.get("body").get("dedicated_inference")
+        id := d.text("id")
+        nowStr := isoFromMillis(now())
+        return Json {
+            ok: true,
+            handled: true,
+            item: Json {
+                id: accountId + ":dedicated-inference:" + id,
+                pluginId: "digitalocean",
+                resourceTypeId: "dedicated-inference",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    region: d.text("region") != "" ? d.text("region") : region,
+                    vpcUuid: d.text("vpc_uuid") != "" ? d.text("vpc_uuid") : vpcUuid,
+                    enablePublicEndpoint: fields.text("enablePublicEndpoint") == "true" ? "yes" : "no",
+                    modelCount: 1,
+                    modelSummary: fields.text("modelId"),
+                    publicEndpoint: "",
+                    privateEndpoint: "",
+                    status: d.text("status") != "" ? d.text("status") : "provisioning"
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: id,
+                createdAt: d.text("created_at") != "" ? d.text("created_at") : nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "agent-api-key" {
+        agentUuid := parentResourceId != "" ? tailExternalId(parentResourceId) : fields.text("agentUuid")
+        if agentUuid == "" { return Json { ok: false, error: "Agent UUID is required." } }
+        seg := idSegment(agentUuid)
+        if !seg.flag("ok") { return seg }
+        postRes := doPost(cfg, http, "/gen-ai/agents/" + seg.text("value") + "/api_keys", Json {}, Json {
+            name: fields.text("name")
+        })
+        if !postRes.flag("ok") { return postRes }
+        body := postRes.get("body")
+        info := body.get("api_key_info")
+        secret := info.kind() == "object" && info.text("secret_key") != "" ? info.text("secret_key") : body.text("secret_key")
+        keyUuid := info.text("uuid")
+        extId := agentUuid + "/" + keyUuid
+        nowStr := isoFromMillis(now())
+        var outputs = Json {}
+        var secrets: Json[] = []
+        if secret != "" {
+            outputs = Json { secretKey: secret }
+            secrets.push(Json {
+                fieldKey: "secretKey",
+                resolution: Json { kind: "plaintext", value: secret }
+            })
+        }
+        return Json {
+            ok: true,
+            handled: true,
+            item: Json {
+                id: accountId + ":agent-api-key:" + extId,
+                pluginId: "digitalocean",
+                resourceTypeId: "agent-api-key",
+                accountId,
+                displayName: info.text("name") != "" ? info.text("name") : fields.text("name"),
+                fields: Json {
+                    name: info.text("name") != "" ? info.text("name") : fields.text("name"),
+                    createdBy: info.text("created_by"),
+                    agentUuid
+                },
+                resolvedOutputs: outputs,
+                secretStates: secrets,
+                externalId: extId,
+                parentResourceId: accountId + ":gen-ai-agent:" + agentUuid,
+                createdAt: info.text("created_at") != "" ? info.text("created_at") : nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    return Json { ok: true, handled: false }
+}

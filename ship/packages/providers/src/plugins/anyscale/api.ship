@@ -1,0 +1,154 @@
+import { jsonValue } from "std/json"
+import { join, contains, split } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import {
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func anyscaleHost() string {
+    return "https://console.anyscale.com"
+}
+
+export func makeAnyscaleConfig(apiKey: string) Json {
+    return Json {
+        vendor: "Anyscale",
+        baseUrl: anyscaleHost(),
+        headers: Json {
+            Accept: "application/json",
+            Cookie: "cli_token=" + apiKey
+        },
+        contentType: "with-body"
+    }
+}
+
+export func buildAnyscaleQuery(params: Json) string {
+    if params.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in params.keys() {
+        val := params.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        if val.kind() == "array" {
+            for item in val.list() {
+                s := item.kind() == "number" ? "" + item.asNum() : item.kind() == "boolean" ? (item.asBool() ? "true" : "false") : item.asText()
+                parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(s))
+            }
+        } else {
+            s := val.kind() == "number" ? "" + val.asNum() : val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText()
+            parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(s))
+        }
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+func appendAnyscaleQuery(path: string, params: Json) string {
+    qs := buildAnyscaleQuery(params)
+    if qs == "" { return path }
+    if contains(path, "?") { return path + "&" + split(qs, "?")[1] }
+    return path + qs
+}
+
+export func anyscaleRequest(cfg: Json, httpService: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    fullPath := appendAnyscaleQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: "Anyscale",
+        url: cfg.text("baseUrl") + fullPath,
+        errorPath: path,
+        method,
+        headers: cfg.get("headers"),
+        body: encodedBody,
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+}
+
+export func anyscaleGet(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return anyscaleRequest(cfg, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func anyscalePost(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return anyscaleRequest(cfg, httpService, "POST", path, query, body)
+}
+
+export func anyscalePut(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return anyscaleRequest(cfg, httpService, "PUT", path, query, body)
+}
+
+export func anyscaleDelete(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return anyscaleRequest(cfg, httpService, "DELETE", path, query, jsonValue(null))
+}
+
+export func isPermissionStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+export func listPages(
+    cfg: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    count: number,
+    maxPages: number,
+    partial: bool,
+    extraQuery: Json,
+    body: Json
+) Json {
+    var out: Json[] = []
+    var token = ""
+    var page = 0
+    for page < maxPages {
+        var q = extraQuery.kind() == "object" ? extraQuery : Json {}
+        q = q.set("count", jsonValue(count))
+        if token != "" {
+            q = q.set("paging_token", jsonValue(token))
+        }
+        res := method == "POST" ? anyscalePost(cfg, httpService, path, q, body) : anyscaleGet(cfg, httpService, path, q)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                incompleteList: false,
+                status: res.num("status"),
+                items: [],
+                error: res.text("error")
+            }
+        }
+        resBody := res.get("body")
+        checked := requireListPage(resBody, "Anyscale", path, "results")
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                incompleteList: true,
+                status: 0,
+                items: [],
+                error: checked.text("error")
+            }
+        }
+        for row in checked.rows("items") {
+            out.push(row)
+        }
+        token = resBody.get("metadata").text("next_paging_token")
+        if token == "" {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: out }
+    }
+    truncErr := listTruncatedError("Anyscale", path, out.length, maxPages, 0)
+    return Json {
+        ok: false,
+        incompleteList: true,
+        status: 0,
+        items: [],
+        error: truncErr.errorMessage()
+    }
+}
+
+export func listClouds(cfg: Json, httpService: HttpHostServices, partial: bool) Json {
+    return listPages(cfg, httpService, "GET", "/api/v2/clouds/", 1000, 10, partial, Json {}, jsonValue(null))
+}

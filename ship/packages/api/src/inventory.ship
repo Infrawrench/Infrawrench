@@ -1,0 +1,141 @@
+// Everything an organization has synced, beside what its providers declare
+// about each kind of resource. The findings lists all read from this, so they
+// agree on what exists and what it is called.
+import { Dict, dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { SqlDb } from "std/sql"
+import { isoMillis } from "std/time"
+import { len, substring, trim } from "std/str"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { jsonColumn } from "./auth"
+import { rowsOrLog } from "./found"
+import { ApiServices } from "./types"
+
+export struct Item {
+    id: string
+    pluginId: string
+    pluginName: string
+    typeId: string
+    typeName: string
+    // What the provider declares about this kind of resource.
+    declared: Json
+    accountId: string
+    accountName: string
+    // Whether its account is still connected.
+    connected: bool
+    name: string
+    externalId: string
+    parentId: string
+    fields: Json
+    outputs: Json
+}
+
+func pluginsOf(services: ApiServices) Dict<Plugin> { return services.plugins ?? installedPlugins() }
+
+struct Kind {
+    pluginName: string
+    declared: Json
+}
+
+export func inventory(services: ApiServices, orgId: string) Item[] {
+    kinds := dict<Kind>()
+    for plugin in pluginsOf(services).values() {
+        id := plugin.manifest.text("id")
+        for t in plugin.resourceTypes { kinds.put(id + "/" + t.text("id"), Kind { pluginName: plugin.manifest.text("displayName"), declared: t }) }
+    }
+    names := dict<string>()
+    args := [jsonValue(orgId)]
+    for a in rowsOrLog(services.db, "[inventory]", "SELECT id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", args) { names.put(a.text("id"), a.text("display_name")) }
+    var out: Item[] = []
+    sql := "SELECT id, account_id, plugin_id, resource_type_id, external_id, display_name, parent_resource_id, CAST(fields_json AS TEXT) AS fields_json, CAST(outputs_json AS TEXT) AS outputs_json FROM resources WHERE organization_id = $1 AND deleted_at IS NULL"
+    for row in rowsOrLog(services.db, "[inventory]", sql, args) {
+        pluginId := row.text("plugin_id")
+        typeId := row.text("resource_type_id")
+        kind := kinds.getOr(pluginId + "/" + typeId, Kind { pluginName: pluginId, declared: Json {} })
+        out.push(Item {
+            id: row.text("id"),
+            pluginId,
+            pluginName: kind.pluginName,
+            typeId,
+            typeName: kind.declared.text("displayName") != "" ? kind.declared.text("displayName") : typeId,
+            declared: kind.declared,
+            accountId: row.text("account_id"),
+            accountName: names.getOr(row.text("account_id"), ""),
+            connected: names.has(row.text("account_id")),
+            name: row.text("display_name"),
+            externalId: row.text("external_id"),
+            parentId: row.text("parent_resource_id"),
+            fields: jsonColumn(row, "fields_json"),
+            outputs: jsonColumn(row, "outputs_json")
+        })
+    }
+    return out
+}
+
+export func orNull(text: string) Json { return text == "" ? jsonValue(null) : jsonValue(text) }
+
+// How every findings list names the resource it is about.
+export func identity(item: Item) Json {
+    return Json {
+        resourceId: item.id,
+        pluginId: item.pluginId,
+        pluginName: item.pluginName,
+        resourceTypeId: item.typeId,
+        resourceTypeName: item.typeName,
+        accountId: item.accountId,
+        accountName: item.accountName,
+        displayName: item.name,
+        externalId: orNull(item.externalId)
+    }
+}
+
+// A stored value as a point in time, in milliseconds, or -1. Small numbers are
+// refused, so a port or a count is never read as a date.
+export func momentOf(value: Json) number {
+    if value.kind() == "number" {
+        n := value.asNum()
+        if !finite(n) || n < 100000000 { return -1 }
+        return n >= 1000000000000 ? n : n * 1000
+    }
+    if value.kind() != "string" { return -1 }
+    text := trim(value.asText())
+    if text == "" { return -1 }
+    if testPattern("^\\d+(\\.\\d+)?$", "", text) { return momentOf(jsonValue(parseNumber(text))) }
+    at := isoMillis(text)
+    if finite(at) { return at }
+    // Go writes a zone name after the offset: "2038-01-18 00:00:00 +0000 UTC".
+    if testPattern(" [A-Z]{3}$", "", text) { return momentOf(jsonValue(substring(text, 0, len(text) - 4))) }
+    return testPattern(" [A-Z]{4}$", "", text) ? momentOf(jsonValue(substring(text, 0, len(text) - 5))) : -1
+}
+
+// A field as text, the way it would print: lists joined by commas, and "" for
+// anything missing or nested.
+export func written(value: Json) string {
+    kind := value.kind()
+    if kind == "string" { return value.asText() }
+    if kind == "number" { return "" + value.asNum() }
+    if kind == "boolean" { return value.asBool() ? "true" : "false" }
+    if kind != "array" { return "" }
+    var out = ""
+    for i, item := range value.list() { out = out + (i > 0 ? "," : "") + written(item) }
+    return out
+}
+
+// Every kind of resource any provider offers, as {pluginId, pluginName, type}.
+export func declaredTypes(services: ApiServices) Json[] {
+    var out: Json[] = []
+    for plugin in pluginsOf(services).values() {
+        for t in plugin.resourceTypes { out.push(Json { pluginId: plugin.manifest.text("id"), pluginName: plugin.manifest.text("displayName"), "type": t }) }
+    }
+    return out
+}
+
+// The providers an organization has an account with.
+export func connectedProviders(db: SqlDb, orgId: string) Dict<bool> {
+    out := dict<bool>()
+    for row in rowsOrLog(db, "[inventory]", "SELECT DISTINCT plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)]) { out.put(row.text("plugin_id"), true) }
+    return out
+}

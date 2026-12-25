@@ -1,0 +1,74 @@
+import { sql } from "std/sqlite"
+import { AgentSession } from "@infrawrench/ship-storage/agentSchema"
+import { AgentResource } from "./schema"
+import { readJson, jsonValue } from "std/json"
+import { slice } from "std/collections"
+import { ClientReply, PluginClient } from "@infrawrench/ship-plugin-base/types"
+import { AgentContext, save, notify, approve, unavailable } from "./context"
+import { openClient, ownedBy } from "../clients"
+import { resourceTypes } from "../metadata"
+import { executeStatement } from "./store"
+import { release } from "./services"
+import { endpoint, run } from "./transport"
+import { logout } from "./commands/authorize"
+
+func remove(ctx: AgentContext, ref: Json) bool {
+    account := ref.text("accountId")
+    plugin := ref.text("pluginId")
+    kind := ref.text("resourceTypeId")
+    if !ownedBy(account,plugin,kind,ref) || ctx.catalog.accounts.getOr(account,Json {}).text("pluginId") != plugin ||
+        !resourceTypes(ctx.catalog,plugin).get(kind).present() { return false }
+    return match openClient(ctx.catalog,account) {
+        client: PluginClient => {
+            if client.deleteResource == null { return false }
+            deleted := match client.deleteResource(kind, ref.text("id"), account) {
+                ClientReply.Ok(_) => true,
+                ClientReply.Void => true,
+                // A confirmed 404 is an idempotent success. A timeout or a message
+                // containing the digits "404" is not evidence that billing stopped.
+                ClientReply.Err(_, status) => status == 404,
+            }
+            if !deleted { return false }
+            executeStatement(ctx.store,sql`DELETE FROM ${AgentResource} WHERE id=${ref.get("id")}
+                AND account_id=${ref.get("accountId")} AND plugin_id=${ref.get("pluginId")} AND resource_type_id=${ref.get("resourceTypeId")}`)
+            notify(ctx,"Refreshing local resources…")
+            return true
+        },
+        null => false,
+    }
+}
+
+export func deleteSession(ctx: AgentContext, row: Json) Json {
+    id := row.get("id")
+    refs := readJson(row.text("created_resources_json"))
+    if refs.kind() != "array" { return unavailable() }
+    if row.text("surface") == "t3-code" && row.text("t3_access") != "tailscale" && row.text("vm_resource_id") != "" {
+        // Revoke the relay while the VM still exists. An offline VM must
+        // remain deletable through its own verified provider account.
+        config := endpoint(ctx,row,false)
+        if config.text("error") == "" { run(ctx,config,logout(),120000) }
+    }
+    items := refs.list()
+    for i,ref := range items {
+        if ref.flag("pending") {
+            confirmed := approve(ctx,"resources","Check the provider before removing this session",
+                "Creation of " + ref.text("pluginId") + "/" + ref.text("resourceTypeId") + " was never confirmed. Verify that no resource remains before removing its local record.",
+                "I checked the provider","Cancel")
+            if confirmed != "allow" { return Json { error: "Cleanup canceled." } }
+        } else if ref.text("id") == row.text("vm_resource_id") || !remove(ctx,ref) {
+            return Json { error: "Could not confirm deletion of " + ref.text("pluginId") + "/" + ref.text("resourceTypeId") + ". Check the account and retry." }
+        }
+        remaining := jsonValue(slice(items,i+1,items.length)).encode()
+        if !save(ctx,sql`UPDATE ${AgentSession} SET created_resources_json=${remaining}, status='failed' WHERE id=${id}`) { return unavailable() }
+    }
+    if row.text("vm_resource_id") != "" {
+        machine := Json { id: row.get("vm_resource_id"),accountId: row.get("account_id"),pluginId: row.get("plugin_id"),resourceTypeId: row.get("resource_type_id") }
+        if !remove(ctx,machine) {
+            return Json { error: "Could not confirm deletion of the agent VM. Check the provider and retry." }
+        }
+    }
+    detached := release(ctx,row)
+    if !save(ctx,sql`DELETE FROM ${AgentSession} WHERE id=${id}`) { return unavailable() }
+    if !detached { return Json { ok: true,message: "VM deleted. Check attached service accounts for any remaining device." } }
+    return Json { ok: true }
+}

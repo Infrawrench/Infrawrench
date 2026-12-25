@@ -1,0 +1,63 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+
+func mark(status: string) string {
+    if status == "passed" { return "<path d=\"m8 12.5 2.5 2.5L16 9.5\"/>" }
+    if status == "failed" { return "<path d=\"m9 9 6 6m0-6-6 6\"/>" }
+    if status == "error" { return "<path d=\"M12 7.5v5M12 16.5h.01\"/>" }
+    if status == "skipped" { return "<path d=\"m5.6 18.4 12.8-12.8\"/>" }
+    if status == "cancelled" { return "<rect x=\"9\" y=\"9\" width=\"6\" height=\"6\" rx=\"1\"/>" }
+    return ""
+}
+
+func statusIcon(status: string) string {
+    color := status == "passed" ? "#86efac" : status == "error" || status == "failed" ? "#ffb3b3" : status == "running" ? "#fcd34d" : "#bcbcc3"
+    shape := status == "running" ? "<circle cx=\"12\" cy=\"12\" r=\"9\" opacity=\".25\"/><path d=\"M21 12a9 9 0 0 0-9-9\"/>" : "<circle cx=\"12\" cy=\"12\" r=\"9\"/>" + mark(status)
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"" + color + "\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">" + shape + "</svg>"
+}
+
+export func StatusIcon(status: string, size: number) {
+    return <icon svg={statusIcon(status)} class={status == "running" ? "shrink-0 animate-spin" : "shrink-0"} pixelWidth={size} pixelHeight={size} />
+}
+
+func NodeRow(job: string, zoom: number, pick: (uid: string) => void) {
+    return (
+        <button class="flex w-full items-center rounded text-left hover:bg-surface-sunken shrink-0" pixelHeight={28 * zoom}
+            pixelFontSize={12 * zoom} pixelLineHeight={16 * zoom} onClick={() => { pick(jsonField(job,"uid")) }}>
+            <div class="shrink-0" pixelWidth={8 * zoom} />
+            <StatusIcon status={jsonField(job,"status")} size={14 * zoom} />
+            <div class="shrink-0" pixelWidth={8 * zoom} />
+            <span class="min-w-0 flex-1 truncate font-medium">{jsonField(job,"name")}</span>
+            <span class="shrink-0 text-on-surface-faint">{jsonField(job,"time")}</span>
+            <div class="shrink-0" pixelWidth={8 * zoom} />
+        </button>
+    )
+}
+
+export func Node(group: string, zoom: number, pick: (uid: string) => void, toggle: (uid: string) => void) {
+    rows := jsonSubArray(group,"jobs")
+    multiple := parseNumber(jsonField(group,"total")) > 1
+    return (
+        <div class={"pointer-events-auto absolute flex flex-col justify-center items-center rounded-md border border-border-strong " + (multiple ? "border-dashed bg-surface-raised/60" : "bg-surface-raised shadow-sm")}
+            pixelLeft={parseNumber(jsonField(group,"x")) * zoom} pixelTop={parseNumber(jsonField(group,"y")) * zoom}
+            pixelWidth={parseNumber(jsonField(group,"width")) * zoom} pixelHeight={parseNumber(jsonField(group,"height")) * zoom}>
+            <div class="flex flex-col shrink-0" pixelWidth={238 * zoom}>
+                {multiple ? (
+                    <div class="flex items-center shrink-0 text-on-surface-faint" pixelHeight={24 * zoom} pixelFontSize={11 * zoom} pixelLineHeight={15 * zoom}>
+                        <div class="shrink-0" pixelWidth={8 * zoom} />
+                        <StatusIcon status={jsonField(group,"status")} size={12 * zoom} />
+                        <div class="shrink-0" pixelWidth={8 * zoom} />
+                        <span class="truncate font-mono min-w-0 flex-1">{jsonField(group,"key")}</span>
+                        <span>{jsonField(group,"total") + " jobs"}</span>
+                        <div class="shrink-0" pixelWidth={8 * zoom} />
+                    </div>
+                ) : null}
+                {rows.map((job) => (<NodeRow job={job} zoom={zoom} pick={pick} />))}
+                {jsonField(group,"toggle") != "" ? (
+                    <button class="rounded px-2 text-left text-accent hover:bg-surface-sunken shrink-0" pixelHeight={28 * zoom}
+                        pixelFontSize={12 * zoom} pixelLineHeight={16 * zoom} onClick={() => { toggle(jsonField(group,"uid")) }}>{jsonField(group,"toggle")}</button>
+                ) : null}
+            </div>
+        </div>
+    )
+}

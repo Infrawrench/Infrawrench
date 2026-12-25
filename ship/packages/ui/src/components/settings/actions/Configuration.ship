@@ -1,0 +1,44 @@
+import { copyText } from "std/app"
+import { downloadText } from "std/dialog"
+import { formatJsonObject, jsonField } from "std/json"
+import { Workspace } from "../../../state/Workspace"
+import { SettingsRequest, currentRequest } from "./Request"
+import { sleep, now } from "std/time"
+
+export func finishConfiguration(app: Workspace, job: SettingsRequest, response: string) {
+    failure := jsonField(response,"error")
+    if job.method == "GET" {
+        document := formatJsonObject(response)
+        if failure != "" {
+            app.settings.configExport = Json { error: failure }
+        } else if document == "" || jsonField(response,"version") == "" {
+            app.settings.configExport = Json { error: "Failed to export the configuration." }
+        } else if job.notice == "copy" {
+            if copyText(document + "\n") {
+                copiedAt := now()
+                app.settings.configExport = Json { copied: true, copiedAt }
+                spawn (() => {
+                    sleep(2000)
+                    if currentRequest(app,job) && app.settings.configExport.num("copiedAt") == copiedAt {
+                        app.settings.configExport = Json {}
+                    }
+                })()
+            } else { app.settings.configExport = Json { error: "Failed to copy the configuration" } }
+        } else if downloadText("infrawrench.json",document + "\n") {
+            app.settings.configExport = Json {}
+        } else { app.settings.configExport = Json { error: "Failed to export the configuration" } }
+        return
+    }
+    app.settings.configBusy = false
+    if failure != "" {
+        app.settings.configIssue = failure
+    } else if jsonField(response,"counts") == "" || jsonField(response,"mode") != jsonField(job.body,"mode") {
+        app.settings.configIssue = "Couldn’t confirm the configuration changes."
+    } else if job.path == "/config/plan" {
+        app.settings.rawJson = response
+        app.settings.configPreview = job.body
+    } else if jsonField(response,"applied") == "true" {
+        app.settings.configPreview = ""
+        app.settings.rawJson = response
+    } else { app.settings.configIssue = "The configuration was not applied." }
+}

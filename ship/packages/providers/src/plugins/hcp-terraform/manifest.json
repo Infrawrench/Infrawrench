@@ -1,0 +1,77 @@
+{
+  "id": "hcp-terraform",
+  "egressHosts": ["app.terraform.io", "*.terraform.io"],
+  "displayName": "HCP Terraform",
+  "description": "HCP Terraform and Terraform Enterprise. Manage projects, workspaces and their variables, queue, apply and discard runs with plan and apply logs, reference state outputs from other resources, watch drift and checks, and manage variable sets, agent pools, policy sets, teams, run tasks and the private registry.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#844FBA\"/><g transform=\"translate(16,16) scale(2.8333)\" fill=\"#ffffff\"><path d=\"M1.44 0v7.575l6.561 3.79V3.787zm21.12 4.227l-6.561 3.791v7.574l6.56-3.787zM8.72 4.23v7.575l6.561 3.787V8.018zm0 8.405v7.575L15.28 24v-7.578z\"/></g></svg>",
+  "tokenFormats": [
+    {
+      "id": "api-token",
+      "label": "HCP Terraform API token",
+      "scannerTypes": ["terraform_api_token", "Hashicorp Terraform user/org API token"],
+      "credentialFields": ["apiToken"],
+      "manageUrl": "https://app.terraform.io/app/settings/tokens"
+    }
+  ],
+  "credentialFields": [
+    {
+      "key": "apiToken",
+      "label": "API Token",
+      "description": "A user token (Account settings, Tokens, Create an API token) acts as you and sees what you can. A team token (Organization settings, Teams, the team, Team API token) works for automation. An organization token cannot queue runs or read state outputs. Tokens carry no scopes: what the token's user or team may do is what the plugin may do.",
+      "sensitive": true,
+      "placeholder": "xxxxxxxxxxxxxx.atlasv1.xxxxxxxx",
+      "helpLink": {
+        "label": "API tokens",
+        "url": "https://developer.hashicorp.com/terraform/cloud-docs/users-teams-organizations/api-tokens"
+      }
+    },
+    {
+      "key": "hostname",
+      "providerHost": true,
+      "tunnel": "address",
+      "label": "Hostname",
+      "description": "app.terraform.io for HCP Terraform, app.eu.terraform.io for HCP Europe, or your Terraform Enterprise hostname.",
+      "sensitive": false,
+      "defaultValue": "app.terraform.io",
+      "placeholder": "app.terraform.io"
+    },
+    {
+      "key": "organization",
+      "label": "Organization",
+      "description": "The organization to manage. The list shows every organization the token can see.",
+      "sensitive": false,
+      "providerOptions": {
+        "dependsOn": ["apiToken", "hostname"]
+      },
+      "placeholder": "my-org"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "resource", "tag"],
+    "maxHistoryDays": 730,
+    "restatementDays": 40
+  },
+  "quotas": {
+    "label": "Plan entitlements",
+    "partial": true
+  },
+  "statusFeed": {
+    "url": "https://status.hashicorp.com/api/v2/incidents.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.hashicorp.com"
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 10
+  }
+}

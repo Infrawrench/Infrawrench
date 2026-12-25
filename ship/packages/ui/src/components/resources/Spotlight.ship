@@ -1,0 +1,187 @@
+import { trim, toLower, containsText } from "std/str"
+import { jsonArrayItems, jsonField } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { sleep } from "std/time"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { loadLocalAccounts, managedAccount } from "@infrawrench/ship-ui-core/accounts"
+import { accountResourceList } from "@infrawrench/ship-ui-core/resources"
+import { localSearchItems } from "@infrawrench/ship-ui-core/stars"
+import { pluginLogoSvg, findPlugin, getResourceTypeDisplayName } from "@infrawrench/ship-plugins"
+
+struct Hit {
+    index: number
+    key: string
+    plugin: string
+    provider: string
+    account: string
+    name: string
+    subtitle: string
+    typeName: string
+    record: string
+}
+
+func liveItems() string[] {
+    var out: string[] = []
+    for account in loadLocalAccounts() {
+        if !managedAccount(account.id) { continue }
+        for row in accountResourceList("", "", account.id, false).rows {
+            out.push(Json { kind: "resource", id: row.id, displayName: row.displayName, accountId: row.accountId, pluginId: row.pluginId, resourceTypeId: row.resourceTypeId, subtitle: row.resourceTypeId, accountName: account.displayName }.encode())
+        }
+    }
+    return out
+}
+
+func resourceHits(source: string[], filter: string) Hit[] {
+    var matches: Hit[] = []
+    var providers: string[] = []
+    term := toLower(trim(filter))
+    for item in source {
+        kind := jsonField(item,"kind")
+        plugin := jsonField(item,"pluginId")
+        typeId := jsonField(item,"resourceTypeId")
+        if (kind == "" || kind == "resource") && plugin != "" && plugin != "__workflows__" && plugin != "__objects__" && typeId != "__workflow__" && typeId != "__account__" && jsonField(item,"accountId") != "" && jsonField(item,"id") != "" {
+            name := jsonField(item,"displayName")
+            account := jsonField(item,"accountName")
+            subtitle := jsonField(item,"subtitle")
+            provider := jsonField(item,"pluginDisplayName") == "" ? findPlugin(plugin).displayName : jsonField(item,"pluginDisplayName")
+            typeName := jsonField(item,"resourceTypeLabel") == "" ? getResourceTypeDisplayName(plugin,typeId) : jsonField(item,"resourceTypeLabel")
+            if term == "" || containsText(toLower(name + "\n" + typeName + "\n" + provider + "\n" + subtitle + "\n" + account),term) {
+                var found = false
+                for pid in providers { if pid == plugin { found = true } }
+                if !found { providers.push(plugin) }
+                matches.push(Hit { index: matches.length, key: jsonField(item,"id"), plugin: plugin, provider: provider, account: account, name: name, subtitle: subtitle, typeName: typeName, record: item })
+            }
+        }
+    }
+    var rows: Hit[] = []
+    for provider in providers {
+        for hit in matches {
+            if hit.plugin == provider {
+                rows.push(Hit { index: rows.length, key: hit.key, plugin: hit.plugin, provider: hit.provider, account: hit.account, name: hit.name, subtitle: hit.subtitle, typeName: hit.typeName, record: hit.record })
+            }
+        }
+    }
+    return rows
+}
+
+export func Spotlight(org: string, token: string, instance: string, connect: bool, selectHit: (item: string) => void, close: () => void) {
+    var current = ""
+    var query = ""
+    var generation = 0
+    var requested = ""
+    var data: string[] = []
+    var busy = false
+    var issue = ""
+    var selected = 0
+    if current != instance {
+        current = instance
+        generation = generation + 1
+        query = ""
+        requested = ""
+        issue = ""
+        data = []
+        busy = false
+        selected = 0
+        if org == "" {
+            data = localSearchItems()
+            // Only an account kept by this app can still give its credentials.
+            if connect {
+                mine := generation
+                busy = true
+                spawn (() => {
+                    found := liveItems()
+                    if generation != mine { return }
+                    data = found
+                    busy = false
+                })()
+            }
+        }
+    }
+    if org != "" && instance + query != requested {
+        requested = instance + query
+        generation = generation + 1
+        revision := generation
+        term := query
+        data = []
+        busy = trim(term) != ""
+        issue = ""
+        if busy {
+            spawn (() => {
+                sleep(120)
+                if generation != revision { return }
+                results := loadSettingsRawJson(org,token,"/search?q=" + encodeUrlComponent(term))
+                if generation != revision { return }
+                data = jsonArrayItems(results)
+                if trim(results) != "[]" && data.length == 0 { issue = "Couldn’t search resources." }
+                selected = 0
+                busy = false
+            })()
+        }
+    }
+    rows := resourceHits(data,org == "" ? query : "")
+    announcement := busy ? "Loading results" : rows.length == 1 ? "1 result" : "" + rows.length + " results"
+    return (
+        <div role="dialog" ariaModal ariaLabel="Search" class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-start justify-center px-8">
+            <div class="absolute inset-0" onClick={() => { close() }} />
+            <div class="relative w-full max-w-160 mt-[123px] max-h-144 bg-surface-raised border border-border-strong rounded-2xl shadow-2xl overflow-hidden flex flex-col">
+                <div class="flex items-center gap-3 px-4 py-3 border-b border-border shrink-0">
+                    <span class="text-on-surface-muted text-base shrink-0">⌕</span>
+                    <input id="spotlight-query" autoFocus listNavigation role="combobox"
+                        ariaLabel="Search" ariaExpanded={rows.length > 0} ariaControls="spotlight-results" ariaAutocomplete="list"
+                        ariaActivedescendant={rows.length > 0 ? "spotlight-option-" + selected : ""}
+                        placeholder={connect ? "Search resources to connect…" : "Search resources to add…"}
+                        value={query} class="flex-1 min-w-0 bg-transparent text-on-surface placeholder:text-on-surface-faint text-sm"
+                        onInput={(value: string) => { selected = 0; query = value }}
+                        onKeyDown={(key: string) => {
+                            if key == "escape" { close(); return }
+                            if key == "down" && selected + 1 < rows.length { selected = selected + 1 }
+                            if key == "up" && selected > 0 { selected = selected - 1 }
+                        }}
+                        onSubmit={() => { if selected < rows.length && !busy { selectHit(rows[selected].record) } }} />
+                    {busy ? <span class="text-xs text-on-surface-faint animate-pulse shrink-0">Loading…</span> : null}
+                    <kbd class="text-xs text-on-surface-faint shrink-0">esc</kbd>
+                </div>
+                <div role="status" ariaLive="polite" class="sr-only">{announcement}</div>
+                {issue != "" ? (
+                    <div class="flex items-center p-4 gap-2 text-sm text-danger" role="alert">
+                        <span>{issue}</span>
+                        <button class="underline" onClick={() => { requested = "" }}>Retry</button>
+                    </div>
+                ) : rows.length == 0 && !busy ? (
+                    <div class="flex items-center justify-center py-12 text-sm text-on-surface-faint">{query == "" ? "No resources found" : "No results for “" + query + "”"}</div>
+                ) : null}
+                <div id="spotlight-results" role="listbox" ariaLabel="Results" scrollIndex={selected} class="overflow-y-auto min-h-0 flex flex-col">
+                    {rows.map((item) => (
+                        <div class="flex flex-col shrink-0">
+                            {item.index == 0 || rows[item.index - 1].plugin != item.plugin ? (
+                                <div class="flex items-center gap-2 px-4 py-2 bg-surface/50">
+                                    <icon svg={pluginLogoSvg(item.plugin)} class="size-3.5 shrink-0" />
+                                    <span class="text-xs font-medium text-on-surface-muted">{item.provider}</span>
+                                    {item.account != "" ? (<span class="text-xs text-on-surface-faint">{"· " + item.account}</span>) : null}
+                                </div>
+                            ) : null}
+                            <div id={"spotlight-option-" + item.index} role="option" tabIndex={-1} ariaLabel={item.name + (item.subtitle == "" ? "" : ", " + item.subtitle) + ", " + item.typeName} ariaSelected={selected == item.index}
+                                class={selected == item.index ? "flex items-center gap-3 px-4 py-2.5 cursor-pointer bg-accent-muted text-on-surface" : "flex items-center gap-3 px-4 py-2.5 cursor-pointer text-on-surface-secondary hover:bg-surface-overlay"}
+                                onHoverPos={(x: number, y: number) => { if selected != item.index { selected = item.index } }}
+                                onClick={() => { selectHit(item.record) }}>
+                                <div class="flex flex-col min-w-0 flex-1">
+                                    <span class="text-sm font-medium truncate">{item.name}</span>
+                                    {item.subtitle != "" ? (<span class="text-xs text-on-surface-muted truncate">{item.subtitle}</span>) : null}
+                                </div>
+                                <span class={selected == item.index ? "text-xs shrink-0 text-accent" : "text-xs shrink-0 text-on-surface-faint"}>{item.typeName}</span>
+                                {selected == item.index ? (<span class="text-xs text-accent shrink-0">{connect ? "↵ connect" : "↵ add"}</span>) : null}
+                            </div>
+                        </div>
+                    ))}
+                </div>
+                {rows.length > 0 ? (
+                    <div class="px-4 py-2 border-t border-border flex items-center gap-4 text-xs text-on-surface-faint shrink-0">
+                        <span>↑↓ navigate</span>
+                        <span>{connect ? "↵ connect to current resource" : "↵ pin to dashboard"}</span>
+                        <span>esc close</span>
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    )
+}

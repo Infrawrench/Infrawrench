@@ -1,0 +1,430 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { utf8, noBytes } from "std/bytes"
+import { join, len, substring, startsWith, toLower, toUpper } from "std/str"
+import { ceil, max } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { Dict, sorted } from "std/collections"
+import { ciComputeKey } from "@infrawrench/ship-plugin-base"
+import { osGet, osHasService, osJson, osPaginate, osRaw, osRequest, osToken } from "./api"
+
+export func ciDefaultImage() string { return "Ubuntu 24.04" }
+func rootVolumeGib() number { return 20 }
+func minVcpus() number { return 2 }
+func minRamMb() number { return 4096 }
+func nameFilter() string { return "^iwci-" }
+
+func ciMemberPermission() Json {
+    return Json {
+        permission: "member",
+        label: "Create and delete servers (Nova's default policy needs the member role)"
+    }
+}
+
+export func ciCloudInitScript(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    var body = bootstrap
+    if startsWith(body, "#!") {
+        matches := findMatches("^#![^\\n]*\\n", "", body).list()
+        if matches.length > 0 && matches[0].list().length > 0 {
+            head := matches[0].list()[0].asText()
+            body = substring(body, len(head), len(body))
+        }
+    }
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+export func openstackCiMachineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+func isUuid(v: string) bool {
+    return testPattern("^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$", "i", v)
+}
+
+func metadataOf(tags: Json) Json {
+    var out = Json {}
+    if tags.kind() != "object" { return out }
+    for key in tags.keys() {
+        val := tags.text(key)
+        k := len(key) > 255 ? substring(key, 0, 255) : key
+        v := len(val) > 255 ? substring(val, 0, 255) : val
+        out = out.set(k, jsonValue(v))
+    }
+    return out
+}
+
+func tagsOf(metadata: Json) Json {
+    var out = Json {}
+    if metadata.kind() != "object" { return out }
+    for key in metadata.keys() {
+        if startsWith(key, "infrawrench-ci") {
+            out = out.set(key, jsonValue(metadata.text(key)))
+        }
+    }
+    return out
+}
+
+func handleOf(id: string, region: string) Json {
+    label := "openstack server " + id + (region != "" ? " (" + region + ")" : "")
+    var out = Json { id, label }
+    if region != "" { out = out.set("region", jsonValue(region)) }
+    return out
+}
+
+export func serverBody(spec: Json, flavor: Json, image: string, networks: Json) Json {
+    localDisk := flavor.num("disk") > 0
+    var srv = Json {
+        name: openstackCiMachineName(spec),
+        flavorRef: flavor.text("id"),
+        user_data: utf8(ciCloudInitScript(spec.text("bootstrap"), spec.num("maxSeconds"))).base64(),
+        metadata: metadataOf(spec.get("tags")),
+        networks
+    }
+    if localDisk {
+        srv = srv.set("imageRef", jsonValue(image))
+    } else {
+        srv = srv.set("block_device_mapping_v2", jsonValue([
+            Json {
+                boot_index: 0,
+                uuid: image,
+                source_type: "image",
+                destination_type: "volume",
+                volume_size: rootVolumeGib(),
+                delete_on_termination: true
+            }
+        ]))
+    }
+    return Json { server: srv }
+}
+
+export func tokenRoles(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices) Json {
+    tRes := osToken(cfg, tokenCache, http, false)
+    if !tRes.flag("ok") { return tRes }
+    tok := tRes.get("tokenInfo").text("token")
+    res := osRaw(
+        cfg,
+        http,
+        "GET",
+        cfg.text("authUrl") + "/auth/tokens",
+        Json {
+            "X-Auth-Token": tok,
+            "X-Subject-Token": tok,
+            Accept: "application/json"
+        },
+        "",
+        false,
+        noBytes(),
+        false
+    )
+    if !res.flag("ok") { return res }
+    status := res.num("status")
+    if status < 200 || status >= 300 {
+        return Json { ok: false, status, error: "Keystone answered " + status + " for the token" }
+    }
+    parsed := readJson(res.text("body"))
+    var roles: string[] = []
+    for r in parsed.get("token").rows("roles") {
+        rName := r.text("name")
+        if rName != "" { roles.push(toLower(rName)) }
+    }
+    return Json { ok: true, roles }
+}
+
+func imageFor(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, image: string) Json {
+    if isUuid(image) { return Json { ok: true, id: image } }
+    res := osPaginate(cfg, tokenCache, http, "image", "/v2/images", "images", Json { status: "active" }, Json { limit: 200 })
+    if !res.flag("ok") { return res }
+    images := res.rows("items")
+    for img in images {
+        if img.text("name") == image {
+            return Json { ok: true, id: img.text("id") }
+        }
+    }
+    if image != ciDefaultImage() {
+        return Json { ok: true, id: "" }
+    }
+    for img in images {
+        name := img.text("name")
+        isUbuntuDistro := img.text("os_distro") == "ubuntu" && startsWith(img.text("os_version"), "24.04")
+        isUbuntuName := testPattern("ubuntu[\\s_-]*24\\.04", "i", name) && !testPattern("minimal|gpu|docker", "i", name)
+        if isUbuntuDistro || isUbuntuName {
+            return Json { ok: true, id: img.text("id") }
+        }
+    }
+    return Json { ok: true, id: "" }
+}
+
+func flavorFor(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, machine: string) Json {
+    res := osPaginate(cfg, tokenCache, http, "compute", "/flavors/detail", "flavors", Json {}, Json { limit: 1000 })
+    if !res.flag("ok") { return res }
+    flavors := res.rows("items")
+    if machine != "" {
+        for fl in flavors {
+            if fl.text("id") == machine || fl.text("name") == machine {
+                return Json { ok: true, flavor: fl }
+            }
+        }
+        return Json { ok: true, flavor: null }
+    }
+    var eligible: Json[] = []
+    for fl in flavors {
+        if fl.num("vcpus") >= minVcpus() && fl.num("ram") >= minRamMb() {
+            eligible.push(fl)
+        }
+    }
+    if eligible.length == 0 {
+        return Json { ok: true, flavor: null }
+    }
+    ordered := sorted(eligible, (a: Json, b: Json) => {
+        dv := a.num("vcpus") - b.num("vcpus")
+        return dv != 0 ? dv : a.num("ram") - b.num("ram")
+    })
+    return Json { ok: true, flavor: ordered[0] }
+}
+
+func networksFor(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices) Json {
+    hasNet := osHasService(cfg, tokenCache, http, "network")
+    if !hasNet.flag("ok") { return hasNet }
+    if !hasNet.flag("present") {
+        return Json { ok: true, networks: "auto" }
+    }
+    res := osPaginate(cfg, tokenCache, http, "network", "/v2.0/networks", "networks", Json { status: "ACTIVE" }, Json {})
+    if !res.flag("ok") { return res }
+    tRes := osToken(cfg, tokenCache, http, false)
+    if !tRes.flag("ok") { return tRes }
+    projectId := tRes.get("tokenInfo").text("projectId")
+
+    var own: Json[] = []
+    var shared: Json[] = []
+    var publicNets: Json[] = []
+    for n in res.rows("items") {
+        isExt := n.flag("router:external")
+        if !isExt && n.text("project_id") == projectId {
+            own.push(n)
+        }
+        if !isExt && n.flag("shared") {
+            shared.push(n)
+        }
+        if isExt && n.flag("shared") {
+            publicNets.push(n)
+        }
+    }
+    groups := [own, shared, publicNets]
+    for candidates in groups {
+        if candidates.length == 1 {
+            return Json { ok: true, networks: [Json { uuid: candidates[0].text("id") }] }
+        }
+        if candidates.length > 1 {
+            var names: string[] = []
+            for n in candidates {
+                names.push(n.text("name") != "" ? n.text("name") : n.text("id"))
+            }
+            return Json {
+                ok: false,
+                error: "The project has several networks a CI server could join (" + join(names, ", ") + "), and a job cannot name one yet."
+            }
+        }
+    }
+    return Json { ok: true, networks: "auto" }
+}
+
+func serversNamed(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, namePattern: string) Json {
+    return osPaginate(cfg, tokenCache, http, "compute", "/servers/detail", "servers", Json { name: namePattern }, Json {})
+}
+
+export func openstackCiPreflight(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, kind: string, region: string) Json {
+    if kind != "vm" {
+        return Json { ok: false, error: "OpenStack runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    var missing: Json[] = []
+    var problems: string[] = []
+
+    rolesRes := tokenRoles(cfg, tokenCache, http)
+    if rolesRes.flag("ok") {
+        roles := rolesRes.rows("roles")
+        var writes = false
+        var allReader = roles.length > 0
+        for r in roles {
+            rn := r.asText()
+            if rn == "member" || rn == "_member_" || rn == "admin" {
+                writes = true
+            }
+            if rn != "reader" {
+                allReader = false
+            }
+        }
+        if !writes && allReader {
+            missing.push(ciMemberPermission())
+        }
+    }
+
+    srvRes := osGet(cfg, tokenCache, http, "compute", "/servers", Json { limit: 1 })
+    if !srvRes.flag("ok") {
+        problems.push("OpenStack refused a list of servers: " + srvRes.text("error"))
+    }
+
+    imgRes := imageFor(cfg, tokenCache, http, ciDefaultImage())
+    if !imgRes.flag("ok") {
+        problems.push("OpenStack refused a list of images: " + imgRes.text("error"))
+    } else if imgRes.text("id") == "" {
+        problems.push("There is no active Ubuntu 24.04 image in this project. Name one in `cloud.image`.")
+    }
+
+    flvRes := flavorFor(cfg, tokenCache, http, "")
+    if flvRes.flag("ok") && !flvRes.get("flavor").present() {
+        problems.push("No flavor has 2 vCPUs and 4 GiB of memory; name one in `cloud.machine`.")
+    }
+
+    netRes := networksFor(cfg, tokenCache, http)
+    if !netRes.flag("ok") {
+        problems.push(netRes.text("error"))
+    }
+
+    effRegion := region != "" ? region : cfg.text("region")
+    var result = Json {
+        ok: missing.length == 0 && problems.length == 0,
+        missing,
+        problems
+    }
+    if effRegion != "" { result = result.set("region", jsonValue(effRegion)) }
+    return Json { ok: true, result }
+}
+
+export func openstackCiStart(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "vm" {
+        return Json { ok: false, error: "OpenStack runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    if spec.text("gpu") != "" {
+        return Json {
+            ok: false,
+            error: "On OpenStack a GPU comes with the flavor: name a GPU flavor in `cloud.machine` and leave `cloud.gpu` out."
+        }
+    }
+    specReg := spec.text("region")
+    cfgReg := cfg.text("region")
+    if specReg != "" && cfgReg != "" && specReg != cfgReg {
+        return Json {
+            ok: false,
+            error: "This OpenStack connection works in " + cfgReg + "; a job cannot move it to " + specReg + "."
+        }
+    }
+    name := openstackCiMachineName(spec)
+    existingRes := serversNamed(cfg, tokenCache, http, "^" + name + "$")
+    if !existingRes.flag("ok") { return existingRes }
+    for s in existingRes.rows("items") {
+        st := s.text("status")
+        if s.text("name") == name && st != "DELETED" && st != "SOFT_DELETED" && s.text("id") != "" {
+            return Json { ok: true, handle: handleOf(s.text("id"), cfgReg) }
+        }
+    }
+
+    machine := spec.text("machine")
+    flvRes := flavorFor(cfg, tokenCache, http, machine)
+    if !flvRes.flag("ok") { return flvRes }
+    flavor := flvRes.get("flavor")
+    if !flavor.present() {
+        msg := machine != "" ? "OpenStack has no flavor `" + machine + "` in this project." : "No flavor has 2 vCPUs and 4 GiB of memory; name one in `cloud.machine`."
+        return Json { ok: false, error: msg }
+    }
+
+    imageName := spec.text("image") != "" ? spec.text("image") : ciDefaultImage()
+    imgRes := imageFor(cfg, tokenCache, http, imageName)
+    if !imgRes.flag("ok") { return imgRes }
+    imageId := imgRes.text("id")
+    if imageId == "" {
+        return Json { ok: false, error: "OpenStack has no active image `" + imageName + "` in this project." }
+    }
+
+    netRes := networksFor(cfg, tokenCache, http)
+    if !netRes.flag("ok") { return netRes }
+
+    createRes := osJson(cfg, tokenCache, http, "compute", "POST", "/servers", Json {
+        body: serverBody(spec, flavor, imageId, netRes.get("networks"))
+    })
+    if !createRes.flag("ok") { return createRes }
+    serverId := createRes.get("body").get("server").text("id")
+    if serverId == "" {
+        return Json { ok: false, error: "Nova started no server" }
+    }
+    return Json { ok: true, handle: handleOf(serverId, cfgReg) }
+}
+
+export func openstackCiStatus(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, handle: Json) Json {
+    res := osGet(cfg, tokenCache, http, "compute", "/servers/" + encodeUrlComponent(handle.text("id")), Json {})
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" } }
+        }
+        return res
+    }
+    server := res.get("body").get("server")
+    if !server.present() {
+        return Json { ok: true, status: Json { state: "gone", detail: "" } }
+    }
+    status := toUpper(server.text("status"))
+    var state = "stopped"
+    if status == "BUILD" {
+        state = "starting"
+    } else if status == "DELETED" || status == "SOFT_DELETED" {
+        state = "gone"
+    } else if status == "ACTIVE" || status == "REBOOT" || status == "HARD_REBOOT" ||
+        status == "MIGRATING" || status == "PASSWORD" {
+        state = "running"
+    }
+    return Json { ok: true, status: Json { state, detail: status } }
+}
+
+export func openstackCiTeardown(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, handle: Json) Json {
+    res := osRequest(
+        cfg,
+        tokenCache,
+        http,
+        "compute",
+        "DELETE",
+        "/servers/" + encodeUrlComponent(handle.text("id")),
+        Json {},
+        noBytes(),
+        false
+    )
+    if !res.flag("ok") && res.num("status") != 404 {
+        return res
+    }
+    return Json { ok: true }
+}
+
+export func openstackCiListTagged(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, tagKey: string) Json {
+    res := serversNamed(cfg, tokenCache, http, nameFilter())
+    if !res.flag("ok") { return res }
+    cfgReg := cfg.text("region")
+    var out: Json[] = []
+    for server in res.rows("items") {
+        id := server.text("id")
+        meta := server.get("metadata")
+        if id == "" || meta.kind() != "object" || !meta.get(tagKey).exists() {
+            continue
+        }
+        st := toUpper(server.text("status"))
+        if st == "DELETED" || st == "SOFT_DELETED" { continue }
+        var row = Json {
+            handle: handleOf(id, cfgReg),
+            tags: tagsOf(meta),
+            live: st == "ACTIVE" || st == "BUILD"
+        }
+        if server.text("created") != "" {
+            row = row.set("createdAt", jsonValue(server.text("created")))
+        }
+        out.push(row)
+    }
+    return Json { ok: true, items: out }
+}

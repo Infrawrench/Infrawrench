@@ -1,0 +1,3738 @@
+import { cronProblem } from "../cron_text"
+import { hasDay } from "../ci_schedules"
+import { inOrder } from "../ordered"
+import { tagsOf } from "../tags"
+import { clientOf } from "../hosts"
+import { freshCredentials } from "../provider_oauth"
+import { Where, checkMonitor, hasDatabase } from "../databases"
+import { budgetFraction, hoursOf, sourceOf } from "../slo_watch"
+import { activeFreeze } from "../freezes"
+import { HttpReply, httpJson, httpText, httpReply } from "std/http"
+import { eprintln } from "std/io"
+import { SqlDb, sqlExec, sqlQuery, sqlQueryOne } from "std/sql"
+import { decrypt, buildAad, randomBytesHex, uuid } from "std/crypto"
+import { dict, Dict, includes, compareText, slice, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim,
+    toLower,
+    toUpper,
+    startsWith,
+    endsWith,
+    contains,
+    join,
+    replace,
+    len,
+    substring,
+    indexOf,
+    stripSuffix,
+    words
+} from "std/str"
+import { finite, floor, round, trunc, max, clamp, parseNumber } from "std/math"
+import { isoFromMillis, timeZones } from "std/time"
+import { parseCron, nextCronRun } from "std/cron"
+import { testPattern, patternError } from "std/regex"
+import { resolveUrl } from "std/url"
+import { installedPlugins, installedPlugin } from "@infrawrench/ship-providers/registry"
+import { Plugin, PluginClient, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import {
+    nowUnix,
+    newId,
+    listDomainRecords, listNewestRecords,
+    getDomainRecord,
+    getGlobalRecord,
+    upsertDomainRecord,
+    deleteDomainRecord,
+    appendRoutes
+} from "../store"
+import { currentMillis, recordAuditEvent } from "../auth"
+import { averages, recentSeries, seriesBetween } from "../metrics"
+import { heartbeatDown, heartbeatRecovered, probeSource } from "../monitors"
+import { findRow, rowsOrLog } from "../found"
+
+// ============================================================================
+// Domain keys & constants
+// ============================================================================
+
+const DOMAIN_PROBES = "synthetic_probes"
+const DOMAIN_HEARTBEATS = "heartbeats"
+const DOMAIN_HEARTBEAT_PINGS = "heartbeat_pings"
+const DOMAIN_QUERY_MONITORS = "query_monitors"
+const DOMAIN_SLOS = "slos"
+const DOMAIN_CHANGE_FREEZES = "change_freezes"
+const DOMAIN_METRIC_ALERT_RULES = "metric_alert_rules"
+const DOMAIN_METRIC_ALERT_EVENTS = "metric_alert_events"
+const DOMAIN_TAG_KEY_SETTINGS = "tag_key_settings"
+const DOMAIN_LOG_WORKSPACES = "log_workspace_queries"
+
+// Probe bounds & defaults
+const PROBE_MIN_INTERVAL_SEC = 60
+const PROBE_MAX_INTERVAL_SEC = 86400
+const PROBE_DEFAULT_INTERVAL_SEC = 60
+const PROBE_MIN_TIMEOUT_MS = 1000
+const PROBE_MAX_TIMEOUT_MS = 60000
+const PROBE_DEFAULT_TIMEOUT_MS = 10000
+const PROBE_MIN_FAILURE_THRESHOLD = 1
+const PROBE_MAX_FAILURE_THRESHOLD = 20
+const PROBE_DEFAULT_FAILURE_THRESHOLD = 3
+const PROBE_MAX_PER_ORG = 100
+const PROBE_MAX_SUGGESTIONS = 100
+
+// Heartbeat bounds & defaults
+const HB_MIN_INTERVAL_MIN = 1
+const HB_MAX_INTERVAL_MIN = 44640
+const HB_DEFAULT_INTERVAL_MIN = 60
+const HB_MIN_GRACE_MIN = 1
+const HB_MAX_GRACE_MIN = 10080
+const HB_DEFAULT_GRACE_MIN = 10
+const HB_MAX_PER_ORG = 200
+const HB_MAX_NAME_LEN = 120
+const HB_MAX_PINGS_PER_MINUTE = 20
+const HB_MAX_PING_BODY_CHARS = 1000
+const HB_MAX_RAW_BODY_BYTES = 65536
+const HB_MAX_RUN_MS = 604800000
+const HB_EARLY_SLACK_MS = 30000
+const HB_MAX_SUGGESTIONS = 300
+const HB_TOKEN_LENGTH = 32
+const HB_TOKEN_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+
+// Query monitor bounds
+const QM_MAX_PER_ORG = 100
+const QM_MAX_NAME_LEN = 120
+const QM_MAX_DESC_LEN = 1000
+const QM_MAX_SQL_LEN = 8000
+const QM_MIN_INTERVAL_MIN = 5
+const QM_MAX_INTERVAL_MIN = 10080
+const QM_MIN_CONSECUTIVE = 1
+const QM_MAX_CONSECUTIVE = 10
+const QM_MAX_PREVIEW_ROWS = 20
+
+// SLO bounds & defaults
+const SLO_MAX_NAME_LEN = 120
+const SLO_MAX_DESC_LEN = 500
+const SLO_MIN_TARGET_PCT = 50
+const SLO_MAX_TARGET_PCT = 99.999
+const SLO_MIN_LATENCY_MS = 1
+const SLO_MAX_LATENCY_MS = 60000
+const SLO_MAX_METRIC_KEY_LEN = 200
+const SLO_MAX_PER_ORG = 200
+const SLO_DEFAULT_TARGET_PCT = 99.9
+const SLO_DEFAULT_WINDOW_DAYS = 30
+const SLO_DEFAULT_LATENCY_MS = 500
+
+// Metric alert bounds
+const MA_MAX_NAME_LEN = 120
+const MA_MAX_METRIC_KEY_LEN = 200
+const MA_MAX_TAG_LEN = 200
+const MA_MIN_FOR_MIN = 5
+const MA_MAX_FOR_MIN = 1440
+const MA_MIN_COOLDOWN_MIN = 0
+const MA_MAX_COOLDOWN_MIN = 10080
+const MA_MAX_SELECTED_RESOURCES = 500
+const MA_MAX_TAG_SCAN_ROWS = 10000
+
+// Log workspace bounds
+const LW_MAX_PER_ORG = 100
+const LW_MAX_RESOURCES_PER_QUERY = 8
+const LW_MAX_NAME_LEN = 120
+const LW_MAX_SEARCH_LEN = 500
+const LW_MAX_DISCOVERY_RESULTS = 500
+
+// ============================================================================
+// Shared utilities
+// ============================================================================
+
+func unixToIso(sec: number) string {
+    if sec <= 0 { return isoFromMillis(0) }
+    return isoFromMillis(sec * 1000)
+}
+
+func msToIsoOrNull(ms: number) Json {
+    if ms <= 0 { return jsonValue(null) }
+    return jsonValue(isoFromMillis(ms))
+}
+
+func textOrNull(rec: Json, key: string) Json {
+    val := rec.get(key)
+    if val.kind() == "string" && val.asText() != "" {
+        return jsonValue(val.asText())
+    }
+    return jsonValue(null)
+}
+
+func numOrNull(rec: Json, key: string) Json {
+    val := rec.get(key)
+    if val.kind() == "number" && finite(val.asNum()) {
+        return jsonValue(val.asNum())
+    }
+    return jsonValue(null)
+}
+
+func isoOrNull(rec: Json, key: string) Json {
+    val := rec.get(key)
+    if val.kind() == "string" && val.asText() != "" {
+        return jsonValue(val.asText())
+    }
+    if val.kind() == "number" && val.asNum() > 0 {
+        return jsonValue(isoFromMillis(val.asNum()))
+    }
+    return jsonValue(null)
+}
+
+func actorIdOf(ctx: RouteContext) string {
+    if ctx.principal.userId != "" { return ctx.principal.userId }
+    if ctx.principal.apiKeyId != "" { return ctx.principal.apiKeyId }
+    return ctx.principal.agentId
+}
+
+func requireObjectBody(ctx: RouteContext) Json {
+    if ctx.bodyJson.kind() != "object" {
+        return Json { ok: false, error: "Request body must be an object" }
+    }
+    return Json { ok: true, body: ctx.bodyJson }
+}
+
+func resolvePlugin(ctx: RouteContext, pluginId: string) Plugin | null {
+    if ctx.services.plugins != null {
+        plugMap := ctx.services.plugins
+        if plugMap.has(pluginId) {
+            return plugMap.getOr(pluginId, null)
+        }
+    }
+    return installedPlugin(pluginId)
+}
+
+func allPlugins(ctx: RouteContext) Dict<Plugin> {
+    return ctx.services.plugins ?? installedPlugins()
+}
+
+func isWholeNumber(n: number) bool {
+    return finite(n) && trunc(n) == n
+}
+
+func clampInt(raw: Json, fallback: number, low: number, high: number) number {
+    if raw.kind() != "number" || !finite(raw.asNum()) {
+        return fallback
+    }
+    return clamp(round(raw.asNum()), low, high)
+}
+
+func sortJsonByTextAsc(items: Json[], field: string) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curVal := toLower(cur.text(field))
+        var j = i - 1
+        for j >= 0 && compareText(toLower(out[j].text(field)), curVal) > 0 {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func sortJsonByNumDesc(items: Json[], field: string) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curVal := cur.num(field)
+        var j = i - 1
+        for j >= 0 && out[j].num(field) < curVal {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func loadLiveResources(db: SqlDb, orgId: string) Json[] { return liveResources(db, orgId, "", [jsonValue(orgId)]) }
+
+// `rest` is more conditions, an order or a limit.
+func liveResources(db: SqlDb, orgId: string, rest: string, args: Json[]) Json[] {
+    var empty: Json[] = []
+    return match sqlQuery(
+        db,
+        "SELECT id, account_id, plugin_id, resource_type_id, external_id, display_name, COALESCE(fields_json->>'region', '') AS region, COALESCE(fields_json->>'status', '') AS status, CAST(fields_json AS TEXT) AS fields_json, CAST(outputs_json AS TEXT) AS outputs_json, last_synced_at FROM resources WHERE organization_id = $1 AND deleted_at IS NULL" + rest,
+        args
+    ) {
+        err(_) => empty,
+        ok(rows) => rows,
+    }
+}
+
+func loadLiveResourceById(db: SqlDb, orgId: string, resourceId: string) Json {
+    return match sqlQueryOne(
+        db,
+        "SELECT id, account_id, plugin_id, resource_type_id, external_id, display_name, COALESCE(fields_json->>'region', '') AS region, COALESCE(fields_json->>'status', '') AS status, CAST(fields_json AS TEXT) AS fields_json, CAST(outputs_json AS TEXT) AS outputs_json, last_synced_at FROM resources WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL",
+        [jsonValue(orgId), jsonValue(resourceId)]
+    ) {
+        err(_) => Json {},
+        ok(row) => {
+            if !row.present() || row.text("id") == "" { return Json {} }
+            return row
+        },
+    }
+}
+
+func loadOrgAccounts(db: SqlDb, orgId: string) Json[] {
+    var empty: Json[] = []
+    return match sqlQuery(
+        db,
+        "SELECT id, plugin_id, display_name, encrypted_credentials AS credentials_ciphertext, credentials_iv, 'active' AS status FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY display_name ASC",
+        [jsonValue(orgId)]
+    ) {
+        err(_) => empty,
+        ok(rows) => rows,
+    }
+}
+
+func loadOrgAccountById(db: SqlDb, orgId: string, accountId: string) Json {
+    return match sqlQueryOne(
+        db,
+        "SELECT id, plugin_id, display_name, encrypted_credentials AS credentials_ciphertext, credentials_iv, 'active' AS status FROM accounts WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL",
+        [jsonValue(orgId), jsonValue(accountId)]
+    ) {
+        err(_) => Json {},
+        ok(row) => {
+            if !row.present() || row.text("id") == "" { return Json {} }
+            return row
+        },
+    }
+}
+
+func parseJsonColumn(raw: string) Json {
+    if trim(raw) == "" { return Json {} }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return Json {} }
+    return parsed
+}
+
+// ============================================================================
+// SECTION 1: Synthetic Probes (6 routes)
+// ============================================================================
+
+func probeSuggestionKeys() string[] {
+    return ["url", "endpoint", "host", "hostname", "domain", "publicIp", "ipv4"]
+}
+
+export func normalizeProbeMethod(raw: Json) string {
+    if raw.kind() != "string" { return "GET" }
+    upper := toUpper(trim(raw.asText()))
+    if upper == "GET" || upper == "HEAD" || upper == "OPTIONS" {
+        return upper
+    }
+    return "GET"
+}
+
+// Probes are sent by a service outside this network, so any address is fine.
+export func validateProbeUrl(raw: string) Json {
+    if trim(raw) == "" { return Json { "ok": false, "error": "A URL is required." } }
+    url := resolveUrl(trim(raw), "")
+    if !url.present() { return Json { "ok": false, "error": "The URL must be absolute, e.g. https://api.example.com/health." } }
+    if !includes(["http", "https"], url.text("scheme")) { return Json { "ok": false, "error": "Only http and https endpoints can be probed." } }
+    return url.text("hostname") == "" ? Json { "ok": false, "error": "The URL has no host." } : Json { "ok": true, url: url.text("href") }
+}
+
+func buildProbeSuggestionUrl(val: Json) string {
+    if val.kind() != "string" { return "" }
+    cleaned := trim(val.asText())
+    if cleaned == "" || testPattern("\\s", "", cleaned) { return "" }
+    lower := toLower(cleaned)
+    candidate := (startsWith(lower, "http://") || startsWith(lower, "https://")) ? cleaned : "https://" + cleaned
+    parsed := resolveUrl(candidate, "")
+    return contains(parsed.text("hostname"), ".") ? parsed.text("href") : ""
+}
+
+func computeProbeUptime24h(db: SqlDb, orgId: string, probeId: string, nowMs: number) Json {
+    kept := averages(db, orgId, "Up", nowMs - 86400000, nowMs)
+    return kept.has(probeSource(probeId)) ? jsonValue(kept.getOr(probeSource(probeId), 0)) : jsonValue(null)
+}
+
+func formatProbeWire(rec: Json, uptime24h: Json) Json {
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : unixToIso(rec.num("createdAt"))
+    updatedIso := rec.text("updatedAtIso") != "" ? rec.text("updatedAtIso") : unixToIso(rec.num("updatedAt"))
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        url: rec.text("url"),
+        method: rec.text("method") != "" ? rec.text("method") : "GET",
+        intervalSeconds: rec.num("intervalSeconds") > 0 ? rec.num("intervalSeconds") : PROBE_DEFAULT_INTERVAL_SEC,
+        timeoutMs: rec.num("timeoutMs") > 0 ? rec.num("timeoutMs") : PROBE_DEFAULT_TIMEOUT_MS,
+        failureThreshold: rec.num("failureThreshold") > 0 ? rec.num("failureThreshold") : PROBE_DEFAULT_FAILURE_THRESHOLD,
+        enabled: rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true,
+        accountId: textOrNull(rec, "accountId"),
+        resourceId: textOrNull(rec, "resourceId"),
+        pluginId: textOrNull(rec, "pluginId"),
+        resourceTypeId: textOrNull(rec, "resourceTypeId"),
+        outputKey: textOrNull(rec, "outputKey"),
+        status: rec.text("status") != "" ? rec.text("status") : "unknown",
+        consecutiveFailures: rec.num("consecutiveFailures"),
+        lastProbeAt: isoOrNull(rec, "lastProbeAt"),
+        lastStatusCode: numOrNull(rec, "lastStatusCode"),
+        lastLatencyMs: numOrNull(rec, "lastLatencyMs"),
+        lastError: textOrNull(rec, "lastError"),
+        lastStateChangeAt: isoOrNull(rec, "lastStateChangeAt"),
+        uptime24h,
+        createdAt: createdIso,
+        updatedAt: updatedIso
+    }
+}
+
+func probesRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/probes",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                nowMs := nowUnix(ctx) * 1000
+                rows := inOrder(ctx.db, "synthetic_probes", "created_at", DOMAIN_PROBES, orgId)
+                var probes: Json[] = []
+                for row in rows {
+                    uptime := computeProbeUptime24h(ctx.db, orgId, row.text("id"), nowMs)
+                    probes.push(formatProbeWire(row, uptime))
+                }
+                return httpJson(200, Json { probes }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/probes/suggestions",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rows := loadLiveResources(ctx.db, orgId)
+                seen := dict<bool>()
+                var suggestions: Json[] = []
+                keys := probeSuggestionKeys()
+                for row in rows {
+                    if suggestions.length >= PROBE_MAX_SUGGESTIONS { break }
+                    fieldsObj := parseJsonColumn(row.text("fields_json"))
+                    outputsObj := parseJsonColumn(row.text("outputs_json"))
+                    merged := fieldsObj.merge(outputsObj)
+                    for k in keys {
+                        urlStr := buildProbeSuggestionUrl(merged.get(k))
+                        if urlStr == "" || seen.has(urlStr) { continue }
+                        seen.put(urlStr, true)
+                        suggestions.push(Json {
+                            url: urlStr,
+                            resourceId: row.text("id"),
+                            displayName: row.text("display_name"),
+                            pluginId: row.text("plugin_id"),
+                            resourceTypeId: row.text("resource_type_id"),
+                            accountId: row.text("account_id"),
+                            outputKey: k
+                        })
+                        if suggestions.length >= PROBE_MAX_SUGGESTIONS { break }
+                    }
+                }
+                return httpJson(200, Json { suggestions }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/probes",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                bodyCheck := requireObjectBody(ctx)
+                if !bodyCheck.flag("ok") { return jsonError(400, bodyCheck.text("error")) }
+                body := ctx.bodyJson
+                if body.get("name").kind() != "string" || body.get("url").kind() != "string" {
+                    return jsonError(400, "name and url are required")
+                }
+                name := trim(body.text("name"))
+                if name == "" { return jsonError(400, "A name is required") }
+                urlRes := validateProbeUrl(body.text("url"))
+                if !urlRes.flag("ok") { return jsonError(400, urlRes.text("error")) }
+                urlStr := urlRes.text("url")
+
+                var accountIdJson = jsonValue(null)
+                var resourceIdJson = jsonValue(null)
+                var pluginIdJson = jsonValue(null)
+                var resourceTypeIdJson = jsonValue(null)
+                var outputKeyJson = jsonValue(null)
+
+                if body.get("resourceId").kind() == "string" && trim(body.text("resourceId")) != "" {
+                    resId := trim(body.text("resourceId"))
+                    resRow := loadLiveResourceById(ctx.db, orgId, resId)
+                    if resRow.text("id") == "" {
+                        return jsonError(404, "Linked resource not found in this organization")
+                    }
+                    accountIdJson = jsonValue(resRow.text("account_id"))
+                    resourceIdJson = jsonValue(resRow.text("id"))
+                    pluginIdJson = jsonValue(resRow.text("plugin_id"))
+                    resourceTypeIdJson = jsonValue(resRow.text("resource_type_id"))
+                    if body.get("outputKey").kind() == "string" && trim(body.text("outputKey")) != "" {
+                        outputKeyJson = jsonValue(trim(body.text("outputKey")))
+                    }
+                }
+
+                existing := listDomainRecords(ctx.db, DOMAIN_PROBES, orgId)
+                if existing.length >= PROBE_MAX_PER_ORG {
+                    return jsonError(400, "Organizations are limited to " + PROBE_MAX_PER_ORG + " probes")
+                }
+
+                stamp := nowUnix(ctx)
+                nowIso := unixToIso(stamp)
+                probeId := uuid()
+                method := normalizeProbeMethod(body.get("method"))
+                intervalSeconds := clampInt(body.get("intervalSeconds"), PROBE_DEFAULT_INTERVAL_SEC, PROBE_MIN_INTERVAL_SEC, PROBE_MAX_INTERVAL_SEC)
+                timeoutMs := clampInt(body.get("timeoutMs"), PROBE_DEFAULT_TIMEOUT_MS, PROBE_MIN_TIMEOUT_MS, PROBE_MAX_TIMEOUT_MS)
+                failureThreshold := clampInt(body.get("failureThreshold"), PROBE_DEFAULT_FAILURE_THRESHOLD, PROBE_MIN_FAILURE_THRESHOLD, PROBE_MAX_FAILURE_THRESHOLD)
+                enabled := body.get("enabled").kind() == "boolean" ? body.flag("enabled") : true
+                actor := actorIdOf(ctx)
+
+                rec := Json {
+                    id: probeId,
+                    name,
+                    url: urlStr,
+                    method,
+                    intervalSeconds,
+                    timeoutMs,
+                    failureThreshold,
+                    enabled,
+                    accountId: accountIdJson,
+                    resourceId: resourceIdJson,
+                    pluginId: pluginIdJson,
+                    resourceTypeId: resourceTypeIdJson,
+                    outputKey: outputKeyJson,
+                    status: "unknown",
+                    consecutiveFailures: 0,
+                    lastProbeAt: jsonValue(null),
+                    lastStatusCode: jsonValue(null),
+                    lastLatencyMs: jsonValue(null),
+                    lastError: jsonValue(null),
+                    lastStateChangeAt: jsonValue(null),
+                    createdByUserId: actor != "" ? jsonValue(actor) : jsonValue(null),
+                    createdAtIso: nowIso,
+                    updatedAtIso: nowIso
+                }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_PROBES, orgId, probeId, rec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Probe operation failed") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "probe.create", "synthetic_probe", probeId, Json {
+                    name,
+                    url: urlStr,
+                    intervalSeconds,
+                    failureThreshold,
+                    resourceId: resourceIdJson
+                })
+                return httpJson(201, formatProbeWire(saved, jsonValue(null)), Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/probes/:probeId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                probeId := paramOf(ctx, "probeId")
+                bodyCheck := requireObjectBody(ctx)
+                if !bodyCheck.flag("ok") { return jsonError(400, bodyCheck.text("error")) }
+                body := ctx.bodyJson
+
+                var hasChange = false
+                var patch = Json {}
+                if body.get("name").kind() == "string" {
+                    hasChange = true
+                    patch = patch.set("name", jsonValue(body.text("name")))
+                }
+                if body.get("url").kind() == "string" {
+                    hasChange = true
+                    patch = patch.set("url", jsonValue(body.text("url")))
+                }
+                if body.get("method").kind() == "string" {
+                    hasChange = true
+                    patch = patch.set("method", jsonValue(body.text("method")))
+                }
+                if body.get("intervalSeconds").kind() == "number" {
+                    hasChange = true
+                    patch = patch.set("intervalSeconds", jsonValue(body.num("intervalSeconds")))
+                }
+                if body.get("timeoutMs").kind() == "number" {
+                    hasChange = true
+                    patch = patch.set("timeoutMs", jsonValue(body.num("timeoutMs")))
+                }
+                if body.get("failureThreshold").kind() == "number" {
+                    hasChange = true
+                    patch = patch.set("failureThreshold", jsonValue(body.num("failureThreshold")))
+                }
+                if body.get("enabled").kind() == "boolean" {
+                    hasChange = true
+                    patch = patch.set("enabled", jsonValue(body.flag("enabled")))
+                }
+                if !hasChange { return jsonError(400, "No changes supplied") }
+
+                existing := getDomainRecord(ctx.db, DOMAIN_PROBES, orgId, probeId)
+                if existing.text("id") == "" { return jsonError(404, "Probe not found") }
+
+                // Only what changes: a check may be writing its result meanwhile.
+                var next = Json {}
+                if patch.get("name").exists() {
+                    name := trim(patch.text("name"))
+                    if name == "" { return jsonError(400, "A name is required") }
+                    next = next.set("name", jsonValue(name))
+                }
+                if patch.get("url").exists() {
+                    address := validateProbeUrl(patch.text("url"))
+                    if !address.flag("ok") { return jsonError(400, address.text("error")) }
+                    next = next.set("url", address.get("url"))
+                }
+                if patch.get("method").exists() { next = next.set("method", jsonValue(normalizeProbeMethod(patch.get("method")))) }
+                if patch.get("intervalSeconds").exists() { next = next.set("intervalSeconds", jsonValue(clampInt(patch.get("intervalSeconds"), PROBE_DEFAULT_INTERVAL_SEC, PROBE_MIN_INTERVAL_SEC, PROBE_MAX_INTERVAL_SEC))) }
+                if patch.get("timeoutMs").exists() { next = next.set("timeoutMs", jsonValue(clampInt(patch.get("timeoutMs"), PROBE_DEFAULT_TIMEOUT_MS, PROBE_MIN_TIMEOUT_MS, PROBE_MAX_TIMEOUT_MS))) }
+                if patch.get("failureThreshold").exists() { next = next.set("failureThreshold", jsonValue(clampInt(patch.get("failureThreshold"), PROBE_DEFAULT_FAILURE_THRESHOLD, PROBE_MIN_FAILURE_THRESHOLD, PROBE_MAX_FAILURE_THRESHOLD))) }
+                if patch.get("enabled").exists() { next = next.set("enabled", patch.get("enabled")) }
+
+                targetChanged := (next.get("url").exists() && next.text("url") != existing.text("url")) || (next.get("method").exists() && next.text("method") != existing.text("method"))
+                if targetChanged {
+                    // What was measured was something else.
+                    next = next.merge(Json { status: "unknown", consecutiveFailures: 0, lastStatusCode: jsonValue(null), lastLatencyMs: jsonValue(null), lastError: jsonValue(null), lastStateChangeAt: jsonValue(null) })
+                }
+                // Due at once, or a new interval would only start after the old one.
+                if targetChanged || patch.get("intervalSeconds").exists() || (patch.flag("enabled") && !existing.flag("enabled")) { next = next.set("nextProbeAt", jsonValue(null)) }
+
+                stamp := nowUnix(ctx)
+                if upsertDomainRecord(ctx.db, DOMAIN_PROBES, orgId, probeId, next, stamp).text("id") == "" { return jsonError(500, "Probe operation failed") }
+                saved := getDomainRecord(ctx.db, DOMAIN_PROBES, orgId, probeId)
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "probe.update", "synthetic_probe", probeId, Json {
+                    name: saved.get("name"),
+                    patch
+                })
+                uptime := computeProbeUptime24h(ctx.db, orgId, probeId, stamp * 1000)
+                return httpJson(200, formatProbeWire(saved, uptime), Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/probes/:probeId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                probeId := paramOf(ctx, "probeId")
+                existing := getDomainRecord(ctx.db, DOMAIN_PROBES, orgId, probeId)
+                if existing.text("id") == "" { return jsonError(404, "Probe not found") }
+                deleted := deleteDomainRecord(ctx.db, DOMAIN_PROBES, orgId, probeId)
+                if !deleted { return jsonError(404, "Probe not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "probe.delete", "synthetic_probe", probeId, Json {
+                    name: existing.text("name"),
+                    url: existing.text("url")
+                })
+                return httpReply(204, Json {}, "")
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/probes/:probeId/metrics",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                probeId := paramOf(ctx, "probeId")
+                probe := getDomainRecord(ctx.db, DOMAIN_PROBES, orgId, probeId)
+                if probe.text("id") == "" { return jsonError(404, "Probe not found") }
+
+                nowMs := nowUnix(ctx) * 1000
+                startRaw := trim(ctx.req.queryParam("startMs"))
+                endRaw := trim(ctx.req.queryParam("endMs"))
+                startMs := startRaw != "" ? parseNumber(startRaw) : (nowMs - 86400000)
+                endMs := endRaw != "" ? parseNumber(endRaw) : nowMs
+                if !finite(startMs) || !finite(endMs) || startMs >= endMs {
+                    return jsonError(400, "startMs and endMs must be a valid epoch-ms range")
+                }
+
+                return httpJson(200, Json { series: seriesBetween(ctx.db, orgId, probeSource(probeId), startMs, endMs) }, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 2: Heartbeats & Public Ping (13 routes)
+// ============================================================================
+
+func hexNibble(ch: string) number {
+    if ch == "0" { return 0 }
+    if ch == "1" { return 1 }
+    if ch == "2" { return 2 }
+    if ch == "3" { return 3 }
+    if ch == "4" { return 4 }
+    if ch == "5" { return 5 }
+    if ch == "6" { return 6 }
+    if ch == "7" { return 7 }
+    if ch == "8" { return 8 }
+    if ch == "9" { return 9 }
+    lower := toLower(ch)
+    if lower == "a" { return 10 }
+    if lower == "b" { return 11 }
+    if lower == "c" { return 12 }
+    if lower == "d" { return 13 }
+    if lower == "e" { return 14 }
+    if lower == "f" { return 15 }
+    return 0
+}
+
+func generatePingToken() string {
+    alphaLen := len(HB_TOKEN_ALPHABET)
+    limit := 256 - (256 % alphaLen)
+    var out = ""
+    for len(out) < HB_TOKEN_LENGTH {
+        hexStr := randomBytesHex(HB_TOKEN_LENGTH)
+        var i = 0
+        for i + 1 < len(hexStr) && len(out) < HB_TOKEN_LENGTH {
+            hi := hexNibble(substring(hexStr, i, i + 1))
+            lo := hexNibble(substring(hexStr, i + 1, i + 2))
+            byteVal := hi * 16 + lo
+            if byteVal < limit {
+                idx := byteVal % alphaLen
+                out = out + substring(HB_TOKEN_ALPHABET, idx, idx + 1)
+            }
+            i = i + 2
+        }
+    }
+    return out
+}
+
+func isPingTokenShape(token: string) bool {
+    return len(token) == HB_TOKEN_LENGTH && testPattern("^[a-z0-9]+$", "", token)
+}
+
+func isValidTimezone(tz: string) bool {
+    cleaned := trim(tz)
+    if cleaned == "" { return false }
+    if cleaned == "UTC" || cleaned == "Etc/UTC" || cleaned == "GMT" { return true }
+    if testPattern("^Etc/GMT[+-]([0-9]|1[0-4])$", "", cleaned) { return true }
+    zones := timeZones()
+    if zones.length > 0 {
+        return includes(zones, cleaned)
+    }
+    return testPattern("^[A-Za-z_]+/[A-Za-z0-9_+\\-]+(/[A-Za-z0-9_+\\-]+)?$", "", cleaned)
+}
+
+func collapseSpaces(raw: string) string {
+    parts := words(trim(raw))
+    return join(parts, " ")
+}
+
+func validateHeartbeatCron(expr: string, tz: string) string {
+    cleaned := collapseSpaces(expr)
+    if cleaned == "" { return "A cron expression is required." }
+    wrong := cronProblem(cleaned)
+    if wrong != "" { return "The cron expression is not valid: " + wrong + "." }
+    if !isValidTimezone(tz) { return "Unknown time zone \"" + tz + "\"." }
+    return hasDay(cleaned, 0) ? "" : "The cron expression never fires."
+}
+
+func resolveHeartbeatSchedule(body: Json, existing: Json) Json {
+    var kind = "interval"
+    if body.get("scheduleKind").kind() == "string" {
+        kind = body.text("scheduleKind")
+    } else if existing.text("scheduleKind") != "" {
+        kind = existing.text("scheduleKind")
+    }
+    if kind != "cron" && kind != "interval" {
+        return Json { ok: false, error: "scheduleKind must be \"cron\" or \"interval\"" }
+    }
+    if kind == "interval" {
+        rawInt := body.get("intervalMinutes").exists() ? body.get("intervalMinutes") : existing.get("intervalMinutes")
+        intervalMinutes := clampInt(rawInt, HB_DEFAULT_INTERVAL_MIN, HB_MIN_INTERVAL_MIN, HB_MAX_INTERVAL_MIN)
+        tz := existing.text("timezone") != "" ? existing.text("timezone") : "UTC"
+        return Json {
+            ok: true,
+            scheduleKind: "interval",
+            cronExpression: jsonValue(null),
+            timezone: tz,
+            intervalMinutes
+        }
+    }
+    rawExpr := body.get("cronExpression").kind() == "string" ? body.text("cronExpression") : existing.text("cronExpression")
+    cronExpr := collapseSpaces(rawExpr)
+    rawTz := body.get("timezone").kind() == "string" ? body.text("timezone") : (existing.text("timezone") != "" ? existing.text("timezone") : "UTC")
+    tz := trim(rawTz) != "" ? trim(rawTz) : "UTC"
+    problem := validateHeartbeatCron(cronExpr, tz)
+    if problem != "" { return Json { ok: false, error: problem } }
+    return Json {
+        ok: true,
+        scheduleKind: "cron",
+        cronExpression: cronExpr,
+        timezone: tz,
+        intervalMinutes: jsonValue(null)
+    }
+}
+
+func computeHeartbeatNextExpectedMs(rec: Json, afterMs: number) number {
+    kind := rec.text("scheduleKind")
+    if kind == "cron" {
+        expr := rec.text("cronExpression")
+        tz := rec.text("timezone") != "" ? rec.text("timezone") : "UTC"
+        if expr == "" { return 0 }
+        valid := match parseCron(expr) {
+            ok(_) => true,
+            err(_) => false,
+        }
+        if !valid { return 0 }
+        return nextCronRun(expr, afterMs + HB_EARLY_SLACK_MS, tz)
+    }
+    intervalMinutes := rec.num("intervalMinutes")
+    if intervalMinutes <= 0 { intervalMinutes = HB_DEFAULT_INTERVAL_MIN }
+    return afterMs + intervalMinutes * 60000
+}
+
+func computeHeartbeatDeadlineMs(rec: Json, afterMs: number) number {
+    expected := computeHeartbeatNextExpectedMs(rec, afterMs)
+    if expected <= 0 { return 0 }
+    grace := rec.num("graceMinutes")
+    if grace <= 0 { grace = HB_DEFAULT_GRACE_MIN }
+    return expected + grace * 60000
+}
+
+func heartbeatPingUrl(ctx: RouteContext, token: string) string {
+    path := "/api/ping/" + token
+    base := trim(ctx.services.baseUrl)
+    if base == "" { return path }
+    return stripSuffix(base, "/") + path
+}
+
+func formatHeartbeatWire(ctx: RouteContext, rec: Json) Json {
+    kind := rec.text("scheduleKind") != "" ? rec.text("scheduleKind") : "interval"
+    status := rec.text("status") != "" ? rec.text("status") : "new"
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : unixToIso(rec.num("createdAt"))
+    updatedIso := rec.text("updatedAtIso") != "" ? rec.text("updatedAtIso") : unixToIso(rec.num("updatedAt"))
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        scheduleKind: kind,
+        cronExpression: kind == "cron" ? textOrNull(rec, "cronExpression") : jsonValue(null),
+        timezone: rec.text("timezone") != "" ? rec.text("timezone") : "UTC",
+        intervalMinutes: kind == "interval" ? numOrNull(rec, "intervalMinutes") : jsonValue(null),
+        graceMinutes: rec.num("graceMinutes") > 0 ? rec.num("graceMinutes") : HB_DEFAULT_GRACE_MIN,
+        enabled: rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true,
+        status,
+        downReason: status == "down" ? textOrNull(rec, "downReason") : jsonValue(null),
+        pingUrl: heartbeatPingUrl(ctx, rec.text("pingToken")),
+        lastPingAt: isoOrNull(rec, "lastPingAt"),
+        lastStartAt: isoOrNull(rec, "lastStartAt"),
+        lastFailAt: isoOrNull(rec, "lastFailAt"),
+        lastDurationMs: numOrNull(rec, "lastDurationMs"),
+        nextExpectedAt: isoOrNull(rec, "nextExpectedAt"),
+        deadlineAt: isoOrNull(rec, "deadlineAt"),
+        lastStateChangeAt: isoOrNull(rec, "lastStateChangeAt"),
+        accountId: textOrNull(rec, "accountId"),
+        resourceId: textOrNull(rec, "resourceId"),
+        pluginId: textOrNull(rec, "pluginId"),
+        resourceTypeId: textOrNull(rec, "resourceTypeId"),
+        fieldKey: textOrNull(rec, "fieldKey"),
+        createdAt: createdIso,
+        updatedAt: updatedIso
+    }
+}
+
+func formatHeartbeatPingWire(rec: Json) Json {
+    return Json {
+        id: rec.text("id"),
+        kind: rec.text("kind"),
+        receivedAt: rec.text("receivedAt"),
+        durationMs: numOrNull(rec, "durationMs"),
+        method: rec.text("method"),
+        userAgent: textOrNull(rec, "userAgent"),
+        body: textOrNull(rec, "body")
+    }
+}
+
+func unitMinutesOf(unitName: string) number {
+    u := toLower(trim(unitName))
+    if u == "second" || u == "seconds" || u == "s" { return 1 / 60 }
+    if u == "minute" || u == "minutes" || u == "min" || u == "mins" || u == "m" { return 1 }
+    if u == "hour" || u == "hours" || u == "h" { return 60 }
+    if u == "day" || u == "days" { return 1440 }
+    if u == "week" || u == "weeks" { return 10080 }
+    return -1
+}
+
+func normalizeProviderSchedule(raw: string, zoneRaw: string) Json {
+    var text = trim(raw)
+    if text == "" { return jsonValue(null) }
+    if testPattern(",\\s", "", text) { return jsonValue(null) }
+
+    var tz = "UTC"
+    if trim(zoneRaw) != "" {
+        z := trim(zoneRaw)
+        if toLower(z) == "utc" {
+            tz = "UTC"
+        } else if isValidTimezone(z) {
+            tz = z
+        } else {
+            return jsonValue(null)
+        }
+    }
+
+    // AWS rate(N unit)
+    lower := toLower(text)
+    if startsWith(lower, "rate(") && endsWith(lower, ")") {
+        inner := trim(substring(text, 5, len(text) - 1))
+        parts := words(inner)
+        if parts.length == 2 {
+            count := parseNumber(parts[0])
+            mult := unitMinutesOf(parts[1])
+            if finite(count) && count > 0 && mult > 0 {
+                whole := max(HB_MIN_INTERVAL_MIN, round(count * mult))
+                if whole <= HB_MAX_INTERVAL_MIN {
+                    return Json { kind: "interval", intervalMinutes: whole }
+                }
+            }
+        }
+        return jsonValue(null)
+    }
+
+    // AWS cron(m h dom mon dow year)
+    if startsWith(lower, "cron(") && endsWith(lower, ")") {
+        inner := trim(substring(text, 5, len(text) - 1))
+        parts := words(inner)
+        if parts.length == 6 && parts[5] == "*" {
+            five := replace(join([parts[0], parts[1], parts[2], parts[3], parts[4]], " "), "?", "*")
+            if validateHeartbeatCron(five, tz) == "" {
+                return Json { kind: "cron", cronExpression: five, timezone: tz }
+            }
+        }
+        return jsonValue(null)
+    }
+
+    // Plain interval: "every 5 minutes", "5 MINUTE", "15m", "1h"
+    var plainText = lower
+    if startsWith(plainText, "@every ") {
+        plainText = trim(substring(plainText, 7, len(plainText)))
+    } else if startsWith(plainText, "every ") {
+        plainText = trim(substring(plainText, 6, len(plainText)))
+    }
+    plainParts := words(plainText)
+    if plainParts.length == 2 && testPattern("^[0-9]+$", "", plainParts[0]) {
+        mult := unitMinutesOf(plainParts[1])
+        if mult > 0 {
+            whole := max(HB_MIN_INTERVAL_MIN, round(parseNumber(plainParts[0]) * mult))
+            if whole <= HB_MAX_INTERVAL_MIN {
+                return Json { kind: "interval", intervalMinutes: whole }
+            }
+        }
+    }
+    if plainParts.length == 1 && testPattern("^[0-9]+[hms]$", "", plainParts[0]) {
+        tok := plainParts[0]
+        unitCh := substring(tok, len(tok) - 1, len(tok))
+        numStr := substring(tok, 0, len(tok) - 1)
+        mult := unitMinutesOf(unitCh)
+        if mult > 0 {
+            whole := max(HB_MIN_INTERVAL_MIN, round(parseNumber(numStr) * mult))
+            if whole <= HB_MAX_INTERVAL_MIN {
+                return Json { kind: "interval", intervalMinutes: whole }
+            }
+        }
+    }
+
+    // USING CRON <expr> [zone]
+    if startsWith(lower, "using cron ") {
+        text = trim(substring(text, 11, len(text)))
+    }
+    // CRON_TZ=<zone> <expr> or TZ=<zone> <expr>
+    if startsWith(text, "CRON_TZ=") || startsWith(text, "TZ=") {
+        sp := indexOf(text, " ")
+        if sp > 0 {
+            prefix := substring(text, 0, sp)
+            eqIdx := indexOf(prefix, "=")
+            z := substring(prefix, eqIdx + 1, len(prefix))
+            if !isValidTimezone(z) { return jsonValue(null) }
+            tz = z
+            text = trim(substring(text, sp + 1, len(text)))
+        }
+    }
+
+    var fields = words(text)
+    if fields.length == 2 || fields.length >= 6 {
+        last := fields[fields.length - 1]
+        if isValidTimezone(last) && !testPattern("^(sun|mon|tue|wed|thu|fri|sat)$", "i", last) {
+            tz = last
+            var trimmedFields: string[] = []
+            var k = 0
+            for k < fields.length - 1 {
+                trimmedFields.push(fields[k])
+                k = k + 1
+            }
+            fields = trimmedFields
+        }
+    }
+
+    if fields.length == 1 {
+        sc := toLower(fields[0])
+        var mapped = ""
+        if sc == "@yearly" || sc == "@annually" { mapped = "0 0 1 1 *" }
+        else if sc == "@monthly" { mapped = "0 0 1 * *" }
+        else if sc == "@weekly" { mapped = "0 0 * * 0" }
+        else if sc == "@daily" || sc == "@midnight" { mapped = "0 0 * * *" }
+        else if sc == "@hourly" { mapped = "0 * * * *" }
+        if mapped != "" && validateHeartbeatCron(mapped, tz) == "" {
+            return Json { kind: "cron", cronExpression: mapped, timezone: tz }
+        }
+        return jsonValue(null)
+    }
+
+    if fields.length == 5 {
+        expr := replace(join(fields, " "), "?", "*")
+        if validateHeartbeatCron(expr, tz) == "" {
+            return Json { kind: "cron", cronExpression: expr, timezone: tz }
+        }
+        return jsonValue(null)
+    }
+
+    if fields.length == 6 || fields.length == 7 {
+        if fields.length == 7 && fields[6] != "*" { return jsonValue(null) }
+        expr := replace(join([fields[1], fields[2], fields[3], fields[4], fields[5]], " "), "?", "*")
+        if validateHeartbeatCron(expr, tz) == "" {
+            return Json { kind: "cron", cronExpression: expr, timezone: tz }
+        }
+    }
+    return jsonValue(null)
+}
+
+func pingTextReply(status: number, body: string) HttpReply {
+    return httpText(status, body, Json {
+        "cache-control": "no-store",
+        "x-robots-tag": "noindex"
+    })
+}
+
+func changeBeat(ctx: RouteContext, sql: string, args: Json[]) Json {
+    return findRow(ctx.db, "UPDATE heartbeats SET " + sql + " RETURNING *", args).row
+}
+
+func handleHeartbeatPing(ctx: RouteContext, pingKind: string) HttpReply {
+    token := paramOf(ctx, "token")
+    if !isPingTokenShape(token) { return pingTextReply(404, "Not found\n") }
+    nowMs := currentMillis(ctx.services)
+    now := jsonValue(isoFromMillis(nowMs))
+    fresh := "(ping_window_start IS NULL OR ping_window_start <= $3)"
+    claimed := findRow(
+        ctx.db,
+        "UPDATE heartbeats SET ping_window_count = CASE WHEN " + fresh + " THEN 1 ELSE ping_window_count + 1 END, ping_window_start = CASE WHEN " + fresh + " THEN $2 ELSE ping_window_start END WHERE ping_token = $1 RETURNING id, organization_id, ping_window_count",
+        [jsonValue(token), now, jsonValue(isoFromMillis(nowMs - 60000))]
+    )
+    if claimed.problem != "" { return pingTextReply(500, "Error\n") }
+    if claimed.row.text("id") == "" { return pingTextReply(404, "Not found\n") }
+    if claimed.row.num("ping_window_count") > HB_MAX_PINGS_PER_MINUTE { return pingTextReply(429, "Too many pings for this heartbeat; try again in a minute\n") }
+    orgId := claimed.row.text("organization_id")
+    id := claimed.row.get("id")
+    beat := getDomainRecord(ctx.db, DOMAIN_HEARTBEATS, orgId, id.asText())
+
+    // Read POST body (up to 64 KiB raw, stored truncated to 1000 chars)
+    var said = ""
+    method := toUpper(ctx.req.method())
+    if method == "POST" {
+        length := trim(ctx.req.header("content-length")) != "" ? parseNumber(trim(ctx.req.header("content-length"))) : 0
+        if !finite(length) || length <= HB_MAX_RAW_BODY_BYTES { said = trim(ctx.req.text()) }
+        if len(said) > HB_MAX_PING_BODY_CHARS { said = substring(said, 0, HB_MAX_PING_BODY_CHARS) }
+    }
+
+    // Each change is its own statement, so pings that cross do not undo one
+    // another and only the one that changed the state tells anybody.
+    var duration = jsonValue(null)
+    if pingKind == "start" {
+        if changeBeat(ctx, "last_start_at = $2, updated_at = $2 WHERE id = $1", [id, now]).text("id") == "" { return pingTextReply(500, "Error\n") }
+    } else {
+        started := beat.num("lastStartAtMs")
+        // It ends the run that /start opened, unless a ping already did.
+        if started > 0 && (beat.num("lastPingAtMs") <= 0 || started > beat.num("lastPingAtMs")) && nowMs >= started && nowMs - started <= HB_MAX_RUN_MS { duration = jsonValue(nowMs - started) }
+        failed := pingKind == "fail"
+        expected := msToIsoOrNull(computeHeartbeatNextExpectedMs(beat, nowMs))
+        deadline := failed ? jsonValue(null) : msToIsoOrNull(computeHeartbeatDeadlineMs(beat, nowMs))
+        written := changeBeat(
+            ctx,
+            "last_ping_at = $2, updated_at = $2" + (failed ? ", last_fail_at = $2" : "") + (duration.present() ? ", last_duration_ms = $5" : "") + ", next_expected_at = CASE WHEN enabled = TRUE THEN $3 ELSE next_expected_at END, deadline_at = CASE WHEN enabled = TRUE THEN $4 ELSE deadline_at END WHERE id = $1",
+            duration.present() ? [id, now, expected, deadline, duration] : [id, now, expected, deadline]
+        )
+        if written.text("id") == "" { return pingTextReply(500, "Error\n") }
+        if failed {
+            fell := changeBeat(ctx, "status = 'down', down_reason = 'failed', last_state_change_at = $2 WHERE id = $1 AND enabled = TRUE AND status <> 'down'", [id, now])
+            if fell.text("id") != "" { _told := spawn heartbeatDown(ctx.services, fell, true, said) }
+            _why := changeBeat(ctx, "down_reason = 'failed' WHERE id = $1 AND enabled = TRUE AND status = 'down'", [id])
+        } else {
+            back := changeBeat(ctx, "status = 'up', down_reason = NULL, last_state_change_at = $2 WHERE id = $1 AND enabled = TRUE AND status = 'down'", [id, now])
+            if back.text("id") != "" { _told := spawn heartbeatRecovered(ctx.services, back) }
+            _first := changeBeat(ctx, "status = 'up', last_state_change_at = $2 WHERE id = $1 AND enabled = TRUE AND status <> 'up'", [id, now])
+        }
+    }
+
+    agent := ctx.req.header("user-agent")
+    kept := findRow(
+        ctx.db,
+        "INSERT INTO heartbeat_pings (id, heartbeat_id, organization_id, kind, received_at, duration_ms, method, user_agent, body) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+        [jsonValue(uuid()), id, jsonValue(orgId), jsonValue(pingKind), now, duration, jsonValue(len(method) > 10 ? substring(method, 0, 10) : method), agent != "" ? jsonValue(len(agent) > 200 ? substring(agent, 0, 200) : agent) : jsonValue(null), said != "" ? jsonValue(said) : jsonValue(null)]
+    )
+    return kept.problem == "" ? pingTextReply(200, "OK\n") : pingTextReply(500, "Error\n")
+}
+
+func heartbeatsRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/heartbeats",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rows := inOrder(ctx.db, "heartbeats", "created_at", DOMAIN_HEARTBEATS, orgId)
+                var heartbeats: Json[] = []
+                for row in rows {
+                    heartbeats.push(formatHeartbeatWire(ctx, row))
+                }
+                return httpJson(200, Json { heartbeats }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/heartbeats/suggestions",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                filterResId := trim(ctx.req.queryParam("resourceId"))
+                catalog := allPlugins(ctx)
+                schedTypes := dict<Json>()
+                for plugId in catalog.keys() {
+                    match resolvePlugin(ctx, plugId) {
+                        plug: Plugin => {
+                            for rt in plug.resourceTypes {
+                                rtId := rt.text("id")
+                                var cronKeys: Json[] = []
+                                var tzKey = Json {}
+                                for f in rt.rows("fields") {
+                                    if f.text("schedule") == "cron" {
+                                        cronKeys.push(Json { key: f.text("key"), from: "fields" })
+                                    }
+                                    if f.text("schedule") == "timezone" && tzKey.text("key") == "" {
+                                        tzKey = Json { key: f.text("key"), from: "fields" }
+                                    }
+                                }
+                                for o in rt.rows("outputs") {
+                                    if o.text("schedule") == "cron" {
+                                        cronKeys.push(Json { key: o.text("key"), from: "outputs" })
+                                    }
+                                    if o.text("schedule") == "timezone" && tzKey.text("key") == "" {
+                                        tzKey = Json { key: o.text("key"), from: "outputs" }
+                                    }
+                                }
+                                if cronKeys.length > 0 {
+                                    schedTypes.put(plugId + "/" + rtId, Json { cron: cronKeys, timezone: tzKey })
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+
+                existingHbs := listDomainRecords(ctx.db, DOMAIN_HEARTBEATS, orgId)
+                watchedMap := dict<string[]>()
+                for h in existingHbs {
+                    rId := h.text("resourceId")
+                    if rId == "" { continue }
+                    var cur = watchedMap.getOr(rId, [])
+                    cur.push(h.text("id"))
+                    watchedMap.put(rId, cur)
+                }
+
+                rows := loadLiveResources(ctx.db, orgId)
+                var suggestions: Json[] = []
+                var considered = 0
+                for row in rows {
+                    if suggestions.length >= HB_MAX_SUGGESTIONS || considered >= HB_MAX_SUGGESTIONS * 2 { break }
+                    if filterResId != "" && row.text("id") != filterResId { continue }
+                    typeKey := row.text("plugin_id") + "/" + row.text("resource_type_id")
+                    if !schedTypes.has(typeKey) { continue }
+                    considered = considered + 1
+                    spec := schedTypes.getOr(typeKey, Json {})
+                    fieldsObj := parseJsonColumn(row.text("fields_json"))
+                    outputsObj := parseJsonColumn(row.text("outputs_json"))
+                    tzSpec := spec.get("timezone")
+                    var zoneRaw = ""
+                    if tzSpec.text("key") != "" {
+                        zoneRaw = tzSpec.text("from") == "fields" ? fieldsObj.text(tzSpec.text("key")) : outputsObj.text(tzSpec.text("key"))
+                    }
+                    for cSpec in spec.rows("cron") {
+                        cKey := cSpec.text("key")
+                        rawVal := cSpec.text("from") == "fields" ? fieldsObj.text(cKey) : outputsObj.text(cKey)
+                        if trim(rawVal) == "" { continue }
+                        sched := normalizeProviderSchedule(rawVal, zoneRaw)
+                        watched := watchedMap.getOr(row.text("id"), [])
+                        suggestions.push(Json {
+                            resourceId: row.text("id"),
+                            displayName: row.text("display_name"),
+                            pluginId: row.text("plugin_id"),
+                            resourceTypeId: row.text("resource_type_id"),
+                            accountId: row.text("account_id"),
+                            fieldKey: cKey,
+                            rawSchedule: trim(rawVal),
+                            schedule: sched,
+                            watchedBy: watched
+                        })
+                        break
+                    }
+                }
+                return httpJson(200, Json { suggestions }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/heartbeats",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                bodyCheck := requireObjectBody(ctx)
+                if !bodyCheck.flag("ok") { return jsonError(400, bodyCheck.text("error")) }
+                body := ctx.bodyJson
+
+                if body.get("name").kind() != "string" {
+                    return jsonError(400, "A name is required")
+                }
+                name := trim(body.text("name"))
+                if name == "" { return jsonError(400, "A name is required") }
+                if len(name) > HB_MAX_NAME_LEN {
+                    return jsonError(400, "Names are limited to " + HB_MAX_NAME_LEN + " characters")
+                }
+
+                schedRes := resolveHeartbeatSchedule(body, Json {})
+                if !schedRes.flag("ok") { return jsonError(400, schedRes.text("error")) }
+
+                var accountIdJson = jsonValue(null)
+                var resourceIdJson = jsonValue(null)
+                var pluginIdJson = jsonValue(null)
+                var resourceTypeIdJson = jsonValue(null)
+                var fieldKeyJson = jsonValue(null)
+                if body.get("resourceId").kind() == "string" && trim(body.text("resourceId")) != "" {
+                    resId := trim(body.text("resourceId"))
+                    resRow := loadLiveResourceById(ctx.db, orgId, resId)
+                    if resRow.text("id") == "" {
+                        return jsonError(404, "Linked resource not found in this organization")
+                    }
+                    accountIdJson = jsonValue(resRow.text("account_id"))
+                    resourceIdJson = jsonValue(resRow.text("id"))
+                    pluginIdJson = jsonValue(resRow.text("plugin_id"))
+                    resourceTypeIdJson = jsonValue(resRow.text("resource_type_id"))
+                    if body.get("fieldKey").kind() == "string" && trim(body.text("fieldKey")) != "" {
+                        fieldKeyJson = jsonValue(trim(body.text("fieldKey")))
+                    }
+                }
+
+                existing := listDomainRecords(ctx.db, DOMAIN_HEARTBEATS, orgId)
+                if existing.length >= HB_MAX_PER_ORG {
+                    return jsonError(400, "Organizations are limited to " + HB_MAX_PER_ORG + " heartbeats")
+                }
+
+                stamp := nowUnix(ctx)
+                nowIso := unixToIso(stamp)
+                heartbeatId := uuid()
+                token := generatePingToken()
+                graceMinutes := clampInt(body.get("graceMinutes"), HB_DEFAULT_GRACE_MIN, HB_MIN_GRACE_MIN, HB_MAX_GRACE_MIN)
+                enabled := body.get("enabled").kind() == "boolean" ? body.flag("enabled") : true
+                actor := actorIdOf(ctx)
+
+                rec := Json {
+                    name,
+                    scheduleKind: schedRes.text("scheduleKind"),
+                    cronExpression: schedRes.get("cronExpression"),
+                    timezone: schedRes.text("timezone"),
+                    intervalMinutes: schedRes.get("intervalMinutes"),
+                    graceMinutes,
+                    enabled,
+                    pingToken: token,
+                    status: "new",
+                    pingWindowCount: 0,
+                    accountId: accountIdJson,
+                    resourceId: resourceIdJson,
+                    pluginId: pluginIdJson,
+                    resourceTypeId: resourceTypeIdJson,
+                    fieldKey: fieldKeyJson,
+                    createdByUserId: actor != "" ? jsonValue(actor) : jsonValue(null),
+                    createdAtIso: nowIso,
+                    updatedAtIso: nowIso
+                }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_HEARTBEATS, orgId, heartbeatId, rec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Heartbeat operation failed") }
+
+
+                // Ping token is deliberately omitted from audit metadata
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "heartbeat.create", "heartbeat", heartbeatId, Json {
+                    name,
+                    scheduleKind: schedRes.text("scheduleKind"),
+                    cronExpression: schedRes.get("cronExpression"),
+                    intervalMinutes: schedRes.get("intervalMinutes"),
+                    graceMinutes,
+                    resourceId: resourceIdJson
+                })
+                return httpJson(201, formatHeartbeatWire(ctx, saved), Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/heartbeats/:heartbeatId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                heartbeatId := paramOf(ctx, "heartbeatId")
+                bodyCheck := requireObjectBody(ctx)
+                if !bodyCheck.flag("ok") { return jsonError(400, bodyCheck.text("error")) }
+                body := ctx.bodyJson
+
+                existing := getDomainRecord(ctx.db, DOMAIN_HEARTBEATS, orgId, heartbeatId)
+                if existing.text("id") == "" { return jsonError(404, "Heartbeat not found") }
+
+                // Only what changes: a ping may arrive meanwhile.
+                var next = Json {}
+                if body.get("name").exists() {
+                    if body.get("name").kind() != "string" { return jsonError(400, "A name is required") }
+                    name := trim(body.text("name"))
+                    if name == "" { return jsonError(400, "A name is required") }
+                    if len(name) > HB_MAX_NAME_LEN { return jsonError(400, "Names are limited to " + HB_MAX_NAME_LEN + " characters") }
+                    next = next.set("name", jsonValue(name))
+                }
+
+                var retimed = false
+                for key in ["scheduleKind", "cronExpression", "timezone", "intervalMinutes"] { if body.get(key).exists() { retimed = true } }
+                if retimed {
+                    schedule := resolveHeartbeatSchedule(body, existing)
+                    if !schedule.flag("ok") { return jsonError(400, schedule.text("error")) }
+                    next = next.merge(Json { scheduleKind: schedule.get("scheduleKind"), cronExpression: schedule.get("cronExpression"), timezone: schedule.get("timezone"), intervalMinutes: schedule.get("intervalMinutes") })
+                }
+                if body.get("graceMinutes").exists() { next = next.set("graceMinutes", jsonValue(clampInt(body.get("graceMinutes"), HB_DEFAULT_GRACE_MIN, HB_MIN_GRACE_MIN, HB_MAX_GRACE_MIN))) }
+
+                wasEnabled := existing.flag("enabled")
+                enabled := body.get("enabled").kind() == "boolean" ? body.flag("enabled") : wasEnabled
+                if body.get("enabled").kind() == "boolean" { next = next.set("enabled", jsonValue(enabled)) }
+                if !enabled {
+                    next = next.merge(Json { nextExpectedAt: jsonValue(null), deadlineAt: jsonValue(null) })
+                } else if !wasEnabled {
+                    next = next.merge(Json { status: "new", downReason: jsonValue(null), nextExpectedAt: jsonValue(null), deadlineAt: jsonValue(null), lastStateChangeAt: isoFromMillis(currentMillis(ctx.services)) })
+                } else if (retimed || body.get("graceMinutes").exists()) && existing.text("status") == "up" && existing.num("lastPingAtMs") > 0 {
+                    planned := existing.merge(next)
+                    next = next.merge(Json { nextExpectedAt: msToIsoOrNull(computeHeartbeatNextExpectedMs(planned, existing.num("lastPingAtMs"))), deadlineAt: msToIsoOrNull(computeHeartbeatDeadlineMs(planned, existing.num("lastPingAtMs"))) })
+                }
+
+                if upsertDomainRecord(ctx.db, DOMAIN_HEARTBEATS, orgId, heartbeatId, next, nowUnix(ctx)).text("id") == "" { return jsonError(500, "Heartbeat operation failed") }
+                saved := getDomainRecord(ctx.db, DOMAIN_HEARTBEATS, orgId, heartbeatId)
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "heartbeat.update", "heartbeat", heartbeatId, Json {
+                    name: saved.get("name"),
+                    patch: body
+                })
+                return httpJson(200, formatHeartbeatWire(ctx, saved), Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/heartbeats/:heartbeatId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                heartbeatId := paramOf(ctx, "heartbeatId")
+                existing := getDomainRecord(ctx.db, DOMAIN_HEARTBEATS, orgId, heartbeatId)
+                if existing.text("id") == "" { return jsonError(404, "Heartbeat not found") }
+
+                deleted := deleteDomainRecord(ctx.db, DOMAIN_HEARTBEATS, orgId, heartbeatId)
+                if !deleted { return jsonError(404, "Heartbeat not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "heartbeat.delete", "heartbeat", heartbeatId, Json {
+                    name: existing.text("name")
+                })
+                return httpReply(204, Json {}, "")
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/heartbeats/:heartbeatId/pings",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                heartbeatId := paramOf(ctx, "heartbeatId")
+                existing := getDomainRecord(ctx.db, DOMAIN_HEARTBEATS, orgId, heartbeatId)
+                if existing.text("id") == "" { return jsonError(404, "Heartbeat not found") }
+
+                var limit = 100
+                limitRaw := trim(ctx.req.queryParam("limit"))
+                if limitRaw != "" {
+                    parsed := parseNumber(limitRaw)
+                    if !isWholeNumber(parsed) || parsed < 1 || parsed > 500 {
+                        return jsonError(400, "limit must be an integer between 1 and 500")
+                    }
+                    limit = parsed
+                }
+
+                var pings: Json[] = []
+                for p in listNewestRecords(ctx.db, DOMAIN_HEARTBEAT_PINGS, orgId, "t.heartbeat_id = $2", [jsonValue(heartbeatId)], "received_at", limit) {
+                    pings.push(formatHeartbeatPingWire(p))
+                }
+                return httpJson(200, Json { pings }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/heartbeats/:heartbeatId/rotate-token",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                heartbeatId := paramOf(ctx, "heartbeatId")
+                existing := getDomainRecord(ctx.db, DOMAIN_HEARTBEATS, orgId, heartbeatId)
+                if existing.text("id") == "" { return jsonError(404, "Heartbeat not found") }
+
+                if upsertDomainRecord(ctx.db, DOMAIN_HEARTBEATS, orgId, heartbeatId, Json { pingToken: generatePingToken() }, nowUnix(ctx)).text("id") == "" { return jsonError(500, "Heartbeat operation failed") }
+                saved := getDomainRecord(ctx.db, DOMAIN_HEARTBEATS, orgId, heartbeatId)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "heartbeat.rotate_token", "heartbeat", heartbeatId, Json {
+                    name: existing.text("name")
+                })
+                return httpJson(200, formatHeartbeatWire(ctx, saved), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/ping/:token",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => handleHeartbeatPing(ctx, "success")
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/ping/:token",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => handleHeartbeatPing(ctx, "success")
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/ping/:token/fail",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => handleHeartbeatPing(ctx, "fail")
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/ping/:token/fail",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => handleHeartbeatPing(ctx, "fail")
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/ping/:token/start",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => handleHeartbeatPing(ctx, "start")
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/ping/:token/start",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => handleHeartbeatPing(ctx, "start")
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 3: Query Monitors (7 routes)
+// ============================================================================
+
+func qmModes() string[] {
+    return ["scalar", "rowCount"]
+}
+
+func qmOperators() string[] {
+    return ["gt", "gte", "lt", "lte", "eq", "neq"]
+}
+
+func qmAllowedLeading() string[] {
+    return ["select", "with", "show", "explain"]
+}
+
+// Strip /* ... */ block comments and -- ... line comments (preserving string literals).
+func normalizeMonitorSql(rawSql: string) string {
+    var out = ""
+    var i = 0
+    n := len(rawSql)
+    var inSingle = false
+    var inDouble = false
+    for i < n {
+        ch := substring(rawSql, i, i + 1)
+        nextCh := i + 1 < n ? substring(rawSql, i + 1, i + 2) : ""
+        if inSingle {
+            out = out + ch
+            if ch == "\\" && i + 1 < n {
+                out = out + nextCh
+                i = i + 2
+                continue
+            }
+            if ch == "'" {
+                if nextCh == "'" {
+                    out = out + nextCh
+                    i = i + 2
+                    continue
+                }
+                inSingle = false
+            }
+            i = i + 1
+            continue
+        }
+        if inDouble {
+            out = out + ch
+            if ch == "\\" && i + 1 < n {
+                out = out + nextCh
+                i = i + 2
+                continue
+            }
+            if ch == "\"" {
+                if nextCh == "\"" {
+                    out = out + nextCh
+                    i = i + 2
+                    continue
+                }
+                inDouble = false
+            }
+            i = i + 1
+            continue
+        }
+        if ch == "'" {
+            inSingle = true
+            out = out + ch
+            i = i + 1
+            continue
+        }
+        if ch == "\"" {
+            inDouble = true
+            out = out + ch
+            i = i + 1
+            continue
+        }
+        if ch == "/" && nextCh == "*" {
+            i = i + 2
+            for i < n {
+                c1 := substring(rawSql, i, i + 1)
+                c2 := i + 1 < n ? substring(rawSql, i + 1, i + 2) : ""
+                if c1 == "*" && c2 == "/" {
+                    i = i + 2
+                    break
+                }
+                i = i + 1
+            }
+            out = out + " "
+            continue
+        }
+        if ch == "-" && nextCh == "-" {
+            i = i + 2
+            for i < n && substring(rawSql, i, i + 1) != "\n" {
+                i = i + 1
+            }
+            out = out + " "
+            continue
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return trim(out)
+}
+
+func stripQuotedLiterals(sqlStr: string) string {
+    var out = ""
+    var i = 0
+    n := len(sqlStr)
+    var inSingle = false
+    var inDouble = false
+    for i < n {
+        ch := substring(sqlStr, i, i + 1)
+        nextCh := i + 1 < n ? substring(sqlStr, i + 1, i + 2) : ""
+        if inSingle {
+            if ch == "\\" && i + 1 < n {
+                i = i + 2
+                continue
+            }
+            if ch == "'" {
+                if nextCh == "'" {
+                    i = i + 2
+                    continue
+                }
+                inSingle = false
+            }
+            i = i + 1
+            continue
+        }
+        if inDouble {
+            if ch == "\\" && i + 1 < n {
+                i = i + 2
+                continue
+            }
+            if ch == "\"" {
+                if nextCh == "\"" {
+                    i = i + 2
+                    continue
+                }
+                inDouble = false
+            }
+            i = i + 1
+            continue
+        }
+        if ch == "'" {
+            inSingle = true
+            out = out + "''"
+            i = i + 1
+            continue
+        }
+        if ch == "\"" {
+            inDouble = true
+            out = out + "\"\""
+            i = i + 1
+            continue
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+export func monitorSqlProblem(rawSql: string) string {
+    normalized := normalizeMonitorSql(rawSql)
+    if normalized == "" { return "The query is empty." }
+    var withoutTrailing = normalized
+    if endsWith(withoutTrailing, ";") {
+        withoutTrailing = trim(substring(withoutTrailing, 0, len(withoutTrailing) - 1))
+    }
+    withoutStrings := stripQuotedLiterals(withoutTrailing)
+    if contains(withoutStrings, ";") {
+        return "A monitor runs one statement. Remove the extra statements."
+    }
+    var firstWord = ""
+    var i = 0
+    for i < len(withoutTrailing) {
+        ch := substring(withoutTrailing, i, i + 1)
+        if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "(" {
+            break
+        }
+        firstWord = firstWord + ch
+        i = i + 1
+    }
+    firstLower := toLower(firstWord)
+    if !includes(qmAllowedLeading(), firstLower) {
+        return "A monitor may only run select, with, show, explain statements; it runs unattended, on a schedule, with your account's credentials."
+    }
+    return ""
+}
+
+func readQueryMonitorBody(body: Json) Json {
+    var out = Json {}
+    for key in ["name", "accountId", "sql"] {
+        if body.get(key).exists() {
+            if body.get(key).kind() != "string" {
+                return Json { ok: false, error: key + " must be a string" }
+            }
+            out = out.set(key, jsonValue(body.text(key)))
+        }
+    }
+    for key in ["description", "resourceId", "resourceTypeId"] {
+        if body.get(key).exists() {
+            knd := body.get(key).kind()
+            if knd != "null" && knd != "string" {
+                return Json { ok: false, error: key + " must be a string or null" }
+            }
+            out = out.set(key, body.get(key))
+        }
+    }
+    if body.get("mode").exists() {
+        if body.get("mode").kind() != "string" || !includes(qmModes(), body.text("mode")) {
+            return Json { ok: false, error: "mode must be one of scalar, rowCount" }
+        }
+        out = out.set("mode", jsonValue(body.text("mode")))
+    }
+    if body.get("operator").exists() {
+        if body.get("operator").kind() != "string" || !includes(qmOperators(), body.text("operator")) {
+            return Json { ok: false, error: "operator must be one of gt, gte, lt, lte, eq, neq" }
+        }
+        out = out.set("operator", jsonValue(body.text("operator")))
+    }
+    for key in ["threshold", "intervalMinutes", "consecutiveBreaches"] {
+        if body.get(key).exists() {
+            if body.get(key).kind() != "number" || !finite(body.num(key)) {
+                return Json { ok: false, error: key + " must be a number" }
+            }
+            out = out.set(key, jsonValue(body.num(key)))
+        }
+    }
+    if body.get("enabled").exists() {
+        if body.get("enabled").kind() != "boolean" {
+            return Json { ok: false, error: "enabled must be a boolean" }
+        }
+        out = out.set("enabled", jsonValue(body.flag("enabled")))
+    }
+    return Json { ok: true, value: out }
+}
+
+func validateQueryMonitor(input: Json) string {
+    name := trim(input.text("name"))
+    if name == "" { return "A name is required." }
+    if len(name) > QM_MAX_NAME_LEN {
+        return "Name must be " + QM_MAX_NAME_LEN + " characters or fewer."
+    }
+    if input.get("description").kind() == "string" && len(input.text("description")) > QM_MAX_DESC_LEN {
+        return "Description must be " + QM_MAX_DESC_LEN + " characters or fewer."
+    }
+    if input.text("accountId") == "" {
+        return "Choose an account to run the query against."
+    }
+    sqlText := input.text("sql")
+    if trim(sqlText) == "" { return "The query is empty." }
+    if len(sqlText) > QM_MAX_SQL_LEN {
+        return "The query must be " + QM_MAX_SQL_LEN + " characters or fewer."
+    }
+    sqlProb := monitorSqlProblem(sqlText)
+    if sqlProb != "" { return sqlProb }
+
+    if input.get("threshold").kind() != "number" || !finite(input.num("threshold")) {
+        return "The threshold must be a number."
+    }
+    intervalMin := input.get("intervalMinutes").kind() == "number" ? input.num("intervalMinutes") : -1
+    if !isWholeNumber(intervalMin) || intervalMin < QM_MIN_INTERVAL_MIN || intervalMin > QM_MAX_INTERVAL_MIN {
+        return "The interval must be between " + QM_MIN_INTERVAL_MIN + " minutes and a week."
+    }
+    streak := input.get("consecutiveBreaches").kind() == "number" ? input.num("consecutiveBreaches") : 1
+    if !isWholeNumber(streak) || streak < QM_MIN_CONSECUTIVE || streak > QM_MAX_CONSECUTIVE {
+        return "Consecutive breaches must be between " + QM_MIN_CONSECUTIVE + " and " + QM_MAX_CONSECUTIVE + "."
+    }
+    hasResId := input.get("resourceId").kind() == "string" && input.text("resourceId") != ""
+    hasResType := input.get("resourceTypeId").kind() == "string" && input.text("resourceTypeId") != ""
+    if hasResId != hasResType {
+        return "A monitor scoped to a resource needs both the resource and its type."
+    }
+    return ""
+}
+
+func resolveMonitorResourceType(db: SqlDb, orgId: string, accountId: string, resourceId: Json, resourceTypeId: Json) Json {
+    if resourceId.kind() != "string" || resourceId.asText() == "" {
+        return Json { ok: true, resourceTypeId }
+    }
+    resRow := loadLiveResourceById(db, orgId, resourceId.asText())
+    if resRow.text("id") == "" {
+        return Json { ok: false, status: 404, error: "No such resource." }
+    }
+    if resRow.text("account_id") != accountId {
+        return Json { ok: false, status: 400, error: "That resource belongs to a different account." }
+    }
+    return Json { ok: true, resourceTypeId: jsonValue(resRow.text("resource_type_id")) }
+}
+
+func formatQueryMonitorWire(rec: Json, accountName: string, resourceName: string) Json {
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : unixToIso(rec.num("createdAt"))
+    updatedIso := rec.text("updatedAtIso") != "" ? rec.text("updatedAtIso") : unixToIso(rec.num("updatedAt"))
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        description: textOrNull(rec, "description"),
+        accountId: rec.text("accountId"),
+        accountName: accountName != "" ? jsonValue(accountName) : jsonValue(null),
+        resourceId: textOrNull(rec, "resourceId"),
+        resourceTypeId: textOrNull(rec, "resourceTypeId"),
+        resourceName: resourceName != "" ? jsonValue(resourceName) : jsonValue(null),
+        sql: rec.text("sql"),
+        mode: rec.text("mode") != "" ? rec.text("mode") : "scalar",
+        operator: rec.text("operator") != "" ? rec.text("operator") : "gt",
+        threshold: rec.num("threshold"),
+        intervalMinutes: rec.num("intervalMinutes"),
+        consecutiveBreaches: rec.num("consecutiveBreaches") > 0 ? rec.num("consecutiveBreaches") : 1,
+        enabled: rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true,
+        state: rec.text("state") != "" ? rec.text("state") : "unknown",
+        lastValue: numOrNull(rec, "lastValue"),
+        lastRunAt: isoOrNull(rec, "lastRunAt"),
+        lastError: textOrNull(rec, "lastError"),
+        breachStreak: rec.num("breachStreak"),
+        lastAlertedAt: isoOrNull(rec, "lastAlertedAt"),
+        createdByUserId: textOrNull(rec, "createdByUserId"),
+        createdAt: createdIso,
+        updatedAt: updatedIso
+    }
+}
+
+func enrichQueryMonitorWire(db: SqlDb, orgId: string, rec: Json) Json {
+    accRow := loadOrgAccountById(db, orgId, rec.text("accountId"))
+    accName := accRow.text("display_name")
+    var resName = ""
+    if rec.text("resourceId") != "" {
+        resRow := loadLiveResourceById(db, orgId, rec.text("resourceId"))
+        resName = resRow.text("display_name")
+    }
+    return formatQueryMonitorWire(rec, accName, resName)
+}
+
+func queryMonitorsRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/query-monitors",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rows := inOrder(ctx.db, "query_monitors", "name", DOMAIN_QUERY_MONITORS, orgId)
+                accNames := dict<string>()
+                for a in loadOrgAccounts(ctx.db, orgId) {
+                    accNames.put(a.text("id"), a.text("display_name"))
+                }
+                resNames := dict<string>()
+                for r in loadLiveResources(ctx.db, orgId) {
+                    resNames.put(r.text("id"), r.text("display_name"))
+                }
+                var monitors: Json[] = []
+                for row in rows {
+                    aName := accNames.getOr(row.text("accountId"), "")
+                    rName := row.text("resourceId") != "" ? resNames.getOr(row.text("resourceId"), "") : ""
+                    monitors.push(formatQueryMonitorWire(row, aName, rName))
+                }
+                return httpJson(200, Json { monitors }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/query-monitors/targets",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                // Production lists disconnected accounts here too.
+                accRows := rowsOrLog(ctx.db, "[query-monitors] targets", "SELECT id, plugin_id, display_name FROM accounts WHERE organization_id = $1 ORDER BY display_name", [jsonValue(orgId)])
+                resRows := liveResources(ctx.db, orgId, " ORDER BY display_name", [jsonValue(orgId)])
+                var targets: Json[] = []
+                for acc in accRows {
+                    plug := resolvePlugin(ctx, acc.text("plugin_id"))
+                    if plug == null { continue }
+                    accountSql := plug.manifest.get("sqlDriver").present()
+                    rtById := dict<Json>()
+                    for rt in plug.resourceTypes {
+                        rtById.put(rt.text("id"), rt)
+                    }
+                    var accResources: Json[] = []
+                    for r in resRows {
+                        if r.text("account_id") != acc.text("id") { continue }
+                        rtId := r.text("resource_type_id")
+                        if !rtById.has(rtId) { continue }
+                        rt := rtById.getOr(rtId, Json {})
+                        if !hasDatabase(ctx.services, rt, parseJsonColumn(r.text("fields_json"))) { continue }
+                        accResources.push(Json {
+                            id: r.text("id"),
+                            name: r.text("display_name"),
+                            resourceTypeId: rtId,
+                            typeName: rt.text("displayName") != "" ? rt.text("displayName") : rtId
+                        })
+                    }
+                    if accountSql || accResources.length > 0 {
+                        targets.push(Json {
+                            id: acc.text("id"),
+                            name: acc.text("display_name"),
+                            accountSql,
+                            resources: accResources
+                        })
+                    }
+                }
+                return httpJson(200, Json { accounts: targets }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/query-monitors/test",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                bodyCheck := requireObjectBody(ctx)
+                if !bodyCheck.flag("ok") { return jsonError(400, bodyCheck.text("error")) }
+                parsed := readQueryMonitorBody(ctx.bodyJson)
+                if !parsed.flag("ok") { return jsonError(400, parsed.text("error")) }
+                fields := parsed.get("value")
+                accountId := fields.text("accountId")
+                sqlText := fields.text("sql")
+                if accountId == "" || sqlText == "" {
+                    return jsonError(400, "accountId and sql are required")
+                }
+
+                mode := fields.text("mode") != "" ? fields.text("mode") : "scalar"
+                op := fields.text("operator") != "" ? fields.text("operator") : "gt"
+                threshold := fields.get("threshold").kind() == "number" ? fields.num("threshold") : 0
+
+                // Enforce the same read-only SQL guard as scheduled runs
+                guardErr := monitorSqlProblem(sqlText)
+                if guardErr != "" {
+                    var emptyRows: Json[] = []
+                    return httpJson(200, Json {
+                        value: jsonValue(null),
+                        state: "unknown",
+                        error: guardErr,
+                        durationMs: 0,
+                        rows: emptyRows
+                    }, Json {})
+                }
+
+                acc := loadOrgAccountById(ctx.db, orgId, accountId)
+                if acc.text("id") == "" {
+                    var emptyRows: Json[] = []
+                    return httpJson(200, Json {
+                        value: jsonValue(null),
+                        state: "unknown",
+                        error: "The account is no longer connected.",
+                        durationMs: 0,
+                        rows: emptyRows
+                    }, Json {})
+                }
+
+                var typeId = fields.text("resourceTypeId")
+                if fields.text("resourceId") != "" && typeId == "" { typeId = loadLiveResourceById(ctx.db, orgId, fields.text("resourceId")).text("resource_type_id") }
+                got := checkMonitor(ctx.services, Where { orgId, accountId, typeId, resourceId: fields.text("resourceId") }, sqlText, "", mode, op, threshold)
+                var preview: Json[] = []
+                for r in got.rows { if preview.length < QM_MAX_PREVIEW_ROWS { preview.push(r) } }
+                return httpJson(200, Json {
+                    value: got.value,
+                    state: got.state,
+                    error: got.problem != "" ? jsonValue(got.problem) : jsonValue(null),
+                    durationMs: got.durationMs,
+                    rows: preview
+                }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/query-monitors",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                bodyCheck := requireObjectBody(ctx)
+                if !bodyCheck.flag("ok") { return jsonError(400, bodyCheck.text("error")) }
+                parsed := readQueryMonitorBody(ctx.bodyJson)
+                if !parsed.flag("ok") { return jsonError(400, parsed.text("error")) }
+                fields := parsed.get("value")
+
+                accountId := fields.text("accountId")
+                resIdJson := fields.get("resourceId").exists() ? fields.get("resourceId") : jsonValue(null)
+                resTypeJson := fields.get("resourceTypeId").exists() ? fields.get("resourceTypeId") : jsonValue(null)
+
+                resolvedRes := resolveMonitorResourceType(ctx.db, orgId, accountId, resIdJson, resTypeJson)
+                if !resolvedRes.flag("ok") {
+                    return jsonError(resolvedRes.num("status"), resolvedRes.text("error"))
+                }
+
+                normalized := Json {
+                    name: fields.text("name"),
+                    description: fields.get("description").kind() == "string" && trim(fields.text("description")) != "" ? jsonValue(trim(fields.text("description"))) : jsonValue(null),
+                    accountId,
+                    resourceId: resIdJson,
+                    resourceTypeId: resolvedRes.get("resourceTypeId"),
+                    sql: fields.text("sql"),
+                    mode: fields.text("mode") != "" ? fields.text("mode") : "scalar",
+                    operator: fields.text("operator") != "" ? fields.text("operator") : "gt",
+                    threshold: fields.get("threshold").exists() ? fields.get("threshold") : jsonValue(null),
+                    intervalMinutes: fields.get("intervalMinutes").exists() ? fields.get("intervalMinutes") : jsonValue(null),
+                    consecutiveBreaches: fields.get("consecutiveBreaches").exists() ? fields.num("consecutiveBreaches") : 1,
+                    enabled: fields.get("enabled").exists() ? fields.flag("enabled") : true
+                }
+
+                problem := validateQueryMonitor(normalized)
+                if problem != "" { return jsonError(400, problem) }
+
+                existing := listDomainRecords(ctx.db, DOMAIN_QUERY_MONITORS, orgId)
+                if existing.length >= QM_MAX_PER_ORG {
+                    return jsonError(400, "An organization may have " + QM_MAX_PER_ORG + " query monitors.")
+                }
+
+                acc := loadOrgAccountById(ctx.db, orgId, accountId)
+                if acc.text("id") == "" { return jsonError(404, "No such account.") }
+
+                cleanName := trim(normalized.text("name"))
+                for other in existing {
+                    if other.text("name") == cleanName {
+                        return jsonError(409, "A monitor called \"" + cleanName + "\" already exists.")
+                    }
+                }
+
+                stamp := nowUnix(ctx)
+                nowIso := unixToIso(stamp)
+                monitorId := uuid()
+                actor := actorIdOf(ctx)
+
+                rec := normalized.merge(Json {
+                    id: monitorId,
+                    name: cleanName,
+                    state: "unknown",
+                    lastValue: jsonValue(null),
+                    lastRunAt: jsonValue(null),
+                    lastError: jsonValue(null),
+                    breachStreak: 0,
+                    lastAlertedAt: jsonValue(null),
+                    createdByUserId: actor != "" ? jsonValue(actor) : jsonValue(null),
+                    createdAtIso: nowIso,
+                    updatedAtIso: nowIso
+                })
+                saved := upsertDomainRecord(ctx.db, DOMAIN_QUERY_MONITORS, orgId, monitorId, rec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to create the monitor") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "query_monitor.create", "query_monitor", monitorId, Json {
+                    name: cleanName,
+                    accountId,
+                    sql: normalized.text("sql")
+                })
+                return httpJson(200, enrichQueryMonitorWire(ctx.db, orgId, saved), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/query-monitors/:monitorId",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                monitorId := paramOf(ctx, "monitorId")
+                rec := getDomainRecord(ctx.db, DOMAIN_QUERY_MONITORS, orgId, monitorId)
+                if rec.text("id") == "" { return jsonError(404, "No such monitor") }
+                return httpJson(200, enrichQueryMonitorWire(ctx.db, orgId, rec), Json {})
+            }
+        },
+        Route {
+            method: "PATCH",
+            pattern: "/api/org/:orgId/query-monitors/:monitorId",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                monitorId := paramOf(ctx, "monitorId")
+                bodyCheck := requireObjectBody(ctx)
+                if !bodyCheck.flag("ok") { return jsonError(400, bodyCheck.text("error")) }
+                parsed := readQueryMonitorBody(ctx.bodyJson)
+                if !parsed.flag("ok") { return jsonError(400, parsed.text("error")) }
+                patch := parsed.get("value")
+                if patch.keys().length == 0 { return jsonError(400, "No changes supplied") }
+
+                current := getDomainRecord(ctx.db, DOMAIN_QUERY_MONITORS, orgId, monitorId)
+                if current.text("id") == "" { return jsonError(404, "No such monitor.") }
+
+                accountId := patch.get("accountId").exists() ? patch.text("accountId") : current.text("accountId")
+                acc := loadOrgAccountById(ctx.db, orgId, accountId)
+                if acc.text("id") == "" { return jsonError(404, "No such account.") }
+
+                resIdJson := patch.get("resourceId").exists() ? patch.get("resourceId") : current.get("resourceId")
+                rawResType := patch.get("resourceTypeId").exists() ? patch.get("resourceTypeId") : current.get("resourceTypeId")
+                resolvedRes := resolveMonitorResourceType(ctx.db, orgId, accountId, resIdJson, rawResType)
+                if !resolvedRes.flag("ok") {
+                    return jsonError(resolvedRes.num("status"), resolvedRes.text("error"))
+                }
+
+                descRaw := patch.get("description").exists() ? patch.get("description") : current.get("description")
+                descJson := descRaw.kind() == "string" && trim(descRaw.asText()) != "" ? jsonValue(trim(descRaw.asText())) : jsonValue(null)
+
+                merged := Json {
+                    name: patch.get("name").exists() ? patch.text("name") : current.text("name"),
+                    description: descJson,
+                    accountId,
+                    resourceId: resIdJson.present() ? resIdJson : jsonValue(null),
+                    resourceTypeId: resolvedRes.get("resourceTypeId").present() ? resolvedRes.get("resourceTypeId") : jsonValue(null),
+                    sql: patch.get("sql").exists() ? patch.text("sql") : current.text("sql"),
+                    mode: patch.get("mode").exists() ? patch.text("mode") : current.text("mode"),
+                    operator: patch.get("operator").exists() ? patch.text("operator") : current.text("operator"),
+                    threshold: patch.get("threshold").exists() ? patch.num("threshold") : current.num("threshold"),
+                    intervalMinutes: patch.get("intervalMinutes").exists() ? patch.num("intervalMinutes") : current.num("intervalMinutes"),
+                    consecutiveBreaches: patch.get("consecutiveBreaches").exists() ? patch.num("consecutiveBreaches") : current.num("consecutiveBreaches"),
+                    enabled: patch.get("enabled").exists() ? patch.flag("enabled") : current.flag("enabled")
+                }
+
+                problem := validateQueryMonitor(merged)
+                if problem != "" { return jsonError(400, problem) }
+
+                cleanName := trim(merged.text("name"))
+                for other in listDomainRecords(ctx.db, DOMAIN_QUERY_MONITORS, orgId) {
+                    if other.text("id") != monitorId && other.text("name") == cleanName {
+                        return jsonError(409, "A monitor called \"" + cleanName + "\" already exists.")
+                    }
+                }
+
+                rearm := merged.text("sql") != current.text("sql") || merged.num("threshold") != current.num("threshold") || merged.text("operator") != current.text("operator") || merged.text("mode") != current.text("mode")
+
+                stamp := nowUnix(ctx)
+                // Not when it last ran: a run may be ending right now.
+                var updated = merged.set("name", jsonValue(cleanName))
+                if rearm {
+                    updated = updated.merge(Json {
+                        breachStreak: 0,
+                        state: "unknown",
+                        lastValue: jsonValue(null)
+                    })
+                }
+
+                saved := upsertDomainRecord(ctx.db, DOMAIN_QUERY_MONITORS, orgId, monitorId, updated, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to update the monitor") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "query_monitor.update", "query_monitor", monitorId, Json {
+                    name: cleanName,
+                    sql: merged.text("sql"),
+                    enabled: merged.flag("enabled")
+                })
+                return httpJson(200, enrichQueryMonitorWire(ctx.db, orgId, getDomainRecord(ctx.db, DOMAIN_QUERY_MONITORS, orgId, monitorId)), Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/query-monitors/:monitorId",
+            auth: "org",
+            permission: "resources:execute",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                monitorId := paramOf(ctx, "monitorId")
+                deleted := deleteDomainRecord(ctx.db, DOMAIN_QUERY_MONITORS, orgId, monitorId)
+                if !deleted { return jsonError(404, "No such monitor") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "query_monitor.delete", "query_monitor", monitorId, Json {})
+                return httpReply(204, Json {}, "")
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 4: SLOs (7 routes)
+// ============================================================================
+
+func sloSliKinds() string[] {
+    return ["probe_availability", "probe_latency", "metric_threshold"]
+}
+
+func sloComparators() string[] {
+    return ["<", "<=", ">", ">="]
+}
+
+func isSloWindowDays(d: number) bool {
+    return d == 7 || d == 28 || d == 30
+}
+
+func sloBudgetTotalMinutes(targetPercent: number, windowDays: number) number {
+    return budgetFraction(targetPercent) * windowDays * 24 * 60
+}
+
+export func deriveSloStatus(rec: Json) string {
+    enabled := rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true
+    if !enabled { return "unknown" }
+    if rec.get("sli").kind() != "number" || rec.get("budgetRemaining").kind() != "number" {
+        return "unknown"
+    }
+    if rec.num("budgetRemaining") <= 0 { return "exhausted" }
+    burnAlert := rec.text("burnAlert")
+    if burnAlert == "fast" { return "fast_burn" }
+    if burnAlert == "slow" { return "slow_burn" }
+    return "ok"
+}
+
+func pickSloBody(body: Json) Json {
+    var out = Json {}
+    var kindProblem = false
+    var compProblem = false
+    var winProblem = false
+
+    if body.get("name").kind() == "string" {
+        out = out.set("name", jsonValue(body.text("name")))
+    }
+    if body.get("description").kind() == "null" || body.get("description").kind() == "string" {
+        out = out.set("description", body.get("description"))
+    }
+    if body.get("sliKind").kind() == "string" {
+        k := body.text("sliKind")
+        if includes(sloSliKinds(), k) {
+            out = out.set("sliKind", jsonValue(k))
+        } else {
+            kindProblem = true
+        }
+    }
+    if body.get("probeId").kind() == "null" || body.get("probeId").kind() == "string" {
+        out = out.set("probeId", body.get("probeId"))
+    }
+    if body.get("latencyThresholdMs").kind() == "null" || body.get("latencyThresholdMs").kind() == "number" {
+        out = out.set("latencyThresholdMs", body.get("latencyThresholdMs"))
+    }
+    if body.get("resourceId").kind() == "null" || body.get("resourceId").kind() == "string" {
+        out = out.set("resourceId", body.get("resourceId"))
+    }
+    if body.get("metricKey").kind() == "null" || body.get("metricKey").kind() == "string" {
+        out = out.set("metricKey", body.get("metricKey"))
+    }
+    if body.get("comparator").kind() == "null" || body.get("comparator").kind() == "string" {
+        if body.get("comparator").kind() == "null" {
+            out = out.set("comparator", jsonValue(null))
+        } else if includes(sloComparators(), body.text("comparator")) {
+            out = out.set("comparator", jsonValue(body.text("comparator")))
+        } else {
+            compProblem = true
+        }
+    }
+    if body.get("threshold").kind() == "null" || body.get("threshold").kind() == "number" {
+        out = out.set("threshold", body.get("threshold"))
+    }
+    if body.get("targetPercent").kind() == "number" {
+        out = out.set("targetPercent", jsonValue(body.num("targetPercent")))
+    }
+    if body.get("windowDays").kind() == "number" {
+        wd := body.num("windowDays")
+        if isSloWindowDays(wd) {
+            out = out.set("windowDays", jsonValue(wd))
+        } else {
+            winProblem = true
+        }
+    }
+    if body.get("alertsEnabled").kind() == "boolean" {
+        out = out.set("alertsEnabled", jsonValue(body.flag("alertsEnabled")))
+    }
+    if body.get("suggestFreeze").kind() == "boolean" {
+        out = out.set("suggestFreeze", jsonValue(body.flag("suggestFreeze")))
+    }
+    if body.get("enabled").kind() == "boolean" {
+        out = out.set("enabled", jsonValue(body.flag("enabled")))
+    }
+
+    if kindProblem {
+        return Json { ok: false, error: "sliKind must be one of probe_availability, probe_latency, metric_threshold" }
+    }
+    if compProblem {
+        return Json { ok: false, error: "comparator must be one of <, <=, >, >=" }
+    }
+    if winProblem {
+        return Json { ok: false, error: "The window must be 7, 28 or 30 days." }
+    }
+    return Json { ok: true, value: out }
+}
+
+func mergeSloInput(patch: Json, base: Json) Json {
+    sliKind := patch.get("sliKind").exists() ? patch.text("sliKind") : (base.text("sliKind") != "" ? base.text("sliKind") : "probe_availability")
+    var defaultLat = jsonValue(null)
+    if base.get("latencyThresholdMs").exists() {
+        defaultLat = base.get("latencyThresholdMs")
+    } else if patch.text("sliKind") == "probe_latency" {
+        defaultLat = jsonValue(SLO_DEFAULT_LATENCY_MS)
+    }
+    return Json {
+        name: patch.get("name").exists() ? patch.text("name") : base.text("name"),
+        description: patch.get("description").exists() ? patch.get("description") : (base.get("description").exists() ? base.get("description") : jsonValue(null)),
+        sliKind,
+        probeId: patch.get("probeId").exists() ? patch.get("probeId") : (base.get("probeId").exists() ? base.get("probeId") : jsonValue(null)),
+        latencyThresholdMs: patch.get("latencyThresholdMs").exists() ? patch.get("latencyThresholdMs") : defaultLat,
+        resourceId: patch.get("resourceId").exists() ? patch.get("resourceId") : (base.get("resourceId").exists() ? base.get("resourceId") : jsonValue(null)),
+        metricKey: patch.get("metricKey").exists() ? patch.get("metricKey") : (base.get("metricKey").exists() ? base.get("metricKey") : jsonValue(null)),
+        comparator: patch.get("comparator").exists() ? patch.get("comparator") : (base.get("comparator").exists() ? base.get("comparator") : jsonValue(null)),
+        threshold: patch.get("threshold").exists() ? patch.get("threshold") : (base.get("threshold").exists() ? base.get("threshold") : jsonValue(null)),
+        targetPercent: patch.get("targetPercent").exists() ? patch.num("targetPercent") : (base.get("targetPercent").kind() == "number" ? base.num("targetPercent") : SLO_DEFAULT_TARGET_PCT),
+        windowDays: patch.get("windowDays").exists() ? patch.num("windowDays") : (base.get("windowDays").kind() == "number" ? base.num("windowDays") : SLO_DEFAULT_WINDOW_DAYS),
+        alertsEnabled: patch.get("alertsEnabled").exists() ? patch.flag("alertsEnabled") : (base.get("alertsEnabled").kind() == "boolean" ? base.flag("alertsEnabled") : true),
+        suggestFreeze: patch.get("suggestFreeze").exists() ? patch.flag("suggestFreeze") : (base.get("suggestFreeze").kind() == "boolean" ? base.flag("suggestFreeze") : true),
+        enabled: patch.get("enabled").exists() ? patch.flag("enabled") : (base.get("enabled").kind() == "boolean" ? base.flag("enabled") : true)
+    }
+}
+
+export func validateSloInput(input: Json) string {
+    name := trim(input.text("name"))
+    if name == "" { return "A name is required." }
+    if len(name) > SLO_MAX_NAME_LEN {
+        return "The name must be at most " + SLO_MAX_NAME_LEN + " characters."
+    }
+    if input.get("description").kind() == "string" && len(input.text("description")) > SLO_MAX_DESC_LEN {
+        return "The description must be at most " + SLO_MAX_DESC_LEN + " characters."
+    }
+    kind := input.text("sliKind")
+    if !includes(sloSliKinds(), kind) { return "Unknown SLI kind." }
+    targetPct := input.num("targetPercent")
+    if !finite(targetPct) || targetPct < SLO_MIN_TARGET_PCT || targetPct > SLO_MAX_TARGET_PCT {
+        return "The target must be between " + SLO_MIN_TARGET_PCT + "% and " + SLO_MAX_TARGET_PCT + "%."
+    }
+    wd := input.num("windowDays")
+    if !isSloWindowDays(wd) { return "The window must be 7, 28 or 30 days." }
+
+    if kind == "probe_availability" || kind == "probe_latency" {
+        if input.get("probeId").kind() != "string" || trim(input.text("probeId")) == "" {
+            return "Choose a probe."
+        }
+    }
+    if kind == "probe_latency" {
+        latVal := input.get("latencyThresholdMs")
+        if latVal.kind() != "number" || !isWholeNumber(latVal.asNum()) || latVal.asNum() < SLO_MIN_LATENCY_MS || latVal.asNum() > SLO_MAX_LATENCY_MS {
+            return "The latency threshold must be a whole number of milliseconds between " + SLO_MIN_LATENCY_MS + " and " + SLO_MAX_LATENCY_MS + "."
+        }
+    }
+    if kind == "metric_threshold" {
+        if input.get("resourceId").kind() != "string" || trim(input.text("resourceId")) == "" {
+            return "Choose a resource."
+        }
+        mk := trim(input.text("metricKey"))
+        if mk == "" { return "Choose a metric." }
+        if len(mk) > SLO_MAX_METRIC_KEY_LEN { return "The metric name is too long." }
+        if input.get("comparator").kind() != "string" || !includes(sloComparators(), input.text("comparator")) {
+            return "Choose a comparison."
+        }
+        if input.get("threshold").kind() != "number" || !finite(input.num("threshold")) {
+            return "The threshold must be a number."
+        }
+    }
+    return ""
+}
+
+export func normalizeSloRecordInput(input: Json) Json {
+    kind := input.text("sliKind")
+    isProbe := kind == "probe_availability" || kind == "probe_latency"
+    isMetric := kind == "metric_threshold"
+    descJson := input.get("description").kind() == "string" && trim(input.text("description")) != "" ? jsonValue(trim(input.text("description"))) : jsonValue(null)
+    mkTrimmed := trim(input.text("metricKey"))
+    return input.merge(Json {
+        name: trim(input.text("name")),
+        description: descJson,
+        probeId: isProbe ? jsonValue(trim(input.text("probeId"))) : jsonValue(null),
+        latencyThresholdMs: kind == "probe_latency" ? input.get("latencyThresholdMs") : jsonValue(null),
+        resourceId: isMetric ? jsonValue(trim(input.text("resourceId"))) : jsonValue(null),
+        metricKey: isMetric && mkTrimmed != "" ? jsonValue(mkTrimmed) : jsonValue(null),
+        comparator: isMetric ? input.get("comparator") : jsonValue(null),
+        threshold: isMetric ? input.get("threshold") : jsonValue(null)
+    })
+}
+
+func formatSloWire(db: SqlDb, orgId: string, rec: Json) Json {
+    var probeNameJson = jsonValue(null)
+    if rec.text("probeId") != "" {
+        probe := getDomainRecord(db, DOMAIN_PROBES, orgId, rec.text("probeId"))
+        if probe.text("id") != "" { probeNameJson = jsonValue(probe.text("name")) }
+    }
+    var resourceNameJson = jsonValue(null)
+    var accountIdJson = jsonValue(null)
+    var pluginIdJson = jsonValue(null)
+    var resourceTypeIdJson = jsonValue(null)
+    if rec.text("resourceId") != "" {
+        resRow := loadLiveResourceById(db, orgId, rec.text("resourceId"))
+        if resRow.text("id") != "" {
+            resourceNameJson = jsonValue(resRow.text("display_name"))
+            accountIdJson = jsonValue(resRow.text("account_id"))
+            pluginIdJson = jsonValue(resRow.text("plugin_id"))
+            resourceTypeIdJson = jsonValue(resRow.text("resource_type_id"))
+        }
+    }
+
+    targetPct := rec.num("targetPercent")
+    wd := rec.num("windowDays")
+    budgetTotal := sloBudgetTotalMinutes(targetPct, wd)
+    brJson := numOrNull(rec, "budgetRemaining")
+    budgetRemMin := brJson.kind() == "number" ? jsonValue(brJson.asNum() * budgetTotal) : jsonValue(null)
+    burnRatesObj := rec.get("burnRates").kind() == "object" ? rec.get("burnRates") : Json {}
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : unixToIso(rec.num("createdAt"))
+    updatedIso := rec.text("updatedAtIso") != "" ? rec.text("updatedAtIso") : unixToIso(rec.num("updatedAt"))
+
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        description: textOrNull(rec, "description"),
+        sliKind: rec.text("sliKind"),
+        probeId: textOrNull(rec, "probeId"),
+        probeName: probeNameJson,
+        latencyThresholdMs: numOrNull(rec, "latencyThresholdMs"),
+        resourceId: textOrNull(rec, "resourceId"),
+        resourceName: resourceNameJson,
+        accountId: accountIdJson,
+        pluginId: pluginIdJson,
+        resourceTypeId: resourceTypeIdJson,
+        metricKey: textOrNull(rec, "metricKey"),
+        comparator: textOrNull(rec, "comparator"),
+        threshold: numOrNull(rec, "threshold"),
+        targetPercent: targetPct,
+        windowDays: wd,
+        alertsEnabled: rec.get("alertsEnabled").kind() == "boolean" ? rec.flag("alertsEnabled") : true,
+        suggestFreeze: rec.get("suggestFreeze").kind() == "boolean" ? rec.flag("suggestFreeze") : true,
+        enabled: rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true,
+        status: deriveSloStatus(rec),
+        sli: numOrNull(rec, "sli"),
+        goodEvents: rec.num("goodEvents"),
+        totalEvents: rec.num("totalEvents"),
+        budgetRemaining: brJson,
+        budgetTotalMinutes: budgetTotal,
+        budgetRemainingMinutes: budgetRemMin,
+        burnRates: burnRatesObj,
+        burnAlert: rec.text("burnAlert") != "" ? rec.text("burnAlert") : "none",
+        exhaustedAt: isoOrNull(rec, "exhaustedAt"),
+        lastEvalAt: isoOrNull(rec, "lastEvalAt"),
+        lastError: textOrNull(rec, "lastError"),
+        createdAt: createdIso,
+        updatedAt: updatedIso
+    }
+}
+
+func slosRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/slos",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rows := inOrder(ctx.db, "slos", "created_at", DOMAIN_SLOS, orgId)
+                var slos: Json[] = []
+                for row in rows {
+                    slos.push(formatSloWire(ctx.db, orgId, row))
+                }
+                return httpJson(200, Json { slos }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/slos/sources",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                probeRows := inOrder(ctx.db, "synthetic_probes", "name", DOMAIN_PROBES, orgId)
+                var probes: Json[] = []
+                for p in probeRows {
+                    probes.push(Json {
+                        id: p.text("id"),
+                        name: p.text("name"),
+                        url: p.text("url"),
+                        status: p.text("status") != "" ? p.text("status") : "unknown"
+                    })
+                }
+
+                liveById := dict<Json>()
+                for r in loadLiveResources(ctx.db, orgId) {
+                    liveById.put(r.text("id"), r)
+                }
+
+                grouped := dict<Json[]>()
+                for one in recentSeries(ctx.db, orgId, nowUnix(ctx) * 1000, "", "") {
+                    rId := one.text("resource_id")
+                    if !liveById.has(rId) { continue }
+                    var cur = grouped.getOr(rId, [])
+                    cur.push(Json { label: one.text("series_label"), unit: one.text("unit") })
+                    grouped.put(rId, cur)
+                }
+
+                var metricResources: Json[] = []
+                for rId in grouped.keys() {
+                    row := liveById.getOr(rId, Json {})
+                    metricResources.push(Json {
+                        resourceId: rId,
+                        displayName: row.text("display_name"),
+                        accountId: row.text("account_id"),
+                        pluginId: row.text("plugin_id"),
+                        resourceTypeId: row.text("resource_type_id"),
+                        series: grouped.getOr(rId, [])
+                    })
+                }
+                return httpJson(200, Json {
+                    probes,
+                    metricResources: sortJsonByTextAsc(metricResources, "displayName")
+                }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/slos",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                bodyCheck := requireObjectBody(ctx)
+                if !bodyCheck.flag("ok") { return jsonError(400, bodyCheck.text("error")) }
+                picked := pickSloBody(ctx.bodyJson)
+                if !picked.flag("ok") { return jsonError(400, picked.text("error")) }
+
+                merged := mergeSloInput(picked.get("value"), Json {})
+                problem := validateSloInput(merged)
+                if problem != "" { return jsonError(400, problem) }
+                normalized := normalizeSloRecordInput(merged)
+
+                if normalized.text("probeId") != "" {
+                    probe := getDomainRecord(ctx.db, DOMAIN_PROBES, orgId, normalized.text("probeId"))
+                    if probe.text("id") == "" {
+                        return jsonError(404, "Probe not found in this organization")
+                    }
+                }
+                if normalized.text("resourceId") != "" {
+                    resRow := loadLiveResourceById(ctx.db, orgId, normalized.text("resourceId"))
+                    if resRow.text("id") == "" {
+                        return jsonError(404, "Resource not found in this organization")
+                    }
+                }
+
+                existing := listDomainRecords(ctx.db, DOMAIN_SLOS, orgId)
+                if existing.length >= SLO_MAX_PER_ORG {
+                    return jsonError(400, "Organizations are limited to " + SLO_MAX_PER_ORG + " SLOs")
+                }
+                for other in existing {
+                    if other.text("name") == normalized.text("name") {
+                        return jsonError(409, "An SLO with that name already exists")
+                    }
+                }
+
+                stamp := nowUnix(ctx)
+                nowIso := unixToIso(stamp)
+                sloId := uuid()
+                actor := actorIdOf(ctx)
+
+                rec := normalized.merge(Json {
+                    id: sloId,
+                    sli: jsonValue(null),
+                    goodEvents: 0,
+                    totalEvents: 0,
+                    budgetRemaining: jsonValue(null),
+                    burnRates: Json {},
+                    burnAlert: "none",
+                    exhaustedAt: jsonValue(null),
+                    lastEvalAt: jsonValue(null),
+                    lastError: jsonValue(null),
+                    createdByUserId: actor != "" ? jsonValue(actor) : jsonValue(null),
+                    createdAtIso: nowIso,
+                    updatedAtIso: nowIso
+                })
+                saved := upsertDomainRecord(ctx.db, DOMAIN_SLOS, orgId, sloId, rec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "SLO operation failed") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "slo.create", "slo", sloId, Json {
+                    name: normalized.text("name"),
+                    sliKind: normalized.text("sliKind"),
+                    targetPercent: normalized.num("targetPercent"),
+                    windowDays: normalized.num("windowDays")
+                })
+                return httpJson(201, formatSloWire(ctx.db, orgId, saved), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/slos/:sloId",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                sloId := paramOf(ctx, "sloId")
+                rec := getDomainRecord(ctx.db, DOMAIN_SLOS, orgId, sloId)
+                if rec.text("id") == "" { return jsonError(404, "SLO not found") }
+
+                stamp := nowUnix(ctx)
+                nowMs := stamp * 1000
+                windowStart := nowMs - rec.num("windowDays") * 86400000
+
+                source := sourceOf(findRow(ctx.db, "SELECT * FROM slos WHERE id = $1", [jsonValue(sloId)]).row)
+                var buckets: Json[] = []
+                if source.resourceId != "" { buckets = hoursOf(ctx.db, orgId, source, windowStart, nowMs) }
+
+                current := activeFreeze(ctx.db, orgId, stamp)
+                return httpJson(200, Json {
+                    slo: formatSloWire(ctx.db, orgId, rec),
+                    buckets,
+                    activeFreeze: current.text("id") == "" ? jsonValue(null) : Json { id: current.text("id"), name: current.text("name"), endsAt: current.get("endsAt") }
+                }, Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/slos/:sloId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                sloId := paramOf(ctx, "sloId")
+                bodyCheck := requireObjectBody(ctx)
+                if !bodyCheck.flag("ok") { return jsonError(400, bodyCheck.text("error")) }
+                picked := pickSloBody(ctx.bodyJson)
+                if !picked.flag("ok") { return jsonError(400, picked.text("error")) }
+                patch := picked.get("value")
+                if patch.keys().length == 0 { return jsonError(400, "No changes supplied") }
+
+                existing := getDomainRecord(ctx.db, DOMAIN_SLOS, orgId, sloId)
+                if existing.text("id") == "" { return jsonError(404, "SLO not found") }
+
+                merged := mergeSloInput(patch, existing)
+                problem := validateSloInput(merged)
+                if problem != "" { return jsonError(400, problem) }
+                normalized := normalizeSloRecordInput(merged)
+
+                if normalized.text("probeId") != existing.text("probeId") && normalized.text("probeId") != "" {
+                    probe := getDomainRecord(ctx.db, DOMAIN_PROBES, orgId, normalized.text("probeId"))
+                    if probe.text("id") == "" {
+                        return jsonError(404, "Probe not found in this organization")
+                    }
+                }
+                if normalized.text("resourceId") != existing.text("resourceId") && normalized.text("resourceId") != "" {
+                    resRow := loadLiveResourceById(ctx.db, orgId, normalized.text("resourceId"))
+                    if resRow.text("id") == "" {
+                        return jsonError(404, "Resource not found in this organization")
+                    }
+                }
+
+                for other in listDomainRecords(ctx.db, DOMAIN_SLOS, orgId) {
+                    if other.text("id") != sloId && other.text("name") == normalized.text("name") {
+                        return jsonError(409, "An SLO with that name already exists")
+                    }
+                }
+
+                measurementChanged := normalized.text("sliKind") != existing.text("sliKind") ||
+                    normalized.text("probeId") != existing.text("probeId") ||
+                    normalized.num("latencyThresholdMs") != existing.num("latencyThresholdMs") ||
+                    normalized.text("resourceId") != existing.text("resourceId") ||
+                    normalized.text("metricKey") != existing.text("metricKey") ||
+                    normalized.text("comparator") != existing.text("comparator") ||
+                    normalized.num("threshold") != existing.num("threshold") ||
+                    normalized.num("targetPercent") != existing.num("targetPercent") ||
+                    normalized.num("windowDays") != existing.num("windowDays")
+
+                stamp := nowUnix(ctx)
+                var updated = normalized
+                if measurementChanged {
+                    updated = updated.merge(Json {
+                        sli: jsonValue(null),
+                        goodEvents: 0,
+                        totalEvents: 0,
+                        budgetRemaining: jsonValue(null),
+                        burnRates: Json {},
+                        burnAlert: "none",
+                        exhaustedAt: jsonValue(null),
+                        lastError: jsonValue(null),
+                        lastEvalAt: jsonValue(null),
+                        burnAlertChangedAt: jsonValue(null)
+                    })
+                }
+
+                if measurementChanged || (normalized.flag("enabled") && !existing.flag("enabled")) { updated = updated.set("nextEvalAt", jsonValue(null)) }
+                if upsertDomainRecord(ctx.db, DOMAIN_SLOS, orgId, sloId, updated, stamp).text("id") == "" { return jsonError(500, "SLO operation failed") }
+                saved := getDomainRecord(ctx.db, DOMAIN_SLOS, orgId, sloId)
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "slo.update", "slo", sloId, Json {
+                    name: normalized.text("name"),
+                    patch
+                })
+                return httpJson(200, formatSloWire(ctx.db, orgId, saved), Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/slos/:sloId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                sloId := paramOf(ctx, "sloId")
+                existing := getDomainRecord(ctx.db, DOMAIN_SLOS, orgId, sloId)
+                if existing.text("id") == "" { return jsonError(404, "SLO not found") }
+                deleted := deleteDomainRecord(ctx.db, DOMAIN_SLOS, orgId, sloId)
+                if !deleted { return jsonError(404, "SLO not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "slo.delete", "slo", sloId, Json {
+                    name: existing.text("name")
+                })
+                return httpReply(204, Json {}, "")
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/slos/:sloId/freeze",
+            auth: "org",
+            permission: "freezes:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                sloId := paramOf(ctx, "sloId")
+                sloRec := getDomainRecord(ctx.db, DOMAIN_SLOS, orgId, sloId)
+                if sloRec.text("id") == "" { return jsonError(404, "SLO not found") }
+
+                bodyCheck := requireObjectBody(ctx)
+                if !bodyCheck.flag("ok") { return jsonError(400, bodyCheck.text("error")) }
+                body := ctx.bodyJson
+
+                var durationHours = -1
+                if !body.get("durationHours").exists() || body.get("durationHours").kind() == "null" {
+                    durationHours = -1
+                } else if body.get("durationHours").kind() == "number" && finite(body.num("durationHours")) {
+                    d := body.num("durationHours")
+                    if d != 24 && d != 72 && d != 168 {
+                        return jsonError(400, "durationHours must be one of 24, 72, 168, null")
+                    }
+                    durationHours = d
+                } else {
+                    return jsonError(400, "durationHours must be a number of hours or null")
+                }
+
+                var reason = "The error budget of SLO \"" + sloRec.text("name") + "\" is exhausted."
+                if body.get("reason").kind() == "string" && trim(body.text("reason")) != "" {
+                    rTrim := trim(body.text("reason"))
+                    reason = len(rTrim) > 500 ? substring(rTrim, 0, 500) : rTrim
+                }
+
+                stamp := nowUnix(ctx)
+                nowMs := currentMillis(ctx.services)
+                nowIso := isoFromMillis(nowMs)
+                endsAtJson := durationHours > 0 ? jsonValue(isoFromMillis(nowMs + durationHours * 3600000)) : jsonValue(null)
+                rawFreezeName := "SLO budget: " + sloRec.text("name")
+                freezeName := len(rawFreezeName) > 120 ? substring(rawFreezeName, 0, 120) : rawFreezeName
+                freezeId := newId("frz")
+                actor := actorIdOf(ctx)
+
+                freezeRec := Json {
+                    id: freezeId,
+                    name: freezeName,
+                    reason,
+                    startsAt: nowIso,
+                    endsAt: endsAtJson,
+                    active: true,
+                    createdByUserId: actor != "" ? jsonValue(actor) : jsonValue(null),
+                    endedByUserId: jsonValue(null),
+                    createdAtIso: nowIso,
+                    updatedAtIso: nowIso
+                }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_CHANGE_FREEZES, orgId, freezeId, freezeRec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to create change freeze") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "change_freeze.create", "change_freeze", freezeId, Json {
+                    name: freezeName,
+                    startsAt: nowIso,
+                    endsAt: endsAtJson,
+                    sloId
+                })
+                return httpJson(201, Json {
+                    id: freezeId,
+                    name: freezeName,
+                    endsAt: endsAtJson
+                }, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 5: Metric Alerts (9 routes)
+// ============================================================================
+
+// Hidden by name, or by a prefix that ends in "*".
+func hiddenTagKey(key: string, rules: Json[]) bool {
+    for rule in rules {
+        text := rule.asText()
+        if text == key || (len(text) > 1 && endsWith(text, "*") && startsWith(key, substring(text, 0, len(text) - 1))) { return true }
+    }
+    return false
+}
+
+func maComparators() string[] {
+    return [">", ">=", "<", "<="]
+}
+
+func resourceMatchesSelector(row: Json, pluginId: string, resourceTypeId: string, tagKey: string, tagValue: Json) bool {
+    if pluginId != "" && row.text("plugin_id") != pluginId { return false }
+    if resourceTypeId != "" && row.text("resource_type_id") != resourceTypeId { return false }
+    if tagKey == "" { return true }
+    fieldsObj := parseJsonColumn(row.text("fields_json"))
+    outputsObj := parseJsonColumn(row.text("outputs_json"))
+    tags := tagsOf(outputsObj.merge(fieldsObj))
+    wantedKey := toLower(tagKey)
+    for k in tags.keys() {
+        if toLower(k) != wantedKey { continue }
+        if !tagValue.present() { return true }
+        if tags.getOr(k, "") == tagValue.asText() { return true }
+    }
+    return false
+}
+
+func resolveSelectorResources(db: SqlDb, orgId: string, pluginId: string, resourceTypeId: string, tagKey: string, tagValue: Json) Json[] {
+    var args = [jsonValue(orgId)]
+    var rest = ""
+    if pluginId != "" {
+        args.push(jsonValue(pluginId))
+        rest = rest + " AND plugin_id = $" + args.length
+    }
+    if resourceTypeId != "" {
+        args.push(jsonValue(resourceTypeId))
+        rest = rest + " AND resource_type_id = $" + args.length
+    }
+    rows := liveResources(db, orgId, rest + " ORDER BY id LIMIT " + (tagKey != "" ? MA_MAX_TAG_SCAN_ROWS : MA_MAX_SELECTED_RESOURCES), args)
+    var matched: Json[] = []
+    for row in rows {
+        if !resourceMatchesSelector(row, pluginId, resourceTypeId, tagKey, tagValue) { continue }
+        matched.push(Json {
+            id: row.text("id"),
+            displayName: row.text("display_name")
+        })
+        if matched.length >= MA_MAX_SELECTED_RESOURCES { break }
+    }
+    return matched
+}
+
+func parseSelectorPart(val: Json, maxLen: number) Json {
+    if !val.exists() || val.kind() == "null" {
+        return Json { ok: true, value: jsonValue(null) }
+    }
+    if val.kind() != "string" {
+        return Json { ok: false }
+    }
+    cleaned := trim(val.asText())
+    if cleaned == "" || len(cleaned) > maxLen {
+        return Json { ok: false }
+    }
+    return Json { ok: true, value: jsonValue(cleaned) }
+}
+
+func validateMetricAlertRuleInput(body: Json) Json {
+    if body.kind() != "object" {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+    if body.get("name").kind() != "string" {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+    name := trim(body.text("name"))
+    if name == "" || len(name) > MA_MAX_NAME_LEN {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+    if body.get("metricKey").kind() != "string" {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+    metricKey := trim(body.text("metricKey"))
+    if metricKey == "" || len(metricKey) > MA_MAX_METRIC_KEY_LEN {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+    if body.get("comparator").kind() != "string" || !includes(maComparators(), body.text("comparator")) {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+    if body.get("threshold").kind() != "number" || !finite(body.num("threshold")) {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+    if body.get("forMinutes").kind() != "number" || !isWholeNumber(body.num("forMinutes")) {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+    forMin := body.num("forMinutes")
+    if forMin < MA_MIN_FOR_MIN || forMin > MA_MAX_FOR_MIN {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+    if body.get("cooldownMinutes").kind() != "number" || !isWholeNumber(body.num("cooldownMinutes")) {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+    coolMin := body.num("cooldownMinutes")
+    if coolMin < MA_MIN_COOLDOWN_MIN || coolMin > MA_MAX_COOLDOWN_MIN {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+    if body.get("enabled").kind() != "boolean" {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+
+    pPlug := parseSelectorPart(body.get("pluginId"), 100)
+    pType := parseSelectorPart(body.get("resourceTypeId"), 100)
+    pTagKey := parseSelectorPart(body.get("tagKey"), MA_MAX_TAG_LEN)
+    pTagVal := parseSelectorPart(body.get("tagValue"), MA_MAX_TAG_LEN)
+    if !pPlug.flag("ok") || !pType.flag("ok") || !pTagKey.flag("ok") || !pTagVal.flag("ok") {
+        return Json { ok: false, error: "Invalid metric alert rule" }
+    }
+
+    return Json {
+        ok: true,
+        value: Json {
+            name,
+            pluginId: pPlug.get("value"),
+            resourceTypeId: pType.get("value"),
+            tagKey: pTagKey.get("value"),
+            tagValue: pTagVal.get("value"),
+            metricKey,
+            comparator: body.text("comparator"),
+            threshold: body.num("threshold"),
+            forMinutes: forMin,
+            cooldownMinutes: coolMin,
+            enabled: body.flag("enabled")
+        }
+    }
+}
+
+func formatMetricAlertRuleWire(rec: Json) Json {
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : unixToIso(rec.num("createdAt"))
+    updatedIso := rec.text("updatedAtIso") != "" ? rec.text("updatedAtIso") : unixToIso(rec.num("updatedAt"))
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        pluginId: textOrNull(rec, "pluginId"),
+        resourceTypeId: textOrNull(rec, "resourceTypeId"),
+        tagKey: textOrNull(rec, "tagKey"),
+        tagValue: textOrNull(rec, "tagValue"),
+        metricKey: rec.text("metricKey"),
+        comparator: rec.text("comparator"),
+        threshold: rec.num("threshold"),
+        forMinutes: rec.num("forMinutes"),
+        cooldownMinutes: rec.num("cooldownMinutes"),
+        enabled: rec.flag("enabled"),
+        lastEvalAt: isoOrNull(rec, "lastEvalAt"),
+        createdAt: createdIso,
+        updatedAt: updatedIso
+    }
+}
+
+func formatMetricAlertEventWire(rec: Json) Json {
+    return Json {
+        id: rec.text("id"),
+        ruleId: rec.text("ruleId"),
+        ruleName: rec.text("ruleName"),
+        resourceId: rec.text("resourceId"),
+        resourceName: rec.text("resourceName"),
+        status: rec.text("status"),
+        observedValue: rec.num("observedValue"),
+        firedAt: rec.text("firedAt"),
+        resolvedAt: isoOrNull(rec, "resolvedAt")
+    }
+}
+
+func metricAlertsRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/metric-alerts",
+            auth: "org",
+            permission: "metric-alerts:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                allRules := inOrder(ctx.db, "metric_alert_rules", "created_at", DOMAIN_METRIC_ALERT_RULES, orgId)
+                firingByRule := dict<number>()
+                for held in rowsOrLog(ctx.db, "[metric-alerts]", "SELECT rule_id, CAST(COUNT(*) AS double precision) AS n FROM metric_alert_events WHERE organization_id = $1 AND status = 'firing' GROUP BY rule_id", [jsonValue(orgId)]) {
+                    firingByRule.put(held.text("rule_id"), held.num("n"))
+                }
+
+                var out: Json[] = []
+                for rule in allRules {
+                    if rule.get("deletedAt").present() { continue }
+                    matched := resolveSelectorResources(
+                        ctx.db,
+                        orgId,
+                        rule.text("pluginId"),
+                        rule.text("resourceTypeId"),
+                        rule.text("tagKey"),
+                        rule.get("tagValue")
+                    )
+                    wire := formatMetricAlertRuleWire(rule).merge(Json {
+                        firingCount: firingByRule.getOr(rule.text("id"), 0),
+                        matchingResourceCount: matched.length
+                    })
+                    out.push(wire)
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/metric-alerts",
+            auth: "org",
+            permission: "metric-alerts:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                validated := validateMetricAlertRuleInput(ctx.bodyJson)
+                if !validated.flag("ok") { return jsonError(400, validated.text("error")) }
+                input := validated.get("value")
+
+                stamp := nowUnix(ctx)
+                nowIso := unixToIso(stamp)
+                ruleId := uuid()
+                actor := actorIdOf(ctx)
+
+                rec := input.merge(Json {
+                    id: ruleId,
+                    lastEvalAt: jsonValue(null),
+                    deletedAt: jsonValue(null),
+                    createdByUserId: actor != "" ? jsonValue(actor) : jsonValue(null),
+                    createdAtIso: nowIso,
+                    updatedAtIso: nowIso
+                })
+                saved := upsertDomainRecord(ctx.db, DOMAIN_METRIC_ALERT_RULES, orgId, ruleId, rec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to create metric alert rule") }
+
+                return httpJson(200, formatMetricAlertRuleWire(saved), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/metric-alerts/events",
+            auth: "org",
+            permission: "metric-alerts:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                ruleIdFilter := trim(ctx.req.queryParam("ruleId"))
+                limitRaw := trim(ctx.req.queryParam("limit"))
+                var limit = 50
+                if limitRaw != "" {
+                    parsed := parseNumber(limitRaw)
+                    if finite(parsed) && parsed > 0 {
+                        limit = clamp(floor(parsed), 1, 200)
+                    }
+                }
+
+                var values: Json[] = []
+                if ruleIdFilter != "" { values.push(jsonValue(ruleIdFilter)) }
+                var out: Json[] = []
+                for ev in listNewestRecords(ctx.db, DOMAIN_METRIC_ALERT_EVENTS, orgId, ruleIdFilter != "" ? "t.rule_id = $2" : "", values, "fired_at", limit) {
+                    out.push(formatMetricAlertEventWire(ev))
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/metric-alerts/metric-keys",
+            auth: "org",
+            permission: "metric-alerts:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pluginFilter := trim(ctx.req.queryParam("pluginId"))
+                typeFilter := trim(ctx.req.queryParam("resourceTypeId"))
+                var args = [jsonValue(orgId), jsonValue(isoFromMillis(currentMillis(ctx.services) - 7 * 86400000))]
+                var where = "organization_id = $1 AND ts > $2"
+                if pluginFilter != "" {
+                    args.push(jsonValue(pluginFilter))
+                    where = where + " AND plugin_id = $" + args.length
+                }
+                if typeFilter != "" {
+                    args.push(jsonValue(typeFilter))
+                    where = where + " AND resource_type_id = $" + args.length
+                }
+                var out: Json[] = []
+                for row in rowsOrLog(ctx.db, "[metric-alerts] series", "SELECT series_label, MIN(unit) AS unit, CAST(COUNT(DISTINCT resource_id) AS double precision) AS held FROM metric_points_raw WHERE " + where + " GROUP BY series_label ORDER BY series_label", args) {
+                    out.push(Json { label: row.text("series_label"), unit: row.text("unit"), resourceCount: row.num("held") })
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/metric-alerts/selector-options",
+            auth: "org",
+            permission: "metric-alerts:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                byPlugin := dict<string[]>()
+                for row in rowsOrLog(ctx.db, "[metric-alerts] kinds", "SELECT DISTINCT plugin_id, resource_type_id FROM resources WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY plugin_id, resource_type_id", [jsonValue(orgId)]) {
+                    var kinds = byPlugin.getOr(row.text("plugin_id"), [])
+                    kinds.push(row.text("resource_type_id"))
+                    byPlugin.put(row.text("plugin_id"), kinds)
+                }
+                var plugins: Json[] = []
+                for pId in byPlugin.keys() { plugins.push(Json { pluginId: pId, resourceTypeIds: byPlugin.getOr(pId, []) }) }
+
+                // The newest resources are enough to know which tags are in use.
+                seenTagKeys := dict<bool>()
+                for row in liveResources(ctx.db, orgId, " ORDER BY updated_at DESC LIMIT 2000", [jsonValue(orgId)]) {
+                    for tk in tagsOf(parseJsonColumn(row.text("outputs_json")).merge(parseJsonColumn(row.text("fields_json")))).keys() { seenTagKeys.put(tk, true) }
+                }
+                settings := getDomainRecord(ctx.db, DOMAIN_TAG_KEY_SETTINGS, orgId, "settings")
+                var preferredTagKeys: string[] = []
+                for key in settings.rows("preferred") { if seenTagKeys.has(key.asText()) { preferredTagKeys.push(key.asText()) } }
+                var tagKeys = slice(preferredTagKeys, 0, preferredTagKeys.length)
+                for tk in sorted(seenTagKeys.keys(), compareLabels) {
+                    if !includes(preferredTagKeys, tk) && !hiddenTagKey(tk, settings.rows("hidden")) { tagKeys.push(tk) }
+                }
+                return httpJson(200, Json {
+                    plugins,
+                    tagKeys,
+                    preferredTagKeys
+                }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/metric-alerts/selector-preview",
+            auth: "org",
+            permission: "metric-alerts:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rawPlug := ctx.req.queryParam("pluginId")
+                rawType := ctx.req.queryParam("resourceTypeId")
+                rawTagKey := ctx.req.queryParam("tagKey")
+                rawTagVal := ctx.req.queryParam("tagValue")
+
+                plug := trim(rawPlug)
+                rType := trim(rawType)
+                tKey := trim(rawTagKey)
+                tVal := trim(rawTagVal)
+
+                if len(plug) > 100 || len(rType) > 100 || len(tKey) > MA_MAX_TAG_LEN || len(tVal) > MA_MAX_TAG_LEN {
+                    return jsonError(400, "Invalid selector")
+                }
+
+                matched := resolveSelectorResources(
+                    ctx.db,
+                    orgId,
+                    plug,
+                    rType,
+                    tKey,
+                    tVal != "" ? jsonValue(tVal) : jsonValue(null)
+                )
+                var sampleNames: string[] = []
+                for r in matched {
+                    if sampleNames.length >= 10 { break }
+                    sampleNames.push(r.text("displayName"))
+                }
+                return httpJson(200, Json {
+                    matchingResourceCount: matched.length,
+                    sampleResourceNames: sampleNames
+                }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/metric-alerts/:id",
+            auth: "org",
+            permission: "metric-alerts:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                ruleId := paramOf(ctx, "id")
+                rec := getDomainRecord(ctx.db, DOMAIN_METRIC_ALERT_RULES, orgId, ruleId)
+                if rec.text("id") == "" || rec.get("deletedAt").present() {
+                    return jsonError(404, "Not found")
+                }
+                return httpJson(200, formatMetricAlertRuleWire(rec), Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/metric-alerts/:id",
+            auth: "org",
+            permission: "metric-alerts:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                ruleId := paramOf(ctx, "id")
+                validated := validateMetricAlertRuleInput(ctx.bodyJson)
+                if !validated.flag("ok") { return jsonError(400, validated.text("error")) }
+                input := validated.get("value")
+
+                existing := getDomainRecord(ctx.db, DOMAIN_METRIC_ALERT_RULES, orgId, ruleId)
+                if existing.text("id") == "" || existing.get("deletedAt").present() {
+                    return jsonError(404, "Not found")
+                }
+
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOMAIN_METRIC_ALERT_RULES, orgId, ruleId, input, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to update metric alert rule") }
+
+                return httpJson(200, formatMetricAlertRuleWire(getDomainRecord(ctx.db, DOMAIN_METRIC_ALERT_RULES, orgId, ruleId)), Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/metric-alerts/:id",
+            auth: "org",
+            permission: "metric-alerts:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                ruleId := paramOf(ctx, "id")
+                now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+                gone := findRow(ctx.db, "UPDATE metric_alert_rules SET deleted_at = $1, enabled = FALSE, updated_at = $1 WHERE id = $2 AND organization_id = $3 AND deleted_at IS NULL RETURNING id", [now, jsonValue(ruleId), jsonValue(orgId)])
+                if gone.problem != "" { return jsonError(500, "Failed to delete metric alert rule") }
+                if !gone.row.present() { return jsonError(404, "Not found") }
+                // What it still had firing ends with it, and nobody is told.
+                match sqlExec(ctx.db, "UPDATE metric_alert_events SET status = 'resolved', resolved_at = $1 WHERE rule_id = $2 AND status = 'firing'", [now, jsonValue(ruleId)]) {
+                    ok(_) => {},
+                    err(e) => eprintln("Alerts of a deleted rule: " + e.message),
+                }
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 6: Log Workspaces (5 routes)
+// ============================================================================
+
+func logStreamKey(sel: Json) string {
+    return sel.text("accountId") + ":" + sel.text("parentResourceId") + ":" + sel.text("resourceId") + ":" + sel.text("container")
+}
+
+func readLogSelectors(raw: Json) Json {
+    if raw.kind() != "array" {
+        return Json { ok: false, error: "resources must be an array" }
+    }
+    var out: Json[] = []
+    for entry in raw.list() {
+        if entry.kind() != "object" {
+            return Json { ok: false, error: "each resource must be an object" }
+        }
+        for key in ["resourceId", "accountId", "pluginId", "resourceTypeId"] {
+            if entry.get(key).kind() != "string" || entry.text(key) == "" {
+                return Json { ok: false, error: "each resource needs a string " + key }
+            }
+        }
+        if entry.get("container").exists() && entry.get("container").kind() != "string" {
+            return Json { ok: false, error: "container must be a string when present" }
+        }
+        if entry.get("parentResourceId").exists() && entry.get("parentResourceId").kind() != "string" {
+            return Json { ok: false, error: "parentResourceId must be a string when present" }
+        }
+        var clean = Json {
+            resourceId: entry.text("resourceId"),
+            accountId: entry.text("accountId"),
+            pluginId: entry.text("pluginId"),
+            resourceTypeId: entry.text("resourceTypeId")
+        }
+        if entry.text("parentResourceId") != "" {
+            clean = clean.set("parentResourceId", jsonValue(entry.text("parentResourceId")))
+        }
+        if entry.text("container") != "" {
+            clean = clean.set("container", jsonValue(entry.text("container")))
+        }
+        out.push(clean)
+    }
+    return Json { ok: true, selectors: out }
+}
+
+func hasCatastrophicRegexShape(pat: string) bool {
+    // Detect repeating quantifier applied to a group containing a quantifier or alternation.
+    var sawQuant: bool[] = [false]
+    var sawAlt: bool[] = [false]
+    var depth = 0
+    var inClass = false
+    var i = 0
+    n := len(pat)
+    for i < n {
+        ch := substring(pat, i, i + 1)
+        if ch == "\\" {
+            i = i + 2
+            continue
+        }
+        if inClass {
+            if ch == "]" { inClass = false }
+            i = i + 1
+            continue
+        }
+        if ch == "[" {
+            inClass = true
+            i = i + 1
+            continue
+        }
+        if ch == "(" {
+            depth = depth + 1
+            sawQuant.push(false)
+            sawAlt.push(false)
+            i = i + 1
+            if i < n && substring(pat, i, i + 1) == "?" {
+                // Skip non-capturing/lookaround group prefix so '?' is not counted as quantifier
+                i = i + 1
+                if i < n {
+                    c2 := substring(pat, i, i + 1)
+                    if c2 == ":" || c2 == "=" || c2 == "!" {
+                        i = i + 1
+                    } else if c2 == "<" {
+                        i = i + 1
+                        if i < n && (substring(pat, i, i + 1) == "=" || substring(pat, i, i + 1) == "!") {
+                            i = i + 1
+                        } else {
+                            for i < n && substring(pat, i, i + 1) != ">" {
+                                i = i + 1
+                            }
+                            if i < n { i = i + 1 }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if ch == ")" {
+            var innerQ = false
+            var innerA = false
+            if depth > 0 {
+                innerQ = sawQuant.popOr(false)
+                innerA = sawAlt.popOr(false)
+                depth = depth - 1
+            } else {
+                innerQ = sawQuant[0]
+                innerA = sawAlt[0]
+                sawQuant[0] = false
+                sawAlt[0] = false
+            }
+            // Check if followed by a repeating quantifier (*, +, {m,n} with n > 1)
+            nextIdx := i + 1
+            var hasAnyQ = false
+            var repeats = false
+            var advance = 1
+            if nextIdx < n {
+                qCh := substring(pat, nextIdx, nextIdx + 1)
+                if qCh == "*" || qCh == "+" {
+                    hasAnyQ = true
+                    repeats = true
+                    advance = 2
+                } else if qCh == "?" {
+                    hasAnyQ = true
+                    repeats = false
+                    advance = 2
+                } else if qCh == "{" {
+                    closeBrace := indexOf(substring(pat, nextIdx, n), "}")
+                    if closeBrace > 1 {
+                        bodyQ := substring(pat, nextIdx + 1, nextIdx + closeBrace)
+                        if testPattern("^[0-9]+(,[0-9]*)?$", "", bodyQ) {
+                            hasAnyQ = true
+                            advance = closeBrace + 2
+                            comma := indexOf(bodyQ, ",")
+                            if comma < 0 {
+                                repeats = parseNumber(bodyQ) > 1
+                            } else {
+                                hiStr := substring(bodyQ, comma + 1, len(bodyQ))
+                                repeats = hiStr == "" || parseNumber(hiStr) > 1
+                            }
+                        }
+                    }
+                }
+            }
+            if repeats && (innerQ || innerA) { return true }
+            sawQuant[depth] = sawQuant[depth] || innerQ || hasAnyQ
+            sawAlt[depth] = sawAlt[depth] || innerA
+            i = i + advance
+            continue
+        }
+        if ch == "|" {
+            sawAlt[depth] = true
+            i = i + 1
+            continue
+        }
+        if ch == "*" || ch == "+" || ch == "?" {
+            sawQuant[depth] = true
+            i = i + 1
+            continue
+        }
+        if ch == "{" {
+            closeBrace := indexOf(substring(pat, i, n), "}")
+            if closeBrace > 1 {
+                bodyQ := substring(pat, i + 1, i + closeBrace)
+                if testPattern("^[0-9]+(,[0-9]*)?$", "", bodyQ) {
+                    sawQuant[depth] = true
+                    i = i + closeBrace + 1
+                    continue
+                }
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+func validateLogSearchExpression(expression: string) Json {
+    expr := trim(expression)
+    if expr == "" {
+        return Json { ok: true, matchAll: true }
+    }
+    if startsWith(expr, "/") && len(expr) >= 3 {
+        var pat = ""
+        var flags = ""
+        if endsWith(expr, "/i") && len(expr) >= 4 {
+            pat = substring(expr, 1, len(expr) - 2)
+            flags = "i"
+        } else if endsWith(expr, "/") {
+            pat = substring(expr, 1, len(expr) - 1)
+            flags = ""
+        }
+        if pat != "" {
+            if len(pat) > LW_MAX_SEARCH_LEN {
+                return Json { ok: false, error: "Invalid regex: pattern must be at most " + LW_MAX_SEARCH_LEN + " characters" }
+            }
+            if hasCatastrophicRegexShape(pat) {
+                return Json {
+                    ok: false,
+                    error: "Invalid regex: a repeated group containing a quantifier or alternation (e.g. `(a+)+`, `(a?){20}`, `(a|aa)*`) can backtrack catastrophically and is not supported"
+                }
+            }
+            regErr := patternError(pat, flags)
+            if regErr != "" {
+                return Json { ok: false, error: "Invalid regex: " + regErr }
+            }
+            return Json { ok: true, matchAll: false }
+        }
+    }
+    // Check if non-empty terms exist
+    cleanedTerms := replace(expr, "\"", "")
+    if trim(cleanedTerms) == "" {
+        return Json { ok: true, matchAll: true }
+    }
+    return Json { ok: true, matchAll: false }
+}
+
+func validateLogWorkspaceInput(nameRaw: string, selectors: Json[], search: string, alertEnabled: bool) string {
+    name := trim(nameRaw)
+    if name == "" { return "Name is required" }
+    if len(name) > LW_MAX_NAME_LEN {
+        return "Name must be at most " + LW_MAX_NAME_LEN + " characters"
+    }
+    if selectors.length == 0 { return "Add at least one resource to tail" }
+    if selectors.length > LW_MAX_RESOURCES_PER_QUERY {
+        return "A query can tail at most " + LW_MAX_RESOURCES_PER_QUERY + " resources"
+    }
+    seen := dict<bool>()
+    for sel in selectors {
+        if sel.text("resourceId") == "" || sel.text("accountId") == "" || sel.text("pluginId") == "" || sel.text("resourceTypeId") == "" {
+            return "Each resource needs resourceId, accountId, pluginId and resourceTypeId"
+        }
+        k := logStreamKey(sel)
+        if seen.has(k) { return "The same resource/container is listed twice" }
+        seen.put(k, true)
+    }
+    if len(search) > LW_MAX_SEARCH_LEN {
+        return "Search expression must be at most " + LW_MAX_SEARCH_LEN + " characters"
+    }
+    searchRes := validateLogSearchExpression(search)
+    if !searchRes.flag("ok") { return searchRes.text("error") }
+    if alertEnabled && searchRes.flag("matchAll") {
+        return "Alerting requires a non-empty search expression; an empty query matches every line"
+    }
+    return ""
+}
+
+func verifyLogSelectorsResolve(db: SqlDb, orgId: string, selectors: Json[]) Json {
+    for sel in selectors {
+        anchorId := sel.text("parentResourceId") != "" ? sel.text("parentResourceId") : sel.text("resourceId")
+        row := loadLiveResourceById(db, orgId, anchorId)
+        if row.text("id") == "" {
+            return Json { ok: false, status: 404, error: "Resource " + anchorId + " was not found in this organization" }
+        }
+        if row.text("account_id") != sel.text("accountId") {
+            return Json { ok: false, status: 400, error: "Resource " + anchorId + " does not belong to that account" }
+        }
+    }
+    return Json { ok: true }
+}
+
+func formatLogWorkspaceWire(rec: Json) Json {
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : unixToIso(rec.num("createdAt"))
+    updatedIso := rec.text("updatedAtIso") != "" ? rec.text("updatedAtIso") : unixToIso(rec.num("updatedAt"))
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        resources: rec.rows("resources"),
+        search: rec.text("search"),
+        alertEnabled: rec.flag("alertEnabled"),
+        lastEvalAt: isoOrNull(rec, "lastEvalAt"),
+        lastMatchAt: isoOrNull(rec, "lastMatchAt"),
+        lastAlertedAt: isoOrNull(rec, "lastAlertedAt"),
+        lastEvalError: textOrNull(rec, "lastEvalError"),
+        lastMatchSample: textOrNull(rec, "lastMatchSample"),
+        createdAt: createdIso,
+        updatedAt: updatedIso
+    }
+}
+
+func decryptAccountCreds(ctx: RouteContext, orgId: string, accRow: Json) Json {
+    ct := accRow.text("credentials_ciphertext")
+    iv := accRow.text("credentials_iv")
+    if ct == "" || iv == "" || ctx.services.encryptionKey == "" {
+        return Json {}
+    }
+    aad := buildAad("account", accRow.text("id"), "credentials")
+    return match decrypt(ct, iv, ctx.services.encryptionKey, aad) {
+        err(_) => Json {},
+        ok(plain) => {
+            parsed := readJson(plain)
+            return parsed.kind() == "object" ? parsed : Json {}
+        },
+    }
+}
+
+func logWorkspacesRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/log-workspaces",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rows := inOrder(ctx.db, "log_workspace_queries", "created_at", DOMAIN_LOG_WORKSPACES, orgId)
+                var queries: Json[] = []
+                for row in rows {
+                    queries.push(formatLogWorkspaceWire(row))
+                }
+                return httpJson(200, Json { queries }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/log-workspaces/resources",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                accRows := loadOrgAccounts(ctx.db, orgId)
+                resRows := loadLiveResources(ctx.db, orgId)
+                var out: Json[] = []
+
+                for acc in accRows {
+                    if out.length >= LW_MAX_DISCOVERY_RESULTS { break }
+                    plug := resolvePlugin(ctx, acc.text("plugin_id"))
+                    if plug == null { continue }
+                    creds := decryptAccountCreds(ctx, orgId, acc)
+                    var clientVal: PluginClient | null = null
+                    match plug {
+                        plugin: Plugin => {
+                            held := freshCredentials(ctx.services, orgId, acc.text("id"), plugin.manifest, creds)
+                            clientVal = held.problem == "" ? clientOf(ctx.services, acc.text("id"), plugin, held.credentials, false) : null
+                        },
+                        _ => {},
+                    }
+                    match clientVal {
+                        null => {},
+                        client: PluginClient => {
+                            if client.getLogs == null {
+                                // Account plugin does not implement getLogs
+                            } else {
+                                for r in resRows {
+                                    if out.length >= LW_MAX_DISCOVERY_RESULTS { break }
+                                    if r.text("account_id") != acc.text("id") { continue }
+                                    if r.text("resource_type_id") == "__account__" { continue }
+                                    instance := Json {
+                                        id: r.text("id"),
+                                        pluginId: acc.text("plugin_id"),
+                                        resourceTypeId: r.text("resource_type_id"),
+                                        accountId: acc.text("id"),
+                                        displayName: r.text("display_name"),
+                                        fields: parseJsonColumn(r.text("fields_json")),
+                                        resolvedOutputs: parseJsonColumn(r.text("outputs_json")),
+                                        secretStates: [],
+                                        externalId: r.text("external_id"),
+                                        createdAt: "",
+                                        updatedAt: ""
+                                    }
+                                    detail := replyJson(client.renderDetail(instance))
+                                    logsCap := detail.get("logs")
+                                    if logsCap.present() && (logsCap.kind() != "boolean" || logsCap.asBool()) {
+                                        out.push(Json {
+                                            resourceId: r.text("id"),
+                                            accountId: acc.text("id"),
+                                            accountName: acc.text("display_name"),
+                                            pluginId: acc.text("plugin_id"),
+                                            resourceTypeId: r.text("resource_type_id"),
+                                            displayName: r.text("display_name")
+                                        })
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+                return httpJson(200, Json { resources: sortJsonByTextAsc(out, "displayName") }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/log-workspaces",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                bodyCheck := requireObjectBody(ctx)
+                if !bodyCheck.flag("ok") { return jsonError(400, bodyCheck.text("error")) }
+                body := ctx.bodyJson
+
+                if body.get("name").kind() != "string" {
+                    return jsonError(400, "name is required")
+                }
+                if body.get("search").kind() != "string" {
+                    return jsonError(400, "search must be a string")
+                }
+                selRes := readLogSelectors(body.get("resources"))
+                if !selRes.flag("ok") { return jsonError(400, selRes.text("error")) }
+                if body.get("alertEnabled").exists() && body.get("alertEnabled").kind() != "boolean" {
+                    return jsonError(400, "alertEnabled must be a boolean")
+                }
+
+                selectors := selRes.rows("selectors")
+                search := body.text("search")
+                alertEnabled := body.get("alertEnabled").kind() == "boolean" ? body.flag("alertEnabled") : false
+                valErr := validateLogWorkspaceInput(body.text("name"), selectors, search, alertEnabled)
+                if valErr != "" { return jsonError(400, valErr) }
+
+                resolveRes := verifyLogSelectorsResolve(ctx.db, orgId, selectors)
+                if !resolveRes.flag("ok") {
+                    return jsonError(resolveRes.num("status"), resolveRes.text("error"))
+                }
+
+                name := trim(body.text("name"))
+                existing := listDomainRecords(ctx.db, DOMAIN_LOG_WORKSPACES, orgId)
+                for other in existing {
+                    if other.text("name") == name {
+                        return jsonError(409, "A saved query with this name already exists. Pick another name or update it")
+                    }
+                }
+                if existing.length >= LW_MAX_PER_ORG {
+                    return jsonError(400, "Organizations are limited to " + LW_MAX_PER_ORG + " saved log queries")
+                }
+
+                stamp := nowUnix(ctx)
+                nowIso := unixToIso(stamp)
+                queryId := uuid()
+                actor := actorIdOf(ctx)
+
+                rec := Json {
+                    id: queryId,
+                    name,
+                    resources: selectors,
+                    search,
+                    alertEnabled,
+                    nextEvalAt: alertEnabled ? jsonValue(nowIso) : jsonValue(null),
+                    lastEvalAt: jsonValue(null),
+                    lastMatchAt: jsonValue(null),
+                    lastAlertedAt: jsonValue(null),
+                    lastEvalError: jsonValue(null),
+                    lastMatchSample: jsonValue(null),
+                    createdByUserId: actor != "" ? jsonValue(actor) : jsonValue(null),
+                    createdAtIso: nowIso,
+                    updatedAtIso: nowIso
+                }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_LOG_WORKSPACES, orgId, queryId, rec, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Saved query operation failed") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "log_workspace_query.create", "log_workspace_query", queryId, Json {
+                    name,
+                    resourceCount: selectors.length,
+                    alertEnabled
+                })
+                return httpJson(201, formatLogWorkspaceWire(saved), Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/log-workspaces/:queryId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                queryId := paramOf(ctx, "queryId")
+                bodyCheck := requireObjectBody(ctx)
+                if !bodyCheck.flag("ok") { return jsonError(400, bodyCheck.text("error")) }
+                body := ctx.bodyJson
+
+                var patchKeys: string[] = []
+                var hasName = false
+                var hasSearch = false
+                var hasResources = false
+                var hasAlert = false
+                var nextSelectors: Json[] = []
+
+                if body.get("name").exists() {
+                    if body.get("name").kind() != "string" { return jsonError(400, "name must be a string") }
+                    hasName = true
+                    patchKeys.push("name")
+                }
+                if body.get("search").exists() {
+                    if body.get("search").kind() != "string" { return jsonError(400, "search must be a string") }
+                    hasSearch = true
+                    patchKeys.push("search")
+                }
+                if body.get("resources").exists() {
+                    selRes := readLogSelectors(body.get("resources"))
+                    if !selRes.flag("ok") { return jsonError(400, selRes.text("error")) }
+                    hasResources = true
+                    nextSelectors = selRes.rows("selectors")
+                    patchKeys.push("resources")
+                }
+                if body.get("alertEnabled").exists() {
+                    if body.get("alertEnabled").kind() != "boolean" { return jsonError(400, "alertEnabled must be a boolean") }
+                    hasAlert = true
+                    patchKeys.push("alertEnabled")
+                }
+                if patchKeys.length == 0 { return jsonError(400, "No changes supplied") }
+
+                existing := getDomainRecord(ctx.db, DOMAIN_LOG_WORKSPACES, orgId, queryId)
+                if existing.text("id") == "" { return jsonError(404, "Saved query not found") }
+
+                finalName := hasName ? trim(body.text("name")) : existing.text("name")
+                finalResources := hasResources ? nextSelectors : existing.rows("resources")
+                finalSearch := hasSearch ? body.text("search") : existing.text("search")
+                finalAlert := hasAlert ? body.flag("alertEnabled") : existing.flag("alertEnabled")
+
+                valErr := validateLogWorkspaceInput(finalName, finalResources, finalSearch, finalAlert)
+                if valErr != "" { return jsonError(400, valErr) }
+
+                if hasResources {
+                    resolveRes := verifyLogSelectorsResolve(ctx.db, orgId, finalResources)
+                    if !resolveRes.flag("ok") {
+                        return jsonError(resolveRes.num("status"), resolveRes.text("error"))
+                    }
+                }
+
+                for other in listDomainRecords(ctx.db, DOMAIN_LOG_WORKSPACES, orgId) {
+                    if other.text("id") != queryId && other.text("name") == finalName {
+                        return jsonError(409, "A saved query with this name already exists. Pick another name or update it")
+                    }
+                }
+
+                stamp := nowUnix(ctx)
+                nowIso := unixToIso(stamp)
+                queryChanged := hasResources || hasSearch
+                alertTurnedOn := finalAlert && !existing.flag("alertEnabled")
+
+                var updated = Json {
+                    name: finalName,
+                    resources: finalResources,
+                    search: finalSearch,
+                    alertEnabled: finalAlert
+                }
+                if !finalAlert {
+                    updated = updated.set("nextEvalAt", jsonValue(null))
+                } else if queryChanged || alertTurnedOn {
+                    updated = updated.set("nextEvalAt", jsonValue(nowIso))
+                }
+                if queryChanged {
+                    updated = updated.merge(Json {
+                        lastEvalError: jsonValue(null),
+                        lastMatchSample: jsonValue(null),
+                        lastMatchAt: jsonValue(null),
+                        lastEvalAt: jsonValue(null)
+                    })
+                }
+
+                saved := upsertDomainRecord(ctx.db, DOMAIN_LOG_WORKSPACES, orgId, queryId, updated, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Saved query operation failed") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "log_workspace_query.update", "log_workspace_query", queryId, Json {
+                    name: finalName,
+                    patch: patchKeys
+                })
+                return httpJson(200, formatLogWorkspaceWire(getDomainRecord(ctx.db, DOMAIN_LOG_WORKSPACES, orgId, queryId)), Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/log-workspaces/:queryId",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                queryId := paramOf(ctx, "queryId")
+                existing := getDomainRecord(ctx.db, DOMAIN_LOG_WORKSPACES, orgId, queryId)
+                if existing.text("id") == "" { return jsonError(404, "Saved query not found") }
+                deleted := deleteDomainRecord(ctx.db, DOMAIN_LOG_WORKSPACES, orgId, queryId)
+                if !deleted { return jsonError(404, "Saved query not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "log_workspace_query.delete", "log_workspace_query", queryId, Json {
+                    name: existing.text("name")
+                })
+                return httpReply(204, Json {}, "")
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// Domain export
+// ============================================================================
+
+export func wave4_monitors_slosDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, probesRoutes())
+    routes = appendRoutes(routes, heartbeatsRoutes())
+    routes = appendRoutes(routes, queryMonitorsRoutes())
+    routes = appendRoutes(routes, slosRoutes())
+    routes = appendRoutes(routes, metricAlertsRoutes())
+    routes = appendRoutes(routes, logWorkspacesRoutes())
+    return Domain { name: "wave4_monitors_slos", routes }
+}

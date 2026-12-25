@@ -1,0 +1,106 @@
+import { readJson, jsonValue } from "std/json"
+import { startsWith, stripPrefix } from "std/str"
+import { now, isoFromMillis } from "std/time"
+
+export func statusPageUrl() string {
+    return "https://status.boat.dev"
+}
+
+export func mapComponent(name: string) Json {
+    if name == "Box Dashboard" { return jsonValue(null) }
+    if name == "Ascii API" {
+        return Json { services: ["API"], providerWide: true }
+    }
+    if startsWith(name, "Box Stop + Resume") {
+        return Json { services: ["Stop and resume"], resourceTypes: ["sandbox"] }
+    }
+    if name == "Box Fork" {
+        return Json { services: ["Fork"], resourceTypes: ["sandbox"] }
+    }
+    if name == "Box SSH" {
+        return Json { services: ["SSH"], resourceTypes: ["sandbox"] }
+    }
+    if name == "Box Desktop Streaming" {
+        return Json { services: ["Desktop streaming"], resourceTypes: ["sandbox"] }
+    }
+    if name == "Box Creation" {
+        return Json { services: ["Sandbox creation"], resourceTypes: ["sandbox"] }
+    }
+    return Json { services: [stripPrefix(name, "Box ")] }
+}
+
+func announcementImpact(severity: string) string {
+    if severity == "critical" { return "critical" }
+    if severity == "warning" { return "minor" }
+    return ""
+}
+
+export func parseStatusFeed(body: string) Json {
+    doc := readJson(body)
+    if doc.kind() != "object" || doc.get("components").kind() != "array" {
+        return Json { ok: false, incidents: [], error: "boat status feed: no components list" }
+    }
+    checkedAt := doc.get("checkedAt").kind() == "string" && doc.text("checkedAt") != ""
+        ? doc.text("checkedAt")
+        : isoFromMillis(now())
+    var incidents: Json[] = []
+
+    for c in doc.rows("components") {
+        if c.kind() != "object" { continue }
+        name := c.get("name").kind() == "string" ? c.text("name") : ""
+        status := c.get("status").kind() == "string" ? c.text("status") : ""
+        if name == "" || status == "operational" || status == "unknown" { continue }
+        mapping := mapComponent(name)
+        if !mapping.present() || mapping.kind() != "object" { continue }
+        message := c.get("message").kind() == "string" ? c.text("message") : ""
+        cChecked := c.get("checkedAt").kind() == "string" && c.text("checkedAt") != "" ? c.text("checkedAt") : checkedAt
+        services := mapping.get("services").kind() == "array" ? mapping.get("services") : jsonValue([name])
+        var item = Json {
+            externalId: "component:" + name,
+            title: name + ": " + (status == "degraded" ? "degraded" : "outage"),
+            state: "investigating",
+            impact: status == "degraded" ? "minor" : "major",
+            url: statusPageUrl(),
+            startedAt: cChecked,
+            lastUpdateAt: cChecked,
+            regions: [],
+            services,
+            providerWide: mapping.flag("providerWide")
+        }
+        if message != "" {
+            item = item.set("lastUpdateText", jsonValue(message))
+        }
+        if mapping.get("resourceTypes").kind() == "array" {
+            item = item.set("resourceTypes", mapping.get("resourceTypes"))
+        }
+        incidents.push(item)
+    }
+
+    for a in doc.rows("announcements") {
+        if a.kind() != "object" { continue }
+        title := a.get("title").kind() == "string" ? a.text("title") : ""
+        severity := a.get("severity").kind() == "string" ? a.text("severity") : ""
+        impact := announcementImpact(severity)
+        if title == "" || impact == "" { continue }
+        createdAt := a.get("createdAt").kind() == "string" && a.text("createdAt") != "" ? a.text("createdAt") : checkedAt
+        text := a.get("body").kind() == "string" ? a.text("body") : ""
+        var item = Json {
+            externalId: "announcement:" + createdAt + ":" + title,
+            title,
+            state: "identified",
+            impact,
+            url: statusPageUrl(),
+            startedAt: createdAt,
+            lastUpdateAt: createdAt,
+            regions: [],
+            services: [],
+            providerWide: true
+        }
+        if text != "" {
+            item = item.set("lastUpdateText", jsonValue(text))
+        }
+        incidents.push(item)
+    }
+
+    return Json { ok: true, incidents, error: "" }
+}

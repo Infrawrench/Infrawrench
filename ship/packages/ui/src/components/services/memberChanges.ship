@@ -1,0 +1,96 @@
+import { readJson, jsonValue } from "std/json"
+import { sorted, unique, map, chunk, filter } from "std/collections"
+import { compareLabels } from "std/intl"
+import { serviceLimits } from "./definitions"
+
+func tagValues(tag: Json) string[] {
+    var values: string[] = []
+    if tag.text("defaultValue") != "" { values.push(tag.text("defaultValue")) }
+    for rule in tag.rows("rules") {
+        if rule.text("kind") == "value" && rule.text("value") != "" { values.push(rule.text("value")) }
+        for allocation in rule.rows("allocations") {
+            if allocation.text("value") != "" { values.push(allocation.text("value")) }
+        }
+    }
+    for currency in tag.get("status").get("stats").rows("currencies") {
+        for item in currency.rows("topValues") { values.push(item.text("value")) }
+    }
+    return sorted(unique(values),(a: string,b: string) => compareLabels(a,b))
+}
+
+export func virtualTags(raw: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    var tags: Json[] = []
+    for tag in data.list() {
+        tags.push(Json { key: tag.get("key"), name: tag.get("name"), values: tagValues(tag) })
+    }
+    return jsonValue(tags).encode()
+}
+
+// Preserve each original row for retry. A partially successful batch must
+// never repeat already accepted additions or drop unrelated pending changes.
+export func membershipWrites(raw: string) string {
+    changes := readJson(raw).list()
+    var writes: Json[] = []
+    additions := filter(changes,(row: Json) => row.text("action") == "add")
+    for batch in chunk(additions,serviceLimits().num("maxMembersPerRequest")) {
+        resourceIds := map(batch,(item: Json) => item.text("id"))
+        writes.push(Json { method: "POST", body: Json { resourceIds }, changes: batch })
+    }
+    for action in ["drop","restore"] {
+        for row in changes {
+            if row.text("action") != action { continue }
+            writes.push(Json { method: "DELETE", id: row.get("id"), restore: action == "restore", changes: [row] })
+        }
+    }
+    return Json { writes }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { concat } from "std/collections"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func membership_retries_retain_original_row_for_every_failed_operation() {
+        batchSize := serviceLimits().num("maxMembersPerRequest")
+        var added: Json[] = []
+        var i = 0
+        for i < batchSize + 3 {
+            added.push(Json {
+                id: "id/" + i,
+                displayName: "host " + i,
+                action: "add"
+            })
+            i = i + 1
+        }
+        dropRow := Json { id: "decommission", action: "drop" }
+        restoreRow := Json { id: "recover", action: "restore" }
+        allChanges := concat(concat([restoreRow], added), [dropRow])
+
+        writes := readJson(membershipWrites(jsonValue(allChanges).encode())).rows("writes")
+        methods := map(writes, (w: Json) => w.text("method"))
+        assertEq(methods, ["POST", "POST", "DELETE", "DELETE"])
+        assertEq(writes[0].rows("changes").length, batchSize)
+
+        var tailRows: Json[] = []
+        var tailIds: string[] = []
+        var j = batchSize
+        for j < added.length {
+            tailRows.push(added[j])
+            tailIds.push(added[j].text("id"))
+            j = j + 1
+        }
+        assert(writes[1].get("body").equivalent(Json { resourceIds: tailIds }))
+        assert(writes[1].get("changes").equivalent(jsonValue(tailRows)))
+        assertEq(writes[2].text("id"), "decommission")
+        assertEq(writes[2].flag("restore"), false)
+        assertEq(writes[3].text("id"), "recover")
+        assertEq(writes[3].flag("restore"), true)
+
+        retryInput := concat(writes[1].rows("changes"), writes[3].rows("changes"))
+        retried := readJson(membershipWrites(jsonValue(retryInput).encode())).rows("writes")
+        assert(jsonValue(retried).equivalent(jsonValue([writes[1], writes[3]])))
+    }
+}

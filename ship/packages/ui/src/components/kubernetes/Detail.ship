@@ -1,0 +1,159 @@
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { downloadText } from "std/dialog"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+import { drawEfficiency, efficiencyModel, efficiencyPath, efficiencyAction, editorPayload, runReport } from "./model"
+import { CategoryChoices, UsageResults } from "./Results"
+
+func saveCsv(name: string, result: string, periods: bool) string {
+    data := setText(jsonSet("{}","result",result),"name",name)
+    file := efficiencyModel("export",jsonSet(data,"perPeriod",periods ? "true" : "false"))
+    if jsonField(file,"error") != "" { return jsonField(file,"error") }
+    if !downloadText(jsonField(file,"name"),jsonField(file,"body")) { return "Couldn’t save the report." }
+    return ""
+}
+
+export func EfficiencyDetail(org: string, token: string, id: string, scope: string, revision: number, back: () => void, modal: (data: string) => void) {
+    var owner = ""
+    var saved = -1
+    var loaded = ""
+    var reload = 0
+    var reading = false
+    var report = ""
+    var result = ""
+    var view = ""
+    var selection = ""
+    var currency = ""
+    var issue = ""
+    var exportMode = ""
+    var exporting = false
+    var painted = ""
+    var drawId = 0
+    if scope != owner {
+        owner = scope
+        report = ""
+        result = ""
+        view = ""
+        currency = ""
+        exportMode = ""
+        exporting = false
+        saved = -1
+    }
+    if saved != revision {
+        saved = revision
+        selection = ""
+        reload = reload + 1
+    }
+    version := scope + "/" + revision + "/" + reload
+    if loaded != version {
+        ticket := version
+        filter := selection
+        loaded = ticket
+        issue = ""
+        reading = true
+        spawn (() => {
+            next := orgRequest(org,token,"GET",efficiencyPath(id),"")
+            if loaded != ticket { return }
+            if jsonField(next,"error") != "" {
+                issue = jsonField(next,"error")
+                reading = false
+                return
+            }
+            report = next
+            data := runReport(org,token,next,filter)
+            if loaded != ticket { return }
+            issue = jsonField(data,"error")
+            if issue == "" {
+                result = data
+                painted = ""
+            }
+            reading = false
+        })()
+    }
+    display := scope + "/" + currency
+    if painted != display && result != "" {
+        painted = display
+        drawId = drawId + 1
+        request := drawId
+        data := result
+        selected := currency
+        spawn (() => {
+            content := drawEfficiency(data,selected)
+            if drawId != request || owner != scope { return }
+            if jsonField(content,"error") == "" { view = content } else { issue = jsonField(content,"error") }
+        })()
+    }
+    name := jsonField(report,"name")
+    if exportMode != "" && !exporting && result != "" {
+        periods := exportMode == "period"
+        data := result
+        title := name
+        exportMode = ""
+        exporting = true
+        spawn (() => {
+            message := saveCsv(title,data,periods)
+            if owner != scope { return }
+            exporting = false
+            if message != "" { issue = message }
+        })()
+    }
+    active := selection == "" ? jsonField(jsonField(report,"config"),"categories") : selection
+    currencies := jsonSubArray(view,"currencies")
+    return (
+        <div class="flex-1 min-h-0 overflow-y-auto">
+            <div class="mx-auto w-full max-w-6xl px-6 py-6 flex flex-col gap-5">
+                <div class="flex flex-col gap-3 items-start">
+                    <div class="flex flex-col min-w-0 items-start">
+                        <button class="text-xs text-on-surface-faint hover:text-on-surface mt-1 mb-1" onClick={back}>← All efficiency reports</button>
+                        <span class="mt-1 text-base font-semibold text-on-surface whitespace-normal">{name == "" ? "…" : name}</span>
+                        {jsonField(report,"description") != "" ? (<span class="text-xs text-on-surface-faint mt-0.5 whitespace-normal">{jsonField(report,"description")}</span>) : null}
+                        {view != "" ? (<span class="text-xs text-on-surface-secondary mt-1 whitespace-normal">{jsonField(view,"subtitle")}</span>) : null}
+                    </div>
+                    <div class="flex flex-wrap gap-2">
+                        <button class={efficiencyAction()} onClick={() => { reload = reload + 1 }} disabled={reading}>{reading ? "Refreshing…" : "Refresh"}</button>
+                        <button class={efficiencyAction()} onClick={() => { exportMode = "full" }} disabled={result == "" || exporting}>Download CSV</button>
+                        <button class={efficiencyAction()} onClick={() => { exportMode = "period" }} disabled={result == "" || exporting}>CSV by period</button>
+                        {report != "" ? (
+                            <div class="flex gap-2">
+                                <button class={efficiencyAction()} onClick={() => { modal(editorPayload("share",report)) }}>Share</button>
+                                <button class={efficiencyAction()} onClick={() => { modal(editorPayload("edit",report)) }}>Edit</button>
+                                <button class="rounded-md border border-border px-2.5 py-1 text-xs text-danger" onClick={() => { modal(editorPayload("delete",report)) }}>Delete</button>
+                            </div>
+                        ) : null}
+                    </div>
+                </div>
+                {issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{"Couldn’t run the report: " + issue}</span>) : null}
+                {view != "" ? (
+                    <div class="flex flex-col gap-5">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <CategoryChoices options={jsonSubArray(view,"categories")} editor={false} selection={active} change={(value: string) => {
+                                selection = value
+                                reload = reload + 1
+                            }} />
+                            {selection != "" ? (
+                                <button class="text-xs underline text-on-surface-secondary" onClick={() => { selection = ""; reload = reload + 1 }}>Reset to saved</button>
+                            ) : null}
+                        </div>
+                        {jsonField(result,"includesLegacyRows") == "true" ? (
+                            <span class="rounded-md border border-border bg-surface-sunken px-3 py-2 text-xs text-on-surface-secondary whitespace-normal">Part of this window was collected before CPU, memory and usage were recorded separately. That cost shows as “CPU and memory (combined)” and counts as unmeasured.</span>
+                        ) : null}
+                        {currencies.length > 1 ? (
+                            <div class="flex items-center gap-2 text-xs">
+                                <span class="text-on-surface-faint">Currency:</span>
+                                {currencies.map((row) => (
+                                    <button class={"rounded-md px-2 py-0.5 " + (jsonField(view,"currency") == jsonField(row,"id") ? "bg-surface-sunken text-on-surface" : "text-on-surface-faint")}
+                                        onClick={() => { currency = jsonField(row,"id") }}>{jsonField(row,"id")}</button>
+                                ))}
+                            </div>
+                        ) : null}
+                        {currencies.length == 0 ? (
+                            <div class="rounded-lg border border-dashed border-border p-6 text-sm text-on-surface-secondary whitespace-normal">
+                                No Kubernetes cost in this window. Cost appears once a connected cluster has node prices: from its cloud account, or typed on the Kubernetes account’s node rates field.
+                            </div>
+                        ) : (<UsageResults scope={scope} view={view} />)}
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    )
+}

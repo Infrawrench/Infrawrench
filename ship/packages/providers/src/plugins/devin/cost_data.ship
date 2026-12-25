@@ -1,0 +1,489 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { finite, max } from "std/math"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { withAiCostTags } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    billingDay,
+    dayStartSeconds,
+    fetchConsumptionAt,
+    isPermissionStatus,
+    listPlaybooks,
+    listSessions,
+    listUsers,
+    orgConsumptionPath,
+    serviceUserConsumptionPath,
+    sessionConsumptionPath,
+    userConsumptionPath
+} from "./api"
+import { orgLabel, scopedId, userLabel } from "./mappers"
+import { productKeys, productLabel, roundMoney } from "./pricing"
+
+export func maxSessionLookups() number {
+    return 400
+}
+
+func epsilon() number {
+    return 0.000000001
+}
+
+export func emptySplit() Json {
+    return Json {
+        devin: 0,
+        automation: 0,
+        cascade: 0,
+        terminal: 0,
+        review: 0
+    }
+}
+
+export func splitDay(day: Json) Json {
+    var out = emptySplit()
+    by := day.get("acus_by_product")
+    var sum = 0
+    for k in productKeys() {
+        if by.kind() == "object" && by.get(k).kind() == "number" {
+            v := by.num(k)
+            if finite(v) && v > 0 {
+                out = out.set(k, jsonValue(v))
+                sum = sum + v
+            }
+        }
+    }
+    totalAcus := day.get("acus").kind() == "number" && finite(day.num("acus")) ? day.num("acus") : 0
+    rest := totalAcus - sum
+    if rest > epsilon() {
+        out = out.set("devin", jsonValue(out.num("devin") + rest))
+    }
+    return out
+}
+
+func principalKeyOf(s: Json) string {
+    if s.text("user_id") != "" {
+        return "user:" + s.text("user_id")
+    }
+    if s.text("service_user_id") != "" {
+        return "service-user:" + s.text("service_user_id")
+    }
+    return ""
+}
+
+func cubeKey(day: string, principalKey: string, product: string) string {
+    return day + "\x1f" + principalKey + "\x1f" + product
+}
+
+func dayProdKey(day: string, product: string) string {
+    return day + "\x1f" + product
+}
+
+func appendUniqueStr(items: string[], val: string) string[] {
+    if includes(items, val) { return items }
+    var next = items
+    next.push(val)
+    return next
+}
+
+// Pure allocation: the rows for one organization.
+// input: Json { org, orgDays, principals, principalDays (object key -> ConsumptionDay[]), sessions, playbooks (object id -> title), acuPrice, range }
+export func allocateOrgRows(input: Json) Json[] {
+    org := input.get("org")
+    orgId := org.text("org_id")
+    orgTag := orgLabel(org)
+    costRange := input.get("range")
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    acuPrice := input.num("acuPrice")
+    playbooksMap := input.get("playbooks")
+
+    labels := dict<string>()
+    for p in input.rows("principals") {
+        labels.put(p.text("key"), p.text("label"))
+    }
+
+    var allDays: string[] = []
+    orgCells := dict<Json>()
+    for d in input.rows("orgDays") {
+        day := billingDay(d.num("date"))
+        if day < fromDate || day > toDate { continue }
+        allDays = appendUniqueStr(allDays, day)
+        sp := splitDay(d)
+        if orgCells.has(day) {
+            prev := orgCells.getOr(day, emptySplit())
+            var merged = prev
+            for k in productKeys() {
+                merged = merged.set(k, jsonValue(prev.num(k) + sp.num(k)))
+            }
+            orgCells.put(day, merged)
+        } else {
+            orgCells.put(day, sp)
+        }
+    }
+
+    principalCells := dict<number>()
+    principalsAtDayProd := dict<string[]>()
+    principalDaysObj := input.get("principalDays")
+    if principalDaysObj.kind() == "object" {
+        for pKey in principalDaysObj.keys() {
+            for d in principalDaysObj.rows(pKey) {
+                day := billingDay(d.num("date"))
+                if day < fromDate || day > toDate { continue }
+                allDays = appendUniqueStr(allDays, day)
+                sp := splitDay(d)
+                for k in productKeys() {
+                    val := sp.num(k)
+                    if val <= epsilon() { continue }
+                    ck := cubeKey(day, pKey, k)
+                    principalCells.put(ck, principalCells.getOr(ck, 0) + val)
+                    dpk := dayProdKey(day, k)
+                    existingKeys := principalsAtDayProd.getOr(dpk, [])
+                    if !includes(existingKeys, pKey) {
+                        principalsAtDayProd.append(dpk, pKey)
+                    }
+                }
+            }
+        }
+    }
+
+    sessionCells := dict<Json[]>()
+    for share in input.rows("sessions") {
+        sess := share.get("session")
+        pKey := principalKeyOf(sess)
+        for dayItem in share.rows("days") {
+            day := dayItem.text("day")
+            if day < fromDate || day > toDate { continue }
+            allDays = appendUniqueStr(allDays, day)
+            sp := dayItem.get("split")
+            for k in productKeys() {
+                val := sp.num(k)
+                if val <= epsilon() { continue }
+                ck := cubeKey(day, pKey, k)
+                sessionCells.append(ck, Json { session: sess, acus: val })
+                dpk := dayProdKey(day, k)
+                existingKeys := principalsAtDayProd.getOr(dpk, [])
+                if !includes(existingKeys, pKey) {
+                    principalsAtDayProd.append(dpk, pKey)
+                }
+            }
+        }
+    }
+
+    var rows: Json[] = []
+    sortedDays := sorted(allDays, compareText)
+    for day in sortedDays {
+        for product in productKeys() {
+            dpk := dayProdKey(day, product)
+            pKeys := principalsAtDayProd.getOr(dpk, [])
+
+            var perPrincipal: Json[] = []
+            var principalSum = 0
+            for pKey in pKeys {
+                ck := cubeKey(day, pKey, product)
+                shares := sessionCells.getOr(ck, [])
+                var sessionSum = 0
+                for sh in shares {
+                    sessionSum = sessionSum + sh.num("acus")
+                }
+                hasKnown := pKey != "" && principalCells.has(ck)
+                total := hasKnown ? principalCells.getOr(ck, 0) : sessionSum
+                scale := sessionSum > total && sessionSum > 0 ? total / sessionSum : 1
+                residual := max(0, total - sessionSum)
+                principalSum = principalSum + total
+                perPrincipal.push(Json {
+                    key: pKey,
+                    shares,
+                    scale,
+                    total,
+                    residual
+                })
+            }
+
+            orgTotal := orgCells.has(day) ? orgCells.getOr(day, emptySplit()).num(product) : principalSum
+            orgScale := principalSum > orgTotal && principalSum > 0 ? orgTotal / principalSum : 1
+
+            for p in perPrincipal {
+                pKey := p.text("key")
+                user := pKey != "" ? labels.getOr(pKey, "") : ""
+                pScale := p.num("scale")
+                for sh in p.rows("shares") {
+                    s := sh.get("session")
+                    acus := sh.num("acus") * pScale * orgScale
+                    if acus <= epsilon() { continue }
+                    var tags = Json { organization: orgTag }
+                    if user != "" { tags = tags.set("user", jsonValue(user)) }
+                    pbId := s.text("playbook_id")
+                    if pbId != "" {
+                        pbTitle := playbooksMap.kind() == "object" ? playbooksMap.text(pbId) : ""
+                        tags = tags.set("playbook", jsonValue(pbTitle != "" ? pbTitle : pbId))
+                    }
+                    var uniqueTags: string[] = []
+                    for t in s.rows("tags") {
+                        tv := t.asText()
+                        if tv != "" && !includes(uniqueTags, tv) {
+                            uniqueTags.push(tv)
+                        }
+                    }
+                    if uniqueTags.length > 0 {
+                        tags = tags.set("session_tag", jsonValue(join(sorted(uniqueTags, compareText), "+")))
+                    }
+                    if s.text("origin") != "" { tags = tags.set("origin", jsonValue(s.text("origin"))) }
+                    if s.text("category") != "" { tags = tags.set("category", jsonValue(s.text("category"))) }
+                    rows.push(Json {
+                        date: day,
+                        service: productLabel(product),
+                        resourceId: scopedId(orgId, s.text("session_id")),
+                        tags,
+                        currency: "USD",
+                        amount: roundMoney(acus * acuPrice),
+                        usageAmount: roundMoney(acus),
+                        usageUnit: "ACU"
+                    })
+                }
+                resAcus := p.num("residual") * orgScale
+                if resAcus > epsilon() {
+                    var resTags = Json { organization: orgTag }
+                    if user != "" { resTags = resTags.set("user", jsonValue(user)) }
+                    rows.push(Json {
+                        date: day,
+                        service: productLabel(product),
+                        tags: resTags,
+                        currency: "USD",
+                        amount: roundMoney(resAcus * acuPrice),
+                        usageAmount: roundMoney(resAcus),
+                        usageUnit: "ACU"
+                    })
+                }
+            }
+
+            orgResidual := max(0, orgTotal - principalSum)
+            if orgResidual > epsilon() {
+                rows.push(Json {
+                    date: day,
+                    service: productLabel(product),
+                    tags: Json { organization: orgTag },
+                    currency: "USD",
+                    amount: roundMoney(orgResidual * acuPrice),
+                    usageAmount: roundMoney(orgResidual),
+                    usageUnit: "ACU"
+                })
+            }
+        }
+    }
+    return rows
+}
+
+func singleDayShare(s: Json) Json {
+    acus := s.get("acus_consumed").kind() == "number" ? s.num("acus_consumed") : 0
+    created := s.num("created_at")
+    updated := s.num("updated_at")
+    if acus <= 0 || created <= 0 || updated <= 0 {
+        return jsonValue(null)
+    }
+    day := billingDay(created)
+    if billingDay(updated) != day {
+        return jsonValue(null)
+    }
+    var sp = emptySplit()
+    prodKey := s.text("automation_id") != "" ? "automation" : "devin"
+    sp = sp.set(prodKey, jsonValue(acus))
+    return Json {
+        session: s,
+        days: [Json { day, split: sp }]
+    }
+}
+
+func collectOrg(cfg: Json, http: HttpHostServices, org: Json, self: Json, acuPrice: number, costRange: Json) Json {
+    orgId := org.text("org_id")
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    orgDaysRes := fetchConsumptionAt(cfg, http, orgConsumptionPath(orgId), fromDate, toDate)
+    if !orgDaysRes.flag("ok") {
+        return Json {
+            ok: false,
+            status: orgDaysRes.num("status"),
+            error: orgDaysRes.text("error"),
+            rows: [],
+            degraded: false
+        }
+    }
+    orgDays := orgDaysRes.rows("items")
+    var anyAcus = false
+    for d in orgDays {
+        if d.num("acus") > epsilon() {
+            anyAcus = true
+            break
+        }
+    }
+    if !anyAcus {
+        return Json { ok: true, status: 200, error: "", rows: [], degraded: false }
+    }
+
+    var degraded = false
+
+    usersRes := listUsers(cfg, http, orgId)
+    var users: Json[] = []
+    if usersRes.flag("ok") {
+        users = usersRes.rows("items")
+    } else if isPermissionStatus(usersRes.num("status")) || usersRes.num("status") == 404 {
+        degraded = true
+    } else {
+        return Json { ok: false, status: usersRes.num("status"), error: usersRes.text("error"), rows: [], degraded }
+    }
+
+    sessionsRes := listSessions(cfg, http, orgId, Json { updated_after: dayStartSeconds(fromDate) })
+    var sessions: Json[] = []
+    if sessionsRes.flag("ok") {
+        sessions = sessionsRes.rows("items")
+    } else if isPermissionStatus(sessionsRes.num("status")) || sessionsRes.num("status") == 404 {
+        degraded = true
+    } else {
+        return Json { ok: false, status: sessionsRes.num("status"), error: sessionsRes.text("error"), rows: [], degraded }
+    }
+
+    playbooksRes := listPlaybooks(cfg, http, orgId)
+    var playbookList: Json[] = []
+    if playbooksRes.flag("ok") {
+        playbookList = playbooksRes.rows("items")
+    } else if isPermissionStatus(playbooksRes.num("status")) || playbooksRes.num("status") == 404 {
+        degraded = true
+    } else {
+        return Json { ok: false, status: playbooksRes.num("status"), error: playbooksRes.text("error"), rows: [], degraded }
+    }
+
+    principalsMap := dict<Json>()
+    for u in users {
+        uid := u.text("user_id")
+        if uid == "" { continue }
+        pKey := "user:" + uid
+        principalsMap.put(pKey, Json {
+            key: pKey,
+            kind: "user",
+            id: uid,
+            label: userLabel(u, uid)
+        })
+    }
+    for s in sessions {
+        uid := s.text("user_id")
+        if uid != "" {
+            pKey := "user:" + uid
+            if !principalsMap.has(pKey) {
+                principalsMap.put(pKey, Json {
+                    key: pKey,
+                    kind: "user",
+                    id: uid,
+                    label: uid
+                })
+            }
+        } else {
+            suId := s.text("service_user_id")
+            if suId != "" {
+                pKey := "service-user:" + suId
+                if !principalsMap.has(pKey) {
+                    suName := suId == self.text("service_user_id") && self.text("service_user_name") != "" ? self.text("service_user_name") : "Service user " + suId
+                    principalsMap.put(pKey, Json {
+                        key: pKey,
+                        kind: "service-user",
+                        id: suId,
+                        label: suName
+                    })
+                }
+            }
+        }
+    }
+
+    principalList := principalsMap.values()
+    var principalDays = Json {}
+    for p in principalList {
+        path := p.text("kind") == "user" ? userConsumptionPath(orgId, p.text("id")) : serviceUserConsumptionPath(orgId, p.text("id"))
+        pRes := fetchConsumptionAt(cfg, http, path, fromDate, toDate)
+        if pRes.flag("ok") {
+            principalDays = principalDays.set(p.text("key"), pRes.get("items"))
+        } else if isPermissionStatus(pRes.num("status")) || pRes.num("status") == 404 {
+            degraded = true
+        } else {
+            return Json { ok: false, status: pRes.num("status"), error: pRes.text("error"), rows: [], degraded }
+        }
+    }
+
+    var shares: Json[] = []
+    var multiDay: Json[] = []
+    for s in sessions {
+        if !(s.num("acus_consumed") > 0) { continue }
+        single := singleDayShare(s)
+        if single.present() {
+            shares.push(single)
+        } else {
+            multiDay.push(s)
+        }
+    }
+    sortedMulti := sorted(multiDay, (a: Json, b: Json) => b.num("updated_at") - a.num("updated_at"))
+    if sortedMulti.length > maxSessionLookups() {
+        degraded = true
+    }
+    var i = 0
+    for i < sortedMulti.length && i < maxSessionLookups() {
+        s := sortedMulti[i]
+        sRes := fetchConsumptionAt(cfg, http, sessionConsumptionPath(orgId, s.text("session_id")), fromDate, toDate)
+        if sRes.flag("ok") {
+            var dayEntries: Json[] = []
+            for d in sRes.rows("items") {
+                dayEntries.push(Json {
+                    day: billingDay(d.num("date")),
+                    split: splitDay(d)
+                })
+            }
+            shares.push(Json { session: s, days: dayEntries })
+        } else if isPermissionStatus(sRes.num("status")) || sRes.num("status") == 404 {
+            degraded = true
+        } else {
+            return Json { ok: false, status: sRes.num("status"), error: sRes.text("error"), rows: [], degraded }
+        }
+        i = i + 1
+    }
+
+    var playbooksMap = Json {}
+    for pb in playbookList {
+        playbooksMap = playbooksMap.set(pb.text("playbook_id"), jsonValue(pb.text("title")))
+    }
+
+    rows := allocateOrgRows(Json {
+        org,
+        orgDays,
+        principals: principalList,
+        principalDays,
+        sessions: shares,
+        playbooks: playbooksMap,
+        acuPrice,
+        range: costRange
+    })
+    return Json { ok: true, status: 200, error: "", rows, degraded }
+}
+
+export func fetchDevinCostData(cfg: Json, http: HttpHostServices, orgs: Json[], self: Json, acuPrice: number, costRange: Json) Json {
+    var rows: Json[] = []
+    var degraded = false
+    var denied = 0
+    for org in orgs {
+        out := collectOrg(cfg, http, org, self, acuPrice, costRange)
+        if out.flag("ok") {
+            for r in out.rows("rows") {
+                rows.push(withAiCostTags(r, Json { provider: "devin" }))
+            }
+            if out.flag("degraded") { degraded = true }
+        } else if isPermissionStatus(out.num("status")) {
+            denied = denied + 1
+        } else {
+            return Json { ok: false, error: out.text("error"), rows: [], degraded: false }
+        }
+    }
+    if denied > 0 { degraded = true }
+    if orgs.length > 0 && denied == orgs.length {
+        return Json {
+            ok: false,
+            error: "Devin refused to show consumption. Give the service user a role with the View Org Consumption permission (or View Account Consumption for an enterprise service user), then collect again.",
+            rows: [],
+            degraded: false
+        }
+    }
+    return Json { ok: true, error: "", rows, degraded }
+}

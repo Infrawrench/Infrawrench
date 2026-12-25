@@ -1,0 +1,115 @@
+import { HttpRequest, HttpReply, httpJson, httpText } from "std/http"
+import { SqlDb } from "std/sql"
+import { Dict } from "std/collections"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+
+export struct Principal {
+    authenticated: bool
+    kind: string
+    userId: string
+    email: string
+    sessionId: string
+    orgId: string
+    role: string
+    permissions: string[]
+    apiKeyId: string
+    agentId: string
+    scopes: string[]
+    refreshedSessionCookie: string
+}
+
+export func emptyPrincipal() Principal {
+    var emptyPerms: string[] = []
+    var emptyScopes: string[] = []
+    return Principal {
+        authenticated: false,
+        kind: "",
+        userId: "",
+        email: "",
+        sessionId: "",
+        orgId: "",
+        role: "",
+        permissions: emptyPerms,
+        apiKeyId: "",
+        agentId: "",
+        scopes: emptyScopes,
+        refreshedSessionCookie: ""
+    }
+}
+
+export enum AuthOutcome {
+    Allowed(principal: Principal)
+    Refused(status: number, message: string)
+}
+
+export struct SessionVerifier {
+    verifyCookie?: async (cookieValue: string) => Json
+    verifyBearer?: async (token: string) => Json
+}
+
+// The service that signs people in.
+export struct IdentityProvider {
+    url: string
+    clientId: string
+    apiKey: string
+}
+
+// A read-only connection to the instance price warehouse.
+export struct PricingWarehouse {
+    url: string
+    token: string
+}
+
+export struct ApiServices {
+    db: SqlDb
+    production: bool
+    encryptionKey: string
+    sessionSecret: string
+    adminEmails: string[]
+    baseUrl: string
+    hostServices: HostServices
+    plugins?: Dict<Plugin>
+    sessionVerifier?: SessionVerifier
+    nowSec?: () => number
+    // Where the identity provider publishes its signing keys.
+    jwksUrl?: string
+    identity?: IdentityProvider
+    pricing?: PricingWarehouse
+}
+
+export struct RouteContext {
+    req: HttpRequest
+    params: Dict<string>
+    principal: Principal
+    db: SqlDb
+    services: ApiServices
+    bodyJson: Json
+    // Do something in the app as somebody else: the same permission checks and
+    // cost limits as if they had asked for it themselves.
+    act?: async (who: Principal, method: string, path: string, body: Json) => HttpReply
+}
+
+export struct Route {
+    method: string
+    pattern: string
+    auth: string
+    permission: string
+    handler: async (ctx: RouteContext) => HttpReply
+}
+
+export struct Domain {
+    name: string
+    routes: Route[]
+}
+
+export func jsonError(status: number, message: string) HttpReply {
+    return httpJson(status, Json { error: message }, Json {})
+}
+
+export func notFoundReply() HttpReply {
+    return httpText(404, "404 Not Found", Json {})
+}
+
+export func paramOf(ctx: RouteContext, name: string) string {
+    return ctx.params.getOr(name, "")
+}

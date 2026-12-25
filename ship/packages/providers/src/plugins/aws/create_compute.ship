@@ -1,0 +1,1459 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, startsWith, contains, toLower, words, toBase64
+} from "std/str"
+import { floor } from "std/math"
+import { now, sleep } from "std/time"
+import { utf8 } from "std/bytes"
+import { sha256, bytesToHex } from "std/crypto"
+import { findMatches } from "std/regex"
+import { Dict, dict, includes } from "std/collections"
+import { encodeUrlComponent } from "std/url"
+import { eprintln } from "std/io"
+import { xmlList } from "./xml"
+import {
+    credsFor, ec2Call, ec2QueryCall, jsonCall, restJsonCall
+} from "./transport"
+import { ec2Sizes, ec2SshUsernameFromImageName } from "./constants"
+import {
+    instanceTypeArch, familySshUsername, isImageFamily, resolveAmiId,
+    percentDecode, bytesToBase64, hexToByteArray,
+    fieldOr, fieldNonEmpty, parseNumberOr, parseIntOr, nowIsoStr, regionField,
+    configOk, resourceOk, createNotHandled, createErr, wrapCallErr, makeCreatedResource
+} from "./create_shared"
+
+// ---------------------------------------------------------------------------
+// EC2 / IAM helpers
+// ---------------------------------------------------------------------------
+
+func ensureEc2KeyPair(rCreds: Json, http: HttpHostServices, publicKey: string) Json {
+    trimmed := trim(publicKey)
+    toks := words(trimmed)
+    material := toks.length > 1 ? toks[1] : trimmed
+    hash := substring(sha256(material), 0, 16)
+    keyName := "infrawrench-" + hash
+    b64 := toBase64(trimmed)
+    res := ec2Call(rCreds, http, "ImportKeyPair", Json {
+        KeyName: keyName,
+        PublicKeyMaterial: b64
+    })
+    if !res.flag("ok") {
+        if !contains(res.text("error"), "InvalidKeyPair.Duplicate") && res.text("code") != "InvalidKeyPair.Duplicate" {
+            return wrapCallErr(res)
+        }
+    }
+    return Json { ok: true, keyName }
+}
+
+func ensureAgentSshSecurityGroup(rCreds: Json, http: HttpHostServices) Json {
+    groupName := "infrawrench-agent-ssh"
+    vpcsRes := ec2Call(rCreds, http, "DescribeVpcs", Json {
+        "Filter.1.Name": "is-default",
+        "Filter.1.Value": "true"
+    })
+    if !vpcsRes.flag("ok") { return wrapCallErr(vpcsRes) }
+    vpcItems := xmlList(vpcsRes.get("data"), "vpcSet", "item")
+    vpcId := vpcItems.length > 0 ? vpcItems[0].text("vpcId") : ""
+    if vpcId == "" {
+        return createErr("openSshPort requested but no default VPC exists in this region. Pick a security group instead.")
+    }
+
+    existingRes := ec2Call(rCreds, http, "DescribeSecurityGroups", Json {
+        "Filter.1.Name": "group-name",
+        "Filter.1.Value": groupName,
+        "Filter.2.Name": "vpc-id",
+        "Filter.2.Value": vpcId
+    })
+    if !existingRes.flag("ok") { return wrapCallErr(existingRes) }
+    sgItems := xmlList(existingRes.get("data"), "securityGroupInfo", "item")
+    existingId := sgItems.length > 0 ? sgItems[0].text("groupId") : ""
+    if existingId != "" {
+        return Json { ok: true, groupId: existingId }
+    }
+
+    createdRes := ec2Call(rCreds, http, "CreateSecurityGroup", Json {
+        GroupName: groupName,
+        GroupDescription: "SSH access for Infrawrench agent VMs",
+        VpcId: vpcId
+    })
+    if !createdRes.flag("ok") { return wrapCallErr(createdRes) }
+    groupId := createdRes.get("data").text("groupId")
+    if groupId == "" {
+        return createErr("CreateSecurityGroup returned no groupId")
+    }
+
+    authRes := ec2Call(rCreds, http, "AuthorizeSecurityGroupIngress", Json {
+        GroupId: groupId,
+        "IpPermissions.1.IpProtocol": "tcp",
+        "IpPermissions.1.FromPort": "22",
+        "IpPermissions.1.ToPort": "22",
+        "IpPermissions.1.IpRanges.1.CidrIp": "0.0.0.0/0",
+        "IpPermissions.1.IpRanges.1.Description": "SSH for Infrawrench agent VMs"
+    })
+    if !authRes.flag("ok") { return wrapCallErr(authRes) }
+    return Json { ok: true, groupId }
+}
+
+func listIamRoles(creds: Json, http: HttpHostServices) Json[] {
+    rawRes := ec2QueryCall(creds, http, "iam", "ListRoles", "2010-05-08", Json {})
+    if !rawRes.flag("ok") { return [] }
+    roles := xmlList(rawRes.get("data").get("ListRolesResult"), "Roles", "member")
+    var out: Json[] = []
+    for r in roles {
+        path := r.text("Path") != "" ? r.text("Path") : "/"
+        if !startsWith(path, "/aws-service-role/") {
+            out.push(r)
+        }
+    }
+    return out
+}
+
+func pickRolesForPrincipal(roles: Json[], principal: string, nameHints: string[]) Json[] {
+    var matches: Json[] = []
+    for r in roles {
+        var matched = false
+        rawDoc := r.text("AssumeRolePolicyDocument")
+        if rawDoc != "" {
+            decoded := percentDecode(rawDoc)
+            if contains(decoded, principal) {
+                matched = true
+            }
+        }
+        if !matched {
+            lowerName := toLower(r.text("RoleName"))
+            for hint in nameHints {
+                if contains(lowerName, hint) {
+                    matched = true
+                    break
+                }
+            }
+        }
+        if matched {
+            matches.push(r)
+        }
+    }
+    pool := matches.length > 0 ? matches : roles
+    var opts: Json[] = []
+    for r in pool {
+        opts.push(Json {
+            id: r.text("Arn"),
+            label: r.text("RoleName")
+        })
+    }
+    return opts
+}
+
+// ---------------------------------------------------------------------------
+// Pure ShipScript minimal ZIP builder + CRC32 (for Lambda ZipFile)
+// ---------------------------------------------------------------------------
+
+// Compute CRC32 using two unsigned 16-bit halves (hi, lo) so bit ops never
+// depend on signed 32-bit shift semantics. Returns [b0, b1, b2, b3] little-endian.
+func crc32LittleEndian(data: number[]) number[] {
+    var hi = 65535
+    var lo = 65535
+    var i = 0
+    n := data.length
+    for i < n {
+        lo = lo ^ data[i]
+        var bit = 0
+        for bit < 8 {
+            lsb := lo & 1
+            hiLsb := hi & 1
+            lo = (lo >> 1) | (hiLsb << 15)
+            hi = hi >> 1
+            if lsb != 0 {
+                lo = lo ^ 33568
+                hi = hi ^ 60856
+            }
+            bit = bit + 1
+        }
+        i = i + 1
+    }
+    lo = lo ^ 65535
+    hi = hi ^ 65535
+    return [lo & 255, (lo >> 8) & 255, hi & 255, (hi >> 8) & 255]
+}
+
+func pushU16LE(buf: number[], v: number) void {
+    buf.push(v & 255)
+    buf.push(floor(v / 256) % 256)
+}
+
+func pushU32LE(buf: number[], v: number) void {
+    buf.push(v & 255)
+    buf.push(floor(v / 256) % 256)
+    buf.push(floor(v / 65536) % 256)
+    buf.push(floor(v / 16777216) % 256)
+}
+
+func pushAllBytes(buf: number[], src: number[]) void {
+    for b in src {
+        buf.push(b)
+    }
+}
+
+func buildLambdaZipBase64(fullName: string, code: string) Json {
+    codeBytes := hexToByteArray(bytesToHex(utf8(code)))
+    nameBytes := hexToByteArray(bytesToHex(utf8(fullName)))
+    crc := crc32LittleEndian(codeBytes)
+
+    var buf: number[] = []
+
+    // Local file header (30 + nameBytes.length bytes)
+    buf.push(80)
+    buf.push(75)
+    buf.push(3)
+    buf.push(4)
+    pushU16LE(buf, 20)
+    pushU16LE(buf, 0)
+    pushU16LE(buf, 0)
+    pushU16LE(buf, 0)
+    pushU16LE(buf, 0)
+    pushAllBytes(buf, crc)
+    pushU32LE(buf, codeBytes.length)
+    pushU32LE(buf, codeBytes.length)
+    pushU16LE(buf, nameBytes.length)
+    pushU16LE(buf, 0)
+    pushAllBytes(buf, nameBytes)
+
+    // File data (stored uncompressed)
+    pushAllBytes(buf, codeBytes)
+
+    centralDirOffset := 30 + nameBytes.length + codeBytes.length
+    centralDirSize := 46 + nameBytes.length
+
+    // Central directory header (46 + nameBytes.length bytes)
+    buf.push(80)
+    buf.push(75)
+    buf.push(1)
+    buf.push(2)
+    pushU16LE(buf, 20)
+    pushU16LE(buf, 20)
+    pushU16LE(buf, 0)
+    pushU16LE(buf, 0)
+    pushU16LE(buf, 0)
+    pushU16LE(buf, 0)
+    pushAllBytes(buf, crc)
+    pushU32LE(buf, codeBytes.length)
+    pushU32LE(buf, codeBytes.length)
+    pushU16LE(buf, nameBytes.length)
+    pushU16LE(buf, 0)
+    pushU16LE(buf, 0)
+    pushU16LE(buf, 0)
+    pushU16LE(buf, 0)
+    pushU32LE(buf, 0)
+    pushU32LE(buf, 0)
+    pushAllBytes(buf, nameBytes)
+
+    // End of central directory record (22 bytes)
+    buf.push(80)
+    buf.push(75)
+    buf.push(5)
+    buf.push(6)
+    pushU16LE(buf, 0)
+    pushU16LE(buf, 0)
+    pushU16LE(buf, 1)
+    pushU16LE(buf, 1)
+    pushU32LE(buf, centralDirSize)
+    pushU32LE(buf, centralDirOffset)
+    pushU16LE(buf, 0)
+
+    return Json {
+        zipBase64: bytesToBase64(buf),
+        codeByteLen: codeBytes.length
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EKS Cluster provisioning (create-handlers/eks.ts)
+// ---------------------------------------------------------------------------
+
+func readSubnetInfo(items: Json[]) Json[] {
+    var out: Json[] = []
+    for s in items {
+        sid := s.text("subnetId")
+        az := s.text("availabilityZone")
+        if sid != "" && az != "" {
+            out.push(Json { subnetId: sid, availabilityZone: az })
+        }
+    }
+    return out
+}
+
+func discoverDefaultSubnets(rCreds: Json, http: HttpHostServices) Json {
+    res := ec2Call(rCreds, http, "DescribeSubnets", Json {
+        "Filter.1.Name": "default-for-az",
+        "Filter.1.Value.1": "true"
+    })
+    if !res.flag("ok") { return wrapCallErr(res) }
+    subnets := readSubnetInfo(xmlList(res.get("data"), "subnetSet", "item"))
+    if subnets.length >= 2 {
+        return Json { ok: true, subnets: jsonValue(subnets) }
+    }
+
+    vpcRes := ec2Call(rCreds, http, "DescribeVpcs", Json {
+        "Filter.1.Name": "is-default",
+        "Filter.1.Value.1": "true"
+    })
+    if !vpcRes.flag("ok") { return wrapCallErr(vpcRes) }
+    vpcs := xmlList(vpcRes.get("data"), "vpcSet", "item")
+    defaultVpcId := vpcs.length > 0 ? vpcs[0].text("vpcId") : ""
+    if defaultVpcId == "" {
+        return Json { ok: true, subnets: jsonValue(subnets) }
+    }
+
+    subRes := ec2Call(rCreds, http, "DescribeSubnets", Json {
+        "Filter.1.Name": "vpc-id",
+        "Filter.1.Value.1": defaultVpcId
+    })
+    if !subRes.flag("ok") { return wrapCallErr(subRes) }
+    return Json {
+        ok: true,
+        subnets: jsonValue(readSubnetInfo(xmlList(subRes.get("data"), "subnetSet", "item")))
+    }
+}
+
+func parseValidZones(errMsg: string) string[] {
+    matches := findMatches("\"validZones\"\\s*:\\s*\\[([^\\]]*)\\]", "", errMsg).list()
+    if matches.length == 0 || matches[0].list().length < 2 { return [] }
+    inner := matches[0].list()[1].asText()
+    var zones: string[] = []
+    for part in split(inner, ",") {
+        var cleaned = trim(part)
+        if len(cleaned) >= 2 && startsWith(cleaned, "\"") && substring(cleaned, len(cleaned) - 1, len(cleaned)) == "\"" {
+            cleaned = substring(cleaned, 1, len(cleaned) - 1)
+        }
+        if cleaned != "" {
+            zones.push(cleaned)
+        }
+    }
+    return zones
+}
+
+func pickAmiType(instanceType: string) string {
+    return instanceTypeArch(instanceType) == "arm64" ? "AL2023_ARM_64_STANDARD" : "AL2023_x86_64_STANDARD"
+}
+
+func assertNodeRoleTrustsEc2(rCreds: Json, http: HttpHostServices, nodeRoleArn: string) Json {
+    parts := split(nodeRoleArn, "/")
+    roleName := parts.length > 0 ? parts[parts.length - 1] : ""
+    if roleName == "" { return Json { ok: true } }
+    dataRes := ec2QueryCall(rCreds, http, "iam", "GetRole", "2010-05-08", Json { RoleName: roleName })
+    if !dataRes.flag("ok") { return Json { ok: true } }
+    rawDoc := dataRes.get("data").get("GetRoleResult").get("Role").text("AssumeRolePolicyDocument")
+    if rawDoc == "" { return Json { ok: true } }
+    trustDoc := percentDecode(rawDoc)
+    if trustDoc == "" { return Json { ok: true } }
+    if !contains(trustDoc, "ec2.amazonaws.com") {
+        return createErr("Node Role \"" + roleName + "\" is not assumable by EC2 (ec2.amazonaws.com is missing from its trust policy), so the managed node group would fail to create after the control plane becomes ACTIVE, leaving a cluster with zero nodes. Pick an EC2-trusted role or use + Generate role to mint one with the standard EKS worker policies.")
+    }
+    return Json { ok: true }
+}
+
+func provisionEksNodeGroupLoop(rCreds: Json, http: HttpHostServices, req: Json) void {
+    clusterName := req.text("name")
+    deadline := now() + 25 * 60 * 1000
+    for now() < deadline {
+        sleep(30000)
+        detailRes := restJsonCall(rCreds, http, "eks", "/clusters/" + encodeUrlComponent(clusterName), Json {}, "GET")
+        if !detailRes.flag("ok") {
+            eprintln("[eks] poll for " + clusterName + " failed: " + detailRes.text("error"))
+            continue
+        }
+        status := detailRes.get("data").get("cluster").text("status")
+        if status == "ACTIVE" { break }
+        if status == "FAILED" {
+            eprintln("[eks] cluster " + clusterName + " reached FAILED, not creating node group")
+            return
+        }
+    }
+    nodeCount := req.num("nodeCount")
+    instanceType := req.text("instanceType")
+    ngBody := Json {
+        nodegroupName: clusterName + "-default-pool",
+        scalingConfig: Json { minSize: 1, maxSize: nodeCount, desiredSize: nodeCount },
+        subnets: req.get("subnets"),
+        instanceTypes: [instanceType],
+        diskSize: req.num("diskSize"),
+        nodeRole: req.text("nodeRoleArn"),
+        amiType: pickAmiType(instanceType),
+        capacityType: "ON_DEMAND"
+    }
+    ngRes := restJsonCall(rCreds, http, "eks", "/clusters/" + encodeUrlComponent(clusterName) + "/node-groups", ngBody, "POST")
+    if !ngRes.flag("ok") {
+        eprintln("[eks] node group creation for " + clusterName + " failed: " + ngRes.text("error"))
+    }
+}
+
+func buildEksClusterBody(name: string, version: string, roleArn: string, subnetInfos: Json[]) Json {
+    var subnetIds: string[] = []
+    for s in subnetInfos {
+        subnetIds.push(s.text("subnetId"))
+    }
+    return Json {
+        name,
+        version,
+        roleArn,
+        resourcesVpcConfig: Json {
+            subnetIds,
+            endpointPublicAccess: true,
+            endpointPrivateAccess: false
+        }
+    }
+}
+
+func createEksCluster(creds: Json, http: HttpHostServices, accountId: string, fields: Json) Json {
+    region := fieldNonEmpty(fields, "region", creds.text("region"))
+    rCreds := credsFor(creds, region)
+    name := fieldOr(fields, "name", "")
+    version := fieldNonEmpty(fields, "version", "1.34")
+    roleArn := fieldOr(fields, "roleArn", "")
+    nodeRoleArn := fieldOr(fields, "nodeRoleArn", "")
+    instanceType := fieldNonEmpty(fields, "instanceType", "t3.medium")
+    reqDisk := parseIntOr(fieldOr(fields, "diskSizeGb", "20"), 20)
+    diskSize := reqDisk >= 20 ? reqDisk : 20
+    reqNodes := parseIntOr(fieldOr(fields, "nodeCount", "2"), 2)
+    nodeCount := reqNodes > 0 ? reqNodes : 2
+
+    if roleArn == "" {
+        return createErr("Cluster Role is required (use + Generate role to mint one).")
+    }
+    if nodeRoleArn == "" {
+        return createErr("Node Role is required (use + Generate role to mint one).")
+    }
+
+    trustRes := assertNodeRoleTrustsEc2(rCreds, http, nodeRoleArn)
+    if !trustRes.flag("ok") { return trustRes }
+
+    subRes := discoverDefaultSubnets(rCreds, http)
+    if !subRes.flag("ok") { return subRes }
+    allSubnets := subRes.rows("subnets")
+    if allSubnets.length < 2 {
+        return createErr("EKS needs at least two subnets in different AZs; found " + allSubnets.length + " in region " + region + ". Create a VPC with public subnets first.")
+    }
+
+    var byAz: Dict<Json> = dict<Json>()
+    var chosenSubnets: Json[] = []
+    for s in allSubnets {
+        az := s.text("availabilityZone")
+        if !byAz.has(az) {
+            byAz.put(az, s)
+            chosenSubnets.push(s)
+        }
+    }
+
+    createRes := restJsonCall(rCreds, http, "eks", "/clusters", buildEksClusterBody(name, version, roleArn, chosenSubnets), "POST")
+    if !createRes.flag("ok") {
+        validZones := parseValidZones(createRes.text("error"))
+        if validZones.length == 0 {
+            return wrapCallErr(createRes)
+        }
+        var filtered: Json[] = []
+        var chosenAzs: string[] = []
+        for s in chosenSubnets {
+            az := s.text("availabilityZone")
+            chosenAzs.push(az)
+            if includes(validZones, az) {
+                filtered.push(s)
+            }
+        }
+        if filtered.length < 2 {
+            return createErr("EKS rejected the default subnets in " + region + ". Supported AZs are " + join(validZones, ", ") + ", but the default VPC only has subnets in " + join(chosenAzs, ", ") + ".")
+        }
+        chosenSubnets = filtered
+        retryRes := restJsonCall(rCreds, http, "eks", "/clusters", buildEksClusterBody(name, version, roleArn, chosenSubnets), "POST")
+        if !retryRes.flag("ok") { return wrapCallErr(retryRes) }
+    }
+
+    var chosenSubnetIds: string[] = []
+    for s in chosenSubnets {
+        chosenSubnetIds.push(s.text("subnetId"))
+    }
+    bgReq := Json {
+        name,
+        subnets: chosenSubnetIds,
+        instanceType,
+        diskSize,
+        nodeCount,
+        nodeRoleArn
+    }
+    spawn provisionEksNodeGroupLoop(rCreds, http, bgReq)
+
+    nowIso := nowIsoStr()
+    return resourceOk(makeCreatedResource(
+        accountId,
+        "eks-cluster",
+        name,
+        name,
+        Json {
+            name,
+            region,
+            version,
+            status: "CREATING",
+            platformVersion: "",
+            roleArn,
+            nodeGroupCount: 0,
+            nodeCount,
+            instanceTypes: instanceType,
+            diskSizeGb: diskSize
+        },
+        Json {
+            endpoint: "",
+            certificateAuthority: "",
+            kubeconfig: ""
+        },
+        nowIso
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// computeGetCreateConfig
+// ---------------------------------------------------------------------------
+
+export func computeGetCreateConfig(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    defaultRegion := creds.text("region")
+
+    if typeId == "ec2-instance" {
+        return configOk(Json {
+            fields: [
+                Json {
+                    key: "name",
+                    label: "Instance Name",
+                    kind: "text",
+                    required: true,
+                    description: "Name tag for the EC2 instance"
+                },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "instanceType",
+                    label: "Instance Type",
+                    kind: "size-picker",
+                    required: true,
+                    sizes: ec2Sizes()
+                },
+                Json {
+                    key: "imageId",
+                    label: "AMI",
+                    kind: "image-picker",
+                    required: true,
+                    images: [
+                        Json { id: "al2023", label: "Amazon Linux 2023", category: "Amazon Linux", family: "al2023" },
+                        Json { id: "amzn2", label: "Amazon Linux 2", category: "Amazon Linux", family: "amzn2" },
+                        Json { id: "ubuntu-2604", label: "Ubuntu 26.04 LTS (Resolute Raccoon)", category: "Ubuntu", family: "ubuntu-2604" },
+                        Json { id: "ubuntu-2404", label: "Ubuntu 24.04 LTS (Noble Numbat)", category: "Ubuntu", family: "ubuntu-2404" },
+                        Json { id: "ubuntu-2204", label: "Ubuntu 22.04 LTS (Jammy Jellyfish)", category: "Ubuntu", family: "ubuntu-2204" },
+                        Json { id: "debian-13", label: "Debian 13 (Trixie)", category: "Debian", family: "debian-13" },
+                        Json { id: "debian-12", label: "Debian 12 (Bookworm)", category: "Debian", family: "debian-12" },
+                        Json { id: "rhel-10", label: "Red Hat Enterprise Linux 10", category: "RHEL", family: "rhel-10" },
+                        Json { id: "rhel-9", label: "Red Hat Enterprise Linux 9", category: "RHEL", family: "rhel-9" },
+                        Json { id: "sles-15", label: "SUSE Linux Enterprise Server 15", category: "SUSE", family: "sles-15" }
+                    ]
+                },
+                Json {
+                    key: "diskSizeGb",
+                    label: "Root Volume Size",
+                    kind: "disk-slider",
+                    required: false,
+                    minGb: 8,
+                    maxGb: 2048,
+                    defaultGb: 20,
+                    stepGb: 1
+                },
+                Json {
+                    key: "sshKey",
+                    label: "SSH Key",
+                    kind: "ssh-key-picker",
+                    required: false,
+                    description: "Key pair name for SSH access"
+                },
+                Json {
+                    key: "addExtraDisk",
+                    label: "Extra EBS Volume",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "false",
+                    options: [
+                        Json { id: "false", label: "None" },
+                        Json { id: "true", label: "Add an extra volume" }
+                    ]
+                },
+                Json {
+                    key: "extraDiskSizeGb",
+                    label: "Extra Volume Size",
+                    kind: "disk-slider",
+                    required: false,
+                    minGb: 10,
+                    maxGb: 16384,
+                    defaultGb: 100,
+                    stepGb: 10,
+                    showWhen: Json { fieldKey: "addExtraDisk", fieldValue: "true" }
+                },
+                Json {
+                    key: "extraDiskType",
+                    label: "Extra Volume Type",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "gp3",
+                    options: [
+                        Json { id: "gp3", label: "gp3 (General Purpose SSD)" },
+                        Json { id: "gp2", label: "gp2 (General Purpose SSD)" },
+                        Json { id: "io2", label: "io2 (Provisioned IOPS SSD)" },
+                        Json { id: "st1", label: "st1 (Throughput Optimized HDD)" },
+                        Json { id: "sc1", label: "sc1 (Cold HDD)" }
+                    ],
+                    showWhen: Json { fieldKey: "addExtraDisk", fieldValue: "true" }
+                },
+                Json {
+                    key: "network",
+                    label: "VPC Network",
+                    kind: "resource-picker",
+                    required: false,
+                    description: "VPC network to attach the instance to",
+                    associationSources: [
+                        Json { pluginId: "aws", resourceTypeId: "vpc", outputKey: "vpcId" }
+                    ],
+                    scopeFromFieldKey: "region"
+                },
+                Json {
+                    key: "securityGroup",
+                    label: "Security Group (firewall)",
+                    kind: "resource-picker",
+                    required: false,
+                    description: "Apply an existing security group to the instance",
+                    associationSources: [
+                        Json { pluginId: "aws", resourceTypeId: "security-group", outputKey: "groupId" }
+                    ],
+                    scopeFromFieldKey: "region",
+                    actions: [
+                        Json {
+                            id: "create-sg",
+                            label: "+ Create new firewall",
+                            description: "Create a security group in the selected region, open the chosen ports, and attach it to this instance.",
+                            submitLabel: "Create firewall",
+                            formFields: [
+                                Json {
+                                    key: "sgName",
+                                    label: "Name",
+                                    kind: "text",
+                                    required: true,
+                                    placeholder: "e.g. web-server-fw",
+                                    description: "Shown in the AWS console; max 255 chars."
+                                },
+                                Json {
+                                    key: "sgAllowSsh",
+                                    label: "Allow SSH (TCP/22)",
+                                    kind: "select",
+                                    required: false,
+                                    defaultValue: "true",
+                                    options: [
+                                        Json { id: "true", label: "Yes" },
+                                        Json { id: "false", label: "No" }
+                                    ]
+                                },
+                                Json {
+                                    key: "sgAllowHttp",
+                                    label: "Allow HTTP (TCP/80)",
+                                    kind: "select",
+                                    required: false,
+                                    defaultValue: "false",
+                                    options: [
+                                        Json { id: "true", label: "Yes" },
+                                        Json { id: "false", label: "No" }
+                                    ]
+                                },
+                                Json {
+                                    key: "sgAllowHttps",
+                                    label: "Allow HTTPS (TCP/443)",
+                                    kind: "select",
+                                    required: false,
+                                    defaultValue: "false",
+                                    options: [
+                                        Json { id: "true", label: "Yes" },
+                                        Json { id: "false", label: "No" }
+                                    ]
+                                },
+                                Json {
+                                    key: "sgSourceCidr",
+                                    label: "Source CIDR",
+                                    kind: "text",
+                                    required: false,
+                                    defaultValue: "0.0.0.0/0",
+                                    description: "IP range allowed to reach the open ports. 0.0.0.0/0 means anywhere on the internet; restrict it to your office or VPN range in production."
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        })
+    }
+
+    if typeId == "eks-cluster" {
+        allRoles := listIamRoles(creds, http)
+        clusterRoleOptions := pickRolesForPrincipal(allRoles, "eks.amazonaws.com", ["eks"])
+        nodeRoleOptions := pickRolesForPrincipal(allRoles, "ec2.amazonaws.com", ["eks", "node", "worker"])
+        var clusterRoleField = Json {
+            key: "roleArn",
+            label: "Cluster Role",
+            kind: clusterRoleOptions.length > 0 ? "select" : "text",
+            required: true,
+            description: "IAM role assumed by the EKS control plane",
+            actions: [
+                Json {
+                    id: "generate-role",
+                    label: "+ Generate role",
+                    description: "Create a fresh IAM role with AmazonEKSClusterPolicy attached and select it."
+                }
+            ]
+        }
+        if clusterRoleOptions.length > 0 {
+            clusterRoleField = clusterRoleField.set("options", jsonValue(clusterRoleOptions))
+        }
+        var nodeRoleField = Json {
+            key: "nodeRoleArn",
+            label: "Node Role",
+            kind: nodeRoleOptions.length > 0 ? "select" : "text",
+            required: true,
+            description: "IAM role attached to each worker node",
+            actions: [
+                Json {
+                    id: "generate-role",
+                    label: "+ Generate role",
+                    description: "Create a fresh IAM role with the standard EKS worker policies attached."
+                }
+            ]
+        }
+        if nodeRoleOptions.length > 0 {
+            nodeRoleField = nodeRoleField.set("options", jsonValue(nodeRoleOptions))
+        }
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Cluster Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "version",
+                    label: "Kubernetes Version",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "1.35", label: "1.35" },
+                        Json { id: "1.34", label: "1.34" },
+                        Json { id: "1.33", label: "1.33" },
+                        Json { id: "1.32", label: "1.32" },
+                        Json { id: "1.31", label: "1.31" },
+                        Json { id: "1.30", label: "1.30" }
+                    ],
+                    defaultValue: "1.34"
+                },
+                clusterRoleField,
+                Json {
+                    key: "instanceType",
+                    label: "Node Instance Type",
+                    kind: "size-picker",
+                    required: true,
+                    sizes: ec2Sizes(),
+                    defaultValue: "t3.medium"
+                },
+                Json {
+                    key: "diskSizeGb",
+                    label: "Disk Per Node",
+                    kind: "disk-slider",
+                    required: false,
+                    minGb: 20,
+                    maxGb: 1024,
+                    defaultGb: 20,
+                    stepGb: 10,
+                    description: "Root EBS volume size attached to each worker node."
+                },
+                Json {
+                    key: "nodeCount",
+                    label: "Node Count",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "2",
+                    minValue: 1,
+                    stepValue: 1,
+                    description: "Initial number of nodes in the managed node group."
+                },
+                nodeRoleField
+            ]
+        })
+    }
+
+    if typeId == "ebs-volume" {
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Name (Tag)", kind: "text", required: false },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "volumeType",
+                    label: "Volume Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "gp3", label: "gp3 (General Purpose SSD)" },
+                        Json { id: "gp2", label: "gp2 (General Purpose SSD)" },
+                        Json { id: "io2", label: "io2 (Provisioned IOPS SSD)" },
+                        Json { id: "st1", label: "st1 (Throughput Optimized HDD)" },
+                        Json { id: "sc1", label: "sc1 (Cold HDD)" }
+                    ],
+                    defaultValue: "gp3"
+                },
+                Json {
+                    key: "sizeGb",
+                    label: "Size (GB)",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "20",
+                    minValue: 1,
+                    maxValue: 16384
+                },
+                Json {
+                    key: "availabilityZone",
+                    label: "Availability Zone",
+                    kind: "text",
+                    required: true,
+                    description: "e.g. us-east-1a"
+                }
+            ]
+        })
+    }
+
+    if typeId == "elastic-ip" {
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Name (Tag)", kind: "text", required: false },
+                regionField(defaultRegion, "")
+            ]
+        })
+    }
+
+    if typeId == "auto-scaling-group" {
+        ltRes := ec2Call(creds, http, "DescribeLaunchTemplates", Json {})
+        ltItems := ltRes.flag("ok") ? xmlList(ltRes.get("data"), "launchTemplatesSet", "item") : []
+        var ltOptions: Json[] = []
+        for lt in ltItems {
+            ltId := lt.text("launchTemplateId")
+            ltName := lt.text("launchTemplateName")
+            ltOptions.push(Json {
+                id: ltId,
+                label: ltName + " (" + ltId + ")"
+            })
+        }
+        var ltField = Json {
+            key: "launchTemplateId",
+            label: "Launch Template",
+            kind: ltOptions.length > 0 ? "select" : "text",
+            required: true,
+            description: "Launch Template ID"
+        }
+        if ltOptions.length > 0 {
+            ltField = ltField.set("options", jsonValue(ltOptions))
+        }
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Group Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                ltField,
+                Json { key: "minSize", label: "Min Size", kind: "number", required: true, defaultValue: "1" },
+                Json { key: "maxSize", label: "Max Size", kind: "number", required: true, defaultValue: "3" },
+                Json { key: "desiredCapacity", label: "Desired Capacity", kind: "number", required: true, defaultValue: "1" }
+            ]
+        })
+    }
+
+    if typeId == "ecs-service" {
+        clustersTask := spawn jsonCall(creds, http, "ecs", "AmazonEC2ContainerServiceV20141113.ListClusters", Json {})
+        familiesTask := spawn jsonCall(creds, http, "ecs", "AmazonEC2ContainerServiceV20141113.ListTaskDefinitionFamilies", Json {})
+        clustersRes := clustersTask.result()
+        familiesRes := familiesTask.result()
+
+        var clusterOptions: Json[] = []
+        if clustersRes.flag("ok") {
+            for arnItem in clustersRes.get("data").rows("clusterArns") {
+                arn := arnItem.asText()
+                parts := split(arn, "/")
+                shortName := parts.length > 0 && parts[parts.length - 1] != "" ? parts[parts.length - 1] : arn
+                clusterOptions.push(Json { id: shortName, label: shortName })
+            }
+        }
+        var taskFamilyOptions: Json[] = []
+        if familiesRes.flag("ok") {
+            for famItem in familiesRes.get("data").rows("families") {
+                fam := famItem.asText()
+                taskFamilyOptions.push(Json { id: fam, label: fam })
+            }
+        }
+        var clusterField = Json {
+            key: "cluster",
+            label: "Cluster",
+            kind: clusterOptions.length > 0 ? "select" : "text",
+            required: true
+        }
+        if clusterOptions.length > 0 {
+            clusterField = clusterField.set("options", jsonValue(clusterOptions))
+        }
+        var taskDefField = Json {
+            key: "taskDefinition",
+            label: "Task Definition Family",
+            kind: taskFamilyOptions.length > 0 ? "select" : "text",
+            required: true,
+            description: "Task definition family name (uses latest ACTIVE revision)"
+        }
+        if taskFamilyOptions.length > 0 {
+            taskDefField = taskDefField.set("options", jsonValue(taskFamilyOptions))
+        }
+        return configOk(Json {
+            fields: [
+                Json { key: "serviceName", label: "Service Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                clusterField,
+                taskDefField,
+                Json {
+                    key: "launchType",
+                    label: "Launch Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "FARGATE", label: "Fargate" },
+                        Json { id: "EC2", label: "EC2" }
+                    ],
+                    defaultValue: "FARGATE"
+                },
+                Json { key: "desiredCount", label: "Desired Count", kind: "number", required: true, defaultValue: "1" }
+            ]
+        })
+    }
+
+    if typeId == "batch-job-queue" {
+        ceRes := jsonCall(creds, http, "batch", "AWSBatch.DescribeComputeEnvironments", Json {})
+        var ceOptions: Json[] = []
+        if ceRes.flag("ok") {
+            for ce in ceRes.get("data").rows("computeEnvironments") {
+                ceName := ce.text("computeEnvironmentName")
+                ceArn := ce.text("computeEnvironmentArn")
+                ceOptions.push(Json {
+                    id: ceArn != "" ? ceArn : ceName,
+                    label: ceName
+                })
+            }
+        }
+        var ceField = Json {
+            key: "computeEnvironment",
+            label: "Compute Environment",
+            kind: ceOptions.length > 0 ? "select" : "text",
+            required: true,
+            description: "Compute environment ARN"
+        }
+        if ceOptions.length > 0 {
+            ceField = ceField.set("options", jsonValue(ceOptions))
+        }
+        return configOk(Json {
+            fields: [
+                Json { key: "jobQueueName", label: "Queue Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                ceField,
+                Json { key: "priority", label: "Priority", kind: "number", required: false, defaultValue: "1" },
+                Json {
+                    key: "state",
+                    label: "State",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "ENABLED", label: "Enabled" },
+                        Json { id: "DISABLED", label: "Disabled" }
+                    ],
+                    defaultValue: "ENABLED"
+                }
+            ]
+        })
+    }
+
+    if typeId == "lambda-function" {
+        usableRoles := listIamRoles(creds, http)
+        allRoleOptions := pickRolesForPrincipal(usableRoles, "lambda.amazonaws.com", ["lambda", "execution"])
+        nodejsDefault := "exports.handler = async (event) => {\n  return { statusCode: 200, body: \"Hello from Lambda!\" };\n};\n"
+        pythonDefault := "def lambda_handler(event, context):\n    return {\"statusCode\": 200, \"body\": \"Hello from Lambda!\"}\n"
+        rubyDefault := "def lambda_handler(event:, context:)\n  { statusCode: 200, body: \"Hello from Lambda!\" }\nend\n"
+        var roleField = Json {
+            key: "role",
+            label: "Execution Role",
+            kind: allRoleOptions.length > 0 ? "select" : "text",
+            required: true,
+            description: "IAM role ARN for the function's execution role",
+            actions: [
+                Json {
+                    id: "generate-role",
+                    label: "+ Generate role",
+                    description: "Create a fresh IAM role with AWSLambdaBasicExecutionRole attached and select it."
+                }
+            ]
+        }
+        if allRoleOptions.length > 0 {
+            roleField = roleField.set("options", jsonValue(allRoleOptions))
+        }
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Function Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "runtime",
+                    label: "Runtime",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "nodejs24.x", label: "Node.js 24.x" },
+                        Json { id: "nodejs22.x", label: "Node.js 22.x" },
+                        Json { id: "python3.14", label: "Python 3.14" },
+                        Json { id: "python3.13", label: "Python 3.13" },
+                        Json { id: "python3.12", label: "Python 3.12" },
+                        Json { id: "ruby4.0", label: "Ruby 4.0" },
+                        Json { id: "ruby3.4", label: "Ruby 3.4" },
+                        Json { id: "ruby3.3", label: "Ruby 3.3" }
+                    ],
+                    defaultValue: "nodejs24.x",
+                    description: "Java and .NET runtimes require pre-built deployment packages; use the AWS console to upload those."
+                },
+                Json {
+                    key: "architecture",
+                    label: "Architecture",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "arm64", label: "arm64 (Graviton)" },
+                        Json { id: "x86_64", label: "x86_64" }
+                    ],
+                    defaultValue: "arm64",
+                    description: "Every supported runtime runs on both. arm64 is billed at a lower rate per GB-second; it can only be changed later by redeploying the code."
+                },
+                roleField,
+                Json {
+                    key: "code_nodejs",
+                    label: "Source Code (index.js)",
+                    kind: "code",
+                    codeLanguage: "javascript",
+                    required: true,
+                    showWhen: Json { fieldKey: "runtime", fieldValues: ["nodejs24.x", "nodejs22.x"] },
+                    defaultValue: nodejsDefault,
+                    description: "Saved as index.js. Handler entry point is index.handler."
+                },
+                Json {
+                    key: "code_python",
+                    label: "Source Code (lambda_function.py)",
+                    kind: "code",
+                    codeLanguage: "python",
+                    required: true,
+                    showWhen: Json { fieldKey: "runtime", fieldValues: ["python3.14", "python3.13", "python3.12"] },
+                    defaultValue: pythonDefault,
+                    description: "Saved as lambda_function.py. Handler entry point is lambda_function.lambda_handler."
+                },
+                Json {
+                    key: "code_ruby",
+                    label: "Source Code (lambda_function.rb)",
+                    kind: "code",
+                    codeLanguage: "ruby",
+                    required: true,
+                    showWhen: Json { fieldKey: "runtime", fieldValues: ["ruby4.0", "ruby3.4", "ruby3.3"] },
+                    defaultValue: rubyDefault,
+                    description: "Saved as lambda_function.rb. Handler entry point is lambda_function.lambda_handler."
+                },
+                Json { key: "memorySize", label: "Memory (MB)", kind: "number", required: false, defaultValue: "128" },
+                Json { key: "timeout", label: "Timeout (s)", kind: "number", required: false, defaultValue: "3" }
+            ]
+        })
+    }
+
+    return createNotHandled()
+}
+
+// ---------------------------------------------------------------------------
+// computeCreateResource
+// ---------------------------------------------------------------------------
+
+export func computeCreateResource(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    if typeId == "ec2-instance" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        instanceType := fieldNonEmpty(fields, "instanceType", "t3.micro")
+        arch := instanceTypeArch(instanceType)
+        imageField := fieldOr(fields, "imageId", "")
+        var resolvedImageId = imageField
+        if isImageFamily(imageField) {
+            amiRes := resolveAmiId(rCreds, http, imageField, arch)
+            if !amiRes.flag("ok") { return wrapCallErr(amiRes) }
+            resolvedImageId = amiRes.text("imageId")
+        }
+
+        var params = Json {
+            ImageId: resolvedImageId,
+            InstanceType: instanceType,
+            MinCount: "1",
+            MaxCount: "1"
+        }
+
+        sshKey := fieldOr(fields, "sshKey", "")
+        if sshKey != "" {
+            kpRes := ensureEc2KeyPair(rCreds, http, sshKey)
+            if !kpRes.flag("ok") { return kpRes }
+            params = params.set("KeyName", jsonValue(kpRes.text("keyName")))
+        }
+
+        diskSizeGb := fieldOr(fields, "diskSizeGb", "")
+        if diskSizeGb != "" {
+            params = params.set("BlockDeviceMapping.1.DeviceName", jsonValue("/dev/xvda"))
+            params = params.set("BlockDeviceMapping.1.Ebs.VolumeSize", jsonValue(diskSizeGb))
+            params = params.set("BlockDeviceMapping.1.Ebs.VolumeType", jsonValue("gp3"))
+        }
+
+        if fieldOr(fields, "addExtraDisk", "") == "true" {
+            params = params.set("BlockDeviceMapping.2.DeviceName", jsonValue("/dev/sdf"))
+            params = params.set("BlockDeviceMapping.2.Ebs.VolumeSize", jsonValue(fieldNonEmpty(fields, "extraDiskSizeGb", "100")))
+            params = params.set("BlockDeviceMapping.2.Ebs.VolumeType", jsonValue(fieldNonEmpty(fields, "extraDiskType", "gp3")))
+            params = params.set("BlockDeviceMapping.2.Ebs.DeleteOnTermination", jsonValue("false"))
+        }
+
+        network := fieldOr(fields, "network", "")
+        if network != "" {
+            params = params.set("SubnetId", jsonValue(network))
+        }
+
+        securityGroup := fieldOr(fields, "securityGroup", "")
+        if securityGroup != "" {
+            params = params.set("SecurityGroupId.1", jsonValue(securityGroup))
+        } else if fieldOr(fields, "openSshPort", "") == "true" {
+            sgRes := ensureAgentSshSecurityGroup(rCreds, http)
+            if !sgRes.flag("ok") { return sgRes }
+            params = params.set("SecurityGroupId.1", jsonValue(sgRes.text("groupId")))
+        }
+
+        runRes := ec2Call(rCreds, http, "RunInstances", params)
+        if !runRes.flag("ok") { return wrapCallErr(runRes) }
+        instances := xmlList(runRes.get("data"), "instancesSet", "item")
+        if instances.length == 0 {
+            return createErr("EC2 RunInstances returned no instance")
+        }
+        inst := instances[0]
+        instanceId := inst.text("instanceId")
+
+        instName := fieldOr(fields, "name", "")
+        if instName != "" {
+            tagRes := ec2Call(rCreds, http, "CreateTags", Json {
+                "ResourceId.1": instanceId,
+                "Tag.1.Key": "Name",
+                "Tag.1.Value": instName
+            })
+            if !tagRes.flag("ok") { return wrapCallErr(tagRes) }
+        }
+
+        sshUser := isImageFamily(imageField) ? familySshUsername(imageField) : ec2SshUsernameFromImageName(imageField)
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "ec2-instance",
+            instanceId,
+            instName != "" ? instName : instanceId,
+            Json {
+                name: instName,
+                region,
+                instanceId,
+                instanceType: inst.text("instanceType"),
+                availabilityZone: inst.get("placement").text("availabilityZone"),
+                state: "pending",
+                imageId: inst.text("imageId"),
+                vpcId: inst.text("vpcId"),
+                subnetId: inst.text("subnetId"),
+                sshUsername: sshUser
+            },
+            Json {
+                publicIp: "",
+                privateIp: inst.text("privateIpAddress"),
+                publicDns: ""
+            },
+            nowIso
+        ))
+    }
+
+    if typeId == "eks-cluster" {
+        return createEksCluster(creds, http, accountId, fields)
+    }
+
+    if typeId == "ebs-volume" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        volumeType := fieldNonEmpty(fields, "volumeType", "gp3")
+        sizeStr := fieldNonEmpty(fields, "sizeGb", "20")
+        az := fieldOr(fields, "availabilityZone", "")
+        volRes := ec2Call(rCreds, http, "CreateVolume", Json {
+            VolumeType: volumeType,
+            Size: sizeStr,
+            AvailabilityZone: az
+        })
+        if !volRes.flag("ok") { return wrapCallErr(volRes) }
+        volumeId := volRes.get("data").text("volumeId")
+        volName := fieldOr(fields, "name", "")
+        if volName != "" {
+            tagRes := ec2Call(rCreds, http, "CreateTags", Json {
+                "ResourceId.1": volumeId,
+                "Tag.1.Key": "Name",
+                "Tag.1.Value": volName
+            })
+            if !tagRes.flag("ok") { return wrapCallErr(tagRes) }
+        }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "ebs-volume",
+            volumeId,
+            volName != "" ? volName : volumeId,
+            Json {
+                volumeId,
+                region,
+                availabilityZone: az,
+                sizeGb: parseNumberOr(sizeStr, 20),
+                volumeType,
+                state: "creating",
+                encrypted: false,
+                attachedTo: ""
+            },
+            Json {},
+            nowIso
+        ))
+    }
+
+    if typeId == "elastic-ip" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        allocRes := ec2Call(rCreds, http, "AllocateAddress", Json { Domain: "vpc" })
+        if !allocRes.flag("ok") { return wrapCallErr(allocRes) }
+        allocationId := allocRes.get("data").text("allocationId")
+        publicIp := allocRes.get("data").text("publicIp")
+        eipName := fieldOr(fields, "name", "")
+        if eipName != "" {
+            tagRes := ec2Call(rCreds, http, "CreateTags", Json {
+                "ResourceId.1": allocationId,
+                "Tag.1.Key": "Name",
+                "Tag.1.Value": eipName
+            })
+            if !tagRes.flag("ok") { return wrapCallErr(tagRes) }
+        }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "elastic-ip",
+            allocationId,
+            publicIp != "" ? publicIp : allocationId,
+            Json {
+                allocationId,
+                region,
+                publicIp,
+                associationId: "",
+                instanceId: "",
+                networkInterfaceId: "",
+                domain: "vpc"
+            },
+            Json { publicIp },
+            nowIso
+        ))
+    }
+
+    if typeId == "auto-scaling-group" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        launchTemplateId := fieldOr(fields, "launchTemplateId", "")
+        minSize := fieldNonEmpty(fields, "minSize", "1")
+        maxSize := fieldNonEmpty(fields, "maxSize", "3")
+        desiredCapacity := fieldNonEmpty(fields, "desiredCapacity", "1")
+        asgRes := ec2QueryCall(rCreds, http, "autoscaling", "CreateAutoScalingGroup", "2011-01-01", Json {
+            AutoScalingGroupName: name,
+            "LaunchTemplate.LaunchTemplateId": launchTemplateId,
+            "LaunchTemplate.Version": "$Default",
+            MinSize: minSize,
+            MaxSize: maxSize,
+            DesiredCapacity: desiredCapacity
+        })
+        if !asgRes.flag("ok") { return wrapCallErr(asgRes) }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "auto-scaling-group",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                minSize: parseNumberOr(minSize, 1),
+                maxSize: parseNumberOr(maxSize, 3),
+                desiredCapacity: parseNumberOr(desiredCapacity, 1),
+                status: "",
+                healthCheckType: "EC2",
+                availabilityZones: "",
+                launchTemplate: launchTemplateId,
+                instanceCount: 0
+            },
+            Json { autoScalingGroupArn: "" },
+            nowIso
+        ))
+    }
+
+    if typeId == "ecs-service" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        serviceName := fieldOr(fields, "serviceName", "")
+        cluster := fieldOr(fields, "cluster", "")
+        taskDefinition := fieldOr(fields, "taskDefinition", "")
+        launchType := fieldNonEmpty(fields, "launchType", "FARGATE")
+        desiredCount := parseNumberOr(fieldNonEmpty(fields, "desiredCount", "1"), 1)
+        var body = Json {
+            serviceName,
+            cluster,
+            taskDefinition,
+            launchType,
+            desiredCount
+        }
+        if launchType == "FARGATE" {
+            body = body.set("networkConfiguration", Json {
+                awsvpcConfiguration: Json {
+                    assignPublicIp: "ENABLED",
+                    subnets: []
+                }
+            })
+        }
+        svcRes := jsonCall(rCreds, http, "ecs", "AmazonEC2ContainerServiceV20141113.CreateService", body)
+        if !svcRes.flag("ok") { return wrapCallErr(svcRes) }
+        svc := svcRes.get("data").get("service")
+        extId := cluster + "/" + serviceName
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "ecs-service",
+            extId,
+            serviceName,
+            Json {
+                serviceName,
+                region,
+                clusterName: cluster,
+                status: svc.text("status") != "" ? svc.text("status") : "ACTIVE",
+                launchType,
+                desiredCount,
+                runningCount: 0,
+                taskDefinition
+            },
+            Json { serviceArn: svc.text("serviceArn") },
+            nowIso
+        ))
+    }
+
+    if typeId == "batch-job-queue" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        jobQueueName := fieldOr(fields, "jobQueueName", "")
+        computeEnvironment := fieldOr(fields, "computeEnvironment", "")
+        priority := parseNumberOr(fieldNonEmpty(fields, "priority", "1"), 1)
+        state := fieldNonEmpty(fields, "state", "ENABLED")
+        qRes := jsonCall(rCreds, http, "batch", "AWSBatch.CreateJobQueue", Json {
+            jobQueueName,
+            state,
+            priority,
+            computeEnvironmentOrder: [Json { order: 1, computeEnvironment }]
+        })
+        if !qRes.flag("ok") { return wrapCallErr(qRes) }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "batch-job-queue",
+            jobQueueName,
+            jobQueueName,
+            Json {
+                jobQueueName,
+                region,
+                state,
+                status: "CREATING",
+                priority,
+                schedulingPolicyArn: ""
+            },
+            Json { jobQueueArn: qRes.get("data").text("jobQueueArn") },
+            nowIso
+        ))
+    }
+
+    if typeId == "lambda-function" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        runtime := fieldNonEmpty(fields, "runtime", "nodejs24.x")
+        role := fieldOr(fields, "role", "")
+        memorySize := fieldNonEmpty(fields, "memorySize", "128")
+        timeout := fieldNonEmpty(fields, "timeout", "3")
+        architecture := fieldOr(fields, "architecture", "") == "x86_64" ? "x86_64" : "arm64"
+
+        var handler = "index.handler"
+        var code = fieldOr(fields, "code_nodejs", "")
+        var ext = ".js"
+        if startsWith(runtime, "python") {
+            handler = "lambda_function.lambda_handler"
+            code = fieldOr(fields, "code_python", "")
+            ext = ".py"
+        } else if startsWith(runtime, "ruby") {
+            handler = "lambda_function.lambda_handler"
+            code = fieldOr(fields, "code_ruby", "")
+            ext = ".rb"
+        }
+
+        hParts := split(handler, ".")
+        fileName := hParts.length > 0 && hParts[0] != "" ? hParts[0] : "index"
+        zipInfo := buildLambdaZipBase64(fileName + ext, code)
+
+        createBody := Json {
+            FunctionName: name,
+            Runtime: runtime,
+            Role: role,
+            Handler: handler,
+            Code: Json { ZipFile: zipInfo.text("zipBase64") },
+            Architectures: [architecture],
+            MemorySize: parseIntOr(memorySize, 128),
+            Timeout: parseIntOr(timeout, 3)
+        }
+        fnRes := restJsonCall(rCreds, http, "lambda", "/2015-03-31/functions", createBody, "POST")
+        if !fnRes.flag("ok") { return wrapCallErr(fnRes) }
+        functionArn := fnRes.get("data").text("FunctionArn")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "lambda-function",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                runtime,
+                handler,
+                architecture,
+                packageType: "Zip",
+                codeSize: "" + zipInfo.num("codeByteLen"),
+                memorySize,
+                timeout,
+                state: "Active",
+                lastModified: nowIso
+            },
+            Json { functionArn },
+            nowIso
+        ))
+    }
+
+    return createNotHandled()
+}

@@ -1,0 +1,87 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join, toLower, endsWith, substring, len } from "std/str"
+import { findMatches } from "std/regex"
+import { finite } from "std/math"
+import { dict } from "std/collections"
+import { linodeGet, parseNum } from "./api"
+
+func slug(s: string) string {
+    tokens := findMatches("[a-z0-9]+", "", toLower(s)).list()
+    var parts: string[] = []
+    for tok in tokens {
+        items := tok.list()
+        if items.length > 0 && items[0].asText() != "" {
+            parts.push(items[0].asText())
+        }
+    }
+    joined := join(parts, "-")
+    return len(joined) > 60 ? substring(joined, 0, 60) : joined
+}
+
+export func creditsFromAccount(account: Json) Json[] {
+    var out: Json[] = []
+    seen := dict<bool>()
+    for p in account.rows("active_promotions") {
+        remField := p.get("credit_remaining")
+        var remVal = jsonValue(null)
+        if remField.kind() == "number" && finite(remField.asNum()) {
+            remVal = jsonValue(remField.asNum())
+        } else if remField.kind() == "string" {
+            remVal = parseNum(remField.asText())
+        }
+        if remVal.kind() != "number" { continue }
+        remaining := remVal.asNum()
+
+        baseName := p.text("summary") != "" ? p.text("summary") :
+            (p.text("service_type") != "" ? p.text("service_type") : "promotion")
+        expRaw := p.text("expire_dt")
+        expDate := len(expRaw) >= 10 ? substring(expRaw, 0, 10) : expRaw
+        var key = "promo:" + slug(baseName) + ":" + expDate
+        for seen.has(key) {
+            key = key + "+"
+        }
+        seen.put(key, true)
+
+        label := p.text("summary") != "" ? p.text("summary") : "Promotional credit"
+        var entry = Json {
+            key,
+            label,
+            remaining,
+            currency: "USD"
+        }
+        if expRaw != "" {
+            expiresAt := endsWith(expRaw, "Z") ? expRaw : expRaw + "Z"
+            entry = entry.set("expiresAt", jsonValue(expiresAt))
+        }
+        out.push(entry)
+    }
+
+    balField := account.get("balance")
+    bal := balField.kind() == "number" && finite(balField.asNum()) ? balField.asNum() : 0
+    if bal < 0 {
+        out.push(Json {
+            key: "account-credit",
+            label: "Account credit",
+            remaining: -bal,
+            currency: "USD"
+        })
+    }
+    return out
+}
+
+export func fetchCredits(cfg: Json, http: HttpHostServices) Json {
+    res := linodeGet(cfg, http, "/account", Json {}, Json {})
+    if !res.flag("ok") {
+        st := res.num("status")
+        if st == 401 || st == 403 {
+            return Json {
+                ok: false,
+                creditAccessError: true,
+                error: "The personal access token cannot read the account. Promotions and account credit need the Account scope (read-only is enough)."
+            }
+        }
+        return res
+    }
+    return Json { ok: true, items: creditsFromAccount(res.get("body")) }
+}

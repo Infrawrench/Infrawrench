@@ -1,0 +1,491 @@
+// What a request has to look like before its handler runs. The rules are data
+// (`contract.json`, taken from the published API's own schemas), so every route
+// refuses the same requests, with the same sentences, wherever it is written.
+import { embed } from "std/embed"
+import { HttpReply, HttpRequest, httpJson } from "std/http"
+import { Dict, dict, includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { finite, trunc, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { contains, indexOf, join, len, replace, split, startsWith, substring, toLower, toUpper, trim } from "std/str"
+import { decodeUrlComponent, resolveUrl } from "std/url"
+import { commitmentRangeProblem, efficiencyProblem, resourceReportProblem } from "./config_rules"
+
+func contract() Json { return embed<Json>("./contract.json") }
+
+struct Issue {
+    path: Json[]
+    message: string
+}
+
+// A value as its checks see it: after trimming or reading a number out of text.
+struct Read {
+    value: Json
+    num: number
+    issues: Issue[]
+}
+
+func one(path: Json[], message: string) Issue[] {
+    var out: Issue[] = [Issue { path, message }]
+    return out
+}
+
+func under(path: Json[], key: Json) Json[] {
+    var out: Json[] = []
+    for p in path { out.push(p) }
+    out.push(key)
+    return out
+}
+
+func expectedOf(def: Json) string {
+    if def.text("m") != "" { return def.text("m") }
+    return "Expected " + def.text("x")
+}
+
+func isUnset(value: Json) bool { return !value.exists() }
+
+func sameLiteral(value: Json, literal: Json) bool {
+    return value.exists() && value.kind() == literal.kind() && value.encode() == literal.encode()
+}
+
+// The form a definition takes on the wire, before any trimming or conversion.
+func sentForm(defs: Json, at: number) Json {
+    def := defs.at(at)
+    if def.text("t") == "ref" { return sentForm(defs, def.num("to")) }
+    return def.get("from").exists() ? sentForm(defs, def.num("from")) : def
+}
+
+// Whether a member of a union is worth trying: the right kind of value, and
+// where members are told apart by a fixed field, the right one of them.
+func couldBe(defs: Json, at: number, value: Json) bool {
+    def := sentForm(defs, at)
+    kind := def.text("t")
+    if kind == "any" { return true }
+    if kind == "literal" { return sameLiteral(value, def.get("v")) }
+    if kind == "union" {
+        for member in def.get("u").list() { if couldBe(defs, member.asNum(), value) { return true } }
+        return false
+    }
+    if kind == "undefined" { return false }
+    if kind != value.kind() { return false }
+    if kind != "object" { return true }
+    for prop in def.get("p").list() {
+        if prop.at(2).asNum() == 1 { continue }
+        field := defs.at(prop.at(1).asNum())
+        if field.text("t") == "literal" && !sameLiteral(value.get(prop.at(0).asText()), field.get("v")) { return false }
+    }
+    return true
+}
+
+func filterProblem(filter: Json) string {
+    op := filter.text("op")
+    values := filter.get("values").list()
+    if op == "is_set" || op == "is_not_set" {
+        if !includes(["tag", "virtual_tag"], filter.text("dimension")) { return "IS SET and IS NOT SET apply to tags and virtual tags only." }
+        return values.length > 0 ? "IS SET and IS NOT SET take no values." : ""
+    }
+    if values.length == 0 { return "A filter needs at least one value." }
+    if !includes(["flexible_match", "contains", "not_contains", "starts_with"], op) { return "" }
+    for v in values { if v.asText() == "" { return "A text match needs a value to look for; an empty one matches everything." } }
+    if op != "flexible_match" { return "" }
+    for v in values {
+        if trim(replace(replace(v.asText(), "_", " "), "-", " ")) == "" {
+            return "A flexible match ignores spaces, underscores and hyphens, so a value made only of those matches nothing but empty values. Use IS NOT SET instead."
+        }
+    }
+    return ""
+}
+
+func emailProblem(value: string) string {
+    fine := !startsWith(value, ".") && !contains(value, "..") && testPattern("^([A-Z0-9_'+\\-.]*)[A-Z0-9_+-]@([A-Z0-9][A-Z0-9-]*\\.)+[A-Z]{2,}$", "", toUpper(value))
+    return fine ? "" : "Invalid email"
+}
+
+func sizeOf(value: Json) number {
+    return value.kind() == "string" ? len(value.asText()) : value.kind() == "array" ? value.list().length : value.keys().length
+}
+
+func allDifferent(items: Json[]) bool {
+    seen := dict<bool>()
+    for item in items {
+        key := item.encode()
+        if seen.getOr(key, false) { return false }
+        seen.put(key, true)
+    }
+    return true
+}
+
+// "" when the check holds, otherwise the sentence to refuse it with.
+func checkProblem(check: Json, read: Read) string {
+    name := check.at(0).asText()
+    value := read.value
+    n := read.num
+    a := check.at(4).asNum()
+    said := check.at(1).asText() != "" ? check.at(1).asText() : "Expected " + (check.at(2).asText() != "" ? check.at(2).asText() : "<filter>")
+    if name == "url" { return testPattern("^[A-Za-z][A-Za-z0-9+.-]*:.", "", value.asText()) && resolveUrl(value.asText(), "").text("href") != "" ? "" : "Invalid url" }
+    if name == "email" { return emailProblem(value.asText()) }
+    if name == "bulkSome" { return value.get("reportIds").list().length + value.get("folderIds").list().length > 0 ? "" : "Select at least one report or folder." }
+    if name == "bulkMost" { return value.get("reportIds").list().length + value.get("folderIds").list().length <= 500 ? "" : "At most 500 items per request." }
+    if name == "k8sConfig" { return efficiencyProblem(value) }
+    if name == "resourceConfig" { return resourceReportProblem(value) }
+    star := indexOf(value.asText(), "*")
+    holds := match name {
+        "least" => sizeOf(value) >= a,
+        "most" => sizeOf(value) <= a,
+        "entries" => sizeOf(value) <= a,
+        "between" => n >= a && n <= check.at(5).asNum(),
+        "min" => n >= a,
+        "max" => n <= a,
+        "over" => n > a,
+        "int" => finite(n) && trunc(n) == n && n <= 9007199254740991 && n >= -9007199254740991,
+        "finite" => finite(n),
+        "numeric" => testPattern("^[+-]?\\d*\\.?\\d+(?:[Ee][+-]?\\d+)?$", "", value.asText()),
+        "unique" => allDifferent(value.list()),
+        "trimmed" => trim(value.asText()) == value.asText(),
+        "filled" => value.asText() != "",
+        "text" => value.kind() == "string",
+        "record" => value.kind() == "object",
+        "object" => value.kind() == "object" || value.kind() == "array",
+        "pattern" => testPattern(check.at(4).asText(), "", value.asText()),
+        "noStar" => star < 0,
+        "tagPattern" => trim(value.asText()) != "" && trim(value.asText()) != "*" && (star < 0 || star == len(value.asText()) - 1),
+        "positiveRate" => finite(parseNumber(value.asText())) && parseNumber(value.asText()) >= 0.0000000001 && parseNumber(value.asText()) <= 1000000000,
+        _ => true,
+    }
+    return holds ? "" : said
+}
+
+func converted(way: string, read: Read) Read {
+    text := read.value.asText()
+    if way == "number" {
+        n := trim(text) == "" ? 0 : parseNumber(text)
+        return Read { value: finite(n) ? jsonValue(n) : jsonValue(null), num: n, issues: [] }
+    }
+    if read.value.kind() != "string" { return read }
+    next := match way {
+        "trim" => trim(text),
+        "lower" => toLower(text),
+        "upper" => toUpper(text),
+        "trimLower" => toLower(trim(text)),
+        "trimUpper" => toUpper(trim(text)),
+        _ => text,
+    }
+    return Read { value: jsonValue(next), num: 0, issues: [] }
+}
+
+func objectIssues(defs: Json, def: Json, value: Json, path: Json[], strict: bool) Issue[] {
+    var out: Issue[] = []
+    known := dict<bool>()
+    for prop in def.get("p").list() { known.put(prop.at(0).asText(), true) }
+    open := def.get("i").list()
+    if strict && open.length == 0 {
+        for key in value.keys() {
+            if !known.getOr(key, false) { out.push(Issue { path: under(path, jsonValue(key)), message: "Expected no excess property" }) }
+        }
+    }
+    for prop in def.get("p").list() {
+        key := prop.at(0).asText()
+        field := value.get(key)
+        if isUnset(field) {
+            if prop.at(2).asNum() != 1 { out.push(Issue { path: under(path, jsonValue(key)), message: prop.at(3).asText() != "" ? prop.at(3).asText() : "Missing key" }) }
+            continue
+        }
+        for issue in readValue(defs, prop.at(1).asNum(), field, under(path, jsonValue(key)), strict).issues { out.push(issue) }
+    }
+    for rule in open {
+        for key in value.keys() {
+            if known.getOr(key, false) { continue }
+            for issue in readValue(defs, rule.at(0).asNum(), jsonValue(key), under(path, jsonValue(key)), strict).issues { out.push(issue) }
+            for issue in readValue(defs, rule.at(1).asNum(), value.get(key), under(path, jsonValue(key)), strict).issues { out.push(issue) }
+        }
+    }
+    return out
+}
+
+func unionIssues(defs: Json, def: Json, value: Json, path: Json[], strict: bool) Issue[] {
+    var out: Issue[] = []
+    for member in def.get("u").list() {
+        if !couldBe(defs, member.asNum(), value) { continue }
+        tried := readValue(defs, member.asNum(), value, path, strict).issues
+        if tried.length == 0 { return tried }
+        for issue in tried { out.push(issue) }
+    }
+    return out.length > 0 ? out : one(path, expectedOf(def))
+}
+
+func ownIssues(defs: Json, def: Json, value: Json, path: Json[], strict: bool) Issue[] {
+    var none: Issue[] = []
+    kind := def.text("t")
+    if kind == "any" { return none }
+    if kind == "union" { return unionIssues(defs, def, value, path, strict) }
+    if kind == "literal" { return sameLiteral(value, def.get("v")) ? none : one(path, expectedOf(def)) }
+    if kind != value.kind() { return one(path, expectedOf(def)) }
+    if kind == "object" { return objectIssues(defs, def, value, path, strict) }
+    if kind != "array" { return none }
+    fixed := def.get("e").list()
+    for i, item := range value.list() {
+        at := i < fixed.length ? fixed[i].asNum() : def.get("r").exists() ? def.num("r") : -1
+        if at < 0 { continue }
+        for issue in readValue(defs, at, item, under(path, jsonValue(i)), strict).issues { none.push(issue) }
+    }
+    return none
+}
+
+func readValue(defs: Json, at: number, value: Json, path: Json[], strict: bool) Read {
+    def := defs.at(at)
+    if def.text("t") == "ref" { return readValue(defs, def.num("to"), value, path, strict) }
+    var read = Read { value, num: value.kind() == "number" ? value.asNum() : 0, issues: [] }
+    if def.get("from").exists() {
+        source := defs.at(def.num("from"))
+        // Checks repeated on the text as it was sent only describe it: they count once it is trimmed.
+        if source.get("c").list().length > 0 && !source.get("from").exists() && source.get("c").encode() == def.get("c").encode() {
+            wrong := ownIssues(defs, source, value, path, strict)
+            if wrong.length > 0 { return Read { value, num: read.num, issues: wrong } }
+        } else {
+            read = readValue(defs, def.num("from"), value, path, strict)
+            if read.issues.length > 0 { return read }
+        }
+        for way in def.get("ways").list() { read = converted(way.asText(), read) }
+    }
+    // A number that could not be read stays a number, and fails its checks.
+    if !(def.text("t") == "number" && !finite(read.num)) {
+        own := ownIssues(defs, def, read.value, path, strict)
+        if own.length > 0 { return Read { value: read.value, num: read.num, issues: own } }
+    }
+    var out: Issue[] = []
+    for check in def.get("c").list() {
+        if check.at(0).asText() == "costFilter" {
+            problem := filterProblem(read.value)
+            if problem != "" { out.push(Issue { path: under(path, jsonValue("values")), message: problem }) }
+            continue
+        }
+        if check.at(0).asText() == "commitmentRange" {
+            wrong := commitmentRangeProblem(read.value)
+            at := under(path, jsonValue("dateRange"))
+            if wrong.message != "" { out.push(Issue { path: wrong.field != "" ? under(at, jsonValue(wrong.field)) : at, message: wrong.message }) }
+            continue
+        }
+        problem := checkProblem(check, read)
+        if problem == "" { continue }
+        out.push(Issue { path, message: problem })
+        if check.at(3).asNum() == 1 { break }
+    }
+    return Read { value: read.value, num: read.num, issues: out }
+}
+
+export struct Shape {
+    // As it is meant: spaces trimmed, what was left out filled in.
+    value: Json
+    // Where the first problem is, "" for the whole.
+    at: string
+    message: string
+    // What was found there.
+    got: Json
+}
+
+// Any value against one of the shapes in a table, not only a request's.
+export func readShape(defs: Json, at: number, value: Json, strict: bool) Shape {
+    var none: Json[] = []
+    issues := readValue(defs, at, value, none, strict).issues
+    if issues.length == 0 { return Shape { value: shaped(defs, at, value), at: "", message: "", got: value } }
+    var where: string[] = []
+    var got = value
+    for part in issues[0].path {
+        where.push(part.kind() == "string" ? part.asText() : part.encode())
+        got = part.kind() == "string" ? got.get(part.asText()) : got.at(part.asNum())
+    }
+    return Shape { value: Json {}, at: join(where, "."), message: issues[0].message, got }
+}
+
+// Everything wrong with a value, each with where it is.
+export func problemsIn(defs: Json, at: number, value: Json, strict: bool) Json[] {
+    var none: Json[] = []
+    var out: Json[] = []
+    for issue in readValue(defs, at, value, none, strict).issues { out.push(Json { path: jsonValue(issue.path), message: issue.message }) }
+    return out
+}
+
+// A checked request's body as it is meant: spaces trimmed, defaults filled in.
+export func meantRequest(method: string, pattern: string, body: Json) Json {
+    table := contract()
+    rule := table.get("routes").get(method + " " + shapeOf(pattern))
+    return rule.get("body").exists() ? shaped(table.get("defs"), rule.num("body"), body) : body
+}
+
+// What is wrong with one field of a route's body, for a route that takes the
+// same thing in a body it has to read by itself.
+export func fieldProblems(method: string, pattern: string, field: string, value: Json) Json[] {
+    table := contract()
+    defs := table.get("defs")
+    rule := table.get("routes").get(method + " " + shapeOf(pattern))
+    var none: Json[] = []
+    for prop in defs.at(rule.num("body")).rows("p") {
+        if prop.at(0).asText() == field { return problemsIn(defs, prop.at(1).asNum(), value, rule.num("strict") == 1) }
+    }
+    return none
+}
+
+func usualOf(defs: Json, at: number) Json {
+    def := defs.at(at)
+    return def.text("t") == "ref" ? usualOf(defs, def.num("to")) : def.get("d")
+}
+
+func shaped(defs: Json, at: number, value: Json) Json {
+    def := defs.at(at)
+    if def.text("t") == "ref" { return shaped(defs, def.num("to"), value) }
+    if def.get("from").exists() && def.text("t") != "object" && def.text("t") != "array" {
+        var read = Read { value: shaped(defs, def.num("from"), value), num: value.asNum(), issues: [] }
+        for way in def.get("ways").list() { read = converted(way.asText(), read) }
+        return read.value
+    }
+    if def.text("t") == "object" && value.kind() == "object" {
+        var out = Json {}
+        known := dict<bool>()
+        for prop in def.get("p").list() {
+            key := prop.at(0).asText()
+            known.put(key, true)
+            field := value.get(key).exists() ? shaped(defs, prop.at(1).asNum(), value.get(key)) : usualOf(defs, prop.at(1).asNum())
+            if field.exists() { out = out.set(key, field) }
+        }
+        open := def.get("i").list()
+        if open.length > 0 { for key in value.keys() { if !known.has(key) { out = out.set(key, shaped(defs, open[0].at(1).asNum(), value.get(key))) } } }
+        return out
+    }
+    if def.text("t") == "array" && value.kind() == "array" {
+        fixed := def.get("e").list()
+        var items: Json[] = []
+        for i, item := range value.list() {
+            under_ := i < fixed.length ? fixed[i].asNum() : def.get("r").exists() ? def.num("r") : -1
+            items.push(under_ < 0 ? item : shaped(defs, under_, item))
+        }
+        return jsonValue(items)
+    }
+    if def.text("t") == "union" {
+        var none: Json[] = []
+        for member in def.get("u").list() {
+            if couldBe(defs, member.asNum(), value) && readValue(defs, member.asNum(), value, none, false).issues.length == 0 { return shaped(defs, member.asNum(), value) }
+        }
+    }
+    return value
+}
+
+func decoded(text: string) string { return decodeUrlComponent(replace(text, "+", " ")) }
+
+// The query string as the rules see it: text, or a list where a name repeats
+// or is always a list.
+func queryValues(query: string, many: Json[]) Json {
+    names := dict<Json[]>()
+    for part in split(query, "&") {
+        if part == "" { continue }
+        cut := indexOf(part, "=")
+        name := decoded(cut >= 0 ? substring(part, 0, cut) : part)
+        var held: Json[] = []
+        for v in names.getOr(name, held) { held.push(v) }
+        held.push(jsonValue(cut >= 0 ? decoded(substring(part, cut + 1, len(part))) : ""))
+        names.put(name, held)
+    }
+    var lists: string[] = []
+    for m in many { lists.push(m.asText()) }
+    var out = Json {}
+    for name in names.keys() {
+        var empty: Json[] = []
+        held := names.getOr(name, empty)
+        out = out.set(name, held.length == 1 && !includes(lists, name) ? held[0] : jsonValue(held))
+    }
+    return out
+}
+
+func shapeOf(pattern: string) string {
+    var out = ""
+    for i, part := range split(pattern, "/") {
+        out = out + (i > 0 ? "/" : "") + (startsWith(part, ":") ? ":" : part)
+    }
+    return out
+}
+
+func refused(rule: Json, issues: Issue[], firstOnly: bool) HttpReply {
+    var list: Json[] = []
+    for issue in issues {
+        if firstOnly && list.length == 1 { break }
+        list.push(Json { path: jsonValue(issue.path), message: issue.message })
+    }
+    return httpJson(400, Json { error: rule.text("error") != "" ? rule.text("error") : "Invalid request", issues: jsonValue(list) }, Json {})
+}
+
+export struct Verdict {
+    fine: bool
+    reply: HttpReply
+}
+
+export func checkRequest(method: string, pattern: string, params: Dict<string>, req: HttpRequest, body: Json) Verdict {
+    table := contract()
+    defs := table.get("defs")
+    rule := table.get("routes").get(method + " " + shapeOf(pattern))
+    passed := Verdict { fine: true, reply: httpJson(200, Json {}, Json {}) }
+    if !rule.exists() { return passed }
+    var none: Json[] = []
+    if rule.get("params").exists() {
+        var given = Json {}
+        for name in params.keys() { given = given.set(name, jsonValue(params.getOr(name, ""))) }
+        issues := readValue(defs, rule.num("params"), given, none, false).issues
+        if issues.length > 0 { return Verdict { fine: false, reply: refused(rule, issues, true) } }
+    }
+    if rule.get("query").exists() {
+        given := queryValues(req.query(), rule.get("many").list())
+        issues := readValue(defs, rule.num("query"), given, none, rule.num("strictQuery") == 1).issues
+        if issues.length > 0 { return Verdict { fine: false, reply: refused(rule, issues, rule.num("firstQuery") == 1) } }
+    }
+    if rule.get("body").exists() {
+        if trim(req.text()) != "" && trim(req.text()) != "null" && !body.present() {
+            return Verdict { fine: false, reply: refused(rule, one(none, "Expected a valid JSON body"), true) }
+        }
+        // Some routes take no body at all to mean "the defaults".
+        given := !body.present() && rule.num("lenient") == 1 ? Json {} : body
+        issues := readValue(defs, rule.num("body"), given, none, rule.num("strict") == 1).issues
+        if issues.length > 0 { return Verdict { fine: false, reply: refused(rule, issues, rule.num("first") == 1) } }
+    }
+    return passed
+}
+
+[cfg(test)]
+mod tests {
+    import { checkRequest } from "./contract"
+    import { makeHttpRequest } from "std/http"
+    import { dict } from "std/collections"
+    import { readJson } from "std/json"
+    import { assertEq, assert } from "std/testing"
+
+    func said(method: string, pattern: string, query: string, body: string) string {
+        params := dict<string>()
+        params.put("orgId", "org_1")
+        req := makeHttpRequest(method, "http://x.test/" + query, Json { "content-type": "application/json" }, body)
+        verdict := checkRequest(method, pattern, params, req, readJson(body))
+        return verdict.fine ? "" : verdict.reply.bodyText()
+    }
+
+    [test]
+    func a_host_key_is_refused_field_by_field() {
+        at := "/api/org/:orgId/ssh-host-keys/trust"
+        assertEq(said("POST", at, "", "{\"host\":\"h\",\"port\":22,\"fingerprint\":\"SHA256:abc\"}"), "")
+        missing := readJson(said("POST", at, "", "{}"))
+        assertEq(missing.text("error"), "invalid_body")
+        assertEq(missing.get("issues").list().length, 3)
+        assertEq(missing.get("issues").at(0).text("message"), "Missing key")
+        wrong := readJson(said("POST", at, "", "{\"host\":\"\",\"port\":22.5,\"fingerprint\":\"x\",\"previousFingerprint\":null}"))
+        assertEq(wrong.get("issues").list().length, 4)
+        assertEq(wrong.get("issues").at(1).text("message"), "Expected an integer")
+        assertEq(wrong.get("issues").at(3).text("message"), "Expected string")
+    }
+
+    [test]
+    func text_is_checked_as_it_is_once_trimmed() {
+        body := "{\"key\":\" New-Customers \",\"name\":\"New\",\"unit\":\"customer\",\"kind\":\"count\"}"
+        assertEq(said("POST", "/api/org/:orgId/business-metrics", "", body), "")
+        assert(said("POST", "/api/org/:orgId/business-metrics", "", "{\"key\":\"a b\",\"name\":\"New\",\"unit\":\"customer\",\"kind\":\"count\"}") != "", "a space inside is still wrong")
+    }
+
+    [test]
+    func an_unknown_route_is_left_alone() {
+        assert(said("POST", "/api/nowhere", "", "{}") == "")
+    }
+}

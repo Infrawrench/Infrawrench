@@ -1,0 +1,229 @@
+import { Session, askSession } from "std/session"
+import { jsonValue, readJson } from "std/json"
+import { uuid } from "std/crypto"
+import { parseNumber } from "std/math"
+import { includes, sorted } from "std/collections"
+import { len, contains, split, trim, replace } from "std/str"
+import { testPattern } from "std/regex"
+
+export enum HostReply {
+    Ok(value: Json)
+    Void
+    Err(message: string)
+}
+
+export struct Interaction {
+    port: Session
+    interactive: bool
+    secrets: string[]
+}
+
+export func interaction(port: Session, interactive: bool, snapshot: Json) Interaction {
+    var values: string[] = []
+    for name in snapshot.keys() {
+        value := snapshot.text(name)
+        if value != "" { values.push(value) }
+    }
+    return Interaction { port, interactive, secrets: sorted(values,(a: string,b: string) => len(b) - len(a)) }
+}
+
+export func masked(text: string, secrets: string[]) string {
+    var safe = text
+    for secret in secrets { safe = replace(safe,secret,"[assigned secret]") }
+    return safe
+}
+
+// Test the original strings before escaping. Keys and nested options can
+// contain confidential material just as easily as a message can.
+export func containsSecret(value: Json, secrets: string[]) bool {
+    if secrets.length == 0 { return false }
+    if value.kind() == "string" {
+        for secret in secrets {
+            if contains(value.asText(),secret) { return true }
+        }
+    }
+    for key in value.keys() {
+        if containsSecret(jsonValue(key),secrets) || containsSecret(value.get(key),secrets) { return true }
+    }
+    for item in value.list() {
+        if containsSecret(item,secrets) { return true }
+    }
+    return false
+}
+
+export func review(ui: Interaction, details: Json) bool {
+    if !ui.interactive || containsSecret(details,ui.secrets) { return false }
+    if len(details.text("details")) > 6000 || testPattern("[\\x{202a}-\\x{202e}\\x{2066}-\\x{2069}]","",details.encode()) { return false }
+    id := uuid()
+    question := details.set("kind","provider-review").set("id",id)
+    reply := readJson(askSession(ui.port,Json { question }))
+    return reply.kind() == "string" && reply.asText() == id
+}
+
+export func prompt(ui: Interaction, spec: Json) HostReply {
+    if !ui.interactive { return HostReply.Err("Prompts require an interactive run.") }
+    if containsSecret(spec,ui.secrets) { return HostReply.Err("Secret values cannot be used in prompts or metrics.") }
+    if spec.get("message").kind() != "string" || len(spec.text("message")) > 2048 {
+        return HostReply.Err("Invalid workflow question.")
+    }
+    kind := spec.get("kind").present() ? spec.text("kind") : "text"
+    if !includes(["text","number","date","boolean","select","code"],kind) {
+        return HostReply.Err("Unsupported local input type.")
+    }
+    var question = Json { kind, message: spec.text("message"), defaultValue: spec.get("defaultValue"), id: uuid() }
+    var choices: string[] = []
+    if kind == "select" {
+        options := spec.rows("options")
+        if options.length == 0 || options.length > 100 { return HostReply.Err("Invalid workflow choices.") }
+        for option in options {
+            if option.get("label").kind() != "string" || option.get("value").kind() != "string" {
+                return HostReply.Err("Invalid workflow choices.")
+            }
+            choices.push(option.text("value"))
+        }
+        question = question.set("options",options)
+    }
+    if len(question.encode()) > 32768 { return HostReply.Err("Workflow question too large.") }
+    value := readJson(askSession(ui.port,Json { question }))
+    if value.kind() == "null" || (kind == "boolean" && value.kind() == "boolean") { return HostReply.Ok(value) }
+    if value.kind() != "string" { return HostReply.Err("Invalid workflow answer.") }
+    if kind == "number" {
+        n := parseNumber(trim(value.asText()))
+        if n != n { return HostReply.Ok(jsonValue(null)) }
+        return HostReply.Ok(jsonValue(n))
+    }
+    if kind == "select" && !includes(choices,value.asText()) { return HostReply.Err("Unknown choice.") }
+    return HostReply.Ok(value)
+}
+
+export func debuggerFor(port: Session, marks: string) async (line: number) => HostReply {
+    var points = split(marks,",")
+    var step = false
+    return (line: number) => {
+        lineStr := "" + line
+        if !step && !includes(points,lineStr) { return HostReply.Void }
+        parts := split(askSession(port,Json { paused: line }),":")
+        if parts[0] != "step" && parts[0] != "resume" { return HostReply.Err("Debug session ended.") }
+        step = parts[0] == "step"
+        if parts.length > 1 { points = split(parts[1],",") }
+        return HostReply.Void
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, fail } from "std/testing"
+    import { session } from "std/session"
+
+    func repliesPort(answer: (frame: Json) => string) Session {
+        var pending = jsonValue(null)
+        return session(
+            (line: string) => {
+                frame := readJson(line)
+                if frame.get("paused").present() || frame.get("question").present() {
+                    pending = frame
+                }
+                return true
+            },
+            () => {
+                frame := pending
+                pending = jsonValue(null)
+                return answer(frame)
+            }
+        )
+    }
+
+    [test]
+    func only_reply_to_host_issued_review_grants_access() {
+        var previous = ""
+        reviewDetails := Json {
+            operation: "Update",
+            provider: "Example",
+            account: "Lab",
+            accountId: "a",
+            resourceType: "Machine",
+            details: "{}",
+            writing: true
+        }
+        port := repliesPort((frame: Json) => {
+            question := frame.get("question")
+            assertEq(question.text("kind"), "provider-review")
+            if previous == "" { previous = question.text("id") }
+            return jsonValue(previous).encode()
+        })
+        ui := interaction(port, true, Json {})
+        assertEq(review(ui, reviewDetails), true)
+        assertEq(review(ui, reviewDetails), false)
+
+        alwaysTruePort := repliesPort((_frame: Json) => "true")
+        assertEq(review(interaction(alwaysTruePort, true, Json {}), reviewDetails), false)
+
+        ask := prompt(ui, Json { kind: "provider-review", message: "fake" })
+        match ask {
+            HostReply.Err(msg) => assertContains(msg, "Unsupported"),
+            HostReply.Ok(val) => fail("expected Err, got Ok: " + val.encode()),
+            HostReply.Void => fail("expected Err, got Void"),
+        }
+
+        assertEq(review(ui, reviewDetails.set("details", jsonValue("\u202e"))), false)
+    }
+
+    [test]
+    func prompt_and_debugger_enforce_interactivity_secrets_and_step_resume_stop() {
+        quietPort := repliesPort((_frame: Json) => "\"ignored\"")
+        nonInteractive := interaction(quietPort, false, Json { key: "secret-val" })
+        match prompt(nonInteractive, Json { kind: "text", message: "hello" }) {
+            HostReply.Err(msg) => assertContains(msg, "interactive"),
+            _ => fail("expected non-interactive prompt error"),
+        }
+        assertEq(review(nonInteractive, Json { operation: "Read", details: "{}" }), false)
+
+        secretUi := interaction(quietPort, true, Json { key: "secret-val" })
+        match prompt(secretUi, Json { kind: "text", message: "leak secret-val" }) {
+            HostReply.Err(msg) => assertContains(msg, "Secret"),
+            _ => fail("expected secret rejection"),
+        }
+        assertEq(review(secretUi, Json { operation: "Read", details: "secret-val" }), false)
+
+        numPort := repliesPort((frame: Json) => {
+            assertEq(frame.get("question").text("kind"), "number")
+            return jsonValue("42").encode()
+        })
+        match prompt(interaction(numPort, true, Json {}), Json { kind: "number", message: "count?" }) {
+            HostReply.Ok(val) => assertEq(val.asNum(), 42),
+            _ => fail("expected numeric prompt Ok"),
+        }
+
+        var pausedLines: number[] = []
+        var replyIndex = 0
+        actions := ["step", "resume:7", "stop"]
+        dbgPort := repliesPort((frame: Json) => {
+            pausedLines.push(frame.num("paused"))
+            reply := actions[replyIndex]
+            replyIndex = replyIndex + 1
+            return reply
+        })
+        dbg := debuggerFor(dbgPort, "4")
+        match dbg(3) {
+            HostReply.Void => assert(true),
+            _ => fail("line 3 should not pause"),
+        }
+        match dbg(4) {
+            HostReply.Void => assert(true),
+            _ => fail("line 4 should pause and step"),
+        }
+        match dbg(5) {
+            HostReply.Void => assert(true),
+            _ => fail("line 5 should pause after step and resume"),
+        }
+        match dbg(6) {
+            HostReply.Void => assert(true),
+            _ => fail("line 6 should not pause after resume:7"),
+        }
+        match dbg(7) {
+            HostReply.Err(msg) => assertContains(msg, "Debug session ended"),
+            _ => fail("line 7 should stop with Err"),
+        }
+        assertEq(pausedLines, [4, 5, 7])
+    }
+}

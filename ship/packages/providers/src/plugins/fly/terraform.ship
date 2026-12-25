@@ -1,0 +1,141 @@
+import { jsonValue } from "std/json"
+import {
+    fieldBool,
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef
+} from "@infrawrench/ship-plugin-base"
+
+export func mapFlyTerraformResource(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if typeId == "app" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        if name == "" { return jsonValue(null) }
+        extId := resource.text("externalId")
+        return Json {
+            resource: Json {
+                "type": "fly_app",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    org_slug: tfRef("var.fly_org_slug")
+                },
+                importId: extId != "" ? extId : name
+            }
+        }
+    }
+
+    if typeId == "machine" {
+        app := fieldString(fields, "appName")
+        region := fieldString(fields, "region")
+        image := fieldString(fields, "image")
+        if app == "" || region == "" || image == "" { return jsonValue(null) }
+        var attributes = Json {
+            app: tfStr(app),
+            region: tfStr(region),
+            image: tfStr(image)
+        }
+        machineName := fieldString(fields, "name")
+        if machineName != "" {
+            attributes = attributes.set("name", tfStr(machineName))
+        }
+        return Json {
+            resource: Json {
+                "type": "fly_machine",
+                name: machineName != "" ? machineName : app + " machine",
+                attributes,
+                importId: resource.text("externalId"),
+                comments: [
+                    "Machine services, mounts, and guest sizing are not reconstructed;",
+                    "add guest/service/mount blocks manually after import."
+                ]
+            }
+        }
+    }
+
+    if typeId == "volume" {
+        app := fieldString(fields, "appName")
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        region := fieldString(fields, "region")
+        sizeGb := fieldNumber(fields, "sizeGb")
+        if app == "" || name == "" || region == "" || sizeGb.kind() != "number" {
+            return jsonValue(null)
+        }
+        var attributes = Json {
+            app: tfStr(app),
+            name: tfStr(name),
+            region: tfStr(region),
+            size_gb: tfNum(sizeGb.asNum())
+        }
+        if fieldBool(fields, "encrypted") {
+            attributes = attributes.set("encrypted", tfBool(true))
+        }
+        var comments: string[] = []
+        attached := fieldString(fields, "attachedMachineId")
+        if attached != "" {
+            comments.push("Attached to machine " + attached + "; model the mount on fly_machine separately")
+            comments.push("(mount { volume = fly_volume." + name + ".id path = \"…\" }).")
+        }
+        var resObj = Json {
+            "type": "fly_volume",
+            name,
+            attributes,
+            importId: resource.text("externalId")
+        }
+        if comments.length > 0 {
+            resObj = resObj.set("comments", jsonValue(comments))
+        }
+        return Json { resource: resObj }
+    }
+
+    if typeId == "certificate" {
+        app := fieldString(fields, "appName")
+        hostname := fieldString(fields, "hostname") != "" ? fieldString(fields, "hostname") : resource.text("displayName")
+        if app == "" || hostname == "" { return jsonValue(null) }
+        extId := resource.text("externalId")
+        return Json {
+            resource: Json {
+                "type": "fly_certificate",
+                name: hostname,
+                attributes: Json {
+                    app: tfStr(app),
+                    hostname: tfStr(hostname)
+                },
+                importId: extId != "" ? extId : app + "/" + hostname
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func flyTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "fly",
+            source: "stategraph/fly",
+            version: "~> 0.2"
+        },
+        providerConfig: Json {
+            api_token: tfRef("var.fly_api_token"),
+            org_slug: tfRef("var.fly_org_slug")
+        },
+        variables: [
+            Json {
+                name: "fly_api_token",
+                description: "Fly.io API token (`fly tokens create` or dashboard → Access Tokens)",
+                sensitive: true
+            },
+            Json {
+                name: "fly_org_slug",
+                description: "Fly.io organization slug (use personal for personal accounts)"
+            }
+        ],
+        supportedResourceTypeIds: ["app", "machine", "volume", "certificate"]
+    }
+}

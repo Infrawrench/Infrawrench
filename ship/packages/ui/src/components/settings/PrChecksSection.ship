@@ -1,0 +1,168 @@
+import { readJson, indexBy } from "std/json"
+import { orgRequest } from "../organization"
+import { repoKey, repositories } from "../issues/destination"
+import { labelStyle } from "./styles"
+import { card, input, smallButton, Feedback } from "./trackers/Common"
+import { Installations, RepoPicker } from "./trackers/GithubControls"
+import { prDrafts, prInput, addInput, previewInput, withComments, availableRepos, performCheckAction } from "./trackers/prChecks"
+import { CheckFields, PreviewResult, RunRow } from "./trackers/CheckRows"
+
+export func PrChecksSettingsSection(org: string, token: string, instance: number, raw: string, canEdit: bool, canInstall: bool, retry: () => void) {
+    var current = ""
+    var status = Json {}
+    var catalog = Json {}
+    var drafts = Json {}
+    var adding = Json {}
+    var busy = ""
+    var failure = ""
+    var notice = ""
+    var previewRepo = ""
+    var pull = ""
+    var preview = Json {}
+    var runs = Json {}
+    var refresh = 0
+    var requested = ""
+    var loading = false
+    var runError = ""
+    context := org + "/pr-checks/" + instance + (canEdit ? "/write" : "/read")
+    if current != context {
+        current = context
+        status = readJson(raw)
+        failure = status.text("error")
+        if failure == "" && status.get("repositories").kind() != "array" { failure = "Failed to load pull request check settings" }
+        drafts = prDrafts(status)
+        adding = Json {}
+        busy = ""
+        notice = ""
+        previewRepo = status.get("repositories").at(0).text("id")
+        pull = ""
+        preview = Json {}
+        catalog = Json {}
+        runs = Json {}
+        runError = ""
+        refresh = refresh + 1
+        spawn (() => {
+            data := repositories(org,token)
+            if current == context { catalog = data }
+        })()
+    }
+    lookup := context + "/" + refresh
+    if requested != lookup {
+        ticket := lookup
+        requested = ticket
+        loading = true
+        spawn (() => {
+            data := readJson(orgRequest(org,token,"GET","/pr-checks/runs?limit=25",""))
+            if requested != ticket { return }
+            loading = false
+            runError = data.text("error")
+            if runError == "" { runs = data }
+        })()
+    }
+    failed := status.get("repositories").kind() != "array"
+    rows := status.rows("repositories")
+    choices := availableRepos(catalog,status)
+    locked := busy != ""
+    submit := (action: string, row: Json, payload: Json) => {
+        if busy != "" || (action != "preview" && !canEdit) { return }
+        notice = ""
+        failure = payload.text("error")
+        if failure != "" { return }
+        if action == "preview" { preview = Json {} }
+        busy = action
+        id := row.text("id")
+        repo := row.text("repo")
+        spawn (() => {
+            result := performCheckAction(org,token,action,id,payload)
+            if current != context { return }
+            busy = ""
+            failure = result.text("error")
+            if failure != "" { return }
+            if action == "preview" { preview = result; return }
+            if result.get("repositories").kind() != "array" { failure = "Failed to load pull request check settings"; return }
+            status = result
+            drafts = prDrafts(result)
+            if action == "add" { adding = Json {} }
+            if action == "remove" { refresh = refresh + 1 }
+            if !indexBy(result.rows("repositories"),"id").get(previewRepo).present() {
+                previewRepo = result.get("repositories").at(0).text("id")
+                preview = Json {}
+            }
+            notice = action == "add" ? "Checks turned on. Open pull requests are checked within a minute."
+                : action == "remove" ? "Checks turned off for " + repo + "." : "Saved " + repo + "."
+        })()
+    }
+    return (
+        <div class="flex flex-col w-full shrink-0">
+            <p class="mb-6 text-sm text-on-surface-muted whitespace-normal">{"Post a GitHub check on pull requests that change Terraform: the estimated monthly cost change, what depends on each existing resource it touches, and right-sizing, tag policy and posture warnings. Existing resources are matched through the Terraform state uploaded on the IaC page."}</p>
+            <Feedback problem={failure} notice={notice} retry={failed} onRetry={retry} />
+            {!failed ? (
+                <div class="flex flex-col gap-8 shrink-0">
+                    <Installations org={org} token={token} scope={context} status={status} checks={true} extra={withComments(status)} canInstall={canInstall}
+                        report={(message: string) => { failure = message; notice = "" }} />
+                    <div class={card()}>
+                        <h2 class="text-sm font-semibold">Repositories</h2>
+                        {rows.length == 0 ? <p class="text-xs text-on-surface-muted">No repository has pull request checks yet.</p> : null}
+                        <div class="flex flex-col gap-4">
+                            {rows.map((row) => (
+                                <CheckFields row={row} draft={drafts.get(row.text("id"))} canEdit={canEdit} busy={locked}
+                                    patch={(field: string, value: Json) => {
+                                        if !canEdit || locked { return }
+                                        id := row.text("id")
+                                        drafts = drafts.set(id,drafts.get(id).set(field,value))
+                                    }}
+                                    save={() => { submit("save",row,prInput(row,drafts.get(row.text("id")))) }}
+                                    remove={() => { submit("remove",row,Json {}) }} />
+                            ))}
+                        </div>
+                        {canEdit ? (
+                            <div class="flex flex-wrap items-end gap-2">
+                                <div class="flex flex-col flex-1 min-w-[256px]">
+                                    <label class={labelStyle()} for="pr-checks-repo">Add a repository</label>
+                                    <RepoPicker id="pr-checks-repo" catalog={choices} current={adding} allowNone={false} disabled={locked}
+                                        selectRepo={(value: Json) => { adding = value }} />
+                                </div>
+                                <button class={smallButton() + " self-end"} disabled={locked || !choices.get("byId").get(repoKey(adding)).present()}
+                                    onClick={() => { submit("add",adding,addInput(adding)) }}>Turn on checks</button>
+                            </div>
+                        ) : null}
+                        {canEdit && catalog.text("error") != "" ? <p role="alert" class="text-xs text-danger whitespace-normal">{catalog.text("error")}</p> : null}
+                    </div>
+                    {rows.length > 0 ? (
+                        <div class={card()}>
+                            <h2 class="text-sm font-semibold">Preview a pull request</h2>
+                            <p class="text-xs text-on-surface-muted">Runs the same analysis without posting anything to GitHub.</p>
+                            <div class="flex flex-wrap items-end gap-2">
+                                <select id="pr-preview-repo" ariaLabel="Repository" value={previewRepo} class={input() + " max-w-xs"} disabled={locked}
+                                    onChange={(v: string) => { previewRepo = v; preview = Json {} }}>
+                                    {rows.map((row) => (
+                                        <option value={row.text("id")}>{row.text("repo")}</option>
+                                    ))}
+                                </select>
+                                <input id="pr-preview-number" ariaLabel="Pull request number" placeholder="PR number" type="number" min={1}
+                                    class={input() + " max-w-[128px]"} value={pull} disabled={locked} onInput={(v: string) => { pull = v; preview = Json {} }} />
+                                <button class={smallButton() + " self-end"} disabled={locked}
+                                    onClick={() => { submit("preview",Json {},previewInput(previewRepo,pull)) }}>{busy == "preview" ? "Analysing…" : "Preview"}</button>
+                            </div>
+                            {preview.get("report").present() ? <PreviewResult preview={preview} /> : null}
+                        </div>
+                    ) : null}
+                    <div class={card()}>
+                        <div class="flex items-center justify-between">
+                            <h2 class="text-sm font-semibold">Recent checks</h2>
+                            <button class={smallButton()} disabled={loading} onClick={() => { if !loading { refresh = refresh + 1 } }}>Refresh</button>
+                        </div>
+                        {runError != "" ? <p role="alert" class="text-xs text-danger whitespace-normal">{runError}</p> : null}
+                        {runs.list().length > 0 ? (
+                            <div class="flex flex-col">
+                                {runs.list().map((row) => (
+                                    <RunRow row={row} />
+                                ))}
+                            </div>
+                        ) : runError == "" ? <p class="text-xs text-on-surface-muted">{loading ? "Loading…" : "No checks have been posted yet."}</p> : null}
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

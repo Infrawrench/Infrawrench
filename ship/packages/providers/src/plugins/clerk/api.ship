@@ -1,0 +1,186 @@
+import { jsonValue, readJson } from "std/json"
+import { join, contains, indexOf, substring, len } from "std/str"
+import { min, ceil } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func baseUrl() string {
+    return "https://api.clerk.com/v1"
+}
+
+export func apiVersion() string {
+    return "2026-05-12"
+}
+
+export func vendorName() string {
+    return "Clerk"
+}
+
+export func formatTruncatedMessage(path: string, items: number, maxPages: number, maxItems: number) string {
+    read := "" + items + (items == 1 ? " item" : " items")
+    var cap = read
+    if maxPages > 0 {
+        cap = "" + maxPages + (maxPages == 1 ? " page" : " pages") + " (" + read + ")"
+    } else if maxItems > 0 {
+        cap = "" + maxItems + " items"
+    }
+    return vendorName() + ": " + path + " has more than Infrawrench reads. It stopped at " + cap + ", and a partial list would read the rest as deleted, so this one was not used."
+}
+
+export func buildClerkQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        var s = ""
+        if val.kind() == "number" {
+            s = "" + val.asNum()
+        } else if val.kind() == "boolean" {
+            s = val.asBool() ? "true" : "false"
+        } else {
+            s = val.asText()
+        }
+        if s == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+    }
+    return join(parts, "&")
+}
+
+func withClerkQuery(url: string, query: Json) string {
+    qs := buildClerkQuery(query)
+    if qs == "" { return url }
+    sep := contains(url, "?") ? "&" : "?"
+    return url + sep + qs
+}
+
+export func formatClerkError(status: number, path: string, rawBody: string) string {
+    var detail = len(rawBody) > 500 ? substring(rawBody, 0, min(len(rawBody), 500)) : rawBody
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        errs := parsed.rows("errors")
+        if errs.length > 0 {
+            first := errs[0]
+            text := first.get("long_message").kind() == "string"
+                ? first.text("long_message")
+                : first.text("message")
+            detail = first.get("code").kind() == "string"
+                ? text + " (" + first.text("code") + ")"
+                : text
+        }
+    }
+    return "Clerk API error " + status + " for " + path + ": " + detail
+}
+
+export func clerkRequest(
+    ctx: Json,
+    http: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    caCert := ctx.text("caCert")
+    hasHostHttp := http.request != null
+    if caCert != "" && !hasHostHttp {
+        return Json {
+            ok: false,
+            status: 0,
+            error: "Clerk plugin: a custom CA certificate needs the host HTTP service, which is not available here"
+        }
+    }
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: vendorName(),
+        url: withClerkQuery(baseUrl() + path, query),
+        errorPath: path,
+        method,
+        headers: Json {
+            Authorization: "Bearer " + ctx.text("secretKey"),
+            Accept: "application/json",
+            "Clerk-API-Version": apiVersion()
+        },
+        body: encodedBody,
+        contentType: "with-body",
+        caCert
+    }, http)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        sep := indexOf(rawErr, ": ")
+        rawBody := sep >= 0 ? substring(rawErr, sep + 2, len(rawErr)) : rawErr
+        return res.set("error", jsonValue(formatClerkError(status, path, rawBody)))
+    }
+    return res
+}
+
+export func listPages(
+    ctx: Json,
+    http: HttpHostServices,
+    path: string,
+    query: Json,
+    maxItems: number,
+    partial: bool
+) Json {
+    pageLimit := 500
+    cap := maxItems > 0 ? maxItems : 50000
+    maxPages := ceil(cap / pageLimit)
+    var out: Json[] = []
+    var page = 0
+    for page < maxPages {
+        baseQuery := query.kind() == "object" ? query : Json {}
+        q := baseQuery.set("limit", jsonValue(pageLimit)).set("offset", jsonValue(out.length))
+        res := clerkRequest(ctx, http, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                items: [],
+                error: res.text("error")
+            }
+        }
+        body := res.get("body")
+        var items: Json[] = []
+        var hasTotal = false
+        var total = 0
+        if body.kind() == "array" {
+            items = body.list()
+        } else {
+            check := requireListPage(body, vendorName(), path, "data")
+            if !check.flag("ok") {
+                return Json {
+                    ok: false,
+                    status: 0,
+                    items: [],
+                    incomplete: true,
+                    error: check.text("error")
+                }
+            }
+            items = check.rows("items")
+            if body.get("total_count").kind() == "number" {
+                hasTotal = true
+                total = body.num("total_count")
+            }
+        }
+        for row in items { out.push(row) }
+        done := !hasTotal
+            ? items.length < pageLimit
+            : (items.length == 0 || out.length >= total)
+        if done {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: out }
+    }
+    return Json {
+        ok: false,
+        status: 0,
+        items: [],
+        incomplete: true,
+        error: formatTruncatedMessage(path, out.length, maxPages, 0)
+    }
+}

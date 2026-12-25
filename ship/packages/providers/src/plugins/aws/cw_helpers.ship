@@ -1,0 +1,287 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { trim, startsWith, substring, len } from "std/str"
+import { floor, max, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import { ensureArray } from "./xml"
+import { credsFor, queryPostCall } from "./transport"
+
+// Convert a CloudWatch XML/JSON numeric value (often parsed as a string) to number.
+export func parseCwNumber(val: Json) number {
+    if !val.present() { return 0 }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? n : 0
+    }
+    if val.kind() == "string" {
+        var raw = trim(val.asText())
+        if raw == "" { return 0 }
+        if startsWith(raw, "+") {
+            raw = substring(raw, 1, len(raw))
+        }
+        if startsWith(raw, ".") {
+            raw = "0" + raw
+        } else if startsWith(raw, "-.") {
+            raw = "-0" + substring(raw, 1, len(raw))
+        }
+        parsed := readJson(raw)
+        if parsed.kind() == "number" && finite(parsed.asNum()) {
+            return parsed.asNum()
+        }
+    }
+    return 0
+}
+
+export func makeDim(name: string, value: string) Json {
+    return Json { Name: name, Value: value }
+}
+
+export func hasPoints(series: Json) bool {
+    return series.kind() == "object" && series.rows("points").length > 0
+}
+
+// CloudWatch (`monitoring`) speaks the AWS Query protocol, not JSON-RPC.
+// Build the Dimensions.member.N and Statistics.member.N form parameters.
+func buildGetMetricStatisticsParams(input: Json) Json {
+    var q = Json {
+        Namespace: input.text("Namespace"),
+        MetricName: input.text("MetricName"),
+        StartTime: input.text("StartTime"),
+        EndTime: input.text("EndTime"),
+        Period: input.get("Period").asText()
+    }
+    var dimIdx = 0
+    for d in input.rows("Dimensions") {
+        n := dimIdx + 1
+        q = q.set("Dimensions.member." + n + ".Name", jsonValue(d.text("Name")))
+        q = q.set("Dimensions.member." + n + ".Value", jsonValue(d.text("Value")))
+        dimIdx = dimIdx + 1
+    }
+    var statIdx = 0
+    for s in input.rows("Statistics") {
+        n := statIdx + 1
+        q = q.set("Statistics.member." + n, jsonValue(s.asText()))
+        statIdx = statIdx + 1
+    }
+    var extIdx = 0
+    for s in input.rows("ExtendedStatistics") {
+        n := extIdx + 1
+        q = q.set("ExtendedStatistics.member." + n, jsonValue(s.asText()))
+        extIdx = extIdx + 1
+    }
+    return q
+}
+
+export func callGetMetricStatistics(creds: Json, http: HttpHostServices, params: Json) Json {
+    res := queryPostCall(
+        creds,
+        http,
+        "monitoring",
+        "GetMetricStatistics",
+        "2010-08-01",
+        buildGetMetricStatisticsParams(params)
+    )
+    if !res.flag("ok") { return res }
+    raw := res.get("data")
+    result := raw.get("GetMetricStatisticsResult")
+    dpContainer := result.get("Datapoints")
+    datapoints := dpContainer.kind() == "object" ? ensureArray(dpContainer.get("member")) : []
+    return Json {
+        ok: true,
+        label: result.text("Label"),
+        datapoints: jsonValue(datapoints)
+    }
+}
+
+// Build a metrics window/context Json { creds, start, end, period } for the given timeRange.
+export func makeMetricsContext(creds: Json, http: HttpHostServices, timeRange: Json) Json {
+    nowMs := now()
+    var startMs = nowMs - 3600000
+    var endMs = nowMs
+    if timeRange.kind() == "object" {
+        if timeRange.get("startMs").kind() == "number" {
+            startMs = timeRange.num("startMs")
+        }
+        if timeRange.get("endMs").kind() == "number" {
+            endMs = timeRange.num("endMs")
+        }
+    }
+    period := max(60, floor((endMs - startMs) / 60000))
+    return Json {
+        creds,
+        start: startMs,
+        end: endMs,
+        period
+    }
+}
+
+func sortDatapoints(datapoints: Json[], statKey: string) Json[] {
+    var pts: Json[] = []
+    for dp in datapoints {
+        if dp.kind() != "object" { continue }
+        t := isoMillis(dp.text("Timestamp"))
+        v := parseCwNumber(dp.get(statKey))
+        pts.push(Json { timestamp: t, value: v })
+    }
+    return sorted(pts, (a: Json, b: Json) => {
+        ta := a.num("timestamp")
+        tb := b.num("timestamp")
+        return ta < tb ? -1 : (ta > tb ? 1 : 0)
+    })
+}
+
+// Fetch a CloudWatch metric series using the given window { start, end, period }.
+// Returns null Json on transport/API failure so individual series failures don't break the tab.
+export func fetchCwSeries(
+    creds: Json,
+    http: HttpHostServices,
+    window: Json,
+    namespace: string,
+    metricName: string,
+    dims: Json[],
+    stat: string,
+    label: string,
+    unit: string
+) Json {
+    effStat := stat != "" ? stat : "Average"
+    startMs := window.num("start")
+    endMs := window.num("end")
+    period := window.num("period") > 0 ? window.num("period") : 60
+    res := callGetMetricStatistics(creds, http, Json {
+        Namespace: namespace,
+        MetricName: metricName,
+        Dimensions: jsonValue(dims),
+        StartTime: isoFromMillis(startMs),
+        EndTime: isoFromMillis(endMs),
+        Period: period,
+        Statistics: [effStat]
+    })
+    if !res.flag("ok") { return jsonValue(null) }
+    datapoints := res.rows("datapoints")
+    var cwUnit = ""
+    for dp in datapoints {
+        if dp.get("Unit").kind() == "string" && dp.text("Unit") != "" {
+            cwUnit = dp.text("Unit")
+            break
+        }
+    }
+    points := sortDatapoints(datapoints, effStat)
+    effLabel := label != "" ? label : metricName
+    effUnit := unit != "" ? unit : cwUnit
+    return Json {
+        label: effLabel,
+        unit: effUnit,
+        points: jsonValue(points)
+    }
+}
+
+export func fetchCwSeriesInRegion(
+    creds: Json,
+    http: HttpHostServices,
+    window: Json,
+    regionOverride: string,
+    namespace: string,
+    metricName: string,
+    dims: Json[],
+    stat: string,
+    label: string,
+    unit: string
+) Json {
+    callCreds := regionOverride != "" ? credsFor(creds, regionOverride) : creds
+    return fetchCwSeries(callCreds, http, window, namespace, metricName, dims, stat, label, unit)
+}
+
+// Fetch a table of { metric, stat, label, unit? } specs and keep non-empty series in order.
+export func fetchSpecs(
+    creds: Json,
+    http: HttpHostServices,
+    window: Json,
+    namespace: string,
+    dims: Json[],
+    specs: Json[]
+) Json[] {
+    var results: Json[] = []
+    for spec in specs {
+        s := fetchCwSeries(
+            creds,
+            http,
+            window,
+            namespace,
+            spec.text("metric"),
+            dims,
+            spec.text("stat"),
+            spec.text("label"),
+            spec.text("unit")
+        )
+        if hasPoints(s) {
+            results.push(s)
+        }
+    }
+    return results
+}
+
+// Join two series on their timestamps and derive one value per shared timestamp.
+// A derived point is dropped when derive returns null or a non-finite number.
+export func combineSeries(
+    a: Json,
+    b: Json,
+    derive: (va: number, vb: number) => Json
+) Json[] {
+    if a.kind() != "object" || b.kind() != "object" { return [] }
+    byTime := dict<number>()
+    for p in b.rows("points") {
+        byTime.put("" + p.num("timestamp"), p.num("value"))
+    }
+    var out: Json[] = []
+    for p in a.rows("points") {
+        t := p.num("timestamp")
+        tKey := "" + t
+        if !byTime.has(tKey) { continue }
+        other := byTime.getOr(tKey, 0)
+        derived := derive(p.num("value"), other)
+        if derived.kind() == "number" && finite(derived.asNum()) {
+            out.push(Json { timestamp: t, value: derived.asNum() })
+        }
+    }
+    return out
+}
+
+// Map each point of a series, dropping points the mapper turns into null or non-finite.
+export func mapSeriesPoints(series: Json, mapper: (v: number) => Json) Json[] {
+    if series.kind() != "object" { return [] }
+    var out: Json[] = []
+    for p in series.rows("points") {
+        mapped := mapper(p.num("value"))
+        if mapped.kind() == "number" && finite(mapped.asNum()) {
+            out.push(Json { timestamp: p.num("timestamp"), value: mapped.asNum() })
+        }
+    }
+    return out
+}
+
+// Sum two series on their shared timestamps.
+export func sumSeries(a: Json, b: Json) Json[] {
+    return combineSeries(a, b, (va: number, vb: number) => jsonValue(va + vb))
+}
+
+// Divide each point of a Sum-per-period series by periodSec to get a per-second rate.
+export func rateSeries(series: Json, periodSec: number) Json[] {
+    if !finite(periodSec) || periodSec <= 0 { return [] }
+    return mapSeriesPoints(series, (v: number) => jsonValue(v / periodSec))
+}
+
+// Compute (numerator / denominator) * 100 on shared timestamps when denominator > 0.
+export func percentSeries(numerator: Json, denominator: Json) Json[] {
+    return combineSeries(numerator, denominator, (num: number, den: number) => {
+        return den > 0 ? jsonValue((num / den) * 100) : jsonValue(null)
+    })
+}
+
+// Compute (used / (used + left)) * 100 on shared timestamps when used + left > 0.
+export func sharePercentSeries(used: Json, left: Json) Json[] {
+    return combineSeries(used, left, (u: number, l: number) => {
+        total := u + l
+        return total > 0 ? jsonValue((u / total) * 100) : jsonValue(null)
+    })
+}

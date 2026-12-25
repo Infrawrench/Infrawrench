@@ -5494,6 +5494,483 @@ importers:
         specifier: ^4.1.10
         version: 4.1.12(@opentelemetry/api@1.9.1)(@types/node@22.20.1)(@vitest/coverage-v8@4.1.12)(jsdom@29.1.1(@noble/hashes@2.3.0))(vite@8.3.8(@types/node@22.20.1)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(tsx@4.23.11)(yaml@2.9.0))
 
+  ship:
+    dependencies:
+      '@infrawrench/plugin-aiven':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/aiven
+      '@infrawrench/plugin-algolia':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/algolia
+      '@infrawrench/plugin-alibaba-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/alibaba-cloud
+      '@infrawrench/plugin-anthropic':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/anthropic
+      '@infrawrench/plugin-anyscale':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/anyscale
+      '@infrawrench/plugin-assemblyai':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/assemblyai
+      '@infrawrench/plugin-auth0':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/auth0
+      '@infrawrench/plugin-aws':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/aws
+      '@infrawrench/plugin-axiom':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/axiom
+      '@infrawrench/plugin-azure':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/azure
+      '@infrawrench/plugin-backblaze-b2':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/backblaze-b2
+      '@infrawrench/plugin-base':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/plugin-base
+      '@infrawrench/plugin-baseten':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/baseten
+      '@infrawrench/plugin-better-stack':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/better-stack
+      '@infrawrench/plugin-bitbucket':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/bitbucket
+      '@infrawrench/plugin-boat':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/boat
+      '@infrawrench/plugin-buildkite':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/buildkite
+      '@infrawrench/plugin-bunny':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/bunny
+      '@infrawrench/plugin-cartesia':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/cartesia
+      '@infrawrench/plugin-cerebras':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/cerebras
+      '@infrawrench/plugin-checkly':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/checkly
+      '@infrawrench/plugin-chronosphere':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/chronosphere
+      '@infrawrench/plugin-circleci':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/circleci
+      '@infrawrench/plugin-civo':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/civo
+      '@infrawrench/plugin-clerk':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/clerk
+      '@infrawrench/plugin-clickhouse':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/clickhouse
+      '@infrawrench/plugin-cloudflare':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/cloudflare
+      '@infrawrench/plugin-cloudinary':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/cloudinary
+      '@infrawrench/plugin-cockroachdb-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/cockroachdb-cloud
+      '@infrawrench/plugin-cohere':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/cohere
+      '@infrawrench/plugin-confluent-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/confluent-cloud
+      '@infrawrench/plugin-consul':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/consul
+      '@infrawrench/plugin-convex':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/convex
+      '@infrawrench/plugin-coralogix':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/coralogix
+      '@infrawrench/plugin-coreweave':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/coreweave
+      '@infrawrench/plugin-couchbase-capella':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/couchbase-capella
+      '@infrawrench/plugin-crusoe':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/crusoe
+      '@infrawrench/plugin-cursor':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/cursor
+      '@infrawrench/plugin-databricks':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/databricks
+      '@infrawrench/plugin-datadog':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/datadog
+      '@infrawrench/plugin-datastax-astra':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/datastax-astra
+      '@infrawrench/plugin-deepgram':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/deepgram
+      '@infrawrench/plugin-deepseek':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/deepseek
+      '@infrawrench/plugin-depot':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/depot
+      '@infrawrench/plugin-devin':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/devin
+      '@infrawrench/plugin-digitalocean':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/digitalocean
+      '@infrawrench/plugin-docker':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/docker
+      '@infrawrench/plugin-docker-hub':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/docker-hub
+      '@infrawrench/plugin-doppler':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/doppler
+      '@infrawrench/plugin-dynatrace':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/dynatrace
+      '@infrawrench/plugin-elastic-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/elastic-cloud
+      '@infrawrench/plugin-elevenlabs':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/elevenlabs
+      '@infrawrench/plugin-exoscale':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/exoscale
+      '@infrawrench/plugin-fal':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/fal
+      '@infrawrench/plugin-fastly':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/fastly
+      '@infrawrench/plugin-fireworks':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/fireworks
+      '@infrawrench/plugin-fly':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/fly
+      '@infrawrench/plugin-gcp':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/gcp
+      '@infrawrench/plugin-gemini':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/gemini
+      '@infrawrench/plugin-github':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/github
+      '@infrawrench/plugin-gitlab':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/gitlab
+      '@infrawrench/plugin-gladia':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/gladia
+      '@infrawrench/plugin-grafana-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/grafana-cloud
+      '@infrawrench/plugin-groq':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/groq
+      '@infrawrench/plugin-hashicorp-vault':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/hashicorp-vault
+      '@infrawrench/plugin-hcp-terraform':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/hcp-terraform
+      '@infrawrench/plugin-heroku':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/heroku
+      '@infrawrench/plugin-hetzner':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/hetzner
+      '@infrawrench/plugin-honeycomb':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/honeycomb
+      '@infrawrench/plugin-huggingface':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/huggingface
+      '@infrawrench/plugin-ibm-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/ibm-cloud
+      '@infrawrench/plugin-incident-io':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/incident-io
+      '@infrawrench/plugin-infisical':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/infisical
+      '@infrawrench/plugin-influxdb-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/influxdb-cloud
+      '@infrawrench/plugin-jfrog':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/jfrog
+      '@infrawrench/plugin-kafka':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/kafka
+      '@infrawrench/plugin-koyeb':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/koyeb
+      '@infrawrench/plugin-kubernetes':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/kubernetes
+      '@infrawrench/plugin-lambda-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/lambda-cloud
+      '@infrawrench/plugin-linode':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/linode
+      '@infrawrench/plugin-mailgun':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/mailgun
+      '@infrawrench/plugin-memcached':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/memcached
+      '@infrawrench/plugin-metronome':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/metronome
+      '@infrawrench/plugin-mistral':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/mistral
+      '@infrawrench/plugin-modal':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/modal
+      '@infrawrench/plugin-mongodb':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/mongodb
+      '@infrawrench/plugin-mongodb-atlas':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/mongodb-atlas
+      '@infrawrench/plugin-mssql':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/mssql
+      '@infrawrench/plugin-mysql':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/mysql
+      '@infrawrench/plugin-nats':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/nats
+      '@infrawrench/plugin-neon':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/neon
+      '@infrawrench/plugin-netlify':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/netlify
+      '@infrawrench/plugin-newrelic':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/newrelic
+      '@infrawrench/plugin-nomad':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/nomad
+      '@infrawrench/plugin-northflank':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/northflank
+      '@infrawrench/plugin-okta':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/okta
+      '@infrawrench/plugin-openai':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/openai
+      '@infrawrench/plugin-openrouter':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/openrouter
+      '@infrawrench/plugin-opensearch':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/opensearch
+      '@infrawrench/plugin-openstack':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/openstack
+      '@infrawrench/plugin-oracle-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/oracle-cloud
+      '@infrawrench/plugin-ovh':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/ovh
+      '@infrawrench/plugin-pagerduty':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/pagerduty
+      '@infrawrench/plugin-paperspace':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/paperspace
+      '@infrawrench/plugin-perplexity':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/perplexity
+      '@infrawrench/plugin-pinecone':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/pinecone
+      '@infrawrench/plugin-planetscale':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/planetscale
+      '@infrawrench/plugin-postgres':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/postgres
+      '@infrawrench/plugin-posthog':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/posthog
+      '@infrawrench/plugin-postmark':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/postmark
+      '@infrawrench/plugin-prometheus':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/prometheus
+      '@infrawrench/plugin-proxmox':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/proxmox
+      '@infrawrench/plugin-pulumi-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/pulumi-cloud
+      '@infrawrench/plugin-qdrant-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/qdrant-cloud
+      '@infrawrench/plugin-rabbitmq':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/rabbitmq
+      '@infrawrench/plugin-railway':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/railway
+      '@infrawrench/plugin-redis':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/redis
+      '@infrawrench/plugin-redis-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/redis-cloud
+      '@infrawrench/plugin-render':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/render
+      '@infrawrench/plugin-replicate':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/replicate
+      '@infrawrench/plugin-resend':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/resend
+      '@infrawrench/plugin-revai':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/revai
+      '@infrawrench/plugin-runpod':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/runpod
+      '@infrawrench/plugin-s3-compatible':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/s3-compatible
+      '@infrawrench/plugin-sambanova':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/sambanova
+      '@infrawrench/plugin-scaleway':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/scaleway
+      '@infrawrench/plugin-sendgrid':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/sendgrid
+      '@infrawrench/plugin-sentry':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/sentry
+      '@infrawrench/plugin-snowflake':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/snowflake
+      '@infrawrench/plugin-spacelift':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/spacelift
+      '@infrawrench/plugin-speechmatics':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/speechmatics
+      '@infrawrench/plugin-splunk-observability':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/splunk-observability
+      '@infrawrench/plugin-ssh':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/ssh
+      '@infrawrench/plugin-stripe':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/stripe
+      '@infrawrench/plugin-supabase':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/supabase
+      '@infrawrench/plugin-tailscale':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/tailscale
+      '@infrawrench/plugin-temporal-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/temporal-cloud
+      '@infrawrench/plugin-timescale':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/timescale
+      '@infrawrench/plugin-together':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/together
+      '@infrawrench/plugin-turso':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/turso
+      '@infrawrench/plugin-twilio':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/twilio
+      '@infrawrench/plugin-upcloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/upcloud
+      '@infrawrench/plugin-uploadthing':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/uploadthing
+      '@infrawrench/plugin-upstash':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/upstash
+      '@infrawrench/plugin-vast-ai':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/vast-ai
+      '@infrawrench/plugin-vercel':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/vercel
+      '@infrawrench/plugin-voyage':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/voyage
+      '@infrawrench/plugin-vsphere':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/vsphere
+      '@infrawrench/plugin-vultr':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/vultr
+      '@infrawrench/plugin-wasabi':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/wasabi
+      '@infrawrench/plugin-weaviate-cloud':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/weaviate-cloud
+      '@infrawrench/plugin-workos':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/workos
+      '@infrawrench/plugin-xai':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/xai
+      '@infrawrench/plugin-xata':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/xata
+      '@infrawrench/ssh-tunnel-core':
+        specifier: workspace:*
+        version: link:../plugin-architecture/packages/ssh-tunnel-core
+      '@infrawrench/workflow-runtime':
+        specifier: workspace:*
+        version: link:../app/packages/workflow-runtime
+      '@typescript/typescript6':
+        specifier: ^6.0.2
+        version: 6.0.2
+      ssh2:
+        specifier: ^1.17.0
+        version: 1.17.0(patch_hash=4fecf51c0c81b0dd0b8ff9741d00933c9ba974ff247d82f751fa80a525d91f59)
+
   wakebox/packages/connect-js:
     devDependencies:
       '@types/react':

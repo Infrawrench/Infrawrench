@@ -1,0 +1,1034 @@
+{
+  "defs": [
+    {
+      "t": "object",
+      "x": "CostCanvasInput",
+      "p": [
+        ["name", 1, 0, ""],
+        ["description", 3, 1, ""],
+        ["spec", 4, 0, ""]
+      ]
+    },
+    {
+      "from": 2,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 120", 0, 120]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 120", 0, 120]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 1000", 0, 1000]]
+    },
+    {
+      "t": "object",
+      "x": "CostCanvasSpec",
+      "p": [
+        ["version", 5, 0, ""],
+        ["blocks", 6, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "1", "v": 1 },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 7,
+      "c": [["most", "", "a value with a length of at most 24", 0, 24]]
+    },
+    { "t": "union", "x": "CostCanvasBlock", "u": [8, 12, 77, 152, 173, 176, 182, 185] },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["id", 9, 0, ""],
+        ["kind", 10, 0, ""],
+        ["text", 11, 0, ""]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 40", 0, 40],
+        [
+          "pattern",
+          "block ids are letters, digits, '-' and '_'",
+          "a string matching the RegExp ^[A-Za-z0-9_-]+$",
+          0,
+          "^[A-Za-z0-9_-]+$"
+        ]
+      ]
+    },
+    { "t": "literal", "x": "\"text\"", "v": "text" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 2000", 0, 2000]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["id", 9, 0, ""],
+        ["kind", 13, 0, ""],
+        ["title", 14, 0, ""],
+        ["metric", 15, 0, ""],
+        ["comparePreviousPeriod", 65, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"kpi\"", "v": "kpi" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 120", 0, 120]
+      ]
+    },
+    { "t": "union", "x": "CostCanvasKpiMetric", "u": [16, 66, 69, 71, 74] },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["type", 17, 0, ""],
+        ["dateRange", 18, 0, ""],
+        ["filters", 34, 1, ""],
+        ["savedFilterId", 60, 1, ""],
+        ["costBasis", 61, 1, ""],
+        ["adjusted", 65, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"spend\"", "v": "spend" },
+    { "t": "union", "x": "CostDateRange", "u": [19, 31] },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 20, 0, ""],
+        ["preset", 21, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"relative\"", "v": "relative" },
+    {
+      "t": "union",
+      "x": "\"7d\" | \"30d\" | \"90d\" | \"mtd\" | \"last_month\" | \"qtd\" | \"ytd\" | \"6m\" | \"12m\"",
+      "u": [22, 23, 24, 25, 26, 27, 28, 29, 30]
+    },
+    { "t": "literal", "x": "\"7d\"", "v": "7d" },
+    { "t": "literal", "x": "\"30d\"", "v": "30d" },
+    { "t": "literal", "x": "\"90d\"", "v": "90d" },
+    { "t": "literal", "x": "\"mtd\"", "v": "mtd" },
+    { "t": "literal", "x": "\"last_month\"", "v": "last_month" },
+    { "t": "literal", "x": "\"qtd\"", "v": "qtd" },
+    { "t": "literal", "x": "\"ytd\"", "v": "ytd" },
+    { "t": "literal", "x": "\"6m\"", "v": "6m" },
+    { "t": "literal", "x": "\"12m\"", "v": "12m" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 32, 0, ""],
+        ["from", 33, 0, ""],
+        ["to", 33, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"absolute\"", "v": "absolute" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        [
+          "pattern",
+          "expected YYYY-MM-DD",
+          "a string matching the RegExp ^\\d{4}-\\d{2}-\\d{2}$",
+          0,
+          "^\\d{4}-\\d{2}-\\d{2}$"
+        ]
+      ]
+    },
+    {
+      "from": 35,
+      "ways": [],
+      "d": [],
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 59,
+      "c": [["most", "", "a value with a length of at most 20", 0, 20]]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 36,
+      "c": [["most", "", "a value with a length of at most 20", 0, 20]]
+    },
+    {
+      "t": "object",
+      "x": "CostReportFilter",
+      "p": [
+        ["dimension", 37, 0, ""],
+        ["op", 47, 0, ""],
+        ["values", 56, 0, ""],
+        ["tagKey", 58, 1, ""]
+      ],
+      "c": [["costFilter", "", "", 0]]
+    },
+    { "t": "union", "x": "CostDimension", "u": [38, 39, 40, 41, 42, 43, 44, 45, 46] },
+    { "t": "literal", "x": "\"provider\"", "v": "provider" },
+    { "t": "literal", "x": "\"account\"", "v": "account" },
+    { "t": "literal", "x": "\"service\"", "v": "service" },
+    { "t": "literal", "x": "\"region\"", "v": "region" },
+    { "t": "literal", "x": "\"resource\"", "v": "resource" },
+    { "t": "literal", "x": "\"tag\"", "v": "tag" },
+    { "t": "literal", "x": "\"charge_type\"", "v": "charge_type" },
+    { "t": "literal", "x": "\"commitment\"", "v": "commitment" },
+    { "t": "literal", "x": "\"virtual_tag\"", "v": "virtual_tag" },
+    { "t": "union", "x": "CostFilterOperator", "u": [48, 49, 50, 51, 52, 53, 54, 55] },
+    { "t": "literal", "x": "\"in\"", "v": "in" },
+    { "t": "literal", "x": "\"not_in\"", "v": "not_in" },
+    { "t": "literal", "x": "\"flexible_match\"", "v": "flexible_match" },
+    { "t": "literal", "x": "\"contains\"", "v": "contains" },
+    { "t": "literal", "x": "\"not_contains\"", "v": "not_contains" },
+    { "t": "literal", "x": "\"starts_with\"", "v": "starts_with" },
+    { "t": "literal", "x": "\"is_set\"", "v": "is_set" },
+    { "t": "literal", "x": "\"is_not_set\"", "v": "is_not_set" },
+    { "t": "array", "x": "array", "e": [], "r": 57 },
+    { "t": "string", "x": "string" },
+    { "t": "string", "x": "string" },
+    {
+      "t": "object",
+      "x": "CostReportFilter",
+      "p": [
+        ["dimension", 37, 0, ""],
+        ["op", 47, 0, ""],
+        ["values", 56, 0, ""],
+        ["tagKey", 58, 1, ""]
+      ],
+      "c": [["costFilter", "", "", 0]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    { "t": "union", "x": "\"cash\" | \"amortized\" | \"blended\"", "u": [62, 63, 64] },
+    { "t": "literal", "x": "\"cash\"", "v": "cash" },
+    { "t": "literal", "x": "\"amortized\"", "v": "amortized" },
+    { "t": "literal", "x": "\"blended\"", "v": "blended" },
+    { "t": "boolean", "x": "boolean" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["type", 67, 0, ""],
+        ["businessMetricId", 68, 0, ""],
+        ["dateRange", 18, 0, ""],
+        ["filters", 34, 1, ""],
+        ["savedFilterId", 60, 1, ""],
+        ["costBasis", 61, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"unit_cost\"", "v": "unit_cost" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["type", 70, 0, ""],
+        ["filters", 34, 1, ""],
+        ["savedFilterId", 60, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"forecast\"", "v": "forecast" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["type", 72, 0, ""],
+        ["budgetId", 73, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"budget\"", "v": "budget" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["type", 75, 0, ""],
+        ["days", 76, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"anomaly_count\"", "v": "anomaly_count" },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 90", 0, 1, 90]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["id", 9, 0, ""],
+        ["kind", 78, 0, ""],
+        ["title", 14, 0, ""],
+        ["config", 79, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"chart\"", "v": "chart" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["version", 80, 0, ""],
+        ["chartType", 81, 0, ""],
+        ["binning", 89, 0, ""],
+        ["dateRange", 18, 0, ""],
+        ["groupBy", 96, 0, ""],
+        ["groupByTagKey", 58, 1, ""],
+        ["filters", 107, 1, ""],
+        ["savedFilterId", 109, 1, ""],
+        ["topN", 110, 1, ""],
+        ["comparePreviousPeriod", 112, 1, ""],
+        ["showForecast", 113, 1, ""],
+        ["scenarioModelId", 114, 1, ""],
+        ["costBasis", 61, 1, ""],
+        ["unitCostMetricId", 115, 1, ""],
+        ["unitCostMode", 116, 1, ""],
+        ["unitCostScale", 121, 1, ""],
+        ["unitCostUsageUnit", 127, 1, ""],
+        ["unitCostLabelFilters", 128, 1, ""],
+        ["unitCostGroupByLabel", 137, 1, ""],
+        ["adjusted", 139, 1, ""],
+        ["measure", 140, 1, ""],
+        ["usageUnit", 144, 1, ""],
+        ["cumulative", 145, 1, ""],
+        ["xAxis", 146, 1, ""],
+        ["xAxisTagKey", 147, 1, ""],
+        ["segmentByDate", 148, 1, ""],
+        ["comparisonStyle", 149, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "1", "v": 1 },
+    {
+      "t": "union",
+      "x": "\"stacked_bar\" | \"multi_bar\" | \"line\" | \"area\" | \"pie\" | \"donut\" | \"table\"",
+      "u": [82, 83, 84, 85, 86, 87, 88]
+    },
+    { "t": "literal", "x": "\"stacked_bar\"", "v": "stacked_bar" },
+    { "t": "literal", "x": "\"multi_bar\"", "v": "multi_bar" },
+    { "t": "literal", "x": "\"line\"", "v": "line" },
+    { "t": "literal", "x": "\"area\"", "v": "area" },
+    { "t": "literal", "x": "\"pie\"", "v": "pie" },
+    { "t": "literal", "x": "\"donut\"", "v": "donut" },
+    { "t": "literal", "x": "\"table\"", "v": "table" },
+    { "t": "union", "x": "CostBinning", "u": [90, 91, 92, 93, 94, 95] },
+    { "t": "literal", "x": "\"hourly\"", "v": "hourly" },
+    { "t": "literal", "x": "\"daily\"", "v": "daily" },
+    { "t": "literal", "x": "\"weekly\"", "v": "weekly" },
+    { "t": "literal", "x": "\"monthly\"", "v": "monthly" },
+    { "t": "literal", "x": "\"quarterly\"", "v": "quarterly" },
+    { "t": "literal", "x": "\"cumulative\"", "v": "cumulative" },
+    {
+      "t": "union",
+      "x": "\"none\" | \"provider\" | \"account\" | \"service\" | \"region\" | \"resource\" | \"tag\" | \"charge_type\" | \"commitment\" | \"virtual_tag\"",
+      "u": [97, 98, 99, 100, 101, 102, 103, 104, 105, 106]
+    },
+    { "t": "literal", "x": "\"none\"", "v": "none" },
+    { "t": "literal", "x": "\"provider\"", "v": "provider" },
+    { "t": "literal", "x": "\"account\"", "v": "account" },
+    { "t": "literal", "x": "\"service\"", "v": "service" },
+    { "t": "literal", "x": "\"region\"", "v": "region" },
+    { "t": "literal", "x": "\"resource\"", "v": "resource" },
+    { "t": "literal", "x": "\"tag\"", "v": "tag" },
+    { "t": "literal", "x": "\"charge_type\"", "v": "charge_type" },
+    { "t": "literal", "x": "\"commitment\"", "v": "commitment" },
+    { "t": "literal", "x": "\"virtual_tag\"", "v": "virtual_tag" },
+    { "from": 108, "ways": [], "d": [], "t": "array", "x": "array", "e": [], "r": 59 },
+    { "t": "array", "x": "array", "e": [], "r": 36 },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["least", "", "a value with a length of at least 1", 0, 1]]
+    },
+    {
+      "from": 111,
+      "ways": [],
+      "d": 5,
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 15", 0, 1, 15]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 15", 0, 1, 15]
+      ]
+    },
+    { "from": 65, "ways": [], "d": false, "t": "boolean", "x": "boolean" },
+    { "from": 65, "ways": [], "d": false, "t": "boolean", "x": "boolean" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["least", "", "a value with a length of at least 1", 0, 1]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["least", "", "a value with a length of at least 1", 0, 1]]
+    },
+    { "t": "union", "x": "UnitCostMode", "u": [117, 118, 119, 120] },
+    { "t": "literal", "x": "\"unit_cost\"", "v": "unit_cost" },
+    { "t": "literal", "x": "\"margin\"", "v": "margin" },
+    { "t": "literal", "x": "\"usage_unit_cost\"", "v": "usage_unit_cost" },
+    { "t": "literal", "x": "\"raw_metric\"", "v": "raw_metric" },
+    { "t": "union", "x": "1 | 100 | 1000 | 1000000 | 1000000000", "u": [122, 123, 124, 125, 126] },
+    { "t": "literal", "x": "1", "v": 1 },
+    { "t": "literal", "x": "100", "v": 100 },
+    { "t": "literal", "x": "1000", "v": 1000 },
+    { "t": "literal", "x": "1000000", "v": 1000000 },
+    { "t": "literal", "x": "1000000000", "v": 1000000000 },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 120", 0, 120]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 129,
+      "c": [["most", "", "a value with a length of at most 10", 0, 10]]
+    },
+    {
+      "t": "object",
+      "x": "UnitCostLabelFilter",
+      "p": [
+        ["key", 130, 0, ""],
+        ["op", 132, 0, ""],
+        ["values", 135, 0, ""]
+      ]
+    },
+    {
+      "from": 131,
+      "ways": ["trimLower"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64],
+        [
+          "pattern",
+          "expected a lowercase slug, e.g. customer",
+          "a string matching the RegExp ^[a-z0-9][a-z0-9_.-]*$",
+          0,
+          "^[a-z0-9][a-z0-9_.-]*$"
+        ]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64],
+        [
+          "pattern",
+          "expected a lowercase slug, e.g. customer",
+          "a string matching the RegExp ^[a-z0-9][a-z0-9_.-]*$",
+          0,
+          "^[a-z0-9][a-z0-9_.-]*$"
+        ]
+      ]
+    },
+    { "t": "union", "x": "\"in\" | \"not_in\"", "u": [133, 134] },
+    { "t": "literal", "x": "\"in\"", "v": "in" },
+    { "t": "literal", "x": "\"not_in\"", "v": "not_in" },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 136,
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "from": 138,
+      "ways": ["trimLower"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64],
+        [
+          "pattern",
+          "expected a lowercase slug, e.g. customer",
+          "a string matching the RegExp ^[a-z0-9][a-z0-9_.-]*$",
+          0,
+          "^[a-z0-9][a-z0-9_.-]*$"
+        ]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64],
+        [
+          "pattern",
+          "expected a lowercase slug, e.g. customer",
+          "a string matching the RegExp ^[a-z0-9][a-z0-9_.-]*$",
+          0,
+          "^[a-z0-9][a-z0-9_.-]*$"
+        ]
+      ]
+    },
+    { "t": "boolean", "x": "boolean" },
+    { "t": "union", "x": "CostMeasure", "u": [141, 142, 143] },
+    { "t": "literal", "x": "\"cost\"", "v": "cost" },
+    { "t": "literal", "x": "\"usage\"", "v": "usage" },
+    { "t": "literal", "x": "\"count\"", "v": "count" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64]
+      ]
+    },
+    { "t": "boolean", "x": "boolean" },
+    { "t": "union", "x": "CostDimension", "u": [38, 39, 40, 41, 42, 43, 44, 45, 46] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 256", 0, 256]
+      ]
+    },
+    { "t": "boolean", "x": "boolean" },
+    { "t": "union", "x": "\"line\" | \"bars\"", "u": [150, 151] },
+    { "t": "literal", "x": "\"line\"", "v": "line" },
+    { "t": "literal", "x": "\"bars\"", "v": "bars" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["id", 9, 0, ""],
+        ["kind", 153, 0, ""],
+        ["title", 14, 0, ""],
+        ["query", 154, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"table\"", "v": "table" },
+    {
+      "t": "object",
+      "x": "CostCanvasTableQuery",
+      "p": [
+        ["dateRange", 18, 0, ""],
+        ["binning", 155, 0, ""],
+        ["groupBy", 160, 0, ""],
+        ["groupByTagKey", 170, 1, ""],
+        ["filters", 34, 1, ""],
+        ["savedFilterId", 60, 1, ""],
+        ["costBasis", 61, 1, ""],
+        ["adjusted", 65, 1, ""],
+        ["topN", 171, 1, ""]
+      ]
+    },
+    {
+      "t": "union",
+      "x": "\"none\" | \"daily\" | \"weekly\" | \"monthly\"",
+      "u": [156, 157, 158, 159]
+    },
+    { "t": "literal", "x": "\"none\"", "v": "none" },
+    { "t": "literal", "x": "\"daily\"", "v": "daily" },
+    { "t": "literal", "x": "\"weekly\"", "v": "weekly" },
+    { "t": "literal", "x": "\"monthly\"", "v": "monthly" },
+    {
+      "t": "union",
+      "x": "\"provider\" | \"account\" | \"service\" | \"region\" | \"resource\" | \"tag\" | \"charge_type\" | \"commitment\" | \"virtual_tag\"",
+      "u": [161, 162, 163, 164, 165, 166, 167, 168, 169]
+    },
+    { "t": "literal", "x": "\"provider\"", "v": "provider" },
+    { "t": "literal", "x": "\"account\"", "v": "account" },
+    { "t": "literal", "x": "\"service\"", "v": "service" },
+    { "t": "literal", "x": "\"region\"", "v": "region" },
+    { "t": "literal", "x": "\"resource\"", "v": "resource" },
+    { "t": "literal", "x": "\"tag\"", "v": "tag" },
+    { "t": "literal", "x": "\"charge_type\"", "v": "charge_type" },
+    { "t": "literal", "x": "\"commitment\"", "v": "commitment" },
+    { "t": "literal", "x": "\"virtual_tag\"", "v": "virtual_tag" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["least", "", "a value with a length of at least 1", 0, 1]]
+    },
+    {
+      "from": 172,
+      "ways": [],
+      "d": 10,
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 50", 0, 1, 50]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 50", 0, 1, 50]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["id", 9, 0, ""],
+        ["kind", 174, 0, ""],
+        ["title", 14, 0, ""],
+        ["budgetIds", 175, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"budgets\"", "v": "budgets" },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 73,
+      "c": [["most", "", "a value with a length of at most 12", 0, 12]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["id", 9, 0, ""],
+        ["kind", 177, 0, ""],
+        ["title", 14, 0, ""],
+        ["days", 178, 1, ""],
+        ["limit", 180, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"anomalies\"", "v": "anomalies" },
+    {
+      "from": 179,
+      "ways": [],
+      "d": 30,
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 90", 0, 1, 90]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 90", 0, 1, 90]
+      ]
+    },
+    {
+      "from": 181,
+      "ways": [],
+      "d": 10,
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 50", 0, 1, 50]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 50", 0, 1, 50]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["id", 9, 0, ""],
+        ["kind", 183, 0, ""],
+        ["title", 184, 1, ""],
+        ["reportId", 73, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"cost_report\"", "v": "cost_report" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 120", 0, 120]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["id", 9, 0, ""],
+        ["kind", 186, 0, ""],
+        ["title", 184, 1, ""],
+        ["graphId", 73, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"custom_graph\"", "v": "custom_graph" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["name", 188, 0, ""],
+        ["format", 189, 0, ""],
+        ["schema", 192, 1, ""],
+        ["query", 196, 0, ""],
+        ["cadence", 220, 0, ""],
+        ["hour", 224, 0, ""],
+        ["timezone", 225, 0, ""],
+        ["restatementDays", 226, 0, ""],
+        ["enabled", 227, 0, ""],
+        ["destination", 228, 0, ""],
+        ["accessKeyId", 249, 1, ""],
+        ["secretAccessKey", 250, 1, ""],
+        ["url", 251, 1, ""]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 120", 0, 120]
+      ]
+    },
+    { "t": "union", "x": "\"csv\" | \"ndjson\"", "u": [190, 191] },
+    { "t": "literal", "x": "\"csv\"", "v": "csv" },
+    { "t": "literal", "x": "\"ndjson\"", "v": "ndjson" },
+    { "t": "union", "x": "CostExportSchema", "u": [193, 194, 195] },
+    { "t": "literal", "x": "\"native\"", "v": "native" },
+    { "t": "literal", "x": "\"focus-1.4\"", "v": "focus-1.4" },
+    { "t": "literal", "x": "\"focus-1.3\"", "v": "focus-1.3" },
+    {
+      "t": "object",
+      "x": "CostExportQuery",
+      "p": [
+        ["version", 197, 0, ""],
+        ["dimensions", 198, 0, ""],
+        ["tagKeys", 199, 0, ""],
+        ["virtualTagKeys", 201, 1, ""],
+        ["filters", 203, 0, ""],
+        ["chargeTypes", 208, 1, ""],
+        ["costBasis", 61, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "1", "v": 1 },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 37,
+      "c": [["most", "", "a value with a length of at most 8", 0, 8]]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 200,
+      "c": [["most", "", "a value with a length of at most 25", 0, 25]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 255", 0, 255]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 202,
+      "c": [["most", "", "a value with a length of at most 25", 0, 25]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 204,
+      "c": [["most", "", "a value with a length of at most 25", 0, 25]]
+    },
+    {
+      "t": "object",
+      "x": "CostExportFilter",
+      "p": [
+        ["dimension", 37, 0, ""],
+        ["op", 47, 0, ""],
+        ["values", 205, 0, ""],
+        ["tagKey", 207, 1, ""]
+      ],
+      "c": [["costFilter", "", "", 0]]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 206,
+      "c": [["most", "", "a value with a length of at most 500", 0, 500]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 512", 0, 512]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 255", 0, 255]]
+    },
+    { "t": "array", "x": "array", "e": [], "r": 209 },
+    {
+      "t": "union",
+      "x": "\"usage\" | \"commitment_covered_usage\" | \"commitment_fee\" | \"commitment_discount\" | \"credit\" | \"tax\" | \"refund\" | \"adjustment\" | \"support\" | \"other\"",
+      "u": [210, 211, 212, 213, 214, 215, 216, 217, 218, 219]
+    },
+    { "t": "literal", "x": "\"usage\"", "v": "usage" },
+    { "t": "literal", "x": "\"commitment_covered_usage\"", "v": "commitment_covered_usage" },
+    { "t": "literal", "x": "\"commitment_fee\"", "v": "commitment_fee" },
+    { "t": "literal", "x": "\"commitment_discount\"", "v": "commitment_discount" },
+    { "t": "literal", "x": "\"credit\"", "v": "credit" },
+    { "t": "literal", "x": "\"tax\"", "v": "tax" },
+    { "t": "literal", "x": "\"refund\"", "v": "refund" },
+    { "t": "literal", "x": "\"adjustment\"", "v": "adjustment" },
+    { "t": "literal", "x": "\"support\"", "v": "support" },
+    { "t": "literal", "x": "\"other\"", "v": "other" },
+    { "t": "union", "x": "\"daily\" | \"weekly\" | \"monthly\"", "u": [221, 222, 223] },
+    { "t": "literal", "x": "\"daily\"", "v": "daily" },
+    { "t": "literal", "x": "\"weekly\"", "v": "weekly" },
+    { "t": "literal", "x": "\"monthly\"", "v": "monthly" },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 0 and 23", 0, 0, 23]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 0 and 90", 0, 0, 90]
+      ]
+    },
+    { "t": "boolean", "x": "boolean" },
+    {
+      "t": "union",
+      "x": "{ readonly \"kind\": \"s3\", ... } | { readonly \"kind\": \"http\", ... } | { readonly \"kind\": \"warehouse\", ... }",
+      "u": [229, 236, 243]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 230, 0, ""],
+        ["bucket", 231, 0, ""],
+        ["prefix", 232, 0, ""],
+        ["region", 233, 0, ""],
+        ["endpoint", 234, 0, ""],
+        ["forcePathStyle", 235, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"s3\"", "v": "s3" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 255", 0, 255]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 512", 0, 512]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 64", 0, 64]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 255", 0, 255]]
+    },
+    { "t": "boolean", "x": "boolean" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 237, 0, ""],
+        ["method", 238, 0, ""],
+        ["urlHint", 241, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"http\"", "v": "http" },
+    { "t": "union", "x": "\"POST\" | \"PUT\"", "u": [239, 240] },
+    { "t": "literal", "x": "\"POST\"", "v": "POST" },
+    { "t": "literal", "x": "\"PUT\"", "v": "PUT" },
+    {
+      "from": 242,
+      "ways": [],
+      "d": "",
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 255", 0, 255]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 255", 0, 255]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 244, 0, ""],
+        ["pluginId", 245, 0, ""],
+        ["accountId", 246, 0, ""],
+        ["target", 247, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"warehouse\"", "v": "warehouse" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 128", 0, 128]
+      ]
+    },
+    { "t": "object", "x": "object", "p": [], "i": [[57, 248]] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 255", 0, 255]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 255", 0, 255]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 1024", 0, 1024]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 2048", 0, 2048]
+      ]
+    }
+  ],
+  "canvas": 0,
+  "canvasSpec": 4,
+  "costExport": 187
+}

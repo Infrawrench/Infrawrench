@@ -1,0 +1,41 @@
+import { jsonValue } from "std/json"
+import { len, substring } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { parseStatusFeedXml, stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+const STATUS_PAGE = "https://azure.status.microsoft/en-us/status"
+
+// Returns { ok: true, incidents } or { ok: false, error }.
+export func parseAzureStatusFeed(body: string) Json {
+    if !testPattern("<rss[\\s>]", "i", body) && !testPattern("<channel[\\s>]", "i", body) {
+        return Json { ok: false, error: "Azure status feed: not an RSS document" }
+    }
+    var incidents: Json[] = []
+    for item in parseStatusFeedXml(body) {
+        pubRaw := item.text("publishedAt")
+        pubMs := pubRaw != "" ? isoMillis(pubRaw) : (0 - 1)
+        startedAt := pubRaw != "" && finite(pubMs) ? isoFromMillis(pubMs) : isoFromMillis(0)
+        descRaw := item.text("description")
+        cleaned := descRaw != "" ? stripStatusHtml(descRaw) : ""
+        desc := len(cleaned) > 500 ? substring(cleaned, 0, 500) : cleaned
+        link := item.text("link")
+        var inc = Json {
+            externalId: item.text("guid"),
+            title: item.text("title"),
+            state: "investigating",
+            impact: "major",
+            url: link != "" ? link : STATUS_PAGE,
+            startedAt,
+            regions: [],
+            services: [],
+            providerWide: true
+        }
+        if desc != "" {
+            inc = inc.set("lastUpdateText", jsonValue(desc))
+        }
+        incidents.push(inc)
+    }
+    return Json { ok: true, incidents }
+}

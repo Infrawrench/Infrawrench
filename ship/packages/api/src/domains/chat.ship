@@ -1,0 +1,384 @@
+import { includes } from "std/collections"
+import { encrypt, buildAad, uuid } from "std/crypto"
+import { HttpReply, httpJson, httpStream, streamWrite } from "std/http"
+import { jsonValue, readJson } from "std/json"
+import { isoFromMillis } from "std/time"
+import { substring, trim, utf8Length } from "std/str"
+import { aiSpend, spendJson } from "../ai_spend"
+import { currentMillis, hasPermission, jsonColumn, recordAuditEvent, timeOrNull } from "../auth"
+import { settleSlack } from "../chat_approvals"
+import { askName, claimAction, resolveAction, runApproved, runTurn, settled } from "../chat_turn"
+import { findRow, findRows } from "../found"
+import { readAnswers, readQuestions } from "../questions"
+import { secretNameProblem } from "../secret_names"
+import { isTrue } from "../team"
+import { Caller } from "../tool_call"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+
+// Conversations with the assistant. Each belongs to one person.
+
+const MODELS = ["claude-sonnet-5-5", "claude-opus-5-5"]
+
+func unknownModel() HttpReply { return jsonError(400, "Unknown model. Supported: " + MODELS[0] + ", " + MODELS[1]) }
+
+func stamp(ctx: RouteContext) Json { return jsonValue(isoFromMillis(currentMillis(ctx.services))) }
+
+func mine(ctx: RouteContext) Json[] { return [jsonValue(paramOf(ctx, "conversationId")), jsonValue(paramOf(ctx, "orgId")), jsonValue(ctx.principal.userId)] }
+
+func ownRow(ctx: RouteContext) Json {
+    return findRow(ctx.db, "SELECT * FROM chat_conversations WHERE id = $1 AND organization_id = $2 AND user_id = $3", mine(ctx)).row
+}
+
+export func chatCaller(ctx: RouteContext, conversationId: string, messageId: string) Caller {
+    return Caller { ctx, who: ctx.principal, source: ctx.principal.apiKeyId != "" ? "api" : "chat", conversationId, messageId }
+}
+
+func orNull(row: Json, column: string) Json { return row.text(column) != "" ? row.get(column) : jsonValue(null) }
+
+func fine() HttpReply { return httpJson(200, Json { "ok": true }, Json {}) }
+
+func summaryOf(row: Json) Json {
+    return Json { id: row.get("id"), title: row.get("title"), model: row.get("model"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at") }
+}
+
+func conversationOf(row: Json) Json {
+    return Json {
+        id: row.get("id"), organizationId: row.get("organization_id"), userId: row.get("user_id"), costCanvasId: orNull(row, "cost_canvas_id"),
+        title: row.get("title"), model: row.get("model"), systemPrompt: orNull(row, "system_prompt"),
+        archivedAt: timeOrNull(row, "archived_at"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func messageOf(row: Json) Json {
+    var content: Json[] = []
+    for block in jsonColumn(row, "content").list() { if !includes(["server_tool_use", "tool_search_tool_result"], block.text("type")) { content.push(block) } }
+    return Json {
+        id: row.get("id"), conversationId: row.get("conversation_id"), role: row.get("role"), content,
+        inputTokens: row.num("input_tokens"), outputTokens: row.num("output_tokens"), cacheReadTokens: row.num("cache_read_tokens"), cacheWriteTokens: row.num("cache_write_tokens"),
+        stopReason: orNull(row, "stop_reason"), createdAt: timeOrNull(row, "created_at")
+    }
+}
+
+func actionOf(row: Json) Json {
+    return Json {
+        id: row.get("id"), conversationId: row.get("conversation_id"), messageId: row.get("message_id"), toolUseId: row.get("tool_use_id"), toolName: row.get("tool_name"),
+        toolInput: jsonColumn(row, "tool_input"), status: row.get("status"), result: row.get("result").present() ? row.get("result") : jsonValue(null), isError: isTrue(row, "is_error"),
+        summary: orNull(row, "summary"), resolvedAt: timeOrNull(row, "resolved_at"), createdAt: timeOrNull(row, "created_at")
+    }
+}
+
+func requestOf(row: Json) Json {
+    return Json {
+        id: row.get("id"), conversationId: row.get("conversation_id"), messageId: row.get("message_id"), toolUseId: row.get("tool_use_id"), secretId: orNull(row, "secret_id"),
+        name: row.get("name"), title: orNull(row, "title"), description: orNull(row, "description"), status: row.get("status"),
+        resolvedAt: timeOrNull(row, "resolved_at"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func listed(ctx: RouteContext) HttpReply {
+    found := findRows(ctx.db, "SELECT id, title, model, created_at, updated_at FROM chat_conversations WHERE organization_id = $1 AND user_id = $2 AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 200", [jsonValue(paramOf(ctx, "orgId")), jsonValue(ctx.principal.userId)])
+    if found.problem != "" { return jsonError(500, "Internal server error") }
+    var conversations: Json[] = []
+    for row in found.rows { conversations.push(summaryOf(row)) }
+    return httpJson(200, Json { conversations }, Json {})
+}
+
+func create(ctx: RouteContext) HttpReply {
+    body := ctx.bodyJson
+    if trim(ctx.req.text()) != "" && !readJson(ctx.req.text()).exists() { return jsonError(400, "The request body is not valid JSON") }
+    model := body.get("model").present() && body.text("model") != "" ? body.text("model") : MODELS[0]
+    if !includes(MODELS, model) { return unknownModel() }
+    for key in ["title", "systemPrompt"] { if body.get(key).present() && body.get(key).kind() != "string" { return jsonError(400, "`" + key + "` must be a string") } }
+    id := uuid()
+    now := stamp(ctx)
+    saved := findRow(
+        ctx.db,
+        "INSERT INTO chat_conversations (id, organization_id, user_id, title, model, system_prompt, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+        [jsonValue(id), jsonValue(paramOf(ctx, "orgId")), jsonValue(ctx.principal.userId), jsonValue(body.get("title").present() ? substring(body.text("title"), 0, 200) : "New chat"), jsonValue(model), orNull(body, "systemPrompt"), now, now]
+    )
+    return saved.problem != "" ? jsonError(500, "Internal server error") : httpJson(200, Json { id }, Json {})
+}
+
+func changeModel(ctx: RouteContext) HttpReply {
+    model := ctx.bodyJson.get("model")
+    if !model.present() || (model.kind() == "string" && model.asText() == "") { return jsonError(400, "`model` is required") }
+    if model.kind() != "string" || !includes(MODELS, model.asText()) { return unknownModel() }
+    found := findRow(ctx.db, "UPDATE chat_conversations SET model = $4, updated_at = $5 WHERE id = $1 AND organization_id = $2 AND user_id = $3 RETURNING id", [jsonValue(paramOf(ctx, "conversationId")), jsonValue(paramOf(ctx, "orgId")), jsonValue(ctx.principal.userId), model, stamp(ctx)])
+    return found.row.present() ? fine() : jsonError(404, "Not found")
+}
+
+func one(ctx: RouteContext) HttpReply {
+    row := ownRow(ctx)
+    if !row.present() { return jsonError(404, "Not found") }
+    id := row.get("id")
+    said := findRows(ctx.db, "SELECT * FROM chat_messages WHERE conversation_id = $1 ORDER BY created_at", [id])
+    actions := findRows(ctx.db, "SELECT * FROM chat_pending_actions WHERE conversation_id = $1 ORDER BY created_at", [id])
+    asked := findRows(ctx.db, "SELECT * FROM chat_pending_secret_requests WHERE conversation_id = $1 ORDER BY created_at", [id])
+    if said.problem + actions.problem + asked.problem != "" { return jsonError(500, "Internal server error") }
+    var messages: Json[] = []
+    var pendingActions: Json[] = []
+    var pendingSecretRequests: Json[] = []
+    for m in said.rows { messages.push(messageOf(m)) }
+    for m in actions.rows { pendingActions.push(actionOf(m)) }
+    for m in asked.rows { pendingSecretRequests.push(requestOf(m)) }
+    return httpJson(200, Json { conversation: conversationOf(row), messages, pendingActions, pendingSecretRequests }, Json {})
+}
+
+func archive(ctx: RouteContext) HttpReply {
+    done := findRow(ctx.db, "UPDATE chat_conversations SET archived_at = $4 WHERE id = $1 AND organization_id = $2 AND user_id = $3 RETURNING id", [jsonValue(paramOf(ctx, "conversationId")), jsonValue(paramOf(ctx, "orgId")), jsonValue(ctx.principal.userId), stamp(ctx)])
+    return done.problem != "" ? jsonError(500, "Internal server error") : fine()
+}
+
+func spend(ctx: RouteContext) HttpReply {
+    figures := aiSpend(ctx.services, paramOf(ctx, "orgId"))
+    return figures.problem != "" ? jsonError(500, "Internal server error") : httpJson(200, spendJson(figures), Json {})
+}
+
+func frame(event: Json) string { return "event: " + event.text("type") + "\ndata: " + event.encode() + "\n\n" }
+
+func send(ctx: RouteContext) HttpReply {
+    row := ownRow(ctx)
+    if !row.present() { return jsonError(404, "Not found") }
+    body := ctx.bodyJson
+    text := body.text("text")
+    if body.get("text").present() && body.get("text").kind() != "string" { return jsonError(400, "`text` must be a string") }
+    if text == "" && !body.flag("resume") { return jsonError(400, "Either `text` or `resume: true` is required") }
+    if text != "" { _renamed := findRow(ctx.db, "UPDATE chat_conversations SET title = $1 WHERE id = $2 AND title = 'New chat' RETURNING id", [jsonValue(substring(text, 0, 60)), row.get("id")]) }
+    call := chatCaller(ctx, row.text("id"), "")
+    // The turn is finished even when nobody is listening any more.
+    return httpStream(200, Json { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" }, (out) => {
+        runTurn(call, text, (event: Json) => { _heard := streamWrite(out, frame(event)) })
+    })
+}
+
+struct Waiting {
+    row: Json
+    refused: HttpReply | null
+}
+
+// The action or secret request named in the address, if it is the caller's.
+func waitingFor(ctx: RouteContext, table: string, id: string, missing: string) Waiting {
+    row := findRow(ctx.db, "SELECT p.*, c.organization_id AS owner_org, c.user_id AS owner_user FROM " + table + " p JOIN chat_conversations c ON c.id = p.conversation_id WHERE p.id = $1 AND p.conversation_id = $2", [jsonValue(id), jsonValue(paramOf(ctx, "conversationId"))]).row
+    if !row.present() { return Waiting { row, refused: jsonError(404, missing) } }
+    if row.text("owner_org") != paramOf(ctx, "orgId") || row.text("owner_user") != ctx.principal.userId { return Waiting { row, refused: jsonError(403, "Forbidden") } }
+    return Waiting { row, refused: null }
+}
+
+func nameOf(ctx: RouteContext) string {
+    person := findRow(ctx.db, "SELECT display_name FROM users WHERE id = $1", [jsonValue(ctx.principal.userId)]).row
+    return person.text("display_name") != "" ? person.text("display_name") : ctx.principal.email
+}
+
+func decide(ctx: RouteContext) HttpReply {
+    id := paramOf(ctx, "pendingId")
+    found := waitingFor(ctx, "chat_pending_actions", id, "Pending action not found")
+    if found.refused != null { return found.refused }
+    row := found.row
+    action := ctx.bodyJson.text("action")
+    if action != "approve" && action != "reject" { return jsonError(400, "action must be 'approve' or 'reject'") }
+    if row.text("status") != "pending" { return jsonError(409, "Action already resolved (status=" + row.text("status") + ")") }
+    if row.text("tool_name") == askName() { return jsonError(400, "This pending action is a question; submit answers instead of approve/reject.") }
+    call := chatCaller(ctx, row.text("conversation_id"), row.text("message_id"))
+    if !claimAction(call, id, action == "reject" ? "rejected" : "approved") { return jsonError(409, "Action already resolved") }
+    reason := ctx.bodyJson.get("reason").kind() == "string" ? ctx.bodyJson.text("reason") : "User rejected this action."
+    lost := action == "reject" ? resolveAction(call, id, "rejected", reason, true) : runApproved(call, row)
+    _noted := spawn settleSlack(ctx.services, paramOf(ctx, "orgId"), id, row.text("tool_name"), jsonColumn(row, "tool_input"), action == "approve", nameOf(ctx), "the web app")
+    if lost != "" { return jsonError(500, "The decision could not be saved") }
+    return httpJson(200, Json { "ok": true, allResolved: settled(call, row.text("message_id")) }, Json {})
+}
+
+func answerQuestion(ctx: RouteContext) HttpReply {
+    id := paramOf(ctx, "pendingId")
+    found := waitingFor(ctx, "chat_pending_actions", id, "Pending action not found")
+    if found.refused != null { return found.refused }
+    row := found.row
+    if row.text("tool_name") != askName() { return jsonError(400, "This pending action is not a question.") }
+    if row.text("status") != "pending" { return jsonError(409, "Question already answered (status=" + row.text("status") + ")") }
+    asked := readQuestions(jsonColumn(row, "tool_input"))
+    if asked.problem != "" { return jsonError(400, asked.problem) }
+    given := readAnswers(asked.items, ctx.bodyJson.get("answers"))
+    if given.problem != "" { return jsonError(400, given.problem) }
+    saved := findRow(ctx.db, "UPDATE chat_pending_actions SET status = 'executed', result = $1, is_error = $2, resolved_at = $3 WHERE id = $4 AND status = 'pending' RETURNING id", [jsonValue(given.text), jsonValue(false), stamp(ctx), jsonValue(id)])
+    if saved.problem != "" { return jsonError(500, "Internal server error") }
+    if !saved.row.present() { return jsonError(409, "Question already answered") }
+    call := chatCaller(ctx, row.text("conversation_id"), row.text("message_id"))
+    return httpJson(200, Json { "ok": true, allResolved: settled(call, row.text("message_id")) }, Json {})
+}
+
+struct Stored {
+    id: string
+    problem: string
+}
+
+// Finds or makes the named workflow secret and gives it its value.
+func storeSecret(ctx: RouteContext, row: Json, value: string) Stored {
+    services := ctx.services
+    org := jsonValue(paramOf(ctx, "orgId"))
+    size := utf8Length(value)
+    misnamed := secretNameProblem(ctx.db, paramOf(ctx, "orgId"), row.text("name"))
+    if misnamed != "" { return Stored { id: "", problem: misnamed } }
+    if size < 1 || size > 1048576 || services.encryptionKey == "" { return Stored { id: "", problem: "value" } }
+    var id = row.text("secret_id")
+    now := stamp(ctx)
+    if id != "" {
+        var sql = "UPDATE workflow_secrets SET name = $1, updated_at = $2 WHERE id = $3 AND organization_id = $4 RETURNING id"
+        var args: Json[] = [row.get("name"), now, jsonValue(id), org]
+        if row.get("description").present() {
+            sql = "UPDATE workflow_secrets SET name = $1, updated_at = $2, description = $5 WHERE id = $3 AND organization_id = $4 RETURNING id"
+            args.push(row.get("description"))
+        }
+        if !findRow(ctx.db, sql, args).row.present() { return Stored { id, problem: "missing" } }
+    } else {
+        existing := findRow(ctx.db, "SELECT id FROM workflow_secrets WHERE organization_id = $1 AND name = $2", [org, row.get("name")])
+        if existing.problem != "" { return Stored { id, problem: existing.problem } }
+        id = existing.row.present() ? existing.row.text("id") : uuid()
+        if !existing.row.present() {
+            made := findRow(ctx.db, "INSERT INTO workflow_secrets (id, organization_id, name, description, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id", [jsonValue(id), org, row.get("name"), orNull(row, "description"), now, now])
+            if made.problem != "" { return Stored { id, problem: made.problem } }
+        }
+        noted := findRow(ctx.db, "UPDATE chat_pending_secret_requests SET secret_id = $1, updated_at = $2 WHERE id = $3 RETURNING id", [jsonValue(id), now, row.get("id")])
+        if noted.problem != "" { return Stored { id, problem: noted.problem } }
+    }
+    return match encrypt(value, services.encryptionKey, buildAad("workflowSecret", id, "value")) {
+        ok(sealed) => {
+            kept := findRow(ctx.db, "UPDATE workflow_secrets SET encrypted_value = $1, encrypted_value_iv = $2, updated_at = $3 WHERE id = $4 AND organization_id = $5 RETURNING id", [jsonValue(sealed.ciphertext), jsonValue(sealed.iv), now, jsonValue(id), org])
+            return Stored { id, problem: kept.row.present() ? "" : "missing " + kept.problem }
+        },
+        err(_) => Stored { id, problem: "encrypt" }
+    }
+}
+
+func submitSecret(ctx: RouteContext) HttpReply {
+    if ctx.principal.apiKeyId != "" { return jsonError(403, "Human authentication required") }
+    if !hasPermission(ctx.principal, "secrets:write") { return jsonError(403, "Missing required permission: secrets:write") }
+    value := ctx.bodyJson.get("value")
+    if value.kind() != "string" { return jsonError(400, "`value` must be a string") }
+    id := paramOf(ctx, "requestId")
+    found := waitingFor(ctx, "chat_pending_secret_requests", id, "Secret request not found")
+    if found.refused != null { return found.refused }
+    row := found.row
+    claimed := findRow(ctx.db, "UPDATE chat_pending_secret_requests SET status = 'submitting', updated_at = $1 WHERE id = $2 AND status = 'pending' RETURNING id", [stamp(ctx), jsonValue(id)])
+    if !claimed.row.present() { return jsonError(409, "Secret request already submitted") }
+    stored := storeSecret(ctx, row, value.asText())
+    if stored.problem != "" {
+        _back := findRow(ctx.db, "UPDATE chat_pending_secret_requests SET status = 'pending', updated_at = $1 WHERE id = $2 RETURNING id", [stamp(ctx), jsonValue(id)])
+        return jsonError(500, "Secret could not be stored")
+    }
+    orgId := paramOf(ctx, "orgId")
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "workflow_secret.value_write", "workflow_secret", stored.id, Json { name: row.get("name"), source: "chat" })
+    done := findRow(ctx.db, "UPDATE chat_pending_secret_requests SET status = 'stored', resolved_at = $1, updated_at = $2 WHERE id = $3 RETURNING id", [stamp(ctx), stamp(ctx), jsonValue(id)])
+    if done.problem != "" { return jsonError(500, "Secret could not be stored") }
+    return httpJson(200, Json { "ok": true, allResolved: settled(chatCaller(ctx, row.text("conversation_id"), row.text("message_id")), row.text("message_id")) }, Json {})
+}
+
+func route(method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) Route {
+    return Route { method, pattern: "/api/org/:orgId/chat" + path, auth: "org", permission, handler }
+}
+
+export func chatDomain() Domain {
+    at := "/conversations/:conversationId"
+    routes := [
+        route("GET", "/conversations", "chat:read", listed),
+        route("POST", "/conversations", "chat:write", create),
+        route("PATCH", at, "chat:write", changeModel),
+        route("GET", at, "chat:read", one),
+        route("DELETE", at, "chat:write", archive),
+        route("GET", "/spend", "chat:read", spend),
+        route("POST", at + "/messages", "chat:write", send),
+        route("POST", at + "/pending/:pendingId", "chat:write", decide),
+        route("POST", at + "/pending/:pendingId/answer", "chat:write", answerQuestion),
+        route("POST", at + "/secret-requests/:requestId", "chat:write", submitSecret)
+    ]
+    return Domain { name: "chat", routes }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { makeHttpRequest } from "std/http"
+    import { openSql } from "std/sql"
+    import { ApiServices, Principal } from "../types"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addMember, addOrganization, addUser } from "../identity"
+    import { initCoreSchema } from "../schema_sql"
+
+    func servicesFor() ApiServices {
+        db := openSql(":memory:", Json {})
+        initCoreSchema(db)
+        services := ApiServices { db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hostServices: HostServices {}, nowSec: () => 1800000000 }
+        addUser(services, "u1", "a@b.test", "A")
+        addUser(services, "u2", "c@d.test", "C")
+        addOrganization(services, "o1", "Org", 0)
+        addMember(services, "o1", "u1", "owner")
+        addMember(services, "o1", "u2", "owner")
+        return services
+    }
+
+    func asking(services: ApiServices, userId: string, params: Json, body: Json) RouteContext {
+        named := dict<string>()
+        named.put("orgId", "o1")
+        for key in params.keys() { named.put(key, params.text(key)) }
+        var scopes: string[] = []
+        who := Principal { authenticated: true, kind: "user", userId, email: "a@b.test", sessionId: "", orgId: "o1", role: "owner", permissions: ["*"], apiKeyId: "", agentId: "", scopes, refreshedSessionCookie: "" }
+        return RouteContext { req: makeHttpRequest("POST", "https://app.test/", Json {}, ""), params: named, principal: who, db: services.db, services, bodyJson: body }
+    }
+
+    func told(reply: HttpReply) Json { return readJson(reply.bodyText()) }
+
+    [test]
+    func a_conversation_is_its_owners_alone() {
+        services := servicesFor()
+        id := told(create(asking(services, "u1", Json {}, Json { title: "Mine" }))).text("id")
+        assert(id != "", "made")
+        at := Json { conversationId: id }
+        assertEq(told(one(asking(services, "u1", at, Json {}))).get("conversation").text("title"), "Mine")
+        assertEq(one(asking(services, "u2", at, Json {})).status(), 404)
+        assertEq(changeModel(asking(services, "u2", at, Json { model: "claude-opus-5-5" })).status(), 404)
+        assertEq(changeModel(asking(services, "u1", at, Json { model: "gpt" })).status(), 400)
+        assertEq(send(asking(services, "u1", at, Json {})).status(), 400)
+        assertEq(told(listed(asking(services, "u2", Json {}, Json {}))).rows("conversations").length, 0)
+    }
+
+    [test]
+    func a_waiting_action_is_decided_once() {
+        services := servicesFor()
+        id := told(create(asking(services, "u1", Json {}, Json {}))).text("id")
+        now := jsonValue("2027-01-15T08:00:00.000Z")
+        said := findRow(services.db, "INSERT INTO chat_messages (id, conversation_id, role, content, created_at) VALUES ('m1', $1, 'assistant', '[]', $2) RETURNING id", [jsonValue(id), now])
+        assertEq(said.problem, "")
+        for name in ["delete_resource", "ask_question"] {
+            input := name == "ask_question" ? Json { questions: [Json { id: "q1", prompt: "Why?", type: "text" }] } : Json {}
+            kept := findRow(services.db, "INSERT INTO chat_pending_actions (id, conversation_id, message_id, tool_use_id, tool_name, tool_input, status, is_error, created_at) VALUES ($1, $2, 'm1', $3, $4, $5, 'pending', $6, $7) RETURNING id", [jsonValue(name), jsonValue(id), jsonValue(name), jsonValue(name), jsonValue(input.encode()), jsonValue(false), now])
+            assertEq(kept.problem, "")
+        }
+        at := Json { conversationId: id, pendingId: "delete_resource" }
+        assertEq(decide(asking(services, "u2", at, Json { action: "approve" })).status(), 403)
+        no := decide(asking(services, "u1", at, Json { action: "reject" }))
+        assertEq(told(no).flag("allResolved"), false)
+        assertEq(decide(asking(services, "u1", at, Json { action: "approve" })).status(), 409)
+        question := Json { conversationId: id, pendingId: "ask_question" }
+        assertEq(decide(asking(services, "u1", question, Json { action: "approve" })).status(), 400)
+        yes := answerQuestion(asking(services, "u1", question, Json { answers: [Json { questionId: "q1", text: "Because" }] }))
+        assertEq(told(yes).flag("allResolved"), true)
+        shown := told(one(asking(services, "u1", Json { conversationId: id }, Json {}))).rows("pendingActions")
+        assertEq(shown.length, 2)
+    }
+
+    [test]
+    func a_secret_goes_to_the_store_and_not_the_chat() {
+        services := servicesFor()
+        id := told(create(asking(services, "u1", Json {}, Json {}))).text("id")
+        now := jsonValue("2027-01-15T08:00:00.000Z")
+        _said := findRow(services.db, "INSERT INTO chat_messages (id, conversation_id, role, content, created_at) VALUES ('m1', $1, 'assistant', '[]', $2) RETURNING id", [jsonValue(id), now])
+        kept := findRow(services.db, "INSERT INTO chat_pending_secret_requests (id, conversation_id, message_id, tool_use_id, name, status, created_at, updated_at) VALUES ('r1', $1, 'm1', 't1', 'token', 'pending', $2, $3) RETURNING id", [jsonValue(id), now, now])
+        assertEq(kept.problem, "")
+        at := Json { conversationId: id, requestId: "r1" }
+        assertEq(submitSecret(asking(services, "u1", at, Json { value: "" })).status(), 500)
+        reply := submitSecret(asking(services, "u1", at, Json { value: "hunter2" }))
+        assertEq(reply.bodyText(), "{\"ok\":true,\"allResolved\":true}")
+        row := findRow(services.db, "SELECT encrypted_value FROM workflow_secrets WHERE name = 'token'", []).row
+        assert(row.text("encrypted_value") != "" && row.text("encrypted_value") != "hunter2", "sealed")
+        assertEq(submitSecret(asking(services, "u1", at, Json { value: "again" })).status(), 409)
+    }
+}

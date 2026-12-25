@@ -1,0 +1,154 @@
+import { dict } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { isoFromMillis } from "std/time"
+import { InstancePricingHostServices } from "@infrawrench/ship-plugin-base/types"
+import { currentMillis, jsonColumn } from "./auth"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { queryWarehouse } from "./pricing_warehouse"
+import { configurationCost, planCost } from "./terraform_cost"
+import { forgeRead, linkWorkspaces } from "./terraform_link"
+import { planUrl } from "./terraform_run"
+import { startStrandedRuns } from "./terraform_start"
+import { ApiServices, PricingWarehouse } from "./types"
+
+// The work Terraform workspaces of the organization's own Git hosting wait
+// for: runs to start, states to link, plans and configurations to price.
+
+const DAY_MS = 86400000
+// How long a server that took a plan or a scan is believed to be pricing it.
+const CLAIM_MS = 3600000
+
+export func followTerraform(services: ApiServices) void {
+    startStrandedRuns(services)
+    linkWorkspaces(services)
+    pricePlans(services)
+    priceScans(services)
+}
+
+func before(services: ApiServices, ms: number) Json { return jsonValue(isoFromMillis(currentMillis(services) - ms)) }
+
+struct Priced {
+    value: Json
+    problem: string
+}
+
+func priceOfPlan(services: ApiServices, run: Json) Priced {
+    nothing := Json { monthlyDelta: null, currency: null, partial: false, pricedChanges: 0, unpricedChanges: 0 }
+    summary := jsonColumn(run, "plan_summary")
+    changes := summary.num("add") + summary.num("change") + summary.num("destroy")
+    if changes == 0 { return Priced { value: nothing.set("monthlyDelta", jsonValue(0)), problem: "" } }
+    accounts := findRows(services.db, "SELECT a.id, a.plugin_id FROM git_terraform_workspace_accounts l JOIN accounts a ON a.id = l.account_id WHERE l.workspace_id = $1 AND a.organization_id = $2", [run.get("workspace_id"), run.get("organization_id")])
+    if accounts.problem != "" { return Priced { value: nothing, problem: accounts.problem } }
+    // Read even when nothing can be priced: reading is what deletes a plan's
+    // values from the forge.
+    reply := forgeRead(services, run.text("repository_id"), run.text("workspace_id"), planUrl(run.text("slug"), run.text("repository"), run.text("workspace"), run.text("id")))
+    status := reply.num("status")
+    given := status >= 200 && status < 300
+    if !given && status != 404 { return Priced { value: nothing, problem: status == 0 ? "The forge did not answer: " + reply.text("error") : "The forge answered " + status + " for the plan" } }
+    if !given || accounts.rows.length == 0 { return Priced { value: nothing.merge(Json { partial: true, unpricedChanges: changes }), problem: "" } }
+    inputs := readJson(reply.text("body"))
+    if inputs.get("changes").kind() != "array" { return Priced { value: nothing, problem: "The forge's answer for the plan could not be read" } }
+    return Priced { value: planCost(services, run.text("organization_id"), accounts.rows, inputs), problem: "" }
+}
+
+// The forge gives a plan's values once, so one server takes a run before it
+// asks. A taken run has a time and no price yet.
+func pricePlans(services: ApiServices) void {
+    waits := "plan_summary IS NOT NULL AND (cost_priced_at IS NULL OR (cost_delta IS NULL AND cost_priced_at < $1))"
+    for one in rowsOrLog(services.db, "terraform", "SELECT t.id, t.repository_id, t.workspace_id, t.plan_summary, w.name AS workspace, w.organization_id, r.name AS repository, n.slug FROM git_terraform_runs t JOIN git_terraform_workspaces w ON w.id = t.workspace_id JOIN git_repositories r ON r.id = t.repository_id JOIN git_namespaces n ON n.id = r.namespace_id WHERE " + waits + " AND w.organization_id IS NOT NULL AND t.created_at > $2 ORDER BY t.created_at LIMIT 5", [before(services, CLAIM_MS), before(services, 2 * DAY_MS)]) {
+        at := before(services, 0)
+        taken := findRow(services.db, "UPDATE git_terraform_runs SET cost_priced_at = $2 WHERE id = $3 AND " + waits + " RETURNING plan_summary", [before(services, CLAIM_MS), at, one.get("id")])
+        if !taken.row.present() { continue }
+        price := priceOfPlan(services, one.merge(taken.row))
+        if price.problem != "" { eprintln("[terraform] could not price the plan of run " + one.text("id") + ": " + price.problem) }
+        // A plan posted again since is another server's to price.
+        kept := price.problem == ""
+            ? findRow(services.db, "UPDATE git_terraform_runs SET cost_delta = $1, cost_priced_at = $2 WHERE id = $3 AND cost_priced_at = $4", [jsonValue(price.value.encode()), before(services, 0), one.get("id"), at])
+            : findRow(services.db, "UPDATE git_terraform_runs SET cost_priced_at = NULL WHERE id = $1 AND cost_delta IS NULL AND cost_priced_at = $2", [one.get("id"), at])
+        if kept.problem != "" { eprintln("[terraform] could not keep the price of run " + one.text("id") + ": " + kept.problem) }
+    }
+}
+
+// The price data, asked the same thing once in a pass.
+func listPrices(services: ApiServices) InstancePricingHostServices {
+    known := dict<Json>()
+    return match services.pricing {
+        warehouse: PricingWarehouse => InstancePricingHostServices { query: (sql: string, maxRows: number) => {
+            if known.has(sql) { return known.getOr(sql, Json {}) }
+            answer := queryWarehouse(warehouse, sql, maxRows, 8000)
+            if answer.text("error") != "" { return jsonValue(null) }
+            known.put(sql, answer)
+            return answer
+        } },
+        _ => InstancePricingHostServices {},
+    }
+}
+
+func scanCost(services: ApiServices, scan: Json, pricing: InstancePricingHostServices) Priced {
+    orgId := scan.text("organization_id")
+    accounts := findRows(services.db, "SELECT id, plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY created_at", [jsonValue(orgId)])
+    if accounts.problem != "" { return Priced { value: Json {}, problem: accounts.problem } }
+    var estimates = Json {}
+    var sourced = pricing.query != null
+    for inputs in jsonColumn(scan, "pricing_inputs").list() {
+        cost := configurationCost(services, orgId, accounts.rows, inputs, pricing)
+        if cost.problem != "" { return Priced { value: Json {}, problem: cost.problem } }
+        estimates = estimates.set(inputs.text("root"), cost.estimate)
+        if cost.sourced { sourced = true }
+    }
+    // With nothing that knows prices, say so rather than show nothing priced.
+    return Priced { value: Json { estimates, status: sourced ? "priced" : "unavailable" }, problem: "" }
+}
+
+func priceScans(services: ApiServices) void {
+    waits := "pricing_status = 'pending' AND (priced_at IS NULL OR priced_at < $1)"
+    due := rowsOrLog(services.db, "terraform", "SELECT s.id, n.organization_id FROM git_terraform_scans s JOIN git_repositories r ON r.id = s.repository_id JOIN git_namespaces n ON n.id = r.namespace_id WHERE " + waits + " AND s.created_at > $2 ORDER BY s.created_at LIMIT 5", [before(services, CLAIM_MS), before(services, 7 * DAY_MS)])
+    if due.length == 0 { return }
+    pricing := listPrices(services)
+    for one in due {
+        at := before(services, 0)
+        taken := findRow(services.db, "UPDATE git_terraform_scans SET priced_at = $2 WHERE id = $3 AND " + waits + " RETURNING pricing_inputs", [before(services, CLAIM_MS), at, one.get("id")])
+        if !taken.row.present() { continue }
+        cost := scanCost(services, one.merge(taken.row), pricing)
+        if cost.problem != "" { eprintln("[terraform] could not price the scan " + one.text("id") + ": " + cost.problem) }
+        kept := cost.problem == ""
+            ? findRow(services.db, "UPDATE git_terraform_scans SET estimates = $1, pricing_status = $2, priced_at = $3 WHERE id = $4 AND pricing_status = 'pending' AND priced_at = $5", [jsonValue(cost.value.get("estimates").encode()), cost.value.get("status"), before(services, 0), one.get("id"), at])
+            : findRow(services.db, "UPDATE git_terraform_scans SET priced_at = NULL WHERE id = $1 AND pricing_status = 'pending' AND priced_at = $2", [one.get("id"), at])
+        if kept.problem != "" { eprintln("[terraform] could not keep the price of scan " + one.text("id") + ": " + kept.problem) }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { openSql, sqlExec } from "std/sql"
+    import { assertEq } from "std/testing"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addOrganization } from "./identity"
+    import { initCoreSchema } from "./schema_sql"
+
+    const RESOURCE = "{\"address\":\"aws_instance.a\",\"type\":\"aws_instance\",\"count\":1,\"providerRegion\":\"us-east-1\",\"attributes\":{\"instance_type\":\"t3.micro\"},\"unknownAttributes\":[]}"
+
+    [test]
+    func what_cannot_be_priced_now_is_given_back() {
+        services := ApiServices { db: openSql(":memory:", Json {}), baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hostServices: HostServices {}, nowSec: () => 1800000000 }
+        assertEq(initCoreSchema(services.db) && addOrganization(services, "org", "Org", 0), true)
+        made := "'2027-01-15T07:00:00.000Z'"
+        for sql in [
+            "INSERT INTO git_namespaces (id, slug, slug_lower, kind, organization_id) VALUES ('n', 'Acme', 'acme', 'org', 'org')",
+            "INSERT INTO git_repositories (id, namespace_id, name, name_lower, default_branch) VALUES ('r', 'n', 'infra', 'infra', 'main')",
+            "INSERT INTO git_terraform_workspaces (id, repository_id, organization_id, name, linked_state_version_id) VALUES ('w', 'r', 'org', 'prod', 'gone')",
+            "INSERT INTO git_terraform_managed_resources (id, workspace_id, organization_id, address, terraform_type) VALUES ('m', 'w', 'org', 'a.b', 'a')",
+            "INSERT INTO git_terraform_runs (id, workspace_id, repository_id, kind, \"trigger\", commit_sha, status, plan_summary, created_at) VALUES ('some', 'w', 'r', 'plan', 'push', 'c', 'planned', '{\"add\":1}', " + made + "), ('none', 'w', 'r', 'plan', 'push', 'c', 'planned', '{\"add\":0}', " + made + ")",
+            "INSERT INTO git_terraform_scans (id, repository_id, tree_oid, scanner_version, commit_oid, summary, pricing_inputs, created_at) VALUES ('s', 'r', 't', 1, 'c', '{}', '[{\"root\":\"\",\"resources\":[" + RESOURCE + "]}]', " + made + ")"
+        ] { assertEq(match sqlExec(services.db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        followTerraform(services)
+        text := (sql: string) => findRow(services.db, sql, []).row.text("v")
+        // Without a key for its tokens this server cannot ask the forge.
+        assertEq(text("SELECT COALESCE(cost_priced_at, 'waits') AS v FROM git_terraform_runs WHERE id = 'some'"), "waits")
+        assertEq(readJson(text("SELECT cost_delta AS v FROM git_terraform_runs WHERE id = 'none'")).get("monthlyDelta").encode(), "0")
+        assertEq(text("SELECT pricing_status || CASE WHEN estimates LIKE '%no instance price data%' THEN ' and says why' ELSE '' END AS v FROM git_terraform_scans"), "unavailable and says why")
+        // A workspace whose state is gone manages nothing.
+        assertEq(text("SELECT CAST(COUNT(*) AS TEXT) || COALESCE((SELECT linked_state_version_id FROM git_terraform_workspaces), '') AS v FROM git_terraform_managed_resources"), "0")
+    }
+}

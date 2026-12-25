@@ -1,0 +1,106 @@
+import { jsonValue, readJson } from "std/json"
+import { copyText } from "std/app"
+import { trim } from "std/str"
+import { orgRequest } from "../../organization"
+import { textOr } from "../../records"
+import { keysOf } from "../../ssh/HostForm"
+
+func Choice(name: string, detail: string, on: bool, locked: bool, pick: () => void) {
+    return (
+        <button ariaPressed={on} ariaLabel={name} disabled={locked} onClick={pick}
+            class={"w-full shrink-0 text-left px-3 py-2.5 flex items-center gap-3 " + (on ? "bg-accent-muted text-accent-on-muted" : "text-on-surface-secondary hover:bg-surface-overlay")}>
+            <div class={"size-2 rounded-full shrink-0 " + (on ? "bg-accent" : "bg-surface-sunken")} />
+            <div class="flex-1 min-w-0 flex flex-col">
+                <span class="text-xs font-medium truncate">{name}</span>
+                {detail != "" ? <span class="text-[11px] text-on-surface-faint truncate">{detail}</span> : null}
+            </div>
+        </button>
+    )
+}
+
+// The value is the public key. A key made here is shown once, to be saved.
+export func KeyPicker(owner: string, org: string, token: string, value: string, locked: bool, edit: (value: string) => void) {
+    var held = ""
+    var keys: Json[] = []
+    var loading = false
+    var naming = false
+    var name = ""
+    var busy = false
+    var problem = ""
+    var secret = ""
+    if held != owner {
+        held = owner
+        keys = []
+        naming = false
+        name = ""
+        busy = false
+        problem = ""
+        secret = ""
+        loading = true
+        mine := owner
+        spawn (() => {
+            found := org == "" ? keysOf(org, token) : Json { keys: readJson(orgRequest(org, token, "GET", "/ssh-keys", "")) }
+            if held != mine { return }
+            loading = false
+            keys = found.rows("keys")
+            problem = textOr(found.text("error"), found.get("keys").text("error"))
+        })()
+    }
+    make := () => {
+        if busy || trim(name) == "" { return }
+        busy = true
+        problem = ""
+        mine := owner
+        spawn (() => {
+            made := readJson(orgRequest(org, token, "POST", "/ssh-keys", Json { name: trim(name) }.encode()))
+            if held != mine { return }
+            busy = false
+            if made.text("error") != "" || made.text("publicKey") == "" { problem = textOr(made.text("error"), "The key could not be generated."); return }
+            var next: Json[] = []
+            for key in keys { next.push(key) }
+            next.push(made.set("privateKey", jsonValue(null)))
+            keys = next
+            secret = made.text("privateKey")
+            naming = false
+            name = ""
+            edit(made.text("publicKey"))
+        })()
+    }
+    small := "px-3 py-1 rounded bg-surface-sunken text-xs text-on-surface-secondary disabled:opacity-40"
+    return (
+        <div class="border border-border-strong rounded-lg overflow-hidden flex flex-col">
+            <Choice name="No SSH key" detail="" on={value == ""} locked={locked} pick={() => { edit("") }} />
+            <div class="max-h-52 overflow-y-auto flex flex-col border-t border-border">
+                {loading ? <span class="px-3 py-2 text-xs text-on-surface-faint">Loading keys…</span> : null}
+                {!loading && keys.length == 0 ? <span class="px-3 py-2 text-xs text-on-surface-faint">{org == "" ? "No SSH keys are stored on this computer." : "No cloud keys yet."}</span> : null}
+                {keys.map((key) => (
+                    <Choice name={key.text("name")} detail={(key.text("keyType") == "" ? "" : key.text("keyType") + " · ") + textOr(key.text("ownerName"), textOr(key.text("ownerEmail"), "you"))}
+                        on={value != "" && value == key.text("publicKey")} locked={locked} pick={() => { edit(key.text("publicKey")) }} />
+                ))}
+            </div>
+            {secret != "" ? (
+                <div class="border-t border-border p-3 flex flex-col gap-2 bg-amber-500/10">
+                    <span class="text-xs text-warning font-medium">Save this private key now, it won't be shown again.</span>
+                    <textarea ariaLabel="Private key" readOnly={true} value={secret} class="w-full h-28 rounded border border-border-strong bg-surface-raised px-2 py-1.5 text-[10px] font-mono text-on-surface-secondary" />
+                    <div class="flex gap-2 justify-end">
+                        <button class={small} onClick={() => { if !copyText(secret) { problem = "Copy failed. Select the key to copy it." } }}>Copy</button>
+                        <button class={small} onClick={() => { secret = "" }}>I've saved it</button>
+                    </div>
+                </div>
+            ) : null}
+            {problem != "" ? <span role="alert" class="px-3 py-2 text-xs text-danger whitespace-normal">{problem}</span> : null}
+            {org != "" && secret == "" && !naming ? (
+                <button disabled={locked} class="w-full px-3 py-2 text-xs text-left text-on-surface-faint hover:text-on-surface-tertiary hover:bg-surface-overlay/50 border-t border-border" onClick={() => { naming = true; problem = "" }}>+ Generate SSH key</button>
+            ) : null}
+            {naming ? (
+                <div class="border-t border-border p-3 flex flex-col gap-2">
+                    <input autoFocus ariaLabel="Key name" placeholder="Key name (e.g. deploy-key)" spellCheck={false} value={name} class="w-full rounded border border-border-strong bg-surface-overlay px-2 py-1.5 text-xs font-mono text-on-surface-secondary" onInput={(v: string) => { name = v }} />
+                    <div class="flex gap-2 justify-end">
+                        <button class="px-3 py-1 text-xs text-on-surface-muted hover:text-on-surface-secondary" onClick={() => { naming = false; name = ""; problem = "" }}>Cancel</button>
+                        <button class={small} disabled={busy || trim(name) == ""} onClick={() => { make() }}>{busy ? "Generating..." : "Generate Key"}</button>
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

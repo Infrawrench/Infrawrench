@@ -1,0 +1,251 @@
+import { jsonValue, readJson } from "std/json"
+import { startsWith, endsWith, replace, toLower, toUpper, substring, len, split } from "std/str"
+import { round, fixed } from "std/math"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    pathEncode,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+export func metricsWindowMs() number {
+    return 3 * 3600000
+}
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { type: "refresh-resource" }
+    }
+}
+
+func pluginAction(label: string, actionId: string, confirmMsg: string) Json {
+    var act = Json { type: "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    return Json { kind: "action", label, action: act }
+}
+
+func parseFieldJson(fields: Json, key: string) Json {
+    raw := fields.get(key)
+    if raw.kind() != "string" || raw.asText() == "" { return jsonValue(null) }
+    return readJson(raw.asText())
+}
+
+export func branchHealth(statusType: string) string {
+    if statusType == "STATUS_TYPE_HEALTHY" { return "healthy" }
+    if statusType == "STATUS_TYPE_TRANSIENT" { return "provisioning" }
+    if statusType == "STATUS_TYPE_FAULT" { return "error" }
+    if statusType == "STATUS_TYPE_HIBERNATED" { return "info" }
+    return "unknown"
+}
+
+func statusLabel(statusType: string) string {
+    s := toLower(replace(statusType, "STATUS_TYPE_", ""))
+    if len(s) == 0 { return "Unknown" }
+    return toUpper(substring(s, 0, 1)) + substring(s, 1, len(s))
+}
+
+export func renderXataDetail(r: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    var visibleFields = Json {}
+    for k in fields.keys() {
+        if !startsWith(k, "_") {
+            visibleFields = visibleFields.set(k, fields.get(k))
+        }
+    }
+    rawItems := labeledFieldItems(visibleFields, resourceTypes, typeId)
+    var items: Json[] = []
+    for item in rawItems {
+        key := item.text("key")
+        if key == "Host" || endsWith(key, "ID") {
+            items.push(item.set("copyable", jsonValue(true)))
+        } else {
+            items.push(item)
+        }
+    }
+
+    var subtitle = resourceTypeDisplayName(resourceTypes, typeId)
+    var status = Json { kind: "status-dot", status: "info" }
+    var sections: Json[] = [
+        Json { kind: "section", title: "Details", children: [Json { kind: "key-value-list", items }] }
+    ]
+    var headerActions: Json[] = [refreshAction()]
+    var schema = Json {
+        title: r.text("displayName"),
+        subtitle,
+        status,
+        sections,
+        headerActions
+    }
+
+    if typeId == "xata-branch" {
+        st := fields.text("statusType")
+        hibernated := st == "STATUS_TYPE_HIBERNATED"
+        extParts := split(r.text("externalId"), "/")
+        encOrg := extParts.length > 0 ? pathEncode(extParts[0]) : ""
+        encProj := extParts.length > 1 ? pathEncode(extParts[1]) : ""
+        encBranch := extParts.length > 2 ? pathEncode(extParts[2]) : ""
+        subtitle = joinSubtitle(["Branch", fields.text("region"), fields.text("instanceType")])
+        status = Json { kind: "status-dot", status: branchHealth(st), label: statusLabel(st) }
+
+        headerActions.push(Json {
+            kind: "action",
+            label: "Open in Xata",
+            action: Json {
+                type: "open-url",
+                url: "https://console.xata.io/organizations/" + encOrg + "/projects/" + encProj + "/branches/" + encBranch
+            },
+            variant: "ghost"
+        })
+        if hibernated {
+            headerActions.push(pluginAction("Wake", "wake", ""))
+        } else {
+            headerActions.push(pluginAction(
+                "Hibernate",
+                "hibernate",
+                "Hibernate this branch? Connections fail until it is woken; storage is still billed."
+            ))
+        }
+        headerActions.push(pluginAction(
+            "Rotate credentials",
+            "rotate-credentials",
+            "Rotate the branch's database password? Anything still using the old one stops connecting."
+        ))
+
+        typesVal := parseFieldJson(fields, "_instanceTypes")
+        if typesVal.kind() == "array" && typesVal.list().length > 0 {
+            var sizes: Json[] = []
+            for t in typesVal.list() {
+                sizes.push(Json {
+                    id: t.text("name"),
+                    label: t.text("name"),
+                    vcpus: t.num("vcpus"),
+                    memoryMb: t.num("ram") * 1024,
+                    priceMonthly: round(t.num("hourlyRate") * 730 * 100) / 100
+                })
+            }
+            headerActions.push(Json {
+                kind: "action",
+                label: "Change instance type",
+                action: Json {
+                    type: "prompt-nosql-command",
+                    command: "set-instance-type",
+                    title: "Change instance type",
+                    description: "The branch restarts on the new instance type.",
+                    submitLabel: "Change",
+                    fields: [
+                        Json {
+                            key: "instanceType",
+                            label: "Instance type",
+                            kind: "size-picker",
+                            required: true,
+                            defaultValue: fields.text("instanceType"),
+                            sizes
+                        }
+                    ]
+                }
+            })
+        }
+
+        imagesVal := parseFieldJson(fields, "_images")
+        if imagesVal.kind() == "array" && imagesVal.list().length > 0 {
+            var imgOpts: Json[] = []
+            for img in imagesVal.list() {
+                imgOpts.push(Json {
+                    id: img.text("name"),
+                    label: "Postgres " + img.text("fullVersion") + " (" + img.text("name") + ")"
+                })
+            }
+            headerActions.push(Json {
+                kind: "action",
+                label: "Change Postgres image",
+                action: Json {
+                    type: "prompt-nosql-command",
+                    command: "set-image",
+                    title: "Change Postgres image",
+                    description: "Moving to a new image restarts the branch. Major-version changes cannot be undone.",
+                    submitLabel: "Change",
+                    danger: true,
+                    fields: [
+                        Json {
+                            key: "image",
+                            label: "Image",
+                            kind: "select",
+                            required: true,
+                            defaultValue: fields.text("image"),
+                            options: imgOpts
+                        }
+                    ]
+                }
+            })
+        }
+
+        schema = schema.set("subtitle", jsonValue(subtitle))
+        schema = schema.set("status", status)
+        schema = schema.set("headerActions", jsonValue(headerActions))
+        if !hibernated {
+            schema = schema.set("settingsEditor", Json {
+                tabLabel: "Postgres Settings",
+                description: "Postgres configuration parameters for this branch. Some changes restart the database."
+            })
+            schema = schema.set("sqlEditor", Json {
+                connectionStringOutputKey: "__xata__",
+                defaultQuery: "select table_schema, table_name from information_schema.tables where table_schema = 'public' limit 50;"
+            })
+        }
+        schema = schema.set("logs", Json { defaultTailLines: 200 })
+    }
+
+    if typeId == "xata-organization" {
+        upcoming := parseFieldJson(fields, "_upcoming")
+        if upcoming.kind() == "object" {
+            amt := upcoming.get("total").present() ? upcoming.num("total") : upcoming.num("amount_due")
+            curr := toUpper(upcoming.text("currency") != "" ? upcoming.text("currency") : "usd")
+            sections.push(Json {
+                kind: "section",
+                title: "Upcoming invoice",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Total so far", value: fixed(amt, 2) + " " + curr },
+                            Json { key: "Bills on", value: upcoming.text("target_date") }
+                        ]
+                    }
+                ]
+            })
+            schema = schema.set("sections", jsonValue(sections))
+        }
+        orgStatus := fields.text("status")
+        schema = schema.set("status", Json {
+            kind: "status-dot",
+            status: orgStatus == "enabled" ? "healthy" : "error",
+            label: orgStatus
+        })
+    }
+
+    if typeId == "xata-invitation" {
+        headerActions.push(pluginAction("Resend invitation", "resend", ""))
+        schema = schema.set("headerActions", jsonValue(headerActions))
+    }
+
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, metricsWindowMs())
+}
+
+export func renderXataSidebar(r: Json) Json {
+    if r.text("resourceTypeId") == "xata-branch" {
+        return Json {
+            id: r.text("id"),
+            label: r.text("displayName"),
+            status: Json { kind: "status-dot", status: branchHealth(r.get("fields").text("statusType")) }
+        }
+    }
+    return Json {
+        id: r.text("id"),
+        label: r.text("displayName"),
+        status: Json { kind: "status-dot", status: "info" }
+    }
+}

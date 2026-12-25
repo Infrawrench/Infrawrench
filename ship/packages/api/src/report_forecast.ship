@@ -1,0 +1,371 @@
+import { Dict, compareText, dict, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { max, sqrt } from "std/math"
+import { trim } from "std/str"
+import { adjustmentsOf, markedUp, moveOf } from "./adjust"
+import { CostView, readCosts, rowAmountForBasis, rowMatchesAll, withTags } from "./cost_rows"
+import { convertRows, currencySettings, noBook, openBook, shownCurrency } from "./currency"
+import { Day, TrendLine, applyScenario, confidenceSpread, daysOf, projected, scenarioWorth, sixPlaces, trendOf } from "./forecast"
+import { Outcome, done, findRow, refused, rowsOrLog } from "./found"
+import { dayPlus, daySpan } from "./ranges"
+import { getDomainRecord } from "./store"
+import { tagKeys } from "./virtual_tags"
+
+// Where a cost report's spend is heading: the trend, and what the forecasts
+// somebody named for the report make of it. Each is a line with a band around
+// it, from the day after the newest spend.
+
+const FIT_DAYS = 60
+const USUAL_DAYS = 90
+const MOST_DAYS = 366
+
+struct Projection {
+    // Every day after the newest spend, with { day, expected, low, high }.
+    points: Json[]
+    expected: number
+    low: number
+    high: number
+}
+
+struct Ahead {
+    // The newest day with spend.
+    anchor: string
+    first: string
+    last: string
+    level: number
+}
+
+struct WeightedDay {
+    offset: number
+    weight: number
+}
+
+struct Work {
+    view: CostView
+    ahead: Ahead
+    observed: Day[]
+    trended: bool
+    trend: Projection
+    currency: string
+    today: string
+    // The projection of the part of the report's spend that these filters let through.
+    scoped: (Json[]) => Day[]
+    worthOf: (Json) => Json
+    filters: Json[]
+}
+
+func daysApart(earlier: string, later: string) number { return daySpan(earlier, later) - 1 }
+
+func daysAhead(ahead: Ahead) string[] {
+    var out: string[] = []
+    count := daysApart(ahead.anchor, ahead.last)
+    for out.length < count { out.push(dayPlus(ahead.anchor, out.length + 1)) }
+    return out
+}
+
+func shown(ahead: Ahead, day: string) bool { return compareText(day, ahead.first) >= 0 && compareText(day, ahead.last) <= 0 }
+
+func lineAt(line: TrendLine, offset: number) number { return line.intercept + line.slope * (line.n - 1 + offset) }
+
+func marginAt(line: TrendLine, level: number, offset: number) number {
+    away := line.n - 1 + offset - line.meanX
+    return confidenceSpread(level, line.n - 2) * line.deviation * sqrt(1 + 1 / line.n + away * away / line.sxx)
+}
+
+// How far a sum of days could be out. They share one line, so their errors add
+// up rather than cancel.
+func marginOfSum(line: TrendLine, level: number, days: WeightedDay[]) number {
+    var weights = 0
+    var squares = 0
+    var away = 0
+    for d in days {
+        weights = weights + d.weight
+        squares = squares + d.weight * d.weight
+        away = away + d.weight * (line.n - 1 + d.offset - line.meanX)
+    }
+    return confidenceSpread(level, line.n - 2) * sqrt(line.deviation * line.deviation * (squares + weights * weights / line.n + away * away / line.sxx))
+}
+
+func totalled(points: Json[], ahead: Ahead, margin: number) Projection {
+    var sum = 0
+    for p in points { if shown(ahead, p.text("day")) { sum = sum + p.num("expected") } }
+    return Projection { points, expected: sixPlaces(sum), low: sixPlaces(max(0, sum - margin)), high: sixPlaces(sum + margin) }
+}
+
+func trendAhead(line: TrendLine, ahead: Ahead) Projection {
+    var points: Json[] = []
+    var counted: WeightedDay[] = []
+    for i, day := range daysAhead(ahead) {
+        expected := lineAt(line, i + 1)
+        margin := marginAt(line, ahead.level, i + 1)
+        points.push(Json { day, expected: sixPlaces(max(0, expected)), low: sixPlaces(max(0, expected - margin)), high: sixPlaces(max(0, expected + margin)) })
+        if shown(ahead, day) { counted.push(WeightedDay { offset: i + 1, weight: 1 }) }
+    }
+    return totalled(points, ahead, marginOfSum(line, ahead.level, counted))
+}
+
+struct Driven {
+    problem: string
+    projection: Projection
+    unitCost: Json
+    volume: number
+    covered: number
+    days: number
+}
+
+// Spend as a cost per unit of a business metric, times how much of the metric
+// is planned. Days nothing is planned for keep the trend.
+func drivenBy(observed: Day[], actual: Dict<number>, planned: Dict<number>, trend: Projection, ahead: Ahead) Driven {
+    var per: Day[] = []
+    for d in observed { if actual.getOr(d.day, 0) > 0 { per.push(Day { day: d.day, amount: d.amount / actual.getOr(d.day, 0) }) } }
+    line := trendOf(per)
+    if !line.found { return Driven { problem: "The driver metric needs at least 7 days in the last 60 that have both spend and a positive reported value, to project a unit cost from.", projection: trend, unitCost: jsonValue(null), volume: 0, covered: 0, days: 0 } }
+    lastPriced := per[per.length - 1].day
+    var points: Json[] = []
+    var byMetric: WeightedDay[] = []
+    var byTrend: WeightedDay[] = []
+    var spend = 0
+    var volume = 0
+    var days = 0
+    for i, day := range daysAhead(ahead) {
+        inside := shown(ahead, day)
+        if inside { days = days + 1 }
+        if !planned.has(day) {
+            if inside { byTrend.push(WeightedDay { offset: i + 1, weight: 1 }) }
+            points.push(trend.points[i])
+            continue
+        }
+        amount := planned.getOr(day, 0)
+        offset := daysApart(lastPriced, day)
+        cost := lineAt(line, offset)
+        margin := marginAt(line, ahead.level, offset)
+        if inside {
+            byMetric.push(WeightedDay { offset, weight: amount })
+            spend = spend + max(0, cost * amount)
+            volume = volume + amount
+        }
+        points.push(Json { day, expected: sixPlaces(max(0, cost * amount)), low: sixPlaces(max(0, (cost - margin) * amount)), high: sixPlaces(max(0, (cost + margin) * amount)) })
+    }
+    a := byMetric.length > 0 ? marginOfSum(line, ahead.level, byMetric) : 0
+    b := byTrend.length > 0 ? marginOfSum(trendOf(observed), ahead.level, byTrend) : 0
+    return Driven { problem: "", projection: totalled(points, ahead, sqrt(a * a + b * b)), unitCost: volume > 0 ? jsonValue(sixPlaces(spend / volume)) : jsonValue(null), volume: sixPlaces(volume), covered: byMetric.length, days }
+}
+
+func within(points: Json[], ahead: Ahead) Json[] {
+    var out: Json[] = []
+    for p in points { if shown(ahead, p.text("day")) { out.push(p) } }
+    return out
+}
+
+func seriesOf(work: Work) Json {
+    var none: Json[] = []
+    var warnings: string[] = []
+    if !work.trended { warnings.push("Not enough history to forecast: the trend needs at least 7 days of spend in the last 60.") }
+    return Json {
+        forecastId: jsonValue(null), name: "Automatic forecast", isDefault: false, points: work.trended ? within(work.trend.points, work.ahead) : none,
+        total: work.trended ? Json { expected: work.trend.expected, low: work.trend.low, high: work.trend.high } : Json { expected: 0, low: jsonValue(null), high: jsonValue(null) },
+        deltaFromBaseline: 0, scenarios: none, driver: jsonValue(null), warnings
+    }
+}
+
+func metricDays(work: Work, table: string, metricId: string, first: string, last: string) Dict<number> {
+    out := dict<number>()
+    for v in rowsOrLog(work.view.db, "Metric values", "SELECT CAST(day AS TEXT) AS day, CAST(SUM(value) AS DOUBLE PRECISION) AS value FROM " + table + " WHERE metric_id = $1 AND day >= $2 AND day <= $3 GROUP BY day", [jsonValue(metricId), jsonValue(first), jsonValue(last)]) { out.put(v.text("day"), v.num("value")) }
+    return out
+}
+
+// One forecast somebody named. `problem` says why it can't be worked out.
+func namedSeries(work: Work, forecast: Json) Outcome {
+    named := (problem: string) => refused(400, "Forecast \"" + forecast.text("name") + "\"" + problem)
+    var out = seriesOf(work).merge(Json { forecastId: forecast.text("id"), name: forecast.text("name"), isDefault: forecast.flag("isDefault") })
+    if !work.trended { return done(out) }
+    db := work.view.db
+    var start = work.trend
+    var warnings: string[] = []
+    if forecast.text("driverMetricId") != "" {
+        metric := findRow(db, "SELECT id, name, unit FROM business_metrics WHERE organization_id = $1 AND deleted_at IS NULL AND (id = $2 OR key = $2)", [jsonValue(work.view.orgId), forecast.get("driverMetricId")]).row
+        if metric.text("id") == "" { return named(" is driven by a business metric that no longer exists. Pick another driver metric or remove it; the forecast will not fall back to the trend on its own.") }
+        driven := drivenBy(
+            work.observed, metricDays(work, "business_metric_values", metric.text("id"), work.observed[0].day, work.today),
+            metricDays(work, "business_metric_forecast_values", metric.text("id"), dayPlus(work.ahead.anchor, 1), work.ahead.last), work.trend, work.ahead
+        )
+        if driven.problem != "" {
+            warnings.push(driven.problem + " The trend is shown instead.")
+        } else {
+            start = driven.projection
+            out = out.set("driver", Json { metricId: metric.text("id"), metricName: metric.text("name"), metricUnit: metric.text("unit"), unitCost: driven.unitCost, metricTotal: driven.volume, coveredDays: driven.covered, totalDays: driven.days })
+            if driven.covered == 0 {
+                warnings.push(metric.text("name") + " has no forecasted values in this window, so every day uses the trend. Add forecasted values to the metric (Costs → Unit costs → Values).")
+            } else if driven.covered < driven.days {
+                warnings.push((driven.days - driven.covered) + " of " + driven.days + " days have no forecasted " + metric.text("name") + " value; those days use the trend.")
+            }
+        }
+    }
+    // Each scenario changes the line the ones before it left. The band moves
+    // with the line and keeps its width.
+    var points = start.points
+    var moved = 0
+    var scenarios: Json[] = []
+    for id in forecast.rows("scenarioModelIds") {
+        model := getDomainRecord(db, "cost_scenarios", work.view.orgId, id.asText())
+        if model.text("id") == "" || model.flag("deleted") { return named(": Scenario model " + id.asText() + " not found; it may have been deleted. Refusing to project without it: a chart labelled with a scenario that silently contains none is worse than one that does not draw.") }
+        worth := work.worthOf(model)
+        if worth.text("problem") != "" { return named(": " + worth.text("problem")) }
+        var line: Day[] = []
+        for p in points { line.push(Day { day: p.text("day"), amount: p.num("expected") }) }
+        applied := applyScenario(model, line, work.filters, worth.num("rate"), work.currency != "" ? work.currency : model.text("currency"), work.scoped)
+        after := applied.rows("points")
+        var next: Json[] = []
+        var change = 0
+        for i, p := range points {
+            shift := after[i].num("amount") - p.num("expected")
+            if shown(work.ahead, p.text("day")) { change = change + shift }
+            next.push(Json { day: p.text("day"), expected: sixPlaces(after[i].num("amount")), low: sixPlaces(max(0, p.num("low") + shift)), high: sixPlaces(max(0, p.num("high") + shift)) })
+        }
+        points = next
+        moved = moved + change
+        scenarios.push(Json { modelId: applied.text("modelId"), modelName: applied.text("modelName"), totalDelta: sixPlaces(change), contributions: applied.get("contributions"), outOfScope: applied.get("outOfScope") })
+    }
+    expected := sixPlaces(max(0, start.expected + moved))
+    return done(out.merge(Json {
+        points: within(points, work.ahead), total: Json { expected, low: sixPlaces(max(0, start.low + moved)), high: sixPlaces(max(0, start.high + moved)) },
+        deltaFromBaseline: sixPlaces(expected - work.trend.expected), scenarios, warnings
+    }))
+}
+
+// `filters` are the report's own, looked up, and `forecasts` the ones named on
+// it, in order.
+export func reportForecast(view: CostView, report: Json, forecasts: Json[], given: Json[], request: Json, today: string) Outcome {
+    config := report.get("config")
+    if config.text("measure") != "" && config.text("measure") != "cost" {
+        return refused(400, "Forecasts project spend, and this report measures " + (config.text("measure") == "usage" ? "usage" : "a count") + ". Switch the report to cost to forecast it.")
+    }
+    level := request.get("confidenceLevel").exists() ? request.num("confidenceLevel") : 80
+    var filters: Json[] = []
+    for f in given { filters.push(f) }
+    if request.rows("providers").length > 0 { filters.push(Json { dimension: "provider", op: "in", values: request.get("providers") }) }
+    if request.rows("services").length > 0 { filters.push(Json { dimension: "service", op: "in", values: request.get("services") }) }
+    var chargeTypes: string[] = []
+    for t in config.rows("chargeTypes") { chargeTypes.push(t.asText()) }
+    basis := config.text("costBasis") != "" ? config.text("costBasis") : "cash"
+
+    // Whatever window the report draws, the trend ends today.
+    first := dayPlus(today, 1 - FIT_DAYS)
+    read := readCosts(view, first, today, true)
+    if read.problem != "" { return refused(503, "Cost data could not be read. Try again shortly.") }
+    ready := withTags(view, read.rows, tagKeys(filters, "", ""), first, today)
+    if ready.problem != "" { return refused(400, ready.problem) }
+    changes := adjustmentsOf(view.db, view.orgId)
+    var rows: Json[] = []
+    for row in ready.rows {
+        if !rowMatchesAll(row, filters, chargeTypes) { continue }
+        if !config.flag("adjusted") {
+            rows.push(row)
+            continue
+        }
+        target := moveOf(changes, row)
+        up := markedUp(changes, row)
+        rows.push(target.text("kind") == "account" ? up.set("accountId", target.get("id")) : up)
+    }
+    settings := currencySettings(view.db, view.orgId)
+    display := shownCurrency(settings, "")
+    book := display == "" ? noBook() : openBook(view.db, view.orgId, settings, dayPlus(first, -7), today)
+    // Scenarios carry their own currency, also when nothing is converted.
+    rates := openBook(view.db, view.orgId, settings, dayPlus(first, -7), today)
+    daily := (part: Json[]) => {
+        amounts := dict<number>()
+        for row in convertRows(book, part, display, (day: string) => day).rows { amounts.put(row.text("date"), amounts.getOr(row.text("date"), 0) + rowAmountForBasis(row, basis)) }
+        return daysOf(amounts)
+    }
+    observed := daily(rows)
+    codes := dict<bool>()
+    for row in convertRows(book, rows, display, (day: string) => day).rows { codes.put(row.text("currency"), true) }
+    currency := display != "" ? display : codes.keys().length == 1 ? codes.keys()[0] : ""
+
+    seen := observed.length > 0
+    anchor := seen ? observed[observed.length - 1].day : today
+    soonest := dayPlus(anchor, 1)
+    start := compareText(trim(request.text("from")), soonest) > 0 ? trim(request.text("from")) : soonest
+    end := request.text("to") != "" ? request.text("to") : dayPlus(anchor, USUAL_DAYS)
+    if compareText(end, start) < 0 { return refused(400, "to must be on or after " + start + ", the first day there is no observed spend for.") }
+    if daysApart(anchor, end) > MOST_DAYS { return refused(400, "Forecasts reach at most " + MOST_DAYS + " days past the last observed day (" + anchor + ").") }
+
+    ahead := Ahead { anchor, first: start, last: end, level }
+    line := trendOf(observed)
+    var none: Json[] = []
+    work := Work {
+        view, ahead, observed, trended: line.found, trend: line.found ? trendAhead(line, ahead) : Projection { points: none, expected: 0, low: 0, high: 0 }, currency, today, filters,
+        scoped: (scope: Json[]) => {
+            var part: Json[] = []
+            for row in rows { if rowMatchesAll(row, scope, []) { part.push(row) } }
+            return projected(daily(part), daysApart(anchor, end))
+        },
+        worthOf: (model: Json) => {
+            worth := scenarioWorth(rates, model, currency)
+            return Json { rate: worth.rate, problem: worth.problem }
+        }
+    }
+
+    wanted := request.text("forecastId")
+    var picked = Json {}
+    for f in forecasts { if (wanted == "" && f.flag("isDefault") && picked.text("id") == "") || (wanted != "" && f.text("id") == wanted) { picked = f } }
+    if wanted != "" && wanted != "baseline" && picked.text("id") == "" { return refused(400, "This report has no forecast " + wanted + ".") }
+    baseline := seriesOf(work)
+    var chosen = baseline
+    if picked.text("id") != "" {
+        ran := namedSeries(work, picked)
+        if ran.problem != "" { return ran }
+        chosen = ran.value
+    }
+    answer := Json {
+        reportId: report.text("id"), reportName: report.text("name"), "from": start, to: end, lastObservedDay: seen ? jsonValue(anchor) : jsonValue(null), currency: currency != "" ? jsonValue(currency) : jsonValue(null),
+        confidenceLevel: level, baseline, forecast: chosen
+    }
+    if !request.flag("all") { return done(answer) }
+    var every: Json[] = []
+    for f in forecasts {
+        ran := namedSeries(work, f)
+        if ran.problem != "" { return ran }
+        every.push(ran.value)
+    }
+    return done(answer.set("forecasts", jsonValue(every)))
+}
+
+[cfg(test)]
+mod tests {
+    import { Day, trendOf } from "./forecast"
+    import { dayPlus } from "./ranges"
+    import { dict } from "std/collections"
+    import { assert, assertEq } from "std/testing"
+
+    func steady(count: number, amount: number) Day[] {
+        var out: Day[] = []
+        for out.length < count { out.push(Day { day: dayPlus("2026-04-01", out.length), amount }) }
+        return out
+    }
+
+    [test]
+    func only_the_days_asked_for_are_totalled() {
+        ahead := Ahead { anchor: "2026-04-10", first: "2026-04-14", last: "2026-04-20", level: 80 }
+        trend := trendAhead(trendOf(steady(10, 5)), ahead)
+        assertEq(trend.points.length, 10)
+        assertEq(trend.expected, 35)
+        assertEq(trend.low, 35)
+    }
+
+    [test]
+    func planned_volume_prices_a_day_and_the_rest_keep_the_trend() {
+        ahead := Ahead { anchor: "2026-04-10", first: "2026-04-11", last: "2026-04-12", level: 80 }
+        days := steady(10, 5)
+        actual := dict<number>()
+        for d in days { actual.put(d.day, 10) }
+        planned := dict<number>()
+        planned.put("2026-04-12", 40)
+        driven := drivenBy(days, actual, planned, trendAhead(trendOf(days), ahead), ahead)
+        assertEq(driven.projection.expected, 25)
+        assertEq(driven.unitCost.asNum(), 0.5)
+        assertEq(driven.covered, 1)
+        assertEq(driven.days, 2)
+        assert(drivenBy(days, dict<number>(), planned, trendAhead(trendOf(days), ahead), ahead).problem != "", "no volume, no price")
+    }
+}

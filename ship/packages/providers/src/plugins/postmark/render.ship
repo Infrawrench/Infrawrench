@@ -1,0 +1,791 @@
+import { jsonValue, readJson } from "std/json"
+import { join, replace } from "std/str"
+import { fixed } from "std/math"
+import { numberText } from "std/intl"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { metricsWindowMs } from "./metrics"
+
+export func overviewKey() string { return "__overview__" }
+export func deliveryKey() string { return "__deliveryStats__" }
+export func bouncesKey() string { return "__bounces__" }
+export func messagesKey() string { return "__messages__" }
+export func suppressionsKey() string { return "__suppressions__" }
+export func webhookStatsKey() string { return "__webhookStats__" }
+
+export func cmdAddSuppressions() string { return "add-suppressions" }
+export func cmdRemoveSuppressions() string { return "remove-suppressions" }
+export func cmdReactivateBounce() string { return "reactivate-bounce" }
+
+func postmarkAppUrl() string {
+    return "https://account.postmarkapp.com"
+}
+
+func valText(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    if v.kind() == "boolean" { return v.asBool() ? "Yes" : "No" }
+    return v.asText()
+}
+
+func kvNode(pairs: Json[]) Json {
+    var items: Json[] = []
+    for p in pairs {
+        val := p.get("value")
+        text := valText(val)
+        if text == "" { continue }
+        var item = Json { key: p.text("key"), value: text }
+        if p.flag("copyable") { item = item.set("copyable", jsonValue(true)) }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvEntry(key: string, value: Json, copyable: bool) Json {
+    return Json { key, value, copyable }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func parseStashed(r: Json, key: string) Json {
+    raw := r.get("resolvedOutputs").get(key)
+    if raw.kind() != "string" || raw.asText() == "" { return jsonValue(null) }
+    parsed := readJson(raw.asText())
+    return parsed.exists() ? parsed : jsonValue(null)
+}
+
+func pluginAction(label: string, actionId: string, confirm: string, success: string, danger: bool, destructive: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirm != "" { act = act.set("confirmMessage", jsonValue(confirm)) }
+    if success != "" { act = act.set("successMessage", jsonValue(success)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json { kind: "action", label, action: Json { "type": "open-url", url } }
+}
+
+func countText(v: Json) Json {
+    if v.kind() == "number" {
+        return jsonValue(numberText(v.asNum(), "en-US", "", -1, -1))
+    }
+    return v
+}
+
+func pctText(v: Json) Json {
+    if v.kind() == "number" {
+        return jsonValue(fixed(v.asNum(), 2) + "%")
+    }
+    return jsonValue("")
+}
+
+func overviewSection(o: Json) Json {
+    if o.kind() != "object" {
+        return sectionNode("Last 30 days", [mutedNode("Sending stats could not be read for this server.")])
+    }
+    return sectionNode("Last 30 days", [
+        kvNode([
+            kvEntry("Sent", countText(o.get("Sent")), false),
+            kvEntry("Bounced", countText(o.get("Bounced")), false),
+            kvEntry("Bounce rate", pctText(o.get("BounceRate")), false),
+            kvEntry("Spam complaints", countText(o.get("SpamComplaints")), false),
+            kvEntry("Spam complaint rate", pctText(o.get("SpamComplaintsRate")), false),
+            kvEntry("SMTP API errors", countText(o.get("SMTPApiErrors")), false),
+            kvEntry("Unique opens", countText(o.get("UniqueOpens")), false),
+            kvEntry("Unique link clicks", countText(o.get("UniqueLinksClicked")), false)
+        ]),
+        mutedNode("Postmark recommends keeping the bounce rate under 10% and spam complaints under 0.1%; above that it may pause sending.")
+    ])
+}
+
+func healthOf(o: Json) string {
+    if o.kind() != "object" { return "info" }
+    spamRate := o.get("SpamComplaintsRate").kind() == "number" ? o.num("SpamComplaintsRate") : 0
+    bounceRate := o.get("BounceRate").kind() == "number" ? o.num("BounceRate") : 0
+    if spamRate >= 0.1 || bounceRate >= 10 { return "error" }
+    if spamRate >= 0.05 || bounceRate >= 5 { return "degraded" }
+    return "healthy"
+}
+
+func renderServer(r: Json) Json {
+    f := r.get("fields")
+    overview := parseStashed(r, overviewKey())
+    delivery := parseStashed(r, deliveryKey())
+    bouncesVal := parseStashed(r, bouncesKey())
+    bounces := bouncesVal.kind() == "array" ? bouncesVal.list() : []
+    messagesVal := parseStashed(r, messagesKey())
+    messages := messagesVal.kind() == "array" ? messagesVal.list() : []
+
+    var sections: Json[] = [
+        sectionNode("Server", [
+            kvNode([
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Server ID", f.get("serverId"), true),
+                kvEntry("Delivery", f.get("deliveryType"), false),
+                kvEntry("Color", f.get("color"), false),
+                kvEntry("SMTP", f.get("smtpApiActivated"), false),
+                kvEntry("Track opens", f.get("trackOpens"), false),
+                kvEntry("Track links", f.get("trackLinks"), false)
+            ])
+        ]),
+        overviewSection(overview),
+        sectionNode("Inbound", [
+            kvNode([
+                kvEntry("Inbound address", f.get("inboundAddress"), true),
+                kvEntry("Inbound domain", f.get("inboundDomain"), false),
+                kvEntry("Inbound webhook", f.get("inboundHookUrl"), false),
+                kvEntry("Spam threshold", f.get("inboundSpamThreshold"), false),
+                kvEntry("Raw email in webhook", f.get("rawEmailEnabled"), false)
+            ])
+        ])
+    ]
+
+    if delivery.kind() == "object" {
+        var rows: Json[] = []
+        for b in delivery.rows("Bounces") {
+            if b.num("Count") > 0 {
+                rows.push(Json {
+                    cells: Json {
+                        name: b.text("Name"),
+                        count: countText(b.get("Count")).asText()
+                    }
+                })
+            }
+        }
+        var dChildren: Json[] = [
+            kvNode([kvEntry("Inactive recipients", countText(delivery.get("InactiveMails")), false)])
+        ]
+        if rows.length > 0 {
+            dChildren.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Type", width: "wide" },
+                    Json { key: "count", label: "Count" }
+                ],
+                rows
+            })
+        } else {
+            dChildren.push(mutedNode("No bounces recorded."))
+        }
+        sections.push(sectionNode("Bounces by type", dChildren))
+    }
+
+    if bounces.length > 0 {
+        var bRows: Json[] = []
+        for b in bounces {
+            bType := b.text("Name") != "" ? b.text("Name") : b.text("Type")
+            bRows.push(Json {
+                cells: Json {
+                    email: b.text("Email"),
+                    "type": bType,
+                    stream: b.text("MessageStream"),
+                    at: b.text("BouncedAt"),
+                    inactive: b.flag("Inactive") ? "Yes" : "No"
+                }
+            })
+        }
+        sections.push(sectionNode("Recent bounces", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "email", label: "Recipient", width: "wide" },
+                    Json { key: "type", label: "Type" },
+                    Json { key: "stream", label: "Stream" },
+                    Json { key: "at", label: "Bounced" },
+                    Json { key: "inactive", label: "Deactivated" }
+                ],
+                rows: bRows
+            },
+            mutedNode("A hard bounce deactivates the address: Postmark stops sending to it until it is reactivated.")
+        ]))
+    }
+
+    if messages.length > 0 {
+        var mRows: Json[] = []
+        for m in messages {
+            var recips: string[] = []
+            for rec in m.rows("Recipients") { recips.push(rec.asText()) }
+            mRows.push(Json {
+                cells: Json {
+                    at: m.text("ReceivedAt"),
+                    to: join(recips, ", "),
+                    subject: m.text("Subject"),
+                    status: m.text("Status"),
+                    stream: m.text("MessageStream")
+                }
+            })
+        }
+        sections.push(sectionNode("Recent outbound messages", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "at", label: "Received" },
+                    Json { key: "to", label: "To", width: "wide" },
+                    Json { key: "subject", label: "Subject", width: "wide" },
+                    Json { key: "status", label: "Status" },
+                    Json { key: "stream", label: "Stream" }
+                ],
+                rows: mRows
+            }
+        ]))
+    }
+
+    var reactOptions: Json[] = []
+    for b in bounces {
+        if b.flag("CanActivate") && b.get("ID").present() && b.get("ID").kind() != "null" {
+            bid := b.get("ID").kind() == "number" ? "" + b.num("ID") : b.text("ID")
+            reactOptions.push(Json {
+                id: bid,
+                label: b.text("Email"),
+                description: joinSubtitle([b.text("Name"), b.text("BouncedAt")])
+            })
+        }
+    }
+
+    var headerActions: Json[] = []
+    if reactOptions.length > 0 {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Reactivate address",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: cmdReactivateBounce(),
+                title: "Reactivate a bounced address",
+                description: "Postmark sends to the address again. If it still bounces it is deactivated again, which counts against your bounce rate.",
+                fields: [
+                    Json {
+                        key: "bounceId",
+                        label: "Bounce",
+                        kind: "select",
+                        required: true,
+                        options: reactOptions
+                    }
+                ],
+                submitLabel: "Reactivate"
+            }
+        })
+    }
+    link := f.text("serverLink")
+    if link != "" {
+        headerActions.push(openUrlAction("Open in Postmark", link))
+    }
+
+    deliveryType := f.text("deliveryType")
+    isSandbox := deliveryType == "Sandbox"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Postmark server", deliveryType]),
+        status: Json {
+            kind: "status-dot",
+            status: isSandbox ? "info" : healthOf(overview),
+            label: isSandbox ? "Sandbox" : (overview.kind() == "object" ? "Sending" : "Server")
+        },
+        sections,
+        headerActions,
+        customTabs: [
+            Json {
+                id: "streams",
+                label: "Message streams",
+                childResourceTypeIds: ["postmark-message-stream"]
+            },
+            Json {
+                id: "integrations",
+                label: "Webhooks and rules",
+                childResourceTypeIds: ["postmark-webhook", "postmark-inbound-rule"]
+            },
+            Json {
+                id: "templates",
+                label: "Templates",
+                childResourceTypeIds: ["postmark-template"]
+            }
+        ]
+    }
+}
+
+func emailsField(key: string, label: string) Json {
+    return Json {
+        key,
+        label,
+        kind: "text",
+        multiline: true,
+        required: true,
+        placeholder: "one@example.com\ntwo@example.com",
+        description: "One address per line, up to 50 at a time."
+    }
+}
+
+func renderStream(r: Json) Json {
+    f := r.get("fields")
+    overview := parseStashed(r, overviewKey())
+    suppressionsVal := parseStashed(r, suppressionsKey())
+    archived := f.flag("archived")
+    streamType := f.text("messageStreamType")
+    inbound := streamType == "Inbound"
+
+    var streamChildren: Json[] = [
+        kvNode([
+            kvEntry("Name", f.get("name"), false),
+            kvEntry("Stream ID", f.get("streamId"), true),
+            kvEntry("Type", f.get("messageStreamType"), false),
+            kvEntry("Server", f.get("serverName"), false),
+            kvEntry("Description", f.get("description"), false),
+            kvEntry("Unsubscribe handling", f.get("unsubscribeHandlingType"), false),
+            kvEntry("Archived", f.get("archivedAt"), false),
+            kvEntry("Purged on", f.get("expectedPurgeDate"), false),
+            kvEntry("Created", f.get("createdAt"), false)
+        ])
+    ]
+    if archived {
+        streamChildren.push(mutedNode("Archived streams stop sending. Postmark deletes the stream and its data 45 days after archiving unless it is restored."))
+    }
+
+    var sections: Json[] = [sectionNode("Stream", streamChildren)]
+    if !inbound {
+        sections.push(overviewSection(overview))
+    }
+    if suppressionsVal.kind() == "array" {
+        sups := suppressionsVal.list()
+        var sChildren: Json[] = []
+        if sups.length > 0 {
+            var rows: Json[] = []
+            var idx = 0
+            for s in sups {
+                if idx >= 200 { break }
+                rows.push(Json {
+                    cells: Json {
+                        email: s.text("EmailAddress"),
+                        reason: s.text("SuppressionReason"),
+                        origin: s.text("Origin"),
+                        at: s.text("CreatedAt")
+                    }
+                })
+                idx = idx + 1
+            }
+            sChildren.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "email", label: "Address", width: "wide" },
+                    Json { key: "reason", label: "Reason" },
+                    Json { key: "origin", label: "Origin" },
+                    Json { key: "at", label: "Since" }
+                ],
+                rows
+            })
+        } else {
+            sChildren.push(mutedNode("No suppressed addresses on this stream."))
+        }
+        sChildren.push(mutedNode("Postmark never sends to a suppressed address on this stream. Spam-complaint suppressions cannot be removed."))
+        sections.push(sectionNode("Suppressions", sChildren))
+    }
+
+    var headerActions: Json[] = []
+    if !inbound {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Suppress addresses",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: cmdAddSuppressions(),
+                title: "Suppress addresses on this stream",
+                fields: [emailsField("emails", "Addresses")],
+                submitLabel: "Suppress"
+            }
+        })
+        headerActions.push(Json {
+            kind: "action",
+            label: "Remove suppressions",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: cmdRemoveSuppressions(),
+                title: "Remove addresses from the suppression list",
+                description: "Postmark may send to these addresses again.",
+                fields: [emailsField("emails", "Addresses")],
+                submitLabel: "Remove"
+            }
+        })
+    }
+    if archived {
+        headerActions.push(pluginAction("Restore", "unarchive", "", "Stream restored.", false, false))
+    } else {
+        headerActions.push(pluginAction(
+            "Archive",
+            "archive",
+            "Archive this stream? Sending through it stops, and Postmark deletes it 45 days from now unless you restore it.",
+            "Stream archived.",
+            true,
+            false
+        ))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Message stream", streamType, f.text("serverName")]),
+        status: Json {
+            kind: "status-dot",
+            status: archived ? "degraded" : inbound ? "info" : healthOf(overview),
+            label: archived ? "Archived" : (streamType != "" ? streamType : "Stream")
+        },
+        sections,
+        headerActions
+    }
+}
+
+func renderDomain(r: Json) Json {
+    f := r.get("fields")
+    dkim := f.flag("dkimVerified")
+    rp := f.text("returnPathDomain")
+    var domainStatus = "error"
+    if dkim {
+        domainStatus = rp != "" && !f.flag("returnPathDomainVerified") ? "degraded" : "healthy"
+    }
+
+    var headerActions: Json[] = [
+        pluginAction("Verify DKIM", "verify-dkim", "", "DKIM checked.", false, false)
+    ]
+    if rp != "" {
+        headerActions.push(pluginAction("Verify Return-Path", "verify-return-path", "", "Return-Path checked.", false, false))
+    }
+    headerActions.push(pluginAction(
+        "Rotate DKIM key",
+        "rotate-dkim",
+        "Rotate the DKIM key? Postmark issues a new key to publish in DNS; it keeps signing with the current key until the new one verifies.",
+        "New DKIM key issued. Publish the pending record.",
+        false,
+        false
+    ))
+    headerActions.push(openUrlAction("Open in Postmark", postmarkAppUrl() + "/signature_domains"))
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Sending domain",
+        status: Json {
+            kind: "status-dot",
+            status: domainStatus,
+            label: dkim ? "DKIM verified" : "DKIM not verified"
+        },
+        sections: [
+            sectionNode("Domain", [
+                kvNode([
+                    kvEntry("Domain", f.get("name"), false),
+                    kvEntry("Domain ID", f.get("domainId"), true),
+                    kvEntry("DKIM verified", f.get("dkimVerified"), false),
+                    kvEntry("Weak DKIM key", f.get("weakDkim"), false),
+                    kvEntry("DKIM host", f.get("dkimHost"), true),
+                    kvEntry("DKIM rotation", f.get("dkimUpdateStatus"), false),
+                    kvEntry("Pending DKIM host", f.get("dkimPendingHost"), true),
+                    kvEntry("Revoked key safe to remove", f.get("safeToRemoveRevokedKey"), false),
+                    kvEntry("Return-Path domain", jsonValue(rp != "" ? rp : "Default (pm.mtasv.net)"), false),
+                    kvEntry("Return-Path verified", rp != "" ? f.get("returnPathDomainVerified") : jsonValue(null), false)
+                ]),
+                mutedNode("The DNS records below must exist at your DNS provider. After adding them, use Verify DKIM and Verify Return-Path; DNS changes can take a while to propagate.")
+            ])
+        ],
+        childTables: [
+            Json {
+                title: "Required DNS records",
+                typeId: "postmark-dns-record",
+                columns: [
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        width: "narrow",
+                        source: Json { kind: "field", fieldKey: "type" },
+                        format: "type-badge"
+                    },
+                    Json {
+                        key: "name",
+                        label: "Host",
+                        source: Json { kind: "field", fieldKey: "name" },
+                        format: "mono"
+                    },
+                    Json {
+                        key: "content",
+                        label: "Value",
+                        width: "wide",
+                        source: Json { kind: "field", fieldKey: "content" },
+                        format: "mono"
+                    },
+                    Json {
+                        key: "purpose",
+                        label: "Purpose",
+                        source: Json { kind: "field", fieldKey: "purpose" }
+                    },
+                    Json {
+                        key: "verified",
+                        label: "Verified",
+                        width: "narrow",
+                        source: Json { kind: "field", fieldKey: "verified" },
+                        format: "boolean-yesno"
+                    }
+                ],
+                emptyText: "Postmark has not issued DNS records for this domain yet.",
+                onRowClick: "navigate"
+            }
+        ],
+        headerActions
+    }
+}
+
+func renderDnsRecord(r: Json) Json {
+    f := r.get("fields")
+    verified := f.flag("verified")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Required DNS record", f.text("domainName")]),
+        status: Json {
+            kind: "status-dot",
+            status: verified ? "healthy" : "degraded",
+            label: verified ? "Verified" : "Not verified"
+        },
+        sections: [
+            sectionNode("Record", [
+                kvNode([
+                    kvEntry("Type", f.get("type"), false),
+                    kvEntry("Host", f.get("name"), true),
+                    kvEntry("Value", f.get("content"), true),
+                    kvEntry("Purpose", f.get("purpose"), false),
+                    kvEntry("Verified", f.get("verified"), false),
+                    kvEntry("Domain", f.get("domainName"), false)
+                ]),
+                mutedNode("Create this record at the DNS provider for the domain. Postmark reads it when you verify the domain; it does not host your DNS.")
+            ])
+        ]
+    }
+}
+
+func renderSignature(r: Json) Json {
+    f := r.get("fields")
+    confirmed := f.flag("confirmed")
+    headerActions := confirmed
+        ? []
+        : [pluginAction("Resend confirmation", "resend-confirmation", "", "Confirmation email sent.", false, false)]
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Sender signature", f.text("domain")]),
+        status: Json {
+            kind: "status-dot",
+            status: confirmed ? "healthy" : "degraded",
+            label: confirmed ? "Confirmed" : "Awaiting confirmation"
+        },
+        sections: [
+            sectionNode("Signature", [
+                kvNode([
+                    kvEntry("From address", f.get("emailAddress"), true),
+                    kvEntry("From name", f.get("name"), false),
+                    kvEntry("Reply-To", f.get("replyToEmailAddress"), false),
+                    kvEntry("Return-Path domain", f.get("returnPathDomain"), false),
+                    kvEntry("Domain", f.get("domain"), false),
+                    kvEntry("Confirmed", f.get("confirmed"), false),
+                    kvEntry("Signature ID", f.get("signatureId"), true)
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderWebhook(r: Json) Json {
+    f := r.get("fields")
+    stats := parseStashed(r, webhookStatsKey())
+    var events: string[] = []
+    if f.flag("delivery") { events.push("Delivery") }
+    if f.flag("bounce") { events.push("Bounce") }
+    if f.flag("spamComplaint") { events.push("Spam complaint") }
+    if f.flag("open") { events.push("Open") }
+    if f.flag("click") { events.push("Click") }
+    if f.flag("subscriptionChange") { events.push("Subscription change") }
+
+    var sections: Json[] = [
+        sectionNode("Webhook", [
+            kvNode([
+                kvEntry("URL", f.get("url"), true),
+                kvEntry("Message stream", f.get("messageStream"), false),
+                kvEntry("Server", f.get("serverName"), false),
+                kvEntry("Events", jsonValue(events.length > 0 ? join(events, ", ") : "None"), false),
+                kvEntry("Bounce content included", f.get("bounceIncludeContent"), false),
+                kvEntry("Spam complaint content included", f.get("spamIncludeContent"), false),
+                kvEntry("Only the first open", f.get("postFirstOpenOnly"), false),
+                kvEntry("Basic auth user", f.get("httpAuthUsername"), false),
+                kvEntry("Custom headers", f.get("headerCount"), false)
+            ])
+        ])
+    ]
+
+    m := stats.kind() == "object" ? stats.get("Metrics") : jsonValue(null)
+    if m.kind() == "object" {
+        hoursVal := stats.get("TimeRange").get("Hours")
+        hours := hoursVal.kind() == "number" ? hoursVal.asNum() : 24
+        successRate := m.get("SuccessRate").kind() == "number" ? "" + m.num("SuccessRate") + "%" : ""
+        avgMs := m.get("AverageTerminalResponseTimeMs").kind() == "number"
+            ? "" + m.num("AverageTerminalResponseTimeMs") + " ms"
+            : ""
+        sections.push(sectionNode("Last " + hours + " hours", [
+            kvNode([
+                kvEntry("Requests", countText(m.get("TotalRequests")), false),
+                kvEntry("Succeeded", countText(m.get("SuccessCount")), false),
+                kvEntry("Failed", countText(m.get("FailureCount")), false),
+                kvEntry("Retried", countText(m.get("RetryCount")), false),
+                kvEntry("Success rate", jsonValue(successRate), false),
+                kvEntry("Average response", jsonValue(avgMs), false)
+            ])
+        ]))
+    }
+
+    failing := m.kind() == "object" && m.num("FailureCount") > 0
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Webhook", f.text("messageStream"), f.text("serverName")]),
+        status: Json {
+            kind: "status-dot",
+            status: events.length == 0 ? "degraded" : failing ? "degraded" : "healthy",
+            label: events.length == 0 ? "No events" : failing ? "Failing deliveries" : "" + events.length + " events"
+        },
+        sections,
+        headerActions: [
+            pluginAction("Send test events", "verify", "", "Postmark reached the endpoint for every enabled event.", false, false)
+        ]
+    }
+}
+
+func renderTemplate(r: Json) Json {
+    f := r.get("fields")
+    var sections: Json[] = [
+        sectionNode("Template", [
+            kvNode([
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Alias", f.get("alias"), true),
+                kvEntry("Type", f.get("templateType"), false),
+                kvEntry("Layout", f.get("layoutTemplate"), false),
+                kvEntry("Subject", f.get("subject"), false),
+                kvEntry("Active", f.get("active"), false),
+                kvEntry("Server", f.get("serverName"), false),
+                kvEntry("Template ID", f.get("templateId"), true)
+            ])
+        ])
+    ]
+    html := f.text("htmlBody")
+    text := f.text("textBody")
+    if html != "" {
+        sections.push(sectionNode("HTML body", [Json { kind: "text", variant: "mono", content: html, copyable: true }]))
+    }
+    if text != "" {
+        sections.push(sectionNode("Text body", [Json { kind: "text", variant: "mono", content: text, copyable: true }]))
+    }
+    isInactive := f.get("active").kind() == "boolean" && !f.flag("active")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([f.text("templateType") == "Layout" ? "Layout" : "Template", f.text("serverName")]),
+        status: Json {
+            kind: "status-dot",
+            status: isInactive ? "degraded" : "healthy",
+            label: isInactive ? "Inactive" : "Active"
+        },
+        sections
+    }
+}
+
+func renderInboundRule(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Inbound block rule", f.text("serverName")]),
+        status: Json { kind: "status-dot", status: "info", label: "Blocking" },
+        sections: [
+            sectionNode("Rule", [
+                kvNode([
+                    kvEntry("Blocked", f.get("rule"), false),
+                    kvEntry("Server", f.get("serverName"), false)
+                ]),
+                mutedNode("Inbound mail from this address or domain is dropped. Rules cannot be edited; delete and recreate instead.")
+            ])
+        ]
+    }
+}
+
+export func renderPostmarkDetail(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var schema = Json {}
+    if rtId == "postmark-server" {
+        schema = renderServer(r)
+    } else if rtId == "postmark-message-stream" {
+        schema = renderStream(r)
+    } else if rtId == "postmark-domain" {
+        schema = renderDomain(r)
+    } else if rtId == "postmark-dns-record" {
+        schema = renderDnsRecord(r)
+    } else if rtId == "postmark-sender-signature" {
+        schema = renderSignature(r)
+    } else if rtId == "postmark-webhook" {
+        schema = renderWebhook(r)
+    } else if rtId == "postmark-template" {
+        schema = renderTemplate(r)
+    } else if rtId == "postmark-inbound-rule" {
+        schema = renderInboundRule(r)
+    } else {
+        var pairs: Json[] = []
+        f := r.get("fields")
+        if f.kind() == "object" {
+            for k in f.keys() {
+                pairs.push(kvEntry(k, f.get(k), false))
+            }
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvNode(pairs)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, metricsWindowMs())
+}
+
+func sidebarItem(r: Json, status: string, label: string) Json {
+    disp := r.text("displayName")
+    return Json {
+        id: r.text("id"),
+        label: disp != "" ? disp : r.text("id"),
+        status: Json { kind: "status-dot", status, label }
+    }
+}
+
+export func renderPostmarkSidebar(r: Json) Json {
+    rtId := r.text("resourceTypeId")
+    f := r.get("fields")
+    if rtId == "postmark-server" {
+        dt := f.text("deliveryType")
+        return sidebarItem(r, dt == "Sandbox" ? "info" : "healthy", dt != "" ? dt : "Server")
+    }
+    if rtId == "postmark-message-stream" {
+        if f.flag("archived") { return sidebarItem(r, "degraded", "Archived") }
+        st := f.text("messageStreamType")
+        return sidebarItem(r, "healthy", st != "" ? st : "Stream")
+    }
+    if rtId == "postmark-domain" {
+        return f.flag("dkimVerified")
+            ? sidebarItem(r, "healthy", "Verified")
+            : sidebarItem(r, "error", "DKIM not verified")
+    }
+    if rtId == "postmark-dns-record" {
+        if f.flag("verified") {
+            t := f.text("type")
+            return sidebarItem(r, "healthy", t != "" ? t : "Record")
+        }
+        return sidebarItem(r, "degraded", "Not verified")
+    }
+    if rtId == "postmark-sender-signature" {
+        return f.flag("confirmed")
+            ? sidebarItem(r, "healthy", "Confirmed")
+            : sidebarItem(r, "degraded", "Unconfirmed")
+    }
+    if rtId == "postmark-template" {
+        isInactive := f.get("active").kind() == "boolean" && !f.flag("active")
+        tt := f.text("templateType")
+        return sidebarItem(r, isInactive ? "degraded" : "healthy", tt != "" ? tt : "Template")
+    }
+    return sidebarItem(r, "info", replace(rtId, "postmark-", ""))
+}

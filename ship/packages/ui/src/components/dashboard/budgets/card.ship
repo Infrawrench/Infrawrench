@@ -1,0 +1,144 @@
+import { jsonValue, readJson } from "std/json"
+import { max, abs, fixed, clamp, round } from "std/math"
+import { dateText, compactText, numberText, systemLocale } from "std/intl"
+import { isoMillis } from "std/time"
+import { join } from "std/str"
+import { map } from "std/collections"
+import { money } from "../../charts/values"
+import { editable } from "./input"
+import { periodLabel } from "./period"
+
+struct Progress {
+    active: bool
+    actual: number
+    limit: Json
+    forecast: Json
+    trend: Json
+    used: number
+    expected: Json
+}
+
+func scaled(amount: Json, factor: number) Json {
+    return amount.present() ? jsonValue(amount.asNum()/factor) : jsonValue(null)
+}
+
+func progress(row: Json) Progress {
+    usage := row.text("measure") == "usage"
+    active := row.get("periodStart").kind() != "null"
+    factor := usage ? 1 : 100
+    actual := row.num(usage ? "actualUsage" : "actualCents")/factor
+    var rawLimit = row.get("periodLimit")
+    if usage && !rawLimit.present() {
+        rawLimit = row.get("usageAmount")
+    } else if !usage && !rawLimit.exists() && row.num("amountCents") != 0 {
+        rawLimit = row.get("amountCents")
+    }
+    limit := scaled(rawLimit,factor)
+    scenario := !usage && row.get("scenarioForecastCents").present()
+    prediction := usage ? "forecastUsage" : scenario ? "scenarioForecastCents" : "forecastCents"
+    forecast := scaled(row.get(prediction),factor)
+    trend := scenario ? scaled(row.get("forecastCents"),100) : jsonValue(null)
+    used := limit.asNum() > 0 ? actual/limit.asNum()*100 : 0
+    expected := forecast.present() && limit.asNum() > 0 ? jsonValue(forecast.asNum()/limit.asNum()*100) : jsonValue(null)
+    return Progress { active, actual, limit: usage && !active ? jsonValue(null) : limit, forecast, trend, used, expected }
+}
+
+func color(percent: number) string {
+    return percent >= 100 ? "#ef4444" : percent >= 80 ? "#f59e0b" : "#10b981"
+}
+
+func label(n: number, row: Json, locale: string) string {
+    if row.text("measure") != "usage" { return money(n,row.text("currency"),locale) }
+    unit := row.text("usageUnit")
+    formatted := abs(n) >= 10000 ? compactText(n,systemLocale(),1) : numberText(n,systemLocale(),"",0,abs(n) < 10 ? 2 : 1)
+    return formatted + (unit == "" ? "" : " " + unit)
+}
+
+// Fired thresholds describe the crossing. The issue also needs the latest
+// progress, including the scenario projection and custom period limit.
+export func issueAmounts(row: Json, locale: string) Json {
+    p := progress(row)
+    var spent = label(p.actual,row,locale)
+    if p.limit.present() { spent = spent + " of " + label(p.limit.asNum(),row,locale) + " (" + round(p.used) + "%)" }
+    var forecast = ""
+    if p.forecast.present() { forecast = label(p.forecast.asNum(),row,locale) }
+    if p.expected.present() { forecast = forecast + " (" + round(p.expected.asNum()) + "% of the limit)" }
+    return Json { spent, forecast }
+}
+
+export func summary(row: Json, locale: string, separator: string) Json {
+    p := progress(row)
+    suffix := p.limit.present() ? separator + label(p.limit.asNum(),row,locale) : ""
+    return Json { name: row.get("name"), value: label(p.actual,row,locale)+suffix, color: color(p.used), progress: clamp(p.used,0,100) }
+}
+
+func warnings(row: Json, locale: string) string[] {
+    var out: string[] = []
+    factor := row.text("measure") == "usage" ? 1 : 100
+    for warning in row.rows("hierarchyWarnings") {
+        kind := warning.text("kind")
+        total := label(warning.num("childTotal")/factor,row,locale)
+        text := kind == "allocation" ? "allocate "+total+", more than" : (kind == "actual" ? "have reached " : "are forecast to reach ")+total+", past"
+        out.push("⚠ Child budgets " + text + " this budget's " + label(warning.num("parentLimit")/factor,row,locale))
+    }
+    return out
+}
+
+func eventDay(iso: string, locale: string) string {
+    return dateText(isoMillis(iso),"month-day",locale,"")
+}
+
+func thresholds(row: Json, locale: string) Json {
+    var alerts: string[] = []
+    var ticks: Json[] = []
+    var events: Json[] = []
+    var hasNote = false
+    for t in row.rows("thresholds") {
+        kind := t.text("type") == "actual" ? "Actual" : "Forecast"
+        ticks.push(Json { label: kind + " threshold at " + t.text("percent") + "%", at: clamp(t.num("percent"),0,100) })
+    }
+    for event in row.rows("currentMonthEvents") {
+        kind := event.text("thresholdType") == "actual" ? "Actual" : "Forecast"
+        percent := event.text("thresholdPercent")+"%"
+        alerts.push(kind + " ≥ " + percent)
+        note := event.get("note")
+        author := note.text("notedByName")
+        text := note.present() ? note.text("text") + " (" + (author == "" ? "" : author+", ") + eventDay(note.text("notedAt"),locale) + ")" : ""
+        if text != "" { hasNote = true }
+        events.push(Json { id: event.get("id"), note: text, label: kind + " " + percent + " on " + eventDay(event.text("triggeredAt"),locale) })
+    }
+    return Json { alerts: join(alerts,", "), ticks, events, hasNote }
+}
+
+export func budgetCard(raw: string, locale: string) string {
+    row := readJson(raw)
+    p := progress(row)
+    usage := row.text("measure") == "usage"
+    period := periodLabel(row,locale)
+    scenario := row.text("scenarioModelName")
+    band := !usage && row.get("forecastLowCents").present() && row.get("forecastHighCents").present()
+    lo := row.num("forecastLowCents")/100
+    hi := row.num("forecastHighCents")/100
+    low := band && p.limit.asNum() > 0 ? clamp(lo/p.limit.asNum()*100,0,100) : 0
+    high := band && p.limit.asNum() > 0 ? clamp(hi/p.limit.asNum()*100,0,100) : 0
+    forecast := p.forecast.present() ? "Forecast " + label(p.forecast.asNum(),row,locale) : ""
+    trendLabel := p.trend.present() ? label(p.trend.asNum(),row,locale) : "—"
+    trend := p.trend.present() ? " · trend " + trendLabel : ""
+    projectionHint := scenario != "" ? "Projected month-end total, including scenario \"" + scenario + "\". Trend alone: " + trendLabel :
+        "Projected " + (row.get("period").present() ? "period" : "month") + "-end total based on the recent trend"
+    children := map(row.rows("children"),(child: Json) => summary(child,locale," of "))
+    card := Json {
+        input: editable(row), usage, warnings: warnings(row,locale), children,
+        value: p.active ? label(p.actual,row,locale) : "—",
+        subtitle: p.limit.present() ? "of " + label(p.limit.asNum(),row,locale) + " · " + period : period,
+        used: fixed(p.used,0)+"% used",
+        projectionHint, markerHint: p.forecast.present() ? "Forecast: " + label(p.forecast.asNum(),row,locale) : "",
+        projection: forecast + (p.expected.present() ? " (" + fixed(p.expected.asNum(),0) + "%)" : ""),
+        "range": band ? (scenario == "" ? "range " : "trend range ") + label(lo,row,locale) + " to " + label(hi,row,locale) : "",
+        scenario: scenario == "" ? "" : "incl. scenario “" + scenario + "”" + trend,
+        rolledUp: row.flag("rolledUp") ? "Sum of " + row.num("childCount") + " child budgets" : "",
+        color: color(p.used), progress: clamp(p.used,0,100), low, rangeWidth: max(0,high-low),
+        marker: p.expected.present() && p.expected.asNum() > p.used ? clamp(p.expected.asNum(),0,100) : 0
+    }
+    return card.merge(thresholds(row,locale)).encode()
+}

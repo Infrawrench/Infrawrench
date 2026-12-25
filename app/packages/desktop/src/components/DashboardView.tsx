@@ -1374,9 +1374,11 @@ export function DashboardView({ dashboardId }: DashboardViewProps) {
                       orgId={activeCloudOrgId}
                       initialData={card.workflowPin.data}
                       onOpen={() =>
-                        void navigateToWorkspaceTarget(navigate, workflowsTabTarget(), {
-                          label: gt("Workflows"),
-                        })
+                        void navigateToWorkspaceTarget(
+                          navigate,
+                          workflowsTabTarget(card.workflowPin.workflowId),
+                          { label: gt("Workflows") },
+                        )
                       }
                       onUnpin={() => void unpinPinnedWorkflow(card.workflowPin.workflowId)}
                     />

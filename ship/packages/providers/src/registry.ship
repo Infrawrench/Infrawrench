@@ -1,0 +1,363 @@
+import { validateManifest } from "@infrawrench/ship-plugin-base"
+import { Plugin, validateTypedPluginContract, hostTypedPlugins } from "@infrawrench/ship-plugin-base/types"
+import { includes, dict, Dict, map } from "std/collections"
+import { providerSettings, sdkModules } from "./sdkModules"
+import { listLocalAccounts } from "@infrawrench/ship-storage"
+import { safeKey } from "./metadata"
+
+export func enabledTypes(plugin: Plugin, allowed: Json) Plugin {
+    if !allowed.exists() { return plugin }
+    visible := map(allowed.list(),(name: Json) => name.asText())
+    var types: Json[] = []
+    for kind in plugin.resourceTypes {
+        if includes(visible,kind.text("id")) { types.push(kind) }
+    }
+    // Keep all of the plugin's methods. Only replace the advertised resource
+    // list and never mutate an SDK object shared with another request.
+    return Plugin {
+        manifest: plugin.manifest,
+        resourceTypes: types,
+        createClient: plugin.createClient,
+        testCredentials: plugin.testCredentials,
+        parseStatusFeed: plugin.parseStatusFeed,
+        fetchPriceCatalog: plugin.fetchPriceCatalog,
+        policyTemplate: plugin.policyTemplate,
+        verifyPagingWebhook: plugin.verifyPagingWebhook,
+        listCredentialOptions: plugin.listCredentialOptions,
+        remediationCommands: plugin.remediationCommands,
+        seatRemediationCommands: plugin.seatRemediationCommands,
+        validateServerCredentials: plugin.validateServerCredentials,
+        completeOAuthConnection: plugin.completeOAuthConnection,
+        exchangeOAuthCode: plugin.exchangeOAuthCode,
+        buildOAuthAuthorizeUrl: plugin.buildOAuthAuthorizeUrl,
+        registerOAuthClient: plugin.registerOAuthClient,
+        extra: plugin.extra
+    }
+}
+
+export func registry(modules: Plugin[], settings: Json) Dict<Plugin> {
+    var loaded: Plugin[] = []
+    disabled := map(settings.rows("disabled"),(name: Json) => name.asText())
+    seen := dict<bool>()
+    for plugin in modules {
+        manifest := plugin.manifest
+        id := manifest.text("id")
+        if !safeKey(id) || includes(disabled,id) || seen.has(id) { continue }
+        check := validateManifest(manifest)
+        if !check.flag("success") { continue }
+        problems := validateTypedPluginContract(plugin)
+        if problems.length > 0 { continue }
+        current := enabledTypes(plugin,settings.get("allowed").get(id))
+        seen.put(id,true)
+        loaded.push(current)
+    }
+    hosted := hostTypedPlugins(loaded)
+    providers := dict<Plugin>()
+    for plugin in hosted {
+        id := plugin.manifest.text("id")
+        if seen.has(id) { providers.put(id,plugin) }
+    }
+    return providers
+}
+
+// Checking every provider takes about half a second, and what is installed only
+// changes with a new build, so each is checked once.
+var everyPlugin: Plugin[] = []
+var checkedPlugins: Plugin[] = []
+
+export func installedPlugins() Dict<Plugin> {
+    if everyPlugin.length == 0 { everyPlugin = registry(sdkModules([],true),providerSettings()).values() }
+    // Callers get their own list, so nobody can change it for the others.
+    out := dict<Plugin>()
+    for plugin in everyPlugin { out.put(plugin.manifest.text("id"),plugin) }
+    return out
+}
+
+// Local requests need the SDKs for configured accounts, including peers
+// that supply DNS values. No provider credentials are read here.
+export func accountPlugins(path: string) Dict<Plugin> {
+    ids := map(listLocalAccounts(path),(account: Json) => account.text("pluginId"))
+    return registry(sdkModules(ids,false),providerSettings())
+}
+
+export func installedPlugin(id: string) Plugin | null {
+    for plugin in checkedPlugins { if plugin.manifest.text("id") == id { return plugin } }
+    for plugin in registry(sdkModules([id],false),providerSettings()).values() {
+        if plugin.manifest.text("id") == id {
+            checkedPlugins.push(plugin)
+            return plugin
+        }
+    }
+    return null
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, fail } from "std/testing"
+    import { sorted, compareText } from "std/collections"
+    import { tempFolder, readBytes, fileExists } from "std/fs"
+    import { utf8Decoder } from "std/bytes"
+    import { sqliteExec } from "std/sqlite"
+    import { split, indexOf, substring, len } from "std/str"
+    import { HostServices, emptyPlugin } from "@infrawrench/ship-plugin-base/types"
+    import { testVaultReset, testVaultDeny, testVaultEntries } from "@infrawrench/ship-storage/vault"
+
+    func findDesktopModulesPath() string {
+        candidates := [
+            "../app/packages/desktop/src/plugins/modules.ts",
+            "../../app/packages/desktop/src/plugins/modules.ts",
+            "../../../app/packages/desktop/src/plugins/modules.ts",
+            "app/packages/desktop/src/plugins/modules.ts"
+        ]
+        for candidate in candidates {
+            if fileExists(candidate) { return candidate }
+        }
+        return ""
+    }
+
+    func parseDesktopPluginIds(source: string) string[] {
+        prefix := "import(\"@infrawrench/plugin-"
+        lines := split(source, "\n")
+        var ids: string[] = []
+        for line in lines {
+            start := indexOf(line, prefix)
+            if start < 0 { continue }
+            rest := substring(line, start + len(prefix), len(line))
+            endIdx := indexOf(rest, "\"")
+            if endIdx > 0 {
+                ids.push(substring(rest, 0, endIdx))
+            }
+        }
+        return sorted(ids, (a: string, b: string) => compareText(a, b))
+    }
+
+    [test]
+    func all_153_plugins_are_registered_unique_and_valid() {
+        rawModules := sdkModules([], true)
+        assertEq(rawModules.length, 153)
+
+        all := installedPlugins()
+        keys := all.keys()
+        assertEq(keys.length, 153)
+
+        seen := dict<bool>()
+        for id in keys {
+            assert(!seen.has(id), "duplicate plugin id: " + id)
+            seen.put(id, true)
+
+            entry := all.getOr(id, emptyPlugin())
+            assertEq(entry.manifest.text("id"), id)
+            manifestCheck := validateManifest(entry.manifest)
+            assert(manifestCheck.flag("success"), "invalid manifest for " + id)
+            problems := validateTypedPluginContract(entry)
+            assertEq(problems.length, 0, "contract errors for " + id)
+
+            seenTypes := dict<bool>()
+            for kind in entry.resourceTypes {
+                typeId := kind.text("id")
+                assert(typeId != "", "empty resource type id in " + id)
+                assert(!seenTypes.has(typeId), "duplicate resource type " + typeId + " in " + id)
+                seenTypes.put(typeId, true)
+            }
+        }
+
+        for expectedId in ["aws", "gcp", "azure", "cloudflare", "github", "ssh", "anthropic"] {
+            assert(all.has(expectedId), "expected core plugin " + expectedId)
+        }
+    }
+
+    [test]
+    func ship_and_desktop_expose_same_provider_and_resource_type_order() {
+        actual := installedPlugins()
+        rawModules := sdkModules([], true)
+        sortedActual := sorted(actual.keys(), (a: string, b: string) => compareText(a, b))
+
+        // Verify exact 1-to-1 provider ID parity with Electron desktop modules.ts when present.
+        modulesPath := findDesktopModulesPath()
+        assert(modulesPath != "", "could not locate app/packages/desktop/src/plugins/modules.ts")
+        rawBytes := readBytes(modulesPath, 2097152)
+        assert(rawBytes.present(), "failed to read desktop modules.ts")
+        dec := utf8Decoder()
+        sourceText := dec.decode(rawBytes) + dec.finish()
+        desktopIds := parseDesktopPluginIds(sourceText)
+        assertEq(desktopIds.length, 153)
+        assertEq(sortedActual, desktopIds)
+
+        // Verify each registered provider preserves its SDK's exact resource type IDs and order.
+        assertEq(rawModules.length, 153)
+        for sdkPlugin in rawModules {
+            id := sdkPlugin.manifest.text("id")
+            assert(actual.has(id), "missing installed plugin: " + id)
+            registered := actual.getOr(id, emptyPlugin())
+            actualTypes := map(registered.resourceTypes, (t: Json) => t.text("id"))
+            expectedTypes := map(sdkPlugin.resourceTypes, (t: Json) => t.text("id"))
+            assertEq(actualTypes, expectedTypes, "resource type order mismatch for " + id)
+        }
+
+        // Verify default providerSettings exposes empty disabled list and empty allowed map.
+        settings := providerSettings()
+        assertEq(settings.rows("disabled").length, 0)
+        assertEq(settings.get("allowed").kind(), "object")
+        assertEq(settings.get("allowed").keys().length, 0)
+    }
+
+    [test]
+    func disabled_invalid_and_duplicate_providers_are_filtered_and_allowed_types_scoped() {
+        inputs := sdkModules(["aws", "gcp"], false)
+        assertEq(inputs.length, 2)
+
+        broken := Plugin {
+            manifest: Json { id: "broken" },
+            resourceTypes: [],
+            createClient: (_c: Json, _s: HostServices) => null
+        }
+        unsafeId := Plugin {
+            manifest: Json { id: "__proto__" },
+            resourceTypes: [],
+            createClient: (_c: Json, _s: HostServices) => null
+        }
+        filtered := registry(
+            [inputs[0], inputs[1], broken, unsafeId, inputs[0]],
+            Json { disabled: ["gcp"], allowed: Json { aws: ["ec2-instance"] } }
+        )
+        assertEq(filtered.keys().length, 1)
+        assert(filtered.has("aws"))
+        assert(!filtered.has("gcp"))
+        assert(!filtered.has("broken"))
+
+        scopedAws := filtered.getOr("aws", emptyPlugin())
+        assertEq(scopedAws.resourceTypes.length, 1)
+        assertEq(scopedAws.resourceTypes[0].text("id"), "ec2-instance")
+        assert(inputs[0].resourceTypes.length > 1, "enabledTypes must not mutate original SDK plugin")
+
+        match installedPlugin("aws") {
+            awsPlugin: Plugin => assert(awsPlugin.resourceTypes.length > 1),
+            _ => fail("expected aws plugin from installedPlugin"),
+        }
+        match installedPlugin("../other") {
+            null => assert(true),
+            _ => fail("traversal plugin id must return null"),
+        }
+        match installedPlugin("nonexistent-provider-xyz") {
+            null => assert(true),
+            _ => fail("unknown plugin id must return null"),
+        }
+    }
+
+    [test]
+    func account_plugins_loads_only_configured_local_accounts_without_reading_vault() {
+        testVaultReset()
+        testVaultDeny("get", true)
+        dir := tempFolder("ship-reg-acc-")
+        path := dir.path() + "/data.db"
+
+        created := sqliteExec(
+            path,
+            "CREATE TABLE local_accounts(id TEXT PRIMARY KEY,plugin_id TEXT,display_name TEXT,created_at TEXT)"
+        )
+        assertEq(created, "ok")
+        assertEq(accountPlugins(path).keys().length, 0)
+
+        inserted := sqliteExec(
+            path,
+            "INSERT INTO local_accounts VALUES ('ship-local-6fa8522b-6f42-48a3-bdc8-737c56cdfa54','aws','Sample provider','2026-01-01')"
+        )
+        assertEq(inserted, "ok")
+
+        loaded := accountPlugins(path)
+        assertEq(loaded.keys().length, 1)
+        assert(loaded.has("aws"))
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func unconfigured_invalid_and_duplicate_accounts_cannot_enter_catalog_and_enabled_types_isolated() {
+        // Verify enabledTypes handles missing, empty, and scoped allowlists without mutating SDK plugins.
+        awsList := sdkModules(["aws"], false)
+        assertEq(awsList.length, 1)
+        awsPlugin := awsList[0]
+        originalCount := awsPlugin.resourceTypes.length
+        assert(originalCount > 1)
+
+        unchanged := enabledTypes(awsPlugin, Json {}.get("missing"))
+        assertEq(unchanged.resourceTypes.length, originalCount)
+
+        emptyAllowed := Json { aws: [] }.get("aws")
+        emptyFiltered := enabledTypes(awsPlugin, emptyAllowed)
+        assertEq(emptyFiltered.resourceTypes.length, 0)
+        assertEq(awsPlugin.resourceTypes.length, originalCount)
+
+        scopedAllowed := Json { aws: ["ec2-instance"] }.get("aws")
+        scopedFiltered := enabledTypes(awsPlugin, scopedAllowed)
+        assertEq(map(scopedFiltered.resourceTypes, (t: Json) => t.text("id")), ["ec2-instance"])
+        assertEq(awsPlugin.resourceTypes.length, originalCount)
+
+        // Verify selective sdkModules loading ignores empty/unknown/traversal IDs and preserves SDK order.
+        var emptyIds: string[] = []
+        assertEq(sdkModules(emptyIds, false).length, 0)
+        assertEq(sdkModules(["../other", "nonexistent-provider"], false).length, 0)
+        subset := sdkModules(["gcp", "aws"], false)
+        subsetIds := map(subset, (p: Plugin) => p.manifest.text("id"))
+        assertEq(subsetIds, ["aws", "gcp"])
+
+        // Verify accountPlugins rejects unconfigured/invalid plugin IDs, deduplicates configured IDs,
+        // and never touches the credential vault.
+        testVaultReset()
+        testVaultDeny("get", true)
+        dir := tempFolder("ship-reg-filter-")
+        dbPath := dir.path() + "/data.db"
+
+        assertEq(
+            sqliteExec(
+                dbPath,
+                "CREATE TABLE local_accounts(id TEXT PRIMARY KEY,plugin_id TEXT,display_name TEXT,created_at TEXT)"
+            ),
+            "ok"
+        )
+        assertEq(
+            sqliteExec(
+                dbPath,
+                "INSERT INTO local_accounts VALUES ('ship-local-6fa8522b-6f42-48a3-bdc8-737c56cdfa54','aws','AWS One','2026-01-01')"
+            ),
+            "ok"
+        )
+        assertEq(
+            sqliteExec(
+                dbPath,
+                "INSERT INTO local_accounts VALUES ('ship-local-11111111-1111-4111-8111-111111111111','aws','AWS Two','2026-01-02')"
+            ),
+            "ok"
+        )
+        assertEq(
+            sqliteExec(
+                dbPath,
+                "INSERT INTO local_accounts VALUES ('ship-local-22222222-2222-4222-8222-222222222222','not-a-provider','Unknown','2026-01-03')"
+            ),
+            "ok"
+        )
+        assertEq(
+            sqliteExec(
+                dbPath,
+                "INSERT INTO local_accounts VALUES ('ship-local-33333333-3333-4333-8333-333333333333','../other','Traversal','2026-01-04')"
+            ),
+            "ok"
+        )
+        assertEq(
+            sqliteExec(
+                dbPath,
+                "INSERT INTO local_accounts VALUES ('ship-local-44444444-4444-4444-8444-444444444444','gcp','GCP Prod','2026-01-05')"
+            ),
+            "ok"
+        )
+
+        loaded := accountPlugins(dbPath)
+        loadedIds := sorted(loaded.keys(), (a: string, b: string) => compareText(a, b))
+        assertEq(loadedIds, ["aws", "gcp"])
+        assertEq(testVaultEntries("local accounts").keys().length, 0)
+
+        dir.close()
+        testVaultReset()
+    }
+}

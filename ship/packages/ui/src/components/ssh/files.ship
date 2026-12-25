@@ -1,0 +1,150 @@
+import { includes, slice } from "std/collections"
+import { contains, join, len, padStart, split, startsWith, substring, toLower } from "std/str"
+import { testPattern } from "std/regex"
+
+// The rules of the file browser.
+
+func partsOf(path: string) string[] {
+    var parts: string[] = []
+    for part in split(path, "/") { if part != "" { parts.push(part) } }
+    return parts
+}
+
+export func cleanPath(path: string) string { return "/" + join(partsOf(path), "/") }
+
+export func parentOf(path: string) string {
+    parts := partsOf(path)
+    return parts.length == 0 ? "/" : "/" + join(slice(parts, 0, parts.length - 1), "/")
+}
+
+export func inFolder(folder: string, name: string) string { return (folder == "/" ? "" : folder) + "/" + name }
+
+// Folders first; the order within each stays the server's.
+export func shownEntries(entries: Json[], search: string) Json[] {
+    wanted := toLower(search)
+    var folders: Json[] = []
+    var files: Json[] = []
+    for entry in entries {
+        if wanted != "" && !contains(toLower(entry.text("name")), wanted) { continue }
+        if entry.flag("isDirectory") { folders.push(entry) } else { files.push(entry) }
+    }
+    for file in files { folders.push(file) }
+    return folders
+}
+
+export func allPicked(entries: Json[], picked: string[]) bool {
+    for entry in entries { if !includes(picked, entry.text("key")) { return false } }
+    return entries.length > 0
+}
+
+// With Shift, everything from the last one touched follows this one.
+export func togglePick(entries: Json[], picked: string[], at: number, last: number, extend: bool) string[] {
+    key := entries[at].text("key")
+    adding := !includes(picked, key)
+    first := extend && last >= 0 && last < entries.length ? (last < at ? last : at) : at
+    final := extend && last >= 0 && last < entries.length ? (last > at ? last : at) : at
+    var touched: string[] = []
+    for i, entry := range entries { if i >= first && i <= final { touched.push(entry.text("key")) } }
+    var result: string[] = []
+    for old in picked { if !includes(touched, old) { result.push(old) } }
+    if adding { for one in touched { result.push(one) } }
+    return result
+}
+
+export func countLine(entries: Json[], search: string) string {
+    if entries.length == 0 { return search == "" ? "Empty" : "0 matches" }
+    if search != "" { return entries.length + (entries.length == 1 ? " match" : " matches") }
+    var folders = 0
+    for entry in entries { if entry.flag("isDirectory") { folders = folders + 1 } }
+    files := entries.length - folders
+    var parts: string[] = []
+    if folders > 0 { parts.push(folders + (folders == 1 ? " folder" : " folders")) }
+    if files > 0 { parts.push(files + (files == 1 ? " file" : " files")) }
+    return join(parts, ", ")
+}
+
+// 493 as "755", and "0755" back again; -1 when it is not a mode.
+export func octal(mode: number) string {
+    var rest = mode
+    var text = ""
+    for rest > 0 {
+        digit := rest % 8
+        text = digit + text
+        rest = (rest - digit) / 8
+    }
+    return padStart(text, 3, "0")
+}
+
+export func readOctal(text: string) number {
+    if !testPattern("^[0-7]{3,4}$", "", text) { return -1 }
+    var mode = 0
+    for i := 0; i < len(text); i++ {
+        for digit, char := range split("01234567", "") { if char == substring(text, i, i + 1) { mode = mode * 8 + digit } }
+    }
+    return mode
+}
+
+const BITS = [256, 128, 64, 32, 16, 8, 4, 2, 1]
+
+export func permissionBits() number[] { return BITS }
+
+export func hasBit(mode: number, bit: number) bool { return (mode - mode % bit) / bit % 2 == 1 }
+
+export func setBit(mode: number, bit: number, on: bool) number { return hasBit(mode, bit) == on ? mode : on ? mode + bit : mode - bit }
+
+export func nameProblem(name: string) string {
+    if name == "" || name == "." || name == ".." { return "Enter a name" }
+    return contains(name, "/") ? "A name cannot contain /" : ""
+}
+
+export func isAbsolute(path: string) bool { return startsWith(path, "/") }
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func some() Json[] {
+        return [Json { key: "/b.txt", name: "b.txt" }, Json { key: "/Logs", name: "Logs", isDirectory: true }, Json { key: "/a.log", name: "a.log" }]
+    }
+
+    [test]
+    func paths_are_tidied() {
+        assertEq(cleanPath("var//log/"), "/var/log")
+        assertEq(cleanPath("/"), "/")
+        assertEq(parentOf("/var/log"), "/var")
+        assertEq(parentOf("/var"), "/")
+        assertEq(inFolder("/", "x") + inFolder("/a", "x"), "/x/a/x")
+    }
+
+    [test]
+    func folders_come_first_and_the_filter_ignores_case() {
+        assertEq(shownEntries(some(), "")[0].text("name"), "Logs")
+        assertEq(shownEntries(some(), "LOG").length, 2)
+        assertEq(countLine(some(), ""), "1 folder, 2 files")
+        assertEq(countLine([], ""), "Empty")
+        assertEq(countLine([some()[0]], "b"), "1 match")
+    }
+
+    [test]
+    func shift_picks_a_range_and_takes_it_away_again() {
+        rows := shownEntries(some(), "")
+        one := togglePick(rows, [], 0, -1, false)
+        all := togglePick(rows, one, 2, 0, true)
+        assert(allPicked(rows, all), "all three")
+        assertEq(togglePick(rows, all, 1, 2, true).length, 1)
+        assert(!allPicked([], []), "nothing to pick")
+    }
+
+    [test]
+    func permissions_are_written_in_octal() {
+        assertEq(octal(493), "755")
+        assertEq(octal(0), "000")
+        assertEq(readOctal("0755"), 493)
+        assertEq(readOctal("644"), 420)
+        assertEq(readOctal("888"), -1)
+        assertEq(readOctal("7"), -1)
+        assert(hasBit(493, 64) && !hasBit(420, 64), "the owner may run it")
+        assertEq(octal(setBit(420, 64, true)), "744")
+        assertEq(octal(setBit(2541, 1, false)), "4754")
+    }
+}

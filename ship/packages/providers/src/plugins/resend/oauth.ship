@@ -1,0 +1,38 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+// Name the account after the team's first verified sending domain, e.g. "Resend (example.com)".
+export func completeResendOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    accessToken := tokens.text("accessToken")
+    if accessToken == "" { return Json {} }
+    res := typedRestRequest(Json {
+        vendor: "Resend",
+        url: "https://api.resend.com/domains?limit=100",
+        errorPath: "/domains",
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + accessToken,
+            Accept: "application/json"
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") { return Json {} }
+    domains := res.get("body").rows("data")
+
+    var verifiedName = ""
+    var fallbackName = ""
+    for d in domains {
+        dName := d.text("name")
+        if dName == "" { continue }
+        if fallbackName == "" { fallbackName = dName }
+        if d.text("status") == "verified" && verifiedName == "" {
+            verifiedName = dName
+        }
+    }
+    picked := verifiedName != "" ? verifiedName : fallbackName
+    if picked != "" {
+        return Json { accountName: "Resend (" + picked + ")" }
+    }
+    return Json {}
+}

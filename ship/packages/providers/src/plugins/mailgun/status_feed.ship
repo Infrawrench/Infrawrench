@@ -1,0 +1,50 @@
+import { jsonValue } from "std/json"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func mailgunStatusPageUrl() string {
+    return "https://status.mailgun.com"
+}
+
+export func mapMailgunComponent(name: string) Json {
+    if name == "API" {
+        return Json { services: ["API"], providerWide: true }
+    }
+    if name == "SMTP" {
+        return Json { services: ["SMTP"], providerWide: true }
+    }
+    if name == "Outbound Delivery" {
+        return Json { services: ["Outbound Delivery"], providerWide: true }
+    }
+    if name == "Email Services" {
+        return Json { services: ["Email Services"], providerWide: true }
+    }
+    if name == "Inbound email processing" {
+        return Json {
+            services: ["Inbound email processing"],
+            resourceTypes: ["mailgun-route", "mailgun-mailing-list"]
+        }
+    }
+    if name == "Events & Logs" {
+        return Json {
+            services: ["Events & Logs"],
+            resourceTypes: ["mailgun-webhook", "mailgun-account-webhook"]
+        }
+    }
+    if name == "Stats and Analytics" {
+        return Json {
+            services: ["Stats and Analytics"],
+            resourceTypes: ["mailgun-account", "mailgun-domain", "mailgun-tag"]
+        }
+    }
+    if name == "Control Panel" {
+        return Json {
+            services: ["Control Panel"],
+            resourceTypes: ["mailgun-account"]
+        }
+    }
+    return jsonValue(null)
+}
+
+export func parseMailgunStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, mailgunStatusPageUrl(), mapMailgunComponent)
+}

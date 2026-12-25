@@ -1,0 +1,376 @@
+import { jsonValue } from "std/json"
+import { split, substring, trim } from "std/str"
+import { abs, finite, round, parseNumber } from "std/math"
+import { isoFromMillis, now, utcMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { fastlyCursorPaged, fastlyFetch, isPermissionStatus } from "./api"
+
+export func billingSetupErrorMessage() string {
+    return "Fastly refused the billing request. Invoices need a token with the global or global:read scope, created by a user with the Billing or Superuser role. Update the account's credentials."
+}
+
+export func toNum(val: Json) number {
+    if !val.present() || val.kind() == "null" { return 0 }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? n : 0
+    }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+export func monthStartOf(iso: string) string {
+    if iso == "" { return "" }
+    ms := isoMillis(iso)
+    if finite(ms) {
+        utcIso := isoFromMillis(ms)
+        if utcIso != "" { return substring(utcIso, 0, 7) + "-01" }
+    }
+    if testPattern("^\\d{4}-\\d{2}", "", iso) {
+        return substring(iso, 0, 7) + "-01"
+    }
+    return ""
+}
+
+export func addMonths(monthStart: string, delta: number) string {
+    parts := split(monthStart, "-")
+    if parts.length < 2 { return monthStart }
+    year := parseNumber(parts[0])
+    month := parseNumber(parts[1])
+    if !finite(year) || !finite(month) { return monthStart }
+    ms := utcMillis(year, month + delta, 1)
+    iso := isoFromMillis(ms)
+    return iso != "" ? substring(iso, 0, 10) : monthStart
+}
+
+export func periodStartsInRange(costRange: Json) string[] {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    if fromDate == "" || toDate == "" { return [] }
+    var cursor = substring(fromDate, 0, 7) + "-01"
+    if cursor < fromDate {
+        cursor = addMonths(cursor, 1)
+    }
+    var out: string[] = []
+    var guard = 0
+    for cursor <= toDate && guard < 1200 {
+        out.push(cursor)
+        cursor = addMonths(cursor, 1)
+        guard = guard + 1
+    }
+    return out
+}
+
+export func chargeTypeOf(line: Json) string {
+    amount := toNum(line.get("amount"))
+    if trim(line.text("credit_coupon_code")) != "" || amount < 0 {
+        return "credit"
+    }
+    text := line.text("product_line") + " " + line.text("product_group") + " " + line.text("product_name") + " " + line.text("description")
+    if testPattern("\\btax(?:es)?\\b|\\bvat\\b", "i", text) { return "tax" }
+    if testPattern("\\bsupport\\b", "i", text) { return "support" }
+    return "usage"
+}
+
+export func productOf(line: Json) string {
+    if trim(line.text("product_name")) != "" { return trim(line.text("product_name")) }
+    if trim(line.text("product_group")) != "" { return trim(line.text("product_group")) }
+    if trim(line.text("description")) != "" { return trim(line.text("description")) }
+    return "Other"
+}
+
+export func linesToRows(lines: Json[], date: string, currency: string) Json[] {
+    buckets := dict<Json>()
+    var order: string[] = []
+    for line in lines {
+        amount := toNum(line.get("amount"))
+        if amount == 0 { continue }
+        service := productOf(line)
+        region := trim(line.text("region"))
+        productLine := trim(line.text("product_line"))
+        productGroup := trim(line.text("product_group"))
+        chargeType := chargeTypeOf(line)
+        unit := trim(line.text("usage_type"))
+        units := toNum(line.get("units"))
+        key := service + "\u0000" + region + "\u0000" + productLine + "\u0000" + productGroup + "\u0000" + chargeType
+        if buckets.has(key) {
+            prev := buckets.getOr(key, Json {})
+            sameUnit := prev.flag("unitValid") && prev.text("unit") == unit
+            buckets.put(key, Json {
+                service,
+                region,
+                productLine,
+                productGroup,
+                chargeType,
+                amount: prev.num("amount") + amount,
+                units: prev.num("units") + units,
+                unit: sameUnit ? unit : "",
+                unitValid: sameUnit
+            })
+        } else {
+            order.push(key)
+            buckets.put(key, Json {
+                service,
+                region,
+                productLine,
+                productGroup,
+                chargeType,
+                amount,
+                units,
+                unit,
+                unitValid: true
+            })
+        }
+    }
+
+    var rows: Json[] = []
+    for key in order {
+        b := buckets.getOr(key, Json {})
+        amt := b.num("amount")
+        if abs(amt) < 0.000000001 { continue }
+        var row = Json {
+            date,
+            service: b.text("service"),
+            region: b.text("region"),
+            currency,
+            amount: round(amt * 1000000) / 1000000
+        }
+        if b.flag("unitValid") && b.text("unit") != "" && b.num("units") > 0 {
+            row = row.set("usageAmount", jsonValue(b.num("units"))).set("usageUnit", jsonValue(b.text("unit")))
+        }
+        ct := b.text("chargeType")
+        if ct != "usage" {
+            row = row.set("chargeType", jsonValue(ct))
+        }
+        var tags = Json {}
+        if b.text("productLine") != "" { tags = tags.set("productLine", jsonValue(b.text("productLine"))) }
+        if b.text("productGroup") != "" { tags = tags.set("productGroup", jsonValue(b.text("productGroup"))) }
+        if tags.keys().length > 0 {
+            row = row.set("tags", tags)
+        }
+        rows.push(row)
+    }
+    return rows
+}
+
+func guardBillingError(res: Json) Json {
+    if isPermissionStatus(res.num("status")) {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            isSetupError: true,
+            error: billingSetupErrorMessage()
+        }
+    }
+    return res
+}
+
+export func listInvoices(ctx: Json, fromMonth: string, toMonth: string, httpService: HttpHostServices) Json {
+    res := fastlyCursorPaged(ctx, "/billing/v3/invoices", Json {
+        billing_start_date: fromMonth,
+        billing_end_date: addMonths(toMonth, 1)
+    }, 200, 100, httpService)
+    if !res.flag("ok") { return res }
+    var filtered: Json[] = []
+    for inv in res.rows("items") {
+        m := monthStartOf(inv.text("billing_start_date"))
+        if m != "" && m >= fromMonth && m <= toMonth {
+            filtered.push(inv)
+        }
+    }
+    return Json { ok: true, items: filtered }
+}
+
+export func getMonthToDate(ctx: Json, httpService: HttpHostServices) Json {
+    res := fastlyFetch(ctx, "/billing/v3/invoices/month-to-date", Json {}, httpService)
+    if !res.flag("ok") { return res }
+    data := res.get("data")
+    return Json { ok: true, data: data.kind() == "object" ? data : Json {} }
+}
+
+func latestCurrency(ctx: Json, httpService: HttpHostServices) Json {
+    res := fastlyFetch(ctx, "/billing/v3/invoices", Json { query: Json { limit: 1 } }, httpService)
+    if !res.flag("ok") { return res }
+    items := res.get("data").rows("data")
+    ccy := items.length > 0 && items[0].text("currency_code") != "" ? items[0].text("currency_code") : "USD"
+    return Json { ok: true, currency: ccy }
+}
+
+export func currentMonthStart(nowMs: number) string {
+    ms := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    iso := isoFromMillis(ms)
+    return iso != "" ? substring(iso, 0, 7) + "-01" : ""
+}
+
+func mergeRows(rows: Json[]) Json[] {
+    byKey := dict<Json>()
+    var order: string[] = []
+    for r in rows {
+        tags := r.get("tags")
+        ct := r.text("chargeType") != "" ? r.text("chargeType") : "usage"
+        key := r.text("date") + "\u0000" + r.text("service") + "\u0000" + r.text("region") + "\u0000" + r.text("currency") + "\u0000" + ct + "\u0000" + tags.text("productLine") + "\u0000" + tags.text("productGroup")
+        if !byKey.has(key) {
+            order.push(key)
+            byKey.put(key, r)
+        } else {
+            prev := byKey.getOr(key, Json {})
+            var next = prev.set("amount", jsonValue(round((prev.num("amount") + r.num("amount")) * 1000000) / 1000000))
+            prevUnit := prev.text("usageUnit")
+            if prevUnit != "" && prevUnit == r.text("usageUnit") {
+                next = next.set("usageAmount", jsonValue(prev.num("usageAmount") + r.num("usageAmount")))
+            } else {
+                next = next.dropKey("usageAmount").dropKey("usageUnit")
+            }
+            byKey.put(key, next)
+        }
+    }
+    var out: Json[] = []
+    for key in order { out.push(byKey.getOr(key, Json {})) }
+    return out
+}
+
+export func fetchFastlyCostData(ctx: Json, costRange: Json, nowMs: number, httpService: HttpHostServices) Json {
+    periods := periodStartsInRange(costRange)
+    if periods.length == 0 { return Json { ok: true, rows: [] } }
+    current := currentMonthStart(nowMs)
+    var closed: string[] = []
+    var wantCurrent = false
+    for p in periods {
+        if p < current { closed.push(p) }
+        if p == current { wantCurrent = true }
+    }
+
+    var rows: Json[] = []
+    var currency = ""
+    if closed.length > 0 {
+        invRes := listInvoices(ctx, closed[0], closed[closed.length - 1], httpService)
+        if !invRes.flag("ok") { return guardBillingError(invRes) }
+        for inv in invRes.rows("items") {
+            month := monthStartOf(inv.text("billing_start_date"))
+            if !includes(closed, month) { continue }
+            invCcy := inv.text("currency_code")
+            if currency == "" && invCcy != "" { currency = invCcy }
+            for row in linesToRows(inv.rows("transaction_line_items"), month, invCcy != "" ? invCcy : "USD") {
+                rows.push(row)
+            }
+        }
+    }
+    if wantCurrent {
+        mtdRes := getMonthToDate(ctx, httpService)
+        if !mtdRes.flag("ok") { return guardBillingError(mtdRes) }
+        var ccy = currency
+        if ccy == "" {
+            ccyRes := latestCurrency(ctx, httpService)
+            if !ccyRes.flag("ok") { return guardBillingError(ccyRes) }
+            ccy = ccyRes.text("currency")
+        }
+        mtd := mtdRes.get("data")
+        for row in linesToRows(mtd.rows("transaction_line_items"), current, ccy) {
+            rows.push(row)
+        }
+    }
+    return Json { ok: true, rows: mergeRows(rows) }
+}
+
+export func fetchUsageMetrics(ctx: Json, month: string, httpService: HttpHostServices) Json {
+    ym := substring(month, 0, 7)
+    res := fastlyFetch(ctx, "/billing/v3/usage-metrics", Json {
+        query: Json { start_month: ym, end_month: ym }
+    }, httpService)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for u in res.get("data").rows("data") {
+        qty := toNum(u.get("quantity"))
+        if qty == 0 { continue }
+        unitVal := u.text("unit")
+        cleanUnit := unitVal != "" && unitVal != "unit" ? unitVal : ""
+        out.push(Json {
+            productId: u.text("product_id"),
+            name: u.text("name") != "" ? u.text("name") : u.text("usage_type"),
+            region: u.text("region"),
+            unit: cleanUnit,
+            quantity: qty
+        })
+    }
+    ordered := sorted(out, (a: Json, b: Json) => {
+        c1 := compareText(a.text("productId"), b.text("productId"))
+        return c1 != 0 ? c1 : compareText(a.text("name"), b.text("name"))
+    })
+    return Json { ok: true, items: ordered }
+}
+
+export func productTotals(lines: Json[]) Json[] {
+    totals := dict<Json>()
+    var keys: string[] = []
+    for line in lines {
+        amount := toNum(line.get("amount"))
+        if amount == 0 { continue }
+        product := productOf(line)
+        productLine := trim(line.text("product_line"))
+        key := product + "\u0000" + productLine
+        if totals.has(key) {
+            prev := totals.getOr(key, Json {})
+            totals.put(key, prev.set("amount", jsonValue(prev.num("amount") + amount)))
+        } else {
+            keys.push(key)
+            totals.put(key, Json { product, productLine, amount })
+        }
+    }
+    var out: Json[] = []
+    for key in keys {
+        t := totals.getOr(key, Json {})
+        out.push(t.set("amount", jsonValue(round(t.num("amount") * 100) / 100)))
+    }
+    return sorted(out, (a: Json, b: Json) => b.num("amount") - a.num("amount"))
+}
+
+export func fetchFastlyBillingSummary(ctx: Json, nowMs: number, httpService: HttpHostServices) Json {
+    current := currentMonthStart(nowMs)
+    mtdRes := getMonthToDate(ctx, httpService)
+    if !mtdRes.flag("ok") { return mtdRes }
+    invRes := listInvoices(ctx, addMonths(current, -12), addMonths(current, -1), httpService)
+    if !invRes.flag("ok") { return invRes }
+    usageRes := fetchUsageMetrics(ctx, current, httpService)
+    var usage: Json[] = []
+    if usageRes.flag("ok") { usage = usageRes.rows("items") }
+
+    orderedInvoices := sorted(invRes.rows("items"), (a: Json, b: Json) => compareText(b.text("billing_start_date"), a.text("billing_start_date")))
+    currency := orderedInvoices.length > 0 && orderedInvoices[0].text("currency_code") != "" ? orderedInvoices[0].text("currency_code") : "USD"
+    mtd := mtdRes.get("data")
+    lines := mtd.rows("transaction_line_items")
+    var lineSum = 0
+    for l in lines { lineSum = lineSum + toNum(l.get("amount")) }
+
+    mtdAmtVal := mtd.get("monthly_transaction_amount")
+    monthToDate := mtdAmtVal.present() && mtdAmtVal.kind() != "null" ? toNum(mtdAmtVal) : round(lineSum * 100) / 100
+
+    var invSummaries: Json[] = []
+    for inv in orderedInvoices {
+        posted := inv.text("invoice_posted_on")
+        invCcy := inv.text("currency_code") != "" ? inv.text("currency_code") : currency
+        invSummaries.push(Json {
+            invoiceId: inv.text("invoice_id"),
+            month: substring(monthStartOf(inv.text("billing_start_date")), 0, 7),
+            total: toNum(inv.get("monthly_transaction_amount")),
+            currency: invCcy,
+            postedOn: posted != "" ? substring(posted, 0, 10) : "",
+            statementNumber: inv.text("statement_number")
+        })
+    }
+
+    return Json {
+        ok: true,
+        summary: Json {
+            currency,
+            monthToDate,
+            monthToDateByProduct: productTotals(lines),
+            invoices: invSummaries,
+            usage
+        }
+    }
+}

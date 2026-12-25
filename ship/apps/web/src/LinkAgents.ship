@@ -1,0 +1,164 @@
+import { filter, includes } from "std/collections"
+import { currentPath, queryParam } from "std/router"
+import { ScopeChoices } from "@infrawrench/ship-ui/components/agents/Scopes"
+import { apiKeyScopes } from "@infrawrench/ship-ui/components/settings/keys/permissions"
+import { strings } from "@infrawrench/ship-ui/components/records"
+import { ask, checkSignedIn } from "./cloud"
+import { CodeForm, Mistake, primaryClass } from "./parts"
+
+// The permissions someone may pass on, under the same names as for an API key.
+// The server leaves out what no agent may hold.
+func scopeGroups(grantable: string[]) Json[] {
+    var groups: Json[] = []
+    for group in apiKeyScopes() {
+        scopes := filter(group.rows("scopes"), (scope: Json) => includes(grantable, scope.text("value")))
+        if scopes.length > 0 { groups.push(Json { title: group.text("title"), scopes }) }
+    }
+    return groups
+}
+
+func scopesIn(groups: Json[]) string[] {
+    var out: string[] = []
+    for group in groups { for scope in group.rows("scopes") { out.push(scope.text("value")) } }
+    return out
+}
+
+func organizationIn(found: Json, id: string) Json {
+    for org in found.rows("organizations") { if org.text("id") == id { return org } }
+    return Json {}
+}
+
+// What starts out ticked: what the platform asked for, as far as this person
+// can grant it there.
+func offered(found: Json, orgId: string) string[] {
+    may := strings(organizationIn(found, orgId).rows("grantableScopes"))
+    return filter(strings(found.rows("requestedScopes")), (scope: string) => includes(may, scope))
+}
+
+export func LinkAgentsPage() {
+    asked := queryParam(currentPath(), "code")
+    var started = false
+    var code = asked
+    var found = Json {}
+    var orgId = ""
+    var scopes: string[] = []
+    var busy = false
+    var problem = ""
+    var decided = ""
+    lookUp := () => {
+        busy = true
+        problem = ""
+        spawn (() => {
+            answer := ask("POST", "/api/agent-links/requests/lookup", Json { code })
+            busy = false
+            problem = answer.problem
+            if answer.problem != "" { return }
+            for org in answer.data.rows("organizations") {
+                if org.flag("canApprove") {
+                    orgId = org.text("id")
+                    scopes = offered(answer.data, orgId)
+                    break
+                }
+            }
+            found = answer.data
+        })()
+    }
+    if !started {
+        started = true
+        spawn (() => { checkSignedIn() })()
+        // Looked up, but never approved, by opening a link.
+        if asked != "" { lookUp() }
+    }
+    decide := (approve: bool) => {
+        busy = true
+        problem = ""
+        body := approve ? Json { code, organizationId: orgId, scopes } : Json { code }
+        spawn (() => {
+            answer := ask("POST", "/api/agent-links/requests/" + (approve ? "approve" : "deny"), body)
+            problem = answer.problem
+            if answer.problem == "" { decided = approve ? "approved" : "denied" }
+            busy = false
+        })()
+    }
+    approvable := filter(found.rows("organizations"), (org: Json) => org.flag("canApprove"))
+    groups := scopeGroups(strings(organizationIn(found, orgId).rows("grantableScopes")))
+    every := scopesIn(groups)
+    all := every.length > 0 && filter(every, (scope: string) => !includes(scopes, scope)).length == 0
+    return (
+        <div class="flex min-h-screen items-center justify-center bg-surface text-on-surface py-10">
+            <div class="w-full max-w-lg px-6">
+                {decided != "" ? (
+                    <div>
+                        <h1 class="text-2xl font-bold mb-2">{decided == "approved" ? "Platform connected" : "Request denied"}</h1>
+                        <p class="text-sm text-on-surface-tertiary">{decided == "approved"
+                            ? "You can close this tab. Agents it creates appear in Settings → Agent Credentials, where you can edit or revoke them."
+                            : "Nothing was connected. You can close this tab."}</p>
+                    </div>
+                ) : found.text("platform") == "" ? (
+                    <CodeForm id="link-code" title="Connect a platform" about="A platform such as Nibblets wants to create agents in your organization. Enter the code it showed you."
+                        code={code} busy={busy} problem={problem} edit={(typed: string) => { code = typed }} send={() => { lookUp() }} />
+                ) : (
+                    <div>
+                        <h1 class="text-2xl font-bold mb-2">{found.text("label")}</h1>
+                        <p class="text-sm text-on-surface-tertiary mb-4">
+                            <span class="font-mono">{found.text("platform")}</span>
+                            {" wants to create agents in an organization of yours. Each agent gets its own credential and can never do more than what you allow here, or more than you can do yourself."}
+                        </p>
+                        <p class="text-xs text-on-surface-tertiary mb-2">The platform and name above are what the requester sent. Infrawrench has not checked them.</p>
+                        <p class="text-sm text-warning mb-6">Only approve a code you started yourself, just now. If someone sent you this link, deny it.</p>
+                        {approvable.length == 0 ? (
+                            <p class="text-sm text-on-surface-tertiary mb-6">You need permission to invite people in an organization to connect a platform to it. Ask an administrator.</p>
+                        ) : (
+                            <div>
+                                <label htmlFor="link-org" class="block text-xs text-on-surface-secondary mb-2">Organization</label>
+                                <select id="link-org" value={orgId} onChange={(id: string) => { orgId = id; scopes = offered(found, id) }}
+                                    class="w-full px-3 py-2 mb-6 bg-surface-raised border border-outline rounded-lg text-on-surface text-sm">
+                                    {approvable.map((org) => (<option value={org.text("id")}>{org.text("name")}</option>))}
+                                </select>
+                                <div class="flex items-center justify-between gap-3 mb-2">
+                                    <p class="text-xs text-on-surface-secondary">The most this platform may ever grant its agents</p>
+                                    {every.length > 0 ? (
+                                        <button type="button" disabled={busy} onClick={() => { scopes = all ? [] : every }}
+                                            class="text-xs text-accent underline underline-offset-2 whitespace-nowrap disabled:opacity-50">{all ? "Clear all" : "Select all"}</button>
+                                    ) : null}
+                                </div>
+                                <div id="link-scopes" class="mb-6 max-h-80 overflow-y-auto pr-2">
+                                    <ScopeChoices groups={groups} selected={scopes} columns={2} disabled={busy} toggle={(id: string) => {
+                                        var next = filter(scopes, (scope: string) => scope != id)
+                                        if next.length == scopes.length { next.push(id) }
+                                        scopes = next
+                                    }} />
+                                </div>
+                            </div>
+                        )}
+                        <Mistake problem={problem} />
+                        <div class="flex gap-3">
+                            {approvable.length > 0 ? (
+                                <button type="button" disabled={busy || orgId == "" || scopes.length == 0} class={"flex-1 " + primaryClass()} onClick={() => { decide(true) }}>Approve</button>
+                            ) : null}
+                            <button type="button" disabled={busy} onClick={() => { decide(false) }}
+                                class="flex-1 px-4 py-3 text-sm font-medium border border-outline hover:bg-surface-raised disabled:opacity-50 rounded-lg transition-colors">Deny</button>
+                        </div>
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { join } from "std/str"
+
+    [test]
+    func only_what_can_be_granted_there_is_offered_and_ticked() {
+        found := Json { requestedScopes: ["costs:read", "resources:read", "billing:write"], organizations: [
+            Json { id: "a", grantableScopes: ["resources:read", "team:read"] }, Json { id: "b", grantableScopes: ["costs:read"] }
+        ] }
+        assertEq(join(offered(found, "a"), " "), "resources:read")
+        assertEq(join(offered(found, "b"), " "), "costs:read")
+        assertEq(offered(found, "c").length, 0)
+        assertEq(join(scopesIn(scopeGroups(["team:read", "resources:read", "apikeys:write"])), " "), "resources:read team:read")
+    }
+}

@@ -1,0 +1,116 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, len, substring, startsWith, replace, indexOf, toLower, stripPrefix } from "std/str"
+import { floor } from "std/math"
+import { fromBase64 } from "std/bytes"
+import { sha256Bytes } from "std/crypto"
+import { findMatches } from "std/regex"
+
+const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const HEX_CHARS = "0123456789abcdef"
+
+func hexNibble(ch: string) number {
+    if len(ch) != 1 { return -1 }
+    return indexOf(HEX_CHARS, toLower(ch))
+}
+
+func hexToUnpaddedBase64(hex: string) string {
+    n := len(hex)
+    if n == 0 || n % 2 != 0 { return "" }
+    var vals: number[] = []
+    var i = 0
+    for i + 1 < n {
+        hi := hexNibble(substring(hex, i, i + 1))
+        lo := hexNibble(substring(hex, i + 1, i + 2))
+        if hi < 0 || lo < 0 { return "" }
+        vals.push(hi * 16 + lo)
+        i = i + 2
+    }
+    var out = ""
+    var j = 0
+    total := vals.length
+    for j < total {
+        b0 := vals[j]
+        has1 := j + 1 < total
+        has2 := j + 2 < total
+        b1 := has1 ? vals[j + 1] : 0
+        b2 := has2 ? vals[j + 2] : 0
+        c0 := floor(b0 / 4)
+        c1 := (b0 % 4) * 16 + floor(b1 / 16)
+        c2 := (b1 % 16) * 4 + floor(b2 / 64)
+        c3 := b2 % 64
+        out = out + substring(B64_CHARS, c0, c0 + 1) + substring(B64_CHARS, c1, c1 + 1)
+        if has1 { out = out + substring(B64_CHARS, c2, c2 + 1) }
+        if has2 { out = out + substring(B64_CHARS, c3, c3 + 1) }
+        j = j + 3
+    }
+    return out
+}
+
+// Parse authorized_keys lines (string or string[]) into { line, type, blob, comment }.
+export func parseSshKeys(lines: Json) Json[] {
+    var rawEntries: string[] = []
+    if lines.kind() == "string" {
+        normalized := replace(lines.asText(), "\r\n", "\n")
+        rawEntries = split(normalized, "\n")
+    } else if lines.kind() == "array" {
+        for item in lines.list() {
+            if item.kind() == "string" {
+                rawEntries.push(item.asText())
+            }
+        }
+    }
+    var out: Json[] = []
+    pattern := "^(?:\\S+\\s+)?((?:ssh|ecdsa|sk)-[A-Za-z0-9@.-]+)\\s+([A-Za-z0-9+/=]+)(?:\\s+(.*))?$"
+    for raw in rawEntries {
+        line := trim(raw)
+        if line == "" || startsWith(line, "#") { continue }
+        matches := findMatches(pattern, "", line).list()
+        if matches.length == 0 { continue }
+        caps := matches[0].list()
+        if caps.length < 3 { continue }
+        keyType := caps[1].asText()
+        blob := caps[2].asText()
+        comment := caps.length > 3 ? trim(caps[3].asText()) : ""
+        out.push(Json {
+            line,
+            "type": keyType,
+            blob,
+            comment
+        })
+    }
+    return out
+}
+
+// OpenSSH-style SHA256:<unpadded base64> fingerprint of a key blob.
+export func sshFingerprint(blob: string) string {
+    bytes := fromBase64(blob)
+    if !bytes.present() {
+        short := len(blob) > 12 ? substring(blob, 0, 12) : blob
+        return "SHA256:invalid-" + short
+    }
+    digestHex := sha256Bytes(bytes)
+    if digestHex == "" {
+        short := len(blob) > 12 ? substring(blob, 0, 12) : blob
+        return "SHA256:invalid-" + short
+    }
+    return "SHA256:" + hexToUnpaddedBase64(digestHex)
+}
+
+// URL-safe externalId for a fingerprint (SHA256:abc+/ -> sha256-abc-_).
+export func fingerprintId(fingerprint: string) string {
+    var out = startsWith(fingerprint, "SHA256:") ? "sha256-" + stripPrefix(fingerprint, "SHA256:") : fingerprint
+    out = replace(out, "+", "-")
+    return replace(out, "/", "_")
+}
+
+// A key as the API takes it: "<type> <base64-key> [comment]".
+export func sshKeyLine(key: Json) string {
+    var parts: string[] = []
+    kType := key.text("type")
+    blob := key.text("blob")
+    comment := key.text("comment")
+    if kType != "" { parts.push(kType) }
+    if blob != "" { parts.push(blob) }
+    if comment != "" { parts.push(comment) }
+    return join(parts, " ")
+}

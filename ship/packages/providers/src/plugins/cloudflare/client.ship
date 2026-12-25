@@ -1,0 +1,1005 @@
+import { jsonValue } from "std/json"
+import {
+    len, substring, startsWith, contains, indexOf, toLower
+} from "std/str"
+import { dict, includes } from "std/collections"
+import { testPattern } from "std/regex"
+import {
+    aiSetupProblem,
+    oauthCredentialKey,
+    reportUnreadListPart,
+    parseOpenAiSseChunks
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply, HostServices, PluginClient, httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import {
+    createCfApiState, cfBaseUrl, cfToken, cfRawHttp,
+    getAccountId, isScopeRefusal, formatCfErrorObj,
+    sliceAfterSecondColon, typeFromResourceId, lastColonSegment,
+    strVal, numVal, formatFixed1
+} from "./api"
+import { lendCloudflareToken } from "./ci_credential"
+import { runCloudflarePreflight } from "./preflight"
+import {
+    listZones, getZone, createZone, deleteZone,
+    setZoneDnssec, purgeZoneCacheEverything, getZoneManifest, applyZoneManifest,
+    listAllDnsRecords, listDnsRecordsForZone, getDnsRecord, createDnsRecord, updateDnsRecord, deleteDnsRecord,
+    listWorkers, createWorker, deleteWorker, getWorkerManifest, applyWorkerManifest,
+    enrichWorkerDetail, fetchWorkerLogs,
+    listAllWorkerRoutes, createWorkerRoute, deleteWorkerRoute,
+    parseR2BucketRef, r2S3Endpoint, listR2Buckets, getR2Bucket, createR2Bucket, editR2Bucket,
+    getR2DevDomain, setR2DevDomain, deleteR2Bucket,
+    listR2StorageObjects, deleteR2StorageObject, uploadR2StorageObject, makeR2StorageFolder,
+    listKVNamespaces, createKVNamespace, deleteKVNamespace,
+    listKVKeys, getKVValue, putKVValue, deleteKVKey,
+    listD1Databases, getD1Database, createD1Database, deleteD1Database, executeD1Query, introspectD1Database,
+    listQueues, getQueue, createQueue, deleteQueue, listQueueConsumers, publishQueueMessage
+} from "./clients_core"
+import {
+    listTunnels, createTunnel, deleteTunnel, getTunnelToken, setTunnelIngress, exportTunnelCredential,
+    listAllSSLCertificates, createSSLCertificate, deleteSSLCertificate,
+    listAllPageRules, createPageRule, editPageRule, deletePageRule,
+    listAllFirewallRules, createFirewallRule, editFirewallRule, deleteFirewallRule,
+    listAllPhaseRules, createPhaseRule, editPhaseRule, deletePhaseRule,
+    listAllIpAccessRules, createIpAccessRule, editIpAccessRule, deleteIpAccessRule,
+    listAccessApplications, createAccessApplication, editAccessApplication, deleteAccessApplication,
+    listAllAccessPolicies, createAccessPolicy, editAccessPolicy,
+    listAllLoadBalancers, createLoadBalancer, editLoadBalancer, deleteLoadBalancer,
+    listAllCustomHostnames, createCustomHostname, editCustomHostname, deleteCustomHostname,
+    listHyperdrives, createHyperdrive, editHyperdrive, deleteHyperdrive,
+    listAllEmailRoutingRules, createEmailRoutingRule, editEmailRoutingRule,
+    listAllWaitingRooms, createWaitingRoom, editWaitingRoom, deleteWaitingRoom,
+    listAllSpectrumApplications, createSpectrumApplication, editSpectrumApplication, deleteSpectrumApplication,
+    listAllLogpushJobs, createLogpushJob, editLogpushJob, deleteLogpushJob,
+    listAllHealthchecks, createHealthcheck, editHealthcheck, deleteHealthcheck,
+    listNotificationPolicies, createNotificationPolicy, editNotificationPolicy, deleteNotificationPolicy,
+    listTurnstileWidgets, createTurnstileWidget, editTurnstileWidget, getTurnstileWidgetSecret, deleteTurnstileWidget
+} from "./clients_edge"
+import {
+    listWorkersAiModels, listTextGenerationModelNames,
+    listVectorizeIndexes, createVectorizeIndex, deleteVectorizeIndex,
+    listAiGateways, getAiGateway, createAiGateway, editAiGateway, deleteAiGateway,
+    listAiSearchInstances, deleteAiSearchInstance,
+    listDurableObjectNamespaces, listDurableObjectInstances,
+    workflowInstanceActions, listWorkflows, getWorkflow, deleteWorkflow,
+    listRecentWorkflowInstances, triggerWorkflowInstance, changeWorkflowInstanceStatus,
+    listStoreSecrets, createStoreSecret, editStoreSecret, deleteStoreSecret, getSecretsQuota
+} from "./clients_ai_compute"
+import {
+    isDataPlatformType,
+    listBasinStreams, getBasinStream, createBasinStream, editBasinStream, deleteBasinStream,
+    listBasinSinks, getBasinSink, createBasinSink, deleteBasinSink,
+    listBasinPipelines, getBasinPipeline, createBasinPipeline, deleteBasinPipeline,
+    listBasinCatalogs, getBasinCatalog, enableBasinCatalog, editBasinCatalog, disableBasinCatalog,
+    listBasinTables, getBasinTable, editBasinTable, parseTableExternalId, runBasinSql, introspectBasinCatalog,
+    listAnalyticsEngineDatasets, executeAnalyticsEngineQuery, introspectAnalyticsEngine
+} from "./clients_data_platform"
+import {
+    fetchCloudflareCostData,
+    listCloudflareAiRequestLogLocations,
+    fetchCloudflareAiRequestLogs
+} from "./cost_ai_logs"
+import { fetchCloudflareMetricSeries } from "./metrics"
+import { getCloudflareCreateConfig } from "./create_configs"
+import { renderCloudflareDetail, renderCloudflareSidebarItem } from "./detail_renderers"
+
+export func createCloudflareClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiToken := credentials.text("apiToken")
+    if apiToken == "" {
+        return null
+    }
+    httpService := httpOf(services)
+    isOAuth := credentials.get(oauthCredentialKey()).present() && credentials.text(oauthCredentialKey()) != ""
+    state := createCfApiState(apiToken)
+
+    listResourcesRaw := (typeId: string, accountId: string) => {
+        if typeId == "basin-pipeline" { return listBasinPipelines(state, httpService, accountId) }
+        if typeId == "basin-stream" { return listBasinStreams(state, httpService, accountId) }
+        if typeId == "basin-sink" { return listBasinSinks(state, httpService, accountId) }
+        if typeId == "basin-catalog" { return listBasinCatalogs(state, httpService, accountId) }
+        if typeId == "basin-table" { return listBasinTables(state, httpService, accountId) }
+        if typeId == "analytics-engine-dataset" { return listAnalyticsEngineDatasets(state, httpService, accountId) }
+        if typeId == "zone" { return listZones(state, httpService, accountId) }
+        if typeId == "dns-record" { return listAllDnsRecords(state, httpService, accountId) }
+        if typeId == "worker" { return listWorkers(state, httpService, accountId) }
+        if typeId == "r2-bucket" { return listR2Buckets(state, httpService, accountId) }
+        if typeId == "kv-namespace" { return listKVNamespaces(state, httpService, accountId) }
+        if typeId == "d1-database" { return listD1Databases(state, httpService, accountId) }
+        if typeId == "queue" { return listQueues(state, httpService, accountId) }
+        if typeId == "tunnel" { return listTunnels(state, httpService, accountId) }
+        if typeId == "ssl-certificate" { return listAllSSLCertificates(state, httpService, accountId) }
+        if typeId == "page-rule" { return listAllPageRules(state, httpService, accountId) }
+        if typeId == "firewall-rule" { return listAllFirewallRules(state, httpService, accountId) }
+        if typeId == "access-application" { return listAccessApplications(state, httpService, accountId) }
+        if typeId == "load-balancer" { return listAllLoadBalancers(state, httpService, accountId) }
+        if typeId == "worker-route" { return listAllWorkerRoutes(state, httpService, accountId) }
+        if typeId == "custom-hostname" { return listAllCustomHostnames(state, httpService, accountId) }
+        if typeId == "hyperdrive" { return listHyperdrives(state, httpService, accountId) }
+        if typeId == "email-routing-rule" { return listAllEmailRoutingRules(state, httpService, accountId) }
+        if typeId == "waiting-room" { return listAllWaitingRooms(state, httpService, accountId) }
+        if typeId == "access-policy" { return listAllAccessPolicies(state, httpService, accountId) }
+        if typeId == "spectrum-application" { return listAllSpectrumApplications(state, httpService, accountId) }
+        if typeId == "logpush-job" { return listAllLogpushJobs(state, httpService, accountId) }
+        if typeId == "workers-ai-model" { return listWorkersAiModels(state, httpService, accountId) }
+        if typeId == "rate-limit-rule" || typeId == "redirect-rule" || typeId == "cache-rule" {
+            return listAllPhaseRules(state, httpService, accountId, typeId)
+        }
+        if typeId == "ip-access-rule" { return listAllIpAccessRules(state, httpService, accountId) }
+        if typeId == "turnstile-widget" { return listTurnstileWidgets(state, httpService, accountId) }
+        if typeId == "healthcheck" { return listAllHealthchecks(state, httpService, accountId) }
+        if typeId == "notification-policy" { return listNotificationPolicies(state, httpService, accountId) }
+        if typeId == "vectorize-index" { return listVectorizeIndexes(state, httpService, accountId) }
+        if typeId == "ai-gateway" { return listAiGateways(state, httpService, accountId) }
+        if typeId == "ai-search" { return listAiSearchInstances(state, httpService, accountId) }
+        if typeId == "durable-object-namespace" { return listDurableObjectNamespaces(state, httpService, accountId) }
+        if typeId == "workflow" { return listWorkflows(state, httpService, accountId) }
+        if typeId == "secrets-store-secret" { return listStoreSecrets(state, httpService, accountId) }
+        return Json { ok: false, error: "Cloudflare plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceRaw := (typeId: string, resourceId: string, accountId: string) => {
+        extId := sliceAfterSecondColon(resourceId)
+        if typeId == "basin-pipeline" { return getBasinPipeline(state, httpService, extId, accountId) }
+        if typeId == "basin-stream" { return getBasinStream(state, httpService, extId, accountId) }
+        if typeId == "basin-sink" { return getBasinSink(state, httpService, extId, accountId) }
+        if typeId == "basin-catalog" { return getBasinCatalog(state, httpService, extId, accountId) }
+        if typeId == "basin-table" { return getBasinTable(state, httpService, extId, accountId) }
+        if typeId == "analytics-engine-dataset" {
+            allRes := listAnalyticsEngineDatasets(state, httpService, accountId)
+            if !allRes.flag("ok") { return allRes }
+            for r in allRes.rows("items") {
+                if r.text("id") == resourceId { return Json { ok: true, item: r } }
+            }
+            return Json { ok: false, error: "Analytics Engine dataset \"" + extId + "\" not found" }
+        }
+        if typeId == "zone" { return getZone(state, httpService, extId, accountId) }
+        if typeId == "dns-record" { return getDnsRecord(state, httpService, extId, accountId) }
+        if typeId == "r2-bucket" { return getR2Bucket(state, httpService, extId, accountId) }
+        if typeId == "d1-database" { return getD1Database(state, httpService, extId, accountId) }
+        if typeId == "queue" {
+            qRes := getQueue(state, httpService, accountId, extId)
+            if !qRes.flag("ok") { return qRes }
+            q := qRes.get("item")
+            cRes := listQueueConsumers(state, httpService, extId)
+            consumers := cRes.flag("ok") ? cRes.rows("items") : []
+            outputs := q.get("resolvedOutputs").set("__consumers__", jsonValue(jsonValue(consumers).encode()))
+            return Json { ok: true, item: q.set("resolvedOutputs", outputs) }
+        }
+        if typeId == "ai-gateway" { return getAiGateway(state, httpService, extId, accountId) }
+        if typeId == "workflow" { return getWorkflow(state, httpService, extId, accountId) }
+
+        allRes := listResourcesRaw(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId { return Json { ok: true, item: r } }
+        }
+        return Json { ok: false, error: "Cloudflare plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    mergeCurrentFields := (typeId: string, resourceId: string, accountId: string, changed: Json) => {
+        curRes := getResourceRaw(typeId, resourceId, accountId)
+        if !curRes.flag("ok") { return curRes }
+        curFields := curRes.get("item").get("fields")
+        var merged = Json {}
+        if curFields.kind() == "object" {
+            for k in curFields.keys() {
+                v := curFields.get(k)
+                if v.present() && v.kind() != "null" {
+                    merged = merged.set(k, jsonValue(strVal(v)))
+                }
+            }
+        }
+        if changed.kind() == "object" {
+            for k in changed.keys() {
+                merged = merged.set(k, jsonValue(changed.text(k)))
+            }
+        }
+        return Json { ok: true, merged }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesRaw(typeId, accountId)
+        if !res.flag("ok") {
+            if !res.flag("incompleteList") && isScopeRefusal(state, httpService, res) {
+                if reportUnreadListPart(Json { idPrefixes: [""] }) {
+                    return ClientReply.Ok(jsonValue([]))
+                }
+            }
+            return ClientReply.Err(formatCfErrorObj(res), res.num("status"))
+        }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceRaw(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        res := getResourceRaw(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        resource := res.get("item")
+        fields := resource.get("fields")
+        outputs := resource.get("resolvedOutputs")
+        extId := resource.text("externalId")
+
+        if isDataPlatformType(typeId) {
+            if outputs.get(outputKey).kind() == "string" { return ClientReply.Ok(jsonValue(outputs.text(outputKey))) }
+            return ClientReply.Err("Cloudflare plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        }
+        if typeId == "zone" {
+            if outputKey == "zoneId" { return ClientReply.Ok(jsonValue(extId)) }
+            if outputKey == "nameservers" { return ClientReply.Ok(jsonValue(fields.text("nameservers"))) }
+        }
+        if typeId == "worker" && outputKey == "workerName" {
+            return ClientReply.Ok(jsonValue(extId != "" ? extId : fields.text("name")))
+        }
+        if typeId == "r2-bucket" {
+            if outputKey == "bucketName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+            if outputKey == "publicDevUrl" {
+                devRes := getR2DevDomain(state, httpService, fields.text("name"), fields.text("jurisdiction"))
+                if !devRes.flag("ok") { return ClientReply.Err(formatCfErrorObj(devRes), devRes.num("status")) }
+                return ClientReply.Ok(jsonValue(devRes.flag("enabled") && devRes.text("domain") != "" ? "https://" + devRes.text("domain") : ""))
+            }
+            if outputKey == "s3Endpoint" {
+                acctRes := getAccountId(state, httpService)
+                if !acctRes.flag("ok") { return ClientReply.Err(formatCfErrorObj(acctRes), acctRes.num("status")) }
+                return ClientReply.Ok(jsonValue(r2S3Endpoint(acctRes.text("accountId"), fields.text("jurisdiction"))))
+            }
+        }
+        if typeId == "kv-namespace" && outputKey == "namespaceId" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "d1-database" && outputKey == "databaseId" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "queue" {
+            if outputKey == "queueId" { return ClientReply.Ok(jsonValue(extId)) }
+            if outputKey == "queueName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+        }
+        if typeId == "tunnel" {
+            if outputKey == "tunnelId" { return ClientReply.Ok(jsonValue(extId)) }
+            if outputKey == "tunnelToken" {
+                tokRes := getTunnelToken(state, httpService, extId)
+                if !tokRes.flag("ok") { return ClientReply.Err(formatCfErrorObj(tokRes), tokRes.num("status")) }
+                return ClientReply.Ok(jsonValue(tokRes.text("text")))
+            }
+        }
+        if typeId == "access-application" && outputKey == "aud" { return ClientReply.Ok(jsonValue(outputs.text("aud"))) }
+        if typeId == "hyperdrive" && outputKey == "hyperdriveId" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "turnstile-widget" {
+            if outputKey == "siteKey" { return ClientReply.Ok(jsonValue(extId)) }
+            if outputKey == "secretKey" {
+                secRes := getTurnstileWidgetSecret(state, httpService, extId)
+                if !secRes.flag("ok") { return ClientReply.Err(formatCfErrorObj(secRes), secRes.num("status")) }
+                return ClientReply.Ok(jsonValue(secRes.text("text")))
+            }
+        }
+        if typeId == "vectorize-index" && outputKey == "indexName" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "ai-gateway" && outputKey == "gatewayId" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "ai-search" && outputKey == "instanceId" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "durable-object-namespace" && outputKey == "namespaceId" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "workflow" && outputKey == "workflowName" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "secrets-store-secret" {
+            if outputKey == "secretName" { return ClientReply.Ok(jsonValue(fields.text("name"))) }
+            if outputKey == "storeId" { return ClientReply.Ok(jsonValue(fields.text("storeId"))) }
+        }
+        return ClientReply.Err("Cloudflare plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        extId := resource.text("externalId")
+        outputs := resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+
+        if rtId == "basin-pipeline" && extId != "" {
+            fullRes := getBasinPipeline(state, httpService, extId, resource.text("accountId"))
+            if fullRes.flag("ok") {
+                mergedFields := resource.get("fields").merge(fullRes.get("item").get("fields"))
+                return ClientReply.Ok(resource.set("fields", mergedFields))
+            }
+            return ClientReply.Ok(resource)
+        }
+        if rtId == "worker" {
+            return ClientReply.Ok(enrichWorkerDetail(state, httpService, resource))
+        }
+        if rtId == "ai-gateway" {
+            var enriched = outputs
+            acctRes := getAccountId(state, httpService)
+            if acctRes.flag("ok") {
+                enriched = enriched.set("__cfAccountId__", jsonValue(acctRes.text("accountId")))
+            }
+            modelsRes := listTextGenerationModelNames(state, httpService)
+            if modelsRes.flag("ok") && modelsRes.rows("names").length > 0 {
+                enriched = enriched.set("__models__", jsonValue(modelsRes.get("names").encode()))
+            }
+            return ClientReply.Ok(resource.set("resolvedOutputs", enriched))
+        }
+        if rtId == "r2-bucket" {
+            fields := resource.get("fields")
+            bName := fields.text("name") != "" ? fields.text("name") : extId
+            devRes := getR2DevDomain(state, httpService, bName, fields.text("jurisdiction"))
+            if devRes.flag("ok") {
+                r2devObj := Json { domain: devRes.text("domain"), enabled: devRes.flag("enabled") }
+                var enriched = outputs.set("__r2dev__", jsonValue(r2devObj.encode()))
+                if devRes.flag("enabled") && devRes.text("domain") != "" {
+                    enriched = enriched.set("publicDevUrl", jsonValue("https://" + devRes.text("domain")))
+                }
+                return ClientReply.Ok(resource.set("resolvedOutputs", enriched))
+            }
+            return ClientReply.Ok(resource)
+        }
+        if rtId == "workflow" && extId != "" {
+            instRes := listRecentWorkflowInstances(state, httpService, extId, 25)
+            if instRes.flag("ok") {
+                var enriched = outputs.set("__instances__", jsonValue(instRes.get("instances").encode()))
+                enriched = enriched.set("__instancesTruncated__", jsonValue(instRes.flag("truncated") ? "true" : "false"))
+                return ClientReply.Ok(resource.set("resolvedOutputs", enriched))
+            }
+            return ClientReply.Ok(resource)
+        }
+        if rtId == "secrets-store-secret" {
+            qRes := getSecretsQuota(state, httpService)
+            if qRes.flag("ok") && qRes.get("quota").kind() == "object" {
+                enriched := outputs.set("__quota__", jsonValue(qRes.get("quota").encode()))
+                return ClientReply.Ok(resource.set("resolvedOutputs", enriched))
+            }
+            return ClientReply.Ok(resource)
+        }
+        if rtId == "durable-object-namespace" && extId != "" {
+            instRes := listDurableObjectInstances(state, httpService, extId)
+            if instRes.flag("ok") {
+                var enriched = outputs.set("__instances__", jsonValue(instRes.get("instances").encode()))
+                enriched = enriched.set("__instancesTruncated__", jsonValue(instRes.flag("truncated") ? "true" : "false"))
+                return ClientReply.Ok(resource.set("resolvedOutputs", enriched))
+            }
+            return ClientReply.Ok(resource)
+        }
+        return ClientReply.Ok(resource)
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        if typeId != "worker" {
+            return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+        }
+        scriptName := sliceAfterSecondColon(resourceId)
+        res := fetchWorkerLogs(state, httpService, scriptName, params)
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+        res := getCloudflareCreateConfig(state, httpService, typeId, parentId)
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+        parentExtId := parentId != "" ? sliceAfterSecondColon(parentId) : ""
+
+        var res = Json { ok: false, error: "Cloudflare plugin: createResource not supported for type \"" + typeId + "\"" }
+        if typeId == "basin-pipeline" { res = createBasinPipeline(state, httpService, accountId, fields) }
+        else if typeId == "basin-stream" { res = createBasinStream(state, httpService, accountId, fields) }
+        else if typeId == "basin-sink" { res = createBasinSink(state, httpService, accountId, fields) }
+        else if typeId == "basin-catalog" { res = enableBasinCatalog(state, httpService, accountId, fields) }
+        else if typeId == "zone" { res = createZone(state, httpService, accountId, fields) }
+        else if typeId == "dns-record" { res = createDnsRecord(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "r2-bucket" { res = createR2Bucket(state, httpService, accountId, fields) }
+        else if typeId == "kv-namespace" { res = createKVNamespace(state, httpService, accountId, fields) }
+        else if typeId == "d1-database" { res = createD1Database(state, httpService, accountId, fields) }
+        else if typeId == "queue" { res = createQueue(state, httpService, accountId, fields) }
+        else if typeId == "hyperdrive" { res = createHyperdrive(state, httpService, accountId, fields) }
+        else if typeId == "tunnel" { res = createTunnel(state, httpService, accountId, fields) }
+        else if typeId == "worker-route" { res = createWorkerRoute(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "page-rule" { res = createPageRule(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "firewall-rule" { res = createFirewallRule(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "custom-hostname" { res = createCustomHostname(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "email-routing-rule" { res = createEmailRoutingRule(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "waiting-room" { res = createWaitingRoom(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "ssl-certificate" { res = createSSLCertificate(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "logpush-job" { res = createLogpushJob(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "access-application" { res = createAccessApplication(state, httpService, accountId, fields) }
+        else if typeId == "access-policy" { res = createAccessPolicy(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "load-balancer" { res = createLoadBalancer(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "spectrum-application" { res = createSpectrumApplication(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "worker" { res = createWorker(state, httpService, accountId, fields) }
+        else if typeId == "rate-limit-rule" || typeId == "redirect-rule" || typeId == "cache-rule" {
+            res = createPhaseRule(state, httpService, accountId, typeId, fields, parentExtId)
+        }
+        else if typeId == "ip-access-rule" { res = createIpAccessRule(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "turnstile-widget" { res = createTurnstileWidget(state, httpService, accountId, fields) }
+        else if typeId == "healthcheck" { res = createHealthcheck(state, httpService, accountId, fields, parentExtId) }
+        else if typeId == "notification-policy" { res = createNotificationPolicy(state, httpService, accountId, fields) }
+        else if typeId == "vectorize-index" { res = createVectorizeIndex(state, httpService, accountId, fields) }
+        else if typeId == "ai-gateway" { res = createAiGateway(state, httpService, accountId, fields) }
+        else if typeId == "secrets-store-secret" { res = createStoreSecret(state, httpService, accountId, fields) }
+
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        extId := sliceAfterSecondColon(resourceId)
+
+        if typeId == "dns-record" {
+            res := updateDnsRecord(state, httpService, extId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        }
+        if typeId == "tunnel" {
+            if fields.text("ingressHostname") != "" && fields.text("ingressService") != "" {
+                ingRes := setTunnelIngress(state, httpService, extId, fields.text("ingressHostname"), fields.text("ingressService"))
+                if !ingRes.flag("ok") { return ClientReply.Err(formatCfErrorObj(ingRes), ingRes.num("status")) }
+            }
+            cur := getResourceRaw(typeId, resourceId, accountId)
+            if !cur.flag("ok") { return ClientReply.Err(formatCfErrorObj(cur), cur.num("status")) }
+            return ClientReply.Ok(cur.get("item"))
+        }
+
+        mRes := mergeCurrentFields(typeId, resourceId, accountId, fields)
+        if !mRes.flag("ok") { return ClientReply.Err(formatCfErrorObj(mRes), mRes.num("status")) }
+        merged := mRes.get("merged")
+        changedKeys := fields.kind() == "object" ? fields.keys() : []
+
+        var res = Json { ok: false, error: "Cloudflare plugin: updateResource not supported for type \"" + typeId + "\"" }
+        if typeId == "basin-stream" { res = editBasinStream(state, httpService, accountId, extId, merged) }
+        else if typeId == "basin-catalog" { res = editBasinCatalog(state, httpService, accountId, extId, merged, changedKeys) }
+        else if typeId == "basin-table" { res = editBasinTable(state, httpService, accountId, extId, merged) }
+        else if typeId == "rate-limit-rule" || typeId == "redirect-rule" || typeId == "cache-rule" {
+            res = editPhaseRule(state, httpService, accountId, typeId, extId, merged)
+        }
+        else if typeId == "firewall-rule" { res = editFirewallRule(state, httpService, accountId, extId, merged) }
+        else if typeId == "ip-access-rule" { res = editIpAccessRule(state, httpService, accountId, extId, merged) }
+        else if typeId == "waiting-room" { res = editWaitingRoom(state, httpService, accountId, extId, merged) }
+        else if typeId == "load-balancer" { res = editLoadBalancer(state, httpService, accountId, extId, merged) }
+        else if typeId == "hyperdrive" { res = editHyperdrive(state, httpService, accountId, extId, merged, changedKeys) }
+        else if typeId == "custom-hostname" { res = editCustomHostname(state, httpService, accountId, extId, merged) }
+        else if typeId == "email-routing-rule" { res = editEmailRoutingRule(state, httpService, accountId, extId, merged) }
+        else if typeId == "spectrum-application" { res = editSpectrumApplication(state, httpService, accountId, extId, merged) }
+        else if typeId == "logpush-job" { res = editLogpushJob(state, httpService, accountId, extId, merged) }
+        else if typeId == "access-application" { res = editAccessApplication(state, httpService, accountId, extId, merged) }
+        else if typeId == "access-policy" { res = editAccessPolicy(state, httpService, accountId, extId, merged) }
+        else if typeId == "page-rule" { res = editPageRule(state, httpService, accountId, extId, merged) }
+        else if typeId == "turnstile-widget" { res = editTurnstileWidget(state, httpService, accountId, extId, merged) }
+        else if typeId == "healthcheck" { res = editHealthcheck(state, httpService, accountId, extId, merged) }
+        else if typeId == "notification-policy" { res = editNotificationPolicy(state, httpService, accountId, extId, merged) }
+        else if typeId == "ai-gateway" { res = editAiGateway(state, httpService, accountId, extId, merged) }
+        else if typeId == "r2-bucket" { res = editR2Bucket(state, httpService, accountId, extId, merged) }
+        else if typeId == "secrets-store-secret" { res = editStoreSecret(state, httpService, accountId, extId, merged, changedKeys) }
+
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        extId := sliceAfterSecondColon(resourceId)
+
+        var res = Json { ok: false, error: "Cloudflare plugin: deleteResource not supported for type \"" + typeId + "\"" }
+        if typeId == "basin-pipeline" { res = deleteBasinPipeline(state, httpService, extId) }
+        else if typeId == "basin-stream" { res = deleteBasinStream(state, httpService, extId) }
+        else if typeId == "basin-sink" { res = deleteBasinSink(state, httpService, extId) }
+        else if typeId == "basin-catalog" { res = disableBasinCatalog(state, httpService, extId) }
+        else if typeId == "zone" { res = deleteZone(state, httpService, extId) }
+        else if typeId == "dns-record" { res = deleteDnsRecord(state, httpService, extId) }
+        else if typeId == "r2-bucket" { res = deleteR2Bucket(state, httpService, extId) }
+        else if typeId == "kv-namespace" { res = deleteKVNamespace(state, httpService, extId) }
+        else if typeId == "d1-database" { res = deleteD1Database(state, httpService, extId) }
+        else if typeId == "queue" { res = deleteQueue(state, httpService, extId) }
+        else if typeId == "hyperdrive" { res = deleteHyperdrive(state, httpService, extId) }
+        else if typeId == "worker" { res = deleteWorker(state, httpService, extId) }
+        else if typeId == "tunnel" { res = deleteTunnel(state, httpService, extId) }
+        else if typeId == "ssl-certificate" { res = deleteSSLCertificate(state, httpService, extId) }
+        else if typeId == "page-rule" { res = deletePageRule(state, httpService, extId) }
+        else if typeId == "firewall-rule" { res = deleteFirewallRule(state, httpService, extId) }
+        else if typeId == "access-application" { res = deleteAccessApplication(state, httpService, extId) }
+        else if typeId == "load-balancer" { res = deleteLoadBalancer(state, httpService, extId) }
+        else if typeId == "worker-route" { res = deleteWorkerRoute(state, httpService, extId) }
+        else if typeId == "custom-hostname" { res = deleteCustomHostname(state, httpService, extId) }
+        else if typeId == "waiting-room" { res = deleteWaitingRoom(state, httpService, extId) }
+        else if typeId == "spectrum-application" { res = deleteSpectrumApplication(state, httpService, extId) }
+        else if typeId == "logpush-job" { res = deleteLogpushJob(state, httpService, extId) }
+        else if typeId == "rate-limit-rule" || typeId == "redirect-rule" || typeId == "cache-rule" {
+            res = deletePhaseRule(state, httpService, extId)
+        }
+        else if typeId == "ip-access-rule" { res = deleteIpAccessRule(state, httpService, extId) }
+        else if typeId == "turnstile-widget" { res = deleteTurnstileWidget(state, httpService, extId) }
+        else if typeId == "healthcheck" { res = deleteHealthcheck(state, httpService, extId) }
+        else if typeId == "notification-policy" { res = deleteNotificationPolicy(state, httpService, extId) }
+        else if typeId == "vectorize-index" { res = deleteVectorizeIndex(state, httpService, extId) }
+        else if typeId == "ai-gateway" { res = deleteAiGateway(state, httpService, extId) }
+        else if typeId == "ai-search" { res = deleteAiSearchInstance(state, httpService, extId) }
+        else if typeId == "workflow" { res = deleteWorkflow(state, httpService, extId) }
+        else if typeId == "secrets-store-secret" { res = deleteStoreSecret(state, httpService, extId) }
+
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        var accountId = resource.text("accountId")
+        if accountId == "" && indexOf(resourceId, ":") > 0 {
+            accountId = substring(resourceId, 0, indexOf(resourceId, ":"))
+        }
+        extId := resource.text("externalId") != "" ? resource.text("externalId") : sliceAfterSecondColon(resourceId)
+
+        if typeId == "zone" && actionId == "purge-cache-all" {
+            res := purgeZoneCacheEverything(state, httpService, extId)
+            if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "zone" && (actionId == "dnssec-enable" || actionId == "dnssec-disable") {
+            res := setZoneDnssec(state, httpService, extId, actionId == "dnssec-enable")
+            if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "r2-bucket" && (actionId == "r2dev-enable" || actionId == "r2dev-disable") {
+            cur := getResourceRaw(typeId, resourceId, accountId)
+            if !cur.flag("ok") { return ClientReply.Err(formatCfErrorObj(cur), cur.num("status")) }
+            ref := parseR2BucketRef(extId)
+            jur := cur.get("item").get("fields").text("jurisdiction")
+            if jur == "" { jur = ref.text("jurisdiction") }
+            res := setR2DevDomain(state, httpService, ref.text("name"), actionId == "r2dev-enable", jur)
+            if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "workflow" && actionId == "trigger-instance" {
+            res := triggerWorkflowInstance(state, httpService, extId)
+            if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "workflow" && startsWith(actionId, "instance-") {
+            colon := indexOf(actionId, ":")
+            verb := colon < 0 ? substring(actionId, 9, len(actionId)) : substring(actionId, 9, colon)
+            instId := colon < 0 ? "" : substring(actionId, colon + 1, len(actionId))
+            if includes(workflowInstanceActions(), verb) && instId != "" {
+                res := changeWorkflowInstanceStatus(state, httpService, extId, instId, verb)
+                if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        return ClientReply.Err("Cloudflare plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    listStorageObjectsFn := (bucket: string, prefix: Json) => {
+        prefixStr := prefix.present() ? prefix.asText() : ""
+        res := listR2StorageObjects(state, httpService, bucket, prefixStr)
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+
+        if rtId == "r2-bucket" {
+            bucketName := sliceAfterSecondColon(resourceId)
+            objRes := listR2StorageObjects(state, httpService, bucketName, "")
+            if !objRes.flag("ok") { return ClientReply.Err(formatCfErrorObj(objRes), objRes.num("status")) }
+            var totalSize = 0
+            var count = 0
+            for obj in objRes.rows("items") {
+                if !obj.flag("isDirectory") {
+                    count = count + 1
+                    totalSize = totalSize + obj.num("size")
+                }
+            }
+            units := ["B", "KB", "MB", "GB", "TB"]
+            var sz = totalSize
+            var uIdx = 0
+            for sz >= 1024 && uIdx < units.length - 1 {
+                sz = sz / 1024
+                uIdx = uIdx + 1
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Objects", value: "" + count },
+                Json { label: "Size", value: formatFixed1(sz) + " " + units[uIdx] }
+            ]))
+        }
+
+        curRes := getResourceRaw(rtId, resourceId, accountId)
+        if !curRes.flag("ok") { return ClientReply.Err(formatCfErrorObj(curRes), curRes.num("status")) }
+        f := curRes.get("item").get("fields")
+
+        if rtId == "zone" {
+            st := f.text("status")
+            variant := st == "active" ? "status-healthy" : (st == "pending" ? "status-degraded" : "default")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st, variant },
+                Json { label: "Plan", value: f.text("plan") }
+            ]))
+        }
+        if rtId == "worker" {
+            var stats: Json[] = [Json { label: "Name", value: f.text("name") }]
+            if f.text("compatibilityDate") != "" { stats.push(Json { label: "Compat Date", value: f.text("compatibilityDate") }) }
+            if f.text("routes") != "" { stats.push(Json { label: "Routes", value: f.text("routes") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "kv-namespace" {
+            return ClientReply.Ok(jsonValue([Json { label: "Title", value: f.text("title") }]))
+        }
+        if rtId == "d1-database" {
+            var stats: Json[] = [Json { label: "Name", value: f.text("name") }]
+            if f.text("version") != "" { stats.push(Json { label: "Version", value: f.text("version") }) }
+            if f.get("numTables").present() && f.get("numTables").kind() != "null" {
+                stats.push(Json { label: "Tables", value: strVal(f.get("numTables")) })
+            }
+            if f.text("fileSize") != "" { stats.push(Json { label: "Size", value: f.text("fileSize") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "tunnel" {
+            st := f.text("status") != "" ? f.text("status") : "unknown"
+            variant := (st == "healthy" || st == "active") ? "status-healthy" : ((st == "inactive" || st == "down") ? "status-error" : "status-degraded")
+            var stats: Json[] = [
+                Json { label: "Status", value: st, variant },
+                Json { label: "Type", value: f.text("tunnelType") }
+            ]
+            if f.get("connectionsCount").present() && f.get("connectionsCount").kind() != "null" {
+                stats.push(Json { label: "Connections", value: strVal(f.get("connectionsCount")) })
+            }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "hyperdrive" {
+            var stats: Json[] = [Json { label: "Name", value: f.text("name") }]
+            if f.text("originHost") != "" { stats.push(Json { label: "Origin", value: f.text("originHost") }) }
+            if f.text("database") != "" { stats.push(Json { label: "Database", value: f.text("database") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "queue" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Name", value: f.text("name") },
+                Json { label: "Producers", value: "" + numVal(f.get("producersTotal"), 0) },
+                Json { label: "Consumers", value: "" + numVal(f.get("consumersTotal"), 0) }
+            ]))
+        }
+        if rtId == "access-application" {
+            var stats: Json[] = [Json { label: "Domain", value: f.text("domain") }]
+            if f.text("type") != "" { stats.push(Json { label: "Type", value: f.text("type") }) }
+            if f.text("sessionDuration") != "" { stats.push(Json { label: "Session", value: f.text("sessionDuration") }) }
+            return ClientReply.Ok(jsonValue(stats))
+        }
+        if rtId == "workflow" {
+            errored := numVal(f.get("errored"), 0)
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Running", value: "" + numVal(f.get("running"), 0) },
+                Json { label: "Queued", value: "" + numVal(f.get("queued"), 0) },
+                Json { label: "Errored", value: "" + errored, variant: errored > 0 ? "status-error" : "default" },
+                Json { label: "Complete", value: "" + numVal(f.get("complete"), 0) }
+            ]))
+        }
+
+        // Generic fallback
+        var stats: Json[] = []
+        statusVal := f.get("status").present() ? f.get("status") : f.get("state")
+        if statusVal.present() && statusVal.kind() != "null" {
+            sStr := strVal(statusVal)
+            sLow := toLower(sStr)
+            var variant = "default"
+            if contains(sLow, "active") || contains(sLow, "healthy") || contains(sLow, "enabled") || contains(sLow, "ready") {
+                variant = "status-healthy"
+            } else if contains(sLow, "error") || contains(sLow, "failed") || contains(sLow, "deleted") || contains(sLow, "inactive") {
+                variant = "status-error"
+            } else if contains(sLow, "pending") || contains(sLow, "creating") || contains(sLow, "updating") || contains(sLow, "degraded") {
+                variant = "status-degraded"
+            }
+            stats.push(Json { label: "Status", value: sStr, variant })
+        }
+        typeVal := f.get("type").present() ? f.get("type") : f.get("kind")
+        if typeVal.present() && typeVal.kind() != "null" {
+            stats.push(Json { label: "Type", value: strVal(typeVal) })
+        }
+        return ClientReply.Ok(jsonValue(stats))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : ((opts.get("startMs").present() || opts.get("endMs").present()) ? opts : jsonValue(null))
+        return ClientReply.Ok(jsonValue(fetchCloudflareMetricSeries(state, httpService, rtId, resourceId, timeRange)))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("dateRange").kind() == "object"
+            ? opts.get("dateRange")
+            : (opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        res := fetchCloudflareCostData(state, httpService, costRange, isOAuth)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    runChatEvents := (typeId: string, resourceId: string, messages: Json[], options: Json) => {
+        if typeId != "workers-ai-model" && typeId != "ai-gateway" {
+            return [Json { kind: "error", message: "Cloudflare plugin: streamChatMessage not supported for type \"" + typeId + "\"." }]
+        }
+        acctRes := getAccountId(state, httpService)
+        if !acctRes.flag("ok") {
+            return [Json { kind: "error", message: formatCfErrorObj(acctRes) }]
+        }
+        cfAccountId := acctRes.text("accountId")
+        endpoint := cfBaseUrl() + "/accounts/" + cfAccountId + "/ai/v1/chat/completions"
+        var hdrs = Json {
+            Authorization: "Bearer " + cfToken(state),
+            "Content-Type": "application/json",
+            Accept: "text/event-stream"
+        }
+        var model = ""
+        if typeId == "workers-ai-model" {
+            model = sliceAfterSecondColon(resourceId)
+            if model == "" {
+                return [Json { kind: "error", message: "Couldn't determine the Workers AI model name." }]
+            }
+        } else {
+            gwId := sliceAfterSecondColon(resourceId)
+            model = options.kind() == "object" ? options.text("model") : ""
+            if gwId == "" {
+                return [Json { kind: "error", message: "Couldn't determine the AI Gateway id." }]
+            }
+            if model == "" {
+                return [Json { kind: "error", message: "Pick a Workers AI model to chat through this gateway." }]
+            }
+            hdrs = hdrs.set("cf-aig-gateway-id", jsonValue(gwId))
+        }
+
+        var msgList: Json[] = []
+        for m in messages {
+            msgList.push(Json { role: m.text("role"), content: m.text("content") })
+        }
+        bodyStr := Json { model, messages: msgList, stream: true }.encode()
+
+        res := cfRawHttp(state, httpService, "POST", endpoint, "/ai/v1/chat/completions", hdrs, bodyStr, "", "text")
+        status := res.num("status")
+        okHttp := res.flag("ok")
+        rawText := okHttp ? res.text("body") : res.text("rawBody")
+        if !okHttp && status == 0 {
+            return [Json { kind: "error", message: res.text("error") }]
+        }
+
+        if !okHttp {
+            isAuth := status == 401 || status == 403 || testPattern("\"code\":\\s*(10000|9109)|Authentication error", "i", rawText)
+            if isAuth {
+                return [Json {
+                    kind: "error",
+                    message: "Workers AI rejected this request (Authentication error). The account's API token needs the Account · Workers AI:Read permission to run models. Add it under Cloudflare → My Profile → API Tokens and try again."
+                }]
+            }
+            return [Json { kind: "error", message: "Chat endpoint returned " + status + ": " + rawText }]
+        }
+
+        return parseOpenAiSseChunks(rawText)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("lendCiCredential", (_args: Json[]) => {
+        acctRes := getAccountId(state, httpService)
+        if !acctRes.flag("ok") { return ClientReply.Err(formatCfErrorObj(acctRes), acctRes.num("status")) }
+        res := lendCloudflareToken(cfToken(state), acctRes.text("accountId"))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("publishMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        if typeId != "queue" {
+            return ClientReply.Err("Cloudflare plugin: publishMessage not supported for type \"" + typeId + "\"", 0)
+        }
+        res := publishQueueMessage(state, httpService, sliceAfterSecondColon(resourceId), payload)
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("executeQuery", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        sql := args.length > 2 ? args[2].asText() : ""
+        rtId := typeFromResourceId(resourceId)
+        extId := sliceAfterSecondColon(resourceId)
+        var res = Json {}
+        if rtId == "basin-catalog" {
+            res = runBasinSql(state, httpService, extId, sql)
+        } else if rtId == "basin-table" {
+            ref := parseTableExternalId(extId)
+            if !ref.flag("ok") { return ClientReply.Err("Cloudflare plugin: malformed Basin table id \"" + extId + "\"", 0) }
+            res = runBasinSql(state, httpService, ref.text("bucket"), sql)
+        } else if rtId == "analytics-engine-dataset" {
+            res = executeAnalyticsEngineQuery(state, httpService, sql)
+        } else if isDataPlatformType(rtId) {
+            return ClientReply.Err("Cloudflare plugin: SQL isn't available for \"" + rtId + "\" resources", 0)
+        } else {
+            res = executeD1Query(state, httpService, extId, sql)
+        }
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("introspectResource", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        rtId := typeFromResourceId(resourceId)
+        extId := sliceAfterSecondColon(resourceId)
+        if rtId == "basin-catalog" {
+            res := introspectBasinCatalog(state, httpService, extId)
+            if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+            return ClientReply.Ok(res.get("tables"))
+        }
+        if rtId == "basin-table" {
+            ref := parseTableExternalId(extId)
+            if !ref.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            res := introspectBasinCatalog(state, httpService, ref.text("bucket"))
+            if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+            return ClientReply.Ok(res.get("tables"))
+        }
+        if rtId == "analytics-engine-dataset" {
+            return ClientReply.Ok(jsonValue(introspectAnalyticsEngine(state, httpService, extId)))
+        }
+        if isDataPlatformType(rtId) { return ClientReply.Ok(jsonValue([])) }
+        res := introspectD1Database(state, httpService, extId)
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("tables"))
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId == "tunnel" && formatId == "tunnel-token" {
+            cur := getResourceRaw(typeId, resourceId, accountId)
+            if !cur.flag("ok") { return ClientReply.Err(formatCfErrorObj(cur), cur.num("status")) }
+            res := exportTunnelCredential(state, httpService, cur.get("item"))
+            if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+            return ClientReply.Ok(res.get("result"))
+        }
+        return ClientReply.Err("Cloudflare plugin: exportCredential not supported for type \"" + typeId + "\" / format \"" + formatId + "\"", 0)
+    })
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        rtId := typeFromResourceId(resourceId)
+        extId := sliceAfterSecondColon(resourceId)
+        if rtId == "worker" {
+            res := getWorkerManifest(state, httpService, extId)
+            if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.text("text")))
+        }
+        if rtId == "zone" {
+            res := getZoneManifest(state, httpService, extId)
+            if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.text("text")))
+        }
+        return ClientReply.Err("Cloudflare plugin: getManifest not supported for type \"" + rtId + "\"", 0)
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestStr := args.length > 2 ? args[2].asText() : ""
+        rtId := typeFromResourceId(resourceId)
+        extId := sliceAfterSecondColon(resourceId)
+        if rtId == "zone" {
+            res := applyZoneManifest(state, httpService, extId, manifestStr)
+            if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+            return ClientReply.Void
+        }
+        if rtId == "worker" {
+            res := applyWorkerManifest(state, httpService, extId, manifestStr)
+            if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Cloudflare plugin: applyManifest not supported for type \"" + rtId + "\"", 0)
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := deleteR2StorageObject(state, httpService, bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        res := uploadR2StorageObject(state, httpService, bucket, key, file)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := makeR2StorageFolder(state, httpService, bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("listKvKeys", (args: Json[]) => {
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        params := args.length > 3 && args[3].present() ? args[3] : Json {}
+        res := listKVKeys(state, httpService, lastColonSegment(resourceId), params)
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("getKvValue", (args: Json[]) => {
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        key := args.length > 3 ? args[3].asText() : ""
+        res := getKVValue(state, httpService, lastColonSegment(resourceId), key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.text("text")))
+    })
+
+    capabilities.put("putKvValue", (args: Json[]) => {
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        key := args.length > 3 ? args[3].asText() : ""
+        val := args.length > 4 ? args[4].asText() : ""
+        res := putKVValue(state, httpService, lastColonSegment(resourceId), key, val)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteKvKey", (args: Json[]) => {
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        key := args.length > 3 ? args[3].asText() : ""
+        res := deleteKVKey(state, httpService, lastColonSegment(resourceId), key)
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("listAiRequestLogLocations", (_args: Json[]) => {
+        res := listCloudflareAiRequestLogLocations(state, httpService)
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("fetchAiRequestLogs", (args: Json[]) => {
+        logRange := args.length > 1 ? args[1] : Json {}
+        res := fetchCloudflareAiRequestLogs(state, httpService, logRange)
+        if res.flag("setupError") { return ClientReply.Ok(aiSetupProblem(res.text("error"), res.text("helpUrl"))) }
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("streamChatMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        messages := args.length > 3 ? args[3].list() : []
+        options := args.length > 4 && args[4].present() ? args[4] : Json {}
+        return ClientReply.Ok(jsonValue(runChatEvents(typeId, resourceId, messages, options)))
+    })
+
+    capabilities.put("listDnsRecordsForZone", (args: Json[]) => {
+        zoneId := args.length > 0 ? args[0].asText() : ""
+        accountId := args.length > 1 ? args[1].asText() : ""
+        res := listDnsRecordsForZone(state, httpService, zoneId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(formatCfErrorObj(res), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        renderDetail: (resource: Json) => ClientReply.Ok(renderCloudflareDetail(resource, resourceTypes)),
+        enrichDetail: enrichDetailFn,
+        resolveOutput: resolveOutputFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        verifyCredentials: () => ClientReply.Ok(runCloudflarePreflight(cfToken(state), isOAuth, httpService)),
+        getLogs: getLogsFn,
+        listStorageObjects: listStorageObjectsFn,
+        invokeAction: invokeActionFn,
+        renderSidebarItem: (resource: Json) => renderCloudflareSidebarItem(resource),
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchCostData: fetchCostDataFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        capabilities
+    }
+}

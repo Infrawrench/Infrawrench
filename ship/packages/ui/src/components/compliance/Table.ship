@@ -1,0 +1,80 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { controls, sizes, Columns, chipTone } from "./model"
+import { Badge, Sources } from "./Evidence"
+import { Detail } from "./Control"
+
+func Chips(view: string, filter: string, choose: (key: string) => void) {
+    return (
+        <div class="mb-4 flex flex-wrap gap-2">
+            {jsonSubArray(view,"chips").map((chip) => (
+                <button class={"rounded-xl border px-3 py-2 flex flex-col items-start text-left hover:bg-surface-raised " + (filter == jsonField(chip,"key") ? "border-on-surface-tertiary bg-surface-raised" : "border-border")}
+                    ariaPressed={filter == jsonField(chip,"key")} onClick={() => { choose(jsonField(chip,"key")) }}>
+                    <span class={"text-lg font-semibold tabular-nums " + chipTone(jsonField(chip,"key"))}>{jsonField(chip,"count")}</span>
+                    <span class="text-xs text-on-surface-tertiary">{jsonField(chip,"label")}</span>
+                </button>
+            ))}
+            <span class="self-end pb-2 text-xs text-on-surface-faint">{jsonField(view,"summary")}</span>
+        </div>
+    )
+}
+
+func ControlRow(row: string, w: Columns, expanded: bool, toggle: () => void) {
+    owner := jsonField(row,"owner")
+    return (
+        <div role="row" class="flex items-start py-2.5 border-b border-border hover:bg-surface-raised min-h-[45px] shrink-0">
+            <div role="cell" percentWidth={w.id} class="px-4 flex pt-1">
+                <button ariaExpanded={expanded} onClick={toggle} class="flex items-center gap-1.5 font-mono text-xs font-medium text-on-surface hover:underline">
+                    <icon name={expanded ? "chevron-down" : "chevron-right"} class="size-2.5" />
+                    <span>{jsonField(row,"id")}</span>
+                </button>
+            </div>
+            <span role="cell" percentWidth={w.title} class="px-3 text-sm text-on-surface whitespace-normal">{jsonField(row,"title")}</span>
+            <div role="cell" percentWidth={w.state} class="flex px-3 pt-1"><Badge row={row} /></div>
+            <span role="cell" percentWidth={w.owner} class={"px-3 text-xs " + (jsonField(row,"unowned") == "true" ? "text-warning" : owner == "–" ? "text-on-surface-faint" : "text-on-surface-secondary")}>{owner}</span>
+            <div role="cell" percentWidth={w.sources} class="px-3 flex flex-wrap gap-1">
+                {jsonSubArray(row,"sources").map((source) => (
+                    <span class={"rounded-md border border-border px-1.5 text-[11px] leading-4 " + (jsonField(source,"missing") == "true" ? "text-on-surface-faint line-through" : "text-on-surface-secondary")}>{jsonField(source,"label")}</span>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+func startGroup(rows: string[], i: number) bool {
+    if i == 0 { return true }
+    return jsonField(rows[i - 1],"group") != jsonField(rows[i],"group")
+}
+
+export func Table(view: string, filter: string, expanded: string, draft: string, members: string, busy: bool, issue: string,
+    choose: (key: string) => void, toggle: (row: string) => void, change: (value: string) => void, save: () => void, reset: () => void) {
+    rows := controls(view,filter)
+    w := sizes(rows)
+    sources := jsonSubArray(view,"sources")
+    return (
+        <div class="flex flex-col shrink-0">
+            <Chips view={view} filter={filter} choose={choose} />
+            <div class="flex flex-col overflow-x-auto rounded-xl border border-border shrink-0" role="table">
+                <div class="flex flex-col" pixelMinWidth={w.total}>
+                    <div role="row" class="flex py-2 border-b border-border text-xs font-medium text-on-surface-tertiary">
+                        <span role="columnheader" percentWidth={w.id} class="px-4">Control</span>
+                        <span role="columnheader" percentWidth={w.title} class="px-3">Title</span>
+                        <span role="columnheader" percentWidth={w.state} class="px-3">Status</span>
+                        <span role="columnheader" percentWidth={w.owner} class="px-3">Owner</span>
+                        <span role="columnheader" percentWidth={w.sources} class="px-3">Evidence sources</span>
+                    </div>
+                    {rows.length == 0 ? (<p class="px-4 py-6 text-center text-sm text-on-surface-faint">No controls match this filter.</p>) : null}
+                    {rows.map((row,i) => (
+                        <div class="flex flex-col shrink-0">
+                            {startGroup(rows,i) ? (<div class="px-4 py-1.5 text-xs font-semibold text-on-surface-secondary border-b border-border bg-surface-raised/60">{jsonField(row,"group")}</div>) : null}
+                            <ControlRow row={row} w={w} expanded={expanded == jsonField(row,"id")} toggle={() => { toggle(row) }} />
+                            {expanded == jsonField(row,"id") ? (
+                                <Detail row={row} sources={sources} members={members} draft={draft} busy={busy} issue={issue} change={change} save={save} reset={reset} />
+                            ) : null}
+                        </div>
+                    ))}
+                </div>
+            </div>
+            <Sources items={sources} />
+        </div>
+    )
+}

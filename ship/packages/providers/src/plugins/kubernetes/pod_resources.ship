@@ -1,0 +1,108 @@
+import { endsWith, substring, len } from "std/str"
+import { jsonValue } from "std/json"
+import { addPairs, maxPairs, parseResourceMap, zeroPair } from "./quantity"
+
+func containerRequests(container: Json) Json {
+    res := container.get("resources")
+    if res.kind() != "object" { return zeroPair() }
+    return parseResourceMap(res.get("requests"))
+}
+
+func containerLimits(container: Json) Json {
+    res := container.get("resources")
+    if res.kind() != "object" { return zeroPair() }
+    return parseResourceMap(res.get("limits"))
+}
+
+func isSidecar(container: Json) bool {
+    return container.text("restartPolicy") == "Always"
+}
+
+func aggregate(spec: Json, useLimits: bool) Json {
+    appContainers := spec.rows("containers")
+    initContainers := spec.rows("initContainers")
+
+    var steady = zeroPair()
+    for container in appContainers {
+        own := useLimits ? containerLimits(container) : containerRequests(container)
+        steady = addPairs(steady, own)
+    }
+
+    var sidecarsSoFar = zeroPair()
+    var initPeak = zeroPair()
+    for container in initContainers {
+        own := useLimits ? containerLimits(container) : containerRequests(container)
+        if isSidecar(container) {
+            sidecarsSoFar = addPairs(sidecarsSoFar, own)
+            steady = addPairs(steady, own)
+            initPeak = maxPairs(initPeak, sidecarsSoFar)
+        } else {
+            initPeak = maxPairs(initPeak, addPairs(sidecarsSoFar, own))
+        }
+    }
+
+    return maxPairs(initPeak, steady)
+}
+
+export func effectivePodResources(spec: Json) Json {
+    if !spec.present() || spec.kind() != "object" {
+        return Json { requests: zeroPair(), limits: zeroPair() }
+    }
+    var requests = aggregate(spec, false)
+    var limits = aggregate(spec, true)
+
+    podRes := spec.get("resources")
+    if podRes.kind() == "object" {
+        podReq := podRes.get("requests")
+        if podReq.kind() == "object" {
+            parsed := parseResourceMap(podReq)
+            if podReq.get("cpu").present() {
+                requests = requests.set("cpuCores", jsonValue(parsed.num("cpuCores")))
+            }
+            if podReq.get("memory").present() {
+                requests = requests.set("memoryBytes", jsonValue(parsed.num("memoryBytes")))
+            }
+        }
+        podLim := podRes.get("limits")
+        if podLim.kind() == "object" {
+            parsed := parseResourceMap(podLim)
+            if podLim.get("cpu").present() {
+                limits = limits.set("cpuCores", jsonValue(parsed.num("cpuCores")))
+            }
+            if podLim.get("memory").present() {
+                limits = limits.set("memoryBytes", jsonValue(parsed.num("memoryBytes")))
+            }
+        }
+    }
+
+    overhead := parseResourceMap(spec.get("overhead"))
+    return Json {
+        requests: addPairs(requests, overhead),
+        limits: addPairs(limits, overhead)
+    }
+}
+
+export func ownerWorkload(ownerRefs: Json[], labels: Json, fallbackName: string) Json {
+    var owner = jsonValue(null)
+    for ref in ownerRefs {
+        if ref.flag("controller") {
+            owner = ref
+            break
+        }
+    }
+    if !owner.present() && ownerRefs.length > 0 {
+        owner = ownerRefs[0]
+    }
+    ownerKind := owner.present() ? owner.text("kind") : ""
+    ownerName := owner.present() ? owner.text("name") : ""
+    if ownerKind == "" || ownerName == "" {
+        return Json { workload: fallbackName, workloadKind: "Pod" }
+    }
+    if ownerKind == "ReplicaSet" {
+        hash := labels.kind() == "object" ? labels.text("pod-template-hash") : ""
+        suffix := hash != "" ? "-" + hash : ""
+        name := suffix != "" && endsWith(ownerName, suffix) ? substring(ownerName, 0, len(ownerName) - len(suffix)) : ownerName
+        return Json { workload: name, workloadKind: "Deployment" }
+    }
+    return Json { workload: ownerName, workloadKind: ownerKind }
+}

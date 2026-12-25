@@ -1,0 +1,394 @@
+import { jsonValue } from "std/json"
+import { trim, toUpper, toLower, join, len, substring, contains, replace } from "std/str"
+import { fixed, finite } from "std/math"
+import { sleep } from "std/time"
+import { uuid } from "std/crypto"
+import { testPattern } from "std/regex"
+import { Dict, dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ident, literal, qualified, runSql, strVal } from "./api"
+
+const BATCH_ROWS = 1000
+const BATCH_BYTES = 786432
+
+export func batchRows() number { return BATCH_ROWS }
+
+func isUnquotedIdent(name: string) bool {
+    return testPattern("^[A-Za-z_][A-Za-z0-9_$]*$", "", name)
+}
+
+export func snowflakeColumnName(name: string) string {
+    return isUnquotedIdent(name) ? toUpper(name) : name
+}
+
+func tableNameOf(name: string) string {
+    return isUnquotedIdent(name) ? toUpper(name) : name
+}
+
+export func snowflakeType(colType: string) string {
+    if colType == "date" { return "DATE" }
+    if colType == "timestamp" { return "TIMESTAMP_TZ" }
+    if colType == "decimal" { return "NUMBER(38, 10)" }
+    if colType == "boolean" { return "BOOLEAN" }
+    if colType == "json" { return "VARIANT" }
+    return "VARCHAR"
+}
+
+export func decimalText(n: number) string {
+    if !finite(n) { return "0" }
+    s := "" + n
+    if !contains(s, "e") && !contains(s, "E") { return s }
+    var out = fixed(n, 10)
+    if contains(out, ".") {
+        for len(out) > 1 && substring(out, len(out) - 1, len(out)) == "0" {
+            out = substring(out, 0, len(out) - 1)
+        }
+        if len(out) > 1 && substring(out, len(out) - 1, len(out)) == "." {
+            out = substring(out, 0, len(out) - 1)
+        }
+    }
+    return out
+}
+
+func cellBinding(cell: Json, colType: string) Json {
+    if !cell.present() || cell.kind() == "null" {
+        return Json { "type": "TEXT", value: null }
+    }
+    if cell.kind() == "string" && cell.asText() == "" {
+        return Json { "type": "TEXT", value: colType == "string" ? jsonValue("") : jsonValue(null) }
+    }
+    if cell.kind() == "number" {
+        return Json { "type": "TEXT", value: decimalText(cell.asNum()) }
+    }
+    if cell.kind() == "boolean" {
+        return Json { "type": "TEXT", value: cell.asBool() ? "true" : "false" }
+    }
+    return Json { "type": "TEXT", value: cell.asText() }
+}
+
+func isTransient(res: Json) bool {
+    if !res.flag("isSnowflakeError") { return false }
+    st := res.num("status")
+    return st == 408 || st == 429 || st >= 500
+}
+
+func execSql(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, statement: string, opts: Json, attempts: number) Json {
+    var attempt = 1
+    for true {
+        res := runSql(ctx, httpService, authCache, statement, opts)
+        if res.flag("ok") || attempt >= attempts || !isTransient(res) {
+            return res
+        }
+        sleep(2000 * attempt)
+        attempt = attempt + 1
+    }
+    return Json { ok: false, error: "Snowflake statement failed" }
+}
+
+func friendlyError(res: Json, tableDisplay: string) string {
+    msg := res.text("error")
+    code := res.text("code")
+    if res.flag("isSnowflakeError") && (code == "002003" || code == "003001") {
+        return msg + " The connected role needs USAGE on the warehouse, database and schema, CREATE TABLE on the schema, and SELECT, INSERT and DELETE on " + tableDisplay + ". See the setup statements in the export's settings."
+    }
+    return msg
+}
+
+func flushSnowflakeBatch(
+    ctx: Json,
+    httpService: HttpHostServices,
+    authCache: Dict<Json>,
+    stage: string,
+    colList: string,
+    tupleTemplate: string,
+    hasJsonCol: bool,
+    selectExprs: string[],
+    colTypes: string[],
+    batch: Json[],
+    opts: Json
+) Json {
+    if batch.length == 0 { return Json { ok: true } }
+    var bindings = Json {}
+    var bindIdx = 0
+    var tuples: string[] = []
+    for rowVal in batch {
+        cells := rowVal.list()
+        tuples.push(tupleTemplate)
+        var j = 0
+        for j < colTypes.length {
+            bindIdx = bindIdx + 1
+            cell := j < cells.length ? cells[j] : jsonValue(null)
+            bindings = bindings.set("" + bindIdx, cellBinding(cell, colTypes[j]))
+            j = j + 1
+        }
+    }
+    tupleList := join(tuples, ", ")
+    stmt := hasJsonCol
+        ? "INSERT INTO " + stage + " (" + colList + ") SELECT " + join(selectExprs, ", ") + " FROM VALUES " + tupleList
+        : "INSERT INTO " + stage + " (" + colList + ") VALUES " + tupleList
+    return execSql(ctx, httpService, authCache, stmt, opts.set("bindings", bindings), 1)
+}
+
+export func loadSnowflakeRows(ctx: Json, httpService: HttpHostServices, authCache: Dict<Json>, req: Json) Json {
+    target := req.get("target")
+    database := trim(target.text("database"))
+    schema := trim(target.text("schema"))
+    rawTable := trim(target.text("table"))
+    if database == "" || schema == "" || rawTable == "" {
+        return Json { ok: false, result: null, error: "Snowflake: choose a database, schema and table for this export." }
+    }
+    table := tableNameOf(rawTable)
+    warehouse := trim(target.text("warehouse"))
+
+    replaceObj := req.get("replace")
+    fromDay := replaceObj.text("from")
+    toDay := replaceObj.text("to")
+    if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", fromDay) || !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", toDay) {
+        return Json { ok: false, result: null, error: "Snowflake: the period bounds must be YYYY-MM-DD dates." }
+    }
+
+    fq := qualified([database, schema, table])
+    display := database + "." + schema + "." + table
+    var opts = Json { timeoutSec: 600 }
+    if warehouse != "" { opts = opts.set("warehouse", jsonValue(warehouse)) }
+
+    rawCols := req.rows("columns")
+    var colSqls: string[] = []
+    var colSfNames: string[] = []
+    var colTypes: string[] = []
+    var colDefParts: string[] = []
+    var hasJsonCol = false
+    var placeholders: string[] = []
+    var selectExprs: string[] = []
+
+    var ci = 0
+    for c in rawCols {
+        cName := c.text("name")
+        cType := c.text("type")
+        sfName := snowflakeColumnName(cName)
+        cSql := ident(sfName)
+        colSqls.push(cSql)
+        colSfNames.push(sfName)
+        colTypes.push(cType)
+        colDefParts.push(cSql + " " + snowflakeType(cType))
+        placeholders.push("?")
+        if cType == "json" {
+            hasJsonCol = true
+            selectExprs.push("PARSE_JSON($" + (ci + 1) + ")")
+        } else {
+            selectExprs.push("$" + (ci + 1))
+        }
+        ci = ci + 1
+    }
+    colList := join(colSqls, ", ")
+    colDefs := join(colDefParts, ", ")
+    tupleTemplate := "(" + join(placeholders, ", ") + ")"
+    scopeCol := ident(snowflakeColumnName(replaceObj.text("scopeColumn")))
+    dayCol := ident(snowflakeColumnName(replaceObj.text("dayColumn")))
+
+    var stage = ""
+    cleanup := () => {
+        if stage != "" {
+            runSql(ctx, httpService, authCache, "DROP TABLE IF EXISTS " + stage, opts)
+        }
+    }
+    failRes := (res: Json) => {
+        cleanup()
+        return Json { ok: false, result: null, error: friendlyError(res, display) }
+    }
+
+    // Check existing columns
+    showColsRes := execSql(ctx, httpService, authCache, "SHOW COLUMNS IN TABLE " + fq, opts.set("everyRow", jsonValue(true)), 3)
+    var tableExists = false
+    existingCols := dict<bool>()
+    if showColsRes.flag("ok") {
+        tableExists = true
+        for r in showColsRes.rows("rows") {
+            existingCols.put(strVal(r.get("column_name")), true)
+        }
+    } else if showColsRes.flag("isSnowflakeError") && showColsRes.text("code") == "002003" {
+        tableExists = false
+    } else {
+        return failRes(showColsRes)
+    }
+
+    if !tableExists {
+        cr := execSql(
+            ctx,
+            httpService,
+            authCache,
+            "CREATE TABLE IF NOT EXISTS " + fq + " (" + colDefs + ") COMMENT = 'Cost export rows loaded by Infrawrench'",
+            opts,
+            3
+        )
+        if !cr.flag("ok") { return failRes(cr) }
+    } else {
+        var idx = 0
+        for idx < colSfNames.length {
+            if !existingCols.has(colSfNames[idx]) {
+                ar := execSql(
+                    ctx,
+                    httpService,
+                    authCache,
+                    "ALTER TABLE " + fq + " ADD COLUMN IF NOT EXISTS " + colSqls[idx] + " " + snowflakeType(colTypes[idx]),
+                    opts,
+                    3
+                )
+                if !ar.flag("ok") { return failRes(ar) }
+            }
+            idx = idx + 1
+        }
+    }
+
+    suffix := toUpper(substring(replace(uuid(), "-", ""), 0, 12))
+    stage = qualified([database, schema, table + "__IW_STAGE_" + suffix])
+    stCreate := execSql(ctx, httpService, authCache, "CREATE TRANSIENT TABLE " + stage + " (" + colDefs + ")", opts, 3)
+    if !stCreate.flag("ok") { return failRes(stCreate) }
+
+    allRows := req.rows("rows")
+
+    var rowCount = 0
+    var batch: Json[] = []
+    var batchBytes = 0
+
+    for rawRow in allRows {
+        batch.push(rawRow)
+        rowCount = rowCount + 1
+        for cell in rawRow.list() {
+            batchBytes = batchBytes + (cell.kind() == "string" ? len(cell.asText()) + 32 : 40)
+        }
+        if batch.length >= BATCH_ROWS || batchBytes >= BATCH_BYTES {
+            fl := flushSnowflakeBatch(ctx, httpService, authCache, stage, colList, tupleTemplate, hasJsonCol, selectExprs, colTypes, batch, opts)
+            batch = []
+            batchBytes = 0
+            if !fl.flag("ok") { return failRes(fl) }
+        }
+    }
+    if batch.length > 0 {
+        flEnd := flushSnowflakeBatch(ctx, httpService, authCache, stage, colList, tupleTemplate, hasJsonCol, selectExprs, colTypes, batch, opts)
+        if !flEnd.flag("ok") { return failRes(flEnd) }
+    }
+
+    swap := join([
+        "BEGIN",
+        "DELETE FROM " + fq + " WHERE " + scopeCol + " = " + literal(replaceObj.text("scopeValue")) + " AND " + dayCol + " BETWEEN " + literal(fromDay) + "::DATE AND " + literal(toDay) + "::DATE",
+        "INSERT INTO " + fq + " (" + colList + ") SELECT " + colList + " FROM " + stage,
+        "COMMIT"
+    ], ";\n")
+    swapRes := execSql(ctx, httpService, authCache, swap, opts.set("multiStatementCount", jsonValue(4)), 1)
+    if !swapRes.flag("ok") { return failRes(swapRes) }
+
+    cleanup()
+    return Json { ok: true, result: Json { rowCount, table: display }, error: "" }
+}
+
+export func listSnowflakeTargetOptions(
+    ctx: Json,
+    httpService: HttpHostServices,
+    authCache: Dict<Json>,
+    fieldKey: string,
+    target: Json
+) Json {
+    database := trim(target.text("database"))
+    schema := trim(target.text("schema"))
+
+    if fieldKey == "warehouse" {
+        res := runSql(ctx, httpService, authCache, "SHOW WAREHOUSES", Json {})
+        if !res.flag("ok") { return Json { ok: false, options: [], error: res.text("error") } }
+        var opts: Json[] = []
+        for w in res.rows("rows") {
+            name := strVal(w.get("name"))
+            opts.push(Json {
+                id: name,
+                label: name,
+                description: strVal(w.get("size")) + ", " + toLower(strVal(w.get("state")))
+            })
+        }
+        return Json { ok: true, options: opts, error: "" }
+    }
+
+    if fieldKey == "database" {
+        res := runSql(ctx, httpService, authCache, "SHOW DATABASES", Json {})
+        if !res.flag("ok") { return Json { ok: false, options: [], error: res.text("error") } }
+        var opts: Json[] = []
+        for d in res.rows("rows") {
+            if toUpper(strVal(d.get("kind"))) == "APPLICATION" { continue }
+            name := strVal(d.get("name"))
+            if name == "SNOWFLAKE" || name == "SNOWFLAKE_SAMPLE_DATA" { continue }
+            opts.push(Json { id: name, label: name })
+        }
+        return Json { ok: true, options: opts, error: "" }
+    }
+
+    if fieldKey == "schema" {
+        if database == "" { return Json { ok: true, options: [], error: "" } }
+        res := runSql(ctx, httpService, authCache, "SHOW SCHEMAS IN DATABASE " + ident(database), Json {})
+        if !res.flag("ok") { return Json { ok: false, options: [], error: res.text("error") } }
+        var opts: Json[] = []
+        for r in res.rows("rows") {
+            name := strVal(r.get("name"))
+            if toUpper(name) == "INFORMATION_SCHEMA" { continue }
+            opts.push(Json { id: name, label: name })
+        }
+        return Json { ok: true, options: opts, error: "" }
+    }
+
+    if fieldKey == "table" {
+        if database == "" || schema == "" { return Json { ok: true, options: [], error: "" } }
+        res := runSql(ctx, httpService, authCache, "SHOW TABLES IN SCHEMA " + qualified([database, schema]), Json {})
+        if !res.flag("ok") { return Json { ok: false, options: [], error: res.text("error") } }
+        var opts: Json[] = []
+        for r in res.rows("rows") {
+            name := strVal(r.get("name"))
+            if contains(name, "__IW_STAGE_") { continue }
+            var opt = Json { id: name, label: name }
+            if r.get("rows").present() && r.get("rows").kind() != "null" {
+                opt = opt.set("description", jsonValue(strVal(r.get("rows")) + " rows"))
+            }
+            opts.push(opt)
+        }
+        return Json { ok: true, options: opts, error: "" }
+    }
+
+    return Json { ok: true, options: [], error: "" }
+}
+
+export func snowflakeSetupGuide(target: Json, role: string, user: string) Json {
+    dbRaw := trim(target.text("database"))
+    schRaw := trim(target.text("schema"))
+    tblRaw := trim(target.text("table"))
+    database := dbRaw != "" ? dbRaw : "<DATABASE>"
+    schema := schRaw != "" ? schRaw : "<SCHEMA>"
+    table := tblRaw != "" ? tableNameOf(tblRaw) : "<TABLE>"
+    warehouse := trim(target.text("warehouse"))
+    r := role != "" ? ident(role) : "<ROLE>"
+
+    var lines: string[] = [
+        "-- Run as a role that can grant on these objects (the schema owner, or SECURITYADMIN)."
+    ]
+    if role == "" {
+        lines.push("-- The account has no role set, so statements run as the user's default role; replace <ROLE> with it.")
+    }
+    whoRole := role != "" ? "role " + role : "the role this account connects as"
+    whoUser := user != "" ? " (user " + user + ")" : ""
+    lines.push("-- Grants for " + whoRole + whoUser + ".")
+    if warehouse != "" {
+        lines.push("GRANT USAGE ON WAREHOUSE " + ident(warehouse) + " TO ROLE " + r + ";")
+    } else {
+        lines.push("-- GRANT USAGE ON WAREHOUSE <WAREHOUSE> TO ROLE ... (the warehouse the account is configured with)")
+    }
+    lines.push("GRANT USAGE ON DATABASE " + ident(database) + " TO ROLE " + r + ";")
+    lines.push("GRANT USAGE ON SCHEMA " + qualified([database, schema]) + " TO ROLE " + r + ";")
+    lines.push("-- Creates the table on the first run, and a short-lived staging table on every run.")
+    lines.push("GRANT CREATE TABLE ON SCHEMA " + qualified([database, schema]) + " TO ROLE " + r + ";")
+    lines.push("-- Only if the table already exists and another role owns it:")
+    lines.push("GRANT SELECT, INSERT, DELETE ON TABLE " + qualified([database, schema, table]) + " TO ROLE " + r + ";")
+
+    return Json {
+        sql: join(lines, "\n"),
+        notes: [
+            "Loading uses the connected account's credentials; nothing else is stored on the export.",
+            "Each run replaces the rows for the periods it exports (matched on EXPORT_ID and DAY) in one transaction, so re-runs and restatements never duplicate rows."
+        ]
+    }
+}

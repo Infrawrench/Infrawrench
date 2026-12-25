@@ -1,0 +1,321 @@
+import { sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { dict, includes, sorted } from "std/collections"
+import { compareLabels, numberText } from "std/intl"
+import { fixed, max, round } from "std/math"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { join, substring, toUpper } from "std/str"
+import { eprintln } from "std/io"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, timeOrNull } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { dayMillis, dayOf, dayPlus } from "./ranges"
+import { accountPlugin } from "./provider_call"
+import { perDollar } from "./anomalies"
+import { shortMoney } from "./alert_windows"
+import { Alert, Recipients, appUrl, reached, recipientsOf, routeAlert } from "./deliver"
+import { loadEfficiencySettings } from "./domains/wave3_costs_core"
+
+// Reserved capacity and savings plans: a word before one runs out, and once a
+// month about one that is mostly paid for and not used.
+
+const EVERY_MS = 3600000
+const EXPIRED_LOOKBACK = 90
+const MONTH_DAYS = 30.4
+
+lastLook := dict<number>()
+
+struct Holding {
+    row: Json
+    accountId: string
+    id: string
+    accountName: string
+    startDay: string
+    endDay: string
+    hourly: Json
+    // Whether its provider says which spend a commitment covered.
+    attributed: bool
+    delivered: number
+    activeDays: number
+    measuredDays: number
+}
+
+func dayIn(row: Json, column: string) string {
+    at := timeOrNull(row, column)
+    return at.present() ? substring(at.asText(), 0, 10) : ""
+}
+
+func holdings(services: ApiServices, orgId: string, first: string, last: string) Holding[] {
+    db := services.db
+    names := dict<string>()
+    var attributing: string[] = []
+    for a in rowsOrLog(db, "[commitment-alerts]", "SELECT id, plugin_id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)]) {
+        manifest := match accountPlugin(services, a.text("plugin_id")) { plugin: Plugin => plugin.manifest, _ => Json {}, }
+        if !manifest.get("commitments").present() { continue }
+        names.put(a.text("id"), a.text("display_name"))
+        if manifest.get("costs").flag("chargeTypes") { attributing.push(a.text("id")) }
+    }
+    var out: Holding[] = []
+    if names.size() == 0 { return out }
+    held := rowsOrLog(db, "[commitment-alerts]", "SELECT * FROM account_commitments WHERE organization_id = $1", [jsonValue(orgId)])
+    if held.length == 0 { return out }
+    args := [jsonValue(orgId), jsonValue(first), jsonValue(last)]
+    counted := dict<bool>()
+    for d in rowsOrLog(db, "[commitment-alerts]", "SELECT DISTINCT account_id, CAST(day AS TEXT) AS day FROM cost_daily WHERE organization_id = $1 AND day >= $2 AND day <= $3", args) { counted.put(d.text("account_id") + "\n" + substring(d.text("day"), 0, 10), true) }
+    delivered := dict<number>()
+    sums := "SELECT account_id, commitment_id, SUM(CASE WHEN amortized_reported <> 0 OR amortized_amount <> 0 THEN amortized_amount ELSE amount END) AS amount FROM cost_daily WHERE organization_id = $1 AND day >= $2 AND day <= $3 AND charge_type IN ('usage', 'commitment_covered_usage') AND commitment_id <> '' GROUP BY account_id, commitment_id"
+    for d in rowsOrLog(db, "[commitment-alerts]", sums, args) { delivered.put(d.text("account_id") + "\n" + d.text("commitment_id"), d.num("amount")) }
+    for row in held {
+        accountId := row.text("account_id")
+        if !names.has(accountId) { continue }
+        attributed := includes(attributing, accountId)
+        startDay := dayIn(row, "start_date")
+        endDay := dayIn(row, "end_date")
+        hourly := row.get("hourly_commitment_amount")
+        var active = 0
+        var measured = 0
+        if hourly.present() {
+            var day = startDay > first ? startDay : first
+            for day <= last && (endDay == "" || day <= endDay) {
+                active = active + 1
+                if attributed && counted.has(accountId + "\n" + day) { measured = measured + 1 }
+                day = dayPlus(day, 1)
+            }
+        }
+        out.push(Holding {
+            row, accountId, id: row.text("commitment_id"), accountName: names.getOr(accountId, ""), startDay, endDay, hourly, attributed,
+            delivered: attributed ? delivered.getOr(accountId + "\n" + row.text("commitment_id"), 0) : 0, activeDays: active, measuredDays: measured
+        })
+    }
+    return out
+}
+
+func money(amount: number, currency: Json) string { return shortMoney(amount, currency.present() ? currency.asText() : "USD") }
+
+func tell(services: ApiServices, orgId: string, settings: Json, what: string, alert: Alert, table: string, eventId: string) {
+    always := recipientsOf(settings.get("emailRecipients"))
+    if !reached(routeAlert(services, alert, always, "you are on the recipient list for " + what + " alerts", false)) { return }
+    match sqlExec(services.db, "UPDATE " + table + " SET notified_at = $2 WHERE id = $1", [jsonValue(eventId), jsonValue(isoFromMillis(currentMillis(services)))]) {
+        ok(_) => {},
+        err(e) => { eprintln("[commitment-alerts] " + e.message) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Running out
+// ---------------------------------------------------------------------------
+
+func sameKind(a: Json, b: Json) bool {
+    for key in ["kind", "region", "scope", "description"] { if a.text(key) != b.text(key) { return false } }
+    return true
+}
+
+// Less than nothing when the second is the earlier.
+func daysTo(first: string, then_: string) number { return round((dayMillis(then_) - dayMillis(first)) / 86400000) }
+
+// Its replacement is already bought: one of the same kind that starts when this
+// one ends. One that has run beside it for longer is a second one, not that.
+func replaced(h: Holding, all: Holding[]) bool {
+    for other in all {
+        if other.accountId != h.accountId || other.id == h.id || !sameKind(other.row, h.row) || other.row.text("state") == "expired" || other.startDay == "" { continue }
+        if daysTo(other.startDay, h.endDay) <= 1 && (other.endDay == "" || other.endDay > h.endDay) { return true }
+    }
+    return false
+}
+
+struct Ending {
+    holding: Holding
+    days: number
+    // The warning it has reached; 0 once it has ended.
+    horizon: number
+}
+
+func endings(all: Holding[], horizons: number[], alsoEnded: bool, today: string) Ending[] {
+    var out: Ending[] = []
+    if horizons.length == 0 { return out }
+    for h in all {
+        if h.endDay == "" || h.row.text("state") == "queued" || replaced(h, all) { continue }
+        days := daysTo(today, h.endDay)
+        var horizon = -1
+        if days < 0 {
+            if alsoEnded && -days <= EXPIRED_LOOKBACK { horizon = 0 }
+        } else { for limit in horizons { if days <= limit && (horizon < 0 || limit < horizon) { horizon = limit } } }
+        if horizon >= 0 { out.push(Ending { holding: h, days, horizon }) }
+    }
+    return sorted(out, (a: Ending, b: Ending) => a.days != b.days ? a.days - b.days : compareLabels(a.holding.row.text("description"), b.holding.row.text("description")))
+}
+
+func whenText(days: number) string {
+    if days == 0 { return "today" }
+    if days == 1 { return "tomorrow" }
+    if days > 1 { return "in " + days + " days" }
+    return days == -1 ? "yesterday" : (0 - days) + " days ago"
+}
+
+func coveredMonthly(h: Holding) Json { return h.attributed && h.measuredDays > 0 ? jsonValue(h.delivered / h.measuredDays * MONTH_DAYS) : jsonValue(null) }
+
+func endingBody(e: Ending) string {
+    h := e.holding
+    currency := h.row.get("currency")
+    var parts: string[] = []
+    if h.hourly.present() { parts.push("it commits about " + money(h.hourly.asNum() * 24 * MONTH_DAYS, currency) + "/month") }
+    var units: string[] = []
+    for u in jsonColumn(h.row, "unit_commitments").list() { units.push(numberText(u.num("amount"), "en-US", "", 0, 3) + " " + u.text("unit")) }
+    if units.length > 0 { parts.push("it commits " + join(units, ", ")) }
+    covered := coveredMonthly(h)
+    if covered.present() { parts.push("and is currently covering at least " + money(covered.asNum(), currency) + "/month of usage") }
+    clause := parts.length > 0 ? ": " + join(parts, ", ") : ""
+    subject := "\"" + h.row.text("description") + "\" on account \"" + h.accountName + "\""
+    when := whenText(e.days) + " (" + h.endDay + ")"
+    if e.horizon == 0 { return "infrawrench commitment expired: " + subject + " ended " + when + " and was not replaced" + clause + ". That usage is billing at on-demand rates now, which is more than the commitment charged for it. Buy a replacement, or confirm the workload is gone." }
+    return "infrawrench commitment expiry: " + subject + " ends " + when + clause + ". The usage it covers reverts to on-demand pricing the day it ends, which is never cheaper than the committed rate. Renew it, resize it, or budget for the increase."
+}
+
+func warnOfEndings(services: ApiServices, orgId: string, settings: Json, all: Holding[], today: string) {
+    var horizons: number[] = []
+    for h in settings.rows("commitmentExpiryHorizonDays") { if h.asNum() > 0 { horizons.push(round(h.asNum())) } }
+    for e in endings(all, horizons, settings.flag("commitmentExpiryAlertOnExpired"), today) {
+        h := e.holding
+        description := h.row.text("description")
+        covered := coveredMonthly(h)
+        // Once for each warning of each term.
+        won := findRow(
+            services.db,
+            "INSERT INTO commitment_expiry_events (id, organization_id, account_id, commitment_id, term_end_day, horizon_days, description, currency, hourly_commitment_amount, on_demand_monthly_amount, fired_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT DO NOTHING RETURNING id",
+            [jsonValue(uuid()), jsonValue(orgId), jsonValue(h.accountId), jsonValue(h.id), jsonValue(h.endDay), jsonValue(e.horizon), jsonValue(description), h.row.get("currency"), h.hourly, covered, jsonValue(isoFromMillis(currentMillis(services)))]
+        )
+        if won.problem != "" { eprintln("[commitment-alerts] " + won.problem) }
+        if !won.row.present() { continue }
+        var facts = Json { accountId: h.accountId, pluginId: h.row.get("plugin_id"), key: description, managePage: appUrl(services, "/org/" + orgId + "/costs") }
+        if covered.present() || h.hourly.present() { facts = facts.set("amountCents", jsonValue(round((covered.present() ? covered.asNum() : h.hourly.asNum() * 24 * MONTH_DAYS) * 100))) }
+        if h.row.get("currency").present() { facts = facts.set("currency", h.row.get("currency")) }
+        tell(services, orgId, settings, "commitment expiry", Alert {
+            orgId, trigger: "commitmentExpiryAlerts", severity: "warning",
+            title: e.horizon == 0 ? "Commitment expired: " + description : "Commitment expires " + whenText(e.days) + ": " + description,
+            body: endingBody(e), context: h.endDay + " · " + h.accountName + " · " + h.row.text("kind"), url: appUrl(services, "/org/" + orgId + "/costs"),
+            pushData: Json { type: "commitment_expiry", orgId, accountId: h.accountId, commitmentId: h.id, horizonDays: e.horizon }, facts
+        }, "commitment_expiry_events", won.row.text("id"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paid for and not used
+// ---------------------------------------------------------------------------
+
+struct Idle {
+    holding: Holding
+    share: number
+    owed: number
+    wasted: number
+}
+
+// Nothing measured is not the same as nothing used, so it is never idle.
+func idleOnes(all: Holding[], settings: Json) Idle[] {
+    var out: Idle[] = []
+    for h in all {
+        if h.row.text("state") != "active" || !h.attributed || !h.hourly.present() || h.measuredDays == 0 || h.measuredDays < settings.num("commitmentIdleMinMeasuredDays") { continue }
+        owed := h.hourly.asNum() * 24 * h.measuredDays
+        if owed <= 0 || h.delivered / owed >= settings.num("commitmentIdleThresholdPercent") / 100 { continue }
+        wasted := max(0, owed - h.delivered)
+        currency := h.row.get("currency").present() ? h.row.text("currency") : "USD"
+        if wasted >= settings.num("commitmentIdleMinWasteCents") / 100 * perDollar(currency) { out.push(Idle { holding: h, share: h.delivered / owed, owed, wasted }) }
+    }
+    return sorted(out, (a: Idle, b: Idle) => a.wasted != b.wasted ? b.wasted - a.wasted : compareLabels(a.holding.row.text("description"), b.holding.row.text("description")))
+}
+
+func warnOfIdle(services: ApiServices, orgId: string, settings: Json, all: Holding[], first: string, last: string) {
+    for i in idleOnes(all, settings) {
+        h := i.holding
+        description := h.row.text("description")
+        currency := h.row.get("currency")
+        month := substring(last, 0, 7)
+        percent := round(i.share * 100)
+        missing := h.activeDays - h.measuredDays
+        won := findRow(
+            services.db,
+            "INSERT INTO commitment_idle_events (id, organization_id, account_id, commitment_id, period_key, window_from, window_to, description, currency, utilization, obligation_amount, delivered_amount, wasted_amount, measured_days, missing_days, fired_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) ON CONFLICT DO NOTHING RETURNING id",
+            [jsonValue(uuid()), jsonValue(orgId), jsonValue(h.accountId), jsonValue(h.id), jsonValue(month), jsonValue(first), jsonValue(last), jsonValue(description), currency, jsonValue(i.share), jsonValue(i.owed), jsonValue(h.delivered), jsonValue(i.wasted), jsonValue(h.measuredDays), jsonValue(missing), jsonValue(isoFromMillis(currentMillis(services)))]
+        )
+        if won.problem != "" { eprintln("[commitment-alerts] " + won.problem) }
+        if !won.row.present() { continue }
+        url := appUrl(services, "/org/" + orgId + "/costs")
+        body := "infrawrench idle commitment: \"" + description + "\" on account \"" + h.accountName + "\" used " + percent + "% of its committed spend over " + first + "–" + last + (missing > 0 ? " (" + h.measuredDays + " of " + h.activeDays + " days had cost data)" : "") + ". That is " + money(i.wasted, currency) + " of the " + money(i.owed, currency) + " committed buying nothing. Move matching workloads onto its scope, resize it at renewal, or sell it on the marketplace if the provider has one."
+        var facts = Json { accountId: h.accountId, pluginId: h.row.get("plugin_id"), key: description, amountCents: round(i.wasted * 100), managePage: url }
+        if currency.present() { facts = facts.set("currency", currency) }
+        // By commitment and not by month, so next month's is said on the same issue.
+        facts = facts.set("finding", Json {
+            sourceKind: "commitment_idle", sourceId: h.accountId + ":" + h.id, title: description + " ran at " + percent + "% utilization",
+            details: [
+                Json { label: "Commitment", value: description }, Json { label: "Account", value: h.accountName }, Json { label: "Window", value: first + " to " + last },
+                Json { label: "Utilization", value: percent + "%" }, Json { label: "Wasted", value: fixed(i.wasted, 2) + (currency.present() ? " " + currency.asText() : "") }
+            ],
+            note: body, appUrl: url
+        })
+        tell(services, orgId, settings, "idle commitment", Alert {
+            orgId, trigger: "commitmentIdleAlerts", severity: "info", title: "Idle commitment (" + percent + "%): " + description, body,
+            context: first + "–" + last + " · " + h.accountName, url,
+            pushData: Json { type: "commitment_idle", orgId, accountId: h.accountId, commitmentId: h.id, periodKey: month }, facts
+        }, "commitment_idle_events", won.row.text("id"))
+    }
+}
+
+// Called when costs came in, which is when this can have changed.
+export func watchCommitments(services: ApiServices, orgId: string) void {
+    now := currentMillis(services)
+    if lastLook.has(orgId) && now - lastLook.getOr(orgId, 0) < EVERY_MS { return }
+    lastLook.put(orgId, now)
+    settings := loadEfficiencySettings(services.db, orgId)
+    if !settings.flag("commitmentExpiryEnabled") && !settings.flag("commitmentIdleEnabled") { return }
+    today := dayOf(now)
+    first := dayPlus(today, 1 - settings.num("commitmentIdleWindowDays"))
+    all := holdings(services, orgId, first, today)
+    if settings.flag("commitmentExpiryEnabled") { warnOfEndings(services, orgId, settings, all, today) }
+    if settings.flag("commitmentIdleEnabled") { warnOfIdle(services, orgId, settings, all, first, today) }
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func held(id: string, startDay: string, endDay: string) Holding {
+        return Holding { row: Json { kind: "ri", description: "db", state: "active", currency: "JPY" }, accountId: "a", id, accountName: "A", startDay, endDay, hourly: jsonValue(1), attributed: true, delivered: 0, activeDays: 30, measuredDays: 30 }
+    }
+
+    func seen(all: Holding[], today: string) string {
+        var out: string[] = []
+        for e in endings(all, [60, 30, 7], true, today) { out.push(e.holding.id + " " + e.horizon) }
+        return join(out, ",")
+    }
+
+    [test]
+    func each_warning_is_the_nearest_one_reached() {
+        one := [held("x", "2025-01-01", "2026-01-31")]
+        assertEq(seen(one, "2025-12-01"), "")
+        assertEq(seen(one, "2025-12-02"), "x 60")
+        assertEq(seen(one, "2026-01-10"), "x 30")
+        assertEq(seen(one, "2026-01-31"), "x 7")
+        assertEq(seen(one, "2026-02-01"), "x 0")
+        assertEq(seen(one, "2026-06-01"), "")
+    }
+
+    [test]
+    func one_already_replaced_is_left_alone() {
+        old := held("x", "2025-01-01", "2026-01-31")
+        assertEq(seen([old, held("y", "2026-02-01", "2027-01-31")], "2026-01-20"), "")
+        assertEq(seen([old, held("y", "2025-12-01", "2027-01-31")], "2026-01-20"), "x 30")
+        assertEq(seen([old, held("y", "2026-01-30", "2026-01-30")], "2026-01-20"), "y 30,x 30")
+    }
+
+    [test]
+    func waste_is_weighed_in_the_currency_it_is_in() {
+        settings := Json { commitmentIdleMinMeasuredDays: 14, commitmentIdleThresholdPercent: 70, commitmentIdleMinWasteCents: 5000 }
+        // 720 yen is not 50 dollars.
+        assertEq(idleOnes([held("x", "", "")], settings).length, 0)
+        h := held("x", "", "")
+        h.row = h.row.set("currency", jsonValue("USD"))
+        assertEq(idleOnes([h], settings)[0].wasted, 720)
+        h.measuredDays = 0
+        assertEq(idleOnes([h], settings).length, 0)
+    }
+}

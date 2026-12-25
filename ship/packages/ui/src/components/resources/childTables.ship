@@ -1,0 +1,94 @@
+import { jsonValue, readJson, indexBy } from "std/json"
+import { map, filter, includes, unique, concat } from "std/collections"
+import { stripSuffix, toLower, trim } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { strings, textOr } from "../records"
+import { ttl } from "../dns/rows"
+
+func recordColor(value: string) string {
+    if includes(["A","AAAA"],value) { return "blue" }
+    if includes(["CNAME","PTR","HTTPS","SVCB","URI"],value) { return "green" }
+    if includes(["MX","SRV","NAPTR"],value) { return "yellow" }
+    if includes(["CAA","DNSKEY","DS","TLSA","CERT","SMIMEA","SSHFP"],value) { return "red" }
+    return "gray"
+}
+
+func tableCell(column: Json, child: Json) Json {
+    source := column.get("source")
+    fields := child.get("fields")
+    kind := source.text("kind")
+    raw := kind == "field" ? fields.text(source.text("fieldKey")) : kind == "external-id" ? child.text("id") : child.text("displayName")
+    suffix := fields.text(column.text("stripSuffixFromFieldKey"))
+    value := suffix == "" ? raw : raw == suffix ? "@" : stripSuffix(raw,"." + suffix)
+    enabled := raw == "true" || raw == "1"
+    width := column.get("width")
+    mapped := column.get("valueMap").get(raw)
+    if mapped.exists() { return Json { format: "badge", value: mapped, width } }
+    format := column.get("format")
+    if format.asText() == "type-badge" { return Json { format: "badge", value, width, tone: recordColor(value) } }
+    if format.asText() == "proxy-status" { return Json { format, width, enabled, value: enabled ? "Proxied" : "DNS only" } }
+    if format.asText() == "boolean-yesno" { return Json { format, width, value: enabled ? "Yes" : "No" } }
+    if format.asText() == "ttl" {
+        seconds := trim(raw) == "" ? 0 : parseNumber(raw)
+        return Json { format, width, value: finite(seconds) ? ttl(jsonValue(seconds)) : raw }
+    }
+    return Json { value, format, width }
+}
+
+func childRow(row: Json, spec: Json, schema: Json) Json {
+    rule := spec.get("readOnlyRowWhen")
+    fields := row.get("fields")
+    managed := includes(strings(rule.rows("fieldValues")),fields.text(rule.text("fieldKey")))
+    click := spec.text("onRowClick")
+    edit := click == "edit" && schema.get("fields").present()
+    action := click == "none" || (edit && managed) ? "" : edit ? "edit" : "open"
+    var item = row.set("action",action)
+    if spec.get("columns").present() {
+        item = item.set("cells",map(spec.rows("columns"),(column: Json) => tableCell(column,row)))
+    }
+    if schema.get("showcase").present() {
+        var showcase: string[] = []
+        for field in schema.rows("showcase") {
+            value := fields.get(field.text("key"))
+            if value.present() { showcase.push(field.text("label") + " " + value.asText()) }
+        }
+        item = item.set("showcase",showcase)
+    }
+    return item
+}
+
+export func childLayout(raw: string) string {
+    view := readJson(raw)
+    detail := view.get("detailSchema")
+    tables := detail.rows("childTables")
+    types := view.rows("childTypes")
+    if types.length == 0 && tables.length == 0 { return "" }
+    specs := indexBy(tables,"typeId")
+    schemas := indexBy(types,"id")
+    ids := unique(concat(map(tables,(t: Json) => t.text("typeId")),map(types,(t: Json) => t.text("id"))))
+    hidden := strings(detail.rows("hiddenChildTypeIds"))
+    var groups: Json[] = []
+    for id in ids {
+        if includes(hidden,id) { continue }
+        spec := specs.get(id)
+        schema := schemas.get(id)
+        children := filter(view.rows("childResources"),(item: Json) => item.text("resourceTypeId") == id)
+        if !spec.present() && !schema.flag("supportsCreate") && children.length == 0 { continue }
+        var tabs: string[] = []
+        for tab in detail.rows("customTabs") {
+            if includes(strings(tab.rows("childResourceTypeIds")),id) { tabs.push("custom:" + tab.text("id")) }
+        }
+        if tabs.length == 0 { tabs.push("Overview") }
+        name := textOr(schema.text("displayName"),"record")
+        plural := textOr(schema.text("pluralDisplayName"),name + "s")
+        groups.push(Json {
+            id, tabs, typeName: name, topLevel: schema.flag("topLevel"),
+            title: textOr(spec.text("title"),plural), icon: textOr(schema.text("iconKey"),"box"),
+            columns: spec.get("columns"), fields: schema.get("fields"),
+            empty: spec.present() ? textOr(spec.text("emptyText"),"No items yet.") : "No " + toLower(plural) + " yet.",
+            create: schema.flag("supportsCreate") ? textOr(spec.text("createLabel"),"+ Create " + name) : "",
+            rows: map(children,(child: Json) => childRow(child,spec,schema))
+        })
+    }
+    return Json { groups }.encode()
+}

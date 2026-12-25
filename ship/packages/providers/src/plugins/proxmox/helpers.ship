@@ -1,0 +1,125 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { split } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
+import { pveGet } from "./api"
+import { truthy } from "./mappers"
+import { seg } from "./constants"
+
+func cacheMs() number { return 10000 }
+
+export func invalidateCache(cache: Dict<Json>) void {
+    cache.remove("resources")
+}
+
+export func clusterResources(cfg: Json, cache: Dict<Json>, http: HttpHostServices) Json {
+    tsNow := now()
+    if cache.has("resources") {
+        entry := cache.getOr("resources", Json {})
+        if tsNow - entry.num("at") < cacheMs() {
+            return Json { ok: true, items: entry.rows("items") }
+        }
+    }
+    res := pveGet(cfg, http, "/cluster/resources", Json {})
+    if !res.flag("ok") {
+        cache.remove("resources")
+        return res
+    }
+    items := res.get("data").kind() == "array" ? res.get("data").list() : []
+    cache.put("resources", Json { at: tsNow, items })
+    return Json { ok: true, items }
+}
+
+export func locateGuest(cfg: Json, cache: Dict<Json>, http: HttpHostServices, vmidRaw: string) Json {
+    id := parseNumber(vmidRaw)
+    allRes := clusterResources(cfg, cache, http)
+    if !allRes.flag("ok") { return allRes }
+    for r in allRes.rows("items") {
+        rt := r.text("type")
+        if (rt == "qemu" || rt == "lxc") && finite(id) && r.num("vmid") == id && r.text("node") != "" {
+            return Json {
+                ok: true,
+                loc: Json {
+                    node: r.text("node"),
+                    kind: rt,
+                    vmid: id,
+                    resource: r
+                }
+            }
+        }
+    }
+    return Json {
+        ok: false,
+        status: 404,
+        error: "Proxmox VE guest " + vmidRaw + " was not found in the cluster"
+    }
+}
+
+export func guestPath(loc: Json) string {
+    return "/nodes/" + seg(loc.text("node")) + "/" + loc.text("kind") + "/" + loc.num("vmid")
+}
+
+export func storagesWithContent(cfg: Json, cache: Dict<Json>, http: HttpHostServices, content: string) Json {
+    allRes := clusterResources(cfg, cache, http)
+    if !allRes.flag("ok") { return allRes }
+    seen := dict<bool>()
+    var out: Json[] = []
+    for r in allRes.rows("items") {
+        if r.text("type") != "storage" || r.text("storage") == "" || r.text("node") == "" { continue }
+        st := r.text("status")
+        if st != "" && st != "available" { continue }
+        contents := split(r.text("content"), ",")
+        if !includes(contents, content) { continue }
+        shared := truthy(r.get("shared"))
+        key := shared ? r.text("storage") : r.text("node") + "/" + r.text("storage")
+        if seen.has(key) { continue }
+        seen.put(key, true)
+        out.push(Json {
+            node: r.text("node"),
+            storage: r.text("storage"),
+            shared
+        })
+    }
+    ordered := sorted(out, (a: Json, b: Json) => compareText(a.text("storage") + a.text("node"), b.text("storage") + b.text("node")))
+    return Json { ok: true, stores: ordered }
+}
+
+export func storageContent(cfg: Json, http: HttpHostServices, node: string, storage: string, content: string) Json {
+    params := content != "" ? Json { content } : Json {}
+    res := pveGet(cfg, http, "/nodes/" + seg(node) + "/storage/" + seg(storage) + "/content", params)
+    if !res.flag("ok") { return res }
+    items := res.get("data").kind() == "array" ? res.get("data").list() : []
+    return Json { ok: true, items }
+}
+
+export func makePveInstance(
+    acctId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentResourceId: string,
+    resolvedOutputs: Json
+) Json {
+    tsIso := isoFromMillis(now())
+    outs := resolvedOutputs.kind() == "object" ? resolvedOutputs : Json {}
+    var inst = Json {
+        id: acctId + ":" + typeId + ":" + externalId,
+        pluginId: "proxmox",
+        resourceTypeId: typeId,
+        accountId: acctId,
+        displayName,
+        fields,
+        resolvedOutputs: outs,
+        secretStates: [],
+        externalId,
+        createdAt: tsIso,
+        updatedAt: tsIso
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}

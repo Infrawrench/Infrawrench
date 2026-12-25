@@ -1,0 +1,455 @@
+{
+  "/carbon": {
+    "windowDays": 30,
+    "totalKgCo2e": 19.4,
+    "totalKwh": 104.5,
+    "estimatedCount": 2,
+    "unestimatedCount": 1,
+    "duplicateCount": 1,
+    "byProvider": [
+      {
+        "key": "aws",
+        "label": "AWS",
+        "kgCo2e": 19.4,
+        "kwh": 104.5,
+        "resourceCount": 2
+      }
+    ],
+    "byRegion": [
+      {
+        "key": "eu-west-1",
+        "label": "eu-west-1",
+        "kgCo2e": 19.4,
+        "kwh": 104.5,
+        "resourceCount": 2
+      }
+    ],
+    "byAccount": [
+      {
+        "key": "cloud-qa",
+        "label": "QA cloud",
+        "kgCo2e": 19.4,
+        "kwh": 104.5,
+        "resourceCount": 2
+      }
+    ],
+    "rows": [
+      {
+        "resourceId": "worker",
+        "displayName": "API worker",
+        "gridZone": "Ireland",
+        "kgCo2e": 12.2,
+        "kwh": 65.7
+      },
+      {
+        "resourceId": "db",
+        "displayName": "Orders DB",
+        "gridZone": "Ireland",
+        "kgCo2e": 7.2,
+        "kwh": 38.8
+      }
+    ],
+    "unestimated": [
+      {
+        "displayName": "Archive node",
+        "resourceId": "archive",
+        "reason": "unknown-size"
+      }
+    ],
+    "assumptions": {
+      "cpuUtilization": 0.3,
+      "pue": {
+        "aws": 1.12
+      },
+      "coefficientVintage": "2024",
+      "coefficientSource": "Fixture",
+      "scope": "Synthetic inventory",
+      "vcpuWatts": {}
+    },
+    "generatedAt": "2026-12-22T08:00:00Z"
+  },
+  "/credits": {
+    "pots": [
+      {
+        "accountId": "cloud-qa",
+        "accountName": "QA cloud",
+        "pluginId": "aws",
+        "capabilityLabel": "Credits",
+        "topUpUrl": null,
+        "potKey": "trial",
+        "label": "Platform credits",
+        "remaining": 142.5,
+        "currency": "USD",
+        "granted": 500,
+        "creditExpiresAt": null,
+        "observedAt": "2026-12-22T00:00:00Z",
+        "burnPerDay": 8,
+        "burnSpanDays": 30,
+        "observations": 30,
+        "topUps": 1,
+        "runwayDays": 17.8125,
+        "exhaustedAt": "2027-01-09",
+        "neverEmpties": false,
+        "limitedByExpiry": false,
+        "urgency": "ok"
+      }
+    ],
+    "failures": [],
+    "pendingAccountIds": [],
+    "burnWindowDays": 30
+  },
+  "/commitments": {
+    "holdings": [],
+    "coverage": {
+      "available": true,
+      "currencies": [
+        {
+          "currency": "USD",
+          "coveredAmount": 125,
+          "uncoveredAmount": 125,
+          "uncoveredEligibleAmount": 75,
+          "broadRatio": 0.5,
+          "narrowRatio": 0.625
+        }
+      ],
+      "excludedAccountIds": []
+    },
+    "planner": {
+      "available": true,
+      "windowDayCount": 30,
+      "recommendations": [
+        {
+          "pluginId": "aws",
+          "service": "Compute",
+          "region": "eu-west-1",
+          "currency": "USD",
+          "recommendedDailyCommitment": 18,
+          "recommendedHourlyCommitment": 0.75,
+          "annualCommitment": 6570,
+          "p50DailySpend": 24,
+          "savingBasis": "range",
+          "discountRateMin": 0.1,
+          "discountRateMax": 0.25,
+          "estimatedAnnualSavingMin": 657,
+          "estimatedAnnualSavingMax": 1642.5,
+          "breakEvenUtilization": 0.75,
+          "annualLossIfUsageHalves": 1642.5
+        }
+      ],
+      "rejected": []
+    },
+    "failures": [],
+    "pendingAccountIds": [],
+    "utilizationWindowDays": 30,
+    "plannerWindowDays": 30
+  },
+  "/commitments/reports": [],
+  "/commitments/report-options": {
+    "accounts": [],
+    "providers": [],
+    "services": [],
+    "regions": [],
+    "commitments": []
+  },
+  "/network-flows": {
+    "enabled": true,
+    "initialLookbackDays": 7,
+    "estimated": true,
+    "range": {
+      "from": "2026-11-23",
+      "to": "2026-12-22"
+    },
+    "scopes": [
+      {
+        "scope": "cross_zone",
+        "direction": "egress",
+        "bytes": 80000000000,
+        "estimatedCost": 0.8,
+        "currency": "USD",
+        "crossedZone": true,
+        "crossedRegion": false,
+        "leftCloud": false,
+        "unattributedBytes": 4000000000,
+        "truncatedBytes": 0
+      }
+    ],
+    "topFlows": [
+      {
+        "source": {
+          "label": "API worker",
+          "ref": "worker",
+          "zone": "a",
+          "region": "eu-west-1",
+          "service": null,
+          "resourceTypeId": "ec2"
+        },
+        "destination": {
+          "label": "Orders DB",
+          "ref": "db",
+          "zone": "b",
+          "region": "eu-west-1",
+          "service": null,
+          "resourceTypeId": "rds"
+        },
+        "scope": "cross_zone",
+        "direction": "egress",
+        "attribution": "resolved",
+        "bytes": 76000000000,
+        "packets": 120,
+        "estimatedCost": 0.76,
+        "currency": "USD",
+        "accountId": "cloud-qa",
+        "pluginId": "aws",
+        "days": 3
+      }
+    ],
+    "accounts": [],
+    "rateCards": [
+      {
+        "pluginId": "aws",
+        "currency": "USD",
+        "asOf": "2026-12-01",
+        "perGb": {
+          "cross_zone": 0.01
+        },
+        "queriesBillable": true,
+        "sampled": false
+      }
+    ],
+    "totals": {
+      "bytes": 80000000000,
+      "estimatedCost": 0.8,
+      "currency": "USD",
+      "unattributedBytes": 4000000000,
+      "truncatedBytes": 0
+    }
+  },
+  "/network-flows/reports": [],
+  "/network-flows/report-options": {
+    "accounts": [],
+    "networks": [],
+    "regions": [],
+    "zones": [],
+    "services": [],
+    "resourceTypes": [],
+    "endpoints": [],
+    "trafficClasses": ["cross_zone"]
+  },
+  "/costs/anomalies": {
+    "anomalies": []
+  },
+  "/cost-alerts": {
+    "alerts": []
+  },
+  "/cost-alerts/events": {
+    "events": []
+  },
+  "/costs/efficiency-alerts": {
+    "events": []
+  },
+  "/savings/findings": {
+    "findings": [],
+    "summary": {
+      "counts": {
+        "ready": 0,
+        "in_progress": 0,
+        "completed": 0,
+        "archived": 0
+      },
+      "potentialMonthly": [],
+      "unpricedOpenCount": 0,
+      "realized": [],
+      "realizedWindowDays": 30,
+      "savingsRate": null
+    },
+    "unavailable": [],
+    "generatedAt": "2026-12-22T08:00:00Z"
+  },
+  "/savings/findings?refresh=true": {
+    "findings": [
+      {
+        "key": "oversized:worker",
+        "kind": "oversized",
+        "sourceId": "worker",
+        "title": "Downsize worker",
+        "detail": "CPU peaks at 12%.",
+        "pluginId": "aws",
+        "pluginName": "AWS",
+        "accountId": "example",
+        "accountName": "Example services",
+        "region": "eu-west-1",
+        "resourceId": "worker",
+        "resourceName": "worker",
+        "resourceTypeId": "instance",
+        "resourceTypeName": "Compute",
+        "tags": {
+          "team": "ops"
+        },
+        "monthlySavings": {
+          "currency": "USD",
+          "amount": 81.5
+        },
+        "status": "ready",
+        "statusChangedAt": null,
+        "statusChangedBy": null,
+        "statusNote": null,
+        "resolution": null,
+        "detectedAt": "2026-10-02T09:00:00Z",
+        "lastSeenAt": "2026-12-22T08:00:00Z",
+        "present": true,
+        "realizedSavings": null
+      },
+      {
+        "key": "orphan:cache",
+        "kind": "orphan",
+        "sourceId": "cache",
+        "title": "Idle cache",
+        "detail": "No recent connections.",
+        "pluginId": "aws",
+        "pluginName": "AWS",
+        "accountId": "example",
+        "accountName": "Example services",
+        "region": "eu-west-1",
+        "resourceId": "cache",
+        "resourceName": "cache",
+        "resourceTypeId": "instance",
+        "resourceTypeName": "Compute",
+        "tags": {
+          "team": "core"
+        },
+        "monthlySavings": {
+          "currency": "USD",
+          "amount": 40
+        },
+        "status": "in_progress",
+        "statusChangedAt": "2026-10-09T12:00:00Z",
+        "statusChangedBy": {
+          "name": "Rae"
+        },
+        "statusNote": "Capacity review",
+        "resolution": null,
+        "detectedAt": "2026-10-02T09:00:00Z",
+        "lastSeenAt": "2026-12-22T08:00:00Z",
+        "present": true,
+        "realizedSavings": null
+      }
+    ],
+    "summary": {
+      "counts": {
+        "ready": 1,
+        "in_progress": 1,
+        "completed": 0,
+        "archived": 0
+      },
+      "potentialMonthly": [
+        {
+          "amount": 121.5,
+          "currency": "USD"
+        }
+      ],
+      "unpricedOpenCount": 0,
+      "realized": [],
+      "realizedWindowDays": 30,
+      "savingsRate": null
+    },
+    "unavailable": [],
+    "generatedAt": "2026-12-22T08:00:00Z"
+  },
+  "/savings-views": [],
+  "/orphans": {
+    "accounts": [],
+    "costBasis": "unavailable",
+    "costWindowDays": 30,
+    "unownedCount": 0,
+    "totalCount": 0
+  },
+  "/rightsizing": {
+    "accounts": [],
+    "totalCount": 0,
+    "windowDays": 30,
+    "generatedAt": "2026-12-22T08:00:00Z"
+  },
+  "/extended-support": {
+    "findings": [],
+    "totalCount": 0,
+    "counts": {
+      "upcoming": 0,
+      "surcharged": 0,
+      "unsupported": 0,
+      "end-of-life": 0
+    },
+    "currentMonthly": [],
+    "upcomingMonthly": [],
+    "leadDays": 60,
+    "billing": {
+      "windowDays": 30,
+      "accounts": [],
+      "unattributed": []
+    },
+    "generatedAt": "2026-12-22T08:00:00Z"
+  },
+  "/seats": {
+    "inactiveDays": 60,
+    "seats": [],
+    "findings": [],
+    "savingsMonthly": [],
+    "spendMonthly": [],
+    "counts": {
+      "seats": 0,
+      "unknownActivity": 0
+    },
+    "accounts": []
+  },
+  "/schedules": {
+    "schedules": []
+  },
+  "/savings/realized": {
+    "from": "2026-11-23",
+    "to": "2026-12-22",
+    "settings": {
+      "horizonMonths": 12,
+      "shortfallThresholdPercent": 70,
+      "baselineWindowDays": 14
+    },
+    "totals": [],
+    "byMonth": [],
+    "byKind": [],
+    "byCostCentre": [],
+    "byAccount": [],
+    "events": [],
+    "shortfallCount": 0,
+    "unmeasuredCount": 0
+  },
+  "/business-metrics": {
+    "metrics": []
+  },
+  "/business-metrics/usage-units": {
+    "units": []
+  },
+  "/saved-cost-filters": [],
+  "/cost-scenarios": {
+    "models": []
+  },
+  "/tag-policy/compliance": {
+    "policy": {
+      "requiredTags": []
+    },
+    "accounts": []
+  },
+  "/costs/untagged": {
+    "from": "2026-11-23",
+    "to": "2026-12-22",
+    "requiredKeys": [],
+    "currencies": [],
+    "totals": {},
+    "untaggedTotals": {},
+    "byKey": [],
+    "topUntagged": []
+  },
+  "/costs/showback": {
+    "from": "2026-11-23",
+    "to": "2026-12-22",
+    "currencies": [],
+    "centres": []
+  }
+}

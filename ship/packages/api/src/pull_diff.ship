@@ -1,0 +1,173 @@
+// Which Terraform resources a set of changed files adds, changes or removes.
+import { Dict, compareText, dict, sorted } from "std/collections"
+import { testPattern } from "std/regex"
+import { endsWith, join, lastIndexOf, len, startsWith, substring, trim, trimEndChars } from "std/str"
+import { jsonValue } from "std/json"
+import { HclBlock, HclMove, changedAttributes, parseHcl } from "./hcl_blocks"
+
+const MOST_FILES = 50
+const MOST_BLOCKS = 200
+
+export struct SourceFile {
+    path: string
+    // Where the file was before a rename, or "".
+    previous: string
+    before: string | null
+    after: string | null
+}
+
+export struct BlockChange {
+    action: string
+    address: string
+    kind: string
+    directory: string
+    path: string
+    // 0 for a removed block.
+    line: number
+    before: HclBlock | null
+    after: HclBlock | null
+    changed: string[]
+    movedFrom: string
+}
+
+export struct TerraformDiff {
+    files: Json[]
+    changes: BlockChange[]
+    notes: string[]
+    errors: string[]
+    truncated: bool
+}
+
+struct Placed {
+    block: HclBlock
+    path: string
+}
+
+struct Folder {
+    before: Dict<Placed>
+    after: Dict<Placed>
+    moves: HclMove[]
+}
+
+export func plainDirectory(given: string) string {
+    var out = trim(given)
+    for startsWith(out, "/") { out = substring(out, 1, len(out)) }
+    return trimEndChars(out, "/")
+}
+
+export func inDirectories(path: string, directories: string[]) bool {
+    if directories.length == 0 { return true }
+    for given in directories {
+        dir := plainDirectory(given)
+        if dir == "" || path == dir || startsWith(path, dir + "/") { return true }
+    }
+    return false
+}
+
+// "terraform", "kubernetes" or "". A manifest is only known by its contents.
+export func fileKind(path: string, content: string) string {
+    if endsWith(path, ".tf") { return "terraform" }
+    if !testPattern("\\.ya?ml$", "i", path) || content == "" { return "" }
+    return testPattern("^apiVersion:", "m", content) && testPattern("^kind:", "m", content) ? "kubernetes" : ""
+}
+
+func textOf(side: string | null) string {
+    return match side {
+        text: string => text,
+        _ => "",
+    }
+}
+
+// What there is to classify a file by: how it is now, or how it was.
+export func contentOf(f: SourceFile) string { return f.after != null ? textOf(f.after) : textOf(f.before) }
+
+func statusOf(f: SourceFile) string {
+    if f.before == null { return "added" }
+    if f.after == null { return "removed" }
+    return f.previous != "" && f.previous != f.path ? "renamed" : "modified"
+}
+
+func directoryOf(path: string) string {
+    at := lastIndexOf(path, "/")
+    return at < 0 ? "" : substring(path, 0, at)
+}
+
+export func diffFiles(input: SourceFile[], directories: string[]) TerraformDiff {
+    out := TerraformDiff { files: [], changes: [], notes: [], errors: [], truncated: false }
+    var relevant: SourceFile[] = []
+    for f in input { if fileKind(f.path, contentOf(f)) != "" && inDirectories(f.path, directories) { relevant.push(f) } }
+    if relevant.length > MOST_FILES {
+        out.truncated = true
+        out.notes.push("Only the first " + MOST_FILES + " of " + relevant.length + " infrastructure files were analysed.")
+    }
+    folders := dict<Folder>()
+    folderOf := (dir: string) => {
+        if !folders.has(dir) { folders.put(dir, Folder { before: dict<Placed>(), after: dict<Placed>(), moves: [] }) }
+        return folders.getOr(dir, Folder { before: dict<Placed>(), after: dict<Placed>(), moves: [] })
+    }
+    modules := dict<bool>()
+    for i, f := range relevant {
+        if i >= MOST_FILES { break }
+        kind := fileKind(f.path, contentOf(f))
+        read := kind == "terraform"
+        note := read ? jsonValue(null) : jsonValue("Kubernetes manifests are listed but not priced; workload cost is allocated from the cluster's nodes after it runs.")
+        out.files.push(Json { path: f.path, kind, status: statusOf(f), analysed: read, note })
+        if !read { continue }
+        for now in [false, true] {
+            side := now ? f.after : f.before
+            if side == null { continue }
+            path := now || f.previous == "" ? f.path : f.previous
+            parsed := parseHcl(textOf(side))
+            folder := folderOf(directoryOf(path))
+            for message in parsed.errors { out.errors.push(path + ": " + message) }
+            for name in parsed.modules { modules.put(path + ": module \"" + name + "\"", true) }
+            into := now ? folder.after : folder.before
+            for block in parsed.resources { into.put(block.address, Placed { block, path }) }
+            if now { for m in parsed.moves { folder.moves.push(m) } }
+        }
+    }
+    nowhere := HclBlock { kind: "", address: "", line: 0, attributes: dict<Json>(), nested: dict<string>() }
+    nothing := Placed { block: nowhere, path: "" }
+    for dir in sorted(folders.keys(), compareText) {
+        folder := folderOf(dir)
+        a := folder.before
+        b := folder.after
+        renamedTo := dict<string>()
+        renamedFrom := dict<string>()
+        for m in folder.moves {
+            if a.has(m.was) && !b.has(m.was) && b.has(m.now) && !a.has(m.now) { renamedTo.put(m.was, m.now) }
+        }
+        for was in renamedTo.keys() { renamedFrom.put(renamedTo.getOr(was, ""), was) }
+        for address in b.keys() {
+            side := b.getOr(address, nothing)
+            earlier := renamedFrom.getOr(address, address)
+            if !a.has(earlier) {
+                out.changes.push(BlockChange { action: "create", address, kind: side.block.kind, directory: dir, path: side.path, line: side.block.line, before: null, after: side.block, changed: [], movedFrom: "" })
+                continue
+            }
+            prior := a.getOr(earlier, nothing)
+            changed := changedAttributes(prior.block, side.block)
+            if changed.length == 0 && earlier == address { continue }
+            out.changes.push(BlockChange { action: "update", address, kind: side.block.kind, directory: dir, path: side.path, line: side.block.line, before: prior.block, after: side.block, changed, movedFrom: earlier == address ? "" : earlier })
+        }
+        for address in a.keys() {
+            if b.has(address) || renamedTo.has(address) { continue }
+            side := a.getOr(address, nothing)
+            out.changes.push(BlockChange { action: "delete", address, kind: side.block.kind, directory: dir, path: side.path, line: 0, before: side.block, after: null, changed: [], movedFrom: "" })
+        }
+    }
+    named := modules.keys()
+    if named.length > 0 {
+        var shown: string[] = []
+        for i, m := range named { if i < 3 { shown.push(m) } }
+        out.notes.push("Module calls are not expanded, so resources declared inside modules are not covered (" + join(shown, ", ") + (named.length > 3 ? ", …" : "") + ").")
+    }
+    if out.changes.length > MOST_BLOCKS {
+        out.truncated = true
+        out.notes.push("Only the first " + MOST_BLOCKS + " of " + out.changes.length + " changed blocks were analysed.")
+        var kept: BlockChange[] = []
+        for i, c := range out.changes { if i < MOST_BLOCKS { kept.push(c) } }
+        out.changes = kept
+    }
+    return out
+}

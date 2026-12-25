@@ -1,0 +1,576 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join } from "std/str"
+import { finite } from "std/math"
+import {
+    formatBytes,
+    joinSubtitle,
+    labeledOutputItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+import { apiKeyRoles, apiKeyRoleLabel } from "./mappers"
+
+export func enrichNamespaces() string { return "__namespaces" }
+export func enrichBackups() string { return "__backups" }
+export func enrichSchedules() string { return "__schedules" }
+export func enrichFiles() string { return "__files" }
+export func enrichHistory() string { return "__history" }
+export func enrichIndexes() string { return "__indexes" }
+
+export func assistantModels() string[] {
+    return [
+        "gpt-4o",
+        "gpt-4.1",
+        "o4-mini",
+        "claude-sonnet-4-5",
+        "gemini-2.5-pro"
+    ]
+}
+
+func parseJsonArray(v: Json) Json[] {
+    if v.kind() != "string" || v.asText() == "" { return [] }
+    parsed := readJson(v.asText())
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+export func resourceStatus(resource: Json) string {
+    fields := resource.get("fields")
+    s := fields.text("status")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "index" {
+        if s == "Ready" {
+            return fields.text("readCapacityState") == "Error" ? "degraded" : "healthy"
+        }
+        if s == "InitializationFailed" || s == "Failed" { return "error" }
+        if s == "Disabled" { return "info" }
+        if s != "" { return "provisioning" }
+        return "unknown"
+    }
+    if typeId == "collection" || typeId == "backup" || typeId == "assistant" {
+        if s == "Ready" { return "healthy" }
+        if s == "InitializationFailed" || s == "Failed" { return "error" }
+        if s == "Terminated" { return "info" }
+        if s != "" { return "provisioning" }
+        return "unknown"
+    }
+    if typeId == "backup-schedule" {
+        en := fields.get("enabled")
+        if (en.kind() == "boolean" && !en.asBool()) || en.asText() == "false" {
+            return "info"
+        }
+        return "healthy"
+    }
+    if typeId == "restore-job" {
+        if s == "Completed" { return "healthy" }
+        if s == "Failed" { return "error" }
+        if s == "Pending" { return "provisioning" }
+        return "info"
+    }
+    return "info"
+}
+
+func makePluginAction(
+    label: string,
+    actionId: string,
+    confirmMsg: string,
+    successMsg: string,
+    danger: bool,
+    destructive: bool
+) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func consoleUrl(resource: Json) string {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "index" || typeId == "backup-schedule" {
+        return "https://app.pinecone.io/organizations/-/projects/-/indexes"
+    }
+    if typeId == "backup" || typeId == "restore-job" {
+        return "https://app.pinecone.io/organizations/-/projects/-/backups"
+    }
+    if typeId == "collection" {
+        return "https://app.pinecone.io/organizations/-/projects/-/collections"
+    }
+    if typeId == "assistant" {
+        return "https://app.pinecone.io/organizations/-/projects/-/assistant"
+    }
+    if typeId == "api-key" {
+        return "https://app.pinecone.io/organizations/-/projects/-/keys"
+    }
+    if typeId == "project" {
+        return "https://app.pinecone.io/organizations/-/settings/projects"
+    }
+    return "https://app.pinecone.io/organizations/-/settings/access"
+}
+
+func indexActions(resource: Json) Json[] {
+    fields := resource.get("fields")
+    var actions: Json[] = []
+    deployment := fields.text("deploymentType")
+    ready := fields.text("status") == "Ready"
+    idxName := fields.text("name") != "" ? fields.text("name") : "index"
+    if deployment != "pod" && ready {
+        actions.push(Json {
+            kind: "action",
+            label: "Back up now",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "createBackup",
+                title: "Back up index",
+                description: "Takes an on-demand backup of the index. Backups are billed for storage until deleted.",
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Backup name",
+                        kind: "text",
+                        required: false,
+                        placeholder: idxName + "-backup",
+                        description: "Lowercase letters, digits and hyphens, up to 45 characters"
+                    },
+                    Json {
+                        key: "description",
+                        label: "Description",
+                        kind: "text",
+                        required: false
+                    }
+                ],
+                submitLabel: "Create backup"
+            }
+        })
+    }
+    if deployment == "pod" && ready {
+        actions.push(Json {
+            kind: "action",
+            label: "Save as collection",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "createCollection",
+                title: "Save as collection",
+                description: "Copies the index's records into a static collection.",
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Collection name",
+                        kind: "text",
+                        required: true,
+                        placeholder: idxName + "-snapshot"
+                    }
+                ],
+                submitLabel: "Create collection"
+            }
+        })
+    }
+    if fields.text("deletionProtection") == "enabled" {
+        actions.push(makePluginAction(
+            "Disable deletion protection",
+            "disable-deletion-protection",
+            "Allow this index to be deleted?",
+            "Deletion protection disabled.",
+            false,
+            false
+        ))
+    } else {
+        actions.push(makePluginAction(
+            "Enable deletion protection",
+            "enable-deletion-protection",
+            "",
+            "Deletion protection enabled.",
+            false,
+            false
+        ))
+    }
+    if fields.text("readCapacityMode") == "Dedicated" {
+        actions.push(makePluginAction(
+            "Switch to on-demand reads",
+            "read-capacity-on-demand",
+            "Release the dedicated read nodes and bill reads per read unit instead? Query latency may change.",
+            "Read capacity is switching to on-demand.",
+            false,
+            false
+        ))
+    }
+    return actions
+}
+
+func backupActions(resource: Json) Json[] {
+    fields := resource.get("fields")
+    if fields.text("status") != "Ready" { return [] }
+    source := fields.text("sourceIndexName") != "" ? fields.text("sourceIndexName") : "index"
+    return [
+        Json {
+            kind: "action",
+            label: "Restore to new index",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "restoreBackup",
+                title: "Restore backup",
+                description: "Creates a new serverless index from this backup. The source index is left untouched.",
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "New index name",
+                        kind: "text",
+                        required: true,
+                        placeholder: source + "-restored",
+                        description: "Lowercase letters, digits and hyphens, up to 45 characters"
+                    },
+                    Json {
+                        key: "deletionProtection",
+                        label: "Deletion protection",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "disabled",
+                        options: [
+                            Json { id: "disabled", label: "Disabled" },
+                            Json { id: "enabled", label: "Enabled" }
+                        ]
+                    }
+                ],
+                submitLabel: "Restore"
+            }
+        }
+    ]
+}
+
+func rotateActions(resource: Json) Json[] {
+    if resource.text("resourceTypeId") != "service-account" { return [] }
+    return [
+        makePluginAction(
+            "Rotate client secret",
+            "rotate-secret",
+            "Rotate this service account's client secret? The current secret stops working immediately.",
+            "Secret rotated. The new secret is in the Client Secret output.",
+            true,
+            false
+        )
+    ]
+}
+
+func headerActions(resource: Json) Json[] {
+    typeId := resource.text("resourceTypeId")
+    var actions: Json[] = []
+    if typeId == "index" {
+        actions = indexActions(resource)
+    } else if typeId == "backup" {
+        actions = backupActions(resource)
+    } else if typeId == "service-account" {
+        actions = rotateActions(resource)
+    }
+    actions.push(Json {
+        kind: "action",
+        label: "Open in Pinecone",
+        action: Json { "type": "open-url", url: consoleUrl(resource) }
+    })
+    actions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+    return actions
+}
+
+func displayValue(key: string, val: Json) string {
+    if val.kind() == "boolean" {
+        return val.asBool() ? "Yes" : "No"
+    }
+    if key == "sizeBytes" && val.kind() == "number" {
+        return formatBytes(val.asNum())
+    }
+    if key == "roles" && val.kind() == "string" {
+        var cleaned: string[] = []
+        for part in split(val.asText(), ",") {
+            t := trim(part)
+            if t != "" { cleaned.push(t) }
+        }
+        return join(cleaned, ", ")
+    }
+    return val.asText()
+}
+
+func findTypeDef(resourceTypes: Json[], typeId: string) Json {
+    for rt in resourceTypes {
+        if rt.text("id") == typeId { return rt }
+    }
+    return jsonValue(null)
+}
+
+func detailItems(resource: Json, resourceTypes: Json[]) Json[] {
+    typeDef := findTypeDef(resourceTypes, resource.text("resourceTypeId"))
+    if !typeDef.present() { return [] }
+    fields := resource.get("fields")
+    var items: Json[] = []
+    for def in typeDef.rows("fields") {
+        if def.text("kind") == "password" { continue }
+        key := def.text("key")
+        val := fields.get(key)
+        if !val.present() { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        items.push(Json {
+            key: def.text("label"),
+            value: displayValue(key, val)
+        })
+    }
+    return items
+}
+
+func makeTable(title: string, columns: Json[], rows: Json[]) Json {
+    var tableRows: Json[] = []
+    for r in rows {
+        tableRows.push(Json { cells: r })
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [
+            Json {
+                kind: "table",
+                columns,
+                rows: tableRows
+            }
+        ]
+    }
+}
+
+func enrichedSections(resource: Json) Json[] {
+    fields := resource.get("fields")
+    var out: Json[] = []
+
+    nsList := parseJsonArray(fields.get(enrichNamespaces()))
+    if nsList.length > 0 {
+        var rows: Json[] = []
+        for n in nsList {
+            nm := n.text("name")
+            rows.push(Json {
+                name: nm != "" ? nm : "(default)",
+                records: "" + n.num("records")
+            })
+        }
+        out.push(makeTable(
+            "Namespaces",
+            [
+                Json { key: "name", label: "Namespace", mono: true },
+                Json { key: "records", label: "Records" }
+            ],
+            rows
+        ))
+    }
+
+    schedules := parseJsonArray(fields.get(enrichSchedules()))
+    if schedules.length > 0 {
+        out.push(makeTable(
+            "Backup schedules",
+            [
+                Json { key: "name", label: "Name" },
+                Json { key: "frequency", label: "Frequency" },
+                Json { key: "retention", label: "Retention (days)" },
+                Json { key: "next", label: "Next run" }
+            ],
+            schedules
+        ))
+    }
+
+    backups := parseJsonArray(fields.get(enrichBackups()))
+    if backups.length > 0 {
+        out.push(makeTable(
+            "Backups",
+            [
+                Json { key: "name", label: "Name" },
+                Json { key: "status", label: "Status" },
+                Json { key: "records", label: "Records" },
+                Json { key: "created", label: "Created", mono: true }
+            ],
+            backups
+        ))
+    }
+
+    history := parseJsonArray(fields.get(enrichHistory()))
+    if history.length > 0 {
+        out.push(makeTable(
+            "Backups from this schedule",
+            [
+                Json { key: "name", label: "Name" },
+                Json { key: "status", label: "Status" },
+                Json { key: "size", label: "Size" },
+                Json { key: "created", label: "Created", mono: true }
+            ],
+            history
+        ))
+    }
+
+    files := parseJsonArray(fields.get(enrichFiles()))
+    if files.length > 0 {
+        out.push(makeTable(
+            "Files",
+            [
+                Json { key: "name", label: "File" },
+                Json { key: "status", label: "Status" },
+                Json { key: "size", label: "Size" },
+                Json { key: "created", label: "Uploaded", mono: true }
+            ],
+            files
+        ))
+    }
+
+    if resource.text("resourceTypeId") == "api-key" {
+        var roleRows: Json[] = []
+        for part in split(fields.text("roles"), ",") {
+            r := trim(part)
+            if r != "" {
+                roleRows.push(Json { role: r, meaning: apiKeyRoleLabel(r) })
+            }
+        }
+        if roleRows.length > 0 {
+            out.push(makeTable(
+                "Roles",
+                [
+                    Json { key: "role", label: "Role", mono: true },
+                    Json { key: "meaning", label: "Grants" }
+                ],
+                roleRows
+            ))
+        }
+    }
+
+    return out
+}
+
+func guidanceSection(resource: Json) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "index" && fields.text("readCapacityError") != "" {
+        return Json {
+            kind: "section",
+            title: "Read capacity problem",
+            children: [Json { kind: "text", variant: "muted", content: fields.text("readCapacityError") }]
+        }
+    }
+    if typeId == "index" && fields.text("deploymentType") == "pod" {
+        return Json {
+            kind: "section",
+            title: "Pod-based index",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Pod-based indexes can no longer be created with the current Pinecone API, but replicas and pod size can still be changed here. Pod size only scales up. To move to serverless, save a collection or migrate from the Pinecone console."
+                }
+            ]
+        }
+    }
+    if typeId == "backup" && fields.text("sourceIndexDeletedAt") != "" {
+        return Json {
+            kind: "section",
+            title: "Source index deleted",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "The index this backup came from was deleted at " + fields.text("sourceIndexDeletedAt") + ". The backup is still billed for storage; restore it or delete it."
+                }
+            ]
+        }
+    }
+    if typeId == "api-key" {
+        return Json {
+            kind: "section",
+            title: "Roles",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Valid roles: " + join(apiKeyRoles(), ", ") + ". Editing roles replaces the full set."
+                }
+            ]
+        }
+    }
+    return jsonValue(null)
+}
+
+export func renderPineconeDetail(resource: Json, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [Json { kind: "key-value-list", items: detailItems(resource, resourceTypes) }]
+        }
+    ]
+    rawOutputs := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, typeId)
+    var connItems: Json[] = []
+    for item in rawOutputs {
+        if item.text("value") != "" {
+            connItems.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if connItems.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Connection",
+            children: [Json { kind: "key-value-list", items: connItems }]
+        })
+    }
+    note := guidanceSection(resource)
+    if note.present() { sections.push(note) }
+    for sec in enrichedSections(resource) { sections.push(sec) }
+
+    subLoc := fields.text("deploymentType") == "pod" ? fields.text("podType") : fields.text("region")
+    subtitle := joinSubtitle([
+        resourceTypeDisplayName(resourceTypes, typeId),
+        subLoc,
+        fields.text("kind"),
+        fields.text("projectName")
+    ])
+
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle,
+        status: Json { kind: "status-dot", status: resourceStatus(resource) },
+        sections,
+        headerActions: headerActions(resource)
+    }
+
+    if typeId == "assistant" {
+        models := assistantModels()
+        var chatPanel = Json {
+            tabLabel: "Chat",
+            subtitle: "Answers are grounded in the files uploaded to this assistant.",
+            inputPlaceholder: "Ask the assistant…",
+            models,
+            defaultModel: models[0],
+            modelLabel: "Model"
+        }
+        if fields.text("status") != "Ready" {
+            chatPanel = chatPanel.set("disabledReason", jsonValue("The assistant is not ready yet."))
+        }
+        schema = schema.set("chatPanel", chatPanel)
+    }
+
+    return schema
+}
+
+export func renderPineconeSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) }
+    }
+}
+
+export func formatSize(val: Json) string {
+    if val.kind() != "number" { return "" }
+    n := val.asNum()
+    return finite(n) && n > 0 ? formatBytes(n) : ""
+}

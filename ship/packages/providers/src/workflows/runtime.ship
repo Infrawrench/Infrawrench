@@ -1,0 +1,541 @@
+import { embed } from "std/embed"
+import { jsonValue, readJson } from "std/json"
+import { transpile } from "std/ts"
+import { runQuickJs } from "std/sandbox"
+import { now } from "std/time"
+import { len, trim, substring, split, join, replace, toLower, toUpper, endsWith } from "std/str"
+import { min, floor, finite } from "std/math"
+import { includes } from "std/collections"
+import { testPattern } from "std/regex"
+import { resolveUrl } from "std/url"
+import { workflowSecretNameCollision } from "./dts"
+import { HostReply } from "./interaction"
+
+export struct WorkflowHost {
+    listPlugins: async () => HostReply
+    listResources: async (accountId: string, typeId: string, sidecar: Json) => HostReply
+    getResource: async (accountId: string, typeId: string, externalId: string, sidecar: Json) => HostReply
+    getRegions?: async (accountId: string, typeId: string) => HostReply
+    resolveOutput: async (accountId: string, typeId: string, resourceId: string, outputKey: string, sidecar: Json) => HostReply
+    createResource?: async (accountId: string, typeId: string, fields: Json, parent: Json, sidecar: Json) => HostReply
+    updateResource?: async (accountId: string, typeId: string, resourceId: string, fields: Json, sidecar: Json) => HostReply
+    deleteResource?: async (accountId: string, typeId: string, resourceId: string, sidecar: Json) => HostReply
+    listStorageObjects: async (accountId: string, bucket: string, prefix: Json) => HostReply
+    readStorageObject: async (accountId: string, bucket: string, key: string) => HostReply
+    prompt: async (spec: Json) => HostReply
+    listMetrics: async () => HostReply
+    getMetric: async (key: string) => HostReply
+    setMetric: async (key: string, value: Json) => HostReply
+    fetch?: async (req: Json) => HostReply
+    page?: async (spec: Json) => HostReply
+    clearPage?: async (key: string) => HostReply
+    line?: async (line: number) => HostReply
+}
+
+export struct WorkflowOptions {
+    secrets: Json
+    source: string
+    host: WorkflowHost
+    event: Json
+    interactive: bool
+    debug: bool
+    limits: Json
+    authorize?: async (method: string) => string | null
+    onLog?: async (entry: Json) => string | null
+}
+
+const SECRET_NAME_RE = "^[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)*$"
+const HEADER_NAME_RE = "^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$"
+const REDACTED = "[REDACTED]"
+const DEFAULT_PAGE_KEY = "default"
+const DEFAULT_PAGE_COOLDOWN_MINUTES = 60
+const MAX_PAGE_MESSAGE = 1000
+const DEFAULT_FETCH_TIMEOUT_MS = 15000
+const MAX_FETCH_TIMEOUT_MS = 30000
+const DEFAULT_FETCH_MAX_BYTES = 1048576
+const MAX_FETCH_MAX_BYTES = 4194304
+const MAX_FETCH_BODY_BYTES = 1048576
+const MAX_FETCH_HEADERS = 32
+const MAX_FETCH_HEADER_NAME_LENGTH = 128
+const MAX_FETCH_HEADER_VALUE_LENGTH = 8192
+
+func preludeSource() string {
+    return embed<Bytes>("./prelude.js").text()
+}
+
+func pausedMethods() string[] {
+    return [
+        "prompt",
+        "line",
+        "ssh.exec",
+        "ssh.streamStart",
+        "ssh.streamRead",
+        "ssh.probe",
+        "approval.wait",
+        "ai"
+    ]
+}
+
+func allowedFetchMethods() string[] {
+    return ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
+}
+
+func forbiddenFetchHeaders() string[] {
+    return [
+        "host",
+        "connection",
+        "content-length",
+        "transfer-encoding",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "upgrade",
+        "expect"
+    ]
+}
+
+func sortByLengthDesc(values: string[]) string[] {
+    var out: string[] = []
+    for v in values {
+        if v == "" || includes(out, v) { continue }
+        out.push(v)
+    }
+    var i = 0
+    for i < out.length {
+        var j = i + 1
+        for j < out.length {
+            if len(out[j]) > len(out[i]) {
+                tmp := out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func redactText(value: string, secrets: string[]) string {
+    var out = value
+    for s in secrets {
+        if s != "" { out = replace(out, s, REDACTED) }
+    }
+    return out
+}
+
+func redactJson(input: Json, secrets: string[]) Json {
+    if secrets.length == 0 { return input }
+    k := input.kind()
+    if k == "string" { return jsonValue(redactText(input.asText(), secrets)) }
+    if k == "array" {
+        var arr: Json[] = []
+        for item in input.list() { arr.push(redactJson(item, secrets)) }
+        return jsonValue(arr)
+    }
+    if k == "object" {
+        var obj = Json {}
+        for key in input.keys() {
+            obj = obj.set(redactText(key, secrets), redactJson(input.get(key), secrets))
+        }
+        return obj
+    }
+    return input
+}
+
+func redactError(errObj: Json, secrets: string[]) Json {
+    msg := redactText(errObj.text("message") != "" ? errObj.text("message") : "Workflow failed.", secrets)
+    var out = Json { message: msg }
+    if errObj.text("stack") != "" {
+        out = out.set("stack", jsonValue(redactText(errObj.text("stack"), secrets)))
+    }
+    return out
+}
+
+func prepareSecrets(input: Json) Json {
+    if !input.present() || input.kind() != "object" {
+        return Json { ok: true, snapshot: Json {}, values: [] }
+    }
+    keys := input.keys()
+    collision := workflowSecretNameCollision(keys)
+    if collision != "" {
+        return Json { ok: false, error: collision }
+    }
+    var snapshot = Json {}
+    var values: string[] = []
+    for name in keys {
+        if !testPattern(SECRET_NAME_RE, "", name) {
+            return Json { ok: false, error: "Assigned workflow secret has invalid runtime name \"" + name + "\"." }
+        }
+        val := input.get(name)
+        if val.kind() != "string" {
+            return Json { ok: false, error: "Assigned workflow secret \"" + name + "\" has no plaintext value." }
+        }
+        text := val.asText()
+        snapshot = snapshot.set(name, jsonValue(text))
+        if text != "" { values.push(text) }
+    }
+    return Json { ok: true, snapshot, values: sortByLengthDesc(values) }
+}
+
+func base64ByteLength(b64: string) number {
+    pad := endsWith(b64, "==") ? 2 : (endsWith(b64, "=") ? 1 : 0)
+    return floor((len(b64) * 3) / 4) - pad
+}
+
+func clampPositive(raw: Json, fallback: number, maxVal: number) number {
+    if !raw.present() || raw.kind() == "null" { return fallback }
+    v := raw.asNum()
+    if !finite(v) || v <= 0 { return fallback }
+    return min(floor(v), maxVal)
+}
+
+func validateFetchRequest(raw: Json) Json {
+    rawUrl := trim(raw.text("url"))
+    if rawUrl == "" { return Json { ok: false, error: "fetch() needs a URL." } }
+    parsed := resolveUrl(rawUrl, "")
+    if !parsed.present() || parsed.text("href") == "" {
+        return Json { ok: false, error: "fetch() needs an absolute URL, got " + jsonValue(rawUrl).encode() + "." }
+    }
+    scheme := parsed.text("scheme")
+    if scheme != "http" && scheme != "https" {
+        return Json { ok: false, error: "fetch() only supports http and https URLs, not " + scheme + ":" }
+    }
+    method := toUpper(raw.text("method") != "" ? raw.text("method") : "GET")
+    if !includes(allowedFetchMethods(), method) {
+        return Json { ok: false, error: "fetch() does not support the " + method + " method (allowed: " + join(allowedFetchMethods(), ", ") + ")." }
+    }
+    var headers = Json {}
+    var headerCount = 0
+    rawHeaders := raw.get("headers")
+    if rawHeaders.kind() == "object" {
+        for name in rawHeaders.keys() {
+            val := rawHeaders.get(name)
+            if !val.present() || val.kind() == "null" { continue }
+            lower := toLower(name)
+            if includes(forbiddenFetchHeaders(), lower) {
+                return Json { ok: false, error: "fetch() cannot set the " + lower + " header." }
+            }
+            if !testPattern(HEADER_NAME_RE, "", lower) || len(lower) > MAX_FETCH_HEADER_NAME_LENGTH {
+                return Json { ok: false, error: "fetch() got an invalid header name: " + jsonValue(name).encode() }
+            }
+            text := val.kind() == "string" ? val.asText() : val.encode()
+            if len(text) > MAX_FETCH_HEADER_VALUE_LENGTH {
+                return Json { ok: false, error: "fetch() header " + lower + " is longer than " + MAX_FETCH_HEADER_VALUE_LENGTH + "." }
+            }
+            if testPattern("[\\r\\n]", "", text) {
+                return Json { ok: false, error: "fetch() header " + lower + " may not contain a newline." }
+            }
+            headers = headers.set(lower, jsonValue(text))
+            headerCount = headerCount + 1
+            if headerCount > MAX_FETCH_HEADERS {
+                return Json { ok: false, error: "fetch() may send at most " + MAX_FETCH_HEADERS + " headers." }
+            }
+        }
+    }
+    bodyField := raw.get("bodyBase64")
+    hasBody := bodyField.present() && bodyField.kind() != "null"
+    bodyBase64 := hasBody ? bodyField.asText() : ""
+    if hasBody {
+        if method == "GET" || method == "HEAD" {
+            return Json { ok: false, error: "fetch() cannot send a body with " + method + "." }
+        }
+        if base64ByteLength(bodyBase64) > MAX_FETCH_BODY_BYTES {
+            return Json { ok: false, error: "fetch() request bodies are limited to " + MAX_FETCH_BODY_BYTES + " bytes." }
+        }
+    }
+    var req = Json {
+        url: parsed.text("href"),
+        method,
+        headers,
+        timeoutMs: clampPositive(raw.get("timeoutMs"), DEFAULT_FETCH_TIMEOUT_MS, MAX_FETCH_TIMEOUT_MS),
+        maxBytes: clampPositive(raw.get("maxBytes"), DEFAULT_FETCH_MAX_BYTES, MAX_FETCH_MAX_BYTES),
+        redirect: raw.text("redirect") == "manual" ? "manual" : "follow"
+    }
+    if hasBody { req = req.set("bodyBase64", jsonValue(bodyBase64)) }
+    return Json { ok: true, request: req }
+}
+
+func validatePageSpec(raw: Json) Json {
+    msg := trim(raw.text("message"))
+    if msg == "" { return Json { ok: false, error: "infra.page() needs a message describing the alert." } }
+    clippedMsg := len(msg) > MAX_PAGE_MESSAGE ? substring(msg, 0, MAX_PAGE_MESSAGE) : msg
+    cdRaw := raw.get("cooldownMinutes")
+    cd := cdRaw.present() && cdRaw.kind() != "null" ? cdRaw.asNum() : DEFAULT_PAGE_COOLDOWN_MINUTES
+    cooldown := finite(cd) && cd > 0 ? cd : 0
+    rawKey := raw.text("key") != "" ? raw.text("key") : DEFAULT_PAGE_KEY
+    key := len(rawKey) > 200 ? substring(rawKey, 0, 200) : rawKey
+    var spec = Json { message: clippedMsg, key, cooldownMinutes: cooldown }
+    if raw.text("title") != "" {
+        t := raw.text("title")
+        spec = spec.set("title", jsonValue(len(t) > 120 ? substring(t, 0, 120) : t))
+    }
+    if raw.flag("voice") { spec = spec.set("voice", jsonValue(true)) }
+    return Json { ok: true, spec }
+}
+
+func sidecarArg(raw: Json) Json {
+    if !raw.present() || raw.kind() != "object" { return Json {}.get("missing") }
+    pid := raw.text("pluginId")
+    parent := raw.text("parentResourceId")
+    if pid == "" || parent == "" { return Json {}.get("missing") }
+    return Json { pluginId: pid, parentResourceId: parent }
+}
+
+func forwardReply(reply: HostReply, fallbackError: string) Json {
+    return match reply {
+        HostReply.Ok(val) => Json { ok: true, value: val.exists() ? val.encode() : "" },
+        HostReply.Void => Json { ok: true, value: "null" },
+        HostReply.Err(msg) => Json { ok: false, "error": msg != "" ? msg : fallbackError },
+    }
+}
+
+func forwardVoid(reply: HostReply, fallbackError: string) Json {
+    return match reply {
+        HostReply.Ok(_) => Json { ok: true, value: "null" },
+        HostReply.Void => Json { ok: true, value: "null" },
+        HostReply.Err(msg) => Json { ok: false, "error": msg != "" ? msg : fallbackError },
+    }
+}
+
+func buildProgram(userJs: string, debug: bool) string {
+    reportErr := "await __host(\"__error\", JSON.stringify({ message: (e && e.message) ? String(e.message) : String(e), stack: (e && e.stack) ? String(e.stack) : undefined }));"
+    lineHook := debug ? "const __line = (n) => __host(\"line\", JSON.stringify({ line: n }));" : ""
+    parts := [
+        "export {};",
+        "const __host = env.__host;",
+        "const __accountsTree = env.__accountsTree;",
+        "const __metrics = env.__metrics;",
+        "const __secrets = env.__secrets;",
+        "const __event = env.__event;",
+        lineHook,
+        preludeSource(),
+        "const __task = (async () => {",
+        "  try {",
+        userJs,
+        "  } catch (e) {",
+        "    " + reportErr,
+        "  }",
+        "})();",
+        "await __task;",
+        "try {",
+        "  if (globalThis.__flushMetrics) await globalThis.__flushMetrics();",
+        "} catch (e) {",
+        "  " + reportErr,
+        "}"
+    ]
+    return join(parts, "\n")
+}
+
+export func runWorkflow(options: WorkflowOptions) Json {
+    startedAt := now()
+    var logs: Json[] = []
+    var hasOutput = false
+    var outputVal = jsonValue(null)
+
+    source := options.source
+    host := options.host
+    interactive := options.interactive
+    debug := options.debug
+    event := options.event.present() ? options.event : Json { kind: "manual" }
+    limits := options.limits.present() ? options.limits : Json {}
+
+    prep := prepareSecrets(options.secrets)
+    if !prep.flag("ok") {
+        finishedAt := now()
+        return Json {
+            status: "failure",
+            logs,
+            "error": Json { message: prep.text("error") },
+            startedAt,
+            finishedAt,
+            durationMs: finishedAt - startedAt
+        }
+    }
+    secretsSnapshot := prep.get("snapshot")
+    var secretValues: string[] = []
+    for s in prep.rows("values") { secretValues.push(s.asText()) }
+
+    finish := (status: string, errObj: Json) => {
+        finishedAt := now()
+        var out = Json {
+            status,
+            logs,
+            startedAt,
+            finishedAt,
+            durationMs: finishedAt - startedAt
+        }
+        if hasOutput { out = out.set("output", outputVal) }
+        if errObj.present() && errObj.kind() == "object" {
+            out = out.set("error", redactError(errObj, secretValues))
+        }
+        return out
+    }
+
+    treeEncoded := match host.listPlugins() {
+        HostReply.Ok(val) => Json { ok: true, value: val.encode() },
+        HostReply.Void => Json { ok: true, value: "[]" },
+        HostReply.Err(msg) => Json { ok: false, "error": msg != "" ? msg : "Failed to list workflow plugins." },
+    }
+    if !treeEncoded.flag("ok") {
+        return finish("failure", Json { message: treeEncoded.text("error") })
+    }
+    metricsEncoded := match host.listMetrics() {
+        HostReply.Ok(val) => Json { ok: true, value: val.encode() },
+        HostReply.Void => Json { ok: true, value: "{}" },
+        HostReply.Err(msg) => Json { ok: false, "error": "Failed to read workflow metrics: " + (msg != "" ? msg : "unknown error") },
+    }
+    if !metricsEncoded.flag("ok") {
+        return finish("failure", Json { message: metricsEncoded.text("error") })
+    }
+
+    userJs := transpile(source, debug)
+    program := buildProgram(userJs, debug)
+
+    envValues := Json {
+        __accountsTree: treeEncoded.text("value"),
+        __metrics: metricsEncoded.text("value"),
+        __secrets: secretsSnapshot.encode(),
+        __event: event.encode()
+    }
+
+    onHostCall := (method: string, rawArgs: string) => {
+        args := rawArgs != "" ? readJson(rawArgs) : Json {}
+
+        if options.authorize != null {
+            authMsg := match options.authorize(method) {
+                msg: string => msg != "" ? msg : method + " is not authorized.",
+                null => "",
+            }
+            if authMsg != "" {
+                return Json { ok: false, "error": authMsg }
+            }
+        }
+
+        sidecar := sidecarArg(args.get("sidecar"))
+
+        if method == "accounts.list" {
+            return forwardReply(host.listPlugins(), "Failed to list accounts.")
+        }
+        if method == "resource.list" {
+            return forwardReply(host.listResources(args.text("accountId"), args.text("typeId"), sidecar), "Failed to list resources.")
+        }
+        if method == "resource.get" {
+            return forwardReply(host.getResource(args.text("accountId"), args.text("typeId"), args.text("externalId"), sidecar), "Failed to get resource.")
+        }
+        if method == "resource.regions" {
+            if host.getRegions == null {
+                return Json { ok: false, "error": "This workflow host does not support \"getRegions\"." }
+            }
+            return match host.getRegions(args.text("accountId"), args.text("typeId")) {
+                HostReply.Ok(val) => Json { ok: true, value: val.present() ? val.encode() : "[]" },
+                HostReply.Void => Json { ok: true, value: "[]" },
+                HostReply.Err(msg) => Json { ok: false, "error": msg != "" ? msg : "Failed to load regions." },
+            }
+        }
+        if method == "resource.resolveOutput" {
+            return forwardReply(host.resolveOutput(args.text("accountId"), args.text("typeId"), args.text("resourceId"), args.text("outputKey"), sidecar), "Failed to resolve output.")
+        }
+        if method == "resource.create" {
+            if host.createResource == null {
+                return Json { ok: false, "error": "This workflow host does not support \"createResource\"." }
+            }
+            fields := args.get("fields").kind() == "object" ? args.get("fields") : Json {}
+            parentVal := args.text("parentResourceId") != "" ? jsonValue(args.text("parentResourceId")) : Json {}.get("missing")
+            return forwardReply(host.createResource(args.text("accountId"), args.text("typeId"), fields, parentVal, sidecar), "Failed to create resource.")
+        }
+        if method == "resource.update" {
+            if host.updateResource == null {
+                return Json { ok: false, "error": "This workflow host does not support \"updateResource\"." }
+            }
+            fields := args.get("fields").kind() == "object" ? args.get("fields") : Json {}
+            return forwardReply(host.updateResource(args.text("accountId"), args.text("typeId"), args.text("resourceId"), fields, sidecar), "Failed to update resource.")
+        }
+        if method == "resource.delete" {
+            if host.deleteResource == null {
+                return Json { ok: false, "error": "This workflow host does not support \"deleteResource\"." }
+            }
+            return forwardVoid(host.deleteResource(args.text("accountId"), args.text("typeId"), args.text("resourceId"), sidecar), "Failed to delete resource.")
+        }
+        if method == "storage.list" {
+            prefix := args.get("prefix").exists() ? args.get("prefix") : Json {}.get("missing")
+            return forwardReply(host.listStorageObjects(args.text("accountId"), args.text("bucket"), prefix), "Failed to list storage objects.")
+        }
+        if method == "storage.get" {
+            return forwardReply(host.readStorageObject(args.text("accountId"), args.text("bucket"), args.text("key")), "Failed to read storage object.")
+        }
+        if method == "prompt" {
+            if !interactive {
+                return Json { ok: false, "error": "infra.prompt() is only available for manual (interactive) runs, not automated triggers." }
+            }
+            return forwardReply(host.prompt(args.get("spec")), "Prompt failed.")
+        }
+        if method == "line" {
+            if host.line != null {
+                return forwardVoid(host.line(args.num("line")), "Workflow stopped.")
+            }
+            return Json { ok: true, value: "null" }
+        }
+        if method == "fetch" {
+            if host.fetch == null {
+                return Json { ok: false, "error": "This workflow host does not support \"fetch\"." }
+            }
+            checked := validateFetchRequest(args.get("request"))
+            if !checked.flag("ok") { return Json { ok: false, "error": checked.text("error") } }
+            return forwardReply(host.fetch(checked.get("request")), "Network request failed.")
+        }
+        if method == "page" {
+            if host.page == null {
+                return Json { ok: false, "error": "This workflow host does not support \"page\"." }
+            }
+            checked := validatePageSpec(args.get("spec"))
+            if !checked.flag("ok") { return Json { ok: false, "error": checked.text("error") } }
+            return forwardReply(host.page(checked.get("spec")), "Page failed.")
+        }
+        if method == "page.clear" {
+            if host.clearPage == null {
+                return Json { ok: false, "error": "This workflow host does not support \"clearPage\"." }
+            }
+            key := args.text("key") != "" ? args.text("key") : DEFAULT_PAGE_KEY
+            return forwardVoid(host.clearPage(key), "Failed to clear page.")
+        }
+        if method == "metric.get" {
+            return forwardReply(host.getMetric(args.text("key")), "Failed to read metric.")
+        }
+        if method == "metric.set" {
+            return forwardVoid(host.setMetric(args.text("key"), args.get("value")), "Failed to save metric.")
+        }
+        if method == "log" {
+            level := args.text("level") != "" ? args.text("level") : "info"
+            entry := Json {
+                at: now(),
+                level,
+                message: redactText(args.text("message"), secretValues)
+            }
+            logs.push(entry)
+            if options.onLog != null {
+                logMsg := match options.onLog(entry) {
+                    msg: string => msg != "" ? msg : "Log delivery failed.",
+                    null => "",
+                }
+                if logMsg != "" {
+                    return Json { ok: false, "error": logMsg }
+                }
+            }
+            return Json { ok: true, value: "null" }
+        }
+        if method == "output" {
+            hasOutput = true
+            outputVal = redactJson(args.get("value"), secretValues)
+            return Json { ok: true, value: "null" }
+        }
+        return Json { ok: false, "error": "This workflow host does not support \"" + method + "\"." }
+    }
+
+    outcome := runQuickJs(program, envValues, limits, pausedMethods(), onHostCall)
+    if !outcome.flag("ok") {
+        return finish("failure", outcome.get("error"))
+    }
+    return finish("success", jsonValue(null))
+}

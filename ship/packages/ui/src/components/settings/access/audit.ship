@@ -1,0 +1,127 @@
+import { encodeUrlComponent } from "std/url"
+import { substring, len } from "std/str"
+import { textOr, dateLabel } from "../../records"
+
+export func auditPath(page: number, entity: string, key: string) string {
+    return "/audit-logs?page=" + page + "&pageSize=25" +
+        (entity == "" ? "" : "&entityType=" + encodeUrlComponent(entity)) +
+        (key == "" ? "" : "&apiKeyId=" + encodeUrlComponent(key))
+}
+
+func actionLabel(action: string) string {
+    labels := Json {
+        "account.create": "Created account", "account.delete": "Deleted account", "account.update": "Updated account",
+        "resource.create": "Created resource", "resource.delete": "Deleted resource", "resource.sync": "Synced resources",
+        "dashboard.create": "Created dashboard", "dashboard.delete": "Deleted dashboard", "dashboard.pin": "Pinned resource",
+        "dashboard.unpin": "Unpinned resource", "api_key.create": "Created API key", "api_key.revoke": "Revoked API key",
+        "api_key.rotate": "Rotated API key", "member.invite": "Invited member", "member.remove": "Removed member",
+        "member.role_change": "Changed member role", "invitation.accept": "Accepted invitation", "subscription.create": "Created subscription",
+        "subscription.cancel": "Canceled subscription", "subscription.seat_change": "Changed seat count", "auth.login": "Logged in",
+        "auth.logout": "Logged out", "sync.push": "Pushed sync data", "sync.pull": "Pulled sync data"
+    }
+    return textOr(labels.text(action),action)
+}
+
+func keyName(name: string, prefix: string) string {
+    return textOr(name,"Deleted key") + (prefix == "" ? "" : " (" + prefix + "…)")
+}
+
+export func auditRows(result: Json) Json {
+    if result.get("entries").kind() != "array" || result.get("total").kind() != "number" {
+        return Json { error: textOr(result.text("error"),"Could not load the audit log.") }
+    }
+    var entries: Json[] = []
+    for entry in result.rows("entries") {
+        id := entry.text("entityId")
+        name := textOr(entry.text("apiKeyName"),"Deleted key")
+        prefix := entry.text("apiKeyPrefix")
+        entries.push(Json {
+            time: dateLabel(entry.text("createdAt"),"instant"), action: actionLabel(entry.text("action")),
+            entity: entry.text("entityType") + ":" + substring(id,0,12) + (len(id) > 12 ? "..." : ""),
+            owner: textOr(entry.text("userName"),entry.text("userEmail")),
+            key: entry.text("apiKeyId"), keyLabel: keyName(name,prefix), name, prefix
+        })
+    }
+    return Json { entries, total: result.get("total") }
+}
+
+// The selected actor can outlive a key or be visible to an auditor who
+// cannot list keys. Keep a selectable fallback while the next page loads.
+export func actorOptions(list: Json, selected: Json) Json[] {
+    var options: Json[] = []
+    var listed = false
+    for key in list.list() { if key.text("id") == selected.text("id") { listed = true } }
+    if !listed && selected.text("id") != "" { options.push(selected) }
+    for key in list.list() {
+        options.push(Json { id: key.text("id"), label: keyName(key.text("name"),key.text("prefix")) })
+    }
+    return options
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assertEq, assertJsonEq } from "std/testing"
+
+    [test]
+    func audit_queries_preserve_filters_and_distinguish_key_from_owner() {
+        assertEq(
+            auditPath(3, "api_key", "k / #"),
+            "/audit-logs?page=3&pageSize=25&entityType=api_key&apiKeyId=k%20%2F%20%23"
+        )
+        assertEq(auditPath(1, "", ""), "/audit-logs?page=1&pageSize=25")
+
+        result := auditRows(Json {
+            total: 27,
+            entries: [
+                Json {
+                    action: "member.role_change",
+                    entityType: "member",
+                    entityId: "123456789012345",
+                    userName: "Ada",
+                    apiKeyId: "old"
+                },
+                Json { action: "custom.action", userEmail: "ops@example.invalid" },
+                Json { action: "auth.login", userId: jsonValue(null) }
+            ]
+        })
+        assertEq(result.num("total"), 27)
+        entries := result.rows("entries")
+        assertEq(entries.length, 3)
+
+        assertEq(entries[0].text("action"), "Changed member role")
+        assertEq(entries[0].text("owner"), "Ada")
+        assertEq(entries[0].text("key"), "old")
+        assertEq(entries[0].text("keyLabel"), "Deleted key")
+        assertEq(entries[0].text("entity"), "member:123456789012...")
+
+        assertEq(entries[1].text("action"), "custom.action")
+        assertEq(entries[1].text("owner"), "ops@example.invalid")
+        assertEq(entries[1].text("key"), "")
+
+        assertEq(entries[2].text("action"), "Logged in")
+        assertEq(entries[2].text("owner"), "")
+        assertEq(entries[2].text("key"), "")
+
+        assertEq(auditRows(Json { error: "Unavailable" }).text("error"), "Unavailable")
+    }
+
+    [test]
+    func deleted_or_unlisted_key_stays_selectable_while_paging() {
+        selection := Json { id: "old", label: "Deleted key" }
+        options := jsonValue([Json { id: "new", name: "Alerts", prefix: "example" }])
+
+        onlySelected := actorOptions(jsonValue([]), selection)
+        assertEq(onlySelected.length, 1)
+        assertJsonEq(onlySelected[0], selection)
+
+        withUnlisted := actorOptions(options, selection)
+        assertEq(withUnlisted.length, 2)
+        assertJsonEq(withUnlisted[0], selection)
+        assertJsonEq(withUnlisted[1], Json { id: "new", label: "Alerts (example…)" })
+
+        alreadyListed := actorOptions(options, Json { id: "new" })
+        assertEq(alreadyListed.length, 1)
+        assertJsonEq(alreadyListed[0], Json { id: "new", label: "Alerts (example…)" })
+    }
+}

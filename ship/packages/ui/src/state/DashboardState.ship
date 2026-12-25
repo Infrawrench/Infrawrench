@@ -1,0 +1,27 @@
+import { DashboardCardItem, DashboardRow } from "@infrawrench/ship-ui-core/models"
+
+export struct DashboardState {
+    rows: DashboardRow[]
+    addingDashboard: bool = false
+    newDashName: string = ""
+    creatingDashboard: bool = false
+    removeDashboard: string = ""
+    deletingDashboard: string = ""
+    dialog: string = ""
+    dialogId: string = ""
+    download: string = ""
+    deliveryDetail: string = ""
+    defaultId: string = ""
+    defaultSaving: bool = false
+    title: string = ""
+    cards: DashboardCardItem[] = []
+    loading: bool = false
+    generation: number = 0
+    graphId: string = ""
+    graphRefresh: number = 0
+    owner: string = ""
+    refresh: number = 0
+    request: string = ""
+    runningPin: string = ""
+    pinOrg: string = ""
+}

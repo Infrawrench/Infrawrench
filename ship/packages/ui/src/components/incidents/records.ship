@@ -1,0 +1,316 @@
+import { readJson } from "std/json"
+import { isoMillis } from "std/time"
+import { compareLabels } from "std/intl"
+import { toUpper, join } from "std/str"
+import { map, filter, sorted } from "std/collections"
+import { finite, floor, round } from "std/math"
+import { textOr, dateLabel, helpLink } from "../records"
+
+func duration(started: string, ended: string, current: number) string {
+    start := isoMillis(started)
+    end := ended == "" ? current : isoMillis(ended)
+    if !finite(start) || !finite(end) || end < start { return "—" }
+    total := round((end - start)/60000)
+    if total < 1 { return "under a minute" }
+    days := floor(total/1440)
+    hours := floor((total%1440)/60)
+    minutes := total%60
+    var parts: string[] = []
+    if days > 0 { parts.push("" + days + "d") }
+    if hours > 0 { parts.push("" + hours + "h") }
+    if minutes > 0 { parts.push("" + minutes + "m") }
+    return join(parts," ")
+}
+
+func summaryParts(parts: string[]) string {
+    return join(filter(parts,(part: string) => part != "")," · ")
+}
+
+func artifact(item: Json) Json {
+    labels := Json { freeze: "Change freeze", moment: "Pinned moment", slack: "Slack", "status-page": "Status page" }
+    name := textOr(labels.text(item.text("kind")),item.text("kind"))
+    status := item.text("status")
+    failure := status == "failed" || status == "close_failed"
+    reason := name + (status == "close_failed" ? " is still open" : "") + ": " + item.text("error")
+    return Json {
+        status, label: name + " · " + status, failure, reason: failure ? reason : "",
+        title: item.get("error").present() ? item.get("error") : item.get("label")
+    }
+}
+
+func incidentRow(row: Json, current: number) Json {
+    started := row.text("startedAt")
+    date := dateLabel(started,"short-time")
+    elapsed := duration(started,row.text("resolvedAt"),current)
+    creator := row.text("declaredByName")
+    notes := row.num("noteCount")
+    resources := row.rows("affectedResourceIds").length
+    subtitle := summaryParts([date,elapsed,creator,notes > 0 ? "" + notes + " notes" : "", resources > 0 ? "" + resources + " resources" : ""])
+    items := map(row.rows("artifacts"),(item: Json) => artifact(item))
+    failed := filter(items,(item: Json) => item.flag("failure"))
+    attention := failed.length == 1 ? "1 artefact needs attention" : "" + failed.length + " artefacts need attention"
+    statuses := Json { open: "Open", mitigated: "Mitigated", resolved: "Resolved" }
+    status := row.text("status")
+    severity := row.text("severity")
+    return Json {
+        id: row.text("id"), severity, title: row.text("title"), status, summary: row.get("summary"),
+        severityLabel: toUpper(severity), statusLabel: textOr(statuses.text(status),status), subtitle,
+        detail: "· started " + date + " · " + elapsed + (creator == "" ? "" : " · declared by " + creator),
+        items, failed, attention: failed.length > 0 ? attention : "",
+        warning: (failed.length == 1 ? "One thing" : "" + failed.length + " things") + " on this incident needs attention:"
+    }
+}
+
+export func incidentRows(raw: string, status: string, current: number) string {
+    var rows: Json[] = []
+    for row in readJson(raw).rows("incidents") {
+        if status == "all" || row.text("status") == status { rows.push(incidentRow(row,current)) }
+    }
+    return Json { rows }.encode()
+}
+
+export func incidentSummary(raw: string, current: number) string {
+    data := readJson(raw)
+    names := join(map(data.rows("affectedServices"),(item: Json) => item.text("name")),", ")
+    n := data.rows("notes").length
+    services := names == "" ? "" : "Affected services: " + names
+    noteStatus := n == 0 ? "" : "" + n + (n == 1 ? " note" : " notes") + " on this incident, shown inline above."
+    return incidentRow(data.get("incident"),current).merge(Json { services, noteStatus }).encode()
+}
+
+export func timelineView(raw: string) string {
+    data := readJson(raw)
+    labels := Json { incident: "Incident", note: "Note", artifact: "Artefact", moment: "Recorded", probe: "Probe", "metric-alert": "Metric alert" }
+    var feeds: string[] = []
+    for feed in data.rows("feeds") {
+        status := feed.text("status")
+        if status != "ok" { feeds.push(feed.text("feed") + (status == "omitted" ? " not visible to you" : " unavailable")) }
+    }
+    var rows: Json[] = []
+    for item in data.rows("entries") {
+        source := item.text("source")
+        kind := item.text("kind")
+        rows.push(Json {
+            source, title: item.get("title"), detail: item.get("detail"), author: item.get("authorName"),
+            resource: item.get("resourceName"), severity: item.get("severity"),
+            failed: kind == "artifact.failed" || kind == "artifact.close_failed", url: helpLink(item.get("link").text("url")),
+            label: toUpper(textOr(labels.text(source),source)), when: dateLabel(item.text("at"),"short-time-seconds")
+        })
+    }
+    return Json { truncated: data.get("truncated"), feeds, rows }.encode()
+}
+
+func pageOrder(a: Json, b: Json) number {
+    rank := Json { triggered: 0, acknowledged: 1, resolved: 2 }
+    order := rank.num(a.text("status")) - rank.num(b.text("status"))
+    return order == 0 ? compareLabels(b.text("createdAt"),a.text("createdAt")) : order
+}
+
+func pagerRow(row: Json) Json {
+    var people: string[] = []
+    for person in row.rows("assignees") {
+        name := person.get("name").present() ? person.text("name") : person.text("email")
+        if name != "" { people.push(name) }
+    }
+    reference := row.text("reference")
+    accountName := row.text("accountName")
+    title := row.text("title")
+    status := row.text("status")
+    labels := Json { triggered: "Triggered", acknowledged: "Acknowledged", resolved: "Resolved" }
+    startedAt := row.text("createdAt")
+    url := helpLink(row.text("url"))
+    return Json {
+        id: row.get("id"), reference, title, accountName, status, url, fromInfrawrench: row.get("fromInfrawrench"),
+        canAcknowledge: row.get("canAcknowledge"), canResolve: row.get("canResolve"),
+        statusLabel: row.get("statusLabel").present() ? row.get("statusLabel") : labels.get(status),
+        subtitle: summaryParts([accountName,row.text("serviceName"),row.text("urgency"),dateLabel(startedAt,"short-time"),join(people,", ")]),
+        seed: Json { title, summary: summaryParts([reference,accountName,url.asText()]), startedAt }
+    }
+}
+
+export func pagerRows(raw: string) string {
+    ordered := sorted(readJson(raw).rows("incidents"),(a: Json,b: Json) => pageOrder(a,b))
+    return Json { rows: map(ordered,(row: Json) => pagerRow(row)) }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { now } from "std/time"
+    import { assertEq } from "std/testing"
+
+    func checkoutIncident() Json {
+        var emptyIds: string[] = []
+        return Json {
+            id: "checkout",
+            title: "Checkout unavailable",
+            severity: "sev2",
+            status: "open",
+            summary: "Requests are timing out in the primary region.",
+            startedAt: "2026-12-15T10:00:00Z",
+            mitigatedAt: jsonValue(null),
+            resolvedAt: jsonValue(null),
+            declaredByUserId: jsonValue(null),
+            declaredByName: "Sam",
+            resolvedByUserId: jsonValue(null),
+            affectedResourceIds: ["compute"],
+            affectedAccountIds: emptyIds,
+            issueUrl: jsonValue(null),
+            createdAt: "2026-12-15T10:00:00Z",
+            updatedAt: "2026-12-15T10:00:00Z",
+            artifacts: [
+                Json {
+                    id: "moment",
+                    kind: "moment",
+                    status: "created",
+                    label: "Checkout outage",
+                    refId: jsonValue(null),
+                    refSecondary: jsonValue(null),
+                    "error": jsonValue(null),
+                    request: jsonValue(null),
+                    createdAt: "2026-12-15T10:00:00Z",
+                    updatedAt: "2026-12-15T10:00:00Z"
+                },
+                Json {
+                    id: "notify",
+                    kind: "slack",
+                    status: "failed",
+                    label: jsonValue(null),
+                    refId: jsonValue(null),
+                    refSecondary: jsonValue(null),
+                    "error": "Channel unavailable",
+                    request: jsonValue(null),
+                    createdAt: "2026-12-15T10:00:00Z",
+                    updatedAt: "2026-12-15T10:00:00Z"
+                }
+            ],
+            noteCount: 1
+        }
+    }
+
+    [test]
+    func filtering_and_partial_failure_labels_agree_with_the_fetched_incident() {
+        var emptyIds: string[] = []
+        var emptyArtifacts: Json[] = []
+        resolved := Json {
+            id: "resolved",
+            title: "Worker saturation",
+            severity: "sev3",
+            status: "resolved",
+            summary: "Requests are timing out in the primary region.",
+            startedAt: "2026-12-15T10:00:00Z",
+            mitigatedAt: jsonValue(null),
+            resolvedAt: "2026-12-15T10:28:00Z",
+            declaredByUserId: jsonValue(null),
+            declaredByName: "Sam",
+            resolvedByUserId: jsonValue(null),
+            affectedResourceIds: emptyIds,
+            affectedAccountIds: emptyIds,
+            issueUrl: jsonValue(null),
+            createdAt: "2026-12-15T10:00:00Z",
+            updatedAt: "2026-12-15T10:00:00Z",
+            artifacts: emptyArtifacts,
+            noteCount: 0
+        }
+        listed := readJson(incidentRows(Json { incidents: [checkoutIncident(), resolved] }.encode(), "resolved", now()))
+        statuses := map(listed.rows("rows"), (row: Json) => row.text("status"))
+        assertEq(statuses, ["resolved"])
+
+        detailInput := Json {
+            incident: checkoutIncident(),
+            notes: [
+                Json {
+                    id: "report",
+                    body: "Rerouted the checkout queue",
+                    authorUserId: jsonValue(null),
+                    authorName: "Alex",
+                    occurredAt: "2026-12-15T10:00:00Z",
+                    createdAt: "2026-12-15T10:00:00Z"
+                }
+            ],
+            affectedServices: [
+                Json { id: "ordering", name: "Ordering", slug: "ordering", tier: jsonValue(null) }
+            ]
+        }
+        detail := readJson(incidentSummary(detailInput.encode(), now()))
+        assertEq(detail.text("services"), "Affected services: Ordering")
+        reasons := map(detail.rows("failed"), (item: Json) => item.text("reason"))
+        assertEq(reasons, ["Slack: Channel unavailable"])
+        assertEq(detail.text("attention"), "1 artefact needs attention")
+
+        timelineInput := Json {
+            incidentId: "checkout",
+            "from": "2026-12-15T10:00:00Z",
+            to: "2026-12-15T10:00:00Z",
+            generatedAt: "2026-12-15T10:00:00Z",
+            entries: [
+                Json {
+                    id: "event",
+                    source: "incident",
+                    kind: "incident.declared",
+                    at: "2026-12-15T10:00:00Z",
+                    title: "Incident declared",
+                    severity: "info",
+                    authorName: "Sam"
+                },
+                Json {
+                    id: "fail",
+                    source: "artifact",
+                    kind: "artifact.failed",
+                    at: "2026-12-15T10:00:00Z",
+                    title: "Announcement failed",
+                    severity: "warning",
+                    detail: "Channel unavailable"
+                },
+                Json {
+                    id: "report",
+                    source: "note",
+                    kind: "note",
+                    at: "2026-12-15T10:00:00Z",
+                    title: "Rerouted the checkout queue",
+                    severity: "info",
+                    authorName: "Alex"
+                }
+            ],
+            feeds: [Json { feed: "provider", status: "omitted" }],
+            truncated: false
+        }
+        timeline := readJson(timelineView(timelineInput.encode()))
+        feeds := map(timeline.rows("feeds"), (item: Json) => item.asText())
+        assertEq(feeds, ["provider not visible to you"])
+        assertEq(timeline.rows("rows")[1].flag("failed"), true)
+    }
+
+    [test]
+    func paging_links_and_the_declaration_seed_reject_unsafe_provider_urls() {
+        var noAssignees: Json[] = []
+        paged := Json {
+            incidents: [
+                Json {
+                    id: "pd",
+                    accountId: "provider",
+                    accountName: "On-call",
+                    pluginId: "pagerduty",
+                    externalId: "external",
+                    reference: "PD-42",
+                    title: "Queue delay",
+                    status: "triggered",
+                    statusLabel: "Triggered",
+                    urgency: "High",
+                    url: "javascript:alert(0)",
+                    serviceName: "Checkout",
+                    assignees: noAssignees,
+                    createdAt: "2026-12-15T10:00:00Z",
+                    updatedAt: jsonValue(null),
+                    resolvedAt: jsonValue(null),
+                    fromInfrawrench: false,
+                    canAcknowledge: true,
+                    canResolve: true
+                }
+            ]
+        }
+        row := readJson(pagerRows(paged.encode())).rows("rows")[0]
+        assertEq(row.text("url"), "")
+        assertEq(row.get("seed").text("summary"), "PD-42 · On-call")
+    }
+}

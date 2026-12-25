@@ -1,0 +1,88 @@
+import { jsonValue, readJson } from "std/json"
+import { stripPrefix } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { ClientReply, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func openRouterAuthorizeUrl() string {
+    return "https://openrouter.ai/auth"
+}
+
+export func openRouterTokenUrl() string {
+    return "https://openrouter.ai/api/v1/auth/keys"
+}
+
+export func buildOpenRouterAuthorizeUrl(params: Json) string {
+    redirectUri := params.text("redirectUri")
+    state := params.text("state")
+    codeChallenge := params.text("codeChallenge")
+    var url = openRouterAuthorizeUrl() +
+        "?callback_url=" + encodeUrlComponent(redirectUri) +
+        "&state=" + encodeUrlComponent(state) +
+        "&key_label=" + encodeUrlComponent("Infrawrench")
+    if codeChallenge != "" {
+        url = url +
+            "&code_challenge=" + encodeUrlComponent(codeChallenge) +
+            "&code_challenge_method=S256"
+    }
+    return url
+}
+
+func extractOAuthError(resJson: Json, status: number) string {
+    errField := resJson.get("error")
+    if errField.kind() == "object" && errField.get("message").kind() == "string" && errField.text("message") != "" {
+        return errField.text("message")
+    }
+    if errField.kind() == "string" && errField.asText() != "" {
+        return errField.asText()
+    }
+    return "OpenRouter's key exchange returned HTTP " + status
+}
+
+export func exchangeOpenRouterCode(reqJson: Json, httpService: HttpHostServices) ClientReply {
+    var bodyObj = Json { code: reqJson.text("code") }
+    codeVerifier := reqJson.text("codeVerifier")
+    if codeVerifier != "" {
+        bodyObj = bodyObj.set("code_verifier", jsonValue(codeVerifier))
+        bodyObj = bodyObj.set("code_challenge_method", jsonValue("S256"))
+    }
+
+    res := typedRestRequest(Json {
+        vendor: "OpenRouter",
+        url: openRouterTokenUrl(),
+        errorPath: "/api/v1/auth/keys",
+        method: "POST",
+        headers: Json {
+            Accept: "application/json"
+        },
+        bodyType: "application/json",
+        body: bodyObj.encode(),
+        contentType: "with-body",
+        responseAs: "text"
+    }, httpService)
+
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 0 {
+            return ClientReply.Err("OpenRouter key exchange request failed", 0)
+        }
+        prefix := "OpenRouter API error " + status + " for /api/v1/auth/keys: "
+        rawText := stripPrefix(res.text("error"), prefix)
+        parsed := readJson(rawText)
+        resJson := parsed.kind() == "object" ? parsed : Json {}
+        return ClientReply.Err(extractOAuthError(resJson, status), status)
+    }
+
+    parsed := readJson(res.text("body"))
+    resJson := parsed.kind() == "object" ? parsed : Json {}
+    keyVal := resJson.get("key")
+    if keyVal.kind() != "string" || keyVal.asText() == "" {
+        status := res.num("status")
+        return ClientReply.Err(extractOAuthError(resJson, status), status)
+    }
+
+    return ClientReply.Ok(Json {
+        accessToken: keyVal.asText(),
+        raw: resJson
+    })
+}

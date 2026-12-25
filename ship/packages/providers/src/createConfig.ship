@@ -1,0 +1,80 @@
+import { jsonValue, indexBy } from "std/json"
+import { includes } from "std/collections"
+import { Plugin, PluginClient, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { publicResult } from "./redaction"
+import { safeKey } from "./metadata"
+
+export func permittedKey(key: string) bool {
+    return safeKey(key) && !includes(["toString","toLocaleString","valueOf","hasOwnProperty","isPrototypeOf","propertyIsEnumerable","__defineGetter__","__defineSetter__","__lookupGetter__","__lookupSetter__"],key)
+}
+
+export func accountSecrets(plugin: Plugin, stored: Json) string[] {
+    declared := indexBy(plugin.manifest.rows("credentialFields"),"key")
+    var hidden: string[] = []
+    for key in stored.keys() {
+        sensitive := declared.get(key).get("sensitive")
+        if sensitive.kind() != "boolean" || sensitive.asBool() { hidden.push(stored.text(key)) }
+    }
+    return hidden
+}
+
+export func carbonHint(pluginId: string, kind: Json) Json {
+    carbon := kind.get("carbon")
+    source := carbon.get("vcpus")
+    sizing := kind.get("rightsizing")
+    if !carbon.present() {
+        if sizing.text("regionFieldKey") == "" { return jsonValue(null) }
+        name := sizing.text("createSizeFieldKey")
+        return Json { grid: pluginId, role: "instance", sizeFieldKey: name == "" ? sizing.text("sizeFieldKey") : name }
+    }
+    if source.text("from") != "size" || source.text("catalogueTypeId") != "" { return jsonValue(null) }
+    hint := Json {
+        grid: carbon.get("grid").present() ? carbon.text("grid") : pluginId,
+        role: carbon.get("role").present() ? carbon.text("role") : "instance",
+        sizeFieldKey: source.get("catalogueFieldKey").present() ? source.text("catalogueFieldKey") : source.text("sizeFieldKey")
+    }
+    if carbon.text("countFieldKey") != "" { return hint.set("countFieldKey",carbon.text("countFieldKey")) }
+    return hint
+}
+
+export func formConfig(config: Json, kind: Json, pluginId: string, hidden: string[]) Json {
+    hint := carbonHint(pluginId,kind)
+    var fields: Json[] = []
+    for field in config.rows("fields") {
+        sensitive := field.text("kind") == "password" || field.flag("sensitive")
+        fields.push(sensitive ? field.dropKey("defaultValue") : field)
+    }
+    result := config.set("fields",fields)
+    return publicResult(hint.present() ? result.set("carbon",hint) : result,hidden)
+}
+
+export func prices(client: PluginClient, kind: string, input: Json, secrets: string[]) Json {
+    if client.getCreateSizePricing == null { return Json {} }
+    sizes := input.get("sizes")
+    if sizes.kind() != "array" || sizes.list().length > 10000 { return jsonValue(null) }
+    for size in sizes.list() {
+        if size.get("id").kind() != "string" || size.get("vcpus").kind() != "number" || size.get("memoryMb").kind() != "number" { return jsonValue(null) }
+    }
+    request := Json { sizes, regionId: input.get("regionId") }
+    return publicResult(replyJson(client.getCreateSizePricing(kind, request)),secrets)
+}
+
+// Rebuild the submission from the provider's current form. Never use
+// client-supplied values for hidden defaults or pass secrets to estimates.
+export func submission(fields: Json, config: Json, estimate: bool) Json {
+    if fields.kind() != "object" { return jsonValue(null) }
+    declared := indexBy(config.rows("fields"),"key")
+    var values = Json {}
+    var secrets: string[] = []
+    for key in fields.keys() {
+        field := declared.get(key)
+        if !field.present() || !permittedKey(key) || fields.get(key).kind() != "string" { return jsonValue(null) }
+        sensitive := field.text("kind") == "password" || field.flag("sensitive")
+        if estimate && (sensitive || field.text("kind") == "code") { continue }
+        if !estimate && field.flag("transient") { continue }
+        value := field.flag("hidden") ? field.text("defaultValue") : fields.text(key)
+        if sensitive { secrets.push(value) }
+        values = values.set(key,value)
+    }
+    return Json { values, secrets }
+}

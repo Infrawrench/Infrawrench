@@ -1,0 +1,341 @@
+import { readJson } from "std/json"
+import { sorted, groupBy, map } from "std/collections"
+import { compareLabels } from "std/intl"
+import { join } from "std/str"
+import { invalid } from "../records"
+import { changeValue } from "../changes/feed"
+
+export func accountOptions(data: string) string {
+    rows := readJson(data)
+    if rows.kind() != "array" { return invalid("Could not read the account list.") }
+    var items: Json[] = []
+    for r in rows.list() {
+        if r.text("id") == "" || r.text("pluginId") == "" { return invalid("Could not read the account list.") }
+        items.push(Json { id: r.get("id"), displayName: r.get("displayName"), pluginId: r.get("pluginId") })
+    }
+    accounts := sorted(items,(a: Json,b: Json) => compareLabels(a.text("displayName"),b.text("displayName")))
+    return Json { accounts }.encode()
+}
+
+func plural(n: number) string {
+    return n == 1 ? "" : "s"
+}
+
+func reference(item: Json, resourceTypeId: string, pluginId: string) Json {
+    if !item.present() { return item }
+    return Json {
+        resourceTypeId, pluginId, accountId: item.get("accountId"), resourceId: item.get("resourceId"),
+        displayName: item.get("displayName")
+    }
+}
+
+func typeSummary(t: Json, a: string, b: string) Json {
+    missing := t.text("missingFrom")
+    delta := (t.num("delta") > 0 ? "+" : "") + t.text("delta")
+    return Json {
+        name: t.get("resourceTypeName"), a: t.get("countA"), b: t.get("countB"), delta,
+        differences: t.num("onlyInA")+t.num("onlyInB")+t.num("changed"),
+        missing: missing == "" ? "" : "missing from " + (missing == "a" ? a : b)
+    }
+}
+
+func fields(changes: Json[]) Json[] {
+    var values: Json[] = []
+    for item in changes {
+        values.push(Json { field: item.get("field"), a: changeValue(item.get("a")), b: changeValue(item.get("b")) })
+    }
+    return values
+}
+
+func entry(row: Json, a: string, b: string, pluginId: string) Json {
+    labels := Json { "only-in-a": "Only in A", "only-in-b": "Only in B", changed: "Differs" }
+    status := row.text("status")
+    typeId := row.text("resourceTypeId")
+    n := row.num("suppressedCount")
+    return Json {
+        status, label: labels.get(status), a: reference(row.get("a"),typeId,pluginId), b: reference(row.get("b"),typeId,pluginId),
+        absent: "No counterpart in " + (status == "only-in-a" ? b : a),
+        hidden: n == 0 ? "" : "+ " + n + " id/address/timestamp difference" + plural(n) + " hidden",
+        changes: fields(row.rows("changes"))
+    }
+}
+
+func unavailable(types: Json[]) string {
+    if types.length == 0 { return "" }
+    names := map(types,(t: Json) => t.text("resourceTypeName"))
+    return "Couldn't list " + join(names,", ") + ", so they are excluded from the comparison. (" + types[0].text("message") + ")"
+}
+
+func complete(totals: Json, entries: Json) bool {
+    if entries.kind() != "array" { return false }
+    for field in ["onlyInA","onlyInB","changed","identical","suppressedFieldChanges"] {
+        n := totals.num(field)
+        if totals.get(field).kind() != "number" || n < 0 || n % 1 != 0 { return false }
+    }
+    return entries.list().length == totals.num("onlyInA") + totals.num("onlyInB") + totals.num("changed")
+}
+
+export func comparison(raw: string, left: string, right: string) string {
+    data := readJson(raw)
+    if left == "" || right == "" || left == right || data.get("a").text("accountId") != left || data.get("b").text("accountId") != right {
+        return invalid("Could not compare these two accounts.")
+    }
+    a := data.get("a").text("accountName")
+    b := data.get("b").text("accountName")
+    pluginId := data.text("pluginId")
+    totals := data.get("totals")
+    // An incomplete response is not evidence that two inventories match.
+    entries := data.get("entries")
+    if pluginId == "" || !complete(totals,entries) || data.get("types").kind() != "array" || data.get("unavailableTypes").kind() != "array" {
+        return invalid("The comparison is incomplete. Retry to load the full results.")
+    }
+    for row in entries.list() {
+        first := row.get("a")
+        second := row.get("b")
+        if (first.present() && first.text("accountId") != left) || (second.present() && second.text("accountId") != right) {
+            return invalid("The comparison contains resources from another account.")
+        }
+    }
+    hidden := totals.num("suppressedFieldChanges")
+    var note = "" + hidden + " id, address and timestamp difference" + plural(hidden) + " hidden, since they always differ."
+    if data.flag("includeIdentityFields") { note = "Ids, addresses and timestamps are being compared, so most rows will differ." }
+    types := map(data.rows("types"),(t: Json) => typeSummary(t,a,b))
+    var groups: Json[] = []
+    for group in groupBy(entries.list(),(r: Json) => r.text("resourceTypeId")) {
+        items := map(group,(row: Json) => entry(row,a,b,pluginId))
+        count := "" + group.length + " difference" + plural(group.length)
+        groups.push(Json { name: group[0].get("resourceTypeName"), count, items })
+    }
+    return Json { a, b, totals, unavailable: unavailable(data.rows("unavailableTypes")), note, types, groups }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq, assertContains, assertJsonEq } from "std/testing"
+
+    func sampleDiffReport() Json {
+        return Json {
+            a: Json { accountId: "prod", accountName: "Production", resourceCount: 4 },
+            b: Json { accountId: "stage", accountName: "Staging", resourceCount: 4 },
+            pluginId: "aws",
+            pluginName: "AWS",
+            types: [
+                Json {
+                    resourceTypeId: "service",
+                    resourceTypeName: "Services",
+                    countA: 3,
+                    countB: 2,
+                    delta: -1,
+                    onlyInA: 1,
+                    onlyInB: 0,
+                    changed: 1,
+                    identical: 1,
+                    missingFrom: null
+                },
+                Json {
+                    resourceTypeId: "database",
+                    resourceTypeName: "Databases",
+                    countA: 1,
+                    countB: 1,
+                    delta: 0,
+                    onlyInA: 0,
+                    onlyInB: 0,
+                    changed: 1,
+                    identical: 0,
+                    missingFrom: null
+                },
+                Json {
+                    resourceTypeId: "volume",
+                    resourceTypeName: "Volumes",
+                    countA: 0,
+                    countB: 1,
+                    delta: 1,
+                    onlyInA: 0,
+                    onlyInB: 1,
+                    changed: 0,
+                    identical: 0,
+                    missingFrom: "a"
+                }
+            ],
+            entries: [
+                Json {
+                    key: "database\u0000events",
+                    resourceTypeId: "database",
+                    resourceTypeName: "Databases",
+                    a: Json {
+                        resourceId: "events-prod",
+                        accountId: "prod",
+                        displayName: "events-prod",
+                        externalId: null
+                    },
+                    b: Json {
+                        resourceId: "events-staging",
+                        accountId: "stage",
+                        displayName: "events-staging",
+                        externalId: null
+                    },
+                    suppressedCount: 1,
+                    status: "changed",
+                    changes: [Json { field: "size", a: "large", b: "small" }]
+                },
+                Json {
+                    key: "service\u0000worker",
+                    resourceTypeId: "service",
+                    resourceTypeName: "Services",
+                    a: Json {
+                        resourceId: "worker-prod",
+                        accountId: "prod",
+                        displayName: "worker-prod",
+                        externalId: null
+                    },
+                    b: null,
+                    suppressedCount: 0,
+                    status: "only-in-a",
+                    changes: []
+                },
+                Json {
+                    key: "service\u0000api",
+                    resourceTypeId: "service",
+                    resourceTypeName: "Services",
+                    a: Json {
+                        resourceId: "api-prod",
+                        accountId: "prod",
+                        displayName: "api-prod",
+                        externalId: null
+                    },
+                    b: Json {
+                        resourceId: "api-staging",
+                        accountId: "stage",
+                        displayName: "api-staging",
+                        externalId: null
+                    },
+                    suppressedCount: 1,
+                    status: "changed",
+                    changes: [
+                        Json { field: "replicas", a: 3, b: 1 },
+                        Json { field: "public", a: false, b: true }
+                    ]
+                },
+                Json {
+                    key: "volume\u0000archive",
+                    resourceTypeId: "volume",
+                    resourceTypeName: "Volumes",
+                    a: null,
+                    b: Json {
+                        resourceId: "archive-staging",
+                        accountId: "stage",
+                        displayName: "archive-staging",
+                        externalId: null
+                    },
+                    suppressedCount: 0,
+                    status: "only-in-b",
+                    changes: []
+                }
+            ],
+            totals: Json {
+                onlyInA: 1,
+                onlyInB: 1,
+                changed: 2,
+                identical: 1,
+                typesOnlyInA: 0,
+                typesOnlyInB: 1,
+                suppressedFieldChanges: 2
+            },
+            unavailableTypes: [
+                Json {
+                    resourceTypeId: "bucket",
+                    resourceTypeName: "Buckets",
+                    message: "Access denied"
+                }
+            ],
+            includeIdentityFields: false,
+            generatedAt: "2026-12-15T10:00:00.000Z"
+        }
+    }
+
+    [test]
+    func account_choices_require_provider_and_discard_unrelated_properties() {
+        account := Json { id: "prod", displayName: "Production", pluginId: "aws" }
+        withPrivate := account.set("private", true)
+        assertJsonEq(
+            readJson(accountOptions(jsonValue([withPrivate]).encode())),
+            Json { accounts: [account] }
+        )
+        assertJsonEq(readJson(accountOptions("[]")), Json { accounts: [] })
+
+        badInputs := [
+            Json {},
+            jsonValue([account.set("pluginId", "")]),
+            jsonValue([account.set("id", "")])
+        ]
+        for bad in badInputs {
+            parsed := readJson(accountOptions(bad.encode()))
+            assert(parsed.text("error") != "")
+        }
+    }
+
+    [test]
+    func environment_comparisons_reject_partial_results_and_links_outside_selected_pair() {
+        report := sampleDiffReport()
+        entries := report.rows("entries")
+        first := entries[0]
+        var remaining: Json[] = []
+        for i := 1; i < entries.length; i++ {
+            remaining.push(entries[i])
+        }
+
+        shown := readJson(comparison(report.encode(), "prod", "stage"))
+        assertEq(shown.text("error"), "")
+        assertEq(shown.rows("groups").length, 3)
+
+        firstWithExtra := first.set("a", first.get("a").set("extra", "not displayed"))
+        var updatedEntries: Json[] = [firstWithExtra]
+        for item in remaining {
+            updatedEntries.push(item)
+        }
+        updated := readJson(comparison(report.set("entries", updatedEntries).encode(), "prod", "stage"))
+        assertJsonEq(
+            updated.rows("groups")[0].rows("items")[0].get("a"),
+            Json {
+                accountId: "prod",
+                resourceId: "events-prod",
+                displayName: "events-prod",
+                resourceTypeId: "database",
+                pluginId: "aws"
+            }
+        )
+
+        foreignEntry := firstWithExtra.set("a", firstWithExtra.get("a").set("accountId", "other"))
+        var foreignEntries: Json[] = [foreignEntry]
+        for item in remaining {
+            foreignEntries.push(item)
+        }
+
+        invalidReports := [
+            report.set("a", report.get("b")),
+            report.set("entries", jsonValue(null)),
+            report.set("entries", remaining),
+            report.set("entries", jsonValue([])).set("totals", Json {}),
+            report.set("types", Json {}),
+            report.set("entries", foreignEntries)
+        ]
+        for bad in invalidReports {
+            reply := readJson(comparison(bad.encode(), "prod", "stage"))
+            assert(reply.text("error") != "")
+            assert(!reply.get("groups").exists())
+        }
+    }
+
+    [test]
+    func comparison_surfaces_identity_note_and_resource_reference_metadata() {
+        report := sampleDiffReport().set("includeIdentityFields", true)
+        display := readJson(comparison(report.encode(), "prod", "stage"))
+        assertEq(display.text("error"), "")
+        assertContains(display.text("note"), "being compared")
+        itemRef := display.rows("groups")[0].rows("items")[0].get("a")
+        assertEq(itemRef.text("accountId"), "prod")
+        assertEq(itemRef.text("pluginId"), "aws")
+        assertEq(itemRef.text("resourceTypeId"), "database")
+    }
+}

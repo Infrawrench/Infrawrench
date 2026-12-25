@@ -1,0 +1,109 @@
+import { readJson, jsonValue } from "std/json"
+import { len, join, startsWith, substring } from "std/str"
+import { map, includes } from "std/collections"
+import { invalid, nullable, dateLabel, countLabel, textOr, strings } from "../records"
+
+func limits() Json {
+    return Json { maxJustificationLength: 2000, maxNotesLength: 2000, maxOwnerLabelLength: 200 }
+}
+
+func controlDraft(row: Json) Json {
+    current := row.get("owner")
+    user := current.text("userId")
+    label := current.flag("isLabel")
+    owner := user != "" ? "member:" + user : label ? "label" : ""
+    return Json {
+        applicable: row.flag("applicable"), justification: row.text("justification"), notes: row.text("notes"),
+        owner, label: label ? current.text("displayName") : ""
+    }
+}
+
+export func decision(raw: string) string {
+    form := readJson(raw)
+    applicable := form.flag("applicable")
+    owner := form.text("owner")
+    justification := nullable(form.text("justification"))
+    notes := nullable(form.text("notes"))
+    ownerUserId := startsWith(owner,"member:") ? nullable(substring(owner,7,len(owner))) : jsonValue(null)
+    ownerLabel := owner == "label" ? nullable(form.text("label")) : jsonValue(null)
+    rules := limits()
+    if !applicable && !justification.present() { return invalid("A control marked not applicable needs a justification.") }
+    if len(justification.asText()) > rules.num("maxJustificationLength") { return invalid("The justification can be at most 2000 characters.") }
+    if len(notes.asText()) > rules.num("maxNotesLength") { return invalid("Notes can be at most 2000 characters.") }
+    if len(ownerLabel.asText()) > rules.num("maxOwnerLabelLength") { return invalid("The owner label can be at most 200 characters.") }
+    return Json { applicable, justification, notes, ownerUserId, ownerLabel }.encode()
+}
+
+export func memberChoices(raw: string) string {
+    data := readJson(raw)
+    if data.get("error").present() { return raw }
+    var items: Json[] = []
+    for row in data.rows("members") {
+        name := row.text("name")
+        email := row.text("email")
+        label := name != "" && name != email ? name + " (" + email + ")" : email
+        items.push(Json { id: "member:" + row.text("userId"), label })
+    }
+    return Json { items }.encode()
+}
+
+func sourceLabels(sources: Json[]) Json {
+    var labels = Json {
+        "access-review": "Access review", "jit-access": "Just-in-time access", "audit-log": "Audit log",
+        posture: "Posture checks", vulnerabilities: "Vulnerability management", "backup-coverage": "Backup coverage",
+        "restore-drills": "Restore drills", "change-timeline": "Change timeline", "change-freezes": "Change freezes",
+        "session-recordings": "Session recordings", incidents: "Incidents and postmortems", scorecards: "Service scorecards",
+        offboarding: "Offboarding", "leaked-credentials": "Leaked credentials", "crypto-inventory": "Cryptography inventory"
+    }
+    for s in sources { labels = labels.set(s.text("sourceId"),s.text("label")) }
+    return labels
+}
+
+func sourceStatus(s: Json) Json {
+    badges := Json { present: "Evidence present", gap: "Gap found", "no-data": "No evidence", unavailable: "Unavailable" }
+    var metrics: Json[] = []
+    for metric in s.rows("metrics") {
+        value := metric.get("value")
+        text := !value.present() ? "Unknown" : value.kind() == "number" ? countLabel(value.asNum()) : value.asText()
+        metrics.push(metric.set("text",text))
+    }
+    return s.merge(Json { badge: badges.get(s.text("status")), metrics })
+}
+
+func control(row: Json, names: Json) Json {
+    badges := Json { evidence: "Evidence present", gaps: "Gaps", "not-applicable": "Not applicable" }
+    status := row.text("status")
+    missing := strings(row.rows("missingSources"))
+    labels := map(missing,(id: string) => textOr(names.text(id),id))
+    var sources: Json[] = []
+    for id in strings(row.rows("sources")) {
+        sources.push(Json { id, label: textOr(names.text(id),id), missing: includes(missing,id) })
+    }
+    owner := textOr(row.get("owner").text("displayName"),row.flag("applicable") ? "Unowned" : "–")
+    return Json {
+        id: row.get("id"), group: row.get("group"), title: row.get("title"), status, badge: badges.get(status),
+        missing: join(labels,", "), reasons: row.get("reasons"), sources, owner,
+        unowned: row.flag("applicable") && !row.get("owner").present(),
+        modified: row.get("settingUpdatedAt"), changed: dateLabel(row.text("settingUpdatedAt"),"instant"),
+        draft: controlDraft(row), limits: limits()
+    }
+}
+
+export func evidence(raw: string) string {
+    data := readJson(raw)
+    counts := data.get("counts")
+    if data.get("controls").kind() != "array" || data.get("sources").kind() != "array" || !counts.present() {
+        return invalid("Invalid compliance status.")
+    }
+    sources := map(data.rows("sources"),(s: Json) => sourceStatus(s))
+    names := sourceLabels(sources)
+    controls := map(data.rows("controls"),(r: Json) => control(r,names))
+    summary := counts.text("total") + " controls · generated " + dateLabel(data.text("generatedAt"),"instant")
+    chips := [
+        Json { key: "evidence", label: "Evidence", count: counts.get("evidence") },
+        Json { key: "gaps", label: "Gaps", count: counts.get("gaps") },
+        Json { key: "not-applicable", label: "Not applicable", count: counts.get("notApplicable") },
+        Json { key: "unowned", label: "Unowned", count: counts.get("unowned") }
+    ]
+    return Json { controls, sources, summary, chips }.encode()
+}

@@ -1,0 +1,155 @@
+// Works out how much spend each virtual tag claims, and keeps that up to date.
+import { Dict, dict, includes, sorted } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { isoFromMillis } from "std/time"
+import { min } from "std/math"
+import { SqlDb } from "std/sql"
+import { join, substring } from "std/str"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn } from "./auth"
+import { CostView, readCosts, wholeOrg } from "./cost_rows"
+import { findRow, rowsOrLog } from "./found"
+import { dayPlus } from "./ranges"
+import { Tag, builtOn, claimedBy, compiled, guessedDays, loadTags, metricValues, metricsOf, sharesOf, usesTags } from "./virtual_tags"
+
+export struct Counted {
+    stats: Json
+    problem: string
+}
+
+struct Sums {
+    total: number
+    unmatched: number
+    byRule: number[]
+}
+
+// What this tag does to the last `days` days of spend.
+export func countTag(view: CostView, tag: Json, days: number) Counted {
+    none := jsonValue(null)
+    span := findRow(view.db, "SELECT CAST(MIN(day) AS TEXT) AS first, CAST(MAX(day) AS TEXT) AS last FROM cost_daily WHERE organization_id = $1", [jsonValue(view.orgId)])
+    if span.problem != "" { return Counted { stats: none, problem: span.problem } }
+    to := span.row.text("last")
+    if to == "" { return Counted { stats: Json { "from": none, to: none, currencies: [], metricFallbackDays: 0, distinctValues: 0 }, problem: "" } }
+    earliest := dayPlus(to, 1 - min(days, 1100))
+    first := span.row.text("first") > earliest ? span.row.text("first") : earliest
+
+    key := tag.text("key")
+    rules := tag.rows("rules")
+    tags := loadTags(view.db, view.orgId, usesTags(rules), first, to)
+    compiled(tags, key, tag.text("defaultValue"), rules, metricValues(view.db, view.orgId, metricsOf(rules), first, to))
+    self := tags.byKey.getOr(key, Tag { key, fallback: "", splits: false, rules: [] })
+
+    read := readCosts(view, first, to, true)
+    if read.problem != "" { return Counted { stats: none, problem: read.problem } }
+    sums := dict<Sums>()
+    worth := dict<Json>()
+    distinct := dict<bool>()
+    for row in read.rows {
+        currency := row.text("currency")
+        var fresh: number[] = []
+        for _ in rules { fresh.push(0) }
+        held := sums.getOr(currency, Sums { total: 0, unmatched: 0, byRule: fresh })
+        at := claimedBy(tags, self, row, 1)
+        amount := row.num("amount")
+        held.total = held.total + amount
+        if at < 0 { held.unmatched = held.unmatched + amount } else { held.byRule[at] = held.byRule[at] + amount }
+        sums.put(currency, held)
+        for s in sharesOf(tags, self, row) {
+            if s.value == "" { continue }
+            distinct.put(s.value, true)
+            id := currency + "\n" + s.value
+            worth.put(id, Json { currency, value: s.value, amount: worth.getOr(id, Json {}).num("amount") + amount * s.weight })
+        }
+    }
+    if tags.problem != "" { return Counted { stats: none, problem: tags.problem } }
+
+    tops := dict<Json[]>()
+    for i, w := range sorted(worth.values(), (a: Json, b: Json) => b.num("amount") - a.num("amount")) {
+        var list = tops.getOr(w.text("currency"), [])
+        if i < 200 && list.length < 10 { list.push(Json { value: w.text("value"), amount: w.num("amount") }) }
+        tops.put(w.text("currency"), list)
+    }
+    var currencies: Json[] = []
+    for currency in sums.keys() {
+        s := sums.getOr(currency, Sums { total: 0, unmatched: 0, byRule: [] })
+        currencies.push(Json { currency, total: s.total, unmatched: s.unmatched, byRule: s.byRule, topValues: tops.getOr(currency, []) })
+    }
+    return Counted {
+        stats: Json { "from": first, to, currencies: sorted(currencies, (a: Json, b: Json) => b.num("total") - a.num("total")), metricFallbackDays: guessedDays(self, first, to), distinctValues: distinct.size() },
+        problem: ""
+    }
+}
+
+func process(services: ApiServices, row: Json) void {
+    orgId := row.text("organization_id")
+    counted := countTag(wholeOrg(services.db, orgId), Json { key: row.text("key"), defaultValue: row.text("default_value"), rules: jsonColumn(row, "rules") }, 1100)
+    now := currentMillis(services)
+    at := (ms: number) => jsonValue(isoFromMillis(ms))
+    // An edit made meanwhile starts over, so what was counted no longer counts.
+    same := " WHERE id = $1 AND CAST(updated_at AS TEXT) = $2 RETURNING id"
+    if counted.problem != "" {
+        eprintln("[virtual-tags] " + row.text("key") + " (" + row.text("id") + "): " + counted.problem)
+        _failed := rowsOrLog(services.db, "[virtual-tags]", "UPDATE virtual_tags SET processing_state = 'failed', processed_at = $3, processing_error = $4, next_process_at = $5" + same, [row.get("id"), row.get("stamp"), at(now), jsonValue(substring(counted.problem, 0, 2000)), at(now + 3600000)])
+        return
+    }
+    _ready := rowsOrLog(services.db, "[virtual-tags]", "UPDATE virtual_tags SET processing_state = 'ready', processed_at = $3, processing_error = NULL, stats = $4, next_process_at = $5" + same, [row.get("id"), row.get("stamp"), at(now), jsonValue(counted.stats.encode()), at(now + 43200000)])
+}
+
+export func processDueTags(services: ApiServices) void {
+    now := currentMillis(services)
+    at := (ms: number) => jsonValue(isoFromMillis(ms))
+    // Tags another one is built on were queued first, so they come first here.
+    for due in rowsOrLog(services.db, "[virtual-tags]", "SELECT id FROM virtual_tags WHERE next_process_at IS NOT NULL AND next_process_at <= $1 ORDER BY next_process_at, id LIMIT 4", [at(now)]) {
+        for row in rowsOrLog(services.db, "[virtual-tags]", "UPDATE virtual_tags SET next_process_at = $2, processing_state = 'processing' WHERE id = $3 AND next_process_at <= $1 RETURNING id, organization_id, key, default_value, rules, CAST(updated_at AS TEXT) AS stamp", [at(now), at(now + 600000), due.get("id")]) { process(services, row) }
+    }
+}
+
+// Tags built on this one have to be counted again, nearest first.
+export func requeueBuiltOn(services: ApiServices, orgId: string, key: string) void {
+    var all: Json[] = []
+    ids := dict<Json>()
+    for row in rowsOrLog(services.db, "[virtual-tags]", "SELECT id, key, rules FROM virtual_tags WHERE organization_id = $1", [jsonValue(orgId)]) {
+        all.push(Json { key: row.text("key"), rules: jsonColumn(row, "rules") })
+        ids.put(row.text("key"), row.get("id"))
+    }
+    now := currentMillis(services)
+    for user in builtOn(key, all) {
+        _queued := rowsOrLog(services.db, "[virtual-tags]", "UPDATE virtual_tags SET processing_state = 'pending', next_process_at = $1 WHERE id = $2 RETURNING id", [jsonValue(isoFromMillis(now + user.num("distance") * 1000)), ids.getOr(user.text("key"), jsonValue(null))])
+    }
+}
+
+// Everything that would stop working without this tag: {kind, id, name}.
+export func tagUsers(db: SqlDb, orgId: string, key: string) Json[] {
+    var out: Json[] = []
+    read := (columns: string, table: string, more: string) => rowsOrLog(db, "[virtual-tags]", "SELECT " + columns + " FROM " + table + " WHERE organization_id = $1" + more, [jsonValue(orgId)])
+    uses := (filters: Json) => {
+        for f in filters.list() { if f.text("dimension") == "virtual_tag" && f.text("tagKey") == key { return true } }
+        return false
+    }
+    charts := (config: Json) => uses(config.get("filters")) || (config.text("groupBy") == "virtual_tag" && config.text("groupByTagKey") == key)
+    add := (kind: string, row: Json, name: string) => { out.push(Json { kind, id: row.text("id"), name }) }
+    live := " AND deleted_at IS NULL"
+    for r in read("id, key, rules", "virtual_tags", "") { if r.text("key") != key && includes(usesTags(jsonColumn(r, "rules").list()), key) { add("virtual tag", r, r.text("key")) } }
+    for r in read("id, name, filters", "saved_cost_filters", live) { if uses(jsonColumn(r, "filters")) { add("saved filter", r, r.text("name")) } }
+    for r in read("id, name, filters", "budgets", live) { if uses(jsonColumn(r, "filters")) { add("budget", r, r.text("name")) } }
+    for r in read("id, name, config", "cost_reports", live) { if charts(jsonColumn(r, "config")) { add("cost report", r, r.text("name")) } }
+    for r in read("id, config", "dashboard_widgets", live + " AND kind = 'cost_graph'") { if charts(jsonColumn(r, "config")) { add("dashboard card", r, r.text("id")) } }
+    for r in read("id, name, filters, group_by, group_by_tag_key", "cost_alerts", live) { if uses(jsonColumn(r, "filters")) || (r.text("group_by") == "virtual_tag" && r.text("group_by_tag_key") == key) { add("change alert", r, r.text("name")) } }
+    for r in read("id, match", "cost_allocation_rules", "") { if jsonColumn(r, "match").text("virtualTagKey") == key { add("allocation rule", r, r.text("id")) } }
+    for r in read("id, name, query", "cost_exports", live) {
+        query := jsonColumn(r, "query")
+        var named = uses(query.get("filters"))
+        for k in query.rows("virtualTagKeys") { if k.asText() == key { named = true } }
+        if named { add("cost export", r, r.text("name")) }
+    }
+    for r in read("id, name, cost_scope", "business_metrics", live) { if uses(jsonColumn(r, "cost_scope")) { add("business metric", r, r.text("name")) } }
+    return out
+}
+
+export func inUse(key: string, users: Json[]) string {
+    var names: string[] = []
+    for i, u := range users { if i < 5 { names.push(u.text("kind") + " \"" + u.text("name") + "\"") } }
+    more := users.length > 5 ? " and " + (users.length - 5) + " more" : ""
+    return "The virtual tag \"" + key + "\" is still used by " + join(names, ", ") + more + ". Remove it from those first: deleting it would make them fail rather than quietly widen to all spend."
+}

@@ -1,0 +1,90 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { min, max, round, parseNumber } from "std/math"
+import { Node } from "./Nodes"
+
+func control() string {
+    return "rounded border border-border bg-surface px-2 py-1 text-xs text-on-surface hover:bg-surface-sunken"
+}
+
+export func Graph(pipeline: string, runId: string, full: bool, visibleHeight: number, pick: (uid: string) => void,
+    toggle: (uid: string) => void, expand: () => void) {
+    var width = 640
+    var height = 480
+    var scale = 1
+    var offsetX = 0
+    var offsetY = 0
+    var originX = 0
+    var originY = 0
+    var touched = false
+    var current = ""
+    key := runId + "/" + jsonField(pipeline,"name")
+    if current != key { current = key; touched = false }
+    w := max(1,parseNumber(jsonField(pipeline,"width")))
+    h := max(1,parseNumber(jsonField(pipeline,"height")))
+    byWidth := min(1,(width - 32) / w)
+    box := full ? height : min(max(160,visibleHeight * 0.75),max(160,h * byWidth + 32))
+    fit := max(0.2,min(byWidth,(box - 32) / h))
+    zoom := touched ? scale : fit
+    left := touched ? offsetX : (width - w * fit) / 2
+    top := touched ? offsetY : 16
+    return (
+        <div class={full ? "flex flex-col flex-1 min-h-0 bg-surface" : "flex flex-col rounded-md border border-border bg-surface shrink-0 overflow-hidden"}>
+            <div class="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3 shrink-0">
+                <div class="min-w-0 flex flex-col flex-1">
+                    <h3 class="truncate text-sm font-semibold text-on-surface">{jsonField(pipeline,"name")}</h3>
+                    <p class="text-xs text-on-surface-faint">{jsonField(pipeline,"subtitle")}</p>
+                </div>
+                <div class="flex items-center gap-1">
+                    <button class={control()} ariaLabel="Zoom out" onClick={() => {
+                        factor := max(0.2,zoom / 1.2) / zoom
+                        offsetX = width / 2 - (width / 2 - left) * factor
+                        offsetY = box / 2 - (box / 2 - top) * factor
+                        scale = zoom * factor
+                        touched = true
+                    }}>−</button>
+                    <span class="w-12 text-center text-xs text-on-surface-muted">{"" + round(zoom * 100) + "%"}</span>
+                    <button class={control()} ariaLabel="Zoom in" onClick={() => {
+                        factor := min(2,zoom * 1.2) / zoom
+                        offsetX = width / 2 - (width / 2 - left) * factor
+                        offsetY = box / 2 - (box / 2 - top) * factor
+                        scale = zoom * factor
+                        touched = true
+                    }}>+</button>
+                    <button class={control()} onClick={() => { touched = false }}>Fit</button>
+                    <button class={control()} onClick={() => { touched = false; expand() }}>{full ? "Close" : "Expand"}</button>
+                </div>
+            </div>
+            <div class={"relative cursor-grab select-none overflow-hidden bg-surface-sunken " + (full ? "flex-1 min-h-0" : "shrink-0")}
+                pixelHeight={box} ariaLabel={"Jobs in " + jsonField(pipeline,"name")}
+                onResize={(newWidth: number, newHeight: number) => {
+                    if newWidth > 0 && width != newWidth { width = newWidth }
+                    if full && newHeight > 0 && height != newHeight { height = newHeight }
+                }} onPanZoom={(dx: number, dy: number, multiplier: number, px: number, py: number) => {
+                    factor := min(2,max(0.2,zoom * multiplier)) / zoom
+                    offsetX = px - (px - left) * factor + dx
+                    offsetY = py - (py - top) * factor + dy
+                    scale = zoom * factor
+                    touched = true
+                }}>
+                <div class="absolute inset-0" onDragDelta={(dx: number, dy: number, phase: string) => {
+                    if phase == "start" {
+                        originX = left
+                        originY = top
+                        scale = zoom
+                    }
+                    offsetX = originX + dx
+                    offsetY = originY + dy
+                    touched = true
+                }} />
+                <div class="absolute pointer-events-none" pixelLeft={left} pixelTop={top} pixelWidth={w * zoom} pixelHeight={h * zoom}>
+                    {jsonField(pipeline,"svg") != "" ? (
+                        <icon class="absolute top-0 left-0 pointer-events-none" svg={jsonField(pipeline,"svg")} pixelWidth={w * zoom} pixelHeight={h * zoom} />
+                    ) : null}
+                    {jsonSubArray(pipeline,"graph").map((group) => (
+                        <Node group={group} zoom={zoom} pick={pick} toggle={toggle} />
+                    ))}
+                </div>
+            </div>
+        </div>
+    )
+}

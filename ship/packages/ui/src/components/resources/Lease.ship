@@ -1,0 +1,128 @@
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonFieldKind, jsonQuote } from "std/json"
+import { now, isoMillis, formatNumericDateTime } from "std/time"
+import { round, max } from "std/math"
+import { loadSettingsRawJson, settingsApiDelete, settingsApiPost } from "@infrawrench/ship-ui-core/settings-api"
+
+func relativeExpiry(value: string) string {
+    delta := isoMillis(value) - now()
+    ms := delta < 0 ? 0 - delta : delta
+    label := ms >= 86400000 ? "" + round(ms / 86400000) + "d" : ms >= 3600000 ? "" + round(ms / 3600000) + "h" : "" + max(1,round(ms / 60000)) + "m"
+    return delta >= 0 ? "in " + label : "expired " + label + " ago"
+}
+
+func warningStatus(lease: string) string {
+    if jsonField(lease,"autoDelete") != "true" { return "Reminders only; the resource is never deleted automatically" }
+    if jsonField(lease,"finalWarningAt") != "" { return "Final auto-delete warning sent" }
+    if jsonField(lease,"firstWarningAt") != "" { return "First auto-delete warning sent" }
+    return "No warnings sent yet"
+}
+
+export func Lease(org: string, token: string, scope: string, detail: string, edit: (kind: string, data: string) => void) {
+    var current = ""
+    var epoch = 0
+    var lease = ""
+    var issue = ""
+    var loaded = false
+    var busy = false
+    var confirm = ""
+    rid := jsonField(detail,"resourceId")
+    account := jsonField(detail,"accountId")
+    name := jsonField(detail,"resourceDisplayName")
+    if scope != current {
+        current = scope
+        epoch = epoch + 1
+        generation := epoch
+        loaded = false
+        busy = false
+        lease = ""
+        issue = ""
+        confirm = ""
+        spawn (() => {
+            data := loadSettingsRawJson(org,token,"/leases/resource?resourceId=" + encodeUrlComponent(rid))
+            if generation != epoch { return }
+            row := jsonField(data,"lease")
+            if jsonField(data,"error") != "" {
+                issue = jsonField(data,"error")
+            } else if jsonFieldKind(data,"lease") == "null" || (jsonField(row,"resourceId") == rid && jsonField(row,"accountId") == account && jsonField(row,"id") != "") {
+                lease = row
+                loaded = true
+            } else { issue = "Couldn’t load the resource lease." }
+        })()
+    }
+    status := jsonField(lease,"status")
+    active := status == "active"
+    target := "{\"accountId\":" + jsonQuote(account) + ",\"resourceId\":" + jsonQuote(rid) + ",\"name\":" + jsonQuote(name) + ",\"existing\":" + (active ? lease : "null") + "}"
+    expires := jsonField(lease,"expiresAt")
+    note := jsonField(lease,"note")
+    last := jsonField(lease,"lastError")
+    return (
+        <div class="flex flex-col gap-3 p-4">
+            <div class="flex flex-col">
+                <h2 class="text-sm font-semibold text-on-surface">Lease</h2>
+                <span class="mt-1 text-xs text-on-surface-secondary whitespace-normal">{"Set an expiry on this resource. It shows on the Expiring radar; with auto-delete on, it's deleted at expiry after two warnings (paused during change freezes)."}</span>
+            </div>
+            {issue != "" ? (
+                <div role="alert" class="flex gap-2 items-center text-sm text-danger">
+                    <span>{issue}</span>
+                    <button class="underline" onClick={() => { current = "" }}>Retry</button>
+                </div>
+            ) : !loaded ? (<span role="status" class="text-sm text-on-surface-faint">Loading…</span>) : null}
+            {loaded && !active ? (
+                <div class="flex flex-col gap-2">
+                    {lease != "" ? (
+                        <div class="rounded-xl border border-border bg-surface-sunken px-4 py-3 text-xs text-on-surface-secondary">
+                            {status == "failed" ? (
+                                <span class="text-danger whitespace-normal">{"The previous lease’s auto-delete failed: " + (last == "" ? "unknown error" : last)}</span>
+                            ) : (<span>{status == "deleted" ? "The previous lease expired and the resource was auto-deleted." : "The previous lease was canceled."}</span>)}
+                        </div>
+                    ) : null}
+                    <div class="flex">
+                        <button class="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:bg-accent-hover" onClick={() => { edit("lease",target) }}>Set lease…</button>
+                    </div>
+                </div>
+            ) : loaded && active ? (
+                <div class="flex flex-col rounded-xl border border-border bg-surface-sunken px-4 py-3 text-sm text-on-surface">
+                    <div class="flex flex-wrap items-center gap-2">
+                        <span class="font-medium">{"Expires " + relativeExpiry(expires) + " · " + formatNumericDateTime(expires)}</span>
+                        {jsonField(lease,"autoDelete") == "true" ? (<span class="rounded-md bg-danger/10 px-2 py-0.5 text-xs font-medium text-danger">auto-delete</span>) : null}
+                    </div>
+                    <div class="mt-1 flex flex-wrap text-xs text-on-surface-secondary">
+                        {note != "" ? (<span>{note + " · "}</span>) : null}
+                        {last != "" ? (<span class="text-warning">{last + " · "}</span>) : null}
+                        <span>{warningStatus(lease)}</span>
+                    </div>
+                    {confirm == "" ? (
+                        <div class="mt-2 flex gap-2">
+                            <button class="rounded-lg border border-border bg-surface-raised shadow-card px-2.5 py-1 text-xs text-on-surface hover:border-border-strong" disabled={busy} onClick={() => { edit("lease",target) }}>Edit</button>
+                            <button class="rounded-lg border border-border bg-surface-raised shadow-card px-2.5 py-1 text-xs text-on-surface hover:border-border-strong" disabled={busy} onClick={() => { confirm = "Cancel lease" }}>Cancel lease</button>
+                            <button class="rounded-lg border border-border bg-surface-raised shadow-card px-2.5 py-1 text-xs text-danger hover:border-danger" disabled={busy} onClick={() => { confirm = "Remove" }}>Remove</button>
+                        </div>
+                    ) : (
+                        <div class="mt-2 flex items-center gap-2 text-xs">
+                            <span class="whitespace-normal">{confirm == "Remove" ? "Remove the lease record for " + name + "?" : "Cancel the lease on " + name + "? The resource stays; the countdown stops."}</span>
+                            <button class="rounded-lg border border-border px-2.5 py-1" disabled={busy} onClick={() => { confirm = "" }}>Keep lease</button>
+                            <button class="rounded-lg border border-border px-2.5 py-1 text-danger" disabled={busy} onClick={() => {
+                                if busy { return }
+                                busy = true
+                                issue = ""
+                                generation := epoch
+                                remove := confirm == "Remove"
+                                path := "/leases/" + encodeUrlComponent(jsonField(lease,"id"))
+                                spawn (() => {
+                                    var answer = ""
+                                    if remove { answer = settingsApiDelete(org,token,path) } else { answer = settingsApiPost(org,token,path + "/cancel","{}") }
+                                    if generation != epoch { return }
+                                    busy = false
+                                    confirm = ""
+                                    issue = jsonField(answer,"error")
+                                    if issue == "" { current = "" }
+                                })()
+                            }}>{confirm}</button>
+                        </div>
+                    )}
+                </div>
+            ) : null}
+        </div>
+    )
+}

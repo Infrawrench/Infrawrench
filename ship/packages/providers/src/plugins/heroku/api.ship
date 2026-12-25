@@ -1,0 +1,183 @@
+import { jsonValue, readJson } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { Dict, dict } from "std/collections"
+import {
+    requireListPage,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { buildQueryString, formatApiError, sendRequest } from "./kit"
+
+export func apiBase() string { return "https://api.heroku.com" }
+func acceptHeader() string { return "application/vnd.heroku+json; version=3" }
+func vendorName() string { return "Heroku" }
+func maxPages() number { return 100 }
+func poolReserve() number { return 1000 }
+
+export func newPoolState() Dict<number> {
+    return dict<number>()
+}
+
+export func poolIsLow(poolState: Dict<number>) bool {
+    if !poolState.has("left") { return false }
+    return poolState.getOr("left", 99999) <= poolReserve()
+}
+
+export func herokuRaw(token: string, caCert: string, services: HostServices, poolState: Dict<number>, path: string, opts: Json) Json {
+    method := opts.text("method") != "" ? opts.text("method") : "GET"
+    qs := buildQueryString(opts.get("query"))
+    url := apiBase() + path + (qs != "" ? "?" + qs : "")
+
+    var headers = Json {
+        Accept: acceptHeader(),
+        Authorization: "Bearer " + token
+    }
+    extraHeaders := opts.get("headers")
+    if extraHeaders.kind() == "object" {
+        for key in extraHeaders.keys() {
+            headers = headers.set(key, jsonValue(extraHeaders.text(key)))
+        }
+    }
+
+    hasBody := opts.get("body").exists() && opts.get("body").kind() != "missing"
+    var bodyStr = ""
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+        bodyStr = opts.get("body").encode()
+    }
+
+    var req = Json { url, method, headers }
+    if hasBody { req = req.set("body", jsonValue(bodyStr)) }
+
+    res := sendRequest(services, caCert, req)
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: 0,
+            headers: Json {},
+            body: "",
+            error: res.text("error")
+        }
+    }
+
+    resHeaders := res.get("headers")
+    remStr := resHeaders.text("ratelimit-remaining")
+    if remStr != "" {
+        left := parseNumber(remStr)
+        if finite(left) {
+            poolState.put("left", left)
+        }
+    }
+
+    status := res.num("status")
+    rawBody := res.text("body")
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            headers: resHeaders,
+            body: rawBody,
+            error: formatApiError(status, method, path, rawBody)
+        }
+    }
+    return Json {
+        ok: true,
+        status,
+        headers: resHeaders,
+        body: rawBody
+    }
+}
+
+export func herokuRequest(token: string, caCert: string, services: HostServices, poolState: Dict<number>, path: string, opts: Json) Json {
+    res := herokuRaw(token, caCert, services, poolState, path, opts)
+    if !res.flag("ok") { return res }
+    rawBody := res.text("body")
+    if rawBody == "" {
+        return Json { ok: true, status: res.num("status"), data: null }
+    }
+    return Json { ok: true, status: res.num("status"), data: readJson(rawBody) }
+}
+
+export func herokuListAll(token: string, caCert: string, services: HostServices, poolState: Dict<number>, path: string, query: Json) Json {
+    var out: Json[] = []
+    var rangeHeader = "id ..; max=1000;"
+    var page = 0
+    limit := maxPages()
+    for page < limit {
+        var opts = Json { headers: Json { Range: rangeHeader } }
+        if query.kind() == "object" { opts = opts.set("query", query) }
+        res := herokuRaw(token, caCert, services, poolState, path, opts)
+        if !res.flag("ok") { return res }
+        rawBody := res.text("body")
+        parsed := rawBody != "" ? readJson(rawBody) : jsonValue(null)
+        checked := requireListPage(parsed, vendorName(), path, "")
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                incompleteList: true,
+                error: checked.text("error")
+            }
+        }
+        rows := checked.rows("items")
+        for row in rows { out.push(row) }
+        if res.num("status") != 206 {
+            return Json { ok: true, items: out }
+        }
+        nextRange := res.get("headers").text("next-range")
+        if nextRange == "" || nextRange == rangeHeader {
+            errRes := listPageError(vendorName(), path, "", jsonValue(rows), parsed)
+            return Json {
+                ok: false,
+                status: 206,
+                incompleteList: true,
+                error: errRes.errorMessage()
+            }
+        }
+        rangeHeader = nextRange
+        page = page + 1
+    }
+    truncErr := listTruncatedError(vendorName(), path, out.length, limit, 0)
+    return Json {
+        ok: false,
+        status: 206,
+        incompleteList: true,
+        error: truncErr.errorMessage()
+    }
+}
+
+export func herokuNewest(token: string, caCert: string, services: HostServices, poolState: Dict<number>, path: string, field: string, maxCount: number) Json {
+    res := herokuRequest(token, caCert, services, poolState, path, Json {
+        headers: Json { Range: field + " ..; order=desc, max=" + maxCount + ";" }
+    })
+    if !res.flag("ok") { return res }
+    checked := requireListPage(res.get("data"), vendorName(), path, "")
+    if !checked.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            incompleteList: true,
+            error: checked.text("error")
+        }
+    }
+    return Json { ok: true, items: checked.rows("items") }
+}
+
+export func herokuFetchText(caCert: string, services: HostServices, url: string) Json {
+    res := sendRequest(services, caCert, Json {
+        url,
+        method: "GET",
+        headers: Json { Accept: "text/plain" }
+    })
+    if !res.flag("ok") { return res }
+    status := res.num("status")
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            error: formatApiError(status, "GET", "log session", res.text("body"))
+        }
+    }
+    return Json { ok: true, text: res.text("body") }
+}

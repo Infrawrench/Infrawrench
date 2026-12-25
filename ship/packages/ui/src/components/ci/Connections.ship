@@ -1,0 +1,185 @@
+import { jsonField, jsonFieldKind, jsonArrayItems, jsonSet, jsonRemove } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../organization"
+import { itemBy, setText, replaceItem } from "../services/form"
+import { primary, secondary } from "../settings/styles"
+import { ConnectionList, draftOf, dirty, anyDirty } from "./ConnectionList"
+import { ConnectionDetail, draftProblem } from "./ConnectionDetail"
+import { changeList, chosen } from "./Scope"
+
+func replace(connections: string, account: string, value: string) string {
+    var i = 0
+    for row in jsonArrayItems(connections) {
+        if jsonField(row,"accountId") == account { return replaceItem(connections,i,value) }
+        i = i + 1
+    }
+    return connections
+}
+
+func messageFor(all: string, account: string, kind: string, value: string) string {
+    messages := jsonField(all,account)
+    base := messages == "" ? "{}" : messages
+    return jsonSet(all,account,value == "" ? jsonRemove(base,kind) : setText(base,kind,value))
+}
+
+func validAccount(id: string) bool {
+    return id != "" && id != "." && id != ".."
+}
+
+func failure(row: string, account: string) string {
+    if jsonField(row,"error") != "" { return jsonField(row,"error") }
+    if jsonField(row,"accountId") != account || jsonFieldKind(row,"settings") != "object" { return "Unexpected connection response." }
+    return ""
+}
+
+func activeCheck(data: string) bool { return data != "" && data != "{}" }
+
+export func Connections(org: string, token: string, instance: string, target: string, manage: bool, busy: bool,
+    changeBusy: (value: bool) => void, finish: (result: string) => void) {
+    var current = ""
+    var data = "[]"
+    var selected = ""
+    var query = ""
+    var drafts = "{}"
+    var checks = "{}"
+    var errors = "{}"
+    var saved = ""
+    var issue = ""
+    var changed = false
+    var narrow = false
+    var pane = false
+    var confirming = false
+    var closing = false
+    var escape = ""
+    if current != instance {
+        current = instance
+        data = jsonField(target,"connections")
+        initial := jsonField(target,"selected")
+        records := jsonArrayItems(data)
+        selected = initial != "" || records.length == 0 ? initial : jsonField(records[0],"accountId")
+        pane = initial != ""
+        query = ""
+        drafts = "{}"
+        checks = "{}"
+        errors = "{}"
+        issue = ""
+        saved = ""
+        changed = false
+        closing = false
+        confirming = false
+        escape = ""
+    }
+    connections := jsonArrayItems(data)
+    row := itemBy(connections,"accountId",selected)
+    draft := draftOf(row,drafts)
+    unsaved := dirty(row,drafts)
+    checking := activeCheck(jsonField(checks,selected))
+    problem := checking ? "Checking permissions…" : unsaved ? draftProblem(row,draft) : ""
+    writable := manage && !busy && validAccount(selected) && row != ""
+    canSave := writable && unsaved && problem == ""
+    result := changed ? "{\"refresh\":true}" : ""
+    if escape != jsonField(target,"close") {
+        escape = jsonField(target,"close")
+        closing = true
+    }
+    if closing && !busy {
+        closing = false
+        if anyDirty(connections,drafts) { confirming = true } else { finish(result) }
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel="Manage connections" class="absolute inset-0 flex items-center justify-center bg-black/60 backdrop-blur-sm"
+            onResize={(w: number, h: number) => { if w > 0 && narrow != (w < 768) { narrow = w < 768 } }}>
+            <div class="absolute inset-0" onClick={() => { if !busy { closing = true } }} />
+            <div class="flex h-[680px] max-h-88/100 w-[960px] max-w-94/100 flex-col overflow-hidden rounded-xl border border-border-strong bg-surface-raised shadow-2xl">
+                <div class="flex shrink-0 items-center justify-between gap-4 border-b border-border px-5 py-3.5">
+                    <h2 class="text-sm font-semibold text-on-surface">Manage connections</h2>
+                    <button ariaLabel="Close" disabled={busy} onClick={() => { closing = true }}
+                        class="rounded-md p-1 text-on-surface-muted hover:bg-surface-overlay hover:text-on-surface"><icon name="x" class="size-4" /></button>
+                </div>
+                <div class="flex min-h-0 flex-1">
+                    {!narrow || !pane ? (
+                        <ConnectionList connections={connections} drafts={drafts} selected={selected} query={query} narrow={narrow}
+                            search={(v: string) => { query = v }} choose={(v: string) => { selected = v; pane = true; issue = ""; saved = "" }} />
+                    ) : null}
+                    {!narrow || pane ? (
+                        row == "" ? <p class="m-auto text-xs text-on-surface-muted">Choose a connection.</p> : (
+                            <ConnectionDetail connection={row} draft={draft} repositories={jsonField(target,"repositories")} narrow={narrow}
+                                checks={jsonField(checks,selected)} issues={jsonField(errors,selected)} manage={manage} busy={busy}
+                                back={() => { pane = false }}
+                                change={(value: string) => {
+                                    if !writable { return }
+                                    drafts = jsonSet(drafts,selected,value)
+                                    issue = ""
+                                    saved = ""
+                                    confirming = false
+                                }}
+                                check={(kind: string,tick: bool) => {
+                                    if !writable || jsonField(jsonField(checks,selected),kind) != "" { return }
+                                    account := selected
+                                    checks = messageFor(checks,account,kind,tick ? "tick" : "check")
+                                    errors = messageFor(errors,account,kind,"")
+                                    saved = ""
+                                    spawn (() => {
+                                        path := "/ci/access/connections/" + encodeUrlComponent(account) + "/preflight"
+                                        response := orgRequest(org,token,"POST",path,setText("{}","kind",kind))
+                                        if current != instance { return }
+                                        checks = messageFor(checks,account,kind,"")
+                                        message := failure(response,account)
+                                        if message != "" {
+                                            errors = messageFor(errors,account,kind,message)
+                                            return
+                                        }
+                                        changed = true
+                                        data = replace(data,account,response)
+                                        passed := jsonField(jsonField(jsonField(response,"preflight"),kind),"ok") == "true"
+                                        latest := draftOf(response,drafts)
+                                        if (passed && tick && !chosen(latest,"jobKinds",kind)) || (!passed && chosen(latest,"jobKinds",kind)) {
+                                            drafts = jsonSet(drafts,account,changeList(latest,"jobKinds",kind))
+                                        }
+                                    })()
+                                }} />
+                        )
+                    ) : null}
+                </div>
+                {confirming ? (
+                    <div role="alertdialog" ariaLabel="Discard unsaved changes?" class="flex shrink-0 items-center justify-end gap-2 border-t border-border px-5 py-3">
+                        <p class="flex-1 text-sm text-on-surface">Discard unsaved changes?</p>
+                        <button class={secondary()} onClick={() => { confirming = false }}>Keep editing</button>
+                        <button class="rounded-lg bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-500"
+                            onClick={() => { finish(result) }}>Discard</button>
+                    </div>
+                ) : manage && row != "" && (!narrow || pane) ? (
+                    <div class="flex shrink-0 items-center justify-end gap-2 border-t border-border px-5 py-3">
+                        <div class="min-w-0 flex-1 text-xs">
+                            {issue != "" ? <span class="text-danger" role="alert">{issue}</span> : saved == selected ? (
+                                <span role="status" class="text-success">Saved</span>
+                            ) : problem != "" ? <span role="status" class="text-warning">{problem}</span> : (
+                                unsaved ? <span class="text-on-surface-faint">Unsaved changes</span> : null
+                            )}
+                        </div>
+                        <button class={secondary()} disabled={busy} onClick={() => { finish(result) }}>Cancel</button>
+                        <button class={primary()} disabled={!canSave} onClick={() => {
+                            if !canSave { return }
+                            account := selected
+                            body := draft
+                            issue = ""
+                            saved = ""
+                            changeBusy(true)
+                            spawn (() => {
+                                response := orgRequest(org,token,"PUT","/ci/access/connections/" + encodeUrlComponent(account),body)
+                                if current != instance { return }
+                                changeBusy(false)
+                                reason := failure(response,account)
+                                if reason != "" { issue = reason; return }
+                                changed = true
+                                data = replace(data,account,response)
+                                drafts = jsonRemove(drafts,account)
+                                saved = account
+                            })()
+                        }}>{busy ? "Saving…" : "Save"}</button>
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    )
+}

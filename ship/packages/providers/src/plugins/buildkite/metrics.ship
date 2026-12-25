@@ -1,0 +1,122 @@
+import { jsonValue } from "std/json"
+import { floor, ceil, min, max, round, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, sorted, includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { bkPaged } from "./api"
+import { secondsBetween } from "./mappers"
+
+const DEFAULT_METRICS_WINDOW_MS = 604800000
+const DAY_MS = 86400000
+const HOUR_MS = 3600000
+const MAX_BUILD_PAGES = 5
+
+export func defaultMetricsWindowMs() number { return DEFAULT_METRICS_WINDOW_MS }
+export func maxBuildPages() number { return MAX_BUILD_PAGES }
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+export func percentile(values: number[], p: number) Json {
+    if values.length == 0 { return jsonValue(null) }
+    ordered := sorted(values, (a: number, b: number) => a - b)
+    rank := min(ordered.length - 1, max(0, ceil((p / 100) * ordered.length) - 1))
+    return jsonValue(ordered[rank])
+}
+
+export func buildSeries(builds: Json[], bucketMs: number) Json[] {
+    buckets := dict<Json[]>()
+    var timestamps: number[] = []
+    for b in builds {
+        t := isoMillis(b.text("created_at"))
+        if !finite(t) { continue }
+        bucketTs := floor(t / bucketMs) * bucketMs
+        key := "" + bucketTs
+        if buckets.has(key) {
+            list := buckets.getOr(key, [])
+            list.push(b)
+            buckets.put(key, list)
+        } else {
+            buckets.put(key, [b])
+            timestamps.push(bucketTs)
+        }
+    }
+
+    orderedTs := sorted(timestamps, (a: number, b: number) => a - b)
+    var countPts: Json[] = []
+    var failedPts: Json[] = []
+    var passRatePts: Json[] = []
+    var p50Pts: Json[] = []
+    var p95Pts: Json[] = []
+    var waitPts: Json[] = []
+
+    for timestamp in orderedTs {
+        group := buckets.getOr("" + timestamp, [])
+        countPts.push(Json { timestamp, value: group.length })
+        var failCount = 0
+        var finishedCount = 0
+        var passedCount = 0
+        var durations: number[] = []
+        var waits: number[] = []
+        for b in group {
+            st := b.text("state")
+            if st == "failed" { failCount = failCount + 1 }
+            if includes(["passed", "failed", "canceled"], st) {
+                finishedCount = finishedCount + 1
+                if !includes(["failed", "canceled"], st) {
+                    passedCount = passedCount + 1
+                }
+            }
+            dur := secondsBetween(b.text("started_at"), b.text("finished_at"))
+            if dur.kind() == "number" { durations.push(dur.asNum()) }
+            for j in b.rows("jobs") {
+                if j.text("type") != "script" { continue }
+                w := secondsBetween(j.text("runnable_at"), j.text("started_at"))
+                if w.kind() == "number" { waits.push(w.asNum()) }
+            }
+        }
+        failedPts.push(Json { timestamp, value: failCount })
+        if finishedCount > 0 {
+            passRatePts.push(Json { timestamp, value: round((passedCount / finishedCount) * 1000) / 10 })
+        }
+        p50Val := percentile(durations, 50)
+        if p50Val.kind() == "number" { p50Pts.push(Json { timestamp, value: p50Val.asNum() }) }
+        p95Val := percentile(durations, 95)
+        if p95Val.kind() == "number" { p95Pts.push(Json { timestamp, value: p95Val.asNum() }) }
+        w95Val := percentile(waits, 95)
+        if w95Val.kind() == "number" { waitPts.push(Json { timestamp, value: w95Val.asNum() }) }
+    }
+
+    var out: Json[] = []
+    if countPts.length > 0 { out.push(Json { label: "Builds", unit: "builds", points: countPts }) }
+    if failedPts.length > 0 { out.push(Json { label: "Failed builds", unit: "builds", points: failedPts }) }
+    if passRatePts.length > 0 { out.push(Json { label: "Pass rate", unit: "%", points: passRatePts }) }
+    if p50Pts.length > 0 { out.push(Json { label: "Build duration p50", unit: "s", points: p50Pts }) }
+    if p95Pts.length > 0 { out.push(Json { label: "Build duration p95", unit: "s", points: p95Pts }) }
+    if waitPts.length > 0 { out.push(Json { label: "Agent wait p95", unit: "s", points: waitPts }) }
+    return out
+}
+
+export func buildMetrics(token: string, httpService: HttpHostServices, skipSleep: bool, sleepLog: number[], path: string, timeRange: Json) Json {
+    endMs := min(timeRange.num("endMs"), now())
+    startMs := timeRange.num("startMs")
+    res := bkPaged(token, httpService, skipSleep, sleepLog, path, Json {
+        query: Json {
+            created_from: isoFromMillis(startMs),
+            created_to: isoFromMillis(endMs),
+            exclude_pipeline: true
+        },
+        maxPages: MAX_BUILD_PAGES,
+        partial: true
+    })
+    if !res.flag("ok") {
+        return res
+    }
+    bucketMs := endMs - startMs <= 2 * DAY_MS ? HOUR_MS : DAY_MS
+    return Json { ok: true, series: buildSeries(res.rows("items"), bucketMs), error: "" }
+}

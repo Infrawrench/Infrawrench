@@ -1,0 +1,190 @@
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { round, finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { runpodGet } from "./api"
+
+export func billingUrl() string {
+    return "https://console.runpod.io/user/billing"
+}
+
+export func runpodCostSetupErrorMessage() string {
+    return "Runpod refused the billing history for this API key. Billing needs a key with All or Read Only permission (not a Restricted key)."
+}
+
+func nextDay(date: string) string {
+    ms := isoMillis(date + "T00:00:00Z")
+    if !finite(ms) { return date }
+    return substring(isoFromMillis(ms + 86400000), 0, 10)
+}
+
+func dayOf(rawTime: string) string {
+    matches := findMatches("^(\\d{4}-\\d{2}-\\d{2})", "", rawTime).list()
+    if matches.length == 0 { return "" }
+    caps := matches[0].list()
+    return caps.length > 1 ? caps[1].asText() : ""
+}
+
+func inRange(date: string, costRange: Json) bool {
+    return date >= costRange.text("fromDate") && date <= costRange.text("toDate")
+}
+
+func roundMicros(n: number) number {
+    return round(n * 1000000) / 1000000
+}
+
+func finiteNum(val: Json) number {
+    if val.kind() != "number" { return 0 }
+    n := val.asNum()
+    return finite(n) ? n : 0
+}
+
+export func mapComputeRecords(records: Json[], service: string, idField: string, costRange: Json, ctx: Json) Json[] {
+    regions := ctx.get("regions")
+    names := ctx.get("names")
+    var rows: Json[] = []
+    for r in records {
+        date := dayOf(r.text("startTime"))
+        if date == "" || !inRange(date, costRange) { continue }
+        amtVal := r.get("totalAmount")
+        if amtVal.kind() != "number" { continue }
+        amount := amtVal.asNum()
+        if !finite(amount) || amount == 0 { continue }
+        id := r.text(idField)
+        region := id != "" && regions.kind() == "object" ? regions.text(id) : ""
+        name := id != "" && names.kind() == "object" ? names.text(id) : ""
+        var row = Json {
+            date,
+            service,
+            currency: "USD",
+            amount: roundMicros(amount)
+        }
+        if region != "" { row = row.set("region", jsonValue(region)) }
+        if id != "" { row = row.set("resourceId", jsonValue(id)) }
+        if name != "" { row = row.set("tags", Json { resource_name: name }) }
+        rows.push(row)
+    }
+    return rows
+}
+
+export func mapVolumeRecords(records: Json[], costRange: Json, ctx: Json) Json[] {
+    regions := ctx.get("regions")
+    names := ctx.get("names")
+    var rows: Json[] = []
+    for r in records {
+        date := dayOf(r.text("startTime"))
+        if date == "" || !inRange(date, costRange) { continue }
+        id := r.text("networkVolumeId")
+        region := id != "" && regions.kind() == "object" ? regions.text(id) : ""
+        name := id != "" && names.kind() == "object" ? names.text(id) : ""
+        var base = Json {
+            date,
+            currency: "USD"
+        }
+        if region != "" { base = base.set("region", jsonValue(region)) }
+        if id != "" { base = base.set("resourceId", jsonValue(id)) }
+        if name != "" { base = base.set("tags", Json { resource_name: name }) }
+
+        highPerf := finiteNum(r.get("highPerformanceAmount"))
+        hasStd := r.get("standardAmount").kind() == "number"
+        standard := hasStd ? finiteNum(r.get("standardAmount")) : finiteNum(r.get("totalAmount")) - highPerf
+        if standard > 0 {
+            rows.push(base.set("service", jsonValue("Network Volumes")).set("amount", jsonValue(roundMicros(standard))))
+        }
+        if highPerf > 0 {
+            rows.push(base.set("service", jsonValue("High Performance Storage")).set("amount", jsonValue(roundMicros(highPerf))))
+        }
+    }
+    return rows
+}
+
+export func aggregateRows(rows: Json[]) Json[] {
+    byKey := dict<Json>()
+    var order: string[] = []
+    for r in rows {
+        key := r.text("date") + "|" + r.text("service") + "|" + r.text("region") + "|" + r.text("resourceId") + "|" + r.text("usageUnit")
+        if !byKey.has(key) {
+            byKey.put(key, r)
+            order.push(key)
+        } else {
+            prev := byKey.getOr(key, Json {})
+            var updated = prev.set("amount", jsonValue(roundMicros(prev.num("amount") + r.num("amount"))))
+            if r.get("usageAmount").kind() == "number" {
+                prevUsage := prev.get("usageAmount").kind() == "number" ? prev.num("usageAmount") : 0
+                updated = updated.set("usageAmount", jsonValue(roundMicros(prevUsage + r.num("usageAmount"))))
+            }
+            byKey.put(key, updated)
+        }
+    }
+    var out: Json[] = []
+    for k in order {
+        out.push(byKey.getOr(k, Json {}))
+    }
+    return out
+}
+
+func requireRecords(path: string, body: Json) Json {
+    if body.kind() != "object" || body.get("records").kind() != "array" {
+        return Json { ok: false, records: [], error: "Runpod answered " + path + " with no list of billing records" }
+    }
+    return Json { ok: true, records: body.get("records") }
+}
+
+export func fetchRunpodCostData(cfg: Json, httpService: HttpHostServices, costRange: Json, ctx: Json) Json {
+    window := Json {
+        bucketSize: "day",
+        startTime: costRange.text("fromDate") + "T00:00:00Z",
+        endTime: nextDay(costRange.text("toDate")) + "T00:00:00Z"
+    }
+
+    podsRes := runpodGet(cfg, httpService, "/v2/billing/pods", window)
+    if !podsRes.flag("ok") {
+        st := podsRes.num("status")
+        if st == 401 || st == 403 {
+            return Json {
+                ok: false,
+                isSetupError: true,
+                rows: [],
+                error: runpodCostSetupErrorMessage()
+            }
+        }
+        return Json { ok: false, rows: [], error: podsRes.text("error") }
+    }
+    podsRecs := requireRecords("/v2/billing/pods", podsRes.get("body"))
+    if !podsRecs.flag("ok") {
+        return Json { ok: false, rows: [], error: podsRecs.text("error") }
+    }
+
+    svRes := runpodGet(cfg, httpService, "/v2/billing/serverless", window)
+    if !svRes.flag("ok") {
+        return Json { ok: false, rows: [], error: svRes.text("error") }
+    }
+    svRecs := requireRecords("/v2/billing/serverless", svRes.get("body"))
+    if !svRecs.flag("ok") {
+        return Json { ok: false, rows: [], error: svRecs.text("error") }
+    }
+
+    volRes := runpodGet(cfg, httpService, "/v2/billing/network-volumes", window)
+    if !volRes.flag("ok") {
+        return Json { ok: false, rows: [], error: volRes.text("error") }
+    }
+    volRecs := requireRecords("/v2/billing/network-volumes", volRes.get("body"))
+    if !volRecs.flag("ok") {
+        return Json { ok: false, rows: [], error: volRecs.text("error") }
+    }
+
+    var all: Json[] = []
+    for row in mapComputeRecords(podsRecs.rows("records"), "Pods", "podId", costRange, ctx) {
+        all.push(row)
+    }
+    for row in mapComputeRecords(svRecs.rows("records"), "Serverless", "serverlessId", costRange, ctx) {
+        all.push(row)
+    }
+    for row in mapVolumeRecords(volRecs.rows("records"), costRange, ctx) {
+        all.push(row)
+    }
+    return Json { ok: true, rows: aggregateRows(all) }
+}

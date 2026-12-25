@@ -1,0 +1,63 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { deployTime } from "@infrawrench/ship-plugin-base"
+
+func readField(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+func readOutput(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    outs := resource.get("resolvedOutputs")
+    if outs.kind() != "object" { return "" }
+    val := outs.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+func mapPipelineStatus(raw: string) string {
+    s := toLower(trim(raw))
+    if s == "success" { return "success" }
+    if s == "failed" { return "failure" }
+    if s == "canceled" || s == "skipped" { return "canceled" }
+    return "in_progress"
+}
+
+export func toGitLabDeployEvent(resource: Json) Json {
+    fields := resource.get("fields")
+    var at = deployTime(fields.get("finishedAt"))
+    if at == "" {
+        at = deployTime(fields.get("createdAt"))
+    }
+    if at == "" { return jsonValue(null) }
+
+    project := readField(resource, "project")
+    nameField := readField(resource, "name")
+    name := nameField != "" ? nameField : (project != "" ? project : resource.text("displayName"))
+    sha := readField(resource, "sha")
+    webUrl := readOutput(resource, "webUrl")
+
+    return Json {
+        kind: "pipeline",
+        name,
+        environment: null,
+        repository: project != "" ? jsonValue(project) : jsonValue(null),
+        commitSha: sha != "" ? jsonValue(sha) : jsonValue(null),
+        commitAt: null,
+        deployedAt: at,
+        status: mapPipelineStatus(readField(resource, "status")),
+        isRollback: false,
+        url: webUrl != "" ? jsonValue(webUrl) : jsonValue(null)
+    }
+}
+
+export func gitlabDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["pipeline"]
+    }
+}

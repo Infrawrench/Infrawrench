@@ -1,0 +1,329 @@
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { finite, trunc } from "std/math"
+import { len, substring, toLower, trim } from "std/str"
+import { includes } from "std/collections"
+import { HttpReply, httpJson } from "std/http"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { SqlDb } from "std/sql"
+import { RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, hasPermission, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { problemsIn, readShape } from "./contract"
+import { chartProblem, refusedBody } from "./cost_bodies"
+import { broken, findRow, refusal } from "./found"
+import { evaluateKpi, kpiProblem } from "./kpi"
+import { saidOf } from "./org_config"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+// The cards of a dashboard. Resource pins, workflow pins and widgets share one
+// row of places, `grid_x`, so a new card goes after the last of any kind.
+// The shapes of the settings are data (`card_shapes.json`, from the published
+// API's own schemas).
+
+const MOST_SPAN = 12
+const LONGEST_NAME = 120
+
+func shapes() Json { return embed<Json>("./card_shapes.json") }
+
+export func cardKinds() string[] { return ["cost_graph", "cost_report", "budget", "custom_graph", "cost_canvas", "realized_savings", "kpi", "text"] }
+
+struct Settings {
+    value: Json
+    // Set when the settings can't be used.
+    issues: Json[]
+}
+
+// Works out one KPI, saved or not: the editor previews a card with it.
+export func previewKpi(ctx: RouteContext) HttpReply {
+    if !hasPermission(ctx.principal, "costs:read") { return jsonError(403, "Missing permission: costs:read") }
+    config := ctx.bodyJson.get("config")
+    var said = ""
+    var issues: Json[] = []
+    if ctx.bodyJson.kind() != "object" || !config.exists() {
+        whole := ctx.bodyJson.kind() == "object"
+        said = whole ? "Required" : "Expected object, received " + (ctx.bodyJson.exists() ? ctx.bodyJson.kind() : "null")
+        var at: string[] = []
+        if whole { at.push("config") }
+        issues = [Json { path: jsonValue(at), message: whole ? "Missing key" : "Expected DashboardKpiRequest" }]
+    } else {
+        for issue in settingsOf("kpi", config).issues {
+            var path = [jsonValue("config")]
+            for part in issue.rows("path") { path.push(part) }
+            issues.push(Json { path: jsonValue(path), message: issue.get("message") })
+        }
+        if issues.length > 0 {
+            table := shapes()
+            first := readShape(table.get("defs"), table.num("kpi"), config, false)
+            said = first.message != "" ? saidOf(first) : issues[0].text("message")
+        }
+    }
+    if issues.length > 0 { return refusedBody(said, issues) }
+    if config.get("source").text("kind") == "budget" && !hasPermission(ctx.principal, "budgets:read") { return jsonError(403, "Missing permission: budgets:read") }
+    return evaluateKpi(ctx, paramOf(ctx, "orgId"), settingsOf("kpi", config).value)
+}
+
+func settingsOf(kind: string, config: Json) Settings {
+    table := shapes()
+    given := config.exists() ? config : jsonValue(null)
+    issues := problemsIn(table.get("defs"), table.num(kind), given, false)
+    if issues.length > 0 { return Settings { value: Json {}, issues } }
+    value := readShape(table.get("defs"), table.num(kind), given, false).value
+    var path: Json[] = []
+    var wrong = ""
+    if kind == "kpi" { wrong = kpiProblem(value) }
+    if kind == "cost_graph" {
+        chart := chartProblem(value)
+        wrong = chart.message
+        path = [jsonValue(chart.field)]
+    }
+    return Settings { value, issues: wrong != "" ? [Json { path: jsonValue(path), message: wrong }] : [] }
+}
+
+// "" when what the card shows is there. The sharing checks before the route
+// have already answered for what the caller may not see.
+func missingTarget(db: SqlDb, orgId: string, kind: string, config: Json) string {
+    source := config.get("source")
+    report := kind == "cost_report" ? config.text("reportId") : (kind == "kpi" && source.text("kind") == "cost_report" ? source.text("reportId") : "")
+    if report != "" && !findRow(db, "SELECT id FROM cost_reports WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(report), jsonValue(orgId)]).row.present() { return "Report not found" }
+    if kind == "cost_canvas" && !findRow(db, "SELECT id FROM cost_canvases WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [config.get("canvasId"), jsonValue(orgId)]).row.present() { return "Canvas not found" }
+    return ""
+}
+
+// An id of any other type matches nothing.
+func idIn(body: Json, key: string) string { return body.get(key).kind() == "string" ? body.text(key) : "" }
+
+func liveDashboard(db: SqlDb, orgId: string, id: string) bool {
+    return id != "" && findRow(db, "SELECT id FROM dashboards WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(id), jsonValue(orgId)]).row.present()
+}
+
+func nextPlace(batch: Batch, dashboardId: string) number {
+    id := jsonValue(dashboardId)
+    var last = -1
+    for sql in [
+        "SELECT MAX(grid_x) AS n FROM dashboard_pins WHERE dashboard_id = $1",
+        "SELECT MAX(grid_x) AS n FROM dashboard_workflow_pins WHERE dashboard_id = $1",
+        "SELECT MAX(grid_x) AS n FROM dashboard_widgets WHERE dashboard_id = $1 AND deleted_at IS NULL"
+    ] {
+        for row in rowsIn(batch, sql, [id]) { if row.get("n").present() && row.num("n") > last { last = row.num("n") } }
+    }
+    return last + 1
+}
+
+// Desktop sync sends the pins whose version is past the one it last saw. `$n`
+// is the organization.
+func nextVersion(place: string) string {
+    return "COALESCE((SELECT MAX(p.sync_version) FROM dashboard_pins p JOIN dashboards d ON d.id = p.dashboard_id WHERE d.organization_id = " + place + "), 0) + 1"
+}
+
+func stamped(ctx: RouteContext) Json { return jsonValue(isoFromMillis(currentMillis(ctx.services))) }
+
+func fine() HttpReply { return httpJson(200, Json { ok: true }, Json {}) }
+
+func answer(what: string, problem: string) HttpReply { return problem == "" ? fine() : refusal(broken("[dashboards] " + what, problem)) }
+
+export func pinResource(ctx: RouteContext, orgId: string) HttpReply {
+    dashboardId := idIn(ctx.bodyJson, "dashboardId")
+    resourceId := idIn(ctx.bodyJson, "resourceId")
+    if !liveDashboard(ctx.db, orgId, dashboardId) { return jsonError(404, "Dashboard not found") }
+    if resourceId == "" || !findRow(ctx.db, "SELECT id FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(resourceId), jsonValue(orgId)]).row.present() { return jsonError(404, "Resource not found") }
+    x := ctx.bodyJson.get("gridX")
+    y := ctx.bodyJson.get("gridY")
+    if x.kind() == "number" && trunc(x.asNum()) != x.asNum() || y.kind() == "number" && trunc(y.asNum()) != y.asNum() { return jsonError(400, "gridX and gridY must be whole numbers") }
+    // Pinning it again leaves the card where it is.
+    return answer("pin", together(ctx.db, (batch) => {
+        at := x.kind() == "number" ? x.asNum() : nextPlace(batch, dashboardId)
+        changeIn(batch, "INSERT INTO dashboard_pins (id, dashboard_id, resource_id, grid_x, grid_y, sync_version) VALUES ($1, $2, $3, $4, $5, " + nextVersion("$6") + ") ON CONFLICT DO NOTHING", [jsonValue(uuid()), jsonValue(dashboardId), jsonValue(resourceId), jsonValue(at), y.kind() == "number" ? y : jsonValue(0), jsonValue(orgId)])
+    }))
+}
+
+// Really gone, not marked as deleted: a leftover would stand in the way of
+// pinning it again.
+export func unpinResource(ctx: RouteContext, orgId: string) HttpReply {
+    dashboardId := idIn(ctx.bodyJson, "dashboardId")
+    if !liveDashboard(ctx.db, orgId, dashboardId) { return jsonError(404, "Dashboard not found") }
+    return answer("unpin", together(ctx.db, (batch) => { changeIn(batch, "DELETE FROM dashboard_pins WHERE dashboard_id = $1 AND resource_id = $2", [jsonValue(dashboardId), jsonValue(idIn(ctx.bodyJson, "resourceId"))]) }))
+}
+
+export func pinWorkflow(ctx: RouteContext, orgId: string) HttpReply {
+    dashboardId := idIn(ctx.bodyJson, "dashboardId")
+    workflowId := idIn(ctx.bodyJson, "workflowId")
+    if !liveDashboard(ctx.db, orgId, dashboardId) { return jsonError(404, "Dashboard not found") }
+    if workflowId == "" || !findRow(ctx.db, "SELECT id FROM workflows WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(workflowId), jsonValue(orgId)]).row.present() { return jsonError(404, "Workflow not found") }
+    return answer("workflow pin", together(ctx.db, (batch) => {
+        changeIn(batch, "INSERT INTO dashboard_workflow_pins (id, organization_id, dashboard_id, workflow_id, grid_x) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING", [jsonValue(uuid()), jsonValue(orgId), jsonValue(dashboardId), jsonValue(workflowId), jsonValue(nextPlace(batch, dashboardId))])
+    }))
+}
+
+export func unpinWorkflow(ctx: RouteContext, orgId: string) HttpReply {
+    dashboardId := idIn(ctx.bodyJson, "dashboardId")
+    if !liveDashboard(ctx.db, orgId, dashboardId) { return jsonError(404, "Dashboard not found") }
+    return answer("workflow unpin", together(ctx.db, (batch) => { changeIn(batch, "DELETE FROM dashboard_workflow_pins WHERE dashboard_id = $1 AND workflow_id = $2", [jsonValue(dashboardId), jsonValue(idIn(ctx.bodyJson, "workflowId"))]) }))
+}
+
+// `cards` is the whole row in its new order. `resourceIds` is the older form,
+// for resource pins only.
+export func reorderCards(ctx: RouteContext, orgId: string, dashboardId: string) HttpReply {
+    ofAnyKind := ctx.bodyJson.get("cards").present()
+    listed := ofAnyKind ? ctx.bodyJson.get("cards") : ctx.bodyJson.get("resourceIds")
+    if listed.present() && listed.kind() != "array" { return jsonError(400, "Invalid card reference") }
+    var cards: Json[] = []
+    if listed.present() {
+        for entry in listed.list() {
+            card := ofAnyKind ? entry : Json { kind: "resource", id: entry }
+            if !includes(["resource", "workflow", "widget"], card.text("kind")) || idIn(card, "id") == "" { return jsonError(400, "Invalid card reference") }
+            cards.push(card)
+        }
+    }
+    if !liveDashboard(ctx.db, orgId, dashboardId) { return jsonError(404, "Dashboard not found") }
+    return answer("reorder", together(ctx.db, (batch) => {
+        for i, card := range cards {
+            here := [jsonValue(i), jsonValue(dashboardId), card.get("id")]
+            if card.text("kind") == "workflow" { changeIn(batch, "UPDATE dashboard_workflow_pins SET grid_x = $1 WHERE dashboard_id = $2 AND workflow_id = $3", here) }
+            else if card.text("kind") == "widget" { changeIn(batch, "UPDATE dashboard_widgets SET grid_x = $1 WHERE dashboard_id = $2 AND id = $3", here) }
+            else { changeIn(batch, "UPDATE dashboard_pins SET grid_x = $1, sync_version = " + nextVersion("$4") + " WHERE dashboard_id = $2 AND resource_id = $3", [here[0], here[1], here[2], jsonValue(orgId)]) }
+        }
+    }))
+}
+
+export func deleteDashboard(ctx: RouteContext, orgId: string, id: string) HttpReply {
+    row := findRow(ctx.db, "SELECT id, is_default FROM dashboards WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)]).row
+    if !row.present() { return jsonError(404, "Not found") }
+    if row.flag("is_default") { return jsonError(400, "Cannot delete the default dashboard") }
+    return answer("delete", together(ctx.db, (batch) => {
+        changeIn(batch, "UPDATE organization_members SET default_dashboard_id = NULL WHERE default_dashboard_id = $1", [jsonValue(id)])
+        changeIn(batch, "UPDATE roles SET default_dashboard_id = NULL WHERE default_dashboard_id = $1", [jsonValue(id)])
+        for table in ["dashboard_pins", "dashboard_workflow_pins", "dashboard_widgets", "report_notifications"] { changeIn(batch, "DELETE FROM " + table + " WHERE dashboard_id = $1", [jsonValue(id)]) }
+        changeIn(batch, "DELETE FROM dashboards WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)])
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Widgets
+// ---------------------------------------------------------------------------
+
+func widgetWire(row: Json) Json {
+    return Json {
+        id: row.get("id"), organizationId: row.get("organization_id"), dashboardId: row.get("dashboard_id"), kind: row.get("kind"), title: row.get("title"), config: jsonColumn(row, "config"),
+        gridX: row.num("grid_x"), gridY: row.num("grid_y"), gridW: row.num("grid_w"), gridH: row.num("grid_h"), syncVersion: row.num("sync_version"),
+        deletedAt: timeOrNull(row, "deleted_at"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func widgetOf(db: SqlDb, orgId: string, id: string) Json {
+    return findRow(db, "SELECT * FROM dashboard_widgets WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(id), jsonValue(orgId)]).row
+}
+
+struct Place {
+    x: number
+    y: number
+    w: number
+    h: number
+}
+
+func addWidget(batch: Batch, orgId: string, id: string, dashboardId: string, kind: string, title: string, config: Json, place: Place) {
+    changeIn(batch, "INSERT INTO dashboard_widgets (id, organization_id, dashboard_id, kind, title, config, grid_x, grid_y, grid_w, grid_h) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)", [
+        jsonValue(id), jsonValue(orgId), jsonValue(dashboardId), jsonValue(kind), jsonValue(title), jsonValue(config.encode()), jsonValue(place.x), jsonValue(place.y), jsonValue(place.w), jsonValue(place.h)
+    ])
+}
+
+export func createWidget(ctx: RouteContext, orgId: string) HttpReply {
+    kind := ctx.bodyJson.text("kind")
+    if !includes(cardKinds(), kind) { return jsonError(400, "Invalid widget kind") }
+    if !ctx.bodyJson.get("dashboardId").present() || ctx.bodyJson.text("dashboardId") == "" { return jsonError(400, "dashboardId is required") }
+    dashboardId := idIn(ctx.bodyJson, "dashboardId")
+    if !liveDashboard(ctx.db, orgId, dashboardId) { return jsonError(404, "Dashboard not found") }
+    settings := settingsOf(kind, ctx.bodyJson.get("config"))
+    if settings.issues.length > 0 { return refusedBody("Invalid widget config", settings.issues) }
+    missing := missingTarget(ctx.db, orgId, kind, settings.value)
+    if missing != "" { return jsonError(404, missing) }
+    id := uuid()
+    // Charts are double width.
+    wide := kind == "budget" || kind == "kpi" ? 1 : 2
+    problem := together(ctx.db, (batch) => { addWidget(batch, orgId, id, dashboardId, kind, ctx.bodyJson.text("title"), settings.value, Place { x: nextPlace(batch, dashboardId), y: 0, w: wide, h: 1 }) })
+    if problem != "" { return answer("widget", problem) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "dashboard_widget.create", "dashboard_widget", id, Json { dashboardId, kind })
+    return httpJson(200, widgetWire(widgetOf(ctx.db, orgId, id)), Json {})
+}
+
+func isPlace(value: Json) bool { return value.kind() == "number" && finite(value.asNum()) && trunc(value.asNum()) == value.asNum() && value.asNum() >= 0 }
+
+export func updateWidget(ctx: RouteContext, orgId: string, id: string) HttpReply {
+    body := ctx.bodyJson
+    now := widgetOf(ctx.db, orgId, id)
+    if !now.present() { return jsonError(404, "Not found") }
+    kind := now.text("kind")
+    var config = jsonValue(null)
+    if body.get("config").exists() {
+        if !includes(cardKinds(), kind) { return refusedBody("Invalid widget config", []) }
+        settings := settingsOf(kind, body.get("config"))
+        if settings.issues.length > 0 { return refusedBody("Invalid widget config", settings.issues) }
+        missing := missingTarget(ctx.db, orgId, kind, settings.value)
+        if missing != "" { return jsonError(404, missing) }
+        config = jsonValue(settings.value.encode())
+    }
+    for key in ["gridW", "gridH"] {
+        value := body.get(key)
+        if value.exists() && !(isPlace(value) && value.asNum() >= 1 && value.asNum() <= MOST_SPAN) { return jsonError(400, key + " must be a whole number from 1 to " + MOST_SPAN) }
+    }
+    placed := (key: string) => isPlace(body.get(key)) ? body.get(key) : jsonValue(null)
+    title := body.get("title").kind() == "string" ? body.get("title") : jsonValue(null)
+    saved := findRow(ctx.db, "UPDATE dashboard_widgets SET title = COALESCE($1, title), config = COALESCE($2, config), grid_x = COALESCE($3, grid_x), grid_y = COALESCE($4, grid_y), grid_w = COALESCE($5, grid_w), grid_h = COALESCE($6, grid_h), updated_at = $7 WHERE id = $8 RETURNING *", [title, config, placed("gridX"), placed("gridY"), placed("gridW"), placed("gridH"), stamped(ctx), jsonValue(id)])
+    if saved.problem != "" { return answer("widget", saved.problem) }
+    // Moving a card is not a change to what it shows.
+    if body.get("title").exists() || body.get("config").exists() { recordAuditEvent(ctx.services, orgId, ctx.principal, "dashboard_widget.update", "dashboard_widget", id, Json { dashboardId: now.get("dashboard_id"), kind }) }
+    return httpJson(200, widgetWire(saved.row), Json {})
+}
+
+// "Copy of X", then "Copy of X (2)" and so on.
+export func copyName(original: string, taken: string[]) string {
+    var known: string[] = []
+    for one in taken { known.push(toLower(trim(one))) }
+    cut := (text: string, most: number) => len(text) > most ? substring(text, 0, most) : text
+    base := cut("Copy of " + original, LONGEST_NAME)
+    if !includes(known, toLower(trim(base))) { return base }
+    var n = 2
+    for n < 1000 {
+        suffix := " (" + n + ")"
+        name := cut(base, LONGEST_NAME - len(suffix)) + suffix
+        if !includes(known, toLower(trim(name))) { return name }
+        n = n + 1
+    }
+    return base
+}
+
+// The copy goes right after the original, and every card behind it moves one
+// place along.
+export func duplicateWidget(ctx: RouteContext, orgId: string, id: string) HttpReply {
+    source := widgetOf(ctx.db, orgId, id)
+    if !source.present() { return jsonError(404, "Not found") }
+    kind := source.text("kind")
+    if !includes(cardKinds(), kind) { return jsonError(400, "This card type cannot be copied by this version") }
+    config := jsonColumn(source, "config")
+    missing := missingTarget(ctx.db, orgId, kind, config)
+    if missing != "" { return jsonError(404, missing) }
+    dashboardId := source.text("dashboard_id")
+    slot := source.num("grid_x") + 1
+    copyId := uuid()
+    problem := together(ctx.db, (batch) => {
+        var titles: string[] = []
+        for row in rowsIn(batch, "SELECT title FROM dashboard_widgets WHERE dashboard_id = $1 AND deleted_at IS NULL", [jsonValue(dashboardId)]) { titles.push(row.text("title")) }
+        behind := [jsonValue(dashboardId), jsonValue(slot)]
+        changeIn(batch, "UPDATE dashboard_pins SET grid_x = grid_x + 1, sync_version = " + nextVersion("$3") + " WHERE dashboard_id = $1 AND grid_x >= $2", [behind[0], behind[1], jsonValue(orgId)])
+        changeIn(batch, "UPDATE dashboard_workflow_pins SET grid_x = grid_x + 1 WHERE dashboard_id = $1 AND grid_x >= $2", behind)
+        changeIn(batch, "UPDATE dashboard_widgets SET grid_x = grid_x + 1 WHERE dashboard_id = $1 AND grid_x >= $2 AND deleted_at IS NULL", behind)
+        title := source.text("title") != "" ? copyName(source.text("title"), titles) : ""
+        addWidget(batch, orgId, copyId, dashboardId, kind, title, config, Place { x: slot, y: source.num("grid_y"), w: source.num("grid_w"), h: source.num("grid_h") })
+    })
+    if problem != "" { return answer("copy", problem) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "dashboard_widget.duplicate", "dashboard_widget", copyId, Json { dashboardId, kind, sourceWidgetId: id })
+    return httpJson(200, widgetWire(widgetOf(ctx.db, orgId, copyId)), Json {})
+}
+
+export func deleteWidget(ctx: RouteContext, orgId: string, id: string) HttpReply {
+    gone := findRow(ctx.db, "UPDATE dashboard_widgets SET deleted_at = $1, updated_at = $1 WHERE id = $2 AND organization_id = $3 AND deleted_at IS NULL RETURNING dashboard_id", [stamped(ctx), jsonValue(id), jsonValue(orgId)])
+    if gone.problem != "" { return answer("widget", gone.problem) }
+    if !gone.row.present() { return jsonError(404, "Not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "dashboard_widget.delete", "dashboard_widget", id, Json { dashboardId: gone.row.get("dashboard_id") })
+    return fine()
+}

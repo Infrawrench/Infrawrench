@@ -1,0 +1,381 @@
+import { concat, filter, includes, map, sorted, unique } from "std/collections"
+import { loadPref, openExternalUrl, savePref } from "std/app"
+import { httpResponse } from "std/http"
+import { numberText, systemLocale } from "std/intl"
+import { readJson } from "std/json"
+import { finite, floor, round } from "std/math"
+import { join, replace, split } from "std/str"
+import { isoMillis, now } from "std/time"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { Choice, Offer, attributesOf, byRegionSql, changesSql, dimensionTitle, familySql, freshnessSql, historySql, leaseMonths, namedRows, offerFits, offersOf, offersSql, pricePage, priceSteps, regionNamesSql, regionSteps, regionsSql, resolveSelection, specsSql, spotByRegionSql, spotHistorySql, termOf, usualTerm } from "./queries"
+import { Bars, StepChart, day } from "./Charts"
+
+// WARNING: This key is part of the Infrawrench project and exists only so that
+// project's own apps can call POST /api/v1/instance-pricing/query. Using it
+// outside of this project violates the license (see LICENSE at the repository root).
+const KEY = "iwpub_6ced4dea3b99a1fff93f0cf0fd467f97f26068f6912d6398"
+const OPEN = "infrawrench-instance-pricing-open"
+const HOURS = 730
+const DAY = 86400
+
+func queryPrices(sql: string) Json {
+    reply := readJson(httpResponse("POST", cloudBaseUrl() + "/api/v1/instance-pricing/query", KEY, Json { sql, maxRows: 5000 }.encode(), "{}", 60))
+    answer := readJson(reply.text("body"))
+    if reply.num("status") == 200 && answer.get("columns").kind() == "array" { return answer }
+    return Json { "error": answer.text("error") != "" ? answer.text("error") : "Instance prices are not available." }
+}
+
+// "2026-01-31 08:00:00", which is UTC, in seconds, or 0.
+func warehouseTime(value: Json) number {
+    at := value.kind() == "string" ? isoMillis(replace(value.asText(), " ", "T") + "Z") : 0
+    return finite(at) && at > 0 ? floor(at / 1000) : 0
+}
+
+export func price(value: number) string { return numberText(value, systemLocale(), "USD", 2, value < 1 ? 4 : 2) }
+
+func plain(value: Json, unit: string) string { return value.kind() == "number" ? numberText(value.asNum(), systemLocale(), "", 0, 3) + (unit == "" ? "" : " " + unit) : value.kind() == "string" ? value.asText() : "" }
+
+func fact(label: string, value: string) Json { return Json { label, value } }
+
+func termLabel(term: string) string { return join(filter(split(term, "|"), (part: string) => part != ""), ", ") }
+
+func cheapest(offers: Offer[], pricing: string) number {
+    var lowest = -1
+    for offer in offers { if offer.pricing == pricing && (lowest < 0 || offer.effective < lowest) { lowest = offer.effective } }
+    return lowest
+}
+
+func regionName(names: Json[], code: string) string {
+    for row in names { if row.text("region") == code && row.text("location") != "" { return row.text("location") } }
+    return code
+}
+
+// The lowest current price of each region, cheapest first.
+func regionBars(rows: Json[], names: Json[], selected: string) Json[] {
+    var lowest = Json {}
+    for row in rows {
+        if row.get("validTo").present() { continue }
+        code := row.text("region")
+        if !lowest.get(code).present() || row.num("price") < lowest.num(code) { lowest = lowest.set(code, row.get("price")) }
+    }
+    bars := map(lowest.keys(), (code: string) => Json { id: code, label: regionName(names, code), detail: regionName(names, code) != code ? code : "", value: lowest.get(code), selected: code == selected })
+    return sorted(bars, (a: Json, b: Json) => a.num("value") - b.num("value"))
+}
+
+func Card(label: string, amount: string, note: string) {
+    return (
+        <div class="rounded-lg border border-border bg-surface-raised px-3 py-2 flex flex-col gap-0.5 min-w-40">
+            <span class="text-xs text-on-surface-muted truncate">{label}</span>
+            <span class="text-lg font-semibold text-on-surface">{amount}</span>
+            <span class="text-xs text-on-surface-faint">{note}</span>
+        </div>
+    )
+}
+
+func Picker(label: string, value: string, options: Json[], change: (value: string) => void) {
+    return (
+        <div class="flex flex-col gap-1 min-w-40">
+            <span class="text-xs text-on-surface-muted">{label}</span>
+            <select ariaLabel={label} value={value} class="w-full rounded border border-border-strong bg-surface-overlay px-2 py-1 text-xs text-on-surface" onChange={change}>
+                {options.map((option) => (<option value={option.text("value")}>{option.text("label")}</option>))}
+            </select>
+        </div>
+    )
+}
+
+func Facts(title: string, rows: Json[]) {
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <h3 class="text-sm font-medium text-on-surface-secondary">{title}</h3>
+            <div class="flex flex-col gap-1 text-sm">
+                {rows.map((row) => (<div class="flex gap-4"><span class="w-36 shrink-0 text-on-surface-muted">{row.text("label")}</span><span class="flex-1 min-w-0 whitespace-normal break-words text-on-surface">{row.text("value")}</span></div>))}
+            </div>
+        </div>
+    )
+}
+
+func Unloaded(retry: () => void) {
+    return <div class="flex items-center gap-2 text-xs text-on-surface-muted"><span>This couldn't be loaded.</span><button class="text-accent hover:text-accent-hover" onClick={() => { retry() }}>Try again</button></div>
+}
+
+// State is passed to these: what a local closure reads does not redraw the page.
+func rows(answers: Json, name: string) Json[] { return answers.get(name).rows("rows") }
+
+func failed(answers: Json, name: string) bool { return answers.get(name).text("error") != "" }
+
+func settled(answers: Json, name: string) bool { return answers.get(name).present() && !answers.get(name).flag("loading") }
+
+func perPeriod(hourly: number, monthly: bool) string { return price(monthly ? hourly * HOURS : hourly) }
+
+func beside(onDemand: number, value: number, note: string) string { return onDemand > 0 && 1 - value / onDemand >= 0.005 ? note + " · " + round((1 - value / onDemand) * 100) + "% off on demand" : note }
+
+// The cheapest of each length of commitment on one set of terms.
+func leasesOf(committed: Offer[], term: string) Offer[] {
+    var leases: Offer[] = []
+    for offer in committed { if offer.term == term && filter(leases, (one: Offer) => one.lease == offer.lease).length == 0 { leases.push(offer) } }
+    return leases
+}
+
+func historyLines(answers: Json, hasSpot: bool, leases: Offer[], term: string) Json[] {
+    past := rows(answers, "history")
+    var lines = [Json { label: "On demand", points: priceSteps(filter(past, (row: Json) => row.text("pricing") == "on_demand")) }]
+    if hasSpot { lines.push(Json { label: "Spot", points: map(rows(answers, "spot"), (row: Json) => Json { at: row.get("at"), v: row.get("price") }) }) }
+    for offer in leases { lines.push(Json { label: offer.lease, points: priceSteps(filter(past, (row: Json) => row.text("pricing") == "reserved" && row.text("lease") == offer.lease && termOf(row) == term)) }) }
+    return lines
+}
+
+// What each value of one choice costs with everything else as selected.
+func variantBars(offers: Offer[], selection: Json, compared: string) Json[] {
+    var byValue = Json {}
+    for offer in offers {
+        own := offer.dimensions.text(compared)
+        if compared == "" || own == "" || offer.pricing != "on_demand" || !offerFits(offer, selection.dropKey(compared)) { continue }
+        if !byValue.get(own).present() || offer.effective < byValue.num(own) { byValue = byValue.set(own, offer.effective) }
+    }
+    bars := map(byValue.keys(), (value: string) => Json { id: value, label: value, value: byValue.get(value), selected: selection.text(compared) == value })
+    return sorted(bars, (a: Json, b: Json) => a.num("value") - b.num("value"))
+}
+
+func firstPriced(places: Json[], region: string) number {
+    var first = 0
+    for row in places { if row.text("region") == region && (first == 0 || row.num("validFrom") < first) { first = row.num("validFrom") } }
+    return first
+}
+
+// Prices of the nearest thing on sale must not pass for the resource's own.
+func stoodIn(capability: Json, kind: string, place: string, region: string, name: string, picked: Json[], selection: Json) string[] {
+    var lines: string[] = []
+    own := capability.text("region")
+    if own != "" && place == own && region != own { lines.push(kind + " isn't listed in " + own + ", so these prices are for " + name + ".") }
+    running := capability.get("selection")
+    if running.kind() != "object" { return lines }
+    for key in running.keys() {
+        wanted := running.text(key)
+        shown := selection.text(key)
+        asked := filter(picked, (one: Json) => one.text("key") == key && one.text("value") == wanted).length > 0
+        if asked && shown != "" && shown != wanted { lines.push(kind + " isn't listed with " + dimensionTitle(key) + " " + wanted + " here, so these prices are for " + shown + ".") }
+    }
+    return lines
+}
+
+// What a resource's kind of instance costs, here and elsewhere, now and
+// before. Nothing is asked for until it is opened.
+export func InstancePricing(scope: string, capability: Json) {
+    var current = ""
+    var open = loadPref(OPEN) == "1"
+    var kind = ""
+    var place = ""
+    // {key, value}, the newest pick first: it wins over what it cannot sit with.
+    var picked: Json[] = []
+    var term = ""
+    var monthly = false
+    var against = ""
+    var everyTerm = false
+    var everything = false
+    // {sql, rows, error, loading} by name. Rows stay while the next load.
+    var answers = Json {}
+    platform := capability.text("platform")
+    types := map(capability.rows("instanceTypes"), (one: Json) => one.asText())
+    running := capability.get("selection")
+    if current != scope {
+        current = scope
+        kind = types.length > 0 ? types[0] : ""
+        place = capability.text("region")
+        picked = running.kind() == "object" ? map(running.keys(), (key: string) => Json { key, value: running.text(key) }) : []
+        term = ""
+        monthly = false
+        against = ""
+        everyTerm = false
+        everything = false
+        answers = Json {}
+    }
+    want := (name: string, sql: string) => {
+        held := answers.get(name)
+        if held.text("sql") == sql { return }
+        if sql == "" { answers = answers.dropKey(name); return }
+        answers = answers.set(name, Json { sql, rows: held.get("rows"), loading: true })
+        mine := scope
+        spawn (() => {
+            answer := queryPrices(sql)
+            // An answer to a question since replaced is dropped.
+            if current != mine || answers.get(name).text("sql") != sql { return }
+            answers = answers.set(name, Json { sql, rows: namedRows(answer), "error": answer.text("error"), loading: false })
+        })()
+    }
+    again := (names: string[]) => { for name in names { if failed(answers, name) { answers = answers.dropKey(name) } } }
+    if open {
+        want("regions", regionsSql(platform, kind))
+        want("specs", specsSql(platform, kind))
+        want("names", regionNamesSql(platform))
+        want("fresh", freshnessSql(platform))
+    }
+    regions := map(rows(answers, "regions"), (row: Json) => row.text("region"))
+    region := includes(regions, place) ? place : regions.length > 0 ? regions[0] : ""
+    placed := settled(answers, "regions") && region != ""
+    if open && placed { want("offers", offersSql(platform, kind, region)) }
+    offers := offersOf(rows(answers, "offers"))
+    chosen := resolveSelection(offers, picked)
+    selection := chosen.values
+    ready := placed && settled(answers, "offers") && offers.length > 0
+    hasSpot := filter(offers, (offer: Offer) => offer.pricing == "spot").length > 0
+    specs := rows(answers, "specs").length > 0 ? rows(answers, "specs")[0] : Json {}
+    if open && ready {
+        want("history", historySql(platform, kind, region, selection))
+        want("spot", hasSpot ? spotHistorySql(platform, kind, region, selection) : "")
+        want("places", byRegionSql(platform, kind, selection))
+        want("spots", hasSpot ? spotByRegionSql(platform, kind, selection) : "")
+        want("family", specs.text("family") != "" ? familySql(platform, specs.text("family"), region, selection) : "")
+        want("changes", changesSql(platform, kind, region))
+    }
+    pick := (key: string, value: string) => { picked = concat([Json { key, value }], filter(picked, (one: Json) => one.text("key") != key)) }
+    note := monthly ? "per month" : "per hour"
+    matching := filter(offers, (offer: Offer) => offerFits(offer, selection))
+    onDemand := cheapest(matching, "on_demand")
+    spot := cheapest(matching, "spot")
+    committed := sorted(filter(matching, (offer: Offer) => offer.pricing == "reserved"), (a: Offer, b: Offer) => leaseMonths(a.lease) != leaseMonths(b.lease) ? leaseMonths(a.lease) - leaseMonths(b.lease) : a.effective - b.effective)
+    terms := sorted(unique(map(committed, (offer: Offer) => offer.term)), (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0)
+    shownTerm := includes(terms, term) ? term : usualTerm(terms)
+    leases := leasesOf(committed, shownTerm)
+    names := rows(answers, "names")
+    where := regions.length > 1 ? " in " + regionName(names, region) : ""
+    retired := warehouseTime(specs.get("retired_at"))
+    end := (retired > 0 ? retired : floor(now() / 1000)) + DAY
+    history := historyLines(answers, hasSpot, leases, shownTerm)
+    bars := regionBars(rows(answers, "places"), names, region)
+    spotBars := hasSpot ? regionBars(rows(answers, "spots"), names, region) : []
+    keys := map(chosen.choices, (choice: Choice) => choice.key)
+    compared := includes(keys, against) ? against : keys.length > 0 ? keys[0] : ""
+    compareBars := variantBars(offers, selection, compared)
+    firstHere := firstPriced(rows(answers, "places"), region)
+    fresh := rows(answers, "fresh").length > 0 ? warehouseTime(rows(answers, "fresh")[0].get("asOf")) : 0
+    listed := warehouseTime(specs.get("first_listed"))
+    specRows := filter([
+        fact("vCPUs", plain(specs.get("vcpu"), "")), fact("Memory", plain(specs.get("memory_gib"), "GiB")), fact("GPUs", plain(specs.get("gpus"), "")), fact("GPU model", plain(specs.get("gpu_model"), "")),
+        fact("GPU memory", plain(specs.get("gpu_memory_gib"), "GiB")), fact("Architecture", plain(specs.get("architecture"), "")), fact("Processor", plain(specs.get("processor"), "")), fact("Clock speed", plain(specs.get("clock_speed_ghz"), "GHz")),
+        fact("Network", plain(specs.get("network_performance"), "")), fact("Storage", plain(specs.get("storage"), "")), fact("Category", plain(specs.get("category"), "")),
+        fact("Generation", !specs.get("current_generation").present() ? "" : specs.flag("current_generation") || specs.num("current_generation") > 0 ? "Current" : "Previous")
+    ], (row: Json) => row.text("value") != "")
+    lifeRows := filter([
+        fact("First listed", listed > 0 ? day(listed) : ""), fact("Last listed", retired > 0 ? day(retired) : ""), fact("First priced here", firstHere > 0 ? day(firstHere) : ""),
+        fact("Regions offering it", regions.length > 0 ? "" + regions.length : ""), fact("Price list as of", fresh > 0 ? day(fresh) : "")
+    ], (row: Json) => row.text("value") != "")
+    instead := ready ? stoodIn(capability, kind, place, region, regionName(names, region), picked, selection) : []
+    attributes := attributesOf(specs)
+    title := "text-sm font-medium text-on-surface-secondary"
+    return (
+        <div class="rounded-lg border border-border flex flex-col shrink-0">
+            <button ariaExpanded={open} class="flex w-full items-center gap-2 rounded-lg px-4 py-3 text-left hover:bg-surface-overlay" onClick={() => { open = !open; savePref(OPEN, open ? "1" : "0") }}>
+                <icon name={open ? "chevron-down" : "chevron-right"} class="size-3.5 shrink-0" />
+                <span class="text-sm font-medium text-on-surface">Instance pricing and specs</span>
+                <span class="min-w-0 truncate text-xs text-on-surface-muted">{join(types, ", ") + (capability.text("region") != "" ? " · " + capability.text("region") : "")}</span>
+            </button>
+            {!open ? null : failed(answers, "regions") || failed(answers, "offers") ? (
+                <div class="border-t border-border p-4 flex items-center gap-2 text-sm text-on-surface-muted">
+                    <span role="alert">Instance prices aren't available right now.</span>
+                    <button class="text-xs text-accent hover:text-accent-hover" onClick={() => { again(["regions", "offers", "specs", "names", "fresh"]) }}>Try again</button>
+                </div>
+            ) : !settled(answers, "regions") && regions.length == 0 ? <p role="status" class="border-t border-border p-4 text-sm text-on-surface-muted">Loading instance prices…</p>
+            : regions.length == 0 ? <p class="border-t border-border p-4 text-sm text-on-surface-muted">{kind + " has no published on-demand prices."}</p> : (
+                <div class="border-t border-border p-4 flex flex-col gap-5">
+                    {instead.length > 0 ? <div class="flex flex-col gap-1">{instead.map((line) => (<span class="text-xs text-on-surface-muted whitespace-normal">{line}</span>))}</div> : null}
+                    <div class="flex flex-wrap gap-2">
+                        {onDemand >= 0 ? <Card label="On demand" amount={perPeriod(onDemand, monthly)} note={note} /> : null}
+                        {spot >= 0 ? <Card label="Spot" amount={perPeriod(spot, monthly)} note={beside(onDemand, spot, note)} /> : null}
+                        {leases.map((offer) => (<Card label={offer.lease + " commitment"} amount={perPeriod(offer.effective, monthly)} note={beside(onDemand, offer.effective, note)} />))}
+                    </div>
+                    <div class="flex flex-wrap gap-2">
+                        {types.length > 1 ? <Picker label="Instance type" value={kind} options={types.map((one) => Json { value: one, label: one })} change={(v: string) => { kind = v }} /> : null}
+                        {regions.length > 1 ? <Picker label="Region" value={region} options={regions.map((code) => Json { value: code, label: regionName(names, code) != code ? regionName(names, code) + " (" + code + ")" : code })} change={(v: string) => { place = v }} /> : null}
+                        {chosen.choices.map((choice) => (<Picker label={dimensionTitle(choice.key)} value={choice.value} options={choice.values.map((one) => Json { value: one, label: one })} change={(v: string) => { pick(choice.key, v) }} />))}
+                        {terms.length > 1 ? <Picker label="Commitment" value={shownTerm} options={terms.map((one) => Json { value: one, label: termLabel(one) })} change={(v: string) => { term = v }} /> : null}
+                        <Picker label="Show prices" value={monthly ? "monthly" : "hourly"} options={[Json { value: "hourly", label: "Hourly" }, Json { value: "monthly", label: "Monthly" }]} change={(v: string) => { monthly = v == "monthly" }} />
+                    </div>
+                    <div class="flex flex-wrap gap-6 items-start">
+                        <div class="w-80 min-w-0 flex flex-col gap-5">
+                            {failed(answers, "specs") ? <Unloaded retry={() => { again(["specs"]) }} /> : specRows.length > 0 ? <Facts title="Specs" rows={specRows} /> : null}
+                            {lifeRows.length > 0 ? <Facts title="Lifecycle" rows={lifeRows} /> : null}
+                            {committed.length > 0 ? (
+                                <div class="flex flex-col gap-2">
+                                    <button ariaExpanded={everyTerm} class="flex items-center gap-1 text-sm text-on-surface-secondary hover:text-on-surface" onClick={() => { everyTerm = !everyTerm }}><icon name={everyTerm ? "chevron-down" : "chevron-right"} class="size-3" /><span>Every committed term</span></button>
+                                    {everyTerm ? (
+                                        <div role="table" ariaLabel="Committed terms" class="flex flex-col text-xs">
+                                            <div role="row" class="flex text-on-surface-muted"><span class="flex-1 p-1">Term</span><span class="w-16 p-1 text-right">Upfront</span><span class="w-16 p-1 text-right">Hourly</span><span class="w-16 p-1 text-right">Effective</span></div>
+                                            {committed.map((offer) => (<div role="row" class="flex border-t border-border text-on-surface"><span class="flex-1 min-w-0 p-1 whitespace-normal">{offer.lease + " " + termLabel(offer.term)}</span><span class="w-16 p-1 text-right">{price(offer.upfront)}</span><span class="w-16 p-1 text-right">{price(offer.hourly)}</span><span class="w-16 p-1 text-right">{price(offer.effective)}</span></div>))}
+                                        </div>
+                                    ) : null}
+                                </div>
+                            ) : null}
+                            {failed(answers, "family") ? <Unloaded retry={() => { again(["family"]) }} /> : rows(answers, "family").length > 1 ? (
+                                <div class="flex flex-col gap-2">
+                                    <h3 class={title}>{"Family sizes" + where}</h3>
+                                    <div role="table" ariaLabel="Family sizes" class="flex flex-col text-xs">
+                                        <div role="row" class="flex text-on-surface-muted"><span class="flex-1 p-1">Size</span><span class="w-12 p-1 text-right">vCPUs</span><span class="w-16 p-1 text-right">Memory</span><span class="w-20 p-1 text-right">{note}</span></div>
+                                        {rows(answers, "family").map((row) => (
+                                            <div role="row" class={row.text("instanceType") == kind ? "flex border-t border-border text-on-surface bg-surface-overlay font-semibold" : "flex border-t border-border text-on-surface"}>
+                                                {row.text("instanceType") == kind ? <span class="flex-1 p-1 truncate">{kind}</span> : <button class="flex-1 min-w-0 p-1 text-left text-accent hover:text-accent-hover truncate" onClick={() => { _opened := openExternalUrl(pricePage(platform, row.text("instanceType"), region)) }}>{row.text("instanceType")}</button>}
+                                                <span class="w-12 p-1 text-right">{plain(row.get("vcpu"), "")}</span><span class="w-16 p-1 text-right">{plain(row.get("memoryGib"), "")}</span><span class="w-20 p-1 text-right">{perPeriod(row.num("price"), monthly)}</span>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            ) : null}
+                        </div>
+                        <div class="flex-1 min-w-96 flex flex-col gap-6">
+                            <div class="flex flex-col gap-2">
+                                <h3 class={title}>{"Price history" + where}</h3>
+                                {failed(answers, "history") ? <Unloaded retry={() => { again(["history"]) }} /> : rows(answers, "history").length > 0 ? <StepChart series={history} end={end} zero={false} height={240} label={"Price history of " + kind + where} format={price} /> : null}
+                            </div>
+                            {failed(answers, "places") ? <Unloaded retry={() => { again(["places"]) }} /> : bars.length > 1 ? <div class="flex flex-col gap-2"><h3 class={title}>On-demand price by region</h3><Bars rows={bars} label={"On-demand price of " + kind + " by region"} times={monthly ? HOURS : 1} format={price} choose={(id: string) => { place = id }} /></div> : null}
+                            {spotBars.length > 1 ? <div class="flex flex-col gap-2"><h3 class={title}>Spot price by region</h3><Bars rows={spotBars} label={"Spot price of " + kind + " by region"} times={monthly ? HOURS : 1} format={price} choose={(id: string) => { place = id }} /></div> : null}
+                            {compareBars.length > 1 ? (
+                                <div class="flex flex-col gap-2">
+                                    <div class="flex flex-wrap items-center gap-2">
+                                        <h3 class={title}>{"On-demand price" + where + ", compared by"}</h3>
+                                        <select ariaLabel="Compare by" value={compared} class="rounded border border-border-strong bg-surface-overlay px-2 py-0.5 text-xs text-on-surface" onChange={(v: string) => { against = v }}>{keys.map((key) => (<option value={key}>{dimensionTitle(key)}</option>))}</select>
+                                    </div>
+                                    <Bars rows={compareBars} label={"On-demand price of " + kind + " by " + dimensionTitle(compared)} times={monthly ? HOURS : 1} format={price} choose={(id: string) => { pick(compared, id) }} />
+                                </div>
+                            ) : null}
+                            {regions.length > 1 && rows(answers, "places").length > 0 ? <div class="flex flex-col gap-2"><h3 class={title}>Regions offering it over time</h3><StepChart series={[Json { label: "Regions", points: regionSteps(rows(answers, "places")) }]} end={end} zero={true} height={180} label={"Number of regions offering " + kind + " on demand over time"} format={(v: number) => "" + round(v)} /></div> : null}
+                        </div>
+                    </div>
+                    {attributes.length > 0 ? (
+                        <div class="flex flex-col gap-2">
+                            <button ariaExpanded={everything} class="flex items-center gap-1 text-sm text-on-surface-secondary hover:text-on-surface" onClick={() => { everything = !everything }}><icon name={everything ? "chevron-down" : "chevron-right"} class="size-3" /><span>Every attribute the provider publishes</span></button>
+                            {everything ? attributes.map((one) => (<Attribute one={one} past={filter(rows(answers, "changes"), (row: Json) => row.text("attribute") == one.text("key"))} />)) : null}
+                        </div>
+                    ) : null}
+                    <button class="flex items-center gap-1 text-xs text-accent hover:text-accent-hover" onClick={() => { _opened := openExternalUrl(pricePage(platform, kind, region)) }}><span>Open this instance's full page</span><icon name="external-link" class="size-3" /></button>
+                </div>
+            )}
+        </div>
+    )
+}
+
+func Attribute(one: Json, past: Json[]) {
+    var open = false
+    return (
+        <div class="flex gap-2 border-t border-border py-1 text-xs">
+            <span class="w-60 shrink-0 text-on-surface-muted whitespace-normal">{one.text("title")}</span>
+            <div class="flex-1 min-w-0 flex flex-col items-start">
+                <span class="whitespace-normal break-words text-on-surface">{one.get("value").asText()}</span>
+                {past.length > 1 ? <button ariaExpanded={open} class="text-on-surface-faint hover:text-on-surface-secondary" onClick={() => { open = !open }}>{"Changed " + (past.length - 1) + " times"}</button> : null}
+                {open ? past.map((row) => (<span class="text-on-surface-muted whitespace-normal">{day(row.num("at")) + ": " + (row.get("value").kind() == "string" ? row.text("value") : "no value")}</span>)) : null}
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_stand_in_is_said_to_be_one() {
+        capability := Json { region: "a", selection: Json { tenancy: "Host" } }
+        picked := [Json { key: "tenancy", value: "Host" }]
+        assertEq(stoodIn(capability, "m5", "a", "b", "B", picked, Json { tenancy: "Shared" }), ["m5 isn't listed in a, so these prices are for B.", "m5 isn't listed with Tenancy Host here, so these prices are for Shared."])
+        // What the person then chose needs no excuse.
+        assertEq(stoodIn(capability, "m5", "b", "b", "B", [Json { key: "tenancy", value: "Shared" }], Json { tenancy: "Shared" }).length, 0)
+    }
+}

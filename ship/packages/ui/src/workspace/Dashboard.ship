@@ -1,0 +1,48 @@
+import { matchPath, routeParam } from "std/router"
+import { watch } from "std/signal"
+import { loadDashboardContents } from "@infrawrench/ship-ui-core/cards"
+import { renameDashboardTabs } from "@infrawrench/ship-ui-core/navigation"
+import { Workspace } from "../state/Workspace"
+
+export func watchDashboard(app: Workspace) {
+    watch(() => {
+        dashboardRoute := matchPath("/dashboard/:dashboardId",app.nav.route) ? routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") : ""
+        dashboardKey := dashboardRoute == "" ? "" : app.session.orgId + "/" + dashboardRoute + ":" + app.dashboard.refresh
+        ownerKey := app.session.orgId + "/" + dashboardRoute
+        if app.dashboard.owner != ownerKey {
+            app.dashboard.owner = ownerKey
+            app.dashboard.cards = []
+            app.dashboard.title = ""
+            app.dashboard.dialog = ""
+            app.dashboard.dialogId = ""
+            app.dashboard.graphId = ""
+        }
+        if app.dashboard.request != dashboardKey {
+            app.dashboard.request = dashboardKey
+            app.dashboard.deliveryDetail = ""
+            app.dashboard.generation = app.dashboard.generation + 1
+            app.dashboard.loading = dashboardRoute != "" && app.dashboard.cards.length == 0
+            if dashboardRoute != "" {
+                generation := app.dashboard.generation
+                oid := app.session.orgId
+                tok := app.session.token
+                did := dashboardRoute
+                spawn (() => {
+                    loaded := loadDashboardContents(oid,tok,did)
+                    if generation == app.dashboard.generation && oid == app.session.orgId && did == routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") {
+                        if loaded.error != "" {
+                            app.nav.toast = loaded.error
+                        } else {
+                            app.dashboard.cards = loaded.cards
+                            if loaded.title != "" {
+                                app.dashboard.title = loaded.title
+                                app.nav.tabs = renameDashboardTabs(app.nav.tabs,did,loaded.title)
+                            }
+                        }
+                        app.dashboard.loading = false
+                    }
+                })()
+            }
+        }
+    })
+}

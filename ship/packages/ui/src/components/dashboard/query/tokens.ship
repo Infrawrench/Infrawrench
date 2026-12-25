@@ -1,0 +1,100 @@
+import { jsonValue } from "std/json"
+import { contains, len, join, toLower, padStart, split } from "std/str"
+import { max, min } from "std/math"
+import { slice } from "std/collections"
+
+export func operators() string {
+    return "=, !=, ~=, IN, NOT IN, CONTAINS, NOT CONTAINS, STARTS WITH, IS SET and IS NOT SET"
+}
+
+export func describe(token: Json) string {
+    if token.text("kind") == "eof" { return "the end of the query" }
+    if token.text("kind") == "string" { return "the value " + token.text("text") }
+    return "\"" + token.text("text") + "\""
+}
+
+export func problem(message: string, token: Json) Json {
+    return Json { error: message, start: token.num("start"), end: token.num("end") }
+}
+
+export func annotated(source: string, issue: Json) string {
+    start := issue.num("start")
+    count := max(1,min(issue.num("end"),len(source)) - start)
+    pointer := padStart("",start," ") + padStart("",count,"^")
+    return Json { error: issue.text("error") + "\n  " + source + "\n  " + pointer }.encode()
+}
+
+// The scanner walks whole characters. Report UTF-16 offsets for the same
+// selection boundaries as browser inputs, including emoji inside strings.
+export func scan(source: string) Json {
+    chars := split(source,"")
+    letters := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+    escapes := Json { "\\": "\\", "'": "'", "\"": "\"", n: "\n", t: "\t" }
+    var tokens: Json[] = []
+    var i = 0
+    var offset = 0
+    for i < chars.length {
+        ch := chars[i]
+        if contains(" \t\r\n",ch) {
+            offset = offset + 1
+            i = i + 1
+            continue
+        }
+        begin := i
+        start := offset
+        var kind = "punct"
+        var value = ""
+        i = i + 1
+        if ch == "'" || ch == "\"" {
+            kind = "string"
+            var decoded: string[] = []
+            var closed = false
+            for i < chars.length {
+                part := chars[i]
+                i = i + 1
+                if part == ch {
+                    if i < chars.length && chars[i] == ch {
+                        decoded.push(ch)
+                        i = i + 1
+                        continue
+                    }
+                    closed = true
+                    break
+                }
+                if part == "\\" {
+                    if i == chars.length {
+                        return Json { error: "Unterminated string; the query ends inside a quoted value.", start, end: len(source) }
+                    }
+                    code := chars[i]
+                    if !escapes.get(code).exists() {
+                        at := start + len(join(slice(chars,begin,i - 1),""))
+                        message := "Unknown escape sequence \\" + code + ". Valid escapes are \\\\ \\' \\\" \\n \\t, or double the quote (''), and a lone backslash must be written \\\\."
+                        return Json { error: message, start: at, end: at + 2 }
+                    }
+                    decoded.push(escapes.text(code))
+                    i = i + 1
+                } else { decoded.push(part) }
+            }
+            if !closed { return Json { error: "Unterminated string; no closing " + ch + " before the end of the query.", start, end: len(source) } }
+            value = join(decoded,"")
+        } else if contains(letters,ch) {
+            kind = "ident"
+            for i < chars.length && contains(letters + "0123456789",chars[i]) { i = i + 1 }
+        } else if ch == "~" || ch == "!" {
+            if i >= chars.length || chars[i] != "=" {
+                message := ch == "~" ? "Expected \"~=\" (a flexible match); a lone \"~\" is not an operator." : "Expected \"!=\"; a lone \"!\" is not an operator."
+                return Json { error: message, start, end: start + 1 }
+            }
+            i = i + 1
+        } else if !contains("=(),[]",ch) {
+            message := contains("<>%",ch) ? "\"" + ch + "\" is not supported. Cost filters compare text, not numbers: " + operators() + "." : "Unexpected character \"" + ch + "\"."
+            return Json { error: message, start, end: start + 1 }
+        }
+        text := join(slice(chars,begin,i),"")
+        if kind != "string" { value = text }
+        offset = offset + len(text)
+        tokens.push(Json { kind, text, value, word: kind == "ident" ? toLower(text) : "", start, end: offset })
+    }
+    tokens.push(Json { kind: "eof", text: "", word: "", start: offset, end: offset })
+    return jsonValue(tokens)
+}

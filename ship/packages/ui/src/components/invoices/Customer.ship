@@ -1,0 +1,103 @@
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { trim, toUpper } from "std/str"
+import { sleep } from "std/time"
+import { setText, itemBy } from "../services/form"
+import { TextField, Tick, ScopeItems, SubmitRow } from "./Fields"
+import { invoiceField, invoiceLabel, invoiceModel } from "./model"
+import { Pricing } from "./Pricing"
+import { Preview } from "./Preview"
+
+func ProfileChoice(profiles: string[], draft: string, update: (v: string) => void) {
+    id := jsonField(draft,"billingProfileId")
+    currency := jsonField(jsonField(itemBy(profiles,"id",id),"draft"),"currency")
+    return (
+        <div class="flex flex-col gap-1">
+            <label htmlFor="invoice-profile" class={invoiceLabel()}>Billing profile</label>
+            <select id="invoice-profile" class={invoiceField() + " w-full"} ariaLabel="Billing profile" value={id} onChange={(v: string) => { update(setText(draft,"billingProfileId",v)) }}>
+                <option value="">{"None: use this customer's details only"}</option>
+                {profiles.map((p) => (<option value={jsonField(p,"id")}>{jsonField(p,"name")}</option>))}
+            </select>
+            {currency != "" && currency != toUpper(trim(jsonField(draft,"billingCurrency"))) ? (
+                <span class="text-xs text-warning whitespace-normal">{"Invoices will be issued in " + currency + ", the profile's currency."}</span>
+            ) : null}
+            {profiles.length == 0 ? (
+                <span class="text-xs text-on-surface-faint whitespace-normal">No billing profiles yet. Create one under Billing profiles to add tax, terms and bank details.</span>
+            ) : null}
+        </div>
+    )
+}
+
+func basisHint(basis: string) string {
+    if basis == "blended" { return "Commitment discounts shared evenly, so a customer's bill doesn't depend on which account a shared commitment was applied to." }
+    if basis == "cash" { return "What the providers charged, on the day they charged it." }
+    return "Commitment fees spread across the days they cover."
+}
+
+export func CustomerForm(org: string, token: string, instance: string, id: string, view: string, draft: string, busy: bool, failure: string,
+    update: (v: string) => void, cancel: () => void, submit: () => void) {
+    pricing := jsonField(draft,"pricing")
+    basis := jsonField(draft,"costBasis")
+    var checked = ""
+    var problem = ""
+    var generation = 0
+    var validating = false
+    if checked != instance + pricing {
+        checked = instance + pricing
+        generation = generation + 1
+        problem = ""
+        validating = true
+        ticket := generation
+        spawn (() => {
+            sleep(100)
+            if ticket != generation { return }
+            result := invoiceModel("pricing",jsonSet("{}","pricing",pricing))
+            if ticket != generation { return }
+            problem = jsonField(result,"error")
+            validating = false
+        })()
+    }
+    return (
+        <div class="flex flex-col gap-3">
+            <TextField label="Name" field="name" draft={draft} kind="text" hint="" update={update} />
+            <div class="flex gap-3">
+                <TextField label="Contact name" field="contactName" draft={draft} kind="text" hint="" update={update} />
+                <TextField label="Contact email" field="contactEmail" draft={draft} kind="email" hint="" update={update} />
+            </div>
+            <TextField label="Billing address" field="billingAddress" draft={draft} kind="short" hint="" update={update} />
+            <ProfileChoice profiles={jsonSubArray(view,"profiles")} draft={draft} update={update} />
+            <div class="flex gap-3">
+                <TextField label="Billing currency" field="billingCurrency" draft={draft} kind="text" hint="" update={update} />
+                <div class="flex-1 flex flex-col gap-1">
+                    <label htmlFor="invoice-basis" class={invoiceLabel()}>Cost basis</label>
+                    <select id="invoice-basis" class={invoiceField() + " w-full"} value={basis} title={basisHint(basis)} ariaLabel="Cost basis" onChange={(v: string) => { update(setText(draft,"costBasis",v)) }}>
+                        <option value="amortized">Amortized</option>
+                        <option value="blended">Blended</option>
+                        <option value="cash">Cash</option>
+                    </select>
+                </div>
+            </div>
+            <Tick emphasis={false} label="Apply the organisation’s billing rules (markups, discounts, fixed fees). Off is a pass-through contract: billed exactly what the providers charged."
+                field="applyBillingRules" draft={draft} update={update} />
+            <div class="flex flex-col gap-1">
+                <span class={invoiceLabel()}>Cost centres (a parent includes its whole subtree)</span>
+                <ScopeItems items={jsonSubArray(view,"centres")} selected={jsonSubArray(draft,"costCentreIds")} owners={false} filtered={false}
+                    empty="No cost centres defined. Define them in Settings → Tag policy first." update={(v: string) => { update(jsonSet(draft,"costCentreIds",v)) }} />
+            </div>
+            <div class="flex flex-col gap-1">
+                <span class={invoiceLabel()}>Cloud accounts (only spend not already in a cost centre)</span>
+                <ScopeItems items={jsonSubArray(view,"accounts")} selected={jsonSubArray(draft,"accountIds")} owners={false} filtered={false}
+                    empty="No connected accounts." update={(v: string) => { update(jsonSet(draft,"accountIds",v)) }} />
+            </div>
+            <div class="flex flex-col gap-3 rounded-lg border border-border p-3">
+                <Pricing instance={instance} view={view} pricing={pricing} update={(v: string) => { update(jsonSet(draft,"pricing",v)) }} />
+                {problem != "" ? (<span class="text-xs text-warning whitespace-normal">{problem}</span>) : null}
+                {id != "" ? (
+                    <Preview org={org} token={token} instance={instance} id={id} pricing={pricing} initial={jsonField(view,"month")} blocked={validating || problem != ""} />
+                ) : null}
+            </div>
+            {id == "" ? (<span class={invoiceLabel()}>Save the customer to preview its pricing against a month of spend.</span>) : null}
+            <SubmitRow label="Save" pending="Saving…" busy={busy} disabled={trim(jsonField(draft,"name")) == "" || validating || problem != ""}
+                failure={failure} cancel={cancel} submit={submit} />
+        </div>
+    )
+}

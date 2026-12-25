@@ -1,0 +1,35 @@
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func netlifyStatusPageUrl() string {
+    return "https://www.netlifystatus.com"
+}
+
+func coreComponents() string[] {
+    return [
+        "High-Performance Edge Network",
+        "Build Pipeline",
+        "Continuous Deployment",
+        "Netlify DNS",
+        "API",
+        "Functions",
+        "Edge Functions",
+        "Forms"
+    ]
+}
+
+func mapNetlifyComponent(name: string) Json {
+    if includes(coreComponents(), name) {
+        return Json { services: [name], providerWide: true }
+    }
+    if testPattern("GitHub|GitLab|Bitbucket|NS1|AWS|Community|Support", "i", name) {
+        return jsonValue(null)
+    }
+    return Json { services: [name] }
+}
+
+export func parseNetlifyStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, netlifyStatusPageUrl(), mapNetlifyComponent)
+}

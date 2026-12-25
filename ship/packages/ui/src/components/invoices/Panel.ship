@@ -1,0 +1,80 @@
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { queryParam } from "std/router"
+import { invoiceList } from "./model"
+import { Ledger, ProfileList } from "./List"
+import { UnassignedSpend } from "./Spend"
+import { InvoiceDetail } from "./Detail"
+
+func tabStyle(active: bool) string {
+    return "-mb-px border-b-2 px-3 py-2 text-sm " + (active ? "border-accent text-on-surface" : "border-transparent text-on-surface-faint hover:text-on-surface")
+}
+
+export func InvoicesPanel(org: string, token: string, route: string, workspace: number, revision: number,
+    write: bool, issue: bool, open: (id: string) => void, modal: (data: string) => void) {
+    id := queryParam(route,"invoice")
+    scope := "" + workspace + "/" + org
+    var owner = ""
+    var reload = 0
+    var loaded = ""
+    var view = ""
+    var section = "invoices"
+    var failure = ""
+    if org == "" {
+        return <div class="flex-1 flex items-center justify-center px-8 text-sm text-on-surface-faint text-center whitespace-normal">Invoices live in Infrawrench Cloud. Sign in and pick an organization to see them.</div>
+    }
+    if owner != scope {
+        owner = scope
+        reload = reload + 1
+        view = ""
+        section = "invoices"
+    }
+    key := scope + "/" + revision + "/" + reload
+    if loaded != key {
+        ticket := key
+        loaded = ticket
+        failure = ""
+        spawn (() => {
+            data := invoiceList(org,token)
+            if loaded != ticket { return }
+            failure = jsonField(data,"error")
+            if failure == "" { view = data }
+        })()
+    }
+    return (
+        <div class="flex-1 min-h-0 overflow-y-auto">
+            <div class="mx-auto w-full max-w-5xl px-6 py-6 flex flex-col gap-6">
+                {failure != "" ? (
+                    <div class="flex items-center gap-1 text-sm text-danger" role="alert">
+                        <span class="whitespace-normal">{"Couldn’t load invoices: " + failure}</span>
+                        <button class="underline" onClick={() => { reload = reload + 1 }}>Retry</button>
+                    </div>
+                ) : null}
+                {id != "" ? (
+                    <InvoiceDetail org={org} token={token} id={id} scope={scope + "/" + id + "/" + revision} write={write} issue={issue}
+                        open={open} modal={modal} changed={() => { reload = reload + 1 }} />
+                ) : (
+                    <div class="flex flex-col gap-6">
+                        <div role="tablist" ariaLabel="Invoice views" class="flex gap-1 border-b border-border">
+                            <button role="tab" ariaSelected={section == "invoices"} class={tabStyle(section == "invoices")} onClick={() => { section = "invoices" }}>Invoices and customers</button>
+                            <button role="tab" ariaSelected={section == "profiles"} class={tabStyle(section == "profiles")} onClick={() => { section = "profiles" }}>Billing profiles</button>
+                            <button role="tab" ariaSelected={section == "spend"} class={tabStyle(section == "spend")} onClick={() => { section = "spend" }}>
+                                {view == "" ? "Unassigned spend" : jsonField(view,"tab")}
+                            </button>
+                        </div>
+                        {view == "" ? (
+                            <span class="text-sm text-on-surface-faint">{failure == "" ? "Loading…" : ""}</span>
+                        ) : section == "invoices" ? (
+                            <Ledger view={view} write={write} review={() => { section = "spend" }} open={open}
+                                modal={(data: string) => { modal(jsonSet(data,"view",view)) }} />
+                        ) : section == "profiles" ? (
+                            <ProfileList items={jsonSubArray(view,"profiles")} write={write} modal={(data: string) => { modal(jsonSet(data,"view",view)) }} />
+                        ) : (
+                            <UnassignedSpend scope={scope} revision={revision} org={org} token={token} view={view} write={write}
+                                modal={(data: string) => { modal(jsonSet(data,"view",view)) }} />
+                        )}
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

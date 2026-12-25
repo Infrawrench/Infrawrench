@@ -1,0 +1,32 @@
+import { isoMillis } from "std/time"
+
+func series(buckets: Json[], key: string, label: string, unit: string) Json {
+    var points: Json[] = []
+    for bucket in buckets {
+        if bucket.get(key).present() {
+            value := bucket.num(key)*(unit == "%" ? 100 : 1)
+            points.push(Json { timestamp: isoMillis(bucket.text("start")), value })
+        }
+    }
+    return Json { label, unit, points }
+}
+
+func graph(title: string, data: Json[], timeRangeLabel: string) Json {
+    return Json { kind: "metric-chart", title, series: data, timeRangeLabel }
+}
+
+export func charts(report: Json) Json[] {
+    buckets := report.rows("trend")
+    period := report.text("bucket") == "week" ? "Per week, production only" : "Per day, production only"
+    deploys := series(buckets,"deploys","Deploys","")
+    failed := series(buckets,"changeFailureRate","Change failure rate","%")
+    lead := series(buckets,"leadTimeMedianHours","Lead time (hours)","h")
+    restore := series(buckets,"restoreMedianHours","Time to restore (hours)","h")
+    var result = [graph("Deploys",[deploys],period)]
+    if failed.rows("points").length > 0 { result.push(graph("Change failure rate",[failed],period)) }
+    var hours: Json[] = []
+    if lead.rows("points").length > 0 { hours.push(lead) }
+    if restore.rows("points").length > 0 { hours.push(restore) }
+    if hours.length > 0 { result.push(graph("Lead time and time to restore",hours,"Medians, hours")) }
+    return result
+}

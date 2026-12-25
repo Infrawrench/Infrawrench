@@ -1,0 +1,43 @@
+import { findingGroups } from "./groups"
+import { encodeUrlComponent } from "std/url"
+import { infrawrenchDbPath } from "@infrawrench/ship-ui-core"
+import { orgRequest } from "../organization"
+import { readJson, jsonField } from "std/json"
+import { now } from "std/time"
+import { localInventory } from "../inventory/local/records"
+import { changeDismissal } from "@infrawrench/ship-ui-core/desktop/inventory"
+import { posture } from "../inventory/local/posture"
+import { setText } from "../services/form"
+
+func local(action: string, body: string) string {
+    path := infrawrenchDbPath()
+    if action == "posture" { return posture(localInventory(path,true),now()).encode() }
+    return changeDismissal(path,readJson(body).set("action",action)).encode()
+}
+
+export func loadPosture(org: string, token: string, desktop: bool) string {
+    if org != "" { return orgRequest(org,token,"GET","/posture","") }
+    if !desktop { return "{\"error\":\"Choose an organization to view posture findings.\"}" }
+    return local("posture","{}")
+}
+
+export func groupFindings(data: string, by: string) string {
+    if jsonField(data,"error") != "" { return data }
+    return findingGroups(data,by)
+}
+
+export func acceptRisk(org: string, token: string, desktop: bool, row: string, restore: bool, note: string) string {
+    id := jsonField(row,"resourceId")
+    rule := jsonField(row,"ruleId")
+    if id == "" || rule == "" { return "{\"error\":\"Choose a finding.\"}" }
+    body := setText(setText(setText("{}","resourceId",id),"ruleId",rule),"reason",note)
+    if org == "" {
+        if !desktop { return "{\"error\":\"Choose an organization.\"}" }
+        return local(restore ? "restore" : "dismiss",body)
+    }
+    path := "/posture/dismissals"
+    if restore {
+        return orgRequest(org,token,"DELETE",path + "?resourceId=" + encodeUrlComponent(id) + "&ruleId=" + encodeUrlComponent(rule),"")
+    }
+    return orgRequest(org,token,"POST",path,body)
+}

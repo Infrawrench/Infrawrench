@@ -1,0 +1,102 @@
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { floor, min, max, round, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { boatGet, listSandboxes } from "./api"
+
+export func costServiceName() string {
+    return "Sandbox machine time"
+}
+
+func dayMs() number { return 86400000 }
+
+func dayStart(date: string) number {
+    return isoMillis(date + "T00:00:00Z")
+}
+
+export func activeWindow(s: Json, fromMs: number, toMs: number) Json {
+    createdStr := s.text("createdAt")
+    stoppedStr := s.text("stoppedAt")
+    state := s.text("state")
+    isStopped := includes(["archived", "error", "cancelled"], state)
+    var start = fromMs
+    if createdStr != "" {
+        created := isoMillis(createdStr)
+        if finite(created) { start = max(fromMs, created) }
+    }
+    var end = toMs
+    if isStopped && stoppedStr != "" {
+        stopped := isoMillis(stoppedStr)
+        if finite(stopped) { end = min(toMs, stopped) }
+    }
+    if end > start {
+        return Json { "from": start, "to": end }
+    }
+    return jsonValue(null)
+}
+
+export func fetchBoatCosts(cfg: Json, httpService: HttpHostServices, costRange: Json) Json {
+    fromMs := dayStart(costRange.text("fromDate"))
+    toMs := min(dayStart(costRange.text("toDate")) + dayMs(), now())
+    if !finite(fromMs) || !finite(toMs) || !(toMs > fromMs) {
+        return Json { ok: true, rows: [], error: "" }
+    }
+    sbRes := listSandboxes(cfg, httpService, false)
+    if !sbRes.flag("ok") {
+        return Json { ok: false, rows: [], error: sbRes.text("error") }
+    }
+    var rows: Json[] = []
+    for s in sbRes.rows("items") {
+        window := activeWindow(s, fromMs, toMs)
+        if !window.present() { continue }
+        id := s.text("id")
+        wFrom := window.num("from")
+        wTo := window.num("to")
+        usagePath := "/sandboxes/" + pathEncode(id) + "/usage"
+        totalRes := boatGet(cfg, httpService, usagePath, Json {
+            since: isoFromMillis(wFrom),
+            until: isoFromMillis(wTo)
+        })
+        if !totalRes.flag("ok") {
+            return Json { ok: false, rows: [], error: totalRes.text("error") }
+        }
+        totalBody := totalRes.get("body")
+        if totalBody.kind() != "object" || !(totalBody.num("seconds") > 0) {
+            continue
+        }
+        tags := s.get("labels").kind() == "object" ? s.get("labels") : Json {}
+        var day = fromMs + floor((wFrom - fromMs) / dayMs()) * dayMs()
+        for day < wTo {
+            since := max(day, wFrom)
+            until := min(day + dayMs(), wTo)
+            if until > since {
+                uRes := boatGet(cfg, httpService, usagePath, Json {
+                    since: isoFromMillis(since),
+                    until: isoFromMillis(until)
+                })
+                if !uRes.flag("ok") {
+                    return Json { ok: false, rows: [], error: uRes.text("error") }
+                }
+                uBody := uRes.get("body")
+                if uBody.kind() == "object" && uBody.num("dollars") > 0 {
+                    secs := uBody.num("seconds")
+                    rows.push(Json {
+                        date: substring(isoFromMillis(day), 0, 10),
+                        service: costServiceName(),
+                        resourceId: id,
+                        tags,
+                        currency: "USD",
+                        amount: uBody.num("dollars"),
+                        usageAmount: round((secs / 3600) * 10000) / 10000,
+                        usageUnit: "default-size hours"
+                    })
+                }
+            }
+            day = day + dayMs()
+        }
+    }
+    return Json { ok: true, rows, error: "" }
+}

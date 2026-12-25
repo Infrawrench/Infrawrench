@@ -1,0 +1,549 @@
+import { Dict, dict, includes, sorted } from "std/collections"
+import { embed } from "std/embed"
+import { compareLabels } from "std/intl"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { finite, floor, max, min, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+import { asciiLower, contains, endsWith, len, lastIndexOf, indexOf, removeChars, split, startsWith, substring, toLower, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { currentMillis, jsonColumn } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { withAccount } from "./provider_call"
+import { ApiServices } from "./types"
+
+// Roughly what the machines an organization runs emit: processors only, from
+// what each provider says about size and region and how clean that grid is.
+
+const CATALOGUE_SEC = 3600
+const HOURS_A_MONTH = 730
+const MOST_ROWS = 500
+const MOST_LEFT_OUT = 200
+
+func factors() Json { return embed<Json>("./carbon_factors.json") }
+
+func nothing() Json { return jsonValue(null) }
+
+// ---------------------------------------------------------------------------
+// Grids
+// ---------------------------------------------------------------------------
+
+// The part of `text` a pattern's first group holds, or all of it.
+func firstGroup(pattern: string, text: string) string {
+    found := findMatches(pattern, "", text).list()
+    return found.length > 0 ? found[0].at(1).asText() : text
+}
+
+export func regionKey(grid: string, region: string) string {
+    r := toLower(trim(region))
+    if grid == "azure" { return removeChars(r, " \t\n\r_-") }
+    if grid == "gcp" { return firstGroup("^([a-z]+-[a-z]+[0-9]+)-[a-z]$", r) }
+    if grid == "aws" { return firstGroup("^([a-z]{2}(?:-gov)?-[a-z]+-[0-9])[a-z]$", r) }
+    if grid == "hetzner" { return firstGroup("^(.*)-dc[0-9]+$", r) }
+    if grid == "scaleway" { return firstGroup("^([a-z]{2}-[a-z]{3})-[0-9]$", r) }
+    if grid == "ovh" { return firstGroup("^(.*?)-?[0-9]+$", r) }
+    return r
+}
+
+// The regions of a provider whose grid is known by country, and which that is.
+export func regionZones(pluginId: string) Json { return factors().get("zones").get(pluginId) }
+
+func zoneFigure(zone: string) Json {
+    f := factors()
+    if startsWith(zone, "US-") {
+        name := f.get("zoneNames").text(zone)
+        return Json { gPerKwh: f.get("nerc").get(substring(zone, 3, len(zone))), basis: "ccf", zone: name != "" ? name : zone }
+    }
+    country := f.get("ember").get(zone)
+    return Json { gPerKwh: country.get("gPerKwh"), basis: "ember-2024", zone: country.get("name") }
+}
+
+func figureOf(grid: string, region: string) Json {
+    f := factors()
+    key := regionKey(grid, region)
+    published := f.get("ccf").get(grid)
+    if published.present() {
+        value := published.get(key)
+        if value.present() { return Json { gPerKwh: value, basis: "ccf", zone: grid + " " + key } }
+        filled := grid == "azure" ? f.get("azureFill").text(key) : ""
+        return filled != "" ? zoneFigure(filled) : nothing()
+    }
+    zone := f.get("zones").get(grid).text(key)
+    return zone != "" ? zoneFigure(zone) : nothing()
+}
+
+// { grid, figure }, or null where nothing is published.
+func resolved(grid: string, region: string) Json {
+    if region == "" { return nothing() }
+    if grid != "auto" {
+        figure := figureOf(grid, region)
+        return figure.present() ? Json { grid, figure } : nothing()
+    }
+    named := findMatches("^(aws|gcp|azure)-(.+)$", "i", trim(region)).list()
+    if named.length > 0 {
+        cloud := toLower(named[0].at(1).asText())
+        figure := figureOf(cloud, named[0].at(2).asText())
+        return figure.present() ? Json { grid: cloud, figure } : nothing()
+    }
+    for cloud in ["aws", "gcp", "azure"] {
+        figure := figureOf(cloud, region)
+        if figure.present() { return Json { grid: cloud, figure } }
+    }
+    return nothing()
+}
+
+// How much power a building uses for each unit its machines do.
+func overhead(grid: string, region: string) number {
+    f := factors()
+    regional := f.get("regionalPue").get(grid)
+    if region != "" && regional.present() {
+        r := toLower(trim(region))
+        if regional.get(r).present() { return regional.num(r) }
+        key := regionKey(grid, r)
+        if regional.get(key).present() { return regional.num(key) }
+    }
+    return f.get("pue").get(grid).present() ? f.get("pue").num(grid) : f.num("elsewherePue")
+}
+
+func wattsOf(grid: string) Json {
+    known := factors().get("watts").get(grid)
+    return known.present() ? known : factors().get("usualWatts")
+}
+
+// ---------------------------------------------------------------------------
+// One machine
+// ---------------------------------------------------------------------------
+
+// What is needed to judge a machine. `vcpus` is 0 when nobody knows.
+struct Machine {
+    grid: string
+    region: string
+    vcpus: number
+    count: number
+    role: string
+}
+
+func whyUnknown(m: Machine) string {
+    if m.grid != "auto" {
+        var known = false
+        for g in factors().rows("grids") { if g.asText() == m.grid { known = true } }
+        if !known { return "unsupported-provider" }
+    }
+    if !resolved(m.grid, m.region).present() { return "unknown-region" }
+    return m.vcpus > 0 ? "" : "unknown-size"
+}
+
+func footprintOf(m: Machine, hours: number) Json {
+    if !(m.vcpus > 0) { return nothing() }
+    at := resolved(m.grid, m.region)
+    if !at.present() { return nothing() }
+    count := finite(m.count) && m.count >= 0 ? floor(m.count) : 1
+    grid := at.text("grid")
+    pue := overhead(grid, m.region)
+    watts := wattsOf(grid)
+    each := watts.num("min") + factors().num("utilization") * (watts.num("max") - watts.num("min"))
+    kwh := m.vcpus * count * each * hours * pue / 1000
+    intensity := at.get("figure").num("gPerKwh")
+    return Json {
+        vcpus: m.vcpus, count, region: m.region, grid, gridIntensity: intensity, gridZone: at.get("figure").get("zone"), gridBasis: at.get("figure").get("basis"),
+        pue, kwh, kgCo2e: kwh * intensity / 1000
+    }
+}
+
+func assumptions() Json {
+    return Json {
+        cpuUtilization: factors().get("utilization"),
+        coefficientSource: "Cloud Carbon Footprint (AWS, GCP, Azure); Ember 2024 elsewhere",
+        coefficientVintage: "CCF April 2026, Ember 2024",
+        scope: "Processors only; storage, memory, network and manufacturing are not included."
+    }
+}
+
+// { currentMonthlyKgCo2e, monthlyKgCo2eSaving }, null where the grid is unknown.
+export func resizeCarbon(grid: string, region: string, now: number, after: number) Json {
+    before := footprintOf(Machine { grid, region, vcpus: now, count: 1, role: "instance" }, HOURS_A_MONTH)
+    then := footprintOf(Machine { grid, region, vcpus: after, count: 1, role: "instance" }, HOURS_A_MONTH)
+    if !before.present() || !then.present() { return Json { currentMonthlyKgCo2e: nothing(), monthlyKgCo2eSaving: nothing() } }
+    return Json { currentMonthlyKgCo2e: before.num("kgCo2e"), monthlyKgCo2eSaving: max(0, before.num("kgCo2e") - then.num("kgCo2e")) }
+}
+
+// ---------------------------------------------------------------------------
+// What a provider says about a kind of resource
+// ---------------------------------------------------------------------------
+
+func kindOf(pluginId: string, typeId: string) Json {
+    return match installedPlugin(pluginId) {
+        plugin: Plugin => {
+            var found = Json {}
+            for kind in plugin.resourceTypes { if kind.text("id") == typeId { found = kind } }
+            return found
+        },
+        _ => Json {},
+    }
+}
+
+func declared(kind: Json) Json {
+    if kind.get("carbon").present() { return kind.get("carbon") }
+    sizing := kind.get("rightsizing")
+    if sizing.text("regionFieldKey") == "" { return nothing() }
+    size := Json { sizeFieldKey: sizing.get("sizeFieldKey") }.set("from", jsonValue("size"))
+    return Json { regionFieldKey: sizing.get("regionFieldKey"), vcpus: sizing.text("createSizeFieldKey") != "" ? size.set("catalogueFieldKey", sizing.get("createSizeFieldKey")) : size }
+}
+
+func roleOf(carbon: Json) string { return carbon.text("role") != "" ? carbon.text("role") : "instance" }
+
+func shown(value: Json) string {
+    if value.kind() == "string" { return trim(value.asText()) }
+    return value.kind() == "number" ? value.encode() : ""
+}
+
+func fieldOf(fields: Json, key: string) string {
+    direct := shown(fields.get(key))
+    if direct != "" || key == "" { return direct }
+    lower := toLower(key)
+    for name in fields.keys() {
+        if toLower(name) == lower && shown(fields.get(name)) != "" { return shown(fields.get(name)) }
+    }
+    return ""
+}
+
+func positive(value: number) number { return finite(value) && value > 0 ? value : 0 }
+
+func cpuQuantity(raw: string) number {
+    parts := findMatches("^([0-9]+(?:\\.[0-9]+)?)(m?)$", "", trim(raw)).list()
+    if parts.length == 0 { return 0 }
+    value := parseNumber(parts[0].at(1).asText())
+    return parts[0].at(2).asText() == "m" ? value / 1000 : value
+}
+
+func sizeWanted(raw: string, source: Json) string {
+    var value = source.flag("list") ? trim(split(raw, ",")[0]) : raw
+    front := source.text("stripPrefix")
+    if front != "" && startsWith(value, front) { value = substring(value, len(front), len(value)) }
+    back := source.text("stripSuffix")
+    if back != "" && endsWith(value, back) { value = substring(value, 0, len(value) - len(back)) }
+    return toLower(value)
+}
+
+// ---------------------------------------------------------------------------
+// The sizes an account can choose from
+// ---------------------------------------------------------------------------
+
+struct Catalogue {
+    atSec: number
+    config: Json
+}
+
+const catalogues = dict<Catalogue | null>()
+
+export func createConfig(services: ApiServices, orgId: string, accountId: string, typeId: string) Json {
+    key := orgId + "|" + accountId + "|" + typeId
+    now := currentMillis(services) / 1000
+    held := match catalogues.getOr(key, null) {
+        c: Catalogue => now - c.atSec < CATALOGUE_SEC ? c.config : Json {},
+        _ => Json {},
+    }
+    if held.get("fields").present() || held.flag("none") { return held }
+    said := withAccount(services, orgId, accountId, (_plugin: Plugin, client: PluginClient) => {
+        if client.getCreateConfig == null { return ClientReply.Void }
+        ask := client.getCreateConfig
+        return ask(typeId, jsonValue(null))
+    })
+    if !replyOk(said) { eprintln("[carbon] sizes for " + accountId + "/" + typeId + ": " + replyError(said)) }
+    config := replyOk(said) && replyJson(said).get("fields").present() ? replyJson(said) : Json { none: true }
+    if catalogues.size() > 2000 { for old in catalogues.keys() { catalogues.remove(old) } }
+    catalogues.put(key, Catalogue { atSec: now, config })
+    return config
+}
+
+func fetchConfig(services: ApiServices, orgId: string, accountId: string, typeId: string) void { _held := createConfig(services, orgId, accountId, typeId) }
+
+func catalogueType(source: Json, typeId: string) string { return source.text("catalogueTypeId") != "" ? source.text("catalogueTypeId") : typeId }
+
+func machineOf(services: ApiServices, orgId: string, accountId: string, pluginId: string, typeId: string, carbon: Json, fields: Json) Machine {
+    said := carbon.text("gridFieldKey") != "" ? toLower(fieldOf(fields, carbon.text("gridFieldKey"))) : ""
+    grid := said != "" ? said : (carbon.text("grid") != "" ? carbon.text("grid") : pluginId)
+    var count = 1
+    if carbon.text("countFieldKey") != "" {
+        text := fieldOf(fields, carbon.text("countFieldKey"))
+        given := text != "" ? parseNumber(text) : 0
+        count = finite(given) && given >= 0 ? floor(given) : 1
+    }
+    count = count + carbon.num("countOffset")
+    source := carbon.get("vcpus")
+    var vcpus = 0
+    if source.text("from") == "field" {
+        raw := fieldOf(fields, source.text("fieldKey"))
+        if raw != "" { vcpus = positive(source.text("format") == "k8s-quantity" ? cpuQuantity(raw) : parseNumber(raw)) }
+    } else {
+        raw := fieldOf(fields, source.text("sizeFieldKey"))
+        if raw != "" {
+            wanted := sizeWanted(raw, source)
+            key := source.text("catalogueFieldKey") != "" ? source.text("catalogueFieldKey") : source.text("sizeFieldKey")
+            name := source.text("matchBy") == "label" ? "label" : "id"
+            var sizes: Json[] = []
+            for f in createConfig(services, orgId, accountId, catalogueType(source, typeId)).rows("fields") {
+                if sizes.length == 0 && f.text("key") == key && f.text("kind") == "size-picker" { sizes = f.rows("sizes") }
+            }
+            var found = false
+            for s in sizes {
+                if !found && toLower(s.text(name)) == wanted {
+                    found = true
+                    vcpus = positive(s.num("vcpus"))
+                }
+            }
+        }
+    }
+    return Machine { grid, region: fieldOf(fields, carbon.text("regionFieldKey")), vcpus, count, role: roleOf(carbon) }
+}
+
+// ---------------------------------------------------------------------------
+// One resource, or one that might be created
+// ---------------------------------------------------------------------------
+
+func outOfScope() Json { return Json { estimate: nothing(), reason: nothing(), inScope: false, role: "instance", assumptions: assumptions() } }
+
+func storedFields(services: ApiServices, orgId: string, accountId: string, typeId: string, resourceId: string) Json {
+    row := findRow(services.db, "SELECT fields_json FROM resources WHERE id = $1 AND organization_id = $2 AND account_id = $3 AND resource_type_id = $4", [jsonValue(resourceId), jsonValue(orgId), jsonValue(accountId), jsonValue(typeId)]).row
+    return row.present() ? Json { fields: jsonColumn(row, "fields_json") } : nothing()
+}
+
+export func pluginOf(services: ApiServices, orgId: string, accountId: string) string {
+    return findRow(services.db, "SELECT plugin_id FROM accounts WHERE id = $1 AND organization_id = $2", [jsonValue(accountId), jsonValue(orgId)]).row.text("plugin_id")
+}
+
+export func resourceCarbon(services: ApiServices, orgId: string, accountId: string, typeId: string, resourceId: string, fields: Json) Json {
+    pluginId := pluginOf(services, orgId, accountId)
+    if pluginId == "" { return nothing() }
+    var all = Json {}
+    if resourceId != "" {
+        stored := storedFields(services, orgId, accountId, typeId, resourceId)
+        if !stored.present() { return nothing() }
+        all = stored.get("fields")
+    }
+    carbon := declared(kindOf(pluginId, typeId))
+    if !carbon.present() { return outOfScope() }
+    m := machineOf(services, orgId, accountId, pluginId, typeId, carbon, all.merge(fields))
+    why := whyUnknown(m)
+    estimate := why == "" ? footprintOf(m, HOURS_A_MONTH) : nothing()
+    return outOfScope().merge(Json { reason: estimate.present() ? nothing() : jsonValue(why != "" ? why : "unknown-region"), inScope: true, role: m.role }).set("estimate", estimate)
+}
+
+// Whether a form for creating one of these can say what it would emit.
+export func formSaysCarbon(pluginId: string, typeId: string) bool {
+    carbon := declared(kindOf(pluginId, typeId))
+    return carbon.present() && carbon.get("vcpus").text("from") == "size" && carbon.get("vcpus").text("catalogueTypeId") == ""
+}
+
+// The footprint of a machine described by a create form, or null.
+export func configCarbon(services: ApiServices, orgId: string, accountId: string, pluginId: string, typeId: string, fields: Json) Json {
+    if !formSaysCarbon(pluginId, typeId) { return nothing() }
+    carbon := declared(kindOf(pluginId, typeId))
+    source := carbon.get("vcpus")
+    config := createConfig(services, orgId, accountId, typeId)
+    sizeKey := source.text("catalogueFieldKey") != "" ? source.text("catalogueFieldKey") : source.text("sizeFieldKey")
+    var vcpus = 0
+    var regionKeyName = ""
+    var usual = ""
+    var offered = false
+    for f in config.rows("fields") {
+        key := f.text("key")
+        if f.text("kind") == "region-picker" && regionKeyName == "" { regionKeyName = key }
+        if includes(["region", "zone", "location"], key) && usual == "" { usual = key }
+        if offered || f.text("kind") != "size-picker" || key != sizeKey || f.rows("sizes").length == 0 { continue }
+        offered = true
+        for s in f.rows("sizes") { if vcpus == 0 && s.text("id") == fields.text(key) { vcpus = positive(s.num("vcpus")) } }
+    }
+    counted := carbon.text("countFieldKey") != "" ? parseNumber(fields.text(carbon.text("countFieldKey"))) : 1
+    where := regionKeyName != "" ? regionKeyName : usual
+    return footprintOf(Machine {
+        grid: carbon.text("grid") != "" ? carbon.text("grid") : pluginId, region: where != "" ? trim(fields.text(where)) : "", vcpus,
+        count: finite(counted) && counted >= 0 ? counted : 1, role: roleOf(carbon)
+    }, HOURS_A_MONTH)
+}
+
+export func formCarbon(services: ApiServices, orgId: string, accountId: string, pluginId: string, typeId: string, fields: Json) Json {
+    footprint := configCarbon(services, orgId, accountId, pluginId, typeId, fields)
+    return footprint.present() ? outOfScope().set("inScope", jsonValue(true)).set("estimate", footprint) : nothing()
+}
+
+export func asStrings(fields: Json) Json {
+    var out = Json {}
+    for key in fields.keys() {
+        value := fields.get(key)
+        if value.present() { out = out.set(key, jsonValue(value.kind() == "string" ? value.asText() : value.encode())) }
+    }
+    return out
+}
+
+// What a provider says a configuration costs a month, or null.
+export func priceOf(client: PluginClient, typeId: string, fields: Json) Json {
+    if client.estimateCost == null { return nothing() }
+    ask := client.estimateCost
+    said := ask(typeId, fields)
+    if !replyOk(said) { return nothing() }
+    value := replyJson(said)
+    return value.kind() == "object" ? value : nothing()
+}
+
+export func resourceCost(services: ApiServices, orgId: string, accountId: string, typeId: string, resourceId: string, fields: Json) Json {
+    var all = Json {}
+    if resourceId != "" {
+        stored := storedFields(services, orgId, accountId, typeId, resourceId)
+        if !stored.present() { return nothing() }
+        all = asStrings(stored.get("fields"))
+    }
+    said := withAccount(services, orgId, accountId, (_plugin: Plugin, client: PluginClient) => ClientReply.Ok(priceOf(client, typeId, all.merge(fields))))
+    return replyOk(said) && replyJson(said).kind() == "object" ? replyJson(said) : nothing()
+}
+
+// ---------------------------------------------------------------------------
+// Everything an organization runs
+// ---------------------------------------------------------------------------
+
+struct Candidate {
+    row: Json
+    carbon: Json
+}
+
+func nodeNames(name: string) string[] {
+    lower := toLower(name)
+    var out = [lower, split(lower, ".")[0]]
+    for ip in findMatches("^ip-([0-9]+)-([0-9]+)-([0-9]+)-([0-9]+)", "", lower).list() { out.push(ip.at(1).asText() + "." + ip.at(2).asText() + "." + ip.at(3).asText() + "." + ip.at(4).asText()) }
+    return out
+}
+
+func grouped(rows: Json[], keyOf: (row: Json) => string, labelOf: (row: Json) => string) Json[] {
+    at := dict<number>()
+    var out: Json[] = []
+    for row in rows {
+        key := keyOf(row)
+        i := at.getOr(key, -1)
+        if i < 0 {
+            at.put(key, out.length)
+            out.push(Json { key, label: labelOf(row), kgCo2e: row.num("kgCo2e"), kwh: row.num("kwh"), resourceCount: 1 })
+        } else {
+            g := out[i]
+            out[i] = g.merge(Json { kgCo2e: g.num("kgCo2e") + row.num("kgCo2e"), kwh: g.num("kwh") + row.num("kwh"), resourceCount: g.num("resourceCount") + 1 })
+        }
+    }
+    return sorted(out, (a: Json, b: Json) => a.num("kgCo2e") != b.num("kgCo2e") ? b.num("kgCo2e") - a.num("kgCo2e") : compareLabels(a.text("key"), b.text("key")))
+}
+
+func firstOf(rows: Json[], most: number) Json[] {
+    var out: Json[] = []
+    for row in rows { if out.length < most { out.push(row) } }
+    return out
+}
+
+export func orgCarbon(services: ApiServices, orgId: string, windowDays: number) Json {
+    days := min(max(windowDays > 0 ? windowDays : 30, 1), 365)
+    rows := rowsOrLog(
+        services.db, "[carbon] resources",
+        "SELECT r.id, r.plugin_id, r.resource_type_id, r.account_id, a.display_name AS account_name, r.display_name, r.external_id, r.fields_json, r.outputs_json FROM resources r JOIN accounts a ON a.id = r.account_id WHERE r.organization_id = $1 AND r.deleted_at IS NULL AND a.deleted_at IS NULL",
+        [jsonValue(orgId)]
+    )
+    kinds := dict<Json>()
+    var candidates: Candidate[] = []
+    machines := dict<bool>()
+    wanted := dict<bool>()
+    var work: Task<void>[] = []
+    for row in rows {
+        key := row.text("plugin_id") + ":" + row.text("resource_type_id")
+        if !kinds.has(key) { kinds.put(key, declared(kindOf(row.text("plugin_id"), row.text("resource_type_id")))) }
+        carbon := kinds.getOr(key, nothing())
+        if !carbon.present() || roleOf(carbon) != "instance" { continue }
+        candidates.push(Candidate { row, carbon })
+        if carbon.get("vcpus").text("from") == "size" {
+            typeId := catalogueType(carbon.get("vcpus"), row.text("resource_type_id"))
+            ask := row.text("account_id") + "|" + typeId
+            if !wanted.has(ask) {
+                wanted.put(ask, true)
+                work.push(spawn fetchConfig(services, orgId, row.text("account_id"), typeId))
+            }
+        }
+        if carbon.flag("mayDuplicateInstance") { continue }
+        for name in [row.get("display_name"), row.get("external_id"), jsonColumn(row, "fields_json").get("name"), jsonColumn(row, "outputs_json").get("privateIp")] {
+            if name.kind() == "string" && name.asText() != "" { machines.put(toLower(name.asText()), true) }
+        }
+    }
+    for one in work { one.result() }
+    var duplicates = 0
+    var found: Json[] = []
+    var leftOut: Json[] = []
+    var grids: string[] = []
+    for c in sorted(candidates, (a: Candidate, b: Candidate) => compareLabels(a.row.text("id"), b.row.text("id"))) {
+        // A cluster's node that is also listed as a machine counts once.
+        if c.carbon.flag("mayDuplicateInstance") {
+            var twice = false
+            for name in nodeNames(c.row.text("display_name")) { if machines.has(name) { twice = true } }
+            if twice {
+                duplicates = duplicates + 1
+                continue
+            }
+        }
+        m := machineOf(services, orgId, c.row.text("account_id"), c.row.text("plugin_id"), c.row.text("resource_type_id"), c.carbon, jsonColumn(c.row, "fields_json"))
+        what := Json { resourceId: c.row.get("id"), displayName: c.row.get("display_name"), pluginId: c.row.get("plugin_id"), resourceTypeId: c.row.get("resource_type_id"), accountId: c.row.get("account_id"), accountName: c.row.get("account_name") }
+        why := whyUnknown(m)
+        footprint := why == "" ? footprintOf(m, days * 24) : nothing()
+        if !footprint.present() {
+            leftOut.push(what.merge(Json { region: m.region != "" ? jsonValue(m.region) : nothing(), reason: why != "" ? why : "unknown-region" }))
+            continue
+        }
+        found.push(footprint.merge(what))
+        if !includes(grids, footprint.text("grid")) { grids.push(footprint.text("grid")) }
+    }
+    ordered := sorted(found, (a: Json, b: Json) => a.num("kgCo2e") != b.num("kgCo2e") ? b.num("kgCo2e") - a.num("kgCo2e") : compareLabels(a.text("resourceId"), b.text("resourceId")))
+    var kg = 0
+    var kwh = 0
+    for row in ordered {
+        kg = kg + row.num("kgCo2e")
+        kwh = kwh + row.num("kwh")
+    }
+    var pue = Json {}
+    var watts = Json {}
+    for grid in grids {
+        pue = pue.set(grid, jsonValue(overhead(grid, "")))
+        watts = watts.set(grid, wattsOf(grid))
+    }
+    return Json {
+        windowDays: days, totalKgCo2e: kg, totalKwh: kwh, estimatedCount: ordered.length,
+        unestimated: firstOf(leftOut, MOST_LEFT_OUT), unestimatedCount: leftOut.length, duplicateCount: duplicates,
+        byRegion: grouped(ordered, (row: Json) => row.text("grid") + ":" + row.text("region"), (row: Json) => row.text("grid") + " " + row.text("region")),
+        byAccount: grouped(ordered, (row: Json) => row.text("accountId"), (row: Json) => row.text("accountName") != "" ? row.text("accountName") : row.text("accountId")),
+        byProvider: grouped(ordered, (row: Json) => row.text("pluginId"), (row: Json) => row.text("pluginId")),
+        rows: firstOf(ordered, MOST_ROWS),
+        assumptions: assumptions().merge(Json { pue, vcpuWatts: watts }),
+        generatedAt: isoFromMillis(currentMillis(services))
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func regions_are_found_however_they_are_written() {
+        assertEq(regionKey("aws", "us-east-1a"), "us-east-1")
+        assertEq(regionKey("aws", "us-gov-west-1b"), "us-gov-west-1")
+        assertEq(regionKey("gcp", "Europe-West1-b"), "europe-west1")
+        assertEq(regionKey("azure", "West Europe"), "westeurope")
+        assertEq(regionKey("hetzner", "fsn1-dc14"), "fsn1")
+        assertEq(regionKey("scaleway", "fr-par-2"), "fr-par")
+        assertEq(regionKey("ovh", "GRA11"), "gra")
+        assertEq(resolved("auto", "azure-westeurope").text("grid"), "azure")
+        assertEq(resolved("aws", "nowhere-1").present(), false)
+        assertEq(cpuQuantity("1500m"), 1.5)
+    }
+
+    [test]
+    func a_machine_is_judged_by_its_grid() {
+        m := Machine { grid: "aws", region: "us-east-1", vcpus: 2, count: 1, role: "instance" }
+        one := footprintOf(m, HOURS_A_MONTH)
+        assert(one.num("kgCo2e") > 1 && one.num("kgCo2e") < 2, one.encode())
+        assertEq(whyUnknown(Machine { grid: "aws", region: "us-east-1", vcpus: 0, count: 1, role: "instance" }), "unknown-size")
+        assertEq(whyUnknown(Machine { grid: "mars", region: "x", vcpus: 1, count: 1, role: "instance" }), "unsupported-provider")
+    }
+}

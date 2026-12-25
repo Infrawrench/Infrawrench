@@ -1,0 +1,239 @@
+import { jsonValue } from "std/json"
+import { trim, split } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+import { parseTags } from "./mappers"
+
+func mapIndexTerraform(resource: Json) Json {
+    fields := resource.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("externalId")
+    deployment := fieldString(fields, "deploymentType")
+    kind := fieldString(fields, "kind")
+    if name == "" || kind == "documents" { return jsonValue(null) }
+
+    var attributes = Json { name: tfStr(name) }
+    dimension := fieldNumber(fields, "dimension")
+    metric := fieldString(fields, "metric")
+    vectorType := fieldString(fields, "vectorType")
+    if kind != "integrated" {
+        if dimension.kind() == "number" && vectorType != "sparse" {
+            attributes = attributes.set("dimension", tfNum(dimension.asNum()))
+        }
+        if metric != "" { attributes = attributes.set("metric", tfStr(metric)) }
+        if vectorType != "" { attributes = attributes.set("vector_type", tfStr(vectorType)) }
+    }
+
+    var spec = jsonValue(null)
+    if deployment == "pod" {
+        env := fieldString(fields, "environment")
+        podType := fieldString(fields, "podType")
+        if env == "" || podType == "" { return jsonValue(null) }
+        var pod = Json {
+            environment: tfStr(env),
+            pod_type: tfStr(podType)
+        }
+        replicas := fieldNumber(fields, "replicas")
+        shards := fieldNumber(fields, "shards")
+        if replicas.kind() == "number" { pod = pod.set("replicas", tfNum(replicas.asNum())) }
+        if shards.kind() == "number" { pod = pod.set("shards", tfNum(shards.asNum())) }
+        source := fieldString(fields, "sourceCollection")
+        if source != "" { pod = pod.set("source_collection", tfStr(source)) }
+        spec = tfMap(Json { pod: tfMap(pod) })
+    } else {
+        var inner = Json {}
+        if deployment == "byoc" {
+            env := fieldString(fields, "environment")
+            if env == "" { return jsonValue(null) }
+            inner = inner.set("environment", tfStr(env))
+        } else {
+            cloud := fieldString(fields, "cloud")
+            region := fieldString(fields, "region")
+            if cloud == "" || region == "" { return jsonValue(null) }
+            inner = inner.set("cloud", tfStr(cloud)).set("region", tfStr(region))
+        }
+        if fieldString(fields, "readCapacityMode") == "Dedicated" {
+            var dedicated = Json {}
+            nodeType := fieldString(fields, "nodeType")
+            replicas := fieldNumber(fields, "replicas")
+            shards := fieldNumber(fields, "shards")
+            if nodeType != "" { dedicated = dedicated.set("node_type", tfStr(nodeType)) }
+            if replicas.kind() == "number" { dedicated = dedicated.set("replicas", tfNum(replicas.asNum())) }
+            if shards.kind() == "number" { dedicated = dedicated.set("shards", tfNum(shards.asNum())) }
+            inner = inner.set("read_capacity", tfMap(Json { dedicated: tfMap(dedicated) }))
+        }
+        specKey := deployment == "byoc" ? "byoc" : "serverless"
+        spec = tfMap(Json {}.set(specKey, tfMap(inner)))
+    }
+    attributes = attributes.set("spec", spec)
+
+    if kind == "integrated" {
+        model := fieldString(fields, "embedModel")
+        if model == "" { return jsonValue(null) }
+        attributes = attributes.set("embed", tfMap(Json {
+            model: tfStr(model),
+            field_map: tfMap(Json { text: tfStr("text") })
+        }))
+    }
+
+    protection := fieldString(fields, "deletionProtection")
+    if protection != "" { attributes = attributes.set("deletion_protection", tfStr(protection)) }
+
+    tagText := fieldString(fields, "tags")
+    if tagText != "" {
+        parsedTags := parseTags(tagText)
+        if parsedTags.flag("ok") {
+            tagsObj := parsedTags.get("tags")
+            var tfTags = Json {}
+            for k in tagsObj.keys() {
+                tfTags = tfTags.set(k, tfStr(tagsObj.text(k)))
+            }
+            attributes = attributes.set("tags", tfMap(tfTags))
+        }
+    }
+
+    var comments: string[] = []
+    if kind == "integrated" {
+        comments.push("The embed field_map is not stored in the inventory; set it to the record field Pinecone should embed.")
+    }
+    comments.push("Import first and review `terraform plan` before applying.")
+
+    return Json {
+        resource: Json {
+            "type": "pinecone_index",
+            name,
+            attributes,
+            importId: name,
+            comments
+        }
+    }
+}
+
+export func mapPineconeTerraformResource(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if typeId == "index" {
+        return mapIndexTerraform(resource)
+    }
+
+    if typeId == "collection" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("externalId")
+        if name == "" { return jsonValue(null) }
+        source := fieldString(fields, "sourceIndex")
+        var comments: string[] = []
+        if source == "" {
+            comments.push("Pinecone does not report a collection's source index; fill in `source`.")
+        }
+        return Json {
+            resource: Json {
+                "type": "pinecone_collection",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    source: tfStr(source != "" ? source : "REPLACE_WITH_SOURCE_INDEX")
+                },
+                importId: name,
+                comments
+            }
+        }
+    }
+
+    if typeId == "project" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        var attributes = Json { name: tfStr(name) }
+        maxPods := fieldNumber(fields, "maxPods")
+        if maxPods.kind() == "number" { attributes = attributes.set("max_pods", tfNum(maxPods.asNum())) }
+        if fields.get("forceEncryptionWithCmek").kind() == "boolean" && fields.flag("forceEncryptionWithCmek") {
+            attributes = attributes.set("force_encryption_with_cmek", tfBool(true))
+        }
+        importId := fieldString(fields, "projectId") != "" ? fieldString(fields, "projectId") : resource.text("externalId")
+        return Json {
+            resource: Json {
+                "type": "pinecone_project",
+                name: resource.text("displayName"),
+                attributes,
+                importId
+            }
+        }
+    }
+
+    if typeId == "api-key" {
+        projectId := fieldString(fields, "projectId")
+        keyId := fieldString(fields, "keyId") != "" ? fieldString(fields, "keyId") : resource.text("externalId")
+        if projectId == "" || keyId == "" { return jsonValue(null) }
+        var roleVals: Json[] = []
+        for r in split(fieldString(fields, "roles"), ",") {
+            t := trim(r)
+            if t != "" { roleVals.push(tfStr(t)) }
+        }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        var attributes = Json {
+            name: tfStr(name),
+            project_id: tfStr(projectId)
+        }
+        if roleVals.length > 0 { attributes = attributes.set("roles", tfList(roleVals)) }
+        return Json {
+            resource: Json {
+                "type": "pinecone_api_key",
+                name: resource.text("displayName"),
+                attributes,
+                importId: projectId + ":" + keyId,
+                comments: [
+                    "The key value is not recoverable after import; Terraform state will not hold it."
+                ]
+            }
+        }
+    }
+
+    if typeId == "service-account" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        importId := fieldString(fields, "serviceAccountId") != "" ? fieldString(fields, "serviceAccountId") : resource.text("externalId")
+        return Json {
+            resource: Json {
+                "type": "pinecone_service_account",
+                name: resource.text("displayName"),
+                attributes: Json { name: tfStr(name) },
+                importId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func pineconeTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "pinecone",
+            source: "pinecone-io/pinecone",
+            version: "~> 4.0"
+        },
+        providerConfig: Json {
+            api_key: tfRef("var.pinecone_api_key"),
+            client_id: tfRef("var.pinecone_client_id"),
+            client_secret: tfRef("var.pinecone_client_secret")
+        },
+        variables: [
+            Json { name: "pinecone_api_key", description: "Pinecone project API key", sensitive: true },
+            Json {
+                name: "pinecone_client_id",
+                description: "Pinecone service account client ID (projects and API keys)",
+                sensitive: true
+            },
+            Json {
+                name: "pinecone_client_secret",
+                description: "Pinecone service account client secret",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: ["index", "collection", "project", "api-key", "service-account"]
+    }
+}

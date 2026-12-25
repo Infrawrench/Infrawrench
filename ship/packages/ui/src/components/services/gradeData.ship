@@ -1,0 +1,131 @@
+import { readJson, jsonValue } from "std/json"
+import { fixed } from "std/math"
+import { join } from "std/str"
+import { textOr } from "../records"
+
+func pillarInfo() Json {
+    return Json {
+        posture: Json {
+            label: "Security posture", path: "/posture", title: "Posture",
+            description: "Open posture findings, weighted by severity, across your synced resources."
+        },
+        recoverability: Json {
+            label: "Recoverability", path: "/backups", title: "Backups",
+            description: "The share of stateful resources something actually protects."
+        },
+        services: Json {
+            label: "Service standards", path: "#matrix", title: "Services",
+            description: "The mean service score across the scorecards below."
+        },
+        deadlines: Json {
+            label: "Deadlines", path: "/expiring", title: "Expiring",
+            description: "Certificates, domains, keys and leases that have run out or are about to."
+        },
+        access: Json {
+            label: "Access hygiene", path: "/access-review", title: "Access review",
+            description: "Findings against the IAM users, roles and service accounts inside your clouds."
+        },
+        headroom: Json {
+            label: "Headroom", path: "/quotas", title: "Quotas",
+            description: "The worst provider quota: what will stop a deploy first."
+        },
+        ownership: Json {
+            label: "Ownership", path: "", title: "",
+            description: "The share of resources with somebody's name on them."
+        }
+    }
+}
+
+func sparkline(trend: Json[]) string {
+    if trend.length < 2 { return "" }
+    var points: string[] = []
+    for i, item := range trend {
+        x := 240*i/(trend.length-1)
+        y := 40-item.num("score")*0.4
+        points.push((i == 0 ? "M" : "L") + fixed(x,1) + "," + fixed(y,1))
+    }
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 240 40\" width=\"240\" height=\"40\"><path d=\"" +
+        join(points," ") + "\" fill=\"none\" stroke=\"#e4e4e7\" stroke-width=\"2\"/></svg>"
+}
+
+export func orgGrade(raw: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    trend := data.rows("trend")
+    first := data.get("trend").at(0)
+    diff := !data.get("score").present() || !first.present() ? 0 : data.num("score") - first.num("score")
+    var drag = jsonValue(null)
+    var loss = 0
+    var pillars: Json[] = []
+    info := pillarInfo()
+    for row in data.rows("pillars") {
+        id := row.text("id")
+        meta := info.get(id)
+        pillars.push(row.merge(Json {
+            label: textOr(meta.text("label"),id), description: meta.text("description"),
+            path: meta.text("path"), title: meta.text("title")
+        }))
+        if !row.get("score").present() { continue }
+        impact := (100-row.num("score"))*row.num("weight")
+        if impact > loss {
+            loss = impact
+            drag = Json { label: meta.get("label"), nextStep: row.get("nextStep") }
+        }
+    }
+    return Json {
+        grade: data.get("grade"), score: data.get("score"), failed: data.rows("failedPillars").length,
+        delta: diff == 0 ? "" : (diff > 0 ? "+" : "") + diff,
+        since: first.get("day"), readings: trend.length, svg: sparkline(trend), drag, pillars
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq, assertContains } from "std/testing"
+
+    func sampleOrgScorecard() Json {
+        facts := [Json { label: "Assessed", value: "3" }]
+        return Json {
+            score: 81,
+            grade: "B",
+            pillars: [
+                Json { id: "posture", weight: 25, score: 75, headline: "Across the organization", unassessedReason: null, nextStep: "Review the outstanding finding.", facts },
+                Json { id: "recoverability", weight: 20, score: 77, headline: "Across the organization", unassessedReason: null, nextStep: null, facts },
+                Json { id: "services", weight: 15, score: 79, headline: "Across the organization", unassessedReason: null, nextStep: null, facts },
+                Json { id: "deadlines", weight: 15, score: 81, headline: "Across the organization", unassessedReason: null, nextStep: null, facts },
+                Json { id: "access", weight: 10, score: null, headline: "Across the organization", unassessedReason: "Awaiting review.", nextStep: null, facts },
+                Json { id: "headroom", weight: 10, score: 85, headline: "Across the organization", unassessedReason: null, nextStep: null, facts },
+                Json { id: "ownership", weight: 5, score: 87, headline: "Across the organization", unassessedReason: null, nextStep: null, facts }
+            ],
+            failedPillars: [],
+            trend: [
+                Json { day: "2026-12-14", score: 79, grade: "C", pillars: Json {} },
+                Json { day: "2026-12-15", score: 81, grade: "B", pillars: Json {} }
+            ],
+            generatedAt: "2026-12-15T10:00:00Z"
+        }
+    }
+
+    [test]
+    func organization_grade_keeps_unassessed_pillars_null_and_uses_full_trend_scale() {
+        data := sampleOrgScorecard()
+        grade := readJson(orgGrade(data.encode()))
+
+        var accessScoreKind = ""
+        for pillar in grade.rows("pillars") {
+            if pillar.text("id") == "access" {
+                accessScoreKind = pillar.get("score").kind()
+            }
+        }
+        assertEq(accessScoreKind, "null")
+        assertEq(grade.text("delta"), "+2")
+        assertContains(grade.text("svg"), "M0.0,8.4 L240.0,7.6")
+        assertEq(grade.get("drag").text("label"), "Security posture")
+
+        noTrend := readJson(orgGrade(data.set("trend", readJson("[]")).encode()))
+        assertEq(noTrend.text("svg"), "")
+
+        noScore := readJson(orgGrade(data.set("score", jsonValue(null)).encode()))
+        assertEq(noScore.text("delta"), "")
+    }
+}

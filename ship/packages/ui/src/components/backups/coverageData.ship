@@ -1,0 +1,150 @@
+import { readJson, indexBy } from "std/json"
+import { map, sorted, compareText, unique } from "std/collections"
+import { fixed, round, floor, max } from "std/math"
+import { join, trim } from "std/str"
+import { dateLabel, amount, textOr, strings, invalid } from "../records"
+import { outcomes } from "./policy"
+
+func hours(n: number) string {
+    value := n < 1 ? max(1,round(n*60)) : n < 48 ? round(n) : round(n/24)
+    unit := n < 1 ? "minute" : n < 48 ? "hour" : "day"
+    return "" + value + " " + unit + (value == 1 ? "" : "s")
+}
+
+func rto(value: Json) string {
+    if !value.present() { return "—" }
+    n := value.asNum()
+    if n < 60 { return "" + round(n) + "m" }
+    h := floor(n/60)
+    rest := round(n%60)
+    if h < 24 { return "" + h + "h" + (rest == 0 ? "" : " " + rest + "m") }
+    return "" + floor(h/24) + "d" + (h%24 == 0 ? "" : " " + (h%24) + "h")
+}
+
+func size(gb: number) string {
+    return gb >= 1024 ? fixed(gb/1024,1) + " TiB" : "" + round(gb) + " GiB"
+}
+
+func cost(value: number, currency: string) string {
+    price := amount(value,textOr(currency,"USD"))
+    return textOr(price,trim(fixed(value,2) + " " + currency))
+}
+
+func cards(s: Json) Json[] {
+    worst := s.get("worstRpoHours")
+    gaps := s.num("unknownCount")
+    var orphan = "Backups whose source is gone"
+    if s.get("orphanedMonthlyCost").present() { orphan = cost(s.num("orphanedMonthlyCost"),s.text("currency")) + " in the last 30 days" }
+    else if s.get("orphanedGb").present() { orphan = size(s.num("orphanedGb")) + " held" }
+    return [
+        Json { label: "Worst RPO", value: worst.present() ? hours(worst.asNum()) : "—",
+            hint: worst.present() ? "Oldest newest-backup across everything protected" : "Nothing has a datable backup yet" },
+        Json { label: "Unprotected", value: s.text("unprotectedCount") + " / " + s.text("statefulCount"),
+            hint: gaps > 0 ? "Confirmed gaps; " + gaps + " more could not be assessed" : "Stateful resources with no backup we can see" },
+        Json { label: "Orphaned backups", value: s.text("orphanedBackupCount"), hint: orphan }
+    ]
+}
+
+func coverageRow(row: Json) Json {
+    states := Json { protected: "Backed up", automated: "Provider-managed", stale: "Stale", unknown: "Not assessed", unprotected: "Unprotected" }
+    var policies: string[] = []
+    for key in ["rpoPolicyName","retentionPolicyName"] {
+        if row.text(key) != "" { policies.push(row.text(key)) }
+    }
+    value := row.get("rpoHours").present() ? hours(row.num("rpoHours")) : row.num("backupCount") > 0 ? "unknown" : "—"
+    return row.merge(Json {
+        badge: states.get(row.text("state")), tone: row.get("state"), value,
+        retention: row.get("retentionDays").present() ? row.text("retentionDays") + "d" : "—",
+        policies: textOr(join(unique(policies)," · "),"—")
+    })
+}
+
+func gapRow(row: Json, levels: Json) Json {
+    var value = "—"
+    if row.get("rpoHours").present() { value = hours(row.num("rpoHours")) }
+    else if row.get("monthlyCost").present() { value = cost(row.num("monthlyCost"),row.text("currency")) }
+    else if row.get("sizeGb").present() { value = size(row.num("sizeGb")) }
+    return row.merge(Json { badge: levels.get(row.text("severity")), tone: row.get("severity"), value })
+}
+
+func policyRow(row: Json, types: Json) Json {
+    var names: string[] = []
+    for id in strings(row.rows("resourceTypeIds")) { names.push(textOr(types.get(id).text("resourceTypeName"),id)) }
+    key := row.text("tagKey")
+    value := row.text("tagValue")
+    tags := key == "" ? "" : ", tagged " + key + (value == "" ? "" : "=" + value)
+    selector := (names.length == 0 ? "every stateful resource" : join(names,", ")) + tags
+    var demands: string[] = []
+    if row.get("maxRpoHours").present() { demands.push("RPO ≤ " + hours(row.num("maxRpoHours"))) }
+    if row.get("minRetentionDays").present() { demands.push("retention ≥ " + row.text("minRetentionDays") + "d") }
+    draft := Json {
+        id: row.get("id"), name: row.get("name"), resourceTypeIds: row.get("resourceTypeIds"), tagKey: key, tagValue: value,
+        maxRpoHours: row.text("maxRpoHours"), minRetentionDays: row.text("minRetentionDays")
+    }
+    return Json { id: row.get("id"), name: row.get("name"), enabled: row.get("enabled"), selector, demands: join(demands," · "), draft }
+}
+
+func drillRow(row: Json, byResource: Json) Json {
+    labels := Json { verified: "Verified", stale: "Stale", failed: "Last attempt failed", never: "Never verified" }
+    id := row.text("resourceId")
+    var detail = "No drill on record"
+    if row.text("lastVerifiedAt") != "" {
+        detail = "Verified " + dateLabel(row.text("lastVerifiedAt"),"date") + " · restored in " + rto(row.get("verifiedRtoMinutes"))
+    } else if row.text("lastDrillAt") != "" { detail = "Last attempt " + dateLabel(row.text("lastDrillAt"),"date") }
+    return row.merge(Json {
+        pluginId: byResource.get(id).get("pluginId"), displayName: textOr(row.text("resourceName"),id),
+        tone: row.get("standing"), badge: labels.get(row.text("standing")), detail
+    })
+}
+
+func tab(id: string, label: string, count: number) Json {
+    return Json { id, label: label + " (" + count + ")" }
+}
+
+export func coverageView(raw: string, rules: string, historyData: string) string {
+    data := readJson(raw)
+    source := readJson(rules)
+    drills := readJson(historyData)
+    if data.get("resources").kind() != "array" || source.get("policies").kind() != "array" || drills.get("rows").kind() != "array" {
+        return invalid("Could not read backup coverage.")
+    }
+    levels := Json { critical: "Critical", high: "High", medium: "Medium", low: "Low" }
+    kinds := Json { unprotected: "No backup", "rpo-breach": "RPO breached", "retention-below-policy": "Retention too short", "orphaned-snapshot": "Orphaned snapshot" }
+    s := data.get("summary")
+    d := drills.get("summary")
+    types := indexBy(data.rows("resources"),"resourceTypeId")
+    byResource := indexBy(data.rows("resources"),"resourceId")
+    choices := map(types.keys(),(id: string) => Json { id, label: types.get(id).get("resourceTypeName") })
+    options := sorted(choices,(a: Json,b: Json) => compareText(a.text("label"),b.text("label")))
+    tabs := [
+        tab("gaps","Gaps",data.num("totalCount")), tab("coverage","Coverage",data.rows("resources").length),
+        tab("policies","Policies",source.rows("policies").length), tab("drills","Drills",d.num("eligibleCount"))
+    ]
+    var filters: Json[] = [tab("all","All",data.num("totalCount"))]
+    for kind in kinds.keys() { filters.push(tab(kind,kinds.text(kind),data.get("kindCounts").num(kind))) }
+    var chips: Json[] = []
+    for id in levels.keys() { chips.push(Json { id, label: levels.text(id), count: data.get("counts").num(id) }) }
+    if s.num("unattributableBackupCount") > 0 { chips.push(Json { id: "other", label: "Unattributable", count: s.num("unattributableBackupCount") }) }
+    if s.num("unknownCount") > 0 { chips.push(Json { id: "unknown", label: "Not assessed", count: s.num("unknownCount") }) }
+    drillCards := [
+        Json { label: "Verified", value: d.num("verifiedCount") },
+        Json { label: "Stale", value: d.num("staleCount"), bad: d.num("staleCount") > 0 },
+        Json { label: "Never verified", value: d.num("neverCount"), bad: d.num("neverCount") > 0 },
+        Json { label: "Worst measured RTO", value: rto(d.get("worstRtoMinutes")) }
+    ]
+    results := outcomes()
+    var history: string[] = []
+    for entry in drills.rows("orphanedDrills") {
+        notes := entry.text("notes")
+        history.push(dateLabel(entry.text("performedAt"),"date") + ": " + results.text(entry.text("outcome")) + (notes == "" ? "" : " · " + notes))
+    }
+    return Json {
+        tabs, cards: cards(s), chips, filters, options,
+        findings: map(data.rows("findings"),(row: Json) => gapRow(row,levels)),
+        resources: map(data.rows("resources"),(row: Json) => coverageRow(row)),
+        policies: map(source.rows("policies"),(row: Json) => policyRow(row,types)),
+        drillCards, validDays: drills.get("validDays"),
+        outcomes: map(results.keys(),(id: string) => Json { id, label: results.text(id) }),
+        drills: map(drills.rows("rows"),(row: Json) => drillRow(row,byResource)), history
+    }.encode()
+}

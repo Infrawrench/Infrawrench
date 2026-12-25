@@ -1,0 +1,2003 @@
+(optional)	（可选）
+> actions	> 操作
+API Keys	API 密钥
+APPS & TOOLS	应用与工具
+Access review	访问审查
+Account name	账户名称
+Accounts, resources and how they connect.	账户、资源及其连接方式。
+Across every app	所有应用通用
+Active	活跃
+Add	添加
+Add account	添加账户
+Add resource	添加资源
+Add {provider} account	添加 {provider} 账户
+Advanced options	高级选项
+Agent Credentials	代理凭据
+Agents	代理
+Agents and workflows.	代理和工作流。
+Alerts	提醒
+Alerts when a scheduled job stops checking in.	当计划任务停止签到时发出告警。
+Apps	应用
+Ask one assistant that can use the tools of every app.	向一个能使用所有应用工具的助手提问。
+Audit Log	审计日志
+Automation	自动化
+Backups	备份
+Bastions	堡垒机
+Billing	账单
+Budget	预算
+CI	CI
+CI, environments and delivery metrics.	CI、环境和交付指标。
+Calendar	日历
+Cancel	取消
+Canvases	画布
+Certificates, domains, tokens and passwords that are running out.	即将到期的证书、域名、令牌和密码。
+Changes	变更
+Chat	聊天
+Checklists you run step by step.	逐步执行的检查清单。
+Click to add a resource	点击以添加资源
+Click to add to this dashboard	点击以添加到此仪表盘
+Coding agents running on cloud machines.	运行在云端机器上的编码智能体。
+Comes from {provider}, where you sign in.	来自您登录的 {provider}。
+Compliance	合规
+Config as Code	配置即代码
+Configure	配置
+Connected	已连接
+Connected accounts	已连接的账户
+Controls, the evidence for them and the gaps.	控制措施、相关证据以及缺口。
+Copy	复制
+Cost graph	费用图表
+Cost graphs saved by name.	按名称保存的成本图表。
+Cost reports the assistant builds from a description.	由助手根据描述生成的成本报告。
+Costs	费用
+Create dashboard	创建仪表板
+Create organization	创建组织
+Custom graph	自定义图表
+DNS only	仅 DNS
+Dashboard	仪表盘
+Dashboard name…	仪表盘名称…
+Dashboards	仪表盘
+Declare an incident, follow its timeline and write the postmortem.	宣告事件、跟踪时间线并撰写事后复盘。
+Default	默认
+Delete	删除
+Delete account	删除账户
+Delivery	投递
+Disabled	已禁用
+Domains	域名
+Download PDF	下载 PDF
+Each project's environment variables, committed as references.	各项目的环境变量，以引用形式提交。
+Edit	编辑
+Email	电子邮件
+Enabled	已启用
+Engine	引擎
+Env diff	环境差异
+Environment files	环境文件
+Environments	环境
+Every DNS zone and record, with takeover risks flagged.	所有 DNS 区域和记录，并标出接管风险。
+Every resource that appeared, changed or disappeared.	每个出现、变更或消失的资源。
+Everything that is wrong right now, readable from across the room.	当前所有出问题的地方，隔着房间也能看清。
+Everything tied to someone who is leaving, with a way to revoke each.	与即将离开的人员相关的一切，并可逐项撤销。
+Expiring	即将到期
+External ID	外部 ID
+Fan-out	扇出
+First name	名
+Forecast	预测
+Freezes, expiries, scheduled runs and incidents on one calendar.	冻结、到期、定时运行和事件集中在一个日历上。
+General	通用
+Graph	图谱
+Graphs, budgets and savings for your cloud spend.	云支出的图表、预算和节省方案。
+Heartbeats	心跳
+Home	主页
+How close each account is to its provider limits.	每个账户距离其提供商限额有多近。
+How much of your clusters' cost bought capacity you used.	集群成本中有多少买到了你实际用上的容量。
+How often, how fast and how safely you ship.	你发布的频率、速度和安全程度。
+How your resources are wired together, and what depends on what.	你的资源如何相互连接，以及彼此的依赖关系。
+ID	ID
+IaC	IaC
+Incident response	事件响应
+Incidents	事故
+Incidents, status pages, runbooks and the calendar.	事件、状态页、运行手册和日历。
+Infrastructure	基础设施
+Install shell command	安装 shell 命令
+Instance types and list prices compared across providers.	跨提供商比较实例类型和标价。
+Invoices	发票
+Invoices for the cloud spend you bill on to customers.	向客户转收的云支出发票。
+Just-in-time access	即时访问
+Known vulnerabilities, next to what is running them.	已知漏洞，以及运行它们的对象。
+Kubernetes efficiency	Kubernetes 效率
+Language	语言
+Last 30 days	最近 30 天
+Last name	姓
+Last sign-in	上次登录
+Last synced	上次同步
+Loading…	加载中…
+Local	本地
+Local resources	本地资源
+Logs	日志
+Logs from several resources in one searchable pane.	多个资源的日志集中在一个可搜索的面板中。
+Logs, alerts, probes and SLOs.	日志、告警、探测和 SLOs。
+Manage accounts	管理账户
+Manual	手动
+Member since	加入于
+Migration estimates	迁移估算
+Needs a cloud organization	需要云组织
+No accounts connected yet.	尚未连接任何账户。
+No cost data for this period	此期间无费用数据
+No resources synced yet.	尚未同步任何资源。
+Notifications	通知
+Objectives, error budgets and burn-rate alerts.	目标、错误预算和燃烧率告警。
+Observability	可观测性
+Offboarding	离职处理
+One command across many hosts, with the odd one out diffed.	一条命令跨多台主机执行，并对比出与众不同的那一台。
+Organization	组织
+Organization ID	组织 ID
+Overview	概览
+Permanently delete your personal user account and revoke all active sessions.	永久删除您的个人用户账户并撤销所有活动会话。
+Pin resources, cost graphs, budgets and notes from any app to one grid.	将任意应用中的资源、成本图表、预算和备注固定到同一个网格。
+Pinned	已固定
+Pinned resource	已固定资源
+Pipelines on every push and pull request.	每次推送和拉取请求触发的流水线。
+Posture	安全态势
+Posture, vulnerabilities, compliance and access.	安全态势、漏洞、合规和访问。
+Price catalog	价格目录
+Probes	探测
+Profile	个人资料
+Protect your account with TOTP or passkey verification.	使用 TOTP 或通行密钥验证保护您的账户。
+Proxied	已代理
+Public pages that show the state of your probes.	展示探测状态的公开页面。
+Quantum readiness	量子就绪
+Query monitors	查询监控
+Quotas	配额
+Region	区域
+Reports	报告
+Resource ID	资源 ID
+Resource reports	资源报告
+Resources grouped into the services you run, graded against your own bar.	将资源按你运行的服务分组，并按你自己的标准评级。
+Resources will appear after the first sync.	首次同步后将显示资源。
+Roles	角色
+Roles granted for a set time, with an approver.	限时授予的角色，并带有审批人。
+Run	运行
+Runbooks	运行手册
+Running graph…	正在运行图表…
+SLOs	SLO
+SSH Keys	SSH 密钥
+Save	保存
+Save changes	保存更改
+Saved tables of resources with the columns you choose.	保存的资源表格，列由你选择。
+Schedule delivery	计划发送
+Scheduled SQL queries with a threshold and an alert.	带阈值和告警的定时 SQL 查询。
+Scripts that act across all your accounts.	跨所有账户执行操作的脚本。
+Search apps and tools...	搜索应用和工具…
+Search apps and tools…	搜索应用和工具…
+Search plugins...	搜索插件…
+Search plugins…	搜索插件...
+Search sections or resources...	搜索版块或资源...
+Security	安全
+Security checks across your accounts, ranked by severity.	跨账户的安全检查，按严重程度排序。
+Select a cloud organization	选择云组织
+Services	服务
+Set as organization default	设为组织默认
+Set as personal default	设为个人默认
+Settings	设置
+Share	共享
+Short-lived copies of an environment, made from a template.	由模板创建的短期环境副本。
+Show	显示
+Sign in to a cloud organization to use this app.	请登录云组织以使用此应用。
+Sign in to a cloud organization to use this tool.	登录云组织以使用此工具。
+Sign in to cloud	登录云端
+Sign out	退出登录
+Spend, budgets, reports and invoices.	支出、预算、报告和发票。
+Status pages	状态页面
+Synced	已同步
+Tag Policy	标签策略
+Team	团队
+The address you sign in with.	您用于登录的地址。
+Threshold rules on the metrics we collect.	针对我们收集的指标设置的阈值规则。
+Total	总计
+Trusted SSH Hosts	受信任的 SSH 主机
+Two accounts compared side by side.	并排比较两个账户。
+Two-factor authentication	双重验证
+Uptime and latency checks from outside your infrastructure.	从你的基础设施之外进行的可用性和延迟检查。
+Usage	用量
+Verified	已验证
+Vulnerabilities	漏洞
+Wallboard	看板墙
+What Terraform manages, what drifted and what it does not know about.	Terraform 管理的内容、发生漂移的内容以及它不了解的内容。
+What is recoverable, and how old the newest backup is.	哪些可以恢复，以及最新备份有多旧。
+What your services would cost on another provider.	你的服务在其他提供商上的成本。
+Where RSA and elliptic-curve cryptography is used, most urgent first.	RSA 和椭圆曲线加密的使用位置，最紧急的排在最前。
+Who has access to what, with stale and unowned access flagged.	谁可以访问什么，并标出过期和无主的访问权限。
+Workflows	工作流
+Your personal account. These settings follow you across every organization you belong to.	您的个人账户。这些设置将应用于您所属的所有组织。
+account	账户
+apps	应用
+changes	变更
+down	下降
+failed	失败
+members	成员
+name	名称
+of	/
+or enter credentials manually	或手动输入凭据
+pending	等待中
+range	范围
+resource	资源
+settings	设置
+team	团队
+up	上升
+usage	用量
+used	已使用
+↑↓ navigate	↑↓ 导航
+↵ open	↵ 打开
+⚠ Alert	⚠ 告警
+The language of the app on this device. Anything not translated yet falls back to English.	此设备上应用使用的语言。尚未翻译的内容将回退为英语。
+Search sections or resources...	搜索版块或资源...
+Update credentials	更新凭证
+Export to Terraform	导出到 Terraform
+Rename	重命名
+No resources synced yet.	尚未同步任何资源。
+Resources will appear after the first sync.	首次同步后将显示资源。
+EC2 Instance	EC2 实例
+EC2 Instances	EC2 实例
+Lambda Function	Lambda 函数
+Lambda Functions	Lambda 函数
+ECS Service	ECS 服务
+ECS Services	ECS 服务
+EKS Cluster	EKS 集群
+EKS Clusters	EKS 集群
+App Runner Service	App Runner 服务
+App Runner Services	App Runner 服务
+Auto Scaling Group	Auto Scaling 组
+Auto Scaling Groups	Auto Scaling 组
+Batch Job Queue	批处理作业队列
+Batch Job Queues	批处理作业队列
+S3 Buckets	S3 Bucket
+EBS Volume	EBS 卷
+EBS Volumes	EBS 卷
+EFS File System	EFS 文件系统
+EFS File Systems	EFS 文件系统
+RDS Instance	RDS 实例
+RDS Instances	RDS 实例
+Aurora Cluster	Aurora 集群
+Aurora Clusters	Aurora 集群
+DynamoDB Table	DynamoDB 表
+DynamoDB Tables	DynamoDB 表
+ElastiCache Cluster	ElastiCache 集群
+ElastiCache Clusters	ElastiCache 集群
+ElastiCache Serverless Cache	ElastiCache Serverless 缓存
+ElastiCache Serverless Caches	ElastiCache Serverless 缓存
+Redshift Cluster	Redshift 集群
+Redshift Clusters	Redshift 集群
+OpenSearch Domain	OpenSearch 域
+OpenSearch Domains	OpenSearch 域
+Neptune Cluster	Neptune 集群
+Neptune Clusters	Neptune 集群
+DocumentDB Cluster	DocumentDB 集群
+DocumentDB Clusters	DocumentDB 集群
+DB Subnet Group	数据库子网组
+DB Subnet Groups	数据库子网组
+VPCs	VPC
+Subnet	子网
+Subnets	子网
+Route Table	路由表
+Route Tables	路由表
+Security Group	安全组
+Security Groups	安全组
+Load Balancer	负载均衡器
+Load Balancers	负载均衡器
+Classic Load Balancers	Classic Load Balancer
+Target Group	目标组
+Target Groups	目标组
+NAT Gateway	NAT 网关
+NAT Gateways	NAT 网关
+Elastic IP	弹性 IP
+Elastic IPs	弹性 IP
+Route 53 Hosted Zone	Route 53 托管区域
+Route 53 Hosted Zones	Route 53 托管区域
+Route 53 Record	Route 53 记录
+Route 53 Records	Route 53 记录
+CloudFront Distribution	CloudFront 分配
+CloudFront Distributions	CloudFront 分配
+API Gateway	API 网关
+API Gateways	API 网关
+Internet Gateway	互联网网关
+Internet Gateways	互联网网关
+SQS Queue	SQS 队列
+SQS Queues	SQS 队列
+SNS Topic	SNS 主题
+SNS Topics	SNS 主题
+EventBridge Rule	EventBridge 规则
+EventBridge Rules	EventBridge 规则
+Kinesis Stream	Kinesis 数据流
+Kinesis Streams	Kinesis 数据流
+MSK Cluster	MSK 集群
+MSK Clusters	MSK 集群
+MQ Broker	MQ 代理
+MQ Brokers	MQ 代理
+ECR Repository	ECR 仓库
+ECR Repositories	ECR 仓库
+IAM User	IAM 用户
+IAM Users	IAM 用户
+IAM Role	IAM 角色
+IAM Roles	IAM 角色
+Secret	密钥
+Secrets	密钥
+SSM Parameter	SSM 参数
+SSM Parameters	SSM 参数
+ACM Certificate	ACM 证书
+ACM Certificates	ACM 证书
+WAF Web ACLs	WAF Web ACL
+CodeBuild Project	CodeBuild 项目
+CodeBuild Projects	CodeBuild 项目
+CodePipelines	CodePipeline
+CloudFormation Stack	CloudFormation 堆栈
+CloudFormation Stacks	CloudFormation 堆栈
+CloudWatch Alarm	CloudWatch 警报
+CloudWatch Alarms	CloudWatch 警报
+CloudWatch Log Group	CloudWatch 日志组
+CloudWatch Log Groups	CloudWatch 日志组
+Glue Database	Glue 数据库
+Glue Databases	Glue 数据库
+CloudTrail Trail	CloudTrail 跟踪
+CloudTrail Trails	CloudTrail 跟踪
+SageMaker Endpoint	SageMaker 终结点
+SageMaker Endpoints	SageMaker 终结点
+Bedrock Model	Bedrock 模型
+Bedrock Models	Bedrock 模型
+Route 53 Health Check	Route 53 健康检查
+Route 53 Health Checks	Route 53 健康检查
+Cognito User Pool	Cognito 用户池
+Cognito User Pools	Cognito 用户池
+Backup Vault	备份保管库
+Backup Vaults	备份保管库
+KMS Key	KMS 密钥
+KMS Keys	KMS 密钥
+EC2 Key Pair	EC2 密钥对
+EC2 Key Pairs	EC2 密钥对
+IAM Server Certificate	IAM 服务器证书
+IAM Server Certificates	IAM 服务器证书
+Transfer Family Server	Transfer Family 服务器
+Transfer Family Servers	Transfer Family 服务器
+API Gateway Custom Domain	API Gateway 自定义域名
+API Gateway Custom Domains	API Gateway 自定义域名
+Zone	区域
+Zones	区域
+DNS Record	DNS 记录
+DNS Records	DNS 记录
+R2 Buckets	R2 Bucket
+KV Namespace	KV 命名空间
+KV Namespaces	KV 命名空间
+D1 Database	D1 数据库
+D1 Databases	D1 数据库
+Queue	队列
+Queues	队列
+Tunnel	隧道
+Tunnels	隧道
+SSL Certificate	SSL 证书
+SSL Certificates	SSL 证书
+Page Rule	页面规则
+Page Rules	页面规则
+WAF Custom Rule	WAF 自定义规则
+WAF Custom Rules	WAF 自定义规则
+Access Application	Access 应用
+Access Applications	Access 应用
+Access Policy	访问策略
+Access Policies	访问策略
+Worker Route	Worker 路由
+Worker Routes	Worker 路由
+Custom Hostname	自定义主机名
+Custom Hostnames	自定义主机名
+Hyperdrive Configs	Hyperdrive 配置
+Email Routing Rule	电子邮件路由规则
+Email Routing Rules	电子邮件路由规则
+Waiting Room	等候室
+Waiting Rooms	等候室
+Spectrum Application	Spectrum 应用
+Spectrum Applications	Spectrum 应用
+Logpush Job	Logpush 作业
+Logpush Jobs	Logpush 作业
+Workers AI Model	Workers AI 模型
+Workers AI Models	Workers AI 模型
+Rate Limiting Rule	速率限制规则
+Rate Limiting Rules	速率限制规则
+Redirect Rule	重定向规则
+Redirect Rules	重定向规则
+Cache Rule	缓存规则
+Cache Rules	缓存规则
+IP Access Rule	IP 访问规则
+IP Access Rules	IP 访问规则
+Health Check	健康检查
+Health Checks	健康检查
+Notification Policy	通知策略
+Notification Policies	通知策略
+Vectorize Index	Vectorize 索引
+Vectorize Indexes	Vectorize 索引
+AI Gateways	AI Gateway
+Durable Object Namespace	Durable Object 命名空间
+Durable Object Namespaces	Durable Object 命名空间
+Workflow	工作流
+Workflows	工作流
+Secrets Store Secret	Secrets Store 密钥
+Secrets Store Secrets	Secrets Store 密钥
+Basin Stream	Basin 流
+Basin Streams	Basin 流
+Basin Sink	Basin 接收器
+Basin Sinks	Basin 接收器
+Basin Catalogs	Basin Catalog
+Basin Table	Basin 表
+Basin Tables	Basin 表
+Analytics Engine Dataset	Analytics Engine 数据集
+Analytics Engine Datasets	Analytics Engine 数据集
+Project	项目
+Projects	项目
+Droplets	Droplet
+DOKS Cluster	DOKS 集群
+DOKS Clusters	DOKS 集群
+Managed Database	托管数据库
+Managed Databases	托管数据库
+Database user	数据库用户
+DB Users	数据库用户
+Spaces Buckets	Spaces Bucket
+Container Registry	容器注册表
+Container Registries	容器注册表
+Domain	域名
+Domains	域名
+Volume	卷
+Volumes	卷
+Reserved IP	保留 IP
+Reserved IPs	保留 IP
+VPC Peering	VPC 对等连接
+VPC Peerings	VPC 对等连接
+Firewall	防火墙
+Firewalls	防火墙
+Certificate	证书
+Certificates	证书
+CDN Endpoint	CDN 端点
+CDN Endpoints	CDN 端点
+App	应用
+Apps	应用
+Autoscale Pool	自动扩缩池
+Autoscale Pools	自动扩缩池
+Uptime Check	可用性检查
+Uptime Checks	可用性检查
+Snapshot	快照
+Snapshots	快照
+Image	镜像
+Images	镜像
+NFS Share	NFS 共享
+NFS Shares	NFS 共享
+Agent	代理
+Agents	代理
+Knowledge Base	知识库
+Knowledge Bases	知识库
+Inference Router	推理路由器
+Inference Routers	推理路由器
+Dedicated Inference	专用推理
+Dedicated Inferences	专用推理
+Batch Inference Job	批量推理作业
+Batch Inference Jobs	批量推理作业
+Model API Key	模型 API 密钥
+Model API Keys	模型 API 密钥
+Endpoint Access Key	终端节点访问密钥
+Endpoint Access Keys	终端节点访问密钥
+Container	容器
+Containers	容器
+Network	网络
+Networks	网络
+VM Instance	VM 实例
+VM Instances	VM 实例
+Persistent Disk	持久性磁盘
+Persistent Disks	持久性磁盘
+Instance Template	实例模板
+Instance Templates	实例模板
+Instance Group	实例组
+Instance Groups	实例组
+GKE Cluster	GKE 集群
+GKE Clusters	GKE 集群
+Cloud SQL Instance	Cloud SQL 实例
+Cloud SQL Instances	Cloud SQL 实例
+Spanner Instance	Spanner 实例
+Spanner Instances	Spanner 实例
+Spanner Database	Spanner 数据库
+Databases	数据库
+Spanner Backup	Spanner 备份
+Backups	备份
+Bigtable Instance	Bigtable 实例
+Bigtable Instances	Bigtable 实例
+Firestore Database	Firestore 数据库
+Firestore Databases	Firestore 数据库
+Memorystore Redis Instances	Memorystore Redis 实例
+Memorystore Valkey Instances	Memorystore Valkey 实例
+AlloyDB Cluster	AlloyDB 集群
+AlloyDB Clusters	AlloyDB 集群
+AlloyDB Instance	AlloyDB 实例
+AlloyDB Instances	AlloyDB 实例
+Cloud Storage Bucket	Cloud Storage 存储桶
+Cloud Storage Buckets	Cloud Storage 存储桶
+Filestore Instance	Filestore 实例
+Filestore Instances	Filestore 实例列表
+Pub/Sub Topic	Pub/Sub 主题
+Pub/Sub Topics	Pub/Sub 主题
+Pub/Sub Subscription	Pub/Sub 订阅
+Pub/Sub Subscriptions	Pub/Sub 订阅
+Cloud Run Service	Cloud Run 服务
+Cloud Run Services	Cloud Run 服务
+Cloud Run Job	Cloud Run 作业
+Cloud Run Jobs	Cloud Run 作业
+App Engine Service	App Engine 服务
+App Engine Services	App Engine 服务
+VPC Network	VPC 网络
+VPC Networks	VPC 网络
+Static IP	静态 IP
+Static IPs	静态 IP
+Cloud Routers	Cloud Router
+Cloud NATs	Cloud NAT
+Cloud Armor Policy	Cloud Armor 策略
+Cloud Armor Policies	Cloud Armor 策略
+Backend Service	后端服务
+Backend Services	后端服务
+Forwarding Rule	转发规则
+Forwarding Rules	转发规则
+SSL Policy	SSL 策略
+SSL Policies	SSL 策略
+Certificate Manager Certificate	Certificate Manager 证书
+Certificate Manager Certificates	Certificate Manager 证书
+CA Pool	CA 池
+CA Pools	CA 池
+Certificate Authority	证书颁发机构
+Certificate Authorities	证书颁发机构
+Cloud DNS Zone	Cloud DNS 区域
+Cloud DNS Zones	Cloud DNS 区域
+DNS Record Set	DNS 记录集
+DNS Record Sets	DNS 记录集
+BigQuery Dataset	BigQuery 数据集
+BigQuery Datasets	BigQuery 数据集
+BigQuery Table	BigQuery 表
+Tables	表
+Dataflow Job	Dataflow 作业
+Dataflow Jobs	Dataflow 作业
+Cloud Build Trigger	Cloud Build 触发器
+Cloud Build Triggers	Cloud Build 触发器
+Cloud Deploy Pipeline	Cloud Deploy 流水线
+Cloud Deploy Pipelines	Cloud Deploy 流水线
+Cloud Scheduler Job	Cloud Scheduler 作业
+Cloud Scheduler Jobs	Cloud Scheduler 作业
+Cloud Tasks Queue	Cloud Tasks 队列
+Cloud Tasks Queues	Cloud Tasks 队列
+Composer Environment	Composer 环境
+Composer Environments	Composer 环境
+Vertex AI Endpoint	Vertex AI 端点
+Vertex AI Endpoints	Vertex AI 端点
+Gemini Model	Gemini 模型
+Gemini Models	Gemini 模型
+Artifact Registry Repository	Artifact Registry 仓库
+Artifact Registry Repositories	Artifact Registry 仓库
+Service Account	服务账号
+Service Accounts	服务账号
+Secret Manager Secret	Secret Manager 密钥
+Secret Manager Secrets	Secret Manager 密钥
+KMS Key Ring	KMS 密钥环
+KMS Key Rings	KMS 密钥环
+Log Sink	日志接收器
+Log Sinks	日志接收器
+Alert Policy	告警策略
+Alert Policies	告警策略
+Server	服务器
+Servers	服务器
+Floating IP	浮动 IP
+Floating IPs	浮动 IP
+Primary IP	主 IP
+Primary IPs	主 IP
+SSH Key	SSH 密钥
+SSH Keys	SSH 密钥
+Placement Group	放置组
+Placement Groups	放置组
+DNS Zone	DNS 区域
+DNS Zones	DNS 区域
+Storage Boxs	Storage Box
+Kafka Cluster	Kafka 集群
+Kafka Clusters	Kafka 集群
+Topic	主题
+Topics	主题
+Consumer Group	消费者组
+Consumer Groups	消费者组
+Kubernetes Cluster	Kubernetes 集群
+Kubernetes Clusters	Kubernetes 集群
+Namespace	命名空间
+Namespaces	命名空间
+Node	节点
+Nodes	节点
+Pods	Pod
+Deployment	部署
+Deployments	部署
+Service	服务
+Services	服务
+StatefulSets	StatefulSet
+DaemonSets	DaemonSet
+Job	任务
+Jobs	任务
+CronJobs	CronJob
+Ingresses	Ingress
+ConfigMaps	ConfigMap
+Linodes	Linode
+Node Pool	节点池
+Node Pools	节点池
+Bucket	存储桶
+Buckets	存储桶
+Billing Account	计费账户
+Billing Accounts	计费账户
+Invoice	发票
+Invoices	发票
+Memcached Instance	Memcached 实例
+Memcached Instances	Memcached 实例
+MongoDB Database	MongoDB 数据库
+MongoDB Databases	MongoDB 数据库
+Organization	组织
+Organizations	组织
+Cluster	集群
+Clusters	集群
+Flex Cluster	Flex 集群
+Flex Clusters	Flex 集群
+Database User	数据库用户
+Database Users	数据库用户
+IP Access List Entry	IP 访问列表条目
+IP Access List	IP 访问列表
+Backup Snapshot	备份快照
+Backup Snapshots	备份快照
+Backup Policy	备份策略
+Backup Policies	备份策略
+Alert	告警
+Alerts	提醒
+Alert Configuration	告警配置
+Alert Configurations	告警配置
+Search Index	搜索索引
+Search Indexes	搜索索引
+Online Archive	在线归档
+Online Archives	在线归档
+Private Endpoint Service	私有端点服务
+Private Endpoint Services	私有端点服务
+MySQL Database	MySQL 数据库
+MySQL Databases	MySQL 数据库
+SQL Server Database	SQL Server 数据库
+SQL Server Databases	SQL Server 数据库
+Branch	分支
+Branches	分支
+Endpoint	终端节点
+Endpoints	终端节点
+Database	数据库
+Role	角色
+Roles	角色
+Data API	数据 API
+Data APIs	数据 API
+Credential	凭据
+Credentials	凭据
+Function	函数
+Functions	函数
+Auth	身份验证
+OAuth Provider	OAuth 提供方
+OAuth Providers	OAuth 提供方
+Trusted Domain	受信任域
+Trusted Domains	受信任域
+APM Application	APM 应用程序
+APM Applications	APM 应用程序
+Browser Application	浏览器应用程序
+Browser Applications	浏览器应用程序
+Host	主机
+Hosts	主机
+Synthetic Monitor	合成监控
+Synthetic Monitors	合成监控
+Dashboard	仪表盘
+Dashboards	仪表盘
+Workload	工作负载
+Workloads	工作负载
+Alert Condition	告警条件
+Alert Conditions	告警条件
+Customer	客户
+Customers	客户
+Billable Metric	可计费指标
+Billable Metrics	可计费指标
+Tenancy	租户
+Tenancies	租户
+Compartment	区间
+Compartments	区间
+Compute Instance	计算实例
+Compute Instances	计算实例
+Boot Volume	启动卷
+Boot Volumes	启动卷
+Block Volume	块存储卷
+Block Volumes	块存储卷
+VCNs	VCN
+Security List	安全列表
+Security Lists	安全列表
+Autonomous Databases	Autonomous Database
+OKE Cluster	OKE 集群
+OKE Clusters	OKE 集群
+Budget	预算
+Budgets	预算
+Budget Alert Rule	预算告警规则
+Budget Alert Rules	预算告警规则
+Managed Kubernetes	托管 Kubernetes
+Object Storage Bucket	对象存储 Bucket
+Object Storage Buckets	对象存储 Bucket
+Private Network	私有网络
+Private Networks	私有网络
+Gateway	网关
+Gateways	网关
+Public Cloud Load Balancer	Public Cloud 负载均衡器
+Public Cloud Load Balancers	Public Cloud 负载均衡器
+Volume Snapshot	卷快照
+Volume Snapshots	卷快照
+PostgreSQL Database	PostgreSQL 数据库
+PostgreSQL Databases	PostgreSQL 数据库
+Schemas	Schema
+Redis Instance	Redis 实例
+Redis Instances	Redis 实例
+Kapsule Cluster	Kapsule 集群
+Kapsule Clusters	Kapsule 集群
+Flexible IP	弹性 IP
+Flexible IPs	弹性 IP
+Serverless Container	无服务器容器
+Serverless Containers	无服务器容器
+Serverless Function	无服务器函数
+Serverless Functions	无服务器函数
+Registry Namespace	注册表命名空间
+Registry Namespaces	注册表命名空间
+Team	团队
+Teams	团队
+Release	发布
+Releases	发布版本
+Issue	问题
+Issues	问题
+Client Key (DSN)	客户端密钥（DSN）
+Client Keys (DSN)	客户端密钥（DSN）
+Monitor	监控器
+Monitors	监控器
+Cron Monitor	Cron 监控器
+Cron Monitors	Cron 监控器
+Uptime Monitor	可用性监控器
+Uptime Monitors	可用性监控器
+SSH Server	SSH 服务器
+SSH Servers	SSH 服务器
+Tailnets	Tailnet
+Device	设备
+Devices	设备
+User	用户
+Users	用户
+User invite	用户邀请
+User invites	用户邀请
+Key	密钥
+Keys	密钥
+Webhooks	Webhook
+Posture integration	安全状态集成
+Posture integrations	安全状态集成
+SQL Warehouse	SQL 仓库
+SQL Warehouses	SQL 仓库
+Pipeline	管道
+Pipelines	管道
+Cluster Policy	集群策略
+Cluster Policies	集群策略
+Node Type	节点类型
+Node Types	节点类型
+Workspace Object	工作区对象
+Workspace Objects	工作区对象
+Git Folder	Git 文件夹
+Git Folders	Git 文件夹
+AI/BI Dashboard	AI/BI 仪表盘
+AI/BI Dashboards	AI/BI 仪表盘
+SQL Query	SQL 查询
+SQL Queries	SQL 查询
+Catalog	目录
+Catalogs	目录
+Table	表
+Registered Model	已注册模型
+Registered Models	已注册模型
+Model Version	模型版本
+Model Versions	模型版本
+Model Serving Endpoint	模型服务端点
+Model Serving Endpoints	模型服务端点
+Vector Search Endpoint	向量搜索端点
+Vector Search Endpoints	向量搜索端点
+Vector Search Index	向量搜索索引
+Vector Search Indexes	向量搜索索引
+Secret Scope	密钥范围
+Secret Scopes	密钥范围
+Lakebase Project	Lakebase 项目
+Lakebase Projects	Lakebase 项目
+Lakebase Branch	Lakebase 分支
+Lakebase Branches	Lakebase 分支
+Account	账户
+Accounts	账户
+Warehouses	仓库
+Resource Monitor	资源监视器
+Resource Monitors	资源监视器
+Task	任务
+Tasks	任务
+Pipe	管道
+Pipes	管道
+Dynamic Table	动态表
+Dynamic Tables	动态表
+Build	构建
+Builds	构建
+Project Token	项目令牌
+Project Tokens	项目令牌
+Trust Relationship	信任关系
+Trust Relationships	信任关系
+Registry Image	镜像仓库镜像
+Registry Images	镜像仓库镜像
+GitHub Actions Repository	GitHub Actions 仓库
+GitHub Actions Repositories	GitHub Actions 仓库
+CKS Cluster	CKS 集群
+CKS Clusters	CKS 集群
+Instance Type	实例类型
+Instance Types	实例类型
+Object Storage Access Key	Object Storage 访问密钥
+Object Storage Access Keys	Object Storage 访问密钥
+Group	组
+Groups	组
+Database Instance	数据库实例
+Database Instances	数据库实例
+Location	位置
+Locations	位置
+API Token	API 令牌
+API Tokens	API 令牌
+Organization Member	组织成员
+Organization Members	组织成员
+Organization Invite	组织邀请
+Organization Invites	组织邀请
+Password	密码
+Passwords	密码
+Postgres Role	Postgres 角色
+Postgres Roles	Postgres 角色
+Deploy Request	部署请求
+Deploy Requests	部署请求
+Backup	备份
+Subscription	订阅
+Subscriptions	订阅
+Transit Gateways	Transit Gateway
+Private Service Connect Endpoint	Private Service Connect 端点
+Private Service Connect Endpoints	Private Service Connect 端点
+ACL Rule	ACL 规则
+ACL Rules	ACL 规则
+ACL Role	ACL 角色
+ACL Roles	ACL 角色
+ACL User	ACL 用户
+ACL Users	ACL 用户
+Cloud Account	云账户
+Cloud Accounts	云账户
+Resource Group	资源组
+Resource Groups	资源组
+Virtual Machine	虚拟机
+Virtual Machines	虚拟机
+Managed Disk	托管磁盘
+Managed Disks	托管磁盘
+Virtual Network	虚拟网络
+Virtual Networks	虚拟网络
+AKS Cluster	AKS 集群
+AKS Clusters	AKS 集群
+SQL Database	SQL 数据库
+SQL Databases	SQL 数据库
+Cosmos DB Account	Cosmos DB 账户
+Cosmos DB Accounts	Cosmos DB 账户
+Storage Account	存储帐户
+Storage Accounts	存储帐户
+Function App	函数应用
+Function Apps	函数应用
+App Services	App Service
+App Service Plan	App Service 计划
+App Service Plans	App Service 计划
+Container Instance	容器实例
+Container Instances	容器实例
+Key Vault	密钥保管库
+Key Vaults	密钥保管库
+Redis Cache	Redis 缓存
+Redis Caches	Redis 缓存
+Service Bus Namespace	Service Bus 命名空间
+Service Bus Namespaces	Service Bus 命名空间
+Private DNS Zone	私有 DNS 区域
+Private DNS Zones	私有 DNS 区域
+Network Security Group	网络安全组
+Network Security Groups	网络安全组
+Public IP Address	公共 IP 地址
+Public IP Addresses	公共 IP 地址
+PostgreSQL Flexible Server	PostgreSQL 灵活服务器
+PostgreSQL Flexible Servers	PostgreSQL 灵活服务器
+MySQL Flexible Server	MySQL 灵活服务器
+MySQL Flexible Servers	MySQL 灵活服务器
+Event Hub Namespace	Event Hub 命名空间
+Event Hub Namespaces	Event Hub 命名空间
+Application Gateways	Application Gateway
+Log Analytics Workspace	Log Analytics 工作区
+Log Analytics Workspaces	Log Analytics 工作区
+Managed Identity	托管标识
+Managed Identities	托管标识
+App Registration	应用注册
+App Registrations	应用注册
+Container Apps Environment	Container Apps 环境
+Container Apps Environments	Container Apps 环境
+Container Apps Job	Container Apps 作业
+Container Apps Jobs	Container Apps 作业
+Managed Rediss	Managed Redis
+AI Services Account	AI Services 账户
+AI Services Accounts	AI Services 账户
+Key Vault Key	Key Vault 密钥
+Key Vault Keys	Key Vault 密钥
+Front Door Profile	Front Door 配置文件
+Front Door Profiles	Front Door 配置文件
+Front Door Endpoint	Front Door 端点
+Front Door Endpoints	Front Door 端点
+Front Door Custom Domain	Front Door 自定义域名
+Front Door Custom Domains	Front Door 自定义域名
+Machine	机器
+Machines	机器
+IP Allocation	IP 分配
+IP Allocations	IP 分配
+Managed Postgress	Managed Postgres
+Copilot Seat	Copilot 席位
+Copilot Seats	Copilot 席位
+Larger Runner	大型运行器
+Larger Runners	大型运行器
+Self-Hosted Runner	自托管运行器
+Self-Hosted Runners	自托管运行器
+Actions Cache	Actions 缓存
+Actions Caches	Actions 缓存
+Cost Center	成本中心
+Cost Centers	成本中心
+Deploy Key	部署密钥
+Deploy Keys	部署密钥
+Member SSH Key	成员 SSH 密钥
+Member SSH Keys	成员 SSH 密钥
+Environment Variable	环境变量
+Environment Variables	环境变量
+Site	站点
+Sites	站点
+Deploy	部署
+Deploys	部署
+Form	表单
+Forms	表单
+Build Hook	构建钩子
+Build Hooks	构建钩子
+Deploy Notification	部署通知
+Deploy Notifications	部署通知
+Snippet	代码片段
+Snippets	代码片段
+Product Environment	产品环境
+Product Environments	产品环境
+Folder	文件夹
+Folders	文件夹
+Media Asset	媒体资源
+Media Assets	媒体资源
+Upload Preset	上传预设
+Upload Presets	上传预设
+Transformation	转换
+Transformations	转换
+Upload Mapping	上传映射
+Upload Mappings	上传映射
+Webhook Notification	Webhook 通知
+Webhook Notifications	Webhook 通知
+Context	上下文
+Contexts	上下文
+Context Variable	上下文变量
+Context Variables	上下文变量
+Project Variable	项目变量
+Project Variables	项目变量
+Schedule	计划
+Schedules	计划
+Runner Resource Class	运行器资源类
+Runner Resource Classes	运行器资源类
+API Key	API 密钥
+API Keys	API 密钥
+Member	成员
+Members	成员
+VMs	VM
+Disk	磁盘
+Disks	磁盘
+VPC Subnet	VPC 子网
+VPC Subnets	VPC 子网
+Reservation	预留
+Reservations	预留
+Model	模型
+Models	模型
+Environment	环境
+Environments	环境
+Training Project	训练项目
+Training Projects	训练项目
+Training Job	训练作业
+Training Jobs	训练作业
+OpenSearch Cluster	OpenSearch 集群
+OpenSearch Clusters	OpenSearch 集群
+Traffic Filter	流量过滤器
+Traffic Filters	流量过滤器
+Serverless Traffic Filter	无服务器流量过滤器
+Serverless Traffic Filters	无服务器流量过滤器
+Extension	扩展
+Extensions	扩展
+Message Batch	消息批次
+Message Batches	消息批次
+File	文件
+Files	文件
+Skill	技能
+Skills	技能
+Workspace	工作区
+Workspaces	工作区
+Workspace Member	工作区成员
+Workspace Members	工作区成员
+Invite	邀请
+Invites	邀请
+Rate Limit	速率限制
+Rate Limits	速率限制
+Cloud	云
+Clouds	云
+Compute Config	计算配置
+Compute Configs	计算配置列表
+Transcript	转录
+Transcripts	转录记录
+Voice Agents	Voice Agent
+Agent Session	代理会话
+Agent Sessions	代理会话
+Webhook Subscription	Webhook 订阅
+Webhook Subscriptions	Webhook 订阅
+LLM Gateway Model	LLM Gateway 模型
+LLM Gateway Models	LLM Gateway 模型
+Voice	语音
+Voices	语音
+Pronunciation Dictionary	发音词典
+Pronunciation Dictionaries	发音词典
+Phone Number	电话号码
+Phone Numbers	电话号码
+Dataset	数据集
+Datasets	数据集
+Fine-tuned Model	微调模型
+Fine-tuned Models	微调模型
+Embed Job	嵌入作业
+Embed Jobs	嵌入作业
+Batch	批处理
+Batches	批处理
+TCO Policy	TCO 策略
+TCO Policies	TCO 策略列表
+Parsing Rule Group	解析规则组
+Parsing Rule Groups	解析规则组列表
+Enrichment	富化
+Enrichments	富化
+Custom Enrichment	自定义富化
+Custom Enrichments	自定义富化
+Outbound Webhook	出站 Webhook
+Outbound Webhooks	出站 Webhook 列表
+Quota Rule	配额规则
+Quota Rules	配额规则列表
+Events2Metrics Rule	Events2Metrics 规则
+Events2Metrics Rules	Events2Metrics 规则列表
+Team Member	团队成员
+Team Members	团队成员
+Billing Group	账单组
+Billing Groups	账单组
+Member Group	成员组
+Member Groups	成员组
+Repository Blocklist	仓库屏蔽列表
+Repository Blocklists	仓库屏蔽列表
+Downtime	停机时段
+Downtimes	停机时段
+SLOs	SLO
+Synthetic Test	Synthetic 测试
+Synthetic Tests	Synthetic 测试
+Application Key	应用程序密钥
+Application Keys	应用密钥
+Balance	余额
+Balances	余额
+Agent Configuration	代理配置
+Agent Configurations	代理配置
+Agent Variable	代理变量
+Agent Variables	代理变量
+Purchase	购买
+Purchases	购买记录
+Distribution Credential	分发凭据
+Distribution Credentials	分发凭据
+Session	会话
+Sessions	会话
+Playbook	剧本
+Playbooks	剧本
+Knowledge Note	知识笔记
+Knowledge Notes	知识笔记
+Automation	自动化
+Automations	自动化
+History Item	历史记录项
+History Items	历史记录项
+Knowledge Base Document	知识库文档
+Knowledge Base Documents	知识库文档
+Service Version	服务版本
+Service Versions	服务版本
+Backend	后端
+Backends	后端
+Logging Endpoint	日志端点
+Logging Endpoints	日志端点
+Edge Dictionaries	Edge Dictionary
+KV Stores	KV Store
+Config Stores	Config Store
+Secret Stores	Secret Store
+TLS Certificate	TLS 证书
+TLS Certificates	TLS 证书
+TLS Subscription	TLS 订阅
+TLS Subscriptions	TLS 订阅
+Router	路由器
+Routers	路由器
+Deployed Model	已部署模型
+Deployed Models	已部署模型
+Fine-Tuning Job	微调任务
+Fine-Tuning Jobs	微调任务
+DPO Job	DPO 作业
+DPO Jobs	DPO 作业
+Quota	配额
+Quotas	配额
+Connector	连接器
+Connectors	连接器
+Flink Compute Pool	Flink 计算池
+Flink Compute Pools	Flink 计算池列表
+ksqlDB Cluster	ksqlDB 集群
+ksqlDB Clusters	ksqlDB 集群列表
+Schema Registries	Schema Registry 列表
+Private Network Connection	私有网络连接
+Private Network Connections	私有网络连接列表
+Encryption Key	加密密钥
+Encryption Keys	加密密钥
+Tuned Model	调优模型
+Tuned Models	调优模型
+Cached Content	已缓存内容
+Cached Contents	已缓存内容
+File Search Store	文件搜索存储
+File Search Stores	文件搜索存储
+File Search Document	文件搜索文档
+File Search Documents	文件搜索文档
+Transcription	转录
+Transcriptions	转录
+Live Session	实时会话
+Live Sessions	实时会话
+Stack	堆栈
+Stacks	堆栈
+Installed Plugin	已安装插件
+Installed Plugins	已安装插件
+Access Policy Token	访问策略令牌
+Access Policy Tokens	访问策略令牌
+Alert Rule	告警规则
+Alert Rules	告警规则
+Contact Point	联系点
+Contact Points	联系点
+Data Source	数据源
+Data Sources	数据源
+Synthetic Check	合成检查
+Synthetic Checks	合成检查
+Fine-Tuning	微调
+Fine-Tunings	微调
+Library	库
+Libraries	库
+Batch Job	批处理作业
+Batch Jobs	批处理作业
+Scheduled Function	计划函数
+Scheduled Functions	计划函数
+Fine-tuning Job	微调任务
+Fine-tuning Jobs	微调任务
+Vector Store	向量存储
+Vector Stores	向量存储
+Eval	评估
+Evals	评估
+Project API Key	项目 API 密钥
+Project API Keys	项目 API 密钥
+Project Member	项目成员
+Project Members	项目成员
+Project Service Account	项目服务账号
+Project Service Accounts	项目服务账号
+Project Rate Limit	项目速率限制
+Project Rate Limits	项目速率限制
+Spend Limit	支出限额
+Spend Limits	支出限额
+Spend Alert	支出告警
+Spend Alerts	支出告警
+Admin API Key	Admin API 密钥
+Admin API Keys	Admin API 密钥
+Model Endpoint	模型端点
+Model Endpoints	模型端点
+Provider	提供商
+Providers	提供商
+Guardrail	护栏
+Guardrails	护栏
+BYOK Credential	BYOK 凭据
+BYOK Credentials	BYOK 凭据
+Prediction	预测
+Predictions	预测
+Training	训练
+Trainings	训练
+Collection	集合
+Collections	集合
+Hardware	硬件
+Custom Vocabulary	自定义词汇表
+Custom Vocabularies	自定义词汇表
+Language Identification Job	语言识别作业
+Language Identification Jobs	语言识别作业
+Sentiment Analysis Job	情感分析作业
+Sentiment Analysis Jobs	情感分析作业
+Topic Extraction Job	主题提取作业
+Topic Extraction Jobs	主题提取作业
+Forced Alignment Job	强制对齐作业
+Forced Alignment Jobs	强制对齐作业
+Export Sink	导出接收器
+Export Sinks	导出接收器
+Nexus Endpoint	Nexus 端点
+Nexus Endpoints	Nexus 端点
+Connectivity Rule	连接规则
+Connectivity Rules	连接规则
+Dedicated Endpoint	专用终端节点
+Dedicated Endpoints	专用终端节点
+Managed Endpoint	托管端点
+Managed Endpoints	托管端点
+Fine-Tune	微调
+Fine-Tunes	微调
+Evaluation	评估
+Evaluations	评估
+GPU Cluster	GPU 集群
+GPU Clusters	GPU 集群
+Shared Volume	共享卷
+Shared Volumes	共享卷
+Collection Document	集合文档
+Collection Documents	集合文档
+Audit Event	审计事件
+Audit Events	审计事件
+Spending Limit	支出限额
+Spending Limits	支出限额
+Membership	成员身份
+Memberships	成员身份
+Invitation	邀请
+Invitations	邀请
+SSO Connection	SSO 连接
+SSO Connections	SSO 连接
+Directory	目录
+Directories	目录
+Directory User	目录用户
+Directory Users	目录用户
+Webhook Endpoint	Webhook 端点
+Webhook Endpoints	Webhook 端点
+Organization Domain	组织域名
+Organization Domains	组织域名
+Organization Role	组织角色
+Organization Roles	组织角色
+Permission	权限
+Permissions	权限
+Organization API Key	组织 API 密钥
+Organization API Keys	组织 API 密钥
+Feature Flag	功能标志
+Feature Flags	功能标志
+Subaccount	子账户
+Subaccounts	子账户
+Messaging Service	消息服务
+Messaging Services	消息服务
+Verify Service	Verify 服务
+Verify Services	Verify 服务
+TwiML App	TwiML 应用
+TwiML Apps	TwiML 应用
+Usage Trigger	用量触发器
+Usage Triggers	用量触发器
+Message Stream	消息流
+Message Streams	消息流
+Sending Domain	发信域名
+Sending Domains	发信域名
+Required DNS Record	所需 DNS 记录
+Required DNS Records	所需 DNS 记录
+Sender Signature	发件人签名
+Sender Signatures	发件人签名
+Template	模板
+Templates	模板
+Inbound Rule	入站规则
+Inbound Rules	入站规则
+Serverless Endpoint	Serverless 端点
+Serverless Endpoints	Serverless 端点
+Network Volume	网络卷
+Network Volumes	网络卷
+Container Registry Credential	容器镜像仓库凭据
+Container Registry Credentials	容器镜像仓库凭据
+Custom Domain	自定义域名
+Custom Domains	自定义域名
+Postgres Databases	Postgres 数据库
+Key Value	键值
+Key Value Instances	Key Value 实例
+Environment Group	环境组
+Environment Groups	环境组
+Group Variable	群组变量
+Group Variables	群组变量
+Blueprints	Blueprint
+Maintenance Run	维护运行
+Maintenance Runs	维护运行
+Connected Account	已连接账户
+Connected Accounts	已连接账户
+Event Destination	事件目标
+Event Destinations	事件目标
+Product	产品
+Products	产品
+Price	价格
+Prices	价格
+Billing Meter	计费计量器
+Billing Meters	计费计量器
+Payout	付款
+Payouts	付款
+Report Run	报告运行
+Report Runs	报告运行
+Sigma Query Run	Sigma 查询运行
+Sigma Query Runs	Sigma 查询运行
+Edge Functions	Edge Function
+Edge Function Secret	Edge Function 密钥
+Edge Function Secrets	Edge Function 密钥
+Storage Bucket	存储桶
+Storage Buckets	存储桶
+Read Replica	只读副本
+Read Replicas	只读副本
+SSO Provider	SSO 提供方
+SSO Providers	SSO 提供方
+Third-Party Auth	第三方认证
+Third-Party Auth Integrations	第三方认证集成
+JWT Signing Key	JWT 签名密钥
+JWT Signing Keys	JWT 签名密钥
+Bare Metal Server	裸金属服务器
+Bare Metal Servers	裸金属服务器
+Block Storage	块存储
+Block Storage Volumes	块存储卷
+Logical Database	逻辑数据库
+Logical Databases	逻辑数据库
+Firewall Group	防火墙组
+Firewall Groups	防火墙组
+Object Storage	对象存储
+Object Storage Subscriptions	对象存储订阅
+Startup Script	启动脚本
+Startup Scripts	启动脚本
+Email	电子邮件
+Emails	邮件
+Broadcast	群发
+Broadcasts	群发
+Segment	细分
+Segments	细分
+Contact	联系人
+Contacts	联系人
+Contact Property	联系人属性
+Contact Properties	联系人属性
+Suppression	抑制
+Suppressions	抑制规则
+OAuth Grant	OAuth 授权
+OAuth Grants	OAuth 授权
+Default Environment Variable	默认环境变量
+Default Environment Variables	默认环境变量
+Preview Deploy Key	预览部署密钥
+Preview Deploy Keys	预览部署密钥
+Log Stream	日志流
+Log Streams	日志流
+Usage Limit	用量限制
+Usage Limits	用量限制
+Custom Role	自定义角色
+Custom Roles	自定义角色
+Team Access Token	团队访问令牌
+Team Access Tokens	团队访问令牌
+Variable	变量
+Variables	变量
+Shared Variable	共享变量
+Shared Variables	共享变量
+TCP Proxy	TCP 代理
+TCP Proxys	TCP 代理
+Protected Branch	受保护分支
+Protected Branches	受保护分支
+Pipeline Schedule	流水线计划
+Pipeline Schedules	流水线计划
+Container Repository	容器仓库
+Container Repositories	容器仓库
+Package	包
+Packages	包
+Deploy Token	部署令牌
+Deploy Tokens	部署令牌
+Group Deploy Token	群组部署令牌
+Group Deploy Tokens	群组部署令牌
+Project Webhook	项目 Webhook
+Project Webhooks	项目 Webhook
+Group Webhook	群组 Webhook
+Group Webhooks	群组 Webhook
+Group Member	群组成员
+Group Members	群组成员
+Instance Snapshot	实例快照
+Instance Snapshots	实例快照
+Database Backup	数据库备份
+Database Backups	数据库备份
+Object Stores	Object Store
+Object Store Credential	Object Store 凭据
+Object Store Credentials	Object Store 凭据
+Process Type	进程类型
+Process Types	进程类型
+Dynos	Dyno
+Config Var	配置变量
+Config Vars	配置变量
+Add-on	附加组件
+Add-ons	附加组件
+Log Drain	日志流
+Log Drains	日志流
+Pipeline App	流水线应用
+Pipeline Apps	流水线应用
+Review App	评审应用
+Review Apps	评审应用
+Private Spaces	Private Space
+Escalation Policy	升级策略
+Escalation Policies	升级策略
+Incident	事件
+Incidents	事故
+Maintenance Window	维护窗口
+Maintenance Windows	维护窗口
+Business Service	业务服务
+Business Services	业务服务
+Event Orchestration	事件编排
+Event Orchestrations	事件编排
+Repository	仓库
+Repositories	仓库
+Repository Variable	仓库变量
+Repository Variables	仓库变量
+Workspace Variable	工作区变量
+Workspace Variables	工作区变量
+Deployment Variable	部署变量
+Deployment Variables	部署变量
+Branch Restriction	分支限制
+Branch Restrictions	分支限制
+Repository Webhook	仓库 Webhook
+Repository Webhooks	仓库 Webhook
+Workspace Webhook	工作区 Webhook
+Workspace Webhooks	工作区 Webhook
+Project Deploy Key	项目部署密钥
+Project Deploy Keys	项目部署密钥
+Pipeline Cache	流水线缓存
+Pipeline Caches	流水线缓存
+SQL User	SQL 用户
+SQL Users	SQL 用户
+Allowlist Entry	允许列表条目
+IP Allowlist	IP 允许列表
+Restore Job	恢复作业
+Restore Jobs	恢复作业
+Log Export	日志导出
+Log Exports	日志导出
+Metric Export	指标导出
+Metric Exports	指标导出
+Blackout Window	屏蔽窗口
+Blackout Windows	屏蔽窗口
+Egress Rule	出站规则
+Egress Rules	出站规则
+Addon	附加组件
+Addons	附加组件
+Secret Group	密钥组
+Secret Groups	密钥组
+Subdomain	子域名
+Subdomains	子域名
+BYOC Cluster	BYOC 集群
+BYOC Clusters	BYOC 集群
+Storage	存储
+Storages	存储
+Node Group	节点组
+Node Groups	节点组
+Object Storage User	对象存储用户
+Object Storage Users	对象存储用户
+Escalation	升级
+Escalations	升级
+Alert Source	告警来源
+Alert Sources	告警来源
+Alert Route	告警路由
+Alert Routes	告警路由
+Escalation Path	升级路径
+Escalation Paths	升级路径
+Severity	严重程度
+Severities	严重级别
+Incident Status	事件状态
+Incident Statuses	事件状态
+Catalog Type	目录类型
+Catalog Types	目录类型
+Status Page	状态页
+Status Pages	状态页
+Authenticated Domain	已认证域名
+Authenticated Domains	已认证域名
+Link Branding	链接品牌
+Link Brandings	链接品牌
+Reverse DNS	反向 DNS
+Reverse DNSs	反向 DNS
+Dedicated IP	专用 IP
+Dedicated IPs	专用 IP
+IP Pool	IP 池
+IP Pools	IP 池
+Subuser	子用户
+Subusers	子用户
+Event Webhook	事件 Webhook
+Event Webhooks	事件 Webhook
+Inbound Parse	入站解析
+Inbound Parses	入站解析
+Unsubscribe Group	退订组
+Unsubscribe Groups	退订组
+Verified Sender	已验证的发件人
+Verified Senders	已验证的发件人
+Filesystem	文件系统
+Filesystems	文件系统
+Firewall Ruleset	防火墙规则集
+Firewall Rulesets	防火墙规则集
+Global Firewall Rules	全局防火墙规则
+Redis Database	Redis 数据库
+Redis Databases	Redis 数据库
+Vector Index	向量索引
+Vector Indexs	向量索引
+Search Indexs	搜索索引
+QStash Accounts	QStash 账户
+URL Group	URL 组
+URL Groups	URL 组
+Domain Webhook	域名 Webhook
+Domain Webhooks	域名 Webhook
+Account Webhook	账户 Webhook
+Account Webhooks	账户 Webhook
+Route	路由
+Routes	路由
+Mailing List	邮件列表
+Mailing Lists	邮件列表
+SMTP Credential	SMTP 凭据
+SMTP Credentials	SMTP 凭据
+IP Address	IP 地址
+IP Addresss	IP 地址
+Tag	标签
+Tags	标签
+Read Replica Set	只读副本集
+Read Replica Sets	只读副本集
+Exporter	导出器
+Exporters	导出器
+IP Allow List	IP 允许列表
+IP Allow Lists	IP 允许列表
+SKS Cluster	SKS 集群
+SKS Clusters	SKS 集群
+SKS Node Pool	SKS 节点池
+SKS Node Pools	SKS 节点池
+Network Load Balancers	Network Load Balancer
+Instance Pool	实例池
+Instance Pools	实例池
+DNS Domain	DNS 域名
+DNS Domains	DNS 域名
+Anti-Affinity Group	反亲和性组
+Anti-Affinity Groups	反亲和性组
+ECS Instance	ECS 实例
+ECS Instances	ECS 实例
+vSwitchs	vSwitch
+OSS Bucket	OSS 存储桶
+OSS Buckets	OSS 存储桶
+ACK Cluster	ACK 集群
+ACK Clusters	ACK 集群
+RAM User	RAM 用户
+RAM Users	RAM 用户
+Index	索引
+Indexes	索引
+Backup Schedule	备份计划
+Backup Schedules	备份计划
+Assistants	Assistant
+Workergroup	Worker 组
+Workergroups	Worker 组
+Service User	服务用户
+Service Users	服务用户
+Connection Pool	连接池
+Connection Pools	连接池
+Kafka Topic	Kafka 主题
+Kafka Topics	Kafka 主题
+Kafka ACLs	Kafka ACL
+Kafka Connector	Kafka 连接器
+Kafka Connectors	Kafka 连接器
+Schema Subject	Schema 主题
+Schema Subjects	Schema 主题
+Service Integration	服务集成
+Service Integrations	服务集成
+Project VPC	项目 VPC
+Project VPCs	项目 VPC
+Lifecycle Rule	生命周期规则
+Lifecycle Rules	生命周期规则
+CORS Rule	CORS 规则
+CORS Rules	CORS 规则
+Replication Rule	复制规则
+Replication Rules	复制规则
+Event Notification	事件通知
+Event Notifications	事件通知
+Shared Drive	共享磁盘
+Shared Drives	共享磁盘
+Custom Template	自定义模板
+Custom Templates	自定义模板
+Public IP	公共 IP
+Public IPs	公共 IP
+Region	区域
+Regions	区域
+Keyspace	键空间
+Keyspaces	键空间
+Access List Entry	访问列表条目
+Access List Entries	访问列表条目
+CDC Table	CDC 表
+CDC Tables	CDC 表
+Private Endpoint	私有端点
+Private Endpoints	私有端点
+PCU Group	PCU 组
+PCU Groups	PCU 组
+Streaming Tenant	流租户
+Streaming Tenants	流租户
+Application Token	应用令牌
+Application Tokens	应用令牌
+Database API Key	数据库 API 密钥
+Database API Keys	数据库 API 密钥
+Backup Restore	备份恢复
+Backup Restores	备份恢复
+Hybrid Cloud Environment	混合云环境
+Hybrid Cloud Environments	混合云环境
+Column	列
+Columns	列
+Derived Column	派生列
+Derived Columns	派生列
+Burn Alert	消耗告警
+Burn Alerts	消耗告警
+Board	看板
+Boards	看板
+Board View	看板视图
+Board Views	看板视图
+Marker	标记
+Markers	标记
+Marker Setting	标记设置
+Marker Settings	标记设置
+Saved Query	已保存的查询
+Saved Queries	已保存的查询
+Recipient	收件人
+Recipients	接收人
+Signal	信号
+Signals	信号
+Worker Pool	Worker 池
+Worker Pools	Worker 池
+Code Engine Project	Code Engine 项目
+Code Engine Projects	Code Engine 项目
+Code Engine App	Code Engine 应用
+Code Engine Apps	Code Engine 应用
+Service Instance	服务实例
+Service Instances	服务实例
+Process Group	进程组
+Process Groups	进程组
+Web Application	Web 应用
+Web Applications	Web 应用
+Problem	问题
+Problems	问题
+Alerting Profile	告警配置文件
+Alerting Profiles	告警配置文件
+Sub-Account	子账户
+Sub-Accounts	子账户
+Tenant	租户
+Tenants	租户
+Alias	别名
+Aliases	别名
+MinIO Server	MinIO 服务器
+MinIO Servers	MinIO 服务器
+Scope	范围
+Scopes	范围
+Database Credential	数据库凭据
+Database Credentials	数据库凭据
+Allowed CIDR	允许的 CIDR
+Allowed CIDRs	允许的 CIDR
+XDCR Replication	XDCR 复制
+XDCR Replications	XDCR 复制
+Network Peer	网络对等端
+Network Peers	网络对等端
+Field	字段
+Fields	字段
+Virtual Field	虚拟字段
+Virtual Fields	虚拟字段
+Notifier	通知器
+Notifiers	通知器
+View	查看
+Views	视图
+Annotation	注解
+Annotations	注释
+A/B Test	A/B 测试
+A/B Tests	A/B 测试
+Crawler	爬虫
+Crawlers	爬虫
+Detector	检测器
+Detectors	检测器
+Muting Rule	静音规则
+Muting Rules	静音规则
+Dashboard Group	仪表盘组
+Dashboard Groups	仪表盘组
+Chart	图表
+Charts	图表
+Integration	集成
+Integrations	集成
+Access Token	访问令牌
+Access Tokens	访问令牌
+Agent Token	Agent 令牌
+Agent Tokens	Agent 令牌
+Cluster Secret	集群密钥
+Cluster Secrets	集群密钥
+Pipeline Template	流水线模板
+Pipeline Templates	流水线模板
+Test Suite	测试套件
+Test Suites	测试套件
+Flaky Test	不稳定测试
+Flaky Tests	不稳定测试
+Check	检查
+Checks	检查
+Notification Rule	通知规则
+Notification Rules	通知规则
+Notification Endpoint	通知端点
+Notification Endpoints	通知端点
+Telegraf Configuration	Telegraf 配置
+Telegraf Configurations	Telegraf 配置
+Dedicated Database	专用数据库
+Dedicated Databases	专用数据库
+Dedicated Database Token	专用数据库令牌
+Dedicated Database Tokens	专用数据库令牌
+Pull Zone	拉取区域
+Pull Zones	拉取区域
+Hostname	主机名
+Hostnames	主机名
+Edge Rule	边缘规则
+Edge Rules	边缘规则
+Storage Zone	存储区
+Storage Zones	存储区
+Stream Library	Stream 库
+Stream Librarys	Stream 库
+Edge Scripts	Edge Script
+Magic Containers App	Magic Containers 应用
+Magic Containers Apps	Magic Containers 应用
+Platform	平台
+Platforms	平台
+Build Run	构建运行
+Build Runs	构建运行
+Xray Watchs	Xray Watch
+Xray Policy	Xray 策略
+Xray Policies	Xray 策略
+Xray Violation	Xray 违规
+Xray Violations	Xray 违规
+Dynamic Secret	动态密钥
+Dynamic Secrets	动态密钥
+Secret Sync	密钥同步
+Secret Syncs	密钥同步
+Machine Identity	机器身份
+Machine Identities	机器身份
+Monitor Group	监控项组
+Monitor Groups	监控项组
+Heartbeat	心跳
+Heartbeats	心跳
+Heartbeat Group	心跳组
+Heartbeat Groups	心跳组
+Status Page Section	状态页分区
+Status Page Sections	状态页分区
+Status Page Resource	状态页资源
+Status Page Resources	状态页资源
+Status Report	状态报告
+Status Reports	状态报告
+On-Call Calendar	值班日历
+On-Call Calendars	值班日历
+Escalation Policys	升级策略
+Source	来源
+Sources	来源
+Source Group	源组
+Source Groups	源组
+Telemetry Alert	Telemetry 告警
+Telemetry Alerts	Telemetry 告警
+Rollup Rule	汇总规则
+Rollup Rules	汇总规则
+Drop Rule	丢弃规则
+Drop Rules	丢弃规则
+Recording Rule	记录规则
+Recording Rules	记录规则
+Personal Access Token	个人访问令牌
+Personal Access Tokens	个人访问令牌
+Organization Access Token	组织访问令牌
+Organization Access Tokens	组织访问令牌
+Experiment	实验
+Experiments	实验
+Cohort	用户群
+Cohorts	用户群
+Insight	洞察
+Insights	洞察
+Action	操作
+Actions	操作
+Destination	目标
+Destinations	目标
+Batch Export	批量导出
+Batch Exports	批量导出
+Run	运行
+Runs	运行次数
+State Output	状态输出
+State Outputs	状态输出
+Variable Set	变量集
+Variable Sets	变量集
+Variable Set Variable	变量集变量
+Variable Set Variables	变量集变量
+Agent Pool	Agent 池
+Agent Pools	Agent 池
+Policy Set	策略集
+Policy Sets	策略集
+Run Task	运行任务
+Run Tasks	运行任务
+Registry Module	注册表模块
+Registry Modules	注册表模块
+Registry Provider	注册表提供方
+Registry Providers	注册表提供方
+Okta Org	Okta 组织
+Okta Orgs	Okta 组织
+Authorization Server	授权服务器
+Authorization Servers	授权服务器
+Policy	策略
+Policies	策略
+Network Zone	网络区域
+Network Zones	网络区域
+Event Hook	事件钩子
+Event Hooks	事件钩子
+Trusted Origin	受信任的来源
+Trusted Origins	受信任的来源
+Check Group	检查组
+Check Groups	检查组
+Alert Channel	告警渠道
+Alert Channels	告警渠道
+Private Location	私有位置
+Private Locations	私有位置
+Inference Endpoint	推理端点
+Inference Endpoints	推理端点
+Space	空间
+Spaces	空间
+Scheduled Job	计划作业
+Scheduled Jobs	计划作业
+Inference Provider Model	推理提供方模型
+Inference Provider Models	推理提供方模型
+Member Access Token	成员访问令牌
+Member Access Tokens	成员访问令牌
+Backup Job	备份作业
+Backup Jobs	备份作业
+Pool	池
+Pools	池
+HA Resource	HA 资源
+HA Resources	HA 资源
+HA Rule	HA 规则
+HA Rules	HA 规则
+Firewall Rule	防火墙规则
+Firewall Rules	防火墙规则
+Firewall Alias	防火墙别名
+Firewall Aliases	防火墙别名
+IP Set	IP 集
+IP Sets	IP 集
+Secrets Engine	密钥引擎
+Secrets Engines	密钥引擎
+KV Secret	KV 密钥
+KV Secrets	KV 密钥
+Auth Method	认证方式
+Auth Methods	认证方式
+PKI Role	PKI 角色
+PKI Roles	PKI 角色
+PKI Certificate	PKI 证书
+PKI Certificates	PKI 证书
+Transit Key	Transit 密钥
+Transit Keys	Transit 密钥
+Lease	租约
+Leases	租约
+Token	令牌
+Tokens	令牌
+Audit Device	审计设备
+Audit Devices	审计设备
+APIs	API
+Stack Output	堆栈输出
+Stack Outputs	堆栈输出
+Organization Token	组织令牌
+Organization Tokens	组织令牌
+Policy Pack	策略包
+Policy Packs	策略包
+Policy Group	策略组
+Policy Groups	策略组
+vCenter Servers	vCenter Server
+Datacenter	数据中心
+Datacenters	数据中心
+ESXi Host	ESXi 主机
+ESXi Hosts	ESXi 主机
+Datastore	数据存储
+Datastores	数据存储
+Resource Pool	资源池
+Resource Pools	资源池
+Content Library	内容库
+Content Libraries	内容库
+Library Item	库项目
+Library Items	库项目
+Tag Category	标签类别
+Tag Categories	标签类别
+Customization Spec	自定义规范
+Customization Specs	自定义规范
+JWT Template	JWT 模板
+JWT Templates	JWT 模板
+OAuth Application	OAuth 应用
+OAuth Applications	OAuth 应用
+Enterprise Connection	企业连接
+Enterprise Connections	企业连接
+Allowlist	允许列表
+Blocklist Entry	阻止列表条目
+Blocklist	阻止列表
+Redirect URL	重定向 URL
+Redirect URLs	重定向 URL
+Sonar Model	Sonar 模型
+Sonar Models	Sonar 模型
+Agent API Model	Agent API 模型
+Agent API Models	Agent API 模型
+Router Model	路由器模型
+Router Models	路由器模型
+Workplace	工作场所
+Workplaces	工作场所
+Config	配置
+Configs	配置
+Service Token	服务令牌
+Service Tokens	服务令牌
+Secrets Sync	密钥同步
+Secrets Syncs	密钥同步
+Service Account Token	服务账号令牌
+Service Account Tokens	服务账户令牌
+Serverless App	Serverless 应用
+Serverless Apps	Serverless 应用
+Module	模块
+Modules	模块
+Flavor	规格
+Flavors	Flavor
+Key Pair	密钥对
+Key Pairs	密钥对
+Volume Backup	卷备份
+Volume Backups	卷备份
+Security Group Rule	安全组规则
+Security Group Rules	安全组规则
+Listener	监听器
+Listeners	监听器
+Record Set	记录集
+Record Sets	记录集
+Virtual Host	虚拟主机
+Virtual Hosts	虚拟主机
+Exchange	交换机
+Exchanges	交换机
+Binding	绑定
+Bindings	绑定
+Operator Policy	运维策略
+Operator Policies	运维策略
+Topic Permission	主题权限
+Topic Permissions	主题权限
+Connection	连接
+Connections	连接
+Channel	频道
+Channels	频道
+Shovels	Shovel
+Federation Upstream	联邦上游
+Federation Upstreams	联邦上游
+Scrape Pool	抓取池
+Scrape Pools	抓取池
+Target	目标
+Targets	目标
+Rule Group	规则组
+Rule Groups	规则组
+Rule	规则
+Rules	规则
+Alertmanagers	Alertmanager
+Silence	静默
+Silences	静默
+Notified Alert	已通知的告警
+Notified Alerts	已通知的告警
+Receiver	接收器
+Receivers	接收器
+Allocation	分配
+Allocations	分配
+ACL Policy	ACL 策略
+ACL Policies	ACL 策略
+ACL Token	ACL 令牌
+ACL Tokens	ACL 令牌
+CSI Plugin	CSI 插件
+CSI Plugins	CSI 插件
+Intentions	Intention
+Config Entry	配置条目
+Config Entries	配置条目
+Peering	对等互联
+Peerings	对等互联
+Admin Partition	管理分区
+Admin Partitions	管理分区
+Peer	对等端
+Peers	对等端
+Stream	流
+Streams	流
+Consumer	消费者
+Consumers	消费者
+Key-Value Bucket	键值存储桶
+Key-Value Buckets	键值存储桶
+Sandbox	沙箱
+Sandboxes	沙箱
+Saved Snapshot	已保存快照
+Saved Snapshots	已保存快照
+Member since {value}	加入于 {value}
+Last sign-in {value}	上次登录 {value}
+of {value}	/ {value}
+range {value}	范围 {value}
+Forecast {value}	预测 {value}
+{value} used	{value} 已使用

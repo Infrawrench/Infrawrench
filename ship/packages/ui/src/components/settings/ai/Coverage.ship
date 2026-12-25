@@ -1,0 +1,126 @@
+import { max } from "std/math"
+import { textOr, countLabel } from "../../records"
+import { costAmount } from "../../charts/values"
+import { inputStyle } from "../styles"
+import { aiCoverage, matchRate, statsQuery } from "./model"
+
+func CoverageTable(rows: Json[], sources: bool) {
+    columns := sources ? ["Source","Requests","Matched","Ambiguous","Unmatched","Bill covered"] : ["Provider","Billed","Attributed","Unattributed"]
+    return (
+        <div class="overflow-x-auto">
+            <div class="w-full min-w-[590px] flex flex-col text-sm" role="table" ariaLabel={sources ? "Source match rate" : "Provider coverage"}>
+                <div role="row" class="flex items-center gap-3 py-1 text-xs text-on-surface-muted">
+                    {columns.map((column,i) => (
+                        <span role="columnheader" class={i == 0 ? "flex-1" : sources ? "text-right w-[86px]" : "text-right w-32"}>{column}</span>
+                    ))}
+                </div>
+                {rows.map((row) => (
+                    <div role="row" class="flex items-center gap-3 border-t border-border py-1.5">
+                        {sources ? (
+                            <div role="cell" class="flex flex-col flex-1 min-w-0">
+                                <span class="truncate">{row.text("name")}</span>
+                                {row.num("degradedDays") + row.num("truncatedDays") > 0 ? (
+                                    <span class="text-xs text-warning">{"partial on " + (row.num("degradedDays") + row.num("truncatedDays")) + " days"}</span>
+                                ) : null}
+                            </div>
+                        ) : <span role="cell" class="flex-1 truncate">{row.text("provider")}</span>}
+                        {sources ? (
+                            ["requests","matchedRequests","ambiguousRequests","unmatchedRequests","coveragePercent"].map((field) => (
+                                <span role="cell" class="w-[86px] text-right">{field == "matchedRequests" ? matchRate(row) : field == "coveragePercent" ? aiCoverage(row.get(field)) : countLabel(row.num(field))}</span>
+                            ))
+                        ) : (
+                            ["billedAmount","attributedAmount","unattributedAmount"].map((field) => (
+                                <span role="cell" class="w-32 text-right">{costAmount(row.num(field),row.text("currency"))}</span>
+                            ))
+                        )}
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+func CallerSpend(dimensions: Json[], spend: Json, selected: string, change: (value: string) => void) {
+    rows := spend.rows("rows")
+    var largest = 0
+    for row in rows { largest = max(largest,row.num("amount")) }
+    return (
+        <div class="flex flex-col gap-2 mt-2">
+            <div class="flex items-center justify-between gap-3">
+                <h3 class="text-sm font-semibold">AI spend by caller</h3>
+                <select id="ai-dimension" ariaLabel="Dimension" value={selected} class={inputStyle() + " w-48"}
+                    onChange={(v: string) => { if selected != v { change(v) } }}>
+                    {dimensions.map((d) => (<option value={d.text("key")}>{d.text("label")}</option>))}
+                </select>
+            </div>
+            {spend.text("error") != "" ? <p role="alert" class="text-xs text-danger whitespace-normal">{spend.text("error")}</p>
+                : rows.length == 0 ? <p class="text-sm text-on-surface-muted">No attributed spend in this range.</p> : (
+                <div class="flex flex-col gap-1.5">
+                    {rows.map((row) => (
+                        <div class="flex flex-col text-sm">
+                            <div class="flex items-center justify-between gap-3">
+                                <span class="truncate">{textOr(row.text("value"),"(no value)")}</span>
+                                <span class="shrink-0">{costAmount(row.num("amount"),row.text("currency"))}</span>
+                            </div>
+                            <div class="h-1.5 bg-surface-overlay rounded">
+                                <div class="h-1.5 bg-accent rounded" percentWidth={largest > 0 ? max(1,row.num("amount") / largest * 100) : 0} />
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            )}
+            <p class="text-xs text-on-surface-faint whitespace-normal">For a time series, group a cost report by the tag key <code>{spend.text("tagKey")}</code>.</p>
+        </div>
+    )
+}
+
+export func AiCoverage(scope: string, refreshed: number, stats: Json, dimensions: Json, spend: Json, query: (path: string) => void) {
+    var period = "30"
+    var owner = ""
+    var updated = 0
+    var dimension = ""
+    first := dimensions.get("dimensions").at(0).text("key")
+    if owner != scope {
+        owner = scope; period = "30"; dimension = first; updated = refreshed
+    } else if updated != refreshed {
+        updated = refreshed
+        var current = false
+        for row in dimensions.rows("dimensions") { if row.text("key") == dimension { current = true } }
+        if !current { dimension = first }
+        query(statsQuery(period,""))
+        if dimension != "" { query(statsQuery(period,dimension)) }
+    }
+    return (
+        <div class="rounded-xl border border-border p-5 flex flex-col gap-3">
+            <div class="flex items-start gap-4">
+                <div class="flex flex-1 min-w-0 flex-col gap-1">
+                    <h2 class="text-sm font-semibold">Match rate and coverage</h2>
+                    <p class="text-xs text-on-surface-muted whitespace-normal">Ambiguous requests matched several models and were split by billed amount. Unmatched ones have no billed line (provider not connected, or the bill doesn’t name the model).</p>
+                </div>
+                <select id="ai-range" ariaLabel="Range" class={inputStyle() + " w-80"} value={period} onChange={(v: string) => {
+                    if v != period {
+                        period = v
+                        query(statsQuery(v,""))
+                        if dimension != "" { query(statsQuery(v,dimension)) }
+                    }
+                }}>
+                    {["7","30","90"].map((days) => (<option value={days}>{"Last " + days + " days"}</option>))}
+                </select>
+            </div>
+            {stats.text("error") != "" ? <p class="text-xs text-danger whitespace-normal" role="alert">{stats.text("error")}</p> : (
+                <div class="flex flex-col gap-4">
+                    {stats.rows("sources").length > 0 ? <CoverageTable rows={stats.rows("sources")} sources={true} /> : null}
+                    {stats.rows("providers").length == 0 ? (
+                        <p class="text-sm text-on-surface-muted whitespace-normal">No AI spend has been attributed in this range yet. Attribution runs after each source collection and each cost collection.</p>
+                    ) : <CoverageTable rows={stats.rows("providers")} sources={false} />}
+                </div>
+            )}
+            {dimensions.rows("dimensions").length > 0 ? (
+                <CallerSpend dimensions={dimensions.rows("dimensions")} spend={spend} selected={dimension} change={(v: string) => {
+                    dimension = v
+                    query(statsQuery(period,v))
+                }} />
+            ) : null}
+        </div>
+    )
+}

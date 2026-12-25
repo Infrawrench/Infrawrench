@@ -1,0 +1,263 @@
+import { readJson } from "std/json"
+import { trim, len } from "std/str"
+import { round } from "std/math"
+import { dateLabel, externalLink, invalid, nullable, textOr } from "../records"
+
+func limits() Json {
+    return Json {
+        nameMaxLength: 120, descriptionMaxLength: 2000, maxSteps: 60, stepTitleMaxLength: 200,
+        stepBodyMaxLength: 8000, maxResourceTypes: 40, noteMaxLength: 4000, summaryMaxLength: 8000
+    }
+}
+
+func checkStep(step: Json, position: number, rules: Json) string {
+    prefix := "Step " + position
+    title := trim(step.text("title"))
+    if title == "" { return prefix + " needs a title." }
+    if len(title) > rules.num("stepTitleMaxLength") {
+        return prefix + "'s title must be " + rules.text("stepTitleMaxLength") + " characters or fewer."
+    }
+    if len(step.text("body")) > rules.num("stepBodyMaxLength") {
+        return prefix + " is too long (" + rules.text("stepBodyMaxLength") + " characters maximum)."
+    }
+    kind := step.text("kind")
+    if kind == "workflow" && step.text("workflowId") == "" { return prefix + " runs a workflow, so it needs one selected." }
+    if kind == "link" {
+        link := trim(step.text("url"))
+        if link == "" { return prefix + " is a link, so it needs a URL." }
+        if externalLink(link) == "" { return prefix + "'s URL must be an https:// address." }
+    }
+    if kind != "manual" && kind != "link" && kind != "workflow" { return prefix + " needs a valid type." }
+    return ""
+}
+
+export func prepareBook(raw: string) string {
+    draft := readJson(raw)
+    rules := limits()
+    name := trim(draft.text("name"))
+    if name == "" { return invalid("A name is required.") }
+    if len(name) > rules.num("nameMaxLength") { return invalid("Name must be " + rules.text("nameMaxLength") + " characters or fewer.") }
+    description := nullable(draft.text("description"))
+    if len(description.asText()) > rules.num("descriptionMaxLength") {
+        return invalid("Description must be " + rules.text("descriptionMaxLength") + " characters or fewer.")
+    }
+    resourceTypeIds := draft.rows("resourceTypeIds")
+    if resourceTypeIds.length > rules.num("maxResourceTypes") {
+        return invalid("A runbook may name at most " + rules.text("maxResourceTypes") + " resource types.")
+    }
+    tagKey := nullable(draft.text("tagKey"))
+    tagValue := nullable(draft.text("tagValue"))
+    if tagValue.present() && !tagKey.present() { return invalid("A tag value needs a tag key.") }
+    if draft.rows("steps").length > rules.num("maxSteps") { return invalid("A runbook may have at most " + rules.text("maxSteps") + " steps.") }
+    var steps: Json[] = []
+    for entry in draft.rows("steps") {
+        problem := checkStep(entry,steps.length+1,rules)
+        if problem != "" { return invalid(problem) }
+        kind := entry.text("kind")
+        var step = Json { kind, title: entry.text("title"), body: entry.text("body") }
+        if entry.text("id") != "" { step = step.set("id",entry.get("id")) }
+        if kind == "link" { step = step.set("url",trim(entry.text("url"))) }
+        if kind == "workflow" { step = step.set("workflowId",entry.text("workflowId")) }
+        steps.push(step)
+    }
+    enabled := !draft.get("enabled").present() || draft.flag("enabled")
+    return Json { payload: Json { name, description, steps, resourceTypeIds, tagKey, tagValue, enabled } }.encode()
+}
+
+func progress(row: Json) Json {
+    var done = 0
+    var failed = 0
+    var skipped = 0
+    var next = ""
+    steps := row.rows("steps")
+    for step in steps {
+        status := step.text("status")
+        if status == "done" { done++ }
+        if status == "failed" { failed++ }
+        if status == "skipped" { skipped++ }
+        if status == "pending" && next == "" && row.text("status") == "running" { next = step.text("title") }
+    }
+    settled := done + failed + skipped
+    percent := steps.length == 0 ? 0 : round(settled / steps.length * 100)
+    summary := "" + done + " done, " + (steps.length-settled) + " pending"
+    summaryLine := summary + (skipped > 0 ? " · " + skipped + " skipped" : "") + (failed > 0 ? " · " + failed + " failed" : "")
+    who := row.text("startedByName")
+    started := "Started" + (who == "" ? "" : " by " + who) + " " + dateLabel(row.text("startedAt"),"instant")
+    return row.merge(Json { summaryLine, percent, failed, next, started })
+}
+
+func describe(book: Json, names: Json) Json {
+    history := book.num("runCount") > 0 ? "Run " + book.text("runCount") + " times, last " + dateLabel(book.text("lastRunAt"),"date") : "Never run"
+    var preview: Json[] = []
+    for step in book.rows("steps") {
+        id := step.text("workflowId")
+        label := step.text("kind") == "workflow" ? "Workflow" + (id == "" ? "" : ": " + textOr(names.text(id),id)) : step.text("kind") == "link" ? "Link" : "Manual"
+        preview.push(step.set("label",label))
+    }
+    return book.merge(Json { history, preview })
+}
+
+export func runbookTable(raw: string, history: string, workflows: string) string {
+    var names = Json {}
+    var choices: Json[] = []
+    for item in readJson(workflows).list() {
+        choices.push(Json { id: item.get("id"), name: item.get("name") })
+        names = names.set(item.text("id"),item.get("name"))
+    }
+    var books: Json[] = []
+    for book in readJson(raw).rows("runbooks") { books.push(describe(book,names)) }
+    var runs: Json[] = []
+    var live = 0
+    for row in readJson(history).rows("runs") {
+        if row.text("status") == "running" { live++ }
+        runs.push(progress(row))
+    }
+    draft := Json { name: "", description: "", tagKey: "", tagValue: "", resourceTypeIds: readJson("[]"), steps: readJson("[]"), enabled: true }
+    return Json { limits: limits(), choices, draft, books, runs, live }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func runbook_inputs_preserve_step_identity_discard_inactive_fields_and_validate_links() {
+        runbooks := Json {
+            runbooks: [
+                Json {
+                    id: "20000000-0000-4000-8000-000000000026",
+                    name: "Fail over the database",
+                    description: "When the primary stops responding.",
+                    steps: [
+                        Json {
+                            id: "check",
+                            kind: "manual",
+                            title: "Verify the alert",
+                            body: "Confirm the primary is unavailable."
+                        },
+                        Json {
+                            id: "restore",
+                            kind: "workflow",
+                            title: "Promote the standby",
+                            body: "",
+                            workflowId: "70000000-0000-4000-8000-000000000026"
+                        }
+                    ],
+                    resourceTypeIds: ["database"],
+                    tagKey: "env",
+                    tagValue: "prod",
+                    enabled: true,
+                    createdByUserId: null,
+                    createdByName: null,
+                    createdAt: "2026-12-15T10:00:00Z",
+                    updatedAt: "2026-12-15T10:00:00Z",
+                    runCount: 3,
+                    lastRunAt: "2026-12-15T10:00:00Z"
+                },
+                Json {
+                    id: "20000000-0000-4000-8000-000000000027",
+                    name: "Rotate credentials",
+                    description: null,
+                    steps: [],
+                    resourceTypeIds: [],
+                    tagKey: null,
+                    tagValue: null,
+                    enabled: false,
+                    createdByUserId: null,
+                    createdByName: null,
+                    createdAt: "2026-12-15T10:00:00Z",
+                    updatedAt: "2026-12-15T10:00:00Z",
+                    runCount: 0,
+                    lastRunAt: null
+                }
+            ]
+        }
+        runs := Json {
+            runs: [
+                Json {
+                    id: "30000000-0000-4000-8000-000000000026",
+                    runbookId: "20000000-0000-4000-8000-000000000026",
+                    runbookName: "Fail over the database",
+                    status: "running",
+                    incidentId: null,
+                    startedByUserId: null,
+                    startedByName: "Robin",
+                    startedAt: "2026-12-15T10:00:00Z",
+                    completedAt: null,
+                    summary: null,
+                    steps: [
+                        Json {
+                            stepId: "check",
+                            title: "Verify the alert",
+                            kind: "manual",
+                            status: "done",
+                            note: "Alert acknowledged",
+                            workflowRunId: null,
+                            actorUserId: null,
+                            actorName: "Robin",
+                            updatedAt: null
+                        },
+                        Json {
+                            stepId: "restore",
+                            title: "Promote the standby",
+                            kind: "workflow",
+                            status: "pending",
+                            note: null,
+                            workflowRunId: null,
+                            actorUserId: null,
+                            actorName: null,
+                            updatedAt: null
+                        }
+                    ]
+                },
+                Json {
+                    id: "30000000-0000-4000-8000-000000000027",
+                    runbookId: "20000000-0000-4000-8000-000000000026",
+                    runbookName: "Last drill",
+                    status: "completed",
+                    incidentId: null,
+                    startedByUserId: null,
+                    startedByName: "Robin",
+                    startedAt: "2026-12-15T10:00:00Z",
+                    completedAt: null,
+                    summary: "All clear",
+                    steps: [
+                        Json {
+                            stepId: "check",
+                            title: "Verify the alert",
+                            kind: "manual",
+                            status: "done",
+                            note: "Alert acknowledged",
+                            workflowRunId: null,
+                            actorUserId: null,
+                            actorName: "Robin",
+                            updatedAt: null
+                        }
+                    ]
+                }
+            ]
+        }
+
+        listing := readJson(runbookTable(runbooks.encode(), runs.encode(), "[]"))
+        assertEq(listing.num("live"), 1)
+        assertEq(listing.rows("runs")[0].num("percent"), 50)
+        assertEq(listing.rows("runs")[0].text("next"), "Promote the standby")
+
+        book := listing.rows("books")[0]
+        steps := book.rows("steps")
+        reordered := book.set("steps", [steps[1].set("kind", "manual"), steps[0]])
+        result := readJson(prepareBook(reordered.encode()))
+        payload := result.get("payload")
+
+        var stepIds: string[] = []
+        for step in payload.rows("steps") {
+            stepIds.push(step.text("id"))
+        }
+        assertEq(stepIds, ["restore", "check"])
+        assert(!payload.rows("steps")[0].get("workflowId").exists())
+        assert(!payload.get("preview").exists())
+
+        badLink := book.set("steps", [steps[0].set("kind", "link").set("url", "http://example.invalid")])
+        assert(readJson(prepareBook(badLink.encode())).text("error") != "")
+    }
+}

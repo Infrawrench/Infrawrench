@@ -1,0 +1,104 @@
+import { jsonValue } from "std/json"
+import { split } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    fieldBool,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+
+export func mapCloudflareTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    extId := resource.text("externalId")
+
+    if rtId == "zone" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        if name == "" { return jsonValue(null) }
+        var attrs = Json {
+            account: tfMap(Json { id: tfRef("var.cloudflare_account_id") }),
+            name: tfStr(name)
+        }
+        zoneType := fieldString(fields, "type")
+        if zoneType != "" {
+            attrs = attrs.set("type", tfStr(zoneType))
+        }
+        if fieldBool(fields, "paused") {
+            attrs = attrs.set("paused", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "cloudflare_zone",
+                name,
+                attributes: attrs,
+                importId: extId
+            },
+            variables: [
+                Json {
+                    name: "cloudflare_account_id",
+                    description: "Cloudflare account ID that owns the exported zones"
+                }
+            ]
+        }
+    }
+
+    if rtId == "dns-record" {
+        parts := split(extId, "/")
+        zoneId := parts.length > 0 ? parts[0] : ""
+        recType := fieldString(fields, "type")
+        name := fieldString(fields, "name")
+        content := fieldString(fields, "content")
+        if zoneId == "" || recType == "" || name == "" || content == "" {
+            return jsonValue(null)
+        }
+        ttlVal := fieldNumber(fields, "ttl")
+        ttlNum := ttlVal.kind() == "number" ? ttlVal.asNum() : 1
+        var attrs = Json {
+            zone_id: tfStr(zoneId),
+            name: tfStr(name),
+            "type": tfStr(recType),
+            content: tfStr(content),
+            ttl: tfNum(ttlNum)
+        }
+        if fieldBool(fields, "proxied") {
+            attrs = attrs.set("proxied", tfBool(true))
+        }
+        prioVal := fieldNumber(fields, "priority")
+        if prioVal.kind() == "number" && (recType == "MX" || recType == "SRV" || recType == "URI") {
+            attrs = attrs.set("priority", tfNum(prioVal.asNum()))
+        }
+        comment := fieldString(fields, "comment")
+        if comment != "" {
+            attrs = attrs.set("comment", tfStr(comment))
+        }
+        return Json {
+            resource: Json {
+                "type": "cloudflare_dns_record",
+                name: recType + " " + name,
+                attributes: attrs,
+                importId: extId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func cloudflareTerraformExport() Json {
+    return Json {
+        provider: Json { name: "cloudflare", source: "cloudflare/cloudflare", version: "~> 5.0" },
+        providerConfig: Json { api_token: tfRef("var.cloudflare_api_token") },
+        variables: [
+            Json {
+                name: "cloudflare_api_token",
+                description: "Cloudflare API token with access to the exported zones",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: ["zone", "dns-record"]
+    }
+}

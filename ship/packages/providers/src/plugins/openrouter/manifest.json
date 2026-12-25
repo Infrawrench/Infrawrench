@@ -1,0 +1,81 @@
+{
+  "id": "openrouter",
+  "egressHosts": ["openrouter.ai"],
+  "displayName": "OpenRouter",
+  "description": "The OpenRouter model catalogue, per-provider endpoint pricing and uptime, API keys, guardrails, workspaces and budgets, BYOK credentials, credits and activity",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#070C0E\"/>\n    <g transform=\"translate(15,26) scale(0.1913) translate(-19.82,-17.199)\" fill=\"#FAFAFB\">\n      <path d=\"M303.9475,17.19926c42.79734,0,77.48933,34.69327,77.48933,77.48933s-34.69199,77.48933-77.48933,77.48933l76.86166,76.86244c9.76367,9.76313,2.84903,26.45667-10.95697,26.45667h-220.88335c-71.32686,0-129.14889-57.82202-129.14889-129.14889S77.64197,17.19926,148.96884,17.19926h154.97866ZM148.96884,68.85881c-42.79607,0-77.48933,34.69327-77.48933,77.48933s34.69327,77.48933,77.48933,77.48933,77.48933-34.69327,77.48933-77.48933-34.69327-77.48933-77.48933-77.48933Z\"/>\n    </g>\n  </svg>",
+  "credentialFields": [
+    {
+      "key": "managementKey",
+      "label": "Management Key",
+      "description": "OpenRouter's privileged credential (formerly called a provisioning key), created at openrouter.ai/settings/management-keys. A plain inference key gets a 403 on most of the console API, so API keys, guardrails, workspaces, BYOK credentials, credits and spend all need this key. Without it (for example after Connect with OpenRouter) only the model catalogue, providers and Speech work.",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "sk-or-v1-…",
+      "helpLink": {
+        "label": "Create a management key",
+        "url": "https://openrouter.ai/settings/management-keys"
+      }
+    },
+    {
+      "key": "apiKey",
+      "label": "Inference API Key",
+      "description": "A normal inference key from openrouter.ai/settings/keys, or the one Connect with OpenRouter creates. Management keys are rejected by the completion endpoints, so the Speech tab (text-to-speech and transcription) needs one of these. Enter at least one of the two keys.",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "sk-or-v1-…",
+      "helpLink": {
+        "label": "Create an API key",
+        "url": "https://openrouter.ai/settings/keys"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "focus": {
+      "default": {
+        "category": "AI and Machine Learning",
+        "subcategory": "Generative AI"
+      }
+    },
+    "dimensions": ["service", "resource"],
+    "maxHistoryDays": 30,
+    "restatementDays": 2
+  },
+  "credits": {
+    "label": "Credits",
+    "topUpUrl": "https://openrouter.ai/credits",
+    "requiresElevatedCredential": true
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 4
+  },
+  "oauth": {
+    "authorizeUrl": "https://openrouter.ai/auth",
+    "tokenUrl": "https://openrouter.ai/api/v1/auth/keys",
+    "scopes": [],
+    "tokenField": "apiKey",
+    "clients": {
+      "server": {
+        "pkce": true
+      },
+      "desktop": {
+        "loopbackHost": "localhost"
+      }
+    },
+    "access": "full",
+    "refresh": "none",
+    "docsUrl": "https://openrouter.ai/docs/guides/overview/auth/oauth",
+    "clientRegistration": "none"
+  }
+}

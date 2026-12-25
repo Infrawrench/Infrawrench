@@ -1,0 +1,340 @@
+import { dict, includes } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { len, toUpper } from "std/str"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { HttpReply } from "std/http"
+import { ApiServices, jsonError } from "./types"
+import { currentMillis } from "./auth"
+import { publishEvent, Event } from "./events"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { Gh, githubIssue, githubRefusal } from "./github"
+import { Finding, resolveFindingIssues } from "./issue_filing"
+import { Change, Plan, Reading, deletedReading, githubReading, noReading, planFor } from "./issue_readings"
+import { readJira } from "./jira"
+import { LinearRef, readLinear } from "./linear"
+import { isTrue } from "./team"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+import { Answer, Tracker, acknowledgesOnDone, jiraTracker, linearTracker, orNull, ourFault, said } from "./trackers"
+
+// Keeps the status of filed issues current. Webhooks tell us at once where an
+// organization set them up; the poll reads the rest, and catches a delivery
+// that never came. One link that fails is logged and does not hold up others.
+
+type Acknowledges = async () => bool
+
+func stampOf(services: ApiServices) string { return isoFromMillis(currentMillis(services)) }
+
+// Asked at most once for a batch of links, and only if one needs it.
+func once(read: Acknowledges) Acknowledges {
+    var known: bool[] = []
+    return () => {
+        if known.length == 0 { known.push(read()) }
+        return known[0]
+    }
+}
+
+// The finding -----------------------------------------------------------------
+
+// Explains a cost anomaly because its issue is done: the explanation on the
+// anomaly, and the note on the cost charts. One a person has already explained
+// keeps their words.
+export func acknowledgeFromIssue(services: ApiServices, orgId: string, anomalyId: string, explanation: string) bool {
+    found := findRow(services.db, "SELECT day, acknowledged_at, annotation_id FROM cost_anomalies WHERE id = $1 AND organization_id = $2", [jsonValue(anomalyId), jsonValue(orgId)])
+    if found.problem != "" { eprintln("[issue-status] anomaly " + anomalyId + ": " + found.problem) }
+    if !found.row.present() || found.row.text("acknowledged_at") != "" || found.row.text("annotation_id") != "" { return false }
+    if len(explanation) > 500 {
+        eprintln("[issue-status] anomaly " + anomalyId + ": the explanation is too long for a note")
+        return false
+    }
+    now := jsonValue(stampOf(services))
+    noteId := jsonValue(uuid())
+    var beaten = false
+    problem := together(services.db, (batch: Batch) => {
+        changeIn(batch, "INSERT INTO cost_annotations (id, organization_id, start_date, text, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6)", [noteId, jsonValue(orgId), found.row.get("day"), jsonValue(explanation), now, now])
+        // A person who explains it in the same moment wins, and the note goes.
+        mine := rowsIn(batch, "UPDATE cost_anomalies SET explanation = $2, acknowledged_at = $3, acknowledged_by_user_id = NULL, annotation_id = $4 WHERE id = $1 AND acknowledged_at IS NULL RETURNING id", [jsonValue(anomalyId), jsonValue(explanation), now, noteId])
+        if batch.problem == "" && mine.length == 0 {
+            beaten = true
+            batch.problem = "somebody explained it first"
+        }
+    })
+    if beaten { return false }
+    if problem != "" {
+        eprintln("[issue-status] acknowledging anomaly " + anomalyId + " failed: " + problem)
+        return false
+    }
+    _told := resolveFindingIssues(services, orgId, [Finding { kind: "cost_anomaly", id: anomalyId }], explanation)
+    return true
+}
+
+func afterChange(services: ApiServices, label: string, tracker: string, handle: string, row: Json, plan: Plan, reading: Reading, acknowledges: Acknowledges) void {
+    orgId := row.text("organization_id")
+    if plan.changed {
+        _queued := publishEvent(services, orgId, Event {
+            kind: "issue.status_changed", severity: "info", title: handle + " moved to " + (reading.status != "" ? reading.status : "an unknown status") + " in " + label,
+            url: row.text("issue_url"), accountId: "", environment: "",
+            data: Json {
+                tracker, issue: handle, issueUrl: row.text("issue_url"), sourceKind: row.text("source_kind"), sourceId: row.text("source_id"),
+                status: orNull(reading.status), statusCategory: orNull(reading.category), previousStatus: orNull(plan.wasStatus), previousStatusCategory: orNull(plan.wasCategory), assignee: orNull(reading.assignee)
+            },
+            // However many deliveries tell of a move, it is one event.
+            key: "issue-status:" + row.text("id") + ":" + reading.updated + ":" + reading.status
+        })
+    }
+    if plan.becameDone && row.text("source_kind") == "cost_anomaly" && acknowledges() {
+        _explained := acknowledgeFromIssue(services, orgId, row.text("source_id"), "Resolved in " + label + " as " + handle + (reading.status != "" ? " (" + reading.status + ")" : "") + ".")
+    }
+}
+
+// Applying a reading ----------------------------------------------------------
+
+struct Applied {
+    changed: bool
+    problem: string
+}
+
+func looked(services: ApiServices, table: string, id: string) string {
+    return findRow(services.db, "UPDATE " + table + " SET status_synced_at = $2 WHERE id = $1 RETURNING id", [jsonValue(id), jsonValue(stampOf(services))]).problem
+}
+
+func apply(services: ApiServices, t: Tracker, row: Json, reading: Reading, acknowledges: Acknowledges) Applied {
+    plan := planFor(row, reading)
+    if !plan.fresh { return Applied { changed: false, problem: looked(services, t.links, row.text("id")) } }
+    kept := findRow(services.db, "UPDATE " + t.links + " SET status = $2, status_category = $3, assignee = $4, issue_updated_at = $5, status_synced_at = $6, issue_id = COALESCE(NULLIF(issue_id, ''), $7) WHERE id = $1 RETURNING id", [
+        row.get("id"), orNull(reading.status), orNull(reading.category), orNull(reading.assignee), orNull(reading.updated), jsonValue(stampOf(services)), orNull(reading.id)
+    ])
+    if kept.problem != "" { return Applied { changed: false, problem: kept.problem } }
+    afterChange(services, t.label, t.name, row.text(t.column), row, plan, reading, acknowledges)
+    return Applied { changed: plan.differs, problem: "" }
+}
+
+// A GitHub link is open for as long as its issue is, because filing a finding
+// again comments on the open one. So a closed issue closes the link, and a
+// reopened one opens it, unless the finding was filed again in the meantime.
+func applyGithub(services: ApiServices, row: Json, reading: Reading, acknowledges: Acknowledges) Applied {
+    plan := planFor(row, reading)
+    if !plan.fresh { return Applied { changed: false, problem: looked(services, "github_issue_links", row.text("id")) } }
+    now := stampOf(services)
+    // A deleted issue has no state.
+    state := reading.state != "" ? reading.state : "closed"
+    if state != row.text("state") {
+        unlessFiledAgain := " AND NOT EXISTS (SELECT 1 FROM github_issue_links other WHERE other.organization_id = github_issue_links.organization_id AND other.fingerprint = github_issue_links.fingerprint AND other.state = 'open' AND other.id <> github_issue_links.id)"
+        moved := findRow(services.db, "UPDATE github_issue_links SET state = $2, updated_at = $3 WHERE id = $1" + (state == "open" ? unlessFiledAgain : "") + " RETURNING id", [row.get("id"), jsonValue(state), jsonValue(now)])
+        if moved.problem != "" { return Applied { changed: false, problem: moved.problem } }
+    }
+    kept := findRow(services.db, "UPDATE github_issue_links SET status = $2, status_category = $3, assignee = $4, issue_updated_at = $5, status_synced_at = $6 WHERE id = $1 RETURNING id", [
+        row.get("id"), orNull(reading.status), orNull(reading.category), orNull(reading.assignee), orNull(reading.updated), jsonValue(now)
+    ])
+    if kept.problem != "" { return Applied { changed: false, problem: kept.problem } }
+    afterChange(services, "GitHub", "github", row.text("repo") + "#" + row.num("issue_number"), row, plan, reading, acknowledges)
+    return Applied { changed: plan.differs, problem: "" }
+}
+
+func githubAcknowledges(services: ApiServices, orgId: string) Acknowledges {
+    return once(() => isTrue(findRow(services.db, "SELECT acknowledge_on_done FROM github_issue_settings WHERE organization_id = $1", [jsonValue(orgId)]).row, "acknowledge_on_done"))
+}
+
+func failed(what: string, problem: string) void { if problem != "" { eprintln("[issue-status] applying " + what + " failed: " + problem) } }
+
+// Reading a batch -------------------------------------------------------------
+
+export struct Synced {
+    checked: number
+    changed: number
+    // Why the tracker could not be read, if it could not.
+    answer: Answer
+}
+
+func synced(checked: number, changed: number, answer: Answer) Synced { return Synced { checked, changed, answer } }
+
+struct Batchful {
+    readings: Reading[]
+    answer: Answer
+}
+
+func readAll(services: ApiServices, t: Tracker, orgId: string, rows: Json[]) Batchful {
+    if t.name == "jira" {
+        var refs: string[] = []
+        for row in rows {
+            name := row.text("issue_id") != "" ? row.text("issue_id") : row.text("issue_key")
+            if !includes(refs, name) { refs.push(name) }
+        }
+        found := readJira(services, orgId, refs)
+        return Batchful { readings: found.readings, answer: found.answer }
+    }
+    var refs: LinearRef[] = []
+    for row in rows { refs.push(LinearRef { id: row.text("issue_id"), identifier: row.text("issue_identifier") }) }
+    found := readLinear(services, orgId, refs)
+    return Batchful { readings: found.readings, answer: found.answer }
+}
+
+// Links of one organization, read from Jira or Linear.
+export func syncLinks(services: ApiServices, t: Tracker, orgId: string, rows: Json[]) Synced {
+    if rows.length == 0 { return synced(0, 0, said(jsonValue(null))) }
+    found := readAll(services, t, orgId, rows)
+    if found.answer.problem != "" { return synced(0, 0, found.answer) }
+    byId := dict<Reading>()
+    byHandle := dict<Reading>()
+    for r in found.readings {
+        if r.id != "" { byId.put(r.id, r) }
+        byHandle.put(toUpper(r.handle), r)
+    }
+    acknowledges := once(() => acknowledgesOnDone(services, t, orgId))
+    var changed = 0
+    for row in rows {
+        // The id first: an issue that moved has a new handle.
+        reading := byId.getOr(row.text("issue_id"), byHandle.getOr(toUpper(row.text(t.column)), noReading()))
+        // One that cannot be seen goes to the back of the queue all the same.
+        if reading.handle == "" {
+            failed(t.label + " " + row.text(t.column), looked(services, t.links, row.text("id")))
+            continue
+        }
+        applied := apply(services, t, row, reading, acknowledges)
+        failed(t.label + " " + row.text(t.column), applied.problem)
+        if applied.changed { changed = changed + 1 }
+    }
+    return synced(rows.length, changed, said(jsonValue(null)))
+}
+
+// GitHub has no way to read several issues in one request. An issue that is
+// gone is recorded as deleted; anything else GitHub refuses ends the batch.
+export func syncGithubLinks(services: ApiServices, orgId: string, rows: Json[]) Synced {
+    acknowledges := githubAcknowledges(services, orgId)
+    var changed = 0
+    for row in rows {
+        there := githubIssue(services, row.num("installation_id"), row.text("repo"), row.num("issue_number"))
+        if !there.done && there.status != 410 { return synced(0, 0, Answer { value: Json { missing: there.missing, installationId: there.installationId }, status: there.status, problem: there.message }) }
+        found := githubReading(there.value)
+        applied := applyGithub(services, row, found.number != 0 ? found : deletedReading(currentMillis(services)), acknowledges)
+        failed("GitHub " + row.text("repo") + "#" + row.num("issue_number"), applied.problem)
+        if applied.changed { changed = changed + 1 }
+    }
+    return synced(rows.length, changed, said(jsonValue(null)))
+}
+
+// The answer when that did not work.
+export func githubSyncRefusal(services: ApiServices, answer: Answer) HttpReply {
+    if answer.status < 0 {
+        eprintln("[github-issues] " + answer.problem)
+        return jsonError(500, "GitHub request failed")
+    }
+    return githubRefusal(services, Gh { done: false, value: Json {}, status: answer.status, message: answer.problem, missing: answer.value.text("missing"), installationId: answer.value.num("installationId") })
+}
+
+// Webhooks --------------------------------------------------------------------
+
+// A delivery whose signature fits, from Jira or Linear. Returns why it has to
+// be sent again, if it has to.
+export func applyChange(services: ApiServices, t: Tracker, orgId: string, change: Change) string {
+    if change.kind == "ignored" { return "" }
+    var where = "organization_id = $1 AND " + t.column + " = $2"
+    var args = [jsonValue(orgId), jsonValue(change.reading.handle)]
+    if change.reading.id != "" {
+        where = "organization_id = $1 AND (" + t.column + " = $2 OR issue_id = $3)"
+        args.push(jsonValue(change.reading.id))
+    }
+    found := findRows(services.db, "SELECT * FROM " + t.links + " WHERE " + where, args)
+    if found.problem != "" || found.rows.length == 0 { return found.problem }
+    var reading = change.kind == "deleted" ? deletedReading(currentMillis(services)) : change.reading
+    if change.kind == "updated" && !change.complete {
+        // It names the issue but not its state, so Linear is asked.
+        asked := readLinear(services, orgId, [LinearRef { id: "", identifier: change.reading.id != "" ? change.reading.id : change.reading.handle }])
+        if asked.answer.problem != "" || asked.readings.length == 0 { return asked.answer.problem }
+        reading = asked.readings[0]
+    }
+    acknowledges := once(() => acknowledgesOnDone(services, t, orgId))
+    for row in found.rows { failed(t.label + " webhook for " + change.reading.handle, apply(services, t, row, reading, acknowledges).problem) }
+    return ""
+}
+
+// The GitHub App is one for the whole server, so its links are found by the
+// repository, in every organization.
+export func applyGithubChange(services: ApiServices, change: Change) string {
+    if change.kind == "ignored" { return "" }
+    found := findRows(services.db, "SELECT * FROM github_issue_links WHERE installation_id = $1 AND repo = $2 AND issue_number = $3", [jsonValue(change.installationId), jsonValue(change.repo), jsonValue(change.reading.number)])
+    if found.problem != "" { return found.problem }
+    for row in found.rows {
+        what := "GitHub webhook for " + change.repo + "#" + change.reading.number
+        if change.kind == "transferred" {
+            // The next poll reads it at its new address.
+            failed(what, findRow(services.db, "UPDATE github_issue_links SET repo = $2, issue_number = $3, issue_url = $4, status_synced_at = NULL, updated_at = $5 WHERE id = $1 RETURNING id", [row.get("id"), jsonValue(change.newRepo), jsonValue(change.newNumber), jsonValue(change.newUrl), jsonValue(stampOf(services))]).problem)
+            continue
+        }
+        reading := change.kind == "updated" ? change.reading : deletedReading(currentMillis(services))
+        failed(what, applyGithub(services, row, reading, githubAcknowledges(services, row.text("organization_id"))).problem)
+    }
+    return ""
+}
+
+// Asked for -------------------------------------------------------------------
+
+const LONGEST_AGO = " ORDER BY CASE WHEN status_synced_at IS NULL THEN 0 ELSE 1 END, status_synced_at LIMIT "
+
+func toRefresh(services: ApiServices, table: string, orgId: string) Answer {
+    found := findRows(services.db, "SELECT * FROM " + table + " WHERE organization_id = $1" + LONGEST_AGO + "200", [jsonValue(orgId)])
+    return found.problem != "" ? ourFault(found.problem) : said(jsonValue(found.rows))
+}
+
+export func refreshLinks(services: ApiServices, t: Tracker, orgId: string) Synced {
+    found := toRefresh(services, t.links, orgId)
+    return found.problem != "" ? synced(0, 0, found) : syncLinks(services, t, orgId, found.value.list())
+}
+
+export func refreshGithubLinks(services: ApiServices, orgId: string) Synced {
+    found := toRefresh(services, "github_issue_links", orgId)
+    return found.problem != "" ? synced(0, 0, found) : syncGithubLinks(services, orgId, found.value.list())
+}
+
+// The poll --------------------------------------------------------------------
+
+const MINUTE = 60000
+const DAY = 86400000
+
+// Links from the last year that nobody ever looked at, whose open issue was
+// not looked at for half an hour, or whose finished one was not for a day:
+// issues get reopened. Taking a link counts as looking, so no other server
+// takes it too, and a tracker that refuses is not asked again at once.
+export func claimLinks(services: ApiServices, table: string, most: number) Json[] {
+    now := currentMillis(services)
+    ago := (ms: number) => jsonValue(isoFromMillis(now - ms))
+    due := "created_at >= $1 AND (status_synced_at IS NULL OR (COALESCE(status_category, '') NOT IN ('done', 'canceled') AND status_synced_at < $2) OR status_synced_at < $3)"
+    times := [ago(365 * DAY), ago(30 * MINUTE), ago(DAY)]
+    var out: Json[] = []
+    for row in rowsOrLog(services.db, "[issue-status] due", "SELECT id FROM " + table + " WHERE " + due + LONGEST_AGO + most, times) {
+        for mine in rowsOrLog(services.db, "[issue-status] claim", "UPDATE " + table + " SET status_synced_at = $4 WHERE id = $5 AND " + due + " RETURNING *", [times[0], times[1], times[2], ago(0), row.get("id")]) { out.push(mine) }
+    }
+    return out
+}
+
+export struct Passed {
+    checked: number
+    changed: number
+    failedOrgs: number
+}
+
+export func syncDueIssues(services: ApiServices) Passed {
+    var passed = Passed { checked: 0, changed: 0, failedOrgs: 0 }
+    // GitHub takes a request for every issue, so it gets the smallest share.
+    readEach(passed, "Jira", claimLinks(services, "jira_issue_links", 200), (orgId: string, rows: Json[]) => syncLinks(services, jiraTracker(), orgId, rows))
+    readEach(passed, "Linear", claimLinks(services, "linear_issue_links", 200), (orgId: string, rows: Json[]) => syncLinks(services, linearTracker(), orgId, rows))
+    readEach(passed, "GitHub", claimLinks(services, "github_issue_links", 40), (orgId: string, rows: Json[]) => syncGithubLinks(services, orgId, rows))
+    return passed
+}
+
+func readEach(passed: Passed, label: string, rows: Json[], read: async (orgId: string, rows: Json[]) => Synced) void {
+    var orgs: string[] = []
+    for row in rows { if !includes(orgs, row.text("organization_id")) { orgs.push(row.text("organization_id")) } }
+    for orgId in orgs {
+        var mine: Json[] = []
+        for row in rows { if row.text("organization_id") == orgId { mine.push(row) } }
+        got := read(orgId, mine)
+        passed.checked = passed.checked + got.checked
+        passed.changed = passed.changed + got.changed
+        if got.answer.problem != "" {
+            passed.failedOrgs = passed.failedOrgs + 1
+            eprintln("[issue-status] " + label + " sync failed for org " + orgId + ": " + got.answer.problem)
+        }
+    }
+}

@@ -1,0 +1,300 @@
+import { matchPath, queryParam } from "std/router"
+import { session } from "std/session"
+import { readJson, formatJsonField, jsonField, jsonSubArray } from "std/json"
+import { splitOrEmpty } from "std/str"
+import { now } from "std/time"
+import { launchCloudDebugger } from "@infrawrench/ship-providers/workflows/cloud"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { orgRequest } from "../components/organization"
+import { Workspace } from "../state/Workspace"
+
+func ownsRun(app: Workspace, org: string, id: string, revision: number) bool {
+    return org != "" && app.session.orgId == org && app.workflow.scope == "workflow:" + org &&
+        app.workflow.running == id && app.workflow.revision == revision
+}
+
+func editorActive(app: Workspace, id: string) bool {
+    return app.workflow.selectedId == id && matchPath("/workflows",app.nav.route) && queryParam(app.nav.route,"workflow") == id
+}
+
+func failDebug(app: Workspace, message: string) {
+    app.workflow.status = "failure"
+    app.workflow.runOutput = app.workflow.runOutput + "Error: " + message
+}
+
+// The transport only carries events for this run. Server prompts are
+// untrusted input and cannot issue local account or network reviews.
+export func debugFrame(app: Workspace, frame: string) bool {
+    if app.workflow.debugDeadline > 0 && now() > app.workflow.debugDeadline {
+        failDebug(app,"Workflow connection timed out. Check run history before retrying.")
+        return false
+    }
+    if frame == "" { return true }
+    kind := jsonField(frame,"type")
+    if kind == "ready" {
+        app.workflow.debugAction = "start"
+    } else if kind == "line" {
+        app.workflow.debugLine = jsonField(frame,"line")
+    } else if kind == "paused" {
+        app.workflow.debugLine = ""
+        app.workflow.pausedLine = jsonField(frame,"line")
+    } else if kind == "log" {
+        app.workflow.runOutput = app.workflow.runOutput + jsonField(frame,"message") + "\n"
+    } else if kind == "question" {
+        question := jsonField(frame,"question")
+        if jsonField(question,"id") == "" || jsonField(question,"kind") == "provider-review" {
+            app.workflow.stopWorkflow = true
+        } else {
+            app.workflow.question = question
+        }
+    } else if kind == "result" {
+        result := jsonField(frame,"result")
+        app.workflow.currentRunId = jsonField(frame,"runId")
+        app.workflow.status = jsonField(result,"status")
+        var output = ""
+        for entry in jsonSubArray(result,"logs") {
+            output = output + jsonField(entry,"message") + "\n"
+        }
+        detail := jsonField(jsonField(result,"error"),"message")
+        if detail != "" { output = output + "Error: " + detail + "\n" }
+        app.workflow.runOutput = output + formatJsonField(result,"output")
+        return false
+    } else if kind == "error" {
+        failDebug(app,jsonField(frame,"message"))
+        return false
+    } else if kind == "canceled" {
+        app.workflow.status = "canceled"
+        return false
+    }
+    return true
+}
+
+export func debugReply(app: Workspace) string {
+    action := app.workflow.debugAction
+    if app.workflow.stopWorkflow {
+        if action == "stopping" { return "" }
+        app.workflow.debugAction = "stopping"
+        app.workflow.debugDeadline = now() + 10000
+        return Json { type: "stop" }.encode()
+    }
+    if action == "start" {
+        app.workflow.debugAction = ""
+        if !editorActive(app,app.workflow.running) { return Json { type: "close" }.encode() }
+        app.workflow.debugDeadline = 0
+        return Json { type: "start" }.encode()
+    }
+    if app.workflow.question != "" && app.workflow.answer != "" {
+        id := jsonField(app.workflow.question,"id")
+        value := readJson(app.workflow.answer)
+        app.workflow.question = ""
+        app.workflow.answer = ""
+        return Json { type: "answer", id, value }.encode()
+    }
+    if app.workflow.pausedLine != "" && action != "" {
+        app.workflow.debugAction = ""
+        app.workflow.pausedLine = ""
+        return Json { type: splitOrEmpty(action,":")[0], marks: app.workflow.breakpoints }.encode()
+    }
+    return ""
+}
+
+// Called only after a user presses Run and the source update succeeds.
+// Dashboard pins use the separate non-interactive HTTP run action.
+export func runCloudEditor(app: Workspace, org: string, token: string, id: string, revision: number) {
+    if !ownsRun(app,org,id,revision) { return }
+    if !editorActive(app,id) || app.workflow.stopWorkflow { app.workflow.status = "canceled"; return }
+    grant := orgRequest(org,token,"POST","/ws-token","")
+    if !ownsRun(app,org,id,revision) { return }
+    if !editorActive(app,id) || app.workflow.stopWorkflow { app.workflow.status = "canceled"; return }
+    ticket := jsonField(grant,"token")
+    if ticket == "" { failDebug(app,"Could not authorize the workflow."); return }
+    app.workflow.debugDeadline = now() + 20000
+    input := Json { id, origin: cloudBaseUrl(), ticket, marks: app.workflow.breakpoints }
+    launchCloudDebugger(input,session((frame: string) => {
+        // Let the old worker read the close command without publishing its
+        // events into another organization's workspace.
+        if !ownsRun(app,org,id,revision) { return true }
+        return debugFrame(app,frame)
+    }, () => {
+        if !ownsRun(app,org,id,revision) { return Json { type: "close" }.encode() }
+        return debugReply(app)
+    }))
+    if !ownsRun(app,org,id,revision) { return }
+    app.workflow.debugDeadline = 0
+    app.workflow.debugAction = ""
+    app.workflow.debugLine = ""
+    app.workflow.pausedLine = ""
+    app.workflow.question = ""
+    app.workflow.answer = ""
+    if app.workflow.status == "" || app.workflow.status == "running" {
+        failDebug(app,"Could not confirm the outcome. Check run history before retrying.")
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { createLogin } from "@infrawrench/ship-ui-core/auth/desktop"
+    import { assert, assertEq, assertContains, controlClick } from "std/testing"
+    import { WorkflowQuestion, workflowQuestionActive } from "../dialogs/Workflow"
+    import { AccountState } from "../state/AccountState"
+    import { DashboardState } from "../state/DashboardState"
+    import { NavState } from "../state/NavState"
+    import { SessionState } from "../state/SessionState"
+    import { WorkflowState } from "../state/WorkflowState"
+
+    func pendingDebugWorkspace() Workspace {
+        return Workspace {
+            desktop: true,
+            initialOrg: "",
+            resources: [],
+            pings: [],
+            session: SessionState {
+                entry: "",
+                entryOrg: "",
+                login: createLogin(),
+                orgId: "",
+                orgName: "Local",
+                token: "",
+                locale: "en-US",
+                shellInstalled: true,
+                restoreBrowser: false,
+            },
+            nav: NavState {
+                route: "/workflows?workflow=one",
+                tabs: [],
+                expandedApps: [],
+                recentScope: "",
+                recentTabs: [],
+            },
+            dashboard: DashboardState { rows: [] },
+            account: AccountState { rows: [], scope: "" },
+            workflow: WorkflowState {
+                scope: "workflow:",
+                question: Json { id: "first", kind: "number", message: "How many?" }.encode(),
+                selectedId: "one",
+                running: "one",
+                breakpoints: "4,7",
+                status: "running",
+            },
+        }
+    }
+
+    [test]
+    func debug_launch_is_rejected_after_navigation_and_controls_target_this_run_only() {
+        app := pendingDebugWorkspace()
+        app.workflow.question = ""
+        app.workflow.scope = "workflow:sandbox"
+        app.session.orgId = "sandbox"
+
+        assertEq(debugFrame(app, Json { type: "ready" }.encode()), true)
+        app.nav.route = "/workflows?workflow=another"
+        assert(readJson(debugReply(app)).equivalent(Json { type: "close" }))
+
+        app.nav.route = "/workflows?workflow=one"
+        assertEq(debugFrame(app, Json { type: "ready" }.encode()), true)
+        assert(readJson(debugReply(app)).equivalent(Json { type: "start" }))
+        assertEq(debugReply(app), "")
+
+        assertEq(debugFrame(app, Json { type: "log", message: "before pause" }.encode()), true)
+        assertEq(app.workflow.runOutput, "before pause\n")
+
+        assertEq(debugFrame(app, Json { type: "paused", line: 4 }.encode()), true)
+        assertEq(app.workflow.pausedLine, "4")
+
+        app.workflow.debugAction = "step:4,7"
+        assert(readJson(debugReply(app)).equivalent(Json { type: "step", marks: "4,7" }))
+        assertEq(app.workflow.pausedLine, "")
+
+        assertEq(
+            debugFrame(app, Json {
+                type: "question",
+                question: Json { id: "remote", kind: "boolean", message: "Continue?" },
+            }.encode()),
+            true,
+        )
+        assertEq(workflowQuestionActive(app), true)
+        controlClick(<WorkflowQuestion app={app} />, "No")
+        assert(readJson(debugReply(app)).equivalent(Json { type: "answer", id: "remote", value: false }))
+        assertEq(debugReply(app), "")
+        assertEq(app.workflow.question, "")
+
+        assertEq(
+            debugFrame(app, Json {
+                type: "result",
+                runId: "manual",
+                result: Json { status: "success", output: 42, logs: [Json { message: "done" }] },
+            }.encode()),
+            false,
+        )
+        assertEq(app.workflow.currentRunId, "manual")
+        assertEq(app.workflow.status, "success")
+        assertEq(app.workflow.runOutput, "done\n42")
+    }
+
+    [test]
+    func server_cannot_initiate_local_approval_and_stop_is_sent_only_once() {
+        app := pendingDebugWorkspace()
+        app.workflow.question = ""
+
+        assertEq(
+            debugFrame(app, Json {
+                type: "question",
+                question: Json { id: "false", kind: "provider-review" },
+            }.encode()),
+            true,
+        )
+        assertEq(app.workflow.question, "")
+        assert(readJson(debugReply(app)).equivalent(Json { type: "stop" }))
+        assertEq(debugReply(app), "")
+
+        app.workflow.debugDeadline = 1
+        assertEq(debugFrame(app, ""), false)
+        assertEq(app.workflow.status, "failure")
+        assertContains(app.workflow.runOutput, "Check run history")
+    }
+
+    [test]
+    func editor_and_socket_handlers_exchange_run_pause_prompt_and_result_frames() {
+        app := pendingDebugWorkspace()
+        app.workflow.question = ""
+        app.workflow.breakpoints = "4"
+
+        assertEq(debugFrame(app, Json { type: "ready" }.encode()), true)
+        assert(readJson(debugReply(app)).equivalent(Json { type: "start" }))
+
+        assertEq(debugFrame(app, Json { type: "line", line: 1 }.encode()), true)
+        assertEq(app.workflow.debugLine, "1")
+
+        assertEq(debugFrame(app, Json { type: "paused", line: 4 }.encode()), true)
+        assertEq(app.workflow.pausedLine, "4")
+
+        app.workflow.debugAction = "resume:4"
+        assert(readJson(debugReply(app)).equivalent(Json { type: "resume", marks: "4" }))
+        assertEq(app.workflow.pausedLine, "")
+
+        assertEq(
+            debugFrame(app, Json {
+                type: "question",
+                question: Json { id: "q-replicas", kind: "number", message: "How many replicas?" },
+            }.encode()),
+            true,
+        )
+        assertEq(readJson(app.workflow.question).text("message"), "How many replicas?")
+
+        app.workflow.answer = "\"6\""
+        assert(readJson(debugReply(app)).equivalent(Json { type: "answer", id: "q-replicas", value: "6" }))
+        assertEq(app.workflow.question, "")
+
+        var emptyLogs: Json[] = []
+        assertEq(
+            debugFrame(app, Json {
+                type: "result",
+                runId: "answered",
+                result: Json { status: "success", logs: emptyLogs, output: 7 },
+            }.encode()),
+            false,
+        )
+        assertEq(app.workflow.currentRunId, "answered")
+        assertEq(app.workflow.runOutput, "7")
+    }
+}

@@ -1,0 +1,133 @@
+import { includes, concat, filter } from "std/collections"
+import { textOr } from "../../records"
+import { compactInput } from "./controls"
+import { optionalNumber } from "./form"
+import { Check } from "./EditorFields"
+import { csvFields, focusHeader } from "./costCsv"
+
+func mappedColumns(mapping: Json) number[] {
+    var columns: number[] = []
+    for key in csvFields() {
+        if mapping.get(key).present() && !includes(columns,mapping.num(key)) { columns.push(mapping.num(key)) }
+    }
+    return columns
+}
+
+func tags(mapping: Json) number[] {
+    var columns: number[] = []
+    for value in mapping.rows("tagColumns") { columns.push(value.asNum()) }
+    return columns
+}
+
+export func CsvMapper(headers: string[], fileName: string, plan: Json, ambiguous: bool, change: (next: Json) => void) {
+    focus := plan.text("format") == "focus"
+    mapping := plan.get("mapping")
+    mapped := mappedColumns(mapping)
+    columns := tags(mapping)
+    labels := Json { date: "Date *", cost: "Cost *", currency: "Currency", service: "Service", account: "Account", region: "Region", resource: "Resource", usageQuantity: "Usage quantity", usageUnit: "Usage unit", tags: "Tags (JSON or key=value)" }
+    return (
+        <div class="flex flex-col gap-3 text-xs">
+            <div class="flex flex-wrap items-center gap-3">
+                <span class="text-on-surface-secondary font-medium">{fileName}</span>
+                <select ariaLabel="File format" value={plan.text("format")} class={compactInput() + " w-64"}
+                    onChange={(v) => { if v == "csv" || focusHeader(headers) { change(plan.set("format",v)) } }}>
+                    <option value="csv">Generic CSV (map columns)</option>
+                    <option value="focus" disabled={!focusHeader(headers)}>FOCUS (mapped automatically)</option>
+                </select>
+            </div>
+            {focus ? (
+                <p class="text-on-surface-muted whitespace-normal">Recognised as FOCUS: BilledCost is the cost, EffectiveCost the amortized cost, ChargeCategory the charge type.</p>
+            ) : (
+                <div class="flex flex-col gap-2">
+                    <div class="flex flex-wrap gap-2">
+                        {csvFields().map((field) => (
+                            <div class="flex w-[48%] items-center gap-2">
+                                <span class="w-40 shrink-0 text-on-surface-muted">{labels.text(field)}</span>
+                                <select ariaLabel={labels.text(field)} class={compactInput() + " flex-1 min-w-0"} value={mapping.text(field)}
+                                    onChange={(v) => {
+                                        change(plan.set("mapping",mapping.set(field,optionalNumber(v))))
+                                    }}>
+                                    <option value="">Not mapped</option>
+                                    {headers.map((header,i) => <option value={"" + i}>{textOr(header,"Column " + (i+1))}</option>)}
+                                </select>
+                            </div>
+                        ))}
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <span class="text-on-surface-muted">Date order</span>
+                        <select ariaLabel="Date order" class={compactInput() + " w-48" + (ambiguous && plan.text("dateFormat") == "auto" ? " border-warning" : "")} value={plan.text("dateFormat")}
+                            onChange={(v) => { change(plan.set("dateFormat",v)) }}>
+                            <option value="auto">Detect automatically</option>
+                            <option value="ymd">YYYY-MM-DD</option>
+                            <option value="mdy">MM/DD/YYYY</option>
+                            <option value="dmy">DD/MM/YYYY</option>
+                        </select>
+                        {ambiguous && plan.text("dateFormat") == "auto" ? <span class="text-warning">These dates could be month-first or day-first: pick one.</span> : null}
+                        {!mapping.get("currency").present() ? (
+                            <div class="flex items-center gap-2">
+                                <span class="text-on-surface-muted">Currency</span>
+                                <input ariaLabel="Currency for every row" class={compactInput() + " w-20"} maxLength={3} placeholder="USD" value={plan.text("currency")}
+                                    onInput={(v) => { change(plan.set("currency",v)) }} />
+                            </div>
+                        ) : null}
+                    </div>
+                    {headers.length > mapped.length ? (
+                        <div class="flex flex-col gap-1">
+                            <span class="text-on-surface-muted">Also keep these columns as tags:</span>
+                            <div class="flex flex-wrap gap-3">
+                                {headers.map((header,i) => header != "" && !includes(mapped,i) ? (
+                                    <Check label={header} checked={includes(columns,i)} change={(v: bool) => {
+                                        next := v ? concat(columns,[i]) : filter(columns,(n: number) => n != i)
+                                        change(plan.set("mapping",mapping.set("tagColumns",next)))
+                                    }} />
+                                ) : null)}
+                            </div>
+                        </div>
+                    ) : null}
+                </div>
+            )}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains, controlHtml, controlChange, controlInput } from "std/testing"
+    import { parseCostCsv, importPlan } from "./costCsv"
+    import { buildSourceRows } from "./sourceRows"
+
+    [test]
+    func mapping_controls_preserve_explicit_tags_and_keep_free_columns_available() {
+        source := "Date,Cost,Team\n01/02/2026,5,Platform"
+        headers := ["Date", "Cost", "Team"]
+        var plan = importPlan(headers, "USD")
+        view := () => CsvMapper(headers, "charges.csv", plan, true, (next: Json) => { plan = next })
+
+        assertContains(controlHtml(view(), "Date order"), "border-warning")
+        controlChange(view(), "Date order", "dmy")
+        assert(!contains(controlHtml(view(), "Date order"), "border-warning"))
+        controlInput(view(), "Currency for every row", "gbp")
+        controlChange(view(), "Service", "1")
+        // Both cost and service reference column 1. Column 2 remains available.
+        controlChange(view(), "Team", true)
+        controlChange(view(), "Service", "2")
+        assertEq(plan.get("mapping").rows("tagColumns").length, 1)
+        assertEq(plan.get("mapping").rows("tagColumns")[0].asNum(), 2)
+
+        built := buildSourceRows(parseCostCsv(source), plan)
+        assertEq(built.rows("rows").length, 1)
+        row := built.rows("rows")[0]
+        assertEq(row.text("date"), "2026-02-01")
+        assertEq(row.num("amount"), 5)
+        assertEq(row.text("currency"), "GBP")
+        assertEq(row.text("service"), "Platform")
+        assertEq(row.get("tags").text("Team"), "Platform")
+
+        controlChange(view(), "Service", "")
+        controlChange(view(), "Team", false)
+        assertEq(plan.get("mapping").rows("tagColumns").length, 0)
+        controlChange(view(), "File format", "focus")
+        assertEq(plan.text("format"), "csv")
+    }
+}

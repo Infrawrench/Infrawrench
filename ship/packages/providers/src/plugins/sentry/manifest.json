@@ -1,0 +1,468 @@
+{
+  "id": "sentry",
+  "egressHosts": ["sentry.io", "us.sentry.io", "de.sentry.io"],
+  "displayName": "Sentry",
+  "description": "Error and performance monitoring. Track estimated Sentry spend by data category and project, and manage projects, teams, releases, issues, client keys, alerts and monitors with their metrics.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#362D59\"/><g transform=\"translate(16,16) scale(2.8333)\" fill=\"#ffffff\"><path d=\"M13.91 2.505c-.873-1.448-2.972-1.448-3.844 0L6.904 7.92a15.478 15.478 0 0 1 8.53 12.811h-2.221A13.301 13.301 0 0 0 5.784 9.814l-2.926 5.06a7.65 7.65 0 0 1 4.435 5.848H2.194a.365.365 0 0 1-.298-.534l1.413-2.402a5.16 5.16 0 0 0-1.614-.913L.296 19.275a2.182 2.182 0 0 0 .812 2.999 2.24 2.24 0 0 0 1.086.288h6.983a9.322 9.322 0 0 0-3.845-8.318l1.11-1.922a11.47 11.47 0 0 1 4.95 10.24h5.915a17.242 17.242 0 0 0-7.885-15.28l2.244-3.845a.37.37 0 0 1 .504-.13c.255.14 9.75 16.708 9.928 16.9a.365.365 0 0 1-.327.543h-2.287c.029.612.029 1.223 0 1.831h2.297a2.206 2.206 0 0 0 1.922-3.31z\"/></g></svg>",
+  "tokenFormats": [
+    {
+      "id": "auth-token",
+      "label": "Sentry auth token",
+      "scannerTypes": [
+        "sentry_personal_token",
+        "sentry_organization_token",
+        "sentry_user_app_auth_token"
+      ],
+      "prefixes": ["sntrys_", "sntryu_"],
+      "credentialFields": ["authToken"],
+      "manageUrl": "https://sentry.io/settings/account/api/auth-tokens/"
+    }
+  ],
+  "credentialFields": [
+    {
+      "key": "region",
+      "label": "Region",
+      "description": "Where your Sentry organization's data is stored: US or DE (EU data residency) on sentry.io, or Self-hosted for your own install. Organization settings, General Settings, shows the data storage location.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "us",
+      "regions": [
+        {
+          "id": "us",
+          "label": "US",
+          "location": "sentry.io (United States)",
+          "flag": "🇺🇸"
+        },
+        {
+          "id": "de",
+          "label": "DE",
+          "location": "sentry.io (Germany, EU data residency)",
+          "flag": "🇩🇪"
+        },
+        {
+          "id": "self-hosted",
+          "label": "Self-hosted",
+          "location": "Your own Sentry install",
+          "flag": "🏠"
+        }
+      ],
+      "helpLink": {
+        "label": "Data storage location",
+        "url": "https://docs.sentry.io/organization/data-storage-location/"
+      }
+    },
+    {
+      "key": "baseUrl",
+      "providerHost": true,
+      "tunnel": "address",
+      "label": "Self-hosted URL",
+      "description": "Only for a self-hosted Sentry: the address you open Sentry at, e.g. https://sentry.example.com. Leave empty on sentry.io.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "https://sentry.example.com"
+    },
+    {
+      "key": "authToken",
+      "label": "Auth Token",
+      "description": "An internal integration token (Settings, Developer Settings, New Internal Integration; it starts with sntryi_) or a personal token (User Settings, Personal Tokens; sntryu_). Grant Organization, Project, Team, Issue & Event, Release and Alerts permissions: Read for read-only, Read & Write for actions. Organization tokens (sntrys_) cannot be used.",
+      "sensitive": true,
+      "placeholder": "sntryi_…",
+      "helpLink": {
+        "label": "Sentry auth tokens",
+        "url": "https://docs.sentry.io/account/auth-tokens/"
+      }
+    },
+    {
+      "key": "organization",
+      "label": "Organization",
+      "description": "The Sentry organization to manage. The list shows every organization the token can see in the chosen region.",
+      "sensitive": false,
+      "providerOptions": {
+        "dependsOn": ["authToken", "region"]
+      },
+      "placeholder": "Organization slug"
+    },
+    {
+      "key": "planFee",
+      "label": "Plan Fee (USD per month)",
+      "description": "Your plan's monthly base fee, written on the 1st of each month. List price is $26 for Team and $80 for Business (annual billing). Enter 0 on the free Developer plan.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "26",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "errorPrice",
+      "label": "Price per Error (USD)",
+      "description": "Pay-as-you-go price for each accepted error beyond the included volume. List price is $0.0003625 on Team and $0.0011125 on Business; enter your reserved or contract rate if it differs.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "0.0003625",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "errorsIncluded",
+      "label": "Errors Included per Month",
+      "description": "Errors your plan includes each month (50,000 on Team and Business, plus any reserved volume you bought).",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "50000",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "spanPrice",
+      "label": "Price per Span (USD)",
+      "description": "Pay-as-you-go price for each accepted span beyond the included volume. List price is $0.000002 on Team and $0.000004 on Business.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "0.000002",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "spansIncluded",
+      "label": "Spans Included per Month",
+      "description": "Spans your plan includes each month (5,000,000, plus any reserved volume).",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "5000000",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "transactionPrice",
+      "label": "Price per Transaction (USD)",
+      "description": "Only for older plans billed by transaction instead of span. Sentry no longer publishes a price, so transactions are left out of cost until you enter your contract rate.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "No published price",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "replayPrice",
+      "label": "Price per Replay (USD)",
+      "description": "Pay-as-you-go price for each accepted session replay beyond the included volume. List price is $0.00375.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "0.00375",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "replaysIncluded",
+      "label": "Replays Included per Month",
+      "description": "Replays your plan includes each month (50, plus any reserved volume).",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "50",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "attachmentPricePerGb",
+      "label": "Attachment Price per GB (USD)",
+      "description": "Pay-as-you-go price per GB of attachments beyond the included volume. List price is $0.3125.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "0.3125",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "attachmentGbIncluded",
+      "label": "Attachment GB Included per Month",
+      "description": "Attachment storage your plan includes each month (1 GB, plus any reserved volume).",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "1",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "logPricePerGb",
+      "label": "Log Price per GB (USD)",
+      "description": "Price per GB of logs beyond the included volume. List price is $0.50.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "0.50",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "logGbIncluded",
+      "label": "Log GB Included per Month",
+      "description": "Logs your plan includes each month (5 GB).",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "5",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "continuousProfilingPricePerHour",
+      "label": "Continuous Profiling Price per Hour (USD)",
+      "description": "Price per profile hour of continuous (backend) profiling. List price is $0.0315.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "0.0315",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "uiProfilingPricePerHour",
+      "label": "UI Profiling Price per Hour (USD)",
+      "description": "Price per profile hour of UI (browser and mobile) profiling. List price is $0.25.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "0.25",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "cronMonitorPrice",
+      "label": "Price per Cron Monitor (USD per month)",
+      "description": "Price per active cron monitor each month beyond the included ones. List price is $0.78. Paused monitors are not billed.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "0.78",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "cronMonitorsIncluded",
+      "label": "Cron Monitors Included",
+      "description": "Cron monitors your plan includes (1).",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "1",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "uptimeMonitorPrice",
+      "label": "Price per Uptime Monitor (USD per month)",
+      "description": "Price per active uptime monitor each month beyond the included ones. List price is $1.00.",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "1.00",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "uptimeMonitorsIncluded",
+      "label": "Uptime Monitors Included",
+      "description": "Uptime monitors your plan includes (1).",
+      "sensitive": false,
+      "optional": true,
+      "defaultValue": "1",
+      "helpLink": {
+        "label": "Sentry pricing",
+        "url": "https://docs.sentry.io/pricing/"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "region", "tag"],
+    "maxHistoryDays": 90,
+    "restatementDays": 35,
+    "estimated": true
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "costs",
+        "label": "Usage and cost",
+        "description": "Usage per data category and project from the usage stats API, priced into estimated cost.",
+        "requiredPermissions": [
+          {
+            "id": "org:read",
+            "label": "org:read"
+          }
+        ]
+      },
+      {
+        "id": "projects",
+        "label": "Projects and client keys",
+        "description": "List projects and their client keys (DSNs); create, rename and delete projects; edit, enable and disable keys.",
+        "requiredPermissions": [
+          {
+            "id": "org:read",
+            "label": "org:read"
+          },
+          {
+            "id": "project:read",
+            "label": "project:read"
+          },
+          {
+            "id": "project:write",
+            "label": "project:write"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "teams",
+        "label": "Teams",
+        "description": "List teams; create, rename and delete them.",
+        "requiredPermissions": [
+          {
+            "id": "team:read",
+            "label": "team:read"
+          },
+          {
+            "id": "team:write",
+            "label": "team:write"
+          }
+        ]
+      },
+      {
+        "id": "issues",
+        "label": "Issues",
+        "description": "List unresolved issues and chart their events; resolve, archive and reopen them.",
+        "requiredPermissions": [
+          {
+            "id": "event:read",
+            "label": "event:read"
+          },
+          {
+            "id": "event:write",
+            "label": "event:write"
+          }
+        ]
+      },
+      {
+        "id": "releases",
+        "label": "Releases",
+        "requiredPermissions": [
+          {
+            "id": "project:releases",
+            "label": "project:releases"
+          }
+        ]
+      },
+      {
+        "id": "alerts",
+        "label": "Alerts and monitors",
+        "description": "List alerts and monitors (detectors); enable, disable, rename and delete them.",
+        "requiredPermissions": [
+          {
+            "id": "alerts:read",
+            "label": "alerts:read"
+          },
+          {
+            "id": "alerts:write",
+            "label": "alerts:write"
+          }
+        ]
+      },
+      {
+        "id": "crons",
+        "label": "Cron and uptime monitors",
+        "description": "List cron and uptime monitors and chart check-ins; pause, resume, mute, edit and delete them.",
+        "requiredPermissions": [
+          {
+            "id": "alerts:read",
+            "label": "alerts:read"
+          },
+          {
+            "id": "alerts:write",
+            "label": "alerts:write"
+          },
+          {
+            "id": "project:write",
+            "label": "project:write"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "Token scopes",
+      "language": "text"
+    }
+  },
+  "statusFeed": {
+    "url": "https://status.sentry.io/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.sentry.io"
+  },
+  "rateLimit": {
+    "capacity": 10,
+    "refillPerSecond": 5
+  },
+  "oauth": {
+    "authorizeUrl": "https://sentry.io/oauth/authorize/",
+    "tokenUrl": "https://sentry.io/oauth/token/",
+    "scopes": [
+      "org:read",
+      "project:read",
+      "project:write",
+      "project:releases",
+      "team:read",
+      "team:write",
+      "event:read",
+      "event:write",
+      "alerts:read",
+      "alerts:write"
+    ],
+    "tokenField": "authToken",
+    "clients": {
+      "server": {
+        "pkce": true
+      },
+      "desktop": {
+        "loopbackHost": "127.0.0.1"
+      }
+    },
+    "access": "read-write",
+    "refresh": "rotating",
+    "docsUrl": "https://docs.sentry.io/api/auth/"
+  }
+}

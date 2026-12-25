@@ -1,0 +1,142 @@
+import { includes } from "std/collections"
+import { finite, floor } from "std/math"
+import { SqlDb } from "std/sql"
+import { jsonValue } from "std/json"
+import { emailAddressProblem, isValidTimeZone, normalizeEmailAddress } from "./domains/wave4_alerts_notifications"
+import { FoundRows, Outcome, broken, done, findRows, refused } from "./found"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { nextSendIso } from "./parcels"
+import { slackConfigured } from "./slack"
+import { emailConfigured } from "./deliver"
+
+// When and where a report, a canvas or a dashboard is sent on its own.
+
+const MOST_OF_EACH = 20
+const MOST_SCHEDULES = 10
+
+export struct SchedulePlan {
+    // Everything a new or replaced schedule stores, "problem" aside.
+    fields: Json
+    problem: string
+}
+
+func textsOf(value: Json) string[] {
+    var out: string[] = []
+    for v in value.list() { if !includes(out, v.asText()) { out.push(v.asText()) } }
+    return out
+}
+
+func wholeIn(value: Json, least: number, most: number) bool {
+    n := value.asNum()
+    return value.kind() == "number" && finite(n) && floor(n) == n && n >= least && n <= most
+}
+
+func liveChannels(db: SqlDb, orgId: string) FoundRows {
+    return findRows(db, "SELECT c.id, c.channel_name FROM slack_channels c JOIN slack_installations i ON i.id = c.installation_id WHERE c.organization_id = $1 AND i.deleted_at IS NULL ORDER BY c.channel_name", [jsonValue(orgId)])
+}
+
+func webhooks(db: SqlDb, orgId: string) FoundRows {
+    return findRows(db, "SELECT id, label FROM msteams_webhooks WHERE organization_id = $1 ORDER BY label", [jsonValue(orgId)])
+}
+
+func allIn(ids: string[], rows: Json[]) bool {
+    var known: string[] = []
+    for row in rows { known.push(row.text("id")) }
+    for id in ids { if !includes(known, id) { return false } }
+    return true
+}
+
+// A schedule can only point at places somebody connected, never at a raw id.
+export func plannedSchedule(db: SqlDb, orgId: string, body: Json, nowSec: number) SchedulePlan {
+    no := (problem: string) => SchedulePlan { fields: Json {}, problem }
+    cadence := body.text("cadence")
+    if !includes(["daily", "weekly", "monthly"], cadence) { return no("cadence must be one of: daily, weekly, monthly") }
+    sendDay := body.get("sendDay").present() ? body.get("sendDay") : jsonValue(1)
+    if !wholeIn(sendDay, 1, 7) { return no("sendDay must be 1 (Monday) through 7 (Sunday)") }
+    sendDayOfMonth := body.get("sendDayOfMonth").present() ? body.get("sendDayOfMonth") : jsonValue(1)
+    if !wholeIn(sendDayOfMonth, 1, 31) { return no("sendDayOfMonth must be 1 through 31 (31 clamps to the month's last day)") }
+    if !wholeIn(body.get("hour"), 0, 23) { return no("hour must be an integer from 0 to 23") }
+    timezone := body.text("timezone")
+    if !isValidTimeZone(timezone) { return no("Unknown time zone: " + timezone) }
+    var emails: string[] = []
+    for raw in body.get("emailRecipients").list() {
+        wrong := emailAddressProblem(raw.asText())
+        if wrong != "" { return no(wrong) }
+        email := normalizeEmailAddress(raw.asText())
+        if !includes(emails, email) { emails.push(email) }
+    }
+    if emails.length > MOST_OF_EACH { return no("At most " + MOST_OF_EACH + " email recipients per schedule") }
+    channels := textsOf(body.get("slackChannelIds"))
+    if channels.length > MOST_OF_EACH { return no("At most " + MOST_OF_EACH + " Slack channels per schedule") }
+    if channels.length > 0 {
+        live := liveChannels(db, orgId)
+        if live.problem != "" { return no("Slack channels could not be checked: " + live.problem) }
+        if !allIn(channels, live.rows) { return no("One or more Slack channels are unknown or their workspace was disconnected") }
+    }
+    teams := textsOf(body.get("teamsWebhookIds"))
+    if teams.length > MOST_OF_EACH { return no("At most " + MOST_OF_EACH + " Teams webhooks per schedule") }
+    if teams.length > 0 {
+        known := webhooks(db, orgId)
+        if known.problem != "" { return no("Teams webhooks could not be checked: " + known.problem) }
+        if !allIn(teams, known.rows) { return no("One or more Teams webhooks are unknown") }
+    }
+    if channels.length + teams.length + emails.length == 0 { return no("A schedule needs at least one destination; a Slack channel, a Teams webhook, or an email address") }
+    timing := Json { cadence, sendDay, sendDayOfMonth, hour: body.num("hour"), timezone, enabled: body.get("enabled").kind() != "boolean" || body.flag("enabled") }
+    // What the last attempt did belongs to the schedule as it was.
+    return SchedulePlan {
+        fields: timing.merge(Json {
+            slackChannelIds: channels,
+            teamsWebhookIds: teams,
+            emailRecipients: emails,
+            nextSendAt: nextSendIso(timing, nowSec),
+            lastStatus: "",
+            lastError: "",
+            attemptCount: 0
+        }),
+        problem: ""
+    }
+}
+
+// `column` says what is being sent: its schedules are limited together, also
+// when several are added at once. `fields` are from plannedSchedule, and
+// `attachPdf` where a file can go with it.
+export func addSchedule(db: SqlDb, orgId: string, column: string, parentId: string, noun: string, fields: Json, owner: string, userId: string, nowMs: number) Outcome {
+    id := uuid()
+    var full = ""
+    failed := together(db, (batch: Batch) => {
+        takeTurn(batch, "delivery-schedules:" + parentId)
+        if rowsIn(batch, "SELECT id FROM report_notifications WHERE " + column + " = $1", [jsonValue(parentId)]).length >= MOST_SCHEDULES {
+            full = noun + " can have at most " + MOST_SCHEDULES + " delivery schedules"
+            return
+        }
+        changeIn(
+            batch,
+            "INSERT INTO report_notifications (id, organization_id, " + column + ", cadence, send_day, send_day_of_month, hour, timezone, slack_channel_ids, teams_webhook_ids, email_recipients, enabled, next_send_at, attach_pdf, visibility_user_id, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $17)",
+            [
+                jsonValue(id), jsonValue(orgId), jsonValue(parentId), fields.get("cadence"), fields.get("sendDay"), fields.get("sendDayOfMonth"), fields.get("hour"), fields.get("timezone"), jsonValue(fields.get("slackChannelIds").encode()), jsonValue(fields.get("teamsWebhookIds").encode()), jsonValue(fields.get("emailRecipients").encode()),
+                jsonValue(fields.flag("enabled")), textOr(fields.text("nextSendAt")), jsonValue(fields.flag("attachPdf")), textOr(owner), textOr(userId), jsonValue(isoFromMillis(nowMs))
+            ]
+        )
+    })
+    if full != "" { return refused(400, full) }
+    return failed != "" ? broken("[schedules] add", failed) : done(Json { id })
+}
+
+func textOr(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+export struct DeliveryTargets {
+    targets: Json
+    problem: string
+}
+
+export func deliveryTargets(db: SqlDb, orgId: string) DeliveryTargets {
+    channels := liveChannels(db, orgId)
+    teams := webhooks(db, orgId)
+    var slackChannels: Json[] = []
+    if slackConfigured() { for c in channels.rows { slackChannels.push(Json { id: c.text("id"), label: "#" + c.text("channel_name") }) } }
+    var teamsWebhooks: Json[] = []
+    for w in teams.rows { teamsWebhooks.push(Json { id: w.text("id"), label: w.text("label") }) }
+    return DeliveryTargets { targets: Json { slackChannels, teamsWebhooks, emailAvailable: emailConfigured() }, problem: channels.problem != "" ? channels.problem : teams.problem }
+}

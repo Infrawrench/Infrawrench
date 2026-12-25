@@ -1,0 +1,272 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { isoFromMillis, now } from "std/time"
+import { doPost, idSegment, tailExternalId } from "./api"
+import { regionDisplay } from "./constants"
+import { computeCreateResource, computeGetCreateConfig } from "./create_compute"
+import { databaseCreateResource, databaseGetCreateConfig } from "./create_database"
+import { storageCreateResource, storageGetCreateConfig } from "./create_storage"
+import { networkingCreateResource, networkingGetCreateConfig } from "./create_networking"
+import { genaiCreateResource, genaiGetCreateConfig } from "./create_genai"
+import { servicesCreateResource, servicesGetCreateConfig } from "./create_services"
+
+func projectGetCreateConfig(typeId: string) Json {
+    if typeId != "project" { return Json { ok: true, handled: false } }
+    return Json {
+        ok: true,
+        handled: true,
+        config: Json {
+            fields: [
+                Json { key: "name", label: "Project Name", kind: "text", required: true },
+                Json {
+                    key: "purpose",
+                    label: "Purpose",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "Web Application", label: "Web Application" },
+                        Json { id: "API", label: "API" },
+                        Json { id: "Mobile Application", label: "Mobile Application" },
+                        Json { id: "Website", label: "Website" },
+                        Json { id: "CI/CD", label: "CI/CD" },
+                        Json { id: "Other", label: "Other" }
+                    ],
+                    defaultValue: "Web Application"
+                },
+                Json { key: "description", label: "Description", kind: "text", required: false },
+                Json {
+                    key: "environment",
+                    label: "Environment",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "Development", label: "Development" },
+                        Json { id: "Staging", label: "Staging" },
+                        Json { id: "Production", label: "Production" }
+                    ],
+                    defaultValue: "Development"
+                }
+            ]
+        }
+    }
+}
+
+func projectCreateResource(cfg: Json, http: HttpHostServices, typeId: string, accountId: string, fields: Json) Json {
+    if typeId != "project" { return Json { ok: true, handled: false } }
+    postRes := doPost(cfg, http, "/projects", Json {}, Json {
+        name: fields.text("name"),
+        purpose: fields.text("purpose") != "" ? fields.text("purpose") : "Web Application",
+        description: fields.text("description"),
+        environment: fields.text("environment") != "" ? fields.text("environment") : "Development"
+    })
+    if !postRes.flag("ok") { return postRes }
+    p := postRes.get("body").get("project")
+    pid := p.text("id")
+    nowStr := isoFromMillis(now())
+    return Json {
+        ok: true,
+        handled: true,
+        item: Json {
+            id: accountId + ":project:" + pid,
+            pluginId: "digitalocean",
+            resourceTypeId: "project",
+            accountId,
+            displayName: p.text("name") != "" ? p.text("name") : fields.text("name"),
+            fields: Json {
+                name: p.text("name") != "" ? p.text("name") : fields.text("name"),
+                purpose: p.text("purpose") != "" ? p.text("purpose") : fields.text("purpose"),
+                description: p.text("description") != "" ? p.text("description") : fields.text("description"),
+                environment: p.text("environment") != "" ? p.text("environment") : fields.text("environment")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: pid,
+            createdAt: p.text("created_at") != "" ? p.text("created_at") : nowStr,
+            updatedAt: p.text("updated_at") != "" ? p.text("updated_at") : nowStr
+        }
+    }
+}
+
+func containerRegistryGetCreateConfig(typeId: string) Json {
+    if typeId != "container-registry" { return Json { ok: true, handled: false } }
+    var regOpts: Json[] = [Json { id: "", label: "Automatic (nearest datacenter)" }]
+    for slug in ["nyc3", "sfo3", "ams3", "fra1", "sgp1", "blr1", "syd1"] {
+        info := regionDisplay(slug)
+        lbl := info.present() ? slug + " (" + info.text("location") + ")" : slug
+        regOpts.push(Json { id: slug, label: lbl })
+    }
+    return Json {
+        ok: true,
+        handled: true,
+        config: Json {
+            fields: [
+                Json {
+                    key: "name",
+                    label: "Name",
+                    kind: "text",
+                    required: true,
+                    description: "Globally unique across all DO registries (lowercase letters, digits, hyphens). Becomes registry.digitalocean.com/<name>."
+                },
+                Json {
+                    key: "subscriptionTier",
+                    label: "Subscription Tier",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "starter",
+                    options: [
+                        Json { id: "starter", label: "Starter (free, 1 repo, 500 MiB)" },
+                        Json { id: "basic", label: "Basic ($5/mo, 5 repos, 5 GiB)" },
+                        Json { id: "professional", label: "Professional ($20/mo, unlimited repos, 100 GiB)" }
+                    ]
+                },
+                Json {
+                    key: "region",
+                    label: "Region",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "",
+                    options: regOpts
+                }
+            ]
+        }
+    }
+}
+
+func containerRegistryCreateResource(cfg: Json, http: HttpHostServices, typeId: string, accountId: string, fields: Json) Json {
+    if typeId != "container-registry" { return Json { ok: true, handled: false } }
+    tier := fields.text("subscriptionTier") != "" ? fields.text("subscriptionTier") : "starter"
+    var body = Json {
+        name: fields.text("name"),
+        subscription_tier_slug: tier
+    }
+    if fields.text("region") != "" { body = body.set("region", jsonValue(fields.text("region"))) }
+    postRes := doPost(cfg, http, "/registry", Json {}, body)
+    if !postRes.flag("ok") { return postRes }
+    r := postRes.get("body").get("registry")
+    name := r.text("name") != "" ? r.text("name") : fields.text("name")
+    nowStr := isoFromMillis(now())
+    return Json {
+        ok: true,
+        handled: true,
+        item: Json {
+            id: accountId + ":container-registry:" + name,
+            pluginId: "digitalocean",
+            resourceTypeId: "container-registry",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                subscriptionTier: tier,
+                region: r.text("region") != "" ? r.text("region") : fields.text("region"),
+                storageUsageBytes: r.num("storage_usage_bytes"),
+                createdAt: r.text("created_at") != "" ? r.text("created_at") : nowStr
+            },
+            resolvedOutputs: Json {
+                endpoint: "registry.digitalocean.com/" + name,
+                serverUrl: "registry.digitalocean.com"
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: r.text("created_at") != "" ? r.text("created_at") : nowStr,
+            updatedAt: nowStr
+        }
+    }
+}
+
+export func doGetCreateConfig(
+    cfg: Json,
+    http: HttpHostServices,
+    listSpacesOrigins: () => string[],
+    typeId: string,
+    parentResourceId: string
+) Json {
+    r1 := computeGetCreateConfig(cfg, http, typeId, parentResourceId)
+    if !r1.flag("ok") || r1.flag("handled") { return r1 }
+    r2 := storageGetCreateConfig(cfg, http, typeId, parentResourceId)
+    if !r2.flag("ok") || r2.flag("handled") { return r2 }
+    r3 := databaseGetCreateConfig(cfg, http, typeId, parentResourceId)
+    if !r3.flag("ok") || r3.flag("handled") { return r3 }
+    r4 := networkingGetCreateConfig(cfg, http, typeId, parentResourceId)
+    if !r4.flag("ok") || r4.flag("handled") { return r4 }
+    r5 := projectGetCreateConfig(typeId)
+    if !r5.flag("ok") || r5.flag("handled") { return r5 }
+    r6 := genaiGetCreateConfig(cfg, http, typeId, parentResourceId)
+    if !r6.flag("ok") || r6.flag("handled") { return r6 }
+    r7 := containerRegistryGetCreateConfig(typeId)
+    if !r7.flag("ok") || r7.flag("handled") { return r7 }
+    r8 := servicesGetCreateConfig(cfg, http, listSpacesOrigins, typeId, parentResourceId)
+    if !r8.flag("ok") || r8.flag("handled") { return r8 }
+    return Json { ok: false, error: "No create config for type \"" + typeId + "\"" }
+}
+
+export func doCreateResource(
+    cfg: Json,
+    credentials: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    var warnings: Json[] = []
+    parentExternalId := parentResourceId != "" ? tailExternalId(parentResourceId) : fields.text("projectId")
+    effectiveParentId := parentResourceId != "" ? parentResourceId : (parentExternalId != "" ? accountId + ":project:" + parentExternalId : "")
+
+    assignToProjectIfNeeded := (urn: string) => {
+        if parentExternalId == "" { return }
+        seg := idSegment(parentExternalId)
+        if !seg.flag("ok") { return }
+        res := doPost(cfg, http, "/projects/" + seg.text("value") + "/resources", Json {}, Json {
+            resources: [urn]
+        })
+        if !res.flag("ok") {
+            warnings.push(Json {
+                code: "do.project-assignment-failed",
+                message: "Failed to assign " + urn + " to project " + parentExternalId + ": " + res.text("error")
+            })
+        }
+    }
+
+    var res = computeCreateResource(cfg, http, typeId, accountId, fields, effectiveParentId, assignToProjectIfNeeded)
+    if !res.flag("ok") { return res }
+    if !res.flag("handled") {
+        res = storageCreateResource(cfg, credentials, http, typeId, accountId, fields, effectiveParentId, assignToProjectIfNeeded)
+        if !res.flag("ok") { return res }
+    }
+    if !res.flag("handled") {
+        res = databaseCreateResource(cfg, http, typeId, accountId, fields, parentResourceId, parentExternalId, effectiveParentId, assignToProjectIfNeeded)
+        if !res.flag("ok") { return res }
+    }
+    if !res.flag("handled") {
+        res = networkingCreateResource(cfg, http, typeId, accountId, fields, parentExternalId, effectiveParentId)
+        if !res.flag("ok") { return res }
+    }
+    if !res.flag("handled") {
+        res = projectCreateResource(cfg, http, typeId, accountId, fields)
+        if !res.flag("ok") { return res }
+    }
+    if !res.flag("handled") {
+        res = genaiCreateResource(cfg, http, typeId, accountId, fields, parentResourceId, parentExternalId)
+        if !res.flag("ok") { return res }
+    }
+    if !res.flag("handled") {
+        res = containerRegistryCreateResource(cfg, http, typeId, accountId, fields)
+        if !res.flag("ok") { return res }
+    }
+    if !res.flag("handled") {
+        res = servicesCreateResource(cfg, http, typeId, accountId, fields, parentExternalId)
+        if !res.flag("ok") { return res }
+    }
+    if !res.flag("handled") {
+        return Json { ok: false, error: "DigitalOcean plugin: createResource not supported for type \"" + typeId + "\"" }
+    }
+
+    var result = Json {
+        resource: res.get("item"),
+        warnings
+    }
+    if res.get("credentialUpdates").kind() == "object" {
+        result = result.set("credentialUpdates", res.get("credentialUpdates"))
+    }
+    return Json { ok: true, result }
+}

@@ -1,0 +1,115 @@
+import { jsonValue } from "std/json"
+import { trim, split, toLower, substring, len, endsWith } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+
+export func svcLinodes() string { return "Linodes" }
+export func svcBackups() string { return "Backups" }
+export func svcBlockStorage() string { return "Block Storage" }
+export func svcNodeBalancers() string { return "NodeBalancers" }
+export func svcKubernetes() string { return "Kubernetes (LKE)" }
+export func svcDatabases() string { return "Managed Databases" }
+export func svcObjectStorage() string { return "Object Storage" }
+export func svcTransfer() string { return "Network Transfer" }
+export func svcIps() string { return "IP Addresses" }
+export func svcReservedIps() string { return "Reserved IPs" }
+export func svcImages() string { return "Images" }
+export func svcLongview() string { return "Longview" }
+export func svcManaged() string { return "Linode Managed" }
+
+func resourceOf(chunk: string) Json {
+    t := trim(chunk)
+    if t == "" { return Json {} }
+    matches := findMatches("^(.*?)\\s*\\((\\d+)\\)\\s*$", "", t).list()
+    if matches.length > 0 && matches[0].list().length >= 3 {
+        parts := matches[0].list()
+        return Json {
+            label: trim(parts[1].asText()),
+            id: parts[2].asText()
+        }
+    }
+    return Json { label: t }
+}
+
+func stripTrailingParens(lead: string) string {
+    matches := findMatches("\\s*\\(.*\\)\\s*$", "", lead).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        tail := matches[0].list()[0].asText()
+        if tail != "" && endsWith(lead, tail) {
+            return trim(substring(lead, 0, len(lead) - len(tail)))
+        }
+    }
+    return trim(lead)
+}
+
+func serviceForLeading(lead: string) string {
+    l := toLower(lead)
+    if testPattern("backup", "", l) { return svcBackups() }
+    if testPattern("storage volume|block storage|volume", "", l) { return svcBlockStorage() }
+    if testPattern("nodebalancer", "", l) { return svcNodeBalancers() }
+    if testPattern("kubernetes|lke|high availability control plane|control plane", "", l) { return svcKubernetes() }
+    if testPattern("dbaas|database", "", l) { return svcDatabases() }
+    if testPattern("object storage", "", l) { return svcObjectStorage() }
+    if testPattern("transfer|bandwidth", "", l) { return svcTransfer() }
+    if testPattern("reserved ip", "", l) { return svcReservedIps() }
+    if testPattern("\\bip\\b|ipv4|ipv6|address", "", l) { return svcIps() }
+    if testPattern("image", "", l) { return svcImages() }
+    if testPattern("longview", "", l) { return svcLongview() }
+    if testPattern("managed", "", l) { return svcManaged() }
+    if testPattern("^(nanode|linode|dedicated|premium|high memory|gpu|rtx|accelerated|netint|standard)\\b", "i", lead) {
+        return svcLinodes()
+    }
+    cleaned := stripTrailingParens(lead)
+    return cleaned != "" ? cleaned : "Other"
+}
+
+export func parseInvoiceItemLabel(label: string) Json {
+    text := trim(label)
+    if text == "" { return Json { service: "Other" } }
+    rawChunks := split(text, " - ")
+    var chunks: string[] = []
+    for c in rawChunks { chunks.push(trim(c)) }
+    lead := chunks[0]
+
+    if chunks.length < 2 {
+        r := resourceOf(lead)
+        rId := r.text("id")
+        src := rId != "" && r.text("label") != "" ? r.text("label") : lead
+        svc := serviceForLeading(src)
+        var out = Json { service: svc }
+        if rId != "" { out = out.set("resourceId", jsonValue(rId)) }
+        return out
+    }
+
+    if testPattern("^backup", "i", lead) {
+        r := chunks.length > 2 ? resourceOf(chunks[2]) : Json {}
+        var out = Json { service: svcBackups(), plan: chunks[1] }
+        if r.text("label") != "" { out = out.set("resourceLabel", jsonValue(r.text("label"))) }
+        if r.text("id") != "" { out = out.set("resourceId", jsonValue(r.text("id"))) }
+        return out
+    }
+
+    if testPattern("^dbaas$", "i", lead) || testPattern("^managed database", "i", lead) {
+        r := resourceOf(chunks[chunks.length - 1])
+        var out = Json { service: svcDatabases() }
+        if chunks.length > 2 { out = out.set("plan", jsonValue(chunks[1])) }
+        if r.text("label") != "" { out = out.set("resourceLabel", jsonValue(r.text("label"))) }
+        if r.text("id") != "" { out = out.set("resourceId", jsonValue(r.text("id"))) }
+        return out
+    }
+
+    if testPattern("^(storage volume|block storage)", "i", lead) {
+        r := resourceOf(chunks[1])
+        var out = Json { service: svcBlockStorage() }
+        if r.text("label") != "" { out = out.set("resourceLabel", jsonValue(r.text("label"))) }
+        if r.text("id") != "" { out = out.set("resourceId", jsonValue(r.text("id"))) }
+        return out
+    }
+
+    r := resourceOf(chunks[1])
+    svc := serviceForLeading(lead)
+    var out = Json { service: svc }
+    if svc == svcLinodes() { out = out.set("plan", jsonValue(lead)) }
+    if r.text("label") != "" { out = out.set("resourceLabel", jsonValue(r.text("label"))) }
+    if r.text("id") != "" { out = out.set("resourceId", jsonValue(r.text("id"))) }
+    return out
+}

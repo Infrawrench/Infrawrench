@@ -1,0 +1,237 @@
+import { readJson } from "std/json"
+import { join, substring } from "std/str"
+import { strings, invalid } from "../records"
+import { presentRun } from "./runData"
+import { liveState, livePipelines, finishedPipelines, jobKey } from "./live"
+import { layout } from "./layout"
+import { jobOutput } from "./output"
+
+func subtitle(run: Json) string {
+    event := run.text("event")
+    branch := run.text("headRef")
+    if event == "pull-request" {
+        return run.text("source") == "git" ? "On: branch page of " + branch : "On: pull request #" + run.text("pullNumber")
+    }
+    if event == "schedule" { return "On: schedule, on " + branch }
+    if event == "manual" { return "On: manual run, on " + branch }
+    return "On: push to " + branch
+}
+
+export func runReport(raw: string, previous: string, frames: string, opened: string, locale: string, current: number) string {
+    detail := readJson(raw)
+    run := detail.get("run")
+    if run.kind() != "object" { return invalid("Could not read the CI response.") }
+    live := run.text("status") == "running"
+    jobs := detail.get("jobs").present() ? detail.get("jobs") : run.get("jobs")
+    var reports = Json {}
+    for report in jobs.list() { reports = reports.set(jobKey(report.text("pipeline"),report.text("id")),report) }
+    var state = Json {}
+    var source: Json[] = []
+    if live {
+        state = liveState(readJson(previous),readJson(frames).list(),current)
+        source = livePipelines(state)
+    } else {
+        source = finishedPipelines(jobs.list())
+    }
+    var pipelines: Json[] = []
+    var downloads: Json[] = []
+    var output: Json[] = []
+    expanded := strings(readJson(opened).list())
+    machines := detail.rows("cloudJobs")
+    for pipeline in source {
+        pipelines.push(layout(pipeline,expanded,subtitle(run),current))
+        for job in pipeline.rows("jobs") {
+            key := jobKey(job.text("pipeline"),job.text("id"))
+            row := jobOutput(job,reports.get(key),state.get("jobs").get(key),machines,current,locale)
+            output.push(row)
+            for file in row.rows("kept") { downloads.push(file) }
+        }
+    }
+    var inputs: Json[] = []
+    for name in run.get("inputs").keys() { inputs.push(Json { name, value: run.get("inputs").get(name) }) }
+    var result = Json {
+        run: presentRun(run,current), pipelines, output, downloads, live, reported: jobs.kind() != "null",
+        shortSha: substring(run.text("sha"),0,12), inputs
+    }
+    if live { result = result.set("state",state) }
+    if run.get("retryOfRunId").present() { result = result.set("retry",substring(run.text("retryOfRunId"),0,8)) }
+    if run.get("retriedAsRunId").present() { result = result.set("retried",substring(run.text("retriedAsRunId"),0,8)) }
+    if run.get("concurrencyGroups").present() { result = result.set("groups",join(strings(run.rows("concurrencyGroups")),", ")) }
+    return result.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { contains, split } from "std/str"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func final_ci_report_keeps_durations_dependency_edges_and_files_on_correct_job() {
+        detail := Json {
+            run: Json {
+                id: "job-1",
+                repoFullName: "example/checkout",
+                event: "push",
+                headRef: "main",
+                sha: "4502ac94502ac94502ac94502ac94502ac9b8ed6",
+                pullNumber: null,
+                headRepoFullName: null,
+                fromFork: false,
+                actorLogin: "person",
+                status: "failed",
+                statusReason: null,
+                createdAt: "2026-12-15T10:00:00Z",
+                startedAt: "2026-12-15T10:00:00Z",
+                finishedAt: "2026-12-15T10:01:16Z",
+                jobs: [
+                    Json { pipeline: "CI", id: "install", name: "Install", status: "passed", reason: null, durationMs: 15000, needs: [] },
+                    Json { pipeline: "CI", id: "test", name: "Unit tests", status: "failed", reason: null, durationMs: 61000, needs: ["install"], access: Json { resources: ["bucket"] } },
+                    Json { pipeline: "CI", id: "lint", name: "Lint", status: "passed", reason: null, durationMs: 18400, needs: ["install"] }
+                ],
+                vcpuSeconds: 152,
+                memoryGibSeconds: 204,
+                githubUrl: "https://github.com/example/checkout/commit/4502ac94502ac94502ac94502ac94502ac9b8ed6"
+            },
+            jobs: [
+                Json {
+                    pipeline: "CI",
+                    id: "install",
+                    name: "</svg><img src=\"foo\"/>",
+                    status: "passed",
+                    reason: null,
+                    durationMs: 15000,
+                    stdout: "Dependencies installed\n",
+                    stderr: "",
+                    needs: []
+                },
+                Json {
+                    pipeline: "CI",
+                    id: "test",
+                    name: "Unit tests",
+                    status: "failed",
+                    reason: null,
+                    durationMs: 61000,
+                    stdout: "Running 10 checks\n",
+                    stderr: "1 failed\n",
+                    needs: ["install"],
+                    downloads: [
+                        Json {
+                            path: "report.txt",
+                            size: 384,
+                            sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                            contentType: "text/plain",
+                            expiresAt: "2032-01-01T00:00:00Z",
+                            masked: true
+                        }
+                    ],
+                    access: Json { resources: ["bucket"] }
+                },
+                Json {
+                    pipeline: "CI",
+                    id: "lint",
+                    name: "Lint",
+                    status: "passed",
+                    reason: null,
+                    durationMs: 18400,
+                    stdout: "Lint passed\n",
+                    stderr: "",
+                    needs: ["install"]
+                }
+            ]
+        }
+
+        view := readJson(runReport(detail.encode(), "{}", "[]", "[]", "en-GB", 1765792800000))
+        assertEq(view.get("run").text("duration"), "1m 16s")
+
+        pipeline := view.rows("pipelines")[0]
+        assertEq(pipeline.rows("graph").length, 3)
+        svg := pipeline.text("svg")
+        assertEq(split(svg, "<path").length - 1, 2)
+        assert(!contains(svg, "img"))
+
+        downloads := view.rows("downloads")
+        assertEq(downloads.length, 1)
+        assertEq(downloads[0].text("path"), "report.txt")
+        assertEq(downloads[0].text("size"), "384 B")
+        assertEq(downloads[0].text("when"), "01/01/2032")
+
+        testOutput := view.rows("output")[1]
+        assert(testOutput.get("kept").equivalent(view.get("downloads")))
+        lentRows := testOutput.rows("lent")
+        assertEq(lentRows.length, 1)
+        assertEq(lentRows[0].text("label"), "Resources")
+        assertEq(lentRows[0].text("names"), "bucket")
+    }
+
+    [test]
+    func ci_stream_retains_jobs_and_interleaved_logs_across_independent_batches() {
+        detail := Json {
+            run: Json {
+                id: "job-4",
+                repoFullName: "example/checkout",
+                event: "push",
+                headRef: "main",
+                sha: "4502ac94502ac94502ac94502ac94502ac9b8ed6",
+                pullNumber: null,
+                headRepoFullName: null,
+                fromFork: false,
+                actorLogin: "person",
+                status: "running",
+                statusReason: null,
+                createdAt: "2026-12-15T10:00:00Z",
+                startedAt: null,
+                finishedAt: null,
+                jobs: null,
+                vcpuSeconds: null,
+                memoryGibSeconds: null,
+                githubUrl: "https://github.com/example/checkout/commit/4502ac94502ac94502ac94502ac94502ac9b8ed6"
+            },
+            jobs: null
+        }
+
+        batch1 := Json {
+            frames: [
+                Json {
+                    event: "pipeline-started",
+                    data: Json {
+                        pipeline: "test",
+                        jobs: [Json { key: "unit", name: "Unit tests", ids: ["unit"], needs: [] }]
+                    }
+                },
+                Json { event: "job-started", data: Json { name: "Unit tests", job: "unit" } },
+                Json { event: "output", data: Json { job: "unit", stream: "stdout", line: "first" } }
+            ]
+        }.get("frames").encode()
+
+        firstView := readJson(runReport(detail.encode(), "{}", batch1, "[]", "en-GB", 1765792800000))
+        assertEq(firstView.rows("output")[0].text("status"), "running")
+
+        batch2 := Json {
+            frames: [
+                Json { event: "new-event", data: Json {} },
+                Json { event: "output", data: Json { job: "unit", stream: "stderr", line: "second" } },
+                Json { event: "job-finished", data: Json { job: "unit", status: "failed", duration_ms: 5137 } },
+                Json { event: "run-finished", data: Json { passed: false } }
+            ]
+        }.get("frames").encode()
+
+        secondView := readJson(runReport(
+            detail.encode(),
+            firstView.get("state").encode(),
+            batch2,
+            "[]",
+            "en-GB",
+            1765792805137
+        ))
+        assertEq(secondView.get("state").flag("finished"), true)
+        row := secondView.rows("output")[0]
+        assertEq(row.text("status"), "failed")
+        assertEq(row.text("time"), "5s")
+        lines := row.rows("lines")
+        assertEq(lines.length, 2)
+        assertEq(lines[0].text("stream"), "stdout")
+        assertEq(lines[0].text("line"), "first")
+        assertEq(lines[1].text("stream"), "stderr")
+        assertEq(lines[1].text("line"), "second")
+    }
+}

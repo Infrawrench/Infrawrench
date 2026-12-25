@@ -1,0 +1,170 @@
+import { indexBy, jsonValue } from "std/json"
+import { map, unique, sorted, groupBy, includes, slice, range } from "std/collections"
+import { max } from "std/math"
+import { strings } from "../records"
+import { baseKey } from "./live"
+import { duration } from "./runData"
+
+func groupStatus(jobs: Json[]) string {
+    statuses := unique(map(jobs,(job: Json) => job.text("status")))
+    for status in ["running","failed","error","pending","cancelled"] {
+        if includes(statuses,status) { return status }
+    }
+    return statuses.length == 1 && statuses[0] == "skipped" ? "skipped" : "passed"
+}
+
+export func entry(job: Json, current: number) Json {
+    uid := jsonValue([job.text("pipeline"),job.text("id")]).encode()
+    running := job.text("status") == "running" && job.num("startedAt") != 0
+    time := running ? duration(current - job.num("startedAt")) : job.get("durationMs").present() ? duration(job.num("durationMs")) : ""
+    return job.merge(Json { uid, time })
+}
+
+func groupsFor(pipeline: string, jobs: Json[], expanded: string[], current: number) Json[] {
+    var groups: Json[] = []
+    keys := unique(map(jobs,(job: Json) => baseKey(job.text("id"))))
+    for items in groupBy(jobs,(job: Json) => baseKey(job.text("id"))) {
+        key := baseKey(items[0].text("id"))
+        uid := jsonValue([pipeline,key]).encode()
+        var needs: string[] = []
+        for job in items {
+            for name in strings(job.rows("needs")) {
+                other := baseKey(name)
+                if other != key && includes(keys,other) && !includes(needs,other) { needs.push(other) }
+            }
+        }
+        total := items.length
+        hidden := includes(expanded,uid) ? 0 : max(0,total - 8)
+        height := total == 1 ? 36 : 36 + (total - hidden + (total > 8 ? 1 : 0))*28
+        toggle := total <= 8 ? "" : hidden > 0 ? "Show " + hidden + " more" : "Show fewer"
+        groups.push(Json {
+            key, uid, needs, status: groupStatus(items), total, height, hidden, toggle,
+            jobs: map(items,(job: Json) => entry(job,current))
+        })
+    }
+    return groups
+}
+
+// Assign an edge's destination a layer below its deepest predecessor.
+// A malformed cyclic dependency must not recurse indefinitely.
+func place(key: string, groups: Json, visiting: Json, known: Json) Json {
+    if known.get(key).present() { return known }
+    path := visiting.set(key,true)
+    var layers = known
+    var layer = 0
+    for parent in strings(groups.get(key).rows("needs")) {
+        if path.flag(parent) {
+            layer = max(layer,1)
+        } else {
+            layers = place(parent,groups,path,layers)
+            layer = max(layer,layers.num(parent) + 1)
+        }
+    }
+    return layers.set(key,layer)
+}
+
+func reorder(keys: string[], neighbours: Json, positions: Json) string[] {
+    var weights = Json {}
+    for i, key := range keys {
+        adjacent := strings(neighbours.rows(key))
+        var total = 0
+        for other in adjacent { total = total + positions.num(other) }
+        weights = weights.set(key,adjacent.length == 0 ? i : total/adjacent.length)
+    }
+    return sorted(keys,(a: string,b: string) => weights.num(a) - weights.num(b))
+}
+
+func levels(groups: Json[], byKey: Json) Json {
+    var layers = Json {}
+    var parents = Json {}
+    var children = Json {}
+    var rows = Json {}
+    var positions = Json {}
+    var last = 0
+    for group in groups {
+        key := group.text("key")
+        layers = place(key,byKey,Json {},layers)
+        parents = parents.set(key,group.get("needs"))
+        for parent in strings(group.rows("needs")) {
+            var kids = strings(children.rows(parent))
+            kids.push(key)
+            children = children.set(parent,kids)
+        }
+        level := layers.text(key)
+        last = max(last,layers.num(key))
+        var keys = strings(rows.rows(level))
+        positions = positions.set(key,keys.length)
+        keys.push(key)
+        rows = rows.set(level,keys)
+    }
+    // Two stable passes each way reduce crossings while preserving tie order.
+    for direction in [1,-1,1,-1] {
+        var i = direction == 1 ? 1 : last - 1
+        for i >= 0 && i <= last {
+            level := "" + i
+            keys := reorder(strings(rows.rows(level)),direction == 1 ? parents : children,positions)
+            rows = rows.set(level,keys)
+            for pos, key := range keys { positions = positions.set(key,pos) }
+            i = i + direction
+        }
+    }
+    return Json { last, rows }
+}
+
+func widthFor(count: number) number {
+    return count*248 + max(0,count - 1)*24
+}
+
+func edges(graph: Json[], width: number, height: number) string {
+    placed := indexBy(graph,"key")
+    var paths = ""
+    for node in graph {
+        for key in strings(node.rows("needs")) {
+            parent := placed.get(key)
+            x1 := parent.num("x") + 124
+            y1 := parent.num("y") + parent.num("height")
+            x2 := node.num("x") + 124
+            y2 := node.num("y")
+            bend := max(24,(y2 - y1)/2)
+            path := "M " + x1 + " " + y1 + " C " + x1 + " " + (y1 + bend) + ", " + x2 + " " + (y2 - bend) + ", " + x2 + " " + y2
+            paths = paths + "<path d=\"" + path + "\"/>"
+        }
+    }
+    if paths == "" { return "" }
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + width + "\" height=\"" + height + "\" viewBox=\"0 0 " + width + " " + height + "\" fill=\"none\" stroke=\"#b2b2b9\" stroke-opacity=\".55\" stroke-width=\"1.25\">" + paths + "</svg>"
+}
+
+export func layout(pipeline: Json, expanded: string[], subtitle: string, current: number) Json {
+    name := pipeline.text("name")
+    groups := groupsFor(name,pipeline.rows("jobs"),expanded,current)
+    byKey := indexBy(groups,"key")
+    grid := levels(groups,byKey)
+    rows := grid.get("rows")
+    var width = 248
+    var menu: Json[] = []
+    for group in groups {
+        menu.push(Json {
+            uid: group.text("uid"), key: group.text("key"), status: group.text("status"),
+            open: group.num("total") <= 8, jobs: group.get("jobs")
+        })
+    }
+    for key in rows.keys() { width = max(width,widthFor(rows.rows(key).length)) }
+    var graph: Json[] = []
+    var y = 24
+    for layer in range(0,grid.num("last") + 1) {
+        keys := strings(rows.rows("" + layer))
+        var x = 24 + (width - widthFor(keys.length))/2
+        var tallest = 0
+        for key in keys {
+            group := byKey.get(key)
+            shown := slice(group.rows("jobs"),0,group.num("total") - group.num("hidden"))
+            graph.push(group.merge(Json { layer, x, y, width: 248, jobs: shown }))
+            x = x + 272
+            tallest = max(tallest,group.num("height"))
+        }
+        if keys.length > 0 { y = y + tallest + 72 }
+    }
+    width = width + 48
+    height := max(y - 72 + 24,84)
+    return Json { name, subtitle, menu, graph, svg: edges(graph,width,height), width, height }
+}

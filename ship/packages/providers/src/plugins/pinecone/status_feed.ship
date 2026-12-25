@@ -1,0 +1,40 @@
+import { trim, toLower } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func mapComponent(name: string) Json {
+    trimmed := trim(name)
+    if trimmed == "Index Management" || trimmed == "Console" {
+        return Json { services: [trimmed], providerWide: true }
+    }
+    if trimmed == "Assistant" {
+        return Json { services: ["Assistant"], resourceTypes: ["assistant"] }
+    }
+    if trimmed == "Inference" {
+        return Json { services: ["Inference"], resourceTypes: ["index"] }
+    }
+    if trimmed == "Serverless Indexes" || trimmed == "Pod Indexes" {
+        return Json { services: [trimmed], resourceTypes: ["index", "backup", "collection"] }
+    }
+    slMatches := findMatches("^(AWS|GCP|Azure)\\s+([a-z0-9-]+)$", "i", trimmed).list()
+    if slMatches.length > 0 && slMatches[0].list().length >= 3 {
+        region := toLower(slMatches[0].list()[2].asText())
+        return Json {
+            services: ["Serverless Indexes"],
+            regions: [region],
+            resourceTypes: ["index", "backup", "backup-schedule", "restore-job"]
+        }
+    }
+    if testPattern("^[a-z0-9]+(-[a-z0-9]+)+$", "", trimmed) {
+        return Json {
+            services: ["Pod Indexes"],
+            regions: [trimmed],
+            resourceTypes: ["index", "collection"]
+        }
+    }
+    return Json { services: [trimmed] }
+}
+
+export func parsePineconeStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, "https://status.pinecone.io", (compName: string) => mapComponent(compName))
+}

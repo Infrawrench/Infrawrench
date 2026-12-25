@@ -1,0 +1,142 @@
+import { pipelineName } from "../../pipelineNames"
+import { jsonField, jsonSubArray } from "std/json"
+import { keyTitle, keyButton, immediate, changeKey } from "./model"
+import { KeyScopes } from "./Scopes"
+import { Reveal } from "./Reveal"
+
+func inputStyle() string {
+    return "w-full bg-surface-overlay border border-border-strong rounded-lg px-3 py-2 text-sm text-on-surface-secondary placeholder:text-on-surface-faint focus:outline-none focus:border-border-strong"
+}
+
+export func KeyEditor(org: string, token: string, instance: string, target: string, data: string, reveal: string,
+    saving: (busy: bool) => void, show: (value: string) => void, finish: (refresh: bool, message: string) => void) {
+    var current = ""
+    var name = ""
+    var text = ""
+    var branches = ""
+    var filter = ""
+    var picked = "[]"
+    var busy = false
+    var failure = ""
+    var submit = false
+    mode := jsonField(target,"mode")
+    row := jsonField(target,"row")
+    lend := mode == "lend"
+    create := mode == "create"
+    if current != instance {
+        current = instance
+        name = lend ? jsonField(row,"preferredName") : ""
+        text = ""
+        branches = ""
+        picked = "[]"
+        filter = ""
+        failure = ""
+        busy = false
+        submit = immediate(mode)
+    }
+    if submit && !busy {
+        submit = false
+        busy = true
+        failure = ""
+        saving(true)
+        oid := org
+        tok := token
+        scope := instance
+        operation := mode
+        key := jsonField(row,"id")
+        title := name
+        input := text
+        pattern := branches
+        choices := picked
+        spawn (() => {
+            answer := changeKey(oid,tok,operation,key,title,input,pattern,choices)
+            if current != scope { return }
+            busy = false
+            saving(false)
+            problem := jsonField(answer,"error")
+            if problem != "" {
+                if immediate(operation) { finish(false,problem) } else { failure = problem }
+                return
+            }
+            if operation == "create" || operation == "rotate" || operation == "generate" {
+                if jsonField(answer,operation == "generate" ? "privateKey" : "key") == "" {
+                    finish(true,"The server did not return a key. Check the key list before retrying.")
+                } else {
+                    show(answer)
+                }
+                return
+            }
+            finish(true,"")
+        })()
+    }
+    cancel := () => {
+        if !busy { finish(reveal != "","") }
+    }
+    if reveal != "" { return <Reveal value={reveal} close={cancel} /> }
+    if immediate(mode) { return <div /> }
+    title := keyTitle(mode)
+    valid := !lend || pipelineName(name)
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 flex items-center justify-center bg-black/60 backdrop-blur-sm p-6">
+            <div onClickOutside={cancel} class={lend || mode == "generate"
+                ? "bg-surface-raised border border-border-strong rounded-xl w-full max-w-md shadow-2xl flex flex-col max-h-full overflow-y-auto"
+                : "bg-surface-raised border border-border-strong rounded-xl w-full max-w-lg shadow-2xl flex flex-col max-h-full overflow-y-auto"}>
+                {!lend ? (
+                    <div class="flex items-center justify-between px-5 py-4 border-b border-border">
+                        <h2 class="text-sm font-semibold text-on-surface-secondary">{title}</h2>
+                        <button class="text-on-surface-faint hover:text-on-surface-tertiary text-lg" disabled={busy} ariaLabel="Close" onClick={cancel}>×</button>
+                    </div>
+                ) : null}
+                <div class={lend ? "p-5 flex flex-col gap-3" : "p-5 flex flex-col gap-4"}>
+                    {lend ? (<h2 class="text-sm font-semibold text-on-surface-secondary">{"Use " + jsonField(row,"name") + " in CI jobs"}</h2>) : null}
+                    <div class={lend ? "flex flex-col" : "flex flex-col gap-1"}>
+                        <span class="text-xs text-on-surface-muted">{lend ? "Name in pipelines" : create ? "Name" : "Key name"}</span>
+                        <input id="access-key-name" ariaLabel={lend ? "Name in pipelines" : create ? "Name" : "Key name"} value={name}
+                            autoFocus={true} ariaInvalid={!valid} disabled={busy}
+                            class={lend ? inputStyle() + " font-mono" : inputStyle()}
+                            placeholder={lend ? "" : create ? "My desktop key" : mode == "generate" ? "production-bastion" : "my-existing-key"}
+                            onInput={(v: string) => { name = v }}
+                            onSubmit={() => { if !busy && valid { submit = true } }} />
+                    </div>
+                    {create ? (
+                        <KeyScopes groups={jsonSubArray(data,"groups")} filter={filter} choices={picked} busy={busy}
+                            search={(v: string) => { filter = v }} change={(v: string) => { picked = v }} />
+                    ) : mode == "generate" ? (
+                        <span class="text-xs text-on-surface-muted whitespace-normal">An Ed25519 keypair will be generated. The private key is only shown once. The public key will be shared with all organization members.</span>
+                    ) : mode == "import" ? (
+                        <div class="flex flex-col gap-[22px]">
+                            <div class="flex flex-col gap-1">
+                                <span class="text-xs text-on-surface-muted">Public key</span>
+                                <textarea id="ssh-key-public" ariaLabel="Public key" placeholder="ssh-ed25519 AAAA... user@host"
+                                    value={text} disabled={busy} class={inputStyle() + " font-mono h-[98px]"} onInput={(v: string) => { text = v }} />
+                            </div>
+                            <span class="text-xs text-on-surface-muted whitespace-normal">Paste your public key (e.g. from ~/.ssh/id_ed25519.pub). Only the public key is stored. The key will be shared with all organization members.</span>
+                        </div>
+                    ) : (
+                        <div class="flex flex-col gap-3">
+                            <span class="font-mono text-[11px] text-on-surface-faint">{"ssh-keys: [" + name + "]"}</span>
+                            <div class="flex flex-col">
+                                <span class="text-xs text-on-surface-muted">Repositories (owner/name, separated by commas; empty for every one)</span>
+                                <input id="access-key-repos" ariaLabel="Repositories" value={text} class={inputStyle() + " font-mono"}
+                                    disabled={busy} onInput={(v: string) => { text = v }} />
+                            </div>
+                            <div class="flex flex-col">
+                                <span class="text-xs text-on-surface-muted">Branches (empty for every branch)</span>
+                                <input id="access-key-branches" ariaLabel="Branches" placeholder="main, release/*" value={branches}
+                                    class={inputStyle() + " font-mono"} disabled={busy} onInput={(v: string) => { branches = v }} />
+                            </div>
+                        </div>
+                    )}
+                    {failure != "" ? (<span role="alert" class="text-xs text-danger whitespace-normal">{failure}</span>) : null}
+                    <div class="flex justify-end gap-2">
+                        {lend ? (<button class="px-3 py-1.5 text-sm text-on-surface-muted hover:text-on-surface" disabled={busy} onClick={cancel}>Cancel</button>) : null}
+                        <button disabled={!valid || busy} class={lend
+                            ? "px-3 py-1.5 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg"
+                            : "w-full px-3 py-2 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg"}
+                            onClick={() => { if !busy && valid { submit = true } }}>{keyButton(mode,busy)}</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}

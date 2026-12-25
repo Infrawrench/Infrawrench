@@ -1,0 +1,122 @@
+import { jsonValue } from "std/json"
+import { trim, endsWith, len, substring, replace, contains } from "std/str"
+import { resolveUrl } from "std/url"
+import { includes } from "std/collections"
+import { testPattern } from "std/regex"
+import { appendQuery, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func apiBase() string { return "https://api.coreweave.com" }
+export func observeBase() string { return "https://observe.coreweave.com" }
+
+export func bearerFetch(ctx: Json, url: string, opts: Json, httpService: HttpHostServices) Json {
+    query := opts.get("query")
+    finalUrl := query.kind() == "object" ? appendQuery(url, query) : url
+    var errorPath = opts.text("errorPath")
+    if errorPath == "" {
+        parsed := resolveUrl(url, "")
+        errorPath = parsed.kind() == "object" ? parsed.text("path") : url
+    }
+    method := opts.text("method") != "" ? opts.text("method") : "GET"
+    customCt := opts.text("contentType")
+    var headers = Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + ctx.text("token")
+    }
+    if customCt != "" {
+        headers = headers.set("Content-Type", jsonValue(customCt))
+    }
+    var reqOpts = Json {
+        vendor: "CoreWeave",
+        url: finalUrl,
+        errorPath,
+        method,
+        headers,
+        contentType: "with-body"
+    }
+    if customCt != "" {
+        reqOpts = reqOpts.set("bodyType", jsonValue(customCt))
+    }
+    if opts.get("body").present() {
+        if opts.get("body").kind() == "string" {
+            reqOpts = reqOpts.set("body", opts.get("body"))
+        } else {
+            reqOpts = reqOpts.set("body", jsonValue(opts.get("body").encode()))
+        }
+    }
+    caCert := ctx.text("caCert")
+    if caCert != "" {
+        reqOpts = reqOpts.set("caCert", jsonValue(caCert))
+    }
+    return typedRestRequest(reqOpts, httpService)
+}
+
+export func cwFetch(ctx: Json, path: string, opts: Json, httpService: HttpHostServices) Json {
+    merged := opts.kind() == "object" ? opts.set("errorPath", jsonValue(path)) : Json { errorPath: path }
+    return bearerFetch(ctx, apiBase() + path, merged, httpService)
+}
+
+export func cloudList(page: Json, key: string, path: string, siblings: string[]) Json {
+    if page.kind() == "object" && !page.get(key).exists() {
+        var alone = true
+        for k in page.keys() {
+            if k != key && !includes(siblings, k) {
+                alone = false
+                break
+            }
+        }
+        if alone {
+            return Json { ok: true, items: [] }
+        }
+    }
+    return requireListPage(page, "CoreWeave", path, key)
+}
+
+export func apiServerOrigin(endpoint: string) string {
+    var trimmed = trim(endpoint)
+    for endsWith(trimmed, "/") {
+        trimmed = substring(trimmed, 0, len(trimmed) - 1)
+    }
+    if trimmed == "" { return "" }
+    if testPattern("^https?://", "i", trimmed) {
+        return trimmed
+    }
+    return "https://" + trimmed
+}
+
+export func kubeFetch(ctx: Json, endpoint: string, path: string, opts: Json, httpService: HttpHostServices) Json {
+    origin := apiServerOrigin(endpoint)
+    if origin == "" {
+        return Json {
+            ok: false,
+            status: 0,
+            headers: Json {},
+            body: null,
+            error: "CoreWeave plugin: this cluster has no API server endpoint yet"
+        }
+    }
+    merged := opts.kind() == "object" ? opts.set("errorPath", jsonValue(path)) : Json { errorPath: path }
+    return bearerFetch(ctx, origin + path, merged, httpService)
+}
+
+export func promLabel(value: string) string {
+    escaped := replace(value, "\\", "\\\\")
+    return replace(escaped, "\"", "\\\"")
+}
+
+export func promRegexLiteral(value: string) string {
+    var out = ""
+    n := len(value)
+    var i = 0
+    for i < n {
+        ch := substring(value, i, i + 1)
+        if contains(".*+?^${}()|[]\\", ch) {
+            out = out + "\\" + ch
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return promLabel(out)
+}

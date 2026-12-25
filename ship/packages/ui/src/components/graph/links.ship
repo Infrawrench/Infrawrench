@@ -1,0 +1,59 @@
+import { Dict, dict } from "std/collections"
+import { join } from "std/str"
+import { max, min, floor, abs } from "std/math"
+import { Layout } from "./layout"
+
+func strokeDash(kind: string) string {
+    if kind == "containment" { return " stroke-dasharray=\"2 3\"" }
+    if kind == "field-match" { return " stroke-dasharray=\"5 4\"" }
+    return ""
+}
+
+// GPUI rasterizes SVGs. Tile long curves to avoid a bitmap the size of
+// the entire canvas. Only numeric geometry and fixed styles reach the SVG.
+export func linkTiles(edges: Json[], layout: Layout, highlighted: Dict<bool>) Json[] {
+    side := 768
+    tiles := dict<Json>()
+    paths := dict<string[]>()
+    for edge in edges {
+        fromId := edge.text("consumerResourceId")
+        toId := edge.text("providerResourceId")
+        consumer := layout.positions.getOr(fromId,Json {})
+        provider := layout.positions.getOr(toId,Json {})
+        x := consumer.num("x")
+        y := consumer.num("y") + 27
+        end := provider.num("x") + 190
+        base := provider.num("y") + 27
+        bend := max(30,abs(x - end) / 2)
+        active := highlighted.has(fromId) && highlighted.has(toId)
+        stroke := active ? "#e4e4e7" : "#55555c"
+        size := active ? 14 : 10.5
+        opacity := highlighted.size() > 0 && !active ? "0.35" : "1"
+        path := "M " + x + " " + y + " C " + (x - bend) + " " + y + ", " + (end + bend) + " " + base + ", " + end + " " + base
+        arrow := "M " + (end - size * 0.1) + " " + base + " l " + size + " " + (0 - size / 2) + " v " + size + " z"
+        line := "<g opacity=\"" + opacity + "\"><path d=\"" + path + "\" stroke=\"" + stroke + "\" stroke-width=\"" + (active ? "2" : "1.5") + "\" fill=\"none\"" + strokeDash(edge.text("kind")) + "/>"
+        curve := line + "<path fill=\"" + (active ? stroke : "#bcbcc3") + "\" d=\"" + arrow + "\"/></g>"
+        left := max(0,floor((min(x - bend,end) - 2) / side) * side)
+        top := max(0,floor((min(y,base) - size) / side) * side)
+        right := min(layout.width,max(x,end + bend) + size)
+        bottom := min(layout.height,max(y,base) + size)
+        for tx := left; tx < right; tx = tx + side {
+            for ty := top; ty < bottom; ty = ty + side {
+                key := "" + tx + " " + ty
+                if !tiles.has(key) {
+                    tiles.put(key,Json { x: tx, y: ty, width: min(side,layout.width - tx), height: min(side,layout.height - ty) })
+                }
+                paths.append(key,curve)
+            }
+        }
+    }
+    var result: Json[] = []
+    for key in tiles.keys() {
+        tile := tiles.getOr(key,Json {})
+        width := tile.text("width")
+        height := tile.text("height")
+        start := "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" + width + "\" height=\"" + height + "\" viewBox=\"" + key + " " + width + " " + height + "\">"
+        result.push(tile.set("svg",start + join(paths.getOr(key,[]),"") + "</svg>"))
+    }
+    return result
+}

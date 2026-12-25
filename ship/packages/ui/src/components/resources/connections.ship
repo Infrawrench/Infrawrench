@@ -1,0 +1,72 @@
+import { readJson } from "std/json"
+import { trim, split, len, startsWith, substring } from "std/str"
+import { includes } from "std/collections"
+import { testPattern } from "std/regex"
+import { textOr } from "../records"
+
+func dnsName(name: string) bool {
+    return testPattern("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$","",name)
+}
+
+func secretNameValid(name: string) bool {
+    if len(name) > 253 || name == "" { return false }
+    for part in split(name,".") {
+        if !dnsName(part) { return false }
+    }
+    return true
+}
+
+export func connectionRequest(raw: string) Json {
+    draft := readJson(raw)
+    source := draft.get("source")
+    target := draft.get("target")
+    destination := draft.text("destination")
+    templateId := draft.text("templateId")
+    entries := draft.rows("entries")
+    if source.text("accountId") == "" || source.text("id") == "" || source.text("pluginId") == "" || source.text("resourceTypeId") == "" ||
+        target.text("accountId") == "" || target.text("pluginId") == "" || templateId == "" || entries.length == 0 {
+        return Json { error: "Select a source, target and template." }
+    }
+    env := destination == "env"
+    pattern := env ? "^[A-Za-z_][A-Za-z0-9_]*$" : "^[A-Za-z0-9_.-]+$"
+    var keyOverrides = Json {}
+    var used: string[] = []
+    for item in entries {
+        key := trim(item.text("key"))
+        output := item.text("output")
+        if output == "" || keyOverrides.get(output).exists() || includes(used,key) || !testPattern(pattern,"",key) {
+            return Json { error: "Choose valid, unique key names." }
+        }
+        keyOverrides = keyOverrides.set(output,key)
+        used.push(key)
+    }
+    var body = Json {
+        sourceAccountId: source.get("accountId"), sourceResourceId: source.get("id"), sourcePluginId: source.get("pluginId"),
+        sourceResourceTypeId: textOr(draft.text("effectiveType"),source.text("resourceTypeId")), templateId, keyOverrides
+    }
+    if source.text("externalId") != "" { body = body.set("sourceExternalId",source.get("externalId")) }
+    if env {
+        user := trim(draft.text("user"))
+        filePath := trim(draft.text("path"))
+        if draft.text("keyId") == "" || target.text("sshHost") == "" || user == "" {
+            return Json { error: "Select an SSH key and username." }
+        }
+        // The server writes to exactly this path. From this computer "~/" is understood.
+        checked := draft.flag("local") && startsWith(filePath,"~/") ? substring(filePath,2,len(filePath)) : filePath
+        if !testPattern("^[A-Za-z0-9._/-]+$","",checked) || includes(split(filePath,"/"),"..") {
+            return Json { error: "Use a relative or absolute file path without parent segments or shell characters." }
+        }
+        if !includes(["dotenv","profile"],draft.text("format")) { return Json { error: "Select a file format." } }
+        return Json { body: body.merge(Json {
+            targetSshHost: target.get("sshHost"), sshKeyId: draft.get("keyId"), sshUsername: user,
+            format: draft.get("format"), filePath, append: draft.get("append"), sshPort: draft.num("port") > 0 ? draft.num("port") : 22
+        }) }
+    }
+    if destination != "secret" { return Json { error: "Select a destination." } }
+    namespace := trim(draft.text("namespace"))
+    secretName := trim(draft.text("name"))
+    if !dnsName(namespace) || !secretNameValid(secretName) { return Json { error: "Use valid secret and namespace names." } }
+    return Json { body: body.merge(Json {
+        targetAccountId: target.get("accountId"), targetPluginId: target.get("pluginId"), secretName, namespace
+    }) }
+}

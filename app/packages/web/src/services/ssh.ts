@@ -225,6 +225,7 @@ export function sshExec(
   config: SshConfig,
   command: string,
   dial?: SshDialOptions,
+  privateInput?: string,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const client = new SshClient();
@@ -239,10 +240,16 @@ export function sshExec(
         let stdout = "";
         let stderr = "";
         stream.on("data", (data: Buffer) => {
-          stdout += data.toString();
+          if (privateInput === undefined) stdout += data.toString();
         });
         stream.stderr.on("data", (data: Buffer) => {
-          stderr += data.toString();
+          if (privateInput === undefined) stderr += data.toString();
+        });
+        stream.once("error", (error: Error) => {
+          client.end();
+          reject(
+            privateInput === undefined ? error : new Error("Could not write the remote file."),
+          );
         });
         stream.on("close", (code: number) => {
           client.end();
@@ -252,6 +259,7 @@ export function sshExec(
             resolve(stdout);
           }
         });
+        if (privateInput !== undefined) stream.end(privateInput);
       });
     });
     client.once("error", (err) => {

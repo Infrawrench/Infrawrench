@@ -1,0 +1,158 @@
+import { Account, Resource } from "@infrawrench/ship-storage/schema/resources"
+import { concat } from "std/collections"
+import { sql, readRows, writeRows } from "std/sqlite"
+import { encodeUrlComponent } from "std/url"
+import { homeDir } from "std/fs"
+import { httpDelete, httpGet, httpPatch, httpPost } from "std/http"
+import { jsonArrayItems, jsonField, jsonQuote } from "std/json"
+import { splitOrEmpty, trim } from "std/str"
+import { listLocalAccounts, manageAccount } from "@infrawrench/ship-storage"
+import { cloudBaseUrl, infrawrenchDbPath } from "./index"
+import { AccountRow } from "./models"
+
+export func loadAccounts(activeOrgId: string, bearerToken: string) AccountRow[] {
+    if activeOrgId != "" {
+        if bearerToken == "" { return [] }
+        raw := httpGet(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(activeOrgId) + "/accounts", bearerToken)
+        var out: AccountRow[] = []
+        for item in jsonArrayItems(raw) {
+            id := jsonField(item, "id")
+            if id != "" {
+                out.push(AccountRow {
+                    id: id,
+                    pluginId: jsonField(item, "pluginId"),
+                    displayName: jsonField(item, "displayName"),
+                    createdAt: jsonField(item, "createdAt"),
+                    resourceCount: jsonField(item, "resourceCount"),
+                    products: jsonField(item,"products"),
+                    oauthStatus: jsonField(item,"oauthStatus"),
+                })
+            }
+        }
+        return out
+    }
+    return loadLocalAccounts()
+}
+
+export func loadLocalAccounts() AccountRow[] {
+    raw := readRows(infrawrenchDbPath(), sql`SELECT a.id,a.plugin_id,a.display_name,a.created_at,a.oauth_status,
+        (SELECT count(*) FROM ${Resource} r WHERE r.account_id=a.id AND r.deleted_at IS NULL) AS resources
+        FROM ${Account} a WHERE a.deleted_at IS NULL ORDER BY a.display_name ASC`)
+    var local: Json[] = []
+    for entry in listLocalAccounts(localAccountDbPath()) {
+        local.push(Json {
+            id: entry.text("id"), plugin_id: entry.text("pluginId"), display_name: entry.text("displayName"),
+            created_at: entry.text("createdAt"), resources: 0
+        })
+    }
+    var out: AccountRow[] = []
+    for row in concat(raw.rows("rows"),local) {
+        out.push(AccountRow {
+            id: row.text("id"), pluginId: row.text("plugin_id"),
+            displayName: row.text("display_name"), createdAt: row.text("created_at"),
+            resourceCount: row.text("resources"), products: "", oauthStatus: row.text("oauth_status"),
+        })
+    }
+    return out
+}
+
+export func localAccountDbPath() string {
+    return homeDir() + "/Library/Application Support/Infrawrench/ship-accounts.db"
+}
+
+func localAccountRequest(action: string, fields: string) string {
+    id := manageAccount(localAccountDbPath(),action,"{" + fields + "}")
+    if id == "" { return "Could not update the local account. Check Keychain access and try again." }
+    return "ok"
+}
+
+export func createAccountSmart(activeOrgId: string, bearerToken: string, desktop: bool, pluginId: string, displayName: string, credentials: string, options: string) string {
+    name := trim(displayName)
+    if name == "" || pluginId == "" { return "Choose a plugin and enter an account name." }
+    fields := "\"pluginId\":" + jsonQuote(pluginId) + ",\"displayName\":" + jsonQuote(name) + ",\"credentials\":" + credentials + options
+    if activeOrgId != "" {
+        if bearerToken == "" { return "Sign in to add an organization account." }
+        response := httpPost(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(activeOrgId) + "/accounts",bearerToken,"{" + fields + "}")
+        // Provider errors may include submitted credentials. Never echo the body.
+        if jsonField(response,"id") == "" { return "Could not add the account. Check credentials and permissions." }
+        if jsonField(response,"syncError") != "" { return "syncError" }
+        return "ok"
+    }
+    if !desktop { return "Select an organization to add an account." }
+    return localAccountRequest("create",fields)
+}
+
+export func renameAccountSmart(activeOrgId: string, bearerToken: string, accountId: string, newName: string) string {
+    trimmed := trim(newName)
+    if trimmed == "" || accountId == "" { return "Enter an account name." }
+    field := "\"displayName\":" + jsonQuote(trimmed)
+    if activeOrgId != "" {
+        if bearerToken == "" { return "Sign in to rename an organization account." }
+        raw := httpPatch(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(activeOrgId) + "/accounts/" + encodeUrlComponent(accountId),bearerToken,"{" + field + "}")
+        if jsonField(raw,"id") == accountId && jsonField(raw,"displayName") == trimmed { return "ok" }
+        return "Could not rename this account."
+    }
+    if managedAccount(accountId) {
+        return localAccountRequest("rename","\"id\":" + jsonQuote(accountId) + "," + field)
+    }
+    rename := sql`UPDATE ${Account} SET display_name = ${trimmed}, updated_at = datetime('now')
+        WHERE id = ${accountId} AND deleted_at IS NULL`
+    result := writeRows(infrawrenchDbPath(), rename)
+    return result.num("changes") == 1 ? "ok" : "Could not rename this account."
+}
+
+export func deleteAccountSmart(activeOrgId: string, bearerToken: string, accountId: string) string {
+    if accountId == "" { return "Select an account." }
+    if activeOrgId != "" {
+        if bearerToken == "" { return "Sign in to delete an organization account." }
+        raw := httpDelete(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(activeOrgId) + "/accounts/" + encodeUrlComponent(accountId),bearerToken)
+        if jsonField(raw,"ok") == "true" { return "ok" }
+        return "Could not delete this account."
+    }
+    if managedAccount(accountId) {
+        return localAccountRequest("delete","\"id\":" + jsonQuote(accountId))
+    }
+    remove := sql`UPDATE ${Account} SET deleted_at = datetime('now'), updated_at = datetime('now')
+        WHERE id = ${accountId} AND deleted_at IS NULL`
+    result := writeRows(infrawrenchDbPath(), remove)
+    return result.num("changes") == 1 ? "ok" : "Could not delete this account."
+}
+
+export func findAccount(accounts: AccountRow[], accountId: string) AccountRow {
+    for a in accounts {
+        if a.id == accountId {
+            return a
+        }
+    }
+    return AccountRow { id: accountId, pluginId: "", displayName: "Account", createdAt: "", resourceCount: "0", products: "", oauthStatus: "" }
+}
+
+export func managedAccount(id: string) bool {
+    return id != "" && splitOrEmpty(id,"ship-local-")[0] == ""
+}
+
+export func uniquePluginIds(accounts: AccountRow[]) string[] {
+    var out: string[] = []
+    for a in accounts {
+        var seen = false
+        for id in out {
+            if id == a.pluginId {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(a.pluginId)
+        }
+    }
+    return out
+}
+
+export func accountsForPlugin(accounts: AccountRow[], pluginId: string) AccountRow[] {
+    var out: AccountRow[] = []
+    for a in accounts {
+        if a.pluginId == pluginId {
+            out.push(a)
+        }
+    }
+    return out
+}

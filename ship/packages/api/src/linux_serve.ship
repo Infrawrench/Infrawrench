@@ -1,0 +1,88 @@
+import { Bytes, noBytes } from "std/bytes"
+import { sync } from "std/js"
+import { join, startsWith, toLower, trim } from "std/str"
+import { Channel, ChannelEvents, HostLink, HostShell, feedLines, lastLine, lines, sayLine, shellOn, shellQuote, startCommand } from "./linux_host"
+import { stagingScript } from "./linux_setup"
+import { iwappdFor } from "./iwappd"
+
+// Putting the program that runs applications on a host, and starting it. It
+// is deleted from the disk before it runs, so that nothing stays behind.
+
+struct Staged {
+    path: string
+    problem: string
+}
+
+func exitText(code: number) string { return "exit " + (code < 0 ? "null" : "" + code) }
+
+func because(what: string, stderr: string, code: number) string { return what + ": " + (trim(stderr) != "" ? trim(stderr) : exitText(code)) }
+
+export struct Arch {
+    name: string
+    problem: string
+}
+
+export func archOf(shell: HostShell) Arch {
+    said := shell.run("uname -m", noBytes())
+    if said.problem != "" { return Arch { name: "", problem: said.problem } }
+    if said.code != 0 { return Arch { name: "", problem: because("could not read the host's architecture", said.stderr, said.code) } }
+    machine := toLower(trim(said.stdout))
+    if machine == "x86_64" || machine == "amd64" { return Arch { name: "x86_64", problem: "" } }
+    if machine == "aarch64" || machine == "arm64" { return Arch { name: "aarch64", problem: "" } }
+    return Arch { name: "", problem: "no app server build for this host's architecture (" + (machine != "" ? machine : "unknown") + ")" }
+}
+
+func unpackScript(rest: string[]) string {
+    var out = [
+        "set -e",
+        "dir=$(" + stagingScript() + ")",
+        "[ -n \"$dir\" ] || { echo \"no writable, exec-capable directory for staging\" >&2; exit 1; }",
+        "f=$(mktemp \"$dir/.iw.XXXXXXXX\")",
+        "gunzip -c > \"$f\"",
+        "chmod 700 \"$f\""
+    ]
+    for line in rest { out.push(line) }
+    return "sh -c " + shellQuote(join(out, "\n"))
+}
+
+// Should nobody start it, it goes away by itself.
+export func stageCommand() string { return unpackScript(["(sleep 60; rm -f \"$f\") >/dev/null 2>&1 &", "echo \"$f\""]) }
+
+export func serveCommand(path: string, sessionId: string, idleSeconds: number) string {
+    script := ["set -e", "f=" + shellQuote(path), "exec 3< \"$f\"", "rm -f \"$f\"", "exec /proc/self/fd/3 --serve --session-id " + shellQuote(sessionId) + " --idle-timeout " + idleSeconds]
+    return "sh -c " + shellQuote(join(script, "\n"))
+}
+
+func stage(shell: HostShell) Staged {
+    arch := archOf(shell)
+    if arch.problem != "" { return Staged { path: "", problem: arch.problem } }
+    program := iwappdFor(arch.name)
+    if program.problem != "" { return Staged { path: "", problem: program.problem } }
+    said := shell.run(stageCommand(), program.data)
+    if said.problem != "" { return Staged { path: "", problem: said.problem } }
+    path := lastLine(said.stdout)
+    if said.code != 0 || !startsWith(path, "/") { return Staged { path: "", problem: because("could not stage the app server on the host", said.stderr, said.code) } }
+    return Staged { path, problem: "" }
+}
+
+// Starts it. What it says travels through `heard`, and `line` gets its
+// diagnostics, which tell the whole story when an application won't start.
+export func startServing(link: HostLink, sessionId: string, idleSeconds: number, line: (text: string) => void, heard: async (channel: Channel, data: Bytes) => void, closed: async () => void) Channel {
+    staged := stage(shellOn(link))
+    if staged.problem != "" { return Channel { js: link.client, problem: staged.problem } }
+    errors := lines(line)
+    channel := startCommand(link.client, serveCommand(staged.path, sessionId, idleSeconds), ChannelEvents {
+        heard,
+        complained: (data: Bytes) => { feedLines(errors, data) },
+        closed: (_code: number) => {
+            sayLine(errors, errors.rest)
+            closed()
+        }
+    })
+    return channel.problem != "" ? Channel { js: link.client, problem: "could not start the app server: " + channel.problem } : channel
+}
+
+// Sending on a connection that has just gone is no error of ours.
+export func writeTo(channel: Channel, data: Bytes) void { _sent := sync(channel.js.write(data)) }
+
+export func endChannel(channel: Channel) void { _over := sync(channel.js.end()) }

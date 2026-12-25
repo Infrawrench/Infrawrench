@@ -1,0 +1,392 @@
+import { jsonValue } from "std/json"
+import { toLower, startsWith, contains, stripPrefix, split, substring, len } from "std/str"
+import { max, finite, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { apiV4Post, apiV5Get, apiV5Post, isMissingRoute, listIn } from "./api"
+
+const EPSILON = 0.000001
+const DAY_MS = 86400000
+
+export func pillarLabel(pillar: string) string {
+    if pillar == "logs" { return "Logs" }
+    if pillar == "metrics" { return "Metrics" }
+    if pillar == "traces" { return "Traces" }
+    if pillar == "binary" { return "Session Recordings" }
+    if pillar == "profiles" { return "Profiles" }
+    if pillar == "ai" { return "AI Evaluations" }
+    return "Other"
+}
+
+export func priorityLabel(priority: string) string {
+    if priority == "high" { return "Frequent Search" }
+    if priority == "medium" { return "Monitoring" }
+    if priority == "low" { return "Compliance" }
+    if priority == "blocked" { return "Blocked" }
+    return ""
+}
+
+func unitFields() Json[] {
+    return [
+        Json { units: "highLogsUnits", gb: "highLogsGbs", pillar: "logs", priority: "high" },
+        Json { units: "mediumLogsUnits", gb: "mediumLogsGbs", pillar: "logs", priority: "medium" },
+        Json { units: "lowLogsUnits", gb: "lowLogsGbs", pillar: "logs", priority: "low" },
+        Json { units: "highMetricsUnits", gb: "highMetricsGbs", pillar: "metrics", priority: "high" },
+        Json { units: "blockedMetricsUnits", gb: "blockedMetricsGbs", pillar: "metrics", priority: "blocked" },
+        Json { units: "highTracingUnits", gb: "highTracingGbs", pillar: "traces", priority: "high" },
+        Json { units: "mediumTracingUnits", gb: "mediumTracingGbs", pillar: "traces", priority: "medium" },
+        Json { units: "lowTracingUnits", gb: "lowTracingGbs", pillar: "traces", priority: "low" },
+        Json { units: "lowSessionRecordingUnits", gb: "lowSessionRecordingGbs", pillar: "binary", priority: "low" },
+        Json { units: "cpuProfilesUnits", gb: "cpuProfilesGbs", pillar: "profiles", priority: "" },
+        Json { units: "evaluationUnits", gb: "", pillar: "ai", priority: "" }
+    ]
+}
+
+func readUnitVal(row: Json, key: string) number {
+    if row.kind() != "object" || key == "" { return 0 }
+    obj := row.get(key)
+    if obj.kind() != "object" { return 0 }
+    v := obj.get("value")
+    if v.kind() == "number" && finite(v.asNum()) {
+        return v.asNum()
+    }
+    return 0
+}
+
+func hasFiniteUnitVal(row: Json, key: string) bool {
+    if row.kind() != "object" || key == "" { return false }
+    obj := row.get(key)
+    if obj.kind() != "object" { return false }
+    v := obj.get("value")
+    return v.kind() == "number" && finite(v.asNum())
+}
+
+func dayOf(stamp: string) string {
+    if stamp == "" { return "" }
+    ms := isoMillis(stamp)
+    if !finite(ms) { return "" }
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+}
+
+export func nextDayIso(date: string) string {
+    ms := isoMillis(date + "T00:00:00Z")
+    return isoFromMillis(ms + DAY_MS)
+}
+
+export func cellsFromDailyRows(units: Json, gbs: Json) Json[] {
+    date := dayOf(units.text("statsDate"))
+    if date == "" { return [] }
+    hasGbs := gbs.present() && gbs.kind() == "object"
+    var cells: Json[] = []
+    var unitSum = 0
+    var gbSum = 0
+
+    for f in unitFields() {
+        u := readUnitVal(units, f.text("units"))
+        gbKey := f.text("gb")
+        hasGb := gbKey != "" && hasGbs
+        g := hasGb ? readUnitVal(gbs, gbKey) : 0
+        unitSum = unitSum + u
+        gbSum = gbSum + g
+        if u <= EPSILON && g <= EPSILON { continue }
+        var cell = Json {
+            date,
+            pillar: f.text("pillar"),
+            units: u
+        }
+        prio := f.text("priority")
+        if prio != "" { cell = cell.set("priority", jsonValue(prio)) }
+        if hasGb { cell = cell.set("gb", jsonValue(g)) }
+        cells.push(cell)
+    }
+
+    blocked := readUnitVal(units, "blockedUnits")
+    if hasFiniteUnitVal(units, "totalUnits") {
+        total := readUnitVal(units, "totalUnits")
+        remainder := total - unitSum
+        if remainder > EPSILON {
+            hasTotalGb := hasGbs && hasFiniteUnitVal(gbs, "totalGbs")
+            gbRemainder := hasTotalGb ? max(0, readUnitVal(gbs, "totalGbs") - gbSum) : 0
+            var remCell = Json {
+                date,
+                pillar: blocked > EPSILON ? "logs" : "other",
+                units: remainder
+            }
+            if blocked > EPSILON {
+                remCell = remCell.set("priority", jsonValue("blocked"))
+            }
+            if hasTotalGb && gbRemainder > EPSILON {
+                remCell = remCell.set("gb", jsonValue(gbRemainder))
+            }
+            cells.push(remCell)
+        }
+    } else if blocked > EPSILON {
+        metricsBlocked := readUnitVal(units, "blockedMetricsUnits")
+        rest := blocked >= metricsBlocked ? blocked - metricsBlocked : blocked
+        if rest > EPSILON {
+            blockedGb := hasGbs ? readUnitVal(gbs, "blockedGbs") - readUnitVal(gbs, "blockedMetricsGbs") : 0
+            var bCell = Json {
+                date,
+                pillar: "logs",
+                priority: "blocked",
+                units: rest
+            }
+            if hasGbs && blockedGb > EPSILON {
+                bCell = bCell.set("gb", jsonValue(blockedGb))
+            }
+            cells.push(bCell)
+        }
+    }
+    return cells
+}
+
+func fetchV4(ctx: Json, httpService: HttpHostServices, dateRange: Json) Json {
+    fromDate := dateRange.text("fromDate")
+    toDate := dateRange.text("toDate")
+    body := Json {
+        dateRange: Json {
+            fromDate: fromDate + "T00:00:00.000Z",
+            toDate: nextDayIso(toDate)
+        }
+    }
+    unitsRes := apiV4Post(ctx, httpService, "/dataplans/data-usage/v2/daily/units", Json {}, body)
+    if !unitsRes.flag("ok") {
+        return Json {
+            ok: false,
+            status: unitsRes.num("status"),
+            error: unitsRes.text("error"),
+            cells: []
+        }
+    }
+    gbsRes := apiV4Post(ctx, httpService, "/dataplans/data-usage/v2/daily/processed-gbs", Json {}, body)
+    var gbByDay = Json {}
+    if gbsRes.flag("ok") {
+        gbsBody := gbsRes.get("body")
+        if gbsBody.kind() == "object" {
+            for row in gbsBody.rows("gbs") {
+                d := dayOf(row.text("statsDate"))
+                if d != "" {
+                    gbByDay = gbByDay.set(d, row)
+                }
+            }
+        }
+    }
+
+    listed := listIn(unitsRes.get("body"), "units", "/dataplans/data-usage/v2/daily/units")
+    if !listed.flag("ok") {
+        return Json {
+            ok: false,
+            incompleteList: true,
+            status: 200,
+            error: listed.text("error"),
+            cells: []
+        }
+    }
+
+    var out: Json[] = []
+    for row in listed.rows("items") {
+        d := dayOf(row.text("statsDate"))
+        if d == "" || d < fromDate || d > toDate { continue }
+        dayCells := cellsFromDailyRows(row, gbByDay.get(d))
+        for c in dayCells { out.push(c) }
+    }
+    return Json { ok: true, cells: out }
+}
+
+export func normalisePillar(raw: string) string {
+    v := stripPrefix(toLower(raw), "pillar_")
+    if startsWith(v, "log") { return "logs" }
+    if startsWith(v, "metric") { return "metrics" }
+    if startsWith(v, "span") || startsWith(v, "trac") { return "traces" }
+    if startsWith(v, "binar") || contains(v, "session") { return "binary" }
+    if startsWith(v, "profil") { return "profiles" }
+    if contains(v, "eval") || contains(v, "ai") || contains(v, "olly") { return "ai" }
+    return "other"
+}
+
+export func normalisePriority(raw: string) string {
+    var v = toLower(raw)
+    v = stripPrefix(v, "priority_type_")
+    v = stripPrefix(v, "tco_tier_")
+    v = stripPrefix(v, "priority_")
+    if startsWith(v, "high") || contains(v, "frequent") { return "high" }
+    if startsWith(v, "med") || contains(v, "monitor") { return "medium" }
+    if startsWith(v, "low") || contains(v, "compliance") || contains(v, "archive") { return "low" }
+    if startsWith(v, "block") { return "blocked" }
+    return ""
+}
+
+func ymd(date: string) Json {
+    parts := split(date, "-")
+    year := parts.length > 0 ? parseNumber(parts[0]) : 0
+    month := parts.length > 1 ? parseNumber(parts[1]) : 0
+    day := parts.length > 2 ? parseNumber(parts[2]) : 0
+    return Json {
+        year: finite(year) ? year : 0,
+        month: finite(month) ? month : 0,
+        day: finite(day) ? day : 0
+    }
+}
+
+func entryLabel(entry: Json, labelKey: string) string {
+    if labelKey == "" { return "" }
+    for lbl in entry.rows("labels") {
+        if lbl.text("key") == labelKey {
+            return lbl.text("value")
+        }
+    }
+    return ""
+}
+
+func fetchV5(ctx: Json, httpService: HttpHostServices, dateRange: Json) Json {
+    fromDate := dateRange.text("fromDate")
+    toDate := dateRange.text("toDate")
+    capsRes := apiV5Get(ctx, httpService, "/dataplan/data-usage/v1/capabilities", Json {})
+    if !capsRes.flag("ok") {
+        return Json {
+            ok: false,
+            status: capsRes.num("status"),
+            error: capsRes.text("error"),
+            cells: []
+        }
+    }
+    caps := capsRes.get("body")
+    var keys: string[] = []
+    if caps.kind() == "object" {
+        for l in caps.rows("supportedLabels") {
+            k := l.text("key")
+            if k != "" && !includes(keys, k) { keys.push(k) }
+        }
+    }
+    pillarKey := includes(keys, "pillar") ? "pillar" : ""
+    var priorityKey = ""
+    for candidate in ["priority", "tco_priority", "tier", "tco_tier", "pipeline"] {
+        if includes(keys, candidate) {
+            priorityKey = candidate
+            break
+        }
+    }
+    var groupBy: string[] = []
+    if pillarKey != "" { groupBy.push(pillarKey) }
+    if priorityKey != "" { groupBy.push(priorityKey) }
+
+    endIso := nextDayIso(toDate)
+    endDate := len(endIso) >= 10 ? substring(endIso, 0, 10) : toDate
+    var reqBody = Json {
+        daily: Json {
+            dateRange: Json {
+                start: ymd(fromDate),
+                end: ymd(endDate)
+            }
+        }
+    }
+    if groupBy.length > 0 {
+        reqBody = reqBody.set("groupBy", Json { keys: groupBy })
+    }
+
+    res := apiV5Post(ctx, httpService, "/dataplan/data-usage/v1/query", Json {}, reqBody)
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: res.text("error"),
+            cells: []
+        }
+    }
+    listed := listIn(res.get("body"), "buckets", "/dataplan/data-usage/v1/query")
+    if !listed.flag("ok") {
+        return Json {
+            ok: false,
+            incompleteList: true,
+            status: 200,
+            error: listed.text("error"),
+            cells: []
+        }
+    }
+
+    var cellMap = Json {}
+    var cellOrder: string[] = []
+    for bucket in listed.rows("items") {
+        date := dayOf(bucket.get("range").text("start"))
+        if date == "" || date < fromDate || date > toDate { continue }
+        for entry in bucket.rows("entries") {
+            pillar := pillarKey != "" ? normalisePillar(entryLabel(entry, pillarKey)) : "other"
+            priority := priorityKey != "" ? normalisePriority(entryLabel(entry, priorityKey)) : ""
+            var units = 0
+            var bytes = 0
+            for m in entry.rows("measurements") {
+                uVal := m.get("cxQuotaUnits").get("value")
+                var u = 0
+                if uVal.kind() == "number" {
+                    u = uVal.asNum()
+                } else if uVal.kind() == "string" && uVal.asText() != "" {
+                    u = parseNumber(uVal.asText())
+                }
+                if finite(u) { units = units + u }
+                if m.text("measuredUnit") == "MEASUREMENT_UNIT_BYTES" {
+                    mv := m.get("measuredValue")
+                    var b = 0
+                    if mv.kind() == "number" {
+                        b = mv.asNum()
+                    } else if mv.kind() == "string" && mv.asText() != "" {
+                        b = parseNumber(mv.asText())
+                    }
+                    if finite(b) { bytes = bytes + b }
+                }
+            }
+            if units <= EPSILON && bytes <= 0 { continue }
+            key := date + "|" + pillar + "|" + priority
+            gb := bytes / 1000000000
+            existing := cellMap.get(key)
+            if existing.kind() == "object" {
+                nextUnits := existing.num("units") + units
+                nextGb := existing.num("gb") + gb
+                updated := existing.set("units", jsonValue(nextUnits)).set("gb", jsonValue(nextGb))
+                cellMap = cellMap.set(key, updated)
+            } else {
+                var cell = Json {
+                    date,
+                    pillar,
+                    units
+                }
+                if priority != "" { cell = cell.set("priority", jsonValue(priority)) }
+                if bytes > 0 { cell = cell.set("gb", jsonValue(gb)) }
+                cellMap = cellMap.set(key, cell)
+                cellOrder.push(key)
+            }
+        }
+    }
+
+    var out: Json[] = []
+    for key in cellOrder {
+        out.push(cellMap.get(key))
+    }
+    return Json { ok: true, cells: out }
+}
+
+export func fetchUsageCells(ctx: Json, httpService: HttpHostServices, dateRange: Json) Json {
+    v4 := fetchV4(ctx, httpService, dateRange)
+    if v4.flag("ok") { return v4 }
+    if v4.flag("incompleteList") || !isMissingRoute(v4) {
+        return v4
+    }
+    return fetchV5(ctx, httpService, dateRange)
+}
+
+export func totalsByDay(cells: Json[]) Json {
+    var out = Json {}
+    for c in cells {
+        d := c.text("date")
+        existing := out.get(d)
+        prevU := existing.kind() == "object" ? existing.num("units") : 0
+        prevGb := existing.kind() == "object" ? existing.num("gb") : 0
+        gbVal := c.get("gb").kind() == "number" ? c.num("gb") : 0
+        out = out.set(d, Json {
+            units: prevU + c.num("units"),
+            gb: prevGb + gbVal
+        })
+    }
+    return out
+}

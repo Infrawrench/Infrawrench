@@ -1,0 +1,2011 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, toUpper, substring, len, replace } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { nowIso } from "std/time"
+import { numberText, compareLabels } from "std/intl"
+import { dict, sorted, slice, includes } from "std/collections"
+import { testPattern } from "std/regex"
+import {
+    externalIdOf,
+    pathEncode,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    circleV2,
+    circleV3,
+    circleRunnerGet,
+    circleV2Paged,
+    circleV3Paged,
+    slugSegment,
+    isPermissionStatus,
+    isRefusalStatus
+} from "./api"
+import { parseRates } from "./rates"
+import { fetchCircleCostData } from "./cost_data"
+import {
+    mapOrganization,
+    mapProject,
+    mapWorkflow,
+    mapPipeline,
+    mapContext,
+    mapContextVariable,
+    mapProjectVariable,
+    mapSchedule,
+    mapTrigger,
+    mapRunnerResourceClass,
+    mapRunner,
+    splitScoped
+} from "./mappers"
+import {
+    defaultMetricsWindowMs,
+    rangeOrDefault,
+    workflowSeries,
+    projectSeries
+} from "./metrics"
+import {
+    detailKeyOrgSummary,
+    detailKeyWorkflows,
+    detailKeyFlakyTests,
+    detailKeyJobs,
+    detailKeyRuns,
+    detailKeyPipelineWorkflows,
+    detailKeyRestrictions,
+    renderCircleDetail,
+    renderCircleSidebar
+} from "./render"
+
+func reportingWindow() string { return "last-30-days" }
+func pipelineLimit() number { return 50 }
+
+func validDays() string[] {
+    return ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
+}
+
+func validMonths() string[] {
+    return ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+}
+
+func optionalItems(body: Json, path: string) Json {
+    if body.kind() == "object" && body.keys().length == 0 {
+        return Json { ok: true, items: [] }
+    }
+    return requireListPage(body, "CircleCI", path, "items")
+}
+
+func idSegment(value: string, what: string) Json {
+    if value == "" {
+        return Json { ok: false, error: "CircleCI plugin: refusing to act on a blank " + what }
+    }
+    return Json { ok: true, value: pathEncode(value) }
+}
+
+func contextVariableRoute(id: string) Json {
+    parts := split(id, "/")
+    contextId := parts.length > 0 ? parts[0] : ""
+    var nameParts: string[] = []
+    var i = 1
+    for i < parts.length {
+        nameParts.push(parts[i])
+        i = i + 1
+    }
+    varName := join(nameParts, "/")
+    cSeg := idSegment(contextId, "context id")
+    if !cSeg.flag("ok") { return cSeg }
+    nSeg := idSegment(varName, "variable name")
+    if !nSeg.flag("ok") { return nSeg }
+    return Json {
+        ok: true,
+        value: "/context/" + cSeg.text("value") + "/environment-variable/" + nSeg.text("value")
+    }
+}
+
+func triggerRoute(id: string) Json {
+    scoped := splitScoped(id)
+    parts := split(scoped.text("rest"), "/")
+    projectId := parts.length > 0 ? parts[0] : ""
+    triggerId := parts.length > 1 ? parts[1] : ""
+    pSeg := idSegment(projectId, "project id")
+    if !pSeg.flag("ok") { return pSeg }
+    tSeg := idSegment(triggerId, "trigger id")
+    if !tSeg.flag("ok") { return tSeg }
+    return Json {
+        ok: true,
+        value: "/projects/" + pSeg.text("value") + "/triggers/" + tSeg.text("value")
+    }
+}
+
+export func findCollaboration(collaborations: Json[], value: string) Json {
+    for c in collaborations {
+        if c.text("id") == value || c.text("slug") == value {
+            return c
+        }
+    }
+    return jsonValue(null)
+}
+
+func splitListTokens(raw: string) string[] {
+    var normalized = replace(raw, "\t", ",")
+    normalized = replace(normalized, "\n", ",")
+    normalized = replace(normalized, "\r", ",")
+    normalized = replace(normalized, " ", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func parseInts(raw: string, label: string, minVal: number, maxVal: number) Json {
+    parts := splitListTokens(raw)
+    var out: number[] = []
+    for p in parts {
+        n := parseNumber(p)
+        if !finite(n) || floor(n) != n || n < minVal || n > maxVal {
+            return Json {
+                ok: false,
+                error: "CircleCI plugin: \"" + label + "\" values must be whole numbers from " + minVal + " to " + maxVal + ", got \"" + p + "\""
+            }
+        }
+        out.push(n)
+    }
+    return Json { ok: true, values: out }
+}
+
+func parseNames(raw: string, label: string, allowed: string[]) Json {
+    parts := splitListTokens(raw)
+    var out: string[] = []
+    for p in parts {
+        up := toUpper(p)
+        short := len(up) > 3 ? substring(up, 0, 3) : up
+        if !includes(allowed, short) {
+            return Json {
+                ok: false,
+                error: "CircleCI plugin: \"" + label + "\" accepts " + join(allowed, ", ") + "; got \"" + short + "\""
+            }
+        }
+        out.push(short)
+    }
+    return Json { ok: true, values: out }
+}
+
+export func buildTimetable(fields: Json) Json {
+    rawPerHour := trim(fields.text("perHour"))
+    perHourStr := rawPerHour != "" ? rawPerHour : "1"
+    perHour := parseNumber(perHourStr)
+    if !finite(perHour) || floor(perHour) != perHour || perHour < 1 || perHour > 60 {
+        return Json {
+            ok: false,
+            error: "CircleCI plugin: \"Runs per Hour\" must be a whole number from 1 to 60"
+        }
+    }
+    hoursRes := parseInts(fields.text("hoursOfDay"), "Hours of Day", 0, 23)
+    if !hoursRes.flag("ok") { return hoursRes }
+    dowRes := parseNames(fields.text("daysOfWeek"), "Days of Week", validDays())
+    if !dowRes.flag("ok") { return dowRes }
+    domRes := parseInts(fields.text("daysOfMonth"), "Days of Month", 1, 31)
+    if !domRes.flag("ok") { return domRes }
+    monthsRes := parseNames(fields.text("months"), "Months", validMonths())
+    if !monthsRes.flag("ok") { return monthsRes }
+
+    dow := dowRes.rows("values")
+    dom := domRes.rows("values")
+    if dow.length > 0 && dom.length > 0 {
+        return Json {
+            ok: false,
+            error: "CircleCI plugin: choose days of the week or days of the month, not both"
+        }
+    }
+
+    var hoursJson = hoursRes.get("values")
+    if hoursRes.rows("values").length == 0 {
+        var allHours: number[] = []
+        var h = 0
+        for h < 24 {
+            allHours.push(h)
+            h = h + 1
+        }
+        hoursJson = jsonValue(allHours)
+    }
+
+    var timetable = Json {
+        "per-hour": perHour,
+        "hours-of-day": hoursJson
+    }
+    if dom.length > 0 {
+        timetable = timetable.set("days-of-month", domRes.get("values"))
+    } else if dow.length > 0 {
+        timetable = timetable.set("days-of-week", dowRes.get("values"))
+    } else {
+        timetable = timetable.set("days-of-week", jsonValue(validDays()))
+    }
+    if monthsRes.rows("values").length > 0 {
+        timetable = timetable.set("months", monthsRes.get("values"))
+    }
+    return Json { ok: true, value: timetable }
+}
+
+export func buildParameters(rawJson: string, branch: string) Json {
+    var params = Json {}
+    trimmed := trim(rawJson)
+    if trimmed != "" {
+        parsed := readJson(trimmed)
+        if !parsed.exists() || parsed.kind() != "object" {
+            return Json {
+                ok: false,
+                error: "CircleCI plugin: pipeline parameters must be a JSON object, e.g. {\"deploy\": true}"
+            }
+        }
+        params = parsed
+    }
+    b := trim(branch)
+    if b != "" {
+        params = params.set("branch", jsonValue(b))
+    }
+    return Json { ok: true, value: params }
+}
+
+func stash(resource: Json, extraData: Json) Json {
+    if extraData.kind() != "object" { return resource }
+    var outputs = resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { outputs = Json {} }
+    for k in extraData.keys() {
+        v := extraData.get(k)
+        if v.exists() && v.kind() != "null" {
+            outputs = outputs.set(k, jsonValue(v.encode()))
+        }
+    }
+    return resource.set("resolvedOutputs", outputs)
+}
+
+export func listCircleCredentialOptions(fieldKey: string, credentials: Json, services: HostServices) ClientReply {
+    if fieldKey != "organization" {
+        return ClientReply.Ok(jsonValue([]))
+    }
+    token := trim(credentials.text("apiToken"))
+    if token == "" {
+        return ClientReply.Err("Enter a personal API token first.", 0)
+    }
+    httpService := httpOf(services)
+    res := circleV2(token, httpService, "GET", "/me/collaborations", Json {}, jsonValue(null))
+    if !res.flag("ok") {
+        if isPermissionStatus(res.num("status")) {
+            return ClientReply.Err("CircleCI rejected the token. Check that it is a personal API token, not a project token.", res.num("status"))
+        }
+        return ClientReply.Err(res.text("error"), res.num("status"))
+    }
+    body := res.get("body")
+    if body.kind() != "array" || body.list().length == 0 {
+        return ClientReply.Err("The token's user belongs to no CircleCI organizations.", 0)
+    }
+    var opts: Json[] = []
+    for o in body.list() {
+        id := o.text("id") != "" ? o.text("id") : o.text("slug")
+        opts.push(Json {
+            id,
+            label: o.text("name"),
+            description: o.text("slug")
+        })
+    }
+    ordered := sorted(opts, (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label")))
+    return ClientReply.Ok(jsonValue(ordered))
+}
+
+export func createCircleCIClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    token := trim(credentials.text("apiToken"))
+    if token == "" {
+        return null
+    }
+    orgValue := trim(credentials.text("organization"))
+    if orgValue == "" {
+        return null
+    }
+    ratesRes := parseRates(credentials)
+    if !ratesRes.flag("ok") {
+        return null
+    }
+    rates := ratesRes.get("rates")
+    httpService := httpOf(services)
+
+    var hasOrgCache = false
+    var orgCacheVal = Json {}
+    var hasProjectsCache = false
+    var projectsCacheVal: Json[] = []
+    var hasPipelinesCache = false
+    var pipelinesCacheVal: Json[] = []
+
+    getOrg := () => {
+        if hasOrgCache { return Json { ok: true, value: orgCacheVal } }
+        res := circleV2(token, httpService, "GET", "/me/collaborations", Json {}, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: res.text("error") }
+        }
+        body := res.get("body")
+        list := body.kind() == "array" ? body.list() : []
+        found := findCollaboration(list, orgValue)
+        if !found.present() {
+            return Json {
+                ok: false,
+                status: 0,
+                error: "CircleCI plugin: the token's user is not a member of organization \"" + orgValue + "\". Pick an organization again under Edit credentials."
+            }
+        }
+        orgCacheVal = found
+        hasOrgCache = true
+        return Json { ok: true, value: found }
+    }
+
+    readOrgSummary := (projectNames: string[]) => {
+        orgRes := getOrg()
+        if !orgRes.flag("ok") { return orgRes }
+        orgSlug := orgRes.get("value").text("slug")
+        seg := slugSegment(orgSlug)
+        if !seg.flag("ok") { return seg }
+        var q = Json { "reporting-window": reportingWindow() }
+        if projectNames.length > 0 {
+            q = q.set("project-names", jsonValue(projectNames))
+        }
+        res := circleV2(token, httpService, "GET", "/insights/" + seg.text("value") + "/summary", q, jsonValue(null))
+        if !res.flag("ok") { return res }
+        return Json { ok: true, value: res.get("body") }
+    }
+
+    softOrgSummary := (projectNames: string[]) => {
+        res := readOrgSummary(projectNames)
+        return res.flag("ok") ? res.get("value") : jsonValue(null)
+    }
+
+    recentPipelines := () => {
+        if hasPipelinesCache { return Json { ok: true, items: pipelinesCacheVal } }
+        orgRes := getOrg()
+        if !orgRes.flag("ok") { return orgRes }
+        orgSlug := orgRes.get("value").text("slug")
+        res := circleV2Paged(
+            token,
+            httpService,
+            "/pipeline",
+            "items",
+            Json { "org-slug": orgSlug },
+            3,
+            true
+        )
+        if !res.flag("ok") { return res }
+        pipelinesCacheVal = res.rows("items")
+        hasPipelinesCache = true
+        return Json { ok: true, items: pipelinesCacheVal }
+    }
+
+    loadProjects := () => {
+        if hasProjectsCache { return Json { ok: true, items: projectsCacheVal } }
+        orgRes := getOrg()
+        if !orgRes.flag("ok") { return orgRes }
+        org := orgRes.get("value")
+        orgId := org.text("id")
+        orgSlug := org.text("slug")
+        vcsSlugs := !startsWith(orgSlug, "circleci/")
+
+        var hasListed = false
+        var listed: Json[] = []
+        if orgId != "" {
+            v3Res := circleV3Paged(
+                token,
+                httpService,
+                "/projects",
+                "data",
+                Json { "filter[org_id]": orgId, "page[limit]": 50 },
+                200,
+                false
+            )
+            if v3Res.flag("ok") {
+                hasListed = true
+                listed = v3Res.rows("items")
+            } else if v3Res.flag("incomplete") || !isRefusalStatus(v3Res.num("status")) {
+                return v3Res
+            }
+        }
+
+        var hasPipelines = false
+        var pipes: Json[] = []
+        pRes := recentPipelines()
+        if pRes.flag("ok") {
+            hasPipelines = true
+            pipes = pRes.rows("items")
+        } else if pRes.flag("incomplete") || !isRefusalStatus(pRes.num("status")) {
+            return pRes
+        }
+
+        seenSlugs := dict<bool>()
+        var pipelineSlugs: string[] = []
+        for p in pipes {
+            ps := p.text("project_slug")
+            if ps != "" && !seenSlugs.has(ps) {
+                seenSlugs.put(ps, true)
+                pipelineSlugs.push(ps)
+            }
+        }
+
+        named := dict<Json>()
+        for slug in pipelineSlugs {
+            if vcsSlugs {
+                parts := split(slug, "/")
+                pName := parts.length > 2 ? join(slice(parts, 2, parts.length), "/") : slug
+                named.put(pName, Json { slug, name: pName })
+            } else {
+                seg := slugSegment(slug)
+                if !seg.flag("ok") { continue }
+                projRes := circleV2(token, httpService, "GET", "/project/" + seg.text("value"), Json {}, jsonValue(null))
+                if projRes.flag("ok") {
+                    pb := projRes.get("body")
+                    named.put(pb.text("name"), Json {
+                        slug: pb.text("slug"),
+                        name: pb.text("name"),
+                        id: pb.text("id")
+                    })
+                } else if !isRefusalStatus(projRes.num("status")) {
+                    return projRes
+                }
+            }
+        }
+
+        var nameEntries: Json[] = []
+        if hasListed {
+            for p in listed {
+                attrs := p.get("attributes")
+                pName := attrs.kind() == "object" && attrs.text("name") != "" ? attrs.text("name") : p.text("id")
+                nameEntries.push(Json { name: pName, id: p.text("id") })
+            }
+        } else {
+            sumRes := readOrgSummary([])
+            var hasSummary = false
+            if sumRes.flag("ok") {
+                hasSummary = true
+                for pn in sumRes.get("value").rows("all_projects") {
+                    nameEntries.push(Json { name: pn.asText() })
+                }
+            } else if !isRefusalStatus(sumRes.num("status")) {
+                return sumRes
+            }
+            if !hasSummary && !hasPipelines {
+                return Json {
+                    ok: false,
+                    status: 0,
+                    error: "CircleCI plugin: could not list this organization's projects: API v3, Insights and pipelines all refused the token."
+                }
+            }
+        }
+
+        bySlug := dict<Json>()
+        for entry in nameEntries {
+            pName := entry.text("name")
+            eId := entry.text("id")
+            known := named.getOr(pName, Json {})
+            var slug = known.text("slug")
+            if slug == "" {
+                if vcsSlugs {
+                    slug = orgSlug + "/" + pName
+                } else if eId != "" {
+                    slug = orgSlug + "/" + eId
+                }
+            }
+            if slug == "" { continue }
+            pid := eId != "" ? eId : known.text("id")
+            var ref = Json { slug, name: pName }
+            if pid != "" { ref = ref.set("id", jsonValue(pid)) }
+            bySlug.put(slug, ref)
+        }
+        for ref in named.values() {
+            s := ref.text("slug")
+            if !bySlug.has(s) {
+                bySlug.put(s, ref)
+            }
+        }
+
+        ordered := sorted(bySlug.values(), (a: Json, b: Json) => compareLabels(a.text("name"), b.text("name")))
+        projectsCacheVal = ordered
+        hasProjectsCache = true
+        return Json { ok: true, items: ordered }
+    }
+
+    getProjectId := (slug: string) => {
+        projListRes := loadProjects()
+        if projListRes.flag("ok") {
+            for p in projListRes.rows("items") {
+                if p.text("slug") == slug && p.text("id") != "" {
+                    return Json { ok: true, value: p.text("id") }
+                }
+            }
+        }
+        seg := slugSegment(slug)
+        if !seg.flag("ok") { return seg }
+        res := circleV2(token, httpService, "GET", "/project/" + seg.text("value"), Json {}, jsonValue(null))
+        if !res.flag("ok") { return res }
+        return Json { ok: true, value: res.get("body").text("id") }
+    }
+
+    getContexts := () => {
+        orgRes := getOrg()
+        if !orgRes.flag("ok") { return orgRes }
+        org := orgRes.get("value")
+        var q = Json { "owner-type": "organization" }
+        if org.text("id") != "" {
+            q = q.set("owner-id", jsonValue(org.text("id")))
+        } else {
+            q = q.set("owner-slug", jsonValue(org.text("slug")))
+        }
+        return circleV2Paged(token, httpService, "/context", "items", q, 1000, false)
+    }
+
+    getContextVariables := (contextId: string) => {
+        return circleV2Paged(
+            token,
+            httpService,
+            "/context/" + pathEncode(contextId) + "/environment-variable",
+            "items",
+            Json {},
+            1000,
+            false
+        )
+    }
+
+    getRunnerClasses := () => {
+        orgRes := getOrg()
+        if !orgRes.flag("ok") { return orgRes }
+        return circleV3Paged(
+            token,
+            httpService,
+            "/runner/resource-classes",
+            "data",
+            Json { "filter[org_id]": orgRes.get("value").text("id") },
+            200,
+            false
+        )
+    }
+
+    getRunnerAgents := () => {
+        orgRes := getOrg()
+        if !orgRes.flag("ok") { return orgRes }
+        return circleV3Paged(
+            token,
+            httpService,
+            "/runner/agents",
+            "data",
+            Json { "filter[org_id]": orgRes.get("value").text("id"), "page[limit]": 250 },
+            200,
+            false
+        )
+    }
+
+    getRunnerCount := (classId: string) => {
+        res := circleV3Paged(
+            token,
+            httpService,
+            "/runner/agents",
+            "data",
+            Json { "filter[resource_class_id]": classId, "page[limit]": 250 },
+            200,
+            false
+        )
+        if !res.flag("ok") {
+            if res.flag("incomplete") {
+                return Json { ok: false, error: res.text("error") }
+            }
+            return Json { ok: true, count: null }
+        }
+        return Json { ok: true, count: res.rows("items").length }
+    }
+
+    getRunnerTasks := (resourceClass: string) => {
+        waitRes := circleRunnerGet(token, httpService, "/runner/tasks", Json { "resource-class": resourceClass })
+        runRes := circleRunnerGet(token, httpService, "/runner/tasks/running", Json { "resource-class": resourceClass })
+        var out = Json {}
+        if waitRes.flag("ok") {
+            u := waitRes.get("body").get("unclaimed_task_count")
+            if u.kind() == "number" { out = out.set("unclaimed", u) }
+        }
+        if runRes.flag("ok") {
+            r := runRes.get("body").get("running_runner_tasks")
+            if r.kind() == "number" { out = out.set("running", r) }
+        }
+        return out
+    }
+
+    getWorkflowMetrics := (slug: string) => {
+        seg := slugSegment(slug)
+        if !seg.flag("ok") { return seg }
+        return circleV2Paged(
+            token,
+            httpService,
+            "/insights/" + seg.text("value") + "/workflows",
+            "items",
+            Json { "all-branches": true, "reporting-window": reportingWindow() },
+            1000,
+            false
+        )
+    }
+
+    getPipelineDefinitions := (projectId: string) => {
+        path := "/projects/" + pathEncode(projectId) + "/pipeline-definitions"
+        res := circleV2(token, httpService, "GET", path, Json {}, jsonValue(null))
+        if !res.flag("ok") { return res }
+        return optionalItems(res.get("body"), path)
+    }
+
+    getTriggersForProject := (accountId: string, pSlug: string, pId: string) => {
+        defsRes := getPipelineDefinitions(pId)
+        if !defsRes.flag("ok") { return defsRes }
+        var out: Json[] = []
+        for def in defsRes.rows("items") {
+            path := "/projects/" + pathEncode(pId) + "/pipeline-definitions/" + pathEncode(def.text("id")) + "/triggers"
+            tRes := circleV2(token, httpService, "GET", path, Json {}, jsonValue(null))
+            if !tRes.flag("ok") { return tRes }
+            itemsRes := optionalItems(tRes.get("body"), path)
+            if !itemsRes.flag("ok") { return itemsRes }
+            for t in itemsRes.rows("items") {
+                out.push(mapTrigger(accountId, pSlug, pId, def, t))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    fetchSingleResource := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        price := rates.num("pricePerCredit")
+
+        if typeId == "organization" {
+            orgRes := getOrg()
+            if !orgRes.flag("ok") { return orgRes }
+            summary := softOrgSummary([])
+            r := mapOrganization(accountId, orgRes.get("value"), summary, price)
+            if summary.present() {
+                return Json { ok: true, value: stash(r, Json { "__orgSummary__": summary }) }
+            }
+            return Json { ok: true, value: r }
+        }
+
+        if typeId == "project" {
+            seg := slugSegment(id)
+            if !seg.flag("ok") { return seg }
+            pRes := circleV2(token, httpService, "GET", "/project/" + seg.text("value"), Json {}, jsonValue(null))
+            if !pRes.flag("ok") { return pRes }
+            p := pRes.get("body")
+            pSlug := p.text("slug")
+            pName := p.text("name")
+            summary := softOrgSummary([pName])
+            wfRes := getWorkflowMetrics(pSlug)
+            pSeg := slugSegment(pSlug)
+            flakyRes := pSeg.flag("ok") ? circleV2(token, httpService, "GET", "/insights/" + pSeg.text("value") + "/flaky-tests", Json {}, jsonValue(null)) : Json { ok: false }
+
+            var projMetrics = jsonValue(null)
+            if summary.kind() == "object" {
+                for row in summary.rows("org_project_data") {
+                    if row.text("project_name") == pName {
+                        projMetrics = row.get("metrics")
+                        break
+                    }
+                }
+            }
+            var extra = Json {}
+            if wfRes.flag("ok") {
+                extra = extra.set(detailKeyWorkflows(), wfRes.get("items"))
+            }
+            if flakyRes.flag("ok") {
+                ft := flakyRes.get("body").get("flaky-tests")
+                extra = extra.set(detailKeyFlakyTests(), ft.kind() == "array" ? ft : jsonValue([]))
+            }
+            return Json { ok: true, value: stash(mapProject(accountId, p, projMetrics, price), extra) }
+        }
+
+        if typeId == "workflow" {
+            scoped := splitScoped(id)
+            pSlug := scoped.text("projectSlug")
+            wName := scoped.text("rest")
+            seg := slugSegment(pSlug)
+            if !seg.flag("ok") { return seg }
+            insightsPath := "/insights/" + seg.text("value") + "/workflows/" + pathEncode(wName)
+
+            wfRes := getWorkflowMetrics(pSlug)
+            if !wfRes.flag("ok") { return wfRes }
+            var foundWf = jsonValue(null)
+            for x in wfRes.rows("items") {
+                if x.text("name") == wName {
+                    foundWf = x
+                    break
+                }
+            }
+            if !foundWf.present() {
+                return Json { ok: false, error: "CircleCI plugin: workflow \"" + wName + "\" has no runs in the last 30 days" }
+            }
+            jobsRes := circleV2Paged(
+                token,
+                httpService,
+                insightsPath + "/jobs",
+                "items",
+                Json { "all-branches": true, "reporting-window": reportingWindow() },
+                3,
+                true
+            )
+            runsRes := circleV2(token, httpService, "GET", insightsPath, Json { "all-branches": true }, jsonValue(null))
+            var extra = Json {}
+            if jobsRes.flag("ok") {
+                extra = extra.set(detailKeyJobs(), jobsRes.get("items"))
+            }
+            if runsRes.flag("ok") {
+                rItems := runsRes.get("body").rows("items")
+                if runsRes.get("body").get("items").kind() == "array" {
+                    capped := rItems.length > 20 ? slice(rItems, 0, 20) : rItems
+                    extra = extra.set(detailKeyRuns(), jsonValue(capped))
+                }
+            }
+            return Json { ok: true, value: stash(mapWorkflow(accountId, pSlug, foundWf), extra) }
+        }
+
+        if typeId == "pipeline" {
+            pRes := circleV2(token, httpService, "GET", "/pipeline/" + pathEncode(id), Json {}, jsonValue(null))
+            if !pRes.flag("ok") { return pRes }
+            wfRes := circleV2Paged(token, httpService, "/pipeline/" + pathEncode(id) + "/workflow", "items", Json {}, 10, true)
+            if !wfRes.flag("ok") { return wfRes }
+            var detailed: Json[] = []
+            for w in wfRes.rows("items") {
+                jRes := circleV2Paged(token, httpService, "/workflow/" + pathEncode(w.text("id")) + "/job", "items", Json {}, 10, true)
+                var wObj = w
+                if jRes.flag("ok") {
+                    wObj = wObj.set("jobs", jRes.get("items"))
+                }
+                detailed.push(wObj)
+            }
+            return Json {
+                ok: true,
+                value: stash(mapPipeline(accountId, pRes.get("body")), Json { "__pipelineWorkflows__": detailed })
+            }
+        }
+
+        if typeId == "context" {
+            cRes := circleV2(token, httpService, "GET", "/context/" + pathEncode(id), Json {}, jsonValue(null))
+            if !cRes.flag("ok") { return cRes }
+            varsRes := getContextVariables(id)
+            restrRes := circleV2Paged(token, httpService, "/context/" + pathEncode(id) + "/restrictions", "items", Json {}, 1000, false)
+            varsVal := varsRes.flag("ok") ? varsRes.get("items") : jsonValue(null)
+            restrVal := restrRes.flag("ok") ? restrRes.get("items") : jsonValue(null)
+            r := mapContext(accountId, cRes.get("body"), varsVal, restrVal)
+            if restrRes.flag("ok") {
+                return Json { ok: true, value: stash(r, Json { "__restrictions__": restrVal }) }
+            }
+            return Json { ok: true, value: r }
+        }
+
+        if typeId == "context-variable" {
+            parts := split(id, "/")
+            contextId := parts.length > 0 ? parts[0] : ""
+            var nameParts: string[] = []
+            var i = 1
+            for i < parts.length {
+                nameParts.push(parts[i])
+                i = i + 1
+            }
+            varName := join(nameParts, "/")
+            cRes := circleV2(token, httpService, "GET", "/context/" + pathEncode(contextId), Json {}, jsonValue(null))
+            if !cRes.flag("ok") { return cRes }
+            cObj := cRes.get("body")
+            varsRes := getContextVariables(cObj.text("id"))
+            if !varsRes.flag("ok") { return varsRes }
+            for v in varsRes.rows("items") {
+                if v.text("variable") == varName {
+                    return Json { ok: true, value: mapContextVariable(accountId, cObj, v) }
+                }
+            }
+            return Json { ok: false, error: "CircleCI plugin: context variable \"" + varName + "\" not found" }
+        }
+
+        if typeId == "project-variable" {
+            scoped := splitScoped(id)
+            pSlug := scoped.text("projectSlug")
+            vName := scoped.text("rest")
+            seg := slugSegment(pSlug)
+            if !seg.flag("ok") { return seg }
+            vRes := circleV2(token, httpService, "GET", "/project/" + seg.text("value") + "/envvar/" + pathEncode(vName), Json {}, jsonValue(null))
+            if !vRes.flag("ok") { return vRes }
+            return Json { ok: true, value: mapProjectVariable(accountId, pSlug, vRes.get("body")) }
+        }
+
+        if typeId == "schedule" {
+            sRes := circleV2(token, httpService, "GET", "/schedule/" + pathEncode(id), Json {}, jsonValue(null))
+            if !sRes.flag("ok") { return sRes }
+            return Json { ok: true, value: mapSchedule(accountId, sRes.get("body")) }
+        }
+
+        if typeId == "trigger" {
+            scoped := splitScoped(id)
+            pSlug := scoped.text("projectSlug")
+            parts := split(scoped.text("rest"), "/")
+            pId := parts.length > 0 ? parts[0] : ""
+            tId := parts.length > 1 ? parts[1] : ""
+            tRes := circleV2(token, httpService, "GET", "/projects/" + pathEncode(pId) + "/triggers/" + pathEncode(tId), Json {}, jsonValue(null))
+            if !tRes.flag("ok") { return tRes }
+            return Json { ok: true, value: mapTrigger(accountId, pSlug, pId, Json {}, tRes.get("body")) }
+        }
+
+        if typeId == "runner-resource-class" {
+            rcRes := circleV3(token, httpService, "GET", "/runner/resource-classes/" + pathEncode(id), Json {}, jsonValue(null))
+            if !rcRes.flag("ok") { return rcRes }
+            rc := rcRes.get("body").get("data")
+            if rc.kind() != "object" {
+                return Json { ok: false, error: "CircleCI plugin: runner resource class \"" + id + "\" not found" }
+            }
+            attrs := rc.get("attributes")
+            rcName := attrs.kind() == "object" ? attrs.text("resource_class") : ""
+            cntRes := getRunnerCount(rc.text("id"))
+            if !cntRes.flag("ok") { return cntRes }
+            tasks := rcName != "" ? getRunnerTasks(rcName) : Json {}
+            return Json { ok: true, value: mapRunnerResourceClass(accountId, rc, cntRes.get("count"), tasks) }
+        }
+
+        if typeId == "runner" {
+            aRes := getRunnerAgents()
+            if !aRes.flag("ok") { return aRes }
+            for agent in aRes.rows("items") {
+                if agent.text("id") == id {
+                    return Json { ok: true, value: mapRunner(accountId, agent) }
+                }
+            }
+            return Json { ok: false, error: "CircleCI plugin: runner \"" + id + "\" not found" }
+        }
+
+        return Json { ok: false, error: "CircleCI plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    projectField := (parentResourceId: string) => {
+        var empty: Json[] = []
+        if parentResourceId != "" { return empty }
+        pRes := loadProjects()
+        projects := pRes.flag("ok") ? pRes.rows("items") : []
+        var options: Json[] = []
+        for p in projects {
+            options.push(Json {
+                id: p.text("slug"),
+                label: p.text("name"),
+                description: p.text("slug")
+            })
+        }
+        var field = Json {
+            key: "project",
+            label: "Project",
+            kind: "select",
+            required: true,
+            options
+        }
+        if projects.length > 0 {
+            field = field.set("defaultValue", jsonValue(projects[0].text("slug")))
+        }
+        return [field]
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        price := rates.num("pricePerCredit")
+
+        if typeId == "organization" {
+            orgRes := getOrg()
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+            summary := softOrgSummary([])
+            return ClientReply.Ok(jsonValue([mapOrganization(accountId, orgRes.get("value"), summary, price)]))
+        }
+
+        if typeId == "project" {
+            hasProjectsCache = false
+            projRes := loadProjects()
+            if !projRes.flag("ok") { return ClientReply.Err(projRes.text("error"), projRes.num("status")) }
+            summary := softOrgSummary([])
+            metricsByName := dict<Json>()
+            if summary.kind() == "object" {
+                for row in summary.rows("org_project_data") {
+                    metricsByName.put(row.text("project_name"), row.get("metrics"))
+                }
+            }
+            var out: Json[] = []
+            for p in projRes.rows("items") {
+                m := metricsByName.getOr(p.text("name"), jsonValue(null))
+                out.push(mapProject(accountId, p, m, price))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "workflow" {
+            projRes := loadProjects()
+            if !projRes.flag("ok") { return ClientReply.Err(projRes.text("error"), projRes.num("status")) }
+            var out: Json[] = []
+            for p in projRes.rows("items") {
+                wfRes := getWorkflowMetrics(p.text("slug"))
+                if !wfRes.flag("ok") {
+                    st := wfRes.num("status")
+                    if st != 400 && st != 403 && st != 404 {
+                        return ClientReply.Err(wfRes.text("error"), st)
+                    }
+                    continue
+                }
+                for w in wfRes.rows("items") {
+                    out.push(mapWorkflow(accountId, p.text("slug"), w))
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "pipeline" {
+            hasPipelinesCache = false
+            pRes := recentPipelines()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            items := pRes.rows("items")
+            capped := items.length > pipelineLimit() ? slice(items, 0, pipelineLimit()) : items
+            var out: Json[] = []
+            for p in capped {
+                out.push(mapPipeline(accountId, p))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "context" {
+            ctxRes := getContexts()
+            if !ctxRes.flag("ok") { return ClientReply.Err(ctxRes.text("error"), ctxRes.num("status")) }
+            var out: Json[] = []
+            for c in ctxRes.rows("items") {
+                vRes := getContextVariables(c.text("id"))
+                if !vRes.flag("ok") && vRes.flag("incomplete") {
+                    return ClientReply.Err(vRes.text("error"), vRes.num("status"))
+                }
+                varsVal := vRes.flag("ok") ? vRes.get("items") : jsonValue(null)
+                out.push(mapContext(accountId, c, varsVal, jsonValue(null)))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "context-variable" {
+            ctxRes := getContexts()
+            if !ctxRes.flag("ok") { return ClientReply.Err(ctxRes.text("error"), ctxRes.num("status")) }
+            var out: Json[] = []
+            for c in ctxRes.rows("items") {
+                vRes := getContextVariables(c.text("id"))
+                if !vRes.flag("ok") {
+                    st := vRes.num("status")
+                    if !vRes.flag("incomplete") && (st == 403 || st == 404) {
+                        continue
+                    }
+                    return ClientReply.Err(vRes.text("error"), st)
+                }
+                for v in vRes.rows("items") {
+                    out.push(mapContextVariable(accountId, c, v))
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "project-variable" {
+            projRes := loadProjects()
+            if !projRes.flag("ok") { return ClientReply.Err(projRes.text("error"), projRes.num("status")) }
+            var out: Json[] = []
+            for p in projRes.rows("items") {
+                pSlug := p.text("slug")
+                seg := slugSegment(pSlug)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                vRes := circleV2Paged(token, httpService, "/project/" + seg.text("value") + "/envvar", "items", Json {}, 1000, false)
+                if !vRes.flag("ok") {
+                    st := vRes.num("status")
+                    if !vRes.flag("incomplete") && (st == 400 || st == 403 || st == 404) {
+                        continue
+                    }
+                    return ClientReply.Err(vRes.text("error"), st)
+                }
+                for v in vRes.rows("items") {
+                    out.push(mapProjectVariable(accountId, pSlug, v))
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "schedule" {
+            projRes := loadProjects()
+            if !projRes.flag("ok") { return ClientReply.Err(projRes.text("error"), projRes.num("status")) }
+            var out: Json[] = []
+            for p in projRes.rows("items") {
+                pSlug := p.text("slug")
+                seg := slugSegment(pSlug)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                sRes := circleV2Paged(token, httpService, "/project/" + seg.text("value") + "/schedule", "items", Json {}, 1000, false)
+                if !sRes.flag("ok") {
+                    st := sRes.num("status")
+                    if !sRes.flag("incomplete") && (st == 400 || st == 403 || st == 404) {
+                        continue
+                    }
+                    return ClientReply.Err(sRes.text("error"), st)
+                }
+                for s in sRes.rows("items") {
+                    sObj := s.text("project-slug") != "" ? s : s.set("project-slug", jsonValue(pSlug))
+                    out.push(mapSchedule(accountId, sObj))
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "trigger" {
+            projRes := loadProjects()
+            if !projRes.flag("ok") { return ClientReply.Err(projRes.text("error"), projRes.num("status")) }
+            var out: Json[] = []
+            for p in projRes.rows("items") {
+                pSlug := p.text("slug")
+                var pId = p.text("id")
+                if pId == "" {
+                    idRes := getProjectId(pSlug)
+                    if !idRes.flag("ok") {
+                        st := idRes.num("status")
+                        if st == 400 || st == 403 || st == 404 { continue }
+                        return ClientReply.Err(idRes.text("error"), st)
+                    }
+                    pId = idRes.text("value")
+                }
+                tRes := getTriggersForProject(accountId, pSlug, pId)
+                if !tRes.flag("ok") {
+                    st := tRes.num("status")
+                    if st == 400 || st == 403 || st == 404 { continue }
+                    return ClientReply.Err(tRes.text("error"), st)
+                }
+                for item in tRes.rows("items") {
+                    out.push(item)
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "runner-resource-class" {
+            rcRes := getRunnerClasses()
+            if !rcRes.flag("ok") {
+                st := rcRes.num("status")
+                if !rcRes.flag("incomplete") && (st == 403 || st == 404) {
+                    return ClientReply.Ok(jsonValue([]))
+                }
+                return ClientReply.Err(rcRes.text("error"), st)
+            }
+            var out: Json[] = []
+            for rc in rcRes.rows("items") {
+                attrs := rc.get("attributes")
+                rcName := attrs.kind() == "object" ? attrs.text("resource_class") : ""
+                cntRes := getRunnerCount(rc.text("id"))
+                if !cntRes.flag("ok") { return ClientReply.Err(cntRes.text("error"), cntRes.num("status")) }
+                tasks := rcName != "" ? getRunnerTasks(rcName) : Json {}
+                out.push(mapRunnerResourceClass(accountId, rc, cntRes.get("count"), tasks))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "runner" {
+            aRes := getRunnerAgents()
+            if !aRes.flag("ok") {
+                st := aRes.num("status")
+                if !aRes.flag("incomplete") && (st == 403 || st == 404) {
+                    return ClientReply.Ok(jsonValue([]))
+                }
+                return ClientReply.Err(aRes.text("error"), st)
+            }
+            var out: Json[] = []
+            for r in aRes.rows("items") {
+                out.push(mapRunner(accountId, r))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        return ClientReply.Err("CircleCI plugin: unknown resource type \"" + typeId + "\"", 0)
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := fetchSingleResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("value"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        res := fetchSingleResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("value")
+        outVal := r.get("resolvedOutputs").get(outputKey)
+        if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+        fVal := r.get("fields").get(outputKey)
+        if fVal.present() { return ClientReply.Ok(jsonValue(fVal.asText())) }
+        return ClientReply.Err("CircleCI plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := fetchSingleResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        fields := res.get("value").get("fields")
+
+        fmtStat := (val: Json, suffix: string) => {
+            if val.kind() != "number" || !finite(val.asNum()) { return "—" }
+            return numberText(val.asNum(), "en-US", "", 0, 1) + suffix
+        }
+
+        rateVariant := (val: Json) => {
+            if val.kind() != "number" || !finite(val.asNum()) { return "default" }
+            n := val.asNum()
+            return n >= 90 ? "status-healthy" : n >= 70 ? "status-degraded" : "status-error"
+        }
+
+        if typeId == "organization" || typeId == "project" {
+            estVal := fields.get("estimatedCost30d")
+            estText := estVal.kind() == "number" ? "$" + fmtStat(estVal, "") : "—"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Credits (30d)", value: fmtStat(fields.get("credits30d"), "") },
+                Json { label: "Est. cost (30d)", value: estText },
+                Json {
+                    label: "Success rate",
+                    value: fmtStat(fields.get("successRate30d"), "%"),
+                    variant: rateVariant(fields.get("successRate30d"))
+                }
+            ]))
+        }
+        if typeId == "workflow" {
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    label: "Success rate",
+                    value: fmtStat(fields.get("successRate"), "%"),
+                    variant: rateVariant(fields.get("successRate"))
+                },
+                Json { label: "p95", value: fmtStat(fields.get("durationP95Secs"), " s") },
+                Json { label: "Credits (30d)", value: fmtStat(fields.get("credits"), "") }
+            ]))
+        }
+        if typeId == "runner-resource-class" {
+            waiting := fields.get("unclaimedTasks")
+            wVar := waiting.kind() == "number" && waiting.asNum() > 0 ? "status-degraded" : "default"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Runners", value: fmtStat(fields.get("runnerCount"), "") },
+                Json { label: "Waiting", value: fmtStat(waiting, ""), variant: wVar }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        id := externalIdOf(resourceId)
+        metricRange := rangeOrDefault(timeRange, defaultMetricsWindowMs())
+        if typeId == "project" {
+            res := projectSeries(token, httpService, id, metricRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        if typeId == "workflow" {
+            scoped := splitScoped(id)
+            res := workflowSeries(token, httpService, scoped.text("projectSlug"), scoped.text("rest"), metricRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        exportOpts := opts.get("opts").kind() == "object" ? opts.get("opts") : opts
+        orgRes := getOrg()
+        if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+        res := fetchCircleCostData(token, httpService, orgRes.get("value").text("id"), rates, costRange, exportOpts)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        parent := parentStr != "" ? externalIdOf(parentStr) : ""
+
+        if typeId == "pipeline" {
+            var defs: Json[] = []
+            if parent != "" {
+                pidRes := getProjectId(parent)
+                if pidRes.flag("ok") {
+                    dRes := getPipelineDefinitions(pidRes.text("value"))
+                    if dRes.flag("ok") { defs = dRes.rows("items") }
+                }
+            }
+            var fields = projectField(parentStr)
+            if defs.length > 1 {
+                var defOpts: Json[] = []
+                for d in defs {
+                    var opt = Json {
+                        id: d.text("id"),
+                        label: d.text("name") != "" ? d.text("name") : d.text("id")
+                    }
+                    cfgSrc := d.get("config_source")
+                    if cfgSrc.kind() == "object" && cfgSrc.text("file_path") != "" {
+                        opt = opt.set("description", jsonValue(cfgSrc.text("file_path")))
+                    }
+                    defOpts.push(opt)
+                }
+                fields.push(Json {
+                    key: "definition",
+                    label: "Pipeline definition",
+                    kind: "select",
+                    required: false,
+                    defaultValue: defs[0].text("id"),
+                    options: defOpts
+                })
+            }
+            fields.push(Json {
+                key: "branch",
+                label: "Branch",
+                kind: "text",
+                required: false,
+                placeholder: "main",
+                description: "The branch to build. Leave empty for the project's default branch, or enter a tag instead."
+            })
+            fields.push(Json {
+                key: "tag",
+                label: "Tag",
+                kind: "text",
+                required: false,
+                placeholder: "v1.2.3"
+            })
+            fields.push(Json {
+                key: "parameters",
+                label: "Pipeline parameters (JSON)",
+                kind: "text",
+                multiline: true,
+                required: false,
+                placeholder: "{\"deploy\": true}",
+                description: "Values for the parameters your config declares."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "context" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "aws-production"
+                    }
+                ]
+            })
+        }
+
+        if typeId == "context-variable" {
+            var fields: Json[] = []
+            if parent == "" {
+                cRes := getContexts()
+                ctxs := cRes.flag("ok") ? cRes.rows("items") : []
+                var opts: Json[] = []
+                for c in ctxs {
+                    opts.push(Json { id: c.text("id"), label: c.text("name") })
+                }
+                var cField = Json {
+                    key: "context",
+                    label: "Context",
+                    kind: "select",
+                    required: true,
+                    options: opts
+                }
+                if ctxs.length > 0 {
+                    cField = cField.set("defaultValue", jsonValue(ctxs[0].text("id")))
+                }
+                fields.push(cField)
+            }
+            fields.push(Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: true,
+                placeholder: "AWS_ACCESS_KEY_ID"
+            })
+            fields.push(Json {
+                key: "value",
+                label: "Value",
+                kind: "password",
+                required: true
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "project-variable" {
+            var fields = projectField(parentStr)
+            fields.push(Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: true,
+                placeholder: "NPM_TOKEN"
+            })
+            fields.push(Json {
+                key: "value",
+                label: "Value",
+                kind: "password",
+                required: true
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "schedule" {
+            var fields = projectField(parentStr)
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "nightly" })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(Json {
+                key: "perHour",
+                label: "Runs per hour",
+                kind: "number",
+                required: true,
+                defaultValue: "1",
+                minValue: 1,
+                maxValue: 60
+            })
+            fields.push(Json {
+                key: "hoursOfDay",
+                label: "Hours of day (UTC)",
+                kind: "text",
+                required: false,
+                placeholder: "2",
+                description: "Comma-separated hours from 0 to 23. Leave empty for every hour."
+            })
+            fields.push(Json {
+                key: "daysOfWeek",
+                label: "Days of week",
+                kind: "text",
+                required: false,
+                placeholder: "MON,TUE,WED,THU,FRI",
+                description: "Comma-separated. Leave empty for every day, or use days of month instead."
+            })
+            fields.push(Json { key: "daysOfMonth", label: "Days of month", kind: "text", required: false, placeholder: "1,15" })
+            fields.push(Json {
+                key: "months",
+                label: "Months",
+                kind: "text",
+                required: false,
+                placeholder: "JAN,APR,JUL,OCT",
+                description: "Leave empty for every month."
+            })
+            fields.push(Json { key: "branch", label: "Branch", kind: "text", required: true, placeholder: "main" })
+            fields.push(Json {
+                key: "parameters",
+                label: "Pipeline parameters (JSON)",
+                kind: "text",
+                multiline: true,
+                required: false,
+                placeholder: "{\"nightly\": true}"
+            })
+            fields.push(Json {
+                key: "actor",
+                label: "Run as",
+                kind: "select",
+                required: true,
+                defaultValue: "current",
+                options: [
+                    Json { id: "current", label: "You", description: "Pipelines are attributed to your user." },
+                    Json { id: "system", label: "Scheduling system", description: "Pipelines are attributed to CircleCI's scheduler." }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "trigger" {
+            var defs: Json[] = []
+            if parent != "" {
+                pidRes := getProjectId(parent)
+                if pidRes.flag("ok") {
+                    dRes := getPipelineDefinitions(pidRes.text("value"))
+                    if dRes.flag("ok") { defs = dRes.rows("items") }
+                }
+            }
+            var fields = projectField(parentStr)
+            if defs.length > 0 {
+                var defOpts: Json[] = []
+                for d in defs {
+                    defOpts.push(Json {
+                        id: d.text("id"),
+                        label: d.text("name") != "" ? d.text("name") : d.text("id")
+                    })
+                }
+                fields.push(Json {
+                    key: "definition",
+                    label: "Pipeline definition",
+                    kind: "select",
+                    required: true,
+                    defaultValue: defs[0].text("id"),
+                    options: defOpts
+                })
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Nightly build" })
+            fields.push(Json {
+                key: "cronExpression",
+                label: "Cron schedule (UTC)",
+                kind: "text",
+                required: true,
+                placeholder: "0 3 * * 1-5",
+                description: "Five fields: minute, hour, day of month, month, day of week."
+            })
+            fields.push(Json { key: "checkoutRef", label: "Checkout ref", kind: "text", required: true, placeholder: "main" })
+            fields.push(Json {
+                key: "configRef",
+                label: "Config ref",
+                kind: "text",
+                required: false,
+                placeholder: "main",
+                description: "Where to read the config from. Defaults to the checkout ref."
+            })
+            fields.push(Json {
+                key: "actor",
+                label: "Run as",
+                kind: "select",
+                required: true,
+                defaultValue: "current",
+                options: [
+                    Json { id: "current", label: "You" },
+                    Json { id: "system", label: "Scheduling system" }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "runner-resource-class" {
+            rcRes := getRunnerClasses()
+            var namespace = ""
+            if rcRes.flag("ok") && rcRes.rows("items").length > 0 {
+                rcName := rcRes.rows("items")[0].get("attributes").text("resource_class")
+                parts := split(rcName, "/")
+                if parts.length > 0 { namespace = parts[0] }
+            }
+            placeholder := namespace != "" ? namespace + "/linux-large" : "my-namespace/linux-large"
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "resourceClass",
+                        label: "Resource class",
+                        kind: "text",
+                        required: true,
+                        placeholder,
+                        description: "namespace/name. The namespace is your organization's (the same as its orb namespace) and must exist before the first resource class."
+                    },
+                    Json {
+                        key: "description",
+                        label: "Description",
+                        kind: "text",
+                        required: true,
+                        placeholder: "Linux runners in the build VPC"
+                    }
+                ]
+            })
+        }
+
+        return ClientReply.Err("CircleCI plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        parent := parentStr != "" ? externalIdOf(parentStr) : ""
+        project := trim(fields.text("project")) != "" ? trim(fields.text("project")) : parent
+
+        if typeId == "pipeline" {
+            if project == "" { return ClientReply.Err("CircleCI plugin: \"Project\" is required", 0) }
+            branch := trim(fields.text("branch"))
+            tag := trim(fields.text("tag"))
+            if branch != "" && tag != "" {
+                return ClientReply.Err("CircleCI plugin: enter a branch or a tag, not both", 0)
+            }
+            paramsRes := buildParameters(fields.text("parameters"), "")
+            if !paramsRes.flag("ok") { return ClientReply.Err(paramsRes.text("error"), 0) }
+            params := paramsRes.get("value")
+            hasParams := params.keys().length > 0
+
+            parts := split(project, "/")
+            if parts.length < 3 || parts[0] == "" || parts[1] == "" {
+                return ClientReply.Err("CircleCI plugin: \"" + project + "\" is not a CircleCI slug", 0)
+            }
+            providerSeg := slugSegment(parts[0])
+            orgSeg := slugSegment(parts[1])
+            repoSeg := slugSegment(join(slice(parts, 2, parts.length), "/"))
+            if !providerSeg.flag("ok") { return ClientReply.Err(providerSeg.text("error"), 0) }
+            if !orgSeg.flag("ok") { return ClientReply.Err(orgSeg.text("error"), 0) }
+            if !repoSeg.flag("ok") { return ClientReply.Err(repoSeg.text("error"), 0) }
+
+            var runBody = Json {}
+            if fields.text("definition") != "" {
+                runBody = runBody.set("definition_id", jsonValue(fields.text("definition")))
+            }
+            if branch != "" {
+                ref := Json { branch }
+                runBody = runBody.set("config", ref).set("checkout", ref)
+            } else if tag != "" {
+                ref := Json { tag }
+                runBody = runBody.set("config", ref).set("checkout", ref)
+            }
+            if hasParams {
+                runBody = runBody.set("parameters", params)
+            }
+
+            runRes := circleV2(
+                token,
+                httpService,
+                "POST",
+                "/project/" + providerSeg.text("value") + "/" + orgSeg.text("value") + "/" + repoSeg.text("value") + "/pipeline/run",
+                Json {},
+                runBody
+            )
+            var created = runRes.get("body")
+            if !runRes.flag("ok") {
+                st := runRes.num("status")
+                if st != 400 && st != 404 {
+                    return ClientReply.Err(runRes.text("error"), st)
+                }
+                pSeg := slugSegment(project)
+                if !pSeg.flag("ok") { return ClientReply.Err(pSeg.text("error"), 0) }
+                var legacyBody = Json {}
+                if branch != "" { legacyBody = legacyBody.set("branch", jsonValue(branch)) }
+                if tag != "" { legacyBody = legacyBody.set("tag", jsonValue(tag)) }
+                if hasParams { legacyBody = legacyBody.set("parameters", params) }
+                legRes := circleV2(token, httpService, "POST", "/project/" + pSeg.text("value") + "/pipeline", Json {}, legacyBody)
+                if !legRes.flag("ok") { return ClientReply.Err(legRes.text("error"), legRes.num("status")) }
+                created = legRes.get("body")
+            }
+            createdId := created.text("id")
+            if createdId == "" {
+                msg := created.text("message")
+                return ClientReply.Err("CircleCI did not start a pipeline" + (msg != "" ? ": " + msg : ""), 0)
+            }
+            got := fetchSingleResource("pipeline", accountId + ":pipeline:" + createdId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        if typeId == "context" {
+            cName := trim(fields.text("name"))
+            if cName == "" { return ClientReply.Err("CircleCI plugin: \"Name\" is required", 0) }
+            orgRes := getOrg()
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+            org := orgRes.get("value")
+            owner := org.text("id") != "" ? Json { id: org.text("id"), "type": "organization" } : Json { slug: org.text("slug"), "type": "organization" }
+            res := circleV2(token, httpService, "POST", "/context", Json {}, Json { name: cName, owner })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapContext(accountId, res.get("body"), jsonValue([]), jsonValue(null)))
+        }
+
+        if typeId == "context-variable" {
+            contextId := trim(fields.text("context")) != "" ? trim(fields.text("context")) : parent
+            if contextId == "" { return ClientReply.Err("CircleCI plugin: \"Context\" is required", 0) }
+            vName := trim(fields.text("name"))
+            if vName == "" { return ClientReply.Err("CircleCI plugin: \"Name\" is required", 0) }
+            putRes := circleV2(
+                token,
+                httpService,
+                "PUT",
+                "/context/" + pathEncode(contextId) + "/environment-variable/" + pathEncode(vName),
+                Json {},
+                Json { value: fields.text("value") }
+            )
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            got := fetchSingleResource("context-variable", accountId + ":context-variable:" + contextId + "/" + vName, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        if typeId == "project-variable" {
+            if project == "" { return ClientReply.Err("CircleCI plugin: \"Project\" is required", 0) }
+            vName := trim(fields.text("name"))
+            if vName == "" { return ClientReply.Err("CircleCI plugin: \"Name\" is required", 0) }
+            seg := slugSegment(project)
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            res := circleV2(
+                token,
+                httpService,
+                "POST",
+                "/project/" + seg.text("value") + "/envvar",
+                Json {},
+                Json { name: vName, value: fields.text("value") }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapProjectVariable(accountId, project, res.get("body")))
+        }
+
+        if typeId == "schedule" {
+            if project == "" { return ClientReply.Err("CircleCI plugin: \"Project\" is required", 0) }
+            sName := trim(fields.text("name"))
+            if sName == "" { return ClientReply.Err("CircleCI plugin: \"Name\" is required", 0) }
+            branch := trim(fields.text("branch"))
+            if branch == "" { return ClientReply.Err("CircleCI plugin: \"Branch\" is required", 0) }
+            ttRes := buildTimetable(fields)
+            if !ttRes.flag("ok") { return ClientReply.Err(ttRes.text("error"), 0) }
+            paramsRes := buildParameters(fields.text("parameters"), branch)
+            if !paramsRes.flag("ok") { return ClientReply.Err(paramsRes.text("error"), 0) }
+            seg := slugSegment(project)
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+
+            var body = Json {
+                name: sName,
+                timetable: ttRes.get("value"),
+                "attribution-actor": fields.text("actor") == "system" ? "system" : "current",
+                parameters: paramsRes.get("value")
+            }
+            desc := trim(fields.text("description"))
+            if desc != "" { body = body.set("description", jsonValue(desc)) }
+            res := circleV2(token, httpService, "POST", "/project/" + seg.text("value") + "/schedule", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            sObj := res.get("body")
+            if sObj.text("project-slug") == "" {
+                sObj = sObj.set("project-slug", jsonValue(project))
+            }
+            return ClientReply.Ok(mapSchedule(accountId, sObj))
+        }
+
+        if typeId == "trigger" {
+            if project == "" { return ClientReply.Err("CircleCI plugin: \"Project\" is required", 0) }
+            tName := trim(fields.text("name"))
+            if tName == "" { return ClientReply.Err("CircleCI plugin: \"Name\" is required", 0) }
+            cronExpr := trim(fields.text("cronExpression"))
+            if cronExpr == "" { return ClientReply.Err("CircleCI plugin: \"Cron schedule\" is required", 0) }
+            checkout := trim(fields.text("checkoutRef"))
+            if checkout == "" { return ClientReply.Err("CircleCI plugin: \"Checkout ref\" is required", 0) }
+
+            pidRes := getProjectId(project)
+            if !pidRes.flag("ok") { return ClientReply.Err(pidRes.text("error"), pidRes.num("status")) }
+            pId := pidRes.text("value")
+            defsRes := getPipelineDefinitions(pId)
+            if !defsRes.flag("ok") { return ClientReply.Err(defsRes.text("error"), defsRes.num("status")) }
+            defs := defsRes.rows("items")
+            var chosen = jsonValue(null)
+            wantDef := fields.text("definition")
+            for d in defs {
+                if d.text("id") == wantDef {
+                    chosen = d
+                    break
+                }
+            }
+            if !chosen.present() && defs.length > 0 {
+                chosen = defs[0]
+            }
+            if !chosen.present() {
+                return ClientReply.Err("CircleCI plugin: this project has no pipeline definition to attach a trigger to. GitHub OAuth and Bitbucket projects use Schedules instead.", 0)
+            }
+            configRef := trim(fields.text("configRef")) != "" ? trim(fields.text("configRef")) : checkout
+            res := circleV2(
+                token,
+                httpService,
+                "POST",
+                "/projects/" + pathEncode(pId) + "/pipeline-definitions/" + pathEncode(chosen.text("id")) + "/triggers",
+                Json {},
+                Json {
+                    event_name: tName,
+                    event_source: Json {
+                        provider: "schedule",
+                        schedule: Json {
+                            cron_expression: cronExpr,
+                            attribution_actor: fields.text("actor") == "system" ? "system" : "current"
+                        }
+                    },
+                    checkout_ref: checkout,
+                    config_ref: configRef
+                }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapTrigger(accountId, project, pId, chosen, res.get("body")))
+        }
+
+        if typeId == "runner-resource-class" {
+            orgRes := getOrg()
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+            rcName := trim(fields.text("resourceClass"))
+            if rcName == "" { return ClientReply.Err("CircleCI plugin: \"Resource class\" is required", 0) }
+            if !testPattern("^[^/\\s]+/[^/\\s]+$", "", rcName) {
+                return ClientReply.Err("CircleCI plugin: the resource class must be \"namespace/name\"", 0)
+            }
+            desc := trim(fields.text("description"))
+            if desc == "" { return ClientReply.Err("CircleCI plugin: \"Description\" is required", 0) }
+            res := circleV3(
+                token,
+                httpService,
+                "POST",
+                "/runner/resource-classes",
+                Json {},
+                Json {
+                    data: Json {
+                        attributes: Json {
+                            resource_class: rcName,
+                            description: desc
+                        },
+                        references: Json {
+                            org: Json { id: orgRes.get("value").text("id") }
+                        }
+                    }
+                }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            rc := res.get("body").get("data")
+            if rc.kind() != "object" {
+                return ClientReply.Err("CircleCI did not return the new resource class", 0)
+            }
+            return ClientReply.Ok(mapRunnerResourceClass(accountId, rc, jsonValue(0), Json {}))
+        }
+
+        return ClientReply.Err("CircleCI plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "context-variable" {
+            val := fields.text("value")
+            if val != "" {
+                routeRes := contextVariableRoute(id)
+                if !routeRes.flag("ok") { return ClientReply.Err(routeRes.text("error"), 0) }
+                res := circleV2(token, httpService, "PUT", routeRes.text("value"), Json {}, Json { value: val })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            got := fetchSingleResource(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        if typeId == "project-variable" {
+            val := fields.text("value")
+            scoped := splitScoped(id)
+            pSlug := scoped.text("projectSlug")
+            vName := scoped.text("rest")
+            if val != "" {
+                seg := slugSegment(pSlug)
+                if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+                res := circleV2(
+                    token,
+                    httpService,
+                    "POST",
+                    "/project/" + seg.text("value") + "/envvar",
+                    Json {},
+                    Json { name: vName, value: val }
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            got := fetchSingleResource(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        if typeId == "schedule" {
+            sSeg := idSegment(id, "schedule id")
+            if !sSeg.flag("ok") { return ClientReply.Err(sSeg.text("error"), 0) }
+            curRes := fetchSingleResource(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            curFields := curRes.get("value").get("fields")
+            var merged = Json {}
+            for k in curFields.keys() {
+                merged = merged.set(k, jsonValue(curFields.get(k).asText()))
+            }
+            for k in fields.keys() {
+                merged = merged.set(k, jsonValue(fields.get(k).asText()))
+            }
+            var body = Json {}
+            if fields.get("name").exists() {
+                body = body.set("name", jsonValue(trim(fields.text("name"))))
+            }
+            if fields.get("description").exists() {
+                body = body.set("description", jsonValue(trim(fields.text("description"))))
+            }
+            if fields.get("perHour").exists() || fields.get("hoursOfDay").exists() ||
+                fields.get("daysOfWeek").exists() || fields.get("daysOfMonth").exists() ||
+                fields.get("months").exists() {
+                ttRes := buildTimetable(merged)
+                if !ttRes.flag("ok") { return ClientReply.Err(ttRes.text("error"), 0) }
+                body = body.set("timetable", ttRes.get("value"))
+            }
+            if fields.get("branch").exists() || fields.get("parameters").exists() {
+                pRes := buildParameters(merged.text("parameters"), merged.text("branch"))
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+                body = body.set("parameters", pRes.get("value"))
+            }
+            if body.keys().length > 0 {
+                patchRes := circleV2(token, httpService, "PATCH", "/schedule/" + sSeg.text("value"), Json {}, body)
+                if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+            }
+            got := fetchSingleResource(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        if typeId == "trigger" {
+            routeRes := triggerRoute(id)
+            if !routeRes.flag("ok") { return ClientReply.Err(routeRes.text("error"), 0) }
+            var body = Json {}
+            if fields.get("checkoutRef").exists() {
+                body = body.set("checkout_ref", jsonValue(trim(fields.text("checkoutRef"))))
+            }
+            if fields.get("configRef").exists() {
+                body = body.set("config_ref", jsonValue(trim(fields.text("configRef"))))
+            }
+            if fields.get("cronExpression").exists() {
+                body = body.set("event_source", Json {
+                    schedule: Json { cron_expression: trim(fields.text("cronExpression")) }
+                })
+            }
+            if body.keys().length > 0 {
+                patchRes := circleV2(token, httpService, "PATCH", routeRes.text("value"), Json {}, body)
+                if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+            }
+            got := fetchSingleResource(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        if typeId == "runner-resource-class" {
+            if fields.get("description").exists() {
+                rcSeg := idSegment(id, "resource class id")
+                if !rcSeg.flag("ok") { return ClientReply.Err(rcSeg.text("error"), 0) }
+                postRes := circleV3(
+                    token,
+                    httpService,
+                    "POST",
+                    "/runner/resource-classes/" + rcSeg.text("value") + "/update",
+                    Json {},
+                    Json { description: trim(fields.text("description")) }
+                )
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            }
+            got := fetchSingleResource(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        return ClientReply.Err("CircleCI plugin: cannot edit \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "context" {
+            seg := idSegment(id, "context id")
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            res := circleV2(token, httpService, "DELETE", "/context/" + seg.text("value"), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "context-variable" {
+            routeRes := contextVariableRoute(id)
+            if !routeRes.flag("ok") { return ClientReply.Err(routeRes.text("error"), 0) }
+            res := circleV2(token, httpService, "DELETE", routeRes.text("value"), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "project-variable" {
+            scoped := splitScoped(id)
+            pSeg := slugSegment(scoped.text("projectSlug"))
+            if !pSeg.flag("ok") { return ClientReply.Err(pSeg.text("error"), 0) }
+            vSeg := idSegment(scoped.text("rest"), "variable name")
+            if !vSeg.flag("ok") { return ClientReply.Err(vSeg.text("error"), 0) }
+            res := circleV2(token, httpService, "DELETE", "/project/" + pSeg.text("value") + "/envvar/" + vSeg.text("value"), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "schedule" {
+            seg := idSegment(id, "schedule id")
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            res := circleV2(token, httpService, "DELETE", "/schedule/" + seg.text("value"), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "trigger" {
+            routeRes := triggerRoute(id)
+            if !routeRes.flag("ok") { return ClientReply.Err(routeRes.text("error"), 0) }
+            res := circleV2(token, httpService, "DELETE", routeRes.text("value"), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "runner-resource-class" {
+            seg := idSegment(id, "resource class id")
+            if !seg.flag("ok") { return ClientReply.Err(seg.text("error"), 0) }
+            res := circleV3(token, httpService, "DELETE", "/runner/resource-classes/" + seg.text("value"), Json { force: "true" }, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("CircleCI plugin: cannot delete \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        id := externalIdOf(resourceId)
+
+        if typeId == "pipeline" || typeId == "workflow" {
+            parts := split(actionId, ":")
+            verb := parts.length > 0 ? parts[0] : ""
+            workflowId := parts.length > 1 ? parts[1] : ""
+            approvalId := parts.length > 2 ? parts[2] : ""
+            if workflowId != "" {
+                if verb == "rerun" {
+                    res := circleV2(token, httpService, "POST", "/workflow/" + pathEncode(workflowId) + "/rerun", Json {}, Json {})
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if verb == "rerun-failed" {
+                    res := circleV2(token, httpService, "POST", "/workflow/" + pathEncode(workflowId) + "/rerun", Json {}, Json { from_failed: true })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if verb == "cancel" {
+                    res := circleV2(token, httpService, "POST", "/workflow/" + pathEncode(workflowId) + "/cancel", Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if verb == "approve" && approvalId != "" {
+                    res := circleV2(token, httpService, "POST", "/workflow/" + pathEncode(workflowId) + "/approve/" + pathEncode(approvalId), Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+        }
+        if typeId == "trigger" && (actionId == "enable" || actionId == "disable") {
+            routeRes := triggerRoute(id)
+            if !routeRes.flag("ok") { return ClientReply.Err(routeRes.text("error"), 0) }
+            res := circleV2(token, httpService, "PATCH", routeRes.text("value"), Json {}, Json { disabled: actionId == "disable" })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("CircleCI plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId != "runner-resource-class" || formatId != "runner-token" {
+            return ClientReply.Err("CircleCI plugin: cannot export \"" + formatId + "\" for \"" + typeId + "\"", 0)
+        }
+        id := externalIdOf(resourceId)
+        datePart := substring(nowIso(), 0, 10)
+        res := circleV3(
+            token,
+            httpService,
+            "POST",
+            "/runner/tokens",
+            Json {},
+            Json {
+                data: Json {
+                    attributes: Json { nickname: "infrawrench-" + datePart },
+                    references: Json { resource_class: Json { id } }
+                }
+            }
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        tokObj := res.get("body").get("data")
+        attrs := tokObj.kind() == "object" ? tokObj.get("attributes") : Json {}
+        tokVal := attrs.kind() == "object" ? attrs.text("token") : ""
+        if tokVal == "" {
+            return ClientReply.Err("CircleCI did not return a runner token", 0)
+        }
+        return ClientReply.Ok(Json {
+            content: tokVal,
+            filename: "circleci-runner-token.txt",
+            mimeType: "text/plain",
+            fields: [
+                Json { label: "Token", value: tokVal, sensitive: true, hint: "Only shown once" },
+                Json { label: "Nickname", value: attrs.text("nickname") }
+            ],
+            warning: "Save this token now: CircleCI does not show it again. Use it as the runner agent's auth token."
+        })
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderCircleDetail(resource, rates, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderCircleSidebar(resource),
+        capabilities
+    }
+}

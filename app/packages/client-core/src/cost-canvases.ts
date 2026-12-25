@@ -402,7 +402,7 @@ export function costCanvasChangePercent(
  * cost UI (`Intl` currency); a ratio keeps cents because a cost per user of
  * $0.37 is the whole point of the tile.
  */
-export function formatCostCanvasKpi(kpi: CostCanvasKpiValue | null): string {
+export function formatCostCanvasKpi(kpi: CostCanvasKpiValue | null, locale?: string): string {
   if (!kpi || kpi.value === null) return "-";
   const v = kpi.value;
   switch (kpi.unit) {
@@ -411,7 +411,7 @@ export function formatCostCanvasKpi(kpi: CostCanvasKpiValue | null): string {
       const digits = kpi.unit === "money_per_unit" || Math.abs(v) < 10 ? 2 : 0;
       let out: string;
       try {
-        out = new Intl.NumberFormat(undefined, {
+        out = new Intl.NumberFormat(locale, {
           style: "currency",
           currency: kpi.currency || "USD",
           maximumFractionDigits: digits,
@@ -425,7 +425,7 @@ export function formatCostCanvasKpi(kpi: CostCanvasKpiValue | null): string {
     case "percent":
       return `${Math.round(v)}%`;
     case "count":
-      return new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(v);
+      return new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(v);
   }
 }
 

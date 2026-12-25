@@ -1,0 +1,12 @@
+// The `service` names cost rows carry, shared by the estimate and the invoice rows.
+
+export func serviceBuilds() string { return "Container builds" }
+export func serviceActions() string { return "GitHub Actions runners" }
+export func serviceMacos() string { return "GitHub Actions runners (macOS)" }
+export func serviceCache() string { return "Cache storage" }
+export func serviceRegistry() string { return "Registry storage" }
+export func serviceSandboxes() string { return "Agent sandboxes" }
+export func serviceCi() string { return "Depot CI" }
+export func servicePlan() string { return "Depot plan" }
+export func serviceInvoiceAdjustment() string { return "Invoice adjustments" }
+export func serviceOther() string { return "Other charges" }

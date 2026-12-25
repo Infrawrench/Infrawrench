@@ -1,0 +1,231 @@
+import { jsonValue, readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { join, indexOf, substring, len } from "std/str"
+import { pathEncode, requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func xataApiBase() string {
+    return "https://api.xata.tech"
+}
+
+export func listPageSize() number {
+    return 100
+}
+
+export func listMaxPages() number {
+    return 100
+}
+
+export func idPart(s: string) Json {
+    if s == "" {
+        return Json { ok: false, value: "", error: "Xata plugin: this resource's id is incomplete." }
+    }
+    return Json { ok: true, value: s }
+}
+
+export func encPart(s: string) Json {
+    part := idPart(s)
+    if !part.flag("ok") { return part }
+    return Json { ok: true, value: pathEncode(part.text("value")) }
+}
+
+export func orgPath(org: string) Json {
+    e := encPart(org)
+    if !e.flag("ok") { return e }
+    return Json { ok: true, path: "/organizations/" + e.text("value") }
+}
+
+export func projectPath(org: string, project: string) Json {
+    op := orgPath(org)
+    if !op.flag("ok") { return op }
+    ep := encPart(project)
+    if !ep.flag("ok") { return ep }
+    return Json { ok: true, path: op.text("path") + "/projects/" + ep.text("value") }
+}
+
+export func branchPath(org: string, project: string, branch: string) Json {
+    pp := projectPath(org, project)
+    if !pp.flag("ok") { return pp }
+    eb := encPart(branch)
+    if !eb.flag("ok") { return eb }
+    return Json { ok: true, path: pp.text("path") + "/branches/" + eb.text("value") }
+}
+
+export func toError(status: number, label: string, raw: string) Json {
+    var message = ""
+    parsed := readJson(raw)
+    if parsed.kind() == "object" {
+        if parsed.get("message").kind() == "string" {
+            message = parsed.text("message")
+        } else if parsed.get("error").kind() == "string" {
+            message = parsed.text("error")
+        }
+    } else {
+        message = len(raw) > 300 ? substring(raw, 0, 300) : raw
+    }
+    if status == 401 {
+        return Json {
+            ok: false,
+            status: 401,
+            error: "Xata API error 401: the API key was rejected. Create a new key in the Xata console under API Keys and update the account."
+        }
+    }
+    return Json {
+        ok: false,
+        status,
+        error: "Xata API error " + status + " for " + label + (message != "" ? ": " + message : "")
+    }
+}
+
+func extractRawErrorBody(rawMessage: string) string {
+    sep := indexOf(rawMessage, ": ")
+    if sep < 0 { return rawMessage }
+    return substring(rawMessage, sep + 2, len(rawMessage))
+}
+
+export func xataQueryString(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in query.keys() {
+        val := query.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        strVal := val.kind() == "number" ? "" + val.asNum() : val.kind() == "boolean" ? (val.asBool() ? "true" : "false") : val.asText()
+        parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(strVal))
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+func xataCall(ctx: Json, http: HttpHostServices, baseUrl: string, headers: Json, method: string, path: string, query: Json, body: Json) Json {
+    qs := xataQueryString(query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "Xata",
+        url: baseUrl + path + qs,
+        errorPath: path,
+        method,
+        headers,
+        body: encodedBody,
+        contentType: "with-body",
+        caCert: ctx.text("caCert"),
+        responseAs: "text"
+    }, http)
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 0 {
+            return Json { ok: false, status: 0, error: res.text("error") }
+        }
+        return toError(status, path, extractRawErrorBody(res.text("error")))
+    }
+    status := res.num("status")
+    raw := res.text("body")
+    if status == 204 || raw == "" {
+        return Json { ok: true, status, body: null }
+    }
+    parsed := readJson(raw)
+    if parsed.exists() {
+        return Json { ok: true, status, body: parsed }
+    }
+    return Json { ok: true, status, body: jsonValue(raw) }
+}
+
+func controlHeaders(ctx: Json) Json {
+    return Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + ctx.text("token")
+    }
+}
+
+export func xataGet(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return xataCall(ctx, http, xataApiBase(), controlHeaders(ctx), "GET", path, query, jsonValue(null))
+}
+
+export func xataPost(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return xataCall(ctx, http, xataApiBase(), controlHeaders(ctx), "POST", path, query, body)
+}
+
+export func xataPut(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return xataCall(ctx, http, xataApiBase(), controlHeaders(ctx), "PUT", path, query, body)
+}
+
+export func xataPatch(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return xataCall(ctx, http, xataApiBase(), controlHeaders(ctx), "PATCH", path, query, body)
+}
+
+export func xataDelete(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return xataCall(ctx, http, xataApiBase(), controlHeaders(ctx), "DELETE", path, query, body)
+}
+
+export func gatewayPost(ctx: Json, http: HttpHostServices, host: string, connectionString: string, path: string, body: Json) Json {
+    headers := Json {
+        Accept: "application/json",
+        "Connection-String": connectionString
+    }
+    return xataCall(ctx, http, "https://" + host, headers, "POST", path, Json {}, body)
+}
+
+export func xataListOf(body: Json, path: string, key: string) Json {
+    check := requireListPage(body, "Xata", path, key)
+    if !check.flag("ok") {
+        return Json { ok: false, status: 0, incomplete: true, items: [], error: check.text("error") }
+    }
+    return Json { ok: true, items: check.get("items") }
+}
+
+export func getInvoicePages(ctx: Json, http: HttpHostServices, path: string) Json {
+    var all: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < listMaxPages() {
+        var q = Json { limit: listPageSize() }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        res := xataGet(ctx, http, path, q)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := xataListOf(body, path, "data")
+        if !checked.flag("ok") { return checked }
+        for row in checked.rows("items") { all.push(row) }
+        meta := body.get("pagination_metadata")
+        hasMore := meta.flag("has_more")
+        nextCursor := meta.text("next_cursor")
+        if !hasMore || nextCursor == "" {
+            return Json { ok: true, items: all }
+        }
+        if nextCursor == cursor {
+            truncErr := listTruncatedError("Xata", path, all.length, listMaxPages(), 0)
+            return Json { ok: false, status: 0, incomplete: true, items: [], error: truncErr.errorMessage() }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Xata", path, all.length, listMaxPages(), 0)
+    return Json { ok: false, status: 0, incomplete: true, items: [], error: truncErr.errorMessage() }
+}
+
+export func getInvitationPages(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    var all: Json[] = []
+    var offset = 0
+    var hasOffset = false
+    var page = 0
+    for page < listMaxPages() {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("max", jsonValue(listPageSize()))
+        if hasOffset { q = q.set("first", jsonValue(offset)) }
+        res := xataGet(ctx, http, path, q)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := xataListOf(body, path, "invitations")
+        if !checked.flag("ok") { return checked }
+        rows := checked.rows("items")
+        if rows.length == 0 {
+            return Json { ok: true, items: all }
+        }
+        for row in rows { all.push(row) }
+        offset = offset + rows.length
+        hasOffset = true
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Xata", path, all.length, listMaxPages(), 0)
+    return Json { ok: false, status: 0, incomplete: true, items: [], error: truncErr.errorMessage() }
+}

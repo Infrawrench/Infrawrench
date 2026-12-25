@@ -1,0 +1,299 @@
+import { jsonValue } from "std/json"
+import { split, join, trim } from "std/str"
+import { finite, parseNumber } from "std/math"
+import {
+    fieldString,
+    fieldNumber,
+    fieldBool,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+func csvTfList(fields: Json, key: string) Json {
+    raw := fieldString(fields, key)
+    if raw == "" { return jsonValue(null) }
+    var items: Json[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { items.push(tfStr(t)) }
+    }
+    return items.length > 0 ? tfList(items) : jsonValue(null)
+}
+
+func makeBlock(tfType: string, r: Json, attributes: Json, comments: string[], importId: string) Json {
+    disp := r.text("displayName")
+    ext := r.text("externalId")
+    name := disp != "" ? disp : (ext != "" ? ext : tfType)
+    var resObj = Json {
+        "type": tfType,
+        name,
+        attributes,
+        importId
+    }
+    if comments.length > 0 {
+        resObj = resObj.set("comments", jsonValue(comments))
+    }
+    return Json { resource: resObj }
+}
+
+export func mapVultrTerraformResource(r: Json) Json {
+    fields := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    disp := r.text("displayName")
+    ext := r.text("externalId")
+
+    if rtId == "instance" {
+        region := fieldString(fields, "region")
+        plan := fieldString(fields, "plan")
+        if region == "" || plan == "" { return jsonValue(null) }
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        var attrs = Json {
+            label: tfStr(label),
+            region: tfStr(region),
+            plan: tfStr(plan),
+            backups: tfStr(fieldBool(fields, "backupsEnabled") ? "enabled" : "disabled"),
+            enable_ipv6: tfBool(fieldBool(fields, "ipv6Enabled")),
+            ddos_protection: tfBool(fieldBool(fields, "ddosProtection"))
+        }
+        hostname := fieldString(fields, "hostname")
+        if hostname != "" { attrs = attrs.set("hostname", tfStr(hostname)) }
+        fw := fieldString(fields, "firewallGroupId")
+        if fw != "" { attrs = attrs.set("firewall_group_id", tfStr(fw)) }
+        tags := csvTfList(fields, "tags")
+        if tags.present() { attrs = attrs.set("tags", tags) }
+        return makeBlock("vultr_instance", r, attrs, [
+            "Set os_id, app_id, image_id or snapshot_id to the source the instance was deployed from; changing it reinstalls the instance.",
+            "ssh_key_ids and user_data are not exported."
+        ], ext)
+    }
+
+    if rtId == "block-storage" {
+        region := fieldString(fields, "region")
+        sizeVal := fieldNumber(fields, "sizeGb")
+        if region == "" || sizeVal.kind() != "number" { return jsonValue(null) }
+        var attrs = Json {
+            region: tfStr(region),
+            size_gb: tfNum(sizeVal.asNum())
+        }
+        label := fieldString(fields, "label")
+        if label != "" { attrs = attrs.set("label", tfStr(label)) }
+        bType := fieldString(fields, "blockType")
+        if bType != "" { attrs = attrs.set("block_type", tfStr(bType)) }
+        attached := fieldString(fields, "attachedInstanceId")
+        if attached != "" { attrs = attrs.set("attached_to_instance", tfStr(attached)) }
+        return makeBlock("vultr_block_storage", r, attrs, [], ext)
+    }
+
+    if rtId == "kubernetes-cluster" {
+        region := fieldString(fields, "region")
+        version := fieldString(fields, "version")
+        if region == "" || version == "" { return jsonValue(null) }
+        ncVal := fieldNumber(fields, "nodeCount")
+        nodeCount := ncVal.kind() == "number" ? ncVal.asNum() : 1
+        pool := Json {
+            node_quantity: tfNum(nodeCount),
+            plan: tfStr(fieldString(fields, "nodePlan")),
+            label: tfStr("default")
+        }
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        attrs := Json {
+            label: tfStr(label),
+            region: tfStr(region),
+            version: tfStr(version),
+            ha_controlplanes: tfBool(fieldBool(fields, "haControlPlanes")),
+            node_pools: tfBlock(pool)
+        }
+        return makeBlock("vultr_kubernetes", r, attrs, [
+            "node_pools describes the first pool only; add vultr_kubernetes_node_pools resources for the others."
+        ], ext)
+    }
+
+    if rtId == "database" {
+        engine := fieldString(fields, "engine")
+        version := fieldString(fields, "version")
+        region := fieldString(fields, "region")
+        plan := fieldString(fields, "plan")
+        if engine == "" || version == "" || region == "" || plan == "" { return jsonValue(null) }
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        var attrs = Json {
+            label: tfStr(label),
+            database_engine: tfStr(engine),
+            database_engine_version: tfStr(version),
+            region: tfStr(region),
+            plan: tfStr(plan)
+        }
+        trusted := csvTfList(fields, "trustedIps")
+        if trusted.present() { attrs = attrs.set("trusted_ips", trusted) }
+        dow := fieldString(fields, "maintenanceDow")
+        if dow != "" { attrs = attrs.set("maintenance_dow", tfStr(dow)) }
+        mTime := fieldString(fields, "maintenanceTime")
+        if mTime != "" { attrs = attrs.set("maintenance_time", tfStr(mTime)) }
+        vpc := fieldString(fields, "vpcId")
+        if vpc != "" { attrs = attrs.set("vpc_id", tfStr(vpc)) }
+        return makeBlock("vultr_database", r, attrs, [], ext)
+    }
+
+    if rtId == "load-balancer" {
+        region := fieldString(fields, "region")
+        if region == "" { return jsonValue(null) }
+        algo := fieldString(fields, "balancingAlgorithm") != "" ? fieldString(fields, "balancingAlgorithm") : "roundrobin"
+        var attrs = Json {
+            region: tfStr(region),
+            balancing_algorithm: tfStr(algo),
+            ssl_redirect: tfBool(fieldBool(fields, "sslRedirect")),
+            proxy_protocol: tfBool(fieldBool(fields, "proxyProtocol"))
+        }
+        label := fieldString(fields, "label")
+        if label != "" { attrs = attrs.set("label", tfStr(label)) }
+        instances := csvTfList(fields, "instanceIds")
+        if instances.present() { attrs = attrs.set("attached_instances", instances) }
+        return makeBlock("vultr_load_balancer", r, attrs, [
+            "Add forwarding_rules blocks for each listener; they are not part of the synced inventory."
+        ], ext)
+    }
+
+    if rtId == "firewall-group" {
+        desc := fieldString(fields, "description") != "" ? fieldString(fields, "description") : disp
+        return makeBlock("vultr_firewall_group", r, Json { description: tfStr(desc) }, [
+            "Rules are separate vultr_firewall_rule resources."
+        ], ext)
+    }
+
+    if rtId == "vpc" {
+        region := fieldString(fields, "region")
+        if region == "" { return jsonValue(null) }
+        desc := fieldString(fields, "description") != "" ? fieldString(fields, "description") : disp
+        var attrs = Json {
+            region: tfStr(region),
+            description: tfStr(desc)
+        }
+        cidrParts := split(fieldString(fields, "subnet"), "/")
+        if cidrParts.length >= 2 && cidrParts[0] != "" && cidrParts[1] != "" {
+            maskNum := parseNumber(cidrParts[1])
+            if finite(maskNum) {
+                attrs = attrs.set("v4_subnet", tfStr(cidrParts[0]))
+                attrs = attrs.set("v4_subnet_mask", tfNum(maskNum))
+            }
+        }
+        return makeBlock("vultr_vpc", r, attrs, [], ext)
+    }
+
+    if rtId == "reserved-ip" {
+        region := fieldString(fields, "region")
+        ipType := fieldString(fields, "ipType")
+        if region == "" || ipType == "" { return jsonValue(null) }
+        var attrs = Json {
+            region: tfStr(region),
+            ip_type: tfStr(ipType)
+        }
+        label := fieldString(fields, "label")
+        if label != "" { attrs = attrs.set("label", tfStr(label)) }
+        inst := fieldString(fields, "instanceId")
+        if inst != "" { attrs = attrs.set("instance_id", tfStr(inst)) }
+        return makeBlock("vultr_reserved_ip", r, attrs, [], ext)
+    }
+
+    if rtId == "domain" {
+        domain := fieldString(fields, "domain") != "" ? fieldString(fields, "domain") : ext
+        if domain == "" { return jsonValue(null) }
+        dnsSec := fieldString(fields, "dnsSec") != "" ? fieldString(fields, "dnsSec") : "disabled"
+        return makeBlock("vultr_dns_domain", r, Json {
+            domain: tfStr(domain),
+            dns_sec: tfStr(dnsSec)
+        }, [], ext)
+    }
+
+    if rtId == "dns-record" {
+        domain := fieldString(fields, "domainName")
+        recType := fieldString(fields, "type")
+        if domain == "" || recType == "" { return jsonValue(null) }
+        extParts := split(ext, "/")
+        var recParts: string[] = []
+        var i = 1
+        for i < extParts.length {
+            recParts.push(extParts[i])
+            i = i + 1
+        }
+        recordId := join(recParts, "/")
+        var attrs = Json {
+            domain: tfStr(domain),
+            name: tfStr(fieldString(fields, "name")),
+            "type": tfStr(recType),
+            data: tfStr(fieldString(fields, "data"))
+        }
+        ttlVal := fieldNumber(fields, "ttl")
+        if ttlVal.kind() == "number" && ttlVal.asNum() != 0 {
+            attrs = attrs.set("ttl", tfNum(ttlVal.asNum()))
+        }
+        if recType == "MX" || recType == "SRV" {
+            prioVal := fieldNumber(fields, "priority")
+            prio := prioVal.kind() == "number" ? prioVal.asNum() : 0
+            attrs = attrs.set("priority", tfNum(prio))
+        }
+        return makeBlock("vultr_dns_record", r, attrs, [], domain + "," + recordId)
+    }
+
+    if rtId == "object-storage" {
+        clusterVal := fieldNumber(fields, "clusterId")
+        if clusterVal.kind() != "number" || clusterVal.asNum() == 0 { return jsonValue(null) }
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        return makeBlock("vultr_object_storage", r, Json {
+            cluster_id: tfNum(clusterVal.asNum()),
+            label: tfStr(label)
+        }, [
+            "Set tier_id to the subscription's tier; the inventory stores only its name."
+        ], ext)
+    }
+
+    if rtId == "ssh-key" {
+        key := fieldString(fields, "publicKey")
+        if key == "" { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        return makeBlock("vultr_ssh_key", r, Json {
+            name: tfStr(name),
+            ssh_key: tfStr(key)
+        }, [], ext)
+    }
+
+    if rtId == "startup-script" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        sType := fieldString(fields, "type") != "" ? fieldString(fields, "type") : "boot"
+        scriptId := ext != "" ? ext : "script"
+        return makeBlock("vultr_startup_script", r, Json {
+            name: tfStr(name),
+            "type": tfStr(sType),
+            script: tfRef("base64encode(file(\"${path.module}/scripts/" + scriptId + ".sh\"))")
+        }, [
+            "Save the script body next to this file; it is not part of the exported inventory."
+        ], ext)
+    }
+
+    return jsonValue(null)
+}
+
+export func vultrTerraformExport() Json {
+    return Json {
+        provider: Json { name: "vultr", source: "vultr/vultr", version: "~> 2.32" },
+        providerConfig: Json { api_key: tfRef("var.vultr_api_key") },
+        variables: [Json { name: "vultr_api_key", description: "Vultr API key", sensitive: true }],
+        supportedResourceTypeIds: [
+            "instance",
+            "block-storage",
+            "kubernetes-cluster",
+            "database",
+            "load-balancer",
+            "firewall-group",
+            "vpc",
+            "reserved-ip",
+            "domain",
+            "dns-record",
+            "object-storage",
+            "ssh-key",
+            "startup-script"
+        ]
+    }
+}

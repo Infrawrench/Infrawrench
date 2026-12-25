@@ -1,0 +1,393 @@
+import { trim, toUpper, toLower, split, join, replace, substring, len, startsWith, indexOf } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { nowIso } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { fromBase64, utf8 } from "std/bytes"
+import { bytesToHex } from "std/crypto"
+import { jsonValue, readJson } from "std/json"
+import { includes } from "std/collections"
+import { strVal, numVal, boolVal } from "./api"
+import { findSize } from "./catalog"
+import { bytesArrToBase64, hexToBytes } from "./auth"
+
+export func pluginId() string { return "snowflake" }
+
+export func typeAccount() string { return "snowflake-account" }
+export func typeWarehouse() string { return "snowflake-warehouse" }
+export func typeDatabase() string { return "snowflake-database" }
+export func typeSchema() string { return "snowflake-schema" }
+export func typeResourceMonitor() string { return "snowflake-resource-monitor" }
+export func typeUser() string { return "snowflake-user" }
+export func typeRole() string { return "snowflake-role" }
+export func typeTask() string { return "snowflake-task" }
+export func typePipe() string { return "snowflake-pipe" }
+export func typeDynamicTable() string { return "snowflake-dynamic-table" }
+
+export func encodeId(parts: string[]) string {
+    var encoded: string[] = []
+    for p in parts {
+        encoded.push(replace(encodeUrlComponent(p), ".", "%2E"))
+    }
+    return join(encoded, ".")
+}
+
+func hexNibble(ch: string) number {
+    idx := indexOf("0123456789abcdef", toLower(ch))
+    return idx
+}
+
+func percentDecodeUtf8(s: string) string {
+    n := len(s)
+    var outBytes: number[] = []
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        if ch == "%" && i + 2 < n {
+            hi := hexNibble(substring(s, i + 1, i + 2))
+            lo := hexNibble(substring(s, i + 2, i + 3))
+            if hi >= 0 && lo >= 0 {
+                outBytes.push(hi * 16 + lo)
+                i = i + 3
+                continue
+            }
+        }
+        // Append UTF-8 bytes of this character
+        hex := bytesToHex(utf8(ch))
+        for b in hexToBytes(hex) { outBytes.push(b) }
+        i = i + 1
+    }
+    if outBytes.length == 0 { return "" }
+    decoded := fromBase64(bytesArrToBase64(outBytes))
+    return decoded.present() ? decoded.text() : s
+}
+
+export func decodeId(externalId: string) string[] {
+    var out: string[] = []
+    for p in split(externalId, ".") {
+        out.push(percentDecodeUtf8(p))
+    }
+    return out
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    nowStr := nowIso()
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            clean = clean.set(k, v)
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.text(k)
+            if v != "" { resolved = resolved.set(k, jsonValue(v)) }
+        }
+    }
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+func hasOption(row: Json, option: string) bool {
+    raw := toUpper(strVal(row.get("options")))
+    if raw == "" { return false }
+    var parts: string[] = []
+    for part in split(raw, ",") {
+        parts.push(trim(part))
+    }
+    return includes(parts, option)
+}
+
+export func parsePercents(raw: Json) number[] {
+    text := strVal(raw)
+    if text == "" { return [] }
+    var out: number[] = []
+    for part in split(text, ",") {
+        cleaned := trim(replace(part, "%", ""))
+        if cleaned == "" { continue }
+        n := parseNumber(cleaned)
+        if finite(n) && n > 0 { out.push(n) }
+    }
+    return out
+}
+
+export func mapWarehouse(accountId: string, row: Json, credits30d: Json) Json {
+    name := strVal(row.get("name"))
+    autoSuspendVal := numVal(row.get("auto_suspend"))
+    hasAutoSuspend := autoSuspendVal.kind() == "number"
+    autoSuspend := hasAutoSuspend ? autoSuspendVal.asNum() : 0
+    sizeRaw := strVal(row.get("size"))
+    sizeInfo := findSize(sizeRaw)
+    sizeLabel := sizeInfo.kind() == "object" ? sizeInfo.text("show") : sizeRaw
+    rmRaw := strVal(row.get("resource_monitor"))
+    rm := rmRaw == "null" ? "" : rmRaw
+
+    var fields = Json {
+        name,
+        size: sizeLabel,
+        autoSuspend,
+        autoSuspendNever: !hasAutoSuspend || autoSuspend == 0,
+        autoResume: boolVal(row.get("auto_resume")),
+        minClusterCount: numVal(row.get("min_cluster_count")),
+        maxClusterCount: numVal(row.get("max_cluster_count")),
+        scalingPolicy: strVal(row.get("scaling_policy")),
+        queryAcceleration: boolVal(row.get("enable_query_acceleration")),
+        comment: strVal(row.get("comment")),
+        state: toUpper(strVal(row.get("state"))),
+        "type": strVal(row.get("type")),
+        resourceMonitor: rm,
+        running: numVal(row.get("running")),
+        queued: numVal(row.get("queued")),
+        startedClusters: numVal(row.get("started_clusters")),
+        generation: strVal(row.get("generation")),
+        owner: strVal(row.get("owner")),
+        createdOn: strVal(row.get("created_on")),
+        resumedOn: strVal(row.get("resumed_on"))
+    }
+    if credits30d.kind() == "number" {
+        fields = fields.set("credits30d", jsonValue(round(credits30d.asNum() * 100) / 100))
+    }
+    return makeInstance(accountId, typeWarehouse(), encodeId([name]), name, fields, Json { name }, "", "")
+}
+
+export func mapDatabase(accountId: string, row: Json, storage: Json) Json {
+    name := strVal(row.get("name"))
+    kindRaw := strVal(row.get("kind"))
+    kind := kindRaw != "" ? kindRaw : (hasOption(row, "TRANSIENT") ? "TRANSIENT" : "STANDARD")
+    var fields = Json {
+        name,
+        retentionTime: numVal(row.get("retention_time")),
+        comment: strVal(row.get("comment")),
+        kind,
+        origin: strVal(row.get("origin")),
+        owner: strVal(row.get("owner")),
+        createdOn: strVal(row.get("created_on"))
+    }
+    if storage.kind() == "object" {
+        if storage.get("bytes").kind() == "number" {
+            fields = fields.set("storageBytes", storage.get("bytes"))
+        }
+        if storage.get("failsafe").kind() == "number" {
+            fields = fields.set("failsafeBytes", storage.get("failsafe"))
+        }
+    }
+    return makeInstance(accountId, typeDatabase(), encodeId([name]), name, fields, Json { name }, "", "")
+}
+
+export func mapSchema(accountId: string, row: Json) Json {
+    name := strVal(row.get("name"))
+    database := strVal(row.get("database_name"))
+    fields := Json {
+        name,
+        database,
+        retentionTime: numVal(row.get("retention_time")),
+        comment: strVal(row.get("comment")),
+        managedAccess: hasOption(row, "MANAGED ACCESS"),
+        transient: hasOption(row, "TRANSIENT"),
+        owner: strVal(row.get("owner")),
+        createdOn: strVal(row.get("created_on"))
+    }
+    return makeInstance(
+        accountId,
+        typeSchema(),
+        encodeId([database, name]),
+        name,
+        fields,
+        Json { qualifiedName: database + "." + name },
+        typeDatabase(),
+        encodeId([database])
+    )
+}
+
+export func mapResourceMonitor(accountId: string, row: Json, warehouses: string[]) Json {
+    name := strVal(row.get("name"))
+    suspendPcts := parsePercents(row.get("suspend_at"))
+    immPcts := parsePercents(row.get("suspend_immediately_at"))
+    notifyPcts := parsePercents(row.get("notify_at"))
+    var notifyStrs: string[] = []
+    for p in notifyPcts { notifyStrs.push("" + p) }
+
+    var fields = Json {
+        name,
+        creditQuota: numVal(row.get("credit_quota")),
+        frequency: toUpper(strVal(row.get("frequency"))),
+        notifyAt: join(notifyStrs, ","),
+        usedCredits: numVal(row.get("used_credits")),
+        remainingCredits: numVal(row.get("remaining_credits")),
+        level: strVal(row.get("level")),
+        warehouses: join(warehouses, ", "),
+        startTime: strVal(row.get("start_time")),
+        endTime: strVal(row.get("end_time")),
+        owner: strVal(row.get("owner")),
+        createdOn: strVal(row.get("created_on"))
+    }
+    if suspendPcts.length > 0 {
+        fields = fields.set("suspendAt", jsonValue(suspendPcts[0]))
+    }
+    if immPcts.length > 0 {
+        fields = fields.set("suspendImmediatelyAt", jsonValue(immPcts[0]))
+    }
+    return makeInstance(accountId, typeResourceMonitor(), encodeId([name]), name, fields, Json { name }, "", "")
+}
+
+export func mapUser(accountId: string, row: Json) Json {
+    name := strVal(row.get("name"))
+    disp := strVal(row.get("display_name"))
+    loginName := strVal(row.get("login_name"))
+    fields := Json {
+        name,
+        defaultRole: strVal(row.get("default_role")),
+        defaultWarehouse: strVal(row.get("default_warehouse")),
+        comment: strVal(row.get("comment")),
+        loginName,
+        displayName: disp,
+        email: strVal(row.get("email")),
+        "type": strVal(row.get("type")),
+        disabled: boolVal(row.get("disabled")),
+        hasPassword: boolVal(row.get("has_password")),
+        hasRsaPublicKey: boolVal(row.get("has_rsa_public_key")),
+        hasMfa: boolVal(row.get("has_mfa")),
+        lastSuccessLogin: strVal(row.get("last_success_login")),
+        owner: strVal(row.get("owner")),
+        createdOn: strVal(row.get("created_on"))
+    }
+    return makeInstance(accountId, typeUser(), encodeId([name]), disp != "" ? disp : name, fields, Json { loginName }, "", "")
+}
+
+export func mapRole(accountId: string, row: Json) Json {
+    name := strVal(row.get("name"))
+    fields := Json {
+        name,
+        comment: strVal(row.get("comment")),
+        assignedToUsers: numVal(row.get("assigned_to_users")),
+        grantedToRoles: numVal(row.get("granted_to_roles")),
+        grantedRoles: numVal(row.get("granted_roles")),
+        owner: strVal(row.get("owner")),
+        createdOn: strVal(row.get("created_on"))
+    }
+    return makeInstance(accountId, typeRole(), encodeId([name]), name, fields, Json { name }, "", "")
+}
+
+func formatPredecessors(raw: Json) string {
+    s := strVal(raw)
+    if !startsWith(s, "[") { return s }
+    parsed := readJson(s)
+    if parsed.kind() != "array" { return s }
+    var parts: string[] = []
+    for item in parsed.list() {
+        parts.push(replace(item.asText(), "\"", ""))
+    }
+    return join(parts, ", ")
+}
+
+func truncateText(s: string, limit: number) string {
+    return len(s) > limit ? substring(s, 0, limit) + "…" : s
+}
+
+export func mapTask(accountId: string, row: Json) Json {
+    name := strVal(row.get("name"))
+    database := strVal(row.get("database_name"))
+    schema := strVal(row.get("schema_name"))
+    extId := encodeId([database, schema, name])
+    qualName := database + "." + schema + "." + name
+    fields := Json {
+        name,
+        database,
+        schema,
+        schedule: strVal(row.get("schedule")),
+        comment: strVal(row.get("comment")),
+        state: toLower(strVal(row.get("state"))),
+        warehouse: strVal(row.get("warehouse")),
+        predecessors: formatPredecessors(row.get("predecessors")),
+        condition: strVal(row.get("condition")),
+        definition: truncateText(strVal(row.get("definition")), 2000),
+        lastSuspendedReason: strVal(row.get("last_suspended_reason")),
+        owner: strVal(row.get("owner")),
+        createdOn: strVal(row.get("created_on"))
+    }
+    return makeInstance(accountId, typeTask(), extId, name, fields, Json { qualifiedName: qualName }, "", "")
+}
+
+export func mapPipe(accountId: string, row: Json, statusObj: Json) Json {
+    name := strVal(row.get("name"))
+    database := strVal(row.get("database_name"))
+    schema := strVal(row.get("schema_name"))
+    extId := encodeId([database, schema, name])
+    qualName := database + "." + schema + "." + name
+    var fields = Json {
+        name,
+        database,
+        schema,
+        comment: strVal(row.get("comment")),
+        definition: truncateText(strVal(row.get("definition")), 2000),
+        notificationChannel: strVal(row.get("notification_channel")),
+        integration: strVal(row.get("integration")),
+        pattern: strVal(row.get("pattern")),
+        invalidReason: strVal(row.get("invalid_reason")),
+        owner: strVal(row.get("owner")),
+        createdOn: strVal(row.get("created_on"))
+    }
+    if statusObj.kind() == "object" {
+        if statusObj.text("executionState") != "" {
+            fields = fields.set("executionState", statusObj.get("executionState"))
+        }
+        if statusObj.get("pendingFileCount").kind() == "number" {
+            fields = fields.set("pendingFileCount", statusObj.get("pendingFileCount"))
+        }
+        if statusObj.text("lastIngested") != "" {
+            fields = fields.set("lastIngested", statusObj.get("lastIngested"))
+        }
+    }
+    return makeInstance(accountId, typePipe(), extId, name, fields, Json { qualifiedName: qualName }, "", "")
+}
+
+export func mapDynamicTable(accountId: string, row: Json) Json {
+    name := strVal(row.get("name"))
+    database := strVal(row.get("database_name"))
+    schema := strVal(row.get("schema_name"))
+    extId := encodeId([database, schema, name])
+    qualName := database + "." + schema + "." + name
+    fields := Json {
+        name,
+        database,
+        schema,
+        targetLag: strVal(row.get("target_lag")),
+        comment: strVal(row.get("comment")),
+        schedulingState: strVal(row.get("scheduling_state")),
+        refreshMode: strVal(row.get("refresh_mode")),
+        warehouse: strVal(row.get("warehouse")),
+        rows: numVal(row.get("rows")),
+        bytes: numVal(row.get("bytes")),
+        dataTimestamp: strVal(row.get("data_timestamp")),
+        owner: strVal(row.get("owner")),
+        createdOn: strVal(row.get("created_on"))
+    }
+    return makeInstance(accountId, typeDynamicTable(), extId, name, fields, Json { qualifiedName: qualName }, "", "")
+}

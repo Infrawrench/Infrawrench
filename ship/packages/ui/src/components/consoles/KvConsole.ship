@@ -1,0 +1,81 @@
+import { slice } from "std/collections"
+import { trim } from "std/str"
+import { focusControl } from "std/app"
+import { Target, askKv, kvArgument, kvProfile, kvText, words } from "./model"
+
+const KEPT = 100
+
+// One command at a time against a key-value store, with the last hundred to
+// hand under the arrow keys.
+export func KvConsole(target: Target, scope: string, driver: string) {
+    var current = ""
+    var lines: Json[] = []
+    var input = ""
+    var history: string[] = []
+    var at = -1
+    var running = false
+    if current != scope {
+        current = scope
+        lines = []
+        input = ""
+        history = []
+        at = -1
+        running = false
+    }
+    profile := kvProfile(driver)
+    say := (kind: string, text: string) => {
+        var next: Json[] = []
+        for line in lines { next.push(line) }
+        next.push(Json { kind, text })
+        lines = next
+    }
+    submit := () => {
+        typed := trim(input)
+        parts := words(typed)
+        if parts.length == 0 || running { return }
+        var kept = [typed]
+        for old in slice(history, 0, KEPT - 1) { kept.push(old) }
+        history = kept
+        at = -1
+        input = ""
+        say("input", "> " + typed)
+        running = true
+        ticket := scope
+        to := target
+        spawn (() => {
+            var args: Json[] = []
+            for part in slice(parts, 1, parts.length) { args.push(kvArgument(part)) }
+            reply := askKv(to, parts[0], args)
+            if current != ticket { return }
+            running = false
+            say(reply.problem != "" ? "error" : "output", reply.problem != "" ? reply.problem : kvText(reply.value))
+            focusControl("kv-command")
+        })()
+    }
+    return (
+        <div class="shrink-0 h-[220px] border-t border-border bg-surface flex flex-col">
+            <div class="flex items-center gap-2 px-4 py-2 border-b border-border/60 shrink-0">
+                <span class="text-xs text-on-surface-muted font-medium">{profile.text("label") + " Console"}</span>
+                <div class="flex-1" />
+                {lines.length > 0 ? <button class="text-xs text-on-surface-faint hover:text-on-surface-tertiary" onClick={() => { lines = [] }}>Clear</button> : null}
+            </div>
+            <div id="kv-output" role="log" ariaLabel="Console output" class="flex-1 min-h-0 overflow-y-auto px-4 py-2 font-mono text-xs flex flex-col gap-0.5" scrollEndKey={"" + lines.length + (running ? "+" : "")}>
+                {lines.length == 0 ? <span class="text-on-surface-faint whitespace-normal">{"Type a " + profile.text("label") + " command and press Enter, e.g. " + profile.text("examples")}</span> : null}
+                {lines.map((line) => (
+                    <div class={"shrink-0 whitespace-pre-wrap " + (line.text("kind") == "input" ? "text-on-surface-tertiary" : line.text("kind") == "error" ? "text-danger" : "text-success")}>{line.text("text")}</div>
+                ))}
+                {running ? <span class="text-on-surface-faint">…</span> : null}
+            </div>
+            <div class="flex items-center gap-2 px-4 py-2 border-t border-border/60 shrink-0">
+                <span class="text-on-surface-faint font-mono text-xs shrink-0">{">"}</span>
+                <input id="kv-command" listNavigation ariaLabel={profile.text("label") + " console command"} autoComplete="off" spellCheck="false" placeholder={profile.text("placeholder")} value={input} disabled={running}
+                    class="flex-1 bg-transparent font-mono text-xs text-on-surface-secondary disabled:opacity-40"
+                    onInput={(v: string) => { input = v }} onSubmit={submit}
+                    onKeyDown={(key: string) => {
+                        if key == "up" && at + 1 < history.length { at = at + 1; input = history[at] }
+                        else if key == "down" && at >= 0 { at = at - 1; input = at < 0 ? "" : history[at] }
+                    }} />
+            </div>
+        </div>
+    )
+}

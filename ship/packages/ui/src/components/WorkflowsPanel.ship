@@ -1,0 +1,419 @@
+// Workflow editor and persisted run history.
+
+import { containsText, toUpper, trim } from "std/str"
+import { jsonQuote, jsonField } from "std/json"
+import { sleep } from "std/time"
+import { WorkflowBudgetFields, WorkflowGitFields, triggerOptions, triggerName, storedTrigger, gitTrigger, budgetTrigger } from "./WorkflowTriggers"
+import { WorkflowHistory, WorkflowOutcome, durationLabel } from "./WorkflowHistory"
+import { WorkflowPrompt } from "./WorkflowPrompt"
+import { WorkflowApprovals } from "./WorkflowApprovals"
+import { WorkflowSecrets } from "./WorkflowSecrets"
+import { WorkflowMetrics } from "./WorkflowMetrics"
+import { workflowFeedback } from "@infrawrench/ship-ui-core/workflows/check"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { WorkflowRow, WorkflowRunRow } from "@infrawrench/ship-ui-core/models"
+import {
+    WorkflowMetricDraft,
+    cronPresetValue,
+    cronPresets,
+    editWorkflowMetrics,
+    workflowMetricDrafts,
+    workflowMetricJson,
+    workflowPreview,
+    workflowTrigger,
+} from "@infrawrench/ship-ui-core/workflows/editor"
+import { assignedSecretNames } from "@infrawrench/ship-ui-core/workflows/repository"
+
+func selectedWorkflow(rows: WorkflowRow[], id: string) WorkflowRow {
+    for row in rows {
+        if row.id == id { return row }
+    }
+    return WorkflowRow { id: "", name: "", description: "", source: "", enabled: true, lastRunAt: "", triggerKind: "", hasWebhookSecret: false, trigger: "", nextRunAt: "", metricDefs: "", metrics: "" }
+}
+
+func matchingWorkflows(rows: WorkflowRow[], search: string) WorkflowRow[] {
+    query := toUpper(trim(search))
+    var matches: WorkflowRow[] = []
+    for row in rows {
+        if query == "" || containsText(toUpper(row.name),query) { matches.push(row) }
+    }
+    return matches
+}
+
+export func WorkflowsPanel(
+    org: string,
+    locale: string,
+    workflows: WorkflowRow[],
+    selectedWorkflowId: string,
+    workflowRunOutput: string,
+    cloud: bool,
+    cloudValues: string,
+    cloudTypes: string,
+    saveCount: number,
+    secretScope: string,
+    secretItems: string[],
+    assigned: string,
+    secretIssue: string,
+    onSecret: (kind: string, id: string, name: string, value: string) => void,
+    desktop: bool,
+    budgets: string[],
+    repos: string[],
+    configured: bool,
+    loadingOptions: bool,
+    onIntegration: (action: string) => void,
+    busy: bool,
+    issue: string,
+    onRetry: () => void,
+    approvals: string[],
+    deciding: bool,
+    decide: (id: string, action: string) => void,
+    history: WorkflowRunRow[],
+    currentRun: string,
+    running: bool,
+    status: string,
+    onStop: () => void,
+    question: string,
+    onAnswer: (answer: string) => void,
+    checking: bool,
+    marks: string,
+    pausedLine: string,
+    debugLine: string,
+    onDebug: (command: string) => void,
+    onSelectWorkflow: (id: string) => void,
+    onWorkflowAction: (action: string, id: string, name: string, source: string, enabled: bool, trigger: string, metrics: string, signing: string) => void,
+) {
+    var help = false
+    var searchFilter = ""
+    var editName = ""
+    var editSource = ""
+    var feedback = ""
+    var pendingAnalysis = ""
+    var editEnabled = true
+    var loadedId = ""
+    var triggerKind = ""
+    var repo = ""
+    var branch = ""
+    var signingScope = ""
+    var signingMode = ""
+    var signingValue = ""
+    var selectedBudget = ""
+    var percent = ""
+    var forecast = false
+    var previewRequest = ""
+    var expression = ""
+    var timezone = ""
+    var previewFor = ""
+    var previewText = ""
+    var metricDrafts: WorkflowMetricDraft[] = []
+
+    activeWf := selectedWorkflow(workflows,selectedWorkflowId)
+    if activeWf.id == "" {
+        loadedId = ""
+    } else {
+        if activeWf.id != loadedId {
+            loadedId = activeWf.id
+            feedback = ""
+            pendingAnalysis = ""
+            help = false
+            editName = activeWf.name
+            editSource = activeWf.source
+            editEnabled = activeWf.enabled
+            repo = activeWf.trigger
+            branch = jsonField(activeWf.trigger,"branch")
+            selectedBudget = jsonField(activeWf.trigger,"budgetId")
+            percent = jsonField(activeWf.trigger,"percent")
+            if percent == "" { percent = "100" }
+            forecast = jsonField(activeWf.trigger,"metric") == "forecast"
+            previewRequest = ""
+            triggerKind = activeWf.triggerKind
+            expression = jsonField(activeWf.trigger,"expression")
+            timezone = jsonField(activeWf.trigger,"timezone")
+            previewFor = ""
+            metricDrafts = workflowMetricDrafts(activeWf.metricDefs)
+        }
+    }
+
+    editScope := secretScope + ":" + saveCount
+    if signingScope != editScope || triggerKind != "git" {
+        signingScope = editScope
+        signingValue = ""
+        signingMode = ""
+    }
+    signing := !cloud || triggerKind != "git" ? "" : signingMode == "remove" ? "null" : signingValue == "" ? "" : jsonQuote(signingValue)
+    saved := activeWf.trigger
+    savedTrigger := storedTrigger(saved)
+    draftTrigger := triggerKind == "git" ? gitTrigger(repo,branch,saved) : triggerKind == "budget" ? budgetTrigger(selectedBudget,percent,forecast) : workflowTrigger(triggerKind,expression,timezone)
+    changedTrigger := triggerKind != activeWf.triggerKind || draftTrigger != savedTrigger
+    scheduleError := triggerKind == "cron" && previewFor == draftTrigger ? jsonField(previewText,"error") : ""
+    invalid := (changedTrigger && draftTrigger == "") || scheduleError != ""
+    saveTrigger := cloud && !changedTrigger ? "" : draftTrigger
+    draftMetrics := workflowMetricJson(metricDrafts)
+    if triggerKind != "cron" && previewRequest != "" {
+        previewRequest = ""
+        previewFor = ""
+    }
+    if triggerKind == "cron" && previewRequest != draftTrigger {
+        previewRequest = draftTrigger
+        request := draftTrigger
+        spawn (() => {
+            sleep(300)
+            if previewRequest == request {
+                response := workflowPreview(request)
+                if previewRequest == request {
+                    previewText = response
+                    previewFor = request
+                }
+            }
+        })()
+    }
+    filtered := matchingWorkflows(workflows,searchFilter)
+    outcome := status
+    current := status == "checked" || status == "" ? "" : currentRun
+    var resultRows: WorkflowRunRow[] = []
+    for item in history {
+        if item.id == current && !running { resultRows.push(item) }
+    }
+    return (
+        <div class="flex flex-1 min-h-0 overflow-hidden" onWindowFocus={() => {
+            if cloud && !loadingOptions { onIntegration("refresh") }
+        }}>
+            <div class="w-64 shrink-0 border-r border-border bg-surface flex flex-col overflow-hidden">
+                <div class="p-3 border-b border-border flex items-center justify-between gap-2">
+                    <span class="text-sm font-semibold text-on-surface">Workflows</span>
+                    <button
+                        class="px-2 py-1 rounded bg-accent text-xs text-on-accent" disabled={busy || running}
+                        onClick={() => { if !running && !busy { onWorkflowAction("new","","","",true,"","[]","") } }}
+                    >
+                        + New
+                    </button>
+                </div>
+
+                <div class="p-2 border-b border-border">
+                    <input
+                        id="workflow-list-search" ariaLabel="Search workflows"
+                        value={searchFilter}
+                        placeholder="Search workflows…"
+                        onInput={(v) => { searchFilter = v }}
+                        class="w-full rounded border border-on-surface/15 bg-transparent px-2 py-1 text-xs text-on-surface"
+                    />
+                </div>
+
+                <div class="flex-1 overflow-y-auto flex flex-col">
+                    {filtered.length == 0 ? (
+                        <span class="p-4 text-xs opacity-60 whitespace-normal">{workflows.length == 0 ? "No workflows yet. Create one to get started." : "No workflows match your search."}</span>
+                    ) : (
+                        filtered.map((wf) => (
+                            <button dragId={"{\"kind\":\"workflow\",\"org\":" + jsonQuote(org) + ",\"id\":" + jsonQuote(wf.id) + "}"}
+                                class={activeWf.id == wf.id
+                                    ? "w-full px-3 py-2 border-b border-border bg-surface-overlay flex flex-col"
+                                    : "w-full px-3 py-2 border-b border-border hover:bg-surface-overlay flex flex-col"}
+                                onClick={() => {
+                                    if !running && !busy && wf.id != activeWf.id { onSelectWorkflow(wf.id) }
+                                }}
+                            >
+                                <span class="text-sm truncate">{wf.name}</span>
+                                <span class="text-2xs opacity-60">{wf.triggerKind + (wf.enabled ? "" : " · disabled")}</span>
+                            </button>
+                        ))
+                    )}
+                </div>
+            </div>
+
+            <div class="flex-1 flex flex-col min-w-0 overflow-hidden">
+                {activeWf.id == "" ? (
+                    <div class="flex-1 flex items-center justify-center text-sm opacity-50">
+                        {busy ? "Loading workflows…" : issue != "" ? issue : "Select or create a workflow."}
+                        {issue != "" ? <button class="px-3 py-1 text-sm text-on-surface" onClick={() => { onRetry() }}>Retry</button> : <div />}
+                    </div>
+                ) : (
+                    <div class="flex flex-col flex-1 min-h-0 overflow-hidden">
+                        <div class="p-3 border-b border-border flex items-center gap-2 shrink-0">
+                            <input
+                                id="wf-edit-name" ariaLabel="Workflow name"
+                                value={editName}
+                                placeholder="Workflow name"
+                                onInput={(v) => { editName = v }}
+                                class="flex-1 min-w-0 rounded border border-on-surface/15 px-2 py-1 text-sm text-on-surface"
+                            />
+                            <div class="flex items-center gap-2 shrink-0">
+                                <label class="text-xs flex items-center gap-1">
+                                    <input type="checkbox" id="wf-enabled" ariaLabel="Enabled" class="size-[13px]" checked={editEnabled}
+                                        onChange={(value: bool) => { editEnabled = value }} />
+                                    <span>Enabled</span>
+                                </label>
+                                <button
+                                    class={invalid || busy || running ? "px-3 py-1 rounded bg-on-surface/10 text-xs opacity-50" : "px-3 py-1 rounded bg-on-surface/10 hover:bg-on-surface/20 text-xs"}
+                                    disabled={invalid || running || busy} onClick={() => { if !running && !busy && !invalid { onWorkflowAction("save",activeWf.id, editName, editSource, editEnabled,saveTrigger,draftMetrics,signing) } }}
+                                >Save</button>
+                                <button class="px-3 py-1 rounded bg-green-600 hover:bg-green-500 text-xs text-white disabled:opacity-50"
+                                    disabled={busy || running} onClick={() => {
+                                        if !busy && !running {
+                                            onWorkflowAction("run",activeWf.id,editName,editSource,editEnabled,draftTrigger,draftMetrics,"")
+                                        }
+                                    }}>{running ? (pausedLine != "" ? "Paused : " + pausedLine : "Running…") : "Run"}</button>
+                                {running && pausedLine != "" ? (
+                                    <div class="flex items-center gap-2">
+                                        <button class="rounded px-3 py-1 bg-amber-600 hover:bg-amber-500 text-xs text-white" title="Continue to the next breakpoint" onClick={() => { onDebug("resume") }}>Resume</button>
+                                        <button class="rounded px-3 py-1 bg-on-surface/10 hover:bg-on-surface/20 text-xs" title="Run the next line, then pause" onClick={() => { onDebug("step") }}>Step</button>
+                                    </div>
+                                ) : <div class="hidden" />}
+                                {running ? (
+                                    <button class="px-3 py-1 rounded bg-red-600/80 hover:bg-red-500 text-xs text-white" title="Abort the run" onClick={() => { onStop() }}>Stop</button>
+                                ) : <div class="hidden" />}
+                                <button class="px-3 py-1 rounded bg-red-600/80 hover:bg-red-500 text-xs text-white disabled:opacity-50" disabled={running || busy} onClick={() => {
+                                    if !running && !busy { onWorkflowAction("delete",activeWf.id,activeWf.name,"",false,"","[]","") }
+                                }}>Delete</button>
+                            </div>
+                        </div>
+                        <div class={triggerKind != "manual" ? "group px-3 py-2 flex items-center gap-2 text-xs shrink-0" : "group px-3 py-2 flex items-center gap-2 border-b border-on-surface/10 text-xs shrink-0"}>
+                            <label htmlFor="wf-trigger" class="opacity-60">Trigger</label>
+                            <select id="wf-trigger" ariaLabel="Trigger" value={triggerKind} disabled={busy || running}
+                                class="w-20 rounded border border-on-surface/15 px-2 py-1 text-xs"
+                                onChange={(kind: string) => {
+                                    if kind == triggerKind || busy || running { return }
+                                    triggerKind = kind
+                                    if kind == "cron" { expression = "0 * * * *"; timezone = "" }
+                                    if kind == "git" { repo = ""; branch = "" }
+                                    if kind == "budget" {
+                                        selectedBudget = budgets.length > 0 ? jsonField(budgets[0],"id") : ""
+                                        percent = "100"
+                                        forecast = false
+                                    }
+                                }}>
+                                {triggerOptions(cloud,triggerKind).map((kind) => (
+                                    <option value={kind}>{triggerName(kind)}</option>
+                                ))}
+                            </select>
+                            {triggerKind == "manual" ? <span class="opacity-50">infra.prompt() available</span> : <div class="hidden" />}
+                            {!running ? (
+                                <button class="rounded px-2 py-1 bg-surface-overlay text-xs opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+                                    disabled={busy} title="Check TypeScript without running the workflow"
+                                    onClick={() => {
+                                        if !busy { onWorkflowAction("check",activeWf.id,editName,editSource,editEnabled,draftTrigger,draftMetrics,"") }
+                                    }}>Check</button>
+                            ) : <div class="hidden" />}
+                            {marks != "" ? <button class="text-xs text-on-surface-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100" onClick={() => { if !busy || pausedLine != "" { onDebug("clear") } }}>Clear breakpoints</button> : <div />}
+                            <button class={help ? "text-xs text-on-surface-secondary" : "text-xs text-on-surface-secondary opacity-0 group-hover:opacity-100 focus-visible:opacity-100"} onClick={() => { help = !help }}>{help ? "Hide API" : cloud ? "Cloud API" : "Local API"}</button>
+
+                        </div>
+                        {triggerKind == "git" ? (
+                            <WorkflowGitFields options={repos} repo={repo} branch={branch} configured={configured} loading={loadingOptions}
+                                signed={activeWf.hasWebhookSecret} mode={signingMode} secret={signingValue} locked={busy || running}
+                                onEdit={(key: string, value: string) => {
+                                    if key == "signing" { signingValue = value }
+                                    if key == "mode" { signingMode = value; signingValue = "" }
+                                    if key == "branch" { branch = value }
+                                    if key == "repo" {
+                                        repo = value
+                                        if value == "" || branch == "" { branch = jsonField(value,"defaultBranch") }
+                                    }
+                                    if key == "connect" { onIntegration(key) }
+                                }} />
+                        ) : <div />}
+                        {triggerKind == "budget" ? (
+                            <WorkflowBudgetFields locale={locale} options={budgets} selected={selectedBudget} percent={percent} forecast={forecast} locked={busy || running} loading={loadingOptions}
+                                onEdit={(key: string, value: string) => {
+                                    if key == "budget" { selectedBudget = value }
+                                    if key == "percent" { percent = value }
+                                    if key == "metric" { forecast = value == "forecast" }
+                                }} />
+                        ) : <div />}
+                        {invalid && scheduleError == "" ? <span class="text-xs text-danger px-3 py-1">{triggerKind == "git" ? "Choose a repository before saving." : "Select a budget and a positive threshold before saving."}</span> : <div />}
+                        {triggerKind == "cron" && question == "" ? (
+                            <div class="flex flex-col px-3 pb-2 border-b border-on-surface/10 shrink-0">
+                                <div class="flex items-center gap-2">
+                                    <select id="wf-preset" ariaLabel="Schedule preset" value={cronPresetValue(expression)} disabled={busy || running}
+                                        class="w-36 rounded border border-on-surface/15 px-2 py-1 text-xs"
+                                        onChange={(value: string) => { if value != "custom" { expression = value } }}>
+                                        {cronPresets().map((preset) => (
+                                            <option value={preset.expression}>{preset.label}</option>
+                                        ))}
+                                        <option value="custom">Custom…</option>
+                                    </select>
+                                    <div class="w-36 flex flex-col items-center">
+                                        <input id="workflow-cron" ariaLabel="Cron expression" placeholder="* * * * *" value={expression} spellCheck="false" readOnly={busy || running}
+                                            class="w-full rounded bg-surface-overlay border border-on-surface/15 text-center text-xs leading-[14px] tracking-[0.3em] font-mono px-2 py-1" onInput={(v) => { expression = v }} />
+                                        <span class="mt-0.5 text-[9px] leading-[9px] text-on-surface-faint tracking-tight">min  hour  day  mon  wkday</span>
+                                    </div>
+                                    <input id="workflow-zone" ariaLabel="Timezone (IANA name, defaults to UTC)" placeholder="UTC" value={timezone} spellCheck="false" readOnly={busy || running}
+                                        title="IANA timezone the schedule runs in, e.g. Europe/London. Leave empty for UTC."
+                                        class="w-32 rounded border border-on-surface/15 px-2 py-1 text-xs font-mono" onInput={(v) => { timezone = v }} />
+                                    {scheduleError != "" ? <span class="flex-1 text-2xs text-danger whitespace-normal">{scheduleError}</span> : <div class="hidden" />}
+                                </div>
+                                {scheduleError == "" ? <span title={!changedTrigger && editEnabled && activeWf.nextRunAt != "" ? "Scheduled next · " + activeWf.nextRunAt : ""} class="mt-2 text-2xs leading-[14px] text-on-surface-muted whitespace-normal">{previewFor == draftTrigger ? jsonField(previewText,"preview") : "Calculating next runs…"}</span> : <div class="hidden" />}
+                            </div>
+                        ) : <div />}
+                        {question == "" ? <WorkflowMetrics values={cloud ? cloudValues : activeWf.metrics} defs={metricDrafts} onEdit={(slot: string, field: string, value: string) => {
+                            metricDrafts = editWorkflowMetrics(metricDrafts,slot,field,value)
+                        }} /> : <div />}
+                        {(desktop || cloud) && question == "" ? (
+                            <WorkflowSecrets scope={secretScope} items={secretItems} assigned={assigned} locked={busy || running} issue={secretIssue} action={onSecret} />
+                        ) : <div class="hidden" />}
+                        {help ? (
+                            <div class="p-3 bg-surface-inset flex flex-col gap-1 text-xs text-on-surface-muted">
+                                <span class="font-mono">infra.log(message) · await infra.output(value) · infra.event.kind</span>
+                                <span class="font-mono">infra.metrics.count = (infra.metrics.count ?? 0) + 1</span>
+                                <span class="whitespace-normal">{cloud ? "Run saves the source and runs it in your organization. Set breakpoints before Run to step through lines. Use await infra.prompt for input. Save secret assignments before running." : "Run saves the source. Click a line number or press ⌘B to toggle a breakpoint before Run. Press Control-Space for suggestions. Manual runs have 30 seconds of execution. Use await infra.prompt for input. Save secret assignments before running. Local accounts and fetch require approval for each request in an editor run. Use infra.page for desktop alerts."}</span>
+                            </div>
+                        ) : <div />}
+                        <textarea
+                            codeEditor
+                            gutterMarks={marks}
+                            editorFeedback={feedback}
+                            onEditorRequest={(request: string) => {
+                                if !running && !checking && (desktop || cloud) && (!cloud || cloudTypes != "") {
+                                    data := cloud ? "\"cloudTypes\":" + jsonQuote(cloudTypes) : "\"accountsPath\":" + jsonQuote(localAccountDbPath())
+                                    input := "{" + data + ",\"source\":" + jsonQuote(editSource) + ",\"metrics\":" + draftMetrics + ",\"names\":" + assignedSecretNames(secretItems,assigned) + ",\"editor\":" + request + "}"
+                                    pendingAnalysis = request
+                                    spawn (() => {
+                                        if pendingAnalysis != request { return }
+                                        event := workflowFeedback(desktop,input)
+                                        if pendingAnalysis == request && jsonField(event,"id") == jsonField(request,"id") { feedback = event }
+                                    })()
+                                }
+                            }}
+                            activeLine={pausedLine != "" ? pausedLine : debugLine}
+                            readOnly={running || checking}
+                            id={"wf-source-" + activeWf.id}
+                            ariaLabel="Workflow TypeScript source"
+                            value={editSource}
+                            onInput={(v) => {
+                                editSource = v
+                                pendingAnalysis = ""
+                                feedback = ""
+                                onDebug("edit")
+                            }}
+                            onSubmit={() => { if !running && !busy && !invalid { onWorkflowAction("save",activeWf.id, editName, editSource, editEnabled,saveTrigger,draftMetrics,signing) } }}
+                            class="w-full flex-1 min-h-0 bg-surface-inset text-[13px] font-mono text-on-surface"
+                        />
+                        {cloud && approvals.length > 0 ? (
+                            <div class="flex flex-col max-h-32 overflow-y-auto shrink-0">
+                                <WorkflowApprovals items={approvals} busy={deciding} detail={true} decide={decide} />
+                            </div>
+                        ) : null}
+                        {question != "" ? <WorkflowPrompt question={question} onAnswer={onAnswer} /> : <div />}
+                        {outcome != "" && question == "" ? (
+                            <div class="h-48 min-h-0 shrink-0 border-t border-border flex flex-col">
+                                <div class="px-3 py-1 border-b border-border flex items-center gap-2">
+                                    <span class={outcome == "failure" || outcome == "failed" ? "text-xs font-semibold text-danger" : outcome == "running" ? "text-xs font-semibold text-warning" : outcome == "checked" || outcome == "canceled" ? "text-xs text-on-surface-muted" : "text-xs font-semibold text-success"}>
+                                        {outcome == "checked" ? "TypeScript diagnostics" : outcome == "running" ? "running…" : outcome}
+                                    </span>
+                                    {resultRows.map((item) => (
+                                        <span class="text-xs text-on-surface-muted">{durationLabel(item)}</span>
+                                    ))}
+                                </div>
+                                <div class="flex-1 min-h-0 overflow-y-auto p-2 flex flex-col">
+                                    {resultRows.length == 0 ? <span class="text-xs font-mono whitespace-normal text-on-surface-secondary">{workflowRunOutput}</span> : <div />}
+                                    {resultRows.map((item) => (
+                                        <WorkflowOutcome run={item} />
+                                    ))}
+                                </div>
+                            </div>
+                        ) : <div />}
+                        <WorkflowHistory workflow={activeWf.id} rows={history} current={current} live={running} />
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

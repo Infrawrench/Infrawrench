@@ -144,6 +144,41 @@ export const DEFAULT_KPI_WIDGET_CONFIG: KpiWidgetConfig = {
   comparePreviousPeriod: true,
 };
 
+export function defaultKpiSource(
+  kind: KpiSourceKind,
+  reports: readonly { id: string }[] | null,
+  budgets: readonly { id: string }[] | null,
+): KpiWidgetSource {
+  switch (kind) {
+    case "cost_report":
+      return {
+        kind,
+        reportId: reports?.[0]?.id ?? "",
+        measure: "cost",
+        aggregation: "sum",
+      };
+    case "budget":
+      return { kind, budgetId: budgets?.[0]?.id ?? "", measure: "actual" };
+    case "commitments":
+      return { kind, measure: "coverage" };
+    case "realized_savings":
+      return { kind };
+  }
+}
+
+/** Drop the fields a source change made meaningless. */
+export function normalizeKpiConfig(config: KpiWidgetConfig): KpiWidgetConfig {
+  const next: KpiWidgetConfig = { ...config };
+  if (!kpiSourceUsesDateRange(next.source)) delete next.dateRange;
+  if (next.source.kind === "cost_report") {
+    const source = { ...next.source };
+    if (!kpiAggregationApplies(source)) source.aggregation = "sum";
+    if (source.measure !== "usage") delete source.usageUnit;
+    next.source = source;
+  }
+  return next;
+}
+
 /** Whether the card's date range applies to this source at all. */
 export function kpiSourceUsesDateRange(source: KpiWidgetSource): boolean {
   if (source.kind === "budget") return false;
@@ -298,24 +333,28 @@ export function kpiChangeTone(
   return result.change > 0 === result.upIsGood ? "good" : "bad";
 }
 
-function formatQuantity(value: number, unit: string | undefined): string {
+function formatQuantity(value: number, unit: string | undefined, locale?: string): string {
   const digits = Math.abs(value) < 10 && !Number.isInteger(value) ? 2 : 0;
-  const out = new Intl.NumberFormat(undefined, { maximumFractionDigits: digits }).format(value);
+  const out = new Intl.NumberFormat(locale, { maximumFractionDigits: digits }).format(value);
   return unit ? `${out} ${unit}` : out;
 }
 
 /** The big number, formatted for its unit. `-` when there is none. */
 export function formatDashboardKpiValue(
   result: Pick<DashboardKpiResult, "value" | "unit" | "currency" | "perUnit">,
+  locale?: string,
 ): string {
   if (result.value === null || !Number.isFinite(result.value)) return "-";
-  if (result.unit === "quantity") return formatQuantity(result.value, result.perUnit);
-  return formatCostCanvasKpi({
-    value: result.value,
-    unit: result.unit,
-    currency: result.currency,
-    perUnit: result.perUnit,
-  });
+  if (result.unit === "quantity") return formatQuantity(result.value, result.perUnit, locale);
+  return formatCostCanvasKpi(
+    {
+      value: result.value,
+      unit: result.unit,
+      currency: result.currency,
+      perUnit: result.perUnit,
+    },
+    locale,
+  );
 }
 
 /**
@@ -324,20 +363,21 @@ export function formatDashboardKpiValue(
  */
 export function formatDashboardKpiChange(
   result: Pick<DashboardKpiResult, "change" | "unit" | "currency" | "perUnit">,
+  locale?: string,
 ): string | null {
   const change = result.change;
   if (change === null || !Number.isFinite(change)) return null;
   const sign = change > 0 ? "+" : change < 0 ? "-" : "";
   const magnitude = Math.abs(change);
   if (result.unit === "percent") {
-    return `${sign}${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(magnitude)} pts`;
+    return `${sign}${new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(magnitude)} pts`;
   }
   // Re-use the value formatter on the magnitude, then put the sign in front:
   // Intl's own sign display differs between currencies and locales.
   const body =
     result.unit === "money_per_unit"
-      ? formatDashboardKpiValue({ ...result, value: magnitude, perUnit: undefined })
-      : formatDashboardKpiValue({ ...result, value: magnitude });
+      ? formatDashboardKpiValue({ ...result, value: magnitude, perUnit: undefined }, locale)
+      : formatDashboardKpiValue({ ...result, value: magnitude }, locale);
   return `${sign}${body}`;
 }
 

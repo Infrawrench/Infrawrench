@@ -1,0 +1,77 @@
+import { openExternalUrl } from "std/app"
+import { jsonValue } from "std/json"
+import { externalLink } from "../records"
+import { permissionPrompt } from "./destination"
+import { PermissionPrompt } from "./PermissionPrompt"
+import { needsPermission, openPull, previewPull } from "./pulls"
+
+export func PullDialog(org: string, token: string, instance: string, finding: Json,
+    busy: (saving: bool) => void, opened: (link: Json) => void, close: () => void) {
+    var current = ""
+    var preview = jsonValue(null)
+    var pull = jsonValue(null)
+    var denied = jsonValue(null)
+    var issue = ""
+    var saving = false
+    if current != instance {
+        current = instance
+        preview = jsonValue(null)
+        pull = jsonValue(null)
+        denied = jsonValue(null)
+        issue = ""
+        saving = false
+        spawn (() => {
+            found := previewPull(org,token,finding)
+            if current != instance { return }
+            if needsPermission(found) { denied = found } else if found.text("error") != "" { issue = found.text("error") } else { preview = found }
+        })()
+    }
+    submit := () => {
+        if saving || !preview.flag("eligible") || denied.present() || pull.present() { return }
+        saving = true
+        busy(true)
+        issue = ""
+        spawn (() => {
+            result := openPull(org,token,finding)
+            if current != instance { return }
+            saving = false
+            busy(false)
+            if needsPermission(result) { denied = result } else if result.text("error") != "" { issue = result.text("error") } else {
+                pull = result.get("pullRequest")
+                if result.get("link").text("issueUrl") + result.get("link").text("pullRequestUrl") != "" { opened(result.get("link")) }
+            }
+        })()
+    }
+    dismiss := () => { if !saving { close() } }
+    ready := preview.flag("eligible") && !denied.present() && !saving
+    return (
+        <div role="dialog" ariaModal ariaLabel="Open a Terraform pull request" class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={dismiss} />
+            <div class="relative flex flex-col bg-surface-raised border border-border-strong rounded-xl shadow-2xl w-[640px] max-w-full max-h-full p-6 overflow-y-auto">
+                <h2 class="text-base font-semibold text-on-surface mb-1 shrink-0">Open a Terraform pull request</h2>
+                <p class="text-xs text-on-surface-faint mb-4 whitespace-normal shrink-0">Infrawrench edits the Terraform that manages this resource and opens a pull request for review. It is never merged automatically.</p>
+                {denied.present() ? <div class="flex flex-col mb-3 shrink-0"><PermissionPrompt prompt={permissionPrompt(Json {},Json {},denied)} /></div> : null}
+                {issue != "" ? <div role="alert" class="mb-3 text-sm text-danger whitespace-normal">{issue}</div> : null}
+                {pull.present() ? (
+                    <div class="flex flex-col text-sm text-on-surface">
+                        <p>{"Pull request #" + pull.text("number") + " is open."}</p>
+                        <button class="self-start mt-2 text-sm font-medium text-info hover:text-info-strong" onClick={() => { openExternalUrl(externalLink(pull.text("url"))) }}>View on GitHub</button>
+                    </div>
+                ) : !preview.present() ? (issue == "" && !denied.present() ? <p class="text-sm text-on-surface-muted">Reading the repository…</p> : null) :
+                    !preview.flag("eligible") ? <p class="text-sm text-on-surface-secondary whitespace-normal">{preview.text("reason")}</p> : (
+                    <div class="flex flex-col gap-2 min-h-0">
+                        <p class="text-sm text-on-surface whitespace-normal">{preview.text("title")}</p>
+                        <p class="text-xs text-on-surface-muted whitespace-normal">{preview.get("repo").text("fullName") + " · " + preview.text("path") + " · into " + preview.text("baseBranch")}</p>
+                        <pre ariaLabel="Diff" tabIndex={0} class="m-0 max-h-72 overflow-auto rounded-lg border border-border bg-surface-sunken p-3 text-xs font-mono text-on-surface-secondary">{preview.text("diff")}</pre>
+                    </div>
+                )}
+                <div class="flex justify-end gap-2 mt-5 shrink-0">
+                    <button disabled={saving} class="px-3 py-1.5 text-sm font-medium border border-border hover:bg-surface-overlay disabled:opacity-50 text-on-surface-secondary rounded-lg" onClick={dismiss}>{pull.present() ? "Close" : "Cancel"}</button>
+                    {preview.flag("eligible") && !pull.present() ? (
+                        <button disabled={!ready} class={"px-3 py-1.5 text-sm font-medium text-on-accent rounded-lg " + (ready ? "bg-accent hover:bg-accent-hover" : "bg-accent/50")} onClick={submit}>{saving ? "Opening…" : "Open pull request"}</button>
+                    ) : null}
+                </div>
+            </div>
+        </div>
+    )
+}

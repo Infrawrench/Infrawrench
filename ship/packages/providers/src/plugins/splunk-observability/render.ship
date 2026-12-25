@@ -1,0 +1,548 @@
+import { jsonValue, readJson } from "std/json"
+import { toUpper, substring, len } from "std/str"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { metricsWindowMs } from "./signalflow"
+
+export func runsKey() string { return "__runs__" }
+export func appKey() string { return "__app__" }
+
+export func mutingFilterHelp() string {
+    return "Dimension filters, one per line or comma-separated, as property=value (prefix with ! to exclude), for example host=web-1, !env=dev. Leave empty to mute every alert."
+}
+
+func fieldValText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "boolean" { return val.asBool() ? "Yes" : "No" }
+    if val.kind() == "number" { return "" + val.asNum() }
+    if val.kind() == "string" { return val.asText() }
+    return ""
+}
+
+func kvPair(key: string, val: Json, copyable: bool) Json {
+    return Json { key, val, copyable }
+}
+
+func kv(pairs: Json[]) Json {
+    var items: Json[] = []
+    for p in pairs {
+        txt := fieldValText(p.get("val"))
+        if txt == "" { continue }
+        var item = Json { key: p.text("key"), value: txt }
+        if p.flag("copyable") { item = item.set("copyable", jsonValue(true)) }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func section(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func muted(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func mono(content: string) Json {
+    return Json { kind: "text", variant: "mono", content, copyable: true }
+}
+
+func openUrl(label: string, url: string) Json[] {
+    if url == "" { return [] }
+    return [Json { kind: "action", label, action: Json { type: "open-url", url } }]
+}
+
+func act(label: string, actionId: string, confirmMsg: string, successMsg: string, destructive: bool) Json {
+    var action = Json { type: "plugin-action", actionId }
+    if confirmMsg != "" { action = action.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { action = action.set("successMessage", jsonValue(successMsg)) }
+    if destructive { action = action.set("destructive", jsonValue(true)) }
+    return Json { kind: "action", label, action }
+}
+
+export func severityStatus(sev: string) string {
+    if sev == "Critical" || sev == "Major" { return "error" }
+    if sev == "Minor" || sev == "Warning" { return "degraded" }
+    return "info"
+}
+
+func appOf(r: Json) string {
+    return r.get("resolvedOutputs").text(appKey())
+}
+
+func renderOrganization(r: Json) Json {
+    f := r.get("fields")
+    acctStatus := f.text("accountStatus")
+    isHealthy := toUpper(acctStatus) == "ACTIVE" || acctStatus == ""
+    soon := f.text("tokensExpiringSoon")
+    month := f.text("tokensExpiringMonth")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Organization", f.text("realm"), f.text("accountType")]),
+        status: Json {
+            kind: "status-dot",
+            status: isHealthy ? "healthy" : "degraded",
+            label: acctStatus != "" ? acctStatus : "Organization"
+        },
+        sections: [
+            section("Organization", [
+                kv([
+                    kvPair("Name", f.get("organizationName"), false),
+                    kvPair("Organization ID", f.get("orgId"), true),
+                    kvPair("Realm", f.get("realm"), false),
+                    kvPair("Account type", f.get("accountType"), false),
+                    kvPair("Account status", f.get("accountStatus"), false),
+                    kvPair("Renews", f.get("accountRenews"), false),
+                    kvPair("Valid until", f.get("accountValidUntil"), false),
+                    kvPair("Data points per minute limit", f.get("dpmLimit"), false),
+                    kvPair("Created", f.get("created"), false)
+                ])
+            ]),
+            section("Tokens expiring", [
+                kv([
+                    kvPair("Within 7 days", jsonValue(soon != "" ? soon : "None"), false),
+                    kvPair("Within 30 days", jsonValue(month != "" ? month : "None"), false)
+                ])
+            ]),
+            section("Usage", [
+                muted("The Metrics tab charts the organization's usage metrics: active metric time series against the limit, data points received, hosts and containers monitored, and custom metrics. Splunk has no billing API, so spend is not reported.")
+            ])
+        ],
+        headerActions: openUrl("Open Splunk Observability", appOf(r))
+    }
+}
+
+func renderDetector(r: Json) Json {
+    f := r.get("fields")
+    total := f.num("ruleCount")
+    off := f.num("disabledRules")
+    allOff := total > 0 && off == total
+    statusVal := allOff ? "unknown" : (f.flag("overMTSLimit") ? "degraded" : "healthy")
+    statusLabel := allOff ? "Rules off" : (off > 0 ? "" + off + " of " + total + " rules off" : "Active")
+    prog := f.text("programText")
+    var actions: Json[] = openUrl("Open in Splunk", r.get("resolvedOutputs").text("url"))
+    if allOff {
+        actions.push(act("Turn rules on", "enable", "", "Detector rules turned on", false))
+    } else {
+        actions.push(act(
+            "Turn rules off",
+            "disable",
+            "Turn every rule of this detector off? It stops alerting until turned back on.",
+            "Detector rules turned off",
+            false
+        ))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Detector", f.text("tags")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusVal,
+            label: statusLabel
+        },
+        sections: [
+            section("Detector", [
+                kv([
+                    kvPair("Name", f.get("name"), false),
+                    kvPair("Description", f.get("description"), false),
+                    kvPair("Rules", f.get("rules"), false),
+                    kvPair("Tags", f.get("tags"), false),
+                    kvPair("Teams", f.get("teams"), false),
+                    kvPair("Locked", f.flag("locked") ? jsonValue(true) : jsonValue(null), false),
+                    kvPair("Over MTS limit", f.flag("overMTSLimit") ? jsonValue(true) : jsonValue(null), false),
+                    kvPair("Last updated", f.get("lastUpdated"), false),
+                    kvPair("Detector ID", jsonValue(r.text("externalId")), true)
+                ])
+            ]),
+            section("SignalFlow program", [mono(prog != "" ? prog : "No program")])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderIncident(r: Json) Json {
+    f := r.get("fields")
+    isActive := f.flag("active")
+    sev := f.text("severity")
+    appUrlStr := appOf(r)
+    alertUrl := appUrlStr != "" ? appUrlStr + "/#/alerts/" + r.text("externalId") : ""
+    var actions: Json[] = openUrl("Open in Splunk", alertUrl)
+    if isActive {
+        actions.push(act(
+            "Clear alert",
+            "clear",
+            "Clear this alert? Splunk marks it resolved.",
+            "Alert cleared",
+            false
+        ))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Alert", sev]),
+        status: Json {
+            kind: "status-dot",
+            status: isActive ? severityStatus(sev) : "healthy",
+            label: isActive ? (sev != "" ? sev : "Active") : "Cleared"
+        },
+        sections: [
+            section("Alert", [
+                kv([
+                    kvPair("Detector", f.get("detectorName"), false),
+                    kvPair("Rule", f.get("detectLabel"), false),
+                    kvPair("Severity", f.get("severity"), false),
+                    kvPair("State", f.get("anomalyState"), false),
+                    kvPair("Muted", f.flag("isMuted") ? jsonValue(true) : jsonValue(null), false),
+                    kvPair("Triggered", f.get("triggeredAt"), false),
+                    kvPair("Inputs", f.get("inputs"), false),
+                    kvPair("Incident ID", jsonValue(r.text("externalId")), true)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderMutingRule(r: Json) Json {
+    f := r.get("fields")
+    stopStr := f.text("stopTime")
+    stopMs := stopStr != "" ? isoMillis(stopStr) : 0
+    isActive := stopStr != "" && finite(stopMs) ? stopMs > now() : true
+    var actions: Json[] = []
+    if isActive {
+        actions.push(act(
+            "End now",
+            "unmute",
+            "End this muting rule now? Matching alerts notify again.",
+            "Muting ended",
+            false
+        ))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Muting rule",
+        status: Json {
+            kind: "status-dot",
+            status: isActive ? "info" : "unknown",
+            label: isActive ? "Muting" : "Ended"
+        },
+        sections: [
+            section("Muting rule", [
+                kv([
+                    kvPair("Description", f.get("description"), false),
+                    kvPair("Filters", f.get("filters"), false),
+                    kvPair("Starts", f.get("startTime"), false),
+                    kvPair("Ends", jsonValue(stopStr != "" ? stopStr : "Never"), false),
+                    kvPair("Recurrence", f.get("recurrence"), false),
+                    kvPair("Alert when it ends", jsonValue(f.flag("sendAlertsAfter")), false),
+                    kvPair("Creator", f.get("creator"), false)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func simple(r: Json, label: string, rows: Json[], extra: Json[]) Json {
+    var sections: Json[] = [section(label, [kv(rows)])]
+    for sec in extra { sections.push(sec) }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: label,
+        status: Json { kind: "status-dot", status: "info", label },
+        sections,
+        headerActions: openUrl("Open in Splunk", r.get("resolvedOutputs").text("url"))
+    }
+}
+
+func renderToken(r: Json) Json {
+    f := r.get("fields")
+    expStr := f.text("expiry")
+    expMs := expStr != "" ? isoMillis(expStr) : 0
+    expired := expStr != "" && finite(expMs) && expMs < now()
+    disabled := f.flag("disabled")
+    statusVal := expired ? "error" : (disabled ? "unknown" : (f.flag("exceedingLimits") ? "degraded" : "healthy"))
+    statusLabel := expired ? "Expired" : (disabled ? "Disabled" : "Active")
+    var actions: Json[] = []
+    if disabled {
+        actions.push(act("Turn on", "enable", "", "Token turned on", false))
+    } else {
+        actions.push(act(
+            "Turn off",
+            "disable",
+            "Turn this token off? Anything using it is refused.",
+            "Token turned off",
+            false
+        ))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Access token", f.text("authScopes")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusVal,
+            label: statusLabel
+        },
+        sections: [
+            section("Token", [
+                kv([
+                    kvPair("Name", jsonValue(r.text("externalId")), true),
+                    kvPair("Description", f.get("description"), false),
+                    kvPair("Scopes", f.get("authScopes"), false),
+                    kvPair("Expires", f.get("expiry"), false),
+                    kvPair("Last rotated", f.get("latestRotation"), false),
+                    kvPair("DPM quota", f.get("dpmQuota"), false),
+                    kvPair("Exceeding limits", f.flag("exceedingLimits") ? jsonValue(true) : jsonValue(null), false),
+                    kvPair("Creator", f.get("creator"), false),
+                    kvPair("Created", f.get("created"), false)
+                ]),
+                muted("The secret is never stored here. Use Get credentials to rotate it and see the new secret once.")
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderTest(r: Json) Json {
+    f := r.get("fields")
+    isActive := f.flag("active")
+    runsRaw := r.get("resolvedOutputs").text(runsKey())
+    parsedRuns := readJson(runsRaw != "" ? runsRaw : "[]")
+    runs := parsedRuns.kind() == "array" ? parsedRuns.list() : []
+    last := f.text("lastRunStatus")
+    freqVal := f.get("frequency")
+    freqText := freqVal.present() && freqVal.kind() != "null" ? "every " + fieldValText(freqVal) + " min" : ""
+
+    var sections: Json[] = [
+        section("Test", [
+            kv([
+                kvPair("Type", f.get("type"), false),
+                kvPair("Frequency", jsonValue(freqText), false),
+                kvPair("Locations", f.get("locations"), false),
+                kvPair("Scheduling", f.get("schedulingStrategy"), false),
+                kvPair("Last run", jsonValue(joinSubtitle([last, f.text("lastRunAt")])), false),
+                kvPair("Test ID", f.get("testId"), true)
+            ])
+        ])
+    ]
+
+    if runs.length > 0 {
+        var rows: Json[] = []
+        var i = 0
+        for i < runs.length && i < 25 {
+            run := runs[i]
+            durVal := run.get("runDurationMs")
+            durText := durVal.present() && durVal.kind() != "null" ? fieldValText(durVal) + " ms" : ""
+            rows.push(Json {
+                cells: Json {
+                    at: run.text("timestamp"),
+                    location: run.text("location"),
+                    result: run.flag("success") ? "Success" : "Failed",
+                    duration: durText,
+                    message: run.text("message")
+                }
+            })
+            i = i + 1
+        }
+        sections.push(section("Recent runs", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "at", label: "When" },
+                    Json { key: "location", label: "Location" },
+                    Json { key: "result", label: "Result" },
+                    Json { key: "duration", label: "Duration" },
+                    Json { key: "message", label: "Message", width: "wide" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    statusVal := !isActive ? "unknown" : (last == "failed" ? "error" : (last == "success" ? "healthy" : "info"))
+    statusLabel := !isActive ? "Paused" : (last != "" ? last : "Active")
+    appUrlStr := appOf(r)
+    var actions: Json[] = openUrl("Open in Splunk", appUrlStr != "" ? appUrlStr + "/#/synthetics" : "")
+    actions.push(act("Run now", "run", "", "Run started", false))
+    if isActive {
+        actions.push(act(
+            "Pause",
+            "pause",
+            "Pause this test? It stops running until resumed.",
+            "Test paused",
+            false
+        ))
+    } else {
+        actions.push(act("Resume", "resume", "", "Test resumed", false))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Synthetic test", f.text("type")]),
+        status: Json {
+            kind: "status-dot",
+            status: statusVal,
+            label: statusLabel
+        },
+        sections,
+        headerActions: actions
+    }
+}
+
+export func renderSplunkDetail(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    var schema = Json {}
+
+    if typeId == "organization" {
+        schema = renderOrganization(r)
+    } else if typeId == "detector" {
+        schema = renderDetector(r)
+    } else if typeId == "incident" {
+        schema = renderIncident(r)
+    } else if typeId == "muting-rule" {
+        schema = renderMutingRule(r)
+    } else if typeId == "dashboard-group" {
+        schema = simple(r, "Dashboard group", [
+            kvPair("Description", f.get("description"), false),
+            kvPair("Dashboards", f.get("dashboardCount"), false),
+            kvPair("Teams", f.get("teams"), false),
+            kvPair("Creator", f.get("creator"), false),
+            kvPair("Last updated", f.get("lastUpdated"), false),
+            kvPair("ID", jsonValue(r.text("externalId")), true)
+        ], [])
+    } else if typeId == "dashboard" {
+        schema = simple(r, "Dashboard", [
+            kvPair("Description", f.get("description"), false),
+            kvPair("Charts", f.get("chartCount"), false),
+            kvPair("Tags", f.get("tags"), false),
+            kvPair("Creator", f.get("creator"), false),
+            kvPair("Last updated", f.get("lastUpdated"), false),
+            kvPair("ID", jsonValue(r.text("externalId")), true)
+        ], [])
+    } else if typeId == "chart" {
+        prog := f.text("programText")
+        schema = simple(r, "Chart", [
+            kvPair("Description", f.get("description"), false),
+            kvPair("Type", f.get("chartType"), false),
+            kvPair("Tags", f.get("tags"), false),
+            kvPair("Last updated", f.get("lastUpdated"), false),
+            kvPair("ID", jsonValue(r.text("externalId")), true)
+        ], [section("SignalFlow program", [mono(prog != "" ? prog : "No program")])])
+    } else if typeId == "team" {
+        pol := f.text("notificationPolicies")
+        schema = simple(r, "Team", [
+            kvPair("Description", f.get("description"), false),
+            kvPair("Members", f.get("memberCount"), false),
+            kvPair("Notification policy", jsonValue(pol != "" ? pol : "Organization default"), false),
+            kvPair("Last updated", f.get("lastUpdated"), false),
+            kvPair("Team ID", jsonValue(r.text("externalId")), true)
+        ], [])
+    } else if typeId == "member" {
+        isAdmin := f.flag("admin")
+        schema = simple(r, isAdmin ? "Admin" : "Member", [
+            kvPair("Name", f.get("fullName"), false),
+            kvPair("Email", f.get("email"), true),
+            kvPair("Title", f.get("title"), false),
+            kvPair("Admin", jsonValue(isAdmin), false),
+            kvPair("Roles", f.get("roles"), false),
+            kvPair("Joined", f.get("created"), false)
+        ], [])
+    } else if typeId == "integration" {
+        enabled := f.flag("enabled")
+        base := simple(r, "Integration", [
+            kvPair("Type", f.get("type"), false),
+            kvPair("Enabled", jsonValue(enabled), false),
+            kvPair("Created by", f.get("createdBy"), false),
+            kvPair("Last updated", f.get("lastUpdated"), false),
+            kvPair("Integration ID", jsonValue(r.text("externalId")), true)
+        ], [])
+        var actions: Json[] = [act("Validate", "validate", "", "Integration is working", false)]
+        if enabled {
+            actions.push(act("Turn off", "disable", "Turn this integration off?", "Integration turned off", false))
+        } else {
+            actions.push(act("Turn on", "enable", "", "Integration turned on", false))
+        }
+        schema = base.set("status", Json {
+            kind: "status-dot",
+            status: enabled ? "healthy" : "unknown",
+            label: enabled ? "Enabled" : "Disabled"
+        }).set("headerActions", jsonValue(actions))
+    } else if typeId == "org-token" {
+        schema = renderToken(r)
+    } else if typeId == "slo" {
+        tVal := f.get("target")
+        tText := tVal.present() && tVal.kind() != "null" ? fieldValText(tVal) + "%" : ""
+        schema = simple(r, "SLO", [
+            kvPair("Description", f.get("description"), false),
+            kvPair("Type", f.get("type"), false),
+            kvPair("Target", jsonValue(tText), false),
+            kvPair("Compliance period", f.get("compliancePeriod"), false),
+            kvPair("Window", f.get("targetType"), false),
+            kvPair("Alert rules", f.get("alertRules"), false),
+            kvPair("Scope", f.get("metadata"), false),
+            kvPair("Last updated", f.get("lastUpdated"), false),
+            kvPair("SLO ID", jsonValue(r.text("externalId")), true)
+        ], [])
+    } else if typeId == "synthetic-test" {
+        schema = renderTest(r)
+    } else {
+        var pairs: Json[] = []
+        for k in f.keys() {
+            pairs.push(kvPair(k, f.get(k), false))
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [section("Details", [kv(pairs)])]
+        }
+    }
+
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, metricsWindowMs())
+}
+
+export func renderSplunkSidebar(r: Json) Json {
+    f := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    id := r.text("id")
+    label := r.text("displayName") != "" ? r.text("displayName") : id
+
+    makeItem := (status: string, statusLabel: string) => Json {
+        id,
+        label,
+        status: Json { kind: "status-dot", status, label: statusLabel }
+    }
+
+    if typeId == "incident" {
+        sev := f.text("severity")
+        return makeItem(severityStatus(sev), sev != "" ? sev : "Alert")
+    }
+    if typeId == "detector" {
+        disabled := f.num("disabledRules")
+        total := f.num("ruleCount")
+        if disabled > 0 && disabled == total {
+            return makeItem("unknown", "Rules off")
+        }
+        return makeItem("healthy", "" + total + " rules")
+    }
+    if typeId == "integration" {
+        if f.flag("enabled") {
+            t := f.text("type")
+            return makeItem("healthy", t != "" ? t : "Enabled")
+        }
+        return makeItem("unknown", "Disabled")
+    }
+    if typeId == "org-token" {
+        if f.flag("disabled") { return makeItem("unknown", "Disabled") }
+        scopes := f.text("authScopes")
+        return makeItem("healthy", scopes != "" ? scopes : "Active")
+    }
+    if typeId == "synthetic-test" {
+        if !f.flag("active") { return makeItem("unknown", "Paused") }
+        st := f.text("lastRunStatus") == "failed" ? "error" : "healthy"
+        t := f.text("type")
+        return makeItem(st, t != "" ? t : "Active")
+    }
+    desc := f.text("description")
+    shortDesc := len(desc) > 40 ? substring(desc, 0, 40) : desc
+    return makeItem("info", shortDesc != "" ? shortDesc : typeId)
+}

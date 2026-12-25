@@ -1,0 +1,162 @@
+import { scheduleBody, scheduleEditor } from "./scheduleData"
+import { jsonField, jsonSet, jsonSubArray, jsonArrayItems } from "std/json"
+import { setText, hasChoice, toggleChoice } from "../services/form"
+import { orgRequest } from "../organization"
+import { controlPath, schedulePath } from "./model"
+
+func update(org: string, token: string, target: string, value: string) string {
+    action := jsonField(target,"action")
+    id := jsonField(target,"id")
+    if action == "reset" && id != "" {
+        return orgRequest(org,token,"DELETE",controlPath(jsonField(target,"framework"),id),"")
+    }
+    if action == "delete" && id != "" { return orgRequest(org,token,"DELETE",schedulePath(id),"") }
+    if action != "edit" { return "{\"error\":\"Unknown schedule action.\"}" }
+    body := scheduleBody(value)
+    if jsonField(body,"error") != "" { return body }
+    return orgRequest(org,token,id == "" ? "POST" : "PUT",schedulePath(id),body)
+}
+
+func Choices(label: string, items: string[], value: string, change: (ids: string) => void) {
+    selected := jsonArrayItems(value)
+    return (
+        <div class="flex flex-col gap-1 text-sm text-on-surface" role="group" ariaLabel={label}>
+            <span>{label}</span>
+            {items.map((item) => (
+                <div class="flex items-center gap-2">
+                    <input type="checkbox" class="size-[13px]" ariaLabel={jsonField(item,"label")} id={"schedule-" + jsonField(item,"id")}
+                        checked={hasChoice(selected,jsonField(item,"id"))} onChange={(v: bool) => { change(toggleChoice(selected,jsonField(item,"id"))) }} />
+                    <label class="truncate" htmlFor={"schedule-" + jsonField(item,"id")}>{jsonField(item,"label")}</label>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+func Fields(target: string, options: string, fields: string, targets: string, change: (draft: string) => void) {
+    input := "rounded-lg border border-border bg-surface px-2 py-1.5 text-sm text-on-surface"
+    label := "w-24 shrink-0 text-sm text-on-surface"
+    slack := jsonSubArray(targets,"slackChannels")
+    teams := jsonSubArray(targets,"teamsWebhooks")
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            <div class="flex items-center gap-2">
+                <label class={label} htmlFor="schedule-fw">Framework</label>
+                <select class={input + " flex-1 min-w-0"} id="schedule-fw" ariaLabel="Framework" value={jsonField(fields,"frameworkId")}
+                    onChange={(v: string) => { change(setText(fields,"frameworkId",v)) }}>
+                    {jsonSubArray(target,"frameworks").map((fw) => (<option value={jsonField(fw,"id")}>{jsonField(fw,"name")}</option>))}
+                </select>
+            </div>
+            <div class="flex items-center gap-2">
+                <label class={label} htmlFor="schedule-cadence">Cadence</label>
+                <select class={input + " w-[98px]"} id="schedule-cadence" ariaLabel="Cadence" value={jsonField(fields,"cadence")}
+                    onChange={(v: string) => { change(setText(fields,"cadence",v)) }}>
+                    <option value="monthly">Monthly</option>
+                    <option value="quarterly">Quarterly</option>
+                </select>
+                <select class={input + " w-[136px]"} id="schedule-day" ariaLabel="Day of month" value={jsonField(fields,"sendDayOfMonth")}
+                    onChange={(v: string) => { change(jsonSet(fields,"sendDayOfMonth",v)) }}>
+                    {jsonSubArray(options,"days").map((day) => (<option value={jsonField(day,"id")}>{jsonField(day,"label")}</option>))}
+                </select>
+            </div>
+            <div class="flex items-center gap-2">
+                <label class={label} htmlFor="schedule-hour">At</label>
+                <select class={input + " w-[77px]"} id="schedule-hour" ariaLabel="At" value={jsonField(fields,"hour")}
+                    onChange={(v: string) => { change(jsonSet(fields,"hour",v)) }}>
+                    {jsonSubArray(options,"hours").map((hour) => (<option value={jsonField(hour,"id")}>{jsonField(hour,"label")}</option>))}
+                </select>
+                <input class={input + " flex-1 min-w-0"} id="schedule-tz" ariaLabel="Time zone" placeholder="Europe/Berlin"
+                    value={jsonField(fields,"timezone")} onInput={(v: string) => { change(setText(fields,"timezone",v)) }} />
+            </div>
+            {targets == "" ? (<p role="status" class="text-xs text-on-surface-faint">Loading destinations…</p>) : null}
+            {slack.length > 0 ? (
+                <Choices label="Slack channels" items={slack} value={jsonField(fields,"slackChannelIds")} change={(v: string) => { change(jsonSet(fields,"slackChannelIds",v)) }} />
+            ) : null}
+            {teams.length > 0 ? (
+                <Choices label="Microsoft Teams" items={teams} value={jsonField(fields,"teamsWebhookIds")} change={(v: string) => { change(jsonSet(fields,"teamsWebhookIds",v)) }} />
+            ) : null}
+            <div class="flex flex-col">
+                <label class="mb-1 text-sm text-on-surface" htmlFor="schedule-emails">Email recipients</label>
+                <textarea class={input + " w-full h-[54px] mb-1.5"} id="schedule-emails" ariaLabel="Email recipients" rows={2} placeholder="security@example.com, auditor@example.com"
+                    value={jsonField(fields,"emails")} onInput={(v: string) => { change(setText(fields,"emails",v)) }} />
+                <p class="mt-0.5 text-xs text-on-surface-faint whitespace-normal">{"Comma-separated, up to " + jsonField(options,"limit") + "." + (jsonField(targets,"emailAvailable") == "false" ? " This deployment has no mail provider configured, so addresses are saved but nothing is delivered." : "")}</p>
+            </div>
+            <div class="flex items-center gap-2 text-sm text-on-surface">
+                <input class="size-[13px]" id="schedule-enabled" ariaLabel="Enabled" type="checkbox" checked={jsonField(fields,"enabled") == "true"}
+                    onChange={(v: bool) => { change(jsonSet(fields,"enabled",v ? "true" : "false")) }} />
+                <label htmlFor="schedule-enabled">Enabled</label>
+            </div>
+        </div>
+    )
+}
+
+export func ComplianceDialog(org: string, token: string, instance: string, target: string, changeBusy: (busy: bool) => void, finish: (refresh: bool) => void) {
+    var current = ""
+    var fields = ""
+    var options = ""
+    var targets = ""
+    var saving = false
+    var issue = ""
+    action := jsonField(target,"action")
+    form := action == "edit"
+    create := jsonField(target,"id") == ""
+    title := form ? (create ? "New evidence pack schedule" : "Edit evidence pack schedule") : (action == "reset" ? "Reset control" : "Delete schedule")
+    submit := form ? (create ? "Create" : "Save") : (action == "reset" ? "Reset" : "Delete")
+    if current != instance {
+        current = instance
+        options = ""
+        fields = ""
+        targets = ""
+        saving = false
+        issue = ""
+        if form {
+            spawn (() => {
+                model := scheduleEditor(target)
+                if current != instance { return }
+                options = model
+                issue = jsonField(model,"error")
+                fields = jsonField(model,"fields")
+                result := orgRequest(org,token,"GET","/compliance/schedules/targets","")
+                if current != instance { return }
+                targets = result
+                if jsonField(result,"error") != "" { issue = jsonField(result,"error") }
+            })()
+        }
+    }
+    return (
+        <div role="dialog" ariaLabel={title} ariaModal class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !saving { finish(false) } }} />
+            <div class="w-[460px] max-w-90/100 max-h-85/100 overflow-y-auto flex flex-col rounded-xl border border-border-strong bg-surface-raised p-6 shadow-2xl">
+                <h2 class="mb-1 text-base font-semibold text-on-surface">{title}</h2>
+                {form ? (
+                    <p class="mb-4 text-xs text-on-surface-faint whitespace-normal">{"A monthly pack covers the previous calendar month; a quarterly pack fires in January, April, July and October and covers the previous quarter."}</p>
+                ) : (
+                    <p class="text-sm text-on-surface-secondary whitespace-normal">{action == "reset" ? "Reset this control to applicable and unowned?" : "Delete this evidence pack schedule?"}</p>
+                )}
+                {issue != "" ? (<p role="alert" class="mb-3 text-sm text-danger whitespace-normal">{issue}</p>) : null}
+                {form && fields != "" ? (
+                    <Fields target={target} options={options} fields={fields} targets={targets} change={(draft: string) => { fields = draft }} />
+                ) : null}
+                <div class="mt-5 flex justify-end gap-2 shrink-0">
+                    <button disabled={saving} class="rounded-lg border border-border px-3 py-1.5 text-sm text-on-surface hover:border-border-strong" onClick={() => { finish(false) }}>Cancel</button>
+                    <button disabled={saving || (form && fields == "")} class={form ? "rounded-lg border border-border-strong bg-surface px-3 py-1.5 text-sm font-medium text-on-surface disabled:opacity-50" : "rounded-lg bg-red-600 text-white px-3 py-1.5 text-sm disabled:opacity-50"}
+                        onClick={() => {
+                            if saving { return }
+                            saved := fields
+                            saving = true
+                            issue = ""
+                            changeBusy(true)
+                            spawn (() => {
+                                result := update(org,token,target,saved)
+                                if current != instance { return }
+                                saving = false
+                                changeBusy(false)
+                                issue = jsonField(result,"error")
+                                if issue == "" { finish(true) }
+                            })()
+                        }}>{submit}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

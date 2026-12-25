@@ -1,0 +1,112 @@
+import { jsonValue } from "std/json"
+import { trim, len, substring, toLower, toUpper } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { isoMillis } from "std/time"
+
+export func seatProduct() string { return "Docker" }
+export func teamAnnualListPrice() number { return 15 }
+
+export func dockerSeatPrice(configured: string) Json {
+    raw := trim(configured)
+    if raw != "" {
+        value := parseNumber(raw)
+        if finite(value) && value >= 0 {
+            return Json { monthly: value, currency: "USD", source: "configured" }
+        }
+    }
+    return Json {
+        monthly: teamAnnualListPrice(),
+        currency: "USD",
+        source: "list-price",
+        note: "docker.com/pricing, 2026-10: Team billed annually, the lowest organization price (Team monthly is $16, Business $24). Set your seat price on the account for an exact figure."
+    }
+}
+
+func trimmedText(val: Json) string {
+    if val.kind() != "string" { return "" }
+    return trim(val.asText())
+}
+
+func latestDate(a: string, b: string) string {
+    var best = ""
+    var bestAt = 0
+    var hasBest = false
+    for d in [a, b] {
+        if d == "" { continue }
+        t := isoMillis(d)
+        if finite(t) && (!hasBest || t > bestAt) {
+            best = d
+            bestAt = t
+            hasBest = true
+        }
+    }
+    return best
+}
+
+func capitalize(s: string) string {
+    if len(s) == 0 { return "" }
+    return toUpper(substring(s, 0, 1)) + substring(s, 1, len(s))
+}
+
+export func mapDockerSeats(org: string, members: Json[], price: Json) Json[] {
+    var active: Json[] = []
+    var ownerCount = 0
+    for m in members {
+        username := trimmedText(m.get("username"))
+        role := toLower(trimmedText(m.get("role")))
+        if username == "" || role == "invitee" { continue }
+        active.push(m)
+        if role == "owner" { ownerCount = ownerCount + 1 }
+    }
+
+    var out: Json[] = []
+    for m in active {
+        username := trimmedText(m.get("username"))
+        rawRole := toLower(trimmedText(m.get("role")))
+        role := rawRole != "" ? rawRole : "member"
+        lastActive := latestDate(
+            trimmedText(m.get("last_logged_in_at")),
+            trimmedText(m.get("last_seen_at"))
+        )
+        soleOwner := role == "owner" && ownerCount == 1
+        email := toLower(trimmedText(m.get("email")))
+        fullName := trimmedText(m.get("full_name"))
+
+        activity := lastActive != "" ?
+            Json {
+                basis: "last-login",
+                lastActiveAt: lastActive,
+                source: "Docker last sign-in or last seen (organization insights)"
+            } :
+            Json {
+                basis: "none",
+                lastActiveAt: null,
+                source: "Docker reports sign-ins only with organization insights"
+            }
+
+        removalNote := soleOwner ?
+            "The organization's only owner; Docker refuses to remove the last owner." :
+            "Removes the member from the organization and its teams, freeing the seat. Docker keeps billing for purchased seats, so also reduce the seat count in Billing (it takes effect at the next billing cycle)."
+
+        out.push(Json {
+            memberId: org + "/" + username,
+            name: fullName != "" ? jsonValue(fullName) : jsonValue(null),
+            email: email != "" ? jsonValue(email) : jsonValue(null),
+            login: username,
+            product: seatProduct(),
+            category: "other",
+            seatType: capitalize(role),
+            price,
+            activity,
+            assignedAt: null,
+            removable: !soleOwner,
+            removalNote,
+            context: Json { org },
+            resource: Json {
+                resourceTypeId: "dockerhub-member",
+                externalId: org + "/" + username
+            }
+        })
+    }
+    return out
+}

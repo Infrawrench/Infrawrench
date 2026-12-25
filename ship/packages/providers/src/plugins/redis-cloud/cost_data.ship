@@ -1,0 +1,339 @@
+import { jsonValue, readJson } from "std/json"
+import { split, join, toLower, startsWith, contains, substring } from "std/str"
+import { floor, min, max, round, finite, parseNumber } from "std/math"
+import { isoFromMillis, utcMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { rcFetch, waitForTask, taskErrorText, taskErrorStatus, failureStatus } from "./api"
+import { hoursPerMonth } from "./constants"
+
+export func maxReportDays() number { return 40 }
+
+func dayMs() number { return 86400000 }
+
+func numOrZero(v: Json) number {
+    if v.kind() == "number" && finite(v.asNum()) { return v.asNum() }
+    if v.kind() == "string" {
+        n := parseNumber(v.asText())
+        if finite(n) { return n }
+    }
+    return 0
+}
+
+func ymd(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func dayStart(date: string) number {
+    return isoMillis(date + "T00:00:00Z")
+}
+
+export func splitRange(timeRange: Json, maxDays: number) Json[] {
+    days := maxDays > 0 ? maxDays : maxReportDays()
+    var out: Json[] = []
+    var start = dayStart(timeRange.text("fromDate"))
+    end := dayStart(timeRange.text("toDate"))
+    for finite(start) && finite(end) && start <= end {
+        windowEnd := min(end, start + (days - 1) * dayMs())
+        out.push(Json { fromDate: ymd(start), toDate: ymd(windowEnd) })
+        start = windowEnd + dayMs()
+    }
+    return out
+}
+
+func chargeType(category: string) string {
+    c := toLower(category)
+    if c == "tax" { return "tax" }
+    if c == "credit" { return "credit" }
+    if c == "adjustment" { return "adjustment" }
+    if c == "purchase" { return "other" }
+    return "usage"
+}
+
+func parseTags(raw: Json) Json {
+    if !raw.present() || raw.kind() == "null" { return Json {} }
+    if raw.kind() == "object" { return raw }
+    if raw.kind() == "string" {
+        parsed := readJson(raw.asText())
+        if parsed.kind() == "object" { return parsed }
+    }
+    return Json {}
+}
+
+func serviceOf(row: Json) string {
+    base := row.text("ServiceName") != "" ? row.text("ServiceName") : "Redis Cloud"
+    unit := toLower(row.text("PricingUnit") + " " + row.text("ConsumedUnit"))
+    if contains(unit, "network") { return base + " Network" }
+    if testPattern("minimum", "i", row.text("ChargeDescription")) { return base + " Minimum Charge" }
+    return base
+}
+
+export func focusRowsToCostRows(rows: Json[], timeRange: Json) Json[] {
+    rangeStart := dayStart(timeRange.text("fromDate"))
+    rangeEnd := dayStart(timeRange.text("toDate")) + dayMs()
+    agg := dict<Json>()
+    var order: string[] = []
+    for row in rows {
+        amount := numOrZero(row.get("BilledCost"))
+        if amount == 0 { continue }
+        startMs := isoMillis(row.text("ChargePeriodStart"))
+        if !finite(startMs) { continue }
+        var endMs = isoMillis(row.text("ChargePeriodEnd"))
+        if !finite(endMs) || endMs <= startMs { endMs = startMs + dayMs() }
+        span := endMs - startMs
+        var tags = parseTags(row.get("Tags"))
+        if row.text("ResourceType") != "" {
+            tags = tags.set("resourceType", jsonValue(row.text("ResourceType")))
+        }
+        if row.text("ResourceName") != "" {
+            tags = tags.set("resourceName", jsonValue(row.text("ResourceName")))
+        }
+        consumed := numOrZero(row.get("ConsumedQuantity"))
+        ct := chargeType(row.text("ChargeCategory"))
+        service := serviceOf(row)
+        region := row.text("RegionId") != "" ? row.text("RegionId") : row.text("RegionName")
+        resourceId := row.get("ResourceId").present() ? row.text("ResourceId") : ""
+        currency := row.text("BillingCurrency") != "" ? row.text("BillingCurrency") : "USD"
+        consumedUnit := row.text("ConsumedUnit")
+        tagsJson := tags.encode()
+        hasTags := tags.keys().length > 0
+
+        var day = floor(startMs / dayMs()) * dayMs()
+        for day < endMs {
+            if day >= rangeStart && day < rangeEnd {
+                overlap := min(endMs, day + dayMs()) - max(startMs, day)
+                if overlap > 0 {
+                    share := overlap / span
+                    date := ymd(day)
+                    key := join([date, service, region, resourceId, ct, tagsJson], "|")
+                    if agg.has(key) {
+                        var existing = agg.getOr(key, Json {})
+                        existing = existing.set("amount", jsonValue(existing.num("amount") + amount * share))
+                        if consumed != 0 {
+                            prevUsage := existing.get("usageAmount").kind() == "number" ? existing.num("usageAmount") : 0
+                            existing = existing.set("usageAmount", jsonValue(prevUsage + consumed * share))
+                        }
+                        agg.put(key, existing)
+                    } else {
+                        var item = Json {
+                            date,
+                            service,
+                            currency,
+                            amount: amount * share
+                        }
+                        if region != "" { item = item.set("region", jsonValue(region)) }
+                        if resourceId != "" { item = item.set("resourceId", jsonValue(resourceId)) }
+                        if hasTags { item = item.set("tags", tags) }
+                        if consumed != 0 && consumedUnit != "" {
+                            item = item.set("usageAmount", jsonValue(consumed * share))
+                            item = item.set("usageUnit", jsonValue(consumedUnit))
+                        }
+                        if ct != "usage" { item = item.set("chargeType", jsonValue(ct)) }
+                        agg.put(key, item)
+                        order.push(key)
+                    }
+                }
+            }
+            day = day + dayMs()
+        }
+    }
+    var out: Json[] = []
+    for k in order {
+        r := agg.getOr(k, Json {})
+        rounded := round(r.num("amount") * 1000000) / 1000000
+        out.push(r.set("amount", jsonValue(rounded)))
+    }
+    return out
+}
+
+export func fetchCostReport(ctx: Json, httpService: HttpHostServices, win: Json, timeoutMs: number) Json {
+    fromDate := win.text("fromDate")
+    toDate := win.text("toDate")
+    started := rcFetch(
+        ctx,
+        httpService,
+        "POST",
+        "/cost-report",
+        Json { startDate: fromDate, endDate: toDate, format: "json" },
+        Json {}
+    )
+    if !started.flag("ok") { return started }
+    waited := waitForTask(ctx, httpService, started.get("body"), timeoutMs, 2000)
+    if !waited.flag("ok") { return waited }
+    task := waited.get("task")
+    if task.text("status") == "processing-error" {
+        return Json {
+            ok: false,
+            status: taskErrorStatus(task),
+            error: taskErrorText(task),
+            isTaskError: true,
+            task
+        }
+    }
+    reportId := task.get("response").get("resource").text("costReportId")
+    if reportId == "" {
+        return Json {
+            ok: false,
+            status: 0,
+            error: "Redis Cloud cost report for " + fromDate + ".." + toDate + " did not finish in time",
+            isTaskError: false
+        }
+    }
+    dl := rcFetch(ctx, httpService, "GET", "/cost-report/" + encodeUrlComponent(reportId), jsonValue(null), Json {})
+    if !dl.flag("ok") { return dl }
+    body := dl.get("body")
+    if body.kind() == "array" {
+        return Json { ok: true, rows: body.list() }
+    }
+    if body.kind() == "object" {
+        if body.get("rows").kind() == "array" { return Json { ok: true, rows: body.rows("rows") } }
+        if body.get("data").kind() == "array" { return Json { ok: true, rows: body.rows("data") } }
+    }
+    return Json { ok: true, rows: [] }
+}
+
+func isReportPermissionFailure(res: Json) bool {
+    status := failureStatus(res)
+    if status == 401 || status == 403 { return true }
+    if res.flag("isTaskError") && testPattern("UNAUTHORIZED|permission|role", "i", res.text("error")) {
+        return true
+    }
+    return false
+}
+
+func daysInMonth(date: string) number {
+    parts := split(date, "-")
+    if parts.length < 2 { return 30 }
+    year := parseNumber(parts[0])
+    month := parseNumber(parts[1])
+    if !finite(year) || !finite(month) { return 30 }
+    return round((utcMillis(year, month + 1, 1) - utcMillis(year, month, 1)) / dayMs())
+}
+
+export func estimateDay(
+    proSubs: Json[],
+    essSubs: Json[],
+    loadProPricing: (subId: number) => Json[],
+    date: string
+) Json[] {
+    var rows: Json[] = []
+    dim := daysInMonth(date)
+    for sub in proSubs {
+        if !sub.get("id").present() { continue }
+        if toLower(sub.text("status")) == "deleting" { continue }
+        var pricing = sub.rows("subscriptionPricing")
+        if pricing.length == 0 {
+            pricing = loadProPricing(sub.num("id"))
+        }
+        var amount = 0
+        var currency = "USD"
+        var region = ""
+        for line in pricing {
+            unit := numOrZero(line.get("pricePerUnit"))
+            qty := line.get("quantity").present() ? numOrZero(line.get("quantity")) : 1
+            period := toLower(line.text("pricePeriod"))
+            if startsWith(period, "hour") {
+                amount = amount + unit * qty * 24
+            } else {
+                amount = amount + (unit * qty) / dim
+            }
+            if line.text("priceCurrency") != "" { currency = line.text("priceCurrency") }
+            if region == "" && line.text("region") != "" { region = line.text("region") }
+        }
+        if amount <= 0 { continue }
+        if region == "" {
+            cds := sub.rows("cloudDetails")
+            if cds.length > 0 {
+                regs := cds[0].rows("regions")
+                if regs.length > 0 { region = regs[0].text("region") }
+            }
+        }
+        subIdStr := sub.text("id")
+        resName := sub.text("name") != "" ? sub.text("name") : subIdStr
+        var item = Json {
+            date,
+            service: "Redis Cloud Pro",
+            resourceId: subIdStr,
+            tags: Json {
+                costBasis: "list-price-estimate",
+                resourceType: "Subscription",
+                resourceName: resName
+            },
+            currency,
+            amount: round(amount * 1000000) / 1000000
+        }
+        if region != "" { item = item.set("region", jsonValue(region)) }
+        rows.push(item)
+    }
+    for sub in essSubs {
+        if !sub.get("id").present() { continue }
+        price := numOrZero(sub.get("price"))
+        if price == 0 { continue }
+        period := toLower(sub.text("pricePeriod") != "" ? sub.text("pricePeriod") : "month")
+        monthly := startsWith(period, "hour") ? price * hoursPerMonth() : price
+        subIdStr := sub.text("id")
+        resName := sub.text("name") != "" ? sub.text("name") : subIdStr
+        currency := sub.text("priceCurrency") != "" ? sub.text("priceCurrency") : "USD"
+        var item = Json {
+            date,
+            service: "Redis Cloud Essentials",
+            resourceId: subIdStr,
+            tags: Json {
+                costBasis: "list-price-estimate",
+                resourceType: "Subscription",
+                resourceName: resName
+            },
+            currency,
+            amount: round((monthly / dim) * 1000000) / 1000000
+        }
+        if sub.text("region") != "" { item = item.set("region", jsonValue(sub.text("region"))) }
+        rows.push(item)
+    }
+    return rows
+}
+
+export func fetchRedisCloudCostData(
+    ctx: Json,
+    httpService: HttpHostServices,
+    timeRange: Json,
+    nowMs: number,
+    loadProSubs: () => Json,
+    loadEssSubs: () => Json,
+    loadProPricing: (subId: number) => Json[]
+) Json {
+    var allRows: Json[] = []
+    windows := splitRange(timeRange, maxReportDays())
+    for win in windows {
+        rep := fetchCostReport(ctx, httpService, win, 90000)
+        if !rep.flag("ok") {
+            if !isReportPermissionFailure(rep) {
+                return Json { ok: false, error: rep.text("error") }
+            }
+            today := ymd(nowMs)
+            fromDate := timeRange.text("fromDate")
+            toDate := timeRange.text("toDate")
+            if today < fromDate || today > toDate {
+                return Json {
+                    ok: false,
+                    isSetupError: true,
+                    error: "This Redis Cloud user key cannot generate cost reports. Use a key that belongs to a user with the Owner, Viewer or Billing admin role to collect billed cost."
+                }
+            }
+            proRes := loadProSubs()
+            if !proRes.flag("ok") { return Json { ok: false, error: proRes.text("error") } }
+            essRes := loadEssSubs()
+            if !essRes.flag("ok") { return Json { ok: false, error: essRes.text("error") } }
+            est := estimateDay(proRes.rows("items"), essRes.rows("items"), loadProPricing, today)
+            return Json {
+                ok: true,
+                result: Json { rows: est, degraded: true }
+            }
+        }
+        for row in focusRowsToCostRows(rep.rows("rows"), win) {
+            allRows.push(row)
+        }
+    }
+    return Json { ok: true, result: jsonValue(allRows) }
+}

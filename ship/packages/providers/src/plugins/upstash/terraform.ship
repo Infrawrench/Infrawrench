@@ -1,0 +1,172 @@
+import { jsonValue } from "std/json"
+import { split, trim } from "std/str"
+import {
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList
+} from "@infrawrench/ship-plugin-base"
+import { tRedis, tVector, tSearch, tSchedule, tUrlGroup } from "./constants"
+
+func csvItems(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+export func mapUpstashTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+
+    if typeId == tRedis() {
+        region := fieldString(fields, "region")
+        if region == "" { return jsonValue(null) }
+        reads := csvItems(fieldString(fields, "readRegions"))
+        var attrs = Json {
+            database_name: tfStr(name),
+            region: tfStr("global"),
+            primary_region: tfStr(region),
+            tls: tfBool(true)
+        }
+        if reads.length > 0 {
+            var readItems: Json[] = []
+            for r in reads { readItems.push(tfStr(r)) }
+            attrs = attrs.set("read_regions", tfList(readItems))
+        }
+        if fields.get("eviction").present() {
+            attrs = attrs.set("eviction", tfBool(fields.flag("eviction")))
+        }
+        if fields.get("autoUpgrade").present() {
+            attrs = attrs.set("auto_scale", tfBool(fields.flag("autoUpgrade")))
+        }
+        if fields.get("budget").kind() == "number" {
+            attrs = attrs.set("budget", tfNum(fields.num("budget")))
+        }
+        if fields.flag("prodPack") {
+            attrs = attrs.set("prod_pack", tfBool(true))
+        }
+        var resObj = Json {
+            "type": "upstash_redis_database",
+            name,
+            attributes: attrs
+        }
+        ext := resource.text("externalId")
+        if ext != "" { resObj = resObj.set("importId", jsonValue(ext)) }
+        return Json { resource: resObj }
+    }
+
+    if typeId == tVector() {
+        region := fieldString(fields, "region")
+        similarity := fieldString(fields, "similarity")
+        dimsVal := fields.get("dimensions")
+        if region == "" || similarity == "" || dimsVal.kind() != "number" { return jsonValue(null) }
+        plan := fieldString(fields, "plan") != "" ? fieldString(fields, "plan") : "payg"
+        return Json {
+            resource: Json {
+                "type": "upstash_vector_index",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    region: tfStr(region),
+                    similarity_function: tfStr(similarity),
+                    dimension_count: tfNum(dimsVal.asNum()),
+                    "type": tfStr(plan)
+                },
+                comments: [
+                    "The provider cannot import vector indexes; applying this creates a new index."
+                ]
+            }
+        }
+    }
+
+    if typeId == tSearch() {
+        region := fieldString(fields, "region")
+        if region == "" { return jsonValue(null) }
+        plan := fieldString(fields, "plan") != "" ? fieldString(fields, "plan") : "payg"
+        return Json {
+            resource: Json {
+                "type": "upstash_search",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    region: tfStr(region),
+                    "type": tfStr(plan)
+                },
+                comments: [
+                    "The provider cannot import search indexes; applying this creates a new index."
+                ]
+            }
+        }
+    }
+
+    if typeId == tSchedule() {
+        cron := fieldString(fields, "cron")
+        destination := fieldString(fields, "destination")
+        if cron == "" || destination == "" { return jsonValue(null) }
+        var attrs = Json {
+            cron: tfStr(cron),
+            destination: tfStr(destination)
+        }
+        method := fieldString(fields, "method")
+        if method != "" { attrs = attrs.set("method", tfStr(method)) }
+        if fields.get("retries").kind() == "number" {
+            attrs = attrs.set("retries", tfNum(fields.num("retries")))
+        }
+        cb := fieldString(fields, "callback")
+        if cb != "" { attrs = attrs.set("callback", tfStr(cb)) }
+        ext := resource.text("externalId")
+        resName := "schedule_" + (ext != "" ? ext : name)
+        return Json {
+            resource: Json {
+                "type": "upstash_qstash_schedule_v2",
+                name: resName,
+                attributes: attrs,
+                comments: ["The message body is not synced; add `body` if the schedule sends one."]
+            }
+        }
+    }
+
+    if typeId == tUrlGroup() {
+        endpoints := csvItems(fieldString(fields, "endpoints"))
+        if endpoints.length == 0 { return jsonValue(null) }
+        var epItems: Json[] = []
+        for ep in endpoints { epItems.push(tfStr(ep)) }
+        return Json {
+            resource: Json {
+                "type": "upstash_qstash_topic_v2",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    endpoints: tfList(epItems)
+                }
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func upstashTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "upstash",
+            source: "upstash/upstash",
+            version: "~> 2.1"
+        },
+        providerConfig: Json {
+            email: tfRef("var.upstash_email"),
+            api_key: tfRef("var.upstash_api_key")
+        },
+        variables: [
+            Json { name: "upstash_email", description: "Upstash account email" },
+            Json { name: "upstash_api_key", description: "Upstash Developer API key", sensitive: true }
+        ],
+        supportedResourceTypeIds: [tRedis(), tVector(), tSearch(), tSchedule(), tUrlGroup()]
+    }
+}

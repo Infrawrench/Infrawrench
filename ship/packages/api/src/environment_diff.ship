@@ -1,0 +1,283 @@
+import { bytesOf } from "std/bytes"
+import { Dict, dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { asciiLower, contains, join, lastIndexOf, trim } from "std/str"
+import { jsonColumn } from "./auth"
+
+// Compares two accounts of one provider, such as staging and production:
+// what only one of them has, and what is set up differently in both.
+
+export struct Side {
+    accountId: string,
+    accountName: string,
+    // Rows of `resources`.
+    rows: Json[],
+}
+
+const ENVIRONMENTS = [
+    "prod", "production", "prd", "live", "stg", "stage", "staging", "dev", "devel", "development", "test", "testing", "qa", "uat",
+    "sandbox", "sbx", "preview", "preprod", "demo", "canary", "beta", "alpha", "local"
+]
+
+// Fields that name the thing itself, so always differ between two accounts.
+const NAMING = [
+    "id", "ids", "uuid", "guid", "arn", "arns", "urn", "url", "urls", "uri", "uris", "href", "link", "links", "endpoint", "endpoints",
+    "host", "hostname", "hostnames", "address", "addresses", "ip", "ips", "ipv4", "ipv6", "fqdn", "dns", "etag", "fingerprint",
+    "checksum", "digest", "hash"
+]
+
+const TIMING = ["at", "time", "timestamp", "date", "since", "epoch"]
+
+const UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+const LOWER = "abcdefghijklmnopqrstuvwxyz"
+const DIGITS = "0123456789"
+
+func among(set: string, letter: string) bool { return letter != "" && contains(set, letter) }
+
+// "myDBName-v2" as my, db, name, v2 (or v, 2 with `splitDigits`).
+func wordsIn(text: string, splitDigits: bool) string[] {
+    var out: string[] = []
+    var word = ""
+    var i = 0
+    for i < text.length {
+        letter := text.slice(i, i + 1)
+        before := i > 0 ? text.slice(i - 1, i) : ""
+        after := text.slice(i + 1, i + 2)
+        upper := among(UPPER, letter)
+        digit := among(DIGITS, letter)
+        if !upper && !digit && !among(LOWER, letter) {
+            if word != "" { out.push(word) }
+            word = ""
+            i = i + 1
+            continue
+        }
+        var starts = upper && (among(LOWER, before) || among(DIGITS, before) || (among(UPPER, before) && among(LOWER, after)))
+        if splitDigits && before != "" && digit != among(DIGITS, before) { starts = true }
+        if starts && word != "" {
+            out.push(word)
+            word = ""
+        }
+        word = word + asciiLower(letter)
+        i = i + 1
+    }
+    if word != "" { out.push(word) }
+    return out
+}
+
+func plainName(name: string, tokens: string[]) string {
+    all := wordsIn(name, true)
+    var kept: string[] = []
+    for word in all { if !includes(tokens, word) { kept.push(word) } }
+    return join(kept.length > 0 ? kept : all, "-")
+}
+
+struct Slot {
+    id: string,
+    key: string,
+    row: Json,
+}
+
+func slotsOf(rows: Json[], tokens: string[]) Slot[] {
+    var keys: string[] = []
+    groups := dict<Json[]>()
+    var none: Json[] = []
+    for row in rows {
+        key := row.text("resource_type_id") + bytesOf([0]).text() + plainName(row.text("display_name"), tokens)
+        if !groups.has(key) { keys.push(key) }
+        var next: Json[] = []
+        for member in groups.getOr(key, none) { next.push(member) }
+        next.push(row)
+        groups.put(key, next)
+    }
+    var out: Slot[] = []
+    for key in keys {
+        members := sorted(groups.getOr(key, none), (x: Json, y: Json) => {
+            byName := compareLabels(x.text("display_name"), y.text("display_name"))
+            if byName != 0 { return byName }
+            byOutside := compareLabels(x.text("external_id"), y.text("external_id"))
+            return byOutside != 0 ? byOutside : compareLabels(x.text("id"), y.text("id"))
+        })
+        for i, row := range members { out.push(Slot { id: key + "#" + i, key, row }) }
+    }
+    return out
+}
+
+func refOf(side: Side, row: Json) Json {
+    outside := row.get("external_id")
+    return Json { resourceId: row.text("id"), accountId: side.accountId, displayName: row.text("display_name"), externalId: outside.present() ? outside : jsonValue(null) }
+}
+
+func isMoment(value: Json) bool {
+    return value.kind() == "string" && testPattern("^\\d{4}-\\d{2}-\\d{2}([T ]\\d{2}:\\d{2}(:\\d{2})?(\\.\\d+)?(Z|[+-]\\d{2}:?\\d{2})?)?$", "", trim(value.asText()))
+}
+
+func isItself(value: Json, ref: Json) bool {
+    return value.kind() == "string" && (value.asText() == ref.text("resourceId") || (ref.get("externalId").present() && value.asText() == ref.text("externalId")))
+}
+
+// Whether a difference only says that these are two different things.
+func saysNothing(change: Json, a: Json, b: Json) bool {
+    field := change.text("field")
+    words := wordsIn(field.slice(lastIndexOf(field, ".") + 1, field.length), false)
+    last := words.length > 0 ? words[words.length - 1] : ""
+    was := change.get("a")
+    now := change.get("b")
+    if includes(NAMING, last) || (isMoment(was) && isMoment(now)) { return true }
+    if includes(TIMING, last) && was.kind() == "number" && now.kind() == "number" { return true }
+    return isItself(was, a) && isItself(now, b)
+}
+
+func changesIn(before: Json, after: Json, prefix: string) Json[] {
+    var out: Json[] = []
+    if after.kind() != "object" { return out }
+    for key in after.keys() {
+        was := before.kind() == "object" ? before.get(key) : Json {}.get(key)
+        now := after.get(key)
+        if was.exists() && was.equivalent(now) { continue }
+        out.push(Json { field: prefix + key, a: was.exists() ? was : jsonValue(null), b: now })
+    }
+    return out
+}
+
+func ofType(rows: Json[], typeId: string) Json[] {
+    if typeId == "" { return rows }
+    var out: Json[] = []
+    for row in rows { if row.text("resource_type_id") == typeId { out.push(row) } }
+    return out
+}
+
+func rankOf(entry: Json) number { return entry.text("status") == "only-in-a" ? 0 : entry.text("status") == "only-in-b" ? 1 : 2 }
+
+func labelOf(entry: Json) string { return entry.get("a").present() ? entry.get("a").text("displayName") : entry.get("b").text("displayName") }
+
+// `names` holds the display names of the provider's resource types.
+export func compareSides(a: Side, b: Side, names: Dict<string>, typeId: string, withIdentity: bool) Json {
+    rowsA := ofType(a.rows, typeId)
+    rowsB := ofType(b.rows, typeId)
+    var tokens: string[] = []
+    for word in ENVIRONMENTS { tokens.push(word) }
+    for word in wordsIn(a.accountName, true) { tokens.push(word) }
+    for word in wordsIn(b.accountName, true) { tokens.push(word) }
+    slotsA := slotsOf(rowsA, tokens)
+    slotsB := slotsOf(rowsB, tokens)
+    inA := dict<Json>()
+    inB := dict<Json>()
+    for slot in slotsA { inA.put(slot.id, slot.row) }
+    for slot in slotsB { inB.put(slot.id, slot.row) }
+
+    var entries: Json[] = []
+    var hidden = 0
+    var none: Json[] = []
+    differing := dict<bool>()
+    entryOf := (slot: Slot, status: string, refA: Json, refB: Json, changes: Json[], suppressedCount: number) => {
+        kind := slot.row.text("resource_type_id")
+        return Json { key: slot.key, resourceTypeId: kind, resourceTypeName: names.getOr(kind, kind), status, a: refA, b: refB, changes, suppressedCount }
+    }
+    for slot in slotsB {
+        refB := refOf(b, slot.row)
+        if !inA.has(slot.id) {
+            entries.push(entryOf(slot, "only-in-b", jsonValue(null), refB, none, 0))
+            continue
+        }
+        before := inA.getOr(slot.id, Json {})
+        refA := refOf(a, before)
+        var changes: Json[] = []
+        var suppressed = 0
+        for part in [changesIn(jsonColumn(before, "fields_json"), jsonColumn(slot.row, "fields_json"), ""), changesIn(jsonColumn(before, "outputs_json"), jsonColumn(slot.row, "outputs_json"), "outputs.")] {
+            for change in part {
+                if change.text("field") == "displayName" { continue }
+                if !withIdentity && saysNothing(change, refA, refB) { suppressed = suppressed + 1 } else { changes.push(change) }
+            }
+        }
+        hidden = hidden + suppressed
+        if changes.length == 0 { continue }
+        differing.put(slot.id, true)
+        entries.push(entryOf(slot, "changed", refA, refB, changes, suppressed))
+    }
+    for slot in slotsA {
+        if !inB.has(slot.id) { entries.push(entryOf(slot, "only-in-a", refOf(a, slot.row), jsonValue(null), none, 0)) }
+    }
+    entries = sorted(entries, (x: Json, y: Json) => {
+        byType := compareLabels(x.text("resourceTypeName"), y.text("resourceTypeName"))
+        if byType != 0 { return byType }
+        return rankOf(x) != rankOf(y) ? rankOf(x) - rankOf(y) : compareLabels(labelOf(x), labelOf(y))
+    })
+
+    // Counts by type and outcome, e.g. "server/changed".
+    counts := dict<number>()
+    var kinds: string[] = []
+    add := (kind: string, what: string) => {
+        if !includes(kinds, kind) { kinds.push(kind) }
+        counts.put(kind + "/" + what, counts.getOr(kind + "/" + what, 0) + 1)
+    }
+    for slot in slotsA { add(slot.row.text("resource_type_id"), "a") }
+    for slot in slotsB { add(slot.row.text("resource_type_id"), "b") }
+    for entry in entries { add(entry.text("resourceTypeId"), entry.text("status")) }
+    for slot in slotsA { if inB.has(slot.id) && !differing.has(slot.id) { add(slot.row.text("resource_type_id"), "identical") } }
+
+    var types: Json[] = []
+    var onlyInA = 0
+    var onlyInB = 0
+    var changed = 0
+    var identical = 0
+    var typesOnlyInA = 0
+    var typesOnlyInB = 0
+    for kind in kinds {
+        countA := counts.getOr(kind + "/a", 0)
+        countB := counts.getOr(kind + "/b", 0)
+        one := Json {
+            resourceTypeId: kind, resourceTypeName: names.getOr(kind, kind), countA, countB, delta: countB - countA,
+            onlyInA: counts.getOr(kind + "/only-in-a", 0), onlyInB: counts.getOr(kind + "/only-in-b", 0),
+            changed: counts.getOr(kind + "/changed", 0), identical: counts.getOr(kind + "/identical", 0),
+            missingFrom: countA == 0 ? jsonValue("a") : countB == 0 ? jsonValue("b") : jsonValue(null)
+        }
+        types.push(one)
+        onlyInA = onlyInA + one.num("onlyInA")
+        onlyInB = onlyInB + one.num("onlyInB")
+        changed = changed + one.num("changed")
+        identical = identical + one.num("identical")
+        if countB == 0 { typesOnlyInA = typesOnlyInA + 1 }
+        if countA == 0 { typesOnlyInB = typesOnlyInB + 1 }
+    }
+    differences := (one: Json) => one.num("onlyInA") + one.num("onlyInB") + one.num("changed")
+    types = sorted(types, (x: Json, y: Json) => {
+        most := differences(y) - differences(x)
+        return most != 0 ? most : compareLabels(x.text("resourceTypeName"), y.text("resourceTypeName"))
+    })
+    return Json {
+        a: Json { accountId: a.accountId, accountName: a.accountName, resourceCount: rowsA.length },
+        b: Json { accountId: b.accountId, accountName: b.accountName, resourceCount: rowsB.length },
+        types, entries,
+        totals: Json { onlyInA, onlyInB, changed, identical, typesOnlyInA, typesOnlyInB, suppressedFieldChanges: hidden },
+        unavailableTypes: none, includeIdentityFields: withIdentity
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func row(id: string, name: string, fields: Json) Json {
+        return Json { id, resource_type_id: "server", display_name: name, external_id: "x-" + id, fields_json: fields, outputs_json: Json {} }
+    }
+
+    [test]
+    func names_are_cut_into_words() {
+        assertEq(join(wordsIn("myDBName-v2", false), " "), "my db name v2")
+        assertEq(join(wordsIn("myDBName-v2", true), " "), "my db name v 2")
+        assertEq(plainName("api-prod-1", ["prod"]), "api-1")
+        assertEq(plainName("prod", ["prod"]), "prod")
+    }
+
+    [test]
+    func the_same_thing_in_two_environments_is_paired() {
+        a := Side { accountId: "a", accountName: "Staging", rows: [row("1", "api-staging", Json { size: "s", publicIp: "1.1.1.1", seenAt: 5 }), row("2", "old", Json {})] }
+        b := Side { accountId: "b", accountName: "Production", rows: [row("3", "api-production", Json { size: "l", publicIp: "2.2.2.2", seenAt: 6 })] }
+        found := compareSides(a, b, dict<string>(), "", false)
+        assertEq(found.get("totals").encode(), "{\"onlyInA\":1,\"onlyInB\":0,\"changed\":1,\"identical\":0,\"typesOnlyInA\":0,\"typesOnlyInB\":0,\"suppressedFieldChanges\":2}")
+        assertEq(found.rows("entries")[1].get("changes").encode(), "[{\"field\":\"size\",\"a\":\"s\",\"b\":\"l\"}]")
+        assertEq(compareSides(a, b, dict<string>(), "", true).rows("entries")[1].rows("changes").length, 3)
+    }
+}

@@ -1,0 +1,150 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { openExternalUrl } from "std/app"
+import { toLower } from "std/str"
+import { QuotaGroup, QuotaColumns, loadFeed, groupsFor, quotaContext } from "./model"
+import { tone, Meter, Amount, Badges, RiskFilter, FeedError } from "./Shared"
+import { Runway } from "./Runway"
+
+func Coverage(notes: string[]) {
+    return (
+        <div class="mt-4 flex flex-col gap-2 text-xs">
+            {notes.map((note) => (
+                <div class="flex gap-1 flex-wrap items-center">
+                    {jsonField(note,"failure") == "true" ? (
+                        <span class="text-danger whitespace-normal" role="alert">{jsonField(note,"text")}</span>
+                    ) : (<span class="text-on-surface-faint whitespace-normal">{jsonField(note,"text")}</span>)}
+                    {jsonField(note,"url") != "" ? (
+                        <button class="underline text-danger" onClick={() => { openExternalUrl(jsonField(note,"url")) }}>{jsonField(note,"label")}</button>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+func Grouping(mode: string, change: (value: string) => void) {
+    names := ["Account","Service","Severity"]
+    return (
+        <div role="group" ariaLabel="Group quotas by" class="flex items-center gap-1 text-xs">
+            <span class="text-on-surface-faint mr-1">Group by</span>
+            <div class="flex rounded-lg border border-border overflow-hidden">
+                {names.map((name) => (
+                    <button ariaPressed={mode == toLower(name)} class={"px-2.5 py-1 " + (mode == toLower(name) ? "bg-surface-overlay text-on-surface" : "text-on-surface-tertiary hover:text-on-surface-secondary")}
+                        onClick={() => { change(toLower(name)) }}>{name}</button>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+func Reading(row: string, widths: QuotaColumns, group: string, marker: string, threshold: number, last: bool) {
+    status := jsonField(row,"status")
+    url := jsonField(row,"url")
+    action := jsonField(row,"action")
+    region := jsonField(row,"region")
+    return (
+        <div role="row" class={"flex items-center py-2.5 shrink-0 " + (last ? "" : "border-b border-border")}>
+            <div class="px-4 shrink-0 flex flex-col items-start" pixelWidth={widths.name}>
+                <span class="text-sm font-medium text-on-surface whitespace-normal" pixelWidth={region == "" ? widths.name - 32 : widths.name - 63}>{jsonField(row,"name")}</span>
+                {region != "" ? (<span class="rounded-md border border-border px-2 py-0.5 text-[11px] leading-[14px] text-on-surface-tertiary">{region}</span>) : null}
+            </div>
+            <div class="px-3 flex shrink-0" pixelWidth={widths.context}>
+                <span class="text-xs text-on-surface-tertiary">{quotaContext(row,group)}</span>
+            </div>
+            <Meter row={row} marker={marker} threshold={threshold} />
+            <Amount row={row} width={widths.amount} />
+            <div class="flex justify-end px-3 shrink-0" pixelWidth={widths.percent}>
+                <span class={"text-sm tabular-nums font-medium " + tone(status)}>{jsonField(row,"percent")}</span>
+            </div>
+            <div class="flex justify-end px-3 shrink-0" pixelWidth={widths.trend}>
+                <span title={jsonField(row,"hint")} class={"text-xs " + (jsonField(row,"predicted") == "true" ? tone(status) : "text-on-surface-faint")}>{jsonField(row,"trend")}</span>
+            </div>
+            <div class="flex justify-end px-4 shrink-0" pixelWidth={widths.action}>
+                {url != "" ? (
+                    <button class="text-[11px] text-on-surface-tertiary underline hover:text-on-surface-secondary" onClick={() => { openExternalUrl(url) }}>{action}</button>
+                ) : action != "" ? (
+                    <span class="text-[11px] text-on-surface-faint" title="The provider doesn't allow increases for this quota; the workload has to change instead.">{action}</span>
+                ) : null}
+            </div>
+        </div>
+    )
+}
+
+func Group(item: QuotaGroup, mode: string, marker: string, threshold: number) {
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <div class="flex items-baseline justify-between gap-3">
+                <div class="flex items-baseline text-sm gap-2">
+                    <h2 class="text-sm font-medium text-on-surface">{item.title}</h2>
+                    {item.subtitle != "" ? (<span class="text-on-surface-tertiary">{item.subtitle}</span>) : null}
+                </div>
+                <span class="text-xs text-on-surface-faint">{item.count}</span>
+            </div>
+            <div role="table" class="flex flex-col border border-border rounded-xl overflow-x-auto">
+                {item.rows.map((row,i) => (
+                    <Reading row={row} widths={item.widths} group={mode} marker={marker} threshold={threshold} last={i == item.rows.length - 1} />
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func QuotasPanel(org: string, token: string, workspace: number, open: (row: string) => void) {
+    var scope = ""
+    var mode = "account"
+    var risk = false
+    var view = ""
+    var issue = ""
+    context := org + "/" + workspace
+    if org == "" || token == "" {
+        return (<div class="p-6 text-sm text-on-surface-faint">The quota radar requires cloud mode: sign in to sync.</div>)
+    }
+    if scope != context {
+        scope = context
+        mode = "account"
+        risk = false
+        view = ""
+        issue = ""
+        spawn (() => {
+            data := loadFeed(org,token,false)
+            if scope != context { return }
+            issue = jsonField(data,"error")
+            if issue == "" { view = data }
+        })()
+    }
+    notes := jsonSubArray(view,"notes")
+    groups := groupsFor(view,mode,risk)
+    marker := jsonField(view,"marker")
+    threshold := parseNumber(jsonField(view,"threshold"))
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col p-6">
+            <h1 class="text-xl font-semibold mb-1">Quotas</h1>
+            <p class="text-sm text-on-surface-muted mb-6 whitespace-normal">{"How close each account is to its provider's limits. Usage and limits come from the provider, so approved increases are included."}</p>
+            {issue != "" ? (<FeedError runway={false} issue={issue} retry={() => { scope = "" }} />) :
+             view == "" ? (<p class="text-sm text-on-surface-faint" role="status">Reading collected quotas…</p>) : (
+                <div class="flex flex-col shrink-0">
+                    <Badges view={view} />
+                    {notes.length > 0 ? (<Coverage notes={notes} />) : null}
+                    {jsonSubArray(view,"rows").length == 0 ? (
+                        <p class="mt-4 text-sm text-on-surface-faint whitespace-normal">No quota readings yet. Quotas are collected a few times a day from AWS, GCP, DigitalOcean and Kubernetes. Providers without a quota API show nothing.</p>
+                    ) : (
+                        <div class="flex flex-col gap-4 mt-4">
+                            <div class="flex flex-wrap items-center justify-between gap-3">
+                                <Grouping mode={mode} change={(value: string) => { mode = value }} />
+                                <RiskFilter active={risk} toggle={() => { risk = !risk }} />
+                            </div>
+                            {groups.length == 0 ? (<p class="text-sm text-on-surface-faint">{jsonField(view,"empty")}</p>) : (
+                                <div class="flex flex-col gap-4">
+                                    {groups.map((item) => (<Group item={item} mode={mode} marker={marker} threshold={threshold} />))}
+                                </div>
+                            )}
+                            <p class="text-xs text-on-surface-faint whitespace-normal">{jsonField(view,"note")}</p>
+                        </div>
+                    )}
+                </div>
+            )}
+            <Runway org={org} token={token} context={context} open={open} />
+        </div>
+    )
+}

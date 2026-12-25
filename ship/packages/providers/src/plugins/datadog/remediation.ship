@@ -1,0 +1,40 @@
+import { startsWith } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { shellQuote, remediationField } from "@infrawrench/ship-plugin-base"
+
+func metricUrl(apiUrl: string, metric: string, suffix: string) string {
+    return shellQuote(apiUrl + "/api/v2/metrics/" + encodeUrlComponent(metric) + "/" + suffix)
+}
+
+export func datadogRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" || finding.text("idleRuleId") != "unused-custom-metric" {
+        return []
+    }
+    resource := finding.get("resource")
+    metric := resource.text("externalId")
+    apiUrl := remediationField(resource.get("fields"), "apiUrl")
+    if metric == "" || !startsWith(apiUrl, "https://") {
+        return []
+    }
+    headers := "-H \"DD-API-KEY: $DD_API_KEY\" -H \"DD-APPLICATION-KEY: $DD_APP_KEY\""
+    placeholders := [
+        Json { name: "DD_API_KEY", description: "A Datadog API key for this organization" },
+        Json { name: "DD_APP_KEY", description: "A Datadog application key with the metrics_read scope" }
+    ]
+    return [
+        Json {
+            tool: "curl",
+            command: "curl -sS " + metricUrl(apiUrl, metric, "assets") + " " + headers,
+            description: "Lists the dashboards, monitors, notebooks and SLOs that use the metric; an empty list confirms the finding.",
+            destructive: false,
+            placeholders
+        },
+        Json {
+            tool: "curl",
+            command: "curl -sS " + metricUrl(apiUrl, metric, "volumes") + " " + headers,
+            description: "Shows how many series it indexes and ingests. Stop submitting it where it is emitted, or narrow its tags in Metrics Summary (Metrics without Limits), to stop the charge.",
+            destructive: false,
+            placeholders
+        }
+    ]
+}

@@ -1,0 +1,218 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { jsonValue, readJson } from "std/json"
+import { trim, len, substring, indexOf, startsWith, trimEndChars } from "std/str"
+import { resolveUrl } from "std/url"
+import { isoMillis } from "std/time"
+import { finite } from "std/math"
+import { findMatches } from "std/regex"
+import {
+    appendQuery,
+    requireListPage,
+    listTruncatedError,
+    followableLink
+} from "@infrawrench/ship-plugin-base"
+
+const VENDOR = "Sentry"
+const DEFAULT_PAGE_SIZE = 100
+const DEFAULT_MAX_PAGES = 500
+
+export func isPermissionError(status: number) bool {
+    return status == 401 || status == 403
+}
+
+export func errorDetail(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" && parsed.get("detail").kind() == "string" {
+        return parsed.text("detail")
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+export func apiRoot(ctx: Json) string {
+    return trimEndChars(ctx.get("instance").text("apiUrl"), "/") + "/api/0"
+}
+
+func failedPath(pathOrUrl: string, isFullUrl: bool) string {
+    if !isFullUrl { return pathOrUrl }
+    if startsWith(pathOrUrl, "http") {
+        parsed := resolveUrl(pathOrUrl, "")
+        if parsed.kind() == "object" && parsed.text("path") != "" {
+            return parsed.text("path")
+        }
+    }
+    return pathOrUrl
+}
+
+// Parse Sentry's RFC 8288 Link header: returns the next page URL when rel="next" and results="true".
+export func nextPageUrl(linkHeader: string) string {
+    if trim(linkHeader) == "" { return "" }
+    entries := findMatches("<([^>]+)>([^,]*)", "", linkHeader).list()
+    for entry in entries {
+        caps := entry.list()
+        if caps.length < 3 { continue }
+        url := trim(caps[1].asText())
+        paramsStr := caps[2].asText()
+        var relVal = ""
+        var resultsVal = ""
+        pMatches := findMatches(";\\s*([a-zA-Z0-9_-]+)\\s*=\\s*(?:\"([^\"]*)\"|([^;\\s]+))", "", paramsStr).list()
+        for pm in pMatches {
+            pc := pm.list()
+            if pc.length < 4 { continue }
+            pKey := pc[1].asText()
+            pVal := pc[2].present() && pc[2].asText() != "" ? pc[2].asText() : pc[3].asText()
+            if pKey == "rel" { relVal = pVal }
+            if pKey == "results" { resultsVal = pVal }
+        }
+        if relVal == "next" && resultsVal == "true" {
+            return url
+        }
+    }
+    return ""
+}
+
+export func resolveSentryLink(link: string, root: string, selfHosted: bool) string {
+    parsed := resolveUrl(link, root + "/")
+    if parsed.kind() != "object" { return link }
+    pPath := parsed.text("path")
+    at := indexOf(pPath, "/api/0/")
+    if selfHosted && at >= 0 {
+        q := parsed.text("query")
+        suffix := substring(pPath, at + 6, len(pPath))
+        return root + suffix + (q != "" ? "?" + q : "")
+    }
+    return parsed.text("href")
+}
+
+export func sentryRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    pathOrUrl: string,
+    query: Json,
+    body: Json,
+    isFullUrl: bool
+) Json {
+    url := isFullUrl ? pathOrUrl : apiRoot(ctx) + appendQuery(pathOrUrl, query)
+    errPath := failedPath(pathOrUrl, isFullUrl)
+    hasBody := body.exists() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+
+    var reqOpts = Json {
+        vendor: VENDOR,
+        url,
+        errorPath: errPath,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + ctx.text("token")
+        },
+        contentType: "with-body",
+        responseAs: "text"
+    }
+    if hasBody {
+        reqOpts = reqOpts.set("body", jsonValue(encodedBody))
+    }
+    if ctx.text("caCert") != "" {
+        reqOpts = reqOpts.set("caCert", jsonValue(ctx.text("caCert")))
+    }
+
+    res := typedRestRequest(reqOpts, httpService)
+    status := res.num("status")
+    headers := res.get("headers")
+    if !res.flag("ok") {
+        rawErr := res.text("error")
+        prefix := VENDOR + " API error " + status + " for " + errPath + ": "
+        rawBody := startsWith(rawErr, prefix) ? substring(rawErr, len(prefix), len(rawErr)) : rawErr
+        msg := VENDOR + " API error " + status + " for " + errPath + ": " + errorDetail(rawBody)
+        return Json { ok: false, status, headers, body: null, url, error: msg }
+    }
+
+    rawText := res.text("body")
+    if rawText == "" {
+        return Json { ok: true, status, headers, body: null, url, error: "" }
+    }
+    parsed := readJson(rawText)
+    if parsed.exists() {
+        return Json { ok: true, status, headers, body: parsed, url, error: "" }
+    }
+    return Json { ok: true, status, headers, body: rawText, url, error: "" }
+}
+
+export func sentryGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return sentryRequest(ctx, httpService, "GET", path, query, jsonValue(null), false)
+}
+
+export func sentryPost(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return sentryRequest(ctx, httpService, "POST", path, query, body, false)
+}
+
+export func sentryPut(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return sentryRequest(ctx, httpService, "PUT", path, query, body, false)
+}
+
+export func sentryDelete(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return sentryRequest(ctx, httpService, "DELETE", path, query, jsonValue(null), false)
+}
+
+export func sentryGetAll(ctx: Json, httpService: HttpHostServices, path: string, query: Json, opts: Json) Json {
+    maxPages := opts.kind() == "object" && opts.num("maxPages") > 0 ? opts.num("maxPages") : DEFAULT_MAX_PAGES
+    partial := opts.kind() == "object" && opts.flag("partial")
+    stopBeforeMs := opts.kind() == "object" && opts.get("stopBeforeMs").kind() == "number" ? opts.num("stopBeforeMs") : 0
+    stopDateField := opts.kind() == "object" ? opts.text("stopDateField") : ""
+
+    root := apiRoot(ctx)
+    selfHosted := ctx.get("instance").flag("selfHosted")
+    allowedDomains := selfHosted ? [] : ["sentry.io"]
+
+    var initQuery = query.kind() == "object" ? query : Json {}
+    if !initQuery.get("per_page").present() {
+        initQuery = initQuery.set("per_page", jsonValue(DEFAULT_PAGE_SIZE))
+    }
+
+    var all: Json[] = []
+    var currentUrl = root + appendQuery(path, initQuery)
+    var page = 0
+    for page < maxPages {
+        res := sentryRequest(ctx, httpService, "GET", currentUrl, Json {}, jsonValue(null), true)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        checked := requireListPage(res.get("body"), VENDOR, path, "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: checked.text("error"), incompleteList: true }
+        }
+        batch := checked.rows("items")
+        for row in batch {
+            all.push(row)
+        }
+        if stopDateField != "" && stopBeforeMs > 0 && batch.length > 0 {
+            oldestStr := batch[batch.length - 1].text(stopDateField)
+            if oldestStr != "" {
+                oldestMs := isoMillis(oldestStr)
+                if finite(oldestMs) && oldestMs < stopBeforeMs {
+                    return Json { ok: true, status: 200, items: all, error: "" }
+                }
+            }
+        }
+        nextRaw := nextPageUrl(res.get("headers").text("link"))
+        if nextRaw == "" {
+            return Json { ok: true, status: 200, items: all, error: "" }
+        }
+        page = page + 1
+        if page >= maxPages {
+            if partial {
+                return Json { ok: true, status: 200, items: all, error: "" }
+            }
+            truncJs := listTruncatedError(VENDOR, path, all.length, maxPages, 0)
+            return Json { ok: false, status: 0, items: [], error: truncJs.errorMessage(), incompleteList: true }
+        }
+        resolvedNext := resolveSentryLink(nextRaw, root, selfHosted)
+        linkCheck := followableLink(resolvedNext, currentUrl, VENDOR, path, allowedDomains)
+        if !linkCheck.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: linkCheck.text("error"), incompleteList: true }
+        }
+        currentUrl = linkCheck.text("url")
+    }
+    return Json { ok: true, status: 200, items: all, error: "" }
+}

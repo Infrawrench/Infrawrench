@@ -1,0 +1,80 @@
+import { fromBase64, utf8 } from "std/bytes"
+import { createFile, fileInfo, platform, readBytes, fileExists, homeDir } from "std/fs"
+import { execFile } from "std/process"
+import { contains, lastIndexOf, len, split, startsWith, substring } from "std/str"
+
+// Choosing and saving files of this computer, for the desktop app.
+
+const LARGEST = 268435456
+
+func nameOf(path: string) string { return substring(path, lastIndexOf(path, "/") + 1, len(path)) }
+
+const CHOOSER = "try\nset chosen to choose file with prompt \"Choose files to upload\" with multiple selections allowed\nset out to \"\"\nrepeat with f in chosen\nset out to out & POSIX path of f & linefeed\nend repeat\nreturn out\non error number -128\nreturn \"\"\nend try"
+
+[host]
+export func pickLocalFiles(_input: Json) Json {
+    var files: Json[] = []
+    if platform() != "darwin" { return Json { files, "error": "Choosing files is only available in the macOS app and in the browser." } }
+    chosen := execFile("/usr/bin/osascript", ["-e", CHOOSER], utf8(""), Json { env: Json { HOME: homeDir() }, timeout: 600000, maxBuffer: 1048576 })
+    if !chosen.present() { return Json { files, "error": "Could not open the file chooser." } }
+    for line in split(chosen.text(), "\n") {
+        if startsWith(line, "/") { files.push(Json { path: line, name: nameOf(line) }) }
+    }
+    return Json { files }
+}
+
+[host]
+export func readLocalFile(input: Json) Json {
+    path := input.text("path")
+    info := fileInfo(path)
+    if info.size > LARGEST { return Json { "error": "The file is larger than 256 MB." } }
+    data := readBytes(path, LARGEST)
+    return data.present() ? Json { data: data.base64() } : Json { "error": "Could not read " + nameOf(path) }
+}
+
+// "report.txt", then "report 2.txt": a download never replaces a file.
+export func freeName(name: string, taken: (name: string) => bool) string {
+    dot := lastIndexOf(name, ".")
+    stem := dot > 0 ? substring(name, 0, dot) : name
+    ending := dot > 0 ? substring(name, dot, len(name)) : ""
+    for i := 1; i < 1000; i++ {
+        candidate := i == 1 ? name : stem + " " + i + ending
+        if !taken(candidate) { return candidate }
+    }
+    return ""
+}
+
+[host]
+export func saveLocalFile(input: Json) Json {
+    folder := homeDir() + "/Downloads"
+    asked := input.text("name")
+    if asked == "" || contains(asked, "/") || contains(asked, "\u0000") || asked == "." || asked == ".." { return Json { "error": "That file name cannot be saved." } }
+    name := freeName(asked, (candidate: string) => fileExists(folder + "/" + candidate))
+    data := input.text("data") == "" ? utf8("") : fromBase64(input.text("data"))
+    if name == "" || !data.present() || !createFile(folder + "/" + name, data, false) { return Json { "error": "Could not save the download." } }
+    return Json { path: folder + "/" + name }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { includes } from "std/collections"
+    import { tempFolder } from "std/fs"
+
+    [test]
+    func a_chosen_file_is_read() {
+        folder := tempFolder("iw-files-")
+        _made := createFile(folder.path() + "/a.yaml", utf8("a: 1"), false)
+        assertEq(fromBase64(readLocalFile(Json { path: folder.path() + "/a.yaml" }).text("data")).text(), "a: 1")
+        assertEq(readLocalFile(Json { path: folder.path() + "/b" }).text("error"), "Could not read b")
+        folder.close()
+    }
+
+    [test]
+    func a_download_never_replaces_a_file() {
+        there := ["a.txt", "a 2.txt", ".env"]
+        assertEq(freeName("a.txt", (name: string) => includes(there, name)), "a 3.txt")
+        assertEq(freeName("b.tar.gz", (name: string) => includes(there, name)), "b.tar.gz")
+        assertEq(freeName(".env", (name: string) => includes(there, name)), ".env 2")
+    }
+}

@@ -863,3 +863,18 @@ export function describeVirtualTagRule(
   }
   return `${scope} → ${output}${bounds(rule)}`;
 }
+
+/** Every value a virtual tag can produce that the definition or its last run names. */
+export function virtualTagValues(tag: VirtualTag | undefined): string[] {
+  if (!tag) return [];
+  const values = new Set<string>();
+  if (tag.defaultValue) values.add(tag.defaultValue);
+  for (const rule of tag.rules) {
+    if (rule.kind === "value" && rule.value) values.add(rule.value);
+    for (const a of rule.allocations) if (a.value) values.add(a.value);
+  }
+  for (const c of tag.status.stats?.currencies ?? []) {
+    for (const v of c.topValues) values.add(v.value);
+  }
+  return [...values].sort((a, b) => a.localeCompare(b));
+}

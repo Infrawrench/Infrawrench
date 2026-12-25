@@ -1,0 +1,20 @@
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusFeedDeclaration() Json {
+    return Json {
+        url: "https://voyageai-status.statuspage.io/api/v2/incidents/unresolved.json",
+        format: "statuspage-v2",
+        statusPageUrl: "https://voyageai-status.statuspage.io"
+    }
+}
+
+func mapComponent(name: string) Json {
+    if testPattern("dashboard", "i", name) { return jsonValue(null) }
+    return Json { services: [name], providerWide: true }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, "https://voyageai-status.statuspage.io", mapComponent)
+}

@@ -1,0 +1,126 @@
+// Which addresses are probed, and when. Addresses come from synced resources
+// or are added by hand; each is probed once a day.
+import { dict } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { min } from "std/math"
+import { substring, len } from "std/str"
+import { uuid } from "std/crypto"
+import { currentUnixSec, isoAt } from "./auth"
+import { endpointTargets, targetKey } from "./crypto_inventory"
+import { probeEndpoint } from "./crypto_probe"
+import { findRow, rowsOrLog } from "./found"
+import { inventory, orNull } from "./inventory"
+import { isTrue } from "./team"
+import { ApiServices } from "./types"
+
+const MOST_FOUND = 500
+const MOST_A_DAY = 300
+
+func resourceColumns(refs: Json[]) Json[] {
+    first := refs.length > 0 ? refs[0] : Json {}
+    return [orNull(first.text("pluginId")), orNull(first.text("accountId")), orNull(first.text("resourceTypeId")), orNull(first.text("resourceId")), orNull(first.text("field")), refs.length > 0 ? jsonValue(first.text("displayName")) : jsonValue(null), jsonValue(refs.length)]
+}
+
+// Brings the list of found endpoints in line with what is synced.
+export func discoverEndpoints(services: ApiServices, orgId: string) void {
+    db := services.db
+    now := jsonValue(isoAt(currentUnixSec(services)))
+    existing := rowsOrLog(db, "[crypto]", "SELECT * FROM crypto_endpoints WHERE organization_id = $1", [jsonValue(orgId)])
+    wanted := dict<Json>()
+    for t in endpointTargets(db, orgId, inventory(services, orgId)) { wanted.put(targetKey(t.text("host"), t.num("port"), t.text("protocol")), t) }
+    listed := dict<bool>()
+    var kept = 0
+    var omitted = 0
+    for row in existing {
+        key := targetKey(row.text("host"), row.num("port"), row.text("protocol"))
+        listed.put(key, true)
+        if row.text("origin") != "discovered" { continue }
+        if !wanted.has(key) {
+            _gone := rowsOrLog(db, "[crypto]", "DELETE FROM crypto_endpoints WHERE id = $1 AND organization_id = $2 AND origin = 'discovered' RETURNING id", [row.get("id"), jsonValue(orgId)])
+            continue
+        }
+        kept = kept + 1
+        args := resourceColumns(wanted.getOr(key, Json {}).rows("resources"))
+        held := [row.get("resource_plugin_id"), row.get("resource_account_id"), row.get("resource_type_id"), row.get("resource_id"), row.get("resource_field"), row.get("resource_name"), jsonValue(row.num("resource_count"))]
+        if jsonValue(args).encode() == jsonValue(held).encode() { continue }
+        _changed := rowsOrLog(db, "[crypto]", "UPDATE crypto_endpoints SET resource_plugin_id = $1, resource_account_id = $2, resource_type_id = $3, resource_id = $4, resource_field = $5, resource_name = $6, resource_count = $7, updated_at = $8 WHERE id = $9 AND origin = 'discovered' RETURNING id", [args[0], args[1], args[2], args[3], args[4], args[5], args[6], now, row.get("id")])
+    }
+    for key in wanted.keys() {
+        if listed.has(key) { continue }
+        if kept >= MOST_FOUND {
+            omitted = omitted + 1
+            continue
+        }
+        kept = kept + 1
+        t := wanted.getOr(key, Json {})
+        args := resourceColumns(t.rows("resources"))
+        _added := rowsOrLog(db, "[crypto]", "INSERT INTO crypto_endpoints (id, organization_id, origin, host, port, protocol, resource_plugin_id, resource_account_id, resource_type_id, resource_id, resource_field, resource_name, resource_count) VALUES ($1, $2, 'discovered', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING RETURNING id", [jsonValue(uuid()), jsonValue(orgId), t.get("host"), t.get("port"), t.get("protocol"), args[0], args[1], args[2], args[3], args[4], args[5], args[6]])
+    }
+    _counted := rowsOrLog(db, "[crypto]", "INSERT INTO crypto_settings (organization_id, discovered_omitted) VALUES ($1, $2) ON CONFLICT (organization_id) DO UPDATE SET discovered_omitted = excluded.discovered_omitted RETURNING organization_id", [jsonValue(orgId), jsonValue(omitted)])
+}
+
+func capped(v: Json) Json {
+    if v.kind() != "string" || v.asText() == "" { return jsonValue(null) }
+    text := v.asText()
+    return jsonValue(len(text) > 200 ? substring(text, 0, 200) : text)
+}
+
+func cappedList(ssh: Json, key: string) Json {
+    if !ssh.present() { return jsonValue(null) }
+    var out: Json[] = []
+    for n in ssh.rows(key) { if out.length < 100 { out.push(capped(n)) } }
+    return jsonValue(jsonValue(out).encode())
+}
+
+// Probes an endpoint that has been claimed, and keeps its last five answers.
+export func probeAndKeep(services: ApiServices, row: Json, timeoutMs: number) void {
+    now := isoAt(currentUnixSec(services))
+    said := probeEndpoint(row.text("host"), row.num("port"), row.text("protocol"), timeoutMs)
+    key := said.get("certificate")
+    ssh := said.get("ssh")
+    size := key.get("keySize")
+    _kept := rowsOrLog(services.db, "[crypto]", "INSERT INTO crypto_endpoint_probes (id, endpoint_id, organization_id, checked_at, tls_version, negotiated_group, hybrid_supported, pq_only_supported, certificate_algorithm, certificate_key_size, certificate_curve, ssh_banner, ssh_kex_algorithms, ssh_host_key_algorithms, error_class) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id", [
+        jsonValue(uuid()), row.get("id"), row.get("organization_id"), jsonValue(now), capped(said.get("tlsVersion")), capped(said.get("negotiatedGroup")), said.get("hybridSupported"), said.get("pqOnlySupported"),
+        capped(key.get("algorithm")), size.present() ? size : jsonValue(null), capped(key.get("curve")), capped(ssh.get("banner")), cappedList(ssh, "kexAlgorithms"), cappedList(ssh, "hostKeyAlgorithms"), capped(said.get("errorClass"))
+    ])
+    _old := rowsOrLog(services.db, "[crypto]", "DELETE FROM crypto_endpoint_probes WHERE endpoint_id = $1 AND id NOT IN (SELECT id FROM crypto_endpoint_probes WHERE endpoint_id = $1 ORDER BY checked_at DESC LIMIT 5) RETURNING id", [row.get("id")])
+}
+
+// Takes an endpoint for a probe somebody asked for. `problem` says why not.
+export func claimNow(services: ApiServices, orgId: string, id: string) Json {
+    found := findRow(services.db, "SELECT * FROM crypto_endpoints WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)])
+    if found.row.text("id") == "" { return Json { problem: "Endpoint not found", status: 404 } }
+    settings := findRow(services.db, "SELECT * FROM crypto_settings WHERE organization_id = $1", [jsonValue(orgId)])
+    if settings.row.text("organization_id") != "" && !isTrue(settings.row, "probing_enabled") { return Json { problem: "Probing is turned off for this organization", status: 409 } }
+    if !isTrue(found.row, "enabled") { return Json { problem: "This endpoint is turned off", status: 409 } }
+    now := currentUnixSec(services)
+    claimed := rowsOrLog(services.db, "[crypto]", "UPDATE crypto_endpoints SET last_probe_started_at = $1 WHERE id = $2 AND (last_probe_started_at IS NULL OR last_probe_started_at < $3) RETURNING *", [jsonValue(isoAt(now)), jsonValue(id), jsonValue(isoAt(now - 60))])
+    return claimed.length > 0 ? claimed[0] : Json { problem: "This endpoint was probed less than 60 seconds ago", status: 409 }
+}
+
+func discoverDue(services: ApiServices) void {
+    now := currentUnixSec(services)
+    before := jsonValue(isoAt(now - 6 * 3600))
+    due := "SELECT o.id FROM organizations o LEFT JOIN crypto_settings s ON s.organization_id = o.id WHERE (s.last_discovery_at IS NULL OR s.last_discovery_at < $1) AND (EXISTS (SELECT 1 FROM accounts a WHERE a.organization_id = o.id AND a.deleted_at IS NULL) OR EXISTS (SELECT 1 FROM crypto_endpoints e WHERE e.organization_id = o.id)) ORDER BY CASE WHEN s.last_discovery_at IS NULL THEN 0 ELSE 1 END, s.last_discovery_at LIMIT 3"
+    for o in rowsOrLog(services.db, "[crypto]", due, [before]) {
+        mine := rowsOrLog(services.db, "[crypto]", "INSERT INTO crypto_settings (organization_id, last_discovery_at) VALUES ($1, $2) ON CONFLICT (organization_id) DO UPDATE SET last_discovery_at = excluded.last_discovery_at WHERE crypto_settings.last_discovery_at IS NULL OR crypto_settings.last_discovery_at < $3 RETURNING organization_id", [o.get("id"), jsonValue(isoAt(now)), before])
+        if mine.length > 0 { discoverEndpoints(services, o.text("id")) }
+    }
+}
+
+export func watchEndpoints(services: ApiServices) void {
+    discoverDue(services)
+    now := currentUnixSec(services)
+    before := jsonValue(isoAt(now - 86400))
+    due := "SELECT e.organization_id AS id, MIN(e.last_probe_started_at) AS oldest FROM crypto_endpoints e LEFT JOIN crypto_settings s ON s.organization_id = e.organization_id WHERE e.enabled = TRUE AND (e.last_probe_started_at IS NULL OR e.last_probe_started_at < $1) AND (s.probing_enabled IS NULL OR s.probing_enabled = TRUE) GROUP BY e.organization_id ORDER BY RANDOM() LIMIT 3"
+    for o in rowsOrLog(services.db, "[crypto]", due, [before]) {
+        started := rowsOrLog(services.db, "[crypto]", "SELECT COUNT(*) AS n FROM crypto_endpoints WHERE organization_id = $1 AND last_probe_started_at >= $2", [o.get("id"), before])
+        budget := min(8, MOST_A_DAY - (started.length > 0 ? started[0].num("n") : 0))
+        if budget <= 0 { continue }
+        rows := rowsOrLog(services.db, "[crypto]", "UPDATE crypto_endpoints SET last_probe_started_at = $1 WHERE id IN (SELECT id FROM crypto_endpoints WHERE organization_id = $2 AND enabled = TRUE AND (last_probe_started_at IS NULL OR last_probe_started_at < $3) ORDER BY CASE WHEN last_probe_started_at IS NULL THEN 0 ELSE 1 END, last_probe_started_at LIMIT $4) AND (last_probe_started_at IS NULL OR last_probe_started_at < $3) RETURNING *", [jsonValue(isoAt(now)), o.get("id"), before, jsonValue(budget)])
+        var work: Task<void>[] = []
+        for row in rows { work.push(spawn probeAndKeep(services, row, 8000)) }
+        for one in work { one.result() }
+    }
+}

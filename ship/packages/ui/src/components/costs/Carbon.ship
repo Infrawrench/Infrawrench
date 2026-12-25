@@ -1,0 +1,137 @@
+import { fixed, finite, round } from "std/math"
+import { join } from "std/str"
+import { map, slice } from "std/collections"
+
+export func carbonValue(kg: number) string {
+    if !finite(kg) { return "n/a" }
+    if kg >= 1000 { return fixed(kg/1000,1) + " t" }
+    if kg >= 10 { return "" + round(kg) + " kg" }
+    if kg >= 1 { return fixed(kg,1) + " kg" }
+    return kg > 0 ? "" + round(kg*1000) + " g" : "0 kg"
+}
+
+func reasonLabel(reason: string) string {
+    if reason == "unsupported-provider" { return "No grid data for this provider" }
+    if reason == "unknown-region" { return "Region not covered" }
+    return "Size unknown"
+}
+
+func CarbonValue(label: string, value: string, note: string, warning: bool) {
+    return (
+        <div class="rounded-xl border border-border p-4 flex flex-col gap-1">
+            <span class="text-xs text-on-surface-faint">{label}</span>
+            <span class={"text-2xl font-semibold " + (warning ? "text-warning" : "text-on-surface")}>{value}</span>
+            {note != "" ? <span class="text-xs text-on-surface-tertiary">{note}</span> : null}
+        </div>
+    )
+}
+
+func CarbonGroup(title: string, rows: Json[], counts: bool) {
+    return (
+        <div class="flex flex-col gap-1 text-xs">
+            <h3 class="mb-1 text-sm font-medium text-on-surface">{title}</h3>
+            {rows.map((entry) => (
+                <div class="flex flex-wrap items-baseline gap-2">
+                    <span class="text-on-surface">{entry.text("label") == "" ? entry.text("displayName") : entry.text("label")}</span>
+                    <span class="text-on-surface-secondary">{carbonValue(entry.num("kgCo2e"))}</span>
+                    <span class="text-on-surface-faint">{counts ? entry.text("resourceCount") + " resources" : entry.text("gridZone")}</span>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func CarbonSection(data: Json) {
+    var expanded = false
+    assumptions := data.get("assumptions")
+    pue := assumptions.get("pue")
+    grids := map(pue.keys(),(name: string) => name + " " + pue.text(name))
+    return (
+        <div class="flex flex-col gap-5">
+            <div class="grid grid-cols-3 gap-3">
+                <CarbonValue label={"Over " + data.text("windowDays") + " days"} value={carbonValue(data.num("totalKgCo2e"))} warning={false}
+                    note={"" + round(data.num("totalKwh")) + " kWh"} />
+                <CarbonValue label="Estimated" value={data.text("estimatedCount")} note="" warning={false} />
+                <CarbonValue label="Not estimated" value={data.text("unestimatedCount")} warning={data.num("unestimatedCount") > 0}
+                    note={data.num("duplicateCount") > 0 ? data.text("duplicateCount") + " duplicate nodes skipped" : ""} />
+            </div>
+            {data.rows("byProvider").length > 1 ? <CarbonGroup title="By provider" rows={data.rows("byProvider")} counts={true} /> : null}
+            {data.rows("byRegion").length > 0 ? <CarbonGroup title="By region" rows={slice(data.rows("byRegion"),0,5)} counts={true} /> : null}
+            {data.rows("rows").length > 0 ? <CarbonGroup title="Heaviest resources" rows={slice(data.rows("rows"),0,5)} counts={false} /> : null}
+            {data.rows("byAccount").length > 0 ? <CarbonGroup title="By account" rows={slice(data.rows("byAccount"),0,5)} counts={false} /> : null}
+            {data.rows("unestimated").length > 0 ? (
+                <div class="flex flex-col gap-1 text-xs text-on-surface-tertiary">
+                    <button class="self-start" ariaLabel={"Why " + data.text("unestimatedCount") + " were not estimated"} ariaExpanded={expanded} onClick={() => { expanded = !expanded }}>
+                        {(expanded ? "▾ " : "▸ ") + "Why " + data.text("unestimatedCount") + " were not estimated"}
+                    </button>
+                    {expanded ? slice(data.rows("unestimated"),0,50).map((entry) => (
+                        <div class="flex flex-wrap items-baseline gap-2">
+                            <span class="text-on-surface">{entry.text("displayName")}</span>
+                            <span class="text-on-surface-faint">{reasonLabel(entry.text("reason"))}</span>
+                        </div>
+                    )) : null}
+                </div>
+            ) : null}
+            <p class="text-xs text-on-surface-faint whitespace-normal">{"Assumes " + round(assumptions.num("cpuUtilization")*100) +
+                "% CPU utilisation. PUE: " + join(grids,", ") + ". Grid figures: " + assumptions.text("coefficientVintage") + "."}</p>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { parseNumber } from "std/math"
+    import { assert, assertContains, assertEq, renderHtml } from "std/testing"
+
+    [test]
+    func estimated_carbon_keeps_missing_coverage_and_assumptions_next_to_total() {
+        inputs := [0, 0.0245, 0.75, 1.4, 8.4, 10, 19.7, 1890, parseNumber("not-a-number")]
+        expected := ["0 kg", "25 g", "750 g", "1.4 kg", "8.4 kg", "10 kg", "20 kg", "1.9 t", "n/a"]
+        var i = 0
+        for i < inputs.length {
+            assertEq(carbonValue(inputs[i]), expected[i])
+            i = i + 1
+        }
+
+        payload := Json {
+            windowDays: 30,
+            totalKgCo2e: 19.4,
+            totalKwh: 104.5,
+            estimatedCount: 2,
+            unestimatedCount: 1,
+            duplicateCount: 1,
+            byProvider: [Json { key: "aws", label: "AWS", kgCo2e: 19.4, kwh: 104.5, resourceCount: 2 }],
+            byRegion: [Json { key: "eu-west-1", label: "eu-west-1", kgCo2e: 19.4, kwh: 104.5, resourceCount: 2 }],
+            byAccount: [Json { key: "cloud-qa", label: "QA cloud", kgCo2e: 19.4, kwh: 104.5, resourceCount: 2 }],
+            rows: [
+                Json { resourceId: "worker", displayName: "API worker", gridZone: "Ireland", kgCo2e: 12.2, kwh: 65.7 },
+                Json { resourceId: "db", displayName: "Orders DB", gridZone: "Ireland", kgCo2e: 7.2, kwh: 38.8 }
+            ],
+            unestimated: [Json { displayName: "Archive node", resourceId: "archive", reason: "unknown-size" }],
+            assumptions: Json {
+                cpuUtilization: 0.3,
+                pue: Json { aws: 1.12 },
+                coefficientVintage: "2024"
+            }
+        }
+        html := renderHtml(<CarbonSection data={payload} />)
+        for label in [
+            "19 kg",
+            "105 kWh",
+            "Estimated",
+            "Not estimated",
+            "1 duplicate nodes skipped",
+            "Heaviest resources",
+            "API worker",
+            "By account",
+            "30% CPU utilisation.",
+            "aws 1.12",
+            "2024",
+            "Why 1 were not estimated"
+        ] {
+            assertContains(html, label)
+        }
+        assert(!contains(html, "Archive node"))
+    }
+}

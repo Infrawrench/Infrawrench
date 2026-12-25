@@ -1,0 +1,196 @@
+import { indexBy, jsonValue } from "std/json"
+import { compareLabels } from "std/intl"
+import { isoFromMillis } from "std/time"
+import { trim, toLower } from "std/str"
+import { dict, includes, sorted } from "std/collections"
+import { instant } from "./expiry"
+import { identity, typeIndex, typeKey } from "./records"
+
+export func enabled(value: Json) bool {
+    if value.kind() == "boolean" { return value.asBool() }
+    if value.kind() == "number" { return value.asNum() != 0 }
+    return includes(["true","1","yes","enabled"],toLower(trim(value.asText())))
+}
+
+// The plugin's display conditions apply only to already saved field values.
+// A missing or malformed field is distinct from an explicit false value.
+func visible(condition: Json, fields: Json, time: number) bool {
+    raw := fields.get(condition.text("fieldKey"))
+    mode := condition.text("when")
+    if mode == "empty" { return !raw.present() || (raw.kind() == "string" && raw.asText() == "") }
+    if !raw.present() { return false }
+    if mode == "olderThanDays" {
+        date := instant(raw)
+        return date.present() && time - date.asNum() > condition.num("days") * 86400000
+    }
+    if mode == "truthy" { return enabled(raw) }
+    if mode == "falsy" {
+        if raw.kind() == "boolean" || raw.kind() == "number" { return !enabled(raw) }
+        return includes(["false","0","no","disabled"],toLower(trim(raw.asText())))
+    }
+    equal := toLower(raw.asText()) == toLower(condition.text("value"))
+    return mode == "equals" ? equal : mode == "notEquals" && !equal
+}
+
+func applies(rule: Json, fields: Json, time: number) bool {
+    conditions := rule.rows("conditions")
+    for condition in conditions {
+        if !visible(condition,fields,time) { return false }
+    }
+    return conditions.length > 0
+}
+
+func key(record: Json) string {
+    return jsonValue([record.text("resourceId"),record.text("ruleId")]).encode()
+}
+
+func order(a: Json, b: Json) number {
+    recent := compareLabels(b.get("dismissal").text("dismissedAt"),a.get("dismissal").text("dismissedAt"))
+    if recent != 0 { return recent }
+    rank := Json { critical: 0, high: 1, medium: 2, low: 3 }
+    priority := rank.num(a.text("severity")) - rank.num(b.text("severity"))
+    if priority != 0 { return priority }
+    for name in ["accountName","displayName","ruleId"] {
+        delta := compareLabels(a.text(name),b.text(name))
+        if delta != 0 { return delta }
+    }
+    return 0
+}
+
+export func posture(input: Json, time: number) Json {
+    if input.text("error") != "" { return input }
+    decisions := dict<Json>()
+    for decision in input.rows("dismissals") { decisions.put(key(decision),decision) }
+    accounts := indexBy(input.rows("accounts"),"id")
+    types := typeIndex(input)
+    var counts = Json { critical: 0, high: 0, medium: 0, low: 0 }
+    var findings: Json[] = []
+    var dismissed: Json[] = []
+    for row in input.rows("resources") {
+        kind := types.get(typeKey(row))
+        account := accounts.get(row.text("accountId"))
+        if !account.present() { continue }
+        for rule in kind.rows("postureChecks") {
+            if !applies(rule,row.get("fields"),time) { continue }
+            severity := rule.text("severity")
+            item := identity(row,kind,account).merge(Json {
+                ruleId: rule.text("id"), title: rule.text("title"), severity,
+                category: rule.text("category"), reason: rule.text("reason")
+            })
+            decision := decisions.getOr(key(item),jsonValue(null))
+            if decision.present() { dismissed.push(item.set("dismissal",decision)) }
+            else {
+                findings.push(item)
+                counts = counts.set(severity,counts.num(severity) + 1)
+            }
+        }
+    }
+    return Json {
+        findings: sorted(findings,(a: Json,b: Json) => order(a,b)), totalCount: findings.length, counts,
+        dismissed: sorted(dismissed,(a: Json,b: Json) => order(a,b)), dismissedCount: dismissed.length,
+        generatedAt: isoFromMillis(time)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { tempFolder } from "std/fs"
+    import { sql, transact, readRows } from "std/sqlite"
+    import { isoMillis } from "std/time"
+    import { readInventory, changeDismissal } from "@infrawrench/ship-ui-core/desktop/inventory"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func local_risk_acceptance_is_reversible_scoped_to_resource_and_rule_and_validates_reason() {
+        folder := tempFolder("ship-local-posture-")
+        path := folder.path() + "/test.sqlite"
+        setup := transact(path, "create", [
+            sql`CREATE TABLE accounts(id,display_name,plugin_id,deleted_at,credentials)`,
+            sql`CREATE TABLE resources(id,plugin_id,resource_type_id,account_id,display_name,external_id,parent_resource_id,fields_json,deleted_at)`,
+            sql`CREATE TABLE posture_dismissals(id,resource_id,rule_id,reason,created_at,updated_at,UNIQUE(resource_id,rule_id))`,
+            sql`INSERT INTO accounts VALUES ('a','Production','demo',null,'private account data')`,
+            sql`INSERT INTO resources VALUES ('a/b?c','demo','bucket','a','a/b?c',null,null,'{"public":true}',null)`
+        ])
+        assertEq(setup.text("error"), "")
+
+        catalog := jsonValue([
+            Json {
+                id: "demo",
+                displayName: "Demo",
+                resourceTypes: [
+                    Json {
+                        id: "bucket",
+                        displayName: "Bucket",
+                        postureChecks: [
+                            Json {
+                                id: "public",
+                                title: "Public bucket",
+                                category: "public-exposure",
+                                severity: "critical",
+                                reason: "Anyone can read.",
+                                conditions: [Json { fieldKey: "public", when: "truthy" }]
+                            }
+                        ]
+                    }
+                ]
+            }
+        ])
+        nowMs := isoMillis("2026-01-04T00:00:00.000Z")
+
+        active := posture(readInventory(path, catalog, true), nowMs)
+        assertEq(active.get("counts").num("critical"), 1)
+        assertEq(active.num("totalCount"), 1)
+
+        assertEq(
+            changeDismissal(path, Json { resourceId: "a/b?c", ruleId: "unrelated", action: "dismiss" }).text("error"),
+            ""
+        )
+        assertEq(posture(readInventory(path, catalog, true), nowMs).num("totalCount"), 1)
+
+        assertEq(
+            changeDismissal(path, Json { resourceId: "a/b?c", ruleId: "public", action: "dismiss", reason: "  " }).text("error"),
+            ""
+        )
+        afterBlank := posture(readInventory(path, catalog, true), nowMs)
+        assert(!afterBlank.rows("dismissed")[0].get("dismissal").get("reason").present())
+
+        assertEq(
+            changeDismissal(path, Json {
+                resourceId: "a/b?c",
+                ruleId: "public",
+                action: "dismiss",
+                reason: "  Website's files. "
+            }).text("error"),
+            ""
+        )
+        after := posture(readInventory(path, catalog, true), nowMs)
+        assertEq(after.num("totalCount"), 0)
+        assertEq(after.num("dismissedCount"), 1)
+        assertEq(after.rows("dismissed")[0].get("dismissal").text("reason"), "Website's files.")
+
+        var longReason = ""
+        for i := 0; i < 501; i++ {
+            longReason = longReason + "x"
+        }
+        tooLong := changeDismissal(path, Json {
+            resourceId: "a/b?c",
+            ruleId: "public",
+            action: "dismiss",
+            reason: longReason
+        })
+        assertContains(tooLong.text("error"), "500")
+
+        assertEq(
+            changeDismissal(path, Json { resourceId: "a/b?c", ruleId: "public", action: "restore" }).text("error"),
+            ""
+        )
+        restored := posture(readInventory(path, catalog, true), nowMs)
+        assertEq(restored.get("counts").num("critical"), 1)
+
+        remaining := readRows(path, sql`SELECT rule_id FROM posture_dismissals`).rows("rows")
+        assertEq(remaining.length, 1)
+        assertEq(remaining[0].text("rule_id"), "unrelated")
+
+        folder.close()
+    }
+}

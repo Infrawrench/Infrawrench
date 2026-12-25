@@ -1,0 +1,315 @@
+import { SqlDb } from "std/sql"
+import { dict, includes, compareText, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { floor, max, min, round, parseNumber } from "std/math"
+import { join, substring } from "std/str"
+import { CostView, viewFor, wholeOrg } from "./cost_rows"
+import { matchedTotals } from "./domains/wave3_costs_core"
+import { RateBook, convertRows, currencySettings, noBook, openBook, shownCurrency } from "./currency"
+import { Adjustments, claimsOf, adjustmentsOf, markedUp } from "./adjust"
+import { Day, applyScenario, daysOf, outlookOf, projected, restOfWindow, scenarioWorth, totalOf } from "./forecast"
+import { dayPlus, daySpan } from "./ranges"
+import { getDomainRecord } from "./store"
+
+// How a budget is doing: what was spent in its period, and where that is going.
+
+const FIT_DAYS = 60
+
+export struct Period {
+    active: bool
+    first: string
+    last: string
+    // What the period's alerts are filed under.
+    key: string
+    // Nothing to measure against when this is 0.
+    limit: number
+}
+
+struct Measured {
+    actual: number
+    raw: number
+    hasRaw: bool
+    known: bool
+    forecast: number
+    bounded: bool
+    low: number
+    high: number
+    hasScenario: bool
+    scenario: number
+    scenarioNames: string[]
+    unconverted: string[]
+    converted: bool
+    adjusted: bool
+    problem: string
+}
+
+func pad(n: number) string { return n < 10 ? "0" + n : "" + n }
+
+// The same day some months later, or the month's last if it has no such day.
+export func monthsOn(day: string, months: number) string {
+    place := parseNumber(substring(day, 5, 7)) - 1 + months
+    first := "" + (parseNumber(substring(day, 0, 4)) + floor(place / 12)) + "-" + pad(place - floor(place / 12) * 12 + 1)
+    longest := daySpan(first + "-01", substring(dayPlus(first + "-28", 4), 0, 7) + "-01") - 1
+    return first + "-" + pad(min(parseNumber(substring(day, 8, 10)), longest))
+}
+
+func startOf(period: Json, k: number) string {
+    steps := k * period.num("interval")
+    unit := period.text("unit")
+    if unit == "day" { return dayPlus(period.text("startDate"), steps) }
+    if unit == "week" { return dayPlus(period.text("startDate"), steps * 7) }
+    return monthsOn(period.text("startDate"), steps * (unit == "year" ? 12 : (unit == "quarter" ? 3 : 1)))
+}
+
+// The period a day falls in.
+export func periodOf(budget: Json, today: string) Period {
+    period := budget.get("period")
+    field := budget.text("measure") == "usage" ? "usageAmount" : "amountCents"
+    limit := max(0, budget.num(field))
+    none := Period { active: false, first: "", last: "", key: "", limit: 0 }
+    if period.kind() != "object" {
+        month := substring(today, 0, 7)
+        return Period { active: true, first: month + "-01", last: dayPlus(monthsOn(month + "-01", 1), -1), key: month, limit }
+    }
+    if period.text("kind") == "explicit" {
+        for p in period.rows("periods") {
+            if p.text("start") <= today && today <= p.text("end") {
+                return Period { active: true, first: p.text("start"), last: p.text("end"), key: p.text("start"), limit: p.get(field).kind() == "number" ? max(0, p.num(field)) : limit }
+            }
+        }
+        return none
+    }
+    if today < period.text("startDate") { return none }
+    unit := period.text("unit")
+    length := max(1, period.num("interval")) * (unit == "day" ? 1 : (unit == "week" ? 7 : (unit == "year" ? 366 : (unit == "quarter" ? 92 : 31))))
+    // Never past today, so only ever a few steps short of it.
+    var k = floor((daySpan(period.text("startDate"), today) - 1) / length)
+    for startOf(period, k + 1) <= today { k = k + 1 }
+    first := startOf(period, k)
+    return Period { active: true, first, last: dayPlus(startOf(period, k + 1), -1), key: first, limit }
+}
+
+func nothing() Measured {
+    return Measured { actual: 0, raw: 0, hasRaw: false, known: false, forecast: 0, bounded: false, low: 0, high: 0, hasScenario: false, scenario: 0, scenarioNames: [], unconverted: [], converted: false, adjusted: false, problem: "" }
+}
+
+func broken(problem: string) Measured {
+    out := nothing()
+    out.problem = problem
+    return out
+}
+
+func amountOf(row: Json, basis: string) number { return row.num(basis == "amortized" ? "amortizedAmount" : (basis == "blended" ? "blendedAmount" : "amount")) }
+
+func perDay(rows: Json[], currency: string, basis: string) Day[] {
+    amounts := dict<number>()
+    for row in rows {
+        if row.text("currency") == currency { amounts.put(row.text("date"), amounts.getOr(row.text("date"), 0) + amountOf(row, basis)) }
+    }
+    return daysOf(amounts)
+}
+
+func same(day: string) string { return day }
+
+func measureOne(view: CostView, budget: Json, period: Period, today: string) Measured {
+    last := period.last < today ? period.last : today
+    fitFrom := dayPlus(today, 1 - FIT_DAYS)
+    first := period.first < fitFrom ? period.first : fitFrom
+    query := Json { filters: budget.rows("filters"), savedFilterId: budget.text("savedFilterId") }
+    rules := budget.flag("useAdjustedSpend") ? adjustmentsOf(view.db, view.orgId) : Adjustments { rules: [], factors: [], moves: [], fixed: [] }
+    found := matchedTotals(view, query, first, last, claimsOf(rules))
+    if found.problem != "" { return broken(found.problem) }
+    out := nothing()
+
+    if budget.text("measure") == "usage" {
+        used := dict<number>()
+        for row in found.rows {
+            if row.text("usageUnit") == budget.text("usageUnit") { used.put(row.text("date"), used.getOr(row.text("date"), 0) + row.num("usageAmount")) }
+        }
+        days := daysOf(used)
+        ahead := outlookOf(days, period.first, period.last, 80)
+        out.actual = totalOf(days, period.first, period.last)
+        out.known = ahead.known
+        out.forecast = ahead.expected
+        return out
+    }
+
+    currency := budget.text("currency")
+    basis := budget.text("costBasis")
+    settings := currencySettings(view.db, view.orgId)
+    // Other currencies count only when the budget is in the organization's own.
+    shown := shownCurrency(settings, currency)
+    book := shown == "" ? noBook() : openBook(view.db, view.orgId, settings, first, last)
+    out.adjusted = budget.flag("useAdjustedSpend")
+    var marked: Json[] = []
+    for row in found.rows { marked.push(markedUp(rules, row)) }
+    changed := convertRows(book, marked, shown, same)
+    for code in changed.conversion.rows("unconverted") { out.unconverted.push(code.asText()) }
+    out.converted = changed.conversion.rows("converted").length > 0
+    days := perDay(changed.rows, currency, basis)
+    out.actual = totalOf(days, period.first, period.last)
+    if rules.rules.length > 0 {
+        out.hasRaw = true
+        out.raw = totalOf(perDay(convertRows(book, found.rows, shown, same).rows, currency, basis), period.first, period.last)
+    }
+    ahead := outlookOf(days, period.first, period.last, 80)
+    out.known = ahead.known
+    out.forecast = ahead.expected
+    out.bounded = ahead.bounded
+    out.low = ahead.low
+    out.high = ahead.high
+
+    scenarioId := budget.text("scenarioModelId")
+    if scenarioId == "" { return out }
+    model := getDomainRecord(view.db, "cost_scenarios", view.orgId, scenarioId)
+    if model.text("id") == "" { return broken("Scenario model " + scenarioId + " not found; it may have been deleted.") }
+    out.scenarioNames.push(model.text("name"))
+    out.hasScenario = ahead.known
+    out.scenario = ahead.expected
+    rest := restOfWindow(days, period.first, period.last)
+    if rest.length == 0 { return out }
+    worth := scenarioWorth(book, model, currency)
+    if worth.problem != "" { return broken(worth.problem) }
+    result := applyScenario(model, rest, budget.rows("filters"), worth.rate, currency, (scope: Json[]) => {
+        var both = budget.rows("filters")
+        for f in scope { both.push(f) }
+        part := matchedTotals(view, query.set("filters", jsonValue(both)), dayPlus(last, 1 - FIT_DAYS), last, [])
+        return projected(perDay(convertRows(book, part.rows, shown, same).rows, currency, basis), rest.length)
+    })
+    out.scenario = out.actual
+    for p in result.rows("points") { out.scenario = out.scenario + p.num("amount") }
+    return out
+}
+
+func childrenOf(budgets: Json[], id: string) Json[] {
+    var out: Json[] = []
+    for b in budgets { if b.text("parentBudgetId") == id && b.text("id") != id { out.push(b) } }
+    return out
+}
+
+// A parent is what its children add up to, over the parent's own period.
+func measure(view: CostView, budgets: Json[], budget: Json, period: Period, today: string, path: string[]) Measured {
+    var trail: string[] = [budget.text("id")]
+    for id in path { trail.push(id) }
+    var parts: Measured[] = []
+    for child in childrenOf(budgets, budget.text("id")) {
+        if !includes(trail, child.text("id")) { parts.push(measure(view, budgets, child, period, today, trail)) }
+    }
+    if parts.length == 0 { return measureOne(view, budget, period, today) }
+    out := nothing()
+    out.bounded = true
+    for p in parts {
+        if p.problem != "" { return p }
+        ahead := p.known ? p.forecast : p.actual
+        out.actual = out.actual + p.actual
+        out.raw = out.raw + (p.hasRaw ? p.raw : p.actual)
+        out.forecast = out.forecast + ahead
+        out.scenario = out.scenario + (p.hasScenario ? p.scenario : ahead)
+        out.low = out.low + (p.known ? p.low : p.actual)
+        out.high = out.high + (p.known ? p.high : p.actual)
+        if p.known && !p.bounded { out.bounded = false }
+        if p.known { out.known = true }
+        if p.hasRaw { out.hasRaw = true }
+        if p.hasScenario { out.hasScenario = true }
+        if p.converted { out.converted = true }
+        if p.adjusted { out.adjusted = true }
+        for name in p.scenarioNames { if !includes(out.scenarioNames, name) { out.scenarioNames.push(name) } }
+        for code in p.unconverted { if !includes(out.unconverted, code) { out.unconverted.push(code) } }
+    }
+    if !out.known { out.bounded = false }
+    return out
+}
+
+func numberOr(given: bool, value: number) Json { return given ? jsonValue(value) : jsonValue(null) }
+
+// `problem` is set when a budget can't be measured honestly, for instance
+// because the saved filter it depends on is gone.
+export func budgetStatus(db: SqlDb, orgId: string, budgets: Json[], budget: Json, today: string) Json {
+    usage := budget.text("measure") == "usage"
+    owner := budget.text("visibilityUserId")
+    // Someone with limited access measures only what they can see.
+    var peers: Json[] = []
+    for b in budgets { if owner == "" || b.text("visibilityUserId") == owner { peers.push(b) } }
+    children := childrenOf(peers, budget.text("id"))
+    period := periodOf(budget, today)
+    var out = Json {
+        problem: "",
+        month: substring(today, 0, 7),
+        periodKey: jsonValue(null),
+        periodStart: jsonValue(null),
+        periodEnd: jsonValue(null),
+        limit: jsonValue(null),
+        actualCents: 0,
+        rawActualCents: jsonValue(null),
+        adjustedSpend: budget.flag("useAdjustedSpend") && !usage,
+        forecastCents: jsonValue(null),
+        forecastLowCents: jsonValue(null),
+        forecastHighCents: jsonValue(null),
+        scenarioForecastCents: jsonValue(null),
+        scenarioModelName: jsonValue(null),
+        unconvertedCurrencies: jsonValue(sorted([], (a: string, b: string) => compareText(a, b))),
+        converted: false,
+        actualUsage: numberOr(usage, 0),
+        forecastUsage: jsonValue(null),
+        rolledUp: children.length > 0,
+        childCount: children.length,
+        hierarchyWarnings: jsonValue(sorted([], (a: string, b: string) => compareText(a, b)))
+    }
+    if !period.active { return out }
+
+    m := measure(owner != "" ? viewFor(db, orgId, owner, "") : wholeOrg(db, orgId), peers, budget, period, today, [])
+    if m.problem != "" { return out.set("problem", jsonValue(m.problem)) }
+    out = out.merge(Json { month: substring(period.first, 0, 7), periodKey: period.key, periodStart: period.first, periodEnd: period.last, limit: numberOr(period.limit > 0, period.limit) })
+    if usage {
+        out = out.merge(Json { actualUsage: m.actual, forecastUsage: numberOr(m.known, m.forecast) })
+    } else {
+        out = out.merge(Json {
+            actualCents: round(m.actual * 100),
+            rawActualCents: numberOr(m.hasRaw, round(m.raw * 100)),
+            adjustedSpend: m.adjusted,
+            forecastCents: numberOr(m.known, round(m.forecast * 100)),
+            forecastLowCents: numberOr(m.known && m.bounded, round(m.low * 100)),
+            forecastHighCents: numberOr(m.known && m.bounded, round(m.high * 100)),
+            scenarioForecastCents: numberOr(m.hasScenario, round(m.scenario * 100)),
+            scenarioModelName: m.scenarioNames.length > 0 ? jsonValue(join(m.scenarioNames, ", ")) : jsonValue(null),
+            unconvertedCurrencies: m.unconverted,
+            converted: m.converted
+        })
+    }
+    if children.length == 0 || !(period.limit > 0) { return out }
+
+    var warnings: Json[] = []
+    var given = 0
+    for child in children {
+        own := periodOf(child, today)
+        if own.first == period.first && own.last == period.last { given = given + own.limit }
+    }
+    if given > period.limit { warnings.push(Json { kind: "allocation", childTotal: given, parentLimit: period.limit }) }
+    actual := usage ? out.num("actualUsage") : out.num("actualCents")
+    if actual > period.limit { warnings.push(Json { kind: "actual", childTotal: actual, parentLimit: period.limit }) }
+    ahead := usage ? out.get("forecastUsage") : (out.get("scenarioForecastCents").present() ? out.get("scenarioForecastCents") : out.get("forecastCents"))
+    if ahead.kind() == "number" && ahead.asNum() > period.limit { warnings.push(Json { kind: "forecast", childTotal: ahead, parentLimit: period.limit }) }
+    return out.set("hierarchyWarnings", jsonValue(warnings))
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func span(period: Json, today: string) string {
+        p := periodOf(Json { amountCents: 100, period }, today)
+        return p.active ? p.first + " " + p.last : "none"
+    }
+
+    [test]
+    func periods_keep_their_day() {
+        assertEq(span(jsonValue(null), "2026-02-10"), "2026-02-01 2026-02-28")
+        // The 31st comes back after a short month.
+        monthly := Json { kind: "recurring", unit: "month", interval: 1, startDate: "2026-01-31" }
+        assertEq(span(monthly, "2026-03-01"), "2026-02-28 2026-03-30")
+        assertEq(span(monthly, "2026-03-31"), "2026-03-31 2026-04-29")
+        assertEq(span(monthly, "2026-01-30"), "none")
+        assertEq(span(Json { kind: "recurring", unit: "week", interval: 2, startDate: "2026-01-05" }, "2026-02-01"), "2026-01-19 2026-02-01")
+        assertEq(span(Json { kind: "recurring", unit: "quarter", interval: 1, startDate: "2024-11-15" }, "2026-02-14"), "2025-11-15 2026-02-14")
+        assertEq(span(Json { kind: "explicit", periods: [Json { start: "2026-01-01", end: "2026-01-05" }] }, "2026-01-06"), "none")
+    }
+}

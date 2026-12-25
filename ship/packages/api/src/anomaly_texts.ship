@@ -1,0 +1,112 @@
+import { sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { eprintln } from "std/io"
+import { join, len, substring } from "std/str"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt } from "./auth"
+import { findRow } from "./found"
+import { amountText } from "./anomaly_causes"
+import { pageEveryone } from "./twilio"
+
+// One text for everything a pass found, and at most one every six hours.
+
+const APART = 6 * 3600
+const LISTED = 3
+const MOST = 320
+const KEY = 28
+
+export struct Oddity {
+    id: string
+    day: string
+    kind: string
+    dimension: string
+    key: string
+    currency: string
+    actual: number
+    mean: number
+    // Whether somebody was already told some other way.
+    told: bool
+}
+
+func short(key: string) string { return len(key) <= KEY ? key : substring(key, 0, KEY - 1) + "…" }
+
+func said(one: Oddity) string {
+    spent := amountText(one.actual, one.currency, one.actual)
+    if one.kind == "new_source" { return "new " + one.dimension + " " + short(one.key) + " " + spent }
+    return short(one.key) + " " + spent + " vs " + amountText(one.mean, one.currency, one.mean) + "/day"
+}
+
+export func anomalyText(found: Oddity[]) string {
+    var first = found[0].day
+    var last = first
+    for one in found {
+        if one.day < first { first = one.day }
+        if one.day > last { last = one.day }
+    }
+    head := "infrawrench cost anomalies " + (first == last ? first : first + "–" + last) + ": " + found.length + " flagged"
+    var named: string[] = []
+    for one in found {
+        if named.length >= LISTED { break }
+        var next: string[] = []
+        for name in named { next.push(name) }
+        next.push(said(one))
+        left := found.length - next.length
+        if len(head + ": " + join(next, "; ") + (left > 0 ? "; and " + left + " more" : "")) > MOST { break }
+        named = next
+    }
+    if named.length == 0 { return head + ". See the Costs panel" }
+    left := found.length - named.length
+    return head + ": " + join(named, "; ") + (left > 0 ? "; and " + left + " more" : "")
+}
+
+func change(services: ApiServices, sql: string, args: Json[]) void {
+    match sqlExec(services.db, sql, args) {
+        ok(_) => {},
+        err(e) => { eprintln("Anomaly texts: " + e.message) },
+    }
+}
+
+// `mode` is "off", "new_source" or "all".
+export func textAnomalies(services: ApiServices, orgId: string, mode: string, found: Oddity[]) void {
+    if mode != "all" && mode != "new_source" { return }
+    var wanted: Oddity[] = []
+    for one in found { if mode == "all" || one.kind == "new_source" { wanted.push(one) } }
+    if wanted.length == 0 { return }
+    now := currentUnixSec(services)
+    before := findRow(services.db, "SELECT CAST(sms_last_paged_at AS TEXT) AS last_at FROM org_cost_anomaly_settings WHERE organization_id = $1", [jsonValue(orgId)])
+    // Taken before sending, so that two servers never both send.
+    taken := findRow(
+        services.db,
+        "UPDATE org_cost_anomaly_settings SET sms_last_paged_at = $2 WHERE organization_id = $1 AND sms_alerts <> 'off' AND (sms_last_paged_at IS NULL OR sms_last_paged_at <= $3) RETURNING organization_id",
+        [jsonValue(orgId), jsonValue(isoAt(now)), jsonValue(isoAt(now - APART))]
+    )
+    if before.problem != "" || taken.problem != "" { eprintln("Anomaly texts: " + before.problem + taken.problem) }
+    if !taken.row.present() { return }
+    if pageEveryone(services, orgId, anomalyText(wanted), false).succeeded == 0 {
+        // Nobody got it, so the next pass may try again.
+        prior := before.row.present() && before.row.text("last_at") != "" ? before.row.get("last_at") : jsonValue(null)
+        change(services, "UPDATE org_cost_anomaly_settings SET sms_last_paged_at = $2 WHERE organization_id = $1 AND sms_last_paged_at = $3", [jsonValue(orgId), prior, jsonValue(isoAt(now))])
+        return
+    }
+    for one in wanted {
+        if !one.told { change(services, "UPDATE cost_anomalies SET notified_at = $2 WHERE id = $1", [jsonValue(one.id), jsonValue(isoAt(now))]) }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func odd(key: string, kind: string, day: string) Oddity {
+        return Oddity { id: key, day, kind, dimension: "service", key, currency: "USD", actual: 90, mean: 5, told: false }
+    }
+
+    [test]
+    func a_text_names_three_and_counts_the_rest() {
+        assertEq(anomalyText([odd("EC2", "spike", "2026-01-04")]), "infrawrench cost anomalies 2026-01-04: 1 flagged: EC2 $90 vs $5.00/day")
+        assertEq(
+            anomalyText([odd("EC2", "spike", "2026-01-04"), odd("S3", "new_source", "2026-01-02"), odd("A very long service name indeed", "new_source", "2026-01-03"), odd("RDS", "spike", "2026-01-04")]),
+            "infrawrench cost anomalies 2026-01-02–2026-01-04: 4 flagged: EC2 $90 vs $5.00/day; new service S3 $90; new service A very long service name in… $90; and 1 more"
+        )
+    }
+}

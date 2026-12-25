@@ -1,0 +1,169 @@
+import { localSession } from "@infrawrench/ship-providers/ssh/local"
+import { gatewaySession } from "@infrawrench/ship-providers/ssh/gateway"
+import { externalSource } from "std/signal"
+import { session } from "std/session"
+import { readJson, jsonField, jsonQuote, jsonSet } from "std/json"
+import { uuid } from "std/crypto"
+import { openExternalUrl } from "std/app"
+import { terminalWrite, terminalRead } from "std/terminal"
+import { ResourceRow, WorkspaceTab } from "@infrawrench/ship-ui-core/models"
+import { itemBy } from "../services/form"
+import { TrustPrompt } from "../fanout/Hosts"
+import { isTerminal, liveSessions, addSession, replaceSession, updateSession, terminalDestination, acceptHost, terminalReply } from "./model"
+import { QuickConnect } from "./QuickConnect"
+import { ShareBar, SharePanel } from "../ssh/SharePanel"
+import { Box, refit, roomChanged, shareEvent, sizeEvent } from "../ssh/share"
+
+// Keep one surface per SSH tab mounted. Closing the tab or replacing its
+// target invalidates both the renderer and the background channel.
+export func TerminalDeck(tabs: WorkspaceTab[], tab: string, route: string, workspace: number, org: string, token: string, desktop: bool, resource: ResourceRow, loading: bool,
+    launch: string, consumed: () => void, obscured: bool, notify: (message: string) => void) {
+    channel := externalSource()
+    var sessions: string[] = []
+    var manual = ""
+    var room = Box { width: 0, height: 0 }
+    var sharing = ""
+    kept := liveSessions(sessions,tabs,workspace)
+    if kept.length != sessions.length { sessions = kept }
+    showing := isTerminal(route)
+    current := itemBy(kept,"tab",tab)
+    id := jsonField(current,"id")
+    picker := jsonField(current,"picker")
+    question := jsonField(current,"question")
+    problem := jsonField(current,"problem")
+    if showing && !loading && (id == "" || manual != "") && itemByTab(tabs,tab,route) {
+        sid := uuid()
+        path := route
+        oid := org
+        tok := token
+        native := desktop
+        entry := resource
+        initial := manual != "" ? manual : jsonField(launch,"tab") == tab ? jsonField(launch,"launch") : ""
+        sessions = addSession(sessions,sid,tab,path,workspace)
+        if manual != "" { manual = "" }
+        if launch != "" { consumed() }
+        spawn (() => {
+            destination := terminalDestination(oid,tok,path,entry,native,initial)
+            if itemBy(sessions,"id",sid) == "" { return }
+            if jsonField(destination,"error") != "" {
+                sessions = updateSession(sessions,sid,"problem",jsonQuote(jsonField(destination,"error")))
+                return
+            }
+            if jsonField(destination,"picker") != "" {
+                sessions = updateSession(sessions,sid,"picker",jsonField(destination,"picker"))
+                return
+            }
+            onLine := (line: string) => {
+                if !channel.active() || itemBy(sessions,"id",sid) == "" { return false }
+                if line == "" { return true }
+                event := jsonField(line,"type")
+                if event == "output" {
+                    if !terminalWrite(sid,line) {
+                        sessions = updateSession(sessions,sid,"problem",jsonQuote("Terminal could not accept more output."))
+                        return false
+                    }
+                } else if event == "options" {
+                    sessions = updateSession(sessions,sid,"options",jsonField(line,"options"))
+                } else if event == "status" || event == "closed" {
+                    status := jsonField(line,"status")
+                    sessions = updateSession(sessions,sid,"status",jsonQuote(status))
+                    if event == "closed" {
+                        if jsonField(itemBy(sessions,"id",sid),"options") == "" { sessions = updateSession(sessions,sid,"problem",jsonQuote(status)) }
+                        return false
+                    }
+                } else if event == "review" {
+                    sessions = updateSession(sessions,sid,"question",jsonField(line,"question"))
+                } else if event == "shareable" || event == "console" {
+                    sessions = replaceSession(sessions,sid,refit(shareEvent(readJson(itemBy(sessions,"id",sid)),readJson(line)),room).encode())
+                } else if event == "link" {
+                    if !openExternalUrl(jsonField(line,"url")) { notify("Could not open this link.") }
+                }
+                return true
+            }
+            onReply := () => {
+                if !channel.active() { return "" }
+                reply := jsonField(itemBy(sessions,"id",sid),"reply")
+                if reply != "" {
+                    sessions = updateSession(sessions,sid,"reply","null")
+                    return reply
+                }
+                said := terminalRead(sid)
+                if jsonField(said,"cols") != "" { sessions = replaceSession(sessions,sid,refit(sizeEvent(readJson(itemBy(sessions,"id",sid)),readJson(said)),room).encode()) }
+                return said
+            }
+            outcome := native && oid == "" ? localSession(readJson(destination),session(onLine,onReply)) : gatewaySession(readJson(destination),session(onLine,onReply))
+            if channel.active() && outcome != "" && outcome != "Stopped." && itemBy(sessions,"id",sid) != "" {
+                sessions = updateSession(sessions,sid,"problem",jsonQuote(outcome))
+            }
+        })()
+    }
+
+    shares := !desktop && org != "" && showing && picker == "" && problem == "" && question == "" && jsonField(current,"options") != ""
+    live := jsonField(current,"live")
+    state := jsonField(current,"share")
+    return (
+        <div class={showing ? "relative flex flex-col flex-1 min-h-0 overflow-hidden" : "absolute top-0 left-0 w-px h-px"}>
+            {showing && picker != "" ? (
+                <QuickConnect org={org} token={token} target={picker} instance={id} connect={(data: string) => { manual = data }} />
+            ) : showing && problem != "" ? (
+                <div class="flex flex-1 flex-col gap-3 items-center justify-center px-4">
+                    <span role="alert" class="text-sm text-danger">{problem}</span>
+                    <button class="rounded-lg border border-border px-3 py-1.5 text-xs text-on-surface hover:bg-surface-raised" onClick={() => { sessions = updateSession(sessions,id,"","") }}>Retry</button>
+                </div>
+            ) : showing && question != "" ? (
+                <div class="flex flex-1 items-center justify-center p-4">
+                    <TrustPrompt question={question} answer={(decision: string) => {
+                        review := question
+                        if review == "" || jsonField(itemBy(sessions,"id",id),"question") != review { return }
+                        sessions = updateSession(sessions,id,"question","null")
+                        if decision == "reject" {
+                            sessions = updateSession(sessions,id,"reply",terminalReply(review,""))
+                            return
+                        }
+                        oid := org
+                        tok := token
+                        target := id
+                        spawn (() => {
+                            result := acceptHost(oid,tok,review)
+                            if itemBy(sessions,"id",target) == "" { return }
+                            if jsonField(result,"error") != "" { notify(jsonField(result,"error")) }
+                            sessions = updateSession(sessions,target,"reply",terminalReply(review,jsonField(result,"ticket")))
+                        })()
+                    }} />
+                </div>
+            ) : showing && jsonField(current,"options") != "" ? (
+                <div class="flex flex-1 flex-col min-h-0">
+                {shares ? <ShareBar live={live} state={state} open={() => { sharing = id }} /> : null}
+                <div class="flex flex-1 bg-[#0d0d0d]" role="application" ariaLabel={jsonField(jsonField(current,"options"),"label")}
+                    onResize={(w: number, h: number) => {
+                        room = Box { width: w - 16, height: h - 16 }
+                        if id != "" { sessions = replaceSession(sessions,id,refit(roomChanged(readJson(itemBy(sessions,"id",id))),room).encode()) }
+                    }}>
+                    <span class="absolute w-px h-px overflow-hidden opacity-0" role="status">{jsonField(current,"status")}</span>
+                </div>
+                </div>
+            ) : showing ? (
+                <span class="p-6 text-sm text-on-surface-muted">Loading…</span>
+            ) : null}
+            {sessions.map((session) => (
+                jsonField(session,"options") != "" ? (
+                    <terminal id={jsonField(session,"id")} pixelWidth={boxSide(session,"width",room.width)} pixelHeight={boxSide(session,"height",room.height)} options={jsonField(session,"options")}
+                        class={showing && jsonField(session,"id") == id ? (shares ? "absolute top-14 left-2" : "absolute top-2 left-2") : "absolute top-0 left-0 w-px h-px"}
+                        active={showing && jsonField(session,"id") == id && !obscured && sharing != id && problem == "" && question == ""} />
+                ) : null
+            ))}
+            {shares && sharing == id ? <SharePanel org={org} token={token} live={live} state={state} close={() => { sharing = "" }} /> : null}
+        </div>
+    )
+}
+
+// Somebody else's window decides the size while they type.
+func boxSide(session: string, side: string, room: number) number {
+    size := readJson(session).get("box").num(side)
+    return size > 0 ? size : room
+}
+
+func itemByTab(tabs: WorkspaceTab[], id: string, route: string) bool {
+    for entry in tabs { if entry.id == id && entry.path == route { return true } }
+    return false
+}

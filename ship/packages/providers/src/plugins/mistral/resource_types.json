@@ -1,0 +1,839 @@
+[
+  {
+    "id": "mistral-model",
+    "description": "A Mistral model (base or fine-tuned) with its capabilities and context window",
+    "dependsOn": [
+      {
+        "fieldKey": "job",
+        "targetTypeId": "mistral-fine-tuning-job",
+        "label": "produced by"
+      }
+    ],
+    "supportsMetrics": true,
+    "supportsDelete": false,
+    "iconKey": "cpu",
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "ownedBy",
+        "label": "Owned By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "maxContextLength",
+        "label": "Max Context Length",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "capabilities",
+        "label": "Capabilities",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "aliases",
+        "label": "Aliases",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "archived",
+        "label": "Archived",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "job",
+        "label": "Fine-Tuning Job",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "sensitive": false
+      },
+      {
+        "key": "baseUrl",
+        "label": "API Base URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "mistral-agent",
+    "description": "A Mistral agent: a model with its own instructions, tools and completion arguments. Create, edit (each edit is a new version) and delete.",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "mistral-model",
+        "label": "runs on"
+      },
+      {
+        "fieldKey": "libraries",
+        "targetTypeId": "mistral-library",
+        "label": "searches"
+      },
+      {
+        "fieldKey": "handoffs",
+        "targetTypeId": "mistral-agent",
+        "label": "hands off to"
+      }
+    ],
+    "supportsMetrics": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "app",
+    "displayName": "Agent",
+    "pluralDisplayName": "Agents",
+    "fields": [
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "instructions",
+        "label": "Instructions",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tools",
+        "label": "Tools",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "libraries",
+        "label": "Libraries",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "handoffs",
+        "label": "Handoffs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "versionCount",
+        "label": "Versions",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "versionMessage",
+        "label": "Version Note",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentChat",
+        "label": "Available in Le Chat",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "sensitive": false,
+        "description": "Pass as `agent_id` to the Conversations API"
+      },
+      {
+        "key": "name",
+        "label": "Agent Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "mistral-library",
+    "description": "A Mistral document library that agents search through a document_library tool. Create, rename and delete.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Library",
+    "pluralDisplayName": "Libraries",
+    "fields": [
+      {
+        "key": "libraryId",
+        "label": "Library ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "documents",
+        "label": "Documents",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalSize",
+        "label": "Total Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ownerType",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "libraryId",
+        "label": "Library ID",
+        "sensitive": false,
+        "description": "Pass in `library_ids` on a document_library tool"
+      },
+      {
+        "key": "name",
+        "label": "Library Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "mistral-voice",
+    "description": "A Mistral TTS voice: a built-in preset or a workspace voice clone",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "mic",
+    "displayName": "Voice",
+    "pluralDisplayName": "Voices",
+    "fields": [
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "gender",
+        "label": "Gender",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "age",
+        "label": "Age",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "languages",
+        "label": "Languages",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "custom",
+        "label": "Custom Clone",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "voiceId",
+        "label": "Voice ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Voice Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "mistral-fine-tuning-job",
+    "description": "A Mistral fine-tuning job and the checkpoint it produces",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "mistral-model",
+        "label": "trained from"
+      },
+      {
+        "fieldKey": "trainingFiles",
+        "targetTypeId": "mistral-file",
+        "label": "trains on"
+      },
+      {
+        "fieldKey": "validationFiles",
+        "targetTypeId": "mistral-file",
+        "label": "validates on"
+      }
+    ],
+    "supportsDelete": false,
+    "iconKey": "sliders",
+    "displayName": "Fine-Tuning Job",
+    "pluralDisplayName": "Fine-Tuning Jobs",
+    "fields": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "model",
+        "label": "Base Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "fineTunedModel",
+        "label": "Fine-Tuned Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "jobType",
+        "label": "Job Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "suffix",
+        "label": "Suffix",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "trainingFiles",
+        "label": "Training Files",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "validationFiles",
+        "label": "Validation Files",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "trainedTokens",
+        "label": "Trained Tokens",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "autoStart",
+        "label": "Auto Start",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "modifiedAt",
+        "label": "Modified",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fineTunedModel",
+        "label": "Fine-Tuned Model ID",
+        "sensitive": false
+      },
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "mistral-batch-job",
+    "apiDocsUrl": "https://docs.mistral.ai/api/endpoint/batch#operation-jobs_api_routes_batch_create_batch_job",
+    "description": "An asynchronous batch inference job on the Mistral platform",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "mistral-model",
+        "label": "runs"
+      },
+      {
+        "fieldKey": "inputFiles",
+        "targetTypeId": "mistral-file",
+        "label": "reads"
+      },
+      {
+        "fieldKey": "outputFile",
+        "targetTypeId": "mistral-file",
+        "label": "writes"
+      },
+      {
+        "fieldKey": "errorFile",
+        "targetTypeId": "mistral-file",
+        "label": "errors to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "layers",
+    "displayName": "Batch Job",
+    "pluralDisplayName": "Batch Jobs",
+    "fields": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "inputFiles",
+        "label": "Input Files",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "outputFile",
+        "label": "Output File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "errorFile",
+        "label": "Error File",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "totalRequests",
+        "label": "Total Requests",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "completedRequests",
+        "label": "Completed Requests",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "succeededRequests",
+        "label": "Succeeded Requests",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "failedRequests",
+        "label": "Failed Requests",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "startedAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "completedAt",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobId",
+        "label": "Job ID",
+        "sensitive": false
+      },
+      {
+        "key": "outputFile",
+        "label": "Output File ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "mistral-file",
+    "description": "A file uploaded to Mistral for fine-tuning, batch inference, or OCR",
+    "supportsDelete": true,
+    "iconKey": "file",
+    "displayName": "File",
+    "pluralDisplayName": "Files",
+    "fields": [
+      {
+        "key": "fileId",
+        "label": "File ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "filename",
+        "label": "Filename",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "purpose",
+        "label": "Purpose",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sampleType",
+        "label": "Sample Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "bytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "numLines",
+        "label": "Lines",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "mimetype",
+        "label": "MIME Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fileId",
+        "label": "File ID",
+        "sensitive": false
+      },
+      {
+        "key": "filename",
+        "label": "Filename",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "mistral-api-key",
+    "description": "An organization API key, managed through Mistral's Enterprise-only Admin API",
+    "expiryFields": [
+      {
+        "fieldKey": "expirationDate",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "lastUsedKey": "lastUsed",
+      "createdKey": "createdAt",
+      "parentKey": "createdBy"
+    },
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "hiddenKey",
+        "label": "Masked Key",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "workspaceName",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "product",
+        "label": "Product",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastUsed",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expirationDate",
+        "label": "Expires",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "keyId",
+        "label": "Key ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

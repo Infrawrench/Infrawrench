@@ -1,0 +1,231 @@
+import { includes } from "std/collections"
+import { readJson, jsonValue, jsonField, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+
+// Keep identifiers as strings, including whitespace, until the request boundary.
+export func changeIds(ids: string[], id: string, limit: number) string[] {
+    var next: string[] = []
+    for value in ids { if value != id { next.push(value) } }
+    if id != "" && next.length == ids.length && next.length < limit { next.push(id) }
+    return next
+}
+
+export func principalChoices(raw: string, kind: string) string[] {
+    path := kind == "role" ? "/team/roles" : kind == "member" ? "/team/members" : "/api-keys"
+    scopes := jsonSubArray(raw,"scopes")
+    var result: string[] = []
+    for row in jsonSubArray(raw,path) {
+        role := jsonField(row,"roleSystemKey")
+        var taken = jsonField(row,"systemKey") == "owner" || role == "owner" || (role == "" && jsonField(row,"role") == "owner") || jsonField(row,"revokedAt") != ""
+        for scope in scopes {
+            if jsonField(scope,"principalKind") == kind && jsonField(scope,"principalId") == jsonField(row,"id") { taken = true }
+        }
+        if !taken && jsonField(row,"id") != "" { result.push(row) }
+    }
+    return result
+}
+
+export func scopeInput(kind: string, principal: string, centres: string[], accounts: string[], filter: string) Json {
+    return Json {
+        principalKind: kind, principalId: principal, costCentreIds: centres, accountIds: accounts,
+        savedFilterId: filter == "" ? jsonValue(null) : jsonValue(filter)
+    }
+}
+
+export func scopePath(item: Json) string {
+    id := item.text("principalId")
+    kind := item.text("principalKind")
+    if !includes(["role","member","api_key"],kind) || item.get("principalId").kind() != "string" || id == "" || id == "." || id == ".." { return "" }
+    return "/cost-visibility/" + kind + "/" + encodeUrlComponent(id)
+}
+
+func idList(items: Json, limit: number) bool {
+    if items.kind() != "array" || items.list().length > limit { return false }
+    for id in items.list() { if id.kind() != "string" || id.asText() == "" { return false } }
+    return true
+}
+
+export func scopeAllowed(grants: string[], raw: string, editor: string, method: string, path: string, body: string) bool {
+    if !hasOrgPermission(grants,"team:role:write") || path == "" { return false }
+    if method == "DELETE" {
+        for row in readJson(raw).rows("scopes") { if scopePath(row) == path { return true } }
+        return false
+    }
+    if method != "PUT" || path != "/cost-visibility" || editor == "" { return false }
+    input := readJson(body)
+    target := scopePath(input)
+    filter := input.get("savedFilterId")
+    if target == "" || !idList(input.get("costCentreIds"),50) || !idList(input.get("accountIds"),200) { return false }
+    if filter.kind() != "null" && (filter.kind() != "string" || filter.asText() == "") { return false }
+    if editor == "new" {
+        for option in principalChoices(raw,input.text("principalKind")) {
+            if jsonField(option,"id") == input.text("principalId") { return true }
+        }
+        return false
+    }
+    if scopePath(readJson(editor)) != target { return false }
+    for row in readJson(raw).rows("scopes") { if scopePath(row) == target { return true } }
+    return false
+}
+
+// PUT returns the stored scope with server-owned label, timestamps and id.
+// Only close the editor for the principal and restrictions actually submitted.
+export func scopeConfirmed(input: Json, saved: Json) bool {
+    if scopePath(input) == "" || saved.text("error") != "" { return false }
+    for key in ["principalKind","principalId","costCentreIds","accountIds","savedFilterId"] {
+        if !input.get(key).exists() || !input.get(key).equivalent(saved.get(key)) { return false }
+    }
+    return true
+}
+
+[cfg(test)]
+mod tests {
+    import { slice } from "std/collections"
+    import { jsonValue, readJson } from "std/json"
+    import { assert, assertEq } from "std/testing"
+
+    func scopeVisibilityPath() string { return "/cost-visibility" }
+
+    func scopeWriterGrants() string[] { return ["\"team:role:write\""] }
+
+    func sampleScope() Json {
+        return Json {
+            principalKind: "role",
+            principalId: "ops/a",
+            accountIds: ["production"],
+            costCentreIds: ["platform"],
+            savedFilterId: jsonValue(null)
+        }
+    }
+
+    func sampleRaw() string {
+        return Json {
+            scopes: [sampleScope()],
+            "/team/roles": [
+                Json { id: "root", systemKey: "owner" },
+                Json { id: "ops/a" },
+                Json { id: "available" }
+            ],
+            "/team/members": [
+                Json { id: "legacy", role: "owner" },
+                Json { id: "root", role: "member", roleSystemKey: "owner" },
+                Json { id: "ops/a", role: "member" }
+            ],
+            "/api-keys": [
+                Json { id: "revoked", revokedAt: "2026-01-01" },
+                Json { id: "current", revokedAt: jsonValue(null) }
+            ]
+        }.encode()
+    }
+
+    func applyScope(editor: string, changes: Json) bool {
+        payload := sampleScope().merge(changes).encode()
+        return scopeAllowed(scopeWriterGrants(), sampleRaw(), editor, "PUT", scopeVisibilityPath(), payload)
+    }
+
+    func choiceIds(raw: string, kind: string) string[] {
+        var ids: string[] = []
+        for row in principalChoices(raw, kind) {
+            ids.push(readJson(row).text("id"))
+        }
+        return ids
+    }
+
+    [test]
+    func scope_candidates_exclude_owners_revoked_keys_and_existing_scopes_within_kind() {
+        raw := sampleRaw()
+        assertEq(choiceIds(raw, "role"), ["available"])
+        assertEq(choiceIds(raw, "member"), ["ops/a"])
+        assertEq(choiceIds(raw, "api_key"), ["current"])
+        assert(applyScope("new", Json { principalId: "available" }))
+        assert(applyScope("new", Json { principalKind: "member" }))
+        assert(!applyScope("new", Json {}))
+        assert(!applyScope("new", Json { principalId: "root" }))
+        assert(!applyScope("new", Json { principalKind: "api_key", principalId: "revoked" }))
+    }
+
+    [test]
+    func changes_require_role_write_matching_editor_and_existing_delete_target() {
+        example := sampleScope()
+        edit := example.encode()
+        raw := sampleRaw()
+        path := scopePath(example)
+        assertEq(path, "/cost-visibility/role/ops%2Fa")
+        assert(applyScope(edit, Json {}))
+        assert(!applyScope("", Json {}))
+        assert(!applyScope(edit, Json { principalKind: "member" }))
+        assert(!applyScope(edit, Json { principalId: "available" }))
+        assert(scopeAllowed(scopeWriterGrants(), raw, "", "DELETE", path, ""))
+        assert(!scopeAllowed(scopeWriterGrants(), raw, "", "DELETE", path + "/other", ""))
+        assert(!scopeAllowed(scopeWriterGrants(), raw, "", "DELETE", "/cost-visibility/role/available", ""))
+        assert(!scopeAllowed(scopeWriterGrants(), raw, edit, "POST", scopeVisibilityPath(), edit))
+        assert(!scopeAllowed(scopeWriterGrants(), raw, edit, "PUT", path, edit))
+
+        var emptyGrants: string[] = []
+        grantSets := [emptyGrants, ["\"team:read\""], ["\"apikeys:write\""]]
+        for grants in grantSets {
+            assert(!scopeAllowed(grants, raw, edit, "PUT", scopeVisibilityPath(), edit))
+            assert(!scopeAllowed(grants, raw, "", "DELETE", path, ""))
+        }
+
+        badIds := [jsonValue(""), jsonValue("."), jsonValue(".."), jsonValue(null), jsonValue(22)]
+        for principalId in badIds {
+            assertEq(scopePath(example.set("principalId", principalId)), "")
+        }
+        assertEq(scopePath(example.set("principalKind", "../roles")), "")
+    }
+
+    [test]
+    func selection_limits_literal_ids_and_explicit_nulls_survive_editing_and_serialization() {
+        example := sampleScope()
+        edit := example.encode()
+        id := " \"example\" / 東京 \n "
+        var emptyIds: string[] = []
+        next := changeIds(emptyIds, id, 1)
+        assertEq(next, [id])
+        assertEq(changeIds(next, "second", 1), [id])
+        assertEq(changeIds(next, id, 1), emptyIds)
+        expected := example.set("principalId", id).set("costCentreIds", [id]).set("accountIds", emptyIds)
+        assert(scopeInput("role", id, next, emptyIds, "").equivalent(expected))
+
+        var ids: string[] = []
+        var i = 0
+        for i < 201 {
+            ids.push("" + i)
+            i = i + 1
+        }
+        assert(applyScope(edit, Json { accountIds: slice(ids, 1, 201), costCentreIds: slice(ids, 0, 50) }))
+        assert(!applyScope(edit, Json { accountIds: ids }))
+        assert(!applyScope(edit, Json { costCentreIds: slice(ids, 0, 51) }))
+
+        badAccounts := [jsonValue(null), Json {}, jsonValue([""]), jsonValue([3])]
+        for accountIds in badAccounts {
+            assert(!applyScope(edit, Json { accountIds }))
+        }
+        badFilters := [jsonValue(""), jsonValue([]), jsonValue(false)]
+        for savedFilterId in badFilters {
+            assert(!applyScope(edit, Json { savedFilterId }))
+        }
+    }
+
+    [test]
+    func only_confirmation_of_submitted_principal_and_restrictions_can_close_edit() {
+        input := sampleScope()
+        saved := input.set("id", "stored").set("principalLabel", "Operations")
+        assert(scopeConfirmed(input, saved))
+        var emptyIds: string[] = []
+        patches := [
+            input.set("principalKind", "member"),
+            input.set("principalId", "other"),
+            input.set("accountIds", emptyIds),
+            input.set("costCentreIds", ["operations"]),
+            input.set("savedFilterId", "different"),
+            input.dropKey("savedFilterId"),
+            input.set("error", "Denied")
+        ]
+        for candidate in patches {
+            assert(!scopeConfirmed(input, candidate))
+        }
+    }
+}

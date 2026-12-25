@@ -1,0 +1,243 @@
+// Recording deployments: those seen while an account is read, those GitHub
+// knows of, and those sent to the API. A deployment seen again is updated.
+
+import { dict, includes, slice } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { finite } from "std/math"
+import { testPattern } from "std/regex"
+import { SqlDb, sqlExec } from "std/sql"
+import { endsWith, indexOf, join, len, split, startsWith, substring, toLower, trim } from "std/str"
+import { uuid } from "std/crypto"
+import { isoFromMillis, isoMillis } from "std/time"
+import { ClientReply, Plugin, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn } from "./auth"
+import { Outcome, broken, done, findRow, refused, rowsOrLog } from "./found"
+import { orNull } from "./inventory"
+
+const STATUSES: string[] = ["success", "failure", "in_progress", "canceled"]
+const BATCH = 200
+
+// Providers write a repository as an address of any kind, or as owner/name,
+// which is what GitHub takes. "" when there is none.
+export func normalizeRepository(given: string) string {
+    var name = trim(given)
+    var rest = name
+    for start in ["https://", "http://", "ssh://git@", "git@"] {
+        if startsWith(toLower(rest), start) {
+            rest = substring(rest, len(start), len(rest))
+            break
+        }
+    }
+    if startsWith(toLower(rest), "www.") { rest = substring(rest, 4, len(rest)) }
+    var onGithub = false
+    for host in ["github.com", "gitlab.com", "bitbucket.org"] {
+        if startsWith(toLower(rest), host + "/") || startsWith(toLower(rest), host + ":") {
+            name = substring(rest, len(host) + 1, len(rest))
+            onGithub = host == "github.com"
+            break
+        }
+    }
+    if endsWith(toLower(name), ".git") { name = substring(name, 0, len(name) - 4) }
+    for endsWith(name, "/") { name = substring(name, 0, len(name) - 1) }
+    // An address may go on past the repository.
+    return onGithub ? join(slice(split(name, "/"), 0, 2), "/") : name
+}
+
+const COLUMNS: string[] = [
+    "id", "organization_id", "source", "external_key", "account_id", "plugin_id", "resource_type_id", "resource_id", "target_resource_id", "kind", "name", "environment",
+    "repository", "commit_sha", "commit_at", "deployed_at", "status", "is_rollback", "url", "created_at", "updated_at"
+]
+
+// Rows are named by their columns. Returns why they were not kept, or "".
+export func saveDeployEvents(services: ApiServices, orgId: string, rows: Json[]) string {
+    now := isoFromMillis(currentMillis(services))
+    for start := 0; start < rows.length; start = start + BATCH {
+        var args: Json[] = []
+        var groups: string[] = []
+        for given in slice(rows, start, start + BATCH) {
+            row := given.merge(Json { id: uuid(), organization_id: orgId, created_at: now, updated_at: now })
+            var marks: string[] = []
+            for column in COLUMNS {
+                args.push(row.get(column).present() ? row.get(column) : jsonValue(null))
+                marks.push("$" + args.length)
+            }
+            groups.push("(" + join(marks, ", ") + ")")
+        }
+        var changes: string[] = []
+        for column in ["name", "environment", "repository", "commit_sha", "deployed_at", "status", "is_rollback", "url", "target_resource_id", "updated_at"] { changes.push(column + " = excluded." + column) }
+        // A source that no longer says when the commit was made does not undo it.
+        changes.push("commit_at = COALESCE(excluded.commit_at, deploy_events.commit_at)")
+        sql := "INSERT INTO deploy_events (" + join(COLUMNS, ", ") + ") VALUES " + join(groups, ", ") + " ON CONFLICT (organization_id, external_key) DO UPDATE SET " + join(changes, ", ")
+        problem := match sqlExec(services.db, sql, args) { ok(_) => "", err(e) => e.message }
+        if problem != "" { return problem }
+    }
+    return ""
+}
+
+// From an account ----------------------------------------------------------
+
+func short(value: Json, most: number) string { return value.kind() == "string" ? substring(trim(value.asText()), 0, most) : "" }
+
+func timeIn(text: string) Json { return text != "" && finite(isoMillis(text)) ? jsonValue(isoFromMillis(isoMillis(text))) : jsonValue(null) }
+
+func described(typeId: string, externalId: Json, name: string, fields: Json, outputs: Json) Json {
+    return Json { resourceTypeId: typeId, externalId, displayName: name, fields, outputs, resolvedOutputs: outputs }
+}
+
+// `items` is all that was just read from the account, as the inventory keeps
+// it. Never stops the reading: the next one sees the same deployments.
+export func recordDeploys(services: ApiServices, orgId: string, accountId: string, plugin: Plugin, items: Json[]) void {
+    if plugin.extra == null { return }
+    extra := plugin.extra
+    ask := (name: string, args: Json[]) => {
+        if !extra.has(name) { return jsonValue(null) }
+        call := extra.getOr(name, (_args: Json[]) => ClientReply.Ok(jsonValue(null)))
+        reply := call(args)
+        return replyOk(reply) ? replyJson(reply) : jsonValue(null)
+    }
+    if !extra.has("deployEvents") { return }
+    var kinds: string[] = []
+    for id in ask("deployEvents", []).rows("resourceTypeIds") { kinds.push(id.asText()) }
+
+    seen := dict<Json>()
+    targets := dict<string>()
+    var deploys: Json[] = []
+    var missing: string[] = []
+    asRow := (item: Json) => described(item.text("resourceTypeId"), item.get("externalId"), item.text("displayName"), item.get("fieldsJson"), item.get("outputsJson"))
+    for item in items { seen.put(item.text("id"), asRow(item)) }
+    for item in items {
+        if !includes(kinds, item.text("resourceTypeId")) { continue }
+        deploys.push(item)
+        var target = item.text("parentResourceId")
+        if target == "" {
+            named := ask("targetOf", [asRow(item)])
+            if named.text("externalId") != "" { target = accountId + ":" + named.text("resourceTypeId") + ":" + named.text("externalId") }
+        }
+        targets.put(item.text("id"), target)
+        if target != "" && !seen.has(target) && !includes(missing, target) { missing.push(target) }
+    }
+    for start := 0; start < missing.length; start = start + BATCH {
+        args := [jsonValue(orgId)]
+        var marks: string[] = []
+        for id in slice(missing, start, start + BATCH) {
+            args.push(jsonValue(id))
+            marks.push("$" + args.length)
+        }
+        for r in rowsOrLog(services.db, "[sync] deployments", "SELECT id, resource_type_id, external_id, display_name, fields_json, outputs_json FROM resources WHERE organization_id = $1 AND id IN (" + join(marks, ", ") + ")", args) {
+            seen.put(r.text("id"), described(r.text("resource_type_id"), r.get("external_id"), r.text("display_name"), jsonColumn(r, "fields_json"), jsonColumn(r, "outputs_json")))
+        }
+    }
+
+    var rows: Json[] = []
+    for item in deploys {
+        target := targets.getOr(item.text("id"), "")
+        facts := ask("toDeployEvent", [asRow(item), seen.getOr(target, jsonValue(null))])
+        at := timeIn(facts.text("deployedAt"))
+        if (facts.text("kind") != "deployment" && facts.text("kind") != "pipeline") || !at.present() || !includes(STATUSES, facts.text("status")) { continue }
+        name := short(facts.get("name"), 300)
+        rows.push(Json {
+            source: "plugin", external_key: item.get("id"), account_id: accountId, plugin_id: item.get("pluginId"), resource_type_id: item.get("resourceTypeId"), resource_id: item.get("id"),
+            target_resource_id: orNull(target), kind: facts.get("kind"), name: name != "" ? name : item.text("displayName"), environment: orNull(short(facts.get("environment"), 200)),
+            repository: orNull(normalizeRepository(short(facts.get("repository"), 300))), commit_sha: orNull(short(facts.get("commitSha"), 64)), commit_at: timeIn(short(facts.get("commitAt"), 64)),
+            deployed_at: at, status: facts.get("status"), is_rollback: facts.flag("isRollback"), url: orNull(short(facts.get("url"), 2000))
+        })
+    }
+    problem := saveDeployEvents(services, orgId, rows)
+    if problem != "" { eprintln("[sync] the deployments of account " + accountId + " were not recorded: " + problem) }
+}
+
+// From the API -------------------------------------------------------------
+
+struct Given {
+    text: string
+    problem: string
+}
+
+func textIn(body: Json, key: string, most: number, required: bool) Given {
+    text := trim(body.text(key))
+    if len(text) > most { return Given { text, problem: key + " is at most " + most + " characters" } }
+    return Given { text, problem: required && text == "" ? key + " is required" : "" }
+}
+
+func whenIn(body: Json, key: string, required: bool) Given {
+    given := textIn(body, key, 64, required)
+    return given.problem == "" && given.text != "" && !timeIn(given.text).present() ? Given { text: "", problem: key + " must be an ISO 8601 timestamp" } : given
+}
+
+// { id } of the deployment `POST /dora/deployments` describes.
+export func recordSentDeploy(services: ApiServices, orgId: string, body: Json) Outcome {
+    known := "status must be one of " + join(STATUSES, ", ")
+    if body.get("status").exists() && !includes(STATUSES, body.text("status")) { return refused(400, known) }
+    for key in ["externalId", "isRollback", "commitSha", "url", "name", "environment", "repository", "commitAt", "deployedAt"] {
+        value := body.get(key)
+        if key == "isRollback" {
+            if value.exists() && value.kind() != "boolean" { return refused(400, "isRollback must be a boolean") }
+        } else if value.present() && value.kind() != "string" { return refused(400, key + " must be a string") }
+    }
+    externalId := textIn(body, "externalId", 200, true)
+    sha := textIn(body, "commitSha", 64, false)
+    url := textIn(body, "url", 2000, false)
+    name := textIn(body, "name", 300, true)
+    place := textIn(body, "environment", 200, true)
+    repository := textIn(body, "repository", 300, false)
+    commitAt := whenIn(body, "commitAt", false)
+    deployedAt := whenIn(body, "deployedAt", true)
+    var badSha = sha.problem
+    if badSha == "" && sha.text != "" && !testPattern("^[0-9a-f]{7,64}$", "i", sha.text) { badSha = "commitSha must be a hexadecimal commit SHA" }
+    var badUrl = url.problem
+    if badUrl == "" && url.text != "" && !startsWith(toLower(url.text), "http://") && !startsWith(toLower(url.text), "https://") { badUrl = "url must be an http(s) URL" }
+    for problem in [externalId.problem, badSha, badUrl, name.problem, place.problem, repository.problem, commitAt.problem, deployedAt.problem] { if problem != "" { return refused(400, problem) } }
+
+    key := "api:" + externalId.text
+    problem := saveDeployEvents(services, orgId, [Json {
+        source: "api", external_key: key, kind: "deployment", name: name.text, environment: place.text, repository: orNull(normalizeRepository(repository.text)), commit_sha: orNull(sha.text),
+        commit_at: timeIn(commitAt.text), deployed_at: timeIn(deployedAt.text), status: body.text("status") != "" ? body.text("status") : "success", is_rollback: body.flag("isRollback"), url: orNull(url.text)
+    }])
+    if problem != "" { return broken("[dora]", problem) }
+    saved := findRow(services.db, "SELECT id FROM deploy_events WHERE organization_id = $1 AND external_key = $2", [jsonValue(orgId), jsonValue(key)])
+    return saved.row.text("id") != "" ? done(Json { id: saved.row.get("id") }) : broken("[dora]", saved.problem)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { HostServices, PluginClient } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func what_an_account_deployed_is_kept_and_updated() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        services := ApiServices { db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, nowSec: () => 1766656800 }
+        extra := dict<async (args: Json[]) => ClientReply>()
+        extra.put("deployEvents", (_args: Json[]) => ClientReply.Ok(Json { resourceTypeIds: ["deploy"] }))
+        extra.put("targetOf", (args: Json[]) => ClientReply.Ok(Json { resourceTypeId: "project", externalId: args[0].get("fields").text("project") }))
+        extra.put("toDeployEvent", (args: Json[]) => ClientReply.Ok(Json {
+            kind: "deployment", name: args[1].get("fields").text("name"), environment: "production", repository: "git@github.com:acme/site.git", commitSha: " abcdef1 ", commitAt: args[0].get("fields").get("commitAt"),
+            deployedAt: args[0].get("fields").get("at"), status: args[0].get("resolvedOutputs").get("state"), isRollback: false, url: ""
+        }))
+        plugin := Plugin { manifest: Json { id: "fake" }, resourceTypes: [], createClient: (_c: Json, _s: HostServices) => null, extra }
+        item := (id: string, typeId: string, fields: Json, state: string) => Json { id: "a:" + typeId + ":" + id, pluginId: "fake", resourceTypeId: typeId, displayName: id, externalId: id, fieldsJson: fields, outputsJson: Json { state }, parentResourceId: null }
+        // The project was read some other time.
+        assertEq(match sqlExec(db, "INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, display_name, external_id, fields_json, outputs_json) VALUES ('a:project:p', 'o', 'a', 'fake', 'project', 'p', 'p', '{\"name\":\"Site\"}', '{}')", []) { ok(_) => "", err(e) => e.message }, "")
+        recordDeploys(services, "o", "a", plugin, [
+            item("d1", "deploy", Json { project: "p", at: "2025-12-24T10:00:00Z", commitAt: "2025-12-24T09:00:00Z" }, "in_progress"),
+            item("d2", "deploy", Json { project: "q", at: "never" }, "success"),
+            item("d3", "deploy", Json { project: "q", at: "2025-12-24T10:00:00Z" }, "ready"),
+            item("p2", "project", Json { name: "Other" }, "")
+        ])
+        recordDeploys(services, "o", "a", plugin, [item("d1", "deploy", Json { project: "p", at: "2025-12-24T10:05:00Z" }, "success")])
+        assertEq(rowsOrLog(db, "", "SELECT id FROM deploy_events", []).length, 1)
+        row := findRow(db, "SELECT * FROM deploy_events", []).row
+        assertEq(
+            join([row.text("source"), row.text("external_key"), row.text("account_id"), row.text("target_resource_id"), row.text("name"), row.text("repository"), row.text("commit_sha"), row.text("commit_at"), row.text("deployed_at"), row.text("status")], " "),
+            "plugin a:deploy:d1 a a:project:p Site acme/site abcdef1 2025-12-24T09:00:00.000Z 2025-12-24T10:05:00.000Z success"
+        )
+        assertEq(normalizeRepository("https://www.github.com/acme/site/tree/main"), "acme/site")
+        assertEq(normalizeRepository("https://git.example.com/acme/site.git"), "https://git.example.com/acme/site")
+    }
+}

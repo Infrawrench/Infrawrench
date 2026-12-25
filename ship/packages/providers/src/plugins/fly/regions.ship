@@ -1,0 +1,89 @@
+import { jsonValue } from "std/json"
+import { toUpper } from "std/str"
+import { sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+
+export func regionInfo() Json {
+    return Json {
+        ams: Json { location: "Amsterdam, Netherlands", flag: "\u{1F1F3}\u{1F1F1}" },
+        arn: Json { location: "Stockholm, Sweden", flag: "\u{1F1F8}\u{1F1EA}" },
+        atl: Json { location: "Atlanta, Georgia (US)", flag: "\u{1F1FA}\u{1F1F8}" },
+        bog: Json { location: "Bogotá, Colombia", flag: "\u{1F1E8}\u{1F1F4}" },
+        bom: Json { location: "Mumbai, India", flag: "\u{1F1EE}\u{1F1F3}" },
+        bos: Json { location: "Boston, Massachusetts (US)", flag: "\u{1F1FA}\u{1F1F8}" },
+        cdg: Json { location: "Paris, France", flag: "\u{1F1EB}\u{1F1F7}" },
+        den: Json { location: "Denver, Colorado (US)", flag: "\u{1F1FA}\u{1F1F8}" },
+        dfw: Json { location: "Dallas, Texas (US)", flag: "\u{1F1FA}\u{1F1F8}" },
+        ewr: Json { location: "Secaucus, NJ (US)", flag: "\u{1F1FA}\u{1F1F8}" },
+        eze: Json { location: "Buenos Aires, Argentina", flag: "\u{1F1E6}\u{1F1F7}" },
+        fra: Json { location: "Frankfurt, Germany", flag: "\u{1F1E9}\u{1F1EA}" },
+        gdl: Json { location: "Guadalajara, Mexico", flag: "\u{1F1F2}\u{1F1FD}" },
+        gig: Json { location: "Rio de Janeiro, Brazil", flag: "\u{1F1E7}\u{1F1F7}" },
+        gru: Json { location: "São Paulo, Brazil", flag: "\u{1F1E7}\u{1F1F7}" },
+        hkg: Json { location: "Hong Kong", flag: "\u{1F1ED}\u{1F1F0}" },
+        iad: Json { location: "Ashburn, Virginia (US)", flag: "\u{1F1FA}\u{1F1F8}" },
+        jnb: Json { location: "Johannesburg, South Africa", flag: "\u{1F1FF}\u{1F1E6}" },
+        lax: Json { location: "Los Angeles, California (US)", flag: "\u{1F1FA}\u{1F1F8}" },
+        lhr: Json { location: "London, United Kingdom", flag: "\u{1F1EC}\u{1F1E7}" },
+        mad: Json { location: "Madrid, Spain", flag: "\u{1F1EA}\u{1F1F8}" },
+        mia: Json { location: "Miami, Florida (US)", flag: "\u{1F1FA}\u{1F1F8}" },
+        nrt: Json { location: "Tokyo, Japan", flag: "\u{1F1EF}\u{1F1F5}" },
+        ord: Json { location: "Chicago, Illinois (US)", flag: "\u{1F1FA}\u{1F1F8}" },
+        otp: Json { location: "Bucharest, Romania", flag: "\u{1F1F7}\u{1F1F4}" },
+        phx: Json { location: "Phoenix, Arizona (US)", flag: "\u{1F1FA}\u{1F1F8}" },
+        qro: Json { location: "Querétaro, Mexico", flag: "\u{1F1F2}\u{1F1FD}" },
+        scl: Json { location: "Santiago, Chile", flag: "\u{1F1E8}\u{1F1F1}" },
+        sea: Json { location: "Seattle, Washington (US)", flag: "\u{1F1FA}\u{1F1F8}" },
+        sin: Json { location: "Singapore", flag: "\u{1F1F8}\u{1F1EC}" },
+        sjc: Json { location: "San Jose, California (US)", flag: "\u{1F1FA}\u{1F1F8}" },
+        syd: Json { location: "Sydney, Australia", flag: "\u{1F1E6}\u{1F1FA}" },
+        waw: Json { location: "Warsaw, Poland", flag: "\u{1F1F5}\u{1F1F1}" },
+        yul: Json { location: "Montreal, Canada", flag: "\u{1F1E8}\u{1F1E6}" },
+        yyz: Json { location: "Toronto, Canada", flag: "\u{1F1E8}\u{1F1E6}" }
+    }
+}
+
+export func formatRegion(code: string) string {
+    if code == "" { return "" }
+    info := regionInfo().get(code)
+    if info.kind() != "object" { return code }
+    return code + " (" + info.text("location") + ")"
+}
+
+export func staticRegionOptions() Json[] {
+    table := regionInfo()
+    var out: Json[] = []
+    for code in table.keys() {
+        info := table.get(code)
+        out.push(Json {
+            id: code,
+            label: toUpper(code),
+            location: info.text("location"),
+            flag: info.text("flag")
+        })
+    }
+    return out
+}
+
+export func regionOptionsFrom(rows: Json[], requireMpg: bool) Json[] {
+    table := regionInfo()
+    var out: Json[] = []
+    for r in rows {
+        code := r.text("code")
+        if code == "" || r.flag("deprecated") { continue }
+        if requireMpg && !r.flag("mpg_available") { continue }
+        known := table.get(code)
+        loc := r.text("name") != "" ? r.text("name") : (known.kind() == "object" ? known.text("location") : code)
+        location := r.flag("requires_paid_plan") ? loc + " (paid plans)" : loc
+        var opt = Json {
+            id: code,
+            label: toUpper(code),
+            location
+        }
+        if known.kind() == "object" {
+            opt = opt.set("flag", jsonValue(known.text("flag")))
+        }
+        out.push(opt)
+    }
+    return sorted(out, (a: Json, b: Json) => compareLabels(a.text("id"), b.text("id")))
+}

@@ -1,0 +1,210 @@
+import { githubRepositories } from "../components/githubIntegration"
+import { matchPath, queryParam } from "std/router"
+import { watch } from "std/signal"
+import { encodeUrlComponent } from "std/url"
+import { jsonArrayItems, jsonField } from "std/json"
+import { containsText } from "std/str"
+import { sleep } from "std/time"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { cloudWorkflowHistory, loadWorkflowRuns } from "@infrawrench/ship-ui-core/workflows/history"
+import {
+    cloudWorkflowRows,
+    loadWorkflows,
+    localSecretRequest,
+    tickWorkflowSchedule,
+} from "@infrawrench/ship-ui-core/workflows/repository"
+import { Wait, refreshDue } from "../components/live/watch"
+import { pendingApprovals } from "../components/WorkflowApprovals"
+import { Workspace } from "../state/Workspace"
+import { workflowListResponse } from "../state/actions"
+
+export func watchWorkflows(app: Workspace) {
+    watch(() => {
+        if app.desktop && !app.workflow.scheduleStarted {
+            app.workflow.scheduleStarted = true
+            spawn (() => {
+                for app.desktop {
+                    ran := tickWorkflowSchedule()
+                    if ran && app.workflow.scope == "workflow:" && app.session.orgId == "" && !app.workflow.busy {
+                        app.workflow.rows = loadWorkflows()
+                        app.workflow.history = loadWorkflowRuns(app.workflow.selectedId)
+                    }
+                    if !ran { sleep(30000) }
+                }
+            })()
+        }
+    })
+    watch(() => {
+        if !matchPath("/workflows",app.nav.route) || app.session.orgId == "" {
+            if app.inbox.scope != "" {
+                app.inbox.scope = ""
+                app.inbox.epoch = app.inbox.epoch + 1
+                app.inbox.rows = []
+                app.inbox.busy = false
+                app.inbox.issue = ""
+            }
+        } else if app.inbox.scope != app.session.orgId {
+            app.inbox.scope = app.session.orgId
+            app.inbox.loaded = false
+            app.inbox.rows = []
+            app.inbox.busy = false
+            app.inbox.issue = ""
+            app.inbox.epoch = app.inbox.epoch + 1
+            oid := app.session.orgId
+            tok := app.session.token
+            epoch := app.inbox.epoch
+            spawn (() => {
+                wait := Wait {}
+                for epoch == app.inbox.epoch {
+                    if !app.inbox.busy {
+                        before := app.inbox.decisionRevision
+                        data := loadSettingsRawJson(oid,tok,"/workflow-approvals?status=pending")
+                        if epoch == app.inbox.epoch && before == app.inbox.decisionRevision && !app.inbox.busy {
+                            if workflowListResponse(data) {
+                                app.inbox.loaded = true
+                                app.inbox.rows = pendingApprovals(data)
+                                if app.inbox.issue == "Failed to load approval requests" { app.inbox.issue = "" }
+                            } else if !app.inbox.loaded && app.inbox.issue == "" {
+                                app.inbox.issue = "Failed to load approval requests"
+                            }
+                        }
+                    }
+                    // Refresh more frequently during an interactive run so an
+                    // approval can arrive before a short wait expires.
+                    for epoch == app.inbox.epoch && !refreshDue(wait, oid, tok, "workflow-approvals", Json {}, app.workflow.running != "" ? 4000 : 15000, 60000) { sleep(500) }
+                }
+            })()
+        }
+    })
+    watch(() => {
+        if matchPath("/workflows",app.nav.route) {
+            scope := "workflow:" + app.session.orgId
+            if app.workflow.scope != scope {
+                app.workflow.breakpoints = ""
+                app.workflow.checkingWorkflow = false
+                app.workflow.pausedLine = ""
+                app.workflow.debugAction = ""
+                app.workflow.debugLine = ""
+                app.workflow.debugDeadline = 0
+                app.workflow.question = ""
+                app.workflow.answer = ""
+                app.workflow.triggerRepos = ""
+                app.workflow.triggerBudgets = ""
+                app.workflow.githubConfigured = false
+                app.workflow.triggerLoading = false
+                app.workflow.triggerRefresh = app.workflow.triggerRefresh + 1
+                app.workflow.scope = scope
+                app.workflow.revision = app.workflow.revision + 1
+                app.secrets.request = ""
+                app.secrets.busy = false
+                app.secrets.items = []
+                app.secrets.ids = ""
+                app.workflow.selectedId = ""
+                app.workflow.historyId = ""
+                app.workflow.cloudValues = ""
+                app.workflow.history = []
+                app.workflow.status = ""
+                app.workflow.issue = ""
+                app.workflow.running = ""
+                app.workflow.busy = app.session.orgId != ""
+                app.workflow.rows = []
+                if app.session.orgId == "" {
+                    app.workflow.rows = loadWorkflows()
+                } else {
+                    oid := app.session.orgId
+                    tok := app.session.token
+                    rev := app.workflow.revision
+                    spawn (() => {
+                        raw := loadSettingsRawJson(oid,tok,"/workflows")
+                        if app.workflow.revision == rev {
+                            if !containsText(raw,"[") { app.workflow.issue = "Unable to load organization workflows." }
+                            app.workflow.rows = cloudWorkflowRows(raw)
+                            app.workflow.busy = false
+                        }
+                    })()
+                }
+            }
+            if app.session.orgId != "" && app.workflow.loadedTriggers != app.workflow.triggerRefresh {
+                app.workflow.loadedTriggers = app.workflow.triggerRefresh
+                app.workflow.triggerLoading = true
+                generation := app.workflow.triggerRefresh
+                oid := app.session.orgId
+                tok := app.session.token
+                spawn (() => {
+                    if app.workflow.triggerBudgets == "" {
+                        limits := loadSettingsRawJson(oid,tok,"/budgets")
+                        if generation != app.workflow.triggerRefresh || oid != app.session.orgId { return }
+                        if workflowListResponse(limits) { app.workflow.triggerBudgets = limits }
+                    }
+                    github := githubRepositories(oid,tok)
+                    if generation == app.workflow.triggerRefresh && oid == app.session.orgId {
+                        if github.text("error") == "" {
+                            app.workflow.triggerRepos = github.encode()
+                            app.workflow.githubConfigured = github.flag("configured")
+                        }
+                        app.workflow.triggerLoading = false
+                    }
+                })()
+            }
+            app.workflow.selectedId = queryParam(app.nav.route,"workflow")
+            if app.workflow.selectedId == "" { app.secrets.request = ""; app.secrets.ids = ""; app.secrets.items = [] }
+            if (app.session.orgId != "" || app.desktop) && app.workflow.selectedId != "" && app.secrets.request != app.workflow.selectedId {
+                app.inbox.assignmentRevision = app.inbox.assignmentRevision + 1
+                generation := app.inbox.assignmentRevision
+                app.secrets.request = app.workflow.selectedId
+                app.secrets.ids = ""
+                app.secrets.items = []
+                app.secrets.issue = ""
+                app.secrets.dirty = false
+                oid := app.session.orgId
+                tok := app.session.token
+                id := app.workflow.selectedId
+                rev := app.workflow.revision
+                spawn (() => {
+                    local := oid == "" ? localSecretRequest(id,"list","","","") : ""
+                    list := oid == "" ? jsonField(local,"secrets") : loadSettingsRawJson(oid,tok,"/workflow-secrets")
+                    assigned := oid == "" ? local : loadSettingsRawJson(oid,tok,"/workflows/" + encodeUrlComponent(id) + "/secrets")
+                    ids := jsonField(assigned,"secretIds")
+                    if app.workflow.revision == rev && app.inbox.assignmentRevision == generation && app.workflow.selectedId == id && app.session.orgId == oid {
+                        if workflowListResponse(list) && workflowListResponse(ids) {
+                            app.secrets.items = jsonArrayItems(list)
+                            app.secrets.ids = ids
+                        } else { app.secrets.issue = "Could not load workflow secrets." }
+                    }
+                })()
+            }
+            if app.workflow.historyId != app.workflow.selectedId {
+                if app.workflow.running == "" {
+                    app.workflow.breakpoints = ""
+                    app.workflow.status = ""
+                    app.workflow.currentRunId = ""
+                    app.workflow.runOutput = ""
+                }
+                app.workflow.historyId = app.workflow.selectedId
+                app.workflow.cloudTypes = ""
+                app.workflow.cloudValues = ""
+                app.workflow.history = []
+                if app.session.orgId == "" {
+                    app.workflow.history = loadWorkflowRuns(app.workflow.selectedId)
+                } else if app.workflow.selectedId != "" {
+                    oid := app.session.orgId
+                    tok := app.session.token
+                    id := app.workflow.selectedId
+                    rev := app.workflow.revision
+                    spawn (() => {
+                        defs := loadSettingsRawJson(oid,tok,"/workflows/" + encodeUrlComponent(id) + "/typings")
+                        if app.workflow.revision == rev && app.workflow.historyId == id { app.workflow.cloudTypes = jsonField(defs,"dts") }
+                    })()
+                    spawn (() => {
+                        rows := cloudWorkflowHistory(oid,tok,id)
+                        values := loadSettingsRawJson(oid,tok,"/workflows/" + encodeUrlComponent(id) + "/metrics")
+                        if app.workflow.revision == rev && app.workflow.historyId == id && (!app.workflow.busy || (app.workflow.running != "" && app.workflow.running != id)) {
+                            app.workflow.history = rows
+                            app.workflow.cloudValues = values
+                        }
+                    })()
+                }
+            }
+        }
+    })
+}

@@ -1,0 +1,387 @@
+import { jsonValue } from "std/json"
+import { split, join, startsWith, contains, indexOf, substring, len } from "std/str"
+import { round, ceil, max, floor, parseNumber } from "std/math"
+import { isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict } from "std/collections"
+import {
+    ciComputeKey,
+    ciJobTag,
+    parseCiContainerSize,
+    pathEncode,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { nomadGet, nomadPost, nomadDelete } from "./api"
+
+func defaultMachine() string { return "2vcpu-4gb" }
+func defaultImage() string { return "buildpack-deps:noble-curl" }
+func defaultNamespace() string { return "default" }
+func ciPrefix() string { return "iwci-" }
+func probeId() string { return "iwci-preflight-probe-0000" }
+
+func stripShebang(script: string) string {
+    if !startsWith(script, "#!") { return script }
+    nl := indexOf(script, "\n")
+    if nl < 0 { return script }
+    return substring(script, nl + 1, len(script))
+}
+
+export func ciContainerCommand(bootstrap: string, maxSeconds: number) string[] {
+    seconds := max(60, ceil(maxSeconds))
+    watchdog := join([
+        "sh -c \"$1\" &",
+        "job=$!",
+        "( sleep " + seconds + "; echo \"[infrawrench] the job ran out of time\" >&2; kill -TERM \"$job\" 2>/dev/null; sleep 15; kill -KILL \"$job\" 2>/dev/null ) &",
+        "watchdog=$!",
+        "wait \"$job\"",
+        "status=$?",
+        "kill \"$watchdog\" 2>/dev/null",
+        "exit \"$status\""
+    ], "\n")
+    return ["/bin/sh", "-c", watchdog, "iwci", bootstrap]
+}
+
+export func ciBootstrapWithTools(bootstrap: string) string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: install what the job needs, then run it.",
+        "need=\"\"",
+        "for t in bash curl tar gzip base64; do command -v \"$t\" >/dev/null 2>&1 || need=\"$need $t\"; done",
+        "if [ -n \"$need\" ]; then",
+        "  if command -v apt-get >/dev/null 2>&1; then",
+        "    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v apk >/dev/null 2>&1; then",
+        "    apk add --no-cache bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v dnf >/dev/null 2>&1; then",
+        "    dnf install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v microdnf >/dev/null 2>&1; then",
+        "    microdnf install -y bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v yum >/dev/null 2>&1; then",
+        "    yum install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  fi",
+        "fi",
+        stripShebang(bootstrap)
+    ], "\n")
+}
+
+export func parseMachine(machine: string) Json {
+    size := parseCiContainerSize(machine)
+    if !size.present() { return jsonValue(null) }
+    return Json {
+        cpu: max(100, round(size.num("vcpus") * 1000)),
+        memoryMB: max(64, round(size.num("memoryGb") * 1024))
+    }
+}
+
+export func jobId(spec: Json) string {
+    return ciPrefix() + ciComputeKey(spec)
+}
+
+export func batchJob(spec: Json, namespace: string) Json {
+    machine := spec.text("machine") != "" ? spec.text("machine") : defaultMachine()
+    size := parseMachine(machine)
+    if !size.present() {
+        return Json {
+            ok: false,
+            job: null,
+            error: "`cloud.machine` for a Nomad job is CPUs and memory, like " + defaultMachine() + ", not " + machine + "."
+        }
+    }
+    var hasDevices = false
+    var devices: Json[] = []
+    gpu := spec.text("gpu")
+    if gpu != "" {
+        parts := split(gpu, ":")
+        gpuType := parts.length > 0 ? parts[0] : ""
+        countStr := parts.length > 1 ? parts[1] : "1"
+        if !testPattern("^\\d+$", "", countStr) || countStr == "0" {
+            return Json {
+                ok: false,
+                job: null,
+                error: "`cloud.gpu` wants a GPU count after the colon, not " + countStr + "."
+            }
+        }
+        name := contains(gpuType, "/") ? gpuType : (gpuType == "gpu" || gpuType == "" ? "nvidia/gpu" : "nvidia/gpu/" + gpuType)
+        hasDevices = true
+        devices.push(Json { Name: name, Count: parseNumber(countStr) })
+    }
+
+    id := jobId(spec)
+    maxSec := spec.get("maxSeconds").kind() == "number" ? spec.num("maxSeconds") : 60
+    seconds := max(60, ceil(maxSec))
+    command := ciContainerCommand(ciBootstrapWithTools(spec.text("bootstrap")), seconds)
+    cmd0 := command[0]
+    cmdArgs := [command[1], command[2], command[3], command[4]]
+
+    tags := spec.get("tags").kind() == "object" ? spec.get("tags") : Json {}
+    meta := tags.set("infrawrench-ci-name", jsonValue(spec.text("name")))
+
+    var resources = Json {
+        CPU: size.num("cpu"),
+        MemoryMB: size.num("memoryMB")
+    }
+    if hasDevices {
+        resources = resources.set("Devices", jsonValue(devices))
+    }
+
+    image := spec.text("image") != "" ? spec.text("image") : defaultImage()
+    job := Json {
+        ID: id,
+        Name: id,
+        Namespace: namespace,
+        Type: "batch",
+        Datacenters: ["*"],
+        Meta: meta,
+        TaskGroups: [
+            Json {
+                Name: "job",
+                Count: 1,
+                RestartPolicy: Json { Attempts: 0, Mode: "fail" },
+                ReschedulePolicy: Json { Attempts: 0, Unlimited: false },
+                Tasks: [
+                    Json {
+                        Name: "job",
+                        Driver: "docker",
+                        Config: Json {
+                            image,
+                            command: cmd0,
+                            args: cmdArgs
+                        },
+                        Resources: resources,
+                        KillTimeout: 10000000000
+                    }
+                ]
+            }
+        ]
+    }
+    return Json { ok: true, job, error: "" }
+}
+
+func handleOf(namespace: string, id: string) Json {
+    return Json {
+        id,
+        region: namespace,
+        label: "nomad job " + namespace + "/" + id,
+        data: Json { namespace }
+    }
+}
+
+func namespaceOf(handle: Json) string {
+    data := handle.get("data")
+    if data.kind() == "object" && data.text("namespace") != "" {
+        return data.text("namespace")
+    }
+    if handle.text("region") != "" { return handle.text("region") }
+    return defaultNamespace()
+}
+
+func tagsOf(job: Json) Json {
+    meta := job.get("Meta")
+    if meta.kind() != "object" { return Json {} }
+    return meta.dropKey("infrawrench-ci-name")
+}
+
+func ciRows(path: string, res: Json) Json {
+    if !res.flag("ok") { return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") } }
+    body := res.get("body")
+    if body.kind() == "null" && !res.flag("empty") {
+        return Json { ok: true, status: 200, items: [], error: "" }
+    }
+    page := requireListPage(body, "Nomad", path, "")
+    if !page.flag("ok") {
+        return Json { ok: false, status: 0, items: [], error: page.text("error") }
+    }
+    return Json { ok: true, status: 200, items: page.get("items"), error: "" }
+}
+
+export func nomadCiPreflight(ctx: Json, httpService: HttpHostServices, kind: string, region: string) Json {
+    if kind != "cluster" {
+        return Json { ok: false, result: null, error: "Nomad runs CI jobs of kind `cluster` (a batch job), not `" + kind + "`." }
+    }
+    namespace := region != "" ? region : defaultNamespace()
+    var missing: Json[] = []
+    var problems: string[] = []
+    seenPerms := dict<bool>()
+
+    addMissing := (capability: string, label: string) => {
+        perm := capability + " in namespace " + namespace
+        if !seenPerms.has(perm) {
+            seenPerms.put(perm, true)
+            missing.push(Json { permission: perm, label })
+        }
+    }
+
+    listRes := ciRows("/jobs", nomadGet(ctx, httpService, "/jobs", Json { namespace: "*", prefix: ciPrefix() }))
+    if !listRes.flag("ok") {
+        if listRes.num("status") == 403 {
+            addMissing("list-jobs", "Find leftovers")
+        } else {
+            problems.push("Nomad did not answer: " + listRes.text("error"))
+        }
+    }
+
+    readRes := nomadGet(ctx, httpService, "/job/" + pathEncode(probeId()), Json { namespace })
+    if !readRes.flag("ok") && readRes.num("status") == 403 {
+        addMissing("read-job", "Follow the job")
+    }
+
+    var probeTags = Json {}
+    probeTags = probeTags.set(ciJobTag(), jsonValue("preflight-probe-0000"))
+    probeRes := batchJob(Json {
+        kind: "cluster",
+        bootstrap: "true",
+        tags: probeTags,
+        name: "preflight",
+        maxSeconds: 60
+    }, namespace)
+    var probe = probeRes.get("job")
+    probe = probe.set("ID", jsonValue(probeId())).set("Name", jsonValue(probeId())).set("Stop", jsonValue(true)).set("Constraints", jsonValue([
+        Json { LTarget: "${attr.kernel.name}", RTarget: "infrawrench-never", Operand: "=" }
+    ]))
+    regRes := nomadPost(ctx, httpService, "/jobs", Json { namespace }, Json {
+        Job: probe,
+        EnforceIndex: true,
+        JobModifyIndex: 1
+    })
+    if regRes.flag("ok") {
+        nomadDelete(ctx, httpService, "/job/" + pathEncode(probeId()), Json { namespace, purge: true })
+    } else {
+        if regRes.num("status") == 403 {
+            addMissing("submit-job", "Start the job (register-job on Nomad 1.11.2 and later)")
+        } else if !testPattern("Enforcing job modify index", "i", regRes.text("error")) {
+            problems.push("Nomad refused a test job in " + namespace + ": " + regRes.text("error"))
+        }
+    }
+
+    purgeRes := nomadDelete(ctx, httpService, "/job/" + pathEncode(probeId()), Json { namespace, purge: true })
+    if !purgeRes.flag("ok") && purgeRes.num("status") == 403 {
+        addMissing("submit-job", "Remove it when the job ends (purge-job on Nomad 1.11.2 and later)")
+    }
+
+    nodesRes := ciRows("/nodes", nomadGet(ctx, httpService, "/nodes", Json {}))
+    if nodesRes.flag("ok") {
+        nodes := nodesRes.rows("items")
+        if nodes.length > 0 {
+            var hasDocker = false
+            for n in nodes {
+                if n.text("Status") == "ready" {
+                    drv := n.get("Drivers").get("docker")
+                    if drv.kind() == "object" && drv.flag("Detected") && drv.flag("Healthy") {
+                        hasDocker = true
+                        break
+                    }
+                }
+            }
+            if !hasDocker {
+                problems.push("No ready Nomad client has a healthy docker driver, which CI jobs run on. Install Docker on a client and enable the docker driver.")
+            }
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: namespace
+        },
+        error: ""
+    }
+}
+
+export func nomadCiStart(ctx: Json, httpService: HttpHostServices, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "cluster" {
+        return Json { ok: false, handle: null, error: "Nomad runs CI jobs of kind `cluster` (a batch job), not `" + kind + "`." }
+    }
+    namespace := spec.text("region") != "" ? spec.text("region") : defaultNamespace()
+    jobRes := batchJob(spec, namespace)
+    if !jobRes.flag("ok") {
+        return Json { ok: false, handle: null, error: jobRes.text("error") }
+    }
+    job := jobRes.get("job")
+    id := job.text("ID")
+
+    regRes := nomadPost(ctx, httpService, "/jobs", Json { namespace }, Json {
+        Job: job,
+        EnforceIndex: true,
+        JobModifyIndex: 0
+    })
+    if !regRes.flag("ok") {
+        if !testPattern("job already exists", "i", regRes.text("error")) {
+            return Json { ok: false, handle: null, error: regRes.text("error") }
+        }
+        exRes := nomadGet(ctx, httpService, "/job/" + pathEncode(id), Json { namespace })
+        if !exRes.flag("ok") {
+            return Json { ok: false, handle: null, error: exRes.text("error") }
+        }
+        existing := exRes.get("body")
+        wantJob := spec.get("tags").text(ciJobTag())
+        haveJob := existing.get("Meta").text(ciJobTag())
+        if haveJob == "" || haveJob != wantJob {
+            return Json { ok: false, handle: null, error: "A Nomad job " + id + " already exists in " + namespace + " and is not this CI job's." }
+        }
+    }
+    return Json { ok: true, handle: handleOf(namespace, id), error: "" }
+}
+
+export func nomadCiStatus(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    id := handle.text("id")
+    ns := namespaceOf(handle)
+    res := nomadGet(ctx, httpService, "/job/" + pathEncode(id), Json { namespace: ns })
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" }, error: "" }
+        }
+        return Json { ok: false, status: null, error: res.text("error") }
+    }
+    job := res.get("body")
+    st := job.text("Status")
+    if st == "pending" { return Json { ok: true, status: Json { state: "starting" }, error: "" } }
+    if st == "running" { return Json { ok: true, status: Json { state: "running" }, error: "" } }
+    detail := job.text("StatusDescription") != "" ? job.text("StatusDescription") : (job.flag("Stop") ? "stopped" : "")
+    var out = Json { state: "stopped" }
+    if detail != "" { out = out.set("detail", jsonValue(detail)) }
+    return Json { ok: true, status: out, error: "" }
+}
+
+export func nomadCiTeardown(ctx: Json, httpService: HttpHostServices, handle: Json) Json {
+    id := handle.text("id")
+    ns := namespaceOf(handle)
+    res := nomadDelete(ctx, httpService, "/job/" + pathEncode(id), Json { namespace: ns, purge: true })
+    if !res.flag("ok") && res.num("status") != 404 {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: true, error: "" }
+}
+
+export func nomadCiListTagged(ctx: Json, httpService: HttpHostServices, tagKey: string) Json {
+    listRes := ciRows("/jobs", nomadGet(ctx, httpService, "/jobs", Json { namespace: "*", prefix: ciPrefix() }))
+    if !listRes.flag("ok") {
+        return Json { ok: false, items: [], error: listRes.text("error") }
+    }
+    var out: Json[] = []
+    for stub in listRes.rows("items") {
+        id := stub.text("ID")
+        if id == "" { continue }
+        ns := stub.text("Namespace") != "" ? stub.text("Namespace") : defaultNamespace()
+        jRes := nomadGet(ctx, httpService, "/job/" + pathEncode(id), Json { namespace: ns })
+        if !jRes.flag("ok") { continue }
+        job := jRes.get("body")
+        if job.get("Meta").text(tagKey) == "" { continue }
+        createdNs := job.get("SubmitTime").kind() == "number" && job.num("SubmitTime") > 0 ? job.num("SubmitTime") : stub.num("SubmitTime")
+        statusVal := job.text("Status") != "" ? job.text("Status") : stub.text("Status")
+        var entry = Json {
+            handle: handleOf(ns, id),
+            tags: tagsOf(job),
+            live: statusVal != "dead"
+        }
+        if createdNs > 0 {
+            entry = entry.set("createdAt", jsonValue(isoFromMillis(floor(createdNs / 1000000))))
+        }
+        out.push(entry)
+    }
+    return Json { ok: true, items: out, error: "" }
+}

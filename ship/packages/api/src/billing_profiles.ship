@@ -1,0 +1,401 @@
+import { SqlDb } from "std/sql"
+import { Dict, dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { utf8 } from "std/bytes"
+import { finite, floor, round } from "std/math"
+import { contains, endsWith, join, len, replace, split, startsWith, substring, toLower, toUpper, trim, words } from "std/str"
+import { testPattern } from "std/regex"
+import { numberText } from "std/intl"
+import { isoFromMillis } from "std/time"
+import { sha256, uuid } from "std/crypto"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, stringsOf, timeOrNull } from "./auth"
+import { Outcome, alreadyThere, broken, done, findRow, findRows, refused } from "./found"
+import { isTrue } from "./team"
+import { dayPlus } from "./ranges"
+import { readImage } from "./pdf"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+// Who an invoice is made out to and how: address, taxes, payment terms,
+// numbering, bank details and logo.
+
+const PROFILE_COLUMNS = "id, name, legal_name, address, tax_id, po_number, to_emails, cc_emails, currency, payment_terms_days, number_prefix, number_includes_year, number_start, tax_rates, bank, footer, logo, created_by_user_id, created_at, updated_at"
+
+export func profileColumns() string { return PROFILE_COLUMNS }
+
+const MAX_LOGO = 102400
+
+func orNull(value: string) Json { return value != "" ? jsonValue(value) : jsonValue(null) }
+
+export func profileJson(row: Json, customers: string[]) Json {
+    bank := jsonColumn(row, "bank")
+    return Json {
+        id: row.text("id"), name: row.text("name"), legalName: row.get("legal_name"), address: row.get("address"), taxId: row.get("tax_id"), poNumber: row.get("po_number"),
+        toEmails: stringsOf(jsonColumn(row, "to_emails")), ccEmails: stringsOf(jsonColumn(row, "cc_emails")), currency: row.get("currency"),
+        paymentTermsDays: row.get("payment_terms_days"), numberPrefix: row.text("number_prefix"), numberIncludesYear: isTrue(row, "number_includes_year"),
+        numberStart: row.num("number_start"), taxRates: jsonColumn(row, "tax_rates").list(), bank: bank.kind() == "object" && bank.keys().length > 0 ? bank : jsonValue(null),
+        footer: row.get("footer"), logo: row.get("logo"), managedAccountIds: customers, createdByUserId: row.get("created_by_user_id"),
+        createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checking one
+// ---------------------------------------------------------------------------
+
+struct Check {
+    problem: string
+}
+
+func wrong(check: Check, why: string) void { if check.problem == "" { check.problem = why } }
+
+func short(check: Check, value: Json, most: number, label: string) string {
+    text := trim(value.asText())
+    if text.length > most { wrong(check, label + " must be " + most + " characters or fewer") }
+    return text
+}
+
+func addresses(check: Check, value: Json, label: string) string[] {
+    var out: string[] = []
+    for raw in value.list() {
+        email := toLower(trim(raw.asText()))
+        if email == "" { continue }
+        if email.length > 254 || !testPattern("^[^\\s@,;]+@[^\\s@,;.]+(\\.[^\\s@,;.]+)+$", "", email) { wrong(check, label + ": \"" + trim(raw.asText()) + "\" is not an email address") }
+        if !includes(out, email) { out.push(email) }
+    }
+    if out.length > 20 { wrong(check, label + " may hold at most 20 addresses") }
+    return out
+}
+
+func ibanFits(iban: string) bool {
+    if !testPattern("^[A-Z]{2}[0-9]{2}[A-Z0-9]{10,30}$", "", iban) { return false }
+    data := utf8(substring(iban, 4, iban.length) + substring(iban, 0, 4))
+    var left = 0
+    var i = 0
+    for i < data.size() {
+        code := data.at(i)
+        left = code >= 65 ? (left * 100 + code - 55) % 97 : (left * 10 + code - 48) % 97
+        i = i + 1
+    }
+    return left == 1
+}
+
+func inFours(iban: string) string {
+    var parts: string[] = []
+    var i = 0
+    for i < iban.length {
+        parts.push(substring(iban, i, i + 4))
+        i = i + 4
+    }
+    return join(parts, " ")
+}
+
+func tight(value: string) string { return toUpper(join(words(value), "")) }
+
+func bankOf(check: Check, given: Json) Json {
+    if given.kind() != "object" { return jsonValue(null) }
+    iban := short(check, given.get("iban"), 64, "IBAN")
+    if iban != "" && !ibanFits(tight(iban)) { wrong(check, "That IBAN's check digits don't add up. Copy it again from the bank's own letter.") }
+    bic := tight(short(check, given.get("bic"), 11, "SWIFT/BIC"))
+    if bic != "" && !testPattern("^[A-Z]{4}[A-Z]{2}[A-Z0-9]{2}([A-Z0-9]{3})?$", "", bic) { wrong(check, "A SWIFT/BIC code is 8 or 11 letters and digits, like DEUTDEFF") }
+    out := Json {
+        accountName: orNull(short(check, given.get("accountName"), 120, "Account name")),
+        bankName: orNull(short(check, given.get("bankName"), 120, "Bank name")),
+        iban: orNull(inFours(tight(iban))),
+        bic: orNull(bic),
+        accountNumber: orNull(short(check, given.get("accountNumber"), 64, "Account number")),
+        routingNumber: orNull(short(check, given.get("routingNumber"), 64, "Routing number")),
+        instructions: orNull(short(check, given.get("instructions"), 2000, "Remittance instructions"))
+    }
+    for key in out.keys() { if out.get(key).present() { return out } }
+    return jsonValue(null)
+}
+
+func logoProblem(logo: string) string {
+    if !testPattern("^data:image/(png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$", "", logo) { return "The logo must be a PNG or JPEG image" }
+    payload := split(logo, ",")[1]
+    padding := endsWith(payload, "==") ? 2 : (endsWith(payload, "=") ? 1 : 0)
+    if floor(payload.length * 3 / 4) - padding > MAX_LOGO { return "The logo must be 100 KB or smaller" }
+    return ""
+}
+
+func whole(value: Json) bool { return value.kind() == "number" && finite(value.asNum()) && floor(value.asNum()) == value.asNum() }
+
+func tidyProfile(given: Json) Outcome {
+    check := Check { problem: "" }
+    name := short(check, given.get("name"), 120, "Name")
+    if name == "" { wrong(check, "A billing profile needs a name") }
+    currency := toUpper(trim(given.text("currency")))
+    if currency != "" && !testPattern("^[A-Z]{3}$", "", currency) { wrong(check, "Currency must be a three-letter ISO 4217 code") }
+    terms := given.get("paymentTermsDays")
+    if terms.present() && !(whole(terms) && terms.asNum() >= 0 && terms.asNum() <= 365) { wrong(check, "Payment terms must be a whole number of days from 0 to 365") }
+    prefix := given.get("numberPrefix").present() ? trim(given.text("numberPrefix")) : "INV"
+    if prefix.length > 16 || !testPattern("^[A-Za-z][A-Za-z0-9-]*$", "", prefix) || endsWith(prefix, "-") {
+        wrong(check, "The invoice number prefix must start with a letter and use only letters, digits and hyphens (at most 16)")
+    }
+    start := given.get("numberStart").exists() ? given.get("numberStart") : jsonValue(1)
+    if !whole(start) || start.asNum() < 1 || start.asNum() > 999999999 { wrong(check, "The first invoice number must be a whole number of at least 1") }
+    var taxes: Json[] = []
+    for raw in given.rows("taxRates") {
+        tax := short(check, raw.get("name"), 40, "Tax name")
+        if tax == "" { wrong(check, "Every tax line needs a name, like VAT or GST") }
+        rate := raw.num("rate")
+        if raw.get("rate").kind() != "number" || !finite(rate) || rate < 0 || rate > 100 { wrong(check, tax + ": the rate must be a percentage from 0 to 100") }
+        if round(rate * 10000) / 10000 != rate { wrong(check, tax + ": the rate may have at most four decimal places") }
+        taxes.push(Json { name: tax, rate })
+    }
+    if taxes.length > 5 { wrong(check, "A profile may apply at most 5 taxes") }
+    logo := trim(given.text("logo"))
+    if logo != "" && logoProblem(logo) != "" { wrong(check, logoProblem(logo)) }
+    value := Json {
+        name,
+        legalName: orNull(short(check, given.get("legalName"), 200, "Legal name")),
+        address: orNull(short(check, given.get("address"), 1000, "Address")),
+        taxId: orNull(short(check, given.get("taxId"), 64, "Tax ID")),
+        poNumber: orNull(short(check, given.get("poNumber"), 64, "PO number")),
+        toEmails: addresses(check, given.get("toEmails"), "To"),
+        ccEmails: addresses(check, given.get("ccEmails"), "Cc"),
+        currency: orNull(currency),
+        paymentTermsDays: terms.present() ? terms : jsonValue(null),
+        numberPrefix: prefix,
+        numberIncludesYear: !(given.get("numberIncludesYear").kind() == "boolean" && !given.flag("numberIncludesYear")),
+        numberStart: start,
+        taxRates: taxes,
+        bank: bankOf(check, given.get("bank")),
+        footer: orNull(short(check, given.get("footer"), 2000, "Footer")),
+        logo: orNull(logo)
+    }
+    if check.problem != "" { return refused(400, check.problem) }
+    if logo != "" {
+        image := readImage(logo)
+        if image.problem != "" { return refused(400, "Logo: " + image.problem) }
+    }
+    return done(value)
+}
+
+// ---------------------------------------------------------------------------
+// Keeping them
+// ---------------------------------------------------------------------------
+
+struct Uses {
+    byProfile: Dict<string[]>
+    problem: string
+}
+
+func usesOf(db: SqlDb, orgId: string) Uses {
+    out := dict<string[]>()
+    read := findRows(db, "SELECT id, billing_profile_id FROM managed_accounts WHERE organization_id = $1 AND deleted_at IS NULL AND billing_profile_id IS NOT NULL ORDER BY name", [jsonValue(orgId)])
+    for row in read.rows { out.append(row.text("billing_profile_id"), row.text("id")) }
+    return Uses { byProfile: out, problem: read.problem }
+}
+
+export func listProfiles(db: SqlDb, orgId: string) Outcome {
+    read := findRows(db, "SELECT " + PROFILE_COLUMNS + " FROM billing_profiles WHERE organization_id = $1 ORDER BY name", [jsonValue(orgId)])
+    uses := usesOf(db, orgId)
+    if read.problem != "" || uses.problem != "" { return broken("Billing profiles", read.problem + uses.problem) }
+    var out: Json[] = []
+    for row in read.rows { out.push(profileJson(row, uses.byProfile.getOr(row.text("id"), []))) }
+    return done(jsonValue(out))
+}
+
+export func findProfile(db: SqlDb, orgId: string, id: string) Outcome {
+    read := findRow(db, "SELECT " + PROFILE_COLUMNS + " FROM billing_profiles WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)])
+    if read.problem != "" { return broken("Billing profile", read.problem) }
+    if read.row.text("id") == "" { return refused(404, "Not found") }
+    uses := usesOf(db, orgId)
+    return uses.problem != "" ? broken("Billing profile", uses.problem) : done(profileJson(read.row, uses.byProfile.getOr(id, [])))
+}
+
+func columnsOf(p: Json) Json[] {
+    return [
+        p.get("name"), p.get("legalName"), p.get("address"), p.get("taxId"), p.get("poNumber"), jsonValue(p.get("toEmails").encode()), jsonValue(p.get("ccEmails").encode()), p.get("currency"),
+        p.get("paymentTermsDays"), p.get("numberPrefix"), p.get("numberIncludesYear"), p.get("numberStart"), jsonValue(p.get("taxRates").encode()),
+        p.get("bank").present() ? jsonValue(p.get("bank").encode()) : jsonValue(null), p.get("footer"), p.get("logo")
+    ]
+}
+
+func written(name: string, row: Json, problem: string, customers: string[]) Outcome {
+    if alreadyThere(problem) { return refused(409, "A billing profile called \"" + name + "\" already exists.") }
+    if problem != "" { return broken("Billing profile", problem) }
+    return row.text("id") != "" ? done(profileJson(row, customers)) : refused(404, "Not found")
+}
+
+export func createProfile(services: ApiServices, orgId: string, given: Json, userId: string) Outcome {
+    tidy := tidyProfile(given)
+    if tidy.problem != "" { return tidy }
+    held := findRow(services.db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM billing_profiles WHERE organization_id = $1", [jsonValue(orgId)])
+    if held.problem != "" { return broken("Billing profiles", held.problem) }
+    if held.row.num("n") >= 100 { return refused(400, "An organisation can have at most 100 billing profiles.") }
+    var args = [jsonValue(uuid()), jsonValue(orgId), orNull(userId), jsonValue(isoFromMillis(currentMillis(services)))]
+    for value in columnsOf(tidy.value) { args.push(value) }
+    made := findRow(services.db,
+        "INSERT INTO billing_profiles (id, organization_id, created_by_user_id, created_at, updated_at, name, legal_name, address, tax_id, po_number, to_emails, cc_emails, currency, payment_terms_days, number_prefix, number_includes_year, number_start, tax_rates, bank, footer, logo) VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20) RETURNING " + PROFILE_COLUMNS, args)
+    return written(tidy.value.text("name"), made.row, made.problem, [])
+}
+
+// Gives {before, after}.
+export func updateProfile(services: ApiServices, orgId: string, id: string, given: Json) Outcome {
+    existing := findProfile(services.db, orgId, id)
+    if existing.problem != "" { return existing }
+    tidy := tidyProfile(given)
+    if tidy.problem != "" { return tidy }
+    // Leaving the logo out keeps the one it had.
+    next := given.get("logo").exists() ? tidy.value : tidy.value.set("logo", existing.value.get("logo"))
+    var args = [jsonValue(id), jsonValue(orgId), jsonValue(isoFromMillis(currentMillis(services)))]
+    for value in columnsOf(next) { args.push(value) }
+    made := findRow(services.db,
+        "UPDATE billing_profiles SET updated_at = $3, name = $4, legal_name = $5, address = $6, tax_id = $7, po_number = $8, to_emails = $9, cc_emails = $10, currency = $11, payment_terms_days = $12, number_prefix = $13, number_includes_year = $14, number_start = $15, tax_rates = $16, bank = $17, footer = $18, logo = $19 WHERE id = $1 AND organization_id = $2 RETURNING " + PROFILE_COLUMNS, args)
+    after := written(next.text("name"), made.row, made.problem, stringsOf(existing.value.get("managedAccountIds")))
+    return after.problem != "" ? after : done(Json { before: existing.value, after: after.value })
+}
+
+export func deleteProfile(services: ApiServices, orgId: string, id: string) Outcome {
+    out := refused(404, "Not found")
+    var names: string[] = []
+    problem := together(services.db, (batch: Batch) => {
+        rows := rowsIn(batch, "UPDATE billing_profiles SET name = name WHERE id = $1 AND organization_id = $2 RETURNING " + PROFILE_COLUMNS, [jsonValue(id), jsonValue(orgId)])
+        if rows.length == 0 { return }
+        for row in rowsIn(batch, "SELECT name FROM managed_accounts WHERE organization_id = $1 AND billing_profile_id = $2 AND deleted_at IS NULL ORDER BY name", [jsonValue(orgId), jsonValue(id)]) { names.push(row.text("name")) }
+        if names.length > 0 { return }
+        changeIn(batch, "DELETE FROM billing_profiles WHERE id = $1", [jsonValue(id)])
+        out.value = profileJson(rows[0], [])
+        out.problem = ""
+    })
+    if problem != "" { return broken("Billing profile", problem) }
+    if names.length == 0 { return out }
+    var few: string[] = []
+    for i, name := range names { if i < 5 { few.push(name) } }
+    who := names.length == 1 ? "a customer" : names.length + " customers"
+    taken := refused(409, "This billing profile is assigned to " + who + " (" + join(few, ", ") + (names.length > 5 ? ", …" : "") + "). Assign them another profile first; removing it out from under them would change the address, tax and numbering of their next invoice.")
+    taken.more = Json { customers: names }
+    return taken
+}
+
+// ---------------------------------------------------------------------------
+// The audit log
+// ---------------------------------------------------------------------------
+
+func masked(value: Json) Json {
+    if !value.present() { return jsonValue(null) }
+    text := join(words(value.asText()), "")
+    return jsonValue(text.length <= 4 ? "••••" : "•••• " + substring(text, text.length - 4, text.length))
+}
+
+func auditValue(field: string, profile: Json) Json {
+    value := profile.get(field)
+    if field == "logo" { return value.present() ? jsonValue("(image)") : jsonValue(null) }
+    if field != "bank" || !value.present() { return value.exists() ? value : jsonValue(null) }
+    return value.merge(Json { iban: masked(value.get("iban")), accountNumber: masked(value.get("accountNumber")), instructions: value.get("instructions").present() ? jsonValue("(set)") : jsonValue(null) })
+}
+
+// What changed, with bank details hidden. `before` is empty for a new profile.
+export func profileChanges(before: Json, after: Json) Json {
+    fresh := before.text("id") == ""
+    var out = Json {}
+    for field in ["name", "legalName", "address", "taxId", "poNumber", "toEmails", "ccEmails", "currency", "paymentTermsDays", "numberPrefix", "numberIncludesYear", "numberStart", "taxRates", "bank", "footer", "logo"] {
+        was := fresh ? jsonValue(null) : auditValue(field, before)
+        now := auditValue(field, after)
+        if before.get(field).encode() == after.get(field).encode() || (fresh && !now.present()) { continue }
+        out = out.set(field, Json { "from": was, to: now })
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// On an invoice
+// ---------------------------------------------------------------------------
+
+export func splitEmails(text: string) string[] {
+    var out: string[] = []
+    for raw in split(replace(text, ";", ","), ",") {
+        email := toLower(trim(raw))
+        if email != "" && !includes(out, email) { out.push(email) }
+    }
+    return out
+}
+
+export func termsText(days: Json) string {
+    if days.kind() != "number" { return "" }
+    return days.asNum() == 0 ? "Due on receipt" : "Net " + days.asNum()
+}
+
+export func logoId(logo: string) string { return sha256(logo) }
+
+export func invoiceCurrency(customer: Json, profile: Json) string { return profile.text("currency") != "" ? profile.text("currency") : customer.text("billingCurrency") }
+
+// The profile is empty when the customer has none.
+export func billingFor(customer: Json, profile: Json, issued: string) Json {
+    first := (a: Json, b: Json) => a.present() ? a : (b.present() ? b : jsonValue(null))
+    var to = splitEmails(customer.text("contactEmail"))
+    for email in stringsOf(profile.get("toEmails")) { if !includes(to, email) { to.push(email) } }
+    var cc: string[] = []
+    for email in stringsOf(profile.get("ccEmails")) { if !includes(to, email) { cc.push(email) } }
+    none := jsonValue(null)
+    terms := first(profile.get("paymentTermsDays"), none)
+    return Json {
+        profileId: first(profile.get("id"), none), profileName: first(profile.get("name"), none), legalName: first(profile.get("legalName"), customer.get("name")),
+        attention: first(customer.get("contactName"), none), address: first(profile.get("address"), customer.get("billingAddress")), taxId: first(profile.get("taxId"), none),
+        poNumber: first(profile.get("poNumber"), none), to, cc, paymentTermsDays: terms, issueDate: issued,
+        dueDate: terms.present() ? jsonValue(dayPlus(issued, terms.asNum())) : none, taxRates: profile.get("taxRates").list(), bank: first(profile.get("bank"), none),
+        footer: first(profile.get("footer"), none), logoId: profile.text("logo") != "" ? jsonValue(logoId(profile.text("logo"))) : none,
+        numberPrefix: profile.text("numberPrefix") != "" ? profile.text("numberPrefix") : "INV",
+        numberIncludesYear: profile.get("numberIncludesYear").present() ? profile.flag("numberIncludesYear") : true
+    }
+}
+
+// How many decimals a currency is written with.
+func decimals(currency: string) number {
+    shown := numberText(0, "en", currency, -1, -1)
+    return contains(shown, ".") ? len(split(shown, ".")[1]) : 0
+}
+
+func roundTo(value: number, digits: number) number {
+    var f = 1
+    var i = 0
+    for i < digits {
+        f = f * 10
+        i = i + 1
+    }
+    return round(value * f) / f
+}
+
+export func taxLines(lines: Json[], currency: string, taxes: Json[]) Json[] {
+    var out: Json[] = []
+    if taxes.length == 0 { return out }
+    var subtotal = 0
+    for line in lines { if line.text("kind") != "tax" && line.get("billed").present() { subtotal = subtotal + line.num("billed") } }
+    subtotal = roundTo(subtotal, 6)
+    for tax in taxes {
+        amount := roundTo(subtotal * tax.num("rate") / 100, decimals(currency))
+        if amount == 0 && subtotal == 0 { continue }
+        out.push(Json { kind: "tax", refId: jsonValue(null), label: tax.text("name") + " (" + tax.num("rate") + "%)", currency, collected: 0, adjustment: amount, adjusted: amount, rate: 1, billed: amount })
+    }
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func checks_bank_details() {
+        given := Json { name: "Acme", bank: { iban: "gb82 west 1234 5698 7654 32" } }
+        assertEq(tidyProfile(given).value.get("bank").text("iban"), "GB82 WEST 1234 5698 7654 32")
+        assert(startsWith(tidyProfile(given.set("bank", Json { iban: "GB82 WEST 1234 5698 7654 33" })).problem, "That IBAN's check digits"), "a mistyped IBAN")
+    }
+
+    [test]
+    func taxes_round_to_the_currency() {
+        lines := [Json { kind: "account", billed: 101.337, currency: "USD" }]
+        vat := [Json { name: "VAT", rate: 20 }]
+        assertEq(taxLines(lines, "USD", vat)[0].num("billed"), 20.27)
+        assertEq(taxLines(lines, "JPY", vat)[0].num("billed"), 20)
+    }
+
+    [test]
+    func hides_bank_details_in_the_audit_log() {
+        changes := profileChanges(Json {}, Json { id: "p", name: "Acme", bank: { iban: "GB82 WEST 1234 5698 7654 32" } })
+        assertEq(changes.get("bank").get("to").text("iban"), "•••• 5432")
+        assertEq(changes.keys().length, 2)
+    }
+}

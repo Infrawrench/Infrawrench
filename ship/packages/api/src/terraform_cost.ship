@@ -1,0 +1,232 @@
+import { dict, slice, sorted } from "std/collections"
+import { numberText } from "std/intl"
+import { jsonValue } from "std/json"
+import { abs, fixed, parseNumber, round } from "std/math"
+import { withTimeout } from "std/time"
+import { InstancePricingHostServices } from "@infrawrench/ship-plugin-base/types"
+import { fetchInstanceOnDemandRates } from "@infrawrench/ship-plugin-base/instance_rates"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { resourceCost } from "./carbon"
+import { accountPlugin } from "./provider_call"
+import { terraformFields } from "./pull_cost"
+import { candidatesFor } from "./terraform"
+import { billedBy, isUnknown, readInstance } from "./terraform_instances"
+import { ApiServices } from "./types"
+
+// What a Terraform plan or configuration costs a month. What cannot be priced
+// is counted or listed with the reason, never taken as nothing.
+
+const PRICE_MS = 20000
+const MOST_CHANGES = 60
+const MOST_CALLS = 60
+const MOST_LISTED = 500
+const HOURS = 730
+
+// The first of `accounts` whose provider maps a type, with the resource type
+// it maps to, or an empty object.
+func accountFor(accounts: Json[], terraformType: string) Json {
+    for c in candidatesFor(terraformType) {
+        for a in accounts { if a.text("plugin_id") == c.text("pluginId") { return Json { id: a.get("id"), pluginId: c.get("pluginId"), resourceTypeId: c.get("resourceTypeId") } } }
+    }
+    return Json {}
+}
+
+// What an account's provider says attributes cost a month, or null.
+func pricedBy(services: ApiServices, orgId: string, account: Json, attributes: Json) Json {
+    if account.text("id") == "" { return jsonValue(null) }
+    fields := terraformFields(account.text("pluginId"), account.text("resourceTypeId"), attributes)
+    return withTimeout(PRICE_MS, () => resourceCost(services, orgId, account.text("id"), account.text("resourceTypeId"), "", fields), jsonValue(null))
+}
+
+// The monthly change of a plan's {changes: [{type, before, after}], omitted},
+// priced through the accounts its workspace links.
+export func planCost(services: ApiServices, orgId: string, accounts: Json[], inputs: Json) Json {
+    var totals = Json {}
+    var priced = 0
+    var unpriced = inputs.num("omitted")
+    for i, change := range inputs.rows("changes") {
+        account := i < MOST_CHANGES ? accountFor(accounts, change.text("type")) : Json {}
+        had := change.get("before").present()
+        has := change.get("after").present()
+        before := had ? pricedBy(services, orgId, account, change.get("before")) : jsonValue(null)
+        after := has ? pricedBy(services, orgId, account, change.get("after")) : jsonValue(null)
+        currency := after.present() ? after.text("currency") : before.text("currency")
+        if had != before.present() || has != after.present() || currency == "" || had && before.text("currency") != currency {
+            unpriced = unpriced + 1
+            continue
+        }
+        totals = totals.set(currency, jsonValue(totals.num(currency) + after.num("monthlyAmount") - before.num("monthlyAmount")))
+        priced = priced + 1
+    }
+    // One total. Changes priced in another currency are missing from it, which
+    // `partial` says.
+    var most = ""
+    for currency in totals.keys() { if most == "" || abs(totals.num(currency)) > abs(totals.num(most)) { most = currency } }
+    return Json {
+        monthlyDelta: most != "" ? jsonValue(parseNumber(fixed(totals.num(most), 2))) : jsonValue(null),
+        currency: most != "" ? jsonValue(most) : jsonValue(null),
+        partial: unpriced > 0 || totals.keys().length > 1,
+        pricedChanges: priced,
+        unpricedChanges: unpriced
+    }
+}
+
+export struct ConfigurationCost {
+    estimate: Json
+    // Whether anything that knows prices answered.
+    sourced: bool
+    // Why it could not be priced now, or "".
+    problem: string
+}
+
+struct Tally {
+    lines: Json[]
+    unpriced: Json[]
+    // Instances to look up in the price data.
+    wanted: Json[]
+    others: Json
+    calls: number
+    sourced: bool
+}
+
+func cents(amount: number) number { return round(amount * 100) / 100 }
+func money(amount: number) string { return "$" + numberText(amount, "en-US", "", 2, 2) }
+
+func lacks(tally: Tally, r: Json, reason: string) void { tally.unpriced.push(Json { address: r.get("address"), type: r.get("type"), reason }) }
+
+func other(tally: Tally, r: Json, kind: string) void {
+    key := kind + "/" + r.text("type")
+    count := r.get("count").present() ? r.num("count") : 1
+    tally.others = tally.others.set(key, Json { type: r.get("type"), kind, count: tally.others.get(key).num("count") + count })
+}
+
+const NO_COUNT = "count or for_each is not known from the configuration"
+
+func readyInstance(tally: Tally, r: Json, reading: Json, listed: bool) void {
+    size := reading.text("sizeAttribute")
+    var reason = ""
+    if !r.get("count").present() { reason = NO_COUNT }
+    else if reading.text("unpriced") != "" { reason = reading.text("unpriced") }
+    else if !reading.get("instanceType").present() { reason = size + (isUnknown(r, size) ? " is not known from the configuration" : " is not set") }
+    else if !reading.get("nodes").present() { reason = reading.text("nodesAttribute") + " is not known from the configuration" }
+    else if !reading.get("region").present() { reason = "region is not set in the configuration" }
+    else if !listed { reason = "this deployment has no instance price data" }
+    if reason != "" {
+        lacks(tally, r, reason)
+        return
+    }
+    total := r.num("count") * reading.num("nodes")
+    if total != 0 { tally.wanted.push(reading.merge(Json { address: r.get("address"), type: r.get("type"), total })) }
+}
+
+func nameOf(services: ApiServices, pluginId: string) string {
+    return match accountPlugin(services, pluginId) { p: Plugin => p.manifest.text("displayName"), _ => pluginId, }
+}
+
+// Anything but an instance: priced through an account, or said to be free,
+// billed by use or not known.
+func takeOther(services: ApiServices, orgId: string, accounts: Json[], tally: Tally, r: Json) void {
+    kind := billedBy(r.text("type"))
+    if kind == "usage" || kind == "free" {
+        other(tally, r, kind)
+        return
+    }
+    mapping := candidatesFor(r.text("type"))
+    pluginId := mapping.length > 0 ? mapping[0].text("pluginId") : ""
+    if pluginId != "" && orgId != "" && tally.calls < MOST_CALLS {
+        if !r.get("count").present() {
+            lacks(tally, r, NO_COUNT)
+            return
+        }
+        tally.calls = tally.calls + 1
+        var plain = Json {}
+        attributes := r.get("attributes")
+        for name in attributes.keys() { if attributes.get(name).kind() != "array" { plain = plain.set(name, attributes.get(name)) } }
+        cost := pricedBy(services, orgId, accountFor(accounts, r.text("type")), plain)
+        if cost.present() && cost.text("currency") != "USD" {
+            lacks(tally, r, "priced in " + cost.text("currency") + ", and the estimate is in USD")
+            return
+        }
+        count := r.num("count")
+        if cost.present() {
+            tally.sourced = true
+            each := cost.num("monthlyAmount")
+            if count != 0 { tally.lines.push(Json { address: r.get("address"), type: r.get("type"), count, monthly: cents(each * count), detail: count + " × " + money(each) + " a month, from the connected " + nameOf(services, pluginId) + " account's pricing" + (cost.flag("partial") ? " (partial)" : "") }) }
+            return
+        }
+        var connected = false
+        for a in accounts { if a.text("plugin_id") == pluginId { connected = true } }
+        if connected {
+            if kind == "fixed" { lacks(tally, r, "the connected " + nameOf(services, pluginId) + " account's pricing had no price for it") } else { other(tally, r, "unknown") }
+            return
+        }
+    }
+    if kind != "fixed" {
+        other(tally, r, "unknown")
+        return
+    }
+    lacks(tally, r, pluginId != "" ? "priced through a connected " + nameOf(services, pluginId) + " account; none is connected" : "fixed price that the price data does not hold")
+}
+
+// Looks the instances up, once for each platform, region and variant.
+func priceInstances(tally: Tally, pricing: InstancePricingHostServices) string {
+    groups := dict<Json[]>()
+    for w in tally.wanted { groups.append(jsonValue([w.get("platform"), w.get("region"), w.get("selection")]).encode(), w) }
+    for key in groups.keys() {
+        group := groups.getOr(key, [])
+        var types: Json[] = []
+        for w in group { types.push(w.get("instanceType")) }
+        rates := fetchInstanceOnDemandRates(pricing, Json { platform: group[0].get("platform"), region: group[0].get("region"), instanceTypes: types, selection: group[0].get("selection") })
+        if !rates.present() { return "The instance price data did not answer" }
+        for w in group {
+            hourly := rates.get(w.text("instanceType"))
+            if !hourly.present() {
+                lacks(tally, w, "no list price for " + w.text("instanceType") + " in " + w.text("region"))
+                continue
+            }
+            each := cents(hourly.asNum() * HOURS)
+            total := w.num("total")
+            note := w.text("note") != "" ? ", " + w.text("note") : ""
+            tally.lines.push(Json { address: w.get("address"), type: w.get("type"), count: total, monthly: cents(each * total), detail: total + " × " + w.text("instanceType") + ", " + w.text("region") + note + ", on demand, " + money(each) + " each" })
+        }
+    }
+    return ""
+}
+
+func byText(a: Json, b: Json, key: string) number { return a.text(key) < b.text(key) ? -1 : a.text(key) > b.text(key) ? 1 : 0 }
+
+// What one root of a repository would cost, from its configuration alone.
+// Without an organization only list prices apply.
+export func configurationCost(services: ApiServices, orgId: string, accounts: Json[], inputs: Json, pricing: InstancePricingHostServices) ConfigurationCost {
+    listed := pricing.query != null
+    tally := Tally { lines: [], unpriced: [], wanted: [], others: Json {}, calls: 0, sourced: listed }
+    for r in inputs.rows("resources") {
+        reading := readInstance(r)
+        if reading.present() { readyInstance(tally, r, reading, listed) } else { takeOther(services, orgId, accounts, tally, r) }
+    }
+    problem := priceInstances(tally, pricing)
+    if problem != "" { return ConfigurationCost { estimate: Json {}, sourced: false, problem } }
+    for m in inputs.rows("unreadModules") {
+        lacks(tally, Json { address: m.get("address"), type: "module" }, m.get("source").present() ? "a module from " + m.text("source") + " is not read" : "a module whose source is not a plain string is not read")
+    }
+    if inputs.flag("truncated") { lacks(tally, Json { address: inputs.text("root") == "" ? "/" : inputs.text("root"), type: "configuration" }, "the configuration is larger than is read: more resources are not listed") }
+    lines := sorted(tally.lines, (a: Json, b: Json) => a.num("monthly") != b.num("monthly") ? b.num("monthly") - a.num("monthly") : byText(a, b, "address"))
+    unpriced := sorted(tally.unpriced, (a: Json, b: Json) => byText(a, b, "address"))
+    var others: Json[] = []
+    var complete = unpriced.length == 0
+    for key in tally.others.keys() {
+        others.push(tally.others.get(key))
+        if tally.others.get(key).text("kind") == "unknown" { complete = false }
+    }
+    var total = 0
+    for l in lines { total = total + l.num("monthly") }
+    estimate := Json {
+        currency: lines.length > 0 ? jsonValue("USD") : jsonValue(null),
+        monthlyTotal: lines.length > 0 ? jsonValue(cents(total)) : jsonValue(null),
+        complete,
+        lines: jsonValue(slice(lines, 0, MOST_LISTED)),
+        unpriced: jsonValue(slice(unpriced, 0, MOST_LISTED)),
+        others: jsonValue(sorted(others, (a: Json, b: Json) => a.num("count") != b.num("count") ? b.num("count") - a.num("count") : byText(a, b, "type")))
+    }
+    return ConfigurationCost { estimate, sourced: tally.sourced, problem: "" }
+}

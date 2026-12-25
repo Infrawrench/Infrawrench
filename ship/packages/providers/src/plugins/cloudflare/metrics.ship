@@ -1,0 +1,1325 @@
+import { jsonValue, readJson } from "std/json"
+import { substring, indexOf, replace } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+import { findMatches } from "std/regex"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    cfGet, cfGraphql, getAccountId,
+    sliceAfterSecondColon, lastColonSegment, splitSlash2, numVal, formatIsoDate
+} from "./api"
+import { fetchWorkerTelemetrySeries, parseR2BucketRef } from "./clients_core"
+import { isDataPlatformType, parseTableExternalId, fetchAnalyticsEngineMetrics } from "./clients_data_platform"
+
+// ── GraphQL Range Clamping ──────────────────────────────────────────────────
+
+export func clampGraphqlRange(resourceTypeId: string, timeRange: Json) Json {
+    if timeRange.kind() != "object" || timeRange.get("startMs").kind() != "number" || timeRange.get("endMs").kind() != "number" {
+        return timeRange
+    }
+    if resourceTypeId == "zone" || resourceTypeId == "analytics-engine-dataset" {
+        return timeRange
+    }
+    dayMs := 24 * 3600000
+    maxRange := resourceTypeId == "turnstile-widget" ? 7 * dayMs : 31 * dayMs
+    startMs := timeRange.num("startMs")
+    endMs := timeRange.num("endMs")
+    if endMs - startMs <= maxRange { return timeRange }
+    return Json { startMs: endMs - maxRange, endMs }
+}
+
+export func rangeLimitFromError(message: string) number {
+    matches := findMatches("cannot request a time range wider than ((?:\\d+[wdhms])+)", "", message).list()
+    if matches.length == 0 { return 0 }
+    groups := matches[0].list()
+    if groups.length < 2 { return 0 }
+    spec := groups[1].asText()
+    parts := findMatches("(\\d+)([wdhms])", "", spec).list()
+    dayMs := 24 * 3600000
+    var total = 0
+    for p in parts {
+        g := p.list()
+        if g.length < 3 { continue }
+        n := numVal(readJson(g[1].asText()), 0)
+        u := g[2].asText()
+        if u == "w" { total = total + n * 7 * dayMs }
+        else if u == "d" { total = total + n * dayMs }
+        else if u == "h" { total = total + n * 3600000 }
+        else if u == "m" { total = total + n * 60000 }
+        else if u == "s" { total = total + n * 1000 }
+    }
+    return total
+}
+
+// ── Common Series Helpers ───────────────────────────────────────────────────
+
+func analyticsWindow(timeRange: Json) Json {
+    nowMs := now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - 24 * 3600000
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+    return Json {
+        startMs,
+        endMs,
+        fromIso: isoFromMillis(startMs),
+        toIso: isoFromMillis(endMs),
+        useHourly: endMs - startMs >= 6 * 3600000,
+        fine: endMs - startMs < 6 * 3600000
+    }
+}
+
+func adaptiveBucket(startMs: number, endMs: number, longest: string) string {
+    span := endMs - startMs
+    if span <= 6 * 3600000 { return "datetimeFiveMinutes" }
+    if span <= 8 * 24 * 3600000 { return "datetimeHour" }
+    return longest
+}
+
+export func workerBucketDimension(spanMs: number) string {
+    if spanMs <= 6 * 3600000 { return "datetimeFiveMinutes" }
+    if spanMs <= 8 * 24 * 3600000 { return "datetimeHour" }
+    return "datetimeSixHours"
+}
+
+func dictToSeries(m: Dict<number>, label: string, unit: string) Json {
+    var pts: Json[] = []
+    for k in m.keys() {
+        t := numVal(readJson(k), 0)
+        pts.push(Json { timestamp: t, value: m.getOr(k, 0) })
+    }
+    ordered := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    return Json { label, unit, points: ordered }
+}
+
+func avgDictSeries(sums: Dict<number>, counts: Dict<number>, label: string, unit: string) Json {
+    var pts: Json[] = []
+    for k in sums.keys() {
+        t := numVal(readJson(k), 0)
+        n := counts.getOr(k, 0)
+        val := n > 0 ? sums.getOr(k, 0) / n : 0
+        pts.push(Json { timestamp: t, value: val })
+    }
+    ordered := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    return Json { label, unit, points: ordered }
+}
+
+func addToBucket(m: Dict<number>, tMs: number, delta: number) void {
+    if !finite(tMs) { return }
+    k := "" + tMs
+    m.put(k, m.getOr(k, 0) + delta)
+}
+
+func filterPositiveSeries(list: Json[]) Json[] {
+    var out: Json[] = []
+    for s in list {
+        var hasPos = false
+        for p in s.rows("points") {
+            if finite(p.num("timestamp")) && p.num("value") > 0 { hasPos = true; break }
+        }
+        if hasPos { out.push(s) }
+    }
+    return out
+}
+
+func filterNonEmptySeries(list: Json[]) Json[] {
+    var out: Json[] = []
+    for s in list {
+        if s.rows("points").length > 0 { out.push(s) }
+    }
+    return out
+}
+
+func parseIsoOrDateMs(raw: string) number {
+    if raw == "" { return -1 }
+    if indexOf(raw, "T") < 0 && indexOf(raw, ":") < 0 {
+        return isoMillis(raw + "T00:00:00Z")
+    }
+    return isoMillis(raw)
+}
+
+// ── Worker Metrics ──────────────────────────────────────────────────────────
+
+func workerStatusLabel(status: string) string {
+    if status == "success" { return "Success" }
+    if status == "scriptThrewException" { return "Exception" }
+    if status == "exceededResources" { return "Exceeded resources" }
+    if status == "exceededCpu" { return "Exceeded CPU" }
+    if status == "exceededMemory" { return "Exceeded memory" }
+    if status == "clientDisconnected" { return "Client disconnected" }
+    if status == "internalError" { return "Internal error" }
+    if status == "canceled" { return "Canceled" }
+    if status == "responseStreamDisconnected" { return "Response stream disconnected" }
+    return status
+}
+
+export func fetchWorkerMetricSeries(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    scriptName := lastColonSegment(resourceId)
+    if scriptName == "" { return [] }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return [] }
+    cfAccountId := acctRes.text("accountId")
+
+    w := analyticsWindow(timeRange)
+    startMs := w.num("startMs")
+    endMs := w.num("endMs")
+    dim := workerBucketDimension(endMs - startMs)
+    filterExpr := "{ scriptName: $script, datetime_geq: $from, datetime_lt: $to }"
+    queryStr := "query W($account: String!, $script: String!, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      totals: workersInvocationsAdaptive(\n" +
+        "        limit: 2000\n" +
+        "        filter: " + filterExpr + "\n" +
+        "        orderBy: [" + dim + "_ASC]\n" +
+        "      ) {\n" +
+        "        dimensions { " + dim + " }\n" +
+        "        sum { requests subrequests errors }\n" +
+        "        quantiles { cpuTimeP50 cpuTimeP99 wallTimeP50 wallTimeP99 }\n" +
+        "      }\n" +
+        "      byStatus: workersInvocationsAdaptive(\n" +
+        "        limit: 5000\n" +
+        "        filter: " + filterExpr + "\n" +
+        "        orderBy: [" + dim + "_ASC]\n" +
+        "      ) {\n" +
+        "        dimensions { " + dim + " status }\n" +
+        "        sum { requests }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+
+    var out: Json[] = []
+    res := cfGraphql(state, httpService, queryStr, Json {
+        account: cfAccountId,
+        script: scriptName,
+        "from": w.text("fromIso"),
+        to: w.text("toIso")
+    })
+    if res.flag("ok") {
+        accts := res.get("body").get("data").get("viewer").rows("accounts")
+        if accts.length > 0 {
+            acc := accts[0]
+            totals := acc.rows("totals")
+            byStatus := acc.rows("byStatus")
+            var reqPts: Json[] = []
+            var errPts: Json[] = []
+            var subPts: Json[] = []
+            var cpu50Pts: Json[] = []
+            var cpu99Pts: Json[] = []
+            var wall50Pts: Json[] = []
+            var wall99Pts: Json[] = []
+            for g in totals {
+                tMs := isoMillis(g.get("dimensions").text(dim))
+                s := g.get("sum")
+                q := g.get("quantiles")
+                reqPts.push(Json { timestamp: tMs, value: numVal(s.get("requests"), 0) })
+                errPts.push(Json { timestamp: tMs, value: numVal(s.get("errors"), 0) })
+                subPts.push(Json { timestamp: tMs, value: numVal(s.get("subrequests"), 0) })
+                cpu50Pts.push(Json { timestamp: tMs, value: numVal(q.get("cpuTimeP50"), 0) })
+                cpu99Pts.push(Json { timestamp: tMs, value: numVal(q.get("cpuTimeP99"), 0) })
+                wall50Pts.push(Json { timestamp: tMs, value: numVal(q.get("wallTimeP50"), 0) })
+                wall99Pts.push(Json { timestamp: tMs, value: numVal(q.get("wallTimeP99"), 0) })
+            }
+            var graphSeries: Json[] = [
+                Json { label: "Requests", unit: "requests", points: reqPts },
+                Json { label: "Errors", unit: "errors", points: errPts },
+                Json { label: "Subrequests", unit: "subrequests", points: subPts },
+                Json { label: "CPU Time p50", unit: "μs", points: cpu50Pts },
+                Json { label: "CPU Time p99", unit: "μs", points: cpu99Pts },
+                Json { label: "Wall Time p50", unit: "μs", points: wall50Pts },
+                Json { label: "Wall Time p99", unit: "μs", points: wall99Pts }
+            ]
+            perStatus := dict<Json>()
+            var statusKeys: string[] = []
+            for g in byStatus {
+                st := g.get("dimensions").text("status")
+                if st == "" || st == "success" { continue }
+                tMs := isoMillis(g.get("dimensions").text(dim))
+                tKey := "" + tMs
+                if !perStatus.has(st) {
+                    statusKeys.push(st)
+                    perStatus.put(st, Json {})
+                }
+                cur := perStatus.getOr(st, Json {})
+                prev := cur.get(tKey).kind() == "number" ? cur.num(tKey) : 0
+                cur = cur.set(tKey, jsonValue(prev + numVal(g.get("sum").get("requests"), 0)))
+                perStatus.put(st, cur)
+            }
+            for st in sorted(statusKeys, (a: string, b: string) => compareText(a, b)) {
+                m := perStatus.getOr(st, Json {})
+                var pts: Json[] = []
+                for k in m.keys() {
+                    pts.push(Json { timestamp: numVal(readJson(k), 0), value: m.num(k) })
+                }
+                orderedPts := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+                graphSeries.push(Json {
+                    label: "Invocations: " + workerStatusLabel(st),
+                    unit: "invocations",
+                    points: orderedPts
+                })
+            }
+            for s in filterPositiveSeries(graphSeries) { out.push(s) }
+        }
+    }
+    for s in fetchWorkerTelemetrySeries(state, httpService, scriptName, startMs, endMs) {
+        out.push(s)
+    }
+    return out
+}
+
+// ── Basin Metrics ───────────────────────────────────────────────────────────
+
+func queryAccountDatasets(state: Dict<Json>, httpService: HttpHostServices, queryStr: string, vars: Json, datasets: string[]) Json {
+    var empty = Json {}
+    for d in datasets { empty = empty.set(d, jsonValue([])) }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return empty }
+    fullVars := vars.set("account", jsonValue(acctRes.text("accountId")))
+    res := cfGraphql(state, httpService, queryStr, fullVars)
+    if !res.flag("ok") { return empty }
+    accts := res.get("body").get("data").get("viewer").rows("accounts")
+    if accts.length == 0 { return empty }
+    acc := accts[0]
+    var out = Json {}
+    for d in datasets { out = out.set(d, jsonValue(acc.rows(d))) }
+    return out
+}
+
+func basinSumSeries(groups: Json[], label: string, unit: string, sumKey: string, useCount: bool) Json {
+    m := dict<number>()
+    for g in groups {
+        tMs := isoMillis(g.get("dimensions").text("ts"))
+        if !finite(tMs) { continue }
+        v := useCount ? numVal(g.get("count"), 0) : numVal(g.get("sum").get(sumKey), 0)
+        addToBucket(m, tMs, v)
+    }
+    return dictToSeries(m, label, unit)
+}
+
+export func fetchPipelineMetrics(state: Dict<Json>, httpService: HttpHostServices, pipelineId: string, timeRange: Json) Json[] {
+    w := analyticsWindow(timeRange)
+    queryStr := "query P($account: String!, $id: String!, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      pipelinesOperatorAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { pipelineId: $id, streamId_neq: \"\", datetime_geq: $from, datetime_leq: $to }\n" +
+        "      ) { dimensions { ts: datetimeHour } sum { bytesIn recordsIn decodeErrors } }\n" +
+        "      pipelinesSinkAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { pipelineId: $id, datetime_geq: $from, datetime_leq: $to }\n" +
+        "      ) { dimensions { ts: datetimeHour } sum { bytesWritten recordsWritten filesWritten uncompressedBytesWritten } }\n" +
+        "      pipelinesUserErrorsAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { pipelineId: $id, datetime_geq: $from, datetime_leq: $to }\n" +
+        "      ) { count dimensions { ts: datetimeHour errorType } }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    d := queryAccountDatasets(state, httpService, queryStr, Json { id: pipelineId, "from": w.text("fromIso"), to: w.text("toIso") }, [
+        "pipelinesOperatorAdaptiveGroups", "pipelinesSinkAdaptiveGroups", "pipelinesUserErrorsAdaptiveGroups"
+    ])
+    op := d.rows("pipelinesOperatorAdaptiveGroups")
+    sink := d.rows("pipelinesSinkAdaptiveGroups")
+    errs := d.rows("pipelinesUserErrorsAdaptiveGroups")
+    var out: Json[] = [
+        basinSumSeries(op, "Records Ingested", "rows", "recordsIn", false),
+        basinSumSeries(op, "Bytes Ingested", "bytes", "bytesIn", false),
+        basinSumSeries(op, "Decode Errors", "events", "decodeErrors", false),
+        basinSumSeries(sink, "Records Delivered", "rows", "recordsWritten", false),
+        basinSumSeries(sink, "Bytes Delivered", "bytes", "bytesWritten", false),
+        basinSumSeries(sink, "Files Written", "objects", "filesWritten", false),
+        basinSumSeries(errs, "Dropped Events", "events", "", true)
+    ]
+    byType := dict<Json[]>()
+    var tOrder: string[] = []
+    for g in errs {
+        et := g.get("dimensions").text("errorType")
+        if et == "" { et = "other" }
+        if !byType.has(et) {
+            tOrder.push(et)
+            byType.put(et, [])
+        }
+        cur := byType.getOr(et, [])
+        cur.push(g)
+        byType.put(et, cur)
+    }
+    for et in tOrder {
+        out.push(basinSumSeries(byType.getOr(et, []), "Dropped: " + replace(et, "_", " "), "events", "", true))
+    }
+    return filterNonEmptySeries(out)
+}
+
+export func fetchStreamMetrics(state: Dict<Json>, httpService: HttpHostServices, streamId: string, timeRange: Json) Json[] {
+    w := analyticsWindow(timeRange)
+    queryStr := "query S($account: String!, $id: String!, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      pipelinesOperatorAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { streamId: $id, datetime_geq: $from, datetime_leq: $to }\n" +
+        "      ) { dimensions { ts: datetimeHour } sum { bytesIn recordsIn decodeErrors } }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    d := queryAccountDatasets(state, httpService, queryStr, Json { id: streamId, "from": w.text("fromIso"), to: w.text("toIso") }, ["pipelinesOperatorAdaptiveGroups"])
+    op := d.rows("pipelinesOperatorAdaptiveGroups")
+    return filterNonEmptySeries([
+        basinSumSeries(op, "Records Ingested", "rows", "recordsIn", false),
+        basinSumSeries(op, "Bytes Ingested", "bytes", "bytesIn", false),
+        basinSumSeries(op, "Decode Errors", "events", "decodeErrors", false)
+    ])
+}
+
+export func fetchSinkMetrics(state: Dict<Json>, httpService: HttpHostServices, sinkId: string, timeRange: Json) Json[] {
+    w := analyticsWindow(timeRange)
+    queryStr := "query K($account: String!, $id: String!, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      pipelinesSinkAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { sinkId: $id, datetime_geq: $from, datetime_leq: $to }\n" +
+        "      ) { dimensions { ts: datetimeHour } sum { bytesWritten recordsWritten filesWritten uncompressedBytesWritten } }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    d := queryAccountDatasets(state, httpService, queryStr, Json { id: sinkId, "from": w.text("fromIso"), to: w.text("toIso") }, ["pipelinesSinkAdaptiveGroups"])
+    sink := d.rows("pipelinesSinkAdaptiveGroups")
+    return filterNonEmptySeries([
+        basinSumSeries(sink, "Records Delivered", "rows", "recordsWritten", false),
+        basinSumSeries(sink, "Bytes Delivered", "bytes", "bytesWritten", false),
+        basinSumSeries(sink, "Uncompressed Bytes", "bytes", "uncompressedBytesWritten", false),
+        basinSumSeries(sink, "Files Written", "objects", "filesWritten", false)
+    ])
+}
+
+export func fetchCatalogMetrics(state: Dict<Json>, httpService: HttpHostServices, warehouseName: string, timeRange: Json, nsFilter: string, tableFilter: string) Json[] {
+    if warehouseName == "" { return [] }
+    w := analyticsWindow(timeRange)
+    dim := w.flag("fine") ? "datetimeFifteenMinutes" : "datetimeHour"
+    hasTable := nsFilter != "" && tableFilter != ""
+    tFilter := hasTable ? "namespaceName: $ns, tableName: $table," : ""
+    tVars := hasTable ? ", $ns: String!, $table: String!" : ""
+    queryStr := "query C($account: String!, $warehouse: String!, $from: Time!, $to: Time!" + tVars + ") {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      r2CatalogDataOperationsAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { warehouseName: $warehouse, " + tFilter + " datetime_geq: $from, datetime_leq: $to }\n" +
+        "      ) { count dimensions { ts: " + dim + " httpStatus } sum { requestBodyBytes requestDurationMs } }\n" +
+        "      r2CatalogTableMaintenanceAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { warehouseName: $warehouse, " + tFilter + " datetime_geq: $from, datetime_leq: $to }\n" +
+        "      ) { count dimensions { ts: " + dim + " success } sum { filesProcessed filesOutput inputBytes outputBytes } }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    var vars = Json { warehouse: warehouseName, "from": w.text("fromIso"), to: w.text("toIso") }
+    if hasTable {
+        vars = vars.set("ns", jsonValue(nsFilter))
+        vars = vars.set("table", jsonValue(tableFilter))
+    }
+    d := queryAccountDatasets(state, httpService, queryStr, vars, [
+        "r2CatalogDataOperationsAdaptiveGroups", "r2CatalogTableMaintenanceAdaptiveGroups"
+    ])
+    ops := d.rows("r2CatalogDataOperationsAdaptiveGroups")
+    jobs := d.rows("r2CatalogTableMaintenanceAdaptiveGroups")
+    var failedOps: Json[] = []
+    for g in ops {
+        if numVal(g.get("dimensions").get("httpStatus"), 0) >= 400 { failedOps.push(g) }
+    }
+    var failedJobs: Json[] = []
+    for g in jobs {
+        if numVal(g.get("dimensions").get("success"), 1) == 0 { failedJobs.push(g) }
+    }
+    durSums := dict<number>()
+    durCounts := dict<number>()
+    for g in ops {
+        tMs := isoMillis(g.get("dimensions").text("ts"))
+        if !finite(tMs) { continue }
+        addToBucket(durSums, tMs, numVal(g.get("sum").get("requestDurationMs"), 0))
+        addToBucket(durCounts, tMs, numVal(g.get("count"), 0))
+    }
+    return filterNonEmptySeries([
+        basinSumSeries(ops, "Catalog Requests", "requests", "", true),
+        basinSumSeries(failedOps, "Failed Catalog Requests", "requests", "", true),
+        avgDictSeries(durSums, durCounts, "Avg Catalog Request Latency", "ms"),
+        basinSumSeries(jobs, "Maintenance Jobs", "events", "", true),
+        basinSumSeries(failedJobs, "Failed Maintenance Jobs", "events", "", true),
+        basinSumSeries(jobs, "Files Compacted", "objects", "filesProcessed", false),
+        basinSumSeries(jobs, "Bytes Compacted", "bytes", "inputBytes", false)
+    ])
+}
+
+// ── Per-Resource Metric Fetchers ────────────────────────────────────────────
+
+func fetchZoneMetrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    zoneId := lastColonSegment(resourceId)
+    if zoneId == "" { return [] }
+    w := analyticsWindow(timeRange)
+    useHourly := w.flag("useHourly")
+    groupName := useHourly ? "httpRequests1hGroups" : "httpRequests1mGroups"
+    dimKey := useHourly ? "datetime" : "datetimeMinute"
+    queryStr := "query Z($zone: String!, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    zones(filter: { zoneTag: $zone }) {\n" +
+        "      " + groupName + "(\n" +
+        "        limit: 1000\n" +
+        "        filter: { datetime_geq: $from, datetime_lt: $to }\n" +
+        "        orderBy: [" + dimKey + "_ASC]\n" +
+        "      ) {\n" +
+        "        dimensions { " + dimKey + " }\n" +
+        "        sum { requests bytes cachedRequests cachedBytes threats }\n" +
+        "        uniq { uniques }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+
+    var res = cfGraphql(state, httpService, queryStr, Json { zone: zoneId, "from": w.text("fromIso"), to: w.text("toIso") })
+    if !res.flag("ok") { return [] }
+    var body = res.get("body")
+    errs := body.rows("errors")
+    if errs.length > 0 {
+        limitMs := rangeLimitFromError(errs[0].text("message"))
+        if limitMs > 0 {
+            clampedFrom := isoFromMillis(w.num("endMs") - limitMs + 60000)
+            res2 := cfGraphql(state, httpService, queryStr, Json { zone: zoneId, "from": clampedFrom, to: w.text("toIso") })
+            if res2.flag("ok") { body = res2.get("body") }
+        }
+    }
+    zones := body.get("data").get("viewer").rows("zones")
+    if zones.length == 0 { return [] }
+    groups := zones[0].rows(groupName)
+    if groups.length == 0 { return [] }
+
+    var reqPts: Json[] = []
+    var bwPts: Json[] = []
+    var cachePts: Json[] = []
+    var threatPts: Json[] = []
+    var uniqPts: Json[] = []
+    for g in groups {
+        tMs := isoMillis(g.get("dimensions").text(dimKey))
+        s := g.get("sum")
+        u := g.get("uniq")
+        reqPts.push(Json { timestamp: tMs, value: numVal(s.get("requests"), 0) })
+        bwPts.push(Json { timestamp: tMs, value: numVal(s.get("bytes"), 0) })
+        cachePts.push(Json { timestamp: tMs, value: numVal(s.get("cachedRequests"), 0) })
+        threatPts.push(Json { timestamp: tMs, value: numVal(s.get("threats"), 0) })
+        uniqPts.push(Json { timestamp: tMs, value: numVal(u.get("uniques"), 0) })
+    }
+    return filterPositiveSeries([
+        Json { label: "Requests", unit: "requests", points: reqPts },
+        Json { label: "Bandwidth", unit: "bytes", points: bwPts },
+        Json { label: "Cached Requests", unit: "requests", points: cachePts },
+        Json { label: "Threats", unit: "events", points: threatPts },
+        Json { label: "Unique Visitors", unit: "visitors", points: uniqPts }
+    ])
+}
+
+func fetchR2Metrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    bucketName := parseR2BucketRef(lastColonSegment(resourceId)).text("name")
+    if bucketName == "" { return [] }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return [] }
+    w := analyticsWindow(timeRange)
+    bucket := adaptiveBucket(w.num("startMs"), w.num("endMs"), "date")
+    queryStr := "query R($account: String!, $bucket: String!, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      r2OperationsAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { bucketName: $bucket, datetime_geq: $from, datetime_lt: $to }\n" +
+        "        orderBy: [" + bucket + "_ASC]\n" +
+        "      ) {\n" +
+        "        dimensions { datetime: " + bucket + " actionType }\n" +
+        "        sum { requests responseObjectSize }\n" +
+        "      }\n" +
+        "      r2StorageAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { bucketName: $bucket, datetime_geq: $from, datetime_lt: $to }\n" +
+        "        orderBy: [" + bucket + "_ASC]\n" +
+        "      ) {\n" +
+        "        dimensions { datetime: " + bucket + " }\n" +
+        "        max { metadataSize payloadSize objectCount uploadCount }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    res := cfGraphql(state, httpService, queryStr, Json {
+        account: acctRes.text("accountId"),
+        bucket: bucketName,
+        "from": w.text("fromIso"),
+        to: w.text("toIso")
+    })
+    if !res.flag("ok") { return [] }
+    accts := res.get("body").get("data").get("viewer").rows("accounts")
+    if accts.length == 0 { return [] }
+    acc := accts[0]
+    classAActions := [
+        "ListBuckets", "PutBucket", "ListObjects", "PutObject", "CopyObject",
+        "CompleteMultipartUpload", "CreateMultipartUpload", "UploadPart", "UploadPartCopy",
+        "PutBucketEncryption", "ListMultipartUploads", "PutBucketCors", "PutBucketLifecycleConfiguration"
+    ]
+    classA := dict<number>()
+    classB := dict<number>()
+    for g in acc.rows("r2OperationsAdaptiveGroups") {
+        tMs := parseIsoOrDateMs(g.get("dimensions").text("datetime"))
+        v := numVal(g.get("sum").get("requests"), 0)
+        if includes(classAActions, g.get("dimensions").text("actionType")) {
+            addToBucket(classA, tMs, v)
+        } else {
+            addToBucket(classB, tMs, v)
+        }
+    }
+    var out: Json[] = [
+        dictToSeries(classA, "Class A Operations", "requests"),
+        dictToSeries(classB, "Class B Operations", "requests")
+    ]
+    storage := acc.rows("r2StorageAdaptiveGroups")
+    if storage.length > 0 {
+        var objPts: Json[] = []
+        var bytePts: Json[] = []
+        for g in storage {
+            tMs := parseIsoOrDateMs(g.get("dimensions").text("datetime"))
+            mx := g.get("max")
+            objPts.push(Json { timestamp: tMs, value: numVal(mx.get("objectCount"), 0) })
+            bytePts.push(Json { timestamp: tMs, value: numVal(mx.get("payloadSize"), 0) + numVal(mx.get("metadataSize"), 0) })
+        }
+        out.push(Json { label: "Object Count", unit: "objects", points: objPts })
+        out.push(Json { label: "Stored Bytes", unit: "bytes", points: bytePts })
+    }
+    return filterPositiveSeries(out)
+}
+
+func fetchDurableObjectMetrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    nsId := lastColonSegment(resourceId)
+    if nsId == "" { return [] }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return [] }
+    w := analyticsWindow(timeRange)
+    bucket := adaptiveBucket(w.num("startMs"), w.num("endMs"), "datetimeSixHours")
+    queryStr := "query D($account: String!, $ns: String!, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      durableObjectsInvocationsAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { namespaceId: $ns, datetime_geq: $from, datetime_lt: $to }\n" +
+        "        orderBy: [" + bucket + "_ASC]\n" +
+        "      ) {\n" +
+        "        dimensions { datetime: " + bucket + " }\n" +
+        "        sum { requests responseBodySize }\n" +
+        "      }\n" +
+        "      durableObjectsPeriodicGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { namespaceId: $ns, datetime_geq: $from, datetime_lt: $to }\n" +
+        "        orderBy: [" + bucket + "_ASC]\n" +
+        "      ) {\n" +
+        "        dimensions { datetime: " + bucket + " }\n" +
+        "        sum { cpuTime }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    res := cfGraphql(state, httpService, queryStr, Json {
+        account: acctRes.text("accountId"),
+        ns: nsId,
+        "from": w.text("fromIso"),
+        to: w.text("toIso")
+    })
+    if !res.flag("ok") { return [] }
+    accts := res.get("body").get("data").get("viewer").rows("accounts")
+    if accts.length == 0 { return [] }
+    acc := accts[0]
+    var reqPts: Json[] = []
+    var respPts: Json[] = []
+    var cpuPts: Json[] = []
+    for g in acc.rows("durableObjectsInvocationsAdaptiveGroups") {
+        tMs := isoMillis(g.get("dimensions").text("datetime"))
+        reqPts.push(Json { timestamp: tMs, value: numVal(g.get("sum").get("requests"), 0) })
+        respPts.push(Json { timestamp: tMs, value: numVal(g.get("sum").get("responseBodySize"), 0) })
+    }
+    for g in acc.rows("durableObjectsPeriodicGroups") {
+        tMs := isoMillis(g.get("dimensions").text("datetime"))
+        cpuPts.push(Json { timestamp: tMs, value: numVal(g.get("sum").get("cpuTime"), 0) })
+    }
+    return filterPositiveSeries([
+        Json { label: "Requests", unit: "requests", points: reqPts },
+        Json { label: "Response Body Size", unit: "bytes", points: respPts },
+        Json { label: "CPU Time", unit: "μs", points: cpuPts }
+    ])
+}
+
+func fetchTurnstileMetrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    siteKey := lastColonSegment(resourceId)
+    if siteKey == "" { return [] }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return [] }
+    w := analyticsWindow(timeRange)
+    queryStr := "query T($account: String!, $site: String!, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      turnstileAdaptiveGroups(\n" +
+        "        limit: 1000\n" +
+        "        filter: { siteKey: $site, datetimeFifteenMinutes_geq: $from, datetimeFifteenMinutes_lt: $to }\n" +
+        "        orderBy: [datetimeFifteenMinutes_ASC]\n" +
+        "      ) {\n" +
+        "        count\n" +
+        "        dimensions { datetimeFifteenMinutes }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    res := cfGraphql(state, httpService, queryStr, Json {
+        account: acctRes.text("accountId"),
+        site: siteKey,
+        "from": w.text("fromIso"),
+        to: w.text("toIso")
+    })
+    if !res.flag("ok") { return [] }
+    accts := res.get("body").get("data").get("viewer").rows("accounts")
+    if accts.length == 0 { return [] }
+    var pts: Json[] = []
+    for g in accts[0].rows("turnstileAdaptiveGroups") {
+        pts.push(Json { timestamp: isoMillis(g.get("dimensions").text("datetimeFifteenMinutes")), value: numVal(g.get("count"), 0) })
+    }
+    return filterPositiveSeries([Json { label: "Challenges", unit: "challenges", points: pts }])
+}
+
+func spectrumSeries(resp: Json, idx: number, label: string, unit: string) Json {
+    if resp.kind() != "object" { return Json { label, unit, points: [] } }
+    intervals := resp.rows("time_intervals")
+    dataRows := resp.rows("data")
+    var values: Json[] = []
+    if dataRows.length > 0 {
+        metricsArr := dataRows[0].rows("metrics")
+        if idx < metricsArr.length && metricsArr[idx].kind() == "array" {
+            values = metricsArr[idx].list()
+        }
+    }
+    var pts: Json[] = []
+    var i = 0
+    for i < intervals.length {
+        iv := intervals[i].list()
+        tMs := iv.length > 0 ? isoMillis(iv[0].asText()) : -1
+        v := i < values.length ? numVal(values[i], 0) : 0
+        pts.push(Json { timestamp: tMs, value: v })
+        i = i + 1
+    }
+    return Json { label, unit, points: pts }
+}
+
+func fetchSpectrumMetrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    pair := splitSlash2(lastColonSegment(resourceId))
+    if !pair.flag("ok") { return [] }
+    zoneId := pair.text("first")
+    appId := pair.text("second")
+    w := analyticsWindow(timeRange)
+    span := w.num("endMs") - w.num("startMs")
+    timeDelta := span <= 3600000 ? "minute" : (span <= 12 * 3600000 ? "dekaminute" : (span <= 8 * 24 * 3600000 ? "hour" : "day"))
+    path := "/zones/" + zoneId + "/spectrum/analytics/events/bytime"
+    allRes := cfGet(state, httpService, path, Json {
+        time_delta: timeDelta,
+        metrics: "count,bytesIngress,bytesEgress,duration90th",
+        filters: "appID==" + appId,
+        since: w.text("fromIso"),
+        until: w.text("toIso")
+    })
+    if !allRes.flag("ok") { return [] }
+    connRes := cfGet(state, httpService, path, Json {
+        time_delta: timeDelta,
+        metrics: "count",
+        filters: "appID==" + appId + ";event==connect",
+        since: w.text("fromIso"),
+        until: w.text("toIso")
+    })
+    allObj := allRes.get("result")
+    connObj := connRes.flag("ok") ? connRes.get("result") : jsonValue(null)
+    return filterPositiveSeries([
+        spectrumSeries(allObj, 0, "Events", "events"),
+        spectrumSeries(allObj, 1, "Bytes Ingress", "bytes"),
+        spectrumSeries(allObj, 2, "Bytes Egress", "bytes"),
+        spectrumSeries(allObj, 3, "Connection Duration p90", "ms"),
+        spectrumSeries(connObj, 0, "Connections", "connections")
+    ])
+}
+
+func fetchD1Metrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    dbId := lastColonSegment(resourceId)
+    if dbId == "" { return [] }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return [] }
+    nowMs := now()
+    startDate := formatIsoDate(timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - 7 * 24 * 3600000)
+    endDate := formatIsoDate(timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs)
+    queryStr := "query D($account: String!, $db: string, $start: Date, $end: Date) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      d1AnalyticsAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { databaseId: $db, date_geq: $start, date_leq: $end }\n" +
+        "        orderBy: [date_ASC]\n" +
+        "      ) {\n" +
+        "        dimensions { date }\n" +
+        "        sum { readQueries writeQueries rowsRead rowsWritten queryBatchResponseBytes }\n" +
+        "        quantiles { queryBatchTimeMsP90 }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    res := cfGraphql(state, httpService, queryStr, Json {
+        account: acctRes.text("accountId"),
+        db: dbId,
+        start: startDate,
+        end: endDate
+    })
+    if !res.flag("ok") { return [] }
+    accts := res.get("body").get("data").get("viewer").rows("accounts")
+    if accts.length == 0 { return [] }
+    groups := accts[0].rows("d1AnalyticsAdaptiveGroups")
+    var rqPts: Json[] = []
+    var wqPts: Json[] = []
+    var rrPts: Json[] = []
+    var rwPts: Json[] = []
+    var rbPts: Json[] = []
+    var p90Pts: Json[] = []
+    for g in groups {
+        tMs := isoMillis(g.get("dimensions").text("date") + "T00:00:00Z")
+        s := g.get("sum")
+        q := g.get("quantiles")
+        rqPts.push(Json { timestamp: tMs, value: numVal(s.get("readQueries"), 0) })
+        wqPts.push(Json { timestamp: tMs, value: numVal(s.get("writeQueries"), 0) })
+        rrPts.push(Json { timestamp: tMs, value: numVal(s.get("rowsRead"), 0) })
+        rwPts.push(Json { timestamp: tMs, value: numVal(s.get("rowsWritten"), 0) })
+        rbPts.push(Json { timestamp: tMs, value: numVal(s.get("queryBatchResponseBytes"), 0) })
+        p90Pts.push(Json { timestamp: tMs, value: numVal(q.get("queryBatchTimeMsP90"), 0) })
+    }
+    return filterPositiveSeries([
+        Json { label: "Read Queries", unit: "queries", points: rqPts },
+        Json { label: "Write Queries", unit: "queries", points: wqPts },
+        Json { label: "Rows Read", unit: "rows", points: rrPts },
+        Json { label: "Rows Written", unit: "rows", points: rwPts },
+        Json { label: "Response Bytes", unit: "bytes", points: rbPts },
+        Json { label: "Query Batch Time p90", unit: "ms", points: p90Pts }
+    ])
+}
+
+func fetchKVMetrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    nsId := lastColonSegment(resourceId)
+    if nsId == "" { return [] }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return [] }
+    nowMs := now()
+    startDate := formatIsoDate(timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - 7 * 24 * 3600000)
+    endDate := formatIsoDate(timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs)
+    queryStr := "query K($account: String!, $ns: string, $start: Date, $end: Date) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      kvOperationsAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { namespaceId: $ns, date_geq: $start, date_leq: $end }\n" +
+        "        orderBy: [date_ASC]\n" +
+        "      ) {\n" +
+        "        dimensions { date actionType }\n" +
+        "        sum { requests }\n" +
+        "      }\n" +
+        "      kvStorageAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { namespaceId: $ns, date_geq: $start, date_leq: $end }\n" +
+        "        orderBy: [date_ASC]\n" +
+        "      ) {\n" +
+        "        dimensions { date }\n" +
+        "        max { keyCount byteCount }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    res := cfGraphql(state, httpService, queryStr, Json {
+        account: acctRes.text("accountId"),
+        ns: nsId,
+        start: startDate,
+        end: endDate
+    })
+    if !res.flag("ok") { return [] }
+    accts := res.get("body").get("data").get("viewer").rows("accounts")
+    if accts.length == 0 { return [] }
+    acc := accts[0]
+    byAction := dict<Json>()
+    var actionKeys: string[] = []
+    for g in acc.rows("kvOperationsAdaptiveGroups") {
+        act := g.get("dimensions").text("actionType")
+        if act == "" { act = "unknown" }
+        tMs := isoMillis(g.get("dimensions").text("date") + "T00:00:00Z")
+        tKey := "" + tMs
+        if !byAction.has(act) {
+            actionKeys.push(act)
+            byAction.put(act, Json {})
+        }
+        cur := byAction.getOr(act, Json {})
+        prev := cur.get(tKey).kind() == "number" ? cur.num(tKey) : 0
+        cur = cur.set(tKey, jsonValue(prev + numVal(g.get("sum").get("requests"), 0)))
+        byAction.put(act, cur)
+    }
+    var out: Json[] = []
+    for act in actionKeys {
+        lbl := act == "read" ? "Reads" : (act == "write" ? "Writes" : (act == "delete" ? "Deletes" : (act == "list" ? "Lists" : "Operations (" + act + ")")))
+        m := byAction.getOr(act, Json {})
+        var pts: Json[] = []
+        for k in m.keys() { pts.push(Json { timestamp: numVal(readJson(k), 0), value: m.num(k) }) }
+        orderedPts := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        out.push(Json { label: lbl, unit: "requests", points: orderedPts })
+    }
+    storage := acc.rows("kvStorageAdaptiveGroups")
+    if storage.length > 0 {
+        var keyPts: Json[] = []
+        var bytePts: Json[] = []
+        for g in storage {
+            tMs := isoMillis(g.get("dimensions").text("date") + "T00:00:00Z")
+            mx := g.get("max")
+            keyPts.push(Json { timestamp: tMs, value: numVal(mx.get("keyCount"), 0) })
+            bytePts.push(Json { timestamp: tMs, value: numVal(mx.get("byteCount"), 0) })
+        }
+        out.push(Json { label: "Key Count", unit: "keys", points: keyPts })
+        out.push(Json { label: "Stored Bytes", unit: "bytes", points: bytePts })
+    }
+    return filterPositiveSeries(out)
+}
+
+func fetchQueueMetrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    queueId := lastColonSegment(resourceId)
+    if queueId == "" { return [] }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return [] }
+    w := analyticsWindow(timeRange)
+    timeDim := w.flag("useHourly") ? "datetimeHour" : "datetimeMinute"
+    queryStr := "query Q($account: String!, $queue: string, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      queueMessageOperationsAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { queueId: $queue, datetime_geq: $from, datetime_leq: $to }\n" +
+        "        orderBy: [" + timeDim + "_ASC]\n" +
+        "      ) {\n" +
+        "        count\n" +
+        "        sum { bytes }\n" +
+        "        dimensions { " + timeDim + " actionType }\n" +
+        "      }\n" +
+        "      queueBacklogAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { queueId: $queue, datetime_geq: $from, datetime_leq: $to }\n" +
+        "        orderBy: [" + timeDim + "_ASC]\n" +
+        "      ) {\n" +
+        "        avg { messages bytes }\n" +
+        "        dimensions { " + timeDim + " }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    res := cfGraphql(state, httpService, queryStr, Json {
+        account: acctRes.text("accountId"),
+        queue: queueId,
+        "from": w.text("fromIso"),
+        to: w.text("toIso")
+    })
+    if !res.flag("ok") { return [] }
+    accts := res.get("body").get("data").get("viewer").rows("accounts")
+    if accts.length == 0 { return [] }
+    acc := accts[0]
+    produce := dict<number>()
+    consume := dict<number>()
+    ack := dict<number>()
+    retry := dict<number>()
+    other := dict<number>()
+    bytesMap := dict<number>()
+    for g in acc.rows("queueMessageOperationsAdaptiveGroups") {
+        tMs := isoMillis(g.get("dimensions").text(timeDim))
+        if !finite(tMs) { continue }
+        c := numVal(g.get("count"), 0)
+        b := numVal(g.get("sum").get("bytes"), 0)
+        a := g.get("dimensions").text("actionType")
+        if a == "WriteMessage" || a == "WriteMessageBatch" { addToBucket(produce, tMs, c) }
+        else if a == "ReadMessage" || a == "ReadMessageBatch" { addToBucket(consume, tMs, c) }
+        else if a == "AckMessage" || a == "AckMessageBatch" { addToBucket(ack, tMs, c) }
+        else if a == "RetryMessage" || a == "RetryMessageBatch" { addToBucket(retry, tMs, c) }
+        else { addToBucket(other, tMs, c) }
+        addToBucket(bytesMap, tMs, b)
+    }
+    var out: Json[] = [
+        dictToSeries(produce, "Messages Produced", "messages"),
+        dictToSeries(consume, "Messages Consumed", "messages"),
+        dictToSeries(ack, "Messages Acknowledged", "messages"),
+        dictToSeries(retry, "Messages Retried", "messages"),
+        dictToSeries(other, "Other Operations", "operations"),
+        dictToSeries(bytesMap, "Bytes Transferred", "bytes")
+    ]
+    backlog := acc.rows("queueBacklogAdaptiveGroups")
+    if backlog.length > 0 {
+        var msgPts: Json[] = []
+        var bPts: Json[] = []
+        for g in backlog {
+            tMs := isoMillis(g.get("dimensions").text(timeDim))
+            av := g.get("avg")
+            msgPts.push(Json { timestamp: tMs, value: numVal(av.get("messages"), 0) })
+            bPts.push(Json { timestamp: tMs, value: numVal(av.get("bytes"), 0) })
+        }
+        out.push(Json { label: "Backlog Messages", unit: "messages", points: msgPts })
+        out.push(Json { label: "Backlog Bytes", unit: "bytes", points: bPts })
+    }
+    return filterPositiveSeries(out)
+}
+
+func fetchHyperdriveMetrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    cfgId := lastColonSegment(resourceId)
+    if cfgId == "" { return [] }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return [] }
+    w := analyticsWindow(timeRange)
+    timeDim := w.flag("useHourly") ? "datetimeHour" : "datetimeMinute"
+    queryStr := "query H($account: String!, $config: string, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      hyperdriveQueriesAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { configId: $config, datetime_geq: $from, datetime_leq: $to }\n" +
+        "        orderBy: [" + timeDim + "_ASC]\n" +
+        "      ) {\n" +
+        "        count\n" +
+        "        sum { queryBytes resultBytes }\n" +
+        "        avg { queryLatency connectionLatency }\n" +
+        "        dimensions { " + timeDim + " cacheStatus eventStatus }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    res := cfGraphql(state, httpService, queryStr, Json {
+        account: acctRes.text("accountId"),
+        config: cfgId,
+        "from": w.text("fromIso"),
+        to: w.text("toIso")
+    })
+    if !res.flag("ok") { return [] }
+    accts := res.get("body").get("data").get("viewer").rows("accounts")
+    if accts.length == 0 { return [] }
+    totalQ := dict<number>()
+    hits := dict<number>()
+    misses := dict<number>()
+    errs := dict<number>()
+    qBytes := dict<number>()
+    rBytes := dict<number>()
+    qlSum := dict<number>()
+    qlCnt := dict<number>()
+    clSum := dict<number>()
+    clCnt := dict<number>()
+    for g in accts[0].rows("hyperdriveQueriesAdaptiveGroups") {
+        d := g.get("dimensions")
+        tMs := isoMillis(d.text(timeDim))
+        if !finite(tMs) { continue }
+        c := numVal(g.get("count"), 0)
+        addToBucket(totalQ, tMs, c)
+        if d.text("cacheStatus") == "hit" { addToBucket(hits, tMs, c) }
+        else if d.text("cacheStatus") == "miss" { addToBucket(misses, tMs, c) }
+        if d.text("eventStatus") == "error" { addToBucket(errs, tMs, c) }
+        addToBucket(qBytes, tMs, numVal(g.get("sum").get("queryBytes"), 0))
+        addToBucket(rBytes, tMs, numVal(g.get("sum").get("resultBytes"), 0))
+        ql := numVal(g.get("avg").get("queryLatency"), 0)
+        cl := numVal(g.get("avg").get("connectionLatency"), 0)
+        if ql > 0 { addToBucket(qlSum, tMs, ql * c); addToBucket(qlCnt, tMs, c) }
+        if cl > 0 { addToBucket(clSum, tMs, cl * c); addToBucket(clCnt, tMs, c) }
+    }
+    return filterPositiveSeries([
+        dictToSeries(totalQ, "Queries", "queries"),
+        dictToSeries(hits, "Cache Hits", "queries"),
+        dictToSeries(misses, "Cache Misses", "queries"),
+        dictToSeries(errs, "Errors", "queries"),
+        dictToSeries(qBytes, "Query Bytes", "bytes"),
+        dictToSeries(rBytes, "Result Bytes", "bytes"),
+        avgDictSeries(qlSum, qlCnt, "Query Latency", "ms"),
+        avgDictSeries(clSum, clCnt, "Connection Latency", "ms")
+    ])
+}
+
+func fetchAiGatewayMetrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    gwId := sliceAfterSecondColon(resourceId)
+    if gwId == "" { return [] }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return [] }
+    w := analyticsWindow(timeRange)
+    queryStr := "query AIG($account: String!, $gateway: string, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      aiGatewayRequestsAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { gateway: $gateway, datetimeHour_geq: $from, datetimeHour_leq: $to }\n" +
+        "        orderBy: [datetimeHour_ASC]\n" +
+        "      ) {\n" +
+        "        count\n" +
+        "        sum { cost cachedRequests erroredRequests uncachedTokensIn uncachedTokensOut cachedTokensIn cachedTokensOut }\n" +
+        "        dimensions { datetimeHour }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    res := cfGraphql(state, httpService, queryStr, Json {
+        account: acctRes.text("accountId"),
+        gateway: gwId,
+        "from": w.text("fromIso"),
+        to: w.text("toIso")
+    })
+    if !res.flag("ok") { return [] }
+    accts := res.get("body").get("data").get("viewer").rows("accounts")
+    if accts.length == 0 { return [] }
+    reqs := dict<number>()
+    tokIn := dict<number>()
+    tokOut := dict<number>()
+    cost := dict<number>()
+    errs := dict<number>()
+    hits := dict<number>()
+    for g in accts[0].rows("aiGatewayRequestsAdaptiveGroups") {
+        tMs := isoMillis(g.get("dimensions").text("datetimeHour"))
+        if !finite(tMs) { continue }
+        s := g.get("sum")
+        addToBucket(reqs, tMs, numVal(g.get("count"), 0))
+        addToBucket(tokIn, tMs, numVal(s.get("uncachedTokensIn"), 0) + numVal(s.get("cachedTokensIn"), 0))
+        addToBucket(tokOut, tMs, numVal(s.get("uncachedTokensOut"), 0) + numVal(s.get("cachedTokensOut"), 0))
+        addToBucket(cost, tMs, numVal(s.get("cost"), 0))
+        addToBucket(errs, tMs, numVal(s.get("erroredRequests"), 0))
+        addToBucket(hits, tMs, numVal(s.get("cachedRequests"), 0))
+    }
+    return filterPositiveSeries([
+        dictToSeries(reqs, "Requests", "requests"),
+        dictToSeries(tokIn, "Tokens In", "tokens"),
+        dictToSeries(tokOut, "Tokens Out", "tokens"),
+        dictToSeries(cost, "Cost", "USD"),
+        dictToSeries(errs, "Errors", "requests"),
+        dictToSeries(hits, "Cache Hits", "requests")
+    ])
+}
+
+func fetchLoadBalancerMetrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    pair := splitSlash2(lastColonSegment(resourceId))
+    if !pair.flag("ok") { return [] }
+    zoneId := pair.text("first")
+    lbUuid := pair.text("second")
+    lbRes := cfGet(state, httpService, "/zones/" + zoneId + "/load_balancers/" + lbUuid, Json {})
+    if !lbRes.flag("ok") { return [] }
+    lbName := lbRes.get("result").text("name")
+    if lbName == "" { return [] }
+    w := analyticsWindow(timeRange)
+    queryStr := "query L($zone: String!, $lb: string, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    zones(filter: { zoneTag: $zone }) {\n" +
+        "      loadBalancingRequestsAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { lbName: $lb, datetime_geq: $from, datetime_leq: $to }\n" +
+        "        orderBy: [datetimeFifteenMinutes_ASC]\n" +
+        "      ) {\n" +
+        "        count\n" +
+        "        dimensions { datetimeFifteenMinutes selectedPoolName coloCode }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    res := cfGraphql(state, httpService, queryStr, Json {
+        zone: zoneId,
+        lb: lbName,
+        "from": w.text("fromIso"),
+        to: w.text("toIso")
+    })
+    if !res.flag("ok") { return [] }
+    zones := res.get("body").get("data").get("viewer").rows("zones")
+    if zones.length == 0 { return [] }
+    totalReqs := dict<number>()
+    perPool := dict<Json>()
+    var poolOrder: string[] = []
+    for g in zones[0].rows("loadBalancingRequestsAdaptiveGroups") {
+        d := g.get("dimensions")
+        tMs := isoMillis(d.text("datetimeFifteenMinutes"))
+        if !finite(tMs) { continue }
+        c := numVal(g.get("count"), 0)
+        addToBucket(totalReqs, tMs, c)
+        pool := d.text("selectedPoolName") != "" ? d.text("selectedPoolName") : "unassigned"
+        if !perPool.has(pool) {
+            poolOrder.push(pool)
+            perPool.put(pool, Json {})
+        }
+        tKey := "" + tMs
+        cur := perPool.getOr(pool, Json {})
+        prev := cur.get(tKey).kind() == "number" ? cur.num(tKey) : 0
+        cur = cur.set(tKey, jsonValue(prev + c))
+        perPool.put(pool, cur)
+    }
+    var out: Json[] = [dictToSeries(totalReqs, "Requests", "requests")]
+    for pool in poolOrder {
+        m := perPool.getOr(pool, Json {})
+        var pts: Json[] = []
+        for k in m.keys() { pts.push(Json { timestamp: numVal(readJson(k), 0), value: m.num(k) }) }
+        orderedPts := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        out.push(Json { label: "Pool: " + pool, unit: "requests", points: orderedPts })
+    }
+    return filterPositiveSeries(out)
+}
+
+func fetchWaitingRoomMetrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    pair := splitSlash2(lastColonSegment(resourceId))
+    if !pair.flag("ok") { return [] }
+    zoneId := pair.text("first")
+    roomId := pair.text("second")
+    w := analyticsWindow(timeRange)
+    timeDim := w.flag("useHourly") ? "datetimeHour" : "datetimeFifteenMinutes"
+    queryStr := "query W($zone: String!, $room: string, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    zones(filter: { zoneTag: $zone }) {\n" +
+        "      waitingRoomAnalyticsAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { waitingRoomId: $room, datetime_geq: $from, datetime_leq: $to }\n" +
+        "        orderBy: [" + timeDim + "_ASC]\n" +
+        "      ) {\n" +
+        "        avg { totalActiveUsers totalQueuedUsers newUsersPerMinute }\n" +
+        "        avgWeighted { timeOnOriginP50 totalTimeWaitedP90 }\n" +
+        "        dimensions { " + timeDim + " }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    res := cfGraphql(state, httpService, queryStr, Json {
+        zone: zoneId,
+        room: roomId,
+        "from": w.text("fromIso"),
+        to: w.text("toIso")
+    })
+    if !res.flag("ok") { return [] }
+    zones := res.get("body").get("data").get("viewer").rows("zones")
+    if zones.length == 0 { return [] }
+    var actPts: Json[] = []
+    var qPts: Json[] = []
+    var newPts: Json[] = []
+    var origPts: Json[] = []
+    var waitPts: Json[] = []
+    for g in zones[0].rows("waitingRoomAnalyticsAdaptiveGroups") {
+        tMs := isoMillis(g.get("dimensions").text(timeDim))
+        av := g.get("avg")
+        aw := g.get("avgWeighted")
+        actPts.push(Json { timestamp: tMs, value: numVal(av.get("totalActiveUsers"), 0) })
+        qPts.push(Json { timestamp: tMs, value: numVal(av.get("totalQueuedUsers"), 0) })
+        newPts.push(Json { timestamp: tMs, value: numVal(av.get("newUsersPerMinute"), 0) })
+        origPts.push(Json { timestamp: tMs, value: numVal(aw.get("timeOnOriginP50"), 0) })
+        waitPts.push(Json { timestamp: tMs, value: numVal(aw.get("totalTimeWaitedP90"), 0) })
+    }
+    return filterPositiveSeries([
+        Json { label: "Active Users", unit: "users", points: actPts },
+        Json { label: "Queued Users", unit: "users", points: qPts },
+        Json { label: "New Users / Minute", unit: "users/min", points: newPts },
+        Json { label: "Time on Origin p50", unit: "seconds", points: origPts },
+        Json { label: "Time Waited p90", unit: "seconds", points: waitPts }
+    ])
+}
+
+func fetchWorkflowMetrics(state: Dict<Json>, httpService: HttpHostServices, resourceId: string, timeRange: Json) Json[] {
+    wfName := sliceAfterSecondColon(resourceId)
+    if wfName == "" { return [] }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return [] }
+    w := analyticsWindow(timeRange)
+    dim := w.flag("useHourly") ? "datetimeHour" : "datetimeFifteenMinutes"
+    queryStr := "query WF($account: String!, $workflow: String!, $from: Time!, $to: Time!) {\n" +
+        "  viewer {\n" +
+        "    accounts(filter: { accountTag: $account }) {\n" +
+        "      workflowsAdaptiveGroups(\n" +
+        "        limit: 10000\n" +
+        "        filter: { workflowName: $workflow, " + dim + "_geq: $from, " + dim + "_lt: $to }\n" +
+        "        orderBy: [" + dim + "_ASC]\n" +
+        "      ) {\n" +
+        "        count\n" +
+        "        dimensions { ts: " + dim + " eventType }\n" +
+        "      }\n" +
+        "    }\n" +
+        "  }\n" +
+        "}"
+    res := cfGraphql(state, httpService, queryStr, Json {
+        account: acctRes.text("accountId"),
+        workflow: wfName,
+        "from": w.text("fromIso"),
+        to: w.text("toIso")
+    })
+    if !res.flag("ok") { return [] }
+    accts := res.get("body").get("data").get("viewer").rows("accounts")
+    if accts.length == 0 { return [] }
+    byEvent := dict<Json>()
+    for g in accts[0].rows("workflowsAdaptiveGroups") {
+        d := g.get("dimensions")
+        tMs := isoMillis(d.text("ts"))
+        if !finite(tMs) { continue }
+        ev := d.text("eventType")
+        tKey := "" + tMs
+        cur := byEvent.getOr(ev, Json {})
+        prev := cur.get(tKey).kind() == "number" ? cur.num(tKey) : 0
+        cur = cur.set(tKey, jsonValue(prev + numVal(g.get("count"), 0)))
+        byEvent.put(ev, cur)
+    }
+    specs := [
+        Json { event: "WORKFLOW_START", label: "Instances Started", unit: "instances" },
+        Json { event: "WORKFLOW_SUCCESS", label: "Instances Succeeded", unit: "instances" },
+        Json { event: "WORKFLOW_FAILURE", label: "Instances Failed", unit: "instances" },
+        Json { event: "WORKFLOW_TERMINATED", label: "Instances Terminated", unit: "instances" },
+        Json { event: "STEP_SUCCESS", label: "Steps Succeeded", unit: "steps" },
+        Json { event: "STEP_FAILURE", label: "Steps Failed", unit: "steps" },
+        Json { event: "ATTEMPT_FAILURE", label: "Step Attempts Failed", unit: "attempts" }
+    ]
+    var out: Json[] = []
+    for sp in specs {
+        m := byEvent.getOr(sp.text("event"), Json {})
+        var pts: Json[] = []
+        for k in m.keys() { pts.push(Json { timestamp: numVal(readJson(k), 0), value: m.num(k) }) }
+        orderedPts := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        out.push(Json { label: sp.text("label"), unit: sp.text("unit"), points: orderedPts })
+    }
+    return filterPositiveSeries(out)
+}
+
+export func fetchCloudflareMetricSeries(
+    state: Dict<Json>,
+    httpService: HttpHostServices,
+    resourceTypeId: string,
+    resourceId: string,
+    rawTimeRange: Json
+) Json[] {
+    clamped := clampGraphqlRange(resourceTypeId, rawTimeRange)
+    if isDataPlatformType(resourceTypeId) {
+        ext := sliceAfterSecondColon(resourceId)
+        if ext == "" { return [] }
+        if resourceTypeId == "basin-pipeline" { return fetchPipelineMetrics(state, httpService, ext, clamped) }
+        if resourceTypeId == "basin-stream" { return fetchStreamMetrics(state, httpService, ext, clamped) }
+        if resourceTypeId == "basin-sink" { return fetchSinkMetrics(state, httpService, ext, clamped) }
+        if resourceTypeId == "basin-catalog" {
+            acctRes := getAccountId(state, httpService)
+            if !acctRes.flag("ok") { return [] }
+            return fetchCatalogMetrics(state, httpService, acctRes.text("accountId") + "_" + ext, clamped, "", "")
+        }
+        if resourceTypeId == "basin-table" {
+            ref := parseTableExternalId(ext)
+            if !ref.flag("ok") { return [] }
+            acctRes := getAccountId(state, httpService)
+            if !acctRes.flag("ok") { return [] }
+            return fetchCatalogMetrics(state, httpService, acctRes.text("accountId") + "_" + ref.text("bucket"), clamped, ref.text("namespace"), ref.text("name"))
+        }
+        if resourceTypeId == "analytics-engine-dataset" {
+            return fetchAnalyticsEngineMetrics(state, httpService, ext, clamped)
+        }
+        return []
+    }
+    if resourceTypeId == "worker" { return fetchWorkerMetricSeries(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "r2-bucket" { return fetchR2Metrics(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "spectrum-application" { return fetchSpectrumMetrics(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "d1-database" { return fetchD1Metrics(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "kv-namespace" { return fetchKVMetrics(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "queue" { return fetchQueueMetrics(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "hyperdrive" { return fetchHyperdriveMetrics(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "load-balancer" { return fetchLoadBalancerMetrics(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "waiting-room" { return fetchWaitingRoomMetrics(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "durable-object-namespace" { return fetchDurableObjectMetrics(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "turnstile-widget" { return fetchTurnstileMetrics(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "ai-gateway" { return fetchAiGatewayMetrics(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "workflow" { return fetchWorkflowMetrics(state, httpService, resourceId, clamped) }
+    if resourceTypeId == "zone" { return fetchZoneMetrics(state, httpService, resourceId, clamped) }
+    return []
+}

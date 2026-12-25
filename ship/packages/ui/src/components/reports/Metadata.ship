@@ -1,0 +1,125 @@
+import { folderList } from "./catalog"
+import { jsonField, jsonSubArray, jsonQuote } from "std/json"
+import { parseNumber } from "std/math"
+import { trim } from "std/str"
+import { orgRequest } from "../organization"
+import { inputClass, secondary, primary, EstimateLabel } from "../migration/Common"
+import { reportPath, saveReport, reportFolders } from "./model"
+
+export func ReportMetadata(instance: string, org: string, token: string, payload: string, deleting: bool,
+    changeBusy: (busy: bool) => void, finish: (action: string, value: string) => void) {
+    var loaded = ""
+    var name = ""
+    var description = ""
+    var folder = ""
+    var newFolder = ""
+    var choices = ""
+    var issue = ""
+    var action = ""
+    var busy = false
+    saved := jsonField(payload,"saved")
+    id := jsonField(saved,"id")
+    config := jsonField(payload,"config")
+    limits := jsonField(jsonField(payload,"options"),"limits")
+    oid := org
+    tok := token
+    current := instance
+    if loaded != instance {
+        loaded = instance
+        name = jsonField(saved,"name")
+        description = jsonField(saved,"description")
+        folder = jsonField(saved,"folderId")
+        newFolder = ""
+        action = ""
+        issue = ""
+        choices = ""
+        busy = false
+        if !deleting {
+            spawn (() => {
+                data := folderList(reportFolders(oid,tok))
+                if loaded == current && choices == "" { choices = data }
+            })()
+        }
+    }
+    if action != "" && !busy {
+        pending := action
+        action = ""
+        busy = true
+        changeBusy(true)
+        issue = ""
+        title := name
+        notes := description
+        parent := folder
+        addition := trim(newFolder)
+        spawn (() => {
+            var answer = ""
+            var updated = ""
+            if pending == "folder" {
+                answer = orgRequest(oid,tok,"POST","/cost-report-folders","{\"name\":" + jsonQuote(addition) + ",\"parentFolderId\":null}")
+                if jsonField(answer,"id") != "" { updated = folderList(reportFolders(oid,tok)) }
+            } else if deleting {
+                answer = orgRequest(oid,tok,"DELETE",reportPath(id),"")
+            } else {
+                answer = saveReport(oid,tok,id,config,title,notes,parent)
+            }
+            if loaded != current { return }
+            busy = false
+            changeBusy(false)
+            issue = jsonField(answer,"error")
+            if issue == "" {
+                if pending == "folder" {
+                    if jsonField(answer,"id") == "" || jsonField(updated,"error") != "" {
+                        issue = "Could not load the new folder."
+                        return
+                    }
+                    folder = jsonField(answer,"id")
+                    newFolder = ""
+                    choices = updated
+                } else {
+                    finish(deleting ? "deleted" : "saved",jsonField(answer,"id"))
+                }
+            }
+        })()
+    }
+    nameLimit := limits == "" ? 120 : parseNumber(jsonField(limits,"maxNameLength"))
+    descLimit := limits == "" ? 2000 : parseNumber(jsonField(limits,"maxDescriptionLength"))
+    return (
+        <div class={deleting ? "relative flex flex-col w-19/20 max-w-[420px] bg-surface-raised border border-border-strong rounded-xl shadow-2xl p-6" : "relative flex flex-col w-19/20 max-w-[440px] bg-surface-raised border border-border-strong rounded-xl shadow-2xl p-6"}>
+            {deleting ? (
+                <div class="flex flex-col">
+                    <span role="heading" class="mb-2 text-base font-semibold text-on-surface">Delete report</span>
+                    <span class="text-sm text-on-surface-secondary whitespace-normal">{"Delete " + name + "? The resources and their cost data are not touched."}</span>
+                </div>
+            ) : (
+                <div class="flex flex-col">
+                    <span role="heading" class="mb-4 text-base font-semibold text-on-surface">{id == "" ? "Save report" : "Report details"}</span>
+                    <EstimateLabel id="report-name" text="Name" />
+                    <input id="report-name" ariaLabel="Name" class={inputClass() + " w-full"} maxLength={nameLimit} readOnly={busy} value={name}
+                        onInput={(v: string) => { name = v }} />
+                    <label class="mt-3 text-xs font-medium text-on-surface-secondary mb-1" htmlFor="report-desc">Description</label>
+                    <textarea id="report-desc" ariaLabel="Description" class={inputClass() + " w-full h-[54px]"} rows={2}
+                        maxLength={descLimit} readOnly={busy} value={description} onInput={(v: string) => { description = v }} />
+                    <label class="mt-4 text-xs font-medium text-on-surface-secondary mb-1" htmlFor="report-folder">Folder</label>
+                    <select class={inputClass() + " w-full"} value={folder} id="report-folder" ariaLabel="Folder" disabled={busy}
+                        onChange={(v: string) => { folder = v }}>
+                        <option value="">Top level</option>
+                        {jsonSubArray(choices,"folders").map((row) => (<option value={jsonField(row,"id")}>{jsonField(row,"path")}</option>))}
+                    </select>
+                    <span class="mt-1 text-xs text-on-surface-faint whitespace-normal">{"Resource reports share folders with cost reports, and a folder's sharing covers both."}</span>
+                    <div class="mt-2 flex gap-2">
+                        <input class={inputClass() + " flex-1 min-w-0"} id="report-folder-name" ariaLabel="New folder name"
+                            placeholder="New folder name" readOnly={busy} value={newFolder} onInput={(v: string) => { newFolder = v }} />
+                        <button class={secondary() + " w-[80px] min-h-[50px] flex justify-center"} disabled={busy || trim(newFolder) == ""}
+                            onClick={() => { action = "folder" }}><span class="w-[50px] text-center whitespace-normal">Add folder</span></button>
+                    </div>
+                </div>
+            )}
+            {issue != "" ? (<span role="alert" class="mt-3 text-sm text-danger whitespace-normal">{issue}</span>) : null}
+            <div class="mt-5 flex justify-end gap-2">
+                <button class={secondary()} disabled={busy} onClick={() => { finish("cancel","") }}>Cancel</button>
+                <button class={deleting ? "rounded-lg bg-red-600 px-3 py-1 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50" : primary()}
+                    disabled={busy || (!deleting && trim(name) == "")} onClick={() => { action = "submit" }}>{deleting ? "Delete" : "Save"}</button>
+            </div>
+        </div>
+    )
+}

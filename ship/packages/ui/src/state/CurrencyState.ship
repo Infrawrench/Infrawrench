@@ -1,0 +1,10 @@
+
+export struct CurrencyState {
+    pending: string = ""
+    failure: string = ""
+    import: string = ""
+    importIssue: string = ""
+    previewCsv: string = ""
+    version: number = 0
+    action: string = ""
+}

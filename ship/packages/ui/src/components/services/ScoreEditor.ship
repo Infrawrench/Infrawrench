@@ -1,0 +1,394 @@
+import { scorecardDraft } from "./scoreDraft"
+import { scorecardRequest } from "./scoreValidation"
+import { orgRequest } from "../organization"
+import { jsonField, jsonSubArray, jsonSet } from "std/json"
+import { hasChoice, checkedChoices, serviceLimit, serviceInput, setText, primary, secondary } from "./form"
+import { CheckList } from "./CheckFields"
+import { Levels } from "./Levels"
+
+func CardSettings(draft: string, busy: bool, change: (v: string) => void) {
+    tiers := ["1","2","3","4"]
+    chosen := jsonSubArray(draft,"applicableTiers")
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            <div class="flex flex-col">
+                <label htmlFor="card-name" class="text-xs font-medium text-on-surface-secondary mb-1">Name</label>
+                <input id="card-name" ariaLabel="Name" class={serviceInput()} readOnly={busy} value={jsonField(draft,"name")} placeholder="Production readiness"
+                    maxLength={serviceLimit(draft,"nameMaxLength")} onInput={(v: string) => { change(setText(draft,"name",v)) }} />
+            </div>
+            <div class="flex flex-col pb-1.5">
+                <label htmlFor="card-description" class="text-xs font-medium text-on-surface-secondary mb-1">Description (optional)</label>
+                <textarea id="card-description" ariaLabel="Description (optional)" readOnly={busy} rows={2} class={serviceInput() + " h-[54px]"} value={jsonField(draft,"description")}
+                    maxLength={serviceLimit(draft,"descriptionMaxLength")} onInput={(v: string) => { change(setText(draft,"description",v)) }} />
+            </div>
+            <div class="flex flex-wrap gap-x-6 gap-y-2">
+                <label class="flex items-center gap-2 text-sm text-on-surface">
+                    <input id="card-enabled" ariaLabel="Enabled" type="checkbox" disabled={busy} checked={jsonField(draft,"enabled") == "true"}
+                        onChange={(v: bool) => { change(jsonSet(draft,"enabled",v ? "true" : "false")) }} />
+                    <span>Enabled</span>
+                </label>
+                <label class="flex items-center gap-2 text-sm text-on-surface">
+                    <input id="card-alert" ariaLabel="Alert when a service drops a level" type="checkbox" disabled={busy} checked={jsonField(draft,"alertOnLevelDrop") == "true"}
+                        onChange={(v: bool) => { change(jsonSet(draft,"alertOnLevelDrop",v ? "true" : "false")) }} />
+                    <span>Alert when a service drops a level</span>
+                </label>
+            </div>
+            <div class="flex flex-col" role="group" ariaLabel="Applies to">
+                <span class="text-xs font-medium text-on-surface-secondary mb-1">Applies to</span>
+                <div class="flex flex-wrap gap-3">
+                    {tiers.map((tier) => (
+                        <label class="flex items-center gap-1.5 text-sm text-on-surface">
+                            <input type="checkbox" id={"card-tier-" + tier} ariaLabel={"Tier " + tier} disabled={busy} checked={hasChoice(chosen,tier)}
+                                onChange={(v: bool) => { change(jsonSet(draft,"applicableTiers",checkedChoices(chosen,tiers,tier,v))) }} />
+                            <span>{"Tier " + tier}</span>
+                        </label>
+                    ))}
+                </div>
+                <span class="mt-0.5 text-xs text-on-surface-faint">{chosen.length == 0 ? "No tier ticked: every service, tiered or not." : "Only services in the ticked tiers."}</span>
+            </div>
+        </div>
+    )
+}
+
+export func ScoreEditor(org: string, token: string, instance: string, target: string, deleting: bool, changeBusy: (v: bool) => void, close: (reload: bool) => void) {
+    var loaded = ""
+    var saving = false
+    var submit = false
+    var issue = ""
+    var draft = ""
+    id := jsonField(target,"id")
+    title := deleting ? "Delete scorecard \"" + jsonField(target,"name") + "\"?" : (id == "" ? "New scorecard" : "Edit scorecard")
+    if loaded != instance {
+        loaded = instance
+        saving = false
+        submit = false
+        issue = ""
+        draft = ""
+        if !deleting {
+            data := target == "" ? "{}" : jsonSet("{}","card",target)
+            draft = scorecardDraft(data)
+            issue = jsonField(draft,"error")
+        }
+    }
+    ready := deleting || (draft != "" && jsonField(draft,"error") == "")
+    if submit && ready && !saving {
+        submit = false
+        job := scorecardRequest(target,draft,deleting)
+        issue = job.text("error")
+        if issue == "" {
+            saving = true
+            changeBusy(true)
+            oid := org
+            tok := token
+            current := instance
+            spawn (() => {
+                result := orgRequest(oid,tok,job.text("method"),job.text("path"),job.text("body"))
+                if current != loaded { return }
+                saving = false
+                changeBusy(false)
+                issue = jsonField(result,"error")
+                if issue == "" { close(true) }
+            })()
+        }
+    }
+    return (
+        <div role="dialog" ariaLabel={title} ariaModal class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !saving { close(false) } }} />
+            <div class={deleting ? "relative w-47/50 max-w-md flex flex-col rounded-2xl border border-border bg-surface p-5" : "relative flex flex-col w-47/50 max-w-[672px] max-h-9/10 overflow-y-auto rounded-2xl border border-border bg-surface p-5 shadow-xl"} id={"score-editor-" + instance}>
+                <div class={deleting ? "flex flex-col shrink-0" : "flex flex-col shrink-0 pb-0.5"}>
+                    <span class="text-sm font-semibold text-on-surface">{title}</span>
+                    {!deleting ? (
+                        <span class="mt-1 text-xs text-on-surface-secondary whitespace-normal">{"A service's score is the weight of its passing checks over the weight of the checks that apply to it. A check with nothing to judge is left out rather than failed."}</span>
+                    ) : null}
+                    <div class="mt-4 flex flex-col gap-3 shrink-0">
+                        {ready && !deleting ? (
+                            <div class="flex flex-col gap-3 shrink-0">
+                                <CardSettings draft={draft} busy={saving} change={(v: string) => { draft = v; issue = "" }} />
+                                <CheckList instance={instance} draft={draft} busy={saving} change={(v: string) => { draft = v; issue = "" }} />
+                                <Levels draft={draft} busy={saving} change={(v: string) => { draft = v; issue = "" }} />
+                            </div>
+                        ) : !ready && issue == "" ? (
+                            <span role="status" class="text-sm text-on-surface-faint">Loading…</span>
+                        ) : null}
+                        {issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{issue}</span>) : null}
+                        <div class="mt-1 flex justify-end gap-2">
+                            <button class={secondary()} disabled={saving} onClick={() => { close(false) }}>Cancel</button>
+                            <button class={deleting ? "rounded-lg bg-danger text-white px-3 py-1.5 text-sm disabled:opacity-50" : primary()} disabled={!ready || saving}
+                                onClick={() => { if ready && !saving { submit = true } }}>{saving ? "Saving…" : (deleting ? "Delete" : (id == "" ? "Create scorecard" : "Save"))}</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson, jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { sleep } from "std/time"
+    import { signal } from "std/signal"
+    import {
+        assert,
+        assertEq,
+        assertContains,
+        renderHtml,
+        hasControl,
+        controlHtml,
+        controlClick,
+        controlInput,
+        controlChange,
+        controlBlur
+    } from "std/testing"
+    import { checkTypes, defaultLevels } from "./definitions"
+    import { defaultParams } from "./scoreDraft"
+    import { prepareScorecard } from "./scoreValidation"
+
+    func defaultScorecardInput() Json {
+        var checks: Json[] = []
+        for def in checkTypes() {
+            checks.push(Json {
+                id: def.get("type"),
+                "type": def.get("type"),
+                name: null,
+                weight: def.get("defaultWeight"),
+                params: defaultParams(def)
+            })
+        }
+        return Json {
+            name: "Production readiness",
+            description: "Ownership, reliability, recoverability, security and cost basics for every service.",
+            checks,
+            levels: defaultLevels(),
+            applicableTiers: [],
+            alertOnLevelDrop: true,
+            enabled: true
+        }
+    }
+
+    func findCheckByType(checks: Json[], checkType: string) Json {
+        for item in checks {
+            if item.text("type") == checkType { return item }
+        }
+        return Json {}
+    }
+
+    [test]
+    func new_scorecard_starts_centered_validates_locally_and_submits_normalized_body() {
+        var initCloses: bool[] = []
+        var initBusy: bool[] = []
+        closes := signal(initCloses)
+        busy := signal(initBusy)
+        root := ScoreEditor(
+            "",
+            "",
+            "fixture-new",
+            "",
+            false,
+            (v: bool) => { busy.push(v) },
+            (reload: bool) => { closes.push(reload) }
+        )
+
+        html := renderHtml(root)
+        assertContains(html, "aria-label=\"New scorecard\"")
+        assertContains(html, "max-w-[672px]")
+        assert(!contains(html, "mr-[15px]"))
+        assert(!contains(html, "Loading…"))
+        assert(!contains(controlHtml(root, "card-name"), "value=\""))
+
+        controlClick(root, "Create scorecard")
+        sleep(0)
+        assertContains(renderHtml(root), "Give the scorecard a name.")
+        assertEq(busy.length, 0)
+
+        controlInput(root, "card-name", "  New card  ")
+        controlInput(root, "card-description", "   ")
+        controlChange(root, "card-enabled", false)
+        controlChange(root, "card-alert", false)
+        for tier in ["4", "2", "2"] {
+            controlChange(root, "card-tier-" + tier, true)
+        }
+        assertContains(controlHtml(root, "card-tier-2"), " checked")
+        assertContains(controlHtml(root, "card-tier-4"), " checked")
+        controlChange(root, "card-tier-4", false)
+        assertContains(renderHtml(root), "Only services in the ticked tiers.")
+        assert(!contains(controlHtml(root, "card-tier-4"), " checked"))
+        assertContains(controlHtml(root, "card-tier-2"), " checked")
+
+        // Mirror the exact same CardSettings edits to inspect the serialized draft and request.
+        var draftText = scorecardDraft("{}")
+        controlInput(CardSettings(draftText, false, (v: string) => { draftText = v }), "card-name", "  New card  ")
+        controlInput(CardSettings(draftText, false, (v: string) => { draftText = v }), "card-description", "   ")
+        controlChange(CardSettings(draftText, false, (v: string) => { draftText = v }), "card-enabled", false)
+        controlChange(CardSettings(draftText, false, (v: string) => { draftText = v }), "card-alert", false)
+        for tier in ["4", "2", "2"] {
+            controlChange(CardSettings(draftText, false, (v: string) => { draftText = v }), "card-tier-" + tier, true)
+        }
+        assert(readJson(draftText).get("applicableTiers").equivalent(readJson("[\"2\",\"4\"]")))
+        controlChange(CardSettings(draftText, false, (v: string) => { draftText = v }), "card-tier-4", false)
+
+        job := scorecardRequest("", draftText, false)
+        assertEq(job.text("method"), "POST")
+        assertEq(job.text("path"), "/scorecards")
+        expectedBody := defaultScorecardInput().merge(Json {
+            name: "New card",
+            description: null,
+            enabled: false,
+            alertOnLevelDrop: false,
+            applicableTiers: [2]
+        })
+        assert(readJson(job.text("body")).equivalent(expectedBody))
+
+        controlClick(root, "Cancel")
+        assertEq(closes, [false])
+    }
+
+    [test]
+    func editing_applies_check_parameters_colors_generated_keys_and_existing_identity() {
+        target := defaultScorecardInput().merge(Json {
+            applicableTiers: [3],
+            id: "one/two?#"
+        }).encode()
+
+        var initCloses: bool[] = []
+        var initBusy: bool[] = []
+        closes := signal(initCloses)
+        busy := signal(initBusy)
+        root := ScoreEditor(
+            "",
+            "",
+            "fixture-edit",
+            target,
+            false,
+            (v: bool) => { busy.push(v) },
+            (reload: bool) => { closes.push(reload) }
+        )
+
+        assertContains(renderHtml(root), "aria-label=\"Edit scorecard\"")
+        assertContains(controlHtml(root, "card-tier-3"), " checked")
+        tagsId := "score-check-required_tags-tags"
+        assertContains(renderHtml(root), "aria-describedby=\"" + tagsId + "-hint\"")
+
+        // Exercise the live ScoreEditor controls directly.
+        severity := "score-check-no_critical_posture-severities-"
+        controlChange(root, severity + "critical", false)
+        controlChange(root, severity + "medium", true)
+        controlChange(root, severity + "medium", true)
+        controlInput(root, tagsId, " owner, ,env ")
+        controlInput(root, "score-check-has_owner-weight", "5")
+        controlInput(root, "score-check-has_owner-name", " Owner ")
+        controlClick(root, "Add check")
+        assert(hasControl(root, "score-check-has_owner-2-name"))
+        controlClick(root, "Remove check Has an owner")
+        assert(!hasControl(root, "score-check-has_owner-name"))
+        controlInput(root, "score-level-1-name", "Initial")
+        controlBlur(root, "score-level-1-name")
+        assertContains(controlHtml(root, "score-level-1-key"), "value=\"bronze\"")
+        controlClick(root, "Clear level 1 colour")
+        assert(!hasControl(root, "Clear level 1 colour"))
+        controlClick(root, "Add level")
+        controlInput(root, "score-level-4-name", "Gold")
+        controlBlur(root, "score-level-4-name")
+        assertContains(controlHtml(root, "score-level-4-key"), "value=\"gold-2\"")
+        controlInput(root, "score-level-4-min", "99")
+        controlChange(root, "score-level-4-color", "#102030")
+        controlClick(root, "Remove level 4")
+        assert(!hasControl(root, "score-level-4-name"))
+
+        // Mirror the same CheckList and Levels edits to assert the serialized PATCH payload.
+        var draftText = scorecardDraft(jsonSet("{}", "card", target))
+        controlChange(CheckList("fixture-edit", draftText, false, (v: string) => { draftText = v }), severity + "critical", false)
+        controlChange(CheckList("fixture-edit", draftText, false, (v: string) => { draftText = v }), severity + "medium", true)
+        controlChange(CheckList("fixture-edit", draftText, false, (v: string) => { draftText = v }), severity + "medium", true)
+        controlInput(CheckList("fixture-edit", draftText, false, (v: string) => { draftText = v }), tagsId, " owner, ,env ")
+        controlInput(CheckList("fixture-edit", draftText, false, (v: string) => { draftText = v }), "score-check-has_owner-weight", "5")
+        controlInput(CheckList("fixture-edit", draftText, false, (v: string) => { draftText = v }), "score-check-has_owner-name", " Owner ")
+
+        firstBody := readJson(scorecardRequest(target, draftText, false).text("body"))
+        assertEq(firstBody.rows("checks")[0].text("name"), "Owner")
+        assertEq(firstBody.rows("checks")[0].num("weight"), 5)
+
+        controlClick(CheckList("fixture-edit", draftText, false, (v: string) => { draftText = v }), "Add check")
+        checksAfterAdd := readJson(draftText).rows("checks")
+        assertEq(checksAfterAdd[checksAfterAdd.length - 1].text("id"), "has_owner-2")
+
+        controlClick(CheckList("fixture-edit", draftText, false, (v: string) => { draftText = v }), "Remove check Has an owner")
+        var hasOriginalOwner = false
+        for item in readJson(draftText).rows("checks") {
+            if item.text("id") == "has_owner" { hasOriginalOwner = true }
+        }
+        assert(!hasOriginalOwner)
+
+        controlInput(Levels(draftText, false, (v: string) => { draftText = v }), "score-level-1-name", "Initial")
+        controlBlur(Levels(draftText, false, (v: string) => { draftText = v }), "score-level-1-name")
+        assertEq(readJson(draftText).rows("levels")[0].text("key"), "bronze")
+
+        controlClick(Levels(draftText, false, (v: string) => { draftText = v }), "Clear level 1 colour")
+        controlClick(Levels(draftText, false, (v: string) => { draftText = v }), "Add level")
+        controlInput(Levels(draftText, false, (v: string) => { draftText = v }), "score-level-4-name", "Gold")
+        controlBlur(Levels(draftText, false, (v: string) => { draftText = v }), "score-level-4-name")
+        controlInput(Levels(draftText, false, (v: string) => { draftText = v }), "score-level-4-min", "99")
+        controlChange(Levels(draftText, false, (v: string) => { draftText = v }), "score-level-4-color", "#102030")
+
+        job := scorecardRequest(target, draftText, false)
+        assertEq(job.text("method"), "PATCH")
+        assertEq(job.text("path"), "/scorecards/one%2Ftwo%3F%23")
+        body := readJson(job.text("body"))
+        rechecked := readJson(prepareScorecard(scorecardDraft(Json { card: body }.encode())))
+        assertEq(rechecked.text("error"), "")
+
+        levels := body.rows("levels")
+        assertEq(levels[0].get("color").kind(), "null")
+        lastLevel := levels[levels.length - 1]
+        assertEq(lastLevel.text("key"), "gold-2")
+        assertEq(lastLevel.num("minScore"), 99)
+        assertEq(lastLevel.text("color"), "#102030")
+
+        bodyChecks := body.rows("checks")
+        assert(findCheckByType(bodyChecks, "required_tags").get("params").get("tags").equivalent(readJson("[\"owner\",\"env\"]")))
+        assert(findCheckByType(bodyChecks, "no_critical_posture").get("params").get("severities").equivalent(readJson("[\"high\",\"medium\"]")))
+
+        controlClick(Levels(draftText, false, (v: string) => { draftText = v }), "Remove level 4")
+        assertEq(readJson(draftText).rows("levels").length, 3)
+    }
+
+    [test]
+    func delete_and_edit_targets_cannot_fall_back_to_collection_request() {
+        badIds := [
+            jsonValue(""),
+            jsonValue(" "),
+            jsonValue("."),
+            jsonValue(".."),
+            jsonValue(null),
+            jsonValue(9)
+        ]
+        for badId in badIds {
+            for deleting in [false, true] {
+                res := scorecardRequest(Json { id: badId }.encode(), "{}", deleting)
+                assert(res.equivalent(Json { error: "Choose an existing scorecard." }))
+            }
+        }
+        emptyDel := scorecardRequest("", "", true)
+        assert(!emptyDel.get("method").exists())
+
+        var initCloses: bool[] = []
+        var initBusy: bool[] = []
+        closes := signal(initCloses)
+        busy := signal(initBusy)
+        target := Json { id: "a/b", name: "Fixture" }.encode()
+        root := ScoreEditor(
+            "",
+            "",
+            "fixture-delete",
+            target,
+            true,
+            (v: bool) => { busy.push(v) },
+            (reload: bool) => { closes.push(reload) }
+        )
+        assert(!contains(renderHtml(root), "card-name"))
+        assert(scorecardRequest(target, "", true).equivalent(Json { method: "DELETE", path: "/scorecards/a%2Fb" }))
+        controlClick(root, "Cancel")
+        assertEq(closes, [false])
+    }
+}

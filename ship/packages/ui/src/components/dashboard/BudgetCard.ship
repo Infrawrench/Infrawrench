@@ -1,0 +1,185 @@
+import { systemLocale } from "std/intl"
+import { parseNumber } from "std/math"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+import { budgetCard } from "./budgets/card"
+import { readJson, jsonField, jsonStrings, jsonSubArray } from "std/json"
+import { IssueButton } from "../issues/Button"
+import { alertSource, budgetAlertIssue, hasAlertLinks } from "./budgets/filing"
+
+export func budgetSummary(row: string) string {
+    return budgetCard(row,systemLocale())
+}
+
+func BudgetDisplay(card: DashboardCardItem, trackers: Json, onFile: (finding: Json) => void, overview: bool, onEdit: () => void, onRemove: () => void, explain: (id: string) => void) {
+    var loaded = ""
+    var info = ""
+    var hovered = false
+    var expanded = false
+    if loaded != card.detail {
+        row := card.detail
+        loaded = row
+        info = row == "" ? "" : budgetSummary(row)
+        expanded = false
+    }
+    issue := jsonField(info,"error")
+    if info == "" || issue != "" {
+        return (
+            <div role="status" class="rounded-2xl border border-border bg-surface-raised flex flex-1 items-center justify-center text-xs text-on-surface-faint min-h-35">
+                {issue == "" ? "Loading budget…" : issue}
+            </div>
+        )
+    }
+    alerts := jsonField(info,"alerts")
+    markers := jsonSubArray(info,"ticks")
+    forecast := parseNumber(jsonField(info,"marker"))
+    spread := parseNumber(jsonField(info,"rangeWidth"))
+    events := jsonSubArray(info,"events")
+    budget := readJson(card.detail)
+    filing := events.length > 0 && hasAlertLinks(trackers,budget)
+    showEvents := overview || filing || jsonField(info,"hasNote") == "true"
+    children := jsonSubArray(info,"children")
+    actions := "size-5 rounded-full text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-sunken text-xs flex items-center justify-center" + (hovered ? "" : " opacity-0 focus-visible:opacity-100")
+    return (
+        <div class={"relative flex flex-col overflow-hidden rounded-2xl border border-border bg-surface-raised hover:border-border-strong " + (overview ? "shrink-0" : "flex-1 shadow-card")} onHover={(inside: bool) => { hovered = inside }}>
+            <div class="px-5 pt-5 pb-4 flex flex-col gap-3 flex-1">
+                <div class="flex items-center gap-2 pr-12">
+                    <span class="text-base font-semibold text-on-surface leading-5 truncate" title={card.title}>{card.title}</span>
+                    {jsonField(info,"usage") == "true" ? (<span class="shrink-0 text-[10px] font-medium px-1.5 py-0.5 rounded bg-surface-sunken text-on-surface-secondary">Usage</span>) : null}
+                    {alerts != "" ? (<span class="shrink-0 text-[10px] font-medium px-1.5 py-0.5 rounded bg-red-500/15 text-danger" title={alerts}>⚠ Alert</span>) : null}
+                </div>
+                <div class="flex flex-col">
+                    <div class="flex items-start justify-between gap-2 mb-1.5">
+                        <span class="text-xl font-semibold text-on-surface shrink-0">{jsonField(info,"value")}</span>
+                        <span class="text-xs mt-[9px] flex-1 min-w-0 text-on-surface-faint text-right whitespace-normal">{jsonField(info,"subtitle")}</span>
+                    </div>
+                    <div class="relative h-2.5 rounded-full bg-surface-sunken" role="meter" ariaLabel={card.title + " " + jsonField(info,"used")}>
+                        <div class="absolute inset-y-0 left-0 rounded-full" backgroundColor={jsonField(info,"color")} percentWidth={parseNumber(jsonField(info,"progress"))} />
+                        {spread > 0 ? (
+                            <div class="absolute inset-y-0 bg-on-surface-faint/25" percentLeft={parseNumber(jsonField(info,"low"))} percentWidth={spread} title={jsonField(info,"range")} />
+                        ) : null}
+                        {forecast > 0 ? (
+                            <div class="absolute inset-y-0 border-r-2 border-dashed border-on-surface-faint" percentLeft={forecast} title={jsonField(info,"markerHint")} />
+                        ) : null}
+                        {markers.map((m) => (
+                            <div class="absolute -top-0.5 -bottom-0.5 w-px bg-on-surface-faint/60" percentLeft={parseNumber(jsonField(m,"at"))} title={jsonField(m,"label")} />
+                        ))}
+                    </div>
+                    <div class="flex flex-wrap items-center justify-between gap-x-3 mt-1.5 text-[11px] text-on-surface-faint">
+                        <span>{jsonField(info,"used")}</span>
+                        {jsonField(info,"projection") != "" ? (<span title={jsonField(info,"projectionHint")}>{jsonField(info,"projection")}</span>) : null}
+                        {jsonField(info,"range") != "" ? (<span title="80% forecast range from the recent trend: how far the period-end total could land if spend keeps varying as it has">{jsonField(info,"range")}</span>) : null}
+                        {jsonField(info,"scenario") != "" ? (<span class="text-warning">{jsonField(info,"scenario")}</span>) : null}
+                    </div>
+                    {jsonField(info,"rolledUp") != "" ? (<span class="mt-1.5 text-[11px] text-on-surface-faint">{jsonField(info,"rolledUp")}</span>) : null}
+                    {jsonStrings(jsonField(info,"warnings")).map((warning) => (
+                        <span role="status" class="mt-1 text-[11px] text-warning whitespace-normal">{warning}</span>
+                    ))}
+                </div>
+                {!overview && children.length > 0 ? (
+                    <div class="flex flex-col border-t border-border pt-2 text-[11px]">
+                        <button ariaExpanded={expanded} class="text-on-surface-secondary hover:text-on-surface" onClick={() => { expanded = !expanded }}>
+                            {(expanded ? "▾ " : "▸ ") + children.length + " child budgets"}
+                        </button>
+                        {expanded ? (
+                            <div class="flex flex-col mt-1.5 gap-1.5">
+                                {children.map((child) => (
+                                    <div class="flex flex-col gap-0.5">
+                                        <div class="flex items-baseline justify-between gap-2">
+                                            <span class="truncate text-on-surface-secondary" title={jsonField(child,"name")}>{jsonField(child,"name")}</span>
+                                            <span class="shrink-0 text-on-surface-faint">{jsonField(child,"value")}</span>
+                                        </div>
+                                        <div class="h-1 rounded-full bg-surface-sunken overflow-hidden">
+                                            <div class="h-full" backgroundColor={jsonField(child,"color")} percentWidth={parseNumber(jsonField(child,"progress"))} />
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        ) : null}
+                    </div>
+                ) : null}
+                {showEvents && events.length > 0 ? (
+                    <div class="border-t border-border pt-2 flex flex-col gap-1.5 text-[11px]">
+                        {events.map((event) => (
+                            <div class="flex flex-col gap-0.5">
+                                <div class="flex items-center justify-between gap-2 text-on-surface-faint">
+                                    <span>{jsonField(event,"label")}</span>
+                                    <div class="flex items-center shrink-0 gap-2">
+                                        {filing ? <IssueButton state={trackers} finding={alertSource(jsonField(event,"id"))}
+                                            open={(source: Json) => { onFile(budgetAlertIssue(budget,source.text("sourceId"),systemLocale())) }} /> : null}
+                                        {overview ? (
+                                            <button class="shrink-0 underline hover:text-on-surface-secondary" onClick={() => { explain(jsonField(event,"id")) }}>
+                                                {jsonField(event,"note") == "" ? "Explain" : "Edit note"}
+                                            </button>
+                                        ) : null}
+                                    </div>
+                                </div>
+                                {jsonField(event,"note") != "" ? (<span class="text-on-surface-secondary whitespace-normal">{jsonField(event,"note")}</span>) : null}
+                            </div>
+                        ))}
+                    </div>
+                ) : null}
+            </div>
+            {card.kind != "canvas_budget" ? (<div class="absolute top-2 right-2 z-10 flex gap-1">
+                <button class={actions} title="Edit budget" ariaLabel="Edit budget" onClick={onEdit}>✎</button>
+                {!overview ? <button class={actions} title="Remove from dashboard" ariaLabel="Remove from dashboard" onClick={onRemove}><icon name="close" class="size-3" /></button> : null}
+            </div>) : null}
+        </div>
+    )
+}
+
+export func BudgetCard(card: DashboardCardItem, trackers: Json, onFile: (finding: Json) => void, onEdit: () => void, onRemove: () => void) {
+    return <BudgetDisplay card={card} trackers={trackers} onFile={onFile} overview={false} onEdit={onEdit} onRemove={onRemove} explain={(id: string) => {}} />
+}
+
+export func BudgetRow(card: DashboardCardItem, trackers: Json, onFile: (finding: Json) => void, onEdit: () => void, explain: (id: string) => void) {
+    return <BudgetDisplay card={card} trackers={trackers} onFile={onFile} overview={true} onEdit={onEdit} onRemove={() => {}} explain={explain} />
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, renderHtml } from "std/testing"
+    import { contains } from "std/str"
+    import { budgetList } from "@infrawrench/ship-ui-core/costs"
+
+    func sampleBudgetRow(note: Json) DashboardCardItem {
+        base := readJson(
+            "{\"id\":\"b-api\",\"name\":\"Application services\",\"amountCents\":100000,\"currency\":\"USD\",\"filters\":[],\"thresholds\":[{\"type\":\"actual\",\"percent\":80},{\"type\":\"forecast\",\"percent\":90}],\"costBasis\":\"cash\",\"month\":\"2026-12\",\"actualCents\":84200,\"forecastCents\":92400,\"placements\":[],\"measure\":\"cost\",\"periodStart\":\"2026-12-01\",\"periodEnd\":\"2026-12-31\",\"periodLimit\":100000,\"rolledUp\":false,\"childCount\":0,\"hierarchyWarnings\":[]}",
+        )
+        var event = Json {
+            id: "event/1",
+            thresholdType: "forecast",
+            thresholdPercent: 90,
+            triggeredAt: "2026-12-12T23:59:00Z",
+        }
+        if note.present() { event = event.set("note", note) }
+        row := base.set("currentMonthEvents", [event])
+        return budgetList(Json { items: [row] }.get("items").encode()).cards[0]
+    }
+
+    [test]
+    func unexplained_alerts_can_be_explained_in_costs_while_dashboard_cards_keep_removal() {
+        plainCard := sampleBudgetRow(readJson("null"))
+        overviewHtml := renderHtml(BudgetRow(plainCard, Json {}, (f: Json) => {}, () => {}, (id: string) => {}))
+        pinnedHtml := renderHtml(BudgetCard(plainCard, Json {}, (f: Json) => {}, () => {}, () => {}))
+
+        assertContains(overviewHtml, "Forecast 90% on")
+        assertContains(overviewHtml, "Explain")
+        assertContains(overviewHtml, "Edit budget")
+        assert(!contains(overviewHtml, "Remove from dashboard"))
+
+        assert(!contains(pinnedHtml, "Explain"))
+        assert(!contains(pinnedHtml, "Forecast 90% on"))
+        assertContains(pinnedHtml, "Remove from dashboard")
+
+        notedCard := sampleBudgetRow(Json {
+            text: "Scheduled load test",
+            notedByName: "Alex",
+            notedAt: "2026-12-13T12:00:00Z",
+        })
+        notedOverview := renderHtml(BudgetRow(notedCard, Json {}, (f: Json) => {}, () => {}, (id: string) => {}))
+        notedPinned := renderHtml(BudgetCard(notedCard, Json {}, (f: Json) => {}, () => {}, () => {}))
+        assertContains(notedOverview, "Edit note")
+        assertContains(notedPinned, "Scheduled load test")
+        assert(!contains(notedPinned, "Edit note"))
+    }
+}

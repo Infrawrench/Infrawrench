@@ -1,0 +1,32 @@
+{
+  "/cost-centres": [
+    { "id": "platform", "name": "Platform", "parentId": "eng" },
+    { "id": "eng", "name": "Engineering", "parentId": null }
+  ],
+  "/cost-centres/rules": [
+    {
+      "id": "first",
+      "priority": 2,
+      "costCentreId": "platform",
+      "match": { "accountId": "example", "tagKey": "owner", "tagValue": "ops" }
+    },
+    {
+      "id": "second",
+      "priority": 5,
+      "costCentreId": "eng",
+      "match": { "pluginId": "aws", "service": "Compute" }
+    }
+  ],
+  "/costs/dimensions?dimension=account": {
+    "values": [{ "value": "example", "label": "Example services" }]
+  },
+  "/costs/dimensions?dimension=provider": { "values": [{ "value": "aws", "label": "AWS" }] },
+  "/costs/dimensions?dimension=service": { "values": ["Compute"] },
+  "/costs/dimensions?dimension=tag-keys": { "values": ["owner", "env"] },
+  "/costs/dimensions?dimension=virtual-tag-keys": {
+    "values": [{ "value": "team", "label": "Team" }]
+  },
+  "/costs/dimensions?dimension=virtual_tag&tagKey=team": {
+    "values": [{ "value": "ops", "label": "Operations" }]
+  }
+}

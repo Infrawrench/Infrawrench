@@ -1,0 +1,132 @@
+export func geminiVoices() Json[] {
+    return [
+        Json { id: "Zephyr", label: "Zephyr", description: "Bright" },
+        Json { id: "Puck", label: "Puck", description: "Upbeat" },
+        Json { id: "Charon", label: "Charon", description: "Informative" },
+        Json { id: "Kore", label: "Kore", description: "Firm" },
+        Json { id: "Fenrir", label: "Fenrir", description: "Excitable" },
+        Json { id: "Leda", label: "Leda", description: "Youthful" },
+        Json { id: "Orus", label: "Orus", description: "Firm" },
+        Json { id: "Aoede", label: "Aoede", description: "Breezy" },
+        Json { id: "Callirrhoe", label: "Callirrhoe", description: "Easy-going" },
+        Json { id: "Autonoe", label: "Autonoe", description: "Bright" },
+        Json { id: "Enceladus", label: "Enceladus", description: "Breathy" },
+        Json { id: "Iapetus", label: "Iapetus", description: "Clear" },
+        Json { id: "Umbriel", label: "Umbriel", description: "Easy-going" },
+        Json { id: "Algieba", label: "Algieba", description: "Smooth" },
+        Json { id: "Despina", label: "Despina", description: "Smooth" },
+        Json { id: "Erinome", label: "Erinome", description: "Clear" },
+        Json { id: "Algenib", label: "Algenib", description: "Gravelly" },
+        Json { id: "Rasalgethi", label: "Rasalgethi", description: "Informative" },
+        Json { id: "Laomedeia", label: "Laomedeia", description: "Upbeat" },
+        Json { id: "Achernar", label: "Achernar", description: "Soft" },
+        Json { id: "Alnilam", label: "Alnilam", description: "Firm" },
+        Json { id: "Schedar", label: "Schedar", description: "Even" },
+        Json { id: "Gacrux", label: "Gacrux", description: "Mature" },
+        Json { id: "Pulcherrima", label: "Pulcherrima", description: "Forward" },
+        Json { id: "Achird", label: "Achird", description: "Friendly" },
+        Json { id: "Zubenelgenubi", label: "Zubenelgenubi", description: "Casual" },
+        Json { id: "Vindemiatrix", label: "Vindemiatrix", description: "Gentle" },
+        Json { id: "Sadachbia", label: "Sadachbia", description: "Lively" },
+        Json { id: "Sadaltager", label: "Sadaltager", description: "Knowledgeable" },
+        Json { id: "Sulafat", label: "Sulafat", description: "Warm" }
+    ]
+}
+
+export func defaultVoice() string { return "Kore" }
+
+export func ttsModels() Json[] {
+    return [
+        Json {
+            id: "gemini-3.8-flash-tts",
+            label: "gemini-3.8-flash-tts",
+            description: "Highest fidelity and most expressive control"
+        },
+        Json {
+            id: "gemini-3.8-flash-lite-tts",
+            label: "gemini-3.8-flash-lite-tts",
+            description: "Fast, cost-efficient workhorse"
+        },
+        Json {
+            id: "gemini-3.1-flash-tts-preview",
+            label: "gemini-3.1-flash-tts-preview",
+            description: "Previous Flash TTS preview"
+        },
+        Json {
+            id: "gemini-2.5-pro-preview-tts",
+            label: "gemini-2.5-pro-preview-tts",
+            description: "Pro TTS preview"
+        }
+    ]
+}
+
+export func defaultTtsModel() string { return "gemini-3.8-flash-tts" }
+export func defaultSttModel() string { return "gemini-3.8-flash" }
+
+export func ttsLanguages() Json[] {
+    return [
+        Json { id: "", label: "Match the input text" },
+        Json { id: "ar-EG", label: "Arabic (Egyptian)" },
+        Json { id: "bn-BD", label: "Bengali" },
+        Json { id: "nl-NL", label: "Dutch" },
+        Json { id: "en-US", label: "English (US)" },
+        Json { id: "en-IN", label: "English (India)" },
+        Json { id: "fr-FR", label: "French" },
+        Json { id: "de-DE", label: "German" },
+        Json { id: "hi-IN", label: "Hindi" },
+        Json { id: "id-ID", label: "Indonesian" },
+        Json { id: "it-IT", label: "Italian" },
+        Json { id: "ja-JP", label: "Japanese" },
+        Json { id: "ko-KR", label: "Korean" },
+        Json { id: "pl-PL", label: "Polish" },
+        Json { id: "pt-BR", label: "Portuguese (Brazil)" },
+        Json { id: "ru-RU", label: "Russian" },
+        Json { id: "es-US", label: "Spanish (US)" },
+        Json { id: "ta-IN", label: "Tamil" },
+        Json { id: "te-IN", label: "Telugu" },
+        Json { id: "th-TH", label: "Thai" },
+        Json { id: "tr-TR", label: "Turkish" },
+        Json { id: "vi-VN", label: "Vietnamese" },
+        Json { id: "uk-UA", label: "Ukrainian" },
+        Json { id: "mr-IN", label: "Marathi" },
+        Json { id: "ro-RO", label: "Romanian" }
+    ]
+}
+
+export func acceptedAudioTypes() string[] {
+    return [
+        "audio/wav",
+        "audio/mp3",
+        "audio/aiff",
+        "audio/aac",
+        "audio/ogg",
+        "audio/flac",
+        ".wav",
+        ".mp3",
+        ".aiff",
+        ".aac",
+        ".ogg",
+        ".flac"
+    ]
+}
+
+export func maxInlineAudioBytes() number { return 14680064 }
+export func audioTokensPerSecond() number { return 32 }
+
+export func webhookEvents() Json[] {
+    return [
+        Json { id: "batch.succeeded", label: "Batch succeeded" },
+        Json { id: "batch.failed", label: "Batch failed" },
+        Json { id: "batch.expired", label: "Batch expired" },
+        Json { id: "interaction.completed", label: "Background interaction completed" },
+        Json { id: "interaction.failed", label: "Background interaction failed" },
+        Json { id: "interaction.requires_action", label: "Interaction requires action" },
+        Json { id: "video.generated", label: "Video generated" }
+    ]
+}
+
+export func speechHelpText() string {
+    return "Text-to-speech returns 24 kHz mono audio. Speech-to-text sends the clip inline (20 MB max). " +
+        "Google documents WAV, MP3, AIFF, AAC, OGG and FLAC; browser recordings (WebM, MP4) usually " +
+        "work too, but upload a documented format if you need a guarantee."
+}

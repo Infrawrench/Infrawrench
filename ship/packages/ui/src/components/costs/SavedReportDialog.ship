@@ -1,0 +1,179 @@
+import { readJson } from "std/json"
+import { Workspace } from "../../state/Workspace"
+import { ShareDialog } from "../ShareDialog"
+import { orgRequest } from "../organization"
+import { removeRecord } from "./feeds"
+import { reportRoot } from "./reports"
+import { ReportEditor } from "./ReportEditor"
+import { secondary } from "./Labels"
+
+export func SavedReportDialog(app: Workspace, instance: string) {
+    request := readJson(app.dialog.payload)
+    item := request.get("item")
+    network := request.flag("network")
+    org := app.session.orgId
+    token := app.session.token
+    var owner = ""
+    var failure = ""
+    if owner != instance { owner = instance; failure = "" }
+    close := () => {
+        if app.dialog.instance != instance || app.dialog.busy { return }
+        app.dialog.instance = ""
+        app.dialog.kind = ""
+        app.dialog.payload = ""
+    }
+    if request.text("mode") == "share" {
+        return <ShareDialog instance={instance} org={org} token={token} kind={network ? "network_flow_report" : "commitment_report"}
+            objectId={item.text("id")} name={item.text("name")} onClose={close} />
+    }
+    submit := (job: Json) => {
+        if app.dialog.busy || instance != app.dialog.instance || app.session.orgId != org || org == "" || token == "" { return }
+        failure = job.text("error")
+        if failure != "" || job.text("path") == "" { return }
+        app.dialog.busy = true
+        spawn (() => {
+            body := job.get("body")
+            deleting := job.text("method") == "DELETE"
+            result := readJson(orgRequest(org,token,job.text("method"),job.text("path"),body.present() ? body.encode() : ""))
+            if app.dialog.instance != instance || app.session.orgId != org { return }
+            app.dialog.busy = false
+            failure = result.text("error")
+            if failure != "" { return }
+            if !deleting && result.text("id") == "" { failure = "Could not read the saved report."; return }
+            app.costs.reportChange = Json { instance, org, revision: app.costs.revision, network, id: deleting ? "" : result.text("id") }
+            close()
+        })()
+    }
+    removing := request.text("mode") == "delete"
+    kind := network ? "network flow report" : "commitment report"
+    title := (removing ? "Delete " : item.text("id") == "" ? "New " : "Edit ")+kind
+    data := Json { options: request.get("options"), problem: failure, saving: app.dialog.busy }
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={close} />
+            {removing ? (
+                <div role="alertdialog" ariaLabel={title} class="w-full max-w-md rounded-2xl border border-border bg-surface-raised p-5 flex flex-col gap-4">
+                    <h2 class="text-lg font-semibold">{"Delete "+kind+"?"}</h2>
+                    <p class="text-sm text-on-surface-secondary whitespace-normal">{"Delete “"+item.text("name")+"”? This cannot be undone."}</p>
+                    {failure != "" ? <span role="alert" class="text-sm text-danger whitespace-normal">{failure}</span> : null}
+                    <div class="flex justify-end gap-2">
+                        <button class={secondary()} disabled={app.dialog.busy} onClick={close}>Cancel</button>
+                        <button class="rounded-lg px-3 py-1.5 text-sm font-medium bg-danger text-white" disabled={app.dialog.busy}
+                            onClick={() => { submit(removeRecord(reportRoot(network)+"/reports",item,"")) }}>
+                            {app.dialog.busy ? "Deleting…" : "Delete"}
+                        </button>
+                    </div>
+                </div>
+            ) : (
+                <ReportEditor instance={instance} data={data} folders={request.get("folders")} network={network} original={item} save={submit} cancel={close} />
+            )}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { assert, assertContains, assertEq, controlClick, controlHtml, renderHtml } from "std/testing"
+    import { createLogin } from "@infrawrench/ship-ui-core/auth/desktop"
+    import { AccountState } from "../../state/AccountState"
+    import { DashboardState } from "../../state/DashboardState"
+    import { NavState } from "../../state/NavState"
+    import { SessionState } from "../../state/SessionState"
+    import { folderChoices } from "./reportLibrary"
+    import { reportConfig } from "./reports"
+
+    func dialogWorkspace() Workspace {
+        return Workspace {
+            desktop: true,
+            initialOrg: "",
+            resources: [],
+            pings: [],
+            session: SessionState {
+                entry: "",
+                entryOrg: "",
+                login: createLogin(),
+                orgId: "",
+                orgName: "",
+                token: "",
+                locale: "en",
+                shellInstalled: true,
+                restoreBrowser: false,
+                revision: 1
+            },
+            nav: NavState {
+                route: "/costs",
+                tabs: [],
+                activeTab: "",
+                expandedApps: [],
+                recentScope: "local",
+                recentTabs: []
+            },
+            dashboard: DashboardState { rows: [] },
+            account: AccountState { rows: [], scope: "" }
+        }
+    }
+
+    [test]
+    func modal_footer_respects_busy_and_replacement_dialogs_and_closes_only_own_draft() {
+        folders := [
+            Json { id: "child", name: "Production", parentFolderId: "ops" },
+            Json { id: "ops", name: "Ops", parentFolderId: jsonValue(null) },
+            Json { id: "test", name: "Test", parentFolderId: jsonValue(null) }
+        ]
+        paths := folderChoices(folders)
+        options := Json {
+            providers: [Json { pluginId: "inventory", displayName: "Inventory", status: "inventory_only" }],
+            accounts: [Json { id: "acct", name: "Demo" }]
+        }
+        for network in [true, false] {
+            item := Json {
+                id: "a/b",
+                name: "Regions",
+                folderId: "child",
+                description: "Transfer by region",
+                config: reportConfig(network)
+            }
+            payload := Json {
+                item,
+                mode: "edit",
+                network,
+                options,
+                folders: paths
+            }.encode()
+            app := dialogWorkspace()
+            app.dialog.instance = "first"
+            app.dialog.kind = "saved-cost-report"
+            app.dialog.payload = payload
+            app.dialog.busy = false
+
+            root := SavedReportDialog(app, "first")
+            assertContains(
+                renderHtml(root),
+                network ? "Edit network flow report" : "Edit commitment report"
+            )
+            saveLabel := network ? "Save" : "Save changes"
+            saveHtml := controlHtml(root, saveLabel)
+            assert(!contains(saveHtml, " disabled>") && !contains(saveHtml, " disabled "))
+
+            app.dialog.busy = true
+            assertContains(controlHtml(root, "Cancel"), " disabled")
+            assertContains(controlHtml(root, "Saving…"), " disabled")
+            controlClick(root, "Cancel")
+            assertEq(app.dialog.payload, payload)
+
+            app.dialog.busy = false
+            app.dialog.instance = "replacement"
+            controlClick(root, "Cancel")
+            assertEq(app.dialog.instance, "replacement")
+            assertEq(app.dialog.payload, payload)
+
+            app.dialog.instance = "first"
+            controlClick(root, "Cancel")
+            assertEq(app.dialog.instance, "")
+            assertEq(app.dialog.kind, "")
+            assertEq(app.dialog.payload, "")
+        }
+    }
+}

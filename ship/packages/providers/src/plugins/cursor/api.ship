@@ -1,0 +1,513 @@
+import { jsonValue } from "std/json"
+import { utf8 } from "std/bytes"
+import { split, startsWith, contains, substring, len } from "std/str"
+import { min, ceil, floor, finite } from "std/math"
+import { isoFromMillis, sleep, isoMillis } from "std/time"
+import { dict, sorted, slice } from "std/collections"
+import { encodeUrlComponent } from "std/url"
+import {
+    pathEncode,
+    requireListPage,
+    listTruncatedError,
+    appendQuery
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func cursorApiBase() string { return "https://api.cursor.com" }
+export func adminApiDocs() string { return "https://cursor.com/docs/account/teams/admin-api" }
+export func analyticsApiDocs() string { return "https://cursor.com/docs/account/teams/analytics-api" }
+export func aiCodeDocs() string { return "https://cursor.com/docs/account/teams/ai-code-tracking-api" }
+export func dashboardUrl() string { return "https://cursor.com/dashboard" }
+export func maxRangeDays() number { return 30 }
+export func dayMs() number { return 24 * 60 * 60 * 1000 }
+export func interactiveEventPages() number { return 20 }
+
+func vendorName() string { return "Cursor" }
+func spendMaxPages() number { return 100 }
+func dailyUsageMaxPages() number { return 100 }
+func directoryMaxPages() number { return 50 }
+func maxAttempts() number { return 4 }
+
+export func makeCursorConfig(apiKey: string, caCert: string, retryDelayMs: number) Json {
+    return Json {
+        apiKey,
+        caCert,
+        retryDelayMs
+    }
+}
+
+export func isAccessDeniedStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+export func isUnavailableStatus(status: number) bool {
+    return status == 401 || status == 403 || status == 404
+}
+
+export func isoDay(ms: number) string {
+    iso := isoFromMillis(ms)
+    if len(iso) >= 10 { return substring(iso, 0, 10) }
+    return ""
+}
+
+export func splitRange(startMs: number, endMs: number, days: number) Json[] {
+    var out: Json[] = []
+    span := days * dayMs()
+    var cur = startMs
+    for cur < endMs {
+        hi := min(endMs, cur + span - 1)
+        out.push(Json { startMs: cur, endMs: hi })
+        cur = cur + span
+    }
+    return out
+}
+
+func basicAuthHeader(apiKey: string) string {
+    return "Basic " + utf8(apiKey + ":").base64()
+}
+
+export func cursorRequest(cfg: Json, httpService: HttpHostServices, method: string, path: string, body: Json) Json {
+    apiKey := cfg.text("apiKey")
+    caCert := cfg.text("caCert")
+    retryDelayMs := cfg.get("retryDelayMs").kind() == "number" ? cfg.num("retryDelayMs") : 3000
+    headers := Json {
+        Authorization: basicAuthHeader(apiKey),
+        Accept: "application/json"
+    }
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    pathParts := split(path, "?")
+    errorPath := pathParts.length > 0 ? pathParts[0] : path
+    url := cursorApiBase() + path
+
+    var attempt = 1
+    for attempt <= maxAttempts() {
+        res := typedRestRequest(Json {
+            vendor: vendorName(),
+            url,
+            errorPath,
+            method,
+            headers,
+            body: encodedBody,
+            caCert,
+            contentType: "with-body",
+            responseAs: "json"
+        }, httpService)
+        status := res.num("status")
+        if status == 429 && attempt < maxAttempts() {
+            delay := retryDelayMs * attempt
+            if delay > 0 { sleep(delay) }
+            attempt = attempt + 1
+            continue
+        }
+        return res
+    }
+    return Json { ok: false, status: 429, error: "Cursor API error 429 for " + errorPath }
+}
+
+// GET /teams/members
+export func getTeamMembers(cfg: Json, httpService: HttpHostServices) Json {
+    path := "/teams/members"
+    res := cursorRequest(cfg, httpService, "GET", path, jsonValue(null))
+    if !res.flag("ok") { return res }
+    page := requireListPage(res.get("body"), vendorName(), path, "teamMembers")
+    if !page.flag("ok") {
+        return Json { ok: false, status: 0, error: page.text("error") }
+    }
+    return Json { ok: true, items: page.get("items") }
+}
+
+// POST /teams/spend, every page
+export func getTeamSpend(cfg: Json, httpService: HttpHostServices) Json {
+    path := "/teams/spend"
+    var members: Json[] = []
+    var hasCycleStart = false
+    var cycleStartMs = 0
+    var page = 1
+    for page <= spendMaxPages() {
+        res := cursorRequest(cfg, httpService, "POST", path, Json {
+            page,
+            pageSize: 100,
+            sortBy: "amount",
+            sortDirection: "desc"
+        })
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, vendorName(), path, "teamMemberSpend")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        rows := checked.rows("items")
+        for row in rows { members.push(row) }
+        if !hasCycleStart && body.get("subscriptionCycleStart").kind() == "number" {
+            hasCycleStart = true
+            cycleStartMs = body.num("subscriptionCycleStart")
+        }
+        totalPages := body.get("totalPages").kind() == "number" ? body.num("totalPages") : 1
+        if page >= totalPages || rows.length == 0 {
+            var out = Json { ok: true, members }
+            if hasCycleStart { out = out.set("cycleStartMs", jsonValue(cycleStartMs)) }
+            return out
+        }
+        page = page + 1
+    }
+    errObj := listTruncatedError(vendorName(), path, members.length, spendMaxPages(), 0)
+    return Json { ok: false, status: 0, error: errObj.errorMessage() }
+}
+
+// POST /teams/daily-usage-data for one window of at most 30 days
+export func getDailyUsage(cfg: Json, httpService: HttpHostServices, startMs: number, endMs: number, partial: bool) Json {
+    path := "/teams/daily-usage-data"
+    var out: Json[] = []
+    var page = 1
+    for page <= dailyUsageMaxPages() {
+        res := cursorRequest(cfg, httpService, "POST", path, Json {
+            startDate: startMs,
+            endDate: endMs,
+            page,
+            pageSize: 500
+        })
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, vendorName(), path, "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        for row in checked.rows("items") { out.push(row) }
+        pag := body.get("pagination")
+        hasNext := pag.kind() == "object" && pag.flag("hasNextPage")
+        if !hasNext { return Json { ok: true, items: out } }
+        page = page + 1
+    }
+    if partial { return Json { ok: true, items: out } }
+    errObj := listTruncatedError(vendorName(), path, out.length, dailyUsageMaxPages(), 0)
+    return Json { ok: false, status: 0, error: errObj.errorMessage() }
+}
+
+// Daily usage over any range, split into 30-day windows
+export func getDailyUsageRange(cfg: Json, httpService: HttpHostServices, startMs: number, endMs: number, partial: bool) Json {
+    var out: Json[] = []
+    windows := splitRange(startMs, endMs, maxRangeDays())
+    for win in windows {
+        res := getDailyUsage(cfg, httpService, win.num("startMs"), win.num("endMs"), partial)
+        if !res.flag("ok") { return res }
+        for row in res.rows("items") { out.push(row) }
+    }
+    return Json { ok: true, items: out }
+}
+
+// POST /teams/filtered-usage-events
+export func getUsageEvents(cfg: Json, httpService: HttpHostServices, startMs: number, endMs: number, email: string, maxPages: number, partial: bool) Json {
+    path := "/teams/filtered-usage-events"
+    var events: Json[] = []
+    limit := maxPages > 0 ? maxPages : interactiveEventPages()
+    var page = 1
+    for page <= limit {
+        var payload = Json {
+            startDate: startMs,
+            endDate: endMs,
+            page,
+            pageSize: 1000
+        }
+        if email != "" { payload = payload.set("email", jsonValue(email)) }
+        res := cursorRequest(cfg, httpService, "POST", path, payload)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, vendorName(), path, "usageEvents")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        for ev in checked.rows("items") { events.push(ev) }
+        pag := body.get("pagination")
+        hasNext := pag.kind() == "object" && pag.flag("hasNextPage")
+        if !hasNext { return Json { ok: true, events, truncated: false } }
+        page = page + 1
+    }
+    if partial { return Json { ok: true, events, truncated: true } }
+    errObj := listTruncatedError(vendorName(), path, events.length, limit, 0)
+    return Json { ok: false, status: 0, error: errObj.errorMessage() }
+}
+
+// GET /teams/audit-logs
+export func getAuditLogs(cfg: Json, httpService: HttpHostServices, startMs: number, endMs: number, limit: number) Json {
+    if limit <= 0 { return Json { ok: true, events: [] } }
+    pageSize := 500
+    startIso := isoFromMillis(startMs)
+    endIso := isoFromMillis(endMs)
+
+    readPage := (pageNum: number) => {
+        path := appendQuery("/teams/audit-logs", Json {
+            startTime: startIso,
+            endTime: endIso,
+            page: pageNum,
+            pageSize
+        })
+        return cursorRequest(cfg, httpService, "GET", path, jsonValue(null))
+    }
+
+    firstRes := readPage(1)
+    if !firstRes.flag("ok") { return firstRes }
+    firstBody := firstRes.get("body")
+    pag := firstBody.get("pagination")
+    totalPages := pag.kind() == "object" && pag.get("totalPages").kind() == "number" ? pag.num("totalPages") : 1
+    reach := min(10, ceil(limit / pageSize) + 1)
+    seenPages := dict<bool>()
+    var pageNums: number[] = []
+    var i = 0
+    for i < reach {
+        p1 := 1 + i
+        p2 := totalPages - i
+        if p1 > 1 && p1 <= totalPages && !seenPages.has("" + p1) {
+            seenPages.put("" + p1, true)
+            pageNums.push(p1)
+        }
+        if p2 > 1 && p2 <= totalPages && !seenPages.has("" + p2) {
+            seenPages.put("" + p2, true)
+            pageNums.push(p2)
+        }
+        i = i + 1
+    }
+    sortedPages := sorted(pageNums, (a: number, b: number) => a - b)
+
+    var out: Json[] = []
+    for ev in firstBody.rows("events") { out.push(ev) }
+    for pNum in sortedPages {
+        pRes := readPage(pNum)
+        if !pRes.flag("ok") { return pRes }
+        for ev in pRes.get("body").rows("events") { out.push(ev) }
+    }
+    sortedEvents := sorted(out, (a: Json, b: Json) => {
+        ta := isoMillis(a.text("timestamp"))
+        tb := isoMillis(b.text("timestamp"))
+        na := finite(ta) ? ta : 0
+        nb := finite(tb) ? tb : 0
+        return na - nb
+    })
+    startIdx := sortedEvents.length > limit ? sortedEvents.length - limit : 0
+    return Json { ok: true, events: slice(sortedEvents, startIdx, sortedEvents.length) }
+}
+
+// POST /teams/user-spend-limit
+export func setUserSpendLimit(cfg: Json, httpService: HttpHostServices, userEmail: string, spendLimitDollars: Json) Json {
+    res := cursorRequest(cfg, httpService, "POST", "/teams/user-spend-limit", Json {
+        userEmail,
+        spendLimitDollars
+    })
+    if !res.flag("ok") { return res }
+    body := res.get("body")
+    if body.kind() == "object" && body.text("outcome") == "error" {
+        msg := body.text("message") != "" ? body.text("message") : "unknown error"
+        return Json { ok: false, status: 400, error: "Cursor refused the spend limit: " + msg }
+    }
+    return Json { ok: true }
+}
+
+// POST /teams/remove-member
+export func removeTeamMember(cfg: Json, httpService: HttpHostServices, userId: string) Json {
+    payload := startsWith(userId, "user_") ? Json { userId } : Json { email: userId }
+    res := cursorRequest(cfg, httpService, "POST", "/teams/remove-member", payload)
+    if !res.flag("ok") { return res }
+    body := res.get("body")
+    return Json { ok: true, data: body.kind() == "object" ? body : Json {} }
+}
+
+// GET /teams/groups
+export func getBillingGroups(cfg: Json, httpService: HttpHostServices) Json {
+    path := "/teams/groups"
+    res := cursorRequest(cfg, httpService, "GET", path, jsonValue(null))
+    if !res.flag("ok") { return res }
+    body := res.get("body")
+    checked := requireListPage(body, vendorName(), path, "groups")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, error: checked.text("error") }
+    }
+    var out = Json { ok: true, groups: checked.get("items") }
+    if body.get("billingCycle").kind() == "object" {
+        out = out.set("billingCycle", body.get("billingCycle"))
+    }
+    return out
+}
+
+// GET /teams/groups/:groupId
+export func getBillingGroup(cfg: Json, httpService: HttpHostServices, groupId: string) Json {
+    res := cursorRequest(cfg, httpService, "GET", "/teams/groups/" + pathEncode(groupId), jsonValue(null))
+    if !res.flag("ok") { return res }
+    return Json { ok: true, group: res.get("body").get("group") }
+}
+
+// POST /teams/groups
+export func createBillingGroup(cfg: Json, httpService: HttpHostServices, name: string) Json {
+    res := cursorRequest(cfg, httpService, "POST", "/teams/groups", Json { name, "type": "BILLING" })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, group: res.get("body").get("group") }
+}
+
+// PATCH /teams/groups/:groupId
+export func updateBillingGroup(cfg: Json, httpService: HttpHostServices, groupId: string, patch: Json) Json {
+    return cursorRequest(cfg, httpService, "PATCH", "/teams/groups/" + pathEncode(groupId), patch)
+}
+
+// DELETE /teams/groups/:groupId
+export func deleteBillingGroup(cfg: Json, httpService: HttpHostServices, groupId: string) Json {
+    return cursorRequest(cfg, httpService, "DELETE", "/teams/groups/" + pathEncode(groupId), jsonValue(null))
+}
+
+// POST (add) or DELETE (remove) /teams/groups/:groupId/members
+export func changeBillingGroupMembers(cfg: Json, httpService: HttpHostServices, groupId: string, change: string, userIds: string[]) Json {
+    if userIds.length == 0 { return Json { ok: true } }
+    method := change == "add" ? "POST" : "DELETE"
+    return cursorRequest(cfg, httpService, method, "/teams/groups/" + pathEncode(groupId) + "/members", Json { userIds })
+}
+
+func listPaged(cfg: Json, httpService: HttpHostServices, path: string, key: string, pageSize: number) Json {
+    var out: Json[] = []
+    var page = 1
+    for page <= directoryMaxPages() {
+        sep := contains(path, "?") ? "&" : "?"
+        res := cursorRequest(cfg, httpService, "GET", path + sep + "page=" + page + "&pageSize=" + pageSize, jsonValue(null))
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, vendorName(), path, key)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error") }
+        }
+        items := checked.rows("items")
+        for item in items { out.push(item) }
+        pag := body.get("pagination")
+        hasNext := pag.kind() == "object" && pag.flag("hasNextPage")
+        if !hasNext || items.length == 0 {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    errObj := listTruncatedError(vendorName(), path, out.length, directoryMaxPages(), 0)
+    return Json { ok: false, status: 0, error: errObj.errorMessage() }
+}
+
+// GET /teams/directory-groups
+export func getDirectoryGroups(cfg: Json, httpService: HttpHostServices) Json {
+    return listPaged(cfg, httpService, "/teams/directory-groups", "groups", 200)
+}
+
+// GET /teams/directory-groups/:groupId
+export func getDirectoryGroup(cfg: Json, httpService: HttpHostServices, groupId: string) Json {
+    res := cursorRequest(cfg, httpService, "GET", "/teams/directory-groups/" + pathEncode(groupId), jsonValue(null))
+    if !res.flag("ok") { return res }
+    return Json { ok: true, group: res.get("body").get("group") }
+}
+
+// GET /teams/directory-groups/:groupId/members
+export func getDirectoryGroupMembers(cfg: Json, httpService: HttpHostServices, groupId: string) Json {
+    return listPaged(cfg, httpService, "/teams/directory-groups/" + pathEncode(groupId) + "/members", "members", 200)
+}
+
+// POST /teams/directory-groups
+export func createDirectoryGroup(cfg: Json, httpService: HttpHostServices, name: string) Json {
+    res := cursorRequest(cfg, httpService, "POST", "/teams/directory-groups", Json { name })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, group: res.get("body").get("group") }
+}
+
+// PATCH /teams/directory-groups/:groupId
+export func updateDirectoryGroup(cfg: Json, httpService: HttpHostServices, groupId: string, patch: Json) Json {
+    res := cursorRequest(cfg, httpService, "PATCH", "/teams/directory-groups/" + pathEncode(groupId), patch)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, group: res.get("body").get("group") }
+}
+
+// DELETE /teams/directory-groups/:groupId
+export func deleteDirectoryGroup(cfg: Json, httpService: HttpHostServices, groupId: string) Json {
+    return cursorRequest(cfg, httpService, "DELETE", "/teams/directory-groups/" + pathEncode(groupId), jsonValue(null))
+}
+
+// POST /teams/directory-groups/:groupId/members/bulk-add | bulk-remove
+export func changeDirectoryGroupMembers(cfg: Json, httpService: HttpHostServices, groupId: string, change: string, userIds: string[]) Json {
+    verb := change == "add" ? "bulk-add" : "bulk-remove"
+    var i = 0
+    for i < userIds.length {
+        endIdx := min(i + 100, userIds.length)
+        batch := slice(userIds, i, endIdx)
+        res := cursorRequest(cfg, httpService, "POST", "/teams/directory-groups/" + pathEncode(groupId) + "/members/" + verb, Json {
+            userIds: batch
+        })
+        if !res.flag("ok") { return res }
+        i = i + 100
+    }
+    return Json { ok: true }
+}
+
+// GET /settings/repo-blocklists/repos
+export func getRepoBlocklists(cfg: Json, httpService: HttpHostServices) Json {
+    path := "/settings/repo-blocklists/repos"
+    res := cursorRequest(cfg, httpService, "GET", path, jsonValue(null))
+    if !res.flag("ok") { return res }
+    checked := requireListPage(res.get("body"), vendorName(), path, "repos")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, error: checked.text("error") }
+    }
+    return Json { ok: true, items: checked.get("items") }
+}
+
+// POST /settings/repo-blocklists/repos/upsert
+export func upsertRepoBlocklist(cfg: Json, httpService: HttpHostServices, url: string, patterns: string[]) Json {
+    res := cursorRequest(cfg, httpService, "POST", "/settings/repo-blocklists/repos/upsert", Json {
+        repos: [Json { url, patterns }]
+    })
+    if !res.flag("ok") { return res }
+    repos := res.get("body").rows("repos")
+    var matched = jsonValue(null)
+    for r in repos {
+        if r.text("url") == url {
+            matched = r
+            break
+        }
+    }
+    if !matched.present() && repos.length > 0 {
+        matched = repos[0]
+    }
+    return Json { ok: true, repo: matched }
+}
+
+// DELETE /settings/repo-blocklists/repos/:repoId
+export func deleteRepoBlocklist(cfg: Json, httpService: HttpHostServices, repoId: string) Json {
+    return cursorRequest(cfg, httpService, "DELETE", "/settings/repo-blocklists/repos/" + pathEncode(repoId), jsonValue(null))
+}
+
+// GET /analytics/team/:metric (Enterprise)
+export func getAnalytics(cfg: Json, httpService: HttpHostServices, metric: string, startMs: number, endMs: number) Json {
+    var out: Json[] = []
+    windows := splitRange(startMs, endMs, maxRangeDays())
+    for win in windows {
+        path := "/analytics/team/" + metric + "?startDate=" + encodeUrlComponent(isoDay(win.num("startMs"))) + "&endDate=" + encodeUrlComponent(isoDay(win.num("endMs")))
+        res := cursorRequest(cfg, httpService, "GET", path, jsonValue(null))
+        if !res.flag("ok") { return res }
+        for row in res.get("body").rows("data") { out.push(row) }
+    }
+    return Json { ok: true, items: out }
+}
+
+// GET /analytics/ai-code/commits (Enterprise)
+export func getAiCommits(cfg: Json, httpService: HttpHostServices, startMs: number, endMs: number, maxPages: number) Json {
+    var out: Json[] = []
+    limit := maxPages > 0 ? maxPages : 5
+    startDay := isoDay(startMs)
+    endDay := isoDay(endMs)
+    var page = 1
+    for page <= limit {
+        path := appendQuery("/analytics/ai-code/commits", Json {
+            startDate: startDay,
+            endDate: endDay,
+            page,
+            pageSize: 1000
+        })
+        res := cursorRequest(cfg, httpService, "GET", path, jsonValue(null))
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        items := body.rows("items")
+        for item in items { out.push(item) }
+        totalCount := body.get("totalCount").kind() == "number" ? body.num("totalCount") : 0
+        if items.length < 1000 || out.length >= totalCount { break }
+        page = page + 1
+    }
+    return Json { ok: true, items: out }
+}

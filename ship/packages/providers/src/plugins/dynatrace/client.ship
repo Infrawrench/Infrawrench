@@ -1,0 +1,1305 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, toUpper, split, join, replace, substring, len, padStart } from "std/str"
+import { min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { dict, reversed } from "std/collections"
+import {
+    externalIdOf, reportUnreadListPart, requireListPage, decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { makeContext, resolveUrls, envFetch, pagedList } from "./api"
+import { hasDpsCredentials, fetchDpsCostData, monthToDate } from "./cost_data"
+import { dqlTables, runDql } from "./dql"
+import {
+    entityTypeFor, settingsSchemaFor, severityFields, isoMs,
+    mapEntity, mapProblem, mapSlo, mapMonitor, mapAlertingProfile,
+    mapMaintenanceWindow, mapApiToken
+} from "./mappers"
+import { metricSpecsFor, metricsWindowMs, entitySeries, rangeOrDefault } from "./metrics"
+import { verifyDynatraceCredentials } from "./preflight"
+import { commentsKey, costSummaryKey, renderDynatraceDetail, renderDynatraceSidebar } from "./render"
+
+func entityPage() number { return 500 }
+func sloMaxPages() number { return 400 }
+func tokenPage() number { return 10000 }
+func tokenMaxPages() number { return 10 }
+func problemWindow() string { return "now-7d" }
+
+func numberOrNull(raw: string) Json {
+    trimmed := trim(raw)
+    if trimmed == "" { return jsonValue(null) }
+    n := parseNumber(trimmed)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+export func toLocalDateTime(iso: string) Json {
+    matches := findMatches("^(\\d{4}-\\d{2}-\\d{2})[T ](\\d{2}:\\d{2})(?::(\\d{2}))?", "", trim(iso)).list()
+    if matches.length == 0 || matches[0].list().length < 3 {
+        return Json { ok: false, value: "", error: "\"" + iso + "\" is not a date and time." }
+    }
+    parts := matches[0].list()
+    secs := parts.length > 3 && parts[3].kind() == "string" && parts[3].asText() != "" ? parts[3].asText() : "00"
+    return Json { ok: true, value: parts[1].asText() + "T" + parts[2].asText() + ":" + secs, error: "" }
+}
+
+export func toTime(raw: string) Json {
+    matches := findMatches("^(\\d{1,2}):(\\d{2})(?::(\\d{2}))?$", "", trim(raw)).list()
+    if matches.length == 0 || matches[0].list().length < 3 {
+        return Json { ok: false, value: "", error: "\"" + raw + "\" is not a time of day (hh:mm)." }
+    }
+    parts := matches[0].list()
+    hh := padStart(parts[1].asText(), 2, "0")
+    mm := parts[2].asText()
+    ss := parts.length > 3 && parts[3].kind() == "string" && parts[3].asText() != "" ? parts[3].asText() : "00"
+    return Json { ok: true, value: hh + ":" + mm + ":" + ss, error: "" }
+}
+
+export func metricNameFor(name: string) string {
+    lower := toLower(name)
+    var out = ""
+    var pending = false
+    n := len(lower)
+    var i = 0
+    for i < n {
+        ch := substring(lower, i, i + 1)
+        isAlnum := (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9")
+        if isAlnum {
+            if pending && out != "" { out = out + "_" }
+            out = out + ch
+            pending = false
+        } else {
+            pending = true
+        }
+        i = i + 1
+    }
+    return out != "" ? out : "slo"
+}
+
+export func applyAlertingEdits(v: Json, fields: Json) Json {
+    var rules: Json[] = []
+    for r in v.rows("severityRules") {
+        rules.push(r)
+    }
+    for sf in severityFields() {
+        fKey := sf.text("field")
+        level := sf.text("level")
+        if !fields.get(fKey).exists() { continue }
+        delayNode := numberOrNull(fields.text(fKey))
+        if delayNode.kind() != "number" {
+            var kept: Json[] = []
+            for r in rules {
+                if r.text("severityLevel") != level { kept.push(r) }
+            }
+            rules = kept
+        } else {
+            delay := delayNode.asNum()
+            var found = false
+            var updated: Json[] = []
+            for r in rules {
+                if r.text("severityLevel") == level {
+                    found = true
+                    updated.push(r.set("delayInMinutes", jsonValue(delay)))
+                } else {
+                    updated.push(r)
+                }
+            }
+            if !found {
+                updated.push(Json {
+                    severityLevel: level,
+                    delayInMinutes: delay,
+                    tagFilterIncludeMode: "NONE",
+                    tagFilter: []
+                })
+            }
+            rules = updated
+        }
+    }
+    var out = v.kind() == "object" ? v : Json {}
+    nameVal := trim(fields.text("name"))
+    if nameVal != "" { out = out.set("name", jsonValue(nameVal)) }
+    out = out.set("severityRules", jsonValue(rules))
+    return out
+}
+
+export func maintenanceValue(fields: Json) Json {
+    sType := fields.text("scheduleType") != "" ? fields.text("scheduleType") : "ONCE"
+    tz := trim(fields.text("timeZone")) != "" ? trim(fields.text("timeZone")) : "UTC"
+    var tags: string[] = []
+    for rawTag in split(fields.text("entityTags"), ",") {
+        t := trim(rawTag)
+        if t != "" { tags.push(t) }
+    }
+    var schedule = Json { scheduleType: sType }
+    if sType == "ONCE" {
+        stRes := toLocalDateTime(fields.text("start"))
+        if !stRes.flag("ok") { return Json { ok: false, value: null, error: stRes.text("error") } }
+        etRes := toLocalDateTime(fields.text("end"))
+        if !etRes.flag("ok") { return Json { ok: false, value: null, error: etRes.text("error") } }
+        schedule = schedule.set("onceRecurrence", Json {
+            startTime: stRes.text("value"),
+            endTime: etRes.text("value"),
+            timeZone: tz
+        })
+    } else if sType == "DAILY" || sType == "WEEKLY" || sType == "MONTHLY" {
+        stRes := toTime(fields.text("startTime"))
+        if !stRes.flag("ok") { return Json { ok: false, value: null, error: stRes.text("error") } }
+        etRes := toTime(fields.text("endTime"))
+        if !etRes.flag("ok") { return Json { ok: false, value: null, error: etRes.text("error") } }
+        startDate := substring(fields.text("scheduleStartDate"), 0, 10)
+        endDate := substring(fields.text("scheduleEndDate"), 0, 10)
+        rec := Json {
+            recurrenceRange: Json {
+                scheduleStartDate: startDate,
+                scheduleEndDate: endDate
+            },
+            timeWindow: Json {
+                startTime: stRes.text("value"),
+                endTime: etRes.text("value"),
+                timeZone: tz
+            }
+        }
+        if sType == "DAILY" {
+            schedule = schedule.set("dailyRecurrence", rec)
+        } else if sType == "WEEKLY" {
+            dow := fields.text("dayOfWeek") != "" ? fields.text("dayOfWeek") : "SUNDAY"
+            schedule = schedule.set("weeklyRecurrence", rec.set("dayOfWeek", jsonValue(dow)))
+        } else {
+            domNode := numberOrNull(fields.text("dayOfMonth"))
+            dom := domNode.kind() == "number" ? domNode.asNum() : 1
+            schedule = schedule.set("monthlyRecurrence", rec.set("dayOfMonth", jsonValue(dom)))
+        }
+    }
+    var gen = Json {
+        name: trim(fields.text("name")),
+        maintenanceType: fields.text("maintenanceType") != "" ? fields.text("maintenanceType") : "PLANNED",
+        suppression: fields.text("suppression") != "" ? fields.text("suppression") : "DETECT_PROBLEMS_DONT_ALERT",
+        disableSyntheticMonitorExecution: fields.text("disableSynthetic") == "true"
+    }
+    desc := trim(fields.text("description"))
+    if desc != "" { gen = gen.set("description", jsonValue(desc)) }
+    var filters: Json[] = []
+    if tags.length > 0 { filters.push(Json { entityTags: tags }) }
+    return Json {
+        ok: true,
+        value: Json {
+            enabled: true,
+            generalProperties: gen,
+            schedule,
+            filters
+        },
+        error: ""
+    }
+}
+
+func entityFieldsFor(typeId: string) string {
+    base := "+properties,+tags,+managementZones,+firstSeenTms,+lastSeenTms"
+    return (typeId == "service" || typeId == "process-group") ? base + ",+fromRelationships" : base
+}
+
+func titleCaseSeverity(level: string) string {
+    lower := replace(toLower(level), "_", " ")
+    if len(lower) == 0 { return "" }
+    return toUpper(substring(lower, 0, 1)) + substring(lower, 1, len(lower))
+}
+
+export func createDynatraceClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    urls := resolveUrls(credentials.text("environmentUrl"))
+    apiToken := trim(credentials.text("apiToken"))
+    if urls.text("envUrl") == "" {
+        return null
+    }
+    if apiToken == "" {
+        return null
+    }
+    httpService := httpOf(services)
+    ctx := makeContext(
+        urls.text("envUrl"),
+        urls.text("platformUrl"),
+        urls.text("environmentId"),
+        apiToken,
+        trim(credentials.text("platformToken")),
+        credentials.text("caCert")
+    )
+    dps := Json {
+        accountUuid: trim(credentials.text("accountUuid")),
+        clientId: trim(credentials.text("oauthClientId")),
+        clientSecret: trim(credentials.text("oauthClientSecret")),
+        environmentId: urls.text("environmentId")
+    }
+    tokenCache := dict<Json>()
+
+    hasGrail := ctx.text("platformUrl") != "" && ctx.text("platformToken") != ""
+
+    handleScopedFailure := (status: number, errMsg: string) => {
+        if status == 403 && reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        return ClientReply.Err(errMsg, status)
+    }
+
+    fetchLocationNames := () => {
+        res := envFetch(ctx, httpService, "/api/v1/synthetic/locations", "GET", Json {}, jsonValue(null))
+        var out = Json {}
+        if !res.flag("ok") { return out }
+        for l in res.get("body").rows("locations") {
+            eid := l.text("entityId")
+            if eid == "" { continue }
+            lName := l.text("name") != "" ? l.text("name") : eid
+            out = out.set(eid, jsonValue(lName))
+        }
+        return out
+    }
+
+    fetchSlos := () => {
+        return pagedList(
+            ctx,
+            httpService,
+            "/api/v2/slo",
+            "slo",
+            Json { pageSize: 25, evaluate: "true", enabledSlos: "all", timeFrame: "CURRENT", sort: "name" },
+            sloMaxPages()
+        )
+    }
+
+    fetchSettingsList := (schemaId: string) => {
+        return pagedList(
+            ctx,
+            httpService,
+            "/api/v2/settings/objects",
+            "items",
+            Json { schemaIds: schemaId, scopes: "environment", fields: "objectId,value,schemaVersion,scope", pageSize: 500 },
+            200
+        )
+    }
+
+    fetchSettingsObject := (objectId: string) => {
+        return envFetch(ctx, httpService, "/api/v2/settings/objects/" + encodeUrlComponent(objectId), "GET", Json {}, jsonValue(null))
+    }
+
+    createSettingsObject := (schemaId: string, val: Json) => {
+        res := envFetch(
+            ctx,
+            httpService,
+            "/api/v2/settings/objects",
+            "POST",
+            Json {},
+            jsonValue([Json { schemaId, scope: "environment", value: val }])
+        )
+        if !res.flag("ok") {
+            return Json { ok: false, objectId: "", error: res.text("error") }
+        }
+        body := res.get("body")
+        rows := body.list()
+        first := rows.length > 0 ? rows[0] : Json {}
+        oid := first.text("objectId")
+        if oid == "" {
+            errMsg := first.get("error").text("message")
+            return Json {
+                ok: false,
+                objectId: "",
+                error: errMsg != "" ? errMsg : "Dynatrace did not create the object."
+            }
+        }
+        return Json { ok: true, objectId: oid, error: "" }
+    }
+
+    fetchCount := (path: string, query: Json) => {
+        res := envFetch(ctx, httpService, path, "GET", query.set("pageSize", jsonValue(1)), jsonValue(null))
+        if !res.flag("ok") { return jsonValue(null) }
+        tc := res.get("body").get("totalCount")
+        return tc.kind() == "number" ? tc : jsonValue(null)
+    }
+
+    buildEnvironment := (accountId: string, withCost: bool) => {
+        verRes := envFetch(ctx, httpService, "/api/v1/config/clusterversion", "GET", Json {}, jsonValue(null))
+        ver := verRes.flag("ok") ? verRes.get("body").text("version") : ""
+        hostCount := fetchCount("/api/v2/entities", Json { entitySelector: "type(\"HOST\")", "from": "now-72h" })
+        serviceCount := fetchCount("/api/v2/entities", Json { entitySelector: "type(\"SERVICE\")", "from": "now-72h" })
+        appCount := fetchCount("/api/v2/entities", Json { entitySelector: "type(\"APPLICATION\")", "from": "now-72h" })
+        openProblems := fetchCount("/api/v2/problems", Json { problemSelector: "status(\"open\")", "from": "now-30d" })
+
+        var costJson = ""
+        if withCost && hasDpsCredentials(dps) {
+            cRes := monthToDate(dps, httpService, tokenCache)
+            if cRes.flag("ok") {
+                costJson = cRes.get("summary").encode()
+            } else {
+                costJson = (Json { error: "Could not read platform subscription cost: " + cRes.text("error") }).encode()
+            }
+        }
+
+        id := ctx.text("environmentId") != "" ? ctx.text("environmentId") : "environment"
+        nowStr := isoFromMillis(now())
+        var fields = Json {
+            environmentId: id,
+            url: ctx.text("envUrl"),
+            grail: hasGrail
+        }
+        if ctx.text("platformUrl") != "" { fields = fields.set("platformUrl", jsonValue(ctx.text("platformUrl"))) }
+        if ver != "" { fields = fields.set("version", jsonValue(ver)) }
+        if hostCount.kind() == "number" { fields = fields.set("hostCount", hostCount) }
+        if serviceCount.kind() == "number" { fields = fields.set("serviceCount", serviceCount) }
+        if appCount.kind() == "number" { fields = fields.set("applicationCount", appCount) }
+        if openProblems.kind() == "number" { fields = fields.set("openProblems", openProblems) }
+
+        var outputs = Json { url: ctx.text("envUrl"), environmentId: id }
+        if ctx.text("platformUrl") != "" { outputs = outputs.set("platformUrl", jsonValue(ctx.text("platformUrl"))) }
+        if costJson != "" { outputs = outputs.set(costSummaryKey(), jsonValue(costJson)) }
+
+        return Json {
+            id: accountId + ":environment:" + id,
+            pluginId: "dynatrace",
+            resourceTypeId: "environment",
+            accountId,
+            displayName: id,
+            fields,
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: id,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        id := extId != "" ? extId : resourceId
+        if entityTypeFor(typeId) != "" {
+            res := envFetch(
+                ctx,
+                httpService,
+                "/api/v2/entities/" + encodeUrlComponent(id),
+                "GET",
+                Json { fields: entityFieldsFor(typeId) },
+                jsonValue(null)
+            )
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapEntity(accountId, typeId, res.get("body")), error: "" }
+        }
+        if typeId == "environment" {
+            return Json { ok: true, item: buildEnvironment(accountId, false), error: "" }
+        }
+        if typeId == "problem" {
+            res := envFetch(ctx, httpService, "/api/v2/problems/" + encodeUrlComponent(id), "GET", Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapProblem(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "slo" {
+            res := envFetch(
+                ctx,
+                httpService,
+                "/api/v2/slo/" + encodeUrlComponent(id),
+                "GET",
+                Json { timeFrame: "CURRENT" },
+                jsonValue(null)
+            )
+            if res.flag("ok") {
+                return Json { ok: true, item: mapSlo(accountId, res.get("body")), error: "" }
+            }
+            allRes := fetchSlos()
+            if allRes.flag("ok") {
+                for s in allRes.rows("items") {
+                    if s.text("id") == id {
+                        return Json { ok: true, item: mapSlo(accountId, s), error: "" }
+                    }
+                }
+            }
+            return Json { ok: false, item: null, error: res.text("error") }
+        }
+        if typeId == "synthetic-monitor" {
+            res := envFetch(ctx, httpService, "/api/v1/synthetic/monitors/" + encodeUrlComponent(id), "GET", Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            names := fetchLocationNames()
+            return Json { ok: true, item: mapMonitor(accountId, res.get("body"), names), error: "" }
+        }
+        if typeId == "alerting-profile" {
+            res := fetchSettingsObject(id)
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapAlertingProfile(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "maintenance-window" {
+            res := fetchSettingsObject(id)
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapMaintenanceWindow(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "api-token" {
+            res := envFetch(ctx, httpService, "/api/v2/apiTokens/" + encodeUrlComponent(id), "GET", Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapApiToken(accountId, res.get("body")), error: "" }
+        }
+        return Json { ok: false, item: null, error: "Dynatrace plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    putSlo := (id: string, patch: Json) => {
+        var current = jsonValue(null)
+        res := envFetch(ctx, httpService, "/api/v2/slo/" + encodeUrlComponent(id), "GET", Json {}, jsonValue(null))
+        if res.flag("ok") {
+            current = res.get("body")
+        } else {
+            allRes := fetchSlos()
+            if allRes.flag("ok") {
+                for s in allRes.rows("items") {
+                    if s.text("id") == id {
+                        current = s
+                        break
+                    }
+                }
+            }
+        }
+        if current.kind() != "object" {
+            return Json { ok: false, error: "Dynatrace plugin: SLO not found" }
+        }
+        merged := current.merge(patch)
+        enabledNode := merged.get("enabled")
+        isEnabled := !(enabledNode.kind() == "boolean" && !enabledNode.asBool())
+        evalType := merged.text("evaluationType") != "" ? merged.text("evaluationType") : "AGGREGATE"
+        var body = Json {
+            name: merged.text("name"),
+            enabled: isEnabled,
+            metricExpression: merged.text("metricExpression"),
+            metricName: merged.text("metricName"),
+            evaluationType: evalType,
+            filter: merged.text("filter"),
+            target: merged.get("target"),
+            warning: merged.get("warning"),
+            timeframe: merged.text("timeframe")
+        }
+        if merged.text("description") != "" {
+            body = body.set("description", jsonValue(merged.text("description")))
+        }
+        putRes := envFetch(ctx, httpService, "/api/v2/slo/" + encodeUrlComponent(id), "PUT", Json {}, body)
+        if !putRes.flag("ok") { return Json { ok: false, error: putRes.text("error") } }
+        return Json { ok: true, error: "" }
+    }
+
+    putMonitor := (id: string, enabled: bool) => {
+        path := "/api/v1/synthetic/monitors/" + encodeUrlComponent(id)
+        curRes := envFetch(ctx, httpService, path, "GET", Json {}, jsonValue(null))
+        if !curRes.flag("ok") { return Json { ok: false, error: curRes.text("error") } }
+        payload := curRes.get("body").dropKey("entityId").dropKey("createdFrom").set("enabled", jsonValue(enabled))
+        putRes := envFetch(ctx, httpService, path, "PUT", Json {}, payload)
+        if !putRes.flag("ok") { return Json { ok: false, error: putRes.text("error") } }
+        return Json { ok: true, error: "" }
+    }
+
+    putSettingsObject := (objectId: string, nextVal: Json, schemaVersion: string) => {
+        var payload = Json { value: nextVal }
+        if schemaVersion != "" { payload = payload.set("schemaVersion", jsonValue(schemaVersion)) }
+        putRes := envFetch(ctx, httpService, "/api/v2/settings/objects/" + encodeUrlComponent(objectId), "PUT", Json {}, payload)
+        if !putRes.flag("ok") { return Json { ok: false, error: putRes.text("error") } }
+        return Json { ok: true, error: "" }
+    }
+
+    updateResourceInternal := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        extId := externalIdOf(resourceId)
+        id := extId != "" ? extId : resourceId
+        if typeId == "slo" {
+            var patch = Json {}
+            if fields.get("name").exists() && trim(fields.text("name")) != "" {
+                patch = patch.set("name", jsonValue(trim(fields.text("name"))))
+            }
+            if fields.get("description").exists() {
+                patch = patch.set("description", jsonValue(fields.text("description")))
+            }
+            if fields.get("metricExpression").exists() && trim(fields.text("metricExpression")) != "" {
+                patch = patch.set("metricExpression", jsonValue(trim(fields.text("metricExpression"))))
+            }
+            if fields.get("filter").exists() {
+                patch = patch.set("filter", jsonValue(fields.text("filter")))
+            }
+            if fields.get("target").exists() {
+                tNum := numberOrNull(fields.text("target"))
+                if tNum.kind() == "number" { patch = patch.set("target", tNum) }
+            }
+            if fields.get("warning").exists() {
+                wNum := numberOrNull(fields.text("warning"))
+                if wNum.kind() == "number" { patch = patch.set("warning", wNum) }
+            }
+            if fields.get("timeframe").exists() && trim(fields.text("timeframe")) != "" {
+                patch = patch.set("timeframe", jsonValue(trim(fields.text("timeframe"))))
+            }
+            if fields.get("enabled").exists() {
+                patch = patch.set("enabled", jsonValue(fields.text("enabled") == "true"))
+            }
+            pRes := putSlo(id, patch)
+            if !pRes.flag("ok") { return Json { ok: false, item: null, error: pRes.text("error") } }
+            return getResourceInternal("slo", resourceId, accountId)
+        }
+        if typeId == "alerting-profile" {
+            curRes := fetchSettingsObject(id)
+            if !curRes.flag("ok") { return Json { ok: false, item: null, error: curRes.text("error") } }
+            curObj := curRes.get("body")
+            nextVal := applyAlertingEdits(curObj.get("value"), fields)
+            pRes := putSettingsObject(id, nextVal, curObj.text("schemaVersion"))
+            if !pRes.flag("ok") { return Json { ok: false, item: null, error: pRes.text("error") } }
+            return getResourceInternal("alerting-profile", resourceId, accountId)
+        }
+        if typeId == "maintenance-window" {
+            curRes := fetchSettingsObject(id)
+            if !curRes.flag("ok") { return Json { ok: false, item: null, error: curRes.text("error") } }
+            curObj := curRes.get("body")
+            v := curObj.get("value").kind() == "object" ? curObj.get("value") : Json {}
+            var g = v.get("generalProperties").kind() == "object" ? v.get("generalProperties") : Json {}
+            if trim(fields.text("name")) != "" { g = g.set("name", jsonValue(trim(fields.text("name")))) }
+            if fields.get("description").exists() { g = g.set("description", jsonValue(fields.text("description"))) }
+            if fields.text("maintenanceType") != "" { g = g.set("maintenanceType", jsonValue(fields.text("maintenanceType"))) }
+            if fields.text("suppression") != "" { g = g.set("suppression", jsonValue(fields.text("suppression"))) }
+            if fields.get("disableSynthetic").exists() {
+                g = g.set("disableSyntheticMonitorExecution", jsonValue(fields.text("disableSynthetic") == "true"))
+            }
+            var nextV = v.set("generalProperties", g)
+            if fields.get("enabled").exists() {
+                nextV = nextV.set("enabled", jsonValue(fields.text("enabled") == "true"))
+            }
+            pRes := putSettingsObject(id, nextV, curObj.text("schemaVersion"))
+            if !pRes.flag("ok") { return Json { ok: false, item: null, error: pRes.text("error") } }
+            return getResourceInternal("maintenance-window", resourceId, accountId)
+        }
+        if typeId == "api-token" {
+            var body = Json {}
+            if trim(fields.text("name")) != "" { body = body.set("name", jsonValue(trim(fields.text("name")))) }
+            if fields.get("enabled").exists() { body = body.set("enabled", jsonValue(fields.text("enabled") == "true")) }
+            if body.keys().length > 0 {
+                putRes := envFetch(ctx, httpService, "/api/v2/apiTokens/" + encodeUrlComponent(id), "PUT", Json {}, body)
+                if !putRes.flag("ok") { return Json { ok: false, item: null, error: putRes.text("error") } }
+            }
+            return getResourceInternal("api-token", resourceId, accountId)
+        }
+        return Json { ok: false, item: null, error: "Dynatrace plugin: \"" + typeId + "\" cannot be edited from Infrawrench" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        entType := entityTypeFor(typeId)
+        if entType != "" {
+            res := pagedList(ctx, httpService, "/api/v2/entities", "entities", Json {
+                entitySelector: "type(\"" + entType + "\")",
+                fields: entityFieldsFor(typeId),
+                pageSize: entityPage(),
+                "from": "now-72h"
+            }, 200)
+            if !res.flag("ok") { return handleScopedFailure(res.num("status"), res.text("error")) }
+            var out: Json[] = []
+            for e in res.rows("items") {
+                if e.text("entityId") != "" { out.push(mapEntity(accountId, typeId, e)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "environment" {
+            return ClientReply.Ok(jsonValue([buildEnvironment(accountId, false)]))
+        }
+        if typeId == "problem" {
+            res := pagedList(ctx, httpService, "/api/v2/problems", "problems", Json {
+                "from": problemWindow(),
+                pageSize: 500
+            }, 200)
+            if !res.flag("ok") { return handleScopedFailure(res.num("status"), res.text("error")) }
+            var out: Json[] = []
+            for p in res.rows("items") {
+                if p.text("problemId") != "" { out.push(mapProblem(accountId, p)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "slo" {
+            res := fetchSlos()
+            if !res.flag("ok") { return handleScopedFailure(res.num("status"), res.text("error")) }
+            var out: Json[] = []
+            for s in res.rows("items") {
+                if s.text("id") != "" { out.push(mapSlo(accountId, s)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "synthetic-monitor" {
+            listRes := envFetch(ctx, httpService, "/api/v1/synthetic/monitors", "GET", Json {}, jsonValue(null))
+            if !listRes.flag("ok") { return handleScopedFailure(listRes.num("status"), listRes.text("error")) }
+            pageRes := requireListPage(listRes.get("body"), "Dynatrace", "/api/v1/synthetic/monitors", "monitors")
+            if !pageRes.flag("ok") { return ClientReply.Err(pageRes.text("error"), 0) }
+            names := fetchLocationNames()
+            var stubs: Json[] = []
+            for m in pageRes.rows("items") {
+                if m.text("entityId") != "" { stubs.push(m) }
+            }
+            var out: Json[] = []
+            var idx = 0
+            for stub in stubs {
+                eid := stub.text("entityId")
+                var full = stub
+                if idx < 200 {
+                    dRes := envFetch(ctx, httpService, "/api/v1/synthetic/monitors/" + encodeUrlComponent(eid), "GET", Json {}, jsonValue(null))
+                    if dRes.flag("ok") && dRes.get("body").kind() == "object" {
+                        full = dRes.get("body")
+                    }
+                }
+                out.push(mapMonitor(accountId, full, names))
+                idx = idx + 1
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "alerting-profile" {
+            res := fetchSettingsList(settingsSchemaFor("alerting-profile"))
+            if !res.flag("ok") { return handleScopedFailure(res.num("status"), res.text("error")) }
+            var out: Json[] = []
+            for o in res.rows("items") { out.push(mapAlertingProfile(accountId, o)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "maintenance-window" {
+            res := fetchSettingsList(settingsSchemaFor("maintenance-window"))
+            if !res.flag("ok") { return handleScopedFailure(res.num("status"), res.text("error")) }
+            var out: Json[] = []
+            for o in res.rows("items") { out.push(mapMaintenanceWindow(accountId, o)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "api-token" {
+            res := pagedList(
+                ctx,
+                httpService,
+                "/api/v2/apiTokens",
+                "apiTokens",
+                Json {
+                    pageSize: tokenPage(),
+                    fields: "+lastUsedDate,+lastUsedIpAddress,+expirationDate,+scopes,+personalAccessToken,+creationDate,+owner,+enabled,+name"
+                },
+                tokenMaxPages()
+            )
+            if !res.flag("ok") { return handleScopedFailure(res.num("status"), res.text("error")) }
+            var out: Json[] = []
+            for t in res.rows("items") {
+                if t.text("id") != "" { out.push(mapApiToken(accountId, t)) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        return ClientReply.Err("Dynatrace plugin: unknown resource type \"" + typeId + "\"", 0)
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "environment" {
+            if outputKey == "url" { return ClientReply.Ok(jsonValue(ctx.text("envUrl"))) }
+            if outputKey == "platformUrl" { return ClientReply.Ok(jsonValue(ctx.text("platformUrl"))) }
+            if outputKey == "environmentId" { return ClientReply.Ok(jsonValue(ctx.text("environmentId"))) }
+        }
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        item := res.get("item")
+        ro := item.get("resolvedOutputs")
+        if ro.get(outputKey).present() { return ClientReply.Ok(jsonValue(ro.text(outputKey))) }
+        fld := item.get("fields")
+        if fld.get(outputKey).present() { return ClientReply.Ok(jsonValue(fld.text(outputKey))) }
+        return ClientReply.Err("Dynatrace plugin: cannot resolve output \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        if rtId == "environment" {
+            return ClientReply.Ok(buildEnvironment(resource.text("accountId"), true))
+        }
+        if rtId == "problem" && resource.text("externalId") != "" {
+            res := envFetch(
+                ctx,
+                httpService,
+                "/api/v2/problems/" + encodeUrlComponent(resource.text("externalId")) + "/comments",
+                "GET",
+                Json { pageSize: 50 },
+                jsonValue(null)
+            )
+            var comments: Json[] = []
+            if res.flag("ok") {
+                for c in res.get("body").rows("comments") {
+                    comments.push(Json {
+                        author: c.text("authorName"),
+                        at: isoMs(c.get("createdAtTimestamp")),
+                        content: c.text("content")
+                    })
+                }
+            }
+            ro := resource.get("resolvedOutputs").set(commentsKey(), jsonValue(jsonValue(comments).encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", ro))
+        }
+        return ClientReply.Ok(resource)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        f := res.get("item").get("fields")
+        if typeId == "environment" {
+            hc := f.text("hostCount") != "" ? f.text("hostCount") : "-"
+            op := f.text("openProblems") != "" ? f.text("openProblems") : "0"
+            opNum := f.num("openProblems")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Hosts", value: hc },
+                Json {
+                    label: "Open problems",
+                    value: op,
+                    variant: opNum > 0 ? "status-degraded" : "status-healthy"
+                }
+            ]))
+        }
+        if typeId == "slo" {
+            cur := f.get("evaluatedPercentage").present() ? f.text("evaluatedPercentage") + "%" : "-"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Current", value: cur },
+                Json { label: "Target", value: f.text("target") + "%" }
+            ]))
+        }
+        if typeId == "problem" {
+            st := f.text("status") != "" ? f.text("status") : "-"
+            return ClientReply.Ok(jsonValue([Json { label: "Status", value: st }]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        rangeVal := rangeOrDefault(timeRange, metricsWindowMs())
+        extId := externalIdOf(resourceId)
+        id := extId != "" ? extId : resourceId
+        var specs: Json[] = []
+        if typeId == "synthetic-monitor" {
+            mRes := getResourceInternal(typeId, resourceId, accountId)
+            if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+            mType := mRes.get("item").get("fields").text("type")
+            specs = metricSpecsFor("synthetic-monitor-" + (mType != "" ? mType : "HTTP"))
+        } else {
+            specs = metricSpecsFor(typeId)
+        }
+        if specs.length == 0 { return ClientReply.Ok(jsonValue([])) }
+        sRes := entitySeries(ctx, httpService, specs, id, rangeVal)
+        if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+        return ClientReply.Ok(sRes.get("series"))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        extId := externalIdOf(resourceId)
+        cleanId := replace(extId != "" ? extId : resourceId, "\"", "")
+        rawLimit := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+        limit := min(max(rawLimit, 1), 1000)
+        fieldKey := typeId == "service" ? "dt.entity.service" : "dt.entity.host"
+
+        var lines: Json[] = []
+        if hasGrail {
+            dql := "fetch logs, from: now()-24h\n| filter " + fieldKey + " == \"" + cleanId + "\"\n| sort timestamp desc\n| limit " + limit
+            dRes := runDql(ctx, httpService, dql, Json { maxResultRecords: limit })
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            for r in dRes.rows("rows") {
+                st := r.text("loglevel") != "" ? r.text("loglevel") : r.text("status")
+                lines.push(Json { timestamp: r.text("timestamp"), status: st, content: r.text("content") })
+            }
+        } else {
+            lRes := envFetch(ctx, httpService, "/api/v2/logs/search", "GET", Json {
+                query: fieldKey + "=\"" + cleanId + "\"",
+                "from": "now-24h",
+                limit,
+                sort: "-timestamp"
+            }, jsonValue(null))
+            if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+            for r in lRes.get("body").rows("results") {
+                lines.push(Json { timestamp: isoMs(r.get("timestamp")), status: r.text("status"), content: r.text("content") })
+            }
+        }
+        var outLines: string[] = []
+        for l in reversed(lines) {
+            st := l.text("status")
+            prefix := st != "" ? "[" + st + "] " : ""
+            outLines.push(l.text("timestamp") + " " + prefix + l.text("content") + "\n")
+        }
+        return ClientReply.Ok(Json { text: join(outLines, ""), containers: [], activeContainer: "" })
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        rangeVal := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        cRes := fetchDpsCostData(dps, httpService, rangeVal, tokenCache)
+        if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+        return ClientReply.Ok(cRes.get("rows"))
+    }
+
+    verifyCredentialsFn := () => {
+        return ClientReply.Ok(verifyDynatraceCredentials(ctx, httpService))
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        if typeId == "slo" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Checkout availability" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "metricExpression",
+                        label: "Metric expression",
+                        kind: "text",
+                        required: true,
+                        multiline: true,
+                        defaultValue: "(100)*(builtin:service.errors.server.successCount:splitBy())/(builtin:service.requestCount.server:splitBy())",
+                        description: "Must evaluate to a percentage. The default is the share of successful service requests."
+                    },
+                    Json {
+                        key: "filter",
+                        label: "Entity filter",
+                        kind: "text",
+                        required: false,
+                        placeholder: "type(\"SERVICE\"),tag(\"env:prod\")",
+                        description: "An entity selector restricting which entities the expression covers."
+                    },
+                    Json { key: "target", label: "Target (%)", kind: "number", required: true, defaultValue: "99", minValue: 0, maxValue: 100, stepValue: 0.01 },
+                    Json { key: "warning", label: "Warning (%)", kind: "number", required: true, defaultValue: "99.5", minValue: 0, maxValue: 100, stepValue: 0.01 },
+                    Json {
+                        key: "timeframe",
+                        label: "Timeframe",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "-1w",
+                        options: [
+                            Json { id: "-1d", label: "Last day" },
+                            Json { id: "-1w", label: "Last week" },
+                            Json { id: "-30d", label: "Last 30 days" },
+                            Json { id: "-1M", label: "Last month" }
+                        ]
+                    }
+                ]
+            })
+        }
+        if typeId == "synthetic-monitor" {
+            locRes := envFetch(ctx, httpService, "/api/v1/synthetic/locations", "GET", Json {}, jsonValue(null))
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            var policies: Json[] = []
+            for l in locRes.get("body").rows("locations") {
+                eid := l.text("entityId")
+                st := l.text("status")
+                if eid == "" || (st != "" && st != "ENABLED") { continue }
+                var pol = Json {
+                    id: eid,
+                    label: l.text("name") != "" ? l.text("name") : eid,
+                    category: l.text("type") == "PRIVATE" ? "Private" : "Public"
+                }
+                if l.text("cloudPlatform") != "" {
+                    pol = pol.set("description", jsonValue(l.text("cloudPlatform")))
+                }
+                policies.push(pol)
+            }
+            var methodOpts: Json[] = []
+            for m in ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"] {
+                methodOpts.push(Json { id: m, label: m })
+            }
+            var freqOpts: Json[] = []
+            for fNum in [1, 2, 5, 10, 15, 30, 60, 120, 240] {
+                freqOpts.push(Json { id: "" + fNum, label: "Every " + fNum + " min" })
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Homepage" },
+                    Json { key: "url", label: "URL", kind: "text", required: true, placeholder: "https://example.com/health" },
+                    Json { key: "method", label: "Method", kind: "select", required: true, defaultValue: "GET", options: methodOpts },
+                    Json { key: "frequencyMin", label: "Frequency", kind: "select", required: true, defaultValue: "15", options: freqOpts },
+                    Json { key: "locations", label: "Locations", kind: "policy-picker", required: true, description: "Where the monitor runs from.", policies },
+                    Json {
+                        key: "failOnStatus",
+                        label: "Fail on HTTP status",
+                        kind: "text",
+                        required: false,
+                        defaultValue: ">=400",
+                        description: "Status codes that count as a failure, in Dynatrace's list syntax (>=400, 404, 500-599)."
+                    }
+                ]
+            })
+        }
+        if typeId == "alerting-profile" {
+            var fields: Json[] = [
+                Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Production on-call" }
+            ]
+            for sf in severityFields() {
+                lvl := sf.text("level")
+                var fld = Json {
+                    key: sf.text("field"),
+                    label: titleCaseSeverity(lvl) + " delay (min)",
+                    kind: "number",
+                    required: false,
+                    minValue: 0,
+                    maxValue: 10000,
+                    description: "Blank leaves this severity out of the profile."
+                }
+                if lvl == "AVAILABILITY" || lvl == "ERRORS" {
+                    fld = fld.set("defaultValue", jsonValue("0"))
+                }
+                fields.push(fld)
+            }
+            fields.push(Json {
+                key: "tagFilter",
+                label: "Only entities tagged",
+                kind: "string-list",
+                required: false,
+                description: "Tags such as env:prod. Applied to every severity rule."
+            })
+            fields.push(Json {
+                key: "tagFilterIncludeMode",
+                label: "Tag match",
+                kind: "select",
+                required: false,
+                defaultValue: "INCLUDE_ANY",
+                options: [
+                    Json { id: "INCLUDE_ANY", label: "Any of the tags" },
+                    Json { id: "INCLUDE_ALL", label: "All of the tags" }
+                ],
+                showWhen: Json { fieldKey: "tagFilter", fieldValuesNot: [""] }
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "maintenance-window" {
+            recurring := Json { fieldKey: "scheduleType", fieldValues: ["DAILY", "WEEKLY", "MONTHLY"] }
+            var dayOpts: Json[] = []
+            for d in ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"] {
+                dayOpts.push(Json { id: d, label: toUpper(substring(d, 0, 1)) + toLower(substring(d, 1, len(d))) })
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Database upgrade" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "maintenanceType",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "PLANNED",
+                        options: [Json { id: "PLANNED", label: "Planned" }, Json { id: "UNPLANNED", label: "Unplanned" }]
+                    },
+                    Json {
+                        key: "suppression",
+                        label: "During the window",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "DETECT_PROBLEMS_DONT_ALERT",
+                        options: [
+                            Json { id: "DETECT_PROBLEMS_DONT_ALERT", label: "Detect problems, do not alert" },
+                            Json { id: "DONT_DETECT_PROBLEMS", label: "Do not detect problems" },
+                            Json { id: "DETECT_PROBLEMS_AND_ALERT", label: "Detect problems and alert" }
+                        ]
+                    },
+                    Json {
+                        key: "disableSynthetic",
+                        label: "Pause synthetic monitors",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "false",
+                        options: [Json { id: "false", label: "No" }, Json { id: "true", label: "Yes" }]
+                    },
+                    Json {
+                        key: "scheduleType",
+                        label: "Schedule",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "ONCE",
+                        options: [
+                            Json { id: "ONCE", label: "Once" },
+                            Json { id: "DAILY", label: "Daily" },
+                            Json { id: "WEEKLY", label: "Weekly" },
+                            Json { id: "MONTHLY", label: "Monthly" }
+                        ]
+                    },
+                    Json { key: "start", label: "Starts", kind: "datetime", required: true, showWhen: Json { fieldKey: "scheduleType", fieldValue: "ONCE" } },
+                    Json { key: "end", label: "Ends", kind: "datetime", required: true, showWhen: Json { fieldKey: "scheduleType", fieldValue: "ONCE" } },
+                    Json { key: "dayOfWeek", label: "Day", kind: "select", required: true, defaultValue: "SUNDAY", showWhen: Json { fieldKey: "scheduleType", fieldValue: "WEEKLY" }, options: dayOpts },
+                    Json { key: "dayOfMonth", label: "Day of month", kind: "number", required: true, defaultValue: "1", minValue: 1, maxValue: 31, showWhen: Json { fieldKey: "scheduleType", fieldValue: "MONTHLY" } },
+                    Json { key: "startTime", label: "From (hh:mm)", kind: "text", required: true, placeholder: "22:00", showWhen: recurring },
+                    Json { key: "endTime", label: "Until (hh:mm)", kind: "text", required: true, placeholder: "23:30", showWhen: recurring },
+                    Json { key: "scheduleStartDate", label: "First day", kind: "datetime", datetimeMode: "date", required: true, showWhen: recurring },
+                    Json { key: "scheduleEndDate", label: "Last day", kind: "datetime", datetimeMode: "date", required: true, showWhen: recurring },
+                    Json {
+                        key: "timeZone",
+                        label: "Time zone",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "UTC",
+                        description: "UTC, an offset such as UTC+01:00, or an IANA zone such as Europe/Vienna."
+                    },
+                    Json {
+                        key: "entityTags",
+                        label: "Only entities tagged",
+                        kind: "string-list",
+                        required: false,
+                        description: "Leave empty for the whole environment."
+                    }
+                ]
+            })
+        }
+        return ClientReply.Err("Dynatrace plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        if typeId == "slo" {
+            name := trim(fields.text("name"))
+            var body = Json {
+                name,
+                enabled: true,
+                metricExpression: trim(fields.text("metricExpression")),
+                metricName: metricNameFor(name),
+                evaluationType: "AGGREGATE",
+                filter: trim(fields.text("filter")),
+                target: parseNumber(fields.text("target")),
+                warning: parseNumber(fields.text("warning")),
+                timeframe: fields.text("timeframe") != "" ? fields.text("timeframe") : "-1w"
+            }
+            desc := trim(fields.text("description"))
+            if desc != "" { body = body.set("description", jsonValue(desc)) }
+            pRes := envFetch(ctx, httpService, "/api/v2/slo", "POST", Json {}, body)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            allRes := fetchSlos()
+            if !allRes.flag("ok") { return ClientReply.Err(allRes.text("error"), allRes.num("status")) }
+            for s in allRes.rows("items") {
+                if s.text("name") == name {
+                    return ClientReply.Ok(mapSlo(accountId, s))
+                }
+            }
+            return ClientReply.Err("Dynatrace accepted the SLO but it is not listed yet. Refresh in a moment.", 0)
+        }
+        if typeId == "synthetic-monitor" {
+            rawLocs := fields.text("locations")
+            var locations: string[] = []
+            parsedLocs := rawLocs != "" ? readJson(rawLocs) : jsonValue(null)
+            if parsedLocs.kind() == "array" {
+                for l in parsedLocs.list() {
+                    if l.asText() != "" { locations.push(l.asText()) }
+                }
+            } else {
+                for l in split(rawLocs, ",") {
+                    t := trim(l)
+                    if t != "" { locations.push(t) }
+                }
+            }
+            if locations.length == 0 { return ClientReply.Err("Pick at least one location.", 0) }
+            name := trim(fields.text("name"))
+            failOn := trim(fields.text("failOnStatus"))
+            freqNode := numberOrNull(fields.text("frequencyMin"))
+            freq := freqNode.kind() == "number" ? freqNode.asNum() : 15
+            var reqObj = Json {
+                description: name,
+                url: trim(fields.text("url")),
+                method: fields.text("method") != "" ? fields.text("method") : "GET",
+                configuration: Json { acceptAnyCertificate: false, followRedirects: true }
+            }
+            if failOn != "" {
+                reqObj = reqObj.set("validation", Json {
+                    rules: [Json { "type": "httpStatusesList", value: failOn, passIfFound: false }]
+                })
+            }
+            body := Json {
+                name,
+                "type": "HTTP",
+                frequencyMin: freq,
+                enabled: true,
+                locations,
+                tags: [],
+                manuallyAssignedApps: [],
+                anomalyDetection: Json {
+                    outageHandling: Json {
+                        globalOutage: true,
+                        globalOutagePolicy: Json { consecutiveRuns: 1 },
+                        localOutage: false,
+                        localOutagePolicy: Json { affectedLocations: 1, consecutiveRuns: 3 },
+                        retryOnError: false
+                    },
+                    loadingTimeThresholds: Json { enabled: true, thresholds: [] }
+                },
+                script: Json { version: "1.0", requests: [reqObj] }
+            }
+            cRes := envFetch(ctx, httpService, "/api/v1/synthetic/monitors", "POST", Json {}, body)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            eid := cRes.get("body").text("entityId")
+            if eid == "" { return ClientReply.Err("Dynatrace did not return the new monitor's id.", 0) }
+            gRes := getResourceInternal("synthetic-monitor", eid, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("item"))
+        }
+        if typeId == "alerting-profile" {
+            var tags: string[] = []
+            for rawTag in split(fields.text("tagFilter"), ",") {
+                t := trim(rawTag)
+                if t != "" { tags.push(t) }
+            }
+            mode := tags.length > 0 ? (fields.text("tagFilterIncludeMode") != "" ? fields.text("tagFilterIncludeMode") : "INCLUDE_ANY") : "NONE"
+            var sevRules: Json[] = []
+            for sf in severityFields() {
+                delayNode := numberOrNull(fields.text(sf.text("field")))
+                if delayNode.kind() == "number" {
+                    sevRules.push(Json {
+                        severityLevel: sf.text("level"),
+                        delayInMinutes: delayNode.asNum(),
+                        tagFilterIncludeMode: mode,
+                        tagFilter: tags
+                    })
+                }
+            }
+            cRes := createSettingsObject(settingsSchemaFor("alerting-profile"), Json {
+                name: trim(fields.text("name")),
+                managementZone: null,
+                severityRules: sevRules,
+                eventFilters: []
+            })
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+            gRes := getResourceInternal("alerting-profile", cRes.text("objectId"), accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("item"))
+        }
+        if typeId == "maintenance-window" {
+            mvRes := maintenanceValue(fields)
+            if !mvRes.flag("ok") { return ClientReply.Err(mvRes.text("error"), 0) }
+            cRes := createSettingsObject(settingsSchemaFor("maintenance-window"), mvRes.get("value"))
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+            gRes := getResourceInternal("maintenance-window", cRes.text("objectId"), accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+            return ClientReply.Ok(gRes.get("item"))
+        }
+        return ClientReply.Err("Dynatrace plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        res := updateResourceInternal(typeId, resourceId, accountId, fields)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        extId := externalIdOf(resourceId)
+        encId := encodeUrlComponent(extId != "" ? extId : resourceId)
+        var target = ""
+        if typeId == "slo" {
+            target = "/api/v2/slo/" + encId
+        } else if typeId == "synthetic-monitor" {
+            target = "/api/v1/synthetic/monitors/" + encId
+        } else if typeId == "alerting-profile" || typeId == "maintenance-window" {
+            target = "/api/v2/settings/objects/" + encId
+        } else if typeId == "api-token" {
+            target = "/api/v2/apiTokens/" + encId
+        }
+        if target == "" {
+            return ClientReply.Err("Dynatrace plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        }
+        dRes := envFetch(ctx, httpService, target, "DELETE", Json {}, jsonValue(null))
+        if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        accountId := resource.text("accountId")
+        extId := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+        id := extId != "" ? extId : resourceId
+        if actionId != "enable" && actionId != "disable" {
+            return ClientReply.Err("Dynatrace plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        }
+        isOn := actionId == "enable"
+        if typeId == "slo" {
+            pRes := putSlo(id, Json { enabled: isOn })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            return ClientReply.Void
+        }
+        if typeId == "synthetic-monitor" {
+            pRes := putMonitor(id, isOn)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            return ClientReply.Void
+        }
+        if typeId == "maintenance-window" || typeId == "api-token" {
+            uRes := updateResourceInternal(typeId, resourceId, accountId, Json { enabled: isOn ? "true" : "false" })
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Dynatrace plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    renderDetailFn := (resource: Json) => {
+        ro := resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+        withUrl := resource.set("resolvedOutputs", ro.set("__envUrl__", jsonValue(ctx.text("envUrl"))))
+        return ClientReply.Ok(renderDynatraceDetail(withUrl, resourceTypes))
+    }
+
+    renderSidebarItemFn := (resource: Json) => renderDynatraceSidebar(resource)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeQuery", (args: Json[]) => {
+        sql := args.length > 2 ? args[2].asText() : (args.length > 0 ? args[0].asText() : "")
+        started := now()
+        dRes := runDql(ctx, httpService, sql, Json {})
+        if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+        var flat: Json[] = []
+        for r in dRes.rows("rows") {
+            var rowObj = Json {}
+            for k in r.keys() {
+                v := r.get(k)
+                if v.kind() == "object" || v.kind() == "array" {
+                    rowObj = rowObj.set(k, jsonValue(v.encode()))
+                } else {
+                    rowObj = rowObj.set(k, v)
+                }
+            }
+            flat.push(rowObj)
+        }
+        return ClientReply.Ok(Json { rows: flat, durationMs: now() - started })
+    })
+
+    capabilities.put("introspectResource", (_args: Json[]) => {
+        return ClientReply.Ok(jsonValue(dqlTables()))
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : Json {}
+        if typeId != "problem" {
+            return ClientReply.Err("Dynatrace plugin: unknown command \"" + command + "\"", 0)
+        }
+        extId := externalIdOf(resourceId)
+        encId := encodeUrlComponent(extId != "" ? extId : resourceId)
+        form := decodePromptArgs(cmdArgs)
+        message := trim(form.text("message"))
+        if message == "" { return ClientReply.Err("Write a comment first.", 0) }
+        if command == "comment" {
+            cRes := envFetch(ctx, httpService, "/api/v2/problems/" + encId + "/comments", "POST", Json {}, Json {
+                message,
+                context: "Infrawrench"
+            })
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        if command == "close" {
+            cRes := envFetch(ctx, httpService, "/api/v2/problems/" + encId + "/close", "POST", Json {}, Json { message })
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        return ClientReply.Err("Dynatrace plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        verifyCredentials: () => verifyCredentialsFn(),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        capabilities
+    }
+}

@@ -1,0 +1,103 @@
+import { readJson, jsonValue } from "std/json"
+import { finite, trunc, parseNumber } from "std/math"
+import { trim, len } from "std/str"
+import { isoFromMillis, now } from "std/time"
+import { invalid, nullable } from "../records"
+
+func daysOrHours(draft: Json, field: string, maximum: number) Json {
+    raw := trim(draft.text(field))
+    if raw == "" { return jsonValue(null) }
+    value := parseNumber(raw)
+    if !finite(value) || value != trunc(value) { return Json { error: field + " must be a whole number" } }
+    if value < 1 || value > maximum { return Json { error: field + " must be between 1 and " + maximum } }
+    return jsonValue(value)
+}
+
+export func policyInput(raw: string) string {
+    draft := readJson(raw)
+    name := draft.text("name")
+    if trim(name) == "" { return invalid("A policy needs a name") }
+    if len(trim(name)) > 120 { return invalid("The name must be at most 120 characters") }
+    resourceTypeIds := draft.rows("resourceTypeIds")
+    if resourceTypeIds.length > 100 { return invalid("A policy can select at most 100 resource types") }
+    tagKey := nullable(draft.text("tagKey"))
+    tagValue := nullable(draft.text("tagValue"))
+    if len(tagKey.asText()) > 128 { return invalid("The tag key must be at most 128 characters") }
+    if len(tagValue.asText()) > 256 { return invalid("The tag value must be at most 256 characters") }
+    if tagValue.present() && !tagKey.present() { return invalid("A tag value needs a tag key") }
+    maxRpoHours := daysOrHours(draft,"maxRpoHours",8760)
+    if maxRpoHours.text("error") != "" { return maxRpoHours.encode() }
+    minRetentionDays := daysOrHours(draft,"minRetentionDays",3650)
+    if minRetentionDays.text("error") != "" { return minRetentionDays.encode() }
+    if !maxRpoHours.present() && !minRetentionDays.present() { return invalid("A policy must set an RPO, a minimum retention, or both") }
+    return Json { name, resourceTypeIds, tagKey, tagValue, maxRpoHours, minRetentionDays }.encode()
+}
+
+export func outcomes() Json {
+    return Json { verified: "Restored and checked", "restored-unverified": "Restored, not checked", failed: "Restore failed", blocked: "Could not attempt" }
+}
+
+export func drillInput(raw: string) string {
+    draft := readJson(raw)
+    resourceId := draft.text("resourceId")
+    if resourceId == "" { return invalid("Choose the resource whose backup you restored.") }
+    outcome := draft.get("outcome").present() ? draft.text("outcome") : "verified"
+    if !outcomes().get(outcome).exists() { return invalid("Choose what happened.") }
+    var rtoMinutes = jsonValue(null)
+    text := trim(draft.text("rtoMinutes"))
+    if outcome != "blocked" && text != "" {
+        value := parseNumber(text)
+        if !finite(value) || value < 0 { return invalid("The time to restore must be a positive number of minutes.") }
+        if value > 10080 { return invalid("A drill taking more than a week is a migration, not a drill.") }
+        rtoMinutes = jsonValue(value)
+    }
+    notes := nullable(draft.text("notes"))
+    restoredFrom := nullable(draft.text("restoredFrom"))
+    if len(notes.asText()) > 4000 { return invalid("Notes must be 4000 characters or fewer.") }
+    if len(restoredFrom.asText()) > 300 { return invalid("\"Restored from\" must be 300 characters or fewer.") }
+    if outcome == "verified" && !rtoMinutes.present() {
+        return invalid("A verified drill needs the measured time to restore; that is the number nobody else can supply.")
+    }
+    return Json { resourceId, performedAt: isoFromMillis(now()), outcome, rtoMinutes, restoredFrom, notes }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+
+    [test]
+    func backup_policy_and_restore_drill_inputs_enforce_shared_limits() {
+        assert(readJson(policyInput(Json { name: "  " }.encode())).text("error") != "")
+        assert(readJson(policyInput(Json { name: "Volume", maxRpoHours: "9000" }.encode())).text("error") != "")
+        assert(readJson(policyInput(Json { name: "Volume", minRetentionDays: "1.5" }.encode())).text("error") != "")
+
+        validPolicy := readJson(
+            policyInput(Json { name: "Volume", maxRpoHours: "24", tagKey: " tier " }.encode())
+        )
+        assertJsonEq(validPolicy, Json {
+            name: "Volume",
+            maxRpoHours: 24,
+            minRetentionDays: null,
+            tagKey: "tier",
+            tagValue: null,
+            resourceTypeIds: []
+        })
+
+        blocked := readJson(
+            drillInput(Json { resourceId: "r", outcome: "blocked", rtoMinutes: "51" }.encode())
+        )
+        assertEq(blocked.text("error"), "")
+        assert(!blocked.get("rtoMinutes").present())
+
+        failedNan := readJson(
+            drillInput(Json { resourceId: "r", outcome: "failed", rtoMinutes: "NaN" }.encode())
+        )
+        assert(failedNan.text("error") != "")
+
+        verifiedZero := readJson(
+            drillInput(Json { resourceId: "r", outcome: "verified", rtoMinutes: "0" }.encode())
+        )
+        assertEq(verifiedZero.text("error"), "")
+        assertEq(verifiedZero.num("rtoMinutes"), 0)
+    }
+}

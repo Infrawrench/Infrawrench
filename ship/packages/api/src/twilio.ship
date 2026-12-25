@@ -1,0 +1,109 @@
+import { sqlQuery } from "std/sql"
+import { jsonValue } from "std/json"
+import { buildAad } from "std/crypto"
+import { utf8 } from "std/bytes"
+import { eprintln } from "std/io"
+import { encodeUrlComponent } from "std/url"
+import { len, replace, substring } from "std/str"
+import { ApiServices } from "./types"
+import { findRow, openSecret } from "./found"
+import { accepted, request } from "./outbound"
+
+// Texts and phone calls to the people an organization lists for paging.
+
+export struct Paged {
+    recipients: number
+    attempted: number
+    succeeded: number
+    problem: string
+}
+
+func unsent(problem: string) Paged { return Paged { recipients: 0, attempted: 0, succeeded: 0, problem } }
+
+func escapeXml(text: string) string { return replace(replace(replace(replace(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"), "\"", "&quot;") }
+
+// Text and call everyone listed, each in the ways they agreed to.
+export func pageEveryone(services: ApiServices, orgId: string, text: string, voice: bool) Paged { return page(services, orgId, text, voice, false) }
+
+// Whether the settings work can be tried before paging is switched on.
+export func tryPaging(services: ApiServices, orgId: string, text: string) Paged { return page(services, orgId, text, true, true) }
+
+func page(services: ApiServices, orgId: string, text: string, voice: bool, evenOff: bool) Paged {
+    found := findRow(services.db, "SELECT * FROM twilio_settings WHERE organization_id = $1", [jsonValue(orgId)])
+    if found.problem != "" { return unsent(found.problem) }
+    row := found.row
+    if !row.present() { return unsent("Twilio paging is not configured") }
+    if !evenOff && !row.flag("enabled") && row.num("enabled") != 1 { return unsent("Twilio paging is switched off") }
+    sid := openSecret(row.text("encrypted_account_sid"), row.text("account_sid_iv"), services.encryptionKey, buildAad("twilio", orgId, "accountSid"))
+    token := openSecret(row.text("encrypted_auth_token"), row.text("auth_token_iv"), services.encryptionKey, buildAad("twilio", orgId, "authToken"))
+    sender := row.text("from_number")
+    if sid.problem != "" || token.problem != "" || sid.text == "" || token.text == "" || sender == "" { return unsent("Twilio credentials are missing or unreadable") }
+    var out = unsent("")
+    send := (kind: string, to: string, field: string, value: string) => {
+        reply := request(
+            services, "POST", "https://api.twilio.com/2010-04-01/Accounts/" + encodeUrlComponent(sid.text) + "/" + kind + ".json",
+            Json { Authorization: "Basic " + utf8(sid.text + ":" + token.text).base64(), "Content-Type": "application/x-www-form-urlencoded" },
+            "To=" + encodeUrlComponent(to) + "&From=" + encodeUrlComponent(sender) + "&" + field + "=" + encodeUrlComponent(value)
+        )
+        out.attempted = out.attempted + 1
+        if accepted(reply) {
+            out.succeeded = out.succeeded + 1
+        } else {
+            // Only the end of the number, as logs are read by more people.
+            eprintln("Twilio " + kind + " to …" + substring(to, len(to) - 4, len(to)) + ": HTTP " + reply.num("status"))
+        }
+    }
+    said := "<Say voice=\"alice\">" + escapeXml(text) + "</Say>"
+    match sqlQuery(services.db, "SELECT phone_number, sms, voice FROM twilio_recipients WHERE organization_id = $1 ORDER BY created_at", [jsonValue(orgId)]) {
+        err(e) => { out.problem = e.message },
+        ok(people) => {
+            for person in people {
+                out.recipients = out.recipients + 1
+                if person.flag("sms") || person.num("sms") == 1 { send("Messages", person.text("phone_number"), "Body", text) }
+                if voice && (person.flag("voice") || person.num("voice") == 1) {
+                    send("Calls", person.text("phone_number"), "Twiml", "<Response>" + said + "<Pause length=\"1\"/>" + said + "</Response>")
+                }
+            }
+        },
+    }
+    return out
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { contains } from "std/str"
+    import { encrypt, generateKey } from "std/crypto"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func people_are_paged_only_in_the_ways_they_agreed_to() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        var asked: string[] = []
+        services := ApiServices {
+            db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "",
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                asked.push(req.text("url") + " " + req.text("body"))
+                return Json { status: contains(req.text("url"), "Calls") ? 500 : 201, body: "{}" }
+            } } },
+            nowSec: () => 1767600000
+        }
+        assertEq(pageEveryone(services, "o", "Hi", true).problem, "Twilio paging is not configured")
+        sid := match encrypt("AC1", key, buildAad("twilio", "o", "accountSid")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        token := match encrypt("t", key, buildAad("twilio", "o", "authToken")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO twilio_settings (organization_id, enabled, from_number, encrypted_account_sid, account_sid_iv, encrypted_auth_token, auth_token_iv) VALUES ('o', TRUE, '+15550000', '" + sid.ciphertext + "', '" + sid.iv + "', '" + token.ciphertext + "', '" + token.iv + "')",
+            "INSERT INTO twilio_recipients (id, organization_id, display_name, phone_number, sms, voice) VALUES ('a', 'o', 'A', '+15551111', TRUE, TRUE), ('b', 'o', 'B', '+15552222', TRUE, FALSE)"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        paged := pageEveryone(services, "o", "Disk < 5%", true)
+        assertEq(paged.recipients, 2)
+        assertEq(paged.attempted, 3)
+        assertEq(paged.succeeded, 2)
+        assert(contains(asked[1], "/Accounts/AC1/Calls.json") && contains(asked[1], "%26lt%3B"), asked[1])
+    }
+}

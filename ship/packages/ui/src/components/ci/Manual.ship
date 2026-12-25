@@ -1,0 +1,139 @@
+import { prepareRun } from "./manualInputs"
+import { jsonField, jsonFieldKind, jsonSubArray, jsonSet, jsonStrings } from "std/json"
+import { trim } from "std/str"
+import { setText } from "../services/form"
+import { inputStyle, labelStyle, primary, secondary } from "../settings/styles"
+import { orgRequest } from "../organization"
+import { Issue, subtitle } from "./Common"
+
+func initial(input: string, values: string) string {
+    name := jsonField(input,"name")
+    if jsonFieldKind(values,name) == "string" { return jsonField(values,name) }
+    if jsonFieldKind(input,"default") == "string" { return jsonField(input,"default") }
+    return jsonField(input,"type") == "boolean" ? "false" : ""
+}
+
+func Parameter(spec: string, values: string, problems: string, busy: bool,
+    update: (name: string, value: string) => void, submit: () => void) {
+    name := jsonField(spec,"name")
+    kind := jsonField(spec,"type")
+    value := initial(spec,values)
+    id := "ci-input-" + name
+    issue := jsonField(problems,name)
+    label := name + (jsonField(spec,"required") == "true" ? " (required)" : "")
+    return (
+        <div class="flex flex-col shrink-0">
+            {kind == "boolean" ? (
+                <label class="flex items-center gap-2 text-sm text-on-surface">
+                    <input type="checkbox" id={id} ariaLabel={label} disabled={busy} checked={value == "true"}
+                        onChange={(v: bool) => { update(name,v ? "true" : "false") }} />
+                    <span class="font-mono">{name}</span>
+                </label>
+            ) : (
+                <div class="flex flex-col">
+                    <label htmlFor={id} class={labelStyle() + " flex items-center gap-1"}>
+                        <span class="font-mono">{name}</span>
+                        {jsonField(spec,"required") == "true" ? <span class="text-on-surface-faint">(required)</span> : null}
+                    </label>
+                    {kind == "choice" ? (
+                        <select class={inputStyle()} id={id} ariaLabel={label} value={value} disabled={busy} ariaInvalid={issue != ""}
+                            onChange={(v: string) => { update(name,v) }}>
+                            {jsonFieldKind(spec,"default") != "string" ? <option value="">None</option> : null}
+                            {jsonStrings(jsonField(spec,"options")).map((choice) => (<option value={choice}>{choice}</option>))}
+                        </select>
+                    ) : kind == "number" ? (
+                        <input class={inputStyle()} id={id} ariaLabel={label} inputMode="decimal" disabled={busy} ariaInvalid={issue != ""}
+                            value={value} onInput={(v: string) => { update(name,v) }} autoComplete="off" onSubmit={submit} />
+                    ) : (
+                        <textarea class={inputStyle() + " font-mono"} rows={2} id={id} ariaLabel={label} disabled={busy}
+                            ariaInvalid={issue != ""} value={value} spellCheck="false" onInput={(v: string) => { update(name,v) }} />
+                    )}
+                </div>
+            )}
+            {jsonField(spec,"description") != "" ? <p class="mt-1 text-xs text-on-surface-faint whitespace-normal">{jsonField(spec,"description")}</p> : null}
+            {issue != "" ? <p role="alert" class="mt-1 text-xs text-danger">{issue}</p> : null}
+        </div>
+    )
+}
+
+export func ManualDialog(org: string, token: string, instance: string, target: string, busy: bool,
+    changeBusy: (v: bool) => void, finish: (data: string) => void) {
+    var current = ""
+    var values = "{}"
+    var branch = ""
+    var problems = ""
+    var issue = ""
+    var submit = false
+    repo := jsonField(target,"repo")
+    pipeline := jsonField(target,"pipeline")
+    base := jsonField(repo,"defaultBranch")
+    if current != instance {
+        current = instance
+        branch = base
+        values = "{}"
+        problems = ""
+        issue = ""
+        submit = false
+    }
+    chosenBranch := trim(branch)
+    if submit {
+        submit = false
+        if !busy {
+            changeBusy(true)
+            issue = ""
+            given := values
+            spawn (() => {
+                check := prepareRun(repo,pipeline,chosenBranch,given)
+                if current != instance { return }
+                problems = jsonField(check,"issues")
+                issue = jsonField(check,"error")
+                if jsonFieldKind(check,"body") != "object" {
+                    if chosenBranch == "" { issue = "A branch is required." }
+                    changeBusy(false)
+                    return
+                }
+                result := orgRequest(org,token,"POST","/ci/runs",jsonField(check,"body"))
+                if current != instance { return }
+                if jsonField(result,"id") != "" {
+                    finish(setText("{}","run",jsonField(result,"id")))
+                } else {
+                    issue = jsonField(result,"error") == "" ? "Could not start the run" : jsonField(result,"error")
+                    changeBusy(false)
+                }
+            })()
+        }
+    }
+    return (
+        <div class="flex max-h-88/100 w-[560px] max-w-94/100 flex-col overflow-hidden rounded-xl border border-border-strong bg-surface-raised shadow-2xl">
+            <div class="flex items-center justify-between gap-4 border-b border-border px-5 py-3.5 shrink-0">
+                <div class="min-w-0 flex flex-col">
+                    <h2 class={subtitle() + " truncate"}>{"Run " + jsonField(pipeline,"name")}</h2>
+                    <p class="truncate font-mono text-[11px] text-on-surface-faint">{jsonField(repo,"repoFullName") + " · " + jsonField(pipeline,"file")}</p>
+                </div>
+                <button class="rounded-md p-1 text-on-surface-muted hover:bg-surface-overlay hover:text-on-surface" ariaLabel="Close" disabled={busy}
+                    onClick={() => { if !busy { finish("") } }}><icon name="x" class="size-4" /></button>
+            </div>
+            <div class="min-h-0 flex flex-col gap-4 overflow-y-auto px-5 py-4">
+                <div class="flex flex-col shrink-0">
+                    <label htmlFor="ci-branch" class={labelStyle()}>Branch</label>
+                    <input class={inputStyle() + " font-mono"} ariaLabel="Branch" id="ci-branch" disabled={busy} value={branch}
+                        onInput={(v: string) => { branch = v }} autoComplete="off" spellCheck="false" onSubmit={() => { submit = true }} />
+                    {chosenBranch != "" && chosenBranch != base ? (
+                        <p class="mt-1 text-xs text-on-surface-faint whitespace-normal">{"The inputs below are " + base + "'s. The run checks them against " + chosenBranch + "'s own pipeline file."}</p>
+                    ) : null}
+                </div>
+                {jsonSubArray(pipeline,"inputs").map((spec) => (
+                    <Parameter spec={spec} values={values} problems={problems} busy={busy} update={(name: string, v: string) => {
+                        values = setText(values,name,v)
+                        if problems != "" { problems = setText(problems,name,"") }
+                    }} submit={() => { submit = true }} />
+                ))}
+            </div>
+            <div class="flex items-center justify-end gap-2 border-t border-border px-5 py-3 shrink-0">
+                <p role="alert" class="mr-auto flex-1 min-w-0 text-xs text-danger whitespace-normal">{issue}</p>
+                <button class={secondary()} disabled={busy} onClick={() => { if !busy { finish("") } }}>Cancel</button>
+                <button class={primary()} disabled={busy} onClick={() => { submit = true }}>{busy ? "Starting…" : "Start run"}</button>
+            </div>
+        </div>
+    )
+}

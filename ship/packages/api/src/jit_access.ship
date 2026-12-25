@@ -1,0 +1,598 @@
+import { Dict, dict, includes } from "std/collections"
+import { uuid } from "std/crypto"
+import { HttpReply, httpJson } from "std/http"
+import { jsonValue } from "std/json"
+import { max, min } from "std/math"
+import { SqlDb } from "std/sql"
+import { join, substring, trim } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { ClientReply, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices, Principal, Route, RouteContext, jsonError, paramOf } from "./types"
+import { askForJit, cameFrom, closeJit, tellRequester } from "./approvals"
+import { currentMillis, hasPermission, jsonColumn, recordAuditEvent, stringsOf, timeOrNull } from "./auth"
+import { callerName } from "./break_glass"
+import { onCallNow } from "./deliver"
+import { broken, findRow, findRows, refusal } from "./found"
+import { firstOf, flagIssue, listIssue, objectIssue, textIssue, wholeIssue } from "./first_issue"
+import { askProvider, audit, grantAccess, jitSupport, revokeAccess } from "./jit"
+import { getDomainRecord } from "./store"
+import { isTrue, roleOfMember } from "./team"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+
+// Provider roles lent for a while, under policies an admin writes. A policy
+// says who may ask and who may agree: people, roles, or whoever is on call.
+
+const LEAST_MINUTES = 5
+const MOST_MINUTES = 720
+const LEASE_MS = 300000
+const STATUSES = ["pending", "timed_out", "denied", "cancelled", "granting", "active", "grant_failed", "revoking", "revoked", "revoke_failed"]
+const HOLDING = "('granting', 'active', 'revoking', 'revoke_failed')"
+const DECIDED = "This request has already been decided or has timed out."
+const NOT_APPROVER = "You are not one of this policy's approvers."
+const OWN_REQUEST = "You cannot decide your own request. Cancel it instead, or ask another approver."
+
+func none() Json { return jsonValue(null) }
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : none() }
+
+func coded(status: number, message: string, code: string) HttpReply { return httpJson(status, Json { error: message, code }, Json {}) }
+
+func millisIn(row: Json, column: string) number { return isoMillis(timeOrNull(row, column).asText()) }
+
+// Who may do what --------------------------------------------------------------
+
+func rowOf(db: SqlDb, table: string, orgId: string, id: string) Json {
+    return findRow(db, "SELECT * FROM " + table + " WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)]).row
+}
+
+func policyRow(db: SqlDb, orgId: string, id: string) Json { return rowOf(db, "jit_access_policies", orgId, id) }
+
+func listIn(row: Json, column: string) string[] { return stringsOf(jsonColumn(row, column)) }
+
+func openIncident(db: SqlDb, orgId: string) string {
+    return findRow(db, "SELECT id FROM incidents WHERE organization_id = $1 AND status = 'open' ORDER BY started_at DESC LIMIT 1", [jsonValue(orgId)]).row.text("id")
+}
+
+struct View {
+    policy: Json
+    approver: bool
+    // The open incident that lets approvers agree to their own requests, or "".
+    incident: string
+}
+
+func viewFor(services: ApiServices, orgId: string, policyId: string, userId: string) View {
+    policy := policyId != "" ? policyRow(services.db, orgId, policyId) : Json {}
+    if userId == "" || !policy.present() || !isTrue(policy, "enabled") { return View { policy, approver: false, incident: "" } }
+    role := roleOfMember(services, orgId, userId).text("id")
+    var approver = includes(listIn(policy, "approver_user_ids"), userId) || (role != "" && includes(listIn(policy, "approver_role_ids"), role))
+    for id in listIn(policy, "approver_on_call_schedule_ids") { if !approver && onCallNow(services, orgId, id) == userId { approver = true } }
+    return View { policy, approver, incident: isTrue(policy, "allow_self_approval_during_incident") ? openIncident(services.db, orgId) : "" }
+}
+
+// Whether someone may end a grant early: its holder, an approver or an admin.
+export func mayEndGrant(services: ApiServices, orgId: string, policyId: string, holderId: string, who: Principal) bool {
+    return (who.userId != "" && who.userId == holderId) || hasPermission(who, "org:settings:write") || viewFor(services, orgId, policyId, who.userId).approver
+}
+
+func mayAsk(services: ApiServices, orgId: string, policy: Json, userId: string) bool {
+    if !isTrue(policy, "enabled") { return false }
+    people := listIn(policy, "requester_user_ids")
+    roles := listIn(policy, "requester_role_ids")
+    if people.length == 0 && roles.length == 0 { return true }
+    if includes(people, userId) { return true }
+    role := roleOfMember(services, orgId, userId).text("id")
+    return role != "" && includes(roles, role)
+}
+
+// Why someone may not decide a request, or "".
+func refusedTo(view: View, row: Json, userId: string, approve: bool) string {
+    if !view.approver { return "not_approver" }
+    if row.text("user_id") != userId { return "" }
+    if approve && view.incident != "" { return isTrue(row, "principal_matched") ? "" : "self_approval_unmatched_principal" }
+    return "self_approval"
+}
+
+func reasonFor(code: string) string {
+    if code == "not_approver" { return NOT_APPROVER }
+    return code == "self_approval" ? OWN_REQUEST : "Self-approval during an incident only covers your own principal, and this request names another."
+}
+
+func headroomOf(view: View, row: Json) number {
+    return view.policy.present() ? max(0, view.policy.num("max_duration_minutes") - row.num("duration_minutes") - row.num("extended_minutes")) : 0
+}
+
+// Provider side ------------------------------------------------------------------
+
+func labelsOf(decl: Json) Json {
+    if !decl.present() { return none() }
+    var out = Json { scopeLabel: decl.text("scopeLabel"), roleLabel: decl.text("roleLabel"), principalLabel: decl.text("principalLabel"), providerEnforcedExpiry: decl.flag("providerEnforcedExpiry"), principalPicker: decl.flag("principalPicker") }
+    if decl.text("description") != "" { out = out.set("description", decl.get("description")) }
+    return out
+}
+
+func asked(reply: ClientReply) HttpReply { return replyOk(reply) ? httpJson(200, replyJson(reply), Json {}) : coded(502, replyError(reply), "provider_error") }
+
+// Policies ------------------------------------------------------------------------
+
+func policyWire(services: ApiServices, orgId: string, row: Json, who: Principal | null) Json {
+    decl := jitSupport(services, row.text("plugin_id"))
+    name := findRow(services.db, "SELECT display_name FROM accounts WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), row.get("account_id")]).row
+    out := Json {
+        id: row.text("id"), name: row.text("name"), description: row.get("description"), enabled: isTrue(row, "enabled"), accountId: row.text("account_id"), accountName: name.present() ? name.get("display_name") : none(), pluginId: row.text("plugin_id"),
+        targets: jsonColumn(row, "targets"), maxDurationMinutes: row.num("max_duration_minutes"), defaultDurationMinutes: row.num("default_duration_minutes"), requestTimeoutMinutes: row.num("request_timeout_minutes"),
+        requesterUserIds: listIn(row, "requester_user_ids"), requesterRoleIds: listIn(row, "requester_role_ids"), approverUserIds: listIn(row, "approver_user_ids"), approverRoleIds: listIn(row, "approver_role_ids"),
+        approverOnCallScheduleIds: listIn(row, "approver_on_call_schedule_ids"), allowSelfApprovalDuringIncident: isTrue(row, "allow_self_approval_during_incident"), requireReason: isTrue(row, "require_reason"), requireTicket: isTrue(row, "require_ticket"),
+        createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at"), labels: labelsOf(decl)
+    }
+    return match who {
+        person: Principal => person.userId == "" ? out : out.set("canRequest", jsonValue(decl.present() && hasPermission(person, "access:request") && mayAsk(services, orgId, row, person.userId))),
+        _ => out,
+    }
+}
+
+func neededWhole(value: Json, least: number, most: number) string { return value.exists() ? wholeIssue(value, least, most) : "Required" }
+
+func policyIssue(body: Json) string {
+    lists := ["requesterUserIds", "requesterRoleIds", "approverUserIds", "approverRoleIds", "approverOnCallScheduleIds"]
+    var known = ["name", "description", "enabled", "accountId", "targets", "maxDurationMinutes", "defaultDurationMinutes", "requestTimeoutMinutes", "allowSelfApprovalDuringIncident", "requireReason", "requireTicket"]
+    for name in lists { known.push(name) }
+    shape := objectIssue(body, known)
+    if shape != "" { return shape }
+    name := body.get("name")
+    description := body.get("description")
+    var issues = [
+        textIssue(name.kind() == "string" ? jsonValue(trim(name.asText())) : name, true, 1, 120),
+        !description.present() ? "" : description.kind() == "string" ? textIssue(description, false, 0, 1000) : "Expected string | null, got " + description.encode(),
+        flagIssue(body.get("enabled")),
+        textIssue(body.get("accountId"), true, 1, 0),
+        listIssue(body.get("targets"), 0)
+    ]
+    for target in body.rows("targets") {
+        wrong := objectIssue(target, ["scopeId", "scopeName", "roleId", "roleName"])
+        issues.push(wrong)
+        if wrong == "" { issues.push(firstOf([textIssue(target.get("scopeId"), true, 1, 1224), textIssue(target.get("scopeName"), true, 0, 300), textIssue(target.get("roleId"), true, 1, 1224), textIssue(target.get("roleName"), true, 0, 300)])) }
+    }
+    issues.push(listIssue(body.get("targets"), 1))
+    if body.rows("targets").length > 50 { issues.push("Array must contain at most 50 element(s)") }
+    issues.push(neededWhole(body.get("maxDurationMinutes"), LEAST_MINUTES, MOST_MINUTES))
+    issues.push(wholeIssue(body.get("defaultDurationMinutes"), LEAST_MINUTES, MOST_MINUTES))
+    issues.push(wholeIssue(body.get("requestTimeoutMinutes"), 5, 1440))
+    for key in lists {
+        held := body.get(key)
+        if !held.exists() { continue }
+        issues.push(listIssue(held, 0))
+        items := held.kind() == "array" ? held.list() : []
+        for item in items { issues.push(textIssue(item, true, 1, 200)) }
+        if items.length > 200 { issues.push("Array must contain at most 200 element(s)") }
+    }
+    for key in ["allowSelfApprovalDuringIncident", "requireReason", "requireTicket"] { issues.push(flagIssue(body.get(key))) }
+    return firstOf(issues)
+}
+
+func idsOf(value: Json) string[] {
+    var out: string[] = []
+    for one in stringsOf(value) { if trim(one) != "" && !includes(out, trim(one)) { out.push(trim(one)) } }
+    return out
+}
+
+func writePolicy(ctx: RouteContext, id: string) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson.exists() ? ctx.bodyJson : none()
+    wrong := policyIssue(body)
+    if wrong != "" { return jsonError(400, wrong) }
+    account := findRow(ctx.db, "SELECT id, plugin_id FROM accounts WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL", [jsonValue(orgId), body.get("accountId")]).row
+    if !account.present() { return jsonError(400, "No such account in this organization.") }
+    if !jitSupport(ctx.services, account.text("plugin_id")).present() { return jsonError(400, "That account's provider does not support just-in-time access.") }
+    var targets: Json[] = []
+    var said: string[] = []
+    var twice = false
+    var blank = false
+    seen := dict<bool>()
+    for target in body.rows("targets") {
+        scopeId := trim(target.text("scopeId"))
+        roleId := trim(target.text("roleId"))
+        scopeName := trim(target.text("scopeName")) != "" ? trim(target.text("scopeName")) : scopeId
+        roleName := trim(target.text("roleName")) != "" ? trim(target.text("roleName")) : roleId
+        if scopeId == "" || roleId == "" { blank = true }
+        key := jsonValue([scopeId, roleId]).encode()
+        if seen.has(key) { twice = true }
+        seen.put(key, true)
+        targets.push(Json { scopeId, scopeName, roleId, roleName })
+        said.push(roleName + " on " + scopeName)
+    }
+    if blank { return jsonError(400, "Pick at least one scope and role people may ask for.") }
+    if twice { return jsonError(400, "Each scope and role pair may appear only once.") }
+    approvers := idsOf(body.get("approverUserIds"))
+    approverRoles := idsOf(body.get("approverRoleIds"))
+    rotas := idsOf(body.get("approverOnCallScheduleIds"))
+    if approvers.length + approverRoles.length + rotas.length == 0 { return jsonError(400, "Name at least one approver: a member, a role, or an on-call rotation.") }
+    most := body.num("maxDurationMinutes")
+    usual := body.get("defaultDurationMinutes").exists() ? body.num("defaultDurationMinutes") : min(60, most)
+    if usual > most { return jsonError(400, "The default duration cannot be longer than the maximum.") }
+    flagOr := (key: string, fallback: bool) => jsonValue(body.get(key).exists() ? body.flag(key) : fallback)
+    list := (items: string[]) => jsonValue(jsonValue(items).encode())
+    values := Json {
+        name: trim(body.text("name")), description: orNull(trim(body.text("description"))), enabled: flagOr("enabled", true), account_id: account.text("id"), plugin_id: account.text("plugin_id"), targets: jsonValue(targets).encode(),
+        max_duration_minutes: most, default_duration_minutes: usual, request_timeout_minutes: body.get("requestTimeoutMinutes").exists() ? body.num("requestTimeoutMinutes") : 60,
+        requester_user_ids: list(idsOf(body.get("requesterUserIds"))), requester_role_ids: list(idsOf(body.get("requesterRoleIds"))), approver_user_ids: list(approvers), approver_role_ids: list(approverRoles), approver_on_call_schedule_ids: list(rotas),
+        allow_self_approval_during_incident: flagOr("allowSelfApprovalDuringIncident", false), require_reason: flagOr("requireReason", true), require_ticket: flagOr("requireTicket", false)
+    }
+    policyId := id != "" ? id : uuid()
+    var args = [jsonValue(orgId), jsonValue(policyId), jsonValue(isoFromMillis(currentMillis(ctx.services)))]
+    var marks: string[] = []
+    var sets: string[] = []
+    for key in values.keys() {
+        args.push(values.get(key))
+        marks.push("$" + args.length)
+        sets.push(key + " = $" + args.length)
+    }
+    var sql = "UPDATE jit_access_policies SET " + join(sets, ", ") + ", updated_at = $3 WHERE organization_id = $1 AND id = $2 RETURNING *"
+    if id == "" {
+        args.push(orNull(ctx.principal.userId))
+        sql = "INSERT INTO jit_access_policies (organization_id, id, created_at, updated_at, " + join(values.keys(), ", ") + ", created_by_user_id) VALUES ($1, $2, $3, $3, " + join(marks, ", ") + ", $" + args.length + ") RETURNING *"
+    }
+    saved := findRow(ctx.db, sql, args)
+    if saved.problem != "" { return refusal(broken("[jit-access]", saved.problem)) }
+    if !saved.row.present() { return jsonError(404, "Not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, id != "" ? "jit_access.policy.update" : "jit_access.policy.create", "jit-access-policy", policyId, Json {
+        name: saved.row.text("name"), accountId: saved.row.text("account_id"), targets: said, maxDurationMinutes: most, approverUserIds: approvers, approverRoleIds: approverRoles, approverOnCallScheduleIds: rotas,
+        allowSelfApprovalDuringIncident: isTrue(saved.row, "allow_self_approval_during_incident"), enabled: isTrue(saved.row, "enabled")
+    })
+    return httpJson(id != "" ? 200 : 201, policyWire(ctx.services, orgId, saved.row, null), Json {})
+}
+
+func deletePolicy(ctx: RouteContext) HttpReply {
+    gone := findRow(ctx.db, "DELETE FROM jit_access_policies WHERE organization_id = $1 AND id = $2 RETURNING id, name, account_id", [jsonValue(paramOf(ctx, "orgId")), jsonValue(paramOf(ctx, "policyId"))])
+    if gone.problem != "" { return refusal(broken("[jit-access]", gone.problem)) }
+    if !gone.row.present() { return jsonError(404, "Not found") }
+    recordAuditEvent(ctx.services, paramOf(ctx, "orgId"), ctx.principal, "jit_access.policy.delete", "jit-access-policy", gone.row.text("id"), Json { name: gone.row.text("name"), accountId: gone.row.text("account_id") })
+    return httpJson(200, Json { ok: true }, Json {})
+}
+
+func listPolicies(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    rows := findRows(ctx.db, "SELECT * FROM jit_access_policies WHERE organization_id = $1 ORDER BY name", [jsonValue(orgId)])
+    if rows.problem != "" { return refusal(broken("[jit-access]", rows.problem)) }
+    var out: Json[] = []
+    for row in rows.rows { out.push(policyWire(ctx.services, orgId, row, ctx.principal)) }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+func listAccounts(ctx: RouteContext) HttpReply {
+    rows := findRows(ctx.db, "SELECT id, display_name, plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY display_name", [jsonValue(paramOf(ctx, "orgId"))])
+    if rows.problem != "" { return refusal(broken("[jit-access]", rows.problem)) }
+    var out: Json[] = []
+    for row in rows.rows {
+        decl := jitSupport(ctx.services, row.text("plugin_id"))
+        if decl.present() { out.push(Json { id: row.text("id"), displayName: row.text("display_name"), pluginId: row.text("plugin_id"), labels: labelsOf(decl) }) }
+    }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+struct Allowed {
+    policy: Json
+    decl: Json
+    reply: HttpReply | null
+}
+
+// The policy, if this person may ask under it.
+func allowedPolicy(ctx: RouteContext, id: string) Allowed {
+    orgId := paramOf(ctx, "orgId")
+    no := (reply: HttpReply) => Allowed { policy: Json {}, decl: none(), reply }
+    if ctx.principal.userId == "" { return no(jsonError(401, "Unauthorized")) }
+    policy := policyRow(ctx.db, orgId, id)
+    if !policy.present() { return no(jsonError(404, "No such policy.")) }
+    decl := jitSupport(ctx.services, policy.text("plugin_id"))
+    if !decl.present() { return no(jsonError(400, "This policy's provider no longer supports just-in-time access.")) }
+    if !mayAsk(ctx.services, orgId, policy, ctx.principal.userId) { return no(coded(403, isTrue(policy, "enabled") ? "This policy does not let you request access." : "This policy is turned off.", "not_requester")) }
+    return Allowed { policy, decl, reply: null }
+}
+
+func emailOf(ctx: RouteContext) string { return findRow(ctx.db, "SELECT email FROM users WHERE id = $1", [jsonValue(ctx.principal.userId)]).row.text("email") }
+
+func ownPrincipal(ctx: RouteContext) HttpReply {
+    allowed := allowedPolicy(ctx, paramOf(ctx, "policyId"))
+    if allowed.reply != null { return allowed.reply }
+    email := emailOf(ctx)
+    var principal = none()
+    if email != "" {
+        found := askProvider(ctx.services, paramOf(ctx, "orgId"), allowed.policy.text("account_id"), "resolveJitPrincipal", [Json { email, name: orNull(callerName(ctx)) }])
+        if !replyOk(found) { return asked(found) }
+        if replyJson(found).text("id") != "" { principal = replyJson(found) }
+    }
+    return httpJson(200, Json { principal, canPick: allowed.decl.flag("principalPicker"), labels: labelsOf(allowed.decl) }, Json {})
+}
+
+func pickable(ctx: RouteContext) HttpReply {
+    allowed := allowedPolicy(ctx, paramOf(ctx, "policyId"))
+    if allowed.reply != null { return allowed.reply }
+    var out: Json[] = []
+    if allowed.decl.flag("principalPicker") {
+        listed := askProvider(ctx.services, paramOf(ctx, "orgId"), allowed.policy.text("account_id"), "listJitPrincipals", [jsonValue(substring(ctx.req.queryParam("q"), 0, 200))])
+        if !replyOk(listed) { return asked(listed) }
+        for one in replyJson(listed).list() { if out.length < 100 { out.push(one) } }
+    }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+// Requests ------------------------------------------------------------------------
+
+func requestWire(row: Json, who: Principal, view: View, now: number) Json {
+    status := row.text("status")
+    mine := row.text("user_id") == who.userId
+    mayApprove := refusedTo(view, row, who.userId, true) == ""
+    return Json {
+        id: row.text("id"), policyId: row.get("policy_id"), policyName: row.get("policy_name"), accountId: row.text("account_id"), accountName: row.get("account_name"), pluginId: row.text("plugin_id"), scopeId: row.text("scope_id"), scopeName: row.text("scope_name"),
+        roleId: row.text("role_id"), roleName: row.text("role_name"), userId: row.text("user_id"), userName: row.get("user_name"), principalId: row.text("principal_id"), principalName: row.text("principal_name"), principalKind: row.text("principal_kind") == "group" ? "group" : "user",
+        principalMatched: isTrue(row, "principal_matched"), reason: row.text("reason"), ticket: row.get("ticket"), durationMinutes: row.num("duration_minutes"), status, requestExpiresAt: timeOrNull(row, "request_expires_at"), decidedAt: timeOrNull(row, "decided_at"),
+        decidedByUserId: row.get("decided_by_user_id"), decidedByName: row.get("decided_by_name"), decisionNote: row.get("decision_note"), selfApproved: isTrue(row, "self_approved"), incidentId: row.get("incident_id"), grantedAt: timeOrNull(row, "granted_at"),
+        grantExpiresAt: timeOrNull(row, "grant_expires_at"), preexisting: isTrue(row, "preexisting"), extendedMinutes: row.num("extended_minutes"), endedAt: timeOrNull(row, "ended_at"), endedByName: row.get("ended_by_name"), endReason: row.get("end_reason"),
+        lastError: row.get("last_error"), revokeAttempts: row.num("revoke_attempts"), createdAt: timeOrNull(row, "created_at"),
+        canDecide: status == "pending" && millisIn(row, "request_expires_at") > now && mayApprove,
+        canCancel: status == "pending" && mine,
+        canExtend: status == "active" && !isTrue(row, "preexisting") && headroomOf(view, row) > 0 && view.approver && (!mine || mayApprove),
+        canRevoke: (status == "active" || status == "revoke_failed") && (mine || view.approver || hasPermission(who, "org:settings:write"))
+    }
+}
+
+func listRequests(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    if ctx.principal.userId == "" { return jsonError(401, "Unauthorized") }
+    status := ctx.req.queryParam("status")
+    if status != "" && !includes(STATUSES, status) { return jsonError(400, "status must be one of: " + join(STATUSES, ", ")) }
+    var where = "organization_id = $1"
+    var args = [jsonValue(orgId)]
+    if status != "" {
+        args.push(jsonValue(status))
+        where = where + " AND status = $" + args.length
+    }
+    if ctx.req.queryParam("holding") == "1" { where = where + " AND status IN " + HOLDING }
+    if ctx.req.queryParam("mine") == "1" {
+        args.push(jsonValue(ctx.principal.userId))
+        where = where + " AND user_id = $" + args.length
+    }
+    rows := findRows(ctx.db, "SELECT * FROM jit_access_requests WHERE " + where + " ORDER BY created_at DESC LIMIT 100", args)
+    if rows.problem != "" { return refusal(broken("[jit-access]", rows.problem)) }
+    views := dict<View>()
+    nobody := View { policy: Json {}, approver: false, incident: "" }
+    var out: Json[] = []
+    for row in rows.rows {
+        id := row.text("policy_id")
+        if !views.has(id) { views.put(id, viewFor(ctx.services, orgId, id, ctx.principal.userId)) }
+        out.push(requestWire(row, ctx.principal, views.getOr(id, nobody), currentMillis(ctx.services)))
+    }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+struct Known {
+    row: Json
+    view: View
+    reply: HttpReply | null
+}
+
+func requestOf(ctx: RouteContext) Known {
+    orgId := paramOf(ctx, "orgId")
+    nobody := View { policy: Json {}, approver: false, incident: "" }
+    if ctx.principal.userId == "" { return Known { row: Json {}, view: nobody, reply: jsonError(401, "Unauthorized") } }
+    row := rowOf(ctx.db, "jit_access_requests", orgId, paramOf(ctx, "requestId"))
+    if !row.present() { return Known { row, view: nobody, reply: jsonError(404, "Not found") } }
+    return Known { row, view: viewFor(ctx.services, orgId, row.text("policy_id"), ctx.principal.userId), reply: null }
+}
+
+func shown(ctx: RouteContext, view: View, status: number, id: string) HttpReply {
+    return httpJson(status, requestWire(rowOf(ctx.db, "jit_access_requests", paramOf(ctx, "orgId"), id), ctx.principal, view, currentMillis(ctx.services)), Json {})
+}
+
+func recordOf(ctx: RouteContext, id: string) Json { return getDomainRecord(ctx.db, "jit_access_requests", paramOf(ctx, "orgId"), id) }
+
+func create(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    if ctx.principal.userId == "" { return jsonError(401, "Unauthorized") }
+    body := ctx.bodyJson.exists() ? ctx.bodyJson : none()
+    wrong := firstOf([
+        objectIssue(body, ["policyId", "scopeId", "roleId", "durationMinutes", "reason", "ticket", "principalId"]), textIssue(body.get("policyId"), true, 1, 0), textIssue(body.get("scopeId"), true, 1, 1224), textIssue(body.get("roleId"), true, 1, 1224),
+        neededWhole(body.get("durationMinutes"), LEAST_MINUTES, MOST_MINUTES), textIssue(body.get("reason"), true, 0, 2000), textIssue(body.get("ticket"), false, 0, 200), textIssue(body.get("principalId"), false, 1, 500)
+    ])
+    if wrong != "" { return jsonError(400, wrong) }
+    allowed := allowedPolicy(ctx, body.text("policyId"))
+    if allowed.reply != null { return allowed.reply }
+    policy := allowed.policy
+    var target = Json {}
+    for one in jsonColumn(policy, "targets").list() { if target.text("scopeId") == "" && one.text("scopeId") == body.text("scopeId") && one.text("roleId") == body.text("roleId") { target = one } }
+    if target.text("scopeId") == "" { return jsonError(400, "That scope and role are not in this policy.") }
+    minutes := body.num("durationMinutes")
+    if minutes > policy.num("max_duration_minutes") { return jsonError(400, "Duration must be between " + LEAST_MINUTES + " and " + policy.num("max_duration_minutes") + " minutes.") }
+    reason := trim(body.text("reason"))
+    if isTrue(policy, "require_reason") && reason.length < 10 { return jsonError(400, "Give a reason of at least 10 characters; an unexplained grant is not auditable.") }
+    ticket := trim(body.text("ticket"))
+    if isTrue(policy, "require_ticket") && ticket == "" { return jsonError(400, "This policy requires a ticket reference.") }
+
+    // Matched by the caller's own email, or picked from the provider's list.
+    // Never taken as typed: that would let anyone name somebody else.
+    email := emailOf(ctx)
+    name := callerName(ctx)
+    accountId := policy.text("account_id")
+    picks := allowed.decl.flag("principalPicker")
+    var principal = Json {}
+    if email != "" {
+        own := askProvider(ctx.services, orgId, accountId, "resolveJitPrincipal", [Json { email, name: orNull(name) }])
+        if !replyOk(own) { return asked(own) }
+        principal = replyJson(own)
+    }
+    wanted := body.text("principalId")
+    matched := principal.text("id") != "" && (wanted == "" || wanted == principal.text("id"))
+    if wanted != "" && !matched {
+        if !picks { return jsonError(400, "This provider does not let you pick a different principal.") }
+        listed := askProvider(ctx.services, orgId, accountId, "listJitPrincipals", [])
+        if !replyOk(listed) { return asked(listed) }
+        principal = Json {}
+        for one in replyJson(listed).list() { if one.text("id") == wanted { principal = one } }
+        if principal.text("id") == "" { return jsonError(400, "That principal is not one the provider lists.") }
+    }
+    if principal.text("id") == "" { return coded(400, "No " + allowed.decl.text("principalLabel") + " matches your email address." + (picks ? " Pick yours from the list instead." : ""), "no_principal") }
+
+    id := uuid()
+    now := currentMillis(ctx.services)
+    timeout := policy.num("request_timeout_minutes")
+    expiresAt := isoFromMillis(now + timeout * 60000)
+    account := findRow(ctx.db, "SELECT display_name FROM accounts WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(accountId)]).row
+    values := Json {
+        id, organization_id: orgId, policy_id: policy.text("id"), policy_name: policy.text("name"), account_id: accountId, account_name: orNull(account.text("display_name")), plugin_id: policy.text("plugin_id"), scope_id: target.text("scopeId"), scope_name: target.text("scopeName"),
+        role_id: target.text("roleId"), role_name: target.text("roleName"), user_id: ctx.principal.userId, user_name: orNull(name), user_email: orNull(email), principal_id: principal.text("id"), principal_name: principal.text("name"), principal_kind: principal.text("kind") == "group" ? "group" : "user",
+        principal_matched: matched, reason, ticket: orNull(ticket), duration_minutes: minutes, status: "pending", request_expires_at: expiresAt, next_action_at: expiresAt, created_at: isoFromMillis(now), updated_at: isoFromMillis(now)
+    }
+    var marks: string[] = []
+    var args: Json[] = []
+    for key in values.keys() {
+        args.push(values.get(key))
+        marks.push("$" + args.length)
+    }
+    // Two grants of the same role to the same principal would undo each other.
+    var twice = false
+    problem := together(ctx.db, (batch: Batch) => {
+        same := [jsonValue(orgId), jsonValue(accountId), target.get("scopeId"), target.get("roleId"), principal.get("id")]
+        takeTurn(batch, "jit:" + jsonValue(same).encode())
+        twice = rowsIn(batch, "SELECT id FROM jit_access_requests WHERE organization_id = $1 AND account_id = $2 AND scope_id = $3 AND role_id = $4 AND principal_id = $5 AND (status = 'pending' OR status IN " + HOLDING + ") LIMIT 1", same).length > 0
+        if !twice { changeIn(batch, "INSERT INTO jit_access_requests (" + join(values.keys(), ", ") + ") VALUES (" + join(marks, ", ") + ")", args) }
+    })
+    if problem != "" { return refusal(broken("[jit-access]", problem)) }
+    if twice { return coded(409, "There is already a pending or active request for this role and principal.", "duplicate") }
+    record := recordOf(ctx, id)
+    audit(ctx.services, orgId, ctx.principal, "requested", record, Json { via: cameFrom(ctx), policyId: policy.text("id"), durationMinutes: minutes, reason, ticket: orNull(ticket), principalMatched: matched })
+    _asked := spawn askForJit(ctx.services, orgId, record, timeout)
+    return shown(ctx, viewFor(ctx.services, orgId, policy.text("id"), ctx.principal.userId), 201, id)
+}
+
+func decide(ctx: RouteContext, approve: bool) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    if ctx.principal.userId == "" { return jsonError(401, "Unauthorized") }
+    body := ctx.bodyJson.present() ? ctx.bodyJson : Json {}
+    wrong := firstOf([objectIssue(body, ["note"]), textIssue(body.get("note"), false, 0, 1000)])
+    if wrong != "" { return jsonError(400, wrong) }
+    known := requestOf(ctx)
+    if known.reply != null { return known.reply }
+    row := known.row
+    code := refusedTo(known.view, row, ctx.principal.userId, approve)
+    if code != "" { return coded(403, reasonFor(code), code) }
+    now := currentMillis(ctx.services)
+    if row.text("status") != "pending" || millisIn(row, "request_expires_at") <= now { return jsonError(409, DECIDED) }
+    own := approve && row.text("user_id") == ctx.principal.userId
+    stamp := jsonValue(isoFromMillis(now))
+    // Approved is not granted: that is for the provider to say.
+    saved := findRow(
+        ctx.db,
+        "UPDATE jit_access_requests SET status = $2, decided_at = $3, decided_by_user_id = $4, decided_by_name = $5, decision_note = $6, self_approved = $7, incident_id = $8, next_action_at = $9, ended_at = $10, updated_at = $3 WHERE id = $1 AND status = 'pending' RETURNING id",
+        [row.get("id"), jsonValue(approve ? "granting" : "denied"), stamp, jsonValue(ctx.principal.userId), orNull(callerName(ctx)), orNull(trim(body.text("note"))), jsonValue(own), own ? orNull(known.view.incident) : none(), approve ? jsonValue(isoFromMillis(now + LEASE_MS)) : none(), approve ? none() : stamp]
+    )
+    if saved.problem != "" { return refusal(broken("[jit-access]", saved.problem)) }
+    if !saved.row.present() { return jsonError(409, DECIDED) }
+    id := row.text("id")
+    record := recordOf(ctx, id)
+    via := cameFrom(ctx)
+    audit(ctx.services, orgId, ctx.principal, approve ? "approved" : "denied", record, Json { via, note: record.get("decisionNote"), selfApproved: own, incidentId: record.get("incidentId"), durationMinutes: record.num("durationMinutes") })
+    _closed := spawn closeJit(ctx.services, orgId, record, approve ? "approved" : "denied", via)
+    final := approve ? grantAccess(ctx.services, orgId, id) : record
+    status := final.text("status")
+    _told := spawn tellRequester(ctx.services, orgId, final, !approve ? "denied" : status == "active" ? "granted" : status == "granting" ? "approved, granting" : "approved, but the grant failed")
+    return shown(ctx, known.view, 200, id)
+}
+
+func cancel(ctx: RouteContext) HttpReply {
+    known := requestOf(ctx)
+    if known.reply != null { return known.reply }
+    id := known.row.text("id")
+    if known.row.text("user_id") != ctx.principal.userId { return jsonError(404, "Not found") }
+    saved := findRow(ctx.db, "UPDATE jit_access_requests SET status = 'cancelled', ended_at = $2, next_action_at = NULL, decision_note = 'Cancelled by the requester.', updated_at = $2 WHERE id = $1 AND status = 'pending' RETURNING id", [jsonValue(id), jsonValue(isoFromMillis(currentMillis(ctx.services)))])
+    if saved.problem != "" { return refusal(broken("[jit-access]", saved.problem)) }
+    if !saved.row.present() { return jsonError(409, "Only a pending request can be cancelled.") }
+    record := recordOf(ctx, id)
+    audit(ctx.services, paramOf(ctx, "orgId"), ctx.principal, "cancelled", record, Json { via: cameFrom(ctx) })
+    _closed := spawn closeJit(ctx.services, paramOf(ctx, "orgId"), record, "expired", "")
+    return shown(ctx, known.view, 200, id)
+}
+
+func extend(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    if ctx.principal.userId == "" { return jsonError(401, "Unauthorized") }
+    body := ctx.bodyJson.exists() ? ctx.bodyJson : none()
+    wrong := firstOf([objectIssue(body, ["minutes"]), neededWhole(body.get("minutes"), 1, MOST_MINUTES)])
+    if wrong != "" { return jsonError(400, wrong) }
+    known := requestOf(ctx)
+    if known.reply != null { return known.reply }
+    row := known.row
+    if !known.view.approver { return coded(403, NOT_APPROVER, "not_approver") }
+    if row.text("user_id") == ctx.principal.userId && !requestWire(row, ctx.principal, known.view, currentMillis(ctx.services)).flag("canExtend") { return coded(403, OWN_REQUEST, "self_approval") }
+    if row.text("status") != "active" || row.text("grant_expires_at") == "" || isTrue(row, "preexisting") { return jsonError(409, "Only an active grant can be extended.") }
+    minutes := body.num("minutes")
+    room := headroomOf(known.view, row)
+    if minutes > room { return jsonError(400, room == 0 ? "This grant is already at the policy's maximum duration." : "Extend by between 1 and " + room + " minutes.") }
+    ends := isoFromMillis(millisIn(row, "grant_expires_at") + minutes * 60000)
+    // An expiry the provider enforces has to move there first.
+    if jitSupport(ctx.services, row.text("plugin_id")).flag("providerEnforcedExpiry") {
+        moved := askProvider(ctx.services, orgId, row.text("account_id"), "grantJitAccess", [Json {
+            grantId: row.text("id"), scopeId: row.text("scope_id"), roleId: row.text("role_id"), principal: Json { id: row.text("principal_id"), name: row.text("principal_name"), kind: row.text("principal_kind") == "group" ? "group" : "user" },
+            expiresAt: ends, reason: row.text("reason"), ref: row.get("grant_ref")
+        }])
+        if !replyOk(moved) { return asked(moved) }
+    }
+    saved := findRow(
+        ctx.db,
+        "UPDATE jit_access_requests SET grant_expires_at = $2, extended_minutes = extended_minutes + $3, next_action_at = $2, updated_at = $4 WHERE id = $1 AND status = 'active' AND grant_expires_at = $5 RETURNING id",
+        [row.get("id"), jsonValue(ends), jsonValue(minutes), jsonValue(isoFromMillis(currentMillis(ctx.services))), row.get("grant_expires_at")]
+    )
+    if saved.problem != "" { return refusal(broken("[jit-access]", saved.problem)) }
+    if !saved.row.present() { return jsonError(409, "The grant changed while extending; try again.") }
+    audit(ctx.services, orgId, ctx.principal, "extended", recordOf(ctx, row.text("id")), Json { via: cameFrom(ctx), minutes, grantExpiresAt: ends })
+    return shown(ctx, known.view, 200, row.text("id"))
+}
+
+func revoke(ctx: RouteContext) HttpReply {
+    known := requestOf(ctx)
+    if known.reply != null { return known.reply }
+    row := known.row
+    status := row.text("status")
+    if status == "granting" || status == "revoking" { return jsonError(409, "A provider call is in flight for this grant; try again shortly.") }
+    if status != "active" && status != "revoke_failed" { return jsonError(409, "This grant is not active.") }
+    if !mayEndGrant(ctx.services, paramOf(ctx, "orgId"), row.text("policy_id"), row.text("user_id"), ctx.principal) { return jsonError(403, "Only the holder, an approver or an admin can revoke this.") }
+    _ended := revokeAccess(ctx.services, paramOf(ctx, "orgId"), row.text("id"), "revoked", ctx.principal, callerName(ctx), false, Json { via: cameFrom(ctx) })
+    return shown(ctx, known.view, 200, row.text("id"))
+}
+
+func showRequest(ctx: RouteContext) HttpReply {
+    known := requestOf(ctx)
+    return known.reply != null ? known.reply : httpJson(200, requestWire(known.row, ctx.principal, known.view, currentMillis(ctx.services)), Json {})
+}
+
+func showPolicy(ctx: RouteContext) HttpReply {
+    row := policyRow(ctx.db, paramOf(ctx, "orgId"), paramOf(ctx, "policyId"))
+    return row.present() ? httpJson(200, policyWire(ctx.services, paramOf(ctx, "orgId"), row, ctx.principal), Json {}) : jsonError(404, "Not found")
+}
+
+func roles(ctx: RouteContext) HttpReply {
+    scopeId := ctx.req.queryParam("scopeId")
+    return scopeId == "" ? jsonError(400, "scopeId is required") : asked(askProvider(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "accountId"), "listJitRoles", [jsonValue(scopeId)]))
+}
+
+export func jitAccessRoutes() Route[] {
+    route := (method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) => Route { method, pattern: "/api/org/:orgId/jit-access" + path, auth: "org", permission, handler }
+    return [
+        route("GET", "/accounts", "access:read", listAccounts),
+        route("GET", "/accounts/:accountId/roles", "org:settings:write", roles),
+        route("GET", "/accounts/:accountId/scopes", "org:settings:write", (ctx: RouteContext) => asked(askProvider(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "accountId"), "listJitScopes", []))),
+        route("GET", "/policies", "access:read", listPolicies),
+        route("POST", "/policies", "org:settings:write", (ctx: RouteContext) => writePolicy(ctx, "")),
+        route("GET", "/policies/:policyId", "access:read", showPolicy),
+        route("PUT", "/policies/:policyId", "org:settings:write", (ctx: RouteContext) => writePolicy(ctx, paramOf(ctx, "policyId"))),
+        route("DELETE", "/policies/:policyId", "org:settings:write", deletePolicy),
+        route("GET", "/policies/:policyId/principal", "access:request", ownPrincipal),
+        route("GET", "/policies/:policyId/principals", "access:request", pickable),
+        route("GET", "/requests", "access:read", listRequests),
+        route("POST", "/requests", "access:request", create),
+        route("GET", "/requests/:requestId", "access:read", showRequest),
+        route("POST", "/requests/:requestId/approve", "access:read", (ctx: RouteContext) => decide(ctx, true)),
+        route("POST", "/requests/:requestId/deny", "access:read", (ctx: RouteContext) => decide(ctx, false)),
+        route("POST", "/requests/:requestId/cancel", "access:request", cancel),
+        route("POST", "/requests/:requestId/extend", "access:read", extend),
+        route("POST", "/requests/:requestId/revoke", "", revoke)
+    ]
+}

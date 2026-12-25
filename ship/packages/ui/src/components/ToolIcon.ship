@@ -1,0 +1,12 @@
+import { toolLogoSvg } from "./toolLogos"
+
+export func ToolIcon(tool: string, fallback: string, classes: string) {
+    svg := toolLogoSvg(tool)
+    if tool == "agents" {
+        return <span ariaHidden class={classes + " font-mono text-[11px]"}>{">_"}</span>
+    }
+    if svg != "" {
+        return <icon svg={svg} class={classes} />
+    }
+    return <icon name={fallback} class={classes} />
+}

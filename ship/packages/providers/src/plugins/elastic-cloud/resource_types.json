@@ -1,0 +1,760 @@
+[
+  {
+    "id": "organization",
+    "description": "An Elastic Cloud organization the API key belongs to. Shows month-to-date spend, the current hourly rate, the prepaid ECU balance, spend by deployment and project, and charts daily cost.",
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthToDate",
+        "label": "Month-to-Date Cost (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hourlyRate",
+        "label": "Hourly Rate (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "prepaidRemaining",
+        "label": "Prepaid ECUs Remaining",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingContacts",
+        "label": "Billing Contacts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "deployment",
+    "description": "An Elastic Cloud Hosted deployment: Elasticsearch with Kibana and optional Integrations Server. Rename it, edit its tags, resize the hot tier, restart Elasticsearch or Kibana, apply or remove traffic filters, and chart its daily cost. Deleting shuts the deployment down.",
+    "dependsOn": [
+      {
+        "fieldKey": "trafficFilterIds",
+        "targetTypeId": "traffic-filter",
+        "label": "filtered by"
+      }
+    ],
+    "extendedSupport": {
+      "versionFieldKey": "version",
+      "regionFieldKey": "region",
+      "releases": [
+        {
+          "id": "stack-7.17",
+          "product": "Elastic Stack",
+          "versions": ["7.17"],
+          "standardSupportEnds": "2026-01-15",
+          "targetVersion": "9.x",
+          "upgradeUrl": "https://www.elastic.co/docs/deploy-manage/upgrade/deployment-or-cluster",
+          "note": "No paid extension and no forced upgrade, but no fixes after end of support. https://www.elastic.co/support/eol"
+        },
+        {
+          "id": "stack-8.19",
+          "product": "Elastic Stack",
+          "versions": ["8.19"],
+          "standardSupportEnds": "2027-07-15",
+          "targetVersion": "9.x",
+          "upgradeUrl": "https://www.elastic.co/docs/deploy-manage/upgrade/deployment-or-cluster",
+          "note": "No paid extension and no forced upgrade, but no fixes after end of support. https://www.elastic.co/support/eol"
+        }
+      ]
+    },
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "database",
+    "displayName": "Hosted Deployment",
+    "pluralDisplayName": "Hosted Deployments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key:value pairs, for example team:search, env:prod."
+      },
+      {
+        "key": "hotSizeGb",
+        "label": "Hot Tier Size (GB RAM per zone)",
+        "kind": "number",
+        "required": false,
+        "description": "Memory per zone for the hot (data_hot/data_content) tier. Must be one of the sizes Elastic Cloud offers for the deployment's hardware profile; the detail page lists them."
+      },
+      {
+        "key": "hotZones",
+        "label": "Hot Tier Availability Zones",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["1", "2", "3"]
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "healthy",
+        "label": "Healthy",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alias",
+        "label": "Alias",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "template",
+        "label": "Hardware Profile",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalMemoryGb",
+        "label": "Total Memory (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "diskUsedPercent",
+        "label": "Disk Used (fullest instance, %)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "constant": 100
+          },
+          "unit": "%",
+          "label": "Disk"
+        }
+      },
+      {
+        "key": "autoscaling",
+        "label": "Autoscaling",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "solution",
+        "label": "Solution",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "trafficFilterIds",
+        "label": "Traffic Filters",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "esEndpoint",
+        "label": "Elasticsearch Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kibanaUrl",
+        "label": "Kibana URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentId",
+        "label": "Deployment ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "esEndpoint",
+        "label": "Elasticsearch Endpoint",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "kibanaUrl",
+        "label": "Kibana URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "cloudId",
+        "label": "Cloud ID",
+        "sensitive": false
+      },
+      {
+        "key": "deploymentId",
+        "label": "Deployment ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project",
+    "description": "An Elastic Cloud Serverless project (Elasticsearch, Observability, Security or Vector Database). Create one in a region you pick, rename it, adjust search power, edit its tags, reset its admin credentials, resume a suspended project, and chart its daily cost.",
+    "dependsOn": [
+      {
+        "fieldKey": "trafficFilterIds",
+        "targetTypeId": "serverless-traffic-filter",
+        "label": "filtered by"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "database",
+    "displayName": "Serverless Project",
+    "pluralDisplayName": "Serverless Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "searchPower",
+        "label": "Search Power",
+        "kind": "number",
+        "required": false,
+        "description": "Elasticsearch and Vector Database projects only: how fast searches run against your data, from 28 to 3000. Higher values cost more."
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key:value pairs. Keys start with a lowercase letter and use only a-z, 0-9, _ and -."
+      },
+      {
+        "key": "projectType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "phase",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "alias",
+        "label": "Alias",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "optimizedFor",
+        "label": "Optimized For",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "productTier",
+        "label": "Product Tier",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "esEndpoint",
+        "label": "Elasticsearch Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "kibanaUrl",
+        "label": "Kibana URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "trafficFilterIds",
+        "label": "Traffic Filters",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "suspendedReason",
+        "label": "Suspended Reason",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "esEndpoint",
+        "label": "Elasticsearch Endpoint",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "kibanaUrl",
+        "label": "Kibana URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "cloudId",
+        "label": "Cloud ID",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Admin Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Admin Password",
+        "sensitive": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "traffic-filter",
+    "description": "A hosted-deployment traffic filter ruleset: IP allowlists and private connectivity (AWS PrivateLink, Azure Private Link, GCP Private Service Connect). Create IP filters, edit the name, description, sources and default inclusion, and apply or remove it on deployments.",
+    "dependsOn": [
+      {
+        "fieldKey": "deploymentIds",
+        "targetTypeId": "deployment",
+        "label": "applied to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Traffic Filter",
+    "pluralDisplayName": "Traffic Filters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sources",
+        "label": "Sources",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IP addresses or CIDR ranges (IP filters), or endpoint IDs (private connectivity filters)."
+      },
+      {
+        "key": "includeByDefault",
+        "label": "Apply to New Deployments",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "filterType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "deploymentIds",
+        "label": "Deployments",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "associationCount",
+        "label": "Associations",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "rulesetId",
+        "label": "Ruleset ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "serverless-traffic-filter",
+    "description": "A traffic filter for serverless projects: an IP allowlist or a private connectivity endpoint in one region. Create IP filters, and edit the name, description, sources and default inclusion.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Serverless Traffic Filter",
+    "pluralDisplayName": "Serverless Traffic Filters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sources",
+        "label": "Sources",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated IP addresses, CIDR ranges or endpoint IDs."
+      },
+      {
+        "key": "includeByDefault",
+        "label": "Apply to New Projects",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "filterType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "filterId",
+        "label": "Filter ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "extension",
+    "description": "A custom Elasticsearch plugin or bundle (scripts, dictionaries, synonyms) available to hosted deployments. Register one from a download URL, edit its name, description, version or URL, and delete it.",
+    "dependsOn": [
+      {
+        "fieldKey": "deploymentIds",
+        "targetTypeId": "deployment",
+        "label": "used by"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "puzzle",
+    "displayName": "Extension",
+    "pluralDisplayName": "Extensions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "version",
+        "label": "Elasticsearch Version",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "The Elasticsearch version it works with, for example 8.15.0 or 8.* for bundles."
+      },
+      {
+        "key": "downloadUrl",
+        "label": "Download URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "extensionType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastModified",
+        "label": "Last Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentIds",
+        "label": "Used By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "extensionId",
+        "label": "Extension ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Plan URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "budget",
+    "description": "A monthly Elastic Cloud budget in ECUs (1 ECU is $1) for the whole organization or one deployment or project, with alert thresholds Elastic emails about. Create, edit, pause and delete budgets.",
+    "dependsOn": [
+      {
+        "fieldKey": "scopeIds",
+        "targetTypeId": "deployment",
+        "label": "budgets"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "dollar",
+    "displayName": "Budget",
+    "pluralDisplayName": "Budgets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "amount",
+        "label": "Monthly Amount (ECU)",
+        "kind": "number",
+        "required": true
+      },
+      {
+        "key": "alertThresholds",
+        "label": "Alert Thresholds (%)",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated percentages of the budget to alert at, for example 50, 80, 100."
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scopeIds",
+        "label": "Scoped To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recipients",
+        "label": "Recipients",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastExceededAt",
+        "label": "Last Exceeded",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "budgetId",
+        "label": "Budget ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

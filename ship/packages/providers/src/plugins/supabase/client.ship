@@ -1,0 +1,1502 @@
+import { jsonValue, readJson } from "std/json"
+import { utf8 } from "std/bytes"
+import {
+    trim,
+    split,
+    len,
+    substring,
+    indexOf,
+    lastIndexOf,
+    startsWith,
+    endsWith,
+    replace,
+    toLower
+} from "std/str"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { parseNumber } from "std/math"
+import { randomBytesHex } from "std/crypto"
+import { dict, includes } from "std/collections"
+import {
+    buildMultipartBody,
+    externalIdOf,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    PluginClient,
+    httpOf,
+    SecretHostServices
+} from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    deployFunctionBundle,
+    projectUrl,
+    sbDelete,
+    sbGet,
+    sbPatch,
+    sbPost,
+    sbPut
+} from "./api"
+import { fetchSupabaseCostData } from "./cost_data"
+import { getCreateConfig, targetProjectRef } from "./create_config"
+import {
+    fetchOrgProjectIndex,
+    fetchProject,
+    fetchProjects,
+    listApiKeys,
+    listAuth,
+    listBackups,
+    listBranches,
+    listBuckets,
+    listFunctions,
+    listOrganizations,
+    listProjects,
+    listReadReplicas,
+    listSecrets,
+    listSigningKeys,
+    listSsoProviders,
+    listThirdPartyAuth,
+    primaryPooler,
+    toProjectResource
+} from "./listers"
+import {
+    computeAddonSizes,
+    splitList,
+    splitScoped,
+    toApiKey,
+    toBranch,
+    toFunction,
+    toSigningKey,
+    toSsoProvider
+} from "./mappers"
+import {
+    fetchDiskQuotas,
+    fetchFunctionLogs,
+    fetchFunctionMetrics,
+    fetchProjectLogs,
+    fetchProjectMetrics
+} from "./observability"
+import { verifySupabaseCredentials } from "./preflight"
+import {
+    enrichKeyAddons,
+    enrichKeyAdvisors,
+    enrichKeyAutoscale,
+    enrichKeyCustomHostname,
+    enrichKeyDisk,
+    enrichKeyDiskUtil,
+    enrichKeyHealth,
+    enrichKeyMembers,
+    enrichKeyReadonly,
+    enrichKeyUpgrade,
+    enrichKeyVanity,
+    renderDetail,
+    renderSidebarItem
+} from "./render"
+import {
+    authChangesBody,
+    authSettingSpecs,
+    descriptors,
+    groupProjectChanges,
+    projectSectionSpecs
+} from "./settings"
+import {
+    createBucket,
+    deleteBucket,
+    deleteObject,
+    emptyBucket,
+    listObjects,
+    parseBucketHandle,
+    updateBucket,
+    uploadObject
+} from "./storage"
+
+export func dbPasswordField() string {
+    return "dbPassword"
+}
+
+func hexVal(ch: string) number {
+    idx := indexOf("0123456789abcdef", toLower(ch))
+    return idx >= 0 ? idx : 0
+}
+
+func randomPassword() string {
+    alphabet := "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    alphaLen := len(alphabet)
+    hex := randomBytesHex(32)
+    var out = ""
+    var i = 0
+    for i < 32 {
+        hi := hexVal(substring(hex, i * 2, i * 2 + 1))
+        lo := hexVal(substring(hex, i * 2 + 1, i * 2 + 2))
+        b := hi * 16 + lo
+        idx := b % alphaLen
+        out = out + substring(alphabet, idx, idx + 1)
+        i = i + 1
+    }
+    return out
+}
+
+func optBool(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.present() { return Json { has: false, val: false } }
+    if val.kind() == "boolean" { return Json { has: true, val: val.asBool() } }
+    s := val.asText()
+    if s == "" { return Json { has: false, val: false } }
+    return Json { has: true, val: s == "true" }
+}
+
+func requiredField(fields: Json, key: string, what: string) Json {
+    v := trim(fields.text(key))
+    if v == "" {
+        return Json { ok: false, error: "Supabase plugin: " + what + " is required." }
+    }
+    return Json { ok: true, value: v }
+}
+
+export func poolerUrl(pooler: Json, password: string, session: bool) string {
+    connStr := pooler.text("connection_string")
+    template := connStr != "" ? connStr : "postgresql://" + pooler.text("db_user") + ":[YOUR-PASSWORD]@" + pooler.text("db_host") + ":" + pooler.text("db_port") + "/" + pooler.text("db_name")
+    var url = replace(template, "[YOUR-PASSWORD]", encodeUrlComponent(password))
+    if session {
+        url = replace(url, ":6543/", ":5432/")
+    }
+    return url
+}
+
+func stripTrailingSlashes(s: string) string {
+    var out = s
+    for endsWith(out, "/") {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+export func createSupabaseClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    return createSupabaseClientWithServices(credentials, services, resourceTypes, secretsOf(services))
+}
+
+export func createSupabaseClientWithServices(
+    credentials: Json,
+    services: HostServices,
+    resourceTypes: Json[],
+    secretsSvc: SecretHostServices
+) PluginClient | null {
+    token := trim(credentials.text("accessToken"))
+    if token == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    var ctx = Json { token }
+    if caCert != "" { ctx = ctx.set("caCert", jsonValue(caCert)) }
+
+    http := httpOf(services)
+    var secretKeyCache = Json {}
+
+    revealedKeys := (ref: string) => {
+        res := sbGet(ctx, http, "/v1/projects/" + pathEncode(ref) + "/api-keys", Json { reveal: "true" })
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        return Json { ok: true, keys: body.kind() == "array" ? body.list() : [] }
+    }
+
+    secretKeyFor := (ref: string) => {
+        cached := secretKeyCache.text(ref)
+        if cached != "" {
+            return Json { ok: true, key: cached }
+        }
+        kRes := revealedKeys(ref)
+        if !kRes.flag("ok") { return kRes }
+        keys := kRes.rows("keys")
+        var picked = ""
+        for k in keys {
+            if k.text("type") == "secret" && k.text("api_key") != "" {
+                picked = k.text("api_key")
+                break
+            }
+        }
+        if picked == "" {
+            for k in keys {
+                if k.text("name") == "service_role" && k.text("api_key") != "" {
+                    picked = k.text("api_key")
+                    break
+                }
+            }
+        }
+        if picked == "" {
+            return Json {
+                ok: false,
+                error: "Supabase plugin: this project has no secret API key to reach Storage with. Create a secret key under API Keys."
+            }
+        }
+        secretKeyCache = secretKeyCache.set(ref, jsonValue(picked))
+        return Json { ok: true, key: picked }
+    }
+
+    poolersFor := (ref: string) => {
+        res := sbGet(ctx, http, "/v1/projects/" + pathEncode(ref) + "/config/database/pooler", Json {})
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        return Json { ok: true, poolers: body.kind() == "array" ? body.list() : [] }
+    }
+
+    getStoredPassword := (projectResourceId: string) => {
+        kept := readKept(secretsSvc, projectResourceId, dbPasswordField())
+        if !kept.flag("ok") { return kept }
+        if kept.text("value") != "" { return Json { ok: true, password: kept.text("value") } }
+        return Json {
+            ok: false,
+            error: "Supabase only returns the database password when a project is created. Use \"Reset database password\" on the project so Infrawrench can build connection strings."
+        }
+    }
+
+    resetDbPassword := (projectResourceId: string, chosen: string) => {
+        ref := splitScoped(externalIdOf(projectResourceId)).text("ref")
+        password := chosen != "" ? chosen : randomPassword()
+        res := sbPatch(ctx, http, "/v1/projects/" + pathEncode(ref) + "/database/password", Json {}, Json { password })
+        if !res.flag("ok") { return res }
+        if !canKeep(secretsSvc) {
+            return Json {
+                ok: false,
+                error: "The password was changed but this host cannot store it. The new postgres password is: " + password
+            }
+        }
+        return keepValue(secretsSvc, projectResourceId, dbPasswordField(), password)
+    }
+
+    projectKeyFor := (ref: string, which: string) => {
+        kRes := revealedKeys(ref)
+        if !kRes.flag("ok") { return kRes }
+        keys := kRes.rows("keys")
+        var picked = ""
+        for k in keys {
+            if which == "publishableKey" && k.text("type") == "publishable" {
+                picked = k.text("api_key")
+                break
+            }
+            if which == "secretKey" && k.text("type") == "secret" {
+                picked = k.text("api_key")
+                break
+            }
+            if which == "anonKey" && k.text("name") == "anon" {
+                picked = k.text("api_key")
+                break
+            }
+            if which == "serviceRoleKey" && k.text("name") == "service_role" {
+                picked = k.text("api_key")
+                break
+            }
+        }
+        if picked == "" {
+            if which == "publishableKey" || which == "secretKey" {
+                kindLabel := which == "secretKey" ? "secret" : "publishable"
+                return Json {
+                    ok: false,
+                    error: "Supabase plugin: the project has no " + kindLabel + " API key yet. Create one under API Keys."
+                }
+            }
+            return Json {
+                ok: false,
+                error: "Supabase plugin: the legacy key is not available (legacy keys may be disabled)."
+            }
+        }
+        return Json { ok: true, value: picked }
+    }
+
+    listFor := (typeId: string, accountId: string, projects: Json[]) => {
+        if typeId == "supabase-project" { return listProjects(ctx, http, accountId, projects) }
+        if typeId == "supabase-branch" { return listBranches(ctx, http, accountId, projects) }
+        if typeId == "supabase-function" { return listFunctions(ctx, http, accountId, projects) }
+        if typeId == "supabase-secret" { return listSecrets(ctx, http, accountId, projects) }
+        if typeId == "supabase-api-key" { return listApiKeys(ctx, http, accountId, projects) }
+        if typeId == "supabase-bucket" {
+            return listBuckets(ctx, http, accountId, projects, (ref: string) => secretKeyFor(ref))
+        }
+        if typeId == "supabase-backup" { return listBackups(ctx, http, accountId, projects) }
+        if typeId == "supabase-read-replica" { return listReadReplicas(ctx, http, accountId, projects) }
+        if typeId == "supabase-auth" { return listAuth(ctx, http, accountId, projects) }
+        if typeId == "supabase-sso-provider" { return listSsoProviders(ctx, http, accountId, projects) }
+        if typeId == "supabase-third-party-auth" { return listThirdPartyAuth(ctx, http, accountId, projects) }
+        if typeId == "supabase-signing-key" { return listSigningKeys(ctx, http, accountId, projects) }
+        return Json { ok: false, error: "Supabase plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        if typeId == "supabase-organization" {
+            orgsRes := listOrganizations(ctx, http, accountId)
+            if !orgsRes.flag("ok") { return orgsRes }
+            for r in orgsRes.rows("items") {
+                if r.text("id") == resourceId { return Json { ok: true, item: r } }
+            }
+            return Json { ok: false, status: 404, error: "Supabase plugin: resource " + typeId + "/" + extId + " not found" }
+        }
+        if typeId == "supabase-project" {
+            pRes := fetchProject(ctx, http, extId)
+            if !pRes.flag("ok") { return pRes }
+            project := pRes.get("project")
+            idxRes := fetchOrgProjectIndex(ctx, http, [project.text("organization_slug")])
+            orgEntry := idxRes.flag("ok") ? idxRes.get("index").get(project.text("ref")) : jsonValue(null)
+            return Json {
+                ok: true,
+                item: toProjectResource(ctx, http, project, accountId, orgEntry, "", false)
+            }
+        }
+        ref := splitScoped(extId).text("ref")
+        pRes := fetchProject(ctx, http, ref)
+        if !pRes.flag("ok") { return pRes }
+        listed := listFor(typeId, accountId, [pRes.get("project")])
+        if !listed.flag("ok") { return listed }
+        for r in listed.rows("items") {
+            if r.text("id") == resourceId { return Json { ok: true, item: r } }
+        }
+        return Json { ok: false, status: 404, error: "Supabase plugin: resource " + typeId + "/" + extId + " not found" }
+    }
+
+    deployFunctionInternal := (ref: string, slug: string, code: string, name: string, verifyJwt: bool) => {
+        if trim(code) == "" {
+            return Json { ok: false, error: "Supabase plugin: the function needs some code." }
+        }
+        mp := buildMultipartBody([
+            Json {
+                kind: "field",
+                name: "metadata",
+                value: Json {
+                    entrypoint_path: "index.ts",
+                    name,
+                    verify_jwt: verifyJwt
+                }.encode()
+            },
+            Json {
+                kind: "file",
+                name: "file",
+                fileName: "index.ts",
+                contentType: "application/typescript",
+                data: code
+            }
+        ])
+        return deployFunctionBundle(ctx, http, ref, slug, mp.text("contentType"), mp.text("bodyBase64"))
+    }
+
+    computeAddonVariant := (ref: string, size: string) => {
+        variant := "ci_" + size
+        if includes(computeAddonSizes(), size) {
+            return Json { ok: true, variant }
+        }
+        addonsRes := sbGet(ctx, http, "/v1/projects/" + pathEncode(ref) + "/billing/addons", Json {})
+        if !addonsRes.flag("ok") { return addonsRes }
+        addons := addonsRes.get("body")
+        var offered = false
+        for addon in addons.rows("available_addons") {
+            if addon.text("type") != "compute_instance" { continue }
+            for option in addon.rows("variants") {
+                if option.text("id") == variant {
+                    offered = true
+                    break
+                }
+            }
+            if offered { break }
+        }
+        if offered {
+            return Json { ok: true, variant }
+        }
+        return Json {
+            ok: false,
+            error: "Supabase does not offer " + size + " compute for this project. Choose Micro or larger."
+        }
+    }
+
+    updateProjectInternal := (ref: string, fields: Json) => {
+        base := "/v1/projects/" + pathEncode(ref)
+        var computeVariant = ""
+        if fields.text("computeSize") != "" {
+            vRes := computeAddonVariant(ref, fields.text("computeSize"))
+            if !vRes.flag("ok") { return vRes }
+            computeVariant = vRes.text("variant")
+        }
+
+        if fields.text("name") != "" {
+            r := sbPatch(ctx, http, base, Json {}, Json { name: fields.text("name") })
+            if !r.flag("ok") { return r }
+        }
+
+        if computeVariant != "" {
+            r := sbPatch(ctx, http, base + "/billing/addons", Json {}, Json {
+                addon_type: "compute_instance",
+                addon_variant: computeVariant
+            })
+            if !r.flag("ok") { return r }
+        }
+
+        if fields.get("pitrDays").present() && fields.text("pitrDays") != "" {
+            pitrDays := fields.text("pitrDays")
+            if pitrDays == "0" {
+                aRes := sbGet(ctx, http, base + "/billing/addons", Json {})
+                if !aRes.flag("ok") { return aRes }
+                var currentPitr = ""
+                for a in aRes.get("body").rows("selected_addons") {
+                    if a.text("type") == "pitr" {
+                        currentPitr = a.get("variant").text("id")
+                        break
+                    }
+                }
+                if currentPitr != "" {
+                    dRes := sbDelete(ctx, http, base + "/billing/addons/" + pathEncode(currentPitr), Json {}, jsonValue(null))
+                    if !dRes.flag("ok") { return dRes }
+                }
+            } else {
+                r := sbPatch(ctx, http, base + "/billing/addons", Json {}, Json {
+                    addon_type: "pitr",
+                    addon_variant: "pitr_" + pitrDays
+                })
+                if !r.flag("ok") { return r }
+            }
+        }
+
+        ipv4Opt := optBool(fields, "ipv4")
+        if ipv4Opt.flag("has") {
+            if ipv4Opt.flag("val") {
+                r := sbPatch(ctx, http, base + "/billing/addons", Json {}, Json {
+                    addon_type: "ipv4",
+                    addon_variant: "ipv4_default"
+                })
+                if !r.flag("ok") { return r }
+            } else {
+                r := sbDelete(ctx, http, base + "/billing/addons/" + pathEncode("ipv4_default"), Json {}, jsonValue(null))
+                if !r.flag("ok") { return r }
+            }
+        }
+
+        if fields.text("diskSizeGb") != "" || fields.text("diskType") != "" ||
+            fields.text("diskIops") != "" || fields.text("diskThroughputMbps") != "" {
+            curRes := sbGet(ctx, http, base + "/config/disk", Json {})
+            if !curRes.flag("ok") { return curRes }
+            curAttrs := curRes.get("body").get("attributes")
+            var attrs = curAttrs.kind() == "object" ? curAttrs : Json {}
+            if fields.text("diskSizeGb") != "" { attrs = attrs.set("size_gb", jsonValue(parseNumber(fields.text("diskSizeGb")))) }
+            if fields.text("diskType") != "" { attrs = attrs.set("type", jsonValue(fields.text("diskType"))) }
+            if fields.text("diskIops") != "" { attrs = attrs.set("iops", jsonValue(parseNumber(fields.text("diskIops")))) }
+            if fields.text("diskThroughputMbps") != "" { attrs = attrs.set("throughput_mibps", jsonValue(parseNumber(fields.text("diskThroughputMbps")))) }
+            if attrs.text("type") == "io2" { attrs = attrs.dropKey("throughput_mibps") }
+            r := sbPost(ctx, http, base + "/config/disk", Json {}, Json { attributes: attrs })
+            if !r.flag("ok") { return r }
+        }
+
+        sslOpt := optBool(fields, "sslEnforced")
+        if sslOpt.flag("has") {
+            r := sbPut(ctx, http, base + "/ssl-enforcement", Json {}, Json {
+                requestedConfig: Json { database: sslOpt.flag("val") }
+            })
+            if !r.flag("ok") { return r }
+        }
+
+        if fields.get("allowedCidrs").exists() || fields.get("allowedCidrsV6").exists() {
+            curRes := sbGet(ctx, http, base + "/network-restrictions", Json {})
+            if !curRes.flag("ok") { return curRes }
+            curCfg := curRes.get("body").get("config")
+            var v4: string[] = []
+            if fields.get("allowedCidrs").exists() {
+                v4 = splitList(fields.text("allowedCidrs"))
+            } else if curCfg.kind() == "object" {
+                for c in curCfg.rows("dbAllowedCidrs") { v4.push(c.asText()) }
+            }
+            var v6: string[] = []
+            if fields.get("allowedCidrsV6").exists() {
+                v6 = splitList(fields.text("allowedCidrsV6"))
+            } else if curCfg.kind() == "object" {
+                for c in curCfg.rows("dbAllowedCidrsV6") { v6.push(c.asText()) }
+            }
+            r := sbPost(ctx, http, base + "/network-restrictions/apply", Json {}, Json {
+                dbAllowedCidrs: v4,
+                dbAllowedCidrsV6: v6
+            })
+            if !r.flag("ok") { return r }
+        }
+
+        var poolerBody = Json {}
+        var hasPoolerChange = false
+        if fields.text("poolMode") != "" {
+            poolerBody = poolerBody.set("pool_mode", jsonValue(fields.text("poolMode")))
+            hasPoolerChange = true
+        }
+        if fields.text("poolSize") != "" {
+            poolerBody = poolerBody.set("default_pool_size", jsonValue(parseNumber(fields.text("poolSize"))))
+            hasPoolerChange = true
+        }
+        if hasPoolerChange {
+            r := sbPatch(ctx, http, base + "/config/database/pooler", Json {}, poolerBody)
+            if !r.flag("ok") { return r }
+        }
+
+        legacyOpt := optBool(fields, "legacyApiKeysEnabled")
+        if legacyOpt.flag("has") {
+            r := sbPut(ctx, http, base + "/api-keys/legacy", Json {
+                enabled: legacyOpt.flag("val") ? "true" : "false"
+            }, jsonValue(null))
+            if !r.flag("ok") { return r }
+        }
+
+        return Json { ok: true }
+    }
+
+    executeQueryInternal := (resourceId: string, sql: string) => {
+        ref := splitScoped(externalIdOf(resourceId)).text("ref")
+        startMs := now()
+        res := sbPost(ctx, http, "/v1/projects/" + pathEncode(ref) + "/database/query", Json {}, Json { query: sql })
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        rows := body.kind() == "array" ? body.list() : []
+        return Json {
+            ok: true,
+            result: Json {
+                rows,
+                durationMs: now() - startMs
+            }
+        }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("rerollOutput", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        outputKey := args.length > 2 ? args[2].asText() : ""
+        if typeId == "supabase-project" && includes(["connectionString", "poolerConnectionString", "sessionPoolerConnectionString"], outputKey) {
+            r := resetDbPassword(resourceId, "")
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        return ClientReply.Err("Supabase plugin: \"" + outputKey + "\" cannot be reissued.", 0)
+    })
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        idParts := split(resourceId, ":")
+        typeId := idParts.length > 1 ? idParts[1] : ""
+        ref := splitScoped(externalIdOf(resourceId)).text("ref")
+        base := "/v1/projects/" + pathEncode(ref)
+
+        if typeId == "supabase-auth" {
+            res := sbGet(ctx, http, base + "/config/auth", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            cfg := res.get("body").kind() == "object" ? res.get("body") : Json {}
+            return ClientReply.Ok(jsonValue(Json { settings: descriptors(authSettingSpecs(), cfg, "") }.encode()))
+        }
+        if typeId == "supabase-project" {
+            var settings: Json[] = []
+            pgRes := sbGet(ctx, http, base + "/config/database/postgres", Json {})
+            if pgRes.flag("ok") && pgRes.get("body").present() {
+                for d in descriptors(projectSectionSpecs("postgres"), pgRes.get("body"), "postgres.") { settings.push(d) }
+            }
+            plRes := poolersFor(ref)
+            if plRes.flag("ok") && plRes.rows("poolers").length > 0 {
+                for d in descriptors(projectSectionSpecs("pooler"), primaryPooler(plRes.rows("poolers")), "pooler.") { settings.push(d) }
+            }
+            pgrRes := sbGet(ctx, http, base + "/postgrest", Json {})
+            if pgrRes.flag("ok") && pgrRes.get("body").present() {
+                for d in descriptors(projectSectionSpecs("postgrest"), pgrRes.get("body"), "postgrest.") { settings.push(d) }
+            }
+            stRes := sbGet(ctx, http, base + "/config/storage", Json {})
+            if stRes.flag("ok") && stRes.get("body").present() {
+                for d in descriptors(projectSectionSpecs("storage"), stRes.get("body"), "storage.") { settings.push(d) }
+            }
+            rtRes := sbGet(ctx, http, base + "/config/realtime", Json {})
+            if rtRes.flag("ok") && rtRes.get("body").present() {
+                for d in descriptors(projectSectionSpecs("realtime"), rtRes.get("body"), "realtime.") { settings.push(d) }
+            }
+            return ClientReply.Ok(jsonValue(Json { settings }.encode()))
+        }
+        return ClientReply.Err("Supabase plugin: no settings for \"" + typeId + "\".", 0)
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestStr := args.length > 2 ? args[2].asText() : (args.length > 1 ? args[1].asText() : "")
+        idParts := split(resourceId, ":")
+        typeId := idParts.length > 1 ? idParts[1] : ""
+        ref := splitScoped(externalIdOf(resourceId)).text("ref")
+        base := "/v1/projects/" + pathEncode(ref)
+
+        parsed := readJson(manifestStr)
+        if parsed.kind() != "array" {
+            return ClientReply.Err("Settings must be a list of {id, value} pairs.", 0)
+        }
+        changes := parsed.list()
+
+        if typeId == "supabase-auth" {
+            bRes := authChangesBody(changes)
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+            res := sbPatch(ctx, http, base + "/config/auth", Json {}, bRes.get("body"))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId != "supabase-project" {
+            return ClientReply.Err("Supabase plugin: no settings for \"" + typeId + "\".", 0)
+        }
+        gRes := groupProjectChanges(changes)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), 0) }
+        sections := gRes.get("sections")
+        for secId in sections.keys() {
+            body := sections.get(secId)
+            var res = Json { ok: true }
+            if secId == "postgres" {
+                res = sbPut(ctx, http, base + "/config/database/postgres", Json {}, body)
+            } else if secId == "pooler" {
+                res = sbPatch(ctx, http, base + "/config/database/pooler", Json {}, body)
+            } else if secId == "postgrest" {
+                res = sbPatch(ctx, http, base + "/postgrest", Json {}, body)
+            } else if secId == "storage" {
+                res = sbPatch(ctx, http, base + "/config/storage", Json {}, body)
+            } else if secId == "realtime" {
+                res = sbPatch(ctx, http, base + "/config/realtime", Json {}, body)
+            }
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeQuery", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        sql := args.length > 2 ? args[2].asText() : (args.length > 1 ? args[1].asText() : "")
+        res := executeQueryInternal(resourceId, sql)
+        return res.flag("ok") ? ClientReply.Ok(res.get("result")) : ClientReply.Err(res.text("error"), res.num("status"))
+    })
+
+    capabilities.put("introspectResource", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        sql := "select c.table_schema, c.table_name, c.column_name, c.data_type\n         from information_schema.columns c\n        where c.table_schema not in ('pg_catalog', 'information_schema', 'pg_toast')\n          and c.table_schema not like 'pg_temp%'\n        order by c.table_schema, c.table_name, c.ordinal_position\n        limit 5000"
+        qRes := executeQueryInternal(resourceId, sql)
+        if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), qRes.num("status")) }
+        rows := qRes.get("result").rows("rows")
+        var order: string[] = []
+        var tables = Json {}
+        for row in rows {
+            schema := row.text("table_schema")
+            tName := row.text("table_name")
+            fullName := schema == "public" ? tName : schema + "." + tName
+            var cols: Json[] = []
+            if tables.get(fullName).exists() {
+                for c in tables.get(fullName).rows("columns") { cols.push(c) }
+            } else {
+                order.push(fullName)
+            }
+            cols.push(Json {
+                name: row.text("column_name"),
+                "type": row.text("data_type")
+            })
+            tables = tables.set(fullName, Json { name: fullName, columns: cols })
+        }
+        var out: Json[] = []
+        for tName in order { out.push(tables.get(tName)) }
+        return ClientReply.Ok(jsonValue(out))
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        if typeId == "supabase-project" && command == "reset-db-password" {
+            var chosen = ""
+            if cmdArgs.kind() == "array" && cmdArgs.at(0).present() {
+                parsed := readJson(cmdArgs.at(0).asText())
+                if parsed.kind() == "object" { chosen = parsed.text("password") }
+            }
+            r := resetDbPassword(resourceId, chosen)
+            return r.flag("ok") ? ClientReply.Ok(Json { ok: true }) : ClientReply.Err(r.text("error"), r.num("status"))
+        }
+        return ClientReply.Err("Supabase plugin: unknown command \"" + command + "\".", 0)
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        hRes := parseBucketHandle(bucket)
+        if !hRes.flag("ok") { return ClientReply.Err(hRes.text("error"), 0) }
+        ref := hRes.text("ref")
+        kRes := secretKeyFor(ref)
+        if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+        var bodyBase64 = ""
+        var contentType = ""
+        if file.kind() == "object" {
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+            } else if file.get("body").kind() == "string" {
+                bodyBase64 = utf8(file.text("body")).base64()
+            }
+            contentType = file.text("contentType") != "" ? file.text("contentType") : file.text("type")
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+        }
+        uRes := uploadObject(ctx, http, ref, kRes.text("key"), hRes.text("bucket"), key, bodyBase64, contentType)
+        if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        hRes := parseBucketHandle(bucket)
+        if !hRes.flag("ok") { return ClientReply.Err(hRes.text("error"), 0) }
+        ref := hRes.text("ref")
+        kRes := secretKeyFor(ref)
+        if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+        folder := stripTrailingSlashes(key)
+        uRes := uploadObject(ctx, http, ref, kRes.text("key"), hRes.text("bucket"), folder + "/.emptyFolderPlaceholder", "", "application/octet-stream")
+        return uRes.flag("ok") ? ClientReply.Void : ClientReply.Err(uRes.text("error"), uRes.num("status"))
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        hRes := parseBucketHandle(bucket)
+        if !hRes.flag("ok") { return ClientReply.Err(hRes.text("error"), 0) }
+        ref := hRes.text("ref")
+        kRes := secretKeyFor(ref)
+        if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+        dRes := deleteObject(ctx, http, ref, kRes.text("key"), hRes.text("bucket"), key)
+        return dRes.flag("ok") ? ClientReply.Void : ClientReply.Err(dRes.text("error"), dRes.num("status"))
+    })
+
+    return PluginClient {
+        verifyCredentials: () => ClientReply.Ok(verifySupabaseCredentials(ctx, http)),
+
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "supabase-organization" {
+                res := listOrganizations(ctx, http, accountId)
+                return res.flag("ok") ? ClientReply.Ok(res.get("items")) : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            projsRes := fetchProjects(ctx, http)
+            if !projsRes.flag("ok") { return ClientReply.Err(projsRes.text("error"), projsRes.num("status")) }
+            res := listFor(typeId, accountId, projsRes.rows("items"))
+            return res.flag("ok") ? ClientReply.Ok(res.get("items")) : ClientReply.Err(res.text("error"), res.num("status"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            return res.flag("ok") ? ClientReply.Ok(res.get("item")) : ClientReply.Err(res.text("error"), res.num("status"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+            extId := externalIdOf(resourceId)
+            scoped := splitScoped(extId)
+            ref := scoped.text("ref")
+            rest := scoped.text("rest")
+
+            if typeId == "supabase-organization" && outputKey == "slug" {
+                return ClientReply.Ok(jsonValue(extId))
+            }
+
+            if typeId == "supabase-project" {
+                if outputKey == "ref" { return ClientReply.Ok(jsonValue(ref)) }
+                if outputKey == "apiUrl" { return ClientReply.Ok(jsonValue(projectUrl(ref))) }
+                if outputKey == "dbHost" {
+                    pRes := fetchProject(ctx, http, ref)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                    db := pRes.get("project").get("database")
+                    host := db.kind() == "object" && db.text("host") != "" ? db.text("host") : "db." + ref + ".supabase.co"
+                    return ClientReply.Ok(jsonValue(host))
+                }
+                if outputKey == "connectionString" {
+                    pwRes := getStoredPassword(resourceId)
+                    if !pwRes.flag("ok") { return ClientReply.Err(pwRes.text("error"), 0) }
+                    pRes := fetchProject(ctx, http, ref)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                    db := pRes.get("project").get("database")
+                    host := db.kind() == "object" && db.text("host") != "" ? db.text("host") : "db." + ref + ".supabase.co"
+                    return ClientReply.Ok(jsonValue("postgresql://postgres:" + encodeUrlComponent(pwRes.text("password")) + "@" + host + ":5432/postgres"))
+                }
+                if outputKey == "poolerConnectionString" || outputKey == "sessionPoolerConnectionString" {
+                    pwRes := getStoredPassword(resourceId)
+                    if !pwRes.flag("ok") { return ClientReply.Err(pwRes.text("error"), 0) }
+                    plRes := poolersFor(ref)
+                    if !plRes.flag("ok") { return ClientReply.Err(plRes.text("error"), plRes.num("status")) }
+                    pooler := primaryPooler(plRes.rows("poolers"))
+                    if !pooler.present() {
+                        return ClientReply.Err("Supabase plugin: the project has no pooler configured.", 0)
+                    }
+                    return ClientReply.Ok(jsonValue(poolerUrl(pooler, pwRes.text("password"), outputKey == "sessionPoolerConnectionString")))
+                }
+                if outputKey == "publishableKey" || outputKey == "secretKey" ||
+                    outputKey == "anonKey" || outputKey == "serviceRoleKey" {
+                    kRes := projectKeyFor(ref, outputKey)
+                    return kRes.flag("ok") ? ClientReply.Ok(jsonValue(kRes.text("value"))) : ClientReply.Err(kRes.text("error"), kRes.num("status"))
+                }
+            }
+
+            if typeId == "supabase-branch" {
+                if outputKey == "branchRef" { return ClientReply.Ok(jsonValue(rest)) }
+                if outputKey == "apiUrl" { return ClientReply.Ok(jsonValue(projectUrl(rest))) }
+                if outputKey == "connectionString" {
+                    res := sbGet(ctx, http, "/v1/branches/" + pathEncode(rest), Json {})
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    cfg := res.get("body")
+                    if cfg.kind() != "object" || cfg.text("db_pass") == "" {
+                        return ClientReply.Err("Supabase plugin: Supabase did not return this branch's database password (the token needs the environment:read scope).", 0)
+                    }
+                    dbUser := cfg.text("db_user") != "" ? cfg.text("db_user") : "postgres"
+                    return ClientReply.Ok(jsonValue("postgresql://" + dbUser + ":" + encodeUrlComponent(cfg.text("db_pass")) + "@" + cfg.text("db_host") + ":" + cfg.text("db_port") + "/postgres"))
+                }
+            }
+
+            if typeId == "supabase-function" {
+                if outputKey == "url" { return ClientReply.Ok(jsonValue(projectUrl(ref) + "/functions/v1/" + rest)) }
+                if outputKey == "slug" { return ClientReply.Ok(jsonValue(rest)) }
+            }
+
+            if typeId == "supabase-api-key" && outputKey == "apiKey" {
+                if startsWith(rest, "legacy-") {
+                    targetName := substring(rest, 7, len(rest))
+                    kRes := revealedKeys(ref)
+                    if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+                    for k in kRes.rows("keys") {
+                        if k.text("name") == targetName && k.text("api_key") != "" {
+                            return ClientReply.Ok(jsonValue(k.text("api_key")))
+                        }
+                    }
+                    return ClientReply.Err("Supabase plugin: the legacy key could not be read.", 0)
+                }
+                res := sbGet(ctx, http, "/v1/projects/" + pathEncode(ref) + "/api-keys/" + pathEncode(rest), Json { reveal: "true" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                apiKey := res.get("body").text("api_key")
+                if apiKey == "" { return ClientReply.Err("Supabase plugin: the key could not be revealed.", 0) }
+                return ClientReply.Ok(jsonValue(apiKey))
+            }
+
+            if typeId == "supabase-bucket" {
+                if outputKey == "bucketName" { return ClientReply.Ok(jsonValue(rest)) }
+                if outputKey == "publicUrl" { return ClientReply.Ok(jsonValue(projectUrl(ref) + "/storage/v1/object/public/" + rest)) }
+            }
+
+            if typeId == "supabase-read-replica" && outputKey == "connectionString" {
+                parentResId := replace(resourceId, ":supabase-read-replica:", ":supabase-project:")
+                slashIdx := lastIndexOf(parentResId, "/")
+                if slashIdx > 0 {
+                    parentResId = substring(parentResId, 0, slashIdx)
+                }
+                pwRes := getStoredPassword(parentResId)
+                if !pwRes.flag("ok") { return ClientReply.Err(pwRes.text("error"), 0) }
+                plRes := poolersFor(ref)
+                if !plRes.flag("ok") { return ClientReply.Err(plRes.text("error"), plRes.num("status")) }
+                for p in plRes.rows("poolers") {
+                    if p.text("identifier") == rest {
+                        return ClientReply.Ok(jsonValue(poolerUrl(p, pwRes.text("password"), false)))
+                    }
+                }
+                return ClientReply.Err("Supabase plugin: no pooler endpoint for this replica yet.", 0)
+            }
+
+            if typeId == "supabase-auth" && outputKey == "siteUrl" {
+                res := sbGet(ctx, http, "/v1/projects/" + pathEncode(ref) + "/config/auth", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                cfg := res.get("body")
+                return ClientReply.Ok(jsonValue(cfg.kind() == "object" && cfg.get("site_url").kind() == "string" ? cfg.text("site_url") : ""))
+            }
+
+            if typeId == "supabase-signing-key" && outputKey == "publicJwk" {
+                res := sbGet(ctx, http, "/v1/projects/" + pathEncode(ref) + "/config/auth/signing-keys/" + pathEncode(rest), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                jwk := res.get("body").get("public_jwk")
+                return ClientReply.Ok(jsonValue(jwk.present() ? jwk.encode() : ""))
+            }
+
+            return ClientReply.Err("Supabase plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        enrichDetail: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            var fields = resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+
+            if typeId == "supabase-project" {
+                ref := fields.text("ref") != "" ? fields.text("ref") : resource.text("externalId")
+                base := "/v1/projects/" + pathEncode(ref)
+                running := startsWith(fields.text("status"), "ACTIVE")
+
+                if running {
+                    hRes := sbGet(ctx, http, base + "/health", Json { services: "auth,db,pooler,realtime,rest,storage" })
+                    if hRes.flag("ok") && hRes.get("body").present() {
+                        fields = fields.set(enrichKeyHealth(), jsonValue(hRes.get("body").encode()))
+                    }
+                    secRes := sbGet(ctx, http, base + "/advisors/security", Json {})
+                    perfRes := sbGet(ctx, http, base + "/advisors/performance", Json {})
+                    if (secRes.flag("ok") && secRes.get("body").present()) || (perfRes.flag("ok") && perfRes.get("body").present()) {
+                        secLints := secRes.flag("ok") ? secRes.get("body").rows("lints") : []
+                        perfLints := perfRes.flag("ok") ? perfRes.get("body").rows("lints") : []
+                        fields = fields.set(enrichKeyAdvisors(), jsonValue(Json { security: secLints, performance: perfLints }.encode()))
+                    }
+                    utilRes := sbGet(ctx, http, base + "/config/disk/util", Json {})
+                    if utilRes.flag("ok") && utilRes.get("body").present() {
+                        fields = fields.set(enrichKeyDiskUtil(), jsonValue(utilRes.get("body").encode()))
+                    }
+                    upgRes := sbGet(ctx, http, base + "/upgrade/eligibility", Json {})
+                    if upgRes.flag("ok") && upgRes.get("body").present() {
+                        fields = fields.set(enrichKeyUpgrade(), jsonValue(upgRes.get("body").encode()))
+                    }
+                    roRes := sbGet(ctx, http, base + "/readonly", Json {})
+                    if roRes.flag("ok") && roRes.get("body").present() {
+                        fields = fields.set(enrichKeyReadonly(), jsonValue(roRes.get("body").encode()))
+                    }
+                }
+
+                diskRes := sbGet(ctx, http, base + "/config/disk", Json {})
+                if diskRes.flag("ok") && diskRes.get("body").present() {
+                    fields = fields.set(enrichKeyDisk(), jsonValue(diskRes.get("body").encode()))
+                }
+                autoRes := sbGet(ctx, http, base + "/config/disk/autoscale", Json {})
+                if autoRes.flag("ok") && autoRes.get("body").present() {
+                    fields = fields.set(enrichKeyAutoscale(), jsonValue(autoRes.get("body").encode()))
+                }
+                addonsRes := sbGet(ctx, http, base + "/billing/addons", Json {})
+                if addonsRes.flag("ok") && addonsRes.get("body").present() {
+                    fields = fields.set(enrichKeyAddons(), jsonValue(addonsRes.get("body").encode()))
+                }
+                hostRes := sbGet(ctx, http, base + "/custom-hostname", Json {})
+                if hostRes.flag("ok") && hostRes.get("body").present() {
+                    fields = fields.set(enrichKeyCustomHostname(), jsonValue(hostRes.get("body").encode()))
+                }
+                vanRes := sbGet(ctx, http, base + "/vanity-subdomain", Json {})
+                if vanRes.flag("ok") && vanRes.get("body").present() {
+                    fields = fields.set(enrichKeyVanity(), jsonValue(vanRes.get("body").encode()))
+                }
+            }
+
+            if typeId == "supabase-organization" {
+                slug := fields.text("slug") != "" ? fields.text("slug") : resource.text("externalId")
+                mRes := sbGet(ctx, http, "/v1/organizations/" + pathEncode(slug) + "/members", Json {})
+                if mRes.flag("ok") && mRes.get("body").present() {
+                    fields = fields.set(enrichKeyMembers(), jsonValue(mRes.get("body").encode()))
+                }
+            }
+
+            return ClientReply.Ok(resource.set("fields", fields))
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderDetail(resource, resourceTypes)),
+
+        renderSidebarItem: (resource: Json) => renderSidebarItem(resource),
+
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("item")
+            fields := r.get("fields")
+            if typeId == "supabase-project" {
+                status := fields.text("status")
+                variant := status == "ACTIVE_HEALTHY" ? "status-healthy" : (status == "ACTIVE_UNHEALTHY" || status == "INACTIVE") ? "status-degraded" : "status-error"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Region", value: fields.text("region") },
+                    Json {
+                        label: "Status",
+                        value: status == "INACTIVE" ? "Paused" : toLower(replace(status, "_", " ")),
+                        variant
+                    },
+                    Json { label: "Compute", value: fields.text("computeSize") }
+                ]))
+            }
+            if typeId == "supabase-function" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Version", value: fields.text("version") },
+                    Json { label: "Status", value: fields.text("status") }
+                ]))
+            }
+            if typeId == "supabase-bucket" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Access", value: fields.flag("public") ? "Public" : "Private" }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+            res := getCreateConfig(ctx, http, typeId, parentId)
+            return res.flag("ok") ? ClientReply.Ok(res.get("config")) : ClientReply.Err(res.text("error"), res.num("status"))
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+
+            if typeId == "supabase-project" {
+                nameRes := requiredField(fields, "name", "a project name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                orgRes := requiredField(fields, "organizationSlug", "an organization")
+                if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), 0) }
+                regRes := requiredField(fields, "region", "a region")
+                if !regRes.flag("ok") { return ClientReply.Err(regRes.text("error"), 0) }
+                password := fields.text("dbPassword") != "" ? fields.text("dbPassword") : randomPassword()
+                var body = Json {
+                    name: nameRes.text("value"),
+                    organization_slug: orgRes.text("value"),
+                    db_pass: password,
+                    region_selection: Json { "type": "specific", code: regRes.text("value") }
+                }
+                if fields.text("computeSize") != "" {
+                    body = body.set("desired_instance_size", jsonValue(fields.text("computeSize")))
+                }
+                cRes := sbPost(ctx, http, "/v1/projects", Json {}, body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                resource := toProjectResource(ctx, http, cRes.get("body"), accountId, jsonValue(null), "", false)
+                var warnings: Json[] = []
+                if canKeep(secretsSvc) {
+                    kept := keepValue(secretsSvc, resource.text("id"), dbPasswordField(), password)
+                    if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                } else {
+                    warnings.push(Json {
+                        code: "password-not-stored",
+                        message: "This host cannot store secrets, so save the database password now: " + password
+                    })
+                }
+                return ClientReply.Ok(Json { resource, warnings })
+            }
+
+            refRes := targetProjectRef(fields, parentId)
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), 0) }
+            ref := refRes.text("ref")
+            base := "/v1/projects/" + pathEncode(ref)
+
+            if typeId == "supabase-branch" {
+                nameRes := requiredField(fields, "name", "a branch name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                var body = Json { branch_name: nameRes.text("value") }
+                if fields.text("gitBranch") != "" { body = body.set("git_branch", jsonValue(fields.text("gitBranch"))) }
+                persOpt := optBool(fields, "persistent")
+                if persOpt.flag("has") { body = body.set("persistent", persOpt.get("val")) }
+                dataOpt := optBool(fields, "withData")
+                if dataOpt.flag("has") { body = body.set("with_data", dataOpt.get("val")) }
+                if fields.text("computeSize") != "" { body = body.set("desired_instance_size", jsonValue(fields.text("computeSize"))) }
+                res := sbPost(ctx, http, base + "/branches", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toBranch(res.get("body"), accountId))
+            }
+
+            if typeId == "supabase-function" {
+                slugRes := requiredField(fields, "slug", "a slug")
+                if !slugRes.flag("ok") { return ClientReply.Err(slugRes.text("error"), 0) }
+                slug := slugRes.text("value")
+                fnName := fields.text("name") != "" ? fields.text("name") : slug
+                vjOpt := optBool(fields, "verifyJwt")
+                verifyJwt := vjOpt.flag("has") ? vjOpt.flag("val") : true
+                res := deployFunctionInternal(ref, slug, fields.text("code"), fnName, verifyJwt)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toFunction(res.get("body"), ref, accountId))
+            }
+
+            if typeId == "supabase-secret" {
+                nameRes := requiredField(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                sName := nameRes.text("value")
+                if startsWith(sName, "SUPABASE_") {
+                    return ClientReply.Err("Secret names cannot start with SUPABASE_; those are set by the platform.", 0)
+                }
+                valRes := requiredField(fields, "value", "a value")
+                if !valRes.flag("ok") { return ClientReply.Err(valRes.text("error"), 0) }
+                res := sbPost(ctx, http, base + "/secrets", Json {}, jsonValue([Json { name: sName, value: valRes.text("value") }]))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getResourceInternal(typeId, accountId + ":" + typeId + ":" + ref + "/" + sName, accountId)
+                return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+            }
+
+            if typeId == "supabase-api-key" {
+                nameRes := requiredField(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                var body = Json {
+                    "type": fields.text("type") == "publishable" ? "publishable" : "secret",
+                    name: nameRes.text("value")
+                }
+                if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+                res := sbPost(ctx, http, base + "/api-keys", Json { reveal: "true" }, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                keyObj := res.get("body")
+                var resource = toApiKey(keyObj, ref, accountId)
+                if keyObj.text("api_key") != "" {
+                    outs := resource.get("resolvedOutputs").set("apiKey", jsonValue(keyObj.text("api_key")))
+                    resource = resource.set("resolvedOutputs", outs)
+                }
+                return ClientReply.Ok(resource)
+            }
+
+            if typeId == "supabase-bucket" {
+                nameRes := requiredField(fields, "name", "a bucket name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                bName := nameRes.text("value")
+                kRes := secretKeyFor(ref)
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+                var input = Json {
+                    public: fields.text("public") == "true",
+                    allowedMimeTypes: splitList(fields.text("allowedMimeTypes"))
+                }
+                if fields.text("fileSizeLimit") != "" {
+                    input = input.set("fileSizeLimit", jsonValue(parseNumber(fields.text("fileSizeLimit"))))
+                }
+                cRes := createBucket(ctx, http, ref, kRes.text("key"), bName, input)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                got := getResourceInternal(typeId, accountId + ":" + typeId + ":" + ref + "/" + bName, accountId)
+                return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+            }
+
+            if typeId == "supabase-read-replica" {
+                regRes := requiredField(fields, "region", "a region")
+                if !regRes.flag("ok") { return ClientReply.Err(regRes.text("error"), 0) }
+                targetRegion := regRes.text("value")
+                sRes := sbPost(ctx, http, base + "/read-replicas/setup", Json {}, Json { read_replica_region: targetRegion })
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                pRes := fetchProject(ctx, http, ref)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                repRes := listReadReplicas(ctx, http, accountId, [pRes.get("project")])
+                if !repRes.flag("ok") { return ClientReply.Err(repRes.text("error"), repRes.num("status")) }
+                var matched = jsonValue(null)
+                for r in repRes.rows("items") {
+                    if r.get("fields").text("region") == targetRegion {
+                        matched = r
+                    }
+                }
+                if matched.present() { return ClientReply.Ok(matched) }
+                return ClientReply.Err("The read replica is being set up; refresh in a minute to see it.", 0)
+            }
+
+            if typeId == "supabase-sso-provider" {
+                var body = Json {
+                    "type": "saml",
+                    domains: splitList(fields.text("domains"))
+                }
+                if fields.text("metadataUrl") != "" { body = body.set("metadata_url", jsonValue(fields.text("metadataUrl"))) }
+                if fields.text("metadataXml") != "" { body = body.set("metadata_xml", jsonValue(fields.text("metadataXml"))) }
+                if fields.text("nameIdFormat") != "" { body = body.set("name_id_format", jsonValue(fields.text("nameIdFormat"))) }
+                res := sbPost(ctx, http, base + "/config/auth/sso/providers", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toSsoProvider(res.get("body"), ref, accountId))
+            }
+
+            if typeId == "supabase-third-party-auth" {
+                urlRes := requiredField(fields, "url", "a URL")
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), 0) }
+                urlVal := urlRes.text("value")
+                body := fields.text("source") == "jwks" ? Json { jwks_url: urlVal } : Json { oidc_issuer_url: urlVal }
+                cRes := sbPost(ctx, http, base + "/config/auth/third-party-auth", Json {}, body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                pRes := fetchProject(ctx, http, ref)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                tpaRes := listThirdPartyAuth(ctx, http, accountId, [pRes.get("project")])
+                if !tpaRes.flag("ok") { return ClientReply.Err(tpaRes.text("error"), tpaRes.num("status")) }
+                for r in tpaRes.rows("items") {
+                    f := r.get("fields")
+                    if f.text("oidcIssuerUrl") == urlVal || f.text("jwksUrl") == urlVal {
+                        return ClientReply.Ok(r)
+                    }
+                }
+                return ClientReply.Err("Supabase accepted the integration but did not list it yet; refresh shortly.", 0)
+            }
+
+            if typeId == "supabase-signing-key" {
+                var body = Json {
+                    algorithm: fields.text("algorithm") != "" ? fields.text("algorithm") : "ES256"
+                }
+                if fields.text("status") != "" { body = body.set("status", jsonValue(fields.text("status"))) }
+                res := sbPost(ctx, http, base + "/config/auth/signing-keys", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toSigningKey(res.get("body"), ref, accountId))
+            }
+
+            return ClientReply.Err("Supabase plugin: cannot create \"" + typeId + "\".", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            scoped := splitScoped(externalIdOf(resourceId))
+            ref := scoped.text("ref")
+            rest := scoped.text("rest")
+            base := "/v1/projects/" + pathEncode(ref)
+
+            if typeId == "supabase-project" {
+                uRes := updateProjectInternal(ref, fields)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            } else if typeId == "supabase-branch" {
+                var body = Json {}
+                if fields.text("name") != "" { body = body.set("branch_name", jsonValue(fields.text("name"))) }
+                if fields.get("gitBranch").exists() { body = body.set("git_branch", jsonValue(fields.text("gitBranch"))) }
+                persOpt := optBool(fields, "persistent")
+                if persOpt.flag("has") { body = body.set("persistent", persOpt.get("val")) }
+                if fields.get("notifyUrl").exists() { body = body.set("notify_url", jsonValue(fields.text("notifyUrl"))) }
+                r := sbPatch(ctx, http, "/v1/branches/" + pathEncode(rest), Json {}, body)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            } else if typeId == "supabase-function" {
+                var body = Json {}
+                if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+                vjOpt := optBool(fields, "verifyJwt")
+                if vjOpt.flag("has") { body = body.set("verify_jwt", vjOpt.get("val")) }
+                r := sbPatch(ctx, http, base + "/functions/" + pathEncode(rest), Json {}, body)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            } else if typeId == "supabase-secret" {
+                if fields.text("value") != "" {
+                    r := sbPost(ctx, http, base + "/secrets", Json {}, jsonValue([Json { name: rest, value: fields.text("value") }]))
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == "supabase-api-key" {
+                if startsWith(rest, "legacy-") { return ClientReply.Err("Legacy keys cannot be edited.", 0) }
+                r := sbPatch(ctx, http, base + "/api-keys/" + pathEncode(rest), Json {}, Json { description: fields.text("description") })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            } else if typeId == "supabase-bucket" {
+                kRes := secretKeyFor(ref)
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+                var input = Json {}
+                pubOpt := optBool(fields, "public")
+                if pubOpt.flag("has") { input = input.set("public", pubOpt.get("val")) }
+                if fields.get("fileSizeLimit").exists() {
+                    if fields.text("fileSizeLimit") != "" {
+                        input = input.set("fileSizeLimit", jsonValue(parseNumber(fields.text("fileSizeLimit"))))
+                    } else {
+                        input = input.set("fileSizeLimit", jsonValue(null))
+                    }
+                }
+                if fields.get("allowedMimeTypes").exists() {
+                    input = input.set("allowedMimeTypes", jsonValue(splitList(fields.text("allowedMimeTypes"))))
+                }
+                r := updateBucket(ctx, http, ref, kRes.text("key"), rest, input)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            } else if typeId == "supabase-sso-provider" {
+                var body = Json {}
+                if fields.text("metadataUrl") != "" { body = body.set("metadata_url", jsonValue(fields.text("metadataUrl"))) }
+                if fields.get("domains").exists() { body = body.set("domains", jsonValue(splitList(fields.text("domains")))) }
+                if fields.text("nameIdFormat") != "" { body = body.set("name_id_format", jsonValue(fields.text("nameIdFormat"))) }
+                r := sbPut(ctx, http, base + "/config/auth/sso/providers/" + pathEncode(rest), Json {}, body)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            } else if typeId == "supabase-signing-key" {
+                if fields.text("status") != "" {
+                    r := sbPatch(ctx, http, base + "/config/auth/signing-keys/" + pathEncode(rest), Json {}, Json { status: fields.text("status") })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else {
+                return ClientReply.Err("Supabase plugin: cannot update \"" + typeId + "\".", 0)
+            }
+
+            got := getResourceInternal(typeId, resourceId, accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            scoped := splitScoped(externalIdOf(resourceId))
+            ref := scoped.text("ref")
+            rest := scoped.text("rest")
+            base := "/v1/projects/" + pathEncode(ref)
+
+            var res = Json { ok: false, error: "Supabase plugin: \"" + typeId + "\" cannot be deleted." }
+            if typeId == "supabase-project" {
+                res = sbDelete(ctx, http, base, Json {}, jsonValue(null))
+            } else if typeId == "supabase-branch" {
+                res = sbDelete(ctx, http, "/v1/branches/" + pathEncode(rest), Json {}, jsonValue(null))
+            } else if typeId == "supabase-function" {
+                res = sbDelete(ctx, http, base + "/functions/" + pathEncode(rest), Json {}, jsonValue(null))
+            } else if typeId == "supabase-secret" {
+                res = sbDelete(ctx, http, base + "/secrets", Json {}, jsonValue([rest]))
+            } else if typeId == "supabase-api-key" {
+                if startsWith(rest, "legacy-") {
+                    return ClientReply.Err("Legacy keys cannot be deleted; turn them off on the project instead.", 0)
+                }
+                res = sbDelete(ctx, http, base + "/api-keys/" + pathEncode(rest), Json {}, jsonValue(null))
+            } else if typeId == "supabase-bucket" {
+                kRes := secretKeyFor(ref)
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+                res = deleteBucket(ctx, http, ref, kRes.text("key"), rest)
+            } else if typeId == "supabase-read-replica" {
+                res = sbPost(ctx, http, base + "/read-replicas/remove", Json {}, Json { database_identifier: rest })
+            } else if typeId == "supabase-sso-provider" {
+                res = sbDelete(ctx, http, base + "/config/auth/sso/providers/" + pathEncode(rest), Json {}, jsonValue(null))
+            } else if typeId == "supabase-third-party-auth" {
+                res = sbDelete(ctx, http, base + "/config/auth/third-party-auth/" + pathEncode(rest), Json {}, jsonValue(null))
+            } else if typeId == "supabase-signing-key" {
+                res = sbDelete(ctx, http, base + "/config/auth/signing-keys/" + pathEncode(rest), Json {}, jsonValue(null))
+            }
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            scoped := splitScoped(externalIdOf(resourceId))
+            ref := scoped.text("ref")
+            rest := scoped.text("rest")
+            base := "/v1/projects/" + pathEncode(ref)
+
+            if typeId == "supabase-project" {
+                if actionId == "pause" {
+                    r := sbPost(ctx, http, base + "/pause", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "restore" {
+                    r := sbPost(ctx, http, base + "/restore", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "restart" {
+                    r := sbPost(ctx, http, base + "/restart", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "reset-db-password" {
+                    r := resetDbPassword(resourceId, "")
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "disable-readonly" {
+                    r := sbPost(ctx, http, base + "/readonly/temporary-disable", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "reverify-custom-hostname" {
+                    r := sbPost(ctx, http, base + "/custom-hostname/reverify", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "activate-custom-hostname" {
+                    r := sbPost(ctx, http, base + "/custom-hostname/activate", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "unban-all" {
+                    bRes := sbPost(ctx, http, base + "/network-bans/retrieve", Json {}, jsonValue(null))
+                    if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+                    ips := bRes.get("body").rows("banned_ipv4_addresses")
+                    if ips.length > 0 {
+                        var ipStrs: string[] = []
+                        for ip in ips { ipStrs.push(ip.asText()) }
+                        dRes := sbDelete(ctx, http, base + "/network-bans", Json {}, Json { ipv4_addresses: ipStrs })
+                        if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                    }
+                    return ClientReply.Void
+                }
+                if actionId == "upgrade-postgres" {
+                    eRes := sbGet(ctx, http, base + "/upgrade/eligibility", Json {})
+                    if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), eRes.num("status")) }
+                    elig := eRes.get("body")
+                    targets := elig.rows("target_upgrade_versions")
+                    if !elig.flag("eligible") || targets.length == 0 {
+                        return ClientReply.Err("Supabase reports this project is not eligible for an upgrade right now.", 0)
+                    }
+                    target := targets[targets.length - 1]
+                    uRes := sbPost(ctx, http, base + "/upgrade", Json {}, Json {
+                        target_version: target.text("postgres_version"),
+                        release_channel: target.text("release_channel")
+                    })
+                    return uRes.flag("ok") ? ClientReply.Void : ClientReply.Err(uRes.text("error"), uRes.num("status"))
+                }
+            }
+
+            if typeId == "supabase-branch" {
+                bPath := "/v1/branches/" + pathEncode(rest)
+                if actionId == "push" {
+                    r := sbPost(ctx, http, bPath + "/push", Json {}, Json {})
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "merge" {
+                    r := sbPost(ctx, http, bPath + "/merge", Json {}, Json {})
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "reset" {
+                    r := sbPost(ctx, http, bPath + "/reset", Json {}, Json {})
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+                if actionId == "restore-branch" {
+                    r := sbPost(ctx, http, bPath + "/restore", Json {}, jsonValue(null))
+                    return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+                }
+            }
+
+            if typeId == "supabase-bucket" && actionId == "empty" {
+                kRes := secretKeyFor(ref)
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+                r := emptyBucket(ctx, http, ref, kRes.text("key"), rest)
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            if typeId == "supabase-signing-key" && (actionId == "rotate-in" || actionId == "revoke") {
+                nextStatus := actionId == "rotate-in" ? "in_use" : "revoked"
+                r := sbPatch(ctx, http, base + "/config/auth/signing-keys/" + pathEncode(rest), Json {}, Json { status: nextStatus })
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+
+            return ClientReply.Err("Supabase plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\".", 0)
+        },
+
+        listStorageObjects: (bucket: string, prefix: Json) => {
+            prefixStr := prefix.present() ? prefix.asText() : ""
+            hRes := parseBucketHandle(bucket)
+            if !hRes.flag("ok") { return ClientReply.Err(hRes.text("error"), 0) }
+            ref := hRes.text("ref")
+            kRes := secretKeyFor(ref)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            res := listObjects(ctx, http, ref, kRes.text("key"), hRes.text("bucket"), prefixStr)
+            return res.flag("ok") ? ClientReply.Ok(res.get("items")) : ClientReply.Err(res.text("error"), res.num("status"))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            scoped := splitScoped(externalIdOf(resourceId))
+            ref := scoped.text("ref")
+            rest := scoped.text("rest")
+            if resourceTypeId == "supabase-project" {
+                res := fetchProjectMetrics(ctx, http, ref, timeRange)
+                return res.flag("ok") ? ClientReply.Ok(res.get("series")) : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if resourceTypeId == "supabase-function" {
+                fnRes := sbGet(ctx, http, "/v1/projects/" + pathEncode(ref) + "/functions/" + pathEncode(rest), Json {})
+                if !fnRes.flag("ok") { return ClientReply.Err(fnRes.text("error"), fnRes.num("status")) }
+                fnId := fnRes.get("body").text("id")
+                if fnId == "" { return ClientReply.Ok(jsonValue([])) }
+                res := fetchFunctionMetrics(ctx, http, ref, fnId, timeRange)
+                return res.flag("ok") ? ClientReply.Ok(res.get("series")) : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        getLogs: (typeId: string, resourceId: string, _accountId: string, options: Json) => {
+            params := options.kind() == "object" ? options : Json {}
+            scoped := splitScoped(externalIdOf(resourceId))
+            ref := scoped.text("ref")
+            rest := scoped.text("rest")
+            if typeId == "supabase-project" {
+                res := fetchProjectLogs(ctx, http, ref, params)
+                return res.flag("ok") ? ClientReply.Ok(res.get("result")) : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "supabase-function" {
+                fnRes := sbGet(ctx, http, "/v1/projects/" + pathEncode(ref) + "/functions/" + pathEncode(rest), Json {})
+                if !fnRes.flag("ok") { return ClientReply.Err(fnRes.text("error"), fnRes.num("status")) }
+                fnId := fnRes.get("body").text("id")
+                res := fetchFunctionLogs(ctx, http, ref, fnId, params)
+                return res.flag("ok") ? ClientReply.Ok(res.get("result")) : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+        },
+
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("dateRange").kind() == "object"
+                    ? opts.get("dateRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            projsRes := fetchProjects(ctx, http)
+            if !projsRes.flag("ok") { return ClientReply.Err(projsRes.text("error"), projsRes.num("status")) }
+            res := fetchSupabaseCostData(ctx, http, projsRes.rows("items"), costRange, now())
+            return res.flag("ok") ? ClientReply.Ok(res.get("rows")) : ClientReply.Err(res.text("error"), res.num("status"))
+        },
+
+        fetchQuotas: (_opts: Json) => {
+            projsRes := fetchProjects(ctx, http)
+            if !projsRes.flag("ok") {
+                if projsRes.num("status") == 403 {
+                    return ClientReply.Err("The access token cannot read disk utilization. A scoped token needs project read access.", 403)
+                }
+                return ClientReply.Err(projsRes.text("error"), projsRes.num("status"))
+            }
+            res := fetchDiskQuotas(ctx, http, projsRes.rows("items"))
+            if !res.flag("ok") {
+                if res.num("status") == 403 {
+                    return ClientReply.Err("The access token cannot read disk utilization. A scoped token needs project read access.", 403)
+                }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Ok(res.get("quotas"))
+        },
+
+        capabilities
+    }
+}

@@ -1,0 +1,104 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, contains, startsWith, substring, len } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import { testPattern, findMatches } from "std/regex"
+import { parseStatusFeedXml } from "@infrawrench/ship-plugin-base"
+import { regionIds, tService, tReplica } from "./catalog"
+
+func maxAgeMs() number { return 1209600000 }
+
+func stateOf(raw: string) string {
+    s := toLower(raw)
+    if s == "resolved" || s == "completed" || s == "postmortem" || s == "cancelled" {
+        return "resolved"
+    }
+    if s == "identified" { return "identified" }
+    if s == "monitoring" || s == "mitigated" || s == "verifying" { return "monitoring" }
+    return "investigating"
+}
+
+func componentScope(component: string) Json {
+    c := toLower(component)
+    if c == "" {
+        return Json { resourceTypes: [], services: [], providerWide: true }
+    }
+    if contains(c, "console") || contains(c, "api") {
+        return Json { resourceTypes: [], services: [component], providerWide: true }
+    }
+    if startsWith(c, "database") {
+        return Json { resourceTypes: [tService(), tReplica()], services: [component], providerWide: false }
+    }
+    return Json { resourceTypes: [], services: [component], providerWide: false }
+}
+
+func stripLeadingBracketState(text: string) string {
+    m := findMatches("^\\s*\\[[^\\]]+\\]\\s*", "", text).list()
+    if m.length == 0 || m[0].list().length == 0 { return text }
+    prefix := m[0].list()[0].asText()
+    return substring(text, len(prefix), len(text))
+}
+
+export func parseTimescaleStatusFeed(body: string, nowMs: number) Json {
+    if !testPattern("<rss[\\s>]", "i", body) && !testPattern("<channel[\\s>]", "i", body) {
+        return Json { ok: false, error: "Tiger Data status feed: not an RSS document" }
+    }
+    refNow := nowMs > 0 ? nowMs : now()
+    knownRegions := regionIds()
+    maintStates := ["scheduled", "in progress", "completed", "cancelled"]
+
+    var out: Json[] = []
+    for item in parseStatusFeedXml(body) {
+        pub := item.text("publishedAt")
+        if pub == "" { continue }
+        at := isoMillis(pub)
+        if !finite(at) { continue }
+
+        text := item.text("description")
+        stateMatch := findMatches("^\\s*\\[([^\\]]+)\\]", "", text).list()
+        rawState := stateMatch.length > 0 && stateMatch[0].list().length > 1 ? trim(stateMatch[0].list()[1].asText()) : ""
+        state := stateOf(rawState)
+        if state == "resolved" && refNow - at > maxAgeMs() { continue }
+
+        compMatch := findMatches("Impacted:\\s*(.+?)\\s*$", "i", text).list()
+        component := compMatch.length > 0 && compMatch[0].list().length > 1 ? trim(compMatch[0].list()[1].asText()) : ""
+
+        title := item.text("title")
+        maintenance := includes(maintStates, toLower(rawState)) || testPattern("maintenance", "i", title)
+        impact := maintenance ? "maintenance" : "major"
+
+        var foundRegions: string[] = []
+        for tokMatch in findMatches("[a-z0-9-]+", "i", text).list() {
+            tok := toLower(tokMatch.list()[0].asText())
+            if includes(knownRegions, tok) && !includes(foundRegions, tok) {
+                foundRegions.push(tok)
+            }
+        }
+
+        sc := componentScope(component)
+        providerWide := component != "" ? sc.flag("providerWide") : (foundRegions.length == 0)
+        stripped := stripLeadingBracketState(text)
+        clipped := len(stripped) > 500 ? substring(stripped, 0, 500) : stripped
+        lastUpdateText := trim(clipped)
+
+        atIso := isoFromMillis(at)
+        var inc = Json {
+            externalId: item.text("guid"),
+            title,
+            state,
+            impact,
+            startedAt: atIso,
+            lastUpdateAt: atIso,
+            regions: foundRegions,
+            services: sc.get("services")
+        }
+        if item.text("link") != "" { inc = inc.set("url", jsonValue(item.text("link"))) }
+        if state == "resolved" { inc = inc.set("resolvedAt", jsonValue(atIso)) }
+        if lastUpdateText != "" { inc = inc.set("lastUpdateText", jsonValue(lastUpdateText)) }
+        if sc.rows("resourceTypes").length > 0 { inc = inc.set("resourceTypes", sc.get("resourceTypes")) }
+        if providerWide { inc = inc.set("providerWide", jsonValue(true)) }
+        out.push(inc)
+    }
+    return Json { ok: true, items: out }
+}

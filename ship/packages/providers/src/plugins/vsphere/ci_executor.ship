@@ -1,0 +1,516 @@
+import { jsonValue } from "std/json"
+import { trim, join, len, substring, indexOf, startsWith, endsWith, toLower, contains } from "std/str"
+import { ceil, max } from "std/math"
+import { testPattern } from "std/regex"
+import { encodeUrlComponent } from "std/url"
+import { ciJobTag, ciTag } from "@infrawrench/ship-plugin-base"
+
+export func ciCategory() string { return "infrawrench-ci" }
+func namePrefix() string { return "iwci-" }
+
+export func ciPrivileges() string[] {
+    return [
+        "VirtualMachine.Provisioning.Clone",
+        "VirtualMachine.Provisioning.DeployTemplate",
+        "VirtualMachine.Provisioning.Customize",
+        "VirtualMachine.Inventory.CreateFromExisting",
+        "VirtualMachine.Inventory.Delete",
+        "VirtualMachine.Interact.PowerOn",
+        "VirtualMachine.Interact.PowerOff",
+        "Resource.AssignVMToPool",
+        "Datastore.AllocateSpace",
+        "InventoryService.Tagging.CreateCategory",
+        "InventoryService.Tagging.CreateTag",
+        "InventoryService.Tagging.AttachTag",
+        "InventoryService.Tagging.ObjectAttachable"
+    ]
+}
+
+func wrapDeniedError(statusCode: number, message: string) string {
+    if statusCode != 403 { return message }
+    return message + " A CI job needs " + join(ciPrivileges(), ", ") + "."
+}
+
+export func vmName(spec: Json) string {
+    tags := spec.get("tags")
+    jobVal := tags.kind() == "object" ? tags.get(ciJobTag()) : jsonValue(null)
+    source := jobVal.kind() == "string" ? jobVal.asText() : spec.text("name")
+    full := namePrefix() + source
+    return len(full) > 80 ? substring(full, 0, 80) : full
+}
+
+export func userData(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    var body = bootstrap
+    if startsWith(body, "#!") {
+        nl := indexOf(body, "\n")
+        if nl >= 0 {
+            body = substring(body, nl + 1, len(body))
+        }
+    }
+    return join([
+        "#!/bin/sh",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+func sanitizeHostname(raw: string) string {
+    lower := toLower(raw)
+    n := len(lower)
+    var out = ""
+    var inInvalid = false
+    var i = 0
+    for i < n {
+        ch := substring(lower, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyz0123456789-", ch) {
+            out = out + ch
+            inInvalid = false
+        } else {
+            if !inInvalid {
+                out = out + "-"
+                inInvalid = true
+            }
+        }
+        i = i + 1
+    }
+    if len(out) > 63 { out = substring(out, 0, 63) }
+    for endsWith(out, "-") {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+export func customization(name: string, bootstrap: string, maxSeconds: number) Json {
+    host := sanitizeHostname(name)
+    return Json {
+        spec: Json {
+            configuration_spec: Json {
+                cloud_config: Json {
+                    "type": "CLOUDINIT",
+                    cloudinit: Json {
+                        metadata: "instance-id: " + host + "\nlocal-hostname: " + host + "\n",
+                        userdata: userData(bootstrap, maxSeconds)
+                    }
+                }
+            },
+            global_DNS_settings: Json {},
+            interfaces: []
+        }
+    }
+}
+
+func handleOf(vmId: string, name: string) Json {
+    return Json {
+        id: vmId,
+        label: "vsphere vm " + vmId + " " + name,
+        data: Json { name }
+    }
+}
+
+func findVmByName(
+    req: (method: string, path: string, query: Json, body: Json, hasBody: bool) => Json,
+    name: string
+) Json {
+    res := req("GET", "/vcenter/vm", Json { names: [name] }, jsonValue(null), false)
+    if !res.flag("ok") { return res }
+    list := res.get("body").list()
+    if list.length == 0 { return Json { ok: true, found: false, vm: null } }
+    return Json { ok: true, found: true, vm: list[0] }
+}
+
+func findSourceTemplate(
+    req: (method: string, path: string, query: Json, body: Json, hasBody: bool) => Json,
+    image: string
+) Json {
+    if testPattern("^vm-[0-9]+$", "", image) {
+        return Json { ok: true, source: image, status: 200, error: "" }
+    }
+    res := req("GET", "/vcenter/vm", Json { names: [image] }, jsonValue(null), false)
+    if !res.flag("ok") {
+        return Json { ok: false, source: "", status: res.num("status"), error: res.text("error") }
+    }
+    found := res.get("body").list()
+    if found.length == 0 {
+        return Json { ok: false, source: "", status: 404, error: "No VM or template named " + image + " in vCenter." }
+    }
+    if found.length > 1 {
+        var ids: string[] = []
+        for v in found { ids.push(v.text("vm")) }
+        return Json {
+            ok: false,
+            source: "",
+            status: 400,
+            error: "More than one VM is named " + image + "; name the template by id in `cloud.image` (" + join(ids, ", ") + ")."
+        }
+    }
+    return Json { ok: true, source: found[0].text("vm"), status: 200, error: "" }
+}
+
+func lookupPlacementByName(
+    req: (method: string, path: string, query: Json, body: Json, hasBody: bool) => Json,
+    path: string,
+    key: string,
+    placementKey: string,
+    region: string
+) Json {
+    res := req("GET", path, Json { names: [region] }, jsonValue(null), false)
+    if !res.flag("ok") { return Json { ok: false, found: false, status: res.num("status"), error: res.text("error"), placement: null } }
+    rows := res.get("body").list()
+    if rows.length > 0 && rows[0].text(key) != "" {
+        var pl = Json {}
+        pl = pl.set(placementKey, jsonValue(rows[0].text(key)))
+        return Json { ok: true, found: true, status: 200, error: "", placement: pl }
+    }
+    return Json { ok: true, found: false, status: 200, error: "", placement: null }
+}
+
+func resolveCiPlacement(
+    req: (method: string, path: string, query: Json, body: Json, hasBody: bool) => Json,
+    region: string
+) Json {
+    if region != "" {
+        cRes := lookupPlacementByName(req, "/vcenter/cluster", "cluster", "cluster", region)
+        if !cRes.flag("ok") { return cRes }
+        if cRes.flag("found") { return cRes }
+
+        pRes := lookupPlacementByName(req, "/vcenter/resource-pool", "resource_pool", "resource_pool", region)
+        if !pRes.flag("ok") { return pRes }
+        if pRes.flag("found") { return pRes }
+
+        hRes := lookupPlacementByName(req, "/vcenter/host", "host", "host", region)
+        if !hRes.flag("ok") { return hRes }
+        if hRes.flag("found") { return hRes }
+
+        return Json {
+            ok: false,
+            found: false,
+            status: 400,
+            error: "No cluster, resource pool or host named " + region + " in vCenter.",
+            placement: null
+        }
+    }
+    cRes := req("GET", "/vcenter/cluster", Json {}, jsonValue(null), false)
+    if !cRes.flag("ok") {
+        return Json { ok: false, found: false, status: cRes.num("status"), error: cRes.text("error"), placement: null }
+    }
+    clusters := cRes.get("body").list()
+    if clusters.length == 1 && clusters[0].text("cluster") != "" {
+        return Json {
+            ok: true,
+            found: true,
+            status: 200,
+            error: "",
+            placement: Json { cluster: clusters[0].text("cluster") }
+        }
+    }
+    return Json { ok: true, found: false, status: 200, error: "", placement: null }
+}
+
+func ensureScopeTag(
+    req: (method: string, path: string, query: Json, body: Json, hasBody: bool) => Json,
+    scope: string,
+    create: bool
+) Json {
+    catsRes := req("GET", "/cis/tagging/category", Json {}, jsonValue(null), false)
+    if !catsRes.flag("ok") {
+        return Json { ok: false, tagId: "", status: catsRes.num("status"), error: catsRes.text("error") }
+    }
+    var categoryId = ""
+    for catItem in catsRes.get("body").list() {
+        cid := catItem.asText()
+        if cid == "" { continue }
+        cRes := req("GET", "/cis/tagging/category/" + encodeUrlComponent(cid), Json {}, jsonValue(null), false)
+        if !cRes.flag("ok") {
+            return Json { ok: false, tagId: "", status: cRes.num("status"), error: cRes.text("error") }
+        }
+        if cRes.get("body").text("name") == ciCategory() {
+            categoryId = cid
+            break
+        }
+    }
+    if categoryId == "" {
+        if !create { return Json { ok: true, tagId: "", status: 200, error: "" } }
+        createCatRes := req("POST", "/cis/tagging/category", Json {}, Json {
+            name: ciCategory(),
+            description: "Infrawrench CI jobs' VMs",
+            cardinality: "MULTIPLE",
+            associable_types: ["VirtualMachine"]
+        }, true)
+        if !createCatRes.flag("ok") {
+            return Json { ok: false, tagId: "", status: createCatRes.num("status"), error: createCatRes.text("error") }
+        }
+        categoryId = createCatRes.get("body").asText()
+    }
+    tagsRes := req("POST", "/cis/tagging/tag", Json { action: "list-tags-for-category" }, Json { category_id: categoryId }, true)
+    if !tagsRes.flag("ok") {
+        return Json { ok: false, tagId: "", status: tagsRes.num("status"), error: tagsRes.text("error") }
+    }
+    for tagItem in tagsRes.get("body").list() {
+        tid := tagItem.asText()
+        if tid == "" { continue }
+        tRes := req("GET", "/cis/tagging/tag/" + encodeUrlComponent(tid), Json {}, jsonValue(null), false)
+        if !tRes.flag("ok") {
+            return Json { ok: false, tagId: "", status: tRes.num("status"), error: tRes.text("error") }
+        }
+        if tRes.get("body").text("name") == scope {
+            return Json { ok: true, tagId: tid, status: 200, error: "" }
+        }
+    }
+    if !create { return Json { ok: true, tagId: "", status: 200, error: "" } }
+    createTagRes := req("POST", "/cis/tagging/tag", Json {}, Json {
+        name: scope,
+        description: "Infrawrench CI jobs of one organization",
+        category_id: categoryId
+    }, true)
+    if !createTagRes.flag("ok") {
+        return Json { ok: false, tagId: "", status: createTagRes.num("status"), error: createTagRes.text("error") }
+    }
+    return Json { ok: true, tagId: createTagRes.get("body").asText(), status: 200, error: "" }
+}
+
+export func vsphereCiPreflight(
+    req: (method: string, path: string, query: Json, body: Json, hasBody: bool) => Json,
+    kind: string
+) Json {
+    if kind != "vm" {
+        return Json { ok: false, error: "vSphere runs CI jobs of kind `vm` only, not `" + kind + "`." }
+    }
+    var problems: string[] = []
+    r1 := req("GET", "/vcenter/vm", Json { names: ["infrawrench-ci-preflight"] }, jsonValue(null), false)
+    if !r1.flag("ok") {
+        problems.push("vCenter did not answer: " + r1.text("error"))
+    } else {
+        r2 := req("GET", "/cis/tagging/category", Json {}, jsonValue(null), false)
+        if !r2.flag("ok") {
+            problems.push("vCenter did not answer: " + r2.text("error"))
+        }
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            ok: problems.length == 0,
+            missing: [],
+            problems
+        }
+    }
+}
+
+export func vsphereCiTeardown(
+    req: (method: string, path: string, query: Json, body: Json, hasBody: bool) => Json,
+    handle: Json
+) Json {
+    vmPath := "/vcenter/vm/" + encodeUrlComponent(handle.text("id"))
+    stopRes := req("POST", vmPath + "/power", Json { action: "stop" }, jsonValue(null), false)
+    if !stopRes.flag("ok") {
+        st := stopRes.num("status")
+        if st == 404 { return Json { ok: true } }
+        if st != 400 {
+            return Json { ok: false, status: st, error: wrapDeniedError(st, stopRes.text("error")) }
+        }
+    }
+    delRes := req("DELETE", vmPath, Json {}, jsonValue(null), false)
+    if !delRes.flag("ok") {
+        st := delRes.num("status")
+        if st == 404 { return Json { ok: true } }
+        return Json { ok: false, status: st, error: wrapDeniedError(st, delRes.text("error")) }
+    }
+    return Json { ok: true }
+}
+
+export func vsphereCiStart(
+    req: (method: string, path: string, query: Json, body: Json, hasBody: bool) => Json,
+    spec: Json
+) Json {
+    kind := spec.text("kind")
+    if kind != "vm" {
+        return Json { ok: false, error: "vSphere runs CI jobs of kind `vm` only, not `" + kind + "`." }
+    }
+    if trim(spec.text("gpu")) != "" {
+        return Json { ok: false, error: "A vSphere CI job gets the template's devices; `cloud.gpu` is not offered." }
+    }
+    if trim(spec.text("machine")) != "" {
+        return Json { ok: false, error: "A vSphere CI job is sized by its template: the clone API cannot change CPUs or memory, so leave `cloud.machine` out and pick a template of the size you want." }
+    }
+    image := spec.text("image")
+    if image == "" {
+        return Json { ok: false, error: "Name the VM template to clone in `cloud.image` (its name or its id, like vm-42)." }
+    }
+
+    name := vmName(spec)
+    tags := spec.get("tags")
+    scope := tags.kind() == "object" ? tags.text(ciTag()) : ""
+
+    existingRes := findVmByName(req, name)
+    if !existingRes.flag("ok") {
+        return Json { ok: false, error: wrapDeniedError(existingRes.num("status"), existingRes.text("error")) }
+    }
+    if existingRes.flag("found") {
+        return Json { ok: true, handle: handleOf(existingRes.get("vm").text("vm"), name) }
+    }
+
+    srcRes := findSourceTemplate(req, image)
+    if !srcRes.flag("ok") {
+        return Json { ok: false, error: wrapDeniedError(srcRes.num("status"), srcRes.text("error")) }
+    }
+
+    plRes := resolveCiPlacement(req, spec.text("region"))
+    if !plRes.flag("ok") {
+        return Json { ok: false, error: wrapDeniedError(plRes.num("status"), plRes.text("error")) }
+    }
+
+    var cloneBody = Json {
+        source: srcRes.text("source"),
+        name,
+        power_on: false
+    }
+    if plRes.flag("found") {
+        cloneBody = cloneBody.set("placement", plRes.get("placement"))
+    }
+    cloneRes := req("POST", "/vcenter/vm", Json { action: "clone" }, cloneBody, true)
+    if !cloneRes.flag("ok") {
+        return Json { ok: false, error: wrapDeniedError(cloneRes.num("status"), cloneRes.text("error")) }
+    }
+    vmId := cloneRes.get("body").asText()
+    handle := handleOf(vmId, name)
+
+    if scope != "" {
+        tagRes := ensureScopeTag(req, scope, true)
+        if !tagRes.flag("ok") {
+            vsphereCiTeardown(req, handle)
+            return Json { ok: false, error: wrapDeniedError(tagRes.num("status"), tagRes.text("error")) }
+        }
+        tagId := tagRes.text("tagId")
+        if tagId != "" {
+            attRes := req(
+                "POST",
+                "/cis/tagging/tag-association/" + encodeUrlComponent(tagId),
+                Json { action: "attach" },
+                Json { object_id: Json { "type": "VirtualMachine", id: vmId } },
+                true
+            )
+            if !attRes.flag("ok") {
+                vsphereCiTeardown(req, handle)
+                return Json { ok: false, error: wrapDeniedError(attRes.num("status"), attRes.text("error")) }
+            }
+        }
+    }
+
+    custRes := req(
+        "PUT",
+        "/vcenter/vm/" + encodeUrlComponent(vmId) + "/guest/customization",
+        Json {},
+        customization(name, spec.text("bootstrap"), spec.num("maxSeconds")),
+        true
+    )
+    if !custRes.flag("ok") {
+        vsphereCiTeardown(req, handle)
+        return Json { ok: false, error: wrapDeniedError(custRes.num("status"), custRes.text("error")) }
+    }
+
+    startRes := req(
+        "POST",
+        "/vcenter/vm/" + encodeUrlComponent(vmId) + "/power",
+        Json { action: "start" },
+        jsonValue(null),
+        false
+    )
+    if !startRes.flag("ok") {
+        vsphereCiTeardown(req, handle)
+        return Json { ok: false, error: wrapDeniedError(startRes.num("status"), startRes.text("error")) }
+    }
+
+    return Json { ok: true, handle }
+}
+
+export func vsphereCiStatus(
+    req: (method: string, path: string, query: Json, body: Json, hasBody: bool) => Json,
+    handle: Json
+) Json {
+    res := req("GET", "/vcenter/vm/" + encodeUrlComponent(handle.text("id")) + "/power", Json {}, jsonValue(null), false)
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" } }
+        }
+        return Json { ok: false, error: res.text("error") }
+    }
+    state := res.get("body").text("state")
+    if state == "POWERED_ON" {
+        return Json { ok: true, status: Json { state: "running" } }
+    }
+    var stObj = Json { state: "stopped" }
+    if state != "" { stObj = stObj.set("detail", jsonValue(state)) }
+    return Json { ok: true, status: stObj }
+}
+
+export func vsphereCiListTagged(
+    req: (method: string, path: string, query: Json, body: Json, hasBody: bool) => Json,
+    tagKey: string
+) Json {
+    if tagKey != ciTag() { return Json { ok: true, items: [] } }
+    catsRes := req("GET", "/cis/tagging/category", Json {}, jsonValue(null), false)
+    if !catsRes.flag("ok") { return Json { ok: false, items: [], error: catsRes.text("error") } }
+    var categoryId = ""
+    for catItem in catsRes.get("body").list() {
+        cid := catItem.asText()
+        if cid == "" { continue }
+        cRes := req("GET", "/cis/tagging/category/" + encodeUrlComponent(cid), Json {}, jsonValue(null), false)
+        if !cRes.flag("ok") { return Json { ok: false, items: [], error: cRes.text("error") } }
+        if cRes.get("body").text("name") == ciCategory() {
+            categoryId = cid
+        }
+    }
+    if categoryId == "" { return Json { ok: true, items: [] } }
+    tagsRes := req("POST", "/cis/tagging/tag", Json { action: "list-tags-for-category" }, Json { category_id: categoryId }, true)
+    if !tagsRes.flag("ok") { return Json { ok: false, items: [], error: tagsRes.text("error") } }
+
+    var out: Json[] = []
+    for tagItem in tagsRes.get("body").list() {
+        tagId := tagItem.asText()
+        if tagId == "" { continue }
+        tRes := req("GET", "/cis/tagging/tag/" + encodeUrlComponent(tagId), Json {}, jsonValue(null), false)
+        if !tRes.flag("ok") { return Json { ok: false, items: [], error: tRes.text("error") } }
+        tagName := tRes.get("body").text("name")
+
+        objRes := req(
+            "POST",
+            "/cis/tagging/tag-association/" + encodeUrlComponent(tagId),
+            Json { action: "list-attached-objects" },
+            jsonValue(null),
+            false
+        )
+        if !objRes.flag("ok") { return Json { ok: false, items: [], error: objRes.text("error") } }
+
+        var vmIds: string[] = []
+        for obj in objRes.get("body").list() {
+            if obj.text("type") == "VirtualMachine" && obj.text("id") != "" {
+                vmIds.push(obj.text("id"))
+            }
+        }
+        if vmIds.length == 0 { continue }
+
+        vmsRes := req("GET", "/vcenter/vm", Json { vms: vmIds }, jsonValue(null), false)
+        if !vmsRes.flag("ok") { return Json { ok: false, items: [], error: vmsRes.text("error") } }
+
+        for vm in vmsRes.get("body").list() {
+            vmId := vm.text("vm")
+            vName := vm.text("name")
+            var itemTags = Json {}
+            itemTags = itemTags.set(ciTag(), jsonValue(tagName))
+            if startsWith(vName, namePrefix()) {
+                job := substring(vName, len(namePrefix()), len(vName))
+                if job != "" { itemTags = itemTags.set(ciJobTag(), jsonValue(job)) }
+            }
+            out.push(Json {
+                handle: handleOf(vmId, vName),
+                tags: itemTags,
+                live: vm.text("power_state") == "POWERED_ON"
+            })
+        }
+    }
+    return Json { ok: true, items: out }
+}

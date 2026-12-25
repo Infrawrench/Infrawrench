@@ -1,0 +1,76 @@
+import { trim, len, substring, contains } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { remediationDateStamp, remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func idOf(resource: Json, key: string) string {
+    fVal := remediationField(resource.get("fields"), key)
+    if fVal != "" { return fVal }
+    return trim(resource.text("externalId"))
+}
+
+func sanitizeFileSegment(raw: string) string {
+    var out = ""
+    n := len(raw)
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-", ch) {
+            out = out + ch
+        } else {
+            out = out + "_"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func backupFile(id: string, what: string) string {
+    return sanitizeFileSegment(id) + "-" + what + "-" + remediationDateStamp() + ".json"
+}
+
+func backupThenDelete(path: string, file: string, backupDesc: string, deleteDesc: string) Json[] {
+    return [
+        Json {
+            tool: "jf",
+            command: "jf api " + shellQuote(path) + " > " + shellQuote(file),
+            description: backupDesc,
+            destructive: false
+        },
+        Json {
+            tool: "jf",
+            command: "jf api " + shellQuote(path) + " -X DELETE",
+            description: deleteDesc,
+            destructive: true
+        }
+    ]
+}
+
+export func jfrogRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "jfrog-repository" {
+        key := idOf(resource, "key")
+        if key == "" { return [] }
+        return backupThenDelete(
+            "/artifactory/api/repositories/" + encodeUrlComponent(key),
+            backupFile(key, "repository"),
+            "Save the repository's configuration so it can be recreated.",
+            "Delete the empty local repository."
+        )
+    }
+
+    if rtId == "jfrog-xray-policy" {
+        name := idOf(resource, "name")
+        if name == "" { return [] }
+        return backupThenDelete(
+            "/xray/api/v1/policies/" + encodeUrlComponent(name),
+            backupFile(name, "xray-policy"),
+            "Save the policy's rules so it can be recreated.",
+            "Delete the policy; no watch enforces it."
+        )
+    }
+
+    return []
+}

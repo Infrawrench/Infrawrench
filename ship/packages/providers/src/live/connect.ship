@@ -1,0 +1,268 @@
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { Session, askWithin } from "std/session"
+import { contains, join, replace, split, startsWith, substring, len, trim } from "std/str"
+import { ClientReply, PluginClient, emptyPlugin, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { openClient, peerClient } from "../clients"
+import { Directory, directory, resourceTypes, scopedId } from "../metadata"
+import { accountPlugins } from "../registry"
+import { currentResource } from "../resource"
+import { Command, execute } from "../ssh/exec"
+import { privatePart } from "../ssh/keys"
+import { sshDirectory } from "../ssh/systemKeys"
+import { HostReview, validEndpoint } from "../ssh/trust"
+
+// What a local account's resource exports, sent to a cluster or to a host.
+// The values are read here and never reach the window.
+
+func failed(problem: string) Json { return Json { "error": problem } }
+
+export func callCapability(client: PluginClient, name: string, args: Json[]) ClientReply {
+    if client.capabilities == null { return ClientReply.Err("This account does not support that.", 400) }
+    all := client.capabilities
+    if !all.has(name) { return ClientReply.Err("This account does not support that.", 400) }
+    run := all.getOr(name, (_none: Json[]) => ClientReply.Err("This account does not support that.", 400))
+    return run(args)
+}
+
+// An account exports what the first of its resource types with templates does.
+func exportType(catalog: Directory, pluginId: string, typeId: string) Json {
+    kinds := resourceTypes(catalog, pluginId)
+    own := kinds.get(typeId)
+    if typeId != "__account__" { return own }
+    for key in kinds.keys() { if kinds.get(key).rows("secretExportTemplates").length > 0 { return kinds.get(key) } }
+    return own
+}
+
+func clusterOf(catalog: Directory, target: Json) PluginClient | null {
+    accountId := target.text("accountId")
+    owner := catalog.accounts.getOr(accountId, Json {}).text("pluginId")
+    if owner == "kubernetes" { return openClient(catalog, accountId) }
+    resource := currentResource(catalog, Json { accountId, resourceId: target.text("resourceId"), resourceTypeId: target.text("resourceTypeId") })
+    if !resource.row.present() { return null }
+    return peerClient(catalog, accountId, resource.client, resource.row, "kubernetes")
+}
+
+func takesSecrets(catalog: Directory, target: Json) bool {
+    owner := catalog.accounts.getOr(target.text("accountId"), Json {}).text("pluginId")
+    if owner == "" { return false }
+    if owner == "kubernetes" { return true }
+    kind := resourceTypes(catalog, owner).get(target.text("resourceTypeId"))
+    for output in kind.rows("outputs") { if output.text("key") == "kubeconfig" { return true } }
+    return false
+}
+
+func templatesFor(catalog: Directory, input: Json) Json {
+    source := catalog.accounts.getOr(input.text("sourceAccountId"), Json {})
+    if source.text("id") == "" { return failed("This account is only kept in the older app. Connect it again here to use its credentials.") }
+    kind := exportType(catalog, source.text("pluginId"), input.text("sourceResourceTypeId"))
+    var templates: Json[] = []
+    for one in kind.rows("secretExportTemplates") {
+        label := one.text("displayName") == "" ? one.text("label") : one.text("displayName")
+        templates.push(Json { id: one.get("id"), label, description: one.text("description"), entries: one.get("entries") })
+    }
+    supports := takesSecrets(catalog, input.get("target"))
+    var namespaces: Json[] = []
+    if supports && templates.length > 0 {
+        match clusterOf(catalog, input.get("target")) {
+            cluster: PluginClient => { namespaces = replyJson(callCapability(cluster, "listNamespacesForImport", [jsonValue("")])).list() },
+            _ => {},
+        }
+    }
+    return Json { templates, effectiveResourceTypeId: kind.text("id"), supportsSecretImport: supports, namespaces }
+}
+
+struct Exported {
+    values: Json
+    problem: string
+}
+
+func exported(catalog: Directory, input: Json, pattern: string) Exported {
+    none := (problem: string) => Exported { values: Json {}, problem }
+    accountId := input.text("sourceAccountId")
+    source := catalog.accounts.getOr(accountId, Json {})
+    typeId := input.text("sourceResourceTypeId")
+    var template = Json {}
+    for one in exportType(catalog, source.text("pluginId"), typeId).rows("secretExportTemplates") { if one.text("id") == input.text("templateId") { template = one } }
+    if template.text("id") == "" { return none("Template not found") }
+    id := input.text("sourceResourceId")
+    if id != accountId && !scopedId(accountId, typeId, id) { return none("Resource not found") }
+    return match openClient(catalog, accountId) {
+        client: PluginClient => exportedBy(client, input, template.rows("entries"), pattern),
+        _ => none("Could not read this account's credentials."),
+    }
+}
+
+func exportedBy(client: PluginClient, input: Json, entries: Json[], pattern: string) Exported {
+    accountId := input.text("sourceAccountId")
+    typeId := input.text("sourceResourceTypeId")
+    id := input.text("sourceResourceId")
+    overrides := input.get("keyOverrides")
+    var used: string[] = []
+    var values = Json {}
+    var fields = jsonValue(null)
+    for entry in entries {
+        output := entry.text("outputKey")
+        key := overrides.text(output) == "" ? entry.text("envKey") : overrides.text(output)
+        if !testPattern(pattern, "", key) || includes(used, key) { return Exported { values, problem: "Choose valid, unique key names." } }
+        used.push(key)
+        var value = jsonValue(null)
+        if client.resolveOutput != null {
+            resolve := client.resolveOutput
+            reply := resolve(typeId, id, output, accountId)
+            if replyOk(reply) { value = replyJson(reply) }
+        }
+        if value.kind() == "object" { value = value.get("value") }
+        // Some of what a provider lists is a field and not an output.
+        if value.asText() == "" && id != accountId {
+            if !fields.present() { fields = replyJson(client.getResource(typeId, id, accountId)).get("fields") }
+            value = fields.get(output)
+        }
+        if value.asText() != "" { values = values.set(key, jsonValue(value.asText())) }
+    }
+    return Exported { values, problem: values.keys().length == 0 ? "Could not resolve any outputs from the source resource" : "" }
+}
+
+func exportSecret(catalog: Directory, input: Json) Json {
+    if !takesSecrets(catalog, input.get("target")) { return failed("Target plugin does not support secret import") }
+    found := exported(catalog, input, "^[-A-Za-z0-9._]+$")
+    if found.problem != "" { return failed(found.problem) }
+    return match clusterOf(catalog, input.get("target")) {
+        cluster: PluginClient => {
+            reply := callCapability(cluster, "importSecret", [jsonValue(""), Json { namespace: input.get("namespace"), secretName: input.get("secretName"), data: found.values }])
+            return replyOk(reply) ? Json { ok: true } : failed(replyError(reply))
+        },
+        _ => failed("Could not connect to the cluster."),
+    }
+}
+
+func quoted(value: string) string { return "'" + replace(value, "'", "'\\''") + "'" }
+
+export func envLines(values: Json, format: string) string {
+    var lines: string[] = []
+    for key in values.keys() { lines.push((format == "profile" ? "export " : "") + key + "=" + quoted(values.text(key))) }
+    return join(lines, "\n") + "\n"
+}
+
+// A command runs in the login's home folder, so "~/" is what is left out.
+export func remoteFile(path: string) string {
+    name := startsWith(path, "~/") ? substring(path, 2, len(path)) : path
+    return testPattern("^[A-Za-z0-9._/-]+$", "", name) && !includes(split(name, "/"), "..") ? name : ""
+}
+
+// One command with a key that is kept here. `input` names the login and `port`
+// is asked about a host key nobody has accepted.
+func onHost(path: string, input: Json, port: Session, command: string, stdin: Json, timeout: number) Json {
+    config := Json { host: input.text("sshHost"), port: input.num("sshPort"), username: trim(input.text("sshUser")), privateKey: privatePart(path, input.text("sshKeyId"), sshDirectory(), false) }
+    if config.text("privateKey") == "" { return failed("Could not read that SSH key.") }
+    if !validEndpoint(config) { return failed("Enter an SSH username and a port from 1 to 65535") }
+    review := HostReview { ask: (question: Json) => askWithin(port, Json { question }, 89000) }
+    return execute(path, config, review, Command { command, stdin, timeout, limit: 65536 })
+}
+
+[channel]
+export func commandOnHost(input: Json, port: Session) string { return onHost(input.text("path"), input, port, input.text("command"), jsonValue(null), 600000).encode() }
+
+func deployEnv(catalog: Directory, input: Json, port: Session) Json {
+    file := remoteFile(trim(input.text("filePath")))
+    if file == "" { return failed("Use a file path without parent segments or shell characters.") }
+    found := exported(catalog, input, "^[A-Za-z_][A-Za-z0-9_]*$")
+    if found.problem != "" { return failed(found.problem) }
+    // On standard input: a command's text can be read by others on the host.
+    ran := onHost(catalog.path, input, port, "umask 077 && cat " + (input.flag("append") ? ">>" : ">") + " " + quoted(file), jsonValue(envLines(found.values, input.text("format"))), 120000)
+    if ran.text("error") != "" { return failed(ran.text("error")) }
+    if ran.get("code").kind() == "number" && ran.num("code") == 0 { return Json { ok: true } }
+    said := trim(ran.text("stderr") == "" ? ran.text("stdout") : ran.text("stderr"))
+    return failed("Failed to write to " + input.text("filePath") + (said == "" ? "" : ": " + said))
+}
+
+[channel]
+export func localConnection(input: Json, port: Session) string {
+    path := input.text("path")
+    catalog := directory(path, accountPlugins(path))
+    action := input.text("action")
+    if action == "templates" { return templatesFor(catalog, input).encode() }
+    if action == "secret" { return exportSecret(catalog, input).encode() }
+    if action == "env" { return deployEnv(catalog, input, port).encode() }
+    return failed("Select a destination.").encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { tempFolder } from "std/fs"
+    import { readJson } from "std/json"
+    import { HostServices, Plugin, emptyClient } from "@infrawrench/ship-plugin-base/types"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import { testVaultReset } from "@infrawrench/ship-storage/vault"
+
+    // A database that exports its address and its password, and a cluster that
+    // takes what it is given.
+    func fixture(path: string, imported: Json[]) Directory {
+        testVaultReset()
+        plugins := dict<Plugin>()
+        plugins.put("db", Plugin {
+            manifest: Json { id: "db" },
+            resourceTypes: [Json { id: "server", secretExportTemplates: [Json { id: "url", displayName: "Connection", entries: [
+                Json { envKey: "DB_HOST", outputKey: "host" }, Json { envKey: "DB_PASSWORD", outputKey: "password" }, Json { envKey: "DB_REGION", outputKey: "region" }
+            ] }] }, Json { id: "empty" }],
+            createClient: (credentials: Json, _services: HostServices) => PluginClient {
+                listResources: emptyClient().listResources, renderDetail: emptyClient().renderDetail,
+                getResource: (_kind: string, id: string, _account: string) => ClientReply.Ok(Json { id, fields: Json { region: "eu" } }),
+                resolveOutput: (_kind: string, id: string, key: string, _account: string) => {
+                    if key == "host" { return ClientReply.Ok(jsonValue("db.example")) }
+                    return key == "password" ? ClientReply.Ok(credentials.get("token")) : ClientReply.Err("no such output", 404)
+                }
+            }
+        })
+        plugins.put("kubernetes", Plugin {
+            manifest: Json { id: "kubernetes" }, resourceTypes: [],
+            createClient: (_credentials: Json, _services: HostServices) => {
+                abilities := dict<async (args: Json[]) => ClientReply>()
+                abilities.put("listNamespacesForImport", (_args: Json[]) => ClientReply.Ok(jsonValue(["default", "shop"])))
+                abilities.put("importSecret", (args: Json[]) => { imported.push(args[1]); return ClientReply.Void })
+                return PluginClient { listResources: emptyClient().listResources, getResource: emptyClient().getResource, renderDetail: emptyClient().renderDetail, capabilities: abilities }
+            }
+        })
+        for plugin in ["db", "kubernetes"] { assert(manageAccount(path, "create", Json { pluginId: plugin, displayName: plugin, credentials: Json { token: "it's $ecret" } }.encode()) != "") }
+        return directory(path, plugins)
+    }
+
+    func accountOf(catalog: Directory, plugin: string) string {
+        for account in catalog.accounts.values() { if account.text("pluginId") == plugin { return account.text("id") } }
+        return ""
+    }
+
+    [test]
+    func a_secret_goes_from_one_local_account_to_another() {
+        folder := tempFolder("iw-connect-")
+        imported: Json[] = []
+        catalog := fixture(folder.path() + "/data.db", imported)
+        db := accountOf(catalog, "db")
+        target := Json { accountId: accountOf(catalog, "kubernetes") }
+        offered := templatesFor(catalog, Json { sourceAccountId: db, sourceResourceTypeId: "server", target })
+        assertEq(offered.rows("templates")[0].text("label"), "Connection")
+        assertEq(offered.get("namespaces").encode() + offered.flag("supportsSecretImport"), "[\"default\",\"shop\"]true")
+        assertEq(templatesFor(catalog, Json { sourceAccountId: db, sourceResourceTypeId: "__account__", target }).text("effectiveResourceTypeId"), "server")
+        assertEq(templatesFor(catalog, Json { sourceAccountId: db, sourceResourceTypeId: "empty", target }).rows("templates").length, 0)
+
+        input := Json { sourceAccountId: db, sourceResourceTypeId: "server", sourceResourceId: db + ":server:1", templateId: "url", keyOverrides: Json { host: "ADDRESS" }, target, namespace: "shop", secretName: "db" }
+        assertEq(exportSecret(catalog, input).encode(), "{\"ok\":true}")
+        assertEq(imported[0].encode(), Json { namespace: "shop", secretName: "db", data: Json { ADDRESS: "db.example", DB_PASSWORD: "it's $ecret", DB_REGION: "eu" } }.encode())
+        for wrong in [input.set("sourceResourceId", "other:server:1"), input.set("templateId", "gone"), input.set("keyOverrides", Json { host: "DB_PASSWORD" }), input.set("target", Json { accountId: db, resourceTypeId: "server" })] {
+            assert(exportSecret(catalog, wrong).text("error") != "")
+        }
+        assertEq(imported.length, 1)
+        folder.close()
+    }
+
+    [test]
+    func a_file_on_a_host_is_written_safely() {
+        assertEq(envLines(Json { A: "it's $x", B: "2" }, "dotenv"), "A='it'\\''s $x'\nB='2'\n")
+        assertEq(envLines(Json { A: "1" }, "profile"), "export A='1'\n")
+        assertEq(remoteFile("~/.env") + " " + remoteFile("/etc/app.env"), ".env /etc/app.env")
+        for bad in ["", "~/", "../x", "a/../../x", "a b", "$(id)", "~root/.env"] { assertEq(remoteFile(bad), "") }
+    }
+}

@@ -1,0 +1,98 @@
+import { jsonField } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { focusControl } from "std/app"
+import { orgRequest } from "../organization"
+import { impactSummary } from "./impact"
+import { removeResource } from "./Footer"
+
+func ImpactSummary(impact: string) {
+    if impact == "" { return <span role="status" class="mb-4 text-xs text-on-surface-faint">Checking what depends on this…</span> }
+    severity := jsonField(impact,"severity")
+    tone := severity == "medium" ? "border-warning/40 bg-warning/10 text-warning" : severity == "high" ? "border-danger/50 bg-danger/10 text-danger" : "border-border-strong bg-surface-overlay text-on-surface-secondary"
+    names := jsonField(impact,"named")
+    exposed := jsonField(impact,"exposed")
+    refs := jsonField(impact,"references")
+    flow := jsonField(impact,"flow")
+    gaps := jsonField(impact,"gaps")
+    reason := jsonField(impact,"error")
+    return (
+        <div role="status" class={"mb-4 rounded-lg border px-3 py-2 flex flex-col text-xs " + tone}>
+            {jsonField(impact,"headline") == "" ? (
+                <div class="flex flex-col gap-0.5">
+                    <span>{"Couldn't check what depends on this resource."}</span>
+                    <span class="text-on-surface-faint whitespace-normal">{(reason != "" ? reason : "The impact report is unavailable.") + " You can still delete. Decide from what you know."}</span>
+                </div>
+            ) : (<span class="font-medium whitespace-normal">{jsonField(impact,"headline")}</span>)}
+            {names != "" ? (<span class="mt-1 text-on-surface-secondary whitespace-normal">{names}</span>) : null}
+            {exposed != "" ? (<span class="mt-1 font-medium whitespace-normal">{"Customer-visible: " + exposed}</span>) : null}
+            {refs != "" ? (<span class="mt-1 text-on-surface-secondary whitespace-normal">{"Also referenced by " + refs + "."}</span>) : null}
+            {flow != "" ? (<span class="mt-1 text-on-surface-secondary whitespace-normal">{flow}</span>) : null}
+            {gaps != "" ? (<span class="mt-1.5 text-on-surface-faint whitespace-normal">{"Not checked: " + gaps}</span>) : null}
+        </div>
+    )
+}
+
+export func DeleteResourceDialog(org: string, token: string, instance: string, target: string, allowed: bool, changeBusy: (busy: bool) => void, finish: (result: string) => void) {
+    var current = ""
+    var typed = ""
+    var impact = ""
+    var saving = false
+    var confirm = false
+    var issue = ""
+    name := jsonField(target,"name")
+    title := "Delete " + jsonField(target,"typeName")
+    if current != instance {
+        current = instance
+        saving = false
+        confirm = false
+        typed = ""
+        issue = allowed ? "" : "You need permission to delete resources in this organization."
+        focusControl("confirm-delete-input")
+        impact = ""
+        rid := jsonField(target,"resourceId")
+        // Only an organization knows what else uses it.
+        if org != "" { spawn (() => {
+            model := orgRequest(org,token,"GET","/blast-radius?resourceId=" + encodeUrlComponent(rid),"")
+            if current != instance { return }
+            detail := jsonField(model,"resourceId") == rid ? impactSummary(model) : model
+            if current == instance { impact = detail }
+        })() }
+    }
+    matches := allowed && name != "" && typed == name && jsonField(target,"resourceId") != ""
+    if confirm {
+        confirm = false
+        if matches && !saving {
+            saving = true
+            changeBusy(true)
+            issue = ""
+            spawn (() => {
+                response := removeResource(org,token,target)
+                if current != instance { return }
+                saving = false
+                changeBusy(false)
+                issue = jsonField(response,"error")
+                if issue == "" { finish(target) }
+            })()
+        }
+    }
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 bg-black/60 flex items-center justify-center p-4">
+            <div class="absolute inset-0" onClick={() => { if !saving { finish("") } }} />
+            <div class="bg-surface-raised border border-border-strong rounded-xl shadow-2xl w-[420px] max-w-full max-h-full overflow-y-auto flex flex-col p-6">
+                <h2 class="text-sm font-semibold text-on-surface mb-1">{title}</h2>
+                <span class="text-xs text-on-surface-tertiary mb-4 whitespace-normal">{"This action cannot be undone. To confirm, type " + name + " below."}</span>
+                {org != "" ? <ImpactSummary impact={impact} /> : null}
+                <input id="confirm-delete-input" ariaLabel={"Type " + name + " to confirm"} value={typed} placeholder={name} spellCheck="false" autoComplete="off"
+                    disabled={saving || !allowed} onInput={(v: string) => { typed = v; issue = "" }}
+                    onKeyDown={(key: string) => { if key == "enter" && matches && !saving { confirm = true } }}
+                    class="w-full px-3 py-2 text-sm bg-surface-overlay border border-border-strong rounded-lg text-on-surface focus:border-danger" />
+                {issue != "" ? (<span role="alert" class="mt-2 text-xs text-danger whitespace-normal">{issue}</span>) : null}
+                <div class="flex justify-end gap-2 mt-4">
+                    <button disabled={saving} onClick={() => { finish("") }} class="px-3 py-1.5 text-xs text-on-surface-tertiary hover:text-on-surface-secondary rounded-lg">Cancel</button>
+                    <button disabled={!matches || saving} onClick={() => { if matches && !saving { confirm = true } }}
+                        class="px-3 py-1.5 text-xs bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white rounded-lg">{saving ? "Deleting…" : title}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

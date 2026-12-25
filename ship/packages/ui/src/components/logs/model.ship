@@ -1,0 +1,87 @@
+import { directory, logQueries, queryInput } from "./queries"
+import { encodeUrlComponent } from "std/url"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { setText, itemBy, addItem } from "../services/form"
+import { readLogs } from "@infrawrench/ship-providers/logs"
+import { readJson, jsonField, jsonFieldKind, jsonSubArray, jsonSet } from "std/json"
+import { orgRequest } from "../organization"
+
+func localLogs(payload: string) string {
+    result := readLogs(readJson(payload).set("path",localAccountDbPath()))
+    return result.present() ? result.encode() : Json { "error": "Could not read local logs." }.encode()
+}
+
+export func logOptions(org: string, token: string, desktop: bool) string {
+    data := org != "" ? orgRequest(org,token,"GET","/log-workspaces/resources","") : desktop ? localLogs("{\"action\":\"list\"}") : "{\"resources\":[]}"
+    if jsonFieldKind(data,"resources") != "array" { return data }
+    return directory(jsonField(data,"resources"))
+}
+
+export func savedLogs(org: string, token: string, options: string) string {
+    data := orgRequest(org,token,"GET","/log-workspaces","")
+    if jsonFieldKind(data,"queries") != "array" { return data }
+    return logQueries(jsonField(data,"queries"),options)
+}
+
+export func saveLogQuery(org: string, token: string, id: string, name: string, alert: bool, search: string, streams: string, options: string, remove: bool) string {
+    path := "/log-workspaces" + (id == "" ? "" : "/" + encodeUrlComponent(id))
+    if remove && id != "" { return orgRequest(org,token,"DELETE",path,"") }
+    payload := queryInput(streams,name,search,alert)
+    if jsonFieldKind(payload,"body") != "object" { return payload }
+    result := orgRequest(org,token,id == "" ? "POST" : "PUT",path,jsonField(payload,"body"))
+    if jsonField(result,"error") != "" { return result }
+    if jsonField(result,"id") == "" { return "{\"error\":\"No saved query returned.\"}" }
+    mapped := logQueries("[" + result + "]",options)
+    saved := jsonSubArray(mapped,"queries")
+    return saved.length == 1 ? saved[0] : mapped
+}
+
+export func logTail(org: string, token: string, selector: string, lines: string) string {
+    params := jsonSet("{}","tailLines",lines)
+    if org == "" { return localLogs(jsonSet(setText(params,"action","fetch"),"selector",selector)) }
+    path := "/resources/" + encodeUrlComponent(jsonField(selector,"pluginId")) + "/" + encodeUrlComponent(jsonField(selector,"resourceTypeId")) + "/logs"
+    var body = params
+    for name in ["accountId","resourceId","parentResourceId","container"] {
+        value := jsonField(selector,name)
+        if value != "" { body = setText(body,name,value) }
+    }
+    return orgRequest(org,token,"POST",path,body)
+}
+
+export func logSample(selector: string, response: string) string {
+    return jsonSet(jsonSet("{}","selector",selector),"response",response)
+}
+
+export func available(options: string[], streams: string[]) string[] {
+    var remaining: string[] = []
+    for option in options {
+        if itemBy(streams,"source",jsonField(option,"id")) == "" { remaining.push(option) }
+    }
+    return remaining
+}
+
+export func changeStream(active: string[], row: string, container: string) string {
+    var updated = "[]"
+    for item in active {
+        if jsonField(item,"id") != jsonField(row,"id") {
+            updated = addItem(updated,item)
+        } else if container != "" {
+            selector := setText(jsonField(item,"selector"),"container",container)
+            updated = addItem(updated,jsonSet(item,"selector",selector))
+        }
+    }
+    return updated
+}
+
+export func logButton() string {
+    return "px-3 py-1 text-xs text-on-surface-tertiary hover:text-on-surface border border-border-strong rounded-md disabled:opacity-50"
+}
+
+export func logField() string {
+    return "text-xs bg-surface-overlay text-on-surface border border-border-strong rounded px-2 py-0.5"
+}
+
+export func streamColor(row: string) string {
+    color := jsonField(row,"color")
+    return color == "0" ? "text-series-1" : color == "1" ? "text-series-2" : color == "2" ? "text-series-3" : color == "3" ? "text-series-4" : color == "4" ? "text-series-5" : color == "5" ? "text-series-6" : color == "6" ? "text-series-7" : "text-series-8"
+}

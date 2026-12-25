@@ -1,0 +1,144 @@
+import { CollectionNotice } from "../costs/CollectionNotice"
+import { ConversionNotice } from "../costs/ConversionNotice"
+import { focusControl } from "std/app"
+import { readJson } from "std/json"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { costSummaryCard } from "@infrawrench/ship-ui-core/costs"
+import { CostsState } from "../../state/CostsState"
+import { CostSections } from "../costs/Section"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+import { BudgetGrid } from "../dashboard/budgets/Grid"
+import { CostGraphCard } from "../dashboard/CostGraphCard"
+
+func costTabs() string[] {
+    return ["Overview", "Alerts", "Savings", "Commitments & credits", "Network", "Carbon", "Allocation"]
+}
+
+func panelId(section: string) string {
+    for i, name := range costTabs() { if name == section { return "cost-panel-" + i } }
+    return "cost-panel-0"
+}
+
+func CostTabs(section: string, onSection: (name: string) => void) {
+    tabs := costTabs()
+    style := "-mb-px px-4 py-2 text-sm font-medium border-b-2 whitespace-nowrap shrink-0 "
+    return (
+        <div role="tablist" ariaLabel="Cost views" ariaOrientation="horizontal" class="flex border-b border-border overflow-x-auto shrink-0">
+            {tabs.map((tab,i) => (
+                <button id={"cost-view-" + i} role="tab" ariaLabel={tab} ariaSelected={section == tab} tabIndex={section == tab ? 0 : -1}
+                    ariaControls={"cost-panel-" + i} class={style + (section == tab
+                        ? "border-accent text-on-surface"
+                        : "border-transparent text-on-surface-muted hover:text-on-surface-secondary hover:border-border-strong")}
+                    onClick={() => { onSection(tab) }} onKeyDown={(key: string) => {
+                        var next = i
+                        if key == "right" { next = (i+1)%tabs.length }
+                        if key == "left" { next = (i+tabs.length-1)%tabs.length }
+                        if key == "home" { next = 0 }
+                        if key == "end" { next = tabs.length-1 }
+                        if next != i { onSection(tabs[next]); focusControl("cost-view-" + next) }
+                    }}>{tab}</button>
+            ))}
+        </div>
+    )
+}
+
+func hasEnabledRules(raw: string) bool {
+    for rule in readJson(raw).list() { if rule.flag("enabled") { return true } }
+    return false
+}
+
+export func CostsPanel(
+    org: string, token: string, scope: string,
+    costs: CostsState,
+    refresh: () => void,
+    openDashboard: (id: string, name: string) => void,
+    trackers: Json, costAction: (request: Json) => void,
+    budgetAction: (request: Json) => void,
+    onSection: (name: string) => void,
+    onAnnotate: (date: string, annotation: string) => void,
+    onNewBudget: () => void,
+    onEditBudget: (card: DashboardCardItem) => void,
+) {
+    section := costs.section
+    groupBy := costs.groupBy
+    budgetCards := costs.budgets
+    budgetError := costs.budgetError
+    var owner = ""
+    var adjusted = false
+    var hasRules = false
+    var rates = ""
+    if owner != org {
+        owner = org
+        hasRules = false
+        adjusted = false
+        rates = ""
+        if org != "" && token != "" {
+            spawn (() => {
+                // A failed advisory lookup leaves the invoiced amount in place.
+                enabled := hasEnabledRules(loadSettingsRawJson(org,token,"/billing-rules"))
+                if owner == org { hasRules = enabled }
+            })()
+        }
+    }
+    return (
+        <div class="flex-1 min-w-0 overflow-y-auto flex flex-col items-center">
+            <div class="w-full max-w-5xl px-6 py-6 flex flex-col gap-6 shrink-0">
+                <CollectionNotice org={org} token={token} scope={scope} />
+                {section == "Overview" ? <ConversionNotice rates={rates} /> : null}
+                <CostTabs section={section} onSection={onSection} />
+                {section == "Overview" ? (
+                    <div role="tabpanel" id="cost-panel-0" ariaLabel="Overview" class="flex flex-col gap-6">
+                        <div class="flex flex-col gap-3">
+                            <div class="flex items-center justify-between gap-3">
+                                <h2 class="text-sm font-semibold">This month</h2>
+                                <div class="flex items-center gap-2">
+                                    {hasRules ? (
+                                        <div class="flex items-center gap-1.5 text-xs font-medium text-on-surface-secondary">
+                                            <input type="checkbox" ariaLabel="Apply billing rules" checked={adjusted} onChange={(next: bool) => { adjusted = next }} />
+                                            <span onClick={() => { adjusted = !adjusted }}>Apply billing rules</span>
+                                        </div>
+                                    ) : null}
+                                    <label htmlFor="cost-group-by" class="text-xs font-medium text-on-surface-secondary">Break down by</label>
+                                    <select id="cost-group-by" ariaLabel="Break down by" value={groupBy} onChange={(value: string) => { costs.groupBy = value }}
+                                        class="w-24 rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle">
+                                        <option value="provider">Provider</option>
+                                        <option value="account">Account</option>
+                                        <option value="service">Service</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div class="h-80 flex flex-col">
+                                <CostGraphCard onRates={(found: string) => { rates = found }} onSaveDrill={(steps: string, config: string) => {}} onAnnotate={onAnnotate} card={costSummaryCard(groupBy,hasRules && adjusted)} org={org} token={token} scope={scope}
+                                    onEdit={() => {}} onRemove={() => {}} />
+                            </div>
+                        </div>
+                        <div class="flex flex-col gap-3">
+                            <div class="flex items-center justify-between gap-3">
+                                <h2 class="text-sm font-semibold">Budgets</h2>
+                                <button class="rounded-lg border border-border bg-surface-raised shadow-card px-3 py-1.5 text-sm hover:border-border-strong" onClick={onNewBudget}>New budget</button>
+                            </div>
+                            {budgetError != "" ? (
+                                <div role="alert" class="flex items-center gap-1 text-sm text-danger">
+                                    <span class="whitespace-normal">{"Couldn't load budgets: " + budgetError}</span>
+                                    <button class="underline" onClick={refresh}>Retry</button>
+                                </div>
+                            ) : costs.loading ? (
+                                <span role="status" class="text-sm text-on-surface-faint">Loading budgets…</span>
+                            ) : budgetCards.length == 0 ? (
+                                <span class="text-sm text-on-surface-faint whitespace-normal">No budgets yet. A budget tracks spend or usage per period and alerts when it crosses a threshold.</span>
+                            ) : null}
+                            {budgetCards.length > 0 ? (
+                                <BudgetGrid org={org} cards={budgetCards} edit={onEditBudget} openDashboard={openDashboard} action={budgetAction}
+                                    trackers={trackers} onFile={(finding: Json) => { costAction(Json { action: "issue", finding }) }} />
+                            ) : null}
+                        </div>
+                    </div>
+                ) : (
+                    <div role="tabpanel" id={panelId(section)} ariaLabel={section} class="flex flex-col gap-6">
+                        <CostSections findings={costs.findings} reportChange={costs.reportChange} org={org} token={token} section={section} scope={scope} trackers={trackers} act={costAction} />
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

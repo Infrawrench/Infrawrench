@@ -1,0 +1,123 @@
+import { readJson, jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { trim, substring, len } from "std/str"
+import { finite, min } from "std/math"
+import { testPattern } from "std/regex"
+import { includes, sorted } from "std/collections"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+import { isKnownRegion, regionIdForLabel } from "./regions"
+
+const STATUS_PAGE_URL = "https://status.alibabacloud.com"
+
+func extractNames(val: Json, keys: string[]) string[] {
+    if val.kind() != "array" { return [] }
+    var out: string[] = []
+    for item in val.list() {
+        if item.kind() == "string" {
+            out.push(item.asText())
+        } else if item.kind() == "object" {
+            for k in keys {
+                v := item.get(k)
+                if v.kind() == "string" && v.asText() != "" {
+                    out.push(v.asText())
+                    break
+                }
+            }
+        }
+    }
+    return out
+}
+
+func stateOf(e: Json) string {
+    title := e.text("title")
+    if testPattern("recovered|resolved|completed", "i", title) { return "resolved" }
+    endTime := e.get("endTime")
+    if endTime.kind() == "number" && endTime.asNum() > 0 && endTime.asNum() <= now() {
+        return "resolved"
+    }
+    if testPattern("monitor", "i", title) { return "monitoring" }
+    if testPattern("identified|repairing|recovering", "i", title) { return "identified" }
+    return "investigating"
+}
+
+func isoIfValid(val: Json) string {
+    if val.kind() == "number" && finite(val.asNum()) {
+        return isoFromMillis(val.asNum())
+    }
+    return ""
+}
+
+// Parse Alibaba Cloud status feed JSON. Returns Json { ok: true, incidents } or { ok: false, error }.
+export func parseAlibabaStatusFeed(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() != "object" {
+        return Json { ok: false, error: "Invalid JSON in Alibaba Cloud status feed" }
+    }
+    if parsed.get("success").kind() == "boolean" && !parsed.flag("success") {
+        return Json { ok: false, error: "Alibaba Cloud status API reported a failure" }
+    }
+    var out: Json[] = []
+    for e in parsed.rows("data") {
+        if e.kind() != "object" { continue }
+        titleRaw := e.text("title")
+        idVal := e.get("id")
+        if titleRaw == "" || !idVal.exists() || idVal.kind() == "null" { continue }
+        state := stateOf(e)
+        if state == "resolved" { continue }
+        title := trim(titleRaw)
+
+        var regionIds: string[] = []
+        for r in extractNames(e.get("regions"), ["regionId", "regionName", "name"]) {
+            rid := isKnownRegion(r) ? r : regionIdForLabel(r)
+            if rid != "" && !includes(regionIds, rid) {
+                regionIds.push(rid)
+            }
+        }
+        if regionIds.length == 0 {
+            fromTitle := regionIdForLabel(title)
+            if fromTitle != "" {
+                regionIds.push(fromTitle)
+            }
+        }
+
+        services := extractNames(e.get("products"), ["productName", "name", "productCode"])
+        updates := e.rows("eventUpdates")
+        orderedUpdates := sorted(updates, (a: Json, b: Json) => {
+            ta := a.get("publishTime").kind() == "number" ? a.num("publishTime") : 0
+            tb := b.get("publishTime").kind() == "number" ? b.num("publishTime") : 0
+            if tb > ta { return 1 }
+            if tb < ta { return -1 }
+            return 0
+        })
+        latest := orderedUpdates.length > 0 ? orderedUpdates[0] : Json {}
+        startedAt := isoIfValid(e.get("startTime"))
+        if startedAt == "" { startedAt = isoFromMillis(now()) }
+
+        var lastUpdateAt = isoIfValid(latest.get("publishTime"))
+        if lastUpdateAt == "" { lastUpdateAt = isoIfValid(e.get("lastUpdateTime")) }
+        if lastUpdateAt == "" { lastUpdateAt = startedAt }
+
+        impact := testPattern("maintenance|upgrade", "i", e.text("eventType") + " " + title) ? "maintenance" : "major"
+        var incident = Json {
+            externalId: idVal.asText(),
+            title,
+            state,
+            impact,
+            url: STATUS_PAGE_URL,
+            startedAt,
+            lastUpdateAt,
+            regions: regionIds,
+            services
+        }
+        latestContent := latest.text("content")
+        if latestContent != "" {
+            cleaned := stripStatusHtml(latestContent)
+            incident = incident.set("lastUpdateText", jsonValue(substring(cleaned, 0, min(len(cleaned), 500))))
+        }
+        if regionIds.length == 0 {
+            incident = incident.set("providerWide", jsonValue(true))
+        }
+        out.push(incident)
+    }
+    return Json { ok: true, incidents: out }
+}

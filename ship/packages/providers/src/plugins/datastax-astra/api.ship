@@ -1,0 +1,202 @@
+import { jsonValue, readJson } from "std/json"
+import { indexOf, len, substring, join } from "std/str"
+import { resolveUrl } from "std/url"
+import { includes } from "std/collections"
+import {
+    appendQuery,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func astraApiBase() string { return "https://api.astra.datastax.com" }
+export func metricsApiBase() string { return "https://metrics.astra.datastax.com" }
+
+export func isUnavailableStatus(status: number) bool {
+    return status == 403 || status == 404 || status == 501
+}
+
+export func isFeatureOffStatus(status: number) bool {
+    return status == 404 || status == 501
+}
+
+export func isKeyspaceNotServedStatus(status: number) bool {
+    if status == 200 || status == 501 { return true }
+    if status >= 400 && status < 500 && !includes([401, 403, 408, 429], status) {
+        return true
+    }
+    return false
+}
+
+func dataApiErrorStatus(code: string) number {
+    if code == "MISSING_AUTHENTICATION_TOKEN" || code == "UNAUTHENTICATED_REQUEST" {
+        return 401
+    }
+    if code == "UNAUTHORIZED_ACCESS" {
+        return 403
+    }
+    return 200
+}
+
+export func checkDataApiError(resBody: Json) Json {
+    if resBody.kind() != "object" {
+        return Json { failed: false, status: 0, error: "" }
+    }
+    errs := resBody.rows("errors")
+    if errs.length == 0 {
+        return Json { failed: false, status: 0, error: "" }
+    }
+    first := errs[0]
+    var parts: string[] = []
+    for item in errs {
+        msg := item.text("message")
+        code := item.text("errorCode")
+        if msg != "" {
+            parts.push(msg)
+        } else if code != "" {
+            parts.push(code)
+        } else {
+            parts.push("unknown error")
+        }
+    }
+    return Json {
+        failed: true,
+        status: dataApiErrorStatus(first.text("errorCode")),
+        error: "Astra Data API error: " + join(parts, "; ")
+    }
+}
+
+func firstJsonCharIndex(raw: string) number {
+    bIdx := indexOf(raw, "{")
+    aIdx := indexOf(raw, "[")
+    if bIdx < 0 { return aIdx }
+    if aIdx < 0 { return bIdx }
+    return bIdx < aIdx ? bIdx : aIdx
+}
+
+export func friendlyError(status: number, raw: string) string {
+    if status == 401 {
+        return "Astra API error 401: the application token was rejected. Generate a new one under Settings, Tokens in the Astra Portal."
+    }
+    start := firstJsonCharIndex(raw)
+    if start >= 0 {
+        sliceText := substring(raw, start, len(raw))
+        parsed := readJson(sliceText)
+        if parsed.kind() == "object" {
+            var detailParts: string[] = []
+            for item in parsed.rows("errors") {
+                msg := item.text("message")
+                desc := item.text("description")
+                if msg != "" {
+                    detailParts.push(msg)
+                } else if desc != "" {
+                    detailParts.push(desc)
+                }
+            }
+            var detail = join(detailParts, "; ")
+            if detail == "" { detail = parsed.text("message") }
+            if detail == "" { detail = parsed.text("description") }
+            if detail != "" {
+                return "Astra API error " + status + ": " + detail
+            }
+        }
+    }
+    return raw
+}
+
+export func astraRequest(
+    token: string,
+    httpService: HttpHostServices,
+    method: string,
+    url: string,
+    opts: Json
+) Json {
+    query := opts.get("query")
+    fullUrl := query.kind() == "object" ? appendQuery(url, query) : url
+    parsedUrl := resolveUrl(url, "")
+    errorPath := parsedUrl.kind() == "object" && parsedUrl.text("path") != "" ? parsedUrl.text("path") : url
+    var headers = Json { Accept: "application/json" }
+    if opts.flag("dataApi") {
+        headers = headers.set("Token", jsonValue(token))
+    } else {
+        headers = headers.set("Authorization", jsonValue("Bearer " + token))
+    }
+    extraHeaders := opts.get("headers")
+    if extraHeaders.kind() == "object" {
+        for key in extraHeaders.keys() {
+            headers = headers.set(key, jsonValue(extraHeaders.text(key)))
+        }
+    }
+    bodyVal := opts.get("body")
+    encodedBody := bodyVal.present() && bodyVal.kind() != "null" ? bodyVal.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "Astra",
+        url: fullUrl,
+        errorPath,
+        method,
+        headers,
+        body: encodedBody,
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        msg := status > 0 ? friendlyError(status, res.text("error")) : res.text("error")
+        return Json { ok: false, status, error: msg }
+    }
+    return res
+}
+
+export func devopsRequest(
+    token: string,
+    baseUrl: string,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    opts: Json
+) Json {
+    root := baseUrl != "" ? baseUrl : astraApiBase()
+    return astraRequest(token, httpService, method, root + path, opts)
+}
+
+export func unwrapBody(val: Json) Json {
+    if val.kind() == "object" && val.get("Body").exists() {
+        return val.get("Body")
+    }
+    return val
+}
+
+export func arrayAnswer(body: Json, path: string) Json {
+    if body.kind() == "null" {
+        return Json { ok: true, items: [] }
+    }
+    return requireListPage(body, "Astra", path, "")
+}
+
+export func optionalKeyList(body: Json, key: string, path: string) Json {
+    if body.kind() == "object" && body.keys().length == 0 {
+        return Json { ok: true, items: [] }
+    }
+    return requireListPage(body, "Astra", path, key)
+}
+
+export func fetchMetricsText(
+    httpService: HttpHostServices,
+    url: string,
+    headers: Json
+) Json {
+    res := typedRestRequest(Json {
+        vendor: "Astra",
+        url,
+        errorPath: url,
+        method: "GET",
+        headers,
+        contentType: "with-body",
+        responseAs: "text"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        return Json { ok: false, status, error: "Astra API error " + status + " for " + url }
+    }
+    return res
+}

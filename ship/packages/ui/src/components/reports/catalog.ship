@@ -1,0 +1,210 @@
+import { readJson, indexBy } from "std/json"
+import { map } from "std/collections"
+import { folderTree } from "../costReports/folders"
+import { strings } from "../records"
+import { costRangeOptions } from "../dashboard/periods"
+import { coreFields, costFields, limits, emptyFilters, columnLabel, filterCount, typeRef } from "./config"
+
+func folderOptions(raw: string) Json[] {
+    return map(folderTree(readJson(raw).list()),(row: Json) => Json { id: row.get("node").get("id"), path: row.get("path") })
+}
+
+export func folderList(raw: string) string {
+    return Json { folders: folderOptions(raw) }.encode()
+}
+
+export func groupedReports(reports: string, folders: string) string {
+    tree := folderOptions(folders)
+    byId := indexBy(tree,"id")
+    var entries = Json {}
+    for row in readJson(reports).list() {
+        folder := row.text("folderId")
+        id := byId.get(folder).present() ? folder : ""
+        config := row.get("config")
+        var children = entries.rows(id)
+        children.push(Json {
+            id: row.get("id"), name: row.get("name"), description: row.get("description"),
+            columns: config.rows("columns").length, filters: filterCount(config.get("filters"))
+        })
+        entries = entries.set(id,children)
+    }
+    var groups: Json[] = []
+    if entries.get("").present() { groups.push(Json { id: "", path: "", reports: entries.get("") }) }
+    for folder in tree {
+        rows := entries.get(folder.text("id"))
+        if rows.present() { groups.push(folder.set("reports",rows)) }
+    }
+    return Json { groups }.encode()
+}
+
+func choices(kind: string, title: string, keys: string[], fields: Json, note: string) Json {
+    var items: Json[] = []
+    for key in keys {
+        id := kind + ":" + key
+        items.push(Json { id, label: columnLabel(id,fields.get(key).text("label")) })
+    }
+    return Json { title, note, items }
+}
+
+func counted(rows: Json[], types: bool) Json[] {
+    var choices: Json[] = []
+    for row in rows {
+        choices.push(Json {
+            id: types ? typeRef(row) : row.text("value"),
+            label: row.text("label") + " (" + row.text("count") + ")", provider: row.text("pluginId")
+        })
+    }
+    return choices
+}
+
+export func availableOptions(raw: string) string {
+    options := readJson(raw)
+    costAvailable := options.flag("costAvailable")
+    fields := options.rows("fields")
+    labels := indexBy(fields,"key")
+    tags := strings(options.rows("tagKeys"))
+    virtual := strings(options.rows("virtualTagKeys"))
+    costNote := costAvailable ? "" : "Cost columns stay empty without access to cost data."
+    var groups = [
+        choices("core","Resource",coreFields().keys(),labels,""),
+        choices("cost","Cost",costFields().keys(),labels,costNote)
+    ]
+    if fields.length > 0 { groups.push(choices("field","Metadata",map(fields,(field: Json) => field.text("key")),labels,"")) }
+    if tags.length > 0 { groups.push(choices("tag","Tags",tags,labels,"")) }
+    if virtual.length > 0 {
+        groups.push(choices("vtag","Virtual tags",virtual,labels,"A resource's value is the one its own spend carries over the cost range."))
+    }
+    bases := [Json { id: "cash", label: "Cash" }, Json { id: "amortized", label: "Amortized" }, Json { id: "blended", label: "Blended" }]
+    return Json {
+        groups, limits: limits(), empty: emptyFilters(), tagKeys: tags, virtualTagKeys: virtual,
+        ranges: costRangeOptions(), bases, costAvailable,
+        pluginIds: counted(options.rows("providers"),false), accountIds: counted(options.rows("accounts"),false),
+        resourceTypes: counted(options.rows("resourceTypes"),true),
+        regions: counted(options.rows("regions"),false), statuses: counted(options.rows("statuses"),false)
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+
+    [test]
+    func reports_retain_unfiled_and_orphaned_entries_and_group_by_folder_path() {
+        inventoryReport := Json {
+            id: "inventory",
+            name: "Inventory and spend",
+            description: "Costs by resource across every account",
+            config: Json {
+                version: 1,
+                filters: emptyFilters(),
+                columns: ["core:name", "core:type", "core:account", "core:region", "core:status", "cost:range"],
+                sort: null,
+                costRange: Json { kind: "relative", preset: "30d" },
+                costBasis: "cash",
+                pageSize: 50
+            },
+            folderId: null
+        }
+        databasesReport := Json {
+            id: "databases",
+            name: "Production databases",
+            description: null,
+            config: Json {
+                version: 1,
+                filters: emptyFilters().set("pluginIds", ["aws"]).set("regions", ["eu-west-1"]),
+                columns: ["core:name", "core:type", "core:account", "core:region", "core:status", "cost:range"],
+                sort: null,
+                costRange: Json { kind: "relative", preset: "30d" },
+                costBasis: "cash",
+                pageSize: 50
+            },
+            folderId: "core"
+        }
+        orphanReport := inventoryReport.set("id", "orphan").set("folderId", "removed")
+        folders := jsonValue([
+            Json { id: "ops", name: "Operations", parentFolderId: null },
+            Json { id: "core", name: "Production", parentFolderId: "ops" }
+        ])
+
+        result := readJson(groupedReports(
+            jsonValue([inventoryReport, databasesReport, orphanReport]).encode(),
+            folders.encode()
+        ))
+        groups := result.rows("groups")
+        assertEq(groups.length, 2)
+        assertEq(groups[0].text("path"), "")
+        var unfiledIds: string[] = []
+        for rep in groups[0].rows("reports") {
+            unfiledIds.push(rep.text("id"))
+        }
+        assertEq(unfiledIds, ["inventory", "orphan"])
+
+        assertEq(groups[1].text("path"), "Operations / Production")
+        nestedReports := groups[1].rows("reports")
+        assertEq(nestedReports.length, 1)
+        assertEq(nestedReports[0].text("id"), "databases")
+        assertEq(nestedReports[0].num("filters"), 2)
+    }
+
+    [test]
+    func report_options_use_inventory_metadata_scoped_keys_and_fallback() {
+        payload := Json {
+            providers: [
+                Json { value: "aws", label: "AWS", count: 2 },
+                Json { value: "gcp", label: "Google Cloud", count: 1 }
+            ],
+            accounts: [
+                Json { value: "aws", label: "Payments", count: 2, pluginId: "aws" },
+                Json { value: "gcp", label: "Data platform", count: 1, pluginId: "gcp" }
+            ],
+            resourceTypes: [
+                Json { pluginId: "aws", resourceTypeId: "vpc", label: "VPC", count: 1 },
+                Json { pluginId: "aws", resourceTypeId: "db", label: "Database", count: 1 },
+                Json { pluginId: "gcp", resourceTypeId: "instance", label: "Instance", count: 1 }
+            ],
+            regions: [
+                Json { value: "eu-west-1", label: "eu-west-1", count: 1 },
+                Json { value: "eu-west-2", label: "eu-west-2", count: 1 },
+                Json { value: "europe-west2", label: "europe-west2", count: 1 }
+            ],
+            statuses: [
+                Json { value: "Available", label: "Available", count: 2 },
+                Json { value: "Running", label: "Running", count: 1 }
+            ],
+            fields: [
+                Json { key: "privateIp", label: "Private IP", count: 1, declared: true },
+                Json { key: "size", label: "Size", count: 1, declared: true }
+            ],
+            tagKeys: ["env", "owner"],
+            preferredTagKeys: ["env"],
+            virtualTagKeys: ["team"],
+            costAvailable: true
+        }
+
+        options := readJson(availableOptions(payload.encode()))
+        var metaGroup = jsonValue(null)
+        for grp in options.rows("groups") {
+            if grp.text("title") == "Metadata" {
+                metaGroup = grp
+                break
+            }
+        }
+        assert(metaGroup.present())
+        assertJsonEq(
+            metaGroup.rows("items")[0],
+            Json { id: "field:privateIp", label: "Private IP" }
+        )
+        firstType := options.rows("resourceTypes")[0]
+        assertEq(firstType.text("id"), "aws/vpc")
+        assertEq(firstType.text("provider"), "aws")
+
+        fallback := readJson(availableOptions("null"))
+        var titles: string[] = []
+        for grp in fallback.rows("groups") {
+            titles.push(grp.text("title"))
+        }
+        assertEq(titles, ["Resource", "Cost"])
+        assertEq(fallback.flag("costAvailable"), false)
+    }
+}

@@ -1,0 +1,125 @@
+import { jsonValue } from "std/json"
+import { floor, ceil, min, max } from "std/math"
+import { now } from "std/time"
+import { sorted, dict } from "std/collections"
+
+export func defaultMetricsWindowMs() number {
+    return 30 * 24 * 60 * 60 * 1000
+}
+
+func dayMs() number {
+    return 24 * 60 * 60 * 1000
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number" {
+        return Json {
+            startMs: timeRange.num("startMs"),
+            endMs: timeRange.num("endMs")
+        }
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+export func percentile(values: number[], p: number) Json {
+    if values.length == 0 { return jsonValue(null) }
+    ordered := sorted(values, (a: number, b: number) => a - b)
+    idx := min(ordered.length - 1, max(0, ceil((p / 100) * ordered.length) - 1))
+    return jsonValue(ordered[idx])
+}
+
+func sumChange(group: Json[], key: string) number {
+    var total = 0
+    for u in group {
+        ch := u.get("resourceChanges")
+        if ch.kind() == "object" && ch.get(key).kind() == "number" {
+            total = total + ch.num(key)
+        }
+    }
+    return total
+}
+
+export func updateSeries(updates: Json[], startMs: number, endMs: number) Json[] {
+    buckets := dict<Json[]>()
+    var keys: number[] = []
+    seenKeys := dict<bool>()
+    dMs := dayMs()
+
+    for u in updates {
+        startSec := u.get("startTime").kind() == "number" ? u.num("startTime") : 0
+        t := startSec * 1000
+        if t < startMs || t > endMs { continue }
+        bucketTs := floor(t / dMs) * dMs
+        bk := "" + bucketTs
+        buckets.append(bk, u)
+        if !seenKeys.has(bk) {
+            seenKeys.put(bk, true)
+            keys.push(bucketTs)
+        }
+    }
+
+    sortedKeys := sorted(keys, (a: number, b: number) => a - b)
+    var countPts: Json[] = []
+    var failedPts: Json[] = []
+    var createdPts: Json[] = []
+    var updatedPts: Json[] = []
+    var deletedPts: Json[] = []
+    var p50Pts: Json[] = []
+    var resourcesPts: Json[] = []
+
+    for timestamp in sortedKeys {
+        g := buckets.getOr("" + timestamp, [])
+        countPts.push(Json { timestamp, value: g.length })
+        var failCount = 0
+        var durations: number[] = []
+        for u in g {
+            if u.text("result") == "failed" { failCount = failCount + 1 }
+            sTime := u.get("startTime").kind() == "number" ? u.num("startTime") : 0
+            eTime := u.get("endTime").kind() == "number" ? u.num("endTime") : 0
+            if sTime != 0 && eTime != 0 {
+                durations.push(eTime - sTime)
+            }
+        }
+        failedPts.push(Json { timestamp, value: failCount })
+        createdPts.push(Json { timestamp, value: sumChange(g, "create") })
+        updatedPts.push(Json { timestamp, value: sumChange(g, "update") })
+        deletedPts.push(Json { timestamp, value: sumChange(g, "delete") })
+
+        dVal := percentile(durations, 50)
+        if dVal.kind() == "number" {
+            p50Pts.push(Json { timestamp, value: dVal.asNum() })
+        }
+
+        byVer := sorted(g, (a: Json, b: Json) => {
+            av := a.get("version").kind() == "number" ? a.num("version") : 0
+            bv := b.get("version").kind() == "number" ? b.num("version") : 0
+            return bv - av
+        })
+        for u in byVer {
+            if u.get("resourceCount").kind() == "number" {
+                resourcesPts.push(Json { timestamp, value: u.num("resourceCount") })
+                break
+            }
+        }
+    }
+
+    allSeries := [
+        Json { label: "Updates", unit: "updates", points: countPts },
+        Json { label: "Failed updates", unit: "updates", points: failedPts },
+        Json { label: "Resources created", unit: "resources", points: createdPts },
+        Json { label: "Resources updated", unit: "resources", points: updatedPts },
+        Json { label: "Resources deleted", unit: "resources", points: deletedPts },
+        Json { label: "Update duration p50", unit: "s", points: p50Pts },
+        Json { label: "Resources", unit: "resources", points: resourcesPts }
+    ]
+    var out: Json[] = []
+    for s in allSeries {
+        if s.rows("points").length > 0 {
+            out.push(s)
+        }
+    }
+    return out
+}

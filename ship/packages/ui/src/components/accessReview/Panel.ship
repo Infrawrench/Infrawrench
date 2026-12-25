@@ -1,0 +1,163 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { regroup } from "./rows"
+import { loadReview, changeFinding, exportReview } from "./model"
+import { Windows, Summary, Switcher, Grants } from "./Filters"
+import { Principals } from "./Principals"
+import { Findings, History } from "./Findings"
+
+func Results(view: string, groups: string, by: string, principals: bool, editing: string, expanded: bool, reason: string, pending: string,
+    issue: string, group: (value: string) => void, show: (all: bool) => void, edit: (key: string) => void, toggle: () => void,
+    change: (value: string) => void, open: (row: string) => void, revoke: (row: string) => void, submit: (row: string, restore: bool) => void) {
+    rows := jsonSubArray(view,"principals")
+    dismissed := jsonSubArray(view,"dismissed")
+    return (
+        <div class="flex flex-col shrink-0">
+            <Summary view={view} />
+            {issue != "" ? (<p role="alert" class="mb-4 text-xs text-danger whitespace-normal">{issue}</p>) : null}
+            {rows.length == 0 ? (
+                <p class="text-sm text-on-surface-faint whitespace-normal">{"No principals synced yet. They appear once a connected provider syncs identities (users, roles, service accounts, API keys). Empty doesn't mean you have none."}</p>
+            ) : (
+                <div class="flex flex-col">
+                    <Switcher view={view} principals={principals} by={by} show={show} group={group} />
+                    {principals ? (
+                        <Principals rows={rows} open={open} />
+                    ) : (
+                        <Findings groups={jsonSubArray(groups,"groups")} accepted={dismissed.length > 0} editing={editing} pending={pending}
+                            reason={reason} open={open} edit={edit} change={change} revoke={revoke} confirm={(row: string) => { submit(row,false) }} />
+                    )}
+                </div>
+            )}
+            {dismissed.length > 0 ? (<History rows={dismissed} expanded={expanded} pending={pending} toggle={toggle} open={open} restore={(row: string) => { submit(row,true) }} />) : null}
+            {rows.length > 0 ? (<p class="mt-4 text-xs text-on-surface-faint whitespace-normal">{jsonField(view,"note")}</p>) : null}
+        </div>
+    )
+}
+
+export func AccessReviewPanel(org: string, token: string, workspace: number, revision: number, resources: number,
+    open: (row: string) => void, modal: (payload: string) => void) {
+    var scope = ""
+    var context = ""
+    var days = "90"
+    var requested = ""
+    var refresh = 0
+    var by = "severity"
+    var principals = false
+    var editing = ""
+    var expanded = false
+    var reason = ""
+    var pending = ""
+    var issue = ""
+    var actionIssue = ""
+    var view = ""
+    var groups = ""
+    var downloading = false
+    var sequence = 0
+    var groupSequence = 0
+    var grouped = ""
+    session := org + "/" + workspace
+    if scope != session {
+        scope = session
+        days = "90"
+        by = "severity"
+        principals = false
+        expanded = false
+    }
+    windowKey := session + "/" + days
+    if context != windowKey {
+        context = windowKey
+        editing = ""
+        reason = ""
+        pending = ""
+        actionIssue = ""
+        downloading = false
+        view = ""
+        groups = ""
+        grouped = ""
+    }
+    key := windowKey + "/" + refresh + "/" + revision + "/" + resources
+    if requested != key {
+        requested = key
+        sequence = sequence + 1
+        ticket := sequence
+        issue = ""
+        if org == "" {
+            issue = "Sign in to Infrawrench Cloud to review your cloud principals."
+        } else {
+            spawn (() => {
+                result := loadReview(org,token,days)
+                if sequence != ticket { return }
+                issue = jsonField(result,"error")
+                if issue == "" {
+                    view = result
+                    grouped = ""
+                }
+            })()
+        }
+    }
+    if view != "" && grouped != by {
+        grouped = by
+        groupSequence = groupSequence + 1
+        attempt := groupSequence
+        if by == "severity" {
+            groups = view
+        } else {
+            spawn (() => {
+                result := regroup(view,by)
+                if context != windowKey || groupSequence != attempt { return }
+                if jsonField(result,"error") == "" { groups = result } else { issue = jsonField(result,"error") }
+            })()
+        }
+    }
+    issues := jsonSubArray(view,"issues")
+    return (
+        <div class="flex-1 min-h-0 min-w-0 overflow-y-auto p-6 flex flex-col">
+            <h1 class="text-xl font-semibold mb-1 shrink-0">Access review</h1>
+            <p class="text-sm text-on-surface-muted mb-4 whitespace-normal shrink-0">Every principal in your connected clouds (IAM users and roles, service accounts, groups, role bindings, long-lived keys), from the last sync. Not your Infrawrench team roles.</p>
+            {issues.length > 0 ? (<Grants issues={issues} />) : null}
+            <Windows days={days} downloading={downloading} choose={(value: string) => { days = value }}
+                download={(format: string) => {
+                    if org == "" || downloading { return }
+                    downloading = true
+                    spawn (() => {
+                        message := exportReview(org,token,days,format)
+                        if context != windowKey { return }
+                        downloading = false
+                        issue = message
+                    })()
+                }} />
+            {issue != "" && view == "" ? (
+                <div role="alert" class="text-sm text-danger flex gap-1 flex-wrap">
+                    <span class="whitespace-normal">{"Couldn't load the access review: " + issue}</span>
+                    <button class="underline" onClick={() => { refresh = refresh + 1 }}>Retry</button>
+                </div>
+            ) : null}
+            {view == "" && issue == "" ? (<p role="status" class="text-sm text-on-surface-faint">Reviewing synced principals…</p>) : null}
+            {issue != "" && view != "" ? (<p role="alert" class="mb-4 text-xs text-danger">{"Couldn't refresh; showing the last loaded review. " + issue}</p>) : null}
+            {view != "" ? (
+                <Results view={view} groups={groups} by={by} principals={principals} editing={editing} reason={reason} pending={pending}
+                    expanded={expanded} issue={actionIssue} open={open} revoke={modal}
+                    group={(value: string) => { by = value }} show={(all: bool) => { principals = all }} toggle={() => { expanded = !expanded }}
+                    edit={(value: string) => { actionIssue = ""; editing = editing == value ? "" : value; reason = "" }}
+                    change={(value: string) => { reason = value }}
+                    submit={(row: string, restore: bool) => {
+                        if pending != "" { return }
+                        id := jsonField(row,"key")
+                        pending = id
+                        actionIssue = ""
+                        note := reason
+                        spawn (() => {
+                            reply := changeFinding(org,token,row,restore,note)
+                            if context != windowKey || pending != id { return }
+                            pending = ""
+                            actionIssue = jsonField(reply,"error")
+                            if actionIssue == "" {
+                                editing = ""
+                                reason = ""
+                                refresh = refresh + 1
+                            }
+                        })()
+                    }} />
+            ) : null}
+        </div>
+    )
+}

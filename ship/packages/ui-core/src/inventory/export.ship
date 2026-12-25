@@ -1,0 +1,112 @@
+import { sorted, compareText, unique, includes, groupBy, filter } from "std/collections"
+import { indexBy, jsonField } from "std/json"
+import { join } from "std/str"
+import { downloadText } from "std/dialog"
+import { encodeUrlComponent } from "std/url"
+import { httpGet } from "std/http"
+import { inventoryLabels } from "@infrawrench/ship-plugins/catalog"
+import { cloudBaseUrl } from "../index"
+import { algorithmComponent, keyComponent, isKey } from "./components"
+import { localInventory } from "./workspace"
+
+func occurrence(row: Json) Json {
+    loc := row.get("location")
+    var location = "held-key:" + loc.text("store") + "/" + loc.text("id")
+    if loc.text("kind") == "resource" {
+        location = "resource:" + loc.text("pluginId") + "/" + loc.text("resourceTypeId") + "/" + loc.text("resourceId")
+        if loc.text("field") != "" { location = location + "#" + loc.text("field") }
+    }
+    context := row.text("ruleId") + " (" + row.text("source") + ", " + row.text("confidence") + ")"
+    return Json { location, additionalContext: context }
+}
+
+func order(values: string[]) string[] {
+    return sorted(unique(values),(a: string,b: string) => compareText(a,b))
+}
+
+func combine(items: Json[]) Json {
+    component := items[0].get("component")
+    var statuses: string[] = []
+    var sources: string[] = []
+    var functions: string[] = []
+    var seen = Json {}
+    var priority = 4
+    material := items[0].text("dependency") != ""
+    for item in items {
+        row := item.get("row")
+        if row.num("priority") < priority { priority = row.num("priority") }
+        statuses.push(row.text("status"))
+        sources.push(row.text("source"))
+        for action in item.get("component").get("cryptoProperties").get("algorithmProperties").rows("cryptoFunctions") {
+            functions.push(action.asText())
+        }
+        if material || !isKey(row.text("usage")) {
+            evidence := occurrence(row)
+            seen = seen.set(evidence.text("location") + " " + evidence.text("additionalContext"),evidence)
+        }
+    }
+    var status = "unknown"
+    for key in ["vulnerable","unknown","hybrid","pq","not-affected"] {
+        if includes(statuses,key) { status = key; break }
+    }
+    var props = [Json { name: "infrawrench:priority", value: "" + priority },
+        Json { name: "infrawrench:quantum-status", value: status },
+        Json { name: "infrawrench:source", value: join(order(sources),",") }]
+    var result = component
+    if material {
+        props.push(Json { name: "infrawrench:usage", value: items[0].get("row").text("usage") })
+    } else {
+        details := component.get("cryptoProperties")
+        var actions = order(functions)
+        if actions.length > 1 { actions = filter(actions,(value: string) => value != "unknown") }
+        alg := details.get("algorithmProperties").set("cryptoFunctions",actions)
+        result = result.set("cryptoProperties",details.set("algorithmProperties",alg))
+    }
+    var occurrences: Json[] = []
+    for key in order(seen.keys()) { occurrences.push(seen.get(key)) }
+    if occurrences.length > 0 { result = result.set("evidence",Json { occurrences }) }
+    return result.set("properties",props)
+}
+
+export func inventoryDocument(inventory: Json) Json {
+    if inventory.text("error") != "" { return inventory }
+    entries := indexBy(inventoryLabels().list(),"name")
+    var parts: Json[] = []
+    for row in inventory.rows("assets") {
+        component := algorithmComponent(row,entries.get(row.text("algorithm")))
+        parts.push(Json { component, row })
+        if isKey(row.text("usage")) {
+            dependency := component.text("bom-ref")
+            parts.push(Json { component: keyComponent(row,dependency), row, dependency })
+        }
+    }
+    var components: Json[] = []
+    var dependencies: Json[] = []
+    ordered := sorted(parts,(a: Json,b: Json) => compareText(a.get("component").text("bom-ref"),b.get("component").text("bom-ref")))
+    for group in groupBy(ordered,(item: Json) => item.get("component").text("bom-ref")) {
+        component := combine(group)
+        components.push(component)
+        dependency := group[0].text("dependency")
+        if dependency != "" {
+            dependencies.push(Json { ref: component.text("bom-ref"), dependsOn: [dependency] })
+        }
+    }
+    tool := Json { type: "application", name: "Infrawrench cryptography inventory", version: "1" }
+    subject := Json { type: "application", name: "Local workspace", "bom-ref": "subject/local-workspace" }
+    metadata := Json { tools: Json { components: [tool] }, timestamp: inventory.text("generatedAt"), component: subject }
+    return Json { bomFormat: "CycloneDX", specVersion: "1.7", version: 1, metadata, components, dependencies }
+}
+
+export func exportInventory(org: string, token: string) string {
+    var body = ""
+    if org != "" {
+        body = httpGet(cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + "/crypto/cbom",token)
+    } else {
+        doc := inventoryDocument(localInventory())
+        if doc.text("error") != "" { return doc.text("error") }
+        body = doc.encode() + "\n"
+    }
+    if jsonField(body,"bomFormat") != "CycloneDX" { return "Inventory unavailable." }
+    if !downloadText("cbom.cdx.json",body) { return "Couldn't save the CBOM to Downloads." }
+    return ""
+}

@@ -1,0 +1,757 @@
+import { HttpReply, httpJson } from "std/http"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { buildAad, encrypt, uuid } from "std/crypto"
+import { dict, includes } from "std/collections"
+import { findMatches, testPattern } from "std/regex"
+import { fingerprint, generateEd25519 } from "std/ssh"
+import { join, replace, split, stripSuffix, substring, toLower, trim, trimEndChars, words } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { Plugin, PluginClient, ClientReply, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { cloneable } from "@infrawrench/ship-agents/project"
+import { authorizeManaged } from "@infrawrench/ship-providers/agents/commands/authorize"
+import { signInNibblets } from "@infrawrench/ship-providers/agents/commands/nibblets"
+import { cloudLaunch } from "@infrawrench/ship-providers/agents/commands/terminal"
+import { toolLabel } from "@infrawrench/ship-providers/agents/commands/shared"
+import { ApiServices, Principal, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, hasPermission, jsonColumn, recordAuditEvent, stringsOf, timeOrNull } from "./auth"
+import { findRow, openSecret, rowsOrLog } from "./found"
+import { withAccount } from "./provider_call"
+import { saveCreated } from "./environments"
+import { agentScopes, approvedLink, grantable, revokeLink } from "./agents"
+import { Work, branchWork, recordWork } from "./git_tokens"
+import { checkPolicy, storedPolicy } from "./t3_policy"
+import {
+    accessOf, addLog, applyToServers, isTrue, keepPolicy, keyName, loadSession, logsOf, machineStatus, missingThere, policyValue, readMachine,
+    releaseServices, renewCredential, resumeSetup, samePolicy, setUp, setupDone, signOutT3, stampOf, statusFor, surfaceOf, toolOf, typeIn
+} from "./agent_setup"
+
+// Agent servers: machines in the organization's own cloud accounts that run a
+// coding agent, T3 Code or Nibblets.
+
+const GONE_AFTER_MS = 900000
+const LOOK_EVERY_MS = 15000
+const LIMITED_MS = 60000
+
+// When a session's machine may be asked about again, and how often in a row
+// its provider did not know it.
+const nextLook = dict<number>()
+const misses = dict<number>()
+
+func nobody() Principal {
+    var none: string[] = []
+    return Principal { authenticated: false, kind: "system", userId: "", email: "", sessionId: "", orgId: "", role: "", permissions: none, apiKeyId: "", agentId: "", scopes: none, refreshedSessionCookie: "" }
+}
+
+func notFound() HttpReply { return jsonError(404, "Not found") }
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func unique(items: string[]) string[] {
+    var out: string[] = []
+    for item in items { if !includes(out, item) { out.push(item) } }
+    return out
+}
+
+export func projectOf(repo: string) string {
+    var name = ""
+    parts := split(replace(trimEndChars(trim(repo), "/\\"), "\\", "/"), "/")
+    name = stripSuffix(parts[parts.length - 1], ".git")
+    return name != "" ? name : "project"
+}
+
+// A name every provider accepts.
+export func machineName(project: string) string {
+    var parts: string[] = []
+    text := toLower(trim(project))
+    for found in findMatches("[a-z0-9-]+", "", text).list() { parts.push(found.at(0).asText()) }
+    trimmed := findMatches("^-*(.*?)-*$", "", join(parts, "-")).list()
+    cleaned := substring(trimmed.length > 0 ? trimmed[0].at(1).asText() : "", 0, 50)
+    name := testPattern("^[a-z]", "", cleaned) ? cleaned : "agent-" + (cleaned != "" ? cleaned : "vm")
+    return substring(trimEndChars(name, "-"), 0, 63)
+}
+
+// ---------------------------------------------------------------------------
+// What each kind of server is set up with
+// ---------------------------------------------------------------------------
+
+func plan(workspace: string, runtimes: Json[], warnings: string[]) Json {
+    var none: Json[] = []
+    return Json { source: "git-url", workspaceName: workspace, runtimes, packageManagers: none, configSources: none, warnings }
+}
+
+export func planFor(surface: string, tool: string, workspace: string, repo: string, access: string, policy: Json, linked: bool) Json {
+    label := toolLabel(tool)
+    if surface == "nibblets" {
+        var none: Json[] = []
+        return plan("nibblets", none, [
+            "No repository checkout on this VM. Nibblets installs its own stack with Docker or Podman.",
+            linked ? "The server starts linked to this organization. Give each nibblet its permissions in Nibblets." : "The server is not linked to this organization. Link it later from Nibblets' Settings → Linked apps.",
+            "Signing in to an agent CLI and Nibblets Connect are interactive; finish them from the session's Authorize terminal."
+        ])
+    }
+    if surface == "t3-code" {
+        node := Json { language: "node", version: "24", versionSource: "project", source: "T3 Code server engines.node (^22.16 || ^23.11 || >=24.10)", reasons: ["The T3 Code server runs on Node", label + "'s CLI, which T3 Code drives, runs on Node"] }
+        var warnings = [
+            "No repository checkout on this VM. Add projects from inside T3 Code.",
+            access == "tailscale" ? "T3 Code is reached over your tailnet (Tailscale Serve), not T3 Connect. Pairing and the " + label + " sign-in are interactive; finish them from the session's Authorize terminal." : "T3 Connect authorization and the " + label + " sign-in are interactive browser flows; finish them from the session's Authorize terminal."
+        ]
+        if policy.kind() == "object" { warnings.push("T3 Code is managed by " + policy.text("organization") + ": the organization's policy is installed at /etc/t3code/policy.json.") }
+        return plan("projects", [node], warnings)
+    }
+    node := Json { language: "node", version: "latest", versionSource: "latest", source: "mise latest resolver at setup time", reasons: [label + " requires Node for its CLI package"] }
+    return plan(workspace, [node], ["Git URL sessions are cloned on the VM, so project runtime detection is deferred until the repository is available remotely."]).set("initialCloneUrl", jsonValue(trim(repo)))
+}
+
+export func planLines(made: Json) string[] {
+    var out = ["Setup plan: workspace ~/" + made.text("workspaceName") + "."]
+    if made.text("initialCloneUrl") != "" { out.push("Setup plan: initial workspace pull from Git remote.") }
+    var runtimes: string[] = []
+    for one in made.rows("runtimes") { runtimes.push(one.text("language") + " " + one.text("version") + " (" + one.text("versionSource") + ")") }
+    if runtimes.length > 0 { out.push("Setup plan: runtimes " + join(runtimes, ", ") + ".") }
+    for warning in made.rows("warnings") { out.push("Setup plan warning: " + warning.asText()) }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Accounts and defaults
+// ---------------------------------------------------------------------------
+
+func accountRows(services: ApiServices, orgId: string) Json[] {
+    return rowsOrLog(services.db, "agents", "SELECT id, plugin_id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+}
+
+func defaultsOf(vm: Json) Json {
+    var out = Json {}
+    for key in ["linuxImageDefaults", "defaultFields"] { if vm.get(key).kind() == "object" { out = out.merge(vm.get(key)) } }
+    return out
+}
+
+func hiddenIn(vm: Json) string[] {
+    if vm.get("hiddenFieldKeys").kind() == "array" { return stringsOf(vm.get("hiddenFieldKeys")) }
+    return [vm.text("sshKeyFieldKey")]
+}
+
+func createFields(services: ApiServices, orgId: string, accountId: string, typeId: string, vm: Json) Json[] {
+    var out: Json[] = []
+    known := defaultsOf(vm).keys()
+    hidden := hiddenIn(vm)
+    reply := withAccount(services, orgId, accountId, (_plugin: Plugin, client: PluginClient) => {
+        if client.getCreateConfig == null { return ClientReply.Void }
+        config := client.getCreateConfig
+        return config(typeId, jsonValue(null))
+    })
+    if !replyOk(reply) { return out }
+    for field in replyJson(reply).rows("fields") {
+        key := field.text("key")
+        if includes(known, key) && !includes(hidden, key) && !field.flag("hidden") { out.push(field) }
+    }
+    return out
+}
+
+func machineAccounts(services: ApiServices, orgId: string) Json[] {
+    var out: Json[] = []
+    for account in accountRows(services, orgId) {
+        kinds := match installedPlugin(account.text("plugin_id")) {
+            plugin: Plugin => machineKinds(plugin),
+            _ => none(),
+        }
+        for kind in kinds {
+            vm := kind.get("agentVm")
+            labels := vm.get("defaultFieldLabels").kind() == "object" ? vm.get("defaultFieldLabels") : Json {}
+            var item = Json {
+                accountId: account.text("id"), accountName: account.text("display_name"), pluginId: account.text("plugin_id"), pluginName: kind.text("pluginName"),
+                resourceTypeId: kind.text("id"), resourceTypeName: kind.text("displayName"), defaultUsername: vm.text("defaultUsername"),
+                defaultFields: defaultsOf(vm), defaultFieldLabels: labels,
+                createFields: createFields(services, orgId, account.text("id"), kind.text("id"), vm), hiddenFieldKeys: hiddenIn(vm)
+            }
+            if kind.text("pluginLogoSvg") != "" { item = item.set("pluginLogoSvg", kind.get("pluginLogoSvg")) }
+            out.push(item)
+        }
+    }
+    return out
+}
+
+func none() Json[] {
+    var out: Json[] = []
+    return out
+}
+
+func machineKinds(plugin: Plugin) Json[] {
+    var out: Json[] = []
+    for kind in plugin.resourceTypes {
+        if !kind.get("agentVm").present() || !kind.flag("supportsCreate") || !kind.get("sshEndpoint").present() { continue }
+        out.push(kind.set("pluginName", plugin.manifest.get("displayName")).set("pluginLogoSvg", plugin.manifest.get("logoSvg")))
+    }
+    return out
+}
+
+struct Attached {
+    accounts: string[]
+    plugins: string[]
+}
+
+// The wanted accounts that can install their service over SSH.
+func attached(services: ApiServices, orgId: string, wanted: string[]) Attached {
+    var accounts: string[] = []
+    var plugins: string[] = []
+    if wanted.length == 0 { return Attached { accounts, plugins } }
+    able := dict<string>()
+    for row in accountRows(services, orgId) {
+        installs := match installedPlugin(row.text("plugin_id")) {
+            plugin: Plugin => plugin.manifest.get("sshInstall").present(),
+            _ => false,
+        }
+        if installs { able.put(row.text("id"), row.text("plugin_id")) }
+    }
+    for id in unique(wanted) {
+        if !able.has(id) { continue }
+        accounts.push(id)
+        plugins.push(able.getOr(id, ""))
+    }
+    return Attached { accounts, plugins }
+}
+
+func reachedBy(access: string, plugins: string[]) string { return accessOf(access) == "tailscale" && includes(plugins, "tailscale") ? "tailscale" : "t3-connect" }
+
+func settingsRow(services: ApiServices, orgId: string) Json {
+    return findRow(services.db, "SELECT * FROM agent_settings WHERE organization_id = $1 LIMIT 1", [jsonValue(orgId)]).row
+}
+
+func orgPolicy(services: ApiServices, orgId: string) Json { return storedPolicy(jsonColumn(settingsRow(services, orgId), "t3_policy")) }
+
+func settingsOf(ctx: RouteContext) HttpReply {
+    row := settingsRow(ctx.services, paramOf(ctx, "orgId"))
+    if !row.present() { return httpJson(200, jsonValue(null), Json {}) }
+    return httpJson(200, Json {
+        accountId: row.text("account_id"), pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"), tool: row.text("tool"),
+        surface: surfaceOf(row.text("surface")), fields: jsonColumn(row, "fields_json"), serviceAccountIds: stringsOf(jsonColumn(row, "service_account_ids")),
+        t3Access: accessOf(row.text("t3_access")), t3Policy: storedPolicy(jsonColumn(row, "t3_policy"))
+    }, Json {})
+}
+
+func saveSettings(ctx: RouteContext) HttpReply {
+    services := ctx.services
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    id := orgId + ":default"
+    surface := surfaceOf(body.text("surface"))
+    chosen := attached(services, orgId, stringsOf(body.get("serviceAccountIds")))
+    access := reachedBy(body.text("t3Access"), chosen.plugins)
+    before := orgPolicy(services, orgId)
+    given := body.get("t3Policy")
+    var policy = before
+    if given.kind() == "null" { policy = jsonValue(null) }
+    else if given.exists() {
+        checked := checkPolicy(given, "", "")
+        if !checked.valid { return httpJson(400, Json { "error": "Invalid T3 Code policy: " + checked.first, issues: checked.issues }, Json {}) }
+        policy = checked.policy
+    }
+    fields := body.get("fields").kind() == "object" ? body.get("fields") : Json {}
+    tool := toolOf(body.text("tool"))
+    saved := findRow(services.db, "INSERT INTO agent_settings (id, organization_id, account_id, plugin_id, resource_type_id, tool, surface, fields_json, service_account_ids, t3_access, t3_policy, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (id) DO UPDATE SET account_id = excluded.account_id, plugin_id = excluded.plugin_id, resource_type_id = excluded.resource_type_id, tool = excluded.tool, surface = excluded.surface, fields_json = excluded.fields_json, service_account_ids = excluded.service_account_ids, t3_access = excluded.t3_access, t3_policy = excluded.t3_policy, updated_at = excluded.updated_at RETURNING id", [
+        jsonValue(id), jsonValue(orgId), body.get("accountId"), body.get("pluginId"), body.get("resourceTypeId"), jsonValue(tool), jsonValue(surface),
+        jsonValue(fields.encode()), jsonValue(jsonValue(chosen.accounts).encode()), jsonValue(access), policyValue(policy), stampOf(services)
+    ])
+    if saved.problem != "" {
+        eprintln("[agents] could not save the defaults: " + saved.problem)
+        return jsonError(500, "The agent defaults could not be saved")
+    }
+    if !samePolicy(before, policy) {
+        there := policy.kind() == "object"
+        recordAuditEvent(services, orgId, ctx.principal, there ? "agent_t3_policy.update" : "agent_t3_policy.remove", "agent_settings", id, there ? Json { organization: policy.text("organization") } : Json {})
+    }
+    return httpJson(200, Json {
+        accountId: body.text("accountId"), pluginId: body.text("pluginId"), resourceTypeId: body.text("resourceTypeId"), tool,
+        surface, fields, serviceAccountIds: chosen.accounts, t3Access: access, t3Policy: policy
+    }, Json {})
+}
+
+func applyPolicyTo(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    given := ctx.bodyJson.get("restart")
+    if given.kind() != "boolean" { return jsonError(400, "`restart` (boolean) is required") }
+    only := ctx.bodyJson.get("sessionId")
+    if only.exists() && only.kind() != "string" { return jsonError(400, "`sessionId` must be a string") }
+    id := only.exists() ? only.asText() : ""
+    if id != "" && !loadSession(ctx.services, orgId, id).present() { return notFound() }
+    policy := orgPolicy(ctx.services, orgId)
+    servers := applyToServers(ctx.services, orgId, policy, given.asBool(), id)
+    var touched: string[] = []
+    for one in servers { if one.text("outcome") == "applied" || one.text("outcome") == "installed" { touched.push(one.text("sessionId")) } }
+    if touched.length > 0 {
+        about := Json { restart: given.asBool(), servers: touched }
+        recordAuditEvent(ctx.services, orgId, ctx.principal, "agent_t3_policy.apply", "agent_settings", orgId + ":default", policy.kind() == "object" ? about.set("organization", policy.get("organization")) : about.set("removed", jsonValue(true)))
+    }
+    return httpJson(200, Json { servers }, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// The organization's key for its agent servers
+// ---------------------------------------------------------------------------
+
+struct AgentKey {
+    id: string
+    publicKey: string
+    problem: string
+}
+
+func noKey(problem: string) AgentKey { return AgentKey { id: "", publicKey: "", problem } }
+
+func ensureKey(services: ApiServices, orgId: string, userId: string) AgentKey {
+    held := findRow(services.db, "SELECT id, encrypted_public_key, public_key_iv FROM ssh_keys WHERE organization_id = $1 AND name = $2 LIMIT 1", [jsonValue(orgId), jsonValue(keyName())])
+    if held.problem != "" { return noKey("The agent SSH key could not be read") }
+    if held.row.present() {
+        id := held.row.text("id")
+        opened := openSecret(held.row.text("encrypted_public_key"), held.row.text("public_key_iv"), services.encryptionKey, buildAad("sshKey", id, "publicKey"))
+        return opened.problem == "" ? AgentKey { id, publicKey: opened.text, problem: "" } : noKey("The agent SSH key could not be decrypted")
+    }
+    return match generateEd25519(keyName()) {
+        err(e) => noKey(e.message),
+        ok(pair) => keepKey(services, orgId, userId, trim(pair.publicKey), pair.privateKey),
+    }
+}
+
+func keepKey(services: ApiServices, orgId: string, userId: string, publicKey: string, privateKey: string) AgentKey {
+    id := uuid()
+    shown := encrypt(publicKey, services.encryptionKey, buildAad("sshKey", id, "publicKey"))
+    hidden := encrypt(privateKey, services.encryptionKey, buildAad("sshKey", id, "privateKey"))
+    return match shown {
+        err(_) => noKey("The agent SSH key could not be encrypted"),
+        ok(open) => match hidden {
+            err(_) => noKey("The agent SSH key could not be encrypted"),
+            ok(sealed) => storeKey(services, orgId, userId, id, publicKey, [open.ciphertext, open.iv, sealed.ciphertext, sealed.iv]),
+        },
+    }
+}
+
+func storeKey(services: ApiServices, orgId: string, userId: string, id: string, publicKey: string, parts: string[]) AgentKey {
+    blob := words(publicKey)
+    // A person can own only one key of this name, and may already have one in
+    // another organization. This one belongs to the organization then.
+    for owner in unique([userId, ""]) {
+        made := findRow(services.db, "INSERT INTO ssh_keys (id, organization_id, user_id, name, encrypted_public_key, public_key_iv, encrypted_private_key, private_key_iv, key_type, is_imported, fingerprint, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ssh-ed25519', $9, $10, $11) ON CONFLICT DO NOTHING RETURNING id", [
+            jsonValue(id), jsonValue(orgId), orNull(owner), jsonValue(keyName()), jsonValue(parts[0]), jsonValue(parts[1]), jsonValue(parts[2]), jsonValue(parts[3]),
+            jsonValue(false), jsonValue(blob.length > 1 ? fingerprint(blob[1]) : ""), stampOf(services)
+        ])
+        if made.row.text("id") != "" { return AgentKey { id, publicKey, problem: "" } }
+        if made.problem != "" { eprintln("[agents] could not keep the agent SSH key: " + made.problem) }
+    }
+    return noKey("The agent SSH key could not be stored")
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+func shown(row: Json) Json {
+    var installs: Json[] = []
+    for one in jsonColumn(row, "service_installs_json").list() { installs.push(one.dropKey("ref")) }
+    return Json {
+        id: row.text("id"), repo: row.text("repo"), projectName: row.text("project_name"), workspaceName: row.text("workspace_name"),
+        accountId: row.text("account_id"), pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"), tool: row.text("tool"),
+        surface: surfaceOf(row.text("surface")), serviceAccountIds: stringsOf(jsonColumn(row, "service_account_ids")), t3Access: accessOf(row.text("t3_access")),
+        t3Policy: storedPolicy(jsonColumn(row, "t3_policy")), t3PolicyRestartPending: isTrue(row, "t3_policy_restart_pending"), agentLinkId: orNull(row.text("agent_link_id")),
+        serviceInstalls: installs, branchName: row.text("branch_name"), status: row.text("status"), vmResourceId: orNull(row.text("vm_resource_id")),
+        logs: logsOf(row), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+// Brings a session up to date with its machine. Null when the machine is gone.
+func refreshed(services: ApiServices, orgId: string, row: Json) Json {
+    id := row.text("id")
+    gone := jsonValue(null)
+    if row.text("vm_resource_id") == "" { return gone }
+    known := findRow(services.db, "SELECT id FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(row.text("vm_resource_id")), jsonValue(orgId)])
+    if known.problem != "" { return row }
+    if !known.row.present() { return gone }
+    at := currentMillis(services)
+    if at < nextLook.getOr(id, 0) { return row }
+    nextLook.put(id, at + LOOK_EVERY_MS)
+    machine := readMachine(services, orgId, row)
+    if machine.gone {
+        count := misses.getOr(id, 0) + 1
+        misses.put(id, count)
+        // A new machine may not be listed yet, and one odd answer proves nothing.
+        return count >= 3 && at - isoMillis(timeOrNull(row, "created_at").asText()) >= GONE_AFTER_MS ? gone : row
+    }
+    misses.remove(id)
+    if machine.problem != "" {
+        if machine.status == 429 || testPattern("\\bAPI error 429\\b", "", machine.problem) { nextLook.put(id, at + LIMITED_MS) }
+        return row
+    }
+    // Its setup may have moved on meanwhile.
+    latest := loadSession(services, orgId, id)
+    if !latest.present() { return row }
+    status := latest.text("status") == "failed" ? "failed" : statusFor(setupDone(latest), machineStatus(machine.kind, machine.resource))
+    if status == latest.text("status") { return latest }
+    changed := findRow(services.db, "UPDATE agent_sessions SET status = $1, updated_at = $2 WHERE id = $3 AND status = $4 RETURNING id", [jsonValue(status), stampOf(services), jsonValue(id), latest.get("status")])
+    return changed.row.present() ? latest.set("status", jsonValue(status)) : latest
+}
+
+// Forgets a session, and with it what its server could do here.
+func drop(services: ApiServices, orgId: string, row: Json, who: Principal) void {
+    link := row.text("agent_link_id")
+    if link != "" && revokeLink(services, link) {
+        recordAuditEvent(services, orgId, who, "agent_link.revoke", "agent_link", link, Json { platform: "nibblets", by: "agent_session", sessionId: row.text("id") })
+    }
+    ended := findRow(services.db, "DELETE FROM agent_sessions WHERE id = $1 AND organization_id = $2 RETURNING id", [row.get("id"), jsonValue(orgId)])
+    if ended.problem != "" { eprintln("[agents] could not forget session " + row.text("id") + ": " + ended.problem) }
+    nextLook.remove(row.text("id"))
+    misses.remove(row.text("id"))
+}
+
+func listSessions(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    var out: Json[] = []
+    for row in rowsOrLog(ctx.services.db, "agents", "SELECT * FROM agent_sessions WHERE organization_id = $1 ORDER BY created_at DESC, id", [jsonValue(orgId)]) {
+        live := refreshed(ctx.services, orgId, row)
+        if !live.present() {
+            drop(ctx.services, orgId, row, nobody())
+            continue
+        }
+        out.push(shown(live))
+        resumeSetup(ctx.services, orgId, row)
+    }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+struct Wanted {
+    refused: HttpReply | null
+    scopes: string[]
+}
+
+func denied(reply: HttpReply) Wanted {
+    var none: string[] = []
+    return Wanted { refused: reply, scopes: none }
+}
+
+func isPerson(who: Principal) bool { return who.kind != "api_key" && who.kind != "agent" && who.apiKeyId == "" }
+
+// The permissions a new Nibblets server starts with, if any.
+func linkWanted(ctx: RouteContext, surface: string) Wanted {
+    var none: string[] = []
+    given := ctx.bodyJson.get("nibbletsLink")
+    if surface != "nibblets" || !given.present() || (given.kind() == "boolean" && !given.asBool()) { return Wanted { refused: null, scopes: none } }
+    if !isPerson(ctx.principal) { return denied(jsonError(403, "Only a person can link a Nibblets server to the organization")) }
+    asked := given.get("scopes")
+    var fits = asked.kind() == "array" && asked.list().length > 0
+    for scope in asked.list() { if scope.kind() != "string" { fits = false } }
+    if !fits { return denied(jsonError(400, "Choose at least one permission for the link")) }
+    may := grantable(ctx.services, paramOf(ctx, "orgId"), ctx.principal.userId)
+    if !includes(may, "team:invite") { return denied(jsonError(403, "You need permission to invite people to link a server to this organization")) }
+    scopes := unique(stringsOf(asked))
+    known := agentScopes()
+    var refused: string[] = []
+    for scope in scopes { if !includes(known, scope) || !includes(may, scope) { refused.push(scope) } }
+    if refused.length > 0 { return denied(httpJson(400, Json { "error": "You cannot grant: " + join(refused, ", "), code: "scope_not_allowed", scopes: refused }, Json {})) }
+    return Wanted { refused: null, scopes }
+}
+
+struct Made {
+    problem: string
+    resource: Json
+    warnings: string[]
+    status: string
+}
+
+func notMade(problem: string) Made {
+    var none: string[] = []
+    return Made { problem, resource: Json {}, warnings: none, status: "" }
+}
+
+func makeMachine(services: ApiServices, orgId: string, userId: string, settings: Json, project: string) Made {
+    var found = false
+    var made = notMade("Selected account does not match the requested provider")
+    typeId := settings.text("resourceTypeId")
+    reply := withAccount(services, orgId, settings.text("accountId"), (plugin: Plugin, client: PluginClient) => {
+        found = true
+        if plugin.manifest.text("id") != settings.text("pluginId") { return ClientReply.Void }
+        if client.createResource == null {
+            made = notMade("Plugin does not support VM creation")
+            return ClientReply.Void
+        }
+        var fields = Json { name: machineName(project) }.merge(settings.get("fields"))
+        kind := typeIn(plugin, typeId)
+        keyField := kind.get("agentVm").text("sshKeyFieldKey")
+        if keyField != "" && trim(fields.text(keyField)) == "" {
+            key := ensureKey(services, orgId, userId)
+            if key.problem != "" {
+                made = notMade(key.problem)
+                return ClientReply.Void
+            }
+            fields = fields.set(keyField, jsonValue(key.publicKey))
+        }
+        create := client.createResource
+        answer := create(typeId, settings.text("accountId"), fields, jsonValue(null))
+        if !replyOk(answer) { return answer }
+        body := replyJson(answer)
+        resource := body.get("resource").kind() == "object" ? body.get("resource") : body
+        var warnings: string[] = []
+        for one in body.rows("warnings") { warnings.push(one.kind() == "string" ? one.asText() : one.text("message")) }
+        made = resource.text("id") != "" ? Made { problem: "", resource, warnings, status: machineStatus(kind, resource) } : notMade("The provider did not say what it created")
+        return ClientReply.Void
+    })
+    gone := match reply {
+        ClientReply.Err(_message, status) => !found && status == 404,
+        _ => false,
+    }
+    if gone { return notMade("Account not found") }
+    if !replyOk(reply) { return notMade(replyError(reply) != "" ? replyError(reply) : "VM provisioning failed") }
+    return made
+}
+
+func createSession(ctx: RouteContext) HttpReply {
+    services := ctx.services
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    settings := body.get("settings")
+    tool := toolOf(settings.text("tool"))
+    surface := surfaceOf(settings.text("surface"))
+    branch := body.get("gitWork")
+    if !branch.present() { return createWith(ctx, orgId, body, settings, tool, surface, null) }
+    if surface != "terminal" { return jsonError(400, "Work on a forge branch runs in a terminal session") }
+    if !hasPermission(ctx.principal, "git:write") && !hasPermission(ctx.principal, "git:admin") { return jsonError(403, "Missing permission: git:write") }
+    return match branchWork(services, orgId, branch.text("owner"), branch.text("repo"), branch.text("key")) {
+        null => jsonError(400, "There is no open branch page to work on at that address."),
+        work => createWith(ctx, orgId, body, settings, tool, surface, work),
+    }
+}
+
+func createWith(ctx: RouteContext, orgId: string, body: Json, settings: Json, tool: string, surface: string, work: Work | null) HttpReply {
+    services := ctx.services
+    repo := match work {
+        null => trim(body.text("repo")),
+        found => found.cloneUrl,
+    }
+    if surface == "terminal" {
+        if repo == "" { return jsonError(400, "repo is required") }
+        if !cloneable(repo) { return jsonError(400, "repo must be a cloneable Git URL (https://, ssh://, git://, or git@host:path)") }
+    }
+    asked := stringsOf(settings.get("serviceAccountIds"))
+    chosen := attached(services, orgId, asked)
+    if chosen.accounts.length != asked.length { return jsonError(400, "An attached service account was not found or cannot install over SSH") }
+    isT3 := surface == "t3-code"
+    access := isT3 ? reachedBy(settings.text("t3Access"), chosen.plugins) : "t3-connect"
+    if isT3 && accessOf(settings.text("t3Access")) != access { return jsonError(400, "T3 Code over Tailscale needs a Tailscale account attached") }
+    policy := isT3 ? orgPolicy(services, orgId) : jsonValue(null)
+    if policy.kind() == "object" {
+        fit := checkPolicy(policy, tool, access)
+        if !fit.valid { return httpJson(400, Json { "error": "The organization's T3 Code policy does not fit this server: " + fit.first, issues: fit.issues }, Json {}) }
+    }
+    link := linkWanted(ctx, surface)
+    refused := link.refused
+    if refused != null { return refused }
+
+    var project = trim(body.text("projectName"))
+    if project == "" { project = repo != "" ? projectOf(repo) : (surface == "nibblets" ? "nibblets" : "t3-code") }
+    var workspace = isT3 ? "projects" : (surface == "nibblets" ? "nibblets" : trim(body.text("workspaceName")))
+    if workspace == "" { workspace = projectOf(repo) }
+    id := uuid()
+    linked := link.scopes.length > 0
+    setup := planFor(surface, tool, workspace, repo, access, policy, linked)
+
+    made := makeMachine(services, orgId, ctx.principal.userId, settings, project)
+    if made.problem != "" { return jsonError(400, "VM provisioning failed: " + made.problem) }
+    resource := made.resource
+    name := resource.text("displayName") != "" ? resource.text("displayName") : resource.text("id")
+    lost := "The VM " + name + " (" + resource.text("id") + ") was created, but its session could not be saved. Delete it at your provider."
+    unsaved := saveCreated(services, orgId, settings.text("accountId"), settings.text("pluginId"), settings.text("resourceTypeId"), resource)
+    if unsaved != "" {
+        eprintln("[agents] could not save a new machine: " + unsaved)
+        return jsonError(500, lost)
+    }
+
+    var logs = [surface == "nibblets" ? "Nibblets server session created." : (isT3 ? "T3 Code server session created." : "Agent session created.")]
+    branchLine := match work {
+        null => "",
+        found => "Working on the branch " + found.page.branch + " of " + found.page.owner + "/" + found.page.repo + ": " + found.page.pageUrl,
+    }
+    if branchLine != "" { logs.push(branchLine) }
+    logs.push("Setup policy: conservative detection.")
+    for line in planLines(setup) { logs.push(line) }
+    logs.push("Provisioning VM with selected provider defaults.")
+    logs.push("VM created: " + name + " (" + resource.text("id") + ").")
+    for warning in made.warnings { logs.push("Warning: " + warning) }
+    logs.push("Waiting for VM to report ready.")
+    var linkId = ""
+    if linked {
+        label := substring(project, 0, 80)
+        linkId = approvedLink(services, orgId, "nibblets", label, link.scopes, ctx.principal.userId)
+        if linkId != "" {
+            logs.push("Linked to this organization; setup hands the server its link.")
+            recordAuditEvent(services, orgId, ctx.principal, "agent_link.create", "agent_link", linkId, Json { platform: "nibblets", label, scopes: link.scopes, sessionId: id })
+        } else { logs.push("Warning: the server could not be linked to this organization. Link it later from Nibblets.") }
+    }
+    branchName := match work {
+        null => "infrawrench/agent-" + substring(id, 0, 8),
+        found => found.page.branch,
+    }
+    at := stampOf(services)
+    row := findRow(services.db, "INSERT INTO agent_sessions (id, organization_id, repo, project_name, workspace_name, account_id, plugin_id, resource_type_id, tool, surface, service_account_ids, t3_access, t3_policy, t3_policy_restart_pending, agent_link_id, branch_name, status, vm_resource_id, logs, setup_plan_json, service_installs_json, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, '[]', $21, $22) RETURNING *", [
+        jsonValue(id), jsonValue(orgId), jsonValue(repo), jsonValue(project), jsonValue(workspace), settings.get("accountId"), settings.get("pluginId"), settings.get("resourceTypeId"),
+        jsonValue(tool), jsonValue(surface), jsonValue(jsonValue(chosen.accounts).encode()), jsonValue(access), policyValue(policy), jsonValue(false), orNull(linkId), jsonValue(branchName),
+        jsonValue(statusFor(false, made.status)), resource.get("id"), jsonValue(jsonValue(logs).encode()), jsonValue(setup.encode()), at, at
+    ])
+    if !row.row.present() {
+        eprintln("[agents] could not save a session: " + row.problem)
+        if linkId != "" { _ended := revokeLink(services, linkId) }
+        return jsonError(500, lost)
+    }
+    recorded := match work {
+        found: Work => recordWork(services, found, orgId, id, isPerson(ctx.principal) ? ctx.principal.userId : ""),
+        _ => true,
+    }
+    if !recorded { addLog(services, id, "Warning: the branch page could not be linked to this session, so the VM gets no credential to push with.", "") }
+    _work := spawn setUp(services, orgId, id, false, "")
+    return httpJson(201, shown(recorded ? row.row : loadSession(services, orgId, id)), Json {})
+}
+
+struct Live {
+    refused: HttpReply | null
+    row: Json
+}
+
+func liveSession(ctx: RouteContext) Live {
+    orgId := paramOf(ctx, "orgId")
+    row := loadSession(ctx.services, orgId, paramOf(ctx, "id"))
+    if !row.present() { return Live { refused: notFound(), row } }
+    if refreshed(ctx.services, orgId, row).present() { return Live { refused: null, row } }
+    drop(ctx.services, orgId, row, ctx.principal)
+    return Live { refused: jsonError(404, "Agent VM no longer exists"), row }
+}
+
+// The command that signs in on a T3 Code server, with the policy that holds now.
+func t3Command(services: ApiServices, orgId: string, row: Json) string {
+    tool := toolOf(row.text("tool"))
+    access := accessOf(row.text("t3_access"))
+    current := orgPolicy(services, orgId)
+    if current.kind() == "object" && !checkPolicy(current, tool, access).valid { return authorizeManaged(tool, access, false, jsonValue(null)) }
+    if !samePolicy(current, storedPolicy(jsonColumn(row, "t3_policy"))) || isTrue(row, "t3_policy_restart_pending") { _kept := keepPolicy(services, row.text("id"), current, false) }
+    return authorizeManaged(tool, access, true, current)
+}
+
+func openSession(ctx: RouteContext) HttpReply {
+    services := ctx.services
+    orgId := paramOf(ctx, "orgId")
+    live := liveSession(ctx)
+    refused := live.refused
+    if refused != null { return refused }
+    row := live.row
+    id := row.text("id")
+    key := ensureKey(services, orgId, ctx.principal.userId)
+    if key.problem != "" { return jsonError(500, key.problem) }
+    complete := setupDone(row)
+    ready := complete ? "" : uuid()
+    if !complete { _work := spawn setUp(services, orgId, id, true, ready) }
+    surface := surfaceOf(row.text("surface"))
+    if complete && surface == "terminal" { _renewed := spawn renewCredential(services, orgId, id) }
+    var command = ""
+    if surface == "nibblets" { command = signInNibblets() }
+    else if surface == "t3-code" { command = t3Command(services, orgId, row) }
+    else { command = cloudLaunch(id, toolOf(row.text("tool")), row.text("workspace_name"), ready) }
+    return httpJson(200, Json { command, cwd: "~/" + row.text("workspace_name"), sshKeyId: key.id, sshKeyName: keyName() }, Json {})
+}
+
+func reconcile(ctx: RouteContext) HttpReply {
+    live := liveSession(ctx)
+    refused := live.refused
+    if refused != null { return refused }
+    branchName := live.row.text("branch_name")
+    surface := surfaceOf(live.row.text("surface"))
+    var message = "Open the agent terminal and push " + branchName + " from the VM to your Git remote to reconcile this agent's work."
+    if surface == "nibblets" { message = "A Nibblets server has no Infrawrench-managed checkout. Infrawrench has nothing to reconcile." }
+    if surface == "t3-code" { message = "T3 Code owns this server's projects and their branches; push from inside T3 Code. Infrawrench has nothing to reconcile." }
+    return httpJson(200, Json { branchName, message }, Json {})
+}
+
+func deleteMachine(services: ApiServices, orgId: string, row: Json) HttpReply | null {
+    vm := row.text("vm_resource_id")
+    if vm == "" { return null }
+    known := findRow(services.db, "SELECT id FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(vm), jsonValue(orgId)])
+    if known.problem != "" { return jsonError(500, "The agent VM could not be looked up") }
+    if !known.row.present() { return null }
+    reply := withAccount(services, orgId, row.text("account_id"), (_plugin: Plugin, client: PluginClient) => {
+        if client.deleteResource == null { return ClientReply.Err("Plugin does not support VM deletion", 0) }
+        remove := client.deleteResource
+        answer := remove(row.text("resource_type_id"), vm, row.text("account_id"))
+        return match answer {
+            ClientReply.Err(message, status) => missingThere(message, status) ? ClientReply.Void : (status == 429 || testPattern("\\bAPI error 429\\b", "", message) ? ClientReply.Err(message, 429) : ClientReply.Err(message, 0)),
+            _ => ClientReply.Void,
+        }
+    })
+    limited := match reply {
+        ClientReply.Err(_message, status) => status == 429,
+        _ => false,
+    }
+    if limited { return jsonError(429, "The provider is rate-limiting API requests; try deleting again in a minute.") }
+    if !replyOk(reply) { return jsonError(502, "Could not delete the agent VM: " + replyError(reply)) }
+    removed := findRow(services.db, "DELETE FROM resources WHERE id = $1 AND organization_id = $2 RETURNING id", [jsonValue(vm), jsonValue(orgId)])
+    if removed.problem != "" { eprintln("[agents] could not forget a deleted machine: " + removed.problem) }
+    return null
+}
+
+func deleteSession(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    row := loadSession(ctx.services, orgId, paramOf(ctx, "id"))
+    if !row.present() { return notFound() }
+    signOutT3(ctx.services, orgId, row)
+    refused := deleteMachine(ctx.services, orgId, row)
+    if refused != null { return refused }
+    releaseServices(ctx.services, orgId, row)
+    drop(ctx.services, orgId, row, ctx.principal)
+    return httpJson(200, Json { "ok": true }, Json {})
+}
+
+func linkScopes(ctx: RouteContext) HttpReply {
+    nothing := httpJson(200, Json { scopes: jsonValue(null) }, Json {})
+    if !isPerson(ctx.principal) { return nothing }
+    may := grantable(ctx.services, paramOf(ctx, "orgId"), ctx.principal.userId)
+    if !includes(may, "team:invite") { return nothing }
+    var scopes: string[] = []
+    for scope in agentScopes() { if includes(may, scope) { scopes.push(scope) } }
+    return httpJson(200, Json { scopes }, Json {})
+}
+
+func route(method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) Route {
+    return Route { method, pattern: "/api/org/:orgId/agents/" + path, auth: "org", permission, handler }
+}
+
+export func agentSessionRoutes() Route[] {
+    return [
+        route("GET", "accounts", "accounts:read", (ctx: RouteContext) => httpJson(200, jsonValue(machineAccounts(ctx.services, paramOf(ctx, "orgId"))), Json {})),
+        route("GET", "link-scopes", "resources:write", linkScopes),
+        route("GET", "sessions", "resources:read", listSessions),
+        route("POST", "sessions", "resources:write", createSession),
+        route("DELETE", "sessions/:id", "resources:delete", deleteSession),
+        route("POST", "sessions/:id/open", "resources:execute", openSession),
+        route("POST", "sessions/:id/reconcile", "resources:execute", reconcile),
+        route("GET", "settings", "accounts:read", settingsOf),
+        route("PUT", "settings", "accounts:write", saveSettings),
+        route("POST", "t3-policy/apply", "resources:execute", applyPolicyTo)
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_machine_gets_a_name_providers_accept() {
+        assertEq(machineName(" My App!! v2 "), "my-app-v2")
+        assertEq(machineName("42"), "agent-42")
+        assertEq(machineName("---"), "agent-vm")
+        assertEq(projectOf("git@github.com:a/b.git"), "b")
+        assertEq(projectOf("https://x.test/a/b/"), "b")
+    }
+
+    [test]
+    func a_setup_plan_says_what_it_does() {
+        made := planFor("terminal", "codex", "app", "https://x.test/app.git", "t3-connect", jsonValue(null), false)
+        lines := planLines(made)
+        assertEq(lines[0], "Setup plan: workspace ~/app.")
+        assertEq(lines[2], "Setup plan: runtimes node latest (latest).")
+        assertEq(planLines(planFor("nibblets", "codex", "nibblets", "", "", jsonValue(null), true)).length, 4)
+    }
+}

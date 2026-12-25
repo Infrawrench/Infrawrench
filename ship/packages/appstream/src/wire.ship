@@ -1,0 +1,160 @@
+import { Bytes, bytesOf, concatBytes, noBytes, utf8, utf8Decoder } from "std/bytes"
+import { bytesToHex } from "std/crypto"
+import { floor, trunc } from "std/math"
+
+// The envelope spoken with `iwappd`, the program that runs applications on a
+// customer's host:
+//
+//   u32 length | u8 kind | u32 window | payload        (lowest byte first)
+
+const MAX_FRAME = 67108864
+const HEADER = 5
+
+// What the client sends, and what the host sends.
+const CONTROL_CLIENT = 1
+const INPUT = 2
+const CLIPBOARD_CLIENT = 3
+const CONTROL_SERVER = 129
+const PIXELS = 130
+const CLIPBOARD_SERVER = 131
+const AUDIO = 132
+
+export struct Frame {
+    // From the host: "control", "pixels", "clipboard" or "audio". "client" is
+    // one of our own kinds, which a host has no business sending.
+    kind: string
+    windowId: number
+    payload: Bytes
+}
+
+export func u16(data: Bytes, at: number) number { return data.at(at) + data.at(at + 1) * 256 }
+
+export func u32(data: Bytes, at: number) number { return u16(data, at) + u16(data, at + 2) * 65536 }
+
+// Any whole number, as the 32 bits both ends use for it.
+export func put32(out: number[], value: number) void {
+    var rest = trunc(value) % 4294967296
+    if rest < 0 { rest = rest + 4294967296 }
+    var i = 0
+    for i < 4 {
+        out.push(rest % 256)
+        rest = floor(rest / 256)
+        i = i + 1
+    }
+}
+
+export func put16(out: number[], value: number) void {
+    out.push(value % 256)
+    out.push(floor(value / 256) % 256)
+}
+
+export func readable(data: Bytes) string {
+    d := utf8Decoder()
+    return d.decode(data) + d.finish()
+}
+
+func encodeFrame(kind: number, windowId: number, payload: Bytes) Bytes {
+    var head: number[] = []
+    put32(head, HEADER + payload.size())
+    head.push(kind)
+    put32(head, windowId)
+    return concatBytes([bytesOf(head), payload])
+}
+
+export func controlFrame(message: Json) Bytes { return encodeFrame(CONTROL_CLIENT, 0, utf8(message.encode())) }
+
+export func inputFrame(windowId: number, events: Bytes) Bytes { return encodeFrame(INPUT, windowId, events) }
+
+export func clipFrame(mimeType: string, data: Bytes) Bytes { return encodeFrame(CLIPBOARD_CLIENT, 0, encodeClip(mimeType, data)) }
+
+// What the server tells a browser in the host's place.
+export func hostFrame(message: Json) Bytes { return encodeFrame(CONTROL_SERVER, 0, utf8(message.encode())) }
+
+// ---- Reading a stream of frames ----
+
+export struct FrameReader {
+    held: Bytes
+    at: number
+    // What came after `held`; joined only once there is enough for a frame.
+    later: Bytes[]
+    have: number
+    problem: string
+}
+
+export func frameReader() FrameReader {
+    var later: Bytes[] = []
+    return FrameReader { held: bytesOf([]), at: 0, later, have: 0, problem: "" }
+}
+
+export func pushFrames(reader: FrameReader, part: Bytes) void {
+    if part.size() == 0 { return }
+    reader.later.push(part)
+    reader.have = reader.have + part.size()
+}
+
+func gather(reader: FrameReader, need: number) bool {
+    if reader.have < need { return false }
+    if reader.held.size() - reader.at >= need { return true }
+    var parts: Bytes[] = [reader.held.slice(reader.at, reader.held.size())]
+    for part in reader.later { parts.push(part) }
+    reader.held = concatBytes(parts)
+    reader.at = 0
+    reader.later = []
+    return true
+}
+
+func nameOf(kind: number) string {
+    if kind == CONTROL_SERVER { return "control" }
+    if kind == PIXELS { return "pixels" }
+    if kind == CLIPBOARD_SERVER { return "clipboard" }
+    if kind == AUDIO { return "audio" }
+    return kind >= CONTROL_CLIENT && kind <= CLIPBOARD_CLIENT ? "client" : ""
+}
+
+// The next whole frame, or null: either more has to arrive, or `problem` says
+// what is wrong and the stream cannot be read any further.
+export func nextFrame(reader: FrameReader) Frame | null {
+    if reader.problem != "" || !gather(reader, 4) { return null }
+    length := u32(reader.held, reader.at)
+    if length > MAX_FRAME {
+        reader.problem = "frame length " + length + " exceeds the " + MAX_FRAME + " byte limit"
+        return null
+    }
+    if length < HEADER {
+        reader.problem = "frame length " + length + " is shorter than the " + HEADER + " byte header"
+        return null
+    }
+    if !gather(reader, 4 + length) { return null }
+    body := reader.at + 4
+    kind := nameOf(reader.held.at(body))
+    if kind == "" {
+        reader.problem = "unknown frame kind 0x" + bytesToHex(reader.held.slice(body, body + 1))
+        return null
+    }
+    frame := Frame { kind, windowId: u32(reader.held, body + 1), payload: reader.held.slice(body + HEADER, body + length) }
+    reader.at = body + length
+    reader.have = reader.have - 4 - length
+    return frame
+}
+
+// ---- Clipboard: u16 length of the type | type | data ----
+
+export struct Clip {
+    mimeType: string
+    data: Bytes
+    problem: string
+}
+
+func encodeClip(mimeType: string, data: Bytes) Bytes {
+    name := utf8(mimeType)
+    var head: number[] = []
+    put16(head, name.size())
+    return concatBytes([bytesOf(head), name, data])
+}
+
+export func decodeClip(payload: Bytes) Clip {
+    if payload.size() < 2 { return Clip { mimeType: "", data: noBytes(), problem: "truncated clipboard blob: " + payload.size() + " bytes" } }
+    end := 2 + u16(payload, 0)
+    if payload.size() < end { return Clip { mimeType: "", data: noBytes(), problem: "truncated clipboard blob: expected " + end + " bytes" } }
+    return Clip { mimeType: readable(payload.slice(2, end)), data: payload.slice(end, payload.size()), problem: "" }
+}

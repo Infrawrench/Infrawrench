@@ -1,0 +1,69 @@
+import { jsonValue } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { fastlyFetch } from "./api"
+
+export func serviceProducts() Json[] {
+    return [
+        Json { id: "ngwaf", label: "Next-Gen WAF" },
+        Json { id: "image_optimizer", label: "Image Optimizer" },
+        Json { id: "bot_management", label: "Bot Management" },
+        Json { id: "ddos_protection", label: "DDoS Protection" },
+        Json { id: "brotli_compression", label: "Brotli Compression", serviceTypes: ["vcl"] },
+        Json { id: "websockets", label: "WebSockets" },
+        Json { id: "fanout", label: "Fanout" },
+        Json { id: "origin_inspector", label: "Origin Inspector" },
+        Json { id: "domain_inspector", label: "Domain Inspector" },
+        Json { id: "log_explorer_insights", label: "Log Explorer & Insights" },
+        Json { id: "api_discovery", label: "API Discovery" }
+    ]
+}
+
+export func productLabel(id: string) string {
+    for p in serviceProducts() {
+        if p.text("id") == id { return p.text("label") }
+    }
+    return id
+}
+
+export func enabledProductsByService(ctx: Json, httpService: HttpHostServices) Json {
+    bySvc := dict<string[]>()
+    for p in serviceProducts() {
+        pid := p.text("id")
+        res := fastlyFetch(ctx, "/enabled-products/v1/" + pid + "/services", Json {}, httpService)
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st >= 400 && st < 500 { continue }
+            return res
+        }
+        for svcVal in res.get("data").rows("services") {
+            sid := svcVal.asText()
+            if sid == "" { continue }
+            var list = bySvc.getOr(sid, [])
+            list.push(pid)
+            bySvc.put(sid, list)
+        }
+    }
+    var mapObj = Json {}
+    for sid in bySvc.keys() {
+        mapObj = mapObj.set(sid, jsonValue(bySvc.getOr(sid, [])))
+    }
+    return Json { ok: true, map: mapObj }
+}
+
+export func setProductEnabled(ctx: Json, httpService: HttpHostServices, productId: string, serviceId: string, enabled: bool) Json {
+    var known = false
+    for p in serviceProducts() {
+        if p.text("id") == productId {
+            known = true
+            break
+        }
+    }
+    if !known {
+        return Json { ok: false, error: "Unknown Fastly product \"" + productId + "\"." }
+    }
+    return fastlyFetch(ctx, "/enabled-products/v1/" + productId + "/services/" + encodeUrlComponent(serviceId), Json {
+        method: enabled ? "PUT" : "DELETE"
+    }, httpService)
+}

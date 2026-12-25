@@ -1,0 +1,201 @@
+import { Bytes } from "std/bytes"
+import { includes } from "std/collections"
+import { timingSafeEqual } from "std/crypto"
+import { get as envGet } from "std/env"
+import { fetchStream } from "std/host"
+import { HttpReply, httpJson, httpReply, httpStream, streamWriteBytes } from "std/http"
+import { jsonValue } from "std/json"
+import { clamp, trunc, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { startsWith, substring, trim } from "std/str"
+import { sleep } from "std/time"
+import { recordAuditEvent } from "../auth"
+import { Ci, changeCiValue, ciStatus, clearCiCache, listCiCaches, listCiValues, proxyBase, setCiAccount } from "../ci_base"
+import { approveRun, cancelRun, dispatchRun, getRun, listRuns, logPath, noticeToken, rejectRun, retryRun, syncRun } from "../ci_runs"
+import { ciUsage, downloadLink, listCiManual, listCiSchedules, startManualRun } from "../ci_schedules"
+import { findRow } from "../found"
+import { ApiServices, Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+
+// CI as the app shows it. Who may lend what to it is in `wave2_ci.ship`.
+
+func answer(got: Ci) HttpReply { return got.problem != "" ? jsonError(got.status, got.problem) : httpJson(200, got.value, Json {}) }
+
+func audit(ctx: RouteContext, action: string, kind: string, id: string, details: Json) void { recordAuditEvent(ctx.services, paramOf(ctx, "orgId"), ctx.principal, action, kind, id, details) }
+
+func whole(text: string) number { return testPattern("^[0-9]{1,15}$", "", text) ? parseNumber(text) : 0 }
+
+func setAccount(ctx: RouteContext) HttpReply {
+    enabled := ctx.bodyJson.flag("enabled")
+    got := setCiAccount(ctx.services, paramOf(ctx, "orgId"), whole(paramOf(ctx, "installationId")), enabled, ctx.principal.userId)
+    if got.problem == "" { audit(ctx, enabled ? "ci.account.enable" : "ci.account.disable", "ci_account", paramOf(ctx, "installationId"), Json { accountLogin: got.value.text("accountLogin") }) }
+    return answer(got)
+}
+
+func listed(ctx: RouteContext) HttpReply {
+    asked := trim(ctx.req.queryParam("limit"))
+    n := testPattern("^[+-]?[0-9]{1,15}$", "", asked) ? parseNumber(asked) : asked == "" ? 1 : 50
+    status := ctx.req.queryParam("status")
+    known := includes(["awaiting_approval", "queued", "pending", "running", "passed", "failed", "error", "rejected", "cancelled", "skipped"], status)
+    got := listRuns(ctx.services, paramOf(ctx, "orgId"), Json { limit: testPattern("(^|[?&])limit=", "", ctx.req.query()) ? clamp(trunc(n), 1, 200) : 50, status: known ? status : "" })
+    return got.problem != "" ? answer(got) : httpJson(200, Json { runs: got.value }, Json {})
+}
+
+func approve(ctx: RouteContext) HttpReply {
+    id := paramOf(ctx, "runId")
+    got := approveRun(ctx.services, paramOf(ctx, "orgId"), id, ctx.principal.userId)
+    if got.problem == "" {
+        audit(ctx, "ci.run.approve", "ci_run", id, Json {})
+        _going := spawn dispatchRun(ctx.services, id)
+    }
+    return answer(got)
+}
+
+func reject(ctx: RouteContext) HttpReply {
+    got := rejectRun(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "runId"), ctx.principal.userId)
+    if got.problem == "" { audit(ctx, "ci.run.reject", "ci_run", paramOf(ctx, "runId"), Json {}) }
+    return answer(got)
+}
+
+func start(ctx: RouteContext) HttpReply {
+    got := startManualRun(ctx.services, paramOf(ctx, "orgId"), ctx.principal.userId, ctx.principal.email, ctx.bodyJson)
+    if got.problem == "" {
+        run := got.value
+        audit(ctx, "ci.run.start", "ci_run", run.text("id"), Json { repo: run.text("repoFullName"), pipeline: run.text("pipelineFile"), branch: run.text("headRef"), sha: run.text("sha"), inputs: run.get("inputs") })
+        _going := spawn dispatchRun(ctx.services, run.text("id"))
+    }
+    return answer(got)
+}
+
+func retry(ctx: RouteContext) HttpReply {
+    fresh := ctx.bodyJson.flag("noTaskCache")
+    got := retryRun(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "runId"), ctx.principal.userId, fresh)
+    if got.problem == "" {
+        audit(ctx, "ci.run.retry", "ci_run", got.value.text("id"), Json { retryOf: paramOf(ctx, "runId"), repo: got.value.text("repoFullName"), noTaskCache: fresh })
+        _going := spawn dispatchRun(ctx.services, got.value.text("id"))
+    }
+    return answer(got)
+}
+
+func cancel(ctx: RouteContext) HttpReply {
+    got := cancelRun(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "runId"))
+    if got.problem == "" { audit(ctx, "ci.run.cancel", "ci_run", paramOf(ctx, "runId"), Json { repo: got.value.text("repoFullName"), status: got.value.text("status") }) }
+    return answer(got)
+}
+
+struct Follow {
+    parts: Bytes[]
+    status: number
+    ended: bool
+    left: bool
+}
+
+func followLog(path: string, f: Follow) void {
+    key := envGet("CI_PROXY_KEY")
+    got := fetchStream(Json { method: "GET", url: proxyBase() + path, headers: Json { authorization: "Bearer " + (key != null ? key : ""), accept: "text/event-stream" }, timeoutMs: 600000, okOnly: true }, (part: Bytes) => {
+        f.status = 200
+        f.parts.push(part)
+        return !f.left
+    })
+    f.status = got.num("status")
+    f.ended = true
+}
+
+// Hands on a going run's log. A refusal is told as one when it comes at once.
+func logs(ctx: RouteContext) HttpReply {
+    path := logPath(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "runId"))
+    if path.problem != "" { return answer(path) }
+    var parts: Bytes[] = []
+    f := Follow { parts, status: 0, ended: false, left: false }
+    _going := spawn followLog(path.value.asText(), f)
+    var waited = 0
+    for !f.ended && f.parts.length == 0 && waited < 1500 {
+        sleep(20)
+        waited = waited + 20
+    }
+    if f.ended && (f.status < 200 || f.status >= 300) { return jsonError(409, "The run's log is not available (the CI proxy answered " + f.status + ").") }
+    return httpStream(200, Json { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" }, (out) => {
+        for !f.left {
+            if f.parts.length > 0 {
+                ready := f.parts
+                var none: Bytes[] = []
+                f.parts = none
+                for part in ready { if !f.left && !streamWriteBytes(out, part) { f.left = true } }
+            } else {
+                if f.ended { break }
+                sleep(50)
+            }
+        }
+    })
+}
+
+func clearCache(ctx: RouteContext) HttpReply {
+    installation := whole(paramOf(ctx, "installationId"))
+    got := clearCiCache(ctx.services, paramOf(ctx, "orgId"), installation, paramOf(ctx, "repo"))
+    if got.problem == "" { audit(ctx, "ci.cache.clear", "ci_cache", installation + "/" + got.value.text("repo"), Json { installationId: installation, repo: got.value.text("repo"), deletedEntries: got.value.num("deletedEntries"), deletedBytes: got.value.num("deletedBytes") }) }
+    return answer(got)
+}
+
+func values(ctx: RouteContext) HttpReply {
+    installation := whole(ctx.req.queryParam("installationId"))
+    if installation == 0 { return jsonError(400, "installationId must be a GitHub App installation id") }
+    return answer(listCiValues(ctx.services, paramOf(ctx, "orgId"), installation, "", ctx.req.queryParam("repo")))
+}
+
+func changeValue(ctx: RouteContext, remove: bool) HttpReply {
+    installation := whole(ctx.req.queryParam("installationId"))
+    if installation == 0 { return jsonError(400, "installationId must be a GitHub App installation id") }
+    repo := ctx.req.queryParam("repo")
+    kind := paramOf(ctx, "kind")
+    name := paramOf(ctx, "name")
+    got := changeCiValue(ctx.services, paramOf(ctx, "orgId"), installation, "", repo, kind, name, ctx.bodyJson.text("value"), remove)
+    if got.problem != "" { return answer(got) }
+    audit(ctx, (kind == "secrets" ? "ci.secret." : "ci.variable.") + (remove ? "delete" : "set"), "ci_value", name, Json { installationId: installation, repo: repo != "" ? jsonValue(repo) : jsonValue(null) })
+    return httpJson(200, Json { "ok": true }, Json {})
+}
+
+// The runners saying a run changed. The answer tells them whether to ask again.
+func noticed(ctx: RouteContext) HttpReply {
+    id := paramOf(ctx, "runId")
+    header := ctx.req.header("authorization")
+    given := startsWith(header, "Bearer ") ? trim(substring(header, 7, header.length)) : ""
+    wanted := noticeToken(id)
+    if wanted == "" || !testPattern("^[0-9a-f]{64}$", "", given) || !timingSafeEqual(given, wanted) { return jsonError(401, "That is not this run's notice token.") }
+    found := findRow(ctx.db, "SELECT * FROM ci_runs WHERE id = $1", [jsonValue(id)])
+    if found.problem != "" { return jsonError(503, "The run could not be read.") }
+    status := found.row.text("status")
+    if status == "" { return jsonError(404, "No such run.") }
+    if status == "queued" || status == "pending" { return jsonError(409, "The run is not recorded as started yet; try again.") }
+    outcome := syncRun(ctx.services, found.row, true)
+    if outcome == "announcing" { return jsonError(409, "The run's start is not on GitHub yet; try again.") }
+    return outcome == "unread" ? jsonError(503, "The CI proxy could not be read.") : httpReply(204, Json {}, "")
+}
+
+func at(method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) Route { return Route { method, pattern: "/api/org/:orgId/ci" + path, auth: "org", permission, handler } }
+
+export func ciDomain() Domain {
+    return Domain {
+        name: "ci",
+        routes: [
+            at("GET", "", "ci:read", (ctx: RouteContext) => answer(ciStatus(ctx.services, paramOf(ctx, "orgId")))),
+            at("PUT", "/accounts/:installationId", "ci:write", (ctx: RouteContext) => setAccount(ctx)),
+            at("GET", "/caches", "ci:read", (ctx: RouteContext) => answer(listCiCaches(ctx.services, paramOf(ctx, "orgId")))),
+            at("DELETE", "/caches/:installationId/:repo", "ci:write", (ctx: RouteContext) => clearCache(ctx)),
+            at("GET", "/manual", "ci:read", (ctx: RouteContext) => answer(listCiManual(ctx.services, paramOf(ctx, "orgId")))),
+            at("GET", "/schedules", "ci:read", (ctx: RouteContext) => answer(listCiSchedules(ctx.services, paramOf(ctx, "orgId")))),
+            at("GET", "/runs", "ci:read", (ctx: RouteContext) => listed(ctx)),
+            at("POST", "/runs", "ci:approve", (ctx: RouteContext) => start(ctx)),
+            at("GET", "/runs/:runId", "ci:read", (ctx: RouteContext) => answer(getRun(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "runId")))),
+            at("GET", "/runs/:runId/logs", "ci:read", (ctx: RouteContext) => logs(ctx)),
+            at("GET", "/runs/:runId/download", "ci:read", (ctx: RouteContext) => answer(downloadLink(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "runId"), ctx.req.queryParam("job"), ctx.req.queryParam("path")))),
+            at("POST", "/runs/:runId/approve", "ci:approve", (ctx: RouteContext) => approve(ctx)),
+            at("POST", "/runs/:runId/reject", "ci:approve", (ctx: RouteContext) => reject(ctx)),
+            at("POST", "/runs/:runId/cancel", "ci:approve", (ctx: RouteContext) => cancel(ctx)),
+            at("POST", "/runs/:runId/retry", "ci:approve", (ctx: RouteContext) => retry(ctx)),
+            at("GET", "/usage", "ci:read", (ctx: RouteContext) => answer(ciUsage(ctx.services, paramOf(ctx, "orgId"), ctx.req.queryParam("month")))),
+            at("GET", "/values", "ci:write", (ctx: RouteContext) => values(ctx)),
+            at("PUT", "/values/:kind/:name", "ci:write", (ctx: RouteContext) => changeValue(ctx, false)),
+            at("DELETE", "/values/:kind/:name", "ci:write", (ctx: RouteContext) => changeValue(ctx, true)),
+            Route { method: "POST", pattern: "/api/ci-notify/runs/:runId", auth: "public", permission: "", handler: (ctx: RouteContext) => noticed(ctx) }
+        ]
+    }
+}

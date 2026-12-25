@@ -1,0 +1,159 @@
+import { jsonValue } from "std/json"
+import { now, utcMillis, isoFromMillis } from "std/time"
+import { indexOf, substring, len, split, trim, join, endsWith } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ddGet } from "./api"
+import { productLabel } from "./products"
+
+func MAX_PAGES() number { return 5 }
+
+export func parseTagConfigSource(raw: string) string[] {
+    if raw == "" { return [] }
+    sep := indexOf(raw, ":::")
+    listStr := sep >= 0 ? substring(raw, sep + 3, len(raw)) : raw
+    var out: string[] = []
+    for k in split(listStr, "///") {
+        t := trim(k)
+        if t != "" && !includes(out, t) {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+export func latestAttributionMonth(nowMs: number) string {
+    effectiveNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    iso := isoFromMillis(effectiveNow)
+    year := parseNumber(substring(iso, 0, 4))
+    month := parseNumber(substring(iso, 5, 7))
+    day := parseNumber(substring(iso, 8, 10))
+    back := day >= 19 ? 1 : 2
+    targetMs := utcMillis(year, month - back, 1)
+    return substring(isoFromMillis(targetMs), 0, 7)
+}
+
+func describeTags(tags: Json) string {
+    if tags.kind() != "object" { return "" }
+    keys := sorted(tags.keys(), (a: string, b: string) => compareLabels(a, b))
+    var parts: string[] = []
+    for k in keys {
+        val := tags.get(k)
+        var vals: string[] = []
+        if val.kind() == "array" {
+            for item in val.list() {
+                s := item.asText()
+                if s != "" { vals.push(s) }
+            }
+        }
+        if vals.length > 0 {
+            parts.push(k + ":" + join(vals, "|"))
+        } else {
+            parts.push(k + ":(untagged)")
+        }
+    }
+    return join(parts, ", ")
+}
+
+func summariseValues(values: Json) Json {
+    var total = 0
+    var top = ""
+    var hasTop = false
+    var topVal = 0
+    if values.kind() == "object" {
+        for field in values.keys() {
+            if !endsWith(field, "_total_cost") { continue }
+            valNode := values.get(field)
+            if valNode.kind() != "number" || !finite(valNode.asNum()) { continue }
+            v := valNode.asNum()
+            total = total + v
+            if !hasTop || v > topVal {
+                hasTop = true
+                topVal = v
+                top = substring(field, 0, len(field) - len("_total_cost"))
+            }
+        }
+    }
+    return Json {
+        total: round(total * 100) / 100,
+        top: top != "" ? productLabel(top) : ""
+    }
+}
+
+func fetchAttributionPage(cfg: Json, httpService: HttpHostServices, month: string, tagKeys: string[], cursor: string) Json {
+    var query = Json {
+        start_month: month,
+        end_month: month,
+        fields: "*"
+    }
+    if tagKeys.length > 0 {
+        query = query.set("tag_breakdown_keys", jsonValue(join(tagKeys, ",")))
+    }
+    if cursor != "" {
+        query = query.set("next_record_id", jsonValue(cursor))
+    }
+    return ddGet(cfg, httpService, "/api/v2/cost_by_tag/monthly_cost_attribution", query)
+}
+
+export func fetchCostAttribution(cfg: Json, httpService: HttpHostServices, nowMs: number) Json {
+    month := latestAttributionMonth(nowMs)
+    probeRes := fetchAttributionPage(cfg, httpService, month, [], "")
+    if !probeRes.flag("ok") { return probeRes }
+    probeBody := probeRes.get("body")
+    var tagSource = ""
+    for e in probeBody.rows("data") {
+        src := e.get("attributes").text("tag_config_source")
+        if src != "" {
+            tagSource = src
+            break
+        }
+    }
+    tagKeys := parseTagConfigSource(tagSource)
+
+    var entries: Json[] = []
+    var truncated = false
+    var cursor = ""
+    var i = 0
+    for i < MAX_PAGES() {
+        var pageBody = probeBody
+        if !(i == 0 && tagKeys.length == 0) {
+            pRes := fetchAttributionPage(cfg, httpService, month, tagKeys, cursor)
+            if !pRes.flag("ok") { return pRes }
+            pageBody = pRes.get("body")
+        }
+        for item in pageBody.rows("data") {
+            entries.push(item)
+        }
+        cursor = pageBody.get("meta").get("pagination").text("next_record_id")
+        if cursor == "" { break }
+        if i == MAX_PAGES() - 1 { truncated = true }
+        i = i + 1
+    }
+
+    var rows: Json[] = []
+    for e in entries {
+        a := e.get("attributes")
+        s := summariseValues(a.get("values"))
+        totalCost := s.num("total")
+        if totalCost == 0 { continue }
+        tagDesc := describeTags(a.get("tags"))
+        rows.push(Json {
+            orgName: a.text("org_name"),
+            tags: tagDesc != "" ? tagDesc : "(all usage)",
+            totalCost,
+            topProduct: s.text("top")
+        })
+    }
+    ordered := sorted(rows, (a: Json, b: Json) => b.num("totalCost") - a.num("totalCost"))
+    return Json {
+        ok: true,
+        report: Json {
+            month,
+            tagKeys,
+            rows: ordered,
+            truncated
+        }
+    }
+}

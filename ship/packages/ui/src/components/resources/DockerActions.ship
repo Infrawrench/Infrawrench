@@ -1,0 +1,59 @@
+import { readJson } from "std/json"
+import { sleep } from "std/time"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { localContainer } from "@infrawrench/ship-providers/live/tunnels"
+import { orgRequest } from "../organization"
+
+func run(org: string, token: string, accountId: string, containerId: string, op: string) string {
+    if org == "" {
+        answer := localContainer(Json { path: localAccountDbPath(), accountId, containerId, op })
+        return answer.flag("ok") ? "" : answer.text("error") == "" ? "Docker did not answer." : answer.text("error")
+    }
+    answer := readJson(orgRequest(org, token, "POST", "/docker/command", Json { accountId, op, params: Json { id: containerId } }.encode()))
+    return answer.text("error") != "" ? answer.text("error") : answer.kind() == "object" ? "" : "Docker did not answer."
+}
+
+export func DockerActions(org: string, token: string, scope: string, view: Json, changed: () => void) {
+    var owner = ""
+    var label = ""
+    var state = ""
+    var problem = ""
+    if owner != scope {
+        owner = scope
+        label = ""
+        state = ""
+        problem = ""
+    }
+    act := (op: string, title: string) => {
+        mine := owner
+        label = title
+        state = "running"
+        problem = ""
+        spawn (() => {
+            failure := run(org, token, view.text("accountId"), view.text("containerId"), op)
+            if owner != mine { return }
+            problem = failure
+            state = failure == "" ? "done" : "failed"
+            if failure != "" { return }
+            sleep(2000)
+            if owner == mine && state == "done" {
+                state = ""
+                changed()
+            }
+        })()
+    }
+    busy := state == "running"
+    return (
+        <div class="shrink-0 border-t border-border px-6 py-4 flex flex-col gap-2">
+            <h3 class="text-xs font-medium text-on-surface-muted tracking-wide">CONTAINER ACTIONS</h3>
+            <div class="flex gap-2 flex-wrap">
+                <button disabled={busy} class="px-3 py-1.5 text-xs border border-green-600/40 bg-green-600/20 text-success rounded-lg disabled:opacity-50" onClick={() => { act("startContainer", "Start") }}>Start</button>
+                <button disabled={busy} class="px-3 py-1.5 text-xs border border-yellow-600/40 bg-yellow-600/20 text-warning rounded-lg disabled:opacity-50" onClick={() => { act("stopContainer", "Stop") }}>Stop</button>
+                <button disabled={busy} class="px-3 py-1.5 text-xs border border-accent bg-accent-muted text-accent rounded-lg disabled:opacity-50" onClick={() => { act("restartContainer", "Restart") }}>Restart</button>
+            </div>
+            {state == "running" ? <span role="status" class="text-xs text-on-surface-muted">{label + "…"}</span> : null}
+            {state == "done" ? <span role="status" class="text-xs text-success">{label + " succeeded"}</span> : null}
+            {problem != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{problem}</span> : null}
+        </div>
+    )
+}

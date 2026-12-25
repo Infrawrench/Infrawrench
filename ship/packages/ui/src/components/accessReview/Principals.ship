@@ -1,0 +1,88 @@
+import { jsonField } from "std/json"
+import { measureText } from "std/app"
+import { max } from "std/math"
+import { activity } from "./model"
+
+struct Widths {
+    name: number
+    kind: number
+    account: number
+    used: number
+    age: number
+    admin: number
+    owner: number
+    total: number
+}
+
+func widths(rows: string[]) Widths {
+    var name = 32 + measureText("Principal",12,500)
+    var kind = 24 + measureText("Kind",12,500)
+    var account = 24 + measureText("Account",12,500)
+    var used = 24 + measureText("Last used",12,500)
+    var age = 24 + measureText("Age",12,500)
+    var admin = 24 + measureText("Admin",12,500)
+    var owner = 24 + measureText("Owner",12,500)
+    for item in rows {
+        name = max(name,32 + max(measureText(jsonField(item,"displayName"),14,500),measureText(jsonField(item,"via"),12,400)))
+        kind = max(kind,24 + max(measureText(jsonField(item,"kind"),12,400),measureText(jsonField(item,"type"),12,400)))
+        account = max(account,24 + max(measureText(jsonField(item,"plugin"),12,400),measureText(jsonField(item,"account"),12,400)))
+        used = max(used,24 + measureText(jsonField(item,"used"),12,400))
+        age = max(age,24 + measureText(jsonField(item,"age"),12,400))
+        admin = max(admin,24 + measureText(jsonField(item,"admin"),12,400))
+        owner = max(owner,24 + measureText(jsonField(item,"owner"),12,400))
+    }
+    total := name + kind + account + used + age + admin + owner
+    unit := 100 / total
+    return Widths { name: name * unit, kind: kind * unit, account: account * unit, used: used * unit, age: age * unit, admin: admin * unit, owner: owner * unit, total: total }
+}
+
+export func PrincipalName(item: string) {
+    return (
+        <div role="cell" class="flex flex-col px-4">
+            <span class="font-medium text-sm text-on-surface">{jsonField(item,"displayName")}</span>
+            {jsonField(item,"via") != "" ? (<span class="text-xs text-on-surface-faint">{jsonField(item,"via")}</span>) : null}
+        </div>
+    )
+}
+
+func Principal(row: string, w: Widths, last: bool, open: (item: string) => void) {
+    admin := jsonField(row,"admin")
+    return (
+        <div role="row" tabIndex={0} ariaLabel={jsonField(row,"displayName")} onClick={() => { open(row) }}
+            class={"flex items-start whitespace-nowrap py-2.5 cursor-pointer hover:bg-surface-raised text-xs text-on-surface-tertiary " + (last ? "" : "border-b border-border")}>
+            <div percentWidth={w.name}><PrincipalName item={row} /></div>
+            <div role="cell" percentWidth={w.kind} class="px-3 flex flex-col">
+                <span>{jsonField(row,"kind")}</span>
+                <span class="text-on-surface-faint">{jsonField(row,"type")}</span>
+            </div>
+            <div role="cell" percentWidth={w.account} class="px-3 flex flex-col">
+                <span>{jsonField(row,"plugin")}</span>
+                <span class="text-on-surface-faint">{jsonField(row,"account")}</span>
+            </div>
+            <span role="cell" percentWidth={w.used} class={"px-3 " + activity(row)}>{jsonField(row,"used")}</span>
+            <span role="cell" percentWidth={w.age} class={jsonField(row,"age") == "Unknown" ? "px-3 text-on-surface-faint" : "px-3"}>{jsonField(row,"age")}</span>
+            <span role="cell" percentWidth={w.admin} class={"px-3 " + (admin == "Unknown" ? "text-on-surface-faint" : admin == "Yes" ? "text-severe" : "")}>{admin}</span>
+            <span role="cell" percentWidth={w.owner} class={jsonField(row,"owner") == "Unowned" ? "px-3 text-on-surface-faint" : "px-3"}>{jsonField(row,"owner")}</span>
+        </div>
+    )
+}
+
+export func Principals(rows: string[], open: (row: string) => void) {
+    w := widths(rows)
+    return (
+        <div class="border border-border rounded-xl flex flex-col overflow-x-auto shrink-0" role="table">
+            <div class="flex flex-col" pixelMinWidth={w.total}>
+                <div class="flex py-2 border-b border-border text-xs font-medium text-on-surface-faint" role="row">
+                    <span role="columnheader" percentWidth={w.name} class="px-4">Principal</span>
+                    <span role="columnheader" percentWidth={w.kind} class="px-3">Kind</span>
+                    <span role="columnheader" percentWidth={w.account} class="px-3">Account</span>
+                    <span role="columnheader" percentWidth={w.used} class="px-3">Last used</span>
+                    <span role="columnheader" percentWidth={w.age} class="px-3">Age</span>
+                    <span role="columnheader" percentWidth={w.admin} class="px-3">Admin</span>
+                    <span role="columnheader" percentWidth={w.owner} class="px-3">Owner</span>
+                </div>
+                {rows.map((row,i) => (<Principal row={row} w={w} last={i + 1 == rows.length} open={open} />))}
+            </div>
+        </div>
+    )
+}

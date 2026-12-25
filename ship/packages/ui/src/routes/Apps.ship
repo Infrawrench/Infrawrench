@@ -1,0 +1,199 @@
+import { openExternalUrl } from "std/app"
+import { externalSource } from "std/signal"
+import { jsonField, jsonValue, readJson } from "std/json"
+import { parseNumber } from "std/math"
+import { queryParam, replacePath, routeParam } from "std/router"
+import { sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { activeTabAfterClose, closeWorkspaceTab, findTab } from "@infrawrench/ship-ui-core/navigation"
+import { WorkspaceTab } from "@infrawrench/ship-ui-core/models"
+import { resolveResource } from "@infrawrench/ship-ui-core/resources"
+import { AppWindow } from "../components/apps/AppWindow"
+import { HostSetup } from "../components/apps/HostSetup"
+import { Launcher } from "../components/apps/Launcher"
+import { hostKey, isApps, tabsOf, textsOf, windowPath } from "../components/apps/model"
+import { canShowWindows, hostView, joinHost, launch, leaveHost, tellHost, watchHosts } from "../components/apps/session"
+import { installOn } from "../components/apps/setup"
+import { resourceDetail } from "../components/resources/model"
+import { secondary } from "../components/services/form"
+import { hostRequest } from "../components/ssh/transfer"
+import { matchingTab } from "../components/tabTargets"
+import { QuickConnect } from "../components/terminal/QuickConnect"
+import { openWorkspaceTarget } from "../state/openTarget"
+import { Workspace } from "../state/Workspace"
+
+// What is known about a host whose applications have a tab: {target, preflight,
+// plan, log, installing, problem, dismissed, checking}.
+func about(app: Workspace, key: string) Json { return app.tools.appHosts.get(key) }
+
+func note(app: Workspace, key: string, more: Json) void { app.tools.appHosts = app.tools.appHosts.set(key, about(app, key).merge(more)) }
+
+func lacking(host: Json) bool { return host.get("preflight").present() && !host.get("preflight").flag("ready") && !host.flag("dismissed") }
+
+// A window opened, or has a new title or icon.
+func arrived(app: Workspace, apps: string, session: string, row: Json) void {
+    dest := windowPath(apps, session, row)
+    title := row.text("title")
+    existing := matchingTab(app.nav.tabs, "", dest)
+    if existing != "" {
+        var tabs: WorkspaceTab[] = []
+        for tab in app.nav.tabs { tabs.push(tab.id == existing ? WorkspaceTab { id: tab.id, path: tab.path, title: title == "" ? tab.title : title } : tab) }
+        app.nav.tabs = tabs
+        return
+    }
+    for tab in tabsOf(app.nav.tabs, hostKey(apps)) { if isApps(tab.path) { return openWorkspaceTarget(app, dest, title == "" ? "App" : title, true) } }
+}
+
+func start(app: Workspace, apps: string) void {
+    key := hostKey(apps)
+    joinHost(app.session.orgId, app.session.token, app.session.revision, key, about(app, key).get("target"), (session: string, row: Json) => { arrived(app, apps, session, row) })
+}
+
+func checkHost(app: Workspace, key: string) void {
+    target := about(app, key).get("target")
+    if !target.present() { return }
+    answer := hostRequest(app.session.orgId, app.session.token, "POST", "/apps/check", target, 120)
+    if about(app, key).get("target").encode() != target.encode() { return }
+    // A check that could not run says nothing about what the host has. The
+    // session goes ahead, and shows what is really wrong.
+    note(app, key, answer.text("error") != "" ? Json { preflight: jsonValue(null), problem: answer.text("error"), checking: false } :
+        Json { preflight: answer.get("data").get("preflight"), plan: answer.get("data").get("plan"), checking: false })
+    if lacking(about(app, key)) { leaveHost(key) }
+}
+
+// Starts over with a host: a session and, at the same time, a look at what it lacks.
+func connect(app: Workspace, apps: string) void {
+    key := hostKey(apps)
+    note(app, key, Json { preflight: jsonValue(null), plan: jsonValue(null), problem: "", log: [], checking: true })
+    start(app, apps)
+    _checking := spawn checkHost(app, key)
+}
+
+func install(app: Workspace, apps: string, needs: string[]) void {
+    key := hostKey(apps)
+    note(app, key, Json { installing: true, problem: "", log: [] })
+    outcome := installOn(app.session.orgId, app.session.token, about(app, key).get("target"), needs, (line: string) => {
+        var log = about(app, key).rows("log")
+        log.push(jsonValue(line))
+        note(app, key, Json { log })
+    })
+    if !about(app, key).get("target").present() { return }
+    if outcome.text("error") != "" { return note(app, key, Json { installing: false, problem: outcome.text("error") }) }
+    if outcome.rows("log").length > 0 { note(app, key, Json { log: outcome.get("log") }) }
+    note(app, key, Json { preflight: outcome.get("preflight") })
+    // Whether it worked is for a second look to say, not for the installer.
+    checkHost(app, key)
+    var failed = ""
+    for item in outcome.rows("failed") { failed = failed + (failed == "" ? "" : ", ") + item.asText() }
+    note(app, key, Json { installing: false })
+    if failed != "" { note(app, key, Json { problem: "Could not install: " + failed }) }
+    if !lacking(about(app, key)) { start(app, apps) }
+}
+
+func Applications(app: Workspace, apps: string) {
+    channel := externalSource()
+    var news = 0
+    var watching = false
+    if !watching {
+        watching = true
+        watchHosts(() => {
+            if !channel.active() { return false }
+            news = news + 1
+            return true
+        })
+    }
+    key := hostKey(apps)
+    host := app.tools.appHosts.get(key)
+    view := hostView(key, news)
+    blocked := lacking(host)
+    checking := host.flag("checking")
+    problem := host.text("problem")
+    return (
+        <div class="flex flex-col flex-1 min-h-0">
+            {blocked ? (
+                <HostSetup preflight={host.get("preflight")} plan={host.get("plan")} log={textsOf(host.rows("log"))} installing={host.flag("installing")} problem={problem}
+                    install={(needs: string[]) => { _installing := spawn install(app, apps, needs) }} recheck={() => { connect(app, apps) }}
+                    dismiss={() => {
+                        note(app, key, Json { dismissed: true })
+                        start(app, apps)
+                    }} />
+            ) : canShowWindows() ? (
+                <Launcher view={view} rescan={() => {
+                    // Without a session there is nobody to ask, so start one.
+                    if view.text("stage") == "error" { connect(app, apps) } else { tellHost(key, Json { "type": "listApps", refresh: true }) }
+                }} launch={(name: string, what: Json) => { launch(key, name, what) }}
+                    focus={(row: Json) => { openWorkspaceTarget(app, windowPath(apps, view.text("session"), row), row.text("title") == "" ? "App" : row.text("title"), true) }} />
+            ) : checking ? (
+                <span role="status" class="p-6 text-sm text-on-surface-muted">Checking what this host has…</span>
+            ) : (
+                <div class="p-6 flex flex-col gap-3 items-start">
+                    {problem != "" ? <span role="alert" class="text-sm text-danger whitespace-normal">{problem}</span> : <span class="text-sm text-on-surface whitespace-normal">This host can run graphical applications. The desktop app can't show their windows yet; open this resource in the web app to use them.</span>}
+                    <div class="flex gap-2">
+                        <button class={secondary()} onClick={() => { _opened := openExternalUrl(cloudBaseUrl() + "/org/" + encodeUrlComponent(app.session.orgId) + apps) }}>Open in the web app</button>
+                        <button class={secondary()} onClick={() => { connect(app, apps) }}>Check again</button>
+                    </div>
+                </div>
+            )}
+        </div>
+    )
+}
+
+// The applications of one host. Which login and key to use is asked first, as
+// for a shell.
+export func AppsRoute(app: Workspace) {
+    var current = ""
+    var detail = jsonValue(null)
+    var problem = ""
+    path := app.nav.route
+    key := hostKey(path)
+    context := app.session.revision + "/" + path
+    known := app.tools.appHosts.get(key).get("target").present()
+    if current != context && !app.account.loading {
+        current = context
+        detail = jsonValue(null)
+        problem = ""
+        resource := resolveResource(app.account.resources, routeParam("/resource/:accountId/:resourceId", path, "accountId"), routeParam("/resource/:accountId/:resourceId", path, "resourceId"))
+        spawn (() => {
+            mine := current
+            for current == mine {
+                answer := readJson(resourceDetail(app.session.orgId, app.session.token, path, resource, app.desktop))
+                if current != mine { return }
+                if !answer.present() || answer.text("error") != "" {
+                    problem = answer.text("error") == "" ? "Resource not found" : answer.text("error")
+                    return
+                }
+                detail = answer
+                if answer.text("sshHost") != "" { return }
+                sleep(10000)
+            }
+        })()
+    }
+    if app.session.orgId == "" { return <span class="p-6 text-sm text-on-surface-muted whitespace-normal">{"Applications need an SSH key this host trusts. Add one under Settings → SSH keys, then reopen this tab."}</span> }
+    if known { return <Applications app={app} apps={path} /> }
+    if problem != "" { return <span role="alert" class="p-6 text-sm text-danger whitespace-normal">{problem}</span> }
+    if !detail.present() { return <span class="p-6 text-sm text-on-surface-muted">Loading…</span> }
+    if detail.text("sshHost") == "" { return <span role="status" class="p-6 text-sm text-on-surface-muted">Waiting for resource to be ready…</span> }
+    user := detail.text("defaultSshUsername")
+    asking := Json { accountId: detail.text("accountId"), resourceId: detail.text("resourceId"), sshHost: detail.text("sshHost"), sshUsername: user == "" ? "root" : user }
+    return (
+        <QuickConnect org={app.session.orgId} token={app.session.token} target={asking.encode()} instance={context} connect={(data: string) => {
+            target := Json { accountId: detail.text("accountId"), resourceId: detail.text("resourceId"), sshKeyId: jsonField(data, "sshKeyId"), host: detail.text("sshHost"), username: jsonField(data, "sshUsername") }
+            note(app, key, Json { target, dismissed: false, installing: false })
+            connect(app, path)
+        }} />
+    )
+}
+
+export func AppWindowRoute(app: Workspace) {
+    path := app.nav.route
+    return (
+        <AppWindow host={hostKey(path)} session={queryParam(path, "session")} windowId={parseNumber(queryParam(path, "window"))} close={() => {
+            tab := app.nav.activeTab
+            next := activeTabAfterClose(app.nav.tabs, tab, tab)
+            app.nav.tabs = closeWorkspaceTab(app.nav.tabs, tab)
+            app.nav.activeTab = next
+            app.nav.route = replacePath(findTab(app.nav.tabs, next).path)
+        }} />
+    )
+}

@@ -1,0 +1,207 @@
+import { jsonValue } from "std/json"
+import { join, replace, contains } from "std/str"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import {
+    pathEncode,
+    requireListPage,
+    listTruncatedError,
+    isSameOrigin
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func fireworksHost() string {
+    return "https://api.fireworks.ai"
+}
+
+export func fireworksInferenceBase() string {
+    return "https://api.fireworks.ai/inference/v1"
+}
+
+export func fireworksPageSize() number { return 200 }
+export func fireworksMaxPages() number { return 250 }
+export func fireworksPickerMaxPages() number { return 20 }
+
+export func fireworksApiConfig(apiKey: string, accountId: string, caCert: string) Json {
+    encodedAccount := pathEncode(accountId)
+    return Json {
+        vendor: "Fireworks",
+        accountId,
+        accountPath: "/v1/accounts/" + encodedAccount,
+        baseUrl: fireworksHost() + "/v1/accounts/" + encodedAccount,
+        headers: Json {
+            Authorization: "Bearer " + apiKey,
+            Accept: "application/json"
+        },
+        caCert
+    }
+}
+
+func scalarString(val: Json) string {
+    if val.kind() == "number" { return "" + val.asNum() }
+    if val.kind() == "boolean" { return val.asBool() ? "true" : "false" }
+    return val.asText()
+}
+
+// Query encoding modes matching TS api.ts:
+// - "uri": encodeURIComponent (standard control plane)
+// - "form": application/x-www-form-urlencoded (spaces as '+', audit logs)
+// - "raw": no encoding on values (billingUsage timestamps with literal colons)
+export func encodeFireworksQuery(params: Json, mode: string) string {
+    if params.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in params.keys() {
+        val := params.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        encKey := mode == "form" ? replace(encodeUrlComponent(key), "%20", "+") : (mode == "raw" ? key : encodeUrlComponent(key))
+        if val.kind() == "array" {
+            for item in val.list() {
+                raw := scalarString(item)
+                encVal := mode == "form" ? replace(encodeUrlComponent(raw), "%20", "+") : (mode == "raw" ? raw : encodeUrlComponent(raw))
+                parts.push(encKey + "=" + encVal)
+            }
+        } else {
+            raw := scalarString(val)
+            encVal := mode == "form" ? replace(encodeUrlComponent(raw), "%20", "+") : (mode == "raw" ? raw : encodeUrlComponent(raw))
+            parts.push(encKey + "=" + encVal)
+        }
+    }
+    return join(parts, "&")
+}
+
+export func fireworksRequest(
+    cfg: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    queryMode: string,
+    body: Json
+) Json {
+    qs := encodeFireworksQuery(query, queryMode)
+    sep := contains(path, "?") ? "&" : "?"
+    fullPath := qs != "" ? path + sep + qs : path
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: "Fireworks",
+        url: cfg.text("baseUrl") + fullPath,
+        errorPath: cfg.text("accountPath") + fullPath,
+        method,
+        headers: cfg.get("headers"),
+        body: encodedBody,
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+}
+
+export func fireworksGet(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return fireworksRequest(cfg, httpService, "GET", path, query, "uri", jsonValue(null))
+}
+
+export func fireworksAuditGet(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return fireworksRequest(cfg, httpService, "GET", path, query, "form", jsonValue(null))
+}
+
+export func fireworksUsageGet(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return fireworksRequest(cfg, httpService, "GET", path, query, "raw", jsonValue(null))
+}
+
+export func fireworksPost(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return fireworksRequest(cfg, httpService, "POST", path, query, "uri", body)
+}
+
+export func fireworksPatch(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return fireworksRequest(cfg, httpService, "PATCH", path, query, "uri", body)
+}
+
+export func fireworksDelete(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return fireworksRequest(cfg, httpService, "DELETE", path, query, "uri", jsonValue(null))
+}
+
+// Cursor pagination mirroring withCursorPagination({ cursorParam: "pageToken",
+// sizeParam: "pageSize", pageSize: 200, maxPages: 250, next: "nextPageToken",
+// continueOnEmptyPage: true, missingListIsEmpty: true }).
+export func fireworksGetAll(
+    cfg: Json,
+    httpService: HttpHostServices,
+    path: string,
+    listKey: string,
+    maxPagesOpt: number,
+    partial: bool
+) Json {
+    maxPages := maxPagesOpt > 0 ? maxPagesOpt : fireworksMaxPages()
+    var all: Json[] = []
+    var pageToken = ""
+    var page = 0
+    for page < maxPages {
+        var q = Json { pageSize: fireworksPageSize() }
+        if pageToken != "" {
+            q = q.set("pageToken", jsonValue(pageToken))
+        }
+        res := fireworksGet(cfg, httpService, path, q)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                error: res.text("error"),
+                status: res.num("status")
+            }
+        }
+        body := res.get("body")
+        var pageItems: Json[] = []
+        if body.kind() == "object" && !body.get(listKey).exists() {
+            pageItems = []
+        } else {
+            checked := requireListPage(body, "Fireworks", path, listKey)
+            if !checked.flag("ok") {
+                return Json {
+                    ok: false,
+                    items: [],
+                    error: checked.text("error"),
+                    status: 200
+                }
+            }
+            pageItems = checked.rows("items")
+        }
+        for item in pageItems {
+            all.push(item)
+        }
+        nextToken := body.kind() == "object" ? body.text("nextPageToken") : ""
+        if nextToken == "" {
+            return Json { ok: true, items: all }
+        }
+        pageToken = nextToken
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    truncErr := listTruncatedError("Fireworks", path, all.length, maxPages, 0)
+    return Json { ok: false, items: [], error: truncErr.errorMessage(), status: 200 }
+}
+
+// Plain-text GET (used for Prometheus metrics). Only sends Authorization and
+// caCert when the target URL shares origin with api.fireworks.ai.
+export func fireworksFetchText(apiKey: string, caCert: string, httpService: HttpHostServices, url: string) Json {
+    ours := isSameOrigin(url, fireworksHost())
+    var headers = Json { Accept: "text/plain, */*" }
+    if ours {
+        headers = headers.set("Authorization", jsonValue("Bearer " + apiKey))
+    }
+    parsed := resolveUrl(url, fireworksHost())
+    var errLabel = url
+    if parsed.kind() == "object" {
+        errLabel = ours ? parsed.text("pathname") : parsed.text("host")
+    }
+    return typedRestRequest(Json {
+        vendor: "Fireworks",
+        url,
+        errorPath: errLabel,
+        method: "GET",
+        headers,
+        caCert: ours ? caCert : "",
+        contentType: "with-body",
+        responseAs: "text"
+    }, httpService)
+}

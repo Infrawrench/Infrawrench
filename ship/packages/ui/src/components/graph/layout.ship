@@ -1,0 +1,103 @@
+import { Dict, dict, sorted, reversed, range } from "std/collections"
+import { compareLabels } from "std/intl"
+import { max, min } from "std/math"
+import { Graph } from "./model"
+
+export struct Layout {
+    positions: Dict<Json>
+    width: number
+    height: number
+}
+
+// Visit providers in input order without recursing on long dependency chains.
+// At exit an unfinished provider is an ancestor in a cycle and contributes 0.
+func layerDepths(ids: string[], outgoing: Dict<Json[]>) Dict<number> {
+    depths := dict<number>()
+    visiting := dict<bool>()
+    for start in ids {
+        if depths.has(start) { continue }
+        var stack = [Json { id: start }]
+        for stack.length > 0 {
+            frame := stack.popOr(Json {})
+            id := frame.text("id")
+            if depths.has(id) { continue }
+            if frame.flag("exit") {
+                var depth = 0
+                for edge in outgoing.getOr(id,[]) {
+                    depth = max(depth,1 + depths.getOr(edge.text("providerResourceId"),0))
+                }
+                visiting.remove(id)
+                depths.put(id,depth)
+            } else if !visiting.has(id) {
+                visiting.put(id,true)
+                stack.push(Json { id, exit: true })
+                for edge in reversed(outgoing.getOr(id,[])) {
+                    stack.push(Json { id: edge.text("providerResourceId") })
+                }
+            }
+        }
+    }
+    return depths
+}
+
+func compareNodes(a: Json, b: Json) number {
+    plugin := compareLabels(a.text("pluginId"),b.text("pluginId"))
+    return plugin == 0 ? compareLabels(a.text("displayName"),b.text("displayName")) : plugin
+}
+
+// Sort by the mean row of neighbours in the adjacent layer. Stable ties keep
+// the previous order, including label order for nodes with no such neighbour.
+func sweep(layers: Dict<string[]>, order: number[], links: Dict<Json[]>, endpoint: string) {
+    var previous = dict<number>()
+    for step, level := range order {
+        key := "" + level
+        var ids = layers.getOr(key,[])
+        if step > 0 && ids.length > 1 {
+            scores := dict<number>()
+            for id in ids {
+                var total = 0
+                var count = 0
+                for edge in links.getOr(id,[]) {
+                    row := previous.getOr(edge.text(endpoint),-1)
+                    if row >= 0 {
+                        total = total + row
+                        count = count + 1
+                    }
+                }
+                scores.put(id,count == 0 ? previous.size() : total / count)
+            }
+            ids = sorted(ids,(a: string,b: string) => scores.getOr(a,0) - scores.getOr(b,0))
+            layers.put(key,ids)
+        }
+        previous = dict<number>()
+        for i, id := range ids { previous.put(id,i) }
+    }
+}
+
+export func layoutGraph(model: Graph) Layout {
+    depths := layerDepths(model.nodes.keys(),model.outgoing)
+    var first = depths.size()
+    var last = 0
+    for depth in depths.values() {
+        first = min(first,depth)
+        last = max(last,depth)
+    }
+    layers := dict<string[]>()
+    for node in sorted(model.nodes.values(),(a: Json,b: Json) => compareNodes(a,b)) {
+        id := node.text("id")
+        layers.append("" + (depths.getOr(id,0) - first),id)
+    }
+    levels := range(0,last - first + 1)
+    sweep(layers,levels,model.outgoing,"providerResourceId")
+    sweep(layers,reversed(levels),model.incoming,"consumerResourceId")
+    var tallest = 1
+    for layer in layers.values() { tallest = max(tallest,layer.length) }
+    positions := dict<Json>()
+    for level in levels {
+        layer := layers.getOr("" + level,[])
+        x := 24 + 280 * level
+        top := 24 + (tallest - layer.length) * 36
+        for i, id := range layer { positions.put(id,Json { x, y: top + i * 72 }) }
+    }
+    return Layout { positions, width: 238 + 280 * (last - first), height: 30 + 72 * tallest }
+}

@@ -1,0 +1,130 @@
+import { dateDaysAgo } from "std/time"
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { serviceInput, setText } from "../services/form"
+import { CategoryChoices } from "./Results"
+import { LabelSelect } from "./Filters"
+
+func fieldLabel() string {
+    return "text-xs font-medium text-on-surface-secondary mb-1"
+}
+
+func SelectField(id: string, label: string, value: string, choices: string[], change: (value: string) => void) {
+    return (
+        <div class="flex flex-col flex-1 min-w-0">
+            <span class={fieldLabel()}>{label}</span>
+            <select id={id} ariaLabel={label} value={value} class={serviceInput()} onChange={change}>
+                {id == "eff-folder" ? (<option value="">No folder</option>) : null}
+                {choices.map((choice) => (<option value={jsonField(choice,"id")}>{jsonField(choice,"label")}</option>))}
+                {id == "eff-range" ? (<option value="custom">Custom…</option>) : null}
+            </select>
+        </div>
+    )
+}
+
+func ModeOption(group: string, id: string, title: string, note: string, selected: string, change: (value: string) => void) {
+    return (
+        <div class="flex items-start gap-2">
+            <input type="radio" id={"eff-" + id} name={group} class="mt-0.5 size-[13px]" ariaLabel={title}
+                checked={selected == id} onChange={(checked: bool) => { if checked { change(id) } }} />
+            <div class="flex flex-col flex-1 min-w-0 text-left cursor-pointer" onClick={() => { change(id) }}>
+                <span class="text-sm text-on-surface">{title}</span>
+                <span class="w-full text-xs text-on-surface-faint whitespace-normal">{note}</span>
+            </div>
+        </div>
+    )
+}
+
+func dateChoice(value: string) string {
+    if value == "custom" {
+        today := dateDaysAgo(0)
+        return setText(setText("{\"kind\":\"absolute\"}","from",today),"to",today)
+    }
+    return setText("{\"kind\":\"relative\"}","preset",value)
+}
+
+export func EfficiencyFields(draft: string, options: string, change: (data: string) => void) {
+    config := jsonField(draft,"config")
+    date := jsonField(config,"dateRange")
+    absolute := jsonField(date,"kind") == "absolute"
+    limits := jsonField(options,"limits")
+    return (
+        <div class="flex flex-col gap-4 shrink-0">
+            <div class="flex flex-col gap-3">
+                <div class="flex gap-3">
+                    <div class="flex flex-col flex-1 min-w-0">
+                        <span class={fieldLabel()}>Name</span>
+                        <input id="eff-name" ariaLabel="Name" value={jsonField(draft,"name")} class={serviceInput()}
+                            maxLength={parseNumber(jsonField(limits,"maxNameLength"))} placeholder="Payments cluster efficiency"
+                            onInput={(v: string) => { change(setText(draft,"name",v)) }} />
+                    </div>
+                    <SelectField id="eff-folder" label="Folder" value={jsonField(draft,"folderId")} choices={jsonSubArray(options,"folders")}
+                        change={(v: string) => { change(setText(draft,"folderId",v)) }} />
+                </div>
+                <div class="flex flex-col mb-1.5">
+                    <span class={fieldLabel()}>Description</span>
+                    <textarea id="eff-description" ariaLabel="Description" rows={2} class={serviceInput() + " h-[54px]"} value={jsonField(draft,"description")}
+                        maxLength={parseNumber(jsonField(limits,"maxDescriptionLength"))} onInput={(v: string) => { change(setText(draft,"description",v)) }} />
+                </div>
+            </div>
+            <div class="flex flex-col gap-3">
+                <div class="flex gap-3">
+                    <SelectField id="eff-range" label="Date range" value={absolute ? "custom" : jsonField(date,"preset")} choices={jsonSubArray(options,"ranges")}
+                        change={(v: string) => { change(jsonSet(draft,"config",jsonSet(config,"dateRange",dateChoice(v)))) }} />
+                    <SelectField id="eff-granularity" label="Granularity" value={jsonField(config,"granularity")} choices={jsonSubArray(options,"granularities")}
+                        change={(v: string) => { change(jsonSet(draft,"config",setText(config,"granularity",v))) }} />
+                    <SelectField id="eff-group" label="Group by" value={jsonField(config,"groupBy")} choices={jsonSubArray(options,"groups")}
+                        change={(v: string) => { change(jsonSet(draft,"config",setText(config,"groupBy",v))) }} />
+                </div>
+                {absolute ? (
+                    <div class="flex gap-3">
+                        <div class="flex flex-col flex-1 min-w-0">
+                            <span class={fieldLabel()}>From</span>
+                            <input type="date" id="eff-from" ariaLabel="From" class={serviceInput()} value={jsonField(date,"from")}
+                                onInput={(v: string) => { change(jsonSet(draft,"config",jsonSet(config,"dateRange",setText(date,"from",v)))) }} />
+                        </div>
+                        <div class="flex flex-col flex-1 min-w-0">
+                            <span class={fieldLabel()}>To</span>
+                            <input type="date" id="eff-to" ariaLabel="To" class={serviceInput()} value={jsonField(date,"to")}
+                                onInput={(v: string) => { change(jsonSet(draft,"config",jsonSet(config,"dateRange",setText(date,"to",v)))) }} />
+                        </div>
+                        <div class="flex-1" />
+                    </div>
+                ) : null}
+                {jsonField(config,"groupBy") == "label" ? (
+                    <div class="flex flex-col">
+                        <span class={fieldLabel()}>Label to group by</span>
+                        <LabelSelect id="eff-label" title="Label to group by" labels={jsonSubArray(options,"labels")} value={jsonField(config,"groupByLabelKey")}
+                            change={(v: string) => { change(jsonSet(draft,"config",setText(config,"groupByLabelKey",v))) }} />
+                    </div>
+                ) : null}
+            </div>
+            <div class="flex flex-col">
+                <span class={fieldLabel()}>Cost categories</span>
+                <CategoryChoices options={jsonSubArray(options,"categories")} editor={true} selection={jsonField(config,"categories")}
+                    change={(v: string) => { change(jsonSet(draft,"config",jsonSet(config,"categories",v))) }} />
+                <span class="mt-2 text-xs text-on-surface-faint">None ticked includes every category.</span>
+            </div>
+            <div class="flex gap-3">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <span class={fieldLabel()}>Idle capacity and overhead</span>
+                    <div class="flex flex-col gap-1">
+                        <ModeOption group="eff-idle" id="separate" title="Separate rows" note="Idle capacity and cluster overhead are their own rows." selected={jsonField(config,"idle")}
+                            change={(v: string) => { change(jsonSet(draft,"config",setText(config,"idle",v))) }} />
+                        <ModeOption group="eff-idle" id="spread" title="Spread across groups" note="Shared out per cluster and period in proportion to what each group was allocated." selected={jsonField(config,"idle")}
+                            change={(v: string) => { change(jsonSet(draft,"config",setText(config,"idle",v))) }} />
+                    </div>
+                </div>
+                <div class="flex flex-col flex-1 min-w-0">
+                    <span class={fieldLabel()}>Efficiency basis</span>
+                    <div class="flex flex-col gap-1">
+                        <ModeOption group="eff-basis" id="total" title="Total cost" note="Used ÷ measured total. Idle capacity and overhead count against it." selected={jsonField(config,"basis")}
+                            change={(v: string) => { change(jsonSet(draft,"config",setText(config,"basis",v))) }} />
+                        <ModeOption group="eff-basis" id="allocated" title="Allocated cost" note="Used ÷ what workloads requested. Only their own reservations count." selected={jsonField(config,"basis")}
+                            change={(v: string) => { change(jsonSet(draft,"config",setText(config,"basis",v))) }} />
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}

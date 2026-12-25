@@ -1,0 +1,1080 @@
+[
+  {
+    "id": "rc-account",
+    "description": "The Redis Cloud account: API key owner, payment methods, recent tasks and the system log",
+    "iconKey": "account",
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Account Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "accountId",
+        "label": "Account ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "marketplaceStatus",
+        "label": "Marketplace Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyName",
+        "label": "API Key Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyOwner",
+        "label": "API Key Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "paymentMethods",
+        "label": "Payment Methods",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rc-subscription",
+    "description": "A Redis Cloud subscription: Pro (dedicated deployment, priced per shard-hour) or Essentials (a fixed monthly plan)",
+    "iconKey": "cache",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "postureChecks": [
+      {
+        "id": "redis-cloud-subscription-public-endpoint",
+        "title": "Public endpoint access enabled",
+        "severity": "low",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "plan",
+            "when": "equals",
+            "value": "Pro"
+          },
+          {
+            "fieldKey": "publicEndpointAccess",
+            "when": "truthy"
+          }
+        ],
+        "reason": "Databases in this Pro subscription accept connections on their public endpoints. With VPC peering or Private Service Connect in place, turning public access off limits them to the private network."
+      }
+    ],
+    "displayName": "Subscription",
+    "pluralDisplayName": "Subscriptions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["Pro", "Essentials"],
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "deploymentType",
+        "label": "Deployment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryStorage",
+        "label": "Memory Storage",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "numberOfDatabases",
+        "label": "Databases",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "shards",
+        "label": "Shards",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "shardType",
+        "label": "Shard Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "planName",
+        "label": "Essentials Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "planSizeGb",
+        "label": "Plan Size (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "monthlyPrice",
+        "label": "List Price / Month",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Shard-hours × list price × 730 for Pro; the plan price for Essentials."
+      },
+      {
+        "key": "priceCurrency",
+        "label": "Currency",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "paymentMethodType",
+        "label": "Payment Method",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicEndpointAccess",
+        "label": "Public Endpoint Access",
+        "kind": "boolean",
+        "required": false,
+        "description": "Pro only. When off, every database in the subscription rejects connections from outside the private address space."
+      },
+      {
+        "key": "cloudAccountId",
+        "label": "Cloud Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "multiAz",
+        "label": "Multi-AZ",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "deploymentCidr",
+        "label": "Deployment CIDR",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "prometheusEndpoint",
+        "label": "Prometheus Endpoint",
+        "sensitive": false,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rc-database",
+    "description": "A Redis Cloud database with its endpoints, memory limit, throughput and capabilities",
+    "parentTypeId": "rc-subscription",
+    "showInSidebar": true,
+    "iconKey": "cache",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "peerIntegrations": [
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Redis",
+        "exposeMetricsToParent": true,
+        "unreachableWhen": {
+          "fieldsEmpty": ["publicEndpoint"],
+          "title": "This database has no public endpoint reachable from here.",
+          "suggestions": [
+            "Turn on public endpoint access for the subscription, or",
+            "Attach a bastion inside the network peered with Redis Cloud to this account so connections route through it."
+          ]
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "redis-cloud-connection",
+        "displayName": "Redis Connection",
+        "description": "Redis Cloud database connection details",
+        "entries": [
+          {
+            "envKey": "REDIS_HOST",
+            "outputKey": "host"
+          },
+          {
+            "envKey": "REDIS_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "REDIS_PASSWORD",
+            "outputKey": "password"
+          },
+          {
+            "envKey": "REDIS_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "savingsFlag",
+          "when": "equals",
+          "value": "empty"
+        }
+      ],
+      "reason": "Active paid database holding next to no data (under 5 MB used); delete it or fold it into another database."
+    },
+    "postureChecks": [
+      {
+        "id": "redis-cloud-db-no-tls",
+        "title": "TLS not required",
+        "severity": "high",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "enableTls",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Clients can connect without TLS, so the password and cached data cross the network in clear text."
+      },
+      {
+        "id": "redis-cloud-db-open-source-ips",
+        "title": "Open to every source IP",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "sourceIps",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          }
+        ],
+        "reason": "The database accepts connections from any address. Restrict the allowed source IPs to the networks your applications run in."
+      },
+      {
+        "id": "redis-cloud-db-no-persistence",
+        "title": "No data persistence",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "dataPersistence",
+            "when": "equals",
+            "value": "none"
+          }
+        ],
+        "reason": "Nothing is written to persistent storage, so a full node failure loses the data set. Fine for a pure cache; not for anything else."
+      }
+    ],
+    "displayName": "Database",
+    "pluralDisplayName": "Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["Pro", "Essentials"],
+        "editable": false
+      },
+      {
+        "key": "subscriptionId",
+        "label": "Subscription ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "subscriptionName",
+        "label": "Subscription",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "protocol",
+        "label": "Protocol",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "redisVersion",
+        "label": "Redis Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "respVersion",
+        "label": "RESP Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryLimitGb",
+        "label": "Memory Limit (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Total memory including replication overhead. Change it with Resize memory."
+      },
+      {
+        "key": "datasetSizeGb",
+        "label": "Dataset Size (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memoryUsedMb",
+        "label": "Memory Used (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "memoryLimitGb",
+            "scale": 1024
+          },
+          "unit": "MB",
+          "label": "Memory"
+        }
+      },
+      {
+        "key": "memoryUsedPct",
+        "label": "Memory Used (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "throughput",
+        "label": "Throughput",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "throughputOpsPerSec",
+        "label": "Provisioned ops/sec",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "shards",
+        "label": "Shards",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "modules",
+        "label": "Capabilities",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "replication",
+        "label": "Replication",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "dataPersistence",
+        "label": "Persistence",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "none",
+          "aof-every-1-second",
+          "aof-every-write",
+          "snapshot-every-1-hour",
+          "snapshot-every-6-hours",
+          "snapshot-every-12-hours"
+        ]
+      },
+      {
+        "key": "dataEvictionPolicy",
+        "label": "Eviction Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "noeviction",
+          "allkeys-lru",
+          "allkeys-lfu",
+          "allkeys-random",
+          "volatile-lru",
+          "volatile-lfu",
+          "volatile-random",
+          "volatile-ttl"
+        ]
+      },
+      {
+        "key": "enableTls",
+        "label": "TLS Required",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "defaultUserEnabled",
+        "label": "Default User Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sourceIps",
+        "label": "Allowed Source IPs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated CIDR blocks allowed to connect, e.g. 10.0.0.0/8, 203.0.113.4/32."
+      },
+      {
+        "key": "password",
+        "label": "Default User Password",
+        "kind": "password",
+        "required": false,
+        "description": "Set a new password for the default user. Leave blank to keep the current one."
+      },
+      {
+        "key": "publicEndpoint",
+        "label": "Public Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "privateEndpoint",
+        "label": "Private Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alerts",
+        "label": "Alerts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "backupEnabled",
+        "label": "Remote Backup",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "backupInterval",
+        "label": "Backup Interval",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "activatedOn",
+        "label": "Activated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastModified",
+        "label": "Last Modified",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "savingsFlag",
+        "label": "Savings Flag",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "`empty` when the database holds next to no data; drives the savings finder."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Default User Password",
+        "sensitive": true
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "rediss:// when TLS is required, redis:// otherwise, for the default user"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rc-vpc-peering",
+    "description": "A VPC peering between a Pro subscription and your AWS VPC or Google Cloud network",
+    "parentTypeId": "rc-subscription",
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "VPC Peering",
+    "pluralDisplayName": "VPC Peerings",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "subscriptionId",
+        "label": "Subscription ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "awsAccountId",
+        "label": "AWS Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcId",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vpcCidrs",
+        "label": "VPC CIDRs",
+        "kind": "string",
+        "required": false,
+        "description": "AWS only: comma-separated CIDRs routed through the peering."
+      },
+      {
+        "key": "gcpProject",
+        "label": "Google Cloud Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gcpNetwork",
+        "label": "Google Cloud Network",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "redisProject",
+        "label": "Redis Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "redisNetwork",
+        "label": "Redis Network",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cloudPeeringId",
+        "label": "Cloud Peering ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rc-transit-gateway",
+    "description": "An AWS Transit Gateway shared with a Pro subscription, and its attachment",
+    "parentTypeId": "rc-subscription",
+    "iconKey": "network",
+    "supportsUpdate": true,
+    "displayName": "Transit Gateway",
+    "pluralDisplayName": "Transit Gateways",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "subscriptionId",
+        "label": "Subscription ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "awsTgwId",
+        "label": "Transit Gateway",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "awsAccountId",
+        "label": "AWS Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "attachmentId",
+        "label": "Attachment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "attachmentStatus",
+        "label": "Attachment Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cidrs",
+        "label": "Routed CIDRs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated CIDRs Redis Cloud routes to the transit gateway."
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rc-psc-endpoint",
+    "description": "A Google Cloud Private Service Connect endpoint into a Pro subscription",
+    "parentTypeId": "rc-subscription",
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Private Service Connect Endpoint",
+    "pluralDisplayName": "Private Service Connect Endpoints",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "subscriptionId",
+        "label": "Subscription ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "pscServiceId",
+        "label": "PSC Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceStatus",
+        "label": "Service Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "connectionHostName",
+        "label": "Connection Host Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gcpProjectId",
+        "label": "Google Cloud Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gcpVpcName",
+        "label": "VPC Network",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gcpVpcSubnetName",
+        "label": "Subnet",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpointConnectionName",
+        "label": "Endpoint Name Prefix",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rc-acl-rule",
+    "description": "A Redis ACL rule (command and key permissions) that roles apply to databases",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "ACL Rule",
+    "pluralDisplayName": "ACL Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "rule",
+        "label": "Rule",
+        "kind": "string",
+        "required": true,
+        "description": "Redis ACL syntax, for example +@read ~cache:*"
+      },
+      {
+        "key": "isDefault",
+        "label": "Built-in",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rc-acl-role",
+    "description": "A database access role: ACL rules applied to a set of databases",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "ACL Role",
+    "pluralDisplayName": "ACL Roles",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "rules",
+        "label": "Rules",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "databases",
+        "label": "Databases",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "users",
+        "label": "Users",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rc-acl-user",
+    "description": "A database user that authenticates with a password and holds one access role",
+    "iconKey": "user",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "ACL User",
+    "pluralDisplayName": "ACL Users",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "kind": "password",
+        "required": false,
+        "description": "Set a new password. Leave blank to keep the current one."
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rc-cloud-account",
+    "description": "An AWS account registered with Redis Cloud so Pro subscriptions deploy into your own cloud account",
+    "iconKey": "account",
+    "supportsDelete": true,
+    "displayName": "Cloud Account",
+    "pluralDisplayName": "Cloud Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "provider",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "accessKeyId",
+        "label": "Access Key ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "signInLoginUrl",
+        "label": "Console Sign-in URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "awsConsoleRoleArn",
+        "label": "Console Role ARN",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "awsUserArn",
+        "label": "Programmatic User ARN",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

@@ -1,0 +1,108 @@
+import { split, contains, len } from "std/str"
+import { finite } from "std/math"
+import { testPattern } from "std/regex"
+import { dict } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { ociRegions } from "./regions"
+import { shapeParts, sizeOptionsFromShapes } from "./pricing"
+
+export func ociPriceCatalogService() string {
+    return "compute"
+}
+
+export func shapeHourly(rates: Json, shape: string, ocpus: number, memoryGb: number) Json {
+    parts := shapeParts(shape)
+    if parts.kind() != "object" { return jsonValue(null) }
+    ocpuRateVal := rates.get(parts.text("ocpu"))
+    if ocpuRateVal.kind() != "number" { return jsonValue(null) }
+    var hourly = ocpus * ocpuRateVal.asNum()
+    memKey := parts.text("memory")
+    if memKey != "" {
+        memRateVal := rates.get(memKey)
+        if memRateVal.kind() != "number" { return jsonValue(null) }
+        hourly = hourly + memoryGb * memRateVal.asNum()
+    }
+    return jsonValue(hourly)
+}
+
+export func normalizePriceCatalogProducts(products: Json[]) Json[] {
+    var out: Json[] = []
+    seen := dict<bool>()
+    for product in products {
+        sku := product.text("sku")
+        if sku == "" || seen.has(sku) { continue }
+        var validPrices: Json[] = []
+        for p in product.rows("prices") {
+            amtVal := p.get("amount")
+            curr := p.text("currency")
+            reg := p.text("region")
+            if amtVal.kind() == "number" && finite(amtVal.asNum()) && amtVal.asNum() >= 0 && len(curr) == 3 && reg != "" {
+                validPrices.push(p)
+            }
+        }
+        if validPrices.length == 0 { continue }
+        seen.put(sku, true)
+        out.push(product.set("prices", jsonValue(validPrices)))
+    }
+    return out
+}
+
+export func shapesToProducts(shapes: Json[], rates: Json) Json[] {
+    regions := ociRegions()
+    var products: Json[] = []
+    for size in sizeOptionsFromShapes(shapes, rates) {
+        sizeId := size.text("id")
+        parts := split(sizeId, "/")
+        shape := parts.length > 0 && parts[0] != "" ? parts[0] : sizeId
+        var fixedShape = jsonValue(null)
+        for sh in shapes {
+            if sh.text("shape") == shape {
+                fixedShape = sh
+                break
+            }
+        }
+        var ocpus = 0
+        var memoryGb = 0
+        if parts.length >= 3 {
+            oP := readJson(parts[1])
+            mP := readJson(parts[2])
+            if oP.kind() == "number" { ocpus = oP.asNum() }
+            if mP.kind() == "number" { memoryGb = mP.asNum() }
+        } else if fixedShape.kind() == "object" {
+            ocpus = fixedShape.num("ocpus")
+            memoryGb = fixedShape.num("memoryInGBs")
+        }
+        hourlyVal := shapeHourly(rates, shape, ocpus, memoryGb)
+        if hourlyVal.kind() != "number" { continue }
+        hourly := hourlyVal.asNum()
+        arch := testPattern("\\.A\\d\\.", "i", shape) ? "arm64" : "x86_64"
+        var prices: Json[] = []
+        for r in regions {
+            prices.push(Json {
+                region: r.text("id"),
+                rateType: "on-demand",
+                unit: "hour",
+                amount: hourly,
+                currency: "USD"
+            })
+        }
+        products.push(Json {
+            sku: sizeId,
+            name: size.text("label"),
+            serviceId: ociPriceCatalogService(),
+            family: "compute",
+            series: shape,
+            specs: Json {
+                vcpus: size.num("vcpus"),
+                memoryGb,
+                architecture: arch
+            },
+            prices,
+            estimate: Json {
+                resourceTypeId: "instance",
+                fields: Json { region: "{region}", size: sizeId }
+            }
+        })
+    }
+    return normalizePriceCatalogProducts(products)
+}

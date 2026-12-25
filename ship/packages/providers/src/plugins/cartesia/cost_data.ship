@@ -1,0 +1,133 @@
+import { jsonValue } from "std/json"
+import { trim, substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { dict } from "std/collections"
+import { appendQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func usdPerCredit() number { return 299 / 8000000 }
+func maxChunkDays() number { return 365 }
+func dayMs() number { return 86400000 }
+
+func addDays(date: string, days: number) string {
+    ms := isoMillis(date + "T00:00:00Z") + days * dayMs()
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : iso
+}
+
+export func chunkRange(costRange: Json) Json[] {
+    var chunks: Json[] = []
+    var fromDate = costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    if fromDate == "" || toDate == "" { return chunks }
+    for fromDate <= toDate {
+        last := addDays(fromDate, maxChunkDays() - 1)
+        chunkTo := last < toDate ? last : toDate
+        chunks.push(Json { fromDate, toDate: chunkTo })
+        nextFrom := addDays(chunkTo, 1)
+        if nextFrom <= fromDate { break }
+        fromDate = nextFrom
+    }
+    return chunks
+}
+
+func groupService(group: Json) string {
+    label := trim(group.text("label"))
+    if label != "" { return label }
+    id := trim(group.text("id"))
+    return id != "" ? id : "Usage"
+}
+
+export func cartesiaCostSetupErrorMessage() string {
+    return "Cartesia cost collection needs an admin API key. /usage/credits rejects the standard sk_car_ key, so add an admin key (sk_car_admin_…) to this account. Only organization admins can create one."
+}
+
+export func fetchCartesiaCostData(ctx: Json, http: HttpHostServices, costRange: Json) Json {
+    adminKey := ctx.text("adminApiKey")
+    if adminKey == "" {
+        return Json { ok: false, isSetupError: true, status: 0, rows: [], error: cartesiaCostSetupErrorMessage() }
+    }
+
+    rangeFrom := costRange.text("fromDate")
+    rangeTo := costRange.text("toDate")
+    var entryOrder: string[] = []
+    var entryDate = dict<string>()
+    var entryService = dict<string>()
+    var entryCredits = dict<number>()
+
+    for chunk in chunkRange(costRange) {
+        path := appendQuery("/usage/credits", Json {
+            start_ts: chunk.text("fromDate") + "T00:00:00Z",
+            end_ts: chunk.text("toDate") + "T23:59:59Z",
+            interval: "day",
+            group_by: "capability"
+        })
+        res := typedRestRequest(Json {
+            vendor: "Cartesia",
+            url: ctx.text("baseUrl") + path,
+            errorPath: "/usage/credits",
+            method: "GET",
+            headers: Json {
+                Authorization: "Bearer " + adminKey,
+                "Cartesia-Version": ctx.text("apiVersion"),
+                Accept: "application/json"
+            },
+            contentType: "with-body",
+            caCert: ctx.text("caCert")
+        }, http)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), rows: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        dataField := body.get("data")
+        if dataField.kind() != "array" {
+            return Json { ok: false, rows: [], error: "Cartesia returned a non-list response for /usage/credits" }
+        }
+        for group in dataField.list() {
+            service := groupService(group)
+            var buckets: Json[] = []
+            bField := group.get("buckets")
+            if group.text("start_ts") != "" && bField.kind() != "array" {
+                buckets = [group]
+            } else {
+                if bField.kind() != "array" {
+                    return Json { ok: false, rows: [], error: "Cartesia returned a non-list buckets field for /usage/credits" }
+                }
+                buckets = bField.list()
+            }
+            for bucket in buckets {
+                rawStart := bucket.text("start_ts")
+                date := len(rawStart) >= 10 ? substring(rawStart, 0, 10) : rawStart
+                if date == "" || date < rangeFrom || date > rangeTo { continue }
+                cVal := bucket.get("credits")
+                cNum := cVal.kind() == "number" ? cVal.asNum() : (cVal.kind() == "string" ? parseNumber(cVal.asText()) : 0)
+                if !finite(cNum) || cNum == 0 { continue }
+                key := date + "|" + service
+                if !entryCredits.has(key) {
+                    entryOrder.push(key)
+                    entryDate.put(key, date)
+                    entryService.put(key, service)
+                    entryCredits.put(key, cNum)
+                } else {
+                    entryCredits.put(key, entryCredits.getOr(key, 0) + cNum)
+                }
+            }
+        }
+    }
+
+    var rows: Json[] = []
+    for key in entryOrder {
+        credits := entryCredits.getOr(key, 0)
+        rows.push(Json {
+            date: entryDate.getOr(key, ""),
+            service: entryService.getOr(key, ""),
+            currency: "USD",
+            amount: credits * usdPerCredit(),
+            usageAmount: credits,
+            usageUnit: "Credits"
+        })
+    }
+    return Json { ok: true, rows }
+}

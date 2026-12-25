@@ -1,0 +1,464 @@
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { floor, min, max, round, finite, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { getUsage, isPermissionDenied, listAllPages, neverStop, rpcListProjects } from "./api"
+import { fetchInvoiceCosts } from "./invoices"
+import { cycleBounds, cycleLengthDays } from "./rates"
+import {
+    serviceActions,
+    serviceBuilds,
+    serviceCache,
+    serviceCi,
+    serviceMacos,
+    servicePlan,
+    serviceRegistry,
+    serviceSandboxes
+} from "./services"
+
+func dayMs() number { return 86400000 }
+export func ciVcpusPerIncludedMinute() number { return 2 }
+
+func posNum(val: Json) number {
+    if !val.present() { return 0 }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) && n > 0 ? n : 0
+    }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        return finite(n) && n > 0 ? n : 0
+    }
+    return 0
+}
+
+func roundPlaces(n: number, places: number) number {
+    if !finite(n) { return 0 }
+    s := fixed(n, places)
+    if s == "" { return round(n) }
+    p := parseNumber(s)
+    return finite(p) ? p : round(n)
+}
+
+export func isMacosRunner(runner: string) bool {
+    return testPattern("macos", "i", runner)
+}
+
+export func normalizeUsage(usage: Json) Json {
+    var actions: Json[] = []
+    for repo in usage.rows("githubActionsJobs") {
+        repoName := repo.text("repo")
+        jobs := repo.rows("jobs")
+        if jobs.length == 0 {
+            total := repo.get("total")
+            billed := posNum(total.get("minutesBilled"))
+            elapsed := posNum(total.get("minutesElapsed"))
+            if billed > 0 || elapsed > 0 {
+                actions.push(Json {
+                    repo: repoName,
+                    workflow: "",
+                    runner: "",
+                    billed,
+                    elapsed,
+                    jobs: posNum(total.get("jobCount")),
+                    macos: false
+                })
+            }
+            continue
+        }
+        for job in jobs {
+            runner := job.text("runner")
+            actions.push(Json {
+                repo: repoName,
+                workflow: job.text("workflow"),
+                runner,
+                billed: posNum(job.get("minutesBilled")),
+                elapsed: posNum(job.get("minutesElapsed")),
+                jobs: posNum(job.get("jobCount")),
+                macos: isMacosRunner(runner)
+            })
+        }
+    }
+
+    var builds: Json[] = []
+    for b in usage.rows("containerBuild") {
+        builds.push(Json {
+            project: b.text("projectName"),
+            minutes: posNum(b.get("minutesBilled")),
+            saved: posNum(b.get("minutesSaved")),
+            count: posNum(b.get("buildCount"))
+        })
+    }
+
+    var storage: Json[] = []
+    for s in usage.rows("storage") {
+        storage.push(Json {
+            storageType: s.text("storageType"),
+            gb: posNum(s.get("totalGb"))
+        })
+    }
+
+    var sandboxes: Json[] = []
+    for s in usage.rows("agentSandbox") {
+        sandboxes.push(Json {
+            agentType: s.text("agentType"),
+            minutes: posNum(s.get("minutesBilled")),
+            count: posNum(s.get("sandboxesCount"))
+        })
+    }
+
+    var ci: Json[] = []
+    for c in usage.rows("depotCi") {
+        wf := c.text("workflow") != "" ? c.text("workflow") : c.text("workflowPath")
+        ci.push(Json {
+            repo: c.text("repo"),
+            workflow: wf,
+            runner: c.text("runner"),
+            vcpuMinutes: posNum(c.get("vcpuMinutesBilled"))
+        })
+    }
+
+    return Json { builds, actions, storage, sandboxes, ci }
+}
+
+export func usedInCycle(day: Json) Json {
+    var buildsSum = 0
+    for b in day.rows("builds") { buildsSum = buildsSum + b.num("minutes") }
+    var actionsSum = 0
+    for a in day.rows("actions") {
+        if !a.flag("macos") { actionsSum = actionsSum + a.num("billed") }
+    }
+    var ciVcpuSum = 0
+    for c in day.rows("ci") { ciVcpuSum = ciVcpuSum + c.num("vcpuMinutes") }
+    var sandboxSum = 0
+    for s in day.rows("sandboxes") { sandboxSum = sandboxSum + s.num("minutes") }
+    return Json {
+        builds: buildsSum,
+        actions: actionsSum,
+        compute: ciVcpuSum / ciVcpusPerIncludedMinute() + sandboxSum
+    }
+}
+
+export func storageService(storageType: string) string {
+    if testPattern("registry", "i", storageType) { return serviceRegistry() }
+    if testPattern("cache", "i", storageType) || storageType == "" { return serviceCache() }
+    return "Storage (" + storageType + ")"
+}
+
+export func billableFraction(before: number, today: number, allowance: number) number {
+    if today <= 0 { return 0 }
+    billable := max(0, before + today - allowance) - max(0, before - allowance)
+    return min(1, billable / today)
+}
+
+export func priceDay(date: string, day: Json, rates: Json, before: Json, cycleDays: number, projectIds: Json) Json[] {
+    rowMap := dict<Json>()
+    var rowKeys: string[] = []
+
+    addRow := (row: Json) => {
+        key := Json {
+            service: row.text("service"),
+            resourceId: row.text("resourceId"),
+            tags: row.get("tags").kind() == "object" ? row.get("tags") : Json {}
+        }.encode()
+        if rowMap.has(key) {
+            existing := rowMap.getOr(key, Json {})
+            merged := existing.set("amount", jsonValue(existing.num("amount") + row.num("amount")))
+                .set("usageAmount", jsonValue(existing.num("usageAmount") + row.num("usageAmount")))
+            rowMap.put(key, merged)
+        } else {
+            rowKeys.push(key)
+            rowMap.put(key, row)
+        }
+    }
+
+    today := usedInCycle(day)
+    buildShare := billableFraction(before.num("builds"), today.num("builds"), rates.num("includedBuildMinutes"))
+    for b in day.rows("builds") {
+        mins := b.num("minutes")
+        if mins <= 0 { continue }
+        projName := b.text("project")
+        projId := projectIds.kind() == "object" ? projectIds.text(projName) : ""
+        var row = Json {
+            date,
+            service: serviceBuilds(),
+            tags: Json { project: projName },
+            currency: "USD",
+            amount: mins * buildShare * rates.num("buildMinute"),
+            usageAmount: mins,
+            usageUnit: "build minutes"
+        }
+        if projId != "" { row = row.set("resourceId", jsonValue(projId)) }
+        addRow(row)
+    }
+
+    actionsShare := billableFraction(before.num("actions"), today.num("actions"), rates.num("includedActionsMinutes"))
+    for a in day.rows("actions") {
+        var tags = Json { repo: a.text("repo") }
+        if a.text("workflow") != "" { tags = tags.set("workflow", jsonValue(a.text("workflow"))) }
+        if a.text("runner") != "" { tags = tags.set("runner", jsonValue(a.text("runner"))) }
+        if a.flag("macos") {
+            elapsed := a.num("elapsed")
+            if elapsed <= 0 { continue }
+            addRow(Json {
+                date,
+                service: serviceMacos(),
+                tags,
+                currency: "USD",
+                amount: elapsed * rates.num("macosMinute"),
+                usageAmount: elapsed,
+                usageUnit: "minutes"
+            })
+            continue
+        }
+        billed := a.num("billed")
+        if billed <= 0 { continue }
+        addRow(Json {
+            date,
+            service: serviceActions(),
+            tags,
+            currency: "USD",
+            amount: billed * actionsShare * rates.num("actionsMinute"),
+            usageAmount: billed,
+            usageUnit: "billed minutes"
+        })
+    }
+
+    var storageGb = 0
+    for s in day.rows("storage") { storageGb = storageGb + s.num("gb") }
+    storageShare := storageGb > 0 ? max(0, storageGb - rates.num("includedStorageGb")) / storageGb : 0
+    for s in day.rows("storage") {
+        gb := s.num("gb")
+        if gb <= 0 { continue }
+        sType := s.text("storageType")
+        addRow(Json {
+            date,
+            service: storageService(sType),
+            tags: Json { storageType: sType },
+            currency: "USD",
+            amount: (gb * storageShare * rates.num("storageGbMonth")) / cycleDays,
+            usageAmount: gb,
+            usageUnit: "GB"
+        })
+    }
+
+    computeShare := billableFraction(before.num("compute"), today.num("compute"), rates.num("includedSandboxMinutes"))
+    for s in day.rows("sandboxes") {
+        mins := s.num("minutes")
+        if mins <= 0 { continue }
+        addRow(Json {
+            date,
+            service: serviceSandboxes(),
+            tags: Json { agentType: s.text("agentType") },
+            currency: "USD",
+            amount: mins * computeShare * rates.num("sandboxMinute"),
+            usageAmount: mins,
+            usageUnit: "billed minutes"
+        })
+    }
+
+    for c in day.rows("ci") {
+        vmins := c.num("vcpuMinutes")
+        if vmins <= 0 { continue }
+        var tags = Json { repo: c.text("repo") }
+        if c.text("workflow") != "" { tags = tags.set("workflow", jsonValue(c.text("workflow"))) }
+        if c.text("runner") != "" { tags = tags.set("runner", jsonValue(c.text("runner"))) }
+        addRow(Json {
+            date,
+            service: serviceCi(),
+            tags,
+            currency: "USD",
+            amount: vmins * computeShare * rates.num("ciVcpuMinute"),
+            usageAmount: vmins,
+            usageUnit: "vCPU-minutes"
+        })
+    }
+
+    var out: Json[] = []
+    for k in rowKeys {
+        row := rowMap.getOr(k, Json {})
+        var next = row.set("amount", jsonValue(roundPlaces(row.num("amount"), 6)))
+        if row.get("usageAmount").kind() == "number" {
+            next = next.set("usageAmount", jsonValue(roundPlaces(row.num("usageAmount"), 3)))
+        }
+        out.push(next)
+    }
+    return out
+}
+
+func hasUsage(day: Json) bool {
+    for b in day.rows("builds") {
+        if b.num("minutes") > 0 || b.num("count") > 0 { return true }
+    }
+    for a in day.rows("actions") {
+        if a.num("billed") > 0 || a.num("elapsed") > 0 { return true }
+    }
+    for s in day.rows("storage") {
+        if s.num("gb") > 0 { return true }
+    }
+    for s in day.rows("sandboxes") {
+        if s.num("minutes") > 0 { return true }
+    }
+    for c in day.rows("ci") {
+        if c.num("vcpuMinutes") > 0 { return true }
+    }
+    return false
+}
+
+export func asCostSetupErrorMessage(errMsg: string) string {
+    if testPattern(" (401|403) |unauthenticated|permission_denied", "i", errMsg) {
+        return "Depot rejected the token while reading usage. Usage needs an organization token (project and pull tokens can't read it). Create one under Organization Settings, API Tokens, and update the account."
+    }
+    return errMsg
+}
+
+export func fetchDepotCostData(
+    transport: Json,
+    httpService: HttpHostServices,
+    rates: Json,
+    cachedProjectIds: Json,
+    dateRange: Json,
+    nowMs: number
+) Json {
+    effNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    todayMs := floor(effNow / dayMs()) * dayMs()
+    fromMs := isoMillis(dateRange.text("fromDate") + "T00:00:00.000Z")
+    rawToMs := isoMillis(dateRange.text("toDate") + "T00:00:00.000Z")
+    if !finite(fromMs) || !finite(rawToMs) {
+        return Json { ok: true, rows: [], error: "" }
+    }
+    toMs := min(rawToMs, todayMs)
+    if toMs < fromMs {
+        return Json { ok: true, rows: [], error: "" }
+    }
+
+    billed := fetchInvoiceCosts(transport, httpService, fromMs, toMs)
+    if !billed.flag("ok") {
+        return Json { ok: false, rows: [], error: asCostSetupErrorMessage(billed.text("error")) }
+    }
+
+    var out: Json[] = []
+    for r in billed.rows("rows") { out.push(r) }
+
+    coveredSet := dict<bool>()
+    for d in billed.rows("coveredDays") {
+        coveredSet.put("" + d.asNum(), true)
+    }
+    feeBilledSet := dict<bool>()
+    for d in billed.rows("feeBilledDays") {
+        feeBilledSet.put("" + d.asNum(), true)
+    }
+
+    cycleStartDay := rates.num("cycleStartDay") > 0 ? rates.num("cycleStartDay") : 1
+    estimatedSet := dict<bool>()
+    var estCount = 0
+    var dCursor = fromMs
+    for dCursor <= toMs {
+        if !coveredSet.has("" + dCursor) {
+            estimatedSet.put("" + dCursor, true)
+            estCount = estCount + 1
+        }
+        dCursor = dCursor + dayMs()
+    }
+    if estCount == 0 {
+        return Json { ok: true, rows: out, error: "" }
+    }
+
+    fetchedSet := dict<bool>()
+    for estKey in estimatedSet.keys() {
+        estDay := parseNumber(estKey)
+        bounds := cycleBounds(estDay, cycleStartDay)
+        var x = bounds.num("startMs")
+        for x <= estDay {
+            fetchedSet.put("" + x, true)
+            x = x + dayMs()
+        }
+    }
+    var unsortedDays: number[] = []
+    for fk in fetchedSet.keys() { unsortedDays.push(parseNumber(fk)) }
+    days := sorted(unsortedDays, (a: number, b: number) => a - b)
+
+    var usages: Json[] = []
+    for d in days {
+        uRes := getUsage(transport, httpService, d, d + dayMs())
+        if !uRes.flag("ok") {
+            return Json { ok: false, rows: [], error: asCostSetupErrorMessage(uRes.text("error")) }
+        }
+        usages.push(normalizeUsage(uRes.get("usage")))
+    }
+
+    var projectIds = Json {}
+    if cachedProjectIds.kind() == "object" {
+        projectIds = cachedProjectIds
+    } else {
+        projRes := listAllPages(
+            transport,
+            httpService,
+            rpcListProjects(),
+            Json {},
+            "projects",
+            250,
+            400,
+            false,
+            neverStop
+        )
+        if !projRes.flag("ok") {
+            if !isPermissionDenied(projRes.text("error")) {
+                return Json { ok: false, rows: [], error: projRes.text("error") }
+            }
+        } else {
+            for p in projRes.rows("items") {
+                projectIds = projectIds.set(p.text("name"), jsonValue(p.text("projectId")))
+            }
+        }
+    }
+
+    activeCycles := dict<bool>()
+    var idx = 0
+    for idx < days.length {
+        if hasUsage(usages[idx]) {
+            cStart := cycleBounds(days[idx], cycleStartDay).num("startMs")
+            activeCycles.put("" + cStart, true)
+        }
+        idx = idx + 1
+    }
+
+    var currentCycleStart = -1
+    var before = Json { builds: 0, actions: 0, compute: 0 }
+    var i = 0
+    for i < days.length {
+        d := days[i]
+        day := usages[i]
+        cStart := cycleBounds(d, cycleStartDay).num("startMs")
+        if cStart != currentCycleStart {
+            currentCycleStart = cStart
+            before = Json { builds: 0, actions: 0, compute: 0 }
+        }
+        cycleDays := cycleLengthDays(d, cycleStartDay)
+        if estimatedSet.has("" + d) {
+            date := substring(isoFromMillis(d), 0, 10)
+            priced := priceDay(date, day, rates, before, cycleDays, projectIds)
+            for row in priced { out.push(row) }
+            if rates.num("planFee") > 0 && activeCycles.has("" + cStart) && !feeBilledSet.has("" + d) {
+                out.push(Json {
+                    date,
+                    service: servicePlan(),
+                    currency: "USD",
+                    amount: roundPlaces(rates.num("planFee") / cycleDays, 6)
+                })
+            }
+        }
+        used := usedInCycle(day)
+        before = Json {
+            builds: before.num("builds") + used.num("builds"),
+            actions: before.num("actions") + used.num("actions"),
+            compute: before.num("compute") + used.num("compute")
+        }
+        i = i + 1
+    }
+
+    return Json { ok: true, rows: out, error: "" }
+}

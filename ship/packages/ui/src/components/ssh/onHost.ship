@@ -1,0 +1,63 @@
+import { jsonValue, readJson } from "std/json"
+import { session } from "std/session"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { commandOnHost, localConnection } from "@infrawrench/ship-providers/live/connect"
+import { createTunnelAccount } from "@infrawrench/ship-providers/live/tunnels"
+import { acceptHost } from "../terminal/model"
+import { hostRequest } from "./transfer"
+
+// Work that needs an SSH host, and may first need somebody to accept the
+// host's key. In the cloud the server does it; for what is kept on this
+// computer the desktop app does.
+
+export struct Asking {
+    // Whether the person accepted the key they were shown.
+    ask: async (question: Json) => bool
+    alive: () => bool
+}
+
+func failed(problem: string) Json { return Json { "error": problem } }
+
+func send(task: string, input: Json, asking: Asking) string {
+    var reply = ""
+    onLine := (line: string) => {
+        if !asking.alive() { return false }
+        question := readJson(line).get("question")
+        if question.present() {
+            _answering := spawn (() => {
+                accepted := asking.ask(question)
+                reply = accepted ? question.text("id") : "reject"
+            })()
+        }
+        return true
+    }
+    onReply := () => {
+        next := reply
+        reply = ""
+        return next
+    }
+    port := session(onLine, onReply)
+    if task == "command" { return commandOnHost(input, port) }
+    if task == "tunnel" { return createTunnelAccount(input, port) }
+    return localConnection(input, port)
+}
+
+// What the desktop app answered, or {error}.
+export func localTask(task: string, input: Json, asking: Asking) Json {
+    said := send(task, input.set("path", jsonValue(localAccountDbPath())), asking)
+    answer := readJson(said)
+    return answer.kind() == "object" ? answer : failed(said == "" ? "Could not complete the request." : said)
+}
+
+// What the server answered, or {error}.
+export func cloudTask(org: string, token: string, path: string, body: Json, seconds: number, asking: Asking) Json {
+    for true {
+        answer := hostRequest(org, token, "POST", path, body, seconds)
+        question := answer.get("question")
+        if !question.present() { return answer.text("error") != "" ? failed(answer.text("error")) : answer.get("data") }
+        if !asking.alive() || !asking.ask(question) { return failed("Host key was not trusted") }
+        saved := readJson(acceptHost(org, token, question.encode()))
+        if saved.text("error") != "" { return failed(saved.text("error")) }
+    }
+    return failed("Could not complete the request.")
+}

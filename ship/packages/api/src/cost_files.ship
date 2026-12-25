@@ -1,0 +1,390 @@
+import { SqlDb } from "std/sql"
+import { jsonValue } from "std/json"
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
+import { contains, indexOf, join, len, replace, split, substring, toLower, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { finite } from "std/math"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { accountPlugin } from "./provider_call"
+import { rowAmountForBasis, rowDimensionValue } from "./cost_rows"
+import { rowsOrLog } from "./found"
+import { dayPlus } from "./ranges"
+
+// Cost rows as files: our own columns, or the FOCUS specification's.
+
+export struct Stamp {
+    exportedAt: string
+    // The last day every account has costs for, or "".
+    watermark: string
+}
+
+export func cellText(value: Json) string {
+    if !value.present() { return "" }
+    text := value.kind() == "boolean" ? (value.asBool() ? "true" : "false") : value.asText()
+    if !testPattern("[\",\\r\\n]", "", text) { return text }
+    return "\"" + replace(text, "\"", "\"\"") + "\""
+}
+
+func fileOf(format: string, columns: string[], rows: Json[]) string {
+    var lines: string[] = []
+    if format != "ndjson" { lines.push(join(columns, ",")) }
+    for row in rows {
+        if format == "ndjson" {
+            var line = Json {}
+            for name in columns { line = line.set(name, row.get(name).exists() ? row.get(name) : jsonValue(null)) }
+            lines.push(line.encode())
+        } else {
+            var cells: string[] = []
+            for name in columns { cells.push(cellText(row.get(name))) }
+            lines.push(join(cells, ","))
+        }
+    }
+    return lines.length > 0 ? join(lines, "\n") + "\n" : ""
+}
+
+export func typeOfFile(format: string) string { return format == "ndjson" ? "application/x-ndjson" : "text/csv; charset=utf-8" }
+
+// ---------------------------------------------------------------------------
+// Our own columns
+// ---------------------------------------------------------------------------
+
+func safeName(prefix: string, key: string) string {
+    var out = prefix
+    for c in split(key, "") { out = out + (testPattern("^[A-Za-z0-9_]$", "", c) ? c : "_") }
+    return out
+}
+
+export func nativeColumns(dimensions: string[], tagKeys: string[], virtualKeys: string[]) string[] {
+    var out: string[] = ["day"]
+    for d in dimensions { if !includes(out, d) { out.push(d) } }
+    for key in tagKeys { if !includes(out, safeName("tag_", key)) { out.push(safeName("tag_", key)) } }
+    for key in virtualKeys { if !includes(out, safeName("vtag_", key)) { out.push(safeName("vtag_", key)) } }
+    for name in ["currency", "amount", "usage_amount", "usage_unit", "exported_at", "collection_watermark"] { out.push(name) }
+    return out
+}
+
+// Rows added together until only the asked-for columns tell them apart.
+export func nativeRows(rows: Json[], dimensions: string[], tagKeys: string[], virtualKeys: string[], basis: string, stamp: Stamp) Json[] {
+    sums := dict<Json>()
+    var order: string[] = []
+    for row in rows {
+        var out = Json { day: row.text("date") }
+        for d in dimensions { out = out.set(d, jsonValue(rowDimensionValue(row, d, ""))) }
+        for key in tagKeys { out = out.set(safeName("tag_", key), jsonValue(row.get("tags").text(key))) }
+        for key in virtualKeys { out = out.set(safeName("vtag_", key), jsonValue(row.get("virtualTags").text(key))) }
+        out = out.set("currency", row.get("currency"))
+        key := out.encode()
+        unit := row.text("usageUnit")
+        if !sums.has(key) {
+            order.push(key)
+            sums.put(key, out.merge(Json { amount: 0, usage_amount: 0, usage_unit: unit, exported_at: stamp.exportedAt, collection_watermark: stamp.watermark }))
+        }
+        sum := sums.getOr(key, Json {})
+        sums.put(key, sum.merge(Json {
+            amount: sum.num("amount") + rowAmountForBasis(row, basis),
+            usage_amount: sum.num("usage_amount") + row.num("usageAmount"),
+            usage_unit: sum.text("usage_unit") == unit ? unit : ""
+        }))
+    }
+    var out: Json[] = []
+    for key in sorted(order, (a: string, b: string) => compareText(a, b)) { out.push(sums.getOr(key, Json {})) }
+    return out
+}
+
+export func nativeFile(format: string, rows: Json[], dimensions: string[], tagKeys: string[], virtualKeys: string[], basis: string, stamp: Stamp) string {
+    return fileOf(format, nativeColumns(dimensions, tagKeys, virtualKeys), nativeRows(rows, dimensions, tagKeys, virtualKeys, basis, stamp))
+}
+
+// ---------------------------------------------------------------------------
+// FOCUS
+// ---------------------------------------------------------------------------
+
+struct Rule {
+    pattern: string
+    category: string
+    subcategory: string
+}
+
+func rule(pattern: string, category: string, subcategory: string) Rule { return Rule { pattern, category, subcategory } }
+
+func genericRules() Rule[] {
+    return [
+        rule("\\bsupport\\b", "Management and Governance", "Support"),
+        rule("\\b(cost|billing|budget)s?\\b", "Management and Governance", "Cost Management"),
+        rule("\\b(monitor\\w*|logs?|logging|metrics?|tracing|observability|telemetry|apm)\\b", "Management and Governance", "Observability"),
+        rule("\\b(backups?|snapshots?|archive)\\b", "Storage", "Backup Storage"),
+        rule("\\b(secrets?|vault|kms|key management)\\b", "Security", "Secret Management"),
+        rule("\\b(firewall|waf|ddos|shield)\\b", "Networking", "Network Security"),
+        rule("\\b(threat|guard\\w*|intrusion|siem)\\b", "Security", "Threat Detection and Response"),
+        rule("\\b(security|compliance|posture)\\b", "Security", "Security Posture Management"),
+        rule("\\b(identity|iam|directory|sso|auth\\w*|users?)\\b", "Identity", "Identity and Access Management"),
+        rule("\\b(llm|generative|gpt|chat|completions?|tokens?|embeddings?|text to speech|speech to text|tts|stt|transcri\\w*|voice)\\b", "AI and Machine Learning", "Generative AI"),
+        rule("\\b(ai|ml|machine learning|inference|models?|training|fine.?tun\\w*)\\b", "AI and Machine Learning", "Machine Learning"),
+        rule("\\b(gpus?)\\b", "Compute", "Virtual Machines"),
+        rule("\\b(warehouse|olap)\\b", "Databases", "Data Warehouses"),
+        rule("\\b(cache|caching|redis|memcached?|valkey)\\b", "Databases", "Caching"),
+        rule("\\b(time.?series)\\b", "Databases", "Time Series Databases"),
+        rule("\\b(nosql|document|mongo\\w*|key.?value)\\b", "Databases", "NoSQL Databases"),
+        rule("\\b(databases?|sql|postgres\\w*|mysql|mariadb|relational)\\b", "Databases", "Relational Databases"),
+        rule("\\b(search)\\b", "Analytics", "Search"),
+        rule("\\b(stream\\w* analytics|kafka)\\b", "Analytics", "Streaming Analytics"),
+        rule("\\b(analytics|etl|data processing|spark|query)\\b", "Analytics", "Data Processing"),
+        rule("\\b(queues?|messag\\w*|pub.?sub|notifications?|events?)\\b", "Integration", "Messaging"),
+        rule("\\b(api gateway|apis?)\\b", "Integration", "API Management"),
+        rule("\\b(workflows?|orchestrat\\w*|scheduler)\\b", "Integration", "Workflow Orchestration"),
+        rule("\\b(e.?mail|sms)\\b", "Business Applications", "Other (Business Applications)"),
+        rule("\\b(registry|registries)\\b", "Developer Tools", "Developer Platforms"),
+        rule("\\b(builds?|ci|cd|pipelines?|deploy\\w*)\\b", "Developer Tools", "Continuous Integration and Deployment"),
+        rule("\\b(repositor\\w*|git)\\b", "Developer Tools", "Source Code Management"),
+        rule("\\b(cdn|content delivery|edge cach\\w*)\\b", "Networking", "Content Delivery"),
+        rule("\\b(dns|domains?|routing)\\b", "Networking", "Network Routing"),
+        rule("\\b(load.?balanc\\w*)\\b", "Networking", "Application Networking"),
+        rule("\\b(vpn|interconnect|peering|nat|gateway|private link|tunnel\\w*)\\b", "Networking", "Network Connectivity"),
+        rule("\\b(network\\w*|bandwidth|egress|ingress|data transfer|traffic|ips?|ipv4|ipv6|vpc)\\b", "Networking", "Network Infrastructure"),
+        rule("\\b(object|buckets?|blob)\\b", "Storage", "Object Storage"),
+        rule("\\b(block|volumes?|disks?)\\b", "Storage", "Block Storage"),
+        rule("\\b(file|files|nfs|smb)\\b", "Storage", "File Storage"),
+        rule("\\b(storage)\\b", "Storage", "Other (Storage)"),
+        rule("\\b(kubernetes|containers?|k8s|pods?|namespaces?)\\b", "Compute", "Containers"),
+        rule("\\b(functions?|serverless|workers?)\\b", "Compute", "Serverless Compute"),
+        rule("\\b(desktops?|workspaces?)\\b", "Compute", "End User Computing"),
+        rule("\\b(virtual machines?|vms?|instances?|servers?|droplets?|compute|cpu|vcpu|hosts?)\\b", "Compute", "Virtual Machines"),
+        rule("\\b(video|images?|media|transcod\\w*|stream\\w*)\\b", "Media", "Other (Media)"),
+        rule("\\b(iot|devices?)\\b", "Internet of Things", "IoT Platforms"),
+        rule("\\b(migrat\\w*)\\b", "Migration", "Other (Migration)"),
+        rule("\\b(hosting|web|sites?|apps?)\\b", "Web", "Application Platforms")
+    ]
+}
+
+func subcategories() Json {
+    return Json {
+        "AI and Machine Learning": ["AI Platforms", "Bots", "Generative AI", "Machine Learning", "Natural Language Processing", "Other (AI and Machine Learning)"],
+        "Analytics": ["Analytics Platforms", "Business Intelligence", "Data Processing", "Search", "Streaming Analytics", "Other (Analytics)"],
+        "Business Applications": ["Productivity and Collaboration", "Other (Business Applications)"],
+        "Compute": ["Containers", "End User Computing", "Quantum Compute", "Serverless Compute", "Virtual Machines", "Other (Compute)"],
+        "Databases": ["Caching", "Data Warehouses", "Ledger Databases", "NoSQL Databases", "Relational Databases", "Time Series Databases", "Other (Databases)"],
+        "Developer Tools": ["Developer Platforms", "Continuous Integration and Deployment", "Development Environments", "Source Code Management", "Quality Assurance", "Other (Developer Tools)"],
+        "Multicloud": ["Multicloud Integration", "Other (Multicloud)"],
+        "Identity": ["Identity and Access Management", "Other (Identity)"],
+        "Integration": ["API Management", "Messaging", "Workflow Orchestration", "Other (Integration)"],
+        "Internet of Things": ["IoT Analytics", "IoT Platforms", "Other (Internet of Things)"],
+        "Management and Governance": ["Architecture", "Compliance", "Cost Management", "Data Governance", "Disaster Recovery", "Endpoint Management", "Observability", "Support", "Other (Management and Governance)"],
+        "Media": ["Content Creation", "Gaming", "Media Streaming", "Mixed Reality", "Other (Media)"],
+        "Migration": ["Data Migration", "Resource Migration", "Other (Migration)"],
+        "Mobile": ["Other (Mobile)"],
+        "Networking": ["Application Networking", "Content Delivery", "Network Connectivity", "Network Infrastructure", "Network Routing", "Network Security", "Other (Networking)"],
+        "Security": ["Secret Management", "Security Posture Management", "Threat Detection and Response", "Other (Security)"],
+        "Storage": ["Backup Storage", "Block Storage", "File Storage", "Object Storage", "Storage Platforms", "Other (Storage)"],
+        "Web": ["Application Platforms", "Other (Web)"],
+        "Other": ["Other (Other)"]
+    }
+}
+
+func validKind(kind: Json) bool {
+    for item in subcategories().rows(kind.text("category")) { if item.asText() == kind.text("subcategory") { return true } }
+    return false
+}
+
+// What FOCUS would call a service: the provider's own answer for it, the
+// provider's answer for everything, or a guess from the words in the name.
+export func focusService(service: string, declared: Json) Json {
+    lower := toLower(service)
+    for item in declared.rows("services") {
+        if item.text("match") != "" && contains(lower, toLower(item.text("match"))) && validKind(item) { return Json { category: item.text("category"), subcategory: item.text("subcategory") } }
+    }
+    if validKind(declared.get("default")) { return declared.get("default") }
+    name := replace(replace(replace(lower, "_", " "), "-", " "), "/", " ")
+    if trim(name) != "" {
+        for r in genericRules() { if testPattern(r.pattern, "", name) { return Json { category: r.category, subcategory: r.subcategory } } }
+    }
+    return Json { category: "Other", subcategory: "Other (Other)" }
+}
+
+func focusColumns(version: string) string[] {
+    var out: string[] = []
+    for name in [
+        "BilledCost", "BillingAccountId", "BillingAccountName", "BillingCurrency", "BillingPeriodEnd", "BillingPeriodStart", "ChargeCategory", "ChargeClass", "ChargeDescription", "ChargeFrequency", "ChargePeriodEnd", "ChargePeriodStart", "CommitmentDiscountCategory", "CommitmentDiscountId", "CommitmentDiscountName", "CommitmentDiscountStatus", "CommitmentDiscountType", "ContractedCost", "EffectiveCost", "HostProviderName", "InvoiceIssuerName", "ListCost", "PricingQuantity", "PricingUnit", "ProviderName", "PublisherName", "RegionId", "RegionName", "ResourceId", "ResourceName", "ServiceCategory", "ServiceName", "ServiceProviderName", "ServiceSubcategory", "Tags"
+    ] {
+        if version == "1.3" || (name != "ProviderName" && name != "PublisherName") { out.push(name) }
+    }
+    for name in [
+        "x_InfrawrenchProviderId", "x_InfrawrenchChargeType", "x_UsageQuantity", "x_UsageUnit", "x_ResourceType", "x_CostEstimated", "x_ExportedAt", "x_CollectionWatermark"
+    ] { out.push(name) }
+    return out
+}
+
+struct Lookups {
+    plugins: Dict<Json>
+    accounts: Dict<string>
+    commitments: Dict<Json>
+    resources: Dict<Json>
+}
+
+func pluginInfo(services: ApiServices, id: string) Json {
+    if id == "workflow" { return Json { name: "Workflow" } }
+    if id == "external" { return Json { name: "External" } }
+    return match accountPlugin(services, id) {
+        plugin: Plugin => {
+            var types = Json {}
+            for t in plugin.resourceTypes { types = types.set(t.text("id"), t.get("displayName")) }
+            return Json { name: plugin.manifest.text("displayName"), focus: plugin.manifest.get("costs").get("focus"), estimated: plugin.manifest.get("costs").flag("estimated"), types }
+        },
+        _ => Json {},
+    }
+}
+
+func lookupsOf(services: ApiServices, orgId: string) Lookups {
+    args := [jsonValue(orgId)]
+    out := Lookups { plugins: dict<Json>(), accounts: dict<string>(), commitments: dict<Json>(), resources: dict<Json>() }
+    for row in rowsOrLog(services.db, "FOCUS accounts", "SELECT id, display_name FROM accounts WHERE organization_id = $1", args) { out.accounts.put(row.text("id"), row.text("display_name")) }
+    for row in rowsOrLog(services.db, "FOCUS commitments", "SELECT commitment_id, kind, description FROM account_commitments WHERE organization_id = $1", args) { out.commitments.put(row.text("commitment_id"), row) }
+    for row in rowsOrLog(services.db, "FOCUS resources", "SELECT account_id, plugin_id, external_id, display_name, resource_type_id FROM resources WHERE organization_id = $1 AND external_id IS NOT NULL", args) { out.resources.put(row.text("account_id") + " " + row.text("external_id"), row) }
+    return out
+}
+
+func categoryOf(charge: string) string {
+    if charge == "usage" || charge == "commitment_covered_usage" || charge == "commitment_discount" { return "Usage" }
+    if charge == "commitment_fee" || charge == "support" { return "Purchase" }
+    if charge == "tax" { return "Tax" }
+    return charge == "credit" || charge == "refund" ? "Credit" : "Adjustment"
+}
+
+func chargeWords(charge: string) string {
+    if charge == "commitment_covered_usage" { return "usage covered by a commitment" }
+    if charge == "commitment_fee" { return "commitment fee" }
+    if charge == "commitment_discount" { return "commitment discount" }
+    if charge == "other" { return "charge" }
+    return includes(["credit", "tax", "refund", "adjustment", "support"], charge) ? charge : "usage"
+}
+
+// FOCUS writes exponents as E, and JavaScript as e+.
+func focusNumber(n: number) Json {
+    text := "" + n
+    if !finite(n) { return jsonValue(0) }
+    if indexOf(text, "e") < 0 { return jsonValue(n) }
+    return jsonValue(replace(replace(text, "e+", "E"), "e-", "E-"))
+}
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func focusRow(services: ApiServices, seen: Lookups, row: Json, billed: number, amortized: number, usage: number, unit: string, stamp: Stamp, version: string) Json {
+    charge := row.text("chargeType") != "" ? row.text("chargeType") : "usage"
+    category := categoryOf(charge)
+    pluginId := row.text("pluginId")
+    if !seen.plugins.has(pluginId) { seen.plugins.put(pluginId, pluginInfo(services, pluginId)) }
+    plugin := seen.plugins.getOr(pluginId, Json {})
+    var provider = pluginId == "external" ? row.get("tags").text("infrawrench:source") : ""
+    for other in [plugin.text("name"), pluginId, "Unknown"] { if provider == "" { provider = other } }
+    service := row.text("service") != "" ? row.text("service") : provider
+    kind := focusService(service, plugin.get("focus"))
+    asBilled := category == "Credit" || category == "Adjustment" || (category == "Tax" && version != "1.3")
+    effective := asBilled ? billed : amortized
+    list := category == "Usage" ? effective : billed
+    day := row.text("date")
+    monthStart := substring(day, 0, 7) + "-01"
+    monthEnd := substring(dayPlus(monthStart, 32), 0, 7) + "-01"
+    account := row.text("accountId")
+    commitmentId := row.text("commitmentId")
+    commitment := seen.commitments.getOr(commitmentId, Json {})
+    spend := commitment.text("kind") != "" ? commitment.text("kind") == "savings_plan" : testPattern("savings.?plan", "i", commitmentId)
+    labels := Json { reservation: "Reservation", savings_plan: "Savings Plan", committed_use: "Committed Use Discount" }
+    kindLabel := labels.text(commitment.text("kind")) != "" ? labels.text(commitment.text("kind")) : commitment.text("kind")
+    resourceId := row.text("resourceId") != "" ? row.text("resourceId") : (category == "Purchase" ? commitmentId : "")
+    resource := seen.resources.getOr(account + " " + resourceId, Json {})
+    var accountName = seen.accounts.getOr(account, "")
+    if accountName == "" && indexOf(account, "external:") == 0 { accountName = substring(account, 9, len(account)) }
+    tags := row.get("tags")
+    return Json {
+        BilledCost: focusNumber(billed),
+        BillingAccountId: account,
+        BillingAccountName: orNull(accountName),
+        BillingCurrency: row.text("currency"),
+        BillingPeriodEnd: monthEnd + "T00:00:00Z",
+        BillingPeriodStart: monthStart + "T00:00:00Z",
+        ChargeCategory: category,
+        ChargeClass: jsonValue(null),
+        ChargeDescription: service + " " + chargeWords(charge),
+        ChargeFrequency: category == "Usage" ? "Usage-Based" : (category == "Purchase" ? "Recurring" : "One-Time"),
+        ChargePeriodEnd: dayPlus(day, 1) + "T00:00:00Z",
+        ChargePeriodStart: day + "T00:00:00Z",
+        CommitmentDiscountCategory: commitmentId != "" ? jsonValue(spend ? "Spend" : "Usage") : jsonValue(null),
+        CommitmentDiscountId: orNull(commitmentId),
+        CommitmentDiscountName: orNull(commitment.text("description")),
+        CommitmentDiscountStatus: commitmentId != "" && category == "Usage" ? jsonValue("Used") : jsonValue(null),
+        CommitmentDiscountType: commitmentId == "" ? jsonValue(null) : jsonValue(kindLabel != "" ? kindLabel : (spend ? "Savings Plan" : "Reservation")),
+        ContractedCost: focusNumber(list),
+        EffectiveCost: focusNumber(effective),
+        HostProviderName: provider,
+        InvoiceIssuerName: provider,
+        ListCost: focusNumber(list),
+        PricingQuantity: jsonValue(null),
+        PricingUnit: jsonValue(null),
+        ProviderName: provider,
+        PublisherName: provider,
+        RegionId: orNull(row.text("region")),
+        RegionName: orNull(row.text("region")),
+        ResourceId: orNull(resourceId),
+        ResourceName: resource.text("display_name") != resourceId ? orNull(resource.text("display_name")) : jsonValue(null),
+        ServiceCategory: kind.text("category"),
+        ServiceName: service,
+        ServiceProviderName: provider,
+        ServiceSubcategory: kind.text("subcategory"),
+        Tags: tags.keys().length > 0 ? jsonValue(tags.encode()) : jsonValue(null),
+        x_InfrawrenchProviderId: pluginId,
+        x_InfrawrenchChargeType: charge,
+        x_UsageQuantity: usage != 0 ? focusNumber(usage) : jsonValue(null),
+        x_UsageUnit: usage != 0 ? orNull(unit) : jsonValue(null),
+        x_ResourceType: orNull(plugin.get("types").text(resource.text("resource_type_id"))),
+        x_CostEstimated: plugin.flag("estimated"),
+        x_ExportedAt: stamp.exportedAt,
+        x_CollectionWatermark: orNull(stamp.watermark)
+    }
+}
+
+struct Line {
+    row: Json
+    billed: number
+    effective: number
+    usage: number
+    unit: string
+}
+
+export func focusFile(services: ApiServices, orgId: string, format: string, rows: Json[], stamp: Stamp, version: string) string {
+    lines := dict<Line>()
+    var order: string[] = []
+    for row in rows {
+        // Rows that only differ by unit are one charge.
+        var key = ""
+        for name in ["date", "accountId", "pluginId", "service", "region", "resourceId", "currency", "chargeType", "commitmentId"] { key = key + jsonValue(row.text(name)).encode() }
+        key = key + row.get("tags").encode()
+        fresh := Line { row, billed: 0, effective: 0, usage: 0, unit: row.text("usageUnit") }
+        if !lines.has(key) { order.push(key) }
+        line := lines.getOr(key, fresh)
+        lines.put(key, Line {
+            row: line.row,
+            billed: line.billed + row.num("amount"),
+            effective: line.effective + rowAmountForBasis(row, "amortized"),
+            usage: line.usage + row.num("usageAmount"),
+            unit: line.unit == row.text("usageUnit") ? line.unit : ""
+        })
+    }
+    seen := lookupsOf(services, orgId)
+    var out: Json[] = []
+    empty := Line { row: Json {}, billed: 0, effective: 0, usage: 0, unit: "" }
+    for key in sorted(order, (a: string, b: string) => compareText(a, b)) {
+        line := lines.getOr(key, empty)
+        out.push(focusRow(services, seen, line.row, line.billed, line.effective, line.usage, line.unit, stamp, version))
+    }
+    return fileOf(format, focusColumns(version), out)
+}
+
+// The last day that every account's costs have reached.
+export func watermarkOf(db: SqlDb, orgId: string) string {
+    var out = ""
+    for row in rowsOrLog(db, "Cost coverage", "SELECT account_id, CAST(MAX(day) AS TEXT) AS last FROM cost_daily WHERE organization_id = $1 GROUP BY account_id", [jsonValue(orgId)]) {
+        day := substring(row.text("last"), 0, 10)
+        if day != "" && (out == "" || day < out) { out = day }
+    }
+    return out
+}

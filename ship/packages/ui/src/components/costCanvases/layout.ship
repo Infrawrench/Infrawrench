@@ -1,0 +1,285 @@
+import { indexBy, readJson } from "std/json"
+import { dateText } from "std/intl"
+import { isoMillis } from "std/time"
+import { map, range } from "std/collections"
+import { join } from "std/str"
+import { changedBlocks, canvasDraft, pendingCanvas, updateCanvas } from "./edits"
+import { displayBlock } from "./presentation"
+
+func layoutRow(cells: Json[]) Json {
+    kpis := cells[0].text("kind") == "kpi"
+    padding := range(1,kpis ? 5-cells.length : 1)
+    return Json { kpis, cells, padding }
+}
+
+func canvasView(canvas: Json, result: Json, proposal: Json, locale: string) Json {
+    if result.text("canvasId") != "" && result.text("canvasId") != canvas.text("id") {
+        return Json { error: "This query belongs to a different canvas." }
+    }
+    current := canvas.get("spec").rows("blocks")
+    blocks := proposal.get("spec").present() ? proposal.get("spec").rows("blocks") : current
+    changed := proposal.present() ? changedBlocks(current,blocks) : Json {}
+    byId := indexBy(result.rows("blocks"),"id")
+    var rows: Json[] = []
+    var group: Json[] = []
+    for i, block := range blocks {
+        id := block.text("id")
+        kind := block.text("kind")
+        if kind != "kpi" && group.length > 0 { rows.push(layoutRow(group.drain())) }
+        metadata := Json { id, kind, title: block.text("title"), first: i == 0, last: i == blocks.length-1, changed: changed.flag(id) }
+        group.push(metadata.merge(displayBlock(block,byId.get(id),locale)))
+        if kind != "kpi" || group.length == 4 { rows.push(layoutRow(group.drain())) }
+    }
+    if group.length > 0 { rows.push(layoutRow(group)) }
+    refreshed := result.text("ranAt") == "" ? "" : dateText(isoMillis(result.text("ranAt")),"instant",locale,"")
+    placements := map(canvas.rows("placements"),(item: Json) => item.text("dashboardName"))
+    return Json { rows, refreshed, placements: join(placements,", ") }
+}
+
+export func renderCanvas(mode: string, raw: string, locale: string) string {
+    input := readJson(raw)
+    if mode == "view" { return canvasView(input.get("canvas"),input.get("result"),input.get("proposal"),locale).encode() }
+    if mode == "draft" { return canvasDraft(input.text("prompt")).encode() }
+    if mode == "save" { return updateCanvas(input).encode() }
+    if mode == "proposal" { return Json { proposal: pendingCanvas(input.text("id"),input.rows("pendingActions")) }.encode() }
+    return Json { error: "Unknown canvas request." }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { contains, padStart } from "std/str"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func kpiMetric() Json {
+        return Json {
+            type: "spend",
+            dateRange: Json { kind: "absolute", to: "2026-12-07", from: "2026-12-01" },
+            filters: [],
+        }
+    }
+
+    func sampleCanvas() Json {
+        return Json {
+            id: "board",
+            name: "Cloud spend overview",
+            description: "Weekly cost review across providers",
+            spec: Json {
+                version: 1,
+                blocks: [
+                    Json { id: "intro", kind: "text", text: "**Cloud operations** · December review" },
+                    Json { id: "spend0", kind: "kpi", title: "Provider spend", metric: kpiMetric(), comparePreviousPeriod: true },
+                    Json { id: "spend1", kind: "kpi", title: "Production", metric: kpiMetric(), comparePreviousPeriod: true },
+                    Json { id: "spend2", kind: "kpi", title: "Storage", metric: kpiMetric(), comparePreviousPeriod: true },
+                    Json { id: "spend3", kind: "kpi", title: "Delivery", metric: kpiMetric(), comparePreviousPeriod: true },
+                    Json {
+                        id: "breakdown",
+                        kind: "table",
+                        title: "Provider breakdown",
+                        query: Json {
+                            dateRange: Json { kind: "absolute", to: "2026-12-07", from: "2026-12-01" },
+                            filters: [],
+                            binning: "daily",
+                            groupBy: "provider",
+                            topN: 10,
+                        },
+                    },
+                    Json {
+                        id: "trend",
+                        kind: "chart",
+                        title: "Cloud spend by provider",
+                        config: Json {
+                            version: 1,
+                            chartType: "stacked_bar",
+                            binning: "daily",
+                            dateRange: Json { kind: "absolute", to: "2026-12-07", from: "2026-12-01" },
+                            groupBy: "provider",
+                            filters: [],
+                            topN: 5,
+                            comparePreviousPeriod: true,
+                            showForecast: false,
+                        },
+                    },
+                    Json { id: "alerts", kind: "anomalies", title: "Anomalies", days: 30, limit: 10 },
+                    Json { id: "budgets", kind: "budgets", title: "Budgets" },
+                ],
+            },
+            prompt: null,
+            conversationId: "example",
+            createdByUserId: null,
+            createdAt: "2026-12-15T10:00:00Z",
+            updatedAt: "2026-12-15T10:00:00Z",
+            placements: [],
+        }
+    }
+
+    func sampleResult() Json {
+        return Json {
+            canvasId: "board",
+            name: "Cloud spend overview",
+            ranAt: "2026-12-15T10:00:00Z",
+            displayCurrency: "USD",
+            blocks: [
+                Json { id: "intro", kind: "text", text: "**Cloud operations** · December review" },
+                Json { id: "spend0", kind: "kpi", kpi: Json { unit: "money", value: 750.4, currency: "USD", changePercent: 17.5, from: "2026-12-01", to: "2026-12-07" } },
+                Json { id: "spend1", kind: "kpi", kpi: Json { unit: "money", value: 350, currency: "USD", changePercent: -24, from: "2026-12-01", to: "2026-12-07" } },
+                Json { id: "spend2", kind: "kpi", kpi: Json { unit: "money", value: 100.4, currency: "USD", changePercent: 0, from: "2026-12-01", to: "2026-12-07" } },
+                Json { id: "spend3", kind: "kpi", kpi: Json { unit: "money", value: 300, currency: "USD", changePercent: 7.5, from: "2026-12-01", to: "2026-12-07" } },
+                Json {
+                    id: "breakdown",
+                    kind: "table",
+                    table: Json {
+                        currency: "USD",
+                        from: "2026-12-01",
+                        to: "2026-12-07",
+                        columns: ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07"],
+                        otherCurrencies: ["GBP", "EUR"],
+                        rows: [
+                            Json { key: "aws", label: "AWS", values: [80, 50, 105, 75, 35, 30, 25.4], total: 400.4 },
+                            Json { key: "gcp", label: "Google Cloud", values: [40, 50, 60, 45, 55, 40, 60], total: 350 },
+                        ],
+                    },
+                },
+                Json { id: "alerts", kind: "anomalies", withheld: false, anomalies: [] },
+                Json { id: "budgets", kind: "budgets", budgets: [], missing: [] },
+            ],
+        }
+    }
+
+    func runModel(mode: string, extra: Json) Json {
+        payload := Json { canvas: sampleCanvas(), result: sampleResult() }.merge(extra)
+        return readJson(renderCanvas(mode, payload.encode(), "en-GB"))
+    }
+
+    [test]
+    func block_layout_is_by_id_and_missing_or_failed_queries_do_not_shift_later_cells() {
+        res := sampleResult()
+        blocks := res.rows("blocks")
+        var reordered: Json[] = [blocks[0].set("error", "Missing text")]
+        var idx = blocks.length - 1
+        for idx >= 2 {
+            reordered.push(blocks[idx])
+            idx = idx - 1
+        }
+        view := runModel("view", Json { result: res.set("blocks", reordered) })
+        rows := view.rows("rows")
+        assertEq(rows[0].rows("cells")[0].text("error"), "Missing text")
+        var kpiIds: string[] = []
+        for cell in rows[1].rows("cells") {
+            kpiIds.push(cell.text("id"))
+        }
+        assertEq(kpiIds, ["spend0", "spend1", "spend2", "spend3"])
+        assertEq(rows[1].rows("cells")[0].flag("loading"), true)
+        assertEq(rows[1].rows("cells")[1].text("change"), "-24.0%")
+        assertEq(rows[2].rows("cells")[0].text("other"), "GBP, EUR")
+        assertEq(rows[3].rows("cells")[0].get("config").text("chartType"), "stacked_bar")
+        wrongCanvas := runModel("view", Json { result: res.set("canvasId", "other") })
+        assertContains(wrongCanvas.text("error"), "different canvas")
+    }
+
+    [test]
+    func scoped_readers_do_not_get_anomaly_rows_even_if_present_on_withheld_response() {
+        res := sampleResult()
+        blocks := [
+            Json {
+                id: "alerts",
+                kind: "anomalies",
+                withheld: true,
+                anomalies: [Json { dimensionKey: "hidden" }],
+            },
+        ]
+        view := runModel("view", Json { result: res.set("blocks", blocks) })
+        assertEq(view.rows("rows")[4].rows("cells")[0].flag("withheld"), true)
+        assert(!contains(view.encode(), "hidden"))
+    }
+
+    [test]
+    func canvas_editor_validates_changes_preserves_metadata_and_never_saves_partial_spec() {
+        canvas := sampleCanvas()
+        assert(runModel("save", Json { action: "up", block: "intro" }).text("error") != "")
+        assert(runModel("save", Json { action: "remove", block: "old-id" }).text("error") != "")
+        assert(runModel("save", Json { action: "chart", block: "intro", name: "Test", config: Json {} }).text("error") != "")
+        assert(runModel("save", Json { action: "rename", block: "", name: "    " }).text("error") != "")
+
+        next := runModel("save", Json { action: "down", block: "intro" })
+        assertEq(next.get("spec").rows("blocks")[1].text("id"), "intro")
+        assertEq(next.text("description"), canvas.text("description"))
+        assertEq(next.get("spec").rows("blocks").length, canvas.get("spec").rows("blocks").length)
+        assertEq(canvas.get("spec").rows("blocks")[0].text("id"), "intro")
+
+        tooLong := padStart("", 4001, "q")
+        assert(runModel("draft", Json { prompt: tooLong }).text("error") != "")
+    }
+
+    [test]
+    func only_pending_writes_to_this_canvas_can_be_previewed() {
+        spec := Json { version: 1, blocks: [Json { kind: "text", id: "intro", text: "Update" }] }
+        proposal := Json {
+            status: "pending",
+            id: "write",
+            toolName: "write_cost_canvas",
+            toolInput: Json { canvasId: "board", name: "Draft", spec },
+        }
+        otherProposal := proposal.set("id", "other").set("toolInput", Json { canvasId: "other", spec })
+        oldProposal := proposal.set("status", "executed").set("id", "old")
+
+        found := runModel("proposal", Json {
+            id: "board",
+            pendingActions: [oldProposal, otherProposal, proposal],
+        }).get("proposal")
+        assertEq(found.text("pendingId"), "write")
+
+        view := runModel("view", Json {
+            proposal: found,
+            result: Json { canvasId: null, blocks: spec.rows("blocks") },
+        })
+        assertEq(view.rows("rows").length, 1)
+        assertEq(view.rows("rows")[0].rows("cells")[0].flag("changed"), true)
+        assertEq(view.rows("rows")[0].rows("cells")[0].text("text"), "Update")
+    }
+
+    [test]
+    func preview_distinguishes_inserted_edited_removed_and_reordered_blocks() {
+        canvas := sampleCanvas()
+        makeBlock := (id: string, edited: bool) => Json {
+            id,
+            kind: "kpi",
+            title: id,
+            config: edited ? Json { b: 2, a: 3 } : Json { a: 1, b: 2 },
+        }
+        var before: Json[] = []
+        for id in ["a", "b", "c", "d", "e"] {
+            before.push(makeBlock(id, false))
+        }
+
+        changedIds := (ids: string[], editId: string) => {
+            var blocks: Json[] = []
+            for id in ids {
+                blocks.push(Json {
+                    id,
+                    kind: "kpi",
+                    title: id,
+                    config: Json { b: 2, a: id == editId ? 3 : 1 },
+                })
+            }
+            view := runModel("view", Json {
+                canvas: canvas.set("spec", Json { version: 1, blocks: before }),
+                proposal: Json { name: "new", spec: Json { version: 1, blocks } },
+                result: jsonValue(null),
+            })
+            var out: string[] = []
+            for row in view.rows("rows") {
+                for cell in row.rows("cells") {
+                    if cell.flag("changed") { out.push(cell.text("id")) }
+                }
+            }
+            return out
+        }
+
+        var emptyIds: string[] = []
+        assertEq(changedIds(["x", "a", "b", "e"], ""), ["x"])
+        assertEq(changedIds(["b", "c", "a", "d", "e"], ""), ["a"])
+        assertEq(changedIds(["e", "b", "c", "d", "x"], "b"), ["e", "b", "x"])
+        assertEq(changedIds(emptyIds, ""), emptyIds)
+    }
+}

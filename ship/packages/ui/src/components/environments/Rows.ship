@@ -1,0 +1,84 @@
+import { jsonField, jsonSubArray } from "std/json"
+
+func StatusIcon(status: string, reason: string) {
+    return <icon name="triangle-alert" ariaLabel={reason} title={reason} class={"size-3 shrink-0 " + (status == "failed" ? "text-danger" : "text-warning")} />
+}
+
+export func Instances(rows: string[], expanded: string, busy: bool, edit: bool, destroy: bool,
+    toggle: (id: string) => void, open: (row: string) => void, action: (op: string, row: string) => void) {
+    if rows.length == 0 {
+        return <p class="text-sm text-on-surface-faint whitespace-normal">No environments yet. Capture a template below, then stamp one out.</p>
+    }
+    return (
+        <div class="flex flex-col gap-2" role="list">
+            {rows.map((row) => (
+                <div role="listitem" class="rounded-xl border border-border bg-surface-raised px-4 py-3 flex flex-col shrink-0 shadow-card">
+                    <div class="flex items-center gap-3">
+                        <button class="min-w-0 flex-1 text-left flex flex-col items-start" ariaExpanded={expanded == jsonField(row,"id")}
+                            onClick={() => { toggle(jsonField(row,"id")) }}>
+                            <div class="flex items-center gap-2">
+                                {jsonField(row,"status") == "partial" || jsonField(row,"status") == "failed" ? (
+                                    <StatusIcon status={jsonField(row,"status")} reason={jsonField(row,"statusLabel")} />
+                                ) : null}
+                                <span class="truncate text-sm font-medium">{jsonField(row,"name")}</span>
+                                <span class="text-xs text-on-surface-faint">{"from " + jsonField(row,"templateName")}</span>
+                                {jsonField(row,"status") == "partial" ? (<span class="text-xs text-warning">partially created</span>) : null}
+                            </div>
+                            <span class="truncate text-xs text-on-surface-secondary">{jsonField(row,"summary")}</span>
+                        </button>
+                        {jsonField(row,"live") == "true" ? (
+                            destroy ? (
+                                <button class="rounded-lg px-2 py-1 text-xs text-danger hover:bg-surface-sunken disabled:opacity-50" disabled={busy}
+                                    onClick={() => { action("teardown",row) }}>Tear down</button>
+                            ) : null
+                        ) : edit ? (
+                            <button class="rounded-lg px-2 py-1 text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50" disabled={busy}
+                                onClick={() => { action("forget",row) }}>Forget</button>
+                        ) : null}
+                    </div>
+                    {jsonField(row,"error") != "" ? (<p class="mt-2 text-xs text-warning whitespace-normal">{jsonField(row,"error")}</p>) : null}
+                    {expanded == jsonField(row,"id") ? (
+                        <div class="mt-3 flex flex-col gap-1 border-t border-border pt-3">
+                            {jsonSubArray(row,"members").map((member) => (
+                                <div class="flex items-center gap-2 text-xs">
+                                    <span class="text-on-surface-faint">{jsonField(member,"status")}</span>
+                                    {jsonField(member,"resourceId") != "" ? (
+                                        <button class="underline hover:text-info" onClick={() => { open(member) }}>{jsonField(member,"displayName")}</button>
+                                    ) : (<span>{jsonField(member,"displayName")}</span>)}
+                                    <span class="text-on-surface-faint">{jsonField(member,"pluginId") + "/" + jsonField(member,"resourceTypeId")}</span>
+                                    {jsonField(member,"error") != "" ? (<span class="text-danger whitespace-normal">{jsonField(member,"error")}</span>) : null}
+                                </div>
+                            ))}
+                        </div>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func Templates(rows: string[], busy: bool, edit: bool, destroy: bool, action: (op: string,row: string) => void) {
+    if rows.length == 0 {
+        return <p class="text-sm text-on-surface-faint whitespace-normal">No templates yet. Capture one from an account you already have running.</p>
+    }
+    return (
+        <div class="flex flex-col gap-2" role="list">
+            {rows.map((row) => (
+                <div role="listitem" class="flex items-center gap-3 rounded-xl border border-border bg-surface-raised px-4 py-3 shadow-card">
+                    <div class="min-w-0 flex-1 flex flex-col">
+                        <span class="truncate text-sm font-medium">{jsonField(row,"name")}</span>
+                        <span class="truncate text-xs text-on-surface-secondary">{jsonField(row,"summary")}</span>
+                    </div>
+                    {edit ? (
+                        <div class="flex shrink-0 items-center gap-1.5">
+                            {destroy ? (<button class="rounded-lg bg-surface-sunken px-2.5 py-1 text-xs hover:bg-surface" disabled={busy}
+                                onClick={() => { action("stamp",row) }}>Stamp out</button>) : null}
+                            <button class="rounded-lg px-2 py-1 text-xs text-danger hover:bg-surface-sunken disabled:opacity-50" disabled={busy}
+                                onClick={() => { action("delete",row) }}>Delete</button>
+                        </div>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}

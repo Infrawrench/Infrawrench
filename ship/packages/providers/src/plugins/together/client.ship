@@ -1,0 +1,1941 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import {
+    trim, split, join, len, substring, contains, toUpper
+} from "std/str"
+import { min, max, finite, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes, reversed, sorted } from "std/collections"
+import {
+    buildMultipartBody, externalIdOf, formatBytes, listTruncatedError,
+    pathEncode, requireListPage, withAiCostTags
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    apiBase, createTogetherContext, deploymentPath, endpointPath,
+    refusedTheWrite, routeHasGone, tgDelete, tgDmiGetAll, tgGet,
+    tgPatch, tgPost, tgPut, tgUndocumented, v1EndpointsClosedCode, vendorName
+} from "./api"
+import {
+    analyticsGranularity, analyticsSeriesMeta, buildClusterCreateBody,
+    checkMultipleOf8, clusterGpuTypes, costRowFor, costRowKey, decimalVal,
+    defaultTtsModel, defaultTtsVoice, deploymentFormFields, extensionForMime,
+    fallbackVoices, formatEndpointEvent, formatMs, formatNumber, formatPercent,
+    gpuTypeLabel, hardwareFromInstanceType, idleTimeout, isSpeechModel,
+    isTtsModel, mapBatchStatus, mapClusterStatus, mapEndpointState,
+    mapEvaluationStatus, mapFineTuneStatus, mapVolumeStatus, mergedSplit,
+    modelFromCatalogue, monthsInRange, newDeploymentBody, parseWeight,
+    profileOptionsOf, replicaBound, replicasReversedMsg, speechModelIds,
+    sttModel, titleCase, toInt, ttsModels, typedWeights
+} from "./helpers"
+import {
+    mapBatch, mapCluster, mapEndpoint, mapEvaluation, mapFile, mapFineTune,
+    mapHardware, mapManagedEndpoint, mapModel, mapVolume
+} from "./mappers"
+import { renderTogetherDetail, renderTogetherSidebar } from "./render"
+
+func noIdentityMsg() string {
+    return "Together plugin: this API key names no project or organization, so its managed endpoints cannot be read"
+}
+
+func evaluationsFirstAsk() number { return 100 }
+func evaluationsMost() number { return 10000 }
+func maxBillingPages() number { return 50 }
+
+func parseFormArg(raw: Json) Json {
+    if raw.kind() == "string" {
+        parsed := readJson(raw.asText())
+        if parsed.kind() == "object" {
+            var out = Json {}
+            for k in parsed.keys() {
+                v := parsed.get(k)
+                out = out.set(k, jsonValue(v.present() ? v.asText() : ""))
+            }
+            return out
+        }
+    }
+    if raw.kind() == "object" {
+        var out = Json {}
+        for k in raw.keys() {
+            v := raw.get(k)
+            out = out.set(k, jsonValue(v.present() ? v.asText() : ""))
+        }
+        return out
+    }
+    return Json {}
+}
+
+func regionFieldConfig(regions: Json[], filterByGpu: bool) Json {
+    if regions.length == 0 {
+        return Json {
+            key: "region",
+            label: "Region",
+            kind: "text",
+            required: true,
+            description: "Together could not list regions just now; type one, e.g. us-central-8."
+        }
+    }
+    var regOpts: Json[] = []
+    for reg in regions {
+        rName := reg.text("name")
+        var opt = Json { id: rName, label: rName }
+        if filterByGpu && reg.rows("supported_instance_types").length > 0 {
+            opt = opt.set("availableFor", reg.get("supported_instance_types"))
+        }
+        regOpts.push(opt)
+    }
+    var out = Json {
+        key: "region",
+        label: "Region",
+        kind: "region-picker",
+        required: true,
+        regions: regOpts
+    }
+    if filterByGpu { out = out.set("filterByFieldKey", jsonValue("gpu_type")) }
+    if regions[0].text("name") != "" { out = out.set("defaultValue", jsonValue(regions[0].text("name"))) }
+    return out
+}
+
+export func createTogetherClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    ctx := createTogetherContext(apiKey, caCert)
+    stateCache := dict<Json>()
+
+    // -----------------------------------------------------------------------
+    // Identity & DMI helpers
+    // -----------------------------------------------------------------------
+
+    whoami := () => {
+        if stateCache.has("whoami") {
+            return Json { ok: true, identity: stateCache.getOr("whoami", Json {}), error: "" }
+        }
+        var res = tgGet(ctx, http, "/v3/whoami", Json {})
+        if !res.flag("ok") {
+            st := res.num("status")
+            if !routeHasGone(st) && st != 403 {
+                return Json { ok: false, identity: Json {}, error: res.text("error") }
+            }
+            res = tgUndocumented(ctx, http, "GET", "/whoami", jsonValue(null))
+            if !res.flag("ok") {
+                return Json { ok: false, identity: Json {}, error: res.text("error") }
+            }
+        }
+        body := res.get("body")
+        projectId := body.get("project").text("id") != "" ? body.get("project").text("id") : body.text("project_id")
+        organizationId := body.get("organization").text("id") != "" ? body.get("organization").text("id") : body.text("organization_id")
+        identity := Json { projectId, organizationId }
+        stateCache.put("whoami", identity)
+        return Json { ok: true, identity, error: "" }
+    }
+
+    organizationEndpoints := (organizationId: string) => {
+        return tgDmiGetAll(ctx, http, "/v2/organizations/" + pathEncode(organizationId) + "/endpoints", "data", Json {}, 100, 100, false)
+    }
+
+    projectOf := (endpointId: string) => {
+        wRes := whoami()
+        if !wRes.flag("ok") { return Json { ok: false, projectId: "", error: wRes.text("error") } }
+        ident := wRes.get("identity")
+        if ident.text("projectId") != "" {
+            return Json { ok: true, projectId: ident.text("projectId"), error: "" }
+        }
+        orgId := ident.text("organizationId")
+        if orgId == "" { return Json { ok: false, projectId: "", error: noIdentityMsg() } }
+        epsRes := organizationEndpoints(orgId)
+        if !epsRes.flag("ok") { return Json { ok: false, projectId: "", error: epsRes.text("error") } }
+        for ep in epsRes.rows("items") {
+            if ep.text("id") == endpointId && ep.text("projectId") != "" {
+                return Json { ok: true, projectId: ep.text("projectId"), error: "" }
+            }
+        }
+        return Json { ok: false, projectId: "", error: "Together plugin: the organization does not list endpoint " + endpointId }
+    }
+
+    projectForCreate := () => {
+        wRes := whoami()
+        if !wRes.flag("ok") { return Json { ok: false, projectId: "", error: wRes.text("error") } }
+        pid := wRes.get("identity").text("projectId")
+        if pid != "" { return Json { ok: true, projectId: pid, error: "" } }
+        return Json {
+            ok: false,
+            projectId: "",
+            error: "Together plugin: creating a managed endpoint needs a project API key, and this key belongs to an organization. Create a key in the project to deploy to."
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Catalogue, hardware, evaluations, voices
+    // -----------------------------------------------------------------------
+
+    fetchCatalogue := () => {
+        v1Res := tgUndocumented(ctx, http, "GET", "/models", jsonValue(null))
+        if v1Res.flag("ok") {
+            checked := requireListPage(v1Res.get("body"), vendorName(), "/v1/models", "")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            return Json { ok: true, items: checked.rows("items"), error: "" }
+        }
+        if !routeHasGone(v1Res.num("status")) {
+            return Json { ok: false, items: [], error: v1Res.text("error") }
+        }
+        v2Res := tgDmiGetAll(ctx, http, "/v2/supported-models", "data", Json { product: "PRODUCT_SERVERLESS" }, 100, 100, false)
+        if !v2Res.flag("ok") { return Json { ok: false, items: [], error: v2Res.text("error") } }
+        var out: Json[] = []
+        for m in v2Res.rows("items") {
+            if m.text("status") == "SUPPORTED_MODEL_STATUS_HIDDEN" { continue }
+            out.push(modelFromCatalogue(m))
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+
+    fetchModels := () => {
+        catRes := fetchCatalogue()
+        if !catRes.flag("ok") { return catRes }
+        var list: Json[] = []
+        var presentIds: string[] = []
+        for m in catRes.rows("items") {
+            list.push(m)
+            presentIds.push(m.text("id"))
+        }
+        for sid in speechModelIds() {
+            if !includes(presentIds, sid) {
+                var displayName = "Whisper Large v3"
+                for tm in ttsModels() {
+                    if tm.text("id") == sid {
+                        displayName = tm.text("label")
+                        break
+                    }
+                }
+                var entry = Json { id: sid, "type": "audio", display_name: displayName }
+                if contains(sid, "/") {
+                    parts := split(sid, "/")
+                    if parts.length > 0 && parts[0] != "" {
+                        entry = entry.set("organization", jsonValue(parts[0]))
+                    }
+                }
+                list.push(entry)
+            }
+        }
+        return Json { ok: true, items: list, error: "" }
+    }
+
+    dedicatedModels := () => {
+        res := tgDmiGetAll(ctx, http, "/v2/supported-models", "data", Json { product: "PRODUCT_DEDICATED" }, 100, 100, true)
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        var out: Json[] = []
+        for m in res.rows("items") {
+            if m.text("status") == "SUPPORTED_MODEL_STATUS_HIDDEN" { continue }
+            out.push(m)
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+
+    deploymentProfileOptions := (preloadedModels: Json) => {
+        var catalogue: Json[] = []
+        if preloadedModels.kind() == "array" {
+            catalogue = preloadedModels.list()
+        } else {
+            mRes := dedicatedModels()
+            if !mRes.flag("ok") { return Json { ok: false, options: [], error: mRes.text("error") } }
+            catalogue = mRes.rows("items")
+        }
+        tRes := tgGet(ctx, http, "/v2/public/inference-instance-types", Json {})
+        var types: Json[] = []
+        if tRes.flag("ok") {
+            checked := requireListPage(tRes.get("body"), vendorName(), "/v2/public/inference-instance-types", "data")
+            if checked.flag("ok") { types = checked.rows("items") }
+        }
+        var opts: Json[] = []
+        for m in catalogue {
+            for opt in profileOptionsOf(m, types) {
+                opts.push(opt)
+            }
+        }
+        return Json { ok: true, options: opts, error: "" }
+    }
+
+    fetchHardware := () => {
+        v1Res := tgUndocumented(ctx, http, "GET", "/hardware", jsonValue(null))
+        if v1Res.flag("ok") {
+            checked := requireListPage(v1Res.get("body"), vendorName(), "/v1/hardware", "data")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            return Json { ok: true, items: checked.rows("items"), error: "" }
+        }
+        if !routeHasGone(v1Res.num("status")) {
+            return Json { ok: false, items: [], error: v1Res.text("error") }
+        }
+        path := "/v2/public/inference-instance-types"
+        v2Res := tgGet(ctx, http, path, Json {})
+        if !v2Res.flag("ok") { return Json { ok: false, items: [], error: v2Res.text("error") } }
+        body := v2Res.get("body")
+        checked := requireListPage(body, vendorName(), path, "data")
+        if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+        types := checked.rows("items")
+        if body.text("next_cursor") != "" {
+            truncErr := listTruncatedError(vendorName(), path, types.length, 1, 0)
+            return Json { ok: false, items: [], error: truncErr.errorMessage() }
+        }
+        var out: Json[] = []
+        for t in types { out.push(hardwareFromInstanceType(t)) }
+        return Json { ok: true, items: out, error: "" }
+    }
+
+    writeEndpoint := (v1Path: string, method: string, body: Json) => {
+        res := tgUndocumented(ctx, http, method, v1Path, body)
+        if !res.flag("ok") && contains(res.text("error"), v1EndpointsClosedCode()) {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                body: null,
+                error: "Together no longer lets this account create or restart v1 dedicated endpoints. Create a managed endpoint to serve the model instead."
+            }
+        }
+        return res
+    }
+
+    fetchEvaluations := () => {
+        path := "/v1/evaluation"
+        r1 := tgGet(ctx, http, path, Json { limit: evaluationsFirstAsk() })
+        if !r1.flag("ok") { return Json { ok: false, items: [], error: r1.text("error") } }
+        c1 := requireListPage(r1.get("body"), vendorName(), path, "")
+        if !c1.flag("ok") { return Json { ok: false, items: [], error: c1.text("error") } }
+        first := c1.rows("items")
+        if first.length < evaluationsFirstAsk() {
+            return Json { ok: true, items: first, error: "" }
+        }
+        r2 := tgGet(ctx, http, path, Json { limit: evaluationsMost() })
+        if !r2.flag("ok") { return Json { ok: false, items: [], error: r2.text("error") } }
+        c2 := requireListPage(r2.get("body"), vendorName(), path, "")
+        if !c2.flag("ok") { return Json { ok: false, items: [], error: c2.text("error") } }
+        all := c2.rows("items")
+        if all.length <= first.length || all.length >= evaluationsMost() {
+            cap := all.length <= first.length ? first.length : evaluationsMost()
+            truncErr := listTruncatedError(vendorName(), path, all.length, 0, cap)
+            return Json { ok: false, items: [], error: truncErr.errorMessage() }
+        }
+        return Json { ok: true, items: all, error: "" }
+    }
+
+    fetchRegions := () => {
+        res := tgGet(ctx, http, "/v1/compute/regions", Json {})
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        var out: Json[] = []
+        for r in res.get("body").rows("regions") {
+            if r.text("name") != "" { out.push(r) }
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+
+    fetchVoices := () => {
+        res := tgGet(ctx, http, "/v1/voices", Json {})
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        body := res.get("body")
+        entries := body.get("data").kind() == "array" ? body.rows("data") : body.rows("voices")
+        var voices: Json[] = []
+        for entry in entries {
+            model := entry.text("model")
+            for v in entry.rows("voices") {
+                name := v.text("name")
+                id := v.text("id")
+                val := model == "cartesia/sonic" ? (id != "" ? id : name) : (name != "" ? name : id)
+                if val == "" { continue }
+                voices.push(Json { model, value: val, label: name != "" ? name : id })
+            }
+        }
+        if voices.length > 0 {
+            return Json { ok: true, items: voices, error: "" }
+        }
+        return Json { ok: true, items: fallbackVoices(), error: "" }
+    }
+
+    fetchAnalytics := (endpointId: string, startMs: number, endMs: number, includeTimeSeries: bool) => {
+        pRes := projectOf(endpointId)
+        if !pRes.flag("ok") { return Json { ok: false, body: Json {}, error: pRes.text("error") } }
+        var q = Json {
+            startTime: isoFromMillis(startMs),
+            endTime: isoFromMillis(endMs)
+        }
+        if includeTimeSeries {
+            q = q.set("includeTimeSeries", jsonValue(true))
+            q = q.set("granularity", jsonValue(analyticsGranularity(endMs - startMs)))
+        }
+        return tgGet(ctx, http, endpointPath(pRes.text("projectId"), endpointId) + "/analytics", q)
+    }
+
+    writeTrafficSplit := (path: string, etag: string, splitArr: Json[]) => {
+        var positive: Json[] = []
+        for entry in splitArr {
+            if entry.num("weight") > 0 { positive.push(entry) }
+        }
+        var body = Json { trafficSplit: positive }
+        if etag != "" { body = body.set("etag", jsonValue(etag)) }
+        return tgPatch(ctx, http, path, Json { updateMask: "trafficSplit" }, body)
+    }
+
+    deleteDeployment := (project: string, endpointId: string, deploymentId: string, retryNoun: string) => {
+        dPath := deploymentPath(project, endpointId, deploymentId)
+        d1 := tgDelete(ctx, http, dPath, Json {})
+        if d1.flag("ok") { return Json { ok: true, error: "" } }
+        if !refusedTheWrite(d1.num("status")) { return Json { ok: false, error: d1.text("error") } }
+        pRes := tgPatch(ctx, http, dPath, Json { updateMask: "autoscaling" }, Json {
+            autoscaling: Json { minReplicas: 0, maxReplicas: 0 }
+        })
+        if !pRes.flag("ok") { return Json { ok: false, error: pRes.text("error") } }
+        d2 := tgDelete(ctx, http, dPath, Json {})
+        if d2.flag("ok") { return Json { ok: true, error: "" } }
+        if !refusedTheWrite(d2.num("status")) { return Json { ok: false, error: d2.text("error") } }
+        return Json {
+            ok: false,
+            error: "Together is stopping the deployment. Delete the " + retryNoun + " again once it has stopped."
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal list / get / update
+    // -----------------------------------------------------------------------
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "model" {
+            mRes := fetchModels()
+            if !mRes.flag("ok") { return Json { ok: false, items: [], error: mRes.text("error") } }
+            var out: Json[] = []
+            for m in mRes.rows("items") { out.push(mapModel(m, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "fine-tune" {
+            res := tgGet(ctx, http, "/v1/fine-tunes", Json {})
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            checked := requireListPage(res.get("body"), vendorName(), "/v1/fine-tunes", "data")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            var out: Json[] = []
+            for j in checked.rows("items") { out.push(mapFineTune(j, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "file" {
+            res := tgGet(ctx, http, "/v1/files", Json {})
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            checked := requireListPage(res.get("body"), vendorName(), "/v1/files", "data")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            var out: Json[] = []
+            for f in checked.rows("items") { out.push(mapFile(f, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "endpoint" {
+            res := tgUndocumented(ctx, http, "GET", "/endpoints", jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            checked := requireListPage(res.get("body"), vendorName(), "/v1/endpoints", "data")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            var out: Json[] = []
+            for ep in checked.rows("items") { out.push(mapEndpoint(ep, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "managed-endpoint" {
+            wRes := whoami()
+            if !wRes.flag("ok") { return Json { ok: false, items: [], error: wRes.text("error") } }
+            ident := wRes.get("identity")
+            pid := ident.text("projectId")
+            oid := ident.text("organizationId")
+            var eRes = Json {}
+            if pid != "" {
+                eRes = tgDmiGetAll(ctx, http, "/v2/projects/" + pathEncode(pid) + "/endpoints", "data", Json {}, 100, 100, false)
+            } else if oid != "" {
+                eRes = organizationEndpoints(oid)
+            } else {
+                return Json { ok: false, items: [], error: noIdentityMsg() }
+            }
+            if !eRes.flag("ok") { return Json { ok: false, items: [], error: eRes.text("error") } }
+            var out: Json[] = []
+            for ep in eRes.rows("items") { out.push(mapManagedEndpoint(ep, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "hardware" {
+            hRes := fetchHardware()
+            if !hRes.flag("ok") { return Json { ok: false, items: [], error: hRes.text("error") } }
+            var out: Json[] = []
+            for h in hRes.rows("items") { out.push(mapHardware(h, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "batch" {
+            res := tgGet(ctx, http, "/v1/batches", Json {})
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            checked := requireListPage(res.get("body"), vendorName(), "/v1/batches", "")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            var out: Json[] = []
+            for b in checked.rows("items") { out.push(mapBatch(b, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "gpu-cluster" {
+            res := tgGet(ctx, http, "/v1/compute/clusters", Json {})
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            checked := requireListPage(res.get("body"), vendorName(), "/v1/compute/clusters", "clusters")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            var out: Json[] = []
+            for c in checked.rows("items") { out.push(mapCluster(c, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "shared-volume" {
+            res := tgGet(ctx, http, "/v1/compute/clusters/storage/volumes", Json {})
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            checked := requireListPage(res.get("body"), vendorName(), "/v1/compute/clusters/storage/volumes", "volumes")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            var out: Json[] = []
+            for v in checked.rows("items") { out.push(mapVolume(v, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "evaluation" {
+            eRes := fetchEvaluations()
+            if !eRes.flag("ok") { return Json { ok: false, items: [], error: eRes.text("error") } }
+            var out: Json[] = []
+            for ev in eRes.rows("items") { out.push(mapEvaluation(ev, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        return Json { ok: false, items: [], error: "Together plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        if typeId == "endpoint" {
+            res := tgUndocumented(ctx, http, "GET", "/endpoints/" + encodeUrlComponent(extId), jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, resource: Json {}, error: res.text("error") } }
+            return Json { ok: true, resource: mapEndpoint(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "fine-tune" {
+            res := tgGet(ctx, http, "/v1/fine-tunes/" + pathEncode(extId), Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: Json {}, error: res.text("error") } }
+            return Json { ok: true, resource: mapFineTune(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "file" {
+            res := tgGet(ctx, http, "/v1/files/" + pathEncode(extId), Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: Json {}, error: res.text("error") } }
+            return Json { ok: true, resource: mapFile(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "batch" {
+            res := tgGet(ctx, http, "/v1/batches/" + pathEncode(extId), Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: Json {}, error: res.text("error") } }
+            return Json { ok: true, resource: mapBatch(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "evaluation" {
+            res := tgGet(ctx, http, "/v1/evaluation/" + pathEncode(extId), Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: Json {}, error: res.text("error") } }
+            return Json { ok: true, resource: mapEvaluation(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "gpu-cluster" {
+            res := tgGet(ctx, http, "/v1/compute/clusters/" + pathEncode(extId), Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: Json {}, error: res.text("error") } }
+            return Json { ok: true, resource: mapCluster(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "shared-volume" {
+            res := tgGet(ctx, http, "/v1/compute/clusters/storage/volumes/" + pathEncode(extId), Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: Json {}, error: res.text("error") } }
+            return Json { ok: true, resource: mapVolume(res.get("body"), accountId), error: "" }
+        }
+        if typeId == "model" {
+            mRes := fetchModels()
+            if !mRes.flag("ok") { return Json { ok: false, resource: Json {}, error: mRes.text("error") } }
+            var found = jsonValue(null)
+            for m in mRes.rows("items") {
+                if m.text("id") == extId {
+                    found = m
+                    break
+                }
+            }
+            if !found.present() {
+                return Json { ok: false, resource: Json {}, error: "Together plugin: model " + extId + " not found" }
+            }
+            var inst = mapModel(found, accountId)
+            if isSpeechModel(extId) {
+                vRes := fetchVoices()
+                voices := vRes.flag("ok") ? vRes.rows("items") : []
+                outputs := inst.get("resolvedOutputs").set("__voices__", jsonValue(jsonValue(voices).encode()))
+                inst = inst.set("resolvedOutputs", outputs)
+            }
+            return Json { ok: true, resource: inst, error: "" }
+        }
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, resource: Json {}, error: allRes.text("error") } }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId {
+                return Json { ok: true, resource: r, error: "" }
+            }
+        }
+        return Json { ok: false, resource: Json {}, error: "Together plugin: resource " + typeId + "/" + extId + " not found" }
+    }
+
+    updateResourceInternal := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        extId := externalIdOf(resourceId)
+        fKeys := fields.keys()
+
+        if typeId == "gpu-cluster" {
+            id := pathEncode(extId)
+            curRes := tgGet(ctx, http, "/v1/compute/clusters/" + id, Json {})
+            if !curRes.flag("ok") { return Json { ok: false, resource: Json {}, error: curRes.text("error") } }
+            cur := curRes.get("body")
+            var body = Json {}
+
+            cTypeRaw := toUpper(fields.text("clusterType"))
+            if cTypeRaw != "" && cTypeRaw != cur.text("cluster_type") {
+                if cTypeRaw != "KUBERNETES" && cTypeRaw != "SLURM" {
+                    return Json {
+                        ok: false,
+                        resource: Json {},
+                        error: "Together plugin: cluster type must be KUBERNETES or SLURM (got \"" + fields.text("clusterType") + "\")"
+                    }
+                }
+                body = body.set("cluster_type", jsonValue(cTypeRaw))
+            }
+
+            if includes(fKeys, "numGpus") && fields.text("numGpus") != "" {
+                val := parseNumber(fields.text("numGpus"))
+                if !finite(val) { return Json { ok: false, resource: Json {}, error: "Together plugin: \"numGpus\" must be a whole number (got \"" + fields.text("numGpus") + "\")" } }
+                intVal := toInt(fields.text("numGpus"), 0)
+                if !cur.get("num_gpus").present() || intVal != cur.num("num_gpus") {
+                    errMsg := checkMultipleOf8("GPU count", intVal)
+                    if errMsg != "" { return Json { ok: false, resource: Json {}, error: errMsg } }
+                    body = body.set("num_gpus", jsonValue(intVal))
+                }
+            }
+
+            if includes(fKeys, "numReservedGpus") && fields.text("numReservedGpus") != "" {
+                val := parseNumber(fields.text("numReservedGpus"))
+                if !finite(val) { return Json { ok: false, resource: Json {}, error: "Together plugin: \"numReservedGpus\" must be a whole number (got \"" + fields.text("numReservedGpus") + "\")" } }
+                intVal := toInt(fields.text("numReservedGpus"), 0)
+                if !cur.get("num_reserved_gpus").present() || intVal != cur.num("num_reserved_gpus") {
+                    if cur.text("billing_type") != "RESERVED" {
+                        return Json { ok: false, resource: Json {}, error: "Together plugin: reserved GPUs only apply to RESERVED clusters" }
+                    }
+                    body = body.set("num_reserved_gpus", jsonValue(intVal))
+                }
+            }
+
+            if includes(fKeys, "desiredPreemptibleGpus") && fields.text("desiredPreemptibleGpus") != "" {
+                val := parseNumber(fields.text("desiredPreemptibleGpus"))
+                if !finite(val) { return Json { ok: false, resource: Json {}, error: "Together plugin: \"desiredPreemptibleGpus\" must be a whole number (got \"" + fields.text("desiredPreemptibleGpus") + "\")" } }
+                intVal := toInt(fields.text("desiredPreemptibleGpus"), 0)
+                if !cur.get("desired_preemptible_gpus").present() || intVal != cur.num("desired_preemptible_gpus") {
+                    errMsg := checkMultipleOf8("Preemptible GPU count", intVal)
+                    if errMsg != "" { return Json { ok: false, resource: Json {}, error: errMsg } }
+                    body = body.set("num_preemptible_gpus", jsonValue(intVal))
+                }
+            }
+
+            endTime := trim(fields.text("reservationEndTime"))
+            if endTime != "" && endTime != cur.text("reservation_end_time") {
+                endMs := isoMillis(endTime)
+                if !finite(endMs) {
+                    return Json { ok: false, resource: Json {}, error: "Together plugin: reservation end must be an RFC 3339 timestamp (got \"" + endTime + "\")" }
+                }
+                body = body.set("reservation_end_time", jsonValue(isoFromMillis(endMs)))
+            }
+
+            if body.keys().length == 0 {
+                return Json { ok: true, resource: mapCluster(cur, accountId), error: "" }
+            }
+            uRes := tgPut(ctx, http, "/v1/compute/clusters/" + id, Json {}, body)
+            if !uRes.flag("ok") { return Json { ok: false, resource: Json {}, error: uRes.text("error") } }
+            return Json { ok: true, resource: mapCluster(uRes.get("body"), accountId), error: "" }
+        }
+
+        if typeId == "shared-volume" {
+            raw := fields.text("sizeTib")
+            if !includes(fKeys, "sizeTib") || raw == "" {
+                return getResourceInternal("shared-volume", resourceId, accountId)
+            }
+            size := toInt(raw, 0)
+            if size < 1 {
+                return Json { ok: false, resource: Json {}, error: "Together plugin: a shared volume needs at least 1 TiB" }
+            }
+            uRes := tgPut(ctx, http, "/v1/compute/clusters/storage/volumes", Json {}, Json {
+                volume_id: extId,
+                size_tib: size
+            })
+            if !uRes.flag("ok") { return Json { ok: false, resource: Json {}, error: uRes.text("error") } }
+            return Json { ok: true, resource: mapVolume(uRes.get("body"), accountId), error: "" }
+        }
+
+        if typeId == "managed-endpoint" {
+            if extId == "" { return Json { ok: false, resource: Json {}, error: "Together plugin: this resource names no endpoint" } }
+            pRes := projectOf(extId)
+            if !pRes.flag("ok") { return Json { ok: false, resource: Json {}, error: pRes.text("error") } }
+            ePath := endpointPath(pRes.text("projectId"), extId)
+            curRes := tgGet(ctx, http, ePath, Json {})
+            if !curRes.flag("ok") { return Json { ok: false, resource: Json {}, error: curRes.text("error") } }
+            cur := curRes.get("body")
+            var body = Json {}
+            if cur.text("etag") != "" { body = body.set("etag", jsonValue(cur.text("etag"))) }
+            var changed = false
+            name := trim(fields.text("name"))
+            if name != "" && name != cur.text("name") {
+                body = body.set("name", jsonValue(name))
+                changed = true
+            }
+            vis := fields.text("visibility")
+            if vis != "" && vis != cur.text("visibility") {
+                if vis != "VISIBILITY_PRIVATE" && vis != "VISIBILITY_INTERNAL" {
+                    return Json {
+                        ok: false,
+                        resource: Json {},
+                        error: "Together plugin: visibility must be VISIBILITY_PRIVATE or VISIBILITY_INTERNAL (got \"" + vis + "\")"
+                    }
+                }
+                body = body.set("visibility", jsonValue(vis))
+                changed = true
+            }
+            if !changed {
+                return Json { ok: true, resource: mapManagedEndpoint(cur, accountId), error: "" }
+            }
+            uRes := tgPatch(ctx, http, ePath, Json {}, body)
+            if !uRes.flag("ok") { return Json { ok: false, resource: Json {}, error: uRes.text("error") } }
+            return Json { ok: true, resource: mapManagedEndpoint(uRes.get("body"), accountId), error: "" }
+        }
+
+        if typeId != "endpoint" {
+            return Json { ok: false, resource: Json {}, error: "Together plugin: updateResource not supported for type \"" + typeId + "\"" }
+        }
+
+        curRes := tgUndocumented(ctx, http, "GET", "/endpoints/" + encodeUrlComponent(extId), jsonValue(null))
+        if !curRes.flag("ok") { return Json { ok: false, resource: Json {}, error: curRes.text("error") } }
+        cur := curRes.get("body")
+        var body = Json {}
+        if fields.text("displayName") != "" {
+            body = body.set("display_name", jsonValue(fields.text("displayName")))
+        }
+        if fields.text("state") != "" {
+            wanted := toUpper(fields.text("state"))
+            if wanted != "STARTED" && wanted != "STOPPED" {
+                return Json {
+                    ok: false,
+                    resource: Json {},
+                    error: "Together plugin: endpoint state can only be set to STARTED or STOPPED (got \"" + fields.text("state") + "\")"
+                }
+            }
+            body = body.set("state", jsonValue(wanted))
+        }
+        if includes(fKeys, "minReplicas") || includes(fKeys, "maxReplicas") {
+            existing := cur.get("autoscaling")
+            curMin := existing.get("min_replicas").present() ? existing.num("min_replicas") : 1
+            curMax := existing.get("max_replicas").present() ? existing.num("max_replicas") : 1
+            body = body.set("autoscaling", Json {
+                min_replicas: toInt(fields.text("minReplicas"), curMin),
+                max_replicas: toInt(fields.text("maxReplicas"), curMax)
+            })
+        }
+        if body.keys().length == 0 {
+            return Json { ok: true, resource: mapEndpoint(cur, accountId), error: "" }
+        }
+        uRes := writeEndpoint("/endpoints/" + encodeUrlComponent(extId), "PATCH", body)
+        if !uRes.flag("ok") { return Json { ok: false, resource: Json {}, error: uRes.text("error") } }
+        return Json { ok: true, resource: mapEndpoint(uRes.get("body"), accountId), error: "" }
+    }
+
+    // -----------------------------------------------------------------------
+    // Client capabilities
+    // -----------------------------------------------------------------------
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 && args[4].present() ? args[4] : jsonValue([])
+        endpointId := externalIdOf(resourceId)
+        if typeId != "managed-endpoint" || endpointId == "" {
+            return ClientReply.Err("Together plugin: no commands for type \"" + typeId + "\"", 0)
+        }
+        if !includes(["updateDeployment", "deleteDeployment", "setTrafficSplit", "addDeployment"], command) {
+            return ClientReply.Err("Together plugin: unknown command \"" + command + "\"", 0)
+        }
+        firstArg := cmdArgs.kind() == "array" ? cmdArgs.at(0) : cmdArgs
+        form := parseFormArg(firstArg)
+        depId := trim(form.text("deploymentId"))
+        if (command == "updateDeployment" || command == "deleteDeployment") && depId == "" {
+            return ClientReply.Err("Together plugin: this form names no deployment", 0)
+        }
+        pRes := projectOf(endpointId)
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+        project := pRes.text("projectId")
+        ePath := endpointPath(project, endpointId)
+
+        if command == "updateDeployment" {
+            dPath := deploymentPath(project, endpointId, depId)
+            curRes := tgGet(ctx, http, dPath, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("body")
+            scaling := cur.get("autoscaling")
+            curMin := scaling.get("minReplicas").present() ? scaling.num("minReplicas") : 1
+            minRes := replicaBound(form.text("minReplicas"), form.get("minReplicas").exists(), curMin)
+            if !minRes.flag("ok") { return ClientReply.Err(minRes.text("error"), 0) }
+            minRep := minRes.num("value")
+            curMax := scaling.get("maxReplicas").present() ? scaling.num("maxReplicas") : minRep
+            maxRes := replicaBound(form.text("maxReplicas"), form.get("maxReplicas").exists(), curMax)
+            if !maxRes.flag("ok") { return ClientReply.Err(maxRes.text("error"), 0) }
+            maxRep := maxRes.num("value")
+            if minRep > maxRep { return ClientReply.Err(replicasReversedMsg(), 0) }
+
+            var body = Json {}
+            if cur.text("etag") != "" { body = body.set("etag", jsonValue(cur.text("etag"))) }
+            var mask: string[] = []
+            if !scaling.get("minReplicas").present() || minRep != scaling.num("minReplicas") ||
+                !scaling.get("maxReplicas").present() || maxRep != scaling.num("maxReplicas") {
+                body = body.set("autoscaling", Json { minReplicas: minRep, maxReplicas: maxRep })
+                mask.push("autoscaling")
+            }
+            toRes := idleTimeout(form.text("inactiveTimeout"), form.get("inactiveTimeout").exists())
+            if !toRes.flag("ok") { return ClientReply.Err(toRes.text("error"), 0) }
+            if toRes.flag("hasValue") && toRes.num("value") != cur.num("inactiveTimeout") {
+                body = body.set("inactiveTimeout", jsonValue(toRes.num("value")))
+                mask.push("inactiveTimeout")
+            }
+            conc := trim(form.text("maxConcurrentRequestsPerReplica"))
+            if conc != "" && conc != cur.text("maxConcurrentRequestsPerReplica") {
+                body = body.set("maxConcurrentRequestsPerReplica", jsonValue(conc))
+                mask.push("maxConcurrentRequestsPerReplica")
+            }
+            if mask.length > 0 {
+                pDep := tgPatch(ctx, http, dPath, Json { updateMask: join(mask, ",") }, body)
+                if !pDep.flag("ok") { return ClientReply.Err(pDep.text("error"), pDep.num("status")) }
+            }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        if command == "deleteDeployment" {
+            curRes := tgGet(ctx, http, ePath, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("body")
+            splitArr := cur.rows("trafficSplit")
+            var inSplit = false
+            var nextSplit: Json[] = []
+            for entry in splitArr {
+                if entry.text("deploymentId") == depId {
+                    inSplit = true
+                } else {
+                    nextSplit.push(entry)
+                }
+            }
+            if inSplit {
+                wRes := writeTrafficSplit(ePath, cur.text("etag"), nextSplit)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+            }
+            delRes := deleteDeployment(project, endpointId, depId, "deployment")
+            if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), 0) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        if command == "setTrafficSplit" {
+            twRes := typedWeights(form)
+            if !twRes.flag("ok") { return ClientReply.Err(twRes.text("error"), 0) }
+            curRes := tgGet(ctx, http, ePath, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("body")
+            nextSplit := mergedSplit(cur.rows("trafficSplit"), twRes.get("weights"))
+            wRes := writeTrafficSplit(ePath, cur.text("etag"), nextSplit)
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        // addDeployment
+        depRes := newDeploymentBody(form)
+        if !depRes.flag("ok") { return ClientReply.Err(depRes.text("error"), 0) }
+        var weight = 0
+        if form.text("weight") != "" {
+            wVal := parseWeight(form.text("weight"))
+            if !wVal.flag("ok") { return ClientReply.Err(wVal.text("error"), 0) }
+            weight = wVal.num("value")
+        }
+        cRes := tgPost(ctx, http, ePath + "/deployments", Json {}, depRes.get("body"))
+        if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+        if weight > 0 {
+            curRes := tgGet(ctx, http, ePath, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("body")
+            var addW = Json {}
+            addW = addW.set(cRes.get("body").text("id"), jsonValue(weight))
+            wRes := writeTrafficSplit(ePath, cur.text("etag"), mergedSplit(cur.rows("trafficSplit"), addW))
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+        }
+        return ClientReply.Ok(Json { ok: true })
+    })
+
+    // -----------------------------------------------------------------------
+    // Speech tab capabilities
+    // -----------------------------------------------------------------------
+
+    capabilities.put("synthesizeSpeech", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        if typeId != "model" {
+            return ClientReply.Err("Together plugin: synthesizeSpeech not supported for type \"" + typeId + "\"", 0)
+        }
+        requested := payload.text("modelId") != "" ? payload.text("modelId") : externalIdOf(resourceId)
+        modelId := isTtsModel(requested) ? requested : defaultTtsModel()
+        voice := payload.text("voiceId") != "" ? payload.text("voiceId") : defaultTtsVoice()
+        text := payload.text("text")
+
+        started := now()
+        reqBody := Json {
+            model: modelId,
+            input: text,
+            voice,
+            response_format: "mp3"
+        }.encode()
+        reqHeaders := Json {
+            Authorization: "Bearer " + apiKey,
+            "Content-Type": "application/json",
+            Accept: "audio/mpeg"
+        }
+        url := apiBase() + "/audio/speech"
+
+        var status = 0
+        var audioBase64 = ""
+        var errText = ""
+        if http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders, body: reqBody, responseEncoding: "binary" }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            resVal := http.request(reqObj)
+            if !resVal.present() { return ClientReply.Err("Together network error for /audio/speech", 0) }
+            status = resVal.num("status")
+            if status < 200 || status >= 300 {
+                if resVal.text("body") != "" {
+                    errText = resVal.text("body")
+                } else if resVal.text("bodyBase64") != "" {
+                    decodedErr := fromBase64(resVal.text("bodyBase64"))
+                    errText = decodedErr.present() ? decodedErr.text() : ""
+                }
+            } else {
+                if resVal.text("bodyBase64") != "" {
+                    audioBase64 = resVal.text("bodyBase64")
+                } else {
+                    audioBase64 = utf8(resVal.text("body")).base64()
+                }
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: utf8(reqBody).base64(),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err("Together network error for /audio/speech", 0) }
+            status = res.num("status")
+            audioBase64 = res.text("bodyBase64")
+            if status < 200 || status >= 300 {
+                decoded := fromBase64(audioBase64)
+                errText = decoded.present() ? decoded.text() : ""
+            }
+        }
+
+        if status < 200 || status >= 300 {
+            return ClientReply.Err("Together API error " + status + " for /audio/speech: " + errText, status)
+        }
+        elapsedMs := now() - started
+        decodedBytes := fromBase64(audioBase64)
+        byteLen := decodedBytes.present() ? decodedBytes.size() : 0
+        characters := len(text)
+        summary := join([
+            formatNumber(characters) + " characters",
+            modelId,
+            voice,
+            fixed(elapsedMs / 1000, 1) + "s",
+            fixed(byteLen / 1024, 0) + " KB mp3"
+        ], " · ")
+        return ClientReply.Ok(Json {
+            audioBase64,
+            mimeType: "audio/mpeg",
+            fileName: "together-" + voice + "-" + now() + ".mp3",
+            summary,
+            characters
+        })
+    })
+
+    capabilities.put("transcribeAudio", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        if typeId != "model" {
+            return ClientReply.Err("Together plugin: transcribeAudio not supported for type \"" + typeId + "\"", 0)
+        }
+        mimeType := payload.text("mimeType") != "" ? payload.text("mimeType") : "audio/webm"
+        fileName := payload.text("fileName") != "" ? payload.text("fileName") : "clip." + extensionForMime(mimeType)
+        lang := payload.text("language") != "" && payload.text("language") != "auto" ? payload.text("language") : "auto"
+
+        mp := buildMultipartBody([
+            Json {
+                kind: "file",
+                name: "file",
+                fileName,
+                contentType: mimeType,
+                dataBase64: payload.text("audioBase64")
+            },
+            Json { kind: "field", name: "model", value: sttModel() },
+            Json { kind: "field", name: "response_format", value: "verbose_json" },
+            Json { kind: "field", name: "timestamp_granularities", value: "word" },
+            Json { kind: "field", name: "diarize", value: "true" },
+            Json { kind: "field", name: "language", value: lang }
+        ])
+        reqHeaders := Json {
+            Authorization: "Bearer " + apiKey,
+            Accept: "application/json",
+            "Content-Type": mp.text("contentType")
+        }
+        url := apiBase() + "/audio/transcriptions"
+        started := now()
+
+        var status = 0
+        var rawText = ""
+        if http.requestBytes != null || http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            var resVal = Json {}
+            if http.requestBytes != null {
+                resVal = http.requestBytes(reqObj, fromBase64(mp.text("bodyBase64")))
+            } else if http.request != null {
+                reqObj = reqObj.set("bodyBase64", jsonValue(mp.text("bodyBase64")))
+                resVal = http.request(reqObj)
+            }
+            if !resVal.present() { return ClientReply.Err("Together network error for /audio/transcriptions", 0) }
+            status = resVal.num("status")
+            rawText = resVal.text("body")
+            if rawText == "" && resVal.text("bodyBase64") != "" {
+                decodedBody := fromBase64(resVal.text("bodyBase64"))
+                rawText = decodedBody.present() ? decodedBody.text() : ""
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: mp.text("bodyBase64"),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err("Together network error for /audio/transcriptions", 0) }
+            status = res.num("status")
+            decoded := fromBase64(res.text("bodyBase64"))
+            rawText = decoded.present() ? decoded.text() : ""
+        }
+
+        if status < 200 || status >= 300 {
+            return ClientReply.Err("Together API error " + status + " for /audio/transcriptions: " + rawText, status)
+        }
+        elapsedMs := now() - started
+        data := readJson(rawText)
+
+        var wordsList: Json[] = []
+        for w in data.rows("words") {
+            wText := w.text("word")
+            if wText == "" { continue }
+            var wordObj = Json { text: wText }
+            if w.get("start").kind() == "number" { wordObj = wordObj.set("start", w.get("start")) }
+            if w.get("end").kind() == "number" { wordObj = wordObj.set("end", w.get("end")) }
+            if w.text("speaker_id") != "" { wordObj = wordObj.set("speaker", jsonValue(w.text("speaker_id"))) }
+            wordsList.push(wordObj)
+        }
+
+        var speakers: string[] = []
+        for seg in data.rows("speaker_segments") {
+            sid := seg.text("speaker_id")
+            if sid != "" && !includes(speakers, sid) { speakers.push(sid) }
+        }
+        var summaryParts: string[] = [sttModel()]
+        if data.get("duration").kind() == "number" {
+            summaryParts.push(fixed(data.num("duration"), 1) + "s audio")
+        }
+        if data.text("language") != "" { summaryParts.push(data.text("language")) }
+        if speakers.length > 0 {
+            summaryParts.push("" + speakers.length + " speaker" + (speakers.length == 1 ? "" : "s"))
+        }
+        summaryParts.push(fixed(elapsedMs / 1000, 1) + "s round-trip")
+
+        var out = Json {
+            text: data.text("text"),
+            summary: join(summaryParts, " · ")
+        }
+        if data.text("language") != "" { out = out.set("language", jsonValue(data.text("language"))) }
+        if data.get("duration").kind() == "number" { out = out.set("durationSeconds", data.get("duration")) }
+        if wordsList.length > 0 { out = out.set("words", jsonValue(wordsList)) }
+        return ClientReply.Ok(out)
+    })
+
+    // -----------------------------------------------------------------------
+    // PluginClient implementation
+    // -----------------------------------------------------------------------
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "gpu-cluster" && outputKey == "kubeconfig" {
+                res := tgGet(ctx, http, "/v1/compute/clusters/" + pathEncode(externalIdOf(resourceId)), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                kc := res.get("body").text("kube_config")
+                if kc == "" {
+                    return ClientReply.Err("Together plugin: this cluster has no kubeconfig yet; it is issued once the control plane is ready", 0)
+                }
+                return ClientReply.Ok(jsonValue(kc))
+            }
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            val := res.get("resource").get("resolvedOutputs").get(outputKey)
+            if val.present() { return ClientReply.Ok(jsonValue(val.asText())) }
+            return ClientReply.Err("Together plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "managed-endpoint" {
+                pRes := projectForCreate()
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+                oRes := deploymentProfileOptions(jsonValue(null))
+                if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), 0) }
+                var fieldsList: Json[] = [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Callers reach it as `<project_slug>/<name>`, passed as `model`, on Together's inference API.",
+                        placeholder: "my-endpoint"
+                    },
+                    Json {
+                        key: "visibility",
+                        label: "Visibility",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "VISIBILITY_PRIVATE",
+                        options: [
+                            Json { id: "VISIBILITY_PRIVATE", label: "Private", description: "This project only" },
+                            Json { id: "VISIBILITY_INTERNAL", label: "Internal", description: "Shared with the organization" }
+                        ]
+                    },
+                    Json {
+                        key: "deployment_name",
+                        label: "Deployment Name",
+                        kind: "text",
+                        required: true,
+                        description: "Its first deployment, which takes all of the endpoint's traffic.",
+                        defaultValue: "primary"
+                    }
+                ]
+                for df in deploymentFormFields(oRes.rows("options")) { fieldsList.push(df) }
+                return ClientReply.Ok(Json { fields: fieldsList })
+            }
+
+            if typeId == "batch" {
+                fRes := tgGet(ctx, http, "/v1/files", Json {})
+                files := fRes.flag("ok") ? fRes.get("body").rows("data") : []
+                cRes := fetchCatalogue()
+                models := cRes.flag("ok") ? cRes.rows("items") : []
+
+                var fileOptions: Json[] = []
+                for f in files {
+                    purpose := f.text("purpose")
+                    if purpose == "" || purpose == "batch-api" {
+                        fid := f.text("id")
+                        fileOptions.push(Json { id: fid, label: f.text("filename") != "" ? f.text("filename") : fid })
+                    }
+                }
+                var modelOptions: Json[] = []
+                for m in models {
+                    mType := m.text("type")
+                    if mType == "chat" || mType == "language" {
+                        mid := m.text("id")
+                        modelOptions.push(Json { id: mid, label: m.text("display_name") != "" ? m.text("display_name") : mid })
+                    }
+                }
+                var inputFileField = Json {
+                    key: "input_file_id",
+                    label: "Input File",
+                    kind: "select",
+                    required: true,
+                    description: "An uploaded JSONL file, one request per line.",
+                    options: fileOptions
+                }
+                if fileOptions.length > 0 {
+                    inputFileField = inputFileField.set("defaultValue", jsonValue(fileOptions[0].text("id")))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "endpoint",
+                            label: "Endpoint",
+                            kind: "select",
+                            required: true,
+                            description: "Which inference route the batched requests target.",
+                            options: [
+                                Json { id: "/v1/chat/completions", label: "Chat completions" },
+                                Json { id: "/v1/audio/transcriptions", label: "Audio transcriptions" },
+                                Json { id: "/v1/audio/translations", label: "Audio translations" }
+                            ],
+                            defaultValue: "/v1/chat/completions"
+                        },
+                        inputFileField,
+                        Json {
+                            key: "model_id",
+                            label: "Model",
+                            kind: "select",
+                            required: false,
+                            description: "Overrides the model named inside the JSONL, when set.",
+                            options: modelOptions
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "gpu-cluster" {
+                rRes := fetchRegions()
+                regions := rRes.flag("ok") ? rRes.rows("items") : []
+                vRes := tgGet(ctx, http, "/v1/compute/clusters/storage/volumes", Json {})
+                volumes := vRes.flag("ok") ? vRes.get("body").rows("volumes") : []
+
+                var offered: string[] = []
+                for reg in regions {
+                    for sit in reg.rows("supported_instance_types") {
+                        s := sit.asText()
+                        if s != "" && !includes(offered, s) { offered.push(s) }
+                    }
+                }
+                var gpuTypes: string[] = []
+                for gt in clusterGpuTypes() {
+                    if offered.length == 0 || includes(offered, gt) { gpuTypes.push(gt) }
+                }
+                for gt in offered {
+                    if !includes(gpuTypes, gt) { gpuTypes.push(gt) }
+                }
+                var gpuOptions: Json[] = []
+                for gt in gpuTypes {
+                    var where: string[] = []
+                    for reg in regions {
+                        var hasGt = false
+                        for sit in reg.rows("supported_instance_types") {
+                            if sit.asText() == gt { hasGt = true }
+                        }
+                        if hasGt && reg.text("name") != "" { where.push(reg.text("name")) }
+                    }
+                    var opt = Json { id: gt, label: gpuTypeLabel(gt) }
+                    if where.length > 0 { opt = opt.set("description", jsonValue(join(where, ", "))) }
+                    gpuOptions.push(opt)
+                }
+
+                var driverFields: Json[] = []
+                if regions.length > 0 {
+                    for reg in regions {
+                        rName := reg.text("name")
+                        var dOpts: Json[] = []
+                        for ver in reg.rows("driver_versions") {
+                            vid := ver.text("id")
+                            if vid == "" { continue }
+                            ndv := ver.text("nvidia_driver_version") != "" ? ver.text("nvidia_driver_version") : "?"
+                            cv := ver.text("cuda_version") != "" ? ver.text("cuda_version") : "?"
+                            var dOpt = Json { id: vid, label: "Driver " + ndv + " · CUDA " + cv }
+                            if ver.text("os") != "" { dOpt = dOpt.set("description", jsonValue(ver.text("os"))) }
+                            dOpts.push(dOpt)
+                        }
+                        var df = Json {
+                            key: "nvidia_version_id@" + rName,
+                            label: "NVIDIA Driver",
+                            kind: "select",
+                            required: false,
+                            description: "Driver and CUDA combinations offered in " + (rName != "" ? rName : "this region") + ".",
+                            options: dOpts,
+                            showWhen: Json { fieldKey: "region", fieldValue: rName }
+                        }
+                        if dOpts.length > 0 {
+                            df = df.set("defaultValue", jsonValue(dOpts[dOpts.length - 1].text("id")))
+                        }
+                        driverFields.push(df)
+                    }
+                } else {
+                    driverFields.push(Json { key: "nvidia_driver_version", label: "NVIDIA Driver Version", kind: "text", required: true, placeholder: "570" })
+                    driverFields.push(Json { key: "cuda_version", label: "CUDA Version", kind: "text", required: true, placeholder: "12.8" })
+                }
+
+                var volumeOptions: Json[] = [
+                    Json { id: "none", label: "No shared volume" },
+                    Json { id: "new", label: "Create a new volume" }
+                ]
+                for vol in volumes {
+                    vid := vol.text("volume_id")
+                    if vid == "" { continue }
+                    var dParts: string[] = []
+                    if vol.get("size_tib").present() { dParts.push(vol.get("size_tib").asText() + " TiB") }
+                    if vol.text("status") != "" { dParts.push(titleCase(vol.text("status"))) }
+                    volumeOptions.push(Json {
+                        id: vid,
+                        label: vol.text("volume_name") != "" ? vol.text("volume_name") : vid,
+                        description: join(dParts, " · ")
+                    })
+                }
+
+                var gpuField = Json {
+                    key: "gpu_type",
+                    label: "GPU Type",
+                    kind: "select",
+                    required: true,
+                    description: "The regions offering each type are listed under it.",
+                    options: gpuOptions
+                }
+                if gpuOptions.length > 0 { gpuField = gpuField.set("defaultValue", jsonValue(gpuOptions[0].text("id"))) }
+
+                var fieldsList: Json[] = [
+                    Json { key: "cluster_name", label: "Name", kind: "text", required: true, placeholder: "training-cluster" },
+                    gpuField,
+                    regionFieldConfig(regions, true)
+                ]
+                for df in driverFields { fieldsList.push(df) }
+                tail := [
+                    Json {
+                        key: "num_gpus",
+                        label: "GPUs",
+                        kind: "number",
+                        required: true,
+                        description: "Allocated in whole nodes of 8.",
+                        defaultValue: "8",
+                        minValue: 8,
+                        stepValue: 8
+                    },
+                    Json {
+                        key: "cluster_type",
+                        label: "Cluster Type",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "KUBERNETES", label: "Kubernetes" },
+                            Json { id: "SLURM", label: "Slurm" }
+                        ],
+                        defaultValue: "KUBERNETES"
+                    },
+                    Json {
+                        key: "slurm_shm_size_gib",
+                        label: "Slurm Shared Memory (GiB)",
+                        kind: "number",
+                        required: false,
+                        description: "Shared memory per node. Together requires it for Slurm clusters.",
+                        defaultValue: "64",
+                        minValue: 1,
+                        stepValue: 1,
+                        showWhen: Json { fieldKey: "cluster_type", fieldValue: "SLURM" }
+                    },
+                    Json {
+                        key: "billing_type",
+                        label: "Billing",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "ON_DEMAND", label: "On demand", description: "Yours until you delete it" },
+                            Json { id: "RESERVED", label: "Reserved", description: "Prepaid for a fixed number of days" },
+                            Json { id: "SCHEDULED_CAPACITY", label: "Scheduled capacity", description: "Reserved for a future time window" }
+                        ],
+                        defaultValue: "ON_DEMAND"
+                    },
+                    Json {
+                        key: "duration_days",
+                        label: "Reservation Length (days)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "30",
+                        minValue: 1,
+                        stepValue: 1,
+                        showWhen: Json { fieldKey: "billing_type", fieldValue: "RESERVED" }
+                    },
+                    Json {
+                        key: "reservation_start_time",
+                        label: "Reservation Start",
+                        kind: "datetime",
+                        required: false,
+                        showWhen: Json { fieldKey: "billing_type", fieldValue: "SCHEDULED_CAPACITY" }
+                    },
+                    Json {
+                        key: "reservation_end_time",
+                        label: "Reservation End",
+                        kind: "datetime",
+                        required: false,
+                        showWhen: Json { fieldKey: "billing_type", fieldValue: "SCHEDULED_CAPACITY" }
+                    },
+                    Json {
+                        key: "num_preemptible_gpus",
+                        label: "Preemptible GPUs",
+                        kind: "number",
+                        required: false,
+                        description: "Optional discounted GPUs that Together can reclaim when it needs the capacity. Multiples of 8.",
+                        minValue: 0,
+                        stepValue: 8
+                    },
+                    Json {
+                        key: "shared_volume",
+                        label: "Shared Volume",
+                        kind: "select",
+                        required: true,
+                        description: "Volumes are regional: an existing one must be in the cluster's region.",
+                        options: volumeOptions,
+                        defaultValue: "none"
+                    },
+                    Json {
+                        key: "volume_name",
+                        label: "New Volume Name",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "shared_volume", fieldValue: "new" }
+                    },
+                    Json {
+                        key: "volume_size_tib",
+                        label: "New Volume Size (TiB)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "1",
+                        minValue: 1,
+                        stepValue: 1,
+                        showWhen: Json { fieldKey: "shared_volume", fieldValue: "new" }
+                    }
+                ]
+                for f in tail { fieldsList.push(f) }
+                return ClientReply.Ok(Json { fields: fieldsList })
+            }
+
+            if typeId == "shared-volume" {
+                rRes := fetchRegions()
+                regions := rRes.flag("ok") ? rRes.rows("items") : []
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "volume_name", label: "Name", kind: "text", required: true, placeholder: "training-data" },
+                        regionFieldConfig(regions, false),
+                        Json {
+                            key: "size_tib",
+                            label: "Size (TiB)",
+                            kind: "number",
+                            required: true,
+                            description: "Whole tebibytes. You can grow the volume later.",
+                            defaultValue: "1",
+                            minValue: 1,
+                            stepValue: 1
+                        }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("Together plugin: createResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "managed-endpoint" {
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("Together plugin: a managed endpoint needs a name", 0) }
+                vis := fields.text("visibility") == "VISIBILITY_INTERNAL" ? "VISIBILITY_INTERNAL" : "VISIBILITY_PRIVATE"
+                depRes := newDeploymentBody(fields)
+                if !depRes.flag("ok") { return ClientReply.Err(depRes.text("error"), 0) }
+                pRes := projectForCreate()
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+                project := pRes.text("projectId")
+
+                epRes := tgPost(ctx, http, "/v2/projects/" + pathEncode(project) + "/endpoints", Json {}, Json { name, visibility: vis })
+                if !epRes.flag("ok") { return ClientReply.Err(epRes.text("error"), epRes.num("status")) }
+                endpoint := epRes.get("body")
+                ePath := endpointPath(project, endpoint.text("id"))
+                dRes := tgPost(ctx, http, ePath + "/deployments", Json {}, depRes.get("body"))
+                if !dRes.flag("ok") {
+                    tgDelete(ctx, http, ePath, Json {})
+                    return ClientReply.Err(dRes.text("error"), dRes.num("status"))
+                }
+                depId := dRes.get("body").text("id")
+                rRes := writeTrafficSplit(ePath, endpoint.text("etag"), [Json { deploymentId: depId, weight: 1 }])
+                if !rRes.flag("ok") {
+                    return ClientReply.Err("Together created endpoint " + endpoint.text("name") + " and its deployment, but would not route traffic to it. Set the traffic split on the endpoint's page. " + rRes.text("error"), rRes.num("status"))
+                }
+                return ClientReply.Ok(mapManagedEndpoint(rRes.get("body"), accountId))
+            }
+
+            if typeId == "batch" {
+                var body = Json {
+                    endpoint: fields.text("endpoint") != "" ? fields.text("endpoint") : "/v1/chat/completions",
+                    input_file_id: fields.text("input_file_id")
+                }
+                if fields.text("model_id") != "" { body = body.set("model_id", jsonValue(fields.text("model_id"))) }
+                res := tgPost(ctx, http, "/v1/batches", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                created := res.get("body")
+                job := created.get("job").kind() == "object" ? created.get("job") : created
+                return ClientReply.Ok(mapBatch(job, accountId))
+            }
+
+            if typeId == "gpu-cluster" {
+                bRes := buildClusterCreateBody(fields)
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+                res := tgPost(ctx, http, "/v1/compute/clusters", Json {}, bRes.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapCluster(res.get("body"), accountId))
+            }
+
+            if typeId == "shared-volume" {
+                size := toInt(fields.text("size_tib"), 0)
+                if size < 1 { return ClientReply.Err("Together plugin: a shared volume needs at least 1 TiB", 0) }
+                res := tgPost(ctx, http, "/v1/compute/clusters/storage/volumes", Json {}, Json {
+                    volume_name: fields.text("volume_name"),
+                    size_tib: size,
+                    region: fields.text("region")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapVolume(res.get("body"), accountId))
+            }
+
+            return ClientReply.Err("Together plugin: createResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            res := updateResourceInternal(typeId, resourceId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extId := externalIdOf(resourceId)
+            if extId == "" { return ClientReply.Err("Together plugin: cannot parse resource id \"" + resourceId + "\"", 0) }
+
+            if typeId == "endpoint" {
+                res := tgUndocumented(ctx, http, "DELETE", "/endpoints/" + encodeUrlComponent(extId), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "file" {
+                res := tgDelete(ctx, http, "/v1/files/" + pathEncode(extId), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "fine-tune" {
+                res := tgDelete(ctx, http, "/v1/fine-tunes/" + pathEncode(extId), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "managed-endpoint" {
+                pRes := projectOf(extId)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+                project := pRes.text("projectId")
+                ePath := endpointPath(project, extId)
+                dList := tgDmiGetAll(ctx, http, ePath + "/deployments", "data", Json {}, 500, 20, false)
+                if !dList.flag("ok") { return ClientReply.Err(dList.text("error"), dList.num("status")) }
+                deployments := dList.rows("items")
+                if deployments.length > 0 {
+                    curRes := tgGet(ctx, http, ePath, Json {})
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    if curRes.get("body").rows("trafficSplit").length > 0 {
+                        cRes := tgPatch(ctx, http, ePath, Json { updateMask: "trafficSplit" }, Json { trafficSplit: [] })
+                        if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                    }
+                }
+                for dep in deployments {
+                    did := dep.text("id")
+                    if did == "" { continue }
+                    delDep := deleteDeployment(project, extId, did, "endpoint")
+                    if !delDep.flag("ok") { return ClientReply.Err(delDep.text("error"), 0) }
+                }
+                delEp := tgDelete(ctx, http, ePath, Json {})
+                if !delEp.flag("ok") { return ClientReply.Err(delEp.text("error"), delEp.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "gpu-cluster" {
+                res := tgDelete(ctx, http, "/v1/compute/clusters/" + pathEncode(extId), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "shared-volume" {
+                res := tgDelete(ctx, http, "/v1/compute/clusters/storage/volumes/" + pathEncode(extId), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Together plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            accountId := resource.text("accountId") != "" ? resource.text("accountId") : args.text("accountId")
+            extId := externalIdOf(resourceId)
+
+            if actionId == "cancel" {
+                if typeId == "fine-tune" {
+                    res := tgPost(ctx, http, "/v1/fine-tunes/" + pathEncode(extId) + "/cancel", Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if typeId == "batch" {
+                    res := tgPost(ctx, http, "/v1/batches/" + pathEncode(extId) + "/cancel", Json {}, jsonValue(null))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                return ClientReply.Err("Together plugin: cancel not supported for type \"" + typeId + "\"", 0)
+            }
+            if (actionId == "start" || actionId == "stop") && typeId == "endpoint" {
+                uRes := updateResourceInternal(typeId, resourceId, accountId, Json {
+                    state: actionId == "start" ? "STARTED" : "STOPPED"
+                })
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Together plugin: unknown action \"" + actionId + "\"", 0)
+        },
+
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            fromDate := costRange.text("fromDate")
+            toDate := costRange.text("toDate")
+            currentMonth := substring(isoFromMillis(now()), 0, 7)
+
+            wRes := whoami()
+            var orgId = wRes.flag("ok") ? wRes.get("identity").text("organizationId") : ""
+
+            var order: string[] = []
+            merged := dict<Json>()
+
+            for month in monthsInRange(fromDate, toDate) {
+                if month > currentMonth { break }
+                var after = ""
+                var finished = false
+                var page = 0
+                for page < maxBillingPages() {
+                    var baseQ = Json { month, granularity: "day", limit: 1000 }
+                    if after != "" { baseQ = baseQ.set("after", jsonValue(after)) }
+                    var res = Json {}
+                    if orgId != "" {
+                        res = tgGet(ctx, http, "/v1/billing/usage", baseQ.set("organization_id", jsonValue(orgId)))
+                        if !res.flag("ok") && (res.num("status") == 400 || res.num("status") == 403) {
+                            orgId = ""
+                            res = tgGet(ctx, http, "/v1/billing/usage", baseQ)
+                        }
+                    } else {
+                        res = tgGet(ctx, http, "/v1/billing/usage", baseQ)
+                    }
+                    if !res.flag("ok") {
+                        st := res.num("status")
+                        if st == 404 {
+                            return ClientReply.Err("Together's billing usage API is in beta and has not been enabled for this organization yet. Ask Together support to turn it on; spend appears here on the next collection.", 404)
+                        }
+                        if st == 401 || st == 403 {
+                            return ClientReply.Err("Together refused the billing usage request for this API key. Use a key from a project in the organization you want to report on.", st)
+                        }
+                        return ClientReply.Err(res.text("error"), st)
+                    }
+                    report := res.get("body")
+                    currency := report.text("currency") != "" ? report.text("currency") : "USD"
+                    checked := requireListPage(report, vendorName(), "/v1/billing/usage", "data")
+                    if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                    for win in checked.rows("items") {
+                        stStr := win.text("start_time")
+                        date := win.text("date") != "" ? win.text("date") : (len(stStr) >= 10 ? substring(stStr, 0, 10) : "")
+                        if date == "" || date < fromDate || date > toDate { continue }
+                        for item in win.rows("line_items") {
+                            amtVal := decimalVal(item.get("cost"))
+                            if amtVal.kind() != "number" || amtVal.asNum() == 0 { continue }
+                            amount := amtVal.asNum()
+                            row := costRowFor(date, currency, item)
+                            key := costRowKey(row)
+                            if merged.has(key) {
+                                existing := merged.getOr(key, Json {})
+                                merged.put(key, existing.set("amount", jsonValue(existing.num("amount") + amount)))
+                            } else {
+                                order.push(key)
+                                merged.put(key, row.set("amount", jsonValue(amount)))
+                            }
+                        }
+                    }
+                    nextCursor := report.text("next_cursor")
+                    if nextCursor == "" {
+                        finished = true
+                        break
+                    }
+                    after = nextCursor
+                    page = page + 1
+                }
+                if !finished {
+                    truncErr := listTruncatedError(vendorName(), "/v1/billing/usage", order.length, maxBillingPages(), 0)
+                    return ClientReply.Err(truncErr.errorMessage(), 0)
+                }
+            }
+
+            var out: Json[] = []
+            for k in order {
+                out.push(withAiCostTags(merged.getOr(k, Json {}), Json { provider: "together" }))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if resourceTypeId != "managed-endpoint" { return ClientReply.Ok(jsonValue([])) }
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - 24 * 60 * 60 * 1000
+            aRes := fetchAnalytics(externalIdOf(resourceId), startMs, endMs, true)
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), 0) }
+
+            var keyOrder: string[] = []
+            ptsByKey := dict<Json[]>()
+            for bucket in aRes.get("body").rows("timeSeries") {
+                tsMs := isoMillis(bucket.text("timestamp"))
+                if !finite(tsMs) { continue }
+                vals := bucket.get("values")
+                if vals.kind() != "object" { continue }
+                for k in vals.keys() {
+                    v := vals.get(k)
+                    if v.kind() != "number" || !finite(v.asNum()) { continue }
+                    if !ptsByKey.has(k) { keyOrder.push(k) }
+                    var list = ptsByKey.getOr(k, [])
+                    list.push(Json { timestamp: tsMs, value: v.asNum() })
+                    ptsByKey.put(k, list)
+                }
+            }
+
+            var series: Json[] = []
+            for k in keyOrder {
+                meta := analyticsSeriesMeta(k)
+                pts := sorted(ptsByKey.getOr(k, []), (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+                var s = Json { label: meta.text("label"), points: pts }
+                if meta.text("unit") != "" { s = s.set("unit", jsonValue(meta.text("unit"))) }
+                series.push(s)
+            }
+            return ClientReply.Ok(jsonValue(series))
+        },
+
+        getLogs: (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+            if typeId != "managed-endpoint" {
+                return ClientReply.Err("Together plugin: logs not supported for type \"" + typeId + "\"", 0)
+            }
+            endpointId := externalIdOf(resourceId)
+            pRes := projectOf(endpointId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 500
+            limit := min(max(rawTail, 1), 10000)
+            res := tgGet(ctx, http, endpointPath(pRes.text("projectId"), endpointId) + "/events", Json { limit })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var lines: string[] = []
+            for ev in res.get("body").rows("data") {
+                lines.push(formatEndpointEvent(ev))
+            }
+            ordered := reversed(lines)
+            var text = ""
+            for l in ordered { text = text + l + "\n" }
+            return ClientReply.Ok(Json { text, containers: [], activeContainer: "" })
+        },
+
+        enrichDetail: (resource: Json) => {
+            rtId := resource.text("resourceTypeId")
+            extId := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+            var outputs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+
+            if rtId == "managed-endpoint" {
+                endMs := now()
+                aRes := fetchAnalytics(extId, endMs - 24 * 60 * 60 * 1000, endMs, false)
+                if aRes.flag("ok") && aRes.get("body").get("metrics").present() {
+                    outputs = outputs.set("__analytics__", jsonValue(aRes.get("body").get("metrics").encode()))
+                }
+
+                mRes := dedicatedModels()
+                modelsJson := mRes.flag("ok") ? jsonValue(mRes.rows("items")) : jsonValue(null)
+                pRes := projectOf(extId)
+                if pRes.flag("ok") {
+                    ePath := endpointPath(pRes.text("projectId"), extId)
+                    epRes := tgGet(ctx, http, ePath, Json {})
+                    dRes := tgDmiGetAll(ctx, http, ePath + "/deployments", "data", Json {}, 500, 20, true)
+                    if epRes.flag("ok") && dRes.flag("ok") {
+                        weights := dict<number>()
+                        for entry in epRes.get("body").rows("trafficSplit") {
+                            weights.put(entry.text("deploymentId"), entry.num("weight"))
+                        }
+                        var stashed: Json[] = []
+                        for dep in dRes.rows("items") {
+                            depId := dep.text("id")
+                            depModelId := dep.text("modelId")
+                            var modelLabel = depModelId
+                            if modelsJson.kind() == "array" {
+                                for m in modelsJson.list() {
+                                    if m.text("id") == depModelId && m.text("displayName") != "" {
+                                        modelLabel = m.text("displayName")
+                                        break
+                                    }
+                                }
+                            }
+                            stashed.push(Json {
+                                id: depId,
+                                name: dep.text("name"),
+                                model: modelLabel,
+                                hardware: dep.text("hardware"),
+                                state: dep.get("status").text("state"),
+                                readyReplicas: dep.get("status").num("readyReplicas"),
+                                minReplicas: dep.get("autoscaling").num("minReplicas"),
+                                maxReplicas: dep.get("autoscaling").num("maxReplicas"),
+                                inactiveTimeout: dep.num("inactiveTimeout"),
+                                maxConcurrent: dep.text("maxConcurrentRequestsPerReplica"),
+                                weight: weights.getOr(depId, 0)
+                            })
+                        }
+                        outputs = outputs.set("__deployments__", jsonValue(jsonValue(stashed).encode()))
+                        if modelsJson.kind() == "array" {
+                            profRes := deploymentProfileOptions(modelsJson)
+                            if profRes.flag("ok") {
+                                outputs = outputs.set("__profiles__", jsonValue(jsonValue(profRes.rows("options")).encode()))
+                            }
+                        }
+                    }
+                }
+                return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+            }
+
+            if rtId == "fine-tune" {
+                id := pathEncode(extId)
+                evRes := tgGet(ctx, http, "/v1/fine-tunes/" + id + "/events", Json {})
+                cpRes := tgGet(ctx, http, "/v1/fine-tunes/" + id + "/checkpoints", Json {})
+                events := evRes.flag("ok") ? evRes.get("body").rows("data") : []
+                checkpoints := cpRes.flag("ok") ? cpRes.get("body").rows("data") : []
+                outputs = outputs.set("__events__", jsonValue(jsonValue(events).encode()))
+                outputs = outputs.set("__checkpoints__", jsonValue(jsonValue(checkpoints).encode()))
+                return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+            }
+
+            return ClientReply.Ok(resource)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            gRes := getResourceInternal(resourceTypeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            resource := gRes.get("resource")
+            fields := resource.get("fields")
+            var stats: Json[] = []
+
+            if resourceTypeId == "endpoint" {
+                mapped := mapEndpointState(fields.text("state"))
+                st := mapped.text("status")
+                stats.push(Json {
+                    label: "State",
+                    value: mapped.text("label"),
+                    variant: st == "healthy" ? "status-healthy" : (st == "error" ? "status-error" : "default")
+                })
+                stats.push(Json {
+                    label: "Replicas",
+                    value: "" + fields.num("minReplicas") + " – " + fields.num("maxReplicas")
+                })
+                if fields.text("hardware") != "" { stats.push(Json { label: "Hardware", value: fields.text("hardware") }) }
+            } else if resourceTypeId == "fine-tune" {
+                mapped := mapFineTuneStatus(fields.text("status"))
+                st := mapped.text("status")
+                stats.push(Json {
+                    label: "Status",
+                    value: mapped.text("label"),
+                    variant: st == "healthy" ? "status-healthy" : (st == "error" ? "status-error" : "default")
+                })
+                if fields.get("tokenCount").present() {
+                    stats.push(Json { label: "Tokens", value: formatNumber(fields.num("tokenCount")) })
+                }
+                if fields.get("totalPrice").present() {
+                    stats.push(Json { label: "Price", value: "$" + fixed(fields.num("totalPrice"), 2) })
+                }
+            } else if resourceTypeId == "batch" {
+                mapped := mapBatchStatus(fields.text("status"))
+                st := mapped.text("status")
+                stats.push(Json {
+                    label: "Status",
+                    value: mapped.text("label"),
+                    variant: st == "healthy" ? "status-healthy" : (st == "error" ? "status-error" : "default")
+                })
+                if fields.get("progress").present() {
+                    stats.push(Json { label: "Progress", value: fixed(fields.num("progress"), 0) + "%" })
+                }
+            } else if resourceTypeId == "file" {
+                if fields.get("bytes").present() { stats.push(Json { label: "Size", value: formatBytes(fields.num("bytes")) }) }
+                if fields.get("lineCount").present() { stats.push(Json { label: "Lines", value: formatNumber(fields.num("lineCount")) }) }
+            } else if resourceTypeId == "model" {
+                if fields.get("contextLength").present() { stats.push(Json { label: "Context", value: formatNumber(fields.num("contextLength")) + " tokens" }) }
+                if fields.get("inputPrice").present() { stats.push(Json { label: "Input", value: "$" + fields.get("inputPrice").asText() + "/1M" }) }
+                if fields.get("outputPrice").present() { stats.push(Json { label: "Output", value: "$" + fields.get("outputPrice").asText() + "/1M" }) }
+            } else if resourceTypeId == "hardware" {
+                if fields.text("gpuType") != "" {
+                    gc := fields.get("gpuCount").present() ? fields.num("gpuCount") : 1
+                    stats.push(Json { label: "GPU", value: "" + gc + "× " + fields.text("gpuType") })
+                }
+                if fields.text("availability") != "" {
+                    avail := fields.text("availability")
+                    stats.push(Json {
+                        label: "Availability",
+                        value: titleCase(avail),
+                        variant: avail == "available" ? "status-healthy" : "status-degraded"
+                    })
+                }
+            } else if resourceTypeId == "evaluation" {
+                mapped := mapEvaluationStatus(fields.text("status"))
+                stats.push(Json { label: "Status", value: mapped.text("label") })
+                if fields.text("type") != "" { stats.push(Json { label: "Type", value: titleCase(fields.text("type")) }) }
+            } else if resourceTypeId == "managed-endpoint" {
+                stats.push(Json { label: "Deployments", value: "" + fields.num("deploymentCount") })
+                endMs := now()
+                extId := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+                aRes := fetchAnalytics(extId, endMs - 24 * 60 * 60 * 1000, endMs, false)
+                if aRes.flag("ok") {
+                    metrics := aRes.get("body").get("metrics")
+                    totalVal := decimalVal(metrics.get("requestMetrics").get("totalRequests"))
+                    if totalVal.kind() == "number" {
+                        stats.push(Json { label: "Requests (24h)", value: formatNumber(totalVal.asNum()) })
+                    }
+                    errRate := metrics.get("errorMetrics").get("errorRate")
+                    if errRate.kind() == "number" {
+                        er := errRate.asNum()
+                        stats.push(Json {
+                            label: "Error Rate",
+                            value: formatPercent(errRate),
+                            variant: er >= 5 ? "status-error" : (er > 0 ? "status-degraded" : "default")
+                        })
+                    }
+                    p50 := metrics.get("latencyMetrics").get("latencyP50Ms")
+                    if p50.kind() == "number" {
+                        stats.push(Json { label: "Latency p50", value: formatMs(p50) })
+                    }
+                }
+            } else if resourceTypeId == "gpu-cluster" {
+                mapped := mapClusterStatus(fields.text("status"))
+                st := mapped.text("status")
+                stats.push(Json {
+                    label: "Status",
+                    value: mapped.text("label"),
+                    variant: st == "healthy" ? "status-healthy" : ((st == "error" || st == "degraded") ? "status-degraded" : "default")
+                })
+                if fields.get("numGpus").present() {
+                    stats.push(Json { label: "GPUs", value: trim("" + fields.num("numGpus") + "× " + gpuTypeLabel(fields.text("gpuType"))) })
+                }
+                if fields.text("region") != "" { stats.push(Json { label: "Region", value: fields.text("region") }) }
+            } else if resourceTypeId == "shared-volume" {
+                mapped := mapVolumeStatus(fields.text("status"))
+                stats.push(Json { label: "Status", value: mapped.text("label") })
+                if fields.get("sizeTib").present() { stats.push(Json { label: "Size", value: fields.get("sizeTib").asText() + " TiB" }) }
+            }
+            return ClientReply.Ok(jsonValue(stats))
+        },
+
+        renderDetail: (resource: Json) => {
+            return ClientReply.Ok(renderTogetherDetail(resource, resourceTypes))
+        },
+
+        renderSidebarItem: (resource: Json) => {
+            return renderTogetherSidebar(resource)
+        },
+
+        capabilities
+    }
+}

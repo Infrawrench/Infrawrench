@@ -1,0 +1,284 @@
+import { jsonValue, readJson } from "std/json"
+import { fromBase64, utf8 } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { startsWith, substring, len } from "std/str"
+import { min } from "std/math"
+import { appendQuery, pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func supabaseApiBase() string {
+    return "https://api.supabase.com"
+}
+
+export func projectUrl(ref: string) string {
+    return "https://" + ref + ".supabase.co"
+}
+
+export func friendlyError(status: number, path: string, raw: string) string {
+    var detail = ""
+    parsed := readJson(raw)
+    if parsed.exists() {
+        if parsed.kind() == "object" {
+            var candidate = parsed.get("message")
+            if !candidate.present() { candidate = parsed.get("msg") }
+            if !candidate.present() { candidate = parsed.get("error") }
+            if candidate.kind() == "string" {
+                detail = candidate.asText()
+            } else if candidate.kind() == "object" && candidate.get("message").present() {
+                detail = candidate.get("message").asText()
+            }
+        }
+    } else {
+        detail = substring(raw, 0, min(len(raw), 300))
+    }
+
+    if status == 401 {
+        return "Supabase API error 401: the access token was rejected. Create a new token at supabase.com/dashboard/account/tokens and update the account."
+    }
+    if status == 403 && detail == "" {
+        return "Supabase API error 403 for " + path + ": the access token's scopes do not allow this call."
+    }
+    if status == 429 {
+        return "Supabase API error 429 for " + path + ": rate limited (120 requests a minute per project, far fewer for logs and analytics). Try again shortly."
+    }
+    if detail != "" {
+        return "Supabase API error " + status + " for " + path + ": " + detail
+    }
+    return "Supabase API error " + status + " for " + path
+}
+
+export func storageHeaders(key: string) Json {
+    var headers = Json {
+        apikey: key,
+        Accept: "application/json"
+    }
+    if startsWith(key, "eyJ") {
+        headers = headers.set("Authorization", jsonValue("Bearer " + key))
+    }
+    return headers
+}
+
+func parseLenientResponse(status: number, errorPath: string, rawBody: string, responseAs: string) Json {
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            error: friendlyError(status, errorPath, rawBody)
+        }
+    }
+    if responseAs == "text" {
+        return Json { ok: true, status, body: rawBody }
+    }
+    if rawBody == "" {
+        return Json { ok: true, status, body: null }
+    }
+    parsed := readJson(rawBody)
+    if parsed.exists() {
+        return Json { ok: true, status, body: parsed }
+    }
+    return Json { ok: true, status, body: rawBody }
+}
+
+func sendJsonRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    url: string,
+    errorPath: string,
+    method: string,
+    headers: Json,
+    body: Json,
+    responseAs: string
+) Json {
+    hasBody := body.present()
+    var reqHeaders = headers
+    if hasBody {
+        reqHeaders = reqHeaders.set("Content-Type", jsonValue("application/json"))
+    }
+    encodedBody := hasBody ? body.encode() : ""
+    caCert := ctx.text("caCert")
+
+    if httpService.request != null {
+        var req = Json {
+            url,
+            method,
+            headers: reqHeaders
+        }
+        if hasBody { req = req.set("body", jsonValue(encodedBody)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "Supabase network error for " + errorPath }
+        }
+        return parseLenientResponse(res.num("status"), errorPath, res.text("body"), responseAs)
+    }
+
+    var reqInput = Json {
+        url,
+        method,
+        headers: reqHeaders,
+        maxBytes: 16777216,
+        timeoutMs: 60000
+    }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(encodedBody).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, error: "Supabase network error for " + errorPath }
+    }
+    rawBytes := fromBase64(res.text("bodyBase64"))
+    rawBody := rawBytes.present() ? rawBytes.text() : ""
+    return parseLenientResponse(res.num("status"), errorPath, rawBody, responseAs)
+}
+
+export func supabaseRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    responseAs: string
+) Json {
+    baseUrl := ctx.text("baseUrl") != "" ? ctx.text("baseUrl") : supabaseApiBase()
+    fullPath := appendQuery(path, query)
+    headers := Json {
+        Authorization: "Bearer " + ctx.text("token"),
+        Accept: responseAs == "text" ? "text/plain" : "application/json"
+    }
+    return sendJsonRequest(ctx, httpService, baseUrl + fullPath, path, method, headers, body, responseAs)
+}
+
+export func sbGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return supabaseRequest(ctx, httpService, "GET", path, query, jsonValue(null), "json")
+}
+
+export func sbGetText(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return supabaseRequest(ctx, httpService, "GET", path, query, jsonValue(null), "text")
+}
+
+export func sbPost(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return supabaseRequest(ctx, httpService, "POST", path, query, body, "json")
+}
+
+export func sbPut(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return supabaseRequest(ctx, httpService, "PUT", path, query, body, "json")
+}
+
+export func sbPatch(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return supabaseRequest(ctx, httpService, "PATCH", path, query, body, "json")
+}
+
+export func sbDelete(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return supabaseRequest(ctx, httpService, "DELETE", path, query, body, "json")
+}
+
+export func sbStorageRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    ref: string,
+    key: string,
+    method: string,
+    path: string,
+    body: Json
+) Json {
+    url := projectUrl(ref) + "/storage/v1" + path
+    return sendJsonRequest(ctx, httpService, url, "storage" + path, method, storageHeaders(key), body, "json")
+}
+
+export func postBytes(
+    ctx: Json,
+    httpService: HttpHostServices,
+    url: string,
+    errorPath: string,
+    headers: Json,
+    bodyBase64: string
+) Json {
+    caCert := ctx.text("caCert")
+    if httpService.requestBytes != null || httpService.request != null {
+        var req = Json {
+            url,
+            method: "POST",
+            headers
+        }
+        if caCert != "" {
+            req = req.set("caCert", jsonValue(caCert))
+        }
+        var res = Json {}
+        if httpService.requestBytes != null {
+            bodyBytes := bodyBase64 != "" ? fromBase64(bodyBase64) : utf8("")
+            res = httpService.requestBytes(req, bodyBytes.present() ? bodyBytes : utf8(""))
+        } else if httpService.request != null {
+            req = req.set("bodyBase64", jsonValue(bodyBase64))
+            res = httpService.request(req)
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "Supabase network error for " + errorPath }
+        }
+        return parseLenientResponse(res.num("status"), errorPath, res.text("body"), "json")
+    }
+
+    res := fetchOnce(Json {
+        url,
+        method: "POST",
+        headers,
+        bodyBase64,
+        maxBytes: 16777216,
+        timeoutMs: 60000
+    })
+    if !res.present() {
+        return Json { ok: false, status: 0, error: "Supabase network error for " + errorPath }
+    }
+    rawBytes := fromBase64(res.text("bodyBase64"))
+    rawBody := rawBytes.present() ? rawBytes.text() : ""
+    return parseLenientResponse(res.num("status"), errorPath, rawBody, "json")
+}
+
+export func deployFunctionBundle(
+    ctx: Json,
+    httpService: HttpHostServices,
+    ref: string,
+    slug: string,
+    contentType: string,
+    bodyBase64: string
+) Json {
+    baseUrl := ctx.text("baseUrl") != "" ? ctx.text("baseUrl") : supabaseApiBase()
+    path := "/v1/projects/" + pathEncode(ref) + "/functions/deploy"
+    url := baseUrl + appendQuery(path, Json { slug })
+    headers := Json {
+        Authorization: "Bearer " + ctx.text("token"),
+        Accept: "application/json",
+        "Content-Type": contentType
+    }
+    return postBytes(ctx, httpService, url, path, headers, bodyBase64)
+}
+
+export func uploadStorageBytes(
+    ctx: Json,
+    httpService: HttpHostServices,
+    ref: string,
+    key: string,
+    path: string,
+    errorPath: string,
+    contentType: string,
+    bodyBase64: string
+) Json {
+    url := projectUrl(ref) + "/storage/v1" + path
+    headers := storageHeaders(key)
+        .set("Content-Type", jsonValue(contentType))
+        .set("x-upsert", jsonValue("true"))
+    return postBytes(ctx, httpService, url, errorPath, headers, bodyBase64)
+}
+
+export func supabaseList(body: Json, path: string, key: string) Json {
+    checked := requireListPage(body, "Supabase", path, key)
+    if !checked.flag("ok") {
+        return Json {
+            ok: false,
+            status: 0,
+            incompleteList: true,
+            error: checked.text("error")
+        }
+    }
+    return Json { ok: true, items: checked.get("items") }
+}

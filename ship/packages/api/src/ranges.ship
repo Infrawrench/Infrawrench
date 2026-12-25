@@ -1,0 +1,68 @@
+import { floor, parseNumber } from "std/math"
+import { isoFromMillis, utcMillis, isoMillis } from "std/time"
+import { substring } from "std/str"
+
+const DAY_MS = 86400000
+
+export func dayOf(millis: number) string { return substring(isoFromMillis(millis), 0, 10) }
+
+export func dayMillis(day: string) number { return isoMillis(day + "T00:00:00.000Z") }
+
+// Days from one to the other, counting both.
+export func daySpan(first: string, last: string) number {
+    days := floor((dayMillis(last) - dayMillis(first)) / DAY_MS) + 1
+    return days < 1 ? 1 : days
+}
+
+export func dayPlus(day: string, days: number) string { return dayOf(dayMillis(day) + days * DAY_MS) }
+
+export struct Window {
+    first: string
+    last: string
+}
+
+// The same number of days, just before.
+export func windowBefore(w: Window) Window { return Window { first: dayPlus(w.first, -daySpan(w.first, w.last)), last: dayPlus(w.first, -1) } }
+
+// The days a saved card covers: `{kind: "relative", preset}` or
+// `{kind: "absolute", from, to}`. Anything else is the last 30 days.
+export func savedWindow(picked: Json, nowSec: number) Window {
+    if picked.text("from") != "" && picked.text("to") != "" { return Window { first: picked.text("from"), last: picked.text("to") } }
+    today := dayOf(nowSec * 1000)
+    year := parseNumber(substring(today, 0, 4))
+    month := parseNumber(substring(today, 5, 7))
+    date := parseNumber(substring(today, 8, 10))
+    preset := picked.kind() == "string" ? picked.asText() : picked.text("preset")
+    since := (first: string) => Window { first, last: today }
+    if preset == "7d" { return since(dayPlus(today, -6)) }
+    if preset == "14d" { return since(dayPlus(today, -13)) }
+    if preset == "90d" { return since(dayPlus(today, -89)) }
+    if preset == "mtd" { return since(dayOf(utcMillis(year, month, 1))) }
+    if preset == "last_month" { return Window { first: dayOf(utcMillis(year, month - 1, 1)), last: dayPlus(dayOf(utcMillis(year, month, 1)), -1) } }
+    if preset == "qtd" { return since(dayOf(utcMillis(year, floor((month - 1) / 3) * 3 + 1, 1))) }
+    if preset == "ytd" { return since(dayOf(utcMillis(year, 1, 1))) }
+    if preset == "6m" { return since(dayOf(utcMillis(year, month - 6, date))) }
+    if preset == "12m" { return since(dayOf(utcMillis(year - 1, month, date))) }
+    return since(dayPlus(today, -29))
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func saved_ranges_cover_the_days_people_picked() {
+        // 5 January 2026
+        shown := (picked: Json) => {
+            w := savedWindow(picked, 1767600000)
+            return w.first + " " + w.last
+        }
+        assertEq(shown(Json { kind: "relative", preset: "7d" }), "2025-12-30 2026-01-05")
+        assertEq(shown(Json { kind: "relative", preset: "last_month" }), "2025-12-01 2025-12-31")
+        assertEq(shown(Json { kind: "relative", preset: "6m" }), "2025-07-05 2026-01-05")
+        assertEq(shown(Json { kind: "relative", preset: "qtd" }), "2026-01-01 2026-01-05")
+        assertEq(shown(Json { kind: "absolute", "from": "2025-03-01", to: "2025-03-09" }), "2025-03-01 2025-03-09")
+        assertEq(shown(Json {}), "2025-12-07 2026-01-05")
+        before := windowBefore(Window { first: "2025-03-01", last: "2025-03-09" })
+        assertEq(before.first + " " + before.last, "2025-02-20 2025-02-28")
+    }
+}

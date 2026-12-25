@@ -1,0 +1,69 @@
+import { readJson, jsonValue } from "std/json"
+import { numberText } from "std/intl"
+import { abs, fixed, floor, round } from "std/math"
+import { join } from "std/str"
+import { textOr } from "../../records"
+import { summary } from "./labels"
+
+export func kpiValue(result: Json, value: Json, locale: string) string {
+    if value.kind() != "number" { return "-" }
+    n := value.asNum()
+    unit := result.text("unit")
+    per := result.text("perUnit")
+    if unit == "percent" { return "" + round(n) + "%" }
+    if unit == "count" { return numberText(n,locale,"",0,0) }
+    if unit == "quantity" {
+        decimals := abs(n) < 10 && floor(n) != n ? 2 : 0
+        return numberText(n,locale,"",0,decimals) + (per != "" ? " " + per : "")
+    }
+    digits := unit == "money_per_unit" || abs(n) < 10 ? 2 : 0
+    amount := numberText(n,locale,textOr(result.text("currency"),"USD"),digits,digits)
+    return textOr(amount,fixed(n,digits)) + (unit == "money_per_unit" && per != "" ? " / " + per : "")
+}
+
+export func signedPercent(value: Json) string {
+    if value.kind() != "number" { return "" }
+    return (value.asNum() > 0 ? "+" : "") + fixed(value.asNum(),1) + "%"
+}
+
+func changeLabel(result: Json, locale: string) string {
+    if result.get("change").kind() != "number" { return "" }
+    delta := result.num("change")
+    sign := delta > 0 ? "+" : delta < 0 ? "-" : ""
+    style := result.text("unit") == "money_per_unit" ? result.dropKey("perUnit") : result
+    text := result.text("unit") == "percent" ? numberText(abs(delta),locale,"",0,1) + " pts" : kpiValue(style,jsonValue(abs(delta)),locale)
+    percentage := signedPercent(result.get("changePercent"))
+    return sign+text+(percentage == "" ? "" : " ("+percentage+")")
+}
+
+func period(first: string, last: string) string {
+    if first == "" || last == "" { return "" }
+    return first == last ? first : first + " – " + last
+}
+
+func subtitle(name: string, description: string, dates: string) string {
+    var parts: string[] = []
+    for part in [name,description,dates] {
+        if part != "" { parts.push(part) }
+    }
+    return join(parts," · ")
+}
+
+export func kpiCard(raw: string, data: string, locale: string) string {
+    result := readJson(data)
+    config := readJson(raw)
+    label := summary(config.get("source"))
+    dates := period(result.text("from"),result.text("to"))
+    prior := period(result.text("previousFrom"),result.text("previousTo"))
+    delta := result.num("change")
+    source := result.text("sourceName")
+    tone := delta == 0 ? "neutral" : (delta > 0) == result.flag("upIsGood") ? "good" : "bad"
+    return Json {
+        summary: label, subtitle: subtitle(source,label,dates), period: subtitle(source,"",dates),
+        value: kpiValue(result,result.get("value"),locale), note: result.get("note"),
+        limit: result.get("limit").present() ? "of " + kpiValue(result,result.get("limit"),locale) + " budget" : "",
+        change: config.flag("comparePreviousPeriod") ? changeLabel(result,locale) : "",
+        direction: delta == 0 && result.get("change").present() ? "" : delta > 0 ? "up" : "down", tone,
+        previous: "Previous: " + kpiValue(result,result.get("previous"),locale) + (prior == "" ? "" : " (" + prior + ")")
+    }.encode()
+}

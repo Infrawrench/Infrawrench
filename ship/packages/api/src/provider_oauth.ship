@@ -1,0 +1,752 @@
+import { embed } from "std/embed"
+import { utf8 } from "std/bytes"
+import { buildAad, decrypt, encrypt, randomBytesHex, digestBytes } from "std/crypto"
+import { get as envGet } from "std/env"
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { testPattern } from "std/regex"
+import { indexOf, join, len, replace, split, startsWith, stripPrefix, stripSuffix, substring, toUpper, trim } from "std/str"
+import { decodeUrlComponent, encodeUrlComponent, resolveUrl } from "std/url"
+import { isoFromMillis } from "std/time"
+import { oauthCredentialKey, parseOAuthTokenResponse, readOAuthGrantState } from "@infrawrench/ship-plugin-base"
+import { ClientReply, OAuthHostServices, Plugin, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { currentMillis } from "./auth"
+import { findRow } from "./found"
+import { ask, providerHttp } from "./outbound"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+import { ApiServices, RouteContext, jsonError, paramOf } from "./types"
+
+// "Connect with" a provider. Nothing is stored while somebody signs in: the
+// state and the grant travel sealed, and only saving the account opens them.
+// The grant then lives with the account's credentials under `__oauth`, where
+// its access token is renewed before anything uses it.
+
+const MESSAGE = "infrawrench:provider-oauth"
+const STATE_AAD = "provider-oauth:state"
+const GRANT_AAD = "provider-oauth:grant"
+const STATE_MS = 900000
+const GRANT_MS = 1800000
+const RENEW_BEFORE_MS = 300000
+const TOKEN_TIMEOUT_MS = 30000
+
+// ---- The client this server is to a provider ----
+
+func setting(pluginId: string, name: string) string {
+    var key = ""
+    for c in split(toUpper(pluginId), "") { key = key + (testPattern("^[A-Z0-9]$", "", c) ? c : "_") }
+    return trim(envGet("PROVIDER_OAUTH_" + key + "_" + name) ?? "")
+}
+
+func registration(declaration: Json) string {
+    return declaration.text("clientRegistration") != "" ? declaration.text("clientRegistration") : "static"
+}
+
+func isPublic(declaration: Json) bool { return declaration.get("clients").get("server").text("auth") == "none" }
+
+// How to introduce ourselves to the token endpoint with this id and secret.
+func clientFor(declaration: Json, id: string, secret: string) Json {
+    if isPublic(declaration) || secret == "" { return Json { clientId: id, auth: "none" } }
+    method := declaration.get("clients").get("server").text("auth")
+    return Json { clientId: id, clientSecret: secret, auth: method != "" ? method : "client_secret_post" }
+}
+
+// The client from the environment, or null when it is not set up. One that is
+// registered for each sign-in comes from there instead.
+func configuredClient(manifest: Json) Json {
+    declaration := manifest.get("oauth")
+    how := registration(declaration)
+    if how == "none" { return Json { clientId: "", auth: "none" } }
+    if how == "dynamic" { return jsonValue(null) }
+    id := setting(manifest.text("id"), "CLIENT_ID")
+    secret := isPublic(declaration) ? "" : setting(manifest.text("id"), "CLIENT_SECRET")
+    if id == "" || (secret == "" && !isPublic(declaration)) { return jsonValue(null) }
+    return clientFor(declaration, id, secret)
+}
+
+// The provider's flow when this server can run it, or null.
+func offered(manifest: Json) Json {
+    declaration := manifest.get("oauth")
+    if declaration.kind() != "object" || !declaration.get("clients").get("server").present() || declaration.flag("existingGrantsOnly") { return jsonValue(null) }
+    if registration(declaration) == "static" && !configuredClient(manifest).present() { return jsonValue(null) }
+    return declaration
+}
+
+// What the list of providers says about it, or null for no Connect button.
+export func oauthSummary(manifest: Json) Json {
+    declaration := offered(manifest)
+    if !declaration.present() { return declaration }
+    var out = Json { access: declaration.get("access"), refresh: declaration.get("refresh") }
+    if declaration.text("docsUrl") != "" { out = out.set("docsUrl", declaration.get("docsUrl")) }
+    clients := declaration.get("clients").get("desktop").present() ? ["server", "desktop"] : ["server"]
+    return out.set("tokenField", declaration.get("tokenField")).set("clients", jsonValue(clients))
+}
+
+func appUrl(services: ApiServices) string { return services.baseUrl != "" ? stripSuffix(services.baseUrl, "/") : "http://localhost:3000" }
+
+func redirectUri(services: ApiServices, pluginId: string) string {
+    return appUrl(services) + "/api/provider-oauth/" + encodeUrlComponent(pluginId) + "/callback"
+}
+
+// ---- Sealing ----
+
+func urlSafe(base64: string) string { return replace(replace(replace(base64, "+", "-"), "/", "_"), "=", "") }
+
+func plainBase64(text: string) string {
+    var out = replace(replace(text, "-", "+"), "_", "/")
+    for len(out) % 4 != 0 { out = out + "=" }
+    return out
+}
+
+func sealed(services: ApiServices, value: Json, aad: string) string {
+    return match encrypt(value.encode(), services.encryptionKey, aad) {
+        ok(secret) => urlSafe(secret.iv) + "." + urlSafe(stripPrefix(secret.ciphertext, "v2:")),
+        err(e) => {
+            eprintln("[provider-oauth] could not seal: " + e.message)
+            return ""
+        },
+    }
+}
+
+// What was sealed for the same purpose and has not expired, or null.
+func unsealed(services: ApiServices, text: string, aad: string) Json {
+    nothing := jsonValue(null)
+    if len(text) > 16384 || !testPattern("^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$", "", text) { return nothing }
+    dot := indexOf(text, ".")
+    value := match decrypt("v2:" + plainBase64(substring(text, dot + 1, len(text))), plainBase64(substring(text, 0, dot)), services.encryptionKey, aad) {
+        ok(plain) => readJson(plain),
+        err(_) => nothing,
+    }
+    return value.kind() == "object" && value.get("exp").kind() == "number" && value.num("exp") > currentMillis(services) ? value : nothing
+}
+
+// ---- The protocol ----
+
+// As a browser's form does it, which providers compare byte for byte.
+func formText(text: string) string {
+    var out = replace(encodeUrlComponent(text), "%20", "+")
+    for pair in [["!", "%21"], ["'", "%27"], ["(", "%28"], [")", "%29"], ["~", "%7E"]] { out = replace(out, pair[0], pair[1]) }
+    return out
+}
+
+func form(fields: Json) string {
+    var parts: string[] = []
+    for key in fields.keys() { parts.push(formText(key) + "=" + formText(fields.text(key))) }
+    return join(parts, "&")
+}
+
+func formFields(text: string) Json {
+    var out = Json {}
+    for part in split(text, "&") {
+        if part == "" { continue }
+        at := indexOf(part, "=")
+        name := at < 0 ? part : substring(part, 0, at)
+        value := at < 0 ? "" : substring(part, at + 1, len(part))
+        out = out.set(decodeUrlComponent(replace(name, "+", " ")), jsonValue(decodeUrlComponent(replace(value, "+", " "))))
+    }
+    return out
+}
+
+func authorizeUrl(declaration: Json, params: Json) string {
+    scopes := declaration.rows("scopes")
+    var names: string[] = []
+    for scope in scopes { names.push(scope.asText()) }
+    var query = Json { response_type: "code", client_id: params.text("clientId"), redirect_uri: params.text("redirectUri"), state: params.text("state") }
+    if names.length > 0 { query = query.set("scope", jsonValue(join(names, declaration.text("scopeSeparator") != "" ? declaration.text("scopeSeparator") : " "))) }
+    if params.text("codeChallenge") != "" { query = query.set("code_challenge", params.get("codeChallenge")).set("code_challenge_method", jsonValue("S256")) }
+    more := declaration.get("authorizeParams")
+    for key in more.keys() { query = query.set(key, more.get(key)) }
+    return declaration.text("authorizeUrl") + "?" + form(query)
+}
+
+struct Tokens {
+    tokens: Json
+    problem: string
+    // The provider will never accept this grant again.
+    revoked: bool
+}
+
+func noTokens(problem: string, revoked: bool) Tokens { return Tokens { tokens: Json {}, problem, revoked } }
+
+func askTokens(services: ApiServices, declaration: Json, fields: Json, client: Json) Tokens {
+    var body = fields
+    var headers = Json { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }
+    if client.text("auth") == "client_secret_basic" {
+        pair := encodeUrlComponent(client.text("clientId")) + ":" + encodeUrlComponent(client.text("clientSecret"))
+        headers = headers.set("Authorization", jsonValue("Basic " + utf8(pair).base64()))
+    } else {
+        body = body.set("client_id", jsonValue(client.text("clientId")))
+        if client.text("clientSecret") != "" { body = body.set("client_secret", client.get("clientSecret")) }
+    }
+    reply := ask(services, Json { method: "POST", url: declaration.text("tokenUrl"), headers, body: form(body), timeoutMs: TOKEN_TIMEOUT_MS })
+    status := reply.num("status")
+    if status == 0 { return noTokens(reply.text("error") != "" ? reply.text("error") : "No answer", false) }
+    parsed := readJson(reply.text("body"))
+    // Some answer an error as a form.
+    answer := parsed.present() ? parsed : formFields(reply.text("body"))
+    code := answer.get("error").kind() == "string" ? answer.text("error") : ""
+    if status < 200 || status >= 300 || code != "" {
+        said := answer.get("error_description")
+        // GitHub answers 200 to a refresh token that is dead.
+        revoked := code == "invalid_grant" || code == "invalid_token" || code == "unauthorized_client" || code == "bad_refresh_token"
+        return noTokens(said.kind() == "string" ? said.asText() : code != "" ? code : "Token endpoint returned HTTP " + status, revoked)
+    }
+    at := currentMillis(services)
+    var tokens = parseOAuthTokenResponse(answer, at)
+    if tokens.text("accessToken") == "" { return noTokens(tokens.text("error"), false) }
+    if !tokens.get("expiresAt").present() && declaration.num("defaultExpiresIn") > 0 { tokens = tokens.set("expiresAt", jsonValue(at + declaration.num("defaultExpiresIn") * 1000)) }
+    return Tokens { tokens, problem: "", revoked: false }
+}
+
+// ---- The grant an account keeps ----
+
+func withTokens(services: ApiServices, declaration: Json, credentials: Json, tokens: Json) Json {
+    before := readOAuthGrantState(credentials)
+    var state = Json { v: 1, client: "server" }
+    refresh := tokens.text("refreshToken") != "" ? tokens.get("refreshToken") : before.get("refreshToken")
+    if refresh.present() { state = state.set("refreshToken", refresh) }
+    if tokens.get("expiresAt").present() { state = state.set("expiresAt", tokens.get("expiresAt")) }
+    scope := tokens.get("scope").present() ? tokens.get("scope") : before.get("scope")
+    if scope.present() && scope.asText() != "" { state = state.set("scope", scope) }
+    state = state.set("connectedAt", before.get("connectedAt").present() ? before.get("connectedAt") : jsonValue(currentMillis(services)))
+    for key in ["clientId", "clientSecret"] { if before.text(key) != "" { state = state.set(key, before.get(key)) } }
+    return credentials.set(declaration.text("tokenField"), tokens.get("accessToken")).set(oauthCredentialKey(), jsonValue(state.encode()))
+}
+
+func withoutGrant(credentials: Json) Json { return credentials.dropKey(oauthCredentialKey()) }
+
+// What a client may see: that there is a grant, but nothing that mints a token.
+export func withoutSecrets(credentials: Json) Json {
+    state := readOAuthGrantState(credentials)
+    if !state.present() { return withoutGrant(credentials) }
+    return credentials.set(oauthCredentialKey(), jsonValue(state.dropKey("refreshToken").dropKey("clientSecret").encode()))
+}
+
+// Whether a sealed grant came with these credentials. The copy a client was
+// shown may come back with them, and says nothing.
+func bringsGrant(credentials: Json) bool {
+    value := credentials.get(oauthCredentialKey())
+    if value.kind() != "string" { return value.present() }
+    if value.asText() == "" { return false }
+    state := startsWith(value.asText(), "{") ? readOAuthGrantState(credentials) : jsonValue(null)
+    return !state.present() || state.text("refreshToken") != "" || state.text("clientSecret") != ""
+}
+
+export struct Accepted {
+    credentials: Json
+    // For `accounts.oauth_status`: null for a pasted credential.
+    status: Json
+    problem: string
+}
+
+// The credentials of an account somebody wants to add, or to try out first. A
+// grant is only taken from whoever it was made for.
+export func acceptCredentials(services: ApiServices, orgId: string, userId: string, manifest: Json, submitted: Json) Accepted {
+    if !bringsGrant(submitted) { return Accepted { credentials: withoutGrant(submitted), status: jsonValue(null), problem: "" } }
+    no := (problem: string) => Accepted { credentials: Json {}, status: jsonValue(null), problem }
+    declaration := manifest.get("oauth")
+    if declaration.kind() != "object" { return no(manifest.text("displayName") + " does not support connecting with OAuth.") }
+    grant := unsealed(services, submitted.text(oauthCredentialKey()), GRANT_AAD)
+    tokens := grant.get("tokens")
+    mine := grant.present() && userId != "" && grant.text("orgId") == orgId && grant.text("userId") == userId && grant.text("pluginId") == manifest.text("id")
+    if !mine || grant.text("client") != "server" || tokens.get("accessToken").kind() != "string" {
+        return no("The " + manifest.text("displayName") + " connection expired or is not valid here. Connect again.")
+    }
+    opened := withTokens(services, declaration, withoutGrant(submitted), tokens)
+    client := grant.get("registeredClient")
+    if !client.present() { return Accepted { credentials: opened, status: jsonValue("connected"), problem: "" } }
+    var state = readOAuthGrantState(opened).set("clientId", client.get("clientId"))
+    if client.text("clientSecret") != "" { state = state.set("clientSecret", client.get("clientSecret")) }
+    return Accepted { credentials: opened.set(oauthCredentialKey(), jsonValue(state.encode())), status: jsonValue("connected"), problem: "" }
+}
+
+// An edit of a saved account's credentials. Without a new grant the account
+// stays connected, unless the token itself was replaced by a pasted one.
+export func editCredentials(services: ApiServices, orgId: string, userId: string, manifest: Json, submitted: Json, stored: Json, status: string) Accepted {
+    if bringsGrant(submitted) { return acceptCredentials(services, orgId, userId, manifest, submitted) }
+    next := withoutGrant(submitted)
+    field := manifest.get("oauth").text("tokenField")
+    pasted := next.text(field) != "" && next.text(field) != stored.text(field)
+    if field == "" || pasted || !readOAuthGrantState(stored).present() { return Accepted { credentials: next, status: jsonValue(null), problem: "" } }
+    kept := stored.get(field).exists() ? next.set(field, stored.get(field)) : next
+    return Accepted {
+        credentials: kept.set(oauthCredentialKey(), stored.get(oauthCredentialKey())),
+        status: jsonValue(status == "reconnect_required" ? status : "connected"),
+        problem: ""
+    }
+}
+
+// ---- Keeping it fresh ----
+
+func accountAad(accountId: string) string { return buildAad("account", accountId, "credentials") }
+
+export struct Change {
+    credentials: Json
+    // Whether to store them, and with which `oauth_status`, if that changes.
+    save: bool
+    status?: Json
+    problem: string
+}
+
+// Change an account's credentials while nobody else can, in this server or
+// another, or in production beside it: a provider that rotates refresh tokens
+// locks an account out when two of them are used at once.
+export func changeCredentials(services: ApiServices, orgId: string, accountId: string, work: async (stored: Json) => Change) Change {
+    no := (problem: string) => Change { credentials: Json {}, save: false, problem }
+    var outcome = no("Account not found")
+    problem := together(services.db, (batch: Batch) => {
+        // Writing to a row holds it as FOR UPDATE does, which SQLite lacks.
+        rows := rowsIn(batch, "UPDATE accounts SET credentials_iv = credentials_iv WHERE id = $1 AND organization_id = $2 RETURNING encrypted_credentials, credentials_iv", [jsonValue(accountId), jsonValue(orgId)])
+        if rows.length == 0 { return }
+        stored := match decrypt(rows[0].text("encrypted_credentials"), rows[0].text("credentials_iv"), services.encryptionKey, accountAad(accountId)) {
+            ok(plain) => readJson(plain),
+            err(_) => jsonValue(null),
+        }
+        if stored.kind() != "object" {
+            outcome = no("The account's credentials could not be read.")
+            return
+        }
+        outcome = work(stored)
+        if !outcome.save { return }
+        match encrypt(outcome.credentials.encode(), services.encryptionKey, accountAad(accountId)) {
+            ok(secret) => changeIn(batch, "UPDATE accounts SET encrypted_credentials = $1, credentials_iv = $2, updated_at = $3 WHERE id = $4 AND organization_id = $5", [jsonValue(secret.ciphertext), jsonValue(secret.iv), jsonValue(isoFromMillis(currentMillis(services))), jsonValue(accountId), jsonValue(orgId)]),
+            err(e) => { batch.problem = e.message },
+        }
+        if outcome.status != null { changeIn(batch, "UPDATE accounts SET oauth_status = $1 WHERE id = $2 AND organization_id = $3", [outcome.status ?? jsonValue(null), jsonValue(accountId), jsonValue(orgId)]) }
+    })
+    if problem != "" {
+        eprintln("[provider-oauth] credentials of account " + accountId + ": " + problem)
+        return no("The account's credentials could not be saved.")
+    }
+    return outcome
+}
+
+export struct Fresh {
+    credentials: Json
+    problem: string
+    // The connection is gone. Only connecting again helps.
+    revoked: bool
+}
+
+func fresh(credentials: Json) Fresh { return Fresh { credentials, problem: "", revoked: false } }
+
+func revoked(services: ApiServices, orgId: string, accountId: string, manifest: Json) Fresh {
+    saved := findRow(services.db, "UPDATE accounts SET oauth_status = 'reconnect_required' WHERE id = $1 AND organization_id = $2 RETURNING id", [jsonValue(accountId), jsonValue(orgId)])
+    if saved.problem != "" { eprintln("[provider-oauth] status of account " + accountId + ": " + saved.problem) }
+    return Fresh { credentials: Json {}, problem: "Reconnect " + manifest.text("displayName") + ": the connection was revoked or expired.", revoked: true }
+}
+
+func due(state: Json, at: number) bool {
+    return state.text("refreshToken") != "" && state.get("expiresAt").kind() == "number" && state.num("expiresAt") - at <= RENEW_BEFORE_MS
+}
+
+// An account's credentials with an access token that works. Call it before
+// handing them to a provider; pasted ones come back as they are.
+export func freshCredentials(services: ApiServices, orgId: string, accountId: string, manifest: Json, credentials: Json) Fresh {
+    declaration := manifest.get("oauth")
+    state := readOAuthGrantState(credentials)
+    if declaration.kind() != "object" || !state.present() || state.text("client") != "server" { return fresh(credentials) }
+    at := currentMillis(services)
+    if state.text("refreshToken") == "" && state.get("expiresAt").kind() == "number" && state.num("expiresAt") <= at { return revoked(services, orgId, accountId, manifest) }
+    if !due(state, at) { return fresh(credentials) }
+
+    var gone = false
+    changed := changeCredentials(services, orgId, accountId, (stored: Json) => {
+        now := readOAuthGrantState(stored)
+        // Somebody else renewed it while this waited its turn.
+        if !now.present() || now.text("client") != "server" || !due(now, currentMillis(services)) { return Change { credentials: stored, save: false, problem: "" } }
+        client := now.text("clientId") != "" ? clientFor(declaration, now.text("clientId"), now.text("clientSecret")) : configuredClient(manifest)
+        if !client.present() {
+            return Change { credentials: stored, save: false, problem: manifest.text("displayName") + " OAuth is not configured on this server, so its connection cannot be refreshed." }
+        }
+        got := askTokens(services, declaration, Json { grant_type: "refresh_token", refresh_token: now.text("refreshToken") }, client)
+        gone = got.revoked
+        if got.problem != "" { return Change { credentials: stored, save: false, problem: got.problem } }
+        return Change { credentials: withTokens(services, declaration, stored, got.tokens), save: true, status: jsonValue("connected"), problem: "" }
+    })
+    if gone { return revoked(services, orgId, accountId, manifest) }
+    return Fresh { credentials: changed.credentials, problem: changed.problem, revoked: false }
+}
+
+// For a client that outlives its token: each call reads the account again.
+export func accountTokens(services: ApiServices, accountId: string, manifest: Json, credentials: Json) OAuthHostServices {
+    declaration := manifest.get("oauth")
+    if accountId == "" || declaration.kind() != "object" || !readOAuthGrantState(credentials).present() { return OAuthHostServices {} }
+    return OAuthHostServices { getAccessToken: () => {
+        found := findRow(services.db, "SELECT organization_id, encrypted_credentials, credentials_iv FROM accounts WHERE id = $1", [jsonValue(accountId)])
+        if !found.row.present() { return ClientReply.Err("Account not found", 0) }
+        return match decrypt(found.row.text("encrypted_credentials"), found.row.text("credentials_iv"), services.encryptionKey, accountAad(accountId)) {
+            err(_) => ClientReply.Err("The account's credentials could not be read.", 0),
+            ok(plain) => {
+                now := freshCredentials(services, found.row.text("organization_id"), accountId, manifest, readJson(plain))
+                return now.problem != "" ? ClientReply.Err(now.problem, 0) : ClientReply.Ok(jsonValue(now.credentials.text(declaration.text("tokenField"))))
+            },
+        }
+    } }
+}
+
+// ---- Signing in ----
+
+// Where to send somebody to approve the connection.
+export func startConnection(ctx: RouteContext, plugin: Plugin | null) HttpReply {
+    services := ctx.services
+    orgId := paramOf(ctx, "orgId")
+    pluginId := paramOf(ctx, "pluginId")
+    returnTo := ctx.bodyJson.get("returnTo")
+    if returnTo.kind() != "string" || (returnTo.asText() != "web" && returnTo.asText() != "desktop") { return jsonError(400, "returnTo must be \"web\" or \"desktop\"") }
+    account := ctx.bodyJson.get("accountId")
+    if account.present() && account.kind() != "string" { return jsonError(400, "accountId must be a string") }
+    accountId := account.present() ? account.asText() : ""
+    return match plugin {
+        known: Plugin => {
+            name := known.manifest.text("displayName")
+            missing := jsonError(400, "Connecting " + name + " is not configured on this server.")
+            declaration := offered(known.manifest)
+            if !declaration.present() { return missing }
+            if accountId != "" {
+                found := findRow(ctx.db, "SELECT plugin_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(accountId), jsonValue(orgId)])
+                if found.problem != "" { return jsonError(500, "The account could not be read") }
+                if found.row.text("plugin_id") != pluginId { return jsonError(404, "Account not found") }
+            }
+            if ctx.principal.userId == "" { return jsonError(400, "A connection must be started by a user.") }
+
+            var registered = jsonValue(null)
+            if registration(declaration) == "dynamic" {
+                if known.registerOAuthClient == null { return missing }
+                register := known.registerOAuthClient
+                reply := register(Json { redirectUri: redirectUri(services, pluginId) }, providerHttp(services))
+                if !replyOk(reply) {
+                    eprintln("[provider-oauth] " + pluginId + " client registration failed: " + replyError(reply))
+                    return jsonError(400, name + " did not accept the app registration: " + replyError(reply))
+                }
+                registered = replyJson(reply)
+            }
+            client := registered.present() ? registered : configuredClient(known.manifest)
+            verifier := declaration.get("clients").get("server").flag("pkce") ? randomBytesHex(48) : ""
+            var state = Json { orgId, userId: ctx.principal.userId, pluginId, returnTo }
+            if accountId != "" { state = state.set("accountId", jsonValue(accountId)) }
+            if verifier != "" { state = state.set("codeVerifier", jsonValue(verifier)) }
+            if registered.present() { state = state.set("registeredClient", registered) }
+            state = state.set("nonce", jsonValue(randomBytesHex(16))).set("exp", jsonValue(currentMillis(services) + STATE_MS))
+            secret := sealed(services, state, STATE_AAD)
+            if secret == "" { return jsonError(500, "The sign-in could not be started") }
+            var params = Json { clientId: client.text("clientId"), redirectUri: redirectUri(services, pluginId), state: secret }
+            if verifier != "" { params = params.set("codeChallenge", jsonValue(urlSafe(digestBytes("sha256", utf8(verifier)).base64()))) }
+            if known.buildOAuthAuthorizeUrl != null {
+                build := known.buildOAuthAuthorizeUrl
+                return httpJson(200, Json { url: build(params) }, Json {})
+            }
+            return httpJson(200, Json { url: authorizeUrl(declaration, params) }, Json {})
+        },
+        _ => jsonError(404, "Plugin not found"),
+    }
+}
+
+func escaped(text: string) string {
+    var out = text
+    for pair in [["&", "&amp;"], ["<", "&lt;"], [">", "&gt;"], ["\"", "&quot;"], ["'", "&#39;"]] { out = replace(out, pair[0], pair[1]) }
+    return out
+}
+
+// Json that nothing in it can end the script it is written into.
+func scriptJson(value: Json) string {
+    var out = value.encode()
+    for pair in [["<", "\\u003c"], [">", "\\u003e"], ["&", "\\u0026"], ["\u2028", "\\u2028"], ["\u2029", "\\u2029"]] { out = replace(out, pair[0], pair[1]) }
+    return out
+}
+
+// The page the sign-in window ends on. It passes the result to the app, and
+// only to the app, then closes.
+export func popupPage(result: Json, origin: string) string {
+    good := result.flag("ok")
+    detail := good ? "You can close this window and finish adding the account in Infrawrench." : result.text("error") + " You can close this window and try again."
+    values := [escaped(good ? "Connected" : "Connection failed"), escaped(detail), scriptJson(result), scriptJson(jsonValue(origin))]
+    var out = ""
+    for i, part := range split(embed<string>("./oauth_popup.html"), "{{}}") { out = out + part + (i < values.length ? values[i] : "") }
+    return out
+}
+
+func handBack(services: ApiServices, result: Json, returnTo: string) HttpReply {
+    headers := Json { "cache-control": "no-store", "referrer-policy": "no-referrer" }
+    if returnTo == "desktop" {
+        payload := urlSafe(utf8(result.encode()).base64())
+        return httpReply(302, headers.set("location", jsonValue("infrawrench://provider-oauth?payload=" + payload)), "")
+    }
+    return httpReply(200, headers.set("content-type", jsonValue("text/html; charset=UTF-8")), popupPage(result, resolveUrl(appUrl(services), "").text("origin")))
+}
+
+func refusedBy(problem: string, description: string) string {
+    if problem == "access_denied" { return "The request was cancelled at the provider." }
+    return description != "" ? "The provider refused the request: " + description : "The provider refused the request (" + problem + ")."
+}
+
+// Where the provider sends the browser back to.
+export func finishConnection(ctx: RouteContext, plugin: Plugin | null) HttpReply {
+    services := ctx.services
+    pluginId := paramOf(ctx, "pluginId")
+    state := unsealed(services, ctx.req.queryParam("state"), STATE_AAD)
+    returnTo := state.text("returnTo")
+    fail := (problem: string) => handBack(services, Json { "type": MESSAGE, "ok": false, pluginId, "error": problem }, returnTo)
+    if !state.present() || state.text("pluginId") != pluginId {
+        return handBack(services, Json { "type": MESSAGE, "ok": false, pluginId, "error": "This sign-in link expired or is not valid. Start the connection again." }, "web")
+    }
+    if ctx.req.queryParam("error") != "" { return fail(refusedBy(ctx.req.queryParam("error"), ctx.req.queryParam("error_description"))) }
+    code := ctx.req.queryParam("code")
+    if code == "" { return fail("The provider did not return an authorization code.") }
+    unavailable := "Connecting this provider is not configured on this server."
+    return match plugin {
+        known: Plugin => {
+            declaration := offered(known.manifest)
+            registered := state.get("registeredClient")
+            client := registered.present() ? clientFor(declaration, registered.text("clientId"), registered.text("clientSecret")) : configuredClient(known.manifest)
+            if !declaration.present() || !client.present() { return fail(unavailable) }
+            var request = Json { code, redirectUri: redirectUri(services, pluginId) }
+            if state.text("codeVerifier") != "" { request = request.set("codeVerifier", state.get("codeVerifier")) }
+            got := exchange(services, known, declaration, request.set("client", client))
+            if got.problem != "" {
+                eprintln("[provider-oauth] " + pluginId + " code exchange failed: " + got.problem)
+                return fail(known.manifest.text("displayName") + " did not accept the sign-in: " + got.problem)
+            }
+            return handBack(services, connected(services, known, declaration, state, got.tokens), returnTo)
+        },
+        _ => fail(unavailable),
+    }
+}
+
+func exchange(services: ApiServices, plugin: Plugin, declaration: Json, request: Json) Tokens {
+    if plugin.exchangeOAuthCode != null {
+        own := plugin.exchangeOAuthCode
+        reply := own(request, providerHttp(services))
+        return replyOk(reply) ? Tokens { tokens: replyJson(reply), problem: "", revoked: false } : noTokens(replyError(reply), false)
+    }
+    var fields = Json { grant_type: "authorization_code", code: request.text("code"), redirect_uri: request.text("redirectUri") }
+    if request.text("codeVerifier") != "" { fields = fields.set("code_verifier", request.get("codeVerifier")) }
+    return askTokens(services, declaration, fields, request.get("client"))
+}
+
+// The result for the form that is waiting: the token, what the provider says
+// about the account, and the grant, sealed for whoever started this.
+func connected(services: ApiServices, plugin: Plugin, declaration: Json, state: Json, tokens: Json) Json {
+    pluginId := state.text("pluginId")
+    var about = Json {}
+    if plugin.completeOAuthConnection != null {
+        complete := plugin.completeOAuthConnection
+        about = complete(tokens, providerHttp(services))
+    }
+    var grant = Json { orgId: state.get("orgId"), userId: state.get("userId"), pluginId, tokens: tokens.dropKey("raw"), client: "server" }
+    if state.get("registeredClient").present() { grant = grant.set("registeredClient", state.get("registeredClient")) }
+    secret := sealed(services, grant.set("exp", jsonValue(currentMillis(services) + GRANT_MS)), GRANT_AAD)
+    var credentials = Json {}
+    known := about.get("credentials")
+    for key in known.keys() {
+        if key != declaration.text("tokenField") && key != oauthCredentialKey() && known.get(key).kind() == "string" { credentials = credentials.set(key, known.get(key)) }
+    }
+    credentials = credentials.set(declaration.text("tokenField"), tokens.get("accessToken")).set(oauthCredentialKey(), jsonValue(secret))
+    var result = Json { "type": MESSAGE, "ok": true, pluginId }
+    if state.text("accountId") != "" { result = result.set("accountId", state.get("accountId")) }
+    result = result.set("credentials", credentials)
+    return about.text("accountName") != "" ? result.set("accountName", about.get("accountName")) : result
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { generateKey, jwtSignHs256 } from "std/crypto"
+    import { set as envSet } from "std/env"
+    import { makeHttpRequest } from "std/http"
+    import { queryParam } from "std/router"
+    import { openSql, sqlExec, sqlQueryOne } from "std/sql"
+    import { decodeBase64Url } from "std/str"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { ApiRouter, makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+    import { Domain, Route } from "./types"
+
+    struct Clock { now: number }
+
+    struct World {
+        services: ApiServices
+        router: ApiRouter
+        clock: Clock
+        // What the provider answers, and what it was asked.
+        says: Dict<Json>
+        asked: Json[]
+        plugin: Plugin
+    }
+
+    func world() World {
+        envSet("PROVIDER_OAUTH_AC_ME_CLIENT_ID", "id")
+        envSet("PROVIDER_OAUTH_AC_ME_CLIENT_SECRET", "s&cret")
+        db := openSql(":memory:", Json {})
+        assert(initCoreSchema(db))
+        clock := Clock { now: 1766656800 }
+        says := dict<Json>()
+        var asked: Json[] = []
+        plugin := Plugin {
+            manifest: Json { id: "ac-me", displayName: "Acme", oauth: Json {
+                access: "read-only", refresh: "rotating", tokenField: "token", authorizeUrl: "https://acme.test/authorize", tokenUrl: "https://acme.test/token",
+                scopes: ["read", "offline"], clients: Json { server: Json { pkce: true } }
+            } },
+            resourceTypes: [],
+            createClient: (_creds: Json, _services: HostServices) => null,
+            completeOAuthConnection: (_tokens: Json, _http: HttpHostServices) => Json { credentials: Json { owner: "team", token: "not this" }, accountName: "</script>Team" }
+        }
+        plugins := dict<Plugin>()
+        plugins.put("ac-me", plugin)
+        services := ApiServices {
+            db, baseUrl: "https://app.test/", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: generateKey(), nowSec: () => clock.now, plugins,
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                asked.push(req)
+                return says.getOr("token", Json { status: 500, body: "" })
+            } } }
+        }
+        for id in ["u", "v"] { addUser(services, id, id + "@app.test", id) }
+        addOrganization(services, "o", "o", 0)
+        for id in ["u", "v"] { addMember(services, "o", id, "owner") }
+        routes := [
+            Route { method: "POST", pattern: "/api/org/:orgId/provider-oauth/:pluginId/authorize", auth: "session", permission: "account:write", handler: (ctx: RouteContext) => startConnection(ctx, plugin) },
+            Route { method: "GET", pattern: "/api/provider-oauth/:pluginId/callback", auth: "public", permission: "", handler: (ctx: RouteContext) => finishConnection(ctx, plugin) }
+        ]
+        return World { services, router: makeApiRouter([Domain { name: "oauth", routes }], services), clock, says, asked, plugin }
+    }
+
+    func begin(w: World, returnTo: string) string {
+        headers := Json { authorization: "Bearer " + jwtSignHs256(Json { sub: "u", email: "u@app.test", exp: w.clock.now + 9000 }, "s", Json {}), "content-type": "application/json" }
+        reply := w.router.handle(makeHttpRequest("POST", "https://app.test/api/org/o/provider-oauth/ac-me/authorize", headers, Json { returnTo }.encode()))
+        assertEq(reply.status(), 200)
+        return readJson(reply.bodyText()).text("url")
+    }
+
+    func back(w: World, query: string) HttpReply { return w.router.handle(makeHttpRequest("GET", "https://app.test/api/provider-oauth/ac-me/callback?" + query, Json {}, "")) }
+
+    func answers(w: World, status: number, body: Json) { w.says.put("token", Json { status, body: body.encode() }) }
+
+    // The credentials a finished sign-in hands to the form.
+    func signedIn(w: World) Json {
+        answers(w, 200, Json { access_token: "a1", refresh_token: "r1", expires_in: 3600 })
+        state := queryParam(stripPrefix(begin(w, "desktop"), "https://acme.test"), "state")
+        reply := back(w, "code=c&state=" + state)
+        assertEq(reply.status(), 302)
+        result := readJson(decodeBase64Url(stripPrefix(reply.header("location"), "infrawrench://provider-oauth?payload=")))
+        assertEq(result.flag("ok"), true)
+        return result.get("credentials")
+    }
+
+    func saveAccount(w: World, credentials: Json) {
+        match encrypt(credentials.encode(), w.services.encryptionKey, accountAad("a")) {
+            ok(secret) => assertEq(match sqlExec(w.services.db, "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv, oauth_status, created_at, updated_at) VALUES ('a', 'o', 'ac-me', 'Acme', $1, $2, 'connected', '2026-01-01', '2026-01-01')", [jsonValue(secret.ciphertext), jsonValue(secret.iv)]) { ok(_) => "", err(e) => e.message }, ""),
+            err(e) => assertEq(e.message, ""),
+        }
+    }
+
+    func statusOf(w: World) string {
+        return match sqlQueryOne(w.services.db, "SELECT oauth_status FROM accounts WHERE id = 'a'", []) {
+            ok(row) => row.text("oauth_status"),
+            err(e) => e.message,
+        }
+    }
+
+    [test]
+    func a_seal_opens_only_for_its_purpose_and_in_time() {
+        w := world()
+        text := sealed(w.services, Json { orgId: "o", exp: w.clock.now * 1000 + 10 }, STATE_AAD)
+        assertEq(unsealed(w.services, text, STATE_AAD).text("orgId"), "o")
+        assert(!unsealed(w.services, text, GRANT_AAD).present())
+        assert(!unsealed(w.services, text + "A.A", STATE_AAD).present())
+        w.clock.now = w.clock.now + 1
+        assert(!unsealed(w.services, text, STATE_AAD).present())
+        assert(!unsealed(w.services, sealed(w.services, Json { orgId: "o" }, STATE_AAD), STATE_AAD).present())
+    }
+
+    [test]
+    func a_sign_in_ends_with_a_grant_only_its_owner_can_use() {
+        w := world()
+        url := begin(w, "web")
+        assertContains(url, "https://acme.test/authorize?response_type=code&client_id=id&redirect_uri=https%3A%2F%2Fapp.test%2Fapi%2Fprovider-oauth%2Fac-me%2Fcallback&state=")
+        assertContains(url, "&scope=read+offline&code_challenge=")
+        credentials := signedIn(w)
+        assertEq(credentials.text("owner"), "team")
+        assertEq(credentials.text("token"), "a1")
+        body := w.asked[0].text("body")
+        assertContains(body, "grant_type=authorization_code&code=c&redirect_uri=https%3A%2F%2Fapp.test%2F")
+        assertContains(body, "&client_id=id&client_secret=s%26cret")
+        assertContains(url, "&code_challenge_method=S256")
+
+        manifest := w.plugin.manifest
+        taken := acceptCredentials(w.services, "o", "u", manifest, credentials)
+        assertEq(taken.status.asText(), "connected")
+        assertEq(readOAuthGrantState(taken.credentials).text("refreshToken"), "r1")
+        gone := "The Acme connection expired or is not valid here. Connect again."
+        assertEq(acceptCredentials(w.services, "o", "v", manifest, credentials).problem, gone)
+        assertEq(acceptCredentials(w.services, "p", "u", manifest, credentials).problem, gone)
+        assertEq(acceptCredentials(w.services, "o", "u", manifest.set("id", jsonValue("other")), credentials).problem, gone)
+        // Nobody can write a grant by hand.
+        assertEq(acceptCredentials(w.services, "o", "u", manifest, Json { token: "t", "__oauth": taken.credentials.text("__oauth") }).problem, gone)
+        w.clock.now = w.clock.now + 1801
+        assertEq(acceptCredentials(w.services, "o", "u", manifest, credentials).problem, gone)
+    }
+
+    [test]
+    func the_page_says_what_went_wrong_and_cannot_be_written_into() {
+        w := world()
+        forged := back(w, "code=c&state=x.y")
+        assertEq(forged.status(), 200)
+        assertEq(forged.header("cache-control"), "no-store")
+        assertContains(forged.bodyText(), "This sign-in link expired or is not valid. Start the connection again.")
+        state := queryParam(stripPrefix(begin(w, "web"), "https://acme.test"), "state")
+        assertContains(back(w, "error=access_denied&state=" + state).bodyText(), "The request was cancelled at the provider.")
+        hostile := back(w, "error=x&error_description=%3C%2Fscript%3E%3Cimg%3E&state=" + state).bodyText()
+        assertEq(indexOf(hostile, "<img>"), -1)
+        answers(w, 400, Json { "error": "invalid_grant", error_description: "bad code" })
+        assertContains(back(w, "code=c&state=" + state).bodyText(), "Acme did not accept the sign-in: bad code")
+        answers(w, 200, Json { access_token: "a1" })
+        page := back(w, "code=c&state=" + state).bodyText()
+        assertContains(page, "\"accountName\":\"\\u003c/script\\u003eTeam\"")
+        assertContains(page, "\"https://app.test\"")
+    }
+
+    [test]
+    func an_edit_keeps_the_connection_unless_the_token_was_replaced() {
+        w := world()
+        manifest := w.plugin.manifest
+        stored := acceptCredentials(w.services, "o", "u", manifest, signedIn(w)).credentials
+        shown := withoutSecrets(stored)
+        assertEq(indexOf(shown.encode(), "r1"), -1)
+        kept := editCredentials(w.services, "o", "u", manifest, shown.set("owner", jsonValue("other")), stored, "reconnect_required")
+        assertEq(kept.status.asText(), "reconnect_required")
+        assertEq(kept.credentials.text("owner"), "other")
+        assertEq(readOAuthGrantState(kept.credentials).text("refreshToken"), "r1")
+        assertEq(editCredentials(w.services, "o", "u", manifest, Json { owner: "x", token: "" }, stored, "connected").credentials.text("token"), "a1")
+        pasted := editCredentials(w.services, "o", "u", manifest, shown.set("token", jsonValue("mine")), stored, "connected")
+        assertEq(pasted.status.present(), false)
+        assertEq(pasted.credentials.encode(), "{\"owner\":\"team\",\"token\":\"mine\"}")
+    }
+
+    [test]
+    func a_token_is_renewed_once_and_a_dead_grant_asks_to_reconnect() {
+        w := world()
+        manifest := w.plugin.manifest
+        stored := acceptCredentials(w.services, "o", "u", manifest, signedIn(w)).credentials
+        saveAccount(w, stored)
+        assertEq(freshCredentials(w.services, "o", "a", manifest, stored).credentials.text("token"), "a1")
+        assertEq(w.asked.length, 1)
+
+        w.clock.now = w.clock.now + 3400
+        answers(w, 200, Json { access_token: "a2", refresh_token: "r2", expires_in: 3600 })
+        assertEq(freshCredentials(w.services, "o", "a", manifest, stored).credentials.text("token"), "a2")
+        assertContains(w.asked[1].text("body"), "grant_type=refresh_token&refresh_token=r1&")
+        // Another caller still holds what it read before that.
+        assertEq(freshCredentials(w.services, "o", "a", manifest, stored).credentials.text("token"), "a2")
+        assertEq(w.asked.length, 2)
+
+        w.clock.now = w.clock.now + 3400
+        answers(w, 503, Json {})
+        assertEq(freshCredentials(w.services, "o", "a", manifest, stored).problem, "Token endpoint returned HTTP 503")
+        assertEq(statusOf(w), "connected")
+        answers(w, 200, Json { "error": "bad_refresh_token" })
+        assertEq(freshCredentials(w.services, "o", "a", manifest, stored).problem, "Reconnect Acme: the connection was revoked or expired.")
+        assertEq(statusOf(w), "reconnect_required")
+    }
+}

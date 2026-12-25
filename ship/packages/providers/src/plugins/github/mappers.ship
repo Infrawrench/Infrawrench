@@ -1,0 +1,442 @@
+import { jsonValue } from "std/json"
+import { toLower, endsWith, contains, join, substring, len } from "std/str"
+import { floor, round, max, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { formatBytes } from "@infrawrench/ship-plugin-base"
+import { budgetProductLabel, hostedRunnerSku } from "./products"
+
+export func pluginId() string { return "github" }
+export func seatIdleDays() number { return 30 }
+export func codespaceStaleDays() number { return 14 }
+
+const DAY_MS = 86400000
+
+export func buildInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json
+) Json {
+    nowIsoStr := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            clean = clean.set(k, v)
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.text(k)
+            if v != "" {
+                resolved = resolved.set(k, jsonValue(v))
+            }
+        }
+    }
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: nowIsoStr,
+        updatedAt: nowIsoStr
+    }
+}
+
+export func daysSince(iso: string, nowMs: number) Json {
+    if iso == "" { return jsonValue(null) }
+    t := isoMillis(iso)
+    if !finite(t) { return jsonValue(null) }
+    return jsonValue(max(0, floor((nowMs - t) / DAY_MS)))
+}
+
+export func mapBillingAccount(accountId: string, row: Json) Json {
+    slug := row.text("slug")
+    name := row.text("name")
+    kindLabel := row.text("kind") == "org" ? "Organization" : "Enterprise"
+    var fields = Json {
+        name,
+        slug,
+        kind: kindLabel,
+        plan: row.text("plan")
+    }
+    if row.get("monthToDate").kind() == "number" {
+        fields = fields.set("monthToDate", row.get("monthToDate"))
+    }
+    if row.get("grossToDate").kind() == "number" {
+        fields = fields.set("grossToDate", row.get("grossToDate"))
+    }
+    if row.get("discountToDate").kind() == "number" {
+        fields = fields.set("discountToDate", row.get("discountToDate"))
+    }
+    if row.get("copilotSeats").kind() == "number" {
+        fields = fields.set("copilotSeats", row.get("copilotSeats"))
+    }
+    if row.get("cacheSizeBytes").kind() == "number" {
+        gb := round((row.num("cacheSizeBytes") / 1073741824) * 100) / 100
+        fields = fields.set("cacheSizeGb", jsonValue(gb))
+    }
+    return buildInstance(accountId, "billing-account", slug, name, fields, Json { slug })
+}
+
+export func mapCopilotSeat(accountId: string, s: Json, monthlyPrice: Json, nowMs: number) Json {
+    assignee := s.get("assignee")
+    login := assignee.kind() == "object" ? assignee.text("login") : ""
+    fullName := assignee.kind() == "object" ? assignee.text("name") : ""
+    activityDays := daysSince(s.text("last_activity_at"), nowMs)
+    ageDaysVal := daysSince(s.text("created_at"), nowMs)
+    ageDays := ageDaysVal.kind() == "number" ? ageDaysVal.asNum() : 0
+    idle := activityDays.kind() == "number"
+        ? activityDays.asNum() >= seatIdleDays()
+        : ageDays >= seatIdleDays()
+
+    team := s.get("assigning_team")
+    teamName := team.kind() == "object" ? (team.text("slug") != "" ? team.text("slug") : team.text("name")) : ""
+    orgObj := s.get("organization")
+    orgLogin := orgObj.kind() == "object" ? orgObj.text("login") : ""
+
+    var fields = Json {
+        login,
+        name: fullName,
+        planType: s.text("plan_type"),
+        lastActivityAt: s.text("last_activity_at"),
+        lastActivityEditor: s.text("last_activity_editor"),
+        lastAuthenticatedAt: s.text("last_authenticated_at"),
+        idle,
+        assigningTeam: teamName,
+        organization: orgLogin,
+        pendingCancellationDate: s.text("pending_cancellation_date"),
+        createdAt: s.text("created_at")
+    }
+    if activityDays.kind() == "number" {
+        fields = fields.set("idleDays", activityDays)
+    }
+    if monthlyPrice.kind() == "number" {
+        fields = fields.set("monthlyPrice", monthlyPrice)
+    }
+    return buildInstance(accountId, "copilot-seat", login, login, fields, Json { login })
+}
+
+export func mapHostedRunner(accountId: string, r: Json, skuSpend: Json) Json {
+    idVal := r.get("id")
+    id := idVal.present() && idVal.kind() != "null" ? idVal.asText() : ""
+    size := r.get("machine_size_details")
+    cores := size.kind() == "object" && size.get("cpu_cores").kind() == "number" ? size.num("cpu_cores") : 0
+    sku := hostedRunnerSku(r.text("platform"), cores)
+    spend := sku != "" && skuSpend.kind() == "object" ? skuSpend.get(sku) : jsonValue(null)
+
+    img := r.get("image_details")
+    imgDisplay := img.kind() == "object" ? (img.text("display_name") != "" ? img.text("display_name") : img.text("id")) : ""
+    imgId := img.kind() == "object" ? img.text("id") : ""
+    imgSource := img.kind() == "object" ? img.text("source") : ""
+
+    rgVal := r.get("runner_group_id")
+    runnerGroupId := rgVal.present() && rgVal.kind() != "null" ? rgVal.asText() : ""
+
+    var fields = Json {
+        name: r.text("name"),
+        platform: r.text("platform"),
+        size: size.kind() == "object" ? size.text("id") : "",
+        image: imgDisplay,
+        imageId: imgId,
+        imageSource: imgSource,
+        status: r.text("status"),
+        runnerGroupId,
+        lastActiveOn: r.text("last_active_on"),
+        sku
+    }
+    if r.get("maximum_runners").kind() == "number" {
+        fields = fields.set("maximumRunners", r.get("maximum_runners"))
+    }
+    if r.get("public_ip_enabled").kind() == "boolean" {
+        fields = fields.set("enableStaticIp", r.get("public_ip_enabled"))
+    }
+    if size.kind() == "object" {
+        if size.get("cpu_cores").kind() == "number" { fields = fields.set("cpuCores", size.get("cpu_cores")) }
+        if size.get("memory_gb").kind() == "number" { fields = fields.set("memoryGb", size.get("memory_gb")) }
+        if size.get("storage_gb").kind() == "number" { fields = fields.set("storageGb", size.get("storage_gb")) }
+    }
+    if spend.kind() == "object" {
+        if spend.get("pricePerUnit").kind() == "number" {
+            fields = fields.set("pricePerMinute", spend.get("pricePerUnit"))
+        }
+        if spend.get("net").kind() == "number" {
+            fields = fields.set("skuMonthToDate", jsonValue(round(spend.num("net") * 100) / 100))
+        }
+    }
+    displayName := r.text("name") != "" ? r.text("name") : id
+    return buildInstance(accountId, "hosted-runner", id, displayName, fields, Json { runnerId: id })
+}
+
+export func mapRunner(accountId: string, r: Json) Json {
+    idVal := r.get("id")
+    id := idVal.present() && idVal.kind() != "null" ? idVal.asText() : ""
+    var labelNames: string[] = []
+    for l in r.rows("labels") {
+        n := l.text("name")
+        if n != "" { labelNames.push(n) }
+    }
+    rgVal := r.get("runner_group_id")
+    runnerGroupId := rgVal.present() && rgVal.kind() != "null" ? rgVal.asText() : ""
+
+    var fields = Json {
+        name: r.text("name"),
+        os: r.text("os"),
+        status: r.text("status"),
+        labels: join(labelNames, ", "),
+        runnerGroupId,
+        version: r.text("version")
+    }
+    if r.get("busy").kind() == "boolean" { fields = fields.set("busy", r.get("busy")) }
+    if r.get("ephemeral").kind() == "boolean" { fields = fields.set("ephemeral", r.get("ephemeral")) }
+    displayName := r.text("name") != "" ? r.text("name") : id
+    return buildInstance(accountId, "runner", id, displayName, fields, Json { runnerId: id })
+}
+
+export func mapActionsCache(accountId: string, u: Json) Json {
+    repo := u.text("full_name")
+    bytes := u.get("active_caches_size_in_bytes").kind() == "number" ? u.num("active_caches_size_in_bytes") : 0
+    count := u.get("active_caches_count").kind() == "number" ? u.num("active_caches_count") : 0
+    return buildInstance(
+        accountId,
+        "actions-cache",
+        repo,
+        repo,
+        Json {
+            repository: repo,
+            cacheCount: count,
+            sizeBytes: bytes,
+            size: formatBytes(bytes)
+        },
+        Json { repository: repo }
+    )
+}
+
+export func codespaceExternalId(owner: string, name: string) string {
+    return owner + "/" + name
+}
+
+export func mapCodespace(accountId: string, c: Json, nowMs: number) Json {
+    ownerObj := c.get("owner")
+    owner := ownerObj.kind() == "object" ? ownerObj.text("login") : ""
+    billObj := c.get("billable_owner")
+    billableOwner := billObj.kind() == "object" ? billObj.text("login") : ""
+    repoObj := c.get("repository")
+    repository := repoObj.kind() == "object" ? repoObj.text("full_name") : ""
+    machObj := c.get("machine")
+    name := c.text("name")
+    display := c.text("display_name") != "" ? c.text("display_name") : name
+
+    lastUsedIso := c.text("last_used_at") != "" ? c.text("last_used_at") : c.text("created_at")
+    lastUsed := daysSince(lastUsedIso, nowMs)
+    stale := lastUsed.kind() == "number" ? lastUsed.asNum() >= codespaceStaleDays() : false
+
+    var fields = Json {
+        displayName: display,
+        owner,
+        billableOwner,
+        repository,
+        state: c.text("state"),
+        lastUsedAt: c.text("last_used_at"),
+        stale,
+        retentionExpiresAt: c.text("retention_expires_at"),
+        location: c.text("location"),
+        devcontainerPath: c.text("devcontainer_path"),
+        createdAt: c.text("created_at"),
+        codespaceName: name
+    }
+    if lastUsed.kind() == "number" {
+        fields = fields.set("idleDays", lastUsed)
+    }
+    if c.get("idle_timeout_minutes").kind() == "number" {
+        fields = fields.set("idleTimeoutMinutes", c.get("idle_timeout_minutes"))
+    }
+    if machObj.kind() == "object" {
+        mName := machObj.text("display_name") != "" ? machObj.text("display_name") : machObj.text("name")
+        if mName != "" { fields = fields.set("machine", jsonValue(mName)) }
+        if machObj.get("cpus").kind() == "number" { fields = fields.set("cpus", machObj.get("cpus")) }
+        if machObj.get("memory_in_bytes").kind() == "number" {
+            fields = fields.set("memory", jsonValue(formatBytes(machObj.num("memory_in_bytes"))))
+        }
+        if machObj.get("storage_in_bytes").kind() == "number" {
+            fields = fields.set("storage", jsonValue(formatBytes(machObj.num("storage_in_bytes"))))
+        }
+    }
+    return buildInstance(
+        accountId,
+        "codespace",
+        codespaceExternalId(owner, name),
+        display,
+        fields,
+        Json { webUrl: c.text("web_url") }
+    )
+}
+
+export func budgetScopeLabel(scope: string) string {
+    if scope == "enterprise" { return "Enterprise" }
+    if scope == "organization" { return "Organization" }
+    if scope == "repository" { return "Repository" }
+    if scope == "cost_center" { return "Cost centre" }
+    if scope == "multi_user_customer" { return "Every user" }
+    if scope == "multi_user_cost_center" { return "Every user in a cost centre" }
+    if scope == "user" { return "User" }
+    return scope
+}
+
+export func mapBudget(accountId: string, b: Json, spentThisMonth: Json, costCenters: Json[]) Json {
+    id := b.text("id")
+    bType := b.text("budget_type")
+    bSku := b.text("budget_product_sku")
+    bScope := b.text("budget_scope")
+    product := budgetProductLabel(bType, bSku)
+    scope := budgetScopeLabel(bScope)
+
+    var centerName = ""
+    if endsWith(bScope, "cost_center") {
+        entityId := b.text("budget_entity_name")
+        for c in costCenters {
+            if c.text("id") == entityId {
+                centerName = c.text("name")
+                break
+            }
+        }
+    }
+    entity := bScope == "user" ? b.text("user") : (centerName != "" ? centerName : b.text("budget_entity_name"))
+
+    var spent = spentThisMonth
+    if bScope == "user" && b.get("consumed_amount").kind() == "number" {
+        spent = b.get("consumed_amount")
+    }
+    hasAmount := b.get("budget_amount").kind() == "number"
+    amount := hasAmount ? b.num("budget_amount") : 0
+
+    var hasStopsAt = false
+    if b.get("prevent_further_usage").kind() == "boolean" && b.flag("prevent_further_usage") && hasAmount && !endsWith(bSku, "_licenses") {
+        hasStopsAt = true
+    }
+
+    alerting := b.get("budget_alerting")
+    var recipients: string[] = []
+    if alerting.kind() == "object" {
+        for r in alerting.rows("alert_recipients") {
+            s := r.asText()
+            if s != "" { recipients.push(s) }
+        }
+    }
+
+    var fields = Json {
+        alertRecipients: join(recipients, ", "),
+        expiresAt: b.text("expires_at"),
+        product,
+        budgetType: bType,
+        productSku: bSku,
+        scope,
+        scopeId: bScope,
+        entity,
+        user: b.text("user")
+    }
+    if hasAmount {
+        fields = fields.set("budgetAmount", jsonValue(amount))
+    }
+    if b.get("prevent_further_usage").kind() == "boolean" {
+        fields = fields.set("preventFurtherUsage", b.get("prevent_further_usage"))
+    }
+    if alerting.kind() == "object" && alerting.get("will_alert").kind() == "boolean" {
+        fields = fields.set("willAlert", alerting.get("will_alert"))
+    }
+    if spent.kind() == "number" {
+        fields = fields.set("spentThisMonth", jsonValue(round(spent.asNum() * 100) / 100))
+    }
+    if hasStopsAt {
+        fields = fields.set("stopsAt", jsonValue(amount))
+    }
+    if spent.kind() == "number" && hasAmount && amount != 0 {
+        fields = fields.set("percentUsed", jsonValue(round((spent.asNum() / amount) * 1000) / 10))
+    }
+
+    title := product + " budget, " + (entity != "" ? scope + " " + entity : scope)
+    return buildInstance(accountId, "budget", id, title, fields, Json { budgetId: id })
+}
+
+func lettersOnly(raw: string) string {
+    s := toLower(raw)
+    var out = ""
+    n := len(s)
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyz", ch) {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+export func costCenterMembers(resources: Json[]) Json {
+    var users: string[] = []
+    var organizations: string[] = []
+    var repositories: string[] = []
+    var enterpriseTeams: string[] = []
+    for r in resources {
+        name := r.text("name")
+        if name == "" { continue }
+        t := lettersOnly(r.text("type"))
+        if t == "user" {
+            users.push(name)
+        } else if t == "org" || t == "organization" {
+            organizations.push(name)
+        } else if t == "repo" || t == "repository" {
+            repositories.push(name)
+        } else if contains(t, "team") {
+            enterpriseTeams.push(name)
+        }
+    }
+    return Json {
+        users,
+        organizations,
+        repositories,
+        enterpriseTeams
+    }
+}
+
+export func mapCostCenter(accountId: string, c: Json, monthToDate: Json) Json {
+    id := c.text("id")
+    members := costCenterMembers(c.rows("resources"))
+    var uList: string[] = []
+    for x in members.rows("users") { uList.push(x.asText()) }
+    var oList: string[] = []
+    for x in members.rows("organizations") { oList.push(x.asText()) }
+    var rList: string[] = []
+    for x in members.rows("repositories") { rList.push(x.asText()) }
+    var tList: string[] = []
+    for x in members.rows("enterpriseTeams") { tList.push(x.asText()) }
+
+    var fields = Json {
+        name: c.text("name"),
+        users: join(uList, ", "),
+        organizations: join(oList, ", "),
+        repositories: join(rList, ", "),
+        enterpriseTeams: join(tList, ", "),
+        state: c.text("state"),
+        azureSubscription: c.text("azure_subscription")
+    }
+    if c.get("ai_credit_pool_enabled").kind() == "boolean" {
+        fields = fields.set("aiCreditPoolEnabled", c.get("ai_credit_pool_enabled"))
+    }
+    if monthToDate.kind() == "number" {
+        fields = fields.set("monthToDate", jsonValue(round(monthToDate.asNum() * 100) / 100))
+    }
+    displayName := c.text("name") != "" ? c.text("name") : id
+    return buildInstance(accountId, "cost-center", id, displayName, fields, Json { costCenterId: id })
+}

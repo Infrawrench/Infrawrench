@@ -1,0 +1,495 @@
+import { jsonValue } from "std/json"
+import { trim, join, len, indexOf, substring } from "std/str"
+import { nowIso } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { includes, sorted, compareText } from "std/collections"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { hostUrl } from "./api"
+
+export func pluginId() string { return "pinecone" }
+
+export func apiKeyRoles() string[] {
+    return [
+        "ProjectEditor",
+        "ProjectViewer",
+        "ControlPlaneEditor",
+        "ControlPlaneViewer",
+        "DataPlaneEditor",
+        "DataPlaneViewer"
+    ]
+}
+
+export func apiKeyRoleLabel(role: string) string {
+    if role == "ProjectEditor" { return "Project editor (everything in the project)" }
+    if role == "ProjectViewer" { return "Project viewer (read everything)" }
+    if role == "ControlPlaneEditor" { return "Control plane editor (manage indexes)" }
+    if role == "ControlPlaneViewer" { return "Control plane viewer (list and describe indexes)" }
+    if role == "DataPlaneEditor" { return "Data plane editor (read and write records)" }
+    if role == "DataPlaneViewer" { return "Data plane viewer (query and fetch records)" }
+    return ""
+}
+
+export func podTypes() string[] {
+    return [
+        "s1.x1", "s1.x2", "s1.x4", "s1.x8",
+        "p1.x1", "p1.x2", "p1.x4", "p1.x8",
+        "p2.x1", "p2.x2", "p2.x4", "p2.x8"
+    ]
+}
+
+export func serverlessRegions() Json[] {
+    return [
+        Json { cloud: "aws", region: "us-east-1", label: "AWS us-east-1 (Virginia)" },
+        Json { cloud: "aws", region: "us-west-2", label: "AWS us-west-2 (Oregon)" },
+        Json { cloud: "aws", region: "eu-west-1", label: "AWS eu-west-1 (Ireland)" },
+        Json { cloud: "aws", region: "eu-central-1", label: "AWS eu-central-1 (Frankfurt)" },
+        Json { cloud: "aws", region: "ap-southeast-1", label: "AWS ap-southeast-1 (Singapore)" },
+        Json { cloud: "gcp", region: "us-central1", label: "GCP us-central1 (Iowa)" },
+        Json { cloud: "gcp", region: "europe-west4", label: "GCP europe-west4 (Netherlands)" },
+        Json { cloud: "azure", region: "eastus2", label: "Azure eastus2 (Virginia)" }
+    ]
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string,
+    createdAt: string
+) Json {
+    nowStr := nowIso()
+    resolvedOutputs := outputs.kind() == "object" ? outputs : Json {}
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs,
+        secretStates: [],
+        externalId,
+        createdAt: createdAt != "" ? createdAt : nowStr,
+        updatedAt: nowStr,
+        lastSyncedAt: nowStr
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func externalOf(resourceId: string) string {
+    return externalIdOf(resourceId)
+}
+
+export func formatTags(tags: Json) string {
+    if tags.kind() != "object" { return "" }
+    var pairs: string[] = []
+    for k in tags.keys() {
+        pairs.push(k + "=" + tags.text(k))
+    }
+    ordered := sorted(pairs, (a: string, b: string) => compareText(a, b))
+    return join(ordered, ", ")
+}
+
+export func parseTags(raw: string) Json {
+    var out = Json {}
+    matches := findMatches("[^,\\n]+", "", raw).list()
+    for m in matches {
+        caps := m.list()
+        if caps.length == 0 { continue }
+        entry := trim(caps[0].asText())
+        if entry == "" { continue }
+        eq := indexOf(entry, "=")
+        if eq <= 0 {
+            return Json { ok: false, tags: Json {}, error: "Tags are written key=value; \"" + entry + "\" has no key." }
+        }
+        key := trim(substring(entry, 0, eq))
+        val := trim(substring(entry, eq + 1, len(entry)))
+        if !testPattern("^[A-Za-z0-9_-]{1,80}$", "", key) {
+            return Json { ok: false, tags: Json {}, error: "Tag key \"" + key + "\" must be 1 to 80 letters, digits, underscores or hyphens." }
+        }
+        if len(val) > 120 {
+            return Json { ok: false, tags: Json {}, error: "Tag \"" + key + "\" is longer than 120 characters." }
+        }
+        out = out.set(key, jsonValue(val))
+    }
+    return Json { ok: true, tags: out, error: "" }
+}
+
+export func tagPatch(current: Json, next: Json) Json {
+    var patch = next.kind() == "object" ? next : Json {}
+    if current.kind() == "object" {
+        for key in current.keys() {
+            if !patch.get(key).exists() {
+                patch = patch.set(key, jsonValue(""))
+            }
+        }
+    }
+    return patch
+}
+
+export func indexShape(fields: Json) Json {
+    var dense = jsonValue(null)
+    var sparse = false
+    var semantic = jsonValue(null)
+    var embed = jsonValue(null)
+    var embedModels: string[] = []
+    var hostedSparse = false
+    var fullText: string[] = []
+    var filterable: string[] = []
+    var classic = false
+
+    if fields.kind() == "object" {
+        for name in fields.keys() {
+            if name == "_values" || name == "_sparse_values" { classic = true }
+            f := fields.get(name)
+            if f.kind() != "object" { continue }
+            fType := f.text("type")
+            if fType == "dense_vector" {
+                if !dense.present() { dense = f }
+            } else if fType == "sparse_vector" {
+                sparse = true
+            } else if fType == "semantic_text" {
+                if !semantic.present() { semantic = f }
+            } else if fType == "string" {
+                emb := f.get("embed")
+                if emb.kind() == "object" {
+                    if !embed.present() { embed = emb }
+                    m := emb.text("model")
+                    if m != "" && !includes(embedModels, m) { embedModels.push(m) }
+                }
+                semb := f.get("sparse_embed")
+                if semb.kind() == "object" {
+                    hostedSparse = true
+                    m := semb.text("model")
+                    if m != "" && !includes(embedModels, m) { embedModels.push(m) }
+                }
+                if f.get("full_text_search").present() && f.get("full_text_search").kind() != "boolean" || f.flag("full_text_search") {
+                    fullText.push(name)
+                } else if f.flag("filterable") {
+                    filterable.push(name)
+                }
+            } else {
+                if f.flag("filterable") { filterable.push(name) }
+            }
+        }
+    }
+
+    if semantic.present() {
+        semDim := semantic.get("dimension")
+        hasDim := semDim.kind() == "number" && semDim.asNum() > 0
+        var res = Json {
+            kind: "integrated",
+            vectorType: hasDim ? "dense" : "sparse",
+            metric: semantic.text("metric"),
+            embedModel: semantic.text("model"),
+            fullTextFields: fullText,
+            filterableFields: filterable
+        }
+        if semDim.kind() == "number" {
+            res = res.set("dimension", semDim)
+        }
+        return res
+    }
+
+    anySparse := sparse || hostedSparse
+    var kind = "dense"
+    if embedModels.length > 0 {
+        kind = "documents"
+    } else if classic {
+        kind = dense.present() ? "dense" : "sparse"
+    } else if fullText.length > 0 {
+        kind = "documents"
+    } else if sparse && !dense.present() {
+        kind = "sparse"
+    }
+
+    vectorType := dense.present() || embed.present() ? "dense" : anySparse ? "sparse" : ""
+    var metric = ""
+    if dense.present() && dense.text("metric") != "" {
+        metric = dense.text("metric")
+    } else if embed.present() && embed.text("metric") != "" {
+        metric = embed.text("metric")
+    } else if anySparse {
+        metric = "dotproduct"
+    }
+
+    var res = Json {
+        kind,
+        vectorType,
+        metric,
+        embedModel: join(embedModels, ", "),
+        fullTextFields: fullText,
+        filterableFields: filterable
+    }
+    if dense.present() && dense.get("dimension").kind() == "number" {
+        res = res.set("dimension", dense.get("dimension"))
+    } else if embed.present() && embed.get("dimension").kind() == "number" {
+        res = res.set("dimension", embed.get("dimension"))
+    }
+    return res
+}
+
+export func mapIndex(i: Json, accountId: string) Json {
+    d := i.get("deployment").kind() == "object" ? i.get("deployment") : Json {}
+    rc := i.get("read_capacity").kind() == "object" ? i.get("read_capacity") : Json {}
+    schema := i.get("schema").kind() == "object" ? i.get("schema") : Json {}
+    shape := indexShape(schema.get("fields"))
+    deploymentType := d.text("deployment_type") != "" ? d.text("deployment_type") : "managed"
+    st := i.get("status").kind() == "object" ? i.get("status") : Json {}
+    name := i.text("name")
+
+    var fields = Json {
+        name,
+        deploymentType,
+        status: st.text("state"),
+        ready: st.flag("ready"),
+        host: i.text("host"),
+        kind: shape.text("kind"),
+        vectorType: shape.text("vectorType"),
+        metric: shape.text("metric"),
+        deletionProtection: i.text("deletion_protection") != "" ? i.text("deletion_protection") : "disabled",
+        tags: formatTags(i.get("tags"))
+    }
+    if shape.get("dimension").kind() == "number" {
+        fields = fields.set("dimension", shape.get("dimension"))
+    }
+    if shape.text("embedModel") != "" {
+        fields = fields.set("embedModel", jsonValue(shape.text("embedModel")))
+    }
+    ftFields := shape.rows("fullTextFields")
+    if ftFields.length > 0 {
+        var ftNames: string[] = []
+        for x in ftFields { ftNames.push(x.asText()) }
+        fields = fields.set("fullTextFields", jsonValue(join(ftNames, ", ")))
+    }
+    if d.text("cloud") != "" { fields = fields.set("cloud", jsonValue(d.text("cloud"))) }
+    if d.text("region") != "" { fields = fields.set("region", jsonValue(d.text("region"))) }
+    if d.text("environment") != "" { fields = fields.set("environment", jsonValue(d.text("environment"))) }
+    if d.text("region") == "" && d.text("environment") != "" {
+        fields = fields.set("region", jsonValue(d.text("environment")))
+    }
+    if deploymentType == "pod" {
+        if d.text("pod_type") != "" { fields = fields.set("podType", jsonValue(d.text("pod_type"))) }
+        replicas := d.get("replicas").kind() == "number" ? d.num("replicas") : 1
+        shards := d.get("shards").kind() == "number" ? d.num("shards") : 1
+        fields = fields.set("replicas", jsonValue(replicas))
+        fields = fields.set("shards", jsonValue(shards))
+        fields = fields.set("pods", jsonValue(replicas * shards))
+    } else {
+        rcMode := rc.text("mode") != "" ? rc.text("mode") : "OnDemand"
+        fields = fields.set("readCapacityMode", jsonValue(rcMode))
+        if rcMode == "Dedicated" {
+            ded := rc.get("dedicated")
+            if ded.kind() == "object" {
+                if ded.text("node_type") != "" { fields = fields.set("nodeType", jsonValue(ded.text("node_type"))) }
+                manual := ded.get("manual")
+                if manual.kind() == "object" {
+                    if manual.get("replicas").kind() == "number" {
+                        fields = fields.set("replicas", manual.get("replicas"))
+                    }
+                    if manual.get("shards").kind() == "number" {
+                        fields = fields.set("shards", manual.get("shards"))
+                    }
+                }
+            }
+        }
+        rcSt := rc.get("status")
+        if rcSt.kind() == "object" {
+            if rcSt.text("state") != "" { fields = fields.set("readCapacityState", jsonValue(rcSt.text("state"))) }
+            if rcSt.text("error_message") != "" { fields = fields.set("readCapacityError", jsonValue(rcSt.text("error_message"))) }
+        }
+    }
+    if i.text("private_host") != "" { fields = fields.set("privateHost", jsonValue(i.text("private_host"))) }
+    if i.text("source_collection") != "" { fields = fields.set("sourceCollection", jsonValue(i.text("source_collection"))) }
+    if i.text("source_backup_id") != "" { fields = fields.set("sourceBackupId", jsonValue(i.text("source_backup_id"))) }
+    if i.text("cmek_id") != "" { fields = fields.set("cmekId", jsonValue(i.text("cmek_id"))) }
+
+    var outputs = Json {
+        indexName: name,
+        host: hostUrl(i.text("host"))
+    }
+    if i.text("private_host") != "" {
+        outputs = outputs.set("privateHost", jsonValue(hostUrl(i.text("private_host"))))
+    }
+    return makeInstance(accountId, "index", name, name, fields, outputs, "", "")
+}
+
+export func mapCollection(c: Json, accountId: string) Json {
+    name := c.text("name")
+    var fields = Json {
+        name,
+        status: c.text("status"),
+        environment: c.text("environment")
+    }
+    if c.get("size").kind() == "number" { fields = fields.set("sizeBytes", c.get("size")) }
+    if c.get("dimension").kind() == "number" { fields = fields.set("dimension", c.get("dimension")) }
+    if c.get("vector_count").kind() == "number" { fields = fields.set("vectorCount", c.get("vector_count")) }
+    return makeInstance(accountId, "collection", name, name, fields, Json {}, "", "")
+}
+
+export func mapBackup(b: Json, accountId: string) Json {
+    backupId := b.text("backup_id")
+    srcName := b.text("source_index_name")
+    var fields = Json {
+        backupId,
+        name: b.text("name"),
+        description: b.text("description"),
+        sourceIndexName: srcName,
+        sourceIndexId: b.text("source_index_id"),
+        sourceIndexDeletedAt: b.text("source_index_deleted_at"),
+        status: b.text("status"),
+        cloud: b.text("cloud"),
+        region: b.text("region"),
+        tags: formatTags(b.get("tags"))
+    }
+    if b.get("record_count").kind() == "number" { fields = fields.set("recordCount", b.get("record_count")) }
+    if b.get("namespace_count").kind() == "number" { fields = fields.set("namespaceCount", b.get("namespace_count")) }
+    if b.get("size_bytes").kind() == "number" { fields = fields.set("sizeBytes", b.get("size_bytes")) }
+    if b.text("created_at") != "" { fields = fields.set("createdAt", jsonValue(b.text("created_at"))) }
+    displayName := b.text("name") != "" ? b.text("name") : ((srcName != "" ? srcName : "index") + " backup")
+    return makeInstance(accountId, "backup", backupId, displayName, fields, Json {}, "", b.text("created_at"))
+}
+
+export func mapBackupSchedule(s: Json, indexName: string, accountId: string) Json {
+    scheduleId := s.text("schedule_id")
+    freq := s.text("frequency")
+    enabled := s.get("enabled").kind() == "boolean" ? s.flag("enabled") : true
+    var fields = Json {
+        name: s.text("name"),
+        scheduleId,
+        indexName,
+        indexId: s.text("index_id"),
+        frequency: freq,
+        retentionDays: s.get("retention_expire_after_days").kind() == "number" ? s.num("retention_expire_after_days") : 0,
+        enabled,
+        nextScheduledRun: s.text("next_scheduled_run")
+    }
+    if s.text("created_at") != "" { fields = fields.set("createdAt", jsonValue(s.text("created_at"))) }
+    fallbackName := trim(indexName + " " + freq + " backups")
+    displayName := s.text("name") != "" ? s.text("name") : fallbackName
+    return makeInstance(
+        accountId,
+        "backup-schedule",
+        scheduleId,
+        displayName,
+        fields,
+        Json {},
+        accountId + ":index:" + indexName,
+        s.text("created_at")
+    )
+}
+
+export func mapRestoreJob(j: Json, accountId: string) Json {
+    jobId := j.text("restore_job_id")
+    target := j.text("target_index_name")
+    var fields = Json {
+        restoreJobId: jobId,
+        backupId: j.text("backup_id"),
+        targetIndexName: target,
+        targetIndexId: j.text("target_index_id"),
+        status: j.text("status")
+    }
+    if j.get("percent_complete").kind() == "number" {
+        fields = fields.set("percentComplete", j.get("percent_complete"))
+    }
+    if j.text("created_at") != "" { fields = fields.set("createdAt", jsonValue(j.text("created_at"))) }
+    if j.text("completed_at") != "" { fields = fields.set("completedAt", jsonValue(j.text("completed_at"))) }
+    displayName := "Restore into " + (target != "" ? target : jobId)
+    return makeInstance(accountId, "restore-job", jobId, displayName, fields, Json {}, "", j.text("created_at"))
+}
+
+export func mapAssistant(a: Json, accountId: string) Json {
+    name := a.text("name")
+    meta := a.get("metadata")
+    metaStr := meta.kind() == "object" && meta.keys().length > 0 ? meta.encode() : ""
+    var fields = Json {
+        name,
+        status: a.text("status"),
+        region: a.text("region") != "" ? a.text("region") : "us",
+        host: a.text("host"),
+        instructions: a.text("instructions"),
+        metadata: metaStr
+    }
+    if a.text("created_at") != "" { fields = fields.set("createdAt", jsonValue(a.text("created_at"))) }
+    if a.text("updated_at") != "" { fields = fields.set("updatedAt", jsonValue(a.text("updated_at"))) }
+    return makeInstance(
+        accountId,
+        "assistant",
+        name,
+        name,
+        fields,
+        Json { assistantName: name, host: hostUrl(a.text("host")) },
+        "",
+        a.text("created_at")
+    )
+}
+
+export func mapProject(p: Json, accountId: string) Json {
+    id := p.text("id")
+    name := p.text("name")
+    var fields = Json {
+        name,
+        projectId: id,
+        maxPods: p.get("max_pods").kind() == "number" ? p.num("max_pods") : 0,
+        forceEncryptionWithCmek: p.flag("force_encryption_with_cmek"),
+        organizationId: p.text("organization_id")
+    }
+    if p.text("created_at") != "" { fields = fields.set("createdAt", jsonValue(p.text("created_at"))) }
+    return makeInstance(accountId, "project", id, name, fields, Json { projectId: id }, "", p.text("created_at"))
+}
+
+export func mapApiKey(k: Json, projectName: string, accountId: string) Json {
+    id := k.text("id")
+    name := k.text("name")
+    projectId := k.text("project_id")
+    var roleNames: string[] = []
+    for r in k.rows("roles") {
+        roleNames.push(r.asText())
+    }
+    fields := Json {
+        name,
+        keyId: id,
+        projectId,
+        projectName,
+        roles: join(roleNames, ", ")
+    }
+    return makeInstance(
+        accountId,
+        "api-key",
+        id,
+        name,
+        fields,
+        Json {},
+        accountId + ":project:" + projectId,
+        ""
+    )
+}
+
+export func mapServiceAccount(s: Json, accountId: string) Json {
+    id := s.text("id")
+    name := s.text("name")
+    clientId := s.text("client_id")
+    var fields = Json {
+        name,
+        serviceAccountId: id,
+        clientId
+    }
+    if s.text("created_at") != "" { fields = fields.set("createdAt", jsonValue(s.text("created_at"))) }
+    if s.text("updated_at") != "" { fields = fields.set("updatedAt", jsonValue(s.text("updated_at"))) }
+    return makeInstance(
+        accountId,
+        "service-account",
+        id,
+        name,
+        fields,
+        Json { clientId },
+        "",
+        s.text("created_at")
+    )
+}

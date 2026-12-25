@@ -1,0 +1,377 @@
+// Asks a TLS or SSH server which key exchanges it accepts, without signing in.
+import { Bytes, bytesOf, concatBytes, fromBase64, noBytes, utf8 } from "std/bytes"
+import { bytesToHex, randomBytes } from "std/crypto"
+import { jsonValue } from "std/json"
+import { floor, max, min } from "std/math"
+import { TcpConn, dialTcp, isIpv4, tcpPeer, tcpRead, tcpStartTls, tcpWrite } from "std/net"
+import { testPattern } from "std/regex"
+import { contains, endsWith, join, len, replace, split, startsWith, substring, toLower, toUpper, trim } from "std/str"
+import { now } from "std/time"
+import { classify, tlsGroups } from "./crypto_algorithms"
+import { readCertificate } from "./crypto_keys"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+
+struct Caller {
+    host: string
+    port: number
+    address: string
+    // When to give up, in milliseconds.
+    until: number
+}
+
+func left(c: Caller) number { return max(1, c.until - now()) }
+
+func over(c: Caller) bool { return now() >= c.until }
+
+// Why a connection failed, from the message the platform gives.
+func failure(code: string, message: string) string {
+    m := toUpper(join(split(message, " "), "_"))
+    if code == "TIMEOUT" || contains(m, "TIMED_OUT") || contains(m, "ETIMEDOUT") { return "timeout" }
+    if contains(m, "REFUSED") { return "refused" }
+    if code == "UNSUPPORTED" || contains(m, "FAILED_TO_SET_ECDH_CURVE") { return "unsupported" }
+    if contains(m, "ALERT") && !contains(m, "INVALID_ALERT") { return "tls-alert" }
+    if testPattern("WRONG_VERSION_NUMBER|PACKET_LENGTH_TOO_LONG|UNKNOWN_PROTOCOL|HTTP_REQUEST|HTTPS_PROXY_REQUEST|RECORD_LAYER_FAILURE|BAD_RECORD_TYPE|UNEXPECTED_EOF|RECORD_TOO_SMALL|INVALID_ALERT|WRONG_SSL_VERSION", "", m) { return "not-tls" }
+    return "other"
+}
+
+func isAddress(host: string) bool { return isIpv4(host) || contains(host, ":") }
+
+// { version, group, certificate }, or { failed }. Names no groups to take
+// whatever the platform would normally offer.
+func handshake(c: Caller, groups: string) Json {
+    var opts = Json { address: c.address, timeoutMs: left(c), tls: true, skipVerify: true }
+    if groups != "" { opts = opts.set("tlsGroups", groups) }
+    return match dialTcp(c.host, c.port, opts) {
+        ok(conn) => {
+            peer := tcpPeer(conn)
+            conn.close()
+            return peer
+        },
+        err(e) => Json { failed: failure(e.code, e.message) },
+    }
+}
+
+struct Answer {
+    body: Bytes
+    problem: string
+}
+
+type Judge = (body: Bytes) => bool
+
+// Sends some bytes and reads until `enough` is satisfied or nothing more comes.
+func exchange(c: Caller, body: Bytes, most: number, enough: Judge) Answer {
+    return match dialTcp(c.host, c.port, Json { address: c.address, timeoutMs: left(c) }) {
+        err(e) => Answer { body: noBytes(), problem: failure(e.code, e.message) },
+        ok(conn) => {
+            answer := listen(c, conn, body, most, enough)
+            conn.close()
+            return answer
+        },
+    }
+}
+
+func listen(c: Caller, conn: TcpConn, body: Bytes, most: number, enough: Judge) Answer {
+    sent := match tcpWrite(conn, body) {
+        ok(_) => "",
+        err(e) => failure(e.code, e.message),
+    }
+    if sent != "" { return Answer { body: noBytes(), problem: sent } }
+    var got = bytesOf([])
+    for !over(c) {
+        more := match tcpRead(conn, most - got.size()) {
+            ok(b) => Answer { body: b, problem: "" },
+            err(e) => Answer { body: noBytes(), problem: failure(e.code, e.message) },
+        }
+        if more.problem != "" { return Answer { body: got, problem: more.problem } }
+        if more.body.size() == 0 { return Answer { body: got, problem: "" } }
+        got = concatBytes([got, more.body])
+        if got.size() >= most || enough(got) { return Answer { body: got, problem: "" } }
+    }
+    return Answer { body: got, problem: "timeout" }
+}
+
+// -------------------------------------------------------------- TLS hello
+
+func two(n: number) number[] { return [floor(n / 256), n % 256] }
+
+func sized(body: Bytes) Bytes { return concatBytes([bytesOf(two(body.size())), body]) }
+
+func codes(list: number[]) Bytes {
+    var out: number[] = []
+    for n in list {
+        out.push(floor(n / 256))
+        out.push(n % 256)
+    }
+    return bytesOf(out)
+}
+
+func extension(kind: number, body: Bytes) Bytes { return concatBytes([bytesOf(two(kind)), sized(body)]) }
+
+// A ClientHello offering only these groups, with an x25519 key to go with
+// them when `withKey`.
+export func clientHello(host: string, groups: string[], withKey: bool) Bytes {
+    known := tlsGroups()
+    var offered: number[] = []
+    for g in groups { offered.push(known.num(g)) }
+    name := toLower(endsWith(host, ".") ? substring(host, 0, len(host) - 1) : host)
+    var extensions: Bytes[] = []
+    if name != "" && !isAddress(name) && len(name) <= 253 && testPattern("^[!-~]+$", "", name) { extensions.push(extension(0, sized(concatBytes([bytesOf([0]), sized(utf8(name))])))) }
+    extensions.push(extension(10, sized(codes(offered))))
+    extensions.push(extension(13, sized(codes([1027, 1283, 1539, 2055, 2056, 2052, 2053, 2054, 2057, 2058, 2059, 1025, 1281, 1537, 2308, 2309, 2310]))))
+    extensions.push(extension(43, bytesOf([2, 3, 4])))
+    extensions.push(extension(51, sized(withKey ? concatBytes([bytesOf(two(known.num("x25519"))), sized(randomBytes(32))]) : bytesOf([]))))
+    body := concatBytes([bytesOf([3, 3]), randomBytes(32), bytesOf([32]), randomBytes(32), sized(codes([4865, 4866, 4867])), bytesOf([1, 0]), sized(concatBytes(extensions))])
+    message := concatBytes([bytesOf([1, 0]), sized(body)])
+    return concatBytes([bytesOf([22, 3, 1]), sized(message)])
+}
+
+func short(b: Bytes, at: number) number { return b.at(at) * 256 + b.at(at + 1) }
+
+func said(kind: string) Json { return Json { kind } }
+
+func serverHello(b: Bytes) Json {
+    if b.size() < 35 || b.at(0) != 3 { return said("not-tls") }
+    // A HelloRetryRequest is a ServerHello whose random is this fixed value.
+    retry := bytesToHex(b.slice(2, 34)) == "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+    session := b.at(34)
+    var at = 35 + session
+    if session > 32 || at + 3 > b.size() { return said("not-tls") }
+    at = at + 3
+    var version = short(b, 0)
+    var group = 0
+    if at + 2 <= b.size() {
+        end := at + 2 + short(b, at)
+        at = at + 2
+        if end > b.size() { return said("not-tls") }
+        for at + 4 <= end {
+            kind := short(b, at)
+            size := short(b, at + 2)
+            start := at + 4
+            at = start + size
+            if at > end { return said("not-tls") }
+            if kind == 43 && size == 2 { version = short(b, start) }
+            else if kind == 51 && size >= 2 { group = short(b, start) }
+        }
+    }
+    return Json { kind: retry ? "hello-retry-request" : "server-hello", version, group: version == 772 ? group : 0 }
+}
+
+export func readTlsReply(b: Bytes) Json {
+    var message = bytesOf([])
+    var at = 0
+    for true {
+        rest := b.size() - at
+        if rest >= 1 && b.at(at) != 22 && b.at(at) != 21 { return said("not-tls") }
+        if rest >= 2 && b.at(at + 1) != 3 { return said("not-tls") }
+        if rest < 5 { return said("incomplete") }
+        size := short(b, at + 3)
+        if b.at(at + 2) > 4 || size == 0 || size > 16384 { return said("not-tls") }
+        end := at + 5 + size
+        if b.at(at) == 21 {
+            if message.size() > 0 || size != 2 { return said("not-tls") }
+            return said(end > b.size() ? "incomplete" : "alert")
+        }
+        message = concatBytes([message, b.slice(at + 5, min(end, b.size()))])
+        if message.size() > 0 && message.at(0) != 2 { return said("not-tls") }
+        if message.size() >= 4 {
+            wanted := message.at(1) * 65536 + short(message, 2)
+            if wanted > 16384 { return said("not-tls") }
+            if message.size() >= 4 + wanted { return serverHello(message.slice(4, 4 + wanted)) }
+        }
+        if end > b.size() { return said("incomplete") }
+        at = end
+    }
+    return said("incomplete")
+}
+
+func rawHello(c: Caller, groups: string[], withKey: bool) Json {
+    if over(c) { return said("incomplete") }
+    return readTlsReply(exchange(c, clientHello(c.host, groups, withKey), 20000, (b: Bytes) => readTlsReply(b).text("kind") != "incomplete").body)
+}
+
+// "yes", "no", or empty when the server's answer settles nothing.
+func accepts(c: Caller, groups: string[]) string {
+    if over(c) { return "" }
+    first := handshake(c, join(groups, ":")).text("failed")
+    if first == "" { return "yes" }
+    if first == "tls-alert" { return "no" }
+    if (first != "unsupported" && first != "other") || over(c) { return "" }
+    reply := rawHello(c, groups, false)
+    if reply.text("kind") == "hello-retry-request" { for g in groups { if tlsGroups().num(g) == reply.num("group") { return "yes" } } }
+    if reply.text("kind") != "alert" { return "" }
+    // An alert means no only from a server that would have asked again.
+    control := rawHello(c, ["x25519"], false)
+    return control.text("kind") == "hello-retry-request" && control.num("group") == tlsGroups().num("x25519") ? "no" : ""
+}
+
+func groupNamed(name: string) string {
+    low := toLower(trim(name))
+    for g in tlsGroups().keys() { if toLower(g) == low { return g } }
+    alias := Json { prime256v1: "secp256r1", "p-256": "secp256r1", p256: "secp256r1", "p-384": "secp384r1", p384: "secp384r1", "p-521": "secp521r1", p521: "secp521r1", curve25519: "x25519", curve448: "x448" }.text(low)
+    return alias != "" ? alias : trim(name)
+}
+
+func certificateKey(encoded: string) Json {
+    if encoded == "" { return jsonValue(null) }
+    key := readCertificate(fromBase64(encoded)).get("publicKey")
+    if key.text("algorithm") == "" { return jsonValue(null) }
+    size := key.get("keySize").present() ? key.num("keySize") : -1
+    about := classify(key.text("algorithm"), size, key.text("curve"), "certificate", "")
+    var out = Json { algorithm: about.text("algorithm") }
+    if about.get("keySize").present() { out = out.set("keySize", about.num("keySize")) }
+    return about.get("curve").present() ? out.set("curve", about.text("curve")) : out
+}
+
+func nothing(problem: string) Json { return Json { hybridSupported: jsonValue(null), pqOnlySupported: jsonValue(null), errorClass: problem == "" ? jsonValue(null) : jsonValue(problem) } }
+
+func probeTls(c: Caller) Json {
+    first := handshake(c, "")
+    if first.text("failed") != "" { return nothing(first.text("failed")) }
+    version := first.text("version")
+    out := nothing("").merge(Json { tlsVersion: first.get("version"), certificate: certificateKey(first.text("certificate")) })
+    reported := first.text("group") != "" ? groupNamed(first.text("group")) : ""
+    if version != "" && version != "TLSv1.3" {
+        old := out.merge(Json { hybridSupported: "no", pqOnlySupported: false })
+        return reported != "" ? old.set("negotiatedGroup", reported) : old
+    }
+    hybrids := ["X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024"]
+    var accepted = ""
+    var unsure = false
+    for g in hybrids {
+        if accepted != "" { break }
+        answer := accepts(c, [g])
+        if answer == "yes" { accepted = g }
+        if answer == "" { unsure = true }
+    }
+    pqOnly := accepts(c, ["MLKEM1024", "MLKEM768"])
+    var unconfirmed = false
+    if accepted == "" && unsure && !over(c) {
+        reply := rawHello(c, ["X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "x25519"], true)
+        if reply.text("kind") == "hello-retry-request" { for g in hybrids { if tlsGroups().num(g) == reply.num("group") { accepted = g } } }
+        else if reply.text("kind") == "server-hello" && reply.num("group") == tlsGroups().num("x25519") { unconfirmed = true }
+    }
+    negotiated := reported != "" ? reported : accepted
+    kind := negotiated != "" ? classify(negotiated, -1, "", "key-exchange", "").text("status") : ""
+    var hybrid = ""
+    if accepted != "" || kind == "hybrid" { hybrid = "yes" }
+    else if unconfirmed { hybrid = "unconfirmed" }
+    else if !unsure { hybrid = "no" }
+    var more = Json {}
+    if hybrid != "" { more = more.set("hybridSupported", hybrid) }
+    if negotiated != "" { more = more.set("negotiatedGroup", negotiated) }
+    if pqOnly == "yes" || kind == "pq" { more = more.set("pqOnlySupported", true) }
+    else if pqOnly == "no" { more = more.set("pqOnlySupported", false) }
+    return out.merge(more)
+}
+
+// -------------------------------------------------------------- SSH hello
+
+func lineEnd(b: Bytes, start: number, stop: number) number {
+    var i = start
+    for i < stop {
+        c := b.at(i)
+        if c == 10 { return i }
+        // Text only, before the server says who it is.
+        if c != 13 && c != 9 && (c < 32 || c == 127) { return -2 }
+        i = i + 1
+    }
+    return -1
+}
+
+func long(b: Bytes, at: number) number { return short(b, at) * 65536 + short(b, at + 2) }
+
+export func readSshHello(b: Bytes) Json {
+    var start = 0
+    var banner = ""
+    for banner == "" {
+        head := b.slice(start, min(start + 4, b.size())).text()
+        identification := startsWith("SSH-", head)
+        stop := min(b.size(), start + (identification ? 255 : 8192))
+        end := lineEnd(b, start, stop)
+        if end == -2 { return said("not-ssh") }
+        if end == -1 { return said(stop < b.size() || b.size() - start >= 8192 ? "not-ssh" : "incomplete") }
+        if !identification {
+            if end + 1 > 8192 { return said("not-ssh") }
+            start = end + 1
+            continue
+        }
+        line := b.slice(start, end > start && b.at(end - 1) == 13 ? end - 1 : end).text()
+        if !testPattern("^SSH-(2\\.0|1\\.99)-\\S", "", line) { return said("not-ssh") }
+        banner = line
+        start = end + 1
+    }
+    waiting := Json { kind: "incomplete", banner }
+    if start + 5 > b.size() { return waiting }
+    size := long(b, start)
+    padding := b.at(start + 4)
+    if size < 2 || size > 35000 || padding + 1 >= size { return said("not-ssh") }
+    if start + 4 + size > b.size() { return waiting }
+    end := start + 4 + size - padding
+    var at = start + 5
+    if end - at < 17 || b.at(at) != 20 { return said("not-ssh") }
+    at = at + 17
+    var lists: Json[] = []
+    for _ in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+        if at + 4 > end || at + 4 + long(b, at) > end { return said("not-ssh") }
+        next := at + 4 + long(b, at)
+        var names: string[] = []
+        for n in split(b.slice(at + 4, next).text(), ",") {
+            if n == "" { continue }
+            if names.length >= 256 || !testPattern("^[!-~]{1,64}$", "", n) { return said("not-ssh") }
+            names.push(n)
+        }
+        lists.push(jsonValue(names))
+        at = next
+    }
+    return Json { kind: "hello", banner, kexAlgorithms: lists[0], hostKeyAlgorithms: lists[1] }
+}
+
+func probeSsh(c: Caller) Json {
+    got := exchange(c, utf8("SSH-2.0-InfrawrenchProbe_1.0\r\n"), 43451, (b: Bytes) => readSshHello(b).text("kind") != "incomplete")
+    hello := readSshHello(got.body)
+    kind := hello.text("kind")
+    if kind == "incomplete" && hello.text("banner") != "" { return nothing(got.problem != "" ? got.problem : "other").set("ssh", Json { banner: hello.text("banner"), kexAlgorithms: [], hostKeyAlgorithms: [] }) }
+    if kind != "hello" { return nothing(got.body.size() == 0 && got.problem != "" ? got.problem : "not-ssh") }
+    var methods = 0
+    var hybrid = false
+    var pq = false
+    for n in hello.rows("kexAlgorithms") {
+        status := classify(n.asText(), -1, "", "key-exchange", "").text("status")
+        if status == "unknown" || status == "not-affected" { continue }
+        methods = methods + 1
+        if status == "pq" { pq = true }
+        if status == "pq" || status == "hybrid" { hybrid = true }
+    }
+    out := nothing("").set("ssh", hello.dropKey("kind"))
+    if methods == 0 { return out }
+    return out.merge(Json { hybridSupported: hybrid ? "yes" : "no", pqOnlySupported: pq })
+}
+
+// What an endpoint answered, in the shape probes are stored in.
+export func probeEndpoint(host: string, port: number, protocol: string, timeoutMs: number) Json {
+    until := now() + timeoutMs
+    dial := dialAddress("Endpoint", host)
+    if dial.problem != "" { return nothing(startsWith(dial.problem, "Failed to resolve") ? "dns" : "blocked-address") }
+    c := Caller { host, port, address: dial.address, until }
+    out := protocol == "ssh" ? probeSsh(c) : probeTls(c)
+    unanswered := !out.get("hybridSupported").present() || !out.get("pqOnlySupported").present()
+    return over(c) && unanswered && !out.get("errorClass").present() ? out.set("errorClass", "timeout") : out
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_reply_is_read_only_when_it_is_whole() {
+        assertEq(readTlsReply(bytesOf([21, 3, 3, 0, 2, 2, 40])).text("kind"), "alert")
+        assertEq(readTlsReply(bytesOf([21, 3, 3, 0, 2, 2])).text("kind"), "incomplete")
+        assertEq(readTlsReply(utf8("HTTP/1.1 400 Bad Request")).text("kind"), "not-tls")
+        assertEq(readSshHello(utf8("welcome\r\nSSH-2.0-x\r\n")).text("banner"), "SSH-2.0-x")
+        assertEq(readSshHello(utf8("HTTP/1.1 400\r\n")).text("kind"), "incomplete")
+        assertEq(readSshHello(utf8("SSH-3.0-x\r\n")).text("kind"), "not-ssh")
+    }
+
+    [test]
+    func a_private_address_is_never_dialled() { assertEq(probeEndpoint("127.0.0.1", 1, "tls", 1000).text("errorClass"), "blocked-address") }
+}

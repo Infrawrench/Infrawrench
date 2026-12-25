@@ -1,0 +1,145 @@
+import { jsonValue } from "std/json"
+
+export func revaiRegions() Json[] {
+    return [
+        Json {
+            id: "us",
+            label: "us",
+            location: "United States (default)",
+            flag: "🇺🇸",
+            baseUrl: "https://api.rev.ai/speechtotext/v1"
+        },
+        Json {
+            id: "eu",
+            label: "eu",
+            location: "Frankfurt, Germany",
+            flag: "🇩🇪",
+            baseUrl: "https://ec1.api.rev.ai/speechtotext/v1"
+        }
+    ]
+}
+
+export func baseUrlForRegion(region: string) string {
+    for candidate in revaiRegions() {
+        if candidate.text("id") == region {
+            return candidate.text("baseUrl")
+        }
+    }
+    return "https://api.rev.ai/speechtotext/v1"
+}
+
+export func revaiRegionInfo(region: string) Json {
+    for candidate in revaiRegions() {
+        if candidate.text("id") == region {
+            return candidate
+        }
+    }
+    return jsonValue(null)
+}
+
+export func revaiTranscriberOptions() Json[] {
+    return [
+        Json {
+            id: "machine",
+            label: "Machine",
+            description: "Default automatic transcription"
+        },
+        Json {
+            id: "low_cost",
+            label: "Low cost (deprecated)",
+            description: "Being sunset by Rev AI; use Machine"
+        },
+        Json {
+            id: "fusion",
+            label: "Fusion (deprecated)",
+            description: "Being sunset by Rev AI; use Machine"
+        },
+        Json {
+            id: "human",
+            label: "Human",
+            description: "Human transcription, hours of turnaround, US only"
+        }
+    ]
+}
+
+export func revaiPanelTranscriberOptions() Json[] {
+    var out: Json[] = []
+    for option in revaiTranscriberOptions() {
+        if option.text("id") != "human" {
+            out.push(option)
+        }
+    }
+    return out
+}
+
+export func revaiDefaultTranscriber() string { return "machine" }
+export func revaiDefaultLanguage() string { return "en" }
+
+func langOpt(code: string, name: string) Json {
+    return Json { id: code, label: name, description: code }
+}
+
+export func revaiLanguageOptions() Json[] {
+    return [
+        langOpt("en", "English"),
+        langOpt("en-us", "English (United States)"),
+        langOpt("en-gb", "English (United Kingdom)"),
+        langOpt("en/es", "English / Spanish (code-switching)"),
+        langOpt("af", "Afrikaans"),
+        langOpt("ar", "Arabic"),
+        langOpt("az", "Azerbaijani"),
+        langOpt("be", "Belarusian"),
+        langOpt("bg", "Bulgarian"),
+        langOpt("bs", "Bosnian"),
+        langOpt("ca", "Catalan"),
+        langOpt("cmn", "Mandarin Chinese"),
+        langOpt("cs", "Czech"),
+        langOpt("cy", "Welsh"),
+        langOpt("da", "Danish"),
+        langOpt("de", "German"),
+        langOpt("el", "Greek"),
+        langOpt("es", "Spanish"),
+        langOpt("et", "Estonian"),
+        langOpt("fa", "Persian"),
+        langOpt("fi", "Finnish"),
+        langOpt("fr", "French"),
+        langOpt("gl", "Galician"),
+        langOpt("he", "Hebrew"),
+        langOpt("hi", "Hindi"),
+        langOpt("hr", "Croatian"),
+        langOpt("hu", "Hungarian"),
+        langOpt("hy", "Armenian"),
+        langOpt("id", "Indonesian"),
+        langOpt("is", "Icelandic"),
+        langOpt("it", "Italian"),
+        langOpt("ja", "Japanese"),
+        langOpt("kk", "Kazakh"),
+        langOpt("kn", "Kannada"),
+        langOpt("ko", "Korean"),
+        langOpt("lt", "Lithuanian"),
+        langOpt("lv", "Latvian"),
+        langOpt("mk", "Macedonian"),
+        langOpt("mr", "Marathi"),
+        langOpt("ms", "Malay"),
+        langOpt("ne", "Nepali"),
+        langOpt("nl", "Dutch"),
+        langOpt("no", "Norwegian"),
+        langOpt("pl", "Polish"),
+        langOpt("pt", "Portuguese"),
+        langOpt("ro", "Romanian"),
+        langOpt("ru", "Russian"),
+        langOpt("sk", "Slovak"),
+        langOpt("sl", "Slovenian"),
+        langOpt("sr", "Serbian"),
+        langOpt("sv", "Swedish"),
+        langOpt("sw", "Swahili"),
+        langOpt("ta", "Tamil"),
+        langOpt("te", "Telugu"),
+        langOpt("th", "Thai"),
+        langOpt("tl", "Tagalog"),
+        langOpt("tr", "Turkish"),
+        langOpt("uk", "Ukrainian"),
+        langOpt("ur", "Urdu"),
+        langOpt("vi", "Vietnamese")
+    ]
+}

@@ -1,0 +1,43 @@
+import { encodeUrlComponent } from "std/url"
+import { ConsoleDialog } from "../components/kubernetes/ConsoleDialog"
+import { ImportYaml } from "../components/kubernetes/ImportYaml"
+import { PingDialog } from "../components/resources/PingDialog"
+import { DockerSetupDialog } from "../components/ssh/DockerSetupDialog"
+import { ExposeDialog } from "../components/ssh/ExposeDialog"
+import { InstallDialog } from "../components/ssh/InstallDialog"
+import { TunnelDialog } from "../components/ssh/TunnelDialog"
+import { openWorkspaceTarget } from "../state/openTarget"
+import { Workspace } from "../state/Workspace"
+import { refreshAccounts } from "../state/actions"
+
+// Shells, tunnels and services reached through a resource.
+export func ConnectionsDialogHost(app: Workspace, kind: string, dialogId: string) {
+    close := () => {
+        if app.dialog.instance != dialogId { return }
+        app.dialog.kind = ""
+        app.dialog.instance = ""
+        app.dialog.payload = ""
+        app.dialog.busy = false
+    }
+    changeBusy := (busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }
+    org := app.session.orgId
+    token := app.session.token
+    if kind == "kube-console" {
+        // Escape belongs to the program in the terminal.
+        if !app.dialog.busy { app.dialog.busy = true }
+        return <ConsoleDialog org={org} token={token} instance={dialogId} target={app.dialog.payload} close={close} />
+    }
+    if kind == "ssh-install" { return <InstallDialog org={org} token={token} instance={dialogId} target={app.dialog.payload} changeBusy={changeBusy} close={close} /> }
+    if kind == "tunnel-expose" { return <ExposeDialog org={org} token={token} instance={dialogId} target={app.dialog.payload} changeBusy={changeBusy} close={close} /> }
+    if kind == "import-yaml" { return <ImportYaml org={org} token={token} instance={dialogId} target={app.dialog.payload} changeBusy={changeBusy} close={close} /> }
+    if kind == "metric-ping" { return <PingDialog instance={dialogId} target={app.dialog.payload} changed={() => { app.notices.pingsChanged = app.notices.pingsChanged + 1 }} close={close} /> }
+    connected := (accountId: string, name: string) => {
+        close()
+        refreshAccounts(app)
+        openWorkspaceTarget(app, "/accounts/" + encodeUrlComponent(accountId), name, false)
+    }
+    if kind == "docker-setup" { return <DockerSetupDialog org={org} token={token} instance={dialogId} target={app.dialog.payload} changeBusy={changeBusy} close={close} connected={connected} /> }
+    return (
+        <TunnelDialog org={org} token={token} desktop={app.desktop} instance={dialogId} target={app.dialog.payload} changeBusy={changeBusy} close={close} connected={connected} />
+    )
+}

@@ -1,0 +1,29 @@
+import { jsonValue } from "std/json"
+import { indexOf, substring, len } from "std/str"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func mapGrafanaComponent(name: string) Json {
+    ignored := ["Support Tickets", "Grafana Website", "Community Forums", "Docs"]
+    if includes(ignored, name) { return jsonValue(null) }
+    if name == "Grafana.com" {
+        return Json { services: [name], providerWide: true }
+    }
+    matches := findMatches("\\b(prod-[a-z]+-[a-z]+-\\d+)\\b", "", name).list()
+    region := matches.length > 0 && matches[0].list().length > 1 ? matches[0].list()[1].asText() : ""
+    colon := indexOf(name, ": ")
+    service := colon >= 0 ? substring(name, colon + 2, len(name)) : name
+    if region != "" {
+        return Json {
+            regions: [region],
+            services: [service],
+            resourceTypes: ["stack"]
+        }
+    }
+    return Json { services: [name] }
+}
+
+export func parseGrafanaStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, "https://status.grafana.com", mapGrafanaComponent)
+}

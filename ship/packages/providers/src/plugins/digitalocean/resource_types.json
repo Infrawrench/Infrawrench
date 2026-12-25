@@ -1,0 +1,3425 @@
+[
+  {
+    "id": "project",
+    "description": "A DigitalOcean Project that groups related resources",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "project",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "purpose",
+        "label": "Purpose",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["Web Application", "API", "Mobile Application", "Website", "CI/CD", "Other"]
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["Development", "Staging", "Production"]
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "droplet",
+    "description": "A DigitalOcean virtual machine",
+    "equivalence": "vm",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcUuid",
+        "targetTypeId": "vpc",
+        "label": "in VPC"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Filesystem Used",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Disk"
+      }
+    ],
+    "iconKey": "droplet",
+    "sshEndpoint": {
+      "hostOutputKey": "ipv4",
+      "privateHostOutputKey": "ipv4Private",
+      "defaultUsername": "root",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "active"
+      }
+    },
+    "lifecycle": {
+      "startActionId": "power_on",
+      "stopActionId": "power_off",
+      "statusFieldKey": "status",
+      "runningValues": ["active"],
+      "stoppedValues": ["off"]
+    },
+    "agentVm": {
+      "sshKeyFieldKey": "sshPublicKey",
+      "defaultUsername": "root",
+      "defaultFields": {
+        "region": "nyc3",
+        "size": "s-2vcpu-4gb",
+        "image": "ubuntu-24-04-x64"
+      },
+      "linuxImageDefaults": {
+        "image": "ubuntu-24-04-x64"
+      },
+      "hiddenFieldKeys": ["sshPublicKey"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "rightsizing": {
+      "sizeFieldKey": "size",
+      "regionFieldKey": "region",
+      "diskFieldKey": "diskGb",
+      "cpuMetric": {
+        "seriesLabel": "CPU Utilization"
+      },
+      "memoryMetric": {
+        "seriesLabel": "Memory Available",
+        "interpretation": "available-bytes"
+      },
+      "sizeFamilyPattern": "^([a-z0-9_]+)-",
+      "resizeNote": "The Droplet is powered off during the resize, then restarted. CPU/RAM only, so it can be reverted."
+    },
+    "backupPolicy": {
+      "protectedBy": ["snapshot"],
+      "automatedBackupFieldKey": "nextBackupStart",
+      "automatedBackupWhen": "present"
+    },
+    "postureChecks": [
+      {
+        "id": "droplet-backups-disabled",
+        "title": "Backups disabled",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "nextBackupStart",
+            "when": "equals",
+            "value": ""
+          }
+        ],
+        "reason": "Automated backups are off, so recovery depends on manual snapshots."
+      }
+    ],
+    "displayName": "Droplet",
+    "pluralDisplayName": "Droplets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPU",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region",
+        "enumValues": [
+          "nyc1",
+          "nyc3",
+          "sfo2",
+          "sfo3",
+          "ams3",
+          "fra1",
+          "sgp1",
+          "lon1",
+          "tor1",
+          "blr1",
+          "syd1",
+          "atl1",
+          "ric1",
+          "mkc1",
+          "mem1"
+        ]
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "string",
+        "required": true,
+        "sizing": "instance-type",
+        "description": "Droplet size slug, e.g. s-1vcpu-1gb. Changing it resizes the Droplet (CPU/RAM-only resize; DO powers it off for the change)"
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": true,
+        "description": "Image slug or ID, e.g. ubuntu-24-04-x64",
+        "editable": false
+      },
+      {
+        "key": "vpcUuid",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "description": "UUID of the VPC network this Droplet is attached to",
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "nextBackupStart",
+        "label": "Next Backup Window",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Start of the next scheduled backup window; empty when automated backups are disabled"
+      },
+      {
+        "key": "diskGb",
+        "label": "Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "description": "Actual disk size. A CPU/RAM-only resize keeps it, and the target size's included disk must be at least this big",
+        "editable": false,
+        "sizing": "disk-gb"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipv4",
+        "label": "Public IPv4",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "ipv4Private",
+        "label": "Private IPv4",
+        "sensitive": false
+      },
+      {
+        "key": "ipv6",
+        "label": "Public IPv6",
+        "sensitive": false,
+        "dnsValue": "ipv6"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "doks-cluster",
+    "carbon": {
+      "role": "aggregate",
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "size",
+        "sizeFieldKey": "nodePoolSize"
+      },
+      "countFieldKey": "nodeCount"
+    },
+    "description": "A managed Kubernetes cluster on DigitalOcean",
+    "equivalence": "kubernetes-cluster",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "extendedSupport": {
+      "versionFieldKey": "version",
+      "regionFieldKey": "region",
+      "releases": [
+        {
+          "id": "k8s-1.30",
+          "product": "DigitalOcean Kubernetes",
+          "versions": ["1.30"],
+          "standardSupportEnds": "2025-06-28",
+          "extendedSupportEnds": "2025-07-27",
+          "targetVersion": "1.35",
+          "upgradeUrl": "https://docs.digitalocean.com/products/kubernetes/how-to/upgrade-cluster/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster to the next minor version 30 days after end of support. Calendar: https://docs.digitalocean.com/products/kubernetes/details/supported-releases/"
+        },
+        {
+          "id": "k8s-1.31",
+          "product": "DigitalOcean Kubernetes",
+          "versions": ["1.31"],
+          "standardSupportEnds": "2025-10-28",
+          "extendedSupportEnds": "2025-11-27",
+          "targetVersion": "1.35",
+          "upgradeUrl": "https://docs.digitalocean.com/products/kubernetes/how-to/upgrade-cluster/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster to the next minor version 30 days after end of support. Calendar: https://docs.digitalocean.com/products/kubernetes/details/supported-releases/"
+        },
+        {
+          "id": "k8s-1.32",
+          "product": "DigitalOcean Kubernetes",
+          "versions": ["1.32"],
+          "standardSupportEnds": "2026-02-28",
+          "extendedSupportEnds": "2026-03-27",
+          "targetVersion": "1.35",
+          "upgradeUrl": "https://docs.digitalocean.com/products/kubernetes/how-to/upgrade-cluster/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster to the next minor version 30 days after end of support. Calendar: https://docs.digitalocean.com/products/kubernetes/details/supported-releases/"
+        },
+        {
+          "id": "k8s-1.33",
+          "product": "DigitalOcean Kubernetes",
+          "versions": ["1.33"],
+          "standardSupportEnds": "2026-06-28",
+          "extendedSupportEnds": "2026-07-27",
+          "targetVersion": "1.35",
+          "upgradeUrl": "https://docs.digitalocean.com/products/kubernetes/how-to/upgrade-cluster/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster to the next minor version 30 days after end of support. Calendar: https://docs.digitalocean.com/products/kubernetes/details/supported-releases/"
+        },
+        {
+          "id": "k8s-1.34",
+          "product": "DigitalOcean Kubernetes",
+          "versions": ["1.34"],
+          "standardSupportEnds": "2026-10-27",
+          "extendedSupportEnds": "2026-11-26",
+          "targetVersion": "1.35",
+          "upgradeUrl": "https://docs.digitalocean.com/products/kubernetes/how-to/upgrade-cluster/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster to the next minor version 30 days after end of support. Calendar: https://docs.digitalocean.com/products/kubernetes/details/supported-releases/"
+        },
+        {
+          "id": "k8s-1.35",
+          "product": "DigitalOcean Kubernetes",
+          "versions": ["1.35"],
+          "standardSupportEnds": "2027-02-28",
+          "extendedSupportEnds": "2027-03-28",
+          "targetVersion": "1.35",
+          "upgradeUrl": "https://docs.digitalocean.com/products/kubernetes/how-to/upgrade-cluster/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster to the next minor version 30 days after end of support. Calendar: https://docs.digitalocean.com/products/kubernetes/details/supported-releases/"
+        }
+      ]
+    },
+    "iconKey": "kubernetes",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          },
+          {
+            "outputKey": "nodeHourlyRates",
+            "credentialKey": "nodeHourlyRates"
+          }
+        ],
+        "tabLabel": "Kubernetes",
+        "exposeMetricsToParent": true
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "doks-kubeconfig",
+        "displayName": "DOKS Kubeconfig",
+        "description": "Kubeconfig for kubectl access to this DOKS cluster",
+        "entries": [
+          {
+            "envKey": "KUBECONFIG_DATA",
+            "outputKey": "kubeconfig"
+          },
+          {
+            "envKey": "KUBE_API_ENDPOINT",
+            "outputKey": "clusterEndpoint"
+          }
+        ]
+      }
+    ],
+    "displayName": "DOKS Cluster",
+    "pluralDisplayName": "DOKS Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "sizing": "region",
+        "enumValues": [
+          "nyc1",
+          "nyc3",
+          "sfo2",
+          "sfo3",
+          "ams3",
+          "fra1",
+          "sgp1",
+          "lon1",
+          "tor1",
+          "blr1",
+          "syd1"
+        ]
+      },
+      {
+        "key": "version",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "e.g. 1.31.1-do.4"
+      },
+      {
+        "key": "nodePoolSize",
+        "label": "Node Pool Size",
+        "kind": "string",
+        "required": true,
+        "description": "Node size slug, e.g. s-2vcpu-4gb",
+        "sizing": "instance-type"
+      },
+      {
+        "key": "nodeCount",
+        "label": "Node Count",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "node-count"
+      },
+      {
+        "key": "autoscaleNodeCount",
+        "label": "Autoscaling Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "autoscaleMaxNodes"
+          },
+          "unit": "nodes",
+          "label": "Autoscale nodes"
+        }
+      },
+      {
+        "key": "autoscaleMaxNodes",
+        "label": "Autoscaling Max Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Full kubeconfig YAML for connecting to this cluster"
+      },
+      {
+        "key": "clusterEndpoint",
+        "label": "Cluster Endpoint",
+        "sensitive": false,
+        "hidden": true,
+        "description": "HTTPS endpoint for the Kubernetes API server"
+      },
+      {
+        "key": "nodeHourlyRates",
+        "label": "Node Hourly Rates",
+        "sensitive": false,
+        "hidden": true,
+        "description": "JSON map of node instance type to hourly price, used for per-namespace and per-workload cost. Empty when no price is available."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "managed-database",
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "size",
+        "sizeFieldKey": "size"
+      },
+      "countFieldKey": "nodeCount"
+    },
+    "description": "A DigitalOcean Managed Database cluster",
+    "equivalence": [
+      {
+        "category": "managed-postgres",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["pg"]
+        },
+        "createFields": {
+          "engine": "pg"
+        }
+      },
+      {
+        "category": "managed-mysql",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["mysql"]
+        },
+        "createFields": {
+          "engine": "mysql"
+        }
+      },
+      {
+        "category": "managed-redis",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["valkey", "redis"]
+        },
+        "createFields": {
+          "engine": "valkey"
+        }
+      },
+      {
+        "category": "managed-mongodb",
+        "when": {
+          "fieldKey": "engine",
+          "oneOf": ["mongodb"]
+        },
+        "createFields": {
+          "engine": "mongodb"
+        }
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk Used",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Disk"
+      }
+    ],
+    "extendedSupport": {
+      "versionFieldKey": "version",
+      "engineFieldKey": "engine",
+      "regionFieldKey": "region",
+      "releases": [
+        {
+          "id": "pg-12",
+          "product": "Managed PostgreSQL",
+          "engines": ["pg"],
+          "versions": ["12"],
+          "standardSupportEnds": "2024-11-13",
+          "targetVersion": "PostgreSQL 17",
+          "upgradeUrl": "https://docs.digitalocean.com/products/databases/postgresql/how-to/upgrade-version/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster in its maintenance window once the version reaches end of life. https://docs.digitalocean.com/products/databases/postgresql/details/limits/"
+        },
+        {
+          "id": "pg-14",
+          "product": "Managed PostgreSQL",
+          "engines": ["pg"],
+          "versions": ["14"],
+          "standardSupportEnds": "2026-11-11",
+          "targetVersion": "PostgreSQL 17",
+          "upgradeUrl": "https://docs.digitalocean.com/products/databases/postgresql/how-to/upgrade-version/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster in its maintenance window once the version reaches end of life. https://docs.digitalocean.com/products/databases/postgresql/details/limits/"
+        },
+        {
+          "id": "pg-15",
+          "product": "Managed PostgreSQL",
+          "engines": ["pg"],
+          "versions": ["15"],
+          "standardSupportEnds": "2027-11-11",
+          "targetVersion": "PostgreSQL 17",
+          "upgradeUrl": "https://docs.digitalocean.com/products/databases/postgresql/how-to/upgrade-version/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster in its maintenance window once the version reaches end of life. https://docs.digitalocean.com/products/databases/postgresql/details/limits/"
+        },
+        {
+          "id": "mongodb-6.0",
+          "product": "Managed MongoDB",
+          "engines": ["mongodb"],
+          "versions": ["6.0"],
+          "standardSupportEnds": "2025-10-30",
+          "targetVersion": "MongoDB 8.0",
+          "upgradeUrl": "https://docs.digitalocean.com/products/databases/mongodb/details/limits/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster in its maintenance window once the version reaches end of life. https://docs.digitalocean.com/products/databases/mongodb/details/limits/"
+        },
+        {
+          "id": "kafka-3.5",
+          "product": "Managed Kafka",
+          "engines": ["kafka"],
+          "versions": ["3.5"],
+          "standardSupportEnds": "2024-07-30",
+          "targetVersion": "Kafka 3.9",
+          "upgradeUrl": "https://docs.digitalocean.com/products/databases/kafka/details/limits/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster in its maintenance window once the version reaches end of life. https://docs.digitalocean.com/products/databases/kafka/details/limits/"
+        },
+        {
+          "id": "kafka-3.6",
+          "product": "Managed Kafka",
+          "engines": ["kafka"],
+          "versions": ["3.6"],
+          "standardSupportEnds": "2024-10-17",
+          "targetVersion": "Kafka 3.9",
+          "upgradeUrl": "https://docs.digitalocean.com/products/databases/kafka/details/limits/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster in its maintenance window once the version reaches end of life. https://docs.digitalocean.com/products/databases/kafka/details/limits/"
+        },
+        {
+          "id": "kafka-3.7",
+          "product": "Managed Kafka",
+          "engines": ["kafka"],
+          "versions": ["3.7"],
+          "standardSupportEnds": "2026-02-08",
+          "targetVersion": "Kafka 3.9",
+          "upgradeUrl": "https://docs.digitalocean.com/products/databases/kafka/details/limits/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster in its maintenance window once the version reaches end of life. https://docs.digitalocean.com/products/databases/kafka/details/limits/"
+        },
+        {
+          "id": "kafka-3.8",
+          "product": "Managed Kafka",
+          "engines": ["kafka"],
+          "versions": ["3.8"],
+          "standardSupportEnds": "2026-07-31",
+          "targetVersion": "Kafka 3.9",
+          "upgradeUrl": "https://docs.digitalocean.com/products/databases/kafka/details/limits/",
+          "note": "No paid extension: DigitalOcean upgrades the cluster in its maintenance window once the version reaches end of life. https://docs.digitalocean.com/products/databases/kafka/details/limits/"
+        }
+      ]
+    },
+    "iconKey": "database",
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          },
+          {
+            "outputKey": "caCertificate",
+            "credentialKey": "caCert"
+          }
+        ],
+        "tabLabel": "PostgreSQL",
+        "ci": {
+          "lends": "The database's connection string, with the user and password Infrawrench reads it with.",
+          "reach": "Whatever that database user may do in this database server. Nothing outside it.",
+          "lifetime": "Until the password is changed: it is the stored password, not a short-lived one."
+        },
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "pg"
+        }
+      },
+      {
+        "pluginId": "mysql",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          },
+          {
+            "outputKey": "caCertificate",
+            "credentialKey": "caCert"
+          }
+        ],
+        "tabLabel": "MySQL",
+        "ci": {
+          "lends": "The database's connection string, with the user and password Infrawrench reads it with.",
+          "reach": "Whatever that database user may do in this database server. Nothing outside it.",
+          "lifetime": "Until the password is changed: it is the stored password, not a short-lived one."
+        },
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "mysql"
+        }
+      },
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Valkey",
+        "ci": {
+          "lends": "The database's connection string, with the user and password Infrawrench reads it with.",
+          "reach": "Whatever that database user may do in this database server. Nothing outside it.",
+          "lifetime": "Until the password is changed: it is the stored password, not a short-lived one."
+        },
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "valkey"
+        },
+        "credentialSetupAction": {
+          "label": "+ Make connection user",
+          "command": "make-db-user",
+          "title": "Create connection user",
+          "description": "DigitalOcean reveals a database user's credential exactly once, at creation. Infrawrench creates the user, captures that credential, and stores it locally so this tab can connect.",
+          "submitLabel": "Create user",
+          "fields": [
+            {
+              "key": "name",
+              "label": "Username",
+              "kind": "text",
+              "required": true,
+              "description": "Letters, digits, and `_-` only. Must be unique within the cluster."
+            }
+          ]
+        }
+      },
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Redis",
+        "ci": {
+          "lends": "The database's connection string, with the user and password Infrawrench reads it with.",
+          "reach": "Whatever that database user may do in this database server. Nothing outside it.",
+          "lifetime": "Until the password is changed: it is the stored password, not a short-lived one."
+        },
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "redis"
+        },
+        "credentialSetupAction": {
+          "label": "+ Make connection user",
+          "command": "make-db-user",
+          "title": "Create connection user",
+          "description": "DigitalOcean reveals a database user's credential exactly once, at creation. Infrawrench creates the user, captures that credential, and stores it locally so this tab can connect.",
+          "submitLabel": "Create user",
+          "fields": [
+            {
+              "key": "name",
+              "label": "Username",
+              "kind": "text",
+              "required": true,
+              "description": "Letters, digits, and `_-` only. Must be unique within the cluster."
+            }
+          ]
+        }
+      },
+      {
+        "pluginId": "mongodb",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "MongoDB",
+        "ci": {
+          "lends": "The database's connection string, with the user and password Infrawrench reads it with.",
+          "reach": "Whatever that database user may do in this database server. Nothing outside it.",
+          "lifetime": "Until the password is changed: it is the stored password, not a short-lived one."
+        },
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "mongodb"
+        },
+        "credentialSetupAction": {
+          "label": "+ Make connection user",
+          "command": "make-db-user",
+          "title": "Create connection user",
+          "description": "DigitalOcean reveals a database user's credential exactly once, at creation. Infrawrench creates the user, captures that credential, and stores it locally so this tab can connect.",
+          "submitLabel": "Create user",
+          "fields": [
+            {
+              "key": "name",
+              "label": "Username",
+              "kind": "text",
+              "required": true,
+              "description": "Letters, digits, and `_-` only. Must be unique within the cluster."
+            }
+          ]
+        }
+      },
+      {
+        "pluginId": "opensearch",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "endpoint"
+          },
+          {
+            "outputKey": "caCertificate",
+            "credentialKey": "caCertificate"
+          }
+        ],
+        "tabLabel": "OpenSearch",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "opensearch"
+        },
+        "credentialSetupAction": {
+          "label": "+ Make connection user",
+          "command": "make-db-user",
+          "title": "Create connection user",
+          "description": "DigitalOcean reveals a database user's credential exactly once, at creation. Infrawrench creates the user, captures that credential, and stores it locally so this tab can connect.",
+          "submitLabel": "Create user",
+          "fields": [
+            {
+              "key": "name",
+              "label": "Username",
+              "kind": "text",
+              "required": true,
+              "description": "Letters, digits, and `_-` only. Must be unique within the cluster."
+            }
+          ]
+        }
+      },
+      {
+        "pluginId": "kafka",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Kafka",
+        "showWhen": {
+          "fieldKey": "engine",
+          "equals": "kafka"
+        },
+        "credentialSetupAction": {
+          "label": "+ Make connection user",
+          "command": "make-db-user",
+          "title": "Create connection user",
+          "description": "DigitalOcean reveals a database user's credential exactly once, at creation. Infrawrench creates the user, captures that credential, and stores it locally so this tab can connect.",
+          "submitLabel": "Create user",
+          "fields": [
+            {
+              "key": "name",
+              "label": "Username",
+              "kind": "text",
+              "required": true,
+              "description": "Letters, digits, and `_-` only. Must be unique within the cluster."
+            },
+            {
+              "key": "topic",
+              "label": "Topic",
+              "kind": "text",
+              "required": false,
+              "defaultValue": "*",
+              "description": "Topic name or regex this user can access. `*` matches every topic."
+            },
+            {
+              "key": "permission",
+              "label": "Permission",
+              "kind": "select",
+              "required": false,
+              "defaultValue": "admin",
+              "options": [
+                {
+                  "id": "admin",
+                  "label": "Admin (produce, consume, and manage topics)"
+                },
+                {
+                  "id": "produceconsume",
+                  "label": "Produce & consume"
+                },
+                {
+                  "id": "produce",
+                  "label": "Produce only"
+                },
+                {
+                  "id": "consume",
+                  "label": "Consume only"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "connection-url",
+        "displayName": "Connection URL",
+        "description": "Single DATABASE_URL containing the full connection string",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionString",
+            "description": "Full connection URI"
+          }
+        ]
+      },
+      {
+        "id": "individual",
+        "displayName": "Individual Credentials",
+        "description": "Separate environment variables for host, port, user, password, and database",
+        "entries": [
+          {
+            "envKey": "DB_HOST",
+            "outputKey": "host"
+          },
+          {
+            "envKey": "DB_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "DB_USER",
+            "outputKey": "username"
+          },
+          {
+            "envKey": "DB_PASSWORD",
+            "outputKey": "password"
+          },
+          {
+            "envKey": "DB_NAME",
+            "outputKey": "database"
+          }
+        ]
+      },
+      {
+        "id": "individual-with-ca",
+        "displayName": "Individual + CA Certificate",
+        "description": "Individual credentials plus the TLS CA certificate for verified connections",
+        "entries": [
+          {
+            "envKey": "DB_HOST",
+            "outputKey": "host"
+          },
+          {
+            "envKey": "DB_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "DB_USER",
+            "outputKey": "username"
+          },
+          {
+            "envKey": "DB_PASSWORD",
+            "outputKey": "password"
+          },
+          {
+            "envKey": "DB_NAME",
+            "outputKey": "database"
+          },
+          {
+            "envKey": "DB_CA_CERT",
+            "outputKey": "caCertificate",
+            "description": "TLS CA certificate"
+          }
+        ]
+      }
+    ],
+    "displayName": "Managed Database",
+    "pluralDisplayName": "Managed Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "engine",
+        "label": "Engine",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "pg",
+          "mysql",
+          "redis",
+          "valkey",
+          "mongodb",
+          "kafka",
+          "opensearch",
+          "weaviate"
+        ]
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": true,
+        "description": "Engine version, e.g. 16 for PostgreSQL 16"
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "sizing": "region",
+        "enumValues": [
+          "nyc1",
+          "nyc3",
+          "sfo2",
+          "sfo3",
+          "ams3",
+          "fra1",
+          "sgp1",
+          "lon1",
+          "tor1",
+          "blr1",
+          "syd1"
+        ]
+      },
+      {
+        "key": "size",
+        "label": "Node Size",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Node size slug, e.g. db-s-1vcpu-1gb",
+        "sizing": "instance-type"
+      },
+      {
+        "key": "nodeCount",
+        "label": "Node Count",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "node-count"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "Full connection URI"
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "database",
+        "label": "Database Name",
+        "sensitive": false
+      },
+      {
+        "key": "caCertificate",
+        "label": "CA Certificate",
+        "sensitive": false,
+        "description": "TLS CA certificate for verifying the server"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "db-user",
+    "description": "A managed-database user. The password is kept locally.",
+    "dependsOn": [
+      {
+        "fieldKey": "databaseId",
+        "targetTypeId": "managed-database",
+        "label": "user on"
+      }
+    ],
+    "principalRole": {
+      "role": "user",
+      "adminIndicatorKey": "role",
+      "adminValues": ["primary"],
+      "parentKey": "databaseId"
+    },
+    "parentTypeId": "managed-database",
+    "supportsCreate": true,
+    "iconKey": "user",
+    "displayName": "Database user",
+    "pluralDisplayName": "DB Users",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Username",
+        "kind": "string",
+        "required": true,
+        "description": "Letters, digits, and `_-` only. Must be unique within the cluster."
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "DO-assigned role: `primary` for the bootstrap user, `normal` for the rest."
+      },
+      {
+        "key": "databaseId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": false,
+        "description": "UUID of the managed-database cluster this user belongs to."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true,
+        "description": "The password DO returned at create time. Only available for users Infrawrench created; pre-existing users (including `doadmin`) have none."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "spaces-bucket",
+    "description": "A DigitalOcean Spaces object storage bucket",
+    "equivalence": "object-storage",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsStorageBrowser": true,
+    "iconKey": "spaces",
+    "dnsServiceHosts": [
+      {
+        "id": "spaces-endpoint",
+        "label": "Spaces bucket endpoint",
+        "hostPattern": "([a-z0-9][a-z0-9-]*)\\.[a-z0-9]+\\.(?:cdn\\.)?digitaloceanspaces\\.com",
+        "reason": "Bucket names are released on delete, so another DigitalOcean customer can recreate the bucket and serve objects from your hostname."
+      }
+    ],
+    "credentialFormats": [
+      {
+        "id": "bucket-scoped-rw",
+        "label": "Scoped Access Key (read/write)",
+        "description": "Creates a new Spaces key restricted to this bucket only, with readwrite permission.",
+        "mediaType": "ini",
+        "filenameTemplate": "{resource}.credentials"
+      },
+      {
+        "id": "bucket-scoped-ro",
+        "label": "Scoped Access Key (read-only)",
+        "description": "Creates a new Spaces key restricted to this bucket only, with read permission.",
+        "mediaType": "ini",
+        "filenameTemplate": "{resource}.credentials"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "s3-compatible",
+        "displayName": "S3-Compatible Credentials",
+        "description": "AWS-style environment variables for S3-compatible access",
+        "entries": [
+          {
+            "envKey": "AWS_ACCESS_KEY_ID",
+            "outputKey": "accessKeyId"
+          },
+          {
+            "envKey": "AWS_SECRET_ACCESS_KEY",
+            "outputKey": "secretAccessKey"
+          },
+          {
+            "envKey": "AWS_ENDPOINT_URL",
+            "outputKey": "endpoint",
+            "description": "S3-compatible endpoint URL"
+          }
+        ]
+      }
+    ],
+    "displayName": "Spaces Bucket",
+    "pluralDisplayName": "Spaces Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Bucket Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "nyc3",
+          "sfo3",
+          "ams3",
+          "fra1",
+          "sgp1",
+          "syd1",
+          "sfo2",
+          "lon1",
+          "tor1",
+          "blr1",
+          "atl1",
+          "mkc1"
+        ],
+        "sizing": "region"
+      },
+      {
+        "key": "accessControl",
+        "label": "Access Control",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["private", "public-read"]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint URL",
+        "sensitive": false,
+        "dnsValue": "hostname"
+      },
+      {
+        "key": "accessKeyId",
+        "label": "Access Key ID",
+        "sensitive": true
+      },
+      {
+        "key": "secretAccessKey",
+        "label": "Secret Access Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "container-registry",
+    "description": "The account's DigitalOcean Container Registry (one per account)",
+    "equivalence": "container-registry",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "container-registry",
+    "secretExportTemplates": [
+      {
+        "id": "docker-login",
+        "displayName": "Docker Login",
+        "description": "Registry server + read/write credentials for docker login / push / pull",
+        "entries": [
+          {
+            "envKey": "DOCKER_REGISTRY_SERVER",
+            "outputKey": "serverUrl"
+          },
+          {
+            "envKey": "DOCKER_USERNAME",
+            "outputKey": "username"
+          },
+          {
+            "envKey": "DOCKER_PASSWORD",
+            "outputKey": "password"
+          }
+        ]
+      }
+    ],
+    "displayName": "Container Registry",
+    "pluralDisplayName": "Container Registries",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "subscriptionTier",
+        "label": "Subscription Tier",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["starter", "basic", "professional"]
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "storageUsageBytes",
+        "label": "Storage Used",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "includedStorageBytes"
+          },
+          "unit": "bytes",
+          "label": "Storage"
+        }
+      },
+      {
+        "key": "includedStorageBytes",
+        "label": "Included Storage",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "repositoryCount",
+        "label": "Repositories",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "includedRepositories"
+          },
+          "unit": "repositories"
+        }
+      },
+      {
+        "key": "includedRepositories",
+        "label": "Included Repositories",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "sensitive": false,
+        "description": "Registry namespace for image tags, e.g. registry.digitalocean.com/<name>"
+      },
+      {
+        "key": "serverUrl",
+        "label": "Registry Server",
+        "sensitive": false
+      },
+      {
+        "key": "dockerConfigJson",
+        "label": "Docker Config JSON",
+        "sensitive": true,
+        "description": "Docker credentials as a .dockerconfigjson document, usable as a Kubernetes pull secret."
+      },
+      {
+        "key": "username",
+        "label": "Docker Username",
+        "sensitive": true
+      },
+      {
+        "key": "password",
+        "label": "Docker Password",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "domain",
+    "description": "A DigitalOcean DNS domain",
+    "equivalence": "dns-zone",
+    "supportsCreate": true,
+    "iconKey": "dns",
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "name"
+    },
+    "displayName": "Domain",
+    "pluralDisplayName": "Domains",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Domain",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ttl",
+        "label": "Default TTL",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "zoneFile",
+        "label": "Zone File",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "sensitive": false,
+        "description": "DigitalOcean nameservers for this domain"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dns-record",
+    "description": "A DNS record within a DigitalOcean domain",
+    "dependsOn": [
+      {
+        "fieldKey": "domainName",
+        "targetTypeId": "domain",
+        "label": "in domain"
+      }
+    ],
+    "parentTypeId": "domain",
+    "dnsRole": {
+      "role": "record",
+      "contentKey": "data",
+      "zoneKey": "domainName",
+      "priorityKey": "priority"
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "dns-record",
+    "displayName": "DNS Record",
+    "pluralDisplayName": "DNS Records",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "data",
+        "label": "Data",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "weight",
+        "label": "Weight",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "flags",
+        "label": "Flags",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "tag",
+        "label": "Tag",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "domainName",
+        "label": "Domain",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "volume",
+    "description": "A DigitalOcean Block Storage volume",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "dropletIds",
+        "targetTypeId": "droplet",
+        "label": "attached to"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "iconKey": "volume",
+    "backupPolicy": {
+      "protectedBy": ["snapshot"]
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "dropletIds",
+          "when": "empty"
+        }
+      ],
+      "reason": "Volume is not attached to any Droplet"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "digitalocean",
+        "resourceTypeId": "droplet",
+        "matchField": "region",
+        "verb": "Attach"
+      }
+    ],
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "filesystemType",
+        "label": "Filesystem",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["ext4", "xfs", ""]
+      },
+      {
+        "key": "dropletIds",
+        "label": "Attached Droplet IDs",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated droplet IDs this volume is attached to"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vpc",
+    "description": "A DigitalOcean VPC: a private network for the Droplets, DOKS nodes, NFS shares and inference endpoints in it.",
+    "supportsCreate": true,
+    "iconKey": "network",
+    "displayName": "VPC",
+    "pluralDisplayName": "VPCs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Region slug the VPC lives in, e.g. nyc3. Fixed at creation."
+      },
+      {
+        "key": "ipRange",
+        "label": "IP Range",
+        "kind": "string",
+        "required": false,
+        "description": "Private CIDR block, e.g. 10.116.0.0/20. Assigned by DO when left blank."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "isDefault",
+        "label": "Default",
+        "kind": "boolean",
+        "required": false,
+        "description": "Whether new resources in this region land here when no VPC is specified. A region's default VPC cannot be deleted."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "vpcId",
+        "label": "VPC ID",
+        "sensitive": false,
+        "description": "The VPC uuid, as used by vpc_uuid / vpc_ids"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "reserved-ip",
+    "description": "A DigitalOcean reserved IP address (formerly floating IP)",
+    "equivalence": "static-ip",
+    "dependsOn": [
+      {
+        "fieldKey": "dropletId",
+        "targetTypeId": "droplet",
+        "label": "assigned to"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "iconKey": "network",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "dropletId",
+          "when": "equals",
+          "value": ""
+        },
+        {
+          "fieldKey": "locked",
+          "when": "equals",
+          "value": "false"
+        }
+      ],
+      "reason": "Reserved IP is not assigned to any Droplet (DigitalOcean bills idle reserved IPs)"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "digitalocean",
+        "resourceTypeId": "droplet",
+        "matchField": "region",
+        "verb": "Assign"
+      }
+    ],
+    "displayName": "Reserved IP",
+    "pluralDisplayName": "Reserved IPs",
+    "fields": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Region slug the address is reserved to, e.g. nyc3.",
+        "sizing": "region"
+      },
+      {
+        "key": "dropletId",
+        "label": "Assigned Droplet",
+        "kind": "string",
+        "required": false,
+        "description": "ID of the Droplet this address is assigned to. Empty when unassigned."
+      },
+      {
+        "key": "dropletName",
+        "label": "Droplet Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "locked",
+        "label": "Locked",
+        "kind": "boolean",
+        "required": false,
+        "description": "True while DigitalOcean has a pending action on this address."
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "description": "UUID of the project the address belongs to."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "IP Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vpc-nat-gateway",
+    "description": "A DigitalOcean VPC NAT gateway providing outbound internet access to a VPC.",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcUuids",
+        "targetTypeId": "vpc",
+        "label": "routes"
+      }
+    ],
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "displayName": "NAT Gateway",
+    "pluralDisplayName": "NAT Gateways",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Scaling units (1-5). Each adds 2 Gbps of bandwidth and is billed separately."
+      },
+      {
+        "key": "vpcUuids",
+        "label": "VPCs",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Comma-separated UUIDs of the VPCs routed through this gateway."
+      },
+      {
+        "key": "egressIp",
+        "label": "Egress IP",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "udpTimeoutSeconds",
+        "label": "UDP Timeout (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "tcpTimeoutSeconds",
+        "label": "TCP Timeout (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "icmpTimeoutSeconds",
+        "label": "ICMP Timeout (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "egressIp",
+        "label": "Egress IP",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vpc-peering",
+    "description": "A private connection between two DigitalOcean VPCs.",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcIds",
+        "targetTypeId": "vpc",
+        "label": "peers"
+      }
+    ],
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "displayName": "VPC Peering",
+    "pluralDisplayName": "VPC Peerings",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Letters, digits and dashes only. Unique per team."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "vpcIds",
+        "label": "VPCs",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "The two peered VPC UUIDs, comma-separated."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "load-balancer",
+    "description": "A DigitalOcean load balancer: regional HTTP, regional network (TCP/UDP) or global.",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "dropletIds",
+        "targetTypeId": "droplet",
+        "label": "routes to"
+      },
+      {
+        "fieldKey": "vpcUuid",
+        "targetTypeId": "vpc",
+        "label": "in VPC"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Connections Used",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Connections"
+      },
+      {
+        "seriesLabel": "TLS Connection Rate Used",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "TLS connection rate"
+      }
+    ],
+    "iconKey": "load-balancer",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "dropletIds",
+          "when": "equals",
+          "value": ""
+        },
+        {
+          "fieldKey": "dropletTag",
+          "when": "equals",
+          "value": ""
+        },
+        {
+          "fieldKey": "lbType",
+          "when": "equals",
+          "value": "REGIONAL"
+        }
+      ],
+      "reason": "Load balancer has no target Droplets (DigitalOcean bills every node regardless)"
+    },
+    "displayName": "Load Balancer",
+    "pluralDisplayName": "Load Balancers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "lbType",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["REGIONAL", "REGIONAL_NETWORK", "GLOBAL"],
+        "description": "Fixed at creation."
+      },
+      {
+        "key": "network",
+        "label": "Network",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["EXTERNAL", "INTERNAL"],
+        "description": "Internal load balancers have no public IP. Fixed at creation."
+      },
+      {
+        "key": "sizeUnit",
+        "label": "Nodes",
+        "kind": "number",
+        "required": false,
+        "sizing": "node-count",
+        "description": "Number of load balancer nodes (1-100). Each node adds connection capacity and is billed separately. DO allows one resize per hour."
+      },
+      {
+        "key": "redirectHttpToHttps",
+        "label": "Redirect HTTP to HTTPS",
+        "kind": "boolean",
+        "required": false,
+        "description": "Redirect port 80 requests to HTTPS on 443."
+      },
+      {
+        "key": "httpIdleTimeoutSeconds",
+        "label": "HTTP Idle Timeout (s)",
+        "kind": "number",
+        "required": false,
+        "description": "Idle timeout for HTTP connections to the target Droplets, 30-600 seconds."
+      },
+      {
+        "key": "enableProxyProtocol",
+        "label": "PROXY Protocol",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enableBackendKeepalive",
+        "label": "Backend Keepalive",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "tlsCipherPolicy",
+        "label": "TLS Cipher Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["DEFAULT", "STRONG"]
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dropletIds",
+        "label": "Target Droplet IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Comma-separated Droplet IDs behind the load balancer. Empty when targets are chosen by tag."
+      },
+      {
+        "key": "dropletTag",
+        "label": "Target Tag",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Droplet tag that selects the targets, when the load balancer uses one."
+      },
+      {
+        "key": "forwardingRules",
+        "label": "Forwarding Rules",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "entry → target, e.g. https:443 → http:80"
+      },
+      {
+        "key": "vpcUuid",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "Public IPv4",
+        "sensitive": false
+      },
+      {
+        "key": "ipv6",
+        "label": "Public IPv6",
+        "sensitive": false
+      },
+      {
+        "key": "loadBalancerId",
+        "label": "Load Balancer ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "firewall",
+    "description": "A DigitalOcean Cloud Firewall applied to Droplets and tags.",
+    "dependsOn": [
+      {
+        "fieldKey": "dropletIds",
+        "targetTypeId": "droplet",
+        "label": "protects"
+      }
+    ],
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "firewall",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "dropletIds",
+          "when": "equals",
+          "value": ""
+        },
+        {
+          "fieldKey": "tags",
+          "when": "equals",
+          "value": ""
+        }
+      ],
+      "reason": "Firewall is not applied to any Droplet or tag"
+    },
+    "displayName": "Firewall",
+    "pluralDisplayName": "Firewalls",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Starts with a letter or digit; then letters, digits, periods and dashes only."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "dropletIds",
+        "label": "Droplet IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Comma-separated IDs of the Droplets this firewall protects."
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Droplet tags this firewall applies to."
+      },
+      {
+        "key": "inboundRuleCount",
+        "label": "Inbound Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "outboundRuleCount",
+        "label": "Outbound Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "certificate",
+    "description": "A TLS certificate for DigitalOcean load balancers and CDN endpoints.",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "iconKey": "certificate",
+    "expiryFields": [
+      {
+        "fieldKey": "notAfter",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate expires"
+      }
+    ],
+    "displayName": "Certificate",
+    "pluralDisplayName": "Certificates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["lets_encrypt", "custom"]
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "dnsNames",
+        "label": "Domains",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated names the certificate covers."
+      },
+      {
+        "key": "notAfter",
+        "label": "Expires",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sha1Fingerprint",
+        "label": "SHA-1 Fingerprint",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "certificateId",
+        "label": "Certificate ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cdn-endpoint",
+    "apiDocsUrl": "https://docs.digitalocean.com/reference/api/reference/cdn-endpoints/#cdn_create_endpoint",
+    "description": "A DigitalOcean Spaces CDN endpoint.",
+    "dependsOn": [
+      {
+        "fieldKey": "certificateId",
+        "targetTypeId": "certificate",
+        "label": "uses"
+      }
+    ],
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "displayName": "CDN Endpoint",
+    "pluralDisplayName": "CDN Endpoints",
+    "fields": [
+      {
+        "key": "origin",
+        "label": "Origin",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "Spaces bucket hostname the CDN serves, e.g. assets.nyc3.digitaloceanspaces.com"
+      },
+      {
+        "key": "endpoint",
+        "label": "CDN Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ttl",
+        "label": "Cache TTL (s)",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["60", "600", "3600", "86400", "604800"],
+        "description": "How long edge servers cache content."
+      },
+      {
+        "key": "customDomain",
+        "label": "Custom Domain",
+        "kind": "string",
+        "required": false,
+        "crypto": {
+          "role": "endpoint"
+        },
+        "description": "Optional subdomain served by the CDN. Needs a certificate covering it."
+      },
+      {
+        "key": "certificateId",
+        "label": "Certificate",
+        "kind": "string",
+        "required": false,
+        "description": "Certificate used for the custom domain."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "CDN Hostname",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "url",
+        "label": "CDN URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "app",
+    "description": "A DigitalOcean App Platform application.",
+    "equivalence": "container-app",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsMetrics": true,
+    "iconKey": "app",
+    "displayName": "App",
+    "pluralDisplayName": "Apps",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "phase",
+        "label": "Deployment Phase",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "Phase of the active (or in-progress) deployment, e.g. ACTIVE, BUILDING, ERROR."
+      },
+      {
+        "key": "liveUrl",
+        "label": "Live URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "components",
+        "label": "Components",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated service, worker, job, static site and function names."
+      },
+      {
+        "key": "activeDeploymentId",
+        "label": "Active Deployment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastDeployedAt",
+        "label": "Last Deployed",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tierSlug",
+        "label": "Tier",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "liveUrl",
+        "label": "Live URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "defaultIngress",
+        "label": "Default Ingress",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "autoscale-pool",
+    "description": "A DigitalOcean Droplet autoscale pool.",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcUuid",
+        "targetTypeId": "vpc",
+        "label": "in VPC"
+      }
+    ],
+    "showInSidebar": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "scaling",
+    "displayName": "Autoscale Pool",
+    "pluralDisplayName": "Autoscale Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "description": "Fixed at creation."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "size",
+        "label": "Droplet Size",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "mode",
+        "label": "Scaling",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["dynamic", "static"],
+        "description": "dynamic scales on utilisation; static holds a fixed Droplet count."
+      },
+      {
+        "key": "targetNumberInstances",
+        "label": "Fixed Droplet Count",
+        "kind": "number",
+        "required": false,
+        "description": "Static pools only: the number of Droplets to keep (1-1000)."
+      },
+      {
+        "key": "minInstances",
+        "label": "Min Droplets",
+        "kind": "number",
+        "required": false,
+        "description": "Dynamic pools only (1-500)."
+      },
+      {
+        "key": "maxInstances",
+        "label": "Max Droplets",
+        "kind": "number",
+        "required": false,
+        "description": "Dynamic pools only (1-1000)."
+      },
+      {
+        "key": "targetCpuUtilization",
+        "label": "Target CPU (%)",
+        "kind": "number",
+        "required": false,
+        "description": "Dynamic pools: scale to hold this average CPU, 5-100. Leave blank to ignore CPU."
+      },
+      {
+        "key": "targetMemoryUtilization",
+        "label": "Target Memory (%)",
+        "kind": "number",
+        "required": false,
+        "description": "Dynamic pools: scale to hold this average memory, 5-100. Leave blank to ignore memory."
+      },
+      {
+        "key": "cooldownMinutes",
+        "label": "Cooldown (min)",
+        "kind": "number",
+        "required": false,
+        "description": "Minutes between scaling events, 5-20."
+      },
+      {
+        "key": "activeResourcesCount",
+        "label": "Active Droplets",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "maxInstances"
+          },
+          "unit": "droplets",
+          "label": "Pool size"
+        }
+      },
+      {
+        "key": "vpcUuid",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "uptime-check",
+    "description": "A DigitalOcean Uptime check probing a URL or host from several regions.",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "dashboard",
+    "displayName": "Uptime Check",
+    "pluralDisplayName": "Uptime Checks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["https", "http", "ping"],
+        "description": "https/http fetch the URL; ping sends ICMP to the host."
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": true,
+        "description": "URL (http/https) or hostname/IP (ping) to probe."
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated probe regions: us_east, us_west, eu_west, se_asia."
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "snapshot",
+    "description": "A point-in-time snapshot of a Droplet or Block Storage volume",
+    "dependsOn": [
+      {
+        "fieldKey": "resourceId",
+        "targetTypeId": "droplet",
+        "label": "snapshot of"
+      },
+      {
+        "fieldKey": "resourceId",
+        "targetTypeId": "volume",
+        "label": "snapshot of"
+      }
+    ],
+    "backupRole": {
+      "role": "snapshot",
+      "sourceKey": "resourceId",
+      "sizeKey": "sizeGb"
+    },
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "snapshot",
+    "displayName": "Snapshot",
+    "pluralDisplayName": "Snapshots",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "resourceType",
+        "label": "Source Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["droplet", "volume"],
+        "description": "What the snapshot was captured from"
+      },
+      {
+        "key": "resourceId",
+        "label": "Source ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "minDiskSize",
+        "label": "Min Disk (GB)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "image",
+    "description": "A custom Droplet image (uploaded image, backup, or snapshot promoted to an image)",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "iconKey": "image",
+    "displayName": "Image",
+    "pluralDisplayName": "Images",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["snapshot", "backup", "custom", "distribution", "application"]
+      },
+      {
+        "key": "distribution",
+        "label": "Distribution",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "minDiskSize",
+        "label": "Min Disk (GB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "nfs-share",
+    "description": "A DigitalOcean Network File Storage share: NFSv4.1, mountable across Droplets and DOKS nodes in a VPC",
+    "equivalence": "file-storage",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcIds",
+        "targetTypeId": "vpc",
+        "label": "exported to"
+      }
+    ],
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "iconKey": "nfs",
+    "attachTargets": [
+      {
+        "pluginId": "digitalocean",
+        "resourceTypeId": "droplet",
+        "matchField": "region"
+      }
+    ],
+    "displayName": "NFS Share",
+    "pluralDisplayName": "NFS Shares",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "sizeGib",
+        "label": "Size (GiB)",
+        "kind": "number",
+        "required": true,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "performanceTier",
+        "label": "Performance Tier",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["standard", "high-performance"]
+      },
+      {
+        "key": "vpcIds",
+        "label": "VPC IDs",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "mountTarget",
+        "label": "Mount Target",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "mountCommand",
+        "label": "Mount Command",
+        "sensitive": false
+      },
+      {
+        "key": "mountTarget",
+        "label": "Mount Target",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "gen-ai-agent",
+    "description": "A DigitalOcean Gradient AI agent: a conversational endpoint on a foundation model, optionally with knowledge bases, function routes, and child agents.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "modelRouterUuid",
+        "targetTypeId": "gen-ai-model-router",
+        "label": "routes through"
+      },
+      {
+        "fieldKey": "knowledgeBaseUuids",
+        "targetTypeId": "gen-ai-knowledge-base",
+        "label": "retrieves from"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "agent",
+    "displayName": "Agent",
+    "pluralDisplayName": "Agents",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "modelUuid",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "description": "Foundation model UUID powering the agent"
+      },
+      {
+        "key": "modelName",
+        "label": "Model Name",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "modelRouterUuid",
+        "label": "Inference Router",
+        "kind": "string",
+        "required": false,
+        "description": "Optional Inference Router UUID. When set, the router decides which model serves each call; modelUuid is ignored."
+      },
+      {
+        "key": "modelRouterName",
+        "label": "Router Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "instruction",
+        "label": "Instruction",
+        "kind": "string",
+        "required": false,
+        "description": "System prompt / behaviour guidance for the agent"
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "temperature",
+        "label": "Temperature",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxTokens",
+        "label": "Max Tokens",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "k",
+        "label": "Top-k",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "deploymentVisibility",
+        "label": "Endpoint Visibility",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Public or Private. Toggleable via the Make Public/Private header action."
+      },
+      {
+        "key": "knowledgeBaseCount",
+        "label": "Knowledge Bases",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "knowledgeBaseUuids",
+        "label": "Knowledge Base UUIDs",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Comma-separated UUIDs of the knowledge bases attached to this agent"
+      },
+      {
+        "key": "deploymentUrl",
+        "label": "Deployment URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "deploymentUrl",
+        "label": "Deployment URL",
+        "sensitive": false,
+        "description": "Public chatbot URL for this agent",
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "agentEndpoint",
+        "label": "Agent Endpoint",
+        "sensitive": false,
+        "description": "OpenAI-compatible base URL for this agent's inference endpoint"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "gen-ai-knowledge-base",
+    "description": "A DigitalOcean Gradient AI knowledge base: a vector index over your documents that agents can query.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in project"
+      },
+      {
+        "fieldKey": "databaseId",
+        "targetTypeId": "managed-database",
+        "label": "backed by"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "knowledge-base",
+    "attachTargets": [
+      {
+        "pluginId": "digitalocean",
+        "resourceTypeId": "gen-ai-agent"
+      }
+    ],
+    "displayName": "Knowledge Base",
+    "pluralDisplayName": "Knowledge Bases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "embeddingModelUuid",
+        "label": "Embedding Model",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "UUID of the embedding model used to index sources (set at creation, immutable)"
+      },
+      {
+        "key": "databaseId",
+        "label": "Vector Store ID",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Backing OpenSearch / vector database UUID"
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isPublic",
+        "label": "Public",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastIndexingStatus",
+        "label": "Last Indexing Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dataSourceCount",
+        "label": "Data Sources",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "retrievalEndpoint",
+        "label": "Retrieval Endpoint",
+        "sensitive": false,
+        "description": "Hybrid retrieval endpoint URL (kbaas.do-ai.run/v1/{uuid}/retrieve)"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "gen-ai-model-router",
+    "description": "A DigitalOcean Inference Router: picks a model per request by prompt complexity, balancing cost and latency.",
+    "supportsCreate": true,
+    "iconKey": "router",
+    "displayName": "Inference Router",
+    "pluralDisplayName": "Inference Routers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "regions",
+        "label": "Regions",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated list of target regions"
+      },
+      {
+        "key": "fallbackModels",
+        "label": "Fallback Models",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Comma-separated list of fallback model UUIDs"
+      },
+      {
+        "key": "policyCount",
+        "label": "Policies",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dedicated-inference",
+    "description": "A DigitalOcean Dedicated Inference deployment: always-on, GPU-backed model serving. Billed per GPU.",
+    "dependsOn": [
+      {
+        "fieldKey": "vpcUuid",
+        "targetTypeId": "vpc",
+        "label": "in VPC"
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "gpu",
+    "displayName": "Dedicated Inference",
+    "pluralDisplayName": "Dedicated Inferences",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "vpcUuid",
+        "label": "VPC",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "enablePublicEndpoint",
+        "label": "Public Endpoint",
+        "kind": "string",
+        "required": false,
+        "description": "Whether the deployment exposes a public inference endpoint"
+      },
+      {
+        "key": "modelCount",
+        "label": "Models",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "modelSummary",
+        "label": "Deployed Models",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "publicEndpoint",
+        "label": "Public FQDN",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "privateEndpoint",
+        "label": "Private FQDN",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "publicEndpointUrl",
+        "label": "Public Endpoint URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        },
+        "description": "Public HTTPS endpoint for inference requests"
+      },
+      {
+        "key": "privateEndpointUrl",
+        "label": "Private Endpoint URL",
+        "sensitive": false,
+        "description": "Private VPC HTTPS endpoint for inference requests"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "inference-batch",
+    "description": "A DigitalOcean Batch Inference job: large asynchronous workloads against OpenAI or Anthropic APIs. Results return within 24 hours at lower cost.",
+    "iconKey": "batch",
+    "displayName": "Batch Inference Job",
+    "pluralDisplayName": "Batch Inference Jobs",
+    "fields": [
+      {
+        "key": "provider",
+        "label": "Provider",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["openai", "anthropic"]
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["/v1/chat/completions", "/v1/responses"],
+        "description": "Required for OpenAI; omit for Anthropic"
+      },
+      {
+        "key": "completionWindow",
+        "label": "Completion Window",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["24h"]
+      },
+      {
+        "key": "inputFileId",
+        "label": "Input File",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "outputFileId",
+        "label": "Output File",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "errorFileId",
+        "label": "Error File",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "totalRequests",
+        "label": "Total Requests",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "completedRequests",
+        "label": "Completed Requests",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "failedRequests",
+        "label": "Failed Requests",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "model-api-key",
+    "description": "A DigitalOcean model access key for the serverless inference endpoints at inference.do-ai.run. Create keys in DigitalOcean's Model Studio; Infrawrench lists and deletes them.",
+    "principalRole": {
+      "role": "key",
+      "parentKey": "createdBy"
+    },
+    "iconKey": "key",
+    "displayName": "Model API Key",
+    "pluralDisplayName": "Model API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "agent-api-key",
+    "description": "A bearer token for a single Gradient AI agent's endpoint, for OpenAI-compatible SDKs and apps. The secret is shown once at creation.",
+    "dependsOn": [
+      {
+        "fieldKey": "agentUuid",
+        "targetTypeId": "gen-ai-agent",
+        "label": "key for"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "parentKey": "createdBy"
+    },
+    "parentTypeId": "gen-ai-agent",
+    "showInSidebar": false,
+    "supportsCreate": true,
+    "iconKey": "key",
+    "displayName": "Endpoint Access Key",
+    "pluralDisplayName": "Endpoint Access Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentUuid",
+        "label": "Agent UUID",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "UUID of the agent whose endpoint this key authenticates against."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "secretKey",
+        "label": "Secret Key",
+        "sensitive": true,
+        "description": "Bearer token for the agent's deployment endpoint. Shown once at creation."
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

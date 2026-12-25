@@ -1,0 +1,39 @@
+import { trim } from "std/str"
+import { shellQuote, externalIdOf } from "@infrawrench/ship-plugin-base"
+
+func placeholders() Json[] {
+    return [
+        Json { name: "QDRANT_CLOUD_API_KEY", description: "A Qdrant Cloud management API key" },
+        Json { name: "QDRANT_CLOUD_ACCOUNT_ID", description: "The Qdrant Cloud account id" }
+    ]
+}
+
+func qcloudCmd(command: string, description: string) Json {
+    return Json {
+        tool: "qcloud",
+        command,
+        description,
+        destructive: false,
+        placeholders: placeholders()
+    }
+}
+
+export func qdrantRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.text("resourceTypeId") != "cluster" { return [] }
+    var id = trim(resource.text("externalId"))
+    if id == "" { id = trim(externalIdOf(resource.text("id"))) }
+    if id == "" { return [] }
+    q := shellQuote(id)
+    return [
+        qcloudCmd(
+            "qcloud cluster suspend " + q + " --force",
+            "Suspend the cluster: compute stops billing, while its disks (and data) are kept and still billed."
+        ),
+        qcloudCmd(
+            "qcloud cluster unsuspend " + q,
+            "Bring the cluster back."
+        )
+    ]
+}

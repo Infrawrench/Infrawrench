@@ -1,0 +1,220 @@
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedApiGet } from "@infrawrench/ship-plugin-base/typed_api_client"
+
+export func mistralBaseUrl() string {
+    return "https://api.mistral.ai/v1"
+}
+
+export func mistralBaseV2Url() string {
+    return "https://api.mistral.ai/v2"
+}
+
+export func dataApiConfig(apiKey: string, caCert: string) Json {
+    return Json {
+        vendor: "Mistral",
+        baseUrl: mistralBaseUrl(),
+        headers: Json {
+            Authorization: "Bearer " + apiKey,
+            Accept: "application/json"
+        },
+        caCert,
+        contentType: "with-body"
+    }
+}
+
+export func v2ApiConfig(apiKey: string, caCert: string) Json {
+    return Json {
+        vendor: "Mistral",
+        baseUrl: mistralBaseV2Url(),
+        headers: Json {
+            Authorization: "Bearer " + apiKey,
+            Accept: "application/json"
+        },
+        caCert,
+        contentType: "with-body"
+    }
+}
+
+export func adminApiConfig(adminApiKey: string, caCert: string) Json {
+    return Json {
+        vendor: "Mistral",
+        baseUrl: mistralBaseUrl(),
+        headers: Json {
+            "x-api-key": adminApiKey,
+            Authorization: "Bearer " + adminApiKey,
+            Accept: "application/json"
+        },
+        caCert,
+        contentType: "with-body"
+    }
+}
+
+export func isRouteGone(errMsg: string) bool {
+    return testPattern("^Mistral API error (404|410)\\b", "", errMsg)
+}
+
+func truncatedMessage(path: string, itemCount: number, maxPages: number) string {
+    pageWord := maxPages == 1 ? " page" : " pages"
+    itemWord := itemCount == 1 ? " item" : " items"
+    return "Mistral: " + path + " has more than Infrawrench reads. It stopped at " + maxPages + pageWord + " (" + itemCount + itemWord + "), and a partial list would read the rest as deleted, so this one was not used."
+}
+
+// 0-based page / page_size pagination (Mistral numbered lists).
+export func fetchNumberedPages(
+    config: Json,
+    http: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    pageSize: number,
+    maxPages: number,
+    missingListIsEmpty: bool,
+    isPartial: bool
+) Json {
+    var all: Json[] = []
+    var page = 0
+    for page < maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("page", jsonValue(page))
+        q = q.set("page_size", jsonValue(pageSize))
+        res := typedApiGet(config, http, path, q)
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error"), status: res.num("status") }
+        }
+        body := res.get("body")
+        var items: Json[] = []
+        if missingListIsEmpty && body.kind() == "object" && !body.get(listKey).exists() {
+            items = []
+        } else {
+            checked := requireListPage(body, "Mistral", path, listKey)
+            if !checked.flag("ok") {
+                return Json { ok: false, items: [], error: checked.text("error"), incomplete: true }
+            }
+            items = checked.rows("items")
+        }
+        for item in items { all.push(item) }
+        if items.length < pageSize {
+            return Json { ok: true, items: all }
+        }
+        page = page + 1
+    }
+    if isPartial {
+        return Json { ok: true, items: all, truncated: true }
+    }
+    return Json {
+        ok: false,
+        items: [],
+        truncated: true,
+        path,
+        count: all.length,
+        maxPages,
+        error: truncatedMessage(path, all.length, maxPages)
+    }
+}
+
+// Opaque page_token / next_page_token pagination (agents, libraries, v2 voices).
+// continueOnEmptyPage: true — stops only when next_page_token is null/empty or repeats.
+export func fetchTokenPages(
+    config: Json,
+    http: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    pageSize: number,
+    maxPages: number,
+    isPartial: bool
+) Json {
+    var all: Json[] = []
+    var token = ""
+    var pages = 0
+    for pages < maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        if token != "" { q = q.set("page_token", jsonValue(token)) }
+        if pageSize > 0 { q = q.set("page_size", jsonValue(pageSize)) }
+        res := typedApiGet(config, http, path, q)
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error"), status: res.num("status") }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, "Mistral", path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, items: [], error: checked.text("error"), incomplete: true }
+        }
+        for item in checked.rows("items") { all.push(item) }
+        nextVal := body.get("next_page_token")
+        nextToken := nextVal.present() && nextVal.kind() == "string" ? nextVal.asText() : ""
+        if nextToken == "" || nextToken == token {
+            return Json { ok: true, items: all }
+        }
+        token = nextToken
+        pages = pages + 1
+    }
+    if isPartial {
+        return Json { ok: true, items: all, truncated: true }
+    }
+    return Json {
+        ok: false,
+        items: [],
+        truncated: true,
+        path,
+        count: all.length,
+        maxPages,
+        error: truncatedMessage(path, all.length, maxPages)
+    }
+}
+
+// Offset / limit pagination (v1 voices fallback).
+export func fetchOffsetPages(
+    config: Json,
+    http: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    pageSize: number,
+    maxPages: number,
+    isPartial: bool
+) Json {
+    var all: Json[] = []
+    var offset = 0
+    var pages = 0
+    for pages < maxPages {
+        var q = Json { offset, limit: pageSize }
+        if query.kind() == "object" {
+            for k in query.keys() {
+                q = q.set(k, query.get(k))
+            }
+        }
+        res := typedApiGet(config, http, path, q)
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error"), status: res.num("status") }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, "Mistral", path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, items: [], error: checked.text("error"), incomplete: true }
+        }
+        items := checked.rows("items")
+        for item in items { all.push(item) }
+        totalVal := body.get("total")
+        if items.length < pageSize || (totalVal.kind() == "number" && all.length >= totalVal.asNum()) {
+            return Json { ok: true, items: all }
+        }
+        offset = offset + items.length
+        pages = pages + 1
+    }
+    if isPartial {
+        return Json { ok: true, items: all, truncated: true }
+    }
+    return Json {
+        ok: false,
+        items: [],
+        truncated: true,
+        path,
+        count: all.length,
+        maxPages,
+        error: truncatedMessage(path, all.length, maxPages)
+    }
+}

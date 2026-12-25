@@ -1,0 +1,76 @@
+import { jsonField, jsonStrings, jsonSubArray } from "std/json"
+import { link, Issue } from "./Common"
+import { chosen, changeList } from "./Scope"
+import { openLink } from "./model"
+
+func Problems(record: string, help: string) {
+    missing := jsonSubArray(record,"missing")
+    return (
+        <div class="flex flex-col gap-1.5 mt-2 ml-6 rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-xs text-on-surface-muted">
+            {missing.length > 0 ? <p>{"The connection's credential lacks:"}</p> : null}
+            {missing.map((row) => (
+                <div class="flex gap-1">
+                    <span class="font-mono text-on-surface">{jsonField(row,"permission")}</span>
+                    <span class="flex-1 whitespace-normal">{jsonField(row,"label")}</span>
+                </div>
+            ))}
+            {jsonStrings(jsonField(record,"problems")).map((message) => (<p class="whitespace-normal">{message}</p>))}
+            {help != "" ? (
+                <div class="flex">
+                    <button class={link()} onClick={() => { openLink(jsonField(help,"url")) }}>{jsonField(help,"label")}</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func ConnectionKind(row: string, index: number, connection: string, draft: string, checks: string, issues: string, disabled: bool,
+    change: (value: string) => void, check: (kind: string, tick: bool) => void) {
+    id := jsonField(row,"kind")
+    label := jsonField(row,"label")
+    record := jsonField(jsonField(connection,"preflight"),id)
+    reason := jsonField(issues,id)
+    active := jsonField(checks,id)
+    locked := disabled || active != ""
+    passed := jsonField(record,"ok") == "true"
+    selected := chosen(draft,"jobKinds",id)
+    machine := jsonField(jsonField(row,"defaults"),"machine")
+    region := jsonField(row,"regionLabel")
+    return (
+        <div class={"flex flex-col px-3 py-2.5" + (index > 0 ? " border-t border-border" : "")}>
+            <div class="flex flex-wrap items-center gap-3">
+                <label class="flex items-start gap-2.5 min-w-0 flex-1">
+                    <input type="checkbox" id={"ci-kind-" + id} ariaLabel={label} class="mt-1" disabled={locked}
+                        checked={selected || active == "tick"}
+                        onChange={(v: bool) => {
+                            if locked || v == selected { return }
+                            if v && !passed { check(id,true) } else { change(changeList(draft,"jobKinds",id)) }
+                        }} />
+                    <div class="min-w-0 flex flex-col">
+                        <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span class="text-sm text-on-surface">{label}</span>
+                            <span class="rounded bg-surface-sunken px-1.5 py-px font-mono text-[10px] text-on-surface-muted">{id}</span>
+                        </div>
+                        {machine != "" || region != "" ? (
+                            <div class="flex mt-0.5 text-xs text-on-surface-faint">
+                                <span>{(machine == "" ? "" : "default " + machine) + (machine != "" && region != "" ? " · " : "") + (region == "" ? "" : region + ": ")}</span>
+                                {region != "" ? <span class="font-mono">cloud.region</span> : null}
+                            </div>
+                        ) : null}
+                    </div>
+                </label>
+                <div class="flex shrink-0 items-center gap-2 text-xs">
+                    <span class={record == "" ? "text-on-surface-faint" : passed ? "text-success" : "text-danger"}>
+                        {record == "" ? "Not checked" : passed ? "Ready" : "Not ready"}
+                    </span>
+                    {jsonField(record,"region") != "" ? <span class="-ml-1 font-mono text-on-surface-faint">{jsonField(record,"region")}</span> : null}
+                    <button disabled={locked} ariaLabel={"Check permissions for " + label}
+                        class="rounded-md border border-border px-2 py-0.5 text-[11px] text-on-surface-secondary hover:bg-surface-overlay disabled:opacity-50"
+                        onClick={() => { if !locked { check(id,false) } }}>{active != "" ? "Checking…" : "Check permissions"}</button>
+                </div>
+            </div>
+            {reason != "" ? <Issue text={reason} /> : null}
+            {record != "" && !passed ? <Problems record={record} help={jsonField(jsonField(connection,"executor"),"helpLink")} /> : null}
+        </div>
+    )
+}

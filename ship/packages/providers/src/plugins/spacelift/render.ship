@@ -1,0 +1,883 @@
+import { jsonValue, readJson } from "std/json"
+import { join } from "std/str"
+import { finite } from "std/math"
+import { numberText } from "std/intl"
+import { includes } from "std/collections"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { pluginId } from "./mappers"
+import { defaultMetricsWindowMs } from "./metrics"
+
+export func detailKeyRuns() string { return "__runs__" }
+export func detailKeyContexts() string { return "__contexts__" }
+export func detailKeyDrift() string { return "__drift__" }
+export func detailKeyScheduled() string { return "__scheduled__" }
+export func detailKeyStacks() string { return "__stacks__" }
+export func detailKeyWorkers() string { return "__workers__" }
+export func detailKeyAttachments() string { return "__attachments__" }
+
+export func triggerFields() Json[] {
+    return [
+        Json {
+            key: "runType",
+            label: "Run type",
+            kind: "select",
+            required: true,
+            defaultValue: "TRACKED",
+            options: [
+                Json {
+                    id: "TRACKED",
+                    label: "Tracked",
+                    description: "Plan, then apply (after confirmation unless autodeploy is on)."
+                },
+                Json {
+                    id: "PROPOSED",
+                    label: "Proposed",
+                    description: "Plan only: shows what would change."
+                }
+            ]
+        },
+        Json {
+            key: "commitSha",
+            label: "Commit",
+            kind: "text",
+            required: false,
+            placeholder: "Leave empty for the branch head"
+        }
+    ]
+}
+
+func fmtInt(val: Json) string {
+    if val.kind() != "number" || !finite(val.asNum()) { return "" }
+    return numberText(val.asNum(), "en-US", "", 0, 0)
+}
+
+func kvItem(key: string, val: Json, copyable: bool) Json {
+    if !val.present() { return jsonValue(null) }
+    text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+    if text == "" { return jsonValue(null) }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvList(rawItems: Json[]) Json {
+    var list: Json[] = []
+    for item in rawItems {
+        if item.kind() == "object" { list.push(item) }
+    }
+    return Json { kind: "key-value-list", items: list }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openInActions(url: string) Json[] {
+    if url == "" { return [] }
+    return [Json {
+        kind: "action",
+        label: "Open in Spacelift",
+        action: Json { "type": "open-url", url }
+    }]
+}
+
+export func actionNode(
+    label: string,
+    actionId: string,
+    successMessage: string,
+    confirmMessage: string,
+    destructive: bool,
+    variant: string
+) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMessage != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMessage))
+    }
+    if destructive {
+        act = act.set("destructive", jsonValue(true))
+    }
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" {
+        node = node.set("variant", jsonValue(variant))
+    }
+    return node
+}
+
+func promptNode(
+    label: string,
+    command: string,
+    title: string,
+    description: string,
+    fields: Json[],
+    submitLabel: string,
+    variant: string
+) Json {
+    return Json {
+        kind: "action",
+        label,
+        variant: variant != "" ? variant : "ghost",
+        action: Json {
+            "type": "prompt-nosql-command",
+            command,
+            title,
+            description,
+            fields,
+            submitLabel
+        }
+    }
+}
+
+func navigateNode(label: string, typeId: string, resourceId: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        variant: "ghost",
+        action: Json {
+            "type": "navigate-to-resource",
+            pluginId: pluginId(),
+            resourceTypeId: typeId,
+            resourceId
+        }
+    }
+}
+
+func parseStashed(outputs: Json, key: string) Json {
+    raw := outputs.text(key)
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.exists() ? parsed : jsonValue(null)
+}
+
+export func runStatus(state: string) string {
+    if state == "FINISHED" { return "healthy" }
+    if state == "FAILED" { return "error" }
+    if includes(["UNCONFIRMED", "PENDING_REVIEW", "REPLAN_REQUESTED"], state) { return "degraded" }
+    if includes(["DISCARDED", "CANCELED", "STOPPED", "SKIPPED", "NONE"], state) { return "info" }
+    if state == "" { return "unknown" }
+    return "provisioning"
+}
+
+func renderAccount(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    allowedVal := fields.get("allowedMinutes")
+    allowed := allowedVal.kind() == "number" ? allowedVal.asNum() : 0
+    pubMin := fields.get("publicMinutes").kind() == "number" ? fields.num("publicMinutes") : 0
+    privMin := fields.get("privateMinutes").kind() == "number" ? fields.num("privateMinutes") : 0
+    used := pubMin + privMin
+    billingStart := fields.text("billingPeriodStart")
+    billingPeriod := billingStart != "" ? billingStart + " to " + fields.text("billingPeriodEnd") : ""
+    seatPrice := fields.get("pricePerSeat").kind() == "number" ? "$" + fields.get("pricePerSeat").asText() : ""
+    workerPrice := fields.get("pricePerWorker").kind() == "number" ? "$" + fields.get("pricePerWorker").asText() : ""
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Spacelift account",
+        status: Json {
+            kind: "status-dot",
+            status: allowed > 0 && used > allowed ? "degraded" : "healthy",
+            label: allowed > 0 ? fmtInt(jsonValue(used)) + " of " + fmtInt(jsonValue(allowed)) + " run minutes" : "Account"
+        },
+        sections: [
+            sectionNode("Plan and usage", [
+                kvList([
+                    kvItem("Billing period", jsonValue(billingPeriod), false),
+                    kvItem("Seats in plan", jsonValue(fmtInt(fields.get("allowedSeats"))), false),
+                    kvItem("Run minutes in plan", jsonValue(allowed > 0 ? fmtInt(jsonValue(allowed)) : ""), false),
+                    kvItem("Public worker minutes this period", jsonValue(fmtInt(fields.get("publicMinutes"))), false),
+                    kvItem("Private worker minutes this period", jsonValue(fmtInt(fields.get("privateMinutes"))), false),
+                    kvItem("Price per seat", jsonValue(seatPrice), false),
+                    kvItem("Price per worker", jsonValue(workerPrice), false)
+                ]),
+                mutedNode("API keys count as seats while they are in use: every key exchanged for a token in a billing period is billed like a user.")
+            ]),
+            sectionNode("Public workers", [
+                kvList([
+                    kvItem("Parallelism", jsonValue(fmtInt(fields.get("publicParallelism"))), false),
+                    kvItem("Busy", jsonValue(fmtInt(fields.get("publicBusyWorkers"))), false),
+                    kvItem("Runs waiting", jsonValue(fmtInt(fields.get("publicPendingRuns"))), false)
+                ])
+            ]),
+            sectionNode("Account", [
+                kvList([
+                    kvItem("Stacks", jsonValue(fmtInt(fields.get("stackCount"))), false),
+                    kvItem("Spaces", jsonValue(fmtInt(fields.get("spaceCount"))), false),
+                    kvItem("Private worker pools", jsonValue(fmtInt(fields.get("workerPoolCount"))), false)
+                ])
+            ])
+        ],
+        headerActions: openInActions(outputs.text("url"))
+    }
+}
+
+func joinStrRows(arr: Json[]) string {
+    var parts: string[] = []
+    for item in arr { parts.push(item.asText()) }
+    return join(parts, ", ")
+}
+
+func renderStack(r: Json, resourceTypes: Json[]) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    runsJson := parseStashed(outputs, detailKeyRuns())
+    runs := runsJson.kind() == "array" ? runsJson.list() : []
+    ctxsJson := parseStashed(outputs, detailKeyContexts())
+    driftJson := parseStashed(outputs, detailKeyDrift())
+    hasDrift := driftJson.kind() == "object"
+    schedJson := parseStashed(outputs, detailKeyScheduled())
+
+    state := fields.text("state")
+    locked := fields.flag("locked")
+    disabled := fields.flag("disabled")
+
+    var toolParts: string[] = []
+    if fields.text("vendor") != "" { toolParts.push(fields.text("vendor")) }
+    if fields.text("toolVersion") != "" { toolParts.push(fields.text("toolVersion")) }
+    repoVal := fields.text("namespace") != "" ? fields.text("namespace") + "/" + fields.text("repository") : fields.text("repository")
+    commitVal := fields.text("commit") != "" ? fields.text("commit") + " " + fields.text("commitMessage") : ""
+    spaceLabel := fields.text("spaceName") != "" ? fields.text("spaceName") : fields.text("space")
+    poolLabel := fields.text("workerPool") != "" ? fields.text("workerPool") : "Public"
+    lockedByText := locked ? fields.text("lockedBy") + (fields.text("lockNote") != "" ? ": " + fields.text("lockNote") : "") : ""
+
+    driftChildren := hasDrift ? [
+        kvList([
+            kvItem("Schedule", jsonValue(joinStrRows(driftJson.rows("schedule"))), false),
+            kvItem("Time zone", driftJson.get("timezone"), false),
+            kvItem("Reconcile automatically", driftJson.get("reconcile"), false),
+            kvItem("Check in any final state", driftJson.get("ignoreState"), false)
+        ])
+    ] : [
+        mutedNode("Drift detection is off. Set it up to run proposed runs on a schedule and flag drift.")
+    ]
+
+    var sections: Json[] = [
+        sectionNode("Stack", [
+            kvList([
+                kvItem("State", jsonValue(state), false),
+                kvItem("Since", fields.get("stateSetAt"), false),
+                kvItem("Tool", jsonValue(join(toolParts, " ")), false),
+                kvItem("Repository", jsonValue(repoVal), false),
+                kvItem("Branch", fields.get("branch"), false),
+                kvItem("Project root", fields.get("projectRoot"), false),
+                kvItem("Tracked commit", jsonValue(commitVal), false),
+                kvItem("Space", jsonValue(spaceLabel), false),
+                kvItem("Worker pool", jsonValue(poolLabel), false),
+                kvItem("Autodeploy", fields.get("autodeploy"), false),
+                kvItem("Autoretry", fields.get("autoretry"), false),
+                kvItem("Protected from deletion", fields.get("protectFromDeletion"), false),
+                kvItem("Spacelift manages state", fields.get("managesState"), false),
+                kvItem("Locked by", jsonValue(lockedByText), false),
+                kvItem("Blocked by a dependency", fields.get("blocked"), false),
+                kvItem("Labels", fields.get("labels"), false),
+                kvItem("Stack ID", fields.get("stackId"), true)
+            ])
+        ]),
+        sectionNode("Drift detection", driftChildren)
+    ]
+
+    if ctxsJson.kind() == "array" && ctxsJson.list().length > 0 {
+        var ctxRows: Json[] = []
+        for c in ctxsJson.list() {
+            ctxRows.push(Json {
+                cells: Json {
+                    name: c.text("name"),
+                    priority: c.get("priority").present() ? c.get("priority").asText() : "",
+                    auto: c.flag("auto") ? "Yes" : "No"
+                }
+            })
+        }
+        sections.push(sectionNode("Attached contexts", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Context", width: "wide" },
+                    Json { key: "priority", label: "Priority" },
+                    Json { key: "auto", label: "Auto-attached" }
+                ],
+                rows: ctxRows
+            }
+        ]))
+    }
+
+    if schedJson.kind() == "array" && schedJson.list().length > 0 {
+        var schedRows: Json[] = []
+        for s in schedJson.list() {
+            schedRows.push(Json {
+                cells: Json {
+                    name: s.text("name"),
+                    cron: s.text("cron"),
+                    next: s.text("next"),
+                    delete: actionNode(
+                        "Delete",
+                        "scheduled-delete:" + s.text("id"),
+                        "Scheduled run deleted.",
+                        "Delete this scheduled run?",
+                        false,
+                        "danger"
+                    )
+                }
+            })
+        }
+        sections.push(sectionNode("Scheduled runs", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Name", width: "wide" },
+                    Json { key: "cron", label: "Schedule", mono: true },
+                    Json { key: "next", label: "Next run" },
+                    Json { key: "delete", label: "" }
+                ],
+                rows: schedRows
+            }
+        ]))
+    }
+
+    if runs.length > 0 {
+        var runRows: Json[] = []
+        acctId := r.text("accountId")
+        stackId := fields.text("stackId")
+        for x in runs {
+            title := x.text("title") != "" ? x.text("title") : x.text("id")
+            runRows.push(Json {
+                cells: Json {
+                    title,
+                    "type": x.text("type"),
+                    state: x.text("state"),
+                    delta: x.text("delta"),
+                    created: x.text("createdAt"),
+                    open: navigateNode("Open", "run", acctId + ":run:" + stackId + "/" + x.text("id"))
+                }
+            })
+        }
+        sections.push(sectionNode("Recent runs", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "title", label: "Run", width: "wide" },
+                    Json { key: "type", label: "Type" },
+                    Json { key: "state", label: "State" },
+                    Json { key: "delta", label: "+ / ~ / -" },
+                    Json { key: "created", label: "Created" },
+                    Json { key: "open", label: "" }
+                ],
+                rows: runRows
+            }
+        ]))
+    }
+
+    var actions = openInActions(outputs.text("url"))
+    actions.push(promptNode(
+        "Trigger run",
+        "trigger",
+        "Trigger a run",
+        "Runs the stack on its tracked branch.",
+        triggerFields(),
+        "Trigger",
+        "default"
+    ))
+    if locked {
+        actions.push(actionNode("Unlock", "unlock", "Stack unlocked.", "", false, ""))
+    } else {
+        actions.push(promptNode(
+            "Lock",
+            "lock",
+            "Lock stack",
+            "Only you can trigger runs while it is locked.",
+            [Json { key: "note", label: "Note", kind: "text", required: false, placeholder: "Maintenance" }],
+            "Lock",
+            "ghost"
+        ))
+    }
+    if disabled {
+        actions.push(actionNode("Enable", "enable", "Stack enabled.", "", false, ""))
+    } else {
+        actions.push(actionNode(
+            "Disable",
+            "disable",
+            "Stack disabled.",
+            "Disable this stack? No runs start until it is enabled.",
+            false,
+            ""
+        ))
+    }
+
+    driftSchedDefault := hasDrift && driftJson.rows("schedule").length > 0 ? joinStrRows(driftJson.rows("schedule")) : "0 */6 * * *"
+    driftTzDefault := hasDrift && driftJson.text("timezone") != "" ? driftJson.text("timezone") : "UTC"
+    driftRecDefault := hasDrift && driftJson.flag("reconcile") ? "true" : "false"
+    driftIgnDefault := hasDrift && driftJson.flag("ignoreState") ? "true" : "false"
+
+    actions.push(promptNode(
+        "Drift detection",
+        "drift",
+        "Drift detection",
+        "Runs a proposed run on each schedule and flags drift. Reconcile also triggers a tracked run to fix it.",
+        [
+            Json {
+                key: "schedule",
+                label: "Schedule (cron)",
+                kind: "text",
+                required: true,
+                defaultValue: driftSchedDefault,
+                description: "One or more cron expressions, comma-separated."
+            },
+            Json {
+                key: "timezone",
+                label: "Time zone",
+                kind: "text",
+                required: false,
+                defaultValue: driftTzDefault
+            },
+            Json {
+                key: "reconcile",
+                label: "When drift is found",
+                kind: "select",
+                required: true,
+                defaultValue: driftRecDefault,
+                options: [
+                    Json { id: "false", label: "Report it" },
+                    Json { id: "true", label: "Trigger a tracked run to reconcile" }
+                ]
+            },
+            Json {
+                key: "ignoreState",
+                label: "Run when the stack is",
+                kind: "select",
+                required: true,
+                defaultValue: driftIgnDefault,
+                options: [
+                    Json { id: "false", label: "Finished only" },
+                    Json { id: "true", label: "In any final state" }
+                ]
+            }
+        ],
+        "Save",
+        "ghost"
+    ))
+    actions.push(promptNode(
+        "Schedule run",
+        "scheduleRun",
+        "Schedule a tracked run",
+        "Triggers a tracked run on a cron schedule.",
+        [
+            Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Nightly apply" },
+            Json { key: "cron", label: "Schedule (cron)", kind: "text", required: true, placeholder: "0 2 * * *" },
+            Json { key: "timezone", label: "Time zone", kind: "text", required: false, defaultValue: "UTC" }
+        ],
+        "Schedule",
+        "ghost"
+    ))
+    if hasDrift {
+        actions.push(actionNode(
+            "Turn off drift detection",
+            "drift-off",
+            "Drift detection turned off.",
+            "Stop drift detection on this stack?",
+            false,
+            ""
+        ))
+    }
+
+    statusNode := disabled ? Json { kind: "status-dot", status: "info", label: "Disabled" } : locked ? Json { kind: "status-dot", status: "info", label: "Locked" } : Json { kind: "status-dot", status: runStatus(state), label: state != "" ? state : "Stack" }
+
+    return withDetailMetricsCapability(
+        Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Stack", fields.text("vendor")]),
+            status: statusNode,
+            sections,
+            headerActions: actions
+        },
+        resourceTypes,
+        r.text("resourceTypeId"),
+        defaultMetricsWindowMs()
+    )
+}
+
+func renderRun(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    state := fields.text("state")
+    var actions = openInActions(outputs.text("url"))
+
+    if fields.flag("canConfirm") {
+        actions.push(actionNode("Confirm", "confirm", "Run confirmed: applying.", "", false, "default"))
+        actions.push(actionNode("Discard", "discard", "Run discarded.", "Discard this run's plan?", false, ""))
+    }
+    if includes(["QUEUED", "READY"], state) {
+        actions.push(actionNode("Cancel", "cancel", "Run cancelled.", "Cancel this run?", false, "danger"))
+    }
+    if includes(["PREPARING", "INITIALIZING", "PLANNING", "APPLYING", "PERFORMING", "DESTROYING"], state) {
+        actions.push(actionNode(
+            "Stop",
+            "stop",
+            "Run stopping.",
+            "Stop this run? Spacelift ends it gracefully at the next safe point.",
+            false,
+            "danger"
+        ))
+    }
+    if fields.flag("canRetry") {
+        actions.push(actionNode("Retry", "retry", "Run retried.", "", false, ""))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Run", fields.text("stackName")]),
+        status: Json { kind: "status-dot", status: runStatus(state), label: state != "" ? state : "Run" },
+        sections: [
+            sectionNode("Run", [
+                kvList([
+                    kvItem("State", jsonValue(state), false),
+                    kvItem("Type", fields.get("type"), false),
+                    kvItem("Title", fields.get("title"), false),
+                    kvItem("Stack", fields.get("stackName"), false),
+                    kvItem("Branch", fields.get("branch"), false),
+                    kvItem("Commit", fields.get("commit"), true),
+                    kvItem("Author", fields.get("author"), false),
+                    kvItem("Triggered by", fields.get("triggeredBy"), false),
+                    kvItem("Drift detection", fields.get("drift"), false),
+                    kvItem("Needs approval", fields.get("needsApproval"), false),
+                    kvItem("To add", jsonValue(fmtInt(fields.get("toAdd"))), false),
+                    kvItem("To change", jsonValue(fmtInt(fields.get("toChange"))), false),
+                    kvItem("To delete", jsonValue(fmtInt(fields.get("toDelete"))), false),
+                    kvItem("Created", fields.get("createdAt"), false),
+                    kvItem("Run ID", fields.get("runId"), true)
+                ])
+            ])
+        ],
+        headerActions: actions,
+        logs: Json { defaultTailLines: 500 }
+    }
+}
+
+func simpleDetail(
+    r: Json,
+    subtitle: string,
+    items: Json[],
+    extra: Json[],
+    status: string,
+    statusLabel: string,
+    headerActions: Json[]
+) Json {
+    var children: Json[] = [kvList(items)]
+    for node in extra { children.push(node) }
+    var out = Json {
+        title: r.text("displayName"),
+        subtitle,
+        status: Json { kind: "status-dot", status, label: statusLabel },
+        sections: [sectionNode(subtitle, children)]
+    }
+    if headerActions.length > 0 {
+        out = out.set("headerActions", jsonValue(headerActions))
+    }
+    return out
+}
+
+func attachTable(r: Json, what: string) Json {
+    outputs := r.get("resolvedOutputs")
+    stacksJson := parseStashed(outputs, detailKeyStacks())
+    stacks := stacksJson.kind() == "array" ? stacksJson.list() : []
+    attJson := parseStashed(outputs, detailKeyAttachments())
+
+    var nodes: Json[] = []
+    if attJson.kind() == "array" && attJson.list().length > 0 {
+        var rows: Json[] = []
+        for a in attJson.list() {
+            nm := a.text("stackName") != "" ? a.text("stackName") : a.text("stackId")
+            rows.push(Json {
+                cells: Json {
+                    name: nm,
+                    kind: a.flag("isModule") ? "Module" : "Stack",
+                    detach: actionNode(
+                        "Detach",
+                        "detach:" + a.text("id"),
+                        "Detached.",
+                        "Detach this " + what + "?",
+                        false,
+                        ""
+                    )
+                }
+            })
+        }
+        nodes.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Attached to", width: "wide" },
+                Json { key: "kind", label: "Kind" },
+                Json { key: "detach", label: "" }
+            ],
+            rows
+        })
+    }
+
+    var actions: Json[] = []
+    if stacks.length > 0 {
+        var stackOpts: Json[] = []
+        for s in stacks {
+            stackOpts.push(Json { id: s.text("id"), label: s.text("name") })
+        }
+        var pFields: Json[] = [
+            Json {
+                key: "stack",
+                label: "Stack",
+                kind: "select",
+                required: true,
+                defaultValue: stacks[0].text("id"),
+                options: stackOpts
+            }
+        ]
+        if what == "context" {
+            pFields.push(Json {
+                key: "priority",
+                label: "Priority",
+                kind: "number",
+                required: false,
+                defaultValue: "0",
+                description: "Lower numbers win when contexts set the same variable."
+            })
+        }
+        desc := what == "context" ? "The stack's runs get this context's variables and files." : "The policy evaluates for this stack."
+        actions.push(promptNode(
+            "Attach to stack",
+            "attach",
+            "Attach " + what + " to a stack",
+            desc,
+            pFields,
+            "Attach",
+            "ghost"
+        ))
+    }
+
+    return Json { nodes, actions }
+}
+
+export func renderSpaceliftDetail(r: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+
+    if typeId == "account" { return renderAccount(r) }
+    if typeId == "stack" { return renderStack(r, resourceTypes) }
+    if typeId == "run" { return renderRun(r) }
+    if typeId == "space" {
+        return simpleDetail(
+            r,
+            "Space",
+            [
+                kvItem("Description", fields.get("description"), false),
+                kvItem("Parent space", fields.get("parentSpace"), false),
+                kvItem("Inherit entities", fields.get("inheritEntities"), false),
+                kvItem("Labels", fields.get("labels"), false),
+                kvItem("Space ID", fields.get("spaceId"), true)
+            ],
+            [],
+            "healthy",
+            "Space",
+            []
+        )
+    }
+    if typeId == "stack-output" {
+        valDisplay := fields.flag("sensitive") ? jsonValue("(sensitive)") : fields.get("preview")
+        return simpleDetail(
+            r,
+            "Stack Output",
+            [
+                kvItem("Name", fields.get("name"), true),
+                kvItem("Value", valDisplay, true),
+                kvItem("Description", fields.get("description"), false),
+                kvItem("Stack", fields.get("stackName"), false)
+            ],
+            [mutedNode("Reference the value output from other resources so they follow what the stack last applied.")],
+            "healthy",
+            "Stack Output",
+            []
+        )
+    }
+    if typeId == "context" {
+        att := attachTable(r, "context")
+        return simpleDetail(
+            r,
+            "Context",
+            [
+                kvItem("Description", fields.get("description"), false),
+                kvItem("Labels", fields.get("labels"), false),
+                kvItem("Space", fields.get("space"), false),
+                kvItem("Variables and files", jsonValue(fmtInt(fields.get("variableCount"))), false),
+                kvItem("Context ID", fields.get("contextId"), true)
+            ],
+            att.rows("nodes"),
+            "healthy",
+            "Context",
+            att.rows("actions")
+        )
+    }
+    if typeId == "context-variable" {
+        isFile := fields.text("type") == "file"
+        isSecret := fields.flag("writeOnly")
+        extra := isSecret ? [mutedNode("Secret values are write-only. Type a new value under Edit to replace it.")] : []
+        return simpleDetail(
+            r,
+            "Context Variable",
+            [
+                kvItem("Name", fields.get("name"), true),
+                kvItem("Type", jsonValue(isFile ? "Mounted file" : "Environment variable"), false),
+                kvItem("Value", isSecret ? jsonValue("(secret)") : fields.get("value"), true),
+                kvItem("Description", fields.get("description"), false),
+                kvItem("Context", fields.get("contextName"), false)
+            ],
+            extra,
+            "healthy",
+            "Context Variable",
+            []
+        )
+    }
+    if typeId == "policy" {
+        att := attachTable(r, "policy")
+        pType := fields.text("type") != "" ? fields.text("type") : "Policy"
+        base := simpleDetail(
+            r,
+            "Policy",
+            [
+                kvItem("Type", fields.get("type"), false),
+                kvItem("Description", fields.get("description"), false),
+                kvItem("Labels", fields.get("labels"), false),
+                kvItem("Space", fields.get("space"), false),
+                kvItem("Lines", jsonValue(fmtInt(fields.get("lines"))), false),
+                kvItem("Updated", fields.get("updatedAt"), false)
+            ],
+            att.rows("nodes"),
+            "healthy",
+            pType,
+            att.rows("actions")
+        )
+        return base.set("manifestEditor", Json { language: "yaml", resourceKind: "Policy" })
+    }
+    if typeId == "module" {
+        repoVal := fields.text("namespace") != "" ? fields.text("namespace") + "/" + fields.text("repository") : fields.text("repository")
+        return simpleDetail(
+            r,
+            "Module",
+            [
+                kvItem("Provider", fields.get("terraformProvider"), false),
+                kvItem("Repository", jsonValue(repoVal), false),
+                kvItem("Branch", fields.get("branch"), false),
+                kvItem("Labels", fields.get("labels"), false),
+                kvItem("Space", fields.get("space"), false)
+            ],
+            [],
+            "healthy",
+            "Module",
+            [
+                actionNode("Enable", "enable", "Module enabled.", "", false, "ghost"),
+                actionNode(
+                    "Disable",
+                    "disable",
+                    "Module disabled.",
+                    "Disable this module? No new versions are published while it is disabled.",
+                    false,
+                    "ghost"
+                )
+            ]
+        )
+    }
+    if typeId == "worker-pool" {
+        wJson := parseStashed(outputs, detailKeyWorkers())
+        workers := wJson.kind() == "array" ? wJson.list() : []
+        var extra: Json[] = []
+        if workers.length > 0 {
+            var rows: Json[] = []
+            for w in workers {
+                wid := w.text("id")
+                drainAct := w.flag("drained") ? actionNode(
+                    "Undrain",
+                    "undrain:" + wid,
+                    "Worker accepts runs again.",
+                    "",
+                    false,
+                    ""
+                ) : actionNode(
+                    "Drain",
+                    "drain:" + wid,
+                    "Worker drained.",
+                    "Drain this worker? It finishes its current run and takes no new ones.",
+                    false,
+                    ""
+                )
+                rows.push(Json {
+                    cells: Json {
+                        id: wid,
+                        status: w.text("status"),
+                        busy: w.flag("busy") ? "Yes" : "No",
+                        drain: drainAct
+                    }
+                })
+            }
+            extra.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "id", label: "Worker", width: "wide", mono: true },
+                    Json { key: "status", label: "Status" },
+                    Json { key: "busy", label: "Busy" },
+                    Json { key: "drain", label: "" }
+                ],
+                rows
+            })
+        }
+        return simpleDetail(
+            r,
+            "Worker Pool",
+            [
+                kvItem("Description", fields.get("description"), false),
+                kvItem("Workers", jsonValue(fmtInt(fields.get("workers"))), false),
+                kvItem("Busy", jsonValue(fmtInt(fields.get("busyWorkers"))), false),
+                kvItem("Labels", fields.get("labels"), false),
+                kvItem("Space", fields.get("space"), false),
+                kvItem("Pool ID", fields.get("workerPoolId"), true)
+            ],
+            extra,
+            workers.length > 0 ? "healthy" : "info",
+            workers.length > 0 ? "" + workers.length + " workers" : "No workers",
+            [
+                actionNode(
+                    "Cycle workers",
+                    "cycle",
+                    "Workers cycling.",
+                    "Drain and replace every worker in this pool?",
+                    false,
+                    ""
+                )
+            ]
+        )
+    }
+
+    return withDetailMetricsCapability(
+        Json { title: r.text("displayName"), sections: [] },
+        resourceTypes,
+        typeId,
+        defaultMetricsWindowMs()
+    )
+}
+
+export func renderSpaceliftSidebar(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    id := r.text("id")
+    label := r.text("displayName")
+    if typeId == "stack" || typeId == "run" {
+        st := fields.flag("disabled") ? "info" : runStatus(fields.text("state"))
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: st }
+        }
+    }
+    return Json { id, label }
+}

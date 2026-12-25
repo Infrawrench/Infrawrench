@@ -1,0 +1,260 @@
+import { toLower, startsWith, endsWith, lastIndexOf, substring, len } from "std/str"
+import { fixed } from "std/math"
+import { numberText } from "std/intl"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    labeledOutputItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+
+export func statusOf(value: string) string {
+    s := toLower(value)
+    if s == "" { return "unknown" }
+    if includes([
+        "running",
+        "available",
+        "active",
+        "stable",
+        "normal",
+        "ready",
+        "online",
+        "deployed",
+        "attached",
+        "bound"
+    ], s) {
+        return "healthy"
+    }
+    if includes(["stopped", "inactive", "unattached", "unbound"], s) { return "unknown" }
+    if includes(["failed", "critical", "error", "unusable", "offline", "deploy_failed", "removed"], s) {
+        return "error"
+    }
+    if includes(["warning", "degraded", "suspended", "maintenance_required"], s) {
+        return "degraded"
+    }
+    if endsWith(s, "ing") || includes(["pending", "provisioning", "requested", "updating"], s) {
+        return "provisioning"
+    }
+    return "info"
+}
+
+func issueLabel(status: string, raw: string) string {
+    if status == "error" || status == "degraded" {
+        return "IBM Cloud reports this resource as " + raw
+    }
+    return ""
+}
+
+func actionNode(label: string, actionId: string, confirm: string, success: string, danger: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: success
+    }
+    if confirm != "" { act = act.set("confirmMessage", jsonValue(confirm)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func bareId(resource: Json) string {
+    ext := resource.text("externalId")
+    slash := lastIndexOf(ext, "/")
+    return slash >= 0 ? substring(ext, slash + 1, len(ext)) : ext
+}
+
+export func consoleLink(resource: Json) string {
+    rtId := resource.text("resourceTypeId")
+    id := encodeUrlComponent(bareId(resource))
+    crn := encodeUrlComponent(resource.text("externalId"))
+    fields := resource.get("fields")
+    if rtId == "instance" {
+        return "https://cloud.ibm.com/vpc-ext/compute/vs/" + encodeUrlComponent(fields.text("region")) + "~" + id + "/overview"
+    }
+    if rtId == "kubernetes-cluster" {
+        return "https://cloud.ibm.com/kubernetes/clusters/" + id + "/overview"
+    }
+    if rtId == "database" || rtId == "service-instance" {
+        return "https://cloud.ibm.com/services/" + encodeUrlComponent(fields.text("service")) + "/" + crn
+    }
+    if rtId == "cos-bucket" {
+        return "https://cloud.ibm.com/objectstorage"
+    }
+    if rtId == "account" {
+        return "https://cloud.ibm.com/billing/usage"
+    }
+    return ""
+}
+
+func actionsFor(resource: Json) Json[] {
+    if resource.text("resourceTypeId") != "instance" { return [] }
+    status := resource.get("fields").text("status")
+    if status == "stopped" {
+        return [actionNode("Start", "start", "", "Start requested.", false)]
+    }
+    if status != "running" { return [] }
+    return [
+        actionNode(
+            "Stop",
+            "stop",
+            "Shut this server down? Its volumes and floating IPs keep billing while it is stopped.",
+            "Stop requested.",
+            false
+        ),
+        actionNode("Reboot", "reboot", "Reboot this server?", "Reboot requested.", false),
+        actionNode(
+            "Force stop",
+            "stop-force",
+            "Power this server off without shutting the operating system down?",
+            "Stop requested.",
+            true
+        )
+    ]
+}
+
+func formatMoney(amount: number, currency: string) string {
+    formatted := numberText(amount, "en-US", currency, -1, -1)
+    if formatted != "" { return formatted }
+    return fixed(amount, 2) + " " + currency
+}
+
+func extraSections(resource: Json) Json[] {
+    if resource.text("resourceTypeId") != "account" { return [] }
+    mtdRaw := resource.get("fields").text("_mtd")
+    if mtdRaw == "" { return [] }
+    mtd := readJson(mtdRaw)
+    if mtd.kind() != "object" { return [] }
+    currency := mtd.text("currency") != "" ? mtd.text("currency") : "USD"
+    return [
+        Json {
+            kind: "section",
+            title: "This month",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Billable so far", value: formatMoney(mtd.num("billable"), currency) },
+                        Json { key: "Covered by free tier or credit", value: formatMoney(mtd.num("nonBillable"), currency) }
+                    ]
+                }
+            ]
+        }
+    ]
+}
+
+export func renderDetail(resource: Json, resourceTypes: Json[]) Json {
+    rawFields := resource.get("fields")
+    var fields = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            if !startsWith(k, "_") {
+                fields = fields.set(k, rawFields.get(k))
+            }
+        }
+    }
+    rawStatus := fields.text("status") != "" ? fields.text("status") : fields.text("state")
+    status := statusOf(rawStatus)
+    label := issueLabel(status, rawStatus)
+    rtId := resource.text("resourceTypeId")
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labeledFieldItems(fields, resourceTypes, rtId)
+                }
+            ]
+        }
+    ]
+
+    rawOutputs := resource.get("resolvedOutputs")
+    var outputs = Json {}
+    var hasOutputs = false
+    if rawOutputs.kind() == "object" {
+        for k in rawOutputs.keys() {
+            v := rawOutputs.text(k)
+            if v != "" {
+                outputs = outputs.set(k, jsonValue(v))
+                hasOutputs = true
+            }
+        }
+    }
+    if hasOutputs {
+        sections.push(Json {
+            kind: "section",
+            title: "Outputs",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labeledOutputItems(outputs, resourceTypes, rtId)
+                }
+            ]
+        })
+    }
+    for sec in extraSections(resource) {
+        sections.push(sec)
+    }
+
+    var headerActions: Json[] = []
+    for act in actionsFor(resource) { headerActions.push(act) }
+    link := consoleLink(resource)
+    if link != "" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Open in IBM Cloud",
+            action: Json { "type": "open-url", url: link }
+        })
+    }
+    headerActions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+
+    var statusDot = Json { kind: "status-dot", status }
+    if label != "" { statusDot = statusDot.set("label", jsonValue(label)) }
+
+    regionOrLoc := fields.text("region") != "" ? fields.text("region") : fields.text("location")
+    subtitle := joinSubtitle([
+        resourceTypeDisplayName(resourceTypes, rtId),
+        regionOrLoc,
+        fields.text("zone")
+    ])
+
+    var view = Json {
+        title: resource.text("displayName"),
+        subtitle,
+        status: statusDot,
+        sections,
+        headerActions
+    }
+    ext := resource.text("externalId")
+    if rtId == "cos-bucket" && ext != "" {
+        view = view.set("storageBrowser", Json { bucketName: ext })
+    }
+    return view
+}
+
+export func renderSidebarItem(resource: Json) Json {
+    fields := resource.get("fields")
+    rawStatus := fields.text("status") != "" ? fields.text("status") : fields.text("state")
+    status := statusOf(rawStatus)
+    label := issueLabel(status, rawStatus)
+    var statusDot = Json { kind: "status-dot", status }
+    if label != "" { statusDot = statusDot.set("label", jsonValue(label)) }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: statusDot
+    }
+}

@@ -1,0 +1,660 @@
+import { jsonValue, readJson } from "std/json"
+import { toLower, endsWith, stripSuffix, indexOf, substring, len, join } from "std/str"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+func metricsDefaultRangeMs() number {
+    return 24 * 60 * 60 * 1000
+}
+
+func stashedArray(resource: Json, key: string) Json[] {
+    raw := resource.get("resolvedOutputs").text(key)
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() == "array" { return parsed.list() }
+    return []
+}
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func overviewSection(resource: Json, title: string, resourceTypes: Json[]) Json {
+    rawItems := labeledFieldItems(resource.get("fields"), resourceTypes, resource.text("resourceTypeId"))
+    var items: Json[] = []
+    for item in rawItems {
+        if endsWith(item.text("key"), " ID") {
+            items.push(item.set("copyable", jsonValue(true)))
+        } else {
+            items.push(item)
+        }
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [Json { kind: "key-value-list", items }]
+    }
+}
+
+func makePluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool, destructive: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func makePromptAction(label: string, command: string, title: string, key: string, fieldLabel: string, options: Json[], danger: bool) Json {
+    var field = Json {
+        key,
+        label: fieldLabel,
+        kind: "select",
+        required: true,
+        options
+    }
+    if options.length > 0 {
+        field = field.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        fields: [field],
+        submitLabel: stripSuffix(label, "…")
+    }
+    if danger { act = act.set("danger", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func lifecycleActions(resource: Json, noun: string) Json[] {
+    if resource.get("fields").text("status") == "ACTIVE" {
+        return [
+            makePluginAction(
+                "Deactivate",
+                "deactivate",
+                "Deactivate this " + noun + "?",
+                noun + " deactivated.",
+                true,
+                false
+            )
+        ]
+    }
+    return [
+        makePluginAction("Activate", "activate", "", noun + " activated.", false, false)
+    ]
+}
+
+export func statusOf(resource: Json) Json {
+    fields := resource.get("fields")
+    st := fields.text("status")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "user" {
+        if st == "ACTIVE" { return Json { status: "healthy" } }
+        if st == "STAGED" || st == "PROVISIONED" || st == "RECOVERY" {
+            return Json { status: "provisioning", label: toLower(st) }
+        }
+        if st == "LOCKED_OUT" { return Json { status: "error", label: "Locked out" } }
+        if st == "PASSWORD_EXPIRED" { return Json { status: "degraded", label: "Password expired" } }
+        if st == "SUSPENDED" || st == "DEPROVISIONED" {
+            return Json { status: "degraded", label: toLower(st) }
+        }
+        return Json { status: "info" }
+    }
+
+    if rtId == "domain" {
+        valSt := fields.text("validationStatus")
+        if valSt == "VERIFIED" || valSt == "COMPLETED" { return Json { status: "healthy" } }
+        if valSt == "IN_PROGRESS" || valSt == "NOT_STARTED" {
+            return Json { status: "provisioning", label: "Awaiting DNS" }
+        }
+        return Json { status: "info" }
+    }
+
+    if rtId == "api-token" {
+        expStr := fields.text("expiresAt")
+        if expStr != "" {
+            at := isoMillis(expStr)
+            nowMs := now()
+            if finite(at) && at <= nowMs { return Json { status: "error", label: "Expired" } }
+            if finite(at) && at - nowMs < 7 * 86400000 {
+                return Json { status: "degraded", label: "Expires soon" }
+            }
+        }
+        return Json { status: "healthy" }
+    }
+
+    if rtId == "event-hook" {
+        if st != "ACTIVE" { return Json { status: "degraded", label: "Inactive" } }
+        if fields.text("verificationStatus") != "VERIFIED" {
+            return Json { status: "provisioning", label: "Unverified" }
+        }
+        return Json { status: "healthy" }
+    }
+
+    if rtId == "org" || rtId == "group" {
+        return Json { status: "healthy" }
+    }
+
+    if st == "ACTIVE" { return Json { status: "healthy" } }
+    if st == "INACTIVE" { return Json { status: "degraded", label: "Inactive" } }
+    return Json { status: "info" }
+}
+
+func statusDot(resource: Json) Json {
+    st := statusOf(resource)
+    var dot = Json { kind: "status-dot", status: st.text("status") }
+    if st.text("label") != "" {
+        dot = dot.set("label", jsonValue(st.text("label")))
+    }
+    return dot
+}
+
+export func renderOktaSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: statusDot(resource)
+    }
+}
+
+func adminUrl(orgUrl: string, path: string) string {
+    parsed := resolveUrl(orgUrl, "")
+    if parsed.kind() != "object" { return orgUrl + path }
+    scheme := parsed.text("scheme")
+    hostname := parsed.text("hostname")
+    port := parsed.text("port")
+    host := port != "" ? hostname + ":" + port : hostname
+    dot := indexOf(host, ".")
+    adminHost := dot > 0 ? substring(host, 0, dot) + "-admin" + substring(host, dot, len(host)) : host
+    return scheme + "://" + adminHost + path
+}
+
+func openInOktaAction(orgUrl: string, path: string) Json {
+    return Json {
+        kind: "action",
+        label: "Open in Okta",
+        action: Json { "type": "open-url", url: adminUrl(orgUrl, path) }
+    }
+}
+
+func buildDetail(resource: Json, orgUrl: string, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    id := resource.text("externalId")
+    rtId := resource.text("resourceTypeId")
+    title := resource.text("displayName")
+    dot := statusDot(resource)
+
+    if rtId == "org" {
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Okta org", fields.text("subdomain")]),
+            sections: [overviewSection(resource, "Organization", resourceTypes)],
+            logs: Json { defaultTailLines: 200 },
+            headerActions: [refreshAction(), openInOktaAction(orgUrl, "/admin/dashboard")]
+        }
+    }
+
+    if rtId == "user" {
+        groups := stashedArray(resource, "__groups__")
+        options := stashedArray(resource, "__groupOptions__")
+        var memberIds: string[] = []
+        for g in groups { memberIds.push(g.text("id")) }
+
+        st := fields.text("status")
+        var actions: Json[] = [refreshAction()]
+        if st == "STAGED" || st == "PROVISIONED" {
+            actions.push(makePluginAction("Activate", "activate", "", "Activation email sent.", false, false))
+        }
+        if st == "DEPROVISIONED" {
+            actions.push(makePluginAction("Reactivate", "reactivate", "", "Activation email sent.", false, false))
+        }
+        if st == "SUSPENDED" {
+            actions.push(makePluginAction("Unsuspend", "unsuspend", "", "User unsuspended.", false, false))
+        }
+        if st == "LOCKED_OUT" {
+            actions.push(makePluginAction("Unlock", "unlock", "", "User unlocked.", false, false))
+        }
+        if st == "ACTIVE" || st == "PASSWORD_EXPIRED" || st == "LOCKED_OUT" || st == "RECOVERY" {
+            actions.push(makePluginAction("Reset password", "reset-password", "Email this user a password reset link?", "Reset email sent.", false, false))
+            actions.push(makePluginAction("Expire password", "expire-password", "Force a password change at next sign-in?", "Password expired.", false, false))
+            actions.push(makePluginAction("Reset MFA", "reset-factors", "Remove every enrolled MFA factor for this user?", "Factors reset.", true, false))
+            actions.push(makePluginAction("Sign out everywhere", "clear-sessions", "End all sessions and revoke OAuth tokens for this user?", "Sessions cleared.", true, false))
+            actions.push(makePluginAction("Suspend", "suspend", "Suspend this user? They cannot sign in until unsuspended.", "User suspended.", true, false))
+        }
+        if st != "DEPROVISIONED" {
+            actions.push(makePluginAction("Deactivate", "deactivate", "Deactivate this user and unassign every app?", "User deactivated.", true, true))
+        }
+
+        var addable: Json[] = []
+        for opt in options {
+            if !includes(memberIds, opt.text("id")) { addable.push(opt) }
+        }
+        if addable.length > 0 {
+            actions.push(makePromptAction("Add to group…", "add-to-group", "Add to an Okta group", "groupId", "Group", addable, false))
+        }
+        var removable: Json[] = []
+        for g in groups {
+            if g.text("type") == "OKTA_GROUP" {
+                removable.push(Json { id: g.text("id"), label: g.text("label") })
+            }
+        }
+        if removable.length > 0 {
+            actions.push(makePromptAction("Remove from group…", "remove-from-group", "Remove from an Okta group", "groupId", "Group", removable, true))
+        }
+        actions.push(openInOktaAction(orgUrl, "/admin/user/profile/view/" + id))
+
+        var groupRows: Json[] = []
+        for g in groups {
+            groupRows.push(Json { cells: Json { name: g.text("label"), "type": g.text("type") } })
+        }
+
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Okta user", fields.text("email")]),
+            sections: [
+                overviewSection(resource, "User", resourceTypes),
+                Json {
+                    kind: "section",
+                    title: "Groups (" + groups.length + ")",
+                    children: [
+                        Json {
+                            kind: "table",
+                            columns: [
+                                Json { key: "name", label: "Group" },
+                                Json { key: "type", label: "Type", width: "narrow" }
+                            ],
+                            rows: groupRows
+                        }
+                    ]
+                }
+            ],
+            logs: Json { defaultTailLines: 100 },
+            headerActions: actions
+        }
+    }
+
+    if rtId == "group" {
+        members := stashedArray(resource, "__members__")
+        candidates := stashedArray(resource, "__candidates__")
+        editable := fields.text("type") == "OKTA_GROUP"
+        var actions: Json[] = [refreshAction()]
+        if editable && candidates.length > 0 {
+            actions.push(makePromptAction("Add member…", "add-member", "Add a user to this group", "userId", "User", candidates, false))
+        }
+        if editable && members.length > 0 {
+            var memberOpts: Json[] = []
+            for m in members {
+                memberOpts.push(Json { id: m.text("id"), label: m.text("label") })
+            }
+            actions.push(makePromptAction("Remove member…", "remove-member", "Remove a user from this group", "userId", "User", memberOpts, true))
+        }
+        actions.push(openInOktaAction(orgUrl, "/admin/group/" + id))
+
+        var memberRows: Json[] = []
+        for m in members {
+            memberRows.push(Json { cells: Json { login: m.text("label"), status: m.text("status") } })
+        }
+        membersTitle := members.length >= 600 ? "Members (first 600)" : "Members (" + members.length + ")"
+
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Okta group", fields.text("type")]),
+            sections: [
+                overviewSection(resource, "Group", resourceTypes),
+                Json {
+                    kind: "section",
+                    title: membersTitle,
+                    children: [
+                        Json {
+                            kind: "table",
+                            columns: [
+                                Json { key: "login", label: "Login" },
+                                Json { key: "status", label: "Status", width: "narrow" }
+                            ],
+                            rows: memberRows
+                        }
+                    ]
+                }
+            ],
+            logs: Json { defaultTailLines: 100 },
+            headerActions: actions
+        }
+    }
+
+    if rtId == "app" {
+        assigned := stashedArray(resource, "__assigned__")
+        options := stashedArray(resource, "__groupOptions__")
+        var assignedIds: string[] = []
+        for g in assigned { assignedIds.push(g.text("id")) }
+
+        var actions: Json[] = [refreshAction()]
+        for la in lifecycleActions(resource, "app") { actions.push(la) }
+        var addable: Json[] = []
+        for opt in options {
+            if !includes(assignedIds, opt.text("id")) { addable.push(opt) }
+        }
+        if addable.length > 0 {
+            actions.push(makePromptAction("Assign group…", "assign-group", "Assign a group to this app", "groupId", "Group", addable, false))
+        }
+        if assigned.length > 0 {
+            actions.push(makePromptAction("Unassign group…", "unassign-group", "Unassign a group", "groupId", "Group", assigned, true))
+        }
+        actions.push(openInOktaAction(orgUrl, "/admin/app/" + fields.text("name") + "/instance/" + id))
+
+        var assignedRows: Json[] = []
+        for g in assigned {
+            assignedRows.push(Json { cells: Json { name: g.text("label") } })
+        }
+
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Okta app", fields.text("signOnMode")]),
+            sections: [
+                overviewSection(resource, "Application", resourceTypes),
+                Json {
+                    kind: "section",
+                    title: "Assigned groups (" + assigned.length + ")",
+                    children: [
+                        Json {
+                            kind: "table",
+                            columns: [Json { key: "name", label: "Group" }],
+                            rows: assignedRows
+                        }
+                    ]
+                }
+            ],
+            logs: Json { defaultTailLines: 100 },
+            headerActions: actions
+        }
+    }
+
+    if rtId == "authorization-server" {
+        scopes := stashedArray(resource, "__scopes__")
+        policies := stashedArray(resource, "__policies__")
+        var customScopeOpts: Json[] = []
+        var scopeRows: Json[] = []
+        for s in scopes {
+            if !s.flag("system") {
+                customScopeOpts.push(Json { id: s.text("id"), label: s.text("name") })
+            }
+            desc := s.text("description") != "" ? s.text("description") : "—"
+            kindLabel := s.flag("system") ? "system" : (s.flag("default") ? "default" : "custom")
+            scopeRows.push(Json {
+                cells: Json {
+                    name: s.text("name"),
+                    description: desc,
+                    kind: kindLabel
+                }
+            })
+        }
+        var policyRows: Json[] = []
+        for p in policies {
+            prio := p.get("priority").present() ? p.text("priority") : ""
+            policyRows.push(Json {
+                cells: Json {
+                    priority: prio,
+                    name: p.text("name"),
+                    status: p.text("status")
+                }
+            })
+        }
+
+        var actions: Json[] = [refreshAction()]
+        for la in lifecycleActions(resource, "authorization server") { actions.push(la) }
+        actions.push(makePluginAction(
+            "Rotate signing keys",
+            "rotate-keys",
+            "Rotate the signing key now? Clients that cache JWKS must refresh.",
+            "Signing key rotated.",
+            false,
+            false
+        ))
+        actions.push(Json {
+            kind: "action",
+            label: "Add scope…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "add-scope",
+                title: "Add a custom scope",
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "invoices:read" },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ],
+                submitLabel: "Add scope"
+            }
+        })
+        if customScopeOpts.length > 0 {
+            actions.push(makePromptAction("Delete scope…", "delete-scope", "Delete a custom scope", "scopeId", "Scope", customScopeOpts, true))
+        }
+        actions.push(openInOktaAction(orgUrl, "/admin/oauth2/as/" + id))
+
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Authorization server", fields.text("audiences")]),
+            sections: [
+                overviewSection(resource, "Authorization server", resourceTypes),
+                Json {
+                    kind: "section",
+                    title: "Scopes (" + scopes.length + ")",
+                    children: [
+                        Json {
+                            kind: "table",
+                            columns: [
+                                Json { key: "name", label: "Scope", mono: true },
+                                Json { key: "description", label: "Description" },
+                                Json { key: "kind", label: "Kind", width: "narrow" }
+                            ],
+                            rows: scopeRows
+                        }
+                    ]
+                },
+                Json {
+                    kind: "section",
+                    title: "Access policies",
+                    children: [
+                        Json {
+                            kind: "table",
+                            columns: [
+                                Json { key: "priority", label: "#", width: "narrow" },
+                                Json { key: "name", label: "Policy" },
+                                Json { key: "status", label: "Status", width: "narrow" }
+                            ],
+                            rows: policyRows
+                        }
+                    ]
+                }
+            ],
+            logs: Json { defaultTailLines: 100 },
+            headerActions: actions
+        }
+    }
+
+    if rtId == "policy" {
+        rules := stashedArray(resource, "__rules__")
+        var actions: Json[] = [refreshAction()]
+        if !fields.flag("system") || fields.text("status") != "ACTIVE" {
+            for la in lifecycleActions(resource, "policy") { actions.push(la) }
+        }
+        var editableRules: Json[] = []
+        var ruleRows: Json[] = []
+        for r in rules {
+            if !r.flag("system") {
+                editableRules.push(Json {
+                    id: r.text("id"),
+                    label: r.text("name") + " (" + r.text("status") + ")"
+                })
+            }
+            prio := r.get("priority").present() ? r.text("priority") : ""
+            ruleRows.push(Json {
+                cells: Json {
+                    priority: prio,
+                    name: r.text("name"),
+                    status: r.text("status")
+                }
+            })
+        }
+        if editableRules.length > 0 {
+            actions.push(makePromptAction("Activate rule…", "activate-rule", "Activate a rule", "ruleId", "Rule", editableRules, false))
+            actions.push(makePromptAction("Deactivate rule…", "deactivate-rule", "Deactivate a rule", "ruleId", "Rule", editableRules, true))
+        }
+
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Policy", fields.text("type")]),
+            sections: [
+                overviewSection(resource, "Policy", resourceTypes),
+                Json {
+                    kind: "section",
+                    title: "Rules (" + rules.length + ")",
+                    children: [
+                        Json {
+                            kind: "table",
+                            columns: [
+                                Json { key: "priority", label: "#", width: "narrow" },
+                                Json { key: "name", label: "Rule" },
+                                Json { key: "status", label: "Status", width: "narrow" }
+                            ],
+                            rows: ruleRows
+                        }
+                    ]
+                }
+            ],
+            logs: Json { defaultTailLines: 100 },
+            headerActions: actions
+        }
+    }
+
+    if rtId == "network-zone" {
+        var actions: Json[] = [refreshAction()]
+        if !fields.flag("system") {
+            for la in lifecycleActions(resource, "zone") { actions.push(la) }
+        }
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Network zone", fields.text("type"), fields.text("usage")]),
+            sections: [overviewSection(resource, "Network zone", resourceTypes)],
+            headerActions: actions
+        }
+    }
+
+    if rtId == "api-token" {
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["API token", fields.text("clientName")]),
+            sections: [overviewSection(resource, "API token", resourceTypes)],
+            headerActions: [refreshAction()]
+        }
+    }
+
+    if rtId == "event-hook" {
+        var actions: Json[] = [refreshAction()]
+        for la in lifecycleActions(resource, "event hook") { actions.push(la) }
+        if fields.text("verificationStatus") != "VERIFIED" {
+            actions.push(makePluginAction("Verify endpoint", "verify", "", "Endpoint verified.", false, false))
+        }
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Event hook", fields.text("uri")]),
+            sections: [overviewSection(resource, "Event hook", resourceTypes)],
+            headerActions: actions
+        }
+    }
+
+    if rtId == "domain" {
+        records := stashedArray(resource, "__dnsRecords__")
+        valSt := fields.text("validationStatus")
+        verified := valSt == "VERIFIED" || valSt == "COMPLETED"
+        var recRows: Json[] = []
+        for r in records {
+            var vals: string[] = []
+            for v in r.rows("values") {
+                s := v.asText()
+                if s != "" { vals.push(s) }
+            }
+            recRows.push(Json {
+                cells: Json {
+                    "type": r.text("recordType"),
+                    name: r.text("fqdn"),
+                    value: join(vals, ", ")
+                }
+            })
+        }
+        var actions: Json[] = [refreshAction()]
+        if !verified {
+            actions.push(makePluginAction("Verify", "verify", "", "Verification started.", false, false))
+        }
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Custom domain", fields.text("certificateSourceType")]),
+            sections: [
+                overviewSection(resource, "Custom domain", resourceTypes),
+                Json {
+                    kind: "section",
+                    title: "DNS records to publish",
+                    children: [
+                        Json {
+                            kind: "table",
+                            columns: [
+                                Json { key: "type", label: "Type", width: "narrow" },
+                                Json { key: "name", label: "Name", mono: true },
+                                Json { key: "value", label: "Value", mono: true }
+                            ],
+                            rows: recRows
+                        }
+                    ]
+                }
+            ],
+            headerActions: actions
+        }
+    }
+
+    if rtId == "trusted-origin" {
+        var actions: Json[] = [refreshAction()]
+        for la in lifecycleActions(resource, "trusted origin") { actions.push(la) }
+        return Json {
+            title,
+            status: dot,
+            subtitle: joinSubtitle(["Trusted origin", fields.text("origin")]),
+            sections: [overviewSection(resource, "Trusted origin", resourceTypes)],
+            headerActions: actions
+        }
+    }
+
+    return Json {
+        title,
+        status: dot,
+        sections: [overviewSection(resource, "Resource", resourceTypes)],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderOktaDetail(resource: Json, orgUrl: string, resourceTypes: Json[]) Json {
+    schema := buildDetail(resource, orgUrl, resourceTypes)
+    return withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), metricsDefaultRangeMs())
+}

@@ -1,0 +1,302 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8 } from "std/bytes"
+import { trim, join, len, substring, endsWith, startsWith, toLower, stripPrefix } from "std/str"
+import { testPattern } from "std/regex"
+import { Dict } from "std/collections"
+import { buildQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+func stripTrailingSlashes(raw: string) string {
+    var out = raw
+    for endsWith(out, "/") {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+export func normalizeBaseUrl(raw: string) Json {
+    var url = trim(raw)
+    if url == "" {
+        return Json {
+            ok: false,
+            url: "",
+            status: 400,
+            error: "vSphere plugin: the vCenter URL is empty"
+        }
+    }
+    if !testPattern("^https?://", "i", url) {
+        url = "https://" + url
+    }
+    url = stripTrailingSlashes(url)
+    lower := toLower(url)
+    if endsWith(lower, "/api") {
+        url = substring(url, 0, len(url) - 4)
+    } else if endsWith(lower, "/rest") {
+        url = substring(url, 0, len(url) - 5)
+    } else if endsWith(lower, "/ui") {
+        url = substring(url, 0, len(url) - 3)
+    } else if endsWith(lower, "/sdk") {
+        url = substring(url, 0, len(url) - 4)
+    }
+    url = stripTrailingSlashes(url)
+    return Json { ok: true, url, status: 200, error: "" }
+}
+
+export func describeVapiError(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        var msgs: Json[] = parsed.rows("messages")
+        if msgs.length == 0 {
+            valObj := parsed.get("value")
+            if valObj.kind() == "object" {
+                msgs = valObj.rows("messages")
+            }
+        }
+        var parts: string[] = []
+        for m in msgs {
+            if m.kind() == "object" {
+                dm := m.text("default_message")
+                if dm != "" { parts.push(dm) }
+            }
+        }
+        errType := parsed.text("error_type") != "" ? parsed.text("error_type") : parsed.text("type")
+        return Json {
+            errorType: errType,
+            message: join(parts, "; ")
+        }
+    }
+    trimmed := trim(body)
+    clipped := len(trimmed) > 400 ? substring(trimmed, 0, 400) : trimmed
+    return Json { errorType: "", message: clipped }
+}
+
+export func decodeBasic(header: string) string {
+    encoded := startsWith(header, "Basic ") ? stripPrefix(header, "Basic ") : header
+    decoded := fromBase64(encoded)
+    return decoded.present() ? decoded.text() : ""
+}
+
+export func rawVsphereHttp(
+    baseUrl: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    method: string,
+    url: string,
+    headers: Json,
+    bodyText: string,
+    hasBody: bool
+) Json {
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(bodyText)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json {
+                ok: false,
+                status: 503,
+                body: "",
+                error: "vCenter is unreachable at " + baseUrl + ": network error. Check the URL, network path (bastion or SSH tunnel for private vCenters) and the CA certificate."
+            }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            body: res.text("body"),
+            error: ""
+        }
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyText).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json {
+            ok: false,
+            status: 503,
+            body: "",
+            error: "vCenter is unreachable at " + baseUrl + ": network error. Check the URL, network path (bastion or SSH tunnel for private vCenters) and the CA certificate."
+        }
+    }
+    decoded := fromBase64(res.text("bodyBase64"))
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        body: decoded.present() ? decoded.text() : "",
+        error: ""
+    }
+}
+
+func vsphereLogin(
+    sessionBox: Dict<string>,
+    baseUrl: string,
+    username: string,
+    password: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    force: bool
+) Json {
+    existing := sessionBox.getOr("token", "")
+    if !force && existing != "" {
+        return Json { ok: true, token: existing, status: 200, errorType: "", error: "" }
+    }
+    basic := utf8(username + ":" + password).base64()
+    res := rawVsphereHttp(
+        baseUrl,
+        caCert,
+        httpService,
+        "POST",
+        baseUrl + "/api/session",
+        Json {
+            Authorization: "Basic " + basic,
+            Accept: "application/json"
+        },
+        "",
+        false
+    )
+    if !res.flag("ok") {
+        sessionBox.remove("token")
+        return Json { ok: false, token: "", status: res.num("status"), errorType: "", error: res.text("error") }
+    }
+    statusCode := res.num("status")
+    rawBody := res.text("body")
+    if statusCode == 401 || statusCode == 403 {
+        sessionBox.remove("token")
+        return Json {
+            ok: false,
+            token: "",
+            status: 401,
+            errorType: "",
+            error: "vCenter rejected the username or password. Use a vCenter SSO user such as svc-infrawrench@vsphere.local."
+        }
+    }
+    if statusCode == 404 {
+        sessionBox.remove("token")
+        return Json {
+            ok: false,
+            token: "",
+            status: 404,
+            errorType: "",
+            error: baseUrl + "/api/session was not found. The vSphere Automation REST API needs vCenter Server 7.0 or later; a standalone ESXi host has no /api endpoint."
+        }
+    }
+    if statusCode < 200 || statusCode >= 300 {
+        sessionBox.remove("token")
+        errInfo := describeVapiError(rawBody)
+        detail := errInfo.text("message") != "" ? errInfo.text("message") : errInfo.text("errorType")
+        return Json {
+            ok: false,
+            token: "",
+            status: statusCode,
+            errorType: errInfo.text("errorType"),
+            error: "vCenter login failed (" + statusCode + "): " + detail
+        }
+    }
+    parsed := readJson(rawBody)
+    if parsed.kind() != "string" {
+        sessionBox.remove("token")
+        return Json {
+            ok: false,
+            token: "",
+            status: 502,
+            errorType: "",
+            error: "vCenter returned an unexpected login response"
+        }
+    }
+    token := parsed.asText()
+    sessionBox.put("token", token)
+    return Json { ok: true, token, status: statusCode, errorType: "", error: "" }
+}
+
+export func vsphereRequest(
+    sessionBox: Dict<string>,
+    baseUrl: string,
+    username: string,
+    password: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    hasBody: bool
+) Json {
+    url := baseUrl + "/api" + path + buildQuery(query)
+    encodedBody := hasBody ? body.encode() : ""
+    var attemptIdx = 0
+    for attemptIdx < 2 {
+        loginRes := vsphereLogin(sessionBox, baseUrl, username, password, caCert, httpService, attemptIdx > 0)
+        if !loginRes.flag("ok") {
+            return Json {
+                ok: false,
+                status: loginRes.num("status"),
+                errorType: loginRes.text("errorType"),
+                error: loginRes.text("error"),
+                body: null
+            }
+        }
+        var headers = Json {
+            "vmware-api-session-id": loginRes.text("token"),
+            Accept: "application/json"
+        }
+        if hasBody {
+            headers = headers.set("Content-Type", jsonValue("application/json"))
+        }
+        res := rawVsphereHttp(baseUrl, caCert, httpService, method, url, headers, encodedBody, hasBody)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                errorType: "",
+                error: res.text("error"),
+                body: null
+            }
+        }
+        statusCode := res.num("status")
+        rawBody := res.text("body")
+        if statusCode == 401 && attemptIdx == 0 {
+            sessionBox.remove("token")
+            attemptIdx = attemptIdx + 1
+            continue
+        }
+        if statusCode < 200 || statusCode >= 300 {
+            errInfo := describeVapiError(rawBody)
+            clippedRaw := len(rawBody) > 200 ? substring(rawBody, 0, 200) : rawBody
+            detail := errInfo.text("message") != "" ? errInfo.text("message") : (errInfo.text("errorType") != "" ? errInfo.text("errorType") : clippedRaw)
+            if statusCode == 403 {
+                return Json {
+                    ok: false,
+                    status: 403,
+                    errorType: errInfo.text("errorType"),
+                    error: "vCenter denied " + method + " " + path + " (403): " + detail + ". The vCenter role assigned to this user lacks the privilege.",
+                    body: null
+                }
+            }
+            return Json {
+                ok: false,
+                status: statusCode,
+                errorType: errInfo.text("errorType"),
+                error: "vCenter API " + statusCode + " for " + method + " " + path + ": " + detail,
+                body: null
+            }
+        }
+        if rawBody == "" {
+            return Json { ok: true, status: statusCode, errorType: "", error: "", body: null }
+        }
+        parsed := readJson(rawBody)
+        if parsed.kind() == "missing" {
+            return Json { ok: true, status: statusCode, errorType: "", error: "", body: rawBody }
+        }
+        return Json { ok: true, status: statusCode, errorType: "", error: "", body: parsed }
+    }
+    return Json {
+        ok: false,
+        status: 401,
+        errorType: "",
+        error: "vCenter session could not be established",
+        body: null
+    }
+}

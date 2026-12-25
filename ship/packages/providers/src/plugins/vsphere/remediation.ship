@@ -1,0 +1,28 @@
+import { trim } from "std/str"
+import { externalIdOf, shellQuote } from "@infrawrench/ship-plugin-base"
+import { vmType } from "./resources"
+
+export func vsphereRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    if resource.text("resourceTypeId") != vmType() { return [] }
+    rawExt := resource.text("externalId")
+    moid := trim(rawExt != "" ? rawExt : externalIdOf(resource.text("id")))
+    if moid == "" { return [] }
+    ref := shellQuote("VirtualMachine:" + moid)
+    return [
+        Json {
+            tool: "govc",
+            command: "govc vm.power -s " + ref,
+            description: "Shut the guest OS down through VMware Tools (the same guest shutdown the schedule uses); the VM then powers off.",
+            destructive: false
+        },
+        Json {
+            tool: "govc",
+            command: "govc vm.power -on " + ref,
+            description: "Power the VM back on.",
+            destructive: false
+        }
+    ]
+}

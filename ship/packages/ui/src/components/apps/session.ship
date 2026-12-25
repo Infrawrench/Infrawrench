@@ -1,0 +1,479 @@
+[cfg(target = "ts")]
+import { JsValue, construct, jsGlobal, jsListener, jsUndefined, jsValue, sync } from "std/js"
+import { Bytes } from "std/bytes"
+import { slice } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { startsWith } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { WorkspaceTab } from "@infrawrench/ship-ui-core/models"
+[cfg(target = "ts")]
+import { Sound } from "@infrawrench/ship-appstream/audio"
+[cfg(target = "ts")]
+import { AppClient, ClientEvents, clientEnded, clientHeard, startClient, tell, windowOf } from "@infrawrench/ship-appstream/client"
+[cfg(target = "ts")]
+import { Picture } from "@infrawrench/ship-appstream/pixels"
+[cfg(target = "ts")]
+import { readable } from "@infrawrench/ship-appstream/wire"
+import { liveTicket } from "../ssh/LiveTerminal"
+import { hostKey, isApps, isAppWindow, tabsOf } from "./model"
+[cfg(target = "ts")]
+import { Screen, paint, pointAs, putAway, putIn, screenFor } from "./screen"
+[cfg(target = "ts")]
+import { Speaker, playSound, setMuted, setPlaying, speaker } from "./speaker"
+import { queryParam } from "std/router"
+
+// The sessions with hosts that run applications, one per host. The tab that
+// lists the applications and those of their windows share it, and it lasts as
+// long as one of them is open.
+
+// How the workspace learns about a window that opened or got a new title.
+export type WindowNews = (session: string, row: Json) => void
+
+[cfg(target = "ts")]
+struct Host {
+    key: string
+    workspace: number
+    target: Json
+    // connecting, starting, ready or error
+    stage: string
+    message: string
+    apps: Json[]
+    // {kind: "pending" or "error", message} about the last launch.
+    notice: Json
+    client: AppClient | null
+    socket: JsValue
+    // Frames from before the connection was up.
+    early: Bytes[]
+    screens: Screen[]
+    // Why each window that is gone went.
+    gone: Json
+    speaker: Speaker
+    news: WindowNews
+    ended: bool
+}
+
+[cfg(target = "ts")]
+struct Shelf {
+    hosts: Host[]
+    // Views to tell about news. One that is gone answers false.
+    watching: (() => bool)[]
+}
+
+[cfg(target = "ts")]
+const shelf = Shelf { hosts: [], watching: [] }
+
+[cfg(target = "ts")]
+func told() void {
+    before := shelf.watching
+    shelf.watching = []
+    for view in before { if view() { shelf.watching.push(view) } }
+}
+
+[cfg(target = "ts")]
+export func watchHosts(view: () => bool) void { shelf.watching.push(view) }
+
+[cfg(target = "ts")]
+func hostAt(key: string) Host | null {
+    for host in shelf.hosts { if host.key == key { return host } }
+    return null
+}
+
+[cfg(target = "ts")]
+func screenAt(host: Host, windowId: number) Screen | null {
+    for screen in host.screens { if screen.windowId == windowId { return screen } }
+    return null
+}
+
+[cfg(target = "ts")]
+func dropScreen(host: Host, windowId: number) void {
+    var rest: Screen[] = []
+    for screen in host.screens { if screen.windowId == windowId { putAway(screen) } else { rest.push(screen) } }
+    host.screens = rest
+}
+
+[cfg(target = "ts")]
+func end(host: Host) void {
+    host.ended = true
+    for screen in host.screens { putAway(screen) }
+    host.screens = []
+    setPlaying(host.speaker, false)
+    match host.client {
+        client: AppClient => clientEnded(client),
+        _ => {},
+    }
+    if host.socket.present() { sync(host.socket.close()) }
+}
+
+// Ends the session with a host. What it runs keeps running there.
+[cfg(target = "ts")]
+export func leaveHost(key: string) void {
+    var rest: Host[] = []
+    for host in shelf.hosts { if host.key == key { end(host) } else { rest.push(host) } }
+    shelf.hosts = rest
+    told()
+}
+
+[cfg(target = "ts")]
+func failed(host: Host, message: string) void {
+    host.stage = "error"
+    host.message = message
+    told()
+}
+
+// Best effort: a browser only allows it for the page being used, and the
+// application copies when it likes.
+[cfg(target = "ts")]
+func copied(mimeType: string, data: Bytes) void {
+    text := readable(data)
+    clipboard := jsGlobal("navigator").get("clipboard")
+    if !startsWith(mimeType, "text/plain") || text == "" || !clipboard.present() { return }
+    ignored := jsListener((_args: JsValue[]) => {}, () => {})
+    writing := sync(clipboard.writeText(text))
+    sync(writing.catch(ignored))
+}
+
+[cfg(target = "ts")]
+func painted(host: Host, windowId: number, picture: Picture) void {
+    match screenAt(host, windowId) {
+        screen: Screen => paint(screen, picture),
+        _ => {},
+    }
+}
+
+[cfg(target = "ts")]
+func eventsOf(host: Host) ClientEvents {
+    return ClientEvents {
+        send: (data: Bytes) => {
+            if host.ended { return }
+            if host.socket.num("readyState") == 1 { sync(host.socket.send(data)) } else { host.early.push(data) }
+        },
+        hangUp: () => { sync(host.socket.close()) },
+        ready: () => {
+            host.stage = "ready"
+            host.message = ""
+            told()
+        },
+        apps: (found: Json[], _complete: bool) => {
+            host.apps = found
+            told()
+        },
+        window: (row: Json) => {
+            if !row.get("parentWindowId").present() {
+                host.notice = jsonValue(null)
+                host.news(sessionOf(host), row)
+            }
+            told()
+        },
+        gone: (windowId: number, reason: string) => {
+            dropScreen(host, windowId)
+            host.gone = host.gone.set("" + windowId, reason == "" ? "closed" : reason)
+            told()
+        },
+        picture: (windowId: number, picture: Picture) => { painted(host, windowId, picture) },
+        cursor: (windowId: number, shape: string) => {
+            match screenAt(host, windowId) {
+                screen: Screen => pointAs(screen, shape),
+                _ => {},
+            }
+        },
+        clipboard: copied,
+        sound: (sound: Sound) => { playSound(host.speaker, sound) },
+        launched: (fine: bool, message: string) => {
+            if fine { return }
+            host.notice = Json { kind: "error", message: message == "" ? "The host could not start that application." : message }
+            told()
+        },
+        problem: (message: string) => { failed(host, message) }
+    }
+}
+
+[cfg(target = "ts")]
+func sessionOf(host: Host) string {
+    return match host.client {
+        client: AppClient => client.sessionId,
+        _ => "",
+    }
+}
+
+[cfg(target = "ts")]
+func say(host: Host, message: Json) void {
+    match host.client {
+        client: AppClient => tell(client, message),
+        _ => {},
+    }
+}
+
+// What this browser can draw and play. A newer kind of picture would be of no
+// use: nothing here could show it.
+[cfg(target = "ts")]
+func abilities() Json {
+    return Json { vp9: false, webp: false, zstd: true, jpeg: jsGlobal("createImageBitmap").callable(), delta: true, audio: jsGlobal("AudioContext").callable(), maxFrameBytes: 16777216 }
+}
+
+[cfg(target = "ts")]
+func dial(host: Host, org: string, token: string) void {
+    grant := readJson(liveTicket(org, token))
+    if host.ended { return }
+    if grant.text("token") == "" { return failed(host, grant.text("error") == "" ? "Could not authorize this session." : grant.text("error")) }
+    var url = "ws" + cloudBaseUrl().slice(4) + "/api/apps?token=" + encodeUrlComponent(grant.text("token"))
+    for pair in [["account", "accountId"], ["resource", "resourceId"], ["key", "sshKeyId"], ["host", "host"], ["user", "username"]] { url = url + "&" + pair[0] + "=" + encodeUrlComponent(host.target.text(pair[1])) }
+    socket := construct(jsGlobal("WebSocket")(url))
+    if socket.failed() { return failed(host, "could not reach the app server") }
+    sync(jsGlobal("Reflect").set(socket, "binaryType", "arraybuffer"))
+    host.socket = socket
+    broken := () => { failed(host, "could not read what the host sent") }
+    on := (name: string, handle: (event: JsValue) => void) => { sync(socket.addEventListener(name, jsListener((args: JsValue[]) => { if !host.ended { handle(args[0]) } }, broken))) }
+    ratio := jsGlobal("devicePixelRatio").asNum()
+    client := startClient(eventsOf(host), abilities(), ratio > 0 ? ratio : 1)
+    host.client = client
+    tell(client, Json { "type": "listApps", refresh: false })
+    on("open", (_event: JsValue) => {
+        // From here on the wait is for the host.
+        host.stage = "starting"
+        waiting := host.early
+        host.early = []
+        for data in waiting { sync(socket.send(data)) }
+        told()
+    })
+    on("message", (event: JsValue) => { clientHeard(client, construct(jsGlobal("Uint8Array")(event.get("data"))).bytes()) })
+    on("close", (event: JsValue) => {
+        clientEnded(client)
+        setPlaying(host.speaker, false)
+        // What the host said before it hung up is worth more.
+        if host.stage != "error" { return failed(host, event.text("reason") == "" ? "the connection closed" : event.text("reason")) }
+        told()
+    })
+    on("error", (_event: JsValue) => { if host.stage != "error" { failed(host, "could not reach the app server") } })
+}
+
+// Starts a session with `target`: {accountId, resourceId, sshKeyId, host,
+// username}. Every view of it comes from `hostView`.
+[cfg(target = "ts")]
+export func joinHost(org: string, token: string, workspace: number, key: string, target: Json, news: WindowNews) void {
+    leaveHost(key)
+    var early: Bytes[] = []
+    var screens: Screen[] = []
+    var apps: Json[] = []
+    host := Host {
+        key, workspace, target, stage: "connecting", message: "", apps, notice: jsonValue(null), client: null, socket: jsUndefined(), early, screens, gone: Json {},
+        speaker: speaker((_on: bool) => {}), news, ended: false
+    }
+    host.speaker = speaker((on: bool) => { if hasSound(host) { say(host, Json { "type": "setAudio", enabled: on }) } })
+    shelf.hosts.push(host)
+    _dialing := spawn dial(host, org, token)
+}
+
+// A host that never spoke of sound would take this for an error.
+[cfg(target = "ts")]
+func hasSound(host: Host) bool {
+    return match host.client {
+        client: AppClient => client.hasSound,
+        _ => false,
+    }
+}
+
+[cfg(target = "ts")]
+func isOver(host: Host) bool {
+    return match host.client {
+        client: AppClient => client.closed,
+        _ => true,
+    }
+}
+
+// Everything the launcher shows, or null without a session. `_news` is only
+// there to have it read again.
+[cfg(target = "ts")]
+export func hostView(key: string, _news: number) Json {
+    return match hostAt(key) {
+        host: Host => launcherView(host),
+        _ => jsonValue(null),
+    }
+}
+
+[cfg(target = "ts")]
+func rowsOf(host: Host) Json[] {
+    return match host.client {
+        client: AppClient => client.windows,
+        _ => [],
+    }
+}
+
+[cfg(target = "ts")]
+func launcherView(host: Host) Json {
+    var running: Json[] = []
+    if !isOver(host) { for row in rowsOf(host) { if !row.get("parentWindowId").present() { running.push(row) } } }
+    return Json { stage: host.stage, message: host.message, session: sessionOf(host), apps: host.apps, notice: host.notice, running, target: host.target }
+}
+
+// One window: {state: "live", "closed", "crashed" or "away", painted, problem,
+// width, height, sound, muted, dialogs}. "away" is without its session.
+[cfg(target = "ts")]
+export func windowView(key: string, session: string, windowId: number, _news: number) Json {
+    return match hostAt(key) {
+        host: Host => liveView(host, session, windowId),
+        _ => Json { state: "away" },
+    }
+}
+
+[cfg(target = "ts")]
+func liveView(host: Host, session: string, windowId: number) Json {
+    if session != sessionOf(host) || isOver(host) { return Json { state: "away" } }
+    why := host.gone.text("" + windowId)
+    if why != "" { return Json { state: why == "crashed" ? why : "closed" } }
+    var here = false
+    var width = 0
+    var height = 0
+    var dialogs: number[] = []
+    for row in rowsOf(host) {
+        if row.num("windowId") == windowId {
+            here = true
+            width = row.num("width")
+            height = row.num("height")
+        }
+        if row.get("parentWindowId").present() && row.num("parentWindowId") == windowId { dialogs.push(row.num("windowId")) }
+    }
+    if !here { return Json { state: "away" } }
+    view := Json { state: "live", width, height, sound: hasSound(host), muted: host.speaker.muted, dialogs }
+    ratio := jsGlobal("devicePixelRatio").asNum()
+    scale := ratio > 0 ? ratio : 1
+    return match screenAt(host, windowId) {
+        screen: Screen => view.merge(Json { painted: screen.painted, problem: host.stage == "error" ? host.message : screen.problem, width: (screen.width > 0 ? screen.width : width) / scale, height: (screen.height > 0 ? screen.height : height) / scale }),
+        _ => view.merge(Json { width: width / scale, height: height / scale }),
+    }
+}
+
+[cfg(target = "ts")]
+export func launch(key: string, name: string, what: Json) void {
+    match hostAt(key) {
+        host: Host => {
+            host.notice = Json { kind: "pending", message: "Starting " + name + "…" }
+            say(host, Json { "type": "launch" }.merge(what))
+            told()
+        },
+        _ => {},
+    }
+}
+
+[cfg(target = "ts")]
+export func tellHost(key: string, message: Json) void {
+    match hostAt(key) {
+        host: Host => say(host, message),
+        _ => {},
+    }
+}
+
+[cfg(target = "ts")]
+export func muteHost(key: string, muted: bool) void {
+    match hostAt(key) {
+        host: Host => setMuted(host.speaker, muted),
+        _ => {},
+    }
+    told()
+}
+
+// Shows a window in the element called `box`.
+[cfg(target = "ts")]
+export func showWindow(key: string, windowId: number, box: string) void {
+    match hostAt(key) {
+        host: Host => showOn(host, windowId, box),
+        _ => {},
+    }
+}
+
+[cfg(target = "ts")]
+func showOn(host: Host, windowId: number, box: string) void {
+    match host.client {
+        client: AppClient => {
+            row := windowOf(client, windowId)
+            if row.present() && !client.closed {
+                if screenAt(host, windowId) == null { host.screens.push(screenFor(client, row, told)) }
+                match screenAt(host, windowId) {
+                    screen: Screen => putIn(screen, box),
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+// Ends the sessions no tab is about any more, or of another workspace.
+[cfg(target = "ts")]
+export func keepHosts(tabs: WorkspaceTab[], workspace: number) void {
+    // Leaving one changes the list.
+    var hosts: Host[] = slice(shelf.hosts, 0, shelf.hosts.length)
+    for host in hosts {
+        mine := tabsOf(tabs, host.key)
+        if mine.length == 0 || host.workspace != workspace {
+            leaveHost(host.key)
+            continue
+        }
+        var windows = 0
+        for tab in mine { if isAppWindow(tab.path) { windows = windows + 1 } }
+        setPlaying(host.speaker, windows > 0)
+        var screens: Screen[] = slice(host.screens, 0, host.screens.length)
+        for screen in screens {
+            var open = screen.dialog
+            for tab in mine { if queryParam(tab.path, "window") == "" + screen.windowId { open = true } }
+            if !open { dropScreen(host, screen.windowId) }
+        }
+    }
+}
+
+[cfg(target = "ts")]
+export func windowIcon(path: string) string {
+    if !isAppWindow(path) { return "" }
+    return match hostAt(hostKey(path)) {
+        host: Host => iconOf(host, queryParam(path, "window")),
+        _ => "",
+    }
+}
+
+[cfg(target = "ts")]
+func iconOf(host: Host, windowId: string) string {
+    for row in rowsOf(host) { if "" + row.num("windowId") == windowId { return row.text("icon") } }
+    return ""
+}
+
+// Whether this build can show an application's window at all.
+[cfg(target = "ts")]
+export func canShowWindows() bool { return jsGlobal("document").present() && jsGlobal("WebSocket").callable() }
+
+// The desktop app has nothing to draw pictures on, so it never has a session.
+
+[cfg(not(target = "ts"))]
+export func canShowWindows() bool { return false }
+
+[cfg(not(target = "ts"))]
+export func watchHosts(_view: () => bool) void {}
+
+[cfg(not(target = "ts"))]
+export func leaveHost(_key: string) void {}
+
+[cfg(not(target = "ts"))]
+export func joinHost(_org: string, _token: string, _workspace: number, _key: string, _target: Json, _news: WindowNews) void {}
+
+[cfg(not(target = "ts"))]
+export func hostView(_key: string, _news: number) Json { return jsonValue(null) }
+
+[cfg(not(target = "ts"))]
+export func windowView(_key: string, _session: string, _windowId: number, _news: number) Json { return Json { state: "away" } }
+
+[cfg(not(target = "ts"))]
+export func launch(_key: string, _name: string, _what: Json) void {}
+
+[cfg(not(target = "ts"))]
+export func tellHost(_key: string, _message: Json) void {}
+
+[cfg(not(target = "ts"))]
+export func muteHost(_key: string, _muted: bool) void {}
+
+[cfg(not(target = "ts"))]
+export func showWindow(_key: string, _windowId: number, _box: string) void {}
+
+[cfg(not(target = "ts"))]
+export func keepHosts(_tabs: WorkspaceTab[], _workspace: number) void {}
+
+[cfg(not(target = "ts"))]
+export func windowIcon(_path: string) string { return "" }

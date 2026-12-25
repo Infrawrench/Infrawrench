@@ -1,0 +1,14 @@
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func mapIncidentIoComponent(name: string) Json {
+    providerWide := ["API", "Dashboard", "Alert ingestion, processing and paging"]
+    if includes(providerWide, name) {
+        return Json { services: [name], providerWide: true }
+    }
+    return Json { services: [name] }
+}
+
+export func parseIncidentIoStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, "https://status.incident.io", mapIncidentIoComponent)
+}

@@ -1,0 +1,1228 @@
+import { join, len, split, substring, toLower, toUpper, trim } from "std/str"
+import { round, fixed, finite, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+import {
+    tAccount, tProject, tService, tJob, tAddon, tSecretGroup,
+    tVolume, tPipeline, tDomain, tSubdomain, tCluster,
+    formatStamp, formatStampStr
+} from "./types"
+
+export func consoleUrl() string { return "https://app.northflank.com" }
+
+export func enrichPlans() string { return "__plans" }
+export func enrichBuilds() string { return "__builds" }
+export func enrichDeployments() string { return "__deployments" }
+export func enrichEnvKeys() string { return "__envKeys" }
+export func enrichPorts() string { return "__ports" }
+export func enrichRuns() string { return "__runs" }
+export func enrichBackups() string { return "__backups" }
+export func enrichUpgrades() string { return "__upgrades" }
+export func enrichInvoices() string { return "__invoices" }
+export func enrichUsage() string { return "__usage" }
+export func enrichServices() string { return "__services" }
+export func enrichPortTargets() string { return "__portTargets" }
+export func enrichReleaseRuns() string { return "__releaseRuns" }
+export func enrichNodes() string { return "__nodes" }
+export func enrichPools() string { return "__pools" }
+export func enrichPipelineObjects() string { return "__pipelineObjects" }
+
+func enriched(resource: Json, key: string) Json {
+    outs := resource.get("resolvedOutputs")
+    if outs.kind() != "object" { return jsonValue(null) }
+    raw := outs.text(key)
+    if raw == "" { return jsonValue(null) }
+    return readJson(raw)
+}
+
+func strField(resource: Json, key: string) string {
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() { return "" }
+    return val.asText()
+}
+
+// Returns Json boolean or null when absent
+func boolField(resource: Json, key: string) Json {
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return jsonValue(null) }
+    val := fields.get(key)
+    if !val.present() { return jsonValue(null) }
+    if val.kind() == "string" && val.asText() == "" { return jsonValue(null) }
+    return jsonValue(val.kind() == "boolean" ? val.asBool() : val.asText() == "true")
+}
+
+export func nfStatus(raw: string) string {
+    s := toLower(raw)
+    if s == "" { return "unknown" }
+    if includes(["running", "completed", "success", "verified", "active", "healthy", "ready"], s) {
+        return "healthy"
+    }
+    if includes(["paused", "build"], s) {
+        return "info"
+    }
+    if testPattern("fail|error|crash|unschedulable|aborted", "", s) {
+        return "error"
+    }
+    if testPattern("delet", "", s) {
+        return "degraded"
+    }
+    if testPattern("pending|deploy|progress|alloc|scaling|upgrading|resetting|backup|restore|building|queued|starting|creating|provision", "", s) {
+        return "provisioning"
+    }
+    return "info"
+}
+
+func kvNode(pairs: Json[]) Json {
+    var items: Json[] = []
+    for p in pairs {
+        k := p.text("k")
+        v := p.get("v")
+        if !v.present() { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        valStr := v.kind() == "boolean" ? (v.asBool() ? "Yes" : "No") : v.asText()
+        items.push(Json { key: k, value: valStr })
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvStr(k: string, v: string) Json {
+    return Json { k, v }
+}
+
+func kvJson(k: string, v: Json) Json {
+    return Json { k, v }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func textNode(content: string, variant: string) Json {
+    return Json { kind: "text", content, variant }
+}
+
+func tableNode(columns: Json[], rows: Json[]) Json {
+    var wrappedRows: Json[] = []
+    for cells in rows {
+        wrappedRows.push(Json { cells })
+    }
+    return Json { kind: "table", columns, rows: wrappedRows }
+}
+
+func colDef(key: string, label: string) Json {
+    return Json { key, label }
+}
+
+func actionNode(label: string, actionObj: Json, variant: string) Json {
+    var node = Json { kind: "action", label, action: actionObj }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func pluginAction(label: string, actionId: string, opts: Json) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if opts.text("confirm") != "" { act = act.set("confirmMessage", jsonValue(opts.text("confirm"))) }
+    if opts.text("success") != "" { act = act.set("successMessage", jsonValue(opts.text("success"))) }
+    if opts.flag("destructive") { act = act.set("destructive", jsonValue(true)) }
+    variant := opts.flag("danger") ? "danger" : ""
+    return actionNode(label, act, variant)
+}
+
+func promptAction(
+    label: string,
+    command: string,
+    title: string,
+    description: string,
+    fields: Json[],
+    submitLabel: string,
+    opts: Json
+) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        description,
+        fields,
+        submitLabel
+    }
+    if opts.flag("danger") { act = act.set("danger", jsonValue(true)) }
+    if opts.flag("blocked") {
+        act = act.set("blocked", jsonValue(true)).set("descriptionVariant", jsonValue("error"))
+    }
+    variant := opts.flag("danger") ? "danger" : ""
+    return actionNode(label, act, variant)
+}
+
+func refreshAction() Json {
+    return actionNode("Refresh", Json { "type": "refresh-resource" }, "")
+}
+
+func openConsoleAction() Json {
+    return actionNode("Open in Northflank", Json { "type": "open-url", url: consoleUrl() }, "")
+}
+
+func formatMb(raw: string) string {
+    if raw == "" { return "" }
+    n := parseNumber(raw)
+    if !finite(n) { return "" }
+    if n >= 1024 {
+        gb := round((n / 1024) * 10) / 10
+        return "" + gb + " GB"
+    }
+    return "" + n + " MB"
+}
+
+func planField(resource: Json, key: string) Json {
+    plans := enriched(resource, enrichPlans()).list()
+    current := strField(resource, key)
+    if plans.length > 0 {
+        var f = Json {
+            key: "deploymentPlan",
+            label: "Compute plan",
+            kind: "select",
+            required: false,
+            options: plans
+        }
+        if current != "" { f = f.set("defaultValue", jsonValue(current)) }
+        return f
+    }
+    var f = Json {
+        key: "deploymentPlan",
+        label: "Compute plan",
+        kind: "text",
+        required: false,
+        placeholder: "nf-compute-20"
+    }
+    if current != "" { f = f.set("defaultValue", jsonValue(current)) }
+    return f
+}
+
+func envActions(kind: string) Json[] {
+    return [
+        promptAction(
+            "Set variables",
+            "set-env",
+            "Set runtime variables",
+            "Adds or overwrites runtime environment variables on this " + kind + ", one KEY=value per line. Variables not listed are left as they are. The " + kind + " restarts to pick them up.",
+            [
+                Json {
+                    key: "variables",
+                    label: "Variables",
+                    kind: "text",
+                    multiline: true,
+                    required: true,
+                    placeholder: "LOG_LEVEL=info\nFEATURE_FLAG=on"
+                }
+            ],
+            "Save variables",
+            Json {}
+        ),
+        promptAction(
+            "Remove variables",
+            "unset-env",
+            "Remove runtime variables",
+            "Deletes the named runtime variables from this " + kind + ". Variables inherited from secret groups are not affected.",
+            [
+                Json { key: "keys", label: "Variable names", kind: "string-list", required: true }
+            ],
+            "Remove",
+            Json { danger: true }
+        )
+    ]
+}
+
+func envSection(resource: Json) Json {
+    keysVal := enriched(resource, enrichEnvKeys())
+    if keysVal.kind() != "array" { return jsonValue(null) }
+    var keys: string[] = []
+    for k in keysVal.list() { keys.push(k.asText()) }
+    node := keys.length > 0 ?
+        textNode(join(keys, ", "), "mono") :
+        textNode("No runtime variables are set on the resource itself.", "muted")
+    return sectionNode("Runtime variables", [node])
+}
+
+func renderAccount(resource: Json) Json {
+    expires := formatStampStr(strField(resource, "tokenExpiresAt"))
+    var sections: Json[] = [
+        sectionNode("API token", [
+            kvNode([
+                kvStr("Scope", strField(resource, "entityType")),
+                kvStr("Team / organisation", strField(resource, "entityId")),
+                kvStr("Acting for team", strField(resource, "teamId")),
+                kvStr("Token", strField(resource, "tokenName")),
+                kvStr("API role", strField(resource, "roleName")),
+                kvStr("Created by", strField(resource, "creatorEmail")),
+                kvStr("Created", formatStampStr(strField(resource, "tokenCreatedAt"))),
+                kvStr("Expires", expires != "" ? expires : "Never")
+            ])
+        ])
+    ]
+
+    usage := enriched(resource, enrichUsage())
+    if usage.kind() == "object" {
+        cur := toUpper(usage.text("currency") != "" ? usage.text("currency") : "USD")
+        var items: Json[] = []
+        if usage.get("total").kind() == "number" {
+            items.push(kvStr("Total", fixed(usage.num("total"), 2) + " " + cur))
+        }
+        for part in usage.rows("parts") {
+            pList := part.list()
+            if pList.length >= 2 {
+                items.push(kvStr(pList[0].asText(), fixed(pList[1].asNum(), 2) + " " + cur))
+            }
+        }
+        sections.push(sectionNode("This month so far", [kvNode(items)]))
+    }
+
+    invoices := enriched(resource, enrichInvoices()).list()
+    if invoices.length > 0 {
+        var invRows: Json[] = []
+        for inv in invoices {
+            startStr := formatStamp(inv.get("start"))
+            endStr := formatStamp(inv.get("end"))
+            startDate := len(startStr) >= 10 ? substring(startStr, 0, 10) : startStr
+            endDate := len(endStr) >= 10 ? substring(endStr, 0, 10) : endStr
+            cur := toUpper(inv.text("currency") != "" ? inv.text("currency") : "USD")
+            totalStr := inv.get("total").kind() == "number" ? fixed(inv.num("total"), 2) + " " + cur : ""
+            invRows.push(Json {
+                period: startDate + " to " + endDate,
+                status: inv.text("status"),
+                total: totalStr
+            })
+        }
+        sections.push(sectionNode("Invoices", [
+            tableNode(
+                [colDef("period", "Period"), colDef("status", "Status"), colDef("total", "Total")],
+                invRows
+            )
+        ]))
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Northflank", strField(resource, "entityType")]),
+        sections,
+        headerActions: [refreshAction(), openConsoleAction()]
+    }
+}
+
+func renderProject(resource: Json) Json {
+    region := strField(resource, "region")
+    clusterName := strField(resource, "clusterName")
+    loc := region != "" ? region : (clusterName != "" ? "BYOC " + clusterName : "")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Project", loc]),
+        sections: [
+            sectionNode("Project", [
+                kvNode([
+                    kvStr("ID", resource.text("externalId")),
+                    kvStr("Description", strField(resource, "description")),
+                    kvStr("Region", region),
+                    kvStr("Cluster", clusterName != "" ? clusterName : strField(resource, "clusterId")),
+                    kvStr("Services", strField(resource, "serviceCount")),
+                    kvStr("Jobs", strField(resource, "jobCount")),
+                    kvStr("Addons", strField(resource, "addonCount")),
+                    kvStr("Created", formatStampStr(strField(resource, "createdAt")))
+                ])
+            ])
+        ],
+        headerActions: [refreshAction(), openConsoleAction()]
+    }
+}
+
+func renderService(resource: Json) Json {
+    svcType := strField(resource, "serviceType")
+    state := strField(resource, "state")
+    var sections: Json[] = [
+        sectionNode("Service", [
+            kvNode([
+                kvStr("Type", svcType),
+                kvStr("State", state),
+                kvStr("Deployment", strField(resource, "deploymentStatus")),
+                kvStr("Last build", strField(resource, "buildStatus")),
+                kvStr("Instances", strField(resource, "instances")),
+                kvStr("Compute plan", strField(resource, "deploymentPlan")),
+                kvStr("Build plan", strField(resource, "buildPlan")),
+                kvStr("Image", strField(resource, "image")),
+                kvStr("Repository", strField(resource, "repository")),
+                kvStr("Branch", strField(resource, "branch")),
+                kvStr("Deploys from", strField(resource, "buildServiceId")),
+                kvJson("CI disabled", boolField(resource, "disabledCI")),
+                kvJson("CD disabled", boolField(resource, "disabledCD")),
+                kvStr("Tags", strField(resource, "tags")),
+                kvStr("Created", formatStampStr(strField(resource, "createdAt")))
+            ])
+        ])
+    ]
+
+    ports := enriched(resource, enrichPorts()).list()
+    if ports.length > 0 {
+        var portRows: Json[] = []
+        for p in ports {
+            var addrParts: string[] = []
+            if p.text("dns") != "" { addrParts.push(p.text("dns")) }
+            if p.text("domains") != "" { addrParts.push(p.text("domains")) }
+            portRows.push(Json {
+                name: p.text("name"),
+                port: p.get("internalPort").present() ? p.get("internalPort").asText() : "",
+                protocol: p.text("protocol"),
+                exposure: p.flag("public") ? "Public" : "Private",
+                address: join(addrParts, ", ")
+            })
+        }
+        sections.push(sectionNode("Ports", [
+            tableNode(
+                [
+                    colDef("name", "Name"),
+                    colDef("port", "Port"),
+                    colDef("protocol", "Protocol"),
+                    colDef("exposure", "Exposure"),
+                    colDef("address", "Address")
+                ],
+                portRows
+            )
+        ]))
+    } else if strField(resource, "publicUrls") != "" {
+        sections.push(sectionNode("Public URLs", [textNode(strField(resource, "publicUrls"), "mono")]))
+    }
+
+    builds := enriched(resource, enrichBuilds()).list()
+    if builds.length > 0 {
+        sections.push(sectionNode("Recent builds", [
+            tableNode(
+                [
+                    colDef("created", "Started"),
+                    colDef("status", "Status"),
+                    colDef("branch", "Branch"),
+                    colDef("sha", "Commit")
+                ],
+                builds
+            )
+        ]))
+    }
+
+    deployments := enriched(resource, enrichDeployments()).list()
+    if deployments.length > 0 {
+        sections.push(sectionNode("Recent deployments", [
+            tableNode(
+                [
+                    colDef("created", "Created"),
+                    colDef("active", "Serving"),
+                    colDef("image", "Image"),
+                    colDef("commit", "Commit")
+                ],
+                deployments
+            )
+        ]))
+    }
+
+    envSec := envSection(resource)
+    if envSec.present() { sections.push(envSec) }
+
+    var headerActions: Json[] = [refreshAction()]
+    if svcType != "build" {
+        headerActions.push(pluginAction("Restart", "restart", Json { confirm: "Restart every instance of this service?" }))
+        if state == "paused" {
+            headerActions.push(pluginAction("Resume", "resume", Json { success: "Resuming." }))
+        } else {
+            headerActions.push(pluginAction("Pause", "pause", Json {
+                confirm: "Pause this service? It scales to zero instances and stops serving traffic."
+            }))
+        }
+        var instField = Json {
+            key: "instances",
+            label: "Instances",
+            kind: "number",
+            required: false,
+            minValue: 0
+        }
+        if strField(resource, "instances") != "" {
+            instField = instField.set("defaultValue", jsonValue(strField(resource, "instances")))
+        }
+        headerActions.push(promptAction(
+            "Scale",
+            "scale",
+            "Scale service",
+            "Changes the instance count and compute plan. 0 instances pauses the service.",
+            [instField, planField(resource, "deploymentPlan")],
+            "Scale",
+            Json {}
+        ))
+    }
+
+    if svcType == "combined" || svcType == "build" {
+        var buildFields: Json[] = []
+        if svcType == "build" {
+            var brField = Json {
+                key: "branch",
+                label: "Branch",
+                kind: "text",
+                required: false,
+                placeholder: "main"
+            }
+            if strField(resource, "branch") != "" {
+                brField = brField.set("defaultValue", jsonValue(strField(resource, "branch")))
+            }
+            buildFields.push(brField)
+        }
+        buildFields.push(Json { key: "sha", label: "Commit SHA (optional)", kind: "text", required: false })
+        buildDesc := svcType == "build" ?
+            "Builds the latest commit of a branch, or a specific commit." :
+            "Builds the latest commit of the service's branch, or a specific commit, and deploys it."
+        headerActions.push(promptAction("Start build", "build", "Start a build", buildDesc, buildFields, "Build", Json {}))
+        headerActions.push(pluginAction("Clear build cache", "clear-build-cache", Json {
+            confirm: "Clear the build cache? The next build starts from scratch."
+        }))
+    }
+
+    if svcType == "deployment" {
+        var imgField = Json {
+            key: "imagePath",
+            label: "Image",
+            kind: "text",
+            required: true,
+            placeholder: "nginx:1.27 or ghcr.io/org/app:tag"
+        }
+        if strField(resource, "image") != "" {
+            imgField = imgField.set("defaultValue", jsonValue(strField(resource, "image")))
+        }
+        headerActions.push(promptAction(
+            "Deploy image",
+            "deploy-image",
+            "Deploy an image",
+            "Points the service at a container image and rolls it out. Leave the credentials empty for public images.",
+            [imgField],
+            "Deploy",
+            Json {}
+        ))
+        if strField(resource, "buildServiceId") != "" {
+            headerActions.push(pluginAction("Deploy latest build", "deploy-latest", Json {
+                confirm: "Deploy the latest build of the linked build service and branch?"
+            }))
+        }
+    }
+
+    if svcType != "build" {
+        for act in envActions("service") { headerActions.push(act) }
+    }
+    headerActions.push(openConsoleAction())
+
+    subType := svcType != "" ? svcType : "service"
+    statusInput := state != "" ? state : strField(resource, "buildStatus")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([subType + " service", strField(resource, "projectId")]),
+        status: Json { kind: "status-dot", status: nfStatus(statusInput), label: state },
+        sections,
+        headerActions,
+        logs: Json { defaultTailLines: 200 }
+    }
+}
+
+func renderJob(resource: Json) Json {
+    isCron := strField(resource, "jobType") == "cron"
+    suspVal := boolField(resource, "suspended")
+    suspended := suspVal.kind() == "boolean" && suspVal.asBool()
+    deadlineStr := strField(resource, "activeDeadlineSeconds")
+    var sections: Json[] = [
+        sectionNode("Job", [
+            kvNode([
+                kvStr("Type", strField(resource, "jobType")),
+                kvStr("Schedule", strField(resource, "schedule")),
+                kvJson("Schedule suspended", isCron ? jsonValue(suspended) : jsonValue(null)),
+                kvStr("Concurrency", strField(resource, "concurrencyPolicy")),
+                kvStr("Retries", strField(resource, "backoffLimit")),
+                kvStr("Timeout", deadlineStr != "" ? deadlineStr + " s" : ""),
+                kvStr("Compute plan", strField(resource, "deploymentPlan")),
+                kvStr("Image", strField(resource, "image")),
+                kvStr("Repository", strField(resource, "repository")),
+                kvStr("Branch", strField(resource, "branch")),
+                kvStr("Tags", strField(resource, "tags")),
+                kvStr("Created", formatStampStr(strField(resource, "createdAt")))
+            ])
+        ])
+    ]
+
+    runs := enriched(resource, enrichRuns()).list()
+    if runs.length > 0 {
+        sections.push(sectionNode("Recent runs", [
+            tableNode(
+                [
+                    colDef("name", "Run"),
+                    colDef("status", "Status"),
+                    colDef("started", "Started"),
+                    colDef("concluded", "Finished")
+                ],
+                runs
+            )
+        ]))
+    }
+    envSec := envSection(resource)
+    if envSec.present() { sections.push(envSec) }
+
+    lastStatus := runs.length > 0 ? runs[0].text("status") : ""
+    var headerActions: Json[] = [
+        refreshAction(),
+        pluginAction("Run now", "run", Json { success: "Run started." })
+    ]
+    if isCron {
+        if suspended {
+            headerActions.push(pluginAction("Resume schedule", "unsuspend", Json { success: "Schedule resumed." }))
+        } else {
+            headerActions.push(pluginAction("Suspend schedule", "suspend", Json {
+                confirm: "Stop scheduling new runs? Runs already going finish normally."
+            }))
+        }
+    }
+    if strField(resource, "repository") != "" {
+        headerActions.push(promptAction(
+            "Start build",
+            "build",
+            "Start a build",
+            "Builds the latest commit of the job's branch, or a specific commit.",
+            [Json { key: "sha", label: "Commit SHA (optional)", kind: "text", required: false }],
+            "Build",
+            Json {}
+        ))
+    }
+    headerActions.push(promptAction(
+        "Change plan",
+        "scale",
+        "Change compute plan",
+        "The plan each run of this job gets.",
+        [planField(resource, "deploymentPlan")],
+        "Save",
+        Json {}
+    ))
+    for act in envActions("job") { headerActions.push(act) }
+    headerActions.push(openConsoleAction())
+
+    dotStatus := suspended ? "info" : (lastStatus != "" ? nfStatus(lastStatus) : "unknown")
+    dotLabel := suspended ? "suspended" : toLower(lastStatus)
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([strField(resource, "jobType") + " job", strField(resource, "schedule")]),
+        status: Json { kind: "status-dot", status: dotStatus, label: dotLabel },
+        sections,
+        headerActions,
+        logs: Json { defaultTailLines: 200 }
+    }
+}
+
+func renderAddon(resource: Json) Json {
+    status := strField(resource, "status")
+    extAccess := boolField(resource, "externalAccessEnabled")
+    isExternal := extAccess.kind() == "boolean" && extAccess.asBool()
+
+    var netChildren: Json[] = [
+        kvNode([
+            kvJson("TLS", boolField(resource, "tlsEnabled")),
+            kvJson("Public access", extAccess)
+        ])
+    ]
+    if !isExternal {
+        netChildren.push(textNode(
+            "Only workloads inside Northflank can connect. Turn on TLS and public access with Edit to open the database consoles here.",
+            "muted"
+        ))
+    }
+
+    var sections: Json[] = []
+    lifecycle := strField(resource, "lifecycleStatus")
+    if lifecycle != "" && lifecycle != "active" {
+        sections.push(sectionNode("Version support", [
+            textNode("Version " + strField(resource, "version") + " is " + lifecycle + ". Upgrade it with Upgrade version.", "body")
+        ]))
+    }
+
+    sections.push(sectionNode("Addon", [
+        kvNode([
+            kvStr("Type", strField(resource, "addonType")),
+            kvStr("Version", strField(resource, "version")),
+            kvStr("Version support", lifecycle),
+            kvStr("Status", status),
+            kvStr("Compute plan", strField(resource, "deploymentPlan")),
+            kvStr("Replicas", strField(resource, "replicas")),
+            kvStr("Storage", formatMb(strField(resource, "storageMb"))),
+            kvStr("Storage class", strField(resource, "storageClass")),
+            kvStr("Region", strField(resource, "region")),
+            kvStr("Tags", strField(resource, "tags")),
+            kvStr("Created", formatStampStr(strField(resource, "createdAt")))
+        ])
+    ]))
+    sections.push(sectionNode("Networking", netChildren))
+
+    backups := enriched(resource, enrichBackups()).list()
+    if backups.length > 0 {
+        sections.push(sectionNode("Backups", [
+            tableNode(
+                [
+                    colDef("name", "Backup"),
+                    colDef("type", "Type"),
+                    colDef("status", "Status"),
+                    colDef("created", "Created"),
+                    colDef("size", "Size")
+                ],
+                backups
+            )
+        ]))
+    }
+
+    var storageField = Json {
+        key: "storage",
+        label: "Storage (MB)",
+        kind: "number",
+        required: false
+    }
+    storageMbStr := strField(resource, "storageMb")
+    if storageMbStr != "" {
+        storageNum := parseNumber(storageMbStr)
+        if finite(storageNum) { storageField = storageField.set("minValue", jsonValue(storageNum)) }
+        storageField = storageField.set("defaultValue", jsonValue(storageMbStr))
+    }
+
+    var replicasField = Json {
+        key: "replicas",
+        label: "Replicas",
+        kind: "number",
+        required: false,
+        minValue: 1
+    }
+    if strField(resource, "replicas") != "" {
+        replicasField = replicasField.set("defaultValue", jsonValue(strField(resource, "replicas")))
+    }
+
+    var headerActions: Json[] = [
+        refreshAction(),
+        status == "paused" ?
+            pluginAction("Resume", "resume", Json { success: "Resuming." }) :
+            pluginAction("Pause", "pause", Json {
+                confirm: "Pause this addon? It stops accepting connections; storage is kept and still billed."
+            }),
+        pluginAction("Restart", "restart", Json { confirm: "Restart the addon? Connections drop briefly." }),
+        promptAction(
+            "Scale",
+            "scale",
+            "Scale addon",
+            "Changes the compute plan, storage or replica count. Storage can grow but not shrink.",
+            [planField(resource, "deploymentPlan"), storageField, replicasField],
+            "Scale",
+            Json {}
+        ),
+        promptAction(
+            "Back up now",
+            "backup",
+            "Back up now",
+            "Takes a backup that is kept until you delete it.",
+            [
+                Json { key: "name", label: "Name (optional)", kind: "text", required: false },
+                Json {
+                    key: "backupType",
+                    label: "Type",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "snapshot",
+                    options: [
+                        Json { id: "snapshot", label: "Snapshot (disk)" },
+                        Json { id: "dump", label: "Native dump" }
+                    ]
+                }
+            ],
+            "Back up",
+            Json {}
+        )
+    ]
+
+    upgrades := enriched(resource, enrichUpgrades()).list()
+    if upgrades.length > 0 {
+        var upOpts: Json[] = []
+        for u in upgrades {
+            ver := u.text("version")
+            var opt = Json { id: ver, label: ver }
+            if u.text("type") != "" {
+                opt = opt.set("description", jsonValue(u.text("type") + " upgrade"))
+            }
+            upOpts.push(opt)
+        }
+        curVer := strField(resource, "version") != "" ? strField(resource, "version") : "unknown"
+        headerActions.push(promptAction(
+            "Upgrade version",
+            "upgrade",
+            "Upgrade version",
+            "Currently " + curVer + ". Major upgrades cannot be rolled back; take a backup first.",
+            [
+                Json {
+                    key: "version",
+                    label: "Target version",
+                    kind: "select",
+                    required: true,
+                    options: upOpts
+                }
+            ],
+            "Upgrade",
+            Json {}
+        ))
+    }
+
+    headerActions.push(pluginAction("Rotate credentials", "rotate-secrets", Json {
+        confirm: "Start a credential rotation? New credentials are created alongside the old ones; finish it once every workload uses the new ones.",
+        success: "Rotation started. Finish it once workloads have picked up the new credentials."
+    }))
+    headerActions.push(pluginAction("Finish rotation", "finalise-rotation", Json {
+        confirm: "Revoke the old credentials now? Anything still using them loses access.",
+        destructive: true
+    }))
+    headerActions.push(openConsoleAction())
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([strField(resource, "addonType"), strField(resource, "version"), strField(resource, "region")]),
+        status: Json { kind: "status-dot", status: nfStatus(status), label: status },
+        sections,
+        headerActions,
+        logs: Json { defaultTailLines: 200 }
+    }
+}
+
+func renderSecretGroup(resource: Json) Json {
+    keys := strField(resource, "keys")
+    varsNode := keys != "" ?
+        textNode(keys, "mono") :
+        textNode("Values are shown only in Northflank; names appear here after a refresh.", "muted")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Secret group", strField(resource, "secretType")]),
+        sections: [
+            sectionNode("Secret group", [
+                kvNode([
+                    kvStr("Description", strField(resource, "description")),
+                    kvStr("Injected into", strField(resource, "secretType")),
+                    kvStr("Kind", strField(resource, "type")),
+                    kvStr("Priority", strField(resource, "priority")),
+                    kvJson("Restricted", boolField(resource, "restricted")),
+                    kvStr("Updated", formatStampStr(strField(resource, "updatedAt")))
+                ])
+            ]),
+            sectionNode("Variables", [varsNode])
+        ],
+        headerActions: [
+            refreshAction(),
+            promptAction(
+                "Set variables",
+                "set-vars",
+                "Set variables",
+                "Adds or overwrites variables in this group, one KEY=value per line. Other variables are left as they are. Services and jobs using the group restart to pick them up.",
+                [
+                    Json {
+                        key: "variables",
+                        label: "Variables",
+                        kind: "text",
+                        multiline: true,
+                        required: true,
+                        placeholder: "API_URL=https://example.com\nAPI_KEY=…"
+                    }
+                ],
+                "Save",
+                Json {}
+            ),
+            promptAction(
+                "Remove variables",
+                "unset-vars",
+                "Remove variables",
+                "Deletes the named variables from this group.",
+                [Json { key: "keys", label: "Variable names", kind: "string-list", required: true }],
+                "Remove",
+                Json { danger: true }
+            ),
+            openConsoleAction()
+        ]
+    }
+}
+
+func renderVolume(resource: Json) Json {
+    attached := strField(resource, "attachedTo")
+    services := enriched(resource, enrichServices()).list()
+    backups := enriched(resource, enrichBackups()).list()
+    var sections: Json[] = [
+        sectionNode("Volume", [
+            kvNode([
+                kvStr("Size", formatMb(strField(resource, "storageSizeMb"))),
+                kvStr("Storage class", strField(resource, "storageClass")),
+                kvStr("Access mode", strField(resource, "accessMode")),
+                kvStr("Status", strField(resource, "status")),
+                kvStr("Attached to", attached != "" ? attached : "Nothing"),
+                kvStr("Created", formatStampStr(strField(resource, "createdAt")))
+            ])
+        ])
+    ]
+    if backups.length > 0 {
+        sections.push(sectionNode("Backups", [
+            tableNode(
+                [colDef("name", "Backup"), colDef("status", "Status"), colDef("created", "Created")],
+                backups
+            )
+        ]))
+    }
+
+    var headerActions: Json[] = [
+        refreshAction(),
+        promptAction(
+            "Back up now",
+            "backup",
+            "Back up now",
+            "Snapshots the volume.",
+            [Json { key: "name", label: "Name (optional)", kind: "text", required: false }],
+            "Back up",
+            Json {}
+        )
+    ]
+    if attached != "" {
+        headerActions.push(pluginAction("Detach", "detach", Json {
+            confirm: "Detach the volume from " + attached + "? The service restarts without it."
+        }))
+    } else {
+        attachDesc := services.length > 0 ?
+            "Mounts the volume into one service in this project. A volume serves one service with a single instance." :
+            "There is no service in this project to attach to."
+        headerActions.push(promptAction(
+            "Attach",
+            "attach",
+            "Attach to a service",
+            attachDesc,
+            [
+                Json { key: "serviceId", label: "Service", kind: "select", required: true, options: services },
+                Json { key: "containerMountPath", label: "Mount path", kind: "text", required: true, placeholder: "/data" }
+            ],
+            "Attach",
+            Json { blocked: services.length == 0 }
+        ))
+    }
+    headerActions.push(openConsoleAction())
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Volume", formatMb(strField(resource, "storageSizeMb"))]),
+        status: Json { kind: "status-dot", status: nfStatus(strField(resource, "status")), label: strField(resource, "status") },
+        sections,
+        headerActions
+    }
+}
+
+func renderPipeline(resource: Json) Json {
+    objects := enriched(resource, enrichPipelineObjects()).list()
+    runs := enriched(resource, enrichReleaseRuns()).list()
+    var sections: Json[] = [
+        sectionNode("Pipeline", [
+            kvNode([
+                kvStr("Description", strField(resource, "description")),
+                kvStr("Stages", strField(resource, "stages")),
+                kvStr("Resources", strField(resource, "resourceCount")),
+                kvStr("Updated", formatStampStr(strField(resource, "updatedAt")))
+            ])
+        ])
+    ]
+    if objects.length > 0 {
+        sections.push(sectionNode("Resources by stage", [
+            tableNode(
+                [colDef("stage", "Stage"), colDef("type", "Type"), colDef("id", "Resource")],
+                objects
+            )
+        ]))
+    }
+    if runs.length > 0 {
+        sections.push(sectionNode("Recent release flow runs", [
+            tableNode(
+                [
+                    colDef("stage", "Stage"),
+                    colDef("name", "Run"),
+                    colDef("status", "Status"),
+                    colDef("created", "Started")
+                ],
+                runs
+            )
+        ]))
+    }
+
+    rawStages := strField(resource, "stages") != "" ? strField(resource, "stages") : "Development, Staging, Production"
+    var stages: string[] = []
+    for part in split(rawStages, ",") {
+        s := trim(part)
+        if s != "" { stages.push(s) }
+    }
+    var stageOpts: Json[] = []
+    for s in stages { stageOpts.push(Json { id: s, label: s }) }
+    defaultStage := stages.length > 0 ? stages[0] : "Development"
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Pipeline",
+        sections,
+        headerActions: [
+            refreshAction(),
+            promptAction(
+                "Run release flow",
+                "run-release",
+                "Run release flow",
+                "Runs the release flow configured for a stage (promotions, builds, migrations, whatever the flow defines).",
+                [
+                    Json {
+                        key: "stage",
+                        label: "Stage",
+                        kind: "select",
+                        required: true,
+                        options: stageOpts,
+                        defaultValue: defaultStage
+                    },
+                    Json { key: "name", label: "Run name (optional)", kind: "text", required: false }
+                ],
+                "Run",
+                Json {}
+            ),
+            openConsoleAction()
+        ]
+    }
+}
+
+func renderDomain(resource: Json) Json {
+    status := strField(resource, "status")
+    verified := status == "verified"
+    var sections: Json[] = []
+    if !verified {
+        sections.push(sectionNode("Verify ownership", [
+            textNode("Add this TXT record at your DNS provider, then press Verify.", "body"),
+            Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Type", value: "TXT" },
+                    Json { key: "Name", value: strField(resource, "verifyHostname"), copyable: true },
+                    Json { key: "Value", value: strField(resource, "verifyToken"), copyable: true }
+                ]
+            }
+        ]))
+    }
+    sections.push(sectionNode("Domain", [
+        kvNode([
+            kvStr("Verification", status),
+            kvStr("Redirect mode", strField(resource, "redirectMode")),
+            kvStr("Subdomains", strField(resource, "subdomainCount")),
+            kvStr("Wildcard certificate expires", formatStampStr(strField(resource, "certificateExpiry")))
+        ])
+    ]))
+
+    var headerActions: Json[] = [refreshAction()]
+    if !verified {
+        headerActions.push(pluginAction("Verify", "verify", Json { success: "Verification requested." }))
+    }
+    headerActions.push(openConsoleAction())
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Domain",
+        status: Json { kind: "status-dot", status: verified ? "healthy" : "provisioning", label: status },
+        sections,
+        headerActions
+    }
+}
+
+func renderSubdomain(resource: Json) Json {
+    verVal := boolField(resource, "verified")
+    verified := verVal.kind() == "boolean" && verVal.asBool()
+    targets := enriched(resource, enrichPortTargets()).list()
+    cdnVal := boolField(resource, "cdnEnabled")
+    cdn := cdnVal.kind() == "boolean" && cdnVal.asBool()
+    recType := strField(resource, "recordType") != "" ? strField(resource, "recordType") : "CNAME"
+
+    sections := [
+        sectionNode("Subdomain", [
+            kvNode([
+                kvStr("Hostname", strField(resource, "fullName")),
+                kvJson("Verified", jsonValue(verified)),
+                kvStr("Routing", strField(resource, "routingMode")),
+                kvJson("CDN", jsonValue(cdn)),
+                kvStr("Certificate expires", formatStampStr(strField(resource, "certificateExpiry")))
+            ])
+        ]),
+        sectionNode("DNS record", [
+            textNode(
+                verified ? "Keep this record in place:" : "Create this record at your DNS provider, then press Verify.",
+                "body"
+            ),
+            Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Type", value: recType },
+                    Json { key: "Name", value: strField(resource, "fullName"), copyable: true },
+                    Json { key: "Value", value: strField(resource, "content"), copyable: true }
+                ]
+            }
+        ])
+    ]
+
+    var headerActions: Json[] = [refreshAction()]
+    if !verified {
+        headerActions.push(pluginAction("Verify", "verify", Json { success: "Verification requested." }))
+    }
+    assignDesc := targets.length > 0 ?
+        "Routes this hostname to a public HTTP port of a service. Any current assignment is replaced." :
+        "No service has a public port to route to."
+    headerActions.push(promptAction(
+        "Assign to service",
+        "assign",
+        "Assign to a service port",
+        assignDesc,
+        [Json { key: "target", label: "Service port", kind: "select", required: true, options: targets }],
+        "Assign",
+        Json { blocked: targets.length == 0 }
+    ))
+    headerActions.push(pluginAction("Unassign", "unassign", Json { confirm: "Stop routing this hostname to its service?" }))
+    if cdn {
+        headerActions.push(pluginAction("Disable CDN", "cdn-disable", Json { confirm: "Remove the CDN from this subdomain?" }))
+        headerActions.push(pluginAction("Purge CDN cache", "cdn-purge", Json { success: "Purge requested." }))
+    } else {
+        headerActions.push(pluginAction("Enable CDN", "cdn-enable", Json { success: "CDN enabled." }))
+    }
+    headerActions.push(openConsoleAction())
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Subdomain", strField(resource, "domain")]),
+        status: Json {
+            kind: "status-dot",
+            status: verified ? "healthy" : "provisioning",
+            label: verified ? "verified" : "pending"
+        },
+        sections,
+        headerActions
+    }
+}
+
+func renderCluster(resource: Json) Json {
+    var sections: Json[] = [
+        sectionNode("Cluster", [
+            kvNode([
+                kvStr("Cloud", strField(resource, "provider")),
+                kvStr("Region", strField(resource, "region")),
+                kvStr("State", strField(resource, "state")),
+                kvStr("Reason", strField(resource, "stateReason")),
+                kvStr("Node pools", strField(resource, "nodePools")),
+                kvStr("Node types", strField(resource, "nodeTypes")),
+                kvStr("Configured nodes", strField(resource, "configuredNodes")),
+                kvStr("Created", formatStampStr(strField(resource, "createdAt")))
+            ])
+        ])
+    ]
+
+    pools := enriched(resource, enrichPools()).list()
+    if pools.length > 0 {
+        sections.push(sectionNode("Node pools", [
+            tableNode(
+                [
+                    colDef("id", "Pool"),
+                    colDef("nodeType", "Node type"),
+                    colDef("nodes", "Nodes"),
+                    colDef("autoscaling", "Autoscaling")
+                ],
+                pools
+            )
+        ]))
+    }
+
+    nodes := enriched(resource, enrichNodes()).list()
+    if nodes.length > 0 {
+        var nodeRows: Json[] = []
+        for n in nodes {
+            nid := n.text("id")
+            nname := n.text("name")
+            nst := n.text("status")
+            cordonAct := testPattern("cordon|unschedulable", "i", nst) ?
+                pluginAction("Uncordon", "node-uncordon:" + nid, Json { success: "Node uncordoned." }) :
+                pluginAction("Cordon", "node-cordon:" + nid, Json {
+                    confirm: "Stop scheduling new workloads onto " + nname + "?"
+                })
+            drainAct := pluginAction("Drain", "node-drain:" + nid, Json {
+                confirm: "Evict every workload from " + nname + "? They reschedule onto other nodes."
+            })
+            nodeRows.push(Json {
+                name: nname,
+                pool: n.text("pool"),
+                "type": n.text("type"),
+                zone: n.text("zone"),
+                status: nst,
+                cordon: cordonAct,
+                drain: drainAct
+            })
+        }
+        sections.push(sectionNode("Nodes", [
+            tableNode(
+                [
+                    colDef("name", "Node"),
+                    colDef("pool", "Pool"),
+                    colDef("type", "Type"),
+                    colDef("zone", "Zone"),
+                    colDef("status", "Status"),
+                    colDef("cordon", ""),
+                    colDef("drain", "")
+                ],
+                nodeRows
+            )
+        ]))
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["BYOC cluster", strField(resource, "provider"), strField(resource, "region")]),
+        status: Json { kind: "status-dot", status: nfStatus(strField(resource, "state")), label: strField(resource, "state") },
+        sections,
+        headerActions: [refreshAction(), openConsoleAction()]
+    }
+}
+
+export func renderNorthflankDetail(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == tAccount() { return renderAccount(resource) }
+    if rtId == tProject() { return renderProject(resource) }
+    if rtId == tService() { return renderService(resource) }
+    if rtId == tJob() { return renderJob(resource) }
+    if rtId == tAddon() { return renderAddon(resource) }
+    if rtId == tSecretGroup() { return renderSecretGroup(resource) }
+    if rtId == tVolume() { return renderVolume(resource) }
+    if rtId == tPipeline() { return renderPipeline(resource) }
+    if rtId == tDomain() { return renderDomain(resource) }
+    if rtId == tSubdomain() { return renderSubdomain(resource) }
+    if rtId == tCluster() { return renderCluster(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        sections: [sectionNode("Resource", [kvNode([kvStr("ID", resource.text("externalId"))])])]
+    }
+}
+
+export func renderNorthflankSidebar(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    var raw = ""
+    if rtId == tService() || rtId == tCluster() {
+        raw = strField(resource, "state")
+    } else if rtId == tAddon() || rtId == tVolume() || rtId == tDomain() {
+        raw = strField(resource, "status")
+    } else if rtId == tSubdomain() {
+        v := boolField(resource, "verified")
+        raw = v.kind() == "boolean" && v.asBool() ? "verified" : "pending"
+    } else if rtId == tJob() {
+        v := boolField(resource, "suspended")
+        if v.kind() == "boolean" && v.asBool() { raw = "paused" }
+    }
+
+    var item = Json {
+        id: resource.text("id"),
+        label: resource.text("displayName")
+    }
+    if raw != "" {
+        item = item.set("status", Json { kind: "status-dot", status: nfStatus(raw), label: raw })
+    }
+    return item
+}

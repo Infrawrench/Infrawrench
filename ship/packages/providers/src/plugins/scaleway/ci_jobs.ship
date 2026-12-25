@@ -1,0 +1,486 @@
+import { jsonValue, readJson } from "std/json"
+import { join, len, substring, startsWith } from "std/str"
+import { max, ceil, round } from "std/math"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import {
+    ciComputeKey,
+    parseCiContainerSize,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { scwGet, scwPost, scwDelete } from "./api"
+
+export func jobsDefaultMachine() string { return "2vcpu-4gb" }
+export func jobsDefaultImage() string { return "docker.io/library/buildpack-deps:noble-curl" }
+export func jobsDefaultRegion() string { return "fr-par" }
+
+const MAX_SECONDS = 86400
+const MAX_VCPUS = 6
+const MAX_MEMORY_GB = 16
+const FULL_PERMISSION = "AllProductsFullAccess"
+
+export func scwCiMachineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func jobsPermission() Json {
+    return Json {
+        permission: "ServerlessJobsFullAccess",
+        label: "Create, start, stop and delete the job's definition and run"
+    }
+}
+
+// ── Shared IAM / project helpers (from ci-shared.ts) ─────────────────────────
+
+export func projectOf(secretKey: string, projectId: string, accessKey: string, http: HttpHostServices) Json {
+    if projectId != "" {
+        return Json { ok: true, projectId }
+    }
+    res := scwGet(secretKey, http, "/iam/v1alpha1/api-keys/" + pathEncode(accessKey))
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), error: res.text("error") }
+    }
+    dp := res.get("body").text("default_project_id")
+    if dp == "" {
+        return Json {
+            ok: false,
+            status: 0,
+            error: "Set the connection's Default Project ID: the key names no project of its own."
+        }
+    }
+    return Json { ok: true, projectId: dp }
+}
+
+export func grantedSets(secretKey: string, accessKey: string, http: HttpHostServices) Json {
+    keyRes := scwGet(secretKey, http, "/iam/v1alpha1/api-keys/" + pathEncode(accessKey))
+    if !keyRes.flag("ok") { return Json { known: false, sets: [] } }
+    appId := keyRes.get("body").text("application_id")
+    if appId == "" { return Json { known: false, sets: [] } }
+
+    polRes := scwGet(secretKey, http, "/iam/v1alpha1/policies?application_ids=" + pathEncode(appId) + "&page_size=100")
+    if !polRes.flag("ok") { return Json { known: false, sets: [] } }
+    grpRes := scwGet(secretKey, http, "/iam/v1alpha1/groups?application_ids=" + pathEncode(appId) + "&page_size=100")
+    if !grpRes.flag("ok") { return Json { known: false, sets: [] } }
+
+    var policyIds: string[] = []
+    for p in polRes.get("body").rows("policies") {
+        pid := p.text("id")
+        if pid != "" { policyIds.push(pid) }
+    }
+    for g in grpRes.get("body").rows("groups") {
+        gid := g.text("id")
+        if gid == "" { continue }
+        gpRes := scwGet(secretKey, http, "/iam/v1alpha1/policies?group_ids=" + pathEncode(gid) + "&page_size=100")
+        if !gpRes.flag("ok") { return Json { known: false, sets: [] } }
+        for p in gpRes.get("body").rows("policies") {
+            pid := p.text("id")
+            if pid != "" { policyIds.push(pid) }
+        }
+    }
+
+    var sets: string[] = []
+    for pid in policyIds {
+        rRes := scwGet(secretKey, http, "/iam/v1alpha1/rules?policy_id=" + pathEncode(pid) + "&page_size=100")
+        if !rRes.flag("ok") { return Json { known: false, sets: [] } }
+        for rule in rRes.get("body").rows("rules") {
+            for permName in rule.rows("permission_set_names") {
+                pn := permName.asText()
+                if pn != "" && !includes(sets, pn) { sets.push(pn) }
+            }
+        }
+    }
+    return Json { known: true, sets }
+}
+
+export func lackingPermissions(granted: Json, needed: Json[]) Json[] {
+    if !granted.flag("known") { return [] }
+    var sets: string[] = []
+    for s in granted.rows("sets") { sets.push(s.asText()) }
+    if includes(sets, FULL_PERMISSION) { return [] }
+    var missing: Json[] = []
+    for item in needed {
+        if !includes(sets, item.text("permission")) {
+            missing.push(item)
+        }
+    }
+    return missing
+}
+
+// ── Container bootstrap helpers (matching plugin-base/src/ci.ts) ─────────────
+
+func stripShebang(script: string) string {
+    if !startsWith(script, "#!") { return script }
+    matches := findMatches("^#![^\\n]*\\n", "", script).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        head := matches[0].list()[0].asText()
+        return substring(script, len(head), len(script))
+    }
+    return script
+}
+
+export func ciBootstrapWithTools(bootstrap: string) string {
+    return join([
+        "#!/bin/sh",
+        "# Infrawrench CI: install what the job needs, then run it.",
+        "need=\"\"",
+        "for t in bash curl tar gzip base64; do command -v \"$t\" >/dev/null 2>&1 || need=\"$need $t\"; done",
+        "if [ -n \"$need\" ]; then",
+        "  if command -v apt-get >/dev/null 2>&1; then",
+        "    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v apk >/dev/null 2>&1; then",
+        "    apk add --no-cache bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v dnf >/dev/null 2>&1; then",
+        "    dnf install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v microdnf >/dev/null 2>&1; then",
+        "    microdnf install -y bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  elif command -v yum >/dev/null 2>&1; then",
+        "    yum install -y -q bash curl ca-certificates tar gzip coreutils >/dev/null 2>&1",
+        "  fi",
+        "fi",
+        stripShebang(bootstrap)
+    ], "\n")
+}
+
+export func ciContainerCommand(bootstrap: string, maxSeconds: number) string[] {
+    seconds := max(60, ceil(maxSeconds))
+    watchdog := join([
+        "sh -c \"$1\" &",
+        "job=$!",
+        "( sleep " + seconds + "; echo \"[infrawrench] the job ran out of time\" >&2; kill -TERM \"$job\" 2>/dev/null; sleep 15; kill -KILL \"$job\" 2>/dev/null ) &",
+        "watchdog=$!",
+        "wait \"$job\"",
+        "status=$?",
+        "kill \"$watchdog\" 2>/dev/null",
+        "exit \"$status\""
+    ], "\n")
+    return ["/bin/sh", "-c", watchdog, "iwci", bootstrap]
+}
+
+// ── Serverless Jobs CI executor ──────────────────────────────────────────────
+
+func jobsBase(region: string) string {
+    return "/serverless-jobs/v1alpha2/regions/" + region
+}
+
+func isTerminalRunState(state: string) bool {
+    return state == "succeeded" || state == "failed" || state == "interrupted"
+}
+
+export func definitionBody(spec: Json, project: string) Json {
+    machine := spec.text("machine") != "" ? spec.text("machine") : jobsDefaultMachine()
+    size := parseCiContainerSize(machine)
+    if !size.present() {
+        return Json {
+            ok: false,
+            error: "Serverless Jobs takes `cloud.machine` as `<vCPUs>vcpu-<GiB>gb`, e.g. 2vcpu-4gb, not `" + machine + "`."
+        }
+    }
+    vcpus := size.num("vcpus")
+    memoryGb := size.num("memoryGb")
+    if vcpus > MAX_VCPUS || memoryGb > MAX_MEMORY_GB {
+        return Json {
+            ok: false,
+            error: "Serverless Jobs runs at most " + MAX_VCPUS + " vCPUs and " + MAX_MEMORY_GB + " GB."
+        }
+    }
+    maxSec := spec.num("maxSeconds")
+    if maxSec > MAX_SECONDS {
+        return Json {
+            ok: false,
+            error: "Serverless Jobs runs for at most 24 hours; give the job a shorter `timeout`."
+        }
+    }
+    cmd := ciContainerCommand(ciBootstrapWithTools(spec.text("bootstrap")), maxSec)
+    shell := cmd[0]
+    flag := cmd[1]
+    var args: string[] = []
+    var i = 2
+    for i < cmd.length {
+        args.push(cmd[i])
+        i = i + 1
+    }
+    tags := spec.get("tags").kind() == "object" ? spec.get("tags") : Json {}
+    return Json {
+        ok: true,
+        body: Json {
+            name: scwCiMachineName(spec),
+            project_id: project,
+            cpu_limit: round(vcpus * 1000),
+            memory_limit: round(memoryGb * 1024),
+            image_uri: spec.text("image") != "" ? spec.text("image") : jobsDefaultImage(),
+            startup_command: [shell, flag],
+            args,
+            job_timeout: "" + ceil(maxSec) + "s",
+            description: tags.encode(),
+            retry_policy: Json { max_retries: 0 }
+        }
+    }
+}
+
+func jobHandle(definitionId: string, region: string, runId: string) Json {
+    var data = Json { kind: "container" }
+    if runId != "" { data = data.set("run", jsonValue(runId)) }
+    labelId := runId != "" ? runId : definitionId
+    return Json {
+        id: definitionId,
+        region,
+        label: "scaleway job " + labelId + " (" + region + ")",
+        data
+    }
+}
+
+func runsOf(secretKey: string, http: HttpHostServices, region: string, definitionId: string) Json {
+    res := scwGet(
+        secretKey,
+        http,
+        jobsBase(region) + "/job-runs?job_definition_id=" + pathEncode(definitionId) + "&page_size=100"
+    )
+    if !res.flag("ok") { return res }
+    return Json { ok: true, status: 200, runs: res.get("body").rows("job_runs") }
+}
+
+func definitionsIn(secretKey: string, http: HttpHostServices, region: string, project: string) Json {
+    var out: Json[] = []
+    var page = 1
+    for page <= 100 {
+        res := scwGet(
+            secretKey,
+            http,
+            jobsBase(region) + "/job-definitions?project_id=" + project + "&page_size=100&page=" + page
+        )
+        if !res.flag("ok") { return res }
+        batch := res.get("body").rows("job_definitions")
+        for d in batch { out.push(d) }
+        if batch.length < 100 { break }
+        page = page + 1
+    }
+    return Json { ok: true, status: 200, definitions: out }
+}
+
+func startRun(secretKey: string, http: HttpHostServices, region: string, definitionId: string) Json {
+    res := scwPost(
+        secretKey,
+        http,
+        jobsBase(region) + "/job-definitions/" + pathEncode(definitionId) + "/start",
+        Json {}
+    )
+    if !res.flag("ok") { return res }
+    runs := res.get("body").rows("job_runs")
+    if runs.length == 0 || runs[0].text("id") == "" {
+        return Json { ok: false, error: "Serverless Jobs started no run" }
+    }
+    return Json { ok: true, runId: runs[0].text("id") }
+}
+
+export func jobsPreflight(
+    secretKey: string,
+    projectId: string,
+    accessKey: string,
+    http: HttpHostServices,
+    region: string
+) Json {
+    perm := jobsPermission()
+    var missing = lackingPermissions(grantedSets(secretKey, accessKey, http), [perm])
+    var problems: string[] = []
+    pRes := projectOf(secretKey, projectId, accessKey, http)
+    if !pRes.flag("ok") {
+        if pRes.num("status") == 403 {
+            var already = false
+            for m in missing {
+                if m.text("permission") == perm.text("permission") { already = true }
+            }
+            if !already { missing.push(perm) }
+        } else {
+            problems.push("Scaleway refused a list of job definitions in " + region + ": " + pRes.text("error"))
+        }
+    } else {
+        listRes := scwGet(
+            secretKey,
+            http,
+            jobsBase(region) + "/job-definitions?project_id=" + pRes.text("projectId") + "&page_size=1"
+        )
+        if !listRes.flag("ok") {
+            if listRes.num("status") == 403 {
+                var already = false
+                for m in missing {
+                    if m.text("permission") == perm.text("permission") { already = true }
+                }
+                if !already { missing.push(perm) }
+            } else {
+                problems.push("Scaleway refused a list of job definitions in " + region + ": " + listRes.text("error"))
+            }
+        }
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region
+        }
+    }
+}
+
+export func jobsStart(
+    secretKey: string,
+    projectId: string,
+    accessKey: string,
+    http: HttpHostServices,
+    spec: Json
+) Json {
+    if spec.text("gpu") != "" {
+        return Json { ok: false, error: "Serverless Jobs has no GPUs; leave `cloud.gpu` out." }
+    }
+    region := spec.text("region") != "" ? spec.text("region") : jobsDefaultRegion()
+    pRes := projectOf(secretKey, projectId, accessKey, http)
+    if !pRes.flag("ok") { return pRes }
+    project := pRes.text("projectId")
+
+    defRes := definitionBody(spec, project)
+    if !defRes.flag("ok") { return defRes }
+    body := defRes.get("body")
+    targetName := body.text("name")
+
+    defsRes := definitionsIn(secretKey, http, region, project)
+    if !defsRes.flag("ok") { return defsRes }
+    for d in defsRes.rows("definitions") {
+        if d.text("name") == targetName && d.text("id") != "" {
+            defId := d.text("id")
+            rRes := runsOf(secretKey, http, region, defId)
+            if !rRes.flag("ok") { return rRes }
+            runs := rRes.rows("runs")
+            if runs.length > 0 && runs[0].text("id") != "" {
+                return Json { ok: true, handle: jobHandle(defId, region, runs[0].text("id")) }
+            }
+            sRes := startRun(secretKey, http, region, defId)
+            if !sRes.flag("ok") { return sRes }
+            return Json { ok: true, handle: jobHandle(defId, region, sRes.text("runId")) }
+        }
+    }
+
+    cRes := scwPost(secretKey, http, jobsBase(region) + "/job-definitions", body)
+    if !cRes.flag("ok") { return cRes }
+    createdId := cRes.get("body").text("id")
+    if createdId == "" {
+        return Json { ok: false, error: "Serverless Jobs created no job definition" }
+    }
+    sRes := startRun(secretKey, http, region, createdId)
+    if !sRes.flag("ok") { return sRes }
+    return Json { ok: true, handle: jobHandle(createdId, region, sRes.text("runId")) }
+}
+
+export func jobsStatus(secretKey: string, http: HttpHostServices, handle: Json) Json {
+    region := handle.text("region") != "" ? handle.text("region") : jobsDefaultRegion()
+    data := handle.get("data")
+    runId := data.kind() == "object" ? data.text("run") : ""
+    if runId == "" {
+        return Json { ok: true, status: Json { state: "starting" } }
+    }
+    res := scwGet(secretKey, http, jobsBase(region) + "/job-runs/" + pathEncode(runId))
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" } }
+        }
+        return res
+    }
+    run := res.get("body")
+    status := run.text("state")
+    var state = "starting"
+    if isTerminalRunState(status) {
+        state = "stopped"
+    } else if status == "running" || status == "interrupting" || status == "retrying" {
+        state = "running"
+    }
+    errMsg := run.text("error_message")
+    detail := errMsg != "" ? status + ": " + errMsg : status
+    return Json { ok: true, status: Json { state, detail } }
+}
+
+export func jobsTeardown(secretKey: string, http: HttpHostServices, handle: Json) Json {
+    region := handle.text("region") != "" ? handle.text("region") : jobsDefaultRegion()
+    defId := handle.text("id")
+    rRes := runsOf(secretKey, http, region, defId)
+    var runs: Json[] = []
+    if rRes.flag("ok") {
+        runs = rRes.rows("runs")
+    } else if rRes.num("status") != 404 {
+        return rRes
+    }
+    for run in runs {
+        rid := run.text("id")
+        if rid == "" || isTerminalRunState(run.text("state")) { continue }
+        sRes := scwPost(secretKey, http, jobsBase(region) + "/job-runs/" + pathEncode(rid) + "/stop", Json {})
+        if !sRes.flag("ok") {
+            st := sRes.num("status")
+            if st != 404 && st != 412 && st != 409 { return sRes }
+        }
+    }
+    dRes := scwDelete(secretKey, http, jobsBase(region) + "/job-definitions/" + pathEncode(defId))
+    if !dRes.flag("ok") && dRes.num("status") != 404 { return dRes }
+    return Json { ok: true }
+}
+
+func tagsOfDescription(description: string) Json {
+    if description == "" { return jsonValue(null) }
+    parsed := readJson(description)
+    if parsed.kind() != "object" { return jsonValue(null) }
+    var out = Json {}
+    for k in parsed.keys() {
+        v := parsed.get(k)
+        if v.kind() == "string" {
+            out = out.set(k, v)
+        }
+    }
+    return out
+}
+
+export func jobsListTagged(
+    secretKey: string,
+    projectId: string,
+    accessKey: string,
+    http: HttpHostServices,
+    tagKey: string,
+    regions: string[]
+) Json {
+    if regions.length == 0 {
+        return Json { ok: true, status: 200, items: [] }
+    }
+    pRes := projectOf(secretKey, projectId, accessKey, http)
+    if !pRes.flag("ok") { return pRes }
+    project := pRes.text("projectId")
+
+    var out: Json[] = []
+    for region in regions {
+        defsRes := definitionsIn(secretKey, http, region, project)
+        if !defsRes.flag("ok") { return defsRes }
+        for defn in defsRes.rows("definitions") {
+            defId := defn.text("id")
+            if defId == "" || !startsWith(defn.text("name"), "iwci-") { continue }
+            tags := tagsOfDescription(defn.text("description"))
+            if tags.kind() != "object" || !tags.get(tagKey).exists() { continue }
+            rRes := runsOf(secretKey, http, region, defId)
+            if !rRes.flag("ok") { return rRes }
+            runs := rRes.rows("runs")
+            firstRunId := runs.length > 0 ? runs[0].text("id") : ""
+            var live = false
+            for r in runs {
+                if !isTerminalRunState(r.text("state")) {
+                    live = true
+                    break
+                }
+            }
+            var item = Json {
+                handle: jobHandle(defId, region, firstRunId),
+                tags,
+                live
+            }
+            if defn.text("created_at") != "" {
+                item = item.set("createdAt", jsonValue(defn.text("created_at")))
+            }
+            out.push(item)
+        }
+    }
+    return Json { ok: true, status: 200, items: out }
+}

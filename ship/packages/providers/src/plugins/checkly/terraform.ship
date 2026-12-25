@@ -1,0 +1,309 @@
+import { jsonValue } from "std/json"
+import { contains, len, split, substring, toLower, trim } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { findMatches, testPattern } from "std/regex"
+import {
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+func csvItems(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func tfStrList(raw: string) Json {
+    var items: Json[] = []
+    for s in csvItems(raw) {
+        items.push(tfStr(s))
+    }
+    return tfList(items)
+}
+
+func numFromField(fields: Json, key: string) Json {
+    nVal := fieldNumber(fields, key)
+    if nVal.kind() == "number" { return nVal }
+    s := trim(fieldString(fields, key))
+    if s == "" { return jsonValue(null) }
+    parsed := parseNumber(s)
+    return finite(parsed) ? jsonValue(parsed) : jsonValue(null)
+}
+
+func checkCommon(resource: Json) Json {
+    fields := resource.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+    actVal := fields.get("activated")
+    activated := !(actVal.kind() == "boolean" && !actVal.asBool())
+
+    var attrs = Json {
+        name: tfStr(name),
+        activated: tfBool(activated)
+    }
+
+    freq := numFromField(fields, "frequency")
+    if freq.kind() == "number" {
+        attrs = attrs.set("frequency", tfNum(freq.asNum()))
+    }
+    if fields.get("muted").kind() == "boolean" && fields.flag("muted") {
+        attrs = attrs.set("muted", tfBool(true))
+    }
+    locs := fieldString(fields, "locations")
+    if locs != "" { attrs = attrs.set("locations", tfStrList(locs)) }
+    tags := fieldString(fields, "tags")
+    if tags != "" { attrs = attrs.set("tags", tfStrList(tags)) }
+
+    groupStr := fieldString(fields, "groupId")
+    if groupStr != "" {
+        grp := numFromField(fields, "groupId")
+        if grp.kind() == "number" { attrs = attrs.set("group_id", tfNum(grp.asNum())) }
+    }
+
+    deg := fieldNumber(fields, "degradedResponseTime")
+    if deg.kind() == "number" { attrs = attrs.set("degraded_response_time", tfNum(deg.asNum())) }
+    maxRt := fieldNumber(fields, "maxResponseTime")
+    if maxRt.kind() == "number" { attrs = attrs.set("max_response_time", tfNum(maxRt.asNum())) }
+
+    return attrs
+}
+
+func envVarTfName(key: string) string {
+    var out = ""
+    var i = 0
+    n := len(key)
+    for i < n {
+        ch := substring(key, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ch) {
+            out = out + toLower(ch)
+        } else {
+            out = out + "_"
+        }
+        i = i + 1
+    }
+    return "checkly_env_" + out
+}
+
+export func mapChecklyTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    id := resource.text("externalId")
+    fields := resource.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+
+    if rtId == "check" {
+        checkType := fieldString(fields, "checkType")
+        target := fieldString(fields, "target")
+        if checkType == "URL" && testPattern("^https?://", "", target) {
+            attrs := checkCommon(resource).set("request", tfBlock(Json { url: tfStr(target) }))
+            return Json {
+                resource: Json {
+                    "type": "checkly_url_monitor",
+                    name,
+                    attributes: attrs,
+                    importId: id
+                }
+            }
+        }
+        if checkType == "TCP" {
+            matches := findMatches("^(.+):(\\d+)$", "", target).list()
+            if matches.length == 0 || matches[0].list().length < 3 { return jsonValue(null) }
+            host := matches[0].list()[1].asText()
+            portNum := parseNumber(matches[0].list()[2].asText())
+            if !finite(portNum) { return jsonValue(null) }
+            attrs := checkCommon(resource).set("request", tfBlock(Json {
+                hostname: tfStr(host),
+                port: tfNum(portNum)
+            }))
+            return Json {
+                resource: Json {
+                    "type": "checkly_tcp_monitor",
+                    name,
+                    attributes: attrs,
+                    importId: id
+                }
+            }
+        }
+        return jsonValue(null)
+    }
+
+    if rtId == "check-group" {
+        if name == "" { return jsonValue(null) }
+        actVal := fields.get("activated")
+        activated := !(actVal.kind() == "boolean" && !actVal.asBool())
+        concVal := fieldNumber(fields, "concurrency")
+        conc := concVal.kind() == "number" ? concVal.asNum() : 3
+        var attrs = Json {
+            name: tfStr(name),
+            activated: tfBool(activated),
+            concurrency: tfNum(conc)
+        }
+        if fields.get("muted").kind() == "boolean" && fields.flag("muted") {
+            attrs = attrs.set("muted", tfBool(true))
+        }
+        locs := fieldString(fields, "locations")
+        if locs != "" { attrs = attrs.set("locations", tfStrList(locs)) }
+        tags := fieldString(fields, "tags")
+        if tags != "" { attrs = attrs.set("tags", tfStrList(tags)) }
+        return Json {
+            resource: Json {
+                "type": "checkly_check_group",
+                name,
+                attributes: attrs,
+                importId: id
+            }
+        }
+    }
+
+    if rtId == "dashboard" {
+        header := fieldString(fields, "header")
+        customUrl := fieldString(fields, "customUrl")
+        if header == "" || customUrl == "" { return jsonValue(null) }
+        var attrs = Json {
+            header: tfStr(header),
+            custom_url: tfStr(customUrl)
+        }
+        if fieldString(fields, "customDomain") != "" {
+            attrs = attrs.set("custom_domain", tfStr(fieldString(fields, "customDomain")))
+        }
+        if fieldString(fields, "description") != "" {
+            attrs = attrs.set("description", tfStr(fieldString(fields, "description")))
+        }
+        if fieldString(fields, "tags") != "" {
+            attrs = attrs.set("tags", tfStrList(fieldString(fields, "tags")))
+        }
+        refreshVal := parseNumber(fieldString(fields, "refreshRate"))
+        if finite(refreshVal) && refreshVal > 0 {
+            attrs = attrs.set("refresh_rate", tfNum(refreshVal))
+        }
+        if fields.get("isPrivate").kind() == "boolean" && fields.flag("isPrivate") {
+            attrs = attrs.set("is_private", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "checkly_dashboard",
+                name: header,
+                attributes: attrs,
+                importId: id
+            }
+        }
+    }
+
+    if rtId == "maintenance-window" {
+        startsAt := fieldString(fields, "startsAt")
+        endsAt := fieldString(fields, "endsAt")
+        if name == "" || startsAt == "" || endsAt == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            starts_at: tfStr(startsAt),
+            ends_at: tfStr(endsAt)
+        }
+        if fieldString(fields, "repeatUnit") != "" {
+            attrs = attrs.set("repeat_unit", tfStr(fieldString(fields, "repeatUnit")))
+        }
+        interval := fieldNumber(fields, "repeatInterval")
+        if interval.kind() == "number" {
+            attrs = attrs.set("repeat_interval", tfNum(interval.asNum()))
+        }
+        if fieldString(fields, "repeatEndsAt") != "" {
+            attrs = attrs.set("repeat_ends_at", tfStr(fieldString(fields, "repeatEndsAt")))
+        }
+        if fieldString(fields, "tags") != "" {
+            attrs = attrs.set("tags", tfStrList(fieldString(fields, "tags")))
+        }
+        return Json {
+            resource: Json {
+                "type": "checkly_maintenance_windows",
+                name,
+                attributes: attrs,
+                importId: id
+            }
+        }
+    }
+
+    if rtId == "private-location" {
+        slug := fieldString(fields, "slugName")
+        if name == "" || slug == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "checkly_private_location",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    slug_name: tfStr(slug)
+                },
+                importId: id
+            }
+        }
+    }
+
+    if rtId == "variable" {
+        key := fieldString(fields, "key")
+        if key == "" { return jsonValue(null) }
+        visible := fieldString(fields, "visibleValue")
+        varName := envVarTfName(key)
+        var attrs = Json {
+            key: tfStr(key),
+            value: visible != "" ? tfStr(visible) : tfRef("var." + varName)
+        }
+        if fields.get("locked").kind() == "boolean" && fields.flag("locked") {
+            attrs = attrs.set("locked", tfBool(true))
+        }
+        if fields.get("secret").kind() == "boolean" && fields.flag("secret") {
+            attrs = attrs.set("secret", tfBool(true))
+        }
+        var result = Json {
+            resource: Json {
+                "type": "checkly_environment_variable",
+                name: key,
+                attributes: attrs,
+                importId: key
+            }
+        }
+        if visible == "" {
+            result = result.set("variables", jsonValue([
+                Json {
+                    name: varName,
+                    description: "Value of the Checkly variable " + key,
+                    sensitive: true
+                }
+            ]))
+        }
+        return result
+    }
+
+    return jsonValue(null)
+}
+
+export func checklyTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "checkly",
+            source: "checkly/checkly",
+            version: "~> 1.29"
+        },
+        providerConfig: Json {
+            api_key: tfRef("var.checkly_api_key"),
+            account_id: tfRef("var.checkly_account_id")
+        },
+        variables: [
+            Json { name: "checkly_api_key", description: "Checkly user API key", sensitive: true },
+            Json { name: "checkly_account_id", description: "Checkly account ID" }
+        ],
+        supportedResourceTypeIds: [
+            "check",
+            "check-group",
+            "dashboard",
+            "maintenance-window",
+            "private-location",
+            "variable"
+        ]
+    }
+}

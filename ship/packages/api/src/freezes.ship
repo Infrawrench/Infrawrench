@@ -1,0 +1,84 @@
+import { httpJson, HttpReply } from "std/http"
+import { SqlDb, sqlQueryOne } from "std/sql"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { toLower, trim } from "std/str"
+import { RouteContext } from "./types"
+import { nowUnix } from "./store"
+import { hasPermission, isoAt, recordAuditEvent, timeOrNull } from "./auth"
+
+// The change freeze in force now, or an empty object. Every gate asks here, so
+// that they all agree on what a freeze is. One that starts within this second
+// has started: they are declared to the millisecond.
+export func activeFreeze(db: SqlDb, orgId: string, nowSec: number) Json {
+    return match sqlQueryOne(
+        db,
+        "SELECT * FROM change_freezes WHERE organization_id = $1 AND active = TRUE AND starts_at < $3 AND (ends_at IS NULL OR ends_at > $2) ORDER BY starts_at DESC LIMIT 1",
+        [jsonValue(orgId), jsonValue(isoAt(nowSec)), jsonValue(isoAt(nowSec + 1))]
+    ) {
+        err(e) => {
+            // Not knowing is no reason to let a destructive action through.
+            eprintln("Could not read change_freezes: " + e.message)
+            return Json { id: "unknown", name: "Unknown", reason: jsonValue(null), endsAt: jsonValue(null), startsAt: jsonValue(null) }
+        },
+        ok(row) => {
+            if !row.present() || row.text("id") == "" { return Json {} }
+            return Json {
+                id: row.text("id"),
+                name: row.text("name"),
+                reason: row.get("reason"),
+                startsAt: timeOrNull(row, "starts_at"),
+                endsAt: timeOrNull(row, "ends_at")
+            }
+        },
+    }
+}
+
+// The refusal to give for a destructive action during a freeze, or null to go
+// ahead. Call it once the target is known to exist, before changing anything.
+// Someone who may override a freeze says so with a header; both that and a
+// refusal are kept in the audit log.
+export func freezeRefusal(ctx: RouteContext, orgId: string, action: string, entityType: string, entityId: string, more: Json) HttpReply | null {
+    freeze := activeFreeze(ctx.db, orgId, nowUnix(ctx))
+    if freeze.text("id") == "" { return null }
+    asked := toLower(trim(ctx.req.header("x-change-freeze-override"))) == "true"
+    about := more.merge(Json { freezeId: freeze.text("id"), freezeName: freeze.text("name"), attemptedAction: action })
+    if asked && hasPermission(ctx.principal, "freezes:override") {
+        recordAuditEvent(ctx.services, orgId, ctx.principal, "change_freeze.override", entityType, entityId, about)
+        return null
+    }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "change_freeze.block", entityType, entityId, about.set("overrideRequested", jsonValue(asked)))
+    until := freeze.text("endsAt") != "" ? "until " + freeze.text("endsAt") : "until it is ended by an admin"
+    return httpJson(423, Json {
+        error: "Change freeze \"" + freeze.text("name") + "\" is in effect " + until + ". Destructive actions are blocked. Admins can retry with the \"x-change-freeze-override: true\" header to override.",
+        code: "change_freeze_active",
+        freeze: Json {
+            id: freeze.text("id"),
+            name: freeze.text("name"),
+            reason: freeze.get("reason"),
+            startsAt: freeze.get("startsAt"),
+            endsAt: freeze.get("endsAt")
+        }
+    }, Json {})
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { openSql, sqlExec } from "std/sql"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func a_freeze_holds_from_the_moment_it_is_declared() {
+        db := openSql(":memory:", Json {})
+        initCoreSchema(db)
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            // Half a second into the second that is asked about.
+            "INSERT INTO change_freezes (id, organization_id, name, active, starts_at, ends_at) VALUES ('f', 'o', 'Launch', TRUE, '2026-01-05T23:00:00.500Z', '2026-01-06T00:00:00.000Z')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        assertEq(activeFreeze(db, "o", 1767654000).text("id"), "f")
+        assertEq(activeFreeze(db, "o", 1767653999).text("id"), "")
+        assertEq(activeFreeze(db, "o", 1767657600).text("id"), "")
+    }
+}

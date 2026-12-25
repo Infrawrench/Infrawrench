@@ -1,0 +1,106 @@
+import { jsonValue } from "std/json"
+import { eprintln } from "std/io"
+import { SqlDb, sqlExec } from "std/sql"
+import { max, min } from "std/math"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt } from "./auth"
+import { rowsOrLog } from "./found"
+import { dayOf } from "./ranges"
+
+// How long things are kept. Nothing else may delete history.
+
+const DAY = 86400
+
+struct Kept {
+    table: string
+    column: string
+    days: number
+    // Only these, when not everything old may go.
+    only: string
+}
+
+func kept(table: string, column: string, days: number, only: string) Kept { return Kept { table, column, days, only } }
+
+func rules() Kept[] {
+    return [
+        kept("resource_changes", "created_at", 90, ""),
+        kept("account_credit_snapshots", "observed_at", 365, ""),
+        kept("account_quota_snapshots", "observed_at", 365, ""),
+        kept("resource_capacity_snapshots", "observed_at", 120, ""),
+        kept("deploy_events", "deployed_at", 400, ""),
+        kept("dora_commit_times", "checked_at", 400, ""),
+        kept("alert_deliveries", "created_at", 30, "state IN ('sent', 'acknowledged', 'escalated', 'expired')"),
+        kept("event_deliveries", "created_at", 30, "state IN ('succeeded', 'dead', 'skipped')"),
+        kept("heartbeat_pings", "received_at", 30, ""),
+        // The newest state of each account stays, however old.
+        kept("iac_states", "created_at", 90, "EXISTS (SELECT 1 FROM iac_states newer WHERE newer.organization_id = iac_states.organization_id AND COALESCE(newer.account_id, '') = COALESCE(iac_states.account_id, '') AND newer.created_at > iac_states.created_at)"),
+        kept("revnu_checkout_handoffs", "created_at", 30, "paid_at IS NULL"),
+        kept("metric_points_raw", "ts", 7, ""),
+        kept("metric_points_1m", "ts_minute", 30, ""),
+        kept("metric_points_1h", "ts_hour", 365, ""),
+        kept("dashboard_stats", "ts", 30, ""),
+        kept("account_resource_counts", "ts", 30, ""),
+        kept("poll_outcomes", "ts", 30, "")
+    ]
+}
+
+func dayRules() Kept[] {
+    return [
+        kept("org_scorecard_snapshots", "day", 400, ""),
+        kept("scorecard_history", "day", 91, ""),
+        kept("cost_daily", "day", 1096, ""),
+        kept("network_flow_daily", "day", 90, ""),
+        kept("ai_request_daily", "day", 400, ""),
+        kept("ai_cost_attributed", "day", 1096, "")
+    ]
+}
+
+func drop(db: SqlDb, rule: Kept, before: string) {
+    match sqlExec(db, "DELETE FROM " + rule.table + " WHERE " + rule.column + " < $1" + (rule.only != "" ? " AND " + rule.only : ""), [jsonValue(before)]) {
+        ok(_) => {},
+        err(e) => { eprintln("[retention] " + rule.table + ": " + e.message) },
+    }
+}
+
+func tidyRecordings(db: SqlDb, now: number) {
+    for org in rowsOrLog(db, "[retention] recordings", "SELECT organization_id, retention_days FROM org_session_recording_settings", []) {
+        before := isoAt(now - max(1, min(3650, org.num("retention_days"))) * DAY)
+        for old in rowsOrLog(db, "[retention] recordings", "SELECT id FROM ssh_session_recordings WHERE organization_id = $1 AND started_at < $2 AND last_activity_at < $2 AND status <> 'recording'", [org.get("organization_id"), jsonValue(before)]) {
+            _parts := rowsOrLog(db, "[retention] recordings", "DELETE FROM ssh_session_recording_chunks WHERE recording_id = $1 RETURNING recording_id", [old.get("id")])
+            _whole := rowsOrLog(db, "[retention] recordings", "DELETE FROM ssh_session_recordings WHERE id = $1 RETURNING id", [old.get("id")])
+        }
+    }
+    // Its server went away without ending it.
+    _settled := rowsOrLog(db, "[retention] recordings", "UPDATE ssh_session_recordings SET status = 'abandoned', ended_at = COALESCE(ended_at, last_activity_at, started_at) WHERE status = 'recording' AND COALESCE(last_activity_at, started_at) < $1 RETURNING id", [jsonValue(isoAt(now - 600))])
+}
+
+export func tidyHistory(services: ApiServices) void {
+    db := services.db
+    now := currentUnixSec(services)
+    for rule in rules() { drop(db, rule, isoAt(now - rule.days * DAY)) }
+    for rule in dayRules() { drop(db, rule, dayOf((now - rule.days * DAY) * 1000)) }
+    tidyRecordings(db, now)
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { findRow, findRows } from "./found"
+    import { initCoreSchema } from "./schema_sql"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+
+    [test]
+    func only_old_history_goes() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        now := 1766656800
+        for rule in rules() { assertEq(findRows(db, "SELECT 1 FROM " + rule.table + " WHERE " + rule.column + " < '2000-01-01'" + (rule.only != "" ? " AND " + rule.only : ""), []).problem, "") }
+        for rule in dayRules() { assertEq(findRows(db, "SELECT 1 FROM " + rule.table + " WHERE " + rule.column + " < '2000-01-01'", []).problem, "") }
+        for old in [Json { id: "a", days: 300 }, Json { id: "b", days: 370 }] {
+            _s := sqlExec(db, "INSERT INTO account_quota_snapshots (id, organization_id, account_id, quota_key, quota_limit, used, utilization, observed_at) VALUES ($1, 'o', 'a', 'q', 1, 1, 1, $2)", [old.get("id"), jsonValue(isoAt(now - old.num("days") * DAY))])
+        }
+        tidyHistory(ApiServices { db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, nowSec: () => now })
+        assertEq(findRow(db, "SELECT id FROM account_quota_snapshots", []).row.text("id"), "a")
+    }
+}

@@ -1,0 +1,601 @@
+import { jsonValue, readJson } from "std/json"
+import { join, split, trim, toLower, toUpper, startsWith, lastIndexOf, substring, len } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { findMatches, testPattern } from "std/regex"
+import { includes } from "std/collections"
+import {
+    tAccount,
+    tSubscription,
+    tDatabase,
+    tVpcPeering,
+    tTransitGateway,
+    tPscEndpoint,
+    tAclRule,
+    tAclRole,
+    tAclUser,
+    tCloudAccount,
+    hoursPerMonth,
+    emptyDatabaseMb
+} from "./constants"
+
+func round2(n: number) number {
+    return round(n * 100) / 100
+}
+
+func numVal(v: Json) Json {
+    if !v.present() { return jsonValue(null) }
+    if v.kind() == "number" {
+        n := v.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if v.kind() == "string" {
+        n := parseNumber(v.asText())
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+export func compactFields(fields: Json) Json {
+    if fields.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in fields.keys() {
+        v := fields.get(k)
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        if v.kind() == "number" && !finite(v.asNum()) { continue }
+        out = out.set(k, v)
+    }
+    return out
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentExternalId: string
+) Json {
+    nowIso := isoFromMillis(now())
+    label := displayName != "" ? displayName : externalId
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "redis-cloud",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: label,
+        fields: compactFields(fields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + tSubscription() + ":" + parentExternalId))
+    }
+    return inst
+}
+
+export func subscriptionExternalId(kind: string, id: string) string {
+    prefix := kind == "pro" ? "pro" : "ess"
+    return prefix + "-" + id
+}
+
+export func parseSubscriptionExternalId(externalId: string) Json {
+    matches := findMatches("^(pro|ess)-(\\d+)$", "", externalId).list()
+    if matches.length == 0 { return jsonValue(null) }
+    parts := matches[0].list()
+    if parts.length < 3 { return jsonValue(null) }
+    kind := parts[1].asText() == "pro" ? "pro" : "essentials"
+    return Json { kind, id: parts[2].asText() }
+}
+
+export func proMonthlyPrice(pricing: Json[]) Json {
+    var total = 0
+    var priced = false
+    var currency = ""
+    for line in pricing {
+        unitVal := numVal(line.get("pricePerUnit"))
+        if unitVal.kind() != "number" { continue }
+        qtyRaw := line.get("quantity")
+        qtyVal := qtyRaw.present() ? numVal(qtyRaw) : jsonValue(1)
+        if qtyVal.kind() != "number" { continue }
+        unit := unitVal.asNum()
+        qty := qtyVal.asNum()
+        period := toLower(line.text("pricePeriod"))
+        perMonth := startsWith(period, "hour") ? unit * qty * hoursPerMonth() : unit * qty
+        total = total + perMonth
+        priced = true
+        if currency == "" && line.text("priceCurrency") != "" {
+            currency = line.text("priceCurrency")
+        }
+    }
+    var out = Json {}
+    if priced { out = out.set("amount", jsonValue(round2(total))) }
+    if currency != "" { out = out.set("currency", jsonValue(currency)) }
+    return out
+}
+
+func shardLines(pricing: Json[]) Json[] {
+    var out: Json[] = []
+    for p in pricing {
+        if testPattern("shard", "i", p.text("type")) || testPattern("shard", "i", p.text("quantityMeasurement")) {
+            out.push(p)
+        }
+    }
+    return out
+}
+
+export func mapProSubscription(accountId: string, s: Json) Json {
+    cloudDetails := s.rows("cloudDetails")
+    var providers: string[] = []
+    var regions: Json[] = []
+    var regionNames: string[] = []
+    var cidrs: string[] = []
+    var multiAz = false
+    for c in cloudDetails {
+        prov := c.text("provider")
+        if prov != "" && !includes(providers, prov) { providers.push(prov) }
+        for r in c.rows("regions") {
+            regions.push(r)
+            rn := r.text("region")
+            if rn != "" { regionNames.push(rn) }
+            if r.flag("multipleAvailabilityZones") { multiAz = true }
+            for net in r.rows("networking") {
+                dc := net.text("deploymentCIDR")
+                if dc != "" { cidrs.push(dc) }
+            }
+        }
+    }
+    pricing := s.rows("subscriptionPricing")
+    shards := shardLines(pricing)
+    var shardCount = 0
+    var shardTypes: string[] = []
+    for sh in shards {
+        q := numVal(sh.get("quantity"))
+        if q.kind() == "number" { shardCount = shardCount + q.asNum() }
+        td := sh.text("typeDetails")
+        if td != "" { shardTypes.push(td) }
+    }
+    price := proMonthlyPrice(pricing)
+    var fields = Json {
+        name: s.text("name"),
+        plan: "Pro",
+        status: s.text("status"),
+        provider: join(providers, ", "),
+        region: join(regionNames, ", "),
+        deploymentType: s.text("deploymentType"),
+        memoryStorage: s.text("memoryStorage"),
+        shardType: join(shardTypes, ", "),
+        paymentMethodType: s.text("paymentMethodType"),
+        multiAz,
+        deploymentCidr: join(cidrs, ", ")
+    }
+    if s.get("numberOfDatabases").kind() == "number" {
+        fields = fields.set("numberOfDatabases", s.get("numberOfDatabases"))
+    }
+    if shards.length > 0 {
+        fields = fields.set("shards", jsonValue(shardCount))
+    }
+    if price.get("amount").kind() == "number" {
+        fields = fields.set("monthlyPrice", price.get("amount"))
+    }
+    if price.text("currency") != "" {
+        fields = fields.set("priceCurrency", jsonValue(price.text("currency")))
+    }
+    if s.get("publicEndpointAccess").kind() == "boolean" {
+        fields = fields.set("publicEndpointAccess", s.get("publicEndpointAccess"))
+    }
+    if cloudDetails.length > 0 && cloudDetails[0].get("cloudAccountId").present() {
+        fields = fields.set("cloudAccountId", jsonValue(cloudDetails[0].text("cloudAccountId")))
+    }
+    idStr := s.text("id")
+    display := s.text("name") != "" ? s.text("name") : "Subscription " + idStr
+    var inst = makeInstance(accountId, tSubscription(), subscriptionExternalId("pro", idStr), display, fields, "")
+    promEp := s.text("prometheusEndpoint")
+    if promEp != "" {
+        inst = inst.set("resolvedOutputs", Json { prometheusEndpoint: promEp })
+    }
+    return inst
+}
+
+export func mapEssentialsSubscription(accountId: string, s: Json) Json {
+    unit := toUpper(s.text("sizeMeasurementUnit") != "" ? s.text("sizeMeasurementUnit") : "GB")
+    sizeRaw := numVal(s.get("size"))
+    var sizeGb = jsonValue(null)
+    if sizeRaw.kind() == "number" {
+        sizeGb = unit == "MB" ? jsonValue(round2(sizeRaw.asNum() / 1024)) : sizeRaw
+    }
+    priceRaw := numVal(s.get("price"))
+    var monthly = jsonValue(null)
+    if priceRaw.kind() == "number" {
+        period := toLower(s.text("pricePeriod") != "" ? s.text("pricePeriod") : "month")
+        monthly = startsWith(period, "hour") ? jsonValue(round2(priceRaw.asNum() * hoursPerMonth())) : priceRaw
+    }
+    var fields = Json {
+        name: s.text("name"),
+        plan: "Essentials",
+        status: s.text("status"),
+        provider: s.text("provider"),
+        region: s.text("region"),
+        deploymentType: s.text("availability"),
+        planName: s.text("planName"),
+        priceCurrency: s.text("priceCurrency"),
+        paymentMethodType: s.text("paymentMethodType"),
+        createdAt: s.text("creationDate"),
+        free: priceRaw.kind() == "number" && priceRaw.asNum() == 0
+    }
+    if sizeGb.kind() == "number" { fields = fields.set("planSizeGb", sizeGb) }
+    if monthly.kind() == "number" { fields = fields.set("monthlyPrice", monthly) }
+    if s.get("planId").present() { fields = fields.set("planId", jsonValue(s.text("planId"))) }
+    if s.get("paymentMethodId").present() {
+        fields = fields.set("paymentMethodId", jsonValue(s.text("paymentMethodId")))
+    }
+    idStr := s.text("id")
+    display := s.text("name") != "" ? s.text("name") : "Subscription " + idStr
+    return makeInstance(accountId, tSubscription(), subscriptionExternalId("essentials", idStr), display, fields, "")
+}
+
+export func splitEndpoint(endpoint: string) Json {
+    if endpoint == "" { return Json { host: "", port: "" } }
+    idx := lastIndexOf(endpoint, ":")
+    if idx <= 0 { return Json { host: endpoint, port: "" } }
+    return Json {
+        host: substring(endpoint, 0, idx),
+        port: substring(endpoint, idx + 1, len(endpoint))
+    }
+}
+
+export func databaseMemoryLimitGb(db: Json) Json {
+    if db.get("memoryLimitInGb").kind() == "number" {
+        return db.get("memoryLimitInGb")
+    }
+    if db.get("planMemoryLimit").kind() == "number" {
+        unit := toUpper(db.text("memoryLimitMeasurementUnit") != "" ? db.text("memoryLimitMeasurementUnit") : "GB")
+        v := db.num("planMemoryLimit")
+        return unit == "MB" ? jsonValue(round2(v / 1024)) : jsonValue(v)
+    }
+    if db.get("datasetSizeInGb").kind() == "number" {
+        v := db.num("datasetSizeInGb")
+        return db.flag("replication") ? jsonValue(v * 2) : jsonValue(v)
+    }
+    return jsonValue(null)
+}
+
+export func databaseDatasetGb(db: Json) Json {
+    if db.get("datasetSizeInGb").kind() == "number" {
+        return db.get("datasetSizeInGb")
+    }
+    if db.get("planDatasetSize").kind() == "number" {
+        unit := toUpper(db.text("memoryLimitMeasurementUnit") != "" ? db.text("memoryLimitMeasurementUnit") : "GB")
+        v := db.num("planDatasetSize")
+        return unit == "MB" ? jsonValue(round2(v / 1024)) : jsonValue(v)
+    }
+    limitVal := databaseMemoryLimitGb(db)
+    if limitVal.kind() != "number" { return jsonValue(null) }
+    return db.flag("replication") ? jsonValue(limitVal.asNum() / 2) : limitVal
+}
+
+export func mapDatabase(accountId: string, db: Json, ctx: Json) Json {
+    datasetGb := databaseDatasetGb(db)
+    usedMbVal := db.get("memoryUsedInMb").kind() == "number" ? db.get("memoryUsedInMb") : jsonValue(null)
+    var usedPct = jsonValue(null)
+    if usedMbVal.kind() == "number" && datasetGb.kind() == "number" && datasetGb.asNum() != 0 {
+        usedPct = jsonValue(round2((usedMbVal.asNum() / (datasetGb.asNum() * 1024)) * 100))
+    }
+    throughput := db.get("throughputMeasurement")
+    var throughputStr = ""
+    var throughputOps = jsonValue(null)
+    if throughput.kind() == "object" && throughput.get("value").present() {
+        by := throughput.text("by")
+        val := throughput.text("value")
+        unit := by == "number-of-shards" ? "shards" : "ops/sec"
+        throughputStr = val + " " + unit
+        if by == "operations-per-second" && throughput.get("value").kind() == "number" {
+            throughputOps = throughput.get("value")
+        }
+    }
+    empty := !ctx.flag("free") &&
+        toLower(db.text("status")) == "active" &&
+        usedMbVal.kind() == "number" &&
+        usedMbVal.asNum() < emptyDatabaseMb()
+    security := db.get("security")
+    var defaultUser = jsonValue(null)
+    if security.kind() == "object" {
+        if security.get("enableDefaultUser").kind() == "boolean" {
+            defaultUser = security.get("enableDefaultUser")
+        } else if security.get("defaultUserEnabled").kind() == "boolean" {
+            defaultUser = security.get("defaultUserEnabled")
+        }
+    }
+    var mods: string[] = []
+    for m in db.rows("modules") {
+        mn := m.text("capabilityName") != "" ? m.text("capabilityName") : m.text("name")
+        if mn != "" { mods.push(mn) }
+    }
+    var srcIps: string[] = []
+    if security.kind() == "object" {
+        for ip in security.rows("sourceIps") {
+            if ip.asText() != "" { srcIps.push(ip.asText()) }
+        }
+    }
+    var alertParts: string[] = []
+    for a in db.rows("alerts") {
+        an := a.text("name")
+        if an != "" {
+            alertParts.push(an + "=" + a.text("value"))
+        }
+    }
+    backup := db.get("backup")
+    clustering := db.get("clustering")
+    redisVer := db.text("redisVersion") != "" ? db.text("redisVersion") : db.text("redisVersionCompliance")
+    kind := ctx.text("kind")
+    subId := ctx.text("subscriptionId")
+    var fields = Json {
+        name: db.text("name"),
+        plan: kind == "pro" ? "Pro" : "Essentials",
+        subscriptionId: subId,
+        subscriptionName: ctx.text("subscriptionName"),
+        status: db.text("status"),
+        provider: db.text("provider"),
+        region: db.text("region"),
+        protocol: db.text("protocol"),
+        redisVersion: redisVer,
+        respVersion: db.text("respVersion"),
+        throughput: throughputStr,
+        modules: join(mods, ", "),
+        dataPersistence: db.text("dataPersistence"),
+        dataEvictionPolicy: db.text("dataEvictionPolicy"),
+        enableTls: security.kind() == "object" ? security.flag("enableTls") : false,
+        sourceIps: join(srcIps, ", "),
+        publicEndpoint: db.text("publicEndpoint"),
+        privateEndpoint: db.text("privateEndpoint"),
+        alerts: join(alertParts, ", "),
+        backupInterval: backup.kind() == "object" ? backup.text("interval") : "",
+        activatedOn: db.text("activatedOn"),
+        lastModified: db.text("lastModified")
+    }
+    memLimit := databaseMemoryLimitGb(db)
+    if memLimit.kind() == "number" { fields = fields.set("memoryLimitGb", memLimit) }
+    if datasetGb.kind() == "number" { fields = fields.set("datasetSizeGb", datasetGb) }
+    if usedMbVal.kind() == "number" { fields = fields.set("memoryUsedMb", usedMbVal) }
+    if usedPct.kind() == "number" { fields = fields.set("memoryUsedPct", usedPct) }
+    if throughputOps.kind() == "number" { fields = fields.set("throughputOpsPerSec", throughputOps) }
+    if clustering.kind() == "object" && clustering.get("numberOfShards").kind() == "number" {
+        fields = fields.set("shards", clustering.get("numberOfShards"))
+    }
+    if db.get("replication").kind() == "boolean" {
+        fields = fields.set("replication", db.get("replication"))
+    }
+    if defaultUser.kind() == "boolean" {
+        fields = fields.set("defaultUserEnabled", defaultUser)
+    }
+    if backup.kind() == "object" && backup.get("remoteBackupEnabled").kind() == "boolean" {
+        fields = fields.set("backupEnabled", backup.get("remoteBackupEnabled"))
+    }
+    if empty {
+        fields = fields.set("savingsFlag", jsonValue("empty"))
+    }
+    dbId := db.text("databaseId")
+    display := db.text("name") != "" ? db.text("name") : "Database " + dbId
+    return makeInstance(accountId, tDatabase(), dbId, display, fields, subscriptionExternalId(kind, subId))
+}
+
+export func parseAlerts(raw: Json) Json {
+    var out = Json {}
+    text := raw.asText()
+    if text == "" { return out }
+    for part in split(text, ",") {
+        pieces := split(part, "=")
+        if pieces.length < 2 { continue }
+        name := trim(pieces[0])
+        if name == "" { continue }
+        n := parseNumber(trim(pieces[1]))
+        if finite(n) {
+            out = out.set(name, jsonValue(n))
+        }
+    }
+    return out
+}
+
+export func mapVpcPeering(accountId: string, subscriptionId: string, provider: string, p: Json) Json {
+    var cidrs: string[] = []
+    for c in p.rows("vpcCidrs") {
+        vc := c.text("vpcCidr")
+        if vc != "" { cidrs.push(vc) }
+    }
+    if cidrs.length == 0 && p.text("vpcCidr") != "" {
+        cidrs.push(p.text("vpcCidr"))
+    }
+    peerId := p.text("vpcPeeringId")
+    var label = p.text("vpcUid")
+    if label == "" { label = p.text("networkName") }
+    if label == "" { label = "Peering " + peerId }
+    cloudPeer := p.text("cloudPeeringId") != "" ? p.text("cloudPeeringId") : p.text("awsPeeringUid")
+    fields := Json {
+        status: p.text("status"),
+        subscriptionId,
+        provider,
+        region: p.text("regionName"),
+        awsAccountId: p.text("awsAccountId"),
+        vpcId: p.text("vpcUid"),
+        vpcCidrs: join(cidrs, ", "),
+        gcpProject: p.text("projectUid"),
+        gcpNetwork: p.text("networkName"),
+        redisProject: p.text("redisProjectUid"),
+        redisNetwork: p.text("redisNetworkName"),
+        cloudPeeringId: cloudPeer
+    }
+    return makeInstance(
+        accountId,
+        tVpcPeering(),
+        subscriptionId + "/" + peerId,
+        label,
+        fields,
+        subscriptionExternalId("pro", subscriptionId)
+    )
+}
+
+export func mapTransitGateway(accountId: string, subscriptionId: string, t: Json) Json {
+    var cidrs: string[] = []
+    for c in t.rows("cidrs") {
+        addr := c.text("cidrAddress")
+        if addr != "" { cidrs.push(addr) }
+    }
+    tid := t.text("id")
+    label := t.text("awsTgwUid") != "" ? t.text("awsTgwUid") : "Transit gateway " + tid
+    fields := Json {
+        status: t.text("status"),
+        subscriptionId,
+        awsTgwId: t.text("awsTgwUid"),
+        awsAccountId: t.text("awsAccountId"),
+        attachmentId: t.text("attachmentUid"),
+        attachmentStatus: t.text("attachmentStatus"),
+        cidrs: join(cidrs, ", ")
+    }
+    return makeInstance(
+        accountId,
+        tTransitGateway(),
+        subscriptionId + "/" + tid,
+        label,
+        fields,
+        subscriptionExternalId("pro", subscriptionId)
+    )
+}
+
+export func mapPscEndpoint(accountId: string, subscriptionId: string, service: Json, e: Json) Json {
+    svcId := service.text("id")
+    epId := e.text("id")
+    label := e.text("endpointConnectionName") != "" ? e.text("endpointConnectionName") : "Endpoint " + epId
+    fields := Json {
+        status: e.text("status"),
+        subscriptionId,
+        pscServiceId: svcId,
+        serviceStatus: service.text("status"),
+        connectionHostName: service.text("connectionHostName"),
+        gcpProjectId: e.text("gcpProjectId"),
+        gcpVpcName: e.text("gcpVpcName"),
+        gcpVpcSubnetName: e.text("gcpVpcSubnetName"),
+        endpointConnectionName: e.text("endpointConnectionName")
+    }
+    return makeInstance(
+        accountId,
+        tPscEndpoint(),
+        subscriptionId + "/" + svcId + "/" + epId,
+        label,
+        fields,
+        subscriptionExternalId("pro", subscriptionId)
+    )
+}
+
+export func mapAclRule(accountId: string, r: Json) Json {
+    rid := r.text("id")
+    display := r.text("name") != "" ? r.text("name") : "Rule " + rid
+    fields := Json {
+        name: r.text("name"),
+        rule: r.text("acl"),
+        isDefault: r.flag("isDefault"),
+        status: r.text("status")
+    }
+    return makeInstance(accountId, tAclRule(), rid, display, fields, "")
+}
+
+export func mapAclRole(accountId: string, r: Json) Json {
+    var dbNames: string[] = []
+    var ruleNames: string[] = []
+    var ruleSpec: Json[] = []
+    for rule in r.rows("redisRules") {
+        rn := rule.text("ruleName")
+        if rn != "" { ruleNames.push(rn) }
+        var specDbs: string[] = []
+        for db in rule.rows("databases") {
+            dn := db.text("databaseName") != "" ? db.text("databaseName") : db.text("databaseId")
+            if dn != "" && !includes(dbNames, dn) { dbNames.push(dn) }
+            if db.get("subscriptionId").present() && db.get("databaseId").present() {
+                specDbs.push(db.text("subscriptionId") + "/" + db.text("databaseId"))
+            }
+        }
+        if rn != "" {
+            ruleSpec.push(Json { ruleName: rn, databases: specDbs })
+        }
+    }
+    var userNames: string[] = []
+    for u in r.rows("users") {
+        un := u.text("name")
+        if un != "" { userNames.push(un) }
+    }
+    var fields = Json {
+        name: r.text("name"),
+        rules: join(ruleNames, ", "),
+        databases: join(dbNames, ", "),
+        users: join(userNames, ", "),
+        status: r.text("status")
+    }
+    if ruleSpec.length > 0 {
+        fields = fields.set("ruleSpec", jsonValue(jsonValue(ruleSpec).encode()))
+    }
+    rid := r.text("id")
+    display := r.text("name") != "" ? r.text("name") : "Role " + rid
+    return makeInstance(accountId, tAclRole(), rid, display, fields, "")
+}
+
+export func parseRuleSpec(raw: Json) Json[] {
+    if raw.kind() != "string" || raw.asText() == "" { return [] }
+    parsed := readJson(raw.asText())
+    if parsed.kind() != "array" { return [] }
+    var out: Json[] = []
+    for item in parsed.list() {
+        if item.kind() == "object" &&
+            item.get("ruleName").kind() == "string" &&
+            item.get("databases").kind() == "array" {
+            out.push(item)
+        }
+    }
+    return out
+}
+
+export func mapAclUser(accountId: string, u: Json) Json {
+    uid := u.text("id")
+    display := u.text("name") != "" ? u.text("name") : "User " + uid
+    fields := Json {
+        name: u.text("name"),
+        role: u.text("role"),
+        status: u.text("status")
+    }
+    return makeInstance(accountId, tAclUser(), uid, display, fields, "")
+}
+
+export func mapCloudAccount(accountId: string, c: Json) Json {
+    cid := c.text("id")
+    display := c.text("name") != "" ? c.text("name") : "Cloud account " + cid
+    fields := Json {
+        name: c.text("name"),
+        provider: c.text("provider"),
+        status: c.text("status"),
+        accessKeyId: c.text("accessKeyId"),
+        signInLoginUrl: c.text("signInLoginUrl"),
+        awsConsoleRoleArn: c.text("awsConsoleRoleArn"),
+        awsUserArn: c.text("awsUserArn")
+    }
+    return makeInstance(accountId, tCloudAccount(), cid, display, fields, "")
+}
+
+export func mapAccount(accountId: string, a: Json, paymentMethodCount: Json) Json {
+    keyObj := a.get("key")
+    ownerObj := keyObj.kind() == "object" ? keyObj.get("owner") : Json {}
+    keyOwner := ownerObj.kind() == "object" ? (ownerObj.text("email") != "" ? ownerObj.text("email") : ownerObj.text("name")) : ""
+    var fields = Json {
+        name: a.text("name"),
+        accountId: a.get("id").present() ? a.text("id") : "",
+        marketplaceStatus: a.text("marketplaceStatus"),
+        keyName: keyObj.kind() == "object" ? keyObj.text("name") : "",
+        keyOwner
+    }
+    if paymentMethodCount.kind() == "number" {
+        fields = fields.set("paymentMethods", paymentMethodCount)
+    }
+    display := a.text("name") != "" ? a.text("name") : "Redis Cloud account"
+    return makeInstance(accountId, tAccount(), "account", display, fields, "")
+}

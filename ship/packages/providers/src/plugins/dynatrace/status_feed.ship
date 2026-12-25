@@ -1,0 +1,168 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, substring, len } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func statusPageUrl() string { return "https://status.dynatrace.com" }
+
+func isIgnoredContainer(name: string) bool {
+    return includes([
+        "Dynatrace Support Portal",
+        "Dynatrace University",
+        "Dynatrace Community",
+        "Dynatrace Search",
+        "Dynatrace Website",
+        "Dynatrace Hub"
+    ], name)
+}
+
+export func parseContainer(name: string) Json {
+    if isIgnoredContainer(name) { return jsonValue(null) }
+    matches := findMatches("^([A-Za-z]+)-(AWS|Azure|GCP)-([a-z-]+)$", "i", trim(name)).list()
+    if matches.length > 0 && matches[0].list().length > 3 {
+        parts := matches[0].list()
+        service := parts[1].asText()
+        cloud := toLower(parts[2].asText())
+        geo := toLower(parts[3].asText())
+        return Json { service, region: cloud + "-" + geo }
+    }
+    return Json { service: name }
+}
+
+func impactFor(code: number) string {
+    if code >= 500 { return "critical" }
+    if code >= 400 { return "major" }
+    if code >= 300 { return "minor" }
+    return "maintenance"
+}
+
+func isoOrEpoch(value: string) string {
+    if value == "" { return isoFromMillis(0) }
+    ms := isoMillis(value)
+    if !finite(ms) { return isoFromMillis(0) }
+    out := isoFromMillis(ms)
+    return out != "" ? out : isoFromMillis(0)
+}
+
+func scopeOf(names: string[]) Json {
+    var regions: string[] = []
+    var services: string[] = []
+    for name in names {
+        parsed := parseContainer(name)
+        if !parsed.present() || parsed.kind() != "object" { continue }
+        svc := parsed.text("service")
+        reg := parsed.text("region")
+        if svc != "" && !includes(services, svc) { services.push(svc) }
+        if reg != "" && !includes(regions, reg) { regions.push(reg) }
+    }
+    return Json {
+        regions,
+        services,
+        resourceTypes: ["environment"]
+    }
+}
+
+func clip(text: string, maxLen: number) string {
+    return len(text) > maxLen ? substring(text, 0, maxLen) : text
+}
+
+export func parseStatusFeedResult(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() != "object" {
+        return Json { ok: false, incidents: [], error: "Dynatrace status feed: invalid JSON" }
+    }
+    result := parsed.get("result")
+    if result.kind() != "object" || result.get("status").kind() != "array" {
+        return Json { ok: false, incidents: [], error: "Dynatrace status feed: missing result.status containers" }
+    }
+    var out: Json[] = []
+    var covered: string[] = []
+    pageUrl := statusPageUrl()
+
+    for raw in result.rows("incidents") {
+        extId := raw.text("id") != "" ? raw.text("id") : (raw.text("_id") != "" ? raw.text("_id") : raw.text("name"))
+        if extId == "" { continue }
+        var names: string[] = []
+        for c in raw.rows("containers_affected") {
+            n := c.text("name")
+            if n != "" { names.push(n) }
+        }
+        for c in raw.rows("components_affected") {
+            n := c.text("name")
+            if n != "" { names.push(n) }
+        }
+        for n in names {
+            if !includes(covered, n) { covered.push(n) }
+        }
+        scope := scopeOf(names)
+        if names.length > 0 && scope.rows("services").length == 0 { continue }
+
+        var latestMs = -1
+        var latestMsg = jsonValue(null)
+        for m in raw.rows("messages") {
+            dt := m.text("datetime")
+            if dt == "" { continue }
+            ms := isoMillis(dt)
+            if finite(ms) && (latestMsg.kind() != "object" || ms > latestMs) {
+                latestMs = ms
+                latestMsg = m
+            }
+        }
+
+        rawName := raw.text("name")
+        title := rawName != "" ? clip(stripStatusHtml(rawName), 300) : "Dynatrace incident"
+        var item = Json {
+            externalId: extId,
+            title,
+            state: "identified",
+            impact: "major",
+            url: pageUrl,
+            startedAt: isoOrEpoch(raw.text("datetime_open")),
+            regions: scope.get("regions"),
+            services: scope.get("services"),
+            resourceTypes: scope.get("resourceTypes")
+        }
+        if latestMsg.kind() == "object" {
+            details := latestMsg.text("details")
+            dt := latestMsg.text("datetime")
+            if details != "" {
+                item = item.set("lastUpdateText", jsonValue(clip(stripStatusHtml(details), 500)))
+            }
+            if dt != "" {
+                item = item.set("lastUpdateAt", jsonValue(isoOrEpoch(dt)))
+            }
+        }
+        if names.length == 0 {
+            item = item.set("providerWide", jsonValue(true))
+        }
+        out.push(item)
+    }
+
+    for group in result.rows("status") {
+        for c in group.rows("containers") {
+            code := c.get("status_code").kind() == "number" ? c.num("status_code") : 100
+            cName := c.text("name")
+            if code <= 100 || cName == "" || includes(covered, cName) { continue }
+            scope := scopeOf([cName])
+            if scope.rows("services").length == 0 { continue }
+            cid := c.text("id") != "" ? c.text("id") : (c.text("_id") != "" ? c.text("_id") : cName)
+            cStatus := c.text("status") != "" ? c.text("status") : "degraded"
+            out.push(Json {
+                externalId: "container-" + cid,
+                title: cName + ": " + cStatus,
+                state: code == 200 ? "monitoring" : "identified",
+                impact: impactFor(code),
+                url: pageUrl,
+                startedAt: isoOrEpoch(c.text("updated")),
+                regions: scope.get("regions"),
+                services: scope.get("services"),
+                resourceTypes: scope.get("resourceTypes")
+            })
+        }
+    }
+
+    return Json { ok: true, incidents: out, error: "" }
+}

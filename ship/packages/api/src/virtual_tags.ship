@@ -1,0 +1,590 @@
+// Tags an organization works out from its own rules rather than reading them
+// from a provider. The first rule that claims a cost row decides its value.
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
+import { jsonValue } from "std/json"
+import { SqlDb } from "std/sql"
+import { asciiLower, asciiUpper, join, len, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { isoMillis } from "std/time"
+import { abs, finite, round } from "std/math"
+import { jsonColumn } from "./auth"
+import { parseQuery, passes, valueOf } from "./cost_query"
+import { rowsOrLog } from "./found"
+import { orNull } from "./inventory"
+import { dayPlus } from "./ranges"
+
+export struct Share {
+    value: string
+    weight: number
+}
+
+struct Source {
+    tagKey: string
+    prefix: string
+    filters: Json[]
+}
+
+struct Weights {
+    each: number[]
+}
+
+struct Rule {
+    filters: Json[]
+    startsOn: string
+    endsOn: string
+    // value, tag, split or metric_split
+    kind: string
+    value: string
+    sources: Source[]
+    fold: string
+    shares: Share[]
+    // The days every metric of a split has a usable value, in order.
+    days: string[]
+    weights: Dict<Weights>
+}
+
+export struct Tag {
+    key: string
+    fallback: string
+    // Whether a row can be shared between values.
+    splits: bool
+    rules: Rule[]
+}
+
+export struct Tags {
+    byKey: Dict<Tag>
+    // Why a tag couldn't be worked out, or "".
+    problem: string
+}
+
+// Production compares a reference chain this long at most.
+const DEEPEST = 5
+
+export func missingTag(key: string) string { return "The virtual tag \"" + key + "\" does not exist in this organization. It may have been deleted; edit the filter or grouping that references it." }
+
+// ------------------------------------------------------------- definitions
+
+func queriesOf(rule: Json) string[] {
+    var out = [rule.text("query")]
+    for s in rule.rows("sources") { out.push(s.text("query")) }
+    return out
+}
+
+// Other virtual tags these rules filter on.
+export func usesTags(rules: Json[]) string[] {
+    var out: string[] = []
+    for rule in rules {
+        for q in queriesOf(rule) {
+            for f in parseQuery(q).filters { if f.text("dimension") == "virtual_tag" && !includes(out, f.text("tagKey")) { out.push(f.text("tagKey")) } }
+        }
+    }
+    return out
+}
+
+export func splitsRows(rules: Json[]) bool {
+    for r in rules { if r.text("kind") == "split" || r.text("kind") == "metric_split" { return true } }
+    return false
+}
+
+export func metricsOf(rules: Json[]) string[] {
+    var out: string[] = []
+    for r in rules {
+        if r.text("kind") != "metric_split" { continue }
+        for a in r.rows("allocations") { if a.text("metricId") != "" && !includes(out, a.text("metricId")) { out.push(a.text("metricId")) } }
+    }
+    return out
+}
+
+// The tags these filters and this grouping need worked out.
+export func tagKeys(filters: Json[], groupBy: string, groupKey: string) string[] {
+    var out: string[] = []
+    for f in filters { if f.text("dimension") == "virtual_tag" && f.text("tagKey") != "" && !includes(out, f.text("tagKey")) { out.push(f.text("tagKey")) } }
+    if groupBy == "virtual_tag" && groupKey != "" && !includes(out, groupKey) { out.push(groupKey) }
+    return out
+}
+
+export struct MetricValues {
+    byDay: Dict<number>
+}
+
+export func metricValues(db: SqlDb, orgId: string, ids: string[], from_: string, to: string) Dict<MetricValues> {
+    out := dict<MetricValues>()
+    for id in ids {
+        byDay := dict<number>()
+        for r in rowsOrLog(db, "[virtual-tags]", "SELECT CAST(day AS TEXT) AS day, value FROM business_metric_values WHERE organization_id = $1 AND metric_id = $2 AND day >= $3 AND day <= $4", [jsonValue(orgId), jsonValue(id), jsonValue(dayPlus(from_, -366)), jsonValue(to)]) { byDay.put(r.text("day"), r.num("value")) }
+        out.put(id, MetricValues { byDay })
+    }
+    return out
+}
+
+func compiledRule(rule: Json, values: Dict<MetricValues>, tags: Tags) Rule {
+    filtersIn := (query: string) => {
+        parsed := parseQuery(query)
+        if parsed.problem != "" { tags.problem = parsed.problem }
+        return parsed.filters
+    }
+    kind := rule.text("kind")
+    var sources: Source[] = []
+    for s in rule.rows("sources") { sources.push(Source { tagKey: s.text("tagKey"), prefix: s.text("valuePrefix"), filters: filtersIn(s.text("query")) }) }
+    parts := rule.rows("allocations")
+    var whole = 0
+    for a in parts { whole = whole + a.num("percent") }
+    var shares: Share[] = []
+    for a in parts { shares.push(Share { value: a.text("value"), weight: kind == "split" && whole > 0 ? a.num("percent") / whole : 1 / parts.length }) }
+    var days: string[] = []
+    weights := dict<Weights>()
+    if kind == "metric_split" && parts.length > 0 {
+        none := MetricValues { byDay: dict<number>() }
+        for day in values.getOr(parts[0].text("metricId"), none).byDay.keys() {
+            var each: number[] = []
+            var sum = 0
+            for a in parts {
+                n := values.getOr(a.text("metricId"), none).byDay.getOr(day, -1)
+                each.push(n)
+                sum = sum + n
+            }
+            var usable = sum > 0
+            for n in each { if n < 0 || !finite(n) { usable = false } }
+            if !usable { continue }
+            var share: number[] = []
+            for n in each { share.push(n / sum) }
+            days.push(day)
+            weights.put(day, Weights { each: share })
+        }
+        days = sorted(days, compareText)
+    }
+    return Rule { filters: filtersIn(rule.text("query")), startsOn: rule.text("startsOn"), endsOn: rule.text("endsOn"), kind, value: rule.text("value"), sources, fold: rule.text("valueTransform"), shares, days, weights }
+}
+
+export func compiled(tags: Tags, key: string, fallback: string, rules: Json[], values: Dict<MetricValues>) void {
+    var out: Rule[] = []
+    for r in rules { out.push(compiledRule(r, values, tags)) }
+    tags.byKey.put(key, Tag { key, fallback, splits: splitsRows(rules), rules: out })
+}
+
+// The tags with these keys, and every tag they are built on. Day bounds only
+// matter to splits by metric.
+export func loadTags(db: SqlDb, orgId: string, keys: string[], from_: string, to: string) Tags {
+    tags := Tags { byKey: dict<Tag>(), problem: "" }
+    if keys.length == 0 { return tags }
+    stored := dict<Json>()
+    for row in rowsOrLog(db, "[virtual-tags]", "SELECT key, default_value, rules FROM virtual_tags WHERE organization_id = $1", [jsonValue(orgId)]) { stored.put(row.text("key"), row.set("rules", jsonColumn(row, "rules"))) }
+    var wanted = keys
+    var level = 0
+    for wanted.length > 0 && level <= DEEPEST {
+        var next: string[] = []
+        for key in wanted {
+            if tags.byKey.has(key) || !stored.has(key) { continue }
+            row := stored.getOr(key, Json {})
+            rules := row.rows("rules")
+            compiled(tags, key, row.text("default_value"), rules, metricValues(db, orgId, metricsOf(rules), from_ != "" ? from_ : "1970-01-01", to != "" ? to : "9999-12-31"))
+            for used in usesTags(rules) { next.push(used) }
+        }
+        wanted = next
+        level = level + 1
+    }
+    for key in keys { if !tags.byKey.has(key) { tags.problem = missingTag(key) } }
+    return tags
+}
+
+// What these tags look at in a row: dimensions, and "day" for rules tied to dates.
+export func looksAt(tags: Tags) string[] {
+    var out: string[] = []
+    note := (dimension: string) => { if dimension != "virtual_tag" && !includes(out, dimension) { out.push(dimension) } }
+    for tag in tags.byKey.values() {
+        for rule in tag.rules {
+            if rule.startsOn != "" || rule.endsOn != "" || rule.kind == "metric_split" { note("day") }
+            for f in rule.filters { note(f.text("dimension")) }
+            for s in rule.sources {
+                note("tag")
+                for f in s.filters { note(f.text("dimension")) }
+            }
+        }
+    }
+    return out
+}
+
+// -------------------------------------------------------------- evaluation
+
+func allPass(tags: Tags, filters: Json[], row: Json, depth: number) bool {
+    for f in filters {
+        actual := f.text("dimension") == "virtual_tag" ? single(tags, f.text("tagKey"), row, depth + 1) : valueOf(row, f.text("dimension"), f.text("tagKey"))
+        var values: string[] = []
+        for v in f.rows("values") { values.push(v.asText()) }
+        if !passes(actual, f.text("op"), values) { return false }
+    }
+    return true
+}
+
+// The value a rule copies from the row's own tags, or "".
+func copied(tags: Tags, rule: Rule, row: Json, depth: number) string {
+    for s in rule.sources {
+        found := row.get("tags").text(s.tagKey)
+        if found == "" || !allPass(tags, s.filters, row, depth) { continue }
+        return s.prefix + (rule.fold == "lower" ? asciiLower(found) : (rule.fold == "upper" ? asciiUpper(found) : found))
+    }
+    return ""
+}
+
+// Which rule claims this row, or -1.
+export func claimedBy(tags: Tags, tag: Tag, row: Json, depth: number) number {
+    day := row.text("date")
+    for i, rule := range tag.rules {
+        if (rule.startsOn != "" && day < rule.startsOn) || (rule.endsOn != "" && day > rule.endsOn) { continue }
+        if !allPass(tags, rule.filters, row, depth) { continue }
+        if rule.kind == "tag" && copied(tags, rule, row, depth) == "" { continue }
+        return i
+    }
+    return -1
+}
+
+// The value of a tag that gives every row one.
+func single(tags: Tags, key: string, row: Json, depth: number) string {
+    if !tags.byKey.has(key) || depth > DEEPEST + 1 {
+        tags.problem = tags.byKey.has(key) ? "Virtual tags filtering on \"" + key + "\" nest deeper than " + DEEPEST + " tags, or in a loop. Edit the rules that reference it." : missingTag(key)
+        return ""
+    }
+    tag := tags.byKey.getOr(key, Tag { key, fallback: "", splits: false, rules: [] })
+    if tag.splits {
+        tags.problem = "The virtual tag \"" + key + "\" splits rows between values, so another tag's rule cannot filter on it. Edit the rule that references it."
+        return ""
+    }
+    at := claimedBy(tags, tag, row, depth)
+    if at < 0 { return tag.fallback }
+    rule := tag.rules[at]
+    return rule.kind == "tag" ? copied(tags, rule, row, depth) : rule.value
+}
+
+// A day without usable metrics is shared like the last one that had them.
+func sharesOn(rule: Rule, day: string) Share[] {
+    var at = ""
+    for d in rule.days { if d <= day { at = d } }
+    if at == "" { return rule.shares }
+    each := rule.weights.getOr(at, Weights { each: [] }).each
+    var out: Share[] = []
+    for i, s := range rule.shares { out.push(Share { value: s.value, weight: each[i] }) }
+    return out
+}
+
+export func sharesOf(tags: Tags, tag: Tag, row: Json) Share[] {
+    at := claimedBy(tags, tag, row, 1)
+    if at < 0 { return [Share { value: tag.fallback, weight: 1 }] }
+    rule := tag.rules[at]
+    if rule.kind == "split" { return rule.shares }
+    if rule.kind == "metric_split" { return sharesOn(rule, row.text("date")) }
+    return [Share { value: rule.kind == "tag" ? copied(tags, rule, row, 1) : rule.value, weight: 1 }]
+}
+
+// How many days between these two a split by metric had to guess.
+export func guessedDays(tag: Tag, from_: string, to: string) number {
+    var out = 0
+    for rule in tag.rules {
+        if rule.kind != "metric_split" { continue }
+        last := rule.endsOn != "" && rule.endsOn < to ? rule.endsOn : to
+        var day = rule.startsOn > from_ ? rule.startsOn : from_
+        for day <= last {
+            if !includes(rule.days, day) { out = out + 1 }
+            day = dayPlus(day, 1)
+        }
+    }
+    return out
+}
+
+func scaled(row: Json, weight: number) Json {
+    if weight == 1 { return row }
+    var out = row
+    for field in ["amount", "amortizedAmount", "blendedAmount", "usageAmount", "listPrice"] { out = out.set(field, jsonValue(row.num(field) * weight)) }
+    return out
+}
+
+// The rows with these tags worked out under `virtualTags`. A row that a tag
+// splits comes back once for each value, holding its share of the money.
+export func tagged(tags: Tags, rows: Json[], keys: string[]) Json[] {
+    if keys.length == 0 { return rows }
+    var out: Json[] = []
+    for row in rows {
+        var pieces = [row]
+        for key in keys {
+            if !tags.byKey.has(key) { continue }
+            tag := tags.byKey.getOr(key, Tag { key, fallback: "", splits: false, rules: [] })
+            shares := sharesOf(tags, tag, row)
+            var next: Json[] = []
+            for piece in pieces {
+                known := piece.get("virtualTags").present() ? piece.get("virtualTags") : Json {}
+                for s in shares { next.push(scaled(piece, s.weight).set("virtualTags", known.set(key, jsonValue(s.value)))) }
+            }
+            pieces = next
+        }
+        for piece in pieces { out.push(piece) }
+    }
+    return out
+}
+
+// -------------------------------------------------------------- validation
+
+func tidyRule(rule: Json) Json {
+    kind := rule.text("kind")
+    var sources: Json[] = []
+    if kind == "tag" { for s in rule.rows("sources") { sources.push(Json { tagKey: trim(s.text("tagKey")), valuePrefix: orNull(s.text("valuePrefix")), query: orNull(trim(s.text("query"))) }) } }
+    var parts: Json[] = []
+    if kind == "split" || kind == "metric_split" {
+        for a in rule.rows("allocations") { parts.push(Json { value: trim(a.text("value")), percent: kind == "split" ? a.get("percent") : jsonValue(null), metricId: kind == "metric_split" ? orNull(trim(a.text("metricId"))) : jsonValue(null) }) }
+    }
+    return Json {
+        query: trim(rule.text("query")), description: orNull(trim(rule.text("description"))), startsOn: orNull(trim(rule.text("startsOn"))), endsOn: orNull(trim(rule.text("endsOn"))),
+        kind, value: kind == "value" ? jsonValue(trim(rule.text("value"))) : jsonValue(null), sources,
+        valueTransform: kind == "tag" && rule.text("valueTransform") != "" ? rule.text("valueTransform") : "none", allocations: parts
+    }
+}
+
+export func tidyTag(body: Json) Json {
+    var rules: Json[] = []
+    for r in body.rows("rules") { rules.push(tidyRule(r)) }
+    return Json { key: trim(body.text("key")), name: trim(body.text("name")), description: orNull(trim(body.text("description"))), defaultValue: orNull(trim(body.text("defaultValue"))), rules }
+}
+
+func queryProblem(query: string, at: string) string {
+    parsed := parseQuery(query)
+    return parsed.problem == "" ? "" : at + ": the filter does not parse at character " + (parsed.offset + 1) + ": " + parsed.problem
+}
+
+func valueProblem(value: string, at: string) string {
+    if value == "" { return at + ": the value cannot be empty." }
+    return len(value) > 256 ? at + ": values are at most 256 characters." : ""
+}
+
+func badDay(day: string) bool { return day != "" && (!testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", day) || !finite(isoMillis(day + "T00:00:00Z"))) }
+
+func sourcesProblem(sources: Json[], at: string) string {
+    if sources.length == 0 { return at + ": choose at least one tag key to copy from." }
+    if sources.length > 10 { return at + ": at most 10 tag keys per rule." }
+    var seen: string[] = []
+    for i, s := range sources {
+        here := at + ", key " + (i + 1)
+        key := s.text("tagKey")
+        if key == "" { return here + ": the tag key cannot be empty." }
+        if includes(seen, key) { return here + ": \"" + key + "\" is listed twice; the second can never be used." }
+        seen.push(key)
+        if len(s.text("valuePrefix")) > 64 { return here + ": prefixes are at most 64 characters." }
+        problem := queryProblem(s.text("query"), here)
+        if problem != "" { return problem }
+    }
+    return ""
+}
+
+func sharesProblem(parts: Json[], byPercent: bool, at: string) string {
+    if parts.length < 2 { return at + ": a split needs at least two values; use a fixed value for one." }
+    if parts.length > 20 { return at + ": at most 20 values per split." }
+    var seen: string[] = []
+    var sum = 0
+    for i, a := range parts {
+        here := at + ", share " + (i + 1)
+        value := a.text("value")
+        problem := valueProblem(value, here)
+        if problem != "" { return problem }
+        if includes(seen, value) { return here + ": \"" + value + "\" appears twice; give it one combined share." }
+        seen.push(value)
+        if byPercent && (a.num("percent") <= 0 || a.num("percent") > 100) { return here + ": the percentage must be more than 0 and at most 100." }
+        if !byPercent && a.text("metricId") == "" { return here + ": choose the business metric that weights this share." }
+        sum = sum + a.num("percent")
+    }
+    return byPercent && abs(sum - 100) > 0.01 ? at + ": the percentages add up to " + (round(sum * 100) / 100) + ", not 100." : ""
+}
+
+func ruleProblem(rule: Json, index: number) string {
+    at := "Rule " + (index + 1)
+    problem := queryProblem(rule.text("query"), at)
+    if problem != "" { return problem }
+    if len(rule.text("description")) > 2000 { return at + ": the description is at most 2000 characters." }
+    if badDay(rule.text("startsOn")) { return at + ": the start date must be a YYYY-MM-DD day." }
+    if badDay(rule.text("endsOn")) { return at + ": the end date must be a YYYY-MM-DD day." }
+    if rule.text("startsOn") != "" && rule.text("endsOn") != "" && rule.text("startsOn") > rule.text("endsOn") { return at + ": the start date is after the end date, so the rule would never apply." }
+    return match rule.text("kind") {
+        "value" => valueProblem(rule.text("value"), at),
+        "tag" => sourcesProblem(rule.rows("sources"), at),
+        "split" => sharesProblem(rule.rows("allocations"), true, at),
+        _ => sharesProblem(rule.rows("allocations"), false, at),
+    }
+}
+
+// Why a tidied tag can't be saved, or "".
+export func tagProblem(tag: Json) string {
+    key := tag.text("key")
+    if key == "" { return "The key cannot be empty." }
+    if len(key) > 64 { return "The key is at most 64 characters." }
+    if !testPattern("^[A-Za-z0-9][A-Za-z0-9_.:/-]*$", "", key) { return "The key may contain letters, digits and _ - . : / and must start with a letter or digit." }
+    if tag.text("name") == "" { return "The name cannot be empty." }
+    if len(tag.text("name")) > 120 { return "The name is at most 120 characters." }
+    if len(tag.text("description")) > 2000 { return "The description is at most 2000 characters." }
+    if len(tag.text("defaultValue")) > 256 { return "The default value is at most 256 characters." }
+    rules := tag.rows("rules")
+    if rules.length > 100 { return "A virtual tag can have at most 100 rules." }
+    if rules.length == 0 && tag.text("defaultValue") == "" { return "Add at least one rule (or a default value), or the tag would never be set." }
+    for i, rule := range rules {
+        problem := ruleProblem(rule, i)
+        if problem != "" { return problem }
+    }
+    return includes(usesTags(rules), key) ? selfReference(key) : ""
+}
+
+func selfReference(key: string) string { return "A rule of \"" + key + "\" filters on \"" + key + "\" itself, which can never be decided." }
+
+struct Links {
+    to: Dict<string[]>
+}
+
+func loopFrom(links: Links, key: string, path: string[], done: Dict<bool>) string[] {
+    var none: string[] = []
+    if includes(path, key) {
+        var out: string[] = []
+        var on = false
+        for p in path {
+            if p == key { on = true }
+            if on { out.push(p) }
+        }
+        out.push(key)
+        return out
+    }
+    if done.has(key) { return none }
+    var longer: string[] = []
+    for p in path { longer.push(p) }
+    longer.push(key)
+    for next in links.to.getOr(key, []) {
+        found := loopFrom(links, next, longer, done)
+        if found.length > 0 { return found }
+    }
+    done.put(key, true)
+    return none
+}
+
+func longest(links: Links, key: string) string[] {
+    var best: string[] = []
+    for next in links.to.getOr(key, []) {
+        if !links.to.has(next) { continue }
+        chain := longest(links, next)
+        if chain.length > best.length { best = chain }
+    }
+    var out = [key]
+    for k in best { out.push(k) }
+    return out
+}
+
+func linksBetween(tags: Json[]) Links {
+    to := dict<string[]>()
+    for t in tags { to.put(t.text("key"), usesTags(t.rows("rules"))) }
+    return Links { to }
+}
+
+// Why this tag can't sit among the others, or "".
+export func referenceProblem(tag: Json, others: Json[]) string {
+    key := tag.text("key")
+    rules := tag.rows("rules")
+    if usesTags(rules).length == 0 && !splitsRows(rules) { return "" }
+    var all: Json[] = []
+    byKey := dict<Json>()
+    for o in others { if o.text("key") != key { all.push(o) } }
+    all.push(tag)
+    for t in all { byKey.put(t.text("key"), t) }
+    links := linksBetween(all)
+    for used in links.to.getOr(key, []) {
+        if used == key { return selfReference(key) }
+        if !byKey.has(used) { return "A rule of \"" + key + "\" filters on the virtual tag \"" + used + "\", which does not exist." }
+        if splitsRows(byKey.getOr(used, Json {}).rows("rules")) { return "A rule of \"" + key + "\" filters on \"" + used + "\", which splits rows between values. A rule can only filter on a virtual tag that gives each row one value." }
+    }
+    if splitsRows(rules) {
+        for t in all {
+            user := t.text("key")
+            if user != key && includes(links.to.getOr(user, []), key) { return "\"" + user + "\" filters on \"" + key + "\", so \"" + key + "\" cannot split rows between values: a filter needs one value per row. Remove that filter first, or use a fixed value instead of the split." }
+        }
+    }
+    loop := loopFrom(links, key, [], dict<bool>())
+    if loop.length > 0 { return "Virtual tags cannot filter on each other in a loop: " + join(loop, " → ") + ". Remove one of those references." }
+    back := dict<string[]>()
+    for t in all { back.put(t.text("key"), []) }
+    for user in links.to.keys() {
+        for used in links.to.getOr(user, []) {
+            var list = back.getOr(used, [])
+            list.push(user)
+            if back.has(used) { back.put(used, list) }
+        }
+    }
+    above := longest(Links { to: back }, key)
+    var chain: string[] = []
+    var i = above.length - 1
+    for i > 0 {
+        chain.push(above[i])
+        i = i - 1
+    }
+    for k in longest(links, key) { chain.push(k) }
+    return chain.length > DEEPEST ? "Virtual tags can build on each other at most " + DEEPEST + " deep; " + join(chain, " → ") + " is " + chain.length + ". Filter on the provider tags a deeper tag is built from instead." : ""
+}
+
+// The tags built on this one, nearest first, with how far away each is.
+export func builtOn(key: string, tags: Json[]) Json[] {
+    links := linksBetween(tags)
+    var out: Json[] = []
+    var seen = [key]
+    var front = [key]
+    var away = 1
+    for front.length > 0 {
+        var next: string[] = []
+        for user in links.to.keys() {
+            if includes(seen, user) { continue }
+            for used in links.to.getOr(user, []) {
+                if !includes(front, used) { continue }
+                seen.push(user)
+                next.push(user)
+                out.push(Json { key: user, distance: away })
+                break
+            }
+        }
+        front = next
+        away = away + 1
+    }
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func rule(query: string, value: string) Json { return Json { query, kind: "value", value } }
+
+    func tagsWith(rules: Json[]) Tags {
+        tags := Tags { byKey: dict<Tag>(), problem: "" }
+        compiled(tags, "team", "other", rules, dict<MetricValues>())
+        return tags
+    }
+
+    [test]
+    func the_first_rule_that_fits_decides() {
+        tags := tagsWith([rule("service = 'S3'", "storage"), Json { query: "", kind: "tag", sources: [Json { tagKey: "Team" }], valueTransform: "lower" }])
+        rows := tagged(tags, [Json { service: "S3", amount: 1 }, Json { service: "EC2", amount: 1, tags: Json { Team: "PAY" } }, Json { service: "EC2", amount: 1 }], ["team"])
+        assertEq(rows[0].get("virtualTags").text("team"), "storage")
+        assertEq(rows[1].get("virtualTags").text("team"), "pay")
+        assertEq(rows[2].get("virtualTags").text("team"), "other")
+    }
+
+    [test]
+    func a_split_shares_the_money_without_changing_it() {
+        tags := tagsWith([Json { query: "", kind: "split", allocations: [Json { value: "a", percent: 75 }, Json { value: "b", percent: 25 }] }])
+        rows := tagged(tags, [Json { amount: 8 }], ["team"])
+        assertEq(rows.length, 2)
+        assertEq(rows[0].num("amount"), 6)
+        assertEq(rows[1].num("amount"), 2)
+    }
+
+    [test]
+    func references_cannot_go_round_in_a_loop() {
+        a := Json { key: "a", rules: [rule("virtual_tag['b'] = 'x'", "1")] }
+        b := Json { key: "b", rules: [rule("virtual_tag['a'] = 'x'", "1")] }
+        assertEq(referenceProblem(a, [b]), "Virtual tags cannot filter on each other in a loop: a → b → a. Remove one of those references.")
+        assertEq(referenceProblem(a, []), "A rule of \"a\" filters on the virtual tag \"b\", which does not exist.")
+    }
+
+    [test]
+    func percentages_have_to_add_up() {
+        tag := tidyTag(Json { key: "t", name: "T", rules: [Json { query: "", kind: "split", allocations: [Json { value: "a", percent: 50 }, Json { value: "b", percent: 40 }] }] })
+        assertEq(tagProblem(tag), "Rule 1: the percentages add up to 90, not 100.")
+    }
+}

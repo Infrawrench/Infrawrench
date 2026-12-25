@@ -1,0 +1,289 @@
+import { readJson, jsonField } from "std/json"
+import { matchPath, pushPath, routeParam } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { findAccount, managedAccount } from "@infrawrench/ship-ui-core/accounts"
+import { forgetResourceTabs, navigateActiveTab, withoutResourceTabs } from "@infrawrench/ship-ui-core/navigation"
+import { AccountEditor, RemoveAccount } from "../components/accounts/Editor"
+import { connectionState } from "../components/accounts/oauth"
+import { inventoryAccount } from "../components/accounts/summary"
+import { IssueDialog } from "../components/issues/Dialog"
+import { PullDialog } from "../components/issues/PullDialog"
+import { recordIssue } from "../components/issues/links"
+import { CreateResourceDialog } from "../components/resources/Create"
+import { CredentialDialog } from "../components/resources/Credentials"
+import { DeleteResourceDialog } from "../components/resources/Delete"
+import { EditResourceDialog } from "../components/resources/Edit"
+import { ScheduleEditor } from "../components/resources/ScheduleEditor"
+import { TerraformDialog } from "../components/resources/Terraform"
+import { resourcePath } from "../components/resources/model"
+import { Workspace } from "../state/Workspace"
+import { finishAccount } from "../state/actions"
+import { requestConnection } from "../state/connection"
+import { finishSidebarRemoval, sidebarRemovalTarget } from "../state/sidebarAccounts"
+
+// Whoever holds a local account's key may do all that the key allows.
+func mayChange(app: Workspace, permission: string) bool { return app.session.orgId == "" ? app.desktop && managedAccount(jsonField(app.dialog.payload,"accountId")) : hasOrgPermission(app.session.grants,permission) }
+
+export func ResourcesDialogHost(app: Workspace, kind: string, dialogId: string) {
+    accountId := matchPath("/accounts/:accountId",app.nav.route) ? routeParam("/accounts/:accountId",app.nav.route,"accountId") : routeParam("/resource/:accountId/:resourceId",app.nav.route,"accountId")
+    inventoryRoute := matchPath("/accounts/:accountId",app.nav.route)
+    selectedAccount := inventoryAccount(findAccount(app.account.rows,accountId),app.account.metadata)
+    editConnection := app.dialog.kind == "account" && app.dialog.payload == "credentials"
+    reconnectAccount := inventoryRoute && selectedAccount.oauthStatus == "reconnect_required" && app.dialog.kind == "" && !app.account.add
+    connectMode := app.account.add ? "add" : editConnection ? "edit-" + dialogId : reconnectAccount ? "reconnect-" + accountId : ""
+    connectPlugin := app.account.add ? app.account.pluginId : connectMode == "" ? "" : selectedAccount.pluginId
+    connection := connectionState(app.oauth.catalog,connectPlugin,app.account.add ? "" : selectedAccount.oauthStatus,app.oauth.consent)
+    if kind == "sleep-schedule" && app.session.orgId != "" {
+        return (
+            <ScheduleEditor org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload} write={hasOrgPermission(app.session.grants,"resources:write")}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(refresh: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.panelRevision = app.tools.panelRevision + 1 }
+                }} />
+        )
+    }
+    if kind == "resource-credentials" {
+        return (
+            <CredentialDialog org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload} allowed={mayChange(app,"secrets:read")}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                close={() => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                }} />
+        )
+    }
+    if kind == "terraform-export" && app.session.orgId != "" {
+        return (
+            <TerraformDialog org={app.session.orgId} token={app.session.token} instance={dialogId} target={readJson(app.dialog.payload)}
+                close={() => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                }} />
+        )
+    }
+    if kind == "resource-delete" {
+        return (
+            <DeleteResourceDialog org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload} allowed={mayChange(app,"resources:delete")}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(saved: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if saved != "" {
+                        app.tools.resourceRevision = app.tools.resourceRevision + 1
+                        aid := jsonField(saved,"accountId")
+                        rid := jsonField(saved,"resourceId")
+                        app.nav.recentTabs = forgetResourceTabs(app.nav.recentTabs,aid,rid,app.nav.recentScope)
+                        app.nav.tabs = withoutResourceTabs(app.nav.tabs,aid,rid,app.nav.activeTab)
+                        if jsonField(saved,"child") != "true" {
+                            dest := "/accounts/" + encodeUrlComponent(aid)
+                            app.nav.route = pushPath(dest)
+                            app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,findAccount(app.account.rows,aid).displayName)
+                        }
+                    }
+                }} />
+        )
+    }
+    if kind == "resource-edit" {
+        return (
+            <EditResourceDialog org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload} allowed={mayChange(app,"resources:write")}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(saved: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if saved != "" {
+                        app.tools.resourceRevision = app.tools.resourceRevision + 1
+                        if jsonField(saved,"child") != "true" && jsonField(saved,"id") != "" {
+                            dest := resourcePath(saved)
+                            if app.nav.route != dest { app.nav.route = pushPath(dest) }
+                            app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(saved,"displayName"))
+                        }
+                        app.nav.toast = jsonField(saved,"warning") != "" ? jsonField(saved,"warning") : jsonField(saved,"typeName") + " updated."
+                    }
+                }} />
+        )
+    }
+    if kind == "issue" && app.session.orgId != "" {
+        return (
+            <IssueDialog org={app.session.orgId} token={app.session.token} instance={dialogId} state={app.issues.trackers} finding={readJson(app.dialog.payload)}
+                busy={(pending: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = pending } }}
+                finish={(tracker: string, link: Json) => {
+                    if dialogId != app.dialog.instance { return }
+                    if tracker != "" { app.issues.trackers = recordIssue(app.issues.trackers,tracker,link) }
+                    app.dialog.kind = ""
+                    app.dialog.busy = false
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                }} />
+        )
+    }
+    if kind == "pull-request" && app.session.orgId != "" {
+        return (
+            <PullDialog org={app.session.orgId} token={app.session.token} instance={dialogId} finding={readJson(app.dialog.payload)}
+                busy={(pending: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = pending } }}
+                opened={(link: Json) => { app.issues.trackers = recordIssue(app.issues.trackers,"github",link) }}
+                close={() => {
+                    if dialogId != app.dialog.instance { return }
+                    app.dialog.kind = ""
+                    app.dialog.busy = false
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                }} />
+        )
+    }
+    if kind == "account" {
+        if jsonField(app.dialog.payload,"removeLocal") != "" {
+            target := sidebarRemovalTarget(app.account.rows,app.desktop,app.session.orgId,app.session.revision,readJson(app.dialog.payload))
+            if target.id == "" {
+                return (
+                    <div role="dialog" ariaModal ariaLabel="Delete account" class="absolute inset-0 bg-black/60 flex items-center justify-center p-6">
+                        <div class="p-5 rounded-xl bg-surface-raised flex flex-col gap-3">
+                            <span role="alert" class="text-sm text-on-surface">Account changed. Select it again to continue.</span>
+                            <button class="text-xs text-on-surface-secondary" onClick={() => { finishSidebarRemoval(app,dialogId,"","") }}>Close</button>
+                        </div>
+                    </div>
+                )
+            }
+            return (
+                <RemoveAccount account={target} instance={dialogId} org="" token=""
+                    busy={(value: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = value } }}
+                    finish={(action: string) => { finishSidebarRemoval(app,dialogId,target.id,action) }} />
+            )
+        }
+        return (
+            app.dialog.payload == "remove" ? (
+                <RemoveAccount account={selectedAccount} instance={dialogId} org={app.session.orgId} token={app.session.token}
+                    busy={(value: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = value } }} finish={(action: string) => { finishAccount(app,dialogId,action) }} />
+            ) : (
+                <AccountEditor connection={connection} request={(action: string) => { requestConnection(app,action) }} mode={app.dialog.payload} account={selectedAccount} accounts={app.account.rows} instance={dialogId}
+                    org={app.session.orgId} token={app.session.token} desktop={app.desktop}
+                    busy={(value: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = value } }} finish={(action: string) => { finishAccount(app,dialogId,action) }} />
+            )
+        )
+    }
+    if kind == "create-resource" {
+        return (
+            <CreateResourceDialog org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                write={app.session.orgId == "" ? app.desktop && managedAccount(jsonField(app.dialog.payload,"accountId")) : hasOrgPermission(app.session.grants,"resources:write")}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(saved: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if saved != "" {
+                        app.tools.resourceRevision = app.tools.resourceRevision + 1
+                        if jsonField(saved,"warning") != "" { app.nav.toast = jsonField(saved,"warning") }
+                        if jsonField(saved,"id") != "" {
+                            dest := resourcePath(saved)
+                            app.nav.route = pushPath(dest)
+                            app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(saved,"displayName"))
+                        }
+                    }
+                }} />
+        )
+    }
+    return <div class="hidden" />
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, hasControl, controlHtml, controlClick } from "std/testing"
+    import { contains } from "std/str"
+    import { createLogin } from "@infrawrench/ship-ui-core/auth/desktop"
+    import { AccountRow, WorkspaceTab } from "@infrawrench/ship-ui-core/models"
+    import { AccountState } from "../state/AccountState"
+    import { DashboardState } from "../state/DashboardState"
+    import { NavState } from "../state/NavState"
+    import { SessionState } from "../state/SessionState"
+    import { requestSidebarRemoval } from "../state/sidebarAccounts"
+
+    [test]
+    func local_delete_opens_typed_confirmation_and_cancel_has_no_side_effects() {
+        account := AccountRow {
+            id: "acme",
+            pluginId: "github",
+            displayName: "Engineering",
+            createdAt: "",
+            resourceCount: "",
+            products: "",
+            oauthStatus: "",
+        }
+        tabs := [
+            WorkspaceTab { id: "one", path: "/accounts/acme", title: "Engineering" },
+            WorkspaceTab { id: "two", path: "/services", title: "Services" },
+        ]
+        app := Workspace {
+            desktop: true,
+            initialOrg: "",
+            resources: [],
+            pings: [],
+            session: SessionState {
+                entry: "",
+                entryOrg: "",
+                login: createLogin(),
+                orgId: "",
+                orgName: "Local",
+                token: "",
+                locale: "en",
+                shellInstalled: true,
+                restoreBrowser: false,
+                revision: 2,
+            },
+            nav: NavState {
+                route: "/services",
+                tabs,
+                activeTab: "two",
+                expandedApps: [],
+                recentScope: "local",
+                recentTabs: [],
+            },
+            dashboard: DashboardState { rows: [] },
+            account: AccountState {
+                rows: [account],
+                scope: "",
+            },
+        }
+
+        requestSidebarRemoval(app, account)
+        dialogId := app.dialog.instance
+        assert(dialogId != "")
+        modal := ResourcesDialogHost(app, app.dialog.kind, dialogId)
+
+        deleteBtn := controlHtml(modal, "Delete account")
+        assertContains(deleteBtn, "disabled")
+        assertContains(deleteBtn, "Delete account")
+
+        assert(hasControl(modal, "Type Engineering to confirm"))
+        confirmInput := controlHtml(modal, "Type Engineering to confirm")
+        assert(!contains(confirmInput, "value=\""))
+
+        controlClick(modal, "Cancel")
+        assertEq(app.dialog.kind, "")
+        assertEq(app.dialog.payload, "")
+        assertEq(app.nav.route, "/services")
+        assertEq(app.account.rows.length, 1)
+        assertEq(app.account.rows[0].id, account.id)
+
+        app.session.orgId = "cloud"
+        requestSidebarRemoval(app, account)
+        assertEq(app.dialog.kind, "")
+    }
+}

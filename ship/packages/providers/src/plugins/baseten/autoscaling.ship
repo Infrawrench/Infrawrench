@@ -1,0 +1,78 @@
+import { jsonValue } from "std/json"
+import { trim, join } from "std/str"
+import { finite, floor, parseNumber } from "std/math"
+
+func autoscalingSpecs() Json[] {
+    return [
+        Json { fieldKey: "minReplica", patchKey: "min_replica", label: "Min replicas", minVal: 0, hasMax: false, maxVal: 0 },
+        Json { fieldKey: "maxReplica", patchKey: "max_replica", label: "Max replicas", minVal: 1, hasMax: false, maxVal: 0 },
+        Json { fieldKey: "concurrencyTarget", patchKey: "concurrency_target", label: "Concurrency target", minVal: 1, hasMax: false, maxVal: 0 },
+        Json { fieldKey: "targetUtilization", patchKey: "target_utilization_percentage", label: "Target utilization", minVal: 1, hasMax: true, maxVal: 100 },
+        Json { fieldKey: "autoscalingWindow", patchKey: "autoscaling_window", label: "Autoscaling window", minVal: 10, hasMax: true, maxVal: 3600 },
+        Json { fieldKey: "scaleDownDelay", patchKey: "scale_down_delay", label: "Scale-down delay", minVal: 0, hasMax: true, maxVal: 3600 },
+        Json { fieldKey: "targetInFlightTokens", patchKey: "target_in_flight_tokens", label: "Target in-flight tokens", minVal: 1, hasMax: false, maxVal: 0 }
+    ]
+}
+
+func pickBound(patch: Json, patchKey: string, current: Json, fieldKey: string) Json {
+    if patch.get(patchKey).kind() == "number" {
+        return patch.get(patchKey)
+    }
+    curVal := current.get(fieldKey)
+    if curVal.kind() == "number" && finite(curVal.asNum()) {
+        return curVal
+    }
+    if curVal.kind() == "string" && trim(curVal.asText()) != "" {
+        n := parseNumber(curVal.asText())
+        if finite(n) { return jsonValue(n) }
+    }
+    return jsonValue(null)
+}
+
+export func buildAutoscalingPatch(changed: Json, current: Json, isDevelopment: bool) Json {
+    var body = Json {}
+    var errors: string[] = []
+    for spec in autoscalingSpecs() {
+        fieldKey := spec.text("fieldKey")
+        rawVal := changed.get(fieldKey)
+        if !rawVal.present() || rawVal.kind() == "null" { continue }
+        raw := trim(rawVal.asText())
+        if raw == "" { continue }
+        n := parseNumber(raw)
+        label := spec.text("label")
+        if !finite(n) || floor(n) != n {
+            errors.push(label + " must be a whole number.")
+            continue
+        }
+        minVal := spec.num("minVal")
+        hasMax := spec.flag("hasMax")
+        maxVal := spec.num("maxVal")
+        if n < minVal || (hasMax && n > maxVal) {
+            if hasMax {
+                errors.push(label + " must be between " + minVal + " and " + maxVal + ".")
+            } else {
+                errors.push(label + " must be at least " + minVal + ".")
+            }
+            continue
+        }
+        body = body.set(spec.text("patchKey"), jsonValue(n))
+    }
+
+    minBound := pickBound(body, "min_replica", current, "minReplica")
+    maxBound := pickBound(body, "max_replica", current, "maxReplica")
+    if minBound.kind() == "number" && maxBound.kind() == "number" && minBound.asNum() > maxBound.asNum() {
+        errors.push("Min replicas (" + minBound.asNum() + ") cannot be above max replicas (" + maxBound.asNum() + ").")
+    }
+    if isDevelopment {
+        effMin := minBound.kind() == "number" ? minBound.asNum() : 0
+        effMax := maxBound.kind() == "number" ? maxBound.asNum() : 1
+        if effMin > 1 || effMax > 1 {
+            errors.push("A development deployment can only run 0 or 1 replica. Promote it to scale further.")
+        }
+    }
+    if errors.length > 0 {
+        return Json { ok: false, hasPatch: false, patch: Json {}, error: join(errors, " ") }
+    }
+    hasPatch := body.keys().length > 0
+    return Json { ok: true, hasPatch, patch: body }
+}

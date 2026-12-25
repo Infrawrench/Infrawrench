@@ -1,0 +1,498 @@
+import { indexBy, jsonValue } from "std/json"
+import { filter, groupBy, map, slice } from "std/collections"
+import { max } from "std/math"
+import { seriesColor } from "../charts/values"
+import { bucketLabel } from "../dashboard/periods"
+import { textOr } from "../records"
+import { ratioMetric } from "./reportCsv"
+import { reportSeries } from "./reportLabels"
+
+// Each network stack has a currency. A stacked bar must never add together
+// money from different rate cards. Ratios can share a common axis.
+func reportPlot(items: Json[], buckets: Json[], labels: string[], network: bool, metric: string, currency: string) Json {
+    bytes := network && metric == "bytes"
+    var series: Json[] = []
+    var stacks: number[] = []
+    var groupIds = Json {}
+    var peak = 0
+    var totals = map(buckets,(bucket: Json) => 0)
+    for item in items {
+        code := item.text("currency")
+        if !groupIds.get(code).present() { groupIds = groupIds.set(code,groupIds.keys().length) }
+        stacks.push(groupIds.num(code))
+        byDate := indexBy(item.rows("points"),"bucket")
+        var points: Json[] = []
+        for x, bucket := range buckets {
+            point := byDate.get(bucket.asText())
+            n := network ? point.get(bytes ? "bytes" : "estimatedCost") : point.get("metrics").get(metric)
+            if bytes {
+                totals[x] = totals[x]+point.num("bytes")
+                peak = max(peak,totals[x])
+            }
+            // An absent flow is zero. A missing coverage measurement is a gap.
+            y := n.kind() == "number" ? n : network ? jsonValue(0) : jsonValue(null)
+            points.push(Json { x, y })
+        }
+        series.push(Json { key: item.get("id"), label: item.get("name"), color: item.get("color"), points })
+    }
+    var cost = Json { labels, currency, measure: "cost", externalLegend: true,
+        axisWidth: 80, wideBars: network, ratioAxis: ratioMetric(metric), pointMarkers: !network && buckets.length < 40 }
+    if network && groupIds.keys().length > 1 {
+        cost = cost.set("stacks",stacks).set("stackCount",groupIds.keys().length)
+    }
+    if !bytes && !ratioMetric(metric) {
+        cost = cost.set("seriesCurrencies",map(items,(item: Json) => item.text("currency")))
+    }
+    if bytes {
+        units := ["B","kB","MB","GB","TB","PB"]
+        var unit = 0
+        var scale = 1
+        for peak/scale >= 1000 && unit < units.length-1 { unit = unit+1; scale = scale*1000 }
+        if scale > 1 {
+            series = map(series,(line: Json) => line.set("points",map(line.rows("points"),(p: Json) => p.set("y",p.num("y")/scale))))
+        }
+        cost = cost.set("measure","usage").set("usageUnit",units[unit])
+    } else if ratioMetric(metric) {
+        cost = cost.set("unit",Json { mode: "margin" })
+    }
+    return Json { type: network ? "stacked_bar" : "line", series, cost }
+}
+
+export func reportChart(result: Json, network: bool, metric: string, hidden: Json, locale: string) Json {
+    group := textOr(result.text("groupBy"),"none")
+    overall := result.rows("overall")
+    source := group == "none" ? overall : result.rows("series")
+    drawn := network ? source : slice(source,0,8)
+    mixed := network ? overall.length > 1 : groupBy(source,(item: Json) => item.text("currency")).length > 1
+    var legend: Json[] = []
+    var shown: Json[] = []
+    for i, item := range drawn {
+        id := textOr(item.text("id"),"s"+i)
+        name := reportSeries(item,group,network,mixed)
+        color := item.text("groupKey") == "__other__" ? "#6b7280" : i == 0 ? "#e4e4e7" : seriesColor(i)
+        visible := network || !hidden.flag(id)
+        legend.push(Json { id, name, color, visible })
+        if visible { shown.push(item.merge(Json { id, name, color })) }
+    }
+    buckets := result.rows("buckets")
+    labels := map(buckets,(b: Json) => bucketLabel(b.asText(),result.text("granularity"),locale))
+    var plots: Json[] = []
+    empty := network ? filter(overall,(s: Json) => s.get("total").num("bytes") > 0).length == 0 : drawn.length == 0
+    if !empty && buckets.length > 0 && shown.length > 0 {
+        // Hiding the first series should never relabel the axis or another
+        // series' tooltip. The report chooses its axis unit before filtering.
+        currency := network ? overall[0].text("currency") : drawn[0].text("currency")
+        plots.push(reportPlot(shown,buckets,labels,network,metric,textOr(currency,"USD")))
+    }
+    return Json { legend, plots, empty, count: source.length }
+}
+
+[cfg(test)]
+mod tests {
+    import { includes } from "std/collections"
+    import { jsonValue, readJson } from "std/json"
+    import { abs, parseNumber } from "std/math"
+    import { findMatches } from "std/regex"
+    import { contains } from "std/str"
+    import { assert, assertContains, assertEq } from "std/testing"
+    import { chartLayout } from "../charts/layout"
+    import { commitmentRows, groupShare } from "./ReportTables"
+    import { commitmentValue } from "./reportLabels"
+
+    func dailyRun() Json {
+        return Json {
+            granularity: "daily",
+            buckets: ["2026-02-01", "2026-02-02", "2026-02-03"]
+        }
+    }
+
+    func sampleMetrics() Json {
+        return Json {
+            coverage: 0.25,
+            eligibleCoverage: 0.41,
+            utilization: 0,
+            effectiveSavingsRate: jsonValue(null),
+            netSavings: -3.25,
+            savingsMeasuredShare: 0.75,
+            commitmentCost: 15,
+            usedCommitmentCost: 7,
+            unusedCommitmentCost: 8
+        }
+    }
+
+    func commitmentItem(id: string, currency: string) Json {
+        m := sampleMetrics()
+        return Json {
+            id,
+            currency,
+            groupKey: id,
+            label: "Account " + id,
+            total: Json { metrics: m },
+            points: [Json { bucket: "2026-02-02", metrics: m }]
+        }
+    }
+
+    func trafficItem(id: string, currency: string, bytes: number, estimatedCost: number) Json {
+        total := Json {
+            bytes,
+            estimatedCost,
+            sampledBytes: bytes / 2,
+            unattributedBytes: bytes / 8,
+            truncatedBytes: bytes / 8
+        }
+        return Json {
+            id,
+            groupKey: id,
+            label: id,
+            currency,
+            total,
+            points: [total.set("bucket", "2026-02-02")]
+        }
+    }
+
+    func layoutOf(plot: Json) Json {
+        return readJson(chartLayout(plot.encode(), 780, 288, "en-US"))
+    }
+
+    func assertClose(actual: number, expected: number, tolerance: number) {
+        assert(abs(actual - expected) <= tolerance)
+    }
+
+    [test]
+    func paired_replay_uses_consistent_network_and_commitment_time_series() {
+        buckets := ["2026-12-19", "2026-12-20", "2026-12-21", "2026-12-22"]
+        trafficRun := Json {
+            reportId: "91471ae0-e92f-47e2-86d8-858143b66b01",
+            granularity: "daily",
+            groupBy: "traffic_class",
+            buckets,
+            metric: "both",
+            series: [
+                Json {
+                    id: "internet_egress\u0000USD",
+                    currency: "USD",
+                    groupKey: "internet_egress",
+                    label: "Internet egress",
+                    points: [
+                        Json { bucket: "2026-12-19", bytes: 20000000000, estimatedCost: 2 },
+                        Json { bucket: "2026-12-20", bytes: 40000000000, estimatedCost: 4 },
+                        Json { bucket: "2026-12-21", bytes: 30000000000, estimatedCost: 3 },
+                        Json { bucket: "2026-12-22", bytes: 50000000000, estimatedCost: 5 }
+                    ],
+                    total: Json { bytes: 140000000000, estimatedCost: 14 }
+                },
+                Json {
+                    id: "cross_zone\u0000USD",
+                    currency: "USD",
+                    groupKey: "cross_zone",
+                    label: "Cross-zone",
+                    points: [
+                        Json { bucket: "2026-12-19", bytes: 40000000000, estimatedCost: 1 },
+                        Json { bucket: "2026-12-20", bytes: 30000000000, estimatedCost: 0.75 },
+                        Json { bucket: "2026-12-21", bytes: 30000000000, estimatedCost: 0.75 },
+                        Json { bucket: "2026-12-22", bytes: 20000000000, estimatedCost: 0.5 }
+                    ],
+                    total: Json { bytes: 120000000000, estimatedCost: 3 }
+                }
+            ],
+            overall: [
+                Json {
+                    id: "\u0000USD",
+                    currency: "USD",
+                    groupKey: "",
+                    label: "All traffic",
+                    points: [
+                        Json { bucket: "2026-12-19", bytes: 60000000000, estimatedCost: 3 },
+                        Json { bucket: "2026-12-20", bytes: 70000000000, estimatedCost: 4.75 },
+                        Json { bucket: "2026-12-21", bytes: 60000000000, estimatedCost: 3.75 },
+                        Json { bucket: "2026-12-22", bytes: 70000000000, estimatedCost: 5.5 }
+                    ],
+                    total: Json { bytes: 260000000000, estimatedCost: 17 }
+                }
+            ],
+            groups: [
+                Json { bytes: 140000000000, estimatedCost: 14, groupKey: "internet_egress", currency: "USD" },
+                Json { bytes: 120000000000, estimatedCost: 3, groupKey: "cross_zone", currency: "USD" }
+            ]
+        }
+        coverageRun := Json {
+            reportId: "91471ae0-e92f-47e2-86d8-858143b66b02",
+            granularity: "daily",
+            groupBy: "region",
+            buckets,
+            series: [
+                Json {
+                    id: "eu-west-1\u0000USD",
+                    currency: "USD",
+                    groupKey: "eu-west-1",
+                    label: "eu-west-1",
+                    points: [
+                        Json {
+                            bucket: "2026-12-19",
+                            totals: Json { covered: 50, coveredAll: 50, unused: 30, uncovered: 50, uncoveredEligible: 50, coveredOnDemand: 100, coveredMeasured: 50 },
+                            metrics: Json { coverage: 0.5, eligibleCoverage: 0.5, utilization: 0.625, netSavings: 20, commitmentCost: 80 }
+                        },
+                        Json {
+                            bucket: "2026-12-20",
+                            totals: Json { covered: 70, coveredAll: 70, unused: 10, uncovered: 30, uncoveredEligible: 30, coveredOnDemand: 140, coveredMeasured: 70 },
+                            metrics: Json { coverage: 0.7, eligibleCoverage: 0.7, utilization: 0.875, netSavings: 60, commitmentCost: 80 }
+                        },
+                        Json {
+                            bucket: "2026-12-21",
+                            totals: Json { covered: 60, coveredAll: 60, unused: 20, uncovered: 40, uncoveredEligible: 40, coveredOnDemand: 120, coveredMeasured: 60 },
+                            metrics: Json { coverage: 0.6, eligibleCoverage: 0.6, utilization: 0.75, netSavings: 40, commitmentCost: 80 }
+                        },
+                        Json {
+                            bucket: "2026-12-22",
+                            totals: Json { covered: 80, coveredAll: 80, unused: 0, uncovered: 20, uncoveredEligible: 20, coveredOnDemand: 160, coveredMeasured: 80 },
+                            metrics: Json { coverage: 0.8, eligibleCoverage: 0.8, utilization: 1, netSavings: 80, commitmentCost: 80 }
+                        }
+                    ],
+                    total: Json {
+                        totals: Json { covered: 260, coveredAll: 260, unused: 60, uncovered: 140, uncoveredEligible: 140, coveredOnDemand: 520, coveredMeasured: 260 },
+                        metrics: Json { coverage: 0.65, eligibleCoverage: 0.65, utilization: 0.8125, netSavings: 200, commitmentCost: 320 }
+                    }
+                }
+            ],
+            overall: [
+                Json {
+                    id: "\u0000USD",
+                    currency: "USD",
+                    groupKey: "",
+                    label: "All commitments",
+                    points: [
+                        Json {
+                            bucket: "2026-12-19",
+                            totals: Json { covered: 100, coveredAll: 100, unused: 60, uncovered: 100, uncoveredEligible: 100, coveredOnDemand: 200, coveredMeasured: 100 },
+                            metrics: Json { coverage: 0.5, eligibleCoverage: 0.5, utilization: 0.625, netSavings: 40, commitmentCost: 160 }
+                        },
+                        Json {
+                            bucket: "2026-12-20",
+                            totals: Json { covered: 110, coveredAll: 110, unused: 50, uncovered: 90, uncoveredEligible: 90, coveredOnDemand: 220, coveredMeasured: 110 },
+                            metrics: Json { coverage: 0.55, eligibleCoverage: 0.55, utilization: 0.6875, netSavings: 60, commitmentCost: 160 }
+                        },
+                        Json {
+                            bucket: "2026-12-21",
+                            totals: Json { covered: 120, coveredAll: 120, unused: 40, uncovered: 80, uncoveredEligible: 80, coveredOnDemand: 240, coveredMeasured: 120 },
+                            metrics: Json { coverage: 0.6, eligibleCoverage: 0.6, utilization: 0.75, netSavings: 80, commitmentCost: 160 }
+                        },
+                        Json {
+                            bucket: "2026-12-22",
+                            totals: Json { covered: 110, coveredAll: 110, unused: 50, uncovered: 90, uncoveredEligible: 90, coveredOnDemand: 220, coveredMeasured: 110 },
+                            metrics: Json { coverage: 0.55, eligibleCoverage: 0.55, utilization: 0.6875, netSavings: 60, commitmentCost: 160 }
+                        }
+                    ],
+                    total: Json {
+                        totals: Json { covered: 440, coveredAll: 440, unused: 200, uncovered: 360, uncoveredEligible: 360, coveredOnDemand: 880, coveredMeasured: 440 },
+                        metrics: Json { coverage: 0.55, eligibleCoverage: 0.55, utilization: 0.6875, netSavings: 240, commitmentCost: 640 }
+                    }
+                }
+            ]
+        }
+
+        for line in coverageRun.rows("series") {
+            var lineBuckets: string[] = []
+            for pt in line.rows("points") {
+                lineBuckets.push(pt.text("bucket"))
+                t := pt.get("totals")
+                m := pt.get("metrics")
+                assertClose(m.num("coverage"), t.num("covered") / (t.num("covered") + t.num("uncovered")), 0.0001)
+                assertClose(m.num("utilization"), t.num("coveredAll") / (t.num("coveredAll") + t.num("unused")), 0.0001)
+                assertClose(m.num("netSavings"), t.num("coveredOnDemand") - t.num("coveredMeasured") - t.num("unused"), 0.0001)
+                assertClose(m.num("commitmentCost"), t.num("coveredAll") + t.num("unused"), 0.0001)
+            }
+            assertEq(lineBuckets, buckets)
+        }
+
+        overall := trafficRun.rows("overall")[0]
+        var groupBytes = 0
+        var groupCost = 0
+        for grp in trafficRun.rows("groups") {
+            groupBytes = groupBytes + grp.num("bytes")
+            groupCost = groupCost + grp.num("estimatedCost")
+        }
+        assertEq(groupBytes, overall.get("total").num("bytes"))
+        assertEq(groupCost, overall.get("total").num("estimatedCost"))
+
+        var pointBytes = 0
+        var pointCost = 0
+        for pt in overall.rows("points") {
+            pointBytes = pointBytes + pt.num("bytes")
+            pointCost = pointCost + pt.num("estimatedCost")
+        }
+        assertEq(pointBytes, overall.get("total").num("bytes"))
+        assertEq(pointCost, overall.get("total").num("estimatedCost"))
+
+        for metric in ["cost", "bytes"] {
+            plot := reportChart(trafficRun, true, metric, Json {}, "en-US").rows("plots")[0]
+            assertEq(layoutOf(plot).rows("points").length, 4)
+        }
+        for metric in ["coverage", "netSavings"] {
+            plot := reportChart(coverageRun, false, metric, Json {}, "en-US").rows("plots")[0]
+            assertEq(layoutOf(plot).rows("points").length, 4)
+        }
+    }
+
+    [test]
+    func single_measured_zero_between_missing_buckets_has_marker_and_no_connecting_line() {
+        run := dailyRun().merge(Json { groupBy: "none", overall: [commitmentItem("total", "USD")] })
+        plot := reportChart(run, false, "utilization", Json {}, "en-US").rows("plots")[0]
+        assertEq(plot.text("type"), "line")
+        assert(plot.rows("series")[0].get("points").equivalent(readJson("[{\"x\":0,\"y\":null},{\"x\":1,\"y\":0},{\"x\":2,\"y\":null}]")))
+
+        rendered := layoutOf(plot)
+        assertEq(findMatches("<circle\\b", "", rendered.text("svg")).list().length, 1)
+        assertEq(rendered.rows("points")[0].rows("values").length, 0)
+        assertEq(rendered.rows("points")[1].rows("values")[0].text("value"), "0.0%")
+        assertEq(rendered.rows("points")[2].rows("values").length, 0)
+
+        noMarkers := plot.set("cost", plot.get("cost").set("pointMarkers", false))
+        assert(!contains(layoutOf(noMarkers).text("svg"), "<circle"))
+
+        esrPlot := reportChart(run, false, "effectiveSavingsRate", Json {}, "en-US").rows("plots")[0]
+        assert(!contains(layoutOf(esrPlot).text("svg"), "<circle"))
+        assertEq(commitmentValue(sampleMetrics(), "effectiveSavingsRate", "USD"), "—")
+        assertEq(commitmentValue(sampleMetrics(), "coverage", "USD"), "25.0%")
+
+        var fortyBuckets: string[] = []
+        var i = 0
+        for i < 40 {
+            fortyBuckets.push("d" + i)
+            i = i + 1
+        }
+        dense := reportChart(run.set("buckets", fortyBuckets), false, "coverage", Json {}, "en-US").rows("plots")[0]
+        assertEq(dense.get("cost").flag("pointMarkers"), false)
+    }
+
+    [test]
+    func commitment_ratios_share_scale_money_and_total_rows_retain_each_currency() {
+        run := dailyRun().merge(Json {
+            groupBy: "none",
+            overall: [commitmentItem("one", "USD"), commitmentItem("two", "EUR")]
+        })
+        coverage := reportChart(run, false, "coverage", Json {}, "en-US")
+        assertEq(coverage.rows("plots").length, 1)
+        ratio := coverage.rows("plots")[0]
+
+        var withRatioTicks: string[] = []
+        for lbl in layoutOf(ratio).rows("labels") { withRatioTicks.push(lbl.text("text")) }
+        assert(includes(withRatioTicks, "100.0%"))
+
+        noRatio := ratio.set("cost", ratio.get("cost").set("ratioAxis", false))
+        var withoutRatioTicks: string[] = []
+        for lbl in layoutOf(noRatio).rows("labels") { withoutRatioTicks.push(lbl.text("text")) }
+        assert(!includes(withoutRatioTicks, "100.0%"))
+
+        assertEq(ratio.rows("series")[0].text("color"), "#e4e4e7")
+        assertEq(ratio.rows("series")[1].text("label"), "All commitments (EUR)")
+
+        costChart := reportChart(run, false, "netSavings", Json {}, "en-US")
+        assertEq(costChart.rows("plots").length, 1)
+        assert(costChart.rows("plots")[0].get("cost").get("seriesCurrencies").equivalent(jsonValue(["USD", "EUR"])))
+        costVals := layoutOf(costChart.rows("plots")[0]).rows("points")[1].rows("values")
+        assertContains(costVals[0].text("value"), "$")
+        assertContains(costVals[1].text("value"), "€")
+
+        hiddenPlot := reportChart(run, false, "netSavings", Json { one: true }, "en-US").rows("plots")[0]
+        assertEq(hiddenPlot.get("cost").text("currency"), "USD")
+        assertContains(layoutOf(hiddenPlot).rows("points")[1].rows("values")[0].text("value"), "€")
+        assertEq(layoutOf(ratio).rows("points")[1].rows("values")[1].text("value"), "25.0%")
+
+        var rowLabels: string[] = []
+        for row in commitmentRows(run, "en-US") { rowLabels.push(row.text("label")) }
+        assertEq(rowLabels, ["Feb 2 (USD)", "Total (USD)", "Feb 2 (EUR)", "Total (EUR)"])
+    }
+
+    [test]
+    func network_stacks_pad_missing_traffic_switch_si_scales_and_keep_shares_per_currency() {
+        usd := trafficItem("usd", "USD", 4000, 5)
+        eur := trafficItem("eur", "EUR", 8000, 4)
+        series := [
+            trafficItem("cross_zone", "USD", 1000, 3),
+            trafficItem("__other__", "USD", 3000, 2),
+            trafficItem("internet_egress", "EUR", 8000, 4)
+        ]
+        run := dailyRun().merge(Json {
+            metric: "both",
+            groupBy: "traffic_class",
+            overall: [usd, eur],
+            series
+        })
+        bytesChart := reportChart(run, true, "bytes", Json {}, "en-US")
+        assertEq(bytesChart.rows("plots").length, 1)
+        plot := bytesChart.rows("plots")[0]
+        assertEq(plot.text("type"), "stacked_bar")
+        assertEq(plot.get("cost").text("usageUnit"), "kB")
+        assert(plot.rows("series")[0].get("points").equivalent(readJson("[{\"x\":0,\"y\":0},{\"x\":1,\"y\":1},{\"x\":2,\"y\":0}]")))
+        assertEq(plot.rows("series")[1].text("label"), "Everything else (USD)")
+        assertEq(plot.rows("series")[1].text("color"), "#6b7280")
+        assertContains(layoutOf(plot).rows("points")[1].rows("values")[0].text("value"), "kB")
+
+        firstWidth := (costCfg: Json) => {
+            svg := layoutOf(plot.set("cost", costCfg)).text("svg")
+            bars := findMatches("<path fill=\"#e4e4e7\" d=\"M([0-9.]+) [^\"]+?H([0-9.]+)", "", svg).list()
+            assert(bars.length > 0)
+            return parseNumber(bars[0].at(2).asText()) - parseNumber(bars[0].at(1).asText())
+        }
+        assertClose(firstWidth(plot.get("cost")), (((780 - 84 - 4) * 0.8) / 3 - 4) / 2, 0.2)
+        oneStack := plot.get("cost").dropKey("stacks").dropKey("stackCount")
+        assertClose(firstWidth(oneStack), ((780 - 84 - 4) * 0.8) / 3, 0.2)
+        assertClose(firstWidth(oneStack.dropKey("axisWidth")), ((780 - 74 - 4) * 0.8) / 3, 0.2)
+        assertClose(firstWidth(plot.get("cost").set("wideBars", false)), 40, 0.2)
+
+        costChart := reportChart(run, true, "cost", Json {}, "en-US")
+        assertEq(costChart.rows("plots")[0].rows("series")[0].rows("points")[1].num("y"), 3)
+        assertEq(costChart.rows("plots")[0].rows("series")[2].text("label"), "Internet egress (EUR)")
+        assertContains(layoutOf(costChart.rows("plots")[0]).rows("points")[1].rows("values")[2].text("value"), "€")
+
+        row := series[0].get("total").set("currency", "USD")
+        assertEq(groupShare(row, [usd, eur], "bytes"), "25.0%")
+        assertEq(groupShare(row, [usd, eur], "cost"), "60.0%")
+        var noOverall: Json[] = []
+        assertEq(groupShare(row, noOverall, "cost"), "0.0%")
+
+        zeroRun := run.set("overall", [trafficItem("x", "USD", 0, 0)])
+        assertEq(reportChart(zeroRun, true, "cost", Json {}, "en-US").rows("plots").length, 0)
+    }
+
+    [test]
+    func interleaved_currencies_share_time_axis_with_independent_bars_and_pointer_targets() {
+        run := dailyRun().merge(Json {
+            metric: "both",
+            groupBy: "traffic_class",
+            overall: [trafficItem("usd", "USD", 3000, 3), trafficItem("eur", "EUR", 4000, 4)],
+            series: [
+                trafficItem("cross_zone", "USD", 1000, 1),
+                trafficItem("cross_region", "EUR", 4000, 4),
+                trafficItem("internet_egress", "USD", 2000, 2)
+            ]
+        })
+        for metric in ["cost", "bytes"] {
+            plot := reportChart(run, true, metric, Json {}, "en-US").rows("plots")[0]
+            assert(plot.get("cost").get("stacks").equivalent(jsonValue([0, 1, 0])))
+            frame := layoutOf(plot.set("cost", plot.get("cost").set("drills", [11, 22, 33])))
+            hits := frame.rows("points")[1].rows("hits")
+            assertEq(hits.length, 3)
+            hitA := hits[0]
+            hitB := hits[1]
+            hitC := hits[2]
+            assertEq(hitA.num("left"), hitC.num("left"))
+            assertEq(hitA.num("right"), hitC.num("right"))
+            assert(hitB.num("left") > hitA.num("right"))
+            assertEq(hitA.num("bottom"), hitB.num("bottom"))
+            assertEq(hitA.num("top"), hitC.num("bottom"))
+            assertEq(hitA.num("bottom"), frame.num("bottom"))
+            assertEq([hitA.num("pick"), hitB.num("pick"), hitC.num("pick")], [11, 22, 33])
+            assertEq(frame.rows("points")[0].rows("hits").length, 0)
+
+            paths := findMatches("<path fill=\"#[a-f0-9]+\" d=\"M([0-9.]+) [^\"]+?H([0-9.]+)", "", frame.text("svg")).list()
+            assertEq(paths.length, 3)
+            var idx = 0
+            for idx < 3 {
+                assertClose(parseNumber(paths[idx].at(1).asText()), hits[idx].num("left"), 0.2)
+                assertClose(parseNumber(paths[idx].at(2).asText()), hits[idx].num("right"), 0.2)
+                idx = idx + 1
+            }
+        }
+    }
+}

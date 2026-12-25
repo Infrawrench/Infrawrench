@@ -1,0 +1,65 @@
+import { trim } from "std/str"
+import { testPattern } from "std/regex"
+import { externalIdOf, remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+import { tDatabase } from "./constants"
+
+func accountKeyPlaceholder() Json {
+    return Json {
+        name: "REDIS_CLOUD_ACCOUNT_KEY",
+        description: "The Redis Cloud API account key for this account"
+    }
+}
+
+func userKeyPlaceholder() Json {
+    return Json {
+        name: "REDIS_CLOUD_USER_KEY",
+        description: "A Redis Cloud user API key with permission to manage this database"
+    }
+}
+
+func backupPathPlaceholder() Json {
+    return Json {
+        name: "REDIS_BACKUP_PATH",
+        description: "Where to write the backup, e.g. s3://bucket/path or gs://bucket/path, with Redis Cloud granted write access"
+    }
+}
+
+export func redisCloudRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    if resource.text("resourceTypeId") != tDatabase() { return [] }
+    ext := trim(resource.text("externalId"))
+    db := ext != "" ? ext : trim(externalIdOf(resource.text("id")))
+    fields := resource.get("fields")
+    sub := remediationField(fields, "subscriptionId")
+    if !testPattern("^\\d+$", "", db) || !testPattern("^\\d+$", "", sub) {
+        return []
+    }
+    essentials := remediationField(fields, "plan") == "Essentials"
+    prefix := essentials ? "/fixed" : ""
+    url := "https://api.redislabs.com/v1" + prefix + "/subscriptions/" + sub + "/databases/" + db
+    auth := "-H \"x-api-key: $REDIS_CLOUD_ACCOUNT_KEY\" -H \"x-api-secret-key: $REDIS_CLOUD_USER_KEY\""
+    hasBackupPath := fields.get("backupEnabled").kind() == "boolean" && fields.flag("backupEnabled")
+    backupBody := hasBackupPath ? "" : " -H 'Content-Type: application/json' -d \"{\\\"adhocBackupPath\\\": \\\"$REDIS_BACKUP_PATH\\\"}\""
+    backupPlaceholders := hasBackupPath ? [accountKeyPlaceholder(), userKeyPlaceholder()] : [accountKeyPlaceholder(), userKeyPlaceholder(), backupPathPlaceholder()]
+    backupDesc := hasBackupPath ?
+        "Back the database up to its configured backup location before deleting it." :
+        "Back the database up to a storage bucket you choose before deleting it."
+    return [
+        Json {
+            tool: "curl",
+            command: "curl -sS -X POST " + shellQuote(url + "/backup") + " " + auth + backupBody,
+            description: backupDesc,
+            destructive: false,
+            placeholders: backupPlaceholders
+        },
+        Json {
+            tool: "curl",
+            command: "curl -sS -X DELETE " + shellQuote(url) + " " + auth,
+            description: "Delete the nearly empty database once the backup task has completed.",
+            destructive: true,
+            placeholders: [accountKeyPlaceholder(), userKeyPlaceholder()]
+        }
+    ]
+}

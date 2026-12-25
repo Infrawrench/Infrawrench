@@ -1,0 +1,452 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, trimEndChars, toLower, startsWith, endsWith, contains,
+    split, join, substring, len, indexOf, stripPrefix, replace
+} from "std/str"
+import { findMatches, testPattern } from "std/regex"
+import { resolveUrl } from "std/url"
+import {
+    appendQuery,
+    listTruncatedError,
+    pathEncode,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func maxListPages() number {
+    return 500
+}
+
+export func resolveHost(raw: string) Json {
+    value := trimEndChars(trim(raw), "/")
+    lower := toLower(value)
+    var bare = lower
+    if startsWith(bare, "https://") {
+        bare = substring(bare, 8, len(bare))
+    } else if startsWith(bare, "http://") {
+        bare = substring(bare, 7, len(bare))
+    }
+    if bare == "" || bare == "github.com" || bare == "www.github.com" || bare == "api.github.com" {
+        return Json {
+            ok: true,
+            host: "github.com",
+            apiUrl: "https://api.github.com",
+            graphqlUrl: "https://api.github.com/graphql",
+            webUrl: "https://github.com",
+            dataResidency: false
+        }
+    }
+    matches := findMatches("^(?:api\\.)?([a-z0-9][a-z0-9-]*)(?:\\.ghe\\.com)?$", "", bare).list()
+    if matches.length == 0 || (contains(bare, ".") && !endsWith(bare, ".ghe.com")) {
+        return Json {
+            ok: false,
+            error: "GitHub plugin: \"" + value + "\" is not github.com or a GHE.com subdomain. Enter github.com, or for GitHub Enterprise Cloud with data residency the address you sign in at, such as octocorp.ghe.com."
+        }
+    }
+    parts := matches[0].list()
+    sub := parts.length > 1 ? toLower(parts[1].asText()) : ""
+    if sub == "" {
+        return Json {
+            ok: false,
+            error: "GitHub plugin: \"" + value + "\" is not github.com or a GHE.com subdomain. Enter github.com, or for GitHub Enterprise Cloud with data residency the address you sign in at, such as octocorp.ghe.com."
+        }
+    }
+    return Json {
+        ok: true,
+        host: sub + ".ghe.com",
+        apiUrl: "https://api." + sub + ".ghe.com",
+        graphqlUrl: "https://api." + sub + ".ghe.com/graphql",
+        webUrl: "https://" + sub + ".ghe.com",
+        dataResidency: true
+    }
+}
+
+export func parseOwner(raw: string) Json {
+    value := trim(raw)
+    if value == "" {
+        return Json { ok: false }
+    }
+    matches := findMatches("^(org|organization|enterprise|ent)[:/](.+)$", "i", value).list()
+    if matches.length > 0 {
+        parts := matches[0].list()
+        if parts.length >= 3 {
+            prefix := toLower(parts[1].asText())
+            kind := startsWith(prefix, "ent") ? "enterprise" : "org"
+            slug := trim(parts[2].asText())
+            return Json { ok: true, kind, slug }
+        }
+    }
+    return Json { ok: true, kind: "org", slug: value }
+}
+
+export func formatOwner(owner: Json) string {
+    return owner.text("kind") + ":" + owner.text("slug")
+}
+
+export func ownerSegment(owner: Json) string {
+    return pathEncode(owner.text("slug"))
+}
+
+export func billingBase(owner: Json) string {
+    if owner.text("kind") == "org" {
+        return "/organizations/" + ownerSegment(owner) + "/settings/billing"
+    }
+    return "/enterprises/" + ownerSegment(owner) + "/settings/billing"
+}
+
+export func ownerBase(owner: Json) string {
+    if owner.text("kind") == "org" {
+        return "/orgs/" + ownerSegment(owner)
+    }
+    return "/enterprises/" + ownerSegment(owner)
+}
+
+export func repoRoot(fullName: string) string {
+    var encoded: string[] = []
+    for seg in split(fullName, "/") {
+        encoded.push(pathEncode(seg))
+    }
+    return "/repos/" + join(encoded, "/")
+}
+
+export func githubHeaders(token: string) Json {
+    return Json {
+        Accept: "application/vnd.github+json",
+        Authorization: "Bearer " + token
+    }
+        .set("X-GitHub-Api-Version", jsonValue("2022-11-28"))
+        .set("User-Agent", jsonValue("Infrawrench"))
+}
+
+export func friendlyMessage(status: number, path: string, rawBody: string) string {
+    var detail = rawBody
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        var extraParts: string[] = []
+        for e in parsed.rows("errors") {
+            m := e.text("message")
+            if m != "" { extraParts.push(m) }
+        }
+        extra := join(extraParts, "; ")
+        msg := parsed.text("message")
+        var combined: string[] = []
+        if msg != "" { combined.push(msg) }
+        if extra != "" { combined.push(extra) }
+        if combined.length > 0 {
+            detail = join(combined, ": ")
+        }
+    }
+    return "GitHub API error " + status + " for " + path + ": " + detail
+}
+
+func formatFailure(res: Json, errPath: string, alwaysApiError: bool) Json {
+    status := res.num("status")
+    rawErr := res.text("error")
+    prefix := "GitHub API error " + status + " for " + errPath + ": "
+    if status <= 0 || !startsWith(rawErr, prefix) {
+        return Json {
+            ok: false,
+            status: 0,
+            headers: res.get("headers"),
+            error: rawErr
+        }
+    }
+    rawBody := stripPrefix(rawErr, prefix)
+    if !alwaysApiError && contains(errPath, ":") {
+        return Json {
+            ok: false,
+            status: 0,
+            headers: res.get("headers"),
+            error: rawErr
+        }
+    }
+    return Json {
+        ok: false,
+        status,
+        headers: res.get("headers"),
+        error: friendlyMessage(status, errPath, rawBody)
+    }
+}
+
+export func githubRest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    baseUrl: string,
+    path: string,
+    query: Json,
+    body: Json,
+    contentType: string,
+    responseAs: string,
+    errorPath: string,
+    alwaysApiError: bool
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    errPath := errorPath != "" ? errorPath : path
+    res := typedRestRequest(Json {
+        vendor: "GitHub",
+        url: baseUrl + fullPath,
+        errorPath: errPath,
+        method,
+        headers: githubHeaders(ctx.text("token")),
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: contentType != "" ? contentType : "always",
+        responseAs: responseAs != "" ? responseAs : "json"
+    }, httpService)
+    if !res.flag("ok") {
+        return formatFailure(res, errPath, alwaysApiError)
+    }
+    return res
+}
+
+export func dotcomGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return githubRest(ctx, httpService, "GET", ctx.get("host").text("apiUrl"), path, query, jsonValue(null), "always", "json", path, false)
+}
+
+export func dotcomPost(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return githubRest(ctx, httpService, "POST", ctx.get("host").text("apiUrl"), path, jsonValue(null), body, "always", "json", path, false)
+}
+
+export func dotcomPatch(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return githubRest(ctx, httpService, "PATCH", ctx.get("host").text("apiUrl"), path, jsonValue(null), body, "always", "json", path, false)
+}
+
+export func dotcomDelete(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return githubRest(ctx, httpService, "DELETE", ctx.get("host").text("apiUrl"), path, jsonValue(null), body, "always", "json", path, false)
+}
+
+export func ghecGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return githubRest(ctx, httpService, "GET", ctx.get("host").text("apiUrl"), path, query, jsonValue(null), "always", "json", path, false)
+}
+
+export func ghecPost(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return githubRest(ctx, httpService, "POST", ctx.get("host").text("apiUrl"), path, jsonValue(null), body, "always", "json", path, false)
+}
+
+export func ghecPatch(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return githubRest(ctx, httpService, "PATCH", ctx.get("host").text("apiUrl"), path, jsonValue(null), body, "always", "json", path, false)
+}
+
+export func ghecDelete(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return githubRest(ctx, httpService, "DELETE", ctx.get("host").text("apiUrl"), path, jsonValue(null), body, "always", "json", path, false)
+}
+
+export func repoGet(ctx: Json, httpService: HttpHostServices, fullName: string, path: string, query: Json) Json {
+    root := repoRoot(fullName)
+    return githubRest(ctx, httpService, "GET", ctx.get("host").text("apiUrl") + root, path, query, jsonValue(null), "always", "json", root + path, false)
+}
+
+export func repoDelete(ctx: Json, httpService: HttpHostServices, fullName: string, path: string) Json {
+    root := repoRoot(fullName)
+    return githubRest(ctx, httpService, "DELETE", ctx.get("host").text("apiUrl") + root, path, jsonValue(null), jsonValue(null), "always", "json", root + path, false)
+}
+
+export func dependabotAlertsPage(ctx: Json, httpService: HttpHostServices, afterCursor: string) Json {
+    owner := ctx.get("owner")
+    slug := ownerSegment(owner)
+    path := owner.text("kind") == "org" ? "/orgs/" + slug + "/dependabot/alerts" : "/enterprises/" + slug + "/dependabot/alerts"
+    var query = Json { state: "open", per_page: 100 }
+    if afterCursor != "" {
+        query = query.set("after", jsonValue(afterCursor))
+    }
+    return githubRest(ctx, httpService, "GET", ctx.get("host").text("apiUrl"), path, query, jsonValue(null), "with-body", "json", path, true)
+}
+
+export func ghGraphql(ctx: Json, httpService: HttpHostServices, query: string) Json {
+    res := typedRestRequest(Json {
+        vendor: "GitHub",
+        url: ctx.get("host").text("graphqlUrl"),
+        errorPath: "/graphql",
+        method: "POST",
+        headers: githubHeaders(ctx.text("token")),
+        body: Json { query, variables: Json {} }.encode(),
+        caCert: ctx.text("caCert"),
+        contentType: "always",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        return formatFailure(res, "/graphql", false)
+    }
+    return res
+}
+
+export func downloadTextUrl(ctx: Json, httpService: HttpHostServices, url: string) Json {
+    res := typedRestRequest(Json {
+        vendor: "GitHub",
+        url,
+        errorPath: url,
+        method: "GET",
+        headers: Json {},
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "text"
+    }, httpService)
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: "Copilot report download " + res.num("status")
+        }
+    }
+    return Json { ok: true, text: res.text("body") }
+}
+
+export func statusOf(res: Json) number {
+    return res.num("status")
+}
+
+export func isRateLimited(res: Json) bool {
+    return statusOf(res) == 403 && testPattern("rate limit", "i", res.text("error"))
+}
+
+export func listOrNothing(body: Json, key: string, path: string) Json {
+    if body.kind() == "object" && body.keys().length == 0 {
+        return Json { ok: true, items: [] }
+    }
+    checked := requireListPage(body, "GitHub", path, key)
+    if !checked.flag("ok") {
+        return Json {
+            ok: false,
+            status: 0,
+            incompleteList: true,
+            error: checked.text("error")
+        }
+    }
+    return checked
+}
+
+export func ghPaged(
+    fetchPage: (query: Json) => Json,
+    path: string,
+    key: string,
+    maxPagesOpt: number,
+    partial: bool,
+    hasNextPageKey: string,
+    zeroTotalKey: string
+) Json {
+    limit := maxPagesOpt > 0 ? maxPagesOpt : maxListPages()
+    var out: Json[] = []
+    var page = 1
+    for page <= limit {
+        res := fetchPage(Json { per_page: 100, page })
+        if !res.flag("ok") {
+            if page > 1 && res.num("status") > 0 {
+                return Json {
+                    ok: false,
+                    status: 0,
+                    error: res.text("error")
+                }
+            }
+            return res
+        }
+        body := res.get("body")
+        var checked = Json { ok: true, items: [] }
+        if zeroTotalKey != "" && body.kind() == "object" && body.get(zeroTotalKey).kind() == "number" && body.num(zeroTotalKey) == 0 && !body.get(key).exists() {
+            checked = Json { ok: true, items: [] }
+        } else {
+            checked = requireListPage(body, "GitHub", path, key)
+        }
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                status: 0,
+                incompleteList: true,
+                error: checked.text("error")
+            }
+        }
+        batch := checked.rows("items")
+        for row in batch {
+            out.push(row)
+        }
+        var more = batch.length >= 100
+        if hasNextPageKey != "" && body.kind() == "object" && body.get(hasNextPageKey).kind() == "boolean" {
+            more = body.flag(hasNextPageKey)
+        }
+        if batch.length == 0 || !more {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: out }
+    }
+    truncErr := listTruncatedError("GitHub", path, out.length, limit, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        incompleteList: true,
+        error: truncErr.errorMessage()
+    }
+}
+
+func hexDigit(ch: string) number {
+    idx := indexOf("0123456789abcdef", toLower(ch))
+    return idx
+}
+
+func decodeQueryComponent(raw: string) string {
+    s := replace(raw, "+", " ")
+    var out = ""
+    n := len(s)
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        if ch == "%" && i + 2 < n {
+            hi := hexDigit(substring(s, i + 1, i + 2))
+            lo := hexDigit(substring(s, i + 2, i + 3))
+            if hi >= 0 && lo >= 0 {
+                code := hi * 16 + lo
+                if code >= 32 && code <= 126 {
+                    ascii := " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+                    out = out + substring(ascii, code - 32, code - 31)
+                    i = i + 3
+                    continue
+                }
+            }
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+export func findNextLink(linkHeader: string) string {
+    if trim(linkHeader) == "" { return "" }
+    for part in split(linkHeader, ",") {
+        if !testPattern(";\\s*rel=\"?next\"?(?:\\s*;|$)", "i", trim(part)) {
+            continue
+        }
+        matches := findMatches("<([^>]+)>", "", part).list()
+        if matches.length > 0 && matches[0].list().length > 1 {
+            return matches[0].list()[1].asText()
+        }
+    }
+    return ""
+}
+
+export func nextLinkAfterCursor(linkHeader: string, baseUrl: string) Json {
+    nextUrl := findNextLink(linkHeader)
+    if nextUrl == "" {
+        return Json { hasNext: false }
+    }
+    resolved := resolveUrl(nextUrl, baseUrl)
+    if resolved.kind() != "object" {
+        return Json { hasNext: true, after: "" }
+    }
+    qs := resolved.text("query")
+    if qs == "" {
+        return Json { hasNext: true, after: "" }
+    }
+    for pair in split(qs, "&") {
+        eq := indexOf(pair, "=")
+        k := eq < 0 ? pair : substring(pair, 0, eq)
+        if decodeQueryComponent(k) == "after" {
+            v := eq < 0 ? "" : substring(pair, eq + 1, len(pair))
+            return Json { hasNext: true, after: decodeQueryComponent(v) }
+        }
+    }
+    return Json { hasNext: true, after: "" }
+}

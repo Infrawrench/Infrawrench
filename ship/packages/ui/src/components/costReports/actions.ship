@@ -1,0 +1,132 @@
+import { encodeUrlComponent } from "std/url"
+import { includes, slice } from "std/collections"
+import { trim, toLower, len, substring, join } from "std/str"
+import { nullable, strings, textOr } from "../records"
+import { moveTargets, subject } from "./moves"
+import { bulk } from "./selection"
+import { folderProblem } from "./folders"
+
+func drillName(base: string, path: Json[]) string {
+    if path.length == 0 { return substring(base,0,200) }
+    var labels: string[] = []
+    for step in path {
+        labels.push(textOr(step.text("label"),textOr(step.text("value"),"(none)")))
+    }
+    var name = base + " › " + join(labels," › ")
+    var start = 0
+    for len(name) > 200 && start < labels.length - 1 {
+        start = start + 1
+        name = base + " › … › " + join(slice(labels,start,labels.length)," › ")
+    }
+    return substring(name,0,200)
+}
+
+func duplicateName(base: string, reports: Json[]) string {
+    var taken = Json {}
+    for report in reports { taken = taken.set(toLower(trim(report.text("name"))),true) }
+    title := substring("Copy of " + base,0,120)
+    if !taken.flag(toLower(trim(title))) { return title }
+    var i = 2
+    for i < 1000 {
+        suffix := " (" + i + ")"
+        candidate := substring(title,0,120-len(suffix)) + suffix
+        if !taken.flag(toLower(trim(candidate))) { return candidate }
+        i = i+1
+    }
+    return title
+}
+
+func request(method: string, path: string, body: Json, open: bool) Json {
+    return Json { method, path, body, open }
+}
+
+func reportBody(report: Json, name: string, config: Json, folderId: Json) Json {
+    body := Json { name, config: config.exists() ? config : report.get("config"), folderId }
+    return report.text("description") == "" ? body : body.set("description",report.text("description"))
+}
+
+func move(input: Json, item: Json, drop: bool) Json {
+    event := input.get("event")
+    key := event.text("key")
+    target := event.text("target")
+    keys := strings(input.get("selection").rows("keys"))
+    selected := includes(keys,key)
+    var args = input
+    if drop {
+        if key == "" { return Json { error: "No report or folder to move." } }
+        // Dragging outside the selection leaves the existing selection intact.
+        args = input.set("selection",Json { keys: selected ? keys : [key] }).dropKey("event")
+    }
+    options := moveTargets(args)
+    for choice in options.rows("choices") {
+        if choice.text("id") != target { continue }
+        if choice.get("blocked").present() { return Json { error: choice.text("blocked") } }
+        dest := nullable(target)
+        report := item.get("report")
+        folder := item.get("folder")
+        if !drop && report.present() {
+            data := reportBody(report,report.text("name"),report.get("config"),dest)
+            return request("PUT","/cost-reports/" + encodeUrlComponent(report.text("id")),data,false)
+        }
+        if !drop && folder.present() {
+            data := Json { name: folder.text("name"), parentFolderId: dest }
+            return request("PUT","/cost-report-folders/" + encodeUrlComponent(folder.text("id")),data,false)
+        }
+        body := Json {
+            action: "move", folderIds: options.rows("folderIds"),
+            reportIds: options.rows("reportIds"), targetFolderId: dest
+        }
+        plan := request("POST","/cost-reports/bulk",body,false)
+        return drop ? plan.set("clear",selected) : plan
+    }
+    return Json { error: "Unknown target folder." }
+}
+
+export func reportAction(input: Json) Json {
+    event := input.get("event")
+    action := event.text("action")
+    item := subject(input)
+    if item.get("error").present() { return item }
+    folder := item.get("folder")
+    report := item.get("report")
+    data := input.get("data")
+    rid := "/cost-reports/" + encodeUrlComponent(report.text("id"))
+    fid := "/cost-report-folders/" + encodeUrlComponent(folder.text("id"))
+    title := trim(input.text("name"))
+    if action == "drop" || action == "move" { return move(input,item,action == "drop") }
+    if action == "new-folder" || (action == "rename" && folder.present()) {
+        if title == "" || len(title) > 120 { return Json { error: "Enter a folder name of up to 120 characters." } }
+        create := action == "new-folder"
+        parent := folder.text(create ? "id" : "parentFolderId")
+        problem := folderProblem(data.rows("folders"),create ? "" : folder.text("id"),parent)
+        if problem != "" { return Json { error: problem } }
+        body := Json { name: title, parentFolderId: nullable(parent) }
+        return request(create ? "POST" : "PUT",create ? "/cost-report-folders" : fid,body,false)
+    }
+    if action == "delete" {
+        if event.text("key") != "" { return request("DELETE",folder.present() ? fid : rid,Json {},false) }
+        ids := bulk(strings(input.get("selection").rows("keys")))
+        if ids.rows("reportIds").length + ids.rows("folderIds").length == 0 {
+            return Json { error: "No reports or folders selected." }
+        }
+        return request("POST","/cost-reports/bulk",ids.set("action","delete"),false)
+    }
+    if action == "duplicate" || action == "drill" {
+        if !report.present() { return Json { error: "This report is no longer available." } }
+        row := input.get("row")
+        drill := action == "drill" && row.get("drillPath").present()
+        proposed := drill ? trim(drillName(report.text("name"),row.rows("drillPath"))) : title
+        name := proposed == "" || len(proposed) > 120 ? duplicateName(report.text("name"),data.rows("reports")) : proposed
+        config := drill ? row.get("drillConfig") : input.get("config")
+        return request("POST","/cost-reports",reportBody(report,name,config,report.get("folderId")),true)
+    }
+    if action == "save" || action == "rename" {
+        if folder.present() { return Json { error: "This report is no longer available." } }
+        if title == "" || len(title) > 120 { return Json { error: "A report needs a name." } }
+        config := input.get("config")
+        if report.present() { return request("PUT",rid,reportBody(report,title,config,report.get("folderId")),false) }
+        if !config.present() { return Json { error: "Configure the report." } }
+        return request("POST","/cost-reports",Json { name: title, config, folderId: null },true)
+    }
+    return Json { error: "Unknown report action." }
+}

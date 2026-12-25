@@ -1,0 +1,333 @@
+// Reads the public keys and certificates people paste into a cloud: PEM
+// blocks and OpenSSH lines. Only what a key is gets kept, never its body.
+import { Bytes, bytesOf, fromBase64, noBytes } from "std/bytes"
+import { bytesToHex, digestBytes } from "std/crypto"
+import { includes } from "std/collections"
+import { floor, parseNumber } from "std/math"
+import { jsonValue } from "std/json"
+import { findMatches, matchPositions, testPattern } from "std/regex"
+import { contains, endsWith, indexOf, join, len, replace, startsWith, stripSuffix, substring, trim } from "std/str"
+import { curveOf, keyAlgorithm, signatureAlgorithm } from "./crypto_algorithms"
+
+struct Node {
+    tag: number
+    start: number
+    end: number
+    ok: bool
+}
+
+func between(from_: number, to: number) number[] {
+    var out: number[] = []
+    var i = from_
+    for i < to {
+        out.push(i)
+        i = i + 1
+    }
+    return out
+}
+
+func nowhere() Node { return Node { tag: 0, start: 0, end: 0, ok: false } }
+
+func read(b: Bytes, at: number, limit: number) Node {
+    if at + 2 > limit { return nowhere() }
+    tag := b.at(at)
+    if tag % 32 == 31 { return nowhere() }
+    first := b.at(at + 1)
+    var size = first
+    var start = at + 2
+    if first >= 128 {
+        count := first - 128
+        if count == 0 || count > 4 || start + count > limit { return nowhere() }
+        size = 0
+        for i in between(0, count) { size = size * 256 + b.at(start + i) }
+        start = start + count
+    }
+    return start + size > limit ? nowhere() : Node { tag, start, end: start + size, ok: true }
+}
+
+// Empty when the contents can't be split, or hold more than `most` parts.
+func children(b: Bytes, node: Node, most: number) Node[] {
+    var out: Node[] = []
+    if !node.ok { return out }
+    var at = node.start
+    for at < node.end {
+        child := read(b, at, node.end)
+        if out.length >= most || !child.ok { return [] }
+        out.push(child)
+        at = child.end
+    }
+    return out
+}
+
+func part(nodes: Node[], i: number) Node { return i < nodes.length ? nodes[i] : nowhere() }
+
+func sequence(b: Bytes, node: Node, most: number) Node[] { return node.ok && node.tag == 48 ? children(b, node, most) : [] }
+
+func oidOf(b: Bytes, node: Node) string {
+    if !node.ok || node.tag != 6 || node.end <= node.start || node.end - node.start > 32 { return "" }
+    var arcs: string[] = []
+    var value = 0
+    var octets = 0
+    for i in between(node.start, node.end) {
+        byte := b.at(i)
+        value = value * 128 + byte % 128
+        octets = octets + 1
+        if octets > 5 { return "" }
+        if byte < 128 {
+            if arcs.length == 0 {
+                first := value < 40 ? 0 : (value < 80 ? 1 : 2)
+                arcs.push("" + first)
+                arcs.push("" + (value - first * 40))
+            } else { arcs.push("" + value) }
+            value = 0
+            octets = 0
+        }
+    }
+    return octets == 0 ? join(arcs, ".") : ""
+}
+
+func bitsBetween(b: Bytes, start: number, end: number) number {
+    var i = start
+    for i < end && b.at(i) == 0 { i = i + 1 }
+    if i == end { return 0 }
+    var bits = (end - i - 1) * 8
+    var top = b.at(i)
+    for top >= 1 {
+        bits = bits + 1
+        top = top / 2
+    }
+    return bits
+}
+
+func integerBits(b: Bytes, node: Node) number { return node.ok && node.tag == 2 ? bitsBetween(b, node.start, node.end) : 0 }
+
+// { algorithm, keySize?, curve? }, or an empty object.
+func publicKey(b: Bytes, spki: Node) Json {
+    parts := sequence(b, spki, 4)
+    if parts.length != 2 || parts[1].tag != 3 { return Json {} }
+    about := sequence(b, parts[0], 4)
+    oid := oidOf(b, part(about, 0))
+    if oid == "" { return Json {} }
+    name := keyAlgorithm(oid)
+    key := Json { algorithm: name }
+    var bits = 0
+    if startsWith(name, "RSA") { bits = integerBits(b, part(sequence(b, read(b, parts[1].start + 1, parts[1].end), 4), 0)) }
+    if name == "DSA" || name == "DH" { bits = integerBits(b, part(sequence(b, part(about, 1), 6), 0)) }
+    if name == "EC" || name == "ECDH" {
+        curve := oidOf(b, part(about, 1))
+        if curve != "" { return key.set("curve", curveOf(curve)) }
+    }
+    return bits > 0 ? key.set("keySize", bits) : key
+}
+
+func rsaKey(b: Bytes) Json {
+    parts := sequence(b, read(b, 0, b.size()), 4)
+    bits := integerBits(b, part(parts, 0))
+    return parts.length != 2 || bits == 0 || parts[1].tag != 2 ? Json {} : Json { algorithm: "RSA", keySize: bits }
+}
+
+func textOf(b: Bytes, node: Node) string {
+    var bytes: number[] = []
+    stop := node.end < node.start + 256 ? node.end : node.start + 256
+    for i in between(node.start, stop) { bytes.push(b.at(i)) }
+    if node.tag == 30 {
+        // Two bytes to a character: rewritten as UTF-8.
+        var wide: number[] = []
+        for i in between(0, bytes.length - 1) {
+            if i % 2 == 1 { continue }
+            c := bytes[i] * 256 + bytes[i + 1]
+            if c < 128 { wide.push(c) }
+            else if c < 2048 { wide.push(192 + (c - c % 64) / 64); wide.push(128 + c % 64) }
+            else { wide.push(224 + (c - c % 4096) / 4096); wide.push(128 + (c % 4096 - c % 64) / 64); wide.push(128 + c % 64) }
+        }
+        bytes = wide
+    }
+    var shown: number[] = []
+    for c in bytes { shown.push(c < 32 || c == 127 ? 32 : c) }
+    return trim(bytesOf(shown).text())
+}
+
+func nameOf(b: Bytes, node: Node) string {
+    known := Json { "2.5.4.3": "CN", "2.5.4.6": "C", "2.5.4.7": "L", "2.5.4.8": "ST", "2.5.4.10": "O", "2.5.4.11": "OU", "2.5.4.5": "serialNumber", "1.2.840.113549.1.9.1": "emailAddress", "0.9.2342.19200300.100.1.25": "DC" }
+    var parts: string[] = []
+    for set in sequence(b, node, 32) {
+        if set.tag != 49 { return "" }
+        for attribute in children(b, set, 8) {
+            pair := sequence(b, attribute, 2)
+            oid := oidOf(b, part(pair, 0))
+            if pair.length != 2 || oid == "" { continue }
+            parts.push((known.text(oid) != "" ? known.text(oid) : oid) + "=" + textOf(b, pair[1]))
+        }
+    }
+    return join(parts, ", ")
+}
+
+func timeOf(b: Bytes, node: Node) string {
+    if !node.ok || (node.tag != 23 && node.tag != 24) { return "" }
+    rest := "([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})?"
+    found := findMatches(node.tag == 23 ? "^([0-9]{2})" + rest + "Z$" : "^([0-9]{4})" + rest + "(?:\\.[0-9]+)?Z$", "", textOf(b, node)).list()
+    if found.length == 0 { return "" }
+    m := found[0]
+    year := node.tag == 24 ? m.at(1).asText() : ((parseNumber(m.at(1).asText()) >= 50 ? "19" : "20") + m.at(1).asText())
+    seconds := m.at(6).asText()
+    return year + "-" + m.at(2).asText() + "-" + m.at(3).asText() + "T" + m.at(4).asText() + ":" + m.at(5).asText() + ":" + (seconds != "" ? seconds : "00") + "Z"
+}
+
+func authority(b: Bytes, wrapper: Node) bool {
+    for extension in sequence(b, read(b, wrapper.start, wrapper.end), 64) {
+        fields := sequence(b, extension, 3)
+        if fields.length < 2 || oidOf(b, fields[0]) != "2.5.29.19" { continue }
+        value := fields[fields.length - 1]
+        if value.tag != 4 { return false }
+        flag := part(sequence(b, read(b, value.start, value.end), 2), 0)
+        return flag.ok && flag.tag == 1 && flag.end > flag.start && b.at(flag.start) != 0
+    }
+    return false
+}
+
+func same(b: Bytes, x: Node, y: Node) bool { return bytesToHex(b.slice(x.start, x.end)) == bytesToHex(b.slice(y.start, y.end)) }
+
+// { publicKey, signatureAlgorithm, subject?, issuer?, notBefore?, notAfter?,
+// ca, selfSigned }, or an empty object.
+export func readCertificate(b: Bytes) Json {
+    top := sequence(b, read(b, 0, b.size()), 3)
+    if top.length != 3 || top[1].tag != 48 { return Json {} }
+    tbs := sequence(b, top[0], 10)
+    base := part(tbs, 0).tag == 160 ? 1 : 0
+    issuer := part(tbs, base + 2)
+    validity := part(tbs, base + 3)
+    subject := part(tbs, base + 4)
+    if part(tbs, base).tag != 2 || !part(tbs, base + 5).ok || validity.tag != 48 { return Json {} }
+    key := publicKey(b, part(tbs, base + 5))
+    if key.text("algorithm") == "" { return Json {} }
+    signed := oidOf(b, part(children(b, top[1], 4), 0))
+    times := children(b, validity, 2)
+    var ca = false
+    for i in between(base + 6, tbs.length) {
+        if tbs[i].tag == 163 {
+            ca = authority(b, tbs[i])
+            break
+        }
+    }
+    var out = Json { publicKey: key, signatureAlgorithm: signed != "" ? signatureAlgorithm(signed) : "unknown", ca, selfSigned: same(b, issuer, subject) }
+    for pair in [["subject", nameOf(b, subject)], ["issuer", nameOf(b, issuer)], ["notBefore", timeOf(b, part(times, 0))], ["notAfter", timeOf(b, part(times, 1))]] {
+        if pair[1] != "" { out = out.set(pair[0], pair[1]) }
+    }
+    return out
+}
+
+func readRequest(b: Bytes) Json {
+    top := sequence(b, read(b, 0, b.size()), 3)
+    info := sequence(b, part(top, 0), 6)
+    if top.length != 3 || info.length < 3 || info[0].tag != 2 { return Json {} }
+    key := publicKey(b, info[2])
+    if key.text("algorithm") == "" { return Json {} }
+    subject := nameOf(b, info[1])
+    out := Json { publicKey: key }
+    return subject != "" ? out.set("subject", subject) : out
+}
+
+func decode(text: string) Bytes {
+    var parts: string[] = []
+    for m in findMatches("[A-Za-z0-9+/]+", "", text).list() { parts.push(m.at(0).asText()) }
+    var body = join(parts, "")
+    if len(body) % 4 == 1 { body = substring(body, 0, len(body) - 1) }
+    // Bits past the last whole byte are ignored, whatever they say.
+    if len(body) % 4 > 1 {
+        letters := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        step := len(body) % 4 == 2 ? 16 : 4
+        last := floor(indexOf(letters, substring(body, len(body) - 1, len(body))) / step) * step
+        body = substring(body, 0, len(body) - 1) + substring(letters, last, last + 1)
+    }
+    for len(body) % 4 != 0 { body = body + "=" }
+    return body == "" ? noBytes() : fromBase64(body)
+}
+
+func hash(b: Bytes) string { return bytesToHex(digestBytes("sha256", b)) }
+
+// What was found: { algorithm, keySize?, curve?, lifetime?, confidence, detail },
+// with `at`, where in the text it begins, and `block`, what kind it is.
+func finding(key: Json, detail: Json) Json { return key.merge(Json { confidence: "confirmed", detail }) }
+
+export func readPem(text: string) Json[] {
+    var out: Json[] = []
+    var rest = text
+    for contains(rest, "-----BEGIN ") {
+        rest = substring(rest, indexOf(rest, "-----BEGIN ") + 11, len(rest))
+        at := len(text) - len(rest) - 11
+        close := indexOf(rest, "-----")
+        label := close > 0 ? substring(rest, 0, close) : ""
+        if !testPattern("^[A-Z0-9][A-Z0-9 ]{0,40}$", "", label) { continue }
+        rest = substring(rest, close + 5, len(rest))
+        size := indexOf(rest, "-----END " + label + "-----")
+        if testPattern("^(?:.* )?PRIVATE KEY(?: BLOCK)?$", "", label) {
+            if !testPattern("^(?:\\r?\\n|\\\\r|\\\\n)", "", rest) || (size >= 0 && size < 40) { continue }
+            kind := trim(stripSuffix(stripSuffix(label, " BLOCK"), "PRIVATE KEY"))
+            detail := Json { keyFormat: label }
+            out.push(finding(Json { algorithm: includes(["RSA", "EC", "DSA"], kind) ? kind : "unknown" }, kind == "ENCRYPTED" ? detail.set("encrypted", true) : detail).merge(Json { at, block: "private" }))
+            continue
+        }
+        certificate := testPattern("^(?:TRUSTED |X509 )?CERTIFICATE$", "", label)
+        request := label == "CERTIFICATE REQUEST" || label == "NEW CERTIFICATE REQUEST"
+        if (!certificate && !request && label != "PUBLIC KEY" && label != "RSA PUBLIC KEY") || size < 0 || size > 131072 { continue }
+        var body = replace(replace(replace(substring(rest, 0, size), "\\n", ""), "\\r", ""), "\\t", "")
+        // A key written as several strings: "MII…" + "…".
+        for seam in findMatches("[\"'`][ \\t\\r\\n]*[+.,]?[ \\t\\r\\n]*[\"'`]", "", body).list() { body = replace(body, seam.at(0).asText(), "") }
+        der := decode(body)
+        rest = substring(rest, size, len(rest))
+        if der.size() < 64 || der.at(0) != 48 { continue }
+        read_ := certificate ? readCertificate(der) : (request ? readRequest(der) : Json { publicKey: label == "PUBLIC KEY" ? publicKey(der, read(der, 0, der.size())) : rsaKey(der) })
+        fingerprint := Json { fingerprint: "sha256:" + hash(der) }
+        found := Json { at, block: certificate ? "certificate" : (request ? "request" : "public") }
+        key := read_.get("publicKey")
+        if key.text("algorithm") == "" {
+            out.push(found.merge(Json { algorithm: "unknown", confidence: "possible", detail: fingerprint.set("note", "The block could not be parsed.") }))
+            continue
+        }
+        made := finding(key, fingerprint.merge(read_.dropKey("publicKey"))).merge(found)
+        out.push(read_.flag("ca") ? made.set("lifetime", "long") : made)
+    }
+    return out
+}
+
+// The same for a file that is the key or certificate itself, or empty.
+export func readDer(der: Bytes) Json {
+    if der.size() < 64 || der.at(0) != 48 { return Json {} }
+    fingerprint := Json { fingerprint: "sha256:" + hash(der) }
+    for block in ["certificate", "request", "public"] {
+        held := block == "certificate" ? readCertificate(der) : (block == "request" ? readRequest(der) : Json { publicKey: publicKey(der, read(der, 0, der.size())) })
+        if held.get("publicKey").text("algorithm") == "" { continue }
+        made := finding(held.get("publicKey"), fingerprint.merge(held.dropKey("publicKey"))).merge(Json { at: 0, block })
+        return held.flag("ca") ? made.set("lifetime", "long") : made
+    }
+    return Json {}
+}
+
+func field(b: Bytes, at: number) Node {
+    if at + 4 > b.size() { return nowhere() }
+    size := ((b.at(at) * 256 + b.at(at + 1)) * 256 + b.at(at + 2)) * 256 + b.at(at + 3)
+    return at + 4 + size > b.size() ? nowhere() : Node { tag: 0, start: at + 4, end: at + 4 + size, ok: true }
+}
+
+export func readSshKeys(text: string) Json[] {
+    var out: Json[] = []
+    kinds := "(?:sk-)?(?:ssh-(?:rsa|dss|ed25519|ed448|mldsa-(?:44|65|87)|mldsa44-ed25519|mldsa87-p384)|ecdsa-sha2-nistp(?:256|384|521))(?:-cert-v01)?(?:@openssh\\.com)?"
+    line := "(?:^|[^A-Za-z0-9_-])(" + kinds + ")[ \\t]+(AAAA[A-Za-z0-9+/]{16,}={0,3})"
+    starts := matchPositions(line, "", text)
+    for i, m := range findMatches(line, "", text).list() {
+        declared := m.at(1).asText()
+        blob := decode(m.at(2).asText())
+        kind := field(blob, 0)
+        if !kind.ok || blob.slice(kind.start, kind.end).text() != declared { continue }
+        digest := digestBytes("sha256", blob).base64()
+        detail := Json { keyType: declared, fingerprint: "SHA256:" + replace(digest, "=", "") }
+        var key = Json { algorithm: declared }
+        if declared == "ssh-rsa" {
+            exponent := field(blob, kind.end)
+            modulus := exponent.ok ? field(blob, exponent.end) : nowhere()
+            if modulus.ok { key = key.set("keySize", bitsBetween(blob, modulus.start, modulus.end)) }
+        }
+        out.push(finding(key, detail).set("at", jsonValue(starts[i] + indexOf(m.at(0).asText(), declared))))
+    }
+    return out
+}

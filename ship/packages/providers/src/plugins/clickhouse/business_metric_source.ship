@@ -1,0 +1,452 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, substring, len, contains, join } from "std/str"
+import { ceil, max, finite, fixed, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis, dayInZone } from "std/time"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { chHttpQuery, isReadonlySettingRefusal } from "./api"
+
+func noSqlEndpointError() string {
+    return "This account has no SQL connection. Edit the account and fill in the service hostname, SQL user and SQL password, then try again."
+}
+
+func maxSqlLength() number { return 20000 }
+func defaultMaxRows() number { return 50000 }
+func maxLabelLength() number { return 120 }
+func dayMs() number { return 86400000 }
+
+func isSystemDatabase(name: string) bool {
+    return includes(["system", "INFORMATION_SCHEMA", "information_schema"], name)
+}
+
+func stripSqlComments(sql: string) string {
+    n := len(sql)
+    var out = ""
+    var i = 0
+    for i < n {
+        ch := substring(sql, i, i + 1)
+        next := i + 1 < n ? substring(sql, i + 1, i + 2) : ""
+        if ch == "/" && next == "*" {
+            i = i + 2
+            for i < n {
+                c1 := substring(sql, i, i + 1)
+                c2 := i + 1 < n ? substring(sql, i + 1, i + 2) : ""
+                if c1 == "*" && c2 == "/" {
+                    i = i + 2
+                    break
+                }
+                i = i + 1
+            }
+            out = out + " "
+            continue
+        }
+        if ch == "-" && next == "-" {
+            i = i + 2
+            for i < n && substring(sql, i, i + 1) != "\n" {
+                i = i + 1
+            }
+            out = out + " "
+            continue
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return trim(out)
+}
+
+func stripSqlStringLiterals(sql: string) string {
+    n := len(sql)
+    var out = ""
+    var i = 0
+    for i < n {
+        ch := substring(sql, i, i + 1)
+        if ch == "'" || ch == "\"" || ch == "`" {
+            quote := ch
+            i = i + 1
+            for i < n {
+                cur := substring(sql, i, i + 1)
+                if cur == "\\" && i + 1 < n {
+                    i = i + 2
+                    continue
+                }
+                if cur == quote {
+                    if quote != "`" && i + 1 < n && substring(sql, i + 1, i + 2) == quote {
+                        i = i + 2
+                        continue
+                    }
+                    i = i + 1
+                    break
+                }
+                i = i + 1
+            }
+            out = out + quote + quote
+            continue
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+func trimTrailingSemicolon(sql: string) string {
+    trimmed := trim(sql)
+    if len(trimmed) > 0 && substring(trimmed, len(trimmed) - 1, len(trimmed)) == ";" {
+        return substring(trimmed, 0, len(trimmed) - 1)
+    }
+    return trimmed
+}
+
+func leadingKeyword(sql: string) string {
+    n := len(sql)
+    var i = 0
+    for i < n {
+        ch := substring(sql, i, i + 1)
+        if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "(" {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    start := i
+    for i < n {
+        ch := substring(sql, i, i + 1)
+        if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "(" {
+            break
+        }
+        i = i + 1
+    }
+    return toLower(substring(sql, start, i))
+}
+
+export func businessMetricSqlProblem(sql: string) string {
+    if len(sql) > maxSqlLength() {
+        return "The query is longer than " + maxSqlLength() + " characters."
+    }
+    normalized := stripSqlComments(sql)
+    if normalized == "" { return "The query is empty." }
+    withoutTrailing := trimTrailingSemicolon(normalized)
+    withoutStrings := stripSqlStringLiterals(withoutTrailing)
+    if contains(withoutStrings, ";") {
+        return "An importer runs one statement. Remove the extra statements."
+    }
+    firstWord := leadingKeyword(withoutTrailing)
+    if firstWord != "select" && firstWord != "with" {
+        return "An importer may only run SELECT or WITH statements: it runs unattended, on a schedule, with the account's credentials."
+    }
+    return ""
+}
+
+export func isBusinessMetricDay(day: string) bool {
+    if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", day) { return false }
+    ms := isoMillis(day + "T00:00:00Z")
+    if !finite(ms) { return false }
+    return substring(isoFromMillis(ms), 0, 10) == day
+}
+
+export func isValidTimezone(tz: string) bool {
+    if !testPattern("^[A-Za-z0-9_+\\-/]{1,64}$", "", tz) { return false }
+    return dayInZone(0, tz) != ""
+}
+
+func nextBusinessMetricDay(day: string) string {
+    ms := isoMillis(day + "T00:00:00Z") + dayMs()
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+export func bindBusinessMetricSqlRange(sql: string, fromDay: string, toDay: string, timezone: string) Json {
+    if !isBusinessMetricDay(fromDay) || !isBusinessMetricDay(toDay) {
+        return Json { ok: false, sql: "", error: "The import window must be two YYYY-MM-DD days." }
+    }
+    if !isValidTimezone(timezone) {
+        return Json { ok: false, sql: "", error: "Unknown timezone \"" + timezone + "\"." }
+    }
+    toExclusive := nextBusinessMetricDay(toDay)
+    n := len(sql)
+    var out = ""
+    var i = 0
+    for i < n {
+        if i + 1 < n && substring(sql, i, i + 2) == "{{" {
+            var j = i + 2
+            for j + 1 < n && substring(sql, j, j + 2) != "}}" {
+                j = j + 1
+            }
+            if j + 1 < n && substring(sql, j, j + 2) == "}}" {
+                name := trim(substring(sql, i + 2, j))
+                if name == "from" {
+                    out = out + "'" + fromDay + "'"
+                    i = j + 2
+                    continue
+                }
+                if name == "to" {
+                    out = out + "'" + toDay + "'"
+                    i = j + 2
+                    continue
+                }
+                if name == "to_exclusive" {
+                    out = out + "'" + toExclusive + "'"
+                    i = j + 2
+                    continue
+                }
+                if name == "timezone" {
+                    out = out + "'" + timezone + "'"
+                    i = j + 2
+                    continue
+                }
+            }
+        }
+        out = out + substring(sql, i, i + 1)
+        i = i + 1
+    }
+    return Json { ok: true, sql: out, error: "" }
+}
+
+func coerceDay(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "object" && val.get("value").present() {
+        return coerceDay(val.get("value"))
+    }
+    text := trim(val.asText())
+    if len(text) < 10 { return "" }
+    day := substring(text, 0, 10)
+    return isBusinessMetricDay(day) ? day : ""
+}
+
+func coerceNumber(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return Json { ok: false, value: 0 } }
+    if val.kind() == "object" && val.get("value").present() {
+        return coerceNumber(val.get("value"))
+    }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? Json { ok: true, value: n } : Json { ok: false, value: 0 }
+    }
+    text := trim(val.asText())
+    if text == "" { return Json { ok: false, value: 0 } }
+    parsed := parseNumber(text)
+    return finite(parsed) ? Json { ok: true, value: parsed } : Json { ok: false, value: 0 }
+}
+
+export func rowsToBusinessMetricPoints(rows: Json[], maxRows: number) Json {
+    limit := maxRows > 0 ? maxRows : defaultMaxRows()
+    if rows.length > limit {
+        return Json {
+            ok: false,
+            points: [],
+            error: "The query returned more than " + limit + " rows. Group by day in the query so it returns one row per day (and label)."
+        }
+    }
+    if rows.length == 0 {
+        return Json { ok: true, points: [], error: "" }
+    }
+    cols := rows[0].keys()
+    var dayCol = ""
+    var valueCol = ""
+    var labelCol = ""
+    for col in cols {
+        lower := toLower(col)
+        if dayCol == "" && (lower == "day" || lower == "date") { dayCol = col }
+        if valueCol == "" && lower == "value" { valueCol = col }
+        if labelCol == "" && lower == "label" { labelCol = col }
+    }
+    if dayCol == "" || valueCol == "" {
+        got := cols.length > 0 ? join(cols, ", ") : "none"
+        return Json {
+            ok: false,
+            points: [],
+            error: "The query must return a \"day\" column and a \"value\" column (got: " + got + ")."
+        }
+    }
+    var points: Json[] = []
+    var idx = 0
+    for row in rows {
+        rawDay := row.get(dayCol)
+        date := coerceDay(rawDay)
+        if date == "" {
+            return Json {
+                ok: false,
+                points: [],
+                error: "Row " + (idx + 1) + ": \"" + dayCol + "\" is not a date (" + rawDay.asText() + ")."
+            }
+        }
+        rawVal := row.get(valueCol)
+        numRes := coerceNumber(rawVal)
+        if !numRes.flag("ok") {
+            return Json {
+                ok: false,
+                points: [],
+                error: "Row " + (idx + 1) + ": \"" + valueCol + "\" is not a number (" + rawVal.asText() + ")."
+            }
+        }
+        var pt = Json { date, value: numRes.num("value") }
+        if labelCol != "" {
+            rawLabel := row.get(labelCol)
+            if rawLabel.present() && rawLabel.kind() != "null" {
+                rawText := rawLabel.asText()
+                lbl := len(rawText) > maxLabelLength() ? substring(rawText, 0, maxLabelLength()) : rawText
+                if lbl != "" { pt = pt.set("label", jsonValue(lbl)) }
+            }
+        }
+        points.push(pt)
+        idx = idx + 1
+    }
+    return Json { ok: true, points, error: "" }
+}
+
+func compactNumber(n: number) string {
+    if n >= 1000000000 { return fixed(n / 1000000000, 1) + "B" }
+    if n >= 1000000 { return fixed(n / 1000000, 1) + "M" }
+    if n >= 1000 { return fixed(n / 1000, 1) + "K" }
+    return "" + n
+}
+
+func formatSummaryBytes(bytes: number) string {
+    units := ["B", "KB", "MB", "GB", "TB"]
+    var value = bytes
+    var unit = 0
+    for value >= 1024 && unit < units.length - 1 {
+        value = value / 1024
+        unit = unit + 1
+    }
+    return (unit == 0 ? "" + value : fixed(value, 1)) + " " + units[unit]
+}
+
+func readSummaryHeader(raw: string) string {
+    if raw == "" { return "" }
+    parsed := readJson(raw)
+    if parsed.kind() != "object" { return "" }
+    rNode := coerceNumber(parsed.get("read_rows"))
+    bNode := coerceNumber(parsed.get("read_bytes"))
+    if !rNode.flag("ok") || !bNode.flag("ok") { return "" }
+    return "Read " + compactNumber(rNode.num("value")) + " rows, " + formatSummaryBytes(bNode.num("value"))
+}
+
+func wrapQueryError(errMsg: string, maxRows: number) string {
+    if testPattern("Limit for result exceeded|TOO_MANY_ROWS_OR_BYTES", "i", errMsg) {
+        return "The query returned more than " + maxRows + " rows. Group by day in the query so it returns one row per day (and label)."
+    }
+    return "ClickHouse query failed: " + errMsg
+}
+
+export func listClickHouseBusinessMetricOptions(
+    ctx: Json,
+    httpService: HttpHostServices,
+    fieldKey: string
+) Json {
+    if fieldKey != "database" {
+        return Json { ok: true, options: [], error: "" }
+    }
+    chHost := ctx.text("chHost")
+    if chHost == "" {
+        return Json { ok: false, options: [], error: noSqlEndpointError() }
+    }
+    res := chHttpQuery(
+        ctx,
+        httpService,
+        chHost,
+        "SELECT name, engine, comment FROM system.databases ORDER BY name",
+        Json {}
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, options: [], error: "ClickHouse query failed: " + res.text("error") }
+    }
+    var options: Json[] = []
+    for r in res.rows("rows") {
+        name := r.text("name")
+        if name == "" || isSystemDatabase(name) { continue }
+        var opt = Json { id: name, label: name }
+        desc := r.text("comment") != "" ? r.text("comment") : r.text("engine")
+        if desc != "" { opt = opt.set("description", jsonValue(desc)) }
+        options.push(opt)
+    }
+    return Json { ok: true, options, error: "" }
+}
+
+export func runClickHouseBusinessMetricSource(
+    ctx: Json,
+    httpService: HttpHostServices,
+    params: Json,
+    rangeVal: Json
+) Json {
+    rawSql := params.text("sql")
+    prob1 := businessMetricSqlProblem(rawSql)
+    if prob1 != "" { return Json { ok: false, result: null, error: prob1 } }
+
+    fromDay := rangeVal.text("from")
+    toDay := rangeVal.text("to")
+    timezone := rangeVal.text("timezone")
+    boundRes := bindBusinessMetricSqlRange(rawSql, fromDay, toDay, timezone)
+    if !boundRes.flag("ok") {
+        return Json { ok: false, result: null, error: boundRes.text("error") }
+    }
+    query := boundRes.text("sql")
+    prob2 := businessMetricSqlProblem(query)
+    if prob2 != "" { return Json { ok: false, result: null, error: prob2 } }
+
+    chHost := ctx.text("chHost")
+    if chHost == "" {
+        return Json { ok: false, result: null, error: noSqlEndpointError() }
+    }
+
+    database := trim(params.text("database"))
+    maxRows := rangeVal.num("maxRows") > 0 ? rangeVal.num("maxRows") : defaultMaxRows()
+    timeoutMs := rangeVal.num("timeoutMs") > 0 ? rangeVal.num("timeoutMs") : 120000
+    maxExecSec := max(1, ceil(timeoutMs / 1000))
+
+    bounds := Json {
+        max_result_rows: "" + maxRows,
+        result_overflow_mode: "throw",
+        max_execution_time: maxExecSec,
+        timeout_overflow_mode: "throw",
+        session_timezone: timezone
+    }
+    strict := bounds.set("readonly", jsonValue("1"))
+
+    var firstOpts = Json { settings: strict }
+    if database != "" { firstOpts = firstOpts.set("database", jsonValue(database)) }
+    var res = chHttpQuery(ctx, httpService, chHost, query, firstOpts)
+    var viaProfile = false
+
+    if !res.flag("ok") {
+        if !isReadonlySettingRefusal(res) {
+            return Json { ok: false, result: null, error: wrapQueryError(res.text("error"), maxRows) }
+        }
+        roRes := chHttpQuery(
+            ctx,
+            httpService,
+            chHost,
+            "SELECT toString(getSetting('readonly')) AS ro",
+            Json {}
+        )
+        roRows := roRes.flag("ok") ? roRes.rows("rows") : []
+        profile := roRows.length > 0 && roRows[0].text("ro") != "" ? roRows[0].text("ro") : "0"
+        if profile == "0" {
+            return Json { ok: false, result: null, error: wrapQueryError(res.text("error"), maxRows) }
+        }
+        var retryOpts = Json { settings: profile == "1" ? Json {} : bounds }
+        if database != "" { retryOpts = retryOpts.set("database", jsonValue(database)) }
+        res = chHttpQuery(ctx, httpService, chHost, query, retryOpts)
+        if !res.flag("ok") {
+            return Json { ok: false, result: null, error: wrapQueryError(res.text("error"), maxRows) }
+        }
+        viaProfile = true
+    }
+
+    rows := res.rows("rows")
+    ptsRes := rowsToBusinessMetricPoints(rows, maxRows)
+    if !ptsRes.flag("ok") {
+        return Json { ok: false, result: null, error: ptsRes.text("error") }
+    }
+    var notes: string[] = ["" + rows.length + (rows.length == 1 ? " row" : " rows")]
+    summary := readSummaryHeader(res.text("summaryHeader"))
+    if summary != "" { notes.push(summary) }
+    if viaProfile { notes.push("Read-only through the SQL user's profile") }
+    return Json {
+        ok: true,
+        result: Json {
+            points: ptsRes.get("points"),
+            notes
+        },
+        error: ""
+    }
+}

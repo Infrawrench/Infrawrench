@@ -1,0 +1,183 @@
+import { computeNextCronIso } from "./workflows"
+import { startDueWorkflows } from "./workflow_run"
+import { HttpReply, makeHttpRequest } from "std/http"
+import { dict } from "std/collections"
+import { eprintln, println } from "std/io"
+import { onShutdown } from "std/process"
+import { createTickLoop, tickOnce } from "std/sync"
+import { min } from "std/math"
+import { now } from "std/time"
+import { leadsWork, leaveWork } from "./replicas"
+import { ApiServices, Principal, RouteContext, emptyPrincipal } from "./types"
+import { Parcel, brokenParcel, sendDueParcels } from "./parcels"
+import { canvasParcel, dashboardParcel } from "./documents"
+import { reportParcel } from "./domains/wave3_costs_core"
+import { packParcel } from "./compliance_pack"
+import { isTrue } from "./team"
+import { findEveryonesAnomalies } from "./anomalies"
+import { watchEveryonesBudgets } from "./budget_alerts"
+import { recheckOpenSource } from "./open_source"
+import { reportPurchases } from "./revnu"
+import { followUpAlerts } from "./deliver"
+import { sendDueDigests } from "./digest"
+import { tidyEnvironments } from "./environments"
+import { sweepAccess } from "./jit"
+import { scanForLeaks } from "./leaks"
+import { watchDeadlines, watchPosture, watchQuotas, watchSupport } from "./radars"
+import { importMetrics } from "./metric_imports"
+import { collectFlows } from "./network_flows"
+import { runSchedules } from "./schedules"
+import { scanSavings } from "./savings_scan"
+import { fetchExploited, watchVulnerabilities } from "./vulnerability_alerts"
+import { pollAccounts } from "./account_poll"
+import { runDueExports } from "./cost_exports"
+import { runExportJobs, tidyExportJobs } from "./cost_jobs"
+import { fetchRates } from "./fx_feed"
+import { tidyHistory } from "./retention"
+import { watchEndpoints } from "./crypto_endpoints"
+import { processDueTags } from "./virtual_tag_pass"
+import { gradeDue, snapshotDue } from "./scorecards"
+import { gradeOrganization, snapshotOrganization } from "./domains/wave4_catalog_sre"
+import { watchMonitors } from "./monitors"
+import { deliverEvents } from "./events"
+import { watchMetrics } from "./metric_alerts"
+import { watchSlos } from "./slo_watch"
+import { watchQueries } from "./databases"
+import { monitorSqlProblem } from "./domains/wave4_monitors_slos"
+import { watchLogs } from "./log_alerts"
+import { runPaging } from "./paging"
+import { runLeases } from "./lease_pass"
+import { endTrials } from "./trials"
+import { watchBranches } from "./github_watch"
+import { syncDueIssues } from "./issue_status"
+import { checkPulls, tidyPullChecks } from "./pull_checks"
+import { scanRepositories } from "./code_crypto"
+import { runCloudJobs } from "./ci_cloud"
+import { followCi, scheduleCi, tidyCi } from "./ci_pass"
+import { billGitStorage, billHosting } from "./usage_billing"
+import { sendCommitEmailCodes } from "./git_commit_emails"
+import { checkDoraBands, readDeployments } from "./dora_pass"
+import { readStatusFeeds } from "./status_feeds"
+import { readAiSources } from "./ai_sources"
+import { followTerraform } from "./terraform_pass"
+
+// Work that is due without anybody asking for it. Each pass claims the rows it
+// works on, so several servers can run this side by side.
+
+
+type Act = async (who: Principal, method: string, path: string, body: Json) => HttpReply
+
+// The app itself, reading what a schedule was set up to send.
+func reader(services: ApiServices, act: Act, orgId: string) RouteContext {
+    var who = emptyPrincipal()
+    who.authenticated = true
+    who.kind = "system"
+    who.orgId = orgId
+    who.permissions = ["costs:read", "budgets:read", "dashboards:read"]
+    return RouteContext { req: makeHttpRequest("GET", "http://app.internal/", Json {}, ""), params: dict<string>(), principal: who, db: services.db, services, bodyJson: Json {}, act }
+}
+
+func pack(services: ApiServices, act: Act, row: Json) Parcel {
+    orgId := row.text("organization_id")
+    withPdf := isTrue(row, "attach_pdf")
+    if row.text("cost_report_id") != "" { return reportParcel(services, orgId, row.text("cost_report_id"), row.text("visibility_user_id")) }
+    if row.text("dashboard_id") != "" { return dashboardParcel(reader(services, act, orgId), orgId, row.text("dashboard_id"), withPdf, row.text("timezone")) }
+    if row.text("cost_canvas_id") != "" { return canvasParcel(services, orgId, row.text("cost_canvas_id"), row.text("visibility_user_id"), withPdf, row.text("timezone")) }
+    if row.text("compliance_framework_id") != "" {
+        return packParcel(reader(services, act, orgId), orgId, Json { frameworkId: row.text("compliance_framework_id"), cadence: row.text("cadence"), timezone: row.text("timezone") })
+    }
+    return brokenParcel("This schedule has nothing to deliver.", true)
+}
+
+// Each pass runs on its own: a slow one holds up nobody, one that breaks is
+// started again, and none runs twice at once.
+// Starts the background work and returns.
+export func runPoller(services: ApiServices, act: Act) void {
+    var leading = false
+    // One server at a time. The lease is kept while a long pass runs.
+    leader := createTickLoop("leader", 15000, () => {
+        mine := leadsWork(services)
+        if mine != leading { println(mine ? "[poller] this server does the background work" : "[poller] another server does the background work") }
+        leading = mine
+    })
+    // Looks at least once a minute, so a daily pass doesn't wait a day after
+    // this server takes over.
+    alone := (name: string, everyMs: number, pass: async () => void) => {
+        var due = 0
+        return createTickLoop(name, min(everyMs, 60000), () => {
+            if !leading || now() < due { return }
+            due = now() + everyMs
+            pass()
+        })
+    }
+    running := [
+        alone("accounts", 15000, () => pollAccounts(services)),
+        alone("alerts", 30000, () => followUpAlerts(services)),
+        alone("paging", 30000, () => runPaging(services)),
+        alone("monitors", 15000, () => watchMonitors(services)),
+        alone("metric alerts", 15000, () => watchMetrics(services)),
+        alone("SLOs", 15000, () => watchSlos(services)),
+        alone("log alerts", 15000, () => watchLogs(services)),
+        alone("query monitors", 15000, () => watchQueries(services, monitorSqlProblem)),
+        alone("quantum readiness", 60000, () => watchEndpoints(services)),
+        alone("virtual tags", 15000, () => processDueTags(services)),
+        alone("scorecards", 60000, () => gradeDue(services, (orgId: string) => gradeOrganization(services, orgId, ""))),
+        alone("grades", 300000, () => snapshotDue(services, (orgId: string) => snapshotOrganization(services, orgId))),
+        alone("events", 15000, () => deliverEvents(services)),
+        alone("access", 60000, () => { _ended := sweepAccess(services) }),
+        alone("trials", 60000, () => endTrials(services)),
+        alone("schedules", 15000, () => runSchedules(services)),
+        alone("leases", 60000, () => runLeases(services)),
+        alone("environments", 60000, () => tidyEnvironments(services, "")),
+        alone("leaks", 60000, () => { _found := scanForLeaks(services, "") }),
+        alone("vulnerabilities", 60000, () => watchVulnerabilities(services)),
+        alone("exploited vulnerabilities", 43200000, () => fetchExploited(services)),
+        alone("deadlines", 60000, () => watchDeadlines(services)),
+        alone("extended support", 60000, () => watchSupport(services)),
+        alone("quotas", 60000, () => watchQuotas(services)),
+        alone("posture", 60000, () => watchPosture(services)),
+        alone("savings", 60000, () => scanSavings(services)),
+        alone("metric imports", 60000, () => importMetrics(services)),
+        alone("network flows", 60000, () => collectFlows(services)),
+        alone("anomalies", 60000, () => findEveryonesAnomalies(services)),
+        alone("budgets", 60000, () => watchEveryonesBudgets(services)),
+        alone("exchange rates", 60000, () => fetchRates(services)),
+        alone("open source plans", 3600000, () => recheckOpenSource(services)),
+        alone("purchase reports", 60000, () => reportPurchases(services)),
+        alone("retention", 3600000, () => tidyHistory(services)),
+        alone("exports", 60000, () => runDueExports(services)),
+        alone("export files", 5000, () => runExportJobs(services, act)),
+        alone("old export files", 600000, () => tidyExportJobs(services)),
+        alone("digests", 60000, () => sendDueDigests(services)),
+        alone("workflows", 15000, () => startDueWorkflows(services, computeNextCronIso)),
+        alone("provider status", 15000, () => readStatusFeeds(services)),
+        alone("AI request logs", 15000, () => readAiSources(services)),
+        alone("branches", 30000, () => watchBranches(services)),
+        alone("pull requests", 30000, () => checkPulls(services)),
+        alone("deployments", 30000, () => readDeployments(services)),
+        alone("delivery bands", 21600000, () => checkDoraBands(services)),
+        alone("old pull request checks", 3600000, () => tidyPullChecks(services)),
+        alone("cryptography in code", 30000, () => scanRepositories(services)),
+        alone("issue status", 300000, () => { _read := syncDueIssues(services) }),
+        alone("CI", 1000, () => followCi(services)),
+        alone("CI schedules", 5000, () => scheduleCi(services)),
+        alone("CI cloud jobs", 10000, () => runCloudJobs(services)),
+        alone("CI upkeep", 60000, () => tidyCi(services)),
+        alone("Terraform", 15000, () => followTerraform(services)),
+        alone("Git storage", 60000, () => billGitStorage(services)),
+        alone("Git commit emails", 15000, () => sendCommitEmailCodes(services)),
+        alone("hosting usage", 60000, () => billHosting(services)),
+        alone("reports", 60000, () => sendDueParcels(services, (row: Json) => pack(services, act, row)))
+    ]
+    tickOnce(leader)
+    leader.start()
+    for loop in running { loop.start() }
+    // Nothing new starts, then work already under way gets up to 30 seconds.
+    onShutdown(() => {
+        eprintln("[poller] stopping")
+        for loop in running { loop.stop(0) }
+        for loop in running { loop.stop(30000) }
+        leader.stop(0)
+        if leading { leaveWork(services) }
+    })
+}

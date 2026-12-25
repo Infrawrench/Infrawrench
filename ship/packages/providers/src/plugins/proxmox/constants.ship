@@ -1,0 +1,20 @@
+import { encodeUrlComponent } from "std/url"
+
+export func rtCluster() string { return "pve-cluster" }
+export func rtNode() string { return "pve-node" }
+export func rtVm() string { return "pve-vm" }
+export func rtCt() string { return "pve-ct" }
+export func rtStorage() string { return "pve-storage" }
+export func rtBackup() string { return "pve-backup" }
+export func rtBackupJob() string { return "pve-backup-job" }
+export func rtPool() string { return "pve-pool" }
+export func rtHaResource() string { return "pve-ha-resource" }
+export func rtHaRule() string { return "pve-ha-rule" }
+export func rtFwRule() string { return "pve-firewall-rule" }
+export func rtSecurityGroup() string { return "pve-security-group" }
+export func rtFwAlias() string { return "pve-firewall-alias" }
+export func rtIpset() string { return "pve-ipset" }
+
+export func seg(s: string) string {
+    return encodeUrlComponent(s)
+}

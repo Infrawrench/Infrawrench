@@ -1,0 +1,13 @@
+import { findMatches } from "std/regex"
+
+export func completeConvexOAuth(tokens: Json) Json {
+    accessToken := tokens.text("accessToken")
+    matches := findMatches("^team:([^|]+)\\|", "", accessToken).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        slug := matches[0].list()[1].asText()
+        if slug != "" {
+            return Json { accountName: "Convex (" + slug + ")" }
+        }
+    }
+    return Json {}
+}

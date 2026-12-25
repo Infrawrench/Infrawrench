@@ -1,0 +1,447 @@
+import { SqlDb, sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis, dayInZone, wallMillis } from "std/time"
+import { isValidCron, nextCronRun } from "std/cron"
+import { randomToken, sha256, uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { utf8 } from "std/bytes"
+import { HttpReply, httpJson, httpReply, httpText } from "std/http"
+import { endsWith, join, len, replace, split, stripSuffix, substring, toLower, toUpper, trim } from "std/str"
+import { hasDay } from "./ci_schedules"
+import { Batch, rowsIn, takeTurn, together } from "./trials"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { findRow, findRows } from "./found"
+import { isTrue } from "./team"
+import { inventory, orNull } from "./inventory"
+import { deadlines } from "./expiry"
+import { appUrl } from "./deliver"
+
+// What is coming up for an organization, on screen and as a calendar that
+// other programs can subscribe to.
+
+const DAY = 86400000
+const MOST_RUNS = 400
+const LONGEST_WINDOW = 400
+
+export func calendarKinds() string[] {
+    return ["change-freeze", "sleep-schedule", "expiry", "commitment-expiry", "workflow-schedule", "incident"]
+}
+
+// Always in the same order, whatever order they were asked for in.
+func kindsOf(given: Json) string[] {
+    var asked: string[] = []
+    if given.kind() == "string" { for part in split(given.asText(), ",") { asked.push(trim(part)) } }
+    if given.kind() == "array" { for item in given.list() { if item.kind() == "string" { asked.push(trim(item.asText())) } } }
+    var out: string[] = []
+    for kind in calendarKinds() { if includes(asked, kind) { out.push(kind) } }
+    return out
+}
+
+struct Window {
+    first: number
+    last: number
+}
+
+struct Found {
+    events: Json[]
+    problem: string
+}
+
+struct Pair {
+    at: number
+    stops: bool
+}
+
+const FOREVER = 8640000000000000
+
+func overlaps(start: number, finish: number, w: Window) bool { return start < w.last && (finish > w.first || start >= w.first) }
+
+func millisOf(row: Json, column: string) number {
+    at := timeOrNull(row, column)
+    return at.kind() == "string" ? isoMillis(at.asText()) : FOREVER
+}
+
+// Cut to the window. FOREVER is something that has not ended.
+func span(event: Json, start: number, finish: number, w: Window) Json {
+    before := start < w.first
+    after := finish > w.last
+    return event.merge(Json {
+        startsAt: isoFromMillis(before ? w.first : start),
+        endsAt: finish == FOREVER ? jsonValue(null) : jsonValue(isoFromMillis(after ? w.last : finish)),
+        openEnded: finish == FOREVER || before || after,
+        allDay: false
+    })
+}
+
+func moment(event: Json, at: number, allDay: bool) Json {
+    return event.merge(Json { startsAt: isoFromMillis(at), endsAt: jsonValue(null), openEnded: false, allDay })
+}
+
+func freezes(db: SqlDb, orgId: string, w: Window) Found {
+    read := findRows(db, "SELECT id, name, reason, starts_at, ends_at, active, updated_at FROM change_freezes WHERE organization_id = $1", [jsonValue(orgId)])
+    var events: Json[] = []
+    for row in read.rows {
+        start := millisOf(row, "starts_at")
+        active := isTrue(row, "active")
+        finish := active ? millisOf(row, "ends_at") : millisOf(row, "updated_at")
+        if !overlaps(start, finish, w) { continue }
+        detail := row.text("reason") != "" ? row.get("reason") : (active && finish == FOREVER ? jsonValue("Open-ended until someone ends it") : jsonValue(null))
+        events.push(span(Json { id: "change-freeze:" + row.text("id"), kind: "change-freeze", title: row.text("name"), detail, severity: active ? "warning" : "info", link: Json { target: "tab", tab: "settings" } }, start, finish, w))
+    }
+    return Found { events, problem: read.problem }
+}
+
+func dayAfter(day: string, days: number) string { return substring(isoFromMillis(isoMillis(day + "T12:00:00Z") + days * DAY), 0, 10) }
+
+// The moment a clock in this zone shows that time. Of an hour that comes twice
+// it is the second.
+export func wallTime(zone: string, day: string, time: string) number {
+    shown := isoMillis(day + "T" + time + ":00Z")
+    near := shown - (wallMillis(shown, zone) - shown)
+    return shown - (wallMillis(near, zone) - near)
+}
+
+// When a schedule stops and starts its machine, from a day before the window
+// to a week after it, so that every sleep in the window has its end.
+func switches(days: Json, stop: string, start: string, zone: string, w: Window) Pair[] {
+    var out: Pair[] = []
+    from0 := w.first - DAY
+    today := dayInZone(from0, zone)
+    if len(today) != 10 || stop == start { return out }
+    var weekdays: number[] = []
+    for d in days.list() { weekdays.push(d.asNum()) }
+    if weekdays.length == 0 { return out }
+    for i := 0; i < MOST_RUNS * 4 && out.length < MOST_RUNS; i++ {
+        day := dayAfter(today, i)
+        noon := isoMillis(day + "T12:00:00Z")
+        if noon > w.last + 9 * DAY { break }
+        weekday := ((noon - 43200000) / DAY + 3) % 7 + 1
+        if !includes(weekdays, weekday) { continue }
+        on := wallTime(zone, day, start)
+        off := wallTime(zone, day, stop)
+        if on > from0 { out.push(Pair { at: on, stops: false }) }
+        if off > from0 { out.push(Pair { at: off, stops: true }) }
+    }
+    return sorted(out, (a: Pair, b: Pair) => a.at != b.at ? a.at - b.at : (a.stops ? 1 : 0) - (b.stops ? 1 : 0))
+}
+
+func sleeps(db: SqlDb, orgId: string, w: Window) Found {
+    read := findRows(db, "SELECT s.id, s.account_id, s.resource_id, s.days_of_week, s.stop_time, s.start_time, s.timezone, r.display_name FROM resource_schedules s LEFT JOIN resources r ON r.id = s.resource_id WHERE s.organization_id = $1 AND s.paused = false", [jsonValue(orgId)])
+    var events: Json[] = []
+    for row in read.rows {
+        name := row.text("display_name") != "" ? row.text("display_name") : "a resource"
+        var asleep = FOREVER
+        var pairs: Json[] = []
+        for change in switches(jsonColumn(row, "days_of_week"), row.text("stop_time"), row.text("start_time"), row.text("timezone"), w) {
+            if change.stops {
+                if asleep == FOREVER { asleep = change.at }
+                continue
+            }
+            if asleep != FOREVER { pairs.push(Json { start: asleep, finish: change.at }) }
+            asleep = FOREVER
+        }
+        if asleep != FOREVER { pairs.push(Json { start: asleep, finish: FOREVER }) }
+        for pair in pairs {
+            if !overlaps(pair.num("start"), pair.num("finish"), w) { continue }
+            events.push(span(Json {
+                id: "sleep-schedule:" + row.text("id") + ":" + isoFromMillis(pair.num("start")), kind: "sleep-schedule", title: name + " asleep",
+                detail: "Stops " + row.text("stop_time") + ", starts " + row.text("start_time") + " (" + row.text("timezone") + ")", severity: "info",
+                link: Json { target: "resource", accountId: row.text("account_id"), resourceId: row.text("resource_id") }
+            }, pair.num("start"), pair.num("finish"), w))
+        }
+    }
+    return Found { events, problem: read.problem }
+}
+
+func expiries(services: ApiServices, orgId: string, w: Window, now: number) Found {
+    live := findRows(services.db, "SELECT id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+    var accounts: string[] = []
+    for row in live.rows { accounts.push(row.text("id")) }
+    var events: Json[] = []
+    for item in deadlines(services, orgId, inventory(services, orgId), now, 30).rows("items") {
+        due := isoMillis(item.text("dueAt"))
+        if !finite(due) || !overlaps(due, due, w) { continue }
+        severity := item.text("severity")
+        events.push(moment(Json {
+            id: "expiry:" + item.text("resourceId") + ":" + item.text("fieldKey"), kind: "expiry", title: item.text("displayName") + ": " + toLower(item.text("label")),
+            detail: item.text("resourceTypeName") + " · " + item.text("pluginName") + " · " + item.text("accountName"),
+            severity: severity == "expired" || severity == "critical" ? "critical" : (severity == "warning" ? "warning" : "info"),
+            link: includes(accounts, item.text("accountId")) ? Json { target: "resource", accountId: item.text("accountId"), resourceId: item.text("resourceId") } : Json { target: "tab", tab: "expiring" }
+        }, due, true))
+    }
+    return Found { events, problem: live.problem }
+}
+
+func commitments(db: SqlDb, orgId: string, w: Window) Found {
+    read := findRows(db, "SELECT c.id, c.description, c.kind, c.end_date, c.state, c.region, a.display_name AS account_name FROM account_commitments c LEFT JOIN accounts a ON a.id = c.account_id WHERE c.organization_id = $1 AND c.end_date IS NOT NULL", [jsonValue(orgId)])
+    var events: Json[] = []
+    for row in read.rows {
+        at := millisOf(row, "end_date")
+        if !overlaps(at, at, w) { continue }
+        var parts: string[] = []
+        for part in [replace(row.text("kind"), "_", " "), row.text("region"), row.text("account_name")] { if part != "" { parts.push(part) } }
+        events.push(moment(Json { id: "commitment-expiry:" + row.text("id"), kind: "commitment-expiry", title: row.text("description") + " term ends", detail: join(parts, " · "), severity: row.text("state") == "active" ? "warning" : "info", link: Json { target: "tab", tab: "costs" } }, at, true))
+    }
+    return Found { events, problem: read.problem }
+}
+
+func workflowRuns(db: SqlDb, orgId: string, w: Window) Found {
+    read := findRows(db, "SELECT id, name, \"trigger\" FROM workflows WHERE organization_id = $1 AND enabled = true AND deleted_at IS NULL", [jsonValue(orgId)])
+    var events: Json[] = []
+    for row in read.rows {
+        trigger := jsonColumn(row, "trigger")
+        cron := trigger.text("cron")
+        if trigger.text("kind") != "cron" || !isValidCron(cron) || !hasDay(cron, w.first) { continue }
+        zone := trigger.text("timezone")
+        var last = w.first
+        for i := 0; i < MOST_RUNS; i++ {
+            at := nextCronRun(cron, last, zone != "" ? zone : "UTC")
+            if !finite(at) || at <= last || at >= w.last { break }
+            last = at
+            events.push(moment(Json { id: "workflow-schedule:" + row.text("id") + ":" + isoFromMillis(at), kind: "workflow-schedule", title: row.text("name") + " runs", detail: "Cron " + cron + (zone != "" ? " (" + zone + ")" : ""), severity: "info", link: Json { target: "tab", tab: "workflows" } }, at, false))
+        }
+    }
+    return Found { events, problem: read.problem }
+}
+
+func incidents(db: SqlDb, orgId: string, w: Window) Found {
+    read := findRows(db, "SELECT id, title, summary, severity, started_at, resolved_at FROM incidents WHERE organization_id = $1", [jsonValue(orgId)])
+    var events: Json[] = []
+    for row in read.rows {
+        start := millisOf(row, "started_at")
+        finish := millisOf(row, "resolved_at")
+        if !overlaps(start, finish, w) { continue }
+        severity := finish == FOREVER ? "critical" : (row.text("severity") == "sev1" ? "warning" : "info")
+        events.push(span(Json { id: "incident:" + row.text("id"), kind: "incident", title: toUpper(row.text("severity")) + " · " + row.text("title"), detail: orNull(row.text("summary")), severity, link: Json { target: "tab", tab: "incidents" } }, start, finish, w))
+    }
+    return Found { events, problem: read.problem }
+}
+
+func eventsOf(services: ApiServices, orgId: string, kind: string, w: Window, now: number) Found {
+    if kind == "change-freeze" { return freezes(services.db, orgId, w) }
+    if kind == "sleep-schedule" { return sleeps(services.db, orgId, w) }
+    if kind == "expiry" { return expiries(services, orgId, w, now) }
+    if kind == "commitment-expiry" { return commitments(services.db, orgId, w) }
+    if kind == "workflow-schedule" { return workflowRuns(services.db, orgId, w) }
+    return incidents(services.db, orgId, w)
+}
+
+export func calendarEvents(services: ApiServices, orgId: string, first: number, last: number, kinds: string[]) Json {
+    now := currentMillis(services)
+    var events: Json[] = []
+    var emptyKinds: string[] = []
+    var failedKinds: string[] = []
+    wanted := kinds.length > 0 ? kinds : calendarKinds()
+    for kind in wanted {
+        found := eventsOf(services, orgId, kind, Window { first, last }, now)
+        if found.problem != "" {
+            eprintln("[calendar] source " + kind + " failed: " + found.problem)
+            failedKinds.push(kind)
+            continue
+        }
+        if found.events.length == 0 { emptyKinds.push(kind) }
+        for event in found.events { events.push(event) }
+    }
+    ordered := sorted(events, (a: Json, b: Json) => {
+        starts := compareLabels(a.text("startsAt"), b.text("startsAt"))
+        if starts != 0 { return starts }
+        ends := compareLabels(b.text("endsAt") != "" ? b.text("endsAt") : b.text("startsAt"), a.text("endsAt") != "" ? a.text("endsAt") : a.text("startsAt"))
+        return ends != 0 ? ends : compareLabels(a.text("id"), b.text("id"))
+    })
+    return Json { events: ordered, "from": isoFromMillis(first), to: isoFromMillis(last), emptyKinds, failedKinds, generatedAt: isoFromMillis(now) }
+}
+
+// ---- As a calendar file ----
+
+func escaped(text: string) string {
+    slashed := replace(replace(replace(text, "\\", "\\\\"), ";", "\\;"), ",", "\\,")
+    return replace(replace(replace(slashed, "\r\n", "\\n"), "\r", "\\n"), "\n", "\\n")
+}
+
+// No line may be longer than 75 bytes, and a letter is never cut in two.
+func folded(line: string) string {
+    var out = ""
+    var used = 0
+    var limit = 75
+    for letter in split(line, "") {
+        size := utf8(letter).size()
+        if used + size > limit {
+            out = out + "\r\n "
+            used = 0
+            limit = 74
+        }
+        out = out + letter
+        used = used + size
+    }
+    return out
+}
+
+func stampOf(iso: string) string { return substring(replace(replace(iso, "-", ""), ":", ""), 0, 15) + "Z" }
+
+func dateOf(millis: number) string { return replace(substring(isoFromMillis(millis), 0, 10), "-", "") }
+
+export func calendarFile(events: Json[], name: string, now: string) string {
+    var lines: string[] = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Infrawrench//Operations Calendar//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-CALNAME:" + escaped(name), "X-PUBLISHED-TTL:PT1H", "REFRESH-INTERVAL;VALUE=DURATION:PT1H"]
+    for event in events {
+        ends := event.text("endsAt")
+        lines.push("BEGIN:VEVENT")
+        lines.push("UID:" + escaped(event.text("id")) + "@infrawrench.com")
+        lines.push("DTSTAMP:" + stampOf(now))
+        if event.flag("allDay") {
+            lines.push("DTSTART;VALUE=DATE:" + dateOf(isoMillis(event.text("startsAt"))))
+            lines.push("DTEND;VALUE=DATE:" + dateOf(isoMillis(ends != "" ? ends : event.text("startsAt")) + DAY))
+        } else {
+            lines.push("DTSTART:" + stampOf(event.text("startsAt")))
+            if ends != "" { lines.push("DTEND:" + stampOf(ends)) }
+        }
+        lines.push("SUMMARY:" + escaped(event.text("title")))
+        if event.text("detail") != "" { lines.push("DESCRIPTION:" + escaped(event.text("detail"))) }
+        lines.push("CATEGORIES:" + event.text("kind"))
+        lines.push(ends != "" || event.flag("openEnded") ? "TRANSP:OPAQUE" : "TRANSP:TRANSPARENT")
+        lines.push("END:VEVENT")
+    }
+    lines.push("END:VCALENDAR")
+    var out: string[] = []
+    for line in lines { out.push(folded(line)) }
+    return join(out, "\r\n") + "\r\n"
+}
+
+func feed(ctx: RouteContext) HttpReply {
+    file := paramOf(ctx, "file")
+    token := endsWith(file, ".ics") ? stripSuffix(file, ".ics") : ""
+    if token == "" { return httpText(404, "Not found", Json {}) }
+    read := findRow(ctx.db, "SELECT id, organization_id, name, kinds, revoked_at, last_accessed_at FROM calendar_subscriptions WHERE hashed_token = $1", [jsonValue(sha256(token))])
+    if read.problem != "" { return jsonError(500, "Internal server error") }
+    row := read.row
+    if !row.present() || timeOrNull(row, "revoked_at").present() { return httpText(404, "Not found", Json {}) }
+    now := currentMillis(ctx.services)
+    seen := timeOrNull(row, "last_accessed_at")
+    if !seen.present() || now - isoMillis(seen.asText()) >= 3600000 {
+        match sqlExec(ctx.db, "UPDATE calendar_subscriptions SET last_accessed_at = $1 WHERE id = $2", [jsonValue(isoFromMillis(now)), row.get("id")]) {
+            err(e) => eprintln("[calendar] failed to record subscription access: " + e.message),
+            ok(_) => {},
+        }
+    }
+    found := calendarEvents(ctx.services, row.text("organization_id"), now - 30 * DAY, now + 180 * DAY, kindsOf(row.get("kinds")))
+    return httpReply(200, Json {
+        "content-type": "text/calendar; charset=utf-8",
+        "content-disposition": "inline; filename=\"infrawrench.ics\"",
+        "cache-control": "private, max-age=3600",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+        "x-robots-tag": "noindex, nofollow"
+    }, calendarFile(found.rows("events"), row.text("name"), isoFromMillis(now)))
+}
+
+// ---- Subscriptions ----
+
+const MOST_SUBSCRIPTIONS = 25
+
+const COLUMNS = "id, name, kinds, created_at, last_accessed_at, revoked_at"
+
+func shown(row: Json) Json {
+    return Json { id: row.text("id"), name: row.text("name"), kinds: kindsOf(row.get("kinds")), createdAt: timeOrNull(row, "created_at"), lastAccessedAt: timeOrNull(row, "last_accessed_at"), revokedAt: timeOrNull(row, "revoked_at") }
+}
+
+func listed(ctx: RouteContext) HttpReply {
+    read := findRows(ctx.db, "SELECT " + COLUMNS + " FROM calendar_subscriptions WHERE organization_id = $1 ORDER BY created_at DESC", [jsonValue(paramOf(ctx, "orgId"))])
+    if read.problem != "" { return jsonError(500, "Internal server error") }
+    var subscriptions: Json[] = []
+    for row in read.rows { subscriptions.push(shown(row)) }
+    return httpJson(200, Json { subscriptions }, Json {})
+}
+
+func create(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    if ctx.bodyJson.kind() != "object" { return jsonError(400, "Request body must be an object") }
+    if ctx.bodyJson.get("name").kind() != "string" { return jsonError(400, "name is required") }
+    name := trim(ctx.bodyJson.text("name"))
+    if name == "" { return jsonError(400, "A name is required") }
+    if len(name) > 80 { return jsonError(400, "Name must be 80 characters or fewer") }
+    kinds := kindsOf(ctx.bodyJson.get("kinds"))
+    token := randomToken("", 32)
+    var full = false
+    var saved = Json {}
+    problem := together(ctx.db, (batch: Batch) => {
+        // Two people adding one at once must not both take the last place.
+        takeTurn(batch, "calendar_subscriptions:" + orgId)
+        held := rowsIn(batch, "SELECT CAST(COUNT(*) AS double precision) AS n FROM calendar_subscriptions WHERE organization_id = $1 AND revoked_at IS NULL", [jsonValue(orgId)])
+        full = held.length > 0 && held[0].num("n") >= MOST_SUBSCRIPTIONS
+        if full { return }
+        rows := rowsIn(batch, "INSERT INTO calendar_subscriptions (id, organization_id, user_id, name, hashed_token, prefix, kinds, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING " + COLUMNS,
+            [jsonValue(uuid()), jsonValue(orgId), orNull(ctx.principal.userId), jsonValue(name), jsonValue(sha256(token)), jsonValue(substring(token, 0, 8)), jsonValue(join(kinds, ",")), jsonValue(isoFromMillis(currentMillis(ctx.services)))])
+        if rows.length > 0 { saved = rows[0] }
+    })
+    if full { return jsonError(400, "An organization may have " + MOST_SUBSCRIPTIONS + " calendar subscriptions; revoke one first") }
+    if problem != "" || saved.text("id") == "" { return jsonError(500, "Internal server error") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "calendar_subscription.create", "calendar_subscription", saved.text("id"), Json { name, kinds })
+    return httpJson(200, shown(saved).set("url", jsonValue(appUrl(ctx.services, "/api/calendar/" + token + ".ics"))), Json {})
+}
+
+func revoke(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "subscriptionId")
+    saved := findRow(ctx.db, "UPDATE calendar_subscriptions SET revoked_at = $1 WHERE id = $2 AND organization_id = $3 RETURNING " + COLUMNS, [jsonValue(isoFromMillis(currentMillis(ctx.services))), jsonValue(id), jsonValue(orgId)])
+    if saved.problem != "" { return jsonError(500, "Internal server error") }
+    if !saved.row.present() { return jsonError(404, "No such calendar subscription") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "calendar_subscription.revoke", "calendar_subscription", id, Json { name: saved.row.text("name") })
+    return httpJson(200, shown(saved.row), Json {})
+}
+
+func events(ctx: RouteContext) HttpReply {
+    now := currentMillis(ctx.services)
+    since := ctx.req.queryParam("from")
+    until := ctx.req.queryParam("to")
+    first := since != "" ? isoMillis(since) : now - 7 * DAY
+    last := until != "" ? isoMillis(until) : now + 35 * DAY
+    if !finite(first) { return jsonError(400, "from must be an ISO 8601 instant") }
+    if !finite(last) { return jsonError(400, "to must be an ISO 8601 instant") }
+    if last <= first { return jsonError(400, "to must be after from") }
+    if last - first > LONGEST_WINDOW * DAY { return jsonError(400, "The window may span at most " + LONGEST_WINDOW + " days") }
+    return httpJson(200, calendarEvents(ctx.services, paramOf(ctx, "orgId"), first, last, kindsOf(jsonValue(ctx.req.queryParam("kinds")))), Json {})
+}
+
+export func calendarRoutes() Route[] {
+    return [
+        Route { method: "GET", pattern: "/api/org/:orgId/calendar", auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => events(ctx) },
+        Route { method: "GET", pattern: "/api/org/:orgId/calendar/subscriptions", auth: "org", permission: "org:settings:write", handler: (ctx: RouteContext) => listed(ctx) },
+        Route { method: "POST", pattern: "/api/org/:orgId/calendar/subscriptions", auth: "org", permission: "org:settings:write", handler: (ctx: RouteContext) => create(ctx) },
+        Route { method: "DELETE", pattern: "/api/org/:orgId/calendar/subscriptions/:subscriptionId", auth: "org", permission: "org:settings:write", handler: (ctx: RouteContext) => revoke(ctx) },
+        Route { method: "GET", pattern: "/api/calendar/:file", auth: "public", permission: "", handler: (ctx: RouteContext) => feed(ctx) }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { contains } from "std/str"
+
+    func many(letter: string, count: number) string {
+        var out = ""
+        for i := 0; i < count; i++ { out = out + letter }
+        return out
+    }
+
+    [test]
+    func a_line_is_folded_between_letters() {
+        for line in split(folded("SUMMARY:" + "🚒ü" + many("é", 100)), "\r\n") { assert(utf8(line).size() <= 75) }
+        assertEq(replace(folded("SUMMARY:" + many("é", 100)), "\r\n ", ""), "SUMMARY:" + many("é", 100))
+    }
+
+    [test]
+    func a_sleep_keeps_local_time_across_a_clock_change() {
+        assertEq(isoFromMillis(wallTime("Europe/London", "2027-10-31", "01:30")), "2027-10-31T01:30:00.000Z")
+        assertEq(isoFromMillis(wallTime("Europe/London", "2027-07-01", "01:30")), "2027-07-01T00:30:00.000Z")
+        assertEq(isoFromMillis(wallTime("America/New_York", "2027-01-05", "19:00")), "2027-01-06T00:00:00.000Z")
+    }
+
+    [test]
+    func an_event_is_written_the_way_calendars_read_it() {
+        file := calendarFile([Json { id: "a", kind: "expiry", title: "Cert; one, two", detail: "x\ny", startsAt: "2026-12-20T10:00:00.000Z", endsAt: jsonValue(null), openEnded: false, allDay: true }], "Ops", "2026-12-01T00:00:00.000Z")
+        assert(contains(file, "DTSTAMP:20261201T000000Z\r\nDTSTART;VALUE=DATE:20261220\r\nDTEND;VALUE=DATE:20261221\r\nSUMMARY:Cert\\; one\\, two\r\nDESCRIPTION:x\\ny\r\nCATEGORIES:expiry\r\nTRANSP:TRANSPARENT"))
+    }
+}

@@ -1,0 +1,124 @@
+import { readJson, jsonValue } from "std/json"
+import { includes, map } from "std/collections"
+import { trim, len, join } from "std/str"
+import { finite, fixed, clamp, round, parseNumber } from "std/math"
+import { dateLabel, nullable, invalid, textOr } from "../records"
+
+func bounds() Json {
+    return Json {
+        maxNameLength: 120, maxMetricKeyLength: 200, maxTagLength: 200,
+        minForMinutes: 5, maxForMinutes: 1440, minCooldownMinutes: 0, maxCooldownMinutes: 10080
+    }
+}
+
+func conditions() string[] {
+    return [">",">=","<","<="]
+}
+
+export func ruleFields(row: Json) Json {
+    return Json {
+        name: row.text("name"), pluginId: row.text("pluginId"), resourceTypeId: row.text("resourceTypeId"),
+        tagKey: row.text("tagKey"), tagValue: row.text("tagValue"), metricKey: row.text("metricKey"),
+        comparator: textOr(row.text("comparator"),">"), enabled: !row.get("enabled").exists() || row.flag("enabled"),
+        threshold: textOr(row.text("threshold"),"90"), forMinutes: textOr(row.text("forMinutes"),"15"),
+        cooldownMinutes: textOr(row.text("cooldownMinutes"),"60")
+    }
+}
+
+func minutes(raw: string, low: number, high: number) number {
+    n := parseNumber(raw)
+    return finite(n) ? clamp(round(n),low,high) : low
+}
+
+export func ruleInput(raw: string) string {
+    row := readJson(raw)
+    limits := bounds()
+    threshold := parseNumber(row.text("threshold"))
+    name := trim(row.text("name"))
+    metricKey := trim(row.text("metricKey"))
+    comparator := row.text("comparator")
+    if trim(row.text("threshold")) == "" || !finite(threshold) { return invalid("Enter a numeric threshold") }
+    if name == "" || len(name) > limits.num("maxNameLength") { return invalid("Enter a rule name.") }
+    if metricKey == "" || len(metricKey) > limits.num("maxMetricKeyLength") { return invalid("Pick a metric.") }
+    if !includes(conditions(),comparator) { return invalid("Select a condition.") }
+    if len(row.text("pluginId")) > 100 || len(row.text("resourceTypeId")) > 100 || len(row.text("tagKey")) > limits.num("maxTagLength") || len(row.text("tagValue")) > limits.num("maxTagLength") {
+        return invalid("Invalid resource selector.")
+    }
+    pluginId := nullable(row.text("pluginId"))
+    tagKey := nullable(row.text("tagKey"))
+    body := Json {
+        name, pluginId, resourceTypeId: pluginId.present() ? nullable(row.text("resourceTypeId")) : jsonValue(null),
+        tagKey, tagValue: tagKey.present() ? nullable(row.text("tagValue")) : jsonValue(null),
+        metricKey, comparator, threshold, enabled: row.flag("enabled"),
+        forMinutes: minutes(row.text("forMinutes"),limits.num("minForMinutes"),limits.num("maxForMinutes")),
+        cooldownMinutes: minutes(row.text("cooldownMinutes"),limits.num("minCooldownMinutes"),limits.num("maxCooldownMinutes"))
+    }
+    return Json { body }.encode()
+}
+
+func count(n: number) string {
+    return "" + n + (n == 1 ? " resource" : " resources")
+}
+
+func metricRow(r: Json) Json {
+    var parts: string[] = []
+    if r.text("pluginId") != "" { parts.push(r.text("pluginId")) }
+    if r.text("resourceTypeId") != "" { parts.push(r.text("resourceTypeId")) }
+    if r.text("tagKey") != "" { parts.push(r.text("tagKey") + (r.text("tagValue") == "" ? "" : "=" + r.text("tagValue"))) }
+    condition := r.text("metricKey") + " " + r.text("comparator") + " " + r.text("threshold") + " for " + r.text("forMinutes") + "m"
+    subtitle := condition + " · " + textOr(join(parts," · "),"all resources") + " · matches " + count(r.num("matchingResourceCount"))
+    return Json {
+        id: r.get("id"), name: r.get("name"), enabled: r.flag("enabled"), fields: ruleFields(r), subtitle,
+        firing: r.num("firingCount") > 0 ? "firing on " + count(r.num("firingCount")) : "",
+        message: "Delete metric alert rule \"" + r.text("name") + "\"?"
+    }
+}
+
+func firingRow(event: Json) Json {
+    name := event.text("ruleName")
+    resource := event.text("resourceName")
+    observed := parseNumber(fixed(event.num("observedValue"),2))
+    status := event.text("status")
+    ended := status == "resolved" && event.text("resolvedAt") != "" ? " " + dateLabel(event.text("resolvedAt"),"short-time") : ""
+    seed := Json {
+        title: name + " firing on " + resource, summary: "Metric alert \"" + name + "\" fired at " + observed + ".",
+        resourceIds: [event.get("resourceId")], startedAt: event.get("firedAt")
+    }
+    return Json {
+        id: event.get("id"), ruleName: name, resourceName: resource, observed, fired: dateLabel(event.text("firedAt"),"short-time"),
+        firing: status == "firing", status: status + ended, seed
+    }
+}
+
+export func ruleList(items: string, history: string) string {
+    rules := map(readJson(items).list(),(r: Json) => metricRow(r))
+    events := map(readJson(history).list(),(e: Json) => firingRow(e))
+    return Json { limits: bounds(), comparators: conditions(), draft: ruleFields(Json {}), rules, events }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func alert_forms_reject_incomplete_numbers_and_stale_selectors() {
+        rule := readJson(ruleList("[]", "[]")).get("draft").merge(Json {
+            name: " Site ",
+            metricKey: "latency",
+            pluginId: "",
+            resourceTypeId: "old",
+            tagKey: "",
+            tagValue: "old",
+            threshold: "0"
+        })
+        body := readJson(ruleInput(rule.encode())).get("body")
+        assertEq(body.num("threshold"), 0)
+        assertEq(body.text("name"), "Site")
+        assert(!body.get("resourceTypeId").present())
+        assert(!body.get("tagValue").present())
+
+        for threshold in ["", "Infinity", "11l"] {
+            assert(readJson(ruleInput(rule.set("threshold", threshold).encode())).text("error") != "")
+        }
+    }
+}

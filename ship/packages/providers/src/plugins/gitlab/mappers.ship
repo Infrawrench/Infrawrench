@@ -1,0 +1,919 @@
+import { jsonValue } from "std/json"
+import {
+    trim, toLower, join, startsWith, substring, len, stripPrefix, words
+} from "std/str"
+import { round, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+
+export func pluginId() string {
+    return "gitlab"
+}
+
+export func instance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    nowIso := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            if v.kind() == "number" && !finite(v.asNum()) { continue }
+            clean = clean.set(k, v)
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.text(k)
+            if v != "" {
+                resolved = resolved.set(k, jsonValue(v))
+            }
+        }
+    }
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+// ---------------------------------------------------------------------------
+// Access levels
+// ---------------------------------------------------------------------------
+
+export func memberLevelEntries() Json[] {
+    return [
+        Json { level: 0, label: "No access" },
+        Json { level: 5, label: "Minimal access" },
+        Json { level: 10, label: "Guest" },
+        Json { level: 15, label: "Planner" },
+        Json { level: 20, label: "Reporter" },
+        Json { level: 25, label: "Security Manager" },
+        Json { level: 30, label: "Developer" },
+        Json { level: 40, label: "Maintainer" },
+        Json { level: 50, label: "Owner" }
+    ]
+}
+
+export func memberLevelName(levelVal: Json) string {
+    if levelVal.kind() != "number" { return "" }
+    lvl := levelVal.asNum()
+    for entry in memberLevelEntries() {
+        if entry.num("level") == lvl {
+            return entry.text("label")
+        }
+    }
+    return "" + lvl
+}
+
+export func memberLevelValue(name: string) Json {
+    trimmed := trim(name)
+    if testPattern("^\\d+$", "", trimmed) {
+        return Json { ok: true, value: parseNumber(trimmed) }
+    }
+    lower := toLower(trimmed)
+    for entry in memberLevelEntries() {
+        if toLower(entry.text("label")) == lower {
+            return Json { ok: true, value: entry.num("level") }
+        }
+    }
+    return Json {
+        ok: false,
+        error: "GitLab plugin: \"" + name + "\" is not a role. Use Guest, Planner, Reporter, Developer, Maintainer or Owner."
+    }
+}
+
+export func branchLevelEntries() Json[] {
+    return [
+        Json { level: 0, label: "No one" },
+        Json { level: 30, label: "Developers + Maintainers" },
+        Json { level: 40, label: "Maintainers" },
+        Json { level: 60, label: "Administrators" }
+    ]
+}
+
+export func branchLevelLabel(lvl: number) string {
+    for entry in branchLevelEntries() {
+        if entry.num("level") == lvl {
+            return entry.text("label")
+        }
+    }
+    return ""
+}
+
+export func branchLevelValue(name: string) Json {
+    trimmed := trim(name)
+    if trimmed == "" {
+        return Json { ok: true, hasValue: false, value: 0 }
+    }
+    if testPattern("^\\d+$", "", trimmed) {
+        return Json { ok: true, hasValue: true, value: parseNumber(trimmed) }
+    }
+    lower := toLower(trimmed)
+    for entry in branchLevelEntries() {
+        if toLower(entry.text("label")) == lower {
+            return Json { ok: true, hasValue: true, value: entry.num("level") }
+        }
+    }
+    return Json {
+        ok: false,
+        error: "GitLab plugin: \"" + name + "\" is not a branch access level. Use No one, Developers + Maintainers or Maintainers."
+    }
+}
+
+func isTruthyId(v: Json) bool {
+    if !v.present() || v.kind() == "null" { return false }
+    if v.kind() == "number" { return v.asNum() != 0 }
+    if v.kind() == "string" { return v.asText() != "" }
+    if v.kind() == "boolean" { return v.asBool() }
+    return true
+}
+
+func isRoleRow(e: Json) bool {
+    return e.kind() == "object" &&
+        e.get("access_level").kind() == "number" &&
+        !isTruthyId(e.get("user_id")) &&
+        !isTruthyId(e.get("group_id")) &&
+        !isTruthyId(e.get("deploy_key_id")) &&
+        !isTruthyId(e.get("member_role_id"))
+}
+
+export func branchRoleLevel(entries: Json[]) Json {
+    for e in entries {
+        if isRoleRow(e) {
+            return e.get("access_level")
+        }
+    }
+    return jsonValue(null)
+}
+
+export func branchRuleNeedsPatch(b: Json) bool {
+    var push: Json[] = []
+    for e in b.rows("push_access_levels") {
+        if !isTruthyId(e.get("deploy_key_id")) {
+            push.push(e)
+        }
+    }
+    merge := b.rows("merge_access_levels")
+    unprotect := b.rows("unprotect_access_levels")
+    if push.length > 1 || merge.length > 1 { return true }
+    for e in push {
+        if !isRoleRow(e) { return true }
+    }
+    for e in merge {
+        if !isRoleRow(e) { return true }
+    }
+    for e in unprotect {
+        if !isRoleRow(e) { return true }
+        if e.get("access_level").kind() != "number" || e.num("access_level") != 40 {
+            return true
+        }
+    }
+    return false
+}
+
+export func branchRoleEdits(entries: Json[], hasLevel: bool, level: number) Json {
+    if !hasLevel { return jsonValue(null) }
+    var roles: Json[] = []
+    for e in entries {
+        if isRoleRow(e) { roles.push(e) }
+    }
+    var keep = jsonValue(null)
+    for r in roles {
+        if r.num("access_level") == level {
+            keep = r
+            break
+        }
+    }
+    if !keep.present() && roles.length > 0 {
+        keep = roles[0]
+    }
+    var edits: Json[] = []
+    if !keep.present() {
+        edits.push(Json { access_level: level })
+    }
+    keepId := keep.present() && keep.get("id").kind() == "number" ? keep.num("id") : -1
+    hasKeepId := keep.present() && keep.get("id").kind() == "number"
+    for r in roles {
+        if r.get("id").kind() != "number" { continue }
+        rId := r.num("id")
+        if !hasKeepId || rId != keepId {
+            edits.push(Json { id: rId, _destroy: true })
+        } else if r.num("access_level") != level {
+            edits.push(Json { id: rId, access_level: level })
+        }
+    }
+    if edits.length == 0 { return jsonValue(null) }
+    return jsonValue(edits)
+}
+
+export func branchHasOnlyRole(entries: Json[], hasLevel: bool, level: number) bool {
+    if !hasLevel { return true }
+    var roles: Json[] = []
+    for e in entries {
+        if isRoleRow(e) { roles.push(e) }
+    }
+    return roles.length == 1 && roles[0].num("access_level") == level
+}
+
+export func describeLevels(entries: Json[]) string {
+    if entries.length == 0 { return "" }
+    var roleLabels: string[] = []
+    var roleCount = 0
+    for e in entries {
+        if isRoleRow(e) {
+            roleCount = roleCount + 1
+            lvl := e.num("access_level")
+            mapped := branchLevelLabel(lvl)
+            label := mapped != "" ? mapped : (e.text("access_level_description") != "" ? e.text("access_level_description") : "" + lvl)
+            if !includes(roleLabels, label) {
+                roleLabels.push(label)
+            }
+        }
+    }
+    extra := entries.length - roleCount
+    if extra > 0 {
+        roleLabels.push("" + extra + " user/group/key rule" + (extra == 1 ? "" : "s"))
+    }
+    return join(roleLabels, ", ")
+}
+
+export func accessOf(p: Json) Json {
+    perms := p.get("permissions")
+    if perms.kind() != "object" { return jsonValue(null) }
+    pa := perms.get("project_access")
+    ga := perms.get("group_access")
+    hasA := pa.kind() == "object" && pa.get("access_level").kind() == "number"
+    hasB := ga.kind() == "object" && ga.get("access_level").kind() == "number"
+    if !hasA && !hasB { return jsonValue(null) }
+    aVal := hasA ? pa.num("access_level") : 0
+    bVal := hasB ? ga.num("access_level") : 0
+    return jsonValue(max(aVal, bVal))
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+func joinList(items: string[]) string {
+    var kept: string[] = []
+    for item in items {
+        if item != "" { kept.push(item) }
+    }
+    return join(kept, ", ")
+}
+
+func jsonStringList(arr: Json[]) string {
+    var out: string[] = []
+    for item in arr {
+        if item.kind() == "string" && item.asText() != "" {
+            out.push(item.asText())
+        }
+    }
+    return join(out, ", ")
+}
+
+func numberOrNull(v: Json) Json {
+    if v.kind() == "number" && finite(v.asNum()) { return v }
+    if v.kind() == "string" && trim(v.asText()) != "" {
+        n := parseNumber(v.asText())
+        if finite(n) { return jsonValue(n) }
+    }
+    return jsonValue(null)
+}
+
+export func shortRef(ref: string) string {
+    if ref == "" { return "" }
+    if startsWith(ref, "refs/heads/") {
+        return stripPrefix(ref, "refs/heads/")
+    }
+    if startsWith(ref, "refs/tags/") {
+        return stripPrefix(ref, "refs/tags/")
+    }
+    return ref
+}
+
+// ---------------------------------------------------------------------------
+// Groups and projects
+// ---------------------------------------------------------------------------
+
+export func mapGroup(accountId: string, g: Json, ns: Json) Json {
+    hasNs := ns.kind() == "object"
+    baseLimit := hasNs && ns.get("shared_runners_minutes_limit").kind() == "number" ? ns.num("shared_runners_minutes_limit") : 0
+    extraLimit := hasNs && ns.get("extra_shared_runners_minutes_limit").kind() == "number" ? ns.num("extra_shared_runners_minutes_limit") : 0
+    limitVal := baseLimit > 0 ? jsonValue(baseLimit + extraLimit) : jsonValue(null)
+
+    usedVal := hasNs && ns.get("ci_minutes_usage").kind() == "object" ? ns.get("ci_minutes_usage").get("total_minutes_used") : jsonValue(null)
+    trialEnds := hasNs && ns.flag("trial") ? ns.get("trial_ends_on") : jsonValue(null)
+    parentId := isTruthyId(g.get("parent_id")) ? g.text("parent_id") : ""
+
+    disp := g.text("full_name") != "" ? g.text("full_name") : (g.text("full_path") != "" ? g.text("full_path") : g.text("name"))
+    gId := g.text("id")
+    return instance(
+        accountId,
+        "group",
+        gId,
+        disp,
+        Json {
+            name: g.text("name"),
+            description: g.text("description"),
+            visibility: g.text("visibility"),
+            fullPath: g.text("full_path"),
+            plan: hasNs ? ns.text("plan") : "",
+            seatsInUse: hasNs ? ns.get("seats_in_use") : jsonValue(null),
+            billableMembers: hasNs ? ns.get("billable_members_count") : jsonValue(null),
+            projectsCount: hasNs ? ns.get("projects_count") : jsonValue(null),
+            computeMinutesUsed: usedVal,
+            computeMinutesLimit: limitVal,
+            repositorySizeBytes: hasNs ? ns.get("root_repository_size") : jsonValue(null),
+            trialEndsOn: trialEnds,
+            subscriptionEnds: hasNs ? ns.get("end_date") : jsonValue(null),
+            parentId,
+            createdAt: g.text("created_at")
+        },
+        Json {
+            groupId: gId,
+            fullPath: g.text("full_path"),
+            webUrl: g.text("web_url")
+        },
+        "",
+        ""
+    )
+}
+
+export func mapProject(accountId: string, p: Json, openMergeRequests: Json) Json {
+    ns := p.get("namespace")
+    nsKind := ns.kind() == "object" ? ns.text("kind") : ""
+    nsId := nsKind == "group" && isTruthyId(ns.get("id")) ? ns.text("id") : ""
+    stats := p.get("statistics")
+    pId := p.text("id")
+    disp := p.text("name_with_namespace") != "" ? p.text("name_with_namespace") : p.text("path_with_namespace")
+    return instance(
+        accountId,
+        "project",
+        pId,
+        disp,
+        Json {
+            name: p.text("name"),
+            description: p.text("description"),
+            visibility: p.text("visibility"),
+            defaultBranch: p.text("default_branch"),
+            ciConfigPath: p.text("ci_config_path"),
+            pathWithNamespace: p.text("path_with_namespace"),
+            namespace: ns.kind() == "object" ? ns.text("full_path") : "",
+            namespaceId: nsId,
+            archived: p.get("archived"),
+            openMergeRequests,
+            openIssues: p.get("open_issues_count"),
+            stars: p.get("star_count"),
+            forks: p.get("forks_count"),
+            storageBytes: stats.kind() == "object" ? stats.get("storage_size") : jsonValue(null),
+            lastActivityAt: p.text("last_activity_at"),
+            createdAt: p.text("created_at"),
+            projectId: pId
+        },
+        Json {
+            projectId: pId,
+            pathWithNamespace: p.text("path_with_namespace"),
+            webUrl: p.text("web_url"),
+            httpCloneUrl: p.text("http_url_to_repo"),
+            sshCloneUrl: p.text("ssh_url_to_repo")
+        },
+        "",
+        ""
+    )
+}
+
+// ---------------------------------------------------------------------------
+// CI/CD
+// ---------------------------------------------------------------------------
+
+export func mapPipeline(accountId: string, project: Json, p: Json) Json {
+    refVal := shortRef(p.text("ref"))
+    projId := project.text("id")
+    projPath := project.text("path")
+    pId := p.text("id")
+    iidLabel := p.get("iid").present() ? p.text("iid") : pId
+    disp := projPath + " #" + iidLabel + (refVal != "" ? " (" + refVal + ")" : "")
+    shaRaw := p.text("sha")
+    sha := len(shaRaw) > 12 ? substring(shaRaw, 0, 12) : shaRaw
+    qDur := p.get("queued_duration")
+    queuedSecs := qDur.kind() == "number" && finite(qDur.asNum()) ? jsonValue(round(qDur.asNum() * 10) / 10) : jsonValue(null)
+    userObj := p.get("user")
+    return instance(
+        accountId,
+        "pipeline",
+        projId + "/" + pId,
+        disp,
+        Json {
+            iid: p.get("iid"),
+            project: projPath,
+            status: p.text("status"),
+            ref: refVal,
+            sha,
+            source: p.text("source"),
+            name: p.text("name"),
+            user: userObj.kind() == "object" ? userObj.text("username") : "",
+            durationSecs: p.get("duration"),
+            queuedSecs,
+            coverage: numberOrNull(p.get("coverage")),
+            createdAt: p.text("created_at"),
+            finishedAt: p.text("finished_at")
+        },
+        Json {
+            pipelineId: pId,
+            webUrl: p.text("web_url")
+        },
+        "project",
+        projId
+    )
+}
+
+export func mapEnvironment(accountId: string, project: Json, e: Json) Json {
+    projId := project.text("id")
+    projPath := project.text("path")
+    eId := e.text("id")
+    d := e.get("last_deployment")
+    hasD := d.kind() == "object"
+    lastDeployedAt := hasD ? (d.text("finished_at") != "" ? d.text("finished_at") : d.text("created_at")) : ""
+    lastBy := hasD && d.get("user").kind() == "object" ? d.get("user").text("username") : ""
+    return instance(
+        accountId,
+        "environment",
+        projId + "/" + eId,
+        e.text("name") + " (" + projPath + ")",
+        Json {
+            name: e.text("name"),
+            externalUrl: e.text("external_url"),
+            tier: e.text("tier"),
+            description: e.text("description"),
+            state: e.text("state"),
+            project: projPath,
+            lastDeploymentStatus: hasD ? d.text("status") : "",
+            lastDeploymentRef: hasD ? d.text("ref") : "",
+            lastDeployedAt,
+            lastDeployedBy: lastBy,
+            autoStopAt: e.text("auto_stop_at"),
+            kubernetesNamespace: e.text("kubernetes_namespace"),
+            createdAt: e.text("created_at")
+        },
+        Json {
+            externalUrl: e.text("external_url"),
+            environmentId: eId
+        },
+        "project",
+        projId
+    )
+}
+
+export func mapProtectedBranch(accountId: string, project: Json, b: Json) Json {
+    projId := project.text("id")
+    projPath := project.text("path")
+    bName := b.text("name")
+    return instance(
+        accountId,
+        "protected-branch",
+        projId + "/" + bName,
+        bName + " (" + projPath + ")",
+        Json {
+            name: bName,
+            pushAccess: describeLevels(b.rows("push_access_levels")),
+            mergeAccess: describeLevels(b.rows("merge_access_levels")),
+            allowForcePush: b.get("allow_force_push"),
+            codeOwnerApprovalRequired: b.get("code_owner_approval_required"),
+            inherited: b.get("inherited"),
+            project: projPath
+        },
+        Json { name: bName },
+        "project",
+        projId
+    )
+}
+
+export func mapVariable(accountId: string, owner: Json, v: Json) Json {
+    scopeVal := v.text("environment_scope") != "" ? v.text("environment_scope") : "*"
+    ownerKind := owner.text("kind")
+    ownerId := owner.text("id")
+    ownerPath := owner.text("path")
+    typeId := ownerKind == "project" ? "project-variable" : "group-variable"
+    keyVal := v.text("key")
+    disp := scopeVal == "*" ? keyVal + " (" + ownerPath + ")" : keyVal + " [" + scopeVal + "] (" + ownerPath + ")"
+    var fields = Json {
+        key: keyVal,
+        environmentScope: scopeVal,
+        variableType: v.text("variable_type") != "" ? v.text("variable_type") : "env_var",
+        "protected": v.get("protected").kind() == "boolean" ? v.flag("protected") : false,
+        masked: v.get("masked").kind() == "boolean" ? v.flag("masked") : false,
+        hidden: v.get("hidden").kind() == "boolean" ? v.flag("hidden") : false,
+        raw: v.get("raw"),
+        description: v.text("description")
+    }
+    fields = fields.set(ownerKind, jsonValue(ownerPath))
+    return instance(
+        accountId,
+        typeId,
+        ownerId + "/" + keyVal + "/" + scopeVal,
+        disp,
+        fields,
+        Json { key: keyVal },
+        ownerKind,
+        ownerId
+    )
+}
+
+export func mapSchedule(accountId: string, project: Json, s: Json) Json {
+    projId := project.text("id")
+    projPath := project.text("path")
+    sId := s.text("id")
+    desc := s.text("description")
+    disp := (desc != "" ? desc : "Schedule " + sId) + " (" + projPath + ")"
+    activeVal := s.get("active")
+    isInactive := activeVal.kind() == "boolean" && !activeVal.asBool()
+    var varKeys: string[] = []
+    for v in s.rows("variables") {
+        if v.text("key") != "" { varKeys.push(v.text("key")) }
+    }
+    ownerObj := s.get("owner")
+    lastPipe := s.get("last_pipeline")
+    return instance(
+        accountId,
+        "pipeline-schedule",
+        projId + "/" + sId,
+        disp,
+        Json {
+            description: desc,
+            cron: s.text("cron"),
+            cronTimezone: s.text("cron_timezone"),
+            ref: shortRef(s.text("ref")),
+            active: activeVal,
+            nextRunAt: isInactive ? jsonValue(null) : s.get("next_run_at"),
+            owner: ownerObj.kind() == "object" ? ownerObj.text("username") : "",
+            lastPipelineStatus: lastPipe.kind() == "object" ? lastPipe.text("status") : "",
+            variables: joinList(varKeys),
+            project: projPath
+        },
+        Json { scheduleId: sId },
+        "project",
+        projId
+    )
+}
+
+export func mapContainerRepository(accountId: string, project: Json, r: Json) Json {
+    projId := project.text("id")
+    projPath := project.text("path")
+    rId := r.text("id")
+    pathVal := r.text("path") != "" ? r.text("path") : (r.text("name") != "" ? r.text("name") : rId)
+    return instance(
+        accountId,
+        "container-repository",
+        projId + "/" + rId,
+        pathVal,
+        Json {
+            path: pathVal,
+            location: r.text("location"),
+            tagsCount: r.get("tags_count"),
+            sizeBytes: r.get("size"),
+            cleanupPolicyStartedAt: r.text("cleanup_policy_started_at"),
+            status: r.text("status"),
+            project: projPath,
+            createdAt: r.text("created_at")
+        },
+        Json { location: r.text("location") },
+        "project",
+        projId
+    )
+}
+
+export func mapPackage(accountId: string, project: Json, p: Json) Json {
+    projId := project.text("id")
+    projPath := project.text("path")
+    pId := p.text("id")
+    pName := p.text("name")
+    pVer := p.text("version")
+    disp := pVer != "" ? pName + "@" + pVer : pName
+    pipeObj := p.get("pipeline")
+    return instance(
+        accountId,
+        "package",
+        projId + "/" + pId,
+        disp,
+        Json {
+            name: pName,
+            version: pVer,
+            packageType: p.text("package_type"),
+            status: p.text("status"),
+            pipelineStatus: pipeObj.kind() == "object" ? pipeObj.text("status") : "",
+            lastDownloadedAt: p.text("last_downloaded_at"),
+            project: projPath,
+            createdAt: p.text("created_at")
+        },
+        Json { name: pName, version: pVer },
+        "project",
+        projId
+    )
+}
+
+export func mapDeployKey(accountId: string, project: Json, k: Json) Json {
+    projId := project.text("id")
+    projPath := project.text("path")
+    kId := k.text("id")
+    fp := k.text("fingerprint_sha256") != "" ? k.text("fingerprint_sha256") : k.text("fingerprint")
+    keyWords := words(trim(k.text("key")))
+    keyType := keyWords.length > 0 ? keyWords[0] : ""
+    return instance(
+        accountId,
+        "deploy-key",
+        projId + "/" + kId,
+        k.text("title") + " (" + projPath + ")",
+        Json {
+            title: k.text("title"),
+            canPush: k.get("can_push").kind() == "boolean" ? k.flag("can_push") : false,
+            fingerprint: fp,
+            keyType,
+            expiresAt: k.text("expires_at"),
+            project: projPath,
+            createdAt: k.text("created_at")
+        },
+        Json { fingerprint: fp },
+        "project",
+        projId
+    )
+}
+
+export func mapDeployToken(accountId: string, owner: Json, t: Json) Json {
+    ownerKind := owner.text("kind")
+    ownerId := owner.text("id")
+    ownerPath := owner.text("path")
+    typeId := ownerKind == "project" ? "deploy-token" : "group-deploy-token"
+    var fields = Json {
+        name: t.text("name"),
+        username: t.text("username"),
+        scopes: jsonStringList(t.rows("scopes")),
+        expiresAt: t.text("expires_at"),
+        revoked: t.get("revoked").kind() == "boolean" ? t.flag("revoked") : false,
+        expired: t.get("expired").kind() == "boolean" ? t.flag("expired") : false
+    }
+    fields = fields.set(ownerKind, jsonValue(ownerPath))
+    return instance(
+        accountId,
+        typeId,
+        ownerId + "/" + t.text("id"),
+        t.text("name") + " (" + ownerPath + ")",
+        fields,
+        Json { username: t.text("username") },
+        ownerKind,
+        ownerId
+    )
+}
+
+export func hookEventNames() string[] {
+    return [
+        "push",
+        "tag_push",
+        "merge_requests",
+        "issues",
+        "confidential_issues",
+        "note",
+        "confidential_note",
+        "job",
+        "pipeline",
+        "deployment",
+        "releases",
+        "wiki_page",
+        "milestone",
+        "feature_flag",
+        "subgroup",
+        "member",
+        "project"
+    ]
+}
+
+export func isGroupOnlyHookEvent(eventName: string) bool {
+    return eventName == "subgroup" || eventName == "member" || eventName == "project"
+}
+
+export func hookEvents(h: Json) string[] {
+    var out: string[] = []
+    if h.kind() != "object" { return out }
+    for e in hookEventNames() {
+        if h.flag(e + "_events") {
+            out.push(e)
+        }
+    }
+    return out
+}
+
+export func mapHook(accountId: string, owner: Json, h: Json) Json {
+    ownerKind := owner.text("kind")
+    ownerId := owner.text("id")
+    ownerPath := owner.text("path")
+    typeId := ownerKind == "project" ? "project-webhook" : "group-webhook"
+    rawUrl := h.text("url")
+    var host = rawUrl
+    parsed := resolveUrl(rawUrl, "")
+    if parsed.kind() == "object" {
+        hn := parsed.text("hostname")
+        pt := parsed.text("port")
+        if hn != "" {
+            host = pt != "" ? hn + ":" + pt : hn
+        }
+    }
+    hName := h.text("name")
+    disp := (hName != "" ? hName : host) + " (" + ownerPath + ")"
+    var fields = Json {
+        url: rawUrl,
+        name: hName,
+        description: h.text("description"),
+        events: joinList(hookEvents(h)),
+        pushEventsBranchFilter: h.text("push_events_branch_filter"),
+        enableSslVerification: h.get("enable_ssl_verification"),
+        tokenSet: h.get("token_present"),
+        alertStatus: h.text("alert_status"),
+        disabledUntil: h.text("disabled_until"),
+        createdAt: h.text("created_at")
+    }
+    fields = fields.set(ownerKind, jsonValue(ownerPath))
+    return instance(
+        accountId,
+        typeId,
+        ownerId + "/" + h.text("id"),
+        disp,
+        fields,
+        Json { url: rawUrl },
+        ownerKind,
+        ownerId
+    )
+}
+
+export func mapRelease(accountId: string, project: Json, r: Json) Json {
+    projId := project.text("id")
+    projPath := project.text("path")
+    tagName := r.text("tag_name")
+    rName := r.text("name")
+    authorObj := r.get("author")
+    commitObj := r.get("commit")
+    var commitShort = ""
+    if commitObj.kind() == "object" {
+        commitShort = commitObj.text("short_id")
+        if commitShort == "" {
+            cid := commitObj.text("id")
+            commitShort = len(cid) > 8 ? substring(cid, 0, 8) : cid
+        }
+    }
+    var msTitles: string[] = []
+    for ms in r.rows("milestones") {
+        if ms.text("title") != "" { msTitles.push(ms.text("title")) }
+    }
+    assetsObj := r.get("assets")
+    linksObj := r.get("_links")
+    return instance(
+        accountId,
+        "release",
+        projId + "/" + tagName,
+        (rName != "" ? rName : tagName) + " (" + projPath + ")",
+        Json {
+            tagName,
+            name: rName,
+            description: r.text("description"),
+            releasedAt: r.text("released_at"),
+            upcoming: r.get("upcoming_release"),
+            author: authorObj.kind() == "object" ? authorObj.text("username") : "",
+            commit: commitShort,
+            milestones: joinList(msTitles),
+            assetCount: assetsObj.kind() == "object" ? assetsObj.get("count") : jsonValue(null),
+            project: projPath,
+            createdAt: r.text("created_at")
+        },
+        Json {
+            tagName,
+            webUrl: linksObj.kind() == "object" ? linksObj.text("self") : ""
+        },
+        "project",
+        projId
+    )
+}
+
+export func mapMember(accountId: string, owner: Json, m: Json) Json {
+    ownerKind := owner.text("kind")
+    ownerId := owner.text("id")
+    ownerPath := owner.text("path")
+    typeId := ownerKind == "project" ? "project-member" : "group-member"
+    username := m.text("username")
+    roleObj := m.get("member_role")
+    stateVal := m.text("membership_state") != "" ? m.text("membership_state") : m.text("state")
+    var fields = Json {
+        username,
+        name: m.text("name"),
+        accessLevel: memberLevelName(m.get("access_level")),
+        expiresAt: m.text("expires_at"),
+        state: stateVal,
+        customRole: roleObj.kind() == "object" ? roleObj.text("name") : "",
+        createdAt: m.text("created_at")
+    }
+    fields = fields.set(ownerKind, jsonValue(ownerPath))
+    return instance(
+        accountId,
+        typeId,
+        ownerId + "/" + m.text("id"),
+        username + " (" + ownerPath + ")",
+        fields,
+        Json { username },
+        ownerKind,
+        ownerId
+    )
+}
+
+export func runnerOwner(r: Json) string {
+    if r.text("runner_type") == "instance_type" { return "Instance" }
+    groups := r.rows("groups")
+    if groups.length > 0 {
+        var names: string[] = []
+        for g in groups {
+            if g.text("name") != "" { names.push(g.text("name")) }
+        }
+        return joinList(names)
+    }
+    projects := r.rows("projects")
+    if projects.length > 0 {
+        var paths: string[] = []
+        for p in projects {
+            if p.text("path_with_namespace") != "" { paths.push(p.text("path_with_namespace")) }
+        }
+        return joinList(paths)
+    }
+    return ""
+}
+
+func runnerTypeLabel(raw: string) string {
+    if raw == "instance_type" { return "Instance" }
+    if raw == "group_type" { return "Group" }
+    if raw == "project_type" { return "Project" }
+    return raw
+}
+
+export func mapRunner(accountId: string, r: Json) Json {
+    rId := r.text("id")
+    disp := r.text("description") != "" ? r.text("description") : (r.text("name") != "" ? r.text("name") : "Runner #" + rId)
+    var pausedVal = r.get("paused")
+    if !pausedVal.present() && r.get("active").kind() == "boolean" {
+        pausedVal = jsonValue(!r.flag("active"))
+    }
+    execStatus := r.get("job_execution_status")
+    busyVal := execStatus.kind() == "string" ? jsonValue(execStatus.asText() == "active") : jsonValue(null)
+    var platParts: string[] = []
+    if r.text("platform") != "" { platParts.push(r.text("platform")) }
+    if r.text("architecture") != "" { platParts.push(r.text("architecture")) }
+    platform := join(platParts, "/")
+    rType := r.text("runner_type")
+    return instance(
+        accountId,
+        "runner",
+        rId,
+        disp,
+        Json {
+            description: r.text("description"),
+            tagList: jsonStringList(r.rows("tag_list")),
+            paused: pausedVal,
+            runUntagged: r.get("run_untagged"),
+            locked: r.get("locked"),
+            accessLevel: r.text("access_level"),
+            maximumTimeout: r.get("maximum_timeout"),
+            maintenanceNote: r.text("maintenance_note"),
+            runnerType: rType != "" ? runnerTypeLabel(rType) : "",
+            status: r.text("status"),
+            busy: busyVal,
+            contactedAt: r.text("contacted_at"),
+            version: r.text("version"),
+            platform,
+            owner: runnerOwner(r),
+            runnerId: rId
+        },
+        Json { runnerId: rId },
+        "",
+        ""
+    )
+}

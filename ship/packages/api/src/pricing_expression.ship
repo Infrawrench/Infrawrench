@@ -1,0 +1,756 @@
+import { Dict, compareText, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs, finite, floor, max, min, pow, round, trunc, parseNumber } from "std/math"
+import { contains, endsWith, join, startsWith, toLower } from "std/str"
+
+// The small language a billing rule can use to work out a line's new cost, such
+// as `if service == "S3" then cost * 1.1`. It reads fields of the line and
+// nothing else, and always gives a number.
+
+const MAX_LENGTH = 2000
+const MAX_TOKENS = 600
+const MAX_DEPTH = 32
+const MAX_NODES = 400
+const MAX_LIST = 200
+const MAX_STRING = 256
+const MAX_RESULT = 1000000000000
+
+const DIGITS = "0123456789"
+const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_"
+const KEYWORDS = ["if", "then", "else", "and", "or", "not", "in", "true", "false"]
+const FIELDS = ["cost", "collected", "list_cost", "has_list_price", "usage", "unit", "service", "provider", "account", "account_name", "region", "charge_type", "currency", "month", "customer"]
+const FUNCTIONS = ["min", "max", "abs", "round", "contains", "starts_with", "ends_with", "lower", "has_tag"]
+const COMPARISONS = ["==", "!=", "<", "<=", ">", ">="]
+
+export struct Expression {
+    root: Json
+    // The tags it reads.
+    tagKeys: string[]
+    // Why it can't be used, and where. "" when it can.
+    problem: string
+    position: number
+}
+
+// One line of spend, as an expression sees it.
+export struct PricedLine {
+    cost: number
+    collected: number
+    listed: bool
+    listCost: number
+    usage: number
+    unit: string
+    service: string
+    provider: string
+    account: string
+    accountName: string
+    region: string
+    chargeType: string
+    currency: string
+    month: string
+    customer: string
+    tags: Dict<string>
+}
+
+export struct Priced {
+    amount: number
+    problem: string
+}
+
+struct Token {
+    kind: string
+    value: string
+    pos: number
+}
+
+struct Shape {
+    args: string[]
+    least: number
+    most: number
+    gives: string
+}
+
+struct Reading {
+    tokens: Token[]
+    index: number
+    depth: number
+    nodes: number
+    problem: string
+    position: number
+}
+
+// Only the first problem counts.
+func fail(r: Reading, why: string, pos: number) void {
+    if r.problem != "" { return }
+    r.problem = why
+    r.position = pos
+}
+
+func shapeOf(name: string) Shape {
+    return match name {
+        "min" => Shape { args: ["number"], least: 2, most: 16, gives: "number" },
+        "max" => Shape { args: ["number"], least: 2, most: 16, gives: "number" },
+        "abs" => Shape { args: ["number"], least: 1, most: 1, gives: "number" },
+        "round" => Shape { args: ["number", "number"], least: 1, most: 2, gives: "number" },
+        "lower" => Shape { args: ["string"], least: 1, most: 1, gives: "string" },
+        "has_tag" => Shape { args: ["string"], least: 1, most: 1, gives: "boolean" },
+        _ => Shape { args: ["string", "string"], least: 2, most: 2, gives: "boolean" },
+    }
+}
+
+func fieldType(name: string) string {
+    if name == "has_list_price" { return "boolean" }
+    return includes(["cost", "collected", "list_cost", "usage"], name) ? "number" : "string"
+}
+
+// ---------------------------------------------------------------------------
+// Words
+// ---------------------------------------------------------------------------
+
+func charAt(source: string, i: number) string { return source.slice(i, i + 1) }
+
+func among(set: string, ch: string) bool { return ch != "" && contains(set, ch) }
+
+func digitsFrom(source: string, start: number) number {
+    var i = start
+    for among(DIGITS, charAt(source, i)) { i = i + 1 }
+    return i
+}
+
+// Where the number starting here ends.
+func numberEnd(source: string, start: number) number {
+    var i = digitsFrom(source, start)
+    if charAt(source, i) == "." && among(DIGITS, charAt(source, i + 1)) { i = digitsFrom(source, i + 1) }
+    if among("eE", charAt(source, i)) {
+        sign := among("+-", charAt(source, i + 1)) ? 1 : 0
+        if among(DIGITS, charAt(source, i + 1 + sign)) { i = digitsFrom(source, i + 1 + sign) }
+    }
+    return i
+}
+
+func push(r: Reading, kind: string, value: string, pos: number) void {
+    r.tokens.push(Token { kind, value, pos })
+    if r.tokens.length > MAX_TOKENS { fail(r, "An expression can have at most " + MAX_TOKENS + " tokens.", pos) }
+}
+
+// Reads a quoted string and says where it ended.
+func readString(r: Reading, source: string, start: number) number {
+    quote := charAt(source, start)
+    var value = ""
+    var i = start + 1
+    for r.problem == "" {
+        if i >= source.length {
+            fail(r, "This string is never closed.", start)
+            break
+        }
+        c := charAt(source, i)
+        if c == quote {
+            i = i + 1
+            break
+        }
+        if c == "\\" {
+            next := charAt(source, i + 1)
+            if next == quote || next == "\\" {
+                value = value + next
+                i = i + 2
+                continue
+            }
+            fail(r, "Only \\" + quote + " and \\\\ can be escaped inside a string.", i)
+            break
+        }
+        if c == "\n" || c == "\r" {
+            fail(r, "A string cannot span lines.", start)
+            break
+        }
+        value = value + c
+        i = i + 1
+        if value.length > MAX_STRING { fail(r, "A string can be at most " + MAX_STRING + " characters.", start) }
+    }
+    push(r, "string", value, start)
+    return i
+}
+
+func tokenize(r: Reading, source: string) void {
+    var i = 0
+    for i < source.length && r.problem == "" {
+        ch := charAt(source, i)
+        if among(" \t\n\r", ch) {
+            i = i + 1
+            continue
+        }
+        if among(DIGITS, ch) || (ch == "." && among(DIGITS, charAt(source, i + 1))) {
+            end := numberEnd(source, i)
+            text := source.slice(i, end)
+            if among(LETTERS, charAt(source, end)) { fail(r, "\"" + text + charAt(source, end) + "\" is not a number.", i) }
+            push(r, "number", text, i)
+            i = end
+            continue
+        }
+        if ch == "\"" || ch == "'" {
+            i = readString(r, source, i)
+            continue
+        }
+        if among(LETTERS, ch) {
+            start := i
+            for among(LETTERS + DIGITS, charAt(source, i)) { i = i + 1 }
+            word := source.slice(start, i)
+            push(r, includes(KEYWORDS, word) ? "keyword" : "ident", word, start)
+            continue
+        }
+        two := source.slice(i, i + 2)
+        if includes(["==", "!=", "<=", ">="], two) {
+            push(r, "op", two, i)
+            i = i + 2
+            continue
+        }
+        if among("<>+-*/()[],.", ch) {
+            push(r, "op", ch, i)
+            i = i + 1
+            continue
+        }
+        if ch == "=" { fail(r, "Use \"==\" to compare, not \"=\".", i) }
+        if two == "&&" || two == "||" { fail(r, "Use \"" + (two == "&&" ? "and" : "or") + "\" instead of \"" + two + "\".", i) }
+        if ch == "!" { fail(r, "Use \"not\" instead of \"!\".", i) }
+        fail(r, "\"" + ch + "\" is not allowed in a pricing expression.", i)
+    }
+    r.tokens.push(Token { kind: "eof", value: "", pos: source.length })
+}
+
+// ---------------------------------------------------------------------------
+// Structure
+// ---------------------------------------------------------------------------
+
+// Once something is wrong there is nothing more to read, which ends every loop.
+func peek(r: Reading) Token { return r.problem != "" ? Token { kind: "eof", value: "", pos: 0 } : r.tokens[r.index] }
+
+func take(r: Reading) Token {
+    t := peek(r)
+    if t.kind != "eof" { r.index = r.index + 1 }
+    return t
+}
+
+func isOp(r: Reading, value: string) bool {
+    t := peek(r)
+    return t.kind == "op" && t.value == value
+}
+
+func isWord(r: Reading, value: string) bool {
+    t := peek(r)
+    return t.kind == "keyword" && t.value == value
+}
+
+func found(t: Token) string {
+    if t.kind == "eof" { return "at the end of the expression" }
+    return t.kind == "string" ? "but found the string \"" + t.value + "\"" : "but found \"" + t.value + "\""
+}
+
+func expectOp(r: Reading, value: string) void {
+    if isOp(r, value) {
+        _t := take(r)
+        return
+    }
+    t := peek(r)
+    fail(r, "Expected a closing \"" + value + "\" " + found(t) + ".", t.pos)
+}
+
+func node(r: Reading, made: Json) Json {
+    r.nodes = r.nodes + 1
+    if r.nodes > MAX_NODES { fail(r, "This expression is too large; keep it under " + MAX_NODES + " terms.", made.num("pos")) }
+    return made
+}
+
+func enter(r: Reading, pos: number) void {
+    r.depth = r.depth + 1
+    if r.depth > MAX_DEPTH { fail(r, "This expression nests more than " + MAX_DEPTH + " levels deep.", pos) }
+}
+
+func leave(r: Reading) void { r.depth = r.depth - 1 }
+
+func binary(r: Reading, op: string, left: Json, right: Json, pos: number) Json {
+    return node(r, Json { "type": "binary", op, left, right, pos })
+}
+
+func parseIf(r: Reading, outermost: bool) Json {
+    start := take(r)
+    enter(r, start.pos)
+    condition := parseOr(r)
+    if !isWord(r, "then") { fail(r, "Expected \"then\" " + found(peek(r)) + ".", peek(r).pos) }
+    _t := take(r)
+    yes := isWord(r, "if") ? parseIf(r, false) : parseOr(r)
+    var no = jsonValue(null)
+    if isWord(r, "else") {
+        _e := take(r)
+        no = isWord(r, "if") ? parseIf(r, outermost) : parseOr(r)
+    } else if !outermost {
+        fail(r, "An \"if\" inside another expression needs an \"else\", so it always has a value.", start.pos)
+    }
+    leave(r)
+    return node(r, Json { "type": "if", condition, yes, no, pos: start.pos })
+}
+
+func parseOr(r: Reading) Json {
+    var left = parseAnd(r)
+    for isWord(r, "or") {
+        t := take(r)
+        enter(r, t.pos)
+        right := parseAnd(r)
+        leave(r)
+        left = binary(r, "or", left, right, t.pos)
+    }
+    return left
+}
+
+func parseAnd(r: Reading) Json {
+    var left = parseNot(r)
+    for isWord(r, "and") {
+        t := take(r)
+        enter(r, t.pos)
+        right := parseNot(r)
+        leave(r)
+        left = binary(r, "and", left, right, t.pos)
+    }
+    return left
+}
+
+func parseNot(r: Reading) Json {
+    if !isWord(r, "not") { return parseComparison(r) }
+    t := take(r)
+    enter(r, t.pos)
+    operand := parseNot(r)
+    leave(r)
+    return node(r, Json { "type": "unary", op: "not", operand, pos: t.pos })
+}
+
+func parseComparison(r: Reading) Json {
+    left := parseSum(r)
+    t := peek(r)
+    if t.kind == "op" && includes(COMPARISONS, t.value) {
+        _t := take(r)
+        right := parseSum(r)
+        made := binary(r, t.value, left, right, t.pos)
+        after := peek(r)
+        if after.kind == "op" && includes(COMPARISONS, after.value) { fail(r, "Comparisons cannot be chained; join them with \"and\".", after.pos) }
+        return made
+    }
+    negated := isWord(r, "not") && r.tokens[r.index + 1].value == "in"
+    if !negated && !isWord(r, "in") { return left }
+    _in := take(r)
+    if negated { _n := take(r) }
+    items := parseSum(r)
+    return node(r, Json { "type": "in", negated, value: left, items, pos: t.pos })
+}
+
+func parseSum(r: Reading) Json {
+    var left = parseProduct(r)
+    for isOp(r, "+") || isOp(r, "-") {
+        t := take(r)
+        left = binary(r, t.value, left, parseProduct(r), t.pos)
+    }
+    return left
+}
+
+func parseProduct(r: Reading) Json {
+    var left = parseUnary(r)
+    for isOp(r, "*") || isOp(r, "/") {
+        t := take(r)
+        left = binary(r, t.value, left, parseUnary(r), t.pos)
+    }
+    return left
+}
+
+func parseUnary(r: Reading) Json {
+    if !isOp(r, "-") { return parsePrimary(r) }
+    t := take(r)
+    enter(r, t.pos)
+    operand := parseUnary(r)
+    leave(r)
+    return node(r, Json { "type": "unary", op: "-", operand, pos: t.pos })
+}
+
+func parsePrimary(r: Reading) Json {
+    t := peek(r)
+    if t.kind == "number" {
+        _t := take(r)
+        value := parseNumber(t.value)
+        if !finite(value) { fail(r, t.value + " is too large a number.", t.pos) }
+        return node(r, Json { "type": "number", value, pos: t.pos })
+    }
+    if t.kind == "string" {
+        _t := take(r)
+        return node(r, Json { "type": "string", value: t.value, pos: t.pos })
+    }
+    if t.kind == "keyword" && (t.value == "true" || t.value == "false") {
+        _t := take(r)
+        return node(r, Json { "type": "boolean", value: t.value == "true", pos: t.pos })
+    }
+    if t.kind == "keyword" && t.value == "if" { return parseIf(r, false) }
+    if isOp(r, "(") {
+        _t := take(r)
+        enter(r, t.pos)
+        inner := parseOr(r)
+        leave(r)
+        expectOp(r, ")")
+        return inner
+    }
+    if isOp(r, "[") { return parseList(r) }
+    if t.kind == "ident" { return parseName(r) }
+    fail(r, t.kind == "eof" ? "The expression ends too early." : "Unexpected " + found(t) + ".", t.pos)
+    return Json {}
+}
+
+func parseList(r: Reading) Json {
+    start := take(r)
+    enter(r, start.pos)
+    var items: Json[] = []
+    if !isOp(r, "]") {
+        for true {
+            items.push(parseSum(r))
+            if items.length > MAX_LIST { fail(r, "A list can hold at most " + MAX_LIST + " values.", start.pos) }
+            if !isOp(r, ",") { break }
+            _c := take(r)
+        }
+    }
+    expectOp(r, "]")
+    leave(r)
+    return node(r, Json { "type": "list", items, pos: start.pos })
+}
+
+func parseTag(r: Reading, pos: number) Json {
+    if isOp(r, ".") {
+        _d := take(r)
+        key := peek(r)
+        if key.kind != "ident" && key.kind != "keyword" { fail(r, "Expected a tag key after \"tag.\" " + found(key) + ".", key.pos) }
+        _k := take(r)
+        return node(r, Json { "type": "tag", key: key.value, pos })
+    }
+    if isOp(r, "[") {
+        _b := take(r)
+        key := peek(r)
+        if key.kind != "string" { fail(r, "Write a tag key with special characters as tag[\"key-name\"], with a quoted key.", key.pos) }
+        _k := take(r)
+        expectOp(r, "]")
+        return node(r, Json { "type": "tag", key: key.value, pos })
+    }
+    fail(r, "Read a tag as tag.name or tag[\"name\"].", pos)
+    return Json {}
+}
+
+func parseName(r: Reading) Json {
+    t := take(r)
+    if t.value == "tag" { return parseTag(r, t.pos) }
+    if !isOp(r, "(") {
+        if !includes(FIELDS, t.value) { fail(r, "\"" + t.value + "\" is not a field. Available: " + join(FIELDS, ", ") + ", tag.<key>.", t.pos) }
+        return node(r, Json { "type": "field", name: t.value, pos: t.pos })
+    }
+    if !includes(FUNCTIONS, t.value) { fail(r, "\"" + t.value + "\" is not a function. Available: " + join(FUNCTIONS, ", ") + ".", t.pos) }
+    shape := shapeOf(t.value)
+    _o := take(r)
+    enter(r, t.pos)
+    var args: Json[] = []
+    if !isOp(r, ")") {
+        for true {
+            args.push(parseOr(r))
+            if args.length > shape.most || !isOp(r, ",") { break }
+            _c := take(r)
+        }
+    }
+    expectOp(r, ")")
+    leave(r)
+    if args.length < shape.least || args.length > shape.most {
+        range_ := shape.least == shape.most ? "" + shape.least : shape.least + " to " + shape.most
+        fail(r, t.value + "() takes " + range_ + " argument" + (shape.most == 1 ? "" : "s") + ", not " + args.length + ".", t.pos)
+    }
+    return node(r, Json { "type": "call", name: t.value, args, pos: t.pos })
+}
+
+func parseRoot(r: Reading) Json {
+    if peek(r).kind == "eof" { fail(r, "The expression is empty.", 0) }
+    root := isWord(r, "if") ? parseIf(r, true) : parseOr(r)
+    end := peek(r)
+    if end.kind != "eof" { fail(r, "Unexpected " + found(end) + "; the expression should have ended.", end.pos) }
+    return root
+}
+
+// ---------------------------------------------------------------------------
+// Kinds of value
+// ---------------------------------------------------------------------------
+
+func typeName(t: string) string {
+    return match t {
+        "number" => "a number",
+        "string" => "text",
+        "boolean" => "true/false",
+        _ => "a list",
+    }
+}
+
+func checkList(r: Reading, n: Json) string {
+    items := n.rows("items")
+    if items.length == 0 { return "list<empty>" }
+    first := check(r, items[0])
+    if first != "number" && first != "string" { fail(r, "A list can hold only numbers or text.", n.num("pos")) }
+    for item in items {
+        if check(r, item) != first { fail(r, "Every value in a list must be the same kind: all numbers or all text.", item.num("pos")) }
+    }
+    return "list<" + first + ">"
+}
+
+func checkBinary(r: Reading, n: Json) string {
+    op := n.text("op")
+    pos := n.num("pos")
+    l := check(r, n.get("left"))
+    right := check(r, n.get("right"))
+    if includes(["+", "-", "*", "/"], op) {
+        if l != "number" || right != "number" { fail(r, "\"" + op + "\" works on numbers, not " + typeName(l == "number" ? right : l) + ".", pos) }
+        return "number"
+    }
+    if includes(["<", "<=", ">", ">="], op) {
+        if l != "number" || right != "number" { fail(r, "\"" + op + "\" compares numbers, not " + typeName(l == "number" ? right : l) + ".", pos) }
+        return "boolean"
+    }
+    if op == "==" || op == "!=" {
+        if l != right || startsWith(l, "list") { fail(r, "Cannot compare " + typeName(l) + " with " + typeName(right) + ".", pos) }
+        return "boolean"
+    }
+    if l != "boolean" || right != "boolean" { fail(r, "\"" + op + "\" joins conditions, not " + typeName(l == "boolean" ? right : l) + ".", pos) }
+    return "boolean"
+}
+
+func checkIn(r: Reading, n: Json) string {
+    pos := n.num("pos")
+    if n.get("items").text("type") != "list" {
+        fail(r, "\"in\" needs a list in brackets, e.g. [\"a\", \"b\"].", pos)
+        return "boolean"
+    }
+    v := check(r, n.get("value"))
+    items := check(r, n.get("items"))
+    if v != "number" && v != "string" { fail(r, "\"in\" checks a number or text, not " + typeName(v) + ".", pos) }
+    if items != "list<empty>" && items != "list<" + v + ">" { fail(r, "The list holds a different kind of value than " + typeName(v) + ".", pos) }
+    return "boolean"
+}
+
+func checkIf(r: Reading, n: Json) string {
+    c := check(r, n.get("condition"))
+    if c != "boolean" { fail(r, "The condition after \"if\" must be true or false, not " + typeName(c) + ".", n.get("condition").num("pos")) }
+    yes := check(r, n.get("yes"))
+    no := n.get("no").present() ? check(r, n.get("no")) : "number"
+    if yes != no { fail(r, "Both branches of an \"if\" must give the same kind of value (" + typeName(yes) + " and " + typeName(no) + ").", n.num("pos")) }
+    return yes
+}
+
+func checkCall(r: Reading, n: Json) string {
+    shape := shapeOf(n.text("name"))
+    for i, arg := range n.rows("args") {
+        expected := i < shape.args.length ? shape.args[i] : shape.args[0]
+        actual := check(r, arg)
+        if actual != expected { fail(r, "Argument " + (i + 1) + " of " + n.text("name") + "() must be " + typeName(expected) + ", not " + typeName(actual) + ".", arg.num("pos")) }
+    }
+    return shape.gives
+}
+
+func check(r: Reading, n: Json) string {
+    if r.problem != "" { return "number" }
+    kind := n.text("type")
+    if kind == "field" { return fieldType(n.text("name")) }
+    if kind == "tag" { return "string" }
+    if kind == "list" { return checkList(r, n) }
+    if kind == "binary" { return checkBinary(r, n) }
+    if kind == "in" { return checkIn(r, n) }
+    if kind == "if" { return checkIf(r, n) }
+    if kind == "call" { return checkCall(r, n) }
+    if kind != "unary" { return kind }
+    t := check(r, n.get("operand"))
+    if n.text("op") == "-" {
+        if t != "number" { fail(r, "\"-\" needs a number, not " + typeName(t) + ".", n.num("pos")) }
+        return "number"
+    }
+    if t != "boolean" { fail(r, "\"not\" needs a condition, not " + typeName(t) + ".", n.num("pos")) }
+    return "boolean"
+}
+
+func collectTags(n: Json, into: string[]) void {
+    kind := n.text("type")
+    if kind == "tag" && !includes(into, n.text("key")) { into.push(n.text("key")) }
+    if kind == "call" && n.text("name") == "has_tag" {
+        key := n.rows("args")[0]
+        if key.text("type") == "string" && !includes(into, key.text("value")) { into.push(key.text("value")) }
+    }
+    for part in ["operand", "left", "right", "condition", "yes", "no"] {
+        if n.get(part).present() { collectTags(n.get(part), into) }
+    }
+    if kind == "in" {
+        collectTags(n.get("value"), into)
+        collectTags(n.get("items"), into)
+    }
+    if kind == "list" { for item in n.rows("items") { collectTags(item, into) } }
+    if kind == "call" { for arg in n.rows("args") { collectTags(arg, into) } }
+}
+
+export func compileExpression(source: string) Expression {
+    var none: string[] = []
+    if source.length > MAX_LENGTH { return Expression { root: Json {}, tagKeys: none, problem: "An expression can be at most " + MAX_LENGTH + " characters.", position: MAX_LENGTH } }
+    var tokens: Token[] = []
+    r := Reading { tokens, index: 0, depth: 0, nodes: 0, problem: "", position: 0 }
+    tokenize(r, source)
+    root := parseRoot(r)
+    if r.problem == "" {
+        gives := check(r, root)
+        if gives != "number" {
+            fail(r, "The expression must give the line's new cost (a number), but it gives " + typeName(gives) + ". Write \"if <condition> then <cost>\" to change only some lines.", 0)
+        }
+    }
+    if r.problem != "" { return Expression { root: Json {}, tagKeys: none, problem: r.problem, position: r.position } }
+    var tags: string[] = []
+    collectTags(root, tags)
+    return Expression { root, tagKeys: sorted(tags, (a: string, b: string) => compareText(a, b)), problem: "", position: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Working it out
+// ---------------------------------------------------------------------------
+
+struct Run {
+    problem: string
+}
+
+func stop(run: Run, why: string) Json {
+    if run.problem == "" { run.problem = why }
+    return jsonValue(0)
+}
+
+func fieldValue(name: string, line: PricedLine) Json {
+    return match name {
+        "cost" => jsonValue(line.cost),
+        "collected" => jsonValue(line.collected),
+        "list_cost" => jsonValue(line.listed ? line.listCost : line.collected),
+        "has_list_price" => jsonValue(line.listed),
+        "usage" => jsonValue(line.usage),
+        "unit" => jsonValue(line.unit),
+        "service" => jsonValue(line.service),
+        "provider" => jsonValue(line.provider),
+        "account" => jsonValue(line.account),
+        "account_name" => jsonValue(line.accountName),
+        "region" => jsonValue(line.region),
+        "charge_type" => jsonValue(line.chargeType),
+        "currency" => jsonValue(line.currency),
+        "month" => jsonValue(line.month),
+        _ => jsonValue(line.customer),
+    }
+}
+
+func same(a: Json, b: Json) bool {
+    if a.kind() != b.kind() { return false }
+    if a.kind() == "number" { return a.asNum() == b.asNum() }
+    return a.kind() == "string" ? a.asText() == b.asText() : a.asBool() == b.asBool()
+}
+
+func runBinary(run: Run, n: Json, line: PricedLine) Json {
+    op := n.text("op")
+    // The right side is only looked at when it can still matter.
+    if op == "and" { return jsonValue(evaluate(run, n.get("left"), line).asBool() && evaluate(run, n.get("right"), line).asBool()) }
+    if op == "or" { return jsonValue(evaluate(run, n.get("left"), line).asBool() || evaluate(run, n.get("right"), line).asBool()) }
+    left := evaluate(run, n.get("left"), line)
+    right := evaluate(run, n.get("right"), line)
+    if op == "==" { return jsonValue(same(left, right)) }
+    if op == "!=" { return jsonValue(!same(left, right)) }
+    a := left.asNum()
+    b := right.asNum()
+    if op == "/" && b == 0 { return stop(run, "Division by zero.") }
+    return match op {
+        "+" => jsonValue(a + b),
+        "-" => jsonValue(a - b),
+        "*" => jsonValue(a * b),
+        "/" => jsonValue(a / b),
+        "<" => jsonValue(a < b),
+        "<=" => jsonValue(a <= b),
+        ">" => jsonValue(a > b),
+        _ => jsonValue(a >= b),
+    }
+}
+
+func runCall(run: Run, n: Json, line: PricedLine) Json {
+    name := n.text("name")
+    var args: Json[] = []
+    for arg in n.rows("args") { args.push(evaluate(run, arg, line)) }
+    if name == "min" || name == "max" {
+        var best = args[0].asNum()
+        for arg in args { best = name == "min" ? min(best, arg.asNum()) : max(best, arg.asNum()) }
+        return jsonValue(best)
+    }
+    if name == "round" {
+        digits := args.length > 1 ? trunc(args[1].asNum()) : 2
+        if digits < 0 || digits > 6 { return stop(run, "round() keeps between 0 and 6 decimal places.") }
+        f := pow(10, digits)
+        return jsonValue(floor(args[0].asNum() * f + 0.5) / f)
+    }
+    return match name {
+        "abs" => jsonValue(abs(args[0].asNum())),
+        "contains" => jsonValue(contains(args[0].asText(), args[1].asText())),
+        "starts_with" => jsonValue(startsWith(args[0].asText(), args[1].asText())),
+        "ends_with" => jsonValue(endsWith(args[0].asText(), args[1].asText())),
+        "lower" => jsonValue(toLower(args[0].asText())),
+        _ => jsonValue(line.tags.has(args[0].asText())),
+    }
+}
+
+func evaluate(run: Run, n: Json, line: PricedLine) Json {
+    if run.problem != "" { return jsonValue(0) }
+    kind := n.text("type")
+    if kind == "number" || kind == "string" || kind == "boolean" { return n.get("value") }
+    if kind == "field" { return fieldValue(n.text("name"), line) }
+    if kind == "tag" { return jsonValue(line.tags.getOr(n.text("key"), "")) }
+    if kind == "binary" { return runBinary(run, n, line) }
+    if kind == "call" { return runCall(run, n, line) }
+    if kind == "unary" {
+        v := evaluate(run, n.get("operand"), line)
+        return n.text("op") == "-" ? jsonValue(0 - v.asNum()) : jsonValue(!v.asBool())
+    }
+    if kind == "in" {
+        v := evaluate(run, n.get("value"), line)
+        var has = false
+        for item in n.get("items").rows("items") { if same(evaluate(run, item, line), v) { has = true } }
+        return jsonValue(n.flag("negated") ? !has : has)
+    }
+    // An "if" with no "else" leaves the cost alone.
+    if evaluate(run, n.get("condition"), line).asBool() { return evaluate(run, n.get("yes"), line) }
+    return n.get("no").present() ? evaluate(run, n.get("no"), line) : jsonValue(line.cost)
+}
+
+export func runExpression(expression: Expression, line: PricedLine) Priced {
+    run := Run { problem: "" }
+    amount := evaluate(run, expression.root, line).asNum()
+    if run.problem != "" { return Priced { amount: 0, problem: run.problem } }
+    if !finite(amount) { return Priced { amount: 0, problem: "The expression did not give a finite number." } }
+    if abs(amount) > MAX_RESULT { return Priced { amount: 0, problem: "The expression gave an implausibly large amount." } }
+    return Priced { amount, problem: "" }
+}
+
+[cfg(test)]
+mod tests {
+    import { dict } from "std/collections"
+    import { assertEq } from "std/testing"
+
+    func price(source: string) Priced {
+        tags := dict<string>()
+        tags.put("env", "prod")
+        compiled := compileExpression(source)
+        if compiled.problem != "" { return Priced { amount: 0, problem: compiled.problem } }
+        return runExpression(compiled, PricedLine { cost: 100, collected: 90, listed: false, listCost: 0, usage: 4, unit: "Hrs", service: "S3", provider: "aws", account: "a1", accountName: "Main", region: "eu", chargeType: "usage", currency: "USD", month: "2026-11", customer: "Acme", tags })
+    }
+
+    [test]
+    func works_out_a_new_cost() {
+        assertEq(price("cost * 1.1 + 2 * (3 - 1)").amount, 114.00000000000001)
+        assertEq(price("if service in [\"S3\", \"EC2\"] and tag.env == \"prod\" then list_cost else 0").amount, 90)
+        assertEq(price("if has_tag(\"team\") then 0").amount, 100)
+        assertEq(price("max(cost, usage, 250)").amount, 250)
+    }
+
+    [test]
+    func says_what_is_wrong() {
+        assertEq(price("cost * service").problem, "\"*\" works on numbers, not text.")
+        assertEq(price("cost = 1").problem, "Use \"==\" to compare, not \"=\".")
+        assertEq(price("(cost").problem, "Expected a closing \")\" at the end of the expression.")
+        assertEq(price("cost / (usage - 4)").problem, "Division by zero.")
+        assertEq(price("").problem, "The expression is empty.")
+    }
+}

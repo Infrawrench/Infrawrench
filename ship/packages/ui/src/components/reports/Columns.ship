@@ -1,0 +1,158 @@
+import { jsonField, jsonSubArray, jsonArrayItems, jsonStrings, jsonQuote, jsonSet } from "std/json"
+import { parseNumber } from "std/math"
+import { contains, toLower, trim, splitOrEmpty } from "std/str"
+import { indexed, itemBy, addItem, replaceItem, setText, hasChoice } from "../services/form"
+import { inputClass, EstimateLabel } from "../migration/Common"
+
+func columnLabel(groups: string[], id: string) string {
+    for group in groups {
+        row := itemBy(jsonSubArray(group,"items"),"id",id)
+        if row != "" { return jsonField(row,"label") }
+    }
+    parts := splitOrEmpty(id,":")
+    if parts.length < 2 { return id }
+    var key = ""
+    var first = true
+    for part in parts {
+        if !first { key = key + (key == "" ? "" : ":") + part }
+        first = false
+    }
+    if parts[0] == "tag" { return "Tag: " + key }
+    if parts[0] == "vtag" { return "Virtual tag: " + key }
+    return key
+}
+
+func matchingColumns(group: string, query: string) string[] {
+    var rows: string[] = []
+    for row in jsonSubArray(group,"items") {
+        if query == "" || contains(toLower(jsonField(row,"label")),query) || contains(jsonField(row,"id"),query) { rows.push(row) }
+    }
+    return rows
+}
+
+func swapColumns(array: string, a: number, b: number) string {
+    items := jsonArrayItems(array)
+    if a < 0 || b < 0 || a >= items.length || b >= items.length { return array }
+    return replaceItem(replaceItem(array,a,items[b]),b,items[a])
+}
+
+func AvailableGroup(group: string, query: string, columns: string[], full: bool, add: (id: string) => void) {
+    rows := matchingColumns(group,query)
+    note := jsonField(group,"note")
+    if rows.length == 0 { return (<div class="hidden" />) }
+    return (
+        <div class="flex flex-col shrink-0">
+            <span class="bg-surface-raised px-2 py-1 text-xs font-semibold uppercase tracking-wide text-on-surface-faint">{jsonField(group,"title")}</span>
+            {note != "" ? (<span class="px-2 pb-1 text-xs text-on-surface-faint whitespace-normal">{note}</span>) : null}
+            {rows.map((r) => (
+                <button disabled={full || hasChoice(columns,jsonField(r,"id"))}
+                    class="w-full truncate px-2 py-1 text-left text-sm text-on-surface hover:bg-surface-sunken disabled:text-on-surface-faint disabled:hover:bg-transparent"
+                    onClick={() => { add(jsonField(r,"id")) }}>{(hasChoice(columns,jsonField(r,"id")) ? "✓ " : "+ ") + jsonField(r,"label")}</button>
+            ))}
+        </div>
+    )
+}
+
+func ChosenColumn(label: string, index: number, total: number, change: (action: string) => void) {
+    return (
+        <div class={"shrink-0 flex items-center gap-1 px-2 py-1" + (index < total - 1 ? " border-b border-border" : "")}>
+            <span class="flex-1 min-w-0 truncate text-sm text-on-surface">{label}</span>
+            <button class="rounded px-1 text-base text-on-surface-faint hover:text-on-surface disabled:opacity-30" disabled={index == 0}
+                ariaLabel={"Move " + label + " up"} onClick={() => { change("up") }}>↑</button>
+            <button class="rounded px-1 text-base text-on-surface-faint hover:text-on-surface disabled:opacity-30" disabled={index == total - 1}
+                ariaLabel={"Move " + label + " down"} onClick={() => { change("down") }}>↓</button>
+            <button class="rounded px-1 text-base text-on-surface-faint hover:text-danger"
+                ariaLabel={"Remove " + label} onClick={() => { change("remove") }}>✕</button>
+        </div>
+    )
+}
+
+func basisHint(basis: string) string {
+    if basis == "amortized" { return "Commitment fees spread across the days they cover." }
+    if basis == "blended" { return "Amortized, with commitment discounts shared evenly so every team pays the same rate." }
+    return "What the provider charged, on the day it charged it."
+}
+
+func CostFields(config: string, options: string, edit: (config: string) => void) {
+    period := jsonField(config,"costRange")
+    relative := jsonField(period,"kind") == "relative"
+    basis := jsonField(config,"costBasis")
+    available := jsonField(options,"costAvailable") == "true"
+    return (
+        <div class="mt-4 flex gap-4 shrink-0">
+            <div class="flex flex-col flex-1 min-w-0">
+                <EstimateLabel id="report-range" text="Accrued cost over" />
+                <select id="report-range" class={inputClass() + " w-full"} ariaLabel="Accrued cost over" value={relative ? jsonField(period,"preset") : "absolute"}
+                    onChange={(v: string) => {
+                        if v != "absolute" { edit(jsonSet(config,"costRange","{\"kind\":\"relative\",\"preset\":" + jsonQuote(v) + "}")) }
+                    }}>
+                    {jsonSubArray(options,"ranges").map((r) => (<option value={jsonField(r,"id")}>{jsonField(r,"label")}</option>))}
+                    {!relative ? (<option value="absolute">{jsonField(period,"from") + " to " + jsonField(period,"to")}</option>) : null}
+                </select>
+                <span class="mt-1 text-xs text-on-surface-faint whitespace-normal">Month to date and previous month are always calendar months.</span>
+            </div>
+            <div class="flex flex-col flex-1 min-w-0">
+                <EstimateLabel id="report-basis" text="Cost basis" />
+                <select id="report-basis" class={inputClass() + " w-full"} ariaLabel="Cost basis" title={basisHint(basis)} value={basis} disabled={!available}
+                    onChange={(v: string) => { edit(setText(config,"costBasis",v)) }}>
+                    {jsonSubArray(options,"bases").map((r) => (
+                        jsonField(r,"id") != "blended" || basis == "blended" ? (<option value={jsonField(r,"id")}>{jsonField(r,"label")}</option>) : null
+                    ))}
+                </select>
+                <span class="mt-1 text-xs text-on-surface-faint whitespace-normal">{available ? basisHint(basis) : "Needs access to cost data."}</span>
+            </div>
+        </div>
+    )
+}
+
+export func ReportColumns(instance: string, config: string, options: string, edit: (config: string) => void) {
+    var loaded = ""
+    var query = ""
+    var key = ""
+    if loaded != instance { loaded = instance; query = ""; key = "" }
+    groups := jsonSubArray(options,"groups")
+    columns := jsonField(config,"columns")
+    ids := jsonStrings(columns)
+    maximum := parseNumber(jsonField(jsonField(options,"limits"),"maxColumns"))
+    full := ids.length >= maximum
+    return (
+        <div class="flex flex-col shrink-0">
+            <span class="text-xs text-on-surface-faint mb-4 whitespace-normal">Add columns from the left; order them on the right. The first column links to the resource.</span>
+            <div class="flex gap-4">
+                <div class="flex flex-col min-w-0 flex-1">
+                    <EstimateLabel id="report-column-search" text="Available" />
+                    <input id="report-column-search" class={inputClass() + " w-full"} ariaLabel="Available" placeholder="Search columns" value={query} onInput={(v: string) => { query = v }} />
+                    <div class="mt-2 h-80 overflow-y-auto rounded-lg border border-border flex flex-col" id="report-available">
+                        {groups.map((group) => (
+                            <AvailableGroup group={group} query={toLower(trim(query))} columns={jsonArrayItems(columns)} full={full}
+                                add={(id: string) => { edit(jsonSet(config,"columns",addItem(columns,jsonQuote(id)))) }} />
+                        ))}
+                    </div>
+                    <div class="mt-2 flex gap-2">
+                        <input id="report-custom-tag" class={inputClass() + " flex-1 min-w-0"} ariaLabel="Tag key" placeholder="Another tag key"
+                            value={key} onInput={(v: string) => { key = v }} />
+                        <button class="shrink-0 rounded-lg border border-border px-3 text-sm text-on-surface-secondary hover:text-on-surface disabled:opacity-50"
+                            disabled={full || trim(key) == ""} onClick={() => {
+                                id := "tag:" + trim(key)
+                                if !hasChoice(jsonArrayItems(columns),id) { edit(jsonSet(config,"columns",addItem(columns,jsonQuote(id)))) }
+                                key = ""
+                            }}>Add</button>
+                    </div>
+                </div>
+                <div class="flex flex-col min-w-0 flex-1">
+                    <span class="text-xs font-medium text-on-surface-secondary mb-1">{"Shown (" + ids.length + " of " + maximum + ")"}</span>
+                    <div id="report-columns" class="flex flex-col h-80 overflow-y-auto rounded-lg border border-border">
+                        {indexed(ids).map((row) => (
+                            <ChosenColumn label={columnLabel(groups,row.data)} index={row.index} total={ids.length}
+                                change={(action: string) => {
+                                    next := action == "remove" ? replaceItem(columns,row.index,"") : swapColumns(columns,row.index,row.index + (action == "up" ? -1 : 1))
+                                    edit(jsonSet(config,"columns",next))
+                                }} />
+                        ))}
+                    </div>
+                </div>
+            </div>
+            <CostFields config={config} options={options} edit={edit} />
+        </div>
+    )
+}

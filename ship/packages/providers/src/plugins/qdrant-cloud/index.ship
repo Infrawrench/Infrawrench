@@ -1,0 +1,199 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { trim, join, startsWith, toLower } from "std/str"
+import { dict, sorted, compareText } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, Plugin, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { cloudRequest, cloudGetAll, endpointHost, isQdrantCloudHost } from "./api"
+import { createQdrantCloudClient } from "./client"
+import { parseQdrantStatusFeed } from "./status_feed"
+import { qdrantTerraformExport, mapQdrantTerraformResource } from "./terraform"
+import { qdrantRemediationCommands } from "./remediation"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+func clusterHostOptions(apiKey: string, caCert: string, http: HttpHostServices, accountId: string) Json {
+    res := cloudGetAll(
+        apiKey,
+        caCert,
+        http,
+        "/api/cluster/v1/accounts/" + pathEncode(accountId) + "/clusters",
+        "items"
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, options: [], error: res.text("error") }
+    }
+    byHost := dict<Json>()
+    var hostKeys: string[] = []
+    for c in res.rows("items") {
+        if c.text("deletedAt") != "" { continue }
+        st := c.get("state")
+        ep := st.kind() == "object" ? st.get("endpoint") : jsonValue(null)
+        written := ep.kind() == "object" ? ep.text("url") : ""
+        if written == "" { continue }
+        lower := toLower(written)
+        fullUrl := (startsWith(lower, "http://") || startsWith(lower, "https://")) ? written : "https://" + written
+        host := endpointHost(fullUrl)
+        if host == "" || isQdrantCloudHost(host) { continue }
+        cLabel := c.text("name") != "" ? c.text("name") : c.text("id")
+        if byHost.has(host) {
+            existing := byHost.getOr(host, Json { names: [] })
+            var names: string[] = []
+            for n in existing.rows("names") { names.push(n.asText()) }
+            names.push(cLabel)
+            byHost.put(host, Json { names })
+        } else {
+            hostKeys.push(host)
+            byHost.put(host, Json { names: [cLabel] })
+        }
+    }
+    orderedHosts := sorted(hostKeys, (a: string, b: string) => compareText(a, b))
+    var opts: Json[] = []
+    for h in orderedHosts {
+        entry := byHost.getOr(h, Json { names: [] })
+        var names: string[] = []
+        for n in entry.rows("names") { names.push(n.asText()) }
+        opts.push(Json { id: h, label: h, description: join(names, ", ") })
+    }
+    return Json { ok: true, options: opts, error: "" }
+}
+
+export func listQdrantCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "accountId" && fieldKey != "clusterHosts" {
+        return ClientReply.Ok(jsonValue([]))
+    }
+    key := trim(creds.text("apiKey"))
+    if key == "" {
+        return ClientReply.Err("Enter the Cloud Management Key first.", 0)
+    }
+    caCert := creds.text("caCert")
+    http := httpOf(services)
+    if fieldKey == "clusterHosts" {
+        accountId := trim(creds.text("accountId"))
+        if accountId == "" { return ClientReply.Err("Pick the Account first.", 0) }
+        res := clusterHostOptions(key, caCert, http, accountId)
+        if !res.flag("ok") {
+            return ClientReply.Err("Qdrant Cloud did not list clusters for this account: " + res.text("error"), 0)
+        }
+        return ClientReply.Ok(jsonValue(res.rows("options")))
+    }
+    res := cloudRequest(key, caCert, http, "GET", "/api/account/v1/accounts", Json {}, jsonValue(null))
+    if !res.flag("ok") {
+        return ClientReply.Err("Qdrant Cloud did not list accounts for this key: " + res.text("error"), res.num("status"))
+    }
+    body := res.get("body")
+    items := body.kind() == "object" ? body.rows("items") : []
+    var opts: Json[] = []
+    for a in items {
+        id := a.text("id")
+        name := a.text("name")
+        email := a.text("ownerEmail")
+        opts.push(Json {
+            id,
+            label: name != "" ? name : id,
+            description: email != "" ? email : id
+        })
+    }
+    ordered := sorted(opts, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+    return ClientReply.Ok(jsonValue(ordered))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(qdrantTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapQdrantTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createQdrantCloudClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => feedRows(parseQdrantStatusFeed(body)),
+        remediationCommands: (finding: Json) => qdrantRemediationCommands(finding),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listQdrantCredentialOptions(fieldKey, creds, HostServices {}),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { feedProblem } from "@infrawrench/ship-plugin-base"
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract, replyOk, replyJson } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "qdrant-cloud")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        check := validateManifest(p.manifest)
+        assert(check.flag("success"), "manifest validation should succeed")
+        assertEq(check.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func rejects_empty_credentials() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        match p.createClient(Json {}, mock.services) {
+            _client: PluginClient => fail("expected null client for empty credentials"),
+            _ => assert(true),
+        }
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            headers: Json { "content-type": "application/json" },
+            body: "{\"items\":[]}"
+        })
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":cluster_1",
+                    externalId: "cluster_1",
+                    resourceTypeId: firstTypeId,
+                    displayName: "vec-prod",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+
+        feedFn := p.parseStatusFeed
+        assert(feedFn != null, "expected parseStatusFeed")
+        if feedFn != null {
+            assert(feedProblem(feedFn("")) != "")
+        }
+    }
+}

@@ -23,31 +23,12 @@ import { Context, Effect, Layer } from "effect";
 import { errorMessage } from "../shared/rpc/errors";
 import { SshError, type SshShellConfig } from "../shared/rpc/groups/ssh-common";
 import { acquireSshChain } from "./ssh-shell";
-import { ONEPASSWORD_SENTINEL, PAGEANT_SENTINEL } from "./ssh-agent";
-import { get1PasswordAgentPath } from "./onepassword-agent";
+import { withAgentOverride, runVerifiedCommand } from "./ssh-exec";
 import {
   ensureHostKeyCacheLoaded,
   verifyOrPinHostKeyInteractive,
   HostKeyMismatchError,
 } from "./ssh-host-keys";
-
-function withAgentOverride(opts: ConnectConfig): ConnectConfig {
-  if (opts.privateKey === PAGEANT_SENTINEL) {
-    const { privateKey: _ignored, ...rest } = opts;
-    return { ...rest, agent: "pageant" };
-  }
-  if (opts.privateKey === ONEPASSWORD_SENTINEL) {
-    const sock = get1PasswordAgentPath();
-    if (!sock) {
-      throw new Error(
-        "1Password SSH agent was selected but the agent socket could not be found. Enable the SSH agent in 1Password's Developer settings.",
-      );
-    }
-    const { privateKey: _ignored, ...rest } = opts;
-    return { ...rest, agent: sock };
-  }
-  return opts;
-}
 
 /**
  * Wrap a ConnectConfig so its host-key verifier consults the desktop TOFU
@@ -191,45 +172,19 @@ export async function sshExecCommand(
   command: string,
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   await ensureHostKeyCacheLoaded();
-  return new Promise((resolve, reject) => {
-    const client = new SshClient();
-    const hostKeyErrorRef = { value: null as HostKeyMismatchError | null };
-    client.once("ready", () => {
-      client.exec(command, (err, channel) => {
-        if (err) {
-          client.end();
-          reject(err);
-          return;
-        }
-        let stdout = "";
-        let stderr = "";
-        channel.on("data", (data: Buffer) => {
-          stdout += data.toString();
-        });
-        channel.stderr.on("data", (data: Buffer) => {
-          stderr += data.toString();
-        });
-        channel.on("close", (code: number) => {
-          client.end();
-          resolve({ stdout, stderr, code: code ?? 0 });
-        });
-      });
-    });
-    client.once("error", (err) => {
-      if (hostKeyErrorRef.value) {
-        reject(hostKeyErrorRef.value);
-        return;
-      }
-      reject(new Error(`SSH connection failed: ${err.message}`));
-    });
-    const baseOpts: ConnectConfig = {
+  return runVerifiedCommand(
+    {
       host: config.sshHost,
       port: config.sshPort,
       username: config.sshUser,
       privateKey: config.privateKey,
-    };
-    client.connect(withHostKeyVerifier(withAgentOverride(baseOpts), hostKeyErrorRef));
-  });
+    },
+    command,
+    async (key) => {
+      const result = await verifyOrPinHostKeyInteractive(config.sshHost, config.sshPort, key);
+      if (!result.ok) throw result.error;
+    },
+  );
 }
 
 // --- workflow SSH (binary-safe exec + streaming + reachability probe) -------

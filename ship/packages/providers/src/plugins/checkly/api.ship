@@ -1,0 +1,223 @@
+import { jsonValue, readJson } from "std/json"
+import { contains, indexOf, join, len, substring } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func checklyBaseUrl() string {
+    return "https://api.checklyhq.com"
+}
+
+export func checklyVendor() string {
+    return "Checkly"
+}
+
+export func checklyConfig(apiKey: string, accountId: string, caCert: string) Json {
+    var headers = Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + apiKey
+    }
+    if accountId != "" {
+        headers = headers.set("X-Checkly-Account", jsonValue(accountId))
+    }
+    return Json {
+        vendor: checklyVendor(),
+        baseUrl: checklyBaseUrl(),
+        headers,
+        caCert
+    }
+}
+
+func stringifyScalar(val: Json) string {
+    k := val.kind()
+    if k == "number" { return "" + val.asNum() }
+    if k == "boolean" { return val.asBool() ? "true" : "false" }
+    return val.asText()
+}
+
+// Checkly query serializer: drops undefined/null/empty strings, joins arrays with commas.
+export func appendChecklyQuery(path: string, query: Json) string {
+    if query.kind() != "object" { return path }
+    var parts: string[] = []
+    for key in query.keys() {
+        val := query.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "array" {
+            var elems: string[] = []
+            for item in val.list() {
+                elems.push(stringifyScalar(item))
+            }
+            joined := join(elems, ",")
+            parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(joined))
+        } else {
+            s := stringifyScalar(val)
+            if s == "" { continue }
+            parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(s))
+        }
+    }
+    if parts.length == 0 { return path }
+    sep := contains(path, "?") ? "&" : "?"
+    return path + sep + join(parts, "&")
+}
+
+func extractChecklyErrorMessage(fullError: string, path: string, status: number) string {
+    marker := "for " + path + ": "
+    idx := indexOf(fullError, marker)
+    if idx < 0 { return fullError }
+    rawBody := substring(fullError, idx + len(marker), len(fullError))
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        if parsed.text("message") != "" {
+            return "Checkly API error " + status + " for " + path + ": " + parsed.text("message")
+        }
+        if parsed.text("error") != "" {
+            return "Checkly API error " + status + " for " + path + ": " + parsed.text("error")
+        }
+    }
+    return fullError
+}
+
+export func checklyRequest(cfg: Json, http: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    fullPath := appendChecklyQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: checklyVendor(),
+        url: cfg.text("baseUrl") + fullPath,
+        errorPath: path,
+        method,
+        headers: cfg.get("headers"),
+        body: encodedBody,
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, http)
+    if !res.flag("ok") {
+        status := res.num("status")
+        msg := extractChecklyErrorMessage(res.text("error"), path, status)
+        return Json { ok: false, status, error: msg }
+    }
+    return res
+}
+
+export func checklyGet(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return checklyRequest(cfg, http, "GET", path, query, jsonValue(null))
+}
+
+export func checklyPost(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return checklyRequest(cfg, http, "POST", path, query, body)
+}
+
+export func checklyPut(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return checklyRequest(cfg, http, "PUT", path, query, body)
+}
+
+export func checklyDelete(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return checklyRequest(cfg, http, "DELETE", path, query, jsonValue(null))
+}
+
+func truncatedMessage(path: string, itemCount: number, maxPages: number) string {
+    pageWord := maxPages == 1 ? " page" : " pages"
+    itemWord := itemCount == 1 ? " item" : " items"
+    return "Checkly: " + path + " has more than Infrawrench reads. It stopped at " + maxPages + pageWord + " (" + itemCount + itemWord + "), and a partial list would read the rest as deleted, so this one was not used."
+}
+
+// 1-based page / limit pagination for top-level JSON array lists.
+export func checklyGetAllPaged(cfg: Json, http: HttpHostServices, path: string, query: Json, isPartial: bool) Json {
+    pageSize := 100
+    maxPages := 100
+    var all: Json[] = []
+    var page = 1
+    for page <= maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("page", jsonValue(page))
+        q = q.set("limit", jsonValue(pageSize))
+        res := checklyGet(cfg, http, path, q)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        checked := requireListPage(res.get("body"), checklyVendor(), path, "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], incomplete: true, error: checked.text("error") }
+        }
+        rows := checked.rows("items")
+        for row in rows { all.push(row) }
+        if rows.length < pageSize {
+            return Json { ok: true, items: all }
+        }
+        page = page + 1
+    }
+    if isPartial {
+        return Json { ok: true, items: all, truncated: true }
+    }
+    return Json {
+        ok: false,
+        status: 0,
+        items: [],
+        truncated: true,
+        incomplete: true,
+        path,
+        count: all.length,
+        maxPages,
+        error: truncatedMessage(path, all.length, maxPages)
+    }
+}
+
+// Cursor pagination with nextId / limit and continueOnEmptyPage: true.
+export func checklyGetAllCursor(
+    cfg: Json,
+    http: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    pageSize: number,
+    maxPages: number,
+    isPartial: bool,
+    missingListIsEmpty: bool
+) Json {
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    for pages < maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        if cursor != "" { q = q.set("nextId", jsonValue(cursor)) }
+        if pageSize > 0 { q = q.set("limit", jsonValue(pageSize)) }
+        res := checklyGet(cfg, http, path, q)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        var rows: Json[] = []
+        if missingListIsEmpty && body.kind() == "object" && !body.get(listKey).exists() {
+            rows = []
+        } else {
+            checked := requireListPage(body, checklyVendor(), path, listKey)
+            if !checked.flag("ok") {
+                return Json { ok: false, status: 0, items: [], incomplete: true, error: checked.text("error") }
+            }
+            rows = checked.rows("items")
+        }
+        for row in rows { all.push(row) }
+        nextVal := body.get("nextId")
+        nextCursor := nextVal.present() && nextVal.kind() == "string" ? nextVal.asText() : ""
+        if nextCursor == "" || nextCursor == cursor {
+            return Json { ok: true, items: all }
+        }
+        cursor = nextCursor
+        pages = pages + 1
+    }
+    if isPartial {
+        return Json { ok: true, items: all, truncated: true }
+    }
+    return Json {
+        ok: false,
+        status: 0,
+        items: [],
+        truncated: true,
+        incomplete: true,
+        path,
+        count: all.length,
+        maxPages,
+        error: truncatedMessage(path, all.length, maxPages)
+    }
+}

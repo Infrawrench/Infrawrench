@@ -1,0 +1,571 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, len, substring, contains, indexOf, toLower, replace } from "std/str"
+import { round, finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { sorted, compareText, includes } from "std/collections"
+
+export func pluginId() string {
+    return "runpod"
+}
+
+export func sshProxyHost() string {
+    return "ssh.runpod.io"
+}
+
+export func makeInstance(opts: Json) Json {
+    nowIso := isoFromMillis(now())
+    accountId := opts.text("accountId")
+    typeId := opts.text("typeId")
+    externalId := opts.text("externalId")
+    displayName := opts.text("displayName")
+    createdAt := opts.text("createdAt") != "" ? opts.text("createdAt") : nowIso
+    outputs := opts.get("outputs").kind() == "object" ? opts.get("outputs") : Json {}
+    fields := opts.get("fields").kind() == "object" ? opts.get("fields") : Json {}
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId,
+        createdAt,
+        updatedAt: nowIso,
+        lastSyncedAt: nowIso
+    }
+}
+
+// Bare externalId of a host resource id (acct:type:ext -> ext).
+export func externalOf(resourceId: string) string {
+    if !contains(resourceId, ":") { return resourceId }
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return resourceId }
+    var tail: string[] = []
+    var i = 2
+    for i < parts.length {
+        tail.push(parts[i])
+        i = i + 1
+    }
+    return join(tail, ":")
+}
+
+export func splitList(value: string) string[] {
+    if value == "" { return [] }
+    normalized := replace(replace(value, "\r\n", "\n"), "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func joinStrings(values: string[]) string {
+    var out: string[] = []
+    for v in values {
+        if v != "" { out.push(v) }
+    }
+    return join(out, ", ")
+}
+
+func joinJsonStrings(arr: Json) string {
+    if arr.kind() != "array" { return "" }
+    var out: string[] = []
+    for item in arr.list() {
+        if item.kind() == "string" && item.asText() != "" {
+            out.push(item.asText())
+        }
+    }
+    return join(out, ", ")
+}
+
+export func podStatus(status: string) string {
+    if status == "RUNNING" { return "running" }
+    if status == "PROVISIONING" || status == "STARTING" { return "starting" }
+    if status == "EXITED" { return "stopped" }
+    if status == "ERROR" { return "error" }
+    if status == "TERMINATED" { return "terminated" }
+    return "unknown"
+}
+
+export func firstHttpPort(ports: Json) string {
+    if ports.kind() != "array" { return "" }
+    for item in ports.list() {
+        raw := item.asText()
+        slash := indexOf(raw, "/")
+        if slash <= 0 { continue }
+        port := trim(substring(raw, 0, slash))
+        proto := toLower(trim(substring(raw, slash + 1, len(raw))))
+        if port != "" && proto == "http" { return port }
+    }
+    return ""
+}
+
+func avgNums(vals: number[]) Json {
+    if vals.length == 0 { return jsonValue(null) }
+    var total = 0
+    for v in vals { total = total + v }
+    return jsonValue(round((total / vals.length) * 10) / 10)
+}
+
+func podLive(pod: Json, extras: Json) Json {
+    restRt := pod.get("runtime")
+    gqlRt := extras.kind() == "object" ? extras.get("runtime") : jsonValue(null)
+    sshObj := pod.get("ssh")
+    direct := sshObj.kind() == "object" ? sshObj.get("direct") : jsonValue(null)
+
+    var gpuUtils: number[] = []
+    var gpuMems: number[] = []
+    if restRt.kind() == "object" && restRt.get("gpus").kind() == "array" {
+        for g in restRt.rows("gpus") {
+            if g.get("util").kind() == "number" && finite(g.num("util")) { gpuUtils.push(g.num("util")) }
+            if g.get("memoryUtil").kind() == "number" && finite(g.num("memoryUtil")) { gpuMems.push(g.num("memoryUtil")) }
+        }
+    } else if gqlRt.kind() == "object" && gqlRt.get("gpus").kind() == "array" {
+        for g in gqlRt.rows("gpus") {
+            if g.get("gpuUtilPercent").kind() == "number" && finite(g.num("gpuUtilPercent")) { gpuUtils.push(g.num("gpuUtilPercent")) }
+            if g.get("memoryUtilPercent").kind() == "number" && finite(g.num("memoryUtilPercent")) { gpuMems.push(g.num("memoryUtilPercent")) }
+        }
+    }
+
+    var restSshIp = ""
+    var restSshPort = 0
+    var restIp = ""
+    if restRt.kind() == "object" {
+        for p in restRt.rows("ports") {
+            pIp := p.text("ip")
+            hasPub := p.get("public").kind() == "number"
+            if restIp == "" && hasPub && pIp != "" { restIp = pIp }
+            if restSshIp == "" && p.num("private") == 22 && hasPub && pIp != "" {
+                restSshIp = pIp
+                restSshPort = p.num("public")
+            }
+        }
+    }
+
+    var gqlSshIp = ""
+    var gqlSshPort = 0
+    var gqlIp = ""
+    if gqlRt.kind() == "object" {
+        for p in gqlRt.rows("ports") {
+            pIp := p.text("ip")
+            isPub := p.flag("isIpPublic")
+            if gqlIp == "" && isPub && pIp != "" { gqlIp = pIp }
+            if gqlSshIp == "" && p.num("privatePort") == 22 && p.num("publicPort") > 0 && isPub && pIp != "" {
+                gqlSshIp = pIp
+                gqlSshPort = p.num("publicPort")
+            }
+        }
+    }
+
+    sshIp := restSshIp != "" ? restSshIp : gqlSshIp
+    sshPort := restSshIp != "" ? restSshPort : gqlSshPort
+    directHost := direct.kind() == "object" ? direct.text("host") : ""
+    publicIp := directHost != "" ? directHost : (restIp != "" ? restIp : gqlIp)
+    directCmd := direct.kind() == "object" ? direct.text("command") : ""
+    directSsh := directCmd != "" ? directCmd : (sshIp != "" && sshPort > 0 ? "ssh root@" + sshIp + " -p " + sshPort : "")
+
+    var cpuVal = jsonValue(null)
+    if restRt.kind() == "object" && restRt.get("cpu").kind() == "object" && restRt.get("cpu").get("util").kind() == "number" {
+        cpuVal = restRt.get("cpu").get("util")
+    } else if gqlRt.kind() == "object" && gqlRt.get("container").kind() == "object" && gqlRt.get("container").get("cpuPercent").kind() == "number" {
+        cpuVal = gqlRt.get("container").get("cpuPercent")
+    }
+
+    var memVal = jsonValue(null)
+    if restRt.kind() == "object" && restRt.get("memory").kind() == "object" && restRt.get("memory").get("util").kind() == "number" {
+        memVal = restRt.get("memory").get("util")
+    } else if gqlRt.kind() == "object" && gqlRt.get("container").kind() == "object" && gqlRt.get("container").get("memoryPercent").kind() == "number" {
+        memVal = gqlRt.get("container").get("memoryPercent")
+    }
+
+    var uptimeVal = jsonValue(null)
+    if restRt.kind() == "object" && restRt.get("uptime").kind() == "number" {
+        uptimeVal = restRt.get("uptime")
+    } else if gqlRt.kind() == "object" && gqlRt.get("uptimeInSeconds").kind() == "number" {
+        uptimeVal = gqlRt.get("uptimeInSeconds")
+    }
+
+    return Json {
+        gpuUtil: avgNums(gpuUtils),
+        gpuMem: avgNums(gpuMems),
+        cpu: cpuVal,
+        memory: memVal,
+        uptime: uptimeVal,
+        publicIp,
+        directSsh
+    }
+}
+
+export func mapPod(pod: Json, accountId: string, extras: Json) Json {
+    machine := extras.kind() == "object" ? extras.get("machine") : jsonValue(null)
+    mounts := pod.get("mounts")
+    persistent := mounts.kind() == "object" ? mounts.get("persistent") : jsonValue(null)
+    var network: Json[] = []
+    if mounts.kind() == "object" { network = mounts.rows("network") }
+    sshObj := pod.get("ssh")
+    proxy := sshObj.kind() == "object" ? sshObj.get("proxy") : jsonValue(null)
+    gpuObj := pod.get("gpu")
+    cpuObj := pod.get("cpu")
+
+    hasGpu := gpuObj.kind() == "object"
+    gpuCount := hasGpu ? gpuObj.num("count") : 0
+    sshUser := proxy.kind() == "object" ? proxy.text("username") : ""
+    sshHost := proxy.kind() == "object" && proxy.text("host") != "" ? proxy.text("host") : sshProxyHost()
+    httpPort := firstHttpPort(pod.get("ports"))
+    live := podLive(pod, extras)
+
+    mStart := machine.kind() == "object" ? machine.text("maintenanceStart") : ""
+    mEnd := machine.kind() == "object" ? machine.text("maintenanceEnd") : ""
+    mNote := machine.kind() == "object" ? machine.text("maintenanceNote") : ""
+    maintenance := mStart != "" && mEnd != "" ? mStart + " to " + mEnd + (mNote != "" ? ": " + mNote : "") : ""
+
+    cloudRaw := pod.text("cloud")
+    cloudType := cloudRaw == "" ? "" : (cloudRaw == "SECURE" ? "Secure Cloud" : "Community Cloud")
+
+    machineGpuName := machine.kind() == "object" ? machine.text("gpuDisplayName") : ""
+    gpuTypeId := hasGpu ? gpuObj.text("id") : ""
+    gpuType := machineGpuName != "" ? machineGpuName : gpuTypeId
+
+    vcpus := hasGpu && gpuObj.get("vcpuCount").kind() == "number" ? gpuObj.num("vcpuCount") : (cpuObj.kind() == "object" ? cpuObj.num("vcpuCount") : 0)
+    memoryGb := hasGpu && gpuObj.get("memory").kind() == "number" ? gpuObj.num("memory") : (cpuObj.kind() == "object" ? cpuObj.num("memory") : 0)
+
+    volumeMountPath := persistent.kind() == "object" && persistent.text("path") != "" ? persistent.text("path") : (network.length > 0 ? network[0].text("path") : "")
+    networkVolumeId := network.length > 0 ? network[0].text("volumeId") : ""
+    var addlVols: string[] = []
+    var idx = 1
+    for idx < network.length {
+        vid := network[idx].text("volumeId")
+        if vid != "" { addlVols.push(vid) }
+        idx = idx + 1
+    }
+
+    envObj := pod.get("env")
+    envKeys := envObj.kind() == "object" ? join(sorted(envObj.keys(), (a: string, b: string) => compareText(a, b)), ", ") : ""
+
+    costPerHr := pod.get("cost").kind() == "number" ? pod.num("cost") : 0
+    adjustedCostPerHr := extras.kind() == "object" && extras.get("adjustedCostPerHr").kind() == "number" ? extras.num("adjustedCostPerHr") : costPerHr
+
+    var fields = Json {
+        name: pod.text("name"),
+        status: podStatus(pod.text("status")),
+        region: pod.text("dataCenterId"),
+        location: machine.kind() == "object" ? machine.text("location") : "",
+        cloudType,
+        computeType: hasGpu ? "GPU" : "CPU",
+        gpuType,
+        gpuTypeId,
+        gpuCount,
+        cpuFlavorId: cpuObj.kind() == "object" ? cpuObj.text("id") : "",
+        vcpus,
+        memoryGb,
+        imageName: pod.text("image"),
+        containerDiskGb: pod.get("disk").kind() == "number" ? pod.num("disk") : 0,
+        volumeGb: persistent.kind() == "object" && persistent.get("size").kind() == "number" ? persistent.num("size") : 0,
+        volumeMountPath,
+        ports: joinJsonStrings(pod.get("ports")),
+        locked: pod.flag("locked"),
+        envKeys,
+        costPerHr,
+        adjustedCostPerHr,
+        templateId: pod.text("template"),
+        networkVolumeId,
+        additionalNetworkVolumes: join(addlVols, ", "),
+        containerRegistryAuthId: pod.text("registry"),
+        sshUser,
+        maintenance,
+        lastStatusChange: extras.kind() == "object" ? extras.text("lastStatusChange") : "",
+        lastStartedAt: pod.text("startedAt")
+    }
+    if live.get("gpuUtil").kind() == "number" { fields = fields.set("gpuUtilPercent", live.get("gpuUtil")) }
+    if live.get("gpuMem").kind() == "number" { fields = fields.set("gpuMemoryUtilPercent", live.get("gpuMem")) }
+    if live.get("cpu").kind() == "number" { fields = fields.set("cpuPercent", live.get("cpu")) }
+    if live.get("memory").kind() == "number" { fields = fields.set("memoryPercent", live.get("memory")) }
+    if live.get("uptime").kind() == "number" { fields = fields.set("uptimeSeconds", live.get("uptime")) }
+
+    proxyCmd := proxy.kind() == "object" ? proxy.text("command") : ""
+    sshCommand := proxyCmd != "" ? proxyCmd : (sshUser != "" ? "ssh " + sshUser + "@" + sshHost : "")
+    podId := pod.text("id")
+    var opts = Json {
+        accountId,
+        typeId: "pod",
+        externalId: podId,
+        displayName: pod.text("name") != "" ? pod.text("name") : podId,
+        fields,
+        outputs: Json {
+            publicIp: live.text("publicIp"),
+            sshCommand,
+            directSshCommand: live.text("directSsh"),
+            sshProxyHost: sshUser != "" ? sshHost : "",
+            httpProxyUrl: httpPort != "" ? "https://" + podId + "-" + httpPort + ".proxy.runpod.net" : ""
+        }
+    }
+    if pod.text("createdAt") != "" { opts = opts.set("createdAt", jsonValue(pod.text("createdAt"))) }
+    return makeInstance(opts)
+}
+
+export func endpointUrls(ep: Json) Json {
+    epId := ep.text("id")
+    reported := ep.get("requestUrls")
+    if ep.text("type") == "LOAD_BALANCER" {
+        lbUrl := reported.kind() == "object" && reported.text("base") != "" ? reported.text("base") : "https://" + epId + ".api.runpod.ai"
+        return Json {
+            loadBalancerUrl: lbUrl,
+            endpointId: epId
+        }
+    }
+    base := "https://api.runpod.ai/v2/" + epId
+    runUrl := reported.kind() == "object" && reported.text("run") != "" ? reported.text("run") : base + "/run"
+    runSyncUrl := reported.kind() == "object" && reported.text("runSync") != "" ? reported.text("runSync") : base + "/runsync"
+    return Json {
+        runUrl,
+        runSyncUrl,
+        openAiBaseUrl: base + "/openai/v1",
+        endpointId: epId
+    }
+}
+
+func typesInPools(gpu: Json, catalog: Json[]) string[] {
+    if gpu.kind() != "object" || catalog.length == 0 { return [] }
+    var pools: string[] = []
+    for p in gpu.rows("pools") {
+        if p.kind() == "string" && p.asText() != "" { pools.push(p.asText()) }
+    }
+    if pools.length == 0 { return [] }
+    var excluded: string[] = []
+    for ex in gpu.rows("excludedTypes") {
+        t := trim(ex.asText())
+        if t != "" { excluded.push(t) }
+    }
+    var out: string[] = []
+    for g in catalog {
+        pool := g.text("pool")
+        gid := g.text("id")
+        if pool != "" && includes(pools, pool) && !includes(excluded, gid) {
+            out.push(gid)
+        }
+    }
+    return out
+}
+
+export func scalingValue(scaling: Json) number {
+    if scaling.kind() != "object" { return 0 }
+    if scaling.text("type") == "QUEUE_DELAY" {
+        return scaling.num("queueDelay")
+    }
+    return scaling.num("requestCount")
+}
+
+export func mapEndpoint(ep: Json, accountId: string, health: Json, gpuCatalog: Json[]) Json {
+    epId := ep.text("id")
+    scaling := ep.get("scaling")
+    gpuObj := ep.get("gpu")
+    cpuList := ep.rows("cpu")
+    workers := ep.get("workers")
+    dcs := ep.rows("dataCenterIds")
+    mounts := ep.get("mounts")
+    var mountNet: Json[] = []
+    if mounts.kind() == "object" { mountNet = mounts.rows("network") }
+    netVols := ep.rows("networkVolumes")
+
+    var cpuCfgs: string[] = []
+    for c in cpuList {
+        cpuCfgs.push(c.text("id") + ":" + c.num("vcpuCount"))
+    }
+    region := dcs.length == 1 ? dcs[0].asText() : ""
+    netVolId := mountNet.length > 0 && mountNet[0].text("volumeId") != "" ? mountNet[0].text("volumeId") : (netVols.length > 0 ? netVols[0].asText() : "")
+
+    var fields = Json {
+        name: ep.text("name"),
+        endpointType: ep.text("type"),
+        computeType: cpuList.length > 0 ? "CPU" : "GPU",
+        imageName: ep.text("image"),
+        gpuPools: gpuObj.kind() == "object" ? joinJsonStrings(gpuObj.get("pools")) : "",
+        gpuTypeIds: join(typesInPools(gpuObj, gpuCatalog), ", "),
+        gpuCount: gpuObj.kind() == "object" ? gpuObj.num("count") : 0,
+        cpuConfigs: join(cpuCfgs, ", "),
+        workersMin: workers.kind() == "object" ? workers.num("min") : 0,
+        workersMax: workers.kind() == "object" ? workers.num("max") : 0,
+        idleTimeout: workers.kind() == "object" ? workers.num("idleTimeout") : 0,
+        scalerType: scaling.kind() == "object" ? scaling.text("type") : "",
+        scalerValue: scalingValue(scaling),
+        executionTimeoutMs: ep.num("timeout"),
+        flashboot: ep.text("flashboot") != "" ? ep.text("flashboot") : "OFF",
+        dataCenters: joinJsonStrings(ep.get("dataCenterIds")),
+        region,
+        networkVolumeId: netVolId,
+        createdAt: ep.text("createdAt")
+    }
+
+    if health.kind() == "object" {
+        jobs := health.get("jobs")
+        if jobs.kind() == "object" {
+            fields = fields.set("jobsInQueue", jsonValue(jobs.num("inQueue")))
+            fields = fields.set("jobsInProgress", jsonValue(jobs.num("inProgress")))
+            fields = fields.set("jobsCompleted", jsonValue(jobs.num("completed")))
+            fields = fields.set("jobsFailed", jsonValue(jobs.num("failed")))
+        }
+        hWorkers := health.get("workers")
+        if hWorkers.kind() == "object" {
+            fields = fields.set("workersRunning", jsonValue(hWorkers.num("running")))
+            fields = fields.set("workersIdle", jsonValue(hWorkers.num("idle")))
+            if hWorkers.get("throttled").kind() == "number" {
+                fields = fields.set("workersThrottled", hWorkers.get("throttled"))
+            }
+            if hWorkers.get("unhealthy").kind() == "number" {
+                fields = fields.set("workersUnhealthy", hWorkers.get("unhealthy"))
+            }
+        }
+    }
+
+    var opts = Json {
+        accountId,
+        typeId: "serverless-endpoint",
+        externalId: epId,
+        displayName: ep.text("name") != "" ? ep.text("name") : epId,
+        fields,
+        outputs: endpointUrls(ep)
+    }
+    if ep.text("createdAt") != "" { opts = opts.set("createdAt", jsonValue(ep.text("createdAt"))) }
+    return makeInstance(opts)
+}
+
+export func startCommandOf(tmpl: Json) string {
+    entrypoint := tmpl.rows("entrypoint")
+    cmd := tmpl.rows("cmd")
+    if entrypoint.length == 0 && cmd.length == 3 && cmd[0].asText() == "bash" && cmd[1].asText() == "-c" {
+        return cmd[2].asText()
+    }
+    return tmpl.text("args")
+}
+
+export func mapTemplate(tmpl: Json, accountId: string, extras: Json) Json {
+    tId := tmpl.text("id")
+    mounts := tmpl.get("mounts")
+    persistent := mounts.kind() == "object" ? mounts.get("persistent") : jsonValue(null)
+    envObj := tmpl.get("env")
+    envKeys := envObj.kind() == "object" ? join(sorted(envObj.keys(), (a: string, b: string) => compareText(a, b)), ", ") : ""
+    return makeInstance(Json {
+        accountId,
+        typeId: "template",
+        externalId: tId,
+        displayName: tmpl.text("name") != "" ? tmpl.text("name") : tId,
+        fields: Json {
+            name: tmpl.text("name"),
+            imageName: tmpl.text("image"),
+            isServerless: tmpl.flag("serverless"),
+            category: tmpl.text("category"),
+            containerDiskGb: tmpl.num("disk"),
+            volumeGb: persistent.kind() == "object" ? persistent.num("size") : 0,
+            volumeMountPath: persistent.kind() == "object" ? persistent.text("path") : "",
+            ports: joinJsonStrings(tmpl.get("ports")),
+            startCommand: startCommandOf(tmpl),
+            envKeys,
+            containerRegistryAuthId: tmpl.text("registry"),
+            isPublic: tmpl.flag("public"),
+            readme: extras.kind() == "object" ? extras.text("readme") : "",
+            earned: extras.kind() == "object" ? extras.num("earned") : 0
+        }
+    })
+}
+
+export func mapNetworkVolume(vol: Json, accountId: string, users: Json, hasUsers: bool) Json {
+    vId := vol.text("id")
+    var fields = Json {
+        name: vol.text("name"),
+        sizeGb: vol.num("size"),
+        region: vol.text("dataCenter"),
+        storageType: vol.text("type")
+    }
+    if hasUsers {
+        attached := users.kind() == "object" ? joinJsonStrings(users.get(vId)) : ""
+        fields = fields.set("attachedTo", jsonValue(attached))
+    }
+    return makeInstance(Json {
+        accountId,
+        typeId: "network-volume",
+        externalId: vId,
+        displayName: vol.text("name") != "" ? vol.text("name") : vId,
+        fields
+    })
+}
+
+export func mapRegistryAuth(auth: Json, accountId: string) Json {
+    aId := auth.text("id")
+    return makeInstance(Json {
+        accountId,
+        typeId: "container-registry-auth",
+        externalId: aId,
+        displayName: auth.text("name") != "" ? auth.text("name") : aId,
+        fields: Json { name: auth.text("name") }
+    })
+}
+
+export func mapSshKey(key: Json, fingerprint: string, externalId: string, accountId: string) Json {
+    comment := key.text("comment")
+    kType := key.text("type")
+    fpShort := len(fingerprint) > 19 ? substring(fingerprint, 7, 19) : (len(fingerprint) > 7 ? substring(fingerprint, 7, len(fingerprint)) : fingerprint)
+    name := comment != "" ? comment : kType + " " + fpShort
+    return makeInstance(Json {
+        accountId,
+        typeId: "ssh-key",
+        externalId,
+        displayName: name,
+        fields: Json {
+            name,
+            keyType: kType,
+            fingerprint,
+            publicKey: key.text("line")
+        }
+    })
+}
+
+// Which pods and endpoints mount each network volume. Returns Json map volumeId -> string[].
+export func volumeUsers(pods: Json[], endpoints: Json[]) Json {
+    var users = Json {}
+    for p in pods {
+        if p.text("status") == "TERMINATED" { continue }
+        pid := p.text("id")
+        mounts := p.get("mounts")
+        if mounts.kind() != "object" { continue }
+        for m in mounts.rows("network") {
+            vid := m.text("volumeId")
+            if vid == "" { continue }
+            var current: string[] = []
+            for item in users.rows(vid) { current.push(item.asText()) }
+            if !includes(current, pid) {
+                current.push(pid)
+                users = users.set(vid, jsonValue(current))
+            }
+        }
+    }
+    for ep in endpoints {
+        eid := ep.text("id")
+        mounts := ep.get("mounts")
+        if mounts.kind() == "object" {
+            for m in mounts.rows("network") {
+                vid := m.text("volumeId")
+                if vid == "" { continue }
+                var current: string[] = []
+                for item in users.rows(vid) { current.push(item.asText()) }
+                if !includes(current, eid) {
+                    current.push(eid)
+                    users = users.set(vid, jsonValue(current))
+                }
+            }
+        }
+        for v in ep.rows("networkVolumes") {
+            vid := v.asText()
+            if vid == "" { continue }
+            var current: string[] = []
+            for item in users.rows(vid) { current.push(item.asText()) }
+            if !includes(current, eid) {
+                current.push(eid)
+                users = users.set(vid, jsonValue(current))
+            }
+        }
+    }
+    return users
+}

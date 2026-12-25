@@ -1,0 +1,588 @@
+import { split, join, len, substring, replace } from "std/str"
+import { round, pow, finite } from "std/math"
+import { nowIso } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { sorted, slice } from "std/collections"
+import { jsonValue } from "std/json"
+import { appBase } from "./api"
+
+export func pluginId() string {
+    return "circleci"
+}
+
+export func roundDigits(n: number, digits: number) number {
+    factor := pow(10, digits)
+    return round(n * factor) / factor
+}
+
+export func pct(val: Json) Json {
+    if val.kind() != "number" || !finite(val.asNum()) {
+        return jsonValue(null)
+    }
+    return jsonValue(roundDigits(val.asNum() * 100, 1))
+}
+
+export func toUsd(val: Json, pricePerCredit: number) Json {
+    if val.kind() != "number" || !finite(val.asNum()) {
+        return jsonValue(null)
+    }
+    return jsonValue(roundDigits(val.asNum() * pricePerCredit, 2))
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    nowStr := nowIso()
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() { continue }
+            vk := v.kind()
+            if vk == "string" && v.asText() == "" { continue }
+            if vk == "number" && !finite(v.asNum()) { continue }
+            if vk == "string" || vk == "number" || vk == "boolean" {
+                clean = clean.set(k, v)
+            }
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.get(k)
+            if v.kind() == "string" && v.asText() != "" {
+                resolved = resolved.set(k, v)
+            }
+        }
+    }
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+export func splitScoped(id: string) Json {
+    parts := split(id, "/")
+    projectParts := slice(parts, 0, 3)
+    restParts := parts.length > 3 ? slice(parts, 3, parts.length) : []
+    return Json {
+        projectSlug: join(projectParts, "/"),
+        rest: join(restParts, "/")
+    }
+}
+
+export func appSlug(slug: string) string {
+    parts := split(slug, "/")
+    if parts.length == 0 { return "" }
+    vcs := parts[0]
+    provider := vcs == "gh" ? "github" : vcs == "bb" ? "bitbucket" : vcs
+    var out: string[] = [provider]
+    var i = 1
+    for i < parts.length {
+        out.push(parts[i])
+        i = i + 1
+    }
+    return join(out, "/")
+}
+
+export func projectUrl(slug: string) string {
+    return appBase() + "/pipelines/" + appSlug(slug)
+}
+
+export func orgUrl(orgSlug: string) string {
+    return appBase() + "/pipelines/" + appSlug(orgSlug)
+}
+
+export func pipelineUrl(slug: string, numVal: number) string {
+    return appBase() + "/pipelines/" + appSlug(slug) + "/" + numVal
+}
+
+export func workflowUrl(slug: string, pipelineNumber: number, workflowId: string) string {
+    return appBase() + "/pipelines/" + appSlug(slug) + "/" + pipelineNumber + "/workflows/" + workflowId
+}
+
+export func insightsUrl(slug: string, workflow: string) string {
+    suffix := workflow != "" ? "/workflows/" + encodeUrlComponent(workflow) + "/overview" : ""
+    return appBase() + "/insights/" + appSlug(slug) + suffix
+}
+
+func numListToText(items: Json[]) string {
+    var parts: string[] = []
+    for item in items {
+        parts.push(item.asText())
+    }
+    return join(parts, ",")
+}
+
+func strListToText(items: Json[], sep: string) string {
+    var parts: string[] = []
+    for item in items {
+        parts.push(item.asText())
+    }
+    return join(parts, sep)
+}
+
+export func describeTimetable(t: Json) string {
+    if t.kind() != "object" { return "" }
+    var rawHours: number[] = []
+    for h in t.rows("hours-of-day") {
+        if h.kind() == "number" { rawHours.push(h.asNum()) }
+    }
+    hours := sorted(rawHours, (a: number, b: number) => a - b)
+    perHour := t.get("per-hour").kind() == "number" ? t.num("per-hour") : 1
+    var parts: string[] = ["" + perHour + "x per hour"]
+    if hours.length > 0 && hours.length < 24 {
+        var hLabels: string[] = []
+        for h in hours {
+            hLabels.push("" + h + ":00")
+        }
+        parts.push("at " + join(hLabels, ", ") + " UTC")
+    } else {
+        parts.push("every hour")
+    }
+    dow := t.rows("days-of-week")
+    if dow.length > 0 {
+        parts.push("on " + strListToText(dow, ", "))
+    }
+    dom := t.rows("days-of-month")
+    if dom.length > 0 {
+        parts.push("on day " + strListToText(dom, ", "))
+    }
+    months := t.rows("months")
+    if months.length > 0 && months.length < 12 {
+        parts.push("in " + strListToText(months, ", "))
+    }
+    return join(parts, " ")
+}
+
+export func mapOrganization(
+    accountId: string,
+    org: Json,
+    summary: Json,
+    pricePerCredit: number
+) Json {
+    m := summary.kind() == "object" ? summary.get("org_data").get("metrics") : Json {}
+    creditsVal := m.get("total_credits_used")
+    allProjects := summary.kind() == "object" ? summary.get("all_projects") : jsonValue(null)
+    projectCount := allProjects.kind() == "array" ? jsonValue(allProjects.list().length) : jsonValue(null)
+    orgId := org.text("id")
+    orgName := org.text("name")
+    orgSlug := org.text("slug")
+    return makeInstance(
+        accountId,
+        "organization",
+        orgId,
+        orgName,
+        Json {
+            name: orgName,
+            slug: orgSlug,
+            vcsType: org.text("vcs-type"),
+            credits30d: creditsVal,
+            estimatedCost30d: toUsd(creditsVal, pricePerCredit),
+            runs30d: m.get("total_runs"),
+            successRate30d: pct(m.get("success_rate")),
+            projectCount,
+            orgId
+        },
+        Json { slug: orgSlug, orgId, url: orgUrl(orgSlug) },
+        "",
+        ""
+    )
+}
+
+export func mapProject(
+    accountId: string,
+    project: Json,
+    metrics: Json,
+    pricePerCredit: number
+) Json {
+    m := metrics.kind() == "object" ? metrics : Json {}
+    vcsInfo := project.get("vcs_info")
+    slug := project.text("slug")
+    name := project.text("name")
+    pid := project.text("id")
+    creditsVal := m.get("total_credits_used")
+    return makeInstance(
+        accountId,
+        "project",
+        slug,
+        name,
+        Json {
+            name,
+            slug,
+            vcsUrl: vcsInfo.kind() == "object" ? vcsInfo.text("vcs_url") : "",
+            vcsProvider: vcsInfo.kind() == "object" ? vcsInfo.text("provider") : "",
+            defaultBranch: vcsInfo.kind() == "object" ? vcsInfo.text("default_branch") : "",
+            credits30d: creditsVal,
+            estimatedCost30d: toUsd(creditsVal, pricePerCredit),
+            runs30d: m.get("total_runs"),
+            successRate30d: pct(m.get("success_rate")),
+            durationSecs30d: m.get("total_duration_secs"),
+            projectId: pid
+        },
+        Json { slug, projectId: pid, url: projectUrl(slug) },
+        "",
+        ""
+    )
+}
+
+export func mapWorkflow(
+    accountId: string,
+    projectSlug: string,
+    w: Json
+) Json {
+    m := w.get("metrics")
+    dur := m.kind() == "object" ? m.get("duration_metrics") : Json {}
+    tpVal := m.kind() == "object" ? m.get("throughput") : jsonValue(null)
+    throughput := tpVal.kind() == "number" && finite(tpVal.asNum()) ? jsonValue(roundDigits(tpVal.asNum(), 2)) : jsonValue(null)
+    wName := w.text("name")
+    return makeInstance(
+        accountId,
+        "workflow",
+        projectSlug + "/" + wName,
+        wName,
+        Json {
+            name: wName,
+            projectSlug,
+            totalRuns: m.kind() == "object" ? m.get("total_runs") : jsonValue(null),
+            successRate: pct(m.kind() == "object" ? m.get("success_rate") : jsonValue(null)),
+            failedRuns: m.kind() == "object" ? m.get("failed_runs") : jsonValue(null),
+            durationMedianSecs: dur.kind() == "object" ? dur.get("median") : jsonValue(null),
+            durationP95Secs: dur.kind() == "object" ? dur.get("p95") : jsonValue(null),
+            credits: m.kind() == "object" ? m.get("total_credits_used") : jsonValue(null),
+            mttrSecs: m.kind() == "object" ? m.get("mttr") : jsonValue(null),
+            throughput
+        },
+        Json { name: wName, url: insightsUrl(projectSlug, wName) },
+        "project",
+        projectSlug
+    )
+}
+
+export func mapPipeline(accountId: string, p: Json) Json {
+    slug := p.text("project_slug")
+    slugParts := split(slug, "/")
+    shortProj := slugParts.length > 0 ? slugParts[slugParts.length - 1] : slug
+    pNum := p.num("number")
+    vcs := p.get("vcs")
+    rawRev := vcs.kind() == "object" ? vcs.text("revision") : ""
+    rev := len(rawRev) > 12 ? substring(rawRev, 0, 12) : rawRev
+    commit := vcs.kind() == "object" ? vcs.get("commit") : Json {}
+    trig := p.get("trigger")
+    actorObj := trig.kind() == "object" ? trig.get("actor") : Json {}
+    var errMsgs: string[] = []
+    for e in p.rows("errors") {
+        msg := e.text("message")
+        if msg != "" { errMsgs.push(msg) }
+    }
+    pid := p.text("id")
+    return makeInstance(
+        accountId,
+        "pipeline",
+        pid,
+        shortProj + " #" + pNum,
+        Json {
+            number: p.get("number"),
+            projectSlug: slug,
+            state: p.text("state"),
+            branch: vcs.kind() == "object" ? vcs.text("branch") : "",
+            tag: vcs.kind() == "object" ? vcs.text("tag") : "",
+            revision: rev,
+            commitSubject: commit.kind() == "object" ? commit.text("subject") : "",
+            trigger: trig.kind() == "object" ? trig.text("type") : "",
+            actor: actorObj.kind() == "object" ? actorObj.text("login") : "",
+            createdAt: p.text("created_at"),
+            errors: join(errMsgs, "; ")
+        },
+        Json { pipelineId: pid, url: pipelineUrl(slug, pNum) },
+        "project",
+        slug
+    )
+}
+
+export func mapContext(
+    accountId: string,
+    c: Json,
+    variables: Json,
+    restrictions: Json
+) Json {
+    var varCount = jsonValue(null)
+    var varNames = ""
+    if variables.kind() == "array" {
+        vList := variables.list()
+        varCount = jsonValue(vList.length)
+        var namesList: string[] = []
+        for v in vList {
+            namesList.push(v.text("variable"))
+        }
+        varNames = join(namesList, ", ")
+    }
+    var restrText = ""
+    if restrictions.kind() == "array" {
+        var rParts: string[] = []
+        for r in restrictions.list() {
+            rType := r.text("restriction_type")
+            rVal := r.text("name") != "" ? r.text("name") : r.text("restriction_value")
+            rParts.push(rType + ": " + rVal)
+        }
+        restrText = join(rParts, "; ")
+    }
+    cid := c.text("id")
+    cName := c.text("name")
+    return makeInstance(
+        accountId,
+        "context",
+        cid,
+        cName,
+        Json {
+            name: cName,
+            variableCount: varCount,
+            variables: varNames,
+            restrictions: restrText,
+            createdAt: c.text("created_at"),
+            contextId: cid
+        },
+        Json { contextId: cid, name: cName },
+        "",
+        ""
+    )
+}
+
+export func mapContextVariable(
+    accountId: string,
+    contextObj: Json,
+    v: Json
+) Json {
+    cid := contextObj.text("id")
+    vName := v.text("variable")
+    return makeInstance(
+        accountId,
+        "context-variable",
+        cid + "/" + vName,
+        vName,
+        Json {
+            name: vName,
+            context: contextObj.text("name"),
+            createdAt: v.text("created_at"),
+            updatedAt: v.text("updated_at")
+        },
+        Json { name: vName },
+        "context",
+        cid
+    )
+}
+
+export func mapProjectVariable(
+    accountId: string,
+    projectSlug: string,
+    v: Json
+) Json {
+    vName := v.text("name")
+    return makeInstance(
+        accountId,
+        "project-variable",
+        projectSlug + "/" + vName,
+        vName,
+        Json {
+            name: vName,
+            maskedValue: v.text("value"),
+            projectSlug,
+            createdAt: v.text("created-at")
+        },
+        Json { name: vName },
+        "project",
+        projectSlug
+    )
+}
+
+export func mapSchedule(accountId: string, s: Json) Json {
+    slug := s.text("project-slug")
+    t := s.get("timetable")
+    params := s.get("parameters")
+    var branchVal = ""
+    var restParams = Json {}
+    var hasRest = false
+    if params.kind() == "object" {
+        for k in params.keys() {
+            if k == "branch" {
+                branchVal = params.text("branch")
+            } else {
+                restParams = restParams.set(k, params.get(k))
+                hasRest = true
+            }
+        }
+    }
+    actorObj := s.get("actor")
+    actorName := actorObj.kind() == "object" ? (actorObj.text("login") != "" ? actorObj.text("login") : actorObj.text("name")) : ""
+    sid := s.text("id")
+    sName := s.text("name")
+    return makeInstance(
+        accountId,
+        "schedule",
+        sid,
+        sName,
+        Json {
+            name: sName,
+            description: s.text("description"),
+            perHour: t.kind() == "object" ? t.get("per-hour") : jsonValue(null),
+            hoursOfDay: t.kind() == "object" ? numListToText(t.rows("hours-of-day")) : "",
+            daysOfWeek: t.kind() == "object" ? strListToText(t.rows("days-of-week"), ",") : "",
+            daysOfMonth: t.kind() == "object" ? numListToText(t.rows("days-of-month")) : "",
+            months: t.kind() == "object" ? strListToText(t.rows("months"), ",") : "",
+            branch: branchVal,
+            parameters: hasRest ? restParams.encode() : "",
+            timetable: describeTimetable(t),
+            actor: actorName,
+            projectSlug: slug,
+            updatedAt: s.text("updated-at")
+        },
+        Json { scheduleId: sid },
+        slug != "" ? "project" : "",
+        slug
+    )
+}
+
+export func triggerSource(t: Json) string {
+    evSrc := t.get("event_source")
+    if evSrc.kind() != "object" { return "" }
+    sched := evSrc.get("schedule")
+    if sched.kind() == "object" && sched.text("cron_expression") != "" {
+        return "schedule"
+    }
+    if evSrc.get("webhook").present() {
+        return "webhook"
+    }
+    return evSrc.text("provider")
+}
+
+export func mapTrigger(
+    accountId: string,
+    projectSlug: string,
+    projectId: string,
+    definition: Json,
+    t: Json
+) Json {
+    evSrc := t.get("event_source")
+    sched := evSrc.kind() == "object" ? evSrc.get("schedule") : Json {}
+    cron := sched.kind() == "object" ? sched.text("cron_expression") : ""
+    source := triggerSource(t)
+    evName := t.text("event_name")
+    evPreset := t.text("event_preset")
+    var label = evName
+    if label == "" {
+        if cron != "" {
+            label = "Schedule " + cron
+        } else if evPreset != "" {
+            label = replace(evPreset, "-", " ")
+        } else {
+            label = source
+        }
+    }
+    repoObj := evSrc.kind() == "object" ? evSrc.get("repo") : Json {}
+    tid := t.text("id")
+    return makeInstance(
+        accountId,
+        "trigger",
+        projectSlug + "/" + projectId + "/" + tid,
+        label,
+        Json {
+            name: evName,
+            source,
+            eventPreset: evPreset,
+            cronExpression: cron,
+            checkoutRef: t.text("checkout_ref"),
+            configRef: t.text("config_ref"),
+            disabled: t.flag("disabled"),
+            pipelineDefinition: definition.kind() == "object" ? definition.text("name") : "",
+            repository: repoObj.kind() == "object" ? repoObj.text("full_name") : "",
+            projectSlug
+        },
+        Json { triggerId: tid },
+        "project",
+        projectSlug
+    )
+}
+
+export func mapRunnerResourceClass(
+    accountId: string,
+    rc: Json,
+    runnersCount: Json,
+    tasks: Json
+) Json {
+    attrs := rc.get("attributes")
+    rcId := rc.text("id")
+    rcName := attrs.kind() == "object" && attrs.text("resource_class") != "" ? attrs.text("resource_class") : rcId
+    desc := attrs.kind() == "object" ? attrs.text("description") : ""
+    return makeInstance(
+        accountId,
+        "runner-resource-class",
+        rcId,
+        rcName,
+        Json {
+            name: rcName,
+            description: desc,
+            runnerCount: runnersCount,
+            unclaimedTasks: tasks.kind() == "object" ? tasks.get("unclaimed") : jsonValue(null),
+            runningTasks: tasks.kind() == "object" ? tasks.get("running") : jsonValue(null),
+            resourceClassId: rcId
+        },
+        Json { name: rcName },
+        "",
+        ""
+    )
+}
+
+export func runnerClassOf(r: Json) Json {
+    refs := r.get("references")
+    rcRef := refs.kind() == "object" ? refs.get("resource_class") : Json {}
+    attrs := rcRef.kind() == "object" ? rcRef.get("attributes") : Json {}
+    return Json {
+        id: rcRef.kind() == "object" ? rcRef.text("id") : "",
+        name: attrs.kind() == "object" ? attrs.text("resource_class") : ""
+    }
+}
+
+export func mapRunner(accountId: string, r: Json) Json {
+    rc := runnerClassOf(r)
+    attrs := r.get("attributes")
+    rid := r.text("id")
+    rName := attrs.kind() == "object" && attrs.text("name") != "" ? attrs.text("name") : rid
+    rcId := rc.text("id")
+    return makeInstance(
+        accountId,
+        "runner",
+        rid,
+        rName,
+        Json {
+            name: rName,
+            resourceClass: rc.text("name"),
+            busy: attrs.kind() == "object" ? attrs.get("is_busy") : jsonValue(null),
+            version: attrs.kind() == "object" ? attrs.text("version") : "",
+            firstConnected: attrs.kind() == "object" ? attrs.text("first_connected_at") : "",
+            lastConnected: attrs.kind() == "object" ? attrs.text("last_connected_at") : ""
+        },
+        Json { name: rName },
+        rcId != "" ? "runner-resource-class" : "",
+        rcId
+    )
+}

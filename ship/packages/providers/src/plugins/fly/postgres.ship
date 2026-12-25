@@ -1,0 +1,292 @@
+import { jsonValue, readJson } from "std/json"
+import { join } from "std/str"
+import { finite, fixed } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+import { formatRegion } from "./regions"
+
+export func mpgPlans() Json[] {
+    return [
+        Json { id: "basic", label: "Basic" },
+        Json { id: "starter", label: "Starter" },
+        Json { id: "launch", label: "Launch" },
+        Json { id: "scale", label: "Scale" },
+        Json { id: "Performance", label: "Performance" }
+    ]
+}
+
+export func postgresStatusDot(status: string) string {
+    if status == "ready" { return "healthy" }
+    if status == "creating" || status == "initializing" { return "provisioning" }
+    if status == "deleting" { return "degraded" }
+    if status == "failed" || status == "deleted" { return "error" }
+    return "info"
+}
+
+export func mapPostgresCluster(c: Json, accountId: string) Json {
+    cid := c.text("id")
+    primary := c.get("endpoints").get("primary")
+    direct := primary.get("direct")
+    pooler := primary.get("pooler")
+    created := c.text("created_at") != "" ? c.text("created_at") : isoFromMillis(now())
+
+    var attachedNames: string[] = []
+    for a in c.rows("attached_apps") {
+        if a.text("name") != "" { attachedNames.push(a.text("name")) }
+    }
+
+    var fields = Json {
+        name: c.text("name") != "" ? c.text("name") : cid,
+        status: c.text("status") != "" ? c.text("status") : "creating",
+        plan: c.text("plan"),
+        region: c.text("region"),
+        attachedApps: join(attachedNames, ", ")
+    }
+
+    if c.get("pg_major_version").present() && c.text("pg_major_version") != "" {
+        fields = fields.set("pgMajorVersion", c.get("pg_major_version"))
+    }
+    if c.text("cpu_kind") != "" { fields = fields.set("cpuKind", jsonValue(c.text("cpu_kind"))) }
+    if c.get("cpus").kind() == "number" { fields = fields.set("cpus", c.get("cpus")) }
+    if c.get("memory_mb").kind() == "number" { fields = fields.set("memoryMb", c.get("memory_mb")) }
+    if c.get("disk_size_gb").kind() == "number" { fields = fields.set("diskSizeGb", c.get("disk_size_gb")) }
+    if c.get("replicas").kind() == "number" { fields = fields.set("replicas", c.get("replicas")) }
+    if c.get("postgis_enabled").kind() == "boolean" { fields = fields.set("postgisEnabled", c.get("postgis_enabled")) }
+    if c.get("storage_used_bytes").kind() == "number" { fields = fields.set("storageUsedBytes", c.get("storage_used_bytes")) }
+    if c.get("storage_provisioned_bytes").kind() == "number" { fields = fields.set("storageProvisionedBytes", c.get("storage_provisioned_bytes")) }
+    if direct.text("host") != "" { fields = fields.set("directHost", jsonValue(direct.text("host"))) }
+    if direct.get("port").present() && direct.text("port") != "" { fields = fields.set("directPort", direct.get("port")) }
+    if pooler.text("host") != "" { fields = fields.set("poolerHost", jsonValue(pooler.text("host"))) }
+    if pooler.get("port").present() && pooler.text("port") != "" { fields = fields.set("poolerPort", pooler.get("port")) }
+    orgSlug := c.get("organization").text("slug")
+    if orgSlug != "" { fields = fields.set("organization", jsonValue(orgSlug)) }
+    if c.text("created_at") != "" { fields = fields.set("createdAt", jsonValue(c.text("created_at"))) }
+
+    var resolved = Json { clusterId: cid }
+    if direct.text("host") != "" { resolved = resolved.set("host", jsonValue(direct.text("host"))) }
+    if direct.get("port").present() { resolved = resolved.set("port", jsonValue(direct.text("port"))) }
+    if pooler.text("host") != "" { resolved = resolved.set("poolerHost", jsonValue(pooler.text("host"))) }
+    if pooler.get("port").present() { resolved = resolved.set("poolerPort", jsonValue(pooler.text("port"))) }
+
+    return Json {
+        id: accountId + ":postgres-cluster:" + cid,
+        pluginId: "fly",
+        resourceTypeId: "postgres-cluster",
+        accountId,
+        displayName: c.text("name") != "" ? c.text("name") : cid,
+        fields,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId: cid,
+        createdAt: created,
+        updatedAt: created
+    }
+}
+
+func formatPgBytes(raw: Json) string {
+    if !raw.present() || raw.kind() == "null" || raw.kind() == "missing" { return "—" }
+    if raw.kind() == "string" && raw.asText() == "" { return "—" }
+    var n = 0
+    if raw.kind() == "number" {
+        n = raw.asNum()
+    } else if raw.kind() == "string" {
+        parsed := readJson(raw.asText())
+        if parsed.kind() != "number" { return "—" }
+        n = parsed.asNum()
+    } else {
+        return "—"
+    }
+    if !finite(n) { return "—" }
+    if n < 1024 { return "" + n + " B" }
+    units := ["KB", "MB", "GB", "TB"]
+    var v = n / 1024
+    var i = 0
+    for v >= 1024 && i < units.length - 1 {
+        v = v / 1024
+        i = i + 1
+    }
+    return fixed(v, 1) + " " + units[i]
+}
+
+func parseJsonArray(raw: Json) Json[] {
+    if raw.kind() != "string" || raw.asText() == "" { return [] }
+    parsed := readJson(raw.asText())
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func formatEndpoint(host: Json, port: Json) string {
+    h := host.asText()
+    if h == "" { return "—" }
+    p := port.present() && port.asText() != "" ? ":" + port.asText() : ""
+    return h + p
+}
+
+export func renderPostgresClusterDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status") != "" ? fields.text("status") : "unknown"
+    regionStr := formatRegion(fields.text("region"))
+    computeStr := fields.get("cpus").present() ?
+        fields.text("cpus") + " " + fields.text("cpuKind") + " vCPU, " + (fields.get("memoryMb").present() ? fields.text("memoryMb") : "?") + " MB" :
+        "—"
+    diskStr := fields.get("diskSizeGb").present() ? fields.text("diskSizeGb") + " GB" : "—"
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Cluster",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Cluster ID", value: resource.text("externalId"), copyable: true },
+                        Json { key: "Status", value: status },
+                        Json { key: "Plan", value: fields.text("plan") != "" ? fields.text("plan") : "—" },
+                        Json { key: "Region", value: regionStr != "" ? regionStr : "—" },
+                        Json { key: "Postgres", value: fields.get("pgMajorVersion").present() ? fields.text("pgMajorVersion") : "—" },
+                        Json { key: "Compute", value: computeStr },
+                        Json { key: "Replicas", value: fields.get("replicas").present() ? fields.text("replicas") : "—" },
+                        Json { key: "PostGIS", value: fields.flag("postgisEnabled") ? "Enabled" : "Disabled" },
+                        Json { key: "Attached Apps", value: fields.text("attachedApps") != "" ? fields.text("attachedApps") : "—" }
+                    ]
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Storage",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Disk", value: diskStr },
+                        Json { key: "Used", value: formatPgBytes(fields.get("storageUsedBytes")) },
+                        Json { key: "Provisioned", value: formatPgBytes(fields.get("storageProvisionedBytes")) }
+                    ]
+                }
+            ]
+        },
+        Json {
+            kind: "section",
+            title: "Connection (private network)",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json {
+                            key: "Direct",
+                            value: formatEndpoint(fields.get("directHost"), fields.get("directPort")),
+                            copyable: fields.text("directHost") != ""
+                        },
+                        Json {
+                            key: "Pooler (PgBouncer)",
+                            value: formatEndpoint(fields.get("poolerHost"), fields.get("poolerPort")),
+                            copyable: fields.text("poolerHost") != ""
+                        }
+                    ]
+                }
+            ]
+        }
+    ]
+
+    databases := parseJsonArray(fields.get("__databases__"))
+    if databases.length > 0 {
+        var dbRows: Json[] = []
+        for d in databases {
+            dbRows.push(Json { cells: Json { name: d.text("name") } })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Databases",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [Json { key: "name", label: "Name" }],
+                    rows: dbRows
+                }
+            ]
+        })
+    }
+
+    users := parseJsonArray(fields.get("__users__"))
+    if users.length > 0 {
+        var userRows: Json[] = []
+        for u in users {
+            userRows.push(Json { cells: Json { username: u.text("username"), role: u.text("role") } })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Users",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "username", label: "Username" },
+                        Json { key: "role", label: "Role" }
+                    ],
+                    rows: userRows
+                }
+            ]
+        })
+    }
+
+    backups := parseJsonArray(fields.get("__backups__"))
+    if backups.length > 0 {
+        var bkRows: Json[] = []
+        for b in backups {
+            bkRows.push(Json {
+                cells: Json {
+                    id: b.text("id"),
+                    "type": b.text("type"),
+                    status: b.text("status"),
+                    size: formatPgBytes(b.get("size_bytes")),
+                    started: b.text("started_at"),
+                    finished: b.text("finished_at")
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Backups",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "id", label: "Backup" },
+                        Json { key: "type", label: "Type" },
+                        Json { key: "status", label: "Status" },
+                        Json { key: "size", label: "Size" },
+                        Json { key: "started", label: "Started" },
+                        Json { key: "finished", label: "Finished" }
+                    ],
+                    rows: bkRows
+                }
+            ]
+        })
+    }
+
+    var headerActions: Json[] = []
+    if status == "ready" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Back Up Now",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "backup",
+                successMessage: "Full backup started."
+            }
+        })
+    }
+    headerActions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Managed Postgres", fields.text("plan")]),
+        status: Json { kind: "status-dot", status: postgresStatusDot(status) },
+        sections,
+        headerActions
+    }
+}

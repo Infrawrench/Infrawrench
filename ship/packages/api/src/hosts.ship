@@ -1,0 +1,247 @@
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { DbError, SqlDb, openSql, sqlBegin, sqlClose, sqlExec, sqlQuery, sqlRollback, sqlTxExec, sqlTxQuery } from "std/sql"
+import { contains, endsWith, len, startsWith, substring, toLower, trim } from "std/str"
+import { ClientReply, DockerHostServices, HostServices, HttpHostServices, KvHostServices, Plugin, PluginClient, SqlHostServices, dockerOf, kvOf } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { findRow } from "./found"
+import { dialEndpoint } from "@infrawrench/ship-providers/drivers/dial"
+import { endpointOf } from "@infrawrench/ship-providers/drivers/endpoints"
+import { ask, providerHttp, requestVia, unanswered, patient } from "./outbound"
+import { accountHosts, bastionProblem, throughBastion } from "./bastion"
+import { dockerCommand } from "@infrawrench/ship-providers/drivers/docker"
+import { memcachedCommand } from "./memcached"
+import { throughTunnel } from "./tunnels"
+import { mongoCommand } from "@infrawrench/ship-providers/drivers/mongodb"
+import { kafkaCommand } from "./kafka"
+import { libsqlExecute, libsqlQuery, libsqlReadOnly } from "./libsql"
+import { mssqlExecute, mssqlQuery } from "./mssql"
+import { mysqlExecute, mysqlQuery, mysqlReadOnly } from "./mysql"
+import { natsCommand } from "./nats"
+import { accountTokens } from "./provider_oauth"
+import { pluginPrices } from "./pricing_warehouse"
+import { redisCommand } from "./redis"
+import { accountSecrets } from "./secret_store"
+
+// What a provider's client may use to reach what it manages: always HTTP, and
+// a connection to the account's own database when it is one.
+
+const CONNECT_MS = 10000
+const STATEMENT_MS = 60000
+const ONE_ONLY = "Read-only queries must be a single SQL statement with no ';' except at the end (not even inside a string or comment)."
+
+struct Target {
+    host: string
+    port: number
+    problem: string
+}
+
+// Where a postgres:// URL leads, and whether it asks for something that would
+// be this server's own: its files or its sockets.
+func postgresTarget(url: string) Target {
+    bad := (problem: string) => Target { host: "", port: 0, problem: "PostgreSQL connection string rejected: " + problem }
+    to := endpointOf(url, ["postgresql", "postgres"], 5432)
+    if to.problem != "" { return bad(to.problem) }
+    for key in to.query.keys() {
+        name := toLower(key)
+        if includes(["sslcert", "sslkey", "sslrootcert"], name) { return bad(name + " is a path to a file on the Infrawrench server and is not supported in the cloud app. Remove it from the connection string and paste the CA certificate into the account's CA certificate field instead, or connect from the desktop app.") }
+        if includes(["host", "port"], name) { return bad("put the " + name + " before the database name, not in a parameter.") }
+    }
+    return contains(to.host, ",") ? bad("it names more than one host.") : Target { host: to.host, port: to.port, problem: "" }
+}
+
+// One statement and no more, so that nothing can end a read-only transaction.
+export func oneStatement(sql: string) bool {
+    var text = trim(sql)
+    if endsWith(text, ";") { text = trim(substring(text, 0, len(text) - 1)) }
+    return text != "" && !contains(text, ";")
+}
+
+func explained(host: string, problem: string) ClientReply {
+    if contains(problem, "CONNECT_TIMEOUT") || contains(toLower(problem), "timed out") {
+        return ClientReply.Err("Couldn't connect to PostgreSQL at " + host + " within " + CONNECT_MS / 1000 + "s. The instance may be unreachable from this network. For Cloud SQL, add your IP to Connections → Authorized networks, or use a host inside the VPC.", 0)
+    }
+    return ClientReply.Err(problem, 0)
+}
+
+func rowsReply(host: string, got: Result<Json[], DbError>) ClientReply {
+    return match got { ok(rows) => ClientReply.Ok(jsonValue(rows)), err(e) => explained(host, e.message), }
+}
+
+func readOnly(db: SqlDb, host: string, sql: string, params: Json[]) ClientReply {
+    return match sqlBegin(db) {
+        err(e) => explained(host, e.message),
+        ok(tx) => {
+            var reply = match sqlTxExec(tx, "SET TRANSACTION READ ONLY", []) { ok(_) => ClientReply.Void, err(e) => ClientReply.Err(e.message, 0), }
+            match reply { ClientReply.Void => { reply = rowsReply(host, sqlTxQuery(tx, sql, params)) }, _ => {}, }
+            _ended := sqlRollback(tx)
+            return reply
+        },
+    }
+}
+
+// Run something on a connection of its own.
+func onPostgres(connection: string, caCert: string, run: async (db: SqlDb, host: string) => ClientReply) ClientReply {
+    target := postgresTarget(trim(connection))
+    if target.problem != "" { return ClientReply.Err(target.problem, 400) }
+    dial := dialEndpoint("Database host", target.host, target.port)
+    if dial.problem != "" { return ClientReply.Err(dial.problem, 400) }
+    db := openSql(trim(connection), Json { max: 1, address: dial.address, caCert, connectTimeoutMs: CONNECT_MS, statementTimeoutMs: STATEMENT_MS })
+    reply := run(db, target.host)
+    sqlClose(db)
+    return reply
+}
+
+func refusing(problem: string) SqlHostServices {
+    no := (_sql: string, _params: Json[]) => ClientReply.Err(problem, 501)
+    return SqlHostServices { query: no, execute: no, queryReadOnly: no }
+}
+
+// A database, by the name of its driver.
+export func sqlHost(services: ApiServices, accountId: string, driver: string, connection: string, caCert: string) SqlHostServices {
+    return match services.hostServices.sql {
+        shared: SqlHostServices => shared,
+        _ => databaseHost(services, accountId, driver, connection, caCert),
+    }
+}
+
+func databaseHost(services: ApiServices, accountId: string, driver: string, connection: string, caCert: string) SqlHostServices {
+    if driver == "mysql" {
+        return SqlHostServices {
+            query: (sql: string, params: Json[]) => mysqlQuery(connection, caCert, sql, params),
+            execute: (sql: string, params: Json[]) => mysqlExecute(connection, caCert, sql, params),
+            queryReadOnly: (sql: string, _params: Json[]) => oneStatement(sql) ? mysqlReadOnly(connection, caCert, sql) : ClientReply.Err(ONE_ONLY, 400)
+        }
+    }
+    // Without a read-only transaction to offer, nothing promises one.
+    if driver == "mssql" {
+        return SqlHostServices {
+            query: (sql: string, params: Json[]) => mssqlQuery(connection, sql, params),
+            execute: (sql: string, params: Json[]) => mssqlExecute(connection, sql, params)
+        }
+    }
+    if driver == "libsql" {
+        return SqlHostServices {
+            query: (sql: string, params: Json[]) => libsqlQuery(services, connection, sql, params),
+            execute: (sql: string, params: Json[]) => libsqlExecute(services, connection, sql, params),
+            queryReadOnly: (sql: string, params: Json[]) => oneStatement(sql) ? libsqlReadOnly(services, connection, sql, params) : ClientReply.Err(ONE_ONLY, 400)
+        }
+    }
+    if driver != "postgres" { return refusing("This server cannot connect to " + driver + " databases yet.") }
+    return SqlHostServices {
+        query: (sql: string, params: Json[]) => onPostgres(connection, caCert, (db: SqlDb, host: string) => rowsReply(host, sqlQuery(db, sql, params))),
+        execute: (sql: string, params: Json[]) => onPostgres(connection, caCert, (db: SqlDb, host: string) => match sqlExec(db, sql, params) { ok(done) => ClientReply.Ok(done.get("rowCount")), err(e) => explained(host, e.message), }),
+        queryReadOnly: (sql: string, params: Json[]) => {
+            if !oneStatement(sql) { return ClientReply.Err(ONE_ONLY, 400) }
+            return onPostgres(connection, caCert, (db: SqlDb, host: string) => readOnly(db, host, sql, params))
+        }
+    }
+}
+
+// Whether an account of this provider is itself a database, and how to reach it.
+export func accountSql(services: ApiServices, accountId: string, manifest: Json, credentials: Json) SqlHostServices | null {
+    driver := manifest.get("sqlDriver")
+    if driver.text("driver") == "" { return match services.hostServices.sql { shared: SqlHostServices => shared, _ => null, } }
+    ca := driver.text("caCertKey")
+    return sqlHost(services, accountId, driver.text("driver"), credentials.text(driver.text("credentialKey")), ca != "" ? credentials.text(ca) : "")
+}
+
+// A key-value store, by the name of its driver.
+func kvHost(services: ApiServices, accountId: string, manifest: Json, credentials: Json) KvHostServices {
+    driver := manifest.get("kvDriver")
+    name := driver.text("driver")
+    if name == "" { return kvOf(services.hostServices) }
+    connection := credentials.text(driver.text("credentialKey"))
+    refuse := (problem: string) => KvHostServices { command: (_args: Json[]) => ClientReply.Err(problem, 501) }
+    if name == "redis" { return KvHostServices { command: (args: Json[]) => redisCommand(connection, args) } }
+    if name == "memcached" { return KvHostServices { command: (args: Json[]) => memcachedCommand(connection, args) } }
+    if name == "mongodb" { return KvHostServices { command: (args: Json[]) => mongoCommand(connection, args) } }
+    if name == "nats" { return KvHostServices { command: (args: Json[]) => natsCommand(connection, args) } }
+    if name == "kafka" { return KvHostServices { command: (args: Json[]) => kafkaCommand(connection, args) } }
+    return refuse("This server cannot connect to " + name + " yet.")
+}
+
+func dockerHost(services: ApiServices, accountId: string, manifest: Json, credentials: Json) DockerHostServices {
+    driver := manifest.get("dockerDriver")
+    if driver.text("driver") == "" { return dockerOf(services.hostServices) }
+    address := credentials.text(driver.text("credentialKey"))
+    return DockerHostServices { command: (op: string, params: Json) => dockerCommand(address, op, params, (req: Json) => ask(services, req.dropKey("own"))) }
+}
+
+// HTTP for an account, by way of its bastion when it has one. Databases are
+// always reached from here.
+func httpFor(services: ApiServices, bastionId: string, manifest: Json, credentials: Json) HttpHostServices {
+    if bastionId == "" { return providerHttp(services) }
+    entries := accountHosts(manifest, credentials)
+    return HttpHostServices { request: (req: Json) => {
+        to := endpointOf(req.text("url"), ["https", "http"], startsWith(toLower(req.text("url")), "http:") ? 80 : 443)
+        if to.problem != "" { return unanswered("The address must start with https:// or http://") }
+        way := throughBastion(bastionId, to.host, to.port, entries)
+        if way.problem != "" { return unanswered(way.problem) }
+        reply := requestVia(patient(req), way.port)
+        if reply.num("status") != 0 { return reply }
+        why := bastionProblem(bastionId, to.host, to.port)
+        return why != "" ? unanswered(why) : reply
+    } }
+}
+
+// An account's client. `peer` is for something reached through the account,
+// such as the database in one of its resources.
+export func clientOf(services: ApiServices, accountId: string, plugin: Plugin, credentials: Json, peer: bool) PluginClient | null {
+    ready := throughTunnel(services, accountId, plugin.manifest, credentials, peer)
+    return clientWith(services, accountId, plugin, ready)
+}
+
+// The same, with credentials that already go through its tunnel.
+export func clientWith(services: ApiServices, accountId: string, plugin: Plugin, ready: Json) PluginClient | null {
+    host := hostFor(services, accountId, plugin.manifest, ready)
+    made := plugin.createClient(ready, host)
+    match made {
+        client: PluginClient => { client.secrets = host.secrets },
+        _ => {},
+    }
+    return made
+}
+
+export func hostFor(services: ApiServices, accountId: string, manifest: Json, credentials: Json) HostServices {
+    bastionId := accountId != "" ? findRow(services.db, "SELECT bastion_id FROM accounts WHERE id = $1", [jsonValue(accountId)]).row.text("bastion_id") : ""
+    return hostThrough(services, accountId, bastionId, manifest, credentials)
+}
+
+// For an account that is not saved yet, or whose bastion is known.
+export func hostThrough(services: ApiServices, accountId: string, bastionId: string, manifest: Json, credentials: Json) HostServices {
+    http := httpFor(services, bastionId, manifest, credentials)
+    oauth := accountTokens(services, accountId, manifest, credentials)
+    shared := services.hostServices
+    kv := shared.kv != null ? kvOf(shared) : kvHost(services, accountId, manifest, credentials)
+    docker := shared.docker != null ? dockerOf(shared) : dockerHost(services, accountId, manifest, credentials)
+    // An account that is not saved yet has no resources to keep secrets for.
+    secrets := shared.secrets != null || accountId == "" ? shared.secrets : accountSecrets(services, accountId)
+    instancePricing := shared.instancePricing ?? pluginPrices(services)
+    return match accountSql(services, accountId, manifest, credentials) {
+        sql: SqlHostServices => HostServices { http, oauth, kv, docker, secrets, instancePricing, ssh: shared.ssh, sql },
+        _ => HostServices { http, oauth, kv, docker, secrets, instancePricing, ssh: shared.ssh },
+    }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_connection_string_cannot_reach_this_server() {
+        assertEq(postgresTarget("postgres://u:p%40@db.example.com:5432/x?sslmode=require").host, "db.example.com")
+        assertEq(postgresTarget("postgresql://u:a@b@[2001:4860::1]:5432/x").host, "2001:4860::1")
+        for url in ["postgres://u@h/x?sslrootcert=/etc/passwd", "postgres://u@h/x?ssl%6bey=/a", "postgres://u@h/x?host=/tmp", "postgres:///x", "postgres://u@h/x?SSLKEY=/a", "postgres://a,b/x", "mysql://h/x"] { assert(postgresTarget(url).problem != "") }
+        match onPostgres("postgres://u@127.0.0.1/x", "", (_db: SqlDb, _host: string) => ClientReply.Void) {
+            ClientReply.Err(message, _) => assert(contains(message, "blocked")),
+            _ => assert(false),
+        }
+    }
+
+    [test]
+    func only_one_statement_is_read_only() {
+        assert(oneStatement("SELECT 1; "))
+        assert(!oneStatement("COMMIT; DROP TABLE x"))
+        assert(!oneStatement(" ; "))
+    }
+}

@@ -1,0 +1,105 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { vultrGet } from "./api"
+
+func acl(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+func preflightProbes() Json[] {
+    return [
+        Json {
+            id: "compute",
+            path: "/instances",
+            requiredPermissions: [acl("subscriptions", "Manage Subscriptions"), acl("provisioning", "Provisioning")]
+        },
+        Json {
+            id: "storage",
+            path: "/blocks",
+            requiredPermissions: [acl("subscriptions", "Manage Subscriptions")]
+        },
+        Json {
+            id: "databases",
+            path: "/databases",
+            requiredPermissions: [acl("subscriptions", "Manage Subscriptions")]
+        },
+        Json {
+            id: "load-balancers",
+            path: "/load-balancers",
+            requiredPermissions: [acl("loadbalancer", "Load Balancer")]
+        },
+        Json {
+            id: "firewall",
+            path: "/firewalls",
+            requiredPermissions: [acl("firewall", "Firewall")]
+        },
+        Json {
+            id: "dns",
+            path: "/domains",
+            requiredPermissions: [acl("dns", "DNS")]
+        },
+        Json {
+            id: "object-storage",
+            path: "/object-storage",
+            requiredPermissions: [acl("objstore", "Object Storage")]
+        },
+        Json {
+            id: "costs",
+            path: "/billing/invoices",
+            requiredPermissions: [acl("billing", "Billing")]
+        }
+    ]
+}
+
+export func verifyVultrCredentials(cfg: Json, http: HttpHostServices) Json {
+    var identity = ""
+    acctRes := vultrGet(cfg, http, "/account", Json {})
+    if acctRes.flag("ok") {
+        acct := acctRes.get("body").get("account")
+        if acct.kind() == "object" {
+            identity = acct.text("email") != "" ? acct.text("email") : acct.text("name")
+        }
+    }
+
+    helpLink := Json {
+        label: "Manage API access",
+        url: "https://my.vultr.com/settings/#settingsapi"
+    }
+
+    var checks: Json[] = []
+    for p in preflightProbes() {
+        pid := p.text("id")
+        res := vultrGet(cfg, http, p.text("path"), Json { per_page: 1 })
+        if res.flag("ok") {
+            checks.push(Json { capabilityId: pid, status: "ok" })
+        } else {
+            status := res.num("status")
+            errText := res.text("error")
+            if status == 401 || status == 403 {
+                msg := testPattern("ip", "i", errText) ?
+                    "Vultr refused the request from this IP address. Add Infrawrench's egress address (or your bastion's) to the key's Access Control list." :
+                    "The key's user lacks this permission. Grant it under Account, Users, or use the account owner's key."
+                checks.push(Json {
+                    capabilityId: pid,
+                    status: "missing",
+                    missingPermissions: p.get("requiredPermissions"),
+                    message: msg,
+                    helpLink
+                })
+            } else {
+                checks.push(Json {
+                    capabilityId: pid,
+                    status: "unknown",
+                    message: errText
+                })
+            }
+        }
+    }
+
+    var result = Json { checks }
+    if identity != "" {
+        result = result.set("identity", jsonValue(identity))
+    }
+    return result
+}

@@ -1,0 +1,299 @@
+import { systemLocale } from "std/intl"
+import { GraphPlot } from "../dashboard/GraphPlot"
+import { field, Empty } from "./Labels"
+import { reportMetrics } from "./reports"
+import { reportChart } from "./reportChart"
+import { commitmentHint } from "./reportLabels"
+import { ReportHeadlines } from "./ReportHeadlines"
+import { CommitmentTable, NetworkTables } from "./ReportTables"
+
+func FigureControls(network: bool, metric: string, figure: string, change: (id: string) => void) {
+    options := reportMetrics(network)
+    if network {
+        if metric != "both" { return <div class="hidden" /> }
+        choices := ["cost","bytes"]
+        return (
+            <div class="flex items-center gap-2" role="group" ariaLabel="Chart shows">
+                {choices.map((id) => (
+                    <button class={"rounded-lg px-2.5 py-1 text-xs border "+(figure == id ?
+                        "border-accent text-on-surface" : "border-border text-on-surface-secondary hover:border-border-strong")}
+                        ariaPressed={figure == id} onClick={() => { change(id) }}>{options.text(id)}</button>
+                ))}
+            </div>
+        )
+    }
+    return (
+        <div class="flex gap-2 items-center">
+            <span class="text-xs font-medium text-on-surface-secondary">Chart</span>
+            <select id="commitment-report-chart" ariaLabel="Chart" title={commitmentHint(figure)} value={figure} class={field()} onChange={change}>
+                {options.keys().map((id) => (<option value={id}>{options.text(id)}</option>))}
+            </select>
+        </div>
+    )
+}
+
+export func ReportVisuals(instance: string, result: Json, network: bool, metric: string) {
+    var owner = ""
+    var figure = ""
+    var hidden = Json {}
+    key := instance+"/"+metric
+    if owner != key {
+        owner = key
+        figure = metric == "both" ? "cost" : metric
+        hidden = Json {}
+    }
+    chart := reportChart(result,network,figure,hidden,systemLocale())
+    series := chart.rows("legend")
+    plots := chart.rows("plots")
+    return (
+        <div class="flex flex-col gap-4">
+            <ReportHeadlines result={result} network={network} metric={metric} />
+            <FigureControls network={network} metric={metric} figure={figure} change={(id: string) => { figure = id }} />
+            {!network && series.length > 1 ? (
+                <div class="flex flex-wrap gap-1" role="group" ariaLabel="Series">
+                    {series.map((line) => (
+                        <button class={"flex items-center gap-2 rounded-md px-2 py-1 text-xs hover:bg-surface-overlay "+
+                            (line.flag("visible") ? "text-on-surface-secondary" : "text-on-surface-faint line-through")}
+                            ariaPressed={line.flag("visible")} title={(line.flag("visible") ? "Hide " : "Show ")+line.text("name")}
+                            onClick={() => { hidden = line.flag("visible") ? hidden.set(line.text("id"),true) : hidden.dropKey(line.text("id")) }}>
+                            <span class="size-2 rounded-full shrink-0" backgroundColor={line.text("color")} />
+                            <span>{line.text("name")}</span>
+                        </button>
+                    ))}
+                </div>
+            ) : null}
+            {plots.length == 0 ? (
+                <div class="flex h-72 items-center justify-center">
+                    <Empty text={network ? "No flows in this window for these filters." :
+                        chart.flag("empty") || result.rows("buckets").length == 0 ? "No commitment or usage spend in this window." : "Select a series to show it on the chart."} />
+                </div>
+            ) : null}
+            {plots.map((plot) => (
+                <div class="h-72 flex flex-col shrink-0">
+                    <GraphPlot result={plot.encode()} title={reportMetrics(network).text(figure)} />
+                </div>
+            ))}
+            {chart.num("count") > series.length ? (
+                <p class="text-xs text-on-surface-faint">{"The chart draws the "+series.length+" largest groups. The table lists all "+chart.text("count")+"."}</p>
+            ) : null}
+            {network ? <NetworkTables result={result} metric={metric} figure={figure} /> : <CommitmentTable result={result} />}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { assert, assertContains, assertEq, controlChange, controlClick, renderHtml } from "std/testing"
+    import { commitmentRows } from "./ReportTables"
+
+    func sampleVisualMetrics() Json {
+        return Json {
+            coverage: 0.25,
+            eligibleCoverage: 0.41,
+            utilization: 0,
+            effectiveSavingsRate: jsonValue(null),
+            netSavings: -3.25,
+            savingsMeasuredShare: 0.75,
+            commitmentCost: 15,
+            usedCommitmentCost: 7,
+            unusedCommitmentCost: 8
+        }
+    }
+
+    func visualCommitment(id: string) Json {
+        m := sampleVisualMetrics()
+        return Json {
+            id,
+            currency: "USD",
+            groupKey: id,
+            label: "Account " + id,
+            total: Json { metrics: m },
+            points: [Json { bucket: "2026-02-02", metrics: m }]
+        }
+    }
+
+    [test]
+    func legend_visibility_never_recolors_lines_or_drops_rows_from_all_metrics_table() {
+        var series: Json[] = []
+        var hiddenAll = Json {}
+        var i = 0
+        for i < 10 {
+            id := "group-" + i
+            series.push(visualCommitment(id))
+            hiddenAll = hiddenAll.set(id, true)
+            i = i + 1
+        }
+        run := Json {
+            granularity: "daily",
+            buckets: ["2026-02-01", "2026-02-02", "2026-02-03"],
+            groupBy: "account",
+            overall: [visualCommitment("total")],
+            series
+        }
+        visible := reportChart(run, false, "coverage", Json {}, "en-US")
+        assertEq(visible.num("count"), 10)
+        assertEq(visible.rows("legend").length, 8)
+        assertEq(visible.rows("plots")[0].rows("series").length, 8)
+
+        hidden := reportChart(run, false, "netSavings", Json { "group-0": true }, "en-US")
+        assertEq(hidden.rows("legend")[0].flag("visible"), false)
+        assertEq(hidden.rows("plots")[0].rows("series").length, 7)
+        assertEq(
+            hidden.rows("plots")[0].rows("series")[0].text("color"),
+            visible.rows("plots")[0].rows("series")[1].text("color")
+        )
+        assertEq(hidden.rows("plots")[0].rows("series")[0].rows("points")[1].num("y"), -3.25)
+        assertEq(reportChart(run, false, "netSavings", hiddenAll, "en-US").rows("plots").length, 0)
+
+        rows := commitmentRows(run, "en-US")
+        assertEq(rows.length, 11)
+        assertEq(rows[9].text("label"), "Account group-9")
+        assertEq(rows[10].flag("total"), true)
+
+        html := renderHtml(ReportVisuals("test", run, false, "coverage"))
+        for phrase in [
+            "25.0% to 41.0%",
+            "Measured over 75% of covered spend",
+            "Account group-9",
+            "largest groups",
+            "Unused commitment cost",
+            "Total"
+        ] {
+            assertContains(html, phrase)
+        }
+    }
+
+    [test]
+    func report_controls_top_pairs_collection_notices_and_unavailable_coverage_render() {
+        total := Json {
+            bytes: 4000,
+            estimatedCost: 5,
+            sampledBytes: 2000,
+            unattributedBytes: 500,
+            truncatedBytes: 500
+        }
+        row := Json {
+            id: "internet_egress",
+            groupKey: "internet_egress",
+            label: "internet_egress",
+            currency: "USD",
+            total,
+            points: [total.set("bucket", "2026-02-02")]
+        }
+        daily := Json {
+            granularity: "daily",
+            buckets: ["2026-02-01", "2026-02-02", "2026-02-03"]
+        }
+        run := daily.merge(Json {
+            groupBy: "traffic_class",
+            overall: [row],
+            series: [row],
+            groupCount: 3,
+            notices: ["sampled_sources"],
+            groups: [total.merge(Json { groupKey: "internet_egress", currency: "USD", pairCount: 3 })],
+            topTalkers: [
+                total.merge(Json {
+                    currency: "USD",
+                    scope: "internet_egress",
+                    source: Json { ref: "app", label: "Blue", zone: "test-zone", network: "Main" },
+                    destination: Json { ref: "internet" },
+                    direction: "egress",
+                    attribution: "unattributed",
+                    days: 2,
+                    accountName: "Demo",
+                    sampled: true
+                })
+            ]
+        })
+
+        bothHtml := renderHtml(ReportVisuals("test", run, true, "both"))
+        for phrase in [
+            "Estimated cost",
+            "Bytes",
+            "50% sampled",
+            "75%",
+            "Totals by Traffic class",
+            "Top talkers",
+            "test-zone · Main",
+            "peer not identified",
+            "Showing the 1 largest of 3",
+            "Internet egress",
+            "Egress · Demo"
+        ] {
+            assertContains(bothHtml, phrase)
+        }
+        assert(!contains(bothHtml, "sampled_sources"))
+        assert(!contains(renderHtml(ReportVisuals("test", run, true, "bytes")), "Estimated cost"))
+        assert(!contains(renderHtml(ReportVisuals("test", run, true, "cost")), "Bytes"))
+
+        emptyNet := daily.merge(Json { overall: [], notices: ["collection_disabled"] })
+        assertContains(renderHtml(ReportVisuals("test", emptyNet, true, "cost")), "No flows in this window")
+
+        unavailable := daily.merge(Json {
+            groupBy: "none",
+            overall: [],
+            providers: [
+                Json { status: "inventory_only", displayName: "One" },
+                Json { status: "measured", displayName: "Two" }
+            ],
+            notices: ["no_measurable_accounts"]
+        })
+        unavailHtml := renderHtml(ReportVisuals("test", unavailable, false, "coverage"))
+        for phrase in [
+            "Not measured: One",
+            "Measured from cost data: Two",
+            "cannot be measured",
+            "No commitment or usage spend"
+        ] {
+            assertContains(unavailHtml, phrase)
+        }
+    }
+
+    [test]
+    func switching_network_figure_updates_group_shares_and_toggling_commitment_lines_keeps_table() {
+        total := Json { bytes: 2000, estimatedCost: 10 }
+        row := Json {
+            id: "one",
+            currency: "USD",
+            label: "First",
+            groupKey: "one",
+            points: [total.set("bucket", "2026-01-01")],
+            total
+        }
+        base := Json {
+            groupBy: "account",
+            granularity: "daily",
+            buckets: ["2026-01-01"],
+            overall: [row],
+            series: [row]
+        }
+        networkNode := ReportVisuals(
+            "a",
+            base.set("groups", [row.set("bytes", 100).set("estimatedCost", 1)]),
+            true,
+            "both"
+        )
+        assertContains(renderHtml(networkNode), "10.0%")
+        controlClick(networkNode, "Bytes")
+        assertContains(renderHtml(networkNode), "5.0%")
+        controlClick(networkNode, "Estimated cost")
+        assertContains(renderHtml(networkNode), "10.0%")
+
+        commitmentNode := ReportVisuals(
+            "b",
+            base.set("series", [row, row.set("id", "two").set("label", "Second")]),
+            false,
+            "coverage"
+        )
+        controlClick(commitmentNode, "First")
+        controlClick(commitmentNode, "Second")
+        assertContains(renderHtml(commitmentNode), "Select a series")
+        controlChange(commitmentNode, "Chart", "netSavings")
+        controlClick(commitmentNode, "First")
+        afterHtml := renderHtml(commitmentNode)
+        assert(!contains(afterHtml, "Select a series"))
+        assertContains(afterHtml, "Second")
+    }
+}

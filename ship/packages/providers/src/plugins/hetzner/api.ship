@@ -1,0 +1,123 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    typedApiGet,
+    typedApiPost,
+    typedApiPut,
+    typedApiDelete
+} from "@infrawrench/ship-plugin-base/typed_api_client"
+import { jsonValue, readJson } from "std/json"
+import { trim, split, startsWith, substring, len, indexOf } from "std/str"
+import { finite, floor } from "std/math"
+import {
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+
+export func cloudConfig(token: string, caCert: string) Json {
+    return Json {
+        vendor: "Hetzner",
+        baseUrl: "https://api.hetzner.cloud/v1",
+        headers: Json { Authorization: "Bearer " + token },
+        caCert,
+        contentType: "with-body"
+    }
+}
+
+export func storageBoxConfig(token: string, caCert: string) Json {
+    return Json {
+        vendor: "Hetzner",
+        baseUrl: "https://api.hetzner.com/v1",
+        headers: Json { Authorization: "Bearer " + token },
+        caCert,
+        contentType: "with-body"
+    }
+}
+
+export func hetznerGet(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return typedApiGet(cfg, http, path, query)
+}
+
+export func hetznerPost(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiPost(cfg, http, path, query, body)
+}
+
+export func hetznerPut(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiPut(cfg, http, path, query, body)
+}
+
+export func hetznerDelete(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return typedApiDelete(cfg, http, path, query)
+}
+
+export func hetznerGetAll(cfg: Json, http: HttpHostServices, path: string, listKey: string, query: Json) Json {
+    pageSize := 50
+    maxPages := 50
+    var all: Json[] = []
+    var page = 1
+    for page <= maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("page", jsonValue(page)).set("per_page", jsonValue(pageSize))
+        res := typedApiGet(cfg, http, path, q)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, "Hetzner", path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, error: checked.text("error"), incompleteList: true }
+        }
+        rows := checked.rows("items")
+        for row in rows { all.push(row) }
+
+        meta := body.get("meta")
+        pagination := meta.kind() == "object" ? meta.get("pagination") : jsonValue(null)
+        totalVal := pagination.kind() == "object" ? pagination.get("total_entries") : jsonValue(null)
+        hasTotal := totalVal.kind() == "number" && finite(totalVal.asNum())
+        if rows.length == 0 || rows.length < pageSize || (hasTotal && all.length >= totalVal.asNum()) {
+            return Json { ok: true, items: all }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError("Hetzner", path, all.length, maxPages, 0)
+    return Json { ok: false, error: truncErr.errorMessage(), incompleteList: true }
+}
+
+export func trailingId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    return parts.length > 0 ? parts[parts.length - 1] : ""
+}
+
+export func formBool(val: string) Json {
+    if val == "true" { return jsonValue(true) }
+    if val == "false" { return jsonValue(false) }
+    return jsonValue(null)
+}
+
+export func parseNum(raw: string) Json {
+    var t = trim(raw)
+    if t == "" { return jsonValue(null) }
+    if startsWith(t, "+") { t = substring(t, 1, len(t)) }
+    if startsWith(t, ".") { t = "0" + t }
+    if startsWith(t, "-.") { t = "-0" + substring(t, 1, len(t)) }
+    var neg = false
+    if startsWith(t, "-") {
+        neg = true
+        t = substring(t, 1, len(t))
+    }
+    dot := indexOf(t, ".")
+    intPart := dot < 0 ? t : substring(t, 0, dot)
+    fracPart := dot < 0 ? "" : substring(t, dot, len(t))
+    var i = 0
+    for i < len(intPart) - 1 && substring(intPart, i, i + 1) == "0" {
+        i = i + 1
+    }
+    norm := (neg ? "-" : "") + substring(intPart, i, len(intPart)) + fracPart
+    parsed := readJson(norm)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return jsonValue(parsed.asNum())
+    }
+    return jsonValue(null)
+}
+
+export func parseIntOr(raw: string, fallback: number) number {
+    p := parseNum(raw)
+    return p.kind() == "number" ? floor(p.asNum()) : fallback
+}

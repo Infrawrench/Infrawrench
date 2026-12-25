@@ -1,0 +1,111 @@
+import { jsonQuote, jsonSubArray } from "std/json"
+import { ProductInfo } from "@infrawrench/ship-ui-core/models"
+import { allProducts, isProductDisabled } from "@infrawrench/ship-ui-core/products"
+
+export func hasChoice(values: string[], id: string) bool {
+    for value in values { if value == id { return true } }
+    return false
+}
+
+export func chosenIds(ids: string[]) string {
+    var data = "["
+    for id in ids { data = data + (data == "[" ? "" : ",") + jsonQuote(id) }
+    return data + "]"
+}
+
+export func offeredApps(checks: string, disabled: string[]) string[] {
+    var enabled: string[] = []
+    var all: string[] = []
+    declared := jsonSubArray(checks,"products")
+    for p in allProducts() {
+        if hasChoice(declared,jsonQuote(p.id)) {
+            all.push(p.id)
+            if !isProductDisabled(disabled,p.id) { enabled.push(p.id) }
+        }
+    }
+    if enabled.length == 0 { return all }
+    return enabled
+}
+
+func productChoices(ids: string[]) ProductInfo[] {
+    var rows: ProductInfo[] = []
+    for p in allProducts() {
+        if hasChoice(ids,p.id) { rows.push(p) }
+    }
+    return rows
+}
+
+export func accountOptions(checks: string, chosen: string[]) string {
+    // A hidden app still counts toward the plugin's full set. Only omit
+    // products when this connection can use everything the plugin offers.
+    offered := offeredApps(checks,[])
+    if offered.length <= 1 { return "" }
+    var selected: string[] = []
+    for id in offered {
+        if hasChoice(chosen,id) { selected.push(id) }
+    }
+    if selected.length == 0 || selected.length == offered.length { return "" }
+    return ",\"products\":" + chosenIds(selected)
+}
+
+func changeProducts(offered: string[], chosen: string[], id: string) string[] {
+    var next: string[] = []
+    for item in offered {
+        if hasChoice(chosen,item) != (item == id) { next.push(item) }
+    }
+    if next.length == 0 { return chosen }
+    return next
+}
+
+export func AccountProducts(offered: string[], chosen: string[], locked: bool, change: (ids: string[]) => void) {
+    fixed := locked || chosen.length == 1
+    return (
+        <div class="flex flex-col shrink-0">
+            <span class="text-xs text-on-surface-tertiary mb-1">Use this connection for</span>
+            <span class="text-xs text-on-surface-faint mb-2 whitespace-normal">Only the apps you pick collect data from this account, and the credential only needs their permissions.</span>
+            <div class="grid grid-cols-2 gap-1.5 w-full">
+                {productChoices(offered).map((app) => (
+                    <button
+                        role="checkbox" ariaLabel={app.name}
+                        ariaChecked={hasChoice(chosen,app.id)}
+                        disabled={locked || (chosen.length == 1 && hasChoice(chosen,app.id))}
+                        onClick={() => { if !locked { change(changeProducts(offered,chosen,app.id)) } }}
+                        class={hasChoice(chosen,app.id) ? "flex items-center gap-2 rounded-lg border px-2 py-1.5 text-sm border-border-strong bg-surface-overlay text-on-surface-secondary" : "flex items-center gap-2 rounded-lg border px-2 py-1.5 text-sm border-border text-on-surface-tertiary"}
+                    >
+                        <div class={hasChoice(chosen,app.id) ? "size-[13px] rounded-sm shrink-0 flex justify-center items-center " + (fixed ? "bg-[#757575]" : "bg-[#a3c7fa]") : "size-[13px] rounded-sm shrink-0 border border-on-surface-muted/60 bg-surface-sunken"}>
+                            {hasChoice(chosen,app.id) ? <icon name="check" class="size-3 text-[#3b3b3b]" /> : <div class="hidden" />}
+                        </div>
+                        <div class="flex items-center justify-center shrink-0 rounded-lg bg-surface-overlay size-5">
+                            <icon name={app.id} class={"size-2.5 " + app.tintClass} />
+                        </div>
+                        <span class="min-w-0 truncate">{app.name}</span>
+                    </button>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { jsonValue, readJson } from "std/json"
+    import { getPluginPreflight } from "@infrawrench/ship-plugins"
+
+    [test]
+    func restricted_org_submits_only_enabled_apps_in_provider_independent_order() {
+        aws := getPluginPreflight("aws")
+        parseOptions := (ids: string[]) => readJson("{\"pluginId\":\"aws\"" + accountOptions(aws, ids) + "}")
+
+        all := offeredApps(aws, [])
+        assertEq(all, ["infrastructure", "costs", "observability"])
+        assert(parseOptions(all).equivalent(Json { pluginId: "aws" }))
+
+        limited := offeredApps(aws, ["costs"])
+        assertEq(limited, ["infrastructure", "observability"])
+        assert(parseOptions(["observability", "infrastructure"]).get("products").equivalent(jsonValue(limited)))
+        assert(parseOptions(["retired", "costs", "costs"]).get("products").equivalent(jsonValue(["costs"])))
+        assert(parseOptions(offeredApps(aws, ["costs", "observability"])).get("products").equivalent(jsonValue(["infrastructure"])))
+        assertEq(accountOptions("", []), "")
+    }
+}

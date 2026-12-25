@@ -1,0 +1,242 @@
+import { readJson, jsonField } from "std/json"
+import { filter, slice, sorted } from "std/collections"
+import { join } from "std/str"
+import { round } from "std/math"
+import { orgRequest } from "../organization"
+import { amount } from "../records"
+import { parseCostQuery } from "../dashboard/query/parse"
+import { formatCostQuery } from "../dashboard/query/format"
+import { Boundary, bytesLabel, networkScope, FlowPairs } from "./Network"
+import { ExternalLink, Subheading, field, primary, secondary } from "./Labels"
+import { entityPath } from "./feeds"
+import { CostTerms } from "./Filters"
+
+export func clusterChoices(data: Json) Json[] {
+    return filter(data.rows("accounts"),(account: Json) => account.flag("supportsFlows") && account.flag("recut"))
+}
+
+export func billedSource(account: string, rows: string) Json {
+    base := entityPath("/network-flows/kubernetes",account)
+    if base == "" { return Json { error: "Choose a cluster." } }
+    query := readJson(formatCostQuery(rows))
+    if query.text("error") != "" { return query }
+    body := query.text("text") == "" ? Json { billedQuery: null } : Json { billedQuery: query.text("text") }
+    return Json { method: "PUT", path: base + "/settings", body }
+}
+
+func BilledEditor(org: string, token: string, account: string, query: string, save: (job: Json) => void) {
+    var editing = false
+    var rows = ""
+    var invalid = false
+    return (
+        <div class="border border-border rounded-xl p-3 flex flex-col gap-2">
+            <div class="flex justify-between items-center">
+                <Subheading title="Billed data transfer" />
+                {!editing ? <button class="text-xs underline" onClick={() => {
+                    rows = jsonField(parseCostQuery(query),"filters")
+                    invalid = false
+                    editing = true
+                }}>{query == "" ? "Set up" : "Edit"}</button> : null}
+            </div>
+            {!editing ? <p class="text-xs text-on-surface-muted whitespace-normal">{query != "" ? "Allocating the cost rows matching: " + query :
+                "Choose the cost rows that cover this cluster’s data transfer to allocate billed amounts alongside the estimates."}</p> : (
+                <div class="flex flex-col gap-2">
+                    <CostTerms org={org} token={token} label="Billed data transfer" instance={"billed-" + account} rows={rows}
+                        change={(next: string, blocked: bool) => { rows = next; invalid = blocked }} />
+                    <div class="flex gap-2">
+                        <button class={primary()} disabled={invalid} onClick={() => { if !invalid { save(billedSource(account,rows)) } }}>Save</button>
+                        {query != "" ? <button class={secondary()} onClick={() => { save(billedSource(account,"[]")) }}>Clear</button> : null}
+                        <button class={secondary()} onClick={() => { editing = false }}>Cancel</button>
+                    </div>
+                </div>
+            )}
+        </div>
+    )
+}
+
+func methodLabel(method: string) string {
+    return method == "flow_log" ? "Cloud flow logs" : method == "in_cluster_flows" ? "In-cluster flows" : method == "counter_estimate" ? "Pod counters only" : "Mixed"
+}
+
+// What the totals mean: the estimate, the bill it was cut from, and how much of the traffic was really observed.
+func headline(report: Json) string[] {
+    currency := report.text("currency")
+    totals := report.get("totals")
+    billed := report.get("billed")
+    var lines = [amount(totals.num("estimatedCost"),currency) + " estimated at list price over " + bytesLabel(totals.num("bytes")) +
+        " between " + report.get("range").text("from") + " and " + report.get("range").text("to") + "."]
+    if billed.get("billedCost").present() {
+        lines.push(amount(billed.num("billedCost"),currency) + " billed for this cluster's data transfer: " + amount(totals.num("allocatedCost"),currency) +
+            " allocated to workloads, " + amount(totals.num("unallocatedCost"),currency) + " not explained by observed traffic.")
+    }
+    if billed.text("basis") == "bytes" { lines.push("No traffic had a known boundary, so the bill was split by bytes alone. Treat it as a ranking.") }
+    if billed.num("scaledDays") > 0 { lines.push("On " + billed.num("scaledDays") + " day(s) the bill was under the list estimate, so every row was scaled down to match.") }
+    if billed.num("daysWithoutBilled") > 0 { lines.push("" + billed.num("daysWithoutBilled") + " day(s) have traffic but no billed rows yet, so nothing was allocated for them.") }
+    var observed = 0
+    var counted = 0
+    var methods: string[] = []
+    for entry in report.rows("methods") {
+        bytes := entry.num("bytes")
+        if entry.text("method") == "flow_log" { observed = observed + bytes }
+        if entry.text("method") == "counter_estimate" { counted = counted + bytes }
+        methods.push(methodLabel(entry.text("method")) + " " + percent(bytes,totals.num("bytes")) + "%")
+    }
+    lines.push("" + percent(observed,totals.num("bytes")) + "% of bytes have boundaries from cloud flow logs; " + percent(counted,totals.num("bytes")) +
+        "% come from pod counters alone, with no destination." + (methods.length == 0 ? "" : " " + join(methods," · ")))
+    return lines
+}
+
+func percent(bytes: number, total: number) number { return total > 0 ? round(bytes / total * 100) : 0 }
+
+func topScopes(entry: Json) string[] {
+    mix := entry.get("byScope")
+    used := filter(mix.keys(),(scope: string) => mix.num(scope) > 0)
+    return slice(sorted(used,(a: string,b: string) => mix.num(b) - mix.num(a)),0,3)
+}
+
+func Sources(status: Json) {
+    return (
+        <div class="flex flex-col gap-1">
+            {status.text("lastError") != "" ? (
+                <div class="flex items-center gap-2 text-xs text-danger">
+                    <span role="alert" class="whitespace-normal">{status.text("lastError")}</span>
+                    <ExternalLink label="How to fix" href={status.text("lastErrorHelpUrl")} />
+                </div>
+            ) : null}
+            {status.rows("sources").map((source) => !source.flag("usable") && source.text("unusableReason") != "" ? (
+                <div class="flex items-center gap-2 text-xs text-on-surface-muted">
+                    <span class="whitespace-normal">{source.text("unusableReason")}</span>
+                    <ExternalLink label="Docs" href={source.text("helpUrl")} />
+                </div>
+            ) : null)}
+        </div>
+    )
+}
+
+func ClusterRows(title: string, rows: Json[], currency: string) {
+    return (
+        <div class="flex flex-col gap-2">
+            <Subheading title={title} />
+            <div class="flex flex-col border border-border rounded-xl overflow-hidden">
+                {slice(rows,0,20).map((entry) => (
+                    <div class="flex items-start justify-between gap-3 px-3 py-2 border-b border-border">
+                        <div class="flex min-w-0 flex-1 flex-col gap-1">
+                            <span class="truncate text-sm font-medium">{entry.text("label") == "" ? networkScope(entry.text("scope")) : entry.text("label")}</span>
+                            <div class="flex flex-wrap items-center gap-2 text-xs text-on-surface-muted">
+                                {topScopes(entry).map((scope) => (<Boundary scope={scope} />))}
+                                <span>{bytesLabel(entry.num("bytes"))}</span>
+                                {entry.text("method") != "" ? <span class={entry.text("method") == "counter_estimate" ? "text-warning" : "text-on-surface-muted"}>{methodLabel(entry.text("method"))}</span> : null}
+                                {entry.text("kind") == "node" ? <span>not tied to a pod</span> : null}
+                            </div>
+                        </div>
+                        <div class="flex flex-col items-end">
+                            <span class="text-sm font-medium">{amount(entry.num("estimatedCost"),currency) + " estimated"}</span>
+                            {entry.get("allocatedCost").present() ? <span class="text-xs text-on-surface-faint">{amount(entry.num("allocatedCost"),currency) + " billed"}</span> : null}
+                        </div>
+                    </div>
+                ))}
+            </div>
+            {rows.length > 20 ? <span class="text-xs text-on-surface-muted">{"" + (rows.length - 20) + " more not shown."}</span> : null}
+        </div>
+    )
+}
+
+export func KubernetesNetwork(org: string, token: string, data: Json, save: (job: Json) => void) {
+    clusters := clusterChoices(data)
+    if clusters.length == 0 { return <div class="hidden" /> }
+    var account = ""
+    var current = ""
+    var report = Json {}
+    var generation = 0
+    if account == "" { account = clusters[0].text("accountId") }
+    key := org + "/" + account
+    if current != key {
+        current = key
+        report = Json {}
+        generation = generation+1
+        ticket := generation
+        path := entityPath("/network-flows/kubernetes",account)
+        spawn (() => {
+            response := readJson(orgRequest(org,token,"GET",path,""))
+            if ticket == generation { report = response }
+        })()
+    }
+    currency := report.text("currency")
+    workloads := filter(report.rows("workloads"),(item: Json) => item.text("kind") != "namespace")
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex items-start justify-between gap-3">
+                <p class="flex-1 text-xs text-on-surface-muted whitespace-normal">Pod traffic by namespace and workload, by zone, region and internet. The totals above already count these bytes.</p>
+                <select id="cost-cluster" ariaLabel="Cluster" value={account} class={field()} onChange={(id: string) => { account = id }}>
+                    {clusters.map((item) => (<option value={item.text("accountId")}>{item.text("displayName")}</option>))}
+                </select>
+            </div>
+            {report.text("error") != "" ? (
+                <div role="alert" class="flex gap-2 text-sm text-danger">
+                    <span>{report.text("error")}</span>
+                    <button class="underline" onClick={() => { current = "" }}>Retry</button>
+                </div>
+            ) : report.keys().length == 0 ? <span role="status" class="text-sm text-on-surface-faint">Loading…</span> : (
+                <div class="flex flex-col gap-3">
+                    <BilledEditor org={org} token={token} account={account} query={report.get("billed").text("query")} save={save} />
+                    {report.get("billed").text("error") != "" ? <span role="alert" class="text-xs text-warning">{report.get("billed").text("error")}</span> : null}
+                    <Sources status={report.get("collection")} />
+                    {report.get("totals").num("bytes") == 0 ? <span class="text-xs text-on-surface-muted">Nothing collected yet. Collection runs daily once network flow collection is on.</span> :
+                        <div class="flex flex-col gap-1 rounded-xl border border-border p-3 text-xs text-on-surface-secondary">
+                            {headline(report).map((line) => (<span class="whitespace-normal">{line}</span>))}
+                        </div>}
+                    {report.rows("scopes").length > 0 ? <ClusterRows title="By traffic class" rows={report.rows("scopes")} currency={currency} /> : null}
+                    {report.rows("namespaces").length > 0 ? <ClusterRows title="By namespace" rows={report.rows("namespaces")} currency={currency} /> : null}
+                    {workloads.length > 0 ? <ClusterRows title="By workload" rows={workloads} currency={currency} /> : null}
+                    {report.rows("topTalkers").length > 0 ? <FlowPairs title="Top talkers" rows={report.rows("topTalkers")} /> : null}
+                </div>
+            )}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertContains, assertEq } from "std/testing"
+
+    [test]
+    func kubernetes_reports_only_offer_recut_sources_and_clear_billed_source_with_null_query() {
+        accounts := [
+            Json { accountId: "a", supportsFlows: true, recut: true },
+            Json { accountId: "b", supportsFlows: true, recut: false },
+            Json { accountId: "c", supportsFlows: false, recut: true }
+        ]
+        choices := clusterChoices(Json { accounts })
+        assertEq(choices.length, 1)
+        assert(choices[0].equivalent(accounts[0]))
+
+        assert(billedSource("cloud/qa", "[]").equivalent(Json {
+            method: "PUT",
+            path: "/network-flows/kubernetes/cloud%2Fqa/settings",
+            body: Json { billedQuery: jsonValue(null) }
+        }))
+        withFilter := billedSource(
+            "cloud/qa",
+            "[{\"dimension\":\"provider\",\"op\":\"in\",\"values\":[\"aws\"]}]"
+        )
+        assertEq(withFilter.get("body").text("billedQuery"), "provider = 'aws'")
+        badFilter := billedSource(
+            "cloud/qa",
+            "[{\"dimension\":\"tag\",\"op\":\"is_set\",\"values\":[]}]"
+        )
+        assert(badFilter.text("error") != "")
+    }
+
+    [test]
+    func the_headline_tells_the_bill_what_it_left_unexplained_and_how_much_was_observed() {
+        lines := headline(Json { currency: "USD", range: Json { from: "2026-12-01", to: "2026-12-08" },
+            totals: Json { estimatedCost: 10, bytes: 1000, allocatedCost: 6, unallocatedCost: 2 },
+            billed: Json { billedCost: 8, basis: "boundary", scaledDays: 0, daysWithoutBilled: 1 },
+            methods: [Json { method: "flow_log", bytes: 750 }, Json { method: "counter_estimate", bytes: 250 }] })
+        assertEq(lines.length, 4)
+        assertContains(lines[1], "not explained by observed traffic")
+        assertContains(lines[3], "75% of bytes have boundaries")
+        assertEq(topScopes(Json { byScope: Json { a: 1, b: 5, c: 0 } })[0], "b")
+    }
+}

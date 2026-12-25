@@ -1,0 +1,26 @@
+import { contains, len, split, substring } from "std/str"
+
+const CONTROLS = "\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u000b\u000c\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f\u007f"
+
+// Whether a value cannot be text, so that editing would spoil it.
+export func looksBinary(value: string) bool {
+    if contains(value, "\u0000") { return true }
+    sample := len(value) > 4096 ? substring(value, 0, 4096) : value
+    var odd = 0
+    for char in split(sample, "") { if contains(CONTROLS, char) { odd = odd + 1 } }
+    return odd > len(sample) * 0.05
+}
+
+[cfg(test)]
+mod tests {
+    import { assert } from "std/testing"
+
+    [test]
+    func only_a_value_full_of_control_characters_is_binary() {
+        assert(!looksBinary(""))
+        assert(!looksBinary("{\n\t\"a\": \"é\"\r\n}"))
+        assert(looksBinary("ab\u0000c"))
+        assert(looksBinary("\u0001\u0002ab"))
+        assert(!looksBinary("a long line of text with one bell \u0007 in it"))
+    }
+}

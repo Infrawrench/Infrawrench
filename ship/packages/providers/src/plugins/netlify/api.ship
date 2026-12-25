@@ -1,0 +1,186 @@
+import { jsonValue } from "std/json"
+import { trim, split, toLower, startsWith, endsWith, indexOf, substring, len } from "std/str"
+import { includes } from "std/collections"
+import {
+    appendQuery,
+    requireListPage,
+    listTruncatedError,
+    followableLink
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import {
+    typedApiGet,
+    typedApiPost,
+    typedApiPut,
+    typedApiPatch,
+    typedApiDelete
+} from "@infrawrench/ship-plugin-base/typed_api_client"
+
+export func netlifyBaseUrl() string { return "https://api.netlify.com/api/v1" }
+export func netlifyPageSize() number { return 100 }
+export func netlifyMaxPages() number { return 100 }
+
+export func createNetlifyApiConfig(accessToken: string, caCert: string) Json {
+    return Json {
+        vendor: "Netlify",
+        baseUrl: netlifyBaseUrl(),
+        headers: Json {
+            Authorization: "Bearer " + accessToken,
+            Accept: "application/json"
+        },
+        caCert,
+        contentType: "with-body"
+    }
+}
+
+export func isRefusalStatus(status: number) bool {
+    return status == 401 || status == 403 || status == 404
+}
+
+export func netlifyGet(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return typedApiGet(cfg, http, path, query)
+}
+
+export func netlifyPost(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiPost(cfg, http, path, query, body)
+}
+
+export func netlifyPut(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiPut(cfg, http, path, query, body)
+}
+
+export func netlifyPatch(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiPatch(cfg, http, path, query, body)
+}
+
+export func netlifyDelete(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return typedApiDelete(cfg, http, path, query)
+}
+
+export func parseNextLink(linkHeader: string) string {
+    if trim(linkHeader) == "" { return "" }
+    for rawPart in split(linkHeader, ",") {
+        part := trim(rawPart)
+        if !startsWith(part, "<") { continue }
+        closeIdx := indexOf(part, ">")
+        if closeIdx <= 1 { continue }
+        href := trim(substring(part, 1, closeIdx))
+        rest := substring(part, closeIdx + 1, len(part))
+        for rawParam in split(rest, ";") {
+            param := trim(rawParam)
+            eqIdx := indexOf(param, "=")
+            if eqIdx < 0 { continue }
+            pKey := toLower(trim(substring(param, 0, eqIdx)))
+            if pKey != "rel" { continue }
+            var pVal = trim(substring(param, eqIdx + 1, len(param)))
+            if startsWith(pVal, "\"") && endsWith(pVal, "\"") && len(pVal) >= 2 {
+                pVal = substring(pVal, 1, len(pVal) - 1)
+            }
+            relTokens := split(toLower(pVal), " ")
+            if includes(relTokens, "next") {
+                return href
+            }
+        }
+    }
+    return ""
+}
+
+export func netlifyGetAllPaged(cfg: Json, http: HttpHostServices, path: string, query: Json, partial: bool) Json {
+    var all: Json[] = []
+    var page = 1
+    pageSize := netlifyPageSize()
+    maxPages := netlifyMaxPages()
+    for page <= maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("page", jsonValue(page))
+        q = q.set("per_page", jsonValue(pageSize))
+        res := typedApiGet(cfg, http, path, q)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                "error": res.text("error"),
+                status: res.num("status")
+            }
+        }
+        checked := requireListPage(res.get("body"), "Netlify", path, "")
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                "error": checked.text("error"),
+                status: 0
+            }
+        }
+        rows := checked.rows("items")
+        for row in rows { all.push(row) }
+        if rows.length == 0 || rows.length < pageSize {
+            return Json { ok: true, items: all }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: all, truncated: true }
+    }
+    truncErr := listTruncatedError("Netlify", path, all.length, maxPages, 0)
+    return Json { ok: false, items: [], "error": truncErr.errorMessage(), status: 0 }
+}
+
+export func netlifyGetAllLinks(cfg: Json, http: HttpHostServices, path: string, query: Json, partial: bool) Json {
+    var all: Json[] = []
+    var currentUrl = cfg.text("baseUrl") + appendQuery(path, query)
+    var pages = 0
+    maxPages := netlifyMaxPages()
+    for pages < maxPages {
+        res := typedRestRequest(Json {
+            vendor: "Netlify",
+            url: currentUrl,
+            errorPath: path,
+            method: "GET",
+            headers: cfg.get("headers"),
+            caCert: cfg.text("caCert"),
+            contentType: "with-body",
+            responseAs: "json"
+        }, http)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                "error": res.text("error"),
+                status: res.num("status")
+            }
+        }
+        checked := requireListPage(res.get("body"), "Netlify", path, "")
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                "error": checked.text("error"),
+                status: 0
+            }
+        }
+        for row in checked.rows("items") { all.push(row) }
+        linkHeader := res.get("headers").text("link")
+        nextRaw := parseNextLink(linkHeader)
+        if nextRaw == "" {
+            return Json { ok: true, items: all }
+        }
+        followed := followableLink(nextRaw, currentUrl, "Netlify", path, [])
+        if !followed.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                "error": followed.text("error"),
+                status: 0
+            }
+        }
+        currentUrl = followed.text("url")
+        pages = pages + 1
+    }
+    if partial {
+        return Json { ok: true, items: all, truncated: true }
+    }
+    truncErr := listTruncatedError("Netlify", path, all.length, maxPages, 0)
+    return Json { ok: false, items: [], "error": truncErr.errorMessage(), status: 0 }
+}

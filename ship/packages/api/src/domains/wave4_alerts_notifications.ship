@@ -1,0 +1,1952 @@
+import { pushDeviceRoutes } from "../push_devices"
+import { Alert, emailConfigured, pushTo, unsubscribeSignature } from "../deliver"
+import { findRow, findRows } from "../found"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "../trials"
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { eprintln } from "std/io"
+import { SqlDb, sqlExec, sqlQuery, sqlQueryOne } from "std/sql"
+import { timingSafeEqual, uuid } from "std/crypto"
+import { eventSubscriptionRoutes } from "../event_subscriptions"
+import { dict, includes, compareText } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { trim, toLower, startsWith, endsWith, contains, split, join, replace, len, substring, indexOf, lastIndexOf, stripPrefix, decodeBase64Url } from "std/str"
+import { floor, trunc, finite, min, clamp, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis, dayInZone } from "std/time"
+import { testPattern } from "std/regex"
+import { encodeUrlComponent } from "std/url"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import { deliveryAcknowledged } from "../paging"
+import { nowUnix, newId, listDomainRecords, getDomainRecord, upsertDomainRecord, deleteDomainRecord, appendRoutes } from "../store"
+import { currentMillis, jsonColumn, recordAuditEvent, timeOrNull } from "../auth"
+import { sendDigestNow } from "../digest"
+
+// ============================================================================
+// Domain storage keys & limits
+// ============================================================================
+
+const DOMAIN_ALERT_EMAIL_SETTINGS = "alert_email_settings"
+const DOMAIN_ALERT_EMAIL_SUPPRESSIONS = "alert_email_suppressions"
+const DOMAIN_ALERT_RULES = "alert_rules"
+const DOMAIN_SLACK_CHANNELS = "slack_channels"
+const DOMAIN_MSTEAMS_WEBHOOKS = "msteams_webhooks"
+const DOMAIN_ON_CALL_SCHEDULES = "on_call_schedules"
+const DOMAIN_DIGEST_SETTINGS = "digest_settings"
+const DOMAIN_DIGEST_RECIPIENTS = "digest_email_recipients"
+const DOMAIN_PUSH_PREFERENCES = "push_preferences"
+const DOMAIN_PUSH_DEVICES = "push_devices"
+
+const MAX_ALLOWED_DOMAINS = 50
+const MAX_EMAIL_ADDRESS_LEN = 320
+const MAX_EMAIL_DOMAIN_LEN = 253
+
+const MAX_RULES_PER_ORG = 100
+const MAX_RULE_NAME_LEN = 80
+const MAX_CONDITIONS_PER_RULE = 12
+const MAX_DESTINATIONS_PER_RULE = 20
+const MAX_VALUES_PER_CONDITION = 50
+const MAX_CONDITION_TEXT_LEN = 200
+const MIN_ESCALATION_MINUTES = 1
+const MAX_ESCALATION_MINUTES = 10080
+
+
+
+// ============================================================================
+// Shared pure helpers
+// ============================================================================
+
+func isoFromSec(sec: number) string {
+    return isoFromMillis(sec * 1000)
+}
+
+func escapeHtml(raw: string) string {
+    var out = replace(raw, "&", "&amp;")
+    out = replace(out, "<", "&lt;")
+    out = replace(out, ">", "&gt;")
+    out = replace(out, "\"", "&quot;")
+    out = replace(out, "'", "&#39;")
+    return out
+}
+
+func sortStrings(items: string[]) string[] {
+    var out: string[] = []
+    for item in items {
+        out.push(item)
+    }
+    var i = 1
+    for i < out.length {
+        key := out[i]
+        var j = i - 1
+        for j >= 0 && compareText(out[j], key) > 0 {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = key
+        i = i + 1
+    }
+    return out
+}
+
+func uniqueSortedStrings(items: string[]) string[] {
+    seen := dict<bool>()
+    var out: string[] = []
+    for item in items {
+        if item == "" || seen.has(item) { continue }
+        seen.put(item, true)
+        out.push(item)
+    }
+    return sortStrings(out)
+}
+
+export func isValidTimeZone(tz: string) bool {
+    cleaned := trim(tz)
+    if cleaned == "" { return false }
+    if cleaned == "UTC" || cleaned == "Etc/UTC" { return true }
+    return dayInZone(0, cleaned) != ""
+}
+
+export func emailAddressProblem(raw: string) string {
+    if trim(raw) == "" { return "Email address is required" }
+    if len(trim(raw)) > MAX_EMAIL_ADDRESS_LEN { return "That email address is too long" }
+    return normalizeEmailAddress(raw) == "" ? "That doesn't look like an email address" : ""
+}
+
+export func normalizeEmailAddress(raw: string) string {
+    cleaned := toLower(trim(raw))
+    if cleaned == "" || len(cleaned) > MAX_EMAIL_ADDRESS_LEN { return "" }
+    if !testPattern("^[^\\s@,;<>\\\"]+@[^\\s@,;<>\\\"\\.]+(\\.[^\\s@,;<>\\\"\\.]+)+$", "", cleaned) {
+        return ""
+    }
+    return cleaned
+}
+
+func normalizeEmailDomain(raw: string) string {
+    cleaned := toLower(trim(raw))
+    if startsWith(cleaned, "@") {
+        cleaned = stripPrefix(cleaned, "@")
+    }
+    if cleaned == "" || len(cleaned) > MAX_EMAIL_DOMAIN_LEN { return "" }
+    if !testPattern("^[a-z0-9][a-z0-9-]*(\\.[a-z0-9][a-z0-9-]*)+$", "", cleaned) {
+        return ""
+    }
+    labels := split(cleaned, ".")
+    for label in labels {
+        if label == "" || startsWith(label, "-") || endsWith(label, "-") {
+            return ""
+        }
+    }
+    return cleaned
+}
+
+func emailDomainOf(address: string) string {
+    atIdx := lastIndexOf(address, "@")
+    if atIdx < 0 { return "" }
+    return toLower(substring(address, atIdx + 1, len(address)))
+}
+
+func memberDomainsFromEmails(emails: string[]) string[] {
+    var domains: string[] = []
+    for email in emails {
+        if contains(email, "@") {
+            dom := emailDomainOf(email)
+            if dom != "" { domains.push(dom) }
+        }
+    }
+    return uniqueSortedStrings(domains)
+}
+
+func isEmailAddressAllowed(
+    address: string,
+    externalPolicy: string,
+    allowedDomains: string[],
+    memberDomains: string[]
+) bool {
+    if externalPolicy == "any" { return true }
+    dom := emailDomainOf(address)
+    if dom == "" { return false }
+    return includes(memberDomains, dom) || includes(allowedDomains, dom)
+}
+
+func isAlertSeverity(value: string) bool {
+    return value == "info" || value == "warning" || value == "critical"
+}
+
+func alertTriggerIds() string[] {
+    return [
+        "syncIncidents",
+        "budgetAlerts",
+        "anomalyAlerts",
+        "costChangeAlerts",
+        "commitmentExpiryAlerts",
+        "commitmentIdleAlerts",
+        "unitCostRegressionAlerts",
+        "savingsFindings",
+        "metricAlerts",
+        "resourceDrift",
+        "workflowPages",
+        "providerIncidents",
+        "expiryAlerts",
+        "logMatchAlerts",
+        "postureAlerts",
+        "leakedSecretAlerts",
+        "vulnerabilityAlerts",
+        "probeAlerts",
+        "heartbeatAlerts",
+        "sloAlerts",
+        "scorecardAlerts",
+        "quotaAlerts",
+        "extendedSupportAlerts",
+        "incidentAlerts",
+        "weeklyDigest"
+    ]
+}
+
+func isKnownAlertTrigger(value: string) bool {
+    return includes(alertTriggerIds(), value)
+}
+
+func defaultMutedTriggers() string[] {
+    return ["savingsFindings", "resourceDrift"]
+}
+
+func isValidConditionField(field: string) bool {
+    return field == "trigger" ||
+        field == "severity" ||
+        field == "accountId" ||
+        field == "pluginId" ||
+        field == "resourceTypeId" ||
+        field == "amountCents" ||
+        field == "key" ||
+        field == "text"
+}
+
+func isValidDestinationKind(kind: string) bool {
+    return kind == "push" ||
+        kind == "slack" ||
+        kind == "msteams" ||
+        kind == "on-call" ||
+        kind == "github-issues" ||
+        kind == "email-member" ||
+        kind == "email-address" ||
+        kind == "paging-provider" ||
+        kind == "provider-on-call"
+}
+
+func isIntInRange(val: Json, low: number, high: number) bool {
+    if !val.present() || val.kind() != "number" { return false }
+    n := val.asNum()
+    return finite(n) && trunc(n) == n && n >= low && n <= high
+}
+
+func stringArrayFromJson(arr: Json) string[] {
+    var out: string[] = []
+    if arr.kind() != "array" { return out }
+    for item in arr.list() {
+        if item.kind() == "string" {
+            out.push(item.asText())
+        }
+    }
+    return out
+}
+
+func padTwo(n: number) string {
+    return n < 10 ? "0" + n : "" + n
+}
+
+func padFour(n: number) string {
+    if n < 10 { return "000" + n }
+    if n < 100 { return "00" + n }
+    if n < 1000 { return "0" + n }
+    return "" + n
+}
+
+// ISO weekday (1 = Monday .. 7 = Sunday) for a Gregorian date YYYY-MM-DD.
+func isoWeekdayOfDate(year: number, month: number, day: number) number {
+    // Sakamoto's algorithm gives 0 = Sunday .. 6 = Saturday.
+    var y = year
+    if month < 3 { y = y - 1 }
+    offsets := [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4]
+    dow := (y + floor(y / 4) - floor(y / 100) + floor(y / 400) + offsets[month - 1] + day) % 7
+    return dow == 0 ? 7 : dow
+}
+
+// Compute the Monday (YYYY-MM-DD) of the last complete Monday..Sunday week
+// relative to `stamp` (unix seconds) in `tz`.
+func computeLastCompletedWeekStart(stamp: number, tz: string) string {
+    zone := isValidTimeZone(tz) ? tz : "UTC"
+    localDay := dayInZone(stamp * 1000, zone)
+    if len(localDay) < 10 {
+        localDay = substring(isoFromSec(stamp), 0, 10)
+    }
+    parts := split(localDay, "-")
+    if parts.length < 3 { return "1970-01-05" }
+    year := parseNumber(parts[0])
+    month := parseNumber(parts[1])
+    day := parseNumber(parts[2])
+    if !finite(year) || !finite(month) || !finite(day) { return "1970-01-05" }
+    weekday := isoWeekdayOfDate(year, month, day)
+    // Days back to the Monday of the PREVIOUS complete week: (weekday - 1) + 7
+    daysBack := (weekday - 1) + 7
+    noonUtcMs := isoMillis(padFour(year) + "-" + padTwo(month) + "-" + padTwo(day) + "T12:00:00.000Z")
+    if !finite(noonUtcMs) { return localDay }
+    targetMs := noonUtcMs - (daysBack * 86400 * 1000)
+    return substring(isoFromMillis(targetMs), 0, 10)
+}
+
+// ============================================================================
+// Section 1: Alert email & public unsubscribe (6 routes)
+// ============================================================================
+
+struct UnsubscribeTokenPayload {
+    valid: bool
+    orgId: string
+    email: string
+}
+
+func verifyUnsubscribeToken(ctx: RouteContext, token: string) UnsubscribeTokenPayload {
+    if token == "" {
+        return UnsubscribeTokenPayload { valid: false, orgId: "", email: "" }
+    }
+    dot := indexOf(token, ".")
+    if dot <= 0 {
+        return UnsubscribeTokenPayload { valid: false, orgId: "", email: "" }
+    }
+    payload := substring(token, 0, dot)
+    sig := substring(token, dot + 1, len(token))
+    expected := unsubscribeSignature(ctx.services, payload)
+    if expected == "" || !timingSafeEqual(sig, expected) {
+        return UnsubscribeTokenPayload { valid: false, orgId: "", email: "" }
+    }
+    decoded := decodeBase64Url(payload)
+    if decoded == "" {
+        return UnsubscribeTokenPayload { valid: false, orgId: "", email: "" }
+    }
+    nl := indexOf(decoded, "\n")
+    if nl <= 0 {
+        return UnsubscribeTokenPayload { valid: false, orgId: "", email: "" }
+    }
+    orgId := substring(decoded, 0, nl)
+    email := toLower(trim(substring(decoded, nl + 1, len(decoded))))
+    if orgId == "" || !contains(email, "@") {
+        return UnsubscribeTokenPayload { valid: false, orgId: "", email: "" }
+    }
+    return UnsubscribeTokenPayload { valid: true, orgId, email }
+}
+
+func renderUnsubscribePage(title: string, bodyHtml: string) string {
+    return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"robots\" content=\"noindex\">\n<title>" +
+        escapeHtml(title) +
+        "</title>\n<style>\n  body { font-family: -apple-system, Segoe UI, Helvetica, Arial, sans-serif; background: #0f1115; color: #e6e8ee; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }\n  main { max-width: 32rem; padding: 2rem; background: #171a21; border-radius: 12px; border: 1px solid #262a33; }\n  h1 { font-size: 1.25rem; margin: 0 0 1rem; }\n  p { line-height: 1.5; }\n  p.hint { color: #9aa1b2; font-size: 0.85rem; }\n  button { background: #4f6df5; color: #fff; border: 0; border-radius: 8px; padding: 0.6rem 1.2rem; font-size: 1rem; cursor: pointer; }\n</style>\n</head>\n<body>\n<main>\n" +
+        bodyHtml +
+        "\n</main>\n</body>\n</html>"
+}
+
+func invalidUnsubscribeHtml() string {
+    return renderUnsubscribePage(
+        "Link not valid",
+        "<h1>This unsubscribe link is not valid</h1>\n  <p>It may have been copied incompletely. Use the Unsubscribe link at the bottom of the most recent alert email instead.</p>"
+    )
+}
+
+func htmlReply(status: number, body: string) HttpReply {
+    return httpReply(status, Json { "content-type": "text/html; charset=UTF-8" }, body)
+}
+
+func lookupOrgName(db: SqlDb, orgId: string) string {
+    return match sqlQueryOne(db, "SELECT COALESCE(display_name, '') AS name FROM organizations WHERE id = $1", [jsonValue(orgId)]) {
+        err(_) => "",
+        ok(row) => row.present() ? row.text("name") : "",
+    }
+}
+
+func listAlertEmailMembers(db: SqlDb, orgId: string) Json[] {
+    var empty: Json[] = []
+    rows := match sqlQuery(
+        db,
+        "SELECT u.id, COALESCE(u.display_name, '') AS name, u.email FROM organization_members m INNER JOIN users u ON u.id = m.user_id WHERE m.organization_id = $1",
+        [jsonValue(orgId)]
+    ) {
+        err(_) => empty,
+        ok(r) => r,
+    }
+    var out: Json[] = []
+    for row in rows {
+        rawName := row.text("name")
+        emailLower := toLower(row.text("email"))
+        out.push(Json {
+            userId: row.text("id"),
+            name: rawName != "" ? jsonValue(rawName) : jsonValue(null),
+            email: emailLower
+        })
+    }
+    // Sort alphabetically by name ?? email
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curKey := cur.text("name") != "" ? cur.text("name") : cur.text("email")
+        var j = i - 1
+        for j >= 0 {
+            prev := out[j]
+            prevKey := prev.text("name") != "" ? prev.text("name") : prev.text("email")
+            if compareLabels(prevKey, curKey) <= 0 { break }
+            out[j + 1] = prev
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func loadAlertEmailSettings(db: SqlDb, orgId: string) Json {
+    rec := getDomainRecord(db, DOMAIN_ALERT_EMAIL_SETTINGS, orgId, "default")
+    var policy = "member-domains"
+    var domains: string[] = []
+    if rec.text("id") != "" {
+        rawPolicy := rec.text("externalPolicy")
+        if rawPolicy == "any" || rawPolicy == "member-domains" {
+            policy = rawPolicy
+        }
+        var cleaned: string[] = []
+        for item in rec.rows("allowedDomains") {
+            norm := normalizeEmailDomain(item.asText())
+            if norm != "" { cleaned.push(norm) }
+        }
+        domains = uniqueSortedStrings(cleaned)
+    }
+    return Json {
+        externalPolicy: policy,
+        allowedDomains: domains
+    }
+}
+
+func loadAlertEmailOptions(db: SqlDb, orgId: string) Json {
+    members := listAlertEmailMembers(db, orgId)
+    settings := loadAlertEmailSettings(db, orgId)
+    var emails: string[] = []
+    for m in members {
+        emails.push(m.text("email"))
+    }
+    memberDomains := memberDomainsFromEmails(emails)
+    return Json {
+        emailAvailable: emailConfigured(),
+        members,
+        settings,
+        memberDomains
+    }
+}
+
+func listAlertEmailSuppressions(db: SqlDb, orgId: string) Json[] {
+    recs := listDomainRecords(db, DOMAIN_ALERT_EMAIL_SUPPRESSIONS, orgId)
+    var out: Json[] = []
+    for rec in recs {
+        out.push(Json {
+            id: rec.text("id"),
+            email: toLower(rec.text("email")),
+            createdAt: isoFromSec(rec.num("createdAt"))
+        })
+    }
+    // Sort alphabetically by email
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        var j = i - 1
+        for j >= 0 && compareText(out[j].text("email"), cur.text("email")) > 0 {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func loadAlertEmailSettingsView(db: SqlDb, orgId: string) Json {
+    options := loadAlertEmailOptions(db, orgId)
+    settings := options.get("settings")
+    suppressions := listAlertEmailSuppressions(db, orgId)
+    return Json {
+        externalPolicy: settings.text("externalPolicy"),
+        allowedDomains: settings.get("allowedDomains"),
+        emailAvailable: options.flag("emailAvailable"),
+        memberDomains: options.get("memberDomains"),
+        suppressions
+    }
+}
+
+func suppressAlertEmailAddress(ctx: RouteContext, orgId: string, email: string) bool {
+    // Mail programs may follow the link twice at once.
+    return match sqlExec(
+        ctx.db,
+        "INSERT INTO alert_email_suppressions (id, organization_id, email, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT (organization_id, email) DO NOTHING",
+        [jsonValue(uuid()), jsonValue(orgId), jsonValue(toLower(email)), jsonValue(isoFromMillis(currentMillis(ctx.services)))]
+    ) {
+        ok(_) => true,
+        err(e) => {
+            eprintln("Unsubscribing: " + e.message)
+            return false
+        },
+    }
+}
+
+func alertEmailRoutes() Route[] {
+    return [
+        // 1. GET /api/alert-email/unsubscribe
+        Route {
+            method: "GET",
+            pattern: "/api/alert-email/unsubscribe",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                token := ctx.req.queryParam("t")
+                verified := verifyUnsubscribeToken(ctx, token)
+                if !verified.valid {
+                    return htmlReply(400, invalidUnsubscribeHtml())
+                }
+                orgName := lookupOrgName(ctx.db, verified.orgId)
+                if orgName == "" {
+                    return htmlReply(404, invalidUnsubscribeHtml())
+                }
+                bodyHtml := "<h1>Unsubscribe from alert email?</h1>\n  <p><strong>" +
+                    escapeHtml(verified.email) +
+                    "</strong> will stop receiving alert email from\n  <strong>" +
+                    escapeHtml(orgName) +
+                    "</strong> on Infrawrench, whichever budget, alert or routing rule names it.</p>\n  <p class=\"hint\">Other organizations, and the weekly digest, are not affected. An admin of " +
+                    escapeHtml(orgName) +
+                    " can resume delivery from Settings.</p>\n  <form method=\"post\" action=\"/api/alert-email/unsubscribe?t=" +
+                    encodeUrlComponent(token) +
+                    "\">\n    <button type=\"submit\">Unsubscribe</button>\n  </form>"
+                return htmlReply(200, renderUnsubscribePage("Unsubscribe from alert email", bodyHtml))
+            }
+        },
+        // 2. POST /api/alert-email/unsubscribe (RFC 8058 one-click)
+        Route {
+            method: "POST",
+            pattern: "/api/alert-email/unsubscribe",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                token := ctx.req.queryParam("t")
+                verified := verifyUnsubscribeToken(ctx, token)
+                if !verified.valid {
+                    return htmlReply(400, invalidUnsubscribeHtml())
+                }
+                orgName := lookupOrgName(ctx.db, verified.orgId)
+                if orgName == "" {
+                    return htmlReply(404, invalidUnsubscribeHtml())
+                }
+                if !suppressAlertEmailAddress(ctx, verified.orgId, verified.email) {
+                    return htmlReply(500, "<h1>That didn't work</h1>\n  <p>You are still subscribed. Please open the link again in a few minutes.</p>")
+                }
+                recordAuditEvent(
+                    ctx.services,
+                    verified.orgId,
+                    ctx.principal,
+                    "alert_email.unsubscribe",
+                    "alert_email_suppression",
+                    verified.email,
+                    Json { email: verified.email }
+                )
+                bodyHtml := "<h1>You're unsubscribed</h1>\n  <p><strong>" +
+                    escapeHtml(verified.email) +
+                    "</strong> will no longer receive alert email from\n  <strong>" +
+                    escapeHtml(orgName) +
+                    "</strong>.</p>\n  <p class=\"hint\">Changed your mind? Ask an admin of " +
+                    escapeHtml(orgName) +
+                    " to resume delivery from Settings &rarr; Notifications &rarr; Email.</p>"
+                return htmlReply(200, renderUnsubscribePage("Unsubscribed", bodyHtml))
+            }
+        },
+        // 3. GET /api/org/:orgId/alert-email
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/alert-email",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, loadAlertEmailOptions(ctx.db, orgId), Json {})
+            }
+        },
+        // 4. GET /api/org/:orgId/alert-email/settings
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/alert-email/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, loadAlertEmailSettingsView(ctx.db, orgId), Json {})
+            }
+        },
+        // 5. PUT /api/org/:orgId/alert-email/settings
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/alert-email/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" {
+                    return jsonError(400, "Invalid settings")
+                }
+                externalPolicy := body.text("externalPolicy")
+                if externalPolicy != "member-domains" && externalPolicy != "any" {
+                    return jsonError(400, "externalPolicy must be one of member-domains, any")
+                }
+                rawDomains := body.get("allowedDomains")
+                if rawDomains.kind() != "array" {
+                    return jsonError(400, "allowedDomains must be an array")
+                }
+                domainItems := rawDomains.list()
+                if domainItems.length > MAX_ALLOWED_DOMAINS {
+                    return jsonError(400, "At most 50 allowed domains")
+                }
+                var normalizedDomains: string[] = []
+                for item in domainItems {
+                    if item.kind() != "string" {
+                        return jsonError(400, "\"" + item.asText() + "\" is not a domain name")
+                    }
+                    norm := normalizeEmailDomain(item.asText())
+                    if norm == "" {
+                        return jsonError(400, "\"" + item.asText() + "\" is not a domain name")
+                    }
+                    normalizedDomains.push(norm)
+                }
+                cleanedDomains := uniqueSortedStrings(normalizedDomains)
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(
+                    ctx.db,
+                    DOMAIN_ALERT_EMAIL_SETTINGS,
+                    orgId,
+                    "default",
+                    Json {
+                        externalPolicy,
+                        allowedDomains: cleanedDomains
+                    },
+                    stamp
+                )
+                if saved.text("id") == "" {
+                    return jsonError(500, "Failed to save alert email settings")
+                }
+                recordAuditEvent(
+                    ctx.services,
+                    orgId,
+                    ctx.principal,
+                    "alert_email.settings.update",
+                    "alert_email_settings",
+                    orgId,
+                    Json {
+                        externalPolicy,
+                        allowedDomains: cleanedDomains
+                    }
+                )
+                return httpJson(200, loadAlertEmailSettingsView(ctx.db, orgId), Json {})
+            }
+        },
+        // 6. DELETE /api/org/:orgId/alert-email/suppressions/:id
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/alert-email/suppressions/:id",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                suppId := paramOf(ctx, "id")
+                removed := deleteDomainRecord(ctx.db, DOMAIN_ALERT_EMAIL_SUPPRESSIONS, orgId, suppId)
+                if !removed {
+                    return jsonError(404, "Not found")
+                }
+                recordAuditEvent(
+                    ctx.services,
+                    orgId,
+                    ctx.principal,
+                    "alert_email.suppression.remove",
+                    "alert_email_suppression",
+                    suppId,
+                    Json {}
+                )
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// Section 2: Alert routing rules & deliveries (6 routes)
+// ============================================================================
+
+func formatAlertRule(rec: Json) Json {
+    var conds: Json[] = []
+    if rec.get("conditions").kind() == "array" {
+        conds = rec.rows("conditions")
+    }
+    var dests: Json[] = []
+    if rec.get("destinations").kind() == "array" {
+        dests = rec.rows("destinations")
+    }
+    quietHours := rec.get("quietHours").kind() == "object" ? rec.get("quietHours") : jsonValue(null)
+    escalation := rec.get("escalation").kind() == "object" ? rec.get("escalation") : jsonValue(null)
+    enabledVal := rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true
+    continueVal := rec.get("continueOnMatch").kind() == "boolean" ? rec.flag("continueOnMatch") : false
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        enabled: enabledVal,
+        position: rec.num("position"),
+        conditions: conds,
+        destinations: dests,
+        continueOnMatch: continueVal,
+        quietHours,
+        escalation
+    }
+}
+
+func listStoredAlertRules(db: SqlDb, orgId: string) Json[] {
+    recs := listDomainRecords(db, DOMAIN_ALERT_RULES, orgId)
+    var rules: Json[] = []
+    for rec in recs {
+        rules.push(formatAlertRule(rec))
+    }
+    // Sort ascending by position, ties broken by id
+    var i = 1
+    for i < rules.length {
+        cur := rules[i]
+        curPos := cur.num("position")
+        curId := cur.text("id")
+        var j = i - 1
+        for j >= 0 {
+            prev := rules[j]
+            prevPos := prev.num("position")
+            prevId := prev.text("id")
+            if prevPos < curPos || (prevPos == curPos && compareText(prevId, curId) <= 0) {
+                break
+            }
+            rules[j + 1] = prev
+            j = j - 1
+        }
+        rules[j + 1] = cur
+        i = i + 1
+    }
+    return rules
+}
+
+func listOrgAccountsBrief(db: SqlDb, orgId: string) Json[] {
+    var empty: Json[] = []
+    rows := match sqlQuery(
+        db,
+        "SELECT id, display_name, plugin_id FROM accounts WHERE organization_id = $1",
+        [jsonValue(orgId)]
+    ) {
+        err(_) => empty,
+        ok(r) => r,
+    }
+    var out: Json[] = []
+    for row in rows {
+        out.push(Json {
+            id: row.text("id"),
+            displayName: row.text("display_name"),
+            pluginId: row.text("plugin_id")
+        })
+    }
+    return out
+}
+
+func loadSlackChannelsCatalog(db: SqlDb, orgId: string) Json[] {
+    recs := listDomainRecords(db, DOMAIN_SLACK_CHANNELS, orgId)
+    var out: Json[] = []
+    for rec in recs {
+        if rec.get("deletedAt").present() && rec.num("deletedAt") > 0 { continue }
+        cname := rec.text("name") != "" ? rec.text("name") : rec.text("channelName")
+        out.push(Json {
+            id: rec.text("id"),
+            name: cname,
+            isPrivate: rec.flag("isPrivate")
+        })
+    }
+    return out
+}
+
+func loadMsTeamsCatalog(db: SqlDb, orgId: string) Json[] {
+    recs := listDomainRecords(db, DOMAIN_MSTEAMS_WEBHOOKS, orgId)
+    var out: Json[] = []
+    for rec in recs {
+        label := rec.text("label") != "" ? rec.text("label") : rec.text("name")
+        out.push(Json {
+            id: rec.text("id"),
+            label
+        })
+    }
+    return out
+}
+
+// What a destination picker offers, by name.
+export func destinationCatalog(db: SqlDb, orgId: string) Json {
+    email := loadAlertEmailOptions(db, orgId)
+    return Json {
+        slackChannels: loadSlackChannelsCatalog(db, orgId),
+        msTeamsWebhooks: loadMsTeamsCatalog(db, orgId),
+        onCallSchedules: loadOnCallSchedulesCatalog(db, orgId, true),
+        members: email.get("members"),
+        emailAvailable: email.flag("emailAvailable"),
+        emailSettings: email.get("settings"),
+        memberDomains: email.get("memberDomains")
+    }
+}
+
+func loadOnCallSchedulesCatalog(db: SqlDb, orgId: string, enabledOnly: bool) Json[] {
+    recs := listDomainRecords(db, DOMAIN_ON_CALL_SCHEDULES, orgId)
+    var out: Json[] = []
+    for rec in recs {
+        if enabledOnly && rec.get("enabled").kind() == "boolean" && !rec.flag("enabled") {
+            continue
+        }
+        out.push(Json {
+            id: rec.text("id"),
+            name: rec.text("name")
+        })
+    }
+    // Sort alphabetically by name
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        var j = i - 1
+        for j >= 0 && compareText(out[j].text("name"), cur.text("name")) > 0 {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func synthesizeDefaultAlertRule(slackChannels: Json[], msTeamsWebhooks: Json[]) Json {
+    var dests: Json[] = [Json { kind: "push" }]
+    for ch in slackChannels {
+        dests.push(Json { kind: "slack", channelId: ch.text("id") })
+    }
+    for wh in msTeamsWebhooks {
+        dests.push(Json { kind: "msteams", webhookId: wh.text("id") })
+    }
+    return Json {
+        id: "default",
+        name: "All alerts",
+        enabled: true,
+        position: 0,
+        conditions: [
+            Json {
+                field: "trigger",
+                op: "notIn",
+                values: ["resourceDrift", "savingsFindings"]
+            }
+        ],
+        destinations: dests,
+        continueOnMatch: false,
+        quietHours: jsonValue(null),
+        escalation: jsonValue(null)
+    }
+}
+
+func destinationShapeError(dest: Json, what: string) string {
+    if dest.kind() != "object" {
+        return "Unknown " + what + " \"?\""
+    }
+    kind := dest.text("kind")
+    if !isValidDestinationKind(kind) {
+        label := kind != "" ? kind : "?"
+        return "Unknown " + what + " \"" + label + "\""
+    }
+    if kind == "slack" && trim(dest.text("channelId")) == "" {
+        return "A Slack " + what + " needs a channelId"
+    }
+    if kind == "msteams" && trim(dest.text("webhookId")) == "" {
+        return "A Teams " + what + " needs a webhookId"
+    }
+    if kind == "on-call" && trim(dest.text("scheduleId")) == "" {
+        return "An on-call " + what + " needs a scheduleId"
+    }
+    if kind == "email-member" && trim(dest.text("userId")) == "" {
+        return "A member email " + what + " needs a userId"
+    }
+    if kind == "email-address" && normalizeEmailAddress(dest.text("address")) == "" {
+        return "An email " + what + " needs a valid address"
+    }
+    if kind == "paging-provider" {
+        if trim(dest.text("accountId")) == "" || trim(dest.text("targetId")) == "" {
+            return "A paging provider " + what + " needs an accountId and a targetId"
+        }
+    }
+    if kind == "provider-on-call" {
+        if trim(dest.text("accountId")) == "" || trim(dest.text("sourceId")) == "" {
+            return "A provider on-call " + what + " needs an accountId and a sourceId"
+        }
+    }
+    return ""
+}
+
+func canonicalizeDestination(dest: Json) Json {
+    kind := dest.text("kind")
+    if kind == "email-address" {
+        norm := normalizeEmailAddress(dest.text("address"))
+        return Json {
+            kind: "email-address",
+            address: norm != "" ? norm : toLower(trim(dest.text("address")))
+        }
+    }
+    if kind == "push" { return Json { kind: "push" } }
+    if kind == "github-issues" { return Json { kind: "github-issues" } }
+    if kind == "slack" { return Json { kind: "slack", channelId: dest.text("channelId") } }
+    if kind == "msteams" { return Json { kind: "msteams", webhookId: dest.text("webhookId") } }
+    if kind == "on-call" { return Json { kind: "on-call", scheduleId: dest.text("scheduleId") } }
+    if kind == "email-member" { return Json { kind: "email-member", userId: dest.text("userId") } }
+    if kind == "paging-provider" {
+        return Json {
+            kind: "paging-provider",
+            accountId: dest.text("accountId"),
+            targetId: dest.text("targetId")
+        }
+    }
+    if kind == "provider-on-call" {
+        return Json {
+            kind: "provider-on-call",
+            accountId: dest.text("accountId"),
+            sourceId: dest.text("sourceId")
+        }
+    }
+    return dest
+}
+
+struct OwnedDestinations {
+    channelIds: string[]
+    webhookIds: string[]
+    scheduleIds: string[]
+    memberIds: string[]
+    accountIds: string[]
+    externalPolicy: string
+    allowedDomains: string[]
+    memberDomains: string[]
+}
+
+func loadOwnedDestinations(db: SqlDb, orgId: string) OwnedDestinations {
+    slackChannels := loadSlackChannelsCatalog(db, orgId)
+    msTeamsWebhooks := loadMsTeamsCatalog(db, orgId)
+    schedules := loadOnCallSchedulesCatalog(db, orgId, false)
+    emailOptions := loadAlertEmailOptions(db, orgId)
+    accounts := listOrgAccountsBrief(db, orgId)
+
+    var channelIds: string[] = []
+    for c in slackChannels { channelIds.push(c.text("id")) }
+    var webhookIds: string[] = []
+    for w in msTeamsWebhooks { webhookIds.push(w.text("id")) }
+    var scheduleIds: string[] = []
+    for s in schedules { scheduleIds.push(s.text("id")) }
+    var memberIds: string[] = []
+    for m in emailOptions.rows("members") { memberIds.push(m.text("userId")) }
+    var accountIds: string[] = []
+    for a in accounts { accountIds.push(a.text("id")) }
+
+    settings := emailOptions.get("settings")
+    return OwnedDestinations {
+        channelIds,
+        webhookIds,
+        scheduleIds,
+        memberIds,
+        accountIds,
+        externalPolicy: settings.text("externalPolicy"),
+        allowedDomains: stringArrayFromJson(settings.get("allowedDomains")),
+        memberDomains: stringArrayFromJson(emailOptions.get("memberDomains"))
+    }
+}
+
+func checkForeignDestinations(owned: OwnedDestinations, dests: Json[]) string {
+    for dest in dests {
+        kind := dest.text("kind")
+        if kind == "slack" && !includes(owned.channelIds, dest.text("channelId")) {
+            return "That Slack channel is not connected to this organization"
+        }
+        if kind == "msteams" && !includes(owned.webhookIds, dest.text("webhookId")) {
+            return "That Teams channel is not connected to this organization"
+        }
+        if kind == "on-call" && !includes(owned.scheduleIds, dest.text("scheduleId")) {
+            return "That on-call rotation does not belong to this organization"
+        }
+        if kind == "email-member" && !includes(owned.memberIds, dest.text("userId")) {
+            return "That person is no longer a member of this organization; remove their email destination"
+        }
+        if kind == "email-address" {
+            addr := toLower(dest.text("address"))
+            if !isEmailAddressAllowed(addr, owned.externalPolicy, owned.allowedDomains, owned.memberDomains) {
+                return addr + " is outside the domains this organization allows for alert email"
+            }
+        }
+        if kind == "paging-provider" && !includes(owned.accountIds, dest.text("accountId")) {
+            return "That paging provider account does not belong to this organization"
+        }
+        if kind == "provider-on-call" && !includes(owned.accountIds, dest.text("accountId")) {
+            return "That account cannot say who is on call"
+        }
+    }
+    return ""
+}
+
+export struct KnownDestinations {
+    list: Json[]
+    problem: string
+}
+
+// Destinations as they are stored, or why one of them can't be.
+export func shapedDestinations(dests: Json[]) KnownDestinations {
+    var list: Json[] = []
+    for dest in dests {
+        problem := destinationShapeError(dest, "destination")
+        if problem != "" { return KnownDestinations { list, problem } }
+        list.push(canonicalizeDestination(dest))
+    }
+    return KnownDestinations { list, problem: "" }
+}
+
+// Why one of these is not this organization's to send to, or "".
+export func foreignDestinationProblem(db: SqlDb, orgId: string, dests: Json[]) string { return checkForeignDestinations(loadOwnedDestinations(db, orgId), dests) }
+
+struct ValidatedRule {
+    valid: bool
+    message: string
+    rule: Json
+}
+
+func validateAndNormalizeAlertRule(rawRule: Json, position: number, owned: OwnedDestinations) ValidatedRule {
+    if rawRule.kind() != "object" {
+        return ValidatedRule { valid: false, message: "each rule must be an object", rule: Json {} }
+    }
+    if rawRule.get("name").kind() != "string" {
+        return ValidatedRule { valid: false, message: "name is required", rule: Json {} }
+    }
+    name := trim(rawRule.text("name"))
+    if name == "" {
+        return ValidatedRule { valid: false, message: "Rule name is required", rule: Json {} }
+    }
+    if len(name) > MAX_RULE_NAME_LEN {
+        return ValidatedRule { valid: false, message: "Rule name must be 80 characters or fewer", rule: Json {} }
+    }
+
+    // Conditions
+    var conditions: Json[] = []
+    rawConds := rawRule.get("conditions")
+    if rawConds.present() {
+        if rawConds.kind() != "array" {
+            return ValidatedRule { valid: false, message: "conditions must be an array", rule: Json {} }
+        }
+        condList := rawConds.list()
+        if condList.length > MAX_CONDITIONS_PER_RULE {
+            return ValidatedRule { valid: false, message: "A rule can have at most 12 conditions", rule: Json {} }
+        }
+        for cond in condList {
+            if cond.kind() != "object" {
+                return ValidatedRule { valid: false, message: "Unknown condition field \"?\"", rule: Json {} }
+            }
+            field := cond.text("field")
+            if !isValidConditionField(field) {
+                label := field != "" ? field : "?"
+                return ValidatedRule { valid: false, message: "Unknown condition field \"" + label + "\"", rule: Json {} }
+            }
+            op := cond.text("op")
+            if field == "trigger" || field == "accountId" || field == "pluginId" || field == "resourceTypeId" {
+                if op != "in" && op != "notIn" {
+                    return ValidatedRule { valid: false, message: "Invalid operator \"" + op + "\" for " + field, rule: Json {} }
+                }
+                valsJson := cond.get("values")
+                if valsJson.kind() != "array" {
+                    if field == "trigger" {
+                        return ValidatedRule { valid: false, message: "A trigger condition needs a values array", rule: Json {} }
+                    }
+                    return ValidatedRule { valid: false, message: "A condition must list at least one value", rule: Json {} }
+                }
+                valItems := valsJson.list()
+                if valItems.length == 0 {
+                    return ValidatedRule { valid: false, message: "A condition must list at least one value", rule: Json {} }
+                }
+                if valItems.length > MAX_VALUES_PER_CONDITION {
+                    return ValidatedRule { valid: false, message: "A condition can list at most 50 values", rule: Json {} }
+                }
+                var badTriggers: string[] = []
+                for item in valItems {
+                    if field == "trigger" {
+                        if item.kind() != "string" || !isKnownAlertTrigger(item.asText()) {
+                            badTriggers.push(item.asText())
+                        }
+                    } else if item.kind() != "string" {
+                        return ValidatedRule { valid: false, message: "Condition values must be strings", rule: Json {} }
+                    }
+                }
+                if badTriggers.length > 0 {
+                    return ValidatedRule { valid: false, message: "Unknown trigger(s): " + join(badTriggers, ", "), rule: Json {} }
+                }
+            } else if field == "severity" {
+                if op != "gte" && op != "eq" {
+                    return ValidatedRule { valid: false, message: "Invalid operator for severity condition", rule: Json {} }
+                }
+                if !isAlertSeverity(cond.text("severity")) {
+                    return ValidatedRule { valid: false, message: "Severity must be info, warning, or critical", rule: Json {} }
+                }
+            } else if field == "amountCents" {
+                if op != "gte" && op != "lt" {
+                    return ValidatedRule { valid: false, message: "Invalid operator for amount condition", rule: Json {} }
+                }
+                centsVal := cond.get("cents")
+                if centsVal.kind() != "number" || !finite(centsVal.asNum()) || centsVal.asNum() < 0 {
+                    return ValidatedRule { valid: false, message: "An amount condition needs a non-negative number", rule: Json {} }
+                }
+            } else if field == "key" || field == "text" {
+                if field == "key" && op != "contains" && op != "notContains" && op != "eq" {
+                    return ValidatedRule { valid: false, message: "Invalid operator for key condition", rule: Json {} }
+                }
+                if field == "text" && op != "contains" && op != "notContains" {
+                    return ValidatedRule { valid: false, message: "Invalid operator for text condition", rule: Json {} }
+                }
+                if cond.get("value").kind() != "string" || trim(cond.text("value")) == "" {
+                    return ValidatedRule { valid: false, message: "A text condition needs something to match", rule: Json {} }
+                }
+                if len(cond.text("value")) > MAX_CONDITION_TEXT_LEN {
+                    return ValidatedRule { valid: false, message: "A text condition must be 200 characters or fewer", rule: Json {} }
+                }
+            }
+            conditions.push(cond)
+        }
+    }
+
+    // Destinations
+    var destinations: Json[] = []
+    rawDests := rawRule.get("destinations")
+    if rawDests.present() {
+        if rawDests.kind() != "array" {
+            return ValidatedRule { valid: false, message: "destinations must be an array", rule: Json {} }
+        }
+        destList := rawDests.list()
+        if destList.length > MAX_DESTINATIONS_PER_RULE {
+            return ValidatedRule { valid: false, message: "A rule can have at most 20 destinations", rule: Json {} }
+        }
+        for dest in destList {
+            shapeErr := destinationShapeError(dest, "destination")
+            if shapeErr != "" {
+                return ValidatedRule { valid: false, message: shapeErr, rule: Json {} }
+            }
+            destinations.push(canonicalizeDestination(dest))
+        }
+    }
+
+    // Quiet hours
+    var quietHours = jsonValue(null)
+    rawQh := rawRule.get("quietHours")
+    if rawQh.present() {
+        if rawQh.kind() != "object" {
+            return ValidatedRule { valid: false, message: "Quiet hours must be an object", rule: Json {} }
+        }
+        if !isIntInRange(rawQh.get("startMinute"), 0, 1439) || !isIntInRange(rawQh.get("endMinute"), 0, 1439) {
+            return ValidatedRule { valid: false, message: "Quiet hours must be times of day", rule: Json {} }
+        }
+        daysJson := rawQh.get("days")
+        if daysJson.kind() != "array" {
+            return ValidatedRule { valid: false, message: "Quiet-hours days must be ISO weekdays (1–7)", rule: Json {} }
+        }
+        var daysList: number[] = []
+        for d in daysJson.list() {
+            if !isIntInRange(d, 1, 7) {
+                return ValidatedRule { valid: false, message: "Quiet-hours days must be ISO weekdays (1–7)", rule: Json {} }
+            }
+            daysList.push(d.asNum())
+        }
+        if rawQh.get("timezone").kind() != "string" {
+            return ValidatedRule { valid: false, message: "Quiet hours need a timezone", rule: Json {} }
+        }
+        qhTz := rawQh.text("timezone")
+        if !isValidTimeZone(qhTz) {
+            return ValidatedRule { valid: false, message: "Unknown timezone \"" + qhTz + "\"", rule: Json {} }
+        }
+        rawOverride := rawQh.get("urgentOverride")
+        var overrideVal = jsonValue(null)
+        if rawOverride.present() {
+            if rawOverride.kind() != "string" || !isAlertSeverity(rawOverride.asText()) {
+                return ValidatedRule { valid: false, message: "Quiet-hours override must be one of info, warning, critical", rule: Json {} }
+            }
+            overrideVal = jsonValue(rawOverride.asText())
+        }
+        quietHours = Json {
+            timezone: qhTz,
+            startMinute: rawQh.num("startMinute"),
+            endMinute: rawQh.num("endMinute"),
+            days: daysList,
+            urgentOverride: overrideVal
+        }
+    }
+
+    // Escalation
+    var escalation = jsonValue(null)
+    var escDests: Json[] = []
+    rawEsc := rawRule.get("escalation")
+    if rawEsc.present() {
+        if rawEsc.kind() != "object" {
+            return ValidatedRule { valid: false, message: "escalation must be an object", rule: Json {} }
+        }
+        rawEscDests := rawEsc.get("destinations")
+        if rawEscDests.kind() != "array" {
+            return ValidatedRule { valid: false, message: "escalation destinations must be an array", rule: Json {} }
+        }
+        escItems := rawEscDests.list()
+        for dest in escItems {
+            shapeErr := destinationShapeError(dest, "escalation destination")
+            if shapeErr != "" {
+                return ValidatedRule { valid: false, message: shapeErr, rule: Json {} }
+            }
+            escDests.push(canonicalizeDestination(dest))
+        }
+        afterMinVal := rawEsc.get("afterMinutes")
+        if !isIntInRange(afterMinVal, MIN_ESCALATION_MINUTES, MAX_ESCALATION_MINUTES) {
+            if afterMinVal.kind() == "number" && afterMinVal.asNum() > MAX_ESCALATION_MINUTES {
+                return ValidatedRule { valid: false, message: "Escalation must wait at most 10080 minutes", rule: Json {} }
+            }
+            return ValidatedRule { valid: false, message: "Escalation must wait at least 1 minute", rule: Json {} }
+        }
+        if escDests.length == 0 {
+            return ValidatedRule { valid: false, message: "Escalation needs at least one destination", rule: Json {} }
+        }
+        if escDests.length > MAX_DESTINATIONS_PER_RULE {
+            return ValidatedRule { valid: false, message: "Escalation can have at most 20 destinations", rule: Json {} }
+        }
+        escalation = Json {
+            afterMinutes: afterMinVal.asNum(),
+            destinations: escDests
+        }
+    }
+
+    // Ownership checks
+    foreignMain := checkForeignDestinations(owned, destinations)
+    if foreignMain != "" {
+        return ValidatedRule { valid: false, message: foreignMain, rule: Json {} }
+    }
+    foreignEsc := checkForeignDestinations(owned, escDests)
+    if foreignEsc != "" {
+        return ValidatedRule { valid: false, message: foreignEsc, rule: Json {} }
+    }
+
+    enabledVal := rawRule.get("enabled").kind() == "boolean" ? rawRule.flag("enabled") : true
+    continueVal := rawRule.get("continueOnMatch").kind() == "boolean" ? rawRule.flag("continueOnMatch") : false
+    ruleId := rawRule.text("id") != "" ? rawRule.text("id") : uuid()
+
+    return ValidatedRule {
+        valid: true,
+        message: "",
+        rule: Json {
+            id: ruleId,
+            name,
+            enabled: enabledVal,
+            position,
+            conditions,
+            destinations,
+            continueOnMatch: continueVal,
+            quietHours,
+            escalation
+        }
+    }
+}
+
+func shownDelivery(row: Json) Json {
+    payload := jsonColumn(row, "payload")
+    return Json {
+        id: row.text("id"),
+        trigger: row.text("trigger"),
+        severity: row.text("severity"),
+        title: payload.text("title"),
+        body: payload.text("body"),
+        ruleName: row.get("rule_name"),
+        state: row.text("state"),
+        createdAt: timeOrNull(row, "created_at"),
+        deliverAfter: timeOrNull(row, "deliver_after"),
+        escalateAt: timeOrNull(row, "escalate_at"),
+        acknowledgedAt: timeOrNull(row, "acknowledged_at"),
+        acknowledgedByUserId: row.get("acknowledged_by_user_id")
+    }
+}
+
+// The whole list at once: half of it would send alerts where nobody asked.
+func keepRules(ctx: RouteContext, orgId: string, rules: Json[]) bool {
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    problem := together(ctx.db, (batch: Batch) => {
+        takeTurn(batch, "alert_rules:" + orgId)
+        kept := dict<bool>()
+        for rule in rules { kept.put(rule.text("id"), true) }
+        for row in rowsIn(batch, "SELECT id FROM alert_rules WHERE organization_id = $1", [jsonValue(orgId)]) {
+            if !kept.has(row.text("id")) { changeIn(batch, "DELETE FROM alert_rules WHERE id = $1 AND organization_id = $2", [row.get("id"), jsonValue(orgId)]) }
+        }
+        for rule in rules {
+            changeIn(
+                batch,
+                "INSERT INTO alert_rules (id, organization_id, name, enabled, position, conditions, destinations, continue_on_match, quiet_hours, escalation, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12) ON CONFLICT (id) DO UPDATE SET name = excluded.name, enabled = excluded.enabled, position = excluded.position, conditions = excluded.conditions, destinations = excluded.destinations, continue_on_match = excluded.continue_on_match, quiet_hours = excluded.quiet_hours, escalation = excluded.escalation, updated_at = excluded.updated_at WHERE alert_rules.organization_id = $2",
+                [
+                    rule.get("id"), jsonValue(orgId), rule.get("name"), rule.get("enabled"), rule.get("position"),
+                    jsonValue(rule.get("conditions").encode()), jsonValue(rule.get("destinations").encode()), rule.get("continueOnMatch"),
+                    rule.get("quietHours").present() ? jsonValue(rule.get("quietHours").encode()) : jsonValue(null),
+                    rule.get("escalation").present() ? jsonValue(rule.get("escalation").encode()) : jsonValue(null),
+                    ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : jsonValue(null), now
+                ]
+            )
+        }
+    })
+    if problem != "" { eprintln("Alert rules of " + orgId + ": " + problem) }
+    return problem == ""
+}
+
+func alertRulesRoutes() Route[] {
+    return [
+        // 7. GET /api/org/:orgId/alert-rules
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/alert-rules",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                stored := listStoredAlertRules(ctx.db, orgId)
+                accounts := listOrgAccountsBrief(ctx.db, orgId)
+                catalog := destinationCatalog(ctx.db, orgId)
+
+                var rules = stored
+                var usingDefaults = false
+                if stored.length == 0 {
+                    rules = [synthesizeDefaultAlertRule(catalog.rows("slackChannels"), catalog.rows("msTeamsWebhooks"))]
+                    usingDefaults = true
+                }
+                return httpJson(200, Json {
+                    rules,
+                    usingDefaults,
+                    accounts
+                }.merge(catalog), Json {})
+            }
+        },
+        // 8. PUT /api/org/:orgId/alert-rules
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/alert-rules",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rawRules := ctx.bodyJson.get("rules")
+                if rawRules.kind() != "array" {
+                    return jsonError(400, "rules must be an array")
+                }
+                ruleList := rawRules.list()
+                if ruleList.length > MAX_RULES_PER_ORG {
+                    return jsonError(400, "At most 100 rules per org")
+                }
+                existing := listStoredAlertRules(ctx.db, orgId)
+                var ownIds: string[] = []
+                for ex in existing { ownIds.push(ex.text("id")) }
+
+                given := dict<bool>()
+                for r in ruleList {
+                    rawId := r.get("id")
+                    if rawId.kind() == "string" && rawId.asText() != "" {
+                        // One of the two would be lost.
+                        if given.has(rawId.asText()) { return jsonError(400, "Rule id \"" + rawId.asText() + "\" is given twice") }
+                        given.put(rawId.asText(), true)
+                    }
+                    if rawId.present() && !(rawId.kind() == "string" && rawId.asText() == "") {
+                        if rawId.kind() != "string" || !includes(ownIds, rawId.asText()) {
+                            return jsonError(400, "Unknown rule id \"" + rawId.asText() + "\"")
+                        }
+                    }
+                }
+
+                owned := loadOwnedDestinations(ctx.db, orgId)
+                var prepared: Json[] = []
+                var names: string[] = []
+                var idx = 0
+                for idx < ruleList.length {
+                    res := validateAndNormalizeAlertRule(ruleList[idx], idx, owned)
+                    if !res.valid {
+                        return jsonError(400, "Rule " + (idx + 1) + ": " + res.message)
+                    }
+                    prepared.push(res.rule)
+                    names.push(res.rule.text("name"))
+                    idx = idx + 1
+                }
+
+                if !keepRules(ctx, orgId, prepared) { return jsonError(500, "Could not save this change") }
+
+                savedRules := listStoredAlertRules(ctx.db, orgId)
+                recordAuditEvent(
+                    ctx.services,
+                    orgId,
+                    ctx.principal,
+                    "alert_rules.replace",
+                    "alert_rules",
+                    orgId,
+                    Json {
+                        ruleCount: savedRules.length,
+                        names
+                    }
+                )
+                return httpJson(200, Json { rules: savedRules }, Json {})
+            }
+        },
+        // 9. POST /api/org/:orgId/alert-rules/adopt-defaults
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/alert-rules/adopt-defaults",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                existing := listStoredAlertRules(ctx.db, orgId)
+                if existing.length > 0 {
+                    return httpJson(200, Json { rules: existing, adopted: false }, Json {})
+                }
+                slackChannels := loadSlackChannelsCatalog(ctx.db, orgId)
+                msTeamsWebhooks := loadMsTeamsCatalog(ctx.db, orgId)
+                defRule := synthesizeDefaultAlertRule(slackChannels, msTeamsWebhooks)
+                if !keepRules(ctx, orgId, [defRule.set("id", jsonValue(uuid()))]) { return jsonError(500, "Could not save this change") }
+                savedRules := listStoredAlertRules(ctx.db, orgId)
+                return httpJson(200, Json { rules: savedRules, adopted: true }, Json {})
+            }
+        },
+        // 10. GET /api/org/:orgId/alert-rules/deliveries
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/alert-rules/deliveries",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                limit := parseLimitParam(ctx.req.queryParam("limit"), 50, 1, 200)
+                read := findRows(ctx.db, "SELECT * FROM alert_deliveries WHERE organization_id = $1 ORDER BY created_at DESC LIMIT $2", [jsonValue(orgId), jsonValue(limit)])
+                if read.problem != "" { return jsonError(500, "Could not read the deliveries") }
+                var out: Json[] = []
+                for row in read.rows { out.push(shownDelivery(row)) }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // 11. POST /api/org/:orgId/alert-rules/deliveries/cancel
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/alert-rules/deliveries/cancel",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                idsJson := ctx.bodyJson.get("ids")
+                if idsJson.kind() != "array" {
+                    return jsonError(400, "ids must be an array")
+                }
+                var ids: string[] = []
+                for item in idsJson.list() {
+                    if item.kind() != "string" {
+                        return jsonError(400, "ids must be an array")
+                    }
+                    ids.push(item.asText())
+                }
+                var cancelled = 0
+                now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+                for deliveryId in ids {
+                    // One that was just sent or acknowledged stays as it is.
+                    read := findRow(ctx.db, "UPDATE alert_deliveries SET state = 'expired', deliver_after = NULL, escalate_at = NULL, updated_at = $1 WHERE id = $2 AND organization_id = $3 AND state IN ('held', 'awaiting_ack') RETURNING id", [now, jsonValue(deliveryId), jsonValue(orgId)])
+                    if read.problem != "" { return jsonError(500, "Could not save this change") }
+                    if read.row.present() { cancelled = cancelled + 1 }
+                }
+                return httpJson(200, Json { cancelled }, Json {})
+            }
+        },
+        // 12. POST /api/org/:orgId/alert-rules/deliveries/:id/ack
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/alert-rules/deliveries/:id/ack",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                deliveryId := paramOf(ctx, "id")
+                userId := ctx.principal.userId
+                if userId == "" {
+                    return jsonError(401, "Sign in to acknowledge")
+                }
+                won := findRow(
+                    ctx.db,
+                    "UPDATE alert_deliveries SET state = 'acknowledged', acknowledged_at = $1, acknowledged_by_user_id = $2, acknowledged_via = 'web', escalate_at = NULL, deliver_after = NULL, updated_at = $1 WHERE id = $3 AND organization_id = $4 AND state = 'awaiting_ack' RETURNING *",
+                    [jsonValue(isoFromMillis(currentMillis(ctx.services))), jsonValue(userId), jsonValue(deliveryId), jsonValue(orgId)]
+                )
+                if won.problem != "" { return jsonError(500, "Could not save this change") }
+                // Someone or something else was first: say who or what.
+                read := won.row.present() ? won : findRow(ctx.db, "SELECT * FROM alert_deliveries WHERE id = $1 AND organization_id = $2", [jsonValue(deliveryId), jsonValue(orgId)])
+                if read.problem != "" { return jsonError(500, "Could not read the alert") }
+                rec := read.row
+                if !rec.present() { return jsonError(404, "Alert not found") }
+                state := rec.text("state")
+                title := jsonColumn(rec, "payload").text("title")
+                if won.row.present() {
+                    deliveryAcknowledged(ctx.services, orgId, deliveryId)
+                    var resp = Json { acknowledged: true }
+                    if title != "" { resp = resp.set("title", jsonValue(title)) }
+                    return httpJson(200, resp, Json {})
+                }
+                if state == "escalated" {
+                    var resp = Json { acknowledged: false, reason: "already_escalated" }
+                    if title != "" { resp = resp.set("title", jsonValue(title)) }
+                    return httpJson(200, resp, Json {})
+                }
+                if state == "acknowledged" {
+                    ackBy := rec.get("acknowledged_by_user_id")
+                    var resp = Json {
+                        acknowledged: false,
+                        reason: "already_acknowledged",
+                        alreadyAcknowledgedBy: ackBy
+                    }
+                    if title != "" { resp = resp.set("title", jsonValue(title)) }
+                    return httpJson(200, resp, Json {})
+                }
+                var resp = Json { acknowledged: false, reason: "not_pending" }
+                if title != "" { resp = resp.set("title", jsonValue(title)) }
+                return httpJson(200, resp, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// Section 4: Weekly digest (6 routes)
+// ============================================================================
+
+func formatDigestSettings(rec: Json) Json {
+    if rec.text("id") == "" {
+        return Json {
+            enabled: false,
+            lastSentWeekStart: jsonValue(null),
+            lastSentAt: jsonValue(null),
+            timezone: "UTC",
+            sendDay: 1,
+            sendHour: 7,
+            narrativeEnabled: false,
+            narrativeAvailable: false,
+            emailAvailable: emailConfigured(),
+            attemptCount: 0,
+            lastAttemptAt: jsonValue(null),
+            lastStatus: jsonValue(null),
+            lastError: jsonValue(null),
+            nextAttemptAt: jsonValue(null)
+        }
+    }
+    sendDayVal := isIntInRange(rec.get("sendDay"), 1, 7) ? rec.num("sendDay") : 1
+    sendHourVal := isIntInRange(rec.get("sendHour"), 0, 23) ? rec.num("sendHour") : 7
+    tzVal := rec.text("timezone") != "" ? rec.text("timezone") : "UTC"
+    return Json {
+        enabled: rec.flag("enabled"),
+        lastSentWeekStart: rec.text("lastSentWeekStart") != "" ? jsonValue(rec.text("lastSentWeekStart")) : jsonValue(null),
+        lastSentAt: rec.text("lastSentAt") != "" ? jsonValue(rec.text("lastSentAt")) : jsonValue(null),
+        timezone: tzVal,
+        sendDay: sendDayVal,
+        sendHour: sendHourVal,
+        narrativeEnabled: rec.flag("narrativeEnabled"),
+        narrativeAvailable: false,
+        emailAvailable: emailConfigured(),
+        attemptCount: rec.num("attemptCount"),
+        lastAttemptAt: rec.text("lastAttemptAt") != "" ? jsonValue(rec.text("lastAttemptAt")) : jsonValue(null),
+        lastStatus: rec.text("lastStatus") != "" ? jsonValue(rec.text("lastStatus")) : jsonValue(null),
+        lastError: rec.text("lastError") != "" ? jsonValue(rec.text("lastError")) : jsonValue(null),
+        nextAttemptAt: rec.text("nextAttemptAt") != "" ? jsonValue(rec.text("nextAttemptAt")) : jsonValue(null)
+    }
+}
+
+func listDigestRecipientsSorted(db: SqlDb, orgId: string) Json[] {
+    recs := listDomainRecords(db, DOMAIN_DIGEST_RECIPIENTS, orgId)
+    var out: Json[] = []
+    for rec in recs {
+        out.push(Json {
+            id: rec.text("id"),
+            email: toLower(rec.text("email"))
+        })
+    }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        var j = i - 1
+        for j >= 0 && compareText(out[j].text("email"), cur.text("email")) > 0 {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func digestRoutes() Route[] {
+    return [
+        // 24. GET /api/org/:orgId/digest
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/digest",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rec := getDomainRecord(ctx.db, DOMAIN_DIGEST_SETTINGS, orgId, "default")
+                return httpJson(200, formatDigestSettings(rec), Json {})
+            }
+        },
+        // 25. PUT /api/org/:orgId/digest
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/digest",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" {
+                    return jsonError(400, "No settings supplied")
+                }
+
+                var hasAny = false
+                hasEnabled := body.get("enabled").exists()
+                hasNarrative := body.get("narrativeEnabled").exists()
+                hasTz := body.get("timezone").exists()
+                hasDay := body.get("sendDay").exists()
+                hasHour := body.get("sendHour").exists()
+
+                if hasEnabled {
+                    if body.get("enabled").kind() != "boolean" {
+                        return jsonError(400, "enabled must be a boolean")
+                    }
+                    hasAny = true
+                }
+                if hasNarrative {
+                    if body.get("narrativeEnabled").kind() != "boolean" {
+                        return jsonError(400, "narrativeEnabled must be a boolean")
+                    }
+                    hasAny = true
+                }
+                if hasTz {
+                    if body.get("timezone").kind() != "string" {
+                        return jsonError(400, "timezone must be an IANA time zone name")
+                    }
+                    if !isValidTimeZone(body.text("timezone")) || trim(body.text("timezone")) != body.text("timezone") {
+                        return jsonError(400, "Unknown time zone: " + body.text("timezone"))
+                    }
+                    hasAny = true
+                }
+                if hasDay {
+                    if !isIntInRange(body.get("sendDay"), 1, 7) {
+                        return jsonError(400, "sendDay must be 1 (Monday) through 7 (Sunday)")
+                    }
+                    hasAny = true
+                }
+                if hasHour {
+                    if !isIntInRange(body.get("sendHour"), 0, 23) {
+                        return jsonError(400, "sendHour must be an integer from 0 to 23")
+                    }
+                    hasAny = true
+                }
+                if !hasAny {
+                    return jsonError(400, "No settings supplied")
+                }
+
+                existingRec := getDomainRecord(ctx.db, DOMAIN_DIGEST_SETTINGS, orgId, "default")
+                cur := formatDigestSettings(existingRec)
+                nextEnabled := hasEnabled ? body.flag("enabled") : cur.flag("enabled")
+                nextTz := hasTz ? body.text("timezone") : cur.text("timezone")
+                nextDay := hasDay ? body.num("sendDay") : cur.num("sendDay")
+                nextHour := hasHour ? body.num("sendHour") : cur.num("sendHour")
+
+                scheduleChanged := (hasTz && nextTz != cur.text("timezone")) ||
+                    (hasDay && nextDay != cur.num("sendDay")) ||
+                    (hasHour && nextHour != cur.num("sendHour"))
+
+                stamp := nowUnix(ctx)
+                weekStart := computeLastCompletedWeekStart(stamp, nextTz)
+                // Only what is asked for: a digest may be going out right now.
+                var updated = Json { enabled: nextEnabled, timezone: nextTz, sendDay: nextDay, sendHour: nextHour }
+                if hasNarrative { updated = updated.set("narrativeEnabled", body.get("narrativeEnabled")) }
+                sent := cur.text("lastSentWeekStart")
+                if nextEnabled && (hasEnabled || existingRec.text("id") == "") && compareText(weekStart, sent) > 0 { updated = updated.set("lastSentWeekStart", jsonValue(weekStart)) }
+                if scheduleChanged { updated = updated.merge(Json { attemptCount: 0, lastStatus: jsonValue(null), lastError: jsonValue(null), nextAttemptAt: jsonValue(null) }) }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_DIGEST_SETTINGS, orgId, "default", updated, stamp)
+                if saved.text("id") == "" {
+                    return jsonError(500, "Failed to save digest settings")
+                }
+                return httpJson(200, formatDigestSettings(getDomainRecord(ctx.db, DOMAIN_DIGEST_SETTINGS, orgId, "default")), Json {})
+            }
+        },
+        // 26. GET /api/org/:orgId/digest/recipients
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/digest/recipients",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, Json { recipients: listDigestRecipientsSorted(ctx.db, orgId) }, Json {})
+            }
+        },
+        // 27. POST /api/org/:orgId/digest/recipients
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/digest/recipients",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.get("email").kind() != "string" {
+                    return jsonError(400, "email is required")
+                }
+                refused := emailAddressProblem(ctx.bodyJson.text("email"))
+                if refused != "" { return jsonError(400, refused) }
+                normalized := normalizeEmailAddress(ctx.bodyJson.text("email"))
+                // Adding one that is there answers with it.
+                saved := findRow(
+                    ctx.db,
+                    "INSERT INTO digest_email_recipients (id, organization_id, email, created_by_user_id, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (organization_id, email) DO UPDATE SET email = excluded.email RETURNING id",
+                    [jsonValue(uuid()), jsonValue(orgId), jsonValue(normalized), ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : jsonValue(null), jsonValue(isoFromMillis(currentMillis(ctx.services)))]
+                )
+                if saved.problem != "" { return jsonError(500, "Failed to save the digest recipient") }
+                recId := saved.row.text("id")
+                return httpJson(200, Json { id: recId, email: normalized }, Json {})
+            }
+        },
+        // 28. DELETE /api/org/:orgId/digest/recipients/:recipientId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/digest/recipients/:recipientId",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                recipientId := paramOf(ctx, "recipientId")
+                removed := deleteDomainRecord(ctx.db, DOMAIN_DIGEST_RECIPIENTS, orgId, recipientId)
+                if !removed {
+                    return jsonError(404, "Recipient not found")
+                }
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // 29. POST /api/org/:orgId/digest/send
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/digest/send",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                outcome := sendDigestNow(ctx.services, orgId)
+                routed := outcome.routed
+                if routed.succeeded == 0 {
+                    if routed.attempted == 0 { return jsonError(400, outcome.status == "failed" ? outcome.error : "Nothing is routed to receive the digest. Tick “Weekly digest” on a Slack channel or Teams webhook, or add an email recipient below.") }
+                    return jsonError(400, "The digest could not be delivered to any of its " + routed.attempted + " destination(s). Check the Slack, Teams and email settings above.")
+                }
+                return httpJson(200, Json {
+                    ok: true,
+                    attempted: routed.attempted,
+                    succeeded: routed.succeeded,
+                    slack: Json { attempted: routed.slack.attempted, succeeded: routed.slack.succeeded },
+                    teams: Json { attempted: routed.msTeams.attempted, succeeded: routed.msTeams.succeeded },
+                    email: Json { attempted: routed.email.attempted, succeeded: routed.email.succeeded }
+                }, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// Section 5: Push preferences & mobile push devices (7 routes)
+// ============================================================================
+
+func loadUserPushPreferences(db: SqlDb, orgId: string, userId: string) string[] {
+    if userId == "" { return defaultMutedTriggers() }
+    rec := getDomainRecord(db, DOMAIN_PUSH_PREFERENCES, orgId, userId)
+    if rec.text("id") == "" {
+        return defaultMutedTriggers()
+    }
+    if rec.get("mutedTriggers").kind() == "array" {
+        return stringArrayFromJson(rec.get("mutedTriggers"))
+    }
+    return defaultMutedTriggers()
+}
+
+func listUserPushDevices(db: SqlDb, userId: string) Json[] {
+    recs := listDomainRecords(db, DOMAIN_PUSH_DEVICES, userId)
+    // Sort ascending by createdAt
+    var out: Json[] = []
+    for rec in recs { out.push(rec) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        var j = i - 1
+        for j >= 0 && out[j].num("createdAt") > cur.num("createdAt") {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func pushRoutes() Route[] {
+    return [
+        // 30. GET /api/org/:orgId/push/preferences
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/push/preferences",
+            auth: "org",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                muted := loadUserPushPreferences(ctx.db, orgId, ctx.principal.userId)
+                return httpJson(200, Json { mutedTriggers: muted }, Json {})
+            }
+        },
+        // 31. PUT /api/org/:orgId/push/preferences
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/push/preferences",
+            auth: "org",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                userId := ctx.principal.userId
+                rawMuted := ctx.bodyJson.get("mutedTriggers")
+                if rawMuted.kind() != "array" {
+                    return jsonError(400, "mutedTriggers must be an array")
+                }
+                var unknown: string[] = []
+                var validList: string[] = []
+                seen := dict<bool>()
+                for item in rawMuted.list() {
+                    if item.kind() != "string" || !isKnownAlertTrigger(item.asText()) {
+                        unknown.push(item.asText())
+                    } else {
+                        t := item.asText()
+                        if !seen.has(t) {
+                            seen.put(t, true)
+                            validList.push(t)
+                        }
+                    }
+                }
+                if unknown.length > 0 {
+                    return jsonError(400, "Unknown trigger(s): " + join(unknown, ", "))
+                }
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(
+                    ctx.db,
+                    DOMAIN_PUSH_PREFERENCES,
+                    orgId,
+                    userId,
+                    Json {
+                        userId,
+                        mutedTriggers: validList
+                    },
+                    stamp
+                )
+                if saved.text("id") == "" {
+                    return jsonError(500, "Failed to update push preferences")
+                }
+                recordAuditEvent(
+                    ctx.services,
+                    orgId,
+                    ctx.principal,
+                    "push.preferences.update",
+                    "push_preferences",
+                    userId,
+                    Json { mutedTriggers: validList }
+                )
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // 32. GET /api/org/:orgId/push/recipients
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/push/recipients",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                members := listAlertEmailMembers(ctx.db, orgId)
+                var recipients: Json[] = []
+                for member in members {
+                    uid := member.text("userId")
+                    allDevices := listUserPushDevices(ctx.db, uid)
+                    var activeDevices: Json[] = []
+                    for dev in allDevices {
+                        if dev.text("disabledAt") != "" { continue }
+                        devNameVal := dev.text("deviceName") != "" ? jsonValue(dev.text("deviceName")) : jsonValue(null)
+                        activeDevices.push(Json {
+                            id: dev.text("id"),
+                            platform: dev.text("platform"),
+                            deviceName: devNameVal
+                        })
+                    }
+                    if activeDevices.length == 0 { continue }
+                    muted := loadUserPushPreferences(ctx.db, orgId, uid)
+                    recipients.push(Json {
+                        userId: uid,
+                        email: member.text("email"),
+                        displayName: member.get("name"),
+                        mutedTriggers: muted,
+                        devices: activeDevices
+                    })
+                }
+                return httpJson(200, jsonValue(recipients), Json {})
+            }
+        },
+        // 33. POST /api/org/:orgId/push/test
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/push/test",
+            auth: "org",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                userId := ctx.principal.userId
+                read := findRows(ctx.db, "SELECT id, expo_push_token, failure_count FROM push_devices WHERE user_id = $1 AND disabled_at IS NULL", [jsonValue(userId)])
+                if read.problem != "" { return jsonError(500, "Could not read your devices") }
+                if read.rows.length == 0 { return jsonError(400, "No registered devices. Sign in on the mobile app first") }
+                sent := pushTo(ctx.services, read.rows, Alert {
+                    orgId, trigger: "test", severity: "info", title: "Test notification", body: "Your Infrawrench push configuration is working.",
+                    context: "", url: "", pushData: Json { "type": "test", orgId }, facts: Json {}
+                })
+                attempted := sent.attempted
+                succeeded := sent.succeeded
+                if succeeded == 0 { return jsonError(400, "Test push failed: 0/" + attempted + " deliveries succeeded") }
+                return httpJson(200, Json { ok: true, attempted, succeeded }, Json {})
+            }
+        },
+        // 34. GET /api/push/devices
+        // 35. POST /api/push/devices
+        // 36. DELETE /api/push/devices/:id
+    ]
+}
+
+func parseLimitParam(raw: string, fallback: number, minVal: number, maxVal: number) number {
+    cleaned := trim(raw)
+    if cleaned == "" { return fallback }
+    n := parseNumber(cleaned)
+    if !finite(n) { return fallback }
+    return clamp(floor(n), minVal, maxVal)
+}
+
+// ============================================================================
+// Exported domain entrypoint
+// ============================================================================
+
+export func wave4_alerts_notificationsDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, alertEmailRoutes())
+    routes = appendRoutes(routes, alertRulesRoutes())
+    routes = appendRoutes(routes, eventSubscriptionRoutes())
+    routes = appendRoutes(routes, digestRoutes())
+    routes = appendRoutes(routes, pushRoutes())
+    routes = appendRoutes(routes, pushDeviceRoutes())
+    return Domain {
+        name: "wave4_alerts_notifications",
+        routes
+    }
+}

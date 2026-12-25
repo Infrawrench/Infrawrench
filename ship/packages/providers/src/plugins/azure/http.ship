@@ -1,0 +1,473 @@
+import { fetchOnce } from "std/host"
+import { Bytes, fromBase64, noBytes, utf8 } from "std/bytes"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { len, substring, toLower } from "std/str"
+import { findMatches } from "std/regex"
+import {
+    followableLink,
+    isSameOrigin,
+    listTruncatedError,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+
+export func armBase() string {
+    return "https://management.azure.com"
+}
+
+export func graphBase() string {
+    return "https://graph.microsoft.com/v1.0"
+}
+
+export func aksAadServerAppId() string {
+    return "6dae42f8-4368-4678-94ff-3960e28e3630"
+}
+
+export func maxArmListPages() number {
+    return 1000
+}
+
+export func maxArmListRows() number {
+    return 100000
+}
+
+export func azureArmSpecs() Json {
+    return Json {
+        "azure-resource-group": Json { provider: "", apiVersion: "2022-09-01" },
+        "azure-vm": Json { provider: "Microsoft.Compute/virtualMachines", apiVersion: "2024-03-01" },
+        "azure-disk": Json { provider: "Microsoft.Compute/disks", apiVersion: "2023-10-02" },
+        "azure-vnet": Json { provider: "Microsoft.Network/virtualNetworks", apiVersion: "2023-09-01" },
+        "azure-route-table": Json { provider: "Microsoft.Network/routeTables", apiVersion: "2023-09-01" },
+        "azure-nat-gateway": Json { provider: "Microsoft.Network/natGateways", apiVersion: "2023-09-01" },
+        "azure-aks-cluster": Json { provider: "Microsoft.ContainerService/managedClusters", apiVersion: "2024-01-01" },
+        "azure-cosmos-db": Json { provider: "Microsoft.DocumentDB/databaseAccounts", apiVersion: "2023-11-15" },
+        "azure-storage-account": Json { provider: "Microsoft.Storage/storageAccounts", apiVersion: "2023-01-01" },
+        "azure-function-app": Json { provider: "Microsoft.Web/sites", apiVersion: "2023-01-01" },
+        "azure-app-service": Json { provider: "Microsoft.Web/sites", apiVersion: "2023-01-01" },
+        "azure-app-service-plan": Json { provider: "Microsoft.Web/serverfarms", apiVersion: "2023-01-01" },
+        "azure-container-instance": Json { provider: "Microsoft.ContainerInstance/containerGroups", apiVersion: "2023-05-01" },
+        "azure-key-vault": Json { provider: "Microsoft.KeyVault/vaults", apiVersion: "2023-07-01" },
+        "azure-redis-cache": Json { provider: "Microsoft.Cache/redis", apiVersion: "2023-08-01" },
+        "azure-service-bus": Json { provider: "Microsoft.ServiceBus/namespaces", apiVersion: "2022-10-01-preview" },
+        "azure-container-registry": Json { provider: "Microsoft.ContainerRegistry/registries", apiVersion: "2023-07-01" },
+        "azure-load-balancer": Json { provider: "Microsoft.Network/loadBalancers", apiVersion: "2023-09-01" },
+        "azure-dns-zone": Json { provider: "Microsoft.Network/dnszones", apiVersion: "2023-07-01-preview" },
+        "azure-private-dns-zone": Json { provider: "Microsoft.Network/privateDnsZones", apiVersion: "2020-06-01" },
+        "azure-nsg": Json { provider: "Microsoft.Network/networkSecurityGroups", apiVersion: "2023-09-01" },
+        "azure-public-ip": Json { provider: "Microsoft.Network/publicIPAddresses", apiVersion: "2023-09-01" },
+        "azure-postgres-flexible": Json { provider: "Microsoft.DBforPostgreSQL/flexibleServers", apiVersion: "2023-06-01-preview" },
+        "azure-mysql-flexible": Json { provider: "Microsoft.DBforMySQL/flexibleServers", apiVersion: "2023-06-30" },
+        "azure-event-hub": Json { provider: "Microsoft.EventHub/namespaces", apiVersion: "2022-10-01-preview" },
+        "azure-app-gateway": Json { provider: "Microsoft.Network/applicationGateways", apiVersion: "2023-09-01" },
+        "azure-log-analytics": Json { provider: "Microsoft.OperationalInsights/workspaces", apiVersion: "2022-10-01" },
+        "azure-managed-identity": Json { provider: "Microsoft.ManagedIdentity/userAssignedIdentities", apiVersion: "2023-01-31" },
+        "azure-firewall": Json { provider: "Microsoft.Network/azureFirewalls", apiVersion: "2023-09-01" },
+        "azure-front-door": Json { provider: "Microsoft.Cdn/profiles", apiVersion: "2026-07-01" },
+        "azure-container-app": Json { provider: "Microsoft.App/containerApps", apiVersion: "2025-07-01" },
+        "azure-container-app-environment": Json { provider: "Microsoft.App/managedEnvironments", apiVersion: "2025-07-01" },
+        "azure-container-app-job": Json { provider: "Microsoft.App/jobs", apiVersion: "2025-07-01" },
+        "azure-managed-redis": Json { provider: "Microsoft.Cache/redisEnterprise", apiVersion: "2025-07-01" },
+        "azure-ai-services": Json { provider: "Microsoft.CognitiveServices/accounts", apiVersion: "2024-10-01" }
+    }
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if headers.kind() != "object" { return out }
+    for key in headers.keys() {
+        out = out.set(toLower(key), jsonValue(headers.text(key)))
+    }
+    return out
+}
+
+// Low-level Azure HTTP request routed through host HttpHostServices when supplied,
+// falling back to std/host fetchOnce. Never throws on non-2xx.
+export func azureHttpRequest(
+    http: HttpHostServices,
+    method: string,
+    url: string,
+    headers: Json,
+    bodyText: string,
+    hasBodyText: bool,
+    bodyBytes: Bytes
+) Json {
+    verb := method != "" ? method : "GET"
+    hdrs := headers.kind() == "object" ? headers : Json {}
+
+    if (bodyBytes.present() && http.requestBytes != null) || http.request != null {
+        var req = Json { url, method: verb, headers: hdrs }
+        var res = Json {}
+        if bodyBytes.present() && http.requestBytes != null {
+            res = http.requestBytes(req, bodyBytes)
+        } else if http.request != null {
+            if bodyBytes.present() {
+                req = req.set("bodyBase64", jsonValue(bodyBytes.base64()))
+            } else if hasBodyText {
+                req = req.set("body", jsonValue(bodyText))
+            }
+            res = http.request(req)
+        }
+        if !res.present() {
+            return Json {
+                ok: false,
+                status: 0,
+                headers: Json {},
+                rawBody: "",
+                body: Json {},
+                error: "Azure HTTP request failed"
+            }
+        }
+        status := res.num("status")
+        rawBody := res.text("body")
+        lHeaders := lowerHeaders(res.get("headers"))
+        isOk := status >= 200 && status < 300
+        parsed := rawBody != "" ? readJson(rawBody) : Json {}
+        return Json {
+            ok: isOk,
+            status,
+            headers: lHeaders,
+            rawBody,
+            body: parsed.exists() ? parsed : Json {}
+        }
+    }
+
+    var reqInput = Json {
+        url,
+        method: verb,
+        headers: hdrs,
+        maxBytes: 16777216,
+        timeoutMs: 60000
+    }
+    if bodyBytes.present() {
+        reqInput = reqInput.set("bodyBase64", jsonValue(bodyBytes.base64()))
+    } else if hasBodyText {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyText).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json {
+            ok: false,
+            status: 0,
+            headers: Json {},
+            rawBody: "",
+            body: Json {},
+            error: "Azure network error for " + url
+        }
+    }
+    status := res.num("status")
+    rawBytes := fromBase64(res.text("bodyBase64"))
+    rawBody := rawBytes.present() ? rawBytes.text() : ""
+    lHeaders := lowerHeaders(res.get("headers"))
+    isOk := status >= 200 && status < 300
+    parsed := rawBody != "" ? readJson(rawBody) : Json {}
+    return Json {
+        ok: isOk,
+        status,
+        headers: lHeaders,
+        rawBody,
+        body: parsed.exists() ? parsed : Json {}
+    }
+}
+
+export func azureRequest(http: HttpHostServices, method: string, url: string, headers: Json, bodyText: string, hasBody: bool) Json {
+    return azureHttpRequest(http, method, url, headers, bodyText, hasBody, noBytes())
+}
+
+// OAuth2 client credentials token exchange against Azure AD.
+export func exchangeAadToken(creds: Json, scope: string, label: string, http: HttpHostServices) Json {
+    tenantId := creds.text("tenantId")
+    clientId := creds.text("clientId")
+    clientSecret := creds.text("clientSecret")
+    url := "https://login.microsoftonline.com/" + tenantId + "/oauth2/v2.0/token"
+    body := "grant_type=client_credentials" +
+        "&client_id=" + encodeUrlComponent(clientId) +
+        "&client_secret=" + encodeUrlComponent(clientSecret) +
+        "&scope=" + encodeUrlComponent(scope)
+    res := azureRequest(
+        http,
+        "POST",
+        url,
+        Json { "Content-Type": "application/x-www-form-urlencoded" },
+        body,
+        true
+    )
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: label + " failed: " + res.num("status") + " " + res.text("rawBody")
+        }
+    }
+    tok := res.get("body").text("access_token")
+    if tok == "" {
+        return Json { ok: false, status: res.num("status"), error: label + " failed: missing access_token" }
+    }
+    return Json { ok: true, token: tok }
+}
+
+export func fetchAccessToken(creds: Json, http: HttpHostServices) Json {
+    return exchangeAadToken(creds, "https://management.azure.com/.default", "Azure auth", http)
+}
+
+export func fetchStorageAccessToken(creds: Json, http: HttpHostServices) Json {
+    return exchangeAadToken(creds, "https://storage.azure.com/.default", "Azure storage auth", http)
+}
+
+export func fetchGraphAccessToken(creds: Json, http: HttpHostServices) Json {
+    return exchangeAadToken(creds, "https://graph.microsoft.com/.default", "Azure Graph auth", http)
+}
+
+export func fetchAcrAccessToken(creds: Json, http: HttpHostServices) Json {
+    return exchangeAadToken(creds, "https://containerregistry.azure.net/.default", "Azure ACR auth", http)
+}
+
+export func fetchServiceBusAccessToken(creds: Json, http: HttpHostServices) Json {
+    return exchangeAadToken(creds, "https://servicebus.azure.net/.default", "Azure Service Bus auth", http)
+}
+
+export func fetchAksAccessToken(creds: Json, http: HttpHostServices) Json {
+    return exchangeAadToken(creds, aksAadServerAppId() + "/.default", "Azure AKS auth", http)
+}
+
+// Authenticated ARM verbs.
+export func armGet(getToken: () => Json, http: HttpHostServices, url: string) Json {
+    tokRes := getToken()
+    if !tokRes.flag("ok") { return tokRes }
+    res := azureRequest(
+        http,
+        "GET",
+        url,
+        Json { Authorization: "Bearer " + tokRes.text("token") },
+        "",
+        false
+    )
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: "Azure API " + res.num("status") + ": " + res.text("rawBody")
+        }
+    }
+    return res
+}
+
+export func armWrite(getToken: () => Json, http: HttpHostServices, method: string, url: string, payload: Json) Json {
+    tokRes := getToken()
+    if !tokRes.flag("ok") { return tokRes }
+    res := azureRequest(
+        http,
+        method,
+        url,
+        Json {
+            Authorization: "Bearer " + tokRes.text("token"),
+            "Content-Type": "application/json"
+        },
+        payload.encode(),
+        true
+    )
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: "Azure API " + method + " " + res.num("status") + ": " + res.text("rawBody")
+        }
+    }
+    status := res.num("status")
+    if status == 204 || res.get("headers").text("content-length") == "0" || res.text("rawBody") == "" {
+        return Json { ok: true, status, headers: res.get("headers"), body: Json {}, rawBody: "" }
+    }
+    return res
+}
+
+export func armDelete(getToken: () => Json, http: HttpHostServices, url: string) Json {
+    tokRes := getToken()
+    if !tokRes.flag("ok") { return tokRes }
+    res := azureRequest(
+        http,
+        "DELETE",
+        url,
+        Json { Authorization: "Bearer " + tokRes.text("token") },
+        "",
+        false
+    )
+    status := res.num("status")
+    if !res.flag("ok") && status != 204 && status != 202 {
+        return Json {
+            ok: false,
+            status,
+            error: "Azure API DELETE " + status + ": " + res.text("rawBody")
+        }
+    }
+    return Json { ok: true, status }
+}
+
+// Authenticated Microsoft Graph REST helpers (pure HTTP, no SDK).
+export func graphGet(getGraphToken: () => Json, http: HttpHostServices, pathOrUrl: string) Json {
+    tokRes := getGraphToken()
+    if !tokRes.flag("ok") { return tokRes }
+    url := len(pathOrUrl) >= 8 && substring(pathOrUrl, 0, 8) == "https://" ? pathOrUrl : graphBase() + pathOrUrl
+    res := azureRequest(
+        http,
+        "GET",
+        url,
+        Json { Authorization: "Bearer " + tokRes.text("token") },
+        "",
+        false
+    )
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: "Microsoft Graph " + res.num("status") + ": " + res.text("rawBody")
+        }
+    }
+    return res
+}
+
+export func graphPost(getGraphToken: () => Json, http: HttpHostServices, path: string, payload: Json) Json {
+    tokRes := getGraphToken()
+    if !tokRes.flag("ok") { return tokRes }
+    res := azureRequest(
+        http,
+        "POST",
+        graphBase() + path,
+        Json {
+            Authorization: "Bearer " + tokRes.text("token"),
+            "Content-Type": "application/json"
+        },
+        payload.encode(),
+        true
+    )
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: "Microsoft Graph POST " + res.num("status") + ": " + res.text("rawBody")
+        }
+    }
+    return res
+}
+
+export func graphDelete(getGraphToken: () => Json, http: HttpHostServices, path: string) Json {
+    tokRes := getGraphToken()
+    if !tokRes.flag("ok") { return tokRes }
+    res := azureRequest(
+        http,
+        "DELETE",
+        graphBase() + path,
+        Json { Authorization: "Bearer " + tokRes.text("token") },
+        "",
+        false
+    )
+    status := res.num("status")
+    if !res.flag("ok") && status != 204 {
+        return Json {
+            ok: false,
+            status,
+            error: "Microsoft Graph DELETE " + status + ": " + res.text("rawBody")
+        }
+    }
+    return Json { ok: true, status }
+}
+
+// Status classification helpers matching arm-list.ts.
+export func armStatusOf(res: Json) number {
+    st := res.num("status")
+    if st > 0 { return st }
+    msg := res.text("error")
+    matches := findMatches("^Azure API (?:[A-Z]+ )?(\\d{3})\\b", "", msg).list()
+    if matches.length > 0 && matches[0].list().length >= 2 {
+        parsed := readJson(matches[0].list()[1].asText())
+        if parsed.kind() == "number" { return parsed.asNum() }
+    }
+    return 0
+}
+
+export func isArmDeniedOrGone(res: Json) bool {
+    st := armStatusOf(res)
+    return st == 403 || st == 404
+}
+
+export func isAccessRefused(res: Json) bool {
+    return armStatusOf(res) == 403
+}
+
+export func isArmRefusal(res: Json) bool {
+    st := armStatusOf(res)
+    if st < 400 || st >= 500 { return false }
+    return st != 401 && st != 408 && st != 429
+}
+
+export func isThrottled(res: Json) bool {
+    return armStatusOf(res) == 429
+}
+
+// Follow ARM nextLink pagination until exhausted, enforcing page/row caps and same-origin links.
+export func listAllPages(armGetFn: (url: string) => Json, url: string) Json {
+    parsedUrl := resolveUrl(url, "")
+    path := parsedUrl.kind() == "object" ? parsedUrl.text("path") : url
+    var items: Json[] = []
+    var pageUrl = url
+    var page = 0
+    for page < maxArmListPages() {
+        res := armGetFn(pageUrl)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        pageRes := requireListPage(body, "Azure", path, "value")
+        if !pageRes.flag("ok") {
+            return Json { ok: false, incompleteList: true, error: pageRes.text("error") }
+        }
+        for item in pageRes.rows("items") {
+            items.push(item)
+        }
+        nextLink := body.text("nextLink")
+        if nextLink == "" {
+            return Json { ok: true, items, pagesRead: page + 1 }
+        }
+        if items.length >= maxArmListRows() {
+            errObj := listTruncatedError("Azure", path, items.length, 0, maxArmListRows())
+            return Json { ok: false, incompleteList: true, error: errObj.errorMessage() }
+        }
+        linkRes := followableLink(nextLink, pageUrl, "Azure", path, [])
+        if !linkRes.flag("ok") {
+            return Json { ok: false, incompleteList: true, error: linkRes.text("error") }
+        }
+        pageUrl = linkRes.text("url")
+        page = page + 1
+    }
+    errObj := listTruncatedError("Azure", path, items.length, maxArmListPages(), 0)
+    return Json { ok: false, incompleteList: true, error: errObj.errorMessage() }
+}
+
+// Optional per-row ARM list (up to 20 pages); returns { ok: true, items } or { ok: false }.
+export func readOptionalArmList(armGetFn: (url: string) => Json, url: string) Json {
+    var items: Json[] = []
+    var pageUrl = url
+    var page = 0
+    for page < 20 {
+        res := armGetFn(pageUrl)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        if body.kind() != "object" || body.get("value").kind() != "array" {
+            return Json { ok: false, error: "malformed optional list" }
+        }
+        for item in body.rows("value") {
+            items.push(item)
+        }
+        nextLink := body.text("nextLink")
+        if nextLink == "" {
+            return Json { ok: true, items }
+        }
+        if !isSameOrigin(nextLink, pageUrl) {
+            return Json { ok: false, error: "foreign optional list link" }
+        }
+        resolved := resolveUrl(nextLink, pageUrl)
+        if resolved.kind() != "object" {
+            return Json { ok: false, error: "invalid optional list link" }
+        }
+        pageUrl = resolved.text("href")
+        page = page + 1
+    }
+    return Json { ok: false, error: "optional list page limit exceeded" }
+}

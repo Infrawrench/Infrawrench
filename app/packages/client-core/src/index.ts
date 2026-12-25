@@ -566,7 +566,9 @@ export {
 } from "./cost-reports";
 export * from "./cost-canvases";
 export * from "./k8s-efficiency";
+export * from "./k8s-efficiency-editor";
 export * from "./cost-chart-axis";
+export * from "./cost-chart-transform";
 export {
   MANAGED_ACCOUNT_LIMITS,
   MANAGED_INVOICE_LIMITS,
@@ -805,7 +807,13 @@ export {
   type BusinessMetricSourceOption,
   type BusinessMetricSourceOptionsRequest,
 } from "./business-metric-importers";
-export { niceAxis, type AxisScale } from "./chart-axis";
+export {
+  formatGraphValue,
+  formatGraphX,
+  pivotGraph,
+  type GraphSeriesDef,
+} from "./custom-graph-chart";
+export { niceAxis, type AxisScale, rowsExtent, type RowsExtentOptions } from "./chart-axis";
 export { SERIES_COLORS, OTHER_SERIES_COLOR, FORECAST_COLOR, SCENARIO_COLOR } from "./chart-colors";
 export {
   createMetricTimeFormatter,
@@ -999,6 +1007,7 @@ export * from "./moment";
 export * from "./pricing-expression";
 export * from "./msp-pricing";
 export * from "./billing-profiles";
+export * from "./invoice-format";
 export * from "./managed-account-scope";
 export * from "./cost-anomaly-feedback";
 export * from "./cost-anomaly-contributors";
@@ -1152,3 +1161,5 @@ export * from "./resource-reports";
 export * from "./instance-pricing";
 export * from "./instance-pricing-key";
 export * from "./hosting";
+
+export * from "./cost-graph-editor";

@@ -1,0 +1,130 @@
+import { jsonField, jsonSubArray, jsonStrings } from "std/json"
+import { measureText } from "std/app"
+import { max } from "std/math"
+import { itemBy } from "../services/form"
+import { subtitle } from "./Common"
+import { Actions, Badge, Source, decide, statusName } from "./Actions"
+import { currentRun } from "./model"
+
+struct Tracks {
+    repo: number
+    status: number
+    source: number
+    commit: number
+    duration: number
+}
+
+func columns(rows: string[], allowed: bool, cancel: bool, confirming: string) Tracks {
+    var repo = measureText("Repository",12,700)
+    var status = measureText("Status",12,700)
+    var source = measureText("Source",12,700)
+    var commit = max(50.6,measureText("Commit",12,700))
+    var duration = measureText("Duration",12,700)
+    var buttons = 0
+    for row in rows {
+        state := jsonField(row,"status")
+        repo = max(repo,measureText(jsonField(row,"repoFullName"),12,400))
+        status = max(status,measureText(statusName(state),11,500) + 12)
+        var text = measureText(jsonField(row,"label"),12,400)
+        if jsonField(row,"fork") != "" { text = text + 12 + measureText(jsonField(row,"fork"),10,400) }
+        if jsonField(row,"retryOfRunId") != "" { text = text + 39 }
+        source = max(source,text)
+        duration = max(duration,measureText(jsonField(row,"duration"),12,400))
+        if allowed && state == "awaiting_approval" {
+            buttons = max(buttons,confirming == jsonField(row,"id") ? 265 : 134)
+        } else {
+            if allowed && state != "passed" && jsonField(row,"retryable") == "true" && jsonField(row,"retriedAsRunId") == "" { buttons = max(buttons,49) }
+            if cancel && currentRun(state) { buttons = max(buttons,57) }
+        }
+    }
+    unit := 100 / (repo + status + source + commit + duration + buttons)
+    return Tracks { repo: repo * unit, status: status * unit, source: source * unit, commit: commit * unit, duration: duration * unit }
+}
+
+export func Runs(org: string, token: string, workspace: number, list: string, filter: string, pro: bool, approve: bool,
+    open: (id: string) => void, change: (filter: string) => void, refresh: () => void) {
+    var current = ""
+    var confirming = ""
+    var trouble = ""
+    var issue = ""
+    var pending = ""
+    scope := org + "/" + workspace + "/" + filter
+    if current != scope {
+        current = scope
+        confirming = ""
+        trouble = ""
+        pending = ""
+        issue = ""
+    }
+    rows := jsonSubArray(list,"runs")
+    allowed := pro && approve
+    sizes := columns(rows,allowed,approve,confirming)
+    return (
+        <div class="flex flex-col shrink-0 gap-2">
+            <div class="flex items-center justify-between gap-2">
+                <h3 class={subtitle()}>Runs</h3>
+                <label class="flex items-center gap-2 text-xs text-on-surface-muted">
+                    <span>Show</span>
+                    <select id="ci-filter" ariaLabel="Show" value={filter} class="rounded border border-border bg-surface px-1.5 py-0.5 text-xs text-on-surface"
+                        onChange={change}>
+                        <option value="">All runs</option>
+                        {jsonStrings(jsonField(list,"statuses")).map((s) => (<option value={s}>{statusName(s)}</option>))}
+                    </select>
+                </label>
+            </div>
+            {list != "" && rows.length == 0 ? (
+                <p class="text-xs text-on-surface-muted">No runs yet. Push to a repository of an account that runs CI.</p>
+            ) : null}
+            {rows.length > 0 ? (
+                <div class="flex flex-col text-xs" role="table" ariaLabel="CI runs">
+                    <div role="row" class="flex text-on-surface-faint font-bold py-1">
+                        <span role="columnheader" percentWidth={sizes.repo}>Repository</span>
+                        <span role="columnheader" percentWidth={sizes.status}>Status</span>
+                        <span role="columnheader" percentWidth={sizes.source}>Source</span>
+                        <span role="columnheader" percentWidth={sizes.commit}>Commit</span>
+                        <span role="columnheader" percentWidth={sizes.duration}>Duration</span>
+                        <span role="columnheader" ariaLabel="Actions" class="flex-1" />
+                    </div>
+                    {rows.map((row) => (
+                        <div role="row" class="flex items-start py-1.5 border-t border-border cursor-pointer hover:bg-surface-sunken"
+                            onClick={() => { open(jsonField(row,"id")) }}>
+                            <div role="cell" percentWidth={sizes.repo} class="flex min-w-0">
+                                <button class="text-left text-on-surface hover:underline truncate" onClick={() => { open(jsonField(row,"id")) }}>{jsonField(row,"repoFullName")}</button>
+                            </div>
+                            <div role="cell" percentWidth={sizes.status} class="flex">
+                                <Badge status={jsonField(row,"status")} />
+                            </div>
+                            <div role="cell" percentWidth={sizes.source} class="flex min-w-0">
+                                <Source run={row} />
+                            </div>
+                            <span role="cell" class="font-mono text-on-surface-muted" percentWidth={sizes.commit}>{jsonField(row,"short")}</span>
+                            <span role="cell" class="text-on-surface-muted" percentWidth={sizes.duration}>{jsonField(row,"duration")}</span>
+                            <div role="cell" class="flex flex-col flex-1 min-w-0">
+                                <Actions run={row} compact={true} allowed={allowed} cancel={approve} busy={pending != ""}
+                                    confirming={confirming == jsonField(row,"id")} issue={trouble == jsonField(row,"id") ? issue : ""}
+                                    command={(action: string) => {
+                                        if !approve || pending != "" || (!allowed && action != "cancel") { return }
+                                        id := jsonField(row,"id")
+                                        if action == "confirm" { confirming = id; return }
+                                        if action == "dismiss" { confirming = ""; return }
+                                        if action == "approve" && confirming != id { return }
+                                        pending = id
+                                        trouble = ""
+                                        issue = ""
+                                        spawn (() => {
+                                            result := decide(org,token,id,action)
+                                            if current != scope || pending != id { return }
+                                            pending = ""
+                                            confirming = ""
+                                            issue = jsonField(result,"error")
+                                            if issue != "" { trouble = id } else { refresh() }
+                                        })()
+                                    }} />
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}

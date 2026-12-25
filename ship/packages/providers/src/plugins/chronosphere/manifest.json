@@ -1,0 +1,131 @@
+{
+  "id": "chronosphere",
+  "egressHosts": ["*.chronosphere.io"],
+  "displayName": "Chronosphere",
+  "description": "Cloud-native observability platform, now Cortex XCOR. Manage monitors, notification policies, notifiers, collections, buckets, teams, dashboards, SLOs, rollup, drop and recording rules, muting rules and service accounts, and chart or run PromQL against your tenant.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#141414\"/><g transform=\"translate(15.1,5.2) scale(0.6)\"><path fill=\"#0c6\" d=\"M104.31,74.7c0,18.51-15.01,33.52-33.52,33.52V41.18c18.51,0,33.52,15.01,33.52,33.52Z\"/><path fill=\"#0c6\" d=\"M37.27,74.7c0,18.51,15.01,33.52,33.52,33.52v25.27c-32.43,0-58.72-26.29-58.72-58.72s26.3-58.72,58.72-58.72v25.14c-18.51,0-33.52,15.01-33.52,33.52Z\"/></g></svg>",
+  "credentialFields": [
+    {
+      "key": "org",
+      "label": "Organization",
+      "description": "Your tenant name: the <org> in https://<org>.chronosphere.io. Pasting the whole address works too.",
+      "sensitive": false,
+      "placeholder": "acme"
+    },
+    {
+      "key": "apiToken",
+      "label": "API Token",
+      "description": "A service account token (recommended) or a personal access token. In Chronosphere select Go to Admin, then Platform, Service Accounts, + Service Account, choose Unrestricted and copy the token, which is shown once. A restricted (telemetry-only) account can only run PromQL.",
+      "sensitive": true,
+      "placeholder": "chronosphere token"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "monitors",
+        "label": "Monitors",
+        "description": "List, create, edit and delete monitors.",
+        "requiredPermissions": [
+          {
+            "id": "monitors:read",
+            "label": "Read monitors"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "routing",
+        "label": "Notification policies and notifiers",
+        "description": "List, rename and delete routing objects.",
+        "requiredPermissions": [
+          {
+            "id": "notification-policies:read",
+            "label": "Read notification policies and notifiers"
+          }
+        ]
+      },
+      {
+        "id": "collections",
+        "label": "Collections, buckets and teams",
+        "description": "Organise monitors and dashboards.",
+        "requiredPermissions": [
+          {
+            "id": "collections:read",
+            "label": "Read collections, buckets and teams"
+          }
+        ]
+      },
+      {
+        "id": "dashboards",
+        "label": "Dashboards",
+        "description": "List, rename and delete dashboards.",
+        "requiredPermissions": [
+          {
+            "id": "dashboards:read",
+            "label": "Read dashboards"
+          }
+        ]
+      },
+      {
+        "id": "slos",
+        "label": "SLOs",
+        "description": "List and edit SLOs.",
+        "requiredPermissions": [
+          {
+            "id": "slos:read",
+            "label": "Read slos"
+          }
+        ]
+      },
+      {
+        "id": "shaping",
+        "label": "Rollup and drop rules",
+        "description": "Change metric shaping rules.",
+        "requiredPermissions": [
+          {
+            "id": "drop-rules:read",
+            "label": "Read rollup and drop rules"
+          }
+        ]
+      },
+      {
+        "id": "service-accounts",
+        "label": "Service accounts",
+        "description": "List and delete service accounts (admin).",
+        "requiredPermissions": [
+          {
+            "id": "service-accounts:read",
+            "label": "Read service accounts"
+          }
+        ]
+      },
+      {
+        "id": "query",
+        "product": "observability",
+        "label": "PromQL",
+        "description": "Chart monitor queries and run PromQL from the PromQL Editor tab.",
+        "requiredPermissions": [
+          {
+            "id": "metrics:read",
+            "label": "Query metrics"
+          }
+        ]
+      }
+    ]
+  },
+  "rateLimit": {
+    "capacity": 10,
+    "refillPerSecond": 3
+  }
+}

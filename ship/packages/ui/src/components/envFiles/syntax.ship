@@ -1,0 +1,88 @@
+import { containsOnly, contains, len, substring, replace, startsWith, split, join } from "std/str"
+
+func letters() string {
+    return "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+}
+
+export func validKey(key: string) bool {
+    if key == "" || len(key) > 256 { return false }
+    return !contains("0123456789",substring(key,0,1)) && containsOnly(key,letters() + "_0123456789")
+}
+
+export func validName(name: string) bool {
+    if name == "" || len(name) > 64 || startsWith(name,"-") || startsWith(name,"_") { return false }
+    return containsOnly(name,letters() + "_-0123456789")
+}
+
+export func suffix(text: string, start: number) string {
+    return substring(text,start,len(text))
+}
+
+export func emptyDocument() Json {
+    header := " Infrawrench environment map. Safe to commit: it holds references, never secret values.\n `infrawrench env pull` writes .env from it. See https://infrawrench.com/docs/features/env-files"
+    return Json { header, settings: Json {}, shared: [], environments: [] }
+}
+
+export func kindName(ref: Json) string {
+    account := ref.get("account").present() ? "@" + ref.text("account") : ""
+    return ref.text("pluginId") + "/" + ref.text("resourceTypeId") + account
+}
+
+func quoted(text: string) string {
+    escaped := replace(replace(text,"\\","\\\\"),"\"","\\\"")
+    return "\"" + replace(replace(replace(escaped,"\n","\\n"),"\r","\\r"),"\t","\\t") + "\""
+}
+
+func literal(text: string) string {
+    return containsOnly(text,letters() + "0123456789_./:@%+,=~-") ? text : quoted(text)
+}
+
+func expression(v: Json) string {
+    kind := v.text("kind")
+    if kind == "literal" { return literal(v.text("value")) }
+    if kind == "secret" { return "secret(" + quoted(v.text("name")) + ")" }
+    output := ", " + quoted(v.text("output")) + ")"
+    if kind == "resource" { return "resource(" + quoted(v.text("resourceId")) + output }
+    ref := v.get("match")
+    return "resource(" + quoted(kindName(ref)) + ", " + quoted(ref.text("name")) + output
+}
+
+func comment(value: Json) string {
+    if !value.present() { return "" }
+    var lines: string[] = []
+    for text in split(value.asText(),"\n") {
+        lines.push((text == "" || startsWith(text," ") ? "#" : "# ") + text)
+    }
+    return join(lines,"\n") + "\n"
+}
+
+func section(title: string, rows: Json[], vars: bool) string {
+    var lines = ["[" + title + "]"]
+    for row in rows {
+        text := vars ? literal(row.text("value")) : expression(row.get("value"))
+        lines.push(comment(row.get("comment")) + row.text("key") + " =" + (text == "" ? "" : " " + text))
+    }
+    return join(lines,"\n")
+}
+
+export func serialize(doc: Json) string {
+    var parts: string[] = []
+    if doc.text("header") != "" {
+        header := comment(doc.get("header"))
+        parts.push(substring(header,0,len(header)-1))
+    }
+    var settings: Json[] = []
+    for key in ["org","output"] {
+        value := doc.get("settings").text(key)
+        if value != "" { settings.push(Json { key, value }) }
+    }
+    if settings.length > 0 { parts.push(section("infrawrench",settings,true)) }
+    if doc.rows("vars").length > 0 { parts.push(section("vars",doc.rows("vars"),true)) }
+    parts.push(section("env",doc.rows("shared"),false))
+    for env in doc.rows("environments") {
+        name := env.text("name")
+        if env.rows("vars").length > 0 { parts.push(section("vars." + name,env.rows("vars"),true)) }
+        parts.push(comment(env.get("comment")) + section("env." + name,env.rows("entries"),false))
+    }
+    return join(parts,"\n\n") + "\n"
+}

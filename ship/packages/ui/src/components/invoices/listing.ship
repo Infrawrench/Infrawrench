@@ -1,0 +1,98 @@
+import { indexBy } from "std/json"
+import { map, unique } from "std/collections"
+import { substring, join } from "std/str"
+import { now } from "std/time"
+import { textOr, strings } from "../records"
+import { centreTree } from "../hierarchy"
+import { previousPeriod } from "../dates"
+import { invoiceSummary, paymentTerms } from "./invoiceView"
+import { pricingChoices, pricingDescription } from "./rules"
+import { customerDraft } from "./accountInputs"
+import { profileDraft, invoiceExample } from "./profileForms"
+import { amountsText } from "./amounts"
+
+func parameterOwners(customers: Json[], field: string) Json {
+    var owners = Json {}
+    for customer in customers {
+        for id in strings(customer.rows(field)) { owners = owners.set(id,customer.get("name")) }
+    }
+    return owners
+}
+
+func customerRow(customer: Json, centres: Json, profiles: Json) Json {
+    draft := customerDraft(customer)
+    var scope: string[] = []
+    for id in strings(customer.rows("costCentreIds")) { scope.push(textOr(centres.get(id).text("name"),id)) }
+    for id in strings(customer.rows("accountIds")) { scope.push("account " + substring(id,0,8)) }
+    var facts: string[] = []
+    if customer.text("billingCurrency") != "" { facts.push(customer.text("billingCurrency")) }
+    if !customer.flag("applyBillingRules") { facts.push("pass-through") }
+    label := profiles.get(customer.text("billingProfileId")).text("name")
+    if label != "" { facts.push(label) }
+    name := customer.text("name")
+    count := customer.num("invoiceCount")
+    invoices := "" + count + (count == 1 ? " invoice" : " invoices")
+    return Json {
+        id: customer.get("id"), name, draft, facts: join(facts," · "), pricing: pricingDescription(draft.get("pricing")), invoices,
+        scope: textOr(join(scope,", "),"No scope, so invoices for this customer will be empty"),
+        question: "Retire \"" + name + "\"?" + (count > 0 ? "\n\nIts " + invoices + " will be kept." : "")
+    }
+}
+
+func profileRow(profile: Json, customers: Json) Json {
+    var names: string[] = []
+    for id in strings(profile.rows("managedAccountIds")) { names.push(textOr(customers.get(id).text("name"),id)) }
+    assigned := names.length == 0 ? "Not assigned to any customer" : names.length == 1 ? "Used by " + names[0] :
+        "Used by " + names.length + " customers: " + join(names,", ")
+    sample := invoiceExample(profile.text("numberPrefix"),profile.flag("numberIncludesYear"),profile.text("numberStart"))
+    var facts = [sample]
+    if profile.text("currency") != "" { facts.push(profile.text("currency")) }
+    terms := paymentTerms(profile.get("paymentTermsDays"))
+    if terms != "" { facts.push(terms) }
+    for tax in profile.rows("taxRates") { facts.push(tax.text("name") + " (" + tax.text("rate") + "%)") }
+    name := profile.text("name")
+    return Json {
+        id: profile.get("id"), name, draft: profileDraft(profile), active: names.length > 0, assigned, facts: join(facts," · "),
+        question: "Delete the billing profile \"" + name + "\"?"
+    }
+}
+
+func providers(known: Json[], accounts: Json[]) Json[] {
+    if known.length > 0 { return known }
+    ids := unique(map(accounts,(row: Json) => row.text("pluginId")))
+    return map(ids,(id: string) => Json { value: id, label: id })
+}
+
+export func invoiceListData(input: Json, locale: string) Json {
+    customers := input.rows("customers")
+    profiles := input.rows("profiles")
+    unassigned := input.get("unassigned")
+    count := unassigned.num("assignable")
+    amount := amountsText(unassigned.get("totals").get("unassigned"),locale)
+    byCentre := indexBy(input.rows("centres"),"id")
+    byCustomer := indexBy(customers,"id")
+    byProfile := indexBy(profiles,"id")
+    centreOwners := parameterOwners(customers,"costCentreIds")
+    accountOwners := parameterOwners(customers,"accountIds")
+    period := previousPeriod(now(),1)
+    var centres: Json[] = []
+    for row in centreTree(input.rows("centres")) {
+        node := row.get("node")
+        id := node.text("id")
+        centres.push(Json { id, name: row.get("path"), label: node.get("name"), depth: row.get("depth"), owner: centreOwners.text(id) })
+    }
+    var accounts: Json[] = []
+    for row in input.rows("accounts") {
+        id := row.text("id")
+        accounts.push(Json { id, name: row.get("displayName"), pluginId: row.get("pluginId"), owner: accountOwners.text(id) })
+    }
+    scope := count == 1 ? "in 1 cost centre or account" : "across " + count + " cost centres and accounts"
+    return Json {
+        period, month: substring(period.text("from"),0,7), choices: pricingChoices(),
+        providers: providers(input.rows("providers"),accounts), services: input.get("services"), centres, accounts,
+        tab: "Unassigned spend" + (count > 0 ? " (" + count + ")" : ""),
+        notice: count == 0 ? "" : amount + " of last month's spend, " + scope + ", isn't billed to any customer.",
+        customers: map(customers,(row: Json) => customerRow(row,byCentre,byProfile)),
+        profiles: map(profiles,(row: Json) => profileRow(row,byCustomer)), invoices: map(input.rows("invoices"),(row: Json) => invoiceSummary(row))
+    }
+}

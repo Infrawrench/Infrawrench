@@ -1,0 +1,1585 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { writeYaml } from "std/yaml"
+import {
+    trim, split, join, len, substring, indexOf,
+    startsWith, endsWith, contains, toLower
+} from "std/str"
+import { floor } from "std/math"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { randomBytesHex } from "std/crypto"
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+import {
+    gcpAuthRequest, gcpGet, gcpPost, gcpPatch, gcpDelete,
+    parseFormArg, lastSegment, parseNumOr
+} from "./api"
+
+const MAX_BQ_POLL_ATTEMPTS = 600
+const MAX_BACKEND_SERVICE_PAGES = 20
+const BASE36_CHARS = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+// ---------------------------------------------------------------------------
+// Shared internal helpers
+// ---------------------------------------------------------------------------
+
+func toBase36(value: number) string {
+    var n = floor(value)
+    if n <= 0 { return "0" }
+    var out = ""
+    for n > 0 {
+        rem := n % 36
+        out = substring(BASE36_CHARS, rem, rem + 1) + out
+        n = floor(n / 36)
+    }
+    return out
+}
+
+func makeRevisionName(service: string) string {
+    b36 := toBase36(now())
+    timePart := len(b36) > 5 ? substring(b36, len(b36) - 5, len(b36)) : b36
+    randHex := randomBytesHex(4)
+    randPart := len(randHex) >= 3 ? substring(randHex, 0, 3) : randHex
+    return service + "-" + timePart + "-" + randPart
+}
+
+func httpErrMsg(prefix: string, res: Json) string {
+    if res.num("status") == 0 {
+        return res.text("error")
+    }
+    return prefix + " " + res.num("status") + ": " + res.text("rawBody")
+}
+
+func formArg0(cmdArgs: Json[]) Json {
+    if cmdArgs.length == 0 { return Json {} }
+    return parseFormArg(cmdArgs[0])
+}
+
+// ---------------------------------------------------------------------------
+// BigQuery & Spanner handlers
+// ---------------------------------------------------------------------------
+
+// Canonical BigQuery externalId formats:
+//   bigquery-dataset: "{project}:{datasetId}"
+//   bigquery-table:   "{project}:{datasetId}/{tableId}"
+export func parseBigQueryDatasetExternalId(resourceId: string) Json {
+    parts := split(resourceId, ":")
+    var tail: string[] = []
+    var i = 2
+    for i < parts.length {
+        tail.push(parts[i])
+        i = i + 1
+    }
+    externalId := join(tail, ":")
+    colonIdx := indexOf(externalId, ":")
+    if colonIdx <= 0 {
+        return Json {
+            ok: false,
+            project: "",
+            datasetId: "",
+            error: "BigQuery: malformed resourceId \"" + resourceId + "\", expected externalId in \"project:dataset\" form, got \"" + externalId + "\""
+        }
+    }
+    project := substring(externalId, 0, colonIdx)
+    datasetAndMaybeTable := substring(externalId, colonIdx + 1, len(externalId))
+    slashIdx := indexOf(datasetAndMaybeTable, "/")
+    datasetId := slashIdx < 0 ? datasetAndMaybeTable : substring(datasetAndMaybeTable, 0, slashIdx)
+    return Json { ok: true, project, datasetId }
+}
+
+export func executeBigQueryQuery(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resourceId: string,
+    sql: string
+) Json {
+    parsed := parseBigQueryDatasetExternalId(resourceId)
+    if !parsed.flag("ok") {
+        return Json { ok: false, error: parsed.text("error") }
+    }
+    project := parsed.text("project")
+    datasetId := parsed.text("datasetId")
+    startMs := now()
+
+    jobBody := Json {
+        configuration: Json {
+            query: Json {
+                query: sql,
+                useLegacySql: false,
+                defaultDataset: Json { projectId: project, datasetId }
+            }
+        }
+    }
+    jobRes := gcpPost(
+        ctx,
+        httpService,
+        "https://bigquery.googleapis.com/bigquery/v2/projects/" + project + "/jobs",
+        jobBody
+    )
+    if !jobRes.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("BigQuery error", jobRes) }
+    }
+    job := jobRes.get("data")
+    jobRef := job.get("jobReference")
+    jobId := jobRef.text("jobId")
+    location := jobRef.text("location")
+
+    var pollData = Json {}
+    var pollAttempt = 0
+    var complete = false
+    for pollAttempt < MAX_BQ_POLL_ATTEMPTS {
+        pollUrl := "https://bigquery.googleapis.com/bigquery/v2/projects/" + project +
+            "/queries/" + jobId +
+            "?location=" + encodeUrlComponent(location) +
+            "&maxResults=1000&timeoutMs=10000"
+        pollRes := gcpGet(ctx, httpService, pollUrl)
+        if !pollRes.flag("ok") {
+            return Json { ok: false, error: httpErrMsg("BigQuery poll error", pollRes) }
+        }
+        pollData = pollRes.get("data")
+        if pollData.flag("jobComplete") {
+            complete = true
+            break
+        }
+        pollAttempt = pollAttempt + 1
+    }
+    if !complete {
+        return Json { ok: false, error: "BigQuery query timed out waiting for completion" }
+    }
+
+    schemaFields := pollData.get("schema").rows("fields")
+    var columns: string[] = []
+    for f in schemaFields {
+        columns.push(f.text("name"))
+    }
+    rawRows := pollData.rows("rows")
+    var rows: Json[] = []
+    for r in rawRows {
+        var obj = Json {}
+        cells := r.rows("f")
+        var ci = 0
+        for ci < cells.length {
+            colName := ci < columns.length ? columns[ci] : ("" + ci)
+            cellVal := cells[ci].get("v")
+            obj = obj.set(colName, cellVal.exists() ? cellVal : jsonValue(null))
+            ci = ci + 1
+        }
+        rows.push(obj)
+    }
+
+    return Json {
+        ok: true,
+        result: Json { rows, durationMs: now() - startMs }
+    }
+}
+
+export func introspectBigQueryDataset(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resourceId: string
+) Json {
+    parsed := parseBigQueryDatasetExternalId(resourceId)
+    if !parsed.flag("ok") {
+        return Json { ok: false, error: parsed.text("error") }
+    }
+    project := parsed.text("project")
+    datasetId := parsed.text("datasetId")
+
+    listRes := gcpGet(
+        ctx,
+        httpService,
+        "https://bigquery.googleapis.com/bigquery/v2/projects/" + project + "/datasets/" + datasetId + "/tables?maxResults=200"
+    )
+    if !listRes.flag("ok") {
+        return Json { ok: false, error: listRes.text("error") }
+    }
+
+    tableItems := listRes.get("data").rows("tables")
+    var metas: Json[] = []
+    var idx = 0
+    for idx < tableItems.length && idx < 100 {
+        t := tableItems[idx]
+        tableId := t.get("tableReference").text("tableId")
+        tdRes := gcpGet(
+            ctx,
+            httpService,
+            "https://bigquery.googleapis.com/bigquery/v2/projects/" + project + "/datasets/" + datasetId + "/tables/" + tableId
+        )
+        if tdRes.flag("ok") {
+            var cols: Json[] = []
+            for f in tdRes.get("data").get("schema").rows("fields") {
+                cols.push(Json { name: f.text("name"), "type": f.text("type") })
+            }
+            metas.push(Json { name: tableId, columns: cols, pkColumns: [] })
+        } else {
+            metas.push(Json { name: tableId, columns: [], pkColumns: [] })
+        }
+        idx = idx + 1
+    }
+
+    return Json { ok: true, tables: metas }
+}
+
+func parseSpannerResourceId(resourceId: string) Json {
+    parts := split(resourceId, ":")
+    var tail: string[] = []
+    var i = 2
+    for i < parts.length {
+        tail.push(parts[i])
+        i = i + 1
+    }
+    externalId := join(tail, ":")
+    slashParts := split(externalId, "/")
+    instance := slashParts.length > 0 ? slashParts[0] : ""
+    database := slashParts.length > 1 ? slashParts[1] : ""
+    if instance == "" || database == "" {
+        return Json { ok: false, error: "Invalid Spanner database resourceId: " + resourceId }
+    }
+    return Json { ok: true, instance, database }
+}
+
+func spannerRunSql(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resourceId: string,
+    sql: string
+) Json {
+    parsed := parseSpannerResourceId(resourceId)
+    if !parsed.flag("ok") { return parsed }
+    instance := parsed.text("instance")
+    database := parsed.text("database")
+    p := ctx.text("project")
+    startMs := now()
+    dbPath := "projects/" + p + "/instances/" + instance + "/databases/" + database
+
+    sessionRes := gcpPost(
+        ctx,
+        httpService,
+        "https://spanner.googleapis.com/v1/" + dbPath + "/sessions",
+        Json {}
+    )
+    if !sessionRes.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Spanner session error", sessionRes) }
+    }
+    sessionName := sessionRes.get("data").text("name")
+
+    execRes := gcpPost(
+        ctx,
+        httpService,
+        "https://spanner.googleapis.com/v1/" + sessionName + ":executeSql",
+        Json { sql }
+    )
+
+    // Clean up session regardless of query outcome.
+    gcpDelete(ctx, httpService, "https://spanner.googleapis.com/v1/" + sessionName)
+
+    if !execRes.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("Spanner error", execRes) }
+    }
+
+    execData := execRes.get("data")
+    fields := execData.get("metadata").get("rowType").rows("fields")
+    var columns: Json[] = []
+    var colNames: string[] = []
+    var fi = 0
+    for fi < fields.length {
+        f := fields[fi]
+        fName := f.get("name").present() ? f.text("name") : ("col" + fi)
+        fType := f.get("type").get("code").present() ? f.get("type").text("code") : "UNKNOWN"
+        columns.push(Json { name: fName, "type": fType })
+        colNames.push(fName)
+        fi = fi + 1
+    }
+
+    rawRows := execData.rows("rows")
+    var rows: Json[] = []
+    for r in rawRows {
+        cells := r.list()
+        var obj = Json {}
+        var ci = 0
+        for ci < cells.length {
+            colName := ci < colNames.length ? colNames[ci] : ("" + ci)
+            obj = obj.set(colName, cells[ci])
+            ci = ci + 1
+        }
+        rows.push(obj)
+    }
+
+    return Json {
+        ok: true,
+        rows,
+        columns,
+        durationMs: now() - startMs
+    }
+}
+
+export func executeSpannerQuery(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resourceId: string,
+    accountId: string,
+    sql: string
+) Json {
+    res := spannerRunSql(ctx, httpService, resourceId, sql)
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json {
+        ok: true,
+        result: Json { rows: res.get("rows"), durationMs: res.num("durationMs") }
+    }
+}
+
+export func introspectSpannerDatabase(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resourceId: string,
+    accountId: string
+) Json {
+    parsed := parseSpannerResourceId(resourceId)
+    if !parsed.flag("ok") {
+        return Json { ok: false, error: parsed.text("error") }
+    }
+    instance := parsed.text("instance")
+    database := parsed.text("database")
+    p := ctx.text("project")
+
+    var dialect = "GOOGLE_STANDARD_SQL"
+    dbRes := gcpGet(
+        ctx,
+        httpService,
+        "https://spanner.googleapis.com/v1/projects/" + p + "/instances/" + instance + "/databases/" + database
+    )
+    if dbRes.flag("ok") {
+        d := dbRes.get("data").text("databaseDialect")
+        if d != "" { dialect = d }
+    }
+
+    isPg := dialect == "POSTGRESQL"
+    schemaFilter := isPg ? "'public'" : "''"
+    tablesSql := isPg
+        ? "SELECT table_name FROM information_schema.tables WHERE table_schema = " + schemaFilter + " AND table_type = 'BASE TABLE' ORDER BY table_name"
+        : "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = " + schemaFilter + " AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME"
+    columnsSql := isPg
+        ? "SELECT table_name, column_name, spanner_type FROM information_schema.columns WHERE table_schema = " + schemaFilter + " ORDER BY table_name, ordinal_position"
+        : "SELECT TABLE_NAME, COLUMN_NAME, SPANNER_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = " + schemaFilter + " ORDER BY TABLE_NAME, ORDINAL_POSITION"
+    pksSql := isPg
+        ? "SELECT kcu.table_name, kcu.column_name FROM information_schema.key_column_usage kcu JOIN information_schema.table_constraints tc ON kcu.constraint_name = tc.constraint_name AND kcu.table_schema = tc.table_schema WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = " + schemaFilter
+        : "SELECT KCU.TABLE_NAME, KCU.COLUMN_NAME FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE KCU JOIN INFORMATION_SCHEMA.TABLE_CONSTRAINTS TC ON KCU.CONSTRAINT_NAME = TC.CONSTRAINT_NAME AND KCU.TABLE_SCHEMA = TC.TABLE_SCHEMA WHERE TC.CONSTRAINT_TYPE = 'PRIMARY KEY' AND TC.TABLE_SCHEMA = " + schemaFilter
+
+    tablesRes := spannerRunSql(ctx, httpService, resourceId, tablesSql)
+    if !tablesRes.flag("ok") {
+        return Json { ok: true, tables: [] }
+    }
+    columnsRes := spannerRunSql(ctx, httpService, resourceId, columnsSql)
+    if !columnsRes.flag("ok") {
+        return Json { ok: true, tables: [] }
+    }
+    pksRes := spannerRunSql(ctx, httpService, resourceId, pksSql)
+    if !pksRes.flag("ok") {
+        return Json { ok: true, tables: [] }
+    }
+
+    tableNameKey := isPg ? "table_name" : "TABLE_NAME"
+    columnNameKey := isPg ? "column_name" : "COLUMN_NAME"
+    spannerTypeKey := isPg ? "spanner_type" : "SPANNER_TYPE"
+
+    colRows := columnsRes.rows("rows")
+    pkRows := pksRes.rows("rows")
+    var outTables: Json[] = []
+    for tRow in tablesRes.rows("rows") {
+        tName := tRow.text(tableNameKey)
+        var cols: Json[] = []
+        for cRow in colRows {
+            if cRow.text(tableNameKey) == tName {
+                cols.push(Json {
+                    name: cRow.text(columnNameKey),
+                    "type": cRow.text(spannerTypeKey)
+                })
+            }
+        }
+        var pkCols: string[] = []
+        for pRow in pkRows {
+            if pRow.text(tableNameKey) == tName {
+                pkCols.push(pRow.text(columnNameKey))
+            }
+        }
+        outTables.push(Json { name: tName, columns: cols, pkColumns: pkCols })
+    }
+
+    return Json { ok: true, tables: outTables }
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Run handlers
+// ---------------------------------------------------------------------------
+
+func parseServiceFullName(fullName: string) Json {
+    m := findMatches("^projects/([^/]+)/locations/([^/]+)/services/([^/]+)$", "", fullName).list()
+    if m.length == 0 {
+        return Json { ok: false }
+    }
+    g := m[0].list()
+    if g.length < 4 {
+        return Json { ok: false }
+    }
+    return Json {
+        ok: true,
+        project: g[1].asText(),
+        region: g[2].asText(),
+        service: g[3].asText()
+    }
+}
+
+export func fetchCloudRunServiceFull(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { service: jsonValue(null), error: "Cannot parse service name" }
+    }
+    url := "https://run.googleapis.com/v2/projects/" + parts.text("project") +
+        "/locations/" + parts.text("region") +
+        "/services/" + parts.text("service")
+    res := gcpGet(ctx, httpService, url)
+    if !res.flag("ok") {
+        return Json { service: jsonValue(null), error: httpErrMsg("Cloud Run API", res) }
+    }
+    return Json { service: res.get("data"), error: "" }
+}
+
+export func listCloudRunRevisions(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { ok: true, items: [] }
+    }
+    baseUrl := "https://run.googleapis.com/v2/projects/" + parts.text("project") +
+        "/locations/" + parts.text("region") +
+        "/services/" + parts.text("service") + "/revisions"
+    var rawItems: Json[] = []
+    var pageToken = ""
+    var page = 0
+    for page < 1000 {
+        url := pageToken != "" ? (baseUrl + "?pageToken=" + encodeUrlComponent(pageToken)) : baseUrl
+        res := gcpGet(ctx, httpService, url)
+        if !res.flag("ok") {
+            return Json { ok: false, error: httpErrMsg("Cloud Run revisions", res) }
+        }
+        data := res.get("data")
+        for rev in data.rows("revisions") {
+            rawItems.push(rev)
+        }
+        pageToken = data.text("nextPageToken")
+        if pageToken == "" { break }
+        page = page + 1
+    }
+
+    var traffic: Json[] = []
+    resolved := resource.get("resolvedOutputs")
+    fullJson := resolved.text("cloudRunFullService")
+    if fullJson != "" {
+        parsed := readJson(fullJson)
+        svcObj := parsed.get("service")
+        tsVal := svcObj.get("trafficStatuses")
+        if tsVal.kind() == "array" {
+            traffic = tsVal.list()
+        } else {
+            tVal := svcObj.get("traffic")
+            if tVal.kind() == "array" {
+                traffic = tVal.list()
+            }
+        }
+    }
+    if traffic.length == 0 {
+        tj := resolved.text("traffic")
+        if tj != "" {
+            parsedTraffic := readJson(tj)
+            if parsedTraffic.kind() == "array" {
+                traffic = parsedTraffic.list()
+            }
+        }
+    }
+
+    var trafficByRev: Dict<number> = dict<number>()
+    for t in traffic {
+        revName := t.text("revision")
+        pct := t.get("percent").kind() == "number" ? t.num("percent") : parseNumOr(t.text("percent"), 0)
+        if revName != "" {
+            trafficByRev.put(revName, pct)
+        }
+    }
+
+    var out: Json[] = []
+    for rev in rawItems {
+        revFull := rev.text("name")
+        revName := lastSegment(revFull)
+        tpl := rev.get("template")
+        containers := rev.get("containers").kind() == "array"
+            ? rev.rows("containers")
+            : tpl.rows("containers")
+        c0 := containers.length > 0 ? containers[0] : Json {}
+        image := c0.text("image")
+        env := c0.get("env")
+        envCount := env.kind() == "array" ? env.list().length : 0
+        healthCount := (c0.get("startupProbe").present() ? 1 : 0) + (c0.get("livenessProbe").present() ? 1 : 0)
+        limits := c0.get("resources").get("limits")
+        volumes := rev.get("volumes")
+        volumeCount := volumes.kind() == "array" ? volumes.list().length : 0
+        var ready = false
+        for cond in rev.rows("conditions") {
+            if cond.text("type") == "Ready" && cond.text("state") == "CONDITION_SUCCEEDED" {
+                ready = true
+                break
+            }
+        }
+        cStatuses := rev.rows("containerStatuses")
+        digest := cStatuses.length > 0 ? cStatuses[0].text("imageDigest") : ""
+        out.push(Json {
+            name: revName,
+            fullName: revFull,
+            trafficPercent: trafficByRev.getOr(revName, 0),
+            ready,
+            image,
+            imageDigest: digest,
+            createTime: rev.text("createTime"),
+            cpuLimit: limits.text("cpu"),
+            memoryLimit: limits.text("memory"),
+            envCount,
+            volumeCount,
+            healthCheckCount: healthCount,
+            serviceAccount: rev.text("serviceAccount")
+        })
+    }
+
+    return Json { ok: true, items: out }
+}
+
+export func listEventarcTriggersForService(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { ok: true, items: [] }
+    }
+    baseUrl := "https://eventarc.googleapis.com/v1/projects/" + parts.text("project") +
+        "/locations/" + parts.text("region") + "/triggers"
+    var rawItems: Json[] = []
+    var pageToken = ""
+    var page = 0
+    for page < 1000 {
+        url := baseUrl + "?pageSize=100" + (pageToken != "" ? ("&pageToken=" + encodeUrlComponent(pageToken)) : "")
+        res := gcpGet(ctx, httpService, url)
+        if !res.flag("ok") {
+            return Json { ok: false, error: httpErrMsg("Eventarc API", res) }
+        }
+        data := res.get("data")
+        for trig in data.rows("triggers") {
+            rawItems.push(trig)
+        }
+        pageToken = data.text("nextPageToken")
+        if pageToken == "" { break }
+        page = page + 1
+    }
+
+    svcName := parts.text("service")
+    var out: Json[] = []
+    for t in rawItems {
+        if t.get("destination").get("cloudRun").text("service") != svcName {
+            continue
+        }
+        fullName := t.text("name")
+        name := lastSegment(fullName)
+        var eventType = ""
+        for flt in t.rows("eventFilters") {
+            if flt.text("attribute") == "type" {
+                eventType = flt.text("value")
+                break
+            }
+        }
+        transport := t.get("transport").present() ? "Pub/Sub" : "HTTP"
+        out.push(Json {
+            name,
+            fullName,
+            eventType,
+            transport,
+            createTime: t.text("createTime"),
+            serviceAccount: t.text("serviceAccount")
+        })
+    }
+
+    return Json { ok: true, items: out }
+}
+
+export func fetchCloudRunIamBindings(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { bindings: [], etag: "", error: "Cannot parse service name" }
+    }
+    url := "https://run.googleapis.com/v2/projects/" + parts.text("project") +
+        "/locations/" + parts.text("region") +
+        "/services/" + parts.text("service") +
+        ":getIamPolicy?options.requestedPolicyVersion=3"
+    res := gcpGet(ctx, httpService, url)
+    if !res.flag("ok") {
+        return Json { bindings: [], etag: "", error: httpErrMsg("Cloud Run getIamPolicy", res) }
+    }
+    policy := res.get("data")
+    var bindings: Json[] = []
+    for b in policy.rows("bindings") {
+        var members: string[] = []
+        for m in b.rows("members") {
+            members.push(m.asText())
+        }
+        bindings.push(Json {
+            role: b.text("role"),
+            members: sorted(members, compareText)
+        })
+    }
+    return Json {
+        bindings,
+        etag: policy.text("etag"),
+        error: ""
+    }
+}
+
+export func listCloudRunDomainMappings(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { mappings: [], error: "Cannot parse service name" }
+    }
+    url := "https://" + parts.text("region") + "-run.googleapis.com/apis/domains.cloudrun.com/v1/namespaces/" +
+        parts.text("project") + "/domainmappings"
+    res := gcpGet(ctx, httpService, url)
+    if !res.flag("ok") {
+        return Json { mappings: [], error: httpErrMsg("Cloud Run domain mappings", res) }
+    }
+    svcName := parts.text("service")
+    var mappings: Json[] = []
+    for item in res.get("data").rows("items") {
+        spec := item.get("spec")
+        routeName := spec.text("routeName")
+        if routeName != svcName { continue }
+        meta := item.get("metadata")
+        statusObj := item.get("status")
+        conditions := statusObj.rows("conditions")
+        var ready = false
+        var certCondition = Json {}
+        var hasCertCond = false
+        var readyCondition = Json {}
+        var hasReadyCond = false
+        for cond in conditions {
+            cType := cond.text("type")
+            if cType == "Ready" {
+                if !hasReadyCond {
+                    readyCondition = cond
+                    hasReadyCond = true
+                }
+                if cond.text("status") == "True" || cond.flag("status") {
+                    ready = true
+                }
+            }
+            if cType == "CertificateProvisioned" && !hasCertCond {
+                certCondition = cond
+                hasCertCond = true
+            }
+        }
+        var rawReason = "Pending"
+        if hasCertCond && certCondition.get("reason").present() {
+            rawReason = certCondition.text("reason")
+        } else if hasReadyCond && readyCondition.get("reason").present() {
+            rawReason = readyCondition.text("reason")
+        }
+        statusLabel := ready ? "Ready" : (rawReason != "" ? rawReason : "Pending")
+        var resourceRecords: Json[] = []
+        for rec in statusObj.rows("resourceRecords") {
+            resourceRecords.push(Json {
+                name: rec.text("name"),
+                "type": rec.text("type"),
+                rrdata: rec.text("rrdata")
+            })
+        }
+        mappings.push(Json {
+            domain: meta.text("name"),
+            ready,
+            status: statusLabel,
+            url: statusObj.text("url"),
+            routeName,
+            resourceRecords,
+            message: hasReadyCond ? readyCondition.text("message") : "",
+            createTime: meta.text("creationTimestamp")
+        })
+    }
+    return Json { mappings, error: "" }
+}
+
+func createCloudRunDomainMapping(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    domain: string
+) Json {
+    trimmed := toLower(trim(domain))
+    if !testPattern("^[a-z0-9.-]+\\.[a-z]{2,}$", "", trimmed) {
+        return Json {
+            ok: false,
+            error: "\"" + domain + "\" is not a valid domain name. Use a fully-qualified hostname like example.com or app.example.com."
+        }
+    }
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { ok: false, error: "Cannot parse service name" }
+    }
+    url := "https://" + parts.text("region") + "-run.googleapis.com/apis/domains.cloudrun.com/v1/namespaces/" +
+        parts.text("project") + "/domainmappings"
+    body := Json {
+        apiVersion: "domains.cloudrun.com/v1",
+        kind: "DomainMapping",
+        metadata: Json { name: trimmed, namespace: parts.text("project") },
+        spec: Json { routeName: parts.text("service") }
+    }
+    res := gcpPost(ctx, httpService, url, body)
+    if !res.flag("ok") {
+        errMsg := res.num("status") == 0
+            ? res.text("error")
+            : ("Cloud Run domain mapping create failed: " + res.num("status") + " " + res.text("rawBody"))
+        return Json { ok: false, error: errMsg }
+    }
+    return Json { ok: true, data: jsonValue(null) }
+}
+
+func deleteCloudRunDomainMapping(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    domain: string
+) Json {
+    trimmed := toLower(trim(domain))
+    if trimmed == "" {
+        return Json { ok: false, error: "domain is required" }
+    }
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { ok: false, error: "Cannot parse service name" }
+    }
+    url := "https://" + parts.text("region") + "-run.googleapis.com/apis/domains.cloudrun.com/v1/namespaces/" +
+        parts.text("project") + "/domainmappings/" + encodeUrlComponent(trimmed)
+    res := gcpDelete(ctx, httpService, url)
+    if !res.flag("ok") && res.num("status") != 404 {
+        errMsg := res.num("status") == 0
+            ? res.text("error")
+            : ("Cloud Run domain mapping delete failed: " + res.num("status") + " " + res.text("rawBody"))
+        return Json { ok: false, error: errMsg }
+    }
+    return Json { ok: true, data: jsonValue(null) }
+}
+
+func createEventarcTrigger(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    vals: Json
+) Json {
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { ok: false, error: "Cannot parse service name" }
+    }
+    triggerId := trim(vals.text("name"))
+    if triggerId == "" {
+        return Json { ok: false, error: "Trigger name is required" }
+    }
+    if !testPattern("^[a-z0-9-]{1,63}$", "", triggerId) {
+        return Json { ok: false, error: "Trigger name must be lowercase alphanumeric + dashes (max 63 chars)" }
+    }
+
+    eventSource := vals.text("eventSource")
+    var eventFilters: Json[] = []
+    var hasTransport = false
+    var transport = Json {}
+
+    if eventSource == "pubsub" {
+        eventFilters.push(Json {
+            attribute: "type",
+            value: "google.cloud.pubsub.topic.v1.messagePublished"
+        })
+        topic := trim(vals.text("pubsubTopic"))
+        if topic != "" {
+            fullTopic := startsWith(topic, "projects/")
+                ? topic
+                : ("projects/" + parts.text("project") + "/topics/" + topic)
+            transport = Json { pubsub: Json { topic: fullTopic } }
+            hasTransport = true
+        }
+    } else if eventSource == "storage-finalized" {
+        bucket := vals.text("storageBucket")
+        if bucket == "" {
+            return Json { ok: false, error: "GCS bucket is required for storage triggers" }
+        }
+        eventFilters.push(Json { attribute: "type", value: "google.cloud.storage.object.v1.finalized" })
+        eventFilters.push(Json { attribute: "bucket", value: trim(bucket) })
+    } else if eventSource == "storage-deleted" {
+        bucket := vals.text("storageBucket")
+        if bucket == "" {
+            return Json { ok: false, error: "GCS bucket is required for storage triggers" }
+        }
+        eventFilters.push(Json { attribute: "type", value: "google.cloud.storage.object.v1.deleted" })
+        eventFilters.push(Json { attribute: "bucket", value: trim(bucket) })
+    } else if eventSource == "audit-log" {
+        auditService := vals.text("auditService")
+        auditMethod := vals.text("auditMethod")
+        if auditService == "" || auditMethod == "" {
+            return Json { ok: false, error: "Service name and method are required for audit-log triggers" }
+        }
+        eventFilters.push(Json { attribute: "type", value: "google.cloud.audit.log.v1.written" })
+        eventFilters.push(Json { attribute: "serviceName", value: trim(auditService) })
+        eventFilters.push(Json { attribute: "methodName", value: trim(auditMethod) })
+    } else if eventSource == "custom" {
+        customType := vals.text("customType")
+        if customType == "" {
+            return Json { ok: false, error: "Custom event type is required" }
+        }
+        eventFilters.push(Json { attribute: "type", value: trim(customType) })
+        customFilters := trim(vals.text("customFilters"))
+        if customFilters != "" {
+            extra := readJson(customFilters)
+            if !extra.exists() {
+                return Json {
+                    ok: false,
+                    error: "Custom filters must be a JSON array, e.g. [{\"attribute\":\"x\",\"value\":\"y\"}]"
+                }
+            }
+            if extra.kind() == "array" {
+                for ef in extra.list() {
+                    eventFilters.push(ef)
+                }
+            }
+        }
+    } else {
+        return Json { ok: false, error: "Unknown event source: " + eventSource }
+    }
+
+    var body = Json {
+        name: "projects/" + parts.text("project") + "/locations/" + parts.text("region") + "/triggers/" + triggerId,
+        eventFilters,
+        destination: Json {
+            cloudRun: Json {
+                service: parts.text("service"),
+                region: parts.text("region")
+            }
+        }
+    }
+    sa := trim(vals.text("serviceAccount"))
+    if sa != "" {
+        saEmail := contains(sa, "@") ? sa : (sa + "@" + parts.text("project") + ".iam.gserviceaccount.com")
+        body = body.set("serviceAccount", jsonValue(saEmail))
+    }
+    if hasTransport {
+        body = body.set("transport", transport)
+    }
+
+    url := "https://eventarc.googleapis.com/v1/projects/" + parts.text("project") +
+        "/locations/" + parts.text("region") +
+        "/triggers?triggerId=" + encodeUrlComponent(triggerId)
+    res := gcpPost(ctx, httpService, url, body)
+    if !res.flag("ok") {
+        errMsg := res.num("status") == 0
+            ? res.text("error")
+            : ("Eventarc trigger create failed: " + res.num("status") + " " + res.text("rawBody"))
+        return Json { ok: false, error: errMsg }
+    }
+    return Json { ok: true, data: jsonValue(null) }
+}
+
+func deleteEventarcTrigger(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    triggerName: string
+) Json {
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { ok: false, error: "Cannot parse service name" }
+    }
+    trimmed := trim(triggerName)
+    if trimmed == "" {
+        return Json { ok: false, error: "Trigger name is required" }
+    }
+    url := "https://eventarc.googleapis.com/v1/projects/" + parts.text("project") +
+        "/locations/" + parts.text("region") +
+        "/triggers/" + encodeUrlComponent(trimmed)
+    res := gcpDelete(ctx, httpService, url)
+    if !res.flag("ok") && res.num("status") != 404 {
+        errMsg := res.num("status") == 0
+            ? res.text("error")
+            : ("Eventarc trigger delete failed: " + res.num("status") + " " + res.text("rawBody"))
+        return Json { ok: false, error: errMsg }
+    }
+    return Json { ok: true, data: jsonValue(null) }
+}
+
+func readCloudRunIamPolicy(
+    ctx: Json,
+    httpService: HttpHostServices,
+    parts: Json
+) Json {
+    getUrl := "https://run.googleapis.com/v2/projects/" + parts.text("project") +
+        "/locations/" + parts.text("region") +
+        "/services/" + parts.text("service") +
+        ":getIamPolicy?options.requestedPolicyVersion=3"
+    getRes := gcpGet(ctx, httpService, getUrl)
+    if !getRes.flag("ok") {
+        errMsg := getRes.num("status") == 0
+            ? getRes.text("error")
+            : ("Cloud Run getIamPolicy failed: " + getRes.num("status") + " " + getRes.text("rawBody"))
+        return Json { ok: false, error: errMsg }
+    }
+    return Json { ok: true, policy: getRes.get("data") }
+}
+
+func writeCloudRunIamPolicy(
+    ctx: Json,
+    httpService: HttpHostServices,
+    parts: Json,
+    bindings: Json[],
+    etag: string
+) Json {
+    var cleaned: Json[] = []
+    for b in bindings {
+        if b.rows("members").length > 0 {
+            cleaned.push(b)
+        }
+    }
+    setUrl := "https://run.googleapis.com/v2/projects/" + parts.text("project") +
+        "/locations/" + parts.text("region") +
+        "/services/" + parts.text("service") + ":setIamPolicy"
+    setRes := gcpPost(ctx, httpService, setUrl, Json {
+        policy: Json {
+            bindings: cleaned,
+            etag,
+            version: 3
+        }
+    })
+    if !setRes.flag("ok") {
+        errMsg := setRes.num("status") == 0
+            ? setRes.text("error")
+            : ("Cloud Run setIamPolicy failed: " + setRes.num("status") + " " + setRes.text("rawBody"))
+        return Json { ok: false, error: errMsg }
+    }
+    return Json { ok: true, data: jsonValue(null) }
+}
+
+func setCloudRunAuthMode(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    mode: string
+) Json {
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { ok: false, error: "Cannot parse service name" }
+    }
+    readRes := readCloudRunIamPolicy(ctx, httpService, parts)
+    if !readRes.flag("ok") { return readRes }
+    policy := readRes.get("policy")
+
+    var bindings: Json[] = []
+    var foundInvoker = false
+    for b in policy.rows("bindings") {
+        role := b.text("role")
+        var members: string[] = []
+        for m in b.rows("members") {
+            mText := m.asText()
+            if role == "roles/run.invoker" {
+                if mText != "allUsers" { members.push(mText) }
+            } else {
+                members.push(mText)
+            }
+        }
+        if role == "roles/run.invoker" {
+            foundInvoker = true
+            if mode == "public" {
+                members.push("allUsers")
+            }
+        }
+        bindings.push(Json { role, members })
+    }
+    if !foundInvoker {
+        var invMembers: string[] = []
+        if mode == "public" { invMembers.push("allUsers") }
+        bindings.push(Json { role: "roles/run.invoker", members: invMembers })
+    }
+
+    return writeCloudRunIamPolicy(ctx, httpService, parts, bindings, policy.text("etag"))
+}
+
+func addCloudRunIamBinding(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    role: string,
+    member: string
+) Json {
+    r := trim(role)
+    m := trim(member)
+    if r == "" || m == "" {
+        return Json { ok: false, error: "role and member are required" }
+    }
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { ok: false, error: "Cannot parse service name" }
+    }
+    readRes := readCloudRunIamPolicy(ctx, httpService, parts)
+    if !readRes.flag("ok") { return readRes }
+    policy := readRes.get("policy")
+
+    var bindings: Json[] = []
+    var found = false
+    for b in policy.rows("bindings") {
+        bRole := b.text("role")
+        var members: string[] = []
+        for x in b.rows("members") { members.push(x.asText()) }
+        if bRole == r {
+            found = true
+            if !includes(members, m) { members.push(m) }
+        }
+        bindings.push(Json { role: bRole, members })
+    }
+    if !found {
+        bindings.push(Json { role: r, members: [m] })
+    }
+
+    return writeCloudRunIamPolicy(ctx, httpService, parts, bindings, policy.text("etag"))
+}
+
+func removeCloudRunIamBinding(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    role: string,
+    member: string
+) Json {
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { ok: false, error: "Cannot parse service name" }
+    }
+    readRes := readCloudRunIamPolicy(ctx, httpService, parts)
+    if !readRes.flag("ok") { return readRes }
+    policy := readRes.get("policy")
+
+    var bindings: Json[] = []
+    for b in policy.rows("bindings") {
+        bRole := b.text("role")
+        var members: string[] = []
+        for x in b.rows("members") {
+            xText := x.asText()
+            if bRole == role && xText == member { continue }
+            members.push(xText)
+        }
+        bindings.push(Json { role: bRole, members })
+    }
+
+    return writeCloudRunIamPolicy(ctx, httpService, parts, bindings, policy.text("etag"))
+}
+
+func setCloudRunBinaryAuthorization(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    enabled: bool,
+    policy: string
+) Json {
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { ok: false, error: "Cannot parse service name" }
+    }
+    svcUrl := "https://run.googleapis.com/v2/projects/" + parts.text("project") +
+        "/locations/" + parts.text("region") +
+        "/services/" + parts.text("service")
+    liveRes := gcpGet(ctx, httpService, svcUrl)
+    if !liveRes.flag("ok") {
+        errMsg := liveRes.num("status") == 0
+            ? liveRes.text("error")
+            : ("Failed to read service: " + liveRes.num("status") + " " + liveRes.text("rawBody"))
+        return Json { ok: false, error: errMsg }
+    }
+    live := liveRes.get("data")
+    liveTemplate := live.get("template").kind() == "object" ? live.get("template") : Json {}
+    newRevisionName := makeRevisionName(parts.text("service"))
+    newTemplate := liveTemplate.set("revision", jsonValue(newRevisionName))
+
+    var binAuth = Json {}
+    if enabled {
+        if trim(policy) != "" {
+            binAuth = Json { policy: trim(policy) }
+        } else {
+            binAuth = Json { useDefault: true }
+        }
+    }
+    body := Json { template: newTemplate, binaryAuthorization: binAuth }
+    patchUrl := svcUrl + "?updateMask=binaryAuthorization,template"
+    res := gcpPatch(ctx, httpService, patchUrl, body)
+    if !res.flag("ok") {
+        errMsg := res.num("status") == 0
+            ? res.text("error")
+            : ("Binary authorization patch failed: " + res.num("status") + " " + res.text("rawBody"))
+        return Json { ok: false, error: errMsg }
+    }
+    return Json { ok: true, data: jsonValue(null) }
+}
+
+func editCloudRunNetworking(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    vals: Json
+) Json {
+    parts := parseServiceFullName(resource.text("externalId"))
+    if !parts.flag("ok") {
+        return Json { ok: false, error: "Cannot parse service name" }
+    }
+    svcUrl := "https://run.googleapis.com/v2/projects/" + parts.text("project") +
+        "/locations/" + parts.text("region") +
+        "/services/" + parts.text("service")
+    liveRes := gcpGet(ctx, httpService, svcUrl)
+    if !liveRes.flag("ok") {
+        errMsg := liveRes.num("status") == 0
+            ? liveRes.text("error")
+            : ("Failed to read service: " + liveRes.num("status") + " " + liveRes.text("rawBody"))
+        return Json { ok: false, error: errMsg }
+    }
+    live := liveRes.get("data")
+    liveAnnotations := live.get("annotations").kind() == "object" ? live.get("annotations") : Json {}
+    liveTemplate := live.get("template").kind() == "object" ? live.get("template") : Json {}
+
+    var updateMaskParts: string[] = []
+    var body = Json {}
+
+    ingress := vals.text("ingress")
+    if vals.get("ingress").exists() && ingress != "" {
+        body = body.set("ingress", jsonValue(ingress))
+        updateMaskParts.push("ingress")
+    }
+    defaultUri := vals.text("defaultUri")
+    if vals.get("defaultUri").exists() && defaultUri != "" {
+        body = body.set("defaultUriDisabled", jsonValue(defaultUri == "disabled"))
+        updateMaskParts.push("defaultUriDisabled")
+    }
+
+    var vpcChanged = false
+    var hasVpcAccess = false
+    var newVpcAccess = Json {}
+    if vals.get("vpcConnector").exists() || vals.get("vpcEgress").exists() {
+        vpcChanged = true
+        conn := trim(vals.text("vpcConnector"))
+        egress := trim(vals.text("vpcEgress"))
+        if conn != "" {
+            newVpcAccess = newVpcAccess.set("connector", jsonValue(conn))
+            hasVpcAccess = true
+        }
+        if egress != "" {
+            newVpcAccess = newVpcAccess.set("egress", jsonValue(egress))
+            hasVpcAccess = true
+        }
+    }
+
+    if updateMaskParts.length > 0 || vpcChanged {
+        newRevisionName := makeRevisionName(parts.text("service"))
+        var newTemplate = liveTemplate.set("revision", jsonValue(newRevisionName))
+        if vpcChanged {
+            if hasVpcAccess {
+                newTemplate = newTemplate.set("vpcAccess", newVpcAccess)
+            } else {
+                newTemplate = newTemplate.dropKey("vpcAccess")
+            }
+        }
+        body = body.set("template", newTemplate)
+        if !includes(updateMaskParts, "template") {
+            updateMaskParts.push("template")
+        }
+    }
+
+    if vals.get("mesh").exists() {
+        var mergedAnnotations = liveAnnotations
+        mesh := trim(vals.text("mesh"))
+        if mesh != "" {
+            mergedAnnotations = mergedAnnotations.set("run.googleapis.com/mesh", jsonValue(mesh))
+        } else {
+            mergedAnnotations = mergedAnnotations.dropKey("run.googleapis.com/mesh")
+        }
+        body = body.set("annotations", mergedAnnotations)
+        updateMaskParts.push("annotations")
+    }
+
+    if updateMaskParts.length == 0 {
+        return Json { ok: true, data: jsonValue(null) }
+    }
+
+    maskStr := join(updateMaskParts, ",")
+    patchUrl := svcUrl + "?updateMask=" + maskStr
+    res := gcpPatch(ctx, httpService, patchUrl, body)
+    if !res.flag("ok") {
+        if res.num("status") == 0 {
+            return Json { ok: false, error: res.text("error") }
+        }
+        sentRevision := body.get("template").get("revision").present()
+            ? body.get("template").text("revision")
+            : "(none)"
+        return Json {
+            ok: false,
+            error: "Cloud Run networking patch failed: " + res.num("status") + " " + res.text("rawBody") +
+                "\n(sent updateMask=" + maskStr + ", template.revision=" + sentRevision + ")"
+        }
+    }
+    return Json { ok: true, data: jsonValue(null) }
+}
+
+export func executeCloudRunCommand(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    command: string,
+    cmdArgs: Json[]
+) Json {
+    if command == "createDomainMapping" {
+        vals := formArg0(cmdArgs)
+        return createCloudRunDomainMapping(ctx, httpService, resource, vals.text("domain"))
+    }
+    if command == "deleteDomainMapping" {
+        vals := formArg0(cmdArgs)
+        return deleteCloudRunDomainMapping(ctx, httpService, resource, vals.text("domain"))
+    }
+    if command == "editNetworking" {
+        vals := formArg0(cmdArgs)
+        return editCloudRunNetworking(ctx, httpService, resource, vals)
+    }
+    if command == "editAuthMode" {
+        vals := formArg0(cmdArgs)
+        mode := vals.get("mode").exists() ? vals.text("mode") : "authenticated"
+        return setCloudRunAuthMode(ctx, httpService, resource, mode)
+    }
+    if command == "addIamBinding" {
+        vals := formArg0(cmdArgs)
+        return addCloudRunIamBinding(ctx, httpService, resource, vals.text("role"), vals.text("member"))
+    }
+    if command == "removeIamBinding" {
+        vals := formArg0(cmdArgs)
+        return removeCloudRunIamBinding(ctx, httpService, resource, vals.text("role"), vals.text("member"))
+    }
+    if command == "editBinaryAuthorization" {
+        vals := formArg0(cmdArgs)
+        mode := vals.text("mode")
+        enabled := mode == "enabled" || mode == "default"
+        policy := mode == "custom" ? vals.text("policy") : ""
+        return setCloudRunBinaryAuthorization(ctx, httpService, resource, enabled, policy)
+    }
+    if command == "createTrigger" {
+        vals := formArg0(cmdArgs)
+        return createEventarcTrigger(ctx, httpService, resource, vals)
+    }
+    if command == "deleteTrigger" {
+        vals := formArg0(cmdArgs)
+        return deleteEventarcTrigger(ctx, httpService, resource, vals.text("triggerName"))
+    }
+    return Json { ok: false, error: "Unknown Cloud Run command: " + command }
+}
+
+export func serviceToYaml(service: Json) string {
+    if !service.present() || service.kind() != "object" {
+        return ""
+    }
+    var cleaned = service
+    dropFields := [
+        "etag",
+        "uid",
+        "generation",
+        "latestCreatedRevision",
+        "observedGeneration",
+        "reconciling",
+        "terminalCondition",
+        "conditions"
+    ]
+    for f in dropFields {
+        cleaned = cleaned.dropKey(f)
+    }
+    return writeYaml(cleaned)
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Armor handlers
+// ---------------------------------------------------------------------------
+
+func policyName(resource: Json) string {
+    ext := resource.text("externalId")
+    slash := indexOf(ext, "/")
+    if slash >= 0 {
+        return substring(ext, slash + 1, len(ext))
+    }
+    fName := resource.get("fields").text("name")
+    return fName != "" ? fName : resource.text("displayName")
+}
+
+func ruleResponseCode(action: string) string {
+    m := findMatches("^deny\\((\\d+)\\)$", "", action).list()
+    if m.length > 0 && m[0].list().length > 1 {
+        return m[0].list()[1].asText()
+    }
+    return ""
+}
+
+func summariseRule(raw: Json) Json {
+    matchObj := raw.get("match")
+    srcIpRanges := matchObj.get("config").get("srcIpRanges")
+    isBasic := matchObj.text("versionedExpr") == "SRC_IPS_V1" || srcIpRanges.present()
+    var matchStr = ""
+    if isBasic {
+        var ipList: string[] = []
+        for ip in srcIpRanges.list() {
+            ipList.push(ip.asText())
+        }
+        matchStr = join(ipList, ", ")
+    } else {
+        matchStr = matchObj.get("expr").text("expression")
+    }
+    action := raw.text("action")
+    priority := raw.get("priority").kind() == "number"
+        ? raw.num("priority")
+        : parseNumOr(raw.text("priority"), 0)
+    return Json {
+        priority,
+        description: raw.text("description"),
+        action,
+        preview: raw.flag("preview"),
+        mode: isBasic ? "basic" : "advanced",
+        "match": matchStr,
+        responseCode: ruleResponseCode(action)
+    }
+}
+
+export func fetchCloudArmorPolicyFull(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    name := policyName(resource)
+    url := "https://compute.googleapis.com/compute/v1/projects/" + ctx.text("project") +
+        "/global/securityPolicies/" + name
+    res := gcpGet(ctx, httpService, url)
+    if !res.flag("ok") {
+        return Json {
+            rules: [],
+            fingerprint: "",
+            error: httpErrMsg("GCP Compute API", res)
+        }
+    }
+    data := res.get("data")
+    var rules: Json[] = []
+    for raw in data.rows("rules") {
+        rules.push(summariseRule(raw))
+    }
+    sortedRules := sorted(rules, (a: Json, b: Json) => a.num("priority") - b.num("priority"))
+    return Json {
+        rules: sortedRules,
+        fingerprint: data.text("fingerprint"),
+        error: ""
+    }
+}
+
+export func listCloudArmorTargets(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json
+) Json {
+    name := policyName(resource)
+    policySuffix := "/securityPolicies/" + name
+    var targets: Json[] = []
+    var pageToken = ""
+    var page = 0
+    for page < MAX_BACKEND_SERVICE_PAGES {
+        baseUrl := "https://compute.googleapis.com/compute/v1/projects/" + ctx.text("project") +
+            "/aggregated/backendServices?maxResults=500"
+        url := pageToken != "" ? (baseUrl + "&pageToken=" + encodeUrlComponent(pageToken)) : baseUrl
+        res := gcpGet(ctx, httpService, url)
+        if !res.flag("ok") {
+            return Json { targets: [], error: httpErrMsg("GCP Compute API", res) }
+        }
+        data := res.get("data")
+        itemsObj := data.get("items")
+        if itemsObj.kind() == "object" {
+            for scope in itemsObj.keys() {
+                group := itemsObj.get(scope)
+                for bs in group.rows("backendServices") {
+                    policy := bs.text("securityPolicy")
+                    if policy == "" || !endsWith(policy, policySuffix) {
+                        continue
+                    }
+                    region := startsWith(scope, "regions/")
+                        ? substring(scope, len("regions/"), len(scope))
+                        : ""
+                    targets.push(Json { name: bs.text("name"), region })
+                }
+            }
+        }
+        pageToken = data.text("nextPageToken")
+        if pageToken == "" { break }
+        page = page + 1
+    }
+    return Json { targets, error: "" }
+}
+
+func buildRuleBody(
+    priority: number,
+    description: string,
+    mode: string,
+    matchInput: string,
+    action: string,
+    responseCode: string,
+    preview: bool
+) Json {
+    var ranges: string[] = []
+    for part in split(matchInput, ",") {
+        t := trim(part)
+        if t != "" { ranges.push(t) }
+    }
+    var matchBody = Json {}
+    if mode == "basic" {
+        srcIpRanges := ranges.length > 0 ? ranges : ["*"]
+        matchBody = Json {
+            versionedExpr: "SRC_IPS_V1",
+            config: Json { srcIpRanges }
+        }
+    } else {
+        matchBody = Json {
+            expr: Json { expression: matchInput }
+        }
+    }
+    rc := responseCode != "" ? responseCode : "403"
+    actionStr := action == "deny" ? ("deny(" + rc + ")") : "allow"
+    var body = Json {
+        priority,
+        description,
+        "match": matchBody,
+        action: actionStr
+    }
+    if preview {
+        body = body.set("preview", jsonValue(true))
+    }
+    return body
+}
+
+func addCloudArmorRule(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    vals: Json
+) Json {
+    name := policyName(resource)
+    mode := vals.text("mode") == "advanced" ? "advanced" : "basic"
+    priority := vals.get("priority").exists()
+        ? parseNumOr(vals.text("priority"), 0)
+        : 1000
+    description := vals.text("description")
+    matchInput := vals.text("match")
+    action := vals.text("action") == "allow" ? "allow" : "deny"
+    responseCode := vals.get("responseCode").exists() ? vals.text("responseCode") : "403"
+    preview := vals.text("preview") == "true"
+
+    body := buildRuleBody(priority, description, mode, matchInput, action, responseCode, preview)
+    url := "https://compute.googleapis.com/compute/v1/projects/" + ctx.text("project") +
+        "/global/securityPolicies/" + name + "/addRule"
+    res := gcpPost(ctx, httpService, url, body)
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("GCP Compute API", res) }
+    }
+    return Json { ok: true, data: jsonValue(null) }
+}
+
+func deleteCloudArmorRule(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    priority: number
+) Json {
+    name := policyName(resource)
+    url := "https://compute.googleapis.com/compute/v1/projects/" + ctx.text("project") +
+        "/global/securityPolicies/" + name + "/removeRule?priority=" + priority
+    res := gcpAuthRequest(ctx, httpService, "POST", url, "", false, Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("GCP Compute API", res) }
+    }
+    return Json { ok: true, data: jsonValue(null) }
+}
+
+func setBackendServiceSecurityPolicy(
+    ctx: Json,
+    httpService: HttpHostServices,
+    backendName: string,
+    region: string,
+    policyVal: Json
+) Json {
+    base := region != "" && region != "global"
+        ? ("https://compute.googleapis.com/compute/v1/projects/" + ctx.text("project") + "/regions/" + region + "/backendServices/" + backendName)
+        : ("https://compute.googleapis.com/compute/v1/projects/" + ctx.text("project") + "/global/backendServices/" + backendName)
+    res := gcpPost(ctx, httpService, base + "/setSecurityPolicy", Json { securityPolicy: policyVal })
+    if !res.flag("ok") {
+        return Json { ok: false, error: httpErrMsg("GCP Compute API", res) }
+    }
+    return Json { ok: true, data: jsonValue(null) }
+}
+
+export func executeCloudArmorCommand(
+    ctx: Json,
+    httpService: HttpHostServices,
+    resource: Json,
+    command: string,
+    cmdArgs: Json[]
+) Json {
+    if command == "addRule" {
+        vals := formArg0(cmdArgs)
+        return addCloudArmorRule(ctx, httpService, resource, vals)
+    }
+    if command == "deleteRule" {
+        vals := formArg0(cmdArgs)
+        priority := parseNumOr(vals.text("priority"), 0)
+        return deleteCloudArmorRule(ctx, httpService, resource, priority)
+    }
+    if command == "addTarget" {
+        vals := formArg0(cmdArgs)
+        name := policyName(resource)
+        policyUrl := "https://www.googleapis.com/compute/v1/projects/" + ctx.text("project") +
+            "/global/securityPolicies/" + name
+        return setBackendServiceSecurityPolicy(
+            ctx,
+            httpService,
+            vals.text("backendService"),
+            vals.text("region"),
+            jsonValue(policyUrl)
+        )
+    }
+    if command == "removeTarget" {
+        vals := formArg0(cmdArgs)
+        return setBackendServiceSecurityPolicy(
+            ctx,
+            httpService,
+            vals.text("backendService"),
+            vals.text("region"),
+            jsonValue(null)
+        )
+    }
+    return Json { ok: false, error: "Unknown Cloud Armor command: " + command }
+}

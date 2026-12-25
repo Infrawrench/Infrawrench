@@ -1,0 +1,73 @@
+import { contains, split, substring, endsWith, len, trim } from "std/str"
+import { jsonValue } from "std/json"
+import { invalid } from "./records"
+
+func letterOrDigit(ch: string) bool {
+    return ch != "" && contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",ch)
+}
+
+export func pipelineName(value: string) bool {
+    if value == "" || len(value) > 64 { return false }
+    var first = true
+    for ch in split(value,"") {
+        if !letterOrDigit(ch) && (first || (ch != "_" && ch != "-")) { return false }
+        first = false
+    }
+    return true
+}
+
+export func grantName(value: string) string {
+    var name = ""
+    var gap = false
+    for ch in split(value,"") {
+        if letterOrDigit(ch) || ch == "-" || ch == "_" {
+            if name != "" || letterOrDigit(ch) {
+                name = name + (gap && name != "" ? "-" : "") + ch
+                gap = false
+            }
+        } else { gap = true }
+    }
+    for endsWith(name,"-") { name = substring(name,0,len(name)-1) }
+    slug := substring(name,0,64)
+    return pipelineName(slug) ? slug : "resource"
+}
+
+export func grantLimits(ciName: string, repos: string, branches: string) string {
+    if !pipelineName(ciName) { return invalid("Invalid name in pipelines.") }
+    var projects: string[] = []
+    for value in split(repos,",") {
+        if trim(value) != "" { projects.push(trim(value)) }
+    }
+    pattern := trim(branches)
+    return Json {
+        enabled: true, ciName,
+        repos: projects.length == 0 ? jsonValue(null) : jsonValue(projects),
+        branchPattern: pattern == "" ? jsonValue(null) : jsonValue(pattern)
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson } from "std/json"
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+
+    [test]
+    func validates_pipeline_names_and_keeps_repository_and_branch_limits_intact() {
+        invalidResult := readJson(grantLimits("invalid key", "", ""))
+        assert(invalidResult.text("error") != "")
+
+        withLimits := readJson(grantLimits("Deploy", " demo/project, ,team/other ", "release/* "))
+        assertJsonEq(withLimits, Json {
+            enabled: true,
+            ciName: "Deploy",
+            repos: ["demo/project", "team/other"],
+            branchPattern: "release/*"
+        })
+
+        emptyLimits := readJson(grantLimits("Deploy", "", ""))
+        assertEq(emptyLimits.flag("enabled"), true)
+        assertEq(emptyLimits.text("ciName"), "Deploy")
+        assertEq(emptyLimits.get("repos").kind(), "null")
+        assertEq(emptyLimits.get("branchPattern").kind(), "null")
+    }
+}

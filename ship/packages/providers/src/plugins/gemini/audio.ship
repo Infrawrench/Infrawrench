@@ -1,0 +1,157 @@
+import { Bytes, fromBase64, concatBytes } from "std/bytes"
+import { floor } from "std/math"
+import { replace, len, substring } from "std/str"
+import { jsonValue } from "std/json"
+
+export func wavHeaderBytes() number { return 44 }
+export func geminiPcmSampleRate() number { return 24000 }
+export func geminiPcmChannels() number { return 1 }
+export func geminiPcmBitsPerSample() number { return 16 }
+
+export func padBase64(input: string) string {
+    var cleaned = replace(input, "\r", "")
+    cleaned = replace(cleaned, "\n", "")
+    cleaned = replace(cleaned, " ", "")
+    cleaned = replace(cleaned, "\t", "")
+    rem := len(cleaned) % 4
+    if rem == 2 { return cleaned + "==" }
+    if rem == 3 { return cleaned + "=" }
+    return cleaned
+}
+
+func encodeBytesToBase64(byteVals: number[]) string {
+    b64Chars := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var b64 = ""
+    var j = 0
+    total := byteVals.length
+    for j < total {
+        b0 := byteVals[j]
+        c0 := floor(b0 / 4)
+        if j + 2 < total {
+            b1 := byteVals[j + 1]
+            b2 := byteVals[j + 2]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4 + floor(b2 / 64)
+            c3 := b2 % 64
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + substring(b64Chars, c3, c3 + 1)
+        } else if j + 1 < total {
+            b1 := byteVals[j + 1]
+            c1 := (b0 % 4) * 16 + floor(b1 / 16)
+            c2 := (b1 % 16) * 4
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + substring(b64Chars, c2, c2 + 1) + "="
+        } else {
+            c1 := (b0 % 4) * 16
+            b64 = b64 + substring(b64Chars, c0, c0 + 1) + substring(b64Chars, c1, c1 + 1) + "=="
+        }
+        j = j + 3
+    }
+    return b64
+}
+
+func pushUint16LE(out: number[], value: number) void {
+    v := floor(value)
+    out.push(v % 256)
+    out.push(floor(v / 256) % 256)
+}
+
+func pushUint32LE(out: number[], value: number) void {
+    v := floor(value)
+    out.push(v % 256)
+    out.push(floor(v / 256) % 256)
+    out.push(floor(v / 65536) % 256)
+    out.push(floor(v / 16777216) % 256)
+}
+
+func buildWavHeaderBytes(dataLength: number, sampleRate: number, channels: number, bitsPerSample: number) Bytes {
+    bytesPerSample := bitsPerSample / 8
+    blockAlign := channels * bytesPerSample
+    byteRate := sampleRate * blockAlign
+
+    var hdr: number[] = []
+    // "RIFF"
+    hdr.push(82)
+    hdr.push(73)
+    hdr.push(70)
+    hdr.push(70)
+    // chunk size = 36 + dataLength
+    pushUint32LE(hdr, 36 + dataLength)
+    // "WAVE"
+    hdr.push(87)
+    hdr.push(65)
+    hdr.push(86)
+    hdr.push(69)
+    // "fmt "
+    hdr.push(102)
+    hdr.push(109)
+    hdr.push(116)
+    hdr.push(32)
+    // subchunk1 size = 16 (PCM)
+    pushUint32LE(hdr, 16)
+    // audio format = 1 (linear PCM)
+    pushUint16LE(hdr, 1)
+    // channels
+    pushUint16LE(hdr, channels)
+    // sample rate
+    pushUint32LE(hdr, sampleRate)
+    // byte rate
+    pushUint32LE(hdr, byteRate)
+    // block align
+    pushUint16LE(hdr, blockAlign)
+    // bits per sample
+    pushUint16LE(hdr, bitsPerSample)
+    // "data"
+    hdr.push(100)
+    hdr.push(97)
+    hdr.push(116)
+    hdr.push(97)
+    // data size
+    pushUint32LE(hdr, dataLength)
+
+    return fromBase64(encodeBytesToBase64(hdr))
+}
+
+// Wrap raw little-endian PCM bytes in a canonical 44-byte RIFF/WAVE header.
+// Returns Json { ok, wavBase64, byteLength, error }
+export func pcmToWavBytes(pcm: Bytes, sampleRate: number, channels: number, bitsPerSample: number) Json {
+    if sampleRate <= 0 {
+        return Json { ok: false, error: "pcmToWav: invalid sampleRate " + sampleRate }
+    }
+    if channels <= 0 {
+        return Json { ok: false, error: "pcmToWav: invalid channels " + channels }
+    }
+    if bitsPerSample <= 0 || bitsPerSample % 8 != 0 {
+        return Json { ok: false, error: "pcmToWav: invalid bitsPerSample " + bitsPerSample }
+    }
+    dataLength := pcm.present() ? pcm.size() : 0
+    header := buildWavHeaderBytes(dataLength, sampleRate, channels, bitsPerSample)
+    wav := pcm.present() ? concatBytes([header, pcm]) : header
+    return Json {
+        ok: true,
+        wavBase64: wav.base64(),
+        byteLength: wav.size()
+    }
+}
+
+// Wrap base64-encoded raw PCM in a WAV header with explicit format parameters.
+// Returns Json { ok, wavBase64, byteLength, pcmByteLength, error }
+export func pcmToWavBase64(pcmBase64: string, sampleRate: number, channels: number, bitsPerSample: number) Json {
+    pcm := fromBase64(padBase64(pcmBase64))
+    if !pcm.present() {
+        return Json { ok: false, error: "pcmToWav: invalid base64 payload" }
+    }
+    res := pcmToWavBytes(pcm, sampleRate, channels, bitsPerSample)
+    if !res.flag("ok") { return res }
+    return res.set("pcmByteLength", jsonValue(pcm.size()))
+}
+
+// Convenience wrapper for Gemini's default 24 kHz mono 16-bit LE PCM output.
+export func geminiPcmBase64ToWavBase64(pcmBase64: string) string {
+    res := pcmToWavBase64(pcmBase64, geminiPcmSampleRate(), geminiPcmChannels(), geminiPcmBitsPerSample())
+    return res.flag("ok") ? res.text("wavBase64") : ""
+}
+
+// Seconds of audio represented by a raw PCM buffer of the given byte length.
+export func geminiPcmDurationSeconds(pcmByteLength: number) number {
+    blockAlign := geminiPcmChannels() * (geminiPcmBitsPerSample() / 8)
+    return pcmByteLength / (geminiPcmSampleRate() * blockAlign)
+}

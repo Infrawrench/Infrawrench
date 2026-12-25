@@ -1,0 +1,391 @@
+import { jsonValue } from "std/json"
+import { now, utcMillis, isoFromMillis, isoMillis } from "std/time"
+import { trim, toLower, stripPrefix, substring, split, len } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { dict, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ddGet, ddRequireListPage, isPermissionStatus, isRefusalStatus } from "./api"
+import { productLabel } from "./products"
+
+func DAY_MS() number { return 86400000 }
+
+func utcDate(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func monthStart(date: string) string {
+    return substring(date, 0, 7) + "-01"
+}
+
+func nextMonthStart(date: string) string {
+    parts := split(date, "-")
+    y := parts.length > 0 ? parseNumber(parts[0]) : parseNumber("")
+    m := parts.length > 1 ? parseNumber(parts[1]) : parseNumber("")
+    return utcDate(utcMillis(y, m + 1, 1))
+}
+
+func monthEnd(date: string) string {
+    return utcDate(isoMillis(nextMonthStart(date) + "T00:00:00Z") - DAY_MS())
+}
+
+func previousMonthStart(date: string) string {
+    parts := split(date, "-")
+    y := parts.length > 0 ? parseNumber(parts[0]) : parseNumber("")
+    m := parts.length > 1 ? parseNumber(parts[1]) : parseNumber("")
+    return utcDate(utcMillis(y, m - 1, 1))
+}
+
+func maxDate(a: string, b: string) string { return a > b ? a : b }
+func minDate(a: string, b: string) string { return a < b ? a : b }
+func round6(n: number) number { return round(n * 1000000) / 1000000 }
+
+// Returns Json object: { [product]: { [pricingModel]: amount } }
+export func chargesByPricing(charges: Json[]) Json {
+    var byProduct = Json {}
+    for c in charges {
+        product := trim(c.text("product_name"))
+        rawType := toLower(trim(c.text("charge_type")))
+        cType := stripPrefix(rawType, "projected_")
+        costNode := c.get("cost")
+        if product == "" || cType == "" || costNode.kind() != "number" || !finite(costNode.asNum()) {
+            continue
+        }
+        cost := costNode.asNum()
+        entry := byProduct.get(product).kind() == "object"
+            ? byProduct.get(product)
+            : Json { fine: Json {}, hasTotal: false, total: 0 }
+        if cType == "total" {
+            entry = entry
+                .set("hasTotal", jsonValue(true))
+                .set("total", jsonValue(entry.num("total") + cost))
+        } else {
+            fine := entry.get("fine")
+            prev := fine.get(cType).kind() == "number" ? fine.num(cType) : 0
+            entry = entry.set("fine", fine.set(cType, jsonValue(prev + cost)))
+        }
+        byProduct = byProduct.set(product, entry)
+    }
+
+    var out = Json {}
+    for product in byProduct.keys() {
+        entry := byProduct.get(product)
+        fine := entry.get("fine")
+        if fine.keys().length > 0 {
+            out = out.set(product, fine)
+        } else if entry.flag("hasTotal") {
+            out = out.set(product, Json { total: entry.num("total") })
+        }
+    }
+    return out
+}
+
+func rowKey(r: Json) string {
+    region := r.text("region")
+    tags := r.get("tags").kind() == "object" ? r.get("tags") : Json {}
+    return jsonValue([jsonValue(r.text("date")), jsonValue(r.text("service")), jsonValue(region), tags]).encode()
+}
+
+func makeRow(date: string, product: string, pricing: string, amount: number, entry: Json) Json {
+    a := entry.get("attributes")
+    var tags = Json {}
+    org := trim(a.text("org_name"))
+    if org != "" { tags = tags.set("org", jsonValue(org)) }
+    if pricing != "total" { tags = tags.set("pricing", jsonValue(pricing)) }
+    var row = Json {
+        date,
+        service: productLabel(product),
+        currency: "USD",
+        amount
+    }
+    region := a.text("region")
+    if region != "" { row = row.set("region", jsonValue(region)) }
+    if tags.keys().length > 0 { row = row.set("tags", tags) }
+    return row
+}
+
+func wrapCostError(res: Json, what: string) Json {
+    st := res.num("status")
+    if isPermissionStatus(st) {
+        return Json {
+            ok: false,
+            status: st,
+            costSetupError: true,
+            error: "Datadog refused the " + what + " request (HTTP " + st + "). Cost data needs an application key whose owner has both the Usage Read (usage_read) and Billing Read (billing_read) permissions, or a scoped key granted both scopes, and both keys must belong to the parent organization: child organizations cannot read cost."
+        }
+    }
+    return res
+}
+
+func orgKeyOf(entry: Json) string {
+    a := entry.get("attributes")
+    pid := a.text("public_id")
+    if pid != "" { return pid }
+    return a.text("org_name")
+}
+
+func estimatedMonth(cfg: Json, httpService: HttpHostServices, start: string, end: string, rangeObj: Json) Json {
+    res := ddGet(cfg, httpService, "/api/v2/usage/estimated_cost", Json {
+        view: "sub-org",
+        start_date: start,
+        end_date: end,
+        cost_aggregation: "cumulative"
+    })
+    if !res.flag("ok") { return wrapCostError(res, "estimated cost") }
+    pageRes := ddRequireListPage(res.get("body"), "/api/v2/usage/estimated_cost", "data")
+    if !pageRes.flag("ok") { return pageRes }
+
+    byOrg := dict<Json>()
+    var orgKeys: string[] = []
+    for entry in pageRes.rows("items") {
+        rawDate := entry.get("attributes").text("date")
+        date := len(rawDate) >= 10 ? substring(rawDate, 0, 10) : rawDate
+        if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", date) || date < start || date > end {
+            continue
+        }
+        key := orgKeyOf(entry)
+        if !byOrg.has(key) {
+            byOrg.put(key, Json {})
+            orgKeys.push(key)
+        }
+        days := byOrg.getOr(key, Json {})
+        byOrg.put(key, days.set(date, entry))
+    }
+
+    fromDate := rangeObj.text("fromDate")
+    toDate := rangeObj.text("toDate")
+    var rows: Json[] = []
+    for oKey in orgKeys {
+        days := byOrg.getOr(oKey, Json {})
+        prev := dict<number>()
+        sortedDates := sorted(days.keys(), (a: string, b: string) => compareText(a, b))
+        for date in sortedDates {
+            entry := days.get(date)
+            current := chargesByPricing(entry.get("attributes").rows("charges"))
+            for product in current.keys() {
+                pricing := current.get(product)
+                for model in pricing.keys() {
+                    cumulative := pricing.num(model)
+                    k := product + "\u0000" + model
+                    daily := round6(cumulative - prev.getOr(k, 0))
+                    prev.put(k, cumulative)
+                    if date < fromDate || date > toDate || daily == 0 { continue }
+                    rows.push(makeRow(date, product, model, daily, entry))
+                }
+            }
+        }
+    }
+    return Json { ok: true, rows }
+}
+
+func historicalMonths(cfg: Json, httpService: HttpHostServices, firstMonth: string, lastMonth: string) Json {
+    res := ddGet(cfg, httpService, "/api/v2/usage/historical_cost", Json {
+        view: "sub-org",
+        start_month: substring(firstMonth, 0, 7),
+        end_month: substring(lastMonth, 0, 7)
+    })
+    if !res.flag("ok") { return wrapCostError(res, "historical cost") }
+    pageRes := ddRequireListPage(res.get("body"), "/api/v2/usage/historical_cost", "data")
+    if !pageRes.flag("ok") { return pageRes }
+
+    var rows: Json[] = []
+    for entry in pageRes.rows("items") {
+        rawDate := entry.get("attributes").text("date")
+        raw := len(rawDate) >= 10 ? substring(rawDate, 0, 10) : rawDate
+        if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", raw) { continue }
+        date := monthStart(raw)
+        if date < firstMonth || date > lastMonth { continue }
+        byPricing := chargesByPricing(entry.get("attributes").rows("charges"))
+        for product in byPricing.keys() {
+            pricing := byPricing.get(product)
+            for model in pricing.keys() {
+                amount := pricing.num(model)
+                if amount == 0 { continue }
+                rows.push(makeRow(date, product, model, round6(amount), entry))
+            }
+        }
+    }
+    return Json { ok: true, rows }
+}
+
+export func aggregateRows(rows: Json[]) Json[] {
+    merged := dict<Json>()
+    var keys: string[] = []
+    for row in rows {
+        k := rowKey(row)
+        if merged.has(k) {
+            existing := merged.getOr(k, Json {})
+            merged.put(k, existing.set("amount", jsonValue(round6(existing.num("amount") + row.num("amount")))))
+        } else {
+            merged.put(k, row)
+            keys.push(k)
+        }
+    }
+    var out: Json[] = []
+    for k in keys {
+        r := merged.getOr(k, Json {})
+        if r.num("amount") != 0 {
+            out.push(r)
+        }
+    }
+    return out
+}
+
+export func fetchDatadogCostData(cfg: Json, httpService: HttpHostServices, rangeObj: Json, nowMs: number) Json {
+    effectiveNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    today := utcDate(effectiveNow)
+    fromDate := rangeObj.text("fromDate")
+    to := minDate(rangeObj.text("toDate"), today)
+    if to < fromDate { return Json { ok: true, rows: [] } }
+
+    estimatedStart := previousMonthStart(today)
+    var rows: Json[] = []
+
+    histEnd := minDate(to, utcDate(isoMillis(estimatedStart + "T00:00:00Z") - DAY_MS()))
+    if fromDate <= histEnd {
+        firstWhole := fromDate == monthStart(fromDate) ? fromDate : nextMonthStart(fromDate)
+        lastWhole := histEnd == monthEnd(histEnd) ? monthStart(histEnd) : ""
+        if lastWhole != "" && firstWhole <= lastWhole {
+            hRes := historicalMonths(cfg, httpService, firstWhole, lastWhole)
+            if !hRes.flag("ok") { return hRes }
+            for r in hRes.rows("rows") { rows.push(r) }
+        }
+    }
+
+    var cursor = monthStart(maxDate(fromDate, estimatedStart))
+    for cursor <= to {
+        end := minDate(monthEnd(cursor), to)
+        if end >= fromDate {
+            eRes := estimatedMonth(cfg, httpService, cursor, end, rangeObj)
+            if !eRes.flag("ok") { return eRes }
+            for r in eRes.rows("rows") { rows.push(r) }
+        }
+        cursor = nextMonthStart(cursor)
+    }
+
+    return Json { ok: true, rows: aggregateRows(rows) }
+}
+
+func productTotals(charges: Json[]) Json {
+    byPricing := chargesByPricing(charges)
+    var out = Json {}
+    for product in byPricing.keys() {
+        pricing := byPricing.get(product)
+        label := productLabel(product)
+        var sum = 0
+        for m in pricing.keys() { sum = sum + pricing.num(m) }
+        prev := out.get(label).kind() == "number" ? out.num(label) : 0
+        out = out.set(label, jsonValue(round6(prev + sum)))
+    }
+    return out
+}
+
+export func fetchDatadogCostSummary(cfg: Json, httpService: HttpHostServices) Json {
+    curMonth := substring(utcDate(now()), 0, 7)
+    estRes := ddGet(cfg, httpService, "/api/v2/usage/estimated_cost", Json {
+        view: "sub-org",
+        start_month: curMonth
+    })
+    var estBody = Json { data: [] }
+    if estRes.flag("ok") {
+        estBody = estRes.get("body")
+    } else if !isRefusalStatus(estRes.num("status")) {
+        return estRes
+    }
+    estPage := ddRequireListPage(estBody, "/api/v2/usage/estimated_cost", "data")
+    if !estPage.flag("ok") { return estPage }
+
+    projRes := ddGet(cfg, httpService, "/api/v2/usage/projected_cost", Json { view: "sub-org" })
+    projRows := projRes.flag("ok") ? projRes.get("body").rows("data") : []
+
+    orgs := dict<Json>()
+    productMaps := dict<Json>()
+    var orgOrder: string[] = []
+
+    touchOrg := (entry: Json) => {
+        a := entry.get("attributes")
+        k := orgKeyOf(entry)
+        if !orgs.has(k) {
+            orgs.put(k, Json {
+                publicId: a.text("public_id"),
+                orgName: a.text("org_name"),
+                region: a.text("region"),
+                products: []
+            })
+            productMaps.put(k, Json {})
+            orgOrder.push(k)
+        }
+        return k
+    }
+
+    latest := dict<Json>()
+    var latestOrder: string[] = []
+    for entry in estPage.rows("items") {
+        k := orgKeyOf(entry)
+        if !latest.has(k) {
+            latest.put(k, entry)
+            latestOrder.push(k)
+        } else {
+            prev := latest.getOr(k, Json {})
+            if entry.get("attributes").text("date") >= prev.get("attributes").text("date") {
+                latest.put(k, entry)
+            }
+        }
+    }
+
+    for k in latestOrder {
+        entry := latest.getOr(k, Json {})
+        okKey := touchOrg(entry)
+        totals := productTotals(entry.get("attributes").rows("charges"))
+        var pm = productMaps.getOr(okKey, Json {})
+        var sum = 0
+        for label in totals.keys() {
+            v := totals.num(label)
+            sum = sum + v
+            cur := pm.get(label).kind() == "object" ? pm.get(label) : Json {}
+            pm = pm.set(label, cur.set("monthToDate", jsonValue(v)))
+        }
+        productMaps.put(okKey, pm)
+        tcNode := entry.get("attributes").get("total_cost")
+        mtd := tcNode.kind() == "number" ? tcNode.asNum() : sum
+        orgObj := orgs.getOr(okKey, Json {})
+        orgs.put(okKey, orgObj.set("monthToDate", jsonValue(round6(mtd))))
+    }
+
+    for entry in projRows {
+        okKey := touchOrg(entry)
+        totals := productTotals(entry.get("attributes").rows("charges"))
+        var pm = productMaps.getOr(okKey, Json {})
+        var sum = 0
+        for label in totals.keys() {
+            v := totals.num(label)
+            sum = sum + v
+            cur := pm.get(label).kind() == "object" ? pm.get(label) : Json {}
+            pm = pm.set(label, cur.set("projected", jsonValue(v)))
+        }
+        productMaps.put(okKey, pm)
+        ptcNode := entry.get("attributes").get("projected_total_cost")
+        proj := ptcNode.kind() == "number" ? ptcNode.asNum() : sum
+        orgObj := orgs.getOr(okKey, Json {})
+        orgs.put(okKey, orgObj.set("projected", jsonValue(round6(proj))))
+    }
+
+    var summaries: Json[] = []
+    for k in orgOrder {
+        orgObj := orgs.getOr(k, Json {})
+        pm := productMaps.getOr(k, Json {})
+        var prods: Json[] = []
+        for label in pm.keys() {
+            pEntry := pm.get(label).set("product", jsonValue(label))
+            prods.push(pEntry)
+        }
+        sortedProds := sorted(prods, (a: Json, b: Json) => {
+            av := a.get("projected").kind() == "number" ? a.num("projected") : (a.get("monthToDate").kind() == "number" ? a.num("monthToDate") : 0)
+            bv := b.get("projected").kind() == "number" ? b.num("projected") : (b.get("monthToDate").kind() == "number" ? b.num("monthToDate") : 0)
+            return bv - av
+        })
+        summaries.push(orgObj.set("products", jsonValue(sortedProds)))
+    }
+
+    return Json { ok: true, summaries }
+}

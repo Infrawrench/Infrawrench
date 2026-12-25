@@ -1,0 +1,662 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { trim, join, toLower, toUpper, substring, len } from "std/str"
+import { floor, max, min, finite, parseNumber } from "std/math"
+import { now, sleep, isoMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { dict, includes } from "std/collections"
+import { xmlList } from "./xml"
+import { ec2Call, jsonCall } from "./transport"
+
+const AWS_NETWORK_FLOW_MAX_PAIRS = 5000
+
+export func awsNetworkFlowMaxPairs() number {
+    return AWS_NETWORK_FLOW_MAX_PAIRS
+}
+
+const DEFAULT_MAX_PAIRS = 500
+const QUERY_TIMEOUT_MS = 120000
+const QUERY_POLL_MS = 2000
+const READABLE_DESTINATION = "cloud-watch-logs"
+const FLOW_FORMAT_HELP_URL = "https://docs.aws.amazon.com/vpc/latest/userguide/flow-log-records.html"
+
+const REQUIRED_FLOW_FIELDS = ["srcaddr", "dstaddr", "bytes", "flow-direction"]
+const DEFAULT_FORMAT_FIELDS = [
+    "version",
+    "account-id",
+    "interface-id",
+    "srcaddr",
+    "dstaddr",
+    "srcport",
+    "dstport",
+    "protocol",
+    "packets",
+    "bytes",
+    "start",
+    "end",
+    "action",
+    "log-status"
+]
+
+// ===========================================================================
+// 1. Flow Log Format & Scope Classification (flow-log-format.ts)
+// ===========================================================================
+
+func parseLogFormat(logFormat: string) string[] {
+    trimmed := trim(logFormat)
+    if trimmed == "" { return DEFAULT_FORMAT_FIELDS }
+    matches := findMatches("\\$\\{([a-z0-9-]+)\\}", "i", trimmed).list()
+    var fields: string[] = []
+    for m in matches {
+        parts := m.list()
+        if parts.length > 1 && parts[1].asText() != "" {
+            fields.push(toLower(parts[1].asText()))
+        }
+    }
+    return fields.length > 0 ? fields : DEFAULT_FORMAT_FIELDS
+}
+
+func missingRequiredFields(fields: string[]) string[] {
+    var missing: string[] = []
+    for req in REQUIRED_FLOW_FIELDS {
+        if !includes(fields, req) { missing.push(req) }
+    }
+    return missing
+}
+
+func unusableReason(flowLogId: string, missing: string[]) string {
+    return "Flow log " + flowLogId + " does not record " + join(missing, ", ") + ". " +
+        "The default record format is version 2 and has no direction or zone fields, so its " +
+        "records cannot be attributed to a pair. Recreate the flow log with a custom format " +
+        "including at least " + join(REQUIRED_FLOW_FIELDS, ", ") + ", and ideally az-id, " +
+        "instance-id, traffic-path, interface-type and pkt-dst-aws-service, which is what " +
+        "turns \"an address\" into \"a resource\"."
+}
+
+func insightsAlias(fieldName: string) string {
+    var out = ""
+    var upperNext = false
+    n := len(fieldName)
+    var i = 0
+    for i < n {
+        ch := substring(fieldName, i, i + 1)
+        if ch == "-" {
+            upperNext = true
+        } else if upperNext {
+            out = out + toUpper(ch)
+            upperNext = false
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func buildParseClause(fields: string[]) string {
+    var stars: string[] = []
+    var names: string[] = []
+    for f in fields {
+        stars.push("*")
+        names.push(insightsAlias(f))
+    }
+    return "parse @message \"" + join(stars, " ") + "\" as " + join(names, ", ")
+}
+
+func groupFields(fields: string[]) string[] {
+    candidates := [
+        "az-id",
+        "next-hop-az-id",
+        "traffic-path",
+        "pkt-src-aws-service",
+        "pkt-dst-aws-service",
+        "interface-type"
+    ]
+    var out: string[] = []
+    for c in candidates {
+        if includes(fields, c) { out.push(insightsAlias(c)) }
+    }
+    return out
+}
+
+func filterClauses(fields: string[]) string[] {
+    var clauses: string[] = []
+    if includes(fields, "log-status") {
+        clauses.push("filter " + insightsAlias("log-status") + " = \"OK\"")
+    }
+    if includes(fields, "action") {
+        clauses.push("filter " + insightsAlias("action") + " = \"ACCEPT\"")
+    }
+    clauses.push("filter " + insightsAlias("bytes") + " > 0")
+    return clauses
+}
+
+func buildPairQuery(fields: string[], limit: number) string {
+    src := insightsAlias("srcaddr")
+    dst := insightsAlias("dstaddr")
+    bytesCol := insightsAlias("bytes")
+    direction := insightsAlias("flow-direction")
+    packets := includes(fields, "packets") ? ", sum(" + insightsAlias("packets") + ") as flowPackets" : ""
+    var byCols: string[] = [src, dst, direction]
+    for g in groupFields(fields) { byCols.push(g) }
+
+    var clauses: string[] = [buildParseClause(fields)]
+    for fc in filterClauses(fields) { clauses.push(fc) }
+    clauses.push("stats sum(" + bytesCol + ") as flowBytes" + packets + " by " + join(byCols, ", "))
+    clauses.push("sort flowBytes desc")
+    clauses.push("limit " + max(1, floor(limit)))
+    return join(clauses, " | ")
+}
+
+func buildTotalsQuery(fields: string[]) string {
+    bytesCol := insightsAlias("bytes")
+    direction := insightsAlias("flow-direction")
+    var byCols: string[] = [direction]
+    for g in groupFields(fields) { byCols.push(g) }
+
+    var clauses: string[] = [buildParseClause(fields)]
+    for fc in filterClauses(fields) { clauses.push(fc) }
+    clauses.push("stats sum(" + bytesCol + ") as flowBytes by " + join(byCols, ", "))
+    return join(clauses, " | ")
+}
+
+func classifyScope(
+    direction: string,
+    trafficPath: string,
+    peerService: string,
+    interfaceType: string,
+    localZone: string,
+    peerZone: string,
+    peerIsLocal: bool
+) string {
+    iface := toLower(interfaceType)
+    if iface == "nat_gateway" || iface == "regional_nat_gateway" {
+        return "nat_gateway"
+    }
+
+    path := trim(trafficPath)
+    namedService := peerService != "" && peerService != "-"
+    if path == "5" { return "cross_region" }
+    if path == "4" { return "cross_zone" }
+    if path == "3" { return "private_interconnect" }
+    if path == "7" { return "provider_service" }
+    if path == "8" { return "internet_egress" }
+    if path == "2" { return namedService ? "provider_service" : "internet_egress" }
+
+    if namedService { return "provider_service" }
+
+    if peerIsLocal && localZone != "" && peerZone != "" {
+        return localZone == peerZone ? "intra_zone" : "cross_zone"
+    }
+    if !peerIsLocal && direction == "ingress" && path == "" {
+        return "internet_ingress"
+    }
+    return "unknown"
+}
+
+func totalsAreExactFor(scope: string, fields: string[]) bool {
+    if scope != "intra_zone" && scope != "cross_zone" && scope != "internet_ingress" {
+        return true
+    }
+    return includes(fields, "next-hop-az-id")
+}
+
+// ===========================================================================
+// 2. Network Flows Collection (network-flows.ts)
+// ===========================================================================
+
+func rowValue(row: Json, fieldName: string) string {
+    if row.kind() != "array" { return "" }
+    for cell in row.list() {
+        if cell.kind() == "object" && cell.text("field") == fieldName {
+            v := cell.text("value")
+            return v == "-" ? "" : v
+        }
+    }
+    return ""
+}
+
+func toLocalEndpoint(eni: Json, region: string) Json {
+    att := eni.get("attachment")
+    instanceId := att.kind() == "object" ? att.text("instanceId") : ""
+    ifaceType := toLower(eni.text("interfaceType"))
+    zone := eni.text("availabilityZoneId")
+    network := eni.text("vpcId")
+    if instanceId != "" {
+        return Json {
+            ref: instanceId,
+            label: instanceId,
+            zone,
+            region,
+            resourceTypeId: "ec2-instance",
+            interfaceType: ifaceType,
+            network
+        }
+    }
+    id := eni.text("networkInterfaceId")
+    desc := eni.text("description")
+    label := desc != "" ? (ifaceType != "" ? ifaceType : "eni") + ": " + desc : id
+    return Json {
+        ref: id,
+        label,
+        zone,
+        region,
+        resourceTypeId: "",
+        interfaceType: ifaceType,
+        network
+    }
+}
+
+func addressesOf(eni: Json) string[] {
+    var out: string[] = []
+    for entry in xmlList(eni, "privateIpAddressesSet", "item") {
+        if entry.kind() != "object" { continue }
+        priv := entry.text("privateIpAddress")
+        if priv != "" { out.push(priv) }
+        assoc := entry.get("association")
+        if assoc.kind() == "object" && assoc.text("publicIp") != "" {
+            out.push(assoc.text("publicIp"))
+        }
+    }
+    if eni.text("privateIpAddress") != "" { out.push(eni.text("privateIpAddress")) }
+    topAssoc := eni.get("association")
+    if topAssoc.kind() == "object" && topAssoc.text("publicIp") != "" {
+        out.push(topAssoc.text("publicIp"))
+    }
+    return out
+}
+
+func loadEndpointMap(creds: Json, http: HttpHostServices, region: string) Json {
+    epMap := dict<Json>()
+    var token = ""
+    for true {
+        var params = Json { MaxResults: "1000" }
+        if token != "" { params = params.set("NextToken", jsonValue(token)) }
+        res := ec2Call(creds, http, "DescribeNetworkInterfaces", params)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        for eni in xmlList(data, "networkInterfaceSet", "item") {
+            if eni.kind() != "object" { continue }
+            endpoint := toLocalEndpoint(eni, region)
+            for addr in addressesOf(eni) {
+                epMap.put(addr, endpoint)
+            }
+        }
+        token = data.text("nextToken")
+        if token == "" { break }
+    }
+    var mapJson = Json {}
+    for k in epMap.keys() {
+        mapJson = mapJson.set(k, epMap.getOr(k, Json {}))
+    }
+    return Json { ok: true, endpoints: mapJson }
+}
+
+func unresolvedEndpoint(scope: string, service: string) Json {
+    if service != "" {
+        low := toLower(service)
+        return Json { ref: "aws:" + low, label: service, service: low }
+    }
+    if scope == "internet_egress" || scope == "internet_ingress" {
+        return Json { ref: "internet", label: "Internet" }
+    }
+    return Json { ref: "infrawrench:unattributed", label: "Unidentified peer" }
+}
+
+func toEndpoint(local: Json) Json {
+    var ep = Json {
+        ref: local.text("ref"),
+        label: local.text("label")
+    }
+    if local.text("zone") != "" { ep = ep.set("zone", jsonValue(local.text("zone"))) }
+    if local.text("region") != "" { ep = ep.set("region", jsonValue(local.text("region"))) }
+    if local.text("resourceTypeId") != "" { ep = ep.set("resourceTypeId", jsonValue(local.text("resourceTypeId"))) }
+    if local.text("network") != "" { ep = ep.set("network", jsonValue(local.text("network"))) }
+    return ep
+}
+
+func runInsightsQuery(creds: Json, http: HttpHostServices, logGroupName: string, queryString: string, day: string) Json {
+    startMs := isoMillis(day + "T00:00:00.000Z")
+    endMs := isoMillis(day + "T23:59:59.999Z")
+    startRes := jsonCall(creds, http, "logs", "Logs_20140328.StartQuery", Json {
+        logGroupName,
+        startTime: floor(startMs / 1000),
+        endTime: floor(endMs / 1000),
+        queryString
+    })
+    if !startRes.flag("ok") { return startRes }
+    queryId := startRes.get("data").text("queryId")
+    if queryId == "" {
+        return Json { ok: false, error: "CloudWatch Logs Insights did not return a query id" }
+    }
+
+    deadline := now() + QUERY_TIMEOUT_MS
+    for true {
+        pollRes := jsonCall(creds, http, "logs", "Logs_20140328.GetQueryResults", Json { queryId })
+        if !pollRes.flag("ok") { return pollRes }
+        data := pollRes.get("data")
+        status := data.text("status") != "" ? data.text("status") : "Running"
+        if status == "Complete" {
+            stats := data.get("statistics")
+            bytesScanned := stats.kind() == "object" ? stats.num("bytesScanned") : 0
+            return Json {
+                ok: true,
+                rows: data.rows("results"),
+                bytesScanned
+            }
+        }
+        if status == "Failed" || status == "Cancelled" || status == "Timeout" {
+            return Json {
+                ok: false,
+                error: "CloudWatch Logs Insights query " + toLower(status) + " for " + logGroupName
+            }
+        }
+        if now() > deadline {
+            jsonCall(creds, http, "logs", "Logs_20140328.StopQuery", Json { queryId })
+            return Json {
+                ok: false,
+                error: "CloudWatch Logs Insights query for " + logGroupName + " did not finish within " + (QUERY_TIMEOUT_MS / 1000) + "s. The log group is too large for a single-day scan"
+            }
+        }
+        sleep(QUERY_POLL_MS)
+    }
+    return Json { ok: false, error: "CloudWatch Logs Insights query ended unexpectedly" }
+}
+
+func discoverFlowLogs(flowLogs: Json[], region: string) Json[] {
+    var out: Json[] = []
+    for log in flowLogs {
+        if log.kind() != "object" { continue }
+        id := log.text("flowLogId") != "" ? log.text("flowLogId") : "unknown"
+        destType := log.text("logDestinationType") != "" ? log.text("logDestinationType") : "cloud-watch-logs"
+        target := log.text("resourceId")
+        base := Json {
+            id,
+            target,
+            region,
+            destinationType: destType
+        }
+        if destType != READABLE_DESTINATION {
+            reason := "Flow log " + id + " delivers to " + destType + ". Only CloudWatch Logs " +
+                "destinations can be queried in place; an S3 or Firehose destination would " +
+                "need an Athena workgroup and a results bucket we do not create. Add a " +
+                "second flow log with a CloudWatch Logs destination to attribute this " + target + "."
+            out.push(Json {
+                source: base.set("usable", jsonValue(false)).set("unusableReason", jsonValue(reason)).set("helpUrl", jsonValue(FLOW_FORMAT_HELP_URL)),
+                logGroupName: "",
+                fields: []
+            })
+            continue
+        }
+        fields := parseLogFormat(log.text("logFormat"))
+        missing := missingRequiredFields(fields)
+        logGroup := log.text("logGroupName")
+        if missing.length > 0 {
+            out.push(Json {
+                source: base.set("usable", jsonValue(false)).set("unusableReason", jsonValue(unusableReason(id, missing))).set("helpUrl", jsonValue(FLOW_FORMAT_HELP_URL)),
+                logGroupName: logGroup,
+                fields
+            })
+            continue
+        }
+        if logGroup == "" {
+            out.push(Json {
+                source: base.set("usable", jsonValue(false)).set("unusableReason", jsonValue("Flow log " + id + " reports no log group name.")),
+                logGroupName: "",
+                fields
+            })
+            continue
+        }
+        out.push(Json {
+            source: base.set("usable", jsonValue(true)),
+            logGroupName: logGroup,
+            fields
+        })
+    }
+    return out
+}
+
+func directionOf(row: Json) string {
+    return rowValue(row, insightsAlias("flow-direction")) == "ingress" ? "ingress" : "egress"
+}
+
+func totalsScopeOf(row: Json, fields: string[]) string {
+    direction := directionOf(row)
+    peerServiceField := direction == "egress" ? "pkt-dst-aws-service" : "pkt-src-aws-service"
+    nextHopZone := rowValue(row, insightsAlias("next-hop-az-id"))
+    scope := classifyScope(
+        direction,
+        rowValue(row, insightsAlias("traffic-path")),
+        rowValue(row, insightsAlias(peerServiceField)),
+        rowValue(row, insightsAlias("interface-type")),
+        rowValue(row, insightsAlias("az-id")),
+        nextHopZone,
+        nextHopZone != ""
+    )
+    return totalsAreExactFor(scope, fields) ? scope : "unknown"
+}
+
+func toPair(row: Json, fields: string[], endpoints: Json) Json {
+    bytesVal := parseNumber(rowValue(row, "flowBytes"))
+    if !finite(bytesVal) || bytesVal <= 0 { return jsonValue(null) }
+    pktVal := parseNumber(rowValue(row, "flowPackets"))
+    packets := finite(pktVal) ? pktVal : 0
+    direction := directionOf(row)
+    srcAddr := rowValue(row, insightsAlias("srcaddr"))
+    dstAddr := rowValue(row, insightsAlias("dstaddr"))
+
+    localAddr := direction == "egress" ? srcAddr : dstAddr
+    peerAddr := direction == "egress" ? dstAddr : srcAddr
+    local := localAddr != "" ? endpoints.get(localAddr) : jsonValue(null)
+    peer := peerAddr != "" ? endpoints.get(peerAddr) : jsonValue(null)
+    hasLocal := local.kind() == "object"
+    hasPeer := peer.kind() == "object"
+
+    peerServiceField := direction == "egress" ? "pkt-dst-aws-service" : "pkt-src-aws-service"
+    peerService := rowValue(row, insightsAlias(peerServiceField))
+    rawLocalZone := rowValue(row, insightsAlias("az-id"))
+    localZone := rawLocalZone != "" ? rawLocalZone : (hasLocal ? local.text("zone") : "")
+    nextHopZone := rowValue(row, insightsAlias("next-hop-az-id"))
+    peerZone := nextHopZone != "" ? nextHopZone : (hasPeer ? peer.text("zone") : "")
+    rawIfaceType := rowValue(row, insightsAlias("interface-type"))
+    ifaceType := rawIfaceType != "" ? rawIfaceType : (hasLocal ? local.text("interfaceType") : "")
+
+    scope := classifyScope(
+        direction,
+        rowValue(row, insightsAlias("traffic-path")),
+        peerService,
+        ifaceType,
+        localZone,
+        peerZone,
+        hasPeer
+    )
+
+    var localEndpoint = Json {
+        ref: "infrawrench:unattributed",
+        label: "Unidentified local interface"
+    }
+    if hasLocal {
+        localEndpoint = toEndpoint(local)
+    } else if localZone != "" {
+        localEndpoint = localEndpoint.set("zone", jsonValue(localZone))
+    }
+
+    peerEndpoint := hasPeer ? toEndpoint(peer) : unresolvedEndpoint(scope, peerService)
+    resolved := hasLocal && (hasPeer || peerEndpoint.text("ref") != "infrawrench:unattributed")
+
+    return Json {
+        scope,
+        totalsScope: totalsScopeOf(row, fields),
+        direction,
+        source: direction == "egress" ? localEndpoint : peerEndpoint,
+        destination: direction == "egress" ? peerEndpoint : localEndpoint,
+        attribution: resolved ? "resolved" : "unattributed",
+        bytes: bytesVal,
+        packets
+    }
+}
+
+func foldTotals(rows: Json[], fields: string[], day: string, pairs: Json[]) Json[] {
+    totals := dict<Json>()
+    var order: string[] = []
+
+    for row in rows {
+        bytesVal := parseNumber(rowValue(row, "flowBytes"))
+        if !finite(bytesVal) || bytesVal <= 0 { continue }
+        scope := totalsScopeOf(row, fields)
+        direction := directionOf(row)
+        k := scope + " " + direction
+        if totals.has(k) {
+            cur := totals.getOr(k, Json {})
+            totals.put(k, cur.set("bytes", jsonValue(cur.num("bytes") + bytesVal)))
+        } else {
+            order.push(k)
+            totals.put(k, Json { date: day, scope, direction, bytes: bytesVal })
+        }
+    }
+
+    for pair in pairs {
+        pScope := pair.text("scope")
+        tScope := pair.text("totalsScope")
+        if tScope == pScope { continue }
+        dir := pair.text("direction")
+        srcKey := tScope + " " + dir
+        if !totals.has(srcKey) { continue }
+        srcBucket := totals.getOr(srcKey, Json {})
+        moved := min(pair.num("bytes"), srcBucket.num("bytes"))
+        if moved <= 0 { continue }
+        totals.put(srcKey, srcBucket.set("bytes", jsonValue(srcBucket.num("bytes") - moved)))
+
+        dstKey := pScope + " " + dir
+        if totals.has(dstKey) {
+            dstBucket := totals.getOr(dstKey, Json {})
+            totals.put(dstKey, dstBucket.set("bytes", jsonValue(dstBucket.num("bytes") + moved)))
+        } else {
+            order.push(dstKey)
+            totals.put(dstKey, Json { date: day, scope: pScope, direction: dir, bytes: moved })
+        }
+    }
+
+    var out: Json[] = []
+    for k in order {
+        entry := totals.getOr(k, Json {})
+        if entry.num("bytes") > 0 { out.push(entry) }
+    }
+    return out
+}
+
+export func fetchAwsNetworkFlows(creds: Json, http: HttpHostServices, day: string, maxPairs: number) Json {
+    region := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    effMaxPairs := finite(maxPairs) && maxPairs > 0 ? maxPairs : DEFAULT_MAX_PAIRS
+
+    var flowLogs: Json[] = []
+    var flToken = ""
+    for true {
+        var params = Json { MaxResults: "100" }
+        if flToken != "" { params = params.set("NextToken", jsonValue(flToken)) }
+        flRes := ec2Call(creds, http, "DescribeFlowLogs", params)
+        if !flRes.flag("ok") { return flRes }
+        data := flRes.get("data")
+        for item in xmlList(data, "flowLogSet", "item") {
+            flowLogs.push(item)
+        }
+        flToken = data.text("nextToken")
+        if flToken == "" { break }
+    }
+
+    discovered := discoverFlowLogs(flowLogs, region)
+    var sources: Json[] = []
+    var usable: Json[] = []
+    for d in discovered {
+        src := d.get("source")
+        sources.push(src)
+        if src.flag("usable") { usable.push(d) }
+    }
+
+    if discovered.length == 0 {
+        return Json {
+            ok: false,
+            setupError: true,
+            error: "No VPC flow logs are configured in " + region + ". Create one on the VPC with a " +
+                "custom record format and a CloudWatch Logs destination, then flows will appear here " +
+                "within a day.",
+            helpUrl: FLOW_FORMAT_HELP_URL
+        }
+    }
+    if usable.length == 0 {
+        firstReason := discovered[0].get("source").text("unusableReason")
+        return Json {
+            ok: false,
+            setupError: true,
+            error: firstReason != "" ? firstReason : "No readable VPC flow log in " + region + ".",
+            helpUrl: FLOW_FORMAT_HELP_URL
+        }
+    }
+
+    epRes := loadEndpointMap(creds, http, region)
+    if !epRes.flag("ok") { return epRes }
+    endpoints := epRes.get("endpoints")
+
+    var flows: Json[] = []
+    var totals: Json[] = []
+    var bytesScanned = 0
+    var degraded = false
+
+    for entry in usable {
+        logGroup := entry.text("logGroupName")
+        var fields: string[] = []
+        for fVal in entry.rows("fields") { fields.push(fVal.asText()) }
+
+        pairRes := runInsightsQuery(creds, http, logGroup, buildPairQuery(fields, effMaxPairs), day)
+        if !pairRes.flag("ok") {
+            degraded = true
+            continue
+        }
+        bytesScanned = bytesScanned + pairRes.num("bytesScanned")
+        var pairs: Json[] = []
+        for row in pairRes.rows("rows") {
+            p := toPair(row, fields, endpoints)
+            if p.present() && p.kind() == "object" {
+                pairs.push(p)
+                flows.push(Json {
+                    date: day,
+                    source: p.get("source"),
+                    destination: p.get("destination"),
+                    scope: p.text("scope"),
+                    direction: p.text("direction"),
+                    attribution: p.text("attribution"),
+                    bytes: p.num("bytes"),
+                    packets: p.num("packets")
+                })
+            }
+        }
+
+        totRes := runInsightsQuery(creds, http, logGroup, buildTotalsQuery(fields), day)
+        if !totRes.flag("ok") {
+            degraded = true
+            continue
+        }
+        bytesScanned = bytesScanned + totRes.num("bytesScanned")
+        for t in foldTotals(totRes.rows("rows"), fields, day, pairs) {
+            totals.push(t)
+        }
+    }
+
+    if degraded && flows.length == 0 && totals.length == 0 {
+        return Json {
+            ok: false,
+            error: "Every readable flow log failed for " + day + " in " + region
+        }
+    }
+
+    var result = Json {
+        sources,
+        flows,
+        totals,
+        queryBytesScanned: bytesScanned
+    }
+    if degraded {
+        result = result.set("degraded", jsonValue(true))
+    }
+    return Json { ok: true, result }
+}

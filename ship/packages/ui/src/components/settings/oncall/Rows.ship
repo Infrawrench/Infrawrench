@@ -1,0 +1,92 @@
+import { filter } from "std/collections"
+import { toUpper } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { textOr } from "../../records"
+import { SettingsHost, readSettings } from "../operations"
+import { personLabel, shiftWindow, rotationSummary } from "./people"
+
+export func OnCallNow(rows: Json[]) {
+    return (
+        <div class="rounded-xl border border-border p-4 flex flex-col">
+            <h3 class="mb-2 text-sm font-medium text-on-surface">On call right now</h3>
+            <div class="flex flex-col gap-1.5">
+                {rows.map((row: Json) => (
+                    <div class="flex flex-wrap items-baseline gap-2 text-sm">
+                        <span class="text-on-surface-tertiary">{row.text("scheduleName")}</span>
+                        <span class="font-medium text-on-surface">{row.get("shift").present() ? personLabel(row.get("shift")) : "Nobody"}</span>
+                        {row.get("shift").text("source") == "override" ? (
+                            <span class="rounded-md bg-amber-500/10 px-2 py-0.5 text-xs text-warning">Covering</span>
+                        ) : null}
+                        {!row.flag("enabled") ? (<span class="text-xs text-on-surface-faint">(rotation is off)</span>) : null}
+                        {row.get("next").present() ? (<span class="text-xs text-on-surface-faint">{"Escalates to " + personLabel(row.get("next"))}</span>) : null}
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func RotationSummary(row: Json, expanded: bool, write: bool, busy: bool,
+    expand: () => void, arrange: () => void, edit: () => void, run: (operation: string, id: string) => void) {
+    button := "rounded-lg border border-border px-2.5 py-1 text-xs text-on-surface-tertiary"
+    return (
+        <div class="flex flex-wrap items-center gap-3">
+            <button ariaExpanded={expanded} class="text-sm font-medium text-on-surface underline-offset-2 hover:underline" onClick={expand}>{row.text("name")}</button>
+            {!row.flag("enabled") ? (<span class="rounded-md bg-surface-overlay px-2 py-0.5 text-xs text-on-surface-faint">Off</span>) : null}
+            <span class="text-xs text-on-surface-tertiary whitespace-normal">{rotationSummary(row)}</span>
+            <div class="ml-auto flex gap-2">
+                <button class={button} disabled={busy} onClick={arrange}>Arrange cover</button>
+                {write ? (<button class={button} disabled={busy} onClick={edit}>Edit</button>) : null}
+                {write ? (
+                    <button class="text-xs text-danger underline disabled:opacity-50" disabled={busy} onClick={() => { run("delete",row.text("id")) }}>Delete</button>
+                ) : null}
+            </div>
+        </div>
+    )
+}
+
+export func ShiftPreview(host: SettingsHost, instance: string, schedule: string, overrides: Json[], busy: bool, run: (operation: string, id: string) => void) {
+    var requested = ""
+    var shifts: Json[] = []
+    key := host.scope + "/" + schedule + "/" + instance
+    if requested != key {
+        requested = key
+        shifts = []
+        spawn (() => {
+            result := readSettings(host,"/on-call/schedules/" + encodeUrlComponent(schedule) + "/shifts?count=8")
+            if requested == key { shifts = result.rows("shifts") }
+        })()
+    }
+    covers := filter(overrides,(item: Json) => item.text("scheduleId") == schedule)
+    return (
+        <div class="mt-3 flex flex-col gap-3">
+            <div class="flex flex-col">
+                <h4 class="mb-1 text-xs font-medium tracking-wide text-on-surface-faint">{toUpper("Next shifts")}</h4>
+                <div class="flex flex-col gap-1 text-xs">
+                    {shifts.map((shift) => (
+                        <div class="flex flex-wrap gap-2">
+                            <span class="text-on-surface">{personLabel(shift)}</span>
+                            <span class="text-on-surface-faint">{shiftWindow(shift)}</span>
+                        </div>
+                    ))}
+                    {shifts.length == 0 ? (<span class="text-on-surface-faint">No upcoming shifts.</span>) : null}
+                </div>
+            </div>
+            {covers.length > 0 ? (
+                <div class="flex flex-col">
+                    <h4 class="mb-1 text-xs font-medium tracking-wide text-on-surface-faint">{toUpper("Covers")}</h4>
+                    <div class="flex flex-col gap-1 text-xs">
+                        {covers.map((cover) => (
+                            <div class="flex flex-wrap items-baseline gap-2">
+                                <span class="text-on-surface">{textOr(cover.text("userName"),cover.text("userId"))}</span>
+                                <span class="text-on-surface-faint">{shiftWindow(cover)}</span>
+                                {cover.text("reason") != "" ? (<span class="text-on-surface-tertiary">{cover.text("reason")}</span>) : null}
+                                <button class="text-danger underline disabled:opacity-50" disabled={busy} onClick={() => { run("cancel",cover.text("id")) }}>Cancel</button>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

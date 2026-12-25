@@ -1,0 +1,20 @@
+import { readJson, jsonField } from "std/json"
+import { LiveTerminal, Line } from "../ssh/LiveTerminal"
+
+// A shell in a pod, or k9s, over the page. Escape belongs to the program in it.
+// A terminal is drawn over the page, and a modal dialog would cover it, so this
+// one only looks modal. `target` holds the title and everything the session needs.
+export func ConsoleDialog(org: string, token: string, instance: string, target: string, close: () => void) {
+    title := jsonField(target, "title")
+    return (
+        <div role="dialog" ariaLabel={title} class="absolute inset-0 bg-black/60 flex items-center justify-center p-6">
+            <div class="w-full h-full max-w-[1100px] max-h-[720px] flex flex-col rounded-xl border border-border bg-surface overflow-hidden">
+                <div class="shrink-0 flex items-center justify-between px-4 py-2 border-b border-border">
+                    <span class="text-sm font-mono text-on-surface truncate">{title}</span>
+                    <button title="Close" ariaLabel={"Close " + title} class="p-1 rounded text-on-surface-muted hover:text-on-surface" onClick={() => { close() }}><icon name="close" class="size-4" /></button>
+                </div>
+                <LiveTerminal org={org} token={token} instance={instance} config={readJson(target).dropKey("title").encode()} grid="" active={true} begin={(_line: Line) => {}} event={(_line: string) => {}} />
+            </div>
+        </div>
+    )
+}

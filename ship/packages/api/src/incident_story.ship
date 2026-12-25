@@ -1,0 +1,307 @@
+import { compareText, dict, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { ceil, floor, max, round, finite } from "std/math"
+import { join, toUpper } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { isoFromMillis, isoMillis } from "std/time"
+import { currentMillis, hasPermission, timeOrNull } from "./auth"
+import { Alert, appUrl, nobodyElse, routeAlert } from "./deliver"
+import { Event, publishEvent } from "./events"
+import { rowsOrLog } from "./found"
+import { momentAround } from "./moment"
+import { twoPlaces } from "./scorecards"
+import { servicesByResource } from "./service_members"
+import { ApiServices, RouteContext } from "./types"
+
+// Telling people about an incident, and putting together what happened during it
+// from what is already on record.
+
+const MOST_ENTRIES = 1000
+
+export struct Announced {
+    // "created" or "failed"
+    status: string
+    label: string
+    channel: string
+    message: string
+    problem: string
+}
+
+func orNone(row: Json, key: string) Json { return row.get(key).present() ? row.get(key) : jsonValue(null) }
+
+func failed(problem: string) Announced { return Announced { status: "failed", label: "", channel: "", message: "", problem } }
+
+// The services some resources belong to, each once, by name.
+export func servicesAffected(services: ApiServices, orgId: string, resourceIds: Json[]) Json[] {
+    var out: Json[] = []
+    if resourceIds.length == 0 { return out }
+    all := servicesByResource(services.db, orgId, currentMillis(services))
+    seen := dict<bool>()
+    for id in resourceIds {
+        for service in all.getOr(id.asText(), []) {
+            if seen.has(service.text("id")) { continue }
+            seen.put(service.text("id"), true)
+            out.push(service)
+        }
+    }
+    return sorted(out, (a: Json, b: Json) => compareLabels(a.text("name"), b.text("name")))
+}
+
+// Goes through the alert routing rules, so it obeys the channels, quiet hours
+// and escalation an organization already set. `phase` is "declared",
+// "mitigated" or "resolved".
+export func announceIncident(services: ApiServices, orgId: string, incident: Json, phase: string) Announced {
+    id := incident.text("id")
+    serious := incident.text("severity") == "sev1" || incident.text("severity") == "sev2"
+    title := toUpper(incident.text("severity")) + " " + phase + ": " + incident.text("title")
+    affected := incident.rows("affectedResourceIds")
+    var lines: string[] = []
+    if incident.text("summary") != "" { lines.push(incident.text("summary")) }
+    if affected.length > 0 {
+        lines.push("Affected resources: " + affected.length)
+        var names: string[] = []
+        for service in servicesAffected(services, orgId, affected) { names.push(service.text("name")) }
+        if names.length > 0 { lines.push("Affected services: " + join(names, ", ")) }
+    }
+    if phase != "declared" { lines.push("Started " + incident.text("startedAt") + ".") }
+    if lines.length == 0 { lines.push("No summary was given.") }
+    url := appUrl(services, "/org/" + encodeUrlComponent(orgId) + "/incidents/" + encodeUrlComponent(id))
+    accounts := incident.rows("affectedAccountIds")
+
+    // The same phase announced again is not a second event.
+    _queued := publishEvent(services, orgId, Event {
+        kind: "incident." + phase, severity: phase == "resolved" ? "info" : (serious ? "critical" : "warning"), title, url,
+        accountId: accounts.length == 1 ? accounts[0].asText() : "", environment: "", key: "incident:" + id + ":" + phase,
+        data: Json {
+            incidentId: id, title: incident.get("title"), incidentSeverity: incident.get("severity"), status: incident.get("status"), summary: incident.get("summary"), startedAt: incident.get("startedAt"),
+            resolvedAt: incident.get("resolvedAt"), declaredByName: incident.get("declaredByName"), affectedResourceIds: incident.get("affectedResourceIds")
+        }
+    })
+    // An incident names several resources or none, so it offers no account or
+    // resource for a rule to match on.
+    routed := routeAlert(services, Alert {
+        orgId, trigger: "incidentAlerts", severity: serious ? "critical" : "warning", title, body: join(lines, "\n"),
+        context: incident.text("declaredByName") != "" ? "Declared by " + incident.text("declaredByName") : "", url,
+        pushData: Json { orgId, incidentId: id, status: phase == "declared" ? "open" : phase }.set("type", jsonValue("incident")),
+        facts: Json {
+            pushBody: incident.text("summary") != "" ? incident.get("summary") : incident.get("title"), lifecycleKey: "incident:" + id,
+            phase: phase == "declared" ? "open" : (phase == "mitigated" ? "acknowledged" : "resolved")
+        }
+    }, nobodyElse(), "", false)
+    if routed.attempted == 0 && routed.held == 0 { return failed("No alert routing rule matches the Incidents trigger, so nobody was told. Add a rule under Settings → Alert routing.") }
+    if routed.succeeded == 0 && routed.held == 0 { return failed("Every destination failed (" + routed.attempted + " attempted).") }
+    var first = Json {}
+    if routed.slackMessages.length > 0 { first = routed.slackMessages[0] }
+    return Announced {
+        status: "created", label: "" + routed.succeeded + " destination" + (routed.succeeded == 1 ? "" : "s") + (routed.held > 0 ? ", " + routed.held + " held by quiet hours" : ""),
+        channel: first.text("channelId"), message: first.text("ts"), problem: ""
+    }
+}
+
+export func durationText(started: string, ended: string) string {
+    from_ := isoMillis(started)
+    to_ := isoMillis(ended)
+    if !finite(from_) || !finite(to_) || to_ < from_ { return "—" }
+    total := round((to_ - from_) / 60000)
+    if total < 1 { return "under a minute" }
+    var parts: string[] = []
+    if total >= 1440 { parts.push("" + floor(total / 1440) + "d") }
+    if floor((total % 1440) / 60) > 0 { parts.push("" + floor((total % 1440) / 60) + "h") }
+    if total % 60 > 0 { parts.push("" + (total % 60) + "m") }
+    return join(parts, " ")
+}
+
+func artifactName(kind: string) string {
+    return match kind {
+        "freeze" => "Change freeze",
+        "moment" => "Pinned moment",
+        "slack" => "Slack",
+        "status-page" => "Status page",
+        _ => kind,
+    }
+}
+
+func artifactEntry(incidentId: string, artifact: Json) Json {
+    name := artifactName(artifact.text("kind"))
+    status := artifact.text("status")
+    broken := status == "failed" || status == "close_failed"
+    known := broken || status == "closed"
+    return Json {
+        id: "artifact:" + artifact.text("id") + (status == "close_failed" ? ":close-failed" : (known ? ":" + status : "")), source: "artifact", kind: "artifact." + (known ? status : "created"),
+        at: known ? artifact.get("updatedAt") : artifact.get("createdAt"),
+        title: name + match status {
+            "failed" => " could not be created",
+            "close_failed" => " is still open: closing it failed",
+            "closed" => " closed",
+            _ => " created",
+        },
+        detail: broken ? (artifact.text("error") != "" ? artifact.get("error") : jsonValue("No detail was recorded.")) : artifact.get("label"), severity: broken ? "critical" : "info", link: Json { kind: "incident", id: incidentId }
+    }
+}
+
+func sourceRank(source: string) number {
+    return match source {
+        "incident" => 0,
+        "note" => 1,
+        "artifact" => 2,
+        "moment" => 3,
+        "probe" => 4,
+        _ => 5,
+    }
+}
+
+func inOrder(a: Json, b: Json) number {
+    when := isoMillis(a.text("at")) - isoMillis(b.text("at"))
+    if when != 0 { return when }
+    source := sourceRank(a.text("source")) - sourceRank(b.text("source"))
+    return source != 0 ? source : compareText(a.text("id"), b.text("id"))
+}
+
+export func incidentTimeline(ctx: RouteContext, orgId: string, incident: Json, notes: Json[]) Json {
+    nowMs := currentMillis(ctx.services)
+    id := incident.text("id")
+    started := isoMillis(incident.text("startedAt"))
+    ended := incident.text("resolvedAt") != "" ? isoMillis(incident.text("resolvedAt")) : nowMs
+    bounds := [jsonValue(orgId), jsonValue(isoFromMillis(started)), jsonValue(isoFromMillis(ended))]
+    inside := (at: Json) => at.present() && isoMillis(at.asText()) >= started && isoMillis(at.asText()) <= ended
+    here := Json { kind: "incident", id }
+    var entries: Json[] = [Json {
+        id: "incident:" + id + ":declared", source: "incident", kind: "incident.declared", at: incident.get("startedAt"), title: toUpper(incident.text("severity")) + " declared: " + incident.text("title"),
+        detail: incident.text("declaredByName") != "" ? jsonValue("Declared by " + incident.text("declaredByName")) : incident.get("summary"), severity: "critical", link: here
+    }]
+    if incident.text("mitigatedAt") != "" {
+        entries.push(Json { id: "incident:" + id + ":mitigated", source: "incident", kind: "incident.mitigated", at: incident.get("mitigatedAt"), title: "Mitigated", detail: "Impact stopped; the incident stayed open for follow-up.", severity: "warning", link: here })
+    }
+    if incident.text("resolvedAt") != "" {
+        entries.push(Json { id: "incident:" + id + ":resolved", source: "incident", kind: "incident.resolved", at: incident.get("resolvedAt"), title: "Resolved", detail: "Duration " + durationText(incident.text("startedAt"), incident.text("resolvedAt")) + ".", severity: "info", link: here })
+    }
+    for artifact in incident.rows("artifacts") { entries.push(artifactEntry(id, artifact)) }
+    for note in notes {
+        if inside(note.get("occurredAt")) { entries.push(Json { id: "note:" + note.text("id"), source: "note", kind: "note", at: note.get("occurredAt"), title: note.get("body"), severity: "info", authorName: note.get("authorName"), link: here }) }
+    }
+
+    // A minute wider than the incident, so neither end is on the edge.
+    around := momentAround(ctx, orgId, floor((started + ended) / 2), max(1, ceil((ended - started) / 120000) + 1))
+    for event in around.rows("events") {
+        if !inside(event.get("timestamp")) { continue }
+        to := event.get("link")
+        entries.push(Json {
+            id: "moment:" + event.text("id"), source: "moment", kind: event.get("kind"), at: event.get("timestamp"), title: event.get("title"), detail: orNone(event, "detail"), severity: event.get("severity"), resourceId: orNone(event, "resourceId"),
+            resourceName: orNone(event, "resourceName"), pluginId: orNone(event, "pluginId"), accountId: orNone(event, "accountId"),
+            // "incident" there is a provider's.
+            link: to.present() ? Json { kind: to.text("kind") == "incident" ? "provider-incident" : to.text("kind"), id: orNone(to, "id"), parentId: orNone(to, "parentId"), url: orNone(to, "url") } : jsonValue(null)
+        })
+    }
+    // A probe keeps only its last change, so an earlier one is not here.
+    probes := hasPermission(ctx.principal, "resources:read") ? rowsOrLog(ctx.db, "[incidents] probes", "SELECT * FROM synthetic_probes WHERE organization_id = $1 AND last_state_change_at >= $2 AND last_state_change_at <= $3 LIMIT 200", bounds) : []
+    for probe in probes {
+        at := timeOrNull(probe, "last_state_change_at")
+        if !inside(at) { continue }
+        down := probe.text("status") == "down"
+        entries.push(Json {
+            id: "probe:" + probe.text("id") + ":" + at.asText(), source: "probe", kind: down ? "probe.down" : "probe.up", at, title: probe.text("name") + " went " + (down ? "down" : "up"), detail: down ? probe.get("last_error") : jsonValue(null),
+            severity: down ? "critical" : "info", resourceId: probe.get("resource_id"), link: Json { kind: "probe", id: probe.get("id") }
+        })
+    }
+    fired := hasPermission(ctx.principal, "metric-alerts:read") ? rowsOrLog(ctx.db, "[incidents] metric alerts", "SELECT * FROM metric_alert_events WHERE organization_id = $1 AND ((fired_at >= $2 AND fired_at <= $3) OR (resolved_at >= $2 AND resolved_at <= $3)) ORDER BY fired_at DESC LIMIT 200", bounds) : []
+    for alert in fired {
+        place := alert.text("resource_name") != "" ? " on " + alert.text("resource_name") : ""
+        base := Json { source: "metric-alert", resourceId: alert.get("resource_id"), resourceName: alert.get("resource_name"), link: Json { kind: "metric-alert", id: alert.get("id") } }
+        began := timeOrNull(alert, "fired_at")
+        over := timeOrNull(alert, "resolved_at")
+        value := alert.num("observed_value")
+        if inside(began) {
+            entries.push(base.merge(Json {
+                id: "metric-alert:" + alert.text("id") + ":fired", kind: "metric-alert.fired", at: began, title: alert.text("rule_name") + " fired" + place,
+                detail: alert.get("observed_value").present() ? jsonValue("Observed " + (floor(value) == value ? "" + value : twoPlaces(value))) : jsonValue(null), severity: "critical"
+            }))
+        }
+        if inside(over) { entries.push(base.merge(Json { id: "metric-alert:" + alert.text("id") + ":resolved", kind: "metric-alert.resolved", at: over, title: alert.text("rule_name") + " recovered" + place, severity: "info" })) }
+    }
+
+    var kept: Json[] = []
+    for entry in sorted(entries, inOrder) { if kept.length < MOST_ENTRIES { kept.push(entry) } }
+    var feeds: Json[] = []
+    for feed in around.rows("feeds") { feeds.push(Json { feed: feed.get("feed"), status: feed.get("status") }.set("error", feed.text("error") != "" ? feed.get("error") : jsonValue(null))) }
+    return Json { incidentId: id, to: isoFromMillis(ended), generatedAt: isoFromMillis(nowMs), entries: kept, feeds, truncated: entries.length > MOST_ENTRIES }.set("from", jsonValue(isoFromMillis(started)))
+}
+
+[cfg(test)]
+mod tests {
+    import { syncFailed, syncWorked } from "./sync_alerts"
+    import { rowsOrLog } from "./found"
+    import { initCoreSchema } from "./schema_sql"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func a_duration_leaves_out_empty_parts() {
+        assertEq(durationText("2026-01-01T00:00:00.000Z", "2026-01-02T00:05:00.000Z"), "1d 5m")
+        assertEq(durationText("2026-01-01T00:00:00.000Z", "2026-01-01T02:00:00.000Z"), "2h")
+        assertEq(durationText("2026-01-01T00:00:00.000Z", "2026-01-01T00:00:20.000Z"), "under a minute")
+        assertEq(durationText("2026-01-02T00:00:00.000Z", "2026-01-01T00:00:00.000Z"), "—")
+    }
+
+    [test]
+    func a_step_that_could_not_be_undone_says_it_is_still_open() {
+        entry := artifactEntry("i", Json { id: "a", kind: "freeze", status: "close_failed", error: "no", createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z" })
+        assertEq(entry.text("title"), "Change freeze is still open: closing it failed")
+        assertEq(entry.text("at"), "2026-01-02T00:00:00.000Z")
+        assertEq(entry.text("kind"), "artifact.close_failed")
+    }
+
+    [test]
+    func entries_of_one_moment_keep_the_order_of_their_sources() {
+        at := "2026-01-01T00:00:00.000Z"
+        var ids: string[] = []
+        for entry in sorted([Json { id: "z", source: "probe", at }, Json { id: "b", source: "note", at }, Json { id: "a", source: "note", at }, Json { id: "x", source: "incident", at }], inOrder) { ids.push(entry.text("id")) }
+        assertEq(join(ids, ""), "xabz")
+        assert(sourceRank("metric-alert") > sourceRank("probe"), "alerts last")
+    }
+
+    func subscribed() ApiServices {
+        db := openSql(":memory:", Json {})
+        assert(initCoreSchema(db))
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'O')",
+            "INSERT INTO alert_rules (id, organization_id, name, position, enabled, conditions, destinations) VALUES ('r', 'o', 'Costs', 0, TRUE, '[{\"field\":\"trigger\",\"op\":\"in\",\"values\":[\"budgetAlerts\"]}]', '[{\"kind\":\"push\"}]')",
+            "INSERT INTO event_subscriptions (id, organization_id, name, destination_kind, url, destination_label) VALUES ('s', 'o', 'all', 'webhook', 'https://in.test', 'x')",
+            "INSERT INTO twilio_settings (organization_id, enabled, failure_threshold, window_minutes, cooldown_minutes) VALUES ('o', TRUE, 2, 10, 60)"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        return ApiServices { db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "https://app.test", hostServices: HostServices {}, nowSec: () => 1767600000 }
+    }
+
+    func told(services: ApiServices) string {
+        var kinds: string[] = []
+        for row in rowsOrLog(services.db, "test", "SELECT event_type FROM event_deliveries ORDER BY event_type", []) { kinds.push(row.text("event_type")) }
+        return join(kinds, " ")
+    }
+
+    [test]
+    func an_incident_nobody_heard_of_says_so() {
+        services := subscribed()
+        defer sqlClose(services.db)
+        incident := Json { id: "i", title: "Down", severity: "sev1", status: "open", startedAt: "2026-01-05T08:00:00.000Z" }
+        assertContains(announceIncident(services, "o", incident, "declared").problem, "nobody was told")
+        // Trying again is not a second incident.
+        _again := announceIncident(services, "o", incident, "declared")
+        assertEq(told(services), "incident.declared")
+    }
+
+    [test]
+    func only_a_failure_that_was_told_recovers() {
+        services := subscribed()
+        defer sqlClose(services.db)
+        syncFailed(services, "o", "a", "Prod", "vm", "boom")
+        syncWorked(services, "o", "a", "Prod", "vm")
+        assertEq(told(services), "")
+        syncFailed(services, "o", "a", "Prod", "vm", "boom")
+        syncFailed(services, "o", "a", "Prod", "vm", "boom")
+        assertEq(told(services), "account.sync.failing")
+        // No message arrived anywhere, so there is nothing to take back.
+        syncWorked(services, "o", "a", "Prod", "vm")
+        assertEq(told(services), "account.sync.failing")
+    }
+}

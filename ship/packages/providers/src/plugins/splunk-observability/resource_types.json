@@ -1,0 +1,998 @@
+[
+  {
+    "id": "organization",
+    "description": "The Splunk Observability Cloud organization the token belongs to: account type and status, renewal, the data-points-per-minute limit and tokens about to expire. The Metrics tab charts usage (active metric time series against the limit, data points received, hosts and containers monitored).",
+    "accountRoot": true,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "organizationName",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "realm",
+        "label": "Realm",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "accountType",
+        "label": "Account Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accountStatus",
+        "label": "Account Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accountRenews",
+        "label": "Renews",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "accountValidUntil",
+        "label": "Valid Until",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dpmLimit",
+        "label": "Data Points per Minute Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tokensExpiringSoon",
+        "label": "Tokens Expiring in 7 Days",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tokensExpiringMonth",
+        "label": "Tokens Expiring in 30 Days",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "sensitive": false
+      },
+      {
+        "key": "realm",
+        "label": "Realm",
+        "sensitive": false
+      },
+      {
+        "key": "appUrl",
+        "label": "App URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "detector",
+    "description": "A detector: a SignalFlow program whose detect() blocks raise alerts through rules. Edit its name, description, tags and program, turn its rules off and on, and chart the signals it publishes.",
+    "dependsOn": [
+      {
+        "fieldKey": "teams",
+        "targetTypeId": "team",
+        "matchTemplate": "{teams}",
+        "label": "owned by"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "bell",
+    "displayName": "Detector",
+    "pluralDisplayName": "Detectors",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "programText",
+        "label": "SignalFlow Program",
+        "kind": "string",
+        "required": false,
+        "description": "The detector's SignalFlow program. Every detect label must keep a matching rule."
+      },
+      {
+        "key": "rules",
+        "label": "Rules",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "rulesJson",
+        "label": "Rules (JSON)",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rule Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "disabledRules",
+        "label": "Disabled Rules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "teams",
+        "label": "Teams",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locked",
+        "label": "Locked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "overMTSLimit",
+        "label": "Over MTS Limit",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Creator",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUpdated",
+        "label": "Last Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "detectorId",
+        "label": "Detector ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Detector URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "incident",
+    "description": "An active alert (incident) raised by a detector rule. Clear it once it is handled.",
+    "dependsOn": [
+      {
+        "fieldKey": "detectorId",
+        "targetTypeId": "detector",
+        "label": "raised by"
+      }
+    ],
+    "iconKey": "alert",
+    "displayName": "Alert",
+    "pluralDisplayName": "Alerts",
+    "fields": [
+      {
+        "key": "detectorName",
+        "label": "Detector",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "detectorId",
+        "label": "Detector ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "detectLabel",
+        "label": "Rule",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "severity",
+        "label": "Severity",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "anomalyState",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isMuted",
+        "label": "Muted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "triggeredAt",
+        "label": "Triggered",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inputs",
+        "label": "Inputs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "muting-rule",
+    "description": "Silences alert notifications that match a set of dimension filters for a period, optionally recurring. Create one, edit its description, end it early, or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "bell-off",
+    "displayName": "Muting Rule",
+    "pluralDisplayName": "Muting Rules",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "filters",
+        "label": "Filters",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "startTime",
+        "label": "Starts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stopTime",
+        "label": "Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "recurrence",
+        "label": "Recurrence",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sendAlertsAfter",
+        "label": "Alert When It Ends",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Creator",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dashboard-group",
+    "description": "A group of dashboards. Create, rename and delete groups.",
+    "dependsOn": [
+      {
+        "fieldKey": "teams",
+        "targetTypeId": "team",
+        "matchTemplate": "{teams}",
+        "label": "owned by"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Dashboard Group",
+    "pluralDisplayName": "Dashboard Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dashboardCount",
+        "label": "Dashboards",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "teams",
+        "label": "Teams",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Creator",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUpdated",
+        "label": "Last Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Dashboard Group URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dashboard",
+    "description": "A dashboard of charts inside a dashboard group. Rename it, change its description, or delete it.",
+    "parentTypeId": "dashboard-group",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "groupId",
+        "targetTypeId": "dashboard-group",
+        "label": "in"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Dashboard",
+    "pluralDisplayName": "Dashboards",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "groupId",
+        "label": "Dashboard Group",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "chartCount",
+        "label": "Charts",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Creator",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUpdated",
+        "label": "Last Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Dashboard URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "chart",
+    "description": "A chart on a dashboard: a SignalFlow program and how to draw it. Edit its name, description and program, chart it here, or delete it.",
+    "parentTypeId": "dashboard",
+    "dependsOn": [
+      {
+        "fieldKey": "dashboardId",
+        "targetTypeId": "dashboard",
+        "label": "on"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "chart",
+    "displayName": "Chart",
+    "pluralDisplayName": "Charts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "programText",
+        "label": "SignalFlow Program",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "chartType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dashboardId",
+        "label": "Dashboard",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUpdated",
+        "label": "Last Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "team",
+    "description": "A team of users that owns detectors and dashboards and has its own alert notification policy. Create, rename and delete teams.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "users",
+    "displayName": "Team",
+    "pluralDisplayName": "Teams",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "memberCount",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "notificationPolicies",
+        "label": "Notification Policy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUpdated",
+        "label": "Last Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "member",
+    "description": "A user in the organization. Invite users, grant or revoke admin, or remove them.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "Member",
+    "pluralDisplayName": "Members",
+    "fields": [
+      {
+        "key": "admin",
+        "label": "Admin",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fullName",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "title",
+        "label": "Title",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "roles",
+        "label": "Roles",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Joined",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "integration",
+    "description": "A notification, cloud or SSO integration (Slack, PagerDuty, webhook, AWS, GCP, Azure, …). Turn it off and on, validate it, or delete it.",
+    "supportsDelete": true,
+    "iconKey": "plug",
+    "displayName": "Integration",
+    "pluralDisplayName": "Integrations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUpdated",
+        "label": "Last Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "integrationId",
+        "label": "Integration ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "org-token",
+    "description": "An organization access token for ingest, API or RUM. Edit its description, turn it off and on, rotate its secret (shown once), or delete it.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiry",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Token expires"
+      }
+    ],
+    "credentialFormats": [
+      {
+        "id": "rotate",
+        "label": "Rotate and show secret",
+        "description": "Issues a new secret for this token and shows it once. The old secret stops working immediately.",
+        "mediaType": "text",
+        "filenameTemplate": "{resource}.token"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Access Token",
+    "pluralDisplayName": "Access Tokens",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "authScopes",
+        "label": "Scopes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiry",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "latestRotation",
+        "label": "Last Rotated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dpmQuota",
+        "label": "DPM Quota",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "exceedingLimits",
+        "label": "Exceeding Limits",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "creator",
+        "label": "Creator",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "created",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "slo",
+    "description": "A service-level objective with its target and compliance window. Delete it here; define it in Splunk.",
+    "supportsDelete": true,
+    "iconKey": "target",
+    "displayName": "Service-Level Objective",
+    "pluralDisplayName": "Service-Level Objectives",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "target",
+        "label": "Target (%)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "compliancePeriod",
+        "label": "Compliance Period",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "targetType",
+        "label": "Window",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "alertRules",
+        "label": "Alert Rules",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "metadata",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastUpdated",
+        "label": "Last Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "synthetic-test",
+    "description": "A browser, API, HTTP, SSL or port test. Pause and resume it, run it now, see recent runs, or delete it.",
+    "supportsDelete": true,
+    "iconKey": "search",
+    "displayName": "Synthetic Test",
+    "pluralDisplayName": "Synthetic Tests",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "active",
+        "label": "Active",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "frequency",
+        "label": "Frequency (min)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locations",
+        "label": "Locations",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRunStatus",
+        "label": "Last Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRunAt",
+        "label": "Last Run At",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "schedulingStrategy",
+        "label": "Scheduling",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "testId",
+        "label": "Test ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

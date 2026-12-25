@@ -1,0 +1,511 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    trim, join, len, substring, startsWith
+} from "std/str"
+import { min, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis, dayInZone, wallMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, slice } from "std/collections"
+import { compareLabels } from "std/intl"
+import { ensureArray, xmlList } from "./xml"
+import { awsRegions } from "./constants"
+import { credsFor, queryPostCall } from "./transport"
+
+const CW_VERSION = "2010-08-01"
+const CW_MAX_DATAPOINTS_PER_CALL = 1440
+const CW_HOURLY_RETENTION_DAYS = 455
+const MAX_LIST_PAGES = 20
+const MAX_OPTIONS = 1000
+const DEFAULT_MAX_ROWS = 50000
+const DAY_MS = 86400000
+
+const STANDARD_STATS = ["Sum", "Average", "Minimum", "Maximum", "SampleCount"]
+const PERCENTILE_STATS = ["p50", "p90", "p95", "p99"]
+
+const COMMON_NAMESPACES = [
+    "AWS/ApiGateway",
+    "AWS/ApplicationELB",
+    "AWS/AppSync",
+    "AWS/Bedrock",
+    "AWS/CloudFront",
+    "AWS/Cognito",
+    "AWS/DynamoDB",
+    "AWS/EBS",
+    "AWS/EC2",
+    "AWS/ECS",
+    "AWS/ElastiCache",
+    "AWS/ELB",
+    "AWS/Events",
+    "AWS/Firehose",
+    "AWS/Kinesis",
+    "AWS/Lambda",
+    "AWS/Logs",
+    "AWS/NetworkELB",
+    "AWS/RDS",
+    "AWS/S3",
+    "AWS/SNS",
+    "AWS/SQS",
+    "AWS/States",
+    "AWS/Usage"
+]
+
+// ---------------------------------------------------------------------------
+// Date & timezone helpers
+// ---------------------------------------------------------------------------
+
+func isBusinessMetricDay(day: string) bool {
+    if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", day) { return false }
+    ms := isoMillis(day + "T00:00:00Z")
+    if !finite(ms) { return false }
+    return substring(isoFromMillis(ms), 0, 10) == day
+}
+
+func isValidTimezone(tz: string) bool {
+    if !testPattern("^[A-Za-z0-9_+\\-/]{1,64}$", "", tz) { return false }
+    return dayInZone(0, tz) != ""
+}
+
+func nextBusinessMetricDay(day: string) string {
+    ms := isoMillis(day + "T00:00:00Z") + DAY_MS
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func zonedDayStartMs(day: string, timezone: string) number {
+    naive := isoMillis(day + "T00:00:00Z")
+    if timezone == "UTC" { return naive }
+    w1 := wallMillis(naive, timezone)
+    if !finite(w1) { return naive }
+    guess1 := naive - (w1 - naive)
+    w2 := wallMillis(guess1, timezone)
+    if !finite(w2) { return guess1 }
+    return naive - (w2 - guess1)
+}
+
+// ---------------------------------------------------------------------------
+// Dimension encoding/decoding
+// ---------------------------------------------------------------------------
+
+func escapeDimensionPart(part: string) string {
+    var out = ""
+    n := len(part)
+    var i = 0
+    for i < n {
+        ch := substring(part, i, i + 1)
+        if ch == "\\" || ch == "," || ch == "=" {
+            out = out + "\\" + ch
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func encodeDimensions(dimensions: Json[]) string {
+    ordered := sorted(dimensions, (a: Json, b: Json) => compareLabels(a.text("Name"), b.text("Name")))
+    var parts: string[] = []
+    for d in ordered {
+        parts.push(escapeDimensionPart(d.text("Name")) + "=" + escapeDimensionPart(d.text("Value")))
+    }
+    return join(parts, ",")
+}
+
+func decodeDimensions(encoded: string) Json {
+    text := trim(encoded)
+    if text == "" { return Json { ok: true, dims: [] } }
+    var pairs: string[][] = []
+    var cur: string[] = [""]
+    n := len(text)
+    var i = 0
+    for i < n {
+        ch := substring(text, i, i + 1)
+        if ch == "\\" && i + 1 < n {
+            i = i + 1
+            nxt := substring(text, i, i + 1)
+            cur[cur.length - 1] = cur[cur.length - 1] + nxt
+        } else if ch == "=" && cur.length == 1 {
+            cur.push("")
+        } else if ch == "," {
+            pairs.push(cur)
+            cur = [""]
+        } else {
+            cur[cur.length - 1] = cur[cur.length - 1] + ch
+        }
+        i = i + 1
+    }
+    pairs.push(cur)
+
+    var dims: Json[] = []
+    for pair in pairs {
+        name := pair.length > 0 ? trim(pair[0]) : ""
+        if pair.length != 2 || name == "" {
+            return Json {
+                ok: false,
+                error: "Dimensions must be written as Name=Value pairs separated by commas (got \"" + encoded + "\")."
+            }
+        }
+        dims.push(Json { Name: name, Value: trim(pair[1]) })
+    }
+    if dims.length > 30 {
+        return Json { ok: false, error: "CloudWatch accepts at most 30 dimensions." }
+    }
+    return Json { ok: true, dims }
+}
+
+func describeDimensions(dimensions: Json[]) string {
+    ordered := sorted(dimensions, (a: Json, b: Json) => compareLabels(a.text("Name"), b.text("Name")))
+    var parts: string[] = []
+    for d in ordered {
+        parts.push(d.text("Name") + "=" + d.text("Value"))
+    }
+    return join(parts, ", ")
+}
+
+// ---------------------------------------------------------------------------
+// CloudWatch API calls
+// ---------------------------------------------------------------------------
+
+func listMetrics(creds: Json, http: HttpHostServices, namespace: string, metricName: string) Json {
+    var metrics: Json[] = []
+    var nextToken = ""
+    var page = 0
+    for page < MAX_LIST_PAGES {
+        var params = Json {}
+        if namespace != "" { params = params.set("Namespace", jsonValue(namespace)) }
+        if metricName != "" { params = params.set("MetricName", jsonValue(metricName)) }
+        if nextToken != "" { params = params.set("NextToken", jsonValue(nextToken)) }
+        res := queryPostCall(creds, http, "monitoring", "ListMetrics", CW_VERSION, params)
+        if !res.flag("ok") { return res }
+        raw := res.get("data")
+        result := raw.get("ListMetricsResult")
+        if result.kind() != "object" { result = Json {} }
+        for m in xmlList(result, "Metrics", "member") {
+            if m.kind() != "object" { continue }
+            var dims: Json[] = []
+            for d in xmlList(m, "Dimensions", "member") {
+                if d.kind() != "object" { continue }
+                dims.push(Json { Name: d.text("Name"), Value: d.text("Value") })
+            }
+            metrics.push(Json {
+                namespace: m.text("Namespace"),
+                metricName: m.text("MetricName"),
+                dimensions: dims
+            })
+        }
+        nextToken = result.text("NextToken")
+        if nextToken == "" {
+            return Json { ok: true, metrics, truncated: false }
+        }
+        page = page + 1
+    }
+    return Json { ok: true, metrics, truncated: true }
+}
+
+func callGetMetricStatistics(
+    creds: Json,
+    http: HttpHostServices,
+    namespace: string,
+    metricName: string,
+    dimensions: Json[],
+    startIso: string,
+    endIso: string,
+    period: number,
+    stat: string,
+    percentile: bool
+) Json {
+    var params = Json {
+        Namespace: namespace,
+        MetricName: metricName,
+        StartTime: startIso,
+        EndTime: endIso,
+        Period: "" + period
+    }
+    var i = 0
+    for i < dimensions.length {
+        d := dimensions[i]
+        params = params.set("Dimensions.member." + (i + 1) + ".Name", jsonValue(d.text("Name")))
+        params = params.set("Dimensions.member." + (i + 1) + ".Value", jsonValue(d.text("Value")))
+        i = i + 1
+    }
+    if percentile {
+        params = params.set("ExtendedStatistics.member.1", jsonValue(stat))
+    } else {
+        params = params.set("Statistics.member.1", jsonValue(stat))
+    }
+    res := queryPostCall(creds, http, "monitoring", "GetMetricStatistics", CW_VERSION, params)
+    if !res.flag("ok") { return res }
+    raw := res.get("data")
+    result := raw.get("GetMetricStatisticsResult")
+    if result.kind() != "object" { result = Json {} }
+    return Json {
+        ok: true,
+        label: result.text("Label"),
+        datapoints: xmlList(result, "Datapoints", "member")
+    }
+}
+
+func resolveRegion(params: Json, homeRegion: string) Json {
+    pReg := params.kind() == "object" ? trim(params.text("region")) : ""
+    region := pReg != "" ? pReg : homeRegion
+    if !testPattern("^[a-z]{2}(-[a-z]+)+-\\d+$", "", region) {
+        return Json { ok: false, error: "\"" + region + "\" is not an AWS region." }
+    }
+    return Json { ok: true, region }
+}
+
+// ---------------------------------------------------------------------------
+// Exported source option picker & runner
+// ---------------------------------------------------------------------------
+
+export func listCloudWatchSourceOptions(creds: Json, http: HttpHostServices, fieldKey: string, params: Json) Json {
+    homeRegion := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+
+    if fieldKey == "region" {
+        var homeOpt = Json { id: homeRegion, label: homeRegion + " (account region)" }
+        var rest: Json[] = []
+        for r in awsRegions() {
+            rId := r.text("id")
+            if rId == homeRegion {
+                homeOpt = Json {
+                    id: rId,
+                    label: rId + " (account region)",
+                    description: r.text("location")
+                }
+            } else {
+                rest.push(Json {
+                    id: rId,
+                    label: rId,
+                    description: r.text("location")
+                })
+            }
+        }
+        var opts: Json[] = [homeOpt]
+        for o in rest { opts.push(o) }
+        return Json { ok: true, options: opts }
+    }
+
+    if fieldKey == "namespace" {
+        regRes := resolveRegion(params, homeRegion)
+        if !regRes.flag("ok") { return regRes }
+        region := regRes.text("region")
+        lmRes := listMetrics(credsFor(creds, region), http, "", "")
+        if !lmRes.flag("ok") { return lmRes }
+        seen := dict<bool>()
+        var uniq: string[] = []
+        for m in lmRes.rows("metrics") {
+            ns := m.text("namespace")
+            if ns != "" && !seen.has(ns) {
+                seen.put(ns, true)
+                uniq.push(ns)
+            }
+        }
+        listed := sorted(uniq, (a: string, b: string) => compareLabels(a, b))
+        var custom: Json[] = []
+        var awsNs: Json[] = []
+        for n in listed {
+            if startsWith(n, "AWS/") {
+                awsNs.push(Json { id: n, label: n })
+            } else {
+                custom.push(Json { id: n, label: n, description: "Custom namespace" })
+            }
+        }
+        var opts: Json[] = []
+        for c in custom { opts.push(c) }
+        for a in awsNs { opts.push(a) }
+        for cn in COMMON_NAMESPACES {
+            if !seen.has(cn) {
+                opts.push(Json {
+                    id: cn,
+                    label: cn,
+                    description: "No recent data in " + region
+                })
+            }
+        }
+        return Json { ok: true, options: slice(opts, 0, min(MAX_OPTIONS, opts.length)) }
+    }
+
+    if fieldKey == "metricName" {
+        namespace := params.kind() == "object" ? trim(params.text("namespace")) : ""
+        if namespace == "" { return Json { ok: true, options: [] } }
+        regRes := resolveRegion(params, homeRegion)
+        if !regRes.flag("ok") { return regRes }
+        lmRes := listMetrics(credsFor(creds, regRes.text("region")), http, namespace, "")
+        if !lmRes.flag("ok") { return lmRes }
+        seen := dict<bool>()
+        var uniq: string[] = []
+        for m in lmRes.rows("metrics") {
+            mn := m.text("metricName")
+            if mn != "" && !seen.has(mn) {
+                seen.put(mn, true)
+                uniq.push(mn)
+            }
+        }
+        ordered := sorted(uniq, (a: string, b: string) => compareLabels(a, b))
+        capped := slice(ordered, 0, min(MAX_OPTIONS, ordered.length))
+        var opts: Json[] = []
+        for n in capped { opts.push(Json { id: n, label: n }) }
+        return Json { ok: true, options: opts }
+    }
+
+    if fieldKey == "dimensions" {
+        namespace := params.kind() == "object" ? trim(params.text("namespace")) : ""
+        metricName := params.kind() == "object" ? trim(params.text("metricName")) : ""
+        if namespace == "" || metricName == "" { return Json { ok: true, options: [] } }
+        regRes := resolveRegion(params, homeRegion)
+        if !regRes.flag("ok") { return regRes }
+        lmRes := listMetrics(credsFor(creds, regRes.text("region")), http, namespace, metricName)
+        if !lmRes.flag("ok") { return lmRes }
+
+        sets := dict<Json>()
+        for m in lmRes.rows("metrics") {
+            dims := m.rows("dimensions")
+            enc := encodeDimensions(dims)
+            sets.put(enc, jsonValue(dims))
+        }
+        var opts: Json[] = []
+        if sets.has("") {
+            opts.push(Json {
+                id: "",
+                label: "No dimensions",
+                description: "The metric's overall series"
+            })
+            sets.remove("")
+        } else {
+            opts.push(Json {
+                id: "",
+                label: "No dimensions",
+                description: "Only for metrics published without dimensions"
+            })
+        }
+        keys := sorted(sets.keys(), (a: string, b: string) => compareLabels(a, b))
+        for k in keys {
+            dims := sets.getOr(k, jsonValue([])).list()
+            opts.push(Json { id: k, label: describeDimensions(dims) })
+        }
+        return Json { ok: true, options: slice(opts, 0, min(MAX_OPTIONS, opts.length)) }
+    }
+
+    return Json { ok: true, options: [] }
+}
+
+func datapointValue(dp: Json, stat: string, percentile: bool) Json {
+    if !percentile {
+        raw := dp.get(stat)
+        if raw.kind() == "number" && finite(raw.asNum()) { return raw }
+        if raw.kind() == "string" && trim(raw.asText()) != "" {
+            n := parseNumber(trim(raw.asText()))
+            if finite(n) { return jsonValue(n) }
+        }
+        return jsonValue(null)
+    }
+    ext := dp.get("ExtendedStatistics")
+    if ext.kind() != "object" { return jsonValue(null) }
+    for entry in ensureArray(ext.get("entry")) {
+        if entry.kind() != "object" { continue }
+        if entry.text("key") == stat {
+            v := entry.get("value")
+            if v.kind() == "number" && finite(v.asNum()) { return v }
+            n := parseNumber(trim(entry.text("value")))
+            if finite(n) { return jsonValue(n) }
+        }
+    }
+    return jsonValue(null)
+}
+
+export func runCloudWatchSource(creds: Json, http: HttpHostServices, params: Json, timeRange: Json) Json {
+    homeRegion := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    regRes := resolveRegion(params, homeRegion)
+    if !regRes.flag("ok") { return regRes }
+    region := regRes.text("region")
+
+    namespace := params.kind() == "object" ? trim(params.text("namespace")) : ""
+    metricName := params.kind() == "object" ? trim(params.text("metricName")) : ""
+    rawStat := params.kind() == "object" ? trim(params.text("stat")) : ""
+    stat := rawStat != "" ? rawStat : "Sum"
+
+    if namespace == "" { return Json { ok: false, error: "Pick a CloudWatch namespace." } }
+    if metricName == "" { return Json { ok: false, error: "Pick a CloudWatch metric." } }
+    percentile := includes(PERCENTILE_STATS, stat)
+    if !percentile && !includes(STANDARD_STATS, stat) {
+        return Json { ok: false, error: "\"" + stat + "\" is not a supported statistic." }
+    }
+
+    dimRes := decodeDimensions(params.kind() == "object" ? params.text("dimensions") : "")
+    if !dimRes.flag("ok") { return dimRes }
+    dimensions := dimRes.rows("dims")
+
+    fromDay := timeRange.text("from")
+    toDay := timeRange.text("to")
+    timezone := timeRange.text("timezone")
+    if !isBusinessMetricDay(fromDay) || !isBusinessMetricDay(toDay) || toDay < fromDay {
+        return Json { ok: false, error: "The import window must be two YYYY-MM-DD days, oldest first." }
+    }
+    if !isValidTimezone(timezone) {
+        return Json { ok: false, error: "Unknown timezone \"" + timezone + "\"." }
+    }
+
+    nowMs := now()
+    startMs := zonedDayStartMs(fromDay, timezone)
+    endMs := min(zonedDayStartMs(nextBusinessMetricDay(toDay), timezone), nowMs)
+    reqMaxRows := timeRange.num("maxRows")
+    maxRows := reqMaxRows > 0 ? min(reqMaxRows, DEFAULT_MAX_ROWS) : DEFAULT_MAX_ROWS
+    hourly := startMs >= nowMs - CW_HOURLY_RETENTION_DAYS * DAY_MS
+    period := hourly ? 3600 : 86400
+    chunkMs := CW_MAX_DATAPOINTS_PER_CALL * period * 1000
+    regional := credsFor(creds, region)
+
+    var points: Json[] = []
+    var calls = 0
+    var chunkStart = startMs
+    for chunkStart < endMs {
+        chunkEnd := min(chunkStart + chunkMs, endMs)
+        statRes := callGetMetricStatistics(
+            regional,
+            http,
+            namespace,
+            metricName,
+            dimensions,
+            isoFromMillis(chunkStart),
+            isoFromMillis(chunkEnd),
+            period,
+            stat,
+            percentile
+        )
+        if !statRes.flag("ok") { return statRes }
+        calls = calls + 1
+        for dp in statRes.rows("datapoints") {
+            if dp.kind() != "object" { continue }
+            stampMs := isoMillis(dp.text("Timestamp"))
+            valNode := datapointValue(dp, stat, percentile)
+            if !finite(stampMs) || valNode.kind() != "number" { continue }
+            if stampMs < startMs || stampMs >= endMs { continue }
+            points.push(Json {
+                date: dayInZone(stampMs, timezone),
+                value: valNode.asNum()
+            })
+            if points.length > maxRows {
+                return Json {
+                    ok: false,
+                    error: "CloudWatch returned more than " + maxRows + " datapoints. Import a shorter window."
+                }
+            }
+        }
+        chunkStart = chunkStart + chunkMs
+    }
+
+    ordered := sorted(points, (a: Json, b: Json) => compareLabels(a.text("date"), b.text("date")))
+    series := dimensions.length > 0 ?
+        namespace + " " + metricName + " (" + describeDimensions(dimensions) + ")" :
+        namespace + " " + metricName
+    unitWord := hourly ? "hourly" : "daily"
+    reqWord := calls == 1 ? "request" : "requests"
+    note := "Read " + ordered.length + " " + unitWord + " " + stat + " datapoints of " + series + " in " + region + " (" + calls + " " + reqWord + ")."
+    return Json {
+        ok: true,
+        result: Json {
+            points: ordered,
+            notes: [note]
+        }
+    }
+}

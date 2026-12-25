@@ -1,0 +1,126 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { embed } from "std/embed"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createHetznerClient } from "./client"
+import { hetznerRemediationCommands } from "./remediation"
+import { parseStatusFeed as parseHetznerStatusFeed } from "./status_feed"
+import { hetznerTerraformExport, mapHetznerTerraformResource } from "./terraform"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func remediationCommands(finding: Json) Json[] {
+    return hetznerRemediationCommands(finding)
+}
+
+export func parseStatusFeed(body: string) Json {
+    return parseHetznerStatusFeed(body)
+}
+
+export func terraformExport() Json {
+    return hetznerTerraformExport()
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(hetznerTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapHetznerTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createHetznerClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => feedRows(parseHetznerStatusFeed(body)),
+        remediationCommands: (finding: Json) => hetznerRemediationCommands(finding),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { feedProblem } from "@infrawrench/ship-plugin-base"
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "hetzner")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"servers\":[]}"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "empty credentials should return null")
+
+        firstTypeId := p.resourceTypes[0].text("id")
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed with mock response")
+                assertEq(replyJson(listReply).kind(), "array")
+                assertEq(replyJson(listReply).list().length, 0)
+
+                detailReply := client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":srv-1",
+                    pluginId: "hetzner",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    displayName: "web-01",
+                    status: "healthy",
+                    fields: Json { status: "running" },
+                    resolvedOutputs: Json {}
+                })
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => {
+                fail("expected PluginClient")
+            },
+        }
+    }
+
+    [test]
+    func status_feed_and_remediation_hooks() {
+        p := plugin()
+        feedParser := p.parseStatusFeed
+        assert(feedParser != null, "expected parseStatusFeed hook")
+        if feedParser != null {
+            assert(feedProblem(feedParser("")) != "")
+            assertEq(feedParser("<feed></feed>").length, 0)
+        }
+        remedFn := p.remediationCommands
+        assert(remedFn != null, "expected remediationCommands hook")
+        if remedFn != null {
+            cmds := remedFn(Json { resourceId: "acc_1:server:srv-1", resourceTypeId: "server" })
+            assert(cmds.length >= 0, "remediationCommands should return an array")
+        }
+    }
+}

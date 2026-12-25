@@ -1,0 +1,512 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join } from "std/str"
+import { floor, round, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { dict, includes, sorted } from "std/collections"
+
+func dayMs() number { return 86400000 }
+
+export func agentLanguages() Json[] {
+    return [
+        Json { id: "en", label: "English" },
+        Json { id: "es", label: "Spanish" },
+        Json { id: "fr", label: "French" },
+        Json { id: "de", label: "German" },
+        Json { id: "it", label: "Italian" },
+        Json { id: "pt", label: "Portuguese" },
+        Json { id: "pl", label: "Polish" },
+        Json { id: "nl", label: "Dutch" },
+        Json { id: "sv", label: "Swedish" },
+        Json { id: "da", label: "Danish" },
+        Json { id: "fi", label: "Finnish" },
+        Json { id: "no", label: "Norwegian" },
+        Json { id: "cs", label: "Czech" },
+        Json { id: "sk", label: "Slovak" },
+        Json { id: "hu", label: "Hungarian" },
+        Json { id: "ro", label: "Romanian" },
+        Json { id: "bg", label: "Bulgarian" },
+        Json { id: "hr", label: "Croatian" },
+        Json { id: "el", label: "Greek" },
+        Json { id: "tr", label: "Turkish" },
+        Json { id: "ru", label: "Russian" },
+        Json { id: "uk", label: "Ukrainian" },
+        Json { id: "ar", label: "Arabic" },
+        Json { id: "hi", label: "Hindi" },
+        Json { id: "ta", label: "Tamil" },
+        Json { id: "id", label: "Indonesian" },
+        Json { id: "ms", label: "Malay" },
+        Json { id: "fil", label: "Filipino" },
+        Json { id: "vi", label: "Vietnamese" },
+        Json { id: "ja", label: "Japanese" },
+        Json { id: "ko", label: "Korean" },
+        Json { id: "zh", label: "Chinese" }
+    ]
+}
+
+func unixToIso(val: Json) string {
+    if val.kind() != "number" { return "" }
+    n := val.asNum()
+    if !finite(n) || n == 0 { return "" }
+    return isoFromMillis(n * 1000)
+}
+
+func formatDuration(seconds: number) string {
+    if seconds < 60 { return "" + round(seconds) + "s" }
+    minutes := floor(seconds / 60)
+    rest := round(seconds % 60)
+    return "" + minutes + "m " + rest + "s"
+}
+
+export func parseTags(raw: string) string[] {
+    var out: string[] = []
+    if raw == "" { return out }
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" && !includes(out, t) {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+export func mapAgent(summary: Json, detail: Json, accountId: string) Json {
+    hasDetail := detail.kind() == "object"
+    hasSummary := summary.kind() == "object"
+    agentId := hasDetail && detail.text("agent_id") != "" ? detail.text("agent_id") : (hasSummary ? summary.text("agent_id") : "")
+    name := hasDetail && detail.text("name") != "" ? detail.text("name") : (hasSummary && summary.text("name") != "" ? summary.text("name") : agentId)
+
+    convCfg := hasDetail ? detail.get("conversation_config") : jsonValue(null)
+    agentCfg := convCfg.kind() == "object" ? convCfg.get("agent") : jsonValue(null)
+    ttsCfg := convCfg.kind() == "object" ? convCfg.get("tts") : jsonValue(null)
+
+    voiceId := ttsCfg.kind() == "object" && ttsCfg.text("voice_id") != "" ? ttsCfg.text("voice_id") : (hasSummary ? summary.text("voice_id") : "")
+    tagList := hasDetail && detail.get("tags").kind() == "array" ? detail.rows("tags") : (hasSummary ? summary.rows("tags") : [])
+    var tags: string[] = []
+    for t in tagList { tags.push(t.asText()) }
+
+    access := hasDetail && detail.get("access_info").kind() == "object" ? detail.get("access_info") : (hasSummary ? summary.get("access_info") : jsonValue(null))
+    meta := hasDetail ? detail.get("metadata") : jsonValue(null)
+    createdUnix := meta.kind() == "object" && meta.get("created_at_unix_secs").kind() == "number" ? meta.get("created_at_unix_secs") : (hasSummary ? summary.get("created_at_unix_secs") : jsonValue(null))
+    createdIso := unixToIso(createdUnix)
+    createdAt := createdIso != "" ? createdIso : isoFromMillis(now())
+    updatedIso := meta.kind() == "object" ? unixToIso(meta.get("updated_at_unix_secs")) : ""
+    updatedAt := updatedIso != "" ? updatedIso : createdAt
+    lastCall := hasSummary ? unixToIso(summary.get("last_call_time_unix_secs")) : ""
+
+    var phones: string[] = []
+    if hasDetail {
+        for ph in detail.rows("phone_numbers") {
+            pnum := ph.text("phone_number")
+            if pnum != "" { phones.push(pnum) }
+        }
+    }
+
+    var fields = Json {
+        name,
+        agentId,
+        tags: join(tags, ", "),
+        archived: hasSummary && summary.flag("archived"),
+        createdAt
+    }
+    if agentCfg.kind() == "object" {
+        if agentCfg.text("language") != "" { fields = fields.set("language", jsonValue(agentCfg.text("language"))) }
+        if agentCfg.get("first_message").present() { fields = fields.set("firstMessage", jsonValue(agentCfg.text("first_message"))) }
+        promptObj := agentCfg.get("prompt")
+        if promptObj.kind() == "object" {
+            if promptObj.get("prompt").present() { fields = fields.set("systemPrompt", jsonValue(promptObj.text("prompt"))) }
+            if promptObj.text("llm") != "" { fields = fields.set("llm", jsonValue(promptObj.text("llm"))) }
+            if promptObj.get("temperature").kind() == "number" {
+                fields = fields.set("temperature", promptObj.get("temperature"))
+            }
+        }
+    }
+    if voiceId != "" { fields = fields.set("voiceId", jsonValue(voiceId)) }
+    if ttsCfg.kind() == "object" && ttsCfg.text("model_id") != "" {
+        fields = fields.set("ttsModelId", jsonValue(ttsCfg.text("model_id")))
+    }
+    if phones.length > 0 { fields = fields.set("phoneNumbers", jsonValue(join(phones, ", "))) }
+    if access.kind() == "object" {
+        creator := access.text("creator_name") != "" ? access.text("creator_name") : access.text("creator_email")
+        if creator != "" { fields = fields.set("creator", jsonValue(creator)) }
+    }
+    if lastCall != "" { fields = fields.set("lastCallAt", jsonValue(lastCall)) }
+
+    return Json {
+        id: accountId + ":agent:" + agentId,
+        pluginId: "elevenlabs",
+        resourceTypeId: "agent",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json { agentId, voiceId },
+        secretStates: [],
+        externalId: agentId,
+        createdAt,
+        updatedAt
+    }
+}
+
+export func mapPhoneNumber(phone: Json, accountId: string) Json {
+    timestamp := isoFromMillis(now())
+    pid := phone.text("phone_number_id")
+    numStr := phone.text("phone_number") != "" ? phone.text("phone_number") : pid
+    label := phone.text("label")
+    var fields = Json {
+        phoneNumber: numStr,
+        label,
+        phoneNumberId: pid
+    }
+    if phone.text("provider") != "" { fields = fields.set("provider", jsonValue(phone.text("provider"))) }
+    assigned := phone.get("assigned_agent")
+    if assigned.kind() == "object" {
+        if assigned.text("agent_id") != "" { fields = fields.set("agentId", jsonValue(assigned.text("agent_id"))) }
+        if assigned.text("agent_name") != "" { fields = fields.set("agentName", jsonValue(assigned.text("agent_name"))) }
+    }
+    return Json {
+        id: accountId + ":phone-number:" + pid,
+        pluginId: "elevenlabs",
+        resourceTypeId: "phone-number",
+        accountId,
+        displayName: label != "" ? label + " (" + numStr + ")" : numStr,
+        fields,
+        resolvedOutputs: Json {
+            phoneNumber: numStr,
+            phoneNumberId: pid
+        },
+        secretStates: [],
+        externalId: pid,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func mapKnowledgeBaseDocument(doc: Json, accountId: string) Json {
+    meta := doc.get("metadata")
+    createdIso := meta.kind() == "object" ? unixToIso(meta.get("created_at_unix_secs")) : ""
+    createdAt := createdIso != "" ? createdIso : isoFromMillis(now())
+    updatedIso := meta.kind() == "object" ? unixToIso(meta.get("last_updated_at_unix_secs")) : ""
+    updatedAt := updatedIso != "" ? updatedIso : createdAt
+    docId := doc.text("id")
+    name := doc.text("name") != "" ? doc.text("name") : docId
+    var fields = Json {
+        name,
+        documentId: docId,
+        dependentAgents: doc.rows("dependent_agents").length,
+        createdAt,
+        updatedAt
+    }
+    if doc.text("type") != "" { fields = fields.set("type", jsonValue(doc.text("type"))) }
+    if meta.kind() == "object" && meta.get("size_bytes").kind() == "number" {
+        fields = fields.set("sizeBytes", meta.get("size_bytes"))
+    }
+    return Json {
+        id: accountId + ":knowledge-base-document:" + docId,
+        pluginId: "elevenlabs",
+        resourceTypeId: "knowledge-base-document",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json { documentId: docId },
+        secretStates: [],
+        externalId: docId,
+        createdAt,
+        updatedAt
+    }
+}
+
+export func conversationSeries(windowObj: Json, startMs: number, endMs: number) Json[] {
+    items := windowObj.rows("items")
+    complete := windowObj.flag("complete")
+    firstDay := floor(startMs / dayMs()) * dayMs()
+    var dayList: number[] = []
+    seenDays := dict<bool>()
+    counts := dict<number>()
+    successes := dict<number>()
+    secondsMap := dict<number>()
+
+    var day = firstDay
+    for day <= endMs {
+        dk := "" + day
+        seenDays.put(dk, true)
+        dayList.push(day)
+        day = day + dayMs()
+    }
+
+    var hasOldest = false
+    var oldestRead = 0
+    for conv in items {
+        startedMs := conv.num("start_time_unix_secs") * 1000
+        if startedMs < startMs || startedMs > endMs { continue }
+        if !hasOldest || startedMs < oldestRead {
+            oldestRead = startedMs
+            hasOldest = true
+        }
+        d := floor(startedMs / dayMs()) * dayMs()
+        dk := "" + d
+        if !seenDays.has(dk) {
+            seenDays.put(dk, true)
+            dayList.push(d)
+        }
+        counts.put(dk, counts.getOr(dk, 0) + 1)
+        if conv.text("call_successful") == "success" {
+            successes.put(dk, successes.getOr(dk, 0) + 1)
+        }
+        dur := conv.get("call_duration_secs").kind() == "number" ? conv.num("call_duration_secs") : 0
+        secondsMap.put(dk, secondsMap.getOr(dk, 0) + dur)
+    }
+
+    oldestReadDay := hasOldest ? floor(oldestRead / dayMs()) * dayMs() : 0
+    var keptDays: number[] = []
+    for d in dayList {
+        if complete || !hasOldest || d > oldestReadDay {
+            keptDays.push(d)
+        }
+    }
+    orderedDays := sorted(keptDays, (a: number, b: number) => a - b)
+
+    var countPts: Json[] = []
+    var succPts: Json[] = []
+    var avgPts: Json[] = []
+    var talkPts: Json[] = []
+    for d in orderedDays {
+        dk := "" + d
+        c := counts.getOr(dk, 0)
+        s := successes.getOr(dk, 0)
+        secs := secondsMap.getOr(dk, 0)
+        avgVal := c > 0 ? parseNumber(fixed(secs / c, 1)) : 0
+        talkVal := parseNumber(fixed(secs / 60, 2))
+        countPts.push(Json { timestamp: d, value: c })
+        succPts.push(Json { timestamp: d, value: s })
+        avgPts.push(Json { timestamp: d, value: finite(avgVal) ? avgVal : 0 })
+        talkPts.push(Json { timestamp: d, value: finite(talkVal) ? talkVal : 0 })
+    }
+
+    return [
+        Json { label: "Conversations", unit: "count", points: countPts },
+        Json { label: "Successful Conversations", unit: "count", points: succPts },
+        Json { label: "Average Call Duration", unit: "seconds", points: avgPts },
+        Json { label: "Talk Time", unit: "minutes", points: talkPts }
+    ]
+}
+
+export func conversationStats(windowObj: Json) Json[] {
+    items := windowObj.rows("items")
+    complete := windowObj.flag("complete")
+    total := items.length
+    floorSign := complete ? "" : "+"
+    averagedOver := complete ? "" : " (newest " + total + ")"
+
+    var judgedCount = 0
+    var successCount = 0
+    var totalSeconds = 0
+    for c in items {
+        cs := c.text("call_successful")
+        if cs == "success" || cs == "failure" {
+            judgedCount = judgedCount + 1
+            if cs == "success" { successCount = successCount + 1 }
+        }
+        if c.get("call_duration_secs").kind() == "number" {
+            totalSeconds = totalSeconds + c.num("call_duration_secs")
+        }
+    }
+
+    var stats: Json[] = [
+        Json { label: "Conversations (7 d)", value: "" + total + floorSign }
+    ]
+    if judgedCount > 0 {
+        rate := successCount / judgedCount
+        variant := rate >= 0.8 ? "status-healthy" : (rate >= 0.5 ? "status-degraded" : "status-error")
+        stats.push(Json {
+            label: "Success Rate" + (averagedOver != "" ? averagedOver : " (7 d)"),
+            value: "" + round(rate * 100) + "%",
+            variant
+        })
+    }
+    if total > 0 {
+        stats.push(Json { label: "Avg Duration" + averagedOver, value: formatDuration(totalSeconds / total) })
+        stats.push(Json { label: "Talk Time (7 d)", value: formatDuration(totalSeconds) + floorSign })
+    }
+    return stats
+}
+
+func kv(key: string, value: string, copyable: bool) Json {
+    var item = Json { key, value }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+export func renderAgentDetail(resource: Json) Json {
+    f := resource.get("fields")
+    archived := f.flag("archived")
+    name := f.text("name") != "" ? f.text("name") : resource.text("displayName")
+
+    var agentItems: Json[] = [
+        kv("Name", name, false),
+        kv("Agent ID", f.text("agentId"), true)
+    ]
+    if f.text("language") != "" { agentItems.push(kv("Language", f.text("language"), false)) }
+    if f.text("tags") != "" { agentItems.push(kv("Tags", f.text("tags"), false)) }
+    if f.text("creator") != "" { agentItems.push(kv("Created By", f.text("creator"), false)) }
+    if f.text("createdAt") != "" { agentItems.push(kv("Created", f.text("createdAt"), false)) }
+    if f.text("lastCallAt") != "" { agentItems.push(kv("Last Call", f.text("lastCallAt"), false)) }
+    if f.text("phoneNumbers") != "" { agentItems.push(kv("Phone Numbers", f.text("phoneNumbers"), false)) }
+
+    voiceId := f.text("voiceId")
+    var voiceItems: Json[] = [
+        kv("Voice ID", voiceId != "" ? voiceId : "Default", voiceId != ""),
+        kv("TTS Model", f.text("ttsModelId") != "" ? f.text("ttsModelId") : "Default", false),
+        kv("LLM", f.text("llm") != "" ? f.text("llm") : "Default", false)
+    ]
+    if f.get("temperature").present() {
+        voiceItems.push(kv("Temperature", f.text("temperature"), false))
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Agent",
+            children: [Json { kind: "key-value-list", items: agentItems }]
+        },
+        Json {
+            kind: "section",
+            title: "Voice and Model",
+            children: [Json { kind: "key-value-list", items: voiceItems }]
+        }
+    ]
+
+    if f.text("firstMessage") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "First Message",
+            children: [Json { kind: "text", content: f.text("firstMessage") }]
+        })
+    }
+    if f.text("systemPrompt") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "System Prompt",
+            children: [Json { kind: "text", content: f.text("systemPrompt"), variant: "mono" }]
+        })
+    }
+
+    rawConvs := resource.get("resolvedOutputs").text("__conversations__")
+    parsedConvs := rawConvs != "" ? readJson(rawConvs) : jsonValue([])
+    convs := parsedConvs.kind() == "array" ? parsedConvs.list() : []
+    if convs.length > 0 {
+        var rows: Json[] = []
+        for c in convs {
+            startedIso := unixToIso(c.get("start_time_unix_secs"))
+            title := c.text("call_summary_title") != "" ? c.text("call_summary_title") : c.text("conversation_id")
+            durStr := c.get("call_duration_secs").kind() == "number" ? formatDuration(c.num("call_duration_secs")) : "-"
+            msgStr := c.get("message_count").present() ? c.text("message_count") : "-"
+            resStr := c.text("call_successful") != "" ? c.text("call_successful") : (c.text("status") != "" ? c.text("status") : "-")
+            rows.push(Json {
+                cells: Json {
+                    started: startedIso != "" ? startedIso : "-",
+                    title,
+                    duration: durStr,
+                    messages: msgStr,
+                    result: resStr
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Recent Conversations",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "started", label: "Started", mono: true },
+                        Json { key: "title", label: "Summary", width: "wide" },
+                        Json { key: "duration", label: "Duration", width: "narrow" },
+                        Json { key: "messages", label: "Messages", width: "narrow" },
+                        Json { key: "result", label: "Result", width: "narrow" }
+                    ],
+                    rows
+                }
+            ]
+        })
+    }
+
+    lang := f.text("language") != "" ? f.text("language") : "en"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "ElevenLabs Agent · " + lang,
+        status: Json {
+            kind: "status-dot",
+            status: archived ? "info" : "healthy",
+            label: archived ? "Archived" : "Active"
+        },
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }],
+        metricsCapability: Json { defaultTimeRangeMs: 30 * dayMs() }
+    }
+}
+
+export func renderPhoneNumberDetail(resource: Json) Json {
+    f := resource.get("fields")
+    assigned := f.text("agentId") != ""
+    var items: Json[] = [kv("Number", f.text("phoneNumber"), true)]
+    if f.text("label") != "" { items.push(kv("Label", f.text("label"), false)) }
+    items.push(kv("Phone Number ID", f.text("phoneNumberId"), true))
+    if f.text("provider") != "" { items.push(kv("Provider", f.text("provider"), false)) }
+    agentDisplay := f.text("agentName") != "" ? f.text("agentName") : (f.text("agentId") != "" ? f.text("agentId") : "None")
+    items.push(kv("Agent", agentDisplay, false))
+
+    prov := f.text("provider") != "" ? f.text("provider") : "unknown provider"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Phone Number · " + prov,
+        status: Json {
+            kind: "status-dot",
+            status: assigned ? "healthy" : "info",
+            label: assigned ? "Assigned" : "Unassigned"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Phone Number",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+export func renderKnowledgeBaseDocumentDetail(resource: Json) Json {
+    f := resource.get("fields")
+    size := f.num("sizeBytes")
+    dependents := f.num("dependentAgents")
+    name := f.text("name") != "" ? f.text("name") : resource.text("displayName")
+
+    var items: Json[] = [
+        kv("Name", name, false),
+        kv("Document ID", f.text("documentId"), true)
+    ]
+    if f.text("type") != "" { items.push(kv("Type", f.text("type"), false)) }
+    if size > 0 { items.push(kv("Size", fixed(size / 1024, 1) + " KB", false)) }
+    items.push(kv("Dependent Agents", "" + dependents, false))
+    if f.text("createdAt") != "" { items.push(kv("Created", f.text("createdAt"), false)) }
+    if f.text("updatedAt") != "" { items.push(kv("Updated", f.text("updatedAt"), false)) }
+
+    docType := f.text("type") != "" ? f.text("type") : "document"
+    statusLabel := dependents > 0 ? "Used by " + dependents + " agent" + (dependents == 1 ? "" : "s") : "Unused"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Knowledge Base · " + docType,
+        status: Json {
+            kind: "status-dot",
+            status: dependents > 0 ? "healthy" : "info",
+            label: statusLabel
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Document",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}

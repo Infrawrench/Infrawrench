@@ -83,3 +83,42 @@ export function niceAxis(min: number, max: number, targetTicks = 5): AxisScale {
   }
   return { domain: [round(bottom, snugStep), round(top, step)], ticks };
 }
+
+export interface RowsExtentOptions {
+  /** Keys drawn as one stack: their positive and negative parts sum per row. */
+  stackedKeys?: readonly string[];
+  /** Keys drawn independently: unstacked bars, lines, non-stacked areas. */
+  keys?: readonly string[];
+}
+
+/**
+ * Min/max of the values actually plotted from recharts rows, accounting for
+ * stacking (recharts stacks positives and negatives separately). Non-numeric
+ * and null cells (gaps in a comparison or forecast series) are skipped.
+ */
+export function rowsExtent(
+  rows: ReadonlyArray<Record<string, unknown>>,
+  { stackedKeys = [], keys = [] }: RowsExtentOptions = {},
+): { min: number; max: number } {
+  let min = 0;
+  let max = 0;
+  for (const row of rows) {
+    let positives = 0;
+    let negatives = 0;
+    for (const key of stackedKeys) {
+      const value = row[key];
+      if (typeof value !== "number" || !Number.isFinite(value)) continue;
+      if (value >= 0) positives += value;
+      else negatives += value;
+    }
+    if (positives > max) max = positives;
+    if (negatives < min) min = negatives;
+    for (const key of keys) {
+      const value = row[key];
+      if (typeof value !== "number" || !Number.isFinite(value)) continue;
+      if (value > max) max = value;
+      if (value < min) min = value;
+    }
+  }
+  return { min, max };
+}

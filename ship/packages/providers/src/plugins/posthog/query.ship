@@ -1,0 +1,97 @@
+import { replace, join } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { now, isoMillis } from "std/time"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { posthogPost } from "./api"
+
+export func metricsWindowMs() number {
+    return 24 * 60 * 60 * 1000
+}
+
+export func runHogQL(cfg: Json, httpService: HttpHostServices, projectId: string, query: string) Json {
+    res := posthogPost(cfg, httpService, "/api/projects/" + pathEncode(projectId) + "/query/", Json {}, Json {
+        query: Json { kind: "HogQLQuery", query },
+        name: "infrawrench"
+    })
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), columns: [], rows: [], error: res.text("error") }
+    }
+    body := res.get("body")
+    errText := body.text("error")
+    if errText != "" {
+        return Json { ok: false, status: 400, columns: [], rows: [], error: "HogQL error: " + errText }
+    }
+    return Json {
+        ok: true,
+        columns: body.rows("columns"),
+        rows: body.rows("results")
+    }
+}
+
+export func hogqlString(value: string) string {
+    escaped := replace(replace(value, "\\", "\\\\"), "'", "\\'")
+    return "'" + escaped + "'"
+}
+
+export func bucketFor(windowMs: number) string {
+    return windowMs <= 7 * 24 * 3600000 ? "toStartOfHour" : "toStartOfDay"
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" {
+        startMs := timeRange.num("startMs")
+        endMs := timeRange.num("endMs")
+        if endMs > startMs {
+            return Json { startMs, endMs }
+        }
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+func jsonToFiniteNumber(v: Json) Json {
+    if v.kind() == "number" {
+        n := v.asNum()
+        return finite(n) ? Json { ok: true, value: n } : Json { ok: false, value: 0 }
+    }
+    if v.kind() == "string" {
+        n := parseNumber(v.asText())
+        return finite(n) ? Json { ok: true, value: n } : Json { ok: false, value: 0 }
+    }
+    return Json { ok: false, value: 0 }
+}
+
+export func eventSeries(cfg: Json, httpService: HttpHostServices, projectId: string, timeRange: Json, label: string, extraWhere: string) Json {
+    startMs := timeRange.num("startMs")
+    endMs := timeRange.num("endMs")
+    bucket := bucketFor(endMs - startMs)
+    var parts: string[] = [
+        "SELECT " + bucket + "(timestamp) AS t, count() AS c FROM events",
+        "WHERE timestamp >= fromUnixTimestamp(" + floor(startMs / 1000) + ")",
+        "AND timestamp < fromUnixTimestamp(" + floor(endMs / 1000) + ")"
+    ]
+    if extraWhere != "" {
+        parts.push("AND " + extraWhere)
+    }
+    parts.push("GROUP BY t ORDER BY t")
+    query := join(parts, " ")
+    qRes := runHogQL(cfg, httpService, projectId, query)
+    if !qRes.flag("ok") {
+        return Json { ok: false, series: [], error: qRes.text("error") }
+    }
+    var points: Json[] = []
+    for row in qRes.rows("rows") {
+        cols := row.list()
+        if cols.length < 2 { continue }
+        tMs := isoMillis(cols[0].asText())
+        valParsed := jsonToFiniteNumber(cols[1])
+        if finite(tMs) && valParsed.flag("ok") {
+            points.push(Json { timestamp: tMs, value: valParsed.num("value") })
+        }
+    }
+    return Json {
+        ok: true,
+        series: [Json { label, unit: "count", points }]
+    }
+}

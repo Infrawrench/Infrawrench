@@ -1,0 +1,308 @@
+import { SqlDb, sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { Dict, dict } from "std/collections"
+import { numberText } from "std/intl"
+import { abs, ceil, fixed, round } from "std/math"
+import { substring } from "std/str"
+import { isoFromMillis } from "std/time"
+import { sha256, uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { getDomainRecord } from "./store"
+import { dayOf, dayPlus, daySpan } from "./ranges"
+import { wholeOrg } from "./cost_rows"
+import { convertRows, currencySettings, noBook, openBook } from "./currency"
+import { unitCostsOf } from "./unit_costs"
+import { perText, unitCostText } from "./efficiency_alerts"
+import { perDollar } from "./anomalies"
+import { shortMoney } from "./alert_windows"
+import { Alert, Recipients, appUrl, reached, recipientsOf, routeAlert } from "./deliver"
+import { loadEfficiencySettings, matchedCosts } from "./domains/wave3_costs_core"
+
+// What one customer, or one of anything a business counts, costs: a word when
+// that went up, and when it passed a limit somebody set. A day nobody counted
+// is left out of both sides. Its spend over no customers would look like a rise.
+
+const EVERY_MS = 3600000
+const MOST_METRICS = 50
+const RISE_QUIET_DAYS = 14
+const LIMIT_QUIET_DAYS = 7
+const LIMIT_DAYS = 7
+
+lastLook := dict<number>()
+
+func warn(problem: string) { eprintln("[unit-cost-alerts] " + problem) }
+
+// Whether this was already said in the last days. Only what reached somebody
+// counts, and what was held back does not make the silence longer.
+func lately(db: SqlDb, table: string, where: string, args: Json[], last: string, days: number) bool {
+    args.push(jsonValue(dayPlus(last, -days)))
+    args.push(jsonValue(last))
+    rows := rowsOrLog(db, "[unit-cost-alerts]", "SELECT count(*) AS n FROM " + table + " WHERE " + where + " AND notified_at IS NOT NULL AND window_to >= $" + (args.length - 1) + " AND window_to < $" + args.length, args)
+    return rows.length == 0 || rows[0].num("n") > 0
+}
+
+func tell(services: ApiServices, alert: Alert, people: Recipients, reason: string, table: string, eventId: string) {
+    if !reached(routeAlert(services, alert, people, reason, false)) { return }
+    match sqlExec(services.db, "UPDATE " + table + " SET notified_at = $2 WHERE id = $1", [jsonValue(eventId), jsonValue(isoFromMillis(currentMillis(services)))]) {
+        ok(_) => {},
+        err(e) => { warn(e.message) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// It went up
+// ---------------------------------------------------------------------------
+
+struct Side {
+    cost: number
+    counted: number
+    days: number
+}
+
+func sideOf(first: string, last: string, costs: Dict<number>, values: Dict<number>) Side {
+    out := Side { cost: 0, counted: 0, days: 0 }
+    var day = first
+    for day <= last {
+        value := values.getOr(day, 0)
+        if value > 0 {
+            out.cost = out.cost + costs.getOr(day, 0)
+            out.counted = out.counted + value
+            out.days = out.days + 1
+        }
+        day = dayPlus(day, 1)
+    }
+    return out
+}
+
+// By how many percent one of them got dearer, or 0 when it did not, by too
+// little, or when either side is mostly days nobody counted.
+func rise(before: Side, now: Side, settings: Json, floor: number) number {
+    enough := settings.num("unitCostMinReportedDays")
+    if now.days == 0 || before.days == 0 || now.days < enough || before.days < enough || before.cost <= 0 || now.cost < floor { return 0 }
+    was := before.cost / before.counted
+    percent := (now.cost / now.counted - was) / was * 100
+    return percent > 0 && percent >= settings.num("unitCostThresholdPercent") ? percent : 0
+}
+
+func each(value: number, currency: string) string {
+    digits := abs(value) >= 1 ? 2 : (abs(value) >= 0.01 ? 4 : 6)
+    shown := numberText(value, "en-US", currency, 2, digits)
+    return shown != "" ? shown : fixed(value, digits) + " " + currency
+}
+
+func plain(value: number) string { return numberText(value, "en-US", "", 0, 3) }
+
+func riseText(metric: Json, before: Side, now: Side, percent: number, currency: string) string {
+    unit := metric.text("unit") != "" ? metric.text("unit") : "unit"
+    spent := now.cost > before.cost ? "spend rose too" : (now.cost < before.cost ? "even though spend fell" : "on flat spend")
+    return "infrawrench unit-cost regression: cost per " + unit + " on \"" + metric.text("name") + "\" rose " + percent + "%: " + each(before.cost / before.counted, currency) + " → " + each(now.cost / now.counted, currency) + ", comparing " + now.days + " reported days to " + before.days + " in the prior window. Spend was " + shortMoney(now.cost, currency) + " against " + shortMoney(before.cost, currency) + " (" + spent + "), on " + plain(now.counted) + " " + unit + "s against " + plain(before.counted) + ". Check what changed in this metric's cost scope before volume explains it away."
+}
+
+struct Daily { spent: Dict<number> }
+
+func watchRise(services: ApiServices, orgId: string, metric: Json, settings: Json, money: Json, last: string) string {
+    db := services.db
+    id := metric.text("id")
+    first := dayPlus(last, 1 - settings.num("unitCostWindowDays"))
+    beforeLast := dayPlus(first, -1)
+    beforeFirst := dayPlus(beforeLast, 1 - settings.num("unitCostWindowDays"))
+    values := dict<number>()
+    for v in rowsOrLog(db, "[unit-cost-alerts]", "SELECT CAST(day AS TEXT) AS day, SUM(value) AS value FROM business_metric_values WHERE metric_id = $1 AND day >= $2 AND day <= $3 GROUP BY day", [jsonValue(id), jsonValue(beforeFirst), jsonValue(last)]) { values.put(substring(v.text("day"), 0, 10), v.num("value")) }
+    if values.size() == 0 { return "" }
+    // A saved filter that is gone must not widen this to everything.
+    costs := matchedCosts(wholeOrg(db, orgId), Json { filters: metric.get("costScope"), savedFilterId: metric.text("savedFilterId") }, beforeFirst, last)
+    if costs.problem != "" { return costs.problem }
+    shown := money.text("displayCurrency")
+    rows := convertRows(shown != "" ? openBook(db, orgId, money, dayPlus(beforeFirst, -7), last) : noBook(), costs.rows, shown, (day: string) => day).rows
+    byCode := dict<Daily>()
+    for row in rows {
+        if !byCode.has(row.text("currency")) { byCode.put(row.text("currency"), Daily { spent: dict<number>() }) }
+        days := byCode.getOr(row.text("currency"), Daily { spent: dict<number>() }).spent
+        days.put(row.text("date"), days.getOr(row.text("date"), 0) + row.num("amount"))
+    }
+    for currency in byCode.keys() {
+        days := byCode.getOr(currency, Daily { spent: dict<number>() }).spent
+        before := sideOf(beforeFirst, beforeLast, days, values)
+        now := sideOf(first, last, days, values)
+        exact := rise(before, now, settings, settings.num("unitCostMinSpendCents") / 100 * perDollar(currency))
+        if exact == 0 { continue }
+        percent := round(exact)
+        eventId := uuid()
+        won := findRow(
+            db,
+            "INSERT INTO unit_cost_regression_events (id, organization_id, metric_id, currency, window_from, window_to, previous_from, previous_to, previous_unit_cost, current_unit_cost, change_percent, current_spend, previous_metric_value, current_metric_value, previous_reported_days, current_reported_days, fired_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) ON CONFLICT DO NOTHING RETURNING id",
+            [
+                jsonValue(eventId), jsonValue(orgId), jsonValue(id), jsonValue(currency), jsonValue(first), jsonValue(last), jsonValue(beforeFirst), jsonValue(beforeLast), jsonValue(before.cost / before.counted), jsonValue(now.cost / now.counted),
+                jsonValue(percent), jsonValue(now.cost), jsonValue(before.counted), jsonValue(now.counted), jsonValue(before.days), jsonValue(now.days), jsonValue(isoFromMillis(currentMillis(services)))
+            ]
+        )
+        if won.problem != "" { return won.problem }
+        if !won.row.present() || lately(db, "unit_cost_regression_events", "metric_id = $1 AND currency = $2", [jsonValue(id), jsonValue(currency)], last, RISE_QUIET_DAYS) { continue }
+        tell(services, Alert {
+            orgId, trigger: "unitCostRegressionAlerts", severity: "warning", title: "Unit cost up " + percent + "%: " + metric.text("name"), body: riseText(metric, before, now, percent, currency),
+            context: first + "–" + last + " vs " + beforeFirst + "–" + beforeLast, url: appUrl(services, "/org/" + orgId + "/costs"),
+            pushData: Json { type: "unit_cost_regression", orgId, metricId: id, windowTo: last, currency },
+            // The size of what got dearer. What one costs is often less than a cent.
+            facts: Json { amountCents: round(now.cost * 100), currency, key: metric.text("key") }
+        }, recipientsOf(settings.get("emailRecipients")), "you are on the recipient list for unit-cost regression alerts", "unit_cost_regression_events", eventId)
+    }
+    return ""
+}
+
+// ---------------------------------------------------------------------------
+// It passed a limit
+// ---------------------------------------------------------------------------
+
+struct Passed {
+    currency: string
+    label: string
+    observed: number
+    spent: number
+}
+
+func scaleOf(limit: Json) number { return limit.num("scale") > 0 ? limit.num("scale") : 1 }
+
+func daysOf(limit: Json) number { return limit.num("windowDays") > 0 ? limit.num("windowDays") : LIMIT_DAYS }
+
+// Limits have no id. One that is edited is a new one, and may fire at once.
+// Spelled as before the move here, so nobody is told the same thing twice.
+func limitKey(limit: Json) string {
+    said := jsonValue([limit.get("mode"), limit.get("direction"), limit.get("value"), limit.get("scale").present() ? limit.get("scale") : jsonValue(null), jsonValue(limit.text("groupByLabel")), jsonValue(daysOf(limit))]).encode()
+    return substring(sha256(said), 0, 16)
+}
+
+func passedBy(limit: Json, series: Json[]) Passed[] {
+    var out: Passed[] = []
+    for s in series {
+        // "Other" stands for different labels every day.
+        if s.get("label").flag("other") || !s.get("overallValue").present() { continue }
+        var counted = 0
+        for p in s.rows("points") { if p.get("value").present() { counted = counted + p.num("reportedDays") } }
+        if counted < ceil(daysOf(limit) / 2) { continue }
+        observed := limit.text("mode") == "margin" ? round(s.num("overallValue") * 10000) / 100 : s.num("overallValue")
+        if limit.text("direction") == "above" ? observed > limit.num("value") : observed < limit.num("value") { out.push(Passed { currency: s.text("currency"), label: s.get("label").text("value"), observed, spent: s.num("overallCost") }) }
+    }
+    return out
+}
+
+func limitText(limit: Json, metric: Json) string {
+    per := " over " + daysOf(limit) + " days" + (limit.text("groupByLabel") != "" ? ", per " + limit.text("groupByLabel") : "")
+    bar := limit.text("direction") + " " + limit.get("value").encode()
+    if limit.text("mode") == "margin" { return "Margin " + bar + "%" + per }
+    return "Cost per " + perText(scaleOf(limit)) + (metric.text("unit") != "" ? metric.text("unit") : "unit") + " " + bar + (metric.text("currency") != "" ? " " + metric.text("currency") : "") + per
+}
+
+func watchLimit(services: ApiServices, orgId: string, metric: Json, limit: Json, money: Json, last: string) string {
+    db := services.db
+    first := dayPlus(last, 1 - daysOf(limit))
+    margin := limit.text("mode") == "margin"
+    label := limit.text("groupByLabel")
+    var asked = Json { "from": first, to: last, binning: "daily", mode: limit.text("mode"), scale: margin ? 1 : scaleOf(limit) }
+    if label != "" { asked = asked.set("groupByLabel", jsonValue(label)) }
+    if !margin && money.text("displayCurrency") != "" { asked = asked.set("displayCurrency", money.get("displayCurrency")) }
+    worked := unitCostsOf(wholeOrg(db, orgId), metric, asked)
+    if worked.problem != "" { return worked.problem }
+    key := limitKey(limit)
+    name := metric.text("name")
+    for p in passedBy(limit, worked.answer.rows("series")) {
+        eventId := uuid()
+        won := findRow(
+            db,
+            "INSERT INTO unit_cost_threshold_events (id, organization_id, metric_id, threshold_key, mode, direction, threshold_value, scale, label_key, label_value, currency, window_from, window_to, observed_value, window_spend, fired_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) ON CONFLICT DO NOTHING RETURNING id",
+            [
+                jsonValue(eventId), jsonValue(orgId), metric.get("id"), jsonValue(key), limit.get("mode"), limit.get("direction"), limit.get("value"), jsonValue(scaleOf(limit)), jsonValue(label), jsonValue(p.label), jsonValue(p.currency),
+                jsonValue(first), jsonValue(last), jsonValue(p.observed), jsonValue(p.spent), jsonValue(isoFromMillis(currentMillis(services)))
+            ]
+        )
+        if won.problem != "" { return won.problem }
+        if !won.row.present() || lately(db, "unit_cost_threshold_events", "metric_id = $1 AND threshold_key = $2 AND label_value = $3 AND currency = $4", [metric.get("id"), jsonValue(key), jsonValue(p.label), jsonValue(p.currency)], last, LIMIT_QUIET_DAYS) { continue }
+        whose := label != "" ? " for " + label + "=" + (p.label != "" ? p.label : "(no label)") : ""
+        shown := margin ? fixed(p.observed, 1) + "%" : unitCostText(p.observed) + " " + p.currency + " per " + perText(scaleOf(limit)) + (metric.text("unit") != "" ? metric.text("unit") : "unit")
+        var none: string[] = []
+        tell(services, Alert {
+            orgId, trigger: "unitCostRegressionAlerts", severity: "warning", title: (margin ? "Margin " : "Unit cost ") + limit.text("direction") + " limit: " + name + whose,
+            body: "infrawrench unit-cost threshold: \"" + name + "\"" + whose + " is at " + shown + " over " + first + "–" + last + ", " + limit.text("direction") + " the limit you set (" + limitText(limit, metric) + "). Spend in the window was " + fixed(p.spent, 2) + " " + p.currency + ".",
+            context: first + "–" + last, url: appUrl(services, "/org/" + orgId + "/costs"),
+            pushData: Json { type: "unit_cost_threshold", orgId, metricId: metric.text("id"), windowTo: last, currency: p.currency, labelValue: p.label },
+            facts: Json { amountCents: round(p.spent * 100), currency: p.currency, key: metric.text("key") }
+        }, Recipients { userIds: none, addresses: none }, "", "unit_cost_threshold_events", eventId)
+    }
+    return ""
+}
+
+// Called when costs came in, which is when this can have changed.
+export func watchUnitCosts(services: ApiServices, orgId: string) void {
+    now := currentMillis(services)
+    if lastLook.has(orgId) && now - lastLook.getOr(orgId, 0) < EVERY_MS { return }
+    lastLook.put(orgId, now)
+    db := services.db
+    var metrics: Json[] = []
+    for row in rowsOrLog(db, "[unit-cost-alerts]", "SELECT id FROM business_metrics WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY created_at, id", [jsonValue(orgId)]) { metrics.push(getDomainRecord(db, "business_metrics", orgId, row.text("id"))) }
+    if metrics.length == 0 { return }
+    settings := loadEfficiencySettings(db, orgId)
+    money := currencySettings(db, orgId)
+    last := dayPlus(dayOf(now), -1)
+    if settings.flag("unitCostRegressionEnabled") {
+        for i, metric := range metrics {
+            if i >= MOST_METRICS { break }
+            problem := watchRise(services, orgId, metric, settings, money, last)
+            if problem != "" { warn(metric.text("key") + ": " + problem) }
+        }
+    }
+    var limited = 0
+    for metric in metrics {
+        if metric.rows("thresholds").length == 0 || limited >= MOST_METRICS { continue }
+        limited = limited + 1
+        for limit in metric.rows("thresholds") {
+            problem := watchLimit(services, orgId, metric, limit, money, last)
+            if problem != "" { warn(metric.text("key") + ": " + problem) }
+        }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func daily(day: string, days: number, value: number, skip: number) Dict<number> {
+        out := dict<number>()
+        var i = 0
+        for i < days {
+            if skip == 0 || i % skip != 0 { out.put(dayPlus(day, i), value) }
+            i = i + 1
+        }
+        return out
+    }
+
+    [test]
+    func a_day_nobody_counted_is_left_out_of_both_sides() {
+        settings := Json { unitCostMinReportedDays: 3, unitCostThresholdPercent: 20 }
+        spend := daily("2026-03-01", 8, 10, 0)
+        all := daily("2026-03-01", 8, 5, 0)
+        before := sideOf("2026-03-01", "2026-03-04", spend, all)
+        gaps := sideOf("2026-03-05", "2026-03-08", spend, daily("2026-03-05", 4, 5, 4))
+        assertEq(gaps.days, 3)
+        assertEq(gaps.cost, 30)
+        assertEq(rise(before, gaps, settings, 1), 0)
+        // The same spend over half as many.
+        dearer := sideOf("2026-03-05", "2026-03-08", spend, daily("2026-03-05", 4, 2.5, 0))
+        assertEq(rise(before, dearer, settings, 1), 100)
+        assertEq(rise(before, dearer, settings, 41), 0)
+        assertEq(rise(before, sideOf("2026-03-05", "2026-03-06", spend, all), settings, 1), 0)
+    }
+
+    [test]
+    func limits_need_half_their_days() {
+        point := Json { value: 1, reportedDays: 1 }
+        gap := Json { value: jsonValue(null), reportedDays: 1 }
+        few := Json { currency: "USD", overallValue: 0.5, overallCost: 9, points: [point, point, point, gap, gap, gap, gap] }
+        limit := Json { mode: "unit_cost", direction: "above", value: 0.4 }
+        assertEq(passedBy(limit, [few]).length, 0)
+        assertEq(passedBy(limit, [few.set("points", jsonValue([point, point, point, point]))]).length, 1)
+        assertEq(passedBy(limit.set("windowDays", jsonValue(6)), [few]).length, 1)
+        assertEq(limitText(Json { mode: "margin", direction: "below", value: 30, groupByLabel: "customer" }, Json {}), "Margin below 30% over 7 days, per customer")
+    }
+}

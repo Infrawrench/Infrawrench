@@ -1,0 +1,599 @@
+import { SqlDb, SqlTx, sqlBegin, sqlCommit, sqlExec, sqlRollback, sqlTxExec } from "std/sql"
+import { jsonValue, readJson } from "std/json"
+import { Dict, dict, includes } from "std/collections"
+import { startsWith, stripPrefix } from "std/str"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { httpJson, HttpReply } from "std/http"
+import { Principal, RouteContext } from "./types"
+import { currentMillis, hasPermission, jsonColumn } from "./auth"
+import { findRow, findRows, rowsOrLog } from "./found"
+
+// Who may see, change and delete the things people make and share: reports,
+// folders, dashboards, canvases and views. With no choice made, everyone in the
+// organization may edit. An item filed in a folder also gets the folder's
+// shares. A caller with `sharing:override`, and the app's own work, see it all.
+
+const NOT_AN_EDITOR = "You can view this item but not edit it. Ask an owner to share it with you as an editor."
+const NOT_AN_OWNER = "Only an owner of this item can do that. Ask an owner to share it with you as an owner."
+
+export struct Shares {
+    objectType: string
+    everything: bool
+    // The shares could not be read, so nothing is shown.
+    unknown: bool
+    userId: string
+    roleId: string
+    // Rows of object_access_grants for this type, and for folders.
+    grants: Json[]
+    folderGrants: Json[]
+    // Each folder's parent.
+    parents: Dict<string>
+    // Each item's `created_by_user_id` and `folder_id`.
+    items: Dict<Json>
+}
+
+func keptIn(objectType: string) string {
+    return match objectType {
+        "cost_report" => "cost_reports",
+        "cost_report_folder" => "cost_report_folders",
+        "dashboard" => "dashboards",
+        "cost_canvas" => "cost_canvases",
+        "kubernetes_efficiency_report" => "kubernetes_efficiency_reports",
+        "savings_view" => "savings_views",
+        "resource_report" => "resource_reports",
+        "network_flow_report" => "network_flow_reports",
+        "commitment_report" => "commitment_reports",
+        _ => "",
+    }
+}
+
+export func isShareable(objectType: string) bool { return keptIn(objectType) != "" }
+
+func filed(objectType: string) bool {
+    return includes(["cost_report", "kubernetes_efficiency_report", "resource_report", "network_flow_report", "commitment_report"], objectType)
+}
+
+// Whoever made one of these owns it without a share saying so.
+func creatorOwns(objectType: string) bool { return objectType != "dashboard" && objectType != "cost_report_folder" }
+
+func rank(level: string) number {
+    return match level {
+        "owner" => 3,
+        "editor" => 2,
+        "viewer" => 1,
+        _ => 0,
+    }
+}
+
+// The columns that decide access, the same for every type.
+func itemSql(objectType: string) string {
+    table := keptIn(objectType)
+    if objectType == "cost_report_folder" { return "SELECT id, name, NULL AS created_by_user_id, parent_folder_id AS folder_id FROM cost_report_folders WHERE organization_id = $1" }
+    creator := objectType == "dashboard" ? "NULL AS created_by_user_id" : "created_by_user_id"
+    folder := filed(objectType) ? "folder_id" : "NULL AS folder_id"
+    return "SELECT id, name, " + creator + ", " + folder + " FROM " + table + " WHERE organization_id = $1 AND deleted_at IS NULL"
+}
+
+export func seesEverything(who: Principal) bool { return who.kind == "system" || hasPermission(who, "sharing:override") }
+
+func roleIdOf(db: SqlDb, orgId: string, userId: string) string {
+    if userId == "" { return "" }
+    return findRow(db, "SELECT role_id FROM organization_members WHERE organization_id = $1 AND user_id = $2", [jsonValue(orgId), jsonValue(userId)]).row.text("role_id")
+}
+
+func sharesFor(db: SqlDb, orgId: string, objectType: string, everything: bool, userId: string, roleId: string) Shares {
+    var grants: Json[] = []
+    var folderGrants: Json[] = []
+    var parents = dict<string>()
+    var items = dict<Json>()
+    var unknown = false
+    if !everything {
+        shared := findRows(db, "SELECT object_type, object_id, principal_kind, principal_id, level FROM object_access_grants WHERE organization_id = $1 AND object_type IN ($2, 'cost_report_folder')", [jsonValue(orgId), jsonValue(objectType)])
+        listed := findRows(db, itemSql(objectType), [jsonValue(orgId)])
+        folders := findRows(db, "SELECT id, parent_folder_id FROM cost_report_folders WHERE organization_id = $1", [jsonValue(orgId)])
+        unknown = shared.problem != "" || listed.problem != "" || folders.problem != ""
+        if unknown { eprintln("[sharing] could not read shares: " + shared.problem + listed.problem + folders.problem) }
+        for g in shared.rows {
+            if g.text("object_type") == objectType { grants.push(g) }
+            if g.text("object_type") == "cost_report_folder" { folderGrants.push(g) }
+        }
+        for item in listed.rows { items.put(item.text("id"), item) }
+        for f in folders.rows { parents.put(f.text("id"), f.text("parent_folder_id")) }
+    }
+    return Shares { objectType, everything, unknown, userId, roleId, grants, folderGrants, parents, items }
+}
+
+export func sharesOf(ctx: RouteContext, orgId: string, objectType: string) Shares {
+    who := ctx.principal
+    everything := seesEverything(who)
+    return sharesFor(ctx.db, orgId, objectType, everything, who.userId, everything ? "" : roleIdOf(ctx.db, orgId, who.userId))
+}
+
+// For things that can't be shared one by one.
+export func nothingShared() Shares {
+    var none: Json[] = []
+    return Shares { objectType: "", everything: true, unknown: false, userId: "", roleId: "", grants: none, folderGrants: none, parents: dict<string>(), items: dict<Json>() }
+}
+
+// What somebody holding only this role would see.
+export func sharesOfRole(db: SqlDb, orgId: string, objectType: string, roleId: string) Shares { return sharesFor(db, orgId, objectType, false, "", roleId) }
+
+// The best level these shares give the caller. `byDefault` is for an item
+// nobody has set an organization-wide choice for.
+func best(rows: Json[], objectId: string, shares: Shares, byDefault: string) number {
+    var top = 0
+    var chosen = false
+    for r in rows {
+        if r.text("object_id") != objectId { continue }
+        kind := r.text("principal_kind")
+        holder := r.text("principal_id")
+        if kind == "org" { chosen = true }
+        mine := kind == "org" || kind == "member" && shares.userId != "" && holder == shares.userId || kind == "role" && shares.roleId != "" && holder == shares.roleId
+        if mine && rank(r.text("level")) > top { top = rank(r.text("level")) }
+    }
+    return !chosen && rank(byDefault) > top ? rank(byDefault) : top
+}
+
+func rankOf(shares: Shares, objectId: string) number {
+    if shares.everything { return 3 }
+    if shares.unknown { return 0 }
+    item := shares.items.getOr(objectId, Json {})
+    if item.text("id") == "" { return 0 }
+    var top = best(shares.grants, objectId, shares, "editor")
+    if creatorOwns(shares.objectType) && shares.userId != "" && item.text("created_by_user_id") == shares.userId { top = 3 }
+    var folder = item.text("folder_id")
+    var seen: string[] = []
+    for folder != "" && !includes(seen, folder) {
+        seen.push(folder)
+        inherited := best(shares.folderGrants, folder, shares, "none")
+        if inherited > top { top = inherited }
+        folder = shares.parents.getOr(folder, "")
+    }
+    return top
+}
+
+export func levelOf(shares: Shares, objectId: string) string {
+    top := rankOf(shares, objectId)
+    return top == 3 ? "owner" : (top == 2 ? "editor" : (top == 1 ? "viewer" : "none"))
+}
+
+export func visible(shares: Shares, objectId: string) bool { return rankOf(shares, objectId) > 0 }
+
+func hasOwner(shares: Shares, objectId: string) bool {
+    if creatorOwns(shares.objectType) && shares.items.getOr(objectId, Json {}).text("created_by_user_id") != "" { return true }
+    for g in shares.grants {
+        if g.text("object_id") == objectId && g.text("level") == "owner" { return true }
+    }
+    return false
+}
+
+// Why the caller may not do this: "hidden" when they may not know the item is
+// there, a sentence when they may, and "" when they may go ahead. `needed` is
+// viewer, editor, owner or delete; deleting takes an owner if there is one.
+export func accessProblem(shares: Shares, objectId: string, needed: string) string {
+    if shares.everything { return "" }
+    have := rankOf(shares, objectId)
+    if have == 0 { return "hidden" }
+    want := needed == "delete" ? (hasOwner(shares, objectId) ? "owner" : "editor") : needed
+    if have >= rank(want) { return "" }
+    return want == "owner" ? NOT_AN_OWNER : NOT_AN_EDITOR
+}
+
+export func canSee(ctx: RouteContext, orgId: string, objectType: string, objectId: string) bool {
+    if seesEverything(ctx.principal) { return true }
+    return visible(sharesOf(ctx, orgId, objectType), objectId)
+}
+
+// A canvas shows a report only to those who may open the report.
+export func withoutHiddenReports(ctx: RouteContext, orgId: string, spec: Json) Json {
+    if seesEverything(ctx.principal) || spec.get("blocks").kind() != "array" { return spec }
+    shares := sharesOf(ctx, orgId, "cost_report")
+    var blocks: Json[] = []
+    for b in spec.rows("blocks") {
+        hidden := b.text("kind") == "cost_report" && !visible(shares, b.text("reportId"))
+        blocks.push(hidden ? b.set("reportId", jsonValue("")) : b)
+    }
+    return spec.set("blocks", jsonValue(blocks))
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------
+
+struct Need {
+    objectType: string
+    objectId: string
+    level: string
+    // Said when the item is hidden.
+    missing: string
+}
+
+func need(objectType: string, objectId: string, level: string, missing: string) Need { return Need { objectType, objectId, level, missing } }
+
+struct Family {
+    prefix: string
+    objectType: string
+}
+
+func families() Family[] {
+    return [
+        Family { prefix: "/cost-reports", objectType: "cost_report" },
+        Family { prefix: "/cost-report-folders", objectType: "cost_report_folder" },
+        Family { prefix: "/cost-canvases", objectType: "cost_canvas" },
+        Family { prefix: "/k8s-efficiency-reports", objectType: "kubernetes_efficiency_report" },
+        Family { prefix: "/savings-views", objectType: "savings_view" },
+        Family { prefix: "/resource-reports", objectType: "resource_report" },
+        Family { prefix: "/network-flows/reports", objectType: "network_flow_report" },
+        Family { prefix: "/commitments/reports", objectType: "commitment_report" },
+        Family { prefix: "/dashboards", objectType: "dashboard" }
+    ]
+}
+
+// The level a request on one item takes. `rest` is the pattern after its id.
+func levelNeeded(method: string, objectType: string, rest: string) string {
+    if rest == "" { return method == "DELETE" ? "delete" : (method == "GET" ? "viewer" : "editor") }
+    changes := method != "GET"
+    if objectType == "cost_report" && startsWith(rest, "/forecasts") && changes { return "editor" }
+    if objectType == "cost_canvas" && rest == "/conversation" { return "editor" }
+    if objectType == "dashboard" && (rest == "/rename" || rest == "/reorder") { return "editor" }
+    return "viewer"
+}
+
+func dashboardOfWidget(db: SqlDb, orgId: string, widgetId: string) string {
+    return findRow(db, "SELECT dashboard_id FROM dashboard_widgets WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(widgetId)]).row.text("dashboard_id")
+}
+
+func shownBy(config: Json) Need[] {
+    var out: Need[] = []
+    source := config.get("source")
+    report := config.text("reportId") != "" ? config.text("reportId") : (source.text("kind") == "cost_report" ? source.text("reportId") : "")
+    if report != "" { out.push(need("cost_report", report, "viewer", "Report not found")) }
+    if config.text("canvasId") != "" { out.push(need("cost_canvas", config.text("canvasId"), "viewer", "Canvas not found")) }
+    return out
+}
+
+func needsOf(ctx: RouteContext, orgId: string, method: string, path: string) Need[] {
+    var out: Need[] = []
+    if startsWith(path, "/dashboards/widgets") {
+        widgetId := ctx.params.getOr("widgetId", "")
+        dashboardId := widgetId != "" ? dashboardOfWidget(ctx.db, orgId, widgetId) : ctx.bodyJson.text("dashboardId")
+        if dashboardId != "" { out.push(need("dashboard", dashboardId, "editor", widgetId != "" ? "Not found" : "Dashboard not found")) }
+        if method == "POST" || method == "PATCH" {
+            config := path == "/dashboards/widgets/:widgetId/duplicate"
+                ? jsonColumn(findRow(ctx.db, "SELECT config FROM dashboard_widgets WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(widgetId)]).row, "config")
+                : ctx.bodyJson.get("config")
+            for one in shownBy(config) { out.push(one) }
+        }
+        return out
+    }
+    if includes(["/dashboards/pin", "/dashboards/unpin", "/dashboards/workflow-pin", "/dashboards/workflow-unpin"], path) {
+        if ctx.bodyJson.text("dashboardId") != "" { out.push(need("dashboard", ctx.bodyJson.text("dashboardId"), "editor", "Dashboard not found")) }
+        return out
+    }
+    if path == "/dashboards/default/me" && method == "PUT" {
+        if ctx.bodyJson.text("dashboardId") != "" { out.push(need("dashboard", ctx.bodyJson.text("dashboardId"), "viewer", "Dashboard not found")) }
+        return out
+    }
+    for f in families() {
+        if startsWith(path, f.prefix + "/:id") {
+            out.push(need(f.objectType, ctx.params.getOr("id", ""), levelNeeded(method, f.objectType, stripPrefix(path, f.prefix + "/:id")), "Not found"))
+            return out
+        }
+    }
+    return out
+}
+
+func refuse(status: number, message: string) HttpReply { return httpJson(status, Json { error: message }, Json {}) }
+
+// Filing something in a folder hands it to the folder's people, so it takes an
+// editor of the folder. Saving something where it already is doesn't.
+func filingProblem(ctx: RouteContext, orgId: string, method: string, path: string) HttpReply | null {
+    if method != "POST" && method != "PUT" { return null }
+    var target = ""
+    var now = ""
+    for f in families() {
+        if f.objectType != "cost_report_folder" && !filed(f.objectType) { continue }
+        if path != f.prefix && path != f.prefix + "/:id" { continue }
+        target = ctx.bodyJson.text(f.objectType == "cost_report_folder" ? "parentFolderId" : "folderId")
+        if target != "" && path != f.prefix {
+            now = sharesOf(ctx, orgId, f.objectType).items.getOr(ctx.params.getOr("id", ""), Json {}).text("folder_id")
+        }
+    }
+    if target == "" || target == now { return null }
+    folders := sharesOf(ctx, orgId, "cost_report_folder")
+    // The folder routes say this about a parent in their own words.
+    if startsWith(path, "/cost-report-folders") && !folders.unknown && !folders.items.has(target) { return null }
+    problem := accessProblem(folders, target, "editor")
+    if problem == "" { return null }
+    if problem == "hidden" { return refuse(400, "Unknown folder.") }
+    return refuse(403, "You can't file items into \"" + folders.items.getOr(target, Json {}).text("name") + "\": " + problem)
+}
+
+// Null when the request may go ahead. `path` is the route's pattern below the
+// organization.
+export func sharingRefusal(ctx: RouteContext, orgId: string, method: string, path: string) HttpReply | null {
+    if seesEverything(ctx.principal) { return null }
+    for one in needsOf(ctx, orgId, method, path) {
+        shares := sharesOf(ctx, orgId, one.objectType)
+        // The route itself answers for what isn't there.
+        if !shares.unknown && !shares.items.has(one.objectId) { continue }
+        problem := accessProblem(shares, one.objectId, one.level)
+        if problem == "hidden" { return refuse(404, one.missing) }
+        if problem != "" { return refuse(403, problem) }
+    }
+    return filingProblem(ctx, orgId, method, path)
+}
+
+func kept(rows: Json[], shares: Shares, key: string) Json {
+    var out: Json[] = []
+    for r in rows {
+        if visible(shares, r.text(key)) { out.push(r) }
+    }
+    return jsonValue(out)
+}
+
+// A list without the items the caller may not see.
+func trimmedList(answer: Json, shares: Shares, key: string) Json {
+    if answer.kind() == "array" { return kept(answer.list(), shares, key) }
+    var out = answer
+    for name in answer.keys() {
+        if includes(["reports", "folders", "canvases", "views", "alerts"], name) && answer.get(name).kind() == "array" { out = out.set(name, kept(answer.rows(name), shares, key)) }
+    }
+    return out
+}
+
+// The folders the caller may see, and those above them so the tree holds
+// together. Folders come as a list, or as `folders` in one.
+func folderPaths(answer: Json, shares: Shares) Json {
+    if answer.kind() != "array" { return answer.set("folders", folderPaths(answer.get("folders"), shares)) }
+    byId := dict<Json>()
+    for f in answer.list() { byId.put(f.text("id"), f) }
+    shown := dict<bool>()
+    for f in answer.list() {
+        if !visible(shares, f.text("id")) { continue }
+        var id = f.text("id")
+        for byId.has(id) && !shown.has(id) {
+            shown.put(id, true)
+            id = byId.getOr(id, Json {}).text("parentFolderId")
+        }
+    }
+    var out: Json[] = []
+    for f in answer.list() { if shown.has(f.text("id")) { out.push(f) } }
+    return jsonValue(out)
+}
+
+// What a finished request still needs: lists trimmed, and the shares of a
+// deleted item removed.
+export func afterSharing(ctx: RouteContext, orgId: string, method: string, path: string, reply: HttpReply) HttpReply {
+    if reply.status() != 200 { return reply }
+    if method == "DELETE" {
+        for f in families() {
+            if path == f.prefix + "/:id" { clearShares(ctx.db, orgId, f.objectType, ctx.params.getOr("id", "")) }
+        }
+        return reply
+    }
+    if method != "GET" || seesEverything(ctx.principal) { return reply }
+    if path == "/cost-report-anomaly-alerts" { return httpJson(200, trimmedList(readAnswer(reply), sharesOf(ctx, orgId, "cost_report"), "reportId"), Json {}) }
+    if path == "/cost-report-folders" || path == "/resource-reports/folders" { return httpJson(200, folderPaths(readAnswer(reply), sharesOf(ctx, orgId, "cost_report_folder")), Json {}) }
+    for f in families() {
+        if path == f.prefix { return httpJson(200, trimmedList(readAnswer(reply), sharesOf(ctx, orgId, f.objectType), "id"), Json {}) }
+    }
+    return reply
+}
+
+func readAnswer(reply: HttpReply) Json { return readJson(reply.bodyText()) }
+
+// ---------------------------------------------------------------------------
+// Reading and changing shares
+// ---------------------------------------------------------------------------
+
+export func clearShares(db: SqlDb, orgId: string, objectType: string, objectId: string) void {
+    _done := sqlExec(db, "DELETE FROM object_access_grants WHERE organization_id = $1 AND object_type = $2 AND object_id = $3", [jsonValue(orgId), jsonValue(objectType), jsonValue(objectId)])
+}
+
+// Dashboards and folders keep no creator, so whoever makes one is given it.
+export func giveToCreator(db: SqlDb, orgId: string, objectType: string, objectId: string, userId: string) void {
+    if userId == "" { return }
+    _done := sqlExec(
+        db,
+        "INSERT INTO object_access_grants (id, organization_id, object_type, object_id, principal_kind, principal_id, level, created_by_user_id) VALUES ($1, $2, $3, $4, 'member', $5, 'owner', $6) ON CONFLICT DO NOTHING",
+        [jsonValue(uuid()), jsonValue(orgId), jsonValue(objectType), jsonValue(objectId), jsonValue(userId), jsonValue(userId)]
+    )
+}
+
+func itemOf(db: SqlDb, orgId: string, objectType: string, objectId: string) Json {
+    return findRow(db, itemSql(objectType) + " AND id = $2", [jsonValue(orgId), jsonValue(objectId)]).row
+}
+
+func grantRows(db: SqlDb, orgId: string, objectType: string, objectId: string) Json[] {
+    return rowsOrLog(db, "sharing", "SELECT principal_kind, principal_id, level FROM object_access_grants WHERE organization_id = $1 AND object_type = $2 AND object_id = $3 ORDER BY created_at, id", [jsonValue(orgId), jsonValue(objectType), jsonValue(objectId)])
+}
+
+func emailOf(db: SqlDb, userId: string) Json {
+    email := findRow(db, "SELECT email FROM users WHERE id = $1", [jsonValue(userId)]).row.text("email")
+    return email != "" ? jsonValue(email) : jsonValue(null)
+}
+
+func roleName(db: SqlDb, orgId: string, roleId: string) Json {
+    name := findRow(db, "SELECT name FROM roles WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(roleId)]).row.text("name")
+    return name != "" ? jsonValue(name) : jsonValue(null)
+}
+
+export func readSharing(ctx: RouteContext, orgId: string, objectType: string, objectId: string) HttpReply {
+    item := itemOf(ctx.db, orgId, objectType, objectId)
+    if item.text("id") == "" { return refuse(404, "Not found") }
+    shares := sharesOf(ctx, orgId, objectType)
+    if accessProblem(shares, objectId, "viewer") != "" { return refuse(404, "Not found") }
+    var orgAccess = "editor"
+    var grants: Json[] = []
+    creator := creatorOwns(objectType) ? item.text("created_by_user_id") : ""
+    rows := grantRows(ctx.db, orgId, objectType, objectId)
+    var named = false
+    for r in rows {
+        if r.text("principal_kind") == "member" && r.text("principal_id") == creator { named = true }
+    }
+    if creator != "" && !named {
+        grants.push(Json { principalKind: "member", principalId: creator, principalLabel: emailOf(ctx.db, creator), level: "owner", implicit: true })
+    }
+    for r in rows {
+        kind := r.text("principal_kind")
+        id := r.text("principal_id")
+        if kind == "org" {
+            orgAccess = r.text("level")
+        } else {
+            label := kind == "member" ? emailOf(ctx.db, id) : roleName(ctx.db, orgId, id)
+            grants.push(Json { principalKind: kind, principalId: id, principalLabel: label, level: r.text("level"), implicit: false })
+        }
+    }
+    var inheritedFrom = jsonValue(null)
+    folderId := item.text("folder_id")
+    if folderId != "" && grantRows(ctx.db, orgId, "cost_report_folder", folderId).length > 0 {
+        folder := itemOf(ctx.db, orgId, "cost_report_folder", folderId)
+        if folder.text("id") != "" {
+            inheritedFrom = Json { folderId, folderName: folder.text("name"), level: levelOf(sharesOf(ctx, orgId, "cost_report_folder"), folderId) }
+        }
+    }
+    return httpJson(200, Json { objectType, objectId, orgAccess, grants, callerLevel: levelOf(shares, objectId), inheritedFrom }, Json {})
+}
+
+// Null when the caller owns the item and may change who has it.
+export func ownerProblem(ctx: RouteContext, orgId: string, objectType: string, objectId: string) HttpReply | null {
+    if itemOf(ctx.db, orgId, objectType, objectId).text("id") == "" { return refuse(404, "Not found") }
+    problem := accessProblem(sharesOf(ctx, orgId, objectType), objectId, "owner")
+    if problem == "" { return null }
+    return problem == "hidden" ? refuse(404, "Not found") : refuse(403, problem)
+}
+
+func grantsProblem(db: SqlDb, orgId: string, grants: Json[], ownedAnyway: bool) string {
+    if grants.length > 100 { return "At most 100 people and roles per item." }
+    var seen: string[] = []
+    var owned = ownedAnyway
+    for g in grants {
+        key := g.text("principalKind") + ":" + g.text("principalId")
+        if includes(seen, key) { return "Each person or role can appear only once." }
+        seen.push(key)
+        if g.text("level") == "owner" { owned = true }
+    }
+    for g in grants {
+        if g.text("principalKind") == "member" && findRow(db, "SELECT user_id FROM organization_members WHERE organization_id = $1 AND user_id = $2", [jsonValue(orgId), jsonValue(g.text("principalId"))]).row.text("user_id") == "" {
+            return "One of the people is not a member of this organization."
+        }
+    }
+    for g in grants {
+        if g.text("principalKind") == "role" && findRow(db, "SELECT id FROM roles WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(g.text("principalId"))]).row.text("id") == "" {
+            return "One of the roles does not exist in this organization."
+        }
+    }
+    return owned ? "" : "Keep at least one owner, so somebody can still share this item."
+}
+
+func writeGrants(tx: SqlTx, orgId: string, objectType: string, objectId: string, rows: Json[], by: Json, now: number) string {
+    var problem = match sqlTxExec(tx, "DELETE FROM object_access_grants WHERE organization_id = $1 AND object_type = $2 AND object_id = $3", [jsonValue(orgId), jsonValue(objectType), jsonValue(objectId)]) { ok(_) => "", err(e) => e.message }
+    // They are listed in the order they were given.
+    for i, r := range rows {
+        if problem != "" { break }
+        problem = match sqlTxExec(
+            tx,
+            "INSERT INTO object_access_grants (id, organization_id, object_type, object_id, principal_kind, principal_id, level, created_by_user_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            [jsonValue(uuid()), jsonValue(orgId), jsonValue(objectType), jsonValue(objectId), r.get("principalKind"), r.get("principalId"), r.get("level"), by, jsonValue(isoFromMillis(now + i))]
+        ) { ok(_) => "", err(e) => e.message }
+    }
+    return problem
+}
+
+// "" when stored. Everything is replaced together or not at all.
+func storeGrants(db: SqlDb, orgId: string, objectType: string, objectId: string, rows: Json[], by: Json, now: number) string {
+    return match sqlBegin(db) {
+        err(e) => e.message,
+        ok(tx) => {
+            problem := writeGrants(tx, orgId, objectType, objectId, rows, by, now)
+            if problem != "" {
+                _undone := sqlRollback(tx)
+                return problem
+            }
+            return match sqlCommit(tx) { ok(_) => "", err(e) => e.message }
+        },
+    }
+}
+
+export func replaceSharing(ctx: RouteContext, orgId: string, objectType: string, objectId: string, orgAccess: string, grants: Json[]) HttpReply {
+    refused := ownerProblem(ctx, orgId, objectType, objectId)
+    if refused != null { return refused }
+    creator := creatorOwns(objectType) ? itemOf(ctx.db, orgId, objectType, objectId).text("created_by_user_id") : ""
+    problem := grantsProblem(ctx.db, orgId, grants, creator != "")
+    if problem != "" { return refuse(400, problem) }
+    var rows: Json[] = [Json { principalKind: "org", principalId: "", level: orgAccess }]
+    for g in grants { rows.push(g) }
+    failed := storeGrants(ctx.db, orgId, objectType, objectId, rows, ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : jsonValue(null), currentMillis(ctx.services))
+    if failed != "" {
+        eprintln("[sharing] could not store shares: " + failed)
+        return refuse(500, "Internal Server Error")
+    }
+    return readSharing(ctx, orgId, objectType, objectId)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql } from "std/sql"
+    import { initCoreSchema } from "./schema_sql"
+
+    func store() SqlDb {
+        db := openSql(":memory:", Json {})
+        assert(initCoreSchema(db), "schema")
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO cost_report_folders (id, organization_id, name) VALUES ('f', 'o', 'Finance')",
+            "INSERT INTO cost_reports (id, organization_id, name, config, folder_id, created_by_user_id) VALUES ('r', 'o', 'Spend', '{}', 'f', 'ann')",
+            "INSERT INTO dashboards (id, organization_id, name, is_default) VALUES ('d', 'o', 'Home', false)"
+        ] {
+            assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "")
+        }
+        return db
+    }
+
+    func share(db: SqlDb, objectType: string, id: string, kind: string, holder: string, level: string) void {
+        problem := match sqlExec(db, "INSERT INTO object_access_grants (id, organization_id, object_type, object_id, principal_kind, principal_id, level) VALUES ($1, 'o', $2, $3, $4, $5, $6)", [jsonValue(uuid()), jsonValue(objectType), jsonValue(id), jsonValue(kind), jsonValue(holder), jsonValue(level)]) { ok(_) => "", err(e) => e.message }
+        assertEq(problem, "")
+    }
+
+    func level(db: SqlDb, objectType: string, id: string, userId: string, roleId: string) string { return levelOf(sharesFor(db, "o", objectType, false, userId, roleId), id) }
+
+    [test]
+    func anyone_may_edit_until_somebody_chooses() {
+        db := store()
+        assertEq(level(db, "cost_report", "r", "bob", ""), "editor")
+        assertEq(level(db, "cost_report", "r", "ann", ""), "owner")
+        // Deleting takes the owner, as the report has one.
+        assertEq(accessProblem(sharesFor(db, "o", "cost_report", false, "bob", ""), "r", "delete"), NOT_AN_OWNER)
+        assertEq(accessProblem(sharesFor(db, "o", "dashboard", false, "bob", ""), "d", "delete"), "")
+    }
+
+    [test]
+    func a_private_report_is_hidden() {
+        db := store()
+        share(db, "cost_report", "r", "org", "", "none")
+        assertEq(accessProblem(sharesFor(db, "o", "cost_report", false, "bob", ""), "r", "viewer"), "hidden")
+        assertEq(level(db, "cost_report", "r", "ann", ""), "owner")
+        share(db, "cost_report", "r", "role", "ops", "viewer")
+        assertEq(accessProblem(sharesFor(db, "o", "cost_report", false, "bob", "ops"), "r", "editor"), NOT_AN_EDITOR)
+    }
+
+    [test]
+    func a_folder_passes_its_shares_on() {
+        db := store()
+        share(db, "cost_report", "r", "org", "", "none")
+        share(db, "cost_report_folder", "f", "member", "bob", "editor")
+        assertEq(level(db, "cost_report", "r", "bob", ""), "editor")
+        assertEq(level(db, "cost_report", "r", "cat", ""), "none")
+    }
+
+    [test]
+    func nothing_is_shown_when_shares_cannot_be_read() {
+        db := store()
+        _gone := sqlExec(db, "DROP TABLE object_access_grants", [])
+        assertEq(level(db, "cost_report", "r", "ann", ""), "none")
+    }
+}

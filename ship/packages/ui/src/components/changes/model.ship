@@ -1,0 +1,47 @@
+import { jsonField, jsonFieldKind, jsonSet, jsonArrayItems } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+
+import { changeTable, impactTable, providerTable, appliedChanges, revertPlan } from "./feed"
+
+export func pageQuery(page: number, kind: string, account: string) string {
+    return "/changes?page=" + page + "&pageSize=50" + (kind == "" ? "" : "&kind=" + encodeUrlComponent(kind)) + (account == "" ? "" : "&accountId=" + encodeUrlComponent(account))
+}
+
+export func changePage(org: string, token: string, path: string) string {
+    reply := orgRequest(org,token,"GET",path,"")
+    if jsonField(reply,"error") != "" { return reply }
+    if jsonFieldKind(reply,"entries") != "array" { return "{\"error\":\"Could not read the change feed.\"}" }
+    return changeTable(reply)
+}
+
+export func impactPage(org: string, token: string, ids: string) string {
+    if jsonArrayItems(ids).length == 0 { return "{}" }
+    data := orgRequest(org,token,"POST","/changes/cost-impacts",jsonSet("{}","changeIds",ids))
+    if jsonFieldKind(data,"impacts") != "array" { return "{}" }
+    return impactTable(data)
+}
+
+export func providerStatus(org: string, token: string) string {
+    data := orgRequest(org,token,"GET","/status-incidents","")
+    if jsonFieldKind(data,"incidents") != "array" { return "{}" }
+    return providerTable(data)
+}
+
+export func pinChange(org: string, token: string, id: string) string {
+    return orgRequest(org,token,"POST","/cost-annotations/change-impact",setText("{\"subjectKind\":\"change\"}","subjectId",id))
+}
+
+export func revertRequest(org: string, token: string, target: string, apply: bool) string {
+    id := jsonField(target,"id")
+    if id == "" || jsonField(target,"refusal") != "" { return "{\"error\":\"This change cannot be reverted.\"}" }
+    reply := orgRequest(org,token,apply ? "POST" : "GET","/changes/" + encodeUrlComponent(id) + "/revert","")
+    if jsonField(reply,"error") != "" { return reply }
+    if jsonField(reply,"changeId") == "" { return "{\"error\":\"Check the resource and reload the feed.\"}" }
+    return apply ? appliedChanges(target,reply) : revertPlan(target,reply)
+}
+
+export func changeRoute(entry: string) string {
+    return "/resource/" + encodeUrlComponent(jsonField(entry,"accountId")) + "/" + encodeUrlComponent(jsonField(entry,"resourceId")) + "?plugin=" + encodeUrlComponent(jsonField(entry,"pluginId")) + "&type=" + encodeUrlComponent(jsonField(entry,"resourceTypeId"))
+}

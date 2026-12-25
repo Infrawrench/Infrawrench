@@ -1,0 +1,2029 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, join, len, substring, indexOf,
+    contains, replace, toLower, stripPrefix
+} from "std/str"
+import { abs, floor, round, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { numberText } from "std/intl"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { fieldString } from "@infrawrench/ship-plugin-base"
+import { lastSegment } from "./api"
+
+// ---------------------------------------------------------------------------
+// Shared formatting / parsing helpers (from shared-renderers.ts)
+// ---------------------------------------------------------------------------
+
+export func isPermissionError(msg: string) bool {
+    lower := toLower(msg)
+    return contains(lower, "permission") ||
+        contains(lower, "caller does not have") ||
+        contains(lower, "forbidden") ||
+        contains(lower, "access denied")
+}
+
+export func shortImage(image: string) string {
+    if image == "" { return "—" }
+    at := indexOf(image, "@sha256:")
+    if at < 0 { return image }
+    rest := substring(image, at + len("@sha256:"), len(image))
+    digest := len(rest) > 12 ? substring(rest, 0, 12) : rest
+    return substring(image, 0, at) + "@" + digest
+}
+
+export func formatBackupSize(bytes: Json) string {
+    var n = -1
+    if bytes.kind() == "number" {
+        n = bytes.asNum()
+    } else if bytes.kind() == "string" {
+        trimmed := trim(bytes.asText())
+        if trimmed != "" {
+            n = parseNumber(trimmed)
+        }
+    }
+    if !finite(n) || n <= 0 { return "—" }
+    units := ["B", "KB", "MB", "GB", "TB", "PB"]
+    var v = n
+    var idx = 0
+    for v >= 1024 && idx < units.length - 1 {
+        v = v / 1024
+        idx = idx + 1
+    }
+    decimals := (v >= 10 || idx == 0) ? 0 : 1
+    return fixed(v, decimals) + " " + units[idx]
+}
+
+export func formatRelativeTime(iso: string) string {
+    if iso == "" { return "—" }
+    parsedMs := isoMillis(iso)
+    if !finite(parsedMs) { return iso }
+    diffMs := now() - parsedMs
+    absMs := abs(diffMs)
+    mins := round(absMs / 60000)
+    if mins < 1 { return "just now" }
+    if mins < 60 {
+        return "" + mins + " min" + (mins == 1 ? "" : "s") + " ago"
+    }
+    hours := round(mins / 60)
+    if hours < 24 {
+        return "" + hours + " hr" + (hours == 1 ? "" : "s") + " ago"
+    }
+    days := round(hours / 24)
+    return "" + days + " day" + (days == 1 ? "" : "s") + " ago"
+}
+
+export func formatPitrRetention(duration: string) string {
+    matches := findMatches("^(\\d+)s$", "", duration).list()
+    if matches.length == 0 {
+        return duration != "" ? duration : "—"
+    }
+    groups := matches[0].list()
+    if groups.length < 2 {
+        return duration != "" ? duration : "—"
+    }
+    secs := parseNumber(groups[1].asText())
+    if !finite(secs) { return duration }
+    days := secs / 86400
+    if days >= 1 {
+        dec := days == floor(days) ? 0 : 1
+        return fixed(days, dec) + " days"
+    }
+    hours := secs / 3600
+    hDec := hours == floor(hours) ? 0 : 1
+    return fixed(hours, hDec) + " hours"
+}
+
+func walkBigQuerySchema(fields: Json[], depth: number) Json[] {
+    var rows: Json[] = []
+    for raw in fields {
+        if raw.kind() != "object" { continue }
+        fName := raw.get("name").kind() == "string" ? raw.text("name") : ""
+        fType := raw.get("type").kind() == "string" ? raw.text("type") : ""
+        fMode := raw.get("mode").kind() == "string" ? raw.text("mode") : "NULLABLE"
+        fDesc := raw.get("description").kind() == "string" ? raw.text("description") : ""
+        rows.push(Json {
+            cells: Json {
+                name: fName,
+                "type": fType,
+                mode: fMode,
+                description: fDesc
+            },
+            depth
+        })
+        if (fType == "RECORD" || fType == "STRUCT") && raw.get("fields").kind() == "array" {
+            nested := walkBigQuerySchema(raw.rows("fields"), depth + 1)
+            for item in nested {
+                rows.push(item)
+            }
+        }
+    }
+    return rows
+}
+
+export func bigQuerySchemaToRows(schemaJson: string) Json[] {
+    parsed := readJson(schemaJson)
+    if parsed.kind() != "array" { return [] }
+    return walkBigQuerySchema(parsed.list(), 0)
+}
+
+export func formatLocaleNumber(val: number) string {
+    formatted := numberText(val, "en-US", "", -1, -1)
+    return formatted != "" ? formatted : "" + val
+}
+
+export func formatDisplayTime(iso: string) string {
+    if iso == "" { return "—" }
+    ms := isoMillis(iso)
+    if !finite(ms) { return iso }
+    isoOut := isoFromMillis(ms)
+    if len(isoOut) >= 19 {
+        return replace(substring(isoOut, 0, 19), "T", " ") + " UTC"
+    }
+    return isoOut
+}
+
+export func parseJsonObj(raw: Json) Json {
+    if raw.kind() == "object" { return raw }
+    if raw.kind() != "string" || raw.asText() == "" { return Json {} }
+    parsed := readJson(raw.asText())
+    return parsed.kind() == "object" ? parsed : Json {}
+}
+
+export func parseJsonArr(raw: Json) Json[] {
+    if raw.kind() == "array" { return raw.list() }
+    if raw.kind() != "string" || raw.asText() == "" { return [] }
+    parsed := readJson(raw.asText())
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+export func concatJson(a: Json[], b: Json[]) Json[] {
+    var out: Json[] = []
+    for item in a { out.push(item) }
+    for item in b { out.push(item) }
+    return out
+}
+
+func makeStatusDot(status: string, label: string) Json {
+    var dot = Json { kind: "status-dot", status }
+    if label != "" {
+        dot = dot.set("label", jsonValue(label))
+    }
+    return dot
+}
+
+func objOrEmpty(parent: Json, key: string) Json {
+    val := parent.get(key)
+    return val.kind() == "object" ? val : Json {}
+}
+
+func jsonTruthy(val: Json) bool {
+    if !val.present() { return false }
+    k := val.kind()
+    if k == "boolean" { return val.asBool() }
+    if k == "number" { return val.asNum() != 0 }
+    if k == "string" { return val.asText() != "" }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Run & Cloud Function (gen2) detail renderers
+// ---------------------------------------------------------------------------
+
+func parseCloudRunInput(resource: Json, stripDeployClient: bool) Json {
+    f := objOrEmpty(resource, "fields")
+    ro := objOrEmpty(resource, "resolvedOutputs")
+    fullServiceResult := parseJsonObj(ro.get("cloudRunFullService"))
+    fullService := objOrEmpty(fullServiceResult, "service")
+    fullServiceError := fieldString(fullServiceResult, "error")
+    revisions := parseJsonArr(ro.get("cloudRunRevisions"))
+    triggers := parseJsonArr(ro.get("cloudRunTriggers"))
+    iam := parseJsonObj(ro.get("cloudRunIam"))
+    domainMappings := parseJsonObj(ro.get("cloudRunDomainMappings"))
+
+    return Json {
+        fullService,
+        fullServiceError,
+        revisions: jsonValue(revisions),
+        triggers: jsonValue(triggers),
+        iam,
+        domainMappings,
+        url: fieldString(ro, "url"),
+        region: fieldString(f, "region"),
+        name: fieldString(f, "name"),
+        ingress: fieldString(f, "ingress"),
+        lastModifier: fieldString(f, "lastModifier"),
+        image: fieldString(f, "image"),
+        serviceAccount: fieldString(f, "serviceAccount"),
+        latestRevision: fieldString(f, "latestRevision"),
+        deployClient: stripDeployClient ? "" : fieldString(f, "deployClient"),
+        deployClientVersion: stripDeployClient ? "" : fieldString(f, "deployClientVersion"),
+        sourceLocation: fieldString(f, "sourceLocation")
+    }
+}
+
+func buildCloudRunServiceInfoSection(input: Json) Json {
+    url := input.text("url")
+    region := input.text("region")
+    latestRevision := input.text("latestRevision")
+    lastModifier := input.text("lastModifier")
+    image := input.text("image")
+    serviceAccount := input.text("serviceAccount")
+
+    var items: Json[] = []
+    if url != "" {
+        items.push(Json { key: "URL", value: url, copyable: true })
+    }
+    items.push(Json { key: "Region", value: region != "" ? region : "—" })
+    items.push(Json { key: "Latest ready revision", value: latestRevision != "" ? latestRevision : "—" })
+    if lastModifier != "" {
+        items.push(Json { key: "Last modifier", value: lastModifier })
+    }
+    if image != "" {
+        items.push(Json { key: "Container image", value: image, copyable: true })
+    }
+    if serviceAccount != "" {
+        items.push(Json { key: "Service account", value: serviceAccount })
+    }
+
+    return Json {
+        kind: "section",
+        title: "Service info",
+        children: [
+            Json {
+                kind: "key-value-list",
+                items: jsonValue(items)
+            }
+        ]
+    }
+}
+
+func buildCloudRunRevisionsTab(input: Json) Json {
+    revisions := input.rows("revisions")
+    if revisions.length == 0 {
+        return Json {
+            id: "cloud-run-revisions",
+            label: "Revisions",
+            sections: [
+                Json {
+                    kind: "section",
+                    children: [
+                        Json {
+                            kind: "text",
+                            content: "No revisions found for this service.",
+                            variant: "muted"
+                        }
+                    ]
+                }
+            ]
+        }
+    }
+
+    var rows: Json[] = []
+    for r in revisions {
+        trafficVal := r.get("trafficPercent")
+        trafficStr := (trafficVal.kind() == "number" && trafficVal.asNum() != 0) ? ("" + trafficVal.asNum() + "%") : "—"
+        cpu := fieldString(r, "cpuLimit")
+        mem := fieldString(r, "memoryLimit")
+        envStr := r.get("envCount").present() ? r.get("envCount").asText() : "0"
+        healthStr := r.get("healthCheckCount").present() ? r.get("healthCheckCount").asText() : "0"
+        createTime := fieldString(r, "createTime")
+        rows.push(Json {
+            cells: Json {
+                name: fieldString(r, "name"),
+                traffic: trafficStr,
+                ready: r.flag("ready") ? "Yes" : "No",
+                image: shortImage(fieldString(r, "image")),
+                cpu: cpu != "" ? cpu : "—",
+                memory: mem != "" ? mem : "—",
+                env: envStr,
+                health: healthStr,
+                created: createTime != "" ? formatDisplayTime(createTime) : "—"
+            }
+        })
+    }
+
+    return Json {
+        id: "cloud-run-revisions",
+        label: "Revisions",
+        sections: [
+            Json {
+                kind: "section",
+                children: [
+                    Json {
+                        kind: "table",
+                        emphasizeFirstColumn: true,
+                        columns: [
+                            Json { key: "name", label: "Revision" },
+                            Json { key: "traffic", label: "Traffic", width: "narrow" },
+                            Json { key: "ready", label: "Ready", width: "narrow" },
+                            Json { key: "image", label: "Image", mono: true, width: "wide" },
+                            Json { key: "cpu", label: "CPU", width: "narrow" },
+                            Json { key: "memory", label: "Memory", width: "narrow" },
+                            Json { key: "env", label: "Env", width: "narrow" },
+                            Json { key: "health", label: "Health", width: "narrow" },
+                            Json { key: "created", label: "Created" }
+                        ],
+                        rows: jsonValue(rows)
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+func buildCloudRunNetworkingTab(input: Json) Json {
+    ingress := input.text("ingress")
+    url := input.text("url")
+    domainMappings := objOrEmpty(input, "domainMappings")
+    fullService := objOrEmpty(input, "fullService")
+
+    template := objOrEmpty(fullService, "template")
+    vpcAccess := objOrEmpty(template, "vpcAccess")
+    annotations := objOrEmpty(fullService, "annotations")
+    meshAnnotation := fieldString(annotations, "run.googleapis.com/mesh")
+    defaultUriDisabled := jsonTruthy(fullService.get("defaultUriDisabled"))
+    currentConnector := fieldString(vpcAccess, "connector")
+    currentEgress := fieldString(vpcAccess, "egress")
+
+    var ingressLabel = "—"
+    if ingress == "INGRESS_TRAFFIC_ALL" {
+        ingressLabel = "All (public)"
+    } else if ingress == "INGRESS_TRAFFIC_INTERNAL_ONLY" {
+        ingressLabel = "Internal only"
+    } else if ingress == "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER" {
+        ingressLabel = "Internal + Load Balancer"
+    } else if ingress != "" {
+        ingressLabel = ingress
+    }
+
+    editIngressAction := Json {
+        "type": "prompt-nosql-command",
+        command: "editNetworking",
+        title: "Edit ingress",
+        fields: [
+            Json {
+                key: "ingress",
+                label: "Ingress",
+                kind: "select",
+                required: true,
+                defaultValue: ingress != "" ? ingress : "INGRESS_TRAFFIC_ALL",
+                options: [
+                    Json { id: "INGRESS_TRAFFIC_ALL", label: "All (public)" },
+                    Json { id: "INGRESS_TRAFFIC_INTERNAL_ONLY", label: "Internal only" },
+                    Json {
+                        id: "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER",
+                        label: "Internal + Application Load Balancer"
+                    }
+                ]
+            }
+        ],
+        submitLabel: "Apply"
+    }
+
+    editEndpointAction := Json {
+        "type": "prompt-nosql-command",
+        command: "editNetworking",
+        title: "Edit default endpoint",
+        description: "Disable to remove the *.run.app default URL. The service stays reachable via custom domains and load balancers.",
+        fields: [
+            Json {
+                key: "defaultUri",
+                label: "Default HTTPS endpoint URL",
+                kind: "select",
+                required: true,
+                defaultValue: defaultUriDisabled ? "disabled" : "enabled",
+                options: [
+                    Json { id: "enabled", label: "Enabled" },
+                    Json { id: "disabled", label: "Disabled" }
+                ]
+            }
+        ],
+        submitLabel: "Apply"
+    }
+
+    editVpcAction := Json {
+        "type": "prompt-nosql-command",
+        command: "editNetworking",
+        title: "Edit VPC",
+        description: "Leave both fields blank to remove VPC access.",
+        fields: [
+            Json {
+                key: "vpcConnector",
+                label: "VPC connector",
+                kind: "text",
+                required: false,
+                defaultValue: currentConnector,
+                placeholder: "projects/PROJECT/locations/REGION/connectors/NAME",
+                description: "Full resource path. Empty clears."
+            },
+            Json {
+                key: "vpcEgress",
+                label: "VPC egress",
+                kind: "select",
+                required: false,
+                defaultValue: currentEgress,
+                options: [
+                    Json { id: "", label: "(no egress override)" },
+                    Json { id: "ALL_TRAFFIC", label: "All traffic" },
+                    Json { id: "PRIVATE_RANGES_ONLY", label: "Private ranges only" }
+                ]
+            }
+        ],
+        submitLabel: "Apply"
+    }
+
+    editMeshAction := Json {
+        "type": "prompt-nosql-command",
+        command: "editNetworking",
+        title: "Edit service mesh",
+        description: "Sets the run.googleapis.com/mesh annotation. Leave blank to clear.",
+        fields: [
+            Json {
+                key: "mesh",
+                label: "Service mesh",
+                kind: "text",
+                required: false,
+                defaultValue: meshAnnotation,
+                placeholder: "projects/PROJECT/locations/REGION/meshes/NAME"
+            }
+        ],
+        submitLabel: "Apply"
+    }
+
+    // Endpoints KV items
+    var endpointItems: Json[] = []
+    if url != "" {
+        endpointItems.push(Json { key: "Default HTTPS URL", value: url, copyable: true })
+    } else {
+        endpointItems.push(Json { key: "Default HTTPS URL", value: "(none)" })
+    }
+    endpointItems.push(Json { key: "Status", value: defaultUriDisabled ? "Disabled" : "Enabled" })
+
+    // Custom domains children
+    dmError := fieldString(domainMappings, "error")
+    dmList := domainMappings.rows("mappings")
+    var domainChildren: Json[] = []
+    if dmError != "" {
+        domainChildren.push(Json { kind: "text", content: dmError, variant: "muted" })
+        if isPermissionError(dmError) {
+            domainChildren.push(Json {
+                kind: "text",
+                content: "Grant roles/run.viewer to list domain mappings, or roles/run.admin to manage them.",
+                variant: "muted"
+            })
+        }
+    } else if dmList.length == 0 {
+        domainChildren.push(Json {
+            kind: "text",
+            content: "No custom domains. Use Map domain to map a fully-qualified hostname; Cloud Run will then return DNS records to add at your registrar.",
+            variant: "muted"
+        })
+    } else {
+        for dm in dmList {
+            dmDomain := fieldString(dm, "domain")
+            dmReady := dm.flag("ready")
+            dmStatus := fieldString(dm, "status")
+            dmUrl := fieldString(dm, "url")
+            dmMessage := fieldString(dm, "message")
+            var dmItems: Json[] = [
+                Json {
+                    key: dmDomain,
+                    value: dmReady ? "Ready" : dmStatus,
+                    copyable: true
+                }
+            ]
+            if dmUrl != "" {
+                dmItems.push(Json { key: "URL", value: dmUrl, copyable: true })
+            }
+            if dmMessage != "" && !dmReady {
+                dmItems.push(Json { key: "Status detail", value: dmMessage })
+            }
+            domainChildren.push(Json {
+                kind: "key-value-list",
+                items: jsonValue(dmItems)
+            })
+
+            rrList := dm.rows("resourceRecords")
+            if rrList.length > 0 {
+                var rrRows: Json[] = []
+                for rr in rrList {
+                    rrName := fieldString(rr, "name")
+                    rrRows.push(Json {
+                        cells: Json {
+                            name: rrName != "" ? rrName : "@",
+                            "type": fieldString(rr, "type"),
+                            value: fieldString(rr, "rrdata")
+                        }
+                    })
+                }
+                domainChildren.push(Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: "Name", mono: true },
+                        Json { key: "type", label: "Type", width: "narrow" },
+                        Json { key: "value", label: "Value", mono: true, width: "wide" }
+                    ],
+                    rows: jsonValue(rrRows)
+                })
+            } else if !dmReady {
+                domainChildren.push(Json {
+                    kind: "text",
+                    content: "Cloud Run hasn't published DNS records yet. Refresh in a few seconds.",
+                    variant: "muted"
+                })
+            }
+
+            domainChildren.push(Json {
+                kind: "action",
+                label: "Delete " + dmDomain,
+                variant: "danger",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "deleteDomainMapping",
+                    title: "Delete domain mapping " + dmDomain + "?",
+                    description: "Removes the mapping. The domain will stop routing to this service. DNS records you added at your registrar can be removed separately.",
+                    fields: [
+                        Json {
+                            key: "domain",
+                            label: "Domain",
+                            kind: "text",
+                            required: true,
+                            defaultValue: dmDomain,
+                            hidden: true
+                        }
+                    ],
+                    submitLabel: "Delete mapping",
+                    danger: true
+                }
+            })
+        }
+    }
+
+    // VPC items
+    var vpcItems: Json[] = []
+    if currentConnector != "" || currentEgress != "" {
+        if currentConnector != "" {
+            vpcItems.push(Json { key: "Connector", value: currentConnector })
+        }
+        if currentEgress != "" {
+            vpcItems.push(Json { key: "Egress", value: currentEgress })
+        }
+    } else {
+        vpcItems.push(Json { key: "VPC", value: "Not configured" })
+    }
+
+    mapDomainAction := Json {
+        "type": "prompt-nosql-command",
+        command: "createDomainMapping",
+        title: "Map a custom domain",
+        description: "Cloud Run will provision a managed TLS certificate and return the DNS records to add at your registrar. Verify the domain for your account first (https://www.google.com/webmasters/verification).",
+        fields: [
+            Json {
+                key: "domain",
+                label: "Domain",
+                kind: "text",
+                required: true,
+                placeholder: "app.example.com",
+                description: "Fully-qualified hostname (apex or subdomain). Wildcards are not supported."
+            }
+        ],
+        submitLabel: "Map domain"
+    }
+
+    return Json {
+        id: "cloud-run-networking",
+        label: "Networking",
+        sections: [
+            Json {
+                kind: "section",
+                title: "Ingress",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [Json { key: "Ingress traffic", value: ingressLabel }]
+                    },
+                    Json { kind: "action", label: "Edit ingress", action: editIngressAction }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Endpoints",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: jsonValue(endpointItems)
+                    },
+                    Json { kind: "action", label: "Edit default endpoint", action: editEndpointAction }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Custom domains",
+                children: jsonValue(domainChildren)
+            },
+            Json {
+                kind: "section",
+                title: "VPC",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: jsonValue(vpcItems)
+                    },
+                    Json { kind: "action", label: "Edit VPC", action: editVpcAction }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Service mesh",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [Json { key: "Mesh", value: meshAnnotation != "" ? meshAnnotation : "Not configured" }]
+                    },
+                    Json { kind: "action", label: "Edit service mesh", action: editMeshAction }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "+ Map domain", action: mapDomainAction }]
+    }
+}
+
+func buildCloudRunSecurityTab(input: Json) Json {
+    iam := objOrEmpty(input, "iam")
+    fullService := objOrEmpty(input, "fullService")
+
+    addBindingAction := Json {
+        "type": "prompt-nosql-command",
+        command: "addIamBinding",
+        title: "Add IAM binding",
+        description: "Common roles: roles/run.invoker, roles/run.developer, roles/run.admin. Members use the IAM principal format, e.g. user:alice@example.com, serviceAccount:svc@…iam.gserviceaccount.com, group:eng@…, allUsers, allAuthenticatedUsers.",
+        fields: [
+            Json {
+                key: "role",
+                label: "Role",
+                kind: "text",
+                required: true,
+                placeholder: "roles/run.invoker",
+                defaultValue: "roles/run.invoker"
+            },
+            Json {
+                key: "member",
+                label: "Member",
+                kind: "text",
+                required: true,
+                placeholder: "user:alice@example.com"
+            }
+        ],
+        submitLabel: "Add"
+    }
+
+    iamError := fieldString(iam, "error")
+    iamBindings := iam.rows("bindings")
+    var flatBindings: Json[] = []
+    var invokerMembers: string[] = []
+
+    for b in iamBindings {
+        bRole := fieldString(b, "role")
+        for mVal in b.rows("members") {
+            member := mVal.asText()
+            if bRole == "roles/run.invoker" {
+                invokerMembers.push(member)
+            }
+            colon := indexOf(member, ":")
+            pType := colon > 0 ? substring(member, 0, colon) : "principal"
+            principal := colon > 0 ? substring(member, colon + 1, len(member)) : member
+            flatBindings.push(Json {
+                role: bRole,
+                pType,
+                principal,
+                raw: member
+            })
+        }
+    }
+
+    var securityChildren: Json[] = []
+    if iamError != "" {
+        securityChildren.push(Json { kind: "text", content: iamError, variant: "muted" })
+        if isPermissionError(iamError) {
+            securityChildren.push(Json {
+                kind: "text",
+                content: "Grant roles/run.viewer (read-only) or roles/run.admin (read/write) on this service to manage IAM bindings.",
+                variant: "muted"
+            })
+        }
+    } else if flatBindings.length == 0 {
+        securityChildren.push(Json {
+            kind: "text",
+            content: "No IAM bindings on this service. Authentication is required by default; allUsers must be granted roles/run.invoker for public access.",
+            variant: "muted"
+        })
+        securityChildren.push(Json { kind: "action", label: "+ Add binding", action: addBindingAction })
+    } else {
+        securityChildren.push(Json {
+            kind: "text",
+            content: "Direct IAM bindings on this service. allUsers in roles/run.invoker = public service.",
+            variant: "muted"
+        })
+        for fb in flatBindings {
+            fbRole := fb.text("role")
+            shortRole := stripPrefix(fbRole, "roles/")
+            fbRaw := fb.text("raw")
+            securityChildren.push(Json {
+                kind: "section",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Role", value: shortRole },
+                            Json { key: "Principal", value: fb.text("pType") + ":" + fb.text("principal") }
+                        ]
+                    },
+                    Json {
+                        kind: "action",
+                        label: "Remove",
+                        variant: "danger",
+                        action: Json {
+                            "type": "prompt-nosql-command",
+                            command: "removeIamBinding",
+                            title: "Remove " + shortRole + " binding?",
+                            description: "Removes " + fbRaw + " from " + fbRole + ".",
+                            fields: [
+                                Json {
+                                    key: "role",
+                                    label: "Role",
+                                    kind: "text",
+                                    required: true,
+                                    defaultValue: fbRole,
+                                    hidden: true
+                                },
+                                Json {
+                                    key: "member",
+                                    label: "Member",
+                                    kind: "text",
+                                    required: true,
+                                    defaultValue: fbRaw,
+                                    hidden: true
+                                }
+                            ],
+                            submitLabel: "Remove",
+                            danger: true
+                        }
+                    }
+                ]
+            })
+        }
+        securityChildren.push(Json { kind: "action", label: "+ Add binding", action: addBindingAction })
+    }
+
+    isPublic := includes(invokerMembers, "allUsers")
+    isAllAuthenticated := includes(invokerMembers, "allAuthenticatedUsers")
+
+    editAuthAction := Json {
+        "type": "prompt-nosql-command",
+        command: "editAuthMode",
+        title: "Edit authentication",
+        description: "Public access adds allUsers to roles/run.invoker; authenticated removes it. IAM-controlled principals are managed below.",
+        fields: [
+            Json {
+                key: "mode",
+                label: "Authentication",
+                kind: "select",
+                required: true,
+                defaultValue: isPublic ? "public" : "authenticated",
+                options: [
+                    Json { id: "public", label: "Allow public access" },
+                    Json { id: "authenticated", label: "Require authentication" }
+                ]
+            }
+        ],
+        submitLabel: "Apply"
+    }
+
+    var authChildren: Json[] = []
+    if iamError != "" {
+        authChildren.push(Json {
+            kind: "text",
+            content: "Cannot read auth mode: IAM fetch failed.",
+            variant: "muted"
+        })
+    } else {
+        var authModeText = "Require authentication (IAM-controlled principals)"
+        if isPublic {
+            authModeText = "Allow public access (no authentication checks)"
+        } else if isAllAuthenticated {
+            authModeText = "Require authentication (any Google-authenticated user)"
+        }
+        var authItems: Json[] = [Json { key: "Mode", value: authModeText }]
+        if invokerMembers.length > 0 {
+            authItems.push(Json { key: "Invokers", value: join(invokerMembers, ", ") })
+        }
+        authChildren.push(Json { kind: "key-value-list", items: jsonValue(authItems) })
+        authChildren.push(Json { kind: "action", label: "Edit authentication", action: editAuthAction })
+    }
+
+    binAuthVal := fullService.get("binaryAuthorization")
+    hasBinAuth := binAuthVal.kind() == "object"
+    binAuthUseDefault := hasBinAuth && binAuthVal.get("useDefault").kind() == "boolean" && binAuthVal.flag("useDefault")
+    binAuthPolicy := hasBinAuth ? fieldString(binAuthVal, "policy") : ""
+    binAuthBreakglass := hasBinAuth ? fieldString(binAuthVal, "breakglassJustification") : ""
+    binAuthEnabled := hasBinAuth && (binAuthUseDefault || binAuthPolicy != "")
+    currentBinAuthMode := binAuthUseDefault ? "default" : (binAuthPolicy != "" ? "custom" : "disabled")
+
+    editBinAuthAction := Json {
+        "type": "prompt-nosql-command",
+        command: "editBinaryAuthorization",
+        title: "Edit Binary Authorization",
+        description: "Binary Authorization gates deployments on attested container images. Custom policy uses the full resource path projects/PROJECT/policy.",
+        fields: [
+            Json {
+                key: "mode",
+                label: "Mode",
+                kind: "select",
+                required: true,
+                defaultValue: currentBinAuthMode,
+                options: [
+                    Json { id: "disabled", label: "Disabled" },
+                    Json { id: "default", label: "Project default policy" },
+                    Json { id: "custom", label: "Custom policy" }
+                ]
+            },
+            Json {
+                key: "policy",
+                label: "Custom policy",
+                kind: "text",
+                required: false,
+                defaultValue: binAuthPolicy,
+                placeholder: "projects/PROJECT/policy",
+                showWhen: Json { fieldKey: "mode", fieldValue: "custom" }
+            }
+        ],
+        submitLabel: "Apply"
+    }
+
+    var binAuthItems: Json[] = [
+        Json { key: "Status", value: binAuthEnabled ? "Enabled" : "Disabled" }
+    ]
+    if binAuthUseDefault {
+        binAuthItems.push(Json { key: "Policy", value: "Project default" })
+    } else if binAuthPolicy != "" {
+        binAuthItems.push(Json { key: "Policy", value: binAuthPolicy })
+    }
+    if binAuthBreakglass != "" {
+        binAuthItems.push(Json { key: "Breakglass justification", value: binAuthBreakglass })
+    }
+
+    binAuthChildren := [
+        Json { kind: "key-value-list", items: jsonValue(binAuthItems) },
+        Json { kind: "action", label: "Edit Binary Authorization", action: editBinAuthAction }
+    ]
+
+    threatChildren := [
+        Json {
+            kind: "text",
+            content: "Threat detection is a project-level setting in Security Command Center. Enable it in the SCC console (cloud.google.com/security-command-center) to flag runtime threats across all Cloud Run services.",
+            variant: "muted"
+        }
+    ]
+
+    return Json {
+        id: "cloud-run-security",
+        label: "Security",
+        sections: [
+            Json { kind: "section", title: "Authentication", children: jsonValue(authChildren) },
+            Json { kind: "section", title: "IAM bindings", children: jsonValue(securityChildren) },
+            Json { kind: "section", title: "Binary Authorization", children: jsonValue(binAuthChildren) },
+            Json { kind: "section", title: "Threat Detection", children: jsonValue(threatChildren) }
+        ]
+    }
+}
+
+func buildCloudRunSourceTab(input: Json) Json {
+    image := input.text("image")
+    lastModifier := input.text("lastModifier")
+    deployClient := input.text("deployClient")
+    deployClientVersion := input.text("deployClientVersion")
+    sourceLocation := input.text("sourceLocation")
+    fullService := objOrEmpty(input, "fullService")
+    annotations := objOrEmpty(fullService, "annotations")
+    buildId := fieldString(annotations, "run.googleapis.com/build-id")
+
+    var items: Json[] = [
+        Json { key: "Container image", value: image != "" ? image : "—", copyable: image != "" },
+        Json { key: "Last modifier", value: lastModifier != "" ? lastModifier : "—" },
+        Json { key: "Deployed by", value: deployClient != "" ? deployClient : "—" }
+    ]
+    if deployClientVersion != "" {
+        items.push(Json { key: "Client version", value: deployClientVersion })
+    }
+    if sourceLocation != "" {
+        items.push(Json { key: "Source location", value: sourceLocation })
+    }
+    if buildId != "" {
+        items.push(Json { key: "Build ID", value: buildId })
+    }
+
+    return Json {
+        id: "cloud-run-source",
+        label: "Source",
+        sections: [
+            Json {
+                kind: "section",
+                title: "Deployment",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: jsonValue(items)
+                    }
+                ]
+            }
+        ]
+    }
+}
+
+func buildCloudRunTriggersTab(input: Json) Json {
+    triggers := input.rows("triggers")
+
+    createTriggerAction := Json {
+        "type": "prompt-nosql-command",
+        command: "createTrigger",
+        title: "Create Eventarc trigger",
+        description: "Connect this service to an event source. The trigger's destination is set to this Cloud Run service automatically.",
+        fields: [
+            Json {
+                key: "name",
+                label: "Trigger name",
+                kind: "text",
+                required: true,
+                placeholder: "my-trigger",
+                description: "Lowercase letters, digits, and dashes (max 63 chars)."
+            },
+            Json {
+                key: "eventSource",
+                label: "Event source",
+                kind: "select",
+                required: true,
+                defaultValue: "pubsub",
+                options: [
+                    Json { id: "pubsub", label: "Pub/Sub message" },
+                    Json { id: "storage-finalized", label: "Cloud Storage: Object finalized" },
+                    Json { id: "storage-deleted", label: "Cloud Storage: Object deleted" },
+                    Json { id: "audit-log", label: "Cloud Audit Log entry" },
+                    Json { id: "custom", label: "Custom (advanced)" }
+                ]
+            },
+            Json {
+                key: "pubsubTopic",
+                label: "Pub/Sub topic (optional)",
+                kind: "resource-picker",
+                required: false,
+                description: "Leave blank to let Eventarc auto-create a topic.",
+                showWhen: Json { fieldKey: "eventSource", fieldValue: "pubsub" },
+                associationSources: [
+                    Json { pluginId: "gcp", resourceTypeId: "pubsub-topic", outputKey: "topicName" }
+                ]
+            },
+            Json {
+                key: "storageBucket",
+                label: "GCS bucket",
+                kind: "resource-picker",
+                required: true,
+                showWhen: Json { fieldKey: "eventSource", fieldValue: "storage-finalized" },
+                associationSources: [
+                    Json { pluginId: "gcp", resourceTypeId: "gcs-bucket", outputKey: "bucketName" }
+                ]
+            },
+            Json {
+                key: "storageBucket",
+                label: "GCS bucket",
+                kind: "resource-picker",
+                required: true,
+                showWhen: Json { fieldKey: "eventSource", fieldValue: "storage-deleted" },
+                associationSources: [
+                    Json { pluginId: "gcp", resourceTypeId: "gcs-bucket", outputKey: "bucketName" }
+                ]
+            },
+            Json {
+                key: "auditService",
+                label: "Audit service name",
+                kind: "text",
+                required: true,
+                placeholder: "compute.googleapis.com",
+                showWhen: Json { fieldKey: "eventSource", fieldValue: "audit-log" }
+            },
+            Json {
+                key: "auditMethod",
+                label: "Audit method name",
+                kind: "text",
+                required: true,
+                placeholder: "v1.compute.instances.delete",
+                showWhen: Json { fieldKey: "eventSource", fieldValue: "audit-log" }
+            },
+            Json {
+                key: "customType",
+                label: "Event type",
+                kind: "text",
+                required: true,
+                placeholder: "google.cloud.firestore.document.v1.created",
+                showWhen: Json { fieldKey: "eventSource", fieldValue: "custom" }
+            },
+            Json {
+                key: "customFilters",
+                label: "Additional filters (JSON)",
+                kind: "text",
+                required: false,
+                multiline: true,
+                placeholder: "[{\"attribute\":\"database\",\"value\":\"(default)\"}]",
+                description: "Optional JSON array of {attribute, value} objects.",
+                showWhen: Json { fieldKey: "eventSource", fieldValue: "custom" }
+            },
+            Json {
+                key: "serviceAccount",
+                label: "Service account (optional)",
+                kind: "resource-picker",
+                required: false,
+                description: "Leave blank to use the default Compute SA.",
+                associationSources: [
+                    Json { pluginId: "gcp", resourceTypeId: "gcp-service-account", outputKey: "email" }
+                ]
+            }
+        ],
+        submitLabel: "Create trigger"
+    }
+
+    var sections: Json[] = []
+    if triggers.length == 0 {
+        sections.push(Json {
+            kind: "section",
+            children: [
+                Json {
+                    kind: "text",
+                    content: "No Eventarc triggers point at this service. Use Create trigger to wire one up to Pub/Sub, Cloud Storage, Audit Logs, or any custom event source.",
+                    variant: "muted"
+                },
+                Json { kind: "action", label: "+ Create trigger", action: createTriggerAction }
+            ]
+        })
+    } else {
+        var rows: Json[] = []
+        for trig in triggers {
+            evType := fieldString(trig, "eventType")
+            transport := fieldString(trig, "transport")
+            sa := fieldString(trig, "serviceAccount")
+            createTime := fieldString(trig, "createTime")
+            rows.push(Json {
+                cells: Json {
+                    name: fieldString(trig, "name"),
+                    eventType: evType != "" ? evType : "—",
+                    transport: transport != "" ? transport : "—",
+                    serviceAccount: sa != "" ? sa : "—",
+                    created: createTime != "" ? formatDisplayTime(createTime) : "—"
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: "Trigger" },
+                        Json { key: "eventType", label: "Event type", mono: true, width: "wide" },
+                        Json { key: "transport", label: "Transport", width: "narrow" },
+                        Json { key: "serviceAccount", label: "Service account", mono: true },
+                        Json { key: "created", label: "Created" }
+                    ],
+                    rows: jsonValue(rows)
+                }
+            ]
+        })
+
+        for trig in triggers {
+            trigName := fieldString(trig, "name")
+            evType := fieldString(trig, "eventType")
+            sections.push(Json {
+                kind: "section",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Trigger", value: trigName },
+                            Json { key: "Event type", value: evType != "" ? evType : "—" }
+                        ]
+                    },
+                    Json {
+                        kind: "action",
+                        label: "Delete " + trigName,
+                        variant: "danger",
+                        action: Json {
+                            "type": "prompt-nosql-command",
+                            command: "deleteTrigger",
+                            title: "Delete trigger " + trigName + "?",
+                            description: "Removes the Eventarc trigger. Events from the configured source will no longer reach this service.",
+                            fields: [
+                                Json {
+                                    key: "triggerName",
+                                    label: "Trigger name",
+                                    kind: "text",
+                                    required: true,
+                                    defaultValue: trigName,
+                                    hidden: true
+                                }
+                            ],
+                            submitLabel: "Delete trigger",
+                            danger: true
+                        }
+                    }
+                ]
+            })
+        }
+    }
+
+    return Json {
+        id: "cloud-run-triggers",
+        label: "Triggers",
+        sections: jsonValue(sections),
+        headerActions: [Json { kind: "action", label: "+ Create trigger", action: createTriggerAction }]
+    }
+}
+
+export func renderCloudRunService(resource: Json, base: Json) Json {
+    cloudRunInput := parseCloudRunInput(resource, false)
+    var out = base
+    out = out.set("subtitle", jsonValue(cloudRunInput.text("region")))
+    out = out.set("sections", jsonValue([buildCloudRunServiceInfoSection(cloudRunInput)]))
+    out = out.set("metricsCapability", Json { defaultTimeRangeMs: 86400000 })
+    out = out.set("logs", Json { defaultTailLines: 200 })
+    out = out.set("manifestEditor", Json { language: "yaml", readOnly: true, resourceKind: "Service" })
+    newTabs := [
+        buildCloudRunRevisionsTab(cloudRunInput),
+        buildCloudRunNetworkingTab(cloudRunInput),
+        buildCloudRunSecurityTab(cloudRunInput),
+        buildCloudRunSourceTab(cloudRunInput),
+        buildCloudRunTriggersTab(cloudRunInput)
+    ]
+    out = out.set("customTabs", jsonValue(concatJson(out.rows("customTabs"), newTabs)))
+    return out
+}
+
+export func renderCloudFunction(resource: Json, base: Json) Json {
+    f := objOrEmpty(resource, "fields")
+    cloudRunInput := parseCloudRunInput(resource, true)
+
+    runtime := fieldString(f, "runtime")
+    entryPoint := fieldString(f, "entryPoint")
+    environment := fieldString(f, "environment")
+    minInstances := fieldString(f, "minInstances")
+    maxInstances := fieldString(f, "maxInstances")
+    concurrency := fieldString(f, "concurrency")
+    availableMemory := fieldString(f, "availableMemory")
+    timeout := fieldString(f, "timeout")
+    stateMessage := fieldString(f, "stateMessage")
+    buildId := fieldString(f, "buildId")
+
+    var functionInfoItems: Json[] = []
+    if runtime != "" { functionInfoItems.push(Json { key: "Runtime", value: runtime }) }
+    if entryPoint != "" { functionInfoItems.push(Json { key: "Entry point", value: entryPoint }) }
+    if environment != "" { functionInfoItems.push(Json { key: "Environment", value: environment }) }
+    if minInstances != "" { functionInfoItems.push(Json { key: "Min instances", value: minInstances }) }
+    if maxInstances != "" { functionInfoItems.push(Json { key: "Max instances", value: maxInstances }) }
+    if concurrency != "" { functionInfoItems.push(Json { key: "Concurrency", value: concurrency }) }
+    if availableMemory != "" { functionInfoItems.push(Json { key: "Memory", value: availableMemory }) }
+    if timeout != "" { functionInfoItems.push(Json { key: "Timeout (s)", value: timeout }) }
+
+    functionInfoSection := Json {
+        kind: "section",
+        title: "Function info",
+        children: [
+            Json {
+                kind: "key-value-list",
+                items: jsonValue(functionInfoItems)
+            }
+        ]
+    }
+
+    var sections: Json[] = [
+        functionInfoSection,
+        buildCloudRunServiceInfoSection(cloudRunInput)
+    ]
+    if stateMessage != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "State message",
+            children: [
+                Json {
+                    kind: "text",
+                    content: stateMessage,
+                    variant: "muted"
+                }
+            ]
+        })
+    }
+
+    var sourceTab = buildCloudRunSourceTab(cloudRunInput)
+    var gen2SourceItems: Json[] = []
+    if runtime != "" { gen2SourceItems.push(Json { key: "Runtime", value: runtime }) }
+    if entryPoint != "" { gen2SourceItems.push(Json { key: "Entry point", value: entryPoint }) }
+    sourceLoc := cloudRunInput.text("sourceLocation")
+    if sourceLoc != "" {
+        gen2SourceItems.push(Json { key: "Source archive", value: sourceLoc, copyable: true })
+    }
+    if buildId != "" { gen2SourceItems.push(Json { key: "Build ID", value: buildId }) }
+    if gen2SourceItems.length > 0 {
+        buildSec := Json {
+            kind: "section",
+            title: "Function build",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: jsonValue(gen2SourceItems)
+                }
+            ]
+        }
+        sourceTab = sourceTab.set("sections", jsonValue(concatJson(sourceTab.rows("sections"), [buildSec])))
+    }
+
+    var out = base
+    out = out.set("subtitle", jsonValue(cloudRunInput.text("region")))
+    out = out.set("sections", jsonValue(sections))
+    out = out.set("metricsCapability", Json { defaultTimeRangeMs: 86400000 })
+    out = out.set("logs", Json { defaultTailLines: 200 })
+    out = out.set("manifestEditor", Json { language: "yaml", readOnly: true, resourceKind: "Service" })
+    newTabs := [
+        buildCloudRunRevisionsTab(cloudRunInput),
+        buildCloudRunNetworkingTab(cloudRunInput),
+        buildCloudRunSecurityTab(cloudRunInput),
+        sourceTab,
+        buildCloudRunTriggersTab(cloudRunInput)
+    ]
+    out = out.set("customTabs", jsonValue(concatJson(out.rows("customTabs"), newTabs)))
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Firestore database detail renderer (from firestore-detail-renderers.ts)
+// ---------------------------------------------------------------------------
+
+export func renderFirestoreDatabase(resource: Json, base: Json) Json {
+    fields := objOrEmpty(resource, "fields")
+    ro := objOrEmpty(resource, "resolvedOutputs")
+
+    editionRaw := fieldString(fields, "databaseEdition")
+    edition := editionRaw != "" ? editionRaw : "STANDARD"
+    dbTypeRaw := fieldString(fields, "type")
+    dbType := dbTypeRaw != "" ? dbTypeRaw : "FIRESTORE_NATIVE"
+    isMongoCompat := edition == "ENTERPRISE" && dbType == "FIRESTORE_NATIVE"
+
+    var subtitle = "Firestore Native"
+    if edition == "ENTERPRISE" {
+        subtitle = "Firestore Enterprise"
+    } else if dbType == "DATASTORE_MODE" {
+        subtitle = "Firestore (Datastore mode)"
+    }
+
+    collections := parseJsonArr(ro.get("firestoreCollections"))
+    indexes := parseJsonArr(ro.get("firestoreIndexes"))
+    schedules := parseJsonArr(ro.get("firestoreBackupSchedules"))
+    ttlConfigs := parseJsonArr(ro.get("firestoreTtl"))
+    operations := parseJsonArr(ro.get("firestoreOperations"))
+    rulesInfo := parseJsonObj(ro.get("firestoreRules"))
+    backups := parseJsonArr(ro.get("firestoreBackups"))
+    extras := parseJsonObj(ro.get("firestoreDatabaseExtras"))
+    metrics := parseJsonObj(ro.get("firestoreUsageMetrics"))
+    iamInfo := parseJsonObj(ro.get("firestoreIam"))
+    indexesError := fieldString(ro, "firestoreIndexesError")
+
+    dbNameField := fieldString(fields, "name")
+    dbLabel := dbNameField != "" ? dbNameField : resource.text("displayName")
+    var noSqlBrowser = Json {
+        driver: isMongoCompat ? "mongodb-peer" : "firestore",
+        databaseLabel: dbLabel
+    }
+    if isMongoCompat {
+        noSqlBrowser = noSqlBrowser.set("helpText", jsonValue("Enterprise databases with MongoDB compatibility speak the MongoDB wire protocol. Link a MongoDB account in your sidebar to browse this database inline."))
+    }
+
+    // Index pills
+    var indexPills: Json[] = []
+    for idx in indexes {
+        idxFull := fieldString(idx, "fullName")
+        idxFields := fieldString(idx, "fieldsDesc")
+        idxName := fieldString(idx, "name")
+        idxGroup := fieldString(idx, "collectionGroup")
+        idxState := fieldString(idx, "state")
+        var dotStatus = "info"
+        if idxState == "READY" {
+            dotStatus = "healthy"
+        } else if idxState == "CREATING" {
+            dotStatus = "provisioning"
+        } else if idxState == "NEEDS_REPAIR" {
+            dotStatus = "error"
+        }
+        dispName := idxFields != "" ? idxFields : idxName
+        indexPills.push(Json {
+            pluginId: "gcp",
+            resourceTypeId: "firestore-index",
+            resourceId: idxFull,
+            displayName: dispName,
+            badges: [
+                Json { kind: "badge", label: idxGroup != "" ? idxGroup : "—", color: "blue" },
+                Json { kind: "badge", label: idxState != "" ? idxState : "READY", color: "gray" }
+            ],
+            status: makeStatusDot(dotStatus, idxState),
+            onClickAction: Json {
+                "type": "prompt-nosql-command",
+                command: "deleteIndex",
+                title: "Delete index on " + idxGroup,
+                description: dispName + ". Queries that depended on this index will stop working.",
+                fields: [
+                    Json {
+                        key: "indexName",
+                        label: "Index resource name",
+                        kind: "text",
+                        required: true,
+                        defaultValue: idxFull,
+                        hidden: true
+                    }
+                ],
+                submitLabel: "Delete index",
+                danger: true
+            }
+        })
+    }
+
+    // Schedule pills
+    var schedulePills: Json[] = []
+    for sched in schedules {
+        sFull := fieldString(sched, "fullName")
+        sName := fieldString(sched, "name")
+        sRec := fieldString(sched, "recurrence")
+        sRet := fieldString(sched, "retention")
+        var sBadges: Json[] = [Json { kind: "badge", label: sRec, color: "blue" }]
+        if sRet != "" {
+            sBadges.push(Json { kind: "badge", label: sRet, color: "gray" })
+        }
+        schedulePills.push(Json {
+            pluginId: "gcp",
+            resourceTypeId: "firestore-backup-schedule",
+            resourceId: sFull,
+            displayName: sName,
+            badges: jsonValue(sBadges),
+            status: Json { kind: "status-dot", status: "healthy", label: "Active" },
+            onClickAction: Json {
+                "type": "prompt-nosql-command",
+                command: "deleteBackupSchedule",
+                title: "Delete schedule " + sName,
+                description: sRec + " backup schedule retained for " + (sRet != "" ? sRet : "an unspecified period") + ". Existing backups are unaffected.",
+                fields: [
+                    Json {
+                        key: "scheduleName",
+                        label: "Schedule resource name",
+                        kind: "text",
+                        required: true,
+                        defaultValue: sFull,
+                        hidden: true
+                    }
+                ],
+                submitLabel: "Delete schedule",
+                danger: true
+            }
+        })
+    }
+
+    createIndexAction := Json {
+        "type": "prompt-nosql-command",
+        command: "createIndex",
+        title: "Create composite index",
+        fields: [
+            Json {
+                key: "collection",
+                label: "Collection",
+                description: "Collection group to index. Firestore applies the index to every sub-collection with this id.",
+                kind: "text",
+                required: true,
+                placeholder: "users"
+            },
+            Json {
+                key: "fields",
+                label: "Fields",
+                description: "Add each field you want to index and pick an order.",
+                kind: "key-value-list",
+                required: true,
+                entryKeyName: "fieldPath",
+                entryValueName: "order",
+                entryKeyLabel: "Field path",
+                entryKeyPlaceholder: "email",
+                entryValueLabel: "Order",
+                entryValueOptions: [
+                    Json { id: "ASCENDING", label: "Asc" },
+                    Json { id: "DESCENDING", label: "Desc" },
+                    Json { id: "CONTAINS", label: "Array contains" }
+                ],
+                entryValueDefault: "ASCENDING",
+                addLabel: "+ Add field",
+                minEntries: 1
+            },
+            Json {
+                key: "queryScope",
+                label: "Query scope",
+                kind: "select",
+                required: true,
+                defaultValue: "COLLECTION",
+                options: [
+                    Json { id: "COLLECTION", label: "Collection" },
+                    Json { id: "COLLECTION_GROUP", label: "Collection group" }
+                ]
+            }
+        ],
+        submitLabel: "Create index"
+    }
+
+    createScheduleAction := Json {
+        "type": "prompt-nosql-command",
+        command: "createBackupSchedule",
+        title: "Create backup schedule",
+        fields: [
+            Json {
+                key: "recurrence",
+                label: "Recurrence",
+                kind: "select",
+                required: true,
+                defaultValue: "daily",
+                options: [
+                    Json { id: "daily", label: "Daily" },
+                    Json { id: "weekly", label: "Weekly" }
+                ]
+            },
+            Json {
+                key: "retentionSeconds",
+                label: "Retention (seconds)",
+                description: "How long each backup is kept. 604800 = 7 days; 3024000 = 35 days.",
+                kind: "number",
+                required: true,
+                defaultValue: "604800",
+                minValue: 3600,
+                maxValue: 3024000,
+                stepValue: 3600
+            },
+            Json {
+                key: "weekDay",
+                label: "Day of week",
+                kind: "select",
+                required: true,
+                defaultValue: "MONDAY",
+                showWhen: Json { fieldKey: "recurrence", fieldValue: "weekly" },
+                options: [
+                    Json { id: "MONDAY", label: "Monday" },
+                    Json { id: "TUESDAY", label: "Tuesday" },
+                    Json { id: "WEDNESDAY", label: "Wednesday" },
+                    Json { id: "THURSDAY", label: "Thursday" },
+                    Json { id: "FRIDAY", label: "Friday" },
+                    Json { id: "SATURDAY", label: "Saturday" },
+                    Json { id: "SUNDAY", label: "Sunday" }
+                ]
+            }
+        ],
+        submitLabel: "Create schedule"
+    }
+
+    // TTL pills
+    var ttlPills: Json[] = []
+    for ttlItem in ttlConfigs {
+        tFull := fieldString(ttlItem, "fullName")
+        tGroup := fieldString(ttlItem, "collectionGroup")
+        tField := fieldString(ttlItem, "fieldPath")
+        tState := fieldString(ttlItem, "state")
+        ttlPills.push(Json {
+            pluginId: "gcp",
+            resourceTypeId: "firestore-ttl-config",
+            resourceId: tFull,
+            displayName: tGroup + "." + tField,
+            badges: [Json { kind: "badge", label: tState != "" ? tState : "ACTIVE", color: "blue" }],
+            status: makeStatusDot(tState == "ACTIVE" ? "healthy" : "provisioning", tState),
+            onClickAction: Json {
+                "type": "prompt-nosql-command",
+                command: "unsetTtl",
+                title: "Remove TTL on " + tGroup + "." + tField,
+                description: "Stop expiring documents based on this field. Existing documents are not deleted by this action.",
+                fields: [
+                    Json {
+                        key: "fieldFullName",
+                        label: "Field resource name",
+                        kind: "text",
+                        required: true,
+                        defaultValue: tFull,
+                        hidden: true
+                    }
+                ],
+                submitLabel: "Remove TTL",
+                danger: true
+            }
+        })
+    }
+
+    // Operation pills
+    var operationPills: Json[] = []
+    for op in operations {
+        opFull := fieldString(op, "fullName")
+        opKind := fieldString(op, "kind")
+        opId := fieldString(op, "id")
+        opState := fieldString(op, "state")
+        opErr := fieldString(op, "error")
+        var opStatus = "provisioning"
+        if opErr != "" || opState == "FAILED" {
+            opStatus = "error"
+        } else if opState == "SUCCESSFUL" || opState == "DONE" {
+            opStatus = "healthy"
+        } else if opState == "CANCELLED" {
+            opStatus = "info"
+        }
+        opLabel := opErr != "" ? "Error" : (opState != "" ? opState : "Running")
+        operationPills.push(Json {
+            pluginId: "gcp",
+            resourceTypeId: "firestore-operation",
+            resourceId: opFull,
+            displayName: opKind != "" ? opKind : opId,
+            badges: [Json { kind: "badge", label: opState != "" ? opState : "—", color: "gray" }],
+            status: Json { kind: "status-dot", status: opStatus, label: opLabel },
+            nonInteractive: true
+        })
+    }
+
+    // Completed backups pills
+    var backupPills: Json[] = []
+    for bk in backups {
+        bFull := fieldString(bk, "fullName")
+        bName := fieldString(bk, "name")
+        bState := fieldString(bk, "state")
+        bSnap := fieldString(bk, "snapshotTime")
+        bSizeVal := bk.get("sizeBytes")
+        var bBadges: Json[] = [Json { kind: "badge", label: bState != "" ? bState : "—", color: "blue" }]
+        if jsonTruthy(bSizeVal) {
+            bBadges.push(Json { kind: "badge", label: formatBackupSize(bSizeVal), color: "gray" })
+        }
+        backupPills.push(Json {
+            pluginId: "gcp",
+            resourceTypeId: "firestore-backup",
+            resourceId: bFull,
+            displayName: bName,
+            badges: jsonValue(bBadges),
+            status: Json {
+                kind: "status-dot",
+                status: bState == "READY" ? "healthy" : "provisioning",
+                label: bSnap != "" ? formatRelativeTime(bSnap) : bState
+            }
+        })
+    }
+
+    // Indexes tab emptyText
+    var indexesEmptyText = "No composite indexes defined."
+    if indexesError != "" {
+        indexesEmptyText = "Failed to list indexes: " + indexesError
+    } else if isMongoCompat {
+        indexesEmptyText = "No Firestore-native composite indexes defined. MongoDB-style indexes on Enterprise DBs are managed via the MongoDB driver (Documents tab)."
+    }
+
+    // Usage tab children
+    metricsAvailable := metrics.flag("available")
+    metricsErr := fieldString(metrics, "error")
+    var usageLast24Children: Json[] = []
+    if metricsAvailable {
+        storageVal := metrics.get("storageBytes")
+        storageStr := jsonTruthy(storageVal) ? formatBackupSize(storageVal) : "—"
+        usageLast24Children.push(Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Document reads", value: formatLocaleNumber(metrics.num("reads24h")) },
+                Json { key: "Document writes", value: formatLocaleNumber(metrics.num("writes24h")) },
+                Json { key: "Document deletes", value: formatLocaleNumber(metrics.num("deletes24h")) },
+                Json { key: "Storage", value: storageStr }
+            ]
+        })
+    } else {
+        usageLast24Children.push(Json {
+            kind: "text",
+            content: metricsErr != "" ? metricsErr : "Metrics unavailable.",
+            variant: "muted"
+        })
+        if isPermissionError(metricsErr) {
+            usageLast24Children.push(Json {
+                kind: "text",
+                content: "Grant roles/monitoring.viewer to this service account to show live reads/writes/storage here.",
+                variant: "muted"
+            })
+        }
+    }
+
+    // Security tab (Rules + IAM)
+    defaultRulesTemplate := "rules_version = '2';\nservice cloud.firestore {\nmatch /databases/{database}/documents {\n  match /{document=**} {\n    allow read, write: if false;\n  }\n}\n}\n"
+    rulesContent := fieldString(rulesInfo, "content")
+    rulesErr := fieldString(rulesInfo, "error")
+    rulesUpdateTime := fieldString(rulesInfo, "updateTime")
+    rulesName := fieldString(rulesInfo, "rulesetName")
+
+    editRulesAction := Json {
+        "type": "prompt-nosql-command",
+        command: "deployRules",
+        title: rulesContent != "" ? "Edit security rules" : "Deploy security rules",
+        description: "Compiles the source into a new ruleset and updates the release for this database. Takes effect in seconds.",
+        fields: [
+            Json {
+                key: "source",
+                label: "firestore.rules",
+                description: "Firestore Security Rules source. See firebase.google.com/docs/rules/rules-language.",
+                kind: "text",
+                required: true,
+                multiline: true,
+                defaultValue: rulesContent != "" ? rulesContent : defaultRulesTemplate
+            }
+        ],
+        submitLabel: "Deploy rules"
+    }
+
+    var rulesChildren: Json[] = []
+    if rulesErr != "" && rulesContent == "" {
+        rulesChildren.push(Json { kind: "text", content: rulesErr, variant: "muted" })
+        if isPermissionError(rulesErr) {
+            rulesChildren.push(Json {
+                kind: "text",
+                content: "Grant roles/firebaserules.viewer to this service account to show the deployed firestore.rules here.",
+                variant: "muted"
+            })
+        }
+    } else if rulesContent != "" {
+        var rItems: Json[] = []
+        if rulesUpdateTime != "" {
+            rItems.push(Json { key: "Last deployed", value: formatRelativeTime(rulesUpdateTime) })
+        }
+        if rulesName != "" {
+            shortRuleset := lastSegment(rulesName)
+            rItems.push(Json { key: "Ruleset", value: shortRuleset != "" ? shortRuleset : rulesName })
+        }
+        rulesChildren.push(Json { kind: "key-value-list", items: jsonValue(rItems) })
+        rulesChildren.push(Json { kind: "text", content: rulesContent, variant: "mono" })
+    } else {
+        rulesChildren.push(Json {
+            kind: "text",
+            content: "No rules deployed yet. Without them, access is controlled by project IAM only.",
+            variant: "muted"
+        })
+    }
+
+    grantRoleAction := Json {
+        "type": "prompt-nosql-command",
+        command: "grantIamRole",
+        title: "Grant Firestore role",
+        description: "Adds a project IAM binding. Use the user:, serviceAccount:, or group: prefix for the principal.",
+        fields: [
+            Json {
+                key: "role",
+                label: "Role",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "roles/datastore.user", label: "Datastore User (read/write)" },
+                    Json { id: "roles/datastore.viewer", label: "Datastore Viewer (read-only)" },
+                    Json { id: "roles/datastore.owner", label: "Datastore Owner (full access)" },
+                    Json { id: "roles/datastore.indexAdmin", label: "Datastore Index Admin" },
+                    Json { id: "roles/datastore.importExportAdmin", label: "Datastore Import/Export Admin" },
+                    Json { id: "roles/datastore.keyVisualizerViewer", label: "Datastore Key Visualizer Viewer" },
+                    Json { id: "roles/firebaserules.admin", label: "Firebase Rules Admin" },
+                    Json { id: "roles/firebaserules.viewer", label: "Firebase Rules Viewer" }
+                ],
+                defaultValue: "roles/datastore.user"
+            },
+            Json {
+                key: "member",
+                label: "Principal",
+                description: "user:alice@example.com, serviceAccount:…@…iam.gserviceaccount.com, or group:ops@example.com",
+                kind: "text",
+                required: true,
+                placeholder: "user:alice@example.com"
+            }
+        ],
+        submitLabel: "Grant role"
+    }
+
+    var flatBindings: Json[] = []
+    for b in iamInfo.rows("bindings") {
+        bRole := fieldString(b, "role")
+        for mVal in b.rows("members") {
+            member := mVal.asText()
+            colon := indexOf(member, ":")
+            pType := colon > 0 ? substring(member, 0, colon) : "principal"
+            principal := colon > 0 ? substring(member, colon + 1, len(member)) : member
+            flatBindings.push(Json {
+                role: bRole,
+                pType,
+                principal,
+                raw: member
+            })
+        }
+    }
+
+    var revokeOptions: Json[] = []
+    for fb in flatBindings {
+        fbRole := fb.text("role")
+        fbRaw := fb.text("raw")
+        revokeOptions.push(Json {
+            id: fbRole + "|" + fbRaw,
+            label: stripPrefix(fbRole, "roles/") + ": " + fbRaw
+        })
+    }
+    firstRevoke := flatBindings.length > 0 ? (flatBindings[0].text("role") + "|" + flatBindings[0].text("raw")) : ""
+    revokeAction := Json {
+        "type": "prompt-nosql-command",
+        command: "revokeIamMember",
+        title: "Revoke Firestore role",
+        description: "Removes one principal from one role binding. The binding is deleted when the last member is removed.",
+        fields: [
+            Json {
+                key: "binding",
+                label: "Binding to revoke",
+                kind: "select",
+                required: true,
+                options: jsonValue(revokeOptions),
+                defaultValue: firstRevoke
+            }
+        ],
+        submitLabel: "Revoke",
+        danger: true
+    }
+
+    iamErr := fieldString(iamInfo, "error")
+    var iamChildren: Json[] = []
+    if iamErr != "" {
+        iamChildren.push(Json { kind: "text", content: iamErr, variant: "muted" })
+        if isPermissionError(iamErr) {
+            iamChildren.push(Json {
+                kind: "text",
+                content: "Grant roles/resourcemanager.projectIamAdmin (or roles/iam.securityReviewer for read-only) to list and manage IAM bindings.",
+                variant: "muted"
+            })
+        }
+    } else if flatBindings.length == 0 {
+        iamChildren.push(Json {
+            kind: "text",
+            content: "No Firestore-related IAM bindings on this project. Grant a role to let principals access the database.",
+            variant: "muted"
+        })
+    } else {
+        iamChildren.push(Json {
+            kind: "text",
+            content: "Firestore access is controlled by project-level IAM. Grant, revoke, or review role bindings below.",
+            variant: "muted"
+        })
+        var iamRows: Json[] = []
+        for fb in flatBindings {
+            iamRows.push(Json {
+                cells: Json {
+                    role: stripPrefix(fb.text("role"), "roles/"),
+                    "type": fb.text("pType"),
+                    principal: fb.text("principal")
+                }
+            })
+        }
+        iamChildren.push(Json {
+            kind: "table",
+            emphasizeFirstColumn: true,
+            columns: [
+                Json { key: "role", label: "Role" },
+                Json { key: "type", label: "Type", width: "narrow" },
+                Json { key: "principal", label: "Principal", mono: true }
+            ],
+            rows: jsonValue(iamRows)
+        })
+    }
+
+    var secHeaderActions: Json[] = [
+        Json {
+            kind: "action",
+            label: rulesContent != "" ? "Edit rules" : "Deploy rules",
+            action: editRulesAction
+        },
+        Json { kind: "action", label: "Grant role", action: grantRoleAction }
+    ]
+    if flatBindings.length > 0 {
+        secHeaderActions.push(Json {
+            kind: "action",
+            label: "Revoke member",
+            variant: "danger",
+            action: revokeAction
+        })
+    }
+
+    pitrEnabled := fieldString(extras, "pointInTimeRecoveryEnablement") == "POINT_IN_TIME_RECOVERY_ENABLED"
+    earliestVersion := fieldString(extras, "earliestVersionTime")
+
+    firestoreCustomTabs := [
+        Json {
+            id: "indexes",
+            label: "Indexes",
+            childGroups: [
+                Json {
+                    title: "Composite indexes",
+                    items: jsonValue(indexPills),
+                    emptyText: indexesEmptyText,
+                    createLabel: "+ Create index",
+                    createAction: createIndexAction
+                }
+            ]
+        },
+        Json {
+            id: "disaster-recovery",
+            label: "Disaster recovery",
+            childGroups: [
+                Json {
+                    title: "Backup schedules",
+                    items: jsonValue(schedulePills),
+                    emptyText: "No backup schedules configured.",
+                    createLabel: "+ Create schedule",
+                    createAction: createScheduleAction
+                },
+                Json {
+                    title: "Completed backups",
+                    items: jsonValue(backupPills),
+                    emptyText: "No backups yet. Completed backups from your schedules will appear here."
+                }
+            ],
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Point-in-time recovery",
+                    children: [
+                        Json {
+                            kind: "key-value-list",
+                            items: [
+                                Json { key: "State", value: pitrEnabled ? "Enabled" : "Disabled" },
+                                Json {
+                                    key: "Retention window",
+                                    value: formatPitrRetention(fieldString(extras, "versionRetentionPeriod"))
+                                },
+                                Json {
+                                    key: "Earliest readable timestamp",
+                                    value: earliestVersion != "" ? earliestVersion : "—"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        },
+        Json {
+            id: "ttl",
+            label: "Time-to-live",
+            childGroups: [
+                Json {
+                    title: "TTL policies",
+                    items: jsonValue(ttlPills),
+                    emptyText: "No TTL policies configured. Add one to auto-delete documents by timestamp.",
+                    createLabel: "+ Set TTL",
+                    createAction: Json {
+                        "type": "prompt-nosql-command",
+                        command: "setTtl",
+                        title: "Set TTL policy",
+                        description: "Documents in the chosen collection group whose field holds a past timestamp will be deleted within 24 hours.",
+                        fields: [
+                            Json {
+                                key: "collectionGroup",
+                                label: "Collection group",
+                                kind: "text",
+                                required: true,
+                                placeholder: "sessions"
+                            },
+                            Json {
+                                key: "fieldPath",
+                                label: "Field name",
+                                description: "A timestamp field on your documents (e.g. expiresAt). Documents whose value is in the past are deleted within 24 hours. Use dotted paths for nested fields.",
+                                kind: "text",
+                                required: true,
+                                placeholder: "expiresAt"
+                            }
+                        ],
+                        submitLabel: "Set TTL"
+                    }
+                }
+            ]
+        },
+        Json {
+            id: "operations",
+            label: "Operations",
+            headerActions: [
+                Json {
+                    kind: "action",
+                    label: "Export",
+                    action: Json {
+                        "type": "prompt-nosql-command",
+                        command: "exportDocuments",
+                        title: "Export database",
+                        description: "Write all documents (or selected collections) to a GCS bucket. The service account must have `roles/storage.objectAdmin` on the destination bucket.",
+                        fields: [
+                            Json {
+                                key: "outputUri",
+                                label: "GCS output prefix",
+                                description: "gs://bucket-name/some/path (an export folder is created under it).",
+                                kind: "text",
+                                required: true,
+                                placeholder: "gs://my-bucket/firestore-exports"
+                            },
+                            Json {
+                                key: "collectionIds",
+                                label: "Collections to export (comma-separated)",
+                                description: "Leave blank to export every collection.",
+                                kind: "text",
+                                required: false,
+                                placeholder: "users, orders"
+                            }
+                        ],
+                        submitLabel: "Start export"
+                    }
+                },
+                Json {
+                    kind: "action",
+                    label: "Import",
+                    action: Json {
+                        "type": "prompt-nosql-command",
+                        command: "importDocuments",
+                        title: "Import database",
+                        description: "Import documents from a previous Firestore export. Existing documents with the same id are overwritten.",
+                        fields: [
+                            Json {
+                                key: "inputUri",
+                                label: "GCS input prefix",
+                                kind: "text",
+                                required: true,
+                                placeholder: "gs://my-bucket/firestore-exports/2026-04-24T12:00:00Z"
+                            },
+                            Json {
+                                key: "collectionIds",
+                                label: "Collections to import (comma-separated)",
+                                description: "Leave blank to import every collection in the export.",
+                                kind: "text",
+                                required: false
+                            }
+                        ],
+                        submitLabel: "Start import"
+                    }
+                }
+            ],
+            childGroups: [
+                Json {
+                    title: "Recent operations",
+                    items: jsonValue(operationPills),
+                    emptyText: "No recent import or export operations."
+                }
+            ]
+        },
+        Json {
+            id: "usage",
+            label: "Usage",
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Last 24 hours",
+                    children: jsonValue(usageLast24Children)
+                },
+                Json {
+                    kind: "section",
+                    title: "Resources",
+                    children: [
+                        Json {
+                            kind: "key-value-list",
+                            items: [
+                                Json { key: "Collections", value: "" + collections.length },
+                                Json { key: "Composite indexes", value: "" + indexes.length },
+                                Json { key: "Backup schedules", value: "" + schedules.length },
+                                Json { key: "Completed backups", value: "" + backups.length },
+                                Json { key: "TTL policies", value: "" + ttlConfigs.length },
+                                Json { key: "Recent operations", value: "" + operations.length }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        },
+        Json {
+            id: "security",
+            label: "Security",
+            headerActions: jsonValue(secHeaderActions),
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Active ruleset",
+                    children: jsonValue(rulesChildren)
+                },
+                Json {
+                    kind: "section",
+                    title: "IAM",
+                    children: jsonValue(iamChildren)
+                }
+            ]
+        }
+    ]
+
+    var out = base
+    out = out.set("subtitle", jsonValue(subtitle))
+    out = out.set("noSqlBrowser", noSqlBrowser)
+    out = out.set("customTabs", jsonValue(concatJson(out.rows("customTabs"), firestoreCustomTabs)))
+    return out
+}

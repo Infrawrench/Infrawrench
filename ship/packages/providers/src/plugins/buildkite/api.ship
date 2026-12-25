@@ -1,0 +1,348 @@
+import { readJson, jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, startsWith, stripPrefix, replace, indexOf, toLower
+} from "std/str"
+import { max, min, finite, parseNumber } from "std/math"
+import { sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import {
+    appendQuery, followableLink, requireListPage,
+    listPageError, listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+const API_BASE = "https://api.buildkite.com/v2"
+const WEB_BASE = "https://buildkite.com"
+
+const MAX_RATE_LIMIT_WAIT_MS = 30000
+const LIST_RATE_LIMIT_WAIT_MS = 60000
+const DEFAULT_MAX_PAGES = 100
+const PICKER_MAX_PAGES = 20
+
+export func apiBase() string { return API_BASE }
+export func webBase() string { return WEB_BASE }
+export func pickerMaxPages() number { return PICKER_MAX_PAGES }
+
+export func enc(value: string) string {
+    return encodeUrlComponent(value)
+}
+
+export func statusOf(res: Json) number {
+    if res.kind() != "object" { return 0 }
+    return res.num("status")
+}
+
+export func isPermissionError(res: Json) bool {
+    s := statusOf(res)
+    return s == 401 || s == 403
+}
+
+export func isAbsent(res: Json) bool {
+    if statusOf(res) != 404 { return false }
+    return !testPattern("no organization found", "i", res.text("error"))
+}
+
+export func errorDetail(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        var parts: string[] = []
+        if parsed.get("message").kind() == "string" && parsed.text("message") != "" {
+            parts.push(parsed.text("message"))
+        }
+        errs := parsed.get("errors")
+        if errs.kind() == "array" && errs.list().length > 0 {
+            var errParts: string[] = []
+            for item in errs.list() {
+                if item.kind() == "string" {
+                    if item.asText() != "" { errParts.push(item.asText()) }
+                } else if item.kind() == "object" {
+                    var sub: string[] = []
+                    if item.get("field").kind() == "string" && item.text("field") != "" {
+                        sub.push(item.text("field"))
+                    }
+                    codeVal := item.get("code")
+                    msgVal := item.get("message")
+                    if codeVal.kind() == "string" && codeVal.asText() != "" {
+                        sub.push(codeVal.asText())
+                    } else if msgVal.kind() == "string" && msgVal.asText() != "" {
+                        sub.push(msgVal.asText())
+                    }
+                    joinedSub := join(sub, ": ")
+                    if joinedSub != "" { errParts.push(joinedSub) }
+                }
+            }
+            if errParts.length > 0 {
+                parts.push(join(errParts, "; "))
+            }
+        }
+        if parts.length > 0 {
+            return join(parts, " - ")
+        }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+func headerValue(headers: Json, name: string) string {
+    if headers.kind() != "object" { return "" }
+    lower := toLower(name)
+    for k in headers.keys() {
+        if toLower(k) == lower {
+            return headers.text(k)
+        }
+    }
+    return ""
+}
+
+func parseHeaderNumber(raw: string) number {
+    if trim(raw) == "" { return 0 }
+    n := parseNumber(raw)
+    return finite(n) ? n : 0
+}
+
+func extractRawErrorBody(res: Json, vendor: string, errorPath: string) string {
+    errStr := res.text("error")
+    prefix := vendor + " API error " + res.num("status") + " for " + errorPath + ": "
+    if startsWith(errStr, prefix) {
+        return stripPrefix(errStr, prefix)
+    }
+    return errStr
+}
+
+func doOnce(token: string, httpService: HttpHostServices, url: string, method: string, extraHeaders: Json, bodyStr: string) Json {
+    var baseHeaders = Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + token
+    }
+    if extraHeaders.kind() == "object" {
+        for k in extraHeaders.keys() {
+            baseHeaders = baseHeaders.set(k, jsonValue(extraHeaders.text(k)))
+        }
+    }
+    label := split(replace(url, API_BASE, ""), "?")[0]
+    var reqOpts = Json {
+        vendor: "Buildkite",
+        url,
+        errorPath: label,
+        method,
+        headers: baseHeaders,
+        contentType: "with-body",
+        responseAs: "text"
+    }
+    if bodyStr != "" {
+        reqOpts = reqOpts.set("body", jsonValue(bodyStr))
+    }
+    res := typedRestRequest(reqOpts, httpService)
+    if res.flag("ok") {
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            headers: res.get("headers"),
+            text: res.text("body"),
+            error: ""
+        }
+    }
+    rawBody := extractRawErrorBody(res, "Buildkite", label)
+    return Json {
+        ok: false,
+        status: res.num("status"),
+        headers: res.get("headers"),
+        text: rawBody,
+        error: "Buildkite API error " + res.num("status") + " for " + label + ": " + errorDetail(rawBody)
+    }
+}
+
+export func bkRequest(token: string, httpService: HttpHostServices, skipSleep: bool, sleepLog: number[], pathOrUrl: string, opts: Json) Json {
+    query := opts.kind() == "object" ? opts.get("query") : Json {}
+    url := startsWith(pathOrUrl, "https://") ? pathOrUrl : API_BASE + appendQuery(pathOrUrl, query)
+    method := opts.kind() == "object" && opts.text("method") != "" ? opts.text("method") : "GET"
+    extraHeaders := opts.kind() == "object" ? opts.get("headers") : Json {}
+    bodyVal := opts.kind() == "object" ? opts.get("body") : jsonValue(null)
+    hasBody := opts.kind() == "object" && opts.get("hasBody").kind() == "boolean" ? opts.flag("hasBody") : (bodyVal.present() && bodyVal.kind() != "null")
+    bodyStr := hasBody ? bodyVal.encode() : ""
+
+    var res = doOnce(token, httpService, url, method, extraHeaders, bodyStr)
+    if res.num("status") == 429 {
+        userReset := parseHeaderNumber(headerValue(res.get("headers"), "RateLimit-User-Reset"))
+        orgReset := parseHeaderNumber(headerValue(res.get("headers"), "RateLimit-Reset"))
+        resetSecs := max(userReset, orgReset)
+        effectiveSecs := resetSecs > 0 ? resetSecs : 5
+        maxWait := opts.kind() == "object" && opts.num("maxRateLimitWaitMs") > 0 ? opts.num("maxRateLimitWaitMs") : MAX_RATE_LIMIT_WAIT_MS
+        waitMs := min(maxWait, max(1, effectiveSecs) * 1000)
+        sleepLog.push(waitMs)
+        if !skipSleep {
+            sleep(waitMs)
+        }
+        res = doOnce(token, httpService, url, method, extraHeaders, bodyStr)
+    }
+    return res
+}
+
+export func bkFetch(token: string, httpService: HttpHostServices, skipSleep: bool, sleepLog: number[], path: string, opts: Json) Json {
+    res := bkRequest(token, httpService, skipSleep, sleepLog, path, opts)
+    if !res.flag("ok") {
+        return res
+    }
+    text := res.text("text")
+    if res.num("status") == 204 || text == "" {
+        return Json { ok: true, status: res.num("status"), headers: res.get("headers"), data: null, error: "" }
+    }
+    return Json { ok: true, status: res.num("status"), headers: res.get("headers"), data: readJson(text), error: "" }
+}
+
+export func nextLink(linkHeader: string) string {
+    if trim(linkHeader) == "" { return "" }
+    for part in split(linkHeader, ",") {
+        if !testPattern(";\\s*rel=\"?next\"?(?:\\s*;|$)", "i", part) { continue }
+        matches := findMatches("<([^>]+)>", "", part).list()
+        if matches.length > 0 && matches[0].list().length > 1 {
+            return trim(matches[0].list()[1].asText())
+        }
+    }
+    return ""
+}
+
+func parsePageRows(text: string, path: string) Json {
+    if text == "" {
+        return Json { ok: true, items: [] }
+    }
+    parsed := readJson(text)
+    if parsed.kind() == "missing" {
+        errVal := listPageError("Buildkite", path, "", jsonValue(text), jsonValue(text))
+        return Json { ok: false, status: 200, items: [], error: errVal.errorMessage(), incompleteList: true }
+    }
+    if parsed.kind() == "array" || parsed.kind() == "null" {
+        checked := requireListPage(parsed, "Buildkite", path, "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 200, items: [], error: checked.text("error"), incompleteList: true }
+        }
+        return Json { ok: true, items: checked.get("items") }
+    }
+    checked := requireListPage(parsed, "Buildkite", path, "items")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 200, items: [], error: checked.text("error"), incompleteList: true }
+    }
+    return Json { ok: true, items: checked.get("items") }
+}
+
+export func bkPaged(token: string, httpService: HttpHostServices, skipSleep: bool, sleepLog: number[], path: string, options: Json) Json {
+    query := options.kind() == "object" ? options.get("query") : Json {}
+    headers := options.kind() == "object" ? options.get("headers") : Json {}
+    partial := options.kind() == "object" && options.flag("partial")
+    maxPages := options.kind() == "object" && options.num("maxPages") > 0 ? options.num("maxPages") : DEFAULT_MAX_PAGES
+
+    var out: Json[] = []
+    var nextUrl = path
+    var pageUrl = API_BASE + path
+    var page = 0
+    for page < maxPages {
+        var reqOpts = Json {}
+        if page == 0 {
+            var q = Json { per_page: 100 }
+            if query.kind() == "object" {
+                for k in query.keys() {
+                    q = q.set(k, query.get(k))
+                }
+            }
+            reqOpts = reqOpts.set("query", q)
+        }
+        if headers.kind() == "object" {
+            reqOpts = reqOpts.set("headers", headers)
+        }
+        if !partial {
+            reqOpts = reqOpts.set("maxRateLimitWaitMs", jsonValue(LIST_RATE_LIMIT_WAIT_MS))
+        }
+        res := bkRequest(token, httpService, skipSleep, sleepLog, nextUrl, reqOpts)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error"), incompleteList: false }
+        }
+        rowsRes := parsePageRows(res.text("text"), path)
+        if !rowsRes.flag("ok") {
+            return rowsRes
+        }
+        for row in rowsRes.rows("items") {
+            out.push(row)
+        }
+        link := nextLink(headerValue(res.get("headers"), "Link"))
+        if link == "" {
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        followed := followableLink(link, pageUrl, "Buildkite", path, [])
+        if !followed.flag("ok") {
+            return Json { ok: false, status: 200, items: [], error: followed.text("error"), incompleteList: true }
+        }
+        nextUrl = followed.text("url")
+        pageUrl = nextUrl
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, status: 200, items: out, error: "" }
+    }
+    truncErr := listTruncatedError("Buildkite", path, out.length, maxPages, 0)
+    return Json { ok: false, status: 200, items: [], error: truncErr.errorMessage(), incompleteList: true }
+}
+
+func isCsiParamOrIntermediate(ch: string) bool {
+    return len(ch) == 1 && (ch >= "0" && ch <= "9" || ch == ";" || ch == "?")
+}
+
+func isAsciiLetter(ch: string) bool {
+    return len(ch) == 1 && ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z"))
+}
+
+// Strip ANSI colour codes and Buildkite's _bk;t=<ms> timestamp markers from a raw log.
+export func cleanLog(raw: string) string {
+    n := len(raw)
+    var out = ""
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if ch == "\u001b" && i + 1 < n {
+            nextCh := substring(raw, i + 1, i + 2)
+            // APC timestamp markers: ESC _ bk;... BEL
+            if nextCh == "_" && i + 5 <= n && substring(raw, i + 2, i + 5) == "bk;" {
+                bel := indexOf(substring(raw, i + 5, n), "\u0007")
+                if bel >= 0 {
+                    i = i + 5 + bel + 1
+                    continue
+                }
+            }
+            // CSI sequences: ESC [ [0-9;?]* [A-Za-z]
+            if nextCh == "[" {
+                var j = i + 2
+                for j < n && isCsiParamOrIntermediate(substring(raw, j, j + 1)) {
+                    j = j + 1
+                }
+                if j < n && isAsciiLetter(substring(raw, j, j + 1)) {
+                    i = j + 1
+                    continue
+                }
+            }
+            // OSC sequences: ESC ] ... (BEL | ESC \)
+            if nextCh == "]" {
+                var j = i + 2
+                var closed = false
+                for j < n {
+                    c := substring(raw, j, j + 1)
+                    if c == "\u0007" {
+                        i = j + 1
+                        closed = true
+                        break
+                    }
+                    if c == "\u001b" && j + 1 < n && substring(raw, j + 1, j + 2) == "\\" {
+                        i = j + 2
+                        closed = true
+                        break
+                    }
+                    j = j + 1
+                }
+                if closed { continue }
+            }
+        }
+        out = out + ch
+        i = i + 1
+    }
+    out = replace(out, "\r\n", "\n")
+    return replace(out, "\r", "\n")
+}

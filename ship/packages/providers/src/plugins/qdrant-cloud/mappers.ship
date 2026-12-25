@@ -1,0 +1,474 @@
+import { jsonValue } from "std/json"
+import { trim, join, indexOf, substring, len, startsWith, trimEndChars, toLower } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { nowIso } from "std/time"
+import { findMatches } from "std/regex"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { durationToDays, enumTail, millicents } from "./api"
+
+export func pluginId() string { return "qdrant-cloud" }
+
+export func storageTiers() string[] {
+    return ["COST_OPTIMISED", "BALANCED", "PERFORMANCE"]
+}
+
+export func restartPolicies() string[] {
+    return ["AUTOMATIC", "ROLLING", "PARALLEL"]
+}
+
+export func rebalanceStrategies() string[] {
+    return ["BY_COUNT_AND_SIZE", "BY_COUNT", "BY_SIZE", "DISABLED"]
+}
+
+export func schedulePresets() Json[] {
+    return [
+        Json { id: "0 2 * * *", label: "Daily at 02:00 UTC" },
+        Json { id: "0 */6 * * *", label: "Every 6 hours" },
+        Json { id: "0 * * * *", label: "Hourly" },
+        Json { id: "0 3 * * 0", label: "Weekly on Sunday at 03:00 UTC" }
+    ]
+}
+
+export func schedulePresetLabel(cron: string) string {
+    for p in schedulePresets() {
+        if p.text("id") == cron { return p.text("label") }
+    }
+    return ""
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string,
+    createdAt: string
+) Json {
+    nowStr := nowIso()
+    resolvedOutputs := outputs.kind() == "object" ? outputs : Json {}
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs,
+        secretStates: [],
+        externalId,
+        createdAt: createdAt != "" ? createdAt : nowStr,
+        updatedAt: nowStr,
+        lastSyncedAt: nowStr
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func externalOf(resourceId: string) string {
+    return externalIdOf(resourceId)
+}
+
+export func clusterResourceId(accountId: string, clusterId: string) string {
+    return accountId + ":cluster:" + clusterId
+}
+
+export func formatLabels(labels: Json) string {
+    if labels.kind() != "array" { return "" }
+    var parts: string[] = []
+    for item in labels.list() {
+        k := item.text("key")
+        if k != "" {
+            parts.push(k + "=" + item.text("value"))
+        }
+    }
+    return join(parts, ", ")
+}
+
+export func parseLabels(raw: string) Json {
+    var out: Json[] = []
+    matches := findMatches("[^,\\n]+", "", raw).list()
+    for m in matches {
+        caps := m.list()
+        if caps.length == 0 { continue }
+        entry := trim(caps[0].asText())
+        if entry == "" { continue }
+        eq := indexOf(entry, "=")
+        if eq <= 0 {
+            return Json { ok: false, labels: [], error: "Labels are written key=value; \"" + entry + "\" has no key." }
+        }
+        k := trim(substring(entry, 0, eq))
+        v := trim(substring(entry, eq + 1, len(entry)))
+        out.push(Json { key: k, value: v })
+    }
+    return Json { ok: true, labels: out, error: "" }
+}
+
+export func parseQuantity(q: string) Json {
+    t := trim(q)
+    if t == "" { return jsonValue(null) }
+    matches := findMatches("^([\\d.]+)\\s*([A-Za-z]*)$", "", t).list()
+    if matches.length == 0 || matches[0].list().length < 3 { return jsonValue(null) }
+    n := parseNumber(matches[0].list()[1].asText())
+    if !finite(n) { return jsonValue(null) }
+    unit := toLower(matches[0].list()[2].asText())
+    if unit == "m" { return jsonValue(n / 1000) }
+    if unit == "mi" || unit == "mib" { return jsonValue(n / 1024) }
+    if unit == "ti" || unit == "tib" { return jsonValue(n * 1024) }
+    return jsonValue(n)
+}
+
+export func clusterPhase(c: Json) string {
+    st := c.get("state")
+    phase := st.kind() == "object" ? enumTail(st.text("phase"), "CLUSTER_PHASE_") : ""
+    return phase != "" ? phase : "UNKNOWN"
+}
+
+export func clusterRestUrl(c: Json) string {
+    st := c.get("state")
+    if st.kind() != "object" { return "" }
+    ep := st.get("endpoint")
+    if ep.kind() != "object" { return "" }
+    rawUrl := ep.text("url")
+    if rawUrl == "" { return "" }
+    lower := toLower(rawUrl)
+    base := (startsWith(lower, "http://") || startsWith(lower, "https://")) ? rawUrl : "https://" + rawUrl
+    port := ep.get("restPort").kind() == "number" && ep.num("restPort") > 0 ? ep.num("restPort") : 6333
+    return trimEndChars(base, "/") + ":" + port
+}
+
+export func mapCluster(c: Json, accountId: string) Json {
+    conf := c.get("configuration").kind() == "object" ? c.get("configuration") : Json {}
+    st := c.get("state").kind() == "object" ? c.get("state") : Json {}
+    db := conf.get("databaseConfiguration").kind() == "object" ? conf.get("databaseConfiguration") : Json {}
+    addRes := conf.get("additionalResources").kind() == "object" ? conf.get("additionalResources") : Json {}
+    storageConf := conf.get("clusterStorageConfiguration").kind() == "object" ? conf.get("clusterStorageConfiguration") : Json {}
+
+    var ipList: string[] = []
+    for ip in conf.rows("allowedIpSourceRanges") {
+        ipList.push(ip.asText())
+    }
+
+    id := c.text("id")
+    name := c.text("name")
+    ver := conf.text("version") != "" ? conf.text("version") : st.text("version")
+    nodesNum := conf.get("numberOfNodes").kind() == "number" ? conf.num("numberOfNodes") : 1
+    nodesUp := st.get("nodesUp").kind() == "number" ? st.num("nodesUp") : 0
+    extraDisk := addRes.get("disk").kind() == "number" ? addRes.num("disk") : 0
+    infObj := db.get("inference")
+    audObj := db.get("auditLogging")
+
+    var fields = Json {
+        name,
+        clusterId: id,
+        cloudProvider: c.text("cloudProviderId"),
+        region: c.text("cloudProviderRegionId"),
+        status: clusterPhase(c),
+        statusReason: st.text("reason"),
+        version: ver,
+        nodes: nodesNum,
+        nodesUp,
+        packageId: conf.text("packageId"),
+        additionalDiskGib: extraDisk,
+        storageTier: enumTail(storageConf.text("storageTierType"), "STORAGE_TIER_TYPE_"),
+        allowedIpSourceRanges: join(ipList, ", "),
+        labels: formatLabels(c.get("labels")),
+        restartPolicy: enumTail(conf.text("restartPolicy"), "CLUSTER_CONFIGURATION_RESTART_POLICY_"),
+        rebalanceStrategy: enumTail(conf.text("rebalanceStrategy"), "CLUSTER_CONFIGURATION_REBALANCE_STRATEGY_"),
+        inferenceEnabled: infObj.kind() == "object" && infObj.flag("enabled"),
+        auditLogging: audObj.kind() == "object" && audObj.flag("enabled"),
+        jwtRbac: st.flag("jwtRbac"),
+        url: clusterRestUrl(c)
+    }
+
+    col := db.get("collection")
+    if col.kind() == "object" {
+        if col.get("replicationFactor").kind() == "number" && col.num("replicationFactor") != 0 {
+            fields = fields.set("replicationFactor", col.get("replicationFactor"))
+        }
+        if col.get("writeConsistencyFactor").kind() == "number" && col.num("writeConsistencyFactor") != 0 {
+            fields = fields.set("writeConsistencyFactor", col.get("writeConsistencyFactor"))
+        }
+        vecs := col.get("vectors")
+        if vecs.kind() == "object" && vecs.get("onDisk").kind() == "boolean" {
+            fields = fields.set("vectorsOnDisk", vecs.get("onDisk"))
+        }
+    }
+
+    res := st.get("resources")
+    if res.kind() == "object" {
+        cpu := res.get("cpu")
+        if cpu.kind() == "object" && cpu.get("available").kind() == "number" {
+            fields = fields.set("cpuPerNode", cpu.get("available"))
+        }
+        ram := res.get("ram")
+        if ram.kind() == "object" && ram.get("available").kind() == "number" {
+            fields = fields.set("ramGibPerNode", ram.get("available"))
+        }
+        disk := res.get("disk")
+        if disk.kind() == "object" && disk.get("available").kind() == "number" {
+            fields = fields.set("diskGibPerNode", disk.get("available"))
+        }
+    }
+
+    if c.text("createdAt") != "" { fields = fields.set("createdAt", jsonValue(c.text("createdAt"))) }
+    if st.text("restartedAt") != "" { fields = fields.set("restartedAt", jsonValue(st.text("restartedAt"))) }
+
+    var outputs = Json { clusterId: id }
+    ep := st.get("endpoint")
+    endpoint := ep.kind() == "object" ? ep.text("url") : ""
+    if endpoint != "" {
+        lower := toLower(endpoint)
+        base := (startsWith(lower, "http://") || startsWith(lower, "https://")) ? endpoint : "https://" + endpoint
+        trimmedBase := trimEndChars(base, "/")
+        grpcPort := ep.get("grpcPort").kind() == "number" && ep.num("grpcPort") > 0 ? ep.num("grpcPort") : 6334
+        outputs = outputs.set("url", jsonValue(clusterRestUrl(c)))
+        outputs = outputs.set("grpcUrl", jsonValue(trimmedBase + ":" + grpcPort))
+        var hostOnly = trimmedBase
+        if startsWith(toLower(hostOnly), "https://") {
+            hostOnly = substring(hostOnly, 8, len(hostOnly))
+        } else if startsWith(toLower(hostOnly), "http://") {
+            hostOnly = substring(hostOnly, 7, len(hostOnly))
+        }
+        outputs = outputs.set("host", jsonValue(trimEndChars(hostOnly, "/")))
+    }
+
+    return makeInstance(accountId, "cluster", id, name, fields, outputs, "", c.text("createdAt"))
+}
+
+export func accessSummary(rules: Json) string {
+    if rules.kind() != "array" || rules.list().length == 0 {
+        return "Manage (global)"
+    }
+    var parts: string[] = []
+    for r in rules.list() {
+        ga := r.get("globalAccess")
+        if ga.kind() == "object" {
+            t := enumTail(ga.text("accessType"), "GLOBAL_ACCESS_RULE_ACCESS_TYPE_")
+            parts.push(t == "MANAGE" ? "Manage (global)" : "Read-only (global)")
+        } else {
+            ca := r.get("collectionAccess")
+            cName := ca.kind() == "object" && ca.text("collectionName") != "" ? ca.text("collectionName") : "?"
+            t := ca.kind() == "object" ? enumTail(ca.text("accessType"), "COLLECTION_ACCESS_RULE_ACCESS_TYPE_") : ""
+            parts.push(cName + ": " + (t == "READ_WRITE" ? "read-write" : "read-only"))
+        }
+    }
+    return join(parts, "; ")
+}
+
+export func mapDatabaseKey(k: Json, clusterName: string, accountId: string) Json {
+    id := k.text("id")
+    clusterId := k.text("clusterId")
+    name := k.text("name")
+    postfix := k.text("postfix")
+    var fields = Json {
+        name,
+        keyId: id,
+        clusterId,
+        clusterName,
+        access: accessSummary(k.get("accessRules")),
+        postfix,
+        createdByEmail: k.text("createdByEmail"),
+        createdBy: enumTail(k.text("createdByActorType"), "ACTOR_TYPE_"),
+        expiresAt: k.text("expiresAt")
+    }
+    if k.text("createdAt") != "" { fields = fields.set("createdAt", jsonValue(k.text("createdAt"))) }
+    displayName := name != "" ? name : ("Key …" + postfix)
+    parentId := clusterId != "" ? clusterResourceId(accountId, clusterId) : ""
+    return makeInstance(accountId, "database-api-key", id, displayName, fields, Json {}, parentId, k.text("createdAt"))
+}
+
+export func mapBackup(b: Json, accountId: string) Json {
+    id := b.text("id")
+    clusterId := b.text("clusterId")
+    cInfo := b.get("clusterInfo").kind() == "object" ? b.get("clusterInfo") : Json {}
+    bName := b.text("displayName") != "" ? b.text("displayName") : b.text("name")
+    var fields = Json {
+        name: bName,
+        backupId: id,
+        clusterId,
+        clusterName: cInfo.text("name"),
+        status: enumTail(b.text("status"), "BACKUP_STATUS_"),
+        scheduleId: b.text("backupScheduleId"),
+        region: cInfo.text("cloudProviderRegionId"),
+        cloudProvider: cInfo.text("cloudProviderId"),
+        duration: b.text("backupDuration")
+    }
+    days := durationToDays(b.text("retentionPeriod"))
+    if days.kind() == "number" { fields = fields.set("retentionDays", days) }
+
+    resSum := cInfo.get("resourcesSummary")
+    if resSum.kind() == "object" {
+        disk := resSum.get("disk")
+        if disk.kind() == "object" && disk.get("amount").kind() == "number" {
+            unit := toLower(disk.text("unit") != "" ? disk.text("unit") : "Gi")
+            amt := disk.num("amount")
+            fields = fields.set("sizeGb", jsonValue(startsWith(unit, "t") ? amt * 1024 : amt))
+        }
+    }
+
+    price := b.get("price")
+    if price.kind() == "object" && price.get("discountedPricePerMonth").present() {
+        disc := millicents(price.get("discountedPricePerMonth"))
+        if disc != 0 {
+            fields = fields.set("monthlyCost", jsonValue(round(disc * 100) / 100))
+            fields = fields.set("currency", jsonValue(price.text("currency") != "" ? price.text("currency") : "USD"))
+        }
+    }
+
+    if b.text("createdAt") != "" { fields = fields.set("createdAt", jsonValue(b.text("createdAt"))) }
+    cLabel := cInfo.text("name") != "" ? cInfo.text("name") : (clusterId != "" ? clusterId : "cluster")
+    displayName := bName != "" ? bName : ("Backup of " + cLabel)
+    return makeInstance(accountId, "backup", id, displayName, fields, Json {}, "", b.text("createdAt"))
+}
+
+export func mapBackupSchedule(s: Json, clusterName: string, accountId: string) Json {
+    id := s.text("id")
+    clusterId := s.text("clusterId")
+    sched := s.text("schedule")
+    dispName := s.text("displayName")
+    var fields = Json {
+        name: dispName,
+        scheduleId: id,
+        clusterId,
+        clusterName,
+        schedule: sched,
+        status: enumTail(s.text("status"), "BACKUP_SCHEDULE_STATUS_")
+    }
+    days := durationToDays(s.text("retentionPeriod"))
+    if days.kind() == "number" { fields = fields.set("retentionDays", days) }
+    if s.text("createdAt") != "" { fields = fields.set("createdAt", jsonValue(s.text("createdAt"))) }
+    presetLbl := schedulePresetLabel(sched)
+    lbl := presetLbl != "" ? presetLbl : sched
+    cLabel := clusterName != "" ? clusterName : "Cluster"
+    displayName := dispName != "" ? dispName : (cLabel + ": " + lbl)
+    parentId := clusterId != "" ? clusterResourceId(accountId, clusterId) : ""
+    return makeInstance(accountId, "backup-schedule", id, displayName, fields, Json {}, parentId, s.text("createdAt"))
+}
+
+export func mapRestore(r: Json, clusterName: string, accountId: string) Json {
+    id := r.text("id")
+    clusterId := r.text("clusterId")
+    var fields = Json {
+        restoreId: id,
+        clusterId,
+        clusterName,
+        backupId: r.text("backupId"),
+        status: enumTail(r.text("status"), "BACKUP_RESTORE_STATUS_")
+    }
+    if r.text("createdAt") != "" { fields = fields.set("createdAt", jsonValue(r.text("createdAt"))) }
+    cLabel := clusterName != "" ? clusterName : (clusterId != "" ? clusterId : "cluster")
+    return makeInstance(accountId, "backup-restore", id, "Restore into " + cLabel, fields, Json {}, "", r.text("createdAt"))
+}
+
+export func mapHybridEnvironment(h: Json, accountId: string) Json {
+    id := h.text("id")
+    name := h.text("name")
+    st := h.get("status").kind() == "object" ? h.get("status") : Json {}
+    conf := h.get("configuration").kind() == "object" ? h.get("configuration") : Json {}
+    phase := enumTail(st.text("phase"), "HYBRID_CLOUD_ENVIRONMENT_STATUS_PHASE_")
+    var fields = Json {
+        name,
+        environmentId: id,
+        status: phase != "" ? phase : "PENDING",
+        namespace: conf.text("namespace"),
+        kubernetesVersion: st.text("kubernetesVersion"),
+        kubernetesDistribution: enumTail(st.text("kubernetesDistribution"), "KUBERNETES_DISTRIBUTION_"),
+        kubernetesNodes: st.get("numberOfNodes").kind() == "number" ? st.num("numberOfNodes") : 0,
+        readyForClusters: enumTail(st.text("clusterCreationReadiness"), "QDRANT_CLUSTER_CREATION_STATUS_"),
+        bootstrapped: h.flag("bootstrapCommandsGenerated"),
+        statusMessage: st.text("message"),
+        createdByEmail: h.text("createdByEmail")
+    }
+    if h.text("createdAt") != "" { fields = fields.set("createdAt", jsonValue(h.text("createdAt"))) }
+    return makeInstance(accountId, "hybrid-environment", id, name, fields, Json { environmentId: id }, "", h.text("createdAt"))
+}
+
+export func vectorSummary(info: Json) Json {
+    cfg := info.get("config")
+    if cfg.kind() != "object" { return Json { named: [] } }
+    params := cfg.get("params")
+    if params.kind() != "object" { return Json { named: [] } }
+    v := params.get("vectors")
+    if v.kind() != "object" { return Json { named: [] } }
+    if v.get("size").kind() == "number" {
+        var out = Json { size: v.get("size"), named: [] }
+        if v.text("distance") != "" { out = out.set("distance", jsonValue(v.text("distance"))) }
+        return out
+    }
+    var named: string[] = []
+    for k in v.keys() {
+        p := v.get(k)
+        sz := p.kind() == "object" && p.get("size").kind() == "number" ? ("" + p.num("size")) : "?"
+        dist := p.kind() == "object" && p.text("distance") != "" ? p.text("distance") : "?"
+        named.push(k + " (" + sz + ", " + dist + ")")
+    }
+    return Json { named }
+}
+
+export func mapCollection(clusterId: string, clusterName: string, name: string, info: Json, accountId: string) Json {
+    var fields = Json { name, clusterId, clusterName }
+    if info.kind() == "object" {
+        cfg := info.get("config").kind() == "object" ? info.get("config") : Json {}
+        p := cfg.get("params").kind() == "object" ? cfg.get("params") : Json {}
+        vs := vectorSummary(info)
+        fields = fields.set("status", jsonValue(info.text("status")))
+        if info.get("points_count").kind() == "number" {
+            fields = fields.set("pointsCount", info.get("points_count"))
+        }
+        if info.get("indexed_vectors_count").kind() == "number" {
+            fields = fields.set("indexedVectorsCount", info.get("indexed_vectors_count"))
+        }
+        if info.get("segments_count").kind() == "number" {
+            fields = fields.set("segmentsCount", info.get("segments_count"))
+        }
+        if vs.get("size").kind() == "number" {
+            fields = fields.set("vectorSize", vs.get("size"))
+        }
+        if vs.text("distance") != "" {
+            fields = fields.set("distance", jsonValue(vs.text("distance")))
+        }
+        namedRows := vs.rows("named")
+        if namedRows.length > 0 {
+            var namedStrs: string[] = []
+            for item in namedRows { namedStrs.push(item.asText()) }
+            fields = fields.set("namedVectors", jsonValue(join(namedStrs, ", ")))
+        }
+        if p.get("shard_number").kind() == "number" {
+            fields = fields.set("shardNumber", p.get("shard_number"))
+        }
+        if p.get("replication_factor").kind() == "number" {
+            fields = fields.set("replicationFactor", p.get("replication_factor"))
+        }
+        if p.get("write_consistency_factor").kind() == "number" {
+            fields = fields.set("writeConsistencyFactor", p.get("write_consistency_factor"))
+        }
+    }
+    return makeInstance(
+        accountId,
+        "collection",
+        clusterId + "/" + name,
+        name,
+        fields,
+        Json {},
+        clusterResourceId(accountId, clusterId),
+        ""
+    )
+}
+
+export func parseCollectionId(resourceIdOrExternal: string) Json {
+    ext := externalOf(resourceIdOrExternal)
+    slash := indexOf(ext, "/")
+    if slash <= 0 {
+        return Json { ok: false, clusterId: "", name: "", error: "Qdrant Cloud plugin: cannot parse collection id \"" + ext + "\"" }
+    }
+    return Json {
+        ok: true,
+        clusterId: substring(ext, 0, slash),
+        name: substring(ext, slash + 1, len(ext)),
+        error: ""
+    }
+}

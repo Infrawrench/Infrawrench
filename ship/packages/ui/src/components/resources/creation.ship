@@ -1,0 +1,278 @@
+import { readJson } from "std/json"
+import { includes, filter } from "std/collections"
+import { toLower, trim, join } from "std/str"
+import { finite } from "std/math"
+import { strings, estimate, invalid } from "../records"
+import { shown, defaultFieldValue } from "./conditions"
+import { selectedSize, regionKey, forecast } from "./carbon"
+import { estimateDisplay } from "./estimate"
+
+func reserved(key: string) bool {
+    // Providers and web clients also consume these keys as plain object properties.
+    return key == "" || includes([
+        "constructor","__proto__","hasOwnProperty","toString","valueOf","isPrototypeOf",
+        "propertyIsEnumerable","toLocaleString","__defineGetter__","__defineSetter__",
+        "__lookupGetter__","__lookupSetter__"
+    ],key)
+}
+
+func initialForm(config: Json, initial: Json, tags: Json[]) string {
+    if config.get("fields").kind() != "array" { return invalid("The provider did not return a create form.") }
+    fields := config.rows("fields")
+    var values = Json {}
+    var seen = Json {}
+    var sizes: Json[] = []
+    for field in fields {
+        key := field.text("key")
+        if reserved(key) || seen.flag(key) { return invalid("Invalid or duplicate field in the provider form.") }
+        seen = seen.set(key,true)
+        fallback := defaultFieldValue(field)
+        if fallback != "" { values = values.set(key,fallback) }
+        privateField := field.flag("hidden") || field.flag("secret") || field.flag("transient") || includes(["password","code"],field.text("kind"))
+        if !privateField && initial.get(key).kind() == "string" { values = values.set(key,initial.get(key)) }
+        for size in field.rows("sizes") {
+            sizes.push(Json { id: size.get("id"), vcpus: size.get("vcpus"), memoryMb: size.get("memoryMb") })
+        }
+    }
+    var model = Json { regionKey: regionKey(config.get("carbon"),fields), sizes }
+    var policy: string[] = []
+    for field in fields {
+        key := field.text("key")
+        if field.flag("hidden") || !includes(["tags","labels"],toLower(key)) || !shown(field,values) { continue }
+        model = model.set("tagKey",key)
+        var defaults: string[] = []
+        for tag in tags {
+            allowed := strings(tag.rows("allowedValues"))
+            policy.push(tag.text("key") + (allowed.length == 0 ? "" : " (" + join(allowed," | ") + ")"))
+            defaults.push(tag.text("key") + "=")
+        }
+        if includes(["text","string-list"],field.text("kind")) && trim(values.text(key)) == "" && tags.length > 0 {
+            values = values.set(key,join(defaults,", "))
+        }
+        break
+    }
+    return model.merge(Json { values, policy: join(policy,", ") }).encode()
+}
+
+func sizeRate(size: Json, prices: Json) Json {
+    regional := prices.get(size.text("id"))
+    return regional.present() ? regional : size.get("priceMonthly")
+}
+
+func displayForm(config: Json, values: Json, prices: Json, response: Json) string {
+    fields := filter(config.rows("fields"),(field: Json) => shown(field,values))
+    var data = response
+    if !data.get("estimate").present() {
+        size := selectedSize(fields,values,"")
+        rate := sizeRate(size,prices)
+        if size.present() && rate.present() {
+            data = data.set("estimate",Json { monthlyAmount: rate, currency: "USD", lineItems: [] })
+        }
+    }
+    hint := config.get("carbon")
+    footprint := forecast(hint,fields,values)
+    if footprint.present() { data = data.set("carbon",Json { estimate: footprint, role: hint.get("role") }) }
+    var labels = Json {}
+    for field in fields {
+        for size in field.rows("sizes") {
+            rate := sizeRate(size,prices)
+            if rate.kind() == "number" && finite(rate.asNum()) {
+                labels = labels.set(size.text("id"),estimate(rate.asNum(),"USD") + "/mo")
+            }
+        }
+    }
+    return estimateDisplay(data).set("labels",labels).encode()
+}
+
+export func createModel(raw: string) string {
+    input := readJson(raw)
+    config := input.get("config")
+    if input.text("kind") == "init" { return initialForm(config,input.get("initial"),input.rows("tags")) }
+    if input.text("kind") == "display" { return displayForm(config,input.get("values"),input.get("prices"),input.get("response")) }
+    return invalid("Unknown resource form action.")
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { jsonValue } from "std/json"
+
+    func prepareCreate(config: Json, initial: Json, tags: Json[]) Json {
+        return readJson(createModel(Json { kind: "init", config, initial, tags }.encode()))
+    }
+
+    func displayCreate(config: Json, values: Json, prices: Json, response: Json) Json {
+        return readJson(createModel(Json { kind: "display", config, values, prices, response }.encode()))
+    }
+
+    func sampleConfig() Json {
+        return Json {
+            fields: [
+                Json { kind: "text", key: "name", label: "Name", required: true },
+                Json { kind: "password", key: "key", label: "Passphrase", required: false },
+                Json {
+                    kind: "text",
+                    key: "hidden",
+                    label: "Scope",
+                    hidden: true,
+                    defaultValue: "fixed",
+                    required: false,
+                },
+                Json { kind: "disk-slider", key: "disk", label: "Disk", minGb: 30, required: true },
+                Json { kind: "string-list", key: "labels", label: "Labels", required: false },
+                Json { kind: "region-picker", key: "where", label: "Region", required: true },
+                Json {
+                    kind: "size-picker",
+                    key: "size",
+                    label: "Size",
+                    required: true,
+                    sizes: [Json { label: "Large", id: "l", vcpus: 8, memoryMb: 32768, priceMonthly: 20 }],
+                },
+            ]
+        }
+    }
+
+    [test]
+    func form_preparation_honors_defaults_advisory_tags_and_safe_initial_fields() {
+        config := sampleConfig()
+        tags := [
+            Json { key: "owner", allowedValues: ["tech", "ops"] },
+            Json { key: "product" },
+        ]
+        model := prepareCreate(
+            config,
+            Json { hidden: "ignored", unknown: "ignored", name: "valid", key: "ignored" },
+            tags,
+        )
+        assert(model.get("values").equivalent(Json {
+            name: "valid",
+            hidden: "fixed",
+            disk: "30",
+            labels: "owner=, product=",
+        }))
+        assertEq(model.text("policy"), "owner (tech | ops), product")
+        assertEq(model.text("regionKey"), "where")
+        assert(model.get("sizes").equivalent(jsonValue([
+            Json { id: "l", vcpus: 8, memoryMb: 32768 }
+        ])))
+
+        preset := prepareCreate(config, Json { labels: "owner=ops" }, tags)
+        assertEq(preset.get("values").text("labels"), "owner=ops")
+
+        var dupFields: Json[] = []
+        for field in config.rows("fields") { dupFields.push(field) }
+        for field in config.rows("fields") { dupFields.push(field) }
+        var noTags: Json[] = []
+        dupResult := prepareCreate(Json { fields: dupFields }, Json {}, noTags)
+        assert(dupResult.text("error") != "")
+    }
+
+    [test]
+    func selected_size_regional_price_and_plugin_estimate_have_increasing_precedence() {
+        config := sampleConfig()
+        values := Json { size: "l" }
+        assertEq(displayCreate(config, values, Json {}, Json {}).get("price").text("label"), "$20/mo")
+        assertEq(displayCreate(config, values, Json { l: 30 }, Json {}).get("price").text("label"), "$30/mo")
+
+        estimateObj := Json {
+            monthlyAmount: 40,
+            currency: "USD",
+            partial: true,
+            lineItems: [Json { label: "Disk", monthlyAmount: 40 }],
+        }
+        withEstimate := displayCreate(config, values, Json { l: 30 }, Json { estimate: estimateObj }).get("price")
+        assertEq(withEstimate.text("label"), "$40/mo")
+        assertEq(withEstimate.flag("partial"), true)
+
+        missing := displayCreate(config, Json { size: "missing" }, Json {}, Json {}).get("price")
+        assertEq(missing.kind(), "null")
+    }
+
+    [test]
+    func form_edits_never_prefill_secrets_and_conditional_inputs_obey_rules() {
+        config := Json {
+            fields: [
+                Json { key: "disk", kind: "disk-slider" },
+                Json { key: "token", kind: "text", secret: true },
+                Json { key: "mode", kind: "text", defaultValue: "manual" },
+                Json {
+                    key: "tags",
+                    kind: "text",
+                    showWhen: Json {
+                        allOf: [
+                            Json { fieldKey: "mode", fieldValuesNot: ["manual"] },
+                            Json { fieldKey: "disk", fieldValue: "20" },
+                        ]
+                    },
+                },
+                Json {
+                    key: "size",
+                    kind: "size-picker",
+                    sizes: [Json { id: "a", priceMonthly: 6 }],
+                    showWhen: Json {
+                        anyOf: [
+                            Json { fieldKey: "mode", fieldValue: "auto" },
+                            Json { fieldKey: "disk", fieldValues: ["50", "60"] },
+                        ]
+                    },
+                },
+            ]
+        }
+        teamTag := [Json { key: "team" }]
+        model := prepareCreate(config, Json { token: "private" }, teamTag)
+        assert(model.get("values").equivalent(Json { disk: "20", mode: "manual" }))
+        assert(!model.get("tagKey").exists())
+
+        automatic := prepareCreate(config, Json { mode: "auto" }, teamTag)
+        assertEq(automatic.get("values").text("tags"), "team=")
+
+        manualDisplay := displayCreate(config, model.get("values"), Json {}, Json {})
+        assert(manualDisplay.get("labels").equivalent(Json {}))
+
+        autoDisplay := displayCreate(config, automatic.get("values"), Json {}, Json {})
+        assert(autoDisplay.get("labels").equivalent(Json { a: "$6/mo" }))
+    }
+
+    [test]
+    func local_forecast_uses_cloud_zones_fleet_power_and_server_fallback() {
+        config := Json {
+            carbon: Json { grid: "scaleway", role: "aggregate", countFieldKey: "count" },
+            fields: [
+                Json { key: "size", kind: "size-picker", sizes: [Json { id: "s", vcpus: 4 }] },
+                Json { key: "zone", kind: "region-picker" },
+            ],
+        }
+        fallbackResponse := Json {
+            carbon: Json {
+                estimate: Json {
+                    kgCo2e: 1,
+                    gridZone: "fallback",
+                    vcpus: 2,
+                    count: 1,
+                    gridIntensity: 80,
+                    pue: 1.2,
+                }
+            }
+        }
+        paris := displayCreate(
+            config,
+            Json { zone: "FR-PAR-2", size: "s", count: "2.2" },
+            Json {},
+            fallbackResponse,
+        ).get("emissions")
+        assert(paris.equivalent(Json {
+            label: "~582 g CO2e/mo",
+            resource: "2 × 4 vCPU · France",
+            factors: "41 g/kWh (Ember 2024) · PUE 1.16 · 50% utilisation",
+            aggregate: true,
+        }))
+
+        unknownZone := displayCreate(
+            config,
+            Json { zone: "unknown", size: "s", count: "2.2" },
+            Json {},
+            fallbackResponse,
+        ).get("emissions")
+        assertEq(unknownZone.text("resource"), "2 vCPU · fallback")
+    }
+}

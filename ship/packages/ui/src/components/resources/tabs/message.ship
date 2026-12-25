@@ -1,0 +1,63 @@
+import { finite, parseNumber } from "std/math"
+import { readJson } from "std/json"
+import { trim } from "std/str"
+
+// A message to publish. Named values are kept as rows while they are edited,
+// so that two may have the same name for a moment.
+
+export func startingExtras(fields: Json[]) Json {
+    var extras = Json {}
+    var none: Json[] = []
+    for field in fields { extras = extras.set(field.text("key"), field.text("kind") == "key-value-list" ? Json { none }.get("none") : Json { v: field.text("defaultValue") }.get("v")) }
+    return extras
+}
+
+// As the provider takes them: a list of named values is an object.
+export func sentExtras(fields: Json[], extras: Json) Json {
+    var sent = Json {}
+    for field in fields {
+        held := extras.get(field.text("key"))
+        if field.text("kind") != "key-value-list" { sent = sent.set(field.text("key"), held); continue }
+        var pairs = Json {}
+        for pair in held.list() { if trim(pair.text("name")) != "" { pairs = pairs.set(pair.text("name"), pair.text("value")) } }
+        sent = sent.set(field.text("key"), pairs)
+    }
+    return sent
+}
+
+export func messageProblem(body: string, format: string, fields: Json[], extras: Json) string {
+    if trim(body) == "" { return "Message body is required." }
+    if format == "json" && !readJson(body).exists() { return "Body is not valid JSON." }
+    for field in fields {
+        if field.flag("optional") || field.text("kind") == "key-value-list" { continue }
+        value := trim(extras.text(field.text("key")))
+        if value == "" { return field.text("label") + " is required." }
+        if field.text("kind") == "number" && !finite(parseNumber(value)) { return field.text("label") + " must be a number." }
+    }
+    return ""
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func fields() Json[] { return [Json { key: "delay", label: "Delay", kind: "number", defaultValue: "0" }, Json { key: "headers", label: "Headers", kind: "key-value-list" }] }
+
+    [test]
+    func a_message_is_checked_before_it_is_sent() {
+        start := startingExtras(fields())
+        assertEq(messageProblem(" ", "text", fields(), start), "Message body is required.")
+        assertEq(messageProblem("{", "json", fields(), start), "Body is not valid JSON.")
+        assertEq(messageProblem("{", "text", fields(), start), "")
+        assertEq(messageProblem("null", "json", fields(), start), "")
+        assertEq(messageProblem("x", "text", fields(), start.set("delay", "")), "Delay is required.")
+        assertEq(messageProblem("x", "text", fields(), start.set("delay", "soon")), "Delay must be a number.")
+    }
+
+    [test]
+    func named_values_are_sent_as_an_object() {
+        rows := [Json { name: "a", value: "1" }, Json { name: "", value: "2" }]
+        extras := startingExtras(fields()).set("headers", Json { rows }.get("rows"))
+        assertEq(sentExtras(fields(), extras).encode(), "{\"delay\":\"0\",\"headers\":{\"a\":\"1\"}}")
+    }
+}

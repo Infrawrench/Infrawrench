@@ -1,0 +1,414 @@
+import { SqlDb, sqlExec } from "std/sql"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { Dict, compareText, dict, includes, slice, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { abs, finite, floor, max, min, round, parseNumber } from "std/math"
+import { uuid } from "std/crypto"
+import { isoFromMillis, isoMillis } from "std/time"
+import { join, substring, toLower, trim } from "std/str"
+import { eprintln } from "std/io"
+import { ApiServices } from "./types"
+import { currentMillis, timeOrNull } from "./auth"
+import { monthsOn } from "./budget_status"
+import { rowsOrLog } from "./found"
+import { Item, inventory } from "./inventory"
+
+// What fills up: every usage a provider states beside its limit, and when it
+// will be reached. A monthly allowance starts again with its cycle.
+//
+// capacity.json says, for each kind of resource, which of its values is a
+// usage and where the limit of it stands.
+
+const HOUR_MS = 3600000
+const DAY_MS = 86400000
+export const RUNWAY_WINDOW_DAYS = 14
+// A whole billing cycle, with a margin.
+const HISTORY_DAYS = 35
+const HORIZON_DAYS = 365
+const FEWEST_POINTS = 3
+const MOST_POINTS = 240
+const SHORTEST_DAYS = 1
+const PER_STATEMENT = 500
+
+func declarations() Json { return embed<Json>("./capacity.json") }
+
+export func hasCapacity(pluginId: string, typeId: string) bool { return declarations().get(pluginId + "/" + typeId).present() }
+
+struct Limit {
+    amount: number
+    source: string
+    plan: Json
+}
+
+func amountOf(value: Json) Json {
+    if value.kind() == "number" { return finite(value.asNum()) ? value : jsonValue(null) }
+    if value.kind() != "string" || trim(value.asText()) == "" { return jsonValue(null) }
+    n := parseNumber(trim(value.asText()))
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+// Zero when there is none, which no limit is.
+func limitOf(declared: Json, values: Json) Limit {
+    none := Limit { amount: 0, source: "", plan: jsonValue(null) }
+    if declared.get("constant").present() { return Limit { amount: max(0, declared.num("constant")), source: "constant", plan: jsonValue(null) } }
+    if declared.get("field").present() {
+        raw := amountOf(values.get(declared.text("field")))
+        if !raw.present() { return none }
+        return Limit { amount: max(0, raw.asNum() * (declared.get("scale").present() ? declared.num("scale") : 1)), source: "provider", plan: jsonValue(null) }
+    }
+    by := declared.get("plan")
+    plan := values.get(by.text("field")).kind() == "string" ? trim(values.text(by.text("field"))) : ""
+    if plan == "" { return none }
+    for name in by.get("allowances").keys() {
+        if toLower(name) == toLower(plan) { return Limit { amount: max(0, by.get("allowances").num(name)), source: "plan", plan: jsonValue(plan) } }
+    }
+    return none
+}
+
+// ---------------------------------------------------------------------------
+// Keeping readings
+// ---------------------------------------------------------------------------
+
+// One reading an hour for each usage; `items` are what the sync just saved.
+export func recordCapacity(db: SqlDb, orgId: string, accountId: string, items: Json[], now: number) void {
+    declared := declarations()
+    kept := dict<Json[]>()
+    at := jsonValue(isoFromMillis(now))
+    hour := jsonValue(isoFromMillis(floor(now / HOUR_MS) * HOUR_MS))
+    for item in items {
+        values := item.get("outputsJson").merge(item.get("fieldsJson"))
+        for d in declared.rows(item.text("pluginId") + "/" + item.text("resourceTypeId")) {
+            if d.text("source") == "metric" { continue }
+            used := amountOf(values.get(d.text("valueKey")))
+            limit := limitOf(d.get("limit"), values)
+            if !used.present() || limit.amount <= 0 { continue }
+            kept.put(item.text("id") + "\n" + d.text("key"), [jsonValue(uuid()), jsonValue(orgId), jsonValue(accountId), item.get("id"), d.get("key"), jsonValue(max(0, used.asNum())), jsonValue(limit.amount), at, hour])
+        }
+    }
+    all := kept.values()
+    for from_ := 0; from_ < all.length; from_ = from_ + PER_STATEMENT {
+        var args: Json[] = []
+        var groups: string[] = []
+        for row in slice(all, from_, from_ + PER_STATEMENT) {
+            var marks: string[] = []
+            for value in row {
+                args.push(value)
+                marks.push("$" + args.length)
+            }
+            groups.push("(" + join(marks, ", ") + ")")
+        }
+        match sqlExec(db, "INSERT INTO resource_capacity_snapshots (id, organization_id, account_id, resource_id, capacity_key, used, capacity_limit, observed_at, bucket) VALUES " + join(groups, ", ") + " ON CONFLICT (resource_id, capacity_key, bucket) DO UPDATE SET used = excluded.used, capacity_limit = excluded.capacity_limit, observed_at = excluded.observed_at", args) {
+            ok(_) => {},
+            err(e) => { eprintln("[capacity] readings of account " + accountId + ": " + e.message) },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The line through them
+// ---------------------------------------------------------------------------
+
+struct Point {
+    at: number
+    used: number
+    limit: number
+}
+
+struct Trend {
+    // Per day; only when `known`.
+    slope: number
+    known: bool
+    confidence: string
+}
+
+func middle(values: number[]) number {
+    ordered := sorted(values, (a: number, b: number) => a - b)
+    half := floor(ordered.length / 2)
+    return ordered.length % 2 == 1 ? ordered[half] : (ordered[half - 1] + ordered[half]) / 2
+}
+
+// The median slope between every two readings, so that a few odd ones do not
+// bend it. A change smaller than three times the scatter is called noisy.
+func trendOf(points: Point[]) Trend {
+    short := Trend { slope: 0, known: false, confidence: "short" }
+    if points.length < FEWEST_POINTS { return short }
+    ordered := sorted(points, (a: Point, b: Point) => a.at - b.at)
+    span := (ordered[ordered.length - 1].at - ordered[0].at) / DAY_MS
+    if span < SHORTEST_DAYS { return short }
+    var used = ordered
+    if ordered.length > MOST_POINTS {
+        used = []
+        for i := 0; i < MOST_POINTS; i++ { used.push(ordered[round(i * (ordered.length - 1) / (MOST_POINTS - 1))]) }
+    }
+    var slopes: number[] = []
+    for i, first := range used {
+        for j := i + 1; j < used.length; j++ {
+            days := (used[j].at - first.at) / DAY_MS
+            if days > 0 { slopes.push((used[j].used - first.used) / days) }
+        }
+    }
+    if slopes.length == 0 { return short }
+    slope := middle(slopes)
+    var offsets: number[] = []
+    for p in used { offsets.push(p.used - slope * p.at / DAY_MS) }
+    base := middle(offsets)
+    var strays: number[] = []
+    for offset in offsets { strays.push(abs(offset - base)) }
+    scatter := 1.4826 * middle(strays)
+    return Trend { slope, known: true, confidence: scatter > 0 && abs(slope) * span < 3 * scatter ? "noisy" : "ok" }
+}
+
+func whenFull(now: number, days: Json) Json { return days.present() ? jsonValue(isoFromMillis(now + days.asNum() * DAY_MS)) : jsonValue(null) }
+
+func forecast(points: Point[], used: number, limit: number, now: number) Json {
+    t := trendOf(points)
+    if !t.known { return Json { perDay: null, daysLeft: null, fullAt: null, method: null, confidence: "short", points: points.length } }
+    days := t.slope > 0 && used < limit ? (limit - used) / t.slope : HORIZON_DAYS + 1
+    left := days <= HORIZON_DAYS ? jsonValue(days) : jsonValue(null)
+    return Json { perDay: t.slope, daysLeft: left, fullAt: whenFull(now, left), method: "trend", confidence: t.confidence, points: points.length }
+}
+
+// ---------------------------------------------------------------------------
+// Cycles
+// ---------------------------------------------------------------------------
+
+struct Cycle {
+    start: number
+    end: number
+}
+
+func monthsAfter(at: number, months: number) number { return isoMillis(monthsOn(substring(isoFromMillis(at), 0, 10), months) + substring(isoFromMillis(at), 10, 24)) }
+
+// Seconds, milliseconds or a date, as milliseconds; -1 for none.
+func instantOf(value: Json) number {
+    n := amountOf(value)
+    if n.present() { return abs(n.asNum()) < 1000000000000 ? n.asNum() * 1000 : n.asNum() }
+    if value.kind() != "string" || trim(value.asText()) == "" { return -1 }
+    at := isoMillis(value.asText())
+    return finite(at) ? at : -1
+}
+
+// A start the provider stopped updating is still the day the cycle turns on.
+func cycleAt(declared: Json, values: Json, now: number) Cycle {
+    var start = declared.text("startField") != "" ? instantOf(values.get(declared.text("startField"))) : -1
+    var end = declared.text("endField") != "" ? instantOf(values.get(declared.text("endField"))) : -1
+    if start >= 0 && start <= now {
+        if end <= start { end = monthsAfter(start, 1) }
+        for i := 0; i < 240 && end <= now; i++ {
+            start = end
+            end = monthsAfter(start, 1)
+        }
+        return Cycle { start, end }
+    }
+    if end > now {
+        start = monthsAfter(end, -1)
+        for i := 0; i < 240 && start > now; i++ {
+            end = start
+            start = monthsAfter(end, -1)
+        }
+        return Cycle { start, end }
+    }
+    day := declared.get("anchorDay").present() ? min(28, max(1, round(declared.num("anchorDay")))) : 1
+    start = isoMillis(substring(isoFromMillis(now), 0, 8) + (day < 10 ? "0" : "") + day + "T00:00:00.000Z")
+    if start > now { start = monthsAfter(start, -1) }
+    return Cycle { start, end: monthsAfter(start, 1) }
+}
+
+struct Projection {
+    forecast: Json
+    cycle: Json
+}
+
+func allowance(points: Point[], used: number, limit: number, cycle: Cycle, now: number) Projection {
+    t := trendOf(points)
+    elapsed := (now - cycle.start) / DAY_MS
+    remaining := max(0, (cycle.end - now) / DAY_MS)
+    // Too few readings: the counter was zero when the cycle began.
+    average := !t.known && elapsed >= SHORTEST_DAYS && used >= 0
+    known := t.known || average
+    perDay := t.known ? max(0, t.slope) : (average ? used / elapsed : 0)
+    projected := used + perDay * remaining
+    days := (limit - used) / perDay
+    left := perDay > 0 && used < limit && days <= remaining ? jsonValue(days) : jsonValue(null)
+    return Projection {
+        forecast: Json {
+            perDay: known ? jsonValue(perDay) : jsonValue(null), daysLeft: left, fullAt: whenFull(now, left),
+            method: t.known ? jsonValue("trend") : (average ? jsonValue("cycle-average") : jsonValue(null)),
+            confidence: average ? "ok" : t.confidence, points: points.length
+        },
+        cycle: Json {
+            start: isoFromMillis(cycle.start), end: isoFromMillis(cycle.end),
+            projectedUsed: known ? jsonValue(projected) : jsonValue(null), projectedUtilization: known ? jsonValue(projected / limit) : jsonValue(null)
+        }
+    }
+}
+
+func statusOf(row: Json, runwayDays: number, share: number) string {
+    used := row.num("used")
+    limit := row.num("limit")
+    noisy := row.get("forecast").text("confidence") != "ok"
+    if used >= limit { return "full" }
+    if row.text("kind") == "allowance" {
+        if used >= share * limit { return "critical" }
+        projected := row.get("cycle").get("projectedUsed")
+        if !projected.present() || projected.asNum() < limit { return "ok" }
+        return row.get("forecast").text("confidence") == "noisy" ? "watch" : "critical"
+    }
+    left := row.get("forecast").get("daysLeft")
+    if !left.present() || left.asNum() > runwayDays { return "ok" }
+    return noisy ? "watch" : "critical"
+}
+
+func soonest(a: Json, b: Json) number {
+    daysOf := (r: Json) => r.text("status") == "full" ? 0 : (r.get("forecast").get("daysLeft").present() ? r.get("forecast").num("daysLeft") : 1000000)
+    fullness := (r: Json) => r.get("cycle").get("projectedUtilization").present() ? r.get("cycle").num("projectedUtilization") : r.num("utilization")
+    if daysOf(a) != daysOf(b) { return daysOf(a) - daysOf(b) }
+    if fullness(a) != fullness(b) { return fullness(b) - fullness(a) }
+    return compareLabels(a.text("resourceId") + ":" + a.text("key"), b.text("resourceId") + ":" + b.text("key"))
+}
+
+// ---------------------------------------------------------------------------
+// The list
+// ---------------------------------------------------------------------------
+
+func readings(services: ApiServices, orgId: string, resourceId: string, items: Item[], declared: Json, now: number) Dict<Point[]> {
+    db := services.db
+    out := dict<Point[]>()
+    add := (key: string, point: Point) => {
+        var list = out.getOr(key, [])
+        list.push(point)
+        out.put(key, list)
+    }
+    one := resourceId != "" ? " AND resource_id = $3" : ""
+    var args = [jsonValue(orgId), jsonValue(isoFromMillis(now - HISTORY_DAYS * DAY_MS))]
+    if one != "" { args.push(jsonValue(resourceId)) }
+    for s in rowsOrLog(db, "[capacity]", "SELECT resource_id, capacity_key, used, capacity_limit, observed_at FROM resource_capacity_snapshots WHERE organization_id = $1 AND observed_at >= $2" + one + " ORDER BY observed_at", args) {
+        add(s.text("resource_id") + "\n" + s.text("capacity_key"), Point { at: isoMillis(timeOrNull(s, "observed_at").asText()), used: s.num("used"), limit: s.num("capacity_limit") })
+    }
+    var labels: string[] = []
+    for item in items {
+        for d in declared.rows(item.pluginId + "/" + item.typeId) { if d.text("source") == "metric" && !includes(labels, d.text("valueKey")) { labels.push(d.text("valueKey")) } }
+    }
+    if labels.length == 0 { return out }
+    var peaks = [jsonValue(orgId), jsonValue(isoFromMillis(now - RUNWAY_WINDOW_DAYS * DAY_MS)), jsonValue(isoFromMillis(now))]
+    var marks: string[] = []
+    for label in sorted(labels, compareText) {
+        peaks.push(jsonValue(label))
+        marks.push("$" + peaks.length)
+    }
+    var only = ""
+    if resourceId != "" {
+        peaks.push(jsonValue(resourceId))
+        only = " AND resource_id = $" + peaks.length
+    }
+    for p in rowsOrLog(db, "[capacity]", "SELECT resource_id, series_label, ts_hour, value_max FROM metric_points_1h WHERE organization_id = $1 AND ts_hour >= $2 AND ts_hour <= $3 AND series_label IN (" + join(marks, ", ") + ")" + only + " ORDER BY ts_hour", peaks) {
+        add(p.text("resource_id") + "\nmetric:" + p.text("series_label"), Point { at: isoMillis(timeOrNull(p, "ts_hour").asText()), used: p.num("value_max"), limit: 0 })
+    }
+    return out
+}
+
+func since(points: Point[], start: number) Point[] {
+    var out: Point[] = []
+    for p in points { if p.at >= start { out.push(p) } }
+    return out
+}
+
+// Every usage with a limit, the soonest to run out first. `resourceId` narrows
+// it to one resource and adds the readings behind each row.
+export func runwayFeed(services: ApiServices, orgId: string, resourceId: string, runwayDays: number, share: number) Json {
+    now := currentMillis(services)
+    declared := declarations()
+    var items: Item[] = []
+    for item in inventory(services, orgId) {
+        if item.connected && (resourceId == "" || item.id == resourceId) && declared.get(item.pluginId + "/" + item.typeId).present() { items.push(item) }
+    }
+    history := items.length > 0 ? readings(services, orgId, resourceId, items, declared, now) : dict<Point[]>()
+    synced := dict<Json>()
+    if items.length > 0 {
+        for r in rowsOrLog(services.db, "[capacity]", "SELECT id, last_synced_at FROM resources WHERE organization_id = $1 AND deleted_at IS NULL AND last_synced_at IS NOT NULL", [jsonValue(orgId)]) { synced.put(r.text("id"), timeOrNull(r, "last_synced_at")) }
+    }
+    var rows: Json[] = []
+    for item in items {
+        values := item.outputs.merge(item.fields)
+        for d in declared.rows(item.pluginId + "/" + item.typeId) {
+            limit := limitOf(d.get("limit"), values)
+            if limit.amount <= 0 { continue }
+            metric := d.text("source") == "metric"
+            var points = history.getOr(item.id + "\n" + d.text("key"), [])
+            stated := metric ? jsonValue(null) : amountOf(values.get(d.text("valueKey")))
+            if metric ? points.length == 0 : !stated.present() { continue }
+            used := metric ? points[points.length - 1].used : max(0, stated.asNum())
+            if metric {
+                var level: Point[] = []
+                for p in points { level.push(Point { at: p.at, used: p.used, limit: limit.amount }) }
+                points = level
+            }
+            var row = Json {
+                key: d.get("key"), resourceId: item.id, resourceName: item.name, resourceTypeId: item.typeId, accountId: item.accountId, accountName: item.accountName, pluginId: item.pluginId,
+                label: d.get("label"), unit: d.get("unit").present() ? d.get("unit") : jsonValue(null), used, limit: limit.amount, utilization: used / limit.amount,
+                limitSource: limit.source, plan: limit.plan, kind: "runway", source: d.get("source"),
+                observedAt: metric ? jsonValue(isoFromMillis(points[points.length - 1].at)) : synced.getOr(item.id, jsonValue(isoFromMillis(now)))
+            }
+            var shown: Point[] = []
+            if d.get("cycle").present() && !metric {
+                cycle := cycleAt(d.get("cycle"), values, now)
+                shown = since(points, cycle.start)
+                p := allowance(shown, used, limit.amount, cycle, now)
+                row = row.merge(Json { kind: "allowance", forecast: p.forecast, cycle: p.cycle })
+            } else {
+                shown = since(points, now - RUNWAY_WINDOW_DAYS * DAY_MS)
+                row = row.merge(Json { forecast: forecast(shown, used, limit.amount, now), cycle: null })
+            }
+            row = row.set("status", jsonValue(statusOf(row, runwayDays, share)))
+            if resourceId != "" {
+                var drawn: Json[] = []
+                for p in shown { drawn.push(Json { observedAt: isoFromMillis(p.at), used: p.used, limit: p.limit }) }
+                row = row.set("history", jsonValue(drawn))
+            }
+            rows.push(row)
+        }
+    }
+    return Json { rows: jsonValue(sorted(rows, soonest)), runwayDays, allowanceThreshold: share, windowDays: RUNWAY_WINDOW_DAYS }
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func daily(values: number[]) Point[] {
+        var out: Point[] = []
+        for i, one := range values { out.push(Point { at: i * DAY_MS, used: one, limit: 100 }) }
+        return out
+    }
+
+    [test]
+    func a_disk_fills_at_the_usual_rate_whatever_one_day_did() {
+        f := forecast(daily([10, 20, 95, 40, 50]), 50, 100, 4 * DAY_MS)
+        assertEq(f.num("perDay"), 10)
+        assertEq(f.num("daysLeft"), 5)
+        // Up and down by more than it grew.
+        assertEq(forecast(daily([50, 10, 90, 12, 60]), 60, 100, 0).text("confidence"), "noisy")
+        assertEq(forecast(daily([10, 20]), 20, 100, 0).text("confidence"), "short")
+    }
+
+    [test]
+    func an_allowance_is_judged_by_its_cycle() {
+        now := isoMillis("2026-03-10T00:00:00.000Z")
+        cycle := cycleAt(Json { startField: "s" }, Json { s: "2026-01-31T00:00:00Z" }, now)
+        assertEq(isoFromMillis(cycle.start), "2026-02-28T00:00:00.000Z")
+        assertEq(isoFromMillis(cycle.end), "2026-03-28T00:00:00.000Z")
+        // Ten days in at 40, so 112 by the end.
+        p := allowance([], 40, 100, cycle, now)
+        assertEq(p.cycle.num("projectedUsed"), 112)
+        assertEq(statusOf(Json { kind: "allowance", used: 40, limit: 100, forecast: p.forecast, cycle: p.cycle }, 14, 0.8), "critical")
+        assertEq(allowance([], 30, 100, cycle, now).cycle.num("projectedUsed"), 84)
+    }
+
+    [test]
+    func a_plan_that_is_not_listed_has_no_limit() {
+        by := Json { plan: Json { field: "plan", allowances: Json { free: 5 } } }
+        assertEq(limitOf(by, Json { plan: " Free " }).amount, 5)
+        assertEq(limitOf(by, Json { plan: "custom" }).amount, 0)
+        assertEq(limitOf(Json { field: "size", scale: 1024 }, Json { size: "2" }).amount, 2048)
+    }
+}

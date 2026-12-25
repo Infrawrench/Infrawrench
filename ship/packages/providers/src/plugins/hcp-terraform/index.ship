@@ -1,0 +1,179 @@
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { dict, sorted, compareText } from "std/collections"
+import { ClientReply, HostServices, Plugin, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    defaultHostname,
+    normaliseHostname,
+    unsafeServerHostname,
+    makeTfContext,
+    tfList
+} from "./api"
+import { createHcpTerraformClient } from "./client"
+import { hcpTerraformDeployEvents, hcpTerraformToDeployEvent } from "./deploy_events"
+import { parseHcpTerraformStatusFeed } from "./status_feed"
+import { tfeTerraformExport, mapTfeTerraformResource } from "./terraform"
+import { tfeRemediationCommands } from "./remediation"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func listHcpTerraformCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "organization" { return ClientReply.Ok(jsonValue([])) }
+    token := trim(creds.text("apiToken"))
+    if token == "" { return ClientReply.Err("Enter an API token first.", 0) }
+    rawHost := creds.text("hostname") != "" ? creds.text("hostname") : defaultHostname()
+    hostRes := normaliseHostname(rawHost)
+    if !hostRes.flag("ok") { return ClientReply.Err(hostRes.text("error"), 0) }
+    hostname := hostRes.text("hostname")
+    ctx := makeTfContext(token, hostname, trim(creds.text("caCert")))
+    httpService := httpOf(services)
+    res := tfList(ctx, httpService, "/organizations", Json {}, 0, false)
+    if !res.flag("ok") {
+        st := res.num("status")
+        if st == 401 || st == 403 {
+            return ClientReply.Err(hostname + " rejected the token.", st)
+        }
+        return ClientReply.Err(res.text("error"), st)
+    }
+    orgs := res.rows("data")
+    if orgs.length == 0 {
+        return ClientReply.Err("The token can see no organizations.", 0)
+    }
+    var opts: Json[] = []
+    for o in orgs {
+        oid := o.text("id")
+        var item = Json { id: oid, label: oid }
+        email := o.get("attributes").text("email")
+        if email != "" { item = item.set("description", jsonValue(email)) }
+        opts.push(item)
+    }
+    ordered := sorted(opts, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+    return ClientReply.Ok(jsonValue(ordered))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("deployEvents", (_args: Json[]) => ClientReply.Ok(hcpTerraformDeployEvents()))
+    extra.put("toDeployEvent", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        target := args.length > 1 ? args[1] : jsonValue(null)
+        return ClientReply.Ok(hcpTerraformToDeployEvent(resource, target))
+    })
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(tfeTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapTfeTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createHcpTerraformClient(creds, services, types),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseHcpTerraformStatusFeed(body),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listHcpTerraformCredentialOptions(fieldKey, creds, HostServices {}),
+        validateServerCredentials: (creds: Json, _services: HostServices) => {
+            rawHost := creds.text("hostname") != "" ? creds.text("hostname") : defaultHostname()
+            hostRes := normaliseHostname(rawHost)
+            if !hostRes.flag("ok") { return ClientReply.Ok(jsonValue(hostRes.text("error"))) }
+            problem := unsafeServerHostname(hostRes.text("hostname"))
+            if problem != "" {
+                return ClientReply.Ok(jsonValue("The hostname is " + problem + ". Infrawrench cloud only connects to Terraform Enterprise on a public DNS name; use the desktop app or a bastion for a private install."))
+            }
+            return ClientReply.Ok(jsonValue(null))
+        },
+        remediationCommands: (finding: Json) => tfeRemediationCommands(finding),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { endsWith } from "std/str"
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract, replyOk, replyJson } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "hcp-terraform")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        check := validateManifest(p.manifest)
+        assert(check.flag("success"), "manifest validation should succeed")
+        assertEq(check.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func rejects_empty_credentials() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        match p.createClient(Json {}, mock.services) {
+            _client: PluginClient => fail("expected null client for empty credentials"),
+            _ => assert(true),
+        }
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((req: Json) => {
+            url := req.text("url")
+            if endsWith(url, "/organizations/acme") {
+                return Json {
+                    status: 200,
+                    headers: Json { "content-type": "application/json" },
+                    body: "{\"data\":{\"id\":\"acme\",\"type\":\"organizations\",\"attributes\":{\"name\":\"acme\",\"email\":\"ops@acme.test\"}}}"
+                }
+            }
+            return Json {
+                status: 200,
+                headers: Json { "content-type": "application/json" },
+                body: "{\"data\":[],\"meta\":{\"pagination\":{\"current-page\":1,\"total-pages\":1,\"total-count\":0}}}"
+            }
+        })
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":acme",
+                    externalId: "acme",
+                    resourceTypeId: firstTypeId,
+                    displayName: "acme",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+
+        feedFn := p.parseStatusFeed
+        assert(feedFn != null, "expected parseStatusFeed")
+        if feedFn != null {
+            incidents := feedFn("{\"incidents\":[]}")
+            assertEq(incidents.length, 0)
+        }
+    }
+}

@@ -1,0 +1,85 @@
+import { startsWith, indexOf, substring, len, join, split, replace, contains } from "std/str"
+import { testPattern } from "std/regex"
+import { resolveUrl, decodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+
+func fileParams() string[] {
+    return ["sslcert", "sslkey", "sslrootcert"]
+}
+
+func isHexDigit(ch: string) bool {
+    return contains("0123456789abcdefABCDEF", ch)
+}
+
+func escapeSpacesAndBadPercent(s: string) string {
+    n := len(s)
+    var out = ""
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        if ch == " " {
+            out = out + "%20"
+            i = i + 1
+            continue
+        }
+        if ch == "%" {
+            if i + 2 < n && isHexDigit(substring(s, i + 1, i + 2)) && isHexDigit(substring(s, i + 2, i + 3)) {
+                out = out + "%"
+            } else {
+                out = out + "%25"
+            }
+            i = i + 1
+            continue
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+func replaceFirst(s: string, needle: string, replacement: string) string {
+    at := indexOf(s, needle)
+    if at < 0 { return s }
+    return substring(s, 0, at) + replacement + substring(s, at + len(needle), len(s))
+}
+
+func pgSearchParamKeys(connectionString: string) string[] {
+    if startsWith(connectionString, "/") { return [] }
+    var str = connectionString
+    if testPattern(" |%[^a-f0-9]|%[a-f0-9][^a-f0-9]", "i", str) {
+        str = escapeSpacesAndBadPercent(str)
+    }
+    var parsed = resolveUrl(str, "postgres://base")
+    if parsed.kind() != "object" {
+        dummy := replaceFirst(str, "@/", "@___DUMMY___/")
+        parsed = resolveUrl(dummy, "postgres://base")
+    }
+    if parsed.kind() != "object" { return [] }
+    query := parsed.text("query")
+    if query == "" { return [] }
+    var keys: string[] = []
+    for part in split(query, "&") {
+        if part == "" { continue }
+        eq := indexOf(part, "=")
+        rawKey := eq < 0 ? part : substring(part, 0, eq)
+        keys.push(decodeUrlComponent(replace(rawKey, "+", " ")))
+    }
+    return keys
+}
+
+export func serverPostgresConnectionStringError(connectionString: string) string {
+    keys := pgSearchParamKeys(connectionString)
+    if keys.length == 0 { return "" }
+    var found: string[] = []
+    for key in fileParams() {
+        if includes(keys, key) {
+            found.push(key)
+        }
+    }
+    if found.length == 0 { return "" }
+    list := join(found, ", ")
+    if found.length == 1 {
+        return "PostgreSQL connection string rejected: " + list + " is a path to a file on the Infrawrench server and is not supported in the cloud app. Remove it from the connection string and paste the CA certificate into the account's CA certificate field instead, or connect from the desktop app."
+    }
+    return "PostgreSQL connection string rejected: " + list + " are paths to files on the Infrawrench server and is not supported in the cloud app. Remove them from the connection string and paste the CA certificate into the account's CA certificate field instead, or connect from the desktop app."
+}

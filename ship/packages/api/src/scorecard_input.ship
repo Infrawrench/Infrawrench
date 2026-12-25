@@ -1,0 +1,207 @@
+import { includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite, floor } from "std/math"
+import { len, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { checkTypeDefaultParams, knownCheckTypes } from "./scorecards"
+import { Outcome, done, refused } from "./found"
+
+// A scorecard somebody sent: what it may hold, and how it is stored.
+
+struct Param {
+    key: string
+    label: string
+    least: number
+    most: number
+}
+
+func labelOf(kind: string) string {
+    return match kind {
+        "has_owner" => "Has an owner",
+        "has_on_call" => "Has an on-call schedule",
+        "slo_within_budget" => "SLO within budget",
+        "has_runbook" => "Has a runbook",
+        "backups_verified" => "Backed up and restore-tested",
+        "no_critical_posture" => "No serious posture findings",
+        "no_orphans" => "No orphaned resources",
+        "required_tags" => "Required tags present",
+        "cost_within_budget" => "Cost within budget",
+        "no_critical_vulnerabilities" => "No critical vulnerabilities on running members",
+        "change_failure_rate" => "Change failure rate under threshold",
+        _ => kind,
+    }
+}
+
+// The settings of a check. A list has no range.
+func paramsOf(kind: string) Param[] {
+    var none: Param[] = []
+    severities := Param { key: "severities", label: "Severities that fail", least: 0, most: -1 }
+    return match kind {
+        "slo_within_budget" => [Param { key: "minBudgetRemainingPercent", label: "Minimum budget remaining (%)", least: 0, most: 100 }],
+        "backups_verified" => [Param { key: "drillWithinDays", label: "Restore drill within (days)", least: 1, most: 730 }],
+        "no_critical_posture" => [severities],
+        "no_critical_vulnerabilities" => [severities],
+        "required_tags" => [Param { key: "tags", label: "Required tag keys", least: 0, most: -1 }],
+        "change_failure_rate" => [Param { key: "maxFailureRatePercent", label: "Maximum change failure rate (%)", least: 0, most: 100 }, Param { key: "windowDays", label: "Window (days)", least: 1, most: 90 }],
+        _ => none,
+    }
+}
+
+func isStrings(value: Json) bool {
+    if value.kind() != "array" { return false }
+    for one in value.list() { if one.kind() != "string" { return false } }
+    return true
+}
+
+func areObjects(value: Json) bool {
+    if value.kind() != "array" { return false }
+    for one in value.list() { if one.kind() != "object" { return false } }
+    return true
+}
+
+func textOr(value: Json, other: Json) Json { return value.kind() == "string" ? value : other }
+
+func readCheck(raw: Json) Outcome {
+    kind := raw.get("type").kind() == "string" ? raw.text("type") : ""
+    if !includes(knownCheckTypes(), kind) { return refused(400, "Unknown check type \"" + (raw.get("type").exists() ? raw.get("type").asText() : "undefined") + "\".") }
+    var params = Json {}
+    if raw.get("params").kind() == "object" {
+        for key in raw.get("params").keys() {
+            value := raw.get("params").get(key)
+            if value.kind() == "number" || isStrings(value) {
+                params = params.set(key, value)
+                continue
+            }
+            for p in paramsOf(kind) { if p.key == key { return refused(400, labelOf(kind) + ": " + p.label + (p.most >= 0 ? " must be a number." : " must be a list.")) } }
+        }
+    }
+    return done(Json { id: textOr(raw.get("id"), jsonValue("")), "type": kind, name: textOr(raw.get("name"), jsonValue(null)), weight: raw.get("weight").kind() == "number" ? raw.get("weight") : jsonValue(1), params })
+}
+
+// The fields that were sent and are of the right kind. Others are left alone,
+// as if they had not been sent.
+export func readScorecard(body: Json) Outcome {
+    if body.kind() != "object" { return refused(400, "Request body must be an object") }
+    var out = Json {}
+    if body.get("name").kind() == "string" { out = out.set("name", body.get("name")) }
+    if body.get("description").exists() && includes(["string", "null"], body.get("description").kind()) { out = out.set("description", body.get("description")) }
+    if body.get("checks").exists() {
+        if !areObjects(body.get("checks")) { return refused(400, "checks must be an array of check objects") }
+        var checks: Json[] = []
+        for raw in body.rows("checks") {
+            check := readCheck(raw)
+            if check.problem != "" { return check }
+            checks.push(check.value)
+        }
+        out = out.set("checks", jsonValue(checks))
+    }
+    if body.get("levels").exists() {
+        if !areObjects(body.get("levels")) { return refused(400, "levels must be an array of level objects") }
+        var levels: Json[] = []
+        for raw in body.rows("levels") {
+            levels.push(Json { key: textOr(raw.get("key"), jsonValue("")), name: textOr(raw.get("name"), jsonValue("")), minScore: raw.get("minScore").kind() == "number" ? raw.get("minScore") : jsonValue(null), color: textOr(raw.get("color"), jsonValue(null)) })
+        }
+        out = out.set("levels", jsonValue(levels))
+    }
+    if body.get("applicableTiers").exists() {
+        wrong := refused(400, "applicableTiers must be an array of 1, 2, 3 or 4")
+        if body.get("applicableTiers").kind() != "array" { return wrong }
+        for tier in body.rows("applicableTiers") { if tier.kind() != "number" || !includes([1, 2, 3, 4], tier.asNum()) { return wrong } }
+        out = out.set("applicableTiers", body.get("applicableTiers"))
+    }
+    for key in ["alertOnLevelDrop", "enabled"] { if body.get(key).kind() == "boolean" { out = out.set(key, body.get(key)) } }
+    return done(out)
+}
+
+func paramProblem(kind: string, p: Param, value: Json) string {
+    about := labelOf(kind) + ": "
+    if p.most >= 0 {
+        if value.kind() != "number" { return about + p.label + " must be a number." }
+        return value.asNum() < p.least || value.asNum() > p.most ? about + p.label + " must be between " + p.least + " and " + p.most + "." : ""
+    }
+    if !isStrings(value) { return about + p.label + " must be a list." }
+    if p.key == "severities" { for one in value.list() { if !includes(["critical", "high", "medium", "low"], one.asText()) { return about + "unknown severity." } } }
+    return ""
+}
+
+// What is wrong with a whole scorecard, or "".
+export func scorecardProblem(card: Json) string {
+    name := trim(card.text("name"))
+    if name == "" { return "Give the scorecard a name." }
+    if len(name) > 120 { return "Names are at most 120 characters." }
+    if len(card.text("description")) > 1000 { return "Descriptions are at most 1000 characters." }
+    checks := card.rows("checks")
+    if checks.length == 0 { return "Add at least one check." }
+    if checks.length > 30 { return "A scorecard can have at most 30 checks." }
+    var ids: string[] = []
+    for check in checks {
+        if check.text("id") == "" || includes(ids, check.text("id")) { return "Every check needs a unique id." }
+        ids.push(check.text("id"))
+        weight := check.num("weight")
+        if weight != floor(weight) || weight < 1 || weight > 10 { return "Weights are whole numbers from 1 to 10." }
+        if len(check.text("name")) > 120 { return "A check name is too long." }
+        for p in paramsOf(check.text("type")) {
+            if !check.get("params").get(p.key).exists() { continue }
+            problem := paramProblem(check.text("type"), p, check.get("params").get(p.key))
+            if problem != "" { return problem }
+        }
+    }
+    levels := card.rows("levels")
+    if levels.length == 0 { return "Add at least one level." }
+    if levels.length > 6 { return "A scorecard can have at most 6 levels." }
+    var keys: string[] = []
+    var scores: number[] = []
+    for level in levels {
+        if !testPattern("^[a-z0-9][a-z0-9_-]*$", "", level.text("key")) { return "Level keys are lower-case letters, digits, dashes and underscores." }
+        if includes(keys, level.text("key")) { return "Level keys must be unique." }
+        keys.push(level.text("key"))
+        if trim(level.text("name")) == "" || len(level.text("name")) > 40 { return "Every level needs a short name." }
+        least := level.get("minScore")
+        if least.kind() != "number" || !finite(least.asNum()) || least.asNum() < 0 || least.asNum() > 100 { return "Level minimums are between 0 and 100." }
+        if includes(scores, least.asNum()) { return "Two levels cannot share a minimum score." }
+        scores.push(least.asNum())
+        if level.get("color").present() && !testPattern("^#[0-9a-fA-F]{6}$", "", level.text("color")) { return "Level colours are six-digit hex values like #d4a72c." }
+    }
+    return ""
+}
+
+func cleared(value: Json) Json { return trim(value.asText()) != "" && value.present() ? jsonValue(trim(value.asText())) : jsonValue(null) }
+
+// Tidied for storing: every setting of a check filled in, lowest level first.
+export func tidyScorecard(card: Json) Json {
+    var checks: Json[] = []
+    for check in card.rows("checks") { checks.push(check.merge(Json { name: cleared(check.get("name")), params: checkTypeDefaultParams(check.text("type")).merge(check.get("params")) })) }
+    var levels: Json[] = []
+    for level in sorted(card.rows("levels"), (a: Json, b: Json) => a.num("minScore") - b.num("minScore")) { levels.push(level.merge(Json { name: trim(level.text("name")), color: level.get("color").present() ? level.get("color") : jsonValue(null) })) }
+    var tiers: number[] = []
+    for tier in card.rows("applicableTiers") { if !includes(tiers, tier.asNum()) { tiers.push(tier.asNum()) } }
+    return card.merge(Json {
+        name: trim(card.text("name")), description: cleared(card.get("description")), checks: jsonValue(checks), levels: jsonValue(levels),
+        applicableTiers: jsonValue(sorted(tiers, (a: number, b: number) => a - b))
+    })
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_scorecard_is_refused_with_what_to_change() {
+        level := Json { key: "gold", name: "Gold", minScore: 90 }
+        check := Json { id: "a", "type": "backups_verified", params: Json { drillWithinDays: 900 } }
+        said := (checks: Json[], levels: Json[]) => scorecardProblem(readScorecard(Json { name: "Card", checks, levels }).value)
+        assertEq(said([check], [level]), "Backed up and restore-tested: Restore drill within (days) must be between 1 and 730.")
+        assertEq(said([check.dropKey("params")], [level]), "")
+        assertEq(said([check.dropKey("params")], []), "Add at least one level.")
+        assertEq(said([check.dropKey("params")], [level, level.set("key", jsonValue("silver"))]), "Two levels cannot share a minimum score.")
+        assertEq(readScorecard(Json { checks: [Json { "type": "nope" }] }).problem, "Unknown check type \"nope\".")
+    }
+
+    [test]
+    func levels_are_kept_lowest_first() {
+        card := tidyScorecard(Json { name: " Card ", levels: [Json { key: "b", name: "B", minScore: 90 }, Json { key: "a", name: "A", minScore: 10 }], applicableTiers: [2, 1, 2] })
+        assertEq(card.rows("levels")[0].text("key"), "a")
+        assertEq(card.rows("applicableTiers").length, 2)
+        assertEq(card.text("name"), "Card")
+    }
+}

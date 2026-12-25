@@ -1,0 +1,5748 @@
+[
+  {
+    "id": "gcp-project",
+    "iconKey": "project",
+    "description": "A GCP project this account's credentials can see",
+    "supportsCreate": false,
+    "supportsDelete": false,
+    "supportsMetrics": false,
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projectNumber",
+        "label": "Project Number",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      },
+      {
+        "key": "accessToken",
+        "label": "Access token (OAuth2, ~1h)",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "gce-instance",
+    "iconKey": "cpu",
+    "description": "A Google Compute Engine virtual machine instance",
+    "equivalence": "vm",
+    "dependsOn": [
+      {
+        "fieldKey": "networkName",
+        "targetTypeId": "vpc-network",
+        "targetKey": "name",
+        "label": "in network"
+      },
+      {
+        "fieldKey": "subnetwork",
+        "targetTypeId": "subnet",
+        "label": "in subnet"
+      },
+      {
+        "fieldKey": "serviceAccounts",
+        "targetTypeId": "gcp-service-account",
+        "label": "runs as"
+      }
+    ],
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk Used (fullest volume)",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Disk"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "status",
+      "runningValues": ["RUNNING", "PROVISIONING", "STAGING"],
+      "stoppedValues": ["TERMINATED", "STOPPING", "SUSPENDED"]
+    },
+    "sshEndpoint": {
+      "hostOutputKey": "externalIp",
+      "privateHostOutputKey": "internalIp",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "RUNNING"
+      },
+      "usernameFieldKey": "sshUsername"
+    },
+    "agentVm": {
+      "sshKeyFieldKey": "sshPublicKey",
+      "defaultUsername": "ubuntu",
+      "defaultFields": {
+        "zone": "us-central1-a",
+        "image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64",
+        "machineType": "e2-standard-2",
+        "diskGb": "40"
+      },
+      "defaultFieldLabels": {
+        "zone": "Zone",
+        "image": "OS image",
+        "machineType": "Machine type",
+        "diskGb": "Boot disk size"
+      },
+      "linuxImageDefaults": {
+        "image": "projects/ubuntu-os-cloud/global/images/family/ubuntu-2404-lts-amd64"
+      },
+      "hiddenFieldKeys": ["sshPublicKey"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "rightsizing": {
+      "sizeFieldKey": "machineType",
+      "regionFieldKey": "zone",
+      "cpuMetric": {
+        "seriesLabel": "CPU Utilization",
+        "scale": "fraction"
+      },
+      "sizeFamilyPattern": "^([a-z0-9]+)-",
+      "resizeNote": "The machine type can only change on a stopped instance. Stop it, resize, then start it again."
+    },
+    "displayName": "VM Instance",
+    "pluralDisplayName": "VM Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "machineType",
+        "label": "Machine Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "instance-type",
+        "description": "Machine type name, e.g. e2-standard-2. Changing it resizes the instance (only allowed while it is stopped)"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "networkTier",
+        "label": "Network Tier",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "network",
+        "label": "VPC Network",
+        "kind": "association",
+        "required": false,
+        "description": "VPC network to attach the instance to",
+        "allowLiteral": true,
+        "resolvableOutputKeys": ["selfLink"],
+        "resolvableFrom": [
+          {
+            "pluginId": "gcp",
+            "resourceTypeId": "vpc-network",
+            "outputKey": "selfLink"
+          }
+        ]
+      },
+      {
+        "key": "networkName",
+        "label": "Attached Network",
+        "kind": "string",
+        "required": false,
+        "description": "Names of the VPC networks this instance's interfaces are attached to",
+        "editable": false
+      },
+      {
+        "key": "subnetwork",
+        "label": "Subnet",
+        "kind": "string",
+        "required": false,
+        "description": "Subnets this instance's interfaces sit in, as region/name",
+        "editable": false
+      },
+      {
+        "key": "serviceAccounts",
+        "label": "Service Accounts",
+        "kind": "string",
+        "required": false,
+        "description": "Emails of the service accounts attached to this instance",
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "externalIp",
+        "label": "External IP",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "internalIp",
+        "label": "Internal IP",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "gce-disk",
+    "iconKey": "disk",
+    "description": "A Google Compute Engine persistent disk",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "attachedTo",
+        "targetTypeId": "gce-instance",
+        "targetKey": "name",
+        "label": "attached to"
+      }
+    ],
+    "supportsCreate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "attachedTo",
+          "when": "equals",
+          "value": ""
+        },
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "READY"
+        }
+      ],
+      "reason": "Persistent disk is not attached to any instance"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "gcp",
+        "resourceTypeId": "gce-instance",
+        "matchField": "zone",
+        "verb": "Attach"
+      }
+    ],
+    "displayName": "Persistent Disk",
+    "pluralDisplayName": "Persistent Disks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "type",
+        "label": "Disk Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "attachedTo",
+        "label": "Attached Instances",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated names of instances this disk is attached to"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "instance-template",
+    "iconKey": "template",
+    "description": "A Google Compute Engine instance template used by managed instance groups",
+    "supportsCreate": true,
+    "displayName": "Instance Template",
+    "pluralDisplayName": "Instance Templates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "machineType",
+        "label": "Machine Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "sourceImage",
+        "label": "Source Image",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "diskSizeGb",
+        "label": "Disk Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "selfLink",
+        "label": "Self Link",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "instance-group",
+    "iconKey": "layers",
+    "description": "A Google Compute Engine managed or unmanaged instance group",
+    "dependsOn": [
+      {
+        "fieldKey": "instanceTemplate",
+        "targetTypeId": "instance-template",
+        "label": "from template"
+      }
+    ],
+    "supportsCreate": true,
+    "attachTargets": [
+      {
+        "pluginId": "gcp",
+        "resourceTypeId": "backend-service",
+        "verb": "Add backend"
+      }
+    ],
+    "displayName": "Instance Group",
+    "pluralDisplayName": "Instance Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "isManaged",
+        "label": "Managed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "targetSize",
+        "label": "Target Size",
+        "kind": "number",
+        "required": false,
+        "usage": {
+          "limit": {
+            "field": "autoscalerMaxSize"
+          },
+          "unit": "instances",
+          "label": "Instances"
+        }
+      },
+      {
+        "key": "autoscalerMaxSize",
+        "label": "Autoscaler Max Size",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Most instances the group's autoscaler may scale out to"
+      },
+      {
+        "key": "instanceTemplate",
+        "label": "Instance Template",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "gke-cluster",
+    "iconKey": "kubernetes",
+    "carbon": {
+      "role": "aggregate",
+      "regionFieldKey": "location",
+      "vcpus": {
+        "from": "size",
+        "sizeFieldKey": "machineType"
+      },
+      "countFieldKey": "nodeCount"
+    },
+    "description": "A Google Kubernetes Engine cluster",
+    "equivalence": "kubernetes-cluster",
+    "dependsOn": [
+      {
+        "fieldKey": "networkName",
+        "targetTypeId": "vpc-network",
+        "targetKey": "name",
+        "label": "in network"
+      },
+      {
+        "fieldKey": "subnetwork",
+        "targetTypeId": "subnet",
+        "label": "in subnet"
+      },
+      {
+        "fieldKey": "serviceAccount",
+        "targetTypeId": "gcp-service-account",
+        "label": "nodes run as"
+      }
+    ],
+    "extendedSupport": {
+      "versionFieldKey": "version",
+      "regionFieldKey": "location",
+      "chargedWhen": [
+        {
+          "fieldKey": "releaseChannel",
+          "in": ["EXTENDED"]
+        }
+      ],
+      "notChargedNote": "This cluster is not on the Extended release channel, so GKE upgrades it before standard support ends instead of billing extended support.",
+      "releases": [
+        {
+          "id": "k8s-1.27",
+          "product": "Google Kubernetes Engine",
+          "versions": ["1.27"],
+          "standardSupportEnds": "2024-09-30",
+          "extendedSupportEnds": "2025-06-14",
+          "targetVersion": "1.35",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2024-10-01",
+                "rate": 0.5,
+                "label": "$0.50 per cluster-hour on top of the $0.10 management fee"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/kubernetes-engine/pricing#extended-support-period",
+            "priceNote": "Same rate in every region."
+          },
+          "upgradeUrl": "https://cloud.google.com/kubernetes-engine/docs/how-to/upgrading-a-cluster",
+          "note": "GKE starts upgrading Extended-channel clusters about two months before extended support ends. Calendar: https://cloud.google.com/kubernetes-engine/docs/release-schedule"
+        },
+        {
+          "id": "k8s-1.28",
+          "product": "Google Kubernetes Engine",
+          "versions": ["1.28"],
+          "standardSupportEnds": "2025-02-03",
+          "extendedSupportEnds": "2026-01-09",
+          "targetVersion": "1.35",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2025-02-04",
+                "rate": 0.5,
+                "label": "$0.50 per cluster-hour on top of the $0.10 management fee"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/kubernetes-engine/pricing#extended-support-period",
+            "priceNote": "Same rate in every region."
+          },
+          "upgradeUrl": "https://cloud.google.com/kubernetes-engine/docs/how-to/upgrading-a-cluster",
+          "note": "GKE starts upgrading Extended-channel clusters about two months before extended support ends. Calendar: https://cloud.google.com/kubernetes-engine/docs/release-schedule"
+        },
+        {
+          "id": "k8s-1.29",
+          "product": "Google Kubernetes Engine",
+          "versions": ["1.29"],
+          "standardSupportEnds": "2025-04-11",
+          "extendedSupportEnds": "2026-01-25",
+          "targetVersion": "1.35",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2025-04-12",
+                "rate": 0.5,
+                "label": "$0.50 per cluster-hour on top of the $0.10 management fee"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/kubernetes-engine/pricing#extended-support-period",
+            "priceNote": "Same rate in every region."
+          },
+          "upgradeUrl": "https://cloud.google.com/kubernetes-engine/docs/how-to/upgrading-a-cluster",
+          "note": "GKE starts upgrading Extended-channel clusters about two months before extended support ends. Calendar: https://cloud.google.com/kubernetes-engine/docs/release-schedule"
+        },
+        {
+          "id": "k8s-1.30",
+          "product": "Google Kubernetes Engine",
+          "versions": ["1.30"],
+          "standardSupportEnds": "2025-09-29",
+          "extendedSupportEnds": "2026-07-30",
+          "targetVersion": "1.35",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2025-09-30",
+                "rate": 0.5,
+                "label": "$0.50 per cluster-hour on top of the $0.10 management fee"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/kubernetes-engine/pricing#extended-support-period",
+            "priceNote": "Same rate in every region."
+          },
+          "upgradeUrl": "https://cloud.google.com/kubernetes-engine/docs/how-to/upgrading-a-cluster",
+          "note": "GKE starts upgrading Extended-channel clusters about two months before extended support ends. Calendar: https://cloud.google.com/kubernetes-engine/docs/release-schedule"
+        },
+        {
+          "id": "k8s-1.31",
+          "product": "Google Kubernetes Engine",
+          "versions": ["1.31"],
+          "standardSupportEnds": "2026-01-15",
+          "extendedSupportEnds": "2026-10-22",
+          "targetVersion": "1.35",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2026-01-16",
+                "rate": 0.5,
+                "label": "$0.50 per cluster-hour on top of the $0.10 management fee"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/kubernetes-engine/pricing#extended-support-period",
+            "priceNote": "Same rate in every region."
+          },
+          "upgradeUrl": "https://cloud.google.com/kubernetes-engine/docs/how-to/upgrading-a-cluster",
+          "note": "GKE starts upgrading Extended-channel clusters about two months before extended support ends. Calendar: https://cloud.google.com/kubernetes-engine/docs/release-schedule"
+        },
+        {
+          "id": "k8s-1.32",
+          "product": "Google Kubernetes Engine",
+          "versions": ["1.32"],
+          "standardSupportEnds": "2026-04-26",
+          "extendedSupportEnds": "2027-02-11",
+          "targetVersion": "1.35",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2026-04-27",
+                "rate": 0.5,
+                "label": "$0.50 per cluster-hour on top of the $0.10 management fee"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/kubernetes-engine/pricing#extended-support-period",
+            "priceNote": "Same rate in every region."
+          },
+          "upgradeUrl": "https://cloud.google.com/kubernetes-engine/docs/how-to/upgrading-a-cluster",
+          "note": "GKE starts upgrading Extended-channel clusters about two months before extended support ends. Calendar: https://cloud.google.com/kubernetes-engine/docs/release-schedule"
+        },
+        {
+          "id": "k8s-1.33",
+          "product": "Google Kubernetes Engine",
+          "versions": ["1.33"],
+          "standardSupportEnds": "2026-08-11",
+          "extendedSupportEnds": "2027-06-12",
+          "targetVersion": "1.35",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2026-08-12",
+                "rate": 0.5,
+                "label": "$0.50 per cluster-hour on top of the $0.10 management fee"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/kubernetes-engine/pricing#extended-support-period",
+            "priceNote": "Same rate in every region."
+          },
+          "upgradeUrl": "https://cloud.google.com/kubernetes-engine/docs/how-to/upgrading-a-cluster",
+          "note": "GKE starts upgrading Extended-channel clusters about two months before extended support ends. Calendar: https://cloud.google.com/kubernetes-engine/docs/release-schedule"
+        },
+        {
+          "id": "k8s-1.34",
+          "product": "Google Kubernetes Engine",
+          "versions": ["1.34"],
+          "standardSupportEnds": "2027-01-24",
+          "extendedSupportEnds": "2027-11-25",
+          "targetVersion": "1.35",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2027-01-25",
+                "rate": 0.5,
+                "label": "$0.50 per cluster-hour on top of the $0.10 management fee"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/kubernetes-engine/pricing#extended-support-period",
+            "priceNote": "Same rate in every region."
+          },
+          "upgradeUrl": "https://cloud.google.com/kubernetes-engine/docs/how-to/upgrading-a-cluster",
+          "note": "GKE starts upgrading Extended-channel clusters about two months before extended support ends. Calendar: https://cloud.google.com/kubernetes-engine/docs/release-schedule"
+        },
+        {
+          "id": "k8s-1.35",
+          "product": "Google Kubernetes Engine",
+          "versions": ["1.35"],
+          "standardSupportEnds": "2027-04-10",
+          "extendedSupportEnds": "2028-02-11",
+          "targetVersion": "1.35",
+          "surcharge": {
+            "unit": "cluster-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2027-04-11",
+                "rate": 0.5,
+                "label": "$0.50 per cluster-hour on top of the $0.10 management fee"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/kubernetes-engine/pricing#extended-support-period",
+            "priceNote": "Same rate in every region."
+          },
+          "upgradeUrl": "https://cloud.google.com/kubernetes-engine/docs/how-to/upgrading-a-cluster",
+          "note": "GKE starts upgrading Extended-channel clusters about two months before extended support ends. Calendar: https://cloud.google.com/kubernetes-engine/docs/release-schedule"
+        }
+      ]
+    },
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Node Count",
+        "limit": {
+          "field": "maxNodeCount"
+        },
+        "unit": "nodes",
+        "label": "Nodes"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "kubernetes",
+        "credentialMappings": [
+          {
+            "outputKey": "kubeconfig",
+            "credentialKey": "kubeconfig"
+          },
+          {
+            "outputKey": "nodeHourlyRates",
+            "credentialKey": "nodeHourlyRates"
+          }
+        ],
+        "tabLabel": "Kubernetes",
+        "exposeMetricsToParent": true,
+        "ci": {
+          "lends": "A kubeconfig with a Google access token for the Google Cloud connection's service account, minted for the run.",
+          "reach": "The token carries only the userinfo.email scope, so it calls no Google API but the cluster's: in the cluster it can do what that service account's IAM roles and RBAC bindings allow.",
+          "lifetime": "Seven hours where the organization allows longer tokens for the account (iam.allowServiceAccountCredentialLifetimeExtension) and it may mint its own; otherwise one hour from when the run starts.",
+          "credentialMappings": [
+            {
+              "outputKey": "ciKubeconfig",
+              "credentialKey": "kubeconfig"
+            }
+          ]
+        }
+      }
+    ],
+    "displayName": "GKE Cluster",
+    "pluralDisplayName": "GKE Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "version",
+        "label": "Kubernetes Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "machineType",
+        "label": "Machine Type",
+        "kind": "string",
+        "required": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "diskSizeGb",
+        "label": "Disk Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "nodeCount",
+        "label": "Node Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "node-count"
+      },
+      {
+        "key": "maxNodeCount",
+        "label": "Autoscaler Max Nodes",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Most nodes the cluster autoscaler may run across every node pool; empty for Autopilot, node auto-provisioning or a pool without autoscaling"
+      },
+      {
+        "key": "serviceAccount",
+        "label": "Node Service Account",
+        "kind": "string",
+        "required": false,
+        "description": "Service account email the node VMs run as; the Compute Engine default when omitted"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "releaseChannel",
+        "label": "Release Channel",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "RAPID, REGULAR, STABLE or EXTENDED; only EXTENDED stays on a version past standard support (billed)"
+      },
+      {
+        "key": "network",
+        "label": "VPC Network",
+        "kind": "association",
+        "required": false,
+        "description": "VPC network to deploy the cluster in",
+        "allowLiteral": true,
+        "resolvableOutputKeys": ["selfLink"],
+        "resolvableFrom": [
+          {
+            "pluginId": "gcp",
+            "resourceTypeId": "vpc-network",
+            "outputKey": "selfLink"
+          }
+        ]
+      },
+      {
+        "key": "networkName",
+        "label": "Attached Network",
+        "kind": "string",
+        "required": false,
+        "description": "Name of the VPC network the cluster is connected to"
+      },
+      {
+        "key": "subnetwork",
+        "label": "Subnet",
+        "kind": "string",
+        "required": false,
+        "description": "Subnet the cluster is connected to, as region/name"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clusterEndpoint",
+        "label": "Cluster Endpoint",
+        "sensitive": false,
+        "hidden": true
+      },
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Full kubeconfig YAML for kubectl access"
+      },
+      {
+        "key": "nodeHourlyRates",
+        "label": "Node Hourly Rates",
+        "sensitive": false,
+        "hidden": true,
+        "description": "JSON hourly price per node pool (machine plus attached GPUs) and per GPU, handed to the Kubernetes peer so it can derive per-namespace, per-workload and per-GPU cost. Empty when no price is available."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cloudsql-instance",
+    "iconKey": "database",
+    "description": "A Google Cloud SQL managed database instance",
+    "equivalence": [
+      {
+        "category": "managed-postgres",
+        "when": {
+          "fieldKey": "databaseVersion",
+          "prefix": "POSTGRES"
+        },
+        "createFields": {
+          "databaseVersion": "POSTGRES_18"
+        }
+      },
+      {
+        "category": "managed-mysql",
+        "when": {
+          "fieldKey": "databaseVersion",
+          "prefix": "MYSQL"
+        },
+        "createFields": {
+          "databaseVersion": "MYSQL_8_4"
+        }
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "privateNetwork",
+        "targetTypeId": "vpc-network",
+        "targetKey": "name",
+        "label": "private IP in"
+      }
+    ],
+    "extendedSupport": {
+      "versionFieldKey": "databaseVersion",
+      "quantityFieldKey": "billableVcpus",
+      "regionFieldKey": "region",
+      "releases": [
+        {
+          "id": "mysql-5.6-5.7",
+          "product": "Cloud SQL for MySQL",
+          "versions": ["MYSQL_5_6", "MYSQL_5_7"],
+          "standardSupportEnds": "2025-01-31",
+          "extendedSupportEnds": "2028-01-31",
+          "targetVersion": "MySQL 8.4",
+          "surcharge": {
+            "unit": "vcpu-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2025-05-01",
+                "rate": 0.07,
+                "label": "Years 1-2: $0.07 per vCPU-hour"
+              },
+              {
+                "from": "2027-02-01",
+                "rate": 0.14,
+                "label": "Year 3: $0.14 per vCPU-hour"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/sql/pricing",
+            "priceNote": "us-central1 list price; other regions differ. High-availability vCPUs count twice; shared-core tiers are priced per instance and get no computed figure."
+          },
+          "upgradeUrl": "https://cloud.google.com/sql/docs/mysql/upgrade-major-db-version-inplace"
+        },
+        {
+          "id": "mysql-8.0",
+          "product": "Cloud SQL for MySQL",
+          "versions": ["MYSQL_8_0"],
+          "standardSupportEnds": "2026-12-31",
+          "extendedSupportEnds": "2029-06-30",
+          "targetVersion": "MySQL 8.4",
+          "surcharge": {
+            "unit": "vcpu-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2027-01-01",
+                "rate": 0.07,
+                "label": "Years 1-2: $0.07 per vCPU-hour"
+              },
+              {
+                "from": "2029-01-01",
+                "rate": 0.14,
+                "label": "Year 3: $0.14 per vCPU-hour"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/sql/pricing",
+            "priceNote": "us-central1 list price; other regions differ. High-availability vCPUs count twice; shared-core tiers are priced per instance and get no computed figure."
+          },
+          "upgradeUrl": "https://cloud.google.com/sql/docs/mysql/upgrade-major-db-version-inplace"
+        },
+        {
+          "id": "postgres-9.6-12",
+          "product": "Cloud SQL for PostgreSQL",
+          "versions": ["POSTGRES_9_6", "POSTGRES_10", "POSTGRES_11", "POSTGRES_12"],
+          "standardSupportEnds": "2025-01-31",
+          "extendedSupportEnds": "2028-01-31",
+          "targetVersion": "PostgreSQL 18",
+          "surcharge": {
+            "unit": "vcpu-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2025-05-01",
+                "rate": 0.07,
+                "label": "Years 1-2: $0.07 per vCPU-hour"
+              },
+              {
+                "from": "2027-02-01",
+                "rate": 0.14,
+                "label": "Year 3: $0.14 per vCPU-hour"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/sql/pricing",
+            "priceNote": "us-central1 list price; other regions differ. High-availability vCPUs count twice; shared-core tiers are priced per instance and get no computed figure."
+          },
+          "upgradeUrl": "https://cloud.google.com/sql/docs/postgres/upgrade-major-db-version-inplace"
+        },
+        {
+          "id": "postgres-13",
+          "product": "Cloud SQL for PostgreSQL",
+          "versions": ["POSTGRES_13"],
+          "standardSupportEnds": "2026-01-31",
+          "extendedSupportEnds": "2029-01-31",
+          "targetVersion": "PostgreSQL 18",
+          "surcharge": {
+            "unit": "vcpu-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2026-02-01",
+                "rate": 0.07,
+                "label": "Years 1-2: $0.07 per vCPU-hour"
+              },
+              {
+                "from": "2028-02-01",
+                "rate": 0.14,
+                "label": "Year 3: $0.14 per vCPU-hour"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/sql/pricing",
+            "priceNote": "us-central1 list price; other regions differ. High-availability vCPUs count twice; shared-core tiers are priced per instance and get no computed figure."
+          },
+          "upgradeUrl": "https://cloud.google.com/sql/docs/postgres/upgrade-major-db-version-inplace"
+        },
+        {
+          "id": "postgres-14",
+          "product": "Cloud SQL for PostgreSQL",
+          "versions": ["POSTGRES_14"],
+          "standardSupportEnds": "2027-01-31",
+          "extendedSupportEnds": "2030-01-31",
+          "targetVersion": "PostgreSQL 18",
+          "surcharge": {
+            "unit": "vcpu-hour",
+            "currency": "USD",
+            "tiers": [
+              {
+                "from": "2027-02-01",
+                "rate": 0.07,
+                "label": "Years 1-2: $0.07 per vCPU-hour"
+              },
+              {
+                "from": "2029-02-01",
+                "rate": 0.14,
+                "label": "Year 3: $0.14 per vCPU-hour"
+              }
+            ],
+            "pricingUrl": "https://cloud.google.com/sql/pricing",
+            "priceNote": "us-central1 list price; other regions differ. High-availability vCPUs count twice; shared-core tiers are priced per instance and get no computed figure."
+          },
+          "upgradeUrl": "https://cloud.google.com/sql/docs/postgres/upgrade-major-db-version-inplace"
+        }
+      ]
+    },
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Disk Utilization",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Disk"
+      },
+      {
+        "seriesLabel": "Disk Used of Auto-Increase Limit",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Disk Auto-Increase Limit"
+      },
+      {
+        "seriesLabel": "MySQL Connections Used",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Connections"
+      },
+      {
+        "seriesLabel": "PostgreSQL Connections",
+        "limit": {
+          "field": "maxConnections"
+        },
+        "unit": "connections",
+        "label": "Connections"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "tabLabel": "PostgreSQL",
+        "ci": {
+          "lends": "The database's connection string, with the user and password Infrawrench reads it with.",
+          "reach": "Whatever that database user may do in this database server. Nothing outside it.",
+          "lifetime": "Until the password is changed: it is the stored password, not a short-lived one."
+        },
+        "credentialMappings": [
+          {
+            "outputKey": "connectionUrl",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "showWhen": {
+          "fieldKey": "databaseVersion",
+          "prefix": "POSTGRES_"
+        },
+        "unreachableWhen": {
+          "fieldsEmpty": ["publicIpAddress"],
+          "title": "This Cloud SQL instance has no public IP, so Infrawrench can't reach it from outside its VPC.",
+          "suggestions": [
+            "Add a public IP in the Google Cloud console (Cloud SQL → this instance → Connections → Networking).",
+            "Run Infrawrench from a host inside the VPC (Cloud Shell, a GCE VM, or a Cloud Run job).",
+            "Set up a Cloud VPN, Cloud Interconnect, or IAP TCP tunnel from your network into the VPC."
+          ]
+        }
+      },
+      {
+        "pluginId": "mysql",
+        "tabLabel": "MySQL",
+        "ci": {
+          "lends": "The database's connection string, with the user and password Infrawrench reads it with.",
+          "reach": "Whatever that database user may do in this database server. Nothing outside it.",
+          "lifetime": "Until the password is changed: it is the stored password, not a short-lived one."
+        },
+        "credentialMappings": [
+          {
+            "outputKey": "connectionUrl",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "showWhen": {
+          "fieldKey": "databaseVersion",
+          "prefix": "MYSQL_"
+        },
+        "unreachableWhen": {
+          "fieldsEmpty": ["publicIpAddress"],
+          "title": "This Cloud SQL instance has no public IP, so Infrawrench can't reach it from outside its VPC.",
+          "suggestions": [
+            "Add a public IP in the Google Cloud console (Cloud SQL → this instance → Connections → Networking).",
+            "Run Infrawrench from a host inside the VPC (Cloud Shell, a GCE VM, or a Cloud Run job).",
+            "Set up a Cloud VPN, Cloud Interconnect, or IAP TCP tunnel from your network into the VPC."
+          ]
+        }
+      },
+      {
+        "pluginId": "mssql",
+        "tabLabel": "SQL Server",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionUrl",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "showWhen": {
+          "fieldKey": "databaseVersion",
+          "prefix": "SQLSERVER_"
+        },
+        "unreachableWhen": {
+          "fieldsEmpty": ["publicIpAddress"],
+          "title": "This Cloud SQL instance has no public IP, so Infrawrench can't reach it from outside its VPC.",
+          "suggestions": [
+            "Add a public IP in the Google Cloud console (Cloud SQL → this instance → Connections → Networking).",
+            "Run Infrawrench from a host inside the VPC (Cloud Shell, a GCE VM, or a Cloud Run job).",
+            "Set up a Cloud VPN, Cloud Interconnect, or IAP TCP tunnel from your network into the VPC."
+          ]
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "cloudsql-connection-url",
+        "displayName": "Database URL",
+        "description": "Full database connection URL (postgres://, mysql://, or sqlserver://)",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionUrl",
+            "description": "Engine-specific connection URL with credentials"
+          }
+        ]
+      },
+      {
+        "id": "cloudsql-connection",
+        "displayName": "Cloud SQL Connection",
+        "description": "Connection name and IP address for Cloud SQL proxy or direct access",
+        "entries": [
+          {
+            "envKey": "CLOUDSQL_CONNECTION_NAME",
+            "outputKey": "connectionName",
+            "description": "project:region:instance format"
+          },
+          {
+            "envKey": "DB_HOST",
+            "outputKey": "ipAddress"
+          },
+          {
+            "envKey": "DB_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "DB_USER",
+            "outputKey": "username"
+          },
+          {
+            "envKey": "DB_PASSWORD",
+            "outputKey": "password"
+          }
+        ]
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "cloudsql-public-ip",
+        "title": "Instance has a public IP",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "publicIpAddress",
+            "when": "notEquals",
+            "value": ""
+          }
+        ],
+        "reason": "The instance has a public IPv4 endpoint, so the SQL port is reachable from the internet, guarded only by authorized networks and credentials. Prefer private IP."
+      }
+    ],
+    "displayName": "Cloud SQL Instance",
+    "pluralDisplayName": "Cloud SQL Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "databaseVersion",
+        "label": "Database Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "tier",
+        "label": "Machine Tier",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "publicIpAddress",
+        "label": "Public IP",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Public IPv4 endpoint; empty when the instance is private-IP only"
+      },
+      {
+        "key": "availabilityType",
+        "label": "Availability Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "billableVcpus",
+        "label": "Billable vCPUs",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "vCPUs extended support bills on (a high-availability vCPU counts twice); 0 for shared-core tiers"
+      },
+      {
+        "key": "network",
+        "label": "VPC Network",
+        "kind": "association",
+        "required": false,
+        "description": "VPC network for private IP access",
+        "allowLiteral": true,
+        "resolvableOutputKeys": ["selfLink"],
+        "resolvableFrom": [
+          {
+            "pluginId": "gcp",
+            "resourceTypeId": "vpc-network",
+            "outputKey": "selfLink"
+          }
+        ]
+      },
+      {
+        "key": "privateNetwork",
+        "label": "Private VPC Network",
+        "kind": "string",
+        "required": false,
+        "description": "Name of the VPC network serving this instance's private IP"
+      },
+      {
+        "key": "maxConnections",
+        "label": "Max Connections",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "The max_connections database flag; empty when the instance runs on the engine's default"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionName",
+        "label": "Connection Name",
+        "sensitive": false,
+        "description": "project:region:instance"
+      },
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "sensitive": false
+      },
+      {
+        "key": "connectionUrl",
+        "label": "Connection URL",
+        "sensitive": true,
+        "description": "Full database connection URL with embedded credentials"
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "spanner-instance",
+    "iconKey": "database",
+    "description": "A Google Cloud Spanner instance",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Storage Utilization",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage"
+      }
+    ],
+    "displayName": "Spanner Instance",
+    "pluralDisplayName": "Spanner Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "config",
+        "label": "Instance Config",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "nodeCount",
+        "label": "Node Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "processingUnits",
+        "label": "Processing Units",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "spanner-database",
+    "iconKey": "database",
+    "description": "A database inside a Google Cloud Spanner instance",
+    "dependsOn": [
+      {
+        "fieldKey": "instance",
+        "targetTypeId": "spanner-instance",
+        "label": "in instance"
+      },
+      {
+        "fieldKey": "encryptionConfig",
+        "targetTypeId": "kms-key",
+        "label": "encrypted by"
+      }
+    ],
+    "backupPolicy": {
+      "protectedBy": ["spanner-backup"]
+    },
+    "parentTypeId": "spanner-instance",
+    "supportsCreate": true,
+    "supportsRestQuery": true,
+    "displayName": "Spanner Database",
+    "pluralDisplayName": "Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Database ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "instance",
+        "label": "Instance",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "dialect",
+        "label": "Dialect",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "versionRetentionPeriod",
+        "label": "Version retention",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "earliestVersionTime",
+        "label": "Earliest version time",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "enableDropProtection",
+        "label": "Drop protection",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "encryptionConfig",
+        "label": "Encryption",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultLeader",
+        "label": "Default leader",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "spanner-backup",
+    "iconKey": "backup",
+    "description": "A backup of a Cloud Spanner database",
+    "dependsOn": [
+      {
+        "fieldKey": "instance",
+        "targetTypeId": "spanner-instance",
+        "label": "in instance"
+      },
+      {
+        "fieldKey": "database",
+        "targetTypeId": "spanner-database",
+        "targetKey": "name",
+        "label": "backs up"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expireTime",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Backup expires"
+      }
+    ],
+    "backupRole": {
+      "role": "snapshot",
+      "sourceTemplate": "{instance}/{database}",
+      "createdKey": "createTime",
+      "sizeKey": "sizeBytes",
+      "sizeUnit": "bytes"
+    },
+    "parentTypeId": "spanner-instance",
+    "supportsCreate": true,
+    "displayName": "Spanner Backup",
+    "pluralDisplayName": "Backups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Backup ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "instance",
+        "label": "Instance",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "database",
+        "label": "Source Database",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expireTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "versionTime",
+        "label": "Version time",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "backupSchedules",
+        "label": "Schedules",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "bigtable-instance",
+    "iconKey": "table",
+    "description": "A Google Cloud Bigtable instance",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Storage Utilization",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage"
+      }
+    ],
+    "displayName": "Bigtable Instance",
+    "pluralDisplayName": "Bigtable Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["PRODUCTION", "DEVELOPMENT", "TYPE_UNSPECIFIED"]
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "firestore-database",
+    "iconKey": "database",
+    "description": "A Google Cloud Firestore database",
+    "supportsCreate": true,
+    "displayName": "Firestore Database",
+    "pluralDisplayName": "Firestore Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "locationId",
+        "label": "Location",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["FIRESTORE_NATIVE", "DATASTORE_MODE"]
+      },
+      {
+        "key": "databaseEdition",
+        "label": "Edition",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["STANDARD", "ENTERPRISE"]
+      },
+      {
+        "key": "concurrencyMode",
+        "label": "Concurrency Mode",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "memorystore-redis",
+    "iconKey": "cache",
+    "description": "A Google Cloud Memorystore for Redis instance",
+    "equivalence": "managed-redis",
+    "dependsOn": [
+      {
+        "fieldKey": "authorizedNetwork",
+        "targetTypeId": "vpc-network",
+        "targetKey": "name",
+        "label": "in network"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Memory Usage",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Memory"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "redis-credentials",
+        "displayName": "Redis Credentials",
+        "description": "Host, port, and auth string for Redis client connections",
+        "entries": [
+          {
+            "envKey": "REDIS_HOST",
+            "outputKey": "host"
+          },
+          {
+            "envKey": "REDIS_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "REDIS_AUTH",
+            "outputKey": "authString",
+            "description": "AUTH string for the Redis instance"
+          }
+        ]
+      },
+      {
+        "id": "redis-url",
+        "displayName": "Redis URL",
+        "description": "Single REDIS_URL in redis://:<auth>@<host>:<port> format",
+        "entries": [
+          {
+            "envKey": "REDIS_URL",
+            "outputKey": "redisUrl"
+          }
+        ]
+      }
+    ],
+    "displayName": "Memorystore Redis",
+    "pluralDisplayName": "Memorystore Redis Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["BASIC", "STANDARD_HA"]
+      },
+      {
+        "key": "memorySizeGb",
+        "label": "Memory (GB)",
+        "kind": "number",
+        "required": false,
+        "sizing": "memory-gb"
+      },
+      {
+        "key": "redisVersion",
+        "label": "Redis Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "authorizedNetwork",
+        "label": "Authorized Network",
+        "kind": "string",
+        "required": false,
+        "description": "Name of the VPC network the instance is connected to"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "authString",
+        "label": "Auth String",
+        "sensitive": true
+      },
+      {
+        "key": "redisUrl",
+        "label": "Redis URL",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "memorystore-memcached",
+    "iconKey": "cache",
+    "carbon": {
+      "regionFieldKey": "location",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "cpuCount"
+      },
+      "countFieldKey": "nodeCount"
+    },
+    "description": "A Google Cloud Memorystore for Memcached instance",
+    "dependsOn": [
+      {
+        "fieldKey": "authorizedNetwork",
+        "targetTypeId": "vpc-network",
+        "targetKey": "name",
+        "label": "in network"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "displayName": "Memorystore Memcached",
+    "pluralDisplayName": "Memorystore Memcached",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "nodeCount",
+        "label": "Node Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "cpuCount",
+        "label": "vCPUs Per Node",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "memorySizeMb",
+        "label": "Memory Per Node (MB)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "memcacheVersion",
+        "label": "Memcached Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "discoveryEndpoint",
+        "label": "Discovery Endpoint",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "authorizedNetwork",
+        "label": "Authorized Network",
+        "kind": "string",
+        "required": false,
+        "description": "Name of the VPC network the instance is connected to"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "discoveryEndpoint",
+        "label": "Discovery Endpoint",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "memorystore-valkey",
+    "iconKey": "cache",
+    "description": "A Google Cloud Memorystore for Valkey instance, in cluster mode or cluster-mode-disabled",
+    "equivalence": "managed-redis",
+    "dependsOn": [
+      {
+        "fieldKey": "network",
+        "targetTypeId": "vpc-network",
+        "targetKey": "name",
+        "label": "in network"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Memory Utilization (busiest node)",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Memory"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "valkey-connection",
+        "displayName": "Valkey Connection",
+        "description": "Host and port for Valkey (or Redis OSS) client connections",
+        "entries": [
+          {
+            "envKey": "VALKEY_HOST",
+            "outputKey": "host"
+          },
+          {
+            "envKey": "VALKEY_PORT",
+            "outputKey": "port"
+          }
+        ]
+      },
+      {
+        "id": "valkey-url",
+        "displayName": "Valkey URL",
+        "description": "Single REDIS_URL in redis://<host>:<port> format (rediss:// with in-transit encryption)",
+        "entries": [
+          {
+            "envKey": "REDIS_URL",
+            "outputKey": "valkeyUrl"
+          }
+        ]
+      }
+    ],
+    "displayName": "Memorystore Valkey",
+    "pluralDisplayName": "Memorystore Valkey Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "mode",
+        "label": "Mode",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["CLUSTER", "CLUSTER_DISABLED"]
+      },
+      {
+        "key": "nodeType",
+        "label": "Node Type",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "SHARED_CORE_NANO",
+          "CUSTOM_PICO",
+          "CUSTOM_MICRO",
+          "CUSTOM_MINI",
+          "STANDARD_SMALL",
+          "HIGHMEM_MEDIUM",
+          "HIGHCPU_MEDIUM",
+          "STANDARD_LARGE",
+          "HIGHMEM_XLARGE",
+          "HIGHMEM_2XLARGE"
+        ],
+        "sizing": "instance-type",
+        "description": "Machine size of every node. Scaling the node type is an online operation"
+      },
+      {
+        "key": "engineVersion",
+        "label": "Engine Version",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["VALKEY_9_1", "VALKEY_9_0", "VALKEY_8_0", "VALKEY_7_2"],
+        "description": "Valkey version. Upgrades are one-way; downgrades are rejected"
+      },
+      {
+        "key": "shardCount",
+        "label": "Shards",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "node-count",
+        "description": "Number of shards. Cluster-mode-disabled instances always have one"
+      },
+      {
+        "key": "replicaCount",
+        "label": "Replicas Per Shard",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Read replicas per shard, 0 to 5"
+      },
+      {
+        "key": "deletionProtectionEnabled",
+        "label": "Deletion Protection",
+        "kind": "boolean",
+        "required": false,
+        "description": "While on, deleting the instance fails"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "authorizationMode",
+        "label": "Authorization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "transitEncryptionMode",
+        "label": "In-transit Encryption",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "persistenceMode",
+        "label": "Persistence",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "network",
+        "label": "Network",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Name of the VPC network the instance's Private Service Connect endpoints sit in"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "readerHost",
+        "label": "Reader Host",
+        "sensitive": false
+      },
+      {
+        "key": "valkeyUrl",
+        "label": "Valkey URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "alloydb-cluster",
+    "iconKey": "database",
+    "description": "A Google Cloud AlloyDB for PostgreSQL cluster",
+    "supportsCreate": true,
+    "displayName": "AlloyDB Cluster",
+    "pluralDisplayName": "AlloyDB Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "databaseVersion",
+        "label": "Database Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "clusterType",
+        "label": "Cluster Type",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "alloydb-instance",
+    "iconKey": "database",
+    "description": "An instance within a Google Cloud AlloyDB cluster",
+    "equivalence": "managed-postgres",
+    "dependsOn": [
+      {
+        "fieldKey": "cluster",
+        "targetTypeId": "alloydb-cluster",
+        "targetKey": "name",
+        "label": "in cluster"
+      }
+    ],
+    "parentTypeId": "alloydb-cluster",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Connections Used (per node)",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Connections"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "postgres",
+        "tabLabel": "PostgreSQL",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionUrl",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "showWhen": {
+          "fieldKey": "ipAddress"
+        }
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "alloydb-connection-url",
+        "displayName": "Database URL",
+        "description": "Full PostgreSQL connection URL with credentials",
+        "entries": [
+          {
+            "envKey": "DATABASE_URL",
+            "outputKey": "connectionUrl",
+            "description": "postgres://user:password@host:5432/postgres"
+          }
+        ]
+      },
+      {
+        "id": "alloydb-connection",
+        "displayName": "AlloyDB Connection",
+        "description": "Host, port, and credentials for direct AlloyDB access",
+        "entries": [
+          {
+            "envKey": "DB_HOST",
+            "outputKey": "ipAddress"
+          },
+          {
+            "envKey": "DB_PORT",
+            "outputKey": "port"
+          },
+          {
+            "envKey": "DB_USER",
+            "outputKey": "username"
+          },
+          {
+            "envKey": "DB_PASSWORD",
+            "outputKey": "password"
+          }
+        ]
+      }
+    ],
+    "displayName": "AlloyDB Instance",
+    "pluralDisplayName": "AlloyDB Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "cpuCount",
+        "label": "CPU Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "availabilityType",
+        "label": "Availability Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "cluster",
+        "label": "Cluster",
+        "kind": "string",
+        "required": false,
+        "description": "Name of the AlloyDB cluster this instance belongs to"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "username",
+        "label": "Username",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "connectionUrl",
+        "label": "Connection URL",
+        "sensitive": true,
+        "description": "Full PostgreSQL connection URL with embedded credentials"
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "gcs-bucket",
+    "iconKey": "bucket",
+    "description": "A Google Cloud Storage bucket",
+    "equivalence": "object-storage",
+    "supportsCreate": true,
+    "supportsStorageBrowser": true,
+    "dnsServiceHosts": [
+      {
+        "id": "gcs-endpoint",
+        "label": "Cloud Storage bucket endpoint",
+        "hostPattern": "([a-z0-9][a-z0-9._-]*)\\.(?:storage|commondatastorage)\\.googleapis\\.com",
+        "reason": "Bucket names are globally unique and released on delete, so anyone can recreate the bucket and serve their own objects from your hostname."
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "gcs-full",
+        "displayName": "GCS Credentials",
+        "description": "Service account key JSON and bucket name. A new key is created via the IAM API.",
+        "entries": [
+          {
+            "envKey": "GOOGLE_APPLICATION_CREDENTIALS_JSON",
+            "outputKey": "serviceAccountKey",
+            "description": "Service account key JSON (created on demand)"
+          },
+          {
+            "envKey": "GCS_BUCKET",
+            "outputKey": "bucketName"
+          }
+        ]
+      },
+      {
+        "id": "sa-key-only",
+        "displayName": "Service Account Key Only",
+        "description": "Just the service account key JSON. A new key is created via the IAM API.",
+        "entries": [
+          {
+            "envKey": "GOOGLE_APPLICATION_CREDENTIALS_JSON",
+            "outputKey": "serviceAccountKey"
+          }
+        ]
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "gcs-public-access-prevention-off",
+        "title": "Public access prevention not enforced",
+        "severity": "high",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "publicAccessPrevention",
+            "when": "notEquals",
+            "value": "enforced"
+          }
+        ],
+        "reason": "Public access prevention is off, so one IAM binding or ACL can make objects world-readable. Enforce it unless the bucket serves public content."
+      }
+    ],
+    "supportsMetrics": true,
+    "displayName": "Cloud Storage Bucket",
+    "pluralDisplayName": "Cloud Storage Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "storageClass",
+        "label": "Storage Class",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["STANDARD", "NEARLINE", "COLDLINE", "ARCHIVE"]
+      },
+      {
+        "key": "publicAccessPrevention",
+        "label": "Public Access Prevention",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "versioning",
+        "label": "Versioning",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint URL",
+        "sensitive": false
+      },
+      {
+        "key": "bucketName",
+        "label": "Bucket Name",
+        "sensitive": false
+      },
+      {
+        "key": "serviceAccountKey",
+        "label": "Service Account Key (JSON)",
+        "sensitive": true,
+        "description": "Created on demand via the IAM API"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "filestore-instance",
+    "iconKey": "storage",
+    "description": "A Google Cloud Filestore managed NFS file server",
+    "equivalence": "file-storage",
+    "dependsOn": [
+      {
+        "fieldKey": "network",
+        "targetTypeId": "vpc-network",
+        "targetKey": "name",
+        "label": "in network"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Used Space",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Storage"
+      }
+    ],
+    "displayName": "Filestore Instance",
+    "pluralDisplayName": "Filestore Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "sizing": "region"
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "capacityGb",
+        "label": "Capacity (GB)",
+        "kind": "number",
+        "required": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "network",
+        "label": "Network",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "fileShareName",
+        "label": "File Share Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pubsub-topic",
+    "iconKey": "topic",
+    "description": "A Google Cloud Pub/Sub topic",
+    "dependsOn": [
+      {
+        "fieldKey": "kmsKeyName",
+        "targetTypeId": "kms-key",
+        "label": "encrypted by"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "eventSink": true,
+    "displayName": "Pub/Sub Topic",
+    "pluralDisplayName": "Pub/Sub Topics",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "kmsKeyName",
+        "label": "KMS Key",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "messageRetentionDuration",
+        "label": "Message Retention",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "pubsub-subscription",
+    "iconKey": "inbox",
+    "description": "A Google Cloud Pub/Sub subscription",
+    "dependsOn": [
+      {
+        "fieldKey": "topic",
+        "targetTypeId": "pubsub-topic",
+        "targetKey": "name",
+        "label": "subscribes to"
+      }
+    ],
+    "parentTypeId": "pubsub-topic",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Oldest Unacked Age",
+        "limit": {
+          "field": "messageRetentionSeconds"
+        },
+        "unit": "s",
+        "label": "Backlog Age"
+      }
+    ],
+    "displayName": "Pub/Sub Subscription",
+    "pluralDisplayName": "Pub/Sub Subscriptions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "topic",
+        "label": "Topic",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ackDeadlineSeconds",
+        "label": "Ack Deadline (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "messageRetentionDuration",
+        "label": "Message Retention",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "messageRetentionSeconds",
+        "label": "Message Retention (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "How long an unacknowledged message is kept before it is discarded"
+      },
+      {
+        "key": "filter",
+        "label": "Filter",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "cloud-run-service",
+    "iconKey": "container",
+    "description": "A Google Cloud Run managed service",
+    "equivalence": "container-app",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceAccount",
+        "targetTypeId": "gcp-service-account",
+        "label": "runs as"
+      }
+    ],
+    "runningImages": {
+      "imageKeys": ["containerImages", "image"]
+    },
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Container Instances",
+        "limit": {
+          "field": "maxInstances"
+        },
+        "unit": "instances",
+        "label": "Instances"
+      },
+      {
+        "seriesLabel": "Memory Utilization (p95)",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Memory"
+      }
+    ],
+    "displayName": "Cloud Run Service",
+    "pluralDisplayName": "Cloud Run Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "latestRevision",
+        "label": "Latest Revision",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "image",
+        "label": "Container Image",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "description": "Image of the service's main container, as deployed (tag or digest)"
+      },
+      {
+        "key": "containerImages",
+        "label": "Container Images",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Every container image in the revision template, sidecars included"
+      },
+      {
+        "key": "ingress",
+        "label": "Ingress",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceAccount",
+        "label": "Service Account",
+        "kind": "string",
+        "required": false,
+        "description": "Email of the service account the revision template runs as"
+      },
+      {
+        "key": "maxInstances",
+        "label": "Max Instances",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Most instances the service scales out to (the lower of its service and revision limits)"
+      },
+      {
+        "key": "network",
+        "label": "VPC Network",
+        "kind": "association",
+        "required": false,
+        "description": "VPC network for private service access",
+        "allowLiteral": true,
+        "resolvableOutputKeys": ["selfLink"],
+        "resolvableFrom": [
+          {
+            "pluginId": "gcp",
+            "resourceTypeId": "vpc-network",
+            "outputKey": "selfLink"
+          }
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Service URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cloud-run-job",
+    "iconKey": "job",
+    "description": "A Google Cloud Run job: containers that run to completion, on demand or on a schedule",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceAccount",
+        "targetTypeId": "gcp-service-account",
+        "label": "runs as"
+      }
+    ],
+    "runningImages": {
+      "imageKeys": ["containerImages", "image"]
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "displayName": "Cloud Run Job",
+    "pluralDisplayName": "Cloud Run Jobs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "image",
+        "label": "Container Image",
+        "kind": "string",
+        "required": true,
+        "description": "Container image every task runs, e.g. us-docker.pkg.dev/project/repo/image:tag"
+      },
+      {
+        "key": "containerImages",
+        "label": "Container Images",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Every container image in the task template, sidecars included"
+      },
+      {
+        "key": "taskCount",
+        "label": "Tasks",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Number of tasks each execution runs"
+      },
+      {
+        "key": "parallelism",
+        "label": "Parallelism",
+        "kind": "number",
+        "required": false,
+        "description": "Maximum tasks running at once; 0 runs as many as possible"
+      },
+      {
+        "key": "maxRetries",
+        "label": "Max Retries",
+        "kind": "number",
+        "required": false,
+        "description": "Retries allowed per failed task"
+      },
+      {
+        "key": "timeoutSeconds",
+        "label": "Task Timeout (s)",
+        "kind": "number",
+        "required": false,
+        "description": "Maximum run time of a single task attempt, in seconds"
+      },
+      {
+        "key": "serviceAccount",
+        "label": "Service Account",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Email of the service account the tasks run as"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "executionCount",
+        "label": "Executions",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "lastExecution",
+        "label": "Last Execution",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastExecutionStatus",
+        "label": "Last Execution Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastExecutionTime",
+        "label": "Last Execution Time",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "jobName",
+        "label": "Job Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cloud-function",
+    "iconKey": "function",
+    "description": "A Google Cloud Function (2nd gen)",
+    "equivalence": "serverless-function",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceAccount",
+        "targetTypeId": "gcp-service-account",
+        "label": "runs as"
+      },
+      {
+        "fieldKey": "sourceBucket",
+        "targetTypeId": "gcs-bucket",
+        "label": "source in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Container Instances",
+        "limit": {
+          "field": "maxInstances"
+        },
+        "unit": "instances",
+        "label": "Instances"
+      },
+      {
+        "seriesLabel": "Memory Utilization (p95)",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Memory"
+      }
+    ],
+    "displayName": "Cloud Function",
+    "pluralDisplayName": "Cloud Functions",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "runtime",
+        "label": "Runtime",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "stateMessage",
+        "label": "State Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "availableMemory",
+        "label": "Memory",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "timeout",
+        "label": "Timeout",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ingress",
+        "label": "Ingress",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "lastModifier",
+        "label": "Last Modifier",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "latestRevision",
+        "label": "Latest Revision",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceAccount",
+        "label": "Service Account",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "entryPoint",
+        "label": "Entry Point",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sourceLocation",
+        "label": "Source Location",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sourceBucket",
+        "label": "Source Bucket",
+        "kind": "string",
+        "required": false,
+        "description": "Cloud Storage bucket holding the deployed source archive"
+      },
+      {
+        "key": "environment",
+        "label": "Environment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "buildId",
+        "label": "Build ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "minInstances",
+        "label": "Min Instances",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "maxInstances",
+        "label": "Max Instances",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "concurrency",
+        "label": "Concurrency",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Trigger URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "serviceUrl",
+        "label": "Cloud Run Service URL",
+        "sensitive": false
+      },
+      {
+        "key": "cloudRunServiceName",
+        "label": "Cloud Run Service Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "app-engine-service",
+    "iconKey": "app",
+    "description": "A Google App Engine service",
+    "supportsMetrics": true,
+    "displayName": "App Engine Service",
+    "pluralDisplayName": "App Engine Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "servingStatus",
+        "label": "Serving Status",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "latestVersion",
+        "label": "Latest Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "trafficSplit",
+        "label": "Traffic Split",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Service URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vpc-network",
+    "iconKey": "network",
+    "description": "A Google Cloud VPC network",
+    "supportsCreate": true,
+    "displayName": "VPC Network",
+    "pluralDisplayName": "VPC Networks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "autoCreateSubnetworks",
+        "label": "Auto Subnets",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "mtu",
+        "label": "MTU",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "subnetCount",
+        "label": "Subnet Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "selfLink",
+        "label": "Self Link",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "subnet",
+    "iconKey": "network",
+    "description": "A Google Cloud VPC subnetwork",
+    "dependsOn": [
+      {
+        "fieldKey": "network",
+        "targetTypeId": "vpc-network",
+        "targetKey": "name",
+        "label": "in network"
+      }
+    ],
+    "supportsCreate": true,
+    "displayName": "Subnet",
+    "pluralDisplayName": "Subnets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "network",
+        "label": "Network",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ipCidrRange",
+        "label": "IP CIDR Range",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "gatewayAddress",
+        "label": "Gateway",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "privateIpGoogleAccess",
+        "label": "Private Google Access",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "purpose",
+        "label": "Purpose",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "stackType",
+        "label": "Stack Type",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "firewall-rule",
+    "description": "A Google Cloud VPC firewall rule",
+    "dependsOn": [
+      {
+        "fieldKey": "network",
+        "targetTypeId": "vpc-network",
+        "targetKey": "name",
+        "label": "in network"
+      }
+    ],
+    "iconKey": "shield",
+    "supportsCreate": true,
+    "attachTargets": [
+      {
+        "pluginId": "gcp",
+        "resourceTypeId": "gce-instance",
+        "verb": "Apply firewall"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "gcp-firewall-world-open-ingress",
+        "title": "Ingress allowed from 0.0.0.0/0",
+        "severity": "critical",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "sourceRanges",
+            "when": "equals",
+            "value": "0.0.0.0/0"
+          },
+          {
+            "fieldKey": "action",
+            "when": "equals",
+            "value": "ALLOW"
+          },
+          {
+            "fieldKey": "direction",
+            "when": "equals",
+            "value": "INGRESS"
+          },
+          {
+            "fieldKey": "disabled",
+            "when": "falsy"
+          }
+        ],
+        "reason": "This enabled ingress rule allows traffic from 0.0.0.0/0 (the entire internet) to every target it applies to."
+      }
+    ],
+    "displayName": "Firewall Rule",
+    "pluralDisplayName": "Firewall Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "network",
+        "label": "Network",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "direction",
+        "label": "Direction",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "action",
+        "label": "Action",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sourceRanges",
+        "label": "Source Ranges",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "destinationRanges",
+        "label": "Destination Ranges",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "allowed",
+        "label": "Allowed",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "denied",
+        "label": "Denied",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "static-ip",
+    "iconKey": "ip",
+    "description": "A Google Cloud reserved static external IP address",
+    "equivalence": "static-ip",
+    "supportsCreate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "RESERVED"
+        },
+        {
+          "fieldKey": "addressType",
+          "when": "notEquals",
+          "value": "INTERNAL"
+        }
+      ],
+      "reason": "Static external IP is reserved but not in use"
+    },
+    "attachTargets": [
+      {
+        "pluginId": "gcp",
+        "resourceTypeId": "gce-instance",
+        "verb": "attach"
+      }
+    ],
+    "displayName": "Static IP",
+    "pluralDisplayName": "Static IPs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "addressType",
+        "label": "Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "networkTier",
+        "label": "Network Tier",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "ipVersion",
+        "label": "IP Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "attachedVmName",
+        "label": "Attached VM",
+        "kind": "string",
+        "required": false,
+        "description": "Name of the VM this static IP is attached to (if any)"
+      },
+      {
+        "key": "attachedVmZone",
+        "label": "Attached VM Zone",
+        "kind": "string",
+        "required": false,
+        "description": "Zone of the VM this static IP is attached to (if any)"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "IP Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cloud-router",
+    "iconKey": "router",
+    "description": "A Google Cloud Router for dynamic routing and Cloud NAT",
+    "dependsOn": [
+      {
+        "fieldKey": "network",
+        "targetTypeId": "vpc-network",
+        "targetKey": "name",
+        "label": "in network"
+      }
+    ],
+    "supportsCreate": true,
+    "displayName": "Cloud Router",
+    "pluralDisplayName": "Cloud Routers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "network",
+        "label": "VPC Network",
+        "kind": "association",
+        "required": true,
+        "description": "VPC network the router attaches to",
+        "allowLiteral": true,
+        "resolvableOutputKeys": ["selfLink"],
+        "resolvableFrom": [
+          {
+            "pluginId": "gcp",
+            "resourceTypeId": "vpc-network",
+            "outputKey": "selfLink"
+          }
+        ]
+      },
+      {
+        "key": "bgpAsn",
+        "label": "BGP ASN",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "natCount",
+        "label": "NAT Configs",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "selfLink",
+        "label": "Self Link",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "cloud-nat",
+    "iconKey": "route",
+    "description": "A Google Cloud NAT gateway configuration",
+    "dependsOn": [
+      {
+        "fieldKey": "router",
+        "targetTypeId": "cloud-router",
+        "targetKey": "name",
+        "label": "on router"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Port usage (max per VM)",
+        "limit": {
+          "field": "portsPerVm"
+        },
+        "unit": "ports",
+        "label": "NAT Ports per VM"
+      }
+    ],
+    "attachTargets": [
+      {
+        "pluginId": "gcp",
+        "resourceTypeId": "subnet",
+        "matchField": "region",
+        "verb": "Apply NAT"
+      }
+    ],
+    "displayName": "Cloud NAT",
+    "pluralDisplayName": "Cloud NATs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "router",
+        "label": "Router",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "natIpAllocateOption",
+        "label": "IP Allocation",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sourceSubnetworkIpRangesToNat",
+        "label": "Subnet IP Ranges",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "portsPerVm",
+        "label": "Ports per VM",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Source ports each VM gets (the maximum under dynamic port allocation), which caps its connections to any one destination"
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "cloud-armor-policy",
+    "iconKey": "shield",
+    "description": "A Google Cloud Armor security policy",
+    "supportsCreate": true,
+    "displayName": "Cloud Armor Policy",
+    "pluralDisplayName": "Cloud Armor Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Policy Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["CLOUD_ARMOR", "CLOUD_ARMOR_EDGE", "CLOUD_ARMOR_NETWORK"]
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rules",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "backend-service",
+    "iconKey": "server",
+    "description": "A Google Cloud Load Balancing backend service",
+    "dependsOn": [
+      {
+        "fieldKey": "healthCheckNames",
+        "targetTypeId": "health-check",
+        "label": "checked by"
+      },
+      {
+        "fieldKey": "backendGroups",
+        "targetTypeId": "instance-group",
+        "targetKey": "name",
+        "label": "routes to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "displayName": "Backend Service",
+    "pluralDisplayName": "Backend Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "protocol",
+        "label": "Protocol",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "portName",
+        "label": "Port Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "loadBalancingScheme",
+        "label": "LB Scheme",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "timeoutSec",
+        "label": "Timeout (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "connectionDrainingTimeoutSec",
+        "label": "Connection Draining (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "healthCheckCount",
+        "label": "Health Checks",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "healthCheckNames",
+        "label": "Health Check Names",
+        "kind": "string",
+        "required": false,
+        "description": "Names of the health checks probing this backend service"
+      },
+      {
+        "key": "backendCount",
+        "label": "Backends",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "backendGroups",
+        "label": "Backend Groups",
+        "kind": "string",
+        "required": false,
+        "description": "Names of the instance groups or network endpoint groups behind this service"
+      },
+      {
+        "key": "enableCDN",
+        "label": "CDN Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sessionAffinity",
+        "label": "Session Affinity",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "selfLink",
+        "label": "Self Link",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "forwarding-rule",
+    "iconKey": "route",
+    "description": "A Google Cloud Load Balancing forwarding rule",
+    "equivalence": "load-balancer",
+    "dependsOn": [
+      {
+        "fieldKey": "IPAddress",
+        "targetTypeId": "static-ip",
+        "targetKey": "address",
+        "label": "uses ip"
+      }
+    ],
+    "supportsCreate": true,
+    "displayName": "Forwarding Rule",
+    "pluralDisplayName": "Forwarding Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "IPAddress",
+        "label": "IP Address",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "IPProtocol",
+        "label": "Protocol",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "portRange",
+        "label": "Port Range",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "loadBalancingScheme",
+        "label": "LB Scheme",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "networkTier",
+        "label": "Network Tier",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "IPAddress",
+        "label": "IP Address",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "health-check",
+    "iconKey": "activity",
+    "description": "A Google Cloud health check for load balancing",
+    "supportsCreate": true,
+    "displayName": "Health Check",
+    "pluralDisplayName": "Health Checks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "checkIntervalSec",
+        "label": "Check Interval (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "timeoutSec",
+        "label": "Timeout (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "healthyThreshold",
+        "label": "Healthy Threshold",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "unhealthyThreshold",
+        "label": "Unhealthy Threshold",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "selfLink",
+        "label": "Self Link",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "ssl-certificate",
+    "iconKey": "certificate",
+    "description": "A Google Cloud managed or self-managed SSL certificate",
+    "expiryFields": [
+      {
+        "fieldKey": "expireTime",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate expires"
+      }
+    ],
+    "supportsCreate": true,
+    "displayName": "SSL Certificate",
+    "pluralDisplayName": "SSL Certificates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "domains",
+        "label": "Domains",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expireTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "keyAlgorithm",
+        "label": "Key Algorithm",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Public key algorithm of the certificate, read from the certificate itself",
+        "crypto": {
+          "role": "certificate-key"
+        }
+      }
+    ],
+    "outputs": [
+      {
+        "key": "dnsRecords",
+        "label": "DNS Records",
+        "sensitive": false
+      },
+      {
+        "key": "domains",
+        "label": "Domains",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "ssl-policy",
+    "iconKey": "shield",
+    "description": "A Compute Engine SSL policy: the TLS versions, cipher suites and key exchange a load balancer offers to clients",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "SSL Policy",
+    "pluralDisplayName": "SSL Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "description": "Global, or the region of a regional policy"
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "profile",
+        "label": "Profile",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["COMPATIBLE", "MODERN", "RESTRICTED", "FIPS_202205", "CUSTOM"],
+        "description": "Which cipher suites are offered. FIPS_202205 needs a minimum of TLS 1.2, and a minimum of TLS 1.3 needs RESTRICTED"
+      },
+      {
+        "key": "minTlsVersion",
+        "label": "Minimum TLS Version",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["TLS_1_0", "TLS_1_1", "TLS_1_2", "TLS_1_3"]
+      },
+      {
+        "key": "postQuantumKeyExchange",
+        "label": "Post-Quantum Key Exchange",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["DEFAULT", "ENABLED", "DEFERRED"],
+        "description": "Whether the load balancer negotiates the hybrid X25519MLKEM768 key exchange with clients that support it. DEFERRED turns it off until October 2027",
+        "crypto": {
+          "role": "kex-setting",
+          "values": {
+            "DEFAULT": ["X25519MLKEM768", "x25519", "secp256r1", "secp384r1"],
+            "ENABLED": ["X25519MLKEM768", "x25519", "secp256r1", "secp384r1"],
+            "DEFERRED": ["x25519", "secp256r1", "secp384r1"]
+          }
+        }
+      },
+      {
+        "key": "customFeatures",
+        "label": "Custom Features",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "The cipher suites of a CUSTOM profile"
+      },
+      {
+        "key": "enabledFeatureCount",
+        "label": "Enabled Features",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "warnings",
+        "label": "Warnings",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "certificate-manager-certificate",
+    "iconKey": "certificate",
+    "description": "A Google Cloud Certificate Manager certificate, Google-managed or self-managed",
+    "expiryFields": [
+      {
+        "fieldKey": "expireTime",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate expires"
+      }
+    ],
+    "displayName": "Certificate Manager Certificate",
+    "pluralDisplayName": "Certificate Manager Certificates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["MANAGED", "SELF_MANAGED", "MANAGED_IDENTITY"]
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "scope",
+        "label": "Scope",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["DEFAULT", "EDGE_CACHE", "ALL_REGIONS", "CLIENT_AUTH"],
+        "description": "Where the certificate is served from"
+      },
+      {
+        "key": "domains",
+        "label": "Domains",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expireTime",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "keyAlgorithm",
+        "label": "Key Algorithm",
+        "kind": "string",
+        "required": false,
+        "description": "Public key algorithm of the certificate, read from the certificate itself",
+        "crypto": {
+          "role": "certificate-key"
+        }
+      },
+      {
+        "key": "issuanceConfig",
+        "label": "Issuance Config",
+        "kind": "string",
+        "required": false,
+        "description": "The issuance configuration of a certificate issued by a private CA"
+      },
+      {
+        "key": "inUse",
+        "label": "In Use",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "domains",
+        "label": "Domains",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "ca-pool",
+    "iconKey": "certificate",
+    "description": "A Certificate Authority Service pool: the certificate authorities that issue under one policy",
+    "supportsDelete": false,
+    "displayName": "CA Pool",
+    "pluralDisplayName": "CA Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["ENTERPRISE", "DEVOPS"]
+      },
+      {
+        "key": "allowedKeyTypes",
+        "label": "Allowed Key Types",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "The public keys a certificate request may carry. Any key is accepted when the pool names none"
+      },
+      {
+        "key": "maximumLifetime",
+        "label": "Maximum Certificate Lifetime",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "publishCaCert",
+        "label": "Publishes CA Certificate",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "publishCrl",
+        "label": "Publishes CRL",
+        "kind": "boolean",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "certificate-authority",
+    "iconKey": "certificate",
+    "description": "A Certificate Authority Service certificate authority, root or subordinate",
+    "dependsOn": [
+      {
+        "fieldKey": "caPool",
+        "targetTypeId": "ca-pool",
+        "targetKey": "name",
+        "label": "in pool"
+      }
+    ],
+    "parentTypeId": "ca-pool",
+    "showInSidebar": true,
+    "expiryFields": [
+      {
+        "fieldKey": "expireTime",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "CA certificate expires"
+      }
+    ],
+    "supportsDelete": false,
+    "displayName": "Certificate Authority",
+    "pluralDisplayName": "Certificate Authorities",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "caPool",
+        "label": "CA Pool",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["SELF_SIGNED", "SUBORDINATE"]
+      },
+      {
+        "key": "tier",
+        "label": "Tier",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["ENTERPRISE", "DEVOPS"]
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "keyAlgorithm",
+        "label": "Key Algorithm",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "Public key algorithm of the CA's signing key, read from the CA certificate, or from the key spec before one is issued",
+        "crypto": {
+          "role": "certificate-key"
+        }
+      },
+      {
+        "key": "keySpec",
+        "label": "Key Spec",
+        "kind": "string",
+        "required": false,
+        "description": "The managed key's signing algorithm, or the Cloud KMS key version the CA signs with"
+      },
+      {
+        "key": "commonName",
+        "label": "Common Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lifetime",
+        "label": "Lifetime",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expireTime",
+        "label": "Certificate Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "cloud-dns-zone",
+    "description": "A Google Cloud DNS managed zone",
+    "equivalence": "dns-zone",
+    "supportsCreate": true,
+    "iconKey": "dns",
+    "dnsRole": {
+      "role": "zone",
+      "domainKey": "dnsName",
+      "recordCountKey": "recordCount",
+      "privateKey": "visibility",
+      "privateValues": ["private"]
+    },
+    "displayName": "Cloud DNS Zone",
+    "pluralDisplayName": "Cloud DNS Zones",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "dnsName",
+        "label": "DNS Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dnssecState",
+        "label": "DNSSEC",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "recordCount",
+        "label": "Record Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "nameservers",
+        "label": "Nameservers",
+        "sensitive": false,
+        "description": "Google Cloud DNS nameservers for this zone"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cloud-dns-record-set",
+    "description": "A DNS record set within a Google Cloud DNS zone",
+    "parentTypeId": "cloud-dns-zone",
+    "dnsRole": {
+      "role": "record",
+      "contentKey": "rrdatas",
+      "zoneKey": "zoneName"
+    },
+    "iconKey": "dns-record",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "displayName": "DNS Record Set",
+    "pluralDisplayName": "DNS Record Sets",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "rrdatas",
+        "label": "Data",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ttl",
+        "label": "TTL",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "zoneName",
+        "label": "Zone",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "bigquery-dataset",
+    "iconKey": "database",
+    "description": "A Google BigQuery dataset",
+    "supportsCreate": true,
+    "supportsRestQuery": true,
+    "supportsMetrics": true,
+    "displayName": "BigQuery Dataset",
+    "pluralDisplayName": "BigQuery Datasets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Dataset ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "friendlyName",
+        "label": "Friendly Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultTableExpirationMs",
+        "label": "Default table expiration (ms)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "defaultPartitionExpirationMs",
+        "label": "Default partition expiration (ms)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "defaultCollation",
+        "label": "Default collation",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultRoundingMode",
+        "label": "Default rounding mode",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "isCaseInsensitive",
+        "label": "Case insensitive",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "storageBillingModel",
+        "label": "Storage billing model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "maxTimeTravelHours",
+        "label": "Max time travel (hours)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "creationTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastModifiedTime",
+        "label": "Last modified",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "bigquery-table",
+    "iconKey": "table",
+    "description": "A table, view, or materialized view inside a BigQuery dataset",
+    "dependsOn": [
+      {
+        "fieldKey": "datasetId",
+        "targetTypeId": "bigquery-dataset",
+        "label": "in dataset"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expirationTime",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Table expires"
+      }
+    ],
+    "parentTypeId": "bigquery-dataset",
+    "supportsCreate": true,
+    "displayName": "BigQuery Table",
+    "pluralDisplayName": "Tables",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Table ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "datasetId",
+        "label": "Dataset",
+        "kind": "string",
+        "required": false,
+        "description": "Fully-qualified dataset this table lives in, as project:dataset"
+      },
+      {
+        "key": "friendlyName",
+        "label": "Friendly Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "location",
+        "label": "Data location",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "creationTime",
+        "label": "Created",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastModifiedTime",
+        "label": "Last modified",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expirationTime",
+        "label": "Table expiration",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "primaryKeys",
+        "label": "Primary key(s)",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "partitioning",
+        "label": "Partitioning",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "clusteringFields",
+        "label": "Clustering",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultCollation",
+        "label": "Default collation",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultRoundingMode",
+        "label": "Default rounding mode",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "caseInsensitive",
+        "label": "Case insensitive",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "numRows",
+        "label": "Number of rows",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "numBytes",
+        "label": "Total logical bytes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "numActiveLogicalBytes",
+        "label": "Active logical bytes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "numLongTermLogicalBytes",
+        "label": "Long term logical bytes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "numCurrentPhysicalBytes",
+        "label": "Current physical bytes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "numTotalPhysicalBytes",
+        "label": "Total physical bytes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "numActivePhysicalBytes",
+        "label": "Active physical bytes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "numLongTermPhysicalBytes",
+        "label": "Long term physical bytes",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "numTimeTravelPhysicalBytes",
+        "label": "Time travel physical bytes",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dataflow-job",
+    "iconKey": "pipeline",
+    "description": "A Google Cloud Dataflow streaming or batch job",
+    "supportsMetrics": true,
+    "displayName": "Dataflow Job",
+    "pluralDisplayName": "Dataflow Jobs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Job Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "sdkVersion",
+        "label": "SDK Version",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "cloud-build-trigger",
+    "iconKey": "build",
+    "description": "A Google Cloud Build trigger for CI/CD pipelines",
+    "supportsCreate": true,
+    "displayName": "Cloud Build Trigger",
+    "pluralDisplayName": "Cloud Build Triggers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "triggerType",
+        "label": "Trigger Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "repoName",
+        "label": "Repository",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "branchName",
+        "label": "Branch",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "filename",
+        "label": "Config File",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cloud-deploy-pipeline",
+    "iconKey": "pipeline",
+    "description": "A Google Cloud Deploy continuous delivery pipeline",
+    "displayName": "Cloud Deploy Pipeline",
+    "pluralDisplayName": "Cloud Deploy Pipelines",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "stageCount",
+        "label": "Stages",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "stages",
+        "label": "Stage Names",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cloud-scheduler-job",
+    "iconKey": "schedule",
+    "description": "A Google Cloud Scheduler cron job",
+    "dependsOn": [
+      {
+        "fieldKey": "targetUri",
+        "targetTypeId": "pubsub-topic",
+        "targetKey": "name",
+        "label": "publishes to"
+      }
+    ],
+    "supportsCreate": true,
+    "displayName": "Cloud Scheduler Job",
+    "pluralDisplayName": "Cloud Scheduler Jobs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "schedule": "cron"
+      },
+      {
+        "key": "timeZone",
+        "label": "Time Zone",
+        "kind": "string",
+        "required": false,
+        "schedule": "timezone"
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "targetType",
+        "label": "Target Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "targetUri",
+        "label": "Target URI",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastAttemptTime",
+        "label": "Last Run",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "scheduleTime",
+        "label": "Next Run",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "cloud-tasks-queue",
+    "iconKey": "queue",
+    "description": "A Google Cloud Tasks queue for distributed task execution",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "displayName": "Cloud Tasks Queue",
+    "pluralDisplayName": "Cloud Tasks Queues",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "maxDispatchesPerSecond",
+        "label": "Max Dispatches/s",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxConcurrentDispatches",
+        "label": "Max Concurrent",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxBurstSize",
+        "label": "Max Burst Size",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxAttempts",
+        "label": "Max Attempts",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "minBackoff",
+        "label": "Min Backoff",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "maxBackoff",
+        "label": "Max Backoff",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "maxDoublings",
+        "label": "Max Doublings",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxRetryDuration",
+        "label": "Max Retry Duration",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "workflow",
+    "iconKey": "workflow",
+    "description": "A Google Cloud Workflows serverless workflow orchestration",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceAccount",
+        "targetTypeId": "gcp-service-account",
+        "label": "runs as"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "displayName": "Workflow",
+    "pluralDisplayName": "Workflows",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "revisionId",
+        "label": "Revision ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceAccount",
+        "label": "Service Account",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "composer-environment",
+    "iconKey": "workflow",
+    "description": "A Google Cloud Composer managed Apache Airflow environment",
+    "supportsMetrics": true,
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Database Disk Utilization",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Airflow Database Disk"
+      },
+      {
+        "seriesLabel": "Database Connections Used",
+        "limit": {
+          "constant": 100
+        },
+        "unit": "%",
+        "label": "Airflow Database Connections"
+      }
+    ],
+    "displayName": "Composer Environment",
+    "pluralDisplayName": "Composer Environments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "imageVersion",
+        "label": "Image Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "airflowUri",
+        "label": "Airflow URI",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dagGcsPrefix",
+        "label": "DAG GCS Prefix",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "airflowUri",
+        "label": "Airflow Web UI",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vertex-ai-endpoint",
+    "iconKey": "model",
+    "description": "A Google Cloud Vertex AI model serving endpoint",
+    "supportsMetrics": true,
+    "displayName": "Vertex AI Endpoint",
+    "pluralDisplayName": "Vertex AI Endpoints",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "deployedModelCount",
+        "label": "Deployed Models",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "trafficSplit",
+        "label": "Traffic Split",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "vertex-gemini-model",
+    "iconKey": "model",
+    "description": "A Vertex AI Gemini chat model. Open one to chat with it in the Playground tab via Vertex AI's OpenAI-compatible streaming endpoint.",
+    "displayName": "Gemini Model",
+    "pluralDisplayName": "Gemini Models",
+    "fields": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "artifact-registry-repo",
+    "iconKey": "container-registry",
+    "description": "A Google Artifact Registry repository",
+    "equivalence": [
+      {
+        "category": "container-registry",
+        "when": {
+          "fieldKey": "format",
+          "oneOf": ["DOCKER"]
+        },
+        "createFields": {
+          "format": "DOCKER"
+        }
+      }
+    ],
+    "supportsCreate": true,
+    "displayName": "Artifact Registry Repository",
+    "pluralDisplayName": "Artifact Registry Repositories",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "format",
+        "label": "Format",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["DOCKER", "MAVEN", "NPM", "APT", "YUM", "PYTHON", "GO", "HELM"]
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "gcp-service-account",
+    "iconKey": "bot",
+    "description": "A Google Cloud IAM service account",
+    "principalRole": {
+      "role": "service-account"
+    },
+    "supportsCreate": true,
+    "credentialFormats": [
+      {
+        "id": "json-key",
+        "label": "JSON Key File",
+        "description": "Standard Google application credentials. Used by gcloud, client libraries, etc.",
+        "mediaType": "json",
+        "filenameTemplate": "{resource}.json"
+      },
+      {
+        "id": "p12-key",
+        "label": "PKCS#12 Key",
+        "description": "PKCS#12 bundle. Password is 'notasecret'. Rarely needed outside legacy clients.",
+        "mediaType": "binary-base64",
+        "filenameTemplate": "{resource}.p12"
+      }
+    ],
+    "displayName": "Service Account",
+    "pluralDisplayName": "Service Accounts",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "JSON Key File",
+        "sensitive": true,
+        "description": "Creates a new JSON credentials file on resolve, in the standard Google application credentials format. Each resolve creates a fresh key; old keys keep working until rotated."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "secret-manager-secret",
+    "iconKey": "secret",
+    "description": "A Google Cloud Secret Manager secret",
+    "supportsCreate": true,
+    "displayName": "Secret Manager Secret",
+    "pluralDisplayName": "Secret Manager Secrets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "replicationType",
+        "label": "Replication Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "versionCount",
+        "label": "Versions",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "latestVersion",
+        "label": "Latest Version Value",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "kms-key-ring",
+    "iconKey": "key",
+    "description": "A Google Cloud KMS key ring containing cryptographic keys",
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "displayName": "KMS Key Ring",
+    "pluralDisplayName": "KMS Key Rings",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "keyCount",
+        "label": "Key Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "kms-key",
+    "iconKey": "key",
+    "description": "A Google Cloud KMS cryptographic key",
+    "dependsOn": [
+      {
+        "fieldKey": "keyRing",
+        "targetTypeId": "kms-key-ring",
+        "targetKey": "name",
+        "label": "in key ring"
+      }
+    ],
+    "parentTypeId": "kms-key-ring",
+    "supportsCreate": true,
+    "displayName": "KMS Key",
+    "pluralDisplayName": "KMS Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "keyRing",
+        "label": "Key Ring",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "location",
+        "label": "Location",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "purpose",
+        "label": "Purpose",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "algorithm",
+        "label": "Algorithm",
+        "kind": "string",
+        "required": false,
+        "crypto": {
+          "role": "stored-key",
+          "values": {
+            "GOOGLE_SYMMETRIC_ENCRYPTION": "AES-256",
+            "AES_128_GCM": "AES-128",
+            "AES_256_GCM": "AES-256",
+            "AES_128_CBC": "AES-128",
+            "AES_256_CBC": "AES-256",
+            "AES_128_CTR": "AES-128",
+            "AES_256_CTR": "AES-256",
+            "AES_256_KWP": "AES-256",
+            "HMAC_SHA1": "HMAC",
+            "HMAC_SHA224": "HMAC",
+            "HMAC_SHA256": "HMAC",
+            "HMAC_SHA384": "HMAC",
+            "HMAC_SHA512": "HMAC",
+            "RSA_SIGN_PSS_2048_SHA256": "RSA-2048",
+            "RSA_SIGN_PSS_3072_SHA256": "RSA-3072",
+            "RSA_SIGN_PSS_4096_SHA256": "RSA-4096",
+            "RSA_SIGN_PSS_4096_SHA512": "RSA-4096",
+            "RSA_SIGN_PKCS1_2048_SHA256": "RSA-2048",
+            "RSA_SIGN_PKCS1_3072_SHA256": "RSA-3072",
+            "RSA_SIGN_PKCS1_4096_SHA256": "RSA-4096",
+            "RSA_SIGN_PKCS1_4096_SHA512": "RSA-4096",
+            "RSA_SIGN_RAW_PKCS1_2048": "RSA-2048",
+            "RSA_SIGN_RAW_PKCS1_3072": "RSA-3072",
+            "RSA_SIGN_RAW_PKCS1_4096": "RSA-4096",
+            "RSA_DECRYPT_OAEP_2048_SHA256": "RSA-2048",
+            "RSA_DECRYPT_OAEP_3072_SHA256": "RSA-3072",
+            "RSA_DECRYPT_OAEP_4096_SHA256": "RSA-4096",
+            "RSA_DECRYPT_OAEP_4096_SHA512": "RSA-4096",
+            "RSA_DECRYPT_OAEP_2048_SHA1": "RSA-2048",
+            "RSA_DECRYPT_OAEP_3072_SHA1": "RSA-3072",
+            "RSA_DECRYPT_OAEP_4096_SHA1": "RSA-4096",
+            "EC_SIGN_P256_SHA256": "ECDSA-P256",
+            "EC_SIGN_P384_SHA384": "ECDSA-P384",
+            "EC_SIGN_SECP256K1_SHA256": "ECDSA-secp256k1",
+            "EC_SIGN_ED25519": "Ed25519",
+            "KEM_ECDH_P256": "ECDH-P256",
+            "KEM_ECDH_P384": "ECDH-P384",
+            "ML_KEM_768": "ML-KEM-768",
+            "ML_KEM_1024": "ML-KEM-1024",
+            "KEM_XWING": "X-Wing",
+            "PQ_SIGN_ML_DSA_44": "ML-DSA-44",
+            "PQ_SIGN_ML_DSA_65": "ML-DSA-65",
+            "PQ_SIGN_ML_DSA_87": "ML-DSA-87",
+            "PQ_SIGN_ML_DSA_44_EXTERNAL_MU": "ML-DSA-44",
+            "PQ_SIGN_ML_DSA_65_EXTERNAL_MU": "ML-DSA-65",
+            "PQ_SIGN_ML_DSA_87_EXTERNAL_MU": "ML-DSA-87",
+            "PQ_SIGN_SLH_DSA_SHA2_128S": "SLH-DSA-SHA2-128s",
+            "PQ_SIGN_HASH_SLH_DSA_SHA2_128S_SHA256": "SLH-DSA-SHA2-128s"
+          }
+        }
+      },
+      {
+        "key": "protectionLevel",
+        "label": "Protection Level",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "rotationPeriod",
+        "label": "Rotation Period",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "log-sink",
+    "iconKey": "logs",
+    "description": "A Google Cloud Logging sink (log router)",
+    "dependsOn": [
+      {
+        "fieldKey": "destinationBucket",
+        "targetTypeId": "gcs-bucket",
+        "label": "exports to"
+      },
+      {
+        "fieldKey": "destinationDataset",
+        "targetTypeId": "bigquery-dataset",
+        "label": "exports to"
+      },
+      {
+        "fieldKey": "destinationTopic",
+        "targetTypeId": "pubsub-topic",
+        "label": "exports to"
+      }
+    ],
+    "supportsCreate": true,
+    "displayName": "Log Sink",
+    "pluralDisplayName": "Log Sinks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "destination",
+        "label": "Destination",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "destinationBucket",
+        "label": "Destination Bucket",
+        "kind": "string",
+        "required": false,
+        "description": "Cloud Storage bucket this sink writes to, when it routes to GCS"
+      },
+      {
+        "key": "destinationDataset",
+        "label": "Destination Dataset",
+        "kind": "string",
+        "required": false,
+        "description": "BigQuery dataset this sink writes to, as project:dataset"
+      },
+      {
+        "key": "destinationTopic",
+        "label": "Destination Topic",
+        "kind": "string",
+        "required": false,
+        "description": "Pub/Sub topic this sink publishes to, as its full resource name"
+      },
+      {
+        "key": "filter",
+        "label": "Filter",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "disabled",
+        "label": "Disabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "writerIdentity",
+        "label": "Writer Identity",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "alert-policy",
+    "iconKey": "alert",
+    "description": "A Google Cloud Monitoring alert policy",
+    "supportsCreate": true,
+    "displayName": "Alert Policy",
+    "pluralDisplayName": "Alert Policies",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "conditionCount",
+        "label": "Conditions",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "notificationChannelCount",
+        "label": "Notification Channels",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "combiner",
+        "label": "Combiner",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

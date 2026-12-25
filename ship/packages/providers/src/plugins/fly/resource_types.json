@@ -1,0 +1,844 @@
+[
+  {
+    "id": "app",
+    "description": "A Fly.io application that groups machines, volumes, and networking",
+    "iconKey": "app",
+    "dnsServiceHosts": [
+      {
+        "id": "fly-dev",
+        "label": "Fly.io app hostname",
+        "hostPattern": "([a-z0-9][a-z0-9-]*)\\.fly\\.dev",
+        "reason": "Fly app names are released when the app is destroyed, so anyone can reuse the name and serve under your hostname."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "credentialFormats": [
+      {
+        "id": "deploy-token",
+        "label": "Deploy Token",
+        "description": "An app-scoped token for CI (`FLY_API_TOKEN`). It can deploy and manage this app only.",
+        "mediaType": "text",
+        "filenameTemplate": "{resource}-deploy-token.txt"
+      }
+    ],
+    "displayName": "App",
+    "pluralDisplayName": "Apps",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["deployed", "pending", "suspended"]
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "description": "Organization the app belongs to"
+      },
+      {
+        "key": "machineCount",
+        "label": "Machines",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Number of machines in this app"
+      },
+      {
+        "key": "volumeCount",
+        "label": "Volumes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "Number of volumes in this app"
+      },
+      {
+        "key": "network",
+        "label": "Network",
+        "kind": "string",
+        "required": false,
+        "description": "Private network name"
+      },
+      {
+        "key": "networkCidr",
+        "label": "Network CIDR",
+        "kind": "string",
+        "required": false,
+        "description": "IPv6 range of the app's private (6PN) network"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false,
+        "description": "Public hostname (<app>.fly.dev)"
+      },
+      {
+        "key": "appName",
+        "label": "App Name",
+        "sensitive": false,
+        "description": "The app's name, used by machines and volumes to reference their parent app"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "machine",
+    "carbon": {
+      "regionFieldKey": "region",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "cpus"
+      }
+    },
+    "description": "A Fly Machine: a fast-launching microVM",
+    "equivalence": "vm",
+    "parentTypeId": "app",
+    "dependsOn": [
+      {
+        "fieldKey": "appName",
+        "targetTypeId": "app",
+        "label": "in app"
+      }
+    ],
+    "iconKey": "server",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["started", "starting"],
+      "stoppedValues": ["stopped", "stopping", "suspended"]
+    },
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "displayName": "Machine",
+    "pluralDisplayName": "Machines",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "created",
+          "started",
+          "stopped",
+          "suspended",
+          "destroyed",
+          "starting",
+          "stopping",
+          "replacing"
+        ]
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Fly.io region code (e.g. iad, cdg, nrt)",
+        "sizing": "region"
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "description": "Container image used by this machine"
+      },
+      {
+        "key": "appName",
+        "label": "App",
+        "kind": "string",
+        "required": true,
+        "description": "Name of the parent app"
+      },
+      {
+        "key": "instanceId",
+        "label": "Instance ID",
+        "kind": "string",
+        "required": false,
+        "description": "Current instance version identifier"
+      },
+      {
+        "key": "cpuKind",
+        "label": "CPU Kind",
+        "kind": "string",
+        "required": false,
+        "description": "shared or performance"
+      },
+      {
+        "key": "cpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "cordoned",
+        "label": "Cordoned",
+        "kind": "boolean",
+        "required": false,
+        "description": "Services disabled: the Fly Proxy is not routing requests to this machine"
+      },
+      {
+        "key": "hostStatus",
+        "label": "Host Status",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "privateIp",
+        "label": "Private IPv6 (6PN)",
+        "sensitive": false,
+        "dnsValue": "ipv6"
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "volume",
+    "description": "A Fly.io persistent storage volume",
+    "equivalence": "block-volume",
+    "parentTypeId": "app",
+    "dependsOn": [
+      {
+        "fieldKey": "appName",
+        "targetTypeId": "app",
+        "label": "in app"
+      },
+      {
+        "fieldKey": "attachedMachineId",
+        "targetTypeId": "machine",
+        "matchTemplate": "{appName}/{attachedMachineId}",
+        "label": "attached to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "volume",
+    "attachTargets": [
+      {
+        "pluginId": "fly",
+        "resourceTypeId": "machine",
+        "matchField": "region",
+        "verb": "Mount"
+      }
+    ],
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["created", "destroyed", "restoring"],
+        "editable": false
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": true,
+        "showcase": true,
+        "sizing": "disk-gb",
+        "description": "Volumes can only grow. The attached machine may need a restart to see the new size."
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "description": "Fly.io region code",
+        "editable": false,
+        "sizing": "region"
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "encrypted",
+        "label": "Encrypted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoBackupEnabled",
+        "label": "Automatic Snapshots",
+        "kind": "boolean",
+        "required": false,
+        "description": "Take a daily snapshot of this volume"
+      },
+      {
+        "key": "snapshotRetention",
+        "label": "Snapshot Retention (days)",
+        "kind": "number",
+        "required": false,
+        "description": "How many days snapshots are kept (1 to 60)"
+      },
+      {
+        "key": "bytesUsed",
+        "label": "Used (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "bytesTotal",
+        "label": "Capacity (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "fsUsedBytes",
+        "label": "Filesystem Used (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "fsSizeBytes"
+          },
+          "unit": "bytes",
+          "label": "Storage"
+        }
+      },
+      {
+        "key": "fsSizeBytes",
+        "label": "Filesystem Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hostStatus",
+        "label": "Host Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "attachedMachineId",
+        "label": "Attached Machine",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "ID of the machine this volume is attached to"
+      },
+      {
+        "key": "appName",
+        "label": "App",
+        "kind": "string",
+        "required": true,
+        "description": "Name of the parent app",
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "certificate",
+    "description": "A Fly.io TLS certificate for a custom app hostname",
+    "parentTypeId": "app",
+    "dependsOn": [
+      {
+        "fieldKey": "appName",
+        "targetTypeId": "app",
+        "label": "in app"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expires",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate expires"
+      }
+    ],
+    "iconKey": "certificate",
+    "supportsCreate": true,
+    "displayName": "Certificate",
+    "pluralDisplayName": "Certificates",
+    "fields": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "appName",
+        "label": "App",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "configured",
+        "label": "Configured",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "acmeDnsConfigured",
+        "label": "ACME DNS",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "acmeAlpnConfigured",
+        "label": "ACME TLS-ALPN",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "acmeHttpConfigured",
+        "label": "ACME HTTP",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "ownershipTxtConfigured",
+        "label": "Ownership TXT",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "description": "fly (Let's Encrypt via ACME) or custom (uploaded certificate)"
+      },
+      {
+        "key": "certificateAuthority",
+        "label": "Authority",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "expires",
+        "label": "Expires",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dnsProvider",
+        "label": "DNS Provider",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "validationErrors",
+        "label": "Validation Errors",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ip-allocation",
+    "description": "A public, private (Flycast), or egress IP address assigned to a Fly.io app",
+    "parentTypeId": "app",
+    "dependsOn": [
+      {
+        "fieldKey": "appName",
+        "targetTypeId": "app",
+        "label": "in app"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "displayName": "IP Allocation",
+    "pluralDisplayName": "IP Allocations",
+    "fields": [
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "appName",
+        "label": "App",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "v4, shared_v4, v6, private_v6 (Flycast), or egress"
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "network",
+        "label": "Network",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "shared",
+        "label": "Shared",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "egress",
+        "label": "Egress",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "private",
+        "label": "Private",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "address",
+        "label": "Address",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "app-secret",
+    "description": "An app secret, exposed to the app's Machines as an environment variable",
+    "parentTypeId": "app",
+    "dependsOn": [
+      {
+        "fieldKey": "appName",
+        "targetTypeId": "app",
+        "label": "in app"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "secret",
+    "displayName": "Secret",
+    "pluralDisplayName": "Secrets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "appName",
+        "label": "App",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "New secret value. Leave blank to keep the current one. Machines pick it up on their next restart or deploy."
+      },
+      {
+        "key": "digest",
+        "label": "Digest",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated At",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "secretName",
+        "label": "Secret Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "postgres-cluster",
+    "description": "A Fly.io Managed Postgres cluster with automatic failover, backups, and pooling",
+    "equivalence": "managed-postgres",
+    "iconKey": "database",
+    "supportsCreate": true,
+    "attachTargets": [
+      {
+        "pluginId": "fly",
+        "resourceTypeId": "app",
+        "verb": "Attach app"
+      }
+    ],
+    "displayName": "Managed Postgres",
+    "pluralDisplayName": "Managed Postgress",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["creating", "initializing", "ready", "deleting", "deleted", "failed"]
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "sizing": "instance-type"
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "Region of the primary node",
+        "sizing": "region"
+      },
+      {
+        "key": "pgMajorVersion",
+        "label": "Postgres Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "cpuKind",
+        "label": "CPU Kind",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "cpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "vcpus"
+      },
+      {
+        "key": "memoryMb",
+        "label": "Memory (MB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "sizing": "memory-mb"
+      },
+      {
+        "key": "diskSizeGb",
+        "label": "Disk (GB)",
+        "kind": "number",
+        "required": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "replicas",
+        "label": "Replicas",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "postgisEnabled",
+        "label": "PostGIS",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "storageUsedBytes",
+        "label": "Storage Used (bytes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "storageProvisionedBytes",
+        "label": "Storage Provisioned (bytes)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "directHost",
+        "label": "Direct Host",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "directPort",
+        "label": "Direct Port",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "poolerHost",
+        "label": "Pooler Host",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "poolerPort",
+        "label": "Pooler Port",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "attachedApps",
+        "label": "Attached Apps",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created At",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false,
+        "description": "Direct (unpooled) hostname on the private network"
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "poolerHost",
+        "label": "Pooler Host",
+        "sensitive": false,
+        "description": "PgBouncer hostname on the private network"
+      },
+      {
+        "key": "poolerPort",
+        "label": "Pooler Port",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

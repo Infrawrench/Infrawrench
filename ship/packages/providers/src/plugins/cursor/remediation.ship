@@ -1,0 +1,58 @@
+import { trim, startsWith } from "std/str"
+import { jsonValue } from "std/json"
+import { shellQuote } from "@infrawrench/ship-plugin-base"
+
+func apiKeyPlaceholder() Json {
+    return Json {
+        name: "CURSOR_API_KEY",
+        description: "A Cursor Admin API key with the admin scope, created in the team dashboard"
+    }
+}
+
+export func cursorSeatRemediationCommands(finding: Json) Json[] {
+    seat := finding.get("seat")
+    if seat.kind() != "object" { return [] }
+    email := trim(seat.text("email"))
+    memberId := seat.text("memberId")
+
+    var payload = jsonValue(null)
+    if startsWith(memberId, "user_") {
+        payload = Json { userId: memberId }
+    } else if email != "" {
+        payload = Json { email }
+    }
+    if !payload.present() { return [] }
+
+    var inspect: Json[] = []
+    if email != "" {
+        inspectBody := Json { searchTerm: email }.encode()
+        inspect.push(Json {
+            tool: "curl",
+            command: "curl -sS -X POST https://api.cursor.com/teams/spend -u \"$CURSOR_API_KEY:\" -H 'Content-Type: application/json' -d " + shellQuote(inspectBody),
+            description: "Show the member's role and spend this billing cycle before acting.",
+            destructive: false,
+            placeholders: [apiKeyPlaceholder()]
+        })
+    }
+
+    if finding.text("reason") == "downgrade" {
+        targetSeatType := seat.text("targetSeatType") != "" ? seat.text("targetSeatType") : "Standard"
+        var out: Json[] = []
+        for cmd in inspect {
+            desc := cmd.text("description") + " Then move them to a " + targetSeatType + " seat from the member's menu on the Members page of the Cursor dashboard; the change applies at the next renewal."
+            out.push(cmd.set("description", jsonValue(desc)))
+        }
+        return out
+    }
+
+    var commands: Json[] = []
+    for cmd in inspect { commands.push(cmd) }
+    commands.push(Json {
+        tool: "curl",
+        command: "curl -sS -X POST https://api.cursor.com/teams/remove-member -u \"$CURSOR_API_KEY:\" -H 'Content-Type: application/json' -d " + shellQuote(payload.encode()),
+        description: "Remove the member from the team (Enterprise plans; on Teams use the dashboard). A member who used credits this cycle keeps the seat billed until it ends, and they can be invited again later.",
+        destructive: false,
+        placeholders: [apiKeyPlaceholder()]
+    })
+    return commands
+}

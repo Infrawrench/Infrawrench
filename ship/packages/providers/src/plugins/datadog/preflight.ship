@@ -1,0 +1,236 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { floor } from "std/math"
+import { substring, join } from "std/str"
+import { includes, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ddGet } from "./api"
+
+func scopesHelp() Json {
+    return Json {
+        label: "Scoped application keys",
+        url: "https://docs.datadoghq.com/account_management/api-app-keys/#scopes"
+    }
+}
+
+func perm(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+export func preflightCapabilities() Json[] {
+    return [
+        Json {
+            id: "costs",
+            label: "Cost data",
+            requiredPermissions: [perm("usage_read", "Usage Read"), perm("billing_read", "Billing Read")]
+        },
+        Json {
+            id: "usage",
+            label: "Usage metrics",
+            requiredPermissions: [perm("usage_read", "Usage Read")]
+        },
+        Json {
+            id: "monitors",
+            label: "Monitors and downtimes",
+            requiredPermissions: [
+                perm("monitors_read", "Monitors Read"),
+                perm("monitors_write", "Monitors Write"),
+                perm("monitors_downtime", "Manage Downtimes")
+            ]
+        },
+        Json {
+            id: "dashboards",
+            label: "Dashboards",
+            requiredPermissions: [perm("dashboards_read", "Dashboards Read"), perm("dashboards_write", "Dashboards Write")]
+        },
+        Json {
+            id: "slos",
+            label: "SLOs",
+            requiredPermissions: [perm("slos_read", "SLOs Read"), perm("slos_write", "SLOs Write")]
+        },
+        Json {
+            id: "synthetics",
+            label: "Synthetic tests",
+            requiredPermissions: [perm("synthetics_read", "Synthetics Read"), perm("synthetics_write", "Synthetics Write")]
+        },
+        Json {
+            id: "hosts",
+            label: "Hosts",
+            requiredPermissions: [perm("hosts_read", "Hosts Read")]
+        },
+        Json {
+            id: "metrics",
+            label: "Host and monitor charts",
+            requiredPermissions: [perm("timeseries_query", "Timeseries Query")]
+        },
+        Json {
+            id: "business-metrics",
+            label: "Business metric import",
+            requiredPermissions: [perm("metrics_read", "Metrics Read"), perm("timeseries_query", "Timeseries Query")]
+        },
+        Json {
+            id: "users",
+            label: "Users",
+            requiredPermissions: [perm("user_access_read", "User Access Read"), perm("user_access_manage", "User Access Manage")]
+        },
+        Json {
+            id: "custom-metrics",
+            label: "Unused custom metrics",
+            requiredPermissions: [perm("metrics_read", "Metrics Read")]
+        },
+        Json {
+            id: "api-keys",
+            label: "API keys",
+            requiredPermissions: [perm("api_keys_read", "API Keys Read"), perm("api_keys_delete", "API Keys Delete")]
+        },
+        Json {
+            id: "application-keys",
+            label: "Application keys",
+            requiredPermissions: [perm("org_app_keys_read", "Org App Keys Read"), perm("org_app_keys_write", "Org App Keys Write")]
+        }
+    ]
+}
+
+func runProbe(cfg: Json, httpService: HttpHostServices, capId: string, nowMs: number) Json {
+    sec := floor(nowMs / 1000)
+    if capId == "costs" {
+        return ddGet(cfg, httpService, "/api/v2/usage/estimated_cost", Json {
+            start_month: substring(isoFromMillis(nowMs), 0, 7)
+        })
+    }
+    if capId == "usage" {
+        return ddGet(cfg, httpService, "/api/v2/usage/hourly_usage", Json {
+            "filter[timestamp][start]": substring(isoFromMillis(nowMs - 2 * 3600000), 0, 13),
+            "filter[product_families]": "infra_hosts",
+            "page[limit]": 1
+        })
+    }
+    if capId == "monitors" {
+        return ddGet(cfg, httpService, "/api/v1/monitor", Json { page: 0, page_size: 1 })
+    }
+    if capId == "dashboards" {
+        return ddGet(cfg, httpService, "/api/v1/dashboard", Json { count: 1 })
+    }
+    if capId == "slos" {
+        return ddGet(cfg, httpService, "/api/v1/slo", Json { limit: 1 })
+    }
+    if capId == "synthetics" {
+        return ddGet(cfg, httpService, "/api/v1/synthetics/tests", Json { page_size: 1 })
+    }
+    if capId == "hosts" {
+        return ddGet(cfg, httpService, "/api/v1/hosts", Json { count: 1 })
+    }
+    if capId == "metrics" {
+        return ddGet(cfg, httpService, "/api/v1/query", Json {
+            from: sec - 300,
+            to: sec,
+            query: "avg:datadog.agent.running{*}"
+        })
+    }
+    if capId == "business-metrics" {
+        return ddGet(cfg, httpService, "/api/v1/metrics", Json { from: sec - 300 })
+    }
+    if capId == "users" {
+        return ddGet(cfg, httpService, "/api/v2/users", Json { "page[size]": 1 })
+    }
+    if capId == "custom-metrics" {
+        return ddGet(cfg, httpService, "/api/v2/metrics", Json { "page[size]": 1, "window[seconds]": 3600 })
+    }
+    if capId == "api-keys" {
+        return ddGet(cfg, httpService, "/api/v2/api_keys", Json { "page[size]": 1 })
+    }
+    return ddGet(cfg, httpService, "/api/v2/application_keys", Json { "page[size]": 1 })
+}
+
+export func verifyDatadogCredentials(cfg: Json, site: Json, httpService: HttpHostServices) Json {
+    caps := preflightCapabilities()
+    siteLabel := site.text("label")
+
+    valRes := ddGet(cfg, httpService, "/api/v1/validate", Json {})
+    invalidKey := valRes.flag("ok") && valRes.get("body").get("valid").kind() == "boolean" && !valRes.get("body").flag("valid")
+    if !valRes.flag("ok") || invalidKey {
+        st := invalidKey ? 403 : valRes.num("status")
+        msg := st == 403 || st == 401
+            ? "Datadog rejected the API key on " + siteLabel + ". Check the key, and that the account's site matches the one in your Datadog URL."
+            : "Could not reach Datadog on " + siteLabel + ": " + valRes.text("error")
+        var failedChecks: Json[] = []
+        for cap in caps {
+            failedChecks.push(Json {
+                capabilityId: cap.text("id"),
+                status: "unknown",
+                message: msg
+            })
+        }
+        return Json { checks: failedChecks }
+    }
+
+    var identity = ""
+    meRes := ddGet(cfg, httpService, "/api/v2/current_user", Json {})
+    if meRes.flag("ok") {
+        attrs := meRes.get("body").get("data").get("attributes")
+        identity = attrs.text("email") != ""
+            ? attrs.text("email")
+            : (attrs.text("handle") != "" ? attrs.text("handle") : attrs.text("name"))
+    }
+
+    nowMs := now()
+    var checks: Json[] = []
+    for cap in caps {
+        capId := cap.text("id")
+        res := runProbe(cfg, httpService, capId, nowMs)
+        if res.flag("ok") {
+            checks.push(Json { capabilityId: capId, status: "ok" })
+            continue
+        }
+        st := res.num("status")
+        if st == 403 {
+            checks.push(Json {
+                capabilityId: capId,
+                status: "missing",
+                missingPermissions: cap.get("requiredPermissions"),
+                message: "The application key, or the user that owns it, lacks the permissions this needs.",
+                helpLink: scopesHelp()
+            })
+        } else if st == 401 {
+            checks.push(Json {
+                capabilityId: capId,
+                status: "unknown",
+                message: "Datadog rejected the application key. Check that it belongs to the same organization as the API key."
+            })
+        } else {
+            checks.push(Json {
+                capabilityId: capId,
+                status: "unknown",
+                message: res.text("error")
+            })
+        }
+    }
+
+    var out = Json { checks }
+    if identity != "" { out = out.set("identity", jsonValue(identity)) }
+    return out
+}
+
+export func datadogPolicyTemplate(capabilityIds: string[]) Json {
+    caps := preflightCapabilities()
+    var scopes: string[] = []
+    for cap in caps {
+        if capabilityIds.length > 0 && !includes(capabilityIds, cap.text("id")) {
+            continue
+        }
+        for p in cap.rows("requiredPermissions") {
+            pid := p.text("id")
+            if pid != "" && !includes(scopes, pid) {
+                scopes.push(pid)
+            }
+        }
+    }
+    ordered := sorted(scopes, (a: string, b: string) => compareText(a, b))
+    return Json {
+        formatLabel: "Application key scopes",
+        language: "text",
+        document: join(ordered, "\n"),
+        instructions: "In Datadog, open Organization Settings, then Application Keys, create a key (or edit one) and use Edit Scopes to grant exactly these scopes. The key's owner must hold the same permissions through their role, since a scope cannot grant more than its owner has. Write, Delete and Manage scopes are only needed for the matching actions.",
+        helpLink: scopesHelp()
+    }
+}

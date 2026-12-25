@@ -1,0 +1,424 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, toUpper, startsWith, padStart, removeChars
+} from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { utcMillis, isoFromMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, Dict, sorted, compareText } from "std/collections"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { crusoeRequest, seg } from "./api"
+import { normalizeHeader, parseCsv } from "./csv"
+
+export func costHelpUrl() string {
+    return "https://console.crusoecloud.com/billing"
+}
+
+func exportPath() string { return "/organizations/{organization_id}/billing/export-productline" }
+func costsPath() string { return "/organizations/{organization_id}/billing/costs" }
+func maxExportDays() number { return 1000 }
+
+func aliasesForColumn(col: string) string[] {
+    if col == "date" { return ["date", "usage_date", "billing_date", "day", "start_date", "period_start", "start_time"] }
+    if col == "cost" { return ["cost", "total_cost", "cost_usd", "amount", "amount_usd", "total", "charge", "charges", "billed_amount", "spend"] }
+    if col == "product" { return ["product_line", "product", "resource_type", "product_name", "sku", "service", "type"] }
+    if col == "region" { return ["region", "location"] }
+    if col == "resource" { return ["resource_id", "vm_id", "instance_id", "disk_id", "resource_uuid"] }
+    if col == "resourceName" { return ["resource_name", "resource", "name", "vm_name", "instance_name"] }
+    if col == "project" { return ["project_id", "project", "project_name"] }
+    if col == "quantity" { return ["quantity", "usage", "usage_quantity", "usage_amount", "hours", "instance_hours"] }
+    if col == "unit" { return ["unit", "usage_unit", "billable_metric", "metric", "unit_of_measure"] }
+    if col == "currency" { return ["currency", "currency_code"] }
+    return []
+}
+
+export func detectColumns(headers: string[]) Json {
+    var normalized: string[] = []
+    for h in headers { normalized.push(normalizeHeader(h)) }
+    cols := ["date", "cost", "product", "region", "resource", "resourceName", "project", "quantity", "unit", "currency"]
+    taken := dict<bool>()
+    var colMap = Json {}
+    for col in cols {
+        aliases := aliasesForColumn(col)
+        var found = false
+        for alias in aliases {
+            var i = 0
+            for i < normalized.length {
+                idxKey := "" + i
+                if normalized[i] == alias && !taken.has(idxKey) {
+                    colMap = colMap.set(col, jsonValue(i))
+                    taken.put(idxKey, true)
+                    found = true
+                    break
+                }
+                i = i + 1
+            }
+            if found { break }
+        }
+    }
+    return colMap
+}
+
+export func parseCsvDate(value: string) string {
+    v := trim(value)
+    iso := findMatches("^(\\d{4})-(\\d{2})-(\\d{2})", "", v).list()
+    if iso.length > 0 {
+        parts := iso[0].list()
+        if parts.length >= 4 {
+            return parts[1].asText() + "-" + parts[2].asText() + "-" + parts[3].asText()
+        }
+    }
+    us := findMatches("^(\\d{1,2})/(\\d{1,2})/(\\d{4})", "", v).list()
+    if us.length > 0 {
+        parts := us[0].list()
+        if parts.length >= 4 {
+            return parts[3].asText() + "-" + padStart(parts[1].asText(), 2, "0") + "-" + padStart(parts[2].asText(), 2, "0")
+        }
+    }
+    return ""
+}
+
+export func parseMoney(value: string) number {
+    var v = trim(value)
+    var negative = false
+    if len(v) >= 2 && substring(v, 0, 1) == "(" && substring(v, len(v) - 1, len(v)) == ")" {
+        negative = true
+        v = substring(v, 1, len(v) - 1)
+    }
+    v = removeChars(v, "$, \t\r\n")
+    if len(v) >= 3 && toUpper(substring(v, 0, 3)) == "USD" {
+        v = substring(v, 3, len(v))
+    }
+    if v == "" { return parseNumber("") }
+    n := parseNumber(v)
+    if !finite(n) { return n }
+    return negative ? -n : n
+}
+
+func csvCell(row: string[], cols: Json, key: string) string {
+    idxVal := cols.get(key)
+    if idxVal.kind() != "number" { return "" }
+    idx := idxVal.asNum()
+    if idx < 0 || idx >= row.length { return "" }
+    return trim(row[idx])
+}
+
+export func parseBillingCsv(text: string, ctx: Json, projectNames: Dict<string>) Json {
+    table := parseCsv(text)
+    if table.length == 0 {
+        return Json { "ok": true, rows: [], hasDateColumn: true }
+    }
+    headers := table[0]
+    cols := detectColumns(headers)
+    hasDate := cols.get("date").kind() == "number"
+    if table.length == 1 {
+        return Json { "ok": true, rows: [], hasDateColumn: hasDate }
+    }
+    if cols.get("cost").kind() != "number" {
+        headerList := headers.length > 0 ? join(headers, ", ") : "none"
+        return Json {
+            "ok": false,
+            csvShapeError: true,
+            "error": "Crusoe's billing export has no column this plugin recognises as a cost (headers: " + headerList + ")."
+        }
+    }
+    fallbackDate := ctx.text("fallbackDate")
+    if !hasDate && fallbackDate == "" {
+        return Json { "ok": true, rows: [], hasDateColumn: false }
+    }
+
+    multipleOrgs := ctx.flag("multipleOrgs")
+    orgLabel := ctx.text("organizationName") != "" ? ctx.text("organizationName") : ctx.text("organizationId")
+    var out: Json[] = []
+    var rIdx = 1
+    for rIdx < table.length {
+        row := table[rIdx]
+        rIdx = rIdx + 1
+        amount := parseMoney(csvCell(row, cols, "cost"))
+        if !finite(amount) { continue }
+        dateStr := hasDate ? parseCsvDate(csvCell(row, cols, "date")) : fallbackDate
+        if dateStr == "" { continue }
+
+        project := csvCell(row, cols, "project")
+        var tags = Json {}
+        if project != "" {
+            tags = tags.set("project", jsonValue(projectNames.getOr(project, project)))
+        }
+        if multipleOrgs {
+            tags = tags.set("organization", jsonValue(orgLabel))
+        }
+        resName := csvCell(row, cols, "resourceName")
+        if resName != "" {
+            tags = tags.set("resource_name", jsonValue(resName))
+        }
+        rawQty := csvCell(row, cols, "quantity")
+        qty := rawQty != "" ? parseNumber(rawQty) : parseNumber("")
+        unit := csvCell(row, cols, "unit")
+        rawResId := csvCell(row, cols, "resource")
+        resourceId := rawResId != "" && project != "" && projectNames.has(project)
+            ? project + "/" + rawResId
+            : rawResId
+        service := csvCell(row, cols, "product")
+        region := csvCell(row, cols, "region")
+        curr := csvCell(row, cols, "currency")
+
+        var item = Json {
+            date: dateStr,
+            currency: toUpper(curr != "" ? curr : "USD"),
+            amount
+        }
+        if service != "" { item = item.set("service", jsonValue(service)) }
+        if region != "" { item = item.set("region", jsonValue(region)) }
+        if resourceId != "" { item = item.set("resourceId", jsonValue(resourceId)) }
+        if tags.keys().length > 0 { item = item.set("tags", tags) }
+        if rawQty != "" && finite(qty) { item = item.set("usageAmount", jsonValue(qty)) }
+        if unit != "" { item = item.set("usageUnit", jsonValue(unit)) }
+        out.push(item)
+    }
+    return Json { "ok": true, rows: out, hasDateColumn: hasDate }
+}
+
+export func mapIntelligenceCosts(dataList: Json[], costRange: Json, ctx: Json, projectNames: Dict<string>) Json[] {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    multipleOrgs := ctx.flag("multipleOrgs")
+    orgLabel := ctx.text("organizationName") != "" ? ctx.text("organizationName") : ctx.text("organizationId")
+    var out: Json[] = []
+    for d in dataList {
+        rawDate := d.text("date")
+        dateStr := rawDate != "" ? parseCsvDate(rawDate) : ""
+        if dateStr == "" || dateStr < fromDate || dateStr > toDate { continue }
+        costVal := d.get("cost")
+        if costVal.kind() != "number" || !finite(costVal.asNum()) { continue }
+
+        var tags = Json {}
+        pid := d.text("project_id")
+        if pid != "" { tags = tags.set("project", jsonValue(projectNames.getOr(pid, pid))) }
+        resType := d.text("resource_type")
+        if resType != "" { tags = tags.set("model", jsonValue(resType)) }
+        if multipleOrgs { tags = tags.set("organization", jsonValue(orgLabel)) }
+
+        var row = Json {
+            date: dateStr,
+            service: "Serverless Inference",
+            tags,
+            currency: "USD",
+            amount: costVal.asNum()
+        }
+        if d.text("region") != "" { row = row.set("region", jsonValue(d.text("region"))) }
+        if d.get("quantity").kind() == "number" { row = row.set("usageAmount", d.get("quantity")) }
+        if d.text("billable_metric") != "" { row = row.set("usageUnit", jsonValue(d.text("billable_metric"))) }
+        out.push(row)
+    }
+    return out
+}
+
+export func aggregateRows(rows: Json[]) Json[] {
+    byKey := dict<Json>()
+    var order: string[] = []
+    for r in rows {
+        tags := r.get("tags")
+        var tagStr = ""
+        if tags.kind() == "object" {
+            tKeys := sorted(tags.keys(), compareText)
+            var tParts: string[] = []
+            for tk in tKeys {
+                tParts.push(tk + "=" + tags.text(tk))
+            }
+            tagStr = join(tParts, "&")
+        }
+        key := join([
+            r.text("date"),
+            r.text("service"),
+            r.text("region"),
+            r.text("resourceId"),
+            tagStr,
+            r.text("currency"),
+            r.text("usageUnit")
+        ], "|")
+        if !byKey.has(key) {
+            order.push(key)
+            byKey.put(key, r)
+        } else {
+            prev := byKey.getOr(key, Json {})
+            var next = prev.set("amount", jsonValue(prev.num("amount") + r.num("amount")))
+            if r.get("usageAmount").kind() == "number" {
+                prevUsage := prev.get("usageAmount").kind() == "number" ? prev.num("usageAmount") : 0
+                next = next.set("usageAmount", jsonValue(prevUsage + r.num("usageAmount")))
+            }
+            byKey.put(key, next)
+        }
+    }
+    var out: Json[] = []
+    for k in order {
+        row := byKey.getOr(k, Json {})
+        rounded := round(row.num("amount") * 1000000) / 1000000
+        out.push(row.set("amount", jsonValue(rounded)))
+    }
+    return out
+}
+
+func dateToUtcMs(ymd: string) number {
+    parts := split(ymd, "-")
+    if parts.length < 3 { return parseNumber("") }
+    y := parseNumber(parts[0])
+    m := parseNumber(parts[1])
+    d := parseNumber(parts[2])
+    if !finite(y) || !finite(m) || !finite(d) { return parseNumber("") }
+    return utcMillis(y, m, d)
+}
+
+func eachDay(costRange: Json) Json {
+    startMs := dateToUtcMs(costRange.text("fromDate"))
+    endMs := dateToUtcMs(costRange.text("toDate"))
+    if !finite(startMs) || !finite(endMs) {
+        return Json { "ok": true, days: [] }
+    }
+    var days: string[] = []
+    var cur = startMs
+    for cur <= endMs {
+        if days.length == maxExportDays() {
+            errVal := listTruncatedError("Crusoe", exportPath(), days.length, 0, maxExportDays())
+            return Json { "ok": false, days: [], "error": errVal.errorMessage(), incompleteList: true }
+        }
+        days.push(substring(isoFromMillis(cur), 0, 10))
+        cur = cur + 86400000
+    }
+    return Json { "ok": true, days }
+}
+
+export func fetchCrusoeCostData(
+    creds: Json,
+    httpService: HttpHostServices,
+    orgs: Json[],
+    projectNames: Dict<string>,
+    costRange: Json
+) Json {
+    if orgs.length == 0 {
+        return Json {
+            "ok": false,
+            rows: [],
+            "error": "This Crusoe access key belongs to no active organization, so there is no billing data to read."
+        }
+    }
+    var rows: Json[] = []
+    var denied: string[] = []
+    multipleOrgs := orgs.length > 1
+
+    for org in orgs {
+        orgId := org.text("id")
+        orgName := org.text("name")
+        ctx := Json {
+            organizationId: orgId,
+            organizationName: orgName,
+            multipleOrgs
+        }
+        expPath := "/organizations/" + seg(orgId) + "/billing/export-productline"
+        csvRes := crusoeRequest(
+            creds,
+            httpService,
+            "GET",
+            expPath,
+            Json { start_date: costRange.text("fromDate"), end_date: costRange.text("toDate") },
+            jsonValue(null),
+            "text",
+            false
+        )
+        if !csvRes.flag("ok") {
+            st := csvRes.num("status")
+            if st == 401 || st == 403 {
+                denied.push(orgName != "" ? orgName : orgId)
+                continue
+            }
+            return Json { "ok": false, rows: [], "error": csvRes.text("error") }
+        }
+        parsed := parseBillingCsv(csvRes.text("body"), ctx, projectNames)
+        if !parsed.flag("ok") {
+            if parsed.flag("csvShapeError") {
+                return Json {
+                    "ok": false,
+                    rows: [],
+                    "error": parsed.text("error") + " Please report this so the parser can be updated."
+                }
+            }
+            return Json { "ok": false, rows: [], "error": parsed.text("error") }
+        }
+        if parsed.flag("hasDateColumn") {
+            for r in parsed.rows("rows") { rows.push(r) }
+        } else {
+            daysRes := eachDay(costRange)
+            if !daysRes.flag("ok") {
+                return Json { "ok": false, rows: [], "error": daysRes.text("error") }
+            }
+            for dayVal in daysRes.rows("days") {
+                day := dayVal.asText()
+                dayRes := crusoeRequest(
+                    creds,
+                    httpService,
+                    "GET",
+                    expPath,
+                    Json { start_date: day, end_date: day },
+                    jsonValue(null),
+                    "text",
+                    false
+                )
+                if !dayRes.flag("ok") {
+                    st := dayRes.num("status")
+                    if st == 401 || st == 403 {
+                        denied.push(orgName != "" ? orgName : orgId)
+                        break
+                    }
+                    return Json { "ok": false, rows: [], "error": dayRes.text("error") }
+                }
+                dayParsed := parseBillingCsv(dayRes.text("body"), ctx.set("fallbackDate", jsonValue(day)), projectNames)
+                if !dayParsed.flag("ok") {
+                    if dayParsed.flag("csvShapeError") {
+                        return Json {
+                            "ok": false,
+                            rows: [],
+                            "error": dayParsed.text("error") + " Please report this so the parser can be updated."
+                        }
+                    }
+                    return Json { "ok": false, rows: [], "error": dayParsed.text("error") }
+                }
+                for r in dayParsed.rows("rows") { rows.push(r) }
+            }
+        }
+
+        // Intelligence Billing costs
+        cRes := crusoeRequest(
+            creds,
+            httpService,
+            "GET",
+            "/organizations/" + seg(orgId) + "/billing/costs",
+            Json {},
+            jsonValue(null),
+            "json",
+            false
+        )
+        if !cRes.flag("ok") {
+            st := cRes.num("status")
+            if st != 401 && st != 403 && st != 404 {
+                return Json { "ok": false, rows: [], "error": cRes.text("error") }
+            }
+        } else {
+            checked := requireListPage(cRes.get("body"), "Crusoe", costsPath(), "data")
+            if !checked.flag("ok") {
+                return Json { "ok": false, rows: [], "error": checked.text("error") }
+            }
+            for r in mapIntelligenceCosts(checked.rows("items"), costRange, ctx, projectNames) {
+                rows.push(r)
+            }
+        }
+    }
+
+    if denied.length == orgs.length {
+        return Json {
+            "ok": false,
+            rows: [],
+            "error": "Crusoe refused billing access for " + join(denied, ", ") + ". Billing data needs an access key created by a user with the organization's admin or billing role."
+        }
+    }
+    return Json { "ok": true, rows: aggregateRows(rows) }
+}

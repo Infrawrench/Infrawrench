@@ -1,0 +1,77 @@
+import { split, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { remediationField } from "@infrawrench/ship-plugin-base"
+
+func placeholders() Json[] {
+    return [
+        Json {
+            name: "TFE_HOSTNAME",
+            description: "app.terraform.io, app.eu.terraform.io, or your Terraform Enterprise hostname"
+        },
+        Json {
+            name: "TFE_TOKEN",
+            description: "An HCP Terraform API token for this organization"
+        }
+    ]
+}
+
+func childId(resource: Json, key: string) string {
+    fromField := remediationField(resource.get("fields"), key)
+    if fromField != "" { return fromField }
+    parts := split(resource.text("externalId"), "/")
+    return parts.length > 1 ? trim(parts[1]) : ""
+}
+
+func makeCurlCommand(method: string, path: string, description: string) Json {
+    return Json {
+        tool: "curl",
+        command: "curl -sS -X " + method + " \"https://$TFE_HOSTNAME/api/v2" + path + "\" -H \"Authorization: Bearer $TFE_TOKEN\" -H 'Content-Type: application/vnd.api+json'",
+        description,
+        destructive: true,
+        placeholders: placeholders()
+    }
+}
+
+export func tfeRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "workspace" {
+        id := trim(resource.text("externalId"))
+        if id == "" { return [] }
+        return [
+            makeCurlCommand(
+                "POST",
+                "/workspaces/" + encodeUrlComponent(id) + "/actions/safe-delete",
+                "Safe-delete the workspace. It is refused if the workspace manages any resources."
+            )
+        ]
+    }
+
+    if rtId == "agent" {
+        id := childId(resource, "agentId")
+        if id == "" { return [] }
+        return [
+            makeCurlCommand(
+                "DELETE",
+                "/agents/" + encodeUrlComponent(id),
+                "Remove the exited agent from its pool."
+            )
+        ]
+    }
+
+    if rtId == "agent-token" {
+        id := childId(resource, "tokenId")
+        if id == "" { return [] }
+        return [
+            makeCurlCommand(
+                "DELETE",
+                "/authentication-tokens/" + encodeUrlComponent(id),
+                "Revoke the unused agent token."
+            )
+        ]
+    }
+
+    return []
+}

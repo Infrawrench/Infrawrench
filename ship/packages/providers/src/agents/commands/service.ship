@@ -1,0 +1,63 @@
+// `sandbox` tells Claude Code the machine is the agent's alone. Without it, it
+// refuses full access as root, which is who runs the service on such a machine.
+export func serviceOverride(sandbox: bool) string {
+    return `
+install_t3_service_dropins() {
+  if ! command -v systemctl >/dev/null 2>&1; then
+    return 0
+  fi
+  dropin_dir="$HOME/.config/systemd/user/t3code.service.d"
+  mkdir -p "$dropin_dir"
+  cat > "$dropin_dir/10-infrawrench-path.conf" <<'INFRAWRENCH_UNIT_PATH'
+# Installed by Infrawrench.
+#
+# T3 Code's generated unit sets no PATH, so the server would inherit systemd's
+# minimal default and miss every CLI installed under ~/.local/bin and the mise
+# shims — gh (source control + git credential helper), claude/codex, and node.
+# Kept in a drop-in so "t3 service update" rewriting the unit cannot drop it.
+[Service]
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${sandbox ? "\n# Claude Code refuses bypassPermissions (T3 Code's \"Full access\") as root\n# unless it believes it is sandboxed. This is a dedicated throwaway VM.\nEnvironment=IS_SANDBOX=1" : ""}
+INFRAWRENCH_UNIT_PATH
+  # A negative nice needs CAP_SYS_NICE, which a user manager only has when the
+  # user is root. Elsewhere the boost is unappliable (and fails the unit on
+  # older systemd), so the VM keeps the default priority instead.
+  if [ "$(id -u)" = "0" ]; then
+    cat > "$dropin_dir/20-infrawrench-priority.conf" <<'INFRAWRENCH_UNIT_PRIORITY'
+# Installed by Infrawrench.
+#
+# The T3 Code server holds the relay connection and streams the session, so it
+# has to stay responsive while the provider CLI it drives (and that CLI's
+# builds and test runs) saturates the VM. Those are all CHILDREN of this
+# service, and nice values are inherited, so Nice= on its own would hand them
+# the same priority and change nothing. SCHED_RESET_ON_FORK makes the kernel
+# reset a negative nice back to 0 in every forked child, so the boost applies
+# to the server alone. CPUSchedulingPolicy= is what makes systemd issue the
+# sched_setscheduler call that carries the flag.
+[Service]
+Nice=-20
+CPUSchedulingPolicy=other
+CPUSchedulingResetOnFork=yes
+INFRAWRENCH_UNIT_PRIORITY
+  else
+    rm -f "$dropin_dir/20-infrawrench-priority.conf"
+  fi
+  systemctl --user daemon-reload 2>/dev/null || true
+}
+`
+}
+
+export func installService(sandbox: bool) string {
+    return `${serviceOverride(sandbox)}
+install_t3_service() {
+  if ! command -v systemctl >/dev/null 2>&1; then
+    echo "warning: this VM has no systemd, so T3 Code will not start automatically; run 't3 serve' over SSH instead" >&2
+    return 0
+  fi
+  log_step "Installing the T3 Code background service."
+  t3 service install >&2 || echo "warning: 't3 service install' failed; run it manually over SSH" >&2
+  # After the unit exists, so the drop-ins land beside a real unit file.
+  install_t3_service_dropins
+}
+install_t3_service
+`
+}

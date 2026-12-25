@@ -1,0 +1,86 @@
+import { HttpReply } from "std/http"
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+
+const HASHED_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
+
+func imgSrcValue() string {
+    return join([
+        "'self'",
+        "data:",
+        "blob:",
+        "https://workoscdn.com",
+        "https://*.googleusercontent.com",
+        "https://avatars.githubusercontent.com"
+    ], " ")
+}
+
+export func hashedAssetCacheControl() string {
+    return HASHED_ASSET_CACHE_CONTROL
+}
+
+// Baseline security headers, matching web/src/api/security-headers.ts byte-for-byte.
+export func buildSecurityHeaders(production: bool) Json {
+    var headers = Json {
+        "content-security-policy": "frame-ancestors 'none'; img-src " + imgSrcValue(),
+        "x-frame-options": "DENY",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "x-dns-prefetch-control": "off",
+        "x-permitted-cross-domain-policies": "none"
+    }
+    if production {
+        headers = headers.set("strict-transport-security", jsonValue("max-age=63072000; includeSubDomains; preload"))
+    }
+    return headers
+}
+
+export func applySecurityHeaders(reply: HttpReply, production: bool) HttpReply {
+    return reply.withHeaders(buildSecurityHeaders(production))
+}
+
+export func workersAssetHeadersFile() string {
+    headers := buildSecurityHeaders(true)
+    var lines: string[] = ["/*"]
+    for name in headers.keys() {
+        lines.push("  " + name + ": " + headers.text(name))
+    }
+    lines.push("/assets/*")
+    lines.push("  cache-control: " + HASHED_ASSET_CACHE_CONTROL)
+    return join(lines, "\n") + "\n"
+}
+
+[cfg(test)]
+mod tests {
+    import { httpText } from "std/http"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func dev_headers_match_prod_without_hsts() {
+        hdrs := buildSecurityHeaders(false)
+        assertEq(hdrs.text("x-frame-options"), "DENY")
+        assertEq(hdrs.text("x-content-type-options"), "nosniff")
+        assertEq(hdrs.text("referrer-policy"), "strict-origin-when-cross-origin")
+        assertEq(hdrs.text("x-dns-prefetch-control"), "off")
+        assertEq(hdrs.text("x-permitted-cross-domain-policies"), "none")
+        assertContains(hdrs.text("content-security-policy"), "frame-ancestors 'none'")
+        assertContains(hdrs.text("content-security-policy"), "https://workoscdn.com")
+        assertEq(hdrs.text("strict-transport-security"), "")
+    }
+
+    [test]
+    func prod_headers_include_hsts_and_workers_asset_file() {
+        hdrs := buildSecurityHeaders(true)
+        assertEq(hdrs.text("strict-transport-security"), "max-age=63072000; includeSubDomains; preload")
+
+        reply := applySecurityHeaders(httpText(200, "ok", Json {}), true)
+        assertEq(reply.header("x-frame-options"), "DENY")
+        assertEq(reply.header("strict-transport-security"), "max-age=63072000; includeSubDomains; preload")
+
+        assetFile := workersAssetHeadersFile()
+        assertContains(assetFile, "/*\n")
+        assertContains(assetFile, "/assets/*\n")
+        assertContains(assetFile, hashedAssetCacheControl())
+        assert(assetFile != "")
+    }
+}

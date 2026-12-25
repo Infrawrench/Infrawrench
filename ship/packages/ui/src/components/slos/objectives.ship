@@ -1,0 +1,134 @@
+import { readJson, jsonValue } from "std/json"
+import { compareLabels } from "std/intl"
+import { map, sorted } from "std/collections"
+import { finite, round, clamp, fixed, parseNumber } from "std/math"
+import { textOr } from "../records"
+import { history } from "./history"
+import { sloDraft, budgetDuration } from "./fields"
+
+func format(value: number, digits: number) string {
+    return "" + parseNumber(fixed(value,digits))
+}
+
+func burn(rate: number) string {
+    return finite(rate) ? format(rate,rate >= 10 ? 1 : 2) + "×" : "∞"
+}
+
+func source(row: Json) string {
+    kind := row.text("sliKind")
+    probe := row.text("probeName")
+    if kind == "probe_availability" {
+        return probe == "" ? "Availability of a deleted probe" : "Availability of probe " + probe
+    }
+    if kind == "probe_latency" {
+        return probe == "" ? "Latency of a deleted probe" : "Probe " + probe + " answering within " + row.num("latencyThresholdMs") + " ms"
+    }
+    return row.text("metricKey") + " " + row.text("comparator") + " " + row.num("threshold") + " on " + textOr(row.text("resourceName"),"a deleted resource")
+}
+
+export func objectiveLabels() Json {
+    return Json { exhausted: "Budget exhausted", fast_burn: "Fast burn", slow_burn: "Slow burn", ok: "Within budget", unknown: "No data" }
+}
+
+func objective(row: Json) Json {
+    labels := objectiveLabels()
+    status := row.text("status")
+    enabled := row.flag("enabled")
+    left := row.get("budgetRemaining")
+    minutes := row.get("budgetRemainingMinutes")
+    duration := minutes.present() ? budgetDuration(minutes.asNum()) : ""
+    remaining := left.present() ? left.asNum() : 0
+    percent := left.present() ? format(remaining*100,1) + "%" : "-"
+    overspent := left.present() && remaining <= 0
+    hourly := row.get("burnRates").get("1h")
+    return Json {
+        id: row.text("id"), name: row.text("name"), status, enabled, source: source(row), days: row.num("windowDays"),
+        percent, duration, overspent, label: enabled ? labels.text(status) : "Disabled",
+        sli: row.get("sli").present() ? format(row.num("sli")*100,3) + "%" : "-", target: format(row.num("targetPercent"),3) + "%",
+        width: clamp(remaining,0,1)*100, low: left.present() && remaining < 0.25,
+        budget: !left.present() || !minutes.present() ? "No data yet" : overspent ? "Overspent by " + duration : percent + " left (" + duration + ")",
+        hourly: hourly.present() ? "1h burn " + burn(hourly.asNum()) : ""
+    }
+}
+
+func order(a: Json, b: Json) number {
+    rank := Json { exhausted: 0, fast_burn: 1, slow_burn: 2, unknown: 3, ok: 4 }
+    diff := rank.num(a.text("status")) - rank.num(b.text("status"))
+    return diff == 0 ? compareLabels(a.text("name"),b.text("name")) : diff
+}
+
+export func sloList(raw: string) string {
+    ordered := sorted(readJson(raw).rows("slos"),(a: Json,b: Json) => order(a,b))
+    slos := map(ordered,(row: Json) => objective(row))
+    return Json { slos, draft: sloDraft(Json {}) }.encode()
+}
+
+func policy(action: string, longWindow: string, shortWindow: string, fraction: number, period: number, minutes: number) string {
+    rate := burn(fraction*period/minutes)
+    return action + " when " + longWindow + " and " + shortWindow + " both burn at " + rate + " or faster"
+}
+
+func stats(slo: Json, row: Json) Json[] {
+    minutes := slo.get("budgetRemainingMinutes")
+    hint := !minutes.present() ? "" : minutes.asNum() >= 0 ? row.text("duration") + " left" : "Overspent by " + row.text("duration")
+    return [
+        Json { label: "STATUS", value: row.text("label") },
+        Json { label: "CURRENT SLI", value: row.text("sli"), hint: "Target " + row.text("target") },
+        Json { label: "BUDGET REMAINING", value: row.text("percent"), hint },
+        Json { label: "BUDGET TOTAL", value: budgetDuration(slo.num("budgetTotalMinutes")), hint: "" + round(slo.num("totalEvents")) + " minutes measured" }
+    ]
+}
+
+export func sloDetail(raw: string) string {
+    data := readJson(raw)
+    slo := data.get("slo")
+    active := data.get("activeFreeze")
+    row := objective(slo)
+    exhausted := row.text("status") == "exhausted"
+    days := slo.num("windowDays")
+    period := days*1440
+    var rates: Json[] = []
+    for window in ["5m","30m","1h","6h","3d"] {
+        value := slo.get("burnRates").get(window)
+        rates.push(Json { window, value: value.present() ? burn(value.asNum()) : "-" })
+    }
+    return row.merge(Json {
+        description: slo.get("description"), alerts: slo.flag("alertsEnabled"), lastError: slo.get("lastError"),
+        freeze: slo.flag("suggestFreeze") && exhausted && !active.present(),
+        active: exhausted ? active.get("name") : jsonValue(null),
+        stats: stats(slo,row), rates,
+        policies: [policy("Page","1h","5m",0.02,period,60),policy("Page","6h","30m",0.05,period,360),policy("Ticket","3d","6h",0.1,period,4320)],
+        charts: history(data.rows("buckets"),slo.num("targetPercent"),days),
+        draft: sloDraft(slo), confirm: "Delete SLO \"" + slo.text("name") + "\"?"
+    }).encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { sloBody, budgetHint, freezeBody } from "./fields"
+
+    [test]
+    func objective_and_freeze_requests_use_typed_values_with_source_specific_fields() {
+        draft := readJson(sloList("{}")).get("draft").merge(Json {
+            name: "Availability",
+            probeId: "edge",
+            resourceId: "old",
+            metricKey: "unused"
+        })
+        body := readJson(sloBody(draft.encode())).get("body")
+        assertEq(body.text("probeId"), "edge")
+        assertEq(body.num("targetPercent"), parseNumber(draft.text("target")))
+        assert(!body.get("resourceId").present())
+        assert(!body.get("metricKey").present())
+
+        assert(readJson(sloBody(draft.set("target", "100").encode())).text("error") != "")
+        assertEq(budgetHint(draft.set("target", "").encode()), "")
+
+        unbounded := readJson(freezeBody(Json { duration: "none", reason: " " }.encode())).get("body")
+        assert(unbounded.equivalent(Json { durationHours: jsonValue(null) }))
+        timed := readJson(freezeBody(Json { duration: "24", reason: " Holiday " }.encode())).get("body")
+        assert(timed.equivalent(Json { durationHours: 24, reason: "Holiday" }))
+        assert(readJson(freezeBody(Json { duration: "bad", reason: "" }.encode())).text("error") != "")
+    }
+}

@@ -1,0 +1,62 @@
+import { jsonValue, readJson } from "std/json"
+import { orgRequest } from "../organization"
+import { getInventory, ReadinessHost } from "./model"
+
+export func Settings(host: ReadinessHost, changed: () => void) {
+    var owner = ""
+    var data = jsonValue(null)
+    var issue = ""
+    var saving = false
+    scope := host.scope
+    if owner != scope {
+        owner = scope
+        data = jsonValue(null)
+        issue = ""
+        saving = false
+        spawn (() => {
+            response := getInventory(host,"/settings")
+            if owner != scope { return }
+            if response.text("error") != "" { issue = response.text("error"); return }
+            data = response
+        })()
+    }
+    save := (patch: Json) => {
+        if !host.configure || saving || !data.present() || owner != scope { return }
+        saving = true
+        issue = ""
+        spawn (() => {
+            response := readJson(orgRequest(host.org,host.token,"PUT","/crypto/settings",patch.encode()))
+            if owner != scope { return }
+            saving = false
+            if response.text("error") != "" { issue = response.text("error"); return }
+            data = data.merge(patch).merge(response)
+            changed()
+        })()
+    }
+    return (
+        <div class="flex flex-col mb-8 shrink-0">
+            <h2 class="mb-2 text-sm font-medium text-on-surface">Settings</h2>
+            {issue != "" ? (<p role="alert" class="mb-2 text-xs text-danger whitespace-normal">{issue}</p>) : null}
+            {!data.present() && issue == "" ? (<p role="status" class="text-sm text-on-surface-faint">Loading…</p>) : null}
+            {data.present() ? (
+                <div class="flex flex-col gap-3 rounded-xl border border-border p-4">
+                    <label class="flex items-center gap-2 text-sm text-on-surface-secondary">
+                        <input id="readiness-enabled" ariaLabel="Probe endpoints" class="size-[13px]" type="checkbox" checked={data.flag("probingEnabled")}
+                            disabled={saving} onChange={(value: bool) => { save(Json { probingEnabled: value }) }} />
+                        <span>Probe endpoints</span>
+                    </label>
+                    <label class="flex flex-wrap items-center gap-2 text-sm text-on-surface-secondary">
+                        <span>New RSA or elliptic-curve cryptography in a review is</span>
+                        <select id="readiness-severity" ariaLabel="New RSA or elliptic-curve cryptography in a review is"
+                            class="h-[26px] w-[106px] rounded-lg border border-border bg-surface-raised px-2 py-1 text-xs text-on-surface-secondary"
+                            value={data.text("defaultNewClassicalSeverity")} disabled={saving} onChange={(value: string) => { save(Json { defaultNewClassicalSeverity: value }) }}>
+                            <option value="note">Note</option>
+                            <option value="should-fix">Should fix</option>
+                            <option value="must-fix">Must fix</option>
+                        </select>
+                    </label>
+                </div>
+            ) : null}
+        </div>
+    )
+}

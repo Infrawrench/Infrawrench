@@ -1,0 +1,106 @@
+import { dateLabel } from "../../records"
+import { encodeUrlComponent } from "std/url"
+import { copyText } from "std/app"
+import { join } from "std/str"
+import { primary, secondary } from "../styles"
+import { optionLabel } from "./rules"
+import { deliveriesPath } from "./eventModel"
+
+// Receiver documentation displayed as plain text. A secret is never
+// inserted into the example or saved in a form draft.
+func verificationExample() string {
+    return join([
+        "import { createHmac, timingSafeEqual } from \"node:crypto\";",
+        "",
+        "// Use the request body exactly as received, before JSON.parse.",
+        "export function verifyInfrawrench(rawBody, header, secret) {",
+        "  const parts = header.split(\",\").map((p) => p.split(\"=\"));",
+        "  const t = Number(parts.find(([k]) => k === \"t\")?.[1]);",
+        "  const sigs = parts.filter(([k]) => k === \"v1\").map(([, v]) => v);",
+        "  if (!t || Math.abs(Date.now() / 1000 - t) > 300) return false;",
+        "  const expected = createHmac(\"sha256\", secret).update(t + \".\").update(rawBody).digest();",
+        "  return sigs.some((s) => {",
+        "    const got = Buffer.from(s, \"hex\");",
+        "    return got.length === expected.length && timingSafeEqual(got, expected);",
+        "  });",
+        "}"
+    ],"\n")
+}
+
+export func SigningSecret(secret: string, done: () => void) {
+    var copied = false
+    var failed = false
+    var expanded = false
+    return (
+        <div class="flex flex-col gap-3 border border-warning/40 bg-warning/5 rounded-xl p-4">
+            <p class="text-sm font-medium text-on-surface-secondary whitespace-normal">Copy the signing secret now. It is not shown again; reroll it if it is lost.</p>
+            <div class="flex gap-2 items-center">
+                <input id="subscription-secret" ariaLabel="Signing secret" value={secret} readOnly selectOnFocus={true} autoComplete="off"
+                    class="flex-1 min-w-0 font-mono text-xs bg-surface-overlay px-2 py-1 rounded" />
+                <button class={secondary()} onClick={() => { copied = copyText(secret); failed = !copied }}>{copied ? "Copied" : "Copy"}</button>
+            </div>
+            {failed ? <p role="alert" class="text-xs text-danger">Unable to copy the signing secret.</p> : null}
+            <button class="self-start text-xs text-on-surface-muted" ariaExpanded={expanded} onClick={() => { expanded = !expanded }}>How to verify a request</button>
+            {expanded ? (
+                <div class="flex flex-col gap-2 text-xs text-on-surface-muted">
+                    <p class="whitespace-normal">Each request carries an Infrawrench-Signature header with a Unix timestamp t and one or more v1 signatures. Recompute HMAC-SHA256 of the timestamp, a dot and the raw body with this secret, and compare it with each v1. During the 24 hours after a reroll there are two v1 values; accept either.</p>
+                    <div class="overflow-x-auto bg-surface-overlay rounded p-2"><code class="font-mono whitespace-pre">{verificationExample()}</code></div>
+                </div>
+            ) : null}
+            <button class={primary() + " self-start"} onClick={done}>I have stored it</button>
+        </div>
+    )
+}
+
+func EventAttempts(row: Json) {
+    return (
+        <div class="mt-2 flex flex-col gap-2 text-on-surface-muted">
+            {row.rows("attempts").map((attempt) => (
+                <span class="whitespace-normal">{dateLabel(attempt.text("at"),"instant") + " · " + (attempt.text("status") == "" ? "-" : attempt.text("status")) + " · " + attempt.text("durationMs") + " ms" + (attempt.text("error") == "" ? "" : " · " + attempt.text("error"))}</span>
+            ))}
+            {row.text("responseExcerpt") != "" ? <p class="whitespace-pre-wrap break-all bg-surface-overlay rounded p-2">{row.text("responseExcerpt")}</p> : null}
+            <div class="overflow-x-auto bg-surface-overlay rounded p-2"><code class="font-mono whitespace-pre">{row.get("payload").pretty()}</code></div>
+        </div>
+    )
+}
+
+func eventState(state: string) string {
+    return optionLabel(["pending|Pending","retrying|Retrying","succeeded|Delivered","dead|Failed","skipped|Skipped"],state)
+}
+
+export func EventHistory(id: string, history: Json, busy: bool, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    var open = ""
+    rows := history.rows("deliveries")
+    return (
+        <div class="flex flex-col gap-2 pt-3 border-t border-border/50">
+            <div class="flex items-center justify-between">
+                <h4 class="text-xs font-semibold text-on-surface-tertiary">Recent deliveries</h4>
+                <button class="text-xs text-info hover:text-info-strong" ariaLabel="Refresh deliveries" disabled={busy}
+                    onClick={() => { onAction("GET",deliveriesPath(id),"",id) }}>Refresh</button>
+            </div>
+            {history.text("error") != "" ? <p role="alert" class="text-xs text-danger whitespace-normal">{history.text("error")}</p>
+                : rows.length == 0 ? <p class="text-xs text-on-surface-faint">Nothing sent yet. Use Send test event to try the destination.</p> : null}
+            {rows.map((row) => (
+                <div class="px-3 py-2 flex flex-col text-xs border-b border-border/50">
+                    <div class="flex gap-2 items-center justify-between">
+                        <button class="flex flex-wrap items-center text-left gap-2 text-on-surface-faint flex-1 min-w-0" ariaExpanded={open == row.text("id")}
+                            ariaLabel={"Show delivery " + row.text("id")} onClick={() => { open = open == row.text("id") ? "" : row.text("id") }}>
+                            <span class={row.text("state") == "succeeded" ? "font-medium text-success" : row.text("state") == "dead" ? "font-medium text-danger" : row.text("state") == "retrying" ? "font-medium text-warning" : "font-medium text-on-surface-muted"}>{eventState(row.text("state"))}</span>
+                            <code class="text-on-surface-secondary">{row.text("eventType")}</code>
+                            {row.flag("test") ? <span>test</span> : null}
+                            <span>{dateLabel(row.text("createdAt"),"instant")}</span>
+                            {row.text("responseStatus") != "" ? <span>{"HTTP " + row.text("responseStatus")}</span> : null}
+                            <span>{row.text("attemptCount") + " attempt(s)"}</span>
+                        </button>
+                        <button class={secondary()} disabled={busy || row.text("id") == ""} onClick={() => {
+                            onAction("POST","/event-subscriptions/deliveries/" + encodeUrlComponent(row.text("id")) + "/redeliver","",id)
+                        }}>Redeliver</button>
+                    </div>
+                    {row.text("error") != "" ? <p class="mt-1 text-danger whitespace-normal">{row.text("error")}</p> : null}
+                    {row.text("nextAttemptAt") != "" ? <p class="mt-1 text-on-surface-faint">{"Next attempt " + dateLabel(row.text("nextAttemptAt"),"instant")}</p> : null}
+                    {open == row.text("id") ? <EventAttempts row={row} /> : null}
+                </div>
+            ))}
+        </div>
+    )
+}

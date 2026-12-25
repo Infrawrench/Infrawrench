@@ -1,0 +1,804 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, stripPrefix } from "std/str"
+import { fixed } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { includes, sorted, compareText } from "std/collections"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { cloudUiBase } from "./api"
+import {
+    accessKey, capacityKey, connectivityKey, namespaceIdsKey,
+    regionsKey, replicasKey, searchAttributesKey,
+    permissionName, searchAttributeTypeName, stateName
+} from "./mappers"
+import { metricsWindowMs } from "./metrics"
+
+func kvItem(key: string, val: Json, copyable: bool) Json {
+    var text = ""
+    if val.kind() == "boolean" {
+        text = val.asBool() ? "Yes" : "No"
+    } else if val.present() {
+        text = val.asText()
+    }
+    if text == "" { return jsonValue(null) }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvNode(pairs: Json[]) Json {
+    var items: Json[] = []
+    for p in pairs {
+        if p.present() && p.kind() == "object" {
+            items.push(p)
+        }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json { kind: "action", label, action: Json { "type": "open-url", url } }
+}
+
+func parseStash(raw: string, fallback: Json) Json {
+    if raw == "" { return fallback }
+    parsed := readJson(raw)
+    if !parsed.present() || parsed.kind() == "null" { return fallback }
+    return parsed
+}
+
+export func stateStatus(state: string) string {
+    if state == "active" || state == "fulfilled" || state == "ok" { return "healthy" }
+    if includes(["activating", "updating", "deleting", "adding", "removing"], state) { return "provisioning" }
+    if includes(["activation failed", "update failed", "delete failed", "failed", "error internal", "error user configuration"], state) {
+        return "error"
+    }
+    if includes(["suspended", "expired", "deleted"], state) { return "degraded" }
+    return "unknown"
+}
+
+func renderAccount(r: Json) Json {
+    f := r.get("fields")
+    regions := parseStash(r.get("resolvedOutputs").text(regionsKey()), jsonValue([])).list()
+    var sections: Json[] = [
+        sectionNode("Account", [
+            kvNode([
+                kvItem("Account ID", f.get("accountId"), true),
+                kvItem("State", f.get("state"), false),
+                kvItem("API key identity", f.get("identity"), false),
+                kvItem("Key role", f.get("identityRole"), false),
+                kvItem("Namespaces", f.get("namespaceCount"), false),
+                kvItem("Legacy metrics endpoint", f.get("metricsUri"), true)
+            ]),
+            mutedNode("Costs come from Temporal Cloud billing reports, which need the Owner or Finance Admin role. With any other role, the last 90 days are estimated from usage at this account's rates (editable).")
+        ])
+    ]
+    if regions.length > 0 {
+        var rows: Json[] = []
+        for x in regions {
+            rows.push(Json {
+                cells: Json {
+                    id: x.text("id"),
+                    provider: stripPrefix(x.text("cloudProvider"), "CLOUD_PROVIDER_"),
+                    location: x.text("location")
+                }
+            })
+        }
+        sections.push(sectionNode("Regions", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "id", label: "Region", width: "wide" },
+                    Json { key: "provider", label: "Cloud" },
+                    Json { key: "location", label: "Location" }
+                ],
+                rows
+            }
+        ]))
+    }
+    st := f.text("state") != "" ? f.text("state") : "active"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Temporal Cloud account",
+        status: Json { kind: "status-dot", status: stateStatus(st), label: "Account" },
+        sections,
+        headerActions: [
+            openUrlAction("Open in Temporal Cloud", cloudUiBase() + "/namespaces"),
+            openUrlAction("Usage and billing", cloudUiBase() + "/billing")
+        ]
+    }
+}
+
+func splitRegions(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func namespaceActions(r: Json) Json[] {
+    f := r.get("fields")
+    id := r.text("externalId")
+    idParts := split(id, ".")
+    name := f.text("name") != "" ? f.text("name") : (idParts.length > 0 && idParts[0] != "" ? idParts[0] : id)
+    regions := splitRegions(f.text("regions"))
+    active := f.text("region") != "" ? f.text("region") : (regions.length > 0 ? regions[0] : "")
+    outputs := r.get("resolvedOutputs")
+    attributes := parseStash(outputs.text(searchAttributesKey()), Json {})
+    allRegions := parseStash(outputs.text(regionsKey()), jsonValue([])).list()
+    ruleOptions := parseStash(outputs.text("__ruleOptions__"), jsonValue([])).list()
+    attachedRules := parseStash(outputs.text(connectivityKey()), jsonValue([]))
+
+    var actions: Json[] = [
+        openUrlAction("Open in Temporal Cloud", cloudUiBase() + "/namespaces/" + encodeUrlComponent(id)),
+        Json {
+            kind: "action",
+            label: "Add search attribute",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "add-search-attribute",
+                title: "Add custom search attribute",
+                description: "Custom search attributes filter workflows in visibility queries. They cannot be removed once added, only renamed. Limits per namespace: 40 Keyword, 20 each of Int, Double, Bool and Datetime, 5 each of Text and KeywordList.",
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "CustomerId",
+                        description: "Up to 64 characters: letters, digits, spaces and . , : - _ / @"
+                    },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "SEARCH_ATTRIBUTE_TYPE_KEYWORD",
+                        options: [
+                            Json { id: "SEARCH_ATTRIBUTE_TYPE_KEYWORD", label: "Keyword" },
+                            Json { id: "SEARCH_ATTRIBUTE_TYPE_TEXT", label: "Text" },
+                            Json { id: "SEARCH_ATTRIBUTE_TYPE_INT", label: "Int" },
+                            Json { id: "SEARCH_ATTRIBUTE_TYPE_DOUBLE", label: "Double" },
+                            Json { id: "SEARCH_ATTRIBUTE_TYPE_BOOL", label: "Bool" },
+                            Json { id: "SEARCH_ATTRIBUTE_TYPE_DATETIME", label: "Datetime" },
+                            Json { id: "SEARCH_ATTRIBUTE_TYPE_KEYWORD_LIST", label: "KeywordList" }
+                        ]
+                    }
+                ],
+                submitLabel: "Add"
+            }
+        }
+    ]
+
+    attrKeys := sorted(attributes.keys(), compareText)
+    if attrKeys.length > 0 {
+        var existingOpts: Json[] = []
+        for n in attrKeys {
+            existingOpts.push(Json { id: n, label: n + " (" + searchAttributeTypeName(attributes.text(n)) + ")" })
+        }
+        actions.push(Json {
+            kind: "action",
+            label: "Rename search attribute",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "rename-search-attribute",
+                title: "Rename custom search attribute",
+                description: "Workflows keep their values; queries and code that use the old name must switch to the new one.",
+                fields: [
+                    Json {
+                        key: "existing",
+                        label: "Search attribute",
+                        kind: "select",
+                        required: true,
+                        options: existingOpts
+                    },
+                    Json { key: "newName", label: "New name", kind: "text", required: true }
+                ],
+                submitLabel: "Rename"
+            }
+        })
+    }
+
+    if regions.length > 1 {
+        var replicaOpts: Json[] = []
+        for reg in regions {
+            if reg != active {
+                replicaOpts.push(Json { id: reg, label: reg })
+            }
+        }
+        actions.push(Json {
+            kind: "action",
+            label: "Fail over",
+            variant: "danger",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "failover",
+                title: "Fail over namespace",
+                description: "Moves the active region of " + id + " from " + active + " to the replica you pick. Clients reconnect to the new active region; in-flight work continues from replicated state, and anything not yet replicated may be delayed. Type the namespace name to confirm.",
+                descriptionVariant: "error",
+                danger: true,
+                fields: [
+                    Json {
+                        key: "region",
+                        label: "New active region",
+                        kind: "select",
+                        required: true,
+                        options: replicaOpts
+                    },
+                    Json {
+                        key: "confirm",
+                        label: "Type \"" + name + "\" to confirm",
+                        kind: "text",
+                        required: true
+                    }
+                ],
+                submitLabel: "Fail over"
+            }
+        })
+        actions.push(Json {
+            kind: "action",
+            label: "Remove replica",
+            variant: "danger",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "remove-region",
+                title: "Remove replica region",
+                description: "Stops replicating the namespace to a passive region. The namespace loses high availability until a replica is added again.",
+                descriptionVariant: "error",
+                danger: true,
+                fields: [
+                    Json {
+                        key: "region",
+                        label: "Replica",
+                        kind: "select",
+                        required: true,
+                        options: replicaOpts
+                    }
+                ],
+                submitLabel: "Remove"
+            }
+        })
+    } else if allRegions.length > 0 {
+        var pickerRegions: Json[] = []
+        for x in allRegions {
+            xid := x.text("id")
+            if xid != "" && !includes(regions, xid) {
+                loc := x.text("location") != "" ? x.text("location") : xid
+                pickerRegions.push(Json {
+                    id: xid,
+                    label: loc + " (" + xid + ")",
+                    location: stripPrefix(x.text("cloudProvider"), "CLOUD_PROVIDER_")
+                })
+            }
+        }
+        actions.push(Json {
+            kind: "action",
+            label: "Add replica region",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "add-region",
+                title: "Add a replica region",
+                description: "Replicates the namespace to a second region for high availability, so it can fail over. Replication is billed: actions and storage are charged for the replica too.",
+                fields: [
+                    Json {
+                        key: "region",
+                        label: "Replica region",
+                        kind: "region-picker",
+                        required: true,
+                        regions: pickerRegions
+                    }
+                ],
+                submitLabel: "Add replica"
+            }
+        })
+    }
+
+    if ruleOptions.length > 0 {
+        var policies: Json[] = []
+        for o in ruleOptions {
+            policies.push(Json { id: o.text("id"), label: o.text("label") })
+        }
+        actions.push(Json {
+            kind: "action",
+            label: "Connectivity rules",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "set-connectivity-rules",
+                title: "Connectivity rules",
+                description: "Which connectivity rules apply to this namespace. With none, the namespace is reachable over the public internet. Clients on a connection no attached rule allows are refused.",
+                fields: [
+                    Json {
+                        key: "rules",
+                        label: "Rules",
+                        kind: "policy-picker",
+                        required: false,
+                        defaultValue: attachedRules.encode(),
+                        policies
+                    }
+                ],
+                submitLabel: "Save"
+            }
+        })
+    }
+
+    return actions
+}
+
+func renderNamespace(r: Json) Json {
+    f := r.get("fields")
+    state := f.text("state")
+    outputs := r.get("resolvedOutputs")
+    attributes := parseStash(outputs.text(searchAttributesKey()), Json {})
+    replicas := parseStash(outputs.text(replicasKey()), jsonValue([])).list()
+    capacity := parseStash(outputs.text(capacityKey()), jsonValue(null))
+
+    retVal := f.get("retentionDays")
+    retText := retVal.present() ? retVal.asText() + " days" : ""
+
+    var regChildren: Json[] = [
+        kvNode([
+            kvItem("Active region", f.get("region"), false),
+            kvItem("High availability", f.get("multiRegion"), false)
+        ])
+    ]
+    if replicas.length > 0 {
+        var repRows: Json[] = []
+        for x in replicas {
+            reg := x.text("region")
+            isPrimary := x.flag("isPrimary") || reg == f.text("region")
+            repRows.push(Json {
+                cells: Json {
+                    region: reg,
+                    role: isPrimary ? "Active" : "Replica",
+                    state: stateName(x.text("state"))
+                }
+            })
+        }
+        regChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "region", label: "Region", width: "wide" },
+                Json { key: "role", label: "Role" },
+                Json { key: "state", label: "State" }
+            ],
+            rows: repRows
+        })
+    }
+
+    apsStats := capacity.get("stats").get("aps")
+    meanVal := apsStats.get("mean")
+    p90Val := apsStats.get("p90")
+    p99Val := apsStats.get("p99")
+    var validTru: string[] = []
+    for tv in capacity.get("modeOptions").get("provisioned").rows("validTruValues") {
+        validTru.push(tv.asText())
+    }
+
+    attrKeys := sorted(attributes.keys(), compareText)
+    var saChildren: Json[] = []
+    if attrKeys.length > 0 {
+        var saRows: Json[] = []
+        for n in attrKeys {
+            saRows.push(Json {
+                cells: Json { name: n, "type": searchAttributeTypeName(attributes.text(n)) }
+            })
+        }
+        saChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Name", width: "wide" },
+                Json { key: "type", label: "Type" }
+            ],
+            rows: saRows
+        })
+    } else {
+        saChildren.push(mutedNode("No custom search attributes. Add one with the button above."))
+    }
+
+    sections := [
+        sectionNode("Namespace", [
+            kvNode([
+                kvItem("Namespace ID", f.get("namespaceId"), true),
+                kvItem("Description", f.get("description"), false),
+                kvItem("State", jsonValue(state), false),
+                kvItem("Retention", jsonValue(retText), false),
+                kvItem("Delete protection", f.get("deleteProtection"), false),
+                kvItem("Tags", f.get("tags"), false),
+                kvItem("Project", f.get("projectId"), false),
+                kvItem("Created", f.get("createdAt"), false),
+                kvItem("Modified", f.get("modifiedAt"), false)
+            ])
+        ]),
+        sectionNode("Connect", [
+            kvNode([
+                kvItem("gRPC endpoint (API key)", f.get("grpcAddress"), true),
+                kvItem("gRPC endpoint (mTLS)", f.get("mtlsGrpcAddress"), true),
+                kvItem("Web UI", f.get("webAddress"), true),
+                kvItem("API key authentication", f.get("apiKeyAuth"), false),
+                kvItem("mTLS authentication", f.get("mtlsAuth"), false),
+                kvItem("Codec server", f.get("codecServerEndpoint"), false)
+            ])
+        ]),
+        sectionNode("Regions", regChildren),
+        sectionNode("Capacity", [
+            kvNode([
+                kvItem("Capacity mode", f.get("capacityMode"), false),
+                kvItem("Actions per second limit", f.get("apsLimit"), false),
+                kvItem("Average actions/s (7 days)", meanVal.kind() == "number" ? jsonValue(fixed(meanVal.asNum(), 2)) : jsonValue(""), false),
+                kvItem("p90 actions/s (7 days)", p90Val.kind() == "number" ? jsonValue(fixed(p90Val.asNum(), 2)) : jsonValue(""), false),
+                kvItem("p99 actions/s (7 days)", p99Val.kind() == "number" ? jsonValue(fixed(p99Val.asNum(), 2)) : jsonValue(""), false),
+                kvItem("Provisioned capacity options", jsonValue(join(validTru, ", ")), false)
+            ])
+        ]),
+        sectionNode("Custom search attributes", saChildren),
+        sectionNode("Metrics", [
+            mutedNode("Metrics come from the Temporal Cloud OpenMetrics endpoint, which reports only the latest minute; history builds up while the namespace is pinned to a dashboard. Schedule-to-start latency is not published, so backlog, tasks with no poller and schedule start delay stand in for it.")
+        ])
+    ]
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Namespace", f.text("region")]),
+        status: Json { kind: "status-dot", status: stateStatus(state), label: state != "" ? state : "Namespace" },
+        sections,
+        headerActions: namespaceActions(r)
+    }
+}
+
+func accessActions(r: Json) Json[] {
+    namespaces := parseStash(r.get("resolvedOutputs").text(namespaceIdsKey()), jsonValue([])).list()
+    if namespaces.length == 0 { return [] }
+    var nsOpts: Json[] = []
+    for n in namespaces {
+        s := n.asText()
+        if s != "" { nsOpts.push(Json { id: s, label: s }) }
+    }
+    return [
+        Json {
+            kind: "action",
+            label: "Namespace access",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "set-namespace-access",
+                title: "Set namespace access",
+                description: "Grant, change or remove this identity's permission on one namespace. Admins and owners already have access to every namespace.",
+                fields: [
+                    Json { key: "namespace", label: "Namespace", kind: "select", required: true, options: nsOpts },
+                    Json {
+                        key: "permission",
+                        label: "Permission",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "read",
+                        options: [
+                            Json { id: "read", label: "Read" },
+                            Json { id: "write", label: "Write" },
+                            Json { id: "admin", label: "Admin" },
+                            Json { id: "none", label: "No access" }
+                        ]
+                    }
+                ],
+                submitLabel: "Save"
+            }
+        }
+    ]
+}
+
+func accessTable(r: Json) Json[] {
+    access := parseStash(r.get("resolvedOutputs").text(accessKey()), Json {})
+    keys := sorted(access.keys(), compareText)
+    if keys.length == 0 { return [mutedNode("No namespace-level permissions.")] }
+    var rows: Json[] = []
+    for ns in keys {
+        rows.push(Json {
+            cells: Json {
+                namespace: ns,
+                permission: permissionName(access.get(ns).text("permission"))
+            }
+        })
+    }
+    return [
+        Json {
+            kind: "table",
+            columns: [
+                Json { key: "namespace", label: "Namespace", width: "wide" },
+                Json { key: "permission", label: "Permission" }
+            ],
+            rows
+        }
+    ]
+}
+
+func renderUser(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["User", f.text("accountRole")]),
+        status: Json { kind: "status-dot", status: stateStatus(f.text("state")), label: f.text("state") },
+        sections: [
+            sectionNode("User", [
+                kvNode([
+                    kvItem("Email", f.get("email"), true),
+                    kvItem("Account role", f.get("accountRole"), false),
+                    kvItem("Custom roles", f.get("customRoles"), false),
+                    kvItem("State", f.get("state"), false),
+                    kvItem("Invited", f.get("invitedAt"), false),
+                    kvItem("Invitation expires", f.get("inviteExpiresAt"), false),
+                    kvItem("Created", f.get("createdAt"), false)
+                ])
+            ]),
+            sectionNode("Namespace access", accessTable(r))
+        ],
+        headerActions: accessActions(r)
+    }
+}
+
+func renderServiceAccount(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Service account", f.text("scope")]),
+        status: Json { kind: "status-dot", status: stateStatus(f.text("state")), label: f.text("state") },
+        sections: [
+            sectionNode("Service account", [
+                kvNode([
+                    kvItem("Name", f.get("name"), false),
+                    kvItem("Description", f.get("description"), false),
+                    kvItem("Scope", f.get("scope"), false),
+                    kvItem("Scoped namespace", f.get("scopedNamespace"), false),
+                    kvItem("Account role", f.get("accountRole"), false),
+                    kvItem("State", f.get("state"), false),
+                    kvItem("Created", f.get("createdAt"), false)
+                ]),
+                mutedNode("Create API keys for a service account in Temporal Cloud; each key's secret is shown once.")
+            ]),
+            sectionNode("Namespace access", accessTable(r))
+        ],
+        headerActions: accessActions(r)
+    }
+}
+
+func renderApiKey(r: Json) Json {
+    f := r.get("fields")
+    disabled := f.flag("disabled")
+    actionNode := disabled ?
+        Json {
+            kind: "action",
+            label: "Enable",
+            action: Json { "type": "plugin-action", actionId: "enable", successMessage: "Key enabled." }
+        } :
+        Json {
+            kind: "action",
+            label: "Disable",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "disable",
+                confirmMessage: "Disable this API key? Every client using it is refused until you enable it again.",
+                successMessage: "Key disabled."
+            }
+        }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["API key", f.text("ownerType")]),
+        status: Json {
+            kind: "status-dot",
+            status: disabled ? "unknown" : stateStatus(f.text("state")),
+            label: disabled ? "Disabled" : f.text("state")
+        },
+        sections: [
+            sectionNode("API key", [
+                kvNode([
+                    kvItem("Key ID", r.get("externalId"), true),
+                    kvItem("Name", f.get("displayName"), false),
+                    kvItem("Description", f.get("description"), false),
+                    kvItem("Owner", f.get("owner"), false),
+                    kvItem("Owner type", f.get("ownerType"), false),
+                    kvItem("Disabled", f.get("disabled"), false),
+                    kvItem("Expires", f.get("expiresAt"), false),
+                    kvItem("Created", f.get("createdAt"), false)
+                ]),
+                mutedNode("Disabling a key refuses it at once without deleting it; enable it again to restore access. Temporal Cloud never shows the secret again after creation.")
+            ])
+        ],
+        headerActions: [actionNode]
+    }
+}
+
+func renderExportSink(r: Json) Json {
+    f := r.get("fields")
+    enabled := f.flag("enabled")
+    health := f.text("health")
+    bucketLabel := f.text("destination") == "Azure Blob" ? "Container" : "Bucket"
+    toggleAction := enabled ?
+        Json {
+            kind: "action",
+            label: "Disable",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "disable",
+                confirmMessage: "Stop exporting workflow histories to this sink?"
+            }
+        } :
+        Json {
+            kind: "action",
+            label: "Enable",
+            action: Json { "type": "plugin-action", actionId: "enable" }
+        }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Export sink", f.text("destination")]),
+        status: Json {
+            kind: "status-dot",
+            status: !enabled ? "unknown" : (health != "" ? stateStatus(health) : "info"),
+            label: !enabled ? "Disabled" : (health != "" ? health : "Enabled")
+        },
+        sections: [
+            sectionNode("Export sink", [
+                kvNode([
+                    kvItem("Namespace", f.get("namespaceId"), false),
+                    kvItem("Destination", f.get("destination"), false),
+                    kvItem(bucketLabel, f.get("bucketName"), true),
+                    kvItem("Region", f.get("bucketRegion"), false),
+                    kvItem("IAM role", f.get("roleName"), false),
+                    kvItem("AWS account", f.get("awsAccountId"), false),
+                    kvItem("KMS key", f.get("kmsArn"), false),
+                    kvItem("GCP project", f.get("gcpProjectId"), false),
+                    kvItem("Service account", f.get("serviceAccountId"), false),
+                    kvItem("Tenant", f.get("azureTenantId"), false),
+                    kvItem("Subscription", f.get("azureSubscriptionId"), false),
+                    kvItem("Resource group", f.get("azureResourceGroup"), false),
+                    kvItem("Storage account", f.get("azureStorageAccount"), false),
+                    kvItem("Health", jsonValue(health), false),
+                    kvItem("Error", f.get("errorMessage"), false),
+                    kvItem("Last export", f.get("latestExportAt"), false),
+                    kvItem("Last health check", f.get("lastHealthCheckAt"), false)
+                ])
+            ])
+        ],
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Validate access",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "validate",
+                    successMessage: "Temporal Cloud can write to this destination."
+                }
+            },
+            toggleAction
+        ]
+    }
+}
+
+func renderNexusEndpoint(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Nexus endpoint",
+        status: Json { kind: "status-dot", status: stateStatus(f.text("state")), label: f.text("state") },
+        sections: [
+            sectionNode("Nexus endpoint", [
+                kvNode([
+                    kvItem("Endpoint ID", r.get("externalId"), true),
+                    kvItem("Name", f.get("name"), true),
+                    kvItem("Target namespace", f.get("targetNamespace"), false),
+                    kvItem("Target task queue", f.get("taskQueue"), false),
+                    kvItem("Allowed callers", f.get("allowedCallers"), false),
+                    kvItem("Description", f.get("description"), false),
+                    kvItem("Created", f.get("createdAt"), false)
+                ])
+            ])
+        ],
+        headerActions: [openUrlAction("Open in Temporal Cloud", cloudUiBase() + "/nexus")]
+    }
+}
+
+func renderConnectivityRule(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Connectivity rule", f.text("type")]),
+        status: Json { kind: "status-dot", status: stateStatus(f.text("state")), label: f.text("state") },
+        sections: [
+            sectionNode("Connectivity rule", [
+                kvNode([
+                    kvItem("Rule ID", r.get("externalId"), true),
+                    kvItem("Type", f.get("type"), false),
+                    kvItem("Region", f.get("region"), false),
+                    kvItem("Connection ID", f.get("connectionId"), true),
+                    kvItem("Azure Private Endpoint", f.get("azurePeResourceId"), true),
+                    kvItem("GCP project", f.get("gcpProjectId"), false),
+                    kvItem("Stable IPs", f.get("stableIps"), false),
+                    kvItem("Attached to", f.get("namespaces"), false),
+                    kvItem("Created", f.get("createdAt"), false)
+                ]),
+                mutedNode("Attach the rule to namespaces from each namespace's Connectivity rules button.")
+            ])
+        ]
+    }
+}
+
+export func renderTemporalDetail(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var schema = Json {}
+    if rtId == "account" {
+        schema = renderAccount(r)
+    } else if rtId == "namespace" {
+        schema = renderNamespace(r)
+    } else if rtId == "export-sink" {
+        schema = renderExportSink(r)
+    } else if rtId == "user" {
+        schema = renderUser(r)
+    } else if rtId == "service-account" {
+        schema = renderServiceAccount(r)
+    } else if rtId == "api-key" {
+        schema = renderApiKey(r)
+    } else if rtId == "nexus-endpoint" {
+        schema = renderNexusEndpoint(r)
+    } else if rtId == "connectivity-rule" {
+        schema = renderConnectivityRule(r)
+    } else {
+        f := r.get("fields")
+        var items: Json[] = []
+        for k in f.keys() {
+            items.push(kvItem(k, f.get(k), false))
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvNode(items)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, metricsWindowMs())
+}
+
+export func renderTemporalSidebar(r: Json) Json {
+    rtId := r.text("resourceTypeId")
+    f := r.get("fields")
+    label := r.text("displayName") != "" ? r.text("displayName") : r.text("id")
+    var st = "unknown"
+    var stLabel = ""
+
+    if rtId == "namespace" {
+        st = stateStatus(f.text("state"))
+        stLabel = f.text("region") != "" ? f.text("region") : f.text("state")
+    } else if rtId == "export-sink" {
+        if f.flag("enabled") {
+            st = stateStatus(f.text("health"))
+            stLabel = f.text("health") != "" ? f.text("health") : "Enabled"
+        } else {
+            st = "unknown"
+            stLabel = "Disabled"
+        }
+    } else if rtId == "api-key" {
+        if f.flag("disabled") {
+            st = "unknown"
+            stLabel = "Disabled"
+        } else {
+            st = stateStatus(f.text("state"))
+            stLabel = f.text("owner") != "" ? f.text("owner") : "Key"
+        }
+    } else if rtId == "user" || rtId == "service-account" {
+        st = stateStatus(f.text("state"))
+        stLabel = f.text("accountRole") != "" ? f.text("accountRole") : f.text("scope")
+    } else {
+        rawSt := f.text("state")
+        st = stateStatus(rawSt != "" ? rawSt : "active")
+        stLabel = rawSt
+    }
+
+    return Json {
+        id: r.text("id"),
+        label,
+        status: Json { kind: "status-dot", status: st, label: stLabel }
+    }
+}

@@ -1,0 +1,150 @@
+import { stripPrefix, split, trim, join, asciiLower } from "std/str"
+import { jsonValue } from "std/json"
+import { slice, includes, map } from "std/collections"
+import { findMatches } from "std/regex"
+
+func delimiterFor(line: string) string {
+    var best = ","
+    var hits = 0
+    for separator in [",",";","\t","|"] {
+        var count = 0
+        var quoted = false
+        for ch in split(line,"") {
+            if ch == "\"" { quoted = !quoted } else if !quoted && ch == separator { count = count + 1 }
+        }
+        if count > hits { best = separator; hits = count }
+    }
+    return best
+}
+
+// Split physical lines first, keeping a quoted cell open over line boundaries.
+// This avoids materialising an array of every character of a large export.
+export func parseCostCsv(text: string) Json {
+    lines := split(stripPrefix(text,"﻿"),"\n")
+    delimiter := delimiterFor(lines[0])
+    var headers: string[] = []
+    var rows: Json[] = []
+    var cells: string[] = []
+    var value = ""
+    var quoted = false
+    for n, line := range lines {
+        chars := split(line,"")
+        var skip = false
+        var cr = false
+        for i, ch := range chars {
+            if skip { skip = false; continue }
+            if quoted {
+                if ch == "\"" {
+                    if i+1 < chars.length && chars[i+1] == "\"" { value = value + "\""; skip = true } else { quoted = false }
+                } else { value = value + ch }
+            } else if ch == "\"" && value == "" {
+                quoted = true
+            } else if ch == delimiter {
+                cells.push(value); value = ""
+            } else if ch == "\r" {
+                cr = i+1 == chars.length
+                cells.push(value); value = ""
+                if trim(join(cells,"")) != "" {
+                    if headers.length == 0 { headers = map(cells,(s: string) => trim(s)) } else {
+                        for cells.length < headers.length { cells.push("") }
+                        rows.push(jsonValue(slice(cells,0,headers.length)))
+                    }
+                }
+                cells = []
+            } else { value = value + ch }
+        }
+        if cr { continue }
+        if quoted && n+1 < lines.length { value = value + "\n"; continue }
+        cells.push(value); value = ""
+        if trim(join(cells,"")) != "" {
+            if headers.length == 0 { headers = map(cells,(s: string) => trim(s)) } else {
+                for cells.length < headers.length { cells.push("") }
+                rows.push(jsonValue(slice(cells,0,headers.length)))
+            }
+        }
+        cells = []
+    }
+    return Json { headers, rows, delimiter }
+}
+
+export func csvFields() string[] {
+    return ["date","cost","currency","service","account","region","resource","usageQuantity","usageUnit","tags"]
+}
+
+func aliases() Json {
+    return Json {
+        date: "date day usagedate chargeperiodstart billingdate lineitemusagestartdate usagestartdate usagestarttime startdate period invoicedate timestamp",
+        cost: "cost amount billedcost totalcost costinbillingcurrency lineitemunblendedcost unblendedcost pretaxcost spend total charge price costusd amountusd",
+        currency: "currency billingcurrency currencycode lineitemcurrencycode billingcurrencycode",
+        service: "service servicename productname product lineitemproductcode servicedescription metercategory category sku",
+        account: "account accountname accountid subaccountname subaccountid lineitemusageaccountid subscriptionname subscriptionid projectname projectid project",
+        region: "region regionid regionname productregion location resourcelocation",
+        resource: "resource resourceid lineitemresourceid resourcename instanceid instance",
+        usageQuantity: "usagequantity quantity consumedquantity usageamount lineitemusageamount usage units",
+        usageUnit: "usageunit unit consumedunit pricingunit unitofmeasure",
+        tags: "tags labels resourcetags"
+    }
+}
+
+func normalizeHeader(value: string) string {
+    parts := findMatches("[a-z0-9]+","",asciiLower(value)).list()
+    return join(map(parts,(entry: Json) => entry.at(0).asText()),"")
+}
+
+export func csvMapping(headers: string[]) Json {
+    normalized := map(headers,(value: string) => normalizeHeader(value))
+    names := aliases()
+    var mapping = Json { tagColumns: [] }
+    var taken: number[] = []
+    for key in csvFields() {
+        var index = -1
+        for alias in split(names.text(key)," ") {
+            for i, name := range normalized {
+                if name == alias && !includes(taken,i) { index = i; taken.push(i); break }
+            }
+            if index >= 0 { break }
+        }
+        mapping = mapping.set(key,index < 0 ? jsonValue(null) : jsonValue(index))
+    }
+    return mapping
+}
+
+export func focusHeader(headers: string[]) bool {
+    return includes(headers,"ChargePeriodStart") && includes(headers,"BilledCost") && includes(headers,"BillingCurrency")
+}
+
+export func importPlan(headers: string[], currency: string) Json {
+    return Json { format: focusHeader(headers) ? "focus" : "csv", mapping: csvMapping(headers), dateFormat: "auto", currency }
+}
+
+// A different file needs its own header mapping. Date order and currency
+// are the user's choices for this draft, independent of the column layout.
+export func replaceImportFile(headers: string[], current: Json) Json {
+    next := importPlan(headers,current.text("currency"))
+    order := current.text("dateFormat")
+    return order == "" ? next : next.set("dateFormat",order)
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq, assertJsonEq } from "std/testing"
+
+    [test]
+    func replacing_import_file_redetects_columns_and_format_while_retaining_draft_choices() {
+        initial := importPlan(["Date", "Cost", "Team"], "gbp").set("dateFormat", "dmy")
+        draft := initial.set("mapping", initial.get("mapping").set("tagColumns", [2]))
+        replacement := replaceImportFile(["Cost", "Date"], draft)
+
+        assertJsonEq(replacement.get("mapping"), csvMapping(["Cost", "Date"]))
+        assertEq(replacement.text("dateFormat"), "dmy")
+        assertEq(replacement.text("currency"), "gbp")
+        assertEq(replacement.text("format"), "csv")
+
+        focus := replaceImportFile(["ChargePeriodStart", "BilledCost", "BillingCurrency"], replacement)
+        assertEq(focus.text("format"), "focus")
+
+        reopened := replaceImportFile(["Date", "Cost"], Json { currency: "" })
+        assertEq(reopened.text("currency"), "")
+        assertEq(reopened.text("dateFormat"), "auto")
+    }
+}

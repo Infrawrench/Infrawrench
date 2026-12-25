@@ -1,0 +1,1228 @@
+import { jsonValue, readJson } from "std/json"
+import { Bytes, utf8, fromBase64, concatBytes } from "std/bytes"
+import { trim, split, join, len, substring, toLower } from "std/str"
+import { floor, ceil, round, min, max, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, sleep, isoMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, compareText, slice } from "std/collections"
+import { fetchOnce } from "std/host"
+import {
+    appendQuery, pathEncode, externalIdOf,
+    requireListPage, listPageError, listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import {
+    fetchSpeechmaticsCostData, normalizeMode, normalizeOperatingPoint
+} from "./cost_data"
+import {
+    discoveryStashKey, usageStashKey, meliaModel, multilingualLanguage,
+    defaultTtsVoice, maxAudioBytes, usageWindowDays,
+    ttsVoices, modelOptions, fallbackLanguages, formatDuration,
+    condenseDiscovery, renderSpeechmaticsDetail, renderSpeechmaticsSidebar
+} from "./render"
+
+func vendorName() string { return "Speechmatics" }
+func managementBaseUrl() string { return "https://mp.speechmatics.com/v1" }
+func ttsBaseUrl() string { return "https://preview.tts.speechmatics.com" }
+func accountType() string { return "account" }
+func accountIdVal() string { return "default" }
+func jobPageSize() number { return 100 }
+func maxJobPages() number { return 100 }
+func syncWaitSeconds() number { return 60 }
+func totalTimeoutMs() number { return 120000 }
+func pollIntervalMs() number { return 3000 }
+func dayMs() number { return 86400000 }
+
+func validRegions() string[] { return ["eu1", "us1", "au1"] }
+func terminalStatuses() string[] { return ["done", "rejected", "deleted", "expired"] }
+
+func apiKeyProducts() Json[] {
+    return [
+        Json { id: "batch", label: "Batch transcription" },
+        Json { id: "rt", label: "Realtime transcription" },
+        Json { id: "tts", label: "Text to speech" }
+    ]
+}
+
+func isoDate(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : iso
+}
+
+func roundFixed(val: number, digits: number) number {
+    parsed := readJson(fixed(val, digits))
+    return parsed.kind() == "number" ? parsed.asNum() : val
+}
+
+func extensionForMime(mimeType: string) string {
+    parts := split(mimeType, ";")
+    base := parts.length > 0 ? toLower(trim(parts[0])) : ""
+    if base == "audio/wav" || base == "audio/x-wav" || base == "audio/wave" { return "wav" }
+    if base == "audio/mpeg" || base == "audio/mp3" { return "mp3" }
+    if base == "audio/aac" { return "aac" }
+    if base == "audio/ogg" || base == "audio/webm" { return "ogg" }
+    if base == "audio/flac" || base == "audio/x-flac" { return "flac" }
+    if base == "audio/amr" { return "amr" }
+    if base == "audio/mp4" || base == "audio/x-m4a" { return "m4a" }
+    if base == "video/mp4" { return "mp4" }
+    return "audio"
+}
+
+func buildJobMultipart(boundary: string, configJson: string, audio: Bytes, fileName: string, mimeType: string) Bytes {
+    head := utf8(
+        "--" + boundary + "\r\n" +
+        "Content-Disposition: form-data; name=\"config\"\r\n" +
+        "Content-Type: application/json\r\n\r\n" +
+        configJson + "\r\n" +
+        "--" + boundary + "\r\n" +
+        "Content-Disposition: form-data; name=\"data_file\"; filename=\"" + fileName + "\"\r\n" +
+        "Content-Type: " + mimeType + "\r\n\r\n"
+    )
+    tail := utf8("\r\n--" + boundary + "--\r\n")
+    return concatBytes([head, audio, tail])
+}
+
+func detectLanguage(transcript: Json) string {
+    ident := transcript.get("metadata").get("language_identification")
+    if ident.kind() == "object" && ident.text("error") == "" {
+        totals := dict<number>()
+        var langOrder: string[] = []
+        for seg in ident.rows("results") {
+            alts := seg.rows("alternatives")
+            if alts.length == 0 { continue }
+            top := alts[0]
+            lang := top.text("language")
+            if lang == "" { continue }
+            confVal := top.get("confidence")
+            score := confVal.kind() == "number" ? confVal.asNum() : 1
+            if !totals.has(lang) { langOrder.push(lang) }
+            totals.put(lang, totals.getOr(lang, 0) + score)
+        }
+        var best = ""
+        var bestScore = -1
+        for lang in langOrder {
+            sc := totals.getOr(lang, 0)
+            if sc > bestScore {
+                bestScore = sc
+                best = lang
+            }
+        }
+        if best != "" { return best }
+    }
+
+    var unanimous = ""
+    var seenAny = false
+    for item in transcript.rows("results") {
+        if item.text("type") != "word" { continue }
+        alts := item.rows("alternatives")
+        if alts.length == 0 { continue }
+        lang := alts[0].text("language")
+        if lang == "" { continue }
+        if !seenAny {
+            unanimous = lang
+            seenAny = true
+        } else if unanimous != lang {
+            return ""
+        }
+    }
+    return unanimous
+}
+
+func extractWords(transcript: Json) Json {
+    var words: Json[] = []
+    var confidenceSum = 0
+    var confidenceCount = 0
+
+    for item in transcript.rows("results") {
+        if item.text("type") != "word" { continue }
+        alts := item.rows("alternatives")
+        if alts.length == 0 { continue }
+        alt := alts[0]
+        content := alt.text("content")
+        if content == "" { continue }
+        var word = Json { text: content }
+        if item.get("start_time").kind() == "number" {
+            word = word.set("start", item.get("start_time"))
+        }
+        if item.get("end_time").kind() == "number" {
+            word = word.set("end", item.get("end_time"))
+        }
+        speaker := alt.text("speaker") != "" ? alt.text("speaker") : item.text("channel")
+        if speaker != "" {
+            word = word.set("speaker", jsonValue(speaker))
+        }
+        words.push(word)
+        if alt.get("confidence").kind() == "number" {
+            confidenceSum = confidenceSum + alt.num("confidence")
+            confidenceCount = confidenceCount + 1
+        }
+    }
+
+    var out = Json { words }
+    if confidenceCount > 0 {
+        out = out.set("confidence", jsonValue(roundFixed(confidenceSum / confidenceCount, 4)))
+    }
+    return out
+}
+
+func isTtsVoice(voiceId: string) bool {
+    for v in ttsVoices() {
+        if v.text("id") == voiceId { return true }
+    }
+    return false
+}
+
+func isApiKeyProduct(prod: string) bool {
+    for p in apiKeyProducts() {
+        if p.text("id") == prod { return true }
+    }
+    return false
+}
+
+func formatIntWithCommas(n: number) string {
+    s := "" + round(n)
+    total := len(s)
+    if total <= 3 { return s }
+    var out = ""
+    var i = 0
+    for i < total {
+        if i > 0 && (total - i) % 3 == 0 {
+            out = out + ","
+        }
+        out = out + substring(s, i, i + 1)
+        i = i + 1
+    }
+    return out
+}
+
+export func createSpeechmaticsClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    rawRegion := credentials.text("region") != "" ? credentials.text("region") : "eu1"
+    region := toLower(trim(rawRegion))
+    if !includes(validRegions(), region) {
+        return null
+    }
+    managementToken := credentials.text("managementToken")
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+
+    baseUrl := "https://" + region + ".asr.api.speechmatics.com/v2"
+    discoveryUrl := "https://" + region + ".asr.api.speechmatics.com/v1/discovery/features"
+
+    batchFetch := (method: string, path: string, body: Json, responseAs: string) => {
+        encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+        acceptHeader := responseAs == "text" ? "text/plain" : "application/json"
+        return typedRestRequest(Json {
+            vendor: vendorName(),
+            url: baseUrl + path,
+            errorPath: path,
+            method,
+            headers: Json {
+                Authorization: "Bearer " + apiKey,
+                Accept: acceptHeader
+            },
+            body: encodedBody,
+            caCert,
+            contentType: "with-body",
+            responseAs
+        }, http)
+    }
+
+    managementFetch := (method: string, path: string, body: Json) => {
+        if managementToken == "" {
+            return Json {
+                ok: false,
+                status: 0,
+                error: "Speechmatics plugin: this resource needs a management token. Add one to the account (Portal › Manage workspace › Management tokens)."
+            }
+        }
+        encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+        return typedRestRequest(Json {
+            vendor: vendorName() + " Management",
+            url: managementBaseUrl() + path,
+            errorPath: path,
+            method,
+            headers: Json {
+                Authorization: "Bearer " + managementToken,
+                Accept: "application/json"
+            },
+            body: encodedBody,
+            caCert,
+            contentType: "with-body",
+            responseAs: "json"
+        }, http)
+    }
+
+    jobTranscriptUrl := (jobId: string) => {
+        return baseUrl + "/jobs/" + pathEncode(jobId) + "/transcript?format=txt"
+    }
+
+    fetchDiscoverySafe := () => {
+        res := typedRestRequest(Json {
+            vendor: vendorName(),
+            url: discoveryUrl,
+            errorPath: "/v1/discovery/features",
+            method: "GET",
+            headers: Json { Accept: "application/json" },
+            caCert,
+            contentType: "with-body",
+            responseAs: "json"
+        }, http)
+        if !res.flag("ok") || res.get("body").kind() != "object" {
+            return Json { languages: fallbackLanguages(), models: modelOptions() }
+        }
+        return condenseDiscovery(res.get("body"))
+    }
+
+    fetchUsageSafe := (since: string, until: string) => {
+        empty := Json { ok: false, since, until, hours: 0, jobs: 0, rows: [] }
+        path := appendQuery("/usage", Json { since, until })
+        res := batchFetch("GET", path, jsonValue(null), "json")
+        if !res.flag("ok") || res.get("body").kind() != "object" {
+            return empty
+        }
+        usage := res.get("body")
+        summaryRows := usage.rows("summary")
+        rawRows := summaryRows.length > 0 ? summaryRows : usage.rows("details")
+        var condensed: Json[] = []
+        var totalHours = 0
+        var totalJobs = 0
+        for row in rawRows {
+            var parts: string[] = []
+            if row.text("mode") != "" { parts.push(row.text("mode")) }
+            if row.text("type") != "" { parts.push(row.text("type")) }
+            op := row.text("model") != "" ? row.text("model") : row.text("operating_point")
+            if op != "" { parts.push(op) }
+            if row.text("language") != "" { parts.push(row.text("language")) }
+            cnt := row.num("count")
+            hrs := roundFixed(row.num("duration_hrs"), 3)
+            condensed.push(Json {
+                label: join(parts, " · "),
+                count: cnt,
+                hours: hrs
+            })
+            totalHours = totalHours + hrs
+            totalJobs = totalJobs + cnt
+        }
+        return Json {
+            ok: true,
+            since: usage.text("since") != "" ? usage.text("since") : since,
+            until: usage.text("until") != "" ? usage.text("until") : until,
+            hours: roundFixed(totalHours, 3),
+            jobs: totalJobs,
+            rows: condensed
+        }
+    }
+
+    buildAccount := (accountId: string) => {
+        untilMs := now()
+        sinceMs := untilMs - (usageWindowDays() - 1) * dayMs()
+        discovery := fetchDiscoverySafe()
+        usage := fetchUsageSafe(isoDate(sinceMs), isoDate(untilMs))
+        nowIso := isoFromMillis(now())
+        var resolvedOutputs = Json {
+            region,
+            endpoint: baseUrl
+        }
+        resolvedOutputs = resolvedOutputs.set(discoveryStashKey(), jsonValue(discovery.encode()))
+        resolvedOutputs = resolvedOutputs.set(usageStashKey(), jsonValue(usage.encode()))
+        return Json {
+            id: accountId + ":" + accountType() + ":" + accountIdVal(),
+            pluginId: "speechmatics",
+            resourceTypeId: accountType(),
+            accountId,
+            displayName: "Speechmatics (" + region + ")",
+            fields: Json {
+                usageReachable: usage.flag("ok") ? "yes" : "no",
+                region,
+                endpoint: baseUrl,
+                managementToken: len(managementToken) > 0,
+                usageSince: usage.text("since"),
+                usageUntil: usage.text("until"),
+                usageHours: usage.num("hours"),
+                usageJobs: usage.num("jobs"),
+                languagePacks: discovery.rows("languages").length
+            },
+            resolvedOutputs,
+            secretStates: [],
+            externalId: accountIdVal(),
+            createdAt: nowIso,
+            updatedAt: nowIso
+        }
+    }
+
+    mapJob := (job: Json, accountId: string) => {
+        cfg := job.get("config")
+        tc := cfg.get("transcription_config")
+        model := tc.text("model") != "" ? tc.text("model") : tc.text("operating_point")
+        language := tc.text("language") != "" ? tc.text("language") : job.text("lang")
+        dataName := job.text("data_name") != "" ? job.text("data_name") : job.text("text_name")
+        jobId := job.text("id")
+        status := job.text("status")
+        createdAt := job.text("created_at")
+        var fields = Json {
+            jobId,
+            status,
+            region,
+            dataName,
+            language,
+            model,
+            jobType: cfg.text("type") != "" ? cfg.text("type") : "transcription",
+            createdAt
+        }
+        if job.get("duration").kind() == "number" {
+            fields = fields.set("durationSeconds", job.get("duration"))
+        }
+        fallbackTime := createdAt != "" ? createdAt : isoFromMillis(now())
+        return Json {
+            id: accountId + ":job:" + jobId,
+            pluginId: "speechmatics",
+            resourceTypeId: "job",
+            accountId,
+            displayName: job.text("data_name") != "" ? job.text("data_name") : jobId,
+            fields,
+            resolvedOutputs: Json {
+                jobId,
+                region,
+                status,
+                transcriptUrl: jobTranscriptUrl(jobId)
+            },
+            secretStates: [],
+            externalId: jobId,
+            createdAt: fallbackTime,
+            updatedAt: fallbackTime
+        }
+    }
+
+    mapProject := (project: Json, accountId: string) => {
+        id := project.text("project_id")
+        name := project.text("name") != "" ? project.text("name") : "Project " + id
+        isActiveVal := project.get("is_active")
+        isActive := isActiveVal.kind() == "boolean" ? isActiveVal.asBool() : true
+        createdAt := project.text("created_at")
+        fallbackTime := createdAt != "" ? createdAt : isoFromMillis(now())
+        return Json {
+            id: accountId + ":project:" + id,
+            pluginId: "speechmatics",
+            resourceTypeId: "project",
+            accountId,
+            displayName: name,
+            fields: Json {
+                projectId: id,
+                name,
+                description: project.text("description"),
+                isDefault: project.flag("is_default"),
+                isActive,
+                createdAt
+            },
+            resolvedOutputs: Json { projectId: id, projectName: name },
+            secretStates: [],
+            externalId: id,
+            createdAt: fallbackTime,
+            updatedAt: fallbackTime
+        }
+    }
+
+    mapApiKey := (key: Json, accountId: string, project: Json) => {
+        keyId := key.text("apikey_id")
+        name := key.text("name") != "" ? key.text("name") : keyId
+        projId := project.kind() == "object" ? project.text("project_id") : ""
+        projName := project.kind() == "object" ? project.text("name") : ""
+        createdAt := key.text("created_at")
+        fallbackTime := createdAt != "" ? createdAt : isoFromMillis(now())
+        return Json {
+            id: accountId + ":api-key:" + keyId,
+            pluginId: "speechmatics",
+            resourceTypeId: "api-key",
+            accountId,
+            displayName: name,
+            fields: Json {
+                apiKeyId: keyId,
+                name,
+                clientRef: key.text("client_ref"),
+                projectId: projId,
+                projectName: projName,
+                createdAt
+            },
+            resolvedOutputs: Json { apiKeyId: keyId, apiKeyName: name },
+            secretStates: [],
+            externalId: keyId,
+            createdAt: fallbackTime,
+            updatedAt: fallbackTime
+        }
+    }
+
+    listJobs := (accountId: string) => {
+        path := "/jobs"
+        seen := dict<bool>()
+        var jobs: Json[] = []
+        var createdBefore = ""
+
+        var page = 0
+        for page < maxJobPages() {
+            var q = Json { limit: jobPageSize() }
+            if createdBefore != "" { q = q.set("created_before", jsonValue(createdBefore)) }
+            res := batchFetch("GET", appendQuery(path, q), jsonValue(null), "json")
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            pageCheck := requireListPage(res.get("body"), vendorName(), path, "jobs")
+            if !pageCheck.flag("ok") { return Json { ok: false, error: pageCheck.text("error") } }
+            batch := pageCheck.rows("items")
+            var added = 0
+            for job in batch {
+                jid := job.text("id")
+                if jid == "" || seen.has(jid) { continue }
+                seen.put(jid, true)
+                jobs.push(job)
+                added = added + 1
+            }
+            if batch.length < jobPageSize() {
+                var mapped: Json[] = []
+                for job in jobs { mapped.push(mapJob(job, accountId)) }
+                return Json { ok: true, items: mapped }
+            }
+            lastJob := batch[batch.length - 1]
+            oldestMs := isoMillis(lastJob.text("created_at"))
+            nextCursor := finite(oldestMs) ? isoFromMillis(oldestMs + 1) : ""
+            if nextCursor == "" || added == 0 || nextCursor == createdBefore {
+                errVal := listPageError(vendorName(), path, "jobs", jsonValue(batch), res.get("body"))
+                return Json { ok: false, error: errVal.errorMessage() }
+            }
+            createdBefore = nextCursor
+            page = page + 1
+        }
+        truncErr := listTruncatedError(vendorName(), path, jobs.length, maxJobPages(), 0)
+        return Json { ok: false, error: truncErr.errorMessage() }
+    }
+
+    listProjects := (accountId: string) => {
+        if managementToken == "" { return Json { ok: true, items: [] } }
+        res := managementFetch("GET", "/projects", jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        var items: Json[] = []
+        for proj in res.get("body").list() {
+            items.push(mapProject(proj, accountId))
+        }
+        return Json { ok: true, items }
+    }
+
+    listApiKeys := (accountId: string) => {
+        if managementToken == "" { return Json { ok: true, items: [] } }
+        projRes := managementFetch("GET", "/projects", jsonValue(null))
+        var projects: Json[] = []
+        if projRes.flag("ok") { projects = projRes.get("body").list() }
+        if projects.length == 0 {
+            keysRes := managementFetch("GET", "/api-keys", jsonValue(null))
+            if !keysRes.flag("ok") { return Json { ok: false, error: keysRes.text("error") } }
+            var items: Json[] = []
+            for k in keysRes.get("body").list() {
+                items.push(mapApiKey(k, accountId, jsonValue(null)))
+            }
+            return Json { ok: true, items }
+        }
+        seen := dict<bool>()
+        var out: Json[] = []
+        for proj in projects {
+            qPath := appendQuery("/api-keys", Json { project_id: proj.text("project_id") })
+            keysRes := managementFetch("GET", qPath, jsonValue(null))
+            if !keysRes.flag("ok") { return Json { ok: false, error: keysRes.text("error") } }
+            for k in keysRes.get("body").list() {
+                kid := k.text("apikey_id")
+                if kid == "" || seen.has(kid) { continue }
+                seen.put(kid, true)
+                out.push(mapApiKey(k, accountId, proj))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == accountType() { return Json { ok: true, items: [buildAccount(accountId)] } }
+        if typeId == "job" { return listJobs(accountId) }
+        if typeId == "project" { return listProjects(accountId) }
+        if typeId == "api-key" { return listApiKeys(accountId) }
+        return Json { ok: false, error: "Speechmatics plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        if typeId == accountType() {
+            return Json { ok: true, resource: buildAccount(accountId) }
+        }
+        if typeId == "job" {
+            jobId := externalIdOf(resourceId)
+            res := batchFetch("GET", "/jobs/" + pathEncode(jobId), jsonValue(null), "json")
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            jobObj := res.get("body").get("job")
+            if jobObj.kind() != "object" {
+                return Json { ok: false, error: "Speechmatics plugin: job " + jobId + " not found" }
+            }
+            discovery := fetchDiscoverySafe()
+            inst := mapJob(jobObj, accountId)
+            outputs := inst.get("resolvedOutputs").set(discoveryStashKey(), jsonValue(discovery.encode()))
+            return Json { ok: true, resource: inst.set("resolvedOutputs", outputs) }
+        }
+        if typeId == "project" {
+            projectId := externalIdOf(resourceId)
+            res := managementFetch("GET", "/projects/" + pathEncode(projectId), jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            return Json { ok: true, resource: mapProject(res.get("body"), accountId) }
+        }
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, error: allRes.text("error") } }
+        for item in allRes.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json { ok: false, error: "Speechmatics plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    submitJob := (configJson: string, audio: Bytes, fileName: string, mimeType: string, query: string) => {
+        boundary := "----infrawrench" + uuid()
+        multipart := buildJobMultipart(boundary, configJson, audio, fileName, mimeType)
+        path := "/jobs" + query
+        url := baseUrl + path
+        reqHeaders := Json {
+            Authorization: "Bearer " + apiKey,
+            Accept: "application/json",
+            "Content-Type": "multipart/form-data; boundary=" + boundary
+        }
+        var status = 0
+        var rawText = ""
+        if http.requestBytes != null || http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            var resVal = Json {}
+            if http.requestBytes != null {
+                resVal = http.requestBytes(reqObj, multipart)
+            } else if http.request != null {
+                reqObj = reqObj.set("bodyBase64", jsonValue(multipart.base64()))
+                resVal = http.request(reqObj)
+            }
+            if !resVal.present() {
+                return Json { ok: false, error: vendorName() + " network error for " + path }
+            }
+            status = resVal.num("status")
+            rawText = resVal.text("body")
+            if rawText == "" && resVal.text("bodyBase64") != "" {
+                decodedBody := fromBase64(resVal.text("bodyBase64"))
+                rawText = decodedBody.present() ? decodedBody.text() : ""
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: multipart.base64(),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() {
+                return Json { ok: false, error: vendorName() + " network error for " + path }
+            }
+            status = res.num("status")
+            decoded := fromBase64(res.text("bodyBase64"))
+            rawText = decoded.present() ? decoded.text() : ""
+        }
+        if status < 200 || status >= 300 {
+            return Json { ok: false, status, error: vendorName() + " API error " + status + " for " + path + ": " + rawText }
+        }
+        return Json { ok: true, body: readJson(rawText) }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("synthesizeSpeech", (args: Json[]) => {
+        typeId := args.length > 0 && args[0].kind() == "string" ? args[0].asText() : accountType()
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        if typeId != accountType() && typeId != "job" {
+            return ClientReply.Err("Speechmatics plugin: speech synthesis is not available on \"" + typeId + "\"", 0)
+        }
+        text := trim(payload.text("text"))
+        if text == "" { return ClientReply.Err("Speechmatics plugin: nothing to synthesize", 0) }
+        rawVoice := payload.text("voiceId")
+        voice := isTtsVoice(rawVoice) ? rawVoice : defaultTtsVoice()
+
+        started := now()
+        reqBody := Json { text }.encode()
+        reqHeaders := Json {
+            Authorization: "Bearer " + apiKey,
+            "Content-Type": "application/json"
+        }
+        url := ttsBaseUrl() + "/generate/" + pathEncode(voice) + "?output_format=wav_16000"
+
+        var status = 0
+        var audioBase64 = ""
+        var byteLength = 0
+        var errBody = ""
+
+        if http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders, body: reqBody, responseEncoding: "binary" }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            resVal := http.request(reqObj)
+            if !resVal.present() { return ClientReply.Err(vendorName() + " network error for /generate/" + voice, 0) }
+            status = resVal.num("status")
+            if status < 200 || status >= 300 {
+                if resVal.text("body") != "" {
+                    errBody = resVal.text("body")
+                } else if resVal.text("bodyBase64") != "" {
+                    decodedErr := fromBase64(resVal.text("bodyBase64"))
+                    errBody = decodedErr.present() ? decodedErr.text() : ""
+                }
+            } else {
+                if resVal.text("bodyBase64") != "" {
+                    audioBase64 = resVal.text("bodyBase64")
+                    decodedAudio := fromBase64(audioBase64)
+                    byteLength = decodedAudio.present() ? decodedAudio.size() : 0
+                } else {
+                    fallbackBytes := utf8(resVal.text("body"))
+                    audioBase64 = fallbackBytes.base64()
+                    byteLength = fallbackBytes.size()
+                }
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: utf8(reqBody).base64(),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err(vendorName() + " network error for /generate/" + voice, 0) }
+            status = res.num("status")
+            audioBase64 = res.text("bodyBase64")
+            decoded := fromBase64(audioBase64)
+            if status < 200 || status >= 300 {
+                errBody = decoded.present() ? decoded.text() : ""
+            } else {
+                byteLength = decoded.size()
+            }
+        }
+
+        if status < 200 || status >= 300 {
+            if status == 401 || status == 403 {
+                return ClientReply.Err("Speechmatics refused text to speech for this key (HTTP " + status + "). Text to speech needs a key created for that product; create one from the API Keys list with Product set to \"Text to speech\". " + errBody, status)
+            }
+            return ClientReply.Err(vendorName() + " API error " + status + " for /generate/" + voice + ": " + errBody, status)
+        }
+
+        elapsedMs := now() - started
+        seconds := max(0, byteLength - 44) / 2 / 16000
+        return ClientReply.Ok(Json {
+            audioBase64,
+            mimeType: "audio/wav",
+            fileName: "speechmatics-" + voice + "-" + started + ".wav",
+            summary: formatIntWithCommas(len(text)) + " characters · " + voice + " · " + fixed(seconds, 1) + " s audio · " + elapsedMs + " ms",
+            characters: len(text)
+        })
+    })
+
+    capabilities.put("transcribeAudio", (args: Json[]) => {
+        typeId := args.length > 0 && args[0].kind() == "string" ? args[0].asText() : accountType()
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        if typeId != accountType() && typeId != "job" {
+            return ClientReply.Err("Speechmatics plugin: transcribeAudio not supported for type \"" + typeId + "\"", 0)
+        }
+        audioB64 := payload.text("audioBase64")
+        if audioB64 == "" { return ClientReply.Err("Speechmatics plugin: no audio supplied", 0) }
+
+        startedAt := now()
+        deadline := startedAt + totalTimeoutMs()
+
+        audio := fromBase64(audioB64)
+        if !audio.present() || audio.size() == 0 {
+            return ClientReply.Err("Speechmatics plugin: decoded audio is empty", 0)
+        }
+        if audio.size() > maxAudioBytes() {
+            return ClientReply.Err("Speechmatics plugin: clip is " + audio.size() + " bytes; the multipart job endpoint rejects anything over 1 GB", 0)
+        }
+
+        model := payload.text("modelId") != "" ? payload.text("modelId") : "enhanced"
+        language := model == meliaModel() ? multilingualLanguage() : (payload.text("language") != "" ? payload.text("language") : "en")
+        configJson := Json {
+            "type": "transcription",
+            transcription_config: Json { language, model }
+        }.encode()
+
+        mimeType := payload.text("mimeType") != "" ? payload.text("mimeType") : "application/octet-stream"
+        fileName := payload.text("fileName") != "" ? payload.text("fileName") : "clip." + extensionForMime(mimeType)
+
+        subRes := submitJob(configJson, audio, fileName, mimeType, "?wait=" + syncWaitSeconds() + "&format=txt")
+        if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+        created := subRes.get("body")
+        jobId := created.text("id")
+        if jobId == "" { return ClientReply.Err("Speechmatics plugin: job submission returned no id", 0) }
+
+        createdStatus := created.text("status")
+        if createdStatus == "rejected" {
+            return ClientReply.Err("Speechmatics job " + jobId + " was rejected before it could be transcribed", 0)
+        }
+        if createdStatus == "deleted" {
+            return ClientReply.Err("Speechmatics job " + jobId + " was deleted before it could finish", 0)
+        }
+
+        var text = ""
+        if created.get("txt").kind() == "string" {
+            text = created.text("txt")
+        } else {
+            var finalStatus = ""
+            for finalStatus == "" {
+                pollRes := batchFetch("GET", "/jobs/" + pathEncode(jobId), jsonValue(null), "json")
+                if !pollRes.flag("ok") { return ClientReply.Err(pollRes.text("error"), pollRes.num("status")) }
+                var st = pollRes.get("body").get("job").text("status")
+                if st == "" { st = "running" }
+                if includes(terminalStatuses(), st) {
+                    finalStatus = st
+                    break
+                }
+                if now() + pollIntervalMs() >= deadline {
+                    return ClientReply.Err("Speechmatics job " + jobId + " did not finish within " + round(totalTimeoutMs() / 1000) + "s. It is still running; open the job from the sidebar to read the transcript when it finishes.", 0)
+                }
+                sleep(pollIntervalMs())
+            }
+            if finalStatus == "rejected" {
+                return ClientReply.Err("Speechmatics job " + jobId + " was rejected by the transcriber", 0)
+            }
+            if finalStatus == "expired" || finalStatus == "deleted" {
+                return ClientReply.Err("Speechmatics job " + jobId + " is no longer available (status \"" + finalStatus + "\")", 0)
+            }
+            txtRes := batchFetch("GET", "/jobs/" + pathEncode(jobId) + "/transcript?format=txt", jsonValue(null), "text")
+            if !txtRes.flag("ok") { return ClientReply.Err(txtRes.text("error"), txtRes.num("status")) }
+            text = txtRes.text("body")
+        }
+
+        var words: Json[] = []
+        var hasConfidence = false
+        var confidence = 0
+        var hasDuration = false
+        var durationSeconds = 0
+        var detectedLanguage = ""
+
+        v2Res := batchFetch("GET", "/jobs/" + pathEncode(jobId) + "/transcript?format=json-v2", jsonValue(null), "json")
+        if v2Res.flag("ok") && v2Res.get("body").kind() == "object" {
+            jsonV2 := v2Res.get("body")
+            extracted := extractWords(jsonV2)
+            words = extracted.rows("words")
+            if extracted.get("confidence").kind() == "number" {
+                hasConfidence = true
+                confidence = extracted.num("confidence")
+            }
+            durVal := jsonV2.get("job").get("duration")
+            if durVal.kind() == "number" {
+                hasDuration = true
+                durationSeconds = durVal.asNum()
+            }
+            detectedLanguage = detectLanguage(jsonV2)
+        }
+
+        var reportedLanguage = detectedLanguage
+        if reportedLanguage == "" && language != multilingualLanguage() && language != "auto" {
+            reportedLanguage = language
+        }
+
+        elapsedSeconds := fixed((now() - startedAt) / 1000, 1)
+        var summaryParts: string[] = [
+            "job " + jobId,
+            "model " + model,
+            "language " + (reportedLanguage != "" ? reportedLanguage : "not identified"),
+            region + " region"
+        ]
+        if hasDuration {
+            summaryParts.push(formatDuration(durationSeconds) + " audio")
+        }
+        summaryParts.push(elapsedSeconds + "s round trip")
+        summaryParts.push("transcript expires in 7 days")
+
+        var out = Json {
+            text: trim(text),
+            summary: join(summaryParts, " · "),
+            requestId: jobId
+        }
+        if reportedLanguage != "" { out = out.set("language", jsonValue(reportedLanguage)) }
+        if hasDuration { out = out.set("durationSeconds", jsonValue(durationSeconds)) }
+        if hasConfidence { out = out.set("confidence", jsonValue(confidence)) }
+        if words.length > 0 { out = out.set("words", jsonValue(words)) }
+        return ClientReply.Ok(out)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == accountType() {
+                if outputKey == "region" { return ClientReply.Ok(jsonValue(region)) }
+                if outputKey == "endpoint" { return ClientReply.Ok(jsonValue(baseUrl)) }
+            }
+            if typeId == "job" {
+                jobId := externalIdOf(resourceId)
+                if outputKey == "jobId" { return ClientReply.Ok(jsonValue(jobId)) }
+                if outputKey == "region" { return ClientReply.Ok(jsonValue(region)) }
+                if outputKey == "transcriptUrl" { return ClientReply.Ok(jsonValue(jobTranscriptUrl(jobId))) }
+            }
+            if typeId == "project" && outputKey == "projectId" { return ClientReply.Ok(jsonValue(externalIdOf(resourceId))) }
+            if typeId == "api-key" && outputKey == "apiKeyId" { return ClientReply.Ok(jsonValue(externalIdOf(resourceId))) }
+
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            resolved := res.get("resource").get("resolvedOutputs").get(outputKey)
+            if resolved.present() { return ClientReply.Ok(jsonValue(resolved.asText())) }
+            return ClientReply.Err("Speechmatics plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            fields := res.get("resource").get("fields")
+            if typeId == accountType() {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Region", value: fields.text("region") },
+                    Json { label: "Hours (30d)", value: "" + fields.num("usageHours") },
+                    Json { label: "Billable jobs (30d)", value: "" + fields.num("usageJobs") },
+                    Json { label: "Language packs", value: "" + fields.num("languagePacks") }
+                ]))
+            }
+            if typeId == "job" {
+                status := fields.text("status")
+                variant := status == "done" ? "status-healthy" : (status == "rejected" ? "status-error" : "default")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: status, variant },
+                    Json { label: "Duration", value: formatDuration(fields.num("durationSeconds")) },
+                    Json { label: "Model", value: fields.text("model") != "" ? fields.text("model") : "—" },
+                    Json { label: "Region", value: fields.text("region") }
+                ]))
+            }
+            if typeId == "project" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Project ID", value: fields.text("projectId") },
+                    Json { label: "Default", value: fields.flag("isDefault") ? "Yes" : "No" },
+                    Json { label: "Active", value: fields.flag("isActive") ? "Yes" : "No" }
+                ]))
+            }
+            if typeId == "api-key" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Key ID", value: fields.text("apiKeyId") },
+                    Json { label: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if typeId != "job" && typeId != accountType() { return ClientReply.Ok(jsonValue([])) }
+
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - 30 * dayMs()
+            totalDays := max(1, ceil((endMs - startMs) / dayMs()))
+            buckets := min(totalDays, 10)
+            daysPerBucket := ceil(totalDays / buckets)
+
+            var windows: Json[] = []
+            var wi = 0
+            for wi < buckets {
+                bucketStart := startMs + wi * daysPerBucket * dayMs()
+                if bucketStart > endMs { break }
+                bucketEnd := min(bucketStart + (daysPerBucket - 1) * dayMs(), endMs)
+                windows.push(Json {
+                    startMs: bucketStart,
+                    since: isoDate(bucketStart),
+                    until: isoDate(bucketEnd)
+                })
+                wi = wi + 1
+            }
+
+            var hourPoints: Json[] = []
+            var countPoints: Json[] = []
+            var answered: number[] = []
+            var modeKeys: string[] = []
+            var opKeys: string[] = []
+            modeVals := dict<number>()
+            opVals := dict<number>()
+
+            for w in windows {
+                qPath := appendQuery("/usage", Json { since: w.text("since"), until: w.text("until") })
+                res := batchFetch("GET", qPath, jsonValue(null), "json")
+                if !res.flag("ok") || res.get("body").kind() != "object" { continue }
+                usage := res.get("body")
+                wStart := w.num("startMs")
+                answered.push(wStart)
+
+                summaryRows := usage.rows("summary")
+                rows := summaryRows.length > 0 ? summaryRows : usage.rows("details")
+                var totalHours = 0
+                var totalCount = 0
+                for row in rows {
+                    totalHours = totalHours + row.num("duration_hrs")
+                    totalCount = totalCount + row.num("count")
+                }
+                hourPoints.push(Json { timestamp: wStart, value: roundFixed(totalHours, 3) })
+                countPoints.push(Json { timestamp: wStart, value: totalCount })
+
+                for row in usage.rows("details") {
+                    h := row.num("duration_hrs")
+                    mKey := normalizeMode(row.text("mode"))
+                    if mKey != "" {
+                        if !includes(modeKeys, mKey) { modeKeys.push(mKey) }
+                        mk := mKey + "|" + wStart
+                        modeVals.put(mk, modeVals.getOr(mk, 0) + h)
+                    }
+                    oKey := normalizeOperatingPoint(row)
+                    if oKey != "" {
+                        if !includes(opKeys, oKey) { opKeys.push(oKey) }
+                        okKey := oKey + "|" + wStart
+                        opVals.put(okKey, opVals.getOr(okKey, 0) + h)
+                    }
+                }
+            }
+
+            var series: Json[] = [
+                Json { label: "Transcription hours", unit: "h", points: hourPoints },
+                Json { label: "Billable jobs", unit: "jobs", points: countPoints }
+            ]
+
+            if modeKeys.length >= 2 {
+                for mKey in sorted(modeKeys, compareText) {
+                    var pts: Json[] = []
+                    for timestamp in answered {
+                        pts.push(Json {
+                            timestamp,
+                            value: roundFixed(modeVals.getOr(mKey + "|" + timestamp, 0), 3)
+                        })
+                    }
+                    series.push(Json { label: "Transcription hours: " + mKey, unit: "h", points: pts })
+                }
+            }
+
+            if opKeys.length >= 2 {
+                for oKey in sorted(opKeys, compareText) {
+                    var pts: Json[] = []
+                    for timestamp in answered {
+                        pts.push(Json {
+                            timestamp,
+                            value: roundFixed(opVals.getOr(oKey + "|" + timestamp, 0), 3)
+                        })
+                    }
+                    series.push(Json { label: "Transcription hours: " + oKey, unit: "h", points: pts })
+                }
+            }
+
+            return ClientReply.Ok(jsonValue(series))
+        },
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            ctx := Json { region, apiKey, caCert }
+            res := fetchSpeechmaticsCostData(ctx, http, costRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentResId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            if typeId == "project" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json {
+                            key: "description",
+                            label: "Description",
+                            kind: "text",
+                            required: false,
+                            description: "What the project is for. Speechmatics only accepts this at creation."
+                        }
+                    ]
+                })
+            }
+            if typeId == "api-key" {
+                var fields: Json[] = []
+                if parentResId == "" {
+                    projRes := managementFetch("GET", "/projects", jsonValue(null))
+                    var projects: Json[] = []
+                    if projRes.flag("ok") { projects = projRes.get("body").list() }
+                    var options: Json[] = []
+                    var preferredId = ""
+                    for p in projects {
+                        pid := p.text("project_id")
+                        pname := p.text("name") != "" ? p.text("name") : pid
+                        lbl := p.flag("is_default") ? pname + " (default)" : pname
+                        options.push(Json { id: pid, label: lbl })
+                        if preferredId == "" || p.flag("is_default") {
+                            if p.flag("is_default") { preferredId = pid }
+                        }
+                    }
+                    if preferredId == "" && projects.length > 0 {
+                        preferredId = projects[0].text("project_id")
+                    }
+                    var projField = Json {
+                        key: "projectId",
+                        label: "Project",
+                        kind: "select",
+                        required: true,
+                        options
+                    }
+                    if preferredId != "" {
+                        projField = projField.set("defaultValue", jsonValue(preferredId))
+                    }
+                    fields.push(projField)
+                }
+                fields.push(Json {
+                    key: "name",
+                    label: "Name",
+                    kind: "text",
+                    required: false,
+                    description: "Display name shown in the Portal (up to 120 characters)."
+                })
+                fields.push(Json {
+                    key: "type",
+                    label: "Product",
+                    kind: "select",
+                    required: true,
+                    options: apiKeyProducts(),
+                    defaultValue: "batch",
+                    description: "Which Speechmatics product the key can call. The au1 region is batch-only, so a realtime key cannot be used there."
+                })
+                fields.push(Json {
+                    key: "clientRef",
+                    label: "Client Reference",
+                    kind: "text",
+                    required: false,
+                    description: "Optional end-user reference. A batch key with one can only see jobs created with the same reference, and cannot read usage."
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+            return ClientReply.Err("Speechmatics plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentResId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+
+            if typeId == "project" {
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("Speechmatics plugin: a project name is required", 0) }
+                var body = Json { name }
+                desc := trim(fields.text("description"))
+                if desc != "" { body = body.set("description", jsonValue(desc)) }
+                res := managementFetch("POST", "/projects", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapProject(res.get("body"), accountId))
+            }
+
+            if typeId == "api-key" {
+                projectId := parentResId != "" ? externalIdOf(parentResId) : fields.text("projectId")
+                numProj := parseNumber(projectId)
+                if projectId == "" || !finite(numProj) || floor(numProj) != numProj {
+                    return ClientReply.Err("Speechmatics plugin: pick the project the key belongs to", 0)
+                }
+                rawProd := fields.text("type")
+                prodType := isApiKeyProduct(rawProd) ? rawProd : "batch"
+                var body = Json { project_id: numProj }
+                name := trim(fields.text("name"))
+                if name != "" {
+                    trimmedName := len(name) > 120 ? substring(name, 0, 120) : name
+                    body = body.set("name", jsonValue(trimmedName))
+                }
+                clientRef := trim(fields.text("clientRef"))
+                if clientRef != "" { body = body.set("client_ref", jsonValue(clientRef)) }
+                qPath := appendQuery("/api-keys", Json { "type": prodType })
+                res := managementFetch("POST", qPath, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                created := res.get("body")
+                var keyObj = Json {
+                    apikey_id: created.text("apikey_id"),
+                    created_at: isoFromMillis(now())
+                }
+                if name != "" { keyObj = keyObj.set("name", jsonValue(name)) }
+                if clientRef != "" { keyObj = keyObj.set("client_ref", jsonValue(clientRef)) }
+                inst := mapApiKey(keyObj, accountId, Json { project_id: numProj })
+                nextFields := inst.get("fields").set("product", jsonValue(prodType))
+                nextOutputs := inst.get("resolvedOutputs").set("apiKey", jsonValue(created.text("key_value")))
+                return ClientReply.Ok(inst.set("fields", nextFields).set("resolvedOutputs", nextOutputs))
+            }
+
+            return ClientReply.Err("Speechmatics plugin: cannot create type \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            if typeId == "project" {
+                projectId := externalIdOf(resourceId)
+                name := trim(fields.text("name"))
+                if name == "" {
+                    cur := getResourceInternal("project", resourceId, accountId)
+                    if !cur.flag("ok") { return ClientReply.Err(cur.text("error"), cur.num("status")) }
+                    return ClientReply.Ok(cur.get("resource"))
+                }
+                res := managementFetch("PUT", "/projects/" + pathEncode(projectId), Json { name })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapProject(res.get("body"), accountId))
+            }
+            return ClientReply.Err("Speechmatics plugin: cannot update type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if typeId == "project" {
+                res := managementFetch("DELETE", "/projects/" + pathEncode(externalIdOf(resourceId)), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "job" {
+                res := batchFetch("DELETE", "/jobs/" + pathEncode(externalIdOf(resourceId)) + "?force=true", jsonValue(null), "json")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "api-key" {
+                res := managementFetch("DELETE", "/api-keys/" + pathEncode(externalIdOf(resourceId)), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Speechmatics plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        },
+        getLogs: (typeId: string, resourceId: string, _accountId: string, options: Json) => {
+            if typeId != "job" {
+                return ClientReply.Err("Speechmatics plugin: logs are not available on \"" + typeId + "\"", 0)
+            }
+            jobId := externalIdOf(resourceId)
+            res := batchFetch("GET", "/jobs/" + pathEncode(jobId) + "/log", jsonValue(null), "text")
+            var text = ""
+            if !res.flag("ok") {
+                status := res.num("status")
+                if status == 404 || status == 410 || testPattern("API error (404|410)", "", res.text("error")) {
+                    text = "No log is available for this job. Speechmatics deletes job logs with the job, seven days after it ran.\n"
+                } else {
+                    return ClientReply.Err(res.text("error"), status)
+                }
+            } else {
+                text = res.text("body")
+            }
+            tailVal := options.num("tailLines")
+            var lines = split(text, "\n")
+            if lines.length > 0 && lines[lines.length - 1] == "" {
+                lines = slice(lines, 0, lines.length - 1)
+            }
+            var kept = lines
+            if tailVal > 0 && lines.length > tailVal {
+                kept = slice(lines, lines.length - tailVal, lines.length)
+            }
+            outText := kept.length > 0 ? join(kept, "\n") + "\n" : ""
+            return ClientReply.Ok(Json {
+                text: outText,
+                containers: ["job"],
+                activeContainer: "job"
+            })
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderSpeechmaticsDetail(resource, region, baseUrl)),
+        renderSidebarItem: (resource: Json) => renderSpeechmaticsSidebar(resource, region),
+        capabilities
+    }
+}

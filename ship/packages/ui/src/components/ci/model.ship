@@ -1,0 +1,75 @@
+import { jsonField, jsonSubArray, jsonSet, jsonQuote } from "std/json"
+import { splitOrEmpty, trim, containsText } from "std/str"
+import { openExternalUrl } from "std/app"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+
+export func request(org: string, token: string, path: string) string {
+    return orgRequest(org,token,"GET","/ci" + path,"")
+}
+
+export func openLink(url: string) bool {
+    parts := splitOrEmpty(url,"://")
+    if parts.length != 2 || parts[0] != "https" || parts[1] == "" { return false }
+    return openExternalUrl(url)
+}
+
+export func linkResult(data: string) string {
+    if jsonField(data,"error") != "" { return jsonField(data,"error") }
+    if !openLink(jsonField(data,"url")) { return "Could not open the link." }
+    return ""
+}
+
+export func validName(name: string) bool {
+    if name.length == 0 || name.length > 128 { return false }
+    var first = true
+    for ch in splitOrEmpty(name,"") {
+        if ch != "" {
+            if trim(ch) == "" || (!containsText("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_",ch) && (first || !containsText("0123456789",ch))) { return false }
+            first = false
+        }
+    }
+    return !first
+}
+
+export func installations(status: string) string[] {
+    var enabled: string[] = []
+    for row in jsonSubArray(status,"accounts") {
+        if jsonField(row,"ciEnabled") == "true" { enabled.push(row) }
+    }
+    return enabled
+}
+
+export func accountFor(enabled: string[], id: string) string {
+    for account in enabled {
+        if jsonField(account,"installationId") == id { return id }
+    }
+    return enabled.length == 0 ? "" : jsonField(enabled[0],"installationId")
+}
+
+export func repoOptions(data: string, id: string) string[] {
+    var items: string[] = []
+    for row in jsonSubArray(data,"repos") {
+        if jsonField(row,"installationId") == id {
+            parts := splitOrEmpty(jsonField(row,"fullName"),"/")
+            items.push(parts.length > 1 ? parts[1] : parts[0])
+        }
+    }
+    return items
+}
+
+export func valueQuery(installation: string, repo: string) string {
+    return "?installationId=" + encodeUrlComponent(installation) + (repo == "" ? "" : "&repo=" + encodeUrlComponent(repo))
+}
+
+export func currentRun(status: string) bool {
+    return status == "pending" || status == "queued" || status == "running"
+}
+
+export func hasActive(data: string) bool {
+    for row in jsonSubArray(data,"runs") {
+        if currentRun(jsonField(row,"status")) { return true }
+    }
+    return false
+}

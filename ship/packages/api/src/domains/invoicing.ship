@@ -1,0 +1,344 @@
+import { HttpReply, httpBytes, httpJson, httpReply } from "std/http"
+import { jsonValue, readJson } from "std/json"
+import { testPattern } from "std/regex"
+import { Domain, Route, RouteContext, paramOf } from "../types"
+import { hasPermission, recordAuditEvent, stringsOf } from "../auth"
+import { viewOf } from "../cost_rows"
+import { Outcome, refusal, refused } from "../found"
+import { createProfile, deleteProfile, findProfile, listProfiles, profileChanges, updateProfile } from "../billing_profiles"
+import { createRule, deleteRule, findRule, readRules, reorderRules, updateRule } from "../billing_rules"
+import { approveInvoice, createInvoice, deleteInvoice, findInvoice, listInvoices, pdfOf, sendInvoice, updateInvoice, voidInvoice } from "../invoices"
+import { invoiceCsv } from "../invoice_mail"
+import { invoiceFile } from "../invoice_pdf"
+import { createCustomer, deleteCustomer, findCustomer, listCustomers, updateCustomer } from "../managed_accounts"
+import { assign, previewAssignment, unassigned } from "../managed_scope"
+import { previewPricing } from "../pricing_preview"
+
+// Billing customers: who they are, how they are priced, and their invoices.
+
+func orgOf(ctx: RouteContext) string { return paramOf(ctx, "orgId") }
+
+func idOf(ctx: RouteContext) string { return paramOf(ctx, "id") }
+
+func reply(outcome: Outcome) HttpReply { return outcome.problem != "" ? refusal(outcome) : httpJson(200, outcome.value, Json {}) }
+
+func log(ctx: RouteContext, action: string, kind: string, id: string, details: Json) void { recordAuditEvent(ctx.services, orgOf(ctx), ctx.principal, action, kind, id, details) }
+
+func lacking(ctx: RouteContext, permissions: string[]) string {
+    for p in permissions { if !hasPermission(ctx.principal, p) { return "Missing permission: " + p } }
+    return ""
+}
+
+func pick(whole: Json, fields: string[]) Json {
+    var out = Json {}
+    for field in fields { out = out.set(field, whole.get(field)) }
+    return out
+}
+
+func route(method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) Route {
+    return Route { method, pattern: "/api/org/:orgId" + path, auth: "org", permission, handler }
+}
+
+// ---------------------------------------------------------------------------
+// Customers
+// ---------------------------------------------------------------------------
+
+const CUSTOMER = ["name", "billingCurrency", "costCentreIds", "accountIds", "billingProfileId"]
+
+func assigned(ctx: RouteContext) HttpReply {
+    out := assign(ctx.services, orgOf(ctx), ctx.bodyJson)
+    if out.problem != "" { return refusal(out) }
+    changes := out.value.list()
+    if changes.length > 0 {
+        to := ctx.bodyJson.text("managedAccountId")
+        log(ctx, "managed_account.assign", "managed_account", to != "" ? to : "unassigned", Json { managedAccountId: to != "" ? jsonValue(to) : jsonValue(null), costCentreIds: ctx.bodyJson.get("costCentreIds"), accountIds: ctx.bodyJson.get("accountIds"), changes })
+        for change in changes { log(ctx, "managed_account.update", "managed_account", change.text("id"), Json { name: change.get("name"), via: "bulk_assignment", before: change.get("before"), after: change.get("after") }) }
+    }
+    accounts := listCustomers(ctx.db, orgOf(ctx))
+    return accounts.problem != "" ? refusal(accounts) : httpJson(200, Json { changes, accounts: accounts.value }, Json {})
+}
+
+func customerRoutes() Route[] {
+    return [
+        route("GET", "/managed-accounts", "invoices:read", (ctx: RouteContext) => reply(listCustomers(ctx.db, orgOf(ctx)))),
+        route("GET", "/managed-accounts/unassigned", "invoices:read", (ctx: RouteContext) => {
+            missing := lacking(ctx, ["costs:read"])
+            if missing != "" { return reply(refused(403, missing)) }
+            var issues: Json[] = []
+            for end in ["from", "to"] {
+                day := ctx.req.queryParam(end)
+                if day != "" && !testPattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "", day) { issues.push(Json { path: [end], message: "Expected a string matching the RegExp ^\\d{4}-\\d{2}-\\d{2}$" }) }
+            }
+            if issues.length > 0 { return httpJson(400, Json { error: "Invalid period", issues }, Json {}) }
+            return reply(unassigned(ctx.services, orgOf(ctx), ctx.req.queryParam("from"), ctx.req.queryParam("to")))
+        }),
+        route("POST", "/managed-accounts/assignments/preview", "invoices:read", (ctx: RouteContext) => {
+            missing := lacking(ctx, ["costs:read"])
+            return missing != "" ? reply(refused(403, missing)) : reply(previewAssignment(ctx.services, orgOf(ctx), ctx.bodyJson))
+        }),
+        route("POST", "/managed-accounts/assignments", "invoices:write", (ctx: RouteContext) => assigned(ctx)),
+        route("GET", "/managed-accounts/:id", "invoices:read", (ctx: RouteContext) => reply(findCustomer(ctx.db, orgOf(ctx), idOf(ctx)))),
+        route("POST", "/managed-accounts", "invoices:write", (ctx: RouteContext) => {
+            out := createCustomer(ctx.services, orgOf(ctx), ctx.bodyJson, ctx.principal.userId)
+            if out.problem == "" { log(ctx, "managed_account.create", "managed_account", out.value.text("id"), pick(out.value, CUSTOMER)) }
+            return reply(out)
+        }),
+        route("PUT", "/managed-accounts/:id", "invoices:write", (ctx: RouteContext) => {
+            out := updateCustomer(ctx.services, orgOf(ctx), idOf(ctx), ctx.bodyJson)
+            if out.problem == "" { log(ctx, "managed_account.update", "managed_account", out.value.text("id"), pick(out.value, CUSTOMER)) }
+            return reply(out)
+        }),
+        route("DELETE", "/managed-accounts/:id", "invoices:write", (ctx: RouteContext) => {
+            out := deleteCustomer(ctx.services, orgOf(ctx), idOf(ctx))
+            if out.problem == "" { log(ctx, "managed_account.delete", "managed_account", idOf(ctx), Json {}) }
+            return reply(out)
+        })
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Billing profiles
+// ---------------------------------------------------------------------------
+
+func profileRoutes() Route[] {
+    return [
+        route("GET", "/billing-profiles", "invoices:read", (ctx: RouteContext) => reply(listProfiles(ctx.db, orgOf(ctx)))),
+        route("GET", "/billing-profiles/:id", "invoices:read", (ctx: RouteContext) => reply(findProfile(ctx.db, orgOf(ctx), idOf(ctx)))),
+        route("POST", "/billing-profiles", "invoices:write", (ctx: RouteContext) => {
+            out := createProfile(ctx.services, orgOf(ctx), ctx.bodyJson, ctx.principal.userId)
+            if out.problem == "" { log(ctx, "billing_profile.create", "billing_profile", out.value.text("id"), Json { name: out.value.get("name"), changes: profileChanges(Json {}, out.value) }) }
+            return reply(out)
+        }),
+        route("PUT", "/billing-profiles/:id", "invoices:write", (ctx: RouteContext) => {
+            out := updateProfile(ctx.services, orgOf(ctx), idOf(ctx), ctx.bodyJson)
+            if out.problem != "" { return refusal(out) }
+            after := out.value.get("after")
+            log(ctx, "billing_profile.update", "billing_profile", after.text("id"), Json { name: after.get("name"), changes: profileChanges(out.value.get("before"), after), managedAccountIds: after.get("managedAccountIds") })
+            return httpJson(200, after, Json {})
+        }),
+        route("DELETE", "/billing-profiles/:id", "invoices:write", (ctx: RouteContext) => {
+            out := deleteProfile(ctx.services, orgOf(ctx), idOf(ctx))
+            if out.problem != "" { return refusal(out) }
+            log(ctx, "billing_profile.delete", "billing_profile", out.value.text("id"), Json { name: out.value.get("name") })
+            return httpJson(200, Json { "ok": true }, Json {})
+        })
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Billing rules
+// ---------------------------------------------------------------------------
+
+func previewed(ctx: RouteContext) HttpReply {
+    view := viewOf(ctx, orgOf(ctx))
+    if ctx.bodyJson.text("managedAccountId") != "" {
+        missing := lacking(ctx, ["invoices:read"])
+        if missing != "" { return reply(refused(403, missing)) }
+        if view.layers.length > 0 {
+            return httpJson(403, Json { error: "Previewing a managed account's pricing uses the whole organization's spend and is not available with scoped cost access.", code: "cost_scope_restricted" }, Json {})
+        }
+    }
+    return reply(previewPricing(ctx.services, orgOf(ctx), view, ctx.bodyJson))
+}
+
+func ruleRoutes() Route[] {
+    return [
+        route("GET", "/billing-rules", "costs:read", (ctx: RouteContext) => {
+            read := readRules(ctx.db, orgOf(ctx))
+            return read.problem != "" ? reply(refused(500, "Internal server error")) : httpJson(200, jsonValue(read.rows), Json {})
+        }),
+        route("POST", "/billing-rules/preview", "costs:read", (ctx: RouteContext) => previewed(ctx)),
+        route("POST", "/billing-rules/reorder", "org:settings:write", (ctx: RouteContext) => {
+            out := reorderRules(ctx.services, orgOf(ctx), stringsOf(ctx.bodyJson.get("ids")))
+            var order: Json[] = []
+            for rule in out.value.list() { order.push(pick(rule, ["id", "name", "priority"])) }
+            if out.problem == "" { log(ctx, "billing_rule.reorder", "billing_rule", "order", Json { order }) }
+            return reply(out)
+        }),
+        route("GET", "/billing-rules/:id", "costs:read", (ctx: RouteContext) => reply(findRule(ctx.db, orgOf(ctx), idOf(ctx)))),
+        route("POST", "/billing-rules", "org:settings:write", (ctx: RouteContext) => {
+            out := createRule(ctx.services, orgOf(ctx), ctx.bodyJson, ctx.principal.userId)
+            if out.problem == "" { log(ctx, "billing_rule.create", "billing_rule", out.value.text("id"), pick(out.value, ["name", "match", "adjustment", "managedAccountIds"])) }
+            return reply(out)
+        }),
+        route("PUT", "/billing-rules/:id", "org:settings:write", (ctx: RouteContext) => {
+            out := updateRule(ctx.services, orgOf(ctx), idOf(ctx), ctx.bodyJson)
+            if out.problem == "" { log(ctx, "billing_rule.update", "billing_rule", out.value.text("id"), pick(out.value, ["name", "enabled", "match", "adjustment", "managedAccountIds"])) }
+            return reply(out)
+        }),
+        route("DELETE", "/billing-rules/:id", "org:settings:write", (ctx: RouteContext) => {
+            out := deleteRule(ctx.db, orgOf(ctx), idOf(ctx))
+            if out.problem == "" { log(ctx, "billing_rule.delete", "billing_rule", idOf(ctx), Json {}) }
+            return reply(out)
+        })
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Invoices
+// ---------------------------------------------------------------------------
+
+func logCreated(ctx: RouteContext, invoice: Json) void {
+    log(ctx, "invoice.create", "invoice", invoice.text("id"), pick(invoice, ["managedAccountId", "periodFrom", "periodTo", "supersedesInvoiceId"]))
+}
+
+func logSent(ctx: RouteContext, invoice: Json) void {
+    delivery := invoice.get("delivery")
+    var nobody: string[] = []
+    log(ctx, "invoice.send", "invoice", invoice.text("id"), pick(invoice, ["number", "managedAccountName"]).merge(Json {
+        resend: ctx.bodyJson.flag("resend"), deliveryStatus: delivery.present() ? delivery.get("status") : jsonValue(null),
+        recipients: delivery.present() ? delivery.get("recipients") : jsonValue(nobody), delivered: delivery.num("delivered"), deliveryError: delivery.present() ? delivery.get("error") : jsonValue(null)
+    }))
+}
+
+func voided(ctx: RouteContext) HttpReply {
+    out := voidInvoice(ctx.services, orgOf(ctx), idOf(ctx), ctx.principal.userId, ctx.bodyJson.text("reason"), ctx.bodyJson.flag("supersede"))
+    if out.problem != "" { return refusal(out) }
+    invoice := out.value.get("invoice")
+    replacement := out.value.get("replacement")
+    log(ctx, "invoice.void", "invoice", invoice.text("id"), Json { number: invoice.get("number"), reason: ctx.bodyJson.text("reason"), supersededByInvoiceId: replacement.present() ? replacement.get("id") : jsonValue(null) })
+    if replacement.present() { logCreated(ctx, replacement) }
+    return reply(out)
+}
+
+func attached(name: string) Json { return Json { "Content-Disposition": "attachment; filename=\"" + name + "\"" } }
+
+func invoiceRoutes() Route[] {
+    return [
+        route("GET", "/invoices", "invoices:read", (ctx: RouteContext) => reply(listInvoices(ctx.db, orgOf(ctx), ctx.req.queryParam("managedAccountId"), ctx.req.queryParam("status")))),
+        route("GET", "/invoices/:id", "invoices:read", (ctx: RouteContext) => reply(findInvoice(ctx.services, orgOf(ctx), idOf(ctx)))),
+        route("GET", "/invoices/:id/export", "invoices:read", (ctx: RouteContext) => {
+            out := findInvoice(ctx.services, orgOf(ctx), idOf(ctx))
+            if out.problem != "" { return refusal(out) }
+            return httpReply(200, attached(invoiceFile(out.value, "csv")).merge(Json { "Content-Type": "text/csv; charset=utf-8" }), invoiceCsv(out.value))
+        }),
+        route("GET", "/invoices/:id/pdf", "invoices:read", (ctx: RouteContext) => {
+            out := findInvoice(ctx.services, orgOf(ctx), idOf(ctx))
+            if out.problem != "" { return refusal(out) }
+            return httpBytes(200, attached(invoiceFile(out.value, "pdf")).merge(Json { "Content-Type": "application/pdf" }), pdfOf(ctx.services, orgOf(ctx), out.value))
+        }),
+        route("POST", "/invoices", "invoices:write", (ctx: RouteContext) => {
+            out := createInvoice(ctx.services, orgOf(ctx), ctx.bodyJson, ctx.principal.userId)
+            if out.problem == "" { logCreated(ctx, out.value) }
+            return reply(out)
+        }),
+        route("PUT", "/invoices/:id", "invoices:write", (ctx: RouteContext) => {
+            out := updateInvoice(ctx.services, orgOf(ctx), idOf(ctx), ctx.bodyJson)
+            if out.problem == "" { log(ctx, "invoice.update", "invoice", out.value.text("id"), pick(out.value, ["periodFrom", "periodTo"])) }
+            return reply(out)
+        }),
+        route("DELETE", "/invoices/:id", "invoices:write", (ctx: RouteContext) => {
+            out := deleteInvoice(ctx.db, orgOf(ctx), idOf(ctx))
+            if out.problem == "" { log(ctx, "invoice.delete", "invoice", idOf(ctx), Json {}) }
+            return reply(out)
+        }),
+        route("POST", "/invoices/:id/approve", "invoices:issue", (ctx: RouteContext) => {
+            out := approveInvoice(ctx.services, orgOf(ctx), idOf(ctx), ctx.principal.userId)
+            if out.problem == "" {
+                log(ctx, "invoice.approve", "invoice", out.value.text("id"), pick(out.value, ["number", "managedAccountName", "periodFrom", "periodTo", "currency"]).merge(Json { billed: out.value.get("totals").get("billed"), rateDate: out.value.get("derivation").get("rateDate") }))
+            }
+            return reply(out)
+        }),
+        route("POST", "/invoices/:id/send", "invoices:issue", (ctx: RouteContext) => {
+            out := sendInvoice(ctx.services, orgOf(ctx), idOf(ctx), ctx.principal.userId, ctx.bodyJson.flag("resend"))
+            if out.problem == "" { logSent(ctx, out.value) }
+            return reply(out)
+        }),
+        route("POST", "/invoices/:id/void", "invoices:issue", (ctx: RouteContext) => voided(ctx))
+    ]
+}
+
+export func invoicingDomain() Domain {
+    var routes: Route[] = []
+    for group in [customerRoutes(), profileRoutes(), ruleRoutes(), invoiceRoutes()] { for r in group { routes.push(r) } }
+    return Domain { name: "invoicing", routes }
+}
+
+[cfg(test)]
+mod tests {
+    import { SqlDb, openSql, sqlExec } from "std/sql"
+    import { jwtSignHs256 } from "std/crypto"
+    import { makeHttpRequest } from "std/http"
+    import { assert, assertContains, assertEq } from "std/testing"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { ApiServices } from "../types"
+    import { ApiRouter, makeApiRouter } from "../router"
+    import { initCoreSchema } from "../schema_sql"
+    import { addMember, addOrganization, addUser } from "../identity"
+
+    struct World {
+        db: SqlDb
+        api: ApiRouter
+        key: string
+    }
+
+    func run(db: SqlDb, sql: string) void {
+        match sqlExec(db, sql, []) { ok(_) => {}, err(e) => { assert(false, e.message) } }
+    }
+
+    // One cost centre with an account under it that spent $100 in November.
+    func world() World {
+        db := openSql(":memory:", Json {})
+        initCoreSchema(db)
+        services := ApiServices { db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hostServices: HostServices {}, nowSec: () => 1797000000 }
+        addUser(services, "u1", "ann@acme.test", "Ann")
+        addOrganization(services, "o1", "Agency", 0)
+        addMember(services, "o1", "u1", "owner")
+        run(db, "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a1', 'o1', 'aws', 'Main', 'x', 'x')")
+        run(db, "INSERT INTO cost_daily (organization_id, account_id, plugin_id, day, service, region, resource_id, tags, tags_hash, currency, amount, usage_amount, usage_unit, amortized_amount, charge_type) VALUES ('o1', 'a1', 'aws', '2026-11-10', 'EC2', 'eu', '', '{}', '', 'USD', 100, 1, 'Hrs', 100, 'usage')")
+        key := jwtSignHs256(Json { sub: "u1", email: "ann@acme.test", exp: 1797003600 }, "s", Json {})
+        return World { db, api: makeApiRouter([invoicingDomain()], services), key }
+    }
+
+    func ask(w: World, method: string, path: string, body: Json) HttpReply {
+        return w.api.handle(makeHttpRequest(method, "https://app.test/api/org/o1" + path, Json { Authorization: "Bearer " + w.key, "Content-Type": "application/json" }, body.encode()))
+    }
+
+    func sent(w: World, method: string, path: string, body: Json, status: number) Json {
+        out := ask(w, method, path, body)
+        assertEq(method + " " + path + " " + out.status() + (out.status() == status ? "" : out.bodyText()), method + " " + path + " " + status)
+        return readJson(out.bodyText())
+    }
+
+    [test]
+    func an_invoice_is_frozen_numbered_and_replaced() {
+        w := world()
+        profile := sent(w, "POST", "/billing-profiles", Json { name: "Standard", numberPrefix: "AG", numberStart: 7, paymentTermsDays: 30, taxRates: [{ name: "VAT", rate: 20 }] }, 200)
+        customer := sent(w, "POST", "/managed-accounts", Json { name: "Acme", billingCurrency: "USD", costCentreIds: [], accountIds: ["a1"], billingProfileId: profile.text("id") }, 200)
+        clash := sent(w, "POST", "/managed-accounts", Json { name: "Other", billingCurrency: "USD", costCentreIds: [], accountIds: ["a1"] }, 409)
+        assertEq(clash.rows("conflicts")[0].text("ownerName"), "Acme")
+        _r := sent(w, "POST", "/billing-rules", Json { name: "Markup", enabled: true, priority: 10, "match": {}, adjustment: { kind: "percentage", percent: 10 } }, 200)
+        draft := sent(w, "POST", "/invoices", Json { managedAccountId: customer.text("id"), periodFrom: "2026-11-01", periodTo: "2026-11-30" }, 200)
+        // $100, 10% on top, then 20% tax.
+        assertEq(draft.get("totals").get("billed").encode(), "{\"USD\":132}")
+        assert(draft.flag("live"), "a draft follows live spend")
+
+        path := "/invoices/" + draft.text("id")
+        approved := sent(w, "POST", path + "/approve", Json {}, 200)
+        assertEq(approved.text("number"), "AG-2026-0007")
+        run(w.db, "UPDATE cost_daily SET amount = 900, amortized_amount = 900")
+        assertEq(sent(w, "GET", path, Json {}, 200).get("totals").get("billed").num("USD"), 132)
+        assertContains(sent(w, "DELETE", path, Json {}, 409).text("error"), "its figures are frozen")
+        assertContains(ask(w, "GET", path + "/export", Json {}).bodyText(), "AG-2026-0007,Acme,2026-11-01,2026-11-30,account,Main,USD,100,10,110,1,")
+        assertEq(ask(w, "GET", path + "/pdf", Json {}).bodyBytes().slice(0, 5).text(), "%PDF-")
+        assertEq(sent(w, "POST", path + "/send", Json {}, 200).get("delivery").text("status"), "no_targets")
+
+        both := sent(w, "POST", path + "/void", Json { reason: "Wrong month", supersede: true }, 200)
+        assertEq(both.get("invoice").text("supersededByInvoiceId"), both.get("replacement").text("id"))
+        assertEq(both.get("replacement").get("totals").get("billed").num("USD"), 1188)
+        assertEq(sent(w, "DELETE", "/billing-profiles/" + profile.text("id"), Json {}, 409).rows("customers")[0].asText(), "Acme")
+    }
+
+    [test]
+    func spend_nobody_is_billed_for_can_be_assigned() {
+        w := world()
+        customer := sent(w, "POST", "/managed-accounts", Json { name: "Acme", billingCurrency: "USD", costCentreIds: [], accountIds: [] }, 200)
+        period := "/managed-accounts/unassigned?from=2026-11-01&to=2026-11-30"
+        assertEq(sent(w, "GET", period, Json {}, 200).rows("rows")[0].text("name"), "Main")
+        want := Json { managedAccountId: customer.text("id"), costCentreIds: [], accountIds: ["a1"] }
+        preview := sent(w, "POST", "/managed-accounts/assignments/preview", want.merge(Json { periodFrom: "2026-11-01", periodTo: "2026-11-30" }), 200)
+        assertEq(preview.get("total").num("USD"), 100)
+        assertEq(sent(w, "POST", "/managed-accounts/assignments", want, 200).rows("changes").length, 1)
+        assertEq(sent(w, "GET", period, Json {}, 200).get("totals").get("assigned").num("USD"), 100)
+    }
+}

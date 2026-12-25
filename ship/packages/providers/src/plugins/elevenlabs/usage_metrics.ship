@@ -1,0 +1,199 @@
+import { jsonValue } from "std/json"
+import { trim, join, len, substring, contains, replace, toLower, toUpper } from "std/str"
+import { floor, max, fixed, finite, parseNumber } from "std/math"
+import { testPattern, findMatches } from "std/regex"
+import { isoMillis } from "std/time"
+import { dict, includes, sorted } from "std/collections"
+
+export func usageQueryPath() string {
+    return "/v1/workspace/analytics/query/usage-by-product-over-time"
+}
+
+func dayMs() number { return 86400000 }
+// Date.UTC(2020, 0, 1)
+func minStartMs() number { return 1577836800000 }
+
+export func usageQueryBody(group: string, startMs: number, endMs: number) Json {
+    alignedStart := floor(startMs / dayMs()) * dayMs()
+    return Json {
+        start_time: max(minStartMs(), alignedStart),
+        end_time: max(minStartMs(), endMs),
+        interval_seconds: 86400,
+        group_by: [group],
+        time_zone: "UTC"
+    }
+}
+
+func unitLabel(rawUnit: string) string {
+    u := toLower(rawUnit)
+    if u == "ms" { return "ms" }
+    if u == "s" { return "seconds" }
+    if u == "min" { return "minutes" }
+    if u == "duration" { return "seconds" }
+    if u == "credits" { return "credits" }
+    if u == "usd" { return "USD" }
+    if u == "eur" { return "EUR" }
+    if u == "inr" { return "INR" }
+    if u == "pln" { return "PLN" }
+    if u == "gbp" { return "GBP" }
+    if u == "ratio" { return "ratio" }
+    if u == "rating" { return "rating" }
+    return ""
+}
+
+func humaniseColumn(column: string) string {
+    var spaced = replace(column, "_", " ")
+    spaced = replace(spaced, "-", " ")
+    tokens := findMatches("[^\\s]+", "", spaced).list()
+    var words: string[] = []
+    for tok in tokens {
+        parts := tok.list()
+        if parts.length > 0 && parts[0].asText() != "" {
+            words.push(parts[0].asText())
+        }
+    }
+    joined := trim(join(words, " "))
+    if joined == "" { return column }
+    return toUpper(substring(joined, 0, 1)) + substring(joined, 1, len(joined))
+}
+
+func parseStamp(cell: Json) Json {
+    if !cell.present() { return jsonValue(null) }
+    if cell.kind() == "number" {
+        n := cell.asNum()
+        if !finite(n) { return jsonValue(null) }
+        return jsonValue(n < 1000000000000 ? n * 1000 : n)
+    }
+    if cell.kind() == "string" {
+        s := cell.asText()
+        if s == "" { return jsonValue(null) }
+        iso := contains(s, "T") ? s : replace(s, " ", "T")
+        zoned := testPattern("(?:Z|[+-][0-9]{2}:?[0-9]{2})$", "", iso) ? iso : iso + "Z"
+        ms := isoMillis(zoned)
+        return finite(ms) ? jsonValue(ms) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+func cellToNumber(cell: Json) Json {
+    if cell.kind() == "number" && finite(cell.asNum()) { return cell }
+    if cell.kind() == "string" && trim(cell.asText()) != "" {
+        n := parseNumber(trim(cell.asText()))
+        if finite(n) { return jsonValue(n) }
+    }
+    return jsonValue(null)
+}
+
+export func usageSeriesFor(body: Json, group: string, key: string) Json[] {
+    if body.kind() != "object" { return [] }
+    columns := body.rows("columns")
+    types := body.rows("column_types")
+    units := body.rows("column_units")
+    timeNames := ["time", "timestamp", "bucket", "bucket_start", "start_time", "date"]
+
+    var timeIdx = -1
+    var ti = 0
+    for ti < types.length {
+        if types[ti].asText() == "DateTime" {
+            timeIdx = ti
+            break
+        }
+        ti = ti + 1
+    }
+    if timeIdx < 0 {
+        var ci = 0
+        for ci < columns.length {
+            if includes(timeNames, toLower(columns[ci].asText())) {
+                timeIdx = ci
+                break
+            }
+            ci = ci + 1
+        }
+    }
+
+    var groupIdx = -1
+    var gi = 0
+    for gi < columns.length {
+        if toLower(columns[gi].asText()) == group {
+            groupIdx = gi
+            break
+        }
+        gi = gi + 1
+    }
+
+    if timeIdx < 0 || groupIdx < 0 { return [] }
+
+    var measureNames: string[] = []
+    var measureIndices: number[] = []
+    var mi = 0
+    for mi < columns.length {
+        tName := mi < types.length ? types[mi].asText() : ""
+        if mi != timeIdx && mi != groupIdx && (tName == "Float" || tName == "Int") {
+            measureNames.push(columns[mi].asText())
+            measureIndices.push(mi)
+        }
+        mi = mi + 1
+    }
+
+    if measureIndices.length == 0 { return [] }
+
+    var stampList: number[] = []
+    seenStamp := dict<bool>()
+    sums := dict<number>()
+
+    for row in body.rows("rows") {
+        if row.kind() != "array" { continue }
+        gCell := row.at(groupIdx)
+        gText := gCell.present() ? gCell.asText() : ""
+        if gText != key { continue }
+        stampVal := parseStamp(row.at(timeIdx))
+        if stampVal.kind() != "number" { continue }
+        stamp := stampVal.asNum()
+        stampKey := "" + stamp
+        if !seenStamp.has(stampKey) {
+            seenStamp.put(stampKey, true)
+            stampList.push(stamp)
+        }
+        var k = 0
+        for k < measureIndices.length {
+            colIdx := measureIndices[k]
+            numVal := cellToNumber(row.at(colIdx))
+            if numVal.kind() == "number" {
+                cellKey := stampKey + ":" + k
+                sums.put(cellKey, sums.getOr(cellKey, 0) + numVal.asNum())
+            }
+            k = k + 1
+        }
+    }
+
+    orderedStamps := sorted(stampList, (a: number, b: number) => a - b)
+    var series: Json[] = []
+    var sIdx = 0
+    for sIdx < measureIndices.length {
+        var points: Json[] = []
+        var anyNonZero = false
+        for stamp in orderedStamps {
+            cellKey := "" + stamp + ":" + sIdx
+            rawVal := sums.getOr(cellKey, 0)
+            rounded := parseNumber(fixed(rawVal, 4))
+            val := finite(rounded) ? rounded : rawVal
+            if val != 0 { anyNonZero = true }
+            points.push(Json { timestamp: stamp, value: val })
+        }
+        if anyNonZero {
+            colIdx := measureIndices[sIdx]
+            rawUnit := colIdx < units.length && units[colIdx].kind() == "string" ? units[colIdx].asText() : ""
+            uLabel := unitLabel(rawUnit)
+            var entry = Json {
+                label: humaniseColumn(measureNames[sIdx]),
+                points
+            }
+            if uLabel != "" {
+                entry = entry.set("unit", jsonValue(uLabel))
+            }
+            series.push(entry)
+        }
+        sIdx = sIdx + 1
+    }
+    return series
+}

@@ -1,0 +1,212 @@
+import { sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { compareText, dict } from "std/collections"
+import { floor, max, min } from "std/math"
+import { isoFromMillis, isoMillis, wallMillis } from "std/time"
+import { eprintln } from "std/io"
+import { join, substring } from "std/str"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { emailConfigured, Alert, Delivery, Email, Outcome, Routed, appUrl, nobodyElse, outcomeOf, routeAlert, sendEmail, nothingRouted } from "./deliver"
+import { Digest, digestHtml, textLines, withOpening, writeDigest } from "./digest_week"
+import { isTrue } from "./team"
+
+// The weekly digest: last week's spend and what happened, sent to whoever asked
+// for it. It counts as sent only where somebody took it.
+
+const DAY_MS = 86400000
+const MAX_ATTEMPTS = 3
+const PER_TICK = 4
+const NOBODY = "Nothing is routed to receive the digest. Tick “Weekly digest” on a Slack channel or Teams webhook, or add an email recipient"
+
+func localMillis(now: number, zone: string) number {
+    wall := wallMillis(now * 1000, zone)
+    return wall > 0 ? wall : now * 1000
+}
+
+// The Monday that began the last full week, where the organization is.
+export func lastWeek(now: number, zone: string) string {
+    wall := localMillis(now, zone)
+    // 1 January 1970 was a Thursday.
+    sinceMonday := (floor(wall / DAY_MS) + 3) % 7
+    return substring(isoFromMillis(wall - (sinceMonday + 7) * DAY_MS), 0, 10)
+}
+
+export func digestDue(now: number, zone: string, sendDay: number, sendHour: number) bool {
+    due := isoMillis(lastWeek(now, zone) + "T00:00:00.000Z") + (6 + min(7, max(1, sendDay))) * DAY_MS + min(23, max(0, sendHour)) * 3600000
+    return localMillis(now, zone) >= due
+}
+
+// ---------------------------------------------------------------------------
+// Sending it
+// ---------------------------------------------------------------------------
+
+func deliverDigest(services: ApiServices, orgId: string, digest: Digest, weekStart: string, origin: string) Outcome {
+    base := appUrl(services, "/org/" + orgId + "/costs")
+    org := findRow(services.db, "SELECT display_name FROM organizations WHERE id = $1", [jsonValue(orgId)])
+    // The digest already goes out at an hour somebody chose, so quiet hours don't hold it.
+    var routed = routeAlert(services, Alert {
+        orgId, trigger: "weeklyDigest", severity: "info", title: digest.title, body: join(textLines(digest, "*"), "\n"),
+        context: org.row.text("display_name") != "" ? org.row.text("display_name") + " · Infrawrench weekly digest" : "", url: base, pushData: jsonValue(null), facts: Json { teamsBody: join(textLines(digest, ""), "\n\n") }
+    }, nobodyElse(), "", true)
+    text := digest.title + "\n\n" + join(textLines(digest, ""), "\n") + (base != "" ? "\n\nView in Infrawrench: " + base : "")
+    recipients := rowsOrLog(services.db, "Digest recipients", "SELECT email FROM digest_email_recipients WHERE organization_id = $1", [jsonValue(orgId)])
+    if recipients.length > 0 && !emailConfigured() { eprintln("Digest of " + orgId + ": it has " + recipients.length + " email recipient(s), but this server cannot send email") }
+    for row in recipients {
+        if !emailConfigured() { break }
+        address := row.text("email")
+        problem := sendEmail(services, Email { to: address, subject: digest.title, text, html: digestHtml(digest, base), traceKey: "digest:" + orgId + ":" + weekStart + ":" + origin + ":" + address, unsubscribe: "" })
+        if problem != "" { eprintln("Digest to " + address + ": " + problem) }
+        took := problem == "" ? 1 : 0
+        routed.attempted = routed.attempted + 1
+        routed.succeeded = routed.succeeded + took
+        routed.email.attempted = routed.email.attempted + 1
+        routed.email.succeeded = routed.email.succeeded + took
+    }
+    return outcomeOf(routed, NOBODY + ".", "digest")
+}
+
+func recordOutcome(services: ApiServices, orgId: string, outcome: Outcome, attempt: number) {
+    now := currentUnixSec(services)
+    landed := outcome.status == "succeeded" || outcome.status == "partial"
+    again := outcome.status == "failed" && attempt < MAX_ATTEMPTS
+    match sqlExec(
+        services.db,
+        "UPDATE org_digest_settings SET last_status = $2, last_error = $3, last_attempt_at = $4, updated_at = $4, next_attempt_at = $5" + (landed ? ", last_sent_at = $4" : "") + " WHERE organization_id = $1",
+        [jsonValue(orgId), jsonValue(outcome.status), outcome.error != "" ? jsonValue(outcome.error) : jsonValue(null), jsonValue(isoAt(now)), again ? jsonValue(isoAt(now + (attempt <= 1 ? 900 : 3600))) : jsonValue(null)]
+    ) {
+        ok(_) => {},
+        err(e) => { eprintln("Digest of " + orgId + ": " + e.message) },
+    }
+}
+
+func sendOne(services: ApiServices, orgId: string, weekStart: string, attempt: number, origin: string) Outcome {
+    var digest = writeDigest(services, orgId, weekStart)
+    asked := findRow(services.db, "SELECT narrative_enabled FROM org_digest_settings WHERE organization_id = $1", [jsonValue(orgId)]).row
+    if digest.problem == "" && isTrue(asked, "narrative_enabled") { digest = withOpening(services, digest) }
+    var outcome = Outcome { status: "failed", error: "Could not build the digest: " + digest.problem, routed: nothingRouted() }
+    if digest.problem == "" { outcome = deliverDigest(services, orgId, digest, weekStart, origin) }
+    // Pressing "Send now" with nobody to send to is not an attempt.
+    if origin == "scheduled" || outcome.routed.attempted > 0 { recordOutcome(services, orgId, outcome, attempt) }
+    return outcome
+}
+
+// Somebody pressed "Send now". It is never retried by itself.
+export func sendDigestNow(services: ApiServices, orgId: string) Outcome {
+    now := currentUnixSec(services)
+    zone := findRow(services.db, "SELECT timezone FROM org_digest_settings WHERE organization_id = $1", [jsonValue(orgId)]).row.text("timezone")
+    return sendOne(services, orgId, lastWeek(now, zone != "" ? zone : "UTC"), MAX_ATTEMPTS, "manual-" + isoAt(now))
+}
+
+// Whether this server is the one to do it.
+func won(services: ApiServices, sql: string, args: Json[]) bool {
+    return match sqlExec(services.db, sql, args) {
+        ok(info) => info.num("rowCount") > 0,
+        err(e) => {
+            eprintln("Digest claim: " + e.message)
+            return false
+        },
+    }
+}
+
+export func sendDueDigests(services: ApiServices) void {
+    now := currentUnixSec(services)
+    stamp := isoAt(now)
+    var left = PER_TICK
+    for row in rowsOrLog(services.db, "Digests", "SELECT organization_id, timezone, send_day, send_hour, last_sent_week_start FROM org_digest_settings WHERE enabled = TRUE ORDER BY organization_id", []) {
+        orgId := row.text("organization_id")
+        week := lastWeek(now, row.text("timezone"))
+        if left == 0 || compareText(row.text("last_sent_week_start"), week) >= 0 || !digestDue(now, row.text("timezone"), row.num("send_day"), row.num("send_hour")) { continue }
+        if won(
+            services,
+            "UPDATE org_digest_settings SET last_sent_week_start = $2, attempt_count = 1, last_attempt_at = $3, last_status = 'pending', last_error = NULL, next_attempt_at = NULL, updated_at = $3 WHERE organization_id = $1 AND enabled = TRUE AND (last_sent_week_start IS NULL OR last_sent_week_start < $2)",
+            [jsonValue(orgId), jsonValue(week), jsonValue(stamp)]
+        ) {
+            left = left - 1
+            _sent := sendOne(services, orgId, week, 1, "scheduled")
+        }
+    }
+    for row in rowsOrLog(services.db, "Digest retries", "SELECT organization_id, attempt_count, last_sent_week_start FROM org_digest_settings WHERE enabled = TRUE AND last_status = 'failed' AND next_attempt_at <= $1 AND attempt_count < 3 AND last_sent_week_start IS NOT NULL ORDER BY next_attempt_at LIMIT 4", [jsonValue(stamp)]) {
+        orgId := row.text("organization_id")
+        if won(
+            services,
+            "UPDATE org_digest_settings SET attempt_count = attempt_count + 1, last_attempt_at = $2, last_status = 'pending', next_attempt_at = NULL, updated_at = $2 WHERE organization_id = $1 AND enabled = TRUE AND last_status = 'failed' AND next_attempt_at <= $2",
+            [jsonValue(orgId), jsonValue(stamp)]
+        ) { _sent := sendOne(services, orgId, row.text("last_sent_week_start"), row.num("attempt_count") + 1, "scheduled") }
+    }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { SqlDb, openSql, sqlClose } from "std/sql"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { contains } from "std/str"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { writeCosts } from "./cost_rows"
+
+    // Monday 5 January 2026, 08:00 UTC
+    const MONDAY = 1767600000
+
+    func run(db: SqlDb, sql: string) { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+
+    [test]
+    func weeks_follow_the_clock_where_the_organization_is() {
+        assertEq(lastWeek(MONDAY, "UTC"), "2025-12-29")
+        // Still Sunday in Los Angeles.
+        assertEq(lastWeek(MONDAY - 3600, "America/Los_Angeles"), "2025-12-22")
+        assert(digestDue(MONDAY, "UTC", 1, 8))
+        assert(!digestDue(MONDAY, "UTC", 1, 9))
+        assert(!digestDue(MONDAY, "UTC", 3, 0))
+        assert(digestDue(MONDAY + 3 * 86400, "UTC", 3, 23))
+    }
+
+    [test]
+    func a_digest_goes_out_once_and_is_tried_again_only_if_nobody_got_it() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        clock := dict<number>()
+        clock.put("now", MONDAY)
+        var posts: string[] = []
+        state := dict<bool>()
+        services := ApiServices {
+            db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "https://app.test",
+            hostServices: HostServices { http: HttpHostServices {
+                request: (req: Json) => {
+                    posts.push(req.text("body"))
+                    return state.getOr("up", false) ? Json { status: 200, body: "1" } : Json { status: 500, body: "no" }
+                }
+            } },
+            nowSec: () => clock.getOr("now", 0)
+        }
+        hook := match encrypt("https://hook.test", key, buildAad("msteams", "o", "webhookUrl")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        run(db, "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')")
+        run(db, "INSERT INTO org_digest_settings (organization_id, enabled) VALUES ('o', TRUE)")
+        assertEq(sendDigestNow(services, "o").status, "no_targets")
+        run(db, "INSERT INTO msteams_webhooks (id, organization_id, label, encrypted_url, url_iv, url_digest, url_host, url_hint) VALUES ('w', 'o', 'Ops', '" + hook.ciphertext + "', '" + hook.iv + "', 'd', 'hook.test', 'x')")
+        run(db, "INSERT INTO alert_rules (id, organization_id, name, position, enabled, conditions, destinations) VALUES ('r', 'o', 'Digest', 0, TRUE, '[]', '[{\"kind\":\"msteams\",\"webhookId\":\"w\"}]')")
+        row := (day: string, service: string, amount: number) => Json { accountId: "a", pluginId: "aws", date: day, currency: "USD", service, amount }
+        assertEq(writeCosts(db, "o", [row("2025-12-30", "EC2", 1500), row("2025-12-24", "EC2", 1000), row("2025-12-30", "S3", 5), row("2025-12-01", "S3", 999)]), "")
+
+        sendDueDigests(services)
+        assertEq(posts.length, 1)
+        assert(contains(posts[0], "Spend: $1,505, +$505.00 (+50.5%) vs $1,000 the week before"))
+        assert(contains(posts[0], "Dec 29 – Jan 4"))
+        sendDueDigests(services)
+        assertEq(posts.length, 1)
+        // A quarter of an hour later it is tried again, and this time it lands.
+        clock.put("now", MONDAY + 901)
+        state.put("up", true)
+        sendDueDigests(services)
+        assertEq(posts.length, 2)
+        saved := findRow(db, "SELECT last_status, attempt_count, last_sent_at FROM org_digest_settings", []).row
+        assertEq(saved.text("last_status"), "succeeded")
+        assertEq(saved.num("attempt_count"), 2)
+        clock.put("now", MONDAY + 90000)
+        sendDueDigests(services)
+        assertEq(posts.length, 2)
+    }
+}

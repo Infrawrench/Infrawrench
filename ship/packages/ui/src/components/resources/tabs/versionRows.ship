@@ -1,0 +1,32 @@
+import { sorted } from "std/collections"
+import { finite, parseNumber } from "std/math"
+
+// Newest first: by number when versions are numbered, or else by when they were made.
+export func newestFirst(versions: Json[]) Json[] {
+    return sorted(versions, (a: Json, b: Json) => {
+        one := parseNumber(a.text("id"))
+        two := parseNumber(b.text("id"))
+        if a.text("id") != "" && b.text("id") != "" && finite(one) && finite(two) { return two - one }
+        return a.text("createdAt") < b.text("createdAt") ? 1 : a.text("createdAt") > b.text("createdAt") ? -1 : 0
+    })
+}
+
+export func stateLook(state: string) string {
+    if state == "enabled" { return "bg-green-500/10 text-success" }
+    return state == "disabled" ? "bg-yellow-500/10 text-warning" : "bg-red-500/10 text-danger"
+}
+
+[cfg(test)]
+mod tests {
+    import { map } from "std/collections"
+    import { join } from "std/str"
+    import { assertEq } from "std/testing"
+
+    func ids(rows: Json[]) string { return join(map(newestFirst(rows), (row: Json) => row.text("id")), ",") }
+
+    [test]
+    func the_newest_version_is_first() {
+        assertEq(ids([Json { id: "2" }, Json { id: "10" }, Json { id: "1" }]), "10,2,1")
+        assertEq(ids([Json { id: "a", createdAt: "2026-01-01" }, Json { id: "b", createdAt: "2026-02-01" }]), "b,a")
+    }
+}

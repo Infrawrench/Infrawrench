@@ -1,0 +1,153 @@
+import { fromBase64 } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import { parseNumber } from "std/math"
+import { lastIndexOf, startsWith, substring, toLower, trim } from "std/str"
+import { ClientReply } from "@infrawrench/ship-plugin-base/types"
+import { endpointOf } from "@infrawrench/ship-providers/drivers/endpoints"
+import { rawBytes } from "./mysql"
+import { accepted, ask } from "./outbound"
+import { ApiServices } from "./types"
+
+// Turso and other libSQL servers (Hrana 2, as JSON over HTTP). Each call opens
+// a stream, asks, and closes it, all in one request.
+
+const LARGEST_ANSWER = 67108864
+const ANSWER_MS = 60000
+
+struct Place {
+    url: string
+    token: string
+    problem: string
+}
+
+func placeOf(connection: string) Place {
+    bad := (problem: string) => Place { url: "", token: "", problem }
+    written := trim(connection)
+    plain := startsWith(toLower(written), "http:")
+    to := endpointOf(written, ["libsql", "https", "http"], plain ? 80 : 443)
+    if to.problem != "" { return bad(to.problem) }
+    folder := substring(to.path, 0, lastIndexOf(to.path, "/") + 1)
+    host := lastIndexOf(to.host, ":") >= 0 ? "[" + to.host + "]" : to.host
+    return Place { url: (plain ? "http://" : "https://") + host + ":" + to.port + "/" + folder + "v2/pipeline", token: to.query.text("authToken"), problem: "" }
+}
+
+func argument(value: Json) Json {
+    kind := value.kind()
+    if kind == "null" || kind == "missing" { return Json { "type": "null" } }
+    if kind == "boolean" { return Json { "type": "integer", value: value.asBool() ? "1" : "0" } }
+    if kind == "number" { return Json { "type": "float", value } }
+    return Json { "type": "text", value: kind == "string" ? value.asText() : value.encode() }
+}
+
+func statement(sql: string, params: Json[], rows: bool) Json {
+    var args: Json[] = []
+    var none: Json[] = []
+    for p in params { args.push(argument(p)) }
+    return Json { sql, args: jsonValue(args), named_args: jsonValue(none), want_rows: rows }
+}
+
+func valueOf(value: Json) Json {
+    kind := value.text("type")
+    if kind == "integer" {
+        // One that a number cannot hold exactly keeps every digit, as text.
+        n := parseNumber(value.text("value"))
+        return n > 9007199254740991 || n < -9007199254740991 ? value.get("value") : jsonValue(n)
+    }
+    if kind == "blob" {
+        // Sent without the padding that base64 usually ends in.
+        text := value.text("base64")
+        whole := fromBase64(text)
+        body := whole.present() ? whole : fromBase64(text + "=")
+        return rawBytes(body.present() ? body : fromBase64(text + "=="))
+    }
+    return kind == "null" ? jsonValue(null) : value.get("value")
+}
+
+func rowsOf(result: Json) Json {
+    var out: Json[] = []
+    names := result.rows("cols")
+    for given in result.rows("rows") {
+        var row = Json {}
+        for i, value := range given.list() {
+            name := names[i].text("name")
+            // The first of two columns with one name is the one shown.
+            if !row.get(name).exists() { row = row.set(name, valueOf(value)) }
+        }
+        out.push(row)
+    }
+    return jsonValue(out)
+}
+
+func said(problem: Json) string { return (problem.text("code") != "" ? problem.text("code") : "UNKNOWN") + ": " + problem.text("message") }
+
+struct Told {
+    response: Json
+    problem: string
+    status: number
+}
+
+func told(services: ApiServices, connection: string, request: Json) Told {
+    refuse := (problem: string, status: number) => Told { response: Json {}, problem, status }
+    place := placeOf(connection)
+    if place.problem != "" { return refuse(place.problem, 400) }
+    var headers = Json { "content-type": "application/json" }
+    if place.token != "" { headers = headers.set("authorization", "Bearer " + place.token) }
+    body := Json { requests: jsonValue([request, Json { "type": "close" }]) }
+    reply := ask(services, Json { method: "POST", url: place.url, headers, body: body.encode(), timeoutMs: ANSWER_MS, maxBytes: LARGEST_ANSWER })
+    status := reply.num("status")
+    if status == 0 { return refuse(reply.text("error"), 502) }
+    answer := readJson(reply.text("body"))
+    if !accepted(reply) {
+        if answer.get("message").present() { return refuse(said(answer), 400) }
+        plain := reply.get("headers").text("content-type")
+        words := (plain == "" || plain == "text/plain") && trim(reply.text("body")) != "" ? ": " + trim(reply.text("body")) : ""
+        return refuse("SERVER_ERROR: Server returned HTTP status " + status + words, 400)
+    }
+    first := answer.get("results").at(0)
+    if first.text("type") == "error" { return refuse(said(first.get("error")), 400) }
+    if first.text("type") != "ok" { return refuse("The server's answer is not one a libSQL server gives", 502) }
+    return Told { response: first.get("response").get("result"), problem: "", status: 200 }
+}
+
+func once(services: ApiServices, connection: string, sql: string, params: Json[], shape: (result: Json) => Json) ClientReply {
+    got := told(services, connection, Json { "type": "execute", stmt: statement(sql, params, true) })
+    if got.problem != "" { return ClientReply.Err(got.problem, got.status) }
+    return ClientReply.Ok(shape(got.response))
+}
+
+export func libsqlQuery(services: ApiServices, connection: string, sql: string, params: Json[]) ClientReply {
+    return once(services, connection, sql, params, rowsOf)
+}
+
+export func libsqlExecute(services: ApiServices, connection: string, sql: string, params: Json[]) ClientReply {
+    return once(services, connection, sql, params, (result: Json) => jsonValue(result.num("affected_row_count")))
+}
+
+// In libSQL's own read-only transaction, where the server refuses any write.
+// The statement only runs if that transaction began. The caller has made sure
+// that there is one statement.
+export func libsqlReadOnly(services: ApiServices, connection: string, sql: string, params: Json[]) ClientReply {
+    var none: Json[] = []
+    began := Json { "type": "ok", step: 0 }
+    steps := [Json { stmt: statement("BEGIN TRANSACTION READONLY", none, false) }, Json { condition: began, stmt: statement(sql, params, true) }, Json { condition: began, stmt: statement("ROLLBACK", none, false) }]
+    got := told(services, connection, Json { "type": "batch", batch: Json { steps: jsonValue(steps) } })
+    if got.problem != "" { return ClientReply.Err(got.problem, got.status) }
+    for i in [0, 1] {
+        problem := got.response.get("step_errors").at(i)
+        if problem.present() { return ClientReply.Err(said(problem), 400) }
+    }
+    result := got.response.get("step_results").at(1)
+    return result.present() ? ClientReply.Ok(rowsOf(result)) : ClientReply.Err("The server did not run the query", 502)
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_connection_string_leads_to_one_address() {
+        assertEq(placeOf("libsql://db-org.turso.io?authToken=a%2Bb").url, "https://db-org.turso.io:443/v2/pipeline")
+        assertEq(placeOf("libsql://db-org.turso.io?authToken=a%2Bb").token, "a+b")
+        assertEq(placeOf("http://h:8080/ns/x").url, "http://h:8080/ns/v2/pipeline")
+        for bad in ["file:/etc/passwd", "file:local.db", ":memory:", "", "ws://h", "libsql://"] { assert(placeOf(bad).problem != "", bad) }
+    }
+}

@@ -1,0 +1,16 @@
+// What the window says over or above whatever is open.
+export struct NoticeState {
+    incidents: Json[] = []
+    incidentScope: string = ""
+    freeze: Json = Json {}
+    freezeScope: string = ""
+    freezeChanged: number = 0
+    // Gone until the window is opened again.
+    dismissed: string[] = []
+    pingsStarted: bool = false
+    pingsChanged: number = 0
+    pingsChecked: number = 0
+    checkingPings: bool = false
+    calls: Json[] = []
+    callScope: string = ""
+}

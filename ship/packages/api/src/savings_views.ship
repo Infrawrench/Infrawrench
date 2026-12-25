@@ -1,0 +1,440 @@
+import { HttpReply, httpJson } from "std/http"
+import { compareText, dict, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite, max, parseNumber } from "std/math"
+import { indexOf, len, replace, split, substring, toLower, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { decodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, hasPermission, jsonColumn, recordAuditEvent, recordBareEvent, stringsOf, timeOrNull } from "./auth"
+import { Outcome, alreadyThere, broken, done, findRow, refusal, refused, rowsOrLog } from "./found"
+import { Batch, rowsIn, takeTurn, together } from "./trials"
+import { canSee } from "./sharing"
+import { seesWhole, viewOf } from "./cost_rows"
+import { Window, dayOf, dayPlus } from "./ranges"
+import { realizedReport } from "./realized"
+import { savingsSettings } from "./savings_events"
+import { mark, mentions, ranked } from "./savings_findings"
+import { appUrl } from "./deliver"
+
+// The savings findings as people work through them: the list and its filters,
+// moving findings along, and the views somebody saved.
+
+const KINDS = ["orphan", "oversized", "extended_support", "seat"]
+const STATUSES = ["ready", "in_progress", "completed", "archived"]
+const SORTS = ["savings", "detected", "name", "status_changed"]
+const FIELDS = ["kinds", "pluginIds", "accountIds", "regions", "tags", "minMonthlySavings", "detectedFrom", "detectedTo", "search"]
+const WRONG_STATUS = "status must be open, ready, in_progress, completed, archived or all."
+const MOST_VALUES = 200
+const MOST_TAGS = 20
+const REALIZED_DAYS = 30
+const COLUMNS = "id, name, description, status, filter, sort, created_by_user_id, created_at, updated_at"
+
+func nullable(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+// ---------------------------------------------------------------------------
+// What a view may say
+// ---------------------------------------------------------------------------
+
+struct Terms {
+    values: string[]
+    problem: string
+}
+
+func termsOf(raw: Json, field: string) Terms {
+    out := Terms { values: [], problem: "" }
+    if !raw.present() { return out }
+    if raw.kind() != "array" { return Terms { values: [], problem: "filter." + field + " must be a list." } }
+    if raw.list().length > MOST_VALUES { return Terms { values: [], problem: "filter." + field + " takes at most " + MOST_VALUES + " values." } }
+    for v in raw.list() {
+        if v.kind() != "string" || trim(v.asText()) == "" { return Terms { values: [], problem: "filter." + field + " must hold non-empty strings." } }
+        if !includes(out.values, trim(v.asText())) { out.values.push(trim(v.asText())) }
+    }
+    return out
+}
+
+// Empty lists and blank fields are left out, so "no filter" is stored one way.
+func meantFilter(raw: Json) Outcome {
+    if !raw.present() { return done(Json {}) }
+    if raw.kind() != "object" { return refused(400, "filter must be an object.") }
+    for key in raw.keys() { if !includes(FIELDS, key) { return refused(400, "Unknown filter field: " + key) } }
+    var out = Json {}
+    for field in ["kinds", "pluginIds", "accountIds", "regions"] {
+        terms := termsOf(raw.get(field), field)
+        if terms.problem != "" { return refused(400, terms.problem) }
+        if field == "kinds" { for k in terms.values { if !includes(KINDS, k) { return refused(400, "Unknown finding kind: " + k) } } }
+        if terms.values.length > 0 { out = out.set(field, jsonValue(terms.values)) }
+    }
+    if raw.get("tags").present() {
+        if raw.get("tags").kind() != "array" { return refused(400, "filter.tags must be a list.") }
+        if raw.rows("tags").length > MOST_TAGS { return refused(400, "filter.tags takes at most " + MOST_TAGS + " terms.") }
+        var tags: Json[] = []
+        for t in raw.rows("tags") {
+            if t.kind() != "object" { return refused(400, "Each tag term must be an object.") }
+            if t.get("key").kind() != "string" || trim(t.text("key")) == "" { return refused(400, "Each tag term needs a key.") }
+            values := termsOf(t.get("values"), "tags.values")
+            if values.problem != "" { return refused(400, values.problem) }
+            tags.push(values.values.length > 0 ? Json { key: trim(t.text("key")), values: values.values } : Json { key: trim(t.text("key")) })
+        }
+        if tags.length > 0 { out = out.set("tags", jsonValue(tags)) }
+    }
+    least := raw.get("minMonthlySavings")
+    if least.present() {
+        if least.kind() != "number" || !finite(least.asNum()) || least.asNum() < 0 { return refused(400, "filter.minMonthlySavings must be a number of zero or more.") }
+        if least.asNum() > 0 { out = out.set("minMonthlySavings", least) }
+    }
+    for field in ["detectedFrom", "detectedTo"] {
+        day := raw.get(field)
+        if !day.present() || day.kind() == "string" && day.asText() == "" { continue }
+        if day.kind() != "string" || !testPattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "", day.asText()) { return refused(400, "filter." + field + " must be a YYYY-MM-DD date.") }
+        out = out.set(field, day)
+    }
+    if out.text("detectedFrom") != "" && out.text("detectedTo") != "" && out.text("detectedFrom") > out.text("detectedTo") { return refused(400, "filter.detectedFrom must not be after detectedTo.") }
+    words := raw.get("search")
+    if words.present() {
+        if words.kind() != "string" { return refused(400, "filter.search must be a string.") }
+        if len(words.asText()) > 200 { return refused(400, "filter.search must be at most 200 characters.") }
+        if trim(words.asText()) != "" { out = out.set("search", jsonValue(trim(words.asText()))) }
+    }
+    return done(out)
+}
+
+func meantSort(raw: Json) Outcome {
+    if !raw.present() { return done(Json { field: "savings", direction: "desc" }) }
+    if raw.kind() != "object" { return refused(400, "sort must be an object.") }
+    if !includes(SORTS, raw.text("field")) { return refused(400, "sort.field must be savings, detected, name or status_changed.") }
+    if !includes(["asc", "desc"], raw.text("direction")) { return refused(400, "sort.direction must be asc or desc.") }
+    return done(Json { field: raw.text("field"), direction: raw.text("direction") })
+}
+
+func statusKnown(status: string) bool { return includes(STATUSES, status) || status == "open" || status == "all" }
+
+export func meantView(body: Json) Outcome {
+    if body.kind() != "object" { return refused(400, "Request body must be an object") }
+    name := body.get("name").kind() == "string" ? trim(body.text("name")) : ""
+    if name == "" { return refused(400, "name is required.") }
+    if len(name) > 120 { return refused(400, "name must be at most 120 characters.") }
+    if body.get("description").present() && body.get("description").kind() != "string" { return refused(400, "description must be a string.") }
+    if len(trim(body.text("description"))) > 2000 { return refused(400, "description must be at most 2000 characters.") }
+    status := body.get("status").present() ? body.get("status") : jsonValue("open")
+    if status.kind() != "string" || !statusKnown(status.asText()) { return refused(400, WRONG_STATUS) }
+    filter := meantFilter(body.get("filter"))
+    if filter.problem != "" { return filter }
+    sort := meantSort(body.get("sort"))
+    if sort.problem != "" { return sort }
+    return done(Json { name, description: nullable(trim(body.text("description"))), status, filter: filter.value, sort: sort.value })
+}
+
+func wire(row: Json) Json {
+    filter := meantFilter(jsonColumn(row, "filter"))
+    sort := meantSort(jsonColumn(row, "sort"))
+    return Json {
+        id: row.text("id"), name: row.text("name"), description: row.get("description"), status: statusKnown(row.text("status")) ? row.text("status") : "open",
+        filter: filter.value, sort: sort.problem == "" ? sort.value : Json { field: "savings", direction: "desc" },
+        createdByUserId: row.get("created_by_user_id"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keeping them
+// ---------------------------------------------------------------------------
+
+func viewsOf(ctx: RouteContext, orgId: string) Json[] {
+    var out: Json[] = []
+    for row in rowsOrLog(ctx.db, "Savings views", "SELECT " + COLUMNS + " FROM savings_views WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY name", [jsonValue(orgId)]) { out.push(wire(row)) }
+    return out
+}
+
+func keep(ctx: RouteContext, orgId: string, id: string) Outcome {
+    meant := meantView(ctx.bodyJson)
+    if meant.problem != "" { return meant }
+    m := meant.value
+    taken := refused(409, "A savings view named \"" + m.text("name") + "\" already exists. View names must be unique.")
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    var out = refused(404, "Not found")
+    failed := together(ctx.db, (batch: Batch) => {
+        takeTurn(batch, "savings-views:" + orgId)
+        held := rowsIn(batch, "SELECT id, name FROM savings_views WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+        var there = id == ""
+        var same = false
+        for row in held {
+            if row.text("id") == id { there = true }
+            if row.text("id") != id && toLower(row.text("name")) == toLower(m.text("name")) { same = true }
+        }
+        if !there { return }
+        if same {
+            out = taken
+            return
+        }
+        values := [jsonValue(id != "" ? id : uuid()), jsonValue(orgId), m.get("name"), m.get("description"), m.get("status"), jsonValue(m.get("filter").encode()), jsonValue(m.get("sort").encode()), now]
+        if id == "" { values.push(nullable(ctx.principal.userId)) }
+        rows := rowsIn(batch, id == ""
+            ? "INSERT INTO savings_views (id, organization_id, name, description, status, filter, sort, created_at, updated_at, created_by_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8, $9) RETURNING " + COLUMNS
+            : "UPDATE savings_views SET name = $3, description = $4, status = $5, filter = $6, sort = $7, updated_at = $8 WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL RETURNING " + COLUMNS, values)
+        if rows.length > 0 { out = done(wire(rows[0])) }
+    })
+    if alreadyThere(failed) { return taken }
+    return failed != "" ? broken("Savings view", failed) : out
+}
+
+func saved(ctx: RouteContext, out: Outcome, action: string) HttpReply {
+    if out.problem != "" { return refusal(out) }
+    recordAuditEvent(ctx.services, paramOf(ctx, "orgId"), ctx.principal, action, "savings_view", out.value.text("id"), Json { name: out.value.text("name") })
+    return httpJson(200, out.value, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// The list
+// ---------------------------------------------------------------------------
+
+struct Asked {
+    status: string
+    sort: Json
+    filter: Json
+    problem: string
+}
+
+func listed(ctx: RouteContext, name: string) Json {
+    var out: string[] = []
+    for part in split(ctx.req.queryParam(name), ",") { if trim(part) != "" { out.push(trim(part)) } }
+    return jsonValue(out)
+}
+
+// `tag=team` asks for the tag, `tag=team=web` for a value of it. More values
+// of one tag widen it.
+export func tagTerms(raw: string[]) Json[] {
+    values := dict<string[]>()
+    for one in raw {
+        at := indexOf(one, "=")
+        key := trim(at < 0 ? one : substring(one, 0, at))
+        if key == "" { continue }
+        var held: string[] = []
+        for v in values.getOr(key, held) { held.push(v) }
+        value := at < 0 ? "" : trim(substring(one, at + 1, len(one)))
+        if value != "" { held.push(value) }
+        values.put(key, held)
+    }
+    var out: Json[] = []
+    for key in values.keys() { out.push(values.getOr(key, []).length > 0 ? Json { key, values: values.getOr(key, []) } : Json { key }) }
+    return out
+}
+
+func asked(ctx: RouteContext) Asked {
+    none := (problem: string) => Asked { status: "", sort: Json {}, filter: Json {}, problem }
+    least := ctx.req.queryParam("minSavings")
+    filter := meantFilter(Json {
+        kinds: listed(ctx, "kind"), pluginIds: listed(ctx, "provider"), accountIds: listed(ctx, "account"), regions: listed(ctx, "region"), tags: tagTerms(queryValues(ctx.req.url(), "tag")),
+        minMonthlySavings: least == "" ? jsonValue(null) : amountOf(least), detectedFrom: ctx.req.queryParam("detectedFrom"), detectedTo: ctx.req.queryParam("detectedTo"), search: ctx.req.queryParam("q")
+    })
+    if filter.problem != "" { return none(filter.problem) }
+    status := ctx.req.queryParam("status")
+    if status != "" && !statusKnown(status) { return none(WRONG_STATUS) }
+    sort := ctx.req.queryParam("sort")
+    if sort == "" { return Asked { status, sort: Json {}, filter: filter.value, problem: "" } }
+    parts := split(sort, ":")
+    ordered := meantSort(Json { field: parts[0], direction: parts.length > 1 ? parts[1] : "desc" })
+    return ordered.problem != "" ? none(ordered.problem) : Asked { status, sort: ordered.value, filter: filter.value, problem: "" }
+}
+
+func amountOf(text: string) Json {
+    n := parseNumber(trim(text))
+    return finite(n) ? jsonValue(n) : jsonValue(text)
+}
+
+func queryValues(url: string, name: string) string[] {
+    var out: string[] = []
+    at := indexOf(url, "?")
+    if at < 0 { return out }
+    for pair in split(substring(url, at + 1, len(url)), "&") {
+        eq := indexOf(pair, "=")
+        if (eq < 0 ? pair : substring(pair, 0, eq)) == name { out.push(eq < 0 ? "" : decodeUrlComponent(replace(substring(pair, eq + 1, len(pair)), "+", " "))) }
+    }
+    return out
+}
+
+func statusMatches(status: string, wanted: string) bool {
+    if wanted == "all" { return true }
+    return wanted == "open" ? status == "ready" || status == "in_progress" : status == wanted
+}
+
+export func passes(f: Json, filter: Json) bool {
+    for pair in [["kinds", "kind"], ["pluginIds", "pluginId"], ["accountIds", "accountId"], ["regions", "region"]] {
+        wanted := stringsOf(filter.get(pair[0]))
+        if wanted.length > 0 && !includes(wanted, f.text(pair[1])) { return false }
+    }
+    for tag in filter.rows("tags") {
+        var held = ""
+        var has = false
+        for key in f.get("tags").keys() {
+            if !has && toLower(key) == toLower(tag.text("key")) {
+                has = true
+                held = f.get("tags").text(key)
+            }
+        }
+        if !has { return false }
+        values := stringsOf(tag.get("values"))
+        if values.length > 0 && !includes(values, held) { return false }
+    }
+    if filter.num("minMonthlySavings") > 0 && (!f.get("monthlySavings").present() || f.get("monthlySavings").num("amount") < filter.num("minMonthlySavings")) { return false }
+    day := len(f.text("detectedAt")) >= 10 ? substring(f.text("detectedAt"), 0, 10) : ""
+    if filter.text("detectedFrom") != "" && day < filter.text("detectedFrom") { return false }
+    if filter.text("detectedTo") != "" && day > filter.text("detectedTo") { return false }
+    return filter.text("search") == "" || mentions(f, toLower(filter.text("search")))
+}
+
+// What is left to save, what was saved lately, and the one as a share of both.
+func summary(ctx: RouteContext, orgId: string, all: Json[], seesCosts: bool) Json {
+    var counts = Json {}
+    for status in STATUSES { counts = counts.set(status, jsonValue(0)) }
+    left := dict<number>()
+    var unpriced = 0
+    for f in all {
+        status := f.text("status")
+        counts = counts.set(status, jsonValue(counts.num(status) + 1))
+        if !statusMatches(status, "open") { continue }
+        price := f.get("monthlySavings")
+        if price.present() { left.put(price.text("currency"), left.getOr(price.text("currency"), 0) + price.num("amount")) } else { unpriced = unpriced + 1 }
+    }
+    var potential: Json[] = []
+    for currency in left.keys() { potential.push(Json { currency, amount: left.getOr(currency, 0) }) }
+    potential = sorted(potential, (a: Json, b: Json) => b.num("amount") != a.num("amount") ? b.num("amount") - a.num("amount") : compareText(a.text("currency"), b.text("currency")))
+    var realized = jsonValue(null)
+    var rates = jsonValue(null)
+    if seesCosts {
+        now := currentMillis(ctx.services)
+        today := dayOf(now)
+        report := realizedReport(viewOf(ctx, orgId), Window { first: dayPlus(today, -REALIZED_DAYS), last: dayPlus(today, -1) }, savingsSettings(ctx.db, orgId), now)
+        if report.text("error") == "" {
+            saved := dict<number>()
+            var lately: Json[] = []
+            for t in report.rows("totals") {
+                saved.put(t.text("currency"), t.num("realized"))
+                lately.push(Json { currency: t.text("currency"), amount: t.num("realized") })
+            }
+            realized = jsonValue(lately)
+            var currencies = saved.keys()
+            for c in left.keys() { if !saved.has(c) { currencies.push(c) } }
+            var shares: Json[] = []
+            for currency in currencies {
+                done := max(0, saved.getOr(currency, 0))
+                open := max(0, left.getOr(currency, 0))
+                if done + open > 0 { shares.push(Json { currency, rate: done / (done + open) }) }
+            }
+            weight := (share: Json) => saved.getOr(share.text("currency"), 0) + left.getOr(share.text("currency"), 0)
+            rates = jsonValue(sorted(shares, (a: Json, b: Json) => weight(b) - weight(a)))
+        }
+    }
+    return Json { counts, potentialMonthly: potential, unpricedOpenCount: unpriced, realized, realizedWindowDays: REALIZED_DAYS, savingsRate: rates }
+}
+
+func list(ctx: RouteContext, look: async (ctx: RouteContext, orgId: string, seesCosts: bool) => Json[]) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    q := asked(ctx)
+    if q.problem != "" { return jsonError(400, q.problem) }
+    var view = Json { status: "all", filter: Json {}, sort: Json { field: "savings", direction: "desc" } }
+    wanted := ctx.req.queryParam("view")
+    if wanted != "" {
+        var named = Json {}
+        for v in viewsOf(ctx, orgId) {
+            if !canSee(ctx, orgId, "savings_view", v.text("id")) { continue }
+            if v.text("id") == wanted { named = v }
+            else if named.text("id") == "" && toLower(v.text("name")) == toLower(wanted) { named = v }
+        }
+        if named.text("id") == "" { return jsonError(404, "No savings view \"" + wanted + "\"") }
+        view = named
+    }
+    status := q.status != "" ? q.status : view.text("status")
+    sort := q.sort.text("field") != "" ? q.sort : view.get("sort")
+    filter := view.get("filter").merge(q.filter)
+    seesCosts := hasPermission(ctx.principal, "costs:read")
+    all := look(ctx, orgId, seesCosts)
+    var findings: Json[] = []
+    for f in all { if statusMatches(f.text("status"), status) && passes(f, filter) { findings.push(f) } }
+    var none: Json[] = []
+    return httpJson(200, Json { findings: ranked(findings, sort.text("field"), sort.text("direction")), summary: summary(ctx, orgId, all, seesCosts), unavailable: none, generatedAt: isoFromMillis(currentMillis(ctx.services)) }, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// Moving findings along
+// ---------------------------------------------------------------------------
+
+func isKey(key: Json) bool {
+    at := key.kind() == "string" ? indexOf(key.asText(), ":") : -1
+    return at > 0 && at < len(key.asText()) - 1 && includes(KINDS, substring(key.asText(), 0, at))
+}
+
+func move(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    if body.kind() != "object" { return jsonError(400, "Request body must be an object") }
+    if body.get("keys").kind() != "array" || body.rows("keys").length == 0 { return jsonError(400, "keys must be a non-empty list.") }
+    if body.rows("keys").length > 500 { return jsonError(400, "At most 500 findings per change.") }
+    var keys: string[] = []
+    for key in body.rows("keys") {
+        if !isKey(key) { return jsonError(400, "Not a finding key: " + key.asText()) }
+        if !includes(keys, key.asText()) { keys.push(key.asText()) }
+    }
+    status := body.get("status").kind() == "string" ? body.text("status") : ""
+    if !includes(STATUSES, status) { return jsonError(400, "status must be ready, in_progress, completed or archived.") }
+    if body.get("note").present() && body.get("note").kind() != "string" { return jsonError(400, "note must be a string.") }
+    note := trim(body.text("note"))
+    if len(note) > 1000 { return jsonError(400, "note must be at most 1000 characters.") }
+    view := viewOf(ctx, orgId)
+    changed := mark(ctx.services, orgId, keys, status, note, ctx.principal.userId, (accountId: string) => seesWhole(view, accountId), appUrl(ctx.services, "/org/" + orgId + "/costs"))
+    if changed.updated.length == 0 { return httpJson(404, Json { error: "No such savings finding", missing: changed.missing }, Json {}) }
+    for one in changed.updated {
+        was := changed.before.getOr(one.text("key"), Json {})
+        said := Json { from: was.get("status"), to: status, note: nullable(note), title: was.get("title") }
+        recordAuditEvent(ctx.services, orgId, ctx.principal, "savings_finding.status_changed", "savings_finding", one.text("key"), changed.updated.length > 1 ? said.set("bulk", jsonValue(true)) : said)
+    }
+    return httpJson(200, Json { updated: changed.updated, missing: changed.missing }, Json {})
+}
+
+// `look` finds what is wasteful now and answers every finding on record that
+// this person may see.
+export func savingsViewRoutes(look: async (ctx: RouteContext, orgId: string, seesCosts: bool) => Json[]) Route[] {
+    base := "/api/org/:orgId/savings-views"
+    return [
+        Route { method: "GET", pattern: "/api/org/:orgId/savings/findings", auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => list(ctx, look) },
+        Route { method: "POST", pattern: "/api/org/:orgId/savings/findings/status", auth: "org", permission: "resources:write", handler: (ctx: RouteContext) => move(ctx) },
+        Route { method: "GET", pattern: base, auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => httpJson(200, jsonValue(viewsOf(ctx, paramOf(ctx, "orgId"))), Json {}) },
+        Route { method: "POST", pattern: base, auth: "org", permission: "resources:write", handler: (ctx: RouteContext) => saved(ctx, keep(ctx, paramOf(ctx, "orgId"), ""), "savings_view.create") },
+        Route { method: "GET", pattern: base + "/:id", auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => {
+            for v in viewsOf(ctx, paramOf(ctx, "orgId")) { if v.text("id") == paramOf(ctx, "id") { return httpJson(200, v, Json {}) } }
+            return jsonError(404, "Not found")
+        } },
+        Route { method: "PUT", pattern: base + "/:id", auth: "org", permission: "resources:write", handler: (ctx: RouteContext) => saved(ctx, keep(ctx, paramOf(ctx, "orgId"), paramOf(ctx, "id")), "savings_view.update") },
+        Route { method: "DELETE", pattern: base + "/:id", auth: "org", permission: "resources:write", handler: (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            id := paramOf(ctx, "id")
+            gone := findRow(ctx.db, "UPDATE savings_views SET deleted_at = $3, updated_at = $3 WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL RETURNING id", [jsonValue(id), jsonValue(orgId), jsonValue(isoFromMillis(currentMillis(ctx.services)))])
+            if gone.problem != "" { return refusal(broken("Savings view", gone.problem)) }
+            if gone.row.text("id") == "" { return jsonError(404, "Not found") }
+            recordBareEvent(ctx.services, orgId, ctx.principal, "savings_view.delete", "savings_view", id)
+            return httpJson(200, Json { ok: true }, Json {})
+        } }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_filter_is_stored_one_way_and_read_the_same() {
+        body := Json { name: " Big ", filter: Json { kinds: ["orphan", "orphan"], regions: jsonValue(null), minMonthlySavings: 0, search: " db ", tags: [Json { key: "Team", values: ["web"] }] } }
+        view := meantView(body)
+        assertEq(view.value.get("filter").encode(), "{\"kinds\":[\"orphan\"],\"tags\":[{\"key\":\"Team\",\"values\":[\"web\"]}],\"search\":\"db\"}")
+        f := Json { kind: "orphan", title: "Old DB", tags: Json { team: "web" }, detectedAt: "2026-03-01T00:00:00Z" }
+        assert(passes(f, view.value.get("filter")))
+        assert(!passes(f.set("tags", Json { team: "data" }), view.value.get("filter")))
+        assertEq(meantView(body.set("filter", Json { providers: ["aws"] })).problem, "Unknown filter field: providers")
+    }
+
+    [test]
+    func more_values_of_one_tag_widen_it() {
+        assertEq(jsonValue(tagTerms(["team=web", "env", "team=data"])).encode(), "[{\"key\":\"team\",\"values\":[\"web\",\"data\"]},{\"key\":\"env\"}]")
+    }
+}

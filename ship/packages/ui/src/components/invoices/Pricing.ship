@@ -1,0 +1,130 @@
+import { jsonField, jsonSet, jsonSubArray, jsonQuote } from "std/json"
+import { setText, indexed, addItem, withItem, itemBy } from "../services/form"
+import { Tick } from "./Fields"
+import { invoiceLabel, invoiceField, invoiceButton } from "./model"
+
+func scopeLabel(scope: string, providers: string[]) string {
+    id := jsonField(scope,"pluginId")
+    name := jsonField(itemBy(providers,"value",id),"label")
+    service := jsonField(scope,"service")
+    return (name == "" ? id : name) + " · " + (service == "" ? "all services" : service)
+}
+
+func ScopePicker(instance: string, view: string, uplift: bool, add: (data: string) => void) {
+    var owner = ""
+    var provider = ""
+    var service = ""
+    var percent = "10"
+    if owner != instance {
+        owner = instance
+        provider = ""
+        service = ""
+        percent = "10"
+    }
+    return (
+        <div class="flex flex-wrap items-center gap-2">
+            <select ariaLabel="Provider" class={invoiceField() + " w-44"} value={provider} onChange={(v: string) => { provider = v }}>
+                <option value="">Pick a provider…</option>
+                {jsonSubArray(view,"providers").map((p) => (<option value={jsonField(p,"value")}>{jsonField(p,"label")}</option>))}
+            </select>
+            <select ariaLabel="Service" class={invoiceField() + " w-40"} value={service} onChange={(v: string) => { service = v }}>
+                <option value="">All services</option>
+                {jsonSubArray(view,"services").map((s) => (<option value={jsonField(s,"value")}>{jsonField(s,"label")}</option>))}
+            </select>
+            {uplift ? (
+                <input class={invoiceField() + " w-20"} type="number" ariaLabel="Uplift percent" value={percent} onInput={(v: string) => { percent = v }} />
+            ) : null}
+            <button class={invoiceButton()} disabled={provider == ""} onClick={() => {
+                data := jsonSet(setText("{}","pluginId",provider),"service",service == "" ? "null" : jsonQuote(service))
+                add(uplift ? setText(data,"percent",percent) : data)
+                service = ""
+            }}>Add</button>
+        </div>
+    )
+}
+
+func Rerate(instance: string, view: string, data: string, update: (v: string) => void) {
+    providers := jsonSubArray(view,"providers")
+    return (
+        <div class="flex flex-col gap-2 pl-5">
+            <span class="text-xs text-on-surface-faint whitespace-normal">Usage is billed at the provider’s list price instead of what you paid. Lines with no list price get the collected amount plus the fallback uplift.</span>
+            <div class="flex flex-col gap-1">
+                <span class={invoiceLabel()}>Providers and services to re-rate (none listed means all)</span>
+                <div class="flex flex-wrap gap-1">
+                    {indexed(jsonSubArray(data,"scope")).map((row) => (
+                        <div class="flex items-center gap-1 rounded bg-surface-sunken px-1.5 py-0.5 text-xs text-on-surface">
+                            <span>{scopeLabel(row.data,providers)}</span>
+                            <button ariaLabel="Remove" class="text-on-surface-faint hover:text-on-surface" onClick={() => { update(withItem(data,"scope",row.index,"")) }}>
+                                <icon name="x" class="size-3" />
+                            </button>
+                        </div>
+                    ))}
+                </div>
+                <ScopePicker instance={instance} view={view} uplift={false} add={(v: string) => { update(jsonSet(data,"scope",addItem(jsonField(data,"scope"),v))) }} />
+            </div>
+            <div class="flex items-center gap-2">
+                <span class={invoiceLabel()}>Fallback uplift where no list price exists (%)</span>
+                <input type="number" ariaLabel="Fallback uplift where no list price exists (%)" class={invoiceField() + " w-20"}
+                    value={jsonField(data,"fallbackUpliftPercent")} onInput={(v: string) => { update(setText(data,"fallbackUpliftPercent",v)) }} />
+            </div>
+            <div class="flex flex-col gap-1">
+                <span class="text-xs text-on-surface-faint whitespace-normal">Per-provider or per-service fallback uplifts (the most specific wins)</span>
+                {indexed(jsonSubArray(data,"uplifts")).map((row) => (
+                    <div class="flex items-center gap-2 text-xs">
+                        <span class="text-on-surface">{scopeLabel(row.data,providers)}</span>
+                        <input type="number" ariaLabel="Uplift percent" class={invoiceField() + " w-20"} value={jsonField(row.data,"percent")}
+                            onInput={(v: string) => { update(withItem(data,"uplifts",row.index,setText(row.data,"percent",v))) }} />
+                        <button class="text-danger" onClick={() => { update(withItem(data,"uplifts",row.index,"")) }}>Remove</button>
+                    </div>
+                ))}
+                <ScopePicker instance={instance} view={view} uplift={true} add={(v: string) => { update(jsonSet(data,"uplifts",addItem(jsonField(data,"uplifts"),v))) }} />
+            </div>
+        </div>
+    )
+}
+
+func Treatment(label: string, data: string, modes: string[], update: (v: string) => void) {
+    mode := jsonField(data,"mode")
+    return (
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="flex-1 min-w-0 text-on-surface whitespace-normal">{label}</span>
+            <select ariaLabel={label} class={invoiceField() + " w-[166px]"} value={mode} onChange={(v: string) => {
+                update(jsonSet(setText("{}","mode",v),"passThroughPercent",v == "partial" ? "50" : "null"))
+            }}>
+                {modes.map((option) => (<option value={jsonField(option,"key")}>{jsonField(option,"label")}</option>))}
+            </select>
+            {mode == "partial" ? (
+                <div class="flex items-center gap-1">
+                    <input type="number" ariaLabel={"% to the customer, " + label} class={invoiceField() + " w-20"} value={jsonField(data,"passThroughPercent")}
+                        onInput={(v: string) => { update(setText(data,"passThroughPercent",v)) }} />
+                    <span class={invoiceLabel()}>% to the customer</span>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func Pricing(instance: string, view: string, pricing: string, update: (v: string) => void) {
+    rerate := jsonField(pricing,"rerate")
+    choices := jsonField(view,"choices")
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex flex-col gap-1">
+                <span class="text-sm font-medium text-on-surface">Pricing</span>
+                <span class={invoiceLabel()}>Applied to this customer’s invoices. Collected spend is never changed.</span>
+            </div>
+            <Tick emphasis={true} label="Re-rate usage to the providers’ public on-demand list prices" field="enabled" draft={rerate}
+                update={(v: string) => { update(jsonSet(pricing,"rerate",v)) }} />
+            {jsonField(rerate,"enabled") == "true" ? (
+                <Rerate instance={instance} view={view} data={rerate} update={(v: string) => { update(jsonSet(pricing,"rerate",v)) }} />
+            ) : null}
+            <div class="flex flex-col gap-2">
+                <span class={invoiceLabel()}>Provider discounts and credits on this customer’s invoices</span>
+                {jsonSubArray(choices,"categories").map((category) => (
+                    <Treatment label={jsonField(category,"label")} data={jsonField(pricing,jsonField(category,"key"))} modes={jsonSubArray(choices,"modes")}
+                        update={(v: string) => { update(jsonSet(pricing,jsonField(category,"key"),v)) }} />
+                ))}
+            </div>
+        </div>
+    )
+}

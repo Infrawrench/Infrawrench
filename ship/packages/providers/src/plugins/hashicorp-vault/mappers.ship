@@ -1,0 +1,520 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, replace, toLower, indexOf, substring, len, startsWith
+} from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { includes, sorted } from "std/collections"
+import { trimSlash } from "./api"
+
+export func pluginId() string { return "hashicorp-vault" }
+export func idSep() string { return "::" }
+
+// Split a mount-scoped composite id `<mount>::<rest>`.
+// Returns Json { ok, mount, rest, error }
+export func splitId(id: string) Json {
+    sep := idSep()
+    idx := indexOf(id, sep)
+    if idx <= 0 {
+        return Json { ok: false, mount: "", rest: "", error: "Vault plugin: \"" + id + "\" is not a mount-scoped id" }
+    }
+    return Json {
+        ok: true,
+        mount: substring(id, 0, idx),
+        rest: substring(id, idx + len(sep), len(id))
+    }
+}
+
+export func ttlText(seconds: number) string {
+    if !finite(seconds) { return "" }
+    if seconds == 0 { return "system default" }
+    if seconds % 86400 == 0 { return "" + (seconds / 86400) + "d" }
+    if seconds % 3600 == 0 { return "" + (seconds / 3600) + "h" }
+    if seconds % 60 == 0 { return "" + (seconds / 60) + "m" }
+    return "" + seconds + "s"
+}
+
+export func hyphenSerial(s: string) string {
+    return replace(s, ":", "-")
+}
+
+func setPresent(obj: Json, key: string, val: Json) Json {
+    if !val.present() || val.kind() == "null" { return obj }
+    return obj.set(key, val)
+}
+
+func setNonEmptyStr(obj: Json, key: string, s: string) Json {
+    if s == "" { return obj }
+    return obj.set(key, jsonValue(s))
+}
+
+func buildInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentResourceId: string,
+    resolvedOutputs: Json
+) Json {
+    nowIso := isoFromMillis(now())
+    var clean = Json {}
+    for k in fields.keys() {
+        v := fields.get(k)
+        if v.present() && v.kind() != "null" {
+            clean = clean.set(k, v)
+        }
+    }
+    outs := resolvedOutputs.kind() == "object" ? resolvedOutputs : Json {}
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields: clean,
+        resolvedOutputs: outs,
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+func stripScheme(address: string) string {
+    if startsWith(address, "https://") { return substring(address, 8, len(address)) }
+    if startsWith(address, "http://") { return substring(address, 7, len(address)) }
+    return address
+}
+
+export func mapCluster(
+    accountId: string,
+    address: string,
+    namespace: string,
+    health: Json,
+    seal: Json,
+    leader: Json
+) Json {
+    host := stripScheme(address)
+    h := health.kind() == "object" ? health : Json {}
+    se := seal.kind() == "object" ? seal : Json {}
+    ld := leader.kind() == "object" ? leader : Json {}
+
+    sealedVal := se.get("sealed").kind() == "boolean" ? se.get("sealed") : h.get("sealed")
+    initVal := h.get("initialized").kind() == "boolean" ? h.get("initialized") : se.get("initialized")
+    verVal := h.get("version").present() ? h.get("version") : se.get("version")
+    clusterNameVal := h.get("cluster_name").present() ? h.get("cluster_name") : se.get("cluster_name")
+
+    var disp = host
+    if se.text("cluster_name") != "" { disp = se.text("cluster_name") }
+    if h.text("cluster_name") != "" { disp = h.text("cluster_name") }
+
+    var fields = Json { address }
+    fields = setNonEmptyStr(fields, "namespace", namespace)
+    fields = setPresent(fields, "version", verVal)
+    fields = setPresent(fields, "enterprise", h.get("enterprise"))
+    fields = setPresent(fields, "clusterName", clusterNameVal)
+    fields = setPresent(fields, "clusterId", h.get("cluster_id"))
+    fields = setPresent(fields, "initialized", initVal)
+    fields = setPresent(fields, "sealed", sealedVal)
+    fields = setPresent(fields, "sealType", se.get("type"))
+    fields = setPresent(fields, "storageType", se.get("storage_type"))
+    fields = setPresent(fields, "threshold", se.get("t"))
+    fields = setPresent(fields, "shares", se.get("n"))
+    fields = setPresent(fields, "standby", h.get("standby"))
+    fields = setPresent(fields, "performanceStandby", h.get("performance_standby"))
+    fields = setPresent(fields, "haEnabled", ld.get("ha_enabled"))
+    fields = setNonEmptyStr(fields, "leaderAddress", ld.text("leader_address"))
+    fields = setPresent(fields, "isLeader", ld.get("is_self"))
+    fields = setPresent(fields, "replicationPerformance", h.get("replication_performance_mode"))
+    fields = setPresent(fields, "replicationDr", h.get("replication_dr_mode"))
+    fields = setPresent(fields, "raftCommittedIndex", ld.get("raft_committed_index"))
+    fields = setPresent(fields, "raftAppliedIndex", ld.get("raft_applied_index"))
+    fields = setPresent(fields, "buildDate", se.get("build_date"))
+
+    var outs = Json { address }
+    if namespace != "" { outs = outs.set("namespace", jsonValue(namespace)) }
+    return buildInstance(accountId, "vault-cluster", host, disp, fields, "", outs)
+}
+
+export func mapMount(accountId: string, path: string, m: Json) Json {
+    p := trimSlash(path)
+    opts := m.get("options")
+    cfg := m.get("config")
+    ver := opts.kind() == "object" ? opts.text("version") : ""
+    rawType := m.text("type")
+    mType := rawType == "kv" && ver == "2" ? "kv-v2" : rawType
+
+    var fields = Json {
+        path: p,
+        "type": mType,
+        description: m.text("description")
+    }
+    fields = setPresent(fields, "accessor", m.get("accessor"))
+    fields = setPresent(fields, "local", m.get("local"))
+    fields = setPresent(fields, "sealWrap", m.get("seal_wrap"))
+    if cfg.kind() == "object" {
+        fields = setPresent(fields, "defaultLeaseTtl", cfg.get("default_lease_ttl"))
+        fields = setPresent(fields, "maxLeaseTtl", cfg.get("max_lease_ttl"))
+        fields = setNonEmptyStr(fields, "listingVisibility", cfg.text("listing_visibility"))
+    }
+    fields = setNonEmptyStr(fields, "pluginVersion", m.text("running_plugin_version"))
+    fields = setPresent(fields, "deprecationStatus", m.get("deprecation_status"))
+    return buildInstance(accountId, "vault-mount", p, p + "/", fields, "", Json {})
+}
+
+export func mapAuthMethod(accountId: string, path: string, m: Json) Json {
+    p := trimSlash(path)
+    cfg := m.get("config")
+    var fields = Json {
+        path: p,
+        "type": m.text("type"),
+        description: m.text("description")
+    }
+    fields = setPresent(fields, "accessor", m.get("accessor"))
+    fields = setPresent(fields, "local", m.get("local"))
+    if cfg.kind() == "object" {
+        fields = setPresent(fields, "defaultLeaseTtl", cfg.get("default_lease_ttl"))
+        fields = setPresent(fields, "maxLeaseTtl", cfg.get("max_lease_ttl"))
+        fields = setNonEmptyStr(fields, "listingVisibility", cfg.text("listing_visibility"))
+        fields = setPresent(fields, "tokenType", cfg.get("token_type"))
+    }
+    fields = setNonEmptyStr(fields, "pluginVersion", m.text("running_plugin_version"))
+    return buildInstance(accountId, "vault-auth-method", p, p + "/", fields, "", Json {})
+}
+
+export func mapPolicy(accountId: string, name: string, hasPolicy: bool, policy: string) Json {
+    builtIn := name == "root" || name == "default"
+    var fields = Json { name, builtIn }
+    var outs = Json {}
+    if hasPolicy {
+        if policy != "" {
+            rules := findMatches("\\bpath\\s+\"", "", policy).list().length
+            fields = fields.set("paths", jsonValue(rules))
+            fields = fields.set("grantsSudo", jsonValue(testPattern("\"sudo\"", "", policy)))
+        }
+        outs = outs.set("policy", jsonValue(policy))
+    }
+    return buildInstance(accountId, "vault-policy", name, name, fields, "", outs)
+}
+
+export func mapKvSecret(accountId: string, mount: string, path: string, hasMeta: bool, meta: Json) Json {
+    var fields = Json { mount, path }
+    if hasMeta && meta.kind() == "object" {
+        versionsObj := meta.get("versions")
+        verKeys := versionsObj.kind() == "object" ? versionsObj.keys() : []
+        fields = setPresent(fields, "currentVersion", meta.get("current_version"))
+        fields = fields.set("versions", jsonValue(verKeys.length))
+        if meta.get("current_version").present() && versionsObj.kind() == "object" {
+            curKey := meta.text("current_version")
+            curVer := versionsObj.get(curKey)
+            if curVer.kind() == "object" {
+                isDel := curVer.text("deletion_time") != "" || curVer.flag("destroyed")
+                fields = fields.set("currentDeleted", jsonValue(isDel))
+            }
+        }
+        fields = setPresent(fields, "createdAt", meta.get("created_time"))
+        fields = setPresent(fields, "updatedAt", meta.get("updated_time"))
+        fields = setPresent(fields, "maxVersions", meta.get("max_versions"))
+        fields = setPresent(fields, "casRequired", meta.get("cas_required"))
+        fields = setPresent(fields, "deleteVersionAfter", meta.get("delete_version_after"))
+        cm := meta.get("custom_metadata")
+        if cm.kind() == "object" {
+            var pairs: string[] = []
+            for k in cm.keys() { pairs.push(k + "=" + cm.text(k)) }
+            fields = fields.set("customMetadata", jsonValue(join(pairs, ", ")))
+        }
+    }
+    return buildInstance(
+        accountId,
+        "vault-kv-secret",
+        mount + idSep() + path,
+        path,
+        fields,
+        accountId + ":vault-mount:" + mount,
+        Json { path: mount + "/" + path }
+    )
+}
+
+export func pkiRoleKeyAlgorithm(keyType: string, keyBits: number) string {
+    if keyType == "" { return "" }
+    if keyType == "rsa" { return "RSA-" + (keyBits > 0 ? keyBits : 2048) }
+    if keyType == "ec" { return "ECDSA-P" + (keyBits > 0 ? keyBits : 256) }
+    if keyType == "ed25519" { return "Ed25519" }
+    if keyType == "ml-dsa" { return "ML-DSA" }
+    return keyType
+}
+
+export func mapPkiRole(accountId: string, mount: string, name: string, hasRole: bool, r: Json) Json {
+    var fields = Json { mount, name }
+    if hasRole && r.kind() == "object" {
+        domVal := r.get("allowed_domains")
+        var domStr = ""
+        if domVal.kind() == "array" {
+            var parts: string[] = []
+            for d in domVal.list() { parts.push(d.asText()) }
+            domStr = join(parts, ", ")
+        } else if domVal.kind() == "string" {
+            domStr = domVal.asText()
+        }
+        fields = fields.set("allowedDomains", jsonValue(domStr))
+        fields = setPresent(fields, "allowSubdomains", r.get("allow_subdomains"))
+        fields = setPresent(fields, "allowBareDomains", r.get("allow_bare_domains"))
+        fields = setPresent(fields, "allowGlobDomains", r.get("allow_glob_domains"))
+        fields = setPresent(fields, "allowAnyName", r.get("allow_any_name"))
+        fields = setPresent(fields, "allowIpSans", r.get("allow_ip_sans"))
+        fields = setPresent(fields, "allowLocalhost", r.get("allow_localhost"))
+        fields = setPresent(fields, "enforceHostnames", r.get("enforce_hostnames"))
+        fields = setPresent(fields, "serverFlag", r.get("server_flag"))
+        fields = setPresent(fields, "clientFlag", r.get("client_flag"))
+        fields = setPresent(fields, "keyType", r.get("key_type"))
+        fields = setPresent(fields, "keyBits", r.get("key_bits"))
+        alg := pkiRoleKeyAlgorithm(r.text("key_type"), r.num("key_bits"))
+        fields = setNonEmptyStr(fields, "keyAlgorithm", alg)
+        fields = setPresent(fields, "ttl", r.get("ttl"))
+        fields = setPresent(fields, "maxTtl", r.get("max_ttl"))
+        fields = setPresent(fields, "issuerRef", r.get("issuer_ref"))
+        fields = setPresent(fields, "noStore", r.get("no_store"))
+    }
+    return buildInstance(
+        accountId,
+        "vault-pki-role",
+        mount + idSep() + name,
+        name,
+        fields,
+        accountId + ":vault-mount:" + mount,
+        Json {}
+    )
+}
+
+export func mapPkiCert(
+    accountId: string,
+    mount: string,
+    serial: string,
+    info: Json,
+    hasRevocation: bool,
+    revocationTime: number
+) Json {
+    s := hyphenSerial(serial)
+    revoked := hasRevocation && revocationTime > 0
+    cn := info.text("commonName")
+    notAfter := info.text("notAfter")
+
+    var fields = Json { mount, serial: s, revoked }
+    fields = setNonEmptyStr(fields, "commonName", cn)
+    fields = setNonEmptyStr(fields, "issuer", info.text("issuerCommonName"))
+    fields = setNonEmptyStr(fields, "keyAlgorithm", info.text("keyAlgorithm"))
+    fields = setNonEmptyStr(fields, "notBefore", info.text("notBefore"))
+    if !revoked {
+        fields = setNonEmptyStr(fields, "notAfter", notAfter)
+    }
+    fields = setNonEmptyStr(fields, "expires", notAfter)
+    if revoked {
+        fields = fields.set("revokedAt", jsonValue(isoFromMillis(revocationTime * 1000)))
+    }
+    return buildInstance(
+        accountId,
+        "vault-pki-cert",
+        mount + idSep() + s,
+        cn != "" ? cn : s,
+        fields,
+        accountId + ":vault-mount:" + mount,
+        Json {}
+    )
+}
+
+func slhDsaSetNames() string[] {
+    return [
+        "slh-dsa-sha2-128s", "slh-dsa-shake-128s",
+        "slh-dsa-sha2-128f", "slh-dsa-shake-128f",
+        "slh-dsa-sha2-192s", "slh-dsa-shake-192s",
+        "slh-dsa-sha2-192f", "slh-dsa-shake-192f",
+        "slh-dsa-sha2-256s", "slh-dsa-shake-256s",
+        "slh-dsa-sha2-256f", "slh-dsa-shake-256f"
+    ]
+}
+
+export func transitKeyAlgorithm(k: Json) string {
+    rawType := k.text("latest_version_type") != "" ? k.text("latest_version_type") : k.text("type")
+    kType := toLower(trim(rawType))
+    if kType == "" { return "" }
+    setVal := toLower(trim(k.text("parameter_set")))
+    if kType == "ml-dsa" {
+        if setVal == "44" || setVal == "65" || setVal == "87" {
+            return "ml-dsa-" + setVal
+        }
+        return kType
+    }
+    if kType == "slh-dsa" {
+        if includes(slhDsaSetNames(), setVal) { return setVal }
+        return kType
+    }
+    if kType == "hybrid" {
+        ec := toLower(trim(k.text("hybrid_key_type_ec")))
+        pqcRaw := toLower(trim(k.text("hybrid_key_type_pqc")))
+        pqc := pqcRaw != "" ? pqcRaw : "ml-dsa"
+        validSet := setVal == "44" || setVal == "65" || setVal == "87"
+        validEc := includes(["ecdsa-p256", "ecdsa-p384", "ecdsa-p521", "ed25519"], ec)
+        if pqc == "ml-dsa" && validSet && validEc {
+            return "hybrid-ml-dsa-" + setVal + "-" + ec
+        }
+        return kType
+    }
+    return kType
+}
+
+func transitVersionTime(entry: Json) string {
+    if entry.kind() == "number" && entry.asNum() > 0 {
+        return isoFromMillis(entry.asNum() * 1000)
+    }
+    if entry.kind() == "object" {
+        at := entry.text("creation_time")
+        if at != "" {
+            ms := isoMillis(at)
+            if finite(ms) { return isoFromMillis(ms) }
+        }
+    }
+    return ""
+}
+
+export func mapTransitKey(accountId: string, mount: string, name: string, hasKey: bool, k: Json) Json {
+    var fields = Json { mount, name }
+    if hasKey && k.kind() == "object" {
+        keysObj := k.get("keys")
+        var versions: number[] = []
+        if keysObj.kind() == "object" {
+            for vk in keysObj.keys() {
+                n := parseNumber(vk)
+                if finite(n) { versions.push(n) }
+            }
+        }
+        sortedVersions := sorted(versions, (a: number, b: number) => a - b)
+
+        var createdAt = ""
+        if sortedVersions.length > 0 && keysObj.kind() == "object" {
+            createdAt = transitVersionTime(keysObj.get("" + sortedVersions[0]))
+        }
+        var rotatedAt = ""
+        if k.get("latest_version").kind() == "number" && keysObj.kind() == "object" {
+            rotatedAt = transitVersionTime(keysObj.get("" + k.num("latest_version")))
+        } else if sortedVersions.length > 0 && keysObj.kind() == "object" {
+            rotatedAt = transitVersionTime(keysObj.get("" + sortedVersions[sortedVersions.length - 1]))
+        }
+
+        fields = setPresent(fields, "type", k.get("type"))
+        fields = setNonEmptyStr(fields, "keyAlgorithm", transitKeyAlgorithm(k))
+        fields = setNonEmptyStr(fields, "parameterSet", k.text("parameter_set"))
+        fields = setNonEmptyStr(fields, "hybridKeyTypePqc", k.text("hybrid_key_type_pqc"))
+        fields = setNonEmptyStr(fields, "hybridKeyTypeEc", k.text("hybrid_key_type_ec"))
+        fields = setPresent(fields, "latestVersion", k.get("latest_version"))
+        fields = setPresent(fields, "minAvailableVersion", k.get("min_available_version"))
+        fields = setPresent(fields, "minDecryptionVersion", k.get("min_decryption_version"))
+        fields = setPresent(fields, "minEncryptionVersion", k.get("min_encryption_version"))
+        fields = setNonEmptyStr(fields, "createdAt", createdAt)
+        fields = setNonEmptyStr(fields, "rotatedAt", rotatedAt)
+        fields = setPresent(fields, "autoRotatePeriod", k.get("auto_rotate_period"))
+        fields = setPresent(fields, "deletionAllowed", k.get("deletion_allowed"))
+        fields = setPresent(fields, "exportable", k.get("exportable"))
+        fields = setPresent(fields, "allowPlaintextBackup", k.get("allow_plaintext_backup"))
+        fields = setPresent(fields, "derived", k.get("derived"))
+        fields = setPresent(fields, "convergentEncryption", k.get("convergent_encryption"))
+        fields = setPresent(fields, "imported", k.get("imported_key"))
+        fields = setPresent(fields, "supportsEncryption", k.get("supports_encryption"))
+        fields = setPresent(fields, "supportsDecryption", k.get("supports_decryption"))
+        fields = setPresent(fields, "supportsSigning", k.get("supports_signing"))
+        fields = setPresent(fields, "supportsDerivation", k.get("supports_derivation"))
+    }
+    return buildInstance(
+        accountId,
+        "vault-transit-key",
+        mount + idSep() + name,
+        name,
+        fields,
+        accountId + ":vault-mount:" + mount,
+        Json { name, path: mount + "/keys/" + name }
+    )
+}
+
+export func mapLease(accountId: string, id: string, hasLease: bool, l: Json) Json {
+    parts := split(id, "/")
+    var prefixParts: string[] = []
+    var i = 0
+    for i < parts.length - 1 {
+        prefixParts.push(parts[i])
+        i = i + 1
+    }
+    prefix := join(prefixParts, "/")
+    disp := parts.length >= 2 ? parts[parts.length - 2] + "/" + parts[parts.length - 1] : id
+
+    var fields = Json { leaseId: id, prefix }
+    if hasLease && l.kind() == "object" {
+        fields = setPresent(fields, "issueTime", l.get("issue_time"))
+        fields = setPresent(fields, "expireTime", l.get("expire_time"))
+        fields = setPresent(fields, "lastRenewal", l.get("last_renewal_time"))
+        fields = setPresent(fields, "renewable", l.get("renewable"))
+        fields = setPresent(fields, "ttl", l.get("ttl"))
+    }
+    return buildInstance(accountId, "vault-lease", id, disp, fields, "", Json {})
+}
+
+export func mapToken(accountId: string, t: Json) Json {
+    accessor := t.text("accessor")
+    var policies: string[] = []
+    for p in t.rows("policies") { policies.push(p.asText()) }
+    for p in t.rows("identity_policies") { policies.push(p.asText()) }
+
+    dispName := t.text("display_name")
+    expVal := t.get("expire_time")
+    hasExpire := expVal.kind() == "string" && expVal.asText() != ""
+    var createdAt = t.text("issue_time")
+    if t.get("creation_time").kind() == "number" && t.num("creation_time") > 0 {
+        createdAt = isoFromMillis(t.num("creation_time") * 1000)
+    }
+
+    var fields = Json {
+        accessor,
+        policies: join(policies, ", "),
+        root: includes(policies, "root"),
+        neverExpires: !hasExpire
+    }
+    fields = setPresent(fields, "displayName", t.get("display_name"))
+    fields = setPresent(fields, "path", t.get("path"))
+    fields = setPresent(fields, "type", t.get("type"))
+    fields = setNonEmptyStr(fields, "createdAt", createdAt)
+    if hasExpire { fields = fields.set("expireTime", expVal) }
+    fields = setPresent(fields, "ttl", t.get("ttl"))
+    fields = setPresent(fields, "renewable", t.get("renewable"))
+    fields = setPresent(fields, "orphan", t.get("orphan"))
+    fields = setPresent(fields, "numUses", t.get("num_uses"))
+    fields = setNonEmptyStr(fields, "entityId", t.text("entity_id"))
+    metaObj := t.get("meta")
+    if metaObj.kind() == "object" {
+        var pairs: string[] = []
+        for k in metaObj.keys() { pairs.push(k + "=" + metaObj.text(k)) }
+        fields = fields.set("meta", jsonValue(join(pairs, ", ")))
+    }
+    return buildInstance(accountId, "vault-token", accessor, dispName != "" ? dispName : accessor, fields, "", Json {})
+}
+
+export func mapAudit(accountId: string, path: string, a: Json) Json {
+    p := trimSlash(path)
+    var fields = Json {
+        path: p,
+        "type": a.text("type"),
+        description: a.text("description")
+    }
+    fields = setPresent(fields, "local", a.get("local"))
+    opts := a.get("options")
+    if opts.kind() == "object" {
+        var pairs: string[] = []
+        for k in opts.keys() { pairs.push(k + "=" + opts.text(k)) }
+        fields = fields.set("options", jsonValue(join(pairs, ", ")))
+        fields = setPresent(fields, "filePath", opts.get("file_path"))
+    }
+    return buildInstance(accountId, "vault-audit-device", p, p + "/", fields, "", Json {})
+}

@@ -1,0 +1,267 @@
+import { pushPath } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { findAccount, managedAccount } from "@infrawrench/ship-ui-core/accounts"
+import { AccountRow, ResourceRow, WorkspaceTab } from "@infrawrench/ship-ui-core/models"
+import { findTab, forgetResourceTabs, initialWorkspaceTabs, withoutResourceTabs } from "@infrawrench/ship-ui-core/navigation"
+import { resourcePath } from "../components/resources/model"
+import { Workspace } from "./Workspace"
+import { refreshAccounts } from "./actions"
+import { openWorkspaceTarget } from "./openTarget"
+
+export func sidebarResourcePath(resource: ResourceRow, org: string) string {
+    if resource.id == "" || resource.accountId == "" { return "" }
+    // A managed provider can use unscoped resource IDs. Include the same
+    // type hints as a resource tile instead of guessing from the identifier.
+    if org == "" && managedAccount(resource.accountId) {
+        target := Json { accountId: resource.accountId, id: resource.id, pluginId: resource.pluginId, resourceTypeId: resource.resourceTypeId }
+        return resourcePath(target.encode())
+    }
+    return "/resource/" + encodeUrlComponent(resource.accountId) + "/" + encodeUrlComponent(resource.id)
+}
+
+export func openSidebarResource(app: Workspace, resource: ResourceRow, rows: ResourceRow[]) {
+    dest := sidebarResourcePath(resource,app.session.orgId)
+    if dest == "" || findAccount(app.account.rows,resource.accountId).pluginId == "" { return }
+    app.account.routeKey = "" + app.session.revision + "/" + resource.accountId
+    app.account.resourceRequest = app.account.resourceRequest + 1
+    app.account.loading = false
+    app.account.loadFailed = false
+    app.account.rootId = ""
+    app.account.metadata = Json {}
+    app.account.resources = rows
+    openWorkspaceTarget(app,dest,resource.displayName,false)
+}
+
+export func sidebarRemovalTarget(accounts: AccountRow[], desktop: bool, org: string, revision: number, payload: Json) AccountRow {
+    id := payload.text("removeLocal")
+    target := findAccount(accounts,id)
+    if desktop && org == "" && id != "" && payload.text("workspace") == "" + revision &&
+        target.pluginId != "" && target.pluginId == payload.text("plugin") &&
+        target.displayName != "" && target.displayName == payload.text("name") {
+        return target
+    }
+    return findAccount([],"")
+}
+
+export func requestSidebarRemoval(app: Workspace, account: AccountRow) {
+    if app.dialog.kind != "" || app.account.manage || app.account.add { return }
+    payload := Json { removeLocal: account.id, plugin: account.pluginId, name: account.displayName, workspace: app.session.revision }
+    target := sidebarRemovalTarget(app.account.rows,app.desktop,app.session.orgId,app.session.revision,payload)
+    if target.id == "" { return }
+    app.dialog.instance = uuid()
+    app.dialog.payload = payload.encode()
+    app.dialog.kind = "account"
+}
+
+export func tabsAfterSidebarRemoval(tabs: WorkspaceTab[], account: string) WorkspaceTab[] {
+    kept := withoutResourceTabs(tabs,account,"","")
+    return kept.length == 0 ? initialWorkspaceTabs("/home") : kept
+}
+
+export func finishSidebarRemoval(app: Workspace, instance: string, id: string, action: string) {
+    if instance == "" || app.dialog.instance != instance { return }
+    app.dialog.kind = ""
+    app.dialog.instance = ""
+    app.dialog.payload = ""
+    app.dialog.busy = false
+    if action != "removed" || id == "" || app.session.orgId != "" || !app.desktop { return }
+    app.nav.recentTabs = forgetResourceTabs(app.nav.recentTabs,id,"",app.nav.recentScope)
+    remaining := tabsAfterSidebarRemoval(app.nav.tabs,id)
+    next := findTab(remaining,app.nav.activeTab)
+    app.nav.tabs = remaining
+    if app.nav.activeTab != next.id {
+        app.nav.activeTab = next.id
+        app.nav.route = pushPath(next.path)
+    }
+    refreshAccounts(app)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { createLogin } from "@infrawrench/ship-ui-core/auth/desktop"
+    import { AccountState } from "./AccountState"
+    import { DashboardState } from "./DashboardState"
+    import { NavState } from "./NavState"
+    import { SessionState } from "./SessionState"
+
+    func sampleAccount() AccountRow {
+        return AccountRow {
+            id: "acme",
+            pluginId: "github",
+            displayName: "Engineering",
+            createdAt: "",
+            resourceCount: "",
+            products: "",
+            oauthStatus: "",
+        }
+    }
+
+    func sampleResource() ResourceRow {
+        return ResourceRow {
+            id: "repo/a",
+            pluginId: "github",
+            resourceTypeId: "repo",
+            accountId: "acme",
+            displayName: "Example repository",
+            externalId: "",
+            fieldsJson: "{\"private\":\"sensitive-field\"}",
+            outputsJson: "{\"private\":\"sensitive-output\"}",
+            lastSyncedAt: "",
+        }
+    }
+
+    func sampleTabs() WorkspaceTab[] {
+        return [
+            WorkspaceTab { id: "one", path: "/accounts/acme", title: "Engineering" },
+            WorkspaceTab { id: "two", path: "/services", title: "Services" },
+            WorkspaceTab { id: "three", path: "/resource/acme/repo%2Fa?view=ssh", title: "SSH" },
+            WorkspaceTab { id: "four", path: "/resource/other/repo%2Fa", title: "Other" },
+        ]
+    }
+
+    func sampleWorkspace() Workspace {
+        return Workspace {
+            desktop: true,
+            initialOrg: "",
+            resources: [],
+            pings: [],
+            session: SessionState {
+                entry: "",
+                entryOrg: "",
+                login: createLogin(),
+                orgId: "",
+                orgName: "Local",
+                token: "",
+                locale: "en",
+                shellInstalled: true,
+                restoreBrowser: false,
+                revision: 2,
+            },
+            nav: NavState {
+                route: "/services",
+                tabs: sampleTabs(),
+                activeTab: "two",
+                expandedApps: [],
+                recentScope: "local",
+                recentTabs: [],
+            },
+            dashboard: DashboardState { rows: [] },
+            account: AccountState {
+                rows: [sampleAccount()],
+                scope: "",
+                metadata: Json { id: "previous" },
+                routeKey: "2/previous",
+                rootId: "stale",
+                resources: [],
+                resourceRequest: 3,
+                loading: true,
+                loadFailed: true,
+            },
+        }
+    }
+
+    [test]
+    func sidebar_resource_reuses_active_tab_invalidates_loads_and_keeps_managed_hints() {
+        app := sampleWorkspace()
+        resource := sampleResource()
+        tabs := sampleTabs()
+
+        openSidebarResource(app, resource, [resource])
+        assertEq(app.nav.route, "/resource/acme/repo%2Fa")
+        assertEq(app.nav.tabs[1].id, "two")
+        assertEq(app.nav.tabs[1].title, resource.displayName)
+        assertEq(app.nav.tabs[0].id, tabs[0].id)
+        assertEq(app.nav.tabs[0].path, tabs[0].path)
+        assertEq(app.nav.tabs[0].title, tabs[0].title)
+        assertEq(app.account.resourceRequest, 4)
+        assertEq(app.account.resources.length, 1)
+        assertEq(app.account.resources[0].id, resource.id)
+        assertEq(app.account.rootId, "")
+        assert(app.account.metadata.equivalent(Json {}))
+        assertEq(app.account.loadFailed, false)
+
+        removed := ResourceRow {
+            id: resource.id,
+            pluginId: resource.pluginId,
+            resourceTypeId: resource.resourceTypeId,
+            accountId: "removed",
+            displayName: resource.displayName,
+            externalId: "",
+            fieldsJson: "{}",
+            outputsJson: "{}",
+            lastSyncedAt: "",
+        }
+        var noRows: ResourceRow[] = []
+        openSidebarResource(app, removed, noRows)
+        assertEq(app.account.resourceRequest, 4)
+
+        live := ResourceRow {
+            id: resource.id,
+            pluginId: resource.pluginId,
+            resourceTypeId: "git/repo",
+            accountId: "ship-local-demo",
+            displayName: resource.displayName,
+            externalId: "",
+            fieldsJson: "{}",
+            outputsJson: "{}",
+            lastSyncedAt: "",
+        }
+        assertEq(
+            sidebarResourcePath(live, ""),
+            "/resource/ship-local-demo/repo%2Fa?plugin=github&type=git%2Frepo",
+        )
+        assertEq(sidebarResourcePath(live, "org"), "/resource/ship-local-demo/repo%2Fa")
+    }
+
+    [test]
+    func local_confirmation_rejects_rename_deleted_row_and_workspace_change() {
+        account := sampleAccount()
+        tabs := sampleTabs()
+        payload := Json {
+            removeLocal: "acme",
+            name: "Engineering",
+            plugin: "github",
+            workspace: 2,
+        }
+        var emptyAccounts: AccountRow[] = []
+        renamed := AccountRow {
+            id: account.id,
+            pluginId: account.pluginId,
+            displayName: "New name",
+            createdAt: "",
+            resourceCount: "",
+            products: "",
+            oauthStatus: "",
+        }
+        otherPlugin := AccountRow {
+            id: account.id,
+            pluginId: "aws",
+            displayName: account.displayName,
+            createdAt: "",
+            resourceCount: "",
+            products: "",
+            oauthStatus: "",
+        }
+
+        assertEq(sidebarRemovalTarget([account], true, "", 2, payload).id, "acme")
+        assertEq(sidebarRemovalTarget(emptyAccounts, true, "", 2, payload).id, "")
+        assertEq(sidebarRemovalTarget([renamed], true, "", 2, payload).id, "")
+        assertEq(sidebarRemovalTarget([otherPlugin], true, "", 2, payload).id, "")
+        assertEq(sidebarRemovalTarget([account], false, "", 2, payload).id, "")
+        assertEq(sidebarRemovalTarget([account], true, "another", 2, payload).id, "")
+        assertEq(sidebarRemovalTarget([account], true, "", 3, payload).id, "")
+
+        remaining := tabsAfterSidebarRemoval(tabs, "acme")
+        assertEq(remaining.length, 2)
+        assertEq(remaining[0].id, tabs[1].id)
+        assertEq(remaining[0].path, tabs[1].path)
+        assertEq(remaining[1].id, tabs[3].id)
+        assertEq(remaining[1].path, tabs[3].path)
+
+        fallback := tabsAfterSidebarRemoval([tabs[0]], "acme")
+        assertEq(fallback.length, 1)
+        assertEq(fallback[0].path, "/home")
+    }
+}

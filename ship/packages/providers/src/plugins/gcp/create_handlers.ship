@@ -1,0 +1,77 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { Dict } from "std/collections"
+import {
+    handlesComputeGkeCreate,
+    computeGkeGetCreateConfig,
+    computeGkeCreateResource
+} from "./create_compute"
+import {
+    handlesNetSecCreate,
+    netSecGetCreateConfig,
+    netSecCreateResource
+} from "./create_net_sec"
+import {
+    handlesDataCreate,
+    dataGetCreateConfig,
+    dataCreateResource
+} from "./create_data"
+import {
+    handlesServicesCreate,
+    servicesGetCreateConfig,
+    servicesCreateResource
+} from "./create_services"
+import {
+    sslPolicyGetCreateConfig,
+    sslPolicyCreateResource
+} from "./ops_mutations"
+
+export func gcpGetCreateConfig(
+    ctx: Json,
+    httpService: HttpHostServices,
+    machineTypeSpecCache: Dict<Json>,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if handlesComputeGkeCreate(typeId) {
+        return computeGkeGetCreateConfig(ctx, httpService, machineTypeSpecCache, typeId, parentResourceId)
+    }
+    if handlesNetSecCreate(typeId) {
+        return netSecGetCreateConfig(ctx, httpService, typeId, parentResourceId)
+    }
+    if handlesDataCreate(typeId) {
+        return dataGetCreateConfig(ctx, httpService, typeId, parentResourceId)
+    }
+    if handlesServicesCreate(typeId) {
+        return servicesGetCreateConfig(ctx, httpService, typeId, parentResourceId)
+    }
+    if typeId == "ssl-policy" {
+        return sslPolicyGetCreateConfig(ctx, httpService, parentResourceId)
+    }
+    return Json { ok: false, error: "No create config for type \"" + typeId + "\"" }
+}
+
+export func gcpCreateResource(
+    ctx: Json,
+    httpService: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    if handlesComputeGkeCreate(typeId) {
+        return computeGkeCreateResource(ctx, httpService, typeId, accountId, fields, parentResourceId)
+    }
+    if handlesNetSecCreate(typeId) {
+        return netSecCreateResource(ctx, httpService, typeId, accountId, fields, parentResourceId)
+    }
+    if handlesDataCreate(typeId) {
+        return dataCreateResource(ctx, httpService, typeId, accountId, fields, parentResourceId)
+    }
+    if handlesServicesCreate(typeId) {
+        return servicesCreateResource(ctx, httpService, typeId, accountId, fields, parentResourceId)
+    }
+    if typeId == "ssl-policy" {
+        return sslPolicyCreateResource(ctx, httpService, accountId, fields, parentResourceId)
+    }
+    return Json { ok: false, error: "GCP plugin: createResource not supported for type \"" + typeId + "\"" }
+}

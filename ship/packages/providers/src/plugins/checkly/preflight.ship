@@ -1,0 +1,59 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { checklyGet } from "./api"
+
+func runProbe(cfg: Json, http: HttpHostServices, capId: string, path: string, query: Json, reqPerms: Json[]) Json {
+    res := checklyGet(cfg, http, path, query)
+    if res.flag("ok") {
+        return Json { capabilityId: capId, status: "ok" }
+    }
+    status := res.num("status")
+    if status == 401 || status == 403 {
+        var check = Json {
+            capabilityId: capId,
+            status: "missing",
+            missingPermissions: reqPerms
+        }
+        if status == 401 {
+            check = check.set("message", jsonValue("Checkly rejected the API key or account ID."))
+        }
+        return check
+    }
+    return Json {
+        capabilityId: capId,
+        status: "unknown",
+        message: res.text("error")
+    }
+}
+
+export func verifyChecklyCredentials(cfg: Json, http: HttpHostServices) Json {
+    var identity = ""
+    meRes := checklyGet(cfg, http, "/v1/accounts/me", Json {})
+    if meRes.flag("ok") {
+        me := meRes.get("body")
+        var parts: string[] = []
+        if me.text("name") != "" { parts.push(me.text("name")) }
+        if me.text("planDisplayName") != "" { parts.push(me.text("planDisplayName")) }
+        identity = parts.length > 0 ? join(parts, ", ") : me.text("id")
+    }
+
+    checks := [
+        runProbe(cfg, http, "resources", "/v1/checks", Json { limit: 1 }, [
+            Json { id: "Read & Write", label: "Read & Write role (Read only lists without changing anything)" }
+        ]),
+        runProbe(cfg, http, "alerting", "/v1/alert-channels", Json { limit: 1 }, [
+            Json { id: "Read & Write", label: "Read & Write role" }
+        ]),
+        runProbe(cfg, http, "metrics", "/v1/check-statuses", Json {}, [
+            Json { id: "Read only", label: "Read only role or higher" }
+        ]),
+        runProbe(cfg, http, "private-locations", "/v1/private-locations", Json {}, [
+            Json { id: "Admin", label: "Admin role to manage agent keys" }
+        ])
+    ]
+
+    var out = Json { checks }
+    if identity != "" { out = out.set("identity", jsonValue(identity)) }
+    return out
+}

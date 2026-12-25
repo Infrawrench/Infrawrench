@@ -1,0 +1,129 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, substring, len, stripPrefix } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { finite, parseNumber } from "std/math"
+import { dict } from "std/collections"
+import { appendQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+func nextUtcDay(dateStr: string) string {
+    ms := isoMillis(dateStr + "T00:00:00.000Z")
+    if !finite(ms) { return dateStr }
+    return substring(isoFromMillis(ms + 86400000), 0, 10)
+}
+
+func readNumeric(val: Json) number {
+    if val.kind() == "number" { return val.asNum() }
+    if val.kind() == "string" && trim(val.asText()) != "" {
+        return parseNumber(trim(val.asText()))
+    }
+    return 0
+}
+
+export func fetchVercelCostData(ctx: Json, http: HttpHostServices, costRange: Json) Json {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    toExclusive := nextUtcDay(toDate)
+
+    var q = Json {
+        from: fromDate + "T00:00:00.000Z",
+        to: toExclusive + "T00:00:00.000Z"
+    }
+    tid := ctx.text("teamId")
+    if tid != "" {
+        q = q.set("teamId", jsonValue(tid))
+    }
+
+    url := "https://api.vercel.com" + appendQuery("/v1/billing/charges", q)
+    res := typedRestRequest(Json {
+        vendor: "Vercel",
+        url,
+        errorPath: "/v1/billing/charges",
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + ctx.text("accessToken"),
+            "Accept-Encoding": "identity"
+        },
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "text"
+    }, http)
+
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 0 {
+            return Json { ok: false, error: res.text("error") }
+        }
+        prefix := "Vercel API error " + status + " for /v1/billing/charges: "
+        rawErr := stripPrefix(res.text("error"), prefix)
+        clipped := len(rawErr) > 500 ? substring(rawErr, 0, 500) : rawErr
+        return Json {
+            ok: false,
+            error: "Vercel API error " + status + " for /v1/billing/charges: " + clipped
+        }
+    }
+
+    body := res.text("body")
+    amounts := dict<number>()
+    meta := dict<Json>()
+    var order: string[] = []
+
+    for line in split(body, "\n") {
+        trimmed := trim(line)
+        if trimmed == "" { continue }
+        row := readJson(trimmed)
+        if !row.exists() || row.kind() != "object" {
+            clipped := len(trimmed) > 200 ? substring(trimmed, 0, 200) : trimmed
+            return Json {
+                ok: false,
+                error: "Vercel API returned a malformed JSONL line from /v1/billing/charges: " + clipped
+            }
+        }
+        periodStart := row.text("ChargePeriodStart")
+        date := len(periodStart) >= 10 ? substring(periodStart, 0, 10) : periodStart
+        if date == "" { continue }
+        amount := readNumeric(row.get("BilledCost"))
+        if !finite(amount) || amount == 0 { continue }
+
+        tagsObj := row.get("Tags")
+        var project = ""
+        if tagsObj.kind() == "object" {
+            project = tagsObj.text("ProjectName")
+            if project == "" { project = tagsObj.text("projectName") }
+            if project == "" { project = tagsObj.text("ProjectId") }
+        }
+        service := row.text("ServiceName")
+        region := row.text("RegionId")
+        currency := row.text("BillingCurrency") != "" ? row.text("BillingCurrency") : "USD"
+
+        key := date + "|" + service + "|" + region + "|" + project
+        if !amounts.has(key) {
+            order.push(key)
+            amounts.put(key, amount)
+            meta.put(key, Json { date, service, region, project, currency })
+        } else {
+            amounts.put(key, amounts.getOr(key, 0) + amount)
+        }
+    }
+
+    var rows: Json[] = []
+    for key in order {
+        amt := amounts.getOr(key, 0)
+        if amt == 0 { continue }
+        m := meta.getOr(key, Json {})
+        var outRow = Json {
+            date: m.text("date"),
+            service: m.text("service"),
+            region: m.text("region"),
+            currency: m.text("currency"),
+            amount: amt
+        }
+        proj := m.text("project")
+        if proj != "" {
+            outRow = outRow.set("tags", Json { project: proj })
+        }
+        rows.push(outRow)
+    }
+    return Json { ok: true, rows }
+}

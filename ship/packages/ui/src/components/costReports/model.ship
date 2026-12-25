@@ -1,0 +1,57 @@
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonQuote, jsonSet } from "std/json"
+import { systemLocale } from "std/intl"
+import { reportModel } from "./reportData"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+
+export func costReportLocation(id: string) string {
+    return id == "" ? "/cost-reports" : "/cost-reports?report=" + encodeUrlComponent(id)
+}
+
+export func costsPath(id: string) string {
+    return "/cost-reports/" + encodeUrlComponent(id)
+}
+
+export func costReportsModel(kind: string, input: string) string {
+    return reportModel(kind,input,systemLocale())
+}
+
+export func libraryData(org: string, token: string) string {
+    reports := orgRequest(org,token,"GET","/cost-reports","")
+    if jsonField(reports,"error") != "" { return reports }
+    folders := orgRequest(org,token,"GET","/cost-report-folders","")
+    if jsonField(folders,"error") != "" { return folders }
+    return "{\"reports\":" + reports + ",\"folders\":" + folders + "}"
+}
+
+export func libraryInput(data: string, id: string, selection: string) string {
+    return "{\"data\":" + data + ",\"id\":" + jsonQuote(id) + ",\"selection\":" + (selection == "" ? "{\"keys\":[]}" : selection) + "}"
+}
+
+export func libraryEvent(action: string, key: string, target: string) string {
+    return "{\"action\":" + jsonQuote(action) + ",\"key\":" + jsonQuote(key) + ",\"target\":" + jsonQuote(target) + "}"
+}
+
+export func reportCommand(input: string, action: string, row: string) string {
+    event := libraryEvent(action,jsonField(row,"key"),"")
+    return jsonSet(jsonSet(input,"event",event),"row",row == "" ? "{}" : row)
+}
+
+export func commitCostReport(org: string, token: string, input: string) string {
+    plan := costReportsModel("action",input)
+    if jsonField(plan,"error") != "" { return plan }
+    method := jsonField(plan,"method")
+    reply := orgRequest(org,token,method,jsonField(plan,"path"),method == "DELETE" ? "" : jsonField(plan,"body"))
+    if jsonField(reply,"error") != "" { return reply }
+    if jsonField(plan,"open") == "true" { return setText("{}","open",jsonField(reply,"id")) }
+    return jsonSet("{}","clear",jsonField(plan,"clear") == "true" ? "true" : "false")
+}
+
+export func reportLinkStyle() string {
+    return "text-xs text-on-surface-faint hover:text-on-surface-secondary underline"
+}
+
+export func reportButtonStyle() string {
+    return "rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-sm text-on-surface hover:border-border-strong shadow-card"
+}

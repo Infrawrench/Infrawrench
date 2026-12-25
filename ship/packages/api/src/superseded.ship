@@ -1,0 +1,111 @@
+import { jsonValue } from "std/json"
+import { startsWith } from "std/str"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { saveCreated } from "./environments"
+import { Batch, changeIn, together } from "./trials"
+
+// Some providers make every edit a new version with an id of its own. What
+// people attached to the old id then moves to the new one; the record of what
+// happened stays where it happened.
+
+// A resource's id starts with its account's.
+export func inAccount(resourceId: string, accountId: string) bool { return accountId != "" && startsWith(resourceId, accountId + ":") }
+
+struct Reference {
+    table: string
+    // Columns that, with the resource, allow only one row.
+    only: string[]
+    named: bool
+    stamped: bool
+}
+
+func references() Reference[] {
+    return [
+        Reference { table: "service_members", only: ["service_id"], named: true, stamped: false },
+        Reference { table: "resource_ownership", only: ["organization_id"], named: true, stamped: true },
+        Reference { table: "resource_schedules", only: ["organization_id"], named: false, stamped: false },
+        Reference { table: "resource_leases", only: ["organization_id"], named: false, stamped: false },
+        Reference { table: "environment_instance_members", only: [], named: false, stamped: true },
+        Reference { table: "synthetic_probes", only: [], named: false, stamped: false },
+        Reference { table: "slos", only: [], named: false, stamped: true },
+        Reference { table: "query_monitors", only: [], named: false, stamped: true }
+    ]
+}
+
+// $1 is the new id and $2 the old one.
+func moved(table: string, column: string, only: string[]) string {
+    var where = " WHERE " + table + "." + column + " = $2"
+    if only.length > 0 {
+        where = where + " AND NOT EXISTS (SELECT 1 FROM " + table + " other WHERE other." + column + " = $1"
+        for key in only { where = where + " AND other." + key + " = " + table + "." + key }
+        where = where + ")"
+    }
+    return where
+}
+
+// The problem, or "".
+export func supersede(services: ApiServices, orgId: string, accountId: string, pluginId: string, typeId: string, previousId: string, resource: Json) string {
+    saved := saveCreated(services, orgId, accountId, pluginId, typeId, resource)
+    if saved != "" { return saved }
+    next := resource.get("id")
+    old := jsonValue(previousId)
+    org := jsonValue(orgId)
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    name := resource.text("displayName") != "" ? resource.get("displayName") : next
+    return together(services.db, (batch: Batch) => {
+        changeIn(batch, "UPDATE resources SET deleted_at = $1, updated_at = $1, sync_version = COALESCE((SELECT MAX(r.sync_version) FROM resources r WHERE r.organization_id = $2), 0) + 1 WHERE id = $3 AND organization_id = $2 AND account_id = $4", [now, org, old, jsonValue(accountId)])
+        changeIn(batch, "UPDATE dashboard_pins SET resource_id = $1" + moved("dashboard_pins", "resource_id", ["dashboard_id"]) + " AND dashboard_id IN (SELECT id FROM dashboards WHERE organization_id = $3)", [next, old, org])
+        changeIn(batch, "UPDATE starred_items SET object_id = $1" + moved("starred_items", "object_id", ["organization_id", "user_id", "kind"]) + " AND kind = 'resource' AND organization_id = $3", [next, old, org])
+        for r in references() {
+            args := [next, old, org]
+            var set = ""
+            if r.named {
+                args.push(name)
+                set = ", resource_name = $" + args.length
+            }
+            if r.stamped {
+                args.push(now)
+                set = set + ", updated_at = $" + args.length
+            }
+            changeIn(batch, "UPDATE " + r.table + " SET resource_id = $1" + set + moved(r.table, "resource_id", r.only) + " AND organization_id = $3", args)
+        }
+        changeIn(batch, "UPDATE event_subscriptions SET publish_resource_id = $1, updated_at = $4 WHERE publish_resource_id = $2 AND organization_id = $3", [next, old, org, now])
+        // Neither has an organization; the id says whose it is.
+        changeIn(batch, "UPDATE associations SET provider_resource_id = $1, updated_at = $3 WHERE provider_resource_id = $2", [next, old, now])
+        changeIn(batch, "UPDATE secret_field_states SET source_resource_id = $1, updated_at = $3 WHERE source_resource_id = $2 AND resolution_kind = 'output-ref'", [next, old, now])
+    })
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { generateKey } from "std/crypto"
+    import { openSql, sqlClose } from "std/sql"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { findRow } from "./found"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func what_people_attached_follows_the_new_version() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        run := (sql: string) => { assertEq(findRow(db, sql, []).problem, "") }
+        run("INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')")
+        run("INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'fake', 'Fake', '', '')")
+        run("INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, display_name) VALUES ('a:fn:1', 'o', 'a', 'fake', 'fn', 'One')")
+        run("INSERT INTO resource_ownership (id, organization_id, resource_id, account_id, plugin_id, resource_type_id, resource_name) VALUES ('w', 'o', 'a:fn:1', 'a', 'fake', 'fn', 'One')")
+        run("INSERT INTO starred_items (id, organization_id, user_id, kind, object_id) VALUES ('s1', 'o', 'u', 'resource', 'a:fn:1'), ('s2', 'o', 'v', 'resource', 'a:fn:1'), ('s3', 'o', 'v', 'resource', 'a:fn:2'), ('s4', 'o', 'u', 'dashboard', 'a:fn:1')")
+        services := ApiServices { db, production: false, encryptionKey: generateKey(), sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, nowSec: () => 1767225600 }
+        assertEq(supersede(services, "o", "a", "fake", "fn", "a:fn:1", Json { id: "a:fn:2", displayName: "Two", fields: Json { size: 1 } }), "")
+        at := (sql: string) => findRow(db, sql, []).row.text("v")
+        assertEq(at("SELECT resource_id || ' ' || resource_name AS v FROM resource_ownership"), "a:fn:2 Two")
+        assertEq(at("SELECT id AS v FROM resources WHERE deleted_at IS NULL"), "a:fn:2")
+        assertEq(at("SELECT object_id AS v FROM starred_items WHERE id = 's1'"), "a:fn:2")
+        // This person had starred the new one already.
+        assertEq(at("SELECT object_id AS v FROM starred_items WHERE id = 's2'"), "a:fn:1")
+        assertEq(at("SELECT object_id AS v FROM starred_items WHERE id = 's4'"), "a:fn:1")
+        assert(inAccount("a:fn:1", "a") && !inAccount("ab:fn:1", "a") && !inAccount(":x", ""))
+    }
+}

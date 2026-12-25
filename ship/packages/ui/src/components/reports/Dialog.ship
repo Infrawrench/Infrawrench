@@ -1,0 +1,97 @@
+import { configView } from "./config"
+import { jsonField, jsonSet, jsonQuote } from "std/json"
+import { sleep } from "std/time"
+import { ReportMetadata } from "./Metadata"
+import { ReportColumns } from "./Columns"
+import { ReportFilters } from "./Filters"
+import { reportOptions } from "./model"
+
+func titleFor(mode: string, saved: string) string {
+    if mode == "report-columns" { return "Columns" }
+    if mode == "report-filters" { return "Filters" }
+    if mode == "report-delete" { return "Delete report" }
+    return saved == "" ? "Save report" : "Report details"
+}
+
+func ConfigEditor(org: string, token: string, instance: string, payload: string, columns: bool, finish: (action: string, value: string) => void) {
+    var loaded = ""
+    var draft = ""
+    var checked = ""
+    var valid = ""
+    var options = ""
+    var problem = ""
+    current := instance
+    if loaded != instance {
+        loaded = instance
+        draft = jsonField(payload,"config")
+        options = jsonField(payload,"options")
+        problem = ""
+        checked = ""
+        valid = ""
+        if options == "" {
+            oid := org
+            tok := token
+            initial := draft
+            spawn (() => {
+                meta := configView(initial)
+                response := reportOptions(oid,tok,jsonField(meta,"types"))
+                if loaded == current { options = response }
+            })()
+        }
+    }
+    if checked != draft {
+        checked = draft
+        editing := draft
+        valid = ""
+        spawn (() => {
+            sleep(60)
+            if loaded != current || draft != editing { return }
+            result := configView(editing)
+            if loaded != current || draft != editing { return }
+            problem = jsonField(result,"error")
+            if problem == "" { problem = jsonField(result,"problem") }
+            if problem == "" { valid = editing }
+        })()
+    }
+    ready := valid != "" && valid == draft
+    return (
+        <div id="report-config" class={columns ? "relative flex flex-col w-19/20 max-w-[760px] max-h-9/10 overflow-y-auto bg-surface-raised border border-border-strong rounded-xl shadow-2xl p-6" : "relative flex flex-col w-19/20 max-w-[640px] max-h-9/10 overflow-y-auto bg-surface-raised border border-border-strong rounded-xl shadow-2xl p-6"}>
+            <span role="heading" class="shrink-0 mb-1 text-base font-semibold text-on-surface">{columns ? "Columns" : "Filters"}</span>
+            {options == "" ? (<span class="text-sm text-on-surface-faint">Loading…</span>) : columns ? (
+                <ReportColumns instance={instance} config={draft} options={options} edit={(next: string) => { draft = next }} />
+            ) : (
+                <ReportFilters instance={instance} org={org} token={token} filters={jsonField(draft,"filters")} options={options}
+                    edit={(next: string) => { draft = jsonSet(draft,"filters",next) }} />
+            )}
+            {problem != "" ? (<span role="alert" class="shrink-0 mt-3 text-sm text-danger whitespace-normal">{problem}</span>) : null}
+            <div class="mt-5 flex justify-end gap-2 shrink-0">
+                {!columns ? (
+                    <div class="flex flex-1">
+                        <button class="rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary hover:text-on-surface"
+                            disabled={options == ""} onClick={() => { draft = jsonSet(draft,"filters",jsonField(options,"empty")) }}>Clear all</button>
+                    </div>
+                ) : null}
+                <button class="rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary hover:text-on-surface" onClick={() => { finish("cancel","") }}>Cancel</button>
+                <button class="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50" disabled={!ready}
+                    onClick={() => {
+                        if valid != draft || !ready { return }
+                        finish("apply","{\"scope\":" + jsonQuote(jsonField(payload,"scope")) + ",\"nonce\":" + jsonQuote(instance) + ",\"config\":" + draft + "}")
+                    }}>Apply</button>
+            </div>
+        </div>
+    )
+}
+
+export func ReportDialog(org: string, token: string, instance: string, mode: string, payload: string, busy: bool,
+    changeBusy: (busy: bool) => void, finish: (action: string, value: string) => void) {
+    return (
+        <div role="dialog" ariaLabel={titleFor(mode,jsonField(payload,"saved"))} ariaModal class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !busy { finish("cancel","") } }} />
+            {mode == "report-columns" || mode == "report-filters" ? (
+                <ConfigEditor org={org} token={token} instance={instance} payload={payload} columns={mode == "report-columns"} finish={finish} />
+            ) : (
+                <ReportMetadata instance={instance} org={org} token={token} payload={payload} deleting={mode == "report-delete"} changeBusy={changeBusy} finish={finish} />
+            )}
+        </div>
+    )
+}

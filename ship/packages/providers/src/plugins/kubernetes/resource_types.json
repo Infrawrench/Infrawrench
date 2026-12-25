@@ -1,0 +1,1072 @@
+[
+  {
+    "id": "k8s-cluster",
+    "description": "A Kubernetes cluster, connected via kubeconfig",
+    "iconKey": "kubernetes",
+    "supportsMetrics": true,
+    "displayName": "Kubernetes Cluster",
+    "pluralDisplayName": "Kubernetes Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "kubeconfig",
+        "label": "Kubeconfig",
+        "kind": "association",
+        "required": true,
+        "description": "Where to get the kubeconfig from. Choose a DOKS cluster or paste a literal kubeconfig.",
+        "allowLiteral": true,
+        "resolvableOutputKeys": ["kubeconfig"],
+        "resolvableFrom": [
+          {
+            "pluginId": "digitalocean",
+            "resourceTypeId": "doks-cluster",
+            "outputKey": "kubeconfig"
+          }
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serverVersion",
+        "label": "Server Version",
+        "sensitive": false
+      },
+      {
+        "key": "namespaces",
+        "label": "Namespaces (JSON array)",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "k8s-namespace",
+    "iconKey": "folder",
+    "description": "A Kubernetes namespace",
+    "parentTypeId": "k8s-cluster",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "displayName": "Namespace",
+    "pluralDisplayName": "Namespaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "k8s-node",
+    "iconKey": "server",
+    "carbon": {
+      "mayDuplicateInstance": true,
+      "regionFieldKey": "region",
+      "grid": "auto",
+      "vcpus": {
+        "from": "field",
+        "fieldKey": "capacityCpu",
+        "format": "k8s-quantity"
+      }
+    },
+    "description": "A Kubernetes worker node",
+    "supportsCreate": false,
+    "supportsDelete": false,
+    "displayName": "Node",
+    "pluralDisplayName": "Nodes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ready",
+        "label": "Ready",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "unschedulable",
+        "label": "Cordoned",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "zone",
+        "label": "Zone",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "version",
+        "label": "Kubelet Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "capacityCpu",
+        "label": "Capacity CPU",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "capacityMemory",
+        "label": "Capacity Memory",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "allocatableCpu",
+        "label": "Allocatable CPU",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "allocatableMemory",
+        "label": "Allocatable Memory",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "k8s-pod",
+    "iconKey": "container",
+    "description": "A Kubernetes pod",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "k8s-namespace",
+        "targetKey": "name",
+        "label": "in namespace"
+      },
+      {
+        "fieldKey": "nodeName",
+        "targetTypeId": "k8s-node",
+        "targetKey": "name",
+        "label": "runs on"
+      },
+      {
+        "fieldKey": "configMaps",
+        "targetTypeId": "k8s-configmap",
+        "targetKey": "qualifiedName",
+        "label": "reads"
+      },
+      {
+        "fieldKey": "secrets",
+        "targetTypeId": "k8s-secret",
+        "targetKey": "qualifiedName",
+        "label": "reads"
+      }
+    ],
+    "parentTypeId": "k8s-namespace",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "runningImages": {
+      "imageKeys": ["images", "image"],
+      "digestKeys": ["imageDigests"],
+      "runningKey": "status",
+      "runningValues": ["Running", "Pending"]
+    },
+    "displayName": "Pod",
+    "pluralDisplayName": "Pods",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "statusReason",
+        "label": "Status Reason",
+        "kind": "string",
+        "required": false,
+        "description": "Why a Pending pod is pending, in the scheduler's words"
+      },
+      {
+        "key": "nodeName",
+        "label": "Node",
+        "kind": "string",
+        "required": false,
+        "description": "The node this pod is scheduled on (empty while unscheduled)"
+      },
+      {
+        "key": "requestCpu",
+        "label": "CPU Request",
+        "kind": "string",
+        "required": false,
+        "description": "Effective pod CPU request, with init and sidecar rules applied"
+      },
+      {
+        "key": "requestMemory",
+        "label": "Memory Request",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "limitCpu",
+        "label": "CPU Limit",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "limitMemory",
+        "label": "Memory Limit",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "configMaps",
+        "label": "ConfigMaps",
+        "kind": "string",
+        "required": false,
+        "description": "namespace/name of every ConfigMap this pod mounts or reads env from"
+      },
+      {
+        "key": "secrets",
+        "label": "Secrets",
+        "kind": "string",
+        "required": false,
+        "description": "namespace/name of every Secret this pod mounts, reads env from, or pulls images with"
+      },
+      {
+        "key": "images",
+        "label": "Images",
+        "kind": "string",
+        "required": false,
+        "description": "Every container image the pod template runs, init containers and sidecars included"
+      },
+      {
+        "key": "imageDigests",
+        "label": "Image Digests",
+        "kind": "string",
+        "required": false,
+        "description": "The digest the runtime actually pulled for each container"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "k8s-deployment",
+    "description": "A Kubernetes Deployment",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "k8s-namespace",
+        "targetKey": "name",
+        "label": "in namespace"
+      }
+    ],
+    "parentTypeId": "k8s-namespace",
+    "supportsCreate": true,
+    "iconKey": "deployment",
+    "supportsMetrics": true,
+    "runningImages": {
+      "imageKeys": ["images", "image"]
+    },
+    "displayName": "Deployment",
+    "pluralDisplayName": "Deployments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "replicas",
+        "label": "Desired Replicas",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "serviceAccountName",
+        "label": "Service Account",
+        "kind": "string",
+        "required": false,
+        "description": "The ServiceAccount the pod template runs as, when it names one"
+      },
+      {
+        "key": "images",
+        "label": "Images",
+        "kind": "string",
+        "required": false,
+        "description": "Every container image the pod template runs, init containers and sidecars included"
+      }
+    ],
+    "outputs": [
+      {
+        "key": "readyReplicas",
+        "label": "Ready Replicas",
+        "sensitive": false
+      },
+      {
+        "key": "image",
+        "label": "Container Image",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "k8s-service",
+    "iconKey": "service",
+    "description": "A Kubernetes Service that exposes pods via a stable endpoint",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "k8s-namespace",
+        "targetKey": "name",
+        "label": "in namespace"
+      }
+    ],
+    "parentTypeId": "k8s-namespace",
+    "supportsCreate": true,
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "qualifiedName",
+        "label": "Qualified Name",
+        "kind": "string",
+        "required": false,
+        "description": "namespace/name, as referenced by Ingresses in this namespace"
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "clusterIP",
+        "label": "Cluster IP",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "externalIP",
+        "label": "External IP",
+        "kind": "string",
+        "required": false,
+        "description": "The LoadBalancer's provisioned address, once one exists"
+      },
+      {
+        "key": "ports",
+        "label": "Ports",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceName",
+        "label": "Service Name",
+        "sensitive": false,
+        "description": "The Service's name, used by Ingresses and StatefulSets"
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "k8s-statefulset",
+    "iconKey": "database",
+    "description": "A Kubernetes StatefulSet that manages stateful workloads with stable identities",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "k8s-namespace",
+        "targetKey": "name",
+        "label": "in namespace"
+      }
+    ],
+    "parentTypeId": "k8s-namespace",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "runningImages": {
+      "imageKeys": ["images", "image"]
+    },
+    "displayName": "StatefulSet",
+    "pluralDisplayName": "StatefulSets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "replicas",
+        "label": "Desired Replicas",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "readyReplicas",
+        "label": "Ready Replicas",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "serviceAccountName",
+        "label": "Service Account",
+        "kind": "string",
+        "required": false,
+        "description": "The ServiceAccount the pod template runs as, when it names one"
+      },
+      {
+        "key": "images",
+        "label": "Images",
+        "kind": "string",
+        "required": false,
+        "description": "Every container image the pod template runs, init containers and sidecars included"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "k8s-daemonset",
+    "iconKey": "layers",
+    "description": "A Kubernetes DaemonSet that runs a pod on every (or selected) node",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "k8s-namespace",
+        "targetKey": "name",
+        "label": "in namespace"
+      }
+    ],
+    "parentTypeId": "k8s-namespace",
+    "supportsCreate": true,
+    "supportsMetrics": true,
+    "runningImages": {
+      "imageKeys": ["images", "image"]
+    },
+    "displayName": "DaemonSet",
+    "pluralDisplayName": "DaemonSets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "desiredNumberScheduled",
+        "label": "Desired",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "numberReady",
+        "label": "Ready",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "images",
+        "label": "Images",
+        "kind": "string",
+        "required": false,
+        "description": "Every container image the pod template runs, init containers and sidecars included"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "k8s-job",
+    "iconKey": "job",
+    "description": "A Kubernetes Job that runs a pod to completion",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "k8s-namespace",
+        "targetKey": "name",
+        "label": "in namespace"
+      },
+      {
+        "fieldKey": "cronJob",
+        "targetTypeId": "k8s-cronjob",
+        "targetKey": "qualifiedName",
+        "matchTemplate": "{namespace}/{cronJob}",
+        "label": "run by"
+      }
+    ],
+    "parentTypeId": "k8s-namespace",
+    "supportsCreate": true,
+    "runningImages": {
+      "imageKeys": ["images", "image"],
+      "runningKey": "status",
+      "runningValues": ["Running"]
+    },
+    "displayName": "Job",
+    "pluralDisplayName": "Jobs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "completions",
+        "label": "Completions",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "cronJob",
+        "label": "CronJob",
+        "kind": "string",
+        "required": false,
+        "description": "The CronJob that scheduled this Job, from its owner reference"
+      },
+      {
+        "key": "images",
+        "label": "Images",
+        "kind": "string",
+        "required": false,
+        "description": "Every container image the pod template runs, init containers and sidecars included"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "k8s-cronjob",
+    "iconKey": "schedule",
+    "description": "A Kubernetes CronJob that runs Jobs on a schedule",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "k8s-namespace",
+        "targetKey": "name",
+        "label": "in namespace"
+      }
+    ],
+    "parentTypeId": "k8s-namespace",
+    "supportsCreate": true,
+    "displayName": "CronJob",
+    "pluralDisplayName": "CronJobs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "qualifiedName",
+        "label": "Qualified Name",
+        "kind": "string",
+        "required": false,
+        "description": "namespace/name, as referenced by the Jobs it spawns"
+      },
+      {
+        "key": "schedule",
+        "label": "Schedule",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "schedule": "cron"
+      },
+      {
+        "key": "timeZone",
+        "label": "Time Zone",
+        "kind": "string",
+        "required": false,
+        "schedule": "timezone",
+        "description": "IANA zone the schedule is read in (spec.timeZone). Empty means the controller manager's local zone, usually UTC."
+      },
+      {
+        "key": "suspended",
+        "label": "Suspended",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastSchedule",
+        "label": "Last Schedule",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "k8s-ingress",
+    "iconKey": "route",
+    "description": "A Kubernetes Ingress for HTTP/HTTPS routing to services",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "k8s-namespace",
+        "targetKey": "name",
+        "label": "in namespace"
+      },
+      {
+        "fieldKey": "services",
+        "targetTypeId": "k8s-service",
+        "targetKey": "qualifiedName",
+        "label": "routes to"
+      }
+    ],
+    "parentTypeId": "k8s-namespace",
+    "supportsCreate": true,
+    "displayName": "Ingress",
+    "pluralDisplayName": "Ingresses",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "ingressClassName",
+        "label": "Ingress Class",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "hosts",
+        "label": "Hosts",
+        "kind": "string",
+        "required": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "address",
+        "label": "Address",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "services",
+        "label": "Backend Services",
+        "kind": "string",
+        "required": false,
+        "description": "namespace/name of every Service the rules route to"
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "k8s-configmap",
+    "iconKey": "sliders",
+    "description": "A Kubernetes ConfigMap that stores non-sensitive configuration data",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "k8s-namespace",
+        "targetKey": "name",
+        "label": "in namespace"
+      }
+    ],
+    "parentTypeId": "k8s-namespace",
+    "supportsCreate": true,
+    "displayName": "ConfigMap",
+    "pluralDisplayName": "ConfigMaps",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "qualifiedName",
+        "label": "Qualified Name",
+        "kind": "string",
+        "required": false,
+        "description": "namespace/name, as referenced by objects in this namespace"
+      },
+      {
+        "key": "keys",
+        "label": "Keys",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dataCount",
+        "label": "Data Entries",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "k8s-secret",
+    "iconKey": "secret",
+    "description": "A Kubernetes Secret that stores sensitive data like passwords and tokens",
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "k8s-namespace",
+        "targetKey": "name",
+        "label": "in namespace"
+      }
+    ],
+    "parentTypeId": "k8s-namespace",
+    "supportsCreate": true,
+    "displayName": "Secret",
+    "pluralDisplayName": "Secrets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "qualifiedName",
+        "label": "Qualified Name",
+        "kind": "string",
+        "required": false,
+        "description": "namespace/name, as referenced by objects in this namespace"
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "keys",
+        "label": "Keys",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dataCount",
+        "label": "Data Entries",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "certificateKeyAlgorithm",
+        "label": "Certificate Key Algorithm",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Public key algorithm of a TLS Secret's certificate (tls.crt). The private key is never read",
+        "crypto": {
+          "role": "certificate-key"
+        }
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "k8s-certificate",
+    "iconKey": "certificate",
+    "description": "A cert-manager Certificate that issues and renews a TLS certificate into a Secret",
+    "expiryFields": [
+      {
+        "fieldKey": "notAfter",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate expires"
+      }
+    ],
+    "dependsOn": [
+      {
+        "fieldKey": "namespace",
+        "targetTypeId": "k8s-namespace",
+        "targetKey": "name",
+        "label": "in namespace"
+      },
+      {
+        "fieldKey": "secret",
+        "targetTypeId": "k8s-secret",
+        "targetKey": "qualifiedName",
+        "label": "writes to"
+      }
+    ],
+    "parentTypeId": "k8s-namespace",
+    "supportsCreate": true,
+    "displayName": "Certificate",
+    "pluralDisplayName": "Certificates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "ready",
+        "label": "Ready",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "description": "Status of the Ready condition: True, False or Unknown"
+      },
+      {
+        "key": "readyMessage",
+        "label": "Ready Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "commonName",
+        "label": "Common Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dnsNames",
+        "label": "DNS Names",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "issuer",
+        "label": "Issuer",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "Kind and name of the Issuer or ClusterIssuer that signs the certificate"
+      },
+      {
+        "key": "secret",
+        "label": "Secret",
+        "kind": "string",
+        "required": false,
+        "description": "namespace/name of the Secret the certificate and its key are written to"
+      },
+      {
+        "key": "keyAlgorithm",
+        "label": "Key Algorithm",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "description": "Private key algorithm the Certificate asks for. cert-manager generates RSA 2048 when the manifest names none",
+        "crypto": {
+          "role": "certificate-key"
+        }
+      },
+      {
+        "key": "privateKeyAlgorithm",
+        "label": "Private Key Algorithm (spec)",
+        "kind": "string",
+        "required": false,
+        "description": "spec.privateKey.algorithm as written; empty when unset"
+      },
+      {
+        "key": "privateKeySize",
+        "label": "Private Key Size (spec)",
+        "kind": "number",
+        "required": false,
+        "description": "spec.privateKey.size as written: bits for RSA, the curve for ECDSA, the parameter set for ML-DSA"
+      },
+      {
+        "key": "rotationPolicy",
+        "label": "Key Rotation Policy",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "duration",
+        "label": "Duration",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "renewBefore",
+        "label": "Renew Before",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "notAfter",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "renewalTime",
+        "label": "Renewal Time",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

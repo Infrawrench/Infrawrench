@@ -1,0 +1,127 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { openExternalUrl } from "std/app"
+import { tone } from "../inventory/Table"
+import { Columns } from "./model"
+
+export func Severity(row: string, muted: bool) {
+    style := muted ? "border border-border text-on-surface-tertiary" : tone(jsonField(row,"level"))
+    return (
+        <span class={"rounded-md px-2 py-0.5 text-[11px] font-medium leading-[15.7px] " + style}>{jsonField(row,"label")}</span>
+    )
+}
+
+func Advisory(row: string) {
+    url := jsonField(row,"url")
+    kev := jsonField(row,"kev")
+    title := jsonField(row,"title")
+    name := jsonField(row,"advisory")
+    return (
+        <div class="flex flex-col min-w-0">
+            <div class="flex items-center gap-1.5 h-5">
+                {url != "" ? (
+                    <button class="font-mono text-xs font-medium text-on-surface hover:underline" onClick={() => { openExternalUrl(url) }}>{name}</button>
+                ) : (<span class="font-mono text-xs font-medium text-on-surface">{name}</span>)}
+                {kev != "" ? (
+                    <div class="flex items-center gap-1 rounded-md bg-red-500/10 px-1.5 py-0.5 text-[10px] leading-[14px] font-semibold text-danger" title={kev}>
+                        <span>KEV</span>
+                        {jsonField(row,"ransomware") == "true" ? (<span class="font-medium">ransomware</span>) : null}
+                    </div>
+                ) : null}
+            </div>
+            {title != "" ? (<span class="text-xs text-on-surface-tertiary truncate" title={title}>{title}</span>) : null}
+        </div>
+    )
+}
+
+func Artifact(row: string) {
+    url := jsonField(row,"link")
+    tags := jsonField(row,"tags")
+    name := jsonField(row,"artifact")
+    return (
+        <div class="flex flex-col min-w-0">
+            {url != "" ? (
+                <button class="font-mono text-xs text-on-surface hover:underline truncate text-left" title={name} onClick={() => { openExternalUrl(url) }}>{name}</button>
+            ) : (<span class="font-mono text-xs text-on-surface truncate" title={name}>{name}</span>)}
+            {tags != "" ? (<span class="font-mono text-[11px] leading-[15.7px] text-on-surface-faint truncate">{tags}</span>) : null}
+            <div class="flex text-xs">
+                <span class="text-on-surface-tertiary">{jsonField(row,"scanner")}</span>
+                <span class="text-on-surface-faint">{"\u00a0· " + jsonField(row,"account")}</span>
+            </div>
+        </div>
+    )
+}
+
+func Services(rows: string[], service: (id: string) => void) {
+    return (
+        <div class="flex flex-wrap gap-1 text-xs">
+            {rows.length == 0 ? (<span class="text-on-surface-faint">–</span>) : null}
+            {rows.map((item) => (
+                <button title={jsonField(item,"title")} class="max-w-40 truncate rounded-md border border-border px-1.5 text-[11px] leading-[15px] text-on-surface-secondary hover:border-border-strong hover:text-on-surface"
+                    onClick={() => { service(jsonField(item,"id")) }}>{jsonField(item,"name")}</button>
+            ))}
+        </div>
+    )
+}
+
+export func Header(w: Columns) {
+    return (
+        <div role="row" class="flex items-center py-2 border-b border-border text-[11px] leading-4 text-on-surface-faint font-medium tracking-wide">
+            <span role="columnheader" percentWidth={w.advisory} class="px-4">ADVISORY</span>
+            <span role="columnheader" percentWidth={w.severity} class="px-3">SEVERITY</span>
+            <span role="columnheader" percentWidth={w.score} class="px-3">CVSS</span>
+            <span role="columnheader" percentWidth={w.packageWidth} class="px-3">PACKAGE</span>
+            <span role="columnheader" percentWidth={w.artifact} class="px-3">ARTIFACT</span>
+            <span role="columnheader" percentWidth={w.running} class="px-3">RUNNING</span>
+            {w.service > 0 ? (<span role="columnheader" percentWidth={w.service} class="px-3">SERVICE</span>) : null}
+            <div role="columnheader" percentWidth={w.actions} ariaLabel="Actions" />
+        </div>
+    )
+}
+
+export func Cells(row: string, w: Columns, expanded: bool, busy: bool, toggle: () => void, service: (id: string) => void, dismiss: () => void) {
+    summary := jsonField(row,"summary")
+    return (
+        <div role="row" class="flex items-start py-2.5 text-xs border-b border-border hover:bg-surface-raised shrink-0">
+            <div role="cell" class="px-4 flex shrink-0" percentWidth={w.advisory}><Advisory row={row} /></div>
+            <div role="cell" class="px-3 flex shrink-0 pt-0.5" percentWidth={w.severity}><Severity row={row} muted={false} /></div>
+            <span role="cell" class="px-3 text-on-surface-secondary tabular-nums shrink-0" title={jsonField(row,"vector")} percentWidth={w.score}>{jsonField(row,"score")}</span>
+            <div role="cell" class="px-3 flex flex-col shrink-0" percentWidth={w.packageWidth}>
+                <span class="font-mono text-on-surface">{jsonField(row,"name")}</span>
+                <div class="flex">
+                    <span class="text-on-surface-tertiary">{jsonField(row,"version") + " → "}</span>
+                    <span class={jsonField(row,"fixed") == "true" ? "text-success" : "text-on-surface-faint"}>{jsonField(row,"fix")}</span>
+                </div>
+            </div>
+            <div role="cell" class="px-3 flex shrink-0" percentWidth={w.artifact}><Artifact row={row} /></div>
+            <div role="cell" class="px-3 flex shrink-0" percentWidth={w.running}>
+                {jsonSubArray(row,"running").length > 0 ? (
+                    <button ariaExpanded={expanded} class="mt-0.5 flex items-start gap-1 text-left font-medium text-on-surface hover:underline" onClick={toggle}>
+                        <icon name={expanded ? "chevron-down" : "chevron-right"} class="size-2.5 shrink-0" />
+                        <span class="whitespace-normal">{summary}</span>
+                    </button>
+                ) : (<span class="text-on-surface-faint">{summary}</span>)}
+            </div>
+            {w.service > 0 ? (
+                <div role="cell" class="px-3 shrink-0" percentWidth={w.service}><Services rows={jsonSubArray(row,"services")} service={service} /></div>
+            ) : null}
+            <div role="cell" class="flex justify-end px-3 shrink-0 pt-0.5" percentWidth={w.actions}>
+                <button class="text-xs text-on-surface-tertiary hover:text-on-surface-secondary disabled:opacity-50" disabled={busy} onClick={dismiss}>Dismiss</button>
+            </div>
+        </div>
+    )
+}
+
+export func Running(row: string, open: (row: string) => void) {
+    return (
+        <div class="flex flex-col gap-1 px-4 py-2.5 border-b border-border bg-surface-raised/50">
+            {jsonSubArray(row,"running").map((resource) => (
+                <div class="flex flex-wrap items-baseline gap-2 text-xs">
+                    <button class="font-medium text-on-surface hover:underline" onClick={() => { open(resource) }}>{jsonField(resource,"displayName")}</button>
+                    <span class="rounded-md border border-border px-1.5 text-[11px] leading-[15.2px] text-on-surface-tertiary">{jsonField(resource,"resourceTypeName")}</span>
+                    <span class="text-on-surface-faint">{jsonField(resource,"accountName")}</span>
+                    <span title={jsonField(resource,"hint")} class={jsonField(resource,"matchedBy") == "tag" ? "text-warning" : "text-on-surface-tertiary"}>{jsonField(resource,"label")}</span>
+                </div>
+            ))}
+        </div>
+    )
+}

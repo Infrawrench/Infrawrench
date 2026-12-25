@@ -1,0 +1,93 @@
+import { matchPath, pushPath, queryParam, replacePath } from "std/router"
+import { watch } from "std/signal"
+import { encodeUrlComponent } from "std/url"
+import { jsonField } from "std/json"
+import { filter } from "std/collections"
+import {
+    archiveChatConversation,
+    chatTabs,
+    createChatConversation,
+    loadChatConversations,
+} from "@infrawrench/ship-ui-core/chat"
+import { findTab, navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { ChatConversationRow } from "@infrawrench/ship-ui-core/models"
+import { Workspace } from "../state/Workspace"
+
+export func watchChat(app: Workspace) {
+    watch(() => {
+        currentChatOrg := app.session.token == "" ? "" : app.session.orgId
+        if app.chat.orgId != currentChatOrg || app.chat.revision != app.session.revision {
+            app.chat.orgId = currentChatOrg
+            app.chat.revision = app.session.revision
+            app.chat.listVersion = app.chat.listVersion + 1
+            app.chat.sessions = []
+            app.chat.model = ""
+            app.chat.archiveId = ""
+            app.chat.fromList = false
+            app.chat.busy = false
+            app.chat.failed = false
+            app.chat.loading = currentChatOrg != ""
+            app.chat.refresh = currentChatOrg != ""
+        }
+        if !app.chat.busy && currentChatOrg != "" && (app.chat.refresh || app.chat.model != "" || app.chat.archiveId != "") {
+            oid := currentChatOrg
+            tok := app.session.token
+            model := app.chat.model
+            archived := app.chat.archiveId
+            // The sidebar also closes tabs for the archived conversation.
+            // Archiving from the history list leaves other tabs in place.
+            closeId := app.chat.fromList ? "" : archived
+            sourceTab := app.nav.activeTab
+            sourceRoute := app.nav.route
+            app.chat.model = ""
+            app.chat.archiveId = ""
+            app.chat.fromList = false
+            app.chat.refresh = false
+            app.chat.busy = model != "" || archived != ""
+            app.chat.loading = app.chat.sessions.length == 0 && !app.chat.busy
+            app.chat.listVersion = app.chat.listVersion + 1
+            version := app.chat.listVersion
+            spawn (() => {
+                var createdId = ""
+                var issue = ""
+                if model != "" {
+                    created := createChatConversation(oid, tok, model)
+                    createdId = created.id
+                    if createdId == "" { issue = "Couldn’t create chat." }
+                } else if archived != "" {
+                    result := archiveChatConversation(oid, tok, archived)
+                    if jsonField(result, "ok") != "true" { issue = "Couldn’t archive chat." }
+                }
+                if issue == "" && version == app.chat.listVersion {
+                    result := loadChatConversations(oid, tok)
+                    if version == app.chat.listVersion && oid == app.session.orgId && tok == app.session.token {
+                        app.chat.failed = result.failed
+                        if !result.failed {
+                            app.chat.sessions = result.rows
+                        } else if archived != "" {
+                            app.chat.sessions = filter(app.chat.sessions,(row: ChatConversationRow) => row.id != archived)
+                        }
+                        if createdId != "" && app.nav.activeTab == sourceTab && app.nav.route == sourceRoute {
+                            dest := "/chat?conversation=" + encodeUrlComponent(createdId)
+                            app.nav.route = pushPath(dest)
+                            app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, "New chat")
+                        }
+                        app.nav.tabs = chatTabs(app.nav.tabs, app.chat.sessions, closeId)
+                        if closeId != "" && app.nav.tabs.length > 0 {
+                            selected := findTab(app.nav.tabs, app.nav.activeTab)
+                            if selected.id != app.nav.activeTab || (matchPath("/chat", app.nav.route) && queryParam(app.nav.route, "conversation") == closeId) {
+                                app.nav.activeTab = selected.id
+                                app.nav.route = replacePath(selected.path)
+                            }
+                        }
+                    }
+                }
+                if version == app.chat.listVersion {
+                    app.chat.loading = false
+                    app.chat.busy = false
+                    if issue != "" { app.nav.toast = issue }
+                }
+            })()
+        }
+    })
+}

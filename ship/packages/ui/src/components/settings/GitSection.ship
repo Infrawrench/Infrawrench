@@ -1,0 +1,289 @@
+import { trim, containsText, toLower, splitOrEmpty } from "std/str"
+import { jsonField, jsonSubArray } from "std/json"
+import { openExternalUrl } from "std/app"
+import { round } from "std/math"
+import { dateLabel, textOr } from "../records"
+import { StatusIcon } from "../ci/Nodes"
+import { unsignedValue } from "@infrawrench/ship-ui-core/numbers"
+import { settingsPath } from "@infrawrench/ship-ui-core/settings"
+
+export func namespaceIssue(name: string, allowReserved: bool) string {
+    if name == "" { return "" }
+    if name.length > 39 { return "Names are at most 39 characters" }
+    lower := toLower(name)
+    var first = true
+    for ch in splitOrEmpty(lower,"") {
+        if ch != "" {
+            if trim(ch) == "" || (!containsText("abcdefghijklmnopqrstuvwxyz0123456789_",ch) && (first || (ch != "-" && ch != "."))) {
+                return "Names use letters, digits, dots, dashes and underscores, and start with a letter, digit or underscore"
+            }
+            first = false
+        }
+    }
+    segments := splitOrEmpty(lower,".")
+    suffix := segments[segments.length - 1]
+    if segments.length > 1 && (suffix == "git" || suffix == "wiki") { return "Names cannot end in .git or .wiki" }
+    if suffix == "" || containsText(lower,"..") { return "Names cannot end in a dot or contain two dots in a row" }
+    if lower == "claude" || lower == "cursor" { return "That name belongs to a bot account" }
+    if !allowReserved && containsText("|about|account|admin|api|app|apps|assets|auth|auth.md|blog|changes|ci|claim|dashboard|docs|explore|favicon.ico|git|help|home|infrawrench|issues|login|logout|mcp|mentions|new|notifications|oauth|onboarding|organizations|orgs|pricing|pulls|raw|repos|reviews|robots.txt|search|security|settings|sign-in|sign-out|signup|static|status|support|terraform|user|users|well-known|.well-known|","|" + lower + "|") { return "That name is reserved" }
+    return ""
+}
+
+func forgeBytes(amount: number) string {
+    var value = amount
+    var unit = "B"
+    for name in ["KiB","MiB","GiB","TiB"] {
+        if value >= 1024 { value = value / 1024; unit = name }
+    }
+    scale := unit == "B" || value >= 100 ? 1 : value >= 10 ? 10 : 100
+    return "" + (round(value * scale) / scale) + " " + unit
+}
+
+func forgeHost(url: string) string {
+    pieces := splitOrEmpty(url,"://")
+    return pieces.length == 2 ? pieces[1] : url
+}
+
+// Git lives outside the workspace. A missing or unusable link takes the
+// caller to the namespace form without creating a /git workspace tab.
+export func toolDestination(key: string, url: string) string {
+    if key != "git" { return "/" + key }
+    if openForge(url) { return "" }
+    return settingsPath("git")
+}
+
+func openForge(url: string) bool {
+    parts := splitOrEmpty(url,"://")
+    if parts.length == 2 && parts[0] == "https" && parts[1] != "" {
+        return openExternalUrl(url)
+    }
+    return false
+}
+
+func GitUsage(overview: string, onUpgrade: () => void) {
+    usage := jsonField(overview,"usage")
+    limits := jsonField(overview,"limits")
+    count := jsonField(usage,"privateRepositories")
+    limit := jsonField(limits,"privateRepositories")
+    used := unsignedValue(jsonField(usage,"privateStorageBytes"),0)
+    total := unsignedValue(jsonField(usage,"storageBytes"),0)
+    capacity := unsignedValue(jsonField(limits,"privateStorageBytes"),0)
+    included := unsignedValue(jsonField(limits,"includedStorageBytes"),0)
+    return (
+        <div class="rounded-xl border border-border p-5 flex flex-col">
+            <div class="flex items-center justify-between mb-3">
+                <span class="text-sm font-semibold">Usage</span>
+                {jsonField(overview,"plan") == "free" ? <button class="text-sm font-medium border border-border rounded-lg px-3 py-1.5" onClick={() => { onUpgrade() }}>Upgrade</button> : <div />}
+            </div>
+            <div class="grid grid-cols-3 gap-5 text-xs text-on-surface-muted">
+                <div class="flex flex-col gap-1">
+                    <span>Public repositories</span>
+                    <span class="text-sm text-on-surface">{jsonField(usage,"publicRepositories")}</span>
+                    <span>Free on every plan</span>
+                </div>
+                <div class="flex flex-col gap-1">
+                    <span>Private repositories</span>
+                    <span class="text-sm text-on-surface">{limit == "" ? count : count + " of " + limit}</span>
+                    {limit == "" ? <span>No limit</span> : <meter ariaLabel="Private repositories" class="w-full h-1.5 mt-1 rounded-full overflow-hidden bg-surface-overlay" value={unsignedValue(count,0)} max={unsignedValue(limit,0)} />}
+                </div>
+                <div class="flex flex-col">
+                    <span class="mb-1">Private storage</span>
+                    <span class="text-sm text-on-surface">{forgeBytes(used) + " of " + forgeBytes(capacity)}</span>
+                    <meter ariaLabel="Private storage" class="w-full h-1.5 mt-2 rounded-full overflow-hidden bg-surface-overlay" value={used} max={capacity} />
+                    {included < capacity ? <span class="mt-1">{forgeBytes(included) + " included, then metered"}</span> : <div />}
+                </div>
+            </div>
+            {total > used ? <span class="mt-4 text-xs text-on-surface-muted">{forgeBytes(total) + " stored in all, public repositories included."}</span> : <div />}
+        </div>
+    )
+}
+
+func runLabel(status: string) string {
+    if status == "" { return "None" }
+    if status == "pending" || status == "queued" { return "Queued" }
+    if status == "awaiting_approval" { return "Awaiting approval" }
+    if status == "passed" { return "Passed" }
+    if status == "running" { return "Running" }
+    if status == "cancelled" { return "Cancelled" }
+    if status == "rejected" { return "Rejected" }
+    if status == "failed" { return "Failed" }
+    if status == "error" { return "Error" }
+    return status
+}
+
+func runGlyph(status: string) string {
+    if status == "rejected" { return "cancelled" }
+    if status == "passed" || status == "failed" || status == "error" || status == "running" || status == "cancelled" { return status }
+    return "pending"
+}
+
+func GitRepositories(repositories: string) {
+    items := jsonSubArray(repositories,"repositories")
+    return (
+        <div class="flex flex-col gap-3">
+            <span class="text-sm font-semibold">Repositories</span>
+            {items.length == 0 ? <span class="text-sm text-on-surface-muted p-5 rounded-xl border border-border">No repositories yet.</span> : (
+                <div class="flex flex-col text-xs rounded-xl border border-border overflow-x-auto">
+                    <div class="flex gap-3 items-center py-2 px-4 text-on-surface-muted">
+                        <span class="flex-1">Name</span><span class="w-28">Visibility</span><span class="w-24">CI</span><span class="w-32 text-right">Open branches</span><span class="w-32 pl-4">Last push</span><span class="w-20 text-right">Size</span>
+                    </div>
+                    {items.map((repo) => (
+                        <div class="flex gap-3 items-center px-4 py-2 border-t border-border text-on-surface-tertiary">
+                            <div class="flex items-center gap-2 flex-1 min-w-0">
+                                <button class="flex items-center gap-1.5 text-sm font-mono text-on-surface-secondary hover:text-on-surface hover:underline"
+                                    onClick={() => { openForge(jsonField(repo,"url")) }}>
+                                    <span class="truncate">{jsonField(repo,"name")}</span>
+                                    <icon name="external-link" class="size-3 shrink-0" />
+                                </button>
+                                {jsonField(repo,"archived") == "true" ? <span class="rounded border border-border px-1.5 py-0.5 text-[10px] text-on-surface-muted">Archived</span> : null}
+                            </div>
+                            <span class="w-28">{jsonField(repo,"visibility") == "public" ? "Public" : "Private"}</span>
+                            <div class="w-24 flex items-center gap-1.5">
+                                {jsonField(repo,"ci") == "" ? null : <StatusIcon status={runGlyph(jsonField(jsonField(repo,"ci"),"status"))} size={14} />}
+                                <span>{runLabel(jsonField(jsonField(repo,"ci"),"status"))}</span>
+                            </div>
+                            <span class="w-32 text-right">{jsonField(repo,"openBranches")}</span>
+                            <span class="w-32 pl-4 truncate">{jsonField(repo,"pushedAt") == "" ? "Never" : dateLabel(jsonField(repo,"pushedAt"),"instant")}</span>
+                            <span class="w-20 text-right">{forgeBytes(unsignedValue(jsonField(repo,"sizeBytes"),0))}</span>
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func GitSettingsSection(overview: string, repositories: string, canAdmin: bool, busy: bool, issue: string, onUpgrade: () => void,
+    onAction: (method: string, path: string, body: string, msg: string) => void) {
+    ns := jsonField(overview,"namespace")
+    current := jsonField(ns,"slug")
+    var draft = current
+    elevated := jsonField(overview,"reservedNamesAllowed") == "true"
+    host := forgeHost(jsonField(overview,"forgeUrl"))
+    problem := namespaceIssue(draft,elevated)
+    shortName := !elevated && draft != "" && draft.length <= 6 && toLower(draft) != toLower(current) && problem == "" && jsonField(overview,"plan") == "free"
+    ready := canAdmin && !busy && !shortName && problem == "" && draft != "" && draft != current
+    body := Json { slug: draft }.encode()
+    if host == "" || jsonField(repositories,"repositories") == "" {
+        problemText := textOr(jsonField(overview,"error"),textOr(jsonField(repositories,"error"),"Failed to load Git settings"))
+        return <div class="flex flex-col gap-6"><h1 class="text-xl font-semibold">Git</h1><p role="alert" class="text-sm text-danger whitespace-normal">{problemText}</p></div>
+    }
+    return (
+        <div class="flex flex-col max-w-4xl">
+            <div class="flex items-center justify-between mb-6">
+                <h1 class="text-xl font-semibold">Git</h1>
+                {current != "" ? (
+                    <button class="flex items-center gap-1.5 text-sm px-3 py-1.5 border border-border rounded-lg" onClick={() => { openForge(jsonField(ns,"url")) }}>
+                        <span>{"Open " + current}</span><icon name="external-link" class="size-3" />
+                    </button>
+                ) : null}
+            </div>
+            <div class="rounded-xl border border-border p-5 flex flex-col">
+                <span class="text-sm font-semibold mb-3">Namespace</span>
+                {canAdmin ? (
+                    <div class="flex flex-col">
+                        <span class="text-xs text-on-surface-muted mb-1">Name</span>
+                        <div class="flex items-center gap-2">
+                            <div class="flex flex-1 rounded-lg overflow-hidden border border-border-strong">
+                                <span class="bg-surface-sunken text-on-surface-muted px-3 py-2 text-sm">{host + "/"}</span>
+                                <input id="git-namespace" ariaLabel="Name" disabled={busy} value={draft} onInput={(v) => { draft = v }}
+                                    onSubmit={() => { if ready { onAction("PUT","/git/namespace",body,"") } }}
+                                    class="flex-1 px-3 py-2 text-sm font-mono bg-surface-overlay" />
+                            </div>
+                            <button id="git-save-name" disabled={!ready}
+                                class={"px-3 py-1.5 text-sm font-medium rounded-lg text-on-accent " + (ready ? "bg-accent hover:bg-accent-hover" : "bg-accent/50")}
+                                onClick={() => { if ready { onAction("PUT","/git/namespace",body,"") } }}>{current == "" ? "Claim" : "Rename"}</button>
+                        </div>
+                        {problem != "" ? <span class="mt-2 text-xs text-danger whitespace-normal">{problem}</span> : shortName ? (
+                            <div class="flex mt-2 items-center justify-between gap-2">
+                                <span class="text-xs text-warning whitespace-normal">Short organisation names of 6 characters or fewer need Pro. Pick a longer name, or upgrade.</span>
+                                <button class="text-sm border border-border px-3 py-1.5 rounded-lg" onClick={() => { onUpgrade() }}>Upgrade</button>
+                            </div>
+                        ) : current != "" && draft != current ? <span class="mt-2 text-xs text-warning">{"Renaming changes every repository's URL. The old ones stop working."}</span> : <div />}
+                    </div>
+                ) : <span class="text-sm text-on-surface-muted">{current != "" ? host + "/" + current : "Not claimed. Someone with the git:admin permission can claim one."}</span>}
+            </div>
+            {current != "" ? (
+                <div class="mt-4 flex flex-col p-5 rounded-xl border border-border">
+                    <span class="text-sm font-semibold mb-3">New repositories</span>
+                    <label htmlFor="git-default-visibility" class="text-xs text-on-surface-tertiary mb-1">Default visibility</label>
+                    <select id="git-default-visibility" ariaLabel="Default visibility" value={jsonField(ns,"defaultVisibility") == "public" ? "public" : "private"}
+                        class="w-80 max-w-full text-sm border border-border-strong bg-surface-overlay rounded-lg px-3 py-2 text-on-surface-secondary disabled:opacity-60"
+                        disabled={!canAdmin || busy} onChange={(value: string) => {
+                            if canAdmin && !busy && (value == "private" || value == "public") && value != jsonField(ns,"defaultVisibility") {
+                                onAction("PUT","/git/settings",Json { defaultVisibility: value }.encode(),"")
+                            }
+                        }}>
+                        <option value="private">Private</option>
+                        <option value="public">Public</option>
+                    </select>
+                </div>
+            ) : <div />}
+            {issue != "" ? <p role="alert" class="mt-2 text-xs text-danger whitespace-normal">{issue}</p> : null}
+            <div class="mt-4 flex flex-col"><GitUsage overview={overview} onUpgrade={onUpgrade} /></div>
+            {current != "" ? <div class="mt-4 flex flex-col"><GitRepositories repositories={repositories} /></div> : <div />}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func repeatSlugChar(ch: string, count: number) string {
+        var out = ""
+        for i := 0; i < count; i++ {
+            out = out + ch
+        }
+        return out
+    }
+
+    [test]
+    func git_namespace_validation_handles_reserved_privileged_and_bot_names() {
+        assertEq(namespaceIssue("", false), "")
+
+        reservedSlugs := [
+            "about", "account", "admin", "api", "app", "apps", "assets", "auth", "auth.md",
+            "blog", "changes", "ci", "claim", "dashboard", "docs", "explore", "favicon.ico",
+            "git", "help", "home", "infrawrench", "issues", "login", "logout", "mcp", "mentions",
+            "new", "notifications", "oauth", "onboarding", "organizations", "orgs", "pricing",
+            "pulls", "raw", "repos", "reviews", "robots.txt", "search", "security", "settings",
+            "sign-in", "sign-out", "signup", "static", "status", "support", "terraform", "user",
+            "users", "well-known",
+        ]
+        for slug in reservedSlugs {
+            assertEq(namespaceIssue(slug, false), "That name is reserved")
+            assertEq(namespaceIssue(slug, true), "")
+        }
+
+        charMsg := "Names use letters, digits, dots, dashes and underscores, and start with a letter, digit or underscore"
+        dotsMsg := "Names cannot end in a dot or contain two dots in a row"
+        suffixMsg := "Names cannot end in .git or .wiki"
+        botMsg := "That name belongs to a bot account"
+        lenMsg := "Names are at most 39 characters"
+
+        cases := [
+            Json { slug: ".well-known", msg: charMsg },
+            Json { slug: "_example", msg: "" },
+            Json { slug: ".invalid", msg: charMsg },
+            Json { slug: "with space", msg: charMsg },
+            Json { slug: "a..b", msg: dotsMsg },
+            Json { slug: "a.", msg: dotsMsg },
+            Json { slug: "-a", msg: charMsg },
+            Json { slug: "cursor", msg: botMsg },
+            Json { slug: "CLAUDE", msg: botMsg },
+            Json { slug: "name.Wiki", msg: suffixMsg },
+            Json { slug: "name.git", msg: suffixMsg },
+            Json { slug: "example-long", msg: "" },
+            Json { slug: repeatSlugChar("A", 39), msg: "" },
+            Json { slug: repeatSlugChar("a", 40), msg: lenMsg },
+            Json { slug: "öwner", msg: charMsg },
+        ]
+        for entry in cases {
+            slug := entry.text("slug")
+            msg := entry.text("msg")
+            assertEq(namespaceIssue(slug, false), msg)
+            assertEq(namespaceIssue(slug, true), msg)
+        }
+    }
+}

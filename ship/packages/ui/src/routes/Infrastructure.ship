@@ -1,0 +1,72 @@
+import { pushPath } from "std/router"
+import { jsonField } from "std/json"
+import { uuid } from "std/crypto"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { ChangesPanel } from "../components/changes/Panel"
+import { changeRoute } from "../components/changes/model"
+import { DnsPanel } from "../components/dns/Panel"
+import { IacPanel } from "../components/iac/Panel"
+import { QuotasPanel } from "../components/quotas/Panel"
+import { Workspace } from "../state/Workspace"
+
+export func ChangesRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <ChangesPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.panelRevision}
+            write={hasOrgPermission(app.session.grants,"resources:write")}
+            pin={hasOrgPermission(app.session.grants,"costs:write")}
+            moment={() => {
+                app.nav.route = pushPath("/moment")
+            }}
+            open={(row: string) => {
+                dest := changeRoute(row)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
+            }}
+            modal={(payload: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = payload
+                app.dialog.kind = "changes"
+            }} />
+    )
+}
+
+export func IacRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <IacPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} write={hasOrgPermission(app.session.grants,"iac:write")}
+            open={(row: string) => {
+                dest := changeRoute(row)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
+            }}
+            modal={(ids: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = ids
+                app.dialog.kind = "iac"
+            }} />
+    )
+}
+
+export func QuotasRoute(app: Workspace) {
+    return (
+        <QuotasPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} 
+            open={(row: string) => {
+                dest := changeRoute(row)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
+            }} />
+    )
+}
+
+export func DnsRoute(app: Workspace) {
+    return (
+        <DnsPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} desktop={app.desktop}
+            open={(row: string) => {
+                dest := changeRoute(row)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,jsonField(row,"displayName"))
+            }} />
+    )
+}

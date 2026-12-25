@@ -1,0 +1,1203 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, contains, toLower, toUpper
+} from "std/str"
+import { floor } from "std/math"
+import { now, sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, Dict, sorted, compareText } from "std/collections"
+import {
+    gcpGet, gcpPost, makeResourceId, nowIso, lastSegment, parseNumOr
+} from "./api"
+import { gcpRegions, regionInfoMap, publicImages } from "./regions"
+
+const ZONE_OPERATION_TIMEOUT_MS = 90000
+const ZONE_OPERATION_POLL_MS = 2000
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+func fieldDef(fields: Json, key: string, def: string) string {
+    if fields.get(key).kind() == "string" {
+        return fields.text(key)
+    }
+    return def
+}
+
+func fieldNonEmpty(fields: Json, key: string, def: string) string {
+    v := fields.text(key)
+    return v != "" ? v : def
+}
+
+func apiFail(prefix: string, res: Json) Json {
+    if res.num("status") == 0 {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: false, error: prefix + res.num("status") + ": " + res.text("rawBody") }
+}
+
+func formatZoneOperationError(op: Json) string {
+    var parts: string[] = []
+    errObj := op.get("error")
+    if errObj.kind() == "object" {
+        for e in errObj.rows("errors") {
+            code := e.text("code")
+            msg := e.text("message")
+            if code != "" && msg != "" {
+                parts.push(code + ": " + msg)
+            } else if code != "" {
+                parts.push(code)
+            } else if msg != "" {
+                parts.push(msg)
+            }
+        }
+    }
+    if parts.length > 0 {
+        return join(parts, "; ")
+    }
+    httpMsg := op.text("httpErrorMessage")
+    if httpMsg != "" {
+        codeVal := op.get("httpErrorStatusCode")
+        if codeVal.kind() == "number" && codeVal.asNum() != 0 {
+            return "" + codeVal.asNum() + " " + httpMsg
+        }
+        return httpMsg
+    }
+    return "the operation failed without reporting a reason"
+}
+
+func waitForZoneOperation(
+    ctx: Json,
+    httpService: HttpHostServices,
+    project: string,
+    zone: string,
+    operationName: string
+) Json {
+    deadline := now() + ZONE_OPERATION_TIMEOUT_MS
+    url := "https://compute.googleapis.com/compute/v1/projects/" + project +
+        "/zones/" + zone + "/operations/" + encodeUrlComponent(operationName)
+    for now() < deadline {
+        opRes := gcpGet(ctx, httpService, url)
+        if !opRes.flag("ok") {
+            sleep(ZONE_OPERATION_POLL_MS)
+            continue
+        }
+        op := opRes.get("data")
+        if op.get("error").present() || op.text("httpErrorMessage") != "" {
+            return Json {
+                ok: false,
+                error: "GCP Compute: creating the instance failed: " + formatZoneOperationError(op)
+            }
+        }
+        if op.text("status") == "DONE" {
+            return Json { ok: true }
+        }
+        sleep(ZONE_OPERATION_POLL_MS)
+    }
+    return Json { ok: true }
+}
+
+func buildZoneOptions(zonesData: Json) Json[] {
+    infoMap := regionInfoMap()
+    var zones: Json[] = []
+    for z in zonesData.rows("items") {
+        if z.text("status") != "UP" { continue }
+        zName := z.text("name")
+        regionRaw := z.text("region")
+        regionLast := lastSegment(regionRaw)
+        regionSlug := regionLast != "" ? regionLast : regionRaw
+        info := infoMap.get(regionSlug)
+        var opt = Json { id: zName, label: zName }
+        if info.kind() == "object" {
+            opt = opt.set("location", jsonValue(info.text("location")))
+            opt = opt.set("flag", jsonValue(info.text("flag")))
+        } else {
+            opt = opt.set("location", jsonValue(regionSlug))
+        }
+        zones.push(opt)
+    }
+    return sorted(zones, (a: Json, b: Json) => compareText(a.text("id"), b.text("id")))
+}
+
+func findDefaultZone(zones: Json[]) string {
+    for z in zones {
+        if z.text("id") == "us-central1-a" {
+            return "us-central1-a"
+        }
+    }
+    if zones.length > 0 {
+        return zones[0].text("id")
+    }
+    return ""
+}
+
+func familyOrderIndex(category: string) number {
+    order := ["e2", "n1", "n2", "n2d", "c2", "c3", "m1", "m2", "a2", "g2"]
+    firstTok := toLower(split(category, " ")[0])
+    var idx = 0
+    for f in order {
+        if f == firstTok { return idx }
+        idx = idx + 1
+    }
+    return 999
+}
+
+func buildMachineSizes(machineTypesData: Json, machineTypeSpecCache: Dict<Json>) Json[] {
+    familyOrder := ["e2", "n1", "n2", "n2d", "c2", "c3", "m1", "m2", "a2", "g2"]
+    familyLabels := Json {
+        e2: "E2 · Cost-optimized",
+        n1: "N1 · General purpose",
+        n2: "N2 · General purpose",
+        n2d: "N2D · AMD general purpose",
+        c2: "C2 · Compute-optimized",
+        c3: "C3 · Compute-optimized",
+        m1: "M1 · Memory-optimized",
+        m2: "M2 · Memory-optimized",
+        a2: "A2 · GPU",
+        g2: "G2 · GPU"
+    }
+    var sizes: Json[] = []
+    for m in machineTypesData.rows("items") {
+        mName := m.text("name")
+        if contains(mName, "custom") { continue }
+        cpus := m.num("guestCpus")
+        mem := m.num("memoryMb")
+        machineTypeSpecCache.put(mName, Json { guestCpus: cpus, memoryMb: mem })
+        var family = ""
+        for f in familyOrder {
+            if startsWith(mName, f) {
+                family = f
+                break
+            }
+        }
+        if family == "" {
+            firstPart := split(mName, "-")[0]
+            family = firstPart != "" ? firstPart : "other"
+        }
+        lbl := familyLabels.text(family)
+        category := lbl != "" ? lbl : toUpper(family)
+        sizes.push(Json {
+            id: mName,
+            label: mName,
+            vcpus: cpus,
+            memoryMb: mem,
+            category
+        })
+    }
+    return sorted(sizes, (a: Json, b: Json) => {
+        ai := familyOrderIndex(a.text("category"))
+        bi := familyOrderIndex(b.text("category"))
+        if ai != bi {
+            return ai < bi ? -1 : 1
+        }
+        av := a.num("vcpus")
+        bv := b.num("vcpus")
+        if av != bv {
+            return av < bv ? -1 : 1
+        }
+        am := a.num("memoryMb")
+        bm := b.num("memoryMb")
+        if am != bm {
+            return am < bm ? -1 : 1
+        }
+        return 0
+    })
+}
+
+func buildImages(accountImagesData: Json) Json[] {
+    var images: Json[] = []
+    for pub in publicImages() {
+        images.push(pub)
+    }
+    for img in accountImagesData.rows("items") {
+        if img.text("status") != "READY" { continue }
+        var opt = Json {
+            id: img.text("selfLink"),
+            label: img.text("name"),
+            category: "My Images",
+            isOwned: true
+        }
+        if img.text("description") != "" {
+            opt = opt.set("description", jsonValue(img.text("description")))
+        }
+        images.push(opt)
+    }
+    return images
+}
+
+func splitTrimNonEmpty(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+func sshUsernameFromKey(trimmedKey: string) string {
+    parts := split(trimmedKey, " ")
+    comment := parts.length >= 3 ? parts[2] : ""
+    userPart := split(comment, "@")[0]
+    return userPart != "" ? userPart : "user"
+}
+
+// ---------------------------------------------------------------------------
+// Exported dispatchers
+// ---------------------------------------------------------------------------
+
+export func handlesComputeGkeCreate(typeId: string) bool {
+    return typeId == "gce-instance" ||
+        typeId == "gce-disk" ||
+        typeId == "static-ip" ||
+        typeId == "instance-template" ||
+        typeId == "instance-group" ||
+        typeId == "gke-cluster"
+}
+
+export func computeGkeGetCreateConfig(
+    ctx: Json,
+    httpService: HttpHostServices,
+    machineTypeSpecCache: Dict<Json>,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    p := ctx.text("project")
+
+    if typeId == "gce-instance" {
+        zonesRes := gcpGet(ctx, httpService, "https://compute.googleapis.com/compute/v1/projects/" + p + "/zones")
+        if !zonesRes.flag("ok") {
+            return Json { ok: false, error: zonesRes.text("error") }
+        }
+        mtRes := gcpGet(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/zones/us-central1-a/machineTypes?maxResults=500"
+        )
+        if !mtRes.flag("ok") {
+            return Json { ok: false, error: mtRes.text("error") }
+        }
+        imgRes := gcpGet(ctx, httpService, "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/images")
+        accountImagesData := imgRes.flag("ok") ? imgRes.get("data") : Json {}
+        disksRes := gcpGet(ctx, httpService, "https://compute.googleapis.com/compute/v1/projects/" + p + "/aggregated/disks")
+        disksData := disksRes.flag("ok") ? disksRes.get("data") : Json {}
+
+        zones := buildZoneOptions(zonesRes.get("data"))
+        sizes := buildMachineSizes(mtRes.get("data"), machineTypeSpecCache)
+        images := buildImages(accountImagesData)
+
+        var disks: Json[] = []
+        diskItemsObj := disksData.get("items")
+        if diskItemsObj.kind() == "object" {
+            for zoneKey in diskItemsObj.keys() {
+                zoneData := diskItemsObj.get(zoneKey)
+                for d in zoneData.rows("disks") {
+                    if d.text("status") != "READY" { continue }
+                    dZoneRaw := d.text("zone")
+                    dZoneLast := lastSegment(dZoneRaw)
+                    dZone := dZoneLast != "" ? dZoneLast : dZoneRaw
+                    dType := lastSegment(d.text("type"))
+                    dSize := d.get("sizeGb").kind() == "number" ? d.num("sizeGb") : parseNumOr(d.text("sizeGb"), 0)
+                    disks.push(Json {
+                        id: d.text("selfLink"),
+                        label: d.text("name"),
+                        sizeGb: dSize,
+                        zone: dZone,
+                        diskType: dType
+                    })
+                }
+            }
+        }
+        disks = sorted(disks, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+        defaultZone := findDefaultZone(zones)
+
+        var zoneField = Json {
+            key: "zone",
+            label: "Zone",
+            kind: "region-picker",
+            required: true,
+            regions: zones
+        }
+        if defaultZone != "" {
+            zoneField = zoneField.set("defaultValue", jsonValue(defaultZone))
+        }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    zoneField,
+                    Json {
+                        key: "machineType",
+                        label: "Machine Type",
+                        kind: "size-picker",
+                        required: true,
+                        sizes,
+                        defaultValue: "e2-medium"
+                    },
+                    Json {
+                        key: "bootSource",
+                        label: "Boot Disk",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "new-image",
+                        options: [
+                            Json { id: "new-image", label: "New disk from OS image" },
+                            Json { id: "existing-disk", label: "Existing persistent disk" }
+                        ]
+                    },
+                    Json {
+                        key: "image",
+                        label: "OS Image",
+                        kind: "image-picker",
+                        required: true,
+                        images,
+                        defaultValue: "projects/debian-cloud/global/images/family/debian-12",
+                        showWhen: Json { fieldKey: "bootSource", fieldValue: "new-image" }
+                    },
+                    Json {
+                        key: "diskGb",
+                        label: "Boot Disk Size",
+                        kind: "disk-slider",
+                        required: false,
+                        minGb: 10,
+                        maxGb: 2000,
+                        defaultGb: 50,
+                        stepGb: 10,
+                        showWhen: Json { fieldKey: "bootSource", fieldValue: "new-image" }
+                    },
+                    Json {
+                        key: "existingDisk",
+                        label: "Select Disk",
+                        kind: "disk-picker",
+                        required: true,
+                        disks,
+                        showWhen: Json { fieldKey: "bootSource", fieldValue: "existing-disk" }
+                    },
+                    Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false },
+                    Json {
+                        key: "addExtraDisk",
+                        label: "Extra Persistent Disk",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "None" },
+                            Json { id: "true", label: "Add an extra disk" }
+                        ]
+                    },
+                    Json {
+                        key: "extraDiskSizeGb",
+                        label: "Extra Disk Size",
+                        kind: "disk-slider",
+                        required: false,
+                        minGb: 10,
+                        maxGb: 2000,
+                        defaultGb: 100,
+                        stepGb: 10,
+                        showWhen: Json { fieldKey: "addExtraDisk", fieldValue: "true" }
+                    },
+                    Json {
+                        key: "extraDiskType",
+                        label: "Extra Disk Type",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "pd-balanced",
+                        options: [
+                            Json { id: "pd-balanced", label: "Balanced Persistent Disk" },
+                            Json { id: "pd-ssd", label: "SSD Persistent Disk" },
+                            Json { id: "pd-standard", label: "Standard Persistent Disk" }
+                        ],
+                        showWhen: Json { fieldKey: "addExtraDisk", fieldValue: "true" }
+                    },
+                    Json {
+                        key: "network",
+                        label: "VPC Network",
+                        kind: "resource-picker",
+                        required: false,
+                        description: "VPC network to attach the instance to",
+                        associationSources: [
+                            Json { pluginId: "gcp", resourceTypeId: "vpc-network", outputKey: "selfLink" }
+                        ]
+                    },
+                    Json {
+                        key: "firewall",
+                        label: "Firewall Rule",
+                        kind: "resource-picker",
+                        required: false,
+                        description: "Apply an existing firewall rule. The rule's target tags are added to the VM.",
+                        associationSources: [
+                            Json { pluginId: "gcp", resourceTypeId: "firewall-rule", outputKey: "name" }
+                        ]
+                    },
+                    Json {
+                        key: "tags",
+                        label: "Network Tags",
+                        kind: "string-list",
+                        required: false,
+                        placeholder: "http-server",
+                        addLabel: "+ Add tag",
+                        description: "Firewall tags (e.g. http-server, allow-ssh)"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "gce-disk" {
+        zonesRes := gcpGet(ctx, httpService, "https://compute.googleapis.com/compute/v1/projects/" + p + "/zones")
+        if !zonesRes.flag("ok") {
+            return Json { ok: false, error: zonesRes.text("error") }
+        }
+        zones := buildZoneOptions(zonesRes.get("data"))
+        defaultZone := findDefaultZone(zones)
+        var zoneField = Json {
+            key: "zone",
+            label: "Zone",
+            kind: "region-picker",
+            required: true,
+            regions: zones
+        }
+        if defaultZone != "" {
+            zoneField = zoneField.set("defaultValue", jsonValue(defaultZone))
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Disk Name", kind: "text", required: true },
+                    zoneField,
+                    Json {
+                        key: "sizeGb",
+                        label: "Size",
+                        kind: "disk-slider",
+                        required: true,
+                        minGb: 10,
+                        maxGb: 2000,
+                        defaultGb: 50,
+                        stepGb: 10
+                    },
+                    Json {
+                        key: "type",
+                        label: "Disk Type",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "pd-balanced", label: "Balanced Persistent Disk" },
+                            Json { id: "pd-ssd", label: "SSD Persistent Disk" },
+                            Json { id: "pd-standard", label: "Standard Persistent Disk" }
+                        ],
+                        defaultValue: "pd-balanced"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "static-ip" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Address Name", kind: "text", required: true },
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        regions: gcpRegions(),
+                        defaultValue: "us-central1"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "instance-template" {
+        mtRes := gcpGet(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/zones/us-central1-a/machineTypes?maxResults=500"
+        )
+        mtData := mtRes.flag("ok") ? mtRes.get("data") : Json {}
+        imgRes := gcpGet(ctx, httpService, "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/images")
+        imgData := imgRes.flag("ok") ? imgRes.get("data") : Json {}
+
+        sizes := buildMachineSizes(mtData, machineTypeSpecCache)
+        images := buildImages(imgData)
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Template Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "machineType",
+                        label: "Machine Type",
+                        kind: "size-picker",
+                        required: true,
+                        sizes,
+                        defaultValue: "e2-medium"
+                    },
+                    Json {
+                        key: "image",
+                        label: "OS Image",
+                        kind: "image-picker",
+                        required: true,
+                        images,
+                        defaultValue: "projects/debian-cloud/global/images/family/debian-12"
+                    },
+                    Json {
+                        key: "diskSizeGb",
+                        label: "Boot Disk Size",
+                        kind: "disk-slider",
+                        required: false,
+                        minGb: 10,
+                        maxGb: 2000,
+                        defaultGb: 10,
+                        stepGb: 10
+                    },
+                    Json {
+                        key: "network",
+                        label: "VPC Network",
+                        kind: "resource-picker",
+                        required: false,
+                        description: "VPC network to attach the template to",
+                        associationSources: [
+                            Json { pluginId: "gcp", resourceTypeId: "vpc-network", outputKey: "selfLink" }
+                        ]
+                    },
+                    Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false },
+                    Json {
+                        key: "tags",
+                        label: "Network Tags",
+                        kind: "string-list",
+                        required: false,
+                        placeholder: "http-server",
+                        addLabel: "+ Add tag",
+                        description: "Firewall tags (e.g. http-server, allow-ssh)"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "instance-group" {
+        zonesRes := gcpGet(ctx, httpService, "https://compute.googleapis.com/compute/v1/projects/" + p + "/zones")
+        zonesData := zonesRes.flag("ok") ? zonesRes.get("data") : Json {}
+        zones := buildZoneOptions(zonesData)
+        defaultZone := findDefaultZone(zones)
+        var zoneField = Json {
+            key: "zone",
+            label: "Zone",
+            kind: "region-picker",
+            required: true,
+            regions: zones
+        }
+        if defaultZone != "" {
+            zoneField = zoneField.set("defaultValue", jsonValue(defaultZone))
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Group Name", kind: "text", required: true },
+                    zoneField,
+                    Json {
+                        key: "instanceTemplate",
+                        label: "Instance Template",
+                        kind: "resource-picker",
+                        required: true,
+                        description: "Select an existing instance template, or create one first.",
+                        associationSources: [
+                            Json { pluginId: "gcp", resourceTypeId: "instance-template", outputKey: "selfLink" }
+                        ]
+                    },
+                    Json {
+                        key: "targetSize",
+                        label: "Target Size",
+                        kind: "number",
+                        required: true,
+                        defaultValue: "1"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "gke-cluster" {
+        zonesRes := gcpGet(ctx, httpService, "https://compute.googleapis.com/compute/v1/projects/" + p + "/zones")
+        if !zonesRes.flag("ok") {
+            return Json { ok: false, error: zonesRes.text("error") }
+        }
+        mtRes := gcpGet(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/zones/us-central1-a/machineTypes?maxResults=500"
+        )
+        if !mtRes.flag("ok") {
+            return Json { ok: false, error: mtRes.text("error") }
+        }
+        scRes := gcpGet(
+            ctx,
+            httpService,
+            "https://container.googleapis.com/v1/projects/" + p + "/locations/us-central1-a/serverConfig"
+        )
+        if !scRes.flag("ok") {
+            return Json { ok: false, error: scRes.text("error") }
+        }
+
+        locations := buildZoneOptions(zonesRes.get("data"))
+        sizes := buildMachineSizes(mtRes.get("data"), machineTypeSpecCache)
+        serverConfig := scRes.get("data")
+
+        var versions: Json[] = []
+        for v in serverConfig.get("validMasterVersions").list() {
+            vStr := v.asText()
+            versions.push(Json { id: vStr, label: vStr })
+        }
+        defaultLocation := findDefaultZone(locations)
+        defaultVersion := serverConfig.text("defaultClusterVersion") != ""
+            ? serverConfig.text("defaultClusterVersion")
+            : (versions.length > 0 ? versions[0].text("id") : "")
+
+        var locationField = Json {
+            key: "location",
+            label: "Location",
+            kind: "region-picker",
+            required: true,
+            regions: locations
+        }
+        if defaultLocation != "" {
+            locationField = locationField.set("defaultValue", jsonValue(defaultLocation))
+        }
+
+        var versionField = Json {
+            key: "version",
+            label: "Kubernetes Version",
+            kind: "select",
+            required: true,
+            options: versions
+        }
+        if defaultVersion != "" {
+            versionField = versionField.set("defaultValue", jsonValue(defaultVersion))
+        }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    locationField,
+                    versionField,
+                    Json {
+                        key: "machineType",
+                        label: "Node Machine Type",
+                        kind: "size-picker",
+                        required: true,
+                        sizes,
+                        defaultValue: "e2-medium"
+                    },
+                    Json {
+                        key: "diskSizeGb",
+                        label: "Disk Per Node",
+                        kind: "disk-slider",
+                        required: false,
+                        minGb: 10,
+                        maxGb: 2048,
+                        defaultGb: 100,
+                        stepGb: 10,
+                        description: "Persistent disk size attached to each node."
+                    },
+                    Json {
+                        key: "nodeCount",
+                        label: "Node Count",
+                        kind: "number",
+                        required: true,
+                        defaultValue: "3",
+                        minValue: 1,
+                        stepValue: 1,
+                        description: "Initial number of nodes in the default node pool."
+                    },
+                    Json {
+                        key: "network",
+                        label: "VPC Network",
+                        kind: "resource-picker",
+                        required: false,
+                        description: "VPC network to deploy the cluster in",
+                        associationSources: [
+                            Json { pluginId: "gcp", resourceTypeId: "vpc-network", outputKey: "selfLink" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, error: "GCP plugin: unsupported create config type: " + typeId }
+}
+
+export func computeGkeCreateResource(
+    ctx: Json,
+    httpService: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    p := ctx.text("project")
+
+    if typeId == "gce-instance" {
+        zone := fields.text("zone")
+        if zone == "" {
+            return Json {
+                ok: false,
+                error: "GCP Compute: no zone specified for the new instance. Pass a \"zone\" field (e.g. \"us-central1-a\")."
+            }
+        }
+        machineType := fields.text("machineType")
+        name := fields.text("name")
+        bootSource := fieldDef(fields, "bootSource", "new-image")
+
+        var bootDisk = Json {}
+        if bootSource == "existing-disk" {
+            bootDisk = Json { boot: true, source: fields.text("existingDisk") }
+        } else {
+            diskSizeGb := parseNumOr(fieldDef(fields, "diskGb", "50"), 50)
+            sourceImage := fieldDef(fields, "image", "projects/debian-cloud/global/images/family/debian-12")
+            bootDisk = Json {
+                boot: true,
+                autoDelete: true,
+                initializeParams: Json {
+                    sourceImage,
+                    diskSizeGb: "" + diskSizeGb
+                }
+            }
+        }
+
+        sshPub := fields.text("sshPublicKey")
+        var hasMetadata = false
+        var metadata = Json {}
+        var sshUsername = ""
+        if sshPub != "" {
+            trimmedPub := trim(sshPub)
+            username := sshUsernameFromKey(trimmedPub)
+            sshUsername = username
+            hasMetadata = true
+            metadata = Json {
+                items: [Json { key: "ssh-keys", value: username + ":" + trimmedPub }]
+            }
+        }
+
+        network := fieldNonEmpty(fields, "network", "global/networks/default")
+        var disks: Json[] = [bootDisk]
+        if fields.text("addExtraDisk") == "true" {
+            extraSize := parseNumOr(fieldDef(fields, "extraDiskSizeGb", "100"), 100)
+            extraType := fieldNonEmpty(fields, "extraDiskType", "pd-balanced")
+            disks.push(Json {
+                boot: false,
+                autoDelete: false,
+                initializeParams: Json {
+                    diskName: name + "-data",
+                    diskSizeGb: "" + extraSize,
+                    diskType: "zones/" + zone + "/diskTypes/" + extraType
+                }
+            })
+        }
+
+        manualTags := splitTrimNonEmpty(fields.text("tags"))
+        firewallName := trim(fields.text("firewall"))
+        var firewallTags: string[] = []
+        if firewallName != "" {
+            fwRes := gcpGet(
+                ctx,
+                httpService,
+                "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/firewalls/" + firewallName
+            )
+            if fwRes.flag("ok") {
+                for ft in fwRes.get("data").get("targetTags").list() {
+                    if ft.kind() == "string" && ft.asText() != "" {
+                        firewallTags.push(ft.asText())
+                    }
+                }
+            }
+        }
+        var seenTags: Dict<bool> = dict<bool>()
+        var tagItems: string[] = []
+        for t in manualTags {
+            if !seenTags.has(t) {
+                seenTags.put(t, true)
+                tagItems.push(t)
+            }
+        }
+        for t in firewallTags {
+            if !seenTags.has(t) {
+                seenTags.put(t, true)
+                tagItems.push(t)
+            }
+        }
+
+        var body = Json {
+            name,
+            machineType: "zones/" + zone + "/machineTypes/" + machineType,
+            disks,
+            networkInterfaces: [
+                Json {
+                    network,
+                    accessConfigs: [Json { "type": "ONE_TO_ONE_NAT", name: "External NAT" }]
+                }
+            ]
+        }
+        if hasMetadata {
+            body = body.set("metadata", metadata)
+        }
+        if tagItems.length > 0 {
+            body = body.set("tags", Json { items: tagItems })
+        }
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/zones/" + zone + "/instances",
+            body
+        )
+        if !res.flag("ok") {
+            return apiFail("GCP Compute API ", res)
+        }
+
+        opName := res.get("data").text("name")
+        if opName != "" {
+            waitRes := waitForZoneOperation(ctx, httpService, p, zone, opName)
+            if !waitRes.flag("ok") {
+                return waitRes
+            }
+        }
+
+        curNow := nowIso()
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "gce-instance", p + "/" + zone + "/" + name),
+                pluginId: "gcp",
+                resourceTypeId: "gce-instance",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    zone,
+                    machineType,
+                    status: "PROVISIONING",
+                    sshUsername
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: name,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "gce-disk" {
+        name := fields.text("name")
+        zone := fields.text("zone")
+        sizeGb := fieldDef(fields, "sizeGb", "50")
+        diskType := fieldDef(fields, "type", "pd-balanced")
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/zones/" + zone + "/disks",
+            Json {
+                name,
+                sizeGb,
+                "type": "zones/" + zone + "/diskTypes/" + diskType
+            }
+        )
+        if !res.flag("ok") {
+            return apiFail("GCE Disk API ", res)
+        }
+        curNow := nowIso()
+        extId := p + "/" + zone + "/" + name
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "gce-disk", extId),
+                pluginId: "gcp",
+                resourceTypeId: "gce-disk",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    zone,
+                    sizeGb: parseNumOr(sizeGb, 50),
+                    "type": diskType,
+                    status: "CREATING"
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "static-ip" {
+        name := fields.text("name")
+        region := fields.text("region")
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/regions/" + region + "/addresses",
+            Json { name }
+        )
+        if !res.flag("ok") {
+            return apiFail("Static IP API ", res)
+        }
+        curNow := nowIso()
+        extId := region + "/" + name
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "static-ip", extId),
+                pluginId: "gcp",
+                resourceTypeId: "static-ip",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    region,
+                    address: "",
+                    addressType: "EXTERNAL",
+                    status: "RESERVING",
+                    networkTier: "PREMIUM",
+                    ipVersion: "IPV4"
+                },
+                resolvedOutputs: Json { address: "" },
+                secretStates: [],
+                externalId: extId,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "instance-template" {
+        name := fields.text("name")
+        description := fields.text("description")
+        machineType := fieldDef(fields, "machineType", "e2-medium")
+        sourceImage := fieldDef(fields, "image", "projects/debian-cloud/global/images/family/debian-12")
+        diskSizeGb := parseNumOr(fieldDef(fields, "diskSizeGb", "10"), 10)
+        network := fieldNonEmpty(fields, "network", "global/networks/default")
+        sshPub := trim(fields.text("sshPublicKey"))
+        tagsInput := splitTrimNonEmpty(fields.text("tags"))
+
+        var properties = Json {
+            machineType,
+            disks: [
+                Json {
+                    boot: true,
+                    autoDelete: true,
+                    initializeParams: Json {
+                        sourceImage,
+                        diskSizeGb: "" + diskSizeGb
+                    }
+                }
+            ],
+            networkInterfaces: [
+                Json {
+                    network,
+                    accessConfigs: [Json { "type": "ONE_TO_ONE_NAT", name: "External NAT" }]
+                }
+            ]
+        }
+        if sshPub != "" {
+            username := sshUsernameFromKey(sshPub)
+            properties = properties.set(
+                "metadata",
+                Json { items: [Json { key: "ssh-keys", value: username + ":" + sshPub }] }
+            )
+        }
+        if tagsInput.length > 0 {
+            properties = properties.set("tags", Json { items: tagsInput })
+        }
+
+        var body = Json { name, properties }
+        if description != "" {
+            body = body.set("description", jsonValue(description))
+        }
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/global/instanceTemplates",
+            body
+        )
+        if !res.flag("ok") {
+            return apiFail("Instance Template create failed: ", res)
+        }
+        curNow := nowIso()
+        selfLink := "https://www.googleapis.com/compute/v1/projects/" + p + "/global/instanceTemplates/" + name
+        imgShort := lastSegment(sourceImage)
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "instance-template", name),
+                pluginId: "gcp",
+                resourceTypeId: "instance-template",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    machineType,
+                    sourceImage: imgShort != "" ? imgShort : sourceImage,
+                    diskSizeGb,
+                    description
+                },
+                resolvedOutputs: Json { selfLink },
+                secretStates: [],
+                externalId: name,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "instance-group" {
+        name := fields.text("name")
+        zone := fields.text("zone")
+        instanceTemplate := fields.text("instanceTemplate")
+        targetSize := parseNumOr(fieldDef(fields, "targetSize", "1"), 1)
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://compute.googleapis.com/compute/v1/projects/" + p + "/zones/" + zone + "/instanceGroupManagers",
+            Json {
+                name,
+                instanceTemplate,
+                targetSize
+            }
+        )
+        if !res.flag("ok") {
+            return apiFail("Instance Group create failed: ", res)
+        }
+        curNow := nowIso()
+        extId := zone + "/" + name
+        tplShort := lastSegment(instanceTemplate)
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "instance-group", extId),
+                pluginId: "gcp",
+                resourceTypeId: "instance-group",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    zone,
+                    region: "",
+                    size: targetSize,
+                    isManaged: true,
+                    targetSize,
+                    instanceTemplate: tplShort != "" ? tplShort : instanceTemplate,
+                    status: "CREATING"
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: extId,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    if typeId == "gke-cluster" {
+        location := fields.text("location")
+        machineType := fieldDef(fields, "machineType", "e2-medium")
+        requestedDiskSizeGb := floor(parseNumOr(fieldDef(fields, "diskSizeGb", "100"), -1))
+        diskSizeGb := requestedDiskSizeGb >= 10 ? requestedDiskSizeGb : 100
+        name := fields.text("name")
+        version := fields.text("version")
+        requestedNodeCount := floor(parseNumOr(fieldDef(fields, "nodeCount", "3"), -1))
+        initialNodeCount := requestedNodeCount > 0 ? requestedNodeCount : 3
+        network := fields.text("network")
+        serviceAccount := fields.text("serviceAccount")
+
+        var nodeConfig = Json {
+            machineType,
+            diskSizeGb,
+            oauthScopes: [
+                "https://www.googleapis.com/auth/devstorage.read_only",
+                "https://www.googleapis.com/auth/logging.write",
+                "https://www.googleapis.com/auth/monitoring",
+                "https://www.googleapis.com/auth/service.management.readonly",
+                "https://www.googleapis.com/auth/servicecontrol",
+                "https://www.googleapis.com/auth/trace.append"
+            ]
+        }
+        if serviceAccount != "" {
+            nodeConfig = nodeConfig.set("serviceAccount", jsonValue(serviceAccount))
+        }
+
+        var cluster = Json {
+            name,
+            initialNodeCount,
+            nodeConfig
+        }
+        if version != "" {
+            cluster = cluster.set("initialClusterVersion", jsonValue(version))
+        }
+        if network != "" {
+            pIdx := indexOf(network, "projects/")
+            netVal := pIdx >= 0
+                ? substring(network, pIdx, len(network))
+                : "projects/" + p + "/global/networks/" + network
+            cluster = cluster.set("network", jsonValue(netVal))
+        }
+
+        res := gcpPost(
+            ctx,
+            httpService,
+            "https://container.googleapis.com/v1/projects/" + p + "/locations/" + location + "/clusters",
+            Json { cluster }
+        )
+        if !res.flag("ok") {
+            return apiFail("GKE API ", res)
+        }
+        curNow := nowIso()
+        return Json {
+            ok: true,
+            resource: Json {
+                id: makeResourceId(accountId, "gke-cluster", p + "/" + location + "/" + name),
+                pluginId: "gcp",
+                resourceTypeId: "gke-cluster",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    location,
+                    version,
+                    machineType,
+                    diskSizeGb,
+                    nodeCount: initialNodeCount,
+                    status: "PROVISIONING"
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: name,
+                createdAt: curNow,
+                updatedAt: curNow
+            }
+        }
+    }
+
+    return Json { ok: false, error: "GCP plugin: unsupported create resource type: " + typeId }
+}

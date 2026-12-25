@@ -1,0 +1,484 @@
+import { SqlDb, sqlExec, sqlQueryOne } from "std/sql"
+import { jsonValue } from "std/json"
+import { Dict, dict, includes, sorted } from "std/collections"
+import { abs, floor, max, round, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { contains, join, len, split, substring, toUpper } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, jsonColumn, stringsOf } from "./auth"
+import { rowsOrLog } from "./found"
+import { allocationRules, centreTree, readCosts, ruleClaims, ruleKeys, wholeOrg, withTags } from "./cost_rows"
+import { Alert, Recipients, appUrl, reached, routeAlert } from "./deliver"
+import { Event, publishEvent } from "./events"
+import { Finding, judge } from "./spike"
+import { effectiveSigmas } from "./anomaly_answers"
+import { Rise, amountText, causeName, causeText, causesOf, driverOf, headlines, hintsFor, leadOf, shareText } from "./anomaly_causes"
+import { Oddity, textAnomalies } from "./anomaly_texts"
+import { watchReports } from "./report_anomalies"
+
+// Finds days a provider or a service cost far more than it usually does, and
+// tells people once. Reading the page never does this: it only shows what was
+// found here.
+
+const BASELINE = 28
+const JUDGED = 3
+const COOLDOWN = 7
+const EVERY_SEC = 3600
+// What carried a rise is worked out again after this long.
+const CAUSES_SEC = 6 * 3600
+// An account this far behind a rise is the one it is about.
+const ACCOUNT_SHARE = 0.8
+
+// Rough worth of a dollar, so a floor of ten dollars is not ten yen.
+const WORTH = "CAD 1.4,AUD 1.5,NZD 1.7,SGD 1.3,ILS 3.7,PLN 4,BRL 5,CNY 7,DKK 7,HKD 7.8,SEK 11,NOK 11,MXN 18,ZAR 18,CZK 23,TWD 32,TRY 34,THB 35,PHP 58,INR 85,RUB 90,JPY 150,HUF 380,CLP 950,KRW 1300,COP 4000,IDR 16000,VND 25000"
+
+export func perDollar(currency: string) number {
+    for entry in split(WORTH, ",") {
+        parts := split(entry, " ")
+        if parts[0] == toUpper(currency) { return parseNumber(parts[1]) }
+    }
+    return 1
+}
+
+func dayNumber(day: string) number { return floor(isoMillis(day + "T00:00:00.000Z") / 86400000) }
+
+func plus(day: string, days: number) string { return substring(isoFromMillis((dayNumber(day) + days) * 86400000), 0, 10) }
+
+// Whether something people said to expect falls on this day.
+export func expectedOn(rule: Json, day: string) bool {
+    if day < substring(rule.text("starts_on"), 0, 10) || day > substring(rule.text("expires_on"), 0, 10) { return false }
+    how := rule.text("recurrence")
+    if how == "one_off" { return true }
+    anchor := substring(rule.text("anchor_day"), 0, 10)
+    if how == "weekly" { return abs(dayNumber(day) - dayNumber(anchor)) % 7 == 0 }
+    if how == "monthly" { return abs(parseNumber(substring(anchor, 8, 10)) - parseNumber(substring(day, 8, 10))) <= 1 }
+    if how == "seasonal" {
+        apart := abs(dayNumber("2024-" + substring(anchor, 5, 10)) - dayNumber("2024-" + substring(day, 5, 10)))
+        return apart <= 3 || apart >= 363
+    }
+    return false
+}
+
+func fieldOf(row: Json, scope: string, tagKey: string) string {
+    if scope == "provider" { return row.text("pluginId") }
+    if scope == "service" { return row.text("service") }
+    if scope == "account" { return row.text("accountId") }
+    return scope == "tag" ? row.get("tags").text(tagKey) : ""
+}
+
+func money(amount: number, currency: string) string { return amountText(amount, currency, amount) }
+
+struct Tuning {
+    sigmas: number
+    minDelta: number
+    minNew: number
+    feedback: bool
+    texts: string
+    recipients: Recipients
+}
+
+func tuningOf(db: SqlDb, orgId: string) Tuning {
+    rows := rowsOrLog(db, "Anomaly settings", "SELECT sigmas, min_delta_cents, new_source_min_cents, feedback_tuning, email_recipients, sms_alerts FROM org_cost_anomaly_settings WHERE organization_id = $1", [jsonValue(orgId)])
+    if rows.length == 0 { return Tuning { sigmas: 3, minDelta: 10, minNew: 25, feedback: true, texts: "off", recipients: Recipients { userIds: [], addresses: [] } } }
+    row := rows[0]
+    people := jsonColumn(row, "email_recipients")
+    return Tuning {
+        sigmas: row.num("sigmas"),
+        minDelta: row.num("min_delta_cents") / 100,
+        minNew: row.num("new_source_min_cents") / 100,
+        feedback: row.flag("feedback_tuning") || row.num("feedback_tuning") == 1,
+        texts: row.text("sms_alerts"),
+        recipients: Recipients { userIds: stringsOf(people.get("userIds")), addresses: stringsOf(people.get("addresses")) }
+    }
+}
+
+// Marking something expected twice or more makes it take a little more to be
+// told about it again. One "unexpected" undoes that.
+func raisedSigmas(db: SqlDb, orgId: string, base: number, now: number) Dict<number> {
+    out := dict<number>()
+    for row in rowsOrLog(
+        db,
+        "Anomaly feedback",
+        "SELECT dimension, dimension_key, SUM(CASE WHEN feedback_verdict = 'expected' THEN 1 ELSE 0 END) AS fine, SUM(CASE WHEN feedback_verdict = 'unexpected' THEN 1 ELSE 0 END) AS bad FROM cost_anomalies WHERE organization_id = $1 AND feedback_verdict IS NOT NULL AND feedback_at >= $2 GROUP BY dimension, dimension_key",
+        [jsonValue(orgId), jsonValue(isoAt(now - 90 * 86400))]
+    ) {
+        if row.num("bad") > 0 || row.num("fine") < 2 { continue }
+        out.put(row.text("dimension") + "\t" + row.text("dimension_key"), effectiveSigmas(base, row.num("fine"), 0))
+    }
+    return out
+}
+
+func store(services: ApiServices, id: string, column: string, value: Json) void {
+    match sqlExec(services.db, "UPDATE cost_anomalies SET " + column + " WHERE id = $1", [jsonValue(id), value]) {
+        ok(_) => {},
+        err(e) => { eprintln("Anomaly " + id + ": " + e.message) },
+    }
+}
+
+// What is kept with the anomaly, worked out again when it has gone stale.
+func causesFor(services: ApiServices, row: Json, rise: Rise) Json[] {
+    now := currentUnixSec(services)
+    at := row.text("computed_at")
+    if at != "" && now * 1000 - isoMillis(at) < CAUSES_SEC * 1000 { return jsonColumn(row, "contributors").list() }
+    found := causesOf(services.db, rise)
+    if found.problem != "" {
+        eprintln("Anomaly " + row.text("id") + ": " + found.problem)
+        return jsonColumn(row, "contributors").kind() == "array" ? jsonColumn(row, "contributors").list() : found.rows
+    }
+    store(services, row.text("id"), "contributors_computed_at = '" + isoAt(now) + "', contributors = $2", jsonValue(jsonValue(found.rows).encode()))
+    return found.rows
+}
+
+func feedbackButton(text: string, verdict: string, value: string) Json {
+    return Json { type: "button", text: Json { type: "plain_text", text }, action_id: "infrawrench_anomaly_" + verdict, value }
+}
+
+func rest(hints: string[], skip: number) string[] {
+    var out: string[] = []
+    var n = 0
+    for hint in hints {
+        if n >= skip { out.push(hint) }
+        n = n + 1
+    }
+    return out
+}
+
+// Explains the anomaly and tells people. Gives what a text message would say,
+// or nothing when this was said lately.
+func announce(services: ApiServices, tuning: Tuning, row: Json, rise: Rise, actual: number, found: Finding) Oddity[] {
+    var none: Oddity[] = []
+    orgId := rise.orgId
+    id := row.text("id")
+    day := rise.day
+    dimension := rise.dimension
+    key := rise.key
+    currency := rise.currency
+    causes := causesFor(services, row, rise)
+    lead := leadOf(causes)
+    hints := hintsFor(services.db, rise, lead)
+    if hints.length > 0 { store(services, id, "hints = $2", jsonValue(jsonValue(hints).encode())) }
+
+    recent := rowsOrLog(
+        services.db,
+        "Anomaly cooldown",
+        "SELECT COUNT(*) AS n FROM cost_anomalies WHERE organization_id = $1 AND dimension = $2 AND dimension_key = $3 AND currency = $4 AND notified_at IS NOT NULL AND day >= $5 AND day < $6",
+        [jsonValue(orgId), jsonValue(dimension), jsonValue(key), jsonValue(currency), jsonValue(plus(day, -COOLDOWN)), jsonValue(day)]
+    )
+    if recent.length == 0 || recent[0].num("n") > 0 { return none }
+
+    fresh := found.kind == "new_source"
+    said := fresh
+        ? "infrawrench new spend source: " + dimension + " \"" + key + "\" cost " + money(actual, currency) + " on " + day + ", with no spend at all in the prior " + BASELINE + " days"
+        : "infrawrench spend anomaly: " + dimension + " \"" + key + "\" cost " + money(actual, currency) + " on " + day + ", against a " + money(found.mean, currency) + "/day baseline over the prior " + BASELINE + " days"
+    title := (fresh ? "New spend source: " : "Cost anomaly: ") + key
+    page := appUrl(services, "/org/" + orgId + "/costs")
+
+    moved := headlines(causes, currency)
+    // The first hint is about the lead, which "What moved" already covers.
+    around := lead.present() ? rest(hints, 1) : hints
+    driver := driverOf(causes)
+    resource := driver.present() ? driver.get("resource") : jsonValue(null)
+    resourcePage := resource.present()
+        ? appUrl(services, "/org/" + orgId + "/resources/" + encodeUrlComponent(resource.text("pluginId")) + "/" + encodeUrlComponent(resource.text("resourceTypeId")) + "/" + encodeUrlComponent(resource.text("id")) + "?accountId=" + encodeUrlComponent(resource.text("accountId")))
+        : ""
+    whatMoved := moved.length > 0 ? "What moved: " + join(moved, "; ") + "." : ""
+    aroundThen := around.length > 0 ? "Around then: " + join(around, "; ") + "." : ""
+    body := said + (whatMoved != "" ? "\n\n" + whatMoved : "") + (resourcePage != "" ? "\nOpen the resource: " + resourcePage : "") + (aroundThen != "" ? "\n\n" + aroundThen : "")
+    var pushBody = said
+    if hints.length > 0 { pushBody = said + "\n" + (lead.present() ? toUpper(substring(hints[0], 0, 1)) + substring(hints[0], 1, len(hints[0])) : "Likely related: " + hints[0]) + "." }
+    var accountId = ""
+    for one in causes {
+        if accountId == "" && one.text("facet") == "account" && one.get("share").kind() == "number" && one.num("share") >= ACCOUNT_SHARE { accountId = one.text("key") }
+    }
+
+    var described: string[] = []
+    for one in sorted(causes, (a: Json, b: Json) => b.num("deltaCents") - a.num("deltaCents")) { described.push(causeText(one, currency)) }
+    _queued := publishEvent(services, orgId, Event {
+        kind: "cost.anomaly.detected", severity: "warning", title, url: page, accountId, environment: "", key: "cost-anomaly:" + id,
+        data: Json {
+            anomalyId: id, day, kind: found.kind, dimension, dimensionKey: key, actual, baseline: found.mean, currency, hints,
+            driverResourceId: driver.present() ? driver.get("key") : jsonValue(null),
+            driverResourceName: driver.present() ? (resource.present() ? resource.get("name") : driver.get("key")) : jsonValue(null),
+            driverDelta: driver.present() ? jsonValue(driver.num("deltaCents") / 100) : jsonValue(null),
+            driverShare: driver.present() ? driver.get("share") : jsonValue(null),
+            contributors: described
+        }
+    })
+
+    value := Json { o: orgId, a: id }.encode()
+    var facts = Json {
+        amountCents: round(actual * 100), currency, key, pushBody, managePage: page,
+        slackButtons: [feedbackButton("Expected", "expected", value), feedbackButton("Unexpected", "unexpected", value).set("style", jsonValue("danger"))]
+    }
+    if dimension == "provider" { facts = facts.set("pluginId", jsonValue(key)) }
+    if accountId != "" { facts = facts.set("accountId", jsonValue(accountId)) }
+    answer := appUrl(services, "/api/anomaly-feedback?o=" + encodeUrlComponent(orgId) + "&a=" + encodeUrlComponent(id) + "&v=")
+    if answer != "" { facts = facts.set("teamsActions", jsonValue([Json { title: "Expected", url: answer + "expected" }, Json { title: "Unexpected", url: answer + "unexpected" }])) }
+
+    details := [Json { label: "Day", value: day }, Json { label: dimension == "provider" ? "Provider" : "Service", value: key }, Json { label: "Spend", value: money(actual, currency) }]
+    if !fresh { details.push(Json { label: "Baseline (" + BASELINE + "d mean)", value: money(found.mean, currency) }) }
+    if lead.present() { details.push(Json { label: lead.text("facet") == "resource" ? "Driving resource" : "Largest contributor", value: causeName(lead) + (shareText(lead) != "" ? " (" + shareText(lead) + " of the rise)" : "") }) }
+    if resourcePage != "" { details.push(Json { label: "Resource page", value: resourcePage }) }
+    var finding = Json { sourceKind: "cost_anomaly", sourceId: id, title: key + (fresh ? " spend started on " : " spend spiked on ") + day, details, appUrl: page }
+    if whatMoved != "" || aroundThen != "" { finding = finding.set("note", jsonValue(whatMoved + (whatMoved != "" && aroundThen != "" ? "\n\n" : "") + aroundThen)) }
+    facts = facts.set("finding", finding)
+
+    routed := routeAlert(services, Alert {
+        orgId,
+        trigger: "anomalyAlerts",
+        severity: "warning",
+        title,
+        body,
+        context: day + " · " + dimension + (fresh ? " · new" : ""),
+        url: page,
+        pushData: Json { type: "cost_anomaly", orgId, day, kind: found.kind, dimension, dimensionKey: key },
+        facts
+    }, tuning.recipients, "you are on the recipient list for cost anomaly alerts", false)
+    told := reached(routed)
+    if told { store(services, id, "notified_at = $2", jsonValue(isoAt(currentUnixSec(services)))) }
+    return [Oddity { id, day, kind: found.kind, dimension, key, currency, actual, mean: found.mean, told }]
+}
+
+export func findAnomalies(services: ApiServices, orgId: string) void {
+    db := services.db
+    now := currentUnixSec(services)
+    newest := plus(substring(isoAt(now), 0, 10), -1)
+    first := plus(newest, 1 - JUDGED)
+    tuning := tuningOf(db, orgId)
+    rules := rowsOrLog(db, "Anomaly suppressions", "SELECT id, scope, scope_key, tag_key, recurrence, CAST(anchor_day AS TEXT) AS anchor_day, CAST(starts_on AS TEXT) AS starts_on, CAST(expires_on AS TEXT) AS expires_on FROM cost_anomaly_suppressions WHERE organization_id = $1 AND expires_on >= $2 AND starts_on <= $3 ORDER BY created_at", [jsonValue(orgId), jsonValue(first), jsonValue(newest)])
+    var byTag = false
+    var byCentre = false
+    for rule in rules {
+        if rule.text("scope") == "tag" { byTag = true }
+        if rule.text("scope") == "cost_centre" { byCentre = true }
+    }
+    view := wholeOrg(db, orgId)
+    var spent = readCosts(view, plus(first, -BASELINE), newest, byTag || byCentre)
+    // Which centre pays for a row, and the centres each rule about one covers.
+    shares := byCentre ? allocationRules(db, orgId) : []
+    centres := dict<string[]>()
+    if byCentre && spent.problem == "" {
+        spent = withTags(view, spent.rows, ruleKeys(shares), plus(first, -BASELINE), newest)
+        for rule in rules { if rule.text("scope") == "cost_centre" { centres.put(rule.text("scope_key"), centreTree(db, orgId, rule.text("scope_key"))) } }
+    }
+    if spent.problem != "" {
+        eprintln("Anomalies of " + orgId + ": " + spent.problem)
+        return
+    }
+    began := rowsOrLog(db, "Cost coverage", "SELECT CAST(MIN(day) AS TEXT) AS day FROM cost_daily WHERE organization_id = $1", [jsonValue(orgId)])
+    since := began.length > 0 ? substring(began[0].text("day"), 0, 10) : ""
+    raised := tuning.feedback ? raisedSigmas(db, orgId, tuning.sigmas, now) : dict<number>()
+
+    covers := (rule: Json, row: Json) => {
+        if rule.text("scope") != "cost_centre" { return fieldOf(row, rule.text("scope"), rule.text("tag_key")) == rule.text("scope_key") }
+        for share in shares {
+            if ruleClaims(share.get("match"), row) { return includes(centres.getOr(rule.text("scope_key"), []), share.text("cost_centre_id")) }
+        }
+        return false
+    }
+
+    var texts: Oddity[] = []
+    for dimension in ["provider", "service"] {
+        amounts := dict<number>()
+        known := dict<bool>()
+        var keys: string[] = []
+        aside := dict<number>()
+        asideBy := dict<string>()
+        for row in spent.rows {
+            key := fieldOf(row, dimension, "")
+            if key == "" { continue }
+            group := key + "\t" + row.text("currency")
+            if !known.has(group) {
+                known.put(group, true)
+                keys.push(group)
+            }
+            at := group + "\t" + row.text("date")
+            amounts.put(at, amounts.getOr(at, 0) + row.num("amount"))
+            if row.text("date") < first { continue }
+            for rule in rules {
+                if expectedOn(rule, row.text("date")) && covers(rule, row) {
+                    aside.put(at, aside.getOr(at, 0) + max(0, row.num("amount")))
+                    if !asideBy.has(at) { asideBy.put(at, rule.text("id")) }
+                    break
+                }
+            }
+        }
+        for group in keys {
+            parts := split(group, "\t")
+            key := parts[0]
+            currency := parts[1]
+            scale := perDollar(currency)
+            sigmas := raised.getOr(dimension + "\t" + key, tuning.sigmas)
+            var back = JUDGED - 1
+            for back >= 0 {
+                day := plus(newest, -back)
+                back = back - 1
+                var baseline: number[] = []
+                var before = BASELINE
+                for before > 0 {
+                    baseline.push(amounts.getOr(group + "\t" + plus(day, -before), 0))
+                    before = before - 1
+                }
+                actual := amounts.getOr(group + "\t" + day, 0)
+                coverage := since == "" ? 0 : dayNumber(day) - dayNumber(since)
+                found := judge(baseline, actual, coverage, sigmas, tuning.minDelta * scale, tuning.minNew * scale)
+                if found.kind == "" { continue }
+                at := group + "\t" + day
+                rest := judge(baseline, max(0, actual - aside.getOr(at, 0)), coverage, sigmas, tuning.minDelta * scale, tuning.minNew * scale)
+                hushedBy := asideBy.has(at) && rest.kind == "" ? asideBy.getOr(at, "") : ""
+                var row = jsonValue(null)
+                match sqlQueryOne(
+                    db,
+                    "INSERT INTO cost_anomalies (id, organization_id, day, dimension, dimension_key, currency, kind, actual_amount_cents, baseline_amount_cents, threshold_amount_cents, suppressed_by_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (organization_id, day, dimension, dimension_key, currency) DO UPDATE SET kind = excluded.kind, actual_amount_cents = excluded.actual_amount_cents, baseline_amount_cents = excluded.baseline_amount_cents, threshold_amount_cents = excluded.threshold_amount_cents, suppressed_by_id = CASE WHEN cost_anomalies.notified_at IS NULL THEN excluded.suppressed_by_id ELSE cost_anomalies.suppressed_by_id END RETURNING id, notified_at, contributors, CAST(contributors_computed_at AS TEXT) AS computed_at",
+                    [jsonValue(uuid()), jsonValue(orgId), jsonValue(day), jsonValue(dimension), jsonValue(key), jsonValue(currency), jsonValue(found.kind), jsonValue(round(actual * 100)), jsonValue(round(found.mean * 100)), jsonValue(round(found.threshold * 100)), hushedBy != "" ? jsonValue(hushedBy) : jsonValue(null)]
+                ) {
+                    ok(saved) => { row = saved },
+                    err(e) => {
+                        eprintln("Anomalies of " + orgId + ": " + e.message)
+                    },
+                }
+                if row.present() && !row.get("notified_at").present() && hushedBy == "" {
+                    for one in announce(services, tuning, row, Rise { orgId, day, dimension, key, currency }, actual, found) { texts.push(one) }
+                }
+            }
+        }
+    }
+    textAnomalies(services, orgId, tuning.texts, texts)
+    watchReports(services, orgId)
+}
+
+var lastLooked = dict<number>()
+
+export func findEveryonesAnomalies(services: ApiServices) void {
+    now := currentUnixSec(services)
+    for row in rowsOrLog(services.db, "Anomaly pass", "SELECT DISTINCT organization_id FROM cost_daily WHERE day >= $1", [jsonValue(substring(isoAt(now - 5 * 86400), 0, 10))]) {
+        orgId := row.text("organization_id")
+        if now - lastLooked.getOr(orgId, 0) < EVERY_SEC { continue }
+        lastLooked.put(orgId, now)
+        findAnomalies(services, orgId)
+    }
+}
+
+mod tests {
+    import { assert, assertContains, assertEq } from "std/testing"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { decodeUrlComponent } from "std/url"
+    import { recentReportAnomalies } from "./report_anomalies"
+    import { openSql, sqlClose, sqlQuery } from "std/sql"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { writeCosts } from "./cost_rows"
+
+    [test]
+    func a_floor_in_dollars_is_worth_the_same_everywhere() {
+        assertEq(perDollar("jpy"), 150)
+        assertEq(perDollar("EUR"), 1)
+    }
+
+    [test]
+    func what_people_expect_is_kept_but_marked() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        // Monday 5 January 2026
+        services := ApiServices { db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "https://app.test", hostServices: HostServices {}, nowSec: () => 1767600000 }
+        var rows: Json[] = []
+        var back = 40
+        for back > 0 {
+            day := plus("2026-01-05", -back)
+            for service in ["EC2", "S3"] { rows.push(Json { accountId: "a", pluginId: "aws", date: day, currency: "USD", service, amount: back == 1 ? 90 : 5 }) }
+            back = back - 1
+        }
+        assertEq(writeCosts(db, "o", rows), "")
+        assertEq(match sqlExec(db, "INSERT INTO cost_anomaly_suppressions (id, organization_id, scope, scope_key, recurrence, anchor_day, starts_on, expires_on) VALUES ('s', 'o', 'service', 'S3', 'weekly', '2025-12-28', '2025-12-01', '2026-12-01')", []) { ok(_) => "", err(e) => e.message }, "")
+        findAnomalies(services, "o")
+        findAnomalies(services, "o")
+        found := match sqlQuery(db, "SELECT dimension_key, day, kind, suppressed_by_id, actual_amount_cents FROM cost_anomalies ORDER BY dimension_key", []) { ok(rows) => rows, err(_) => [] }
+        assertEq(found.length, 3)
+        assertEq(found[0].text("dimension_key") + found[0].text("suppressed_by_id"), "EC2")
+        assertEq(found[1].text("dimension_key") + found[1].text("suppressed_by_id"), "S3s")
+        assertEq(found[2].num("actual_amount_cents"), 18000)
+        assert(!contains(found[2].text("suppressed_by_id"), "s"))
+    }
+
+    func run(db: SqlDb, sql: string) void { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+
+    func sealed(text: string, key: string, field: string) string {
+        return match encrypt(text, key, buildAad("twilio", "o", field)) { ok(kept) => "'" + kept.ciphertext + "', '" + kept.iv + "'", err(_) => "'', ''" }
+    }
+
+    func one(db: SqlDb, sql: string) Json { return match sqlQueryOne(db, sql, []) { ok(row) => row, err(e) => Json { problem: e.message } } }
+
+    [test]
+    func an_anomaly_says_why_and_reaches_phones_once() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        var texts: string[] = []
+        services := ApiServices {
+            db, production: false, encryptionKey: key, sessionSecret: "s", adminEmails: [], baseUrl: "https://app.test", nowSec: () => 1767600000,
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                texts.push(decodeUrlComponent(req.text("body")))
+                return Json { status: 201, body: "{}" }
+            } } }
+        }
+        var rows: Json[] = []
+        var back = 40
+        for back > 0 {
+            day := plus("2026-01-05", -back)
+            for id in ["i-1", "i-2"] { rows.push(Json { accountId: "a", pluginId: "aws", date: day, currency: "USD", service: "EC2", resourceId: id, region: "eu", amount: back == 1 && id == "i-1" ? 90 : 5 }) }
+            back = back - 1
+        }
+        assertEq(writeCosts(db, "o", rows), "")
+        run(db, "INSERT INTO twilio_settings (organization_id, enabled, encrypted_account_sid, account_sid_iv, encrypted_auth_token, auth_token_iv, from_number) VALUES ('o', 1, " + sealed("AC1", key, "accountSid") + ", " + sealed("tok", key, "authToken") + ", '+1')")
+        run(db, "INSERT INTO twilio_recipients (id, organization_id, display_name, phone_number, sms, voice, created_at) VALUES ('r', 'o', 'Ada', '+1555', 1, 0, '2026-01-01T00:00:00.000Z')")
+        run(db, "INSERT INTO org_cost_anomaly_settings (organization_id, sigmas, min_delta_cents, new_source_min_cents, sms_alerts, feedback_tuning) VALUES ('o', 3, 1000, 2500, 'all', 1)")
+        run(db, "INSERT INTO resource_changes (id, organization_id, account_id, resource_id, plugin_id, resource_type_id, display_name, change_kind, created_at) VALUES ('c', 'o', 'a', 'x', 'aws', 'ec2-instance', 'web', 'created', '2026-01-04T10:00:00.000Z')")
+        run(db, "INSERT INTO cost_reports (id, organization_id, name, config) VALUES ('rep', 'o', 'Servers', '{\"filters\":[{\"dimension\":\"resource\",\"op\":\"in\",\"values\":[\"i-1\"]}]}')")
+        run(db, "INSERT INTO cost_report_anomaly_alerts (id, organization_id, cost_report_id, enabled, sigmas, min_delta_cents, destinations) VALUES ('al', 'o', 'rep', 1, 3, 1000, '[]')")
+        findAnomalies(services, "o")
+        findAnomalies(services, "o")
+
+        found := one(db, "SELECT * FROM cost_anomalies WHERE dimension = 'service'")
+        causes := jsonColumn(found, "contributors").list()
+        assertEq(causes[0].text("key"), "i-1")
+        assertEq(causes[0].num("deltaCents"), 8500)
+        assertEq(join(stringsOf(jsonColumn(found, "hints")), "|"), "resource i-1 carried 100% of the rise (+$85)|a ec2-instance resource appeared")
+        assert(found.text("notified_at") != "")
+        // Both ways of looking at it go in the one text, and the second pass is quiet.
+        assertEq(texts.length, 1)
+        assertContains(texts[0], "2 flagged: aws $95 vs $10/day; EC2 $95 vs $10/day")
+
+        report := recentReportAnomalies(db, "rep")
+        assertEq(report.length, 1)
+        assertEq(report[0].num("actual"), 90)
+        assertEq(one(db, "SELECT last_error FROM cost_report_anomaly_alerts").text("last_error"), "")
+        assert(one(db, "SELECT last_evaluated_at FROM cost_report_anomaly_alerts").text("last_evaluated_at") != "")
+    }
+
+    [test]
+    func a_cost_centre_can_be_expected_to_spend_more() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        services := ApiServices { db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "https://app.test", hostServices: HostServices {}, nowSec: () => 1767600000 }
+        var rows: Json[] = []
+        var back = 40
+        for back > 0 {
+            rows.push(Json { accountId: "a", pluginId: "aws", date: plus("2026-01-05", -back), currency: "USD", service: "EC2", amount: back == 1 ? 90 : 5 })
+            back = back - 1
+        }
+        assertEq(writeCosts(db, "o", rows), "")
+        run(db, "INSERT INTO cost_centres (id, organization_id, name) VALUES ('top', 'o', 'Top')")
+        run(db, "INSERT INTO cost_centres (id, organization_id, name, parent_id) VALUES ('web', 'o', 'Web', 'top')")
+        run(db, "INSERT INTO cost_allocation_rules (id, organization_id, cost_centre_id, priority, match) VALUES ('m', 'o', 'web', 1, '{\"service\":\"EC2\"}')")
+        run(db, "INSERT INTO cost_anomaly_suppressions (id, organization_id, scope, scope_key, recurrence, anchor_day, starts_on, expires_on) VALUES ('s', 'o', 'cost_centre', 'top', 'one_off', '2026-01-04', '2025-12-01', '2026-12-01')")
+        findAnomalies(services, "o")
+        assertEq(one(db, "SELECT COUNT(*) AS n FROM cost_anomalies WHERE suppressed_by_id = 's'").num("n"), 2)
+        assertEq(one(db, "SELECT COUNT(*) AS n FROM cost_anomalies WHERE suppressed_by_id IS NULL").num("n"), 0)
+    }
+}

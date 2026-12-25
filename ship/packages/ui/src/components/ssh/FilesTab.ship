@@ -1,0 +1,67 @@
+import { jsonValue, readJson, jsonField } from "std/json"
+import { queryParam } from "std/router"
+import { uuid } from "std/crypto"
+import { sleep } from "std/time"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { resourceDetail } from "../resources/model"
+import { secondary } from "../services/form"
+import { QuickConnect } from "../terminal/QuickConnect"
+import { FileBrowser } from "./FileBrowser"
+
+// The files of a resource in a tab of their own. A server asks for a login and
+// key first; an SSH account already has them.
+export func FilesTab(org: string, token: string, desktop: bool, workspace: number, path: string, resource: ResourceRow) {
+    var current = ""
+    var detail = jsonValue(null)
+    var problem = ""
+    var target = jsonValue(null)
+    var session = ""
+    context := workspace + "/" + org + "/" + path
+    load := () => {
+        mine := context
+        spawn (() => {
+            for current == mine {
+                answer := readJson(resourceDetail(org, token, path, resource, desktop))
+                if current != mine { return }
+                if !answer.present() || answer.text("error") != "" { problem = answer.text("error") == "" ? "Resource not found" : answer.text("error"); return }
+                detail = answer
+                if answer.flag("hasSftpBrowser") || answer.text("sshHost") != "" { break }
+                sleep(10000)
+            }
+            if current == mine && detail.text("sshHost") == "" { target = base(detail, org, path); session = uuid() }
+        })()
+    }
+    if current != context {
+        current = context
+        detail = jsonValue(null)
+        problem = ""
+        target = jsonValue(null)
+        load()
+    }
+    if problem != "" {
+        return (
+            <div class="p-6 flex flex-col gap-3 items-start">
+                <span role="alert" class="text-sm text-danger whitespace-normal">{problem}</span>
+                <button class={secondary()} onClick={() => { problem = ""; load() }}>Retry</button>
+            </div>
+        )
+    }
+    if !detail.present() { return <span class="p-6 text-sm text-on-surface-muted">Loading…</span> }
+    if target.present() { return <FileBrowser org={org} token={token} instance={session} target={target} start="/" /> }
+    if detail.text("sshHost") == "" { return <span role="status" class="p-6 text-sm text-on-surface-muted">Waiting for resource to be ready…</span> }
+    user := detail.text("defaultSshUsername")
+    asking := Json { path: localAccountDbPath(), resourceId: detail.text("resourceId"), pluginId: detail.text("pluginId"), resourceTypeId: detail.text("resourceTypeId") }.merge(base(detail, org, path)).merge(Json { sshHost: detail.text("sshHost"), sshUsername: user == "" ? "root" : user })
+    return (
+        <QuickConnect org={org} token={token} target={asking.encode()} instance={context} connect={(data: string) => {
+            target = base(detail, org, path).merge(Json { sshHost: detail.text("sshHost"), sshUsername: jsonField(data, "sshUsername"), sshKeyId: jsonField(data, "sshKeyId") })
+            session = uuid()
+        }} />
+    )
+}
+
+func base(detail: Json, org: string, path: string) Json {
+    accountId := detail.text("accountId")
+    if org != "" { return Json { accountId } }
+    return Json { accountId, path: localAccountDbPath(), resourceId: detail.text("resourceId"), pluginId: detail.text("pluginId"), resourceTypeId: detail.text("resourceTypeId"), parentId: queryParam(path, "parent") }
+}

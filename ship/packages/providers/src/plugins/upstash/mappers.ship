@@ -1,0 +1,341 @@
+import { jsonValue } from "std/json"
+import {
+    contains, indexOf, substring, len, join, trim
+} from "std/str"
+import { round, finite, pow, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { sorted } from "std/collections"
+import { encodeUrlComponent } from "std/url"
+import {
+    tAccount, tRedis, tVector, tSearch, tQStash, tSchedule, tQueue, tUrlGroup, tTeam,
+    redisRegions
+} from "./constants"
+
+export func makeUpstashInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    rawFields: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    var clean = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            v := rawFields.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            if v.kind() == "number" && !finite(v.asNum()) { continue }
+            clean = clean.set(k, v)
+        }
+    }
+    nowIso := isoFromMillis(now())
+    createdAt := clean.get("createdAt").kind() == "string" ? clean.text("createdAt") : nowIso
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "upstash",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt,
+        updatedAt: nowIso
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+export func iso(val: Json) string {
+    if val.kind() != "number" { return "" }
+    n := val.asNum()
+    if !finite(n) || n == 0 { return "" }
+    ms := n < 1000000000000 ? n * 1000 : n
+    out := isoFromMillis(ms)
+    return out
+}
+
+export func redisHost(endpoint: string) string {
+    if endpoint == "" { return "" }
+    return contains(endpoint, ".") ? endpoint : endpoint + ".upstash.io"
+}
+
+export func redisPlatform(region: string) string {
+    for r in redisRegions() {
+        if r.text("id") == region {
+            return r.text("platform")
+        }
+    }
+    return ""
+}
+
+export func redisConnectionString(db: Json) string {
+    host := redisHost(db.text("endpoint"))
+    if host == "" { return "" }
+    isTlsOff := db.get("tls").kind() == "boolean" && !db.flag("tls")
+    scheme := isTlsOff ? "redis" : "rediss"
+    pwd := db.text("password")
+    auth := pwd != "" ? "default:" + encodeUrlComponent(pwd) + "@" : ""
+    port := db.get("port").kind() == "number" ? db.num("port") : 6379
+    return scheme + "://" + auth + host + ":" + port
+}
+
+export func mapAccount(accountId: string, email: string, counts: Json) Json {
+    var fields = Json { email }
+    if counts.get("redisCount").kind() == "number" { fields = fields.set("redisCount", counts.get("redisCount")) }
+    if counts.get("vectorCount").kind() == "number" { fields = fields.set("vectorCount", counts.get("vectorCount")) }
+    if counts.get("searchCount").kind() == "number" { fields = fields.set("searchCount", counts.get("searchCount")) }
+    if counts.get("teamCount").kind() == "number" { fields = fields.set("teamCount", counts.get("teamCount")) }
+    return makeUpstashInstance(accountId, tAccount(), email, email, fields, "", "")
+}
+
+export func mapRedis(accountId: string, db: Json) Json {
+    id := db.text("database_id")
+    primaryRegion := db.text("primary_region")
+    rawRegion := db.text("region")
+    region := primaryRegion != "" ? primaryRegion : (rawRegion != "global" ? rawRegion : "")
+    stateVal := db.text("modifying_state") != "" ? db.text("modifying_state") : db.text("state")
+    var reads: string[] = []
+    for r in db.rows("read_regions") {
+        s := r.asText()
+        if s != "" { reads.push(s) }
+    }
+    owner := db.text("user_email") != "" ? db.text("user_email") : db.text("customer_id")
+    var fields = Json {
+        name: db.get("database_name"),
+        state: stateVal,
+        platform: redisPlatform(region),
+        region,
+        readRegions: join(reads, ", "),
+        plan: db.get("type"),
+        budget: db.get("budget"),
+        eviction: db.get("eviction"),
+        autoUpgrade: db.get("auto_upgrade"),
+        dailyBackup: db.get("daily_backup_enabled"),
+        tls: db.get("tls"),
+        prodPack: db.get("prod_pack_enabled"),
+        endpoint: redisHost(db.text("endpoint")),
+        port: db.get("port"),
+        maxCommandsPerSecond: db.get("db_max_commands_per_second"),
+        maxClients: db.get("db_max_clients"),
+        owner,
+        createdAt: iso(db.get("creation_time"))
+    }
+    if db.get("db_disk_threshold").kind() == "number" {
+        gb := round((db.num("db_disk_threshold") / pow(1024, 3)) * 100) / 100
+        fields = fields.set("diskLimitGb", jsonValue(gb))
+    }
+    display := db.text("database_name") != "" ? db.text("database_name") : id
+    return makeUpstashInstance(accountId, tRedis(), id, display, fields, "", "")
+}
+
+export func mapVector(accountId: string, v: Json) Json {
+    id := v.text("id")
+    fields := Json {
+        name: v.get("name"),
+        region: v.get("region"),
+        plan: v.get("type"),
+        indexType: v.get("index_type"),
+        similarity: v.get("similarity_function"),
+        dimensions: v.get("dimension_count"),
+        embeddingModel: v.get("embedding_model"),
+        sparseEmbeddingModel: v.get("sparse_embedding_model"),
+        endpoint: v.get("endpoint"),
+        maxVectors: v.get("max_vector_count"),
+        maxDailyQueries: v.get("max_daily_queries"),
+        owner: v.get("customer_id"),
+        createdAt: iso(v.get("creation_time"))
+    }
+    display := v.text("name") != "" ? v.text("name") : id
+    return makeUpstashInstance(accountId, tVector(), id, display, fields, "", "")
+}
+
+export func mapSearch(accountId: string, s: Json) Json {
+    id := s.text("id")
+    fields := Json {
+        name: s.get("name"),
+        region: s.get("region"),
+        plan: s.get("type"),
+        endpoint: s.get("endpoint"),
+        maxDocuments: s.get("max_vector_count"),
+        maxDailyQueries: s.get("max_daily_queries"),
+        inputEnrichment: s.get("input_enrichment_enabled"),
+        owner: s.get("customer_id"),
+        createdAt: iso(s.get("creation_time"))
+    }
+    display := s.text("name") != "" ? s.text("name") : id
+    return makeUpstashInstance(accountId, tSearch(), id, display, fields, "", "")
+}
+
+export func mapQStash(accountId: string, q: Json) Json {
+    id := q.text("id")
+    var stateVal = q.text("state")
+    if stateVal == "" {
+        isInactive := q.get("active").kind() == "boolean" && !q.flag("active")
+        stateVal = isInactive ? "inactive" : "active"
+    }
+    display := trim("QStash " + q.text("region"))
+    fields := Json {
+        region: q.get("region"),
+        state: stateVal,
+        plan: q.get("type"),
+        reservedPlan: q.get("reserved_type"),
+        budget: q.get("budget"),
+        prodPack: q.get("prod_pack_enabled"),
+        maxRequestsPerDay: q.get("max_requests_per_day"),
+        maxRequestsPerSecond: q.get("max_requests_per_second"),
+        maxSchedules: q.get("max_schedules"),
+        maxQueues: q.get("max_queues"),
+        maxTopics: q.get("max_topics"),
+        maxRetries: q.get("max_retries"),
+        owner: q.get("customer_id"),
+        createdAt: iso(q.get("creation_time"))
+    }
+    return makeUpstashInstance(accountId, tQStash(), id, display, fields, "", "")
+}
+
+export func childExternalId(qstashId: string, key: string) string {
+    return qstashId + "/" + key
+}
+
+export func splitChild(externalId: string) Json {
+    idx := indexOf(externalId, "/")
+    if idx <= 0 {
+        return Json {
+            ok: false,
+            qstashId: "",
+            key: "",
+            error: "Upstash plugin: malformed QStash resource id \"" + externalId + "\""
+        }
+    }
+    return Json {
+        ok: true,
+        qstashId: substring(externalId, 0, idx),
+        key: substring(externalId, idx + 1, len(externalId))
+    }
+}
+
+export func mapSchedule(accountId: string, qstashId: string, s: Json) Json {
+    id := s.text("scheduleId")
+    var labelsList: string[] = []
+    if s.get("labels").kind() == "array" {
+        for lbl in s.rows("labels") { labelsList.push(lbl.asText()) }
+    } else if s.text("label") != "" {
+        labelsList.push(s.text("label"))
+    }
+    paused := s.get("isPaused").kind() == "boolean" && s.flag("isPaused")
+    dest := s.text("destination") != "" ? s.text("destination") : id
+    fields := Json {
+        cron: s.get("cron"),
+        destination: s.get("destination"),
+        method: s.get("method"),
+        retries: s.get("retries"),
+        delay: s.get("delay"),
+        callback: s.get("callback"),
+        paused,
+        labels: join(labelsList, ", "),
+        lastRun: iso(s.get("lastScheduleTime")),
+        nextRun: iso(s.get("nextScheduleTime")),
+        qstashId,
+        createdAt: iso(s.get("createdAt"))
+    }
+    return makeUpstashInstance(accountId, tSchedule(), childExternalId(qstashId, id), s.text("cron") + " → " + dest, fields, tQStash(), qstashId)
+}
+
+export func mapQueue(accountId: string, qstashId: string, q: Json) Json {
+    name := q.text("name")
+    paused := q.get("paused").kind() == "boolean" && q.flag("paused")
+    fields := Json {
+        name,
+        parallelism: q.get("parallelism"),
+        lag: q.get("lag"),
+        paused,
+        qstashId,
+        createdAt: iso(q.get("createdAt"))
+    }
+    return makeUpstashInstance(accountId, tQueue(), childExternalId(qstashId, name), name, fields, tQStash(), qstashId)
+}
+
+export func mapUrlGroup(accountId: string, qstashId: string, g: Json) Json {
+    name := g.text("name")
+    var urls: string[] = []
+    for e in g.rows("endpoints") {
+        u := e.text("url")
+        if u != "" { urls.push(u) }
+    }
+    fields := Json {
+        name,
+        endpoints: join(urls, ", "),
+        endpointCount: urls.length,
+        qstashId,
+        createdAt: iso(g.get("createdAt"))
+    }
+    return makeUpstashInstance(accountId, tUrlGroup(), childExternalId(qstashId, name), name, fields, tQStash(), qstashId)
+}
+
+export func mapTeam(accountId: string, t: Json, members: Json, role: string) Json {
+    id := t.text("team_id")
+    var fields = Json {
+        name: t.get("team_name"),
+        role
+    }
+    if members.kind() == "number" {
+        fields = fields.set("members", members)
+    }
+    display := t.text("team_name") != "" ? t.text("team_name") : id
+    return makeUpstashInstance(accountId, tTeam(), id, display, fields, "", "")
+}
+
+export func parseUpstashTime(raw: string) number {
+    if raw == "" { return 0 / 0 }
+    direct := isoMillis(raw)
+    if finite(direct) { return direct }
+    matches := findMatches("^(\\d{4}-\\d{2}-\\d{2})[ T](\\d{2}:\\d{2}:\\d{2})(\\.\\d+)?\\s*([+-]\\d{4})?", "", raw).list()
+    if matches.length == 0 { return 0 / 0 }
+    parts := matches[0].list()
+    if parts.length < 3 { return 0 / 0 }
+    dPart := parts[1].asText()
+    tPart := parts[2].asText()
+    var frac = ""
+    if parts.length > 3 && parts[3].present() {
+        rawFrac := parts[3].asText()
+        if rawFrac != "" {
+            frac = len(rawFrac) > 4 ? substring(rawFrac, 0, 4) : rawFrac
+        }
+    }
+    var tz = "Z"
+    if parts.length > 4 && parts[4].present() {
+        rawTz := parts[4].asText()
+        if len(rawTz) == 5 {
+            tz = substring(rawTz, 0, 3) + ":" + substring(rawTz, 3, 5)
+        }
+    }
+    return isoMillis(dPart + "T" + tPart + frac + tz)
+}
+
+export func pointsToSeries(label: string, points: Json[], unit: string) Json {
+    var parsed: Json[] = []
+    for p in points {
+        timestamp := parseUpstashTime(p.text("x"))
+        yVal := p.get("y")
+        var val = 0 / 0
+        if yVal.kind() == "number" {
+            val = yVal.asNum()
+        } else if yVal.kind() == "string" && yVal.asText() != "" {
+            val = parseNumber(yVal.asText())
+        }
+        if !finite(timestamp) || !finite(val) { continue }
+        parsed.push(Json { timestamp, value: val })
+    }
+    if parsed.length == 0 { return jsonValue(null) }
+    ordered := sorted(parsed, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    var out = Json { label, points: ordered }
+    if unit != "" { out = out.set("unit", jsonValue(unit)) }
+    return out
+}

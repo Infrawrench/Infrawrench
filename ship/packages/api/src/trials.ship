@@ -1,0 +1,367 @@
+import { SqlDb, SqlTx, sqlBegin, sqlCommit, sqlRollback, sqlTxExec, sqlTxQuery } from "std/sql"
+import { dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { eprintln, println } from "std/io"
+import { get as envGet } from "std/env"
+import { trunc, parseNumber } from "std/math"
+import { ApiServices } from "./types"
+import { currentMillis, memberAccess } from "./auth"
+import { grants } from "./permissions"
+import { addMember, addUser, systemRoleId } from "./identity"
+import { findRow, rowsOrLog } from "./found"
+import { planOf } from "./team"
+import { accepted, requestOwn } from "./outbound"
+
+// Workspaces an agent opened by itself. They last a day unless a person claims
+// them, on their own or into an organization they already have.
+
+const DAY_MS = 86400000
+const HOUR_MS = 3600000
+const FREE_ACCOUNTS = 3
+
+// Several statements that all happen or none do. After the first one that
+// fails the rest are skipped.
+export struct Batch {
+    tx: SqlTx
+    problem: string
+}
+
+export func rowsIn(batch: Batch, sql: string, args: Json[]) Json[] {
+    var none: Json[] = []
+    if batch.problem != "" { return none }
+    return match sqlTxQuery(batch.tx, sql, args) {
+        ok(rows) => rows,
+        err(e) => {
+            batch.problem = e.message != "" ? e.message : "The database did not answer"
+            return none
+        },
+    }
+}
+
+export func changeIn(batch: Batch, sql: string, args: Json[]) void {
+    if batch.problem != "" { return }
+    match sqlTxExec(batch.tx, sql, args) {
+        ok(_) => {},
+        err(e) => { batch.problem = e.message != "" ? e.message : "The database did not answer" },
+    }
+}
+
+// One at a time across every server, until the batch ends. SQLite has no such
+// lock and needs none: it has one writer.
+export func takeTurn(batch: Batch, key: string) void {
+    if batch.problem != "" { return }
+    match sqlTxExec(batch.tx, "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [jsonValue(key)]) {
+        ok(_) => {},
+        err(_) => {},
+    }
+}
+
+export func together(db: SqlDb, work: async (batch: Batch) => void) string {
+    return match sqlBegin(db) {
+        err(e) => e.message != "" ? e.message : "The database did not answer",
+        ok(tx) => {
+            batch := Batch { tx, problem: "" }
+            work(batch)
+            if batch.problem != "" {
+                _undone := sqlRollback(tx)
+                return batch.problem
+            }
+            return match sqlCommit(tx) { ok(_) => "", err(e) => e.message }
+        },
+    }
+}
+
+func hourlyLimit() number {
+    raw := envGet("AGENT_TRIAL_GLOBAL_HOURLY_LIMIT")
+    if raw == null { return 500 }
+    limit := parseNumber(raw)
+    return limit >= 1 && trunc(limit) == limit ? limit : 500
+}
+
+export struct Opened {
+    organizationId: string
+    trialEnds: number
+    status: number
+    problem: string
+}
+
+func opened(status: number, problem: string) Opened {
+    return Opened { organizationId: "", trialEnds: 0, status, problem }
+}
+
+export func openTrial(services: ApiServices, registrationId: string, label: string, hashed: string, prefix: string, ip: string) Opened {
+    now := currentMillis(services)
+    orgId := uuid()
+    ends := now + DAY_MS
+    name := trim(label) != "" ? trim(label) : "Trial workspace"
+    var limited = ""
+    problem := together(services.db, (batch: Batch) => {
+        takeTurn(batch, "infrawrench:agent-registration")
+        since := jsonValue(isoFromMillis(now - HOUR_MS))
+        everyone := rowsIn(batch, "SELECT count(*) AS n FROM agent_auth_registrations WHERE created_at >= $1", [since])
+        if everyone.length > 0 && everyone[0].num("n") >= hourlyLimit() { limited = "Trial registrations are temporarily paused. Try again later." }
+        if limited == "" && ip != "" {
+            mine := rowsIn(batch, "SELECT count(*) AS n FROM agent_auth_registrations WHERE created_from_ip = $1 AND created_at >= $2", [jsonValue(ip), since])
+            if mine.length > 0 && mine[0].num("n") >= 5 {
+                limited = "A maximum of 5 trial workspaces can be opened per hour from one address. Claim an existing workspace to keep using it."
+            }
+        }
+        if limited != "" {
+            batch.problem = limited
+            return
+        }
+        // No AI allowance until a person claims it.
+        changeIn(batch, "INSERT INTO organizations (id, display_name, trial_expires_at, chat_monthly_cap_micros, created_at, updated_at) VALUES ($1, $2, $3, 0, $4, $5)", [
+            jsonValue(orgId), jsonValue(name), jsonValue(isoFromMillis(ends)), jsonValue(isoFromMillis(now)), jsonValue(isoFromMillis(now))
+        ])
+        changeIn(batch, "INSERT INTO agent_auth_registrations (id, organization_id, kind, label, hashed_credential, credential_prefix, created_from_ip, created_at) VALUES ($1, $2, 'anonymous', $3, $4, $5, $6, $7)", [
+            jsonValue(registrationId), jsonValue(orgId), label != "" ? jsonValue(label) : jsonValue(null), jsonValue(hashed), jsonValue(prefix), ip != "" ? jsonValue(ip) : jsonValue(null), jsonValue(isoFromMillis(now))
+        ])
+        changeIn(batch, "INSERT INTO dashboards (id, organization_id, name, is_default, created_at, updated_at) VALUES ($1, $2, 'Home', $3, $4, $5)", [
+            jsonValue(uuid()), jsonValue(orgId), jsonValue(true), jsonValue(isoFromMillis(now)), jsonValue(isoFromMillis(now))
+        ])
+    })
+    if limited != "" { return opened(429, limited) }
+    if problem != "" { return opened(500, problem) }
+    agent := "agent_" + registrationId
+    joined := addUser(services, agent, registrationId + "@agent.invalid", trim(label) != "" ? trim(label) : "Trial agent") && addMember(services, orgId, agent, "member")
+    if !joined { return opened(500, "The agent could not join its workspace") }
+    return Opened { organizationId: orgId, trialEnds: ends, status: 200, problem: "" }
+}
+
+export struct Claimed {
+    organizationId: string
+    accountsMoved: number
+    status: number
+    problem: string
+}
+
+func notClaimed(status: number, problem: string) Claimed {
+    return Claimed { organizationId: "", accountsMoved: 0, status, problem }
+}
+
+// Marks the registration and its workspace as somebody's. The workspace's row
+// stays locked until the batch ends, so the pass that deletes expired trials
+// either went first or finds it claimed.
+func claimIn(batch: Batch, registrationId: string, trialId: string, orgId: string, userId: string, now: string) void {
+    kept := rowsIn(batch, "UPDATE organizations SET trial_expires_at = NULL, claimed_at = $1, updated_at = $2 WHERE id = $3 RETURNING id", [jsonValue(now), jsonValue(now), jsonValue(trialId)])
+    if batch.problem == "" && kept.length == 0 {
+        batch.problem = "expired"
+        return
+    }
+    won := rowsIn(batch, "UPDATE agent_auth_registrations SET organization_id = $1, claimed_by_user_id = $2, claimed_at = $3 WHERE id = $4 AND claimed_at IS NULL AND revoked_at IS NULL RETURNING id", [
+        jsonValue(orgId), jsonValue(userId), jsonValue(now), jsonValue(registrationId)
+    ])
+    if batch.problem == "" && won.length == 0 { batch.problem = "claimed" }
+}
+
+func whyNot(problem: string) Claimed {
+    if problem == "expired" { return notClaimed(400, "That trial workspace expired and has been deleted. Ask your agent to register again.") }
+    if problem == "claimed" { return notClaimed(400, "That agent registration has already been claimed.") }
+    eprintln("[trials] claim failed: " + problem)
+    return notClaimed(500, "Internal Server Error")
+}
+
+export func adoptTrial(services: ApiServices, registrationId: string, trialId: string, userId: string) Claimed {
+    memberRole := systemRoleId(services, trialId, "member")
+    ownerRole := systemRoleId(services, trialId, "owner")
+    now := isoFromMillis(currentMillis(services))
+    problem := together(services.db, (batch: Batch) => {
+        claimIn(batch, registrationId, trialId, trialId, userId, now)
+        changeIn(batch, "INSERT INTO organization_members (id, user_id, organization_id, role, role_id, created_at) VALUES ($1, $2, $3, 'owner', $4, $5) ON CONFLICT DO NOTHING", [
+            jsonValue(uuid()), jsonValue(userId), jsonValue(trialId), jsonValue(ownerRole), jsonValue(now)
+        ])
+        changeIn(batch, "UPDATE organization_members SET role = 'member', role_id = $1 WHERE user_id = $2 AND organization_id = $3", [jsonValue(memberRole), jsonValue("agent_" + registrationId), jsonValue(trialId)])
+    })
+    if problem != "" { return whyNot(problem) }
+    return Claimed { organizationId: trialId, accountsMoved: 0, status: 200, problem: "" }
+}
+
+struct History {
+    table: string
+    // What tells two rows of one organization apart, where the table says.
+    keys: string[]
+}
+
+func history() History[] {
+    var free: string[] = []
+    return [
+        History { table: "metric_points_raw", keys: ["resource_id", "series_label", "ts"] },
+        History { table: "metric_points_1m", keys: ["resource_id", "series_label", "ts_minute"] },
+        History { table: "metric_points_1h", keys: ["resource_id", "series_label", "ts_hour"] },
+        History { table: "dashboard_stats", keys: free },
+        History { table: "account_resource_counts", keys: free },
+        History { table: "poll_outcomes", keys: free },
+        History { table: "cost_daily", keys: ["account_id", "day", "service", "region", "resource_id", "tags_hash", "currency"] },
+        History { table: "network_flow_daily", keys: ["account_id", "day", "scope", "direction", "attribution", "pair_hash"] },
+        History { table: "ai_request_daily", keys: free },
+        History { table: "ai_cost_attributed", keys: free }
+    ]
+}
+
+// Where both have the same row, the organization's own is kept.
+func moveHistory(batch: Batch, trialId: string, orgId: string) void {
+    for part in history() {
+        if part.keys.length > 0 {
+            var same = ""
+            for key in part.keys { same = same + " AND kept." + key + " = " + part.table + "." + key }
+            changeIn(batch, "DELETE FROM " + part.table + " WHERE organization_id = $1 AND EXISTS (SELECT 1 FROM " + part.table + " AS kept WHERE kept.organization_id = $2" + same + ")", [jsonValue(trialId), jsonValue(orgId)])
+        }
+        changeIn(batch, "UPDATE " + part.table + " SET organization_id = $1 WHERE organization_id = $2", [jsonValue(orgId), jsonValue(trialId)])
+    }
+}
+
+// The identity provider's copy goes with it. Without a provider there is none.
+func forgetOutside(services: ApiServices, orgId: string) string {
+    if services.identity == null { return "" }
+    provider := services.identity
+    reply := requestOwn(services, "DELETE", provider.url + "/organizations/" + encodeUrlComponent(orgId), Json { authorization: "Bearer " + provider.apiKey }, "")
+    return accepted(reply) || reply.num("status") == 404 ? "" : "The sign-in provider answered " + reply.num("status") + " when asked to delete the workspace"
+}
+
+func destroyIn(services: ApiServices, batch: Batch, orgId: string) void {
+    agents := rowsIn(batch, "SELECT id FROM agent_auth_registrations WHERE organization_id = $1", [jsonValue(orgId)])
+    for part in history() { changeIn(batch, "DELETE FROM " + part.table + " WHERE organization_id = $1", [jsonValue(orgId)]) }
+    changeIn(batch, "DELETE FROM organizations WHERE id = $1", [jsonValue(orgId)])
+    for agent in agents { changeIn(batch, "DELETE FROM users WHERE id = $1", [jsonValue("agent_" + agent.text("id"))]) }
+    if batch.problem == "" { batch.problem = forgetOutside(services, orgId) }
+}
+
+func countAccounts(services: ApiServices, orgId: string) number {
+    return findRow(services.db, "SELECT count(*) AS n FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)]).row.num("n")
+}
+
+export func mergeTrial(services: ApiServices, registrationId: string, trialId: string, userId: string, orgId: string, withHistory: bool) Claimed {
+    if orgId == "" { return notClaimed(400, "A merge needs a target organization.") }
+    if orgId == trialId { return notClaimed(400, "Cannot merge a trial organization into itself.") }
+    access := memberAccess(services, orgId, userId, false)
+    if !access.member { return notClaimed(400, "You are not a member of the organization you asked to merge into.") }
+    for permission in withHistory ? ["accounts:write", "costs:write"] : ["accounts:write"] {
+        if !grants(access.permissions, permission) {
+            return notClaimed(403, "You do not have permission to merge this workspace into that organization (" + permission + " is required there). Ask an administrator, or claim the workspace as its own organization instead.")
+        }
+    }
+    moving := countAccounts(services, trialId)
+    total := countAccounts(services, orgId) + moving
+    if moving > 0 && total > FREE_ACCOUNTS && !planOf(services, orgId).paid {
+        return notClaimed(402, "Merging " + moving + " account" + (moving == 1 ? "" : "s") + " would put this organization at " + total + ", over the free plan's limit of " + FREE_ACCOUNTS + ". Upgrade under Settings → Billing, or claim the trial as its own organization instead.")
+    }
+    memberRole := systemRoleId(services, orgId, "member")
+    now := isoFromMillis(currentMillis(services))
+    problem := together(services.db, (batch: Batch) => {
+        claimIn(batch, registrationId, trialId, orgId, userId, now)
+        changeIn(batch, "UPDATE resources SET organization_id = $1 WHERE organization_id = $2", [jsonValue(orgId), jsonValue(trialId)])
+        changeIn(batch, "UPDATE accounts SET organization_id = $1, next_poll_at = NULL, cost_next_poll_at = NULL WHERE organization_id = $2", [jsonValue(orgId), jsonValue(trialId)])
+        if withHistory { moveHistory(batch, trialId, orgId) }
+        changeIn(batch, "INSERT INTO organization_members (id, user_id, organization_id, role, role_id, created_at) VALUES ($1, $2, $3, 'member', $4, $5) ON CONFLICT DO NOTHING", [
+            jsonValue(uuid()), jsonValue("agent_" + registrationId), jsonValue(orgId), jsonValue(memberRole), jsonValue(now)
+        ])
+        destroyIn(services, batch, trialId)
+    })
+    if problem != "" { return whyNot(problem) }
+    return Claimed { organizationId: orgId, accountsMoved: moving, status: 200, problem: "" }
+}
+
+struct Trouble {
+    failures: number
+    nextTry: number
+}
+
+const troubled = dict<Trouble>()
+
+// Delete the trials nobody claimed. One that will not go is left alone for
+// longer each time, so it does not hold up the others.
+export func endTrials(services: ApiServices) void {
+    now := currentMillis(services)
+    due := rowsOrLog(services.db, "[trials]", "SELECT id, display_name FROM organizations WHERE trial_expires_at IS NOT NULL AND trial_expires_at <= $1 AND claimed_at IS NULL ORDER BY trial_expires_at LIMIT 200", [jsonValue(isoFromMillis(now))])
+    var tried = 0
+    for org in due {
+        id := org.text("id")
+        before := troubled.getOr(id, Trouble { failures: 0, nextTry: 0 })
+        if tried >= 10 || before.nextTry > now { continue }
+        tried = tried + 1
+        problem := together(services.db, (batch: Batch) => {
+            // Claimed a moment ago: leave it.
+            still := rowsIn(batch, "UPDATE organizations SET updated_at = $1 WHERE id = $2 AND trial_expires_at <= $3 AND claimed_at IS NULL RETURNING id", [jsonValue(isoFromMillis(now)), jsonValue(id), jsonValue(isoFromMillis(now))])
+            if still.length > 0 { destroyIn(services, batch, id) }
+        })
+        if problem == "" {
+            troubled.remove(id)
+            println("[trials] deleted the expired trial workspace " + id)
+            continue
+        }
+        var wait = 60000
+        var n = 0
+        for n < before.failures && wait < 21600000 {
+            wait = wait * 2
+            n = n + 1
+        }
+        troubled.put(id, Trouble { failures: before.failures + 1, nextTry: now + (wait > 21600000 ? 21600000 : wait) })
+        eprintln("[trials] could not delete the expired trial workspace " + id + ": " + problem)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { openSql, sqlExec } from "std/sql"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { addOrganization } from "./identity"
+
+    func at(db: SqlDb, now: number) ApiServices {
+        return ApiServices { db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hostServices: HostServices {}, nowSec: () => now }
+    }
+
+    func begin(db: SqlDb, now: number) ApiServices {
+        assertEq(initCoreSchema(db), true)
+        return at(db, now)
+    }
+
+    func text(db: SqlDb, sql: string) string { return findRow(db, sql, []).row.text("v") }
+
+    [test]
+    func a_trial_is_merged_with_its_accounts_and_costs() {
+        db := openSql(":memory:", Json {})
+        services := begin(db, 1000000)
+        _user := addUser(services, "u1", "u1@test", "U")
+        _org := addOrganization(services, "o1", "Home", 0)
+        _member := addMember(services, "o1", "u1", "owner")
+        trial := openTrial(services, "r1", "Bot", "hash", "iwa_1234", "")
+        assertEq(trial.problem, "")
+        for sql in [
+            "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a1', '" + trial.organizationId + "', 'aws', 'A', 'x', 'y')",
+            "INSERT INTO account_resource_counts (organization_id, account_id, ts, counts_json) VALUES ('" + trial.organizationId + "', 'a1', '2026-01-01T00:00:00.000Z', '{}')"
+        ] {
+            assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "")
+        }
+        done := mergeTrial(services, "r1", trial.organizationId, "u1", "o1", true)
+        assertEq(done.problem, "")
+        assertEq(done.accountsMoved, 1)
+        assertEq(text(db, "SELECT organization_id AS v FROM accounts WHERE id = 'a1'"), "o1")
+        assertEq(findRow(db, "SELECT count(*) AS n FROM organizations", []).row.num("n"), 1)
+        assertEq(text(db, "SELECT organization_id AS v FROM agent_auth_registrations WHERE id = 'r1'"), "o1")
+        assertEq(mergeTrial(services, "r1", trial.organizationId, "u1", "o1", true).problem, "That trial workspace expired and has been deleted. Ask your agent to register again.")
+    }
+
+    [test]
+    func only_expired_unclaimed_trials_are_deleted() {
+        db := openSql(":memory:", Json {})
+        early := begin(db, 1000000)
+        _user := addUser(early, "u1", "u1@test", "U")
+        lost := openTrial(early, "r1", "", "h1", "p", "")
+        kept := openTrial(early, "r2", "", "h2", "p", "")
+        assertEq(adoptTrial(early, "r2", kept.organizationId, "u1").problem, "")
+        assertEq(adoptTrial(early, "r2", kept.organizationId, "u1").status, 400)
+        endTrials(early)
+        assertEq(findRow(db, "SELECT count(*) AS n FROM organizations", []).row.num("n"), 2)
+        endTrials(at(db, 1090000))
+        assertEq(text(db, "SELECT id AS v FROM organizations"), kept.organizationId)
+        assertEq(text(db, "SELECT id AS v FROM users WHERE id = 'agent_r1'"), "")
+        assertEq(lost.organizationId != kept.organizationId, true)
+    }
+}

@@ -1,4 +1,9 @@
-import { isCompleteCostFilter } from "@infrawrench/client-core";
+import {
+  normalizeDisplayConfig,
+  costGraphForMeasure,
+  costGraphForAxis,
+  cleanCostGraphConfig,
+} from "@infrawrench/client-core";
 import { useEffect, useId, useState } from "react";
 import { T, Var, msg, useGT, useMessages } from "gt-react";
 import {
@@ -191,16 +196,6 @@ export function useHourlyBinningAvailable(api: CostApi): boolean {
   return available;
 }
 
-/**
- * Fold the legacy `binning: "cumulative"` into a bin size plus the toggle, so
- * the editor shows one control per idea. Saving writes the new spelling; the
- * graph it draws is identical.
- */
-function normalizeDisplayConfig(config: CostGraphConfig): CostGraphConfig {
-  if (config.binning !== "cumulative") return config;
-  return { ...config, binning: "daily", cumulative: true };
-}
-
 export interface CostGraphConfigModalProps {
   /** Initial values; pass DEFAULT_COST_GRAPH_CONFIG for a new widget. */
   initialConfig: CostGraphConfig;
@@ -299,27 +294,7 @@ export function CostGraphConfigModal({
    * (the unit), so the stored config never carries a setting the card would
    * refuse to draw.
    */
-  const setMeasure = (next: CostMeasure) =>
-    setConfig((prev) => {
-      const updated: CostGraphConfig = { ...prev, measure: next === "cost" ? undefined : next };
-      if (next !== "usage") delete updated.usageUnit;
-      if (next !== "cost") {
-        updated.showForecast = false;
-        delete updated.scenarioModelId;
-        delete updated.adjusted;
-        delete updated.unitCostMetricId;
-        delete updated.unitCostMode;
-        delete updated.unitCostScale;
-        delete updated.unitCostUsageUnit;
-        delete updated.unitCostLabelFilters;
-        delete updated.unitCostGroupByLabel;
-        if (isCostTotalsChart(updated.chartType) && next === "count") {
-          updated.chartType = "line";
-        }
-      }
-      if (next === "count") delete updated.cumulative;
-      return updated;
-    });
+  const setMeasure = (next: CostMeasure) => setConfig((prev) => costGraphForMeasure(prev, next));
 
   useEffect(() => {
     for (const keyed of [keyedGroupBy, keyedXAxis]) {
@@ -340,33 +315,7 @@ export function CostGraphConfigModal({
    * cleared rather than stored as a combination the card would refuse.
    */
   const setXAxis = (value: "date" | CostDimensionId) =>
-    setConfig((prev) => {
-      const next: CostGraphConfig = { ...prev };
-      delete next.xAxisTagKey;
-      if (value === "date") {
-        delete next.xAxis;
-        delete next.segmentByDate;
-        return next;
-      }
-      next.xAxis = value;
-      if (next.groupBy === value) {
-        next.groupBy = "none";
-        delete next.groupByTagKey;
-      }
-      next.showForecast = false;
-      delete next.scenarioModelId;
-      delete next.cumulative;
-      if (next.binning === "cumulative") next.binning = "daily";
-      if (isCostTotalsChart(next.chartType)) next.chartType = "stacked_bar";
-      if (next.measure === "count") delete next.measure;
-      delete next.unitCostMetricId;
-      delete next.unitCostMode;
-      delete next.unitCostScale;
-      delete next.unitCostUsageUnit;
-      delete next.unitCostLabelFilters;
-      delete next.unitCostGroupByLabel;
-      return next;
-    });
+    setConfig((prev) => costGraphForAxis(prev, value));
 
   const set = (patch: Partial<CostGraphConfig>) =>
     setConfig((prev) => ({ ...prev, ...patch }) as CostGraphConfig);
@@ -378,20 +327,7 @@ export function CostGraphConfigModal({
     }
     // A label filter with no values ticked yet narrows nothing: drop it rather
     // than store a filter the server would refuse.
-    const labelFilters = (config.unitCostLabelFilters ?? []).filter((f) => f.values.length > 0);
-    const cleaned = {
-      ...config,
-      filters: config.filters.filter(isCompleteCostFilter),
-      // `false` is the absence of the toggle: stored as absent, like every
-      // other display option, so an untouched card's config stays byte-stable.
-      ...(config.cumulative ? { cumulative: true } : { cumulative: undefined }),
-      unitCostLabelFilters: labelFilters.length > 0 ? labelFilters : undefined,
-      // The same rule for the axis options: stored only when they say
-      // something, so an untouched card keeps the config it had.
-      segmentByDate: config.xAxis && config.segmentByDate ? true : undefined,
-      comparisonStyle:
-        config.comparePreviousPeriod && config.comparisonStyle === "bars" ? "bars" : undefined,
-    } satisfies CostGraphConfig;
+    const cleaned = cleanCostGraphConfig(config);
     const parsed = decodeForm(CostGraphConfigSchema, cleaned);
     if (!parsed.success) {
       setError(parsed.message || gt("Invalid configuration"));

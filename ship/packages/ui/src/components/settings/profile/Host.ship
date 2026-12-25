@@ -1,0 +1,123 @@
+import { jsonValue } from "std/json"
+import { accountOverview, changeAccount, beginEnrollment, removeFactor, verifyEnrollment, deletionAllowed } from "./model"
+import { EnrollDialog, DeleteDialog } from "./Dialogs"
+
+// Keep ownership of a provisional factor above the settings route. Leaving
+// the route, switching organizations, or dismissing the modal must all release
+// the unverified factor, including when its creation is still in flight.
+export func SecurityHost(
+    revision: number, token: string, email: string, data: Json, intent: Json,
+    act: (value: Json) => void, update: (value: Json) => void, deleted: () => void,
+) {
+    var generation = 0
+    var lastRevision = -1
+    var owner = ""
+    var dialog = ""
+    var enrollment = Json {}
+    var failure = ""
+    var busy = ""
+    kind := intent.text("kind")
+    changed := lastRevision != revision || token != owner
+    if changed || (dialog != "" && kind == "close" && busy != "verify" && busy != "delete") {
+        if enrollment.text("factorId") != "" && busy != "verify" {
+            previous := owner
+            factor := enrollment.text("factorId")
+            cancelRevision := revision
+            spawn (() => {
+                result := removeFactor(previous,factor)
+                if lastRevision == cancelRevision && result.text("error") != "" {
+                    update(data.set("factorError",result.get("error")))
+                }
+            })()
+        }
+        generation = generation + 1
+        lastRevision = revision
+        owner = token
+        dialog = ""
+        enrollment = Json {}
+        failure = ""
+        if changed || busy == "enroll" { busy = "" }
+    }
+    if kind != "" { act(Json {}) }
+    if token != "" && !changed && busy == "" && kind != "" && kind != "close" {
+        request := generation
+        auth := token
+        action := intent
+        operation := kind
+        overview := data
+        address := email
+        failure = ""
+        if kind == "confirm" && deletionAllowed(data.get("preview")) {
+            dialog = "delete"
+        } else if kind == "enroll" {
+            dialog = "enroll"
+            busy = kind
+            spawn (() => {
+                started := beginEnrollment(auth)
+                if request != generation {
+                    if started.text("factorId") != "" { removeFactor(auth,started.text("factorId")) }
+                    return
+                }
+                busy = ""
+                enrollment = started
+                failure = started.text("error")
+            })()
+        } else if kind == "verify" && dialog == "enroll" {
+            current := enrollment
+            busy = kind
+            spawn (() => {
+                result := verifyEnrollment(auth,current,action.text("code"))
+                if request != generation {
+                    if !result.flag("verified") { removeFactor(auth,current.text("factorId")) }
+                    return
+                }
+                if result.flag("verified") {
+                    enrollment = Json {}
+                    dialog = ""
+                    refreshed := accountOverview(auth)
+                    if request == generation { update(refreshed); busy = "" }
+                } else {
+                    enrollment = current.merge(result)
+                    failure = result.text("error")
+                    busy = ""
+                }
+            })()
+        } else if kind == "remove" || kind == "others" || kind == "revoke" || (kind == "delete" && dialog == "delete") {
+            busy = kind
+            update(data.set("busy",jsonValue(kind)))
+            spawn (() => {
+                result := changeAccount(auth,overview,address,action)
+                if result.flag("deleted") {
+                    if owner == auth { deleted() }
+                    return
+                }
+                if request != generation { return }
+                if result.text("error") != "" {
+                    if operation == "delete" {
+                        failure = result.text("error")
+                        update(overview)
+                    } else {
+                        key := operation == "remove" ? "factorError" : "sessionError"
+                        update(overview.set(key,result.get("error")))
+                    }
+                } else {
+                    refreshed := accountOverview(auth)
+                    if request != generation { return }
+                    update(refreshed)
+                }
+                busy = ""
+            })()
+        }
+    }
+    return (
+        dialog == "enroll" ? (
+            <EnrollDialog enrollment={enrollment} busy={busy == "verify"} problem={failure}
+                dismiss={() => { act(Json { kind: "close" }) }}
+                submit={(code: string) => { act(Json { kind: "verify", code }) }} />
+        ) : dialog == "delete" ? (
+            <DeleteDialog email={email} busy={busy == "delete"} problem={failure}
+                dismiss={() => { act(Json { kind: "close" }) }}
+                submit={(typed: string) => { act(Json { kind: "delete", typed }) }} />
+        ) : <div class="absolute w-0 h-0" />
+    )
+}

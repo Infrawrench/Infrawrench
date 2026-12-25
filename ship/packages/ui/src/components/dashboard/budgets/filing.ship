@@ -1,0 +1,188 @@
+import { join, replace, substring } from "std/str"
+import { map, slice } from "std/collections"
+import { indexBy } from "std/json"
+import { strings, textOr } from "../../records"
+import { filingOptions } from "../../issues/links"
+import { issueAmounts } from "./card"
+import { periodWindow } from "./period"
+
+export func alertSource(id: string) Json {
+    return Json { sourceKind: "budget_alert", sourceId: id }
+}
+
+export func hasAlertLinks(trackers: Json, budget: Json) bool {
+    for event in budget.rows("currentMonthEvents") {
+        options := filingOptions(trackers,alertSource(event.text("id")))
+        if options.text("label") != "" || options.rows("badges").length > 0 { return true }
+    }
+    return false
+}
+
+func describeFilter(item: Json) string {
+    key := item.text("dimension")
+    var dimension = replace(key,"_"," ")
+    if (key == "tag" || key == "virtual_tag") && item.text("tagKey") != "" {
+        dimension = dimension + " " + item.text("tagKey")
+    }
+    values := strings(item.rows("values"))
+    more := values.length > 5 ? " +" + (values.length-5) : ""
+    return dimension + (item.text("op") == "in" ? " in (" : " not in (") + join(slice(values,0,5),", ") + more + ")"
+}
+
+export func budgetAlertIssue(row: Json, id: string, locale: string) Json {
+    event := indexBy(row.rows("currentMonthEvents"),"id").get(id)
+    if id == "" || !event.present() { return Json {} }
+    amount := issueAmounts(row,locale)
+    period := row.text("periodStart") != "" && row.text("periodEnd") != "" ? periodWindow(row.text("periodStart"),row.text("periodEnd")) : row.text("month")
+    forecast := event.text("thresholdType") == "forecast"
+    percent := event.text("thresholdPercent") + "%"
+    title := "“" + row.text("name") + "” " + (forecast ? "is forecast to reach " : "passed ") + percent + " of its budget (" + period + ")"
+    scope := join(map(row.rows("filters"),(item: Json) => describeFilter(item)),"; ")
+    var details = [
+        Json { label: "Budget", value: row.text("name") },
+        Json { label: "Period", value: period },
+        Json { label: "Threshold", value: (forecast ? "Forecast " : "Actual ") + percent },
+        Json { label: "Fired", value: substring(event.text("triggeredAt"),0,10) },
+        Json { label: "Spend so far", value: amount.text("spent") }
+    ]
+    if amount.text("forecast") != "" { details.push(Json { label: "Forecast for the period", value: amount.text("forecast") }) }
+    details.push(Json { label: "Scope", value: textOr(scope,"All spend") })
+    if row.flag("useAdjustedSpend") { details.push(Json { label: "Measured on", value: "Spend with billing rules applied" }) }
+    var notes: string[] = []
+    if row.flag("rolledUp") {
+        notes.push("This budget is the sum of " + row.num("childCount") + " child budgets. The child budgets show where the spend is.")
+    }
+    if row.text("scenarioModelName") != "" { notes.push("The forecast includes the scenario “" + row.text("scenarioModelName") + "”.") }
+    if event.get("note").text("text") != "" { notes.push("Note on this alert: " + event.get("note").text("text")) }
+    return alertSource(id).merge(Json { title, details, note: join(notes,"\n\n") })
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { jsonValue, readJson } from "std/json"
+    import { issueDraft } from "../../issues/draft"
+
+    func baseBudgetFixture() Json {
+        return readJson(
+            "{\"id\":\"b-api\",\"name\":\"Application services\",\"amountCents\":100000,\"currency\":\"USD\",\"filters\":[],\"thresholds\":[{\"type\":\"actual\",\"percent\":80},{\"type\":\"forecast\",\"percent\":90}],\"costBasis\":\"cash\",\"month\":\"2026-12\",\"actualCents\":84200,\"forecastCents\":92400,\"currentMonthEvents\":[],\"placements\":[],\"measure\":\"cost\",\"periodStart\":\"2026-12-01\",\"periodEnd\":\"2026-12-31\",\"periodLimit\":100000,\"rolledUp\":false,\"childCount\":0}",
+        )
+    }
+
+    [test]
+    func budget_alert_drafts_use_firing_identity_and_current_amounts_period_scope_and_notes() {
+        forecastAlert := Json {
+            id: "event/1",
+            thresholdType: "forecast",
+            thresholdPercent: 90,
+            triggeredAt: "2026-12-12T23:59:00Z",
+        }
+        actualAlert := forecastAlert
+            .set("id", "actual-1")
+            .set("thresholdType", "actual")
+            .set("note", Json { text: "Delivery surge" })
+        events := [actualAlert, forecastAlert]
+        base := baseBudgetFixture().set("currentMonthEvents", events)
+
+        // Variant 1: adjusted, rolled-up, scenario, filters (>5 values + not_in)
+        v1 := base.merge(Json {
+            useAdjustedSpend: true,
+            rolledUp: true,
+            childCount: 2,
+            scenarioModelName: "December launch",
+            scenarioForecastCents: 115000,
+            filters: [
+                Json { dimension: "virtual_tag", tagKey: "team", op: "in", values: ["A", "B", "C", "D", "E", "F"] },
+                Json { dimension: "account_name", op: "not_in", values: ["test"] },
+            ],
+        })
+        decPeriod := periodWindow("2026-12-01", "2026-12-31")
+        v1Actual := issueDraft(budgetAlertIssue(v1, "actual-1", "en-US"))
+        assertEq(v1Actual.text("sourceKind"), "budget_alert")
+        assertEq(v1Actual.text("sourceId"), "actual-1")
+        assertEq(
+            v1Actual.text("summary"),
+            "Budget alert: “Application services” passed 90% of its budget (" + decPeriod + ")",
+        )
+        assert(v1Actual.get("details").equivalent(jsonValue([
+            Json { label: "Budget", value: "Application services" },
+            Json { label: "Period", value: decPeriod },
+            Json { label: "Threshold", value: "Actual 90%" },
+            Json { label: "Fired", value: "2026-12-12" },
+            Json { label: "Spend so far", value: "$842 of $1,000 (84%)" },
+            Json { label: "Forecast for the period", value: "$1,150 (115% of the limit)" },
+            Json { label: "Scope", value: "virtual tag team in (A, B, C, D, E +1); account name not in (test)" },
+            Json { label: "Measured on", value: "Spend with billing rules applied" },
+        ])))
+        assertEq(
+            v1Actual.text("note"),
+            "This budget is the sum of 2 child budgets. The child budgets show where the spend is.\n\n" +
+            "The forecast includes the scenario “December launch”.\n\n" +
+            "Note on this alert: Delivery surge",
+        )
+
+        v1Forecast := issueDraft(budgetAlertIssue(v1, "event/1", "en-US"))
+        assertEq(v1Forecast.text("sourceId"), "event/1")
+        assertEq(
+            v1Forecast.text("summary"),
+            "Budget alert: “Application services” is forecast to reach 90% of its budget (" + decPeriod + ")",
+        )
+        assertEq(
+            v1Forecast.text("note"),
+            "This budget is the sum of 2 child budgets. The child budgets show where the spend is.\n\n" +
+            "The forecast includes the scenario “December launch”.",
+        )
+        assert(budgetAlertIssue(v1, "stale", "en-US").equivalent(Json {}))
+
+        // Variant 2: usage budget with custom period window
+        v2 := base.merge(Json {
+            measure: "usage",
+            usageAmount: 5000,
+            usageUnit: "hours",
+            actualUsage: 1034,
+            forecastUsage: 4462,
+            periodStart: "2026-12-08",
+            periodEnd: "2026-12-14",
+            periodLimit: jsonValue(null),
+        })
+        v2Draft := issueDraft(budgetAlertIssue(v2, "event/1", "en-US"))
+        assertEq(v2Draft.rows("details")[1].text("value"), periodWindow("2026-12-08", "2026-12-14"))
+        assertContains(v2Draft.rows("details")[4].text("value"), "hours")
+        assertContains(v2Draft.rows("details")[4].text("value"), "(21%)")
+        assertContains(v2Draft.rows("details")[5].text("value"), "(89% of the limit)")
+        assertEq(v2Draft.rows("details")[6].text("value"), "All spend")
+        assertEq(v2Draft.rows("details").length, 7)
+        assert(budgetAlertIssue(v2, "stale", "en-US").equivalent(Json {}))
+
+        // Variant 3: inactive usage budget with no forecast and no period bounds
+        v3 := base.merge(Json {
+            measure: "usage",
+            actualUsage: 0,
+            forecastUsage: jsonValue(null),
+            periodStart: jsonValue(null),
+            periodEnd: jsonValue(null),
+            periodLimit: jsonValue(null),
+        })
+        v3Draft := issueDraft(budgetAlertIssue(v3, "actual-1", "en-US"))
+        assertEq(v3Draft.rows("details")[1].text("value"), "2026-12")
+        assertEq(v3Draft.rows("details")[4].text("value"), "0")
+        assertEq(v3Draft.rows("details")[5].text("label"), "Scope")
+        assertEq(v3Draft.rows("details").length, 6)
+        assertEq(v3Draft.text("note"), "Note on this alert: Delivery surge")
+        assert(budgetAlertIssue(v3, "stale", "en-US").equivalent(Json {}))
+
+        // Variant 4: spend budget without forecast, periodLimit, or period bounds
+        v4 := base.merge(Json {
+            forecastCents: jsonValue(null),
+            periodLimit: jsonValue(null),
+            periodStart: jsonValue(null),
+            periodEnd: jsonValue(null),
+        })
+        v4Draft := issueDraft(budgetAlertIssue(v4, "event/1", "en-US"))
+        assertEq(v4Draft.rows("details")[1].text("value"), "2026-12")
+        assertEq(v4Draft.rows("details")[4].text("value"), "$842")
+        assertEq(v4Draft.rows("details")[5].text("label"), "Scope")
+        assertEq(v4Draft.rows("details").length, 6)
+        assert(budgetAlertIssue(v4, "stale", "en-US").equivalent(Json {}))
+    }
+}

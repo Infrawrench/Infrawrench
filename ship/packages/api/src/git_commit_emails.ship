@@ -1,0 +1,150 @@
+import { randomBytes, sha256 } from "std/crypto"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { join, stripPrefix } from "std/str"
+import { isoMillis, isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { Email, emailConfigured, sendEmail } from "./deliver"
+import { alreadyThere, findRow, findRows, rowsOrLog } from "./found"
+import { gitForgeBase } from "./git_forge"
+
+// The addresses people's commits carry in one place on the Git forge: an
+// organization, or their own namespace. The forge adds them and checks the
+// codes, but cannot send mail, so it notes that a code is wanted and this
+// sends it. Only the code's hash is kept.
+
+const DAY_MS = 86400000
+// After this the person has to ask again.
+const WAIT_MS = 900000
+const AT_ONCE = 20
+
+// No I, L, O, U, 0 or 1, which look like something else.
+const LETTERS = "ABCDEFGHJKMNPQRSTVWXYZ23456789"
+
+const OWED = "verified_at IS NULL AND send_requested_at IS NOT NULL AND (sent_at IS NULL OR sent_at < send_requested_at)"
+
+// Eight letters, or "" when there was no randomness to be had. 240 is the most
+// a byte can be with every letter as likely.
+func newCode() string {
+    drawn := randomBytes(64)
+    var code = ""
+    for i := 0; i < drawn.size() && code.length < 8; i++ {
+        if drawn.at(i) < 240 { code = code + LETTERS.slice(drawn.at(i) % 30, drawn.at(i) % 30 + 1) }
+    }
+    return code.length == 8 ? code : ""
+}
+
+// Addresses count only while the person is a member. When the one who held an
+// address left, or removed it, whoever has waited for it longest gets it.
+func tidyAddresses(services: ApiServices) void {
+    _left := rowsOrLog(services.db, "git", "DELETE FROM git_commit_emails WHERE organization_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM organization_members m WHERE m.organization_id = git_commit_emails.organization_id AND m.user_id = git_commit_emails.user_id)", [])
+    given := findRows(
+        services.db,
+        "UPDATE git_commit_emails SET active = TRUE WHERE NOT active AND organization_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM git_commit_emails h WHERE h.organization_id = git_commit_emails.organization_id AND h.email = git_commit_emails.email AND h.active) AND id = (SELECT w.id FROM git_commit_emails w WHERE w.organization_id = git_commit_emails.organization_id AND w.email = git_commit_emails.email AND NOT w.active ORDER BY w.created_at, w.id LIMIT 1) RETURNING id",
+        []
+    )
+    // Someone took the address at the same moment: the row goes on waiting.
+    if given.problem != "" && !alreadyThere(given.problem) { eprintln("git: " + given.problem) }
+}
+
+func message(row: Json, code: string) Email {
+    forge := gitForgeBase()
+    host := stripPrefix(stripPrefix(forge, "https://"), "http://")
+    to := row.text("email")
+    who := (row.text("requester") != "" ? row.text("requester") : row.text("requester_email")) + " (" + row.text("requester_email") + ")"
+    own := row.text("organization_id") == ""
+    place := row.text("organization")
+    return Email {
+        to,
+        subject: "Verify " + to + " for commits in " + (own ? "your own repositories" : place),
+        text: join([
+            who + " asked to verify " + to + " as theirs for commits in " + (own ? "their own" : place + "'s") + " repositories on " + host + ".",
+            "",
+            "The code is " + code,
+            "",
+            own ? "Enter it under Settings > Profile: " + forge + "/settings" : "Enter it under Settings > Organisations: " + forge + "/settings/organisations",
+            "It works for 24 hours.",
+            "",
+            "If you did not ask for this, ignore this message. The address is not verified without the code."
+        ], "\n"),
+        html: "", traceKey: "", unsubscribe: ""
+    }
+}
+
+export func sendCommitEmailCodes(services: ApiServices) void {
+    tidyAddresses(services)
+    if !emailConfigured() { return }
+    now := currentMillis(services)
+    rows := rowsOrLog(
+        services.db, "git",
+        "SELECT e.id, e.email, e.organization_id, e.send_requested_at, o.display_name AS organization, u.display_name AS requester, u.email AS requester_email FROM git_commit_emails e LEFT JOIN organizations o ON o.id = e.organization_id JOIN users u ON u.id = e.user_id WHERE e.verified_at IS NULL AND e.send_requested_at > $1 AND (e.sent_at IS NULL OR e.sent_at < e.send_requested_at) ORDER BY e.send_requested_at LIMIT " + AT_ONCE,
+        [jsonValue(isoFromMillis(now - WAIT_MS))]
+    )
+    for row in rows {
+        code := newCode()
+        if code == "" { return }
+        // Never before the request, whatever the two clocks say, or it would
+        // be owed for ever.
+        asked := isoMillis(row.text("send_requested_at"))
+        taken := findRow(
+            services.db, "UPDATE git_commit_emails SET code_hash = $1, code_expires_at = $2, code_attempts = 0, sent_at = $3 WHERE id = $4 AND " + OWED + " RETURNING id",
+            [jsonValue(sha256(row.text("id") + ":" + code)), jsonValue(isoFromMillis(now + DAY_MS)), jsonValue(isoFromMillis(asked > now ? asked : now)), row.get("id")]
+        )
+        if taken.problem != "" { eprintln("git: " + taken.problem) }
+        if !taken.row.present() { continue }
+        problem := sendEmail(services, message(row, code.slice(0, 4) + "-" + code.slice(4)))
+        if problem == "" { continue }
+        eprintln("git: the code for " + row.text("id") + " was not sent: " + problem)
+        // Given back, so it is tried again and no code nobody got stays good.
+        _back := rowsOrLog(services.db, "git", "UPDATE git_commit_emails SET sent_at = NULL, code_hash = NULL, code_expires_at = NULL WHERE id = $1 AND verified_at IS NULL", [row.get("id")])
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { fromBase64 } from "std/bytes"
+    import { set as envSet } from "std/env"
+    import { openSql, sqlClose } from "std/sql"
+    import { contains, replace } from "std/str"
+    import { assert, assertEq } from "std/testing"
+    import { decodeUrlComponent } from "std/url"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func a_code_goes_out_once_and_only_the_one_sent_works() {
+        for name in ["MAILGUN_API_KEY", "MAILGUN_DOMAIN", "EMAIL_FROM"] { envSet(name, "x") }
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        var sent: string[] = []
+        down := [true]
+        services := ApiServices {
+            db, baseUrl: "", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "", nowSec: () => 1766656800,
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                if down[0] { return Json { status: 400, body: "{}" } }
+                sent.push(decodeUrlComponent(replace(fromBase64(req.text("bodyBase64")).text(), "+", " ")))
+                return Json { status: 200, body: "{}" }
+            } } }
+        }
+        value := (sql: string) => findRow(db, sql, []).row.text("v")
+        for id in ["a", "b"] { addUser(services, id, id + "@t.test", "") }
+        addOrganization(services, "o", "O", 0)
+        addMember(services, "o", "b", "member")
+        asked := "'" + isoFromMillis(1766656740000) + "'"
+        // The first to ask has left, so the address goes to the one who waited.
+        assertEq(findRow(db, "INSERT INTO git_commit_emails (id, organization_id, user_id, email, active, send_requested_at, created_at) VALUES ('e1', 'o', 'a', 'x@t.test', TRUE, " + asked + ", '2026-01-01'), ('e2', 'o', 'b', 'x@t.test', FALSE, " + asked + ", '2026-01-02') RETURNING id", []).problem, "")
+        sendCommitEmailCodes(services)
+        assertEq(value("SELECT id || active || COALESCE(code_hash, '-') || COALESCE(sent_at, '-') AS v FROM git_commit_emails"), "e21--")
+        down[0] = false
+        for _twice in [1, 2] { sendCommitEmailCodes(services) }
+        assertEq(sent.length, 1)
+        assert(contains(sent[0], "Verify x@t.test for commits in O"))
+        at := sent[0].indexOf("The code is ") + 12
+        code := sent[0].slice(at, at + 4) + sent[0].slice(at + 5, at + 9)
+        assertEq(value("SELECT code_hash AS v FROM git_commit_emails"), sha256("e2:" + code))
+        for name in ["MAILGUN_API_KEY", "MAILGUN_DOMAIN", "EMAIL_FROM"] { envSet(name, "") }
+    }
+}

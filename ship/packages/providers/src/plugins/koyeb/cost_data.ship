@@ -1,0 +1,87 @@
+import { jsonValue } from "std/json"
+import { substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { includes } from "std/collections"
+
+func planNames() string[] {
+    return ["Starter", "Startup", "Pro", "Scale", "Business", "Enterprise"]
+}
+
+func dayOf(isoStr: string) string {
+    if isoStr == "" { return "" }
+    t := isoMillis(isoStr)
+    if !finite(t) { return "" }
+    iso := isoFromMillis(t)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+}
+
+func asNum(v: Json) number {
+    if v.kind() == "number" { return v.asNum() }
+    if v.kind() == "string" && v.asText() != "" { return parseNumber(v.asText()) }
+    return 0
+}
+
+func hasFiniteNum(v: Json) bool {
+    if v.kind() == "number" { return finite(v.asNum()) }
+    if v.kind() == "string" && v.asText() != "" { return finite(parseNumber(v.asText())) }
+    return false
+}
+
+export func invoiceRows(inv: Json, costRange: Json) Json[] {
+    var out: Json[] = []
+    var firstDay = ""
+    if inv.kind() == "object" {
+        for line in inv.rows("lines") {
+            date := dayOf(line.get("period").text("start"))
+            if date == "" { continue }
+            if firstDay == "" || date < firstDay { firstDay = date }
+            centsVal := line.get("amount_excluding_tax")
+            cents := hasFiniteNum(centsVal) ? asNum(centsVal) : 0
+            if !finite(cents) || cents == 0 { continue }
+            name := line.text("plan_nickname") != "" ? line.text("plan_nickname") : "Koyeb"
+            isPlan := includes(planNames(), name)
+            var row = Json {
+                date,
+                service: isPlan ? name + " plan" : name,
+                currency: "USD",
+                amount: cents / 100,
+                chargeType: isPlan ? "other" : "usage"
+            }
+            if !isPlan && line.get("quantity").kind() == "number" {
+                row = row.set("usageAmount", jsonValue(line.num("quantity")))
+            }
+            out.push(row)
+        }
+        stripeInv := inv.get("stripe_invoice")
+        if stripeInv.kind() == "object" {
+            subVal := stripeInv.get("subtotal_excluding_tax")
+            totVal := stripeInv.get("total_excluding_tax")
+            if firstDay != "" && hasFiniteNum(subVal) && hasFiniteNum(totVal) {
+                sub := asNum(subVal)
+                tot := asNum(totVal)
+                if tot != sub {
+                    out.push(Json {
+                        date: firstDay,
+                        service: "Discounts",
+                        currency: "USD",
+                        amount: (tot - sub) / 100,
+                        chargeType: "credit"
+                    })
+                }
+            }
+        }
+    }
+
+    fromRaw := costRange.text("fromDate")
+    fromPrefix := len(fromRaw) >= 7 ? substring(fromRaw, 0, 7) + "-01" : fromRaw
+    toDate := costRange.text("toDate")
+    var filtered: Json[] = []
+    for row in out {
+        d := row.text("date")
+        if d >= fromPrefix && d <= toDate {
+            filtered.push(row)
+        }
+    }
+    return filtered
+}

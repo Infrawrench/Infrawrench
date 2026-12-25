@@ -1,0 +1,59 @@
+import { trim, join } from "std/str"
+
+func ecdsaCurve(size: number) string {
+    if size == 256 { return "P256" }
+    if size == 384 { return "P384" }
+    if size == 521 { return "P521" }
+    return ""
+}
+
+export func certificateRequestedKeyAlgorithm(privateKey: Json) string {
+    rawAlg := privateKey.kind() == "object" ? trim(privateKey.text("algorithm")) : ""
+    algorithm := rawAlg != "" ? rawAlg : "RSA"
+    sizeVal := privateKey.kind() == "object" ? privateKey.get("size") : Json {}
+    hasSize := sizeVal.kind() == "number" && sizeVal.asNum() > 0
+    size := hasSize ? sizeVal.asNum() : 0
+
+    if algorithm == "RSA" {
+        return "RSA-" + (hasSize ? size : 2048)
+    }
+    if algorithm == "ECDSA" {
+        curve := ecdsaCurve(hasSize ? size : 256)
+        return curve != "" ? "ECDSA-" + curve : "ECDSA-" + size
+    }
+    if algorithm == "Ed25519" {
+        return "Ed25519"
+    }
+    if algorithm == "MLDSA" {
+        setVal := hasSize ? size : 44
+        if setVal == 44 || setVal == 65 || setVal == 87 {
+            return "ML-DSA-" + setVal
+        }
+        return "MLDSA-" + setVal
+    }
+    return hasSize ? algorithm + "-" + size : algorithm
+}
+
+export func certificateIssuerLabel(issuerRef: Json) string {
+    if issuerRef.kind() != "object" { return "" }
+    name := issuerRef.text("name")
+    if name == "" { return "" }
+    kind := issuerRef.text("kind") != "" ? issuerRef.text("kind") : "Issuer"
+    return kind + "/" + name
+}
+
+export func certificateReadiness(certificate: Json) Json {
+    statusObj := certificate.get("status")
+    conds := statusObj.kind() == "object" ? statusObj.rows("conditions") : []
+    var ready = "Unknown"
+    var parts: string[] = []
+    for cond in conds {
+        if cond.text("type") == "Ready" {
+            if cond.text("status") != "" { ready = cond.text("status") }
+            if cond.text("reason") != "" { parts.push(cond.text("reason")) }
+            if cond.text("message") != "" { parts.push(cond.text("message")) }
+            break
+        }
+    }
+    return Json { ready, message: join(parts, ": ") }
+}

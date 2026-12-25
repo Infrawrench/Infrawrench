@@ -1,0 +1,78 @@
+import { jsonValue } from "std/json"
+import { len, substring } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { findMatches, testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatusFeedXml } from "@infrawrench/ship-plugin-base"
+
+const STATUS_PAGE = "https://status.coreweave.com"
+
+const STATE_PATTERN = "\\b(Investigating|Identified|Monitoring|Resolved|Scheduled|Active|In Progress|Completed|Update)\\s+-\\s"
+const ZONE_PATTERN = "\\b(?:[A-Z]{2}-[A-Z]+-\\d{2}[A-Z]|RNO2A)\\b"
+
+export func latestState(description: string) string {
+    matches := findMatches(STATE_PATTERN, "", description).list()
+    var last = ""
+    for m in matches {
+        parts := m.list()
+        if parts.length > 1 {
+            last = parts[1].asText()
+        }
+    }
+    return last
+}
+
+func stateOf(latest: string) string {
+    if latest == "Identified" { return "identified" }
+    if latest == "Monitoring" { return "monitoring" }
+    if latest == "Resolved" || latest == "Completed" { return "resolved" }
+    return "investigating"
+}
+
+export func parseCoreWeaveStatusFeed(body: string) Json {
+    if !testPattern("<rss[\\s>]", "i", body) && !testPattern("<channel[\\s>]", "i", body) {
+        return Json { ok: false, incidents: [], error: "CoreWeave status feed: not an RSS document" }
+    }
+    var out: Json[] = []
+    for item in parseStatusFeedXml(body) {
+        description := item.text("description")
+        latest := latestState(description)
+        if latest == "Resolved" || latest == "Completed" || latest == "Scheduled" { continue }
+        title := item.text("title")
+        link := item.text("link")
+        maintenance := testPattern("maintenance", "i", title) || testPattern("/maintenance/", "", link)
+        pubRaw := item.text("publishedAt")
+        pubMs := pubRaw != "" ? isoMillis(pubRaw) : -1
+        startedAt := (pubRaw != "" && finite(pubMs)) ? isoFromMillis(pubMs) : isoFromMillis(0)
+
+        var regions: string[] = []
+        for zm in findMatches(ZONE_PATTERN, "", title).list() {
+            parts := zm.list()
+            if parts.length > 0 {
+                z := parts[0].asText()
+                if z != "" && !includes(regions, z) {
+                    regions.push(z)
+                }
+            }
+        }
+
+        var inc = Json {
+            externalId: item.text("guid"),
+            title,
+            state: stateOf(latest),
+            impact: maintenance ? "maintenance" : "major",
+            url: link != "" ? link : STATUS_PAGE,
+            startedAt,
+            regions,
+            services: [],
+            providerWide: true
+        }
+        if description != "" {
+            tail := len(description) > 500 ? substring(description, len(description) - 500, len(description)) : description
+            inc = inc.set("lastUpdateText", jsonValue(tail))
+        }
+        out.push(inc)
+    }
+    return Json { ok: true, incidents: out, error: "" }
+}

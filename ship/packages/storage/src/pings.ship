@@ -1,0 +1,101 @@
+import { jsonValue } from "std/json"
+import { defaultNow, primaryKey, table, unique } from "std/orm"
+import { readRows, records, sql, writeRows } from "std/sqlite"
+import { nowIso } from "std/time"
+import { uuid } from "std/crypto"
+
+// Ranges somebody asked to be told about when a metric of a local account's
+// resource leaves them.
+
+[table("local_metric_pings")]
+[unique("resourceId", "metricLabel")]
+struct Ping {
+    [primaryKey] id: string
+    accountId: string
+    resourceId: string
+    pluginId: string
+    resourceTypeId: string
+    resourceDisplayName: string
+    metricLabel: string
+    minValue?: f64
+    maxValue?: f64
+    lastAlertAt?: string
+    lastAlertState?: string
+    [defaultNow] createdAt: string
+}
+
+// Every ping, or those of one resource.
+export func listPings(path: string, resourceId: string) Json[] {
+    return readRows(path, sql`SELECT id, account_id AS accountId, resource_id AS resourceId, plugin_id AS pluginId, resource_type_id AS resourceTypeId,
+        resource_display_name AS name, metric_label AS label, min_value AS min, max_value AS max, COALESCE(last_alert_state, 'ok') AS state
+        FROM ${Ping} WHERE ${resourceId} = '' OR resource_id = ${resourceId} ORDER BY metric_label`).rows("rows")
+}
+
+export func rangeText(ping: Json) string {
+    low := ping.get("min").kind() == "number"
+    high := ping.get("max").kind() == "number"
+    if low && high { return ping.num("min") + "–" + ping.num("max") }
+    return low ? "≥ " + ping.num("min") : "≤ " + ping.num("max")
+}
+
+// Saving a metric again replaces its range and forgets that it was reported.
+export func savePing(path: string, ping: Json) bool {
+    if !records<Ping>(path).ensure() { return false }
+    id := uuid()
+    account := ping.text("accountId")
+    resource := ping.text("resourceId")
+    plugin := ping.text("pluginId")
+    kind := ping.text("resourceTypeId")
+    name := ping.text("name")
+    label := ping.text("label")
+    low := ping.get("min")
+    high := ping.get("max")
+    saved := writeRows(path, sql`INSERT INTO ${Ping} (id, account_id, resource_id, plugin_id, resource_type_id, resource_display_name, metric_label, min_value, max_value)
+        VALUES (${id}, ${account}, ${resource}, ${plugin}, ${kind}, ${name}, ${label}, ${low}, ${high})
+        ON CONFLICT(resource_id, metric_label) DO UPDATE SET min_value = excluded.min_value, max_value = excluded.max_value,
+            resource_display_name = excluded.resource_display_name, last_alert_at = NULL, last_alert_state = NULL`)
+    return saved.text("error") == "" && saved.num("changes") == 1
+}
+
+export func removePing(path: string, id: string) bool {
+    return writeRows(path, sql`DELETE FROM ${Ping} WHERE id = ${id}`).num("changes") == 1
+}
+
+export func markPing(path: string, id: string, state: string) {
+    at := state == "ok" ? jsonValue(null) : jsonValue(nowIso())
+    _marked := writeRows(path, sql`UPDATE ${Ping} SET last_alert_state = ${state}, last_alert_at = COALESCE(${at}, last_alert_at) WHERE id = ${id}`)
+}
+
+export func forgetPings(path: string, accountId: string) { _gone := writeRows(path, sql`DELETE FROM ${Ping} WHERE account_id = ${accountId}`) }
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { tempFolder } from "std/fs"
+    import { transact } from "std/sqlite"
+
+    [test]
+    func a_range_is_replaced_and_reported_afresh() {
+        folder := tempFolder("iw-pings-")
+        path := folder.path() + "/data.db"
+        assertEq(transact(path, "create", [sql`CREATE TABLE other (id TEXT)`]).text("error"), "")
+        assertEq(listPings(path, "").length, 0)
+        ping := Json { accountId: "a", resourceId: "r", pluginId: "p", resourceTypeId: "t", name: "web", label: "CPU", min: null, max: 80 }
+        assert(savePing(path, ping))
+        markPing(path, listPings(path, "r")[0].text("id"), "above")
+        assertEq(listPings(path, "r")[0].text("state"), "above")
+        assert(savePing(path, ping.set("min", jsonValue(0.5))))
+        saved := listPings(path, "")
+        assertEq(saved.length, 1)
+        assertEq(saved[0].text("state") + saved[0].num("min") + "-" + saved[0].num("max"), "ok0.5-80")
+        assertEq(listPings(path, "elsewhere").length, 0)
+        forgetPings(path, "a")
+        assertEq(listPings(path, "").length, 0)
+        folder.close()
+    }
+
+    [test]
+    func a_range_may_be_open() {
+        assertEq(rangeText(Json { min: 2, max: null }) + rangeText(Json { min: null, max: 3 }) + rangeText(Json { min: 0, max: 3 }), "≥ 2≤ 30–3")
+    }
+}

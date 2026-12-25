@@ -1,0 +1,907 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, substring, len } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { now, utcMillis, isoFromMillis } from "std/time"
+import { dict, sorted, compareText, includes } from "std/collections"
+import { externalIdOf, reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    defaultServerUrl,
+    grpcNotFound,
+    grpcPermissionDenied,
+    grpcFailedPrecondition
+} from "./grpc"
+import {
+    billingRates,
+    billingSummary,
+    createEnvironment,
+    dashboardUrl,
+    deleteEnvironment,
+    deleteObject,
+    environmentBillingSummary,
+    getAppInfo,
+    getAppTags,
+    getDeploymentHistory,
+    getFunction,
+    getFunctionCurrentStats,
+    listApps,
+    listDicts,
+    listEnvironments,
+    listQueues,
+    listSecrets,
+    listVolumes,
+    stopApp,
+    updateEnvironment,
+    workspaceName
+} from "./api"
+import {
+    modalCiListTagged,
+    modalCiPreflight,
+    modalCiStart,
+    modalCiStatus,
+    modalCiTeardown
+} from "./ci_executor"
+import { fetchModalCostData } from "./cost_data"
+import {
+    mapApp,
+    mapDict,
+    mapEnvironment,
+    mapFunction,
+    mapQueue,
+    mapSecret,
+    mapVolume,
+    mapWorkspace
+} from "./mappers"
+import {
+    costMetricsWindowMs,
+    functionMetricsWindowMs,
+    costSeries,
+    functionSeries,
+    rangeOrDefault
+} from "./metrics"
+import {
+    appInfoKey,
+    billingNoteKey,
+    deploymentsKey,
+    functionKey,
+    ratesKey,
+    statsKey,
+    summaryKey,
+    tagsKey,
+    formatUsd,
+    renderModalDetail,
+    renderModalSidebar
+} from "./render"
+
+func cacheTtlMs() number { return 30000 }
+func maxAppInfo() number { return 1000 }
+func billingNote() string {
+    return "Modal returns billing data to Team and Enterprise workspaces; on other plans, spend is shown in the Modal dashboard only."
+}
+
+func isCode(res: Json, code: number) bool {
+    return res.flag("hasCode") && res.num("code") == code
+}
+
+func parseIntPart(raw: string) number {
+    var i = 0
+    n := len(raw)
+    for i < n - 1 && substring(raw, i, i + 1) == "0" {
+        i = i + 1
+    }
+    parsed := readJson(substring(raw, i, n))
+    return parsed.kind() == "number" ? parsed.asNum() : 0
+}
+
+func monthStartMs() number {
+    iso := isoFromMillis(now())
+    parts := split(substring(iso, 0, 10), "-")
+    if parts.length < 2 { return now() }
+    return utcMillis(parseIntPart(parts[0]), parseIntPart(parts[1]), 1)
+}
+
+func usdDash(val: Json) string {
+    return val.kind() == "number" ? formatUsd(val.asNum()) : "—"
+}
+
+func appInfoWindow(deployed: Json[]) Json {
+    if deployed.length <= maxAppInfo() {
+        newestFirst := sorted(deployed, (a: Json, b: Json) => {
+            ta := a.get("deployedAt").kind() == "number" ? a.num("deployedAt") : a.num("createdAt")
+            tb := b.get("deployedAt").kind() == "number" ? b.num("deployedAt") : b.num("createdAt")
+            return tb - ta
+        })
+        return Json { nowItems: newestFirst, later: [] }
+    }
+    ordered := sorted(deployed, (a: Json, b: Json) => compareText(a.text("appId"), b.text("appId")))
+    minute := floor(now() / 60000)
+    frac := (minute * 0.61803398875) - floor(minute * 0.61803398875)
+    startIdx := floor(frac * ordered.length)
+    var rotated: Json[] = []
+    var i = startIdx
+    for i < ordered.length {
+        rotated.push(ordered[i])
+        i = i + 1
+    }
+    var j = 0
+    for j < startIdx {
+        rotated.push(ordered[j])
+        j = j + 1
+    }
+    var nowItems: Json[] = []
+    var later: Json[] = []
+    var k = 0
+    for k < rotated.length {
+        if k < maxAppInfo() {
+            nowItems.push(rotated[k])
+        } else {
+            later.push(rotated[k])
+        }
+        k = k + 1
+    }
+    return Json { nowItems, later }
+}
+
+func limitsPatch(fields: Json) Json {
+    var patch = Json {}
+    suffix := trim(fields.text("webhookSuffix"))
+    if suffix != "" { patch = patch.set("webhookSuffix", jsonValue(suffix)) }
+    for key in ["maxConcurrentTasks", "maxConcurrentGpus"] {
+        raw := trim(fields.text(key))
+        if raw == "" { continue }
+        n := parseNumber(raw)
+        if !finite(n) || floor(n) != n || n < 1 {
+            return Json { ok: false, error: "Concurrency limits must be whole numbers of at least 1." }
+        }
+        patch = patch.set(key, jsonValue(n))
+    }
+    return Json { ok: true, value: patch }
+}
+
+export func createModalClient(creds: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    tokenId := trim(creds.text("tokenId"))
+    tokenSecret := trim(creds.text("tokenSecret"))
+    if tokenId == "" || tokenSecret == "" { return null }
+    caCert := creds.text("caCert")
+    ctx := Json {
+        tokenId,
+        tokenSecret,
+        serverUrl: defaultServerUrl(),
+        caCert
+    }
+    httpService := httpOf(services)
+    cache := dict<Json>()
+
+    invalidate := () => {
+        for k in cache.keys() { cache.remove(k) }
+    }
+
+    cacheGet := (key: string) => {
+        if !cache.has(key) { return jsonValue(null) }
+        entry := cache.getOr(key, Json {})
+        if now() - entry.num("at") < cacheTtlMs() {
+            return entry.get("value")
+        }
+        cache.remove(key)
+        return jsonValue(null)
+    }
+
+    cachePut := (key: string, val: Json) => {
+        cache.put(key, Json { at: now(), value: val })
+    }
+
+    loadWorkspaceName := () => {
+        hit := cacheGet("workspace")
+        if hit.present() { return Json { ok: true, value: hit.asText() } }
+        res := workspaceName(ctx, httpService)
+        if res.flag("ok") { cachePut("workspace", res.get("value")) }
+        return res
+    }
+
+    loadEnvironments := () => {
+        hit := cacheGet("environments")
+        if hit.present() { return Json { ok: true, value: hit } }
+        res := listEnvironments(ctx, httpService)
+        if res.flag("ok") { cachePut("environments", res.get("value")) }
+        return res
+    }
+
+    environmentNames := () => {
+        envRes := loadEnvironments()
+        if envRes.flag("ok") {
+            envs := envRes.rows("value")
+            var names: string[] = []
+            for e in envs { names.push(e.text("name")) }
+            if names.length == 0 { names.push("") }
+            return Json { ok: true, names, hasRefusal: false }
+        }
+        if isCode(envRes, grpcPermissionDenied()) {
+            return Json { ok: true, names: [""], hasRefusal: true, refusalError: envRes.text("error") }
+        }
+        return envRes
+    }
+
+    loadPerEnvironment := (key: string, kind: string) => {
+        hit := cacheGet(key)
+        if hit.present() { return Json { ok: true, value: hit } }
+        enRes := environmentNames()
+        if !enRes.flag("ok") { return enRes }
+        var hasRefusal = enRes.flag("hasRefusal")
+        var refusalError = enRes.text("refusalError")
+        var rows: Json[] = []
+        for envNameJson in enRes.rows("names") {
+            envName := envNameJson.asText()
+            var res = Json { ok: true, value: [] }
+            if kind == "app" {
+                res = listApps(ctx, httpService, envName)
+            } else if kind == "volume" {
+                res = listVolumes(ctx, httpService, envName)
+            } else if kind == "secret" {
+                res = listSecrets(ctx, httpService, envName)
+            } else if kind == "dict" {
+                res = listDicts(ctx, httpService, envName)
+            } else if kind == "queue" {
+                res = listQueues(ctx, httpService, envName)
+            }
+
+            if res.flag("ok") {
+                for r in res.rows("value") { rows.push(r) }
+            } else if isCode(res, grpcPermissionDenied()) {
+                hasRefusal = true
+                refusalError = res.text("error")
+            } else {
+                return res
+            }
+        }
+        val := Json { rows, hasRefusal, refusalError }
+        cachePut(key, val)
+        return Json { ok: true, value: val }
+    }
+
+    readableRows := (readObj: Json) => {
+        if !readObj.flag("hasRefusal") {
+            return Json { ok: true, rows: readObj.get("rows") }
+        }
+        if !reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: false, error: readObj.text("refusalError") }
+        }
+        return Json { ok: true, rows: readObj.get("rows") }
+    }
+
+    loadAppInfos := (apps: Json[]) => {
+        var rows: Json[] = []
+        for app in apps {
+            res := getAppInfo(ctx, httpService, app.text("appId"))
+            if res.flag("ok") {
+                rows.push(Json { app, info: res.get("value") })
+            } else if isCode(res, grpcNotFound()) {
+                continue
+            } else {
+                return res
+            }
+        }
+        return Json { ok: true, rows }
+    }
+
+    loadDeployedFunctions := () => {
+        hit := cacheGet("functions")
+        if hit.present() { return Json { ok: true, value: hit } }
+        appsRes := loadPerEnvironment("apps", "app")
+        if !appsRes.flag("ok") { return appsRes }
+        appsRead := appsRes.get("value")
+        var deployed: Json[] = []
+        for a in appsRead.rows("rows") {
+            if a.text("state") == "deployed" { deployed.push(a) }
+        }
+        win := appInfoWindow(deployed)
+        infosRes := loadAppInfos(win.rows("nowItems"))
+        if !infosRes.flag("ok") { return infosRes }
+        val := Json {
+            rows: infosRes.get("rows"),
+            hasRefusal: appsRead.flag("hasRefusal"),
+            refusalError: appsRead.text("refusalError"),
+            later: win.get("later")
+        }
+        cachePut("functions", val)
+        return Json { ok: true, value: val }
+    }
+
+    loadFunctionRows := (accountId: string) => {
+        fnRes := loadDeployedFunctions()
+        if !fnRes.flag("ok") { return fnRes }
+        readObj := fnRes.get("value")
+        rRes := readableRows(readObj)
+        if !rRes.flag("ok") { return rRes }
+        var rows = rRes.rows("rows")
+        later := readObj.rows("later")
+        if later.length > 0 {
+            var parentIds: string[] = []
+            for app in later {
+                parentIds.push(accountId + ":app:" + app.text("appId"))
+            }
+            if !reportUnreadListPart(Json { parentResourceIds: parentIds }) {
+                extraRes := loadAppInfos(later)
+                if !extraRes.flag("ok") { return extraRes }
+                for r in extraRes.rows("rows") { rows.push(r) }
+            }
+        }
+        return Json { ok: true, rows }
+    }
+
+    doListResources := (typeId: string, accountId: string) => {
+        if typeId == "workspace" {
+            wRes := loadWorkspaceName()
+            if !wRes.flag("ok") { return wRes }
+            var envCount = 0
+            eRes := loadEnvironments()
+            if eRes.flag("ok") {
+                envCount = eRes.rows("value").length
+            } else if !isCode(eRes, grpcPermissionDenied()) {
+                return eRes
+            }
+            sumRes := billingSummary(ctx, httpService, monthStartMs())
+            summary := sumRes.flag("ok") ? sumRes.get("value") : jsonValue(null)
+            urlRes := dashboardUrl(ctx, httpService, "")
+            url := urlRes.flag("ok") ? urlRes.text("value") : ""
+            return Json { ok: true, value: [mapWorkspace(accountId, wRes.text("value"), envCount, summary, url)] }
+        }
+        if typeId == "environment" {
+            eRes := loadEnvironments()
+            if eRes.flag("ok") {
+                var out: Json[] = []
+                for e in eRes.rows("value") { out.push(mapEnvironment(accountId, e)) }
+                return Json { ok: true, value: out }
+            }
+            if !isCode(eRes, grpcPermissionDenied()) { return eRes }
+            if !reportUnreadListPart(Json { idPrefixes: [""] }) { return eRes }
+            return Json { ok: true, value: [] }
+        }
+        if typeId == "app" {
+            aRes := loadPerEnvironment("apps", "app")
+            if !aRes.flag("ok") { return aRes }
+            rRes := readableRows(aRes.get("value"))
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for a in rRes.rows("rows") { out.push(mapApp(accountId, a)) }
+            return Json { ok: true, value: out }
+        }
+        if typeId == "function" || typeId == "scheduled-function" {
+            fRes := loadFunctionRows(accountId)
+            if !fRes.flag("ok") { return fRes }
+            var out: Json[] = []
+            for pair in fRes.rows("rows") {
+                app := pair.get("app")
+                info := pair.get("info")
+                for s in info.rows("functions") {
+                    if typeId == "scheduled-function" && !s.get("schedule").present() { continue }
+                    out.push(mapFunction(accountId, typeId, app, s))
+                }
+            }
+            return Json { ok: true, value: out }
+        }
+        if typeId == "volume" {
+            vRes := loadPerEnvironment("volumes", "volume")
+            if !vRes.flag("ok") { return vRes }
+            rRes := readableRows(vRes.get("value"))
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for v in rRes.rows("rows") { out.push(mapVolume(accountId, v)) }
+            return Json { ok: true, value: out }
+        }
+        if typeId == "secret" {
+            sRes := loadPerEnvironment("secrets", "secret")
+            if !sRes.flag("ok") { return sRes }
+            rRes := readableRows(sRes.get("value"))
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for s in rRes.rows("rows") { out.push(mapSecret(accountId, s)) }
+            return Json { ok: true, value: out }
+        }
+        if typeId == "dict" {
+            dRes := loadPerEnvironment("dicts", "dict")
+            if !dRes.flag("ok") { return dRes }
+            rRes := readableRows(dRes.get("value"))
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for d in rRes.rows("rows") { out.push(mapDict(accountId, d)) }
+            return Json { ok: true, value: out }
+        }
+        if typeId == "queue" {
+            qRes := loadPerEnvironment("queues", "queue")
+            if !qRes.flag("ok") { return qRes }
+            rRes := readableRows(qRes.get("value"))
+            if !rRes.flag("ok") { return rRes }
+            var out: Json[] = []
+            for q in rRes.rows("rows") { out.push(mapQueue(accountId, q)) }
+            return Json { ok: true, value: out }
+        }
+        return Json { ok: false, error: "Modal plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    findListed := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        res := doListResources(typeId, accountId)
+        if !res.flag("ok") { return res }
+        for r in res.rows("value") {
+            if r.text("id") == resourceId || r.text("externalId") == extId {
+                return Json { ok: true, value: r }
+            }
+        }
+        return Json { ok: false, error: "Modal plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    getFunctionResource := (typeId: string, resourceId: string, accountId: string) => {
+        fnId := externalIdOf(resourceId)
+        detailRes := getFunction(ctx, httpService, fnId)
+        detail := detailRes.flag("ok") ? detailRes.get("value") : jsonValue(null)
+        statsRes := getFunctionCurrentStats(ctx, httpService, fnId)
+        stats := statsRes.flag("ok") ? statsRes.get("value") : jsonValue(null)
+
+        var info = jsonValue(null)
+        if detail.present() && detail.text("appId") != "" {
+            iRes := getAppInfo(ctx, httpService, detail.text("appId"))
+            if iRes.flag("ok") { info = iRes.get("value") }
+        }
+        var summary = jsonValue(null)
+        if info.present() {
+            for f in info.rows("functions") {
+                if f.text("functionId") == fnId {
+                    summary = f
+                    break
+                }
+            }
+        }
+        var found = jsonValue(null)
+        if info.present() && summary.present() {
+            found = mapFunction(
+                accountId,
+                typeId,
+                Json {
+                    appId: info.text("appId"),
+                    name: info.text("description"),
+                    environment: info.text("environment")
+                },
+                summary
+            )
+        } else {
+            lRes := findListed(typeId, resourceId, accountId)
+            if !lRes.flag("ok") { return lRes }
+            found = lRes.get("value")
+        }
+        var outputs = found.get("resolvedOutputs")
+        if detail.present() {
+            outputs = outputs.set(functionKey(), jsonValue(detail.encode()))
+            if detail.text("webUrl") != "" {
+                outputs = outputs.set("webUrl", jsonValue(detail.text("webUrl")))
+            }
+        }
+        if stats.present() {
+            outputs = outputs.set(statsKey(), jsonValue(stats.encode()))
+        }
+        return Json { ok: true, value: found.set("resolvedOutputs", outputs) }
+    }
+
+    doGetResource := (typeId: string, resourceId: string, accountId: string) => {
+        if typeId == "function" || typeId == "scheduled-function" {
+            return getFunctionResource(typeId, resourceId, accountId)
+        }
+        lRes := findListed(typeId, resourceId, accountId)
+        if !lRes.flag("ok") { return lRes }
+        found := lRes.get("value")
+        var outputs = found.get("resolvedOutputs")
+
+        if typeId == "workspace" {
+            sumRes := billingSummary(ctx, httpService, monthStartMs())
+            if sumRes.flag("ok") {
+                outputs = outputs.set(summaryKey(), jsonValue(sumRes.get("value").encode()))
+            } else {
+                outputs = outputs.set(billingNoteKey(), jsonValue(billingNote()))
+            }
+            rateRes := billingRates(ctx, httpService)
+            if rateRes.flag("ok") {
+                outputs = outputs.set(ratesKey(), jsonValue(rateRes.get("value").encode()))
+            }
+        } else if typeId == "environment" {
+            f := found.get("fields")
+            envId := f.text("environmentId")
+            if envId != "" {
+                sumRes := environmentBillingSummary(ctx, httpService, monthStartMs(), envId)
+                if sumRes.flag("ok") {
+                    outputs = outputs.set(summaryKey(), jsonValue(sumRes.get("value").encode()))
+                }
+            }
+            urlRes := dashboardUrl(ctx, httpService, f.text("name"))
+            if urlRes.flag("ok") && urlRes.text("value") != "" {
+                outputs = outputs.set("url", jsonValue(urlRes.text("value")))
+            }
+        } else if typeId == "app" {
+            appId := found.text("externalId")
+            iRes := getAppInfo(ctx, httpService, appId)
+            if iRes.flag("ok") {
+                outputs = outputs.set(appInfoKey(), jsonValue(iRes.get("value").encode()))
+            }
+            tRes := getAppTags(ctx, httpService, appId)
+            if tRes.flag("ok") {
+                outputs = outputs.set(tagsKey(), jsonValue(tRes.get("value").encode()))
+            }
+            hRes := getDeploymentHistory(ctx, httpService, appId)
+            if hRes.flag("ok") {
+                outputs = outputs.set(deploymentsKey(), jsonValue(hRes.get("value").encode()))
+            }
+        }
+        return Json { ok: true, value: found.set("resolvedOutputs", outputs) }
+    }
+
+    findEnvironmentAfterSave := (accountId: string, name: string) => {
+        invalidate()
+        eRes := loadEnvironments()
+        if !eRes.flag("ok") { return eRes }
+        for e in eRes.rows("value") {
+            if e.text("name") == name {
+                return Json { ok: true, value: mapEnvironment(accountId, e) }
+            }
+        }
+        return Json { ok: false, error: "Modal plugin: environment \"" + name + "\" not found after saving" }
+    }
+
+    // -----------------------------------------------------------------------
+    // Exported client methods
+    // -----------------------------------------------------------------------
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := doListResources(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("value"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := doGetResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("value"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        res := doGetResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        r := res.get("value")
+        outputs := r.get("resolvedOutputs")
+        if outputs.get(outputKey).present() {
+            return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+        }
+        fields := r.get("fields")
+        if fields.get(outputKey).present() {
+            return ClientReply.Ok(jsonValue(fields.text(outputKey)))
+        }
+        return ClientReply.Err("Modal plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        if typeId == "function" || typeId == "scheduled-function" {
+            sRes := getFunctionCurrentStats(ctx, httpService, externalIdOf(resourceId))
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            st := sRes.get("value")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Queued", value: "" + st.num("backlog") },
+                Json { label: "Running", value: "" + st.num("runningInputs") },
+                Json { label: "Containers", value: "" + st.num("totalTasks") }
+            ]))
+        }
+        lRes := findListed(typeId, resourceId, accountId)
+        if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), 0) }
+        f := lRes.get("value").get("fields")
+        if typeId == "workspace" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Billed this month", value: usdDash(f.get("monthBilled")) },
+                Json { label: "Metered this month", value: usdDash(f.get("monthMetered")) }
+            ]))
+        }
+        if typeId == "environment" {
+            var spendStat = Json { label: "Spend this cycle", value: usdDash(f.get("cycleUsage")) }
+            if f.flag("spendLimitReached") {
+                spendStat = spendStat.set("variant", jsonValue("status-error"))
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Containers", value: "" + f.num("currentConcurrentTasks") },
+                Json { label: "GPUs", value: "" + f.num("currentConcurrentGpus") },
+                spendStat
+            ]))
+        }
+        if typeId == "app" {
+            st := f.text("state")
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    label: "State",
+                    value: st != "" ? st : "—",
+                    variant: st == "deployed" ? "status-healthy" : "default"
+                },
+                Json { label: "Containers", value: "" + f.num("runningTasks") }
+            ]))
+        }
+        if typeId == "queue" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Items", value: "" + f.num("totalSize") },
+                Json { label: "Partitions", value: "" + f.num("partitions") }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : jsonValue(null)
+        extId := externalIdOf(resourceId)
+
+        if typeId == "function" || typeId == "scheduled-function" {
+            res := functionSeries(ctx, httpService, extId, rangeOrDefault(timeRange, functionMetricsWindowMs()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("value"))
+        }
+
+        var filterObj = jsonValue(null)
+        if typeId == "workspace" {
+            filterObj = Json {}
+        } else if typeId == "environment" {
+            eRes := findListed("environment", resourceId, accountId)
+            if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+            envId := eRes.get("value").get("fields").text("environmentId")
+            if envId == "" { return ClientReply.Ok(jsonValue([])) }
+            filterObj = Json { environmentIds: [envId] }
+        } else if typeId == "app" {
+            filterObj = Json { appIds: [extId] }
+        } else {
+            return ClientReply.Ok(jsonValue([]))
+        }
+
+        rateRes := billingRates(ctx, httpService)
+        rates := rateRes.flag("ok") ? rateRes.get("value") : jsonValue(null)
+        cRes := costSeries(ctx, httpService, rangeOrDefault(timeRange, costMetricsWindowMs()), filterObj, rates)
+        if !cRes.flag("ok") {
+            if isCode(cRes, grpcPermissionDenied()) || isCode(cRes, grpcFailedPrecondition()) {
+                return ClientReply.Err(billingNote(), 0)
+            }
+            return ClientReply.Err(cRes.text("error"), 0)
+        }
+        return ClientReply.Ok(cRes.get("value"))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("dateRange").kind() == "object"
+            ? opts.get("dateRange")
+            : (opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        res := fetchModalCostData(ctx, httpService, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("value"))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        eRes := listEnvironments(ctx, httpService)
+        if !eRes.flag("ok") {
+            if isCode(eRes, grpcPermissionDenied()) {
+                return ClientReply.Err("This Modal token cannot list environments, so their limits cannot be read.", 0)
+            }
+            return ClientReply.Err(eRes.text("error"), 0)
+        }
+        var out: Json[] = []
+        for e in eRes.rows("value") {
+            key := e.text("id") != "" ? e.text("id") : e.text("name")
+            name := e.text("name")
+            if e.get("maxConcurrentTasks").kind() == "number" && e.num("maxConcurrentTasks") > 0 {
+                out.push(Json {
+                    id: key + ":concurrent-containers",
+                    service: "Environments",
+                    name: "Concurrent containers (" + name + ")",
+                    limit: e.num("maxConcurrentTasks"),
+                    used: e.num("currentConcurrentTasks"),
+                    unit: "containers",
+                    adjustable: true
+                })
+            }
+            if e.get("maxConcurrentGpus").kind() == "number" && e.num("maxConcurrentGpus") > 0 {
+                out.push(Json {
+                    id: key + ":concurrent-gpus",
+                    service: "Environments",
+                    name: "Concurrent GPUs (" + name + ")",
+                    limit: e.num("maxConcurrentGpus"),
+                    used: e.num("currentConcurrentGpus"),
+                    unit: "GPUs",
+                    adjustable: true
+                })
+            }
+            if e.num("effectiveSpendLimit") > 0 {
+                out.push(Json {
+                    id: key + ":cycle-spend",
+                    service: "Billing",
+                    name: "Spend this cycle (" + name + ")",
+                    limit: e.num("effectiveSpendLimit"),
+                    used: e.num("currentCycleUsage"),
+                    unit: "USD",
+                    adjustable: true
+                })
+            }
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        if typeId != "environment" {
+            return ClientReply.Err("Modal plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        }
+        return ClientReply.Ok(Json {
+            fields: [
+                Json {
+                    key: "name",
+                    label: "Name",
+                    kind: "text",
+                    required: true,
+                    placeholder: "staging",
+                    description: "Letters, numbers, dashes and underscores."
+                },
+                Json {
+                    key: "webhookSuffix",
+                    label: "Web Endpoint Suffix",
+                    kind: "text",
+                    required: false,
+                    description: "Optional. Added to the URLs of this environment's web endpoints; Modal picks one when left empty."
+                },
+                Json {
+                    key: "maxConcurrentTasks",
+                    label: "Max Concurrent Containers",
+                    kind: "number",
+                    required: false,
+                    description: "Optional cap on containers running at once."
+                },
+                Json {
+                    key: "maxConcurrentGpus",
+                    label: "Max Concurrent GPUs",
+                    kind: "number",
+                    required: false,
+                    description: "Optional cap on GPUs in use at once."
+                }
+            ]
+        })
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        if typeId != "environment" {
+            return ClientReply.Err("Modal plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        }
+        name := trim(fields.text("name"))
+        if name == "" { return ClientReply.Err("An environment needs a name.", 0) }
+        pRes := limitsPatch(fields)
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+        cRes := createEnvironment(ctx, httpService, name)
+        if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+        patch := pRes.get("value")
+        if patch.keys().length > 0 {
+            uRes := updateEnvironment(ctx, httpService, name, patch)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+        }
+        fRes := findEnvironmentAfterSave(accountId, name)
+        if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), 0) }
+        return ClientReply.Ok(fRes.get("value"))
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        if typeId != "environment" {
+            return ClientReply.Err("Modal plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+        }
+        curRes := findListed("environment", resourceId, accountId)
+        if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+        curFields := curRes.get("value").get("fields")
+        currentName := curFields.text("name")
+        for key in ["maxConcurrentTasks", "maxConcurrentGpus"] {
+            if fields.get(key).exists() && trim(fields.text(key)) == "" && curFields.get(key).present() {
+                return ClientReply.Err("Modal's API cannot remove a concurrency cap once set. Enter a higher limit instead, or remove the cap in the Modal dashboard.", 0)
+            }
+        }
+        pRes := limitsPatch(fields)
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+        var patch = pRes.get("value")
+        newName := trim(fields.text("name"))
+        if fields.get("name").exists() && newName != "" && newName != currentName {
+            patch = patch.set("name", jsonValue(newName))
+        }
+        if patch.keys().length > 0 {
+            uRes := updateEnvironment(ctx, httpService, currentName, patch)
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+        }
+        targetName := patch.text("name") != "" ? patch.text("name") : currentName
+        fRes := findEnvironmentAfterSave(accountId, targetName)
+        if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), 0) }
+        return ClientReply.Ok(fRes.get("value"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        if typeId == "environment" {
+            eRes := findListed("environment", resourceId, accountId)
+            if !eRes.flag("ok") { return ClientReply.Err(eRes.text("error"), 0) }
+            dRes := deleteEnvironment(ctx, httpService, eRes.get("value").get("fields").text("name"))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+            invalidate()
+            return ClientReply.Void
+        }
+        if includes(["volume", "secret", "dict", "queue"], typeId) {
+            dRes := deleteObject(ctx, httpService, typeId, externalIdOf(resourceId))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+            invalidate()
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Modal plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        extId := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+        if typeId == "app" && actionId == "stop" {
+            sRes := stopApp(ctx, httpService, extId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            invalidate()
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Modal plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 && args[1].present() ? args[1].asText() : ""
+        res := modalCiPreflight(ctx, httpService, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("value"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := modalCiStart(ctx, httpService, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("value"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := modalCiStatus(ctx, httpService, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("value"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := modalCiTeardown(ctx, httpService, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := modalCiListTagged(ctx, httpService, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("value"))
+    })
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        resolveOutput: resolveOutputFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchCostData: fetchCostDataFn,
+        fetchQuotas: fetchQuotasFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        invokeAction: invokeActionFn,
+        renderDetail: (resource: Json) => ClientReply.Ok(renderModalDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderModalSidebar(resource),
+        capabilities
+    }
+}

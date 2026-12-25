@@ -1,0 +1,115 @@
+import { compareText, includes, dict, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs } from "std/math"
+import { substring } from "std/str"
+import { testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { CostView, readAllocation, wholeOrg } from "./cost_rows"
+import { adjustmentsFrom } from "./adjust"
+import { prepareRule, readRules } from "./billing_rules"
+import { Outcome, broken, done, refused } from "./found"
+import { billedBy, claimsFor } from "./invoice_figures"
+import { findCustomer } from "./managed_accounts"
+import { accountNames, lastMonth, readScope } from "./managed_scope"
+import { addTo, appliesTo, lineRules, priceLines, pricingProblem, pricingTags, round6, tidyPricing } from "./msp_pricing"
+import { namedLines, pricingLines } from "./pricing_lines"
+import { dayPlus } from "./ranges"
+
+// What a rule, or a customer's pricing, would change if it had applied to a
+// month that is already over.
+
+func byCurrency(lines: Json[], costs: number[]) Json {
+    var out = Json {}
+    for i, line := range lines { out = addTo(out, line.text("currency"), costs[i]) }
+    return out
+}
+
+func changesIn(lines: Json[], before: number[], after: number[]) Json[] {
+    groups := dict<Json>()
+    for i, line := range lines {
+        if abs(after[i] - before[i]) < 0.0000005 { continue }
+        key := line.text("pluginId") + "\u0000" + line.text("service") + "\u0000" + line.text("accountId") + "\u0000" + line.text("chargeType") + "\u0000" + line.text("currency")
+        sum := groups.getOr(key, Json { pluginId: line.text("pluginId"), service: line.text("service"), accountName: line.text("accountName"), chargeType: line.text("chargeType"), currency: line.text("currency") })
+        groups.put(key, sum.merge(Json { collected: sum.num("collected") + line.num("collected"), before: sum.num("before") + before[i], after: sum.num("after") + after[i] }))
+    }
+    var out: Json[] = []
+    for g in groups.values() { out.push(g.merge(Json { collected: round6(g.num("collected")), before: round6(g.num("before")), after: round6(g.num("after")) })) }
+    var top: Json[] = []
+    moved := (g: Json) => abs(g.num("after") - g.num("before"))
+    for i, g := range sorted(out, (a: Json, b: Json) => moved(b) - moved(a)) { if i < 25 { top.push(g) } }
+    return top
+}
+
+// `view` is what the caller may see. A customer's preview reads everything.
+export func previewPricing(services: ApiServices, orgId: string, view: CostView, body: Json) Outcome {
+    db := services.db
+    month := body.text("month") != "" ? body.text("month") : substring(lastMonth(currentMillis(services))[0], 0, 7)
+    if !testPattern("^[0-9]{4}-(0[1-9]|1[0-2])$", "", month) { return refused(400, "month must be YYYY-MM.") }
+    first := month + "-01"
+    last := dayPlus(substring(dayPlus(first, 31), 0, 7) + "-01", -1)
+
+    customerId := body.text("managedAccountId")
+    found := customerId != "" ? findCustomer(db, orgId, customerId) : done(Json {})
+    if found.problem != "" { return found.status == 404 ? refused(400, "That managed account was not found.") : found }
+    customer := found.value
+    saved := tidyPricing(customer.get("pricing"))
+    pricing := body.get("pricing").present() ? tidyPricing(body.get("pricing")) : saved
+    if pricingProblem(pricing) != "" { return refused(400, pricingProblem(pricing)) }
+
+    read := readRules(db, orgId)
+    if read.problem != "" { return broken("Billing rules", read.problem) }
+    ruled := customerId == "" || customer.flag("applyBillingRules")
+    var rules: Json[] = []
+    if ruled { for rule in read.rows { rules.push(rule) } }
+
+    ruleId := body.text("ruleId")
+    var existing = Json {}
+    for rule in read.rows { if ruleId != "" && rule.text("id") == ruleId { existing = rule } }
+    var candidate = Json {}
+    if body.get("rule").present() {
+        prepared := prepareRule(body.get("rule"))
+        if prepared.more.get("issues").present() { return Outcome { value: Json {}, status: 400, problem: "Invalid preview request", more: Json { issues: [Json { path: ["rule", "match", "tagValue"], message: "tagValue requires tagKey" }] } } }
+        if prepared.problem != "" { return prepared }
+        candidate = prepared.value.merge(Json { id: ruled && existing.text("id") != "" ? existing.text("id") : "candidate", enabled: true, createdAt: ruled && existing.text("id") != "" ? existing.get("createdAt") : jsonValue(isoFromMillis(currentMillis(services))) })
+    } else if ruleId != "" {
+        if existing.text("id") == "" { return refused(400, "That billing rule was not found.") }
+        candidate = existing.set("enabled", jsonValue(true))
+    }
+    var without: Json[] = []
+    var others: Json[] = []
+    for rule in lineRules(rules, customerId, customerId == "") {
+        if ruleId == "" || rule.text("id") != ruleId { without.push(rule) }
+        if candidate.text("id") == "" || rule.text("id") != candidate.text("id") { others.push(rule) }
+    }
+    if candidate.text("id") != "" && (customerId == "" || appliesTo(candidate, customerId)) { others.push(candidate) }
+    others = sorted(others, (a: Json, b: Json) => {
+        earlier := a.num("priority") - b.num("priority")
+        older := compareText(a.text("createdAt"), b.text("createdAt"))
+        return earlier != 0 ? earlier : (older != 0 ? older : compareText(a.text("id"), b.text("id")))
+    })
+
+    scope := readScope(db, orgId)
+    allocation := readAllocation(db, orgId)
+    if scope.problem + allocation.problem != "" { return broken("Pricing preview", scope.problem + allocation.problem) }
+    mine := billedBy(scope, customer)
+    var none: Json[] = []
+    var tags = pricingTags(without)
+    for tag in pricingTags(others) { if !includes(tags, tag) { tags.push(tag) } }
+    lines := customerId != ""
+        ? pricingLines(wholeOrg(db, orgId), claimsFor(allocation.rows, mine), adjustmentsFrom(rules), first, last, customer.text("costBasis"), tags, mine.buckets, false)
+        : pricingLines(view, none, adjustmentsFrom(none), first, last, "amortized", tags, [], true)
+    if lines.problem != "" { return broken("Pricing preview", lines.problem) }
+    named := namedLines(lines.rows, accountNames(scope))
+    before := priceLines(named, saved, without, customer.text("name"))
+    after := priceLines(named, pricing, others, customer.text("name"))
+    var collected: number[] = []
+    for line in named { collected.push(line.num("collected")) }
+    return done(Json {
+        month, "from": first, to: last, managedAccountId: customerId != "" ? jsonValue(customerId) : jsonValue(null),
+        collected: byCurrency(named, collected), before: byCurrency(named, before.lineCosts), after: byCurrency(named, after.lineCosts),
+        effects: after.effects, coverage: after.coverage, warnings: after.warnings, expressionFailures: after.failures,
+        changes: changesIn(named, before.lineCosts, after.lineCosts), lineCount: named.length
+    })
+}

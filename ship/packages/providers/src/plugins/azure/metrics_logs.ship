@@ -1,0 +1,760 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { contains, endsWith, indexOf, join, len, replace, split, startsWith, substring, toLower, trim } from "std/str"
+import { finite, max, min } from "std/math"
+import { isoFromMillis, now, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import { armBase, azureArmSpecs, azureRequest } from "./http"
+import { isAzureLogType } from "./renderers"
+
+// ─── Azure Monitor Metrics (metrics.ts) ─────────────────────────────────────
+
+func mDesc(name: string, label: string, agg: string) Json {
+    return Json { name, label, agg }
+}
+
+func metricDescriptorsFor(resourceTypeId: string) Json[] {
+    if resourceTypeId == "azure-vm" {
+        return [
+            mDesc("Percentage CPU", "CPU", ""),
+            mDesc("Available Memory Bytes", "Available memory", ""),
+            mDesc("Available Memory Percentage", "Available memory %", ""),
+            mDesc("CPU Credits Remaining", "CPU credits remaining", ""),
+            mDesc("Disk Read Bytes", "Disk read", "Total"),
+            mDesc("Disk Write Bytes", "Disk write", "Total"),
+            mDesc("Disk Read Operations/Sec", "Disk read ops/sec", ""),
+            mDesc("Disk Write Operations/Sec", "Disk write ops/sec", ""),
+            mDesc("OS Disk IOPS Consumed Percentage", "OS disk IOPS consumed", ""),
+            mDesc("OS Disk Bandwidth Consumed Percentage", "OS disk bandwidth consumed", ""),
+            mDesc("OS Disk Latency", "OS disk latency", ""),
+            mDesc("Data Disk Latency", "Data disk latency", ""),
+            mDesc("VM Cached IOPS Consumed Percentage", "Cached IOPS consumed", ""),
+            mDesc("VM Uncached IOPS Consumed Percentage", "Uncached IOPS consumed", ""),
+            mDesc("Network In Total", "Network in", "Total"),
+            mDesc("Network Out Total", "Network out", "Total"),
+            mDesc("Inbound Flows", "Inbound flows", ""),
+            mDesc("Outbound Flows", "Outbound flows", ""),
+            mDesc("VmAvailabilityMetric", "Availability", "")
+        ]
+    }
+    if resourceTypeId == "azure-disk" {
+        return [
+            mDesc("Composite Disk Read Bytes/sec", "Read bytes/sec", ""),
+            mDesc("Composite Disk Write Bytes/sec", "Write bytes/sec", ""),
+            mDesc("Composite Disk Read Operations/sec", "Read ops/sec", ""),
+            mDesc("Composite Disk Write Operations/sec", "Write ops/sec", ""),
+            mDesc("DiskPaidBurstIOPS", "Paid burst IOPS", "")
+        ]
+    }
+    if resourceTypeId == "azure-aks-cluster" {
+        return [
+            mDesc("node_cpu_usage_percentage", "Node CPU", ""),
+            mDesc("node_memory_working_set_percentage", "Node memory", ""),
+            mDesc("node_disk_usage_percentage", "Node disk", "Maximum"),
+            mDesc("node_network_in_bytes", "Node network in", ""),
+            mDesc("node_network_out_bytes", "Node network out", ""),
+            mDesc("kube_pod_status_ready", "Ready pods", "Total"),
+            mDesc("kube_node_status_condition", "Node conditions", "Total"),
+            mDesc("cluster_autoscaler_unschedulable_pods_count", "Unschedulable pods", ""),
+            mDesc("apiserver_cpu_usage_percentage", "API server CPU", "Maximum"),
+            mDesc("apiserver_memory_usage_percentage", "API server memory", "Maximum"),
+            mDesc("apiserver_current_inflight_requests", "API server inflight requests", ""),
+            mDesc("etcd_database_usage_percentage", "etcd database usage", "Maximum")
+        ]
+    }
+    if resourceTypeId == "azure-sql-database" {
+        return [
+            mDesc("cpu_percent", "CPU", ""),
+            mDesc("dtu_consumption_percent", "DTU", ""),
+            mDesc("app_cpu_percent", "App CPU", ""),
+            mDesc("app_memory_percent", "App memory", ""),
+            mDesc("physical_data_read_percent", "Data IO", ""),
+            mDesc("log_write_percent", "Log IO", ""),
+            mDesc("storage_percent", "Storage", ""),
+            mDesc("workers_percent", "Workers", ""),
+            mDesc("sessions_percent", "Sessions", ""),
+            mDesc("connection_successful", "Successful connections", "Total"),
+            mDesc("connection_failed", "Failed connections", "Total"),
+            mDesc("blocked_by_firewall", "Blocked by firewall", "Total"),
+            mDesc("deadlock", "Deadlocks", "Total"),
+            mDesc("availability", "Availability", "")
+        ]
+    }
+    if resourceTypeId == "azure-cosmos-db" {
+        return [
+            mDesc("TotalRequests", "Requests", "Count"),
+            mDesc("TotalRequestUnits", "Request units", "Total"),
+            mDesc("NormalizedRUConsumption", "Normalized RU consumption", "Maximum"),
+            mDesc("ThrottledRequestPercentage", "Throttled requests", ""),
+            mDesc("ServerSideLatency", "Server-side latency", ""),
+            mDesc("ServiceAvailability", "Availability", ""),
+            mDesc("ProvisionedThroughput", "Provisioned throughput", "Maximum"),
+            mDesc("AutoscaledRU", "Autoscaled RU", "Maximum"),
+            mDesc("DataUsage", "Data usage", ""),
+            mDesc("IndexUsage", "Index usage", ""),
+            mDesc("DocumentCount", "Documents", "")
+        ]
+    }
+    if resourceTypeId == "azure-storage-account" {
+        return [
+            mDesc("UsedCapacity", "Used capacity", ""),
+            mDesc("Transactions", "Transactions", "Total"),
+            mDesc("Ingress", "Ingress", "Total"),
+            mDesc("Egress", "Egress", "Total"),
+            mDesc("SuccessE2ELatency", "E2E latency", ""),
+            mDesc("SuccessServerLatency", "Server latency", ""),
+            mDesc("Availability", "Availability", "")
+        ]
+    }
+    if resourceTypeId == "azure-function-app" {
+        return [
+            mDesc("FunctionExecutionCount", "Executions", "Total"),
+            mDesc("FunctionExecutionUnits", "Execution units", "Total"),
+            mDesc("OnDemandFunctionExecutionCount", "On-demand executions", "Total"),
+            mDesc("AlwaysReadyFunctionExecutionCount", "Always-ready executions", "Total"),
+            mDesc("CpuTime", "CPU time", "Total"),
+            mDesc("Requests", "Requests", "Total"),
+            mDesc("Http4xx", "HTTP 4xx", "Total"),
+            mDesc("Http5xx", "HTTP 5xx", "Total"),
+            mDesc("HttpResponseTime", "Response time", ""),
+            mDesc("AverageMemoryWorkingSet", "Memory working set", ""),
+            mDesc("InstanceCount", "Instances", "")
+        ]
+    }
+    if resourceTypeId == "azure-app-service" {
+        return [
+            mDesc("CpuTime", "CPU time", "Total"),
+            mDesc("Requests", "Requests", "Total"),
+            mDesc("HttpResponseTime", "Response time", ""),
+            mDesc("AverageMemoryWorkingSet", "Memory working set", ""),
+            mDesc("Http2xx", "HTTP 2xx", "Total"),
+            mDesc("Http4xx", "HTTP 4xx", "Total"),
+            mDesc("Http5xx", "HTTP 5xx", "Total"),
+            mDesc("BytesReceived", "Data in", "Total"),
+            mDesc("BytesSent", "Data out", "Total"),
+            mDesc("HealthCheckStatus", "Health check status", ""),
+            mDesc("RequestsInApplicationQueue", "Requests in queue", ""),
+            mDesc("AppConnections", "Connections", ""),
+            mDesc("InstanceCount", "Instances", ""),
+            mDesc("FileSystemUsage", "File system usage", "")
+        ]
+    }
+    if resourceTypeId == "azure-app-service-plan" {
+        return [
+            mDesc("CpuPercentage", "CPU", ""),
+            mDesc("MemoryPercentage", "Memory", ""),
+            mDesc("DiskQueueLength", "Disk queue length", ""),
+            mDesc("HttpQueueLength", "HTTP queue length", ""),
+            mDesc("BytesReceived", "Data in", "Total"),
+            mDesc("BytesSent", "Data out", "Total"),
+            mDesc("TcpEstablished", "TCP established", ""),
+            mDesc("SocketOutboundAll", "Outbound sockets", "")
+        ]
+    }
+    if resourceTypeId == "azure-container-instance" {
+        return [
+            mDesc("CpuUsage", "CPU", ""),
+            mDesc("MemoryUsage", "Memory", ""),
+            mDesc("NetworkBytesReceivedPerSecond", "Network received", ""),
+            mDesc("NetworkBytesTransmittedPerSecond", "Network transmitted", "")
+        ]
+    }
+    if resourceTypeId == "azure-key-vault" {
+        return [
+            mDesc("ServiceApiHit", "API hits", "Count"),
+            mDesc("ServiceApiResult", "API results", "Count"),
+            mDesc("ServiceApiLatency", "API latency", ""),
+            mDesc("Availability", "Availability", ""),
+            mDesc("SaturationShoebox", "Saturation", "")
+        ]
+    }
+    if resourceTypeId == "azure-redis-cache" {
+        return [
+            mDesc("percentProcessorTime", "CPU", ""),
+            mDesc("serverLoad", "Server load", ""),
+            mDesc("usedmemorypercentage", "Used memory %", "Maximum"),
+            mDesc("usedmemory", "Used memory", ""),
+            mDesc("operationsPerSecond", "Operations/sec", "Maximum"),
+            mDesc("cachehits", "Cache hits", "Total"),
+            mDesc("cachemisses", "Cache misses", "Total"),
+            mDesc("cachemissrate", "Cache miss rate", ""),
+            mDesc("cacheLatency", "Latency", ""),
+            mDesc("cacheRead", "Cache read", "Maximum"),
+            mDesc("cacheWrite", "Cache write", "Maximum"),
+            mDesc("connectedclients", "Connected clients", "Maximum"),
+            mDesc("evictedkeys", "Evicted keys", "Total"),
+            mDesc("totalkeys", "Total keys", "Maximum"),
+            mDesc("errors", "Errors", "Maximum")
+        ]
+    }
+    if resourceTypeId == "azure-service-bus" {
+        return [
+            mDesc("IncomingMessages", "Incoming messages", "Total"),
+            mDesc("OutgoingMessages", "Outgoing messages", "Total"),
+            mDesc("ActiveMessages", "Active messages", ""),
+            mDesc("DeadletteredMessages", "Dead-lettered messages", ""),
+            mDesc("ScheduledMessages", "Scheduled messages", ""),
+            mDesc("IncomingRequests", "Requests", "Total"),
+            mDesc("ServerErrors", "Server errors", "Total"),
+            mDesc("UserErrors", "User errors", "Total"),
+            mDesc("ThrottledRequests", "Throttled requests", "Total"),
+            mDesc("ActiveConnections", "Connections", "Total"),
+            mDesc("ServerSendLatency", "Send latency", ""),
+            mDesc("NamespaceCpuUsage", "Namespace CPU", "Maximum"),
+            mDesc("NamespaceMemoryUsage", "Namespace memory", "Maximum"),
+            mDesc("Size", "Size", "")
+        ]
+    }
+    if resourceTypeId == "azure-event-hub" {
+        return [
+            mDesc("IncomingMessages", "Incoming messages", "Total"),
+            mDesc("OutgoingMessages", "Outgoing messages", "Total"),
+            mDesc("IncomingBytes", "Incoming bytes", "Total"),
+            mDesc("OutgoingBytes", "Outgoing bytes", "Total"),
+            mDesc("IncomingRequests", "Requests", "Total"),
+            mDesc("ServerErrors", "Server errors", "Total"),
+            mDesc("UserErrors", "User errors", "Total"),
+            mDesc("ThrottledRequests", "Throttled requests", "Total"),
+            mDesc("QuotaExceededErrors", "Quota exceeded errors", "Total"),
+            mDesc("ActiveConnections", "Connections", ""),
+            mDesc("CapturedBytes", "Captured bytes", "Total"),
+            mDesc("CaptureBacklog", "Capture backlog", "Total"),
+            mDesc("NamespaceCpuUsage", "Namespace CPU", "Maximum"),
+            mDesc("Size", "Size", "")
+        ]
+    }
+    if resourceTypeId == "azure-container-registry" {
+        return [
+            mDesc("StorageUsed", "Storage used", ""),
+            mDesc("TotalPullCount", "Pulls", "Total"),
+            mDesc("SuccessfulPullCount", "Successful pulls", "Total"),
+            mDesc("TotalPushCount", "Pushes", "Total"),
+            mDesc("SuccessfulPushCount", "Successful pushes", "Total"),
+            mDesc("DataTransfer", "Data transfer", "Total"),
+            mDesc("Transactions", "Transactions", "Total"),
+            mDesc("RunDuration", "Task run duration", "Total")
+        ]
+    }
+    if resourceTypeId == "azure-load-balancer" {
+        return [
+            mDesc("DipAvailability", "Backend availability", ""),
+            mDesc("VipAvailability", "Frontend availability", ""),
+            mDesc("ByteCount", "Bytes", "Total"),
+            mDesc("PacketCount", "Packets", "Total"),
+            mDesc("SYNCount", "SYN count", "Total"),
+            mDesc("SnatConnectionCount", "SNAT connections", "Total"),
+            mDesc("AllocatedSnatPorts", "Allocated SNAT ports", ""),
+            mDesc("UsedSnatPorts", "Used SNAT ports", "")
+        ]
+    }
+    if resourceTypeId == "azure-app-gateway" {
+        return [
+            mDesc("Throughput", "Throughput", ""),
+            mDesc("TotalRequests", "Requests", "Total"),
+            mDesc("FailedRequests", "Failed requests", "Total"),
+            mDesc("CurrentConnections", "Connections", "Total"),
+            mDesc("HealthyHostCount", "Healthy hosts", ""),
+            mDesc("UnhealthyHostCount", "Unhealthy hosts", ""),
+            mDesc("ApplicationGatewayTotalTime", "Total time", ""),
+            mDesc("BackendLastByteResponseTime", "Backend response time", ""),
+            mDesc("ClientRtt", "Client RTT", ""),
+            mDesc("BytesReceived", "Data in", "Total"),
+            mDesc("BytesSent", "Data out", "Total"),
+            mDesc("CapacityUnits", "Capacity units", ""),
+            mDesc("ComputeUnits", "Compute units", ""),
+            mDesc("CpuUtilization", "CPU", "")
+        ]
+    }
+    if resourceTypeId == "azure-front-door" {
+        return [
+            mDesc("RequestCount", "Requests", "Total"),
+            mDesc("OriginRequestCount", "Origin requests", "Total"),
+            mDesc("TotalLatency", "Total latency", ""),
+            mDesc("OriginLatency", "Origin latency", ""),
+            mDesc("Percentage4XX", "4XX", ""),
+            mDesc("Percentage5XX", "5XX", ""),
+            mDesc("OriginHealthPercentage", "Origin health", ""),
+            mDesc("ByteHitRatio", "Byte hit ratio", ""),
+            mDesc("RequestSize", "Data in", "Total"),
+            mDesc("ResponseSize", "Data out", "Total"),
+            mDesc("WebApplicationFirewallRequestCount", "WAF requests", "Total")
+        ]
+    }
+    if resourceTypeId == "azure-nat-gateway" {
+        return [
+            mDesc("DatapathAvailability", "Datapath availability", ""),
+            mDesc("SNATConnectionCount", "SNAT connections", "Total"),
+            mDesc("TotalConnectionCount", "Connections", "Total"),
+            mDesc("ByteCount", "Bytes", "Total"),
+            mDesc("PacketCount", "Packets", "Total"),
+            mDesc("PacketDropCount", "Dropped packets", "Total")
+        ]
+    }
+    if resourceTypeId == "azure-public-ip" {
+        return [
+            mDesc("ByteCount", "Bytes", "Total"),
+            mDesc("PacketCount", "Packets", "Total"),
+            mDesc("SYNCount", "SYN count", "Total"),
+            mDesc("VipAvailability", "Availability", ""),
+            mDesc("IfUnderDDoSAttack", "Under DDoS attack", "Maximum"),
+            mDesc("PacketsDroppedDDoS", "Packets dropped (DDoS)", "Maximum")
+        ]
+    }
+    if resourceTypeId == "azure-postgres-flexible" {
+        return [
+            mDesc("cpu_percent", "CPU", ""),
+            mDesc("memory_percent", "Memory", ""),
+            mDesc("storage_percent", "Storage", ""),
+            mDesc("storage_used", "Storage used", ""),
+            mDesc("active_connections", "Active connections", ""),
+            mDesc("connections_failed", "Failed connections", "Total"),
+            mDesc("iops", "IOPS", ""),
+            mDesc("read_iops", "Read IOPS", ""),
+            mDesc("write_iops", "Write IOPS", ""),
+            mDesc("disk_iops_consumed_percentage", "Disk IOPS consumed", ""),
+            mDesc("disk_queue_depth", "Disk queue depth", ""),
+            mDesc("network_bytes_ingress", "Network in", "Total"),
+            mDesc("network_bytes_egress", "Network out", "Total"),
+            mDesc("cpu_credits_remaining", "CPU credits remaining", ""),
+            mDesc("physical_replication_delay_in_seconds", "Replication lag", "Maximum"),
+            mDesc("maximum_used_transactionIDs", "Max used transaction IDs", ""),
+            mDesc("backup_storage_used", "Backup storage", "")
+        ]
+    }
+    if resourceTypeId == "azure-mysql-flexible" {
+        return [
+            mDesc("cpu_percent", "CPU", ""),
+            mDesc("memory_percent", "Memory", ""),
+            mDesc("storage_percent", "Storage", ""),
+            mDesc("storage_used", "Storage used", ""),
+            mDesc("active_connections", "Active connections", ""),
+            mDesc("aborted_connections", "Aborted connections", "Total"),
+            mDesc("io_consumption_percent", "IO consumption", ""),
+            mDesc("Queries", "Queries", "Total"),
+            mDesc("Slow_queries", "Slow queries", "Total"),
+            mDesc("network_bytes_ingress", "Network in", "Total"),
+            mDesc("network_bytes_egress", "Network out", "Total"),
+            mDesc("replication_lag", "Replication lag", "Maximum"),
+            mDesc("cpu_credits_remaining", "CPU credits remaining", ""),
+            mDesc("backup_storage_used", "Backup storage", "")
+        ]
+    }
+    if resourceTypeId == "azure-firewall" {
+        return [
+            mDesc("FirewallHealth", "Health", ""),
+            mDesc("Throughput", "Throughput", ""),
+            mDesc("ApplicationRuleHit", "Application rule hits", "Total"),
+            mDesc("NetworkRuleHit", "Network rule hits", "Total"),
+            mDesc("DataProcessed", "Data processed", "Total"),
+            mDesc("SNATPortUtilization", "SNAT port utilization", "Maximum"),
+            mDesc("FirewallLatencyPng", "Latency probe", ""),
+            mDesc("ObservedCapacity", "Observed capacity units", "")
+        ]
+    }
+    if resourceTypeId == "azure-dns-zone" {
+        return [
+            mDesc("QueryVolume", "Query volume", "Total"),
+            mDesc("RecordSetCount", "Record sets", "Maximum"),
+            mDesc("RecordSetCapacityUtilization", "Record-set capacity", "Maximum")
+        ]
+    }
+    if resourceTypeId == "azure-private-dns-zone" {
+        return [
+            mDesc("QueryVolume", "Query volume", "Total"),
+            mDesc("RecordSetCount", "Record sets", "Maximum"),
+            mDesc("RecordSetCapacityUtilization", "Record-set capacity", "Maximum"),
+            mDesc("VirtualNetworkLinkCount", "VNet links", "Maximum"),
+            mDesc("VirtualNetworkLinkCapacityUtilization", "VNet-link capacity", "Maximum")
+        ]
+    }
+    if resourceTypeId == "azure-log-analytics" {
+        return [
+            mDesc("Ingestion Volume", "Ingestion volume", "Total"),
+            mDesc("Ingestion Time", "Ingestion latency", ""),
+            mDesc("Query Count", "Queries", "Count"),
+            mDesc("Query Failure Count", "Failed queries", "Count"),
+            mDesc("AvailabilityRate_Query", "Query availability", "")
+        ]
+    }
+    if resourceTypeId == "azure-container-app" {
+        return [
+            mDesc("CpuPercentage", "CPU", ""),
+            mDesc("MemoryPercentage", "Memory", ""),
+            mDesc("UsageNanoCores", "CPU usage", ""),
+            mDesc("WorkingSetBytes", "Memory working set", ""),
+            mDesc("Requests", "Requests", "Total"),
+            mDesc("ResponseTime", "Response time", ""),
+            mDesc("Replicas", "Replicas", "Maximum"),
+            mDesc("RestartCount", "Restarts", "Maximum"),
+            mDesc("RxBytes", "Network in", "Total"),
+            mDesc("TxBytes", "Network out", "Total"),
+            mDesc("ResiliencyRequestRetries", "Resiliency retries", "Total"),
+            mDesc("ResiliencyRequestTimeouts", "Resiliency timeouts", "Total"),
+            mDesc("GpuUtilizationPercentage", "GPU", ""),
+            mDesc("JvmMemoryTotalUsed", "JVM memory used", ""),
+            mDesc("JvmGcCount", "JVM GC count", "Total")
+        ]
+    }
+    if resourceTypeId == "azure-container-app-environment" {
+        return [
+            mDesc("NodeCount", "Workload profile nodes", "Maximum"),
+            mDesc("IngressCpuPercentage", "Ingress CPU", ""),
+            mDesc("IngressMemoryPercentage", "Ingress memory", ""),
+            mDesc("IngressUsageBytes", "Ingress memory used", "")
+        ]
+    }
+    if resourceTypeId == "azure-container-app-job" {
+        return [
+            mDesc("Executions", "Executions", "Total"),
+            mDesc("UsageNanoCores", "CPU usage", ""),
+            mDesc("UsageBytes", "Memory used", ""),
+            mDesc("RequestedCores", "Requested cores", ""),
+            mDesc("RequestedBytes", "Requested memory", ""),
+            mDesc("RestartCount", "Restarts", "Maximum"),
+            mDesc("RxBytes", "Network in", "Total"),
+            mDesc("TxBytes", "Network out", "Total")
+        ]
+    }
+    if resourceTypeId == "azure-managed-redis" {
+        return [
+            mDesc("percentProcessorTime", "CPU", ""),
+            mDesc("serverLoad", "Server load", ""),
+            mDesc("usedmemorypercentage", "Used memory %", "Maximum"),
+            mDesc("usedmemory", "Used memory", ""),
+            mDesc("operationsPerSecond", "Operations/sec", ""),
+            mDesc("cachehits", "Cache hits", ""),
+            mDesc("cachemisses", "Cache misses", ""),
+            mDesc("cacheLatency", "Latency", ""),
+            mDesc("connectedclients", "Connected clients", ""),
+            mDesc("evictedkeys", "Evicted keys", ""),
+            mDesc("totalkeys", "Total keys", "")
+        ]
+    }
+    if resourceTypeId == "azure-ai-services" {
+        return [
+            mDesc("AzureOpenAIRequests", "Requests", ""),
+            mDesc("ProcessedPromptTokens", "Prompt tokens", ""),
+            mDesc("GeneratedTokens", "Completion tokens", ""),
+            mDesc("TokenTransaction", "Total tokens", ""),
+            mDesc("AzureOpenAITimeToResponse", "Time to response", ""),
+            mDesc("AzureOpenAIAvailabilityRate", "Availability", ""),
+            mDesc("AzureOpenAIProvisionedManagedUtilizationV2", "Provisioned utilization", ""),
+            mDesc("ModelRequests", "Model requests", ""),
+            mDesc("InputTokens", "Input tokens", ""),
+            mDesc("OutputTokens", "Output tokens", ""),
+            mDesc("TotalCalls", "Calls", ""),
+            mDesc("TotalErrors", "Errors", ""),
+            mDesc("Latency", "Latency", "")
+        ]
+    }
+    return []
+}
+
+export func metricInterval(windowMs: number) string {
+    hours := windowMs / 3600000
+    if hours <= 6 { return "PT5M" }
+    if hours <= 24 { return "PT15M" }
+    if hours <= 72 { return "PT30M" }
+    if hours <= 168 { return "PT1H" }
+    return "PT6H"
+}
+
+export func normalizeAzureUnit(raw: string) Json {
+    k := toLower(raw)
+    if k == "bytes" { return Json { unit: "bytes", scale: 1 } }
+    if k == "bytespersecond" { return Json { unit: "bytes/s", scale: 1 } }
+    if k == "bitspersecond" { return Json { unit: "bytes/s", scale: 0.125 } }
+    if k == "percent" { return Json { unit: "%", scale: 1 } }
+    if k == "milliseconds" { return Json { unit: "ms", scale: 1 } }
+    if k == "seconds" { return Json { unit: "s", scale: 1 } }
+    if k == "count" { return Json { unit: "", scale: 1 } }
+    if k == "countpersecond" { return Json { unit: "/s", scale: 1 } }
+    if k == "nanocores" { return Json { unit: " cores", scale: 0.000000001 } }
+    if k == "millicores" { return Json { unit: " cores", scale: 0.001 } }
+    if k == "cores" { return Json { unit: " cores", scale: 1 } }
+    if k == "unspecified" { return Json { unit: "", scale: 1 } }
+    return Json { unit: raw, scale: 1 }
+}
+
+func buildMetricArmId(subscriptionId: string, resourceTypeId: string, resource: Json) string {
+    outId := resource.get("resolvedOutputs").text("resourceId")
+    if startsWith(outId, "/subscriptions/") { return outId }
+    ext := trim(resource.text("externalId"))
+    if startsWith(ext, "/subscriptions/") { return ext }
+    if resourceTypeId == "azure-sql-database" {
+        parts := split(ext, "/")
+        if parts.length < 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" { return "" }
+        return "/subscriptions/" + subscriptionId + "/resourceGroups/" + encodeUrlComponent(parts[0]) +
+            "/providers/Microsoft.Sql/servers/" + encodeUrlComponent(parts[1]) +
+            "/databases/" + encodeUrlComponent(parts[2])
+    }
+    spec := azureArmSpecs().get(resourceTypeId)
+    if spec.kind() != "object" || spec.text("provider") == "" { return "" }
+    fields := resource.get("fields")
+    extParts := split(ext, "/")
+    rg := fields.text("resourceGroup") != "" ? fields.text("resourceGroup") : (extParts.length > 0 ? extParts[0] : "")
+    name := fields.text("name") != "" ? fields.text("name") : (extParts.length > 0 ? extParts[extParts.length - 1] : "")
+    if rg == "" || name == "" { return "" }
+    return "/subscriptions/" + subscriptionId + "/resourceGroups/" + encodeUrlComponent(rg) +
+        "/providers/" + spec.text("provider") + "/" + encodeUrlComponent(name)
+}
+
+func firstPointValue(pt: Json, agg: string) Json {
+    if agg != "" {
+        v := pt.get(toLower(agg))
+        if v.kind() == "number" && finite(v.asNum()) { return v }
+        return jsonValue(null)
+    }
+    for k in ["average", "total", "maximum", "minimum", "count"] {
+        v := pt.get(k)
+        if v.kind() == "number" && finite(v.asNum()) { return v }
+    }
+    return jsonValue(null)
+}
+
+export func fetchAzureMetricSeries(
+    armGetFn: (url: string) => Json,
+    subscriptionId: string,
+    resourceTypeId: string,
+    resource: Json,
+    timeRange: Json
+) Json[] {
+    descriptors := metricDescriptorsFor(resourceTypeId)
+    azureResId := buildMetricArmId(subscriptionId, resourceTypeId, resource)
+    if descriptors.length == 0 || azureResId == "" { return [] }
+
+    nowMs := now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - 3600000
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+    timespan := isoFromMillis(startMs) + "/" + isoFromMillis(endMs)
+    interval := metricInterval(endMs - startMs)
+
+    var out: Json[] = []
+    for desc in descriptors {
+        agg := desc.text("agg")
+        aggQuery := agg != "" ? agg : "Average,Total,Maximum,Minimum,Count"
+        url := armBase() + azureResId + "/providers/Microsoft.Insights/metrics?api-version=2018-01-01" +
+            "&metricnames=" + encodeUrlComponent(desc.text("name")) +
+            "&timespan=" + encodeUrlComponent(timespan) +
+            "&interval=" + interval + "&aggregation=" + aggQuery
+        res := armGetFn(url)
+        if !res.flag("ok") { continue }
+        vals := res.get("body").rows("value")
+        if vals.length == 0 { continue }
+        metric := vals[0]
+        unitInfo := normalizeAzureUnit(metric.text("unit"))
+        scale := unitInfo.num("scale")
+        var points: Json[] = []
+        for series in metric.rows("timeseries") {
+            for pt in series.rows("data") {
+                timestamp := isoMillis(pt.text("timeStamp"))
+                v := firstPointValue(pt, agg)
+                if finite(timestamp) && v.kind() == "number" {
+                    points.push(Json { timestamp, value: v.asNum() * scale })
+                }
+            }
+        }
+        if points.length == 0 { continue }
+        nameObj := metric.get("name")
+        label := nameObj.kind() == "object" && nameObj.text("localizedValue") != "" ? nameObj.text("localizedValue") : (
+            nameObj.kind() == "object" && nameObj.text("value") != "" ? nameObj.text("value") : desc.text("label")
+        )
+        var sObj = Json { label, points }
+        if unitInfo.text("unit") != "" {
+            sObj = sObj.set("unit", jsonValue(unitInfo.text("unit")))
+        }
+        out.push(sObj)
+    }
+    return out
+}
+
+// ─── Container Logs (logs.ts) ───────────────────────────────────────────────
+
+const SYSTEM_LOGS = "System events"
+const LOGSTREAM_MAX_TAIL = 300
+const ACI_MAX_TAIL = 5000
+
+func tailOf(params: Json, maxTail: number) number {
+    t := params.kind() == "object" && params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+    return max(1, min(t, maxTail))
+}
+
+func withTrailingNewline(text: string) string {
+    return text != "" && !endsWith(text, "\n") ? text + "\n" : text
+}
+
+func regionHost(loc: string) string {
+    return replace(toLower(loc), " ", "")
+}
+
+export func formatStreamLine(line: string) string {
+    parsed := readJson(line)
+    if parsed.kind() != "object" { return line }
+    msgVal := parsed.get("Log").exists() ? parsed.get("Log") : parsed.get("Msg")
+    if !msgVal.exists() { return line }
+    timestamp := parsed.text("TimeStamp")
+    var reasonParts: string[] = []
+    if parsed.get("Type").kind() == "string" && parsed.text("Type") != "" { reasonParts.push(parsed.text("Type")) }
+    if parsed.get("Reason").kind() == "string" && parsed.text("Reason") != "" { reasonParts.push(parsed.text("Reason")) }
+    reason := join(reasonParts, " ")
+    replica := parsed.text("ReplicaName") != "" ? " (" + parsed.text("ReplicaName") + ")" : ""
+    var parts: string[] = []
+    if timestamp != "" { parts.push(timestamp) }
+    if reason != "" { parts.push("[" + reason + "]") }
+    parts.push(msgVal.asText() + (reason != "" ? replica : ""))
+    return join(parts, " ")
+}
+
+func readLogStream(http: HttpHostServices, url: string, token: string, tail: number, jsonOut: bool) Json {
+    query := "follow=false" + (jsonOut ? "&output=json" : "") + "&tailLines=" + tail
+    sep := contains(url, "?") ? "&" : "?"
+    res := azureRequest(http, "GET", url + sep + query, Json { Authorization: "Bearer " + token }, "", false)
+    if !res.flag("ok") {
+        return Json { ok: false, error: "Azure log stream " + res.num("status") + ": " + res.text("rawBody") }
+    }
+    raw := replace(res.text("rawBody"), "\r\n", "\n")
+    var lines: string[] = []
+    for ln in split(raw, "\n") {
+        if trim(ln) != "" { lines.push(formatStreamLine(ln)) }
+    }
+    return Json { ok: true, text: lines.length > 0 ? join(lines, "\n") + "\n" : "" }
+}
+
+export func fetchAzureLogs(
+    armGetFn: (url: string) => Json,
+    armPostFn: (url: string, body: Json) => Json,
+    http: HttpHostServices,
+    subscriptionId: string,
+    typeId: string,
+    resourceId: string,
+    params: Json
+) Json {
+    idParts := split(resourceId, ":")
+    var extParts: string[] = []
+    var i = 2
+    for i < idParts.length {
+        extParts.push(idParts[i])
+        i = i + 1
+    }
+    ext := join(extParts, ":")
+    slashParts := split(ext, "/")
+    rg := slashParts.length > 0 ? slashParts[0] : ""
+    name := slashParts.length > 1 ? slashParts[slashParts.length - 1] : ""
+    if rg == "" || name == "" {
+        return Json { ok: false, error: "Azure plugin: malformed resource id " + resourceId }
+    }
+    spec := azureArmSpecs().get(typeId)
+    if !isAzureLogType(typeId) || spec.kind() != "object" {
+        return Json { ok: false, error: "Azure plugin: getLogs is not supported for " + typeId }
+    }
+    armPath := armBase() + "/subscriptions/" + subscriptionId +
+        "/resourceGroups/" + encodeUrlComponent(rg) +
+        "/providers/" + spec.text("provider") + "/" + encodeUrlComponent(name)
+    apiVer := "api-version=" + spec.text("apiVersion")
+
+    if typeId == "azure-container-instance" {
+        grpRes := armGetFn(armPath + "?" + apiVer)
+        if !grpRes.flag("ok") { return grpRes }
+        var containers: string[] = []
+        for c in grpRes.get("body").get("properties").rows("containers") {
+            if c.text("name") != "" { containers.push(c.text("name")) }
+        }
+        reqContainer := params.kind() == "object" ? params.text("container") : ""
+        active := reqContainer != "" && includes(containers, reqContainer) ? reqContainer : (containers.length > 0 ? containers[0] : "")
+        if active == "" {
+            return Json {
+                ok: true,
+                result: Json { text: "This container group has no containers.\n", containers, activeContainer: "" }
+            }
+        }
+        logRes := armGetFn(armPath + "/containers/" + encodeUrlComponent(active) + "/logs?" + apiVer + "&tail=" + tailOf(params, ACI_MAX_TAIL) + "&timestamps=true")
+        if !logRes.flag("ok") { return logRes }
+        content := withTrailingNewline(logRes.get("body").text("content"))
+        text := content != "" ? content : "No log output yet. Logs are only kept while the container group is running.\n"
+        return Json { ok: true, result: Json { text, containers, activeContainer: active } }
+    }
+
+    if typeId == "azure-container-app" {
+        appRes := armGetFn(armPath + "?" + apiVer)
+        if !appRes.flag("ok") { return appRes }
+        app := appRes.get("body")
+        props := app.get("properties")
+        ep := props.text("eventStreamEndpoint")
+        cut := indexOf(ep, "/subscriptions/")
+        var base = ""
+        if cut > 0 {
+            base = substring(ep, 0, cut)
+        } else if subscriptionId != "" && app.text("location") != "" {
+            base = "https://" + regionHost(app.text("location")) + ".azurecontainerapps.dev"
+        } else {
+            return Json { ok: false, error: "Azure plugin: the container app reports no log stream endpoint" }
+        }
+        appPath := "/subscriptions/" + subscriptionId + "/resourceGroups/" + encodeUrlComponent(rg) + "/containerApps/" + encodeUrlComponent(name)
+        revision := props.text("latestRevisionName")
+        var targets: string[] = []
+        if revision != "" {
+            repRes := armGetFn(armPath + "/revisions/" + encodeUrlComponent(revision) + "/replicas?" + apiVer)
+            if repRes.flag("ok") {
+                for rep in repRes.get("body").rows("value") {
+                    rName := rep.text("name")
+                    for c in rep.get("properties").rows("containers") {
+                        cName := c.text("name")
+                        if rName != "" && cName != "" {
+                            targets.push(rName + "/" + cName)
+                        }
+                    }
+                }
+            }
+        }
+        var containers: string[] = []
+        for t in targets { containers.push(t) }
+        containers.push(SYSTEM_LOGS)
+        reqContainer := params.kind() == "object" ? params.text("container") : ""
+        active := reqContainer != "" && includes(containers, reqContainer) ? reqContainer : (targets.length > 0 ? targets[0] : SYSTEM_LOGS)
+
+        tokRes := armPostFn(armPath + "/getAuthToken?" + apiVer, Json {})
+        if !tokRes.flag("ok") { return tokRes }
+        streamTok := tokRes.get("body").get("properties").text("token")
+        if streamTok == "" {
+            return Json { ok: false, error: "Azure plugin: getAuthToken returned no token" }
+        }
+        var streamUrl = ""
+        if active == SYSTEM_LOGS {
+            streamUrl = base + appPath + "/eventstream"
+        } else {
+            ap := split(active, "/")
+            repName := ap.length > 0 ? ap[0] : ""
+            conName := ap.length > 1 ? ap[1] : ""
+            streamUrl = base + appPath + "/revisions/" + encodeUrlComponent(revision) +
+                "/replicas/" + encodeUrlComponent(repName) +
+                "/containers/" + encodeUrlComponent(conName) + "/logstream"
+        }
+        sRes := readLogStream(http, streamUrl, streamTok, tailOf(params, LOGSTREAM_MAX_TAIL), true)
+        if !sRes.flag("ok") { return sRes }
+        empty := active == SYSTEM_LOGS && targets.length == 0 ?
+            "No running replicas (the app may be scaled to zero) and no recent system events.\n" :
+            "No log output in the stream's recent window.\n"
+        text := sRes.text("text") != "" ? sRes.text("text") : empty
+        return Json { ok: true, result: Json { text, containers, activeContainer: active } }
+    }
+
+    // Container App Environment
+    envRes := armGetFn(armPath + "?" + apiVer)
+    if !envRes.flag("ok") { return envRes }
+    env := envRes.get("body")
+    ep := env.get("properties").text("eventStreamEndpoint")
+    url := ep != "" ? ep :
+        "https://" + regionHost(env.text("location")) + ".azurecontainerapps.dev/subscriptions/" + subscriptionId +
+        "/resourceGroups/" + encodeUrlComponent(rg) + "/managedEnvironments/" + encodeUrlComponent(name) + "/eventstream"
+    tokRes := armPostFn(armPath + "/getAuthToken?" + apiVer, Json {})
+    if !tokRes.flag("ok") { return tokRes }
+    streamTok := tokRes.get("body").get("properties").text("token")
+    if streamTok == "" {
+        return Json { ok: false, error: "Azure plugin: getAuthToken returned no token" }
+    }
+    sRes := readLogStream(http, url, streamTok, tailOf(params, LOGSTREAM_MAX_TAIL), false)
+    if !sRes.flag("ok") { return sRes }
+    text := sRes.text("text") != "" ? sRes.text("text") : "No recent system events in this environment.\n"
+    return Json { ok: true, result: Json { text, containers: [SYSTEM_LOGS], activeContainer: SYSTEM_LOGS } }
+}

@@ -1,0 +1,615 @@
+import { utf8 } from "std/bytes"
+import { jsonValue } from "std/json"
+import { trim, contains, endsWith, indexOf, substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { dict } from "std/collections"
+import {
+    buildCostEstimate,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import { vultrGet, trailingId, encodeBase64, decodeBase64 } from "./api"
+import { fetchPlans, planCatalogTtlMs, planMonthly, sizePricing } from "./catalog"
+import { fetchVultrCostData } from "./cost_data"
+import { getCreateConfig as buildCreateConfig, createResource as doCreateResource } from "./create"
+import { fetchCredits } from "./credits"
+import { enrichDetail as doEnrichDetail } from "./enrich"
+import {
+    mapInstance,
+    mapBlock,
+    mapCluster,
+    mapDatabase,
+    mapLoadBalancer,
+    mapStartupScript,
+    listInstances,
+    listBareMetal,
+    listBlocks,
+    listSnapshots,
+    listBackups,
+    listClusters,
+    listNodePools,
+    listDatabases,
+    listDatabaseUsers,
+    listLogicalDbs,
+    listLoadBalancers,
+    listFirewallGroups,
+    listVpcs,
+    listReservedIps,
+    listDomains,
+    listDnsRecords,
+    listObjectStorages,
+    listBuckets,
+    listSshKeys,
+    listStartupScripts,
+    listAccount,
+    listInvoices
+} from "./listers"
+import {
+    defaultMetricsWindowMs,
+    fetchBandwidthMetrics,
+    fetchDatabaseMetrics
+} from "./metrics"
+import {
+    listVultrObjects,
+    uploadVultrObject,
+    makeVultrFolder,
+    deleteVultrObject
+} from "./object_storage"
+import { verifyVultrCredentials } from "./preflight"
+import {
+    renderDetail as doRenderDetail,
+    renderSidebarItem as doRenderSidebarItem,
+    dashboardStats
+} from "./render"
+import { applyUpdate } from "./update"
+import {
+    deleteResource as doDeleteResource,
+    attachResource as doAttachResource,
+    invokeAction as doInvokeAction,
+    executeCommand as doExecuteCommand
+} from "./actions"
+import {
+    vultrCiPreflight,
+    vultrCiStart,
+    vultrCiStatus,
+    vultrCiTeardown,
+    vultrCiListTagged
+} from "./ci_executor"
+
+export func pemOf(value: string) string {
+    v := trim(value)
+    if v == "" { return "" }
+    if contains(v, "-----BEGIN") { return v }
+    decoded := decodeBase64(v)
+    return contains(decoded, "-----BEGIN") ? trim(decoded) : v
+}
+
+export func connectionString(db: Json, passwordOverride: string) string {
+    engine := db.text("database_engine")
+    user := encodeUrlComponent(db.text("user"))
+    rawPass := passwordOverride != "" ? passwordOverride : db.text("password")
+    pass := encodeUrlComponent(rawPass)
+    host := db.text("host")
+    port := db.text("port")
+    dbname := db.text("dbname") != "" ? db.text("dbname") : "defaultdb"
+
+    if engine == "pg" {
+        return "postgresql://" + user + ":" + pass + "@" + host + ":" + port + "/" + dbname + "?sslmode=require"
+    }
+    if engine == "mysql" {
+        return "mysql://" + user + ":" + pass + "@" + host + ":" + port + "/" + dbname + "?ssl-mode=REQUIRED"
+    }
+    if engine == "valkey" {
+        return "rediss://" + user + ":" + pass + "@" + host + ":" + port
+    }
+    if engine == "kafka" {
+        kafkaPort := db.text("sasl_port") != "" ? db.text("sasl_port") : port
+        var qs = "sasl=scram-sha-256&ssl=true"
+        ca := pemOf(db.text("ca_certificate"))
+        if ca != "" {
+            qs = qs + "&ssl_ca=" + encodeUrlComponent(encodeBase64(ca))
+        }
+        return "kafka://" + user + ":" + pass + "@" + host + ":" + kafkaPort + "?" + qs
+    }
+    return ""
+}
+
+export func createVultrClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    var cfg = Json { apiKey }
+    if caCert != "" { cfg = cfg.set("caCert", jsonValue(caCert)) }
+
+    var plansCached = false
+    var cachedPlansAt = 0
+    var cachedPlans: Json[] = []
+    storageCache := dict<Json>()
+
+    getPlans := () => {
+        nowMs := now()
+        if plansCached && nowMs - cachedPlansAt < planCatalogTtlMs() {
+            return Json { ok: true, plans: cachedPlans }
+        }
+        res := fetchPlans(cfg, http)
+        if !res.flag("ok") { return res }
+        cachedPlans = res.rows("items")
+        cachedPlansAt = nowMs
+        plansCached = true
+        return Json { ok: true, plans: cachedPlans }
+    }
+
+    loadList := (typeId: string, accountId: string) => {
+        if typeId == "instance" { return listInstances(cfg, http, accountId) }
+        if typeId == "bare-metal" { return listBareMetal(cfg, http, accountId) }
+        if typeId == "block-storage" { return listBlocks(cfg, http, accountId) }
+        if typeId == "snapshot" { return listSnapshots(cfg, http, accountId) }
+        if typeId == "backup" { return listBackups(cfg, http, accountId) }
+        if typeId == "kubernetes-cluster" { return listClusters(cfg, http, accountId) }
+        if typeId == "node-pool" { return listNodePools(cfg, http, accountId) }
+        if typeId == "database" { return listDatabases(cfg, http, accountId) }
+        if typeId == "database-user" { return listDatabaseUsers(cfg, http, accountId) }
+        if typeId == "database-db" { return listLogicalDbs(cfg, http, accountId) }
+        if typeId == "load-balancer" { return listLoadBalancers(cfg, http, accountId) }
+        if typeId == "firewall-group" { return listFirewallGroups(cfg, http, accountId) }
+        if typeId == "vpc" { return listVpcs(cfg, http, accountId) }
+        if typeId == "reserved-ip" { return listReservedIps(cfg, http, accountId) }
+        if typeId == "domain" { return listDomains(cfg, http, accountId) }
+        if typeId == "dns-record" { return listDnsRecords(cfg, http, accountId) }
+        if typeId == "object-storage" { return listObjectStorages(cfg, http, accountId) }
+        if typeId == "bucket" { return listBuckets(cfg, http, accountId) }
+        if typeId == "ssh-key" { return listSshKeys(cfg, http, accountId) }
+        if typeId == "startup-script" { return listStartupScripts(cfg, http, accountId) }
+        if typeId == "account" { return listAccount(cfg, http, accountId) }
+        if typeId == "invoice" { return listInvoices(cfg, http, accountId) }
+        return Json { ok: false, error: "Vultr plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    loadOne := (typeId: string, resourceId: string, accountId: string) => {
+        id := trailingId(resourceId)
+        if typeId == "instance" {
+            res := vultrGet(cfg, http, "/instances/" + id, Json {})
+            if !res.flag("ok") { return res }
+            inst := res.get("body").get("instance")
+            if inst.kind() == "object" { return Json { ok: true, item: mapInstance(inst, accountId) } }
+        } else if typeId == "block-storage" {
+            res := vultrGet(cfg, http, "/blocks/" + id, Json {})
+            if !res.flag("ok") { return res }
+            blk := res.get("body").get("block")
+            if blk.kind() == "object" { return Json { ok: true, item: mapBlock(blk, accountId) } }
+        } else if typeId == "kubernetes-cluster" {
+            res := vultrGet(cfg, http, "/kubernetes/clusters/" + id, Json {})
+            if !res.flag("ok") { return res }
+            vke := res.get("body").get("vke_cluster")
+            if vke.kind() == "object" { return Json { ok: true, item: mapCluster(vke, accountId) } }
+        } else if typeId == "database" {
+            res := vultrGet(cfg, http, "/databases/" + id, Json {})
+            if !res.flag("ok") { return res }
+            db := res.get("body").get("database")
+            if db.kind() == "object" { return Json { ok: true, item: mapDatabase(db, accountId) } }
+        } else if typeId == "load-balancer" {
+            res := vultrGet(cfg, http, "/load-balancers/" + id, Json {})
+            if !res.flag("ok") { return res }
+            lb := res.get("body").get("load_balancer")
+            if lb.kind() == "object" { return Json { ok: true, item: mapLoadBalancer(lb, accountId) } }
+        } else if typeId == "startup-script" {
+            res := vultrGet(cfg, http, "/startup-scripts/" + id, Json {})
+            if !res.flag("ok") { return res }
+            sc := res.get("body").get("startup_script")
+            if sc.kind() == "object" {
+                mapped := mapStartupScript(sc, accountId)
+                nextFields := mapped.get("fields").set("script", jsonValue(decodeBase64(sc.text("script"))))
+                return Json { ok: true, item: mapped.set("fields", nextFields) }
+            }
+        }
+
+        listRes := loadList(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for r in listRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, item: r }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Vultr plugin: " + typeId + " " + id + " not found" }
+    }
+
+    fetchKubeconfig := (clusterId: string) => {
+        res := vultrGet(cfg, http, "/kubernetes/clusters/" + clusterId + "/config", Json {})
+        if !res.flag("ok") { return res }
+        raw := res.get("body").text("kube_config")
+        return Json { ok: true, kubeconfig: raw != "" ? decodeBase64(raw) : "" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := loadList(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := loadOne(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        id := trailingId(resourceId)
+
+        if typeId == "kubernetes-cluster" && (outputKey == "kubeconfig" || outputKey == "apiEndpoint") {
+            kcRes := fetchKubeconfig(id)
+            if !kcRes.flag("ok") { return ClientReply.Err(kcRes.text("error"), kcRes.num("status")) }
+            kc := kcRes.text("kubeconfig")
+            if outputKey == "kubeconfig" { return ClientReply.Ok(jsonValue(kc)) }
+            matches := findMatches("server:\\s*(\\S+)", "", kc).list()
+            if matches.length > 0 && matches[0].list().length > 1 {
+                return ClientReply.Ok(jsonValue(matches[0].list()[1].asText()))
+            }
+            return ClientReply.Ok(jsonValue(""))
+        }
+
+        if typeId == "database" {
+            if outputKey == "connectionString" || outputKey == "host" || outputKey == "port" ||
+                outputKey == "username" || outputKey == "password" || outputKey == "database" ||
+                outputKey == "caCertificate" {
+                res := vultrGet(cfg, http, "/databases/" + id, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                db := res.get("body").get("database")
+                if db.kind() != "object" {
+                    return ClientReply.Err("Vultr plugin: database " + id + " not found", 404)
+                }
+                if outputKey == "connectionString" { return ClientReply.Ok(jsonValue(connectionString(db, ""))) }
+                if outputKey == "host" { return ClientReply.Ok(jsonValue(db.text("host"))) }
+                if outputKey == "port" { return ClientReply.Ok(jsonValue(db.text("port"))) }
+                if outputKey == "username" { return ClientReply.Ok(jsonValue(db.text("user"))) }
+                if outputKey == "password" { return ClientReply.Ok(jsonValue(db.text("password"))) }
+                if outputKey == "database" { return ClientReply.Ok(jsonValue(db.text("dbname"))) }
+                if outputKey == "caCertificate" { return ClientReply.Ok(jsonValue(pemOf(db.text("ca_certificate")))) }
+            }
+        }
+
+        if typeId == "database-user" && outputKey == "password" {
+            slash := indexOf(id, "/")
+            dbId := slash >= 0 ? substring(id, 0, slash) : id
+            username := slash >= 0 ? substring(id, slash + 1, len(id)) : ""
+            res := vultrGet(cfg, http, "/databases/" + dbId + "/users/" + encodeUrlComponent(username), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            u := res.get("body").get("user")
+            return ClientReply.Ok(jsonValue(u.kind() == "object" ? u.text("password") : ""))
+        }
+
+        if typeId == "object-storage" && (outputKey == "accessKey" || outputKey == "secretKey") {
+            res := vultrGet(cfg, http, "/object-storage/" + id, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            sub := res.get("body").get("object_storage")
+            if sub.kind() != "object" { return ClientReply.Ok(jsonValue("")) }
+            return ClientReply.Ok(jsonValue(outputKey == "accessKey" ? sub.text("s3_access_key") : sub.text("s3_secret_key")))
+        }
+
+        loaded := loadOne(typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+        resItem := loaded.get("item")
+        outputs := resItem.get("resolvedOutputs")
+        val := outputs.get(outputKey)
+        if val.exists() && val.kind() != "null" {
+            return ClientReply.Ok(jsonValue(val.asText()))
+        }
+        if endsWith(outputKey, "Id") {
+            return ClientReply.Ok(jsonValue(resItem.text("externalId")))
+        }
+        return ClientReply.Err("Vultr plugin: cannot resolve output \"" + outputKey + "\" for " + typeId, 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        return ClientReply.Ok(doEnrichDetail(cfg, http, getPlans, resource))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        schema := doRenderDetail(resource, resourceTypes)
+        return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), defaultMetricsWindowMs()))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return doRenderSidebarItem(resource)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        loaded := loadOne(typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+        return ClientReply.Ok(jsonValue(dashboardStats(loaded.get("item"))))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resObj := opts.get("resource")
+        var typeId = opts.text("resourceTypeId")
+        if typeId == "" { typeId = opts.text("typeId") }
+        if typeId == "" { typeId = resObj.text("resourceTypeId") }
+        var resourceId = opts.text("resourceId")
+        if resourceId == "" { resourceId = opts.text("id") }
+        if resourceId == "" { resourceId = resObj.text("id") }
+        timeRange := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        id := trailingId(resourceId)
+        if typeId == "instance" {
+            return ClientReply.Ok(jsonValue(fetchBandwidthMetrics(cfg, http, "/instances/" + id + "/bandwidth", timeRange)))
+        }
+        if typeId == "bare-metal" {
+            return ClientReply.Ok(jsonValue(fetchBandwidthMetrics(cfg, http, "/bare-metals/" + id + "/bandwidth", timeRange)))
+        }
+        if typeId == "database" {
+            return ClientReply.Ok(jsonValue(fetchDatabaseMetrics(cfg, http, id)))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        res := buildCreateConfig(cfg, http, getPlans, typeId, parentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        res := doCreateResource(cfg, http, typeId, accountId, fields, parentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        upRes := applyUpdate(cfg, http, typeId, resourceId, fields)
+        if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), upRes.num("status")) }
+        loaded := loadOne(typeId, resourceId, accountId)
+        if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+        return ClientReply.Ok(loaded.get("item"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        res := doDeleteResource(cfg, http, typeId, resourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        res := doInvokeAction(cfg, http, typeId, resourceId, actionId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    getCreateSizePricingFn := (typeId: string, req: Json) => {
+        if typeId != "instance" && typeId != "kubernetes-cluster" && typeId != "node-pool" {
+            return ClientReply.Ok(Json {})
+        }
+        plansRes := getPlans()
+        if !plansRes.flag("ok") { return ClientReply.Err(plansRes.text("error"), plansRes.num("status")) }
+        var ids: string[] = []
+        for s in req.rows("sizes") {
+            if s.text("id") != "" { ids.push(s.text("id")) }
+        }
+        return ClientReply.Ok(sizePricing(plansRes.rows("plans"), req.text("regionId"), ids))
+    }
+
+    estimateCostFn := (typeId: string, fields: Json) => {
+        plansRes := getPlans()
+        if !plansRes.flag("ok") { return ClientReply.Ok(jsonValue(null)) }
+        planId := fields.text("plan")
+        var foundPlan = jsonValue(null)
+        for p in plansRes.rows("plans") {
+            if p.text("id") == planId {
+                foundPlan = p
+                break
+            }
+        }
+        if !foundPlan.present() { return ClientReply.Ok(jsonValue(null)) }
+        monthlyVal := planMonthly(foundPlan, fields.text("region"))
+        if monthlyVal.kind() != "number" { return ClientReply.Ok(jsonValue(null)) }
+        monthly := monthlyVal.asNum()
+        if typeId == "instance" {
+            var items: Json[] = [Json { label: "Plan " + planId, monthlyAmount: monthly }]
+            if fields.text("backups") == "true" || fields.text("backupsEnabled") == "true" {
+                items.push(Json { label: "Automatic backups", monthlyAmount: monthly * 0.2 })
+            }
+            return ClientReply.Ok(buildCostEstimate(items, "USD", ""))
+        }
+        if typeId == "node-pool" || typeId == "kubernetes-cluster" {
+            rawCount := fields.text("nodeQuantity") != "" ? fields.text("nodeQuantity") : fields.text("nodeCount")
+            parsedCount := rawCount != "" ? parseNumber(rawCount) : 1
+            count := finite(parsedCount) && parsedCount > 0 ? parsedCount : 1
+            return ClientReply.Ok(buildCostEstimate([
+                Json {
+                    label: planId + " nodes",
+                    monthlyAmount: monthly * count,
+                    quantity: count,
+                    unit: "node"
+                }
+            ], "USD", ""))
+        }
+        return ClientReply.Ok(jsonValue(null))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("dateRange").kind() == "object"
+            ? opts.get("dateRange")
+            : (opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        res := fetchVultrCostData(cfg, http, costRange, 0)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        res := fetchCredits(cfg, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("credits"))
+    }
+
+    verifyCredentialsFn := () => {
+        return ClientReply.Ok(verifyVultrCredentials(cfg, http))
+    }
+
+    listStorageObjectsFn := (bucket: string, prefixArg: Json) => {
+        prefix := prefixArg.present() && prefixArg.kind() == "string" ? prefixArg.asText() : ""
+        res := listVultrObjects(cfg, http, storageCache, bucket, prefix)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("objects"))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        res := doAttachResource(cfg, http, sourceTypeId, sourceResourceId, targetTypeId, targetResourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : Json {}
+        res := doExecuteCommand(cfg, http, typeId, resourceId, command, cmdArgs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("body"))
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId != "kubernetes-cluster" || formatId != "kubeconfig" {
+            return ClientReply.Err("Vultr plugin: no credential format \"" + formatId + "\" for " + typeId, 0)
+        }
+        id := trailingId(resourceId)
+        kcRes := fetchKubeconfig(id)
+        if !kcRes.flag("ok") { return ClientReply.Err(kcRes.text("error"), kcRes.num("status")) }
+        content := kcRes.text("kubeconfig")
+        if content == "" {
+            return ClientReply.Err("Vultr has not issued a kubeconfig for this cluster yet; try again once it is active.", 0)
+        }
+        return ClientReply.Ok(Json {
+            content,
+            filename: "vke-" + id + "-kubeconfig.yaml",
+            mimeType: "application/yaml",
+            warning: "This file grants full administrative access to the cluster."
+        })
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        var bodyBase64 = ""
+        var contentType = ""
+        if file.kind() == "object" {
+            contentType = file.text("type") != "" ? file.text("type") : file.text("contentType")
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+            } else if file.get("body").kind() == "string" {
+                bodyBase64 = utf8(file.text("body")).base64()
+            }
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+        }
+        res := uploadVultrObject(cfg, http, storageCache, bucket, key, bodyBase64, contentType)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := makeVultrFolder(cfg, http, storageCache, bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        res := deleteVultrObject(cfg, http, storageCache, bucket, key)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := vultrCiPreflight(cfg, http, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := vultrCiStart(cfg, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := vultrCiStatus(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := vultrCiTeardown(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := vultrCiListTagged(cfg, http, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        getCreateSizePricing: (typeId: string, request: Json) => getCreateSizePricingFn(typeId, request),
+        estimateCost: (typeId: string, fields: Json) => estimateCostFn(typeId, fields),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        verifyCredentials: () => verifyCredentialsFn(),
+        listStorageObjects: (bucket: string, prefix: Json) => listStorageObjectsFn(bucket, prefix),
+        capabilities
+    }
+}

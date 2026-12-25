@@ -1,0 +1,161 @@
+import { jsonValue } from "std/json"
+import { trim, split, len, substring, trimEndChars } from "std/str"
+import {
+    remediationDateStamp, remediationField, shellQuote
+} from "@infrawrench/ship-plugin-base"
+
+const GCP_PROJECT_PLACEHOLDER = Json {
+    name: "GCP_PROJECT",
+    description: "The Google Cloud project ID for this account"
+}
+const PROJECT_VAR = "\"$GCP_PROJECT\""
+const GCP_NAME_MAX = 63
+
+func zonalTarget(resource: Json) Json {
+    fields := resource.get("fields")
+    parts := split(resource.text("externalId"), "/")
+    hasFromId := parts.length == 3 && parts[0] != "" && parts[1] != "" && parts[2] != ""
+    name := remediationField(fields, "name") != "" ? remediationField(fields, "name") : (hasFromId ? parts[2] : "")
+    zone := remediationField(fields, "zone") != "" ? remediationField(fields, "zone") : (hasFromId ? parts[1] : "")
+    if name == "" || zone == "" { return jsonValue(null) }
+    if hasFromId {
+        return Json { name, zone, project: shellQuote(parts[0]), hasPlaceholder: false }
+    }
+    return Json { name, zone, project: PROJECT_VAR, hasPlaceholder: true }
+}
+
+func makeCmd(hasPlaceholder: bool, command: string, description: string, destructive: bool) Json {
+    var out = Json {
+        tool: "gcloud",
+        command,
+        description,
+        destructive
+    }
+    if hasPlaceholder {
+        out = out.set("placeholders", jsonValue([GCP_PROJECT_PLACEHOLDER]))
+    }
+    return out
+}
+
+func snapshotName(diskName: string) string {
+    suffix := "-pre-delete-" + remediationDateStamp()
+    maxBase := GCP_NAME_MAX - len(suffix)
+    rawBase := len(diskName) > maxBase ? substring(diskName, 0, maxBase) : diskName
+    base := trimEndChars(rawBase, "-")
+    return base + suffix
+}
+
+func instanceResize(resource: Json, targetSize: string) Json[] {
+    t := zonalTarget(resource)
+    if t.kind() != "object" || targetSize == "" { return [] }
+    loc := "--zone " + shellQuote(t.text("zone")) + " --project " + t.text("project")
+    name := shellQuote(t.text("name"))
+    hp := t.flag("hasPlaceholder")
+    return [
+        makeCmd(hp, "gcloud compute instances stop " + name + " " + loc, "Stop the instance and wait for it to shut down; this causes downtime.", false),
+        makeCmd(hp, "gcloud compute instances set-machine-type " + name + " --machine-type " + shellQuote(targetSize) + " " + loc, "Change the machine type to " + targetSize + " while the instance is stopped.", false),
+        makeCmd(hp, "gcloud compute instances start " + name + " " + loc, "Start the instance again.", false)
+    ]
+}
+
+func instanceSleep(resource: Json) Json[] {
+    t := zonalTarget(resource)
+    if t.kind() != "object" { return [] }
+    loc := "--zone " + shellQuote(t.text("zone")) + " --project " + t.text("project")
+    name := shellQuote(t.text("name"))
+    hp := t.flag("hasPlaceholder")
+    return [
+        makeCmd(hp, "gcloud compute instances stop " + name + " " + loc, "Stop the instance; compute billing stops while disks and reserved IPs keep billing.", false),
+        makeCmd(hp, "gcloud compute instances start " + name + " " + loc, "Start the instance again.", false)
+    ]
+}
+
+func diskDelete(resource: Json) Json[] {
+    t := zonalTarget(resource)
+    if t.kind() != "object" { return [] }
+    loc := "--zone " + shellQuote(t.text("zone")) + " --project " + t.text("project")
+    name := shellQuote(t.text("name"))
+    hp := t.flag("hasPlaceholder")
+    return [
+        makeCmd(hp, "gcloud compute disks snapshot " + name + " --snapshot-names " + shellQuote(snapshotName(t.text("name"))) + " " + loc, "Snapshot the disk so its data can be restored later.", false),
+        makeCmd(hp, "gcloud compute disks delete " + name + " " + loc, "Delete the unattached disk once the snapshot has finished.", true)
+    ]
+}
+
+func addressDelete(resource: Json) Json[] {
+    fields := resource.get("fields")
+    parts := split(resource.text("externalId"), "/")
+    lastPart := parts.length > 0 ? parts[parts.length - 1] : ""
+    name := remediationField(fields, "name") != "" ? remediationField(fields, "name") : lastPart
+    if name == "" { return [] }
+    region := remediationField(fields, "region") != "" ? remediationField(fields, "region") : (parts.length == 2 ? parts[0] : "")
+    scope := region != "" ? "--region " + shellQuote(region) : "--global"
+    return [
+        makeCmd(true, "gcloud compute addresses delete " + shellQuote(name) + " " + scope + " --project " + PROJECT_VAR, "Release the reserved static IP; the address cannot be reclaimed afterwards.", true)
+    ]
+}
+
+func commitmentCommands(commitment: Json) Json[] {
+    id := trim(commitment.text("id"))
+    if id == "" { return [] }
+    regionVal := commitment.text("region")
+    region := regionVal != "" ? " --region " + shellQuote(regionVal) : ""
+    base := shellQuote(id) + region + " --project " + PROJECT_VAR
+    return [
+        makeCmd(true, "gcloud compute commitments describe " + base, "Show the commitment's resources, plan and end date; committed use discounts cannot be cancelled, so the fix is moving matching workloads into its region.", false),
+        makeCmd(true, "gcloud compute commitments update " + base + " --no-auto-renew", "Turn off auto-renewal so the commitment ends with its current term.", false)
+    ]
+}
+
+func idleCommands(ruleId: string, resource: Json) Json[] {
+    fields := resource.get("fields")
+    if ruleId == "gke-cluster" {
+        name := remediationField(fields, "name")
+        location := remediationField(fields, "location")
+        if name == "" || location == "" { return [] }
+        return [
+            makeCmd(true, "gcloud container clusters delete " + shellQuote(name) + " --location " + shellQuote(location) + " --project " + PROJECT_VAR, "Deletes the cluster, its node pools and their boot disks. Persistent volumes and load balancers created from it are left in place.", true)
+        ]
+    }
+    if ruleId == "cloud-nat" {
+        name := remediationField(fields, "name")
+        router := remediationField(fields, "router")
+        region := remediationField(fields, "region")
+        if name == "" || router == "" || region == "" { return [] }
+        return [
+            makeCmd(true, "gcloud compute routers nats delete " + shellQuote(name) + " --router " + shellQuote(router) + " --region " + shellQuote(region) + " --project " + PROJECT_VAR, "Deletes the NAT configuration from its Cloud Router. Release any reserved NAT IP addresses afterwards.", true)
+        ]
+    }
+    return []
+}
+
+export func gcpRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    resource := finding.get("resource")
+    if kind == "oversized" {
+        if resource.text("resourceTypeId") == "gce-instance" {
+            return instanceResize(resource, finding.text("targetSize"))
+        }
+        return []
+    }
+    if kind == "sleep-schedule" {
+        if resource.text("resourceTypeId") == "gce-instance" {
+            return instanceSleep(resource)
+        }
+        return []
+    }
+    if kind == "orphan" {
+        idleRuleId := finding.text("idleRuleId")
+        if idleRuleId != "" {
+            return idleCommands(idleRuleId, resource)
+        }
+        rtId := resource.text("resourceTypeId")
+        if rtId == "gce-disk" { return diskDelete(resource) }
+        if rtId == "static-ip" { return addressDelete(resource) }
+        return []
+    }
+    if kind == "idle-commitment" {
+        return commitmentCommands(finding.get("commitment"))
+    }
+    return []
+}

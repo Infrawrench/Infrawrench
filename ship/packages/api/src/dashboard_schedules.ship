@@ -1,0 +1,127 @@
+import { jsonValue } from "std/json"
+import { HttpReply, httpJson } from "std/http"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { replace } from "std/str"
+import { currentMillis, currentUnixSec, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { readSchedule } from "./delivery_schedule"
+import { dashboardParcel } from "./documents"
+import { broken, findRow, refusal, rowsOrLog } from "./found"
+import { nextSendIso, sendProblem, sendScheduled, sentWire } from "./parcels"
+import { changeIn, rowsIn, takeTurn, together } from "./trials"
+import { RouteContext, jsonError, paramOf } from "./types"
+
+// The times a dashboard is sent out, kept with those of cost reports.
+
+const MOST = 10
+const LIVE = "SELECT id FROM dashboards WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL"
+const ONE = "SELECT * FROM report_notifications WHERE id = $1 AND organization_id = $2 AND dashboard_id = $3"
+
+func orNull(value: Json) Json { return value.present() ? value : jsonValue(null) }
+
+func wire(row: Json) Json {
+    return Json {
+        id: row.get("id"), dashboardId: row.get("dashboard_id"), cadence: row.get("cadence"), sendDay: row.num("send_day"), sendDayOfMonth: row.num("send_day_of_month"), hour: row.num("hour"), timezone: row.get("timezone"),
+        slackChannelIds: jsonColumn(row, "slack_channel_ids"), teamsWebhookIds: jsonColumn(row, "teams_webhook_ids"), emailRecipients: jsonColumn(row, "email_recipients"),
+        enabled: row.flag("enabled"), attachPdf: row.flag("attach_pdf"), nextSendAt: timeOrNull(row, "next_send_at"), lastSentAt: timeOrNull(row, "last_sent_at"),
+        lastStatus: orNull(row.get("last_status")), lastError: orNull(row.get("last_error")), createdByUserId: orNull(row.get("created_by_user_id")), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func live(ctx: RouteContext, orgId: string, dashboardId: string) bool { return findRow(ctx.db, LIVE, [jsonValue(dashboardId), jsonValue(orgId)]).row.present() }
+
+export func everySchedule(ctx: RouteContext) HttpReply {
+    var out: Json[] = []
+    for row in rowsOrLog(ctx.db, "[dashboards] schedules", "SELECT n.* FROM report_notifications n JOIN dashboards d ON d.id = n.dashboard_id WHERE n.organization_id = $1 AND d.deleted_at IS NULL ORDER BY n.created_at, n.id", [jsonValue(paramOf(ctx, "orgId"))]) { out.push(wire(row)) }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+export func schedulesOf(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "id")
+    if !live(ctx, orgId, id) { return jsonError(404, "Dashboard not found") }
+    var out: Json[] = []
+    for row in rowsOrLog(ctx.db, "[dashboards] schedules", "SELECT * FROM report_notifications WHERE organization_id = $1 AND dashboard_id = $2 ORDER BY created_at, id", [jsonValue(orgId), jsonValue(id)]) { out.push(wire(row)) }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+func columnsOf(p: Json, now: number) Json[] {
+    next := nextSendIso(p, now)
+    return [
+        p.get("cadence"), p.get("sendDay"), p.get("sendDayOfMonth"), p.get("hour"), p.get("timezone"),
+        jsonValue(p.get("slackChannelIds").encode()), jsonValue(p.get("teamsWebhookIds").encode()), jsonValue(p.get("emailRecipients").encode()),
+        p.get("enabled"), p.get("attachPdf"), next != "" ? jsonValue(next) : jsonValue(null)
+    ]
+}
+
+func told(p: Json, dashboardId: string) Json {
+    return Json { dashboardId, cadence: p.get("cadence"), attachPdf: p.get("attachPdf"), slackChannels: p.rows("slackChannelIds").length, teamsWebhooks: p.rows("teamsWebhookIds").length, emailRecipients: p.rows("emailRecipients").length }
+}
+
+export func addSchedule(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    dashboardId := paramOf(ctx, "id")
+    if !live(ctx, orgId, dashboardId) { return jsonError(404, "Dashboard not found") }
+    asked := readSchedule(ctx.db, orgId, ctx.bodyJson)
+    if asked.problem != "" { return refusal(asked) }
+    id := uuid()
+    var full = false
+    problem := together(ctx.db, (batch) => {
+        takeTurn(batch, "dashboard schedules " + dashboardId)
+        full = rowsIn(batch, "SELECT id FROM report_notifications WHERE dashboard_id = $1", [jsonValue(dashboardId)]).length >= MOST
+        if full { return }
+        var args = columnsOf(asked.value, currentUnixSec(ctx.services))
+        stamp := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+        for value in [jsonValue(id), jsonValue(orgId), jsonValue(dashboardId), ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : jsonValue(null), stamp] { args.push(value) }
+        changeIn(batch, "INSERT INTO report_notifications (cadence, send_day, send_day_of_month, hour, timezone, slack_channel_ids, teams_webhook_ids, email_recipients, enabled, attach_pdf, next_send_at, id, organization_id, dashboard_id, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)", args)
+    })
+    if problem != "" { return refusal(broken("[dashboards] schedule", problem)) }
+    if full { return jsonError(400, "A dashboard can have at most " + MOST + " delivery schedules") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "dashboard_notification.create", "dashboard_notification", id, told(asked.value, dashboardId))
+    return httpJson(200, wire(findRow(ctx.db, ONE, [jsonValue(id), jsonValue(orgId), jsonValue(dashboardId)]).row), Json {})
+}
+
+// A full replacement. What went wrong with the old one no longer matters.
+export func changeSchedule(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    dashboardId := paramOf(ctx, "id")
+    id := paramOf(ctx, "notificationId")
+    if !findRow(ctx.db, ONE, [jsonValue(id), jsonValue(orgId), jsonValue(dashboardId)]).row.present() { return jsonError(404, "Schedule not found") }
+    if !live(ctx, orgId, dashboardId) { return jsonError(404, "Dashboard not found") }
+    asked := readSchedule(ctx.db, orgId, ctx.bodyJson)
+    if asked.problem != "" { return refusal(asked) }
+    var args = columnsOf(asked.value, currentUnixSec(ctx.services))
+    for value in [jsonValue(isoFromMillis(currentMillis(ctx.services))), jsonValue(id), jsonValue(orgId)] { args.push(value) }
+    saved := findRow(ctx.db, "UPDATE report_notifications SET cadence = $1, send_day = $2, send_day_of_month = $3, hour = $4, timezone = $5, slack_channel_ids = $6, teams_webhook_ids = $7, email_recipients = $8, enabled = $9, attach_pdf = $10, next_send_at = $11, attempt_count = 0, last_status = NULL, last_error = NULL, updated_at = $12 WHERE id = $13 AND organization_id = $14 RETURNING *", args)
+    if saved.problem != "" { return refusal(broken("[dashboards] schedule", saved.problem)) }
+    if !saved.row.present() { return jsonError(404, "Schedule not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "dashboard_notification.update", "dashboard_notification", id, told(asked.value, dashboardId).merge(Json { enabled: asked.value.get("enabled") }))
+    return httpJson(200, wire(saved.row), Json {})
+}
+
+export func dropSchedule(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    dashboardId := paramOf(ctx, "id")
+    id := paramOf(ctx, "notificationId")
+    gone := findRow(ctx.db, "DELETE FROM report_notifications WHERE id = $1 AND organization_id = $2 AND dashboard_id = $3 RETURNING id", [jsonValue(id), jsonValue(orgId), jsonValue(dashboardId)])
+    if gone.problem != "" { return refusal(broken("[dashboards] schedule", gone.problem)) }
+    if !gone.row.present() { return jsonError(404, "Schedule not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "dashboard_notification.delete", "dashboard_notification", id, Json { dashboardId })
+    return httpJson(200, Json { ok: true }, Json {})
+}
+
+export func sendSchedule(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    dashboardId := paramOf(ctx, "id")
+    id := paramOf(ctx, "notificationId")
+    row := findRow(ctx.db, ONE, [jsonValue(id), jsonValue(orgId), jsonValue(dashboardId)]).row
+    if !row.present() { return jsonError(404, "Schedule not found") }
+    if !live(ctx, orgId, dashboardId) { return jsonError(404, "Dashboard not found") }
+    parcel := dashboardParcel(ctx, orgId, dashboardId, row.flag("attach_pdf"), row.text("timezone"))
+    sent := sendScheduled(ctx.services, orgId, id, parcel, true)
+    problem := sendProblem(sent)
+    if problem != "" { return jsonError(400, replace(problem, "The report could not", "The dashboard could not")) }
+    attached := parcel.files.length > 0
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "dashboard_notification.send", "dashboard_notification", id, Json { dashboardId, attempted: sent.outcome.routed.attempted, succeeded: sent.outcome.routed.succeeded, pdfAttached: attached })
+    return httpJson(200, sentWire(sent).merge(Json { pdfAttached: attached, slackFilesUploaded: sent.slackFiles }), Json {})
+}

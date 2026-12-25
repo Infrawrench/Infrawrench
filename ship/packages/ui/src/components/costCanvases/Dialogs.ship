@@ -1,0 +1,101 @@
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { trim } from "std/str"
+import { orgRequest } from "../organization"
+import { itemBy, setText } from "../services/form"
+import { PlacementDialog } from "../costReports/Placement"
+import { DeliveryForm } from "../delivery/DeliveryDialog"
+import { CostGraphForm } from "../dashboard/CostGraphConfigModal"
+import { ShareDialog } from "../ShareDialog"
+import { canvasPath, saveCanvas } from "./model"
+
+func commitChart(org: string, token: string, payload: string, title: string, config: string) string {
+    return saveCanvas(org,token,jsonSet(setText(payload,"name",title),"config",config))
+}
+
+func CanvasConfirm(instance: string, org: string, token: string, payload: string, canvas: string, deleting: bool,
+    changeBusy: (value: bool) => void, finish: (action: string, value: string) => void) {
+    var loaded = ""
+    var title = ""
+    var busy = false
+    var commit = false
+    var issue = ""
+    if loaded != instance {
+        loaded = instance
+        title = jsonField(canvas,"name")
+        busy = false
+        commit = false
+        issue = ""
+    }
+    if commit {
+        commit = false
+        if !busy {
+            busy = true
+            changeBusy(true)
+            issue = ""
+            command := setText(payload,"name",title)
+            spawn (() => {
+                response := deleting ? orgRequest(org,token,"DELETE",canvasPath(jsonField(canvas,"id")),"") : saveCanvas(org,token,command)
+                if instance != loaded { return }
+                busy = false
+                changeBusy(false)
+                issue = jsonField(response,"error")
+                if issue == "" { finish(deleting ? "deleted" : "refresh","") }
+            })()
+        }
+    }
+    placements := jsonField(payload,"placements")
+    label := deleting ? "Delete canvas" : "Rename canvas"
+    disabled := busy || (!deleting && trim(title) == "")
+    return (
+        <div role="dialog" ariaModal ariaLabel={label} class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { if !busy { finish("cancel","") } }} />
+            <div class="relative w-[420px] p-6 bg-surface-raised border border-border-strong rounded-xl shadow-2xl flex flex-col gap-4">
+                <span class="text-base font-semibold text-on-surface">{label}</span>
+                {deleting ? (
+                    <div class="flex flex-col gap-3 text-sm text-on-surface-secondary">
+                        <span class="whitespace-normal">{"Delete the canvas \"" + title + "\"?"}</span>
+                        {placements != "" ? (<span class="whitespace-normal">{"Its card will also be removed from " + placements + "."}</span>) : null}
+                    </div>
+                ) : (
+                    <input id="canvas-name" ariaLabel="Canvas name" value={title} maxLength={120} disabled={busy} autoFocus
+                        onInput={(value) => { title = value }} onSubmit={() => { if !disabled { commit = true } }}
+                        class="bg-surface-overlay border border-border rounded-lg px-3 py-2 text-sm text-on-surface" />
+                )}
+                {issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{issue}</span>) : null}
+                <div class="flex items-center justify-end gap-2">
+                    <button disabled={busy} class="px-3 py-1.5 rounded-lg text-sm text-on-surface-muted hover:bg-surface-overlay" onClick={() => { finish("cancel","") }}>Cancel</button>
+                    <button disabled={disabled} class={"px-3 py-1.5 rounded-lg text-sm font-medium disabled:opacity-50 " + (deleting ? "bg-danger text-white" : "bg-accent text-on-accent")} onClick={() => { commit = true }}>
+                        {deleting ? "Delete" : "Rename"}
+                    </button>
+                </div>
+            </div>
+        </div>
+    )
+}
+
+export func CanvasDialog(org: string, token: string, instance: string, payload: string,
+    changeBusy: (value: bool) => void, finish: (action: string, value: string) => void) {
+    canvas := jsonField(payload,"canvas")
+    mode := jsonField(payload,"action")
+    id := jsonField(canvas,"id")
+    if mode == "chart" {
+        block := itemBy(jsonSubArray(jsonField(canvas,"spec"),"blocks"),"id",jsonField(payload,"block"))
+        return (
+            <CostGraphForm org={org} token={token} instance={instance} initialTitle={jsonField(block,"title")} initial={jsonField(block,"config")}
+                close={() => { finish("cancel","") }} changeBusy={changeBusy}
+                commit={(original: string, title: string, config: string) => commitChart(org,token,payload,title,config)}
+                saved={(result: string) => { finish("refresh","") }} />
+        )
+    }
+    if mode == "share" {
+        return <ShareDialog org={org} token={token} instance={instance} kind="cost_canvas" objectId={id} name={jsonField(canvas,"name")} onClose={() => { finish("refresh","") }} />
+    }
+    if mode == "place" {
+        return <PlacementDialog org={org} token={token} instance={instance} row={canvas} canvas={true} changeBusy={changeBusy} finish={finish} />
+    }
+    if mode == "schedule" || mode == "delete-schedule" {
+        return <DeliveryForm org={org} token={token} instance={instance} path={canvasPath(id) + "/notifications"} dashboard={false} row={jsonField(payload,"delivery")}
+            deleting={mode == "delete-schedule"} changeBusy={changeBusy} cancel={() => { finish("cancel","") }} saved={() => { finish("refresh","") }} />
+    }
+    return <CanvasConfirm org={org} token={token} instance={instance} payload={payload} canvas={canvas} deleting={mode == "delete"} changeBusy={changeBusy} finish={finish} />
+}

@@ -1,0 +1,405 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, len, substring, indexOf, replace, toLower, toUpper } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { projectUrl } from "./api"
+
+export func pluginId() string {
+    return "supabase"
+}
+
+export func computeSizes() string[] {
+    return [
+        "nano",
+        "micro",
+        "small",
+        "medium",
+        "large",
+        "xlarge",
+        "2xlarge",
+        "4xlarge",
+        "8xlarge",
+        "12xlarge",
+        "16xlarge",
+        "24xlarge",
+        "24xlarge_optimized_memory",
+        "24xlarge_optimized_cpu",
+        "24xlarge_high_memory",
+        "48xlarge",
+        "48xlarge_optimized_memory",
+        "48xlarge_optimized_cpu",
+        "48xlarge_high_memory"
+    ]
+}
+
+export func computeAddonSizes() string[] {
+    return [
+        "micro",
+        "small",
+        "medium",
+        "large",
+        "xlarge",
+        "2xlarge",
+        "4xlarge",
+        "8xlarge",
+        "12xlarge",
+        "16xlarge",
+        "24xlarge",
+        "24xlarge_optimized_memory",
+        "24xlarge_optimized_cpu",
+        "24xlarge_high_memory",
+        "48xlarge",
+        "48xlarge_optimized_memory",
+        "48xlarge_optimized_cpu",
+        "48xlarge_high_memory"
+    ]
+}
+
+export func resourceId(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentTypeId: string,
+    parentExternalId: string,
+    createdAt: string
+) Json {
+    nowIso := isoFromMillis(now())
+    var out = Json {
+        id: resourceId(accountId, typeId, externalId),
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        out = out.set("parentResourceId", jsonValue(resourceId(accountId, parentTypeId, parentExternalId)))
+    }
+    return out
+}
+
+export func splitScoped(externalId: string) Json {
+    slash := indexOf(externalId, "/")
+    if slash <= 0 {
+        return Json { ref: externalId, rest: "" }
+    }
+    return Json {
+        ref: substring(externalId, 0, slash),
+        rest: substring(externalId, slash + 1, len(externalId))
+    }
+}
+
+export func epochToIso(ms: Json) string {
+    if ms.kind() != "number" { return "" }
+    val := ms.asNum()
+    if !finite(val) || val <= 0 { return "" }
+    return isoFromMillis(val)
+}
+
+export func splitList(value: string) string[] {
+    normalized := replace(value, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func toBranch(b: Json, accountId: string) Json {
+    parentRef := b.text("parent_project_ref")
+    branchId := b.text("id")
+    createdAt := b.text("created_at")
+    var fields = Json {
+        name: b.text("name"),
+        branchRef: b.text("project_ref"),
+        parentRef,
+        gitBranch: b.text("git_branch"),
+        persistent: b.flag("persistent"),
+        isDefault: b.flag("is_default"),
+        withData: b.flag("with_data"),
+        status: b.text("status"),
+        projectStatus: b.text("preview_project_status"),
+        notifyUrl: b.text("notify_url"),
+        deletionScheduledAt: b.text("deletion_scheduled_at"),
+        createdAt,
+        updatedAt: b.text("updated_at")
+    }
+    if b.get("pr_number").kind() == "number" {
+        fields = fields.set("prNumber", b.get("pr_number"))
+    }
+    return makeInstance(
+        accountId,
+        "supabase-branch",
+        parentRef + "/" + branchId,
+        b.text("name"),
+        fields,
+        "supabase-project",
+        parentRef,
+        createdAt
+    )
+}
+
+export func toFunction(fn: Json, ref: string, accountId: string) Json {
+    createdAt := epochToIso(fn.get("created_at"))
+    slug := fn.text("slug")
+    name := fn.text("name")
+    verifyJwtVal := fn.get("verify_jwt")
+    verifyJwt := verifyJwtVal.kind() == "boolean" ? verifyJwtVal.asBool() : true
+    importMapVal := fn.get("import_map")
+    importMap := importMapVal.kind() == "boolean" ? importMapVal.asBool() : false
+    var fields = Json {
+        name,
+        slug,
+        projectRef: ref,
+        status: fn.text("status"),
+        verifyJwt,
+        entrypointPath: fn.text("entrypoint_path"),
+        importMap,
+        url: projectUrl(ref) + "/functions/v1/" + slug,
+        functionId: fn.text("id"),
+        createdAt,
+        updatedAt: epochToIso(fn.get("updated_at"))
+    }
+    if fn.get("version").kind() == "number" {
+        fields = fields.set("version", fn.get("version"))
+    }
+    return makeInstance(
+        accountId,
+        "supabase-function",
+        ref + "/" + slug,
+        name != "" ? name : slug,
+        fields,
+        "supabase-project",
+        ref,
+        createdAt
+    )
+}
+
+export func toApiKey(key: Json, ref: string, accountId: string) Json {
+    keyName := key.text("name")
+    keyId := key.text("id") != "" ? key.text("id") : "legacy-" + keyName
+    keyType := key.text("type") != "" ? key.text("type") : "legacy"
+    tmpl := key.get("secret_jwt_template")
+    roleVal := tmpl.kind() == "object" ? tmpl.get("role") : jsonValue(null)
+    role := roleVal.kind() == "string" ? roleVal.asText() : ""
+    createdAt := key.text("inserted_at")
+    fields := Json {
+        name: keyName,
+        projectRef: ref,
+        "type": keyType,
+        description: key.text("description"),
+        prefix: key.text("prefix"),
+        role,
+        createdAt,
+        updatedAt: key.text("updated_at")
+    }
+    return makeInstance(
+        accountId,
+        "supabase-api-key",
+        ref + "/" + keyId,
+        keyName,
+        fields,
+        "supabase-project",
+        ref,
+        createdAt
+    )
+}
+
+export func toBucket(b: Json, ref: string, accountId: string) Json {
+    var mimes: string[] = []
+    for m in b.rows("allowed_mime_types") {
+        s := m.asText()
+        if s != "" { mimes.push(s) }
+    }
+    createdAt := b.text("created_at")
+    var fields = Json {
+        name: b.text("name"),
+        projectRef: ref,
+        public: b.flag("public"),
+        allowedMimeTypes: join(mimes, ", "),
+        owner: b.text("owner"),
+        createdAt,
+        updatedAt: b.text("updated_at")
+    }
+    if b.get("file_size_limit").kind() == "number" {
+        fields = fields.set("fileSizeLimit", b.get("file_size_limit"))
+    }
+    return makeInstance(
+        accountId,
+        "supabase-bucket",
+        ref + "/" + b.text("id"),
+        b.text("name"),
+        fields,
+        "supabase-project",
+        ref,
+        createdAt
+    )
+}
+
+export func toReadReplica(db: Json, ref: string, accountId: string) Json {
+    ident := db.text("identifier")
+    var fields = Json {
+        identifier: ident,
+        projectRef: ref,
+        region: db.text("region"),
+        status: db.text("status"),
+        computeSize: db.text("infra_compute_size")
+    }
+    if db.get("disk_volume_size_gb").kind() == "number" {
+        fields = fields.set("diskSizeGb", db.get("disk_volume_size_gb"))
+    }
+    return makeInstance(
+        accountId,
+        "supabase-read-replica",
+        ref + "/" + ident,
+        ident,
+        fields,
+        "supabase-project",
+        ref,
+        ""
+    )
+}
+
+export func toSsoProvider(p: Json, ref: string, accountId: string) Json {
+    saml := p.get("saml")
+    entityId := saml.kind() == "object" && saml.text("entity_id") != "" ? saml.text("entity_id") : p.text("id")
+    var domains: string[] = []
+    for d in p.rows("domains") {
+        dom := d.text("domain")
+        if dom != "" { domains.push(dom) }
+    }
+    createdAt := p.text("created_at")
+    fields := Json {
+        entityId,
+        projectRef: ref,
+        metadataUrl: saml.kind() == "object" ? saml.text("metadata_url") : "",
+        domains: join(domains, ", "),
+        nameIdFormat: saml.kind() == "object" ? saml.text("name_id_format") : "",
+        createdAt
+    }
+    return makeInstance(
+        accountId,
+        "supabase-sso-provider",
+        ref + "/" + p.text("id"),
+        entityId,
+        fields,
+        "supabase-project",
+        ref,
+        createdAt
+    )
+}
+
+func thirdPartyLabel(t: Json) string {
+    url := t.text("oidc_issuer_url") != "" ? t.text("oidc_issuer_url") : t.text("jwks_url")
+    if url == "" {
+        tType := t.text("type")
+        return tType != "" ? tType : "Custom JWKS"
+    }
+    parsed := resolveUrl(url, "")
+    if parsed.kind() == "object" && parsed.text("hostname") != "" {
+        port := parsed.text("port")
+        return port != "" ? parsed.text("hostname") + ":" + port : parsed.text("hostname")
+    }
+    return url
+}
+
+export func toThirdPartyAuth(t: Json, ref: string, accountId: string) Json {
+    createdAt := t.text("inserted_at")
+    fields := Json {
+        "type": t.text("type"),
+        projectRef: ref,
+        oidcIssuerUrl: t.text("oidc_issuer_url"),
+        jwksUrl: t.text("jwks_url"),
+        resolvedAt: t.text("resolved_at"),
+        createdAt
+    }
+    return makeInstance(
+        accountId,
+        "supabase-third-party-auth",
+        ref + "/" + t.text("id"),
+        thirdPartyLabel(t),
+        fields,
+        "supabase-project",
+        ref,
+        createdAt
+    )
+}
+
+export func toSigningKey(k: Json, ref: string, accountId: string) Json {
+    keyId := k.text("id")
+    shortId := len(keyId) > 8 ? substring(keyId, 0, 8) : keyId
+    algo := k.text("algorithm")
+    pubJwk := k.get("public_jwk")
+    createdAt := k.text("created_at")
+    fields := Json {
+        algorithm: algo,
+        projectRef: ref,
+        status: k.text("status"),
+        publicJwk: pubJwk.present() ? pubJwk.encode() : "",
+        createdAt,
+        updatedAt: k.text("updated_at")
+    }
+    return makeInstance(
+        accountId,
+        "supabase-signing-key",
+        ref + "/" + keyId,
+        algo + " · " + shortId,
+        fields,
+        "supabase-project",
+        ref,
+        createdAt
+    )
+}
+
+export func projectHealth(status: string) string {
+    if status == "ACTIVE_HEALTHY" { return "healthy" }
+    if status == "ACTIVE_UNHEALTHY" { return "degraded" }
+    if status == "INACTIVE" { return "info" }
+    if status == "COMING_UP" || status == "RESTORING" || status == "UPGRADING" ||
+        status == "RESTARTING" || status == "RESIZING" || status == "PAUSING" ||
+        status == "GOING_DOWN" || status == "INIT_READ_REPLICA" ||
+        status == "CREATING_PROJECT" || status == "RUNNING_MIGRATIONS" {
+        return "provisioning"
+    }
+    if status == "INIT_FAILED" || status == "RESTORE_FAILED" || status == "PAUSE_FAILED" ||
+        status == "REMOVED" || status == "MIGRATIONS_FAILED" ||
+        status == "FUNCTIONS_FAILED" || status == "INIT_READ_REPLICA_FAILED" {
+        return "error"
+    }
+    if status == "MIGRATIONS_PASSED" || status == "FUNCTIONS_DEPLOYED" {
+        return "healthy"
+    }
+    return "unknown"
+}
+
+export func statusLabel(status: string) string {
+    if status == "ACTIVE_HEALTHY" { return "Active (healthy)" }
+    if status == "ACTIVE_UNHEALTHY" { return "Active (unhealthy)" }
+    if status == "INACTIVE" { return "Paused" }
+    if status == "" { return "" }
+    parts := split(toLower(status), "_")
+    var words: string[] = []
+    var i = 0
+    for w in parts {
+        if i == 0 && len(w) > 0 {
+            words.push(toUpper(substring(w, 0, 1)) + substring(w, 1, len(w)))
+        } else {
+            words.push(w)
+        }
+        i = i + 1
+    }
+    return join(words, " ")
+}

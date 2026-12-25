@@ -1,0 +1,124 @@
+import { SshClient, dialSsh } from "std/ssh"
+import { oneshot, awaitOneshotTimeout } from "std/sync"
+import { get as env } from "std/env"
+import { isSocket, platform, fileExists, homeDir } from "std/fs"
+import { jsonValue } from "std/json"
+import { HostReview, verifyHost, validEndpoint } from "./trust"
+
+export struct Connection {
+    finish: (reason: string) => void
+    closed: () => bool
+}
+
+func passwordAgent() string {
+    os := platform()
+    if os == "win32" {
+        socket := env("SSH_AUTH_SOCK")
+        pipe := socket == "" ? "\\\\.\\pipe\\openssh-ssh-agent" : socket
+        return fileExists(pipe) ? pipe : ""
+    }
+    home := homeDir()
+    if home == "" { return "" }
+    extra := os == "darwin" ? "/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock" : "/snap/1password/current/.1password/agent.sock"
+    for suffix in ["/.1password/agent.sock",extra] {
+        socket := home + suffix
+        if isSocket(socket) { return socket }
+    }
+    return ""
+}
+
+func options(config: Json, forward: bool) Json {
+    key := config.text("privateKey")
+    var agentSocket = ""
+    var privateKey = key
+    if key == "__pageant__" || key == "__1password__" {
+        // A full external agent cannot be forwarded in place of one key.
+        if forward { return jsonValue(null) }
+        agentSocket = key == "__pageant__" ? "pageant" : passwordAgent()
+        if agentSocket == "" { return jsonValue(null) }
+        privateKey = ""
+    }
+    return Json {
+        host: config.text("host"),
+        port: config.num("port"),
+        username: config.text("username"),
+        privateKey,
+        agentSocket,
+        agentForward: forward,
+        readyTimeoutMs: 90000,
+        compress: ["zlib@openssh.com","none"]
+    }
+}
+
+export func connect(path: string, config: Json, forward: bool, review: HostReview, ready: (client: SshClient) => void, ended: (reason: string) => void) Connection {
+    var stopped = false
+    closed := () => stopped
+    var handles: SshClient[] = []
+    finish := (reason: string) => {
+        if stopped { return }
+        stopped = true
+        if handles.length > 0 && handles[0].present() {
+            if reason == "" { handles[0].end() } else { handles[0].destroy() }
+        }
+        ended(reason)
+    }
+    link := Connection { finish, closed }
+    if !validEndpoint(config) {
+        finish("Invalid SSH endpoint.")
+        return link
+    }
+    opts := options(config, forward)
+    if !opts.present() {
+        finish("The selected SSH agent or key is unavailable.")
+        return link
+    }
+    verify := (hostKeyBase64: string) => {
+        if stopped { return false }
+        problem := verifyHost(path, config, hostKeyBase64, review, closed)
+        if stopped { return false }
+        if problem != "" {
+            finish(problem)
+            return false
+        }
+        return true
+    }
+    onReady := (client: SshClient) => {
+        if stopped { return }
+        ready(client)
+    }
+    onClose := (reason: string) => {
+        finish(reason)
+    }
+    clientHandle := dialSsh(opts, verify, onReady, onClose)
+    handles.push(clientHandle)
+    if !clientHandle.present() {
+        finish("The selected SSH agent or key is unavailable.")
+        return link
+    }
+    return link
+}
+
+// Resolve once on completion, disconnect or deadline. A ready callback
+// arriving after cancellation must never dispatch the operation.
+export func withConnection(path: string, config: Json, review: HostReview, timeout: number, operation: async (client: SshClient) => Json) Json {
+    done := oneshot()
+    reject := (reason: string) => {
+        done.resolve(Json { error: reason })
+    }
+    runOp := (client: SshClient) => {
+        result := operation(client)
+        if !result.present() {
+            reject("SSH operation failed.")
+            return
+        }
+        done.resolve(result)
+    }
+    link := connect(path, config, false, review, (client: SshClient) => { runOp(client) }, reject)
+    result := awaitOneshotTimeout(done, timeout)
+    if !result.present() {
+        link.finish("SSH operation timed out.")
+        return Json { error: "SSH operation timed out." }
+    }
+    link.finish(result.text("error"))
+    return result
+}

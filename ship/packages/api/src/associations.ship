@@ -1,0 +1,112 @@
+// Fields filled in from another resource's output, and secret fields set by hand.
+import { dict, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { uuid } from "std/crypto"
+import { endsWith } from "std/str"
+import { HttpReply, httpJson } from "std/http"
+import { currentUnixSec, isoAt } from "./auth"
+import { findRow } from "./found"
+import { declaredTypes, inventory } from "./inventory"
+import { storeValue } from "./secret_store"
+import { callProvider, peerReachable, peerShown } from "./provider_call"
+import { ApiServices, jsonError } from "./types"
+import { ClientReply } from "@infrawrench/ship-plugin-base/types"
+
+func resourceRow(services: ApiServices, orgId: string, id: string) Json {
+    return findRow(services.db, "SELECT id, plugin_id, resource_type_id, account_id FROM resources WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)]).row
+}
+
+// Every kind of resource with an output that can fill this field, as
+// {pluginId, typeId, outputKey, link}. A link says when it applies.
+func sourcesFor(types: Json[], consumer: Json, fieldKey: string) Json[] {
+    var out: Json[] = []
+    known := dict<bool>()
+    linked := dict<bool>()
+    var field = Json {}
+    for d in types {
+        t := d.get("type")
+        kind := d.text("pluginId") + "/" + t.text("id")
+        known.put(kind, true)
+        for link in t.rows("peerIntegrations") {
+            if link.text("pluginId") != consumer.text("plugin_id") { continue }
+            for m in link.rows("credentialMappings") {
+                if m.text("credentialKey") != fieldKey { continue }
+                linked.put(kind, true)
+                out.push(Json { pluginId: d.get("pluginId"), typeId: t.get("id"), outputKey: m.get("outputKey"), link })
+            }
+        }
+        if kind == consumer.text("plugin_id") + "/" + consumer.text("resource_type_id") {
+            for f in t.rows("fields") { if f.text("key") == fieldKey { field = f } }
+        }
+    }
+    for s in field.rows("resolvableFrom") {
+        kind := s.text("pluginId") + "/" + s.text("resourceTypeId")
+        if linked.has(kind) || !known.has(kind) { continue }
+        linked.put(kind, true)
+        out.push(Json { pluginId: s.get("pluginId"), typeId: s.get("resourceTypeId"), outputKey: s.get("outputKey") })
+    }
+    return out
+}
+
+export func candidates(services: ApiServices, orgId: string, resourceId: string, fieldKey: string, logoOf: (pluginId: string) => string) HttpReply {
+    consumer := resourceRow(services, orgId, resourceId)
+    if consumer.text("id") == "" { return jsonError(404, "Resource not found") }
+    sources := sourcesFor(declaredTypes(services), consumer, fieldKey)
+    var out: Json[] = []
+    if sources.length > 0 {
+        for item in inventory(services, orgId) {
+            if item.id == resourceId { continue }
+            for s in sources {
+                if s.text("pluginId") != item.pluginId || s.text("typeId") != item.typeId { continue }
+                link := s.get("link")
+                if link.present() && !(peerShown(link, item.fields) && peerReachable(link, item.fields)) { continue }
+                out.push(Json { resourceId: item.id, pluginId: item.pluginId, resourceTypeId: item.typeId, accountId: item.accountId, displayName: item.name, outputKey: s.get("outputKey"), pluginLogoSvg: logoOf(item.pluginId) })
+                break
+            }
+        }
+    }
+    return httpJson(200, jsonValue(sorted(out, (a: Json, b: Json) => {
+        named := compareLabels(a.text("displayName"), b.text("displayName"))
+        return named != 0 ? named : compareLabels(a.text("resourceId"), b.text("resourceId"))
+    })), Json {})
+}
+
+// The other resource's plugin, type and account come from its stored row, so a
+// request cannot point the field at the wrong account.
+export func associate(services: ApiServices, orgId: string, consumerId: string, fieldKey: string, providerId: string, outputKey: string) HttpReply {
+    if resourceRow(services, orgId, consumerId).text("id") == "" { return jsonError(404, "Resource not found") }
+    provider := resourceRow(services, orgId, providerId)
+    if provider.text("id") == "" { return jsonError(404, "Provider resource not found") }
+    stamp := jsonValue(isoAt(currentUnixSec(services)))
+    linked := findRow(
+        services.db,
+        "INSERT INTO associations (id, consumer_resource_id, consumer_field_key, provider_resource_id, provider_output_key, sync_version) VALUES ($1, $2, $3, $4, $5, COALESCE((SELECT MAX(a.sync_version) FROM associations a JOIN resources r ON r.id = a.consumer_resource_id WHERE r.organization_id = $6), 0) + 1) ON CONFLICT (consumer_resource_id, consumer_field_key) DO UPDATE SET provider_resource_id = excluded.provider_resource_id, provider_output_key = excluded.provider_output_key, sync_version = excluded.sync_version, updated_at = $7 RETURNING id",
+        [jsonValue(uuid()), jsonValue(consumerId), jsonValue(fieldKey), jsonValue(providerId), jsonValue(outputKey), jsonValue(orgId), stamp]
+    )
+    if linked.problem != "" { return jsonError(500, "Could not save the association: " + linked.problem) }
+    // No value yet: the next pass over references fills it in.
+    pointed := findRow(
+        services.db,
+        "INSERT INTO secret_field_states (id, resource_id, field_key, resolution_kind, source_plugin_id, source_resource_type_id, source_resource_id, source_account_id, source_output_key) VALUES ($1, $2, $3, 'output-ref', $4, $5, $6, $7, $8) ON CONFLICT (resource_id, field_key) DO UPDATE SET resolution_kind = 'output-ref', encrypted_value = NULL, value_iv = NULL, source_plugin_id = excluded.source_plugin_id, source_resource_type_id = excluded.source_resource_type_id, source_resource_id = excluded.source_resource_id, source_account_id = excluded.source_account_id, source_output_key = excluded.source_output_key, cached_encrypted_value = NULL, cached_value_iv = NULL, cached_at = NULL, updated_at = $9 RETURNING id",
+        [jsonValue(uuid()), jsonValue(consumerId), jsonValue(fieldKey), provider.get("plugin_id"), provider.get("resource_type_id"), provider.get("id"), provider.get("account_id"), jsonValue(outputKey), stamp]
+    )
+    if pointed.problem != "" { return jsonError(500, "Could not save the reference: " + pointed.problem) }
+    return httpJson(200, Json { ok: true }, Json {})
+}
+
+// The provider hears first, so nothing is stored that it has not accepted.
+export func setSecret(services: ApiServices, orgId: string, resourceId: string, fieldKey: string, value: string) HttpReply {
+    row := resourceRow(services, orgId, resourceId)
+    if row.text("id") == "" { return jsonError(404, "Resource not found") }
+    refused := match callProvider(services, orgId, row.text("account_id"), "applySecretReroll", [row.get("resource_type_id"), row.get("id"), row.get("account_id"), jsonValue(fieldKey), jsonValue(value)]) {
+        // Most providers keep no copy to update, and a deleted account has none.
+        ClientReply.Err(message, status) => endsWith(message, " does not support this.") || status == 404 ? "" : message,
+        _ => "",
+    }
+    if refused != "" { return jsonError(502, "The provider refused the new value: " + refused) }
+    problem := storeValue(services, resourceId, fieldKey, value)
+    if problem != "" { return jsonError(500, "Could not store the secret: " + problem) }
+    _unlinked := findRow(services.db, "DELETE FROM associations WHERE consumer_resource_id = $1 AND consumer_field_key = $2 RETURNING id", [jsonValue(resourceId), jsonValue(fieldKey)])
+    return httpJson(200, Json { ok: true }, Json {})
+}

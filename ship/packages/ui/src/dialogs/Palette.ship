@@ -1,0 +1,75 @@
+import { pushPath } from "std/router"
+import { uuid } from "std/crypto"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { saveSelectedOrg } from "@infrawrench/ship-ui-core/profile"
+import { toolKeyFromPath } from "@infrawrench/ship-ui-core/routes"
+import { CommandPalette } from "../command-palette/CommandPalette"
+import { PaletteRow, starrable } from "../command-palette/model"
+import { toolDestination } from "../components/settings/GitSection"
+import { isDeepLink, openDeepLink } from "../state/deepLink"
+import { openWorkspaceTarget } from "../state/openTarget"
+import { Workspace } from "../state/Workspace"
+
+export func Palette(app: Workspace) {
+    return (
+        <CommandPalette
+            stars={app.stars.items}
+            showGit={app.settings.forgeVisible}
+            disabledProducts={app.session.disabledProducts}
+            grants={app.session.grants}
+            query={app.palette.query}
+            selectedIndex={app.palette.index}
+            org={app.session.orgId}
+            dashboards={app.dashboard.rows}
+            accounts={app.account.rows}
+            onQueryChange={(q: string) => {
+                // A link copied from an editor extension, pasted here.
+                if app.desktop && isDeepLink(q) { app.palette.open = false; openDeepLink(app,q); return }
+                app.palette.query = q
+                app.palette.index = 0
+            }}
+            onClose={() => { app.palette.open = false }}
+            orgs={app.session.organizations} recents={app.nav.recentTabs} desktop={app.desktop} local={app.palette.local} remote={app.palette.remote}
+            busy={app.palette.loading} issue={app.palette.error} canStar={app.stars.ready && !app.stars.saving}
+            onSelect={(index: number) => { app.palette.index = index }}
+            onToggleStar={(item: PaletteRow) => {
+                if !app.stars.saving && app.stars.ready && starrable(item) {
+                    app.stars.name = item.label
+                    app.stars.kind = item.kind
+                    app.stars.request = item.id
+                }
+            }}
+            onActivate={(item: PaletteRow, modified: bool) => {
+                app.palette.open = false
+                if item.action == "switch" {
+                    app.session.orgId = item.path
+                    app.session.orgName = item.title
+                    saveSelectedOrg(item.path,item.title)
+                    app.nav.route = pushPath("/home")
+                    app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,"/home","Home")
+                    return
+                }
+                if item.action == "create" || item.action == "add" {
+                    app.nav.sidebarCollapsed = false
+                    if item.action == "create" { app.dashboard.newDashName = ""; app.dashboard.addingDashboard = true }
+                    if item.action == "add" { app.account.pluginId = ""; app.account.pluginSearch = ""; app.account.add = true }
+                    return
+                }
+                if item.action == "forge" {
+                    if !app.settings.forgeVisible { return }
+                    dest := toolDestination("git",app.settings.forgeUrl)
+                    openWorkspaceTarget(app,dest,"Settings",false)
+                    return
+                }
+                if item.path == "" { return }
+                openWorkspaceTarget(app,item.path,item.title,modified && item.action == "open")
+                if item.action == "budget" { app.costs.requestBudget = true }
+                if item.kind == "budget" || item.action == "budget" { app.costs.section = "Overview" }
+                if item.kind == "saved_cost_filter" || item.kind == "business_metric" || item.kind == "scenario_model" {
+                    app.costs.section = "Allocation"
+                }
+                if item.action == "slo" || item.action == "report" { app.tools.createTarget = toolKeyFromPath(item.path); app.tools.create = uuid() }
+            }}
+        />
+    )
+}

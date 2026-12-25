@@ -1,0 +1,102 @@
+import { trim, startsWith, indexOf, substring, split, join, len } from "std/str"
+import { suffix } from "./syntax"
+
+func literal(value: string) Json {
+    return Json { kind: "literal", value }
+}
+
+func reference(kind: string, args: string[]) Json {
+    if kind == "secret" {
+        if args.length != 1 || args[0] == "" { return Json { message: "secret() takes one argument: secret(\"<name>\")" } }
+        return Json { kind: "secret", name: args[0] }
+    }
+    if args.length == 3 {
+        slash := indexOf(args[0],"/")
+        rest := suffix(args[0],slash+1)
+        at := indexOf(rest,"@")
+        if slash <= 0 || rest == "" || at == 0 || at == len(rest)-1 || args[1] == "" || args[2] == "" {
+            return Json { message: "resource() by name takes resource(\"<plugin>/<type>[@<account>]\", \"<name>\", \"<output>\")" }
+        }
+        resourceTypeId := at < 0 ? rest : substring(rest,0,at)
+        var target = Json { pluginId: substring(args[0],0,slash), resourceTypeId, name: args[1] }
+        if at >= 0 { target = target.set("account",suffix(rest,at+1)) }
+        return Json { kind: "named-resource", "match": target, output: args[2] }
+    }
+    if args.length != 2 || args[0] == "" || args[1] == "" {
+        return Json { message: "resource() takes resource(\"<id>\", \"<output>\") or resource(\"<plugin>/<type>\", \"<name>\", \"<output>\")" }
+    }
+    return Json { kind: "resource", resourceId: args[0], output: args[1] }
+}
+
+func beforeComment(text: string) string {
+    var space = false
+    var offset = 0
+    for ch in split(text,"") {
+        if space && ch == "#" { return trim(substring(text,0,offset)) }
+        offset = offset + len(ch)
+        space = trim(ch) == ""
+    }
+    return text
+}
+
+func trailing(text: string) bool {
+    rest := trim(text)
+    return rest != "" && !startsWith(rest,"#")
+}
+
+// Walk Unicode characters once. The offset is in the UTF-16 units used by substring.
+func quoted(text: string) Json {
+    delimiter := substring(text,0,1)
+    var escaped = false
+    var chars: string[] = []
+    var offset = 1
+    for ch in split(suffix(text,1),"") {
+        offset = offset + len(ch)
+        if escaped {
+            chars.push(ch == "n" ? "\n" : ch == "t" ? "\t" : ch == "r" ? "\r" : ch)
+            escaped = false
+        } else if ch == delimiter {
+            return Json { text: join(chars,""), rest: trim(suffix(text,offset)) }
+        } else if delimiter == "\"" && ch == "\\" {
+            escaped = true
+        } else {
+            chars.push(ch)
+        }
+    }
+    return Json { message: "Unterminated quoted value", multiline: delimiter == "\"" }
+}
+
+func call(kind: string, raw: string) Json {
+    malformed := Json { message: "Malformed reference: write resource(\"<id>\", \"<output>\") or secret(\"<name>\")" }
+    var text = trim(raw)
+    var args: string[] = []
+    if !startsWith(text,")") {
+        for {
+            if !startsWith(text,"\"") { return malformed }
+            item := quoted(text)
+            if item.get("message").present() { return malformed }
+            args.push(item.text("text"))
+            text = item.text("rest")
+            if !startsWith(text,",") { break }
+            text = trim(suffix(text,1))
+        }
+    }
+    if !startsWith(text,")") || trailing(suffix(text,1)) { return malformed }
+    return reference(kind,args)
+}
+
+export func parseValue(raw: string) Json {
+    text := trim(raw)
+    if startsWith(text,"\"") || startsWith(text,"'") {
+        q := quoted(text)
+        if q.get("message").present() { return q }
+        if trailing(q.text("rest")) { return Json { message: "Unexpected text after a quoted value" } }
+        return literal(q.text("text"))
+    }
+    paren := indexOf(text,"(")
+    if paren > 0 {
+        kind := trim(substring(text,0,paren))
+        if kind == "resource" || kind == "secret" { return call(kind,suffix(text,paren+1)) }
+    }
+    return literal(beforeComment(text))
+}

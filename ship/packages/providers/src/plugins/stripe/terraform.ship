@@ -1,0 +1,248 @@
+import { jsonValue } from "std/json"
+import { split, trim, toLower } from "std/str"
+import {
+    fieldBool,
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+import {
+    rtEventDestination,
+    rtMeter,
+    rtPrice,
+    rtProduct,
+    rtWebhookEndpoint
+} from "./mappers"
+
+func splitList(value: string) string[] {
+    var out: string[] = []
+    for part in split(value, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func tfStrList(items: string[]) Json {
+    var out: Json[] = []
+    for item in items { out.push(tfStr(item)) }
+    return tfList(out)
+}
+
+func setOptStr(attrs: Json, key: string, val: string) Json {
+    if val != "" { return attrs.set(key, tfStr(val)) }
+    return attrs
+}
+
+export func mapStripeTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    importId := resource.text("externalId")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == rtWebhookEndpoint() {
+        url := fieldString(fields, "url")
+        events := splitList(fieldString(fields, "enabledEvents"))
+        if url == "" || events.length == 0 { return jsonValue(null) }
+        var attrs = Json {
+            url: tfStr(url),
+            enabled_events: tfStrList(events)
+        }
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        attrs = setOptStr(attrs, "api_version", fieldString(fields, "apiVersion"))
+        if fieldBool(fields, "connect") {
+            attrs = attrs.set("connect", tfBool(true))
+        }
+        desc := fieldString(fields, "description")
+        resName := desc != "" ? desc : resource.text("displayName")
+        var resObj = Json {
+            "type": "stripe_webhook_endpoint",
+            name: resName,
+            attributes: attrs,
+            comments: [
+                "The signing secret is only returned when Terraform creates the endpoint; an imported endpoint keeps its existing secret."
+            ]
+        }
+        if importId != "" { resObj = resObj.set("importId", jsonValue(importId)) }
+        return Json { resource: resObj }
+    }
+
+    if rtId == rtProduct() {
+        name := fieldString(fields, "name")
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name) }
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        attrs = setOptStr(attrs, "unit_label", fieldString(fields, "unitLabel"))
+        attrs = setOptStr(attrs, "statement_descriptor", fieldString(fields, "statementDescriptor"))
+        attrs = setOptStr(attrs, "tax_code", fieldString(fields, "taxCode"))
+        attrs = setOptStr(attrs, "url", fieldString(fields, "url"))
+        activeVal := fields.get("active")
+        if activeVal.kind() == "boolean" && !activeVal.asBool() {
+            attrs = attrs.set("active", tfBool(false))
+        }
+        var resObj = Json {
+            "type": "stripe_product",
+            name,
+            attributes: attrs
+        }
+        if importId != "" { resObj = resObj.set("importId", jsonValue(importId)) }
+        return Json { resource: resObj }
+    }
+
+    if rtId == rtPrice() {
+        currency := toLower(fieldString(fields, "currency"))
+        scheme := fieldString(fields, "billingScheme")
+        unitAmountVal := fieldNumber(fields, "unitAmount")
+        if currency == "" || scheme == "tiered" || unitAmountVal.kind() != "number" {
+            return jsonValue(null)
+        }
+        var attrs = Json {
+            currency: tfStr(currency),
+            unit_amount: tfNum(unitAmountVal.asNum())
+        }
+        attrs = setOptStr(attrs, "product", fieldString(fields, "productId"))
+        attrs = setOptStr(attrs, "nickname", fieldString(fields, "nickname"))
+        attrs = setOptStr(attrs, "lookup_key", fieldString(fields, "lookupKey"))
+        tax := fieldString(fields, "taxBehavior")
+        if tax != "" && tax != "unspecified" {
+            attrs = attrs.set("tax_behavior", tfStr(tax))
+        }
+        activeVal := fields.get("active")
+        if activeVal.kind() == "boolean" && !activeVal.asBool() {
+            attrs = attrs.set("active", tfBool(false))
+        }
+        interval := fieldString(fields, "interval")
+        if interval != "" {
+            var recurring = Json { interval: tfStr(interval) }
+            countVal := fieldNumber(fields, "intervalCount")
+            if countVal.kind() == "number" && countVal.asNum() > 1 {
+                recurring = recurring.set("interval_count", tfNum(countVal.asNum()))
+            }
+            usage := fieldString(fields, "usageType")
+            if usage != "" { recurring = recurring.set("usage_type", tfStr(usage)) }
+            meter := fieldString(fields, "meterId")
+            if meter != "" { recurring = recurring.set("meter", tfStr(meter)) }
+            attrs = attrs.set("recurring", tfBlock(recurring))
+        }
+        var resObj = Json {
+            "type": "stripe_price",
+            name: resource.text("displayName"),
+            attributes: attrs,
+            comments: ["Stripe prices are immutable: changing an amount creates a new price."]
+        }
+        if importId != "" { resObj = resObj.set("importId", jsonValue(importId)) }
+        return Json { resource: resObj }
+    }
+
+    if rtId == rtMeter() {
+        displayName := fieldString(fields, "displayName")
+        eventName := fieldString(fields, "eventName")
+        if displayName == "" || eventName == "" { return jsonValue(null) }
+        var attrs = Json {
+            display_name: tfStr(displayName),
+            event_name: tfStr(eventName)
+        }
+        formula := fieldString(fields, "aggregation")
+        if formula != "" {
+            attrs = attrs.set("default_aggregation", tfBlock(Json { formula: tfStr(formula) }))
+        }
+        customerKey := fieldString(fields, "customerPayloadKey")
+        if customerKey != "" {
+            attrs = attrs.set("customer_mapping", tfBlock(Json {
+                event_payload_key: tfStr(customerKey),
+                "type": tfStr("by_id")
+            }))
+        }
+        valueKey := fieldString(fields, "valuePayloadKey")
+        if valueKey != "" {
+            attrs = attrs.set("value_settings", tfBlock(Json {
+                event_payload_key: tfStr(valueKey)
+            }))
+        }
+        attrs = setOptStr(attrs, "event_time_window", fieldString(fields, "eventTimeWindow"))
+        var resObj = Json {
+            "type": "stripe_billing_meter",
+            name: displayName,
+            attributes: attrs
+        }
+        if importId != "" { resObj = resObj.set("importId", jsonValue(importId)) }
+        return Json { resource: resObj }
+    }
+
+    if rtId == rtEventDestination() {
+        name := fieldString(fields, "name")
+        destType := fieldString(fields, "type")
+        payload := fieldString(fields, "eventPayload")
+        events := splitList(fieldString(fields, "enabledEvents"))
+        if name == "" || destType == "" || payload == "" || events.length == 0 {
+            return jsonValue(null)
+        }
+        var attrs = Json {
+            name: tfStr(name),
+            "type": tfStr(destType),
+            event_payload: tfStr(payload),
+            enabled_events: tfStrList(events)
+        }
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        attrs = setOptStr(attrs, "snapshot_api_version", fieldString(fields, "snapshotApiVersion"))
+        fromList := splitList(fieldString(fields, "eventsFrom"))
+        if fromList.length > 0 {
+            attrs = attrs.set("events_from", tfStrList(fromList))
+        }
+        if destType == "webhook_endpoint" {
+            url := fieldString(fields, "url")
+            if url == "" { return jsonValue(null) }
+            attrs = attrs.set("webhook_endpoint", tfBlock(Json { url: tfStr(url) }))
+        } else if destType == "amazon_eventbridge" {
+            region := fieldString(fields, "awsRegion")
+            if region == "" { return jsonValue(null) }
+            attrs = attrs.set("amazon_eventbridge", tfBlock(Json {
+                aws_account_id: tfStr(fieldString(fields, "awsAccountId")),
+                aws_region: tfStr(region)
+            }))
+        } else if destType == "azure_event_grid" {
+            attrs = attrs.set("azure_event_grid", tfMap(Json {
+                azure_region: tfStr(fieldString(fields, "azureRegion")),
+                azure_resource_group_name: tfStr(fieldString(fields, "azureResourceGroup")),
+                azure_subscription_id: tfStr(fieldString(fields, "azureSubscriptionId"))
+            }))
+        } else {
+            return jsonValue(null)
+        }
+        var resObj = Json {
+            "type": "stripe_v2_core_event_destination",
+            name,
+            attributes: attrs
+        }
+        if importId != "" { resObj = resObj.set("importId", jsonValue(importId)) }
+        return Json { resource: resObj }
+    }
+
+    return jsonValue(null)
+}
+
+export func stripeTerraformExport() Json {
+    return Json {
+        provider: Json { name: "stripe", source: "stripe/stripe", version: "~> 0.3" },
+        providerConfig: Json { api_key: tfRef("var.stripe_api_key") },
+        variables: [
+            Json {
+                name: "stripe_api_key",
+                description: "Stripe secret or restricted API key",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            rtWebhookEndpoint(),
+            rtProduct(),
+            rtPrice(),
+            rtMeter(),
+            rtEventDestination()
+        ]
+    }
+}

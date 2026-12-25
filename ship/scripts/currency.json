@@ -1,0 +1,22 @@
+{
+  "csv": "from,to,rate,effective_from,effective_to,billing_period\nEUR,USD,1.08,2026-01-01,,\nGBP,USD,0,2026-01-01,,\n",
+  "preview": {
+    "applied": false,
+    "fileError": null,
+    "counts": { "create": 1, "update": 0, "unchanged": 0, "error": 1 },
+    "rows": [
+      {
+        "line": 2,
+        "action": "create",
+        "rate": {
+          "fromCurrency": "EUR",
+          "toCurrency": "USD",
+          "rate": "1.08",
+          "effectiveFrom": "2026-01-01",
+          "effectiveTo": null
+        }
+      },
+      { "line": 3, "action": "error", "error": "Rate must be positive." }
+    ]
+  }
+}

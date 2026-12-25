@@ -1,0 +1,538 @@
+import { meantCanvas } from "./cost_bodies"
+import { Dict, dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { replace, join, substring, toLower, trim, words } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { dayPlus } from "./ranges"
+import { Caller, Sent, ToolAnswer, ToolHandler, ask, dayAgo, gave, wrong } from "./tool_call"
+import { fine, issuesOf, onlyRows, picked, pickedRows, refused } from "./tool_help"
+
+// The assistant's tools for costs, budgets, reports and savings.
+
+func nothing() Json { return jsonValue(null) }
+
+func noRows() Json {
+    var none: Json[] = []
+    return jsonValue(none)
+}
+
+func firstOf(rows: Json[], count: number) Json[] {
+    var out: Json[] = []
+    for row in rows { if out.length < count { out.push(row) } }
+    return out
+}
+
+func omitted(rows: Json[], count: number) number { return rows.length > count ? rows.length - count : 0 }
+
+// A 404 is the thing itself missing; a 400 is a request that breaks a rule.
+func refusedAs(sent: Sent, gone: string, invalid: string) ToolAnswer {
+    if sent.status == 404 && gone != "" { return wrong(gone) }
+    issues := sent.status == 400 ? issuesOf(sent) : ""
+    if issues != "" && invalid != "" { return wrong(invalid + ": " + issues) }
+    return refused(sent)
+}
+
+func id(input: Json, key: string) string { return encodeUrlComponent(input.text(key)) }
+
+// ---- Costs ----
+
+func applyScenario(call: Caller, tool: Json, input: Json) ToolAnswer {
+    if input.text("scenarioModelId") == "" { return wrong("scenarioModelId is required") }
+    sent := ask(call, tool, "POST", "/costs/query", input.set("forecast", jsonValue(true)))
+    return fine(sent) ? gave(sent.body) : refusedAs(sent, "", "Invalid query")
+}
+
+func tagCompliance(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    policy := ask(call, tool, "GET", "/tag-policy", Json {})
+    if !fine(policy) { return refused(policy) }
+    found := ask(call, tool, "GET", "/tag-policy/compliance", Json {})
+    return fine(found) ? gave(Json { policy: policy.body, accounts: found.body.get("accounts") }) : refused(found)
+}
+
+func getBudget(call: Caller, tool: Json, input: Json) ToolAnswer {
+    gone := "Budget not found: " + input.text("budgetId")
+    sent := ask(call, tool, "GET", "/budgets/" + id(input, "budgetId"), Json {})
+    if !fine(sent) { return refusedAs(sent, gone, "") }
+    events := ask(call, tool, "GET", "/budgets/" + id(input, "budgetId") + "/events", Json {})
+    return gave(sent.body.set("events", fine(events) ? events.body : noRows()))
+}
+
+func anomalyFeedback(call: Caller, tool: Json, input: Json) ToolAnswer {
+    recurrence := input.text("recurrence")
+    if recurrence != "" && input.text("verdict") != "expected" { return wrong("Only an expected anomaly can create a suppression; drop `recurrence`.") }
+    var body = Json { verdict: input.get("verdict") }
+    for key in ["reason", "note"] { if input.text(key) != "" { body = body.set(key, input.get(key)) } }
+    if input.flag("explain") { body = body.set("explain", jsonValue(true)) }
+    if recurrence != "" {
+        var suppress = Json { recurrence }
+        if input.text("expiresOn") != "" { suppress = suppress.set("expiresOn", input.get("expiresOn")) }
+        body = body.set("suppress", suppress)
+    }
+    sent := ask(call, tool, "POST", "/costs/anomalies/" + id(input, "anomalyId") + "/feedback", body)
+    return fine(sent) ? gave(sent.body) : refusedAs(sent, "Cost anomaly not found: " + input.text("anomalyId"), "")
+}
+
+func suppressions(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/costs/anomaly-suppressions", Json {})
+    if !fine(sent) { return refused(sent) }
+    sensitivity := ask(call, tool, "GET", "/costs/anomaly-sensitivity", Json {})
+    return fine(sensitivity) ? gave(Json { suppressions: sent.body.get("suppressions"), sensitivity: sensitivity.body }) : refused(sensitivity)
+}
+
+// ---- Business metrics ----
+
+func metricNamed(call: Caller, tool: Json, wanted: string) Json {
+    for metric in ask(call, tool, "GET", "/business-metrics", Json {}).body.rows("metrics") {
+        if metric.text("id") == wanted || metric.text("key") == wanted { return metric }
+    }
+    return Json {}
+}
+
+func metricValues(call: Caller, tool: Json, input: Json) ToolAnswer {
+    metric := metricNamed(call, tool, input.text("metric"))
+    if metric.text("id") == "" { return wrong("No business metric \"" + input.text("metric") + "\".") }
+    limit := input.get("limit").kind() == "number" ? input.num("limit") : 90
+    sent := ask(call, tool, "GET", "/business-metrics/" + metric.text("id") + "/values?limit=" + limit, Json {})
+    if !fine(sent) { return refused(sent) }
+    values := sent.body.kind() == "array" ? sent.body : sent.body.get("values")
+    return gave(Json { metric: picked(metric, ["id", "key", "unit", "kind"]), values })
+}
+
+func metricLabels(call: Caller, tool: Json, input: Json) ToolAnswer {
+    metric := metricNamed(call, tool, input.text("metric"))
+    if metric.text("id") == "" { return wrong("No business metric \"" + input.text("metric") + "\".") }
+    sent := ask(call, tool, "GET", "/business-metrics/" + metric.text("id") + "/labels", Json {})
+    return fine(sent) ? gave(Json { metric: metric.text("key"), labels: sent.body.get("labels") }) : refused(sent)
+}
+
+func metricImporter(call: Caller, tool: Json, input: Json) ToolAnswer {
+    metric := metricNamed(call, tool, input.text("metric"))
+    if metric.text("id") == "" { return wrong("No business metric \"" + input.text("metric") + "\".") }
+    path := "/business-metrics/" + metric.text("id") + "/importer"
+    importer := ask(call, tool, "GET", path, Json {})
+    runs := ask(call, tool, "GET", path + "/runs?limit=10", Json {})
+    held := importer.body.get("importer").exists() ? importer.body.get("importer") : importer.body
+    list := runs.body.kind() == "array" ? runs.body.list() : runs.body.rows("runs")
+    return gave(Json { importer: fine(importer) && held.text("accountId") != "" ? held : nothing(), runs: firstOf(list, 10) })
+}
+
+// ---- Virtual tags ----
+
+func ruleSummary(rule: Json) string {
+    var output = ""
+    var parts: string[] = []
+    kind := rule.text("kind")
+    if kind == "value" { output = "'" + rule.text("value") + "'" }
+    if kind == "tag" {
+        for source in rule.rows("sources") { parts.push(source.text("tagKey") + (source.text("valuePrefix") != "" ? " (prefix '" + source.text("valuePrefix") + "')" : "")) }
+        fold := rule.text("valueTransform")
+        output = "copy of " + join(parts, ", ") + (fold == "none" ? "" : ", " + fold + "case")
+    }
+    if kind == "split" {
+        for share in rule.rows("allocations") { parts.push("'" + share.text("value") + "' " + share.num("percent") + "%") }
+        output = join(parts, " / ")
+    }
+    if kind == "metric_split" {
+        for share in rule.rows("allocations") { parts.push("'" + share.text("value") + "' by " + (share.text("metricId") != "" ? share.text("metricId") : "?")) }
+        output = join(parts, " / ")
+    }
+    starts := rule.text("startsOn") != "" ? " from " + rule.text("startsOn") : ""
+    ends := rule.text("endsOn") != "" ? (starts != "" ? " to " : " until ") + rule.text("endsOn") : ""
+    return (rule.text("query") != "" ? rule.text("query") : "everything") + " → " + output + starts + ends
+}
+
+func virtualTags(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/virtual-tags", Json {})
+    if !fine(sent) { return refused(sent) }
+    var out: Json[] = []
+    for tag in sent.body.list() {
+        var rules: Json[] = []
+        for rule in tag.rows("rules") { rules.push(rule.set("summary", jsonValue(ruleSummary(rule)))) }
+        out.push(tag.set("rules", jsonValue(rules)))
+    }
+    return gave(jsonValue(out))
+}
+
+// ---- Cost reports and their folders ----
+
+struct Folder { id: string, problem: string }
+
+func folders(call: Caller, tool: Json) Json[] { return ask(call, tool, "GET", "/cost-report-folders", Json {}).body.list() }
+
+// "Parent / Child" for each folder; one whose parents go in a circle has none.
+func costReportPaths(all: Json[]) Dict<string> {
+    byId := dict<Json>()
+    for folder in all { byId.put(folder.text("id"), folder) }
+    out := dict<string>()
+    for folder in all {
+        var path = folder.text("name")
+        var at = folder
+        var steps = 0
+        for byId.has(at.text("parentFolderId")) && at.text("parentFolderId") != at.text("id") && steps <= all.length {
+            at = byId.getOr(at.text("parentFolderId"), Json {})
+            path = at.text("name") + " / " + path
+            steps = steps + 1
+        }
+        if steps <= all.length { out.put(folder.text("id"), path) }
+    }
+    return out
+}
+
+func folderNamed(all: Json[], wanted: string) Folder {
+    for folder in all { if folder.text("id") == wanted { return Folder { id: wanted, problem: "" } } }
+    name := toLower(trim(wanted))
+    paths := costReportPaths(all)
+    byPath := onlyRows(all, (row: Json) => toLower(paths.getOr(row.text("id"), "")) == name)
+    if byPath.length == 1 { return Folder { id: byPath[0].text("id"), problem: "" } }
+    byName := onlyRows(all, (row: Json) => toLower(trim(row.text("name"))) == name)
+    if byName.length == 1 { return Folder { id: byName[0].text("id"), problem: "" } }
+    if byName.length > 1 {
+        var known: string[] = []
+        for row in byName { known.push(paths.getOr(row.text("id"), row.text("name"))) }
+        return Folder { id: "", problem: "\"" + wanted + "\" matches " + byName.length + " folders: " + join(known, ", ") + ". Use the full path or the id." }
+    }
+    return Folder { id: "", problem: "No cost-report folder matches \"" + wanted + "\". Use list_cost_reports to see paths." }
+}
+
+func costReports(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/cost-reports", Json {})
+    if !fine(sent) { return refused(sent) }
+    paths := costReportPaths(folders(call, tool))
+    var out: Json[] = []
+    for report in sent.body.list() {
+        path := paths.getOr(report.text("folderId"), "")
+        out.push(report.set("folderPath", path != "" ? jsonValue(path) : nothing()))
+    }
+    return gave(jsonValue(out))
+}
+
+func moveReport(call: Caller, tool: Json, input: Json) ToolAnswer {
+    gone := "Cost report not found: " + input.text("reportId")
+    path := "/cost-reports/" + id(input, "reportId")
+    found := ask(call, tool, "GET", path, Json {})
+    if !fine(found) { return refusedAs(found, gone, "") }
+    var folderId = nothing()
+    if input.get("folder").present() {
+        folder := folderNamed(folders(call, tool), input.text("folder"))
+        if folder.problem != "" { return wrong(folder.problem) }
+        folderId = jsonValue(folder.id)
+    }
+    var body = Json { name: found.body.get("name"), config: found.body.get("config"), folderId }
+    if found.body.get("description").present() { body = body.set("description", found.body.get("description")) }
+    sent := ask(call, tool, "PUT", path, body)
+    return fine(sent) ? gave(sent.body) : refusedAs(sent, gone, "")
+}
+
+func inBulk(call: Caller, tool: Json, input: Json, action: string) ToolAnswer {
+    if input.rows("reportIds").length + input.rows("folderIds").length == 0 { return wrong("Name at least one report or folder to " + action + ".") }
+    var body = Json { action, reportIds: input.rows("reportIds"), folderIds: input.rows("folderIds") }
+    if action == "move" {
+        var target = nothing()
+        if input.get("folder").present() {
+            folder := folderNamed(folders(call, tool), input.text("folder"))
+            if folder.problem != "" { return wrong(folder.problem) }
+            target = jsonValue(folder.id)
+        }
+        body = body.set("targetFolderId", target)
+    }
+    sent := ask(call, tool, "POST", "/cost-reports/bulk", body)
+    return fine(sent) ? gave(sent.body) : refused(sent)
+}
+
+// ---- Canvases ----
+
+func canvases(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/cost-canvases", Json {})
+    if !fine(sent) { return refused(sent) }
+    var out: Json[] = []
+    for canvas in sent.body.list() {
+        out.push(picked(canvas, ["id", "name", "description"]).set("blocks", jsonValue(canvas.get("spec").rows("blocks").length)).merge(picked(canvas, ["placements", "updatedAt"])))
+    }
+    return gave(jsonValue(out))
+}
+
+func writeCanvas(call: Caller, tool: Json, input: Json) ToolAnswer {
+    name := trim(input.text("name"))
+    refusal := meantCanvas(input.get("spec"), false).problem
+    if refusal != "" { return wrong(replace(refusal, "Invalid canvas:", "Invalid canvas spec:")) }
+    if name == "" { return wrong("name is required") }
+    var body = Json { name, spec: input.get("spec") }
+    if input.get("description").kind() == "string" { body = body.set("description", input.get("description")) }
+    canvasId := trim(input.text("canvasId"))
+    sent := canvasId == "" ? ask(call, tool, "POST", "/cost-canvases", body) : ask(call, tool, "PUT", "/cost-canvases/" + encodeUrlComponent(canvasId), body)
+    if !fine(sent) { return refusedAs(sent, "Cost canvas not found: " + canvasId, "Invalid canvas spec") }
+    return gave(Json { id: sent.body.get("id"), name: sent.body.get("name"), blocks: sent.body.get("spec").rows("blocks").length })
+}
+
+// ---- Commitment and Kubernetes reports ----
+
+func reportList(call: Caller, tool: Json, path: string) ToolAnswer {
+    sent := ask(call, tool, "GET", path, Json {})
+    return fine(sent) ? gave(pickedRows(sent.body.list(), ["id", "name", "description", "config", "updatedAt"])) : refused(sent)
+}
+
+func runCommitments(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "POST", "/commitments/reports/" + id(input, "reportId") + "/run", Json {})
+    if !fine(sent) { return refusedAs(sent, "Commitment report not found: " + input.text("reportId"), "") }
+    run := sent.body
+    var overall: Json[] = []
+    for series in run.rows("overall") {
+        points := series.rows("points")
+        skipped := omitted(points, 60)
+        var trend: Json[] = []
+        for i, point := range points { if i >= skipped { trend.push(Json { bucket: point.get("bucket") }.merge(point.get("metrics"))) } }
+        overall.push(Json { currency: series.get("currency"), total: series.get("total").get("metrics"), trend, trendBucketsOmitted: skipped })
+    }
+    grouped := run.text("groupBy") != "none"
+    var groups: Json[] = []
+    if grouped { for series in firstOf(run.rows("series"), 50) { groups.push(picked(series, ["groupKey", "label", "currency"]).merge(series.get("total").get("metrics"))) } }
+    return gave(picked(run, ["reportId", "name", "from", "to", "granularity", "groupBy"])
+        .merge(Json { overall, groups, groupsOmitted: grouped ? omitted(run.rows("series"), 50) : 0 })
+        .merge(picked(run, ["providers", "notices"])))
+}
+
+func clusterSummary(result: Json) Json {
+    var currencies: Json[] = []
+    for entry in result.rows("currencies") {
+        rows := entry.rows("rows")
+        currencies.push(picked(entry, ["currency", "totals", "categories"]).merge(Json { rows: pickedRows(firstOf(rows, 50), ["key", "kind", "label", "figures", "categories"]), rowsOmitted: omitted(rows, 50) }))
+    }
+    return picked(result, ["from", "to", "groupBy", "groupByLabelKey", "idle", "basis", "includesLegacyRows"]).set("currencies", jsonValue(currencies))
+}
+
+func runClusters(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "POST", "/k8s-efficiency-reports/" + id(input, "reportId") + "/run", Json {})
+    if !fine(sent) { return refusedAs(sent, "Kubernetes efficiency report not found: " + input.text("reportId"), "") }
+    result := sent.body.get("result").present() ? sent.body.get("result") : sent.body
+    return gave(picked(sent.body, ["reportId", "name"]).merge(clusterSummary(result)))
+}
+
+func queryClusters(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "POST", "/k8s-efficiency-reports/query", Json { config: input.get("config") })
+    if fine(sent) { return gave(clusterSummary(sent.body)) }
+    // The config is the whole argument here, so paths start inside it.
+    issues := sent.status == 400 ? issuesOf(sent) : ""
+    return issues != "" ? wrong("Invalid config: " + replace(replace(issues, "config.", ""), "config: ", "(config): ")) : refused(sent)
+}
+
+func networkCosts(call: Caller, tool: Json, input: Json) ToolAnswer {
+    to := input.text("to") != "" ? input.text("to") : dayAgo(call, 0)
+    if input.text("accountId") == "" {
+        sent := ask(call, tool, "GET", "/network-flows?from=" + dayAgo(call, 13) + "&to=" + dayAgo(call, 0), Json {})
+        if !fine(sent) { return refused(sent) }
+        rows := onlyRows(sent.body.rows("accounts"), (row: Json) => row.flag("supportsFlows") && row.flag("recut"))
+        return gave(Json { clusters: pickedRows(rows, ["accountId", "displayName", "collectedThrough", "lastError"]) })
+    }
+    from_ := input.text("from") != "" ? input.text("from") : dayPlus(to, -13)
+    if from_ > to { return wrong("from must be on or before to") }
+    limit := input.num("limit") > 0 ? "&limit=" + input.num("limit") : ""
+    sent := ask(call, tool, "GET", "/network-flows/kubernetes/" + id(input, "accountId") + "?from=" + from_ + "&to=" + to + limit, Json {})
+    return fine(sent) ? gave(sent.body) : refused(sent)
+}
+
+// ---- Savings ----
+
+func open(status: string) bool { return status == "ready" || status == "in_progress" }
+
+func bySaving(a: Json, b: Json) number {
+    saves := (row: Json) => row.get("monthlySavings").present()
+    if saves(a) != saves(b) { return saves(a) ? -1 : 1 }
+    apart := b.get("monthlySavings").num("amount") - a.get("monthlySavings").num("amount")
+    if saves(a) && apart != 0 { return apart }
+    names := compareLabels(a.text("resourceName"), b.text("resourceName"))
+    return names != 0 ? names : compareLabels(a.text("key"), b.text("key"))
+}
+
+func savingsFindings(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/savings/findings", Json {})
+    if !fine(sent) { return refused(sent) }
+    status := input.text("status") != "" ? input.text("status") : "open"
+    least := input.num("minMonthlySavings")
+    kept := onlyRows(sent.body.rows("findings"), (row: Json) => {
+        if status != "all" && (status == "open" ? !open(row.text("status")) : row.text("status") != status) { return false }
+        if input.text("kind") != "" && row.text("kind") != input.text("kind") { return false }
+        return least <= 0 || row.get("monthlySavings").num("amount") >= least
+    })
+    findings := firstOf(sorted(kept, bySaving), 200)
+    return gave(sent.body.merge(Json { findings, findingsTruncated: kept.length > 200 }))
+}
+
+func realizedSavings(call: Caller, tool: Json, input: Json) ToolAnswer {
+    var query: string[] = []
+    for key in ["from", "to"] { if input.text(key) != "" { query.push(key + "=" + encodeUrlComponent(input.text(key))) } }
+    sent := ask(call, tool, "GET", "/savings/realized" + (query.length > 0 ? "?" + join(query, "&") : ""), Json {})
+    if !fine(sent) { return refused(sent) }
+    events := sent.body.rows("events")
+    return gave(sent.body.merge(Json { events: firstOf(events, 100), eventsTruncated: events.length > 100 }))
+}
+
+func migrationSummary(result: Json) Json {
+    var rows: Json[] = []
+    for row in result.rows("rows") {
+        candidates := row.rows("candidates")
+        rows.push(row.merge(Json { candidates: firstOf(candidates, 3), candidatesOmitted: omitted(candidates, 3) }))
+    }
+    return result.set("rows", jsonValue(rows))
+}
+
+func migrationCost(call: Caller, tool: Json, input: Json) ToolAnswer {
+    if input.text("estimateId") != "" {
+        saved := ask(call, tool, "GET", "/migration-estimates/" + id(input, "estimateId") + "/result", Json {})
+        return fine(saved) ? gave(migrationSummary(saved.body)) : refusedAs(saved, "No saved migration estimate \"" + input.text("estimateId") + "\".", "")
+    }
+    target := input.text("targetPluginId")
+    if target == "" { return wrong("Say which provider to price on: targetPluginId.") }
+    serviceId := input.text("serviceId")
+    chosen := input.rows("resourceIds")
+    if serviceId == "" && chosen.length == 0 { return wrong("Say what to price: serviceId or resourceIds.") }
+    source := serviceId != "" ? Json { kind: "service", serviceId } : Json { kind: "resources", resourceIds: chosen }
+    sent := ask(call, tool, "POST", "/migration-estimates/preview", Json {
+        name: (serviceId != "" ? serviceId : chosen.length + " resources") + " on " + target,
+        source,
+        targetPluginId: target,
+        targetRegion: input.get("targetRegion").present() ? input.get("targetRegion") : nothing(),
+        overrides: Json {}
+    })
+    return fine(sent) ? gave(migrationSummary(sent.body)) : refused(sent)
+}
+
+func extendedSupport(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/extended-support" + (input.flag("refresh") ? "?refresh=true" : ""), Json {})
+    if !fine(sent) { return refused(sent) }
+    status := input.text("status")
+    return gave(status == "" ? sent.body : sent.body.set("findings", jsonValue(onlyRows(sent.body.rows("findings"), (row: Json) => row.text("status") == status))))
+}
+
+func seatFindings(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/seats", Json {})
+    if !fine(sent) { return refused(sent) }
+    kind := input.text("kind")
+    findings := onlyRows(sent.body.rows("findings"), (row: Json) => kind == "" || row.text("kind") == kind)
+    var ids: string[] = []
+    for finding in findings { ids.push(finding.text("seatId")) }
+    seats := onlyRows(sent.body.rows("seats"), (row: Json) => input.flag("includeAllSeats") || includes(ids, row.text("id")))
+    return gave(sent.body.merge(Json { findings, seats }))
+}
+
+// ---- Billing ----
+
+func tailOnly(value: Json) Json {
+    if !value.present() { return nothing() }
+    compact := join(words(value.asText()), "")
+    return jsonValue(compact.length <= 4 ? "••••" : "•••• " + substring(compact, compact.length - 4, compact.length))
+}
+
+func billingProfiles(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/billing-profiles", Json {})
+    if !fine(sent) { return refused(sent) }
+    var out: Json[] = []
+    for profile in sent.body.list() {
+        bank := profile.get("bank")
+        hidden := Json { iban: tailOnly(bank.get("iban")), accountNumber: tailOnly(bank.get("accountNumber")), instructions: bank.get("instructions").present() ? jsonValue("(set)") : nothing() }
+        out.push(profile.merge(Json { bank: bank.present() ? bank.merge(hidden) : nothing(), logo: profile.text("logo") != "" ? jsonValue("(image)") : nothing() }))
+    }
+    return gave(jsonValue(out))
+}
+
+// ---- Who the AI spend was for ----
+
+func aiSpendByCaller(call: Caller, tool: Json, input: Json) ToolAnswer {
+    to := input.text("to") != "" ? input.text("to") : dayAgo(call, 0)
+    since := input.text("from") != "" ? input.text("from") : dayAgo(call, 29)
+    if since > to { return wrong("from must not be after to") }
+    mapped := ask(call, tool, "GET", "/ai-attribution/dimensions", Json {})
+    if !fine(mapped) { return refused(mapped) }
+    var keys: string[] = []
+    for row in mapped.body.rows("dimensions") { keys.push(row.text("key")) }
+    dimension := input.text("dimension") != "" ? input.text("dimension") : keys.length > 0 ? keys[0] : ""
+    if dimension != "" && !testPattern("^[a-z][a-z0-9_-]{0,31}$", "", dimension) { return wrong("dimension must be a dimension key") }
+    if dimension != "" && !includes(keys, dimension) { return wrong("No caller dimension \"" + dimension + "\". Mapped: " + (keys.length > 0 ? join(keys, ", ") : "none") + ".") }
+    range_ := "from=" + since + "&to=" + to
+    stats := ask(call, tool, "GET", "/ai-attribution/stats?" + range_, Json {})
+    if !fine(stats) { return refused(stats) }
+    var spend = nothing()
+    if dimension != "" {
+        sent := ask(call, tool, "GET", "/ai-attribution/spend?" + range_ + "&dimension=" + encodeUrlComponent(dimension), Json {})
+        if !fine(sent) { return refused(sent) }
+        spend = sent.body
+    }
+    return gave(Json { dimensions: mapped.body.get("dimensions"), stats: stats.body, spend })
+}
+
+func aiSources(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sources := ask(call, tool, "GET", "/ai-attribution/sources", Json {})
+    if !fine(sources) { return refused(sources) }
+    dimensions := ask(call, tool, "GET", "/ai-attribution/dimensions", Json {})
+    return gave(Json { sources: sources.body.get("sources"), dimensions: dimensions.body.get("dimensions") })
+}
+
+export func costTools() Dict<ToolHandler> {
+    out := dict<ToolHandler>()
+    out.put("apply_scenario_forecast", applyScenario)
+    out.put("get_tag_compliance", tagCompliance)
+    out.put("get_budget", getBudget)
+    out.put("give_cost_anomaly_feedback", anomalyFeedback)
+    out.put("list_cost_anomaly_suppressions", suppressions)
+    out.put("get_business_metric_values", metricValues)
+    out.put("list_business_metric_labels", metricLabels)
+    out.put("get_business_metric_importer", metricImporter)
+    out.put("list_virtual_tags", virtualTags)
+    out.put("list_cost_reports", costReports)
+    out.put("move_cost_report", moveReport)
+    out.put("bulk_move_cost_reports", (call: Caller, tool: Json, input: Json) => inBulk(call, tool, input, "move"))
+    out.put("bulk_delete_cost_reports", (call: Caller, tool: Json, input: Json) => inBulk(call, tool, input, "delete"))
+    out.put("list_cost_canvases", canvases)
+    out.put("write_cost_canvas", writeCanvas)
+    out.put("list_kubernetes_efficiency_reports", (call: Caller, tool: Json, _input: Json) => reportList(call, tool, "/k8s-efficiency-reports"))
+    out.put("run_kubernetes_efficiency_report", runClusters)
+    out.put("query_kubernetes_efficiency", queryClusters)
+    out.put("get_kubernetes_network_costs", networkCosts)
+    out.put("list_commitment_reports", (call: Caller, tool: Json, _input: Json) => reportList(call, tool, "/commitments/reports"))
+    out.put("run_commitment_report", runCommitments)
+    out.put("list_savings_findings", savingsFindings)
+    out.put("get_realized_savings", realizedSavings)
+    out.put("estimate_migration_cost", migrationCost)
+    out.put("list_extended_support", extendedSupport)
+    out.put("list_seat_findings", seatFindings)
+    out.put("list_billing_profiles", billingProfiles)
+    out.put("query_ai_spend_by_caller", aiSpendByCaller)
+    out.put("list_ai_request_sources", aiSources)
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func folders_are_found_by_path_name_or_id() {
+        all := [Json { id: "a", name: "Teams" }, Json { id: "b", name: "Web", parentFolderId: "a" }, Json { id: "c", name: "Web" }, Json { id: "d", name: "Loop", parentFolderId: "e" }, Json { id: "e", name: "Back", parentFolderId: "d" }]
+        assertEq(folderNamed(all, "teams / web").id, "b")
+        assertEq(folderNamed(all, "Teams").id, "a")
+        assertEq(folderNamed(all, "c").id, "c")
+        assertEq(folderNamed(all, "nothing").id, "")
+        assertEq(costReportPaths(all).has("d"), false)
+    }
+
+    [test]
+    func the_largest_saving_comes_first_and_unknown_ones_last() {
+        rows := [Json { key: "none", resourceName: "a" }, Json { key: "small", resourceName: "b", monthlySavings: Json { amount: 1 } }, Json { key: "large", resourceName: "c", monthlySavings: Json { amount: 5 } }]
+        var keys: string[] = []
+        for row in sorted(rows, bySaving) { keys.push(row.text("key")) }
+        assertEq(join(keys, ","), "large,small,none")
+    }
+
+    [test]
+    func an_account_number_shows_only_its_end() {
+        assertEq(tailOnly(jsonValue("GB12 3456 7890")).asText(), "•••• 7890")
+        assertEq(tailOnly(jsonValue("123")).asText(), "••••")
+    }
+
+    [test]
+    func a_rule_is_described_in_words() {
+        assertEq(ruleSummary(Json { kind: "value", value: "web", query: "provider = 'aws'", startsOn: "2026-01-01" }), "provider = 'aws' → 'web' from 2026-01-01")
+        assertEq(ruleSummary(Json { kind: "tag", sources: [Json { tagKey: "env" }], valueTransform: "lower" }), "everything → copy of env, lowercase")
+    }
+}

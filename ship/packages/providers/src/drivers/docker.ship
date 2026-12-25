@@ -1,0 +1,206 @@
+import { jsonValue, readJson } from "std/json"
+import { contains, indexOf, lastIndexOf, len, split, startsWith, substring, toLower, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { ClientReply, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { endpointOf } from "./endpoints"
+
+// The Docker Engine API, over the HTTP address of an account or, on somebody's
+// own computer, a socket.
+
+const QUICK_MS = 30000
+// Stopping waits for the container, and pulling for a registry.
+const SLOW_MS = 600000
+
+struct Engine {
+    base: string
+    send: async (req: Json) => Json
+}
+
+func did() ClientReply { return ClientReply.Ok(Json { ok: true }) }
+
+func raw(engine: Engine, method: string, path: string, body: Json, timeoutMs: number) Json {
+    req := Json { method, url: engine.base + path, headers: Json { "content-type": "application/json" }, timeoutMs }
+    send := engine.send
+    return send(body.present() ? req.set("body", body.encode()) : req)
+}
+
+func outcome(reply: Json) ClientReply {
+    status := reply.num("status")
+    if status == 0 { return ClientReply.Err(reply.text("error") == "" || reply.text("error") == "No answer" ? "Docker did not answer. Check that the host is reachable and its API is listening." : reply.text("error"), 502) }
+    if status >= 200 && status < 300 { return reply.text("body") == "" ? did() : ClientReply.Ok(readJson(reply.text("body"))) }
+    said := trim(readJson(reply.text("body")).text("message"))
+    return ClientReply.Err(said != "" ? "Docker: " + said : "Docker answered HTTP " + status, status)
+}
+
+func call(engine: Engine, method: string, path: string, body: Json) ClientReply { return outcome(raw(engine, method, path, body, method == "GET" ? QUICK_MS : SLOW_MS)) }
+
+func nothing() Json { return jsonValue(null) }
+
+func act(engine: Engine, method: string, path: string) ClientReply {
+    reply := raw(engine, method, path, nothing(), SLOW_MS)
+    // Already the way it was asked to be.
+    if reply.num("status") == 304 { return did() }
+    done := outcome(reply)
+    return replyOk(done) ? did() : done
+}
+
+func container(params: Json) string { return "/containers/" + encodeUrlComponent(params.text("id")) }
+
+// name, name:tag, name@digest or registry:port/name:tag
+func pullPath(image: string) string {
+    slash := lastIndexOf(image, "/")
+    last := substring(image, slash + 1, len(image))
+    var tag = "latest"
+    var name = image
+    if contains(last, "@") { tag = "" } else if contains(last, ":") {
+        tag = substring(last, indexOf(last, ":") + 1, len(last))
+        name = substring(image, 0, slash + 1 + indexOf(last, ":"))
+    }
+    return "/images/create?fromImage=" + encodeUrlComponent(name) + (tag != "" ? "&tag=" + encodeUrlComponent(tag) : "")
+}
+
+// Docker says it is pulling before it knows whether it can: the outcome is in
+// what it says last.
+func pulled(engine: Engine, image: string) ClientReply {
+    failed := (why: string, status: number) => ClientReply.Err("Failed to pull image \"" + image + "\": " + why, status)
+    reply := raw(engine, "POST", pullPath(image), nothing(), SLOW_MS)
+    if reply.num("status") != 200 {
+        return match outcome(reply) { ClientReply.Err(message, status) => failed(message, status), _ => failed("Docker answered HTTP " + reply.num("status"), 502), }
+    }
+    for line in split(reply.text("body"), "\n") {
+        problem := trim(line) == "" ? "" : readJson(line).text("error")
+        if problem != "" { return failed(problem, 502) }
+    }
+    return did()
+}
+
+func create(engine: Engine, params: Json) ClientReply {
+    ready := pulled(engine, params.text("image"))
+    if !replyOk(ready) { return ready }
+    var body = Json { Image: params.text("image") }
+    if params.get("exposedPorts").present() { body = body.set("ExposedPorts", params.get("exposedPorts")) }
+    if params.get("hostConfig").present() { body = body.set("HostConfig", params.get("hostConfig")) }
+    made := call(engine, "POST", "/containers/create" + (params.text("name") != "" ? "?name=" + encodeUrlComponent(params.text("name")) : ""), body)
+    if !replyOk(made) { return made }
+    at := "/containers/" + replyJson(made).text("Id")
+    if params.flag("start") {
+        started := act(engine, "POST", at + "/start")
+        if !replyOk(started) { return started }
+    }
+    return call(engine, "GET", at + "/json", nothing())
+}
+
+// For CI jobs. A name in use is an answer and not a failure: it is what a
+// second attempt expects to meet.
+func runJob(engine: Engine, params: Json) ClientReply {
+    ready := pulled(engine, params.text("image"))
+    // A registry out of reach is fine when the image is already here.
+    if !replyOk(ready) && !replyOk(call(engine, "GET", "/images/" + encodeUrlComponent(params.text("image")) + "/json", nothing())) { return ready }
+    made := raw(engine, "POST", "/containers/create?name=" + encodeUrlComponent(params.text("name")), params.get("body"), SLOW_MS)
+    if made.num("status") == 409 { return ClientReply.Ok(Json { conflict: true }) }
+    reply := outcome(made)
+    if !replyOk(reply) { return reply }
+    id := replyJson(reply).text("Id")
+    started := act(engine, "POST", "/containers/" + id + "/start")
+    return replyOk(started) ? ClientReply.Ok(Json { id }) : started
+}
+
+func perform(engine: Engine, op: string, params: Json) ClientReply {
+    none := nothing()
+    // Only what is about one thing needs to say which.
+    needs := (key: string) => params.text(key) == ""
+    missing := ClientReply.Err("Docker: which one is missing", 400)
+    if op == "version" { return call(engine, "GET", "/version", none) }
+    if op == "listContainers" { return call(engine, "GET", "/containers/json?all=true", none) }
+    if op == "listImages" { return call(engine, "GET", "/images/json", none) }
+    if op == "listNetworks" { return call(engine, "GET", "/networks", none) }
+    if op == "listVolumes" {
+        reply := call(engine, "GET", "/volumes", none)
+        return replyOk(reply) ? ClientReply.Ok(jsonValue(replyJson(reply).rows("Volumes"))) : reply
+    }
+    if op == "ciInfo" {
+        reply := call(engine, "GET", "/info", none)
+        if !replyOk(reply) { return reply }
+        info := replyJson(reply)
+        return ClientReply.Ok(Json { OSType: info.get("OSType"), Architecture: info.get("Architecture"), ServerVersion: info.get("ServerVersion") })
+    }
+    if op == "ciList" { return call(engine, "GET", "/containers/json?all=true&filters=" + encodeUrlComponent(Json { label: [params.text("label")] }.encode()), none) }
+    if op == "createContainer" { return needs("image") ? missing : create(engine, params) }
+    if op == "ciRun" { return needs("image") || needs("name") ? missing : runJob(engine, params) }
+    if op == "createVolume" || op == "createNetwork" {
+        if needs("name") { return missing }
+        var body = Json { Name: params.text("name") }
+        if params.text("driver") != "" { body = body.set("Driver", params.text("driver")) }
+        return op == "createVolume" ? call(engine, "POST", "/volumes/create", body) : call(engine, "POST", "/networks/create", body.set("Internal", params.flag("internal")))
+    }
+    if op == "removeVolume" { return needs("name") ? missing : act(engine, "DELETE", "/volumes/" + encodeUrlComponent(params.text("name"))) }
+    if needs("id") { return missing }
+    if op == "inspectContainer" { return call(engine, "GET", container(params) + "/json", none) }
+    if op == "startContainer" || op == "ciStartContainer" { return act(engine, "POST", container(params) + "/start") }
+    if op == "stopContainer" { return act(engine, "POST", container(params) + "/stop") }
+    if op == "restartContainer" { return act(engine, "POST", container(params) + "/restart") }
+    if op == "removeContainer" { return act(engine, "DELETE", container(params) + "?force=true") }
+    if op == "removeImage" { return act(engine, "DELETE", "/images/" + encodeUrlComponent(params.text("id")) + "?force=true") }
+    if op == "removeNetwork" { return act(engine, "DELETE", "/networks/" + encodeUrlComponent(params.text("id"))) }
+    if op == "ciInspect" {
+        reply := call(engine, "GET", container(params) + "/json", none)
+        return match reply { ClientReply.Err(_, status) => status == 404 ? ClientReply.Ok(none) : reply, _ => reply, }
+    }
+    if op == "ciRemove" {
+        reply := act(engine, "DELETE", container(params) + "?force=true&v=true")
+        // Gone already, or on its way.
+        return match reply { ClientReply.Err(_, status) => status == 404 || status == 409 ? did() : reply, _ => reply, }
+    }
+    return ClientReply.Err("Docker driver: unknown op \"" + op + "\"", 400)
+}
+
+export func dockerCommand(host: string, op: string, params: Json, send: async (req: Json) => Json) ClientReply {
+    address := trim(host)
+    if address == "" || startsWith(toLower(address), "unix:") || startsWith(toLower(address), "npipe:") || startsWith(address, "/") {
+        return ClientReply.Err("This account uses the Docker socket of a machine, which the cloud server does not connect to. Use the desktop app, or give the address of a Docker host.", 400)
+    }
+    return dockerAt(address, op, params, send)
+}
+
+export func dockerAt(address: string, op: string, params: Json, send: async (req: Json) => Json) ClientReply {
+    to := endpointOf(address, ["tcp", "http", "https"], 2375)
+    if to.problem != "" { return ClientReply.Err(to.problem, 400) }
+    secure := to.scheme == "https"
+    return perform(Engine { base: (secure ? "https://" : "http://") + (contains(to.host, ":") ? "[" + to.host + "]" : to.host) + ":" + to.port, send }, op, params)
+}
+
+// `send` gets addresses on a host called "docker" and knows which socket it is.
+export func dockerOnSocket(op: string, params: Json, send: async (req: Json) => Json) ClientReply {
+    return perform(Engine { base: "http://docker", send }, op, params)
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func an_image_is_pulled_by_tag() {
+        assertEq(pullPath("nginx"), "/images/create?fromImage=nginx&tag=latest")
+        assertEq(pullPath("reg.io:5000/a/b:1.2"), "/images/create?fromImage=reg.io%3A5000%2Fa%2Fb&tag=1.2")
+        assertEq(pullPath("reg.io:5000/a"), "/images/create?fromImage=reg.io%3A5000%2Fa&tag=latest")
+        assertEq(pullPath("a@sha256:ff"), "/images/create?fromImage=a%40sha256%3Aff")
+    }
+
+    [test]
+    func a_pull_that_fails_late_is_a_failure() {
+        send := (req: Json) => Json { status: 200, body: "{\"status\":\"Pulling\"}\n{\"error\":\"manifest unknown\"}\n" }
+        match dockerCommand("tcp://d.example.com", "createContainer", Json { image: "nope" }, send) {
+            ClientReply.Err(message, _) => assertEq(message, "Failed to pull image \"nope\": manifest unknown"),
+            _ => assert(false),
+        }
+    }
+
+    [test]
+    func what_is_already_so_is_not_an_error() {
+        gone := (_req: Json) => Json { status: 404, body: "{\"message\":\"No such container\"}" }
+        assert(replyOk(dockerCommand("http://d.example.com:2375", "ciRemove", Json { id: "x" }, gone)))
+        assert(!replyOk(dockerCommand("http://d.example.com:2375", "removeContainer", Json { id: "x" }, gone)))
+        assert(replyOk(dockerCommand("http://d.example.com:2375", "startContainer", Json { id: "x" }, (_req: Json) => Json { status: 304, body: "" })))
+        for bad in ["", "unix:///var/run/docker.sock", "/var/run/docker.sock"] { assert(!replyOk(dockerCommand(bad, "version", Json {}, gone))) }
+        assert(!replyOk(dockerCommand("tcp://d.example.com", "removeContainer", Json {}, gone)))
+    }
+}

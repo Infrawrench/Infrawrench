@@ -1,0 +1,2136 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, join, len, substring, indexOf, startsWith, contains, replace } from "std/str"
+import { max, finite, parseNumber } from "std/math"
+import { dict, includes } from "std/collections"
+import { testPattern } from "std/regex"
+import {
+    decodePromptArgs,
+    externalIdOf,
+    reportUnreadListPart,
+    withinListCap
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    buildContext,
+    rmqFetch,
+    rmqList,
+    rmqOptionalList,
+    rmqPaged,
+    seg,
+    joinId,
+    splitId,
+    isTagRefusal
+} from "./api"
+import {
+    mapCluster,
+    mapNode,
+    mapVhost,
+    mapExchange,
+    mapQueue,
+    mapBinding,
+    mapPolicy,
+    mapUser,
+    mapPermission,
+    mapTopicPermission,
+    mapConnection,
+    mapChannel,
+    mapShovel,
+    mapFederationUpstream,
+    tagList
+} from "./mappers"
+import { compactSeries, counterRate, gauge, sampleQuery, snapshotMetric } from "./metrics"
+import {
+    cmdEditDefinition,
+    cmdSetPassword,
+    cmdCloseConnection,
+    renderRabbitDetail,
+    renderRabbitSidebar
+} from "./render"
+
+const MAX_LIST = 50000
+const PICKER_QUEUES = 5000
+const PICKER_EXCHANGES_MAX = 2000
+const PEEK_COUNT = 10
+
+func queueTypes() string[] { return ["classic", "quorum", "stream"] }
+func exchangeTypes() string[] { return ["direct", "fanout", "topic", "headers"] }
+func userTags() string[] { return ["administrator", "monitoring", "policymaker", "management", "impersonator"] }
+func policyApplyTo() string[] { return ["all", "exchanges", "queues", "classic_queues", "quorum_queues", "streams"] }
+func operatorPolicyApplyTo() string[] { return ["queues", "classic_queues", "quorum_queues", "streams"] }
+
+func yesNoOptions() Json[] {
+    return [
+        Json { id: "true", label: "Yes" },
+        Json { id: "false", label: "No" }
+    ]
+}
+
+func parseBoolFlag(raw: string) bool {
+    return testPattern("^(true|yes|1|on)$", "i", trim(raw))
+}
+
+func numberOrNull(raw: string, label: string) Json {
+    t := trim(raw)
+    if t == "" { return Json { ok: true, hasValue: false, value: 0, error: "" } }
+    n := parseNumber(t)
+    if !finite(n) {
+        return Json { ok: false, hasValue: false, value: 0, error: "RabbitMQ plugin: " + label + " must be a number" }
+    }
+    return Json { ok: true, hasValue: true, value: n, error: "" }
+}
+
+export func parseJsonObject(raw: string, label: string) Json {
+    t := trim(raw)
+    if t == "" { return Json { ok: true, value: Json {}, error: "" } }
+    parsed := readJson(t)
+    if !parsed.exists() || parsed.kind() != "object" {
+        return Json { ok: false, value: Json {}, error: "RabbitMQ plugin: " + label + " must be a JSON object" }
+    }
+    return Json { ok: true, value: parsed, error: "" }
+}
+
+func gatedList(res: Json) Json {
+    if !res.flag("ok") && isTagRefusal(res.num("status"), res.text("error")) {
+        return Json { ok: true, items: [], error: "" }
+    }
+    return res
+}
+
+func ownList(res: Json) Json {
+    if !res.flag("ok") && isTagRefusal(res.num("status"), res.text("error")) {
+        if reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: true, items: [], error: "" }
+        }
+    }
+    return res
+}
+
+func stripFirstColonPrefix(msg: string) string {
+    idx := indexOf(msg, ": ")
+    if idx < 0 { return msg }
+    return substring(msg, idx + 2, len(msg))
+}
+
+func probesList() Json[] {
+    return [
+        Json {
+            id: "management",
+            path: "/overview",
+            requiredPermissions: [Json { id: "management", label: "User tag: management (or higher)" }]
+        },
+        Json {
+            id: "monitoring",
+            path: "/nodes",
+            requiredPermissions: [Json { id: "monitoring", label: "User tag: monitoring" }]
+        },
+        Json {
+            id: "policies",
+            path: "/policies",
+            requiredPermissions: [Json { id: "policymaker", label: "User tag: policymaker" }]
+        },
+        Json {
+            id: "admin",
+            path: "/users",
+            requiredPermissions: [Json { id: "administrator", label: "User tag: administrator" }]
+        }
+    ]
+}
+
+func fetchVhosts(ctx: Json, httpService: HttpHostServices) Json {
+    return rmqList(ctx, httpService, "/vhosts", Json {})
+}
+
+func fetchVhostLimits(ctx: Json, httpService: HttpHostServices) Json {
+    res := gatedList(rmqList(ctx, httpService, "/vhost-limits", Json {}))
+    if !res.flag("ok") { return res }
+    var mapObj = Json {}
+    for row in res.rows("items") {
+        vh := row.text("vhost") != "" ? row.text("vhost") : "/"
+        val := row.get("value").kind() == "object" ? row.get("value") : Json {}
+        mapObj = mapObj.set(vh, val)
+    }
+    return Json { ok: true, limits: mapObj, error: "" }
+}
+
+func fetchQueues(ctx: Json, httpService: HttpHostServices, maxRows: number, partial: bool, query: Json) Json {
+    vRes := fetchVhosts(ctx, httpService)
+    if !vRes.flag("ok") { return vRes }
+    var out: Json[] = []
+    for v in vRes.rows("items") {
+        left := maxRows - out.length
+        if partial && left <= 0 { break }
+        vhName := v.text("name") != "" ? v.text("name") : "/"
+        path := "/queues/" + seg(vhName)
+        var pOpts = Json { max: max(left, 1), partial }
+        if query.kind() == "object" && query.keys().length > 0 {
+            pOpts = pOpts.set("query", query)
+        }
+        qRes := rmqPaged(ctx, httpService, path, pOpts)
+        if !qRes.flag("ok") { return qRes }
+        for item in qRes.rows("items") {
+            out.push(item)
+        }
+    }
+    if partial {
+        var sliced: Json[] = []
+        var i = 0
+        for i < out.length && i < maxRows {
+            sliced.push(out[i])
+            i = i + 1
+        }
+        return Json { ok: true, items: sliced, error: "" }
+    }
+    capped := withinListCap(out, maxRows, "RabbitMQ", "/queues")
+    if !capped.flag("ok") {
+        return Json { ok: false, items: [], error: capped.text("error"), incompleteList: true }
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+func fetchBindings(ctx: Json, httpService: HttpHostServices) Json {
+    vRes := fetchVhosts(ctx, httpService)
+    if !vRes.flag("ok") { return vRes }
+    var out: Json[] = []
+    for v in vRes.rows("items") {
+        vhName := v.text("name") != "" ? v.text("name") : "/"
+        bRes := rmqList(ctx, httpService, "/bindings/" + seg(vhName), Json {})
+        if !bRes.flag("ok") { return bRes }
+        for b in bRes.rows("items") {
+            if b.text("source") != "" {
+                out.push(b)
+            }
+        }
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+func fetchWhoami(ctx: Json, httpService: HttpHostServices) Json {
+    res := rmqFetch(ctx, httpService, "/whoami", Json {})
+    if !res.flag("ok") || res.get("body").kind() != "object" {
+        return Json {}
+    }
+    return res.get("body")
+}
+
+func fetchCluster(ctx: Json, httpService: HttpHostServices, accountId: string) Json {
+    ovRes := rmqFetch(ctx, httpService, "/overview", Json {})
+    if !ovRes.flag("ok") { return ovRes }
+    overview := ovRes.get("body").kind() == "object" ? ovRes.get("body") : Json {}
+
+    nodesRes := rmqFetch(ctx, httpService, "/nodes", Json { query: Json { columns: "name,mem_alarm,disk_free_alarm" } })
+    nodesCount := nodesRes.flag("ok") && nodesRes.get("body").kind() == "array" ? jsonValue(nodesRes.get("body").list().length) : jsonValue(null)
+
+    alarmsRes := rmqFetch(ctx, httpService, "/health/checks/alarms", Json {})
+    var alarms = ""
+    if alarmsRes.flag("ok") {
+        alarms = "none"
+    } else if alarmsRes.num("status") == 503 {
+        stripped := stripFirstColonPrefix(alarmsRes.text("error"))
+        alarms = stripped != "" ? stripped : "alarm in effect"
+    }
+    return Json { ok: true, resource: mapCluster(accountId, ctx.text("baseUrl"), overview, nodesCount, alarms), error: "" }
+}
+
+func fetchUserRows(ctx: Json, httpService: HttpHostServices, accountId: string) Json {
+    uRes := ownList(rmqList(ctx, httpService, "/users", Json {}))
+    if !uRes.flag("ok") { return uRes }
+    pRes := gatedList(rmqList(ctx, httpService, "/permissions", Json {}))
+    if !pRes.flag("ok") { return pRes }
+    lRes := gatedList(rmqList(ctx, httpService, "/user-limits", Json {}))
+    if !lRes.flag("ok") { return lRes }
+    me := fetchWhoami(ctx, httpService)
+    selfName := me.text("name")
+
+    var limitMap = dict<Json>()
+    for l in lRes.rows("items") {
+        uKey := l.text("user")
+        val := l.get("value").kind() == "object" ? l.get("value") : Json {}
+        limitMap.put(uKey, val)
+    }
+
+    perms := pRes.rows("items")
+    var out: Json[] = []
+    for u in uRes.rows("items") {
+        uName := u.text("name")
+        mergedLimits := u.get("limits").kind() == "object" ? u.get("limits") : Json {}
+        extraLimits := limitMap.getOr(uName, Json {})
+        uWithLimits := u.set("limits", mergedLimits.merge(extraLimits))
+        var vhosts: string[] = []
+        for p in perms {
+            if p.text("user") == uName {
+                vhosts.push(p.text("vhost") != "" ? p.text("vhost") : "/")
+            }
+        }
+        out.push(mapUser(accountId, uWithLimits, vhosts, selfName))
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+func fetchShovelRows(ctx: Json, httpService: HttpHostServices, accountId: string) Json {
+    dRes := ownList(rmqOptionalList(ctx, httpService, "/parameters/shovel"))
+    if !dRes.flag("ok") { return dRes }
+    sRes := rmqOptionalList(ctx, httpService, "/shovels")
+    if !sRes.flag("ok") { return sRes }
+
+    var statusMap = dict<Json>()
+    for st in sRes.rows("items") {
+        if st.text("type") == "static" { continue }
+        vh := st.text("vhost") != "" ? st.text("vhost") : "/"
+        statusMap.put(vh + "\u0000" + st.text("name"), st)
+    }
+    var out: Json[] = []
+    for d in dRes.rows("items") {
+        vh := d.text("vhost") != "" ? d.text("vhost") : "/"
+        nm := d.text("name")
+        st := statusMap.getOr(vh + "\u0000" + nm, jsonValue(null))
+        out.push(mapShovel(accountId, vh, nm, d.get("value"), st))
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+func listResourcesImpl(ctx: Json, httpService: HttpHostServices, typeId: string, accountId: string) Json {
+    if typeId == "rabbitmq-cluster" {
+        cRes := fetchCluster(ctx, httpService, accountId)
+        if !cRes.flag("ok") { return cRes }
+        return Json { ok: true, items: [cRes.get("resource")], error: "" }
+    }
+    if typeId == "rabbitmq-node" {
+        res := ownList(rmqList(ctx, httpService, "/nodes", Json {}))
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for n in res.rows("items") { out.push(mapNode(accountId, n)) }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "rabbitmq-vhost" {
+        vRes := fetchVhosts(ctx, httpService)
+        if !vRes.flag("ok") { return vRes }
+        lRes := fetchVhostLimits(ctx, httpService)
+        if !lRes.flag("ok") { return lRes }
+        limitsObj := lRes.get("limits")
+        var out: Json[] = []
+        for v in vRes.rows("items") {
+            vh := v.text("name") != "" ? v.text("name") : "/"
+            out.push(mapVhost(accountId, v, limitsObj.get(vh)))
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "rabbitmq-exchange" {
+        res := rmqPaged(ctx, httpService, "/exchanges", Json { max: MAX_LIST })
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for x in res.rows("items") {
+            if x.text("name") != "" { out.push(mapExchange(accountId, x)) }
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "rabbitmq-queue" {
+        res := fetchQueues(ctx, httpService, MAX_LIST, false, Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for q in res.rows("items") { out.push(mapQueue(accountId, q)) }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "rabbitmq-binding" {
+        res := fetchBindings(ctx, httpService)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for b in res.rows("items") { out.push(mapBinding(accountId, b)) }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "rabbitmq-policy" {
+        res := ownList(rmqList(ctx, httpService, "/policies", Json {}))
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for p in res.rows("items") { out.push(mapPolicy(accountId, "rabbitmq-policy", p)) }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "rabbitmq-operator-policy" {
+        res := ownList(rmqList(ctx, httpService, "/operator-policies", Json {}))
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for p in res.rows("items") { out.push(mapPolicy(accountId, "rabbitmq-operator-policy", p)) }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "rabbitmq-user" {
+        return fetchUserRows(ctx, httpService, accountId)
+    }
+    if typeId == "rabbitmq-permission" {
+        res := ownList(rmqList(ctx, httpService, "/permissions", Json {}))
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for p in res.rows("items") { out.push(mapPermission(accountId, p)) }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "rabbitmq-topic-permission" {
+        res := ownList(rmqList(ctx, httpService, "/topic-permissions", Json {}))
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for p in res.rows("items") { out.push(mapTopicPermission(accountId, p)) }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "rabbitmq-connection" {
+        res := rmqPaged(ctx, httpService, "/connections", Json { max: MAX_LIST })
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for c in res.rows("items") { out.push(mapConnection(accountId, c)) }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "rabbitmq-channel" {
+        res := rmqPaged(ctx, httpService, "/channels", Json { max: MAX_LIST })
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for ch in res.rows("items") { out.push(mapChannel(accountId, ch)) }
+        return Json { ok: true, items: out, error: "" }
+    }
+    if typeId == "rabbitmq-shovel" {
+        return fetchShovelRows(ctx, httpService, accountId)
+    }
+    if typeId == "rabbitmq-federation-upstream" {
+        uRes := ownList(rmqOptionalList(ctx, httpService, "/parameters/federation-upstream"))
+        if !uRes.flag("ok") { return uRes }
+        lRes := rmqOptionalList(ctx, httpService, "/federation-links")
+        if !lRes.flag("ok") { return lRes }
+        links := lRes.rows("items")
+        var out: Json[] = []
+        for u in uRes.rows("items") { out.push(mapFederationUpstream(accountId, u, links)) }
+        return Json { ok: true, items: out, error: "" }
+    }
+    return Json { ok: true, items: [], error: "" }
+}
+
+func getResourceImpl(ctx: Json, httpService: HttpHostServices, typeId: string, resourceId: string, accountId: string) Json {
+    id := externalIdOf(resourceId)
+    if typeId == "rabbitmq-cluster" {
+        return fetchCluster(ctx, httpService, accountId)
+    }
+    if typeId == "rabbitmq-node" {
+        res := rmqFetch(ctx, httpService, "/nodes/" + seg(id), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapNode(accountId, res.get("body")), error: "" }
+    }
+    if typeId == "rabbitmq-vhost" {
+        sp := splitId(id, 1)
+        if !sp.flag("ok") { return sp }
+        name := sp.rows("parts")[0].asText()
+        vRes := rmqFetch(ctx, httpService, "/vhosts/" + seg(name), Json {})
+        if !vRes.flag("ok") { return vRes }
+        lRes := gatedList(rmqFetch(ctx, httpService, "/vhost-limits/" + seg(name), Json {}))
+        var limVal = Json {}
+        if lRes.flag("ok") && lRes.get("body").kind() == "array" && lRes.get("body").list().length > 0 {
+            firstLim := lRes.get("body").at(0)
+            if firstLim.get("value").kind() == "object" {
+                limVal = firstLim.get("value")
+            }
+        }
+        return Json { ok: true, resource: mapVhost(accountId, vRes.get("body"), limVal), error: "" }
+    }
+    if typeId == "rabbitmq-exchange" {
+        sp := splitId(id, 2)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        res := rmqFetch(ctx, httpService, "/exchanges/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapExchange(accountId, res.get("body")), error: "" }
+    }
+    if typeId == "rabbitmq-queue" {
+        sp := splitId(id, 2)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        res := rmqFetch(ctx, httpService, "/queues/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapQueue(accountId, res.get("body")), error: "" }
+    }
+    if typeId == "rabbitmq-binding" {
+        sp := splitId(id, 5)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        vhost := parts[0].asText()
+        source := parts[1].asText()
+        kind := parts[2].asText()
+        dest := parts[3].asText()
+        props := parts[4].asText()
+        res := rmqFetch(ctx, httpService, "/bindings/" + seg(vhost) + "/e/" + seg(source) + "/" + kind + "/" + seg(dest), Json {})
+        if !res.flag("ok") { return res }
+        for b in res.get("body").list() {
+            pk := b.text("properties_key") != "" ? b.text("properties_key") : "~"
+            if pk == props {
+                return Json { ok: true, resource: mapBinding(accountId, b), error: "" }
+            }
+        }
+        return Json { ok: false, status: 404, error: "RabbitMQ plugin: binding not found" }
+    }
+    if typeId == "rabbitmq-policy" || typeId == "rabbitmq-operator-policy" {
+        sp := splitId(id, 2)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        base := typeId == "rabbitmq-policy" ? "/policies" : "/operator-policies"
+        res := rmqFetch(ctx, httpService, base + "/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapPolicy(accountId, typeId, res.get("body")), error: "" }
+    }
+    if typeId == "rabbitmq-user" {
+        sp := splitId(id, 1)
+        if !sp.flag("ok") { return sp }
+        name := sp.rows("parts")[0].asText()
+        uRes := rmqFetch(ctx, httpService, "/users/" + seg(name), Json {})
+        if !uRes.flag("ok") { return uRes }
+        u := uRes.get("body")
+        lRes := rmqFetch(ctx, httpService, "/user-limits/" + seg(name), Json {})
+        pRes := rmqFetch(ctx, httpService, "/users/" + seg(name) + "/permissions", Json {})
+        me := fetchWhoami(ctx, httpService)
+
+        var extraLim = Json {}
+        if lRes.flag("ok") && lRes.get("body").kind() == "array" && lRes.get("body").list().length > 0 {
+            first := lRes.get("body").at(0)
+            if first.get("value").kind() == "object" { extraLim = first.get("value") }
+        }
+        baseLim := u.get("limits").kind() == "object" ? u.get("limits") : Json {}
+        uMerged := u.set("limits", baseLim.merge(extraLim))
+
+        var vhosts: string[] = []
+        if pRes.flag("ok") {
+            for p in pRes.get("body").list() {
+                vhosts.push(p.text("vhost") != "" ? p.text("vhost") : "/")
+            }
+        }
+        return Json { ok: true, resource: mapUser(accountId, uMerged, vhosts, me.text("name")), error: "" }
+    }
+    if typeId == "rabbitmq-permission" {
+        sp := splitId(id, 2)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        res := rmqFetch(ctx, httpService, "/permissions/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapPermission(accountId, res.get("body")), error: "" }
+    }
+    if typeId == "rabbitmq-topic-permission" {
+        sp := splitId(id, 3)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        vhost := parts[0].asText()
+        user := parts[1].asText()
+        exchange := parts[2].asText()
+        res := rmqFetch(ctx, httpService, "/topic-permissions/" + seg(vhost) + "/" + seg(user), Json {})
+        if !res.flag("ok") { return res }
+        for p in res.get("body").list() {
+            if p.text("exchange") == exchange {
+                return Json { ok: true, resource: mapTopicPermission(accountId, p), error: "" }
+            }
+        }
+        return Json { ok: false, status: 404, error: "RabbitMQ plugin: topic permission not found" }
+    }
+    if typeId == "rabbitmq-connection" {
+        sp := splitId(id, 1)
+        if !sp.flag("ok") { return sp }
+        name := sp.rows("parts")[0].asText()
+        res := rmqFetch(ctx, httpService, "/connections/" + seg(name), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapConnection(accountId, res.get("body")), error: "" }
+    }
+    if typeId == "rabbitmq-channel" {
+        sp := splitId(id, 1)
+        if !sp.flag("ok") { return sp }
+        name := sp.rows("parts")[0].asText()
+        res := rmqFetch(ctx, httpService, "/channels/" + seg(name), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapChannel(accountId, res.get("body")), error: "" }
+    }
+    if typeId == "rabbitmq-shovel" {
+        sp := splitId(id, 2)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        vhost := parts[0].asText()
+        name := parts[1].asText()
+        dRes := rmqFetch(ctx, httpService, "/parameters/shovel/" + seg(vhost) + "/" + seg(name), Json {})
+        if !dRes.flag("ok") { return dRes }
+        sRes := rmqFetch(ctx, httpService, "/shovels/vhost/" + seg(vhost) + "/" + seg(name), Json {})
+        var stObj = jsonValue(null)
+        if sRes.flag("ok") {
+            sb := sRes.get("body")
+            if sb.kind() == "array" && sb.list().length > 0 {
+                stObj = sb.at(0)
+            } else if sb.kind() == "object" {
+                stObj = sb
+            }
+        }
+        return Json { ok: true, resource: mapShovel(accountId, vhost, name, dRes.get("body").get("value"), stObj), error: "" }
+    }
+    if typeId == "rabbitmq-federation-upstream" {
+        sp := splitId(id, 2)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        vhost := parts[0].asText()
+        name := parts[1].asText()
+        pRes := rmqFetch(ctx, httpService, "/parameters/federation-upstream/" + seg(vhost) + "/" + seg(name), Json {})
+        if !pRes.flag("ok") { return pRes }
+        lRes := rmqOptionalList(ctx, httpService, "/federation-links/" + seg(vhost))
+        if !lRes.flag("ok") { return lRes }
+        return Json { ok: true, resource: mapFederationUpstream(accountId, pRes.get("body"), lRes.rows("items")), error: "" }
+    }
+    return Json { ok: false, status: 404, error: "RabbitMQ plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func getManifestImpl(ctx: Json, httpService: HttpHostServices) Json {
+    res := rmqFetch(ctx, httpService, "/definitions", Json {})
+    if !res.flag("ok") { return res }
+    body := res.get("body").present() ? res.get("body") : Json {}
+    return Json { ok: true, text: body.pretty(), error: "" }
+}
+
+func setLimitImpl(ctx: Json, httpService: HttpHostServices, path: string, raw: string, label: string) Json {
+    nRes := numberOrNull(raw, label)
+    if !nRes.flag("ok") { return nRes }
+    if !nRes.flag("hasValue") || nRes.num("value") < 0 {
+        dRes := rmqFetch(ctx, httpService, path, Json { method: "DELETE" })
+        if !dRes.flag("ok") && dRes.num("status") != 404 { return dRes }
+        return Json { ok: true, error: "" }
+    }
+    return rmqFetch(ctx, httpService, path, Json { method: "PUT", body: Json { value: nRes.num("value") } })
+}
+
+func putUpstreamImpl(ctx: Json, httpService: HttpHostServices, vhost: string, name: string, current: Json, fields: Json) Json {
+    var val = current.kind() == "object" ? current : Json {}
+    textPairs := [
+        ["uri", "uri"],
+        ["exchange", "exchange"],
+        ["queue", "queue"],
+        ["ackMode", "ack-mode"]
+    ]
+    for pair in textPairs {
+        fk := pair[0]
+        ak := pair[1]
+        if fields.get(fk).exists() {
+            t := trim(fields.text(fk))
+            if t != "" {
+                val = val.set(ak, jsonValue(t))
+            } else {
+                val = val.dropKey(ak)
+            }
+        }
+    }
+    numPairs := [
+        ["prefetchCount", "prefetch-count"],
+        ["reconnectDelay", "reconnect-delay"],
+        ["maxHops", "max-hops"],
+        ["expires", "expires"],
+        ["messageTtl", "message-ttl"]
+    ]
+    for pair in numPairs {
+        fk := pair[0]
+        ak := pair[1]
+        if fields.get(fk).exists() {
+            nRes := numberOrNull(fields.text(fk), fk)
+            if !nRes.flag("ok") { return nRes }
+            if !nRes.flag("hasValue") {
+                val = val.dropKey(ak)
+            } else {
+                val = val.set(ak, jsonValue(nRes.num("value")))
+            }
+        }
+    }
+    if fields.get("trustUserId").exists() {
+        val = val.set("trust-user-id", jsonValue(parseBoolFlag(fields.text("trustUserId"))))
+    }
+    return rmqFetch(ctx, httpService, "/parameters/federation-upstream/" + seg(vhost) + "/" + seg(name), Json {
+        method: "PUT",
+        body: Json { value: val }
+    })
+}
+
+func vhostPickerFields(ctx: Json, httpService: HttpHostServices, parentResourceId: string) Json[] {
+    if parentResourceId != "" { return [] }
+    vRes := fetchVhosts(ctx, httpService)
+    var names: string[] = []
+    if vRes.flag("ok") {
+        for v in vRes.rows("items") {
+            names.push(v.text("name") != "" ? v.text("name") : "/")
+        }
+    }
+    var opts: Json[] = []
+    for n in names { opts.push(Json { id: n, label: n }) }
+    defVal := includes(names, "/") ? "/" : (names.length > 0 ? names[0] : "/")
+    return [
+        Json {
+            key: "vhost",
+            label: "Virtual host",
+            kind: "select",
+            required: true,
+            defaultValue: defVal,
+            options: opts
+        }
+    ]
+}
+
+func parentVhostOf(parentResourceId: string, fields: Json) Json {
+    if parentResourceId != "" {
+        sp := splitId(externalIdOf(parentResourceId), 1)
+        if !sp.flag("ok") { return sp }
+        return Json { ok: true, vhost: sp.rows("parts")[0].asText(), error: "" }
+    }
+    v := fields.text("vhost")
+    if v == "" {
+        return Json { ok: false, error: "RabbitMQ plugin: pick a virtual host" }
+    }
+    return Json { ok: true, vhost: v, error: "" }
+}
+
+func updateResourceImpl(ctx: Json, httpService: HttpHostServices, typeId: string, resourceId: string, accountId: string, fields: Json) Json {
+    id := externalIdOf(resourceId)
+    has := (k: string) => fields.get(k).exists()
+    text := (k: string) => trim(fields.text(k))
+
+    if typeId == "rabbitmq-cluster" {
+        if has("clusterName") {
+            if text("clusterName") == "" {
+                return Json { ok: false, error: "RabbitMQ plugin: the cluster name cannot be empty" }
+            }
+            res := rmqFetch(ctx, httpService, "/cluster-name", Json {
+                method: "PUT",
+                body: Json { name: text("clusterName") }
+            })
+            if !res.flag("ok") { return res }
+        }
+        return getResourceImpl(ctx, httpService, typeId, resourceId, accountId)
+    }
+
+    if typeId == "rabbitmq-vhost" {
+        sp := splitId(id, 1)
+        if !sp.flag("ok") { return sp }
+        name := sp.rows("parts")[0].asText()
+        curRes := rmqFetch(ctx, httpService, "/vhosts/" + seg(name), Json {})
+        if !curRes.flag("ok") { return curRes }
+        cur := curRes.get("body")
+        meta := cur.get("metadata")
+
+        if has("description") || has("tags") || has("defaultQueueType") || has("tracing") {
+            curDqt := meta.kind() == "object" && meta.text("default_queue_type") != "" ? meta.text("default_queue_type") : cur.text("default_queue_type")
+            qt := has("defaultQueueType") ? text("defaultQueueType") : curDqt
+            curDesc := meta.kind() == "object" && meta.get("description").present() ? meta.text("description") : cur.text("description")
+            desc := has("description") ? text("description") : curDesc
+            tagsSrc := has("tags") ? fields.get("tags") : (meta.kind() == "object" && meta.get("tags").present() ? meta.get("tags") : cur.get("tags"))
+            tracingVal := has("tracing") ? parseBoolFlag(fields.text("tracing")) : cur.flag("tracing")
+            var body = Json {
+                description: desc,
+                tags: join(tagList(tagsSrc), ","),
+                tracing: tracingVal
+            }
+            if qt != "" && qt != "undefined" {
+                body = body.set("default_queue_type", jsonValue(qt))
+            }
+            pRes := rmqFetch(ctx, httpService, "/vhosts/" + seg(name), Json { method: "PUT", body })
+            if !pRes.flag("ok") { return pRes }
+        }
+        if has("protectedFromDeletion") {
+            method := parseBoolFlag(fields.text("protectedFromDeletion")) ? "POST" : "DELETE"
+            pRes := rmqFetch(ctx, httpService, "/vhosts/" + seg(name) + "/deletion/protection", Json { method })
+            if !pRes.flag("ok") { return pRes }
+        }
+        if has("maxConnections") {
+            lRes := setLimitImpl(ctx, httpService, "/vhost-limits/" + seg(name) + "/max-connections", fields.text("maxConnections"), "Max connections")
+            if !lRes.flag("ok") { return lRes }
+        }
+        if has("maxQueues") {
+            lRes := setLimitImpl(ctx, httpService, "/vhost-limits/" + seg(name) + "/max-queues", fields.text("maxQueues"), "Max queues")
+            if !lRes.flag("ok") { return lRes }
+        }
+        return getResourceImpl(ctx, httpService, typeId, resourceId, accountId)
+    }
+
+    if typeId == "rabbitmq-policy" || typeId == "rabbitmq-operator-policy" {
+        sp := splitId(id, 2)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        vhost := parts[0].asText()
+        name := parts[1].asText()
+        base := typeId == "rabbitmq-policy" ? "/policies" : "/operator-policies"
+        curRes := rmqFetch(ctx, httpService, base + "/" + seg(vhost) + "/" + seg(name), Json {})
+        if !curRes.flag("ok") { return curRes }
+        cur := curRes.get("body")
+
+        var prio = cur.get("priority").kind() == "number" ? cur.num("priority") : 0
+        if has("priority") {
+            nRes := numberOrNull(fields.text("priority"), "Priority")
+            if !nRes.flag("ok") { return nRes }
+            prio = nRes.flag("hasValue") ? nRes.num("value") : 0
+        }
+        var defObj = cur.get("definition").kind() == "object" ? cur.get("definition") : Json {}
+        if has("definition") {
+            dRes := parseJsonObject(fields.text("definition"), "Definition")
+            if !dRes.flag("ok") { return dRes }
+            defObj = dRes.get("value")
+        }
+        body := Json {
+            pattern: has("pattern") ? text("pattern") : cur.text("pattern"),
+            "apply-to": has("applyTo") ? text("applyTo") : (cur.text("apply-to") != "" ? cur.text("apply-to") : "all"),
+            priority: prio,
+            definition: defObj
+        }
+        pRes := rmqFetch(ctx, httpService, base + "/" + seg(vhost) + "/" + seg(name), Json { method: "PUT", body })
+        if !pRes.flag("ok") { return pRes }
+        return getResourceImpl(ctx, httpService, typeId, resourceId, accountId)
+    }
+
+    if typeId == "rabbitmq-user" {
+        sp := splitId(id, 1)
+        if !sp.flag("ok") { return sp }
+        name := sp.rows("parts")[0].asText()
+        if has("tags") {
+            curRes := rmqFetch(ctx, httpService, "/users/" + seg(name), Json {})
+            if !curRes.flag("ok") { return curRes }
+            cur := curRes.get("body")
+            var body = Json {
+                tags: join(tagList(fields.get("tags")), ","),
+                password_hash: cur.text("password_hash")
+            }
+            if cur.text("hashing_algorithm") != "" {
+                body = body.set("hashing_algorithm", jsonValue(cur.text("hashing_algorithm")))
+            }
+            pRes := rmqFetch(ctx, httpService, "/users/" + seg(name), Json { method: "PUT", body })
+            if !pRes.flag("ok") { return pRes }
+        }
+        if has("maxConnections") {
+            lRes := setLimitImpl(ctx, httpService, "/user-limits/" + seg(name) + "/max-connections", fields.text("maxConnections"), "Max connections")
+            if !lRes.flag("ok") { return lRes }
+        }
+        if has("maxChannels") {
+            lRes := setLimitImpl(ctx, httpService, "/user-limits/" + seg(name) + "/max-channels", fields.text("maxChannels"), "Max channels")
+            if !lRes.flag("ok") { return lRes }
+        }
+        return getResourceImpl(ctx, httpService, typeId, resourceId, accountId)
+    }
+
+    if typeId == "rabbitmq-permission" {
+        sp := splitId(id, 2)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        vhost := parts[0].asText()
+        user := parts[1].asText()
+        curRes := rmqFetch(ctx, httpService, "/permissions/" + seg(vhost) + "/" + seg(user), Json {})
+        if !curRes.flag("ok") { return curRes }
+        cur := curRes.get("body")
+        body := Json {
+            configure: has("configure") ? fields.text("configure") : cur.text("configure"),
+            write: has("write") ? fields.text("write") : cur.text("write"),
+            read: has("read") ? fields.text("read") : cur.text("read")
+        }
+        pRes := rmqFetch(ctx, httpService, "/permissions/" + seg(vhost) + "/" + seg(user), Json { method: "PUT", body })
+        if !pRes.flag("ok") { return pRes }
+        return getResourceImpl(ctx, httpService, typeId, resourceId, accountId)
+    }
+
+    if typeId == "rabbitmq-topic-permission" {
+        sp := splitId(id, 3)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        vhost := parts[0].asText()
+        user := parts[1].asText()
+        exchange := parts[2].asText()
+        rowsRes := rmqList(ctx, httpService, "/topic-permissions/" + seg(vhost) + "/" + seg(user), Json {})
+        if !rowsRes.flag("ok") { return rowsRes }
+        var cur = Json {}
+        for r in rowsRes.rows("items") {
+            if r.text("exchange") == exchange {
+                cur = r
+                break
+            }
+        }
+        body := Json {
+            exchange,
+            write: has("write") ? fields.text("write") : cur.text("write"),
+            read: has("read") ? fields.text("read") : cur.text("read")
+        }
+        pRes := rmqFetch(ctx, httpService, "/topic-permissions/" + seg(vhost) + "/" + seg(user), Json { method: "PUT", body })
+        if !pRes.flag("ok") { return pRes }
+        return getResourceImpl(ctx, httpService, typeId, resourceId, accountId)
+    }
+
+    if typeId == "rabbitmq-federation-upstream" {
+        sp := splitId(id, 2)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        vhost := parts[0].asText()
+        name := parts[1].asText()
+        curRes := rmqFetch(ctx, httpService, "/parameters/federation-upstream/" + seg(vhost) + "/" + seg(name), Json {})
+        if !curRes.flag("ok") { return curRes }
+        var nextFields = fields
+        if has("uri") && contains(text("uri"), "•••") {
+            nextFields = nextFields.dropKey("uri")
+        }
+        pRes := putUpstreamImpl(ctx, httpService, vhost, name, curRes.get("body").get("value"), nextFields)
+        if !pRes.flag("ok") { return pRes }
+        return getResourceImpl(ctx, httpService, typeId, resourceId, accountId)
+    }
+
+    return Json { ok: false, error: "RabbitMQ plugin: \"" + typeId + "\" cannot be edited from Infrawrench" }
+}
+
+export func createRabbitClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    ctx := buildContext(credentials)
+    if !ctx.flag("ok") {
+        return null
+    }
+    httpService := httpOf(services)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 ? args[4] : Json {}
+        values := decodePromptArgs(rawArgs)
+        id := externalIdOf(resourceId)
+
+        if command == cmdEditDefinition() && (typeId == "rabbitmq-policy" || typeId == "rabbitmq-operator-policy") {
+            uRes := updateResourceImpl(ctx, httpService, typeId, resourceId, accountId, Json {
+                definition: values.text("definition")
+            })
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        if command == cmdSetPassword() && typeId == "rabbitmq-user" {
+            sp := splitId(id, 1)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            name := sp.rows("parts")[0].asText()
+            password := values.text("password")
+            if password == "" { return ClientReply.Err("RabbitMQ plugin: enter a password", 0) }
+            curRes := rmqFetch(ctx, httpService, "/users/" + seg(name), Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            pRes := rmqFetch(ctx, httpService, "/users/" + seg(name), Json {
+                method: "PUT",
+                body: Json { password, tags: join(tagList(curRes.get("body").get("tags")), ",") }
+            })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        if command == cmdCloseConnection() && typeId == "rabbitmq-connection" {
+            sp := splitId(id, 1)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+            reason := trim(values.text("reason"))
+            dRes := rmqFetch(ctx, httpService, "/connections/" + seg(sp.rows("parts")[0].asText()), Json {
+                method: "DELETE",
+                headers: Json { "X-Reason": reason != "" ? reason : "Closed from Infrawrench" }
+            })
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        return ClientReply.Err("RabbitMQ plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    capabilities.put("describeResource", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        if typeId != "rabbitmq-queue" {
+            gRes := getResourceImpl(ctx, httpService, typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            fields := gRes.get("resource").get("fields")
+            var lines: string[] = []
+            for k in fields.keys() {
+                lines.push(k + ": " + fields.get(k).asText())
+            }
+            return ClientReply.Ok(jsonValue(join(lines, "\n")))
+        }
+        sp := splitId(externalIdOf(resourceId), 2)
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+        parts := sp.rows("parts")
+        vhost := parts[0].asText()
+        name := parts[1].asText()
+        qRes := rmqFetch(ctx, httpService, "/queues/" + seg(vhost) + "/" + seg(name), Json { query: Json { disable_stats: true } })
+        if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), qRes.num("status")) }
+        q := qRes.get("body")
+        qType := q.text("type") != "" ? q.text("type") : "classic"
+        msgsTotal := q.get("messages").kind() == "number" ? q.num("messages") : 0
+        msgsReady := q.get("messages_ready").kind() == "number" ? q.num("messages_ready") : 0
+        msgsUnack := q.get("messages_unacknowledged").kind() == "number" ? q.num("messages_unacknowledged") : 0
+        var head: string[] = [
+            "Queue " + name + " in " + vhost + " (" + qType + ")",
+            "Messages: " + msgsTotal + " (" + msgsReady + " ready, " + msgsUnack + " unacknowledged)",
+            ""
+        ]
+        if qType == "stream" {
+            head.push("Streams are read with a stream consumer; the management API cannot peek them.")
+            return ClientReply.Ok(jsonValue(join(head, "\n")))
+        }
+        mRes := rmqFetch(ctx, httpService, "/queues/" + seg(vhost) + "/" + seg(name) + "/get", Json {
+            method: "POST",
+            body: Json {
+                count: PEEK_COUNT,
+                ackmode: "ack_requeue_true",
+                encoding: "auto",
+                truncate: 50000
+            }
+        })
+        if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+        msgs := mRes.get("body").list()
+        if msgs.length == 0 {
+            head.push("No ready messages to peek.")
+            return ClientReply.Ok(jsonValue(join(head, "\n")))
+        }
+        var lines: string[] = []
+        for h in head { lines.push(h) }
+        lines.push("First " + msgs.length + " ready message(s), requeued after reading (they are now marked redelivered):")
+        lines.push("")
+        var idx = 0
+        for m in msgs {
+            ex := m.text("exchange") != "" ? m.text("exchange") : "(default)"
+            rk := m.text("routing_key")
+            bCount := m.get("payload_bytes").kind() == "number" ? m.num("payload_bytes") : 0
+            redel := m.flag("redelivered") ? "  redelivered" : ""
+            lines.push("#" + (idx + 1) + "  exchange=" + ex + "  routing_key=" + rk + "  bytes=" + bCount + redel)
+            props := m.get("properties")
+            if props.kind() == "object" && props.keys().length > 0 {
+                lines.push("    properties: " + props.encode())
+            }
+            enc := m.text("payload_encoding") != "" ? m.text("payload_encoding") : "string"
+            lines.push("    payload (" + enc + "): " + m.text("payload"))
+            lines.push("")
+            idx = idx + 1
+        }
+        return ClientReply.Ok(jsonValue(join(lines, "\n")))
+    })
+
+    capabilities.put("publishMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        sp := splitId(externalIdOf(resourceId), 2)
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+        parts := sp.rows("parts")
+        vhost := parts[0].asText()
+        name := parts[1].asText()
+        extras := payload.get("extras")
+        extraStr := (k: string) => extras.kind() == "object" && extras.get(k).kind() == "string" ? trim(extras.text(k)) : ""
+
+        var props = Json {
+            delivery_mode: extraStr("deliveryMode") == "1" ? 1 : 2
+        }
+        if extraStr("contentType") != "" { props = props.set("content_type", jsonValue(extraStr("contentType"))) }
+        if extraStr("correlationId") != "" { props = props.set("correlation_id", jsonValue(extraStr("correlationId"))) }
+        if extraStr("messageId") != "" { props = props.set("message_id", jsonValue(extraStr("messageId"))) }
+        hdrs := extras.kind() == "object" ? extras.get("headers") : Json {}
+        if hdrs.kind() == "object" && hdrs.keys().length > 0 {
+            props = props.set("headers", hdrs)
+        }
+        exchange := typeId == "rabbitmq-queue" ? "amq.default" : name
+        routingKey := typeId == "rabbitmq-queue" ? name : extraStr("routingKey")
+        res := rmqFetch(ctx, httpService, "/exchanges/" + seg(vhost) + "/" + seg(exchange) + "/publish", Json {
+            method: "POST",
+            body: Json {
+                properties: props,
+                routing_key: routingKey,
+                payload: payload.text("body"),
+                payload_encoding: "string"
+            }
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        routed := res.get("body").flag("routed")
+        summary := routed ? "Routed" + (routingKey != "" ? " with key " + routingKey : "") : "Accepted but not routed to any queue (no binding matched)"
+        return ClientReply.Ok(Json { summary })
+    })
+
+    capabilities.put("getManifest", (_args: Json[]) => {
+        res := getManifestImpl(ctx, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.text("text")))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        manifestStr := args.length > 2 ? args[2].asText() : (args.length == 1 ? args[0].asText() : "")
+        pRes := parseJsonObject(manifestStr, "Definitions")
+        if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+        res := rmqFetch(ctx, httpService, "/definitions", Json {
+            method: "POST",
+            body: pRes.get("value")
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesImpl(ctx, httpService, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceImpl(ctx, httpService, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "rabbitmq-cluster" && outputKey == "definitions" {
+                mRes := getManifestImpl(ctx, httpService)
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+                return ClientReply.Ok(jsonValue(mRes.text("text")))
+            }
+            res := getResourceImpl(ctx, httpService, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("resource")
+            outVal := r.get("resolvedOutputs").get(outputKey)
+            if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fVal := r.get("fields").get(outputKey)
+            if fVal.present() { return ClientReply.Ok(jsonValue(fVal.asText())) }
+            return ClientReply.Ok(jsonValue(""))
+        },
+
+        enrichDetail: (resource: Json) => {
+            rtId := resource.text("resourceTypeId")
+            id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+            var extra = Json {}
+
+            if rtId == "rabbitmq-queue" {
+                sp := splitId(id, 2)
+                if sp.flag("ok") {
+                    parts := sp.rows("parts")
+                    vh := parts[0].asText()
+                    nm := parts[1].asText()
+                    qRes := rmqFetch(ctx, httpService, "/queues/" + seg(vh) + "/" + seg(nm), Json {})
+                    bRes := rmqFetch(ctx, httpService, "/queues/" + seg(vh) + "/" + seg(nm) + "/bindings", Json {})
+                    if qRes.flag("ok") && bRes.flag("ok") {
+                        var consumers: Json[] = []
+                        for c in qRes.get("body").rows("consumer_details") {
+                            cd := c.get("channel_details")
+                            conn := cd.kind() == "object" ? (cd.text("connection_name") != "" ? cd.text("connection_name") : cd.text("name")) : ""
+                            usr := cd.kind() == "object" ? cd.text("user") : ""
+                            activeStr := c.get("active").kind() == "boolean" && !c.flag("active") ? "no" : "yes"
+                            consumers.push(Json {
+                                tag: c.text("consumer_tag"),
+                                prefetch: c.get("prefetch_count").present() ? c.get("prefetch_count").asText() : "",
+                                ack: c.flag("ack_required") ? "manual" : "auto",
+                                active: activeStr,
+                                connection: conn,
+                                user: usr
+                            })
+                        }
+                        extra = extra.set("__consumers__", jsonValue(jsonValue(consumers).encode()))
+
+                        var binds: Json[] = []
+                        for b in bRes.get("body").list() {
+                            bArgs := b.get("arguments")
+                            argsStr := bArgs.kind() == "object" && bArgs.keys().length > 0 ? bArgs.encode() : ""
+                            binds.push(Json {
+                                source: b.text("source") != "" ? b.text("source") : "(default)",
+                                key: b.text("routing_key"),
+                                args: argsStr
+                            })
+                        }
+                        extra = extra.set("__bindings__", jsonValue(jsonValue(binds).encode()))
+                    }
+                }
+            } else if rtId == "rabbitmq-exchange" {
+                sp := splitId(id, 2)
+                if sp.flag("ok") {
+                    parts := sp.rows("parts")
+                    vh := parts[0].asText()
+                    nm := parts[1].asText()
+                    bRes := rmqFetch(ctx, httpService, "/exchanges/" + seg(vh) + "/" + seg(nm) + "/bindings/source", Json {})
+                    if bRes.flag("ok") {
+                        var binds: Json[] = []
+                        for b in bRes.get("body").list() {
+                            destKind := b.text("destination_type") == "exchange" ? "exchange" : "queue"
+                            bArgs := b.get("arguments")
+                            argsStr := bArgs.kind() == "object" && bArgs.keys().length > 0 ? bArgs.encode() : ""
+                            binds.push(Json {
+                                destination: destKind + " " + b.text("destination"),
+                                key: b.text("routing_key"),
+                                args: argsStr
+                            })
+                        }
+                        extra = extra.set("__bindings__", jsonValue(jsonValue(binds).encode()))
+                    }
+                }
+            } else if rtId == "rabbitmq-user" {
+                sp := splitId(id, 1)
+                if sp.flag("ok") {
+                    nm := sp.rows("parts")[0].asText()
+                    pRes := rmqFetch(ctx, httpService, "/users/" + seg(nm) + "/permissions", Json {})
+                    if pRes.flag("ok") {
+                        var perms: Json[] = []
+                        for p in pRes.get("body").list() {
+                            perms.push(Json {
+                                vhost: p.text("vhost") != "" ? p.text("vhost") : "/",
+                                configure: p.text("configure"),
+                                write: p.text("write"),
+                                read: p.text("read")
+                            })
+                        }
+                        extra = extra.set("__permissions__", jsonValue(jsonValue(perms).encode()))
+                    }
+                }
+            }
+
+            if extra.keys().length == 0 {
+                return ClientReply.Ok(resource)
+            }
+            mergedOut := resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs").merge(extra) : extra
+            return ClientReply.Ok(resource.set("resolvedOutputs", mergedOut))
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            if !includes(["rabbitmq-cluster", "rabbitmq-queue", "rabbitmq-node"], rtId) {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            res := getResourceImpl(ctx, httpService, rtId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+            if rtId == "rabbitmq-node" {
+                isDown := f.get("running").kind() == "boolean" && !f.flag("running")
+                alarm := f.flag("memAlarm") || f.flag("diskFreeAlarm")
+                return ClientReply.Ok(jsonValue([
+                    Json {
+                        label: "State",
+                        value: isDown ? "down" : (alarm ? "alarm" : "running"),
+                        variant: isDown || alarm ? "status-error" : "status-healthy"
+                    }
+                ]))
+            }
+            msgs := f.get("messages").present() ? f.get("messages").asText() : "0"
+            cons := f.get("consumers").present() ? f.get("consumers").asText() : "0"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Messages", value: msgs },
+                Json { label: "Consumers", value: cons }
+            ]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            id := externalIdOf(resourceId)
+
+            if rtId == "rabbitmq-cluster" {
+                res := rmqFetch(ctx, httpService, "/overview", Json { query: sampleQuery(timeRange, ["msg_rates", "lengths"]) })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                o := res.get("body")
+                m := o.get("message_stats")
+                q := o.get("queue_totals")
+                series := compactSeries([
+                    counterRate("Published", m.get("publish_details"), "msg/s"),
+                    counterRate("Delivered", m.get("deliver_get_details"), "msg/s"),
+                    counterRate("Acknowledged", m.get("ack_details"), "msg/s"),
+                    counterRate("Redelivered", m.get("redeliver_details"), "msg/s"),
+                    counterRate("Unroutable dropped", m.get("drop_unroutable_details"), "msg/s"),
+                    gauge("Messages", "count", q.get("messages_details")),
+                    gauge("Ready", "count", q.get("messages_ready_details")),
+                    gauge("Unacknowledged", "count", q.get("messages_unacknowledged_details"))
+                ])
+                if series.length > 0 { return ClientReply.Ok(jsonValue(series)) }
+                return ClientReply.Ok(jsonValue(compactSeries([
+                    snapshotMetric("Messages", "count", q.get("messages")),
+                    snapshotMetric("Connections", "count", o.get("object_totals").get("connections")),
+                    snapshotMetric("Queues", "count", o.get("object_totals").get("queues"))
+                ])))
+            }
+
+            if rtId == "rabbitmq-node" {
+                res := rmqFetch(ctx, httpService, "/nodes/" + seg(id), Json { query: sampleQuery(timeRange, ["node_stats"]) })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                n := res.get("body")
+                series := compactSeries([
+                    gauge("Memory used", "bytes", n.get("mem_used_details")),
+                    gauge("Disk free", "bytes", n.get("disk_free_details")),
+                    gauge("File descriptors", "count", n.get("fd_used_details")),
+                    gauge("Sockets", "count", n.get("sockets_used_details")),
+                    gauge("Erlang processes", "count", n.get("proc_used_details"))
+                ])
+                if series.length > 0 { return ClientReply.Ok(jsonValue(series)) }
+                return ClientReply.Ok(jsonValue(compactSeries([
+                    snapshotMetric("Memory used", "bytes", n.get("mem_used")),
+                    snapshotMetric("Disk free", "bytes", n.get("disk_free")),
+                    snapshotMetric("File descriptors", "count", n.get("fd_used"))
+                ])))
+            }
+
+            if rtId == "rabbitmq-vhost" {
+                sp := splitId(id, 1)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                name := sp.rows("parts")[0].asText()
+                res := rmqFetch(ctx, httpService, "/vhosts/" + seg(name), Json { query: sampleQuery(timeRange, ["msg_rates", "lengths"]) })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                v := res.get("body")
+                m := v.get("message_stats")
+                msgGauge := gauge("Messages", "count", v.get("messages_details"))
+                msgSeries := msgGauge.present() ? msgGauge : snapshotMetric("Messages", "count", v.get("messages"))
+                return ClientReply.Ok(jsonValue(compactSeries([
+                    counterRate("Published", m.get("publish_details"), "msg/s"),
+                    counterRate("Delivered", m.get("deliver_get_details"), "msg/s"),
+                    counterRate("Acknowledged", m.get("ack_details"), "msg/s"),
+                    msgSeries
+                ])))
+            }
+
+            if rtId == "rabbitmq-exchange" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                res := rmqFetch(ctx, httpService, "/exchanges/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()), Json { query: sampleQuery(timeRange, ["msg_rates"]) })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                x := res.get("body")
+                m := x.get("message_stats")
+                return ClientReply.Ok(jsonValue(compactSeries([
+                    counterRate("Published in", m.get("publish_in_details"), "msg/s"),
+                    counterRate("Published out", m.get("publish_out_details"), "msg/s")
+                ])))
+            }
+
+            if rtId == "rabbitmq-queue" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                res := rmqFetch(ctx, httpService, "/queues/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()), Json { query: sampleQuery(timeRange, ["msg_rates", "lengths"]) })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                q := res.get("body")
+                m := q.get("message_stats")
+                readyG := gauge("Ready", "count", q.get("messages_ready_details"))
+                readyS := readyG.present() ? readyG : snapshotMetric("Ready", "count", q.get("messages_ready"))
+                unackG := gauge("Unacknowledged", "count", q.get("messages_unacknowledged_details"))
+                unackS := unackG.present() ? unackG : snapshotMetric("Unacknowledged", "count", q.get("messages_unacknowledged"))
+                return ClientReply.Ok(jsonValue(compactSeries([
+                    readyS,
+                    unackS,
+                    counterRate("Published", m.get("publish_details"), "msg/s"),
+                    counterRate("Delivered", m.get("deliver_get_details"), "msg/s"),
+                    counterRate("Acknowledged", m.get("ack_details"), "msg/s"),
+                    counterRate("Redelivered", m.get("redeliver_details"), "msg/s"),
+                    snapshotMetric("Consumers", "count", q.get("consumers"))
+                ])))
+            }
+
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchQuotas: (_opts: Json) => {
+            var out: Json[] = []
+            nodesRes := gatedList(rmqList(ctx, httpService, "/nodes", Json {}))
+            if !nodesRes.flag("ok") { return ClientReply.Err(nodesRes.text("error"), nodesRes.num("status")) }
+            for n in nodesRes.rows("items") {
+                nodeName := n.text("name")
+                addNodeQuota := (qId: string, qName: string, usedVal: Json, limitVal: Json, unit: string) => {
+                    if usedVal.kind() == "number" && limitVal.kind() == "number" && limitVal.asNum() > 0 {
+                        var item = Json {
+                            id: "node/" + nodeName + "/" + qId,
+                            service: "node",
+                            name: qName,
+                            limit: limitVal.asNum(),
+                            used: usedVal.asNum(),
+                            adjustable: true
+                        }
+                        if nodeName != "" { item = item.set("region", jsonValue(nodeName)) }
+                        if unit != "" { item = item.set("unit", jsonValue(unit)) }
+                        out.push(item)
+                    }
+                }
+                addNodeQuota("fd", "File descriptors", n.get("fd_used"), n.get("fd_total"), "")
+                addNodeQuota("sockets", "Sockets", n.get("sockets_used"), n.get("sockets_total"), "")
+                addNodeQuota("proc", "Erlang processes", n.get("proc_used"), n.get("proc_total"), "")
+                addNodeQuota("memory", "Memory high watermark", n.get("mem_used"), n.get("mem_limit"), "bytes")
+            }
+
+            limRes := fetchVhostLimits(ctx, httpService)
+            if !limRes.flag("ok") { return ClientReply.Err(limRes.text("error"), limRes.num("status")) }
+            limitsObj := limRes.get("limits")
+            limKeys := limitsObj.keys()
+            if limKeys.length > 0 {
+                qRes := fetchQueues(ctx, httpService, MAX_LIST, false, Json {})
+                if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), qRes.num("status")) }
+                cRes := rmqPaged(ctx, httpService, "/connections", Json { max: MAX_LIST, query: Json { columns: "vhost" } })
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                queues := qRes.rows("items")
+                conns := cRes.rows("items")
+
+                for vh in limKeys {
+                    val := limitsObj.get(vh)
+                    mq := val.get("max-queues")
+                    if mq.kind() == "number" && mq.asNum() > 0 {
+                        var qCount = 0
+                        for q in queues {
+                            if q.text("vhost") == vh { qCount = qCount + 1 }
+                        }
+                        out.push(Json {
+                            id: "vhost/" + vh + "/max-queues",
+                            service: "vhost",
+                            name: "Queues in " + vh,
+                            limit: mq.asNum(),
+                            used: qCount,
+                            unit: "queues",
+                            adjustable: true
+                        })
+                    }
+                    mc := val.get("max-connections")
+                    if mc.kind() == "number" && mc.asNum() > 0 {
+                        var cCount = 0
+                        for c in conns {
+                            if c.text("vhost") == vh { cCount = cCount + 1 }
+                        }
+                        out.push(Json {
+                            id: "vhost/" + vh + "/max-connections",
+                            service: "vhost",
+                            name: "Connections to " + vh,
+                            limit: mc.asNum(),
+                            used: cCount,
+                            unit: "connections",
+                            adjustable: true
+                        })
+                    }
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+
+        verifyCredentials: () => {
+            meRes := rmqFetch(ctx, httpService, "/whoami", Json {})
+            if !meRes.flag("ok") { return ClientReply.Err(meRes.text("error"), meRes.num("status")) }
+            me := meRes.get("body")
+            var checks: Json[] = []
+            for p in probesList() {
+                pRes := rmqFetch(ctx, httpService, p.text("path"), Json { query: Json { columns: "name" } })
+                if pRes.flag("ok") {
+                    checks.push(Json { capabilityId: p.text("id"), status: "ok" })
+                } else {
+                    st := pRes.num("status")
+                    if st == 401 || st == 403 {
+                        checks.push(Json {
+                            capabilityId: p.text("id"),
+                            status: "missing",
+                            missingPermissions: p.get("requiredPermissions")
+                        })
+                    } else {
+                        checks.push(Json {
+                            capabilityId: p.text("id"),
+                            status: "unknown",
+                            message: pRes.text("error")
+                        })
+                    }
+                }
+            }
+            tags := tagList(me.get("tags"))
+            var result = Json { checks }
+            if me.text("name") != "" {
+                ident := me.text("name") + (tags.length > 0 ? " (" + join(tags, ", ") + ")" : "")
+                result = result.set("identity", jsonValue(ident))
+            }
+            return ClientReply.Ok(result)
+        },
+
+        getCreateConfig: (typeId: string, parentResourceIdVal: Json) => {
+            parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+            var hasParentVhost = false
+            var parentVh = ""
+            if parentResourceId != "" {
+                sp := splitId(externalIdOf(parentResourceId), 1)
+                if sp.flag("ok") {
+                    hasParentVhost = true
+                    parentVh = sp.rows("parts")[0].asText()
+                }
+            }
+            labelFor := (vh: string, nm: string) => !hasParentVhost ? (vh != "" ? vh : "/") + " · " + nm : nm
+
+            if typeId == "rabbitmq-vhost" {
+                var qtOpts: Json[] = []
+                for t in queueTypes() { qtOpts.push(Json { id: t, label: t }) }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "orders" },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json { key: "tags", label: "Tags", kind: "string-list", required: false, placeholder: "production" },
+                        Json { key: "defaultQueueType", label: "Default queue type", kind: "select", required: false, defaultValue: "classic", options: qtOpts }
+                    ]
+                })
+            }
+
+            if typeId == "rabbitmq-exchange" {
+                var exOpts: Json[] = []
+                for t in exchangeTypes() { exOpts.push(Json { id: t, label: t }) }
+                var fields = vhostPickerFields(ctx, httpService, parentResourceId)
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "orders.events" })
+                fields.push(Json { key: "type", label: "Type", kind: "select", required: true, defaultValue: "topic", options: exOpts })
+                fields.push(Json { key: "durable", label: "Durable", kind: "select", required: false, defaultValue: "true", options: yesNoOptions() })
+                fields.push(Json { key: "autoDelete", label: "Auto delete", kind: "select", required: false, defaultValue: "false", options: yesNoOptions() })
+                fields.push(Json { key: "internal", label: "Internal", kind: "select", required: false, defaultValue: "false", options: yesNoOptions(), description: "Internal exchanges only receive messages from other exchanges." })
+                fields.push(Json { key: "alternateExchange", label: "Alternate exchange", kind: "text", required: false, placeholder: "unrouted" })
+                fields.push(Json { key: "arguments", label: "Other arguments (JSON)", kind: "code", codeLanguage: "json", required: false, defaultValue: "{}" })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "rabbitmq-queue" {
+                var fields = vhostPickerFields(ctx, httpService, parentResourceId)
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "orders.created" })
+                fields.push(Json {
+                    key: "queueType",
+                    label: "Type",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "quorum",
+                    options: [
+                        Json { id: "quorum", label: "Quorum", description: "Replicated, durable; the default for data safety." },
+                        Json { id: "classic", label: "Classic", description: "Single node; supports exclusive and auto-delete." },
+                        Json { id: "stream", label: "Stream", description: "Append-only log with non-destructive reads." }
+                    ]
+                })
+                fields.push(Json { key: "durable", label: "Durable", kind: "select", required: false, defaultValue: "true", options: yesNoOptions(), showWhen: Json { fieldKey: "queueType", fieldValue: "classic" } })
+                fields.push(Json { key: "autoDelete", label: "Auto delete", kind: "select", required: false, defaultValue: "false", options: yesNoOptions(), showWhen: Json { fieldKey: "queueType", fieldValue: "classic" } })
+                fields.push(Json { key: "messageTtl", label: "Message TTL (ms)", kind: "number", required: false })
+                fields.push(Json { key: "maxLength", label: "Max length (messages)", kind: "number", required: false })
+                fields.push(Json { key: "deadLetterExchange", label: "Dead letter exchange", kind: "text", required: false, placeholder: "dlx" })
+                fields.push(Json { key: "deadLetterRoutingKey", label: "Dead letter routing key", kind: "text", required: false })
+                fields.push(Json { key: "arguments", label: "Other arguments (JSON)", kind: "code", codeLanguage: "json", required: false, defaultValue: "{}" })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "rabbitmq-binding" {
+                exRes := rmqPaged(ctx, httpService, "/exchanges", Json { max: PICKER_EXCHANGES_MAX, partial: true })
+                exchanges := exRes.flag("ok") ? exRes.rows("items") : []
+                var queues: Json[] = []
+                if hasParentVhost {
+                    qRes := rmqPaged(ctx, httpService, "/queues/" + seg(parentVh), Json { max: PICKER_QUEUES, partial: true, query: Json { columns: "name,vhost" } })
+                    if qRes.flag("ok") { queues = qRes.rows("items") }
+                } else {
+                    qRes := fetchQueues(ctx, httpService, PICKER_QUEUES, true, Json {})
+                    if qRes.flag("ok") { queues = qRes.rows("items") }
+                }
+
+                var xs: Json[] = []
+                for x in exchanges {
+                    vh := x.text("vhost") != "" ? x.text("vhost") : "/"
+                    if hasParentVhost && vh != parentVh { continue }
+                    if x.text("name") != "" { xs.push(x) }
+                }
+                var srcOpts: Json[] = []
+                for x in xs {
+                    nm := x.text("name")
+                    if x.flag("internal") && startsWith(nm, "amq.") { continue }
+                    vh := x.text("vhost") != "" ? x.text("vhost") : "/"
+                    srcOpts.push(Json {
+                        id: seg(vh) + "/" + seg(nm),
+                        label: labelFor(vh, nm),
+                        description: x.text("type")
+                    })
+                }
+                var destOpts: Json[] = []
+                for q in queues {
+                    vh := q.text("vhost") != "" ? q.text("vhost") : "/"
+                    if hasParentVhost && vh != parentVh { continue }
+                    nm := q.text("name")
+                    destOpts.push(Json {
+                        id: "q/" + seg(vh) + "/" + seg(nm),
+                        label: "Queue " + labelFor(vh, nm)
+                    })
+                }
+                for x in xs {
+                    vh := x.text("vhost") != "" ? x.text("vhost") : "/"
+                    nm := x.text("name")
+                    destOpts.push(Json {
+                        id: "e/" + seg(vh) + "/" + seg(nm),
+                        label: "Exchange " + labelFor(vh, nm)
+                    })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "source", label: "From exchange", kind: "select", required: true, options: srcOpts },
+                        Json { key: "destination", label: "To", kind: "select", required: true, options: destOpts },
+                        Json { key: "routingKey", label: "Routing key", kind: "text", required: false, placeholder: "orders.*" },
+                        Json {
+                            key: "arguments",
+                            label: "Arguments (JSON)",
+                            kind: "code",
+                            codeLanguage: "json",
+                            required: false,
+                            defaultValue: "{}",
+                            description: "Headers exchanges match on these, e.g. {\"x-match\": \"all\", \"region\": \"eu\"}."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "rabbitmq-policy" || typeId == "rabbitmq-operator-policy" {
+                applyList := typeId == "rabbitmq-policy" ? policyApplyTo() : operatorPolicyApplyTo()
+                var applyOpts: Json[] = []
+                for a in applyList {
+                    applyOpts.push(Json { id: a, label: replace(a, "_", " ") })
+                }
+                defJson := typeId == "rabbitmq-policy" ? "{\n  \"message-ttl\": 60000\n}" : "{\n  \"max-length\": 100000\n}"
+                var fields = vhostPickerFields(ctx, httpService, parentResourceId)
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "ttl-orders" })
+                fields.push(Json { key: "pattern", label: "Pattern", kind: "text", required: true, placeholder: "^orders\\." })
+                fields.push(Json { key: "applyTo", label: "Apply to", kind: "select", required: true, defaultValue: applyList[0], options: applyOpts })
+                fields.push(Json { key: "priority", label: "Priority", kind: "number", required: false, defaultValue: "0" })
+                fields.push(Json { key: "definition", label: "Definition (JSON)", kind: "code", codeLanguage: "json", required: true, defaultValue: defJson })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "rabbitmq-user" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Username", kind: "text", required: true },
+                        Json {
+                            key: "password",
+                            label: "Password",
+                            kind: "password",
+                            required: false,
+                            description: "Leave empty for a user that signs in with a client certificate or another backend."
+                        },
+                        Json {
+                            key: "tags",
+                            label: "Tags",
+                            kind: "string-list",
+                            required: false,
+                            placeholder: "monitoring",
+                            description: "Any of " + join(userTags(), ", ") + "."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "rabbitmq-permission" || typeId == "rabbitmq-topic-permission" {
+                uRes := gatedList(rmqList(ctx, httpService, "/users", Json {}))
+                users := uRes.flag("ok") ? uRes.rows("items") : []
+                var userOpts: Json[] = []
+                for u in users { userOpts.push(Json { id: u.text("name"), label: u.text("name") }) }
+
+                var fields = vhostPickerFields(ctx, httpService, parentResourceId)
+                fields.push(Json { key: "user", label: "User", kind: "select", required: true, options: userOpts })
+
+                if typeId == "rabbitmq-topic-permission" {
+                    exRes := rmqPaged(ctx, httpService, "/exchanges", Json { max: PICKER_EXCHANGES_MAX, partial: true })
+                    exchanges := exRes.flag("ok") ? exRes.rows("items") : []
+                    var exNames: string[] = ["amq.topic"]
+                    for x in exchanges {
+                        vh := x.text("vhost") != "" ? x.text("vhost") : "/"
+                        if hasParentVhost && vh != parentVh { continue }
+                        if x.text("type") == "topic" && !includes(exNames, x.text("name")) {
+                            exNames.push(x.text("name"))
+                        }
+                    }
+                    var exOpts: Json[] = []
+                    for n in exNames { exOpts.push(Json { id: n, label: n }) }
+                    fields.push(Json { key: "exchange", label: "Topic exchange", kind: "select", required: true, defaultValue: "amq.topic", options: exOpts })
+                } else {
+                    fields.push(Json {
+                        key: "configure",
+                        label: "Configure (regex)",
+                        kind: "text",
+                        required: false,
+                        defaultValue: ".*",
+                        description: "Names the user may declare and delete. Empty grants nothing."
+                    })
+                }
+                fields.push(Json { key: "write", label: "Write (regex)", kind: "text", required: false, defaultValue: ".*" })
+                fields.push(Json { key: "read", label: "Read (regex)", kind: "text", required: false, defaultValue: ".*" })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "rabbitmq-shovel" {
+                var fields = vhostPickerFields(ctx, httpService, parentResourceId)
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "orders-to-dr" })
+                fields.push(Json { key: "srcUri", label: "Source URI", kind: "text", required: true, defaultValue: "amqp://", description: "amqp:// alone means this broker, in this virtual host." })
+                fields.push(Json {
+                    key: "srcType",
+                    label: "Source",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "queue",
+                    options: [Json { id: "queue", label: "Queue" }, Json { id: "exchange", label: "Exchange" }]
+                })
+                fields.push(Json { key: "srcQueue", label: "Source queue", kind: "text", required: false, showWhen: Json { fieldKey: "srcType", fieldValue: "queue" } })
+                fields.push(Json { key: "srcExchange", label: "Source exchange", kind: "text", required: false, showWhen: Json { fieldKey: "srcType", fieldValue: "exchange" } })
+                fields.push(Json { key: "srcExchangeKey", label: "Source routing key", kind: "text", required: false, defaultValue: "#", showWhen: Json { fieldKey: "srcType", fieldValue: "exchange" } })
+                fields.push(Json { key: "destUri", label: "Destination URI", kind: "text", required: true, placeholder: "amqps://user:password@dr.example.com/%2F" })
+                fields.push(Json {
+                    key: "destType",
+                    label: "Destination",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "queue",
+                    options: [Json { id: "queue", label: "Queue" }, Json { id: "exchange", label: "Exchange" }]
+                })
+                fields.push(Json { key: "destQueue", label: "Destination queue", kind: "text", required: false, showWhen: Json { fieldKey: "destType", fieldValue: "queue" } })
+                fields.push(Json { key: "destExchange", label: "Destination exchange", kind: "text", required: false, showWhen: Json { fieldKey: "destType", fieldValue: "exchange" } })
+                fields.push(Json {
+                    key: "ackMode",
+                    label: "Ack mode",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "on-confirm",
+                    options: [
+                        Json { id: "on-confirm", label: "On confirm (safest)" },
+                        Json { id: "on-publish", label: "On publish" },
+                        Json { id: "no-ack", label: "No ack (fastest, may lose messages)" }
+                    ]
+                })
+                fields.push(Json {
+                    key: "deleteAfter",
+                    label: "Stop after",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "never",
+                    options: [
+                        Json { id: "never", label: "Never (keep running)" },
+                        Json { id: "queue-length", label: "Moving the messages queued now" }
+                    ],
+                    showWhen: Json { fieldKey: "srcType", fieldValue: "queue" }
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "rabbitmq-federation-upstream" {
+                var fields = vhostPickerFields(ctx, httpService, parentResourceId)
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "eu-west" })
+                fields.push(Json { key: "uri", label: "Upstream URI", kind: "text", required: true, placeholder: "amqps://user:password@eu.example.com/%2F" })
+                fields.push(Json { key: "exchange", label: "Upstream exchange", kind: "text", required: false, description: "Defaults to the federated exchange's own name." })
+                fields.push(Json { key: "queue", label: "Upstream queue", kind: "text", required: false, description: "Defaults to the federated queue's own name." })
+                fields.push(Json { key: "prefetchCount", label: "Prefetch count", kind: "number", required: false, defaultValue: "1000" })
+                fields.push(Json { key: "reconnectDelay", label: "Reconnect delay (s)", kind: "number", required: false, defaultValue: "5" })
+                fields.push(Json {
+                    key: "ackMode",
+                    label: "Ack mode",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "on-confirm",
+                    options: [
+                        Json { id: "on-confirm", label: "On confirm" },
+                        Json { id: "on-publish", label: "On publish" },
+                        Json { id: "no-ack", label: "No ack" }
+                    ]
+                })
+                fields.push(Json { key: "maxHops", label: "Max hops", kind: "number", required: false, defaultValue: "1" })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            return ClientReply.Err("RabbitMQ plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+            parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+
+            text := (k: string) => trim(fields.text(k))
+            refId := (ext: string) => accountId + ":" + typeId + ":" + ext
+
+            if typeId == "rabbitmq-vhost" {
+                name := text("name")
+                if name == "" { return ClientReply.Err("RabbitMQ plugin: a name is required", 0) }
+                var body = Json {
+                    description: text("description"),
+                    tags: join(tagList(fields.get("tags")), ",")
+                }
+                if text("defaultQueueType") != "" {
+                    body = body.set("default_queue_type", jsonValue(text("defaultQueueType")))
+                }
+                pRes := rmqFetch(ctx, httpService, "/vhosts/" + seg(name), Json { method: "PUT", body })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceImpl(ctx, httpService, typeId, refId(joinId([name])), accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "rabbitmq-exchange" {
+                vhRes := parentVhostOf(parentResourceId, fields)
+                if !vhRes.flag("ok") { return ClientReply.Err(vhRes.text("error"), 0) }
+                vhost := vhRes.text("vhost")
+                name := text("name")
+                if name == "" { return ClientReply.Err("RabbitMQ plugin: a name is required", 0) }
+                aRes := parseJsonObject(fields.text("arguments"), "Arguments")
+                if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), 0) }
+                var exArgs = aRes.get("value")
+                if text("alternateExchange") != "" {
+                    exArgs = exArgs.set("alternate-exchange", jsonValue(text("alternateExchange")))
+                }
+                durableVal := !fields.get("durable").exists() ? true : parseBoolFlag(fields.text("durable"))
+                pRes := rmqFetch(ctx, httpService, "/exchanges/" + seg(vhost) + "/" + seg(name), Json {
+                    method: "PUT",
+                    body: Json {
+                        "type": text("type") != "" ? text("type") : "direct",
+                        durable: durableVal,
+                        auto_delete: parseBoolFlag(fields.text("autoDelete")),
+                        internal: parseBoolFlag(fields.text("internal")),
+                        arguments: exArgs
+                    }
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceImpl(ctx, httpService, typeId, refId(joinId([vhost, name])), accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "rabbitmq-queue" {
+                vhRes := parentVhostOf(parentResourceId, fields)
+                if !vhRes.flag("ok") { return ClientReply.Err(vhRes.text("error"), 0) }
+                vhost := vhRes.text("vhost")
+                name := text("name")
+                if name == "" { return ClientReply.Err("RabbitMQ plugin: a name is required", 0) }
+                qType := text("queueType") != "" ? text("queueType") : "classic"
+                aRes := parseJsonObject(fields.text("arguments"), "Arguments")
+                if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), 0) }
+                var qArgs = aRes.get("value").set("x-queue-type", jsonValue(qType))
+
+                ttlRes := numberOrNull(fields.text("messageTtl"), "Message TTL")
+                if !ttlRes.flag("ok") { return ClientReply.Err(ttlRes.text("error"), 0) }
+                if ttlRes.flag("hasValue") { qArgs = qArgs.set("x-message-ttl", jsonValue(ttlRes.num("value"))) }
+
+                mlRes := numberOrNull(fields.text("maxLength"), "Max length")
+                if !mlRes.flag("ok") { return ClientReply.Err(mlRes.text("error"), 0) }
+                if mlRes.flag("hasValue") { qArgs = qArgs.set("x-max-length", jsonValue(mlRes.num("value"))) }
+
+                if text("deadLetterExchange") != "" { qArgs = qArgs.set("x-dead-letter-exchange", jsonValue(text("deadLetterExchange"))) }
+                if text("deadLetterRoutingKey") != "" { qArgs = qArgs.set("x-dead-letter-routing-key", jsonValue(text("deadLetterRoutingKey"))) }
+
+                isClassic := qType == "classic"
+                durableVal := isClassic ? (!fields.get("durable").exists() ? true : parseBoolFlag(fields.text("durable"))) : true
+                autoDelVal := isClassic ? parseBoolFlag(fields.text("autoDelete")) : false
+                pRes := rmqFetch(ctx, httpService, "/queues/" + seg(vhost) + "/" + seg(name), Json {
+                    method: "PUT",
+                    body: Json { durable: durableVal, auto_delete: autoDelVal, arguments: qArgs }
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceImpl(ctx, httpService, typeId, refId(joinId([vhost, name])), accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "rabbitmq-binding" {
+                rawSrc := text("source")
+                if rawSrc == "" { return ClientReply.Err("RabbitMQ plugin: a source exchange is required", 0) }
+                rawDst := text("destination")
+                if rawDst == "" { return ClientReply.Err("RabbitMQ plugin: a destination is required", 0) }
+                spSrc := splitId(rawSrc, 2)
+                if !spSrc.flag("ok") { return ClientReply.Err(spSrc.text("error"), spSrc.num("status")) }
+                spDst := splitId(rawDst, 3)
+                if !spDst.flag("ok") { return ClientReply.Err(spDst.text("error"), spDst.num("status")) }
+
+                vhost := spSrc.rows("parts")[0].asText()
+                source := spSrc.rows("parts")[1].asText()
+                kind := spDst.rows("parts")[0].asText()
+                dvhost := spDst.rows("parts")[1].asText()
+                dest := spDst.rows("parts")[2].asText()
+                if dvhost != vhost {
+                    return ClientReply.Err("RabbitMQ plugin: source and destination must be in the same virtual host", 0)
+                }
+                aRes := parseJsonObject(fields.text("arguments"), "Arguments")
+                if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), 0) }
+                rk := text("routingKey")
+                bArgs := aRes.get("value")
+                bPath := "/bindings/" + seg(vhost) + "/e/" + seg(source) + "/" + kind + "/" + seg(dest)
+                pRes := rmqFetch(ctx, httpService, bPath, Json {
+                    method: "POST",
+                    body: Json { routing_key: rk, arguments: bArgs }
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := rmqFetch(ctx, httpService, bPath, Json {})
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                targetArgsEnc := bArgs.encode()
+                for b in gRes.get("body").list() {
+                    ba := b.get("arguments").kind() == "object" ? b.get("arguments") : Json {}
+                    if b.text("routing_key") == rk && ba.encode() == targetArgsEnc {
+                        return ClientReply.Ok(mapBinding(accountId, b))
+                    }
+                }
+                return ClientReply.Err("RabbitMQ plugin: the binding was created but cannot be read back", 0)
+            }
+
+            if typeId == "rabbitmq-policy" || typeId == "rabbitmq-operator-policy" {
+                vhRes := parentVhostOf(parentResourceId, fields)
+                if !vhRes.flag("ok") { return ClientReply.Err(vhRes.text("error"), 0) }
+                vhost := vhRes.text("vhost")
+                name := text("name")
+                if name == "" { return ClientReply.Err("RabbitMQ plugin: a name is required", 0) }
+                pattern := text("pattern")
+                if pattern == "" { return ClientReply.Err("RabbitMQ plugin: a pattern is required", 0) }
+                prioRes := numberOrNull(fields.text("priority"), "Priority")
+                if !prioRes.flag("ok") { return ClientReply.Err(prioRes.text("error"), 0) }
+                dRes := parseJsonObject(fields.text("definition"), "Definition")
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+                base := typeId == "rabbitmq-policy" ? "/policies" : "/operator-policies"
+                pRes := rmqFetch(ctx, httpService, base + "/" + seg(vhost) + "/" + seg(name), Json {
+                    method: "PUT",
+                    body: Json {
+                        pattern,
+                        "apply-to": text("applyTo") != "" ? text("applyTo") : "all",
+                        priority: prioRes.flag("hasValue") ? prioRes.num("value") : 0,
+                        definition: dRes.get("value")
+                    }
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceImpl(ctx, httpService, typeId, refId(joinId([vhost, name])), accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "rabbitmq-user" {
+                name := text("name")
+                if name == "" { return ClientReply.Err("RabbitMQ plugin: a username is required", 0) }
+                password := fields.text("password")
+                var body = Json { tags: join(tagList(fields.get("tags")), ",") }
+                if password != "" {
+                    body = body.set("password", jsonValue(password))
+                } else {
+                    body = body.set("password_hash", jsonValue(""))
+                }
+                pRes := rmqFetch(ctx, httpService, "/users/" + seg(name), Json { method: "PUT", body })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceImpl(ctx, httpService, typeId, refId(joinId([name])), accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "rabbitmq-permission" {
+                vhRes := parentVhostOf(parentResourceId, fields)
+                if !vhRes.flag("ok") { return ClientReply.Err(vhRes.text("error"), 0) }
+                vhost := vhRes.text("vhost")
+                user := text("user")
+                if user == "" { return ClientReply.Err("RabbitMQ plugin: a user is required", 0) }
+                pRes := rmqFetch(ctx, httpService, "/permissions/" + seg(vhost) + "/" + seg(user), Json {
+                    method: "PUT",
+                    body: Json {
+                        configure: fields.text("configure"),
+                        write: fields.text("write"),
+                        read: fields.text("read")
+                    }
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceImpl(ctx, httpService, typeId, refId(joinId([vhost, user])), accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "rabbitmq-topic-permission" {
+                vhRes := parentVhostOf(parentResourceId, fields)
+                if !vhRes.flag("ok") { return ClientReply.Err(vhRes.text("error"), 0) }
+                vhost := vhRes.text("vhost")
+                user := text("user")
+                if user == "" { return ClientReply.Err("RabbitMQ plugin: a user is required", 0) }
+                exchange := text("exchange")
+                if exchange == "" { return ClientReply.Err("RabbitMQ plugin: an exchange is required", 0) }
+                pRes := rmqFetch(ctx, httpService, "/topic-permissions/" + seg(vhost) + "/" + seg(user), Json {
+                    method: "PUT",
+                    body: Json { exchange, write: fields.text("write"), read: fields.text("read") }
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceImpl(ctx, httpService, typeId, refId(joinId([vhost, user, exchange])), accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "rabbitmq-shovel" {
+                vhRes := parentVhostOf(parentResourceId, fields)
+                if !vhRes.flag("ok") { return ClientReply.Err(vhRes.text("error"), 0) }
+                vhost := vhRes.text("vhost")
+                name := text("name")
+                if name == "" { return ClientReply.Err("RabbitMQ plugin: a name is required", 0) }
+                srcUri := text("srcUri")
+                if srcUri == "" { return ClientReply.Err("RabbitMQ plugin: a source URI is required", 0) }
+                destUri := text("destUri")
+                if destUri == "" { return ClientReply.Err("RabbitMQ plugin: a destination URI is required", 0) }
+                var val = Json {
+                    "src-protocol": "amqp091",
+                    "src-uri": srcUri,
+                    "dest-protocol": "amqp091",
+                    "dest-uri": destUri,
+                    "ack-mode": text("ackMode") != "" ? text("ackMode") : "on-confirm"
+                }
+                if text("srcType") == "exchange" {
+                    srcEx := text("srcExchange")
+                    if srcEx == "" { return ClientReply.Err("RabbitMQ plugin: a source exchange is required", 0) }
+                    val = val.set("src-exchange", jsonValue(srcEx))
+                    val = val.set("src-exchange-key", jsonValue(text("srcExchangeKey") != "" ? text("srcExchangeKey") : "#"))
+                } else {
+                    srcQ := text("srcQueue")
+                    if srcQ == "" { return ClientReply.Err("RabbitMQ plugin: a source queue is required", 0) }
+                    val = val.set("src-queue", jsonValue(srcQ))
+                    if text("deleteAfter") == "queue-length" {
+                        val = val.set("src-delete-after", jsonValue("queue-length"))
+                    }
+                }
+                if text("destType") == "exchange" {
+                    destEx := text("destExchange")
+                    if destEx == "" { return ClientReply.Err("RabbitMQ plugin: a destination exchange is required", 0) }
+                    val = val.set("dest-exchange", jsonValue(destEx))
+                } else {
+                    destQ := text("destQueue")
+                    if destQ == "" { return ClientReply.Err("RabbitMQ plugin: a destination queue is required", 0) }
+                    val = val.set("dest-queue", jsonValue(destQ))
+                }
+                pRes := rmqFetch(ctx, httpService, "/parameters/shovel/" + seg(vhost) + "/" + seg(name), Json {
+                    method: "PUT",
+                    body: Json { value: val }
+                })
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceImpl(ctx, httpService, typeId, refId(joinId([vhost, name])), accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            if typeId == "rabbitmq-federation-upstream" {
+                vhRes := parentVhostOf(parentResourceId, fields)
+                if !vhRes.flag("ok") { return ClientReply.Err(vhRes.text("error"), 0) }
+                vhost := vhRes.text("vhost")
+                name := text("name")
+                if name == "" { return ClientReply.Err("RabbitMQ plugin: a name is required", 0) }
+                uri := text("uri")
+                if uri == "" { return ClientReply.Err("RabbitMQ plugin: an upstream URI is required", 0) }
+                pRes := putUpstreamImpl(ctx, httpService, vhost, name, Json { uri }, fields)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceImpl(ctx, httpService, typeId, refId(joinId([vhost, name])), accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+
+            return ClientReply.Err("RabbitMQ plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            res := updateResourceImpl(ctx, httpService, typeId, resourceId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            id := externalIdOf(resourceId)
+
+            if typeId == "rabbitmq-vhost" {
+                sp := splitId(id, 1)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                res := rmqFetch(ctx, httpService, "/vhosts/" + seg(sp.rows("parts")[0].asText()), Json { method: "DELETE" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "rabbitmq-exchange" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                name := parts[1].asText()
+                if startsWith(name, "amq.") {
+                    return ClientReply.Err("RabbitMQ plugin: the built-in amq.* exchanges cannot be deleted", 0)
+                }
+                res := rmqFetch(ctx, httpService, "/exchanges/" + seg(parts[0].asText()) + "/" + seg(name), Json { method: "DELETE" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "rabbitmq-queue" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                res := rmqFetch(ctx, httpService, "/queues/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()), Json { method: "DELETE" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "rabbitmq-binding" {
+                sp := splitId(id, 5)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                path := "/bindings/" + seg(parts[0].asText()) + "/e/" + seg(parts[1].asText()) + "/" + parts[2].asText() + "/" + seg(parts[3].asText()) + "/" + seg(parts[4].asText())
+                res := rmqFetch(ctx, httpService, path, Json { method: "DELETE" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "rabbitmq-policy" || typeId == "rabbitmq-operator-policy" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                base := typeId == "rabbitmq-policy" ? "/policies" : "/operator-policies"
+                res := rmqFetch(ctx, httpService, base + "/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()), Json { method: "DELETE" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "rabbitmq-user" {
+                sp := splitId(id, 1)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                name := sp.rows("parts")[0].asText()
+                if ctx.text("username") != "" && name == ctx.text("username") {
+                    return ClientReply.Err("RabbitMQ plugin: refusing to delete the user this connection signs in as", 0)
+                }
+                res := rmqFetch(ctx, httpService, "/users/" + seg(name), Json { method: "DELETE" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "rabbitmq-permission" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                res := rmqFetch(ctx, httpService, "/permissions/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()), Json { method: "DELETE" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "rabbitmq-topic-permission" {
+                sp := splitId(id, 3)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                vhost := parts[0].asText()
+                user := parts[1].asText()
+                exchange := parts[2].asText()
+                path := "/topic-permissions/" + seg(vhost) + "/" + seg(user)
+                lRes := rmqList(ctx, httpService, path, Json {})
+                if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+                var keep: Json[] = []
+                for p in lRes.rows("items") {
+                    if p.text("exchange") != exchange { keep.push(p) }
+                }
+                dRes := rmqFetch(ctx, httpService, path, Json { method: "DELETE" })
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                for p in keep {
+                    rRes := rmqFetch(ctx, httpService, path, Json {
+                        method: "PUT",
+                        body: Json { exchange: p.text("exchange"), write: p.text("write"), read: p.text("read") }
+                    })
+                    if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                }
+                return ClientReply.Void
+            }
+            if typeId == "rabbitmq-connection" {
+                sp := splitId(id, 1)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                res := rmqFetch(ctx, httpService, "/connections/" + seg(sp.rows("parts")[0].asText()), Json {
+                    method: "DELETE",
+                    headers: Json { "X-Reason": "Closed from Infrawrench" }
+                })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "rabbitmq-shovel" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                res := rmqFetch(ctx, httpService, "/parameters/shovel/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()), Json { method: "DELETE" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "rabbitmq-federation-upstream" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                res := rmqFetch(ctx, httpService, "/parameters/federation-upstream/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()), Json { method: "DELETE" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Err("RabbitMQ plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            id := externalIdOf(resourceId)
+            key := typeId + ":" + actionId
+
+            if key == "rabbitmq-cluster:rebalance" {
+                res := rmqFetch(ctx, httpService, "/rebalance/queues", Json { method: "POST" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if key == "rabbitmq-queue:purge" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                res := rmqFetch(ctx, httpService, "/queues/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()) + "/contents", Json { method: "DELETE" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if key == "rabbitmq-shovel:restart" {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), sp.num("status")) }
+                parts := sp.rows("parts")
+                res := rmqFetch(ctx, httpService, "/shovels/vhost/" + seg(parts[0].asText()) + "/" + seg(parts[1].asText()) + "/restart", Json { method: "DELETE" })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Err("RabbitMQ plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderRabbitDetail(resource, ctx.text("baseUrl"), resourceTypes)),
+
+        renderSidebarItem: (resource: Json) => renderRabbitSidebar(resource),
+
+        capabilities
+    }
+}

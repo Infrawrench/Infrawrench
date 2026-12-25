@@ -1,0 +1,80 @@
+import { concat } from "std/collections"
+import { Target } from "../../consoles/model"
+import { dateLabel } from "../../records"
+import { recordingBytes } from "../../settings/recordings/format"
+import { artifactVersion, shortDigest } from "./artifactRows"
+import { askResource } from "./ask"
+import { Trouble, Waiting, field } from "./look"
+
+const BUTTON = "px-3 py-1.5 text-xs font-medium rounded-md bg-surface-overlay hover:bg-surface-sunken text-on-surface-secondary border border-border disabled:opacity-50"
+
+// What is stored in a registry.
+export func Artifacts(target: Target, scope: string, capability: Json) {
+    var current = ""
+    var turn = 0
+    var prefix = ""
+    var items: Json[] = []
+    var next = ""
+    var asked = ""
+    var loading = false
+    var more = false
+    var problem = ""
+    load := (page: string) => {
+        turn = turn + 1
+        ticket := turn
+        if page == "" { loading = true; more = false; asked = prefix } else { more = true }
+        problem = ""
+        wanted := asked
+        spawn (() => {
+            answer := askResource(target, "artifacts", Json { prefix: wanted, pageToken: page })
+            if ticket != turn { return }
+            loading = false
+            more = false
+            problem = answer.problem
+            if answer.problem != "" { return }
+            items = page == "" ? answer.value.rows("items") : concat(items, answer.value.rows("items"))
+            next = answer.value.text("nextPageToken")
+        })()
+    }
+    if current != scope {
+        current = scope
+        prefix = capability.text("defaultPrefix")
+        items = []
+        next = ""
+        load("")
+    }
+    tagged := capability.flag("supportsTags")
+    head := "px-4 py-2 text-left font-medium text-on-surface-muted text-xs tracking-wide"
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-hidden">
+            <div class="shrink-0 px-4 py-3 border-b border-border flex gap-2 items-center">
+                <input id="artifact-prefix" ariaLabel="Filter by prefix" placeholder="Filter by prefix…" value={prefix} class={field() + " flex-1 min-w-0"} onInput={(v: string) => { prefix = v }} onSubmit={() => { load("") }} />
+                <button class={BUTTON} disabled={loading} onClick={() => { load("") }}>{loading ? "Loading…" : "Reload"}</button>
+            </div>
+            {problem != "" ? <Trouble text={problem} /> : null}
+            <div class="flex-1 min-h-0 overflow-auto">
+                {loading && items.length == 0 ? <Waiting text="Loading artifacts…" /> : items.length == 0 ? (problem == "" ? <Waiting text="No artifacts found." /> : null) : (
+                    <div role="table" ariaLabel="Artifacts" class="flex flex-col min-w-[720px]">
+                        <div role="row" class="flex bg-surface-sunken border-b border-border">
+                            <span role="columnheader" class={head + " flex-1 min-w-0"}>NAME</span>
+                            <span role="columnheader" class={head + " w-52 shrink-0"}>{tagged ? "TAGS" : "VERSION"}</span>
+                            <span role="columnheader" class={head + " w-24 shrink-0"}>SIZE</span>
+                            <span role="columnheader" class={head + " w-36 shrink-0"}>DIGEST</span>
+                            <span role="columnheader" class={head + " w-48 shrink-0"}>UPDATED</span>
+                        </div>
+                        {items.map((item) => (
+                            <div role="row" class="flex items-center border-b border-border text-sm hover:bg-surface-raised/40">
+                                <span role="cell" class="px-4 py-2 flex-1 min-w-0 text-on-surface truncate" title={item.text("name")}>{item.text("name")}</span>
+                                <span role="cell" class="px-4 py-2 w-52 shrink-0 text-on-surface-secondary truncate" title={artifactVersion(item, tagged)}>{artifactVersion(item, tagged)}</span>
+                                <span role="cell" class="px-4 py-2 w-24 shrink-0 text-on-surface-tertiary">{item.num("sizeBytes") > 0 ? recordingBytes(item.num("sizeBytes")) : "—"}</span>
+                                <span role="cell" class="px-4 py-2 w-36 shrink-0 font-mono text-xs text-on-surface-tertiary" title={item.text("digest")}>{shortDigest(item.text("digest"))}</span>
+                                <span role="cell" class="px-4 py-2 w-48 shrink-0 text-xs text-on-surface-tertiary">{dateLabel(item.text("updatedAt"), "instant")}</span>
+                            </div>
+                        ))}
+                    </div>
+                )}
+            </div>
+            {next != "" ? <div class="shrink-0 px-4 py-2 border-t border-border flex justify-center"><button class={BUTTON} disabled={more || loading} onClick={() => { load(next) }}>{more ? "Loading…" : "Load more"}</button></div> : null}
+        </div>
+    )
+}

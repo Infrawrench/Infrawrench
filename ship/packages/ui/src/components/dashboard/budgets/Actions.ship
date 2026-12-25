@@ -1,0 +1,223 @@
+import { readJson, indexBy } from "std/json"
+import { trim, substring } from "std/str"
+import { isoMillis } from "std/time"
+import { dateText, systemLocale } from "std/intl"
+import { Workspace } from "../../../state/Workspace"
+import { orgRequest } from "../../organization"
+import { budgetAction, deletionPrompt, noteDraft, noteProblem } from "./overview"
+
+func BudgetPlacement(boards: Json, budget: Json, busy: bool, choose: (id: string) => void) {
+    placements := indexBy(budget.rows("placements"),"dashboardId")
+    return (
+        <div class="flex flex-col gap-1 max-h-72 overflow-y-auto">
+            {boards.kind() == "array" && boards.list().length == 0 ? <span class="text-xs text-on-surface-faint">No dashboards yet.</span> : null}
+            {boards.list().map((board) => (
+                <div class="flex items-center justify-between gap-3 py-1 shrink-0">
+                    <span class="flex-1 truncate text-sm">{board.text("name")}</span>
+                    <button class={"text-xs underline disabled:opacity-50 " + (placements.get(board.text("id")).present() ?
+                        "text-on-surface-faint hover:text-danger" : "text-on-surface-secondary hover:text-on-surface")}
+                        disabled={busy} onClick={() => { choose(board.text("id")) }}>
+                        {placements.get(board.text("id")).present() ? "Remove" : "Add"}
+                    </button>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func BudgetActions(app: Workspace, instance: string) {
+    request := readJson(app.dialog.payload)
+    org := app.session.orgId
+    token := app.session.token
+    action := request.text("kind")
+    budget := request.get("budget")
+    event := request.get("event")
+    placing := action == "place"
+    deleting := action == "delete"
+    existing := event.get("note").present()
+    title := placing ? "Show on a dashboard" : deleting ? "Delete budget" : existing ? "Edit note" : "Explain this alert"
+    var owner = ""
+    var text = ""
+    var failure = ""
+    var boards = Json {}
+    var posted = ""
+    var busy = false
+    var loading = false
+    load := () => {
+        if loading || !placing { return }
+        loading = true
+        failure = ""
+        spawn (() => {
+            result := readJson(orgRequest(org,token,"GET","/dashboards",""))
+            if owner != instance || app.dialog.instance != instance { return }
+            loading = false
+            boards = result
+            if result.kind() != "array" {
+                failure = result.text("error") == "" ? "Could not load dashboards." : result.text("error")
+            }
+        })()
+    }
+    if owner != instance {
+        owner = instance
+        text = action == "note" ? noteDraft(budget,event) : ""
+        boards = Json {}
+        failure = ""; posted = ""; busy = false; loading = false
+        if placing { load() }
+    }
+    close := () => {
+        if app.dialog.instance != instance || busy { return }
+        app.dialog.kind = ""
+        app.dialog.instance = ""
+        app.dialog.payload = ""
+    }
+    submit := (dashboard: string) => {
+        if app.dialog.instance != instance || busy || loading || posted != "" { return }
+        job := budgetAction(budget,action,event,text,dashboard)
+        failure = job.text("error")
+        if failure != "" { return }
+        busy = true
+        app.dialog.busy = true
+        spawn (() => {
+            body := job.get("body")
+            result := readJson(orgRequest(org,token,job.text("method"),job.text("path"),body.present() ? body.encode() : ""))
+            if app.dialog.instance != instance || owner != instance { return }
+            busy = false
+            app.dialog.busy = false
+            failure = result.text("error")
+            if failure != "" { return }
+            app.costs.loaded = ""
+            follow := result.get("followUp")
+            if action == "note" && follow.num("slack")+follow.num("msTeams") > 0 {
+                posted = "Saved. Posted as a reply in " + follow.num("slack") + " Slack thread(s) and to " + follow.num("msTeams") + " Teams webhook(s)."
+            } else { close() }
+        })()
+    }
+    problem := action == "note" ? noteProblem(event,text) : ""
+    day := action == "note" ? dateText(isoMillis(substring(event.text("triggeredAt"),0,10)),"short",systemLocale(),"UTC") : ""
+    label := placing ? "Dashboards showing " + budget.text("name") : title
+    secondary := "rounded-lg border border-border px-3 py-1.5 text-sm hover:border-border-strong disabled:opacity-50"
+    return (
+        <div role="dialog" ariaModal ariaLabel={label} class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-5">
+            <div class="absolute inset-0" onClick={close} />
+            <div class={"relative flex flex-col max-w-full max-h-full overflow-y-auto bg-surface-raised border border-border-strong rounded-xl shadow-2xl p-6 " + (placing ? "w-[420px]" : "w-[460px]")}>
+                <h2 class="text-base font-semibold mb-1">{title}</h2>
+                {deleting ? (
+                    <p class="text-sm text-on-surface-secondary whitespace-pre-wrap">{deletionPrompt(budget)}</p>
+                ) : placing ? (
+                    <div class="flex flex-col gap-4">
+                        <p class="text-xs text-on-surface-faint whitespace-normal">A card is a view onto this budget. Removing one leaves the budget and its alerts intact.</p>
+                        {loading ? <span role="status" class="text-sm text-on-surface-faint">Loading dashboards…</span> :
+                            <BudgetPlacement boards={boards} budget={budget} busy={busy} choose={submit} />}
+                    </div>
+                ) : (
+                    <div class="flex flex-col gap-4">
+                        <p class="text-xs text-on-surface-faint whitespace-normal">{"Why it fired, in a sentence. Shown on every cost chart covering " + day + " and posted under the alert in Slack and Teams."}</p>
+                        {posted != "" ? <p role="status" class="text-sm whitespace-normal">{posted}</p> : (
+                            <div class="flex flex-col gap-1">
+                                <span class="text-xs text-on-surface-secondary">Why it fired</span>
+                                <textarea id="budget-alert-note" ariaLabel="Why it fired" autoFocus rows={3} maxLength={500} readOnly={busy}
+                                    class="rounded-lg border border-border bg-surface px-2 py-1.5 text-sm" placeholder="Q3 load test, expected to end Friday"
+                                    value={text} onInput={(value) => { text = value; failure = "" }} />
+                                {problem != "" && trim(text) != "" ? <p class="text-xs text-danger whitespace-normal">{problem}</p> : null}
+                                <p class="mt-2 text-[11px] text-on-surface-faint whitespace-normal">{existing ?
+                                    "This rewrites the note and the marker already on the charts, and posts the new wording under the alert." :
+                                    "A note explains the alert. The budget’s other thresholds stay active."}</p>
+                            </div>
+                        )}
+                    </div>
+                )}
+                {failure != "" ? (
+                    <div role="alert" class="flex gap-2 items-center mt-3 text-sm text-danger">
+                        <span class="flex-1 whitespace-normal">{failure}</span>
+                        {placing && boards.kind() != "array" ? <button class="underline" onClick={load}>Retry</button> : null}
+                    </div>
+                ) : null}
+                <div class="flex items-center justify-end gap-2 mt-5">
+                    <button class={posted != "" ? "rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-sm text-on-accent" : secondary} disabled={busy} onClick={close}>{placing || posted != "" ? "Done" : "Cancel"}</button>
+                    {!placing && posted == "" ? (
+                        <button class={"rounded-lg px-3 py-1.5 text-sm disabled:opacity-50 " + (deleting ? "border border-danger/40 text-danger" : "bg-accent text-on-accent")}
+                            disabled={busy || problem != ""} onClick={() => { submit("") }}>
+                            {deleting ? (busy ? "Deleting…" : "Delete") : busy ? "Saving…" : existing ? "Save" : "Add note"}
+                        </button>
+                    ) : null}
+                </div>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, renderHtml } from "std/testing"
+    import { contains } from "std/str"
+    import { createLogin } from "@infrawrench/ship-ui-core/auth/desktop"
+    import { AccountState } from "../../../state/AccountState"
+    import { DashboardState } from "../../../state/DashboardState"
+    import { DialogState } from "../../../state/DialogState"
+    import { NavState } from "../../../state/NavState"
+    import { SessionState } from "../../../state/SessionState"
+
+    func renderDialog(kind: string, event: Json) string {
+        budget := Json {
+            id: "infra/ops",
+            name: "Platform",
+            placements: [
+                Json { dashboardId: "one", dashboardName: "QA", widgetId: "row/1" },
+                Json { dashboardId: "two", dashboardName: "Prod", widgetId: "row/2" },
+            ],
+        }
+        payload := Json { kind, budget, event }.encode()
+        app := Workspace {
+            desktop: true,
+            initialOrg: "",
+            resources: [],
+            pings: [],
+            session: SessionState {
+                entry: "",
+                entryOrg: "",
+                login: createLogin(),
+                orgId: "",
+                orgName: "Local",
+                token: "",
+                locale: "en",
+                shellInstalled: true,
+                restoreBrowser: false,
+            },
+            nav: NavState {
+                route: "/costs",
+                tabs: [],
+                activeTab: "",
+                expandedApps: [],
+                recentScope: "local",
+                recentTabs: [],
+            },
+            dashboard: DashboardState { rows: [] },
+            account: AccountState { rows: [], scope: "" },
+            dialog: DialogState { instance: "fixture", payload },
+        }
+        return renderHtml(BudgetActions(app, "fixture"))
+    }
+
+    [test]
+    func budget_actions_render_confirmation_or_note_form_without_opening_connection() {
+        alert := Json {
+            id: "event/1",
+            thresholdType: "forecast",
+            thresholdPercent: 90,
+            triggeredAt: "2026-12-12T23:59:00Z",
+        }
+        deleteHtml := renderDialog("delete", alert)
+        assertContains(deleteHtml, "Delete budget")
+        assertContains(deleteHtml, "QA, Prod")
+        assert(!contains(deleteHtml, "Add note"))
+
+        noteHtml := renderDialog("note", alert)
+        assertContains(noteHtml, "Explain this alert")
+        assertContains(noteHtml, "Add note")
+
+        existingHtml := renderDialog("note", alert.set("note", Json { text: "Already explained" }))
+        assertContains(existingHtml, "Edit note")
+        assertContains(existingHtml, "Already explained")
+        assert(!contains(existingHtml, "Add note"))
+    }
+}

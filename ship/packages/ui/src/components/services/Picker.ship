@@ -1,0 +1,197 @@
+import { orgRequest } from "../organization"
+import { jsonField, jsonArrayItems, jsonSubArray } from "std/json"
+import { containsText, trim, toLower } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { sleep } from "std/time"
+import { pluginLogoSvg } from "@infrawrench/ship-plugins"
+import { itemBy, secondary } from "./form"
+import { memberOptions, toggleMember, memberBadge } from "./membership"
+
+struct PickerRow {
+    id: string
+    record: string
+    name: string
+    plugin: string
+    provider: string
+    info: string
+    label: string
+    checked: bool
+    locked: bool
+}
+
+func providerText(row: string) string {
+    name := jsonField(row,"pluginDisplayName")
+    return name == "" ? jsonField(row,"pluginId") : name
+}
+
+func providers(rows: string[]) string[] {
+    var choices: string[] = []
+    for row in rows {
+        if itemBy(choices,"pluginId",jsonField(row,"pluginId")) == "" { choices.push(row) }
+    }
+    return choices
+}
+
+func providerCount(rows: string[], kind: string) number {
+    var count = 0
+    for row in rows {
+        if jsonField(row,"pluginId") == kind { count = count + 1 }
+    }
+    return count
+}
+
+func pickerRows(rows: string[], detail: string, pending: string, query: string, provider: string, addOnly: bool) PickerRow[] {
+    members := jsonSubArray(detail,"members")
+    exclusions := jsonSubArray(detail,"excluded")
+    saved := jsonArrayItems(pending)
+    filter := toLower(trim(query))
+    var result: PickerRow[] = []
+    for row in rows {
+        id := jsonField(row,"id")
+        name := jsonField(row,"displayName")
+        plugin := jsonField(row,"pluginId")
+        display := providerText(row)
+        account := jsonField(row,"accountName")
+        kind := jsonField(row,"resourceTypeLabel")
+        if id != "" && (provider == "" || provider == plugin) && (filter == "" || containsText(toLower(name + " " + account + " " + display + " " + kind),filter)) {
+            member := itemBy(members,"resourceId",id)
+            excluded := !addOnly && itemBy(exclusions,"resourceId",id) != ""
+            action := jsonField(itemBy(saved,"id",id),"action")
+            label := addOnly && member != "" ? "" : memberBadge(member,excluded,action)
+            info := kind + (kind != "" && account != "" ? " · " : "") + account
+            result.push(PickerRow { id: id, record: row, name: name, plugin: plugin, provider: display, info: info, label: label,
+                checked: action != "" ? action != "drop" : member != "", locked: addOnly && member != "" })
+        }
+    }
+    return result
+}
+
+func selectableCount(rows: PickerRow[]) number {
+    var selectable = 0
+    for row in rows {
+        if !row.checked && !row.locked { selectable = selectable + 1 }
+    }
+    return selectable
+}
+
+func chip(selected: bool) string {
+    return selected ? "flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs bg-surface-sunken border border-border-strong text-on-surface" : "flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs border border-border text-on-surface-secondary hover:bg-surface-sunken"
+}
+
+func pickerBadge(label: string) string {
+    if label == "New" || label == "Will be restored" { return "shrink-0 rounded-md border border-border px-1.5 text-[10px] font-medium text-accent" }
+    if label == "Will be excluded" || label == "Will be removed" { return "shrink-0 rounded-md border border-border px-1.5 text-[10px] font-medium text-danger" }
+    return "shrink-0 rounded-md border border-border px-1.5 text-[10px] font-medium text-on-surface-faint"
+}
+
+export func ResourcePicker(org: string, token: string, instance: string, detail: string, pending: string, busy: bool, members: bool, addOnly: bool, change: (steps: string) => void, add: () => void) {
+    var loaded = ""
+    var query = ""
+    var filter = ""
+    var provider = ""
+    var requested = ""
+    var response = ""
+    var generation = 0
+    if loaded != instance {
+        loaded = instance
+        query = ""
+        filter = ""
+        provider = ""
+        requested = ""
+        response = ""
+        generation = generation + 1
+    }
+    key := instance + "/" + query
+    if !members && requested != key {
+        requested = key
+        generation = generation + 1
+        response = ""
+        current := generation
+        term := trim(query)
+        oid := org
+        tok := token
+        spawn (() => {
+            sleep(180)
+            if generation != current { return }
+            data := orgRequest(oid,tok,"GET","/search?q=" + encodeUrlComponent(term) + "&kinds=resource","")
+            if generation == current { response = data }
+        })()
+    }
+    source := members ? memberOptions(detail,pending) : jsonArrayItems(response)
+    choices := members ? providers([]) : providers(source)
+    active := itemBy(choices,"pluginId",provider) == "" ? "" : provider
+    search := members && source.length > 8
+    rows := pickerRows(source,detail,pending,search ? filter : "",active,addOnly)
+    selectable := selectableCount(rows)
+    return (
+        <div class="flex flex-col flex-1 gap-2 min-h-0">
+            {!members || search ? (
+                <div class="flex items-center shrink-0 gap-2 px-2.5 py-2 rounded-lg border border-border bg-surface-sunken">
+                    <icon name="search" class="size-3.5 text-on-surface-faint shrink-0" />
+                    <input id={members ? "service-filter" : "service-search"} type="search" autoFocus={addOnly} disabled={busy}
+                        ariaLabel={members ? "Filter members" : "Search resources"} placeholder={members ? "Filter members" : "Search by name, type, account or provider"}
+                        value={members ? filter : query} class="flex-1 min-w-0 bg-transparent text-sm text-on-surface"
+                        onInput={(v: string) => { if members { filter = v } else { query = v } }}
+                        onSubmit={() => {
+                            if busy || members { return }
+                            for row in rows {
+                                if !row.locked { change(toggleMember(detail,pending,row.record,addOnly)); return }
+                            }
+                        }} />
+                </div>
+            ) : null}
+            {choices.length > 1 ? (
+                <div role="group" ariaLabel="Filter by provider" class="flex flex-wrap gap-1.5 shrink-0">
+                    <button class={chip(active == "")} ariaPressed={active == ""} onClick={() => { provider = "" }}>{"All " + source.length}</button>
+                    {choices.map((choice) => (
+                        <button class={chip(active == jsonField(choice,"pluginId"))} ariaPressed={active == jsonField(choice,"pluginId")} onClick={() => { provider = jsonField(choice,"pluginId") }}>
+                            <icon svg={pluginLogoSvg(jsonField(choice,"pluginId"))} class="size-3.5" />
+                            <span>{providerText(choice) + " " + providerCount(source,jsonField(choice,"pluginId"))}</span>
+                        </button>
+                    ))}
+                </div>
+            ) : null}
+            <div class="flex flex-col min-h-0 flex-1 overflow-y-auto rounded-xl border border-border bg-surface-raised shadow-card" id={"service-options-" + instance + (members ? "-current" : "")}>
+                {members && source.length == 0 ? (
+                    <div class="flex flex-col items-center gap-3 p-8">
+                        <span class="text-sm text-on-surface-faint">No members yet. Add resources by hand or with a membership rule.</span>
+                        <button class={secondary()} onClick={add}>Add resources</button>
+                    </div>
+                ) : rows.length == 0 ? (
+                    <span role="status" class="p-4 text-sm text-on-surface-faint">{!members && response == "" ? "Searching…" : (!members && jsonField(response,"error") != "" ? jsonField(response,"error") : "No resources match.")}</span>
+                ) : null}
+                {rows.map((row) => (
+                    <label class={row.locked ? "flex items-center shrink-0 gap-3 px-3 py-2 text-sm opacity-60" : "flex items-center shrink-0 gap-3 px-3 py-2 text-sm cursor-pointer hover:bg-surface-sunken"}
+                        title={row.locked ? "Already a member" : ""}>
+                        <input id={"service-pick-" + row.id} type="checkbox" ariaLabel={row.name} checked={row.checked} disabled={busy || row.locked}
+                            onChange={(checked: bool) => { change(toggleMember(detail,pending,row.record,addOnly)) }} />
+                        <icon svg={pluginLogoSvg(row.plugin)} class="size-4 shrink-0" />
+                        <div class="flex flex-col min-w-0 flex-1">
+                            <div class="flex items-center gap-2">
+                                <span class="min-w-0 truncate font-medium text-on-surface">{row.name}</span>
+                                {row.label != "" ? (<span class={pickerBadge(row.label)}>{row.label}</span>) : null}
+                            </div>
+                            {row.info != "" ? (<span class="text-xs text-on-surface-faint truncate">{row.info}</span>) : null}
+                        </div>
+                        <span class="text-xs text-on-surface-secondary shrink-0">{row.provider}</span>
+                    </label>
+                ))}
+            </div>
+            {!members ? (
+                <div class="flex min-h-7 items-center gap-2 shrink-0 text-xs text-on-surface-faint">
+                    <span class="min-w-0 flex-1 truncate">{source.length >= 50 ? "Showing the best 50 matches; narrow the search to see others." : ""}</span>
+                    {selectable > 1 ? (
+                        <button class="shrink-0 rounded-lg px-2 py-1 text-xs font-medium text-accent hover:bg-surface-sunken" disabled={busy}
+                            onClick={() => {
+                                var next = pending
+                                for row in rows {
+                                    if !row.checked && !row.locked { next = toggleMember(detail,next,row.record,addOnly) }
+                                }
+                                change(next)
+                            }}>{"Select all " + selectable}</button>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}

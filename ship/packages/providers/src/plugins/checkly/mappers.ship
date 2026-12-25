@@ -1,0 +1,403 @@
+import { jsonValue } from "std/json"
+import { join, len, substring, toLower, trim } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, now, isoMillis } from "std/time"
+import { resolveUrl } from "std/url"
+
+export func resourceIdFor(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    rawFields: Json,
+    resolvedOutputs: Json
+) Json {
+    var clean = Json {}
+    if rawFields.kind() == "object" {
+        for key in rawFields.keys() {
+            val := rawFields.get(key)
+            if !val.present() || val.kind() == "null" { continue }
+            if val.kind() == "string" && val.asText() == "" { continue }
+            clean = clean.set(key, val)
+        }
+    }
+    nowIso := isoFromMillis(now())
+    return Json {
+        id: resourceIdFor(accountId, typeId, externalId),
+        pluginId: "checkly",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolvedOutputs.kind() == "object" ? resolvedOutputs : Json {},
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func strField(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    s := val.asText()
+    return s != "" ? jsonValue(s) : jsonValue(null)
+}
+
+func numField(val: Json) Json {
+    if val.kind() == "number" && finite(val.asNum()) { return val }
+    return jsonValue(null)
+}
+
+func boolField(val: Json) Json {
+    if val.kind() == "boolean" { return val }
+    return jsonValue(null)
+}
+
+func listField(val: Json) Json {
+    if val.kind() != "array" { return jsonValue(null) }
+    rows := val.list()
+    if rows.length == 0 { return jsonValue(null) }
+    var parts: string[] = []
+    for item in rows {
+        parts.push(item.asText())
+    }
+    return jsonValue(join(parts, ", "))
+}
+
+export func checkTarget(c: Json) string {
+    req := c.get("request")
+    hb := c.get("heartbeat")
+    if c.text("checkType") == "HEARTBEAT" {
+        if hb.kind() == "object" && hb.get("period").present() {
+            return trim("every " + hb.get("period").asText() + " " + hb.text("periodUnit"))
+        }
+        return ""
+    }
+    if req.kind() == "object" {
+        reqUrl := req.text("url")
+        if reqUrl != "" {
+            method := req.text("method")
+            prefix := (method != "" && method != "GET") ? method + " " : ""
+            return prefix + reqUrl
+        }
+        reqHost := req.text("hostname")
+        if reqHost != "" {
+            portVal := req.get("port")
+            if portVal.present() && portVal.asText() != "" && portVal.asText() != "0" {
+                return reqHost + ":" + portVal.asText()
+            }
+            return reqHost
+        }
+        reqQuery := req.text("query")
+        if reqQuery != "" {
+            return reqQuery + " (" + req.text("recordType") + ")"
+        }
+    }
+    if c.text("sslCheckDomain") != "" {
+        return c.text("sslCheckDomain")
+    }
+    if req.kind() == "object" {
+        sslCfg := req.get("sslConfig")
+        if sslCfg.kind() == "object" && sslCfg.text("hostname") != "" {
+            return sslCfg.text("hostname")
+        }
+    }
+    return ""
+}
+
+export func statusLabel(st: Json) string {
+    if !st.present() || st.kind() != "object" { return "" }
+    if st.flag("hasErrors") { return "Error" }
+    if st.flag("hasFailures") { return "Failing" }
+    if st.flag("isDegraded") { return "Degraded" }
+    return "Passing"
+}
+
+export func mapCheck(accountId: string, c: Json, st: Json) Json {
+    id := c.text("id")
+    hb := c.get("heartbeat")
+    var pingUrl = ""
+    if hb.kind() == "object" {
+        if hb.text("pingUrl") != "" {
+            pingUrl = hb.text("pingUrl")
+        } else if hb.text("pingToken") != "" {
+            pingUrl = "https://ping.checklyhq.com/" + hb.text("pingToken")
+        }
+    }
+
+    sslDays := st.kind() == "object" ? numField(st.get("sslDaysRemaining")) : jsonValue(null)
+    var sslExpiresAt = jsonValue(null)
+    if sslDays.kind() == "number" {
+        expIso := isoFromMillis(now() + sslDays.asNum() * 86400000)
+        if len(expIso) >= 10 { sslExpiresAt = jsonValue(substring(expIso, 0, 10)) }
+    }
+
+    actVal := c.get("activated")
+    isDeactivated := actVal.kind() == "boolean" && !actVal.asBool()
+    statusText := isDeactivated ? "Deactivated" : statusLabel(st)
+
+    freqVal := c.get("frequency")
+    freqStr := freqVal.present() ? jsonValue(freqVal.asText()) : jsonValue(null)
+    grpVal := c.get("groupId")
+    grpStr := grpVal.present() ? jsonValue(grpVal.asText()) : jsonValue(null)
+
+    var outputs = Json { checkId: id }
+    if pingUrl != "" { outputs = outputs.set("pingUrl", jsonValue(pingUrl)) }
+
+    return makeInstance(
+        accountId,
+        "check",
+        id,
+        c.text("name") != "" ? c.text("name") : id,
+        Json {
+            name: strField(c.get("name")),
+            frequency: freqStr,
+            tags: listField(c.get("tags")),
+            degradedResponseTime: numField(c.get("degradedResponseTime")),
+            maxResponseTime: numField(c.get("maxResponseTime")),
+            description: strField(c.get("description")),
+            checkType: strField(c.get("checkType")),
+            target: checkTarget(c),
+            activated: boolField(c.get("activated")),
+            muted: boolField(c.get("muted")),
+            status: statusText,
+            locations: listField(c.get("locations")),
+            privateLocations: listField(c.get("privateLocations")),
+            groupId: grpStr,
+            lastRunLocation: st.kind() == "object" ? strField(st.get("lastRunLocation")) : jsonValue(null),
+            sslDaysRemaining: sslDays,
+            sslExpiresAt,
+            runtimeId: strField(c.get("runtimeId")),
+            createdAt: strField(c.get("created_at")),
+            updatedAt: strField(c.get("updated_at"))
+        },
+        outputs
+    )
+}
+
+export func mapGroup(accountId: string, g: Json, checkCount: Json) Json {
+    id := g.text("id")
+    return makeInstance(
+        accountId,
+        "check-group",
+        id,
+        g.text("name") != "" ? g.text("name") : id,
+        Json {
+            name: strField(g.get("name")),
+            tags: listField(g.get("tags")),
+            concurrency: numField(g.get("concurrency")),
+            activated: boolField(g.get("activated")),
+            muted: boolField(g.get("muted")),
+            locations: listField(g.get("locations")),
+            checkCount: numField(checkCount),
+            createdAt: strField(g.get("created_at"))
+        },
+        Json { groupId: id }
+    )
+}
+
+func urlHostOf(raw: string) string {
+    if raw == "" { return "" }
+    parsed := resolveUrl(raw, "")
+    if !parsed.present() || parsed.kind() != "object" { return "" }
+    host := parsed.text("hostname")
+    if host == "" { return "" }
+    port := parsed.text("port")
+    return port != "" ? host + ":" + port : host
+}
+
+export func channelTarget(chanType: string, config: Json) string {
+    if config.kind() != "object" { return "" }
+    if chanType == "EMAIL" { return config.text("address") }
+    if chanType == "SLACK" {
+        ch := config.text("channel")
+        return ch != "" ? ch : urlHostOf(config.text("url"))
+    }
+    if chanType == "WEBHOOK" {
+        wName := config.text("name")
+        wUrl := config.text("url")
+        suffix := wUrl != "" ? " (" + urlHostOf(wUrl) + ")" : ""
+        return trim(wName + suffix)
+    }
+    if chanType == "SMS" || chanType == "CALL" {
+        return trim(config.text("name") + " " + config.text("number"))
+    }
+    if chanType == "PAGERDUTY" {
+        sn := config.text("serviceName")
+        return sn != "" ? sn : config.text("account")
+    }
+    return config.text("name")
+}
+
+export func mapChannel(accountId: string, c: Json) Json {
+    id := c.text("id")
+    chanType := c.text("type")
+    target := channelTarget(chanType, c.get("config"))
+    displayName := target != "" ? target + " (" + toLower(chanType) + ")" : toLower(chanType) + " " + id
+    subs := c.get("subscriptions")
+    subCount := subs.kind() == "array" ? jsonValue(subs.list().length) : jsonValue(null)
+
+    return makeInstance(
+        accountId,
+        "alert-channel",
+        id,
+        displayName,
+        Json {
+            sendFailure: boolField(c.get("sendFailure")),
+            sendRecovery: boolField(c.get("sendRecovery")),
+            sendDegraded: boolField(c.get("sendDegraded")),
+            sslExpiry: boolField(c.get("sslExpiry")),
+            sslExpiryThreshold: numField(c.get("sslExpiryThreshold")),
+            autoSubscribe: boolField(c.get("autoSubscribe")),
+            "type": chanType,
+            target,
+            subscriptionCount: subCount,
+            createdAt: strField(c.get("created_at"))
+        },
+        Json { channelId: id }
+    )
+}
+
+export func mapWindow(accountId: string, w: Json, nowMs: number) Json {
+    id := w.text("id")
+    startsMs := isoMillis(w.text("startsAt"))
+    endsMs := isoMillis(w.text("endsAt"))
+    repeatUnit := w.text("repeatUnit")
+    var activeVal = jsonValue(null)
+    if repeatUnit == "" && finite(startsMs) && finite(endsMs) {
+        activeVal = jsonValue(startsMs <= nowMs && nowMs < endsMs)
+    }
+
+    return makeInstance(
+        accountId,
+        "maintenance-window",
+        id,
+        w.text("name") != "" ? w.text("name") : id,
+        Json {
+            name: strField(w.get("name")),
+            tags: listField(w.get("tags")),
+            description: strField(w.get("description")),
+            startsAt: strField(w.get("startsAt")),
+            endsAt: strField(w.get("endsAt")),
+            repeatUnit: strField(w.get("repeatUnit")),
+            repeatInterval: numField(w.get("repeatInterval")),
+            repeatEndsAt: strField(w.get("repeatEndsAt")),
+            timezone: strField(w.get("timezone")),
+            active: activeVal
+        },
+        Json {}
+    )
+}
+
+export func mapPrivateLocation(accountId: string, p: Json) Json {
+    id := p.text("id")
+    agents := p.rows("runningAgents")
+    var verParts: string[] = []
+    var outdated = 0
+    for a in agents {
+        ver := a.text("version") != "" ? a.text("version") : "?"
+        cnt := a.get("count").present() ? a.get("count").asText() : "0"
+        verParts.push(ver + " x" + cnt)
+        if a.flag("isOutdated") && a.get("count").kind() == "number" {
+            outdated = outdated + a.num("count")
+        }
+    }
+    agentVersions := verParts.length > 0 ? jsonValue(join(verParts, ", ")) : jsonValue(null)
+    keysNode := p.get("keys")
+    keyCount := keysNode.kind() == "array" ? jsonValue(keysNode.list().length) : jsonValue(null)
+    slug := p.text("slugName")
+
+    return makeInstance(
+        accountId,
+        "private-location",
+        id,
+        p.text("name") != "" ? p.text("name") : id,
+        Json {
+            name: strField(p.get("name")),
+            proxyUrl: strField(p.get("proxyUrl")),
+            slugName: strField(p.get("slugName")),
+            agentCount: numField(p.get("agentCount")),
+            agentVersions,
+            outdatedAgents: jsonValue(outdated),
+            lastSeen: strField(p.get("lastSeen")),
+            keyCount
+        },
+        slug != "" ? Json { slugName: slug } : Json {}
+    )
+}
+
+export func dashboardUrl(d: Json) string {
+    if d.text("customDomain") != "" { return "https://" + d.text("customDomain") }
+    if d.text("customUrl") != "" { return "https://" + d.text("customUrl") + ".checklyhq.com" }
+    return ""
+}
+
+export func mapDashboard(accountId: string, d: Json) Json {
+    id := d.text("dashboardId") != "" ? d.text("dashboardId") : d.text("id")
+    url := dashboardUrl(d)
+    header := d.text("header")
+    displayName := header != "" ? header : (d.text("customUrl") != "" ? d.text("customUrl") : id)
+    rrVal := d.get("refreshRate")
+    rrStr := rrVal.present() ? jsonValue(rrVal.asText()) : jsonValue(null)
+
+    return makeInstance(
+        accountId,
+        "dashboard",
+        id,
+        displayName,
+        Json {
+            header: strField(d.get("header")),
+            description: strField(d.get("description")),
+            customUrl: strField(d.get("customUrl")),
+            customDomain: strField(d.get("customDomain")),
+            tags: listField(d.get("tags")),
+            refreshRate: rrStr,
+            isPrivate: boolField(d.get("isPrivate")),
+            url
+        },
+        url != "" ? Json { url } : Json {}
+    )
+}
+
+export func mapStatusPage(accountId: string, p: Json) Json {
+    id := p.text("id")
+    customDomain := p.text("customDomain")
+    url := customDomain != "" ? "https://" + customDomain : p.text("url")
+    return makeInstance(
+        accountId,
+        "status-page",
+        id,
+        p.text("name") != "" ? p.text("name") : id,
+        Json {
+            name: strField(p.get("name")),
+            description: strField(p.get("description")),
+            url,
+            customDomain: strField(p.get("customDomain")),
+            isPrivate: boolField(p.get("isPrivate")),
+            createdAt: strField(p.get("created_at"))
+        },
+        url != "" ? Json { url } : Json {}
+    )
+}
+
+export func mapVariable(accountId: string, v: Json) Json {
+    key := v.text("key")
+    hidden := v.flag("secret") || v.flag("locked")
+    return makeInstance(
+        accountId,
+        "variable",
+        key,
+        key,
+        Json {
+            key,
+            locked: boolField(v.get("locked")),
+            secret: boolField(v.get("secret")),
+            visibleValue: hidden ? jsonValue(null) : strField(v.get("value"))
+        },
+        Json {}
+    )
+}

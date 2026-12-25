@@ -1,0 +1,348 @@
+import { breakGlassRoutes } from "../break_glass"
+import { jitAccessRoutes } from "../jit_access"
+import { offboardingRoutes } from "../offboarding"
+import { seatRoutes } from "../seats"
+import { accessReview } from "../access_review"
+import { deadlines } from "../expiry"
+import { inventory } from "../inventory"
+import { dismissFinding, dismissalsOf, restoreFinding } from "../dismissals"
+import { hygieneReport } from "../hygiene"
+import { audit } from "../jit"
+import { httpJson, httpReply } from "std/http"
+import { jsonValue } from "std/json"
+import { trim, join, replace, len, substring } from "std/str"
+import { finite, round, trunc, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { Domain, Principal, Route, RouteContext, jsonError, paramOf } from "../types"
+import {
+    nowUnix,
+    newId,
+    listDomainRecords,
+    getDomainRecord,
+    upsertDomainRecord,
+    deleteDomainRecord,
+    appendRoutes
+} from "../store"
+import { currentMillis, isoAt, recordAuditEvent } from "../auth"
+
+// The record types this file keeps, as records.json names them
+
+// Constants matching production api-contract & client-core
+const ACCESS_REVIEW_STALE_DAYS_DEFAULT = 90
+const ACCESS_REVIEW_STALE_DAYS_MIN = 1
+const ACCESS_REVIEW_STALE_DAYS_MAX = 3650
+const MAX_DISMISSAL_REASON_LENGTH = 500
+
+
+
+const HYGIENE_WINDOW_DEFAULT = 90
+const HYGIENE_WINDOW_MIN = 7
+const HYGIENE_WINDOW_MAX = 365
+
+
+
+// ============================================================================
+// Shared Helpers
+// ============================================================================
+
+func parseStrictIntParam(raw: string) number {
+    cleaned := trim(raw)
+    if !testPattern("^-?[0-9]+$", "", cleaned) { return -9999999 }
+    n := parseNumber(cleaned)
+    if !finite(n) || trunc(n) != n { return -9999999 }
+    return n
+}
+
+func csvEscapeCell(val: string) string {
+    var guarded = val
+    if len(val) > 0 {
+        first := substring(val, 0, 1)
+        if first == "=" || first == "+" || first == "-" || first == "@" || first == "\t" || first == "\r" {
+            guarded = "\t" + val
+        }
+    }
+    return "\"" + replace(guarded, "\"", "\"\"") + "\""
+}
+
+// Hierarchical colon-separated wildcard permission check matching prod catalog.ts
+// ============================================================================
+// SECTION 1: ACCESS REVIEW (4 routes)
+// ============================================================================
+
+func principalRoleLabel(role: string) string {
+    if role == "user" { return "User" }
+    if role == "group" { return "Group" }
+    if role == "role" { return "Role" }
+    if role == "service-account" { return "Service account" }
+    if role == "key" { return "Key" }
+    if role == "binding" { return "Binding" }
+    return role
+}
+
+func parseStaleDaysQuery(raw: string) number {
+    cleaned := trim(raw)
+    if cleaned == "" { return ACCESS_REVIEW_STALE_DAYS_DEFAULT }
+    n := parseNumber(cleaned)
+    if !finite(n) { return -1 }
+    if n < ACCESS_REVIEW_STALE_DAYS_MIN || n > ACCESS_REVIEW_STALE_DAYS_MAX { return -2 }
+    return round(n)
+}
+
+func buildAccessReview(ctx: RouteContext, orgId: string, staleDays: number) Json {
+    stamp := currentMillis(ctx.services)
+    items := inventory(ctx.services, orgId)
+    // Only what is already overdue matters here, so the lead time does not.
+    due := deadlines(ctx.services, orgId, items, stamp, 0)
+    return accessReview(ctx.db, orgId, items, due, dismissalsOf(ctx.db, orgId), stamp, staleDays)
+}
+
+export func formatAccessReviewCsv(review: Json) string {
+    headerCells := [
+        csvEscapeCell("Account"),
+        csvEscapeCell("Provider"),
+        csvEscapeCell("Principal"),
+        csvEscapeCell("Type"),
+        csvEscapeCell("Role"),
+        csvEscapeCell("Provider id"),
+        csvEscapeCell("Owner"),
+        csvEscapeCell("Belongs to"),
+        csvEscapeCell("Created"),
+        csvEscapeCell("Last used"),
+        csvEscapeCell("Activity"),
+        csvEscapeCell("Admin"),
+        csvEscapeCell("MFA"),
+        csvEscapeCell("Rule"),
+        csvEscapeCell("Finding"),
+        csvEscapeCell("Severity"),
+        csvEscapeCell("Status"),
+        csvEscapeCell("Accepted by"),
+        csvEscapeCell("Accepted note"),
+        csvEscapeCell("Reason")
+    ]
+    var lines: string[] = [join(headerCells, ",")]
+
+    var allFindings: Json[] = []
+    for f in review.rows("findings") { allFindings.push(f) }
+    for f in review.rows("dismissed") { allFindings.push(f) }
+
+    for finding in allFindings {
+        p := finding.get("principal")
+        ownerObj := p.get("owner")
+        ownerName := ownerObj.present() && ownerObj.text("displayName") != "" ? ownerObj.text("displayName") : "Unowned"
+        adminStr := p.get("admin").kind() == "boolean" ? (p.flag("admin") ? "true" : "false") : "unknown"
+        mfaStr := p.get("mfa").kind() == "boolean" ? (p.flag("mfa") ? "true" : "false") : "unknown"
+        dis := finding.get("dismissal")
+        isDismissed := dis.present() && dis.text("ruleId") != ""
+        statusStr := isDismissed ? "dismissed" : "open"
+        acceptedBy := isDismissed ? dis.text("dismissedBy") : ""
+        acceptedNote := isDismissed ? dis.text("reason") : ""
+
+        rowCells := [
+            csvEscapeCell(p.text("accountName")),
+            csvEscapeCell(p.text("pluginName")),
+            csvEscapeCell(p.text("displayName")),
+            csvEscapeCell(p.text("resourceTypeName")),
+            csvEscapeCell(principalRoleLabel(p.text("role"))),
+            csvEscapeCell(p.text("externalId")),
+            csvEscapeCell(ownerName),
+            csvEscapeCell(p.text("parent")),
+            csvEscapeCell(p.text("createdAt")),
+            csvEscapeCell(p.text("lastUsedAt")),
+            csvEscapeCell(p.text("activity")),
+            csvEscapeCell(adminStr),
+            csvEscapeCell(mfaStr),
+            csvEscapeCell(finding.text("ruleId")),
+            csvEscapeCell(finding.text("title")),
+            csvEscapeCell(finding.text("severity")),
+            csvEscapeCell(statusStr),
+            csvEscapeCell(acceptedBy),
+            csvEscapeCell(acceptedNote),
+            csvEscapeCell(finding.text("reason"))
+        ]
+        lines.push(join(rowCells, ","))
+    }
+    return join(lines, "\r\n") + "\r\n"
+}
+
+func accessReviewRoutes() Route[] {
+    return [
+        // 1. GET /api/org/:orgId/access-review
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/access-review",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                staleDays := parseStaleDaysQuery(ctx.req.queryParam("staleDays"))
+                if staleDays == -1 { return jsonError(400, "staleDays must be a number") }
+                if staleDays == -2 {
+                    return jsonError(400, "staleDays must be between " + ACCESS_REVIEW_STALE_DAYS_MIN + " and " + ACCESS_REVIEW_STALE_DAYS_MAX)
+                }
+                review := buildAccessReview(ctx, orgId, staleDays)
+                return httpJson(200, review, Json {})
+            }
+        },
+        // 2. POST /api/org/:orgId/access-review/dismissals
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/access-review/dismissals",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                resIdVal := ctx.bodyJson.get("resourceId")
+                ruleIdVal := ctx.bodyJson.get("ruleId")
+                if resIdVal.kind() != "string" || trim(resIdVal.asText()) == "" {
+                    return jsonError(400, "resourceId is required")
+                }
+                if ruleIdVal.kind() != "string" || trim(ruleIdVal.asText()) == "" {
+                    return jsonError(400, "ruleId is required")
+                }
+                reasonVal := ctx.bodyJson.get("reason")
+                var cleanReason = jsonValue(null)
+                if reasonVal.present() {
+                    if reasonVal.kind() != "string" {
+                        return jsonError(400, "reason must be a string")
+                    }
+                    rawReason := reasonVal.asText()
+                    if len(rawReason) > MAX_DISMISSAL_REASON_LENGTH {
+                        return jsonError(400, "reason must be at most " + MAX_DISMISSAL_REASON_LENGTH + " characters")
+                    }
+                    trimmedReason := trim(rawReason)
+                    if trimmedReason != "" {
+                        cleanReason = jsonValue(trimmedReason)
+                    }
+                }
+
+                resourceId := trim(resIdVal.asText())
+                ruleId := trim(ruleIdVal.asText())
+                saved := dismissFinding(ctx.db, orgId, resourceId, ruleId, cleanReason, ctx.principal.userId, isoAt(nowUnix(ctx)))
+                if saved.problem != "" { return jsonError(500, "Failed to save dismissal") }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "access_review.finding.dismissed", "resource", resourceId, Json {
+                    ruleId,
+                    reason: cleanReason
+                })
+
+                return httpJson(200, saved.row, Json {})
+            }
+        },
+        // 3. DELETE /api/org/:orgId/access-review/dismissals
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/access-review/dismissals",
+            auth: "org",
+            permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                resourceId := trim(ctx.req.queryParam("resourceId"))
+                ruleId := trim(ctx.req.queryParam("ruleId"))
+                if resourceId == "" { return jsonError(400, "resourceId is required") }
+                if ruleId == "" { return jsonError(400, "ruleId is required") }
+
+                removed := restoreFinding(ctx.db, orgId, resourceId, ruleId)
+                if !removed {
+                    return jsonError(404, "That finding is not dismissed")
+                }
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "access_review.finding.restored", "resource", resourceId, Json {
+                    ruleId
+                })
+                return httpReply(204, Json {}, "")
+            }
+        },
+        // 4. GET /api/org/:orgId/access-review/export
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/access-review/export",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                staleDays := parseStaleDaysQuery(ctx.req.queryParam("staleDays"))
+                if staleDays == -1 { return jsonError(400, "staleDays must be a number") }
+                if staleDays == -2 {
+                    return jsonError(400, "staleDays must be between " + ACCESS_REVIEW_STALE_DAYS_MIN + " and " + ACCESS_REVIEW_STALE_DAYS_MAX)
+                }
+                fmtRaw := trim(ctx.req.queryParam("format"))
+                fmt := fmtRaw == "" ? "csv" : fmtRaw
+                if fmt != "csv" && fmt != "json" {
+                    return jsonError(400, "format must be \"csv\" or \"json\"")
+                }
+
+                review := buildAccessReview(ctx, orgId, staleDays)
+                dateStamp := substring(review.text("generatedAt"), 0, 10)
+                filename := "access-review-" + dateStamp + "." + fmt
+
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "access_review.exported", "organization", orgId, Json {
+                    format: fmt,
+                    staleDays,
+                    principals: review.rows("principals").length,
+                    findings: review.num("totalCount"),
+                    dismissed: review.num("dismissedCount")
+                })
+
+                disp := "attachment; filename=\"" + filename + "\""
+                if fmt == "json" {
+                    return httpReply(200, Json {
+                        "content-type": "application/json; charset=utf-8",
+                        "content-disposition": disp
+                    }, review.pretty())
+                }
+                return httpReply(200, Json {
+                    "content-type": "text/csv; charset=utf-8",
+                    "content-disposition": disp
+                }, formatAccessReviewCsv(review))
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 5: CREDENTIAL HYGIENE (1 route)
+// ============================================================================
+
+func credentialHygieneRoutes() Route[] {
+    return [
+        // 40. GET /api/org/:orgId/credential-hygiene
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/credential-hygiene",
+            auth: "org",
+            permission: "audit:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rawWindow := trim(ctx.req.queryParam("windowDays"))
+                var windowDays = HYGIENE_WINDOW_DEFAULT
+                if rawWindow != "" {
+                    parsed := parseStrictIntParam(rawWindow)
+                    if parsed < HYGIENE_WINDOW_MIN || parsed > HYGIENE_WINDOW_MAX {
+                        return jsonError(400, "windowDays must be an integer between " + HYGIENE_WINDOW_MIN + " and " + HYGIENE_WINDOW_MAX)
+                    }
+                    windowDays = parsed
+                }
+
+                return httpJson(200, hygieneReport(ctx.services, orgId, windowDays), Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// Domain Entry Point (45 routes)
+// ============================================================================
+
+export func wave5_access_iamDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, accessReviewRoutes())
+    routes = appendRoutes(routes, breakGlassRoutes())
+    routes = appendRoutes(routes, jitAccessRoutes())
+    routes = appendRoutes(routes, offboardingRoutes())
+    routes = appendRoutes(routes, credentialHygieneRoutes())
+    routes = appendRoutes(routes, seatRoutes())
+    return Domain { name: "wave5_access_iam", routes }
+}

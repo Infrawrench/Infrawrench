@@ -1,0 +1,552 @@
+import { jsonValue } from "std/json"
+import { join, len, substring, replace, startsWith } from "std/str"
+import { floor, round } from "std/math"
+import { isoFromMillis } from "std/time"
+import { sorted, slice } from "std/collections"
+
+export func snapshotsPerRepo() number {
+    return 25
+}
+
+func rowAction(
+    label: string,
+    actionId: string,
+    confirmMsg: string,
+    successMsg: string,
+    danger: bool,
+    destructive: bool
+) Json {
+    var act = Json {
+        type: "plugin-action",
+        actionId
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func muted(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func isoMinute(msVal: Json) string {
+    if msVal.kind() != "number" || msVal.asNum() == 0 { return "-" }
+    iso := isoFromMillis(msVal.asNum())
+    return replace(substring(iso, 0, 16), "T", " ")
+}
+
+func formatSeconds(msVal: Json) string {
+    if msVal.kind() != "number" || msVal.asNum() == 0 { return "-" }
+    s := round(msVal.asNum() / 1000)
+    if s >= 60 {
+        return "" + floor(s / 60) + "m " + (s % 60) + "s"
+    }
+    return "" + s + "s"
+}
+
+export func buildSnapshotsSection(repo: string, snapshots: Json) Json {
+    if snapshots.kind() != "array" {
+        return Json {
+            kind: "section",
+            title: "Snapshots in " + repo,
+            children: [muted("Snapshots could not be read from this repository.")]
+        }
+    }
+    allSnaps := snapshots.list()
+    ordered := sorted(allSnaps, (a: Json, b: Json) => b.num("start_time_in_millis") - a.num("start_time_in_millis"))
+    top := slice(ordered, 0, snapshotsPerRepo())
+
+    var rows: Json[] = []
+    for s in top {
+        snapName := s.text("snapshot")
+        id := repo + "/" + snapName
+        shardsObj := s.get("shards")
+        var shardsStr = "-"
+        if shardsObj.kind() == "object" {
+            failedCount := shardsObj.num("failed")
+            failedSuffix := failedCount > 0 ? " (" + failedCount + " failed)" : ""
+            shardsStr = "" + shardsObj.num("successful") + "/" + shardsObj.num("total") + failedSuffix
+        }
+        rows.push(Json {
+            cells: Json {
+                snapshot: snapName,
+                state: s.text("state") != "" ? s.text("state") : "-",
+                started: isoMinute(s.get("start_time_in_millis")),
+                duration: formatSeconds(s.get("duration_in_millis")),
+                indices: "" + s.rows("indices").length,
+                shards: shardsStr,
+                restore: rowAction(
+                    "Restore",
+                    "restore-snapshot:" + id,
+                    "Restore every index in \"" + snapName + "\"? Indices are restored under a \"restored-\" prefix so existing indices are not touched.",
+                    "Started restoring \"" + snapName + "\".",
+                    false,
+                    false
+                ),
+                del: rowAction(
+                    "Delete",
+                    "delete-snapshot:" + id,
+                    "Delete snapshot \"" + snapName + "\" from \"" + repo + "\"? Its data is removed from the repository.",
+                    "Deleted snapshot \"" + snapName + "\".",
+                    true,
+                    true
+                )
+            }
+        })
+    }
+
+    title := allSnaps.length > top.length
+        ? "Snapshots in " + repo + " (newest " + top.length + " of " + allSnaps.length + ")"
+        : "Snapshots in " + repo + " (" + allSnaps.length + ")"
+
+    if rows.length == 0 {
+        return Json {
+            kind: "section",
+            title,
+            children: [muted("No snapshots yet.")]
+        }
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "snapshot", label: "Snapshot" },
+                    Json { key: "state", label: "State" },
+                    Json { key: "started", label: "Started (UTC)" },
+                    Json { key: "duration", label: "Duration" },
+                    Json { key: "indices", label: "Indices" },
+                    Json { key: "shards", label: "Shards" },
+                    Json { key: "restore", label: "", width: "narrow" },
+                    Json { key: "del", label: "", width: "narrow" }
+                ],
+                rows,
+                emphasizeFirstColumn: true
+            }
+        ]
+    }
+}
+
+export func buildSmPoliciesSection(policies: Json) Json {
+    if policies.kind() != "array" {
+        return Json {
+            kind: "section",
+            title: "Snapshot policies",
+            children: [
+                muted("Snapshot Management is not available on this cluster (it needs the OpenSearch Index Management plugin).")
+            ]
+        }
+    }
+    var rows: Json[] = []
+    for p in policies.list() {
+        sm := p.get("sm_policy")
+        name := sm.text("name") != "" ? sm.text("name") : p.text("_id")
+        cron := sm.get("creation").get("schedule").get("cron")
+        cronExpr := cron.text("expression")
+        cronTz := cron.text("timezone") != "" ? cron.text("timezone") : "UTC"
+        schedule := cronExpr != "" ? cronExpr + " (" + cronTz + ")" : "-"
+        cond := sm.get("deletion").get("condition")
+        var retParts: string[] = []
+        if cond.text("max_age") != "" { retParts.push("max age " + cond.text("max_age")) }
+        if cond.get("max_count").kind() == "number" && cond.num("max_count") != 0 {
+            retParts.push("max " + cond.num("max_count"))
+        }
+        if cond.get("min_count").kind() == "number" && cond.num("min_count") != 0 {
+            retParts.push("min " + cond.num("min_count"))
+        }
+        retention := retParts.length > 0 ? join(retParts, ", ") : "Keep all"
+        isEnabled := sm.flag("enabled")
+        repoName := sm.get("snapshot_config").text("repository")
+        toggleAct := isEnabled
+            ? rowAction("Stop", "stop-sm-policy:" + name, "", "Stopped \"" + name + "\".", false, false)
+            : rowAction("Start", "start-sm-policy:" + name, "", "Started \"" + name + "\".", false, false)
+        rows.push(Json {
+            cells: Json {
+                name,
+                repository: repoName != "" ? repoName : "-",
+                schedule,
+                retention,
+                enabled: isEnabled ? "Enabled" : "Stopped",
+                toggle: toggleAct,
+                del: rowAction(
+                    "Delete",
+                    "delete-sm-policy:" + name,
+                    "Delete snapshot policy \"" + name + "\"? Snapshots it already took are kept.",
+                    "Deleted \"" + name + "\".",
+                    true,
+                    false
+                )
+            }
+        })
+    }
+    title := "Snapshot policies (" + rows.length + ")"
+    if rows.length == 0 {
+        return Json {
+            kind: "section",
+            title,
+            children: [muted("No snapshot policies. Create one to take snapshots on a schedule.")]
+        }
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Policy" },
+                    Json { key: "repository", label: "Repository" },
+                    Json { key: "schedule", label: "Schedule" },
+                    Json { key: "retention", label: "Retention" },
+                    Json { key: "enabled", label: "Status" },
+                    Json { key: "toggle", label: "", width: "narrow" },
+                    Json { key: "del", label: "", width: "narrow" }
+                ],
+                rows,
+                emphasizeFirstColumn: true
+            }
+        ]
+    }
+}
+
+func ismPatterns(policy: Json) string {
+    template := policy.get("ism_template")
+    if !template.present() || template.kind() == "null" { return "" }
+    var templates: Json[] = []
+    if template.kind() == "array" {
+        templates = template.list()
+    } else if template.kind() == "object" {
+        templates = [template]
+    }
+    var patterns: string[] = []
+    for t in templates {
+        for pat in t.rows("index_patterns") {
+            patterns.push(pat.asText())
+        }
+    }
+    return join(patterns, ", ")
+}
+
+export func buildIsmPoliciesSection(policies: Json) Json {
+    if policies.kind() != "array" {
+        return Json {
+            kind: "section",
+            title: "Index State Management policies",
+            children: [
+                muted("Index State Management is not available on this cluster (it needs the OpenSearch Index Management plugin).")
+            ]
+        }
+    }
+    var rows: Json[] = []
+    for p in policies.list() {
+        pol := p.get("policy")
+        id := pol.text("policy_id") != "" ? pol.text("policy_id") : p.text("_id")
+        var stateNames: string[] = []
+        for st in pol.rows("states") {
+            stateNames.push(st.text("name"))
+        }
+        statesStr := stateNames.length > 0 ? join(stateNames, " > ") : "-"
+        patStr := ismPatterns(pol)
+        desc := pol.text("description")
+        rows.push(Json {
+            cells: Json {
+                policy: id,
+                description: desc != "" ? desc : "-",
+                states: statesStr,
+                patterns: patStr != "" ? patStr : "-",
+                updated: isoMinute(pol.get("last_updated_time")),
+                del: rowAction(
+                    "Delete",
+                    "delete-ism-policy:" + id,
+                    "Delete ISM policy \"" + id + "\"? Indices it manages keep their data but stop transitioning.",
+                    "Deleted \"" + id + "\".",
+                    true,
+                    false
+                )
+            }
+        })
+    }
+    title := "Index State Management policies (" + rows.length + ")"
+    if rows.length == 0 {
+        return Json {
+            kind: "section",
+            title,
+            children: [muted("No ISM policies.")]
+        }
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "policy", label: "Policy" },
+                    Json { key: "description", label: "Description" },
+                    Json { key: "states", label: "States" },
+                    Json { key: "patterns", label: "Auto-applies to" },
+                    Json { key: "updated", label: "Updated (UTC)" },
+                    Json { key: "del", label: "", width: "narrow" }
+                ],
+                rows,
+                emphasizeFirstColumn: true
+            }
+        ]
+    }
+}
+
+export func buildAliasesSection(aliases: Json) Json {
+    if aliases.kind() != "array" {
+        return Json {
+            kind: "section",
+            title: "Aliases",
+            children: [muted("Aliases could not be read.")]
+        }
+    }
+    var rows: Json[] = []
+    for a in aliases.list() {
+        aliasName := a.text("alias")
+        if startsWith(aliasName, ".") { continue }
+        idxName := a.text("index")
+        flt := a.text("filter")
+        var routingParts: string[] = []
+        ri := a.text("routing.index")
+        rs := a.text("routing.search")
+        if ri != "" && ri != "-" { routingParts.push(ri) }
+        if rs != "" && rs != "-" { routingParts.push(rs) }
+        rows.push(Json {
+            cells: Json {
+                alias: aliasName,
+                index: idxName,
+                write: a.text("is_write_index") == "true" ? "Yes" : "-",
+                filter: flt != "" && flt != "-" ? "Yes" : "-",
+                routing: routingParts.length > 0 ? join(routingParts, " / ") : "-",
+                remove: rowAction(
+                    "Remove",
+                    "remove-alias:" + idxName + "/" + aliasName,
+                    "Remove alias \"" + aliasName + "\" from \"" + idxName + "\"? Clients using the alias stop reaching this index.",
+                    "Removed \"" + aliasName + "\" from \"" + idxName + "\".",
+                    true,
+                    false
+                )
+            }
+        })
+    }
+    title := "Aliases (" + rows.length + ")"
+    if rows.length == 0 {
+        return Json {
+            kind: "section",
+            title,
+            children: [muted("No aliases.")]
+        }
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "alias", label: "Alias" },
+                    Json { key: "index", label: "Index" },
+                    Json { key: "write", label: "Write index" },
+                    Json { key: "filter", label: "Filtered" },
+                    Json { key: "routing", label: "Routing" },
+                    Json { key: "remove", label: "", width: "narrow" }
+                ],
+                rows,
+                emphasizeFirstColumn: true
+            }
+        ]
+    }
+}
+
+export func buildDataStreamsSection(streams: Json) Json {
+    if streams.kind() != "array" {
+        return Json {
+            kind: "section",
+            title: "Data streams",
+            children: [muted("Data streams could not be read.")]
+        }
+    }
+    var rows: Json[] = []
+    for d in streams.list() {
+        name := d.text("name")
+        genVal := d.get("generation")
+        rows.push(Json {
+            cells: Json {
+                name,
+                status: d.text("status") != "" ? d.text("status") : "-",
+                generation: genVal.present() ? genVal.asText() : "-",
+                backing: "" + d.rows("indices").length,
+                template: d.text("template") != "" ? d.text("template") : "-",
+                rollover: rowAction(
+                    "Roll over",
+                    "rollover:" + name,
+                    "Roll over \"" + name + "\"? New writes go to a fresh backing index.",
+                    "Rolled over \"" + name + "\".",
+                    false,
+                    false
+                ),
+                del: rowAction(
+                    "Delete",
+                    "delete-data-stream:" + name,
+                    "Delete data stream \"" + name + "\" and all of its backing indices? This cannot be undone.",
+                    "Deleted \"" + name + "\".",
+                    true,
+                    true
+                )
+            }
+        })
+    }
+    title := "Data streams (" + rows.length + ")"
+    if rows.length == 0 {
+        return Json {
+            kind: "section",
+            title,
+            children: [muted("No data streams.")]
+        }
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Data stream" },
+                    Json { key: "status", label: "Health" },
+                    Json { key: "generation", label: "Generation" },
+                    Json { key: "backing", label: "Backing indices" },
+                    Json { key: "template", label: "Template" },
+                    Json { key: "rollover", label: "", width: "narrow" },
+                    Json { key: "del", label: "", width: "narrow" }
+                ],
+                rows,
+                emphasizeFirstColumn: true
+            }
+        ]
+    }
+}
+
+export func buildUnassignedShardsSection(shards: Json[]) Json {
+    var unassigned: Json[] = []
+    for s in shards {
+        if s.text("state") == "UNASSIGNED" {
+            unassigned.push(s)
+        }
+    }
+    if unassigned.length == 0 { return jsonValue(null) }
+    var rows: Json[] = []
+    for s in slice(unassigned, 0, 50) {
+        reason := s.text("unassigned.reason")
+        rows.push(Json {
+            cells: Json {
+                index: s.text("index"),
+                shard: s.text("shard"),
+                role: s.text("prirep") == "p" ? "primary" : "replica",
+                reason: reason != "" ? reason : "-"
+            }
+        })
+    }
+    return Json {
+        kind: "section",
+        title: "Unassigned shards (" + unassigned.length + ")",
+        children: [
+            muted("Replicas stay unassigned when there are fewer data nodes than copies; primaries mean data is unavailable. Retry allocation once the cause is fixed."),
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "index", label: "Index" },
+                    Json { key: "shard", label: "Shard" },
+                    Json { key: "role", label: "Role" },
+                    Json { key: "reason", label: "Reason" }
+                ],
+                rows,
+                emphasizeFirstColumn: true
+            }
+        ]
+    }
+}
+
+func querySource(source: Json) string {
+    var text = "{}"
+    if source.kind() == "string" {
+        text = source.asText()
+    } else if source.present() && source.kind() != "null" {
+        text = source.encode()
+    }
+    return len(text) > 160 ? substring(text, 0, 160) + "..." : text
+}
+
+export func buildTopQueriesSection(queries: Json) Json {
+    if queries.kind() != "array" {
+        return Json {
+            kind: "section",
+            title: "Top queries by latency",
+            children: [
+                muted("Query Insights is not available on this cluster. It ships with OpenSearch 2.12 and later as the query-insights plugin.")
+            ]
+        }
+    }
+    var rows: Json[] = []
+    for q in slice(queries.list(), 0, 20) {
+        meas := q.get("measurements")
+        latVal := meas.get("latency").get("number")
+        cpuVal := meas.get("cpu").get("number")
+        memVal := meas.get("memory").get("number")
+        var idxNames: string[] = []
+        for idx in q.rows("indices") {
+            idxNames.push(idx.asText())
+        }
+        shardsVal := q.get("total_shards")
+        rows.push(Json {
+            cells: Json {
+                latency: latVal.kind() == "number" ? "" + latVal.asNum() + " ms" : "-",
+                cpu: cpuVal.kind() == "number" ? "" + round(cpuVal.asNum() / 1000000) + " ms" : "-",
+                memory: memVal.kind() == "number" ? "" + round(memVal.asNum() / 1024) + " KB" : "-",
+                indices: idxNames.length > 0 ? join(idxNames, ", ") : "-",
+                shards: shardsVal.present() ? shardsVal.asText() : "-",
+                when: isoMinute(q.get("timestamp")),
+                query: querySource(q.get("source"))
+            }
+        })
+    }
+    if rows.length == 0 {
+        return Json {
+            kind: "section",
+            title: "Top queries by latency",
+            children: [
+                muted("No queries recorded in the current window. Top N monitoring may be disabled for latency (search.insights.top_queries.latency.enabled).")
+            ]
+        }
+    }
+    return Json {
+        kind: "section",
+        title: "Top queries by latency",
+        children: [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "latency", label: "Latency" },
+                    Json { key: "cpu", label: "CPU" },
+                    Json { key: "memory", label: "Memory" },
+                    Json { key: "indices", label: "Indices" },
+                    Json { key: "shards", label: "Shards" },
+                    Json { key: "when", label: "At (UTC)" },
+                    Json { key: "query", label: "Query", width: "wide" }
+                ],
+                rows
+            }
+        ]
+    }
+}

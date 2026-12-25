@@ -1,0 +1,120 @@
+import { jsonValue } from "std/json"
+import { len, startsWith } from "std/str"
+import { round, finite } from "std/math"
+import { testPattern } from "std/regex"
+import { dict, includes } from "std/collections"
+import { instanceTypes, pricingAsOf, zones } from "./catalog"
+
+const GPU_SERVICE = "gpu-instances"
+const CPU_SERVICE = "cpu-instances"
+
+func isNorthAmericaZone(zone: string) bool {
+    return startsWith(zone, "US-") || startsWith(zone, "CA-") || zone == "RNO2A"
+}
+
+func declaredNorthAmericaZones() string[] {
+    var out: string[] = []
+    for z in zones() {
+        if isNorthAmericaZone(z) {
+            out.push(z)
+        }
+    }
+    return out
+}
+
+func architecture(spec: Json) string {
+    return testPattern("Grace|Vera", "i", spec.text("cpuModel")) ? "arm64" : "x86_64"
+}
+
+func toProduct(spec: Json, declared: string[], regionFilter: string) Json {
+    hourlyVal := spec.get("hourlyUsd")
+    if hourlyVal.kind() != "number" { return jsonValue(null) }
+    amount := hourlyVal.asNum()
+    isGpu := spec.text("family") == "gpu"
+    var prices: Json[] = []
+    for zItem in spec.rows("zones") {
+        z := zItem.asText()
+        if !includes(declared, z) { continue }
+        if regionFilter != "" && z != regionFilter { continue }
+        prices.push(Json {
+            region: z,
+            rateType: "on-demand",
+            unit: "hour",
+            amount,
+            currency: "USD",
+            effectiveDate: pricingAsOf()
+        })
+    }
+    var specs = Json {
+        vcpus: spec.num("vcpus"),
+        memoryGb: spec.num("ramGb"),
+        architecture: architecture(spec)
+    }
+    if isGpu && spec.num("gpuCount") > 0 {
+        specs = specs.set("gpuCount", spec.get("gpuCount"))
+        specs = specs.set("gpuMemoryGb", spec.get("gpuMemoryGb"))
+    }
+    if spec.text("gpuModel") != "" {
+        specs = specs.set("gpuModel", spec.get("gpuModel"))
+    }
+    if spec.num("storageTb") > 0 {
+        specs = specs.set("storageGb", jsonValue(round(spec.num("storageTb") * 1000)))
+    }
+    series := spec.text("gpuModel") != "" ? spec.text("gpuModel") : spec.text("cpuModel")
+    sku := spec.text("id")
+    return Json {
+        sku,
+        name: spec.text("name"),
+        serviceId: isGpu ? GPU_SERVICE : CPU_SERVICE,
+        family: isGpu ? "gpu" : "compute",
+        series,
+        specs,
+        prices,
+        estimate: Json {
+            resourceTypeId: "node-pool",
+            fields: Json { instanceType: sku }
+        }
+    }
+}
+
+func normalizeProducts(products: Json[]) Json[] {
+    var out: Json[] = []
+    seen := dict<bool>()
+    for product in products {
+        sku := product.text("sku")
+        if sku == "" || seen.has(sku) { continue }
+        var cleanPrices: Json[] = []
+        for p in product.rows("prices") {
+            amtVal := p.get("amount")
+            curr := p.text("currency")
+            reg := p.text("region")
+            if amtVal.kind() == "number" && finite(amtVal.asNum()) && amtVal.asNum() >= 0 && len(curr) == 3 && len(reg) > 0 {
+                cleanPrices.push(p)
+            }
+        }
+        if cleanPrices.length == 0 { continue }
+        seen.put(sku, true)
+        out.push(product.set("prices", jsonValue(cleanPrices)))
+    }
+    return out
+}
+
+export func fetchCoreWeavePriceCatalog(request: Json) Json {
+    serviceId := request.text("serviceId")
+    if serviceId != GPU_SERVICE && serviceId != CPU_SERVICE {
+        return Json { products: [] }
+    }
+    wantGpu := serviceId == GPU_SERVICE
+    regionFilter := request.text("region")
+    declared := declaredNorthAmericaZones()
+    var products: Json[] = []
+    for spec in instanceTypes() {
+        isGpu := spec.text("family") == "gpu"
+        if isGpu != wantGpu { continue }
+        product := toProduct(spec, declared, regionFilter)
+        if product.present() {
+            products.push(product)
+        }
+    }
+    return Json { products: normalizeProducts(products) }
+}

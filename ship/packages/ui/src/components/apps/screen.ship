@@ -1,0 +1,292 @@
+[cfg(target = "ts")]
+import { JsValue, call, construct, jsGlobal, jsListener, jsObject, jsUndefined, jsValue, sync } from "std/js"
+import { Bytes, utf8 } from "std/bytes"
+import { floor, round } from "std/math"
+import { startsWith, toLower } from "std/str"
+import { now } from "std/time"
+[cfg(target = "ts")]
+import { AppClient, offerClip, sendInput, tell, windowOf } from "@infrawrench/ship-appstream/client"
+[cfg(target = "ts")]
+import { InputEvent, axisEvent, axisFromWheel, buttonEvent, buttonFromDom, fixedPoint, keyEvent, leaveEvent, motionEvent } from "@infrawrench/ship-appstream/input"
+[cfg(target = "ts")]
+import { KeyPress, KeyState, keyState, pressKey, releaseAll, releaseKey } from "@infrawrench/ship-appstream/keys"
+[cfg(target = "ts")]
+import { Picture, Surface, applyPicture, applySolids, imageTiles, touched } from "@infrawrench/ship-appstream/pixels"
+import { cursorFor, shownIn } from "./model"
+
+// One window of an application on a host, on a canvas. The canvas outlives the
+// page around it: showing its tab again only puts it back.
+
+const CONTROL_LEFT = 29
+const KEY_V = 47
+const SETTLE_MS = 120
+
+[cfg(target = "ts")]
+export struct Screen {
+    client: AppClient
+    windowId: number
+    // A dialog has the size its application wants, a window that of its tab.
+    dialog: bool
+    canvas: JsValue
+    brush: JsValue
+    // The same memory twice: as the canvas takes it and as plain bytes.
+    image: JsValue
+    pixels: JsValue
+    width: number
+    height: number
+    // Where it is shown now, if anywhere.
+    box: JsValue
+    observer: JsValue
+    timer: JsValue
+    keys: KeyState
+    started: number
+    painted: bool
+    problem: string
+    changed: () => void
+}
+
+[cfg(target = "ts")]
+func assign(target: JsValue, key: string, value: JsValue) void { sync(jsGlobal("Reflect").set(target, key, value)) }
+
+[cfg(target = "ts")]
+func ratio() number { return jsGlobal("devicePixelRatio").asNum() > 0 ? jsGlobal("devicePixelRatio").asNum() : 1 }
+
+[cfg(target = "ts")]
+func clock(screen: Screen) number { return floor(now() - screen.started) % 4294967295 }
+
+[cfg(target = "ts")]
+func pointer(screen: Screen, event: JsValue, more: InputEvent[]) void {
+    if screen.width == 0 { return }
+    box := sync(screen.canvas.getBoundingClientRect())
+    shown := shownIn(screen.width, screen.height, box.num("width"), box.num("height"))
+    x := (event.num("clientX") - box.num("left") - shown.left) * (screen.width / shown.width)
+    y := (event.num("clientY") - box.num("top") - shown.top) * (screen.height / shown.height)
+    var events: InputEvent[] = [motionEvent(clock(screen), fixedPoint(x), fixedPoint(y))]
+    for entry in more { events.push(entry) }
+    sendInput(screen.client, screen.windowId, events)
+}
+
+[cfg(target = "ts")]
+func button(screen: Screen, event: JsValue, pressed: bool) void {
+    code := buttonFromDom(event.num("button"))
+    if code == 0 { return }
+    // Follow a drag that leaves the picture.
+    if pressed { sync(screen.canvas.setPointerCapture(event.num("pointerId"))) } else { sync(screen.canvas.releasePointerCapture(event.num("pointerId"))) }
+    pointer(screen, event, [buttonEvent(clock(screen), code, pressed)])
+}
+
+[cfg(target = "ts")]
+func typed(screen: Screen, event: JsValue, pressed: bool) void {
+    // Pasting is left to the browser, which then hands over the text without
+    // asking for permission.
+    if (event.flag("ctrlKey") || event.flag("metaKey")) && toLower(event.text("key")) == "v" { return }
+    // Everything else belongs to the application, or Ctrl+W would close the tab.
+    sync(event.preventDefault())
+    if !pressed { return sendInput(screen.client, screen.windowId, releaseKey(screen.keys, event.text("code"), clock(screen))) }
+    capsLock := sync(event.getModifierState("CapsLock")).asBool()
+    sendInput(screen.client, screen.windowId, pressKey(screen.keys, KeyPress { code: event.text("code"), key: event.text("key"), shift: event.flag("shiftKey"), capsLock }, clock(screen)))
+}
+
+[cfg(target = "ts")]
+func pasted(screen: Screen, event: JsValue) void {
+    sync(event.preventDefault())
+    clipboard := event.get("clipboardData")
+    text := sync(clipboard.getData("text/plain")).asText()
+    if text == "" { return }
+    // The text has to be there before the application is asked to paste. A Mac's
+    // Cmd+V would mean nothing to it.
+    offerClip(screen.client, "text/plain;charset=utf-8", utf8(text))
+    at := clock(screen)
+    sendInput(screen.client, screen.windowId, [keyEvent(at, CONTROL_LEFT, true), keyEvent(at, KEY_V, true), keyEvent(at, KEY_V, false), keyEvent(at, CONTROL_LEFT, false)])
+}
+
+// Keys still down when the picture loses the keyboard would never come up.
+[cfg(target = "ts")]
+func letGo(screen: Screen) void { sendInput(screen.client, screen.windowId, releaseAll(screen.keys, clock(screen))) }
+
+[cfg(target = "ts")]
+func listen(target: JsValue, name: string, handle: (event: JsValue) => void) void {
+    sync(target.addEventListener(name, jsListener((args: JsValue[]) => { handle(args[0]) }, () => {}), jsObject(["passive"], [jsValue(false)])))
+}
+
+[cfg(target = "ts")]
+export func screenFor(client: AppClient, row: Json, changed: () => void) Screen {
+    document := jsGlobal("document")
+    canvas := sync(document.createElement("canvas"))
+    settings := jsObject(["willReadFrequently"], [jsValue(true)])
+    screen := Screen {
+        client, windowId: row.num("windowId"), dialog: row.get("parentWindowId").present(), canvas, brush: sync(canvas.getContext("2d", settings)), image: jsUndefined(), pixels: jsUndefined(), width: 0, height: 0,
+        box: jsUndefined(), observer: jsUndefined(), timer: jsUndefined(), keys: keyState(), started: now(), painted: false, problem: "", changed
+    }
+    assign(canvas.get("style"), "cssText", jsValue("display:block;width:100%;height:100%;object-fit:contain;outline:none"))
+    assign(canvas, "tabIndex", jsValue(0))
+    sync(canvas.setAttribute("role", "img"))
+    sync(canvas.setAttribute("aria-label", "Remote application window"))
+    listen(canvas, "pointermove", (event: JsValue) => { pointer(screen, event, []) })
+    listen(canvas, "pointerdown", (event: JsValue) => {
+        sync(canvas.focus())
+        button(screen, event, true)
+    })
+    listen(canvas, "pointerup", (event: JsValue) => { button(screen, event, false) })
+    listen(canvas, "pointerleave", (_event: JsValue) => { sendInput(client, screen.windowId, [leaveEvent(clock(screen))]) })
+    listen(canvas, "wheel", (event: JsValue) => {
+        sync(event.preventDefault())
+        // It goes to whatever is under the pointer, so say where that is.
+        mode := event.num("deltaMode")
+        pointer(screen, event, [axisEvent(clock(screen), axisFromWheel(event.num("deltaX"), mode), axisFromWheel(event.num("deltaY"), mode))])
+    })
+    listen(canvas, "keydown", (event: JsValue) => { typed(screen, event, true) })
+    listen(canvas, "keyup", (event: JsValue) => { typed(screen, event, false) })
+    listen(canvas, "paste", (event: JsValue) => { pasted(screen, event) })
+    listen(canvas, "contextmenu", (event: JsValue) => { sync(event.preventDefault()) })
+    listen(canvas, "blur", (_event: JsValue) => { letGo(screen) })
+    return screen
+}
+
+[cfg(target = "ts")]
+export func pointAs(screen: Screen, shape: string) void { assign(screen.canvas.get("style"), "cursor", jsValue(cursorFor(shape))) }
+
+[cfg(target = "ts")]
+func sized(kind: string, screen: Screen, width: number, height: number) void {
+    scale := ratio()
+    w := round(width * scale)
+    h := round(height * scale)
+    tell(screen.client, Json { "type": kind, windowId: screen.windowId, width: w > 1 ? w : 1, height: h > 1 ? h : 1, scale })
+}
+
+[cfg(target = "ts")]
+func stopTimer(screen: Screen) void {
+    clear := jsGlobal("clearTimeout")
+    if screen.timer.present() { sync(clear(screen.timer)) }
+    screen.timer = jsUndefined()
+}
+
+// A window nobody looks at costs nothing: its application keeps running, but
+// the host stops sending pictures.
+[cfg(target = "ts")]
+export func putAway(screen: Screen) void {
+    if !screen.box.present() { return }
+    letGo(screen)
+    sync(screen.observer.disconnect())
+    stopTimer(screen)
+    sync(screen.canvas.remove())
+    screen.box = jsUndefined()
+    if windowOf(screen.client, screen.windowId).present() { tell(screen.client, Json { "type": "detach", windowId: screen.windowId }) }
+}
+
+[cfg(target = "ts")]
+func resized(screen: Screen, box: JsValue, width: number, height: number) void {
+    if !box.flag("isConnected") { return putAway(screen) }
+    if screen.dialog || width == 0 || height == 0 { return }
+    stopTimer(screen)
+    // Dragging an edge would have the application lay itself out every frame.
+    later := jsGlobal("setTimeout")
+    screen.timer = sync(later(jsListener((_args: JsValue[]) => { sized("resize", screen, width, height) }, () => {}), SETTLE_MS))
+}
+
+// Shows it in the element called `id`.
+[cfg(target = "ts")]
+export func putIn(screen: Screen, id: string) void {
+    box := sync(jsGlobal("document").getElementById(id))
+    if !box.present() || sync(jsGlobal("Object").is(box, screen.box)).asBool() { return }
+    moving := screen.box.present()
+    focused := sync(jsGlobal("Object").is(jsGlobal("document").get("activeElement"), screen.canvas)).asBool()
+    if moving { sync(screen.observer.disconnect()) }
+    screen.box = box
+    sync(box.prepend(screen.canvas))
+    if focused || screen.dialog { sync(screen.canvas.focus()) }
+    screen.observer = construct(jsGlobal("ResizeObserver")(jsListener((args: JsValue[]) => {
+        entries := args[0].list()
+        size := entries[entries.length - 1].get("contentRect")
+        resized(screen, box, size.num("width"), size.num("height"))
+    }, () => {})))
+    sync(screen.observer.observe(box))
+    if moving { return }
+    if screen.dialog {
+        // Filling the tab would stretch a small question across it.
+        row := windowOf(screen.client, screen.windowId)
+        width := row.num("width") > 1 ? row.num("width") : 1
+        height := row.num("height") > 1 ? row.num("height") : 1
+        return tell(screen.client, Json { "type": "attach", windowId: screen.windowId, width, height, scale: ratio() })
+    }
+    rect := sync(box.getBoundingClientRect())
+    sized("attach", screen, rect.num("width"), rect.num("height"))
+}
+
+[cfg(target = "ts")]
+func surfaceOf(screen: Screen) Surface {
+    pixels := screen.pixels
+    return Surface {
+        width: screen.width, height: screen.height,
+        read: (start: number, end: number) => sync(pixels.subarray(start, end)).bytes(),
+        write: (at: number, data: Bytes) => { sync(pixels.set(data, at)) }
+    }
+}
+
+[cfg(target = "ts")]
+func sizeTo(screen: Screen, width: number, height: number) void {
+    if screen.width == width && screen.height == height { return }
+    size := width * height * 4
+    pixels := construct(jsGlobal("Uint8ClampedArray")(size))
+    screen.pixels = construct(jsGlobal("Uint8Array")(pixels.get("buffer")))
+    screen.image = construct(jsGlobal("ImageData")(pixels, width, height))
+    screen.width = width
+    screen.height = height
+    assign(screen.canvas, "width", jsValue(width))
+    assign(screen.canvas, "height", jsValue(height))
+    if screen.dialog { screen.changed() }
+}
+
+// The browser draws these. What it drew is read back, because a later picture
+// may only say how it differs.
+[cfg(target = "ts")]
+func paintTiles(screen: Screen, picture: Picture) string {
+    parts := imageTiles(picture)
+    if parts.problem != "" { return parts.problem }
+    problem := applySolids(picture, surfaceOf(screen))
+    if problem != "" { return problem }
+    brush := screen.brush
+    var at = 0
+    for rect in picture.rects {
+        if rect.op == 1 {
+            sync(brush.putImageData(screen.image, 0, 0, rect.x, rect.y, rect.w, rect.h))
+            continue
+        }
+        if at >= parts.images.length { break }
+        blob := construct(jsGlobal("Blob")([jsValue(parts.images[at])], jsObject(["type"], [jsValue("image/jpeg")])))
+        at = at + 1
+        decode := jsGlobal("createImageBitmap")
+        bitmap := call(decode(blob))
+        if bitmap.failed() { return "The picture could not be decoded." }
+        sync(brush.drawImage(bitmap, rect.x, rect.y))
+        sync(bitmap.close())
+    }
+    area := touched(picture)
+    if area.w == 0 { return "" }
+    drawn := sync(brush.getImageData(area.x, area.y, area.w, area.h))
+    whole := construct(jsGlobal("Uint8Array")(drawn.get("data").get("buffer")))
+    var row = 0
+    for row < area.h {
+        line := sync(whole.subarray(row * area.w * 4, (row + 1) * area.w * 4))
+        sync(screen.pixels.set(line, ((area.y + row) * screen.width + area.x) * 4))
+        row = row + 1
+    }
+    return ""
+}
+
+[cfg(target = "ts")]
+export func paint(screen: Screen, picture: Picture) void {
+    sizeTo(screen, picture.width, picture.height)
+    var problem = ""
+    if screen.image.failed() { problem = "This window is too large to show." } else if picture.codec == "jpeg" { problem = paintTiles(screen, picture) } else {
+        problem = applyPicture(picture, surfaceOf(screen))
+        area := touched(picture)
+        // Handing over the whole window for one changed line would be megabytes.
+        if problem == "" && area.w > 0 { sync(screen.brush.putImageData(screen.image, 0, 0, area.x, area.y, area.w, area.h)) }
+    }
+    // The next whole picture puts a bad one right, but until then say so.
+    news := problem != screen.problem || (problem == "" && !screen.painted)
+    screen.problem = problem
+    screen.painted = screen.painted || problem == ""
+    if news { screen.changed() }
+}

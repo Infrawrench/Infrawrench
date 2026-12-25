@@ -1,0 +1,109 @@
+import { sorted, compareText, includes, map, unique } from "std/collections"
+import { PluginClient, emptyPlugin, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { Directory, resourceTypes, publicField, safeKey } from "../metadata"
+import { openClient } from "../clients"
+
+func capable(kind: Json) bool {
+    return kind.flag("supportsCreate") && kind.get("sshEndpoint").present() && safeKey(kind.get("agentVm").text("sshKeyFieldKey"))
+}
+
+func defaults(vm: Json) Json {
+    return Json {}.merge(vm.get("linuxImageDefaults")).merge(vm.get("defaultFields")).dropKey(vm.text("sshKeyFieldKey"))
+}
+
+func hidden(vm: Json) string[] {
+    names := map(vm.rows("hiddenFieldKeys"),(value: Json) => value.asText())
+    names.push(vm.text("sshKeyFieldKey"))
+    return unique(names)
+}
+
+export func installAccounts(catalog: Directory) Json[] {
+    var services: Json[] = []
+    for account in catalog.accounts.values() {
+        pluginId := account.text("pluginId")
+        meta := catalog.plugins.getOr(pluginId,emptyPlugin()).manifest
+        if !meta.get("sshInstall").present() { continue }
+        services.push(Json {
+            accountId: account.text("id"),displayName: account.text("displayName"),pluginId,
+            serviceName: meta.text("displayName"),description: meta.get("sshInstall").text("description"),logoSvg: meta.get("logoSvg")
+        })
+    }
+    return services
+}
+
+export func machines(catalog: Directory) Json[] {
+    var machines: Json[] = []
+    accounts := sorted(catalog.accounts.values(),(a: Json,b: Json) => compareText(a.text("displayName"),b.text("displayName")))
+    for account in accounts {
+        accountId := account.text("id")
+        pluginId := account.text("pluginId")
+        meta := catalog.plugins.getOr(pluginId,emptyPlugin()).manifest
+        kinds := resourceTypes(catalog,pluginId)
+        for id in kinds.keys() {
+            kind := kinds.get(id)
+            if !capable(kind) { continue }
+            vm := kind.get("agentVm")
+            fields := defaults(vm)
+            omit := hidden(vm)
+            var choices: Json[] = []
+            config := match openClient(catalog,accountId) {
+                client: PluginClient => client.getCreateConfig != null ? replyJson(client.getCreateConfig(id, Json {}.get("missing"))) : Json {},
+                null => Json {},
+            }
+            for field in config.rows("fields") {
+                key := field.text("key")
+                if fields.get(key).exists() && !includes(omit,key) && !field.flag("hidden") && publicField(field) {
+                    choices.push(field)
+                }
+            }
+            machines.push(Json {
+                accountId,accountName: account.text("displayName"),pluginId,pluginName: meta.text("displayName"),pluginLogoSvg: meta.get("logoSvg"),
+                resourceTypeId: id,resourceTypeName: kind.text("displayName"),defaultUsername: vm.text("defaultUsername"),
+                defaultFields: fields,defaultFieldLabels: Json {}.merge(vm.get("defaultFieldLabels")),createFields: choices,hiddenFieldKeys: omit
+            })
+        }
+    }
+    return machines
+}
+
+export func machineSettings(catalog: Directory, input: Json, creating: bool) Json {
+    accountId := input.text("accountId")
+    pluginId := input.text("pluginId")
+    resourceTypeId := input.text("resourceTypeId")
+    account := catalog.accounts.getOr(accountId,Json {})
+    kind := resourceTypes(catalog,pluginId).get(resourceTypeId)
+    surface := input.get("surface").present() ? input.text("surface") : "terminal"
+    tool := input.text("tool")
+    if !capable(kind) || account.text("pluginId") != pluginId || !includes(["codex","claude-code"],tool) || !includes(["terminal","t3-code","nibblets"],surface) {
+        return Json { error: "Choose an agent-capable account, machine type and tool." }
+    }
+    vm := kind.get("agentVm")
+    var fields = defaults(vm)
+    omit := hidden(vm)
+    supplied := input.get("fields")
+    if supplied.kind() != "object" { return Json { error: "Review the provider defaults." } }
+    for key in supplied.keys() {
+        if includes(omit,key) { continue }
+        if !safeKey(key) || !fields.get(key).exists() || supplied.get(key).kind() != "string" {
+            return Json { error: "Unknown agent field. Review the provider defaults." }
+        }
+        fields = fields.set(key,supplied.text(key))
+    }
+    services := installAccounts(catalog)
+    var ids: string[] = []
+    var tailscale = false
+    for item in input.rows("serviceAccountIds") {
+        for service in services {
+            id := service.text("accountId")
+            if id != item.asText() || includes(ids,id) { continue }
+            ids.push(id)
+            if service.text("pluginId") == "tailscale" { tailscale = true }
+        }
+    }
+    if creating && ids.length != input.rows("serviceAccountIds").length {
+        return Json { error: "An attached service account was not found or cannot install over SSH." }
+    }
+    requested := input.text("t3Access") == "tailscale" && (!creating || surface == "t3-code")
+    if creating && requested && !tailscale { return Json { error: "T3 Code over Tailscale needs a Tailscale account attached." } }
+    return Json { accountId,pluginId,resourceTypeId,tool,surface,fields,serviceAccountIds: ids,t3Access: requested && tailscale ? "tailscale" : "t3-connect" }
+}

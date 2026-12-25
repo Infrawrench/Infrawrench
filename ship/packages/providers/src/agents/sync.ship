@@ -1,0 +1,65 @@
+import { uuid } from "std/crypto"
+import { testPattern } from "std/regex"
+import { startsWith, stripPrefix, trim } from "std/str"
+import { utf8 } from "std/bytes"
+import { AgentContext, notify } from "./context"
+import { snapshot } from "./snapshot"
+import { safePath, folder } from "./paths"
+import { run, upload, success } from "./transport"
+import { workspaceName, logStep } from "./sessions"
+import { inspect, publish } from "./commands/transfer"
+import { quote } from "./commands/shared"
+import { envFile } from "./projectConfig"
+
+export func remoteHome(ctx: AgentContext, config: Json) string {
+    result := run(ctx,config,"printf '%s' \"$HOME\"",100000)
+    home := result.text("stdout")
+    if !success(result) || !startsWith(home,"/") || !safePath(stripPrefix(home,"/")) ||
+        testPattern("[\\x00-\\x1f\\x7f]","",home) { return "" }
+    return home
+}
+
+export func syncProject(ctx: AgentContext, row: Json, config: Json) string {
+    branch := row.text("branch_name")
+    name := workspaceName(row)
+    checked := run(ctx,config,inspect(name,branch),100000)
+    if !success(checked) { return "Cannot import the project into an existing workspace. Its files have been left intact." }
+    if trim(checked.text("stdout")) == "imported" { return "" }
+    if trim(checked.text("stdout")) != "empty" { return "Could not check the remote workspace." }
+    source := folder(ctx,row.text("repo"),"")
+    if source.text("error") != "" { return source.text("error") }
+    notify(ctx,"Preparing project files and Git history.")
+    files := snapshot(ctx,source.text("root"))
+    reason := files.error
+    if reason != "" { return reason }
+    home := remoteHome(ctx,config)
+    if home == "" { return "Could not check the remote home directory." }
+    token := uuid()
+    base := home + "/.infrawrench-" + token
+    tar := base + ".tar.gz"
+    bundle := base + ".bundle"
+    history := files.bundle.present()
+    notify(ctx,"Uploading project files and Git history.")
+    sent := upload(ctx,config,tar,files.files) && (!history || upload(ctx,config,bundle,files.bundle))
+    if !sent || !success(run(ctx,config,publish(name,branch,token,history),600000)) {
+        run(ctx,config,"rm -f -- " + quote(tar) + " " + quote(bundle),100000)
+        return "Project transfer failed. Retry setup to continue."
+    }
+    if files.skipped > 0 {
+        logStep(ctx,row.text("id"),"Skipped symlinks, submodules or special files during project transfer.","")
+    }
+    logStep(ctx,row.text("id"),`Transferred ${files.count} project files.`,"")
+    return ""
+}
+
+export func sendEnvironment(ctx: AgentContext, config: Json, env: Json) bool {
+    if env.keys().length == 0 { return true }
+    contents := envFile(env)
+    if contents == "" { return false }
+    home := remoteHome(ctx,config)
+    if home == "" { return false }
+    folder := home + "/.infrawrench-agent"
+    prepared := run(ctx,config,"umask 077; dir=" + quote(folder) + "; test ! -L \"$dir\" && mkdir -p \"$dir\" && chmod 700 \"$dir\"",100000)
+    if !success(prepared) { return false }
+    return upload(ctx, config, folder + "/agent.env", utf8(contents))
+}

@@ -1,0 +1,1201 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, startsWith, endsWith, contains, toUpper
+} from "std/str"
+import { floor, round, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { numberText } from "std/intl"
+import { dict, includes } from "std/collections"
+import {
+    decodePromptArgs, listPageError, pathEncode
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply, HostServices, HttpHostServices, PluginClient, httpOf,
+    SecretHostServices
+} from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    ccDelete, ccGet, ccList, ccPatch, ccPost, ccPut,
+    createConfluentContext, maxPages, networkMaxPages, networkPageSize, pageSize, vendorName
+} from "./api"
+import { ckuHourlyRates, fetchConfluentCostData } from "./cost_data"
+import {
+    bootstrapHost, connectionKindForSlug, connectionKinds, connectorRoute,
+    envScoped, mapApiKey, mapComputePool, mapConnector, mapEncryptionKey,
+    mapEnvironment, mapKafkaCluster, mapKsqlCluster, mapNetwork,
+    mapNetworkConnection, mapSchemaRegistry, mapServiceAccount, routeOf
+} from "./mappers"
+import {
+    clusterSeriesSpecs, computePoolSeriesSpecs, connectorSeriesSpecs,
+    fetchClusterUsage, fetchConnectorUsage, ksqlSeriesSpecs, rangeOrDefault,
+    schemaRegistrySeriesSpecs, seriesFor, usageOfCluster
+} from "./metrics"
+import { verifyConfluentCredentials } from "./preflight"
+import {
+    createKafkaKeyCommand, renderConfluentDetail, renderConfluentSidebar
+} from "./render"
+
+export func kafkaKeyField() string { return "kafkaApiKey" }
+export func kafkaSecretField() string { return "kafkaApiSecret" }
+
+func cacheMs() number { return 60000 }
+func hoursPerMonth() number { return 730 }
+func maxCatalogCku() number { return 24 }
+func rateCacheMs() number { return 6 * 60 * 60 * 1000 }
+
+func isElasticType(kind: string) bool {
+    return kind == "Basic" || kind == "Standard" || kind == "Enterprise" || kind == "Freight"
+}
+
+func isReadDidNotHappen(status: number) bool {
+    return status == 401 || status == 408 || status == 425 || status == 429
+}
+
+func pickedId(raw: string) string {
+    value := trim(raw)
+    if value == "" { return "" }
+    colonParts := split(value, ":")
+    last := colonParts[colonParts.length - 1]
+    slashParts := split(last, "/")
+    return slashParts[slashParts.length - 1]
+}
+
+func parsePositiveInt(raw: string, label: string) Json {
+    n := parseNumber(trim(raw))
+    if !finite(n) || floor(n) != n || n < 1 {
+        return Json { ok: false, value: 0, error: label + " must be a whole number of at least 1." }
+    }
+    return Json { ok: true, value: n, error: "" }
+}
+
+func connectionListPath(kind: string) string {
+    if kind == "Peering" { return "/networking/v1/peerings" }
+    if kind == "Transit Gateway Attachment" { return "/networking/v1/transit-gateway-attachments" }
+    if kind == "Private Link Access" { return "/networking/v1/private-link-accesses" }
+    if kind == "Private Link Attachment" { return "/networking/v1/private-link-attachments" }
+    return ""
+}
+
+func getConnectionOfKind(ctx: Json, httpService: HttpHostServices, kind: string, env: string, id: string) Json {
+    path := connectionListPath(kind)
+    if path == "" { return Json { ok: false, status: 404, body: null, error: "Unknown connection kind" } }
+    return ccGet(ctx, httpService, path + "/" + pathEncode(id), Json { environment: env })
+}
+
+export func createConfluentCloudClient(creds: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    return createConfluentCloudClientWithServices(creds, resourceTypes, services, secretsOf(services))
+}
+
+export func createConfluentCloudClientWithServices(
+    creds: Json,
+    resourceTypes: Json[],
+    services: HostServices,
+    secretsService: SecretHostServices
+) PluginClient | null {
+    apiKey := trim(creds.text("apiKey"))
+    apiSecret := trim(creds.text("apiSecret"))
+    if apiKey == "" { return null }
+    if apiSecret == "" { return null }
+    caCert := creds.text("caCert")
+
+    ctx := createConfluentContext(Json { apiKey, apiSecret, caCert })
+    httpService := httpOf(services)
+
+    var cache = dict<Json>()
+
+    loadEnvironments := () => {
+        if cache.has("envs") {
+            entry := cache.getOr("envs", Json {})
+            if now() - entry.num("at") <= cacheMs() {
+                return Json { ok: true, status: 200, items: entry.get("value"), error: "", incompleteList: false }
+            }
+        }
+        res := ccList(ctx, httpService, "/org/v2/environments", Json { page_size: pageSize() }, maxPages())
+        if !res.flag("ok") {
+            cache.remove("envs")
+            return res
+        }
+        cache.put("envs", Json { at: now(), value: res.get("items") })
+        return res
+    }
+
+    loadEnvNames := () => {
+        res := loadEnvironments()
+        if !res.flag("ok") {
+            if res.flag("incompleteList") {
+                return Json { ok: false, names: Json {}, error: res.text("error"), incompleteList: true }
+            }
+            return Json { ok: true, names: Json {}, error: "", incompleteList: false }
+        }
+        var names = Json {}
+        for e in res.rows("items") {
+            id := e.text("id")
+            if id != "" {
+                nm := e.text("display_name") != "" ? e.text("display_name") : id
+                names = names.set(id, jsonValue(nm))
+            }
+        }
+        return Json { ok: true, names, error: "", incompleteList: false }
+    }
+
+    listPerEnvironment := (path: string, pSize: number, limitPages: number) => {
+        if path == "" {
+            return Json { ok: true, status: 200, items: [], error: "", incompleteList: false }
+        }
+        envsRes := loadEnvironments()
+        if !envsRes.flag("ok") { return envsRes }
+        var all: Json[] = []
+        for e in envsRes.rows("items") {
+            eRes := ccList(ctx, httpService, path, Json { environment: e.text("id"), page_size: pSize }, limitPages)
+            if !eRes.flag("ok") {
+                if eRes.num("status") == 403 && !eRes.flag("incompleteList") { continue }
+                return eRes
+            }
+            for item in eRes.rows("items") { all.push(item) }
+        }
+        return Json { ok: true, status: 200, items: all, error: "", incompleteList: false }
+    }
+
+    loadClusters := () => {
+        if cache.has("clusters") {
+            entry := cache.getOr("clusters", Json {})
+            if now() - entry.num("at") <= cacheMs() {
+                return Json { ok: true, status: 200, items: entry.get("value"), error: "", incompleteList: false }
+            }
+        }
+        res := listPerEnvironment("/cmk/v2/clusters", pageSize(), maxPages())
+        if !res.flag("ok") {
+            cache.remove("clusters")
+            return res
+        }
+        cache.put("clusters", Json { at: now(), value: res.get("items") })
+        return res
+    }
+
+    loadServiceAccounts := () => {
+        return ccList(ctx, httpService, "/iam/v2/service-accounts", Json { page_size: pageSize() }, maxPages())
+    }
+
+    fetchConnectors := (env: string, cluster: string) => {
+        path := "/connect/v1/environments/" + pathEncode(env) + "/clusters/" + pathEncode(cluster) + "/connectors"
+        res := ccGet(ctx, httpService, path, Json { expand: "info,status,id" })
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), byName: Json {}, error: res.text("error"), incompleteList: false }
+        }
+        body := res.get("body")
+        if body.kind() != "object" {
+            rawPath := "/connect/v1/environments/" + env + "/clusters/" + cluster + "/connectors"
+            lpErr := listPageError(vendorName(), rawPath, "", body, body)
+            return Json { ok: false, status: res.num("status"), byName: Json {}, error: lpErr.errorMessage(), incompleteList: true }
+        }
+        return Json { ok: true, status: 200, byName: body, error: "", incompleteList: false }
+    }
+
+    scopedResult := (res: Json) => {
+        if !res.flag("ok") && res.num("status") == 403 && !res.flag("incompleteList") {
+            return Json { ok: true, status: 200, items: [], error: "", incompleteList: false }
+        }
+        return res
+    }
+
+    listClustersMapped := (accountId: string) => {
+        cRes := loadClusters()
+        if !cRes.flag("ok") { return cRes }
+        nRes := loadEnvNames()
+        if !nRes.flag("ok") { return Json { ok: false, status: 0, items: [], error: nRes.text("error"), incompleteList: nRes.flag("incompleteList") } }
+        clusters := cRes.rows("items")
+        names := nRes.get("names")
+        var ids: string[] = []
+        for c in clusters {
+            cid := c.text("id")
+            if cid != "" { ids.push(cid) }
+        }
+        usage := fetchClusterUsage(ctx, httpService, ids, now())
+        var out: Json[] = []
+        for c in clusters {
+            cid := c.text("id")
+            envId := c.get("spec").get("environment").text("id")
+            out.push(mapKafkaCluster(accountId, c, names.text(envId), usageOfCluster(usage, cid)))
+        }
+        return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+    }
+
+    listConnectorsMapped := (accountId: string) => {
+        cRes := loadClusters()
+        if !cRes.flag("ok") { return cRes }
+        var found: Json[] = []
+        for cl in cRes.rows("items") {
+            env := cl.get("spec").get("environment").text("id")
+            cluster := cl.text("id")
+            if env == "" || cluster == "" { continue }
+            connRes := fetchConnectors(env, cluster)
+            if !connRes.flag("ok") {
+                st := connRes.num("status")
+                if !connRes.flag("incompleteList") && st >= 400 && st < 500 && !isReadDidNotHappen(st) {
+                    continue
+                }
+                return Json { ok: false, status: st, items: [], error: connRes.text("error"), incompleteList: connRes.flag("incompleteList") }
+            }
+            byName := connRes.get("byName")
+            for name in byName.keys() {
+                found.push(Json { env, cluster, name, conn: byName.get(name) })
+            }
+        }
+        var connIds: string[] = []
+        for item in found {
+            cid := item.get("conn").get("id").text("id")
+            if cid != "" { connIds.push(cid) }
+        }
+        usage := fetchConnectorUsage(ctx, httpService, connIds, now())
+        usageKnown := usage.flag("known")
+        var out: Json[] = []
+        for item in found {
+            conn := item.get("conn")
+            cid := conn.get("id").text("id")
+            var cUsage = jsonValue(null)
+            if usageKnown && cid != "" {
+                rIn := usage.get("recordsIn").get(cid)
+                rOut := usage.get("recordsOut").get(cid)
+                cUsage = Json {
+                    recordsIn7d: rIn.kind() == "number" ? rIn.asNum() : 0,
+                    recordsOut7d: rOut.kind() == "number" ? rOut.asNum() : 0
+                }
+            }
+            out.push(mapConnector(accountId, item.text("env"), item.text("cluster"), item.text("name"), conn, cUsage))
+        }
+        return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+    }
+
+    listApiKeysMapped := (accountId: string) => {
+        kRes := ccList(ctx, httpService, "/iam/v2/api-keys", Json { page_size: pageSize() }, maxPages())
+        if !kRes.flag("ok") { return kRes }
+        saRes := loadServiceAccounts()
+        if !saRes.flag("ok") && saRes.flag("incompleteList") { return saRes }
+        ownerNames := dict<string>()
+        if saRes.flag("ok") {
+            for sa in saRes.rows("items") {
+                sid := sa.text("id")
+                if sid != "" { ownerNames.put(sid, sa.text("display_name")) }
+            }
+        }
+        var out: Json[] = []
+        for k in kRes.rows("items") {
+            out.push(mapApiKey(accountId, k, ownerNames))
+        }
+        return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+    }
+
+    listNetworkConnectionsMapped := (accountId: string) => {
+        var out: Json[] = []
+        for kind in connectionKinds() {
+            path := connectionListPath(kind)
+            pSize := kind == "Private Link Attachment" ? pageSize() : networkPageSize()
+            limitPages := kind == "Private Link Attachment" ? maxPages() : networkMaxPages()
+            res := listPerEnvironment(path, pSize, limitPages)
+            if !res.flag("ok") {
+                if res.num("status") == 403 && !res.flag("incompleteList") { continue }
+                return res
+            }
+            for c in res.rows("items") {
+                out.push(mapNetworkConnection(accountId, kind, c))
+            }
+        }
+        return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+    }
+
+    listInternal := (typeId: string, accountId: string) => {
+        if typeId == "environment" {
+            eRes := loadEnvironments()
+            if !eRes.flag("ok") { return eRes }
+            var out: Json[] = []
+            for e in eRes.rows("items") { out.push(mapEnvironment(accountId, e)) }
+            return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+        }
+        if typeId == "kafka-cluster" {
+            return listClustersMapped(accountId)
+        }
+        if typeId == "connector" {
+            return scopedResult(listConnectorsMapped(accountId))
+        }
+        if typeId == "flink-compute-pool" {
+            res := scopedResult(listPerEnvironment("/fcpm/v2/compute-pools", pageSize(), maxPages()))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for p in res.rows("items") { out.push(mapComputePool(accountId, p)) }
+            return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+        }
+        if typeId == "ksqldb-cluster" {
+            res := scopedResult(listPerEnvironment("/ksqldbcm/v2/clusters", pageSize(), maxPages()))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for k in res.rows("items") { out.push(mapKsqlCluster(accountId, k)) }
+            return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+        }
+        if typeId == "schema-registry" {
+            res := scopedResult(listPerEnvironment("/srcm/v3/clusters", pageSize(), maxPages()))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapSchemaRegistry(accountId, s)) }
+            return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+        }
+        if typeId == "service-account" {
+            res := scopedResult(loadServiceAccounts())
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapServiceAccount(accountId, s)) }
+            return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+        }
+        if typeId == "api-key" {
+            return scopedResult(listApiKeysMapped(accountId))
+        }
+        if typeId == "network" {
+            res := scopedResult(listPerEnvironment("/networking/v1/networks", networkPageSize(), networkMaxPages()))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for n in res.rows("items") { out.push(mapNetwork(accountId, n)) }
+            return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+        }
+        if typeId == "network-connection" {
+            return scopedResult(listNetworkConnectionsMapped(accountId))
+        }
+        if typeId == "encryption-key" {
+            res := scopedResult(ccList(ctx, httpService, "/byok/v1/keys", Json { page_size: pageSize() }, maxPages()))
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for k in res.rows("items") { out.push(mapEncryptionKey(accountId, k)) }
+            return Json { ok: true, status: 200, items: out, error: "", incompleteList: false }
+        }
+        return Json { ok: false, status: 0, items: [], error: "Confluent Cloud plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getSingle := (typeId: string, resourceId: string, accountId: string) => {
+        scoped := envScoped(resourceId)
+        env := scoped.text("env")
+        id := scoped.text("id")
+        parts := routeOf(resourceId)
+        firstPart := parts.length > 0 ? parts[0] : ""
+
+        if typeId == "environment" {
+            res := ccGet(ctx, httpService, "/org/v2/environments/" + pathEncode(firstPart), Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapEnvironment(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "kafka-cluster" {
+            res := ccGet(ctx, httpService, "/cmk/v2/clusters/" + pathEncode(id), Json { environment: env })
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            nRes := loadEnvNames()
+            if !nRes.flag("ok") { return Json { ok: false, resource: null, error: nRes.text("error") } }
+            usage := fetchClusterUsage(ctx, httpService, [id], now())
+            return Json {
+                ok: true,
+                resource: mapKafkaCluster(accountId, res.get("body"), nRes.get("names").text(env), usageOfCluster(usage, id)),
+                error: ""
+            }
+        }
+        if typeId == "connector" {
+            r := connectorRoute(resourceId)
+            cRes := fetchConnectors(r.text("env"), r.text("cluster"))
+            if !cRes.flag("ok") { return Json { ok: false, resource: null, error: cRes.text("error") } }
+            cName := r.text("name")
+            conn := cRes.get("byName").get(cName)
+            if !conn.present() || conn.kind() != "object" {
+                return Json { ok: false, resource: null, error: "Confluent Cloud plugin: connector " + cName + " not found" }
+            }
+            return Json {
+                ok: true,
+                resource: mapConnector(accountId, r.text("env"), r.text("cluster"), cName, conn, jsonValue(null)),
+                error: ""
+            }
+        }
+        if typeId == "flink-compute-pool" {
+            res := ccGet(ctx, httpService, "/fcpm/v2/compute-pools/" + pathEncode(id), Json { environment: env })
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapComputePool(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "ksqldb-cluster" {
+            res := ccGet(ctx, httpService, "/ksqldbcm/v2/clusters/" + pathEncode(id), Json { environment: env })
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapKsqlCluster(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "schema-registry" {
+            res := ccGet(ctx, httpService, "/srcm/v3/clusters/" + pathEncode(id), Json { environment: env })
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapSchemaRegistry(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "service-account" {
+            res := ccGet(ctx, httpService, "/iam/v2/service-accounts/" + pathEncode(firstPart), Json {})
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapServiceAccount(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "network" {
+            res := ccGet(ctx, httpService, "/networking/v1/networks/" + pathEncode(id), Json { environment: env })
+            if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+            return Json { ok: true, resource: mapNetwork(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "network-connection" && parts.length >= 3 {
+            kind := connectionKindForSlug(parts[1])
+            if kind != "" {
+                res := getConnectionOfKind(ctx, httpService, kind, parts[0], parts[2])
+                if !res.flag("ok") { return Json { ok: false, resource: null, error: res.text("error") } }
+                return Json { ok: true, resource: mapNetworkConnection(accountId, kind, res.get("body")), error: "" }
+            }
+        }
+
+        allRes := listInternal(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, resource: null, error: allRes.text("error") } }
+        for item in allRes.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, resource: item, error: "" }
+            }
+        }
+        return Json { ok: false, resource: null, error: "Confluent Cloud plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    updateCluster := (resourceId: string, accountId: string, fields: Json) => {
+        scoped := envScoped(resourceId)
+        env := scoped.text("env")
+        id := scoped.text("id")
+        curRes := ccGet(ctx, httpService, "/cmk/v2/clusters/" + pathEncode(id), Json { environment: env })
+        if !curRes.flag("ok") { return Json { ok: false, resource: null, error: curRes.text("error") } }
+        current := curRes.get("body")
+        kind := current.get("spec").get("config").text("kind")
+        var spec = Json { environment: Json { id: env } }
+        if fields.get("name").exists() && trim(fields.text("name")) != "" {
+            spec = spec.set("display_name", jsonValue(trim(fields.text("name"))))
+        }
+        if fields.get("cku").exists() && fields.text("cku") != "" {
+            if kind != "Dedicated" {
+                return Json { ok: false, resource: null, error: "Only Dedicated clusters are sized in CKUs." }
+            }
+            ckuRes := parsePositiveInt(fields.text("cku"), "CKUs")
+            if !ckuRes.flag("ok") { return Json { ok: false, resource: null, error: ckuRes.text("error") } }
+            cku := ckuRes.num("value")
+            if contains(toUpper(current.get("spec").text("availability")), "MULTI") && cku < 2 {
+                return Json { ok: false, resource: null, error: "Multi-zone Dedicated clusters need at least 2 CKUs." }
+            }
+            spec = spec.set("config", Json { kind, cku })
+        }
+        if fields.get("maxEcku").exists() && fields.text("maxEcku") != "" {
+            if !isElasticType(kind) {
+                return Json { ok: false, resource: null, error: "Only Basic, Standard, Enterprise and Freight clusters have an eCKU ceiling." }
+            }
+            maxRes := parsePositiveInt(fields.text("maxEcku"), "Max eCKUs")
+            if !maxRes.flag("ok") { return Json { ok: false, resource: null, error: maxRes.text("error") } }
+            spec = spec.set("config", Json { kind, max_ecku: maxRes.num("value") })
+        }
+        patchRes := ccPatch(ctx, httpService, "/cmk/v2/clusters/" + pathEncode(id), Json {}, Json { spec })
+        if !patchRes.flag("ok") { return Json { ok: false, resource: null, error: patchRes.text("error") } }
+        cache.remove("clusters")
+        nRes := loadEnvNames()
+        if !nRes.flag("ok") { return Json { ok: false, resource: null, error: nRes.text("error") } }
+        updated := patchRes.get("body").kind() == "object" ? patchRes.get("body") : current
+        return Json {
+            ok: true,
+            resource: mapKafkaCluster(accountId, updated, nRes.get("names").text(env), jsonValue(null)),
+            error: ""
+        }
+    }
+
+    loadCkuRates := () => {
+        if cache.has("rates") {
+            entry := cache.getOr("rates", Json {})
+            if now() - entry.num("at") <= rateCacheMs() {
+                return Json { ok: true, rates: entry.get("value"), error: "" }
+            }
+        }
+        cRes := loadClusters()
+        if !cRes.flag("ok") {
+            cache.remove("rates")
+            return Json { ok: false, rates: Json {}, error: cRes.text("error") }
+        }
+        placements := dict<string>()
+        for c in cRes.rows("items") {
+            mapped := mapKafkaCluster("", c, "", jsonValue(null))
+            p := mapped.get("fields").text("placement")
+            cid := c.text("id")
+            if cid != "" && p != "" { placements.put(cid, p) }
+        }
+        rRes := ckuHourlyRates(ctx, httpService, placements, now())
+        if !rRes.flag("ok") {
+            cache.remove("rates")
+            return rRes
+        }
+        cache.put("rates", Json { at: now(), value: rRes.get("rates") })
+        return rRes
+    }
+
+    buildCostContext := () => {
+        var locations = Json {}
+        nRes := loadEnvNames()
+        if !nRes.flag("ok") {
+            return Json { ok: false, context: Json {}, error: nRes.text("error"), incompleteList: nRes.flag("incompleteList") }
+        }
+        environments := nRes.get("names")
+        cRes := loadClusters()
+        if !cRes.flag("ok") && cRes.flag("incompleteList") {
+            return Json { ok: false, context: Json {}, error: cRes.text("error"), incompleteList: true }
+        }
+        clusters := cRes.flag("ok") ? cRes.rows("items") : []
+        for c in clusters {
+            cid := c.text("id")
+            if cid != "" {
+                var loc = Json {}
+                spec := c.get("spec")
+                if spec.text("region") != "" { loc = loc.set("region", jsonValue(spec.text("region"))) }
+                if spec.text("cloud") != "" { loc = loc.set("cloud", jsonValue(spec.text("cloud"))) }
+                locations = locations.set(cid, loc)
+            }
+        }
+
+        poolsRes := listPerEnvironment("/fcpm/v2/compute-pools", pageSize(), maxPages())
+        if !poolsRes.flag("ok") && poolsRes.flag("incompleteList") {
+            return Json { ok: false, context: Json {}, error: poolsRes.text("error"), incompleteList: true }
+        }
+        regsRes := listPerEnvironment("/srcm/v3/clusters", pageSize(), maxPages())
+        if !regsRes.flag("ok") && regsRes.flag("incompleteList") {
+            return Json { ok: false, context: Json {}, error: regsRes.text("error"), incompleteList: true }
+        }
+        ksqlRes := listPerEnvironment("/ksqldbcm/v2/clusters", pageSize(), maxPages())
+        if !ksqlRes.flag("ok") && ksqlRes.flag("incompleteList") {
+            return Json { ok: false, context: Json {}, error: ksqlRes.text("error"), incompleteList: true }
+        }
+
+        if poolsRes.flag("ok") {
+            for p in poolsRes.rows("items") {
+                pid := p.text("id")
+                if pid != "" {
+                    var loc = Json {}
+                    spec := p.get("spec")
+                    if spec.text("region") != "" { loc = loc.set("region", jsonValue(spec.text("region"))) }
+                    if spec.text("cloud") != "" { loc = loc.set("cloud", jsonValue(spec.text("cloud"))) }
+                    locations = locations.set(pid, loc)
+                }
+            }
+        }
+        if regsRes.flag("ok") {
+            for s in regsRes.rows("items") {
+                sid := s.text("id")
+                if sid != "" {
+                    var loc = Json {}
+                    spec := s.get("spec")
+                    if spec.text("region") != "" { loc = loc.set("region", jsonValue(spec.text("region"))) }
+                    if spec.text("cloud") != "" { loc = loc.set("cloud", jsonValue(spec.text("cloud"))) }
+                    locations = locations.set(sid, loc)
+                }
+            }
+        }
+        if ksqlRes.flag("ok") {
+            for k in ksqlRes.rows("items") {
+                kid := k.text("id")
+                kcId := k.get("spec").get("kafka_cluster").text("id")
+                if kid != "" && kcId != "" && locations.get(kcId).kind() == "object" {
+                    locations = locations.set(kid, locations.get(kcId))
+                }
+            }
+        }
+
+        for cl in clusters {
+            env := cl.get("spec").get("environment").text("id")
+            cid := cl.text("id")
+            if env == "" || cid == "" { continue }
+            connRes := fetchConnectors(env, cid)
+            if !connRes.flag("ok") {
+                if connRes.flag("incompleteList") {
+                    return Json { ok: false, context: Json {}, error: connRes.text("error"), incompleteList: true }
+                }
+                continue
+            }
+            parentLoc := locations.get(cid)
+            if parentLoc.kind() != "object" { continue }
+            byName := connRes.get("byName")
+            for kName in byName.keys() {
+                connId := byName.get(kName).get("id").text("id")
+                if connId != "" {
+                    locations = locations.set(connId, parentLoc)
+                }
+            }
+        }
+
+        return Json {
+            ok: true,
+            context: Json { locations, environments },
+            error: "",
+            incompleteList: false
+        }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 ? args[4] : jsonValue([])
+
+        if typeId != "kafka-cluster" {
+            return ClientReply.Err("Confluent Cloud plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+        }
+        values := decodePromptArgs(rawArgs)
+
+        if command == "resize" {
+            var upd = Json {}
+            if values.text("cku") != "" { upd = upd.set("cku", jsonValue(values.text("cku"))) }
+            if values.text("maxEcku") != "" { upd = upd.set("maxEcku", jsonValue(values.text("maxEcku"))) }
+            if upd.keys().length == 0 { return ClientReply.Err("Pick a size.", 0) }
+            res := updateCluster(resourceId, accountId, upd)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+
+        if command == createKafkaKeyCommand() {
+            if !canKeep(secretsService) {
+                return ClientReply.Err("This host can't store credentials, so the key could not be kept.", 0)
+            }
+            scoped := envScoped(resourceId)
+            env := scoped.text("env")
+            id := scoped.text("id")
+            cRes := ccGet(ctx, httpService, "/cmk/v2/clusters/" + pathEncode(id), Json { environment: env })
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            cluster := cRes.get("body")
+
+            var owner = pickedId(values.text("owner"))
+            isSa := startsWith(owner, "sa-")
+            if owner == "" {
+                ownRes := ccGet(ctx, httpService, "/iam/v2/api-keys/" + pathEncode(apiKey), Json {})
+                if !ownRes.flag("ok") { return ClientReply.Err(ownRes.text("error"), ownRes.num("status")) }
+                owner = ownRes.get("body").get("spec").get("owner").text("id")
+                if owner == "" {
+                    return ClientReply.Err("Could not read who owns this account's Cloud API key.", 0)
+                }
+            }
+
+            grantRole := values.text("grantRole")
+            crn := cluster.get("metadata").text("resource_name")
+            if isSa && grantRole != "" && crn != "" {
+                rbRes := ccPost(ctx, httpService, "/iam/v2/role-bindings", Json {}, Json {
+                    principal: "User:" + owner,
+                    role_name: grantRole,
+                    crn_pattern: crn
+                })
+                if !rbRes.flag("ok") && rbRes.num("status") != 409 {
+                    return ClientReply.Err(rbRes.text("error"), rbRes.num("status"))
+                }
+            }
+
+            clusterName := cluster.get("spec").text("display_name") != "" ? cluster.get("spec").text("display_name") : id
+            rawDisp := "infrawrench-" + clusterName
+            dispName := len(rawDisp) > 64 ? substring(rawDisp, 0, 64) : rawDisp
+            kRes := ccPost(ctx, httpService, "/iam/v2/api-keys", Json {}, Json {
+                spec: Json {
+                    display_name: dispName,
+                    description: "Created by Infrawrench for the Kafka topic browser.",
+                    owner: Json { id: owner },
+                    resource: Json { id, environment: env }
+                }
+            })
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            created := kRes.get("body")
+            newKey := created.text("id")
+            newSecret := created.get("spec").text("secret")
+            if newKey == "" || newSecret == "" {
+                return ClientReply.Err("Confluent Cloud returned no secret for the new key.", 0)
+            }
+            for pair in [[kafkaKeyField(), newKey], [kafkaSecretField(), newSecret]] {
+                kept := keepValue(secretsService, resourceId, pair[0], pair[1])
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            }
+            return ClientReply.Ok(Json { ok: true, key: newKey })
+        }
+
+        return ClientReply.Err("Confluent Cloud plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getSingle(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "kafka-cluster" && outputKey == "connectionString" {
+                keptKey := readKept(secretsService, resourceId, kafkaKeyField())
+                if !keptKey.flag("ok") { return ClientReply.Err(keptKey.text("error"), 0) }
+                keptSecret := readKept(secretsService, resourceId, kafkaSecretField())
+                if !keptSecret.flag("ok") { return ClientReply.Err(keptSecret.text("error"), 0) }
+                key := keptKey.text("value")
+                secret := keptSecret.text("value")
+                if key == "" || secret == "" {
+                    return ClientReply.Err("No Kafka API key is stored for this cluster yet. Use Create Kafka API key to make one; Confluent only shows a key's secret when it is created.", 0)
+                }
+                cRes := getSingle("kafka-cluster", resourceId, accountId)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                host := bootstrapHost(cRes.get("resource").get("fields").text("bootstrapEndpoint"))
+                if host == "" { return ClientReply.Err("This cluster has no bootstrap endpoint yet.", 0) }
+                qs := "sasl=plain&ssl=true&user=" + encodeUrlComponent(key) + "&password=" + encodeUrlComponent(secret)
+                return ClientReply.Ok(jsonValue("kafka://" + host + "?" + qs))
+            }
+
+            res := getSingle(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            resource := res.get("resource")
+            ro := resource.get("resolvedOutputs")
+            if ro.kind() == "object" && ro.get(outputKey).present() {
+                return ClientReply.Ok(jsonValue(ro.text(outputKey)))
+            }
+            fields := resource.get("fields")
+            if fields.kind() == "object" && fields.get(outputKey).present() {
+                fv := fields.get(outputKey)
+                if fv.kind() == "number" { return ClientReply.Ok(jsonValue("" + fv.asNum())) }
+                if fv.kind() == "boolean" { return ClientReply.Ok(jsonValue(fv.asBool() ? "true" : "false")) }
+                return ClientReply.Ok(jsonValue(fv.asText()))
+            }
+            return ClientReply.Err("Confluent Cloud plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+
+            if typeId == "environment" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "production" },
+                        Json {
+                            key: "streamGovernance",
+                            label: "Stream Governance package",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "ESSENTIALS",
+                            options: [
+                                Json { id: "ESSENTIALS", label: "Essentials" },
+                                Json { id: "ADVANCED", label: "Advanced" }
+                            ],
+                            description: "Essentials includes Schema Registry; Advanced adds the stream catalog, lineage and data quality rules and is billed per hour."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "flink-compute-pool" {
+                rRes := ccList(ctx, httpService, "/fcpm/v2/regions", Json { page_size: pageSize() }, maxPages())
+                regions := rRes.flag("ok") ? rRes.rows("items") : []
+                var regionOpts: Json[] = []
+                for r in regions {
+                    cloud := r.text("cloud")
+                    rName := r.text("region_name")
+                    disp := r.text("display_name")
+                    var locParts: string[] = []
+                    if cloud != "" { locParts.push(cloud) }
+                    if disp != "" { locParts.push(disp) }
+                    regionOpts.push(Json {
+                        id: cloud + ":" + rName,
+                        label: rName != "" ? rName : r.text("id"),
+                        location: join(locParts, " ")
+                    })
+                }
+                var fields: Json[] = [
+                    Json { key: "name", label: "Name", kind: "text", required: true }
+                ]
+                if parentId == "" {
+                    eRes := loadEnvironments()
+                    envs := eRes.flag("ok") ? eRes.rows("items") : []
+                    var envOpts: Json[] = []
+                    for e in envs {
+                        eid := e.text("id")
+                        envOpts.push(Json { id: eid, label: e.text("display_name") != "" ? e.text("display_name") : eid })
+                    }
+                    var ef = Json {
+                        key: "environmentId",
+                        label: "Environment",
+                        kind: "select",
+                        required: true,
+                        options: envOpts
+                    }
+                    if envs.length > 0 && envs[0].text("id") != "" {
+                        ef = ef.set("defaultValue", jsonValue(envs[0].text("id")))
+                    }
+                    fields.push(ef)
+                }
+                fields.push(Json {
+                    key: "region",
+                    label: "Region",
+                    kind: "region-picker",
+                    required: true,
+                    regions: regionOpts
+                })
+                var cfuOpts: Json[] = []
+                for v in ["5", "10", "20", "30", "40", "50"] {
+                    cfuOpts.push(Json { id: v, label: v })
+                }
+                fields.push(Json {
+                    key: "maxCfu",
+                    label: "Max CFUs",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "10",
+                    options: cfuOpts,
+                    description: "The pool scales up to this many CFUs and bills per CFU-minute used."
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "service-account" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Name",
+                            kind: "text",
+                            required: true,
+                            description: "Unique in the organization; cannot be changed later."
+                        },
+                        Json { key: "description", label: "Description", kind: "text", required: false }
+                    ]
+                })
+            }
+
+            if typeId == "kafka-cluster" {
+                var sizes: Json[] = []
+                var n = 1
+                for n <= maxCatalogCku() {
+                    unit := n == 1 ? "" : "s"
+                    sizes.push(Json {
+                        id: "" + n,
+                        label: "" + n + " CKU" + unit,
+                        vcpus: n,
+                        memoryMb: n * 1024
+                    })
+                    n = n + 1
+                }
+                return ClientReply.Ok(Json {
+                    fields: [Json { key: "cku", label: "CKUs", kind: "size-picker", required: true, sizes }]
+                })
+            }
+
+            return ClientReply.Err("Confluent Cloud plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        getCreateSizePricing: (typeId: string, request: Json) => {
+            regionId := request.text("regionId")
+            if typeId != "kafka-cluster" || regionId == "" { return ClientReply.Ok(Json {}) }
+            rRes := loadCkuRates()
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+            hourlyVal := rRes.get("rates").get(regionId)
+            if hourlyVal.kind() != "number" || hourlyVal.asNum() <= 0 { return ClientReply.Ok(Json {}) }
+            hourly := hourlyVal.asNum()
+            multiZone := endsWith(toUpper(regionId), "/MULTI_ZONE")
+            var out = Json {}
+            for s in request.rows("sizes") {
+                sid := s.text("id")
+                n := parseNumber(sid)
+                if !finite(n) || floor(n) != n || n < 1 || (multiZone && n < 2) { continue }
+                monthly := round(hourly * hoursPerMonth() * n * 100) / 100
+                out = out.set(sid, jsonValue(monthly))
+            }
+            return ClientReply.Ok(out)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+
+            name := trim(fields.text("name"))
+            if name == "" { return ClientReply.Err("Name is required.", 0) }
+
+            if typeId == "environment" {
+                pkg := fields.text("streamGovernance") != "" ? fields.text("streamGovernance") : "ESSENTIALS"
+                res := ccPost(ctx, httpService, "/org/v2/environments", Json {}, Json {
+                    display_name: name,
+                    stream_governance_config: Json { "package": pkg }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                cache.remove("envs")
+                return ClientReply.Ok(mapEnvironment(accountId, res.get("body")))
+            }
+
+            if typeId == "flink-compute-pool" {
+                var env = trim(fields.text("environmentId"))
+                if env == "" && parentId != "" {
+                    pParts := routeOf(parentId)
+                    if pParts.length > 0 { env = pParts[0] }
+                }
+                if env == "" { return ClientReply.Err("Pick an environment.", 0) }
+                rParts := split(fields.text("region"), ":")
+                cloud := rParts.length > 0 ? rParts[0] : ""
+                region := rParts.length > 1 ? rParts[1] : ""
+                if cloud == "" || region == "" { return ClientReply.Err("Pick a region.", 0) }
+                maxRes := parsePositiveInt(fields.text("maxCfu"), "Max CFUs")
+                if !maxRes.flag("ok") { return ClientReply.Err(maxRes.text("error"), 0) }
+                res := ccPost(ctx, httpService, "/fcpm/v2/compute-pools", Json {}, Json {
+                    spec: Json {
+                        display_name: name,
+                        cloud,
+                        region,
+                        max_cfu: maxRes.num("value"),
+                        environment: Json { id: env }
+                    }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapComputePool(accountId, res.get("body")))
+            }
+
+            if typeId == "service-account" {
+                var body = Json { display_name: name }
+                if fields.text("description") != "" {
+                    body = body.set("description", jsonValue(fields.text("description")))
+                }
+                res := ccPost(ctx, httpService, "/iam/v2/service-accounts", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapServiceAccount(accountId, res.get("body")))
+            }
+
+            return ClientReply.Err("Confluent Cloud plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            scoped := envScoped(resourceId)
+            env := scoped.text("env")
+            id := scoped.text("id")
+            parts := routeOf(resourceId)
+            firstPart := parts.length > 0 ? parts[0] : ""
+
+            if typeId == "environment" {
+                var body = Json {}
+                if fields.get("name").exists() {
+                    body = body.set("display_name", jsonValue(trim(fields.text("name"))))
+                }
+                if fields.text("streamGovernance") != "" {
+                    body = body.set("stream_governance_config", Json { "package": fields.text("streamGovernance") })
+                }
+                res := ccPatch(ctx, httpService, "/org/v2/environments/" + pathEncode(firstPart), Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                cache.remove("envs")
+                return ClientReply.Ok(mapEnvironment(accountId, res.get("body")))
+            }
+
+            if typeId == "kafka-cluster" {
+                res := updateCluster(resourceId, accountId, fields)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("resource"))
+            }
+
+            if typeId == "flink-compute-pool" {
+                var spec = Json { environment: Json { id: env } }
+                if fields.get("name").exists() {
+                    spec = spec.set("display_name", jsonValue(trim(fields.text("name"))))
+                }
+                if fields.get("maxCfu").exists() {
+                    maxRes := parsePositiveInt(fields.text("maxCfu"), "Max CFUs")
+                    if !maxRes.flag("ok") { return ClientReply.Err(maxRes.text("error"), 0) }
+                    spec = spec.set("max_cfu", jsonValue(maxRes.num("value")))
+                }
+                res := ccPatch(ctx, httpService, "/fcpm/v2/compute-pools/" + pathEncode(id), Json {}, Json { spec })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapComputePool(accountId, res.get("body")))
+            }
+
+            if typeId == "service-account" {
+                res := ccPatch(ctx, httpService, "/iam/v2/service-accounts/" + pathEncode(firstPart), Json {}, Json {
+                    description: fields.text("description")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapServiceAccount(accountId, res.get("body")))
+            }
+
+            if typeId == "api-key" {
+                var spec = Json {}
+                if fields.get("name").exists() { spec = spec.set("display_name", jsonValue(fields.text("name"))) }
+                if fields.get("description").exists() { spec = spec.set("description", jsonValue(fields.text("description"))) }
+                res := ccPatch(ctx, httpService, "/iam/v2/api-keys/" + pathEncode(firstPart), Json {}, Json { spec })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                refreshed := getSingle("api-key", resourceId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+                return ClientReply.Ok(refreshed.get("resource"))
+            }
+
+            return ClientReply.Err("Confluent Cloud plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            scoped := envScoped(resourceId)
+            env := scoped.text("env")
+            id := scoped.text("id")
+            parts := routeOf(resourceId)
+            firstPart := parts.length > 0 ? parts[0] : ""
+
+            if typeId == "environment" {
+                res := ccDelete(ctx, httpService, "/org/v2/environments/" + pathEncode(firstPart), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                cache.remove("envs")
+                return ClientReply.Void
+            }
+            if typeId == "kafka-cluster" {
+                res := ccDelete(ctx, httpService, "/cmk/v2/clusters/" + pathEncode(id), Json { environment: env })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                cache.remove("clusters")
+                return ClientReply.Void
+            }
+            if typeId == "connector" {
+                r := connectorRoute(resourceId)
+                path := "/connect/v1/environments/" + pathEncode(r.text("env")) + "/clusters/" + pathEncode(r.text("cluster")) + "/connectors/" + pathEncode(r.text("name"))
+                res := ccDelete(ctx, httpService, path, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "flink-compute-pool" {
+                res := ccDelete(ctx, httpService, "/fcpm/v2/compute-pools/" + pathEncode(id), Json { environment: env })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "ksqldb-cluster" {
+                res := ccDelete(ctx, httpService, "/ksqldbcm/v2/clusters/" + pathEncode(id), Json { environment: env })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "service-account" {
+                res := ccDelete(ctx, httpService, "/iam/v2/service-accounts/" + pathEncode(firstPart), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "api-key" {
+                res := ccDelete(ctx, httpService, "/iam/v2/api-keys/" + pathEncode(firstPart), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Confluent Cloud plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId")
+            resourceId := resource.text("id")
+
+            if typeId == "connector" && includes(["pause", "resume", "restart"], actionId) {
+                r := connectorRoute(resourceId)
+                base := "/connect/v1/environments/" + pathEncode(r.text("env")) + "/clusters/" + pathEncode(r.text("cluster")) + "/connectors/" + pathEncode(r.text("name"))
+                var res = Json {}
+                if actionId == "pause" {
+                    res = ccPut(ctx, httpService, base + "/pause", Json {}, jsonValue(null))
+                } else if actionId == "resume" {
+                    res = ccPut(ctx, httpService, base + "/resume", Json {}, jsonValue(null))
+                } else {
+                    res = ccPost(ctx, httpService, base + "/restart", Json {}, jsonValue(null))
+                }
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Confluent Cloud plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            rtId := opts.text("resourceTypeId")
+            resourceId := opts.text("resourceId")
+            accountId := opts.text("accountId")
+            res := getSingle(rtId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            f := res.get("resource").get("fields")
+
+            fmtVal := (v: Json) => {
+                if !v.present() || v.kind() == "null" { return "—" }
+                if v.kind() == "number" { return numberText(v.asNum(), "en-US", "", -1, -1) }
+                n := parseNumber(v.asText())
+                return finite(n) ? numberText(n, "en-US", "", -1, -1) : "—"
+            }
+
+            if rtId == "kafka-cluster" {
+                isDed := f.text("clusterType") == "Dedicated"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: isDed ? "CKUs" : "Max eCKUs", value: fmtVal(isDed ? f.get("cku") : f.get("maxEcku")) },
+                    Json { label: "Topics", value: fmtVal(f.get("topics")) },
+                    Json { label: "Partitions", value: fmtVal(f.get("partitions")) }
+                ]))
+            }
+            if rtId == "connector" {
+                st := f.text("state")
+                variant := st == "RUNNING" ? "status-healthy" :
+                    (st == "FAILED" ? "status-error" :
+                        (st == "DEGRADED" ? "status-degraded" : "default"))
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "State", value: st != "" ? st : "—", variant },
+                    Json { label: "Tasks", value: fmtVal(f.get("tasks")) }
+                ]))
+            }
+            if rtId == "flink-compute-pool" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Current CFUs", value: fmtVal(f.get("currentCfu")) },
+                    Json { label: "Max CFUs", value: fmtVal(f.get("maxCfu")) }
+                ]))
+            }
+            if rtId == "ksqldb-cluster" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "CSUs", value: fmtVal(f.get("csu")) }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            rtId := opts.text("resourceTypeId")
+            resourceId := opts.text("resourceId")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ?
+                opts.get("timeRange") :
+                (opts.get("startMs").kind() == "number" || opts.get("endMs").kind() == "number" ? opts : jsonValue(null))
+
+            r := rangeOrDefault(timeRange, now())
+            id := envScoped(resourceId).text("id")
+
+            if rtId == "kafka-cluster" {
+                gRes := getSingle("kafka-cluster", resourceId, accountId)
+                cType := gRes.flag("ok") ? gRes.get("resource").get("fields").text("clusterType") : ""
+                return ClientReply.Ok(jsonValue(seriesFor(ctx, httpService, "resource.kafka.id", id, clusterSeriesSpecs(cType), r)))
+            }
+            if rtId == "connector" {
+                gRes := getSingle("connector", resourceId, accountId)
+                connId := gRes.flag("ok") ? gRes.get("resource").get("fields").text("connectorId") : ""
+                if connId == "" { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Ok(jsonValue(seriesFor(ctx, httpService, "resource.connector.id", connId, connectorSeriesSpecs(), r)))
+            }
+            if rtId == "flink-compute-pool" {
+                return ClientReply.Ok(jsonValue(seriesFor(ctx, httpService, "resource.compute_pool.id", id, computePoolSeriesSpecs(), r)))
+            }
+            if rtId == "ksqldb-cluster" {
+                return ClientReply.Ok(jsonValue(seriesFor(ctx, httpService, "resource.ksql.id", id, ksqlSeriesSpecs(), r)))
+            }
+            if rtId == "schema-registry" {
+                return ClientReply.Ok(jsonValue(seriesFor(ctx, httpService, "resource.schema_registry.id", id, schemaRegistrySeriesSpecs(), r)))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchCostData: (opts: Json) => {
+            rangeVal := opts.get("dateRange").kind() == "object" ? opts.get("dateRange") : opts
+            ctxRes := buildCostContext()
+            if !ctxRes.flag("ok") && ctxRes.flag("incompleteList") {
+                return ClientReply.Err(ctxRes.text("error"), 0)
+            }
+            costCtx := ctxRes.flag("ok") ? ctxRes.get("context") : jsonValue(null)
+            res := fetchConfluentCostData(ctx, httpService, rangeVal, costCtx)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+
+        verifyCredentials: () => {
+            return ClientReply.Ok(verifyConfluentCredentials(ctx, httpService))
+        },
+
+        renderDetail: (resource: Json) => {
+            return ClientReply.Ok(renderConfluentDetail(resource, resourceTypes))
+        },
+
+        renderSidebarItem: (resource: Json) => renderConfluentSidebar(resource),
+
+        capabilities
+    }
+}

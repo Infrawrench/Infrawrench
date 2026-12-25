@@ -1,0 +1,219 @@
+// Versions whose provider has stopped, or is about to stop, supporting them
+// for free. The dates and prices are the provider's own declarations.
+import { Dict, dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { finite, floor, max, round, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { len, startsWith, substring, toLower, trim } from "std/str"
+import { Item, identity, orNull } from "./inventory"
+import { dayMillis, dayOf, dayPlus } from "./ranges"
+
+const DAY = 86400000
+
+func textOf(value: Json) string {
+    return value.kind() == "string" || value.kind() == "number" ? trim(value.asText()) : ""
+}
+
+func bare(version: string) string {
+    low := toLower(trim(version))
+    return testPattern("^v\\d", "", low) ? substring(low, 1, len(low)) : low
+}
+
+// "1.2" covers "1.2.7" but not "1.20".
+export func versionMatches(stored: string, prefix: string) bool {
+    s := bare(stored)
+    p := bare(prefix)
+    if p == "" || !startsWith(s, p) { return false }
+    next := substring(s, len(p), len(p) + 1)
+    return next == "" || !testPattern("[0-9a-z]", "", next)
+}
+
+func lowered(items: Json[]) string[] {
+    var out: string[] = []
+    for item in items { out.push(toLower(item.asText())) }
+    return out
+}
+
+export func releaseOf(declared: Json, fields: Json) Json {
+    version := textOf(fields.get(declared.text("versionFieldKey")))
+    if version == "" { return Json {} }
+    engine := declared.text("engineFieldKey") != "" ? textOf(fields.get(declared.text("engineFieldKey"))) : ""
+    for release in declared.rows("releases") {
+        if release.get("engines").present() && !(engine != "" && includes(lowered(release.rows("engines")), toLower(engine))) { continue }
+        for prefix in release.rows("versions") { if versionMatches(version, prefix.asText()) { return release } }
+    }
+    return Json {}
+}
+
+func chargedByPolicy(declared: Json, fields: Json) bool {
+    for condition in declared.rows("chargedWhen") {
+        held := toLower(textOf(fields.get(condition.text("fieldKey"))))
+        if condition.get("in").present() {
+            if held == "" || !includes(lowered(condition.rows("in")), held) { return false }
+        } else if condition.get("notIn").present() {
+            if held != "" && includes(lowered(condition.rows("notIn")), held) { return false }
+        }
+    }
+    return true
+}
+
+func cents(value: number) number { return round(value * 100) / 100 }
+
+func quantityOf(declared: Json, fields: Json) number {
+    key := declared.text("quantityFieldKey")
+    if key == "" { return 1 }
+    raw := fields.get(key)
+    n := raw.kind() == "number" ? raw.asNum() : raw.kind() == "string" ? parseNumber(raw.asText()) : -1
+    return finite(n) && n > 0 ? n : -1
+}
+
+func money(value: number) Json { return value < 0 ? jsonValue(null) : jsonValue(value) }
+
+func monthly(tier: Json, quantity: number) number {
+    return tier.get("rate").exists() && quantity > 0 ? cents(tier.num("rate") * quantity * 730) : -1
+}
+
+func finding(item: Item, now: number, leadDays: number) Json {
+    declared := item.declared.get("extendedSupport")
+    release := releaseOf(declared, item.fields)
+    if !release.present() || release.text("id") == "" { return Json {} }
+    startsOn := dayPlus(release.text("standardSupportEnds"), 1)
+    start := dayMillis(startsOn)
+    ends := release.text("extendedSupportEnds")
+    end := ends != "" ? dayMillis(dayPlus(ends, 1)) : -1
+    daysLeft := floor((start - now) / DAY)
+    byPolicy := chargedByPolicy(declared, item.fields)
+    surcharge := release.get("surcharge")
+    charged := surcharge.present() && byPolicy
+    if now < start && daysLeft > leadDays { return Json {} }
+    status := now < start ? "upcoming" : end >= 0 && now >= end ? "end-of-life" : charged ? "surcharged" : "unsupported"
+    quantity := charged ? quantityOf(declared, item.fields) : -1
+    today := dayOf(max(now, start))
+    var tiers: Json[] = []
+    if charged { tiers = surcharge.rows("tiers") }
+    var at = -1
+    for i, tier := range tiers { if tier.text("from") <= today { at = i } }
+    if at < 0 && tiers.length > 0 && status == "upcoming" { at = 0 }
+    tier := at >= 0 ? tiers[at] : Json {}
+    each := at >= 0 ? monthly(tier, quantity) : -1
+    var next = jsonValue(null)
+    if at + 1 < tiers.length { next = Json { from: tiers[at + 1].text("from"), label: tiers[at + 1].text("label"), monthlySurcharge: money(monthly(tiers[at + 1], quantity)) } }
+    aside := byPolicy ? "" : declared.text("notChargedNote")
+    note := release.text("note") + (release.text("note") != "" && aside != "" ? " " : "") + aside
+    var none: Json[] = []
+    return identity(item).merge(Json {
+        region: orNull(textOf(item.fields.get(declared.text("regionFieldKey")))),
+        releaseId: release.text("id"),
+        product: release.text("product"),
+        engine: orNull(textOf(item.fields.get(declared.text("engineFieldKey")))),
+        currentVersion: textOf(item.fields.get(declared.text("versionFieldKey"))),
+        targetVersion: release.get("targetVersion"),
+        status,
+        standardSupportEnds: release.text("standardSupportEnds"),
+        surchargeStartsOn: startsOn,
+        daysUntilSurcharge: daysLeft,
+        extendedSupportEnds: orNull(ends),
+        daysUntilForcedUpgrade: end >= 0 ? jsonValue(floor((end - now) / DAY)) : jsonValue(null),
+        charged,
+        quantity: money(quantity),
+        unit: orNull(charged ? surcharge.text("unit") : ""),
+        currency: orNull(charged ? surcharge.text("currency") : ""),
+        tierLabel: orNull(tier.text("label")),
+        monthlySurcharge: money(each),
+        listMonthlySurcharge: money(each),
+        costBasis: each >= 0 ? "list-price" : "unpriced",
+        billedLineItems: jsonValue(none),
+        nextTier: next,
+        priceNote: orNull(charged ? surcharge.text("priceNote") : ""),
+        pricingUrl: orNull(surcharge.text("pricingUrl")),
+        upgradeUrl: release.get("upgradeUrl"),
+        note: orNull(note)
+    })
+}
+
+func rank(status: string) number {
+    return status == "end-of-life" ? 0 : status == "surcharged" ? 1 : status == "unsupported" ? 2 : 3
+}
+
+func sortCost(f: Json) number { return f.get("monthlySurcharge").present() ? f.num("monthlySurcharge") : -1 }
+
+func totals(findings: Json[], statuses: string[]) Json {
+    sums := dict<number>()
+    for f in findings {
+        if !includes(statuses, f.text("status")) || !f.get("monthlySurcharge").present() || f.text("currency") == "" { continue }
+        sums.put(f.text("currency"), sums.getOr(f.text("currency"), 0) + f.num("monthlySurcharge"))
+    }
+    var out: Json[] = []
+    for c in sums.keys() { out.push(Json { currency: c, monthly: cents(sums.getOr(c, 0)) }) }
+    return jsonValue(sorted(out, (a: Json, b: Json) => a.num("monthly") != b.num("monthly") ? b.num("monthly") - a.num("monthly") : compareLabels(a.text("currency"), b.text("currency"))))
+}
+
+export func supportFindings(items: Item[], now: number, leadDays: number) Json {
+    var found: Json[] = []
+    for item in items {
+        if !item.connected || item.fields.kind() != "object" || !item.declared.get("extendedSupport").present() { continue }
+        f := finding(item, now, leadDays)
+        if f.text("status") != "" { found.push(f) }
+    }
+    return supportSummary(found, leadDays, isoFromMillis(now))
+}
+
+// Worst first, with what they cost together.
+export func supportSummary(found: Json[], leadDays: number, generatedAt: string) Json {
+    list := sorted(found, (a: Json, b: Json) => {
+        if rank(a.text("status")) != rank(b.text("status")) { return rank(a.text("status")) - rank(b.text("status")) }
+        if sortCost(a) != sortCost(b) { return sortCost(b) - sortCost(a) }
+        if a.num("daysUntilSurcharge") != b.num("daysUntilSurcharge") { return a.num("daysUntilSurcharge") - b.num("daysUntilSurcharge") }
+        named := compareLabels(a.text("displayName"), b.text("displayName"))
+        return named != 0 ? named : compareLabels(a.text("resourceId"), b.text("resourceId"))
+    })
+    var counts = Json { surcharged: 0, unsupported: 0, upcoming: 0 }
+    counts = counts.set("end-of-life", jsonValue(0))
+    for f in list { counts = counts.set(f.text("status"), jsonValue(counts.num(f.text("status")) + 1)) }
+    return Json {
+        findings: jsonValue(list),
+        totalCount: list.length,
+        counts,
+        currentMonthly: totals(list, ["surcharged", "end-of-life"]),
+        upcomingMonthly: totals(list, ["upcoming"]),
+        leadDays,
+        generatedAt
+    }
+}
+
+export struct Deadline {
+    due: number
+    label: string
+}
+
+// The next date that matters for one resource, for the list of deadlines.
+export func supportDeadline(item: Item, now: number) Deadline {
+    none := Deadline { due: -1, label: "" }
+    declared := item.declared.get("extendedSupport")
+    if !declared.present() { return none }
+    release := releaseOf(declared, item.fields)
+    if release.text("id") == "" { return none }
+    what := release.text("product") + " " + textOf(item.fields.get(declared.text("versionFieldKey")))
+    start := dayMillis(dayPlus(release.text("standardSupportEnds"), 1))
+    if now < start {
+        charged := release.get("surcharge").present() && chargedByPolicy(declared, item.fields)
+        return Deadline { due: start, label: what + (charged ? ": extended support surcharge starts" : ": standard support ends") }
+    }
+    ends := release.text("extendedSupportEnds")
+    return ends == "" ? none : Deadline { due: dayMillis(dayPlus(ends, 1)), label: what + ": extended support ends (forced upgrade)" }
+}
+
+[cfg(test)]
+mod tests {
+    import { versionMatches } from "./support_ends"
+    import { assert } from "std/testing"
+
+    [test]
+    func a_version_matches_whole_parts_only() {
+        assert(versionMatches("v1.29.4", "1.29"), "patch release")
+        assert(versionMatches("8.0", "8.0"), "exact")
+        assert(!versionMatches("1.290", "1.29"), "a longer number is another version")
+    }
+}

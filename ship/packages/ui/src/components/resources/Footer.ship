@@ -1,0 +1,69 @@
+import { jsonField, jsonSet, jsonSubArray, jsonQuote, readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { setText } from "../services/form"
+import { orgRequest } from "../organization"
+import { resourceIdentity } from "./actions"
+import { askResource, localTarget } from "./tabs/ask"
+
+export func resourceEndpoint(target: string) string {
+    return "/resources/" + encodeUrlComponent(jsonField(target,"pluginId")) + "/" + encodeUrlComponent(jsonField(target,"resourceTypeId"))
+}
+
+// An answer as the server words it.
+func locally(target: string, ability: string, body: Json) string {
+    said := askResource(localTarget(readJson(target)), ability, body)
+    return said.problem != "" ? Json { "error": said.problem }.encode() : said.value.kind() == "object" ? said.value.encode() : "{\"ok\":true}"
+}
+
+export func removeResource(org: string, token: string, target: string) string {
+    if org == "" { return locally(target,"delete",Json {}) }
+    parent := jsonField(target,"parentResourceId")
+    url := resourceEndpoint(target) + "?resourceId=" + encodeUrlComponent(jsonField(target,"resourceId")) + "&accountId=" + encodeUrlComponent(jsonField(target,"accountId"))
+    return orgRequest(org,token,"DELETE",url + (parent == "" ? "" : "&parentResourceId=" + encodeUrlComponent(parent)),"")
+}
+
+export func exportCredential(org: string, token: string, target: string, format: string) string {
+    if org == "" { return locally(target,"credential",Json { formatId: format }) }
+    var body = setText(setText(setText("{}","resourceId",jsonField(target,"resourceId")),"accountId",jsonField(target,"accountId")),"formatId",format)
+    parent := jsonField(target,"parentResourceId")
+    if parent != "" { body = setText(body,"parentResourceId",parent) }
+    return orgRequest(org,token,"POST",resourceEndpoint(target) + "/export-credential",body)
+}
+
+export func editTarget(target: string, fields: string[], values: string) string {
+    var editable = "["
+    var initial = "{"
+    for field in fields {
+        kind := jsonField(field,"kind")
+        if jsonField(field,"editable") == "false" || kind == "association" || kind == "secret" { continue }
+        key := jsonField(field,"key")
+        if key == "" { continue }
+        if editable != "[" { editable = editable + "," }
+        editable = editable + field
+        if kind != "password" {
+            if initial != "{" { initial = initial + "," }
+            initial = initial + jsonQuote(key) + ":" + jsonQuote(jsonField(values,key))
+        }
+    }
+    return jsonSet(jsonSet(target,"schema",editable + "]"),"values",initial + "}")
+}
+
+export func ResourceFooter(view: string, path: string, modal: (kind: string, data: string) => void) {
+    label := jsonField(view,"resourceTypeLabel")
+    name := jsonField(view,"resourceDisplayName")
+    target := setText(setText("{" + resourceIdentity(path,view) + "}","typeName",label),"name",name)
+    edit := jsonField(view,"canEdit") == "true"
+    remove := jsonField(view,"canDelete") == "true"
+    formats := jsonSubArray(view,"credentialFormats")
+    terraform := jsonField(view,"supportsTerraformExport") == "true"
+    normal := "text-xs text-on-surface-faint hover:text-on-surface-secondary px-2 py-1 rounded hover:bg-surface-overlay"
+    if !edit && !remove && formats.length == 0 && !terraform { return <div /> }
+    return (
+        <div class="shrink-0 px-4 py-2 border-t border-border flex items-center justify-end gap-3">
+            {terraform ? (<button class={normal} onClick={() => { modal("terraform-export",target) }}>Export to Terraform…</button>) : null}
+            {formats.length > 0 ? (<button class={normal} onClick={() => { modal("resource-credentials",jsonSet(target,"formats",jsonField(view,"credentialFormats"))) }}>Get credentials…</button>) : null}
+            {edit ? (<button class={normal} onClick={() => { modal("resource-edit",editTarget(target,jsonSubArray(view,"editableFields"),jsonField(view,"resourceFields"))) }}>{"Edit " + label + "…"}</button>) : null}
+            {remove ? (<button class="text-xs text-on-surface-faint hover:text-danger px-2 py-1 rounded hover:bg-danger/10" onClick={() => { modal("resource-delete",target) }}>{"Delete " + label + "…"}</button>) : null}
+        </div>
+    )
+}

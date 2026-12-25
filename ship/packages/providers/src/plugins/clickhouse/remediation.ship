@@ -1,0 +1,62 @@
+import { split, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { shellQuote, remediationField } from "@infrawrench/ship-plugin-base"
+
+func orgBase() string {
+    return "https://api.clickhouse.cloud/v1/organizations/$CLICKHOUSE_ORG_ID"
+}
+
+func placeholders() Json[] {
+    return [
+        Json { name: "CLICKHOUSE_ORG_ID", description: "The ClickHouse Cloud organization id" },
+        Json { name: "CLICKHOUSE_KEY_ID", description: "A ClickHouse Cloud API key id" },
+        Json { name: "CLICKHOUSE_KEY_SECRET", description: "The secret for that API key" }
+    ]
+}
+
+func stateCommand(url: string, cmd: string, description: string) Json {
+    payload := (Json { command: cmd }).encode()
+    return Json {
+        tool: "curl",
+        command: "curl -sS -X PATCH \"" + url + "\" -u \"$CLICKHOUSE_KEY_ID:$CLICKHOUSE_KEY_SECRET\" -H 'Content-Type: application/json' -d " + shellQuote(payload),
+        description,
+        destructive: false,
+        placeholders: placeholders()
+    }
+}
+
+export func clickhouseRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if rtId == "ch-service" {
+        fromField := remediationField(fields, "serviceId")
+        service := fromField != "" ? fromField : trim(resource.text("externalId"))
+        if service == "" { return [] }
+        url := orgBase() + "/services/" + encodeUrlComponent(service) + "/state"
+        return [
+            stateCommand(url, "stop", "Stop the service; compute stops billing while storage and backups keep billing."),
+            stateCommand(url, "start", "Start the service again.")
+        ]
+    }
+
+    if rtId == "ch-clickpipe" {
+        extParts := split(resource.text("externalId"), "/")
+        idService := extParts.length > 0 ? extParts[0] : ""
+        idPipe := extParts.length > 1 ? extParts[1] : ""
+        fService := remediationField(fields, "serviceId")
+        fPipe := remediationField(fields, "clickPipeId")
+        service := fService != "" ? fService : idService
+        pipe := fPipe != "" ? fPipe : idPipe
+        if service == "" || pipe == "" { return [] }
+        url := orgBase() + "/services/" + encodeUrlComponent(service) + "/clickpipes/" + encodeUrlComponent(pipe) + "/state"
+        return [
+            stateCommand(url, "stop", "Stop the ClickPipe so it stops ingesting and billing compute."),
+            stateCommand(url, "start", "Start the ClickPipe again.")
+        ]
+    }
+
+    return []
+}

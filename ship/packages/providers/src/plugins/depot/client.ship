@@ -1,0 +1,1405 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, indexOf, substring, len } from "std/str"
+import { floor, round, finite, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import {
+    externalIdOf,
+    joinSubtitle,
+    reportUnreadListPart
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    rpcListProjects,
+    rpcGetProject,
+    rpcCreateProject,
+    rpcUpdateProject,
+    rpcDeleteProject,
+    rpcResetProject,
+    rpcListTrustPolicies,
+    rpcAddTrustPolicy,
+    rpcRemoveTrustPolicy,
+    rpcListTokens,
+    rpcCreateToken,
+    rpcUpdateToken,
+    rpcDeleteToken,
+    rpcListBuilds,
+    rpcGetBuild,
+    rpcListImages,
+    rpcDeleteImage,
+    rpcListProjectUsage,
+    connectCall,
+    getUsage,
+    isPermissionDenied,
+    listAllPages,
+    neverStop
+} from "./api"
+import { fetchDepotCostData, normalizeUsage } from "./cost_data"
+import {
+    depotRegions,
+    hardwareOptions,
+    hardwareFromWire,
+    hardwareLabel,
+    hardwareToWire
+} from "./hardware"
+import { depotMetricsCapability, fetchProjectMetrics, fetchRepoMetrics } from "./metrics"
+import { fetchDepotQuotas } from "./quotas"
+import { cycleBounds, resolveRates } from "./rates"
+
+func pluginId() string { return "depot" }
+func projectType() string { return "depot-project" }
+func buildType() string { return "depot-build" }
+func tokenType() string { return "depot-token" }
+func trustPolicyType() string { return "depot-trust-policy" }
+func imageType() string { return "depot-registry-image" }
+func actionsRepoType() string { return "depot-actions-repo" }
+
+func dayMs() number { return 86400000 }
+func recentBuilds() number { return 25 }
+func maxPageSize() number { return 250 }
+func maxProjectPages() number { return 400 }
+func maxChildPages() number { return 40 }
+func imagePageSize() number { return 100 }
+func maxImagePages() number { return 100 }
+func usagePageSize() number { return 100 }
+func maxUsagePages() number { return 1000 }
+func resetCacheAction() string { return "reset-cache" }
+func dashboardUrl() string { return "https://depot.dev/orgs/_/projects" }
+func actionsStashKey() string { return "__actions__" }
+
+func trustProviders() Json[] {
+    return [
+        Json { id: "github", label: "GitHub Actions" },
+        Json { id: "circleci", label: "CircleCI" },
+        Json { id: "buildkite", label: "Buildkite" },
+        Json { id: "gitlab", label: "GitLab CI" }
+    ]
+}
+
+func trustProviderLabel(providerId: string) string {
+    for p in trustProviders() {
+        if p.text("id") == providerId { return p.text("label") }
+    }
+    return providerId
+}
+
+func mapBuildStatusCode(wireStatus: string) string {
+    if wireStatus == "STATUS_RUNNING" { return "running" }
+    if wireStatus == "STATUS_SUCCESS" { return "success" }
+    if wireStatus == "STATUS_FAILED" { return "failed" }
+    if wireStatus == "STATUS_ERROR" { return "error" }
+    if wireStatus == "STATUS_CANCELED" { return "canceled" }
+    return "unknown"
+}
+
+func buildStatusDot(st: string) string {
+    if st == "success" { return "healthy" }
+    if st == "running" { return "provisioning" }
+    if st == "failed" || st == "error" { return "error" }
+    if st == "canceled" { return "degraded" }
+    return "unknown"
+}
+
+func childId(projectId: string, id: string) string {
+    return projectId + "/" + id
+}
+
+func splitChildId(extId: string) Json {
+    slash := indexOf(extId, "/")
+    if slash < 0 { return Json { projectId: "", id: extId } }
+    return Json {
+        projectId: substring(extId, 0, slash),
+        id: substring(extId, slash + 1, len(extId))
+    }
+}
+
+func round1(n: number) number {
+    if !finite(n) { return 0 }
+    s := fixed(n, 1)
+    if s == "" { return round(n * 10) / 10 }
+    p := parseNumber(s)
+    return finite(p) ? p : round(n * 10) / 10
+}
+
+func formatDuration(seconds: number) string {
+    if !finite(seconds) || seconds <= 0 { return "0s" }
+    m := floor(seconds / 60)
+    s := round(seconds % 60)
+    if m >= 60 { return "" + floor(m / 60) + "h " + (m % 60) + "m" }
+    return m > 0 ? "" + m + "m " + s + "s" : "" + s + "s"
+}
+
+func formatGb(bytes: number) string {
+    if !finite(bytes) || bytes <= 0 { return "0 MB" }
+    mb := bytes / 1000000
+    if mb >= 1000 { return fixed(mb / 1000, 2) + " GB" }
+    return fixed(mb, 1) + " MB"
+}
+
+func trustSubject(policy: Json) Json {
+    gh := policy.get("github")
+    if gh.kind() == "object" {
+        return Json {
+            provider: "github",
+            subject: gh.text("repositoryOwner") + "/" + gh.text("repository")
+        }
+    }
+    cc := policy.get("circleci")
+    if cc.kind() == "object" {
+        return Json {
+            provider: "circleci",
+            subject: "org " + cc.text("organizationUuid") + ", project " + cc.text("projectUuid")
+        }
+    }
+    bk := policy.get("buildkite")
+    if bk.kind() == "object" {
+        return Json {
+            provider: "buildkite",
+            subject: bk.text("organizationSlug") + "/" + bk.text("pipelineSlug")
+        }
+    }
+    gl := policy.get("gitlab")
+    if gl.kind() == "object" {
+        return Json {
+            provider: "gitlab",
+            subject: gl.text("namespaceId") + "/" + gl.text("projectId")
+        }
+    }
+    return Json { provider: "unknown", subject: "" }
+}
+
+func kvEntry(key: string, val: Json, copyable: bool) Json {
+    return Json { key, value: val, copyable }
+}
+
+func kvTextEntry(key: string, text: string, copyable: bool) Json {
+    return Json { key, value: text, copyable }
+}
+
+func buildKvItems(entries: Json[]) Json[] {
+    var items: Json[] = []
+    for entry in entries {
+        val := entry.get("value")
+        if !val.present() { continue }
+        text := val.asText()
+        if text == "" { continue }
+        var item = Json { key: entry.text("key"), value: text }
+        if entry.flag("copyable") { item = item.set("copyable", jsonValue(true)) }
+        items.push(item)
+    }
+    return items
+}
+
+func makeInstance(
+    typeId: string,
+    extId: string,
+    accountId: string,
+    displayName: string,
+    fields: Json,
+    resolvedOutputs: Json,
+    createdAt: string,
+    parentProjectId: string
+) Json {
+    at := createdAt != "" ? createdAt : isoFromMillis(now())
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + extId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs,
+        secretStates: [],
+        externalId: extId,
+        createdAt: at,
+        updatedAt: at
+    }
+    if parentProjectId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + projectType() + ":" + parentProjectId))
+    }
+    return inst
+}
+
+func mapProject(p: Json, accountId: string, usage: Json) Json {
+    id := p.text("projectId")
+    name := p.text("name") != "" ? p.text("name") : id
+    cachePolicy := p.get("cachePolicy")
+    var fields = Json {
+        projectId: id,
+        name,
+        regionId: p.text("regionId"),
+        hardware: hardwareFromWire(p.text("hardware")),
+        cacheKeepGb: cachePolicy.kind() == "object" ? cachePolicy.num("keepGb") : 0,
+        cacheKeepDays: cachePolicy.kind() == "object" ? cachePolicy.num("keepDays") : 0,
+        organizationId: p.text("organizationId"),
+        createdAt: p.text("createdAt")
+    }
+    if usage.kind() == "object" {
+        fields = fields.set("builds30d", jsonValue(usage.num("buildCount")))
+            .set("buildMinutes30d", jsonValue(round1(usage.num("buildDurationSeconds") / 60)))
+            .set("layerCacheGb", jsonValue(usage.num("layerCacheSizeGb")))
+    }
+    return makeInstance(
+        projectType(),
+        id,
+        accountId,
+        name,
+        fields,
+        Json {
+            projectId: id,
+            projectName: name,
+            registryRepository: "registry.depot.dev/" + id
+        },
+        p.text("createdAt"),
+        ""
+    )
+}
+
+func mapBuild(b: Json, projectId: string, accountId: string) Json {
+    id := b.text("buildId")
+    st := mapBuildStatusCode(b.text("status"))
+    var fields = Json {
+        buildId: id,
+        projectId,
+        status: st,
+        createdAt: b.text("createdAt"),
+        startedAt: b.text("startedAt"),
+        finishedAt: b.text("finishedAt")
+    }
+    if b.get("buildDurationSeconds").kind() == "number" {
+        fields = fields.set("durationSeconds", b.get("buildDurationSeconds"))
+    }
+    if b.get("savedDurationSeconds").kind() == "number" {
+        fields = fields.set("savedSeconds", b.get("savedDurationSeconds"))
+    }
+    if b.get("cachedSteps").kind() == "number" {
+        fields = fields.set("cachedSteps", b.get("cachedSteps"))
+    }
+    if b.get("totalSteps").kind() == "number" {
+        fields = fields.set("totalSteps", b.get("totalSteps"))
+    }
+    totalSteps := b.num("totalSteps")
+    if totalSteps > 0 {
+        fields = fields.set("cacheHitRate", jsonValue(round1((b.num("cachedSteps") / totalSteps) * 100)))
+    }
+    return makeInstance(
+        buildType(),
+        childId(projectId, id),
+        accountId,
+        id,
+        fields,
+        Json { buildId: id },
+        b.text("createdAt"),
+        projectId
+    )
+}
+
+func mapToken(t: Json, projectId: string, accountId: string) Json {
+    id := t.text("tokenId")
+    desc := t.text("description")
+    return makeInstance(
+        tokenType(),
+        childId(projectId, id),
+        accountId,
+        desc != "" ? desc : id,
+        Json { tokenId: id, description: desc, projectId },
+        Json { tokenId: id },
+        "",
+        projectId
+    )
+}
+
+func mapTrustPolicy(t: Json, projectId: string, accountId: string) Json {
+    id := t.text("trustPolicyId")
+    sub := trustSubject(t)
+    provider := sub.text("provider")
+    subject := sub.text("subject")
+    label := trustProviderLabel(provider)
+    return makeInstance(
+        trustPolicyType(),
+        childId(projectId, id),
+        accountId,
+        label + ": " + subject,
+        Json { trustPolicyId: id, provider, subject, projectId },
+        Json { trustPolicyId: id },
+        "",
+        projectId
+    )
+}
+
+func mapImage(img: Json, projectId: string, accountId: string) Json {
+    tag := img.text("tag")
+    rawSize := img.get("sizeBytes")
+    var size = 0
+    if rawSize.kind() == "number" {
+        size = finite(rawSize.asNum()) ? rawSize.asNum() : 0
+    } else if rawSize.kind() == "string" && rawSize.asText() != "" {
+        parsed := parseNumber(rawSize.asText())
+        size = finite(parsed) ? parsed : 0
+    }
+    return makeInstance(
+        imageType(),
+        childId(projectId, tag),
+        accountId,
+        tag,
+        Json {
+            tag,
+            digest: img.text("digest"),
+            pushedAt: img.text("pushedAt"),
+            sizeBytes: size,
+            projectId
+        },
+        Json {
+            imageRef: "registry.depot.dev/" + projectId + ":" + tag,
+            digest: img.text("digest")
+        },
+        img.text("pushedAt"),
+        projectId
+    )
+}
+
+func mapActionsRepo(repo: string, rows: Json[], cycleStartMs: number, accountId: string) Json {
+    var jobsSum = 0
+    var elapsedSum = 0
+    var billedSum = 0
+    for r in rows {
+        jobsSum = jobsSum + r.num("jobs")
+        elapsedSum = elapsedSum + r.num("elapsed")
+        billedSum = billedSum + r.num("billed")
+    }
+    cycleIso := isoFromMillis(cycleStartMs)
+    cycleStart := substring(cycleIso, 0, 10)
+    var outputs = Json { repo }
+    outputs = outputs.set(actionsStashKey(), jsonValue(jsonValue(rows).encode()))
+    return makeInstance(
+        actionsRepoType(),
+        repo,
+        accountId,
+        repo,
+        Json {
+            repo,
+            jobs: jobsSum,
+            minutesElapsed: round1(elapsedSum),
+            minutesBilled: round1(billedSum),
+            cycleStart
+        },
+        outputs,
+        cycleIso,
+        ""
+    )
+}
+
+func parseCachePolicy(fields: Json) Json {
+    hasGb := fields.get("cacheKeepGb").exists() && fields.text("cacheKeepGb") != ""
+    hasDays := fields.get("cacheKeepDays").exists() && fields.text("cacheKeepDays") != ""
+    if !hasGb && !hasDays { return Json { ok: true, present: false, policy: null, error: "" } }
+    gb := hasGb ? parseNumber(fields.text("cacheKeepGb")) : 0
+    days := hasDays ? parseNumber(fields.text("cacheKeepDays")) : 0
+    badGb := hasGb && (!finite(gb) || floor(gb) != gb || gb < 1)
+    badDays := hasDays && (!finite(days) || floor(days) != days || days < 0)
+    if badGb || badDays {
+        return Json {
+            ok: false,
+            present: false,
+            policy: null,
+            error: "Depot plugin: cache size must be a whole number of GB (1 or more) and retention whole days"
+        }
+    }
+    var policy = Json {}
+    if hasGb { policy = policy.set("keepGb", jsonValue(gb)) }
+    if hasDays { policy = policy.set("keepDays", jsonValue(days)) }
+    return Json { ok: true, present: true, policy, error: "" }
+}
+
+func renderSimpleDetail(resource: Json, subtitle: string, items: Json[]) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle,
+        sections: [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+func renderProjectDetail(resource: Json) Json {
+    f := resource.get("fields")
+    hwVal := f.text("hardware") != "" ? f.text("hardware") : "default"
+    projItems := buildKvItems([
+        kvEntry("Project ID", f.get("projectId"), true),
+        kvEntry("Region", f.get("regionId"), false),
+        kvTextEntry("Builder size", hardwareLabel(hwVal), false),
+        kvEntry("Registry", resource.get("resolvedOutputs").get("registryRepository"), true),
+        kvEntry("Created", f.get("createdAt"), false)
+    ])
+
+    layerCacheText := f.get("layerCacheGb").exists() && f.get("layerCacheGb").kind() != "null" ? f.get("layerCacheGb").asText() + " GB" : ""
+    keepGb := f.num("cacheKeepGb")
+    keepDays := f.num("cacheKeepDays")
+    cacheItems := buildKvItems([
+        kvTextEntry("Layer cache used", layerCacheText, false),
+        kvTextEntry("Size limit", keepGb > 0 ? "" + keepGb + " GB" : "Depot default", false),
+        kvTextEntry("Retention", keepDays > 0 ? "" + keepDays + " days" : "No age limit", false)
+    ])
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Project",
+            children: [Json { kind: "key-value-list", items: projItems }]
+        },
+        Json {
+            kind: "section",
+            title: "Cache",
+            children: [Json { kind: "key-value-list", items: cacheItems }]
+        }
+    ]
+    if f.get("builds30d").exists() && f.get("builds30d").kind() != "null" {
+        last30Items := buildKvItems([
+            kvEntry("Builds", f.get("builds30d"), false),
+            kvEntry("Build minutes", f.get("buildMinutes30d"), false)
+        ])
+        sections.push(Json {
+            kind: "section",
+            title: "Last 30 days",
+            children: [Json { kind: "key-value-list", items: last30Items }]
+        })
+    }
+
+    resetCache := Json {
+        kind: "action",
+        label: "Reset cache",
+        variant: "danger",
+        action: Json {
+            "type": "plugin-action",
+            actionId: resetCacheAction(),
+            confirmMessage: "Reset this project's cache? Depot terminates the project's builders and deletes all cached layers. The next builds start cold and take longer.",
+            successMessage: "Cache reset. The next build starts from an empty cache.",
+            destructive: true
+        }
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Depot project", f.text("regionId")]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections,
+        headerActions: [
+            resetCache,
+            Json {
+                kind: "action",
+                label: "Open in Depot",
+                action: Json { "type": "open-url", url: dashboardUrl() }
+            },
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ],
+        metricsCapability: depotMetricsCapability(),
+        childTables: [
+            Json {
+                title: "Recent builds",
+                typeId: buildType(),
+                columns: [
+                    Json { key: "id", label: "Build", source: Json { kind: "display-name" }, format: "mono" },
+                    Json { key: "status", label: "Status", source: Json { kind: "field", fieldKey: "status" } },
+                    Json { key: "created", label: "Created", source: Json { kind: "field", fieldKey: "createdAt" } },
+                    Json { key: "duration", label: "Duration (s)", width: "narrow", source: Json { kind: "field", fieldKey: "durationSeconds" } },
+                    Json { key: "hit", label: "Cache hit %", width: "narrow", source: Json { kind: "field", fieldKey: "cacheHitRate" } }
+                ],
+                emptyText: "No builds yet. Run depot build with this project to see them here."
+            },
+            Json {
+                title: "Project tokens",
+                typeId: tokenType(),
+                columns: [
+                    Json { key: "description", label: "Description", source: Json { kind: "display-name" } },
+                    Json { key: "id", label: "Token ID", source: Json { kind: "field", fieldKey: "tokenId" }, format: "mono" }
+                ],
+                emptyText: "No project tokens.",
+                onRowClick: "navigate"
+            },
+            Json {
+                title: "Trust relationships",
+                typeId: trustPolicyType(),
+                columns: [
+                    Json { key: "provider", label: "CI provider", source: Json { kind: "field", fieldKey: "provider" } },
+                    Json { key: "subject", label: "Trusted source", source: Json { kind: "field", fieldKey: "subject" }, format: "mono" }
+                ],
+                emptyText: "No OIDC trust relationships."
+            },
+            Json {
+                title: "Registry images",
+                typeId: imageType(),
+                columns: [
+                    Json { key: "tag", label: "Tag", source: Json { kind: "display-name" }, format: "mono" },
+                    Json { key: "pushed", label: "Pushed", source: Json { kind: "field", fieldKey: "pushedAt" } },
+                    Json { key: "size", label: "Size (bytes)", source: Json { kind: "field", fieldKey: "sizeBytes" } }
+                ],
+                emptyText: "No images saved to this project's registry."
+            }
+        ]
+    }
+}
+
+func renderBuildDetail(resource: Json) Json {
+    f := resource.get("fields")
+    st := f.text("status") != "" ? f.text("status") : "unknown"
+    durText := f.get("durationSeconds").kind() == "number" ? formatDuration(f.num("durationSeconds")) : ""
+    buildItems := buildKvItems([
+        kvEntry("Build ID", f.get("buildId"), true),
+        kvTextEntry("Status", st, false),
+        kvEntry("Created", f.get("createdAt"), false),
+        kvEntry("Started", f.get("startedAt"), false),
+        kvEntry("Finished", f.get("finishedAt"), false),
+        kvTextEntry("Duration", durText, false)
+    ])
+
+    hitText := f.get("cacheHitRate").kind() == "number" ? f.get("cacheHitRate").asText() + "%" : ""
+    stepsText := f.get("totalSteps").kind() == "number" ? "" + f.num("cachedSteps") + " of " + f.num("totalSteps") : ""
+    savedText := f.get("savedSeconds").kind() == "number" ? formatDuration(f.num("savedSeconds")) : ""
+    cacheItems := buildKvItems([
+        kvTextEntry("Cache hit rate", hitText, false),
+        kvTextEntry("Cached steps", stepsText, false),
+        kvTextEntry("Time saved", savedText, false)
+    ])
+
+    return Json {
+        title: "Build " + resource.text("displayName"),
+        subtitle: joinSubtitle(["Depot build", st]),
+        status: Json { kind: "status-dot", status: buildStatusDot(st), label: st },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Build",
+                children: [Json { kind: "key-value-list", items: buildItems }]
+            },
+            Json {
+                kind: "section",
+                title: "Cache",
+                children: [Json { kind: "key-value-list", items: cacheItems }]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+func renderActionsRepoDetail(resource: Json) Json {
+    f := resource.get("fields")
+    rawStash := resource.get("resolvedOutputs").text(actionsStashKey())
+    parsed := rawStash != "" ? readJson(rawStash) : jsonValue([])
+    var rawRows: Json[] = []
+    if parsed.kind() == "array" { rawRows = parsed.list() }
+    ordered := sorted(rawRows, (a: Json, b: Json) => b.num("billed") - a.num("billed"))
+
+    cycleItems := buildKvItems([
+        kvEntry("Jobs", f.get("jobs"), false),
+        kvEntry("Elapsed minutes", f.get("minutesElapsed"), false),
+        kvEntry("Billed minutes", f.get("minutesBilled"), false)
+    ])
+
+    var tableRows: Json[] = []
+    for r in ordered {
+        wf := r.text("workflow") != "" ? r.text("workflow") : "-"
+        runner := r.text("runner") != "" ? r.text("runner") : "-"
+        tableRows.push(Json {
+            cells: Json {
+                workflow: wf,
+                runner,
+                jobs: "" + r.num("jobs"),
+                elapsed: fixed(r.num("elapsed"), 1),
+                billed: fixed(r.num("billed"), 1)
+            }
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["GitHub Actions on Depot", "since " + f.text("cycleStart")]),
+        sections: [
+            Json {
+                kind: "section",
+                title: "This billing cycle",
+                children: [Json { kind: "key-value-list", items: cycleItems }]
+            },
+            Json {
+                kind: "section",
+                title: "By workflow and runner",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "workflow", label: "Workflow" },
+                            Json { key: "runner", label: "Runner", mono: true },
+                            Json { key: "jobs", label: "Jobs", width: "narrow" },
+                            Json { key: "elapsed", label: "Elapsed min", width: "narrow" },
+                            Json { key: "billed", label: "Billed min", width: "narrow" }
+                        ],
+                        rows: tableRows
+                    }
+                ]
+            }
+        ],
+        metricsCapability: depotMetricsCapability(),
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+export func renderDepotDetail(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == projectType() { return renderProjectDetail(resource) }
+    if rtId == buildType() { return renderBuildDetail(resource) }
+    if rtId == tokenType() {
+        f := resource.get("fields")
+        tokHint := resource.get("resolvedOutputs").text("token") != "" ? "Shown once, copy it from Outputs" : ""
+        items := buildKvItems([
+            kvEntry("Token ID", f.get("tokenId"), true),
+            kvEntry("Description", f.get("description"), false),
+            kvEntry("Project", f.get("projectId"), true),
+            kvTextEntry("Token", tokHint, false)
+        ])
+        return renderSimpleDetail(resource, "Project token", items)
+    }
+    if rtId == trustPolicyType() {
+        f := resource.get("fields")
+        items := buildKvItems([
+            kvTextEntry("CI provider", trustProviderLabel(f.text("provider")), false),
+            kvEntry("Trusted source", f.get("subject"), true),
+            kvEntry("Trust policy ID", f.get("trustPolicyId"), true),
+            kvEntry("Project", f.get("projectId"), true)
+        ])
+        return renderSimpleDetail(resource, "Trust relationship", items)
+    }
+    if rtId == imageType() {
+        f := resource.get("fields")
+        items := buildKvItems([
+            kvEntry("Tag", f.get("tag"), true),
+            kvEntry("Image", resource.get("resolvedOutputs").get("imageRef"), true),
+            kvEntry("Digest", f.get("digest"), true),
+            kvTextEntry("Size", formatGb(f.num("sizeBytes")), false),
+            kvEntry("Pushed", f.get("pushedAt"), false)
+        ])
+        return renderSimpleDetail(resource, "Registry image", items)
+    }
+    if rtId == actionsRepoType() { return renderActionsRepoDetail(resource) }
+    return renderSimpleDetail(resource, rtId, [])
+}
+
+export func renderDepotSidebarItem(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == buildType() {
+        st := resource.get("fields").text("status") != "" ? resource.get("fields").text("status") : "unknown"
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName") + " · " + st,
+            status: Json { kind: "status-dot", status: buildStatusDot(st) }
+        }
+    }
+    if rtId == projectType() {
+        region := resource.get("fields").text("regionId")
+        label := region != "" ? resource.text("displayName") + " (" + region + ")" : resource.text("displayName")
+        return Json {
+            id: resource.text("id"),
+            label,
+            status: Json { kind: "status-dot", status: "healthy" }
+        }
+    }
+    dn := resource.text("displayName")
+    return Json {
+        id: resource.text("id"),
+        label: dn != "" ? dn : resource.text("id")
+    }
+}
+
+export func createDepotClient(credentials: Json, services: HostServices) PluginClient | null {
+    token := trim(credentials.text("token"))
+    if token == "" {
+        return null
+    }
+    httpService := httpOf(services)
+    transport := Json {
+        token,
+        caCert: credentials.text("caCert")
+    }
+    pricing := resolveRates(credentials.text("plan"), credentials.text("rateOverrides"))
+    rates := pricing.get("rates")
+
+    var hasProjectCache = false
+    var cachedProjects: Json[] = []
+
+    fetchProjects := () => {
+        if hasProjectCache {
+            return Json { ok: true, items: cachedProjects, error: "" }
+        }
+        res := listAllPages(
+            transport,
+            httpService,
+            rpcListProjects(),
+            Json {},
+            "projects",
+            maxPageSize(),
+            maxProjectPages(),
+            false,
+            neverStop
+        )
+        if !res.flag("ok") {
+            hasProjectCache = false
+            return res
+        }
+        cachedProjects = res.rows("items")
+        hasProjectCache = true
+        return res
+    }
+
+    fetchProjectUsage := () => {
+        endMs := now()
+        res := listAllPages(
+            transport,
+            httpService,
+            rpcListProjectUsage(),
+            Json {
+                startAt: isoFromMillis(endMs - 30 * dayMs()),
+                endAt: isoFromMillis(endMs)
+            },
+            "usage",
+            usagePageSize(),
+            maxUsagePages(),
+            false,
+            neverStop
+        )
+        if !res.flag("ok") {
+            if res.flag("isIncomplete") {
+                return Json { ok: false, map: Json {}, error: res.text("error") }
+            }
+            return Json { ok: true, map: Json {}, error: "" }
+        }
+        var uMap = Json {}
+        for u in res.rows("items") {
+            pid := u.text("projectId")
+            if pid != "" { uMap = uMap.set(pid, u) }
+        }
+        return Json { ok: true, map: uMap, error: "" }
+    }
+
+    fetchProjectImages := (projectId: string, accountId: string) => {
+        res := listAllPages(
+            transport,
+            httpService,
+            rpcListImages(),
+            Json { projectId },
+            "images",
+            imagePageSize(),
+            maxImagePages(),
+            false,
+            neverStop
+        )
+        if !res.flag("ok") {
+            if !isPermissionDenied(res.text("error")) { return res }
+            parent := accountId + ":" + projectType() + ":" + projectId
+            if !reportUnreadListPart(Json { parentResourceIds: [parent] }) { return res }
+            return Json { ok: true, items: [], error: "" }
+        }
+        return res
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == projectType() {
+            projRes := fetchProjects()
+            if !projRes.flag("ok") { return Json { ok: false, items: [], error: projRes.text("error") } }
+            usageRes := fetchProjectUsage()
+            if !usageRes.flag("ok") { return Json { ok: false, items: [], error: usageRes.text("error") } }
+            uMap := usageRes.get("map")
+            var out: Json[] = []
+            for p in projRes.rows("items") {
+                out.push(mapProject(p, accountId, uMap.get(p.text("projectId"))))
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == buildType() {
+            projRes := fetchProjects()
+            if !projRes.flag("ok") { return Json { ok: false, items: [], error: projRes.text("error") } }
+            var out: Json[] = []
+            for p in projRes.rows("items") {
+                pid := p.text("projectId")
+                bRes := listAllPages(
+                    transport,
+                    httpService,
+                    rpcListBuilds(),
+                    Json { projectId: pid },
+                    "builds",
+                    recentBuilds(),
+                    1,
+                    true,
+                    neverStop
+                )
+                if !bRes.flag("ok") { return Json { ok: false, items: [], error: bRes.text("error") } }
+                for b in bRes.rows("items") { out.push(mapBuild(b, pid, accountId)) }
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == tokenType() {
+            projRes := fetchProjects()
+            if !projRes.flag("ok") { return Json { ok: false, items: [], error: projRes.text("error") } }
+            var out: Json[] = []
+            for p in projRes.rows("items") {
+                pid := p.text("projectId")
+                tRes := listAllPages(
+                    transport,
+                    httpService,
+                    rpcListTokens(),
+                    Json { projectId: pid },
+                    "tokens",
+                    maxPageSize(),
+                    maxChildPages(),
+                    false,
+                    neverStop
+                )
+                if !tRes.flag("ok") { return Json { ok: false, items: [], error: tRes.text("error") } }
+                for t in tRes.rows("items") { out.push(mapToken(t, pid, accountId)) }
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == trustPolicyType() {
+            projRes := fetchProjects()
+            if !projRes.flag("ok") { return Json { ok: false, items: [], error: projRes.text("error") } }
+            var out: Json[] = []
+            for p in projRes.rows("items") {
+                pid := p.text("projectId")
+                tpRes := listAllPages(
+                    transport,
+                    httpService,
+                    rpcListTrustPolicies(),
+                    Json { projectId: pid },
+                    "trustPolicies",
+                    maxPageSize(),
+                    maxChildPages(),
+                    false,
+                    neverStop
+                )
+                if !tpRes.flag("ok") { return Json { ok: false, items: [], error: tpRes.text("error") } }
+                for tp in tpRes.rows("items") { out.push(mapTrustPolicy(tp, pid, accountId)) }
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == imageType() {
+            projRes := fetchProjects()
+            if !projRes.flag("ok") { return Json { ok: false, items: [], error: projRes.text("error") } }
+            var out: Json[] = []
+            for p in projRes.rows("items") {
+                pid := p.text("projectId")
+                imgRes := fetchProjectImages(pid, accountId)
+                if !imgRes.flag("ok") { return Json { ok: false, items: [], error: imgRes.text("error") } }
+                for img in imgRes.rows("items") { out.push(mapImage(img, pid, accountId)) }
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == actionsRepoType() {
+            nowMs := now()
+            todayMs := floor(nowMs / dayMs()) * dayMs()
+            cStart := cycleBounds(todayMs, rates.num("cycleStartDay")).num("startMs")
+            uRes := getUsage(transport, httpService, cStart, nowMs)
+            if !uRes.flag("ok") { return Json { ok: false, items: [], error: uRes.text("error") } }
+            usage := normalizeUsage(uRes.get("usage"))
+            byRepo := dict<Json[]>()
+            var repoNames: string[] = []
+            for row in usage.rows("actions") {
+                rName := row.text("repo")
+                if rName == "" { continue }
+                if !byRepo.has(rName) { repoNames.push(rName) }
+                byRepo.append(rName, row)
+            }
+            var out: Json[] = []
+            var emptyRows: Json[] = []
+            for rName in repoNames {
+                out.push(mapActionsRepo(rName, byRepo.getOr(rName, emptyRows), cStart, accountId))
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        return Json { ok: false, items: [], error: "Depot plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        if typeId == projectType() {
+            res := connectCall(transport, httpService, rpcGetProject(), Json { projectId: extId })
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            proj := res.get("body").get("project")
+            if proj.kind() != "object" {
+                return Json { ok: false, item: null, error: "Depot plugin: project " + extId + " not found" }
+            }
+            usageRes := fetchProjectUsage()
+            if !usageRes.flag("ok") { return Json { ok: false, item: null, error: usageRes.text("error") } }
+            return Json { ok: true, item: mapProject(proj, accountId, usageRes.get("map").get(extId)), error: "" }
+        }
+        if typeId == buildType() {
+            parts := splitChildId(extId)
+            res := connectCall(transport, httpService, rpcGetBuild(), Json { buildId: parts.text("id") })
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            b := res.get("body").get("build")
+            if b.kind() != "object" {
+                return Json { ok: false, item: null, error: "Depot plugin: build " + parts.text("id") + " not found" }
+            }
+            return Json { ok: true, item: mapBuild(b, parts.text("projectId"), accountId), error: "" }
+        }
+        listRes := listResourcesImpl(typeId, accountId)
+        if !listRes.flag("ok") { return Json { ok: false, item: null, error: listRes.text("error") } }
+        for item in listRes.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, item, error: "" }
+            }
+        }
+        return Json { ok: false, item: null, error: "Depot plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    projectOf := (fields: Json, parentResourceId: string) => {
+        pid := parentResourceId != "" ? externalIdOf(parentResourceId) : trim(fields.text("projectId"))
+        return pid
+    }
+
+    projectPickerFields := (parentResourceId: string) => {
+        var out: Json[] = []
+        if parentResourceId != "" { return out }
+        projRes := fetchProjects()
+        var opts: Json[] = []
+        if projRes.flag("ok") {
+            for p in projRes.rows("items") {
+                pid := p.text("projectId")
+                pName := p.text("name") != "" ? p.text("name") : pid
+                opts.push(Json { id: pid, label: pName })
+            }
+        }
+        var field = Json {
+            key: "projectId",
+            label: "Project",
+            kind: "select",
+            required: true,
+            options: opts
+        }
+        if opts.length > 0 {
+            field = field.set("defaultValue", jsonValue(opts[0].text("id")))
+        }
+        out.push(field)
+        return out
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesImpl(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            extId := externalIdOf(resourceId)
+            if typeId == projectType() {
+                if outputKey == "projectId" { return ClientReply.Ok(jsonValue(extId)) }
+                if outputKey == "registryRepository" { return ClientReply.Ok(jsonValue("registry.depot.dev/" + extId)) }
+            }
+            if typeId == buildType() && outputKey == "buildId" {
+                return ClientReply.Ok(jsonValue(splitChildId(extId).text("id")))
+            }
+            if typeId == tokenType() && outputKey == "tokenId" {
+                return ClientReply.Ok(jsonValue(splitChildId(extId).text("id")))
+            }
+            if typeId == trustPolicyType() && outputKey == "trustPolicyId" {
+                return ClientReply.Ok(jsonValue(splitChildId(extId).text("id")))
+            }
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            outputs := res.get("item").get("resolvedOutputs")
+            if outputs.kind() == "object" && outputs.get(outputKey).present() {
+                return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+            }
+            return ClientReply.Err("Depot plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            f := res.get("item").get("fields")
+            if typeId == projectType() {
+                reg := f.text("regionId") != "" ? f.text("regionId") : "-"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Region", value: reg },
+                    Json { label: "Builds (30d)", value: "" + f.num("builds30d") },
+                    Json { label: "Build minutes (30d)", value: "" + f.num("buildMinutes30d") },
+                    Json { label: "Cache used", value: "" + f.num("layerCacheGb") + " GB" }
+                ]))
+            }
+            if typeId == buildType() {
+                st := f.text("status")
+                variant := st == "success" ? "status-healthy" : (st == "failed" || st == "error" ? "status-error" : "default")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: st, variant },
+                    Json { label: "Duration", value: formatDuration(f.num("durationSeconds")) },
+                    Json { label: "Cache hit rate", value: "" + f.num("cacheHitRate") + "%" }
+                ]))
+            }
+            if typeId == actionsRepoType() {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Jobs", value: "" + f.num("jobs") },
+                    Json { label: "Billed minutes", value: "" + f.num("minutesBilled") }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            extId := externalIdOf(resourceId)
+            if typeId == projectType() {
+                res := fetchProjectMetrics(transport, httpService, extId, timeRange)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if typeId == actionsRepoType() {
+                res := fetchRepoMetrics(transport, httpService, extId, timeRange)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchCostData: (opts: Json) => {
+            dateRange := opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("costRange").kind() == "object"
+                    ? opts.get("costRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            var cachedMap = jsonValue(null)
+            if hasProjectCache {
+                var m = Json {}
+                for p in cachedProjects {
+                    m = m.set(p.text("name"), jsonValue(p.text("projectId")))
+                }
+                cachedMap = m
+            }
+            res := fetchDepotCostData(transport, httpService, rates, cachedMap, dateRange, now())
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+        fetchQuotas: (_opts: Json) => {
+            res := fetchDepotQuotas(transport, httpService, rates, now())
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("quotas"))
+        },
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+            if typeId == projectType() {
+                var hwOpts: Json[] = []
+                for h in hardwareOptions() {
+                    hwOpts.push(Json { id: h.text("value"), label: h.text("label") })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true },
+                        Json {
+                            key: "regionId",
+                            label: "Region",
+                            kind: "region-picker",
+                            required: true,
+                            regions: depotRegions(),
+                            defaultValue: "us-east-1"
+                        },
+                        Json {
+                            key: "hardware",
+                            label: "Builder size",
+                            kind: "select",
+                            required: false,
+                            options: hwOpts,
+                            defaultValue: "default",
+                            description: "Larger builders are billed at a higher rate on some plans."
+                        },
+                        Json {
+                            key: "cacheKeepGb",
+                            label: "Cache size limit (GB)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "50",
+                            minValue: 1,
+                            description: "Layer cache kept per architecture before the oldest entries are evicted."
+                        },
+                        Json {
+                            key: "cacheKeepDays",
+                            label: "Cache retention (days)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "14",
+                            minValue: 0,
+                            description: "Entries unused for this many days are evicted. 0 keeps them."
+                        }
+                    ]
+                })
+            }
+            if typeId == tokenType() {
+                var fields: Json[] = []
+                for pf in projectPickerFields(parentId) { fields.push(pf) }
+                fields.push(Json {
+                    key: "description",
+                    label: "Description",
+                    kind: "text",
+                    required: true,
+                    placeholder: "GitHub Actions deploy"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == trustPolicyType() {
+                var fields: Json[] = []
+                for pf in projectPickerFields(parentId) { fields.push(pf) }
+                fields.push(Json {
+                    key: "provider",
+                    label: "CI provider",
+                    kind: "select",
+                    required: true,
+                    options: trustProviders(),
+                    defaultValue: "github"
+                })
+                fields.push(Json {
+                    key: "repositoryOwner",
+                    label: "Repository owner",
+                    kind: "text",
+                    required: true,
+                    description: "The GitHub user or organization that owns the repository.",
+                    showWhen: Json { fieldKey: "provider", fieldValue: "github" }
+                })
+                fields.push(Json {
+                    key: "repository",
+                    label: "Repository name",
+                    kind: "text",
+                    required: true,
+                    showWhen: Json { fieldKey: "provider", fieldValue: "github" }
+                })
+                fields.push(Json {
+                    key: "organizationUuid",
+                    label: "CircleCI organization ID",
+                    kind: "text",
+                    required: true,
+                    description: "Organization Settings, Overview, Organization ID in CircleCI.",
+                    showWhen: Json { fieldKey: "provider", fieldValue: "circleci" }
+                })
+                fields.push(Json {
+                    key: "projectUuid",
+                    label: "CircleCI project ID",
+                    kind: "text",
+                    required: true,
+                    description: "Project Settings, Overview, Project ID in CircleCI.",
+                    showWhen: Json { fieldKey: "provider", fieldValue: "circleci" }
+                })
+                fields.push(Json {
+                    key: "organizationSlug",
+                    label: "Buildkite organization slug",
+                    kind: "text",
+                    required: true,
+                    showWhen: Json { fieldKey: "provider", fieldValue: "buildkite" }
+                })
+                fields.push(Json {
+                    key: "pipelineSlug",
+                    label: "Buildkite pipeline slug",
+                    kind: "text",
+                    required: true,
+                    showWhen: Json { fieldKey: "provider", fieldValue: "buildkite" }
+                })
+                fields.push(Json {
+                    key: "namespaceId",
+                    label: "GitLab group or user",
+                    kind: "text",
+                    required: true,
+                    showWhen: Json { fieldKey: "provider", fieldValue: "gitlab" }
+                })
+                fields.push(Json {
+                    key: "gitlabProject",
+                    label: "GitLab project",
+                    kind: "text",
+                    required: true,
+                    showWhen: Json { fieldKey: "provider", fieldValue: "gitlab" }
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+            return ClientReply.Err("Depot plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+
+            if typeId == projectType() {
+                name := trim(fields.text("name"))
+                if name == "" { return ClientReply.Err("Depot plugin: a project name is required", 0) }
+                hw := hardwareToWire(fields.text("hardware"))
+                cpRes := parseCachePolicy(fields)
+                if !cpRes.flag("ok") { return ClientReply.Err(cpRes.text("error"), 0) }
+                reg := fields.text("regionId") != "" ? fields.text("regionId") : "us-east-1"
+                var body = Json { name, regionId: reg }
+                if cpRes.flag("present") { body = body.set("cachePolicy", cpRes.get("policy")) }
+                if hw != "" { body = body.set("hardware", jsonValue(hw)) }
+                res := connectCall(transport, httpService, rpcCreateProject(), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                hasProjectCache = false
+                proj := res.get("body").get("project")
+                if proj.kind() != "object" {
+                    return ClientReply.Err("Depot plugin: Depot did not return the new project", 0)
+                }
+                return ClientReply.Ok(mapProject(proj, accountId, jsonValue(null)))
+            }
+
+            if typeId == tokenType() {
+                pid := projectOf(fields, parentId)
+                if pid == "" { return ClientReply.Err("Depot plugin: pick the project", 0) }
+                desc := trim(fields.text("description"))
+                if desc == "" { return ClientReply.Err("Depot plugin: a token description is required", 0) }
+                res := connectCall(transport, httpService, rpcCreateToken(), Json { projectId: pid, description: desc })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                body := res.get("body")
+                var inst = mapToken(Json { tokenId: body.text("tokenId"), description: desc }, pid, accountId)
+                secretVal := body.text("secret")
+                if secretVal != "" {
+                    inst = inst.set("resolvedOutputs", inst.get("resolvedOutputs").set("token", jsonValue(secretVal)))
+                }
+                return ClientReply.Ok(inst)
+            }
+
+            if typeId == trustPolicyType() {
+                pid := projectOf(fields, parentId)
+                if pid == "" { return ClientReply.Err("Depot plugin: pick the project", 0) }
+                provider := fields.text("provider")
+                var policy = Json {}
+                if provider == "circleci" {
+                    orgUuid := trim(fields.text("organizationUuid"))
+                    projUuid := trim(fields.text("projectUuid"))
+                    if orgUuid == "" || projUuid == "" {
+                        return ClientReply.Err("Depot plugin: fill in every field for this CI provider", 0)
+                    }
+                    policy = Json { circleci: Json { organizationUuid: orgUuid, projectUuid: projUuid } }
+                } else if provider == "buildkite" {
+                    orgSlug := trim(fields.text("organizationSlug"))
+                    pipeSlug := trim(fields.text("pipelineSlug"))
+                    if orgSlug == "" || pipeSlug == "" {
+                        return ClientReply.Err("Depot plugin: fill in every field for this CI provider", 0)
+                    }
+                    policy = Json { buildkite: Json { organizationSlug: orgSlug, pipelineSlug: pipeSlug } }
+                } else if provider == "gitlab" {
+                    nsId := trim(fields.text("namespaceId"))
+                    glProj := trim(fields.text("gitlabProject"))
+                    if nsId == "" || glProj == "" {
+                        return ClientReply.Err("Depot plugin: fill in every field for this CI provider", 0)
+                    }
+                    policy = Json { gitlab: Json { namespaceId: nsId, projectId: glProj } }
+                } else {
+                    owner := trim(fields.text("repositoryOwner"))
+                    repo := trim(fields.text("repository"))
+                    if owner == "" || repo == "" {
+                        return ClientReply.Err("Depot plugin: fill in every field for this CI provider", 0)
+                    }
+                    policy = Json { github: Json { repositoryOwner: owner, repository: repo } }
+                }
+                reqBody := policy.set("projectId", jsonValue(pid))
+                res := connectCall(transport, httpService, rpcAddTrustPolicy(), reqBody)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                tp := res.get("body").get("trustPolicy")
+                return ClientReply.Ok(mapTrustPolicy(tp.kind() == "object" ? tp : policy, pid, accountId))
+            }
+
+            return ClientReply.Err("Depot plugin: cannot create type \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            extId := externalIdOf(resourceId)
+
+            if typeId == projectType() {
+                var body = Json { projectId: extId }
+                name := trim(fields.text("name"))
+                if name != "" { body = body.set("name", jsonValue(name)) }
+                if fields.text("regionId") != "" { body = body.set("regionId", jsonValue(fields.text("regionId"))) }
+                if fields.get("hardware").exists() {
+                    hw := hardwareToWire(fields.text("hardware"))
+                    body = body.set("hardware", jsonValue(hw != "" ? hw : "HARDWARE_UNSPECIFIED"))
+                }
+                cpRes := parseCachePolicy(fields)
+                if !cpRes.flag("ok") { return ClientReply.Err(cpRes.text("error"), 0) }
+                if cpRes.flag("present") { body = body.set("cachePolicy", cpRes.get("policy")) }
+                res := connectCall(transport, httpService, rpcUpdateProject(), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                hasProjectCache = false
+                proj := res.get("body").get("project")
+                if proj.kind() == "object" {
+                    return ClientReply.Ok(mapProject(proj, accountId, jsonValue(null)))
+                }
+                refetched := getResourceImpl(typeId, resourceId, accountId)
+                if !refetched.flag("ok") { return ClientReply.Err(refetched.text("error"), 0) }
+                return ClientReply.Ok(refetched.get("item"))
+            }
+
+            if typeId == tokenType() {
+                parts := splitChildId(extId)
+                desc := trim(fields.text("description"))
+                if desc == "" { return ClientReply.Err("Depot plugin: a token description is required", 0) }
+                res := connectCall(transport, httpService, rpcUpdateToken(), Json {
+                    tokenId: parts.text("id"),
+                    description: desc
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapToken(Json { tokenId: parts.text("id"), description: desc }, parts.text("projectId"), accountId))
+            }
+
+            return ClientReply.Err("Depot plugin: cannot update type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extId := externalIdOf(resourceId)
+            if typeId == projectType() {
+                res := connectCall(transport, httpService, rpcDeleteProject(), Json { projectId: extId })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                hasProjectCache = false
+                return ClientReply.Void
+            }
+            if typeId == tokenType() {
+                res := connectCall(transport, httpService, rpcDeleteToken(), Json { tokenId: splitChildId(extId).text("id") })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == trustPolicyType() {
+                parts := splitChildId(extId)
+                res := connectCall(transport, httpService, rpcRemoveTrustPolicy(), Json {
+                    projectId: parts.text("projectId"),
+                    trustPolicyId: parts.text("id")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == imageType() {
+                parts := splitChildId(extId)
+                res := connectCall(transport, httpService, rpcDeleteImage(), Json {
+                    projectId: parts.text("projectId"),
+                    imageTags: [parts.text("id")]
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Depot plugin: cannot delete type \"" + typeId + "\"", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            if typeId == projectType() && actionId == resetCacheAction() {
+                res := connectCall(transport, httpService, rpcResetProject(), Json {
+                    projectId: externalIdOf(resourceId)
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Depot plugin: unknown action \"" + actionId + "\" on \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderDepotDetail(resource)),
+        renderSidebarItem: (resource: Json) => renderDepotSidebarItem(resource)
+    }
+}

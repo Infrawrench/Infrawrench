@@ -1,0 +1,117 @@
+import { jsonQuote, jsonField, jsonArrayItems } from "std/json"
+import { trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { focusControl } from "std/app"
+import { loadSettingsRawJson, settingsApiPost } from "@infrawrench/ship-ui-core/settings-api"
+import { pluginLogoSvg } from "@infrawrench/ship-plugins"
+
+func providerChoice(rid: string, key: string, item: string) string {
+    return "{\"consumerResourceId\":" + jsonQuote(rid) + ",\"consumerFieldKey\":" + jsonQuote(key) + ",\"providerResourceId\":" + jsonQuote(jsonField(item,"resourceId")) + ",\"providerPluginId\":" + jsonQuote(jsonField(item,"pluginId")) + ",\"providerResourceTypeId\":" + jsonQuote(jsonField(item,"resourceTypeId")) + ",\"providerAccountId\":" + jsonQuote(jsonField(item,"accountId")) + ",\"providerOutputKey\":" + jsonQuote(jsonField(item,"outputKey")) + "}"
+}
+
+export func Association(org: string, token: string, instance: string, target: string, changeBusy: (busy: bool) => void, close: (refresh: bool, message: string) => void) {
+    var current = ""
+    var mode = ""
+    var data = ""
+    var issue = ""
+    var choice = ""
+    var literal = ""
+    var saving = false
+    rid := jsonField(target,"resourceId")
+    key := jsonField(target,"fieldKey")
+    providerTab := "From resource"
+    literalTab := "Paste literal value"
+    tabs := [providerTab,literalTab]
+    if current != instance {
+        current = instance
+        saving = false
+        choice = ""
+        mode = providerTab
+        literal = ""
+        data = ""
+        issue = ""
+        spawn (() => {
+            result := loadSettingsRawJson(org,token,"/associations/candidates?resourceId=" + encodeUrlComponent(rid) + "&fieldKey=" + encodeUrlComponent(key))
+            if current != instance { return }
+            data = result == "" ? "{\"error\":\"No response\"}" : result
+        })()
+    }
+    options := jsonArrayItems(data)
+    fromResource := mode == providerTab
+    disabled := saving || (fromResource ? choice == "" : trim(literal) == "")
+    return (
+        <div role="dialog" ariaModal ariaLabel={"Reroll " + key} class="absolute inset-0 bg-black/60 flex items-center justify-center p-4">
+            <div class="absolute inset-0" onClick={() => { if !saving { literal = ""; close(false,"") } }} />
+            <div class="flex flex-col bg-surface-raised border border-border-strong rounded-xl shadow-2xl overflow-hidden w-[448px] max-w-full max-h-full">
+                <div class="flex items-center justify-between gap-3 p-4 border-b border-border shrink-0">
+                    <h2 class="text-sm font-semibold text-on-surface min-w-0 flex-1 truncate">{"Reroll " + key}</h2>
+                    <button ariaLabel="Close" disabled={saving} class="size-6 flex items-center justify-center text-on-surface-muted hover:text-on-surface" onClick={() => { literal = ""; close(false,"") }}><icon name="x" class="size-4" /></button>
+                </div>
+                <div role="tablist" ariaLabel="Reroll source" class="flex border-b border-border shrink-0">
+                    {tabs.map((tab) => (
+                        <button id={tab == providerTab ? "association-provider" : "association-literal"} disabled={saving} role="tab" ariaLabel={tab} ariaSelected={mode == tab} tabIndex={mode == tab ? 0 : -1}
+                            class={mode == tab ? "flex-1 min-w-0 flex justify-center px-3 py-2.5 text-sm text-accent border-b-2 border-accent" : "flex-1 min-w-0 flex justify-center px-3 py-2.5 text-sm text-on-surface-muted hover:text-on-surface-secondary"}
+                            onClick={() => { mode = tab; issue = "" }}
+                            onKeyDown={(k: string) => {
+                                if k == "right" || k == "left" || k == "home" || k == "end" {
+                                    next := k == "home" ? providerTab : (k == "end" || tab == providerTab ? literalTab : providerTab)
+                                    mode = next
+                                    issue = ""
+                                    focusControl(next == providerTab ? "association-provider" : "association-literal")
+                                }
+                            }}>{tab}</button>
+                    ))}
+                </div>
+                <div role="tabpanel" ariaLabel={mode} class="flex flex-col p-4 gap-2 overflow-y-auto min-h-0 max-h-80">
+                    {fromResource ? (
+                        <div class="flex flex-col gap-2">
+                            {data == "" ? (<span class="text-sm text-on-surface-muted">Loading resources…</span>) : options.length == 0 ? (
+                                <span role="status" class="text-sm text-on-surface-muted whitespace-normal">{trim(data) == "[]" ? "No compatible resources found." : "Couldn't load options: " + jsonField(data,"error")}</span>
+                            ) : null}
+                            {options.map((option) => (
+                                <button disabled={saving} ariaLabel={jsonField(option,"displayName")} ariaPressed={choice == option}
+                                    class={choice == option ? "w-full flex items-center gap-3 p-3 rounded-lg border border-accent bg-accent-muted" : "w-full flex items-center gap-3 p-3 rounded-lg border border-border hover:border-border-strong"}
+                                    onClick={() => { choice = option; issue = "" }}>
+                                    <icon svg={pluginLogoSvg(jsonField(option,"pluginId"))} class="size-6 shrink-0" />
+                                    <div class="flex-1 min-w-0 flex flex-col">
+                                        <span class="text-sm text-on-surface-secondary truncate">{jsonField(option,"displayName")}</span>
+                                        <span class="text-xs text-on-surface-muted">{jsonField(option,"resourceTypeId") + " · " + jsonField(option,"outputKey")}</span>
+                                    </div>
+                                    {choice == option ? (<icon name="check" class="size-4 text-accent" />) : null}
+                                </button>
+                            ))}
+                        </div>
+                    ) : (
+                        <textarea id="association-value" ariaLabel={key + " value"} autoComplete="off" spellCheck="false" value={literal} readOnly={saving} placeholder={"Paste " + key + " value..."}
+                            class="w-full h-40 bg-surface-overlay border border-border-strong rounded-lg p-3 text-sm font-mono text-on-surface-secondary focus:border-accent-subtle" onInput={(v: string) => { literal = v; issue = "" }} />
+                    )}
+                    {issue != "" ? (<span role="alert" class="text-xs text-danger whitespace-normal">{issue}</span>) : null}
+                </div>
+                <div class="flex gap-2 p-4 border-t border-border shrink-0">
+                    <button disabled={saving} class="flex-1 flex justify-center py-2 rounded-lg border border-border-strong text-sm text-on-surface-tertiary hover:text-on-surface-secondary" onClick={() => { literal = ""; close(false,"") }}>Cancel</button>
+                    <button class="flex-1 flex justify-center py-2 rounded-lg bg-accent hover:bg-accent-hover text-sm text-on-accent" disabled={disabled}
+                        onClick={() => {
+                            if disabled || saving { return }
+                            saving = true
+                            issue = ""
+                            changeBusy(true)
+                            url := fromResource ? "/associations" : "/associations/literal"
+                            body := fromResource ? providerChoice(rid,key,choice) : "{\"resourceId\":" + jsonQuote(rid) + ",\"fieldKey\":" + jsonQuote(key) + ",\"plaintextValue\":" + jsonQuote(literal) + "}"
+                            spawn (() => {
+                                response := settingsApiPost(org,token,url,body)
+                                if current != instance { return }
+                                saving = false
+                                changeBusy(false)
+                                if jsonField(response,"ok") == "true" {
+                                    literal = ""
+                                    close(true,"")
+                                } else {
+                                    issue = fromResource && jsonField(response,"error") != "" ? jsonField(response,"error") : "Could not update the association."
+                                }
+                            })()
+                        }}>{saving ? "Working…" : "Confirm"}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

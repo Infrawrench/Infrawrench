@@ -1,0 +1,122 @@
+import { jsonValue } from "std/json"
+import { contains, substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+const PAGE_SIZE = 100
+
+func numFromVal(v: Json) number {
+    if v.kind() == "number" { return v.asNum() }
+    if v.kind() == "string" && v.asText() != "" { return parseNumber(v.asText()) }
+    return 0
+}
+
+func fetchAllPages(cfg: Json, httpService: HttpHostServices, basePath: string) Json {
+    var items: Json[] = []
+    var page = 1
+    for true {
+        sep := contains(basePath, "?") ? "&" : "?"
+        path := basePath + sep + "page=" + page + "&per_page=" + PAGE_SIZE
+        res := typedRestRequest(Json {
+            vendor: "PlanetScale",
+            url: cfg.text("baseUrl") + path,
+            errorPath: path,
+            method: "GET",
+            headers: cfg.get("headers"),
+            caCert: cfg.text("caCert"),
+            contentType: "with-body",
+            responseAs: "json"
+        }, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, error: res.text("error"), items: [] }
+        }
+        body := res.get("body")
+        batch := body.kind() == "object" ? body.rows("data") : []
+        for item in batch { items.push(item) }
+        if batch.length < PAGE_SIZE {
+            return Json { ok: true, items }
+        }
+        page = page + 1
+    }
+    return Json { ok: true, items }
+}
+
+export func fetchPlanetScaleCostData(cfg: Json, httpService: HttpHostServices, orgName: string, dateRange: Json) Json {
+    org := encodeUrlComponent(orgName)
+    invRes := fetchAllPages(cfg, httpService, "/organizations/" + org + "/invoices")
+    if !invRes.flag("ok") {
+        return Json { ok: false, error: invRes.text("error"), rows: [] }
+    }
+    fromDate := dateRange.text("fromDate")
+    toDate := dateRange.text("toDate")
+
+    var totals = Json {}
+    var keyOrder: string[] = []
+
+    for invoice in invRes.rows("items") {
+        rawStart := invoice.text("billing_period_start")
+        periodStart := len(rawStart) >= 10 ? substring(rawStart, 0, 10) : rawStart
+        if periodStart == "" || periodStart < fromDate || periodStart > toDate {
+            continue
+        }
+        invId := invoice.text("id")
+        liRes := fetchAllPages(cfg, httpService, "/organizations/" + org + "/invoices/" + encodeUrlComponent(invId) + "/line-items")
+        if !liRes.flag("ok") {
+            return Json { ok: false, error: liRes.text("error"), rows: [] }
+        }
+        lineItems := liRes.rows("items")
+        if lineItems.length == 0 {
+            amt := numFromVal(invoice.get("total"))
+            if finite(amt) && amt != 0 {
+                key := periodStart + "  "
+                existing := totals.get(key)
+                if existing.kind() == "object" {
+                    totals = totals.set(key, existing.set("amount", jsonValue(existing.num("amount") + amt)))
+                } else {
+                    totals = totals.set(key, Json {
+                        date: periodStart,
+                        service: "",
+                        currency: "USD",
+                        amount: amt
+                    })
+                    keyOrder.push(key)
+                }
+            }
+            continue
+        }
+        for item in lineItems {
+            amt := numFromVal(item.get("subtotal"))
+            if !finite(amt) || amt == 0 { continue }
+            service := item.text("metric_name")
+            resId := item.text("database_name") != "" ? item.text("database_name") : item.text("database_id")
+            key := periodStart + " " + service + " " + resId
+            existing := totals.get(key)
+            if existing.kind() == "object" {
+                totals = totals.set(key, existing.set("amount", jsonValue(existing.num("amount") + amt)))
+            } else {
+                var row = Json {
+                    date: periodStart,
+                    service,
+                    currency: "USD",
+                    amount: amt
+                }
+                if resId != "" {
+                    row = row.set("resourceId", jsonValue(resId))
+                }
+                totals = totals.set(key, row)
+                keyOrder.push(key)
+            }
+        }
+    }
+
+    var rows: Json[] = []
+    for k in keyOrder {
+        row := totals.get(k)
+        if row.num("amount") != 0 {
+            rows.push(row)
+        }
+    }
+    return Json { ok: true, rows }
+}

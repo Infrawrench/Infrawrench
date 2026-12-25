@@ -1,0 +1,275 @@
+import { quote, toolLabel } from "./shared"
+import { serviceOverride } from "./service"
+import { policyCommands } from "./policy"
+
+func gitProtocol() string {
+    return `
+align_git_protocol_with_gh() {
+  command -v gh >/dev/null 2>&1 || return 0
+  gh auth status >/dev/null 2>&1 || return 0
+  # Wires credential.helper for HTTPS; harmless when already set.
+  gh auth setup-git >/dev/null 2>&1 || true
+  gh_protocol="$(gh config get git_protocol 2>/dev/null || echo https)"
+  git config --global --unset-all url."https://github.com/".insteadOf 2>/dev/null || true
+  if [ "$gh_protocol" = "ssh" ]; then
+    printf 'gh is set to use SSH for github.com. This VM has no key registered with\\n'
+    printf 'GitHub, so SSH clones will fail. Either switch gh to HTTPS:\\n'
+    printf '  gh config set git_protocol https\\n'
+    printf 'or register a key for this machine:\\n'
+    printf '  ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519 && gh ssh-key add ~/.ssh/id_ed25519.pub\\n'
+    return 0
+  fi
+  git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+  git config --global --add url."https://github.com/".insteadOf "ssh://git@github.com/"
+  printf 'Git will use HTTPS for github.com, matching gh. SSH-style clone URLs are\\n'
+  printf 'rewritten, so tools that hand git git@github.com: still authenticate.\\n'
+}
+`
+}
+
+func waitForLink() string {
+    return `
+# Provisioning the link and bringing up the managed tunnel takes a few
+# seconds, so confirm it here rather than sending the user to go and look.
+printf '\\nWaiting for the environment link to provision'
+link_deadline=$((SECONDS + 150))
+link_ready=0
+while [ "$SECONDS" -lt "$link_deadline" ]; do
+  if t3 connect status --json 2>/dev/null | grep -q '"linked"[[:space:]]*:[[:space:]]*true'; then
+    link_ready=1
+    break
+  fi
+  printf '.'
+  sleep 5
+done
+printf '\\n\\n'
+t3 connect status || true
+if [ "$link_ready" = "1" ]; then
+  printf '\\n\\033[1mReady.\\033[0m Switch back to the T3 Code tab.\\n\\n'
+else
+  printf '\\nThe environment link is still pending. If it stays that way, read the\\n'
+  printf 'server log (journalctl only shows systemd start/stop lines, not the server error):\\n'
+  printf '  t3 service status                                 # shows the log path\\n'
+  printf '  tail -n 200 ~/.t3/userdata/logs/boot-service.log\\n\\n'
+fi
+`
+}
+
+func pair() string {
+    return `
+pair_t3_over_tailscale() {
+  if ! command -v tailscale >/dev/null 2>&1; then
+    printf 'Tailscale is not installed on this VM. Retry setup from Infrawrench to enroll it.\\n' >&2
+    return 0
+  fi
+  if [ "$(id -u)" != 0 ]; then
+    sudo -n tailscale set --operator="$(id -un)" >/dev/null 2>&1 || true
+  fi
+  # Serve needs a moment after a restart before the local server answers.
+  sleep 3
+  if t3 pair --tailscale; then
+    printf '\\n\\033[1mReady.\\033[0m In T3 Code, open Settings > Connections > Add environment and\\n'
+    printf 'paste the pairing link above, or scan its QR code. The link works once and\\n'
+    printf 'expires after five minutes; for another device run: t3 pair --tailscale\\n\\n'
+  else
+    printf '\\nPairing over Tailscale did not complete. Check the VM is on your tailnet\\n'
+    printf '(tailscale status) with MagicDNS and HTTPS enabled for the tailnet, then\\n'
+    printf 'rerun: t3 pair --tailscale\\n\\n'
+  fi
+}
+`
+}
+
+// Policy installation is confirmed before opening the interactive login.
+export func authorize(tool: string, access: string, showPolicy: bool) string { return signInSteps(tool, access, showPolicy, false, "", false) }
+
+// On a server the policy goes in as one of the steps. `known` is false when
+// the policy does not fit this machine: nothing is changed then.
+export func authorizeManaged(tool: string, access: string, known: bool, policy: Json) string {
+    if !known { return signInSteps(tool, access, false, false, "", true) }
+    if !policy.present() { return signInSteps(tool, access, false, false, policyCommands(policy) + "\nremove_t3_policy\n", true) }
+    step := `# The server reads its managed policy only when it starts, so this goes in
+# before the restart below. A policy T3 Code rejects is not installed: the
+# server would refuse to start with it.
+${policyCommands(policy)}
+if install_t3_policy; then
+  printf 'Installed the managed policy at /etc/t3code/policy.json; the restart below applies it.\\n'
+fi
+`
+    return signInSteps(tool, access, true, true, step, true)
+}
+
+func signInSteps(tool: string, access: string, showPolicy: bool, titled: bool, policyStep: string, sandbox: bool) string {
+    viaTailscale := access == "tailscale"
+    label := toolLabel(tool)
+    login := tool == "claude-code" ? "claude auth login" : "codex login --device-auth"
+    status := tool == "claude-code" ? "claude auth status" : "codex login status"
+    steps := 4 - (viaTailscale ? 1 : 0) + (titled ? 1 : 0)
+    var step = 0
+    heading := (title: string) => {
+        step++
+        return `printf '\\n\\033[1m== Step ${step}/${steps}: ${title} ==\\033[0m\\n'`
+    }
+    script := `
+export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:$PATH"
+if command -v mise >/dev/null 2>&1; then
+  eval "$(mise activate bash)" || true
+fi
+hash -r
+
+if ! command -v t3 >/dev/null 2>&1; then
+  echo "The t3 CLI is not installed yet. Wait for VM setup to finish, then reopen this terminal." >&2
+  exec "\${SHELL:-/bin/bash}" -l
+fi
+
+printf '\\033[1mT3 Code setup\\033[0m\\n'
+printf 'Each step opens a browser or device flow. Skip any step with Ctrl-C and rerun it later.\\n'
+
+${
+  viaTailscale
+    ? ""
+    : `${heading("Authorize T3 Connect")}
+# Over SSH the CLI prints a hosted authorization URL and waits for a pasted
+# code, so this works without forwarding port 34338.
+t3 connect link || echo "t3 connect link did not complete. Rerun it with 't3 connect link'." >&2
+`
+}
+${heading("Sign in to " + label)}
+# T3 Code drives this CLI; without a signed-in provider it can install
+# projects but not start a session.
+if ${status} >/dev/null 2>&1; then
+  printf '${label} is already signed in.\\n'
+else
+  ${login} || echo "Sign-in did not complete. Rerun it with '${login}'." >&2
+fi
+
+${heading("Sign in to the GitHub CLI")}
+if ! command -v gh >/dev/null 2>&1; then
+  printf 'The GitHub CLI is not installed; skipping. T3 Code still works, without pull-request actions.\\n'
+elif gh auth status >/dev/null 2>&1; then
+  printf 'The GitHub CLI is already signed in.\\n'
+else
+  gh auth login || echo "gh auth login did not complete. Rerun it with 'gh auth login'." >&2
+fi
+${gitProtocol()}
+align_git_protocol_with_gh
+
+${titled ? heading("Apply the managed T3 Code policy") + "\n" : ""}${policyStep}
+${heading(viaTailscale ? "Start T3 Code and pair over Tailscale" : "Start T3 Code")}
+# \`t3 connect link\` only records intent; the relay link is provisioned by the
+# next server START. The bootstrap already installed the service, so the
+# server is running from BEFORE the link existed and has nothing to reconcile
+# — it has to be restarted.
+#
+# It must be a real restart. \`t3 service install\`/\`update\` both short-circuit
+# on "already installed and current" and return without touching the unit, so
+# neither can do this. The unit is a systemd *user* unit (the installer also
+# sets \`loginctl enable-linger\`), hence --user and XDG_RUNTIME_DIR.
+${serviceOverride(sandbox)}
+restart_t3_service() {
+  if ! command -v systemctl >/dev/null 2>&1; then
+    printf 'No systemd on this VM. Start the server yourself with: t3 serve\\n'
+    return 0
+  fi
+  # Covers a VM whose bootstrap skipped the service install.
+  t3 service install >/dev/null 2>&1 || true
+  # Also repairs VMs bootstrapped before the drop-ins existed — without them
+  # the server cannot see gh/claude/codex (source control silently fails) and
+  # runs at the same CPU priority as the agent processes it hosts. The restart
+  # below is what puts either into effect.
+  install_t3_service_dropins
+  : "\${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
+  export XDG_RUNTIME_DIR
+  if systemctl --user restart t3code.service 2>/dev/null; then
+    printf 'Restarted the T3 Code service.\\n'
+    return 0
+  fi
+  if systemctl restart t3code.service 2>/dev/null; then
+    printf 'Restarted the T3 Code service.\\n'
+    return 0
+  fi
+  printf 'Could not restart the T3 Code service automatically.\\n'
+  printf 'Run this yourself, then rerun this step:\\n'
+  printf '  systemctl --user restart t3code.service\\n'
+  return 0
+}
+restart_t3_service
+${
+  viaTailscale
+    ? `${pair()}
+pair_t3_over_tailscale
+`
+    : waitForLink()
+}${
+    showPolicy
+      ? `
+# Confirms the running server loaded the policy just installed (it prints
+# "Restart T3 Code to apply the installed policy" if it is still on an old one).
+t3 policy show || true
+`
+      : ""
+  }
+exec "\${SHELL:-/bin/bash}" -l
+`
+    return "bash -lc " + quote(script)
+}
+
+export func logout() string {
+    script := `
+export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:$PATH"
+if command -v mise >/dev/null 2>&1; then
+  eval "$(mise activate bash)" || true
+fi
+command -v t3 >/dev/null 2>&1 || exit 0
+t3 connect logout || true
+exit 0
+`
+    return "timeout 90s bash -lc " + quote(script)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains } from "std/testing"
+    import { contains } from "std/str"
+    import { checkShellSyntax, extractBashScript } from "../test_fixture"
+
+    [test]
+    func t3_authorize_and_logout_preserve_reference_flows() {
+        out := logout()
+        checkShellSyntax(out)
+        assertContains(out, "timeout 90s bash -lc ")
+        outInner := extractBashScript(out)
+        assertContains(outInner, "command -v t3 >/dev/null 2>&1 || exit 0")
+        assertContains(outInner, "t3 connect logout || true")
+
+        for tool in ["codex", "claude-code"] {
+            expectedLogin := tool == "claude-code" ? "claude auth login" : "codex login --device-auth"
+            expectedStatus := tool == "claude-code" ? "claude auth status" : "codex login status"
+            for access in ["t3-connect", "tailscale"] {
+                unchecked := authorize(tool, access, false)
+                checkShellSyntax(unchecked)
+                inner := extractBashScript(unchecked)
+                assert(!contains(inner, "IS_SANDBOX=1"))
+                assert(!contains(inner, "t3 policy show"))
+                assertContains(inner, expectedLogin)
+                assertContains(inner, expectedStatus)
+                if access == "tailscale" {
+                    assertContains(inner, "Step 3/3: Start T3 Code and pair over Tailscale")
+                    assertContains(inner, "t3 pair --tailscale")
+                    assert(!contains(inner, "Step 1/4: Authorize T3 Connect"))
+                } else {
+                    assertContains(inner, "Step 1/4: Authorize T3 Connect")
+                    assertContains(inner, "t3 connect link")
+                    assertContains(inner, "Step 4/4: Start T3 Code")
+                    assertContains(inner, "t3 connect status --json")
+                }
+
+                checked := authorize(tool, access, true)
+                checkShellSyntax(checked)
+                checkedInner := extractBashScript(checked)
+                assertContains(checkedInner, "t3 policy show")
+                assert(!contains(checkedInner, "install_t3_policy"))
+            }
+        }
+    }
+}

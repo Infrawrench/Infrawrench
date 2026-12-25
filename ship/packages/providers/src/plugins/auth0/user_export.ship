@@ -1,0 +1,384 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, sleep, isoMillis } from "std/time"
+import { fromBase64 } from "std/bytes"
+import { bytesToHex } from "std/crypto"
+import { gunzip } from "std/archive"
+import { resolveUrl } from "std/url"
+import { dict, Dict } from "std/collections"
+import {
+    pathEncode,
+    reportUnreadListPart,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { SecretHostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import { sendRaw } from "./api"
+
+func exportPath() string { return "/jobs/users-exports" }
+func maxUsers() number { return 100000 }
+func exportEveryMs() number { return 6 * 60 * 60 * 1000 }
+func waitForNewJobMs() number { return 60000 }
+func waitStepMs() number { return 5000 }
+func stateField() string { return "usersExportJob" }
+func maxMissingShare() number { return 0.01 }
+
+func exportRequestBody() Json {
+    return Json {
+        format: "json",
+        limit: maxUsers() + 1,
+        fields: [
+            Json { name: "user_id" },
+            Json { name: "email" },
+            Json { name: "name" },
+            Json { name: "nickname" },
+            Json { name: "email_verified" },
+            Json { name: "blocked" },
+            Json { name: "identities[0].connection", export_as: "connection" },
+            Json { name: "logins_count" },
+            Json { name: "last_login" },
+            Json { name: "last_ip" },
+            Json { name: "created_at" },
+            Json { name: "updated_at" }
+        ]
+    }
+}
+
+func everyRow() Json {
+    return Json { idPrefixes: [""] }
+}
+
+func fieldText(val: Json) string {
+    return val.kind() == "string" && val.asText() != "" ? val.asText() : ""
+}
+
+func fieldFlag(val: Json) bool {
+    if val.kind() == "boolean" { return val.asBool() }
+    if val.kind() == "string" { return val.asText() == "true" }
+    return false
+}
+
+func fieldCount(val: Json) Json {
+    if val.kind() == "number" && finite(val.asNum()) {
+        return jsonValue(val.asNum())
+    }
+    if val.kind() == "string" && val.asText() != "" {
+        n := parseNumber(val.asText())
+        if finite(n) { return jsonValue(n) }
+    }
+    return jsonValue(null)
+}
+
+func readExportState(stored: string) Json {
+    if stored == "" { return jsonValue(null) }
+    parsed := readJson(stored)
+    if parsed.kind() == "object" && parsed.text("jobId") != "" {
+        return parsed
+    }
+    return jsonValue(null)
+}
+
+func lineToUser(line: Json) Json {
+    if line.kind() != "object" { return jsonValue(null) }
+    id := fieldText(line.get("user_id"))
+    if id == "" { return jsonValue(null) }
+
+    var connection = fieldText(line.get("connection"))
+    if connection == "" {
+        connection = fieldText(line.get("identities[0].connection"))
+    }
+    if connection == "" {
+        idents := line.rows("identities")
+        if idents.length > 0 {
+            connection = fieldText(idents[0].get("connection"))
+        }
+    }
+
+    var user = Json {
+        user_id: id,
+        email_verified: fieldFlag(line.get("email_verified")),
+        blocked: fieldFlag(line.get("blocked")),
+        identities: connection != "" ? [Json { connection }] : []
+    }
+    logins := fieldCount(line.get("logins_count"))
+    if logins.kind() == "number" {
+        user = user.set("logins_count", logins)
+    }
+    optKeys := ["email", "name", "nickname", "last_login", "last_ip", "created_at", "updated_at"]
+    for k in optKeys {
+        v := fieldText(line.get(k))
+        if v != "" {
+            user = user.set(k, jsonValue(v))
+        }
+    }
+    return user
+}
+
+func decodeExportText(res: Json) string {
+    b64 := res.text("bodyBase64")
+    if b64 != "" {
+        rawBytes := fromBase64(b64)
+        if rawBytes.present() {
+            if rawBytes.size() >= 2 && bytesToHex(rawBytes.slice(0, 2)) == "1f8b" {
+                unzipped := gunzip(rawBytes, 128 * 1024 * 1024)
+                if unzipped.present() { return unzipped.text() }
+            }
+            return rawBytes.text()
+        }
+    }
+    return res.text("body")
+}
+
+func readExportFile(httpService: HttpHostServices, caCert: string, location: string) Json {
+    parsedUrl := resolveUrl(location, "")
+    if parsedUrl.kind() != "object" || parsedUrl.text("scheme") != "https" {
+        return Json {
+            "ok": false,
+            overCap: false,
+            "error": "Auth0 plugin: the user export's location is not https"
+        }
+    }
+    res := sendRaw(Json {
+        url: location,
+        method: "GET",
+        headers: Json {},
+        binary: true
+    }, httpService, caCert)
+    if !res.flag("ok") {
+        return Json { "ok": false, overCap: false, "error": res.text("error") }
+    }
+    status := res.num("status")
+    if status < 200 || status >= 300 {
+        return Json {
+            "ok": false,
+            overCap: false,
+            "error": "Auth0 plugin: downloading the user export answered " + status
+        }
+    }
+    rawText := decodeExportText(res)
+    users := dict<Json>()
+    var order: string[] = []
+    for rawLine in split(rawText, "\n") {
+        trimmed := trim(rawLine)
+        if trimmed == "" { continue }
+        lineObj := readJson(trimmed)
+        if lineObj.kind() != "object" {
+            return Json {
+                "ok": false,
+                overCap: false,
+                "error": "Auth0 plugin: invalid JSON line in user export"
+            }
+        }
+        user := lineToUser(lineObj)
+        if user.kind() != "object" { continue }
+        uid := user.text("user_id")
+        if !users.has(uid) {
+            order.push(uid)
+        }
+        users.put(uid, user)
+        if users.size() > maxUsers() {
+            return Json { "ok": true, overCap: true, users: [], ids: [] }
+        }
+    }
+    var list: Json[] = []
+    for uid in order {
+        list.push(users.getOr(uid, Json {}))
+    }
+    return Json { "ok": true, overCap: false, users: list }
+}
+
+func matchesSearch(newest: Json[], exportedMap: Dict<Json>, startedAt: number) bool {
+    if exportedMap.size() == 0 { return false }
+    var expectedCount = 0
+    var missingCount = 0
+    for u in newest {
+        createdAt := u.text("created_at")
+        if createdAt == "" { continue }
+        createdMs := isoMillis(createdAt)
+        if !finite(createdMs) || createdMs >= startedAt { continue }
+        expectedCount = expectedCount + 1
+        uid := u.text("user_id")
+        if uid == "" || !exportedMap.has(uid) {
+            missingCount = missingCount + 1
+        }
+    }
+    return missingCount <= expectedCount * maxMissingShare()
+}
+
+func makeOverCapError() Json {
+    errVal := listTruncatedError("Auth0", exportPath(), maxUsers(), 0, maxUsers())
+    return Json { "ok": false, items: [], "error": errVal.errorMessage(), incompleteList: true }
+}
+
+export func usersPastSearch(
+    apiGetFn: (path: string) => Json,
+    apiPostFn: (path: string, body: Json) => Json,
+    secrets: SecretHostServices,
+    httpService: HttpHostServices,
+    caCert: string,
+    stateResourceId: string,
+    newest: Json[]
+) Json {
+    if !canKeep(secrets) {
+        errVal := listTruncatedError("Auth0", "/users", newest.length, 0, newest.length)
+        return Json { "ok": false, items: [], "error": errVal.errorMessage(), incompleteList: true }
+    }
+
+    saveState := (st: Json) => keepValue(secrets, stateResourceId, stateField(), st.encode())
+
+    kept := readKept(secrets, stateResourceId, stateField())
+    if !kept.flag("ok") { return kept }
+    state := readExportState(kept.text("value"))
+    hasState := state.kind() == "object"
+    hasDoneAt := hasState && state.get("doneAt").kind() == "number"
+    recent := hasDoneAt && (now() - state.num("doneAt") < exportEveryMs())
+
+    if recent && state.flag("overCap") {
+        return makeOverCapError()
+    }
+    if recent && reportUnreadListPart(everyRow()) {
+        return Json { "ok": true, items: newest }
+    }
+
+    var current = hasState && (recent || !hasDoneAt) ? state : jsonValue(null)
+    var job = jsonValue(null)
+    if current.kind() == "object" {
+        jRes := apiGetFn("/jobs/" + pathEncode(current.text("jobId")))
+        if jRes.flag("ok") {
+            job = jRes.get("body")
+        } else if jRes.num("status") == 402 || jRes.num("status") == 403 {
+            if reportUnreadListPart(everyRow()) {
+                return Json { "ok": true, items: newest }
+            }
+            return Json { "ok": false, items: [], "error": jRes.text("error"), status: jRes.num("status") }
+        } else if jRes.num("status") != 404 {
+            return Json { "ok": false, items: [], "error": jRes.text("error"), status: jRes.num("status") }
+        }
+    }
+
+    if current.kind() != "object" || job.kind() != "object" {
+        createdRes := apiPostFn(exportPath(), exportRequestBody())
+        if !createdRes.flag("ok") {
+            stCode := createdRes.num("status")
+            if (stCode == 402 || stCode == 403) && reportUnreadListPart(everyRow()) {
+                return Json { "ok": true, items: newest }
+            }
+            return Json { "ok": false, items: [], "error": createdRes.text("error"), status: stCode }
+        }
+        created := createdRes.get("body")
+        jobId := created.text("id")
+        if jobId == "" {
+            return Json { "ok": false, items: [], "error": "Auth0 plugin: the user export answered no job id" }
+        }
+        current = Json { jobId, startedAt: now() }
+        saved := saveState(current)
+        if !saved.flag("ok") { return saved.set("items", jsonValue([])) }
+
+        deadline := now() + waitForNewJobMs()
+        var polled = jsonValue(null)
+        for true {
+            pRes := apiGetFn("/jobs/" + pathEncode(jobId))
+            if !pRes.flag("ok") {
+                stCode := pRes.num("status")
+                if (stCode == 402 || stCode == 403) && reportUnreadListPart(everyRow()) {
+                    return Json { "ok": true, items: newest }
+                }
+                return Json { "ok": false, items: [], "error": pRes.text("error"), status: stCode }
+            }
+            polled = pRes.get("body")
+            jStatus := polled.text("status")
+            if jStatus == "completed" || jStatus == "failed" || now() >= deadline {
+                break
+            }
+            sleep(waitStepMs())
+        }
+        job = polled
+    }
+
+    finishState := (overCapFlag: bool) => {
+        if current.kind() == "object" && current.get("doneAt").kind() != "number" {
+            var next = current.set("doneAt", jsonValue(now()))
+            if overCapFlag { next = next.set("overCap", jsonValue(true)) }
+            return saveState(next)
+        }
+        return Json { "ok": true }
+    }
+
+    jobStatus := job.text("status")
+    if jobStatus == "failed" {
+        finishState(false)
+        detail := job.text("status_details") != "" ? job.text("status_details") : "no detail"
+        return Json { "ok": false, items: [], "error": "Auth0 plugin: the user export failed: " + detail }
+    }
+    if jobStatus != "completed" {
+        if reportUnreadListPart(everyRow()) {
+            return Json { "ok": true, items: newest }
+        }
+        pctVal := job.get("percentage_done")
+        progress := pctVal.kind() == "number" ? " (" + pctVal.asNum() + "% done)" : ""
+        return Json {
+            "ok": false,
+            items: [],
+            "error": "Auth0 is still exporting this tenant's users" + progress + ", because it has more than the 1,000 its search returns. Try again in a few minutes."
+        }
+    }
+
+    location := job.text("location")
+    if location == "" {
+        return Json { "ok": false, items: [], "error": "Auth0 plugin: the finished user export has no location" }
+    }
+
+    fileRes := readExportFile(httpService, caCert, location)
+    if !fileRes.flag("ok") {
+        return Json { "ok": false, items: [], "error": fileRes.text("error") }
+    }
+    if fileRes.flag("overCap") {
+        finishState(true)
+        return makeOverCapError()
+    }
+
+    exportedList := fileRes.rows("users")
+    exportedMap := dict<Json>()
+    var exportedIdOrder: string[] = []
+    for u in exportedList {
+        uid := u.text("user_id")
+        if uid == "" { continue }
+        if !exportedMap.has(uid) {
+            exportedIdOrder.push(uid)
+        }
+        exportedMap.put(uid, u)
+    }
+
+    if !matchesSearch(newest, exportedMap, current.num("startedAt")) {
+        finishState(false)
+        return Json {
+            "ok": false,
+            items: [],
+            "error": "Auth0 plugin: the user export does not match what the user search returns, so it was not used. The users already listed stay."
+        }
+    }
+
+    for u in newest {
+        uid := u.text("user_id")
+        if uid != "" {
+            if !exportedMap.has(uid) {
+                exportedIdOrder.push(uid)
+            }
+            exportedMap.put(uid, u)
+        }
+    }
+
+    if exportedMap.size() > maxUsers() {
+        finishState(true)
+        return makeOverCapError()
+    }
+    saved := finishState(false)
+    if !saved.flag("ok") { return saved.set("items", jsonValue([])) }
+
+    var merged: Json[] = []
+    for uid in exportedIdOrder {
+        merged.push(exportedMap.getOr(uid, Json {}))
+    }
+    return Json { "ok": true, items: merged }
+}

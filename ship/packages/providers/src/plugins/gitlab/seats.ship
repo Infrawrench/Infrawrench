@@ -1,0 +1,178 @@
+import { jsonValue } from "std/json"
+import { toLower, split, indexOf, substring, len } from "std/str"
+import { testPattern } from "std/regex"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { gitlabCom, glDelete, glGet, glGetAll, statusOf } from "./api"
+
+export func gitlabProduct() string {
+    return "GitLab"
+}
+
+const LIST_PRICE_NOTE = "about.gitlab.com/pricing, 2026-10 (billed annually)"
+const MAX_PAGES = 500
+
+func paidPlanInfo(plan: string) Json {
+    if plan == "premium" || plan == "silver" {
+        return Json { paid: true, seatType: "Premium", monthly: 29 }
+    }
+    if plan == "ultimate" || plan == "gold" {
+        return Json { paid: true, seatType: "Ultimate", monthly: null }
+    }
+    if plan == "bronze" {
+        return Json { paid: true, seatType: "Bronze", monthly: null }
+    }
+    if plan == "ultimate_trial_paid_customer" {
+        return Json { paid: true, seatType: "Paid subscription (Ultimate trial)", monthly: null }
+    }
+    return Json { paid: false }
+}
+
+export func isGitLabCom(ctx: Json) bool {
+    return ctx.text("baseUrl") == gitlabCom()
+}
+
+export func topLevelGroups(ctx: Json, httpService: HttpHostServices, groupValue: string) Json {
+    if groupValue != "" {
+        gRes := glGet(ctx, httpService, "/groups/" + pathEncode(groupValue), Json { with_projects: false })
+        if !gRes.flag("ok") { return gRes }
+        group := gRes.get("body")
+        parentId := group.get("parent_id")
+        hasParent := parentId.present() && parentId.kind() != "null" && parentId.asText() != "" && parentId.asText() != "0"
+        if !hasParent {
+            return Json { ok: true, groups: [group] }
+        }
+        parts := split(group.text("full_path"), "/")
+        rootPath := parts.length > 0 ? parts[0] : group.text("full_path")
+        rootRes := glGet(ctx, httpService, "/groups/" + pathEncode(rootPath), Json { with_projects: false })
+        if !rootRes.flag("ok") { return rootRes }
+        return Json { ok: true, groups: [rootRes.get("body")] }
+    }
+    res := glGetAll(
+        ctx,
+        httpService,
+        "/groups",
+        Json { top_level_only: true, min_access_level: 50, order_by: "id" },
+        MAX_PAGES,
+        false
+    )
+    if !res.flag("ok") { return res }
+    return Json { ok: true, groups: res.get("items") }
+}
+
+export func mapBillableMember(m: Json, group: Json, plan: string) Json {
+    info := paidPlanInfo(plan)
+    removable := m.get("removable").kind() != "boolean" || m.flag("removable")
+    rawEmail := m.text("email") != "" ? m.text("email") : m.text("public_email")
+    emailVal := rawEmail != "" ? jsonValue(toLower(rawEmail)) : jsonValue(null)
+    nameVal := m.text("name") != "" ? jsonValue(m.text("name")) : jsonValue(null)
+    loginVal := m.text("username") != "" ? jsonValue(m.text("username")) : jsonValue(null)
+    lastAct := m.text("last_activity_on") != "" ? jsonValue(m.text("last_activity_on")) : jsonValue(null)
+    assignedAt := m.text("created_at") != "" ? jsonValue(m.text("created_at")) : jsonValue(null)
+    seatType := info.flag("paid") ? info.text("seatType") : plan
+
+    var price = jsonValue(null)
+    if info.flag("paid") && info.get("monthly").kind() == "number" {
+        price = Json {
+            monthly: info.num("monthly"),
+            currency: "USD",
+            source: "list-price",
+            note: LIST_PRICE_NOTE
+        }
+    }
+
+    groupId := group.text("id")
+    return Json {
+        memberId: m.text("id"),
+        seatKey: groupId,
+        name: nameVal,
+        email: emailVal,
+        login: loginVal,
+        product: gitlabProduct(),
+        category: "source-control",
+        seatType,
+        price,
+        activity: Json {
+            basis: "last-activity",
+            lastActiveAt: lastAct,
+            source: "GitLab last activity"
+        },
+        assignedAt,
+        removable,
+        removalNote: removable
+            ? "Removed from the group, its subgroups and projects. The subscription's seat count stays billed until renewal."
+            : "Billed only through a group or project shared with another group; remove that share, or the user from the invited group, in GitLab.",
+        downgrade: null,
+        context: Json {
+            groupId,
+            groupPath: group.text("full_path")
+        }
+    }
+}
+
+export func fetchGitLabSeats(ctx: Json, httpService: HttpHostServices, groupValue: string) Json {
+    if !isGitLabCom(ctx) {
+        return Json { ok: true, seats: [] }
+    }
+    groupsRes := topLevelGroups(ctx, httpService, groupValue)
+    if !groupsRes.flag("ok") { return groupsRes }
+    var out: Json[] = []
+    for group in groupsRes.rows("groups") {
+        gId := group.text("id")
+        nsRes := glGet(ctx, httpService, "/namespaces/" + pathEncode(gId), Json {})
+        if !nsRes.flag("ok") { return nsRes }
+        ns := nsRes.get("body")
+        plan := toLower(ns.text("plan"))
+        info := paidPlanInfo(plan)
+        if !info.flag("paid") { continue }
+        if ns.flag("trial") && plan != "ultimate_trial_paid_customer" { continue }
+        mRes := glGetAll(ctx, httpService, "/groups/" + pathEncode(gId) + "/billable_members", Json {}, MAX_PAGES, false)
+        if !mRes.flag("ok") { return mRes }
+        for m in mRes.rows("items") {
+            if m.text("state") == "awaiting" { continue }
+            out.push(mapBillableMember(m, group, plan))
+        }
+    }
+    return Json { ok: true, seats: out }
+}
+
+func detailAfterColon(msg: string) string {
+    idx := indexOf(msg, ": ")
+    if idx < 0 { return msg }
+    return substring(msg, idx + 2, len(msg))
+}
+
+export func removeGitLabSeat(ctx: Json, httpService: HttpHostServices, groupId: string, userId: string, label: string) Json {
+    if !testPattern("^\\d+$", "", groupId) || !testPattern("^\\d+$", "", userId) {
+        return Json {
+            ok: false,
+            error: "GitLab plugin: this seat has no group or user id to remove."
+        }
+    }
+    res := glDelete(ctx, httpService, "/groups/" + pathEncode(groupId) + "/billable_members/" + pathEncode(userId), Json {})
+    if !res.flag("ok") {
+        st := statusOf(res)
+        if st == 403 {
+            return Json {
+                ok: false,
+                error: "GitLab refused to remove " + label + ": removing billable members needs the Owner role on the top-level group and a token with the api scope."
+            }
+        }
+        if st == 400 || st == 405 || st == 422 {
+            detail := detailAfterColon(res.text("error"))
+            suffix := detail != "" ? ": " + detail : ""
+            return Json {
+                ok: false,
+                error: "GitLab refused to remove " + label + suffix + ". A member billed through a shared group, or the group's last owner, has to be changed in GitLab."
+            }
+        }
+        return res
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            effective: "end-of-cycle",
+            message: "GitLab is removing " + label + " from the group, its subgroups and projects; the seat frees up once that finishes, in a few minutes, but seats already bought stay billed until the subscription renews."
+        }
+    }
+}

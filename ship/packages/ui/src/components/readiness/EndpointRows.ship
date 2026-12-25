@@ -1,0 +1,105 @@
+import { includes, slice } from "std/collections"
+import { join, trim, toUpper } from "std/str"
+import { dateLabel, textOr } from "../records"
+import { statusName, tone } from "./labels"
+
+func endpointCaption(item: Json) string {
+    origin := item.text("origin") == "manual" ? "Added by hand" : "Discovered"
+    return toUpper(item.text("protocol")) + " · " + origin + (item.flag("enabled") ? "" : " · Off")
+}
+
+func certificateLabel(certificate: Json) string {
+    if !certificate.present() { return "-" }
+    return trim(certificate.text("algorithm") + " " + textOr(certificate.text("keySize"),certificate.text("curve")))
+}
+
+func groupNote(value: string) string {
+    if value == "yes" { return "Accepts a hybrid group" }
+    if value == "no" { return "Refuses a hybrid group" }
+    if value == "unconfirmed" { return "Hybrid support not confirmed" }
+    return ""
+}
+
+func EndpointCells(item: Json, open: (location: string) => void) {
+    last := item.get("latestProbe")
+    keys := last.get("ssh").rows("kexAlgorithms")
+    note := groupNote(last.text("hybridSupported"))
+    resource := item.get("resource")
+    name := item.text("host") + ":" + item.num("port")
+    var names: string[] = []
+    for entry in slice(keys,0,3) { names.push(entry.asText()) }
+    if keys.length > 3 { names.push("and " + (keys.length - 3) + " more") }
+    return (
+        <div class="flex flex-1 items-start text-xs text-on-surface-secondary">
+            <div class="w-48 px-3 flex flex-col">
+                <span class={"text-sm font-medium break-words " + (item.flag("enabled") ? "text-on-surface" : "text-on-surface-tertiary")}>{name}</span>
+                <span class="text-xs text-on-surface-tertiary">{endpointCaption(item)}</span>
+                {resource.present() ? (
+                    <button class="text-left text-xs hover:underline" disabled={resource.text("resourceId") == ""} onClick={() => { open(resource.encode()) }}>
+                        {resource.text("displayName") + (resource.num("count") > 1 ? " and " + (resource.num("count") - 1) + " more" : "")}
+                    </button>
+                ) : null}
+            </div>
+            <div class="w-[132px] px-3">
+                <span class={"rounded-md px-2 py-0.5 text-[11px] font-medium " + tone(item.text("status"))}>{statusName(item.text("status"))}</span>
+            </div>
+            <span class="w-44 px-3">{textOr(dateLabel(last.text("checkedAt"),"instant"),"-")}</span>
+            <span class="w-24 px-3">{textOr(last.text("tlsVersion"),"-")}</span>
+            <div class="w-40 px-3 flex flex-col">
+                <span class="font-mono break-words">{textOr(last.text("negotiatedGroup"),"-")}</span>
+                {note != "" ? (<span class="text-on-surface-tertiary whitespace-normal">{note}</span>) : null}
+            </div>
+            <span class="w-36 px-3 font-mono break-words">{certificateLabel(last.get("certificate"))}</span>
+            <span class="flex-1 px-3 font-mono whitespace-pre-wrap">{textOr(join(names,"\n"),"-")}</span>
+        </div>
+    )
+}
+
+// `cooling` are the endpoints probed moments ago; `probing` is the one being asked now.
+export func EndpointRows(
+    rows: Json[], configure: bool, busy: bool, canProbe: bool, probing: string, cooling: string[], cooldown: number, probe: (id: string) => void,
+    open: (location: string) => void, edit: (row: Json) => void, request: (row: Json, remove: bool) => void,
+) {
+    var confirming = ""
+    action := "text-xs text-on-surface-tertiary hover:text-on-surface disabled:opacity-50"
+    return (
+        <div class="overflow-x-auto rounded-xl border border-border">
+            <div class="flex flex-col min-w-[1460px]">
+                <div class="flex py-2 text-xs text-on-surface-tertiary font-medium">
+                    <span class="w-48 px-3">Endpoint</span><span class="w-[132px] px-3">Status</span>
+                    <span class="w-44 px-3">Last checked</span><span class="w-24 px-3">TLS version</span>
+                    <span class="w-40 px-3">Group</span><span class="w-36 px-3">Certificate</span>
+                    <span class="flex-1 px-3">SSH key exchange</span>
+                </div>
+                {rows.map((item) => (
+                    <div class="flex flex-col border-t border-border hover:bg-surface-raised">
+                        <div class="flex items-start py-2.5">
+                            <EndpointCells item={item} open={open} />
+                            {configure ? (
+                                <div class="w-72 px-3 flex justify-end gap-3">
+                                    <button class={action} disabled={busy || !canProbe || !item.flag("enabled") || includes(cooling,item.text("id"))}
+                                        title={includes(cooling,item.text("id")) ? "Probed just now. Try again in " + cooldown + " seconds." : ""}
+                                        onClick={() => { probe(item.text("id")) }}>{probing == item.text("id") ? "Probing…" : "Probe now"}</button>
+                                    <button class={action} disabled={busy} onClick={() => { request(item,false) }}>{item.flag("enabled") ? "Turn off" : "Turn on"}</button>
+                                    {item.text("origin") == "manual" ? (
+                                        <div class="flex gap-3">
+                                            <button class={action} disabled={busy} onClick={() => { edit(item) }}>Edit</button>
+                                            <button class="text-xs text-danger" disabled={busy} onClick={() => { confirming = item.text("id") }}>Remove</button>
+                                        </div>
+                                    ) : null}
+                                </div>
+                            ) : null}
+                        </div>
+                        {configure && confirming != "" && item.text("id") == confirming ? (
+                            <div class="px-3 pb-3 flex items-center gap-3 text-xs">
+                                <span>{"Remove " + item.text("host") + ":" + item.num("port") + " and what its probes saw?"}</span>
+                                <button class="text-danger" disabled={busy} onClick={() => { confirming = ""; request(item,true) }}>Confirm</button>
+                                <button onClick={() => { confirming = "" }}>Cancel</button>
+                            </div>
+                        ) : null}
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}

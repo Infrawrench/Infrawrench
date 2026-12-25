@@ -1,0 +1,138 @@
+import { jsonValue } from "std/json"
+import { dict } from "std/collections"
+import { replace } from "std/str"
+import { testPattern } from "std/regex"
+import { now, isoFromMillis } from "std/time"
+import { finite, parseNumber } from "std/math"
+import { ClientReply, HostServices, PluginClient, sshOf } from "@infrawrench/ship-plugin-base/types"
+import { lendSshHost } from "./ci_credential"
+import { runCiPreflight, runCiStart, runCiStatus, runCiTeardown, runCiListTagged } from "./ci_executor"
+
+func shellQuote(value: string) string {
+    if testPattern("^[A-Za-z0-9._~@%+=:,/-]+$", "", value) { return value }
+    return "'" + replace(value, "'", "'\\''") + "'"
+}
+
+func listTargets(host: string, port: string, username: string, typeId: string, accountId: string) Json[] {
+    if typeId != "ssh-target" { return [] }
+    timestamp := isoFromMillis(now())
+    return [
+        Json {
+            id: accountId + ":ssh-target:" + host,
+            pluginId: "ssh",
+            resourceTypeId: "ssh-target",
+            accountId,
+            displayName: host,
+            externalId: host,
+            fields: Json { host, port, username },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }
+    ]
+}
+
+export func createSshClient(credentials: Json, services: HostServices) PluginClient | null {
+    host := credentials.text("host")
+    port := credentials.get("port").present() && credentials.get("port").kind() != "null"
+        ? credentials.text("port")
+        : "22"
+    username := credentials.get("username").present() && credentials.get("username").kind() != "null"
+        ? credentials.text("username")
+        : "root"
+    privateKey := credentials.text("privateKey")
+    ssh := sshOf(services)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("lendCiCredential", (args: Json[]) => {
+        request := args.length > 0 ? args[0] : Json {}
+        return lendSshHost(credentials, request, ssh)
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        return runCiPreflight(ssh, kind)
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        return runCiStart(ssh, host, spec)
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        return runCiStatus(ssh, handle)
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        return runCiTeardown(ssh, handle)
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        return runCiListTagged(ssh, host, tagKey)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => ClientReply.Ok(jsonValue(listTargets(host, port, username, typeId, accountId))),
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            resources := listTargets(host, port, username, typeId, accountId)
+            for item in resources {
+                if item.text("id") == resourceId { return ClientReply.Ok(item) }
+            }
+            if resources.length > 0 { return ClientReply.Ok(resources[0]) }
+            return ClientReply.Err("Resource not found", 0)
+        },
+        resolveOutput: (typeId: string, _resourceId: string, outputKey: string, _accountId: string) => {
+            if typeId != "ssh-target" { return ClientReply.Ok(jsonValue("")) }
+            if outputKey == "host" { return ClientReply.Ok(jsonValue(host)) }
+            if outputKey == "port" { return ClientReply.Ok(jsonValue(port)) }
+            if outputKey == "username" { return ClientReply.Ok(jsonValue(username)) }
+            if outputKey == "sshCommand" {
+                return ClientReply.Ok(jsonValue("ssh -p " + shellQuote(port) + " " + shellQuote(username + "@" + host)))
+            }
+            return ClientReply.Ok(jsonValue(""))
+        },
+        fetchDashboardStats: (_opts: Json) => ClientReply.Ok(jsonValue([
+            Json { label: "Host", value: host + ":" + port },
+            Json { label: "User", value: username }
+        ])),
+        renderDetail: (resource: Json) => ClientReply.Ok(Json {
+            title: resource.text("displayName"),
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Connection",
+                    children: [
+                        Json {
+                            kind: "key-value-list",
+                            items: [
+                                Json { key: "Host", value: host },
+                                Json { key: "Port", value: port },
+                                Json { key: "Username", value: username }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }),
+        renderSidebarItem: (resource: Json) => Json {
+            id: resource.text("id"),
+            label: resource.text("displayName")
+        },
+        getSshConfig: () => {
+            parsedPort := parseNumber(port)
+            portNum := finite(parsedPort) ? parsedPort : 22
+            return ClientReply.Ok(Json {
+                host,
+                port: portNum,
+                username,
+                privateKey
+            })
+        },
+        capabilities
+    }
+}

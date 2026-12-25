@@ -1,0 +1,56 @@
+import { jsonField, jsonStrings } from "std/json"
+import { primary, secondary } from "../settings/styles"
+import { Progress } from "./List"
+
+export func Header(view: string, closed: bool, busy: string, alias: string, input: (value: string) => void, change: (op: string, row: string, value: string) => void) {
+    aliases := jsonStrings(jsonField(view,"aliases"))
+    return (
+        <div class="flex flex-col shrink-0">
+            <div class="flex flex-wrap items-start justify-between gap-4 mb-4">
+                <div class="flex flex-col">
+                    <h1 class="text-xl font-semibold">{jsonField(view,"name")}</h1>
+                    <p class="text-sm text-on-surface-tertiary whitespace-normal">{jsonField(view,"info")}</p>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                    <Progress value={jsonField(view,"progress")} />
+                    {!closed ? (
+                        <button disabled={busy != ""} class={secondary()} onClick={() => { change("rescan","","") }}>{busy == "rescan" ? "Rescanning…" : "Rescan"}</button>
+                    ) : null}
+                    <button class={secondary()} disabled={busy != ""} onClick={() => { change("export","","") }}>Export CSV</button>
+                    {closed ? (
+                        <button class={secondary()} disabled={busy != ""} onClick={() => { change("status","","open") }}>Reopen</button>
+                    ) : (
+                        <div class="flex items-center gap-2">
+                            <button class={primary()} disabled={busy != ""} onClick={() => { change("status","","completed") }}>Complete</button>
+                            <button class={secondary()} disabled={busy != ""} onClick={() => { change("cancel","","") }}>Cancel offboarding</button>
+                        </div>
+                    )}
+                </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 mb-4 text-xs">
+                <span class="text-on-surface-faint">Aliases</span>
+                {aliases.length == 0 ? (<span class="text-on-surface-faint">None</span>) : null}
+                {aliases.map((value) => (
+                    <div class="flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-on-surface-secondary">
+                        <span>{value}</span>
+                        {!closed ? (
+                            <button ariaLabel={"Remove alias " + value} class="text-on-surface-faint hover:text-on-surface" disabled={busy != ""} onClick={() => { change("remove-alias","",value) }}>
+                                <icon name="x" class="size-3" />
+                            </button>
+                        ) : null}
+                    </div>
+                ))}
+                {!closed ? (
+                    <input id="offboard-alias" ariaLabel="Add an alias" placeholder="Add an alias" class="bg-surface-overlay border border-border-strong rounded-md px-2 py-0.5 text-xs w-40"
+                        disabled={busy != ""} value={alias} onInput={input} onSubmit={() => { change("alias","",alias) }} />
+                ) : null}
+            </div>
+            {jsonField(view,"truncated") == "true" ? (
+                <p class="mb-3 text-xs text-warning whitespace-normal" role="status">The last scan matched more resources than it reads at once, so some may be missing. Add a more specific alias, or remove a broad one.</p>
+            ) : null}
+            {jsonField(view,"unconfirmed") != "0" && !closed ? (
+                <p class="mb-3 text-xs text-on-surface-tertiary">{"Possible matches to confirm before anything can be done to them: " + jsonField(view,"unconfirmed")}</p>
+            ) : null}
+        </div>
+    )
+}

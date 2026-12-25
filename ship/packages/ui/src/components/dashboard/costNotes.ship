@@ -1,0 +1,81 @@
+import { abs } from "std/math"
+import { compareText, map } from "std/collections"
+import { join } from "std/str"
+import { measureValue, money } from "../charts/values"
+import { textOr, strings } from "../records"
+
+export func amounts(totals: Json, style: Json, locale: string) string {
+    var values: string[] = []
+    for currency in totals.keys() {
+        values.push(measureValue(totals.num(currency),style.set("currency",currency),locale))
+    }
+    return join(values," + ")
+}
+
+export func adjustmentLabel(data: Json, style: Json, locale: string) string {
+    if !data.present() { return "" }
+    rules := map(data.rows("rules"),(r: Json) => r.text("name")+" ("+r.text("summary")+")")
+    fixed := data.get("fixedTotals")
+    basis := "Billing rules applied; collected spend " + amounts(data.get("rawTotals"),style,locale) + "."
+    active := rules.length > 0 ? " In force: " + join(rules,"; ") + "." : " No billing rules are defined, so these are the collected figures."
+    extra := fixed.keys().length > 0 ? " Plus " + amounts(fixed,style,locale) + " in fixed charges, not included in the total above (they have no series behind them)." : ""
+    return basis + active + extra
+}
+
+export func scenarioLabel(data: Json, locale: string) string {
+    if !data.present() { return "" }
+    change := data.num("totalDelta")
+    delta := (change >= 0 ? "+" : "−") + money(abs(change),data.text("currency"),locale)
+    description := "Projection includes scenario \"" + data.text("modelName") + "\" (" + delta + " over the forecast horizon). The dashed trend line is the unadjusted forecast."
+    conversion := data.text("convertedFrom")
+    missing := strings(data.rows("outOfScope"))
+    return description + (conversion == "" ? "" : " Amounts converted from " + conversion + " at your stated rates.") +
+        (missing.length == 0 ? "" : " Not applied here (out of this chart's scope): " + join(missing,", ") + ".")
+}
+
+func rateLabel(converted: Json[], source: string) string {
+    var first = ""
+    var last = ""
+    for entry in converted {
+        for rate in entry.rows("rates") {
+            if textOr(rate.text("source"),"manual") != source { continue }
+            date := rate.text("effectiveFrom")
+            if first == "" || compareText(date,first) < 0 { first = date }
+            if compareText(date,last) > 0 { last = date }
+        }
+    }
+    if first == "" { return "" }
+    name := source == "manual" ? "your organization's stated rates" : "ECB reference rates"
+    return name + " (" + first + (first == last ? "" : " to "+last) + ")"
+}
+
+// The rates behind one day's converted amounts, so that a bar can be checked by hand.
+export func ratesOn(conversion: Json, day: string) string {
+    var said: string[] = []
+    for entry in conversion.rows("converted") {
+        for rate in entry.rows("rates") {
+            if rate.text("firstDay") == "" || compareText(rate.text("firstDay"),day) > 0 || compareText(day,rate.text("lastDay")) > 0 { continue }
+            source := rate.text("source") == "ecb" ? "ECB reference rate" : "your rate"
+            said.push(entry.text("currency") + " to " + conversion.text("displayCurrency") + " at " + rate.text("rate") + " (" + source + ", " + rate.text("effectiveFrom") + ")")
+            break
+        }
+    }
+    return join(said,"; ")
+}
+
+export func conversionLabel(data: Json) string {
+    var messages: string[] = []
+    converted := data.rows("converted")
+    if converted.length > 0 {
+        var rates: string[] = []
+        for source in ["manual","ecb"] {
+            label := rateLabel(converted,source)
+            if label != "" { rates.push(label) }
+        }
+        codes := map(converted,(c: Json) => c.text("currency"))
+        messages.push(join(codes,", ")+" converted to "+data.text("displayCurrency")+" at "+textOr(join(rates," and "),"your organization's stated rates"))
+    }
+    separate := strings(data.rows("unconverted"))
+    if separate.length > 0 { messages.push(join(separate,", ") + " shown separately, no exchange rate covers this range") }
+    return messages.length == 0 ? "" : join(messages,"; ") + "."
+}

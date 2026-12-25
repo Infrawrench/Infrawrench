@@ -1,0 +1,102 @@
+import { jsonValue } from "std/json"
+import { split } from "std/str"
+import { pathEncode, remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func apiBase() string {
+    return "https://api.baseten.co/v1"
+}
+
+func placeholders() Json[] {
+    return [
+        Json {
+            name: "BASETEN_API_KEY",
+            description: "A Baseten API key for this workspace"
+        }
+    ]
+}
+
+func makeRequestCommand(method: string, url: string, description: string, body: Json) Json {
+    hasBody := body.present() && body.kind() == "object"
+    cmd := "curl -sS -X " + method + " " + shellQuote(url) + " -H \"Authorization: Api-Key $BASETEN_API_KEY\"" + (hasBody ? " -H 'Content-Type: application/json' -d " + shellQuote(body.encode()) : "")
+    return Json {
+        tool: "curl",
+        command: cmd,
+        description,
+        destructive: false,
+        placeholders: placeholders()
+    }
+}
+
+export func basetenRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind != "orphan" && kind != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    fields := resource.get("fields")
+    extId := resource.text("externalId")
+    parts := split(extId, "/")
+    idScope := parts.length > 0 ? parts[0] : ""
+    idName := parts.length > 1 ? parts[1] : ""
+    fieldModelId := remediationField(fields, "modelId")
+    modelId := fieldModelId != "" ? fieldModelId : idScope
+    if modelId == "" { return [] }
+
+    typeId := resource.text("resourceTypeId")
+    if typeId == "deployment" {
+        if idName == "" { return [] }
+        base := apiBase() + "/models/" + pathEncode(modelId) + "/deployments/" + pathEncode(idName)
+        if kind == "orphan" {
+            return [
+                makeRequestCommand(
+                    "PATCH",
+                    base + "/autoscaling_settings",
+                    "Lower min replicas to 0 so the deployment scales to zero between requests.",
+                    Json { min_replica: 0 }
+                ),
+                makeRequestCommand(
+                    "POST",
+                    base + "/deactivate",
+                    "Or deactivate it: it stops billing until activated.",
+                    jsonValue(null)
+                )
+            ]
+        }
+        return [
+            makeRequestCommand(
+                "POST",
+                base + "/deactivate",
+                "Deactivate the deployment; its replicas stop billing.",
+                jsonValue(null)
+            ),
+            makeRequestCommand(
+                "POST",
+                base + "/activate",
+                "Activate it again.",
+                jsonValue(null)
+            )
+        ]
+    }
+
+    if typeId == "environment" && kind == "sleep-schedule" {
+        fieldName := remediationField(fields, "name")
+        envName := fieldName != "" ? fieldName : idName
+        if envName == "" { return [] }
+        base := apiBase() + "/models/" + pathEncode(modelId) + "/environments/" + pathEncode(envName)
+        return [
+            makeRequestCommand(
+                "POST",
+                base + "/deactivate",
+                "Deactivate the environment's current deployment.",
+                jsonValue(null)
+            ),
+            makeRequestCommand(
+                "POST",
+                base + "/activate",
+                "Activate it again.",
+                jsonValue(null)
+            )
+        ]
+    }
+
+    return []
+}

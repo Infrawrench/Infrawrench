@@ -1,0 +1,260 @@
+import { groupBy, map } from "std/collections"
+import { join, substring, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { orderedTree } from "../../hierarchy"
+import { annotationError } from "../annotations"
+
+// Keep the server's order. The shared traversal also includes detached nodes
+// and cycles exactly once. Collapse is applied after computing child counts.
+export func budgetTree(budgets: Json[], expanded: Json) Json[] {
+    nodes := orderedTree(budgets,budgets,"parentBudgetId"," / ")
+    var counts = Json {}
+    var alerts = Json {}
+    for entry in nodes {
+        if entry.num("depth") == 0 { continue }
+        node := entry.get("node")
+        parent := node.text("parentBudgetId")
+        counts = counts.set(parent,counts.num(parent)+1)
+        if node.rows("currentMonthEvents").length > 0 { alerts = alerts.set(parent,true) }
+    }
+    var root = ""
+    var closedDepth = -1
+    var visible: Json[] = []
+    for entry in nodes {
+        node := entry.get("node")
+        depth := entry.num("depth")
+        id := node.text("id")
+        if closedDepth >= 0 && depth > closedDepth { continue }
+        if depth == 0 { root = id }
+        attention := alerts.flag(id) || node.rows("hierarchyWarnings").length > 0
+        open := expanded.get(id).exists() ? expanded.flag(id) : attention
+        closedDepth = open ? -1 : depth
+        visible.push(Json { id, root, depth, open, count: counts.num(id), index: node.num("index"), placements: node.get("placements") })
+    }
+    var groups: Json[] = []
+    for entries in groupBy(visible,(entry: Json) => entry.text("root")) { groups.push(Json { entries }) }
+    return groups
+}
+
+export func deletionPrompt(budget: Json) string {
+    boards := map(budget.rows("placements"),(p: Json) => p.text("dashboardName"))
+    title := "Delete the budget \"" + budget.text("name") + "\"? Its alerts stop firing."
+    if boards.length == 0 { return title }
+    return title + "\n\nIts card will also be removed from " + join(boards,", ") + "."
+}
+
+export func noteDraft(budget: Json, event: Json) string {
+    if event.get("note").get("text").present() { return event.get("note").text("text") }
+    kind := event.text("thresholdType") == "forecast" ? "forecast " : ""
+    return "Budget \"" + budget.text("name") + "\" " + kind + "at " + event.text("thresholdPercent") + "%: "
+}
+
+export func noteProblem(event: Json, text: string) string {
+    return annotationError(Json { startDate: substring(event.text("triggeredAt"),0,10), text: trim(text) }.encode())
+}
+
+func validId(id: string) bool {
+    return id != "" && id != "." && id != ".."
+}
+
+export func budgetAction(budget: Json, action: string, event: Json, text: string, dashboard: string) Json {
+    id := budget.text("id")
+    if !validId(id) { return Json { error: "Invalid budget." } }
+    path := "/budgets/" + encodeUrlComponent(id)
+    if action == "delete" { return Json { method: "DELETE", path } }
+    if action == "note" {
+        if !validId(event.text("id")) { return Json { error: "Select an alert to explain." } }
+        problem := noteProblem(event,text)
+        if problem != "" { return Json { error: problem } }
+        return Json { method: "POST", path: path + "/events/" + encodeUrlComponent(event.text("id")) + "/note", body: Json { note: trim(text) } }
+    }
+    if action != "place" || !validId(dashboard) { return Json { error: "Select a dashboard." } }
+    for placement in budget.rows("placements") {
+        if placement.text("dashboardId") == dashboard {
+            widget := placement.text("widgetId")
+            if !validId(widget) { return Json { error: "Invalid dashboard card." } }
+            return Json { method: "DELETE", path: "/dashboards/widgets/" + encodeUrlComponent(widget) }
+        }
+    }
+    return Json { method: "POST", path: "/dashboards/widgets", body: Json { dashboardId: dashboard, title: budget.text("name"), kind: "budget", config: Json { version: 1, budgetId: id } } }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func treeNode(id: string, parent: string) Json {
+        base := Json { id, name: id }
+        return parent == "" ? base : base.set("parentBudgetId", parent)
+    }
+
+    func indexedBudgets(items: Json[]) Json[] {
+        var out: Json[] = []
+        var i = 0
+        for item in items {
+            out.push(item.set("index", i))
+            i = i + 1
+        }
+        return out
+    }
+
+    func repeatChar(ch: string, count: number) string {
+        var out = ""
+        var i = 0
+        for i < count {
+            out = out + ch
+            i = i + 1
+        }
+        return out
+    }
+
+    func sampleBudget() Json {
+        return Json {
+            id: "infra/ops",
+            name: "Platform",
+            placements: [
+                Json { dashboardId: "one", dashboardName: "QA", widgetId: "row/1" },
+                Json { dashboardId: "two", dashboardName: "Prod", widgetId: "row/2" },
+            ],
+        }
+    }
+
+    func sampleAlert() Json {
+        return Json {
+            id: "event/1",
+            thresholdType: "forecast",
+            thresholdPercent: 90,
+            triggeredAt: "2026-12-12T23:59:00Z",
+        }
+    }
+
+    [test]
+    func budget_roots_and_siblings_keep_server_order_with_cycles_and_orphans_accessible() {
+        budgets := [
+            treeNode("child", "root"),
+            treeNode("orphan", "missing"),
+            treeNode("cycle1", "cycle2"),
+            treeNode("self", "self"),
+            treeNode("root", ""),
+            treeNode("cycle2", "cycle1"),
+            treeNode("grandchild", "child"),
+            treeNode("second", "root"),
+        ]
+        var allOpen = Json {}
+        for b in budgets { allOpen = allOpen.set(b.text("id"), true) }
+
+        openGroups := budgetTree(indexedBudgets(budgets), allOpen)
+        assertEq(openGroups.length, 4)
+
+        summarize := (group: Json) => map(group.rows("entries"), (entry: Json) => Json {
+            id: entry.text("id"),
+            depth: entry.num("depth"),
+            count: entry.num("count"),
+            index: entry.num("index"),
+        })
+
+        assert(Json { g: summarize(openGroups[0]) }.get("g").equivalent(Json {
+            g: [Json { id: "orphan", depth: 0, count: 0, index: 1 }],
+        }.get("g")))
+        assert(Json { g: summarize(openGroups[1]) }.get("g").equivalent(Json {
+            g: [Json { id: "self", depth: 0, count: 0, index: 3 }],
+        }.get("g")))
+        assert(Json { g: summarize(openGroups[2]) }.get("g").equivalent(Json {
+            g: [
+                Json { id: "root", depth: 0, count: 2, index: 4 },
+                Json { id: "child", depth: 1, count: 1, index: 0 },
+                Json { id: "grandchild", depth: 2, count: 0, index: 6 },
+                Json { id: "second", depth: 1, count: 0, index: 7 },
+            ],
+        }.get("g")))
+        assert(Json { g: summarize(openGroups[3]) }.get("g").equivalent(Json {
+            g: [
+                Json { id: "cycle1", depth: 0, count: 1, index: 2 },
+                Json { id: "cycle2", depth: 1, count: 0, index: 5 },
+            ],
+        }.get("g")))
+
+        collapsedGroups := budgetTree(indexedBudgets(budgets), Json {})
+        assertEq(
+            map(collapsedGroups, (group: Json) => group.rows("entries")[0].text("id")),
+            ["orphan", "self", "root", "cycle1"],
+        )
+    }
+
+    [test]
+    func only_direct_child_alerts_or_hierarchy_warnings_expand_branch_with_manual_overrides() {
+        base := [
+            treeNode("parent", ""),
+            treeNode("child", "parent"),
+            treeNode("grandchild", "child").set("currentMonthEvents", [Json { id: "crossing" }]),
+        ]
+        assertEq(budgetTree(indexedBudgets(base), Json {})[0].rows("entries").length, 1)
+        assertEq(budgetTree(indexedBudgets(base), Json { parent: true })[0].rows("entries").length, 3)
+
+        warn := [
+            base[0].set("hierarchyWarnings", [Json { kind: "overallocated" }]),
+            base[1],
+            base[2],
+        ]
+        assertEq(budgetTree(indexedBudgets(warn), Json {})[0].rows("entries").length, 3)
+        assertEq(budgetTree(indexedBudgets(warn), Json { parent: false })[0].rows("entries").length, 1)
+        assertEq(budgetTree(indexedBudgets(warn), Json { child: false })[0].rows("entries").length, 2)
+    }
+
+    [test]
+    func deleting_placement_and_deleting_whole_budget_are_separate_requests() {
+        budget := sampleBudget()
+        assert(budgetAction(budget, "place", Json {}, "", "two").equivalent(Json {
+            method: "DELETE",
+            path: "/dashboards/widgets/row%2F2",
+        }))
+        assert(budgetAction(budget, "place", Json {}, "", "new").equivalent(Json {
+            method: "POST",
+            path: "/dashboards/widgets",
+            body: Json {
+                dashboardId: "new",
+                title: "Platform",
+                kind: "budget",
+                config: Json { version: 1, budgetId: "infra/ops" },
+            },
+        }))
+        assert(budgetAction(budget, "delete", Json {}, "", "").equivalent(Json {
+            method: "DELETE",
+            path: "/budgets/infra%2Fops",
+        }))
+        assertContains(deletionPrompt(budget), "QA, Prod")
+        assert(budgetAction(budget, "place", Json {}, "", "").text("error") != "")
+        assert(budgetAction(budget, "missing", Json {}, "", "new").text("error") != "")
+        assert(budgetAction(Json { id: ".." }, "delete", Json {}, "", "").text("error") != "")
+    }
+
+    [test]
+    func alert_note_prefill_validation_and_trimmed_post_match_contract() {
+        budget := sampleBudget()
+        alert := sampleAlert()
+        assertEq(noteDraft(budget, alert), "Budget \"Platform\" forecast at 90%: ")
+        assertEq(
+            noteDraft(budget, alert.set("note", Json { text: "Previously explained" })),
+            "Previously explained",
+        )
+        actualEvent := alert.set("thresholdType", "actual")
+        assertEq(noteDraft(budget, actualEvent), "Budget \"Platform\" at 90%: ")
+        assertEq(
+            noteDraft(budget, actualEvent.set("note", Json { text: "Previously explained" })),
+            "Previously explained",
+        )
+
+        assertEq(noteProblem(alert, ""), "An annotation needs some text; that is the whole point of it.")
+        assertEq(noteProblem(alert, "    "), "An annotation needs some text; that is the whole point of it.")
+        assertEq(noteProblem(alert, "   Rehearsal   "), "")
+        assertEq(noteProblem(alert, repeatChar("a", 500)), "")
+        assertEq(noteProblem(alert, repeatChar("a", 501)), "Keep the note under 500 characters.")
+
+        assert(budgetAction(budget, "note", alert, "   ", "").text("error") != "")
+        assert(budgetAction(budget, "note", alert, "  Rehearsal  ", "").equivalent(Json {
+            method: "POST",
+            path: "/budgets/infra%2Fops/events/event%2F1/note",
+            body: Json { note: "Rehearsal" },
+        }))
+    }
+}

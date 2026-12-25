@@ -1,0 +1,65 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { oauthCredentialKey, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { railwayGql } from "./api"
+import { qMeWorkspaces, qTokenWorkspaces } from "./queries"
+
+export func isRailwayOAuth(credentials: Json) bool {
+    if credentials.kind() != "object" { return false }
+    v := credentials.get(oauthCredentialKey())
+    if !v.present() || v.kind() == "null" { return false }
+    if v.kind() == "string" { return v.asText() != "" }
+    return true
+}
+
+export func credentialWorkspaces(ctx: Json, httpService: HttpHostServices, oauth: bool) Json {
+    if oauth {
+        res := railwayGql(ctx, httpService, qMeWorkspaces(), Json {})
+        if !res.flag("ok") { return res }
+        me := res.get("data").get("me")
+        checked := requireListPage(me, "Railway", "me.workspaces", "workspaces")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error"), items: [] }
+        }
+        return Json { ok: true, items: checked.rows("items") }
+    }
+    res := railwayGql(ctx, httpService, qTokenWorkspaces(), Json {})
+    if !res.flag("ok") { return res }
+    tok := res.get("data").get("apiToken")
+    checked := requireListPage(tok, "Railway", "apiToken.workspaces", "workspaces")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, error: checked.text("error"), items: [] }
+    }
+    return Json { ok: true, items: checked.rows("items") }
+}
+
+export func completeRailwayOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    var me = jsonValue(null)
+    accessToken := tokens.text("accessToken")
+    if accessToken != "" {
+        res := railwayGql(Json { token: accessToken }, httpService, qMeWorkspaces(), Json {})
+        if res.flag("ok") && res.get("data").kind() == "object" {
+            me = res.get("data").get("me")
+        }
+    }
+    workspaces := me.kind() == "object" ? me.rows("workspaces") : []
+    if workspaces.length == 1 {
+        only := workspaces[0]
+        onlyId := only.text("id")
+        if onlyId != "" {
+            var out = Json { credentials: Json { workspaceId: onlyId } }
+            onlyName := trim(only.text("name"))
+            if onlyName != "" { out = out.set("accountName", jsonValue(onlyName)) }
+            return out
+        }
+    }
+    person := me.kind() == "object" ? trim(me.text("name")) : ""
+    if person == "" && me.kind() == "object" {
+        person = trim(me.text("email"))
+    }
+    if person != "" {
+        return Json { accountName: person }
+    }
+    return Json {}
+}

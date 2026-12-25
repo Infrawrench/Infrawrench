@@ -1,0 +1,216 @@
+import { jsonValue } from "std/json"
+import { split, join, contains, substring, len, toUpper, toLower } from "std/str"
+import { dict, includes } from "std/collections"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+
+func capitalizeFirst(word: string) string {
+    if word == "" { return "" }
+    return toUpper(substring(word, 0, 1)) + substring(word, 1, len(word))
+}
+
+func isUpperLetter(ch: string) bool {
+    return ch >= "A" && ch <= "Z"
+}
+
+func isLowerLetter(ch: string) bool {
+    return ch >= "a" && ch <= "z"
+}
+
+func camelToTitle(key: string) string {
+    if contains(key, "-") {
+        var parts: string[] = []
+        for w in split(key, "-") {
+            parts.push(capitalizeFirst(w))
+        }
+        return join(parts, " ")
+    }
+    chars := split(key, "")
+    var wordsList: string[] = []
+    var current = ""
+    var i = 0
+    for i < chars.length {
+        ch := chars[i]
+        prev := i > 0 ? chars[i - 1] : ""
+        next := i + 1 < chars.length ? chars[i + 1] : ""
+        if current != "" && ((isLowerLetter(prev) && isUpperLetter(ch)) || (isUpperLetter(prev) && isUpperLetter(ch) && isLowerLetter(next))) {
+            wordsList.push(current)
+            current = ch
+        } else {
+            current = current + ch
+        }
+        i = i + 1
+    }
+    if current != "" { wordsList.push(current) }
+    acronyms := ["id", "ip", "url", "uri", "dns", "ssl", "tls", "cpu", "ram", "vpc", "arn", "ami"]
+    var formatted: string[] = []
+    var idx = 0
+    for w in wordsList {
+        lw := toLower(w)
+        if includes(acronyms, lw) {
+            formatted.push(toUpper(w))
+        } else if idx == 0 {
+            formatted.push(capitalizeFirst(w))
+        } else {
+            formatted.push(w)
+        }
+        idx = idx + 1
+    }
+    return join(formatted, " ")
+}
+
+func findTypeDef(resourceTypes: Json[], typeId: string) Json {
+    for rt in resourceTypes {
+        if rt.text("id") == typeId { return rt }
+    }
+    return Json {}
+}
+
+func resourceTypeDisplayName(resourceTypes: Json[], typeId: string) string {
+    rt := findTypeDef(resourceTypes, typeId)
+    dn := rt.text("displayName")
+    return dn != "" ? dn : camelToTitle(typeId)
+}
+
+func labeledFieldItems(fields: Json, resourceTypes: Json[], typeId: string) Json[] {
+    rt := findTypeDef(resourceTypes, typeId)
+    labelMap := dict<string>()
+    var boolKeys: string[] = []
+    for fd in rt.rows("fields") {
+        k := fd.text("key")
+        if k != "" {
+            labelMap.put(k, fd.text("label"))
+            if fd.text("kind") == "boolean" { boolKeys.push(k) }
+        }
+    }
+    var out: Json[] = []
+    for key in fields.keys() {
+        val := fields.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        label := labelMap.getOr(key, camelToTitle(key))
+        isBoolField := includes(boolKeys, key)
+        var textVal = ""
+        if val.kind() == "boolean" {
+            textVal = val.asBool() ? "Yes" : "No"
+        } else if isBoolField && val.asText() == "true" {
+            textVal = "Yes"
+        } else if isBoolField && val.asText() == "false" {
+            textVal = "No"
+        } else {
+            textVal = val.asText()
+        }
+        out.push(Json { key: label, value: textVal })
+    }
+    return out
+}
+
+func labeledOutputItems(resolvedOutputs: Json, resourceTypes: Json[], typeId: string) Json[] {
+    rt := findTypeDef(resourceTypes, typeId)
+    labelMap := dict<string>()
+    var hiddenKeys: string[] = []
+    for od in rt.rows("outputs") {
+        k := od.text("key")
+        if k != "" {
+            labelMap.put(k, od.text("label"))
+            if od.flag("hidden") { hiddenKeys.push(k) }
+        }
+    }
+    var out: Json[] = []
+    for key in resolvedOutputs.keys() {
+        if includes(hiddenKeys, key) { continue }
+        val := resolvedOutputs.text(key)
+        if val == "" { continue }
+        label := labelMap.getOr(key, camelToTitle(key))
+        out.push(Json { key: label, value: val, copyable: true })
+    }
+    return out
+}
+
+export func resourceStatus(resource: Json) string {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "instance" {
+        st := f.text("status")
+        if st == "active" { return "healthy" }
+        if st == "booting" { return "provisioning" }
+        if st == "unhealthy" { return "degraded" }
+        if st == "preempted" { return "error" }
+        return "unknown"
+    }
+    if typeId == "filesystem" {
+        return f.flag("inUse") ? "healthy" : "info"
+    }
+    if typeId == "firewall-ruleset" || typeId == "global-firewall" {
+        return f.flag("sshOpenToInternet") ? "degraded" : "info"
+    }
+    return "info"
+}
+
+func headerActions(resource: Json) Json[] {
+    f := resource.get("fields")
+    var actions: Json[] = []
+    if resource.text("resourceTypeId") == "instance" {
+        status := f.text("status")
+        if (status == "active" || status == "unhealthy") && f.text("restartBlocked") == "" {
+            actions.push(Json {
+                kind: "action",
+                label: "Restart",
+                action: Json {
+                    type: "plugin-action",
+                    actionId: "restart",
+                    confirmMessage: "Restart this instance? Running processes are stopped; data on the instance and its filesystems is kept.",
+                    successMessage: "Restart requested."
+                }
+            })
+        }
+    }
+    actions.push(Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } })
+    return actions
+}
+
+export func renderLambdaDetail(resource: Json, resourceTypes: Json[]) Json {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labeledFieldItems(f, resourceTypes, typeId)
+                }
+            ]
+        }
+    ]
+    outputs := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, typeId)
+    if outputs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Connect",
+            children: [Json { kind: "key-value-list", items: outputs }]
+        })
+    }
+    var subtitleParts: string[] = [resourceTypeDisplayName(resourceTypes, typeId)]
+    if typeId == "instance" && f.text("instanceType") != "" {
+        subtitleParts.push(f.text("instanceType"))
+    }
+    if f.text("region") != "" {
+        subtitleParts.push(f.text("region"))
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(subtitleParts),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) },
+        sections,
+        headerActions: headerActions(resource)
+    }
+}
+
+export func renderLambdaSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) }
+    }
+}

@@ -1,0 +1,47 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://resend-status.com"
+}
+
+export func mapComponent(name: string) Json {
+    trimmed := trim(name)
+    if trimmed == "General API" {
+        return Json { services: [trimmed], providerWide: true }
+    }
+    if trimmed == "Single Email" || trimmed == "Batch Emails" {
+        return Json { services: [trimmed], resourceTypes: ["resend-email", "resend-domain"] }
+    }
+    if trimmed == "Scheduled Emails" {
+        return Json { services: [trimmed], resourceTypes: ["resend-email"] }
+    }
+    if trimmed == "SMTP" {
+        return Json { services: [trimmed], resourceTypes: ["resend-domain"] }
+    }
+    if trimmed == "Broadcast Emails" {
+        return Json { services: [trimmed], resourceTypes: ["resend-broadcast", "resend-segment", "resend-contact"] }
+    }
+    if trimmed == "Email Events" {
+        return Json { services: [trimmed], resourceTypes: ["resend-email", "resend-webhook"] }
+    }
+    if trimmed == "Webhooks" {
+        return Json { services: [trimmed], resourceTypes: ["resend-webhook"] }
+    }
+    if trimmed == "Automations" {
+        return Json { services: [trimmed], resourceTypes: ["resend-automation"] }
+    }
+    return jsonValue(null)
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    all := parseStatuspageIncidents(body, statusPageUrl(), mapComponent)
+    var unresolved: Json[] = []
+    for inc in all {
+        if inc.text("state") != "resolved" && inc.text("resolvedAt") == "" {
+            unresolved.push(inc)
+        }
+    }
+    return unresolved
+}

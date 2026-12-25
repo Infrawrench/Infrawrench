@@ -1,0 +1,118 @@
+import { concat, filter, includes } from "std/collections"
+import { sleep } from "std/time"
+import { jsonValue, readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../organization"
+import { secondary } from "../settings/styles"
+import { EndpointForm } from "./EndpointForm"
+import { EndpointRows } from "./EndpointRows"
+import { getInventory, ReadinessHost } from "./model"
+
+export func Endpoints(host: ReadinessHost, revision: number, open: (location: string) => void, changed: () => void) {
+    var owner = ""
+    var requested = ""
+    var data = jsonValue(null)
+    var editing = jsonValue(null)
+    var issue = ""
+    var actionIssue = ""
+    var formIssue = ""
+    var busy = false
+    var probing = ""
+    var cooling: string[] = []
+    scope := host.scope
+    if owner != scope {
+        owner = scope
+        data = jsonValue(null)
+        editing = jsonValue(null)
+        probing = ""; cooling = []
+        busy = false; actionIssue = ""; formIssue = ""
+    }
+    key := scope + "/" + revision
+    if requested != key {
+        requested = key
+        issue = ""
+        spawn (() => {
+            response := getInventory(host,"/endpoints")
+            if requested != key { return }
+            if response.text("error") != "" { issue = response.text("error"); return }
+            data = response
+        })()
+    }
+    rows := data.rows("endpoints")
+    manual := filter(rows,(row: Json) => row.text("origin") == "manual")
+    limits := data.get("limits")
+    full := data.present() && manual.length >= limits.num("manualPerOrganization")
+    edit := (item: Json) => {
+        if !host.configure || owner != scope || busy { return }
+        formIssue = ""
+        editing = item
+    }
+    change := (id: string, method: string, body: string, form: bool) => {
+        if !host.configure || busy || owner != scope { return }
+        if id == "" && (method != "POST" || full) { return }
+        path := "/crypto/endpoints" + (id == "" ? "" : "/" + encodeUrlComponent(id))
+        busy = true
+        if form { formIssue = "" } else { actionIssue = "" }
+        spawn (() => {
+            response := readJson(orgRequest(host.org,host.token,method,path,body))
+            if owner != scope { return }
+            busy = false
+            if response.text("error") != "" {
+                if form { formIssue = response.text("error") } else { actionIssue = response.text("error") }
+                return
+            }
+            if form { editing = jsonValue(null) }
+            changed()
+        })()
+    }
+    probe := (id: string) => {
+        if !host.configure || busy || owner != scope || includes(cooling,id) { return }
+        busy = true
+        probing = id
+        actionIssue = ""
+        wait := limits.num("probeNowCooldownSeconds")
+        spawn (() => {
+            response := readJson(orgRequest(host.org,host.token,"POST","/crypto/endpoints/" + encodeUrlComponent(id) + "/probe",""))
+            if owner != scope { return }
+            busy = false
+            probing = ""
+            if response.text("error") != "" { actionIssue = response.text("error"); return }
+            cooling = concat(cooling,[id])
+            changed()
+            sleep(wait * 1000)
+            if owner == scope { cooling = filter(cooling,(one: string) => one != id) }
+        })()
+    }
+    return (
+        <div class="mb-8 flex flex-col shrink-0">
+            <div class="mb-2 flex flex-wrap items-center justify-between gap-3">
+                <div class="flex items-center gap-2">
+                    <h2 class="text-sm font-medium text-on-surface">Endpoints</h2>
+                    {data.present() ? <span class="text-sm text-on-surface-faint">{"" + rows.length}</span> : null}
+                </div>
+                {host.configure ? (
+                    <button class={secondary()} disabled={busy || full || editing.present()}
+                        title={full ? "The limit of " + limits.num("manualPerOrganization") + " endpoints added by hand is reached." : ""}
+                        onClick={() => { edit(Json {}) }}>Add endpoint</button>
+                ) : null}
+            </div>
+            {issue != "" ? (<p role="alert" class="mb-2 text-xs text-danger whitespace-normal">{(data.present() ? "Couldn't refresh; showing the last loaded endpoints. " : "Couldn't load the endpoints: ") + issue}</p>) : null}
+            {actionIssue != "" ? (<p role="alert" class="mb-2 text-xs text-danger whitespace-normal">{actionIssue}</p>) : null}
+            {!data.present() && issue == "" ? (<p role="status" class="text-sm text-on-surface-faint">Loading…</p>) : null}
+            {data.present() && !data.flag("probingEnabled") ? (<p class="mb-2 text-xs text-warning">Probing is off. What earlier probes saw is still shown.</p>) : null}
+            {data.num("discoveredOmitted") > 0 ? (<p class="mb-2 text-xs text-on-surface-tertiary whitespace-normal">{"" + data.num("discoveredOmitted") + " more discovered endpoints are past the limit of " + limits.num("discoveredPerOrganization") + " and are not kept or probed."}</p>) : null}
+            {editing.present() && host.configure ? (
+                <EndpointForm item={editing} busy={busy} failure={formIssue} close={() => { editing = jsonValue(null) }}
+                    save={(patch: Json) => { change(editing.text("id"),editing.text("id") == "" ? "POST" : "PUT",patch.encode(),true) }} />
+            ) : null}
+            {data.present() && rows.length == 0 ? <p class="text-sm text-on-surface-faint">No endpoints yet.</p> : null}
+            {rows.length > 0 ? (
+                <EndpointRows rows={rows} configure={host.configure} open={open} edit={edit} busy={busy}
+                    canProbe={data.flag("probingEnabled")} probing={probing} cooling={cooling} cooldown={limits.num("probeNowCooldownSeconds")} probe={probe}
+                    request={(row: Json, remove: bool) => {
+                        change(row.text("id"),remove ? "DELETE" : "PUT",remove ? "" : Json { enabled: !row.flag("enabled") }.encode(),false)
+                    }} />
+            ) : null}
+        </div>
+    )
+}

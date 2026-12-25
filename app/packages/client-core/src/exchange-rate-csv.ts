@@ -28,8 +28,11 @@
  * "source" column: a stated rate always wins over the automatic feed for the
  * days it covers (see `RateBook` in server-core).
  */
+import { isValidIsoDay } from "./iso-day";
 import { parseCsv } from "./custom-costs";
 import { EXCHANGE_RATE_LIMITS, normalizeCurrencyCode, type ExchangeRateInput } from "./currency";
+
+export { isValidIsoDay } from "./iso-day";
 
 /** Bounds on one upload. The server enforces the same numbers. */
 export const EXCHANGE_RATE_CSV_LIMITS = {
@@ -113,16 +116,8 @@ export interface ExchangeRateCsvParse {
   columns: Partial<Record<ExchangeRateCsvColumn, string>>;
 }
 
-const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 const PERIOD = /^(\d{4})-(\d{2})$/;
 const DECIMAL = /^\d+(\.\d+)?$/;
-
-/** A real calendar day (rejects 2026-02-30, which the regex alone accepts). */
-export function isValidIsoDay(value: string): boolean {
-  if (!ISO_DAY.test(value)) return false;
-  const d = new Date(`${value}T00:00:00Z`);
-  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
-}
 
 /** `YYYY-MM` to its first and last day, or null when it is not a month. */
 export function billingPeriodBounds(period: string): { from: string; to: string } | null {

@@ -1,0 +1,553 @@
+import { Plugin, ClientReply, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { sanitizeTerraformName } from "@infrawrench/ship-plugin-base/terraform"
+import { Dict, dict } from "std/collections"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { finite, max, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { SqlDb } from "std/sql"
+import { indexOf, join, len, replace, substring, toLower, trim } from "std/str"
+import { ApiServices } from "./types"
+import { jsonColumn, timeOrNull } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { accountPlugin } from "./provider_call"
+import { simpleFields } from "./savings"
+import { getDomainRecord } from "./store"
+
+// Resources as Terraform sees them. What a resource looks like in HCL is each
+// provider's own mapping; nothing here guesses a type or an attribute.
+
+// Which Terraform types each provider's mapping can produce. Made by running
+// the mappings over probe resources: { types: {"plugin/type": [..]}, unknown }.
+func typeTable() Json { return embed<Json>("./terraform_types.json") }
+
+export func resourceColumns() string { return "id, plugin_id, resource_type_id, account_id, display_name, external_id, fields_json, outputs_json, parent_resource_id" }
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+// A stored row the way a provider's mapping reads it.
+export func instanceOf(row: Json) Json {
+    outputs := jsonColumn(row, "outputs_json")
+    var texts = Json {}
+    for k in outputs.keys() { if outputs.get(k).kind() == "string" { texts = texts.set(k, outputs.get(k)) } }
+    var out = Json {
+        id: row.text("id"),
+        pluginId: row.text("plugin_id"),
+        resourceTypeId: row.text("resource_type_id"),
+        accountId: row.text("account_id"),
+        displayName: row.text("display_name"),
+        fields: simpleFields(jsonColumn(row, "fields_json")),
+        resolvedOutputs: texts,
+        secretStates: [],
+        createdAt: "",
+        updatedAt: ""
+    }
+    if row.text("external_id") != "" { out = out.set("externalId", row.text("external_id")) }
+    if row.text("parent_resource_id") != "" { out = out.set("parentResourceId", row.text("parent_resource_id")) }
+    return out
+}
+
+// { provider, providerConfig, variables, supportedResourceTypeIds }, or empty.
+func exportOf(plugin: Plugin) Json {
+    if plugin.extra == null { return Json {} }
+    extra := plugin.extra
+    if !extra.has("terraformExport") || !extra.has("mapResource") { return Json {} }
+    call := extra.getOr("terraformExport", (_args: Json[]) => ClientReply.Ok(Json {}))
+    said := call([])
+    return replyOk(said) ? replyJson(said) : Json {}
+}
+
+struct Mapped {
+    // { resource: { type, name, attributes, importId, comments }, variables }
+    result: Json
+    capability: Json
+    // "plugin", "type", "fields", or what the mapping itself said.
+    problem: string
+}
+
+func supports(capability: Json, typeId: string) bool {
+    for t in capability.get("supportedResourceTypeIds").list() { if t.asText() == typeId { return true } }
+    return false
+}
+
+func mapWith(plugin: Plugin, instance: Json) Mapped {
+    capability := exportOf(plugin)
+    if capability.get("provider").text("name") == "" { return Mapped { result: Json {}, capability, problem: "plugin" } }
+    if !supports(capability, instance.text("resourceTypeId")) { return Mapped { result: Json {}, capability, problem: "type" } }
+    if plugin.extra == null { return Mapped { result: Json {}, capability, problem: "plugin" } }
+    extra := plugin.extra
+    call := extra.getOr("mapResource", (_args: Json[]) => ClientReply.Ok(jsonValue(null)))
+    said := call([instance])
+    if !replyOk(said) { return Mapped { result: Json {}, capability, problem: replyError(said) != "" ? replyError(said) : "Terraform mapping failed" } }
+    result := replyJson(said)
+    return Mapped { result, capability, problem: result.get("resource").text("type") == "" ? "fields" : "" }
+}
+
+func mapped(services: ApiServices, instance: Json) Mapped {
+    return match accountPlugin(services, instance.text("pluginId")) {
+        p: Plugin => mapWith(p, instance),
+        _ => Mapped { result: Json {}, capability: Json {}, problem: "plugin" },
+    }
+}
+
+// Writing HCL ----------------------------------------------------------------
+
+func quoted(raw: string) string {
+    var s = replace(replace(replace(replace(raw, "\\", "\\\\"), "\"", "\\\""), "\n", "\\n"), "\r", "\\r")
+    s = replace(replace(s, "${", "$${"), "%{", "%%{")
+    return "\"" + s + "\""
+}
+
+func keyText(key: string) string { return testPattern("^[A-Za-z_][A-Za-z0-9_-]*$", "", key) ? key : quoted(key) }
+
+func inside(open: string[], indent: string) string { return open.length == 0 ? "{}" : "{\n" + join(open, "\n") + "\n" + indent + "}" }
+
+export func valueText(v: Json, indent: string) string {
+    kind := v.text("kind")
+    if kind == "string" { return quoted(v.text("value")) }
+    if kind == "number" { return finite(v.num("value")) ? "" + v.num("value") : "0" }
+    if kind == "bool" { return v.flag("value") ? "true" : "false" }
+    if kind == "ref" { return v.text("expr") }
+    deeper := indent + "  "
+    var lines: string[] = []
+    if kind == "list" {
+        for item in v.rows("items") { lines.push(valueText(item, indent)) }
+        return "[" + join(lines, ", ") + "]"
+    }
+    entries := kind == "map" ? v.get("entries") : v.get("attributes")
+    for k in entries.keys() {
+        one := entries.get(k)
+        nested := kind == "block" && one.text("kind") == "block"
+        lines.push(deeper + (nested ? k + " " : keyText(k) + " = ") + valueText(one, deeper))
+    }
+    return inside(lines, indent)
+}
+
+func padded(text: string, width: number) string {
+    var out = text
+    for len(out) < width { out = out + " " }
+    return out
+}
+
+func attributeLines(attributes: Json) string[] {
+    var width = 0
+    for k in attributes.keys() { if attributes.get(k).text("kind") != "block" { width = max(width, len(k)) } }
+    var out: string[] = []
+    for k in attributes.keys() {
+        v := attributes.get(k)
+        out.push("  " + (v.text("kind") == "block" ? k + " " : padded(k, width) + " = ") + valueText(v, "  "))
+    }
+    return out
+}
+
+func reasonFor(problem: string) string {
+    if problem == "plugin" { return "Plugin has no Terraform mapping yet" }
+    if problem == "type" { return "No Terraform mapping for this resource type yet" }
+    if problem == "fields" { return "Stored state is missing fields required by the Terraform provider" }
+    return problem
+}
+
+func about(instance: Json) Json { return Json { id: instance.text("id"), displayName: instance.text("displayName"), pluginId: instance.text("pluginId"), resourceTypeId: instance.text("resourceTypeId") } }
+
+// { hcl, exported, unsupported }: one document that declares them all.
+export func exportTerraform(services: ApiServices, instances: Json[]) Json {
+    var unsupported: Json[] = []
+    var order: string[] = []
+    capabilities := dict<Json>()
+    sections := dict<Json[]>()
+    for instance in instances {
+        m := mapped(services, instance)
+        if m.problem != "" {
+            unsupported.push(about(instance).set("reason", reasonFor(m.problem)))
+            continue
+        }
+        id := instance.text("pluginId")
+        if !sections.has(id) { order.push(id) }
+        capabilities.put(id, m.capability)
+        var held = sections.getOr(id, [])
+        held.push(Json { from: about(instance), result: m.result })
+        sections.put(id, held)
+    }
+    var exported: Json[] = []
+    if order.length == 0 { return Json { hcl: "", exported, unsupported } }
+    var needs: string[] = []
+    var blanks: Json[] = []
+    seen := dict<bool>()
+    ask := (variables: Json[]) => {
+        for v in variables {
+            if seen.has(v.text("name")) { continue }
+            seen.put(v.text("name"), true)
+            blanks.push(v)
+        }
+    }
+    for id in order {
+        c := capabilities.getOr(id, Json {})
+        p := c.get("provider")
+        needs.push("    " + p.text("name") + " = {\n      source  = " + quoted(p.text("source")) + "\n      version = " + quoted(p.text("version")) + "\n    }")
+        ask(c.rows("variables"))
+        for one in sections.getOr(id, []) { ask(one.get("result").rows("variables")) }
+    }
+    var parts = ["terraform {\n  required_providers {\n" + join(needs, "\n") + "\n  }\n}"]
+    for v in blanks {
+        var lines = ["variable " + quoted(v.text("name")) + " {", "  type = string"]
+        if v.text("description") != "" { lines.push("  description = " + quoted(v.text("description"))) }
+        if v.flag("sensitive") { lines.push("  sensitive = true") }
+        lines.push("}")
+        parts.push(join(lines, "\n"))
+    }
+    for id in order {
+        c := capabilities.getOr(id, Json {})
+        parts.push("provider " + quoted(c.get("provider").text("name")) + " {\n" + join(attributeLines(c.get("providerConfig")), "\n") + "\n}")
+    }
+    used := dict<bool>()
+    for id in order {
+        for one in sections.getOr(id, []) {
+            block := one.get("result").get("resource")
+            base := sanitizeTerraformName(block.text("name"))
+            var name = base
+            var n = 2
+            for used.has(block.text("type") + "." + name) {
+                name = base + "_" + n
+                n = n + 1
+            }
+            address := block.text("type") + "." + name
+            used.put(address, true)
+            var lines: string[] = []
+            for c in block.get("comments").list() { lines.push("# " + c.asText()) }
+            var entry = one.get("from").set("address", address)
+            if block.text("importId") != "" {
+                lines.push("# To adopt the existing resource into Terraform state:")
+                lines.push("#   terraform import " + address + " " + block.text("importId"))
+                entry = entry.set("importId", block.text("importId"))
+            }
+            lines.push("resource " + quoted(block.text("type")) + " " + quoted(name) + " {")
+            for l in attributeLines(block.get("attributes")) { lines.push(l) }
+            lines.push("}")
+            parts.push(join(lines, "\n"))
+            exported.push(entry)
+        }
+    }
+    return Json { hcl: join(parts, "\n\n") + "\n", exported, unsupported }
+}
+
+// The same with `import` blocks. One without an import id is left out: declared
+// alone, it would plan a second copy of something that exists.
+export func adoptTerraform(services: ApiServices, instances: Json[]) Json {
+    first := exportTerraform(services, instances)
+    dropped := dict<Json>()
+    for e in first.rows("exported") { if e.text("importId") == "" { dropped.put(e.text("id"), e) } }
+    var kept: Json[] = []
+    for i in instances { if !dropped.has(i.text("id")) { kept.push(i) } }
+    done := dropped.keys().length > 0 ? exportTerraform(services, kept) : first
+    var blocks: string[] = []
+    for e in done.rows("exported") { blocks.push("import {\n  to = " + e.text("address") + "\n  id = " + jsonValue(e.text("importId")).encode() + "\n}") }
+    var unsupported = done.rows("unsupported")
+    for e in first.rows("exported") {
+        if e.text("importId") == "" { unsupported.push(e.dropKey("address").set("reason", "The provider gives no Terraform import ID for this resource, so it cannot be adopted. Declaring it without an import block would plan a create for something that already exists")) }
+    }
+    hcl := done.text("hcl")
+    return Json { hcl: blocks.length > 0 ? join(blocks, "\n\n") + "\n\n" + hcl : hcl, exported: done.get("exported"), unsupported }
+}
+
+// Comparing with a state document --------------------------------------------
+
+// Plain JSON, without expressions, which have no value to compare.
+func plainValue(v: Json) Json {
+    kind := v.text("kind")
+    if kind == "string" || kind == "number" || kind == "bool" { return v.get("value") }
+    if kind == "list" {
+        var items: Json[] = []
+        for item in v.rows("items") { if item.text("kind") != "ref" { items.push(plainValue(item)) } }
+        return jsonValue(items)
+    }
+    entries := kind == "map" ? v.get("entries") : v.get("attributes")
+    var out = Json {}
+    for k in entries.keys() { if entries.get(k).text("kind") != "ref" { out = out.set(k, plainValue(entries.get(k))) } }
+    return out
+}
+
+// "8" and 8 are the same size.
+func comparable(v: Json) Json {
+    if v.kind() == "string" {
+        text := v.asText()
+        n := text != "" ? parseNumber(text) : 0
+        return text != "" && finite(n) && "" + n == trim(text) ? jsonValue(n) : v
+    }
+    if v.kind() == "array" {
+        var items: Json[] = []
+        for item in v.list() { items.push(comparable(item)) }
+        return jsonValue(items)
+    }
+    if v.kind() != "object" { return v }
+    var out = Json {}
+    for k in v.keys() { out = out.set(k, comparable(v.get(k))) }
+    return out
+}
+
+func typesOf(pluginId: string, typeId: string) Json[] { return typeTable().get("types").get(pluginId + "/" + typeId).list() }
+
+// The resource types whose mapping can produce a Terraform type.
+export func candidatesFor(terraformType: string) Json[] {
+    var out: Json[] = []
+    for key in typeTable().get("types").keys() {
+        for t in typeTable().get("types").get(key).list() {
+            if t.asText() != terraformType { continue }
+            at := indexOf(key, "/")
+            out.push(Json { pluginId: substring(key, 0, at), resourceTypeId: substring(key, at + 1, len(key)) })
+        }
+    }
+    return out
+}
+
+// What a resource would be in a state: its Terraform type and import id, or
+// "" for what its provider's mapping cannot say.
+export func inventoryCandidate(services: ApiServices, row: Json) Json {
+    block := mapped(services, instanceOf(row)).result.get("resource")
+    known := typesOf(row.text("plugin_id"), row.text("resource_type_id"))
+    given := block.text("type")
+    return Json { resourceId: row.get("id"), terraformType: given != "" ? given : (known.length == 1 ? known[0].asText() : ""), importId: given != "" ? block.text("importId") : "", externalId: row.text("external_id") }
+}
+
+func unmappable(problem: string) Json {
+    if problem == "" { return jsonValue(null) }
+    if problem == "plugin" { return jsonValue("This plugin has no Terraform mapping yet") }
+    if problem == "fields" { return jsonValue("Stored state is missing fields the Terraform provider requires") }
+    return jsonValue(reasonFor(problem))
+}
+
+// { resources, stateOnly, summary, underivable }: which resources the state
+// manages, which differ from it, and what it holds that we have never seen.
+export func reconcile(services: ApiServices, entries: Json[], instances: Json[]) Json {
+    var managedEntries: Json[] = []
+    for e in entries { if e.text("mode") == "managed" { managedEntries.push(e) } }
+    byType := dict<number[]>()
+    byId := dict<number[]>()
+    for i, e := range managedEntries {
+        for given in e.get("identifiers").list() {
+            key := e.text("terraformType") + "\n" + given.asText()
+            var typed = byType.getOr(key, [])
+            typed.push(i)
+            byType.put(key, typed)
+            var held = byId.getOr(given.asText(), [])
+            held.push(i)
+            byId.put(given.asText(), held)
+        }
+    }
+    taken := dict<bool>()
+    free := (held: number[]) => {
+        var out: number[] = []
+        for i in held { if !taken.has("" + i) { out.push(i) } }
+        return out
+    }
+    var out: Json[] = []
+    var managed = 0
+    var drifted = 0
+    var undiffable = 0
+    for r in instances {
+        m := mapped(services, r)
+        block := m.result.get("resource")
+        known := typesOf(r.text("pluginId"), r.text("resourceTypeId"))
+        terraformType := m.problem == "" ? block.text("type") : (known.length > 0 ? known[0].asText() : "")
+        importId := m.problem == "" ? toLower(block.text("importId")) : ""
+        externalId := toLower(r.text("externalId"))
+        var entry = -1
+        var basis = ""
+        for way in ["import-id", "external-id"] {
+            id := way == "import-id" ? importId : externalId
+            if entry >= 0 || id == "" || (way == "external-id" && externalId == importId) { continue }
+            found := terraformType != "" ? free(byType.getOr(terraformType + "\n" + id, [])) : free(byId.getOr(id, []))
+            // Without a type, an id that fits two entries is a coincidence.
+            if found.length == 0 || (terraformType == "" && found.length != 1) { continue }
+            entry = found[0]
+            basis = terraformType != "" ? way : "identifier"
+        }
+        var drift: Json[] = []
+        if entry >= 0 {
+            taken.put("" + entry, true)
+            e := managedEntries[entry]
+            if m.problem != "" { undiffable = undiffable + 1 }
+            hidden := e.get("redactedAttributeKeys").list()
+            attributes := m.problem == "" ? block.get("attributes") : Json {}
+            for k in attributes.keys() {
+                if attributes.get(k).text("kind") == "ref" { continue }
+                var secret = false
+                for h in hidden { if h.asText() == k { secret = true } }
+                now := comparable(plainValue(attributes.get(k)))
+                held := e.get("attributes").get(k)
+                before := held.present() ? comparable(held) : jsonValue(null)
+                if !secret && !(held.present() && before.equivalent(now)) { drift.push(Json { field: k, to: now }.set("from", before)) }
+            }
+            if drift.length > 0 { drifted = drifted + 1 } else { managed = managed + 1 }
+        }
+        out.push(Json {
+            resourceId: r.text("id"),
+            pluginId: r.text("pluginId"),
+            resourceTypeId: r.text("resourceTypeId"),
+            accountId: r.text("accountId"),
+            displayName: r.text("displayName"),
+            externalId: orNull(r.text("externalId")),
+            terraformType: orNull(terraformType),
+            unmappableReason: unmappable(m.problem),
+            status: entry < 0 ? "unmanaged" : (drift.length > 0 ? "drifted" : "managed"),
+            terraformAddress: entry < 0 ? jsonValue(null) : managedEntries[entry].get("address"),
+            matchedBy: orNull(basis),
+            drift
+        })
+    }
+    var stateOnly: Json[] = []
+    for i, e := range managedEntries {
+        if taken.has("" + i) { continue }
+        candidates := candidatesFor(e.text("terraformType"))
+        stateOnly.push(Json { address: e.text("address"), terraformType: e.text("terraformType"), identifiers: e.get("identifiers"), candidates, reason: candidates.length > 0 ? "no-inventory-match" : "unknown-terraform-type" })
+    }
+    return Json {
+        resources: out,
+        stateOnly,
+        summary: Json { inventoryTotal: instances.length, managed, drifted, unmanaged: instances.length - managed - drifted, stateOnly: stateOnly.length, undiffable, stateResources: managedEntries.length, dataSourcesIgnored: entries.length - managedEntries.length },
+        underivable: typeTable().get("unknown")
+    }
+}
+
+// The newest state for an account, or for the whole organization. Another
+// account's state never stands in: that would give a confident wrong answer.
+export func latestState(db: SqlDb, orgId: string, accountId: string) Json {
+    for own in [true, false] {
+        if own && accountId == "" { continue }
+        args := own ? [jsonValue(orgId), jsonValue(accountId)] : [jsonValue(orgId)]
+        found := findRow(db, "SELECT id FROM iac_states WHERE organization_id = $1 AND " + (own ? "account_id = $2" : "account_id IS NULL") + " ORDER BY created_at DESC LIMIT 1", args)
+        if found.row.text("id") != "" { return getDomainRecord(db, "iac_states", orgId, found.row.text("id")) }
+    }
+    return Json {}
+}
+
+// Where each of these resources is managed: { address, stateLabel, stateId,
+// stateAccountId, status, drift } by resource id. Unmanaged ones are absent.
+export func managedAddresses(services: ApiServices, orgId: string, rows: Json[]) Dict<Json> {
+    out := dict<Json>()
+    accounts := dict<Json[]>()
+    for r in rows {
+        var held = accounts.getOr(r.text("account_id"), [])
+        held.push(instanceOf(r))
+        accounts.put(r.text("account_id"), held)
+    }
+    for accountId in accounts.keys() {
+        state := latestState(services.db, orgId, accountId)
+        if state.text("id") == "" { continue }
+        for r in reconcile(services, state.rows("entries"), accounts.getOr(accountId, [])).rows("resources") {
+            if r.text("status") == "unmanaged" { continue }
+            out.put(r.text("resourceId"), Json { address: r.text("terraformAddress"), stateLabel: orNull(state.text("label")), stateId: state.text("id"), stateAccountId: state.text("accountId"), status: r.text("status"), drift: r.rows("drift").length })
+        }
+    }
+    return out
+}
+
+// What a resource's HCL would change if some of its fields did:
+// [{ attribute, before, after }], where a missing side is null.
+export func attributeChanges(services: ApiServices, instance: Json, fields: Json) Json[] {
+    was := mapped(services, instance)
+    then := mapped(services, instance.set("fields", instance.get("fields").merge(fields)))
+    var out: Json[] = []
+    if was.problem != "" || then.problem != "" { return out }
+    a := was.result.get("resource").get("attributes")
+    b := then.result.get("resource").get("attributes")
+    for k in a.merge(b).keys() {
+        if a.get(k).encode() != b.get(k).encode() { out.push(Json { attribute: k, before: a.get(k).present() ? a.get(k) : jsonValue(null), after: b.get(k).present() ? b.get(k) : jsonValue(null) }) }
+    }
+    return out
+}
+
+// When a sync first saw each resource appear.
+export func firstSeen(db: SqlDb, orgId: string) Dict<Json> {
+    out := dict<Json>()
+    for r in rowsOrLog(db, "terraform", "SELECT resource_id, MIN(created_at) AS first_at FROM resource_changes WHERE organization_id = $1 AND change_kind = 'created' GROUP BY resource_id", [jsonValue(orgId)]) { out.put(r.text("resource_id"), timeOrNull(r, "first_at")) }
+    return out
+}
+
+export func terraformTypes(plugin: Plugin) string[] {
+    var out: string[] = []
+    for t in exportOf(plugin).get("supportedResourceTypeIds").list() { out.push(t.asText()) }
+    return out
+}
+
+export func exportsTerraform(plugin: Plugin) bool { return exportOf(plugin).get("provider").text("name") != "" }
+
+func shellWord(text: string) string { return testPattern("^[A-Za-z0-9_@%+=:,./-]+$", "", text) ? text : "'" + replace(text, "'", "'\"'\"'") + "'" }
+
+// Findings with `remediation.iac` filled in where Terraform manages the
+// resource: change the code there, not the resource behind its back. Each
+// finding has an id and a remediation; one that resizes has the size it wants.
+export func withTerraformHints(services: ApiServices, orgId: string, findings: Json[]) Json[] {
+    if findings.length == 0 || findRow(services.db, "SELECT id FROM iac_states WHERE organization_id = $1 LIMIT 1", [jsonValue(orgId)]).row.text("id") == "" { return findings }
+    wanted := dict<bool>()
+    for f in findings { wanted.put(f.text("id"), true) }
+    rows := dict<Json>()
+    var chosen: Json[] = []
+    for r in rowsOrLog(services.db, "terraform", "SELECT " + resourceColumns() + " FROM resources WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)]) {
+        if !wanted.has(r.text("id")) { continue }
+        rows.put(r.text("id"), r)
+        chosen.push(r)
+    }
+    places := managedAddresses(services, orgId, chosen)
+    var out: Json[] = []
+    for f in findings {
+        place := places.getOr(f.text("id"), Json {})
+        address := place.text("address")
+        if address == "" {
+            out.push(f)
+            continue
+        }
+        size := f.get("recommendedSize").text("id")
+        var changes: Json[] = []
+        var edits: string[] = []
+        var command = "terraform plan -destroy -target=" + shellWord(address)
+        var description = "Preview destroying " + address + ". Prefer deleting its block from your configuration and running terraform apply, so the code stays the source of truth."
+        if size != "" {
+            for c in attributeChanges(services, instanceOf(rows.getOr(f.text("id"), Json {})), Json {}.set(f.text("sizeFieldKey"), size)) {
+                said := (v: Json) => v.kind() == "object" ? jsonValue(valueText(v, "")) : jsonValue(null)
+                then := said(c.get("after"))
+                changes.push(Json { attribute: c.text("attribute"), to: then }.set("from", said(c.get("before"))))
+                edits.push(c.text("attribute") + " = " + (then.kind() == "string" ? then.asText() : "(remove)"))
+            }
+            command = "terraform plan -target=" + shellWord(address)
+            description = "After setting " + (edits.length > 0 ? join(edits, ", ") : "the size (" + size + ")") + " on " + address + " in your configuration, review the planned in-place change before terraform apply."
+        }
+        hint := Json { address, stateLabel: place.get("stateLabel"), attributeChanges: changes, commands: [Json { tool: "terraform", command, description, destructive: false }] }
+        out.push(f.set("remediation", f.get("remediation").set("iac", hint)))
+    }
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { contains } from "std/str"
+    import { openSql, sqlClose } from "std/sql"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+
+    [test]
+    func a_volume_is_matched_compared_and_written() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        services := ApiServices { db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, nowSec: () => 0 }
+        box := Json { id: "r", pluginId: "digitalocean", resourceTypeId: "volume", accountId: "a", displayName: "Data ${x}", externalId: "V-1", fields: Json { name: "Data ${x}", region: "nyc1", sizeGb: 20 }, resolvedOutputs: Json {} }
+        entry := Json { address: "digitalocean_volume.d", mode: "managed", terraformType: "digitalocean_volume", identifiers: ["v-1"], attributes: Json { name: "Data ${x}", region: "nyc1", size: "10" }, redactedAttributeKeys: [] }
+        read := reconcile(services, [entry, entry.set("identifiers", jsonValue(["v-2"]))], [box])
+        one := read.rows("resources")[0]
+        assertEq(one.text("status") + " " + one.text("terraformAddress"), "drifted digitalocean_volume.d")
+        assertEq(one.rows("drift").length, 1)
+        assertEq(one.rows("drift")[0].text("field"), "size")
+        assertEq(read.rows("stateOnly").length, 1)
+        // What Terraform hides is never called drift.
+        hidden := reconcile(services, [entry.set("redactedAttributeKeys", jsonValue(["size"]))], [box])
+        assertEq(hidden.rows("resources")[0].text("status"), "managed")
+
+        plan := adoptTerraform(services, [box, box.set("id", "s").set("resourceTypeId", "nothing-like-it")])
+        assert(contains(plan.text("hcl"), "import {\n  to = digitalocean_volume.data_x\n"))
+        assert(contains(plan.text("hcl"), "\"Data $${x}\""))
+        assertEq(plan.rows("unsupported").length, 1)
+
+        changes := attributeChanges(services, box, Json { sizeGb: 40 })
+        assertEq(changes.length, 1)
+        assertEq(changes[0].text("attribute") + changes[0].get("after").num("value"), "size40")
+    }
+}

@@ -1,0 +1,157 @@
+import { containsText } from "std/str"
+import { jsonRemove, jsonField, jsonFieldKind, jsonSubArray } from "std/json"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { deliveryEmails, deliveryHour, deliveryPayload, deliverySelected, deliveryZone, destinationIds, saveDelivery, scheduleField, scheduleNumbers, setDestination, weekday } from "./model"
+
+func DestinationList(title: string, prefix: string, items: string[], selected: string[], change: (ids: string[]) => void) {
+    return (
+        <div class="flex flex-col gap-1 shrink-0">
+            <span class="text-sm text-on-surface">{title}</span>
+            {items.map((item) => (
+                <label class="flex items-center gap-2 text-sm text-on-surface">
+                    <input type="checkbox" id={prefix + jsonField(item,"id")} ariaLabel={jsonField(item,"label")}
+                        checked={deliverySelected(selected,jsonField(item,"id"))}
+                        onChange={(checked: bool) => { change(setDestination(selected,jsonField(item,"id"),checked)) }} />
+                    <span class="truncate">{jsonField(item,"label")}</span>
+                </label>
+            ))}
+        </div>
+    )
+}
+
+export func DeliveryEditor(org: string, token: string, path: string, instance: string, row: string, dashboard: bool, changeBusy: (value: bool) => void, cancel: () => void, saved: () => void) {
+    var current = ""
+    var destinations = ""
+    var issue = ""
+    var saving = false
+    var cadence = "weekly"
+    var day = "1"
+    var monthDay = "1"
+    var hour = "8"
+    var timezone = ""
+    var slack: string[] = []
+    var teams: string[] = []
+    var emails = ""
+    var enabled = true
+    canvas := containsText(path,"/cost-canvases/")
+    var attach = true
+    id := jsonField(row,"id")
+    if current != instance {
+        current = instance
+        saving = false
+        destinations = ""
+        issue = ""
+        cadence = scheduleField(row,"cadence","weekly")
+        day = scheduleField(row,"sendDay","1")
+        monthDay = scheduleField(row,"sendDayOfMonth","1")
+        hour = scheduleField(row,"hour","8")
+        timezone = deliveryZone(row)
+        slack = destinationIds(row,"slackChannelIds")
+        teams = destinationIds(row,"teamsWebhookIds")
+        emails = deliveryEmails(row)
+        enabled = jsonField(row,"enabled") != "false"
+        attach = jsonField(row,"attachPdf") != "false"
+        spawn (() => {
+            targets := loadSettingsRawJson(org,token,path + "/targets")
+            if current != instance { return }
+            if jsonFieldKind(targets,"slackChannels") == "array" && jsonFieldKind(targets,"teamsWebhooks") == "array" {
+                destinations = targets
+            } else {
+                issue = scheduleField(targets,"error","Could not load destinations.")
+            }
+        })()
+    }
+    channels := jsonSubArray(destinations,"slackChannels")
+    webhooks := jsonSubArray(destinations,"teamsWebhooks")
+    heading := id == "" ? "New delivery schedule" : "Edit delivery schedule"
+    return (
+        <div class="absolute inset-0 bg-black/60 flex items-center justify-center p-6" role="dialog" ariaModal ariaLabel={heading}>
+            <div class="absolute inset-0" onClick={() => { if !saving { cancel() } }} />
+            <div class="relative w-full max-w-110 max-h-174 overflow-y-auto bg-surface-raised border border-border-strong rounded-xl shadow-2xl">
+                <div class="p-6 flex flex-col shrink-0">
+                    <h2 class="text-base font-semibold text-on-surface mb-1">{heading}</h2>
+                    <p class="text-xs text-on-surface-faint mb-4 whitespace-normal">{dashboard ? "The dashboard is rendered server-side as a PDF at each send. Uploading it to Slack needs the Slack app's files:write scope; if the file doesn't arrive, reconnect Slack from Settings." : canvas ? "Each send uses its creator's cost visibility and doesn't call the assistant." : "Each send includes the window's total, the change from the previous period and the top groups, in your display currency."}</p>
+                    {issue != "" ? <div role="alert" class="text-sm text-danger mb-3 whitespace-normal">{issue}</div> : <div class="hidden" />}
+                    <div class="flex flex-col gap-3 shrink-0">
+                        <div class="flex items-center gap-2">
+                            <span class="text-sm text-on-surface w-24 shrink-0">Cadence</span>
+                            <select id="delivery-cadence" ariaLabel="Cadence" class="w-22.5 rounded-lg border border-border bg-surface px-2 py-1.5 text-sm text-on-surface"
+                                value={cadence} onChange={(v: string) => { cadence = v }}>
+                                <option value="daily">Daily</option>
+                                <option value="weekly">Weekly</option>
+                                <option value="monthly">Monthly</option>
+                            </select>
+                            {cadence == "weekly" ? (
+                                <select id="delivery-weekday" ariaLabel="Day of week" class="w-28 rounded-lg border border-border bg-surface px-2 py-1.5 text-sm text-on-surface"
+                                    value={day} onChange={(v: string) => { day = v }}>
+                                    {scheduleNumbers(1,7).map((n) => <option value={n}>{weekday(n)}</option>)}
+                                </select>
+                            ) : cadence == "monthly" ? (
+                                <select id="delivery-monthday" ariaLabel="Day of month" class="w-34 rounded-lg border border-border bg-surface px-2 py-1.5 text-sm text-on-surface"
+                                    value={monthDay} onChange={(v: string) => { monthDay = v }}>
+                                    {scheduleNumbers(1,31).map((n) => <option value={n}>{n == "31" ? "31 (month end)" : n}</option>)}
+                                </select>
+                            ) : <div class="hidden" />}
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <span class="text-sm text-on-surface w-24 shrink-0">At</span>
+                            <select id="delivery-hour" ariaLabel="At" class="w-19 rounded-lg border border-border bg-surface px-2 py-1.5 text-sm text-on-surface"
+                                value={hour} onChange={(v: string) => { hour = v }}>
+                                {scheduleNumbers(0,24).map((n) => <option value={n}>{deliveryHour(n)}</option>)}
+                            </select>
+                            <input id="delivery-zone" ariaLabel="Time zone" class="flex-1 min-w-0 rounded-lg border border-border bg-surface px-2 py-1.5 text-sm text-on-surface"
+                                value={timezone} placeholder="UTC" onInput={(v) => { timezone = v }} />
+                        </div>
+                        {destinations == "" && issue == "" ? <span class="text-xs text-on-surface-faint" role="status">Loading destinations…</span> : <div class="hidden" />}
+                        {channels.length > 0 ? (
+                            <DestinationList title="Slack channels" prefix="delivery-slack-" items={channels} selected={slack} change={(ids: string[]) => { slack = ids }} />
+                        ) : <div class="hidden" />}
+                        {webhooks.length > 0 ? (
+                            <DestinationList title="Microsoft Teams" prefix="delivery-teams-" items={webhooks} selected={teams} change={(ids: string[]) => { teams = ids }} />
+                        ) : <div class="hidden" />}
+                        <div class="flex flex-col">
+                            <span class="text-sm text-on-surface mb-1">Email recipients</span>
+                            <textarea id="delivery-emails" ariaLabel="Email recipients" rows={2} value={emails}
+                                class="w-full mb-1.5 rounded-lg border border-border bg-surface px-2 py-1.5 text-sm text-on-surface"
+                                onInput={(v) => { emails = v }} placeholder="finance@example.com, cfo@example.com" />
+                            <p class="text-xs text-on-surface-faint mt-0.5 whitespace-normal">
+                                {jsonField(destinations,"emailAvailable") == "false" ? "Comma-separated, up to 20. This deployment has no mail provider configured, so addresses are saved but nothing is delivered." : "Comma-separated, up to 20."}
+                            </p>
+                        </div>
+                        {dashboard || canvas ? (
+                            <div class="flex flex-col">
+                                <label class="flex items-center gap-2 text-sm text-on-surface">
+                                    <input id="delivery-attach" ariaLabel="Attach PDF" type="checkbox" checked={attach} onChange={(v: bool) => { attach = v }} />
+                                    <span>Attach PDF</span>
+                                </label>
+                                <p class="text-xs text-on-surface-faint mt-0.5 whitespace-normal">Attached to emails and uploaded to Slack. Microsoft Teams gets the summary and a link.</p>
+                            </div>
+                        ) : null}
+                        <label class="flex items-center gap-2 text-sm text-on-surface">
+                            <input id="delivery-enabled" ariaLabel="Enabled" type="checkbox" checked={enabled} onChange={(v: bool) => { enabled = v }} />
+                            <span>Enabled</span>
+                        </label>
+                    </div>
+                    <div class="flex justify-end gap-2 mt-5">
+                        <button disabled={saving} class="rounded-lg border border-border px-3 py-1.5 text-sm text-on-surface hover:border-border-strong" onClick={() => { cancel() }}>Cancel</button>
+                        <button disabled={saving} class="rounded-lg border border-border-strong bg-surface px-3 py-1.5 text-sm font-medium text-on-surface"
+                            onClick={() => {
+                                if saving { return }
+                                saving = true
+                                changeBusy(true)
+                                issue = ""
+                                payload := deliveryPayload(cadence,day,monthDay,hour,timezone,slack,teams,emails,enabled,attach)
+                                spawn (() => {
+                                    problem := saveDelivery(org,token,path,id,dashboard || canvas || payload == "" ? payload : jsonRemove(payload,"attachPdf"))
+                                    if current != instance { return }
+                                    saving = false
+                                    changeBusy(false)
+                                    if problem == "" { saved() } else { issue = problem }
+                                })()
+                            }}>{id == "" ? "Create" : "Save"}</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}

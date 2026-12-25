@@ -1,0 +1,57 @@
+export func tAccount() string { return "rc-account" }
+export func tSubscription() string { return "rc-subscription" }
+export func tDatabase() string { return "rc-database" }
+export func tVpcPeering() string { return "rc-vpc-peering" }
+export func tTransitGateway() string { return "rc-transit-gateway" }
+export func tPscEndpoint() string { return "rc-psc-endpoint" }
+export func tAclRule() string { return "rc-acl-rule" }
+export func tAclRole() string { return "rc-acl-role" }
+export func tAclUser() string { return "rc-acl-user" }
+export func tCloudAccount() string { return "rc-cloud-account" }
+
+export func persistenceOptions() string[] {
+    return [
+        "none",
+        "aof-every-1-second",
+        "aof-every-write",
+        "snapshot-every-1-hour",
+        "snapshot-every-6-hours",
+        "snapshot-every-12-hours"
+    ]
+}
+
+export func evictionOptions() string[] {
+    return [
+        "noeviction",
+        "allkeys-lru",
+        "allkeys-lfu",
+        "allkeys-random",
+        "volatile-lru",
+        "volatile-lfu",
+        "volatile-random",
+        "volatile-ttl"
+    ]
+}
+
+export func hoursPerMonth() number { return 730 }
+export func emptyDatabaseMb() number { return 5 }
+
+export func enrichVersions() string { return "__versions" }
+export func enrichBackup() string { return "__backup" }
+export func enrichTags() string { return "__tags" }
+export func enrichPlans() string { return "__plans" }
+export func enrichSupportedAlerts() string { return "__supportedAlerts" }
+export func enrichMaintenance() string { return "__maintenance" }
+export func enrichCidr() string { return "__cidr" }
+export func enrichInvitations() string { return "__invitations" }
+export func enrichPricing() string { return "__pricing" }
+export func enrichPsc() string { return "__psc" }
+export func enrichPaymentMethods() string { return "__paymentMethods" }
+export func enrichTasks() string { return "__tasks" }
+export func enrichUsers() string { return "__users" }
+export func enrichRuleOptions() string { return "__ruleOptions" }
+export func enrichDatabaseOptions() string { return "__databaseOptions" }
+export func enrichRoleOptions() string { return "__roleOptions" }
+export func enrichCreationScript() string { return "__creationScript" }
+export func enrichDeletionScript() string { return "__deletionScript" }
+export func enrichUpgrade() string { return "__upgrade" }

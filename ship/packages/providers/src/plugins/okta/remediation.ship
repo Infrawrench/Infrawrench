@@ -1,0 +1,52 @@
+import { trim, trimEndChars } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { shellQuote } from "@infrawrench/ship-plugin-base"
+
+func apiTokenPlaceholder() Json {
+    return Json {
+        name: "OKTA_API_TOKEN",
+        description: "An Okta API token from an admin allowed to manage users (Security, API, Tokens in the Admin Console)"
+    }
+}
+
+func orgUrlPlaceholder() Json {
+    return Json {
+        name: "OKTA_ORG_URL",
+        description: "Your Okta org's address, e.g. https://acme.okta.com"
+    }
+}
+
+export func oktaSeatRemediationCommands(finding: Json) Json[] {
+    if finding.text("reason") == "downgrade" { return [] }
+    seat := finding.get("seat")
+    id := trim(seat.text("memberId"))
+    if id == "" { return [] }
+    orgUrl := trimEndChars(trim(seat.get("context").text("orgUrl")), "/")
+    base := orgUrl != "" ? orgUrl : "$OKTA_ORG_URL"
+    placeholders := orgUrl != "" ? [apiTokenPlaceholder()] : [apiTokenPlaceholder(), orgUrlPlaceholder()]
+    userUrl := base + "/api/v1/users/" + encodeUrlComponent(id)
+    quotedUserUrl := orgUrl != "" ? shellQuote(userUrl) : "\"" + userUrl + "\""
+    deactivateUrl := userUrl + "/lifecycle/deactivate"
+    quotedDeactivateUrl := orgUrl != "" ? shellQuote(deactivateUrl) : "\"" + deactivateUrl + "\""
+
+    email := seat.text("email")
+    login := seat.text("login")
+    who := email != "" ? email : (login != "" ? login : id)
+
+    return [
+        Json {
+            tool: "curl",
+            command: "curl -sS --fail-with-body " + quotedUserUrl + " -H \"Authorization: SSWS $OKTA_API_TOKEN\" -H 'Accept: application/json'",
+            description: "Show " + who + "'s status, last sign-in and activation date before deactivating.",
+            destructive: false,
+            placeholders
+        },
+        Json {
+            tool: "curl",
+            command: "curl -sS --fail-with-body -X POST " + quotedDeactivateUrl + " -H \"Authorization: SSWS $OKTA_API_TOKEN\" -H 'Accept: application/json'",
+            description: "Deactivate the user to free the licence. Okta deprovisions every app assignment, which can delete their data in those apps; reactivating later does not restore the assignments.",
+            destructive: true,
+            placeholders
+        }
+    ]
+}

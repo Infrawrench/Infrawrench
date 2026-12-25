@@ -1,0 +1,299 @@
+import { jsonValue, readJson } from "std/json"
+import { join, indexOf, len, substring, stripPrefix, toLower } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+
+const DASH = "—"
+
+func formatChunkBlock(block: Json, label: string, unit: string) string {
+    sizeKey := unit == "tokens" ? "max_chunk_size_tokens"
+        : (unit == "chars" ? "max_chunk_size_chars" : "max_chunk_size_bytes")
+    overlapKey := unit == "tokens" ? "chunk_overlap_tokens"
+        : (unit == "chars" ? "chunk_overlap_chars" : "chunk_overlap_bytes")
+    var parts: string[] = [label]
+    size := block.num(sizeKey)
+    if size > 0 { parts.push("" + size + " " + unit + " per chunk") }
+    overlap := block.num(overlapKey)
+    if overlap > 0 { parts.push("" + overlap + " overlap") }
+    enc := block.text("encoding_name")
+    if enc != "" { parts.push(enc) }
+    return join(parts, " · ")
+}
+
+export func chunkingSummary(config: Json) string {
+    if !config.present() || config.kind() != "object" { return "" }
+    strategies := [
+        Json { key: "tokens_configuration", label: "Tokens", unit: "tokens" },
+        Json { key: "chars_configuration", label: "Characters", unit: "chars" },
+        Json { key: "markdown_tokens_configuration", label: "Markdown (tokens)", unit: "tokens" },
+        Json { key: "markdown_chars_configuration", label: "Markdown (characters)", unit: "chars" },
+        Json { key: "code_tokens_configuration", label: "Code (tokens)", unit: "tokens" },
+        Json { key: "code_chars_configuration", label: "Code (characters)", unit: "chars" },
+        Json { key: "table_configuration", label: "Tables (tokens)", unit: "tokens" },
+        Json { key: "bytes_configuration", label: "Bytes", unit: "bytes" }
+    ]
+    for s in strategies {
+        block := config.get(s.text("key"))
+        if block.present() && block.kind() == "object" {
+            return formatChunkBlock(block, s.text("label"), s.text("unit"))
+        }
+    }
+    return ""
+}
+
+export func mapCollection(accountId: string, nowIso: string, c: Json) Json {
+    cId := c.text("collection_id")
+    cName := c.text("collection_name")
+    idxCfg := c.get("index_configuration")
+    chunkCfg := c.get("chunk_configuration")
+    fieldDefs := c.get("field_definitions").kind() == "array" ? c.get("field_definitions") : jsonValue([])
+    var fieldNames: string[] = []
+    for d in fieldDefs.list() {
+        fieldNames.push(d.text("key"))
+    }
+    createdAt := c.text("created_at")
+
+    return Json {
+        id: accountId + ":collection:" + cId,
+        pluginId: "xai",
+        resourceTypeId: "collection",
+        accountId,
+        displayName: cName != "" ? cName : cId,
+        externalId: cId,
+        fields: Json {
+            collectionId: cId,
+            name: cName,
+            description: c.text("collection_description"),
+            embeddingModel: idxCfg.kind() == "object" ? idxCfg.text("model_name") : "",
+            chunking: chunkingSummary(chunkCfg),
+            collectionType: c.text("collection_type"),
+            documentsCount: c.get("documents_count").kind() == "number" ? c.num("documents_count") : 0,
+            fieldDefinitions: join(fieldNames, ", "),
+            createdAt
+        },
+        resolvedOutputs: Json {
+            collectionId: cId,
+            name: cName,
+            __fieldDefinitions__: fieldDefs.encode(),
+            __chunking__: (chunkCfg.kind() == "object" ? chunkCfg : Json {}).encode()
+        },
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapCollectionDocument(accountId: string, nowIso: string, collection: Json, doc: Json) Json {
+    meta := doc.get("file_metadata")
+    fileId := meta.kind() == "object" ? meta.text("file_id") : ""
+    if fileId == "" { return jsonValue(null) }
+    colId := collection.text("id")
+    colName := collection.text("name")
+    externalId := colId + "/" + fileId
+    metaName := meta.text("name")
+    errMsg := doc.text("error_message") != "" ? doc.text("error_message") : meta.text("upload_error_message")
+    rawSize := meta.get("size_bytes")
+    var sizeBytes = 0
+    if rawSize.kind() == "number" {
+        sizeBytes = rawSize.asNum()
+    } else if rawSize.kind() == "string" {
+        p := parseNumber(rawSize.asText())
+        if finite(p) { sizeBytes = p }
+    }
+    docFields := doc.get("fields")
+    var metaPairs: string[] = []
+    if docFields.kind() == "object" {
+        for k in docFields.keys() {
+            metaPairs.push(k + "=" + docFields.text(k))
+        }
+    }
+    createdAt := meta.text("created_at")
+
+    return Json {
+        id: accountId + ":collection-document:" + externalId,
+        pluginId: "xai",
+        resourceTypeId: "collection-document",
+        accountId,
+        displayName: metaName != "" ? metaName : fileId,
+        externalId,
+        fields: Json {
+            collectionId: colId,
+            collectionName: colName,
+            fileId,
+            name: metaName,
+            status: doc.text("status"),
+            processingStatus: meta.text("processing_status"),
+            errorMessage: errMsg,
+            sizeBytes,
+            contentType: meta.text("content_type"),
+            filePath: meta.text("file_path"),
+            metadata: join(metaPairs, ", "),
+            createdAt,
+            lastIndexedAt: doc.text("last_indexed_at")
+        },
+        resolvedOutputs: Json { fileId, collectionId: colId },
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func splitDocumentId(externalId: string) Json {
+    slash := indexOf(externalId, "/")
+    if slash <= 0 || slash == len(externalId) - 1 {
+        return Json {
+            ok: false,
+            error: "xAI plugin: cannot parse collection document id \"" + externalId + "\""
+        }
+    }
+    return Json {
+        ok: true,
+        collectionId: substring(externalId, 0, slash),
+        fileId: substring(externalId, slash + 1, len(externalId))
+    }
+}
+
+export func documentStatusDot(status: string) string {
+    if status == "DOCUMENT_STATUS_PROCESSED" { return "healthy" }
+    if status == "DOCUMENT_STATUS_PROCESSING" { return "provisioning" }
+    if status == "DOCUMENT_STATUS_FAILED" { return "error" }
+    return "unknown"
+}
+
+export func documentStatusLabel(status: string) string {
+    stripped := toLower(stripPrefix(status, "DOCUMENT_STATUS_"))
+    return stripped != "" ? stripped : "unknown"
+}
+
+export func renderCollectionDetail(resource: Json) Json {
+    f := resource.get("fields")
+    outs := resource.get("resolvedOutputs")
+    rawDefs := outs.kind() == "object" ? outs.text("__fieldDefinitions__") : ""
+    parsedDefs := rawDefs != "" ? readJson(rawDefs) : jsonValue([])
+    defs := parsedDefs.kind() == "array" ? parsedDefs.list() : []
+
+    var items: Json[] = [
+        Json { key: "Collection ID", value: f.text("collectionId") != "" ? f.text("collectionId") : DASH, copyable: true },
+        Json { key: "Name", value: f.text("name") != "" ? f.text("name") : DASH },
+        Json { key: "Description", value: f.text("description") != "" ? f.text("description") : DASH },
+        Json { key: "Embedding Model", value: f.text("embeddingModel") != "" ? f.text("embeddingModel") : DASH },
+        Json { key: "Chunking", value: f.text("chunking") != "" ? f.text("chunking") : "xAI default" }
+    ]
+    if f.text("collectionType") != "" {
+        items.push(Json { key: "Type", value: f.text("collectionType") })
+    }
+    items.push(Json { key: "Documents", value: numberText(f.num("documentsCount"), "en-US", "", -1, -1) })
+    items.push(Json { key: "Created", value: f.text("createdAt") != "" ? f.text("createdAt") : DASH })
+
+    var defRows: Json[] = []
+    for d in defs {
+        defRows.push(Json {
+            cells: Json {
+                key: d.text("key"),
+                required: d.flag("required") ? "Yes" : "No",
+                unique: d.flag("unique") ? "Yes" : "No",
+                inject: d.flag("inject_into_chunk") ? "Yes" : "No",
+                description: d.text("description") != "" ? d.text("description") : DASH
+            }
+        })
+    }
+
+    metaNode := defRows.length > 0
+        ? Json {
+            kind: "table",
+            emphasizeFirstColumn: true,
+            columns: [
+                Json { key: "key", label: "Field", mono: true },
+                Json { key: "required", label: "Required" },
+                Json { key: "unique", label: "Unique" },
+                Json { key: "inject", label: "Injected Into Chunks" },
+                Json { key: "description", label: "Description" }
+            ],
+            rows: defRows
+        }
+        : Json {
+            kind: "text",
+            variant: "muted",
+            content: "No metadata fields are defined for documents in this collection."
+        }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "xAI Collection",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json { kind: "section", title: "Collection", children: [Json { kind: "key-value-list", items }] },
+            Json { kind: "section", title: "Metadata Fields", children: [metaNode] },
+            Json {
+                kind: "section",
+                title: "Documents",
+                children: [
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Each indexed file is listed under Collection Documents, with its processing status. Attach an uploaded file from there; re-index or remove one from its page. The embedding model and chunking are fixed once the collection exists."
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+export func renderCollectionDocumentDetail(resource: Json) Json {
+    f := resource.get("fields")
+    status := f.text("status")
+    size := f.num("sizeBytes")
+    errText := f.text("errorMessage")
+    colLabel := f.text("collectionName") != "" ? f.text("collectionName") : f.text("collectionId")
+
+    var docChildren: Json[] = [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "File ID", value: f.text("fileId") != "" ? f.text("fileId") : DASH, copyable: true },
+                Json { key: "Name", value: f.text("name") != "" ? f.text("name") : DASH },
+                Json { key: "Collection", value: colLabel != "" ? colLabel : DASH },
+                Json { key: "Status", value: documentStatusLabel(status) },
+                Json { key: "Processing", value: f.text("processingStatus") != "" ? f.text("processingStatus") : DASH },
+                Json { key: "Size", value: size > 0 ? numberText(size, "en-US", "", -1, -1) + " bytes" : DASH },
+                Json { key: "Content Type", value: f.text("contentType") != "" ? f.text("contentType") : DASH },
+                Json { key: "Path", value: f.text("filePath") != "" ? f.text("filePath") : DASH },
+                Json { key: "Metadata", value: f.text("metadata") != "" ? f.text("metadata") : DASH },
+                Json { key: "Created", value: f.text("createdAt") != "" ? f.text("createdAt") : DASH },
+                Json { key: "Last Indexed", value: f.text("lastIndexedAt") != "" ? f.text("lastIndexedAt") : "not yet" }
+            ]
+        }
+    ]
+    if errText != "" {
+        docChildren.push(Json { kind: "text", variant: "body", content: errText })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "xAI Collection Document · " + colLabel,
+        status: Json {
+            kind: "status-dot",
+            status: documentStatusDot(status),
+            label: documentStatusLabel(status)
+        },
+        sections: [
+            Json { kind: "section", title: "Document", children: docChildren }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } },
+            Json {
+                kind: "action",
+                label: "Re-index",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "reindex",
+                    confirmMessage: "Regenerate this document's index? Search results may be incomplete until it finishes.",
+                    successMessage: "Re-indexing started."
+                }
+            }
+        ]
+    }
+}

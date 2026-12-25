@@ -1,0 +1,597 @@
+import { Dict, compareText, includes, sorted } from "std/collections"
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { finite, floor, round, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { sqlExec } from "std/sql"
+import { uuid } from "std/crypto"
+import { split, toLower, trim } from "std/str"
+import { isoFromMillis, wallMillis } from "std/time"
+import { ClientReply, Plugin, PluginClient, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { activeFreeze } from "./freezes"
+import { accountPlugin, withAccount } from "./provider_call"
+import { fixFor, simpleFields, typeOf } from "./savings"
+import { endScheduleSaving, scheduleSaving } from "./savings_capture"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+import { isTrue } from "./team"
+import { recentSpend } from "./domains/wave3_finops_optimization"
+
+// Resources that are turned off and on by the clock.
+
+const DAY_MS = 86400000
+const WEEK = 10080
+const MONTH_DAYS = 30.437
+const WINDOW_DAYS = 30
+const LEASE_MS = 600000
+const RETRY_MS = 600000
+const GIVE_UP_MS = 3600000
+const MOST = 200
+const DAYS_PROBLEM = "daysOfWeek must be an array of ISO weekday numbers (1–7)"
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+export struct Timing {
+    // 1 is Monday.
+    days: number[]
+    stop: string
+    start: string
+    zone: string
+}
+
+struct Turn {
+    // 0 when there is none.
+    at: number
+    action: string
+}
+
+func none() Turn { return Turn { at: 0, action: "" } }
+
+func minutesOf(clock: string) number {
+    parts := split(clock, ":")
+    return parts.length == 2 ? parseNumber(parts[0]) * 60 + parseNumber(parts[1]) : -1
+}
+
+func isClock(text: string) bool { return testPattern("^([01]\\d|2[0-3]):[0-5]\\d$", "", text) }
+
+export func timingProblem(t: Timing) string {
+    if t.days.length == 0 { return "Pick at least one day of the week." }
+    var seen: number[] = []
+    for day in t.days {
+        if floor(day) != day || day < 1 || day > 7 { return "Days of week must be ISO weekdays 1 (Mon) through 7 (Sun)." }
+        if includes(seen, day) { return "Each day of the week can appear only once." }
+        seen.push(day)
+    }
+    if !isClock(t.stop) { return "Off time must be 24-hour \"HH:MM\"." }
+    if !isClock(t.start) { return "On time must be 24-hour \"HH:MM\"." }
+    if t.stop == t.start { return "Off and on times must differ." }
+    return trim(t.zone) != "" && finite(wallMillis(0, t.zone)) ? "" : "Unknown timezone."
+}
+
+// When a clock in the zone shows this. A time that a clock change skips comes
+// out just after the change.
+func whenShown(wall: number, zone: string) number {
+    first := wallMillis(wall, zone) - wall
+    before := wall - first
+    return wall - (wallMillis(before, zone) - before)
+}
+
+func turnsAround(t: Timing, now: number, from_: number, to: number) Turn[] {
+    var out: Turn[] = []
+    today := floor(wallMillis(now, t.zone) / DAY_MS)
+    for i := from_; i <= to; i++ {
+        day := today + i
+        // 1 January 1970 was a Thursday.
+        if !includes(t.days, (day + 3) % 7 + 1) { continue }
+        out.push(Turn { at: whenShown(day * DAY_MS + minutesOf(t.start) * 60000, t.zone), action: "start" })
+        out.push(Turn { at: whenShown(day * DAY_MS + minutesOf(t.stop) * 60000, t.zone), action: "stop" })
+    }
+    return sorted(out, (a: Turn, b: Turn) => a.at != b.at ? a.at - b.at : compareText(a.action, b.action))
+}
+
+export func upcoming(t: Timing, now: number, count: number) Turn[] {
+    var out: Turn[] = []
+    if timingProblem(t) != "" { return out }
+    for turn in turnsAround(t, now, 0, 9) { if turn.at > now && out.length < count { out.push(turn) } }
+    return out
+}
+
+func latest(t: Timing, now: number) Turn {
+    var last = none()
+    if timingProblem(t) != "" { return last }
+    for turn in turnsAround(t, now, -9, 0) { if turn.at <= now && turn.at > last.at { last = turn } }
+    return last
+}
+
+// The part of a week it is off.
+export func offFraction(t: Timing) number {
+    if timingProblem(t) != "" { return 0 }
+    var turns: Turn[] = []
+    for day in t.days {
+        turns.push(Turn { at: (day - 1) * 1440 + minutesOf(t.stop), action: "stop" })
+        turns.push(Turn { at: (day - 1) * 1440 + minutesOf(t.start), action: "start" })
+    }
+    ordered := sorted(turns, (a: Turn, b: Turn) => a.at - b.at)
+    var action = ordered[ordered.length - 1].action
+    var at = 0
+    var off = 0
+    for turn in ordered {
+        if action == "stop" { off = off + turn.at - at }
+        at = turn.at
+        action = turn.action
+    }
+    return (action == "stop" ? off + WEEK - at : off) / WEEK
+}
+
+func timingOf(row: Json) Timing {
+    var days: number[] = []
+    for day in jsonColumn(row, "days_of_week").list() { days.push(day.asNum()) }
+    return Timing { days, stop: row.text("stop_time"), start: row.text("start_time"), zone: row.text("timezone") }
+}
+
+func lifecycleOf(services: ApiServices, pluginId: string, typeId: string) Json {
+    return match accountPlugin(services, pluginId) {
+        plugin: Plugin => typeOf(plugin, typeId).get("lifecycle"),
+        _ => jsonValue(null),
+    }
+}
+
+// Turning things off and on ----------------------------------------------------
+
+struct Run {
+    row: Json
+    // When the claim runs out, which also marks the row as ours.
+    claim: string
+    due: Turn
+    now: number
+}
+
+func keyOf(turn: Turn) string { return isoFromMillis(turn.at) + ":" + turn.action }
+
+func nextOf(t: Timing, now: number) Turn {
+    next := upcoming(t, now, 1)
+    return next.length > 0 ? next[0] : none()
+}
+
+// Somebody who edited the schedule meanwhile has moved its time, and theirs stands.
+func move(services: ApiServices, run: Run, next: Turn, set: string, more: Json[]) void {
+    args := [run.row.get("id"), jsonValue(run.claim), next.at > 0 ? jsonValue(isoFromMillis(next.at)) : jsonValue(null), orNull(next.action), jsonValue(isoFromMillis(run.now))]
+    for value in more { args.push(value) }
+    match sqlExec(services.db, "UPDATE resource_schedules SET next_transition_at = $3, next_transition_action = $4, updated_at = $5" + set + " WHERE id = $1 AND next_transition_at = $2", args) {
+        ok(info) => { if info.num("rowCount") == 0 { eprintln("[schedules] " + run.row.text("id") + " was edited while it ran; the edit stands") } },
+        err(e) => { eprintln("[schedules] " + run.row.text("id") + ": " + e.message) },
+    }
+}
+
+func finish(services: ApiServices, run: Run, status: string, problem: string, again: bool) void {
+    next := again ? Turn { at: run.now + RETRY_MS, action: run.due.action } : nextOf(timingOf(run.row), run.now)
+    more := [jsonValue(isoFromMillis(run.now)), jsonValue(run.due.action), jsonValue(status), orNull(problem)]
+    if !again { more.push(jsonValue(keyOf(run.due))) }
+    move(services, run, next, ", last_run_at = $6, last_run_action = $7, last_run_status = $8, last_run_error = $9" + (again ? "" : ", last_transition_key = $10"), more)
+}
+
+func fail(services: ApiServices, run: Run, problem: string, again: bool) void {
+    eprintln("[schedules] " + run.due.action + " failed for " + run.row.text("resource_id") + " (schedule " + run.row.text("id") + "): " + problem)
+    finish(services, run, "failed", problem, again)
+}
+
+func shows(value: Json, wanted: Json) bool {
+    if value.kind() != "string" { return false }
+    for one in wanted.list() { if toLower(one.asText()) == toLower(value.asText()) { return true } }
+    return false
+}
+
+// Whether that is settled; if not, something else wrote the row meanwhile.
+func showState(services: ApiServices, row: Json, field: string, state: string) bool {
+    held := findRow(services.db, "SELECT CAST(fields_json AS TEXT) AS fields_json FROM resources WHERE id = $1 AND organization_id = $2", [row.get("resource_id"), row.get("organization_id")]).row
+    if !held.present() { return true }
+    fields := jsonColumn(held, "fields_json").set(field, jsonValue(state))
+    return match sqlExec(services.db, "UPDATE resources SET fields_json = $3 WHERE id = $1 AND organization_id = $2 AND CAST(fields_json AS TEXT) = $4", [row.get("resource_id"), row.get("organization_id"), jsonValue(fields.encode()), jsonValue(held.text("fields_json"))]) {
+        ok(info) => info.num("rowCount") > 0,
+        err(e) => {
+            eprintln("[schedules] " + e.message)
+            return true
+        },
+    }
+}
+
+// Shows the new state at once and puts it in the history as the schedule's
+// doing, so that the next sync finds nothing changed.
+func note(services: ApiServices, run: Run, resource: Json, lifecycle: Json, wanted: Json) void {
+    field := lifecycle.text("statusFieldKey")
+    states := wanted.list()
+    state := states.length > 0 ? states[0].asText() : ""
+    before := field != "" ? jsonColumn(resource, "fields_json").get(field) : jsonValue(null)
+    if field != "" && state != "" {
+        // Only that one field, whatever a sync may be writing meanwhile.
+        for attempt := 0; attempt < 3; attempt++ { if showState(services, run.row, field, state) { break } }
+    }
+    diff := Json { field: field != "" ? field : "state", "from": before.present() ? before : jsonValue(null), to: state != "" ? state : (run.due.action == "stop" ? "stopped" : "running") }
+    match sqlExec(
+        services.db,
+        "INSERT INTO resource_changes (id, organization_id, account_id, resource_id, plugin_id, resource_type_id, display_name, change_kind, diff, origin, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, 'updated', $8, 'schedule', $9)",
+        [jsonValue(uuid()), run.row.get("organization_id"), run.row.get("account_id"), run.row.get("resource_id"), run.row.get("plugin_id"), run.row.get("resource_type_id"), resource.get("display_name"), jsonValue(jsonValue([diff]).encode()), jsonValue(isoFromMillis(run.now))]
+    ) {
+        ok(_) => {},
+        err(e) => { eprintln("[schedules] " + run.row.text("id") + " history: " + e.message) },
+    }
+}
+
+func execute(services: ApiServices, row: Json, claim: string, now: number) void {
+    run := Run { row, claim, due: latest(timingOf(row), now), now }
+    // Nothing was ever due, or it was done already and the claim ran out.
+    if run.due.at == 0 || row.text("last_transition_key") == keyOf(run.due) {
+        move(services, run, nextOf(timingOf(row), now), "", [])
+        return
+    }
+    freeze := activeFreeze(services.db, row.text("organization_id"), floor(now / 1000))
+    // Freezes could not be read: the claim runs out and it is tried again.
+    if freeze.text("id") == "unknown" { return }
+    if freeze.text("id") != "" {
+        // Its moment passes with the freeze; it is not done late.
+        finish(services, run, "skipped_freeze", "Skipped: change freeze \"" + freeze.text("name") + "\" was in effect", false)
+        return
+    }
+    found := findRow(services.db, "SELECT id, display_name, fields_json, external_id, deleted_at FROM resources WHERE id = $1 AND organization_id = $2", [row.get("resource_id"), row.get("organization_id")])
+    if found.problem != "" {
+        eprintln("[schedules] " + row.text("id") + ": " + found.problem)
+        return
+    }
+    resource := found.row
+    if !resource.present() || resource.get("deleted_at").present() {
+        fail(services, run, "Resource is no longer synced (deleted upstream?). Delete this schedule", false)
+        return
+    }
+    lifecycle := lifecycleOf(services, row.text("plugin_id"), row.text("resource_type_id"))
+    if lifecycle.kind() != "object" {
+        fail(services, run, "Resource type no longer declares start/stop lifecycle actions", false)
+        return
+    }
+    stopping := run.due.action == "stop"
+    wanted := lifecycle.get(stopping ? "stoppedValues" : "runningValues")
+    field := lifecycle.text("statusFieldKey")
+    fields := jsonColumn(resource, "fields_json")
+    if field != "" && shows(fields.get(field), wanted) {
+        finish(services, run, "ok", "", false)
+        return
+    }
+    reply := withAccount(services, row.text("organization_id"), row.text("account_id"), (plugin: Plugin, client: PluginClient) => {
+        if client.invokeAction == null { return ClientReply.Err("Plugin " + plugin.manifest.text("id") + " does not implement invokeAction", 400) }
+        // The last try may have reached the provider even though it looked
+        // failed, and a second stop could itself be an error.
+        if row.text("last_run_status") == "failed" && row.text("last_run_action") == run.due.action && field != "" {
+            look := client.getResource
+            live := look(row.text("resource_type_id"), row.text("resource_id"), row.text("account_id"))
+            if replyOk(live) && shows(replyJson(live).get("fields").get(field), wanted) { return ClientReply.Void }
+        }
+        invoke := client.invokeAction
+        target := Json { id: row.get("resource_id"), accountId: row.get("account_id"), pluginId: row.get("plugin_id"), resourceTypeId: row.get("resource_type_id"), externalId: resource.get("external_id"), displayName: resource.get("display_name"), fields }
+        return invoke(lifecycle.text(stopping ? "stopActionId" : "startActionId"), target, Json {})
+    })
+    problem := match reply {
+        ClientReply.Err(message, _) => message != "" ? message : "The provider refused the action",
+        _ => "",
+    }
+    if problem != "" {
+        fail(services, run, problem, now - run.due.at < GIVE_UP_MS)
+        return
+    }
+    note(services, run, resource, lifecycle, wanted)
+    finish(services, run, "ok", "", false)
+}
+
+export func runSchedules(services: ApiServices) void {
+    now := currentMillis(services)
+    stamp := jsonValue(isoFromMillis(now))
+    due := "SELECT id FROM resource_schedules WHERE paused = FALSE AND next_transition_at IS NOT NULL AND next_transition_at <= $1 ORDER BY next_transition_at, id LIMIT 4"
+    for one in rowsOrLog(services.db, "[schedules]", due, [stamp]) {
+        claim := isoFromMillis(now + LEASE_MS)
+        // Of several servers, the one whose update lands does the work.
+        mine := rowsOrLog(services.db, "[schedules] claim", "UPDATE resource_schedules SET next_transition_at = $2, updated_at = $3 WHERE id = $1 AND paused = FALSE AND next_transition_at <= $4 RETURNING *", [one.get("id"), jsonValue(claim), stamp, stamp])
+        if mine.length > 0 { execute(services, mine[0], claim, currentMillis(services)) }
+    }
+}
+
+// For people ---------------------------------------------------------------------
+
+struct Given {
+    problem: string
+    // Only what the caller named, by column.
+    set: Json
+}
+
+func readTiming(body: Json, partial: bool) Given {
+    var set = Json {}
+    if !partial || body.get("daysOfWeek").exists() {
+        days := body.get("daysOfWeek")
+        if days.kind() != "array" || days.list().length < 1 || days.list().length > 7 { return Given { problem: DAYS_PROBLEM, set } }
+        for day in days.list() { if day.kind() != "number" || floor(day.asNum()) != day.asNum() || day.asNum() < 1 || day.asNum() > 7 { return Given { problem: DAYS_PROBLEM, set } } }
+        set = set.set("days_of_week", days)
+    }
+    for pair in [["stopTime", "stop_time"], ["startTime", "start_time"], ["timezone", "timezone"]] {
+        value := body.get(pair[0])
+        if partial && !value.exists() { continue }
+        if value.kind() != "string" { return Given { problem: pair[0] + " must be a string", set } }
+        if pair[0] != "timezone" && !isClock(value.asText()) { return Given { problem: pair[0] + " must be in 24-hour HH:MM format", set } }
+        set = set.set(pair[1], value)
+    }
+    return Given { problem: "", set }
+}
+
+func ordered(days: Json) Json { return jsonValue(sorted(days.list(), (a: Json, b: Json) => a.asNum() - b.asNum())) }
+
+struct Spent {
+    // -1 when the bill does not name it, or names it in two currencies.
+    amount: number
+    currency: string
+    billed: bool
+}
+
+func spentOn(spend: Dict<Json>, accountId: string, externalId: string) Spent {
+    key := accountId + "\n" + externalId
+    if externalId == "" || !spend.has(key) { return Spent { amount: -1, currency: "", billed: false } }
+    held := spend.getOr(key, Json {})
+    return held.text("currency") == "" ? Spent { amount: -1, currency: "", billed: true } : Spent { amount: held.num("amount"), currency: held.text("currency"), billed: true }
+}
+
+func wires(ctx: RouteContext, orgId: string, id: string) Json[] {
+    args := [jsonValue(orgId)]
+    if id != "" { args.push(jsonValue(id)) }
+    rows := rowsOrLog(ctx.db, "[schedules] list", "SELECT s.*, r.display_name AS resource_name, r.external_id, r.fields_json, a.display_name AS account_name FROM resource_schedules s LEFT JOIN resources r ON r.id = s.resource_id AND r.organization_id = s.organization_id LEFT JOIN accounts a ON a.id = s.account_id AND a.organization_id = s.organization_id WHERE s.organization_id = $1" + (id != "" ? " AND s.id = $2" : "") + " ORDER BY s.created_at", args)
+    var out: Json[] = []
+    if rows.length == 0 { return out }
+    spend := recentSpend(ctx, orgId)
+    for row in rows {
+        name := row.text("resource_name") != "" ? row.text("resource_name") : row.text("resource_id")
+        spent := spentOn(spend, row.text("account_id"), row.text("external_id"))
+        priced := spent.billed && spent.currency != ""
+        fix := match accountPlugin(ctx.services, row.text("plugin_id")) {
+            plugin: Plugin => fixFor(plugin, Json {
+                kind: "sleep-schedule",
+                resource: Json { resourceTypeId: row.get("resource_type_id"), displayName: name, externalId: row.get("external_id"), fields: simpleFields(jsonColumn(row, "fields_json")) }
+            }),
+            _ => Json { commands: [], placeholders: [], iac: jsonValue(null) },
+        }
+        out.push(Json {
+            id: row.get("id"), resourceId: row.get("resource_id"), accountId: row.get("account_id"), pluginId: row.get("plugin_id"), resourceTypeId: row.get("resource_type_id"),
+            resourceName: name, accountName: row.text("account_name") != "" ? row.text("account_name") : row.text("account_id"),
+            daysOfWeek: jsonColumn(row, "days_of_week"), stopTime: row.get("stop_time"), startTime: row.get("start_time"), timezone: row.get("timezone"), paused: isTrue(row, "paused"),
+            nextTransitionAt: timeOrNull(row, "next_transition_at"), nextTransitionAction: row.get("next_transition_action"),
+            lastRunAt: timeOrNull(row, "last_run_at"), lastRunAction: row.get("last_run_action"), lastRunStatus: row.get("last_run_status"), lastRunError: row.get("last_run_error"),
+            projectedMonthlySaving: priced ? jsonValue(spent.amount / WINDOW_DAYS * MONTH_DAYS * offFraction(timingOf(row))) : jsonValue(null), currency: priced ? jsonValue(spent.currency) : jsonValue(null),
+            createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at"), remediation: fix
+        })
+    }
+    return out
+}
+
+struct Asked {
+    problem: string
+    body: Json
+}
+
+func whole(ctx: RouteContext) Asked {
+    body := ctx.bodyJson
+    if body.kind() != "object" { return Asked { problem: "Invalid JSON body", body } }
+    if body.get("resourceId").kind() != "string" || body.get("accountId").kind() != "string" { return Asked { problem: "resourceId and accountId are required", body } }
+    given := readTiming(body, false)
+    if given.problem != "" { return Asked { problem: given.problem, body } }
+    return Asked { problem: timingProblem(timingOf(given.set)), body: given.set.merge(Json { resourceId: body.get("resourceId"), accountId: body.get("accountId") }) }
+}
+
+func create(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    asked := whole(ctx)
+    if asked.problem != "" { return jsonError(400, asked.problem) }
+    body := asked.body
+    found := findRow(ctx.db, "SELECT id, account_id, plugin_id, resource_type_id, deleted_at FROM resources WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), body.get("resourceId")])
+    if found.problem != "" { return jsonError(500, "Schedule operation failed") }
+    resource := found.row
+    if !resource.present() || resource.get("deleted_at").present() { return jsonError(404, "Resource not found in this organization") }
+    if resource.text("account_id") != body.text("accountId") { return jsonError(400, "Resource does not belong to that account") }
+    if lifecycleOf(ctx.services, resource.text("plugin_id"), resource.text("resource_type_id")).kind() != "object" { return jsonError(400, "This resource type declares no start/stop lifecycle actions, so it cannot be scheduled") }
+    id := uuid()
+    now := currentMillis(ctx.services)
+    stamp := jsonValue(isoFromMillis(now))
+    next := nextOf(timingOf(body), now)
+    var refused = ""
+    problem := together(ctx.db, (batch: Batch) => {
+        takeTurn(batch, "resource_schedules:" + orgId)
+        held := rowsIn(batch, "SELECT resource_id FROM resource_schedules WHERE organization_id = $1", [jsonValue(orgId)])
+        for row in held { if row.text("resource_id") == body.text("resourceId") { refused = "This resource already has a schedule, edit it instead" } }
+        if refused == "" && held.length >= MOST { refused = "Organizations are limited to " + MOST + " schedules" }
+        if refused != "" { return }
+        made := rowsIn(batch, "INSERT INTO resource_schedules (id, organization_id, account_id, resource_id, plugin_id, resource_type_id, days_of_week, stop_time, start_time, timezone, paused, next_transition_at, next_transition_action, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE, $11, $12, $13, $14, $15) ON CONFLICT DO NOTHING RETURNING id", [
+            jsonValue(id), jsonValue(orgId), resource.get("account_id"), resource.get("id"), resource.get("plugin_id"), resource.get("resource_type_id"), jsonValue(ordered(body.get("days_of_week")).encode()), body.get("stop_time"), body.get("start_time"), body.get("timezone"),
+            next.at > 0 ? jsonValue(isoFromMillis(next.at)) : jsonValue(null), orNull(next.action), orNull(ctx.principal.userId), stamp, stamp
+        ])
+        if batch.problem == "" && made.length == 0 { refused = "This resource already has a schedule, edit it instead" }
+    })
+    if refused != "" { return jsonError(refused == "This resource already has a schedule, edit it instead" ? 409 : 400, refused) }
+    if problem != "" {
+        eprintln("[schedules] " + problem)
+        return jsonError(500, "Schedule operation failed")
+    }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource_schedule.create", "resource_schedule", id, Json {
+        resourceId: resource.get("id"), pluginId: resource.get("plugin_id"), resourceTypeId: resource.get("resource_type_id"), daysOfWeek: ordered(body.get("days_of_week")), stopTime: body.get("stop_time"), startTime: body.get("start_time"), timezone: body.get("timezone")
+    })
+    inForce(ctx, orgId, id, ctx.principal.userId)
+    made := wires(ctx, orgId, id)
+    return made.length > 0 ? httpJson(201, made[0], Json {}) : jsonError(500, "Schedule operation failed")
+}
+
+func inForce(ctx: RouteContext, orgId: string, id: string, userId: string) void {
+    row := findRow(ctx.db, "SELECT * FROM resource_schedules WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)]).row
+    if row.present() { scheduleSaving(ctx.services, orgId, row, offFraction(timingOf(row)), userId) }
+}
+
+func update(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "scheduleId")
+    body := ctx.bodyJson
+    if body.kind() != "object" { return jsonError(400, "Invalid JSON body") }
+    given := readTiming(body, true)
+    if given.problem != "" { return jsonError(400, given.problem) }
+    if body.get("paused").exists() && body.get("paused").kind() != "boolean" { return jsonError(400, "paused must be a boolean") }
+    if given.set.keys().length == 0 && !body.get("paused").exists() { return jsonError(400, "No changes supplied") }
+    found := findRow(ctx.db, "SELECT * FROM resource_schedules WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)])
+    if found.problem != "" { return jsonError(500, "Schedule operation failed") }
+    if !found.row.present() { return jsonError(404, "Schedule not found") }
+    next := found.row.merge(given.set)
+    timing := timingOf(next)
+    problem := timingProblem(timing)
+    if problem != "" { return jsonError(400, problem) }
+    paused := body.get("paused").exists() ? body.flag("paused") : isTrue(found.row, "paused")
+    now := currentMillis(ctx.services)
+    turn := paused ? none() : nextOf(timing, now)
+    // A new timetable starts afresh, even at a moment the old one already used.
+    saved := rowsOrLog(ctx.db, "[schedules] update", "UPDATE resource_schedules SET days_of_week = $3, stop_time = $4, start_time = $5, timezone = $6, paused = $7, next_transition_at = $8, next_transition_action = $9, updated_at = $10" + (given.set.keys().length > 0 ? ", last_transition_key = NULL" : "") + " WHERE organization_id = $1 AND id = $2 RETURNING id", [
+        jsonValue(orgId), jsonValue(id), jsonValue(ordered(jsonColumn(next, "days_of_week")).encode()), jsonValue(timing.stop), jsonValue(timing.start), jsonValue(timing.zone), jsonValue(paused),
+        turn.at > 0 ? jsonValue(isoFromMillis(turn.at)) : jsonValue(null), orNull(turn.action), jsonValue(isoFromMillis(now))
+    ])
+    if saved.length == 0 { return jsonError(500, "Schedule operation failed") }
+    var patch = Json {}
+    for key in ["daysOfWeek", "stopTime", "startTime", "timezone", "paused"] { if body.get(key).exists() { patch = patch.set(key, body.get(key)) } }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource_schedule.update", "resource_schedule", id, Json { resourceId: found.row.get("resource_id"), patch })
+    // Each stretch it runs is one saving, estimated from the timetable it ran to.
+    was := timingOf(found.row)
+    retimed := given.set.keys().length > 0 && (was.stop != timing.stop || was.start != timing.start || was.zone != timing.zone || ordered(jsonColumn(found.row, "days_of_week")).encode() != ordered(jsonColumn(next, "days_of_week")).encode())
+    resting := isTrue(found.row, "paused")
+    if (paused && !resting) || (!paused && retimed) { endScheduleSaving(ctx.services, orgId, id) }
+    if !paused && (resting || retimed) { inForce(ctx, orgId, id, "") }
+    made := wires(ctx, orgId, id)
+    return made.length > 0 ? httpJson(200, made[0], Json {}) : jsonError(500, "Schedule operation failed")
+}
+
+func preview(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    asked := whole(ctx)
+    if asked.problem != "" { return jsonError(400, asked.problem) }
+    found := findRow(ctx.db, "SELECT account_id, external_id FROM resources WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), asked.body.get("resourceId")])
+    if found.problem != "" { return jsonError(500, "Schedule operation failed") }
+    if !found.row.present() { return jsonError(404, "Resource not found in this organization") }
+    timing := timingOf(asked.body)
+    fraction := offFraction(timing)
+    spent := spentOn(recentSpend(ctx, orgId), found.row.text("account_id"), found.row.text("external_id"))
+    priced := spent.billed && spent.currency != ""
+    monthly := spent.amount / WINDOW_DAYS * MONTH_DAYS
+    var next: Json[] = []
+    for turn in upcoming(timing, currentMillis(ctx.services), 4) { next.push(Json { at: isoFromMillis(turn.at), action: turn.action }) }
+    return httpJson(200, Json {
+        offFraction: fraction, monthlyCost: priced ? jsonValue(monthly) : jsonValue(null), projectedMonthlySaving: priced ? jsonValue(monthly * fraction) : jsonValue(null),
+        currency: priced ? jsonValue(spent.currency) : jsonValue(null), costWindowDays: spent.billed ? WINDOW_DAYS : 0, nextTransitions: next
+    }, Json {})
+}
+
+func remove(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "scheduleId")
+    gone := rowsOrLog(ctx.db, "[schedules] delete", "DELETE FROM resource_schedules WHERE organization_id = $1 AND id = $2 RETURNING resource_id, plugin_id", [jsonValue(orgId), jsonValue(id)])
+    if gone.length == 0 { return jsonError(404, "Schedule not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "resource_schedule.delete", "resource_schedule", id, Json { resourceId: gone[0].get("resource_id"), pluginId: gone[0].get("plugin_id") })
+    endScheduleSaving(ctx.services, orgId, id)
+    return httpReply(204, Json {}, "")
+}
+
+export func scheduleRoutes() Route[] {
+    base := "/api/org/:orgId/schedules"
+    return [
+        Route { method: "GET", pattern: base, auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => httpJson(200, Json { schedules: wires(ctx, paramOf(ctx, "orgId"), "") }, Json {}) },
+        Route { method: "POST", pattern: base + "/preview", auth: "org", permission: "resources:read", handler: preview },
+        Route { method: "POST", pattern: base, auth: "org", permission: "resources:write", handler: create },
+        Route { method: "PUT", pattern: base + "/:scheduleId", auth: "org", permission: "resources:write", handler: update },
+        Route { method: "DELETE", pattern: base + "/:scheduleId", auth: "org", permission: "resources:write", handler: remove }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { openSql, sqlClose } from "std/sql"
+    import { isoMillis } from "std/time"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    func said(turn: Turn) string { return turn.at > 0 ? isoFromMillis(turn.at) + " " + turn.action : "none" }
+
+    [test]
+    func the_clock_on_the_wall_decides() {
+        // Clocks in London go forward on Sunday 29 March 2026.
+        week := Timing { days: [1, 5, 7], stop: "19:00", start: "08:00", zone: "Europe/London" }
+        friday := isoMillis("2026-03-27T18:59:00Z")
+        next := upcoming(week, friday, 4)
+        assertEq(said(next[0]), "2026-03-27T19:00:00.000Z stop")
+        assertEq(said(next[1]), "2026-03-29T07:00:00.000Z start")
+        assertEq(said(latest(week, friday)), "2026-03-27T08:00:00.000Z start")
+        // A time that is skipped comes out after the change.
+        assertEq(said(upcoming(Timing { days: [7], stop: "01:30", start: "09:00", zone: "Europe/London" }, friday, 1)[0]), "2026-03-29T01:30:00.000Z stop")
+        assertEq(round(offFraction(Timing { days: [1, 2, 3, 4, 5], stop: "20:00", start: "08:00", zone: "UTC" }) * 168), 108)
+    }
+
+    [test]
+    func a_turn_is_taken_once_and_a_refused_one_is_tried_again() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        run := (sql: string, args: Json[]) => { assertEq(findRow(db, sql, args).problem, "") }
+        run("INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')", [])
+        match encrypt("{}", key, buildAad("account", "a", "credentials")) {
+            ok(sealed) => run("INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'fake', 'Fake', $1, $2)", [jsonValue(sealed.ciphertext), jsonValue(sealed.iv)]),
+            err(e) => assertEq(e.message, ""),
+        }
+        run("INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, display_name, fields_json) VALUES ('vm', 'o', 'a', 'fake', 'vm', 'VM', '{\"state\":\"on\",\"size\":3}')", [])
+        run("INSERT INTO resource_schedules (id, organization_id, account_id, resource_id, plugin_id, resource_type_id, days_of_week, stop_time, start_time, timezone, next_transition_at, next_transition_action) VALUES ('s', 'o', 'a', 'vm', 'fake', 'vm', '[1]', '19:00', '08:00', 'UTC', '2026-06-01T19:00:00.000Z', 'stop')", [])
+        var asked: string[] = []
+        var answer = ClientReply.Err("Try later", 503)
+        var live = "on"
+        plugins := dict<Plugin>()
+        plugins.put("fake", Plugin {
+            manifest: Json { id: "fake", displayName: "Fake" },
+            resourceTypes: [Json { id: "vm", lifecycle: Json { startActionId: "up", stopActionId: "down", statusFieldKey: "state", runningValues: ["on"], stoppedValues: ["off"] } }],
+            createClient: (_c: Json, _s: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Void,
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json { fields: Json { state: live } }),
+                renderDetail: (_r: Json) => ClientReply.Void,
+                invokeAction: (action: string, resource: Json, _args: Json) => {
+                    asked.push(action + " " + resource.text("id"))
+                    return answer
+                }
+            }
+        })
+        clock := [isoMillis("2026-06-01T19:00:05Z") / 1000]
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => clock[0] }
+        row := () => findRow(db, "SELECT * FROM resource_schedules WHERE id = 's'", []).row
+        runSchedules(services)
+        runSchedules(services)
+        assertEq(asked.length, 1)
+        assertEq(row().text("last_run_status") + " " + row().text("last_run_error") + " " + row().text("last_transition_key"), "failed Try later ")
+        // It had worked after all, so the provider is not asked twice.
+        live = "off"
+        clock[0] = clock[0] + 601
+        runSchedules(services)
+        assertEq(asked.length, 1)
+        assertEq(row().text("last_run_status") + " " + row().text("last_transition_key"), "ok 2026-06-01T19:00:00.000Z:stop")
+        assertEq(isoFromMillis(isoMillis(timeOrNull(row(), "next_transition_at").asText())), "2026-06-08T08:00:00.000Z")
+        fields := jsonColumn(findRow(db, "SELECT fields_json FROM resources WHERE id = 'vm'", []).row, "fields_json")
+        assertEq(fields.text("state") + fields.num("size"), "off3")
+        assertEq(jsonColumn(findRow(db, "SELECT diff FROM resource_changes WHERE origin = 'schedule'", []).row, "diff").encode(), "[{\"field\":\"state\",\"from\":\"on\",\"to\":\"off\"}]")
+        // Monday morning falls into a freeze: it is let go, not done late.
+        answer = ClientReply.Void
+        run("INSERT INTO change_freezes (id, organization_id, name, active, starts_at) VALUES ('f', 'o', 'Release', TRUE, '2026-06-07T00:00:00.000Z')", [])
+        clock[0] = isoMillis("2026-06-08T08:00:30Z") / 1000
+        runSchedules(services)
+        assertEq(row().text("last_run_error"), "Skipped: change freeze \"Release\" was in effect")
+        assertEq(asked.length, 1)
+        run("UPDATE change_freezes SET active = FALSE", [])
+        clock[0] = isoMillis("2026-06-08T19:00:30Z") / 1000
+        run("UPDATE resources SET fields_json = '{\"state\":\"on\"}'", [])
+        runSchedules(services)
+        assertEq(asked[1], "down vm")
+    }
+}

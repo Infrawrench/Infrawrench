@@ -1,0 +1,276 @@
+import { readJson } from "std/json"
+import { utf8 } from "std/bytes"
+import { floor, finite, min, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { join, split, substring, trim } from "std/str"
+
+func dimensions(cols: number, rows: number) Json {
+    if cols < 1 || rows < 1 || cols > 4096 || rows > 4096 || cols * rows > 262144 || floor(cols) != cols || floor(rows) != rows {
+        return Json {}
+    }
+    return Json { type: "resize", cols, rows }
+}
+
+export func parseResize(text: string) Json {
+    value := trim(text)
+    if !testPattern("^[0-9]+x[0-9]+$","",value) { return Json {} }
+    parts := split(value,"x")
+    return dimensions(parseNumber(parts[0]),parseNumber(parts[1]))
+}
+
+// An incomplete final line is valid after a disconnected session. Count input
+// and annotation events for the timeline, but discard their payloads at parse
+// time so they can never be written into the read-only terminal.
+export func parseCast(raw: string) Json {
+    var size = Json {}
+    var events: Json[] = []
+    var duration = 0
+    for line in split(raw,"\n") {
+        if trim(line) == "" { continue }
+        entry := readJson(line)
+        if !size.get("cols").present() {
+            if entry.text("error") != "" { return Json { error: entry.get("error") } }
+            if entry.kind() != "object" || (entry.num("version") != 2 && !entry.get("width").present()) {
+                return Json { error: "This recording is not a valid asciicast." }
+            }
+            size = dimensions(entry.num("width"),entry.num("height"))
+            if !size.get("cols").present() { size = dimensions(80,24) }
+            continue
+        }
+        if entry.kind() != "array" || entry.at(0).kind() != "number" || entry.at(2).kind() != "string" { continue }
+        time := entry.at(0).asNum()
+        if !finite(time) || time < 0 { continue }
+        code := entry.at(1).asText()
+        if code != "o" && code != "r" && code != "i" && code != "m" { continue }
+        duration = time
+        if code == "o" { events.push(Json { time, output: entry.at(2) }) }
+        else if code == "r" { events.push(Json { time, resize: parseResize(entry.at(2).asText()) }) }
+        else { events.push(Json { time }) }
+    }
+    if !size.get("cols").present() { return Json { error: "This recording is empty." } }
+    return Json { size, events, count: events.length, duration }
+}
+
+// The native terminal accepts at most 2 MiB per message. Keep each base64
+// payload under that limit even when seeking across a long recording. xterm
+// decodes a continuous byte stream across writes, including split code points.
+func outputPackets(chunks: string[]) Json[] {
+    raw := utf8(join(chunks,""))
+    var packets: Json[] = []
+    var start = 0
+    for start < raw.size() {
+        end := min(start + 384*1024,raw.size())
+        packets.push(Json { type: "output", data: raw.slice(start,end).base64() })
+        start = end
+    }
+    return packets
+}
+
+// A seek rebuilds the display from the first byte at the latest known size.
+// During normal playback a resize applies only to output that follows it.
+export func castFrame(cast: Json, offset: number, position: number, seek: bool) Json {
+    var next = seek ? 0 : offset
+    var packets: Json[] = []
+    var pending: string[] = []
+    var size = cast.get("size")
+    events := cast.get("events")
+    for next < cast.num("count") {
+        event := events.at(next)
+        if event.num("time") > position { break }
+        next = next + 1
+        if event.get("output").present() { pending.push(event.text("output")) }
+        if event.get("resize").num("cols") > 0 {
+            size = event.get("resize")
+            if !seek {
+                if pending.length > 0 {
+                    for packet in outputPackets(pending) { packets.push(packet) }
+                    pending = []
+                }
+                packets.push(size)
+            }
+        }
+    }
+    if seek {
+        packets.push(Json { type: "reset" })
+        packets.push(size)
+    }
+    if pending.length > 0 {
+        for packet in outputPackets(pending) { packets.push(packet) }
+    }
+    return Json { next, packets }
+}
+
+// Bound each tick to 2 MiB of output. A full terminal queue refuses the
+// next packet; resume there without replaying bytes it already accepted.
+export func sendPackets(packets: Json, offset: number, send: (packet: string) => bool) number {
+    var i = offset
+    for i < offset+4 {
+        packet := packets.at(i)
+        if !packet.present() || !send(packet.encode()) { break }
+        i = i + 1
+    }
+    return i
+}
+
+export func castFilename(recording: Json) string {
+    iso := recording.text("startedAt")
+    parts := split(iso,".")
+    stamp := testPattern("^[0-9T:.Z-]+$","",iso) ? join(split(parts[0],":"),"-") + (parts.length > 1 ? "Z" : "") : ""
+    var name = ""
+    for ch in split(substring(recording.text("username") + "-at-" + recording.text("host"),0,150),"") {
+        name = name + (testPattern("^[a-zA-Z0-9._-]$","",ch) ? ch : "-")
+    }
+    return "ssh-" + stamp + "-" + name + ".cast"
+}
+
+[cfg(test)]
+mod tests {
+    import { Bytes, fromBase64, concatBytes } from "std/bytes"
+    import { jsonValue } from "std/json"
+    import { contains, utf8Length } from "std/str"
+    import { assert, assertEq, assertContains, assertJsonEq } from "std/testing"
+
+    func sampleTape() string {
+        lines := [
+            "",
+            Json { version: 2, width: 100, height: 40, timestamp: 1000000000 }.encode(),
+            jsonValue([jsonValue(0), jsonValue("o"), jsonValue("first\r\n")]).encode(),
+            jsonValue([jsonValue(0.5), jsonValue("i"), jsonValue("PRIVATE-FIXTURE")]).encode(),
+            jsonValue([jsonValue(1), jsonValue("o"), jsonValue("héllo π")]).encode(),
+            jsonValue([jsonValue(1.1), jsonValue("m"), jsonValue("MARKER")]).encode(),
+            jsonValue([jsonValue(1.5), jsonValue("r"), jsonValue("120x50")]).encode(),
+            jsonValue([jsonValue(1.75), jsonValue("o"), jsonValue("next\r\n")]).encode(),
+            jsonValue([jsonValue(2), jsonValue("r"), jsonValue("invalid")]).encode(),
+            jsonValue([jsonValue(3), jsonValue("ignored"), jsonValue("unused")]).encode(),
+            "[4,\"o\","
+        ]
+        return join(lines, "\n")
+    }
+
+    func decodeOutputPackets(packets: Json[]) string {
+        var chunks: Bytes[] = []
+        for packet in packets {
+            if packet.text("type") == "output" {
+                chunks.push(fromBase64(packet.text("data")))
+            }
+        }
+        return concatBytes(chunks).text()
+    }
+
+    func repeatText(chunk: string, count: number) string {
+        var out = ""
+        var unit = chunk
+        var remaining = count
+        for remaining > 0 {
+            if remaining % 2 == 1 { out = out + unit }
+            remaining = floor(remaining / 2)
+            if remaining > 0 { unit = unit + unit }
+        }
+        return out
+    }
+
+    [test]
+    func empty_invalid_truncated_and_extended_casts_handled_explicitly() {
+        assertContains(parseCast(" \n").text("error"), "empty")
+        assertContains(parseCast("invalid").text("error"), "asciicast")
+        assertEq(parseCast("{\"error\":\"Denied\"}").text("error"), "Denied")
+        assertEq(parseCast("{\"version\":2}").num("duration"), 0)
+
+        cast := parseCast(sampleTape())
+        assertEq(cast.num("count"), 7)
+        assertEq(cast.num("duration"), 2)
+        assert(!contains(cast.encode(), "PRIVATE-FIXTURE"))
+        assert(!contains(cast.encode(), "MARKER"))
+
+        assertJsonEq(parseResize(" 80x24 "), Json { type: "resize", cols: 80, rows: 24 })
+        for badResize in ["80", "2x0", "100x2.5", "4096x4096", "x"] {
+            assertJsonEq(parseResize(badResize), Json {})
+        }
+    }
+
+    [test]
+    func seeking_restores_last_valid_grid_and_writes_only_visible_output() {
+        cast := parseCast(sampleTape())
+        times := [0, 0.5, 1, 1.25, 1.6, 2, 10]
+        expectedNext := [1, 2, 3, 4, 5, 7, 7]
+        expectedOut := [
+            "first\r\n",
+            "first\r\n",
+            "first\r\nhéllo π",
+            "first\r\nhéllo π",
+            "first\r\nhéllo π",
+            "first\r\nhéllo πnext\r\n",
+            "first\r\nhéllo πnext\r\n"
+        ]
+        var i = 0
+        for i < times.length {
+            pos := times[i]
+            frame := castFrame(cast, 999, pos, true)
+            assertEq(frame.num("next"), expectedNext[i])
+            packets := frame.rows("packets")
+            assertJsonEq(packets[0], Json { type: "reset" })
+            assertJsonEq(
+                packets[1],
+                Json { type: "resize", cols: pos >= 1.5 ? 120 : 100, rows: pos >= 1.5 ? 50 : 40 }
+            )
+            assertEq(decodeOutputPackets(packets), expectedOut[i])
+            i = i + 1
+        }
+    }
+
+    [test]
+    func live_playback_batches_bytes_around_resizes_without_duplicating_prior_events() {
+        cast := parseCast(sampleTape())
+        first := castFrame(cast, 0, 0, false)
+        rest := castFrame(cast, first.num("next"), 2, false)
+        var kinds: string[] = []
+        for packet in rest.rows("packets") {
+            kinds.push(packet.text("type"))
+        }
+        assertEq(kinds, ["output", "resize", "output"])
+        assertEq(decodeOutputPackets(rest.rows("packets")), "héllo πnext\r\n")
+        assertEq(castFrame(cast, rest.num("next"), 3, false).rows("packets").length, 0)
+    }
+
+    [test]
+    func long_seeks_respect_native_message_limit_and_resume_after_backpressure() {
+        segment := repeatText("a", 384 * 1024 - 1) + "π"
+        large := repeatText(segment, 5)
+        raw := "{\"version\":2}\n" + jsonValue([jsonValue(1), jsonValue("o"), jsonValue(large)]).encode()
+        tape := parseCast(raw)
+        packets := castFrame(tape, 0, 1, true).get("packets")
+
+        var accepted: string[] = []
+        recordPacket := (message: string) => {
+            assert(utf8Length(message) < 2 * 1024 * 1024)
+            accepted.push(message)
+            return true
+        }
+        blocked := sendPackets(packets, 0, (message: string) => accepted.length < 3 && recordPacket(message))
+        assertEq(blocked, 3)
+        resumed := sendPackets(packets, blocked, recordPacket)
+        assertEq(resumed, 7)
+        done := sendPackets(packets, resumed, recordPacket)
+        assertEq(done, packets.list().length)
+
+        var chunks: Bytes[] = []
+        var idx = 2
+        for idx < accepted.length {
+            chunks.push(fromBase64(readJson(accepted[idx]).text("data")))
+            idx = idx + 1
+        }
+        assertEq(concatBytes(chunks).text(), large)
+    }
+
+    [test]
+    func download_names_cannot_create_path() {
+        assertEq(
+            castFilename(Json {
+                username: "ops/test",
+                host: "h:22",
+                startedAt: "2026-12-01T10:00:00.000Z"
+            }),
+            "ssh-2026-12-01T10-00-00Z-ops-test-at-h-22.cast"
+        )
+    }
+}

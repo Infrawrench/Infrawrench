@@ -1,0 +1,233 @@
+import { dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs, round } from "std/math"
+import { findMatches } from "std/regex"
+import { contains, endsWith, join, len, padStart, startsWith, substring, toLower, trim } from "std/str"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { RouteContext } from "./types"
+import { findRow } from "./found"
+import { Gh, githubBranchSha, githubCreateBranch, githubDefaultBranch, githubDeleteFile, githubFile, githubPullRequest, githubPutFile, githubTree, isConnected } from "./github"
+import { Edit, mentions, removeBlock, resourceBlocks, setAttribute, unifiedDiff } from "./hcl"
+import { accountPlugin } from "./provider_call"
+import { typeOf } from "./savings"
+import { currentMillis } from "./auth"
+import { resourceColumns, attributeChanges, instanceOf, managedAddresses } from "./terraform"
+import { computeOrphansList, computeRightsizingList, recentSpend } from "./domains/wave3_finops_optimization"
+
+// A savings finding as a pull request against the Terraform that made the
+// resource. Only edits that are mechanical are offered, and a person merges it.
+
+const MOST_FILES = 200
+
+export struct PullPlan {
+    // Why there is nothing to propose, or "".
+    reason: string
+    // What GitHub refused, when that is what stopped it.
+    refusal: Gh
+    // { repo, baseBranch, path, terraformAddress, title, body, diff }
+    shown: Json
+    baseSha: string
+    fileSha: string
+    after: string
+    branch: string
+}
+
+func fine() Gh { return Gh { done: true, value: Json {}, status: 200, message: "", missing: "", installationId: 0 } }
+
+func no(reason: string) PullPlan { return PullPlan { reason, refusal: fine(), shown: Json {}, baseSha: "", fileSha: "", after: "", branch: "" } }
+
+func stuck(g: Gh) PullPlan { return PullPlan { reason: g.message, refusal: g, shown: Json {}, baseSha: "", fileSha: "", after: "", branch: "" } }
+
+func cents(v: number) string {
+    whole := round(abs(v) * 100)
+    text := padStart("" + whole, 3, "0")
+    return (v < 0 && whole > 0 ? "-" : "") + substring(text, 0, len(text) - 2) + "." + substring(text, len(text) - 2, len(text))
+}
+
+func slug(name: string) string {
+    var out: string[] = []
+    for m in findMatches("[a-z0-9]+", "", toLower(name)).list() { out.push(m.at(0).asText()) }
+    return substring(join(out, "-"), 0, 40)
+}
+
+func base36(n: number) string {
+    digits := "0123456789abcdefghijklmnopqrstuvwxyz"
+    var left = n
+    var out = ""
+    for left > 0 {
+        d := left % 36
+        out = substring(digits, d, d + 1) + out
+        left = (left - d) / 36
+    }
+    return out
+}
+
+func flaggedIn(list: Json, id: string) Json {
+    for g in list.rows("accounts") { for r in g.rows("resources") { if r.text("id") == id { return r } } }
+    return Json {}
+}
+
+func resizeNote(list: Json, r: Json) string {
+    var out = "Right-size from **" + r.get("currentSize").text("label") + "** to **" + r.get("recommendedSize").text("label") + "**. Over the last " + list.num("windowDays") + " days p95 CPU was " + r.num("cpuP95") + "%"
+    out = out + (r.flag("memoryMeasured") && r.get("memoryP95").kind() == "number" ? " and p95 memory " + r.num("memoryP95") + "%" : " (memory is not measured for this type)")
+    out = out + "; projected p95 CPU on the new size is " + r.num("projectedCpuP95") + "%."
+    if r.get("monthlySaving").kind() == "number" { out = out + " Estimated saving: " + cents(r.num("monthlySaving")) + " " + r.text("currency") + "/month." }
+    return r.text("resizeNote") != "" ? out + "\n\n> " + r.text("resizeNote") : out
+}
+
+func removeNote(list: Json, r: Json) string {
+    idle := r.get("idle")
+    var out = "Remove the orphaned resource. Infrawrench flagged it because: " + r.text("reason")
+    if idle.kind() == "object" { out = "Remove the idle resource (" + toLower(idle.text("ruleLabel")) + ", judged over " + idle.num("lookbackDays") + " days). Infrawrench flagged it because: " + r.text("reason") }
+    if r.get("cost").kind() == "object" { return out + " It cost " + cents(r.get("cost").num("amount")) + " " + r.get("cost").text("currency") + " over the last " + list.num("costWindowDays") + " days." }
+    if r.get("estimate").kind() == "object" { return out + " At list price it costs about " + cents(r.get("estimate").num("monthlyAmount")) + " " + r.get("estimate").text("currency") + " a month (estimate)." }
+    return out
+}
+
+func words(v: Json) string { return v.kind() == "string" ? v.asText() : v.encode() }
+
+// `settings` are the organization's GitHub issue settings, `wanted` the
+// request: { sourceKind, sourceId, resourceId, change }.
+export func planPull(ctx: RouteContext, orgId: string, settings: Json, wanted: Json, fingerprint: string) PullPlan {
+    if !settings.flag("pullRequestsEnabled") { return no("Pull requests are turned off. Enable them in Settings → GitHub issues.") }
+    resize := wanted.get("change").text("kind") == "resize"
+    size := wanted.get("change").text("recommendedSizeId")
+    if resize && wanted.text("sourceKind") != "oversized" { return no("Only oversized findings can be resized.") }
+    if !resize && wanted.text("sourceKind") != "orphan" { return no("Only orphaned resources can be removed.") }
+    row := findRow(ctx.db, "SELECT " + resourceColumns() + " FROM resources WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(wanted.text("resourceId"))]).row
+    id := row.text("id")
+    if id == "" { return no("That resource no longer exists.") }
+
+    // The finding must still stand.
+    list := resize ? computeRightsizingList(ctx.services, orgId) : computeOrphansList(ctx.services, orgId, recentSpend(ctx, orgId))
+    flagged := flaggedIn(list, id)
+    if flagged.text("id") == "" { return no("This resource is no longer flagged as " + (resize ? "oversized." : "orphaned.")) }
+    if resize && flagged.get("recommendedSize").text("id") != size { return no("The recommendation has changed since this page loaded. Refresh and retry.") }
+    if !resize && flagged.get("idle").kind() == "object" && flagged.get("idle").text("action") != "remove" { return no("This finding is fixed by changing the resource, not by removing it.") }
+
+    held := managedAddresses(ctx.services, orgId, [row]).getOr(id, Json {})
+    address := held.text("address")
+    if address == "" { return no("No uploaded Terraform state manages this resource, so there is no HCL to change.") }
+    parts := findMatches("^([a-z][a-z0-9_]*)\\.([A-Za-z_][A-Za-z0-9_-]*)$", "", address)
+    if parts.list().length == 0 { return no(address + " is inside a module or uses count/for_each, so editing it is not a mechanical change.") }
+    kind := parts.at(0).at(1).asText()
+    name := parts.at(0).at(2).asText()
+    var source = Json {}
+    for s in settings.rows("iacSources") { if source.get("repo").kind() != "object" && s.text("iacAccountId") == held.text("stateAccountId") { source = s } }
+    if source.get("repo").kind() != "object" { return no("No repository is mapped to the IaC state \"" + (held.text("stateLabel") != "" ? held.text("stateLabel") : "unnamed") + "\". Map one in Settings → GitHub issues.") }
+    inst := source.get("repo").num("installationId")
+    repo := source.get("repo").text("fullName")
+    if !isConnected(ctx.services, orgId, inst) { return no("The mapped repository's GitHub installation is no longer connected.") }
+
+    // What to write, before asking GitHub for anything.
+    var attribute = ""
+    var value = jsonValue(null)
+    if resize {
+        field := match accountPlugin(ctx.services, row.text("plugin_id")) {
+            p: Plugin => typeOf(p, row.text("resource_type_id")).get("rightsizing").text("sizeFieldKey"),
+            _ => "",
+        }
+        if field == "" { return no("This provider cannot express the resize as Terraform.") }
+        changes := attributeChanges(ctx.services, instanceOf(row), Json {}.set(field, size))
+        if changes.length != 1 || !includes(["string", "number"], changes[0].get("after").text("kind")) { return no("The resize does not map to a single Terraform attribute, so it is not mechanical.") }
+        attribute = changes[0].text("attribute")
+        value = changes[0].get("after").get("value")
+    }
+
+    var branch = source.text("baseBranch")
+    if branch == "" {
+        g := githubDefaultBranch(ctx.services, inst, repo)
+        if !g.done { return stuck(g) }
+        branch = g.value.asText()
+    }
+    at := githubBranchSha(ctx.services, inst, repo, branch)
+    if !at.done { return stuck(at) }
+    baseSha := at.value.asText()
+    tree := githubTree(ctx.services, inst, repo, baseSha)
+    if !tree.done { return stuck(tree) }
+    dir := source.text("directory")
+    prefix := dir != "" ? dir + "/" : ""
+    place := dir != "" ? dir : "the repository root"
+    var paths: string[] = []
+    for p in tree.value.get("paths").list() {
+        path := p.asText()
+        if endsWith(path, ".tf") && startsWith(path, prefix) && !contains(substring(path, len(prefix), len(path)), "/") { paths.push(path) }
+    }
+    if tree.value.flag("truncated") { return no("The repository is too large for GitHub to list in full, so other uses of " + address + " could be missed.") }
+    if paths.length == 0 { return no("No .tf files in " + place + " on " + branch + ".") }
+    if paths.length > MOST_FILES { return no((dir != "" ? dir : "The repository root") + " has more than " + MOST_FILES + " .tf files.") }
+
+    files := dict<Json>()
+    var holders: string[] = []
+    for path in paths {
+        g := githubFile(ctx.services, inst, repo, path, baseSha)
+        if !g.done { return stuck(g) }
+        if g.value.kind() != "object" { continue }
+        files.put(path, g.value)
+        if resourceBlocks(g.value.text("content"), kind, name).length > 0 { holders.push(path) }
+    }
+    if holders.length == 0 { return no(address + " is not declared in " + place + " on " + branch + ".") }
+    if holders.length > 1 { return no(address + " is declared in more than one file.") }
+    path := holders[0]
+    before := files.getOr(path, Json {}).text("content")
+
+    var edit = Edit { text: "", previous: "", problem: "" }
+    var summary = ""
+    if resize {
+        edit = setAttribute(before, kind, name, attribute, value)
+        summary = "Set `" + attribute + "` on `" + address + "` from `" + edit.previous + "` to `" + words(value) + "`."
+    } else {
+        block := resourceBlocks(before, kind, name)[0]
+        for other in files.keys() {
+            own := other == path
+            if mentions(files.getOr(other, Json {}).text("content"), kind, name, own ? block.lineStart : -1, own ? block.close : -1) { return no(address + " is referenced in " + other + ", so removing it is not mechanical.") }
+        }
+        edit = removeBlock(before, kind, name)
+        summary = "Remove the `" + address + "` block from `" + path + "`."
+    }
+    if edit.problem != "" { return no(edit.problem) }
+    if edit.text == before { return no(address + " already has the recommended value.") }
+
+    body := join([
+        "<!-- infrawrench-finding:" + fingerprint + " -->",
+        summary,
+        "",
+        resize ? resizeNote(list, flagged) : removeNote(list, flagged),
+        "",
+        "**Review before merging.** Run `terraform plan` and check it changes only this resource" + (resize ? ": some providers stop or replace an instance to change its size." : ": removing the block destroys the resource on the next apply."),
+        "",
+        "<sub>Opened by Infrawrench from a savings finding. It is never merged automatically.</sub>"
+    ], "\n")
+    return PullPlan {
+        reason: "",
+        refusal: fine(),
+        shown: Json {
+            repo: source.get("repo"),
+            baseBranch: branch,
+            path,
+            terraformAddress: address,
+            title: (resize ? "Right-size " : "Remove orphaned ") + address + " (" + row.text("display_name") + ")",
+            body,
+            diff: unifiedDiff(path, before, edit.text)
+        },
+        baseSha,
+        fileSha: files.getOr(path, Json {}).text("sha"),
+        after: edit.text,
+        branch: "infrawrench/" + (resize ? "resize-" : "remove-") + slug(name) + "-" + substring(fingerprint, 0, 8)
+    }
+}
+
+// { number, url }. Each try has its own branch: an old one may hold a closed
+// pull request that somebody wants to keep.
+export func openPull(ctx: RouteContext, plan: PullPlan) Gh {
+    inst := plan.shown.get("repo").num("installationId")
+    repo := plan.shown.get("repo").text("fullName")
+    title := plan.shown.text("title")
+    path := plan.shown.text("path")
+    branch := plan.branch + "-" + base36(currentMillis(ctx.services))
+    made := githubCreateBranch(ctx.services, inst, repo, branch, plan.baseSha)
+    if !made.done { return made }
+    wrote := trim(plan.after) == "" ? githubDeleteFile(ctx.services, inst, repo, path, branch, plan.fileSha, title) : githubPutFile(ctx.services, inst, repo, path, branch, plan.after, plan.fileSha, title)
+    if !wrote.done { return wrote }
+    return githubPullRequest(ctx.services, inst, repo, title, branch, plan.shown.text("baseBranch"), plan.shown.text("body"))
+}

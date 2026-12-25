@@ -1,0 +1,50 @@
+import { jsonField, jsonSet } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { requestQueue, resolution, grantRequest } from "./grants"
+import { now } from "std/time"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+
+export func api(org: string, token: string, method: string, path: string, body: string) string {
+    return orgRequest(org,token,method,"/jit-access/" + path,body)
+}
+
+export func queue(org: string, token: string) string {
+    requests := api(org,token,"GET","requests","")
+    if jsonField(requests,"error") != "" { return requests }
+    policies := api(org,token,"GET","policies","")
+    if jsonField(policies,"error") != "" { return policies }
+    return requestQueue(requests,policies,now())
+}
+
+export func lookup(org: string, token: string, policyId: string) string {
+    path := "policies/" + encodeUrlComponent(policyId) + "/principal"
+    reply := api(org,token,"GET",path,"")
+    if jsonField(reply,"error") != "" { return reply }
+    var choices = "[]"
+    if jsonField(reply,"principal") == "" && jsonField(reply,"canPick") == "true" {
+        choices = api(org,token,"GET",path + "s","")
+        if jsonField(choices,"error") != "" { return choices }
+    }
+    return resolution(reply,choices)
+}
+
+export func request(org: string, token: string, policy: string, index: string, duration: string,
+    access: string, principal: string, reason: string, ticket: string) string {
+    body := grantRequest(policy,index,duration,access,principal,reason,ticket)
+    if jsonField(body,"error") != "" { return body }
+    return api(org,token,"POST","requests",body)
+}
+
+export func decide(org: string, token: string, id: string, action: string, value: string) string {
+    if action == "delete-policy" && id != "" { return api(org,token,"DELETE","policies/" + encodeUrlComponent(id),"") }
+    var body = "{}"
+    if action == "extend" && (value == "30" || value == "60") {
+        body = jsonSet(body,"minutes",value)
+    } else if action == "deny" {
+        if value != "" { body = setText(body,"note",value) }
+    } else if action != "approve" && action != "cancel" && action != "revoke" {
+        return "{\"error\":\"Unknown request action.\"}"
+    }
+    return api(org,token,"POST","requests/" + encodeUrlComponent(id) + "/" + action,body)
+}

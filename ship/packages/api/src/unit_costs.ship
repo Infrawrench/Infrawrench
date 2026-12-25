@@ -1,0 +1,496 @@
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { compareText, dict, includes, slice, sorted } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { abs, floor, round, parseNumber } from "std/math"
+import { asciiLower, join, padStart, split, startsWith, substring, toLower, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { RouteContext, jsonError } from "./types"
+import { jsonColumn, stringsOf } from "./auth"
+import { cellText } from "./cost_files"
+import { CostView, allocationRules, readCosts, rowAmountForBasis, rowDimensionValue, rowMatchesAll, ruleClaims, ruleKeys, withTags } from "./cost_rows"
+import { convertRows, currencySettings, noBook, openBook, shownCurrency } from "./currency"
+import { resolveCombinedFilters } from "./domains/wave3_costs_core"
+import { rowsOrLog } from "./found"
+import { dayMillis, dayPlus, daySpan } from "./ranges"
+import { tagKeys as virtualTagsIn } from "./virtual_tags"
+
+// What one of something costs: spend divided by a metric the organization
+// reports, or by the usage its providers bill.
+
+const MOST_LABELS = 25
+const COLUMNS = ["bucket", "bucket_days", "reported_days", "partial", "label_key", "label_value", "label_other", "currency", "mode", "scale", "metric_key", "metric_unit", "usage_unit", "cost", "metric_value", "value", "absolute_margin", "gap"]
+
+func none() Json { return jsonValue(null) }
+
+func rounded(value: number, unit: number) Json { return jsonValue(round(value * unit) / unit) }
+
+// The first day of the bin a day falls in.
+func binOf(day: string, binning: string) string {
+    if binning == "monthly" { return substring(day, 0, 8) + "01" }
+    if binning == "quarterly" { return substring(day, 0, 5) + padStart("" + (floor((parseNumber(substring(day, 5, 7)) - 1) / 3) * 3 + 1), 2, "0") + "-01" }
+    // 1 January 1970 was a Thursday.
+    return binning == "weekly" ? dayPlus(day, -((dayMillis(day) / 86400000 + 3) % 7)) : day
+}
+
+struct Measured {
+    day: string
+    value: number
+    labels: Json
+}
+
+// Spend in one currency, by bin.
+struct Spend {
+    currency: string
+    bins: Dict<number>
+}
+
+struct Bin {
+    start: string
+    value: number
+    reported: number
+    days: number
+}
+
+struct Asked {
+    first: string
+    last: string
+    binning: string
+    mode: string
+    scale: number
+    currency: string
+}
+
+struct Worked {
+    series: Json[]
+    gaps: number
+    partial: number
+}
+
+func binsOf(asked: Asked, values: Measured[]) Bin[] {
+    byDay := dict<number>()
+    for v in values { byDay.put(v.day, byDay.getOr(v.day, 0) + v.value) }
+    var out: Bin[] = []
+    var day = asked.first
+    for day <= asked.last {
+        start := binOf(day, asked.binning)
+        if out.length == 0 || out[out.length - 1].start != start { out.push(Bin { start, value: 0, reported: 0, days: 0 }) }
+        bin := out[out.length - 1]
+        bin.days = bin.days + 1
+        if byDay.has(day) {
+            bin.value = bin.value + byDay.getOr(day, 0)
+            bin.reported = bin.reported + 1
+        }
+        day = dayPlus(day, 1)
+    }
+    if asked.binning == "cumulative" {
+        for i, bin := range out {
+            if i > 0 {
+                bin.value = bin.value + out[i - 1].value
+                bin.reported = bin.reported + out[i - 1].reported
+                bin.days = bin.days + out[i - 1].days
+            }
+        }
+    }
+    return out
+}
+
+func gapOf(bin: Bin, mode: string) string {
+    if mode == "usage_unit_cost" { return bin.value > 0 ? "" : "no_usage" }
+    if bin.reported == 0 { return "no_metric_value" }
+    return mode != "raw_metric" && !(bin.value > 0) ? "non_positive_metric_value" : ""
+}
+
+func ratioOf(asked: Asked, cost: number, value: number) number {
+    if asked.mode == "margin" { return (value - cost) / value }
+    return asked.mode == "raw_metric" ? value / asked.scale : cost / value * asked.scale
+}
+
+func work(asked: Asked, spends: Spend[], values: Measured[]) Worked {
+    var series: Json[] = []
+    bins := binsOf(asked, values)
+    // Empty bins at either end are not drawn.
+    var first = -1
+    var last = -1
+    for i, bin := range bins {
+        var shown = bin.reported > 0
+        for s in spends { if s.bins.getOr(bin.start, 0) != 0 { shown = true } }
+        if shown && first < 0 { first = i }
+        if shown { last = i }
+    }
+    drawn := first < 0 || spends.length == 0 ? slice(bins, 0, 0) : slice(bins, first, last + 1)
+    margin := asked.mode == "margin"
+    valued := dict<bool>()
+    for s in spends {
+        var cost = 0
+        var total = 0
+        var any = false
+        var points: Json[] = []
+        for bin in drawn {
+            spent := s.bins.getOr(bin.start, 0)
+            var point = Json { bucket: bin.start, cost: spent, metricValue: bin.reported > 0 ? jsonValue(bin.value) : none(), reportedDays: bin.reported, bucketDays: bin.days }
+            gap := margin && s.currency != asked.currency ? "unconvertible_currency" : gapOf(bin, asked.mode)
+            if gap != "" {
+                point = point.set("value", none())
+                points.push((margin ? point.set("absoluteMargin", none()) : point).set("gap", jsonValue(gap)))
+                continue
+            }
+            cost = cost + spent
+            total = total + bin.value
+            any = true
+            valued.put(bin.start, true)
+            point = point.set("value", rounded(ratioOf(asked, spent, bin.value), 10000000000))
+            points.push(margin ? point.set("absoluteMargin", rounded(bin.value - spent, 10000000000)) : point)
+        }
+        usable := any && (asked.mode == "raw_metric" || total > 0)
+        out := Json { currency: s.currency, points, overallValue: usable ? rounded(ratioOf(asked, cost, total), 10000000000) : none(), overallCost: cost, overallMetricValue: any ? jsonValue(total) : none() }
+        series.push(margin ? out.set("overallAbsoluteMargin", usable ? rounded(total - cost, 10000000000) : none()) : out)
+    }
+    var gaps = 0
+    var partial = 0
+    for bin in drawn {
+        if !valued.has(bin.start) { gaps = gaps + 1 } else {
+            if bin.reported > 0 && bin.reported < bin.days { partial = partial + 1 }
+        }
+    }
+    return Worked { series, gaps, partial }
+}
+
+// Rows added up by currency and bin.
+func spendsOf(rows: Json[], asked: Asked, basis: string, converted: bool) Spend[] {
+    var out: Spend[] = []
+    byCode := dict<number>()
+    for row in rows {
+        code := row.text("currency")
+        if !byCode.has(code) {
+            byCode.put(code, out.length)
+            out.push(Spend { currency: code, bins: dict<number>() })
+        }
+        bins := out[byCode.getOr(code, 0)].bins
+        start := binOf(row.text("date"), asked.binning)
+        bins.put(start, bins.getOr(start, 0) + rowAmountForBasis(row, basis))
+    }
+    if converted { for s in out { for start in s.bins.keys() { s.bins.put(start, round(s.bins.getOr(start, 0) * 1000000) / 1000000) } } }
+    // The currency that turns up first comes first.
+    begun := (s: Spend) => {
+        var first = ""
+        for start in s.bins.keys() { if first == "" || start < first { first = start } }
+        return first
+    }
+    if asked.binning == "cumulative" {
+        for s in out {
+            var running = 0
+            for start in sorted(s.bins.keys(), (a: string, b: string) => compareText(a, b)) {
+                running = running + s.bins.getOr(start, 0)
+                s.bins.put(start, running)
+            }
+        }
+    }
+    return sorted(out, (a: Spend, b: Spend) => compareText(begun(a) + "\t" + a.currency, begun(b) + "\t" + b.currency))
+}
+
+// The labels of a stored value. An imported one only has the `label` column.
+export func labelsOf(row: Json) Json {
+    held := jsonColumn(row, "labels")
+    if held.keys().length > 0 { return held }
+    label := row.text("label")
+    if label == "" { return Json {} }
+    told := startsWith(label, "{") ? readJson(label) : jsonValue(null)
+    return told.kind() == "object" ? told : Json { label }
+}
+
+func labelKept(labels: Json, filter: Json) bool {
+    hit := labels.get(filter.text("key")).present() && includes(stringsOf(filter.get("values")), labels.text(filter.text("key")))
+    return filter.text("op") == "in" ? hit : !hit
+}
+
+export struct UnitCosts {
+    answer: Json
+    problem: string
+    // Where a written query went wrong, when that is the problem.
+    queryError: Json
+}
+
+func wrong(problem: string) UnitCosts { return UnitCosts { answer: Json {}, problem, queryError: none() } }
+
+struct Whose {
+    ids: Dict<string>
+    rules: Json[]
+}
+
+// Which cost centre each label value names, by id or by name.
+func centresNamed(view: CostView, values: string[]) Whose {
+    ids := dict<string>()
+    known := dict<bool>()
+    byName := dict<string>()
+    for c in rowsOrLog(view.db, "Cost centres", "SELECT id, name FROM cost_centres WHERE organization_id = $1", [jsonValue(view.orgId)]) {
+        known.put(c.text("id"), true)
+        byName.put(toLower(trim(c.text("name"))), c.text("id"))
+    }
+    for value in values {
+        id := known.has(value) ? value : byName.getOr(toLower(trim(value)), "")
+        if id != "" && !ids.has(id) { ids.put(id, value) }
+    }
+    var rules: Json[] = []
+    for rule in allocationRules(view.db, view.orgId) { if known.has(rule.text("cost_centre_id")) { rules.push(rule) } }
+    return Whose { ids, rules }
+}
+
+func centreOf(rules: Json[], row: Json) string {
+    for rule in rules { if ruleClaims(rule.get("match"), row) { return rule.text("cost_centre_id") } }
+    return ""
+}
+
+// The label value a row belongs to. `known` is false when it belongs to none.
+struct Placed {
+    value: Json
+    known: bool
+}
+
+func targetOf(metric: Json, label: string) Json {
+    for m in metric.rows("labelMappings") { if m.text("label") == label { return m.get("target") } }
+    return Json {}
+}
+
+func unmapped(label: string, use: string) string { return "\"" + label + "\" is not mapped to a cost dimension, so spend cannot be " + use + " by it. Map the label to the tag, virtual tag or cost centre its values name (edit the metric), or plot the raw metric instead." }
+
+func needsKey(target: Json) bool { return includes(["tag", "virtual_tag"], target.text("dimension")) && target.text("tagKey") == "" }
+
+// `metric` is empty when dividing by usage.
+export func unitCostsOf(view: CostView, metric: Json, body: Json) UnitCosts {
+    has := metric.text("id") != ""
+    first := body.text("from")
+    last := body.text("to")
+    if first > last { return wrong("from must not be after to") }
+    if daySpan(first, last) > 1100 { return wrong("Date range too large") }
+    if body.text("binning") == "hourly" { return wrong("Hourly bins need hourly cost rows, and every connected provider's spend is collected per day.") }
+    mode := body.text("mode") != "" ? body.text("mode") : (has ? "unit_cost" : "usage_unit_cost")
+    scale := mode != "margin" && includes(["1", "100", "1000", "1000000", "1000000000"], "" + body.num("scale")) ? body.num("scale") : 1
+    asked := Asked { first, last, binning: body.text("binning"), mode, scale, currency: metric.text("currency") }
+    labelFilters := body.rows("labelFilters")
+    group := trim(body.text("groupByLabel"))
+    usage := mode == "usage_unit_cost"
+    if usage {
+        if body.text("usageUnit") == "" { return wrong("Cost per usage unit needs a usage unit. List the units your cost data reports with GET /business-metrics/usage-units and pass one as `usageUnit`.") }
+        if labelFilters.length > 0 || group != "" { return wrong("Labels belong to business metrics; cost per usage unit divides by provider usage, which has none. Narrow it with cost filters instead.") }
+    }
+    if !usage && !has { return wrong("This calculation needs a business metric.") }
+    if mode == "margin" && metric.text("kind") != "currency" { return wrong("Margin needs a revenue metric. \"" + metric.text("key") + "\" counts " + (metric.text("unit") != "" ? metric.text("unit") : "units") + ", not money. Declare a metric with kind \"currency\" and its currency to compute margin.") }
+
+    // What each label narrows or splits spend by.
+    var centreLabels: string[] = []
+    var filters: Json[] = []
+    for f in labelFilters {
+        target := targetOf(metric, f.text("key"))
+        if !target.get("kind").present() && mode != "raw_metric" { return wrong(unmapped(f.text("key"), "filtered")) }
+        if target.text("kind") == "cost_centre" && !includes(centreLabels, f.text("key")) { centreLabels.push(f.text("key")) }
+        if target.text("kind") == "dimension" && !needsKey(target) {
+            more := Json { dimension: target.text("dimension"), op: f.text("op"), values: f.get("values") }
+            filters.push(target.text("tagKey") != "" ? more.set("tagKey", target.get("tagKey")) : more)
+        }
+    }
+    split_ := group != "" ? targetOf(metric, group) : Json {}
+    if group != "" && !split_.get("kind").present() && mode != "raw_metric" { return wrong(unmapped(group, "split")) }
+    if split_.text("kind") == "cost_centre" && !includes(centreLabels, group) { centreLabels.push(group) }
+    if centreLabels.length > 1 { return wrong("Only one cost-centre-mapped label can be used in one query: each row of spend belongs to exactly one cost centre, so two such labels cannot both narrow it.") }
+    if split_.text("kind") == "dimension" && centreLabels.length > 0 { return wrong("A cost-centre-mapped label filter cannot be combined with grouping by a label mapped to a cost dimension. Group by the cost-centre label instead, or drop the filter.") }
+    byDimension := split_.text("kind") == "dimension" && !needsKey(split_)
+
+    if has {
+        own := resolveCombinedFilters(view.db, view.orgId, Json { savedFilterId: metric.text("savedFilterId") })
+        if !own.valid { return wrong("This metric's saved cost filter could not be resolved, so its unit costs cannot be computed: " + own.errorMessage) }
+        for f in own.response.rows("filters") { filters.push(f) }
+        for f in metric.rows("costScope") { filters.push(f) }
+    }
+    if trim(body.text("query")) != "" && body.rows("filters").length > 0 { return wrong("Send either `filters` or `query`, not both; they are two spellings of the same filter, and running one while ignoring the other would silently answer a different question.") }
+    given := resolveCombinedFilters(view.db, view.orgId, body)
+    if !given.valid { return UnitCosts { answer: Json {}, problem: given.errorMessage, queryError: given.queryError } }
+    for f in given.response.rows("filters") { filters.push(f) }
+
+    // The rows of spend, and what to divide them by.
+    centreLabel := centreLabels.length > 0 ? centreLabels[0] : ""
+    keys := virtualTagsIn(filters, byDimension ? split_.text("dimension") : "", split_.text("tagKey"))
+    if centreLabel != "" { for key in ruleKeys(allocationRules(view.db, view.orgId)) { if !includes(keys, key) { keys.push(key) } } }
+    read := readCosts(view, first, last, true)
+    if read.problem != "" { return wrong("Cost data could not be read. Try again shortly.") }
+    ready := withTags(view, read.rows, keys, first, last)
+    if ready.problem != "" { return wrong(ready.problem) }
+    var rows: Json[] = []
+    for row in ready.rows { if (!usage || row.text("usageUnit") == body.text("usageUnit")) && rowMatchesAll(row, filters, stringsOf(body.get("chargeTypes"))) { rows.push(row) } }
+    var values: Measured[] = []
+    if usage { for row in rows { values.push(Measured { day: row.text("date"), value: row.num("usageAmount"), labels: Json {} }) } } else {
+        for v in rowsOrLog(view.db, "Metric values", "SELECT CAST(day AS TEXT) AS day, value, label, labels FROM business_metric_values WHERE metric_id = $1 AND day >= $2 AND day <= $3 ORDER BY day", [metric.get("id"), jsonValue(first), jsonValue(last)]) {
+            labels := labelsOf(v)
+            var kept = true
+            for f in labelFilters { if !labelKept(labels, f) { kept = false } }
+            if kept { values.push(Measured { day: substring(v.text("day"), 0, 10), value: v.num("value"), labels }) }
+        }
+    }
+
+    settings := currencySettings(view.db, view.orgId)
+    shown := mode == "margin" ? metric.text("currency") : (body.text("displayCurrency") != "" ? shownCurrency(settings, body.text("displayCurrency")) : "")
+    book := shown != "" ? openBook(view.db, view.orgId, settings, dayPlus(binOf(first, asked.binning), -7), last) : noBook()
+    converted := convertRows(book, rows, shown, (day: string) => binOf(day, asked.binning))
+    rows = converted.rows
+
+    // Whose each row is, when a label names cost centres.
+    var named: string[] = []
+    if centreLabel != "" {
+        for v in values { if v.labels.get(centreLabel).present() && !includes(named, v.labels.text(centreLabel)) { named.push(v.labels.text(centreLabel)) } }
+        for f in labelFilters { if f.text("key") == centreLabel { for v in stringsOf(f.get("values")) { if !includes(named, v) { named.push(v) } } } }
+    }
+    whose := centreLabel != "" ? centresNamed(view, named) : Whose { ids: dict<string>(), rules: [] }
+    placed := (row: Json) => {
+        if centreLabel == "" {
+            value := rowDimensionValue(row, split_.text("dimension"), split_.text("tagKey"))
+            return Placed { value: value != "" ? jsonValue(value) : jsonValue(null), known: true }
+        }
+        id := centreOf(whose.rules, row)
+        return Placed { value: whose.ids.has(id) ? jsonValue(whose.ids.getOr(id, "")) : jsonValue(null), known: id == "" || whose.ids.has(id) }
+    }
+    if centreLabel != "" {
+        var mine: Json[] = []
+        for row in rows {
+            at := placed(row)
+            var kept = true
+            for f in labelFilters {
+                if f.text("key") == centreLabel {
+                    hit := at.value.present() && includes(stringsOf(f.get("values")), at.value.asText())
+                    kept = f.text("op") == "in" ? hit : !hit
+                }
+            }
+            if kept { mine.push(row) }
+        }
+        rows = mine
+    }
+
+    basis := body.text("costBasis")
+    whole := spendsOf(rows, asked, basis, shown != "")
+    var fallback = whole.length > 0 ? whole[0].currency : ""
+    if fallback == "" { fallback = (shown != "" ? shown : (metric.text("currency") != "" ? metric.text("currency") : "USD")) }
+    var empty: Spend[] = []
+    empty.push(Spend { currency: fallback, bins: dict<number>() })
+    var series: Json[] = []
+    var gaps = 0
+    var partial = 0
+    apart := centreLabel != "" || byDimension
+    if group == "" {
+        done := work(asked, whole.length == 0 && mode == "raw_metric" ? empty : whole, values)
+        series = done.series
+        gaps = done.gaps
+        partial = done.partial
+    } else {
+        // The largest values get a series each, and the rest share one.
+        totals := dict<number>()
+        labelled := (v: Measured) => v.labels.get(group).present() ? jsonValue(v.labels.text(group)).encode() : "null"
+        for v in values { totals.put(labelled(v), totals.getOr(labelled(v), 0) + abs(v.value)) }
+        ranked := sorted(totals.keys(), (a: string, b: string) => totals.getOr(b, 0) - totals.getOr(a, 0))
+        own := slice(ranked, 0, MOST_LABELS)
+        tail := slice(ranked, own.length, ranked.length)
+        var sets: string[][] = []
+        for key in own { sets.push([key]) }
+        if tail.length > 0 { sets.push(tail) }
+        for i, members := range sets {
+            other := i >= own.length
+            var part: Json[] = []
+            if apart {
+                for row in rows {
+                    at := placed(row)
+                    if at.known && includes(members, at.value.encode()) { part.push(row) }
+                }
+            }
+            spends := apart ? spendsOf(part, asked, basis, shown != "") : whole
+            var some: Measured[] = []
+            for v in values { if includes(members, labelled(v)) { some.push(v) } }
+            done := work(asked, spends.length > 0 ? spends : empty, some)
+            label := other ? Json { key: group, value: none(), other: true } : Json { key: group, value: readJson(members[0]) }
+            for one in done.series { series.push(one.set("label", label)) }
+            gaps = gaps + done.gaps
+            partial = partial + done.partial
+        }
+    }
+    var answer = Json {
+        metric: has ? Json { id: metric.text("id"), key: metric.text("key"), name: metric.text("name"), unit: metric.text("unit"), kind: metric.text("kind") == "currency" ? "currency" : "count", currency: metric.text("currency") != "" ? metric.get("currency") : none() } : none(),
+        mode, binning: asked.binning, scale, series, gapBuckets: gaps, partialBuckets: partial
+    }
+    if usage { answer = answer.set("usageUnit", body.get("usageUnit")) }
+    if group != "" { answer = answer.set("groupByLabel", jsonValue(group)).set("costPerLabel", jsonValue(apart)) }
+    if converted.conversion.present() { answer = answer.set("conversion", converted.conversion) }
+    return UnitCosts { answer, problem: "", queryError: none() }
+}
+
+func cell(value: Json) string { return value.kind() == "boolean" ? (value.asBool() ? "true" : "false") : cellText(value) }
+
+func file(answer: Json, body: Json) HttpReply {
+    format := body.text("format") == "ndjson" ? "ndjson" : "csv"
+    var lines: string[] = []
+    if format == "csv" { lines.push(join(COLUMNS, ",")) }
+    or := (value: Json) => value.present() ? value : jsonValue(null)
+    for series in answer.rows("series") {
+        label := series.get("label")
+        for p in series.rows("points") {
+            row := Json {
+                bucket: p.get("bucket"), bucket_days: p.get("bucketDays"), reported_days: p.get("reportedDays"), partial: p.get("value").present() && p.num("reportedDays") > 0 && p.num("reportedDays") < p.num("bucketDays"),
+                label_key: or(label.get("key")), label_value: or(label.get("value")), label_other: label.flag("other"), currency: series.get("currency"), mode: answer.get("mode"), scale: answer.get("scale"),
+                metric_key: or(answer.get("metric").get("key")), metric_unit: or(answer.get("metric").get("unit")), usage_unit: or(answer.get("usageUnit")),
+                cost: p.get("cost"), metric_value: or(p.get("metricValue")), value: or(p.get("value")), absolute_margin: or(p.get("absoluteMargin")), gap: or(p.get("gap"))
+            }
+            var cells: string[] = []
+            for name in COLUMNS { cells.push(cell(row.get(name))) }
+            lines.push(format == "ndjson" ? row.encode() : join(cells, ","))
+        }
+    }
+    about := answer.get("metric").text("key") != "" ? answer.get("metric").text("key") : answer.text("usageUnit")
+    var plain = ""
+    for c in split(asciiLower(about), "") { plain = plain + (testPattern("^[a-z0-9]$", "", c) ? c : " ") }
+    var words: string[] = []
+    for w in split(plain, " ") { if w != "" { words.push(w) } }
+    name := "unit-costs-" + (words.length > 0 ? join(words, "-") : "metric") + "-" + body.text("from") + "-to-" + body.text("to") + "." + format
+    return httpReply(200, Json { "content-type": format == "ndjson" ? "application/x-ndjson" : "text/csv; charset=utf-8", "content-disposition": "attachment; filename=\"" + name + "\"", "cache-control": "no-store" }, lines.length > 0 ? join(lines, "\n") + "\n" : "")
+}
+
+export func unitCostReply(ctx: RouteContext, view: CostView, metric: Json, asFile: bool) HttpReply {
+    if metric.text("id") != "" && ctx.bodyJson.text("mode") == "usage_unit_cost" { return jsonError(400, "Cost per usage unit divides by provider usage, not by a metric; use POST /business-metrics/usage-unit-costs.") }
+    done := unitCostsOf(view, metric, metric.text("id") == "" ? ctx.bodyJson.set("mode", jsonValue("usage_unit_cost")) : ctx.bodyJson)
+    if done.problem != "" {
+        told := Json { error: done.problem }
+        return httpJson(400, done.queryError.present() ? told.set("queryError", done.queryError) : told, Json {})
+    }
+    return asFile ? file(done.answer, ctx.bodyJson) : httpJson(200, done.answer, Json {})
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func bins(amounts: number[]) Dict<number> {
+        out := dict<number>()
+        for i, n := range amounts { out.put("2026-02-0" + (i + 1), n) }
+        return out
+    }
+
+    [test]
+    func days_without_a_figure_are_gaps_and_do_not_count() {
+        asked := Asked { first: "2026-01-30", last: "2026-02-04", binning: "daily", mode: "unit_cost", scale: 1000, currency: "" }
+        values := [Measured { day: "2026-02-01", value: 4, labels: Json {} }, Measured { day: "2026-02-03", value: 0, labels: Json {} }]
+        done := work(asked, [Spend { currency: "USD", bins: bins([2, 5, 7]) }], values)
+        points := done.series[0].rows("points")
+        assertEq(points.length, 3)
+        assertEq(points[0].num("value"), 500)
+        assertEq(points[1].text("gap"), "no_metric_value")
+        assertEq(points[2].text("gap"), "non_positive_metric_value")
+        assertEq(done.series[0].num("overallCost"), 2)
+        assertEq(done.gaps, 2)
+        asked.mode = "margin"
+        asked.currency = "EUR"
+        assertEq(work(asked, [Spend { currency: "USD", bins: bins([2]) }], values).series[0].rows("points")[0].text("gap"), "unconvertible_currency")
+    }
+
+    [test]
+    func bins_start_where_they_should() {
+        assertEq(binOf("2026-12-25", "weekly"), "2026-12-21")
+        assertEq(binOf("2026-12-25", "quarterly"), "2026-10-01")
+        assertEq(binOf("2026-02-25", "monthly"), "2026-02-01")
+        asked := Asked { first: "2026-02-01", last: "2026-02-03", binning: "cumulative", mode: "unit_cost", scale: 1, currency: "" }
+        assertEq(binsOf(asked, [Measured { day: "2026-02-01", value: 4, labels: Json {} }, Measured { day: "2026-02-03", value: 1, labels: Json {} }])[2].value, 5)
+    }
+}

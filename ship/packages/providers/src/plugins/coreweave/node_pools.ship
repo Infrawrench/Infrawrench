@@ -1,0 +1,237 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { kubeFetch } from "./api"
+import { nodesPerRack, instanceSpec, isRackScale } from "./catalog"
+import { restoreAnnotation, readRestoreState } from "./mappers"
+
+const NODEPOOLS = "/apis/compute.coreweave.com/v1alpha1/nodepools"
+
+export func listNodePools(ctx: Json, endpoint: string, httpService: HttpHostServices) Json {
+    res := kubeFetch(ctx, endpoint, NODEPOOLS, Json {}, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+    }
+    checked := requireListPage(res.get("body"), "CoreWeave", NODEPOOLS, "items")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, items: [], error: checked.text("error") }
+    }
+    return Json { ok: true, status: 200, items: checked.get("items"), error: "" }
+}
+
+export func getNodePool(ctx: Json, endpoint: string, name: string, httpService: HttpHostServices) Json {
+    res := kubeFetch(ctx, endpoint, NODEPOOLS + "/" + encodeUrlComponent(name), Json {}, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), pool: null, error: res.text("error") }
+    }
+    return Json { ok: true, status: 200, pool: res.get("body"), error: "" }
+}
+
+export func createNodePool(ctx: Json, endpoint: string, pool: Json, httpService: HttpHostServices) Json {
+    body := pool.merge(Json {
+        apiVersion: "compute.coreweave.com/v1alpha1",
+        kind: "NodePool"
+    })
+    res := kubeFetch(ctx, endpoint, NODEPOOLS, Json { method: "POST", body }, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), pool: null, error: res.text("error") }
+    }
+    return Json { ok: true, status: 200, pool: res.get("body"), error: "" }
+}
+
+export func patchNodePool(ctx: Json, endpoint: string, name: string, patch: Json, httpService: HttpHostServices) Json {
+    res := kubeFetch(ctx, endpoint, NODEPOOLS + "/" + encodeUrlComponent(name), Json {
+        method: "PATCH",
+        contentType: "application/merge-patch+json",
+        body: patch
+    }, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), pool: null, error: res.text("error") }
+    }
+    return Json { ok: true, status: 200, pool: res.get("body"), error: "" }
+}
+
+export func deleteNodePool(ctx: Json, endpoint: string, name: string, httpService: HttpHostServices) Json {
+    res := kubeFetch(ctx, endpoint, NODEPOOLS + "/" + encodeUrlComponent(name), Json { method: "DELETE" }, httpService)
+    if !res.flag("ok") && res.num("status") != 404 {
+        return Json { ok: false, status: res.num("status"), error: res.text("error") }
+    }
+    return Json { ok: true, status: 200, error: "" }
+}
+
+export func nodeNamesInPool(ctx: Json, endpoint: string, poolName: string, httpService: HttpHostServices) Json {
+    res := kubeFetch(ctx, endpoint, "/api/v1/nodes", Json {
+        query: Json { labelSelector: "compute.coreweave.com/node-pool=" + poolName }
+    }, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), nodes: [], error: res.text("error") }
+    }
+    var names: string[] = []
+    for item in res.get("body").rows("items") {
+        n := item.get("metadata").text("name")
+        if n != "" { names.push(n) }
+    }
+    return Json { ok: true, status: 200, nodes: names, error: "" }
+}
+
+export func wholeNumber(label: string, raw: string) Json {
+    text := trim(raw)
+    if text == "" {
+        return Json { ok: true, hasValue: false, value: 0, error: "" }
+    }
+    n := parseNumber(text)
+    if !finite(n) || floor(n) != n || n < 0 {
+        return Json { ok: false, hasValue: false, value: 0, error: label + " must be a whole number of 0 or more." }
+    }
+    return Json { ok: true, hasValue: true, value: n, error: "" }
+}
+
+export func validatePoolSize(size: Json) string {
+    instanceType := size.text("instanceType")
+    rack := isRackScale(instanceType)
+    hasTarget := size.get("targetNodes").kind() == "number"
+    targetNodes := size.num("targetNodes")
+    hasMin := size.get("minNodes").kind() == "number"
+    minNodes := size.num("minNodes")
+    hasMax := size.get("maxNodes").kind() == "number"
+    maxNodes := size.num("maxNodes")
+    autoscaling := size.flag("autoscaling")
+    npr := nodesPerRack()
+
+    if rack {
+        if autoscaling {
+            return instanceType + " is a rack-scale NVL72 instance type, and CKS does not autoscale those. Turn autoscaling off and set Target Nodes."
+        }
+        if hasTarget && (targetNodes % npr) != 0 {
+            return instanceType + " is deployed in whole racks of " + npr + " Nodes, so Target Nodes must be a multiple of " + npr + " (for example " + npr + ", " + (npr * 2) + " or " + (npr * 3) + ")."
+        }
+    }
+    if autoscaling {
+        if !hasMin || !hasMax {
+            return "Autoscaling needs both an autoscaler minimum and maximum."
+        }
+        if minNodes > maxNodes {
+            return "The autoscaler minimum cannot be larger than the maximum."
+        }
+        if hasTarget && (targetNodes < minNodes || targetNodes > maxNodes) {
+            return "Target Nodes (" + targetNodes + ") must be between the autoscaler minimum (" + minNodes + ") and maximum (" + maxNodes + ")."
+        }
+    } else if !hasTarget {
+        return "Set Target Nodes, or turn on autoscaling with a minimum and maximum."
+    }
+    return ""
+}
+
+export func buildNodePoolSpec(size: Json, gpuDriver: string) Json {
+    errMsg := validatePoolSize(size)
+    if errMsg != "" {
+        return Json { ok: false, spec: null, error: errMsg }
+    }
+    instanceType := size.text("instanceType")
+    autoscaling := size.flag("autoscaling")
+    hasTarget := size.get("targetNodes").kind() == "number"
+    hasMin := size.get("minNodes").kind() == "number"
+    hasMax := size.get("maxNodes").kind() == "number"
+
+    var spec = Json {
+        computeClass: size.text("computeClass") == "spot" ? "spot" : "default",
+        instanceType,
+        autoscaling
+    }
+    if autoscaling && !hasTarget && hasMin {
+        spec = spec.set("targetNodes", size.get("minNodes"))
+    } else if hasTarget {
+        spec = spec.set("targetNodes", size.get("targetNodes"))
+    }
+    if autoscaling && hasMin {
+        spec = spec.set("minNodes", size.get("minNodes"))
+    }
+    if autoscaling && hasMax {
+        spec = spec.set("maxNodes", size.get("maxNodes"))
+    }
+    instSpec := instanceSpec(instanceType)
+    if gpuDriver != "" && instSpec.present() && instSpec.text("family") == "gpu" {
+        spec = spec.set("gpu", Json { version: gpuDriver })
+    }
+    return Json { ok: true, spec, error: "" }
+}
+
+export func validatePoolName(name: string) string {
+    if !testPattern("^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$", "", name) {
+        return "Node Pool names use lowercase letters, numbers, hyphens and dots, and start and end with a letter or number."
+    }
+    return ""
+}
+
+export func scaleToZeroPatch(pool: Json) Json {
+    spec := pool.get("spec")
+    var restore = Json {}
+    if spec.get("targetNodes").kind() == "number" {
+        restore = restore.set("targetNodes", spec.get("targetNodes"))
+    }
+    if spec.get("targetRacks").kind() == "number" {
+        restore = restore.set("targetRacks", spec.get("targetRacks"))
+    }
+    if spec.flag("autoscaling") {
+        restore = restore.set("autoscaling", jsonValue(true))
+    }
+    if spec.get("minNodes").kind() == "number" {
+        restore = restore.set("minNodes", spec.get("minNodes"))
+    }
+    if spec.get("maxNodes").kind() == "number" {
+        restore = restore.set("maxNodes", spec.get("maxNodes"))
+    }
+    usesRacks := spec.get("targetRacks").kind() == "number" && spec.get("targetNodes").kind() != "number"
+    var specPatch = usesRacks ? Json { targetRacks: 0 } : Json { targetNodes: 0 }
+    if spec.flag("autoscaling") {
+        specPatch = specPatch.set("autoscaling", jsonValue(false))
+        specPatch = specPatch.set("minNodes", jsonValue(0))
+    }
+    var annotations = Json {}
+    annotations = annotations.set(restoreAnnotation(), jsonValue(restore.encode()))
+    return Json {
+        metadata: Json { annotations },
+        spec: specPatch
+    }
+}
+
+export func restorePatch(pool: Json) Json {
+    restore := readRestoreState(pool)
+    if !restore.present() {
+        return Json {
+            ok: false,
+            patch: null,
+            error: "This Node Pool was not scaled to zero from Infrawrench, so there is no size to restore. Edit it and set Target Nodes instead."
+        }
+    }
+    var specPatch = Json {}
+    if restore.get("targetNodes").kind() == "number" {
+        specPatch = specPatch.set("targetNodes", restore.get("targetNodes"))
+    }
+    if restore.get("targetRacks").kind() == "number" {
+        specPatch = specPatch.set("targetRacks", restore.get("targetRacks"))
+    }
+    if restore.flag("autoscaling") {
+        specPatch = specPatch.set("autoscaling", jsonValue(true))
+        if restore.get("minNodes").kind() == "number" {
+            specPatch = specPatch.set("minNodes", restore.get("minNodes"))
+        }
+        if restore.get("maxNodes").kind() == "number" {
+            specPatch = specPatch.set("maxNodes", restore.get("maxNodes"))
+        }
+    }
+    var annotations = Json {}
+    annotations = annotations.set(restoreAnnotation(), jsonValue(null))
+    return Json {
+        ok: true,
+        patch: Json {
+            metadata: Json { annotations },
+            spec: specPatch
+        },
+        error: ""
+    }
+}

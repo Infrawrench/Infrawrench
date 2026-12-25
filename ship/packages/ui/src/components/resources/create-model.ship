@@ -1,0 +1,97 @@
+import { localAccountDbPath, managedAccount } from "@infrawrench/ship-ui-core/accounts"
+import { createRequest } from "@infrawrench/ship-providers/create"
+import { readJson, jsonField, jsonFieldKind, jsonSet, jsonSubArray } from "std/json"
+import { ResourceInput, inputValues } from "./form"
+import { shown } from "./conditions"
+import { setText } from "../services/form"
+import { createModel } from "./creation"
+import { orgRequest } from "../organization"
+import { askResource, localTarget } from "./tabs/ask"
+
+export func createTarget(target: string) string {
+    var body = setText("{}","accountId",jsonField(target,"accountId"))
+    body = setText(body,"pluginId",jsonField(target,"pluginId"))
+    body = setText(body,"resourceTypeId",jsonField(target,"resourceTypeId"))
+    parent := jsonField(target,"parentResourceId")
+    if parent != "" { body = setText(body,"parentResourceId",parent) }
+    return body
+}
+
+func resourceOperation(org: string, token: string, action: string, body: string) string {
+    if org != "" {
+        path := action == "config" ? "create-config" : action == "prices" ? "create-pricing" : action == "estimate" ? "cost-estimate" : action
+        return orgRequest(org,token,"POST","/resources/" + path,body)
+    }
+    if !managedAccount(jsonField(body,"accountId")) { return "{\"error\":\"Connect this local account before creating a resource.\"}" }
+    result := createRequest(readJson(body).merge(Json { path: localAccountDbPath(), action }))
+    if !result.present() { return Json { "error": "Could not load the provider. Check your local account." }.encode() }
+    return result.encode()
+}
+
+export func prepareCreateForm(org: string, token: string, target: string) string {
+    body := createTarget(target)
+    config := resourceOperation(org,token,"config",body)
+    if jsonField(config,"error") != "" { return config }
+    policy := org == "" ? "" : orgRequest(org,token,"GET","/tag-policy","")
+    var request = jsonSet("{\"kind\":\"init\"}","config",config)
+    if jsonFieldKind(policy,"requiredTags") == "array" { request = jsonSet(request,"tags",jsonField(policy,"requiredTags")) }
+    if jsonFieldKind(target,"fields") == "object" { request = jsonSet(request,"initial",jsonField(target,"fields")) }
+    model := createModel(request)
+    return jsonSet(model,"config",config)
+}
+
+export func providerValues(inputs: ResourceInput[], estimate: bool, changed: bool) string {
+    values := inputValues(inputs)
+    var data = Json {}
+    for item in inputs {
+        if (changed || item.value == "") && item.value == item.initial { continue }
+        field := readJson(item.field)
+        if !shown(field,values) || (!estimate && field.flag("transient")) { continue }
+        kind := field.text("kind")
+        if estimate && (kind == "password" || kind == "code" || field.flag("secret")) { continue }
+        data = data.set(item.key,item.value)
+    }
+    return data.encode()
+}
+
+export func providerPrices(org: string, token: string, target: string, form: string, region: string) string {
+    if jsonSubArray(form,"sizes").length == 0 { return "{}" }
+    var body = jsonSet(createTarget(target),"sizes",jsonField(form,"sizes"))
+    if region != "" { body = setText(body,"regionId",region) }
+    response := resourceOperation(org,token,"prices",body)
+    return jsonField(response,"error") == "" ? response : "{}"
+}
+
+export func providerEstimate(org: string, token: string, target: string, config: string, values: string, prices: string) string {
+    var body = jsonSet(createTarget(target),"fields",values)
+    id := jsonField(target,"resourceId")
+    if id != "" { body = setText(body,"resourceId",id) }
+    response := resourceOperation(org,token,"estimate",body)
+    var request = jsonSet("{\"kind\":\"display\"}","config",config)
+    request = jsonSet(request,"values",values)
+    request = jsonSet(request,"prices",prices)
+    return createModel(jsonSet(request,"response",response))
+}
+
+export func saveProviderResource(org: string, token: string, target: string, values: string) string {
+    var body = jsonSet(createTarget(target),"fields",values)
+    id := jsonField(target,"resourceId")
+    if id != "" { body = setText(body,"resourceId",id) }
+    if org == "" && id != "" {
+        said := askResource(localTarget(readJson(target)),"update",Json { fields: readJson(values) })
+        if said.problem != "" { return Json { "error": said.problem }.encode() }
+        named := said.value.text("displayName") != "" ? said.value.text("displayName") : jsonField(target,"name")
+        return Json { id, displayName: named, accountId: jsonField(target,"accountId"), pluginId: jsonField(target,"pluginId"), resourceTypeId: jsonField(target,"resourceTypeId"), parentResourceId: jsonField(target,"parentResourceId"), typeName: jsonField(target,"typeName"), child: jsonField(target,"child") }.encode()
+    }
+    result := resourceOperation(org,token,id == "" ? "create" : "update",body)
+    if jsonField(result,"error") != "" { return result }
+    var saved = setText(createTarget(target),"id",jsonField(result,"id"))
+    saved = setText(saved,"displayName",jsonField(result,"displayName"))
+    warnings := jsonSubArray(result,"warnings")
+    var message = ""
+    for w in warnings { message = message + jsonField(w,"message") + " " }
+    if jsonField(result,"id") == "" { message = "The provider accepted the request without returning a resource ID. Refresh the inventory to check the result." }
+    saved = setText(saved,"typeName",jsonField(target,"typeName"))
+    saved = setText(saved,"child",jsonField(target,"child"))
+    return setText(saved,"warning",message)
+}

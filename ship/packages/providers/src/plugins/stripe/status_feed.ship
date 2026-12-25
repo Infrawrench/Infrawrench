@@ -1,0 +1,42 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+import {
+    rtAccount,
+    rtConnectedAccount,
+    rtEventDestination,
+    rtMeter,
+    rtPayout,
+    rtPrice,
+    rtProduct,
+    rtReportRun,
+    rtSigmaRun,
+    rtWebhookEndpoint
+} from "./mappers"
+
+export func mapComponent(name: string) Json {
+    trimmed := trim(name)
+    if trimmed == "Stripe API" {
+        return Json { services: [trimmed], providerWide: true }
+    }
+    if trimmed == "Global payments" {
+        return Json { services: [trimmed], resourceTypes: [rtAccount(), rtPayout()] }
+    }
+    if trimmed == "Revenue and finance automation" {
+        return Json {
+            services: [trimmed],
+            resourceTypes: [rtProduct(), rtPrice(), rtMeter(), rtReportRun(), rtSigmaRun()]
+        }
+    }
+    if trimmed == "Stripe core components" {
+        return Json {
+            services: [trimmed],
+            resourceTypes: [rtAccount(), rtConnectedAccount(), rtWebhookEndpoint(), rtEventDestination()]
+        }
+    }
+    return jsonValue(null)
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, "https://www.stripestatus.com", mapComponent)
+}

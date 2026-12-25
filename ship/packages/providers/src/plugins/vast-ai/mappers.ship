@@ -1,0 +1,292 @@
+import { jsonValue } from "std/json"
+import { trim, join, toLower, words } from "std/str"
+import { round, pow, finite } from "std/math"
+import { now, utcMillis, isoFromMillis } from "std/time"
+import { slice } from "std/collections"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { envKeysOf, portsOf } from "./docker_env"
+
+export func pluginId() string { return "vast-ai" }
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string,
+    createdAt: string
+) Json {
+    nowIso := isoFromMillis(now())
+    var out = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: outputs.kind() == "object" ? outputs : Json {},
+        secretStates: [],
+        externalId,
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso,
+        lastSyncedAt: nowIso
+    }
+    if parentResourceId != "" {
+        out = out.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return out
+}
+
+export func externalOf(resourceId: string) string {
+    return externalIdOf(resourceId)
+}
+
+export func isoFromEpoch(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "string" { return val.asText() }
+    if val.kind() != "number" { return "" }
+    sec := val.asNum()
+    if !finite(sec) || sec <= 0 { return "" }
+    ms := sec * 1000
+    if ms > utcMillis(2100, 1, 1) { return "" }
+    return isoFromMillis(ms)
+}
+
+func roundTo(n: number, places: number) number {
+    factor := pow(10, places)
+    return round(n * factor) / factor
+}
+
+export func normalizeStatus(actual: string, intended: string) string {
+    s := toLower(actual)
+    if s == "running" { return "running" }
+    if s == "loading" || s == "creating" || s == "scheduling" { return "loading" }
+    if s == "created" { return intended == "stopped" ? "stopped" : "created" }
+    if s == "stopped" || s == "inactive" { return "stopped" }
+    if s == "exited" { return intended == "stopped" ? "stopped" : "exited" }
+    if s == "offline" { return "offline" }
+    if s == "" && intended == "stopped" { return "stopped" }
+    return s != "" ? "unknown" : "loading"
+}
+
+func directSshPort(ports: Json) string {
+    if ports.kind() != "object" { return "" }
+    bindings := ports.rows("22/tcp")
+    if bindings.length == 0 { return "" }
+    return bindings[0].text("HostPort")
+}
+
+export func mapInstance(i: Json, accountId: string) Json {
+    idStr := i.text("id")
+    sshHost := i.text("ssh_host")
+    sshPort := i.num("ssh_port") != 0 ? "" + i.num("ssh_port") : ""
+    directPort := directSshPort(i.get("ports"))
+    ip := trim(i.text("public_ipaddr"))
+    isBid := i.flag("is_bid")
+
+    var volIds: string[] = []
+    for v in i.rows("volume_info") {
+        if v.get("volume_id").present() && v.num("volume_id") != 0 {
+            volIds.push("" + v.num("volume_id"))
+        }
+    }
+    startedAt := isoFromEpoch(i.get("start_date"))
+    contractEnd := isoFromEpoch(i.get("end_date"))
+
+    var fields = Json {
+        label: i.text("label"),
+        status: normalizeStatus(i.text("actual_status"), i.text("intended_status")),
+        intendedStatus: i.text("intended_status"),
+        statusMessage: trim(i.text("status_msg")),
+        gpuName: i.text("gpu_name"),
+        numGpus: i.get("num_gpus").kind() == "number" ? i.num("num_gpus") : 0,
+        gpuRamGb: i.num("gpu_ram") != 0 ? roundTo(i.num("gpu_ram") / 1000, 1) : 0,
+        vcpus: i.get("cpu_cores_effective").kind() == "number" ? i.num("cpu_cores_effective") : 0,
+        ramGb: i.num("cpu_ram") != 0 ? roundTo(i.num("cpu_ram") / 1000, 1) : 0,
+        diskGb: i.num("disk_space") != 0 ? roundTo(i.num("disk_space"), 1) : 0,
+        image: i.text("image_uuid"),
+        templateName: i.text("template_name"),
+        templateId: i.num("template_id") != 0 ? "" + i.num("template_id") : "",
+        pricing: isBid ? "interruptible" : "on-demand",
+        pricePerHour: i.num("dph_total") != 0 ? roundTo(i.num("dph_total"), 4) : 0,
+        bidPrice: isBid && i.num("dph_base") != 0 ? roundTo(i.num("dph_base"), 4) : 0,
+        minBid: i.num("min_bid") != 0 ? roundTo(i.num("min_bid"), 4) : 0,
+        location: i.text("geolocation"),
+        machineId: i.num("machine_id") != 0 ? "" + i.num("machine_id") : "",
+        hostId: i.num("host_id") != 0 ? "" + i.num("host_id") : "",
+        verification: i.text("verification"),
+        reliability: i.num("reliability2") != 0 ? roundTo(i.num("reliability2") * 100, 1) : 0,
+        cudaMax: i.get("cuda_max_good").present() && i.num("cuda_max_good") != 0 ? "" + i.num("cuda_max_good") : "",
+        volumeIds: join(volIds, ", "),
+        startedAt,
+        contractEnd
+    }
+    if i.get("gpu_util").kind() == "number" {
+        fields = fields.set("gpuUtilPercent", jsonValue(roundTo(i.num("gpu_util"), 1)))
+    }
+    if i.get("gpu_temp").kind() == "number" {
+        fields = fields.set("gpuTempC", jsonValue(roundTo(i.num("gpu_temp"), 1)))
+    }
+    if i.get("cpu_util").kind() == "number" {
+        fields = fields.set("cpuUtilPercent", jsonValue(roundTo(i.num("cpu_util") * 100, 1)))
+    }
+    if i.get("disk_usage").kind() == "number" && i.num("disk_usage") >= 0 {
+        fields = fields.set("diskUsagePercent", jsonValue(roundTo(i.num("disk_usage"), 1)))
+    }
+
+    numGpusDisplay := i.get("num_gpus").kind() == "number" ? i.num("num_gpus") : 1
+    gpuDisplay := i.text("gpu_name") != "" ? i.text("gpu_name") : "GPU"
+    displayName := i.text("label") != "" ? i.text("label") : "" + numGpusDisplay + "x " + gpuDisplay + " #" + idStr
+
+    outputs := Json {
+        sshCommand: sshHost != "" && sshPort != "" ? "ssh -p " + sshPort + " root@" + sshHost : "",
+        directSshCommand: ip != "" && directPort != "" ? "ssh -p " + directPort + " root@" + ip : "",
+        publicIp: ip,
+        sshHost,
+        sshPort
+    }
+    return makeInstance(accountId, "instance", idStr, displayName, fields, outputs, "", startedAt)
+}
+
+export func mapTemplate(t: Json, accountId: string) Json {
+    idStr := t.text("id")
+    envStr := t.text("env")
+    tag := t.text("tag") != "" ? t.text("tag") : t.text("default_tag")
+    fields := Json {
+        name: t.text("name"),
+        image: t.text("image"),
+        tag,
+        description: t.text("desc"),
+        diskGb: t.get("recommended_disk_space").kind() == "number" ? t.num("recommended_disk_space") : 0,
+        runtype: t.text("runtype"),
+        sshDirect: t.flag("ssh_direct"),
+        "private": t.flag("private"),
+        envKeys: join(envKeysOf(envStr), ", "),
+        ports: join(portsOf(envStr), ", "),
+        hashId: t.text("hash_id"),
+        timesUsed: t.get("count_created").kind() == "number" ? t.num("count_created") : 0
+    }
+    displayName := t.text("name") != "" ? t.text("name") : "Template " + idStr
+    return makeInstance(accountId, "template", idStr, displayName, fields, Json {}, "", "")
+}
+
+export func mapVolume(v: Json, accountId: string) Json {
+    idStr := v.text("id")
+    var instIds: string[] = []
+    for inst in v.rows("instances") {
+        instIds.push(inst.asText())
+    }
+    fields := Json {
+        name: v.text("label"),
+        sizeGb: v.num("disk_space") != 0 ? roundTo(v.num("disk_space"), 1) : 0,
+        status: v.text("status"),
+        location: v.text("geolocation"),
+        machineId: v.num("machine_id") != 0 ? "" + v.num("machine_id") : "",
+        diskName: trim(v.text("disk_name")),
+        pricePerHour: v.num("storage_total_cost") != 0 ? roundTo(v.num("storage_total_cost"), 5) : 0,
+        instanceIds: join(instIds, ", "),
+        createdAt: isoFromEpoch(v.get("start_date"))
+    }
+    displayName := v.text("label") != "" ? v.text("label") : "Volume " + idStr
+    return makeInstance(accountId, "volume", idStr, displayName, fields, Json {}, "", "")
+}
+
+export func sshKeyName(key: string, idText: string) string {
+    parts := words(trim(key))
+    if parts.length > 2 {
+        comment := join(slice(parts, 2, parts.length), " ")
+        if comment != "" { return comment }
+    }
+    first := parts.length > 0 ? parts[0] : "key"
+    return first + " #" + idText
+}
+
+export func mapSshKey(k: Json, accountId: string) Json {
+    idStr := k.text("id")
+    key := k.text("key") != "" ? k.text("key") : k.text("public_key")
+    name := sshKeyName(key, idStr)
+    fields := Json {
+        name,
+        publicKey: key,
+        createdAt: k.text("created_at")
+    }
+    return makeInstance(accountId, "ssh-key", idStr, name, fields, Json {}, "", "")
+}
+
+export func mapEndpoint(e: Json, accountId: string) Json {
+    idStr := e.text("id")
+    createdAt := isoFromEpoch(e.get("created_at"))
+    fields := Json {
+        name: e.text("endpoint_name"),
+        state: e.text("endpoint_state"),
+        maxWorkers: e.get("max_workers").kind() == "number" ? e.num("max_workers") : 0,
+        coldWorkers: e.get("cold_workers").kind() == "number" ? e.num("cold_workers") : 0,
+        minLoad: e.get("min_load").kind() == "number" ? e.num("min_load") : 0,
+        targetUtil: e.get("target_util").kind() == "number" ? e.num("target_util") : 0,
+        coldMult: e.get("cold_mult").kind() == "number" ? e.num("cold_mult") : 0,
+        createdAt
+    }
+    displayName := e.text("endpoint_name") != "" ? e.text("endpoint_name") : "Endpoint " + idStr
+    return makeInstance(accountId, "serverless-endpoint", idStr, displayName, fields, Json {}, "", "")
+}
+
+func opSymbol(op: string) string {
+    if op == "eq" { return "=" }
+    if op == "neq" { return "!=" }
+    if op == "gt" { return ">" }
+    if op == "gte" { return ">=" }
+    if op == "lt" { return "<" }
+    if op == "lte" { return "<=" }
+    return "="
+}
+
+export func formatSearchQuery(q: Json) string {
+    if !q.present() || q.kind() == "null" { return "" }
+    if q.kind() == "string" { return q.asText() }
+    if q.kind() != "object" { return q.asText() }
+    var parts: string[] = []
+    for k in q.keys() {
+        v := q.get(k)
+        if v.kind() == "object" {
+            vKeys := v.keys()
+            op := vKeys.length > 0 ? vKeys[0] : "eq"
+            val := vKeys.length > 0 ? v.get(op) : jsonValue("")
+            if val.kind() == "array" {
+                var arrStrs: string[] = []
+                for item in val.list() { arrStrs.push(item.asText()) }
+                parts.push(k + opSymbol(op) + join(arrStrs, ","))
+            } else {
+                parts.push(k + opSymbol(op) + val.asText())
+            }
+        } else {
+            parts.push(k + "=" + v.asText())
+        }
+    }
+    return join(parts, " ")
+}
+
+export func mapWorkergroup(w: Json, accountId: string) Json {
+    idStr := w.text("id")
+    epId := w.num("endpoint_id") != 0 ? "" + w.num("endpoint_id") : ""
+    epName := w.text("endpoint_name")
+    displayName := (epName != "" ? epName : "Workergroup") + " #" + idStr
+    fields := Json {
+        endpointId: epId,
+        endpointName: epName,
+        templateHash: w.text("template_hash"),
+        templateId: w.num("template_id") != 0 ? "" + w.num("template_id") : "",
+        searchQuery: formatSearchQuery(w.get("search_query")),
+        gpuRamGb: w.get("gpu_ram").kind() == "number" ? w.num("gpu_ram") : 0,
+        testWorkers: w.get("test_workers").kind() == "number" ? w.num("test_workers") : 0,
+        launchArgs: w.text("launch_args"),
+        createdAt: isoFromEpoch(w.get("created_at"))
+    }
+    parentId := epId != "" ? accountId + ":serverless-endpoint:" + epId : ""
+    return makeInstance(accountId, "workergroup", idStr, displayName, fields, Json {}, parentId, "")
+}
+
+export func mapEnvVar(key: string, accountId: string) Json {
+    return makeInstance(accountId, "env-var", key, key, Json { key }, Json {}, "", "")
+}

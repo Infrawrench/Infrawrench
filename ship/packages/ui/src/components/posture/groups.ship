@@ -1,0 +1,84 @@
+import { jsonValue, readJson } from "std/json"
+import { map } from "std/collections"
+import { dismissedNote, invalid } from "../records"
+import { inventoryGroups } from "../inventory/grouping"
+
+func describe(row: Json, levels: Json) Json {
+    key := jsonValue([row.text("resourceId"),row.text("ruleId")]).encode()
+    note := row.get("dismissal").present() ? dismissedNote(row.get("dismissal")) : row.text("reason")
+    return row.merge(Json { key, label: levels.text(row.text("severity")), note })
+}
+
+export func findingGroups(data: string, by: string) string {
+    feed := readJson(data)
+    counts := feed.get("counts")
+    if counts.kind() != "object" || feed.get("findings").kind() != "array" || feed.get("dismissed").kind() != "array" {
+        return invalid("Invalid posture response.")
+    }
+    categories := Json {
+        "public-exposure": "Public exposure", encryption: "Encryption", "credential-age": "Credential age",
+        "data-protection": "Data protection", other: "Other"
+    }
+    levels := Json { critical: "Critical", high: "High", medium: "Medium", low: "Low" }
+    badges := map(levels.keys(),(key: string) => Json { key, count: counts.num(key), label: levels.text(key) })
+    rows := map(feed.rows("findings"),(row: Json) => describe(row,levels))
+    groups := inventoryGroups(rows,by,by == "category" ? categories : levels,false)
+    dismissed := map(feed.rows("dismissed"),(row: Json) => describe(row,levels))
+    return Json { badges, groups, dismissed, dismissedCount: feed.get("dismissedCount") }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { endsWith } from "std/str"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func finding_groups_label_categories_accounts_and_dismissed_notes() {
+        finding := Json {
+            resourceId: "a/b?c",
+            accountId: "a",
+            accountName: "Production",
+            pluginId: "demo",
+            pluginName: "Demo",
+            resourceTypeId: "bucket",
+            resourceTypeName: "Bucket",
+            displayName: "a/b?c",
+            ruleId: "public",
+            title: "Public bucket",
+            severity: "critical",
+            category: "public-exposure",
+            reason: "Anyone can read."
+        }
+        activeFeed := Json {
+            findings: [finding],
+            totalCount: 1,
+            counts: Json { critical: 1, high: 0, medium: 0, low: 0 },
+            dismissed: [],
+            dismissedCount: 0
+        }
+
+        byCategory := readJson(findingGroups(activeFeed.encode(), "category"))
+        assertEq(byCategory.rows("groups")[0].text("title"), "Public exposure")
+
+        byAccount := readJson(findingGroups(activeFeed.encode(), "account"))
+        assertEq(byAccount.rows("groups")[0].text("subtitle"), "Demo")
+
+        dismissedFeed := Json {
+            findings: [],
+            totalCount: 0,
+            counts: Json { critical: 0, high: 0, medium: 0, low: 0 },
+            dismissed: [
+                finding.set("dismissal", Json {
+                    resourceId: "a/b?c",
+                    ruleId: "public",
+                    reason: "Website's files.",
+                    dismissedBy: null,
+                    dismissedAt: "2026-01-04T00:00:00.000Z"
+                })
+            ],
+            dismissedCount: 1
+        }
+        bySeverity := readJson(findingGroups(dismissedFeed.encode(), "severity"))
+        assert(endsWith(bySeverity.rows("dismissed")[0].text("note"), ": Website's files."))
+    }
+}

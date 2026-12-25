@@ -1,0 +1,130 @@
+import { slice, sorted, unique } from "std/collections"
+import { uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { contains, endsWith, len, startsWith, substring } from "std/str"
+import { isoFromMillis } from "std/time"
+import { currentMillis, jsonColumn } from "./auth"
+import { gitOwnerKey, repoKey } from "./ci_base"
+import { dispatchRun } from "./ci_runs"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { gitForgeBase } from "./git_forge"
+import { isCommit, readToken } from "./git_tokens"
+import { ask } from "./outbound"
+import { Pipeline, PipelineInput, workspacePipeline } from "./terraform_pipeline"
+import { loadTerraformRun, planUrl, settleTerraformRun, showOnCommit, workspaceUrl } from "./terraform_run"
+import { ApiServices } from "./types"
+
+// Starts the Terraform runs the forge recorded and did not start itself.
+
+const PERSONAL = "Plans and applies run for an organisation's repositories. A personal namespace has the state backend only."
+const STRANDED_MS = 60000
+
+struct Listed {
+    paths: string[]
+    problem: string
+}
+
+func inOrder(items: string[]) string[] { return sorted(items, (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0) }
+
+// The secret variable files directly in a workspace's root at a commit, by
+// path. Whether a job gets them is decided when it is sent.
+func secretVariableFiles(services: ApiServices, repositoryId: string, sha: string, directory: string) Listed {
+    var paths: string[] = []
+    if !isCommit(sha) { return Listed { paths, problem: "" } }
+    token := readToken(services, repositoryId, "terraform-secret-files", 300)
+    if token.problem != "" { return Listed { paths, problem: token.problem } }
+    reply := ask(services, Json {
+        method: "POST", url: gitForgeBase() + "/-/ci/secret-files/list", own: true, timeoutMs: 20000,
+        headers: Json { authorization: "Bearer " + token.token, "content-type": "application/json", "user-agent": "infrawrench-ci" },
+        body: Json { commit: sha, directory }.encode()
+    })
+    status := reply.num("status")
+    if status < 200 || status >= 300 { return Listed { paths, problem: status == 0 ? reply.text("error") : "ombud.io answered " + status + " for the secret files of " + (directory != "" ? directory : "the root") } }
+    prefix := directory != "" ? directory + "/" : ""
+    for file in readJson(reply.text("body")).rows("files") {
+        if file.get("path").kind() != "string" { continue }
+        path := file.text("path")
+        if !startsWith(path, prefix) || contains(substring(path, len(prefix), len(path)), "/") { continue }
+        if endsWith(path, ".tfvars") || endsWith(path, ".tfvars.json") { paths.push(path) }
+    }
+    return Listed { paths: inOrder(paths), problem: "" }
+}
+
+func pipelineFor(run: Json, branch: string, connections: string[], secretFiles: string[]) Pipeline {
+    made := workspacePipeline(PipelineInput {
+        kind: run.text("kind"), workspace: run.text("workspace"), rootPath: run.text("root_path"),
+        stateUrl: workspaceUrl(run.text("slug"), run.text("repository"), run.text("workspace")) + "/state",
+        planUrl: planUrl(run.text("slug"), run.text("repository"), run.text("workspace"), run.text("id")),
+        product: run.text("product"), version: run.text("tool_version"), branch, connections, secretFiles: slice(secretFiles, 0, 32),
+        variables: jsonColumn(run, "variables"), secretVariables: jsonColumn(run, "secret_variables")
+    })
+    // An apply is of the workspace's branch, however it was started.
+    if run.text("kind") == "apply" && run.get("branch").present() && run.text("branch") != branch && !contains(made.problem, "has no pinned release") {
+        return Pipeline { text: "", problem: "An apply runs on " + branch + ", the workspace's branch, not on " + run.text("branch") + "." }
+    }
+    return made
+}
+
+// Records a queued run's CI run and sends it. Safe to call again: a run has
+// one first CI run, whoever records it. Gives why it did not start, or "".
+export func startTerraformRun(services: ApiServices, id: string) string {
+    found := loadTerraformRun(services, id)
+    if found.problem != "" { return found.problem }
+    run := found.row
+    if run.text("status") != "queued" { return "" }
+    orgId := run.text("organization_id")
+    if orgId == "" {
+        settleTerraformRun(services, run, "skipped", PERSONAL)
+        return ""
+    }
+    accounts := findRows(services.db, "SELECT a.display_name FROM git_terraform_workspace_accounts l JOIN accounts a ON a.id = l.account_id WHERE l.workspace_id = $1 AND a.organization_id = $2", [run.get("workspace_id"), jsonValue(orgId)])
+    if accounts.problem != "" { return accounts.problem }
+    var names: string[] = []
+    for a in accounts.rows { names.push(a.text("display_name")) }
+    files := secretVariableFiles(services, run.text("repository_id"), run.text("commit_sha"), run.text("root_path"))
+    if files.problem != "" { return files.problem }
+    branch := run.get("workspace_branch").present() ? run.text("workspace_branch") : run.text("default_branch")
+    pipeline := pipelineFor(run, branch, inOrder(unique(names)), files.paths)
+    if pipeline.problem != "" {
+        settleTerraformRun(services, run, "failed", pipeline.problem)
+        return ""
+    }
+    repo := run.text("slug") + "/" + run.text("repository")
+    pull := run.text("trigger") == "pull-request" && run.get("pull_number").kind() == "number"
+    head := run.get("branch").present() ? run.text("branch") : branch
+    none := jsonValue(null)
+    row := Json {
+        id: uuid(), organization_id: orgId, installation_id: 0, git_repository_id: run.get("repository_id"), repo_full_name: repo, owner_key: gitOwnerKey(run.text("slug")), repo_key: repoKey(repo),
+        event: pull ? "pull-request" : (run.text("trigger") == "manual" ? "manual" : "push"), pipeline_text: pipeline.text, terraform_run_id: run.get("id"),
+        started_by_user_id: run.get("started_by_user_id").present() ? run.get("started_by_user_id") : none,
+        branch: pull ? "pull/" + run.num("pull_number") : head, head_ref: head, default_branch: run.get("default_branch"), sha: run.get("commit_sha"),
+        pull_number: pull ? run.get("pull_number") : none, head_repo_full_name: pull ? jsonValue(repo) : none, from_fork: false, status: "queued", dedupe_key: "terraform:" + run.text("id")
+    }
+    var columns = ""
+    var marks = ""
+    var args: Json[] = []
+    for column in row.keys() {
+        args.push(row.get(column))
+        columns = columns + (columns != "" ? ", " : "") + column
+        marks = marks + (marks != "" ? ", " : "") + "$" + args.length
+    }
+    made := findRow(services.db, "INSERT INTO ci_runs (" + columns + ") VALUES (" + marks + ") ON CONFLICT DO NOTHING RETURNING id", args)
+    if made.problem != "" { return made.problem }
+    known := made.row.text("id") != "" ? made : findRow(services.db, "SELECT id FROM ci_runs WHERE dedupe_key = $1", [row.get("dedupe_key")])
+    if known.row.text("id") == "" { return known.problem }
+    // A retry may have taken its place already.
+    kept := findRow(services.db, "UPDATE git_terraform_runs SET ci_run_id = $1 WHERE id = $2 AND status = 'queued' AND ci_run_id IS NULL RETURNING id", [known.row.get("id"), run.get("id")])
+    if kept.problem != "" { return kept.problem }
+    if kept.row.text("id") != "" { showOnCommit(services, run) }
+    if made.row.text("id") != "" { dispatchRun(services, made.row.text("id")) }
+    return ""
+}
+
+export func startStrandedRuns(services: ApiServices) void {
+    before := jsonValue(isoFromMillis(currentMillis(services) - STRANDED_MS))
+    for row in rowsOrLog(services.db, "terraform", "SELECT id FROM git_terraform_runs WHERE status = 'queued' AND ci_run_id IS NULL AND created_at < $1 ORDER BY created_at LIMIT 20", [before]) {
+        problem := startTerraformRun(services, row.text("id"))
+        if problem != "" { eprintln("[terraform] could not start run " + row.text("id") + ": " + problem) }
+    }
+}

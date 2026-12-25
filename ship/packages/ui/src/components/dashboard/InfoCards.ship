@@ -1,0 +1,140 @@
+import { systemLocale } from "std/intl"
+import { trim } from "std/str"
+import { readJson, jsonField } from "std/json"
+import { SavingsBars } from "./SavingsBars"
+import { kpiCard } from "./kpi/card"
+import { savingsView } from "./kpi/savings"
+import { orgRequest } from "../organization"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+
+func CardActions(label: string, hovered: bool, edit: () => void, remove: () => void) {
+    style := "size-5 rounded-full text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-sunken text-xs flex items-center justify-center" + (hovered ? "" : " opacity-0 focus-visible:opacity-100")
+    return (
+        <div class="absolute top-2 right-2 flex items-center gap-1 z-10">
+            <button class={style} title={label} ariaLabel={label} onClick={edit}>✎</button>
+            <button class={style} title="Remove from dashboard" ariaLabel="Remove from dashboard" onClick={remove}><icon name="close" class="size-3" /></button>
+        </div>
+    )
+}
+
+export func NotesCard(card: DashboardCardItem, edit: () => void, remove: () => void) {
+    var hovered = false
+    return (
+        <div class="relative flex-1 rounded-2xl border border-border bg-surface-raised shadow-card hover:border-border-strong flex flex-col overflow-hidden min-h-36" onHover={(inside: bool) => { hovered = inside }}>
+            {card.title != "" ? (<span role="heading" class="px-5 pt-4 text-base font-semibold text-on-surface leading-5 truncate pr-14">{card.title}</span>) : null}
+            <div class={"flex flex-col flex-1 min-h-0 overflow-y-auto px-5 pb-4 " + (card.title == "" ? "pt-4 pr-12" : "pt-2")}>
+                {trim(card.detail) == "" ? (<span class="text-sm text-on-surface-faint whitespace-normal">Nothing written yet. Edit this card to add notes.</span>) : (
+                    <markdown key={card.id} text={card.detail} />
+                )}
+            </div>
+            <CardActions label="Edit text" hovered={hovered} edit={edit} remove={remove} />
+        </div>
+    )
+}
+
+func evaluateKpi(org: string, token: string, config: string) string {
+    result := orgRequest(org,token,"POST","/dashboards/kpi","{\"config\":" + config + "}")
+    if jsonField(result,"error") != "" { return result }
+    return kpiCard(config,result,systemLocale())
+}
+
+export func KpiCard(org: string, token: string, scope: string, title: string, config: string, preview: bool, edit: () => void, remove: () => void) {
+    var loaded = ""
+    var result = ""
+    var hovered = false
+    key := org + "/" + scope + "/" + config
+    if loaded != key {
+        loaded = key
+        result = ""
+        current := key
+        spawn (() => {
+            data := evaluateKpi(org,token,config)
+            if loaded == current { result = data }
+        })()
+    }
+    subtitle := jsonField(result,title == "" ? "period" : "subtitle")
+    issue := jsonField(result,"error")
+    tone := jsonField(result,"tone")
+    color := tone == "good" ? "text-success" : tone == "bad" ? "text-danger" : "text-on-surface-faint"
+    change := jsonField(result,"change")
+    return (
+        <div class="relative flex-1 rounded-2xl border border-border bg-surface-raised shadow-card hover:border-border-strong flex flex-col overflow-hidden p-5 gap-1 min-h-36"
+            onHover={(inside: bool) => { hovered = inside }}>
+            <span role="heading" class="text-sm font-medium text-on-surface-secondary truncate pr-12">{title == "" ? jsonField(result,"summary") : title}</span>
+            {subtitle != "" ? (<span class="text-[11px] text-on-surface-faint truncate">{subtitle}</span>) : null}
+            <div class="mt-auto pt-2 flex flex-col gap-1">
+                {result == "" ? (<div role="status" ariaLabel="Loading" class="h-8 w-28 rounded bg-surface-sunken" />) : issue != "" ? (
+                    <span role="alert" class="text-sm text-danger whitespace-normal">{issue}</span>
+                ) : (
+                    <div class="flex flex-col gap-1">
+                        <span class="text-3xl font-semibold tabular-nums text-on-surface leading-[37.5px] whitespace-normal">{jsonField(result,"value")}</span>
+                        {jsonField(result,"limit") != "" ? (<span class="text-xs text-on-surface-muted whitespace-normal">{jsonField(result,"limit")}</span>) : null}
+                        {change != "" ? (
+                            <div class="flex flex-wrap items-center gap-x-1.5 text-xs" title={jsonField(result,"previous")}>
+                                <div class={"flex items-center gap-0.5 font-medium tabular-nums shrink-0 " + color} ariaLabel={change + (tone == "good" ? ", an improvement" : tone == "bad" ? ", a deterioration" : "")}>
+                                    {jsonField(result,"direction") != "" ? (<icon name={jsonField(result,"direction") == "up" ? "arrow-up" : "arrow-down"} class={"size-[11px] " + color} />) : null}
+                                    <span>{change}</span>
+                                </div>
+                                <span class="text-on-surface-faint shrink-0">vs previous period</span>
+                            </div>
+                        ) : null}
+                        {jsonField(result,"note") != "" ? (<span class="text-[11px] text-on-surface-faint whitespace-normal">{jsonField(result,"note")}</span>) : null}
+                    </div>
+                )}
+            </div>
+            {!preview ? (<CardActions label="Edit KPI" hovered={hovered} edit={edit} remove={remove} />) : null}
+        </div>
+    )
+}
+
+func savingsData(org: string, token: string, config: string) string {
+    plan := savingsView(config,"",systemLocale())
+    if jsonField(plan,"error") != "" { return plan }
+    report := orgRequest(org,token,"GET","/savings/realized?from=" + jsonField(plan,"from") + "&to=" + jsonField(plan,"to"),"")
+    if jsonField(report,"error") != "" { return report }
+    return savingsView(config,report,systemLocale())
+}
+
+export func SavingsCard(org: string, token: string, scope: string, card: DashboardCardItem, edit: () => void, remove: () => void) {
+    var loaded = ""
+    var result = ""
+    key := org + "/" + scope + "/" + card.config
+    if loaded != key {
+        loaded = key
+        result = ""
+        current := key
+        config := card.config
+        spawn (() => {
+            data := savingsData(org,token,config)
+            if loaded == current { result = data }
+        })()
+    }
+    issue := jsonField(result,"error")
+    rows := readJson(result).rows("rows")
+    empty := "Nothing realized in this period."
+    return (
+        <div class="flex-1 rounded-xl border border-border bg-surface-raised shadow-card p-4 flex flex-col gap-3 overflow-hidden">
+            <div class="flex items-start justify-between gap-2">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <span role="heading" class="text-sm font-semibold text-on-surface whitespace-normal">{card.title == "" ? "Realized savings" : card.title}</span>
+                    <span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(result,"summary")}</span>
+                </div>
+                <div class="flex gap-2 text-xs">
+                    <button class="underline text-on-surface-secondary" onClick={edit}>Edit</button>
+                    <button class="underline text-on-surface-faint" onClick={remove}>Remove</button>
+                </div>
+            </div>
+            {issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{issue}</span>) : result == "" ? null : jsonField(result,"empty") == "true" ? (
+                <span class="text-sm text-on-surface-faint">{empty}</span>
+            ) : (
+                <div class="flex flex-col gap-3 overflow-y-auto min-h-0">
+                    <div class="flex flex-col">
+                        <span class="text-2xl font-semibold text-on-surface">{jsonField(result,"value")}</span>
+                        <span class="text-xs text-on-surface-secondary whitespace-normal">{jsonField(result,"projected")}</span>
+                    </div>
+                    <SavingsBars rows={rows} />
+                </div>
+            )}
+        </div>
+    )
+}

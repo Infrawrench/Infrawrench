@@ -1,0 +1,141 @@
+import { compareText, dict, includes, sorted, unique } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { finite, round } from "std/math"
+import { testPattern } from "std/regex"
+import { join, len, replace, substring, trim } from "std/str"
+import { now } from "std/time"
+import { HostServices, InstancePricingHostServices } from "./types"
+
+// Prices from the instance pricing warehouse, for estimates and size pickers.
+// Null means it could not answer, so that a plugin asks its provider instead;
+// a price it does not hold is absent and never guessed.
+
+const CACHE_MS = 3600000
+const CACHE_MAX = 500
+const MAX_ROWS = 5000
+
+// The same for every account, so it is remembered for all of them.
+const cache = dict<Json>()
+
+export func instancePricingOf(services: HostServices) InstancePricingHostServices { return services.instancePricing ?? InstancePricingHostServices {} }
+
+const INSTANCE_PRICING_DIMENSIONS = [
+    "operating_system",
+    "tenancy",
+    "database_engine",
+    "database_edition",
+    "deployment_option",
+    "deployment_model",
+    "engine_media_type",
+    "cache_engine",
+    "software_type",
+    "component",
+    "pre_installed_sw",
+    "license_model",
+    "capacity_status"
+]
+
+func instancePricingLiteral(value: string) string {
+    var escaped = replace(value, "\\", "\\\\")
+    escaped = replace(escaped, "'", "\\'")
+    return "'" + escaped + "'"
+}
+
+func instancePricingSelectionSql(selection: Json) string {
+    if selection.kind() != "object" { return "" }
+    var out = ""
+    for key in selection.keys() {
+        val := selection.text(key)
+        vals := "(" + instancePricingLiteral(val) + ", '')"
+        if includes(INSTANCE_PRICING_DIMENSIONS, key) {
+            out = out + " AND " + key + " IN " + vals
+        } else if testPattern("^variant\\.[A-Za-z0-9_]+$", "", key) {
+            mapKey := instancePricingLiteral(substring(key, 8, len(key)))
+            out = out + " AND variant[" + mapKey + "] IN " + vals
+        }
+    }
+    return out
+}
+
+// Null when the warehouse could not answer, which is not worth remembering.
+func queryPricingRows(pricing: InstancePricingHostServices, sql: string) Json {
+    if pricing.query == null { return jsonValue(null) }
+    hit := cache.getOr(sql, Json {})
+    if hit.exists() && hit.num("at") > 0 && now() - hit.num("at") < CACHE_MS { return hit.get("rows") }
+    query := pricing.query
+    answer := query(sql, MAX_ROWS)
+    if answer.kind() != "object" { return jsonValue(null) }
+    var out: Json[] = []
+    for row in answer.rows("rows") {
+        var named = Json {}
+        for i, column := range answer.rows("columns") { named = named.set(column.text("name"), row.at(i)) }
+        out.push(named)
+    }
+    if cache.size() >= CACHE_MAX { for key in cache.keys() { cache.remove(key) } }
+    cache.put(sql, Json { at: now(), rows: jsonValue(out) })
+    return jsonValue(out)
+}
+
+export func fetchInstanceOnDemandRates(instancePricing: InstancePricingHostServices, req: Json) Json {
+    region := req.text("region")
+    platform := req.text("platform")
+    if instancePricing.query == null || region == "" || platform == "" {
+        return jsonValue(null)
+    }
+    var rawTypes: string[] = []
+    for t in req.rows("instanceTypes") {
+        s := t.asText()
+        if s != "" { rawTypes.push(s) }
+    }
+    types := sorted(unique(rawTypes), (a: string, b: string) => compareText(a, b))
+    if types.length == 0 { return Json {} }
+    selection := instancePricingSelectionSql(req.get("selection"))
+    var rates = Json {}
+    var i = 0
+    for i < types.length {
+        var batch: string[] = []
+        var j = i
+        for j < types.length && j < i + 500 {
+            batch.push(instancePricingLiteral(types[j]))
+            j = j + 1
+        }
+        sql := "SELECT instance_type AS instanceType, min(effective_hourly_usd) AS hourly FROM prices WHERE platform = " + instancePricingLiteral(platform) + " AND instance_type IN (" + join(batch, ", ") + ") AND region = " + instancePricingLiteral(region) + " AND current AND pricing = 'on_demand' AND usage_type NOT LIKE '%Unused%' AND usage_type NOT LIKE 'ExtendedSupport%'" + selection + " GROUP BY instance_type"
+        rows := queryPricingRows(instancePricing, sql)
+        if !rows.present() { return jsonValue(null) }
+        for row in rows.list() {
+            it := row.text("instanceType")
+            hv := row.get("hourly")
+            var hourly = 0
+            if hv.kind() == "number" {
+                hourly = hv.asNum()
+            } else {
+                p := readJson(trim(hv.asText()))
+                if p.kind() == "number" { hourly = p.asNum() }
+            }
+            if it != "" && finite(hourly) && hourly > 0 {
+                rates = rates.set(it, jsonValue(hourly))
+            }
+        }
+        i = i + 500
+    }
+    return rates
+}
+
+export func fetchInstanceCatalog(instancePricing: InstancePricingHostServices, platform: string) Json {
+    if instancePricing.query == null || platform == "" { return jsonValue(null) }
+    sql := "SELECT instance_type AS instanceType, family, category, architecture, vcpu, memory_gib AS memoryGib FROM instance_types WHERE platform = " + instancePricingLiteral(platform) + " AND retired_at IS NULL AND current_generation AND vcpu IS NOT NULL AND memory_gib IS NOT NULL"
+    rows := queryPricingRows(instancePricing, sql)
+    if !rows.present() || rows.list().length == 0 { return jsonValue(null) }
+    var out: Json[] = []
+    for row in rows.list() {
+        out.push(Json {
+            instanceType: row.text("instanceType"),
+            family: row.text("family"),
+            category: row.text("category"),
+            architecture: row.text("architecture"),
+            vcpus: row.num("vcpu"),
+            memoryMb: round(row.num("memoryGib") * 1024)
+        })
+    }
+    return jsonValue(out)
+}

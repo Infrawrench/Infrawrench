@@ -1,0 +1,42 @@
+import { jsonField } from "std/json"
+
+export func usable(rows: string[]) string[] {
+    var result: string[] = []
+    for key in rows {
+        if jsonField(key,"isImported") != "true" { result.push(key) }
+    }
+    return result
+}
+
+export func group(rows: string[], system: bool) string[] {
+    var result: string[] = []
+    for key in rows {
+        if (jsonField(key,"system") == "true") == system { result.push(key) }
+    }
+    return result
+}
+
+export func KeyGroup(rows: string[], title: string, prefix: string, selected: string, busy: bool, pick: (id: string) => void, forget: (id: string) => void) {
+    if rows.length == 0 { return (<div />) }
+    return (
+        <div class="flex flex-col gap-0.5">
+            <span class="text-xs text-on-surface-faint px-1 pb-0.5">{title}</span>
+            {rows.map((key) => (
+                <div class={selected == jsonField(key,"id")
+                    ? "group flex items-center gap-2 px-2 py-1.5 rounded border bg-accent-muted border-accent-muted-border text-accent-on-muted"
+                    : "group flex items-center gap-2 px-2 py-1.5 rounded border border-transparent hover:bg-surface-overlay text-on-surface-tertiary"}>
+                    <input id={"ssh-key-" + jsonField(key,"id")} type="radio" name="ssh-identity" ariaLabel={jsonField(key,"name")} disabled={busy}
+                        checked={selected == jsonField(key,"id")} onChange={(v: bool) => { if v { pick(jsonField(key,"id")) } }} />
+                    <label htmlFor={"ssh-key-" + jsonField(key,"id")} class="flex flex-1 min-w-0 cursor-pointer text-xs font-mono">
+                        {prefix != "" ? (<span class="text-on-surface-faint shrink-0">{prefix}</span>) : null}
+                        <span class="truncate">{jsonField(key,"name")}</span>
+                    </label>
+                    {prefix == "" ? (
+                        <button title="Remove key" ariaLabel={"Remove key " + jsonField(key,"name")} disabled={busy}
+                            class="px-1 text-xs text-on-surface-faint hover:text-danger" onClick={() => { forget(jsonField(key,"id")) }}>×</button>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}

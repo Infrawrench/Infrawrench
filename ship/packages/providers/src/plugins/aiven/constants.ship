@@ -1,0 +1,39 @@
+import { includes } from "std/collections"
+
+export func T_PROJECT() string { return "aiven-project" }
+export func T_SERVICE() string { return "aiven-service" }
+export func T_USER() string { return "aiven-service-user" }
+export func T_DATABASE() string { return "aiven-database" }
+export func T_POOL() string { return "aiven-connection-pool" }
+export func T_TOPIC() string { return "aiven-kafka-topic" }
+export func T_ACL() string { return "aiven-kafka-acl" }
+export func T_CONNECTOR() string { return "aiven-kafka-connector" }
+export func T_SUBJECT() string { return "aiven-schema-subject" }
+export func T_INTEGRATION() string { return "aiven-integration" }
+export func T_VPC() string { return "aiven-vpc" }
+export func T_PEERING() string { return "aiven-vpc-peering" }
+export func T_BILLING_GROUP() string { return "aiven-billing-group" }
+
+export func DAYS() string[] {
+    return ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+}
+
+export func isMaintenanceDay(day: string) bool {
+    return includes(DAYS(), day)
+}
+
+export func CONSOLE_URL() string { return "https://console.aiven.io" }
+
+export func ENRICH_PLANS() string { return "__plans" }
+export func ENRICH_CLOUDS() string { return "__clouds" }
+export func ENRICH_ALERTS() string { return "__alerts" }
+export func ENRICH_BACKUPS() string { return "__backups" }
+export func ENRICH_NODES() string { return "__nodes" }
+export func ENRICH_MAINTENANCE() string { return "__maintenance" }
+export func ENRICH_CREDITS() string { return "__credits" }
+export func ENRICH_INVOICES() string { return "__invoices" }
+export func ENRICH_BILLING_GROUPS() string { return "__billingGroups" }
+export func ENRICH_CONNECTOR_STATUS() string { return "__connectorStatus" }
+export func ENRICH_SCHEMA() string { return "__schema" }
+export func ENRICH_PEERINGS() string { return "__peerings" }
+export func ENRICH_SERVICES() string { return "__services" }

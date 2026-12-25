@@ -1,0 +1,244 @@
+import { trim, toLower, len, indexOf, substring, split, join, padStart, removeChars, contains } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { findMatches, testPattern } from "std/regex"
+import { includes, sorted, compareText, map } from "std/collections"
+import { validDay } from "../dates"
+import { entityPath } from "./feeds"
+
+export func metricPath(id: string, forecast: bool) string {
+    root := entityPath("/business-metrics",id)
+    return root == "" ? "" : root + (forecast ? "/forecast-values" : "/values")
+}
+
+func validKey(key: string) bool {
+    return len(key) <= 64 && testPattern("^[a-z0-9][a-z0-9_.-]*$","",key)
+}
+
+export func metricLabels(labels: Json) string {
+    keys := sorted(labels.keys(),(a: string,b: string) => compareText(a,b))
+    return join(map(keys,(key: string) => key + "=" + labels.text(key)),", ")
+}
+
+func valuesJob(id: string, forecast: bool, values: Json[]) Json {
+    path := metricPath(id,forecast)
+    if path == "" { return Json { error: "Choose a metric." } }
+    if values.length == 0 || values.length > 5000 { return Json { error: "Send between 1 and 5,000 values." } }
+    return Json { method: "POST", path, body: Json { values } }
+}
+
+export func metricEntry(id: string, forecast: bool, day: string, raw: string, labelText: string) Json {
+    amount := parseNumber(trim(raw))
+    if !validDay(day) { return Json { error: "Enter a valid day." } }
+    if trim(raw) == "" || !finite(amount) || (forecast && amount < 0) {
+        return Json { error: forecast ? "Enter a number of zero or more." : "Enter a number." }
+    }
+    var row = Json { date: day, value: amount }
+    if !forecast {
+        var labels = Json {}
+        for part in split(labelText,",") {
+            text := trim(part)
+            if text == "" { continue }
+            eq := indexOf(text,"=")
+            if eq <= 0 { return Json { error: "Write labels as key=value pairs separated by commas." } }
+            key := toLower(trim(substring(text,0,eq)))
+            value := trim(substring(text,eq+1,len(text)))
+            if !validKey(key) || len(value) > 200 {
+                return Json { error: "Use label keys up to 64 characters and values up to 200 characters." }
+            }
+            if value != "" { labels = labels.set(key,value) }
+        }
+        if labels.keys().length > 8 { return Json { error: "Use at most eight labels per value." } }
+        if labels.keys().length > 0 { row = row.set("labels",labels) }
+    }
+    return valuesJob(id,forecast,[row])
+}
+
+export func removeForecast(metric: Json, day: string) Json {
+    path := metricPath(metric.text("id"),true)
+    if path == "" || (day != "" && !validDay(day)) { return Json { error: "Choose a metric and a valid day." } }
+    if day != "" { return Json { method: "DELETE", path: path + "?from=" + day + "&to=" + day } }
+    return Json { method: "DELETE", path, prompt: "Delete every forecasted value for " + metric.text("name") + "?" }
+}
+
+export func metricMapping(headers: string[], forecast: bool) Json {
+    var date = -1
+    var value = -1
+    var labels = Json {}
+    for i, raw := range headers {
+        key := toLower(trim(raw))
+        if date == -1 && includes(["day","date","ds","timestamp"],key) { date = i; continue }
+        if value == -1 && includes(["value","count","amount","total","quantity","revenue"],key) { value = i; continue }
+        if !forecast && validKey(key) && labels.keys().length < 8 { labels = labels.set("" + i,key) }
+    }
+    if date == -1 || value == -1 { date = 0; value = 1; labels = Json {} }
+    return Json { date, value, labels, label: -1, header: true, format: "auto" }
+}
+
+func metricDay(raw: string, format: string) string {
+    text := trim(raw)
+    parts := findMatches("^([0-9]{4})[-/.]([0-9]{1,2})[-/.]([0-9]{1,2})(?:$|[T\\s])","",text).at(0)
+    if parts.present() {
+        return parts.at(1).asText() + "-" + padStart(parts.at(2).asText(),2,"0") + "-" + padStart(parts.at(3).asText(),2,"0")
+    }
+    if format == "auto" { return "" }
+    local := findMatches("^([0-9]{1,2})[-/.]([0-9]{1,2})[-/.]([0-9]{4})$","",text).at(0)
+    if !local.present() { return "" }
+    first := padStart(local.at(1).asText(),2,"0")
+    second := padStart(local.at(2).asText(),2,"0")
+    return local.at(3).asText() + "-" + (format == "mdy" ? first + "-" + second : second + "-" + first)
+}
+
+func numericText(raw: string) string {
+    text := trim(raw)
+    if text == "" { return "" }
+    if contains("$€£¥",substring(text,0,1)) { return removeChars(substring(text,1,len(text))," ,_\t\n\r") }
+    return removeChars(text," ,_\t\n\r")
+}
+
+export func metricBatch(id: string, forecast: bool, table: Json, plan: Json) Json {
+    if plan.num("date") == plan.num("value") { return Json { error: "Choose separate day and value columns." } }
+    if !forecast && plan.get("labels").keys().length > 8 { return Json { error: "Use at most eight labels per value." } }
+    var rows: Json[] = []
+    if !plan.flag("header") { rows.push(table.get("headers")) }
+    for row in table.rows("rows") { rows.push(row) }
+    if rows.length > 5000 { return Json { error: "Upload at most 5,000 rows." } }
+    var seen = Json {}
+    var values: Json[] = []
+    for n, row := range rows {
+        line := "Line " + (n + (plan.flag("header") ? 2 : 1)) + ": "
+        day := metricDay(row.at(plan.num("date")).asText(),plan.text("format"))
+        text := numericText(row.at(plan.num("value")).asText())
+        amount := parseNumber(text)
+        if !validDay(day) { return Json { error: line + "Expected a valid date." } }
+        if text == "" || !finite(amount) { return Json { error: line + "Expected a number." } }
+        var record = Json { date: day, value: amount }
+        if forecast {
+            if amount < 0 { return Json { error: line + "Forecasted values must not be negative." } }
+            if seen.flag(day) { return Json { error: line + day + " appears twice in this batch." } }
+            seen = seen.set(day,true)
+        } else {
+            label := plan.num("label") >= 0 ? trim(row.at(plan.num("label")).asText()) : ""
+            var labels = Json {}
+            for index in plan.get("labels").keys() {
+                key := toLower(trim(plan.get("labels").text(index)))
+                cell := trim(row.at(parseNumber(index)).asText())
+                if !validKey(key) { return Json { error: "Enter a valid label key for column " + (parseNumber(index)+1) + "." } }
+                if cell != "" { labels = labels.set(key,substring(cell,0,200)) }
+            }
+            if labels.keys().length > 0 {
+                if label != "" && labels.text("label") == "" { labels = labels.set("label",substring(label,0,200)) }
+                if labels.keys().length > 8 { return Json { error: line + "Use at most eight labels per value." } }
+                record = record.set("labels",labels)
+            } else if label != "" { record = record.set("label",substring(label,0,200)) }
+        }
+        values.push(record)
+    }
+    return valuesJob(id,forecast,values)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, assertEq } from "std/testing"
+    import { parseCostCsv } from "../settings/costs/costCsv"
+
+    func sampleMetric() Json {
+        return Json { id: "org/metric", name: "Active users", key: "active", unit: "user" }
+    }
+
+    [test]
+    func actual_writes_normalize_labels_and_forecast_writes_never_carry_labels() {
+        metric := sampleMetric()
+        actualPath := "/business-metrics/org%2Fmetric/values"
+        forecastPath := "/business-metrics/org%2Fmetric/forecast-values"
+
+        labels := Json { plan: "pro", customer: "acme" }
+        assert(metricEntry("org/metric", false, "2026-05-01", "42.8", " Customer=acme, PLAN=pro ").equivalent(Json {
+            method: "POST",
+            path: actualPath,
+            body: Json { values: [Json { date: "2026-05-01", value: 42.8, labels }] }
+        }))
+        assertEq(metricLabels(labels), "customer=acme, plan=pro")
+        assert(metricEntry("org/metric", true, "2026-05-01", "0", "Ignored=forecast").equivalent(Json {
+            method: "POST",
+            path: forecastPath,
+            body: Json { values: [Json { date: "2026-05-01", value: 0 }] }
+        }))
+
+        assert(metricEntry("org/metric", true, "2026-05-01", "-1", "").text("error") != "")
+        assert(metricEntry("org/metric", false, "2026-05-01", "1", "bad-label").text("error") != "")
+        assert(metricEntry("org/metric", false, "2026-05-01", "1", "bad key=x").text("error") != "")
+        assert(metricEntry("org/metric", false, "2026-05-01", "", "").text("error") != "")
+        assert(metricEntry("org/metric", false, "2025-02-29", "3", "").text("error") != "")
+        assert(metricEntry("org/metric", false, "2026-05-01", "2", "a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,i=9").text("error") != "")
+
+        assert(removeForecast(metric, "2026-05-01").equivalent(Json {
+            method: "DELETE",
+            path: forecastPath + "?from=2026-05-01&to=2026-05-01"
+        }))
+        assertContains(removeForecast(metric, "").text("prompt"), "Active users")
+        assert(removeForecast(metric, "unbounded").text("error") != "")
+    }
+
+    [test]
+    func actual_csv_previews_match_values_and_label_mapping_for_date_formats() {
+        actualPath := "/business-metrics/org%2Fmetric/values"
+        expectedValues := [
+            Json { date: "2026-05-30", value: 1024.5, labels: Json { customer: "Core, Inc", plan: "pro" } },
+            Json { date: "2026-06-01", value: 12, labels: Json { customer: "North" } }
+        ]
+        formats := ["auto", "mdy", "dmy"]
+        days := ["2026-05-30T12:30:00Z", "5/30/2026", "30/5/2026"]
+        var i = 0
+        for i < formats.length {
+            csv := parseCostCsv(
+                "Customer,Date,Quantity,Plan\n\"Core, Inc\"," + days[i] + ",\"£1,024.5\",pro\nNorth,2026-06-01,12,\n"
+            )
+            var headers: string[] = []
+            for h in csv.rows("headers") { headers.push(h.asText()) }
+            plan := metricMapping(headers, false).set("format", formats[i])
+            assert(metricBatch("org/metric", false, csv, plan).equivalent(Json {
+                method: "POST",
+                path: actualPath,
+                body: Json { values: expectedValues }
+            }))
+            i = i + 1
+        }
+        headerless := parseCostCsv("2026-05-01,1\n2026-05-02,2")
+        var noHeaders: string[] = []
+        assertEq(
+            metricBatch("org/metric", false, headerless, metricMapping(noHeaders, false).set("header", false))
+                .get("body")
+                .rows("values")
+                .length,
+            2
+        )
+    }
+
+    [test]
+    func forecasts_reject_duplicate_negative_malformed_and_impossible_values() {
+        forecastPath := "/business-metrics/org%2Fmetric/forecast-values"
+        batch := (text: string) => metricBatch(
+            "org/metric",
+            true,
+            parseCostCsv("Date,Value\n" + text),
+            metricMapping(["Date", "Value"], true)
+        )
+        good := batch("2027-01-01,48\n2027-01-02,0")
+        assertEq(good.text("path"), forecastPath)
+        assertEq(good.text("error"), "")
+        assertEq(good.get("body").rows("values").length, 2)
+
+        badCases := [
+            "2027-01-01,1\n2027-01-01,2",
+            "2027-01-01,-1",
+            "2027-02-29,1",
+            "2027-01-01,word",
+            "2027-01-01,"
+        ]
+        for text in badCases {
+            job := batch(text)
+            assertContains(job.text("error"), "Line")
+            assert(!job.get("path").exists())
+        }
+    }
+}

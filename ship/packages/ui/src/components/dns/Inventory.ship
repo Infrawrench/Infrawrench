@@ -1,0 +1,98 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { Columns, widths, badge } from "./model"
+
+func Account(row: string, width: number) {
+    return (
+        <div class="flex items-baseline shrink-0 px-3 text-xs" pixelWidth={width}>
+            <span class="text-on-surface-tertiary">{jsonField(row,"pluginName")}</span>
+            <span class="text-on-surface-faint">{"\u00a0· " + jsonField(row,"accountName")}</span>
+        </div>
+    )
+}
+
+func Resource(row: string, open: (row: string) => void) {
+    return (<button class="text-sm text-left font-medium text-on-surface hover:underline" onClick={() => { open(row) }}>{jsonField(row,"displayName")}</button>)
+}
+
+func Badge(label: string, kind: string, width: number) {
+    return (
+        <div class="flex justify-end px-4 shrink-0" pixelWidth={width}>
+            {label != "" ? (<span class={"rounded-md px-2 py-0.5 text-[11px] leading-4 font-medium " + badge(kind)}>{label}</span>) : null}
+        </div>
+    )
+}
+
+func rowClass(last: bool) string {
+    return "flex items-start py-2.5 hover:bg-surface-raised " + (last ? "" : "border-b border-border")
+}
+
+export func Zones(rows: string[], open: (row: string) => void) {
+    w := widths(rows,true)
+    return (
+        <div class="flex flex-col mb-8 shrink-0">
+            <h2 class="text-sm font-medium text-on-surface mb-2">Zones</h2>
+            <div class="flex flex-col border border-border rounded-xl overflow-x-auto" role="table" ariaLabel="Zones">
+                {rows.map((zone,i) => (
+                    <div role="row" class={rowClass(i == rows.length - 1)}>
+                        <div class="flex flex-col items-start px-4 shrink-0" pixelWidth={w.name}>
+                            <Resource row={zone} open={open} />
+                            {jsonField(zone,"isPrivate") == "true" ? (
+                                <span class="ml-2 rounded-md border border-border px-2 py-0.5 text-[11px] text-on-surface-faint">Private</span>
+                            ) : null}
+                        </div>
+                        <Account row={zone} width={w.account} />
+                        <div class="flex flex-wrap items-baseline text-xs flex-1 px-3 min-w-32">
+                            <span class="text-on-surface-tertiary">{jsonField(zone,"synced")}</span>
+                            <span class="text-on-surface-faint">{jsonField(zone,"reported")}</span>
+                        </div>
+                        <Badge label={jsonField(zone,"warning")} width={w.status} kind="dangling" />
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+func Targets(rows: string[]) {
+    return (
+        <div class="flex flex-col flex-1 px-3 min-w-32 text-on-surface-secondary">
+            {rows.length == 0 ? (<span class="text-on-surface-faint text-sm">—</span>) : null}
+            {rows.map((target) => (
+                <div class="flex flex-col">
+                    <span class="font-mono text-xs leading-5 break-all">{jsonField(target,"value")}</span>
+                    {jsonField(target,"service") != "" ? (<span class="text-xs text-danger break-all">{jsonField(target,"service")}</span>) : null}
+                    {jsonField(target,"resource") != "" ? (<span class="text-xs text-on-surface-faint break-all">{jsonField(target,"resource")}</span>) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+func RecordRow(row: string, w: Columns, last: bool, open: (row: string) => void) {
+    return (
+        <div class={rowClass(last)} role="row">
+            <div class="flex px-4 shrink-0" pixelWidth={w.kind}>
+                <span class="rounded-md border border-border px-2 py-0.5 text-xs text-on-surface-tertiary">{jsonField(row,"type")}</span>
+            </div>
+            <div class="flex px-3 gap-2 shrink-0 items-center" pixelWidth={w.name}>
+                <Resource row={row} open={open} />
+                {jsonField(row,"proxied") == "true" ? (<span class="rounded-md bg-orange-500/10 px-2 py-0.5 text-[11px] leading-4 text-severe">Proxied</span>) : null}
+            </div>
+            <Targets rows={jsonSubArray(row,"targets")} />
+            <div class="flex px-3 shrink-0" pixelWidth={w.ttl}>
+                <span class="text-xs text-on-surface-tertiary">{jsonField(row,"duration")}</span>
+            </div>
+            <Account row={row} width={w.account} />
+            <Badge label={jsonField(row,"label")} kind={jsonField(row,"status")} width={w.status} />
+        </div>
+    )
+}
+
+export func Records(rows: string[], open: (row: string) => void) {
+    w := widths(rows,false)
+    return (
+        <div class="flex flex-col border border-border rounded-xl overflow-x-auto shrink-0" role="table" ariaLabel="Records">
+            {rows.map((row,i) => (<RecordRow row={row} w={w} last={i == rows.length - 1} open={open} />))}
+        </div>
+    )
+}

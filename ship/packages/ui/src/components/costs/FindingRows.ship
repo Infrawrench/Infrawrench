@@ -1,0 +1,114 @@
+import { costAmount } from "../charts/values"
+import { filter, map, includes } from "std/collections"
+import { join } from "std/str"
+import { FindingState } from "../../state/FindingState"
+import { dateLabel } from "../records"
+import { findingInput } from "./FindingControls"
+import { findingOptions } from "./findingFilters"
+import { statusLabels } from "./savingsModel"
+import { resourceJob } from "./savingsActions"
+import { secondary } from "./Labels"
+
+func statusStyle(status: string) string {
+    if status == "ready" { return "border-accent/40 text-info" }
+    if status == "in_progress" { return "border-amber-500/40 text-warning" }
+    if status == "completed" { return "border-emerald-500/40 text-success" }
+    return "border-border text-on-surface-faint"
+}
+
+func changeLabel(item: Json) string {
+    by := item.get("statusChangedBy")
+    if by.present() { return by.text("name") == "" ? "a former member" : by.text("name") }
+    return item.text("resolution") == "resolved" ? "Resolved automatically" : "Reopened automatically"
+}
+
+func StatusPicker(item: Json, act: (request: Json) => void) {
+    labels := statusLabels()
+    return (
+        <div class="flex flex-col gap-1 px-3 py-2.5 w-1/4 shrink-0">
+            <select id={"finding-status-" + item.text("key")} ariaLabel={"Status of " + item.text("resourceName")} value={item.text("status")}
+                class={"rounded-md border bg-transparent px-2 py-0.5 text-xs " + statusStyle(item.text("status"))}
+                onChange={(status: string) => {
+                    if status != item.text("status") { act(Json { action: "finding", mode: "status", keys: [item.text("key")], status }) }
+                }}>
+                {["ready","in_progress","completed","archived"].map((id) => (<option value={id}>{labels.text(id)}</option>))}
+            </select>
+            {item.text("statusChangedAt") != "" ? (
+                <span class="text-[11px] leading-4 text-on-surface-faint whitespace-normal">{changeLabel(item) + ", " + dateLabel(item.text("statusChangedAt"),"short")}</span>
+            ) : null}
+            {item.text("statusNote") != "" ? <span class="text-[11px] leading-4 text-on-surface-tertiary whitespace-normal">{item.text("statusNote")}</span> : null}
+            {!item.flag("present") && item.text("status") != "completed" ? <span class="text-[11px] leading-4 text-on-surface-faint">No longer detected</span> : null}
+            {item.get("realizedSavings").present() ? <span class="text-[11px] leading-4 text-success whitespace-normal">{"Realized savings recorded: " + item.get("realizedSavings").text("title")}</span> : null}
+        </div>
+    )
+}
+
+func FindingRow(state: FindingState, item: Json, act: (request: Json) => void) {
+    key := item.text("key")
+    resource := resourceJob(item)
+    context := filter([item.text("accountName"),item.text("pluginName"),item.text("region")],(part: string) => part != "")
+    price := item.get("monthlySavings")
+    return (
+        <div role="row" class="flex border-t border-border items-start hover:bg-surface-raised">
+            <div class="px-3 py-2.5 w-[37px] shrink-0">
+                <input id={"finding-check-" + key} type="checkbox" ariaLabel={"Select " + item.text("resourceName")} checked={includes(state.selected,key)}
+                    onChange={(picked: bool) => {
+                        var keys = filter(state.selected,(id: string) => id != key)
+                        if picked { keys.push(key) }
+                        state.selected = keys
+                    }} />
+            </div>
+            <div role="cell" class="flex-1 min-w-0 flex flex-col px-3 py-2.5">
+                <div class="flex flex-wrap items-center gap-2 text-sm font-medium text-on-surface">
+                    {resource.text("action") == "resource" && item.flag("present") ?
+                        <button class="text-left hover:underline whitespace-normal" onClick={() => { act(resource) }}>{item.text("title")}</button> :
+                        <span class="whitespace-normal">{item.text("title")}</span>}
+                    <span class="rounded-md border border-border px-2 py-0.5 text-[11px] font-normal text-on-surface-tertiary">{findingOptions([],"kinds","").text(item.text("kind"))}</span>
+                </div>
+                <span class="mt-0.5 text-xs text-on-surface-faint whitespace-normal">{join(context," · ")}</span>
+                {item.text("detail") != "" ? <span class="mt-0.5 text-xs text-on-surface-tertiary whitespace-normal">{item.text("detail")}</span> : null}
+            </div>
+            <span role="cell" class="px-3 py-2.5 w-[19%] text-right tabular-nums text-on-surface shrink-0">{price.present() ? costAmount(price.num("amount"),price.text("currency")) : ""}</span>
+            <span role="cell" class="px-3 py-2.5 w-[16%] text-on-surface-secondary shrink-0">{dateLabel(item.text("detectedAt"),"short")}</span>
+            <StatusPicker item={item} act={act} />
+        </div>
+    )
+}
+
+export func FindingRows(state: FindingState, rows: Json[], act: (request: Json) => void) {
+    var next = "in_progress"
+    labels := statusLabels()
+    return (
+        <div class="flex flex-col gap-3 text-sm">
+            {state.selected.length > 0 ? (
+                <div class="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-surface-raised shadow-card px-3 py-2">
+                    <span class="text-on-surface">{"" + state.selected.length + " selected"}</span>
+                    <select id="finding-bulk" class={findingInput()} ariaLabel="New status" value={next} onChange={(id: string) => { next = id }}>
+                        {["ready","in_progress","completed","archived"].map((id) => (<option value={id}>{labels.text(id)}</option>))}
+                    </select>
+                    <button class={secondary()} onClick={() => { act(Json { action: "finding", mode: "status", keys: state.selected, status: next }) }}>Change status</button>
+                    <button class="underline text-on-surface-tertiary" onClick={() => { state.selected = [] }}>Clear selection</button>
+                </div>
+            ) : null}
+            {rows.length == 0 ?
+                <p class="text-sm text-on-surface-faint whitespace-normal">{state.data.rows("items").length == 0 ?
+                    "No savings findings yet. Findings appear here as the finders below report them." : "No findings match this view."}</p> :
+                <div role="table" ariaLabel="Savings findings" class="flex flex-col overflow-x-auto rounded-xl border border-border">
+                    <div class="flex flex-col min-w-[700px] w-full">
+                        <div role="row" class="flex items-center bg-surface-raised text-left text-xs text-on-surface-secondary font-medium">
+                            <div class="px-3 py-2 w-[37px] shrink-0">
+                                <input id="finding-all" type="checkbox" ariaLabel="Select all findings in this list" checked={state.selected.length == rows.length} onChange={(all: bool) => {
+                                    state.selected = all ? map(rows,(item: Json) => item.text("key")) : []
+                                }} />
+                            </div>
+                            <span role="columnheader" class="flex-1 px-3 py-2">Finding</span>
+                            <span role="columnheader" class="w-[19%] px-3 py-2 text-right shrink-0">Monthly savings</span>
+                            <span role="columnheader" class="w-[16%] px-3 py-2 shrink-0">Detected</span>
+                            <span role="columnheader" class="w-1/4 px-3 py-2 shrink-0">Status</span>
+                        </div>
+                        {rows.map((item) => (<FindingRow state={state} item={item} act={act} />))}
+                    </div>
+                </div>}
+        </div>
+    )
+}

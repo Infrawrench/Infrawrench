@@ -1,0 +1,138 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, Plugin, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { aliRpc } from "./api"
+import { createAlibabaCloudClient } from "./client"
+import { defaultRegion, isKnownRegion, regionInfo } from "./regions"
+import { alibabaRemediationCommands } from "./remediation"
+import { parseAlibabaStatusFeed } from "./status_feed"
+import { alibabaTerraformExport, mapAlibabaTerraformResource } from "./terraform"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func listAlibabaCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "regions" {
+        return ClientReply.Ok(jsonValue([]))
+    }
+    accessKeyId := trim(creds.text("accessKeyId"))
+    accessKeySecret := trim(creds.text("accessKeySecret"))
+    if accessKeyId == "" || accessKeySecret == "" {
+        return ClientReply.Err("Enter the AccessKey ID and secret first.", 0)
+    }
+    region := trim(creds.text("region")) != "" ? trim(creds.text("region")) : defaultRegion()
+    apiCfg := Json { accessKeyId, accessKeySecret, caCert: creds.text("caCert") }
+    http := httpOf(services)
+    res := aliRpc(apiCfg, http, "ecs", region, "DescribeRegions", Json {
+        AcceptLanguage: "en-US"
+    }, false)
+    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+    regionsObj := res.get("data").get("Regions")
+    var out: Json[] = []
+    if regionsObj.kind() == "object" {
+        for r in regionsObj.rows("Region") {
+            rid := r.text("RegionId")
+            if !isKnownRegion(rid) { continue }
+            info := regionInfo(rid)
+            label := info.kind() == "object" ? info.text("label") : (r.text("LocalName") != "" ? r.text("LocalName") : rid)
+            out.push(Json {
+                id: rid,
+                label,
+                description: rid
+            })
+        }
+    }
+    return ClientReply.Ok(jsonValue(out))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(alibabaTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapAlibabaTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createAlibabaCloudClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => feedRows(parseAlibabaStatusFeed(body)),
+        remediationCommands: (finding: Json) => alibabaRemediationCommands(finding),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listAlibabaCredentialOptions(fieldKey, creds, HostServices {}),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { feedProblem } from "@infrawrench/ship-plugin-base"
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "alibaba-cloud")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected alibaba-cloud resource types")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"data\":[],\"items\":[],\"Regions\":{\"Region\":[]}}"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "missing credentials should return null")
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                detail := unwrapReply(client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":res-1",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    name: "sample-alibaba",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }))
+                assertEq(detail.kind(), "object")
+            },
+            _ => { fail("expected PluginClient for alibaba-cloud") },
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "expected parseStatusFeed")
+        if parseFeed != null {
+            emptyIncidents := parseFeed("{\"success\":true,\"data\":[]}")
+            assertEq(emptyIncidents.length, 0)
+            assert(feedProblem(parseFeed("")) != "")
+        }
+    }
+}

@@ -1,0 +1,326 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { split, startsWith, substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { Dict, includes } from "std/collections"
+import { decodePromptArgs, externalIdOf } from "@infrawrench/ship-plugin-base"
+import { pveGet, pvePost, pvePut, pveDelete } from "./api"
+import { parseBackupExternalId, parseStorageExternalId, truthy } from "./mappers"
+import {
+    rtVm,
+    rtCt,
+    rtNode,
+    rtStorage,
+    rtBackup,
+    rtHaResource,
+    rtSecurityGroup,
+    rtIpset,
+    seg
+} from "./constants"
+import { invalidateCache, locateGuest, guestPath } from "./helpers"
+
+func isGuestPower(actionId: string) bool {
+    return includes(["start", "stop", "shutdown", "reboot", "reset", "suspend", "resume"], actionId)
+}
+
+func isYes(v: string) bool {
+    return v == "true" || v == "1"
+}
+
+export func proxmoxInvokeAction(
+    cfg: Json,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    actionId: string
+) Json {
+    ext := externalIdOf(resourceId)
+    var res = Json { ok: false, error: "Proxmox plugin: action \"" + actionId + "\" is not supported for " + typeId }
+
+    if typeId == rtVm() || typeId == rtCt() {
+        locRes := locateGuest(cfg, cache, http, ext)
+        if !locRes.flag("ok") {
+            invalidateCache(cache)
+            return locRes
+        }
+        loc := locRes.get("loc")
+        path := guestPath(loc)
+        if isGuestPower(actionId) {
+            if loc.text("kind") == "lxc" && actionId == "reset" {
+                invalidateCache(cache)
+                return Json { ok: false, status: 400, error: "Containers have no reset; use Reboot or Stop." }
+            }
+            res = pvePost(cfg, http, path + "/status/" + actionId, Json {})
+        } else if actionId == "template" {
+            res = pvePost(cfg, http, path + "/template", Json {})
+        } else if actionId == "protect" || actionId == "unprotect" {
+            res = pvePut(cfg, http, path + "/config", Json { protection: actionId == "protect" })
+        } else if startsWith(actionId, "snapshot-rollback:") {
+            name := substring(actionId, len("snapshot-rollback:"), len(actionId))
+            res = pvePost(cfg, http, path + "/snapshot/" + seg(name) + "/rollback", Json {})
+        } else if startsWith(actionId, "snapshot-delete:") {
+            name := substring(actionId, len("snapshot-delete:"), len(actionId))
+            res = pveDelete(cfg, http, path + "/snapshot/" + seg(name), Json {})
+        } else if startsWith(actionId, "firewall-delete:") {
+            pos := substring(actionId, len("firewall-delete:"), len(actionId))
+            res = pveDelete(cfg, http, path + "/firewall/rules/" + seg(pos), Json {})
+        }
+    } else if typeId == rtNode() {
+        node := seg(ext)
+        if actionId == "node-reboot" {
+            res = pvePost(cfg, http, "/nodes/" + node + "/status", Json { command: "reboot" })
+        } else if actionId == "node-shutdown" {
+            res = pvePost(cfg, http, "/nodes/" + node + "/status", Json { command: "shutdown" })
+        } else if actionId == "startall" {
+            res = pvePost(cfg, http, "/nodes/" + node + "/startall", Json {})
+        } else if actionId == "stopall" {
+            res = pvePost(cfg, http, "/nodes/" + node + "/stopall", Json {})
+        } else if actionId == "apt-update" {
+            res = pvePost(cfg, http, "/nodes/" + node + "/apt/update", Json {})
+        }
+    } else if typeId == rtStorage() && startsWith(actionId, "volume-delete:") {
+        stRes := parseStorageExternalId(ext)
+        if !stRes.flag("ok") {
+            invalidateCache(cache)
+            return stRes
+        }
+        volid := substring(actionId, len("volume-delete:"), len(actionId))
+        res = pveDelete(cfg, http, "/nodes/" + seg(stRes.text("node")) + "/storage/" + seg(stRes.text("storage")) + "/content/" + seg(volid), Json {})
+    } else if typeId == rtSecurityGroup() && startsWith(actionId, "group-rule-delete:") {
+        pos := substring(actionId, len("group-rule-delete:"), len(actionId))
+        res = pveDelete(cfg, http, "/cluster/firewall/groups/" + seg(ext) + "/" + seg(pos), Json {})
+    } else if typeId == rtIpset() && startsWith(actionId, "ipset-remove:") {
+        cidr := substring(actionId, len("ipset-remove:"), len(actionId))
+        res = pveDelete(cfg, http, "/cluster/firewall/ipset/" + seg(ext) + "/" + seg(cidr), Json {})
+    }
+
+    invalidateCache(cache)
+    return res
+}
+
+func ruleParams(v: Json) Json {
+    var p = Json {
+        "type": v.text("type") != "" ? v.text("type") : "in",
+        action: v.text("action") != "" ? v.text("action") : "ACCEPT",
+        enable: 1
+    }
+    for k in ["macro", "proto", "dport", "source", "comment"] {
+        if v.text(k) != "" { p = p.set(k, jsonValue(v.text(k))) }
+    }
+    return p
+}
+
+export func proxmoxPromptCommand(
+    cfg: Json,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    command: string,
+    rawArgs: Json,
+    getResourceFn: (t: string, rid: string, acctId: string) => Json
+) Json {
+    v := decodePromptArgs(rawArgs)
+    ext := externalIdOf(resourceId)
+    var out = Json { ok: false, error: "Proxmox plugin: command \"" + command + "\" is not supported for " + typeId }
+
+    if typeId == rtVm() || typeId == rtCt() {
+        locRes := locateGuest(cfg, cache, http, ext)
+        if !locRes.flag("ok") {
+            invalidateCache(cache)
+            return locRes
+        }
+        loc := locRes.get("loc")
+        path := guestPath(loc)
+        isVm := loc.text("kind") == "qemu"
+        vmid := loc.num("vmid")
+
+        if command == "snapshot" {
+            if v.text("snapname") == "" {
+                invalidateCache(cache)
+                return Json { ok: false, status: 400, error: "A snapshot name is required." }
+            }
+            var params = Json { snapname: v.text("snapname") }
+            if v.text("description") != "" { params = params.set("description", jsonValue(v.text("description"))) }
+            if isVm && isYes(v.text("vmstate")) { params = params.set("vmstate", jsonValue(true)) }
+            pRes := pvePost(cfg, http, path + "/snapshot", params)
+            out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true } } : pRes
+        } else if command == "backup" {
+            var params = Json {
+                vmid,
+                mode: v.text("mode") != "" ? v.text("mode") : "snapshot",
+                compress: v.text("compress") != "" ? v.text("compress") : "zstd"
+            }
+            if v.text("storage") != "" { params = params.set("storage", jsonValue(v.text("storage"))) }
+            if v.text("notes") != "" { params = params.set("notes-template", jsonValue(v.text("notes"))) }
+            if isYes(v.text("protected")) { params = params.set("protected", jsonValue(true)) }
+            pRes := pvePost(cfg, http, "/nodes/" + seg(loc.text("node")) + "/vzdump", params)
+            out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true } } : pRes
+        } else if command == "clone" {
+            var newid = 0
+            if v.text("newid") != "" {
+                newid = parseNumber(v.text("newid"))
+            } else {
+                idRes := pveGet(cfg, http, "/cluster/nextid", Json {})
+                if !idRes.flag("ok") {
+                    invalidateCache(cache)
+                    return idRes
+                }
+                newid = idRes.get("data").kind() == "number" ? idRes.get("data").asNum() : parseNumber(idRes.get("data").asText())
+            }
+            full := isYes(v.text("full")) || !truthy(loc.get("resource").get("template"))
+            var params = Json { newid, full }
+            if v.text("name") != "" { params = params.set(isVm ? "name" : "hostname", jsonValue(v.text("name"))) }
+            if v.text("target") != "" { params = params.set("target", jsonValue(v.text("target"))) }
+            if full && v.text("storage") != "" { params = params.set("storage", jsonValue(v.text("storage"))) }
+            if v.text("pool") != "" { params = params.set("pool", jsonValue(v.text("pool"))) }
+            pRes := pvePost(cfg, http, path + "/clone", params)
+            out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true, vmid: newid } } : pRes
+        } else if command == "migrate" {
+            if v.text("target") == "" {
+                invalidateCache(cache)
+                return Json { ok: false, status: 400, error: "Pick a target node." }
+            }
+            var params = Json { target: v.text("target") }
+            if isVm {
+                params = params.set("online", jsonValue(isYes(v.text("online"))))
+                if isYes(v.text("withLocalDisks")) { params = params.set("with-local-disks", jsonValue(true)) }
+            } else {
+                if isYes(v.text("restart")) { params = params.set("restart", jsonValue(true)) }
+            }
+            pRes := pvePost(cfg, http, path + "/migrate", params)
+            out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true } } : pRes
+        } else if command == "resize" {
+            grow := parseNumber(v.text("size"))
+            if v.text("disk") == "" || !finite(grow) || grow <= 0 {
+                invalidateCache(cache)
+                return Json { ok: false, status: 400, error: "Pick a disk and a positive size to grow by." }
+            }
+            pRes := pvePut(cfg, http, path + "/resize", Json { disk: v.text("disk"), size: "+" + grow + "G" })
+            out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true } } : pRes
+        } else if command == "pool" {
+            target := v.text("pool")
+            current := loc.get("resource").text("pool")
+            if target == current {
+                out = Json { ok: true, result: Json { ok: true } }
+            } else {
+                var stepOk = true
+                var stepErr = Json {}
+                if current != "" {
+                    r1 := pvePut(cfg, http, "/pools", Json { poolid: current, vms: "" + vmid, "delete": true })
+                    if !r1.flag("ok") {
+                        stepOk = false
+                        stepErr = r1
+                    }
+                }
+                if stepOk && target != "" {
+                    r2 := pvePut(cfg, http, "/pools", Json { poolid: target, vms: "" + vmid, "allow-move": true })
+                    if !r2.flag("ok") {
+                        stepOk = false
+                        stepErr = r2
+                    }
+                }
+                out = stepOk ? Json { ok: true, result: Json { ok: true } } : stepErr
+            }
+        } else if command == "firewall-add" {
+            pRes := pvePost(cfg, http, path + "/firewall/rules", ruleParams(v))
+            out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true } } : pRes
+        } else if command == "ha-add" {
+            var params = Json {
+                sid: (isVm ? "vm:" : "ct:") + vmid,
+                state: v.text("state") != "" ? v.text("state") : "started"
+            }
+            if v.text("comment") != "" { params = params.set("comment", jsonValue(v.text("comment"))) }
+            pRes := pvePost(cfg, http, "/cluster/ha/resources", params)
+            out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true } } : pRes
+        }
+    } else if typeId == rtStorage() && command == "download-url" {
+        stRes := parseStorageExternalId(ext)
+        if !stRes.flag("ok") {
+            invalidateCache(cache)
+            return stRes
+        }
+        if v.text("url") == "" || v.text("filename") == "" {
+            invalidateCache(cache)
+            return Json { ok: false, status: 400, error: "A URL and a file name are required." }
+        }
+        var params = Json {
+            url: v.text("url"),
+            filename: v.text("filename"),
+            content: v.text("content") != "" ? v.text("content") : "iso"
+        }
+        if v.text("checksum") != "" {
+            params = params.set("checksum", jsonValue(v.text("checksum")))
+            alg := v.text("checksumAlgorithm") != "" ? v.text("checksumAlgorithm") : "sha256"
+            params = params.set("checksum-algorithm", jsonValue(alg))
+        }
+        pRes := pvePost(cfg, http, "/nodes/" + seg(stRes.text("node")) + "/storage/" + seg(stRes.text("storage")) + "/download-url", params)
+        out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true } } : pRes
+    } else if typeId == rtBackup() && command == "restore" {
+        bRes := parseBackupExternalId(ext)
+        if !bRes.flag("ok") {
+            invalidateCache(cache)
+            return bRes
+        }
+        volid := bRes.text("volid")
+        rParts := split(resourceId, ":")
+        acctId := rParts.length > 0 ? rParts[0] : ""
+        gRes := getResourceFn(typeId, resourceId, acctId)
+        if !gRes.flag("ok") {
+            invalidateCache(cache)
+            return gRes
+        }
+        fields := gRes.get("resource").get("fields")
+        isLxc := fields.text("guestType") == "lxc"
+        node := v.text("node") != "" ? v.text("node") : fields.text("node")
+        var vmid = 0
+        if v.text("vmid") != "" {
+            vmid = parseNumber(v.text("vmid"))
+        } else {
+            idRes := pveGet(cfg, http, "/cluster/nextid", Json {})
+            if !idRes.flag("ok") {
+                invalidateCache(cache)
+                return idRes
+            }
+            vmid = idRes.get("data").kind() == "number" ? idRes.get("data").asNum() : parseNumber(idRes.get("data").asText())
+        }
+        if isLxc {
+            var params = Json { vmid, ostemplate: volid, restore: true, force: true }
+            if v.text("storage") != "" { params = params.set("storage", jsonValue(v.text("storage"))) }
+            if isYes(v.text("start")) { params = params.set("start", jsonValue(true)) }
+            pRes := pvePost(cfg, http, "/nodes/" + seg(node) + "/lxc", params)
+            out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true, vmid } } : pRes
+        } else {
+            var params = Json { vmid, archive: volid, force: true, unique: true }
+            if v.text("storage") != "" { params = params.set("storage", jsonValue(v.text("storage"))) }
+            if isYes(v.text("start")) { params = params.set("start", jsonValue(true)) }
+            pRes := pvePost(cfg, http, "/nodes/" + seg(node) + "/qemu", params)
+            out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true, vmid } } : pRes
+        }
+    } else if typeId == rtSecurityGroup() && command == "group-rule-add" {
+        pRes := pvePost(cfg, http, "/cluster/firewall/groups/" + seg(ext), ruleParams(v))
+        out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true } } : pRes
+    } else if typeId == rtIpset() && command == "ipset-add" {
+        if v.text("cidr") == "" {
+            invalidateCache(cache)
+            return Json { ok: false, status: 400, error: "An address or CIDR is required." }
+        }
+        var params = Json { cidr: v.text("cidr") }
+        if v.text("comment") != "" { params = params.set("comment", jsonValue(v.text("comment"))) }
+        if isYes(v.text("nomatch")) { params = params.set("nomatch", jsonValue(true)) }
+        pRes := pvePost(cfg, http, "/cluster/firewall/ipset/" + seg(ext), params)
+        out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true } } : pRes
+    } else if typeId == rtHaResource() && (command == "ha-migrate" || command == "ha-relocate") {
+        if v.text("node") == "" {
+            invalidateCache(cache)
+            return Json { ok: false, status: 400, error: "Pick a target node." }
+        }
+        verb := command == "ha-migrate" ? "migrate" : "relocate"
+        pRes := pvePost(cfg, http, "/cluster/ha/resources/" + seg(ext) + "/" + verb, Json { node: v.text("node") })
+        out = pRes.flag("ok") ? Json { ok: true, result: Json { ok: true } } : pRes
+    }
+
+    invalidateCache(cache)
+    return out
+}

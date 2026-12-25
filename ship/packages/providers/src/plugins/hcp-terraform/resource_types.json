@@ -1,0 +1,2019 @@
+[
+  {
+    "id": "organization",
+    "accountRoot": true,
+    "description": "The HCP Terraform or Terraform Enterprise organization: plan, workspaces, projects, resources under management, drifted workspaces and failing checks, users against the plan's limit, and the next invoice. Edit its notification email and defaults. Charts runs, errors and run duration across the organization.",
+    "expiryFields": [
+      {
+        "fieldKey": "planExpiresAt",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Plan expires"
+      }
+    ],
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "account",
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "email",
+        "label": "Notification Email",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultExecutionMode",
+        "label": "Default Execution Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["remote", "local"]
+      },
+      {
+        "key": "costEstimationEnabled",
+        "label": "Cost Estimation",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "assessmentsEnforced",
+        "label": "Enforce Health Assessments",
+        "kind": "boolean",
+        "required": false,
+        "description": "Run drift detection and checks on every workspace, whatever the workspace setting."
+      },
+      {
+        "key": "allowForceDeleteWorkspaces",
+        "label": "Allow Force-Deleting Workspaces",
+        "kind": "boolean",
+        "required": false,
+        "description": "Let workspace admins delete workspaces that still manage resources."
+      },
+      {
+        "key": "sessionTimeoutMinutes",
+        "label": "Session Timeout (minutes)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "planExpiresAt",
+        "label": "Plan Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "planExpired",
+        "label": "Plan Expired",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceCount",
+        "label": "Workspaces",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "projectCount",
+        "label": "Projects",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "rumCount",
+        "label": "Resources Under Management",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "driftedWorkspaces",
+        "label": "Drifted Workspaces",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "checksFailing",
+        "label": "Workspaces Failing Checks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userCount",
+        "label": "Users",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userLimit",
+        "label": "User Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nextInvoiceTotal",
+        "label": "Next Invoice (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runningRuns",
+        "label": "Active Runs",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "externalId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Organization name",
+        "sensitive": false
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project",
+    "description": "A project: a group of workspaces with shared settings and team access. Create, edit or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "defaultExecutionMode",
+        "label": "Default Execution Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["remote", "local"],
+        "description": "Where new workspaces in this project run by default. Agent mode is set from the workspace."
+      },
+      {
+        "key": "autoDestroyActivityDuration",
+        "label": "Auto-Destroy After Inactivity",
+        "kind": "string",
+        "required": false,
+        "description": "Destroy a workspace's infrastructure after this long without activity, e.g. 14d or 48h. Empty turns it off."
+      },
+      {
+        "key": "workspaceCount",
+        "label": "Workspaces",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "workspace",
+    "parentTypeId": "project",
+    "showInSidebar": true,
+    "description": "A workspace: its Terraform version, execution mode, VCS repository, resource count, current run, drift and check results, recent state versions, and its variables and outputs. Queue a plan, apply or destroy, lock or unlock it, edit its settings, download its current state, or delete it safely. Charts runs, failures, duration and resource changes.",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in"
+      },
+      {
+        "fieldKey": "agentPoolId",
+        "targetTypeId": "agent-pool",
+        "label": "runs on"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "resourceCount",
+          "when": "equals",
+          "value": "0"
+        },
+        {
+          "fieldKey": "currentRunStatus",
+          "when": "empty"
+        }
+      ],
+      "reason": "Workspace manages no resources and has never run."
+    },
+    "postureChecks": [
+      {
+        "id": "workspace-global-remote-state",
+        "title": "Workspace state is readable by every workspace",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "globalRemoteState",
+            "when": "truthy"
+          }
+        ],
+        "reason": "Every workspace in the organization can read this workspace's state, including any secrets in it. Share it with specific workspaces instead."
+      }
+    ],
+    "credentialFormats": [
+      {
+        "id": "state",
+        "label": "Current state (.tfstate)",
+        "description": "The workspace's current Terraform state file. Upload it under IaC to see which of your synced resources it manages.",
+        "mediaType": "json",
+        "filenameTemplate": "{resource}.tfstate"
+      },
+      {
+        "id": "state-json",
+        "label": "Current state (terraform show -json)",
+        "description": "The same state in the machine-readable JSON format.",
+        "mediaType": "json",
+        "filenameTemplate": "{resource}.state.json"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "workspace",
+    "displayName": "Workspace",
+    "pluralDisplayName": "Workspaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Renaming changes the workspace's URL and its remote backend name."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "terraformVersion",
+        "label": "Terraform Version",
+        "kind": "string",
+        "required": false,
+        "description": "An exact version (1.9.8) or a constraint (~> 1.9)."
+      },
+      {
+        "key": "executionMode",
+        "label": "Execution Mode",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["remote", "local", "agent"],
+        "description": "Agent mode also needs an agent pool: use Change agent pool."
+      },
+      {
+        "key": "workingDirectory",
+        "label": "Working Directory",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "autoApply",
+        "label": "Auto Apply",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "autoApplyRunTrigger",
+        "label": "Auto Apply Run-Triggered Runs",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "assessmentsEnabled",
+        "label": "Health Assessments",
+        "kind": "boolean",
+        "required": false,
+        "description": "Drift detection and continuous validation."
+      },
+      {
+        "key": "allowDestroyPlan",
+        "label": "Allow Destroy Plans",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "speculativeEnabled",
+        "label": "Speculative Plans on Pull Requests",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "fileTriggersEnabled",
+        "label": "Only Run on Changes in the Working Directory",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "queueAllRuns",
+        "label": "Queue All Runs",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "globalRemoteState",
+        "label": "Share State with All Workspaces",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "autoDestroyAt",
+        "label": "Scheduled Destroy",
+        "kind": "string",
+        "required": false,
+        "description": "ISO 8601 time at which a destroy run is queued. Empty clears it."
+      },
+      {
+        "key": "autoDestroyActivityDuration",
+        "label": "Auto-Destroy After Inactivity",
+        "kind": "string",
+        "required": false,
+        "description": "e.g. 14d or 48h. Empty turns it off."
+      },
+      {
+        "key": "projectName",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentPoolId",
+        "label": "Agent Pool ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcsRepo",
+        "label": "VCS Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcsBranch",
+        "label": "VCS Branch",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locked",
+        "label": "Locked",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceCount",
+        "label": "Resources",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "rumCount",
+        "label": "Resources Under Management",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "currentRunStatus",
+        "label": "Current Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentRunId",
+        "label": "Current Run ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "drifted",
+        "label": "Drifted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourcesDrifted",
+        "label": "Drifted Resources",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "checksFailed",
+        "label": "Failing Checks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "checksPassed",
+        "label": "Passing Checks",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runFailures",
+        "label": "Run Failures",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "applyDurationAverageMs",
+        "label": "Average Apply (ms)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "planDurationAverageMs",
+        "label": "Average Plan (ms)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "providers",
+        "label": "Providers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "stateTerraformVersion",
+        "label": "State Terraform Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "latestChangeAt",
+        "label": "Last Change",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Workspace name",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "run",
+    "apiDocsUrl": "https://developer.hashicorp.com/terraform/cloud-docs/api-docs/run#create-a-run",
+    "parentTypeId": "workspace",
+    "showInSidebar": true,
+    "description": "A run: its status, trigger, message and planned resource changes, with plan and apply logs in the Logs tab. Apply, discard, cancel or force-cancel it. The 50 most recent runs in the organization are listed; create one to queue a plan.",
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "iconKey": "play",
+    "displayName": "Run",
+    "pluralDisplayName": "Runs",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "message",
+        "label": "Message",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceName",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "triggerReason",
+        "label": "Trigger",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isDestroy",
+        "label": "Destroy",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "planOnly",
+        "label": "Plan Only",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "refreshOnly",
+        "label": "Refresh Only",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "autoApply",
+        "label": "Auto Apply",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "hasChanges",
+        "label": "Has Changes",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "terraformVersion",
+        "label": "Terraform Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "targetAddrs",
+        "label": "Targets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceAdditions",
+        "label": "To Add",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceChanges",
+        "label": "To Change",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceDestructions",
+        "label": "To Destroy",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resourceImports",
+        "label": "To Import",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "canApply",
+        "label": "Can Apply",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "canDiscard",
+        "label": "Can Discard",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "canCancel",
+        "label": "Can Cancel",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "durationSecs",
+        "label": "Duration (seconds)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "planId",
+        "label": "Plan ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "applyId",
+        "label": "Apply ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "runId",
+        "label": "Run ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "runId",
+        "label": "Run ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "variable",
+    "parentTypeId": "workspace",
+    "description": "A workspace variable, Terraform or environment. Non-sensitive values are shown and can be referenced by other resources; sensitive ones are write-only. Create, edit or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Variable",
+    "pluralDisplayName": "Variables",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "string",
+        "required": false,
+        "description": "For a sensitive variable, type a new value to replace it; leave empty to keep it."
+      },
+      {
+        "key": "category",
+        "label": "Category",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["terraform", "env"]
+      },
+      {
+        "key": "hcl",
+        "label": "HCL",
+        "kind": "boolean",
+        "required": false,
+        "description": "Parse the value as HCL (lists, maps)."
+      },
+      {
+        "key": "sensitive",
+        "label": "Sensitive",
+        "kind": "boolean",
+        "required": false,
+        "description": "Once sensitive, a variable cannot be made non-sensitive again."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "workspaceName",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "variableId",
+        "label": "Variable ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "Key",
+        "sensitive": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": false,
+        "description": "Only for non-sensitive variables."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "state-output",
+    "parentTypeId": "workspace",
+    "showInSidebar": true,
+    "description": "An output of a workspace's current state. Its value (including sensitive outputs, with permission to read state outputs) is an output other resources can reference, so a DNS record or a secret export follows what Terraform last applied.",
+    "supportsDelete": false,
+    "iconKey": "output",
+    "displayName": "State Output",
+    "pluralDisplayName": "State Outputs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "sensitive",
+        "label": "Sensitive",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "preview",
+        "label": "Value",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceName",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "outputId",
+        "label": "Output ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": true,
+        "description": "The output's value; JSON for lists, maps and objects."
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "variable-set",
+    "description": "A variable set shared across workspaces and projects, or applied globally. Create, edit or delete it, apply it to or remove it from a workspace or project, and manage its variables.",
+    "dependsOn": [
+      {
+        "fieldKey": "workspaceIds",
+        "targetTypeId": "workspace",
+        "label": "applied to"
+      },
+      {
+        "fieldKey": "projectIds",
+        "targetTypeId": "project",
+        "label": "applied to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Variable Set",
+    "pluralDisplayName": "Variable Sets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "global",
+        "label": "Global",
+        "kind": "boolean",
+        "required": false,
+        "description": "Apply to every current and future workspace."
+      },
+      {
+        "key": "priority",
+        "label": "Priority",
+        "kind": "boolean",
+        "required": false,
+        "description": "Its values override workspace variables and cannot be overridden."
+      },
+      {
+        "key": "varCount",
+        "label": "Variables",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "workspaceCount",
+        "label": "Workspaces",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "projectCount",
+        "label": "Projects",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceIds",
+        "label": "Workspace IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectIds",
+        "label": "Project IDs",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "varsetId",
+        "label": "Variable Set ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "varsetId",
+        "label": "Variable set ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "varset-variable",
+    "parentTypeId": "variable-set",
+    "description": "A variable in a variable set. Create, edit or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Variable Set Variable",
+    "pluralDisplayName": "Variable Set Variables",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "string",
+        "required": false,
+        "description": "For a sensitive variable, type a new value to replace it; leave empty to keep it."
+      },
+      {
+        "key": "category",
+        "label": "Category",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["terraform", "env"]
+      },
+      {
+        "key": "hcl",
+        "label": "HCL",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sensitive",
+        "label": "Sensitive",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "varsetName",
+        "label": "Variable Set",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "varsetId",
+        "label": "Variable Set ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "variableId",
+        "label": "Variable ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "Key",
+        "sensitive": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": false,
+        "description": "Only for non-sensitive variables."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "agent-pool",
+    "description": "An agent pool for running Terraform on your own infrastructure: its agents, tokens and which workspaces may use it. Create, rename, scope or delete it, and mint an agent token with Get credentials.",
+    "credentialFormats": [
+      {
+        "id": "agent-token",
+        "label": "Agent token",
+        "description": "A new token for an HCP Terraform agent in this pool (TFC_AGENT_TOKEN).",
+        "mediaType": "text",
+        "filenameTemplate": "tfc-agent-token.txt"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "server",
+    "displayName": "Agent Pool",
+    "pluralDisplayName": "Agent Pools",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "organizationScoped",
+        "label": "Available to All Workspaces",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "agentCount",
+        "label": "Agents",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "workspaceCount",
+        "label": "Workspaces Using It",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "allowedWorkspaces",
+        "label": "Allowed Workspaces",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allowedProjects",
+        "label": "Allowed Projects",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentPoolId",
+        "label": "Agent Pool ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "agentPoolId",
+        "label": "Agent pool ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "agent",
+    "parentTypeId": "agent-pool",
+    "showInSidebar": true,
+    "description": "An agent in a pool: its status, IP address and last check-in. Remove an exited or errored agent.",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "exited"
+        }
+      ],
+      "reason": "The agent has exited and only lingers in the pool's list."
+    },
+    "supportsDelete": true,
+    "iconKey": "server",
+    "displayName": "Agent",
+    "pluralDisplayName": "Agents",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "ipAddress",
+        "label": "IP Address",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "lastPingAt",
+        "label": "Last Check-In",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "poolName",
+        "label": "Agent Pool",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentPoolId",
+        "label": "Agent Pool ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "agentId",
+        "label": "Agent ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "agent-token",
+    "parentTypeId": "agent-pool",
+    "description": "An agent pool token: description, when it was created and last used. Create one (its value is kept as the token output, exportable as TFC_AGENT_TOKEN) or revoke it.",
+    "secretExportTemplates": [
+      {
+        "id": "agent-env",
+        "displayName": "Agent environment",
+        "entries": [
+          {
+            "envKey": "TFC_AGENT_TOKEN",
+            "outputKey": "token"
+          }
+        ]
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "Agent token is old",
+        "maxAgeDays": 365
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "lastUsedAt",
+          "when": "empty"
+        }
+      ],
+      "reason": "This agent token has never been used."
+    },
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "displayName": "Agent Token",
+    "pluralDisplayName": "Agent Tokens",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "lastUsedAt",
+        "label": "Last Used",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "poolName",
+        "label": "Agent Pool",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "agentPoolId",
+        "label": "Agent Pool ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "token",
+        "label": "Agent token",
+        "sensitive": true,
+        "description": "Only available for tokens created from Infrawrench: the value is shown once."
+      },
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "policy-set",
+    "description": "A Sentinel or OPA policy set: where its policies come from, whether it is global or overridable, and how many workspaces and projects it covers. Create one (optionally from a VCS repository), edit, delete, or attach it to a workspace or project.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Policy Set",
+    "pluralDisplayName": "Policy Sets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "global",
+        "label": "Global",
+        "kind": "boolean",
+        "required": false,
+        "description": "Enforce on every workspace."
+      },
+      {
+        "key": "overridable",
+        "label": "Overridable",
+        "kind": "boolean",
+        "required": false,
+        "description": "Let users override failed mandatory policies."
+      },
+      {
+        "key": "agentEnabled",
+        "label": "Evaluate on Agents",
+        "kind": "boolean",
+        "required": false,
+        "description": "Sentinel only."
+      },
+      {
+        "key": "policyToolVersion",
+        "label": "Policy Tool Version",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "policiesPath",
+        "label": "Policies Path",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "kind",
+        "label": "Framework",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "policyCount",
+        "label": "Policies",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "workspaceCount",
+        "label": "Workspaces",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "projectCount",
+        "label": "Projects",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcsRepo",
+        "label": "VCS Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "versioned",
+        "label": "Versioned",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "policySetId",
+        "label": "Policy Set ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "policySetId",
+        "label": "Policy set ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "team",
+    "description": "A team and its organization-level permissions. Create, edit (name, visibility, permissions) or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "users",
+    "displayName": "Team",
+    "pluralDisplayName": "Teams",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["secret", "organization"]
+      },
+      {
+        "key": "usersCount",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "ssoTeamId",
+        "label": "SSO Team ID",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "allowMemberTokenManagement",
+        "label": "Members Manage Team Tokens",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "manageWorkspaces",
+        "label": "Manage All Workspaces",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "manageProjects",
+        "label": "Manage All Projects",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "readWorkspaces",
+        "label": "Read All Workspaces",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "readProjects",
+        "label": "Read All Projects",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "managePolicies",
+        "label": "Manage Policies",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "managePolicyOverrides",
+        "label": "Override Policies",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "manageRunTasks",
+        "label": "Manage Run Tasks",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "manageVcsSettings",
+        "label": "Manage VCS Settings",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "manageAgentPools",
+        "label": "Manage Agent Pools",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "manageModules",
+        "label": "Manage Private Modules",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "manageProviders",
+        "label": "Manage Private Providers",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "manageTeams",
+        "label": "Manage Teams",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "manageMembership",
+        "label": "Manage Membership",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "manageOrganizationAccess",
+        "label": "Manage Organization Access",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "sensitive": false
+      },
+      {
+        "key": "name",
+        "label": "Team name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "run-task",
+    "description": "A run task: an external service HCP Terraform calls during runs. Create, edit (URL, description, HMAC key, enabled) or delete it.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "plug",
+    "displayName": "Run Task",
+    "pluralDisplayName": "Run Tasks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "url",
+        "label": "Endpoint URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "enabled",
+        "label": "Enabled",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "hmacKey",
+        "label": "HMAC Key",
+        "kind": "password",
+        "required": false,
+        "description": "Write-only. Leave empty to keep the current key."
+      },
+      {
+        "key": "category",
+        "label": "Category",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "workspaceCount",
+        "label": "Workspaces",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "taskId",
+        "label": "Task ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "taskId",
+        "label": "Task ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "registry-module",
+    "description": "A module in the organization's private registry (or a public module added to it): its versions, VCS source, no-code status and tests. Delete it from the registry.",
+    "supportsDelete": true,
+    "iconKey": "package",
+    "displayName": "Registry Module",
+    "pluralDisplayName": "Registry Modules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "provider",
+        "label": "Provider",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "registryName",
+        "label": "Registry",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "latestVersion",
+        "label": "Latest Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "versionCount",
+        "label": "Versions",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "noCode",
+        "label": "No-Code Ready",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "testsEnabled",
+        "label": "Tests Enabled",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vcsRepo",
+        "label": "VCS Repository",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "moduleId",
+        "label": "Module ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "moduleId",
+        "label": "Module ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "registry-provider",
+    "description": "A provider in the organization's private registry. Delete it from the registry.",
+    "supportsDelete": true,
+    "iconKey": "package",
+    "displayName": "Registry Provider",
+    "pluralDisplayName": "Registry Providers",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "namespace",
+        "label": "Namespace",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "registryName",
+        "label": "Registry",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "organization",
+        "label": "Organization",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "providerId",
+        "label": "Provider ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "providerId",
+        "label": "Provider ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

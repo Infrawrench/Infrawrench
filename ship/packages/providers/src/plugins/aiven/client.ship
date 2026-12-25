@@ -1,0 +1,2421 @@
+import { jsonValue, readJson } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { trim, split, join, len, substring, replace, indexOf, startsWith, toUpper } from "std/str"
+import { finite, round, max, min, fixed, parseNumber } from "std/math"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes, sorted, reversed, slice } from "std/collections"
+import {
+    externalIdOf, decodePromptArgs, withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    T_PROJECT, T_SERVICE, T_USER, T_DATABASE, T_POOL, T_TOPIC,
+    T_ACL, T_CONNECTOR, T_SUBJECT, T_INTEGRATION, T_VPC,
+    T_PEERING, T_BILLING_GROUP, isMaintenanceDay,
+    ENRICH_PLANS, ENRICH_CLOUDS, ENRICH_ALERTS, ENRICH_BACKUPS,
+    ENRICH_NODES, ENRICH_MAINTENANCE, ENRICH_CREDITS, ENRICH_INVOICES,
+    ENRICH_BILLING_GROUPS, ENRICH_CONNECTOR_STATUS, ENRICH_SCHEMA, ENRICH_PEERINGS
+} from "./constants"
+import {
+    makeAivenConfig, aivenGet, aivenPost, aivenPut, aivenPatch, aivenDelete, aivenListOf, enc
+} from "./api"
+import {
+    isRemovedStatus, listProjects, listBillingGroups, listInvoices, organizationOf
+} from "./organization_routes"
+import { fetchAivenCostData, serviceLabel } from "./cost_data"
+import {
+    splitParts, mapProject, mapService, serviceConnectionString, mapUser,
+    mapDatabase, mapPool, mapTopic, mapAcl, mapConnector, mapSubject,
+    mapIntegration, mapVpc, mapPeering, mapBillingGroup, chartsToSeries
+} from "./mappers"
+import { renderAivenDetail, renderAivenSidebar } from "./render"
+
+func CACHE_MS() number { return 30000 }
+export func METRICS_WINDOW_MS() number { return 3600000 }
+
+func isKafkaType(svcType: string) bool { return svcType == "kafka" }
+func isConnectType(svcType: string) bool { return svcType == "kafka" || svcType == "kafka_connect" }
+func isDbType(svcType: string) bool { return svcType == "pg" || svcType == "mysql" }
+func isUserServiceType(svcType: string) bool {
+    return includes(["pg", "mysql", "kafka", "valkey", "opensearch", "dragonfly", "clickhouse", "grafana"], svcType)
+}
+func isListableState(state: string) bool {
+    return state == "RUNNING" || state == "REBALANCING"
+}
+
+func parseOptBool(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    return jsonValue(raw == "true" || raw == "1" || raw == "yes")
+}
+
+func parseOptNum(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    n := parseNumber(raw)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+func parseList(raw: string) string[] {
+    if raw == "" { return [] }
+    norm := replace(raw, "\n", ",")
+    var out: string[] = []
+    for part in split(norm, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func integrationLabel(intType: string) string {
+    return replace(intType, "_", " ")
+}
+
+func fallbackIntegrationTypes() string[] {
+    return [
+        "metrics",
+        "dashboard",
+        "logs",
+        "datasource",
+        "read_replica",
+        "kafka_connect",
+        "kafka_logs",
+        "kafka_mirrormaker",
+        "clickhouse_kafka",
+        "clickhouse_postgresql",
+        "flink",
+        "prometheus",
+        "schema_registry_proxy"
+    ]
+}
+
+export func parseTags(raw: string) Json {
+    var out = Json {}
+    for t in parseList(raw) {
+        idx := indexOf(t, "=")
+        if idx <= 0 {
+            return Json { ok: false, error: "Tag \"" + t + "\" must be key=value." }
+        }
+        k := trim(substring(t, 0, idx))
+        v := trim(substring(t, idx + 1, len(t)))
+        out = out.set(k, jsonValue(v))
+    }
+    return Json { ok: true, tags: out }
+}
+
+func fmtStamp(raw: string) string {
+    if raw == "" { return "" }
+    ms := isoMillis(raw)
+    if !finite(ms) { return raw }
+    iso := isoFromMillis(ms)
+    if len(iso) < 16 { return raw }
+    return substring(replace(iso, "T", " "), 0, 16)
+}
+
+export func metricsPeriod(rangeMs: number) string {
+    h := 3600000
+    if rangeMs <= h { return "hour" }
+    if rangeMs <= 24 * h { return "day" }
+    if rangeMs <= 7 * 24 * h { return "week" }
+    if rangeMs <= 31 * 24 * h { return "month" }
+    return "year"
+}
+
+func svcPath(project: string, service: string) string {
+    return "/project/" + enc(project) + "/service/" + enc(service)
+}
+
+export func createAivenClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    token := trim(credentials.text("apiToken"))
+    if token == "" {
+        return null
+    }
+    caCert := trim(credentials.text("caCert"))
+    httpService := httpOf(services)
+    cfg := makeAivenConfig(token, caCert, "")
+
+    cache := dict<Json>()
+
+    invalidate := () => {
+        for k in cache.keys() {
+            cache.remove(k)
+        }
+    }
+
+    cacheGet := (key: string) => {
+        entry := cache.getOr(key, jsonValue(null))
+        if entry.kind() == "object" {
+            if now() - entry.num("at") < CACHE_MS() {
+                return entry.get("value")
+            }
+            cache.remove(key)
+        }
+        return jsonValue(null)
+    }
+
+    cachePut := (key: string, val: Json) => {
+        cache.put(key, Json { at: now(), value: val })
+    }
+
+    getProjects := () => {
+        hit := cacheGet("projects")
+        if hit.kind() == "array" { return Json { ok: true, items: hit } }
+        res := listProjects(cfg, httpService)
+        if res.flag("ok") {
+            cachePut("projects", res.get("items"))
+        }
+        return res
+    }
+
+    getServices := () => {
+        hit := cacheGet("services")
+        if hit.kind() == "array" { return Json { ok: true, items: hit } }
+        pRes := getProjects()
+        if !pRes.flag("ok") { return pRes }
+        var out: Json[] = []
+        for p in pRes.rows("items") {
+            pName := p.text("project_name")
+            if pName == "" { continue }
+            path := "/project/" + enc(pName) + "/service"
+            res := aivenGet(cfg, httpService, path, Json {})
+            if !res.flag("ok") { return res }
+            listRes := aivenListOf(res.get("body"), path, "services")
+            if !listRes.flag("ok") { return listRes }
+            for svc in listRes.rows("items") {
+                out.push(Json { project: pName, svc })
+            }
+        }
+        val := jsonValue(out)
+        cachePut("services", val)
+        return Json { ok: true, items: val }
+    }
+
+    getVpcs := () => {
+        hit := cacheGet("vpcs")
+        if hit.kind() == "array" { return Json { ok: true, items: hit } }
+        pRes := getProjects()
+        if !pRes.flag("ok") { return pRes }
+        var out: Json[] = []
+        for p in pRes.rows("items") {
+            pName := p.text("project_name")
+            if pName == "" { continue }
+            path := "/project/" + enc(pName) + "/vpcs"
+            res := aivenGet(cfg, httpService, path, Json {})
+            if !res.flag("ok") { return res }
+            listRes := aivenListOf(res.get("body"), path, "vpcs")
+            if !listRes.flag("ok") { return listRes }
+            for vpc in listRes.rows("items") {
+                if vpc.text("state") != "DELETED" {
+                    out.push(Json { project: pName, vpc })
+                }
+            }
+        }
+        val := jsonValue(out)
+        cachePut("vpcs", val)
+        return Json { ok: true, items: val }
+    }
+
+    getVpcDetails := () => {
+        hit := cacheGet("vpc-details")
+        if hit.kind() == "array" { return Json { ok: true, items: hit } }
+        vRes := getVpcs()
+        if !vRes.flag("ok") { return vRes }
+        var out: Json[] = []
+        for row in vRes.rows("items") {
+            project := row.text("project")
+            vpc := row.get("vpc")
+            vpcId := vpc.text("project_vpc_id")
+            if vpcId == "" { continue }
+            res := aivenGet(cfg, httpService, "/project/" + enc(project) + "/vpcs/" + enc(vpcId), Json {})
+            if !res.flag("ok") {
+                if res.num("status") == 404 { continue }
+                return res
+            }
+            full := res.get("body")
+            merged := full.kind() == "object" ? vpc.merge(full) : vpc
+            out.push(Json { project, vpc: merged })
+        }
+        val := jsonValue(out)
+        cachePut("vpc-details", val)
+        return Json { ok: true, items: val }
+    }
+
+    getBillingGroups := () => {
+        hit := cacheGet("billing-groups")
+        if hit.kind() == "array" { return Json { ok: true, items: hit } }
+        res := listBillingGroups(cfg, httpService)
+        if res.flag("ok") {
+            cachePut("billing-groups", res.get("items"))
+        }
+        return res
+    }
+
+    getProjectRow := (name: string) => {
+        pRes := getProjects()
+        if !pRes.flag("ok") { return jsonValue(null) }
+        for p in pRes.rows("items") {
+            if p.text("project_name") == name { return p }
+        }
+        return jsonValue(null)
+    }
+
+    patchProject := (project: string, body: Json, removalErr: Json) => {
+        row := getProjectRow(project)
+        org := row.kind() == "object" ? row.text("organization_id") : ""
+        if org == "" { return removalErr }
+        return aivenPatch(cfg, httpService, "/organization/" + enc(org) + "/project/" + enc(project), body)
+    }
+
+    getClouds := (project: string) => {
+        key := "clouds-" + project
+        hit := cacheGet(key)
+        if hit.kind() == "array" { return Json { ok: true, items: hit } }
+        path := project != "" ? "/project/" + enc(project) + "/clouds" : "/clouds"
+        res := aivenGet(cfg, httpService, path, Json {})
+        if !res.flag("ok") { return res }
+        items := res.get("body").get("clouds").kind() == "array" ? res.get("body").get("clouds") : jsonValue([])
+        cachePut(key, items)
+        return Json { ok: true, items }
+    }
+
+    getCloudOptions := (project: string) => {
+        res := getClouds(project)
+        if !res.flag("ok") { return res }
+        var opts: Json[] = []
+        for c in res.rows("items") {
+            name := c.text("cloud_name")
+            desc := c.text("cloud_description") != "" ? c.text("cloud_description") : c.text("geo_region")
+            opts.push(Json { id: name, label: name, description: desc })
+        }
+        return Json { ok: true, items: opts }
+    }
+
+    getPlans := (project: string, svcType: string) => {
+        key := "plans-" + project + "-" + svcType
+        hit := cacheGet(key)
+        if hit.kind() == "array" { return Json { ok: true, items: hit } }
+        res := aivenGet(cfg, httpService, "/project/" + enc(project) + "/service-types/" + enc(svcType) + "/plans", Json {})
+        if !res.flag("ok") { return res }
+        items := res.get("body").get("service_plans").kind() == "array" ? res.get("body").get("service_plans") : jsonValue([])
+        cachePut(key, items)
+        return Json { ok: true, items }
+    }
+
+    getPlanOptions := (project: string, svcType: string, cloud: string) => {
+        res := getPlans(project, svcType)
+        if !res.flag("ok") { return res }
+        plans := res.rows("items")
+        priceOf := (p: Json) => {
+            reg := p.get("regions").get(cloud)
+            if reg.kind() != "object" { return parseNumber("") }
+            return parseNumber(reg.text("price_usd"))
+        }
+        sortedPlans := sorted(plans, (a: Json, b: Json) => {
+            pa := priceOf(a)
+            pb := priceOf(b)
+            va := finite(pa) ? pa : 0
+            vb := finite(pb) ? pb : 0
+            return va - vb
+        })
+        var opts: Json[] = []
+        for p in sortedPlans {
+            planId := p.text("service_plan")
+            reg := p.get("regions").get(cloud)
+            hourly := priceOf(p)
+            var descParts: string[] = []
+            nc := p.num("node_count")
+            if nc > 0 {
+                descParts.push("" + nc + (nc == 1 ? " node" : " nodes"))
+            }
+            mem := reg.kind() == "object" ? reg.num("node_memory_mb") : 0
+            if mem > 0 {
+                descParts.push("" + round(mem / 1024) + " GB RAM")
+            }
+            disk := reg.kind() == "object" ? reg.num("disk_space_mb") : 0
+            if disk > 0 {
+                descParts.push("" + round(disk / 1024) + " GB disk")
+            }
+            if finite(hourly) {
+                descParts.push("~$" + fixed(hourly * 730, 0) + "/mo")
+            }
+            opts.push(Json {
+                id: planId,
+                label: planId,
+                description: join(descParts, " · ")
+            })
+        }
+        return Json { ok: true, items: opts }
+    }
+
+    getIntegrationTypeOptions := (project: string) => {
+        var offered: Json[] = []
+        if project != "" {
+            res := aivenGet(cfg, httpService, "/project/" + enc(project) + "/integration_types", Json {})
+            if res.flag("ok") {
+                for item in res.get("body").rows("integration_types") {
+                    if item.rows("source_service_types").length > 0 && item.rows("dest_service_types").length > 0 {
+                        offered.push(item)
+                    }
+                }
+            }
+        }
+        if offered.length == 0 {
+            var fb: Json[] = []
+            for id in fallbackIntegrationTypes() {
+                fb.push(Json { id, label: integrationLabel(id) })
+            }
+            return fb
+        }
+        var opts: Json[] = []
+        for item in offered {
+            intType := item.text("integration_type")
+            var opt = Json { id: intType, label: integrationLabel(intType) }
+            srcDesc := item.text("source_description")
+            dstDesc := item.text("dest_description")
+            if srcDesc != "" && dstDesc != "" {
+                opt = opt.set("description", jsonValue(srcDesc + " to " + dstDesc))
+            }
+            opts.push(opt)
+        }
+        return opts
+    }
+
+    getProjectCa := (project: string) => {
+        key := "ca-" + project
+        hit := cacheGet(key)
+        if hit.kind() == "string" { return Json { ok: true, value: hit.asText() } }
+        res := aivenGet(cfg, httpService, "/project/" + enc(project) + "/kms/ca", Json {})
+        if !res.flag("ok") { return res }
+        cert := res.get("body").text("certificate")
+        cachePut(key, jsonValue(cert))
+        return Json { ok: true, value: cert }
+    }
+
+    getService := (project: string, name: string, secrets: bool) => {
+        query := secrets ? Json { include_secrets: true } : Json {}
+        res := aivenGet(cfg, httpService, svcPath(project, name), query)
+        if !res.flag("ok") { return res }
+        svc := res.get("body").get("service")
+        if svc.kind() != "object" {
+            return Json {
+                ok: false,
+                status: 404,
+                error: "Aiven plugin: service " + project + "/" + name + " not found"
+            }
+        }
+        return Json { ok: true, service: svc }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == T_PROJECT() {
+            res := getProjects()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for p in res.rows("items") { out.push(mapProject(accountId, p)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == T_SERVICE() {
+            res := getServices()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for row in res.rows("items") {
+                out.push(mapService(accountId, row.text("project"), row.get("svc")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == T_USER() {
+            res := getServices()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for row in res.rows("items") {
+                project := row.text("project")
+                svc := row.get("svc")
+                svcName := svc.text("service_name")
+                svcType := svc.text("service_type")
+                for u in svc.rows("users") {
+                    out.push(mapUser(accountId, project, svcName, u, svcType))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == T_DATABASE() {
+            res := getServices()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for row in res.rows("items") {
+                project := row.text("project")
+                svc := row.get("svc")
+                svcType := svc.text("service_type")
+                if !isDbType(svcType) { continue }
+                svcName := svc.text("service_name")
+                for d in svc.rows("databases") {
+                    out.push(mapDatabase(accountId, project, svcName, d.asText(), svcType))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == T_POOL() {
+            res := getServices()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for row in res.rows("items") {
+                project := row.text("project")
+                svc := row.get("svc")
+                svcName := svc.text("service_name")
+                for p in svc.rows("connection_pools") {
+                    out.push(mapPool(accountId, project, svcName, p))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == T_ACL() {
+            res := getServices()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for row in res.rows("items") {
+                project := row.text("project")
+                svc := row.get("svc")
+                if svc.text("service_type") != "kafka" { continue }
+                svcName := svc.text("service_name")
+                for a in svc.rows("acl") {
+                    out.push(mapAcl(accountId, project, svcName, a))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == T_TOPIC() {
+            res := getServices()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for row in res.rows("items") {
+                project := row.text("project")
+                svc := row.get("svc")
+                if !isKafkaType(svc.text("service_type")) || !isListableState(svc.text("state")) { continue }
+                svcName := svc.text("service_name")
+                path := svcPath(project, svcName) + "/topic"
+                tRes := aivenGet(cfg, httpService, path, Json {})
+                if !tRes.flag("ok") {
+                    st := tRes.num("status")
+                    if st == 403 || st == 404 { continue }
+                    return tRes
+                }
+                lRes := aivenListOf(tRes.get("body"), path, "topics")
+                if !lRes.flag("ok") { return lRes }
+                for t in lRes.rows("items") {
+                    out.push(mapTopic(accountId, project, svcName, t))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == T_CONNECTOR() {
+            res := getServices()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for row in res.rows("items") {
+                project := row.text("project")
+                svc := row.get("svc")
+                svcType := svc.text("service_type")
+                if !isConnectType(svcType) || !isListableState(svc.text("state")) { continue }
+                if svcType == "kafka" && !svc.get("user_config").flag("kafka_connect") { continue }
+                svcName := svc.text("service_name")
+                path := svcPath(project, svcName) + "/connectors"
+                cRes := aivenGet(cfg, httpService, path, Json {})
+                if !cRes.flag("ok") {
+                    st := cRes.num("status")
+                    if st == 403 || st == 404 { continue }
+                    return cRes
+                }
+                lRes := aivenListOf(cRes.get("body"), path, "connectors")
+                if !lRes.flag("ok") { return lRes }
+                for c in lRes.rows("items") {
+                    out.push(mapConnector(accountId, project, svcName, c, ""))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == T_SUBJECT() {
+            res := getServices()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for row in res.rows("items") {
+                project := row.text("project")
+                svc := row.get("svc")
+                if !isKafkaType(svc.text("service_type")) || !isListableState(svc.text("state")) { continue }
+                if !svc.get("user_config").flag("schema_registry") { continue }
+                svcName := svc.text("service_name")
+                path := svcPath(project, svcName) + "/kafka/schema/subjects"
+                sRes := aivenGet(cfg, httpService, path, Json {})
+                if !sRes.flag("ok") {
+                    st := sRes.num("status")
+                    if st == 403 || st == 404 { continue }
+                    return sRes
+                }
+                lRes := aivenListOf(sRes.get("body"), path, "subjects")
+                if !lRes.flag("ok") { return lRes }
+                for s in lRes.rows("items") {
+                    out.push(mapSubject(accountId, project, svcName, s.asText()))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == T_INTEGRATION() {
+            res := getServices()
+            if !res.flag("ok") { return res }
+            seen := dict<bool>()
+            var out: Json[] = []
+            for row in res.rows("items") {
+                project := row.text("project")
+                svc := row.get("svc")
+                for integ in svc.rows("service_integrations") {
+                    intId := integ.text("service_integration_id")
+                    if intId == "" || seen.has(intId) { continue }
+                    seen.put(intId, true)
+                    out.push(mapIntegration(accountId, project, integ))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == T_VPC() {
+            res := getVpcDetails()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for row in res.rows("items") {
+                out.push(mapVpc(accountId, row.text("project"), row.get("vpc")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == T_PEERING() {
+            res := getVpcDetails()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for row in res.rows("items") {
+                project := row.text("project")
+                vpc := row.get("vpc")
+                vpcId := vpc.text("project_vpc_id")
+                for p in vpc.rows("peering_connections") {
+                    out.push(mapPeering(accountId, project, vpcId, p))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == T_BILLING_GROUP() {
+            res := getBillingGroups()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for b in res.rows("items") {
+                out.push(mapBillingGroup(accountId, b))
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Aiven plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == T_SERVICE() {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return p }
+            segs := p.rows("parts")
+            sRes := getService(segs[0].asText(), segs[1].asText(), false)
+            if !sRes.flag("ok") { return sRes }
+            return Json { ok: true, resource: mapService(accountId, segs[0].asText(), sRes.get("service")) }
+        }
+        if typeId == T_TOPIC() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return p }
+            segs := p.rows("parts")
+            proj := segs[0].asText()
+            svcName := segs[1].asText()
+            topic := segs[2].asText()
+            tRes := aivenGet(cfg, httpService, svcPath(proj, svcName) + "/topic/" + enc(topic), Json {})
+            if !tRes.flag("ok") { return tRes }
+            baseTopic := Json { topic_name: topic }
+            rawTopic := tRes.get("body").get("topic")
+            merged := rawTopic.kind() == "object" ? baseTopic.merge(rawTopic) : baseTopic
+            return Json { ok: true, resource: mapTopic(accountId, proj, svcName, merged) }
+        }
+        lRes := listResourcesInternal(typeId, accountId)
+        if !lRes.flag("ok") { return lRes }
+        for r in lRes.rows("items") {
+            if r.text("id") == resourceId {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json {
+            ok: false,
+            status: 404,
+            error: "Aiven plugin: resource " + typeId + "/" + ext + " not found"
+        }
+    }
+
+    projectField := (parentResourceId: string) => {
+        if parentResourceId != "" { return Json { ok: true, fields: [] } }
+        pRes := getProjects()
+        if !pRes.flag("ok") { return pRes }
+        var opts: Json[] = []
+        var firstProj = ""
+        for p in pRes.rows("items") {
+            pName := p.text("project_name")
+            if firstProj == "" { firstProj = pName }
+            opts.push(Json {
+                id: pName,
+                label: pName,
+                description: p.text("default_cloud")
+            })
+        }
+        return Json {
+            ok: true,
+            fields: [
+                Json {
+                    key: "project",
+                    label: "Project",
+                    kind: "select",
+                    required: true,
+                    options: opts,
+                    defaultValue: firstProj
+                }
+            ]
+        }
+    }
+
+    serviceField := (parentResourceId: string, allowed: string[]) => {
+        if parentResourceId != "" { return Json { ok: true, fields: [] } }
+        sRes := getServices()
+        if !sRes.flag("ok") { return sRes }
+        var opts: Json[] = []
+        for row in sRes.rows("items") {
+            svc := row.get("svc")
+            if !includes(allowed, svc.text("service_type")) { continue }
+            proj := row.text("project")
+            sName := svc.text("service_name")
+            opts.push(Json {
+                id: proj + "/" + sName,
+                label: sName,
+                description: proj
+            })
+        }
+        return Json {
+            ok: true,
+            fields: [
+                Json {
+                    key: "service",
+                    label: "Service",
+                    kind: "select",
+                    required: true,
+                    options: opts
+                }
+            ]
+        }
+    }
+
+    serviceOf := (fields: Json, parentResourceId: string) => {
+        raw := fields.text("service") != "" ? fields.text("service") : (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+        if raw == "" { return Json { ok: false, error: "Pick a service." } }
+        return splitParts(raw, 2)
+    }
+
+    projectOf := (fields: Json, parentResourceId: string) => {
+        p := fields.text("project")
+        if p == "" && parentResourceId != "" {
+            segs := split(externalIdOf(parentResourceId), "/")
+            if segs.length > 0 { p = segs[0] }
+        }
+        if p == "" { return Json { ok: false, error: "Pick a project." } }
+        return Json { ok: true, project: p }
+    }
+
+    // -------------------------------------------------------------------------
+    // Client callbacks
+    // -------------------------------------------------------------------------
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+        ext := externalIdOf(resourceId)
+
+        if typeId == T_SERVICE() {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            project := segs[0].asText()
+            name := segs[1].asText()
+            if outputKey == "caCertificate" {
+                caRes := getProjectCa(project)
+                if !caRes.flag("ok") { return ClientReply.Err(caRes.text("error"), caRes.num("status")) }
+                return ClientReply.Ok(jsonValue(caRes.text("value")))
+            }
+            sRes := getService(project, name, true)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            svc := sRes.get("service")
+            params := svc.get("service_uri_params")
+            users := svc.rows("users")
+            var admin = jsonValue(null)
+            for u in users {
+                if u.text("type") == "primary" {
+                    admin = u
+                    break
+                }
+            }
+            if !admin.present() && users.length > 0 { admin = users[0] }
+            if outputKey == "connectionString" {
+                var ca = ""
+                if svc.text("service_type") == "kafka" {
+                    caRes := getProjectCa(project)
+                    if caRes.flag("ok") { ca = caRes.text("value") }
+                }
+                uri := serviceConnectionString(svc, ca)
+                if uri == "" {
+                    if svc.text("service_type") == "kafka" {
+                        return ClientReply.Err("This Kafka service has no SASL endpoint. Enable kafka_authentication_methods.sasl to connect with a username and password.", 0)
+                    }
+                    return ClientReply.Err("This service has no connection URI (it may be powered off).", 0)
+                }
+                return ClientReply.Ok(jsonValue(uri))
+            }
+            if outputKey == "host" { return ClientReply.Ok(jsonValue(params.text("host"))) }
+            if outputKey == "port" { return ClientReply.Ok(jsonValue(params.text("port"))) }
+            if outputKey == "username" {
+                u := params.text("user")
+                return ClientReply.Ok(jsonValue(u != "" ? u : (admin.present() ? admin.text("username") : "")))
+            }
+            if outputKey == "password" {
+                pw := params.text("password")
+                return ClientReply.Ok(jsonValue(pw != "" ? pw : (admin.present() ? admin.text("password") : "")))
+            }
+            if outputKey == "database" { return ClientReply.Ok(jsonValue(params.text("dbname"))) }
+        }
+
+        if typeId == T_USER() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            sRes := getService(segs[0].asText(), segs[1].asText(), true)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            username := segs[2].asText()
+            var target = jsonValue(null)
+            for u in sRes.get("service").rows("users") {
+                if u.text("username") == username {
+                    target = u
+                    break
+                }
+            }
+            if outputKey == "password" { return ClientReply.Ok(jsonValue(target.present() ? target.text("password") : "")) }
+            if outputKey == "accessCert" { return ClientReply.Ok(jsonValue(target.present() ? target.text("access_cert") : "")) }
+            if outputKey == "accessKey" { return ClientReply.Ok(jsonValue(target.present() ? target.text("access_key") : "")) }
+        }
+
+        if typeId == T_POOL() && outputKey == "connectionString" {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            sRes := getService(segs[0].asText(), segs[1].asText(), true)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            poolName := segs[2].asText()
+            for pl in sRes.get("service").rows("connection_pools") {
+                if pl.text("pool_name") == poolName {
+                    return ClientReply.Ok(jsonValue(pl.text("connection_uri")))
+                }
+            }
+            return ClientReply.Ok(jsonValue(""))
+        }
+
+        return ClientReply.Err("Aiven plugin: cannot resolve \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        var outputs = resource.get("resolvedOutputs")
+        if outputs.kind() != "object" { outputs = Json {} }
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+        rtId := resource.text("resourceTypeId")
+
+        creditRows := (credits: Json[]) => {
+            var rows: Json[] = []
+            for c in credits {
+                rows.push(Json {
+                    code: c.text("code"),
+                    "type": c.text("type"),
+                    remaining: c.text("remaining_value"),
+                    expires: fmtStamp(c.text("expire_time"))
+                })
+            }
+            return rows
+        }
+
+        if rtId == T_PROJECT() {
+            alertsRes := aivenGet(cfg, httpService, "/project/" + enc(ext) + "/alerts", Json {})
+            if alertsRes.flag("ok") && alertsRes.get("body").get("alerts").kind() == "array" {
+                var aRows: Json[] = []
+                for a in alertsRes.get("body").rows("alerts") {
+                    aRows.push(Json {
+                        time: fmtStamp(a.text("create_time")),
+                        service: a.text("service_name"),
+                        severity: a.text("severity"),
+                        event: a.text("event")
+                    })
+                }
+                outputs = outputs.set(ENRICH_ALERTS(), jsonValue(jsonValue(aRows).encode()))
+            }
+
+            credRes := aivenGet(cfg, httpService, "/project/" + enc(ext) + "/credits", Json {})
+            if !credRes.flag("ok") && isRemovedStatus(credRes.num("status")) {
+                bgId := resource.get("fields").text("billingGroupId")
+                if bgId != "" {
+                    credRes = aivenGet(cfg, httpService, "/billing-group/" + enc(bgId) + "/credits", Json {})
+                }
+            }
+            if credRes.flag("ok") && credRes.get("body").get("credits").kind() == "array" {
+                outputs = outputs.set(ENRICH_CREDITS(), jsonValue(jsonValue(creditRows(credRes.get("body").rows("credits"))).encode()))
+            }
+
+            gRes := getBillingGroups()
+            if gRes.flag("ok") {
+                var gOpts: Json[] = []
+                for g in gRes.rows("items") {
+                    gId := g.text("billing_group_id")
+                    gName := g.text("billing_group_name") != "" ? g.text("billing_group_name") : gId
+                    gOpts.push(Json { id: gId, label: gName })
+                }
+                outputs = outputs.set(ENRICH_BILLING_GROUPS(), jsonValue(jsonValue(gOpts).encode()))
+            }
+
+            cRes := getCloudOptions(ext)
+            if cRes.flag("ok") {
+                outputs = outputs.set(ENRICH_CLOUDS(), jsonValue(cRes.get("items").encode()))
+            }
+        } else if rtId == T_SERVICE() {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            project := segs[0].asText()
+            name := segs[1].asText()
+            svcType := resource.get("fields").text("serviceType")
+            cloud := resource.get("fields").text("cloud")
+
+            pRes := getPlanOptions(project, svcType, cloud)
+            if pRes.flag("ok") {
+                outputs = outputs.set(ENRICH_PLANS(), jsonValue(pRes.get("items").encode()))
+            }
+            cRes := getCloudOptions(project)
+            if cRes.flag("ok") {
+                outputs = outputs.set(ENRICH_CLOUDS(), jsonValue(cRes.get("items").encode()))
+            }
+            aRes := aivenGet(cfg, httpService, svcPath(project, name) + "/alerts", Json {})
+            if aRes.flag("ok") && aRes.get("body").get("alerts").kind() == "array" {
+                var aRows: Json[] = []
+                for a in aRes.get("body").rows("alerts") {
+                    aRows.push(Json {
+                        time: fmtStamp(a.text("create_time")),
+                        severity: a.text("severity"),
+                        event: a.text("event"),
+                        node: a.text("node_name")
+                    })
+                }
+                outputs = outputs.set(ENRICH_ALERTS(), jsonValue(jsonValue(aRows).encode()))
+            }
+            sRes := getService(project, name, false)
+            if sRes.flag("ok") {
+                svc := sRes.get("service")
+                if svc.get("node_states").kind() == "array" {
+                    var nRows: Json[] = []
+                    for n in svc.rows("node_states") {
+                        nRows.push(Json { name: n.text("name"), role: n.text("role"), state: n.text("state") })
+                    }
+                    outputs = outputs.set(ENRICH_NODES(), jsonValue(jsonValue(nRows).encode()))
+                }
+                if svc.get("backups").kind() == "array" {
+                    allBackups := svc.rows("backups")
+                    startIdx := max(0, allBackups.length - 10)
+                    recent := reversed(slice(allBackups, startIdx, allBackups.length))
+                    var bRows: Json[] = []
+                    for b in recent {
+                        sz := b.num("data_size")
+                        bRows.push(Json {
+                            name: b.text("backup_name"),
+                            time: fmtStamp(b.text("backup_time")),
+                            size: sz > 0 ? "" + round(sz / 1048576) + " MB" : ""
+                        })
+                    }
+                    outputs = outputs.set(ENRICH_BACKUPS(), jsonValue(jsonValue(bRows).encode()))
+                }
+                maint := svc.get("maintenance")
+                if maint.kind() == "object" && maint.get("updates").kind() == "array" {
+                    var mRows: Json[] = []
+                    for u in maint.rows("updates") {
+                        mRows.push(Json {
+                            description: u.text("description"),
+                            deadline: fmtStamp(u.text("deadline"))
+                        })
+                    }
+                    outputs = outputs.set(ENRICH_MAINTENANCE(), jsonValue(jsonValue(mRows).encode()))
+                }
+            }
+        } else if rtId == T_CONNECTOR() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            stRes := aivenGet(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/connectors/" + enc(segs[2].asText()) + "/status", Json {})
+            if stRes.flag("ok") && stRes.get("body").get("status").present() {
+                outputs = outputs.set(ENRICH_CONNECTOR_STATUS(), jsonValue(stRes.get("body").get("status").encode()))
+            }
+        } else if rtId == T_SUBJECT() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            base := svcPath(segs[0].asText(), segs[1].asText()) + "/kafka/schema/subjects/" + enc(segs[2].asText()) + "/versions"
+            vRes := aivenGet(cfg, httpService, base, Json {})
+            if vRes.flag("ok") {
+                versions := vRes.get("body").rows("versions")
+                if versions.length > 0 {
+                    var latest = versions[0].asNum()
+                    for v in versions {
+                        if v.asNum() > latest { latest = v.asNum() }
+                    }
+                    dRes := aivenGet(cfg, httpService, base + "/" + enc("" + latest), Json {})
+                    verObj := dRes.flag("ok") ? dRes.get("body").get("version") : Json {}
+                    var payload = Json { version: latest, versions }
+                    if verObj.get("schema").kind() == "string" {
+                        payload = payload.set("schema", verObj.get("schema"))
+                    }
+                    if verObj.get("schemaType").kind() == "string" {
+                        payload = payload.set("schemaType", verObj.get("schemaType"))
+                    }
+                    outputs = outputs.set(ENRICH_SCHEMA(), jsonValue(payload.encode()))
+                }
+            }
+        } else if rtId == T_VPC() {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            vRes := aivenGet(cfg, httpService, "/project/" + enc(segs[0].asText()) + "/vpcs/" + enc(segs[1].asText()), Json {})
+            if vRes.flag("ok") && vRes.get("body").get("peering_connections").kind() == "array" {
+                var pRows: Json[] = []
+                for pc in vRes.get("body").rows("peering_connections") {
+                    pRows.push(Json {
+                        peer: pc.text("peer_cloud_account") + " / " + pc.text("peer_vpc"),
+                        state: pc.text("state"),
+                        info: pc.get("state_info").text("message")
+                    })
+                }
+                outputs = outputs.set(ENRICH_PEERINGS(), jsonValue(jsonValue(pRows).encode()))
+            }
+        } else if rtId == T_BILLING_GROUP() {
+            gRes := getBillingGroups()
+            var targetGroup = Json { billing_group_id: ext }
+            if gRes.flag("ok") {
+                for g in gRes.rows("items") {
+                    if g.text("billing_group_id") == ext {
+                        targetGroup = g
+                        break
+                    }
+                }
+            }
+            invRes := listInvoices(cfg, httpService, targetGroup)
+            if invRes.flag("ok") {
+                invs := invRes.rows("items")
+                cap := min(12, invs.length)
+                var iRows: Json[] = []
+                var i = 0
+                for i < cap {
+                    inv := invs[i]
+                    pb := inv.text("period_begin")
+                    pe := inv.text("period_end")
+                    pb10 := len(pb) >= 10 ? substring(pb, 0, 10) : pb
+                    pe10 := len(pe) >= 10 ? substring(pe, 0, 10) : pe
+                    iRows.push(Json {
+                        number: inv.text("invoice_number"),
+                        period: pb10 + " to " + pe10,
+                        state: inv.text("state"),
+                        total: trim(inv.text("total_inc_vat") + " " + inv.text("currency"))
+                    })
+                    i = i + 1
+                }
+                outputs = outputs.set(ENRICH_INVOICES(), jsonValue(jsonValue(iRows).encode()))
+            }
+            credRes := aivenGet(cfg, httpService, "/billing-group/" + enc(ext) + "/credits", Json {})
+            if credRes.flag("ok") && credRes.get("body").get("credits").kind() == "array" {
+                outputs = outputs.set(ENRICH_CREDITS(), jsonValue(jsonValue(creditRows(credRes.get("body").rows("credits"))).encode()))
+            }
+        }
+
+        return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        detail := renderAivenDetail(resource)
+        return ClientReply.Ok(withDetailMetricsCapability(detail, resourceTypes, resource.text("resourceTypeId"), METRICS_WINDOW_MS()))
+    }
+
+    renderSidebarItemFn := (resource: Json) => renderAivenSidebar(resource)
+
+    getCreateConfigFn := (typeId: string, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+        if typeId == T_PROJECT() {
+            gRes := getBillingGroups()
+            var gOpts: Json[] = []
+            if gRes.flag("ok") {
+                for g in gRes.rows("items") {
+                    gOpts.push(Json { id: g.text("billing_group_id"), label: g.text("billing_group_name") })
+                }
+            }
+            cRes := getCloudOptions("")
+            clouds := cRes.flag("ok") ? cRes.rows("items") : []
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "my-project",
+                        description: "Globally unique and cannot be renamed."
+                    },
+                    Json {
+                        key: "cloud",
+                        label: "Default cloud",
+                        kind: "select",
+                        required: false,
+                        options: clouds
+                    },
+                    Json {
+                        key: "billingGroupId",
+                        label: "Billing group",
+                        kind: "select",
+                        required: false,
+                        options: gOpts
+                    }
+                ]
+            })
+        }
+
+        if typeId == T_SERVICE() {
+            pRes := getProjects()
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            projs := pRes.rows("items")
+            project := parentResourceId != "" ? externalIdOf(parentResourceId) : (projs.length > 0 ? projs[0].text("project_name") : "")
+            pfRes := projectField(parentResourceId)
+            if !pfRes.flag("ok") { return ClientReply.Err(pfRes.text("error"), pfRes.num("status")) }
+            pfFields := pfRes.rows("fields")
+            if project == "" {
+                return ClientReply.Ok(Json { fields: pfFields })
+            }
+
+            typesRes := aivenGet(cfg, httpService, "/project/" + enc(project) + "/service-types", Json {})
+            typesBody := typesRes.flag("ok") ? typesRes.get("body") : Json {}
+            var typeOpts: Json[] = []
+            var hasPg = false
+            if typesBody.kind() == "object" {
+                for k in typesBody.keys() {
+                    if k == "errors" || k == "message" { continue }
+                    v := typesBody.get(k)
+                    if v.kind() != "object" { continue }
+                    if k == "pg" { hasPg = true }
+                    typeOpts.push(Json {
+                        id: k,
+                        label: serviceLabel(k),
+                        description: v.text("description")
+                    })
+                }
+            }
+
+            var defaultCloud = ""
+            for pr in projs {
+                if pr.text("project_name") == project {
+                    defaultCloud = pr.text("default_cloud")
+                    break
+                }
+            }
+            cRes := getCloudOptions(project)
+            clouds := cRes.flag("ok") ? cRes.rows("items") : []
+
+            var fields: Json[] = []
+            for f in pfFields { fields.push(f) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "pg-main" })
+            defaultType := hasPg ? "pg" : (typeOpts.length > 0 ? typeOpts[0].text("id") : "")
+            fields.push(Json {
+                key: "serviceType",
+                label: "Service",
+                kind: "select",
+                required: true,
+                options: typeOpts,
+                defaultValue: defaultType
+            })
+
+            cloudLabel := defaultCloud != "" ? defaultCloud : "the project's default cloud"
+            for t in typeOpts {
+                tid := t.text("id")
+                plRes := getPlanOptions(project, tid, defaultCloud)
+                if !plRes.flag("ok") { continue }
+                plans := plRes.rows("items")
+                if plans.length == 0 { continue }
+                var defPlan = plans[0].text("id")
+                for pl in plans {
+                    if testPattern("startup|hobbyist", "", pl.text("id")) {
+                        defPlan = pl.text("id")
+                        break
+                    }
+                }
+                fields.push(Json {
+                    key: "plan__" + tid,
+                    label: "Plan",
+                    kind: "select",
+                    required: false,
+                    options: plans,
+                    defaultValue: defPlan,
+                    showWhen: Json { fieldKey: "serviceType", fieldValue: tid },
+                    description: "Prices are for " + cloudLabel + "."
+                })
+            }
+
+            fields.push(Json {
+                key: "cloud",
+                label: "Cloud",
+                kind: "select",
+                required: true,
+                options: clouds,
+                defaultValue: defaultCloud
+            })
+            fields.push(Json {
+                key: "terminationProtection",
+                label: "Termination protection",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [
+                    Json { id: "false", label: "Off" },
+                    Json { id: "true", label: "On (block deletion and power off)" }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == T_USER() {
+            sfRes := serviceField(parentResourceId, ["pg", "mysql", "kafka", "valkey", "opensearch", "dragonfly", "clickhouse", "grafana"])
+            if !sfRes.flag("ok") { return ClientReply.Err(sfRes.text("error"), sfRes.num("status")) }
+            var fields: Json[] = []
+            for f in sfRes.rows("fields") { fields.push(f) }
+            fields.push(Json { key: "username", label: "Username", kind: "text", required: true })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == T_DATABASE() {
+            sfRes := serviceField(parentResourceId, ["pg", "mysql"])
+            if !sfRes.flag("ok") { return ClientReply.Err(sfRes.text("error"), sfRes.num("status")) }
+            var fields: Json[] = []
+            for f in sfRes.rows("fields") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Database name", kind: "text", required: true })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == T_POOL() {
+            sfRes := serviceField(parentResourceId, ["pg"])
+            if !sfRes.flag("ok") { return ClientReply.Err(sfRes.text("error"), sfRes.num("status")) }
+            var dbOpts: Json[] = []
+            var userOpts: Json[] = []
+            if parentResourceId != "" {
+                p := splitParts(externalIdOf(parentResourceId), 2)
+                if p.flag("ok") {
+                    segs := p.rows("parts")
+                    sRes := getService(segs[0].asText(), segs[1].asText(), false)
+                    if sRes.flag("ok") {
+                        svc := sRes.get("service")
+                        for d in svc.rows("databases") {
+                            ds := d.asText()
+                            dbOpts.push(Json { id: ds, label: ds })
+                        }
+                        for u in svc.rows("users") {
+                            un := u.text("username")
+                            userOpts.push(Json { id: un, label: un })
+                        }
+                    }
+                }
+            }
+            var fields: Json[] = []
+            for f in sfRes.rows("fields") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Pool name", kind: "text", required: true })
+            if dbOpts.length > 0 {
+                fields.push(Json { key: "database", label: "Database", kind: "select", required: true, options: dbOpts, defaultValue: "defaultdb" })
+            } else {
+                fields.push(Json { key: "database", label: "Database", kind: "text", required: true, defaultValue: "defaultdb" })
+            }
+            if userOpts.length > 0 {
+                fields.push(Json { key: "username", label: "User", kind: "select", required: false, options: userOpts })
+            } else {
+                fields.push(Json { key: "username", label: "User", kind: "text", required: false, placeholder: "avnadmin" })
+            }
+            fields.push(Json {
+                key: "poolMode",
+                label: "Pool mode",
+                kind: "select",
+                required: false,
+                defaultValue: "transaction",
+                options: [
+                    Json { id: "transaction", label: "transaction" },
+                    Json { id: "session", label: "session" },
+                    Json { id: "statement", label: "statement" }
+                ]
+            })
+            fields.push(Json { key: "poolSize", label: "Pool size", kind: "number", required: false, defaultValue: "10", minValue: 1 })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == T_TOPIC() {
+            sfRes := serviceField(parentResourceId, ["kafka"])
+            if !sfRes.flag("ok") { return ClientReply.Err(sfRes.text("error"), sfRes.num("status")) }
+            var fields: Json[] = []
+            for f in sfRes.rows("fields") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Topic name", kind: "text", required: true })
+            fields.push(Json { key: "partitions", label: "Partitions", kind: "number", required: true, defaultValue: "3", minValue: 1 })
+            fields.push(Json { key: "replication", label: "Replication", kind: "number", required: true, defaultValue: "3", minValue: 2 })
+            fields.push(Json { key: "retentionHours", label: "Retention (hours, -1 for forever)", kind: "number", required: false, defaultValue: "168" })
+            fields.push(Json {
+                key: "cleanupPolicy",
+                label: "Cleanup policy",
+                kind: "select",
+                required: false,
+                defaultValue: "delete",
+                options: [
+                    Json { id: "delete", label: "Delete old segments" },
+                    Json { id: "compact", label: "Compact (keep latest per key)" },
+                    Json { id: "compact,delete", label: "Compact and delete" }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == T_ACL() {
+            var userNames: string[] = []
+            var topicNames: string[] = []
+            if parentResourceId != "" {
+                p := splitParts(externalIdOf(parentResourceId), 2)
+                if p.flag("ok") {
+                    segs := p.rows("parts")
+                    proj := segs[0].asText()
+                    sName := segs[1].asText()
+                    sRes := getService(proj, sName, false)
+                    if sRes.flag("ok") {
+                        for u in sRes.get("service").rows("users") {
+                            userNames.push(u.text("username"))
+                        }
+                    }
+                    tRes := aivenGet(cfg, httpService, svcPath(proj, sName) + "/topic", Json {})
+                    if tRes.flag("ok") {
+                        for t in tRes.get("body").rows("topics") {
+                            if topicNames.length < 20 {
+                                topicNames.push(t.text("topic_name"))
+                            }
+                        }
+                    }
+                }
+            }
+            sfRes := serviceField(parentResourceId, ["kafka"])
+            if !sfRes.flag("ok") { return ClientReply.Err(sfRes.text("error"), sfRes.num("status")) }
+            var fields: Json[] = []
+            for f in sfRes.rows("fields") { fields.push(f) }
+            fields.push(Json {
+                key: "username",
+                label: "User (or pattern)",
+                kind: "text",
+                required: true,
+                description: userNames.length > 0
+                    ? "Users: " + join(userNames, ", ") + ". Wildcards like app-* are allowed."
+                    : "Wildcards like app-* are allowed."
+            })
+            fields.push(Json {
+                key: "topic",
+                label: "Topic (or pattern)",
+                kind: "text",
+                required: true,
+                description: topicNames.length > 0
+                    ? "Topics: " + join(topicNames, ", ") + ". Wildcards are allowed."
+                    : "Wildcards are allowed."
+            })
+            fields.push(Json {
+                key: "permission",
+                label: "Permission",
+                kind: "select",
+                required: true,
+                defaultValue: "read",
+                options: [
+                    Json { id: "read", label: "read" },
+                    Json { id: "write", label: "write" },
+                    Json { id: "readwrite", label: "readwrite" },
+                    Json { id: "admin", label: "admin" }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == T_CONNECTOR() {
+            var available: Json[] = []
+            if parentResourceId != "" {
+                p := splitParts(externalIdOf(parentResourceId), 2)
+                if p.flag("ok") {
+                    segs := p.rows("parts")
+                    aRes := aivenGet(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/available-connectors", Json {})
+                    if aRes.flag("ok") {
+                        for pl in aRes.get("body").rows("plugins") {
+                            cls := pl.text("class")
+                            title := pl.text("title") != "" ? pl.text("title") : cls
+                            available.push(Json { id: cls, label: title, description: pl.text("type") })
+                        }
+                    }
+                }
+            }
+            sfRes := serviceField(parentResourceId, ["kafka", "kafka_connect"])
+            if !sfRes.flag("ok") { return ClientReply.Err(sfRes.text("error"), sfRes.num("status")) }
+            var fields: Json[] = []
+            for f in sfRes.rows("fields") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Connector name", kind: "text", required: true })
+            if available.length > 0 {
+                fields.push(Json { key: "connectorClass", label: "Connector", kind: "select", required: true, options: available })
+            } else {
+                fields.push(Json {
+                    key: "connectorClass",
+                    label: "Connector class",
+                    kind: "text",
+                    required: true,
+                    placeholder: "io.debezium.connector.postgresql.PostgresConnector"
+                })
+            }
+            fields.push(Json {
+                key: "config",
+                label: "Configuration (JSON)",
+                kind: "code",
+                codeLanguage: "json",
+                required: false,
+                defaultValue: "{\n}",
+                description: "Everything except name and connector.class, which are filled in for you."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == T_SUBJECT() {
+            sfRes := serviceField(parentResourceId, ["kafka"])
+            if !sfRes.flag("ok") { return ClientReply.Err(sfRes.text("error"), sfRes.num("status")) }
+            var fields: Json[] = []
+            for f in sfRes.rows("fields") { fields.push(f) }
+            fields.push(Json { key: "name", label: "Subject", kind: "text", required: true, placeholder: "orders-value" })
+            fields.push(Json {
+                key: "schemaType",
+                label: "Type",
+                kind: "select",
+                required: true,
+                defaultValue: "AVRO",
+                options: [
+                    Json { id: "AVRO", label: "Avro" },
+                    Json { id: "JSON", label: "JSON Schema" },
+                    Json { id: "PROTOBUF", label: "Protobuf" }
+                ]
+            })
+            fields.push(Json { key: "schema", label: "Schema", kind: "code", codeLanguage: "json", required: true })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == T_INTEGRATION() {
+            pfRes := projectField(parentResourceId)
+            if !pfRes.flag("ok") { return ClientReply.Err(pfRes.text("error"), pfRes.num("status")) }
+            sRes := getServices()
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            var project = ""
+            if parentResourceId != "" {
+                project = externalIdOf(parentResourceId)
+            } else {
+                pRes := getProjects()
+                if pRes.flag("ok") && pRes.rows("items").length > 0 {
+                    project = pRes.rows("items")[0].text("project_name")
+                }
+            }
+            var svcOpts: Json[] = []
+            for row in sRes.rows("items") {
+                proj := row.text("project")
+                if parentResourceId != "" && proj != externalIdOf(parentResourceId) { continue }
+                svc := row.get("svc")
+                sName := svc.text("service_name")
+                svcOpts.push(Json {
+                    id: sName,
+                    label: sName,
+                    description: svc.text("service_type") + " · " + proj
+                })
+            }
+            var fields: Json[] = []
+            for f in pfRes.rows("fields") { fields.push(f) }
+            fields.push(Json {
+                key: "integrationType",
+                label: "Type",
+                kind: "select",
+                required: true,
+                options: getIntegrationTypeOptions(project)
+            })
+            fields.push(Json { key: "source", label: "Source service", kind: "select", required: true, options: svcOpts })
+            fields.push(Json { key: "destination", label: "Destination service", kind: "select", required: true, options: svcOpts })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == T_VPC() {
+            project := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+            pfRes := projectField(parentResourceId)
+            if !pfRes.flag("ok") { return ClientReply.Err(pfRes.text("error"), pfRes.num("status")) }
+            cRes := getCloudOptions(project)
+            clouds := cRes.flag("ok") ? cRes.rows("items") : []
+            var fields: Json[] = []
+            for f in pfRes.rows("fields") { fields.push(f) }
+            fields.push(Json { key: "cloud", label: "Cloud", kind: "select", required: true, options: clouds })
+            fields.push(Json {
+                key: "networkCidr",
+                label: "Network CIDR",
+                kind: "text",
+                required: true,
+                defaultValue: "10.10.0.0/24",
+                description: "Must not overlap the networks you will peer with."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == T_PEERING() {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                vRes := getVpcs()
+                if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+                var vOpts: Json[] = []
+                for row in vRes.rows("items") {
+                    proj := row.text("project")
+                    vpc := row.get("vpc")
+                    vOpts.push(Json {
+                        id: proj + "/" + vpc.text("project_vpc_id"),
+                        label: vpc.text("cloud_name") + " " + vpc.text("network_cidr"),
+                        description: proj
+                    })
+                }
+                fields.push(Json { key: "vpc", label: "Project VPC", kind: "select", required: true, options: vOpts })
+            }
+            fields.push(Json {
+                key: "peerCloudAccount",
+                label: "Peer account",
+                kind: "text",
+                required: true,
+                description: "AWS account ID, Google Cloud project ID, Azure subscription ID, or upcloud."
+            })
+            fields.push(Json {
+                key: "peerVpc",
+                label: "Peer network",
+                kind: "text",
+                required: true,
+                description: "AWS VPC ID, Google network name, Azure VNet name or UpCloud network ID."
+            })
+            fields.push(Json { key: "peerRegion", label: "Peer region (AWS, if different)", kind: "text", required: false })
+            fields.push(Json { key: "peerResourceGroup", label: "Resource group (Azure)", kind: "text", required: false })
+            fields.push(Json { key: "cidrs", label: "Extra routed CIDRs", kind: "string-list", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        return ClientReply.Err("Aiven plugin: creating \"" + typeId + "\" is not supported", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+        invalidate()
+
+        done := (t: string, ext: string) => {
+            r := getResourceInternal(t, accountId + ":" + t + ":" + ext, accountId)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(r.get("resource"))
+        }
+
+        if typeId == T_PROJECT() {
+            name := trim(fields.text("name"))
+            if name == "" { return ClientReply.Err("Give the project a name.", 0) }
+            var body = Json { project: name }
+            if fields.text("cloud") != "" { body = body.set("cloud", jsonValue(fields.text("cloud"))) }
+            if fields.text("billingGroupId") != "" { body = body.set("billing_group_id", jsonValue(fields.text("billingGroupId"))) }
+            res := aivenPost(cfg, httpService, "/project", body)
+            if res.flag("ok") {
+                proj := res.get("body").get("project")
+                return ClientReply.Ok(mapProject(accountId, proj.kind() == "object" ? proj : Json { project_name: name }))
+            }
+            if !isRemovedStatus(res.num("status")) {
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            bgId := fields.text("billingGroupId")
+            if bgId == "" { return ClientReply.Err("Pick a billing group.", 0) }
+            gRes := getBillingGroups()
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            var group = jsonValue(null)
+            for g in gRes.rows("items") {
+                if g.text("billing_group_id") == bgId {
+                    group = g
+                    break
+                }
+            }
+            if !group.present() { return ClientReply.Err(res.text("error"), res.num("status")) }
+            orgRes := organizationOf(cfg, httpService, group)
+            if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), orgRes.num("status")) }
+            org := orgRes.text("organizationId")
+            if org == "" { return ClientReply.Err(res.text("error"), res.num("status")) }
+            pRes := aivenPost(cfg, httpService, "/organization/" + enc(org) + "/projects", Json {
+                project_id: name,
+                billing_group_id: bgId,
+                tags: Json {}
+            })
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(mapProject(accountId, Json {
+                project_name: name,
+                organization_id: org,
+                billing_group_id: bgId
+            }))
+        }
+
+        if typeId == T_SERVICE() {
+            pr := projectOf(fields, parentResourceId)
+            if !pr.flag("ok") { return ClientReply.Err(pr.text("error"), 0) }
+            project := pr.text("project")
+            svcType := fields.text("serviceType")
+            plan := fields.text("plan__" + svcType) != "" ? fields.text("plan__" + svcType) : fields.text("plan")
+            if svcType == "" || plan == "" { return ClientReply.Err("Pick a service type and plan.", 0) }
+            var body = Json {
+                service_name: fields.text("name"),
+                service_type: svcType,
+                plan
+            }
+            if fields.text("cloud") != "" { body = body.set("cloud", jsonValue(fields.text("cloud"))) }
+            tp := parseOptBool(fields.text("terminationProtection"))
+            if tp.kind() == "boolean" && tp.asBool() { body = body.set("termination_protection", jsonValue(true)) }
+            res := aivenPost(cfg, httpService, "/project/" + enc(project) + "/service", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            svc := res.get("body").get("service")
+            fallbackSvc := Json { service_name: fields.text("name"), service_type: svcType, plan }
+            return ClientReply.Ok(mapService(accountId, project, svc.kind() == "object" ? svc : fallbackSvc))
+        }
+
+        if typeId == T_USER() {
+            sr := serviceOf(fields, parentResourceId)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), 0) }
+            segs := sr.rows("parts")
+            project := segs[0].asText()
+            service := segs[1].asText()
+            res := aivenPost(cfg, httpService, svcPath(project, service) + "/user", Json { username: fields.text("username") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return done(T_USER(), project + "/" + service + "/" + fields.text("username"))
+        }
+
+        if typeId == T_DATABASE() {
+            sr := serviceOf(fields, parentResourceId)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), 0) }
+            segs := sr.rows("parts")
+            project := segs[0].asText()
+            service := segs[1].asText()
+            res := aivenPost(cfg, httpService, svcPath(project, service) + "/db", Json { database: fields.text("name") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return done(T_DATABASE(), project + "/" + service + "/" + fields.text("name"))
+        }
+
+        if typeId == T_POOL() {
+            sr := serviceOf(fields, parentResourceId)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), 0) }
+            segs := sr.rows("parts")
+            project := segs[0].asText()
+            service := segs[1].asText()
+            var body = Json {
+                pool_name: fields.text("name"),
+                database: fields.text("database")
+            }
+            if fields.text("username") != "" { body = body.set("username", jsonValue(fields.text("username"))) }
+            if fields.text("poolMode") != "" { body = body.set("pool_mode", jsonValue(fields.text("poolMode"))) }
+            ps := parseOptNum(fields.text("poolSize"))
+            if ps.kind() == "number" { body = body.set("pool_size", ps) }
+            res := aivenPost(cfg, httpService, svcPath(project, service) + "/connection_pool", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return done(T_POOL(), project + "/" + service + "/" + fields.text("name"))
+        }
+
+        if typeId == T_TOPIC() {
+            sr := serviceOf(fields, parentResourceId)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), 0) }
+            segs := sr.rows("parts")
+            project := segs[0].asText()
+            service := segs[1].asText()
+            pVal := parseOptNum(fields.text("partitions"))
+            rVal := parseOptNum(fields.text("replication"))
+            partitions := pVal.kind() == "number" ? pVal.asNum() : 3
+            replication := rVal.kind() == "number" ? rVal.asNum() : 3
+            var topicCfg = Json {}
+            if fields.text("cleanupPolicy") != "" {
+                topicCfg = topicCfg.set("cleanup_policy", jsonValue(fields.text("cleanupPolicy")))
+            }
+            hours := parseOptNum(fields.text("retentionHours"))
+            if hours.kind() == "number" {
+                h := hours.asNum()
+                topicCfg = topicCfg.set("retention_ms", jsonValue(h < 0 ? -1 : h * 3600000))
+            }
+            res := aivenPost(cfg, httpService, svcPath(project, service) + "/topic", Json {
+                topic_name: fields.text("name"),
+                partitions,
+                replication,
+                config: topicCfg
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapTopic(accountId, project, service, Json {
+                topic_name: fields.text("name"),
+                partitions,
+                replication,
+                state: "CONFIGURING"
+            }))
+        }
+
+        if typeId == T_ACL() {
+            sr := serviceOf(fields, parentResourceId)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), 0) }
+            segs := sr.rows("parts")
+            project := segs[0].asText()
+            service := segs[1].asText()
+            perm := fields.text("permission") != "" ? fields.text("permission") : "read"
+            res := aivenPost(cfg, httpService, svcPath(project, service) + "/acl", Json {
+                username: fields.text("username"),
+                topic: fields.text("topic"),
+                permission: perm
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            for a in res.get("body").rows("acl") {
+                if a.text("username") == fields.text("username") &&
+                    a.text("topic") == fields.text("topic") &&
+                    a.text("permission") == fields.text("permission") &&
+                    a.text("id") != "" {
+                    return ClientReply.Ok(mapAcl(accountId, project, service, a))
+                }
+            }
+            return ClientReply.Err("Aiven did not return the new ACL entry.", 0)
+        }
+
+        if typeId == T_CONNECTOR() {
+            sr := serviceOf(fields, parentResourceId)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), 0) }
+            segs := sr.rows("parts")
+            project := segs[0].asText()
+            service := segs[1].asText()
+            var body = Json {}
+            rawCfg := trim(fields.text("config"))
+            if rawCfg != "" {
+                parsed := readJson(rawCfg)
+                if parsed.kind() != "object" {
+                    return ClientReply.Err("The configuration is not valid JSON.", 0)
+                }
+                for k in parsed.keys() {
+                    body = body.set(k, jsonValue(parsed.get(k).asText()))
+                }
+            }
+            body = body.set("name", jsonValue(fields.text("name")))
+            body = body.set("connector.class", jsonValue(fields.text("connectorClass")))
+            res := aivenPost(cfg, httpService, svcPath(project, service) + "/connectors", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return done(T_CONNECTOR(), project + "/" + service + "/" + fields.text("name"))
+        }
+
+        if typeId == T_SUBJECT() {
+            sr := serviceOf(fields, parentResourceId)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), 0) }
+            segs := sr.rows("parts")
+            project := segs[0].asText()
+            service := segs[1].asText()
+            subj := fields.text("name")
+            sType := fields.text("schemaType") != "" ? fields.text("schemaType") : "AVRO"
+            res := aivenPost(
+                cfg,
+                httpService,
+                svcPath(project, service) + "/kafka/schema/subjects/" + enc(subj) + "/versions",
+                Json { schema: fields.text("schema"), schemaType: sType }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapSubject(accountId, project, service, subj))
+        }
+
+        if typeId == T_INTEGRATION() {
+            pr := projectOf(fields, parentResourceId)
+            if !pr.flag("ok") { return ClientReply.Err(pr.text("error"), 0) }
+            project := pr.text("project")
+            res := aivenPost(cfg, httpService, "/project/" + enc(project) + "/integration", Json {
+                integration_type: fields.text("integrationType"),
+                source_service: fields.text("source"),
+                dest_service: fields.text("destination")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            integ := res.get("body").get("service_integration")
+            return ClientReply.Ok(mapIntegration(accountId, project, integ.kind() == "object" ? integ : Json {}))
+        }
+
+        if typeId == T_VPC() {
+            pr := projectOf(fields, parentResourceId)
+            if !pr.flag("ok") { return ClientReply.Err(pr.text("error"), 0) }
+            project := pr.text("project")
+            res := aivenPost(cfg, httpService, "/project/" + enc(project) + "/vpcs", Json {
+                cloud_name: fields.text("cloud"),
+                network_cidr: fields.text("networkCidr"),
+                peering_connections: []
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapVpc(accountId, project, res.get("body")))
+        }
+
+        if typeId == T_PEERING() {
+            rawVpc := fields.text("vpc") != "" ? fields.text("vpc") : (parentResourceId != "" ? externalIdOf(parentResourceId) : "")
+            p := splitParts(rawVpc, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            project := segs[0].asText()
+            vpcId := segs[1].asText()
+            var body = Json {
+                peer_cloud_account: fields.text("peerCloudAccount"),
+                peer_vpc: fields.text("peerVpc")
+            }
+            if fields.text("peerRegion") != "" { body = body.set("peer_region", jsonValue(fields.text("peerRegion"))) }
+            if fields.text("peerResourceGroup") != "" { body = body.set("peer_resource_group", jsonValue(fields.text("peerResourceGroup"))) }
+            cidrs := parseList(fields.text("cidrs"))
+            if cidrs.length > 0 { body = body.set("user_peer_network_cidrs", jsonValue(cidrs)) }
+            res := aivenPost(cfg, httpService, "/project/" + enc(project) + "/vpcs/" + enc(vpcId) + "/peering-connections", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            respBody := res.get("body").kind() == "object" ? res.get("body") : Json {}
+            merged := respBody
+                .set("peer_cloud_account", jsonValue(fields.text("peerCloudAccount")))
+                .set("peer_vpc", jsonValue(fields.text("peerVpc")))
+            return ClientReply.Ok(mapPeering(accountId, project, vpcId, merged))
+        }
+
+        return ClientReply.Err("Aiven plugin: creating \"" + typeId + "\" is not supported", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        ext := externalIdOf(resourceId)
+        invalidate()
+
+        if typeId == T_PROJECT() {
+            if fields.get("techEmails").exists() {
+                var emails: Json[] = []
+                for e in parseList(fields.text("techEmails")) {
+                    emails.push(Json { email: e })
+                }
+                body := Json { tech_emails: emails }
+                res := aivenPut(cfg, httpService, "/project/" + enc(ext), body)
+                if !res.flag("ok") {
+                    if !isRemovedStatus(res.num("status")) { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    pRes := patchProject(ext, body, res)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+            }
+        } else if typeId == T_SERVICE() {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            project := segs[0].asText()
+            name := segs[1].asText()
+            var body = Json {}
+            if fields.get("terminationProtection").exists() {
+                tp := parseOptBool(fields.text("terminationProtection"))
+                if tp.kind() == "boolean" { body = body.set("termination_protection", tp) }
+            }
+            disk := parseOptNum(fields.text("diskSpaceMb"))
+            if disk.kind() == "number" { body = body.set("disk_space_mb", disk) }
+            dow := fields.text("maintenanceDow")
+            mTime := fields.text("maintenanceTime")
+            if dow != "" || mTime != "" {
+                if dow != "" && !isMaintenanceDay(dow) {
+                    return ClientReply.Err("Pick a weekday for maintenance.", 0)
+                }
+                if mTime != "" && !testPattern("^\\d{2}:\\d{2}(:\\d{2})?$", "", mTime) {
+                    return ClientReply.Err("Maintenance time is HH:MM:SS in UTC.", 0)
+                }
+                var maint = Json {}
+                if dow != "" { maint = maint.set("dow", jsonValue(dow)) }
+                if mTime != "" {
+                    normTime := len(mTime) == 5 ? mTime + ":00" : mTime
+                    maint = maint.set("time", jsonValue(normTime))
+                }
+                body = body.set("maintenance", maint)
+            }
+            if body.keys().length > 0 {
+                res := aivenPut(cfg, httpService, svcPath(project, name), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+        } else if typeId == T_POOL() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            var body = Json {}
+            if fields.text("database") != "" { body = body.set("database", jsonValue(fields.text("database"))) }
+            if fields.get("username").exists() { body = body.set("username", jsonValue(fields.text("username"))) }
+            if fields.text("poolMode") != "" { body = body.set("pool_mode", jsonValue(fields.text("poolMode"))) }
+            ps := parseOptNum(fields.text("poolSize"))
+            if ps.kind() == "number" { body = body.set("pool_size", ps) }
+            if body.keys().length > 0 {
+                res := aivenPut(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/connection_pool/" + enc(segs[2].asText()), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+        } else if typeId == T_TOPIC() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            var body = Json {}
+            var tCfg = Json {}
+            partsNum := parseOptNum(fields.text("partitions"))
+            if partsNum.kind() == "number" { body = body.set("partitions", partsNum) }
+            repNum := parseOptNum(fields.text("replication"))
+            if repNum.kind() == "number" { body = body.set("replication", repNum) }
+            if fields.get("description").exists() { body = body.set("topic_description", jsonValue(fields.text("description"))) }
+            hours := parseOptNum(fields.text("retentionHours"))
+            if hours.kind() == "number" {
+                h := hours.asNum()
+                tCfg = tCfg.set("retention_ms", jsonValue(h < 0 ? -1 : h * 3600000))
+            }
+            minIsr := parseOptNum(fields.text("minInsyncReplicas"))
+            if minIsr.kind() == "number" { tCfg = tCfg.set("min_insync_replicas", minIsr) }
+            if fields.text("cleanupPolicy") != "" { tCfg = tCfg.set("cleanup_policy", jsonValue(fields.text("cleanupPolicy"))) }
+            if tCfg.keys().length > 0 { body = body.set("config", tCfg) }
+            if body.keys().length > 0 {
+                res := aivenPut(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/topic/" + enc(segs[2].asText()), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+        } else {
+            return ClientReply.Err("Aiven plugin: updating \"" + typeId + "\" is not supported", 0)
+        }
+
+        invalidate()
+        r := getResourceInternal(typeId, resourceId, accountId)
+        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        return ClientReply.Ok(r.get("resource"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        ext := externalIdOf(resourceId)
+        invalidate()
+
+        if typeId == T_PROJECT() {
+            res := aivenDelete(cfg, httpService, "/project/" + enc(ext))
+            if res.flag("ok") { return ClientReply.Void }
+            if !isRemovedStatus(res.num("status")) { return ClientReply.Err(res.text("error"), res.num("status")) }
+            row := getProjectRow(ext)
+            org := row.kind() == "object" ? row.text("organization_id") : ""
+            if org == "" { return ClientReply.Err(res.text("error"), res.num("status")) }
+            dRes := aivenDelete(cfg, httpService, "/organization/" + enc(org) + "/project/" + enc(ext))
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == T_SERVICE() {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            res := aivenDelete(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == T_USER() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            res := aivenDelete(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/user/" + enc(segs[2].asText()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == T_DATABASE() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            res := aivenDelete(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/db/" + enc(segs[2].asText()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == T_POOL() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            res := aivenDelete(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/connection_pool/" + enc(segs[2].asText()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == T_TOPIC() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            res := aivenDelete(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/topic/" + enc(segs[2].asText()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == T_ACL() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            res := aivenDelete(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/acl/" + enc(segs[2].asText()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == T_CONNECTOR() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            res := aivenDelete(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/connectors/" + enc(segs[2].asText()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == T_SUBJECT() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            res := aivenDelete(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/kafka/schema/subjects/" + enc(segs[2].asText()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == T_INTEGRATION() {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            res := aivenDelete(cfg, httpService, "/project/" + enc(segs[0].asText()) + "/integration/" + enc(segs[1].asText()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == T_VPC() {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            res := aivenDelete(cfg, httpService, "/project/" + enc(segs[0].asText()) + "/vpcs/" + enc(segs[1].asText()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == T_PEERING() {
+            segs := split(ext, "/")
+            proj := segs.length > 0 ? segs[0] : ""
+            vpc := segs.length > 1 ? segs[1] : ""
+            acct := segs.length > 2 ? segs[2] : ""
+            peerVpc := segs.length > 3 ? segs[3] : ""
+            extra := segs.length > 4 ? segs[4] : ""
+            peerAcct := "/project/" + enc(proj) + "/vpcs/" + enc(vpc) + "/peering-connections/peer-accounts/" + enc(acct)
+            var delPath = peerAcct + "/peer-vpcs/" + enc(peerVpc)
+            if startsWith(extra, "rg:") {
+                rg := substring(extra, 3, len(extra))
+                delPath = peerAcct + "/peer-resource-groups/" + enc(rg) + "/peer-vpcs/" + enc(peerVpc)
+            } else if startsWith(extra, "region:") {
+                reg := substring(extra, 7, len(extra))
+                delPath = delPath + "/peer-regions/" + enc(reg)
+            }
+            res := aivenDelete(cfg, httpService, delPath)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("Aiven plugin: deleting \"" + typeId + "\" is not supported", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+        invalidate()
+
+        if typeId == T_SERVICE() {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            path := svcPath(segs[0].asText(), segs[1].asText())
+            if actionId == "power-on" || actionId == "power-off" {
+                res := aivenPut(cfg, httpService, path, Json { powered: actionId == "power-on" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "start-maintenance" {
+                res := aivenPut(cfg, httpService, path + "/maintenance/start", jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == T_USER() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            if actionId == "acknowledge-renewal" {
+                res := aivenPut(
+                    cfg,
+                    httpService,
+                    svcPath(segs[0].asText(), segs[1].asText()) + "/user/" + enc(segs[2].asText()),
+                    Json { operation: "acknowledge-renewal" }
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == T_CONNECTOR() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            base := svcPath(segs[0].asText(), segs[1].asText()) + "/connectors/" + enc(segs[2].asText())
+            if actionId == "pause" || actionId == "resume" || actionId == "restart" {
+                res := aivenPost(cfg, httpService, base + "/" + actionId, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            m := findMatches("^restart-task:(\\d+)$", "", actionId).list()
+            if m.length > 0 {
+                taskId := m[0].list()[1].asText()
+                res := aivenPost(cfg, httpService, base + "/tasks/" + enc(taskId) + "/restart", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == T_PEERING() && actionId == "refresh-peerings" {
+            segs := split(ext, "/")
+            proj := segs.length > 0 ? segs[0] : ""
+            vpcId := segs.length > 1 ? segs[1] : ""
+            res := aivenPost(cfg, httpService, "/project/" + enc(proj) + "/vpcs/" + enc(vpcId) + "/peering-connections/refresh", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Aiven plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        ext := externalIdOf(resourceId)
+        rangeMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" && timeRange.get("startMs").kind() == "number"
+            ? timeRange.num("endMs") - timeRange.num("startMs")
+            : METRICS_WINDOW_MS()
+        period := metricsPeriod(rangeMs)
+
+        if typeId == T_SERVICE() {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            res := aivenPost(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/metrics", Json { period })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(chartsToSeries(res.get("body").get("metrics"))))
+        }
+        if typeId == T_TOPIC() {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            res := aivenPost(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/metrics", Json {
+                period,
+                kafka_topic_name: segs[2].asText()
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(chartsToSeries(res.get("body").get("metrics"))))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        ext := externalIdOf(resourceId)
+        rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+        limit := min(max(rawTail, 1), 500)
+
+        if typeId == T_PROJECT() {
+            res := aivenGet(cfg, httpService, "/project/" + enc(ext) + "/events", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            events := res.get("body").rows("events")
+            limited := reversed(slice(events, 0, min(limit, events.length)))
+            var lines: string[] = []
+            for e in limited {
+                svcPart := e.text("service_name") != "" ? "[" + e.text("service_name") + "] " : ""
+                lines.push(fmtStamp(e.text("time")) + "  " + e.text("actor") + "  " + svcPart + e.text("event_desc") + "\n")
+            }
+            text := lines.length > 0 ? join(lines, "") : "No events.\n"
+            return ClientReply.Ok(Json {
+                text,
+                containers: ["Event log"],
+                activeContainer: "Event log"
+            })
+        }
+
+        if typeId == T_SERVICE() {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            severities := ["All", "Warnings and errors", "Errors"]
+            reqCont := params.text("container")
+            active := includes(severities, reqCont) ? reqCont : "All"
+            var body = Json { limit, sort_order: "desc" }
+            if active == "Errors" {
+                body = body.set("severity", jsonValue("err"))
+            } else if active == "Warnings and errors" {
+                body = body.set("severity", jsonValue("warning"))
+            }
+            res := aivenPost(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/logs", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            logs := reversed(res.get("body").rows("logs"))
+            var lines: string[] = []
+            for l in logs {
+                unitPart := l.text("unit") != "" ? l.text("unit") + ": " : ""
+                lines.push(fmtStamp(l.text("time")) + "  " + unitPart + l.text("msg") + "\n")
+            }
+            text := lines.length > 0 ? join(lines, "") : "No log entries.\n"
+            return ClientReply.Ok(Json {
+                text,
+                containers: severities,
+                activeContainer: active
+            })
+        }
+
+        return ClientReply.Err("Aiven plugin: logs are available for projects (event log) and services.", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        r := getResourceInternal(typeId, resourceId, accountId)
+        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        f := r.get("resource").get("fields")
+        if typeId == T_SERVICE() {
+            state := f.text("state")
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    label: "State",
+                    value: state,
+                    variant: state == "RUNNING" ? "status-healthy" : "status-degraded"
+                },
+                Json { label: "Plan", value: f.text("plan") },
+                Json { label: "Cloud", value: f.text("cloud") },
+                Json { label: "Nodes", value: f.text("nodeCount") }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([
+            Json { label: "State", value: f.text("state") }
+        ]))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        rangeObj := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        res := fetchAivenCostData(cfg, httpService, rangeObj)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        gRes := getBillingGroups()
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        var out: Json[] = []
+        nowMs := now()
+        for g in gRes.rows("items") {
+            bgId := g.text("billing_group_id")
+            if bgId == "" { continue }
+            cRes := aivenGet(cfg, httpService, "/billing-group/" + enc(bgId) + "/credits", Json {})
+            if !cRes.flag("ok") {
+                if cRes.num("status") == 403 { continue }
+                return ClientReply.Err(cRes.text("error"), cRes.num("status"))
+            }
+            bgLabel := g.text("billing_group_name") != "" ? g.text("billing_group_name") : bgId
+            currency := toUpper(g.text("billing_currency") != "" ? g.text("billing_currency") : "USD")
+            for c in cRes.get("body").rows("credits") {
+                rem := parseOptNum(c.text("remaining_value"))
+                if rem.kind() != "number" { continue }
+                exp := c.text("expire_time")
+                if exp != "" {
+                    expMs := isoMillis(exp)
+                    if finite(expMs) && expMs < nowMs { continue }
+                }
+                cName := c.text("code") != "" ? c.text("code") : (c.text("type") != "" ? c.text("type") : "credit")
+                var item = Json {
+                    key: bgId + "/" + cName,
+                    label: bgLabel + ": " + cName,
+                    remaining: rem.asNum(),
+                    currency
+                }
+                granted := parseOptNum(c.text("value"))
+                if granted.kind() == "number" { item = item.set("granted", granted) }
+                if exp != "" { item = item.set("expiresAt", jsonValue(exp)) }
+                out.push(item)
+            }
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 ? args[4] : jsonValue([])
+        form := decodePromptArgs(rawArgs)
+        ext := externalIdOf(resourceId)
+        invalidate()
+        key := typeId + ":" + command
+
+        if key == T_PROJECT() + ":set-cloud" {
+            res := aivenPut(cfg, httpService, "/project/" + enc(ext), Json { cloud: form.text("cloud") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Default cloud saved." })
+        }
+        if key == T_PROJECT() + ":set-billing-group" {
+            bgId := form.text("billingGroupId")
+            if bgId == "" { return ClientReply.Err("Pick a billing group.", 0) }
+            res := aivenPost(cfg, httpService, "/billing-group/" + enc(bgId) + "/project-assign/" + enc(ext), Json {})
+            if !res.flag("ok") {
+                if !isRemovedStatus(res.num("status")) { return ClientReply.Err(res.text("error"), res.num("status")) }
+                pRes := patchProject(ext, Json { billing_group_id: bgId }, res)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            return ClientReply.Ok(Json { ok: true, message: "Project moved." })
+        }
+        if key == T_PROJECT() + ":claim-credit" {
+            code := form.text("code")
+            res := aivenPost(cfg, httpService, "/project/" + enc(ext) + "/credits", Json { code })
+            if !res.flag("ok") {
+                if !isRemovedStatus(res.num("status")) { return ClientReply.Err(res.text("error"), res.num("status")) }
+                row := getProjectRow(ext)
+                bgId := row.kind() == "object" ? row.text("billing_group_id") : ""
+                if bgId == "" { return ClientReply.Err(res.text("error"), res.num("status")) }
+                bRes := aivenPost(cfg, httpService, "/billing-group/" + enc(bgId) + "/credits", Json { code })
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+            }
+            return ClientReply.Ok(Json { ok: true, message: "Credit claimed." })
+        }
+        if key == T_BILLING_GROUP() + ":claim-credit" {
+            res := aivenPost(cfg, httpService, "/billing-group/" + enc(ext) + "/credits", Json { code: form.text("code") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Credit claimed." })
+        }
+        if key == T_SERVICE() + ":set-tags" {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            parsed := parseTags(form.text("tags"))
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            res := aivenPut(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/tags", Json { tags: parsed.get("tags") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Tags saved." })
+        }
+        if key == T_SERVICE() + ":change-plan" || key == T_SERVICE() + ":move-cloud" {
+            p := splitParts(ext, 2)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            isPlan := command == "change-plan"
+            val := isPlan ? form.text("plan") : form.text("cloud")
+            if val == "" { return ClientReply.Err("Pick a value.", 0) }
+            body := isPlan ? Json { plan: val } : Json { cloud: val }
+            res := aivenPut(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json {
+                ok: true,
+                message: isPlan ? "Plan change started." : "Migration started."
+            })
+        }
+        if key == T_USER() + ":set-password" {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            pw := form.text("password")
+            body := pw != ""
+                ? Json { operation: "reset-credentials", new_password: pw }
+                : Json { operation: "reset-credentials" }
+            res := aivenPut(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/user/" + enc(segs[2].asText()), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Password changed." })
+        }
+        if key == T_CONNECTOR() + ":set-config" {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            name := segs[2].asText()
+            parsed := readJson(form.text("config"))
+            if parsed.kind() != "object" {
+                return ClientReply.Err("The configuration is not valid JSON.", 0)
+            }
+            var body = Json {}
+            for k in parsed.keys() {
+                body = body.set(k, jsonValue(parsed.get(k).asText()))
+            }
+            body = body.set("name", jsonValue(name))
+            res := aivenPut(cfg, httpService, svcPath(segs[0].asText(), segs[1].asText()) + "/connectors/" + enc(name), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Connector updated." })
+        }
+        if key == T_SUBJECT() + ":register" {
+            p := splitParts(ext, 3)
+            if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+            segs := p.rows("parts")
+            sType := form.text("schemaType") != "" ? form.text("schemaType") : "AVRO"
+            res := aivenPost(
+                cfg,
+                httpService,
+                svcPath(segs[0].asText(), segs[1].asText()) + "/kafka/schema/subjects/" + enc(segs[2].asText()) + "/versions",
+                Json { schema: form.text("schema"), schemaType: sType }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            regId := res.get("body").text("id")
+            return ClientReply.Ok(Json {
+                ok: true,
+                message: "Registered schema id " + (regId != "" ? regId : "?") + "."
+            })
+        }
+
+        return ClientReply.Err("Aiven plugin: command \"" + command + "\" is not supported for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("publishMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        if typeId != T_TOPIC() {
+            return ClientReply.Err("Aiven plugin: only Kafka topics accept messages.", 0)
+        }
+        p := splitParts(externalIdOf(resourceId), 3)
+        if !p.flag("ok") { return ClientReply.Err(p.text("error"), 0) }
+        segs := p.rows("parts")
+        rawBody := payload.text("body")
+        parsedBody := readJson(rawBody)
+        value := parsedBody.exists() && parsedBody.kind() != "missing" ? parsedBody : jsonValue(rawBody)
+        extras := payload.get("extras")
+        msgKey := extras.get("key").kind() == "string" ? extras.text("key") : ""
+        partStr := extras.get("partition").kind() == "string" ? extras.text("partition") : ""
+        partNum := parseOptNum(partStr)
+        var rec = Json { value }
+        if msgKey != "" { rec = rec.set("key", jsonValue(msgKey)) }
+        if partNum.kind() == "number" { rec = rec.set("partition", partNum) }
+        res := aivenPost(
+            cfg,
+            httpService,
+            svcPath(segs[0].asText(), segs[1].asText()) + "/kafka/rest/topics/" + enc(segs[2].asText()) + "/produce",
+            Json { format: "json", records: [rec] }
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        offsets := res.get("body").rows("offsets")
+        first := offsets.length > 0 ? offsets[0] : Json {}
+        if first.text("error") != "" {
+            return ClientReply.Err(first.text("error"), 0)
+        }
+        partOut := first.get("partition").present() ? first.get("partition").asText() : "?"
+        offOut := first.get("offset").present() ? first.get("offset").asText() : "?"
+        return ClientReply.Ok(Json {
+            summary: "Produced to partition " + partOut + " at offset " + offOut + "."
+        })
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        capabilities
+    }
+}

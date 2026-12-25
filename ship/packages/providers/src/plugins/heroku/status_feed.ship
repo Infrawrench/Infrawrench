@@ -1,0 +1,126 @@
+import { readJson, jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { includes, sorted, compareText } from "std/collections"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func regionsForTag(tag: string) string[] {
+    if tag == "NA" { return ["us", "virginia", "oregon", "montreal"] }
+    if tag == "EMEA" { return ["eu", "dublin", "frankfurt", "london"] }
+    if tag == "APAC" { return ["tokyo", "sydney", "mumbai", "singapore"] }
+    return []
+}
+
+func typesForSystem(systemName: string) string[] {
+    if systemName == "Apps" {
+        return [
+            "app",
+            "formation",
+            "dyno",
+            "release",
+            "domain",
+            "sni-endpoint",
+            "log-drain",
+            "pipeline",
+            "review-app",
+            "space"
+        ]
+    }
+    if systemName == "Data" { return ["add-on"] }
+    return []
+}
+
+func mapState(raw: string) string {
+    s := toLower(raw)
+    if s == "identified" { return "identified" }
+    if s == "monitoring" { return "monitoring" }
+    if s == "resolved" || s == "completed" { return "resolved" }
+    return "investigating"
+}
+
+func mapImpact(systems: Json[], maintenance: bool) string {
+    if maintenance { return "maintenance" }
+    for sysItem in systems {
+        if toLower(sysItem.text("status")) == "red" { return "major" }
+    }
+    return "minor"
+}
+
+func toIncident(raw: Json, maintenance: bool) Json {
+    var regions: string[] = []
+    for tagVal in raw.rows("tags") {
+        for r in regionsForTag(tagVal.asText()) {
+            if !includes(regions, r) { regions.push(r) }
+        }
+    }
+    var services: string[] = []
+    systems := raw.rows("systems")
+    for sysItem in systems {
+        sname := sysItem.text("name")
+        if sname != "" && !includes(services, sname) { services.push(sname) }
+    }
+    var types: string[] = []
+    for svc in services {
+        for t in typesForSystem(svc) {
+            if !includes(types, t) { types.push(t) }
+        }
+    }
+
+    updates := sorted(raw.rows("updates"), (a: Json, b: Json) => compareText(b.text("created_at"), a.text("created_at")))
+    hasLatest := updates.length > 0
+    latest := hasLatest ? updates[0] : Json {}
+    st := mapState(raw.text("state"))
+    idVal := raw.get("id")
+    extId := idVal.present() && idVal.kind() != "null" ? idVal.asText() : raw.text("title")
+    title := raw.text("title") != "" ? raw.text("title") : "Heroku incident"
+    url := raw.text("full_url") != "" ? raw.text("full_url") : "https://status.heroku.com/incidents/" + extId
+    startedAt := raw.text("created_at") != "" ? raw.text("created_at") : "1970-01-01T00:00:00.000Z"
+
+    var inc = Json {
+        externalId: extId,
+        title,
+        state: st,
+        impact: mapImpact(systems, maintenance),
+        url,
+        startedAt,
+        regions,
+        services
+    }
+    if st == "resolved" && raw.text("resolved_at") != "" {
+        inc = inc.set("resolvedAt", jsonValue(raw.text("resolved_at")))
+    }
+    if hasLatest && latest.text("created_at") != "" {
+        inc = inc.set("lastUpdateAt", jsonValue(latest.text("created_at")))
+    }
+    if hasLatest && latest.text("contents") != "" {
+        inc = inc.set("lastUpdateText", jsonValue(stripStatusHtml(latest.text("contents"))))
+    }
+    if types.length > 0 {
+        inc = inc.set("resourceTypes", jsonValue(types))
+    }
+    if regions.length == 0 {
+        inc = inc.set("providerWide", jsonValue(true))
+    }
+    return inc
+}
+
+export func parseStatusFeed(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() != "object" || parsed.get("incidents").kind() != "array" {
+        return Json { ok: false, error: "Heroku status feed: unexpected body", incidents: [] }
+    }
+    var out: Json[] = []
+    for item in parsed.rows("incidents") {
+        inc := toIncident(item, false)
+        if inc.text("state") != "resolved" && inc.text("externalId") != "" {
+            out.push(inc)
+        }
+    }
+    for sched in parsed.rows("scheduled") {
+        if toLower(sched.text("state")) != "in_progress" { continue }
+        inc := toIncident(sched.set("state", jsonValue("monitoring")), true)
+        if inc.text("externalId") != "" {
+            out.push(inc)
+        }
+    }
+    return Json { ok: true, incidents: out }
+}

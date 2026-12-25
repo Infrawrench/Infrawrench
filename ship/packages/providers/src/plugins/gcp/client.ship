@@ -1,0 +1,1499 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, endsWith
+} from "std/str"
+import { finite, floor, max, round } from "std/math"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { dict, Dict } from "std/collections"
+import {
+    buildCostEstimate,
+    parseOpenAiSseChunks,
+    reportUnreadListPart,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { SecretHostServices,
+    ClientReply,
+    HostServices,
+    HttpHostServices,
+    InstancePricingHostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import { fetchInstanceOnDemandRates, instancePricingOf } from "@infrawrench/ship-plugin-base/instance_rates"
+import { secretsOf } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    decodeServiceAccountKey,
+    fetchAccessToken,
+    gcpGet,
+    gcpPost,
+    gcpPut,
+    gcpFetchRaw,
+    gcpStatus,
+    isWholeTypeRefusalRes,
+    makeResourceId,
+    nowIso,
+    parseNumOr
+} from "./api"
+import {
+    gcpInstancePricing,
+    vertexGeminiModels
+} from "./regions"
+import {
+    regionFromZone,
+    geoFromRegion,
+    fetchPricingRatesForGeo,
+    estimateMachineTypeMonthlyPrices,
+    fetchGcpPriceCatalog,
+    poolZone,
+    buildGkeNodeRates
+} from "./pricing"
+import { runGcpPreflight } from "./preflight"
+import {
+    listGcpProjects,
+    listGceInstances,
+    listGceDisks,
+    listGkeClusters,
+    listInstanceTemplates,
+    listInstanceGroups,
+    listHealthChecks,
+    listBackendServices,
+    listForwardingRules,
+    listVpcNetworks,
+    listFirewallRules,
+    listSubnets,
+    listStaticIps,
+    listCloudRouters,
+    listCloudNats,
+    listSslCertificates,
+    listSslPolicies,
+    listCertificateManagerCertificates,
+    listCaPools,
+    listCertificateAuthorities,
+    listCloudDnsZones,
+    listCloudDnsRecordSets
+} from "./listers_compute_net"
+import {
+    listCloudSqlInstances,
+    listSpannerInstances,
+    listSpannerDatabases,
+    listSpannerBackups,
+    listBigtableInstances,
+    listFirestoreDatabases,
+    listMemorystoreRedis,
+    listMemorystoreValkey,
+    listAlloyDbClusters,
+    listAlloyDbInstances,
+    listMemorystoreMemcached,
+    listGcsBuckets,
+    listArtifactRegistryRepos,
+    listFilestoreInstances,
+    listCloudRunServices,
+    listCloudRunJobs,
+    listCloudFunctions,
+    listAppEngineServices,
+    listPubSubTopics,
+    listPubSubSubscriptions,
+    listCloudTasksQueues,
+    listCloudSchedulerJobs,
+    listBigQueryDatasets,
+    listBigQueryTables,
+    listDataflowJobs,
+    listVertexAiEndpoints,
+    listComposerEnvironments,
+    listCloudBuildTriggers,
+    listCloudDeployPipelines,
+    listWorkflows,
+    listServiceAccounts,
+    listCloudArmorPolicies,
+    listSecretManagerSecrets,
+    listKmsKeyRings,
+    listKmsKeys,
+    listLogSinks,
+    listAlertPolicies
+} from "./listers_data_services"
+import {
+    fetchGcpCommitments,
+    fetchGcpQuotas,
+    fetchGcpVulnerabilityFindings,
+    fetchGcpIdleFindings
+} from "./billing_ops"
+import { fetchGcpCostData } from "./cost_data"
+import {
+    listGcpBusinessMetricOptions,
+    runGcpBusinessMetricSource,
+    dryRunGcpBusinessMetricSource
+} from "./business_metric_source"
+import {
+    gcpCiPreflight,
+    gcpCiStart,
+    gcpCiStatus,
+    gcpCiTeardown,
+    gcpCiListTagged,
+    lendGcpToken
+} from "./ci_executor"
+import {
+    listGcpJitScopes,
+    listGcpJitRoles,
+    resolveGcpJitPrincipal,
+    listGcpJitPrincipals,
+    grantGcpJitAccess,
+    revokeGcpJitAccess,
+    checkGcpJitAccess
+} from "./jit_access"
+import {
+    fetchDashboardStats as runFetchDashboardStats,
+    fetchMetricSeries as runFetchMetricSeries,
+    getLogs as runGetLogs
+} from "./monitoring"
+import {
+    uploadStorageObject as runUploadStorageObject,
+    deleteStorageObject as runDeleteStorageObject,
+    makeStorageFolder as runMakeStorageFolder,
+    listStorageObjects as runListStorageObjects,
+    listArtifacts as runListArtifacts,
+    listSecretVersions as runListSecretVersions,
+    accessSecretVersion as runAccessSecretVersion,
+    addSecretVersion as runAddSecretVersion,
+    modifySecretVersion as runModifySecretVersion,
+    publishPubsubTopic,
+    publishCloudTasksQueue
+} from "./storage_secrets_publish"
+import { deleteResource as runDeleteResource } from "./delete_client"
+import {
+    resolveOutputWithSecrets,
+    exportCredential as runExportCredential,
+    restartReplaceInstanceGroup,
+    setGceInstanceMachineType,
+    setGceInstancePower,
+    attachResource as runAttachResource,
+    updateSslPolicy,
+    runCloudRunJob,
+    cancelLatestCloudRunJobExecution,
+    updateCloudRunJob,
+    updateMemorystoreValkey
+} from "./ops_mutations"
+import {
+    parseBigQueryDatasetExternalId,
+    executeBigQueryQuery,
+    executeSpannerQuery,
+    introspectBigQueryDataset,
+    introspectSpannerDatabase,
+    fetchCloudRunServiceFull,
+    executeCloudRunCommand,
+    serviceToYaml,
+    executeCloudArmorCommand
+} from "./service_handlers"
+import { executeFirestoreCommand } from "./firestore_handlers"
+import { enrichDetail as runEnrichDetail } from "./enrich_detail"
+import { gcpRenderDetail } from "./render_detail"
+import { gcpGetCreateConfig, gcpCreateResource } from "./create_handlers"
+import { detectMyPublicIp } from "./create_data"
+
+const VERTEX_DEFAULT_LOCATION = "global"
+const HOURS_PER_MONTH = 730
+
+func gceDiskLine(label: string, sizeGb: number, gbMonthUsd: Json) Json {
+    if gbMonthUsd.kind() != "number" { return jsonValue(null) }
+    rate := gbMonthUsd.asNum()
+    if !finite(rate) || !finite(sizeGb) || sizeGb <= 0 { return jsonValue(null) }
+    roundedRate := round(rate * 10000) / 10000
+    return Json {
+        label,
+        monthlyAmount: sizeGb * rate,
+        detail: "" + sizeGb + " GB × $" + roundedRate + "/GB-month",
+        quantity: sizeGb,
+        unit: "GB"
+    }
+}
+
+func externalIdFromResourceId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    var tail: string[] = []
+    var i = 2
+    for i < parts.length {
+        tail.push(parts[i])
+        i = i + 1
+    }
+    return join(tail, ":")
+}
+
+func listVertexGeminiModels(accountId: string) Json[] {
+    stamp := nowIso()
+    var out: Json[] = []
+    for m in vertexGeminiModels() {
+        modelId := m.text("modelId")
+        out.push(Json {
+            id: makeResourceId(accountId, "vertex-gemini-model", modelId),
+            pluginId: "gcp",
+            resourceTypeId: "vertex-gemini-model",
+            accountId,
+            displayName: modelId,
+            fields: Json {
+                modelId,
+                description: m.text("description"),
+                status: "READY"
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: modelId,
+            createdAt: stamp,
+            updatedAt: stamp
+        })
+    }
+    return out
+}
+
+func dispatchLister(ctx: Json, httpService: HttpHostServices, typeId: string, accountId: string) Json {
+    p := ctx.text("project")
+    if typeId == "gcp-project" { return listGcpProjects(ctx, httpService, accountId, p) }
+    if typeId == "gce-instance" { return listGceInstances(ctx, httpService, accountId, p) }
+    if typeId == "gce-disk" { return listGceDisks(ctx, httpService, accountId, p) }
+    if typeId == "gke-cluster" { return listGkeClusters(ctx, httpService, accountId, p) }
+    if typeId == "cloudsql-instance" { return listCloudSqlInstances(ctx, httpService, accountId, p) }
+    if typeId == "spanner-instance" { return listSpannerInstances(ctx, httpService, accountId, p) }
+    if typeId == "spanner-database" { return listSpannerDatabases(ctx, httpService, accountId, p) }
+    if typeId == "spanner-backup" { return listSpannerBackups(ctx, httpService, accountId, p) }
+    if typeId == "bigtable-instance" { return listBigtableInstances(ctx, httpService, accountId, p) }
+    if typeId == "firestore-database" { return listFirestoreDatabases(ctx, httpService, accountId, p) }
+    if typeId == "memorystore-redis" { return listMemorystoreRedis(ctx, httpService, accountId, p) }
+    if typeId == "alloydb-cluster" { return listAlloyDbClusters(ctx, httpService, accountId, p) }
+    if typeId == "alloydb-instance" { return listAlloyDbInstances(ctx, httpService, accountId, p) }
+    if typeId == "gcs-bucket" { return listGcsBuckets(ctx, httpService, accountId, p) }
+    if typeId == "pubsub-topic" { return listPubSubTopics(ctx, httpService, accountId, p) }
+    if typeId == "pubsub-subscription" { return listPubSubSubscriptions(ctx, httpService, accountId, p) }
+    if typeId == "cloud-run-service" { return listCloudRunServices(ctx, httpService, accountId, p) }
+    if typeId == "cloud-function" { return listCloudFunctions(ctx, httpService, accountId, p) }
+    if typeId == "vpc-network" { return listVpcNetworks(ctx, httpService, accountId, p) }
+    if typeId == "bigquery-dataset" { return listBigQueryDatasets(ctx, httpService, accountId, p) }
+    if typeId == "bigquery-table" { return listBigQueryTables(ctx, httpService, accountId, p) }
+    if typeId == "artifact-registry-repo" { return listArtifactRegistryRepos(ctx, httpService, accountId, p) }
+    if typeId == "gcp-service-account" { return listServiceAccounts(ctx, httpService, accountId, p) }
+    if typeId == "cloud-armor-policy" { return listCloudArmorPolicies(ctx, httpService, accountId, p) }
+    if typeId == "secret-manager-secret" { return listSecretManagerSecrets(ctx, httpService, accountId, p) }
+    if typeId == "dataflow-job" { return listDataflowJobs(ctx, httpService, accountId, p) }
+    if typeId == "cloud-dns-zone" { return listCloudDnsZones(ctx, httpService, accountId, p) }
+    if typeId == "cloud-dns-record-set" { return listCloudDnsRecordSets(ctx, httpService, accountId, p) }
+    if typeId == "firewall-rule" { return listFirewallRules(ctx, httpService, accountId, p) }
+    if typeId == "subnet" { return listSubnets(ctx, httpService, accountId, p) }
+    if typeId == "static-ip" { return listStaticIps(ctx, httpService, accountId, p) }
+    if typeId == "cloud-router" { return listCloudRouters(ctx, httpService, accountId, p) }
+    if typeId == "cloud-nat" { return listCloudNats(ctx, httpService, accountId, p) }
+    if typeId == "cloud-scheduler-job" { return listCloudSchedulerJobs(ctx, httpService, accountId, p) }
+    if typeId == "cloud-tasks-queue" { return listCloudTasksQueues(ctx, httpService, accountId, p) }
+    if typeId == "cloud-build-trigger" { return listCloudBuildTriggers(ctx, httpService, accountId, p) }
+    if typeId == "log-sink" { return listLogSinks(ctx, httpService, accountId, p) }
+    if typeId == "alert-policy" { return listAlertPolicies(ctx, httpService, accountId, p) }
+    if typeId == "kms-key-ring" { return listKmsKeyRings(ctx, httpService, accountId, p) }
+    if typeId == "kms-key" { return listKmsKeys(ctx, httpService, accountId, p) }
+    if typeId == "filestore-instance" { return listFilestoreInstances(ctx, httpService, accountId, p) }
+    if typeId == "backend-service" { return listBackendServices(ctx, httpService, accountId, p) }
+    if typeId == "forwarding-rule" { return listForwardingRules(ctx, httpService, accountId, p) }
+    if typeId == "memorystore-memcached" { return listMemorystoreMemcached(ctx, httpService, accountId, p) }
+    if typeId == "memorystore-valkey" { return listMemorystoreValkey(ctx, httpService, accountId, p) }
+    if typeId == "cloud-run-job" { return listCloudRunJobs(ctx, httpService, accountId, p) }
+    if typeId == "vertex-ai-endpoint" { return listVertexAiEndpoints(ctx, httpService, accountId, p) }
+    if typeId == "vertex-gemini-model" { return Json { ok: true, items: jsonValue(listVertexGeminiModels(accountId)) } }
+    if typeId == "composer-environment" { return listComposerEnvironments(ctx, httpService, accountId, p) }
+    if typeId == "workflow" { return listWorkflows(ctx, httpService, accountId, p) }
+    if typeId == "cloud-deploy-pipeline" { return listCloudDeployPipelines(ctx, httpService, accountId, p) }
+    if typeId == "app-engine-service" { return listAppEngineServices(ctx, httpService, accountId, p) }
+    if typeId == "health-check" { return listHealthChecks(ctx, httpService, accountId, p) }
+    if typeId == "ssl-certificate" { return listSslCertificates(ctx, httpService, accountId, p) }
+    if typeId == "ssl-policy" { return listSslPolicies(ctx, httpService, accountId, p) }
+    if typeId == "certificate-manager-certificate" { return listCertificateManagerCertificates(ctx, httpService, accountId, p) }
+    if typeId == "ca-pool" { return listCaPools(ctx, httpService, accountId, p) }
+    if typeId == "certificate-authority" { return listCertificateAuthorities(ctx, httpService, accountId, p) }
+    if typeId == "instance-group" { return listInstanceGroups(ctx, httpService, accountId, p) }
+    if typeId == "instance-template" { return listInstanceTemplates(ctx, httpService, accountId, p) }
+    return Json {
+        ok: false,
+        status: 0,
+        apiDisabled: false,
+        error: "GCP plugin: unknown resource type \"" + typeId + "\""
+    }
+}
+
+func runVertexChatEvents(
+    ctx: Json,
+    httpService: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    messages: Json[]
+) Json[] {
+    if typeId != "vertex-gemini-model" {
+        return [Json {
+            kind: "error",
+            message: "GCP plugin: streamChatMessage not supported for type \"" + typeId + "\"."
+        }]
+    }
+    modelId := externalIdFromResourceId(resourceId)
+    if modelId == "" {
+        return [Json { kind: "error", message: "Couldn't determine the Gemini model id." }]
+    }
+    location := VERTEX_DEFAULT_LOCATION
+    host := location == "global" ? "aiplatform.googleapis.com" : (location + "-aiplatform.googleapis.com")
+    endpoint := "https://" + host + "/v1/projects/" + ctx.text("project") +
+        "/locations/" + location + "/endpoints/openapi/chat/completions"
+
+    var msgList: Json[] = []
+    for m in messages {
+        msgList.push(Json { role: m.text("role"), content: m.text("content") })
+    }
+    body := Json {
+        model: "google/" + modelId,
+        messages: msgList,
+        stream: true
+    }
+    res := gcpFetchRaw(
+        ctx,
+        httpService,
+        "POST",
+        endpoint,
+        body.encode(),
+        true,
+        Json { Accept: "text/event-stream" }
+    )
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 0 {
+            return [Json { kind: "error", message: res.text("error") }]
+        }
+        return [Json {
+            kind: "error",
+            message: "Vertex AI returned " + status + ": " + res.text("rawBody")
+        }]
+    }
+    return parseOpenAiSseChunks(res.text("rawBody"))
+}
+
+export struct GcpClientExtras {
+    secrets?: SecretHostServices
+    instancePricing?: InstancePricingHostServices
+}
+
+export func createGcpClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    return createGcpClientWithServices(credentials, resourceTypes, services, GcpClientExtras {})
+}
+
+export func createGcpClientWithServices(
+    credentials: Json,
+    resourceTypes: Json[],
+    services: HostServices,
+    extras: GcpClientExtras
+) PluginClient | null {
+    rawSa := credentials.text("serviceAccountJson")
+    if trim(rawSa) == "" {
+        return null
+    }
+    keyRes := decodeServiceAccountKey(rawSa)
+    if !keyRes.flag("ok") {
+        return null
+    }
+    key := keyRes.get("key")
+    projectOverride := trim(credentials.text("project"))
+    project := projectOverride != "" ? projectOverride : key.text("project_id")
+    if project == "" {
+        return null
+    }
+    billingExportTable := trim(credentials.text("billingExportTable"))
+
+    ctx := Json { key, project }
+    httpService := httpOf(services)
+    secretsService := extras.secrets ?? secretsOf(services)
+    instancePricing := extras.instancePricing ?? instancePricingOf(services)
+
+    var pricingRatesCache: Dict<Json> = dict<Json>()
+    var machineTypeSpecCache: Dict<Json> = dict<Json>()
+
+    loadList := (typeId: string, accountId: string) => {
+        res := dispatchLister(ctx, httpService, typeId, accountId)
+        if res.flag("ok") { return res }
+        if isWholeTypeRefusalRes(res) && reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+
+    loadOne := (typeId: string, resourceId: string, accountId: string) => {
+        listRes := loadList(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        items := listRes.rows("items")
+        for row in items {
+            if row.text("id") == resourceId {
+                return Json { ok: true, resource: row }
+            }
+        }
+        if typeId == "cloud-run-service" {
+            extId := externalIdFromResourceId(resourceId)
+            legacyM := findMatches("^([^/]+)/([^/]+)/([^/]+)$", "", extId).list()
+            if legacyM.length > 0 && legacyM[0].list().length >= 4 {
+                g := legacyM[0].list()
+                canonical := "projects/" + g[1].asText() + "/locations/" + g[2].asText() + "/services/" + g[3].asText()
+                for row in items {
+                    if row.text("externalId") == canonical {
+                        return Json { ok: true, resource: row }
+                    }
+                }
+            } else if startsWith(extId, "projects/") {
+                canonM := findMatches("^projects/([^/]+)/locations/([^/]+)/services/([^/]+)$", "", extId).list()
+                if canonM.length > 0 && canonM[0].list().length >= 4 {
+                    g := canonM[0].list()
+                    legacy := g[1].asText() + "/" + g[2].asText() + "/" + g[3].asText()
+                    for row in items {
+                        if row.text("externalId") == legacy {
+                            return Json { ok: true, resource: row }
+                        }
+                    }
+                }
+            }
+        }
+        return Json {
+            ok: false,
+            error: "GCP plugin: resource " + typeId + "/" + resourceId + " not found"
+        }
+    }
+
+    getPricingRatesForGeo := (geo: string) => {
+        if pricingRatesCache.has(geo) {
+            cached := pricingRatesCache.getOr(geo, Json {})
+            if cached.num("expiresAt") > now() {
+                return Json { ok: true, rates: cached.get("rates") }
+            }
+        }
+        res := fetchPricingRatesForGeo(ctx, httpService, geo)
+        if !res.flag("ok") { return res }
+        rates := res.get("rates")
+        pricingRatesCache.put(geo, Json {
+            rates,
+            expiresAt: now() + 6 * 60 * 60 * 1000
+        })
+        return Json { ok: true, rates }
+    }
+
+    warehouseMonthlyPrices := (machineTypes: string[], region: string) => {
+        req := Json {
+            platform: "gcp",
+            region,
+            instanceTypes: machineTypes,
+            selection: Json { "variant.provisioningModel": "Standard" }
+        }
+        raw := fetchInstanceOnDemandRates(instancePricing, req)
+        if !raw.present() || raw.kind() != "object" { return Json { ok: false, prices: Json {} } }
+        var out = Json {}
+        for k in raw.keys() {
+            hourly := raw.num(k)
+            if finite(hourly) {
+                monthly := round(hourly * HOURS_PER_MONTH * 100) / 100
+                out = out.set(k, jsonValue(monthly))
+            }
+        }
+        return Json { ok: true, prices: out }
+    }
+
+    estimateMachineTypesMonthly := (machineTypes: Json[], zone: string) => {
+        region := regionFromZone(zone)
+        var ids: string[] = []
+        for m in machineTypes {
+            mid := m.text("id")
+            if mid != "" { ids.push(mid) }
+        }
+        wh := warehouseMonthlyPrices(ids, region)
+        whPrices := wh.flag("ok") ? wh.get("prices") : Json {}
+        if wh.flag("ok") && ids.length > 0 {
+            var allHit = true
+            for mid in ids {
+                if whPrices.get(mid).kind() != "number" {
+                    allHit = false
+                    break
+                }
+            }
+            if allHit {
+                return Json { ok: true, prices: whPrices }
+            }
+        }
+        geo := geoFromRegion(region)
+        rRes := getPricingRatesForGeo(geo)
+        if !rRes.flag("ok") {
+            if wh.flag("ok") { return Json { ok: true, prices: whPrices } }
+            return rRes
+        }
+        est := estimateMachineTypeMonthlyPrices(machineTypes, rRes.get("rates"))
+        merged := wh.flag("ok") ? est.merge(whPrices) : est
+        return Json { ok: true, prices: merged }
+    }
+
+    getDiskMonthlyRate := (zone: string, diskType: string) => {
+        region := regionFromZone(zone)
+        geo := geoFromRegion(region)
+        rRes := getPricingRatesForGeo(geo)
+        if !rRes.flag("ok") { return jsonValue(null) }
+        diskRates := rRes.get("rates").get("diskGbMonthUsd")
+        if diskRates.kind() != "object" { return jsonValue(null) }
+        v := diskRates.get(diskType)
+        return v.kind() == "number" ? v : jsonValue(null)
+    }
+
+    machineSpec := (machineType: string, zone: string) => {
+        if machineTypeSpecCache.has(machineType) {
+            cached := machineTypeSpecCache.getOr(machineType, Json {})
+            if cached.get("accelerators").kind() == "array" {
+                return cached
+            }
+        }
+        url := "https://compute.googleapis.com/compute/v1/projects/" + project +
+            "/zones/" + zone + "/machineTypes/" + machineType
+        res := gcpGet(ctx, httpService, url)
+        if !res.flag("ok") {
+            if machineTypeSpecCache.has(machineType) {
+                return machineTypeSpecCache.getOr(machineType, Json {})
+            }
+            return jsonValue(null)
+        }
+        fetched := res.get("data")
+        spec := Json {
+            guestCpus: fetched.num("guestCpus"),
+            memoryMb: fetched.num("memoryMb"),
+            accelerators: fetched.get("accelerators").kind() == "array" ? fetched.get("accelerators") : jsonValue([])
+        }
+        machineTypeSpecCache.put(machineType, spec)
+        return spec
+    }
+
+    machineTypeMonthlyPrice := (machineType: string, zone: string) => {
+        wh := warehouseMonthlyPrices([machineType], regionFromZone(zone))
+        if wh.flag("ok") && wh.get("prices").get(machineType).kind() == "number" {
+            return wh.get("prices").get(machineType)
+        }
+        var spec = machineTypeSpecCache.has(machineType)
+            ? machineTypeSpecCache.getOr(machineType, Json {})
+            : jsonValue(null)
+        if !spec.present() || spec.kind() != "object" {
+            spec = machineSpec(machineType, zone)
+            if !spec.present() || spec.kind() != "object" {
+                return jsonValue(null)
+            }
+        }
+        pRes := estimateMachineTypesMonthly(
+            [Json { id: machineType, vcpus: spec.num("guestCpus"), memoryMb: spec.num("memoryMb") }],
+            zone
+        )
+        if !pRes.flag("ok") { return jsonValue(null) }
+        v := pRes.get("prices").get(machineType)
+        return v.kind() == "number" ? v : jsonValue(null)
+    }
+
+    gkeNodeHourlyRates := (resourceId: string) => {
+        m := findMatches("gke-cluster:([^/]+)/([^/]+)/([^/]+)$", "", resourceId).list()
+        if m.length == 0 || m[0].list().length < 4 { return "" }
+        g := m[0].list()
+        cProj := g[1].asText()
+        cLoc := g[2].asText()
+        cName := g[3].asText()
+        cRes := gcpGet(
+            ctx,
+            httpService,
+            "https://container.googleapis.com/v1/projects/" + cProj + "/locations/" + cLoc + "/clusters/" + cName
+        )
+        if !cRes.flag("ok") { return "" }
+        cluster := cRes.get("data")
+        var specs: Dict<Json> = dict<Json>()
+        for pool in cluster.rows("nodePools") {
+            mt := pool.get("config").text("machineType")
+            z := poolZone(cluster, pool)
+            if mt == "" || z == "" || specs.has(mt) { continue }
+            sp := machineSpec(mt, z)
+            if sp.present() && sp.kind() == "object" {
+                specs.put(mt, sp)
+            }
+        }
+        geo := geoFromRegion(regionFromZone(cLoc))
+        rRes := getPricingRatesForGeo(geo)
+        if !rRes.flag("ok") { return "" }
+        return buildGkeNodeRates(cluster, specs, rRes.get("rates"))
+    }
+
+    estimateCostInternal := (typeId: string, fields: Json) => {
+        if typeId == "gce-instance" {
+            zone := fields.text("zone") != "" ? fields.text("zone") : "us-central1-a"
+            machineType := fields.text("machineType")
+            if machineType == "" { return jsonValue(null) }
+
+            vmMonthly := machineTypeMonthlyPrice(machineType, zone)
+            hasVm := vmMonthly.kind() == "number"
+
+            bootSource := fields.text("bootSource") != ""
+                ? fields.text("bootSource")
+                : (fields.text("diskGb") != "" ? "new-image" : "")
+            var disk = jsonValue(null)
+            if bootSource == "new-image" {
+                diskGb := parseNumOr(fields.text("diskGb"), 50)
+                diskRate := getDiskMonthlyRate(zone, "pd-balanced")
+                disk = gceDiskLine("Boot disk (pd-balanced)", diskGb, diskRate)
+            }
+
+            var items: Json[] = []
+            if hasVm {
+                items.push(Json {
+                    label: "Machine type (" + machineType + ")",
+                    monthlyAmount: vmMonthly.asNum(),
+                    detail: "" + HOURS_PER_MONTH + " h in " + regionFromZone(zone)
+                })
+            }
+            if disk.present() && disk.kind() == "object" {
+                items.push(disk)
+            }
+            est := buildCostEstimate(items, "USD", "On-demand rate. Sustained-use discounts are not deducted.")
+            if !est.present() { return jsonValue(null) }
+            if !hasVm {
+                return est.set("partial", jsonValue(true))
+            }
+            return est
+        }
+
+        if typeId == "gce-disk" {
+            zone := fields.text("zone") != "" ? fields.text("zone") : "us-central1-a"
+            sizeGb := parseNumOr(fields.text("sizeGb"), 50)
+            diskType := fields.text("type") != "" ? fields.text("type") : "pd-balanced"
+            diskRate := getDiskMonthlyRate(zone, diskType)
+            line := gceDiskLine("Disk (" + diskType + ")", sizeGb, diskRate)
+            if !line.present() { return jsonValue(null) }
+            return buildCostEstimate([line], "USD", "")
+        }
+
+        if typeId == "gke-cluster" {
+            zone := fields.text("location") != "" ? fields.text("location") : "us-central1-a"
+            machineType := fields.text("machineType")
+            if machineType == "" { return jsonValue(null) }
+            rawNodes := parseNumOr(fields.text("nodeCount"), 3)
+            nodeCount := max(1, floor(rawNodes) > 0 ? floor(rawNodes) : 1)
+
+            perNodeVm := machineTypeMonthlyPrice(machineType, zone)
+            hasVm := perNodeVm.kind() == "number"
+
+            diskGb := parseNumOr(fields.text("diskSizeGb"), 100)
+            diskRate := getDiskMonthlyRate(zone, "pd-balanced")
+            perNodeDiskLine := gceDiskLine("", diskGb, diskRate)
+            perNodeDisk := perNodeDiskLine.present() && perNodeDiskLine.kind() == "object"
+                ? perNodeDiskLine.num("monthlyAmount")
+                : 0
+
+            var items: Json[] = []
+            if hasVm {
+                vmVal := perNodeVm.asNum()
+                roundedVm := round(vmVal * 100) / 100
+                items.push(Json {
+                    label: "Nodes (" + nodeCount + " × " + machineType + ")",
+                    monthlyAmount: vmVal * nodeCount,
+                    detail: "" + nodeCount + " × $" + roundedVm + "/month",
+                    quantity: nodeCount,
+                    unit: "nodes"
+                })
+            }
+            if perNodeDisk > 0 {
+                items.push(Json {
+                    label: "Node boot disks (pd-balanced)",
+                    monthlyAmount: perNodeDisk * nodeCount,
+                    detail: "" + nodeCount + " × " + diskGb + " GB",
+                    quantity: nodeCount * diskGb,
+                    unit: "GB"
+                })
+            }
+            est := buildCostEstimate(items, "USD", "")
+            if !est.present() { return jsonValue(null) }
+            return est
+                .set("partial", jsonValue(true))
+                .set("notes", jsonValue([
+                    "Worker nodes only; the GKE management fee is not included.",
+                    "One zonal Autopilot-free cluster per billing account is exempt from that fee."
+                ]))
+        }
+
+        return jsonValue(null)
+    }
+
+    // -----------------------------------------------------------------------
+    // Domain-specific capabilities
+    // -----------------------------------------------------------------------
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("fetchPriceCatalog", (args: Json[]) => {
+        req := args.length > 0 ? args[0] : Json {}
+        res := fetchGcpPriceCatalog(ctx, httpService, req)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        res := runExportCredential(ctx, httpService, loadOne, typeId, resourceId, accountId, formatId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("credential"))
+    })
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        accountId := args.length > 1 ? args[1].asText() : ""
+        parts := split(resourceId, ":")
+        typeId := parts.length > 1 ? parts[1] : ""
+        if typeId == "cloud-run-service" || typeId == "cloud-function" {
+            rRes := loadOne(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+            resource := rRes.get("resource")
+            outputs := resource.get("resolvedOutputs")
+            cached := outputs.text("cloudRunFullService")
+            if cached != "" {
+                parsed := readJson(cached)
+                if parsed.kind() == "object" && parsed.get("service").kind() == "object" {
+                    return ClientReply.Ok(jsonValue(serviceToYaml(parsed.get("service"))))
+                }
+            }
+            var runResource = resource
+            if typeId == "cloud-function" {
+                svcName := outputs.text("cloudRunServiceName")
+                if svcName == "" {
+                    return ClientReply.Err("Cloud Function has no backing Cloud Run service yet, so the manifest is unavailable.", 0)
+                }
+                runResource = resource
+                    .set("resourceTypeId", jsonValue("cloud-run-service"))
+                    .set("externalId", jsonValue(svcName))
+            }
+            fresh := fetchCloudRunServiceFull(ctx, httpService, runResource)
+            if fresh.text("error") != "" {
+                return ClientReply.Err(fresh.text("error"), 0)
+            }
+            return ClientReply.Ok(jsonValue(serviceToYaml(fresh.get("service"))))
+        }
+        return ClientReply.Err("GCP plugin: getManifest not supported for type \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("publishMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        extId := externalIdFromResourceId(resourceId)
+        if typeId == "pubsub-topic" {
+            res := publishPubsubTopic(ctx, httpService, extId, payload)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("result"))
+        }
+        if typeId == "cloud-tasks-queue" {
+            rRes := loadOne(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+            res := publishCloudTasksQueue(ctx, httpService, rRes.get("resource"), payload)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("result"))
+        }
+        return ClientReply.Err("GCP plugin: publishMessage not supported for type \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4].list() : []
+        if typeId == "firestore-database" {
+            res := executeFirestoreCommand(ctx, httpService, resourceId, accountId, command, cmdArgs)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("data"))
+        }
+        if typeId == "cloud-run-service" || typeId == "cloud-function" {
+            rRes := loadOne(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+            resource := rRes.get("resource")
+            var runResource = resource
+            if typeId == "cloud-function" {
+                svcName := resource.get("resolvedOutputs").text("cloudRunServiceName")
+                if svcName == "" {
+                    return ClientReply.Err("Cloud Function has no backing Cloud Run service yet. Try again once deployment finishes.", 0)
+                }
+                runResource = resource
+                    .set("resourceTypeId", jsonValue("cloud-run-service"))
+                    .set("externalId", jsonValue(svcName))
+            }
+            res := executeCloudRunCommand(ctx, httpService, runResource, command, cmdArgs)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("data"))
+        }
+        if typeId == "cloud-armor-policy" {
+            rRes := loadOne(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+            res := executeCloudArmorCommand(ctx, httpService, rRes.get("resource"), command, cmdArgs)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("data"))
+        }
+        return ClientReply.Err("GCP plugin: executeNoSqlCommand not supported for type \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+        res := runAttachResource(ctx, httpService, loadOne, sourceTypeId, sourceResourceId, targetTypeId, targetResourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeFieldAction", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        fieldKey := args.length > 1 ? args[1].asText() : ""
+        actionId := args.length > 2 ? args[2].asText() : ""
+        fields := args.length > 4 ? args[4] : Json {}
+        if typeId == "cloudsql-instance" && fieldKey == "authorizedNetworks" && actionId == "detect-my-ip" {
+            res := detectMyPublicIp(httpService, fields.text(fieldKey))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(Json { value: res.text("value") })
+        }
+        return ClientReply.Err("GCP plugin: no field action for " + typeId + "." + fieldKey + " / " + actionId, 0)
+    })
+
+    capabilities.put("applySecretReroll", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        fieldKey := args.length > 3 ? args[3].asText() : ""
+        plaintext := args.length > 4 ? args[4].asText() : ""
+        if typeId == "cloudsql-instance" && fieldKey == "rootPassword" {
+            rRes := loadOne(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+            resource := rRes.get("resource")
+            fields := resource.get("fields")
+            dbVer := fields.text("databaseVersion")
+            name := resource.text("externalId") != "" ? resource.text("externalId") : fields.text("name")
+            if name == "" { return ClientReply.Err("Cannot determine Cloud SQL instance name", 0) }
+            username := startsWith(dbVer, "MYSQL_")
+                ? "root"
+                : (startsWith(dbVer, "SQLSERVER_") ? "sqlserver" : "postgres")
+            host := startsWith(dbVer, "MYSQL_") ? "%" : ""
+            var q = "name=" + encodeUrlComponent(username)
+            if host != "" { q = q + "&host=" + encodeUrlComponent(host) }
+            url := "https://sqladmin.googleapis.com/v1/projects/" + project +
+                "/instances/" + name + "/users?" + q
+            putRes := gcpPut(ctx, httpService, url, Json { password: plaintext })
+            if !putRes.flag("ok") {
+                return ClientReply.Err("Cloud SQL user update " + putRes.num("status") + ": " + putRes.text("rawBody"), putRes.num("status"))
+            }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("GCP plugin: applySecretReroll not supported for " + typeId + "." + fieldKey, 0)
+    })
+
+    capabilities.put("listBusinessMetricSourceOptions", (args: Json[]) => {
+        fieldKey := args.length > 1 ? args[1].asText() : ""
+        params := args.length > 2 ? args[2] : Json {}
+        res := listGcpBusinessMetricOptions(ctx, httpService, fieldKey, params)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("options"))
+    })
+
+    capabilities.put("runBusinessMetricSource", (args: Json[]) => {
+        params := args.length > 1 ? args[1] : Json {}
+        dateRange := args.length > 2 ? args[2] : Json {}
+        res := runGcpBusinessMetricSource(ctx, httpService, params, dateRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("dryRunBusinessMetricSource", (args: Json[]) => {
+        params := args.length > 1 ? args[1] : Json {}
+        dateRange := args.length > 2 ? args[2] : Json {}
+        return ClientReply.Ok(dryRunGcpBusinessMetricSource(ctx, httpService, params, dateRange))
+    })
+
+    capabilities.put("fetchCommitments", (_args: Json[]) => {
+        res := fetchGcpCommitments(ctx, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("commitments"))
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := gcpCiPreflight(ctx, httpService, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := gcpCiStart(ctx, httpService, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := gcpCiStatus(ctx, httpService, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := gcpCiTeardown(ctx, httpService, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        var regions: string[] = []
+        if args.length > 1 {
+            for r in args[1].list() {
+                t := r.asText()
+                if t != "" { regions.push(t) }
+            }
+        }
+        res := gcpCiListTagged(ctx, httpService, tagKey, regions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("lendCiCredential", (args: Json[]) => {
+        req := args.length > 0 ? args[0] : Json {}
+        res := lendGcpToken(ctx, httpService, req)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("material"))
+    })
+
+    capabilities.put("listJitScopes", (_args: Json[]) => {
+        res := listGcpJitScopes(ctx, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("scopes"))
+    })
+
+    capabilities.put("listJitRoles", (args: Json[]) => {
+        scopeId := args.length > 0 ? args[0].asText() : ""
+        res := listGcpJitRoles(ctx, httpService, scopeId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("roles"))
+    })
+
+    capabilities.put("resolveJitPrincipal", (args: Json[]) => {
+        identity := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(resolveGcpJitPrincipal(identity))
+    })
+
+    capabilities.put("listJitPrincipals", (args: Json[]) => {
+        query := args.length > 0 ? args[0].asText() : ""
+        res := listGcpJitPrincipals(ctx, httpService, query)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("principals"))
+    })
+
+    capabilities.put("grantJitAccess", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := grantGcpJitAccess(ctx, httpService, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("revokeJitAccess", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := revokeGcpJitAccess(ctx, httpService, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("checkJitAccess", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := checkGcpJitAccess(ctx, httpService, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(jsonValue(res.text("presence")))
+    })
+
+    capabilities.put("fetchIdleFindings", (args: Json[]) => {
+        req := args.length > 1 ? args[1] : Json {}
+        estGke := (gkeFields: Json) => {
+            est := estimateCostInternal("gke-cluster", gkeFields)
+            if est.present() && est.kind() == "object" && est.get("monthlyAmount").kind() == "number" {
+                return est.num("monthlyAmount")
+            }
+            return -1
+        }
+        res := fetchGcpIdleFindings(ctx, httpService, req, estGke)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("findings"))
+    })
+
+    capabilities.put("listVulnerabilityFindings", (_args: Json[]) => {
+        res := fetchGcpVulnerabilityFindings(ctx, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("findings"))
+    })
+
+    capabilities.put("streamChatMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        messages := args.length > 3 ? args[3].list() : []
+        return ClientReply.Ok(jsonValue(runVertexChatEvents(ctx, httpService, typeId, resourceId, messages)))
+    })
+
+    capabilities.put("executeQuery", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        accountId := args.length > 1 ? args[1].asText() : ""
+        sql := args.length > 2 ? args[2].asText() : ""
+        parts := split(resourceId, ":")
+        typeId := parts.length > 1 ? parts[1] : ""
+        res := typeId == "spanner-database"
+            ? executeSpannerQuery(ctx, httpService, resourceId, accountId, sql)
+            : executeBigQueryQuery(ctx, httpService, resourceId, sql)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("estimateQueryCost", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        sql := args.length > 2 ? args[2].asText() : ""
+        parsed := parseBigQueryDatasetExternalId(resourceId)
+        if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+        bqProj := parsed.text("project")
+        datasetId := parsed.text("datasetId")
+        url := "https://bigquery.googleapis.com/bigquery/v2/projects/" + bqProj + "/jobs"
+        body := Json {
+            configuration: Json {
+                dryRun: true,
+                query: Json {
+                    query: sql,
+                    useLegacySql: false,
+                    defaultDataset: Json { projectId: bqProj, datasetId }
+                }
+            }
+        }
+        res := gcpPost(ctx, httpService, url, body)
+        if !res.flag("ok") {
+            return ClientReply.Err("BigQuery dry run failed " + res.num("status") + ": " + res.text("rawBody"), res.num("status"))
+        }
+        job := res.get("data")
+        queryStats := job.get("statistics").get("query")
+        bytesProcessed := parseNumOr(queryStats.text("totalBytesProcessed"), 0)
+        cacheHit := queryStats.flag("cacheHit")
+        tib := 1099511627776
+        estimatedCostUsd := cacheHit ? 0 : (bytesProcessed / tib) * 6.25
+        return ClientReply.Ok(Json {
+            bytesProcessed,
+            estimatedCostUsd,
+            cacheHit,
+            pricingNote: "$6.25 per TiB scanned (BigQuery on-demand)"
+        })
+    })
+
+    capabilities.put("introspectResource", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        accountId := args.length > 1 ? args[1].asText() : ""
+        parts := split(resourceId, ":")
+        typeId := parts.length > 1 ? parts[1] : ""
+        res := typeId == "spanner-database"
+            ? introspectSpannerDatabase(ctx, httpService, resourceId, accountId)
+            : introspectBigQueryDataset(ctx, httpService, resourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("tables"))
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        keyPath := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : jsonValue(null)
+        var bodyBase64 = ""
+        var contentType = "application/octet-stream"
+        if file.kind() == "object" {
+            bodyBase64 = file.text("bodyBase64") != "" ? file.text("bodyBase64") : file.text("base64")
+            if file.text("contentType") != "" { contentType = file.text("contentType") }
+            else if file.text("type") != "" { contentType = file.text("type") }
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+        }
+        if args.length > 3 && args[3].kind() == "string" && args[3].asText() != "" {
+            contentType = args[3].asText()
+        }
+        res := runUploadStorageObject(ctx, httpService, bucket, keyPath, bodyBase64, contentType)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        keyPath := args.length > 1 ? args[1].asText() : ""
+        res := runDeleteStorageObject(ctx, httpService, bucket, keyPath)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        keyPath := args.length > 1 ? args[1].asText() : ""
+        res := runMakeStorageFolder(ctx, httpService, bucket, keyPath)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("listArtifacts", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        params := args.length > 3 ? args[3] : Json {}
+        res := runListArtifacts(ctx, httpService, loadOne, typeId, resourceId, accountId, params)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("listSecretVersions", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        res := runListSecretVersions(ctx, httpService, loadOne, typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("versions"))
+    })
+
+    capabilities.put("accessSecretVersion", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        versionId := args.length > 3 ? args[3].asText() : ""
+        res := runAccessSecretVersion(ctx, httpService, loadOne, typeId, resourceId, accountId, versionId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(jsonValue(res.text("value")))
+    })
+
+    capabilities.put("addSecretVersion", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        val := args.length > 3 ? args[3].asText() : ""
+        res := runAddSecretVersion(ctx, httpService, loadOne, typeId, resourceId, accountId, val)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("version"))
+    })
+
+    capabilities.put("modifySecretVersion", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        versionId := args.length > 3 ? args[3].asText() : ""
+        action := args.length > 4 ? args[4].asText() : ""
+        res := runModifySecretVersion(ctx, httpService, loadOne, typeId, resourceId, accountId, versionId, action)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("version"))
+    })
+
+    // -----------------------------------------------------------------------
+    // Typed PluginClient
+    // -----------------------------------------------------------------------
+
+    return PluginClient {
+        verifyCredentials: () => {
+            return ClientReply.Ok(runGcpPreflight(key, project, billingExportTable, httpService))
+        },
+
+        listResources: (typeId: string, accountId: string) => {
+            res := loadList(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := loadOne(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        renderDetail: (resource: Json) => {
+            rtId := resource.text("resourceTypeId")
+            base := gcpRenderDetail(project, resourceTypes, resource)
+            detail := withDetailMetricsCapability(base, resourceTypes, rtId, 3600000)
+            instPricing := gcpInstancePricing(resource)
+            if instPricing.present() && instPricing.kind() == "object" {
+                return ClientReply.Ok(detail.set("instancePricing", instPricing))
+            }
+            return ClientReply.Ok(detail)
+        },
+
+        enrichDetail: (resource: Json) => {
+            return ClientReply.Ok(runEnrichDetail(ctx, httpService, resource))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if outputKey == "nodeHourlyRates" {
+                if typeId != "gke-cluster" { return ClientReply.Ok(jsonValue("")) }
+                return ClientReply.Ok(jsonValue(gkeNodeHourlyRates(resourceId)))
+            }
+            res := resolveOutputWithSecrets(ctx, httpService, secretsService, loadOne, typeId, resourceId, outputKey, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(res.text("value")))
+        },
+
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+            res := gcpGetCreateConfig(ctx, httpService, machineTypeSpecCache, typeId, parentId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("config"))
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+            res := gcpCreateResource(ctx, httpService, typeId, accountId, fields, parentId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            if typeId == "gce-instance" {
+                machineType := fields.text("machineType")
+                if machineType == "" {
+                    return ClientReply.Err("GCP plugin: machineType is the only editable VM instance field", 0)
+                }
+                rRes := loadOne(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                upRes := setGceInstanceMachineType(ctx, httpService, rRes.get("resource"), machineType)
+                if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+                refreshed := loadOne(typeId, resourceId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+                return ClientReply.Ok(refreshed.get("resource"))
+            }
+
+            if typeId == "cloud-run-job" || typeId == "memorystore-valkey" {
+                rRes := loadOne(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                upRes := typeId == "cloud-run-job"
+                    ? updateCloudRunJob(ctx, httpService, rRes.get("resource"), fields)
+                    : updateMemorystoreValkey(ctx, httpService, rRes.get("resource"), fields)
+                if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+                refreshed := loadOne(typeId, resourceId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+                return ClientReply.Ok(refreshed.get("resource"))
+            }
+
+            if typeId == "ssl-policy" {
+                rRes := loadOne(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                upRes := updateSslPolicy(ctx, httpService, rRes.get("resource"), fields)
+                if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+                refreshed := loadOne(typeId, resourceId, accountId)
+                if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+                return ClientReply.Ok(refreshed.get("resource"))
+            }
+
+            if typeId == "cloud-dns-record-set" {
+                extId := externalIdFromResourceId(resourceId)
+                slash := indexOf(extId, "/")
+                if slash < 0 {
+                    return ClientReply.Err("Cloud DNS: invalid record set externalId \"" + extId + "\"", 0)
+                }
+                zoneName := substring(extId, 0, slash)
+                recordKey := substring(extId, slash + 1, len(extId))
+                colon := indexOf(recordKey, ":")
+                if colon < 0 {
+                    return ClientReply.Err("Cloud DNS: invalid record key \"" + recordKey + "\"", 0)
+                }
+                recType := substring(recordKey, 0, colon)
+                recName := substring(recordKey, colon + 1, len(recordKey))
+
+                getUrl := "https://dns.googleapis.com/dns/v1/projects/" + project +
+                    "/managedZones/" + zoneName + "/rrsets/" + encodeUrlComponent(recName) + "/" + recType
+                getRes := gcpGet(ctx, httpService, getUrl)
+                if !getRes.flag("ok") {
+                    return ClientReply.Err("Cloud DNS API " + getRes.num("status") + ": " + getRes.text("rawBody"), getRes.num("status"))
+                }
+                current := getRes.get("data")
+                curTtl := current.get("ttl").kind() == "number" ? current.num("ttl") : 300
+                ttl := fields.get("ttl").present() && fields.text("ttl") != ""
+                    ? parseNumOr(fields.text("ttl"), curTtl)
+                    : curTtl
+
+                var rrdatas: string[] = []
+                if fields.get("rrdatas").present() {
+                    for piece in split(fields.text("rrdatas"), ",") {
+                        trimmed := trim(piece)
+                        if trimmed != "" { rrdatas.push(trimmed) }
+                    }
+                } else {
+                    for item in current.rows("rrdatas") {
+                        rrdatas.push(item.asText())
+                    }
+                }
+
+                var curRrdatas: string[] = []
+                for item in current.rows("rrdatas") {
+                    curRrdatas.push(item.asText())
+                }
+
+                changeUrl := "https://dns.googleapis.com/dns/v1/projects/" + project +
+                    "/managedZones/" + zoneName + "/changes"
+                changeBody := Json {
+                    deletions: [Json {
+                        name: recName,
+                        "type": recType,
+                        ttl: curTtl,
+                        rrdatas: curRrdatas
+                    }],
+                    additions: [Json {
+                        name: recName,
+                        "type": recType,
+                        ttl,
+                        rrdatas
+                    }]
+                }
+                changeRes := gcpPost(ctx, httpService, changeUrl, changeBody)
+                if !changeRes.flag("ok") {
+                    return ClientReply.Err("Cloud DNS API " + changeRes.num("status") + ": " + changeRes.text("rawBody"), changeRes.num("status"))
+                }
+
+                shortName := endsWith(recName, ".") ? substring(recName, 0, len(recName) - 1) : recName
+                stamp := nowIso()
+                return ClientReply.Ok(Json {
+                    id: resourceId,
+                    pluginId: "gcp",
+                    resourceTypeId: "cloud-dns-record-set",
+                    accountId,
+                    displayName: recType + " " + shortName,
+                    fields: Json {
+                        "type": recType,
+                        name: shortName,
+                        rrdatas: join(rrdatas, ", "),
+                        ttl,
+                        zoneName
+                    },
+                    resolvedOutputs: Json {},
+                    secretStates: [],
+                    externalId: extId,
+                    createdAt: stamp,
+                    updatedAt: stamp
+                })
+            }
+
+            return ClientReply.Err("GCP plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := runDeleteResource(ctx, httpService, loadOne, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Void
+        },
+
+        estimateCost: (typeId: string, fields: Json) => {
+            return ClientReply.Ok(estimateCostInternal(typeId, fields))
+        },
+
+        getCreateSizePricing: (typeId: string, request: Json) => {
+            if typeId != "gce-instance" && typeId != "gke-cluster" {
+                return ClientReply.Ok(Json {})
+            }
+            zone := request.text("regionId") != "" ? request.text("regionId") : "us-central1-a"
+            res := estimateMachineTypesMonthly(request.rows("sizes"), zone)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("prices"))
+        },
+
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => {
+            res := runGetLogs(ctx, httpService, loadOne, typeId, resourceId, accountId, options)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("result"))
+        },
+
+        listStorageObjects: (bucket: string, prefix: Json) => {
+            pref := prefix.present() && prefix.kind() != "null" ? prefix.asText() : ""
+            res := runListStorageObjects(ctx, httpService, bucket, pref)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("objects"))
+        },
+
+        getStorageAccessToken: () => {
+            tokRes := fetchAccessToken(key, httpService)
+            if !tokRes.flag("ok") { return ClientReply.Err(tokRes.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(tokRes.text("token")))
+        },
+
+        invokeAction: (actionId: string, resource: Json, args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            var accountId = resource.text("accountId") != "" ? resource.text("accountId") : args.text("accountId")
+            if accountId == "" {
+                firstColon := indexOf(resourceId, ":")
+                if firstColon > 0 { accountId = substring(resourceId, 0, firstColon) }
+            }
+            if typeId == "instance-group" && actionId == "restart-replace" {
+                rRes := loadOne(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                res := restartReplaceInstanceGroup(ctx, httpService, rRes.get("resource"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Void
+            }
+            if typeId == "gce-instance" && (actionId == "start" || actionId == "stop") {
+                rRes := loadOne(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                res := setGceInstancePower(ctx, httpService, rRes.get("resource"), actionId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Void
+            }
+            if typeId == "cloud-run-job" && (actionId == "execute" || actionId == "cancel-latest") {
+                rRes := loadOne(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                res := actionId == "execute"
+                    ? runCloudRunJob(ctx, httpService, rRes.get("resource"))
+                    : cancelLatestCloudRunJobExecution(ctx, httpService, rRes.get("resource"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("GCP plugin: invokeAction \"" + actionId + "\" not supported for type \"" + typeId + "\"", 0)
+        },
+
+        renderSidebarItem: (resource: Json) => {
+            fields := resource.get("fields")
+            statusVal := fields.text("status") != "" ? fields.text("status") : fields.text("state")
+            st := resource.text("resourceTypeId") == "log-sink" ? "info" : gcpStatus(statusVal)
+            return Json {
+                id: resource.text("id"),
+                label: resource.text("displayName"),
+                status: Json { kind: "status-dot", status: st }
+            }
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            res := runFetchMetricSeries(ctx, httpService, loadOne, typeId, resourceId, accountId, timeRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("series"))
+        },
+
+        fetchCostData: (opts: Json) => {
+            dateRange := opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("costRange").kind() == "object"
+                    ? opts.get("costRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            res := fetchGcpCostData(ctx, httpService, billingExportTable, dateRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := runFetchDashboardStats(ctx, httpService, loadOne, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("stats"))
+        },
+
+        fetchQuotas: (_opts: Json) => {
+            res := fetchGcpQuotas(ctx, httpService)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("quotas"))
+        },
+
+        capabilities
+    }
+}

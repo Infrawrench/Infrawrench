@@ -1,0 +1,132 @@
+import { jsonValue } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { join, contains } from "std/str"
+import { requireListPage, listPageError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func makeContext(apiKey: string, region: Json, caCert: string) Json {
+    return Json {
+        apiKey,
+        region,
+        caCert
+    }
+}
+
+func scalarString(val: Json) string {
+    k := val.kind()
+    if k == "number" { return "" + val.asNum() }
+    if k == "boolean" { return val.asBool() ? "true" : "false" }
+    return val.asText()
+}
+
+func appendQueryParam(parts: string[], name: string, val: Json) void {
+    if !val.present() || val.kind() == "null" { return }
+    if val.kind() == "string" && val.asText() == "" { return }
+    if val.kind() == "array" {
+        for item in val.list() {
+            if !item.present() || item.kind() == "null" { continue }
+            parts.push(encodeUrlComponent(name) + "=" + encodeUrlComponent(scalarString(item)))
+        }
+        return
+    }
+    parts.push(encodeUrlComponent(name) + "=" + encodeUrlComponent(scalarString(val)))
+}
+
+export func queryString(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for name in query.keys() {
+        val := query.get(name)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "object" {
+            for field in val.keys() {
+                appendQueryParam(parts, name + "." + field, val.get(field))
+            }
+        } else {
+            appendQueryParam(parts, name, val)
+        }
+    }
+    return join(parts, "&")
+}
+
+func requestVersion(ctx: Json, httpService: HttpHostServices, version: number, method: string, path: string, query: Json, body: Json) Json {
+    qs := queryString(query)
+    fullPath := qs == "" ? path : (contains(path, "?") ? path + "&" + qs : path + "?" + qs)
+    baseUrl := ctx.get("region").text("apiUrl") + "/mgmt/openapi/" + version
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: "Coralogix",
+        url: baseUrl + fullPath,
+        errorPath: path,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + ctx.text("apiKey")
+        },
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+}
+
+export func apiV5Get(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return requestVersion(ctx, httpService, 5, "GET", path, query, jsonValue(null))
+}
+
+export func apiV5Post(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return requestVersion(ctx, httpService, 5, "POST", path, query, body)
+}
+
+export func apiV5Put(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return requestVersion(ctx, httpService, 5, "PUT", path, query, body)
+}
+
+export func apiV5Delete(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return requestVersion(ctx, httpService, 5, "DELETE", path, query, jsonValue(null))
+}
+
+export func apiV4Get(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return requestVersion(ctx, httpService, 4, "GET", path, query, jsonValue(null))
+}
+
+export func apiV4Post(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return requestVersion(ctx, httpService, 4, "POST", path, query, body)
+}
+
+export func listIn(page: Json, key: string, path: string) Json {
+    if !page.present() || page.kind() != "object" {
+        errJs := listPageError("Coralogix", path, key, jsonValue(null), page)
+        return Json {
+            ok: false,
+            incompleteList: true,
+            items: [],
+            error: errJs.errorMessage()
+        }
+    }
+    found := page.get(key)
+    if !found.exists() {
+        return Json { ok: true, items: [] }
+    }
+    req := requireListPage(page, "Coralogix", path, key)
+    if !req.flag("ok") {
+        return Json {
+            ok: false,
+            incompleteList: true,
+            items: [],
+            error: req.text("error")
+        }
+    }
+    return Json { ok: true, items: req.get("items") }
+}
+
+export func isPermissionError(res: Json) bool {
+    status := res.num("status")
+    return status == 401 || status == 403
+}
+
+export func isMissingRoute(res: Json) bool {
+    status := res.num("status")
+    return status == 404 || status == 405 || status == 501
+}

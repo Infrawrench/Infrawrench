@@ -1,0 +1,113 @@
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { encodeUrlComponent } from "std/url"
+import { SettingsHost, readSettings, writeSettings } from "../operations"
+import { textOr } from "../../records"
+import { Feedback } from "../trackers/Common"
+import { removeAccess } from "../access/requests"
+import { RecordingPolicy } from "./Policy"
+import { Sessions } from "./Sessions"
+
+func policyResponse(data: Json) Json {
+    if data.get("usage").kind() != "object" || data.get("enabled").kind() != "boolean" || data.num("retentionDays") < 1 {
+        return Json { error: textOr(data.text("error"),"Could not load recording settings") }
+    }
+    return data
+}
+
+export func SessionRecordingsSettingsSection(host: SettingsHost) {
+    read := hasOrgPermission(host.grants,"session-recordings:read")
+    write := hasOrgPermission(host.grants,"session-recordings:write")
+    var scope = ""
+    var policy = Json {}
+    var records = Json {}
+    var status = ""
+    var version = 0
+    var requested = -1
+    var query = ""
+    var generation = 0
+    var busy = false
+    var issue = ""
+    var selected = ""
+    context := host.scope
+    if scope != context {
+        scope = context
+        policy = Json {}
+        records = Json {}
+        status = ""
+        version = version + 1
+        generation = generation + 1
+        query = ""
+        busy = false
+        issue = ""
+        selected = ""
+    }
+    if read && requested != version {
+        requested = version
+        ticket := version
+        spawn (() => {
+            result := policyResponse(readSettings(host,"/session-recordings/settings"))
+            if ticket == version { policy = result }
+        })()
+    }
+    lookup := context + "/" + version + "/" + status
+    if read && query != lookup {
+        query = lookup
+        generation = generation + 1
+        ticket := generation
+        path := "/session-recordings" + (status == "" ? "" : "?status=" + encodeUrlComponent(status))
+        records = Json {}
+        selected = ""
+        spawn (() => {
+            result := readSettings(host,path)
+            if ticket != generation { return }
+            if result.kind() == "array" { records = result }
+            else { records = Json { error: textOr(result.text("error"),"Could not load recordings") } }
+        })()
+    }
+    save := (patch: Json) => {
+        if busy || !read || !write || !policy.get("usage").present() { return }
+        previous := policy
+        busy = true
+        issue = ""
+        policy = previous.merge(patch)
+        spawn (() => {
+            result := policyResponse(writeSettings(host,"PUT","/session-recordings/settings",patch.encode()))
+            if scope != context { return }
+            busy = false
+            issue = result.text("error")
+            policy = issue == "" ? result : previous
+        })()
+    }
+    remove := (id: string) => {
+        if busy || !read || !write || id == "" { return }
+        busy = true
+        issue = ""
+        spawn (() => {
+            problem := removeAccess(host,"session-recordings",id)
+            if scope != context { return }
+            busy = false
+            issue = problem
+            if problem == "" { version = version + 1 }
+        })()
+    }
+    failure := textOr(policy.text("error"),records.text("error"))
+    return (
+        <div class="flex flex-col shrink-0 gap-6">
+            <div class="flex flex-col gap-1">
+                <h1 class="text-xl font-semibold">Session recordings</h1>
+                <p class="text-sm text-on-surface-muted whitespace-normal">Replayable records of SSH sessions opened through the cloud. Recordings download as standard <code>.cast</code> files you can play with <code>asciinema play</code>.</p>
+            </div>
+            {!read ? <p class="text-sm text-on-surface-muted whitespace-normal">Your role does not include <code>session-recordings:read</code>, so you cannot see the organization’s recorded sessions.</p> : null}
+            {read && (issue != "" || failure != "") ? (
+                <Feedback problem={textOr(issue,failure)} notice="" retry={failure != "" && !busy}
+                    onRetry={() => { issue = ""; version = version + 1 }} />
+            ) : null}
+            {read && policy.get("usage").present() ? <RecordingPolicy policy={policy} write={write} busy={busy} save={save} /> : null}
+            {read ? (
+                <Sessions org={host.org} token={host.token} scope={context} records={records} status={status} selected={selected}
+                    enabled={policy.flag("enabled")} ready={policy.get("usage").present()} busy={busy} write={write}
+                    change={(value: string) => { status = value }} watch={(id: string) => { selected = selected == id ? "" : id }} remove={remove} />
+            ) : null}
+        </div>
+    )
+}

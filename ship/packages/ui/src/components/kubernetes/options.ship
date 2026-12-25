@@ -1,0 +1,87 @@
+import { compareLabels } from "std/intl"
+import { sorted, groupBy, map } from "std/collections"
+import { indexBy } from "std/json"
+import { toUpper } from "std/str"
+import { textOr } from "../records"
+import { folderTree } from "../costReports/folders"
+import { costRangeOptions } from "../dashboard/periods"
+
+export func categoryNames() Json {
+    return Json {
+        cpu: "CPU", memory: "Memory", gpu: "GPU", storage: "Storage", network: "Network",
+        control_plane: "Control plane", compute: "CPU and memory (combined)"
+    }
+}
+
+export func groups() Json {
+    return Json {
+        cluster: "Cluster", namespace: "Namespace", workload: "Workload", label: "Label",
+        node_pool: "Node pool", category: "Cost category"
+    }
+}
+
+export func granularities() Json {
+    return Json { day: "Daily", week: "Weekly", month: "Monthly" }
+}
+
+export func usageStates() Json[] {
+    return [
+        Json { id: "used", label: "Used", color: "#34d399" },
+        Json { id: "unused", label: "Requested, unused", color: "#fbbf24" },
+        Json { id: "unmeasured", label: "Unmeasured", color: "#9ca3af" },
+        Json { id: "idle", label: "Idle", color: "#f87171" },
+        Json { id: "overhead", label: "Overhead", color: "#64748b" }
+    ]
+}
+
+export func limits() Json {
+    return Json { maxNameLength: 120, maxDescriptionLength: 2000, maxFilters: 20, maxFilterValues: 200, maxRangeDays: 366 }
+}
+
+export func choices(names: Json) Json[] {
+    return map(names.keys(),(id: string) => Json { id, label: names.text(id) })
+}
+
+export func plain(values: Json[]) Json[] {
+    return map(values,(item: Json) => Json { id: item, label: item })
+}
+
+func folderId(report: Json, byId: Json) string {
+    id := report.text("folderId")
+    return byId.get(id).present() ? id : ""
+}
+
+func sectionOrder(a: Json, b: Json) number {
+    if a.flag("root") { return 1 }
+    if b.flag("root") { return -1 }
+    return compareLabels(a.text("name"),b.text("name"))
+}
+
+export func sections(reports: Json[], folders: Json[]) Json[] {
+    byId := indexBy(folders,"id")
+    var rows: Json[] = []
+    for group in groupBy(reports,(report: Json) => folderId(report,byId)) {
+        id := folderId(group[0],byId)
+        name := id == "" ? "Not in a folder" : byId.get(id).text("name")
+        rows.push(Json { name, root: id == "", reports: group })
+    }
+    ordered := sorted(rows,(a: Json,b: Json) => sectionOrder(a,b))
+    return map(ordered,(row: Json) => Json { label: toUpper(row.text("name")), reports: row.rows("reports") })
+}
+
+export func editorOptions(folders: Json[], options: Json) Json {
+    labelGroups := Json { k8s_pod_label: "Pod labels", k8s_node_label: "Node labels", k8s_pvc_label: "Volume labels", k8s: "Kubernetes" }
+    var labels: Json[] = []
+    for row in options.rows("labelKeys") {
+        group := textOr(labelGroups.text(row.text("group")),"Tags")
+        for key in row.rows("keys") { labels.push(Json { id: key.get("key"), label: key.get("name"), group }) }
+    }
+    paths := map(folderTree(folders),(row: Json) => Json { id: row.get("node").get("id"), label: row.get("path") })
+    return Json {
+        ranges: costRangeOptions(), granularities: choices(granularities()), groups: choices(groups()),
+        categories: choices(categoryNames()), limits: limits(), labels,
+        folders: sorted(paths,(a: Json,b: Json) => compareLabels(a.text("label"),b.text("label"))),
+        cluster: map(options.rows("clusters"),(item: Json) => Json { id: item.get("id"), label: item.get("name") }),
+        region: plain(options.rows("regions")), namespace: plain(options.rows("namespaces")), node_pool: plain(options.rows("nodePools"))
+    }
+}

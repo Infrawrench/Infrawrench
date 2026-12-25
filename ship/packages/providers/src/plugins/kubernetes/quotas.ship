@@ -1,0 +1,94 @@
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { startsWith, substring, len } from "std/str"
+import { parseQuantity } from "./quantity"
+import { k8sFetch } from "./shared"
+
+export func resourceLabel(key: string) string {
+    if key == "requests.cpu" { return "CPU requests" }
+    if key == "limits.cpu" { return "CPU limits" }
+    if key == "requests.memory" { return "Memory requests" }
+    if key == "limits.memory" { return "Memory limits" }
+    if key == "requests.storage" { return "Storage requests" }
+    if key == "requests.ephemeral-storage" { return "Ephemeral storage requests" }
+    if key == "limits.ephemeral-storage" { return "Ephemeral storage limits" }
+    if key == "cpu" { return "CPU" }
+    if key == "memory" { return "Memory" }
+    if key == "pods" { return "Pods" }
+    if key == "services" { return "Services" }
+    if key == "secrets" { return "Secrets" }
+    if key == "configmaps" { return "ConfigMaps" }
+    if key == "replicationcontrollers" { return "Replication controllers" }
+    if key == "resourcequotas" { return "Resource quotas" }
+    if key == "persistentvolumeclaims" { return "Persistent volume claims" }
+    if key == "services.loadbalancers" { return "LoadBalancer services" }
+    if key == "services.nodeports" { return "NodePort services" }
+    if startsWith(key, "count/") { return substring(key, 6, len(key)) }
+    return key
+}
+
+export func unitForResource(key: string) string {
+    var bare = key
+    if startsWith(bare, "requests.") {
+        bare = substring(bare, 9, len(bare))
+    } else if startsWith(bare, "limits.") {
+        bare = substring(bare, 7, len(bare))
+    }
+    if bare == "cpu" { return "cores" }
+    if bare == "memory" || bare == "storage" || bare == "ephemeral-storage" { return "bytes" }
+    return ""
+}
+
+export func quotaReadingsFor(quota: Json) Json[] {
+    meta := quota.get("metadata")
+    namespace := meta.text("namespace")
+    name := meta.text("name")
+    if namespace == "" || name == "" { return [] }
+
+    statusObj := quota.get("status")
+    hard := statusObj.get("hard")
+    used := statusObj.get("used")
+    if hard.kind() != "object" { return [] }
+
+    var readings: Json[] = []
+    for key in hard.keys() {
+        limRes := parseQuantity(hard.get(key))
+        if !limRes.flag("ok") || limRes.num("value") <= 0 { continue }
+        limit := limRes.num("value")
+
+        var usedValue = 0
+        if used.kind() == "object" && used.get(key).present() {
+            uRes := parseQuantity(used.get(key))
+            if !uRes.flag("ok") { continue }
+            usedValue = uRes.num("value")
+        }
+
+        unit := unitForResource(key)
+        var entry = Json {
+            id: "resourcequota/" + namespace + "/" + name + "/" + key,
+            service: namespace,
+            name: resourceLabel(key) + " (" + name + ")",
+            limit,
+            used: usedValue,
+            adjustable: true,
+            docsUrl: "https://kubernetes.io/docs/concepts/policy/resource-quotas/"
+        }
+        if unit != "" {
+            entry = entry.set("unit", jsonValue(unit))
+        }
+        readings.push(entry)
+    }
+    return readings
+}
+
+export func fetchK8sQuotas(parsed: Json, services: HostServices) Json {
+    res := k8sFetch(parsed, services, "/api/v1/resourcequotas", Json {})
+    if !res.flag("ok") { return res }
+    var readings: Json[] = []
+    for item in res.get("data").rows("items") {
+        for r in quotaReadingsFor(item) {
+            readings.push(r)
+        }
+    }
+    return Json { ok: true, quotas: readings }
+}

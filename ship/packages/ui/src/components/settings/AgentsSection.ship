@@ -1,0 +1,217 @@
+import { now, isoMillis } from "std/time"
+import { floor } from "std/math"
+import { includes } from "std/collections"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { strings, textOr } from "../records"
+import { ScopeChoices } from "../agents/Scopes"
+import { SettingsHost, readSettings, writeSettings } from "./operations"
+import { credentialGroups, credentialAction, scopeSummary, providerSummary, registrationDirectory } from "./AgentLabels"
+import { togglePermission } from "./team/roles"
+
+func agentName(row: Json) string {
+    return textOr(row.text("label"),"Unnamed agent")
+}
+
+func agentWhen(iso: string) string {
+    if iso == "" { return "never" }
+    minutes := floor((now() - isoMillis(iso)) / 60000)
+    if minutes < 1 { return "just now" }
+    if minutes < 60 { return "" + minutes + "m ago" }
+    if minutes < 1440 { return "" + floor(minutes / 60) + "h ago" }
+    return "" + floor(minutes / 1440) + "d ago"
+}
+
+func secondary() string {
+    return "px-3 py-1.5 text-sm font-medium border border-border hover:bg-surface-overlay disabled:opacity-50 text-on-surface-secondary rounded-lg"
+}
+
+func ScopeEditor(link: Json, agent: Json, scopes: string[], providers: string[], saving: bool, failure: string,
+    chooseScope: (id: string) => void, limit: (id: string) => void, save: () => void, cancel: () => void) {
+    groups := credentialGroups(link,providers.length > 0)
+    return (
+        <div class="flex flex-col gap-3 py-2">
+            <p class="text-sm font-medium">{"Scopes for " + agentName(agent)}</p>
+            <ScopeChoices groups={groups} selected={scopes} columns={2} disabled={saving} toggle={chooseScope} />
+            {link.rows("providers").length > 0 ? (
+                <div class="flex flex-col gap-1" role="group" ariaLabel="Only these providers">
+                    <span class="text-xs font-medium text-on-surface-secondary">Only these providers (leave all unticked for every provider)</span>
+                    <p class="text-xs text-on-surface-tertiary whitespace-normal">Limiting to providers applies to resource, secret and object storage permissions only, so with providers chosen those are the only ones offered.</p>
+                    <div class="flex flex-wrap gap-x-4 gap-y-1">
+                        {link.rows("providers").map((provider) => (
+                            <label class="flex items-center gap-2 text-xs" htmlFor={"agent-provider-" + provider.text("id")}>
+                                <input id={"agent-provider-" + provider.text("id")} type="checkbox" ariaLabel={provider.text("displayName")}
+                                    checked={includes(providers,provider.text("id"))} disabled={saving}
+                                    onChange={(checked: bool) => { if !saving { limit(provider.text("id")) } }} />
+                                <span>{provider.text("displayName")}</span>
+                            </label>
+                        ))}
+                    </div>
+                </div>
+            ) : null}
+            {failure != "" ? <p role="alert" class="text-xs text-danger whitespace-normal">{failure}</p> : null}
+            <div class="flex gap-2">
+                <button disabled={saving} class="px-3 py-1.5 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg"
+                    onClick={save}>{saving ? "Saving…" : "Save"}</button>
+                <button disabled={saving} class={secondary()} onClick={cancel}>Cancel</button>
+            </div>
+        </div>
+    )
+}
+
+func Platform(link: Json, canManage: bool, editing: string, scopes: string[], providers: string[], busy: bool, saving: bool, failure: string,
+    edit: (agent: Json) => void, chooseScope: (id: string) => void, limit: (id: string) => void, act: (action: string, id: string) => void) {
+    agents := link.rows("agents")
+    approver := link.get("approvedBy")
+    approved := approver.present() ? "Approved by " + approver.text("email") : "The person who approved this no longer exists"
+    return (
+        <div class="border border-border rounded-xl p-5 flex flex-col gap-3">
+            <div class="flex items-start gap-4">
+                <div class="flex-1 min-w-0 flex flex-col gap-1">
+                    <div class="flex items-baseline gap-2">
+                        <span class="text-sm font-medium truncate">{link.text("label")}</span>
+                        <span class="text-xs text-on-surface-tertiary font-mono">{link.text("platform")}</span>
+                    </div>
+                    <p class="text-xs text-on-surface-tertiary whitespace-normal">{approved + " · connected " + agentWhen(link.text("createdAt")) + " · last used " + agentWhen(link.text("lastSeenAt"))}</p>
+                    <p class="text-xs text-on-surface-tertiary whitespace-normal">{"May grant: " + scopeSummary(link.rows("effectiveScopes"),"nothing")}</p>
+                </div>
+                {canManage ? <button class={secondary()} disabled={busy} onClick={() => { act("platform",link.text("id")) }}>Revoke</button> : null}
+            </div>
+            <div class="border-l-2 border-border pl-3 flex flex-col gap-2">
+                {agents.length == 0 ? <p class="text-xs text-on-surface-tertiary">This platform has not made any agents yet.</p> : null}
+                {agents.map((agent) => (
+                    canManage && editing != "" && editing == agent.text("id") ? (
+                        <ScopeEditor link={link} agent={agent} scopes={scopes} providers={providers} saving={saving} failure={failure}
+                            chooseScope={chooseScope} limit={limit} save={() => { act("save",agent.text("id")) }} cancel={() => { edit(Json {}) }} />
+                    ) : (
+                        <div class="flex items-start gap-4">
+                            <div class="flex flex-col flex-1 min-w-0">
+                                <p class="text-sm truncate">{agentName(agent)}</p>
+                                <p class="text-xs text-on-surface-tertiary whitespace-normal">{scopeSummary(agent.rows("scopes"),"No scopes")}</p>
+                                <p class="text-xs text-on-surface-tertiary whitespace-normal">{providerSummary(link,agent.rows("providers")) + " · last used " + agentWhen(agent.text("lastSeenAt"))}</p>
+                            </div>
+                            {canManage ? (
+                                <div class="flex gap-2 shrink-0">
+                                    <button class={secondary()} disabled={busy} onClick={() => { edit(agent) }}>Edit scopes</button>
+                                    <button class={secondary()} disabled={busy} onClick={() => { act("revoke",agent.text("id")) }}>Revoke</button>
+                                </div>
+                            ) : null}
+                        </div>
+                    )
+                ))}
+            </div>
+        </div>
+    )
+}
+
+func ClaimedAgent(row: Json, canManage: bool, busy: bool, revoke: () => void) {
+    revoked := row.text("revokedAt") != ""
+    return (
+        <div class="border border-border rounded-xl p-5 flex items-start gap-4">
+            <div class="flex-1 min-w-0 flex flex-col">
+                <div class="flex gap-2 items-baseline mb-1">
+                    <span class="text-sm font-medium truncate">{agentName(row)}</span>
+                    {revoked ? <span class="text-xs text-danger">revoked</span> : row.text("claimedAt") == "" ? <span class="text-xs text-warning">unclaimed</span> : null}
+                </div>
+                <p class="text-xs text-on-surface-tertiary">{(row.text("prefix") == "" ? "external credential" : row.text("prefix") + "…") + " · last used " + agentWhen(row.text("lastSeenAt"))}</p>
+                <p class="text-xs text-on-surface-tertiary">{row.text("claimedByEmail") == "" ? "Never claimed by a person" : "Claimed by " + row.text("claimedByEmail")}</p>
+            </div>
+            {canManage && !revoked ? <button class={secondary()} disabled={busy} onClick={revoke}>Revoke</button> : null}
+        </div>
+    )
+}
+
+export func AgentsSettingsSection(host: SettingsHost) {
+    canManage := hasOrgPermission(host.grants,"team:invite")
+    scope := host.scope
+    var owner = ""
+    var requested = ""
+    var refresh = 0
+    var data = Json {}
+    var loading = true
+    var pending = ""
+    var issue = ""
+    var failure = ""
+    var editing = ""
+    var scopes: string[] = []
+    var providers: string[] = []
+    if owner != scope {
+        owner = scope; requested = ""; refresh = 0; data = Json {}
+        loading = true; pending = ""; issue = ""; failure = ""; editing = ""
+        scopes = []; providers = []
+    }
+    ticket := scope + "/" + refresh
+    if requested != ticket {
+        requested = ticket; loading = true; issue = ""
+        spawn (() => {
+            registrations := readSettings(host,"/agent-registrations")
+            if requested != ticket { return }
+            links := readSettings(host,"/agent-links")
+            if requested != ticket { return }
+            next := registrationDirectory(registrations,links)
+            issue = next.text("error")
+            if issue == "" { data = next }
+            loading = false
+        })()
+    }
+    busy := pending != ""
+    edit := (row: Json) => {
+        if pending != "" || !canManage || ticket != requested { return }
+        editing = row.text("id"); failure = ""
+        scopes = strings(row.rows("scopes")); providers = strings(row.rows("providers"))
+    }
+    act := (action: string, id: string) => {
+        if pending != "" || loading || ticket != requested || (action == "save" && id != editing) { return }
+        request := credentialAction(host.grants,data,action,id,scopes,providers)
+        if request.text("method") == "" { return }
+        pending = action; failure = ""; issue = ""
+        body := action == "save" ? request.get("body").encode() : ""
+        spawn (() => {
+            result := writeSettings(host,request.text("method"),request.text("path"),body)
+            if requested != ticket { return }
+            pending = ""
+            if result.text("error") != "" || !result.present() {
+                if action == "save" {
+                    failure = textOr(result.text("error"),"Could not save these scopes")
+                } else {
+                    issue = textOr(result.text("error"),action == "platform" ? "Could not revoke that platform" : "Could not revoke that agent")
+                }
+                return
+            }
+            editing = ""; scopes = []; providers = []
+            refresh = refresh + 1
+        })()
+    }
+    if loading { return <p role="status" class="text-sm text-on-surface-tertiary">Loading…</p> }
+    return (
+        <div class="flex flex-col gap-6">
+            <p class="text-sm text-on-surface-tertiary whitespace-normal">Agents that registered themselves and were claimed into this organization, and agents made by platforms you connected. An agent can never manage billing, mint API keys, invite people, or revoke another agent.</p>
+            {issue != "" ? (
+                <div class="flex items-center gap-3">
+                    <p role="alert" class="text-xs text-danger whitespace-normal">{issue}</p>
+                    <button class={secondary()} disabled={busy} onClick={() => { refresh = refresh + 1 }}>Retry</button>
+                </div>
+            ) : null}
+            <div class="flex flex-col gap-2">
+                <h3 class="text-sm font-semibold">Connected platforms</h3>
+                {data.rows("links").length == 0 ? (
+                    <p class="border border-border rounded-xl p-5 text-sm text-on-surface-tertiary whitespace-normal">No platforms are connected. A platform such as Nibblets asks to connect by showing you a code to approve.</p>
+                ) : null}
+                {data.rows("links").map((link) => (
+                    <Platform link={link} canManage={canManage} editing={editing} scopes={scopes} providers={providers}
+                        busy={busy} saving={pending == "save"} failure={failure} edit={edit} act={act}
+                        chooseScope={(id: string) => { if pending == "" { scopes = togglePermission(scopes,id) } }}
+                        limit={(id: string) => { if pending == "" { providers = togglePermission(providers,id) } }} />
+                ))}
+            </div>
+            <div class="flex flex-col gap-2">
+                <h3 class="text-sm font-semibold">Claimed agents</h3>
+                {data.rows("standalone").length == 0 ? (
+                    <p class="border border-border rounded-xl p-5 text-sm text-on-surface-tertiary">No agents have been claimed into this organization.</p>
+                ) : null}
+                {data.rows("standalone").map((row) => (
+                    <ClaimedAgent row={row} canManage={canManage} busy={busy} revoke={() => { act("revoke",row.text("id")) }} />
+                ))}
+            </div>
+        </div>
+    )
+}

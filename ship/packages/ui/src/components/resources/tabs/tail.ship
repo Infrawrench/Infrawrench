@@ -1,0 +1,48 @@
+import { includes, sorted } from "std/collections"
+import { finite, parseNumber, round } from "std/math"
+
+const PRESETS = [100, 500, 1000, 5000]
+
+// How many lines may be asked for: the usual choices, and the provider's own
+// default when it is another.
+export func tailChoices(own: number) number[] {
+    var all: number[] = []
+    for n in PRESETS { all.push(n) }
+    if finite(own) && own > 0 && !includes(all, own) { all.push(own) }
+    return sorted(all, (a: number, b: number) => a - b)
+}
+
+export func chosenTail(text: string) number { return parseNumber(text) }
+
+// "Last 60 min" up to two hours, then hours, and days from two days on.
+export func rangeLabel(ms: number) string {
+    if !finite(ms) || ms <= 0 { return "" }
+    if ms >= 172800000 { return "Last " + round(ms / 86400000) + " days" }
+    if ms >= 7200000 { return "Last " + round(ms / 3600000) + " h" }
+    return "Last " + round(ms / 60000) + " min"
+}
+
+[cfg(test)]
+mod tests {
+    import { map } from "std/collections"
+    import { join } from "std/str"
+    import { assertEq } from "std/testing"
+
+    func shown(own: number) string { return join(map(tailChoices(own), (n: number) => "" + n), ",") }
+
+    [test]
+    func a_providers_own_default_joins_the_choices() {
+        assertEq(shown(200), "100,200,500,1000,5000")
+        assertEq(shown(500), "100,500,1000,5000")
+        assertEq(shown(0), "100,500,1000,5000")
+    }
+
+    [test]
+    func a_window_is_named_in_the_unit_people_use() {
+        assertEq(rangeLabel(3600000), "Last 60 min")
+        assertEq(rangeLabel(43200000), "Last 12 h")
+        assertEq(rangeLabel(86400000), "Last 24 h")
+        assertEq(rangeLabel(2592000000), "Last 30 days")
+        assertEq(rangeLabel(0), "")
+    }
+}

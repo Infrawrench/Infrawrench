@@ -1,0 +1,1621 @@
+import { jsonValue, readJson } from "std/json"
+import { utf8 } from "std/bytes"
+import {
+    trim, split, join, len, substring, startsWith, contains, toLower
+} from "std/str"
+import { min, max, round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { numberText } from "std/intl"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import {
+    appendQuery,
+    decodePromptArgs,
+    externalIdOf,
+    pathEncode,
+    requireListPage,
+    withinListCap
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    exchangeToken,
+    hubBaseUrl,
+    hubGetAll,
+    hubRequest,
+    isDeniedOrGone,
+    parseRateHeader as parseRateHeaderImpl,
+    rawRequest,
+    secretKind
+} from "./api"
+import {
+    mapInvite,
+    mapMember,
+    mapNamespace,
+    mapOat,
+    mapPat,
+    mapRepository,
+    mapTag,
+    mapTeam,
+    splitScoped,
+    splitTagId
+} from "./mappers"
+import {
+    grantTeamCommand,
+    renderDockerHubDetail,
+    renderDockerHubSidebar,
+    teamsKey
+} from "./render"
+import { dockerSeatPrice, mapDockerSeats } from "./seats"
+
+func maxChildPages() number { return 100 }
+func maxTagRepos() number { return 1000 }
+func maxTags() number { return 50000 }
+func pickerMaxPages() number { return 20 }
+
+func patScopes() Json[] {
+    return [
+        Json { id: "repo:read", label: "Read-only", description: "Pull public and private repositories" },
+        Json { id: "repo:write", label: "Read & Write", description: "Pull and push" },
+        Json { id: "repo:admin", label: "Read, Write & Delete", description: "Pull, push and delete repositories" },
+        Json { id: "repo:public_read", label: "Public repositories only", description: "Pull public repositories" }
+    ]
+}
+
+func oatRepoScopes() Json[] {
+    return [
+        Json { id: "scope-image-pull", label: "Pull images" },
+        Json { id: "scope-image-push", label: "Push images" },
+        Json { id: "scope-image-delete", label: "Delete images and tags (registry)" },
+        Json { id: "scope-repository-read", label: "Read repository metadata" },
+        Json { id: "scope-repository-edit", label: "Edit privacy, description and categories" },
+        Json { id: "scope-repository-admin", label: "Delete the repository" },
+        Json { id: "scope-tag-read", label: "List and read tags" },
+        Json { id: "scope-tag-admin", label: "Delete tags" },
+        Json { id: "scope-repository-settings-admin", label: "Configure immutable tag rules" }
+    ]
+}
+
+func oatOrgScopes() Json[] {
+    return [
+        Json { id: "scope-repository-list", label: "List all repositories, including private" },
+        Json { id: "scope-repository-create", label: "Create repositories" },
+        Json { id: "scope-registry-usage-read", label: "Read registry usage" }
+    ]
+}
+
+func expiryOptions() Json[] {
+    return [
+        Json { id: "30", label: "30 days" },
+        Json { id: "60", label: "60 days" },
+        Json { id: "90", label: "90 days" },
+        Json { id: "365", label: "1 year" },
+        Json { id: "", label: "Never" }
+    ]
+}
+
+func parseBoolField(raw: string) bool {
+    return testPattern("^(true|yes|1|on)$", "i", trim(raw))
+}
+
+func splitCommaList(raw: string) string[] {
+    if raw == "" { return [] }
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+// Immutable tag rules from the comma-separated field. Rules are regular expressions, so a
+// comma inside `{1,3}`, `[a,b]` or `(x,y)`, or escaped, belongs to its rule.
+export func ruleList(raw: string) string[] {
+    var rules: string[] = []
+    var rule = ""
+    var depth = 0
+    var inClass = false
+    var escaped = false
+    n := len(raw)
+    var i = 0
+    for i < n {
+        c := substring(raw, i, i + 1)
+        if escaped {
+            escaped = false
+            rule = rule + c
+        } else if c == "\\" {
+            escaped = true
+            rule = rule + c
+        } else if inClass {
+            if c == "]" { inClass = false }
+            rule = rule + c
+        } else if c == "[" {
+            inClass = true
+            rule = rule + c
+        } else if c == "(" || c == "{" {
+            depth = depth + 1
+            rule = rule + c
+        } else if (c == ")" || c == "}") && depth > 0 {
+            depth = depth - 1
+            rule = rule + c
+        } else if c == "," && depth == 0 {
+            trimmed := trim(rule)
+            if trimmed != "" { rules.push(trimmed) }
+            rule = ""
+        } else {
+            rule = rule + c
+        }
+        i = i + 1
+    }
+    last := trim(rule)
+    if last != "" { rules.push(last) }
+    return rules
+}
+
+func pickList(raw: string) string[] {
+    value := trim(raw)
+    if startsWith(value, "[") {
+        parsed := readJson(value)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    return splitCommaList(value)
+}
+
+func expiryFrom(days: string) string {
+    raw := trim(days)
+    if raw == "" { return "" }
+    n := parseNumber(raw)
+    if !finite(n) || n == 0 { return "" }
+    return isoFromMillis(now() + n * 86400000)
+}
+
+export func parseRateHeader(raw: string) Json {
+    return parseRateHeaderImpl(raw)
+}
+
+func writeId(resourceId: string) Json {
+    id := externalIdOf(resourceId)
+    if trim(id) == "" {
+        return Json { ok: false, error: "Docker Hub plugin: \"" + resourceId + "\" has no id" }
+    }
+    return Json { ok: true, id }
+}
+
+export func listNamespaces(identifier: string, secret: string, httpService: HttpHostServices) Json {
+    if secretKind(secret) == "oat" {
+        return Json {
+            ok: true,
+            status: 200,
+            namespaces: [Json { name: identifier, kind: "organization" }],
+            error: ""
+        }
+    }
+    var jwtToken = ""
+    var jwtUntil = 0
+    getJwt := (forceRefresh: bool) => {
+        if !forceRefresh && jwtToken != "" && jwtUntil > now() {
+            return Json { ok: true, status: 200, token: jwtToken, error: "" }
+        }
+        ex := exchangeToken(identifier, secret, httpService)
+        if !ex.flag("ok") { return ex }
+        jwtToken = ex.text("token")
+        jwtUntil = ex.num("until")
+        return ex
+    }
+    orgsRes := hubGetAll("/v2/user/orgs/", "results", Json {}, 500, false, getJwt, httpService)
+    var orgRows: Json[] = []
+    if !orgsRes.flag("ok") {
+        if orgsRes.flag("incomplete") || !isDeniedOrGone(orgsRes.num("status")) {
+            return Json { ok: false, status: orgsRes.num("status"), namespaces: [], error: orgsRes.text("error") }
+        }
+    } else {
+        orgRows = orgsRes.rows("items")
+    }
+    var out: Json[] = [Json { name: identifier, kind: "user" }]
+    for o in orgRows {
+        orgName := o.text("orgname")
+        if orgName == "" { continue }
+        var item = Json { name: orgName, kind: "organization" }
+        if o.text("full_name") != "" {
+            item = item.set("label", jsonValue(o.text("full_name")))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, status: 200, namespaces: out, error: "" }
+}
+
+export func createDockerHubClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    identifier := trim(credentials.text("username"))
+    secret := trim(credentials.text("token"))
+    if identifier == "" || secret == "" {
+        return null
+    }
+    http := httpOf(services)
+    secrets := secretsOf(services)
+    configured := splitCommaList(credentials.text("namespaces"))
+    seatPriceMonthly := credentials.text("seatPriceMonthly")
+    isOat := secretKind(secret) == "oat"
+
+    var jwtToken = ""
+    var jwtUntil = 0
+    getJwt := (forceRefresh: bool) => {
+        if !forceRefresh && jwtToken != "" && jwtUntil > now() {
+            return Json { ok: true, status: 200, token: jwtToken, error: "" }
+        }
+        ex := exchangeToken(identifier, secret, http)
+        if !ex.flag("ok") { return ex }
+        jwtToken = ex.text("token")
+        jwtUntil = ex.num("until")
+        return ex
+    }
+
+    apiGet := (path: string, query: Json) => {
+        fullUrl := hubBaseUrl() + appendQuery(path, query)
+        return hubRequest(fullUrl, "GET", path, jsonValue(null), false, getJwt, http)
+    }
+
+    apiPost := (path: string, body: Json) => {
+        fullUrl := hubBaseUrl() + path
+        return hubRequest(fullUrl, "POST", path, body, true, getJwt, http)
+    }
+
+    apiPut := (path: string, body: Json) => {
+        fullUrl := hubBaseUrl() + path
+        return hubRequest(fullUrl, "PUT", path, body, true, getJwt, http)
+    }
+
+    apiPatch := (path: string, body: Json, hasBody: bool) => {
+        fullUrl := hubBaseUrl() + path
+        return hubRequest(fullUrl, "PATCH", path, body, hasBody, getJwt, http)
+    }
+
+    apiDelete := (path: string) => {
+        fullUrl := hubBaseUrl() + path
+        return hubRequest(fullUrl, "DELETE", path, jsonValue(null), false, getJwt, http)
+    }
+
+    apiGetAll := (path: string, listKey: string, maxPages: number, partial: bool) => {
+        return hubGetAll(path, listKey, Json {}, maxPages, partial, getJwt, http)
+    }
+
+    var hasCachedNs = false
+    var cachedNs: Json[] = []
+
+    getNamespaces := () => {
+        if hasCachedNs {
+            return Json { ok: true, status: 200, namespaces: cachedNs, error: "" }
+        }
+        if configured.length > 0 {
+            var out: Json[] = []
+            for name in configured {
+                kind := !isOat && toLower(name) == toLower(identifier) ? "user" : "organization"
+                out.push(Json { name, kind })
+            }
+            cachedNs = out
+            hasCachedNs = true
+            return Json { ok: true, status: 200, namespaces: out, error: "" }
+        }
+        if isOat {
+            out := [Json { name: identifier, kind: "organization" }]
+            cachedNs = out
+            hasCachedNs = true
+            return Json { ok: true, status: 200, namespaces: out, error: "" }
+        }
+        orgsRes := apiGetAll("/v2/user/orgs/", "results", 500, false)
+        var orgRows: Json[] = []
+        if !orgsRes.flag("ok") {
+            if orgsRes.flag("incomplete") || !isDeniedOrGone(orgsRes.num("status")) {
+                return Json { ok: false, status: orgsRes.num("status"), namespaces: [], error: orgsRes.text("error") }
+            }
+        } else {
+            orgRows = orgsRes.rows("items")
+        }
+        var out: Json[] = [Json { name: identifier, kind: "user" }]
+        for o in orgRows {
+            orgName := o.text("orgname")
+            if orgName != "" {
+                out.push(Json { name: orgName, kind: "organization" })
+            }
+        }
+        cachedNs = out
+        hasCachedNs = true
+        return Json { ok: true, status: 200, namespaces: out, error: "" }
+    }
+
+    getOrgs := () => {
+        nsRes := getNamespaces()
+        if !nsRes.flag("ok") { return Json { ok: false, status: nsRes.num("status"), orgs: [], error: nsRes.text("error") } }
+        var out: string[] = []
+        for n in nsRes.rows("namespaces") {
+            if n.text("kind") == "organization" {
+                out.push(n.text("name"))
+            }
+        }
+        return Json { ok: true, status: 200, orgs: out, error: "" }
+    }
+
+    getSeatOrgs := () => {
+        if isOat || configured.length > 0 { return getOrgs() }
+        orgsRes := apiGetAll("/v2/user/orgs/", "results", 500, false)
+        if !orgsRes.flag("ok") {
+            if !orgsRes.flag("incomplete") && isDeniedOrGone(orgsRes.num("status")) {
+                return Json {
+                    ok: false,
+                    status: orgsRes.num("status"),
+                    orgs: [],
+                    error: "Docker Hub plugin: cannot list the organizations this token belongs to (" + orgsRes.num("status") + "). Use a token that can, or pick them in the account's Namespaces."
+                }
+            }
+            return Json { ok: false, status: orgsRes.num("status"), orgs: [], error: orgsRes.text("error") }
+        }
+        var out: string[] = []
+        for o in orgsRes.rows("items") {
+            if o.text("orgname") != "" { out.push(o.text("orgname")) }
+        }
+        return Json { ok: true, status: 200, orgs: out, error: "" }
+    }
+
+    listRepos := (ns: string, isPicker: bool) => {
+        return apiGetAll(
+            "/v2/namespaces/" + pathEncode(ns) + "/repositories",
+            "results",
+            isPicker ? pickerMaxPages() : 500,
+            isPicker
+        )
+    }
+
+    getRepo := (ns: string, name: string) => {
+        return apiGet("/v2/namespaces/" + pathEncode(ns) + "/repositories/" + pathEncode(name), Json {})
+    }
+
+    listTeams := (org: string, isPicker: bool) => {
+        return apiGetAll(
+            "/v2/orgs/" + pathEncode(org) + "/groups",
+            "results",
+            isPicker ? pickerMaxPages() : 500,
+            isPicker
+        )
+    }
+
+    listMembers := (org: string) => {
+        return apiGetAll("/v2/orgs/" + pathEncode(org) + "/members", "results", 500, false)
+    }
+
+    listTeamMembers := (org: string, team: string) => {
+        res := apiGetAll(
+            "/v2/orgs/" + pathEncode(org) + "/groups/" + pathEncode(team) + "/members",
+            "results",
+            maxChildPages(),
+            false
+        )
+        if !res.flag("ok") { return res }
+        var names: string[] = []
+        for m in res.rows("items") {
+            u := m.text("username")
+            if u != "" { names.push(u) }
+        }
+        return Json { ok: true, status: 200, members: names, incomplete: false, error: "" }
+    }
+
+    teamMembersIfReadable := (org: string, team: string) => {
+        res := listTeamMembers(org, team)
+        if res.flag("ok") {
+            return Json { ok: true, members: res.get("members"), error: "" }
+        }
+        if res.flag("incomplete") {
+            return Json { ok: false, members: null, error: res.text("error") }
+        }
+        return Json { ok: true, members: null, error: "" }
+    }
+
+    listInvites := (org: string) => {
+        path := "/v2/orgs/" + pathEncode(org) + "/invites"
+        res := apiGet(path, Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], incomplete: false, error: res.text("error") }
+        }
+        checked := requireListPage(res.get("body"), "Docker Hub", path, "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], incomplete: true, error: checked.text("error") }
+        }
+        return Json { ok: true, status: 200, items: checked.get("items"), incomplete: false, error: "" }
+    }
+
+    loadNamespace := (accountId: string, ns: string, kind: string) => {
+        infoRes := kind == "user" ?
+            apiGet("/v2/user/", Json {}) :
+            apiGet("/v2/orgs/" + pathEncode(ns), Json {})
+        info := infoRes.flag("ok") ? infoRes.get("body") : jsonValue(null)
+
+        reposRes := listRepos(ns, false)
+        if !reposRes.flag("ok") && reposRes.flag("incomplete") {
+            return Json { ok: false, status: reposRes.num("status"), error: reposRes.text("error") }
+        }
+        var stats = jsonValue(null)
+        if reposRes.flag("ok") {
+            repos := reposRes.rows("items")
+            var priv = 0
+            var pulls = 0
+            var storage = 0
+            for r in repos {
+                if r.flag("is_private") { priv = priv + 1 }
+                pulls = pulls + r.num("pull_count")
+                storage = storage + r.num("storage_size")
+            }
+            stats = Json {
+                repositories: repos.length,
+                privateRepositories: priv,
+                pulls,
+                storageBytes: storage
+            }
+        }
+        var orgInfo = jsonValue(null)
+        if kind == "organization" {
+            memRes := apiGet("/v2/orgs/" + pathEncode(ns) + "/members", Json { page_size: 1 })
+            teamRes := apiGet("/v2/orgs/" + pathEncode(ns) + "/groups", Json { page_size: 1 })
+            setRes := apiGet("/v2/orgs/" + pathEncode(ns) + "/settings", Json {})
+            var o = Json {}
+            if memRes.flag("ok") && memRes.get("body").get("count").kind() == "number" {
+                o = o.set("members", memRes.get("body").get("count"))
+            }
+            if teamRes.flag("ok") && teamRes.get("body").get("count").kind() == "number" {
+                o = o.set("teams", teamRes.get("body").get("count"))
+            }
+            if setRes.flag("ok") && setRes.get("body").get("restricted_images").kind() == "object" {
+                o = o.set("restricted", setRes.get("body").get("restricted_images"))
+            }
+            orgInfo = o
+        }
+        return Json { ok: true, resource: mapNamespace(accountId, ns, kind, info, stats, orgInfo) }
+    }
+
+    fetchResource := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "dockerhub-namespace" {
+            nsRes := getNamespaces()
+            if !nsRes.flag("ok") { return Json { ok: false, status: nsRes.num("status"), error: nsRes.text("error") } }
+            var kind = "organization"
+            for n in nsRes.rows("namespaces") {
+                if n.text("name") == id { kind = n.text("kind") }
+            }
+            return loadNamespace(accountId, id, kind)
+        }
+        if typeId == "dockerhub-repository" {
+            sp := splitScoped(id)
+            if !sp.flag("ok") { return sp }
+            ns := sp.text("ns")
+            rest := sp.text("rest")
+            repoRes := getRepo(ns, rest)
+            if !repoRes.flag("ok") { return Json { ok: false, status: repoRes.num("status"), error: repoRes.text("error") } }
+            var mapped = mapRepository(accountId, repoRes.get("body"))
+            orgsRes := getOrgs()
+            if !orgsRes.flag("ok") { return Json { ok: false, status: orgsRes.num("status"), error: orgsRes.text("error") } }
+            var isOrg = false
+            for o in orgsRes.rows("orgs") {
+                if o.asText() == ns { isOrg = true }
+            }
+            if !isOrg { return Json { ok: true, resource: mapped } }
+            teamsRes := listTeams(ns, true)
+            if teamsRes.flag("ok") {
+                var slim: Json[] = []
+                for t in teamsRes.rows("items") {
+                    if t.get("id").present() && t.get("id").kind() != "null" {
+                        slim.push(Json { id: t.get("id"), name: t.text("name") })
+                    }
+                }
+                if slim.length > 0 {
+                    outputs := mapped.get("resolvedOutputs").set(teamsKey(), jsonValue(jsonValue(slim).encode()))
+                    mapped = mapped.set("resolvedOutputs", outputs)
+                }
+            }
+            return Json { ok: true, resource: mapped }
+        }
+        if typeId == "dockerhub-tag" {
+            sp := splitTagId(id)
+            if !sp.flag("ok") { return sp }
+            ns := sp.text("ns")
+            repo := sp.text("repo")
+            tag := sp.text("tag")
+            res := apiGet(
+                "/v2/namespaces/" + pathEncode(ns) + "/repositories/" + pathEncode(repo) + "/tags/" + pathEncode(tag),
+                Json {}
+            )
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapTag(accountId, ns, repo, res.get("body")) }
+        }
+        if typeId == "dockerhub-team" {
+            sp := splitScoped(id)
+            if !sp.flag("ok") { return sp }
+            ns := sp.text("ns")
+            rest := sp.text("rest")
+            res := apiGet("/v2/orgs/" + pathEncode(ns) + "/groups/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            memRes := teamMembersIfReadable(ns, rest)
+            if !memRes.flag("ok") { return Json { ok: false, status: 0, error: memRes.text("error") } }
+            return Json { ok: true, resource: mapTeam(accountId, ns, res.get("body"), memRes.get("members")) }
+        }
+        if typeId == "dockerhub-member" {
+            sp := splitScoped(id)
+            if !sp.flag("ok") { return sp }
+            ns := sp.text("ns")
+            rest := sp.text("rest")
+            memRes := listMembers(ns)
+            if !memRes.flag("ok") { return Json { ok: false, status: memRes.num("status"), error: memRes.text("error") } }
+            for m in memRes.rows("items") {
+                if m.text("username") == rest {
+                    return Json { ok: true, resource: mapMember(accountId, ns, m) }
+                }
+            }
+            return Json { ok: false, status: 404, error: "Docker Hub plugin: " + rest + " is not a member of " + ns }
+        }
+        if typeId == "dockerhub-invite" {
+            orgsRes := getOrgs()
+            if !orgsRes.flag("ok") { return Json { ok: false, status: orgsRes.num("status"), error: orgsRes.text("error") } }
+            for orgVal in orgsRes.rows("orgs") {
+                org := orgVal.asText()
+                invRes := listInvites(org)
+                if !invRes.flag("ok") {
+                    if !invRes.flag("incomplete") && isDeniedOrGone(invRes.num("status")) {
+                        continue
+                    }
+                    return Json { ok: false, status: invRes.num("status"), error: invRes.text("error") }
+                }
+                for inv in invRes.rows("items") {
+                    if inv.text("id") == id {
+                        return Json { ok: true, resource: mapInvite(accountId, org, inv) }
+                    }
+                }
+            }
+            return Json { ok: false, status: 404, error: "Docker Hub plugin: invite " + id + " not found" }
+        }
+        if typeId == "dockerhub-access-token" {
+            res := apiGet("/v2/access-tokens/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapPat(accountId, res.get("body")) }
+        }
+        if typeId == "dockerhub-org-access-token" {
+            sp := splitScoped(id)
+            if !sp.flag("ok") { return sp }
+            ns := sp.text("ns")
+            rest := sp.text("rest")
+            res := apiGet("/v2/orgs/" + pathEncode(ns) + "/access-tokens/" + pathEncode(rest), Json {})
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapOat(accountId, ns, res.get("body")) }
+        }
+        return Json { ok: false, status: 400, error: "Docker Hub plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    // -------------------------------------------------------------------------
+    // Domain-specific capabilities
+    // -------------------------------------------------------------------------
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("fetchSeats", (_args: Json[]) => {
+        price := dockerSeatPrice(seatPriceMonthly)
+        orgsRes := getSeatOrgs()
+        if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+        var seats: Json[] = []
+        for orgVal in orgsRes.rows("orgs") {
+            org := orgVal.asText()
+            memRes := listMembers(org)
+            if !memRes.flag("ok") {
+                if !memRes.flag("incomplete") && isDeniedOrGone(memRes.num("status")) {
+                    return ClientReply.Err("Docker Hub plugin: cannot list the members of " + org + " (" + memRes.num("status") + "). Use an owner's token, or leave " + org + " out of the account's Namespaces.", memRes.num("status"))
+                }
+                return ClientReply.Err(memRes.text("error"), memRes.num("status"))
+            }
+            for s in mapDockerSeats(org, memRes.rows("items"), price) {
+                seats.push(s)
+            }
+        }
+        return ClientReply.Ok(jsonValue(seats))
+    })
+
+    capabilities.put("removeSeat", (args: Json[]) => {
+        seat := args.length > 1 ? args[1] : (args.length > 0 ? args[0] : Json {})
+        memberId := seat.text("memberId")
+        var fromNs = ""
+        var fromRest = ""
+        if contains(memberId, "/") {
+            sp := splitScoped(memberId)
+            if sp.flag("ok") {
+                fromNs = sp.text("ns")
+                fromRest = sp.text("rest")
+            }
+        }
+        org := seat.get("context").text("org") != "" ? seat.get("context").text("org") : fromNs
+        username := seat.text("login") != "" ? seat.text("login") : fromRest
+        if org == "" || username == "" {
+            return ClientReply.Err("Docker Hub plugin: the seat does not name an organization and username", 0)
+        }
+        res := apiDelete("/v2/orgs/" + pathEncode(org) + "/members/" + pathEncode(username))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(Json {
+            effective: "end-of-cycle",
+            message: "Removed " + username + " from " + org + ". Docker keeps billing for purchased seats: reduce the seat count in Billing to stop paying for it from the next billing cycle."
+        })
+    })
+
+    capabilities.put("listArtifacts", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        params := args.length > 3 ? args[3] : Json {}
+        if typeId != "dockerhub-repository" {
+            return ClientReply.Ok(Json { items: [] })
+        }
+        sp := splitScoped(externalIdOf(resourceId))
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+        ns := sp.text("ns")
+        rest := sp.text("rest")
+        rawToken := params.text("pageToken")
+        parsedPage := rawToken != "" ? parseNumber(rawToken) : 1
+        page := finite(parsedPage) && parsedPage > 0 ? parsedPage : 1
+        path := "/v2/namespaces/" + pathEncode(ns) + "/repositories/" + pathEncode(rest) + "/tags"
+        var q = Json { page, page_size: 100 }
+        if params.text("prefix") != "" { q = q.set("name", jsonValue(params.text("prefix"))) }
+        res := apiGet(path, q)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        body := res.get("body")
+        checked := requireListPage(body, "Docker Hub", path, "results")
+        if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+        var items: Json[] = []
+        for t in checked.rows("items") {
+            tagName := t.text("name")
+            var digest = t.text("digest")
+            if digest == "" {
+                imgs := t.rows("images")
+                if imgs.length > 0 { digest = imgs[0].text("digest") }
+            }
+            var entry = Json {
+                name: ns + "/" + rest,
+                version: tagName,
+                tags: [tagName]
+            }
+            if digest != "" { entry = entry.set("digest", jsonValue(digest)) }
+            if t.get("full_size").kind() == "number" { entry = entry.set("sizeBytes", t.get("full_size")) }
+            updatedAt := t.text("tag_last_pushed") != "" ? t.text("tag_last_pushed") : t.text("last_updated")
+            if updatedAt != "" { entry = entry.set("updatedAt", jsonValue(updatedAt)) }
+            if t.text("media_type") != "" { entry = entry.set("mediaType", jsonValue(t.text("media_type"))) }
+            items.push(entry)
+        }
+        var out = Json { items }
+        if body.get("next").present() && body.text("next") != "" {
+            out = out.set("nextPageToken", jsonValue("" + (page + 1)))
+        }
+        return ClientReply.Ok(out)
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawCmdArgs := args.length > 4 ? args[4] : jsonValue([])
+
+        if typeId != "dockerhub-repository" || command != grantTeamCommand() {
+            return ClientReply.Err("Docker Hub plugin: unknown command \"" + command + "\"", 0)
+        }
+        values := decodePromptArgs(rawCmdArgs)
+        rawTeamId := trim(values.text("teamId"))
+        teamId := rawTeamId != "" ? parseNumber(rawTeamId) : parseNumber("NaN")
+        if !finite(teamId) {
+            return ClientReply.Err("Docker Hub plugin: pick a team", 0)
+        }
+        permission := values.text("permission") != "" ? values.text("permission") : "read"
+        sp := splitScoped(externalIdOf(resourceId))
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+        ns := sp.text("ns")
+        rest := sp.text("rest")
+        postRes := apiPost("/v2/repositories/" + pathEncode(ns) + "/" + pathEncode(rest) + "/groups", Json {
+            group_id: teamId,
+            permission
+        })
+        if postRes.flag("ok") {
+            return ClientReply.Ok(postRes.get("body"))
+        }
+        if postRes.num("status") != 400 && postRes.num("status") != 409 {
+            return ClientReply.Err(postRes.text("error"), postRes.num("status"))
+        }
+        patchRes := apiPatch("/v2/repositories/" + pathEncode(ns) + "/" + pathEncode(rest) + "/groups/" + teamId + "/", Json {
+            permission
+        }, true)
+        if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+        return ClientReply.Ok(patchRes.get("body"))
+    })
+
+    nsSelectField := (parentNs: string, orgsOnly: bool) => {
+        var fields: Json[] = []
+        if parentNs != "" { return fields }
+        nsRes := getNamespaces()
+        var opts: Json[] = []
+        var firstNs = ""
+        if nsRes.flag("ok") {
+            for n in nsRes.rows("namespaces") {
+                if orgsOnly && n.text("kind") != "organization" { continue }
+                name := n.text("name")
+                if firstNs == "" { firstNs = name }
+                opts.push(Json { id: name, label: name, description: n.text("kind") })
+            }
+        }
+        var f = Json {
+            key: "namespace",
+            label: orgsOnly ? "Organization" : "Namespace",
+            kind: "select",
+            required: true,
+            options: opts
+        }
+        if firstNs != "" { f = f.set("defaultValue", jsonValue(firstNs)) }
+        fields.push(f)
+        return fields
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "dockerhub-namespace" {
+                nsRes := getNamespaces()
+                if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+                var out: Json[] = []
+                for ns in nsRes.rows("namespaces") {
+                    loaded := loadNamespace(accountId, ns.text("name"), ns.text("kind"))
+                    if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), loaded.num("status")) }
+                    out.push(loaded.get("resource"))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "dockerhub-repository" {
+                nsRes := getNamespaces()
+                if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+                var out: Json[] = []
+                for ns in nsRes.rows("namespaces") {
+                    reposRes := listRepos(ns.text("name"), false)
+                    if !reposRes.flag("ok") { return ClientReply.Err(reposRes.text("error"), reposRes.num("status")) }
+                    for r in reposRes.rows("items") {
+                        out.push(mapRepository(accountId, r))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "dockerhub-tag" {
+                nsRes := getNamespaces()
+                if !nsRes.flag("ok") { return ClientReply.Err(nsRes.text("error"), nsRes.num("status")) }
+                var repoPairs: Json[] = []
+                for nsObj in nsRes.rows("namespaces") {
+                    nsName := nsObj.text("name")
+                    reposRes := listRepos(nsName, false)
+                    if !reposRes.flag("ok") { return ClientReply.Err(reposRes.text("error"), reposRes.num("status")) }
+                    for r in reposRes.rows("items") {
+                        repoPairs.push(Json { ns: nsName, name: r.text("name") })
+                    }
+                }
+                tagPath := "/v2/namespaces/{namespace}/repositories/{repository}/tags"
+                capRepos := withinListCap(repoPairs, maxTagRepos(), "Docker Hub", tagPath)
+                if !capRepos.flag("ok") { return ClientReply.Err(capRepos.text("error"), 0) }
+
+                var out: Json[] = []
+                for pair in repoPairs {
+                    nsName := pair.text("ns")
+                    repoName := pair.text("name")
+                    tagsRes := apiGetAll(
+                        "/v2/namespaces/" + pathEncode(nsName) + "/repositories/" + pathEncode(repoName) + "/tags",
+                        "results",
+                        maxChildPages(),
+                        false
+                    )
+                    if !tagsRes.flag("ok") {
+                        if !tagsRes.flag("incomplete") && isDeniedOrGone(tagsRes.num("status")) {
+                            continue
+                        }
+                        return ClientReply.Err(tagsRes.text("error"), tagsRes.num("status"))
+                    }
+                    for t in tagsRes.rows("items") {
+                        out.push(mapTag(accountId, nsName, repoName, t))
+                    }
+                    capOut := withinListCap(out, maxTags(), "Docker Hub", tagPath)
+                    if !capOut.flag("ok") { return ClientReply.Err(capOut.text("error"), 0) }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "dockerhub-team" {
+                orgsRes := getOrgs()
+                if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+                var out: Json[] = []
+                for orgVal in orgsRes.rows("orgs") {
+                    org := orgVal.asText()
+                    teamsRes := listTeams(org, false)
+                    if !teamsRes.flag("ok") {
+                        if !teamsRes.flag("incomplete") && isDeniedOrGone(teamsRes.num("status")) { continue }
+                        return ClientReply.Err(teamsRes.text("error"), teamsRes.num("status"))
+                    }
+                    for t in teamsRes.rows("items") {
+                        memRes := teamMembersIfReadable(org, t.text("name"))
+                        if !memRes.flag("ok") { return ClientReply.Err(memRes.text("error"), 0) }
+                        out.push(mapTeam(accountId, org, t, memRes.get("members")))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "dockerhub-member" {
+                orgsRes := getOrgs()
+                if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+                var out: Json[] = []
+                for orgVal in orgsRes.rows("orgs") {
+                    org := orgVal.asText()
+                    memRes := listMembers(org)
+                    if !memRes.flag("ok") {
+                        if !memRes.flag("incomplete") && isDeniedOrGone(memRes.num("status")) { continue }
+                        return ClientReply.Err(memRes.text("error"), memRes.num("status"))
+                    }
+                    for m in memRes.rows("items") {
+                        out.push(mapMember(accountId, org, m))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "dockerhub-invite" {
+                orgsRes := getOrgs()
+                if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+                var out: Json[] = []
+                for orgVal in orgsRes.rows("orgs") {
+                    org := orgVal.asText()
+                    invRes := listInvites(org)
+                    if !invRes.flag("ok") {
+                        if !invRes.flag("incomplete") && isDeniedOrGone(invRes.num("status")) { continue }
+                        return ClientReply.Err(invRes.text("error"), invRes.num("status"))
+                    }
+                    for inv in invRes.rows("items") {
+                        out.push(mapInvite(accountId, org, inv))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "dockerhub-access-token" {
+                if isOat { return ClientReply.Ok(jsonValue([])) }
+                res := apiGetAll("/v2/access-tokens", "results", 500, false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for t in res.rows("items") { out.push(mapPat(accountId, t)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            if typeId == "dockerhub-org-access-token" {
+                orgsRes := getOrgs()
+                if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+                var out: Json[] = []
+                for orgVal in orgsRes.rows("orgs") {
+                    org := orgVal.asText()
+                    oatRes := apiGetAll("/v2/orgs/" + pathEncode(org) + "/access-tokens", "results", 500, false)
+                    if !oatRes.flag("ok") {
+                        if !oatRes.flag("incomplete") && isDeniedOrGone(oatRes.num("status")) { continue }
+                        return ClientReply.Err(oatRes.text("error"), oatRes.num("status"))
+                    }
+                    for t in oatRes.rows("items") {
+                        out.push(mapOat(accountId, org, t))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+
+            return ClientReply.Err("Docker Hub plugin: unknown resource type \"" + typeId + "\"", 0)
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := fetchResource(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if outputKey == "token" && (typeId == "dockerhub-access-token" || typeId == "dockerhub-org-access-token") {
+                kept := readKept(secrets, resourceId, "token")
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                stored := kept.text("value")
+                if stored != "" {
+                    return ClientReply.Ok(jsonValue(stored))
+                }
+                return ClientReply.Err("Docker Hub plugin: the token's value is only kept for tokens created from Infrawrench.", 0)
+            }
+
+            res := fetchResource(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("resource")
+            outVal := r.get("resolvedOutputs").get(outputKey)
+            if outVal.exists() && outVal.kind() != "null" {
+                return ClientReply.Ok(jsonValue(outVal.asText()))
+            }
+            fieldVal := r.get("fields").get(outputKey)
+            if fieldVal.exists() && fieldVal.kind() != "null" {
+                return ClientReply.Ok(jsonValue(fieldVal.asText()))
+            }
+            return ClientReply.Err("Docker Hub plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId")
+            accountId := opts.text("accountId")
+            res := fetchResource(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+            fmtNum := (k: string) => f.get(k).kind() == "number" ? numberText(f.num(k), "en-US", "", -1, -1) : "—"
+            if typeId == "dockerhub-repository" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Pulls", value: fmtNum("pullCount") },
+                    Json { label: "Stars", value: fmtNum("starCount") }
+                ]))
+            }
+            if typeId == "dockerhub-namespace" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Repositories", value: fmtNum("repositories") },
+                    Json { label: "Pulls", value: fmtNum("totalPulls") }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId")
+            accountId := opts.text("accountId")
+            res := fetchResource(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+            timestamp := now()
+            var out: Json[] = []
+            if typeId == "dockerhub-repository" {
+                if f.get("pullCount").kind() == "number" {
+                    out.push(Json { label: "Pulls (lifetime)", unit: "count", points: [Json { timestamp, value: f.num("pullCount") }] })
+                }
+                if f.get("starCount").kind() == "number" {
+                    out.push(Json { label: "Stars", unit: "count", points: [Json { timestamp, value: f.num("starCount") }] })
+                }
+                if f.get("storageSize").kind() == "number" {
+                    out.push(Json { label: "Storage", unit: "bytes", points: [Json { timestamp, value: f.num("storageSize") }] })
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "dockerhub-namespace" {
+                if f.get("totalPulls").kind() == "number" {
+                    out.push(Json { label: "Pulls (lifetime)", unit: "count", points: [Json { timestamp, value: f.num("totalPulls") }] })
+                }
+                if f.get("repositories").kind() == "number" {
+                    out.push(Json { label: "Repositories", unit: "count", points: [Json { timestamp, value: f.num("repositories") }] })
+                }
+                if f.get("storageBytes").kind() == "number" {
+                    out.push(Json { label: "Storage", unit: "bytes", points: [Json { timestamp, value: f.num("storageBytes") }] })
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchQuotas: (_opts: Json) => {
+            basicAuth := utf8(identifier + ":" + secret).base64()
+            auth := rawRequest(
+                http,
+                "https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull",
+                "GET",
+                Json { Authorization: "Basic " + basicAuth },
+                "",
+                false
+            )
+            if !auth.flag("ok") { return ClientReply.Err(auth.text("error"), auth.num("status")) }
+            authStatus := auth.num("status")
+            if authStatus < 200 || authStatus >= 300 {
+                return ClientReply.Err("Docker Hub registry auth failed (" + authStatus + ")", authStatus)
+            }
+            tok := readJson(auth.text("text")).text("token")
+            head := rawRequest(
+                http,
+                "https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest",
+                "HEAD",
+                Json {
+                    Authorization: "Bearer " + tok,
+                    Accept: "application/vnd.docker.distribution.manifest.v2+json"
+                },
+                "",
+                false
+            )
+            if !head.flag("ok") { return ClientReply.Err(head.text("error"), head.num("status")) }
+            headers := head.get("headers")
+            limit := parseRateHeaderImpl(headers.text("ratelimit-limit"))
+            remaining := parseRateHeaderImpl(headers.text("ratelimit-remaining"))
+            if limit.kind() != "object" || remaining.kind() != "object" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            hours := limit.get("window").kind() == "number" ? round(limit.num("window") / 3600) : 6
+            limVal := limit.num("value")
+            remVal := remaining.num("value")
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    id: "pull-rate-limit",
+                    service: "Registry",
+                    name: "Image pulls per " + hours + " hours",
+                    limit: limVal,
+                    used: max(0, limVal - remVal),
+                    unit: "pulls",
+                    adjustable: true,
+                    docsUrl: "https://docs.docker.com/docker-hub/usage/pulls/"
+                }
+            ]))
+        },
+        getLogs: (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+            if typeId != "dockerhub-namespace" {
+                return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+            }
+            ns := externalIdOf(resourceId)
+            tailLines := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 100
+            res := apiGet("/v2/auditlogs/" + pathEncode(ns), Json { page_size: min(tailLines, 100) })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            rawLogs := res.get("body").rows("logs")
+            ordered := sorted(rawLogs, (a: Json, b: Json) => compareText(a.text("timestamp"), b.text("timestamp")))
+            var lines: string[] = []
+            for l in ordered {
+                actor := l.text("actor") != "" ? l.text("actor") : "?"
+                descPart := l.text("action_description") != "" ? "  " + l.text("action_description") : ""
+                lines.push(l.text("timestamp") + "  " + actor + "  " + l.text("action") + "  " + l.text("name") + descPart + "\n")
+            }
+            return ClientReply.Ok(Json {
+                text: join(lines, ""),
+                containers: ["audit log"],
+                activeContainer: "audit log"
+            })
+        },
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            parentNs := parentId != "" ? externalIdOf(parentId) : ""
+
+            if typeId == "dockerhub-repository" {
+                var fields = nsSelectField(parentNs, false)
+                fields.push(Json {
+                    key: "name",
+                    label: "Name",
+                    kind: "text",
+                    required: true,
+                    placeholder: "api",
+                    description: "Lowercase letters, digits, and . _ -"
+                })
+                fields.push(Json { key: "description", label: "Short description", kind: "text", required: false })
+                fields.push(Json { key: "fullDescription", label: "Overview (Markdown)", kind: "text", multiline: true, required: false })
+                fields.push(Json {
+                    key: "visibility",
+                    label: "Visibility",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "private",
+                    options: [
+                        Json { id: "private", label: "Private", description: "Only people you grant access" },
+                        Json { id: "public", label: "Public", description: "Anyone can pull" }
+                    ]
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "dockerhub-team" {
+                var fields = nsSelectField(parentNs, true)
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "backend" })
+                fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "dockerhub-invite" {
+                var org = parentNs
+                if org == "" {
+                    orgsRes := getOrgs()
+                    if orgsRes.flag("ok") && orgsRes.rows("orgs").length > 0 {
+                        org = orgsRes.rows("orgs")[0].asText()
+                    }
+                }
+                var teamOpts: Json[] = [Json { id: "", label: "No team" }]
+                if org != "" {
+                    teamsRes := listTeams(org, true)
+                    if teamsRes.flag("ok") {
+                        for t in teamsRes.rows("items") {
+                            teamOpts.push(Json { id: t.text("name"), label: t.text("name") })
+                        }
+                    }
+                }
+                var fields = nsSelectField(parentNs, true)
+                fields.push(Json {
+                    key: "invitees",
+                    label: "People",
+                    kind: "string-list",
+                    required: true,
+                    description: "Docker IDs or email addresses."
+                })
+                fields.push(Json {
+                    key: "role",
+                    label: "Role",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "member",
+                    options: [
+                        Json { id: "member", label: "Member" },
+                        Json { id: "editor", label: "Editor" },
+                        Json { id: "owner", label: "Owner" }
+                    ]
+                })
+                fields.push(Json {
+                    key: "team",
+                    label: "Team",
+                    kind: "select",
+                    required: false,
+                    options: teamOpts
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "dockerhub-access-token" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "label", label: "Label", kind: "text", required: true, placeholder: "CI pulls" },
+                        Json { key: "scope", label: "Access", kind: "select", required: true, defaultValue: "repo:read", options: patScopes() },
+                        Json { key: "expiresInDays", label: "Expires after", kind: "select", required: false, defaultValue: "90", options: expiryOptions() }
+                    ]
+                })
+            }
+
+            if typeId == "dockerhub-org-access-token" {
+                var org = parentNs
+                if org == "" {
+                    orgsRes := getOrgs()
+                    if orgsRes.flag("ok") && orgsRes.rows("orgs").length > 0 {
+                        org = orgsRes.rows("orgs")[0].asText()
+                    }
+                }
+                var repoPolicies: Json[] = []
+                if org != "" {
+                    repoPolicies.push(Json { id: org + "/*", label: "All " + org + " repositories", category: "Patterns" })
+                }
+                repoPolicies.push(Json { id: "*/*/public", label: "All public repositories", category: "Patterns" })
+                if org != "" {
+                    reposRes := listRepos(org, true)
+                    if reposRes.flag("ok") {
+                        for r in reposRes.rows("items") {
+                            repoPolicies.push(Json {
+                                id: r.text("namespace") + "/" + r.text("name"),
+                                label: r.text("name"),
+                                category: r.flag("is_private") ? "Private" : "Public"
+                            })
+                        }
+                    }
+                }
+                var fields = nsSelectField(parentNs, true)
+                fields.push(Json { key: "label", label: "Label", kind: "text", required: true, placeholder: "deploy-bot" })
+                fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+                fields.push(Json {
+                    key: "repositories",
+                    label: "Repositories",
+                    kind: "policy-picker",
+                    required: false,
+                    description: "Which repositories the token reaches.",
+                    policies: repoPolicies
+                })
+                fields.push(Json {
+                    key: "repoScopes",
+                    label: "Repository permissions",
+                    kind: "policy-picker",
+                    required: false,
+                    defaultValue: "[\"scope-image-pull\"]",
+                    policies: oatRepoScopes()
+                })
+                fields.push(Json {
+                    key: "orgScopes",
+                    label: "Organization permissions",
+                    kind: "policy-picker",
+                    required: false,
+                    policies: oatOrgScopes()
+                })
+                fields.push(Json {
+                    key: "expiresInDays",
+                    label: "Expires after",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "90",
+                    options: expiryOptions()
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            return ClientReply.Err("Docker Hub plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            text := (k: string) => trim(fields.text(k))
+            ns := parentId != "" ? externalIdOf(parentId) : text("namespace")
+
+            if typeId == "dockerhub-repository" {
+                name := text("name")
+                if ns == "" || name == "" {
+                    return ClientReply.Err("Docker Hub plugin: pick a namespace and enter a name", 0)
+                }
+                postRes := apiPost("/v2/namespaces/" + pathEncode(ns) + "/repositories", Json {
+                    name,
+                    namespace: ns,
+                    description: text("description"),
+                    full_description: fields.text("fullDescription"),
+                    registry: "docker.io",
+                    is_private: text("visibility") != "public"
+                })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                body := postRes.get("body")
+                if body.kind() == "object" && body.text("name") != "" {
+                    return ClientReply.Ok(mapRepository(accountId, body))
+                }
+                got := getRepo(ns, name)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(mapRepository(accountId, got.get("body")))
+            }
+
+            if typeId == "dockerhub-team" {
+                name := text("name")
+                if ns == "" || name == "" {
+                    return ClientReply.Err("Docker Hub plugin: pick an organization and enter a name", 0)
+                }
+                postRes := apiPost("/v2/orgs/" + pathEncode(ns) + "/groups", Json {
+                    name,
+                    description: text("description")
+                })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                body := postRes.get("body")
+                teamObj := body.kind() == "object" && body.text("name") != "" ? body : Json { name }
+                return ClientReply.Ok(mapTeam(accountId, ns, teamObj, jsonValue([])))
+            }
+
+            if typeId == "dockerhub-invite" {
+                invitees := pickList(fields.text("invitees"))
+                if ns == "" || invitees.length == 0 {
+                    return ClientReply.Err("Docker Hub plugin: pick an organization and enter who to invite", 0)
+                }
+                var body = Json {
+                    org: ns,
+                    role: text("role") != "" ? text("role") : "member",
+                    invitees
+                }
+                if text("team") != "" { body = body.set("team", jsonValue(text("team"))) }
+                postRes := apiPost("/v2/invites/bulk", body)
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                results := postRes.get("body").rows("invitees")
+                var firstInvite = jsonValue(null)
+                var failedMsgs: string[] = []
+                for row in results {
+                    inv := row.get("invite")
+                    if inv.kind() == "object" {
+                        if !firstInvite.present() { firstInvite = inv }
+                    } else {
+                        who := row.text("invitee") != "" ? row.text("invitee") : "?"
+                        st := row.text("status") != "" ? row.text("status") : "not invited"
+                        failedMsgs.push(who + ": " + st)
+                    }
+                }
+                if !firstInvite.present() {
+                    detail := failedMsgs.length > 0 ? join(failedMsgs, "; ") : "no response"
+                    return ClientReply.Err("Docker Hub plugin: no invite was created (" + detail + ")", 0)
+                }
+                return ClientReply.Ok(mapInvite(accountId, ns, firstInvite))
+            }
+
+            if typeId == "dockerhub-access-token" {
+                expires := expiryFrom(fields.text("expiresInDays"))
+                var body = Json {
+                    token_label: text("label"),
+                    scopes: [text("scope") != "" ? text("scope") : "repo:read"]
+                }
+                if expires != "" { body = body.set("expires_at", jsonValue(expires)) }
+                postRes := apiPost("/v2/access-tokens", body)
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                resp := postRes.get("body")
+                var mapped = mapPat(accountId, resp)
+                tok := resp.text("token")
+                if tok != "" {
+                    mapped = mapped.set("resolvedOutputs", mapped.get("resolvedOutputs").set("token", jsonValue(tok)))
+                    mapped = mapped.set("secretStates", jsonValue([
+                        Json { fieldKey: "token", resolution: Json { kind: "plaintext", value: tok } }
+                    ]))
+                }
+                return ClientReply.Ok(mapped)
+            }
+
+            if typeId == "dockerhub-org-access-token" {
+                if ns == "" { return ClientReply.Err("Docker Hub plugin: pick an organization", 0) }
+                var resources: Json[] = []
+                repoScopes := pickList(fields.text("repoScopes"))
+                effectiveRepoScopes := repoScopes.length > 0 ? repoScopes : ["scope-image-pull"]
+                for p in pickList(fields.text("repositories")) {
+                    resources.push(Json { "type": "TYPE_REPO", path: p, scopes: effectiveRepoScopes })
+                }
+                orgScopes := pickList(fields.text("orgScopes"))
+                if orgScopes.length > 0 {
+                    resources.push(Json { "type": "TYPE_ORG", path: ns, scopes: orgScopes })
+                }
+                if resources.length == 0 {
+                    return ClientReply.Err("Docker Hub plugin: give the token at least one repository or organization permission", 0)
+                }
+                expires := expiryFrom(fields.text("expiresInDays"))
+                postRes := apiPost("/v2/orgs/" + pathEncode(ns) + "/access-tokens", Json {
+                    label: text("label"),
+                    description: text("description"),
+                    resources,
+                    expires_at: expires != "" ? jsonValue(expires) : jsonValue(null)
+                })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                resp := postRes.get("body")
+                var mapped = mapOat(accountId, ns, resp)
+                tok := resp.text("token")
+                if tok != "" {
+                    mapped = mapped.set("resolvedOutputs", mapped.get("resolvedOutputs").set("token", jsonValue(tok)))
+                    mapped = mapped.set("secretStates", jsonValue([
+                        Json { fieldKey: "token", resolution: Json { kind: "plaintext", value: tok } }
+                    ]))
+                }
+                return ClientReply.Ok(mapped)
+            }
+
+            return ClientReply.Err("Docker Hub plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            wid := writeId(resourceId)
+            if !wid.flag("ok") { return ClientReply.Err(wid.text("error"), 0) }
+            id := wid.text("id")
+            has := (k: string) => fields.get(k).exists()
+            text := (k: string) => trim(fields.text(k))
+
+            if typeId == "dockerhub-namespace" {
+                if has("restrictedImages") || has("allowOfficialImages") || has("allowVerifiedPublishers") {
+                    curRes := apiGet("/v2/orgs/" + pathEncode(id) + "/settings", Json {})
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    curRi := curRes.get("body").get("restricted_images")
+                    var ri = Json {
+                        enabled: false,
+                        allow_official_images: true,
+                        allow_verified_publishers: true
+                    }
+                    if curRi.kind() == "object" { ri = ri.merge(curRi) }
+                    if has("restrictedImages") { ri = ri.set("enabled", jsonValue(parseBoolField(fields.text("restrictedImages")))) }
+                    if has("allowOfficialImages") { ri = ri.set("allow_official_images", jsonValue(parseBoolField(fields.text("allowOfficialImages")))) }
+                    if has("allowVerifiedPublishers") { ri = ri.set("allow_verified_publishers", jsonValue(parseBoolField(fields.text("allowVerifiedPublishers")))) }
+                    putRes := apiPut("/v2/orgs/" + pathEncode(id) + "/settings", Json { restricted_images: ri })
+                    if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                }
+                res := fetchResource(typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("resource"))
+            }
+
+            if typeId == "dockerhub-repository" {
+                sp := splitScoped(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                ns := sp.text("ns")
+                rest := sp.text("rest")
+                if has("description") || has("fullDescription") {
+                    curRes := getRepo(ns, rest)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    cur := curRes.get("body")
+                    patchRes := apiPatch("/v2/repositories/" + pathEncode(ns) + "/" + pathEncode(rest) + "/", Json {
+                        description: has("description") ? text("description") : cur.text("description"),
+                        full_description: has("fullDescription") ? fields.text("fullDescription") : cur.text("full_description")
+                    }, true)
+                    if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+                }
+                if has("isPrivate") {
+                    privRes := apiPost("/v2/repositories/" + pathEncode(ns) + "/" + pathEncode(rest) + "/privacy", Json {
+                        is_private: parseBoolField(fields.text("isPrivate"))
+                    })
+                    if !privRes.flag("ok") { return ClientReply.Err(privRes.text("error"), privRes.num("status")) }
+                }
+                if has("immutableTags") || has("immutableTagsRules") {
+                    curRes := getRepo(ns, rest)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    cur := curRes.get("body")
+                    curImm := cur.get("immutable_tags_settings")
+                    enabled := has("immutableTags") ? parseBoolField(fields.text("immutableTags")) : curImm.flag("enabled")
+                    var stored: string[] = []
+                    for sr in curImm.rows("rules") { stored.push(sr.asText()) }
+                    rules := has("immutableTagsRules") ? ruleList(fields.text("immutableTagsRules")) : stored
+                    clearing := rules.length == 0 && stored.length > 0
+                    var immBody = Json { immutable_tags: enabled }
+                    if rules.length > 0 || clearing {
+                        immBody = immBody.set("immutable_tags_rules", jsonValue(rules))
+                    }
+                    ansRes := apiPatch(
+                        "/v2/namespaces/" + pathEncode(ns) + "/repositories/" + pathEncode(rest) + "/immutabletags",
+                        immBody,
+                        true
+                    )
+                    if !ansRes.flag("ok") { return ClientReply.Err(ansRes.text("error"), ansRes.num("status")) }
+                    afterRows := ansRes.get("body").get("immutable_tags_settings").rows("rules")
+                    if clearing && afterRows.length == stored.length {
+                        var allSame = true
+                        var idx = 0
+                        for idx < stored.length {
+                            if afterRows[idx].asText() != stored[idx] { allSame = false }
+                            idx = idx + 1
+                        }
+                        if allSame {
+                            return ClientReply.Err("Docker Hub plugin: Docker Hub kept the immutable tag rules of " + ns + "/" + rest + " (" + join(stored, ", ") + ") when asked to remove them.", 0)
+                        }
+                    }
+                }
+                res := fetchResource(typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("resource"))
+            }
+
+            if typeId == "dockerhub-team" {
+                sp := splitScoped(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                ns := sp.text("ns")
+                rest := sp.text("rest")
+                var name = rest
+                var body = Json {}
+                if has("name") && text("name") != "" && text("name") != rest {
+                    body = body.set("name", jsonValue(text("name")))
+                }
+                if has("description") {
+                    body = body.set("description", jsonValue(text("description")))
+                }
+                if body.keys().length > 0 {
+                    patchRes := apiPatch("/v2/orgs/" + pathEncode(ns) + "/groups/" + pathEncode(rest), body, true)
+                    if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+                    if body.text("name") != "" { name = body.text("name") }
+                }
+                if has("members") {
+                    curMemRes := listTeamMembers(ns, name)
+                    if !curMemRes.flag("ok") { return ClientReply.Err(curMemRes.text("error"), curMemRes.num("status")) }
+                    var current: string[] = []
+                    for cm in curMemRes.rows("members") { current.push(cm.asText()) }
+                    wanted := splitCommaList(fields.text("members"))
+                    for m in wanted {
+                        if !includes(current, m) {
+                            addRes := apiPost("/v2/orgs/" + pathEncode(ns) + "/groups/" + pathEncode(name) + "/members", Json { member: m })
+                            if !addRes.flag("ok") { return ClientReply.Err(addRes.text("error"), addRes.num("status")) }
+                        }
+                    }
+                    for m in current {
+                        if !includes(wanted, m) {
+                            delRes := apiDelete("/v2/orgs/" + pathEncode(ns) + "/groups/" + pathEncode(name) + "/members/" + pathEncode(m))
+                            if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                        }
+                    }
+                }
+                res := fetchResource(typeId, accountId + ":" + typeId + ":" + ns + "/" + name, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("resource"))
+            }
+
+            if typeId == "dockerhub-member" {
+                sp := splitScoped(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                ns := sp.text("ns")
+                rest := sp.text("rest")
+                if has("role") && text("role") != "" {
+                    putRes := apiPut("/v2/orgs/" + pathEncode(ns) + "/members/" + pathEncode(rest), Json { role: text("role") })
+                    if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                }
+                res := fetchResource(typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("resource"))
+            }
+
+            if typeId == "dockerhub-access-token" {
+                if has("label") && text("label") != "" {
+                    patchRes := apiPatch("/v2/access-tokens/" + pathEncode(id), Json { token_label: text("label") }, true)
+                    if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+                }
+                res := fetchResource(typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("resource"))
+            }
+
+            if typeId == "dockerhub-org-access-token" {
+                sp := splitScoped(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                ns := sp.text("ns")
+                rest := sp.text("rest")
+                var body = Json {}
+                if has("label") && text("label") != "" { body = body.set("label", jsonValue(text("label"))) }
+                if has("description") { body = body.set("description", jsonValue(text("description"))) }
+                if body.keys().length > 0 {
+                    patchRes := apiPatch("/v2/orgs/" + pathEncode(ns) + "/access-tokens/" + pathEncode(rest), body, true)
+                    if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+                }
+                res := fetchResource(typeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("resource"))
+            }
+
+            return ClientReply.Err("Docker Hub plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            wid := writeId(resourceId)
+            if !wid.flag("ok") { return ClientReply.Err(wid.text("error"), 0) }
+            id := wid.text("id")
+
+            if typeId == "dockerhub-repository" {
+                sp := splitScoped(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := apiDelete("/v2/repositories/" + pathEncode(sp.text("ns")) + "/" + pathEncode(sp.text("rest")) + "/")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "dockerhub-tag" {
+                sp := splitTagId(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := apiDelete("/v2/repositories/" + pathEncode(sp.text("ns")) + "/" + pathEncode(sp.text("repo")) + "/tags/" + pathEncode(sp.text("tag")) + "/")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "dockerhub-team" {
+                sp := splitScoped(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := apiDelete("/v2/orgs/" + pathEncode(sp.text("ns")) + "/groups/" + pathEncode(sp.text("rest")))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "dockerhub-member" {
+                sp := splitScoped(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := apiDelete("/v2/orgs/" + pathEncode(sp.text("ns")) + "/members/" + pathEncode(sp.text("rest")))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "dockerhub-invite" {
+                res := apiDelete("/v2/invites/" + pathEncode(id))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "dockerhub-access-token" {
+                res := apiDelete("/v2/access-tokens/" + pathEncode(id))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "dockerhub-org-access-token" {
+                sp := splitScoped(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := apiDelete("/v2/orgs/" + pathEncode(sp.text("ns")) + "/access-tokens/" + pathEncode(sp.text("rest")))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Docker Hub plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            wid := resource.text("externalId") != "" ? Json { ok: true, id: resource.text("externalId") } : writeId(resourceId)
+            if !wid.flag("ok") { return ClientReply.Err(wid.text("error"), 0) }
+            id := wid.text("id")
+
+            if actionId == "activate" || actionId == "deactivate" {
+                active := actionId == "activate"
+                if typeId == "dockerhub-access-token" {
+                    res := apiPatch("/v2/access-tokens/" + pathEncode(id), Json { is_active: active }, true)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if typeId == "dockerhub-org-access-token" {
+                    sp := splitScoped(id)
+                    if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                    res := apiPatch("/v2/orgs/" + pathEncode(sp.text("ns")) + "/access-tokens/" + pathEncode(sp.text("rest")), Json { is_active: active }, true)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+            if typeId == "dockerhub-invite" && actionId == "resend" {
+                res := apiPatch("/v2/invites/" + pathEncode(id) + "/resend", jsonValue(null), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Docker Hub plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderDockerHubDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderDockerHubSidebar(resource),
+        capabilities
+    }
+}

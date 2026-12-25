@@ -1,0 +1,87 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { openExternalUrl } from "std/app"
+
+func Badge(label: string) {
+    return (
+        <span class="rounded-md border border-amber-500/40 text-warning px-2 py-0.5 text-xs whitespace-nowrap shrink-0"
+            title="This event falls inside a provider incident (correlation, not causation).">{label}</span>
+    )
+}
+
+func Event(row: string, badge: string, nested: bool, open: (path: string, title: string) => void) {
+    title := jsonField(row,"title")
+    detail := jsonField(row,"detail")
+    severity := jsonField(row,"severity")
+    dest := jsonField(row,"target")
+    return (
+        <div class={"flex items-center gap-3 min-w-0 " + (nested ? "pl-6" : "")}>
+            <span class="text-xs text-on-surface-tertiary whitespace-nowrap w-28 shrink-0 text-right">{jsonField(row,"time")}</span>
+            <div class="w-3 shrink-0 flex items-center justify-center">
+                {severity == "critical" ? (<icon name="triangle-alert" class="size-3 text-danger" title="Critical" />) :
+                 severity == "warning" ? (<icon name="triangle-alert" class="size-3 text-warning" title="Warning" />) : null}
+            </div>
+            <span class="rounded-md border border-border px-2 py-0.5 text-xs text-on-surface-tertiary whitespace-nowrap shrink-0">{jsonField(row,"feed")}</span>
+            {dest == "" ? (<span class="text-sm text-on-surface-secondary truncate">{title}</span>) : (
+                <button title={title} class="text-sm text-on-surface-secondary hover:text-on-surface hover:underline truncate text-left" onClick={() => {
+                    if jsonField(row,"external") == "true" { openExternalUrl(dest) } else { open(dest,jsonField(row,"resource")) }
+                }}>{title}</button>
+            )}
+            {badge != "" ? (<Badge label={badge} />) : null}
+            {detail != "" ? (<span class="ml-auto text-xs text-on-surface-muted truncate">{detail}</span>) : null}
+        </div>
+    )
+}
+
+export func TimelineItem(item: string, expanded: bool, last: bool, toggle: () => void, open: (path: string, title: string) => void) {
+    badge := jsonField(item,"badge")
+    label := jsonField(item,"label")
+    return (
+        <div class={"flex flex-col px-4 py-3 hover:bg-surface-raised/50 " + (last ? "" : "border-b border-border/50")}>
+            {label == "" ? (<Event row={jsonField(item,"event")} badge={badge} nested={false} open={open} />) : (
+                <div class="flex flex-col">
+                    <button ariaExpanded={expanded} class="flex items-center gap-3 min-w-0 w-full text-left" onClick={toggle}>
+                        <span class="text-xs text-on-surface-tertiary whitespace-nowrap w-28 shrink-0 text-right">{jsonField(item,"time")}</span>
+                        <div class="w-3 shrink-0" />
+                        <span class="text-sm text-on-surface-secondary truncate">{label}</span>
+                        {badge != "" ? (<Badge label={badge} />) : null}
+                        <span class="ml-auto text-xs text-on-surface-faint shrink-0">{expanded ? "Collapse" : "Expand"}</span>
+                    </button>
+                    {expanded ? (
+                        <div class="mt-2 flex flex-col gap-2">
+                            {jsonSubArray(item,"children").map((child) => (<Event row={child} badge={badge} nested={true} open={open} />))}
+                        </div>
+                    ) : null}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func FeedStatus(view: string) {
+    issues := jsonSubArray(view,"issues")
+    providers := jsonSubArray(view,"providers")
+    return (
+        <div class="flex flex-col shrink-0">
+            {issues.length > 0 ? (
+                <div class="flex flex-wrap gap-2 mb-4">
+                    {issues.map((feed) => (
+                        <span title={jsonField(feed,"hint")} class={"rounded-md border px-2 py-0.5 text-xs whitespace-nowrap " + (jsonField(feed,"error") == "true" ? "border-amber-500/40 text-warning" : "border-border text-on-surface-faint")}>{jsonField(feed,"label")}</span>
+                    ))}
+                </div>
+            ) : null}
+            {providers.length > 0 ? (
+                <div class="flex flex-col border border-amber-500/30 rounded-xl px-4 py-3 mb-4">
+                    <p class="text-xs text-on-surface-muted mb-1">{jsonField(view,"heading")}</p>
+                    {providers.map((provider) => (
+                        <div class="flex items-baseline text-sm text-on-surface-secondary">
+                            {jsonField(provider,"url") != "" ? (
+                                <button class="hover:underline truncate" onClick={() => { openExternalUrl(jsonField(provider,"url")) }}>{jsonField(provider,"label")}</button>
+                            ) : (<span class="truncate">{jsonField(provider,"label")}</span>)}
+                            {jsonField(provider,"active") == "true" ? (<span class="ml-2 text-xs text-warning">active</span>) : null}
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}

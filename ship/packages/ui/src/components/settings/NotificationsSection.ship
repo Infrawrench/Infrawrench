@@ -1,0 +1,82 @@
+import { includes } from "std/collections"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { AlertRouting } from "./notifications/Routing"
+import { AlertsAndDigest } from "./notifications/Alerts"
+import { EventSubscriptions } from "./notifications/Subscriptions"
+import { readJson } from "std/json"
+import { channelMark, Notice } from "./notifications/Common"
+import { channelNames } from "./notifications/model"
+import { EmailChannels } from "./notifications/Email"
+import { MobileChannels } from "./notifications/Mobile"
+import { SlackChannels, TeamsChannels } from "./notifications/Channels"
+import { PhoneChannels } from "./notifications/Phone"
+
+func connectionHint(channel: string) string {
+    if channel == "Slack" { return "Workspace channels via OAuth" }
+    if channel == "Microsoft Teams" { return "Channel webhooks" }
+    if channel == "Email" { return "Members and extra addresses" }
+    if channel == "Mobile app" { return "Push to your devices" }
+    return "Twilio paging"
+}
+
+export func NotificationsSection(
+    view: string, channel: string, data: string, grants: string[], draft: Json, feedback: Json,
+    update: (patch: Json) => void, onView: (view: string) => void, navigate: (target: string) => void,
+    onAction: (method: string, path: string, body: string, msg: string) => void,
+) {
+    tabs := ["Channels","Routing","Event subscriptions","Alerts & digest"]
+    currentTab := includes(tabs, view) ? view : "Channels"
+    raw := readJson(data)
+    failed := data == "" || raw.text("error") != ""
+    showNotice := !failed && currentTab == "Alerts & digest" && feedback.text("path") != "/digest/send" && (feedback.text("error") != "" || feedback.text("notice") != "")
+    return (
+        <div class="w-full min-w-0 flex flex-col gap-6">
+            <p class="text-sm text-on-surface-muted whitespace-normal max-w-3xl">Alert your team when syncs keep failing, a budget is crossed, infrastructure drifts, or a workflow calls <code>infra.page()</code> or <code>infra.waitForApproval()</code>. Only the background poller pages; manual syncs never do.</p>
+            <div class="mt-2 flex border-b border-border items-center" role="tablist" ariaLabel="Notification settings">
+                {tabs.map((tab) => (
+                    <button role="tab" ariaLabel={tab} ariaSelected={currentTab == tab} class={currentTab == tab ? "px-4 py-2 text-sm font-medium border-b-2 border-accent text-on-surface" : "px-4 py-2 text-sm text-on-surface-muted hover:text-on-surface"}
+                        onClick={() => { if currentTab != tab { onView(tab == "Channels" ? channel : tab) } }}>{tab}</button>
+                ))}
+            </div>
+            {showNotice ? <Notice result={feedback} /> : null}
+            {failed ? (
+                <div role="alert" class="flex items-center gap-3 text-sm">
+                    <p class="text-danger whitespace-normal">{raw.text("error") != "" ? raw.text("error") : "Failed to load notification settings."}</p>
+                    <button class="rounded-lg border border-border px-3 py-1.5" onClick={() => { onView(view) }}>Retry</button>
+                </div>
+            ) : currentTab == "Channels" ? (
+                <div class="w-full flex flex-col border border-border rounded-xl overflow-hidden shrink-0">
+                    <div class="flex flex-col gap-1 border-b border-border px-5 py-4">
+                        <span class="text-sm font-semibold text-on-surface-secondary">{"Connections"}</span>
+                        <span class="text-xs text-on-surface-muted whitespace-normal">{"Add Slack, Teams, email, mobile push, or phone numbers, then route alerts to them under Routing."}</span>
+                    </div>
+                    <div class="flex min-h-128 w-full">
+                        <div class="w-60 shrink-0 flex flex-col gap-1 p-2 border-r border-border" role="navigation" ariaLabel="Notification connections">
+                            {channelNames().map((channel) => (
+                                <button ariaLabel={channel + " " + connectionHint(channel)} class={view == channel ? "flex flex-col gap-0.5 items-start text-left px-3 py-2.5 rounded-lg bg-surface-overlay text-on-surface-secondary" : "flex flex-col gap-0.5 items-start text-left px-3 py-2.5 rounded-lg hover:bg-surface-overlay text-on-surface-muted"}
+                                    onClick={() => { if view != channel { onView(channel) } }}>
+                                    <div class="flex items-center gap-2">
+                                        {channel == "Slack" || channel == "Microsoft Teams" ? <icon svg={channelMark(channel)} class="size-3.5" /> : <div />}
+                                        <span class="text-sm font-medium">{channel}</span>
+                                    </div>
+                                    <span class="text-xs text-on-surface-tertiary">{connectionHint(channel)}</span>
+                                </button>
+                            ))}
+                        </div>
+                        <div class="flex-1 min-w-0 p-5">
+                            {view == "Slack" ? <SlackChannels data={raw} draft={draft} feedback={feedback} update={update} onAction={onAction} />
+                            : view == "Microsoft Teams" ? <TeamsChannels raw={raw.get("/msteams/status")} draft={draft} feedback={feedback} update={update} onAction={onAction} />
+                            : view == "Email" ? <EmailChannels raw={raw.get("/alert-email/settings")} draft={draft} feedback={feedback} update={update} onAction={onAction} />
+                            : view == "Mobile app" ? <MobileChannels data={raw} feedback={feedback} onAction={onAction} />
+                            : <PhoneChannels data={raw} draft={draft} feedback={feedback} update={update} onAction={onAction} />}
+                        </div>
+                    </div>
+                </div>
+            ) : currentTab == "Routing" ? (
+                <AlertRouting data={raw} draft={draft} feedback={feedback} update={update} onAction={onAction} />
+            ) : currentTab == "Event subscriptions" ? (
+                hasOrgPermission(grants,"org:settings:write") ? <EventSubscriptions data={raw} draft={draft} feedback={feedback} update={update} done={() => { onView("Event subscriptions") }} onAction={onAction} /> : <span class="text-sm text-on-surface-muted">{"Managing event subscriptions needs the org:settings:write permission."}</span>
+            ) : <AlertsAndDigest data={data} feedback={feedback} navigate={navigate} onAction={onAction} />}
+        </div>
+    )
+}

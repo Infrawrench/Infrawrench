@@ -1,0 +1,62 @@
+import { trim } from "std/str"
+import { shellQuote, remediationDateStamp } from "@infrawrench/ship-plugin-base"
+import { rtFloatingIp, rtServer, rtVolume } from "./constants"
+
+export func openstackRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    resource := finding.get("resource")
+    rtId := resource.text("resourceTypeId")
+    id := trim(resource.text("externalId"))
+    if id == "" { return [] }
+
+    if kind == "sleep-schedule" {
+        if rtId != rtServer() { return [] }
+        return [
+            Json {
+                tool: "openstack",
+                command: "openstack server stop " + shellQuote(id),
+                description: "Stop the server (SHUTOFF). Check whether your cloud still bills stopped servers; shelving frees the host instead.",
+                destructive: false
+            },
+            Json {
+                tool: "openstack",
+                command: "openstack server start " + shellQuote(id),
+                description: "Start the server again.",
+                destructive: false
+            }
+        ]
+    }
+
+    if kind != "orphan" { return [] }
+
+    if rtId == rtVolume() {
+        backupName := id + "-final-" + remediationDateStamp()
+        return [
+            Json {
+                tool: "openstack",
+                command: "openstack volume backup create --name " + shellQuote(backupName) + " " + shellQuote(id),
+                description: "Back the volume up to the Cinder backup service first (needs it deployed); wait for the backup to be available before deleting.",
+                destructive: false
+            },
+            Json {
+                tool: "openstack",
+                command: "openstack volume delete " + shellQuote(id),
+                description: "Delete the unattached volume and its data.",
+                destructive: true
+            }
+        ]
+    }
+
+    if rtId == rtFloatingIp() {
+        return [
+            Json {
+                tool: "openstack",
+                command: "openstack floating ip delete " + shellQuote(id),
+                description: "Release the unassociated floating IP; the address cannot be got back.",
+                destructive: true
+            }
+        ]
+    }
+
+    return []
+}

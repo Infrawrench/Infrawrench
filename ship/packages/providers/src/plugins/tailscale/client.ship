@@ -1,0 +1,1488 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, startsWith, endsWith, indexOf, toLower, stripPrefix } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, compareText, slice } from "std/collections"
+import { pathEncode, decodePromptArgs } from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    PluginClient,
+    SshExecHost,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import {
+    booleanSettings,
+    isNotFoundError,
+    tsGet,
+    tsGetWithHeaders,
+    tsPost,
+    tsPut,
+    tsPatch,
+    tsDelete
+} from "./api"
+import {
+    inviteRoles,
+    webhookEvents,
+    postureProviders,
+    joinList,
+    splitList,
+    mapDevice,
+    mapUser,
+    mapUserInvite,
+    mapKey,
+    mapWebhook,
+    mapService,
+    mapPostureIntegration,
+    mapTailnet
+} from "./mappers"
+import { flowWindow, flowSeries, formatFlowLogs } from "./network_flows"
+import { sidebarStatus, renderTailscaleDetail } from "./render"
+import { mapTailscaleSeats, tailscaleSeatPrice } from "./seats"
+import { runInstallOnSsh } from "./install"
+
+func flowLogTailMs() number { return 900000 }
+
+func trustCredentialScopes() string[] {
+    return [
+        "all",
+        "all:read",
+        "devices:core",
+        "devices:core:read",
+        "devices:routes",
+        "devices:routes:read",
+        "devices:posture_attributes",
+        "devices:posture_attributes:read",
+        "device_invites",
+        "device_invites:read",
+        "users",
+        "users:read",
+        "dns",
+        "dns:read",
+        "policy_file",
+        "policy_file:read",
+        "services",
+        "services:read",
+        "auth_keys",
+        "auth_keys:read",
+        "oauth_keys",
+        "oauth_keys:read",
+        "federated_keys",
+        "federated_keys:read",
+        "api_access_tokens",
+        "api_access_tokens:read",
+        "webhooks",
+        "webhooks:read",
+        "log_streaming",
+        "log_streaming:read",
+        "logs:configuration:read",
+        "logs:network",
+        "logs:network:read",
+        "account_settings",
+        "account_settings:read",
+        "feature_settings",
+        "feature_settings:read",
+        "networking_settings",
+        "networking_settings:read"
+    ]
+}
+
+func typeLabel(typeId: string) string {
+    if typeId == "device" { return "Device" }
+    if typeId == "user" { return "User" }
+    if typeId == "user-invite" { return "Invite" }
+    if typeId == "key" { return "Key" }
+    if typeId == "webhook" { return "Webhook" }
+    if typeId == "service" { return "Service" }
+    if typeId == "posture-integration" { return "Posture integration" }
+    if typeId == "tailnet" { return "Tailnet" }
+    return "Resource"
+}
+
+func sameList(a: string, b: string) bool {
+    return joinList(splitList(a)) == joinList(splitList(b))
+}
+
+func pickedList(raw: string) string[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() == "array" {
+        var out: string[] = []
+        for item in parsed.list() {
+            s := item.asText()
+            if s != "" { out.push(s) }
+        }
+        return out
+    }
+    return splitList(raw)
+}
+
+func tailText(lines: string[], tailLines: number) string {
+    var chosen = lines
+    if tailLines > 0 && lines.length > tailLines {
+        chosen = slice(lines, lines.length - tailLines, lines.length)
+    }
+    var out = ""
+    for line in chosen {
+        out = out + line + "\n"
+    }
+    return out
+}
+
+func formatAuditLog(entry: Json) string {
+    actorObj := entry.get("actor")
+    var actor = "system"
+    if actorObj.kind() == "object" {
+        if actorObj.text("loginName") != "" { actor = actorObj.text("loginName") }
+        else if actorObj.text("displayName") != "" { actor = actorObj.text("displayName") }
+        else if actorObj.text("type") != "" { actor = actorObj.text("type") }
+    }
+    targetObj := entry.get("target")
+    var targetParts: string[] = []
+    var propStr = ""
+    if targetObj.kind() == "object" {
+        if targetObj.text("type") != "" { targetParts.push(targetObj.text("type")) }
+        tName := targetObj.text("name") != "" ? targetObj.text("name") : targetObj.text("id")
+        if tName != "" { targetParts.push(tName) }
+        if targetObj.text("property") != "" { propStr = " " + targetObj.text("property") }
+    }
+    target := join(targetParts, " ")
+    oldVal := entry.get("old")
+    newVal := entry.get("new")
+    var change = ""
+    if oldVal.exists() || newVal.exists() {
+        oldEnc := oldVal.exists() ? oldVal.encode() : "null"
+        newEnc := newVal.exists() ? newVal.encode() : "null"
+        change = " " + oldEnc + " -> " + newEnc
+    }
+    details := entry.text("actionDetails") != "" ? " (" + entry.text("actionDetails") + ")" : ""
+    errPart := entry.text("error") != "" ? " [failed: " + entry.text("error") + "]" : ""
+    return trim(entry.text("eventTime") + " " + actor + " " + entry.text("action") + " " + target + propStr + change + details + errPart)
+}
+
+func parseStrictInt(raw: string) Json {
+    trimmed := trim(raw)
+    if !testPattern("^-?\\d+$", "", trimmed) {
+        return Json { ok: false }
+    }
+    n := parseNumber(trimmed)
+    if !finite(n) || floor(n) != n {
+        return Json { ok: false }
+    }
+    return Json { ok: true, value: n }
+}
+
+func validateCgnatIpv4(ipv4: string) bool {
+    parts := split(ipv4, ".")
+    if parts.length != 4 { return false }
+    var octets: number[] = []
+    for p in parts {
+        if !testPattern("^\\d{1,3}$", "", p) { return false }
+        n := parseNumber(p)
+        if !finite(n) || floor(n) != n || n < 0 || n > 255 { return false }
+        octets.push(n)
+    }
+    return octets[0] == 100 && octets[1] >= 64 && octets[1] <= 127
+}
+
+func buildServiceBody(name: string, fields: Json, addrs: string[], current: Json) Json {
+    curFields := current.kind() == "object" ? current.get("fields") : Json {}
+    displayName := fields.get("displayName").exists() ? fields.text("displayName") : curFields.text("displayName")
+    comment := fields.get("comment").exists() ? fields.text("comment") : curFields.text("comment")
+    portsRaw := fields.get("ports").exists() ? fields.text("ports") : curFields.text("ports")
+    tagsRaw := fields.get("tags").exists() ? fields.text("tags") : curFields.text("tags")
+
+    ports := pickedList(portsRaw)
+    for port in ports {
+        if !testPattern("^(tcp:\\d{1,5}(-\\d{1,5})?|do-not-validate)$", "", port) {
+            return Json { ok: false, "error": "Ports must look like tcp:443 or tcp:8000-8010." }
+        }
+    }
+    var body = Json {
+        name,
+        displayName,
+        comment,
+        ports,
+        tags: pickedList(tagsRaw)
+    }
+    if addrs.length > 0 {
+        body = body.set("addrs", jsonValue(addrs))
+    }
+    return Json { ok: true, body }
+}
+
+func buildPostureBody(provider: string, fields: Json) Json {
+    var cloudRaw = ""
+    if provider == "falcon" { cloudRaw = fields.text("falconCloud") }
+    else if provider == "intune" { cloudRaw = fields.text("intuneCloud") }
+    else if provider == "kolide" { cloudRaw = "" }
+    else { cloudRaw = fields.text("subdomain") }
+    if cloudRaw == "" { cloudRaw = fields.text("cloudId") }
+
+    clientId := includes(["falcon", "intune", "jamfpro"], provider) ? trim(fields.text("clientId")) : ""
+    tenantId := provider == "intune" ? trim(fields.text("tenantId")) : ""
+    return Json {
+        cloudId: trim(cloudRaw),
+        clientId,
+        tenantId
+    }
+}
+
+export func createTailscaleClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    rawTailnet := trim(credentials.text("tailnet"))
+    tailnetId := rawTailnet != "" ? rawTailnet : "-"
+    tailnet := pathEncode(tailnetId)
+    seatPriceMonthly := credentials.text("seatPriceMonthly")
+    http := httpOf(services)
+
+    devicesInner := () => {
+        res := tsGet(apiKey, http, "/tailnet/" + tailnet + "/devices", Json { fields: "all" })
+        if !res.flag("ok") { return Json { ok: false, "error": res.text("error") } }
+        devs := res.get("body").get("devices")
+        if devs.kind() != "array" {
+            return Json { ok: false, "error": "Tailscale returned an invalid device list." }
+        }
+        var kept: Json[] = []
+        for d in devs.list() {
+            if !d.flag("isExternal") { kept.push(d) }
+        }
+        return Json { ok: true, items: kept }
+    }
+
+    usersInner := () => {
+        res := tsGet(apiKey, http, "/tailnet/" + tailnet + "/users", Json {})
+        if !res.flag("ok") { return Json { ok: false, "error": res.text("error") } }
+        return Json { ok: true, items: res.get("body").rows("users") }
+    }
+
+    userInvitesInner := () => {
+        res := tsGet(apiKey, http, "/tailnet/" + tailnet + "/user-invites", Json {})
+        if !res.flag("ok") { return Json { ok: false, "error": res.text("error") } }
+        body := res.get("body")
+        return Json { ok: true, items: body.kind() == "array" ? body.list() : [] }
+    }
+
+    keysInner := () => {
+        res := tsGet(apiKey, http, "/tailnet/" + tailnet + "/keys", Json { all: true })
+        if !res.flag("ok") { return Json { ok: false, "error": res.text("error") } }
+        return Json { ok: true, items: res.get("body").rows("keys") }
+    }
+
+    webhooksInner := () => {
+        res := tsGet(apiKey, http, "/tailnet/" + tailnet + "/webhooks", Json {})
+        if !res.flag("ok") { return Json { ok: false, "error": res.text("error") } }
+        return Json { ok: true, items: res.get("body").rows("webhooks") }
+    }
+
+    servicesListInner := () => {
+        res := tsGet(apiKey, http, "/tailnet/" + tailnet + "/services", Json {})
+        if !res.flag("ok") { return Json { ok: false, "error": res.text("error") } }
+        return Json { ok: true, items: res.get("body").rows("vipServices") }
+    }
+
+    postureIntegrationsInner := () => {
+        res := tsGet(apiKey, http, "/tailnet/" + tailnet + "/posture/integrations", Json {})
+        if !res.flag("ok") { return Json { ok: false, "error": res.text("error") } }
+        return Json { ok: true, items: res.get("body").rows("integrations") }
+    }
+
+    tailnetSnapshot := (accountId: string) => {
+        sRes := tsGet(apiKey, http, "/tailnet/" + tailnet + "/settings", Json {})
+        if !sRes.flag("ok") { return Json { ok: false, "error": sRes.text("error") } }
+        dnsRes := tsGet(apiKey, http, "/tailnet/" + tailnet + "/dns/configuration", Json {})
+        cRes := tsGet(apiKey, http, "/tailnet/" + tailnet + "/contacts", Json {})
+        dRes := devicesInner()
+
+        var dnsName = ""
+        if dRes.flag("ok") {
+            devList := dRes.rows("items")
+            if devList.length > 0 {
+                firstName := devList[0].text("name")
+                dotIdx := indexOf(firstName, ".")
+                if dotIdx >= 0 {
+                    var rest = substring(firstName, dotIdx + 1, len(firstName))
+                    if endsWith(rest, ".") {
+                        rest = substring(rest, 0, len(rest) - 1)
+                    }
+                    dnsName = rest
+                }
+            }
+        }
+        var snap = Json {
+            id: tailnetId,
+            dnsName,
+            settings: sRes.get("body").kind() == "object" ? sRes.get("body") : Json {}
+        }
+        if dnsRes.flag("ok") && dnsRes.get("body").kind() == "object" {
+            snap = snap.set("dns", dnsRes.get("body"))
+        }
+        if cRes.flag("ok") && cRes.get("body").kind() == "object" {
+            snap = snap.set("contacts", cRes.get("body"))
+        }
+        return Json { ok: true, resource: mapTailnet(snap, accountId) }
+    }
+
+    knownTags := () => {
+        var declared: string[] = []
+        var allTags: string[] = []
+        aclRes := tsGetWithHeaders(apiKey, http, "/tailnet/" + tailnet + "/acl", Json {}, Json { Accept: "application/json" })
+        if aclRes.flag("ok") {
+            owners := aclRes.get("body").get("tagOwners")
+            if owners.kind() == "object" {
+                for tag in owners.keys() {
+                    if !includes(declared, tag) { declared.push(tag) }
+                    if !includes(allTags, tag) { allTags.push(tag) }
+                }
+            }
+        }
+        dRes := devicesInner()
+        if dRes.flag("ok") {
+            for d in dRes.rows("items") {
+                for t in d.rows("tags") {
+                    tsStr := t.asText()
+                    if tsStr != "" && !includes(allTags, tsStr) { allTags.push(tsStr) }
+                }
+            }
+        }
+        sRes := servicesListInner()
+        if sRes.flag("ok") {
+            for s in sRes.rows("items") {
+                for t in s.rows("tags") {
+                    tsStr := t.asText()
+                    if tsStr != "" && !includes(allTags, tsStr) { allTags.push(tsStr) }
+                }
+            }
+        }
+        ordered := sorted(allTags, (a: string, b: string) => compareText(a, b))
+        var options: Json[] = []
+        for tag in ordered {
+            options.push(Json {
+                id: tag,
+                label: tag,
+                category: includes(declared, tag) ? "Defined in tagOwners" : "In use"
+            })
+        }
+        return options
+    }
+
+    listResourcesInner := (typeId: string, accountId: string) => {
+        if typeId == "tailnet" {
+            snap := tailnetSnapshot(accountId)
+            if !snap.flag("ok") { return Json { ok: false, "error": snap.text("error") } }
+            return Json { ok: true, items: [snap.get("resource")] }
+        }
+        if typeId == "device" {
+            r := devicesInner()
+            if !r.flag("ok") { return r }
+            var out: Json[] = []
+            for d in r.rows("items") { out.push(mapDevice(d, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "user" {
+            r := usersInner()
+            if !r.flag("ok") { return r }
+            var out: Json[] = []
+            for u in r.rows("items") { out.push(mapUser(u, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "user-invite" {
+            r := userInvitesInner()
+            if !r.flag("ok") { return r }
+            var out: Json[] = []
+            for inv in r.rows("items") { out.push(mapUserInvite(inv, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "key" {
+            r := keysInner()
+            if !r.flag("ok") { return r }
+            var out: Json[] = []
+            for k in r.rows("items") { out.push(mapKey(k, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "webhook" {
+            r := webhooksInner()
+            if !r.flag("ok") { return r }
+            var out: Json[] = []
+            for w in r.rows("items") { out.push(mapWebhook(w, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "service" {
+            r := servicesListInner()
+            if !r.flag("ok") { return r }
+            var out: Json[] = []
+            for s in r.rows("items") { out.push(mapService(s, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "posture-integration" {
+            r := postureIntegrationsInner()
+            if !r.flag("ok") { return r }
+            var out: Json[] = []
+            for p in r.rows("items") { out.push(mapPostureIntegration(p, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: true, items: [] }
+    }
+
+    getResourceInner := (typeId: string, resourceId: string, accountId: string) => {
+        prefix := accountId + ":" + typeId + ":"
+        if !startsWith(resourceId, prefix) {
+            return Json { ok: false, "error": typeLabel(typeId) + " not found in this tailnet." }
+        }
+        id := substring(resourceId, len(prefix), len(resourceId))
+        if typeId == "tailnet" {
+            return tailnetSnapshot(accountId)
+        }
+        if typeId == "key" {
+            res := tsGet(apiKey, http, "/tailnet/" + tailnet + "/keys/" + pathEncode(id), Json {})
+            if !res.flag("ok") {
+                if isNotFoundError(res.text("error")) {
+                    return Json { ok: false, "error": "Key not found in this tailnet." }
+                }
+                return Json { ok: false, "error": res.text("error") }
+            }
+            return Json { ok: true, resource: mapKey(res.get("body"), accountId) }
+        }
+        if typeId == "service" {
+            res := tsGet(apiKey, http, "/tailnet/" + tailnet + "/services/" + pathEncode(id), Json {})
+            if !res.flag("ok") {
+                if isNotFoundError(res.text("error")) {
+                    return Json { ok: false, "error": "Service not found in this tailnet." }
+                }
+                return Json { ok: false, "error": res.text("error") }
+            }
+            return Json { ok: true, resource: mapService(res.get("body"), accountId) }
+        }
+        listed := listResourcesInner(typeId, accountId)
+        if !listed.flag("ok") { return Json { ok: false, "error": listed.text("error") } }
+        for item in listed.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json { ok: false, "error": typeLabel(typeId) + " not found in this tailnet." }
+    }
+
+    networkFlowLogs := (startMs: number, endMs: number) => {
+        res := tsGet(apiKey, http, "/tailnet/" + tailnet + "/logging/network", Json {
+            start: isoFromMillis(startMs),
+            end: isoFromMillis(endMs)
+        })
+        if !res.flag("ok") {
+            errMsg := res.text("error")
+            if testPattern("^Tailscale API error (403|404):", "", errMsg) {
+                return Json {
+                    ok: false,
+                    "error": "Network flow logs are unavailable: they need a Premium or Enterprise plan, network flow logging turned on for the tailnet, and a token with the logs:network:read scope. (" + errMsg + ")"
+                }
+            }
+            return Json { ok: false, "error": errMsg }
+        }
+        return Json { ok: true, logs: res.get("body").rows("logs") }
+    }
+
+    flowLogLines := (nodeId: string) => {
+        endMs := now()
+        logsRes := networkFlowLogs(endMs - flowLogTailMs(), endMs)
+        if !logsRes.flag("ok") { return Json { ok: false, "error": logsRes.text("error") } }
+        var names = Json {}
+        dRes := devicesInner()
+        if dRes.flag("ok") {
+            for d in dRes.rows("items") {
+                dName := d.text("hostname") != "" ? d.text("hostname") : d.text("name")
+                if d.text("nodeId") != "" { names = names.set(d.text("nodeId"), jsonValue(dName)) }
+                for addr in d.rows("addresses") {
+                    if addr.asText() != "" { names = names.set(addr.asText(), jsonValue(dName)) }
+                }
+            }
+        }
+        return Json { ok: true, lines: formatFlowLogs(logsRes.rows("logs"), names, nodeId) }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("fetchSeats", (_args: Json[]) => {
+        res := tsGet(apiKey, http, "/tailnet/" + tailnet + "/users", Json { "type": "member" })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        body := res.get("body")
+        if body.kind() != "object" || body.get("users").kind() != "array" {
+            return ClientReply.Err("Tailscale API returned no user list", 0)
+        }
+        price := tailscaleSeatPrice(seatPriceMonthly)
+        seats := mapTailscaleSeats(body.rows("users"), tailnetId, price, isoFromMillis(now()))
+        return ClientReply.Ok(jsonValue(seats))
+    })
+
+    capabilities.put("removeSeat", (args: Json[]) => {
+        seat := args.length > 1 ? args[1] : (args.length > 0 ? args[0] : Json {})
+        memberId := seat.text("memberId")
+        uRes := usersInner()
+        if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+        var targetUser = jsonValue(null)
+        for u in uRes.rows("items") {
+            if u.text("id") == memberId {
+                targetUser = u
+                break
+            }
+        }
+        if !targetUser.present() {
+            return ClientReply.Err("That user is not a member of this tailnet.", 0)
+        }
+        if toLower(targetUser.text("role")) == "owner" {
+            return ClientReply.Err("Tailscale will not suspend the tailnet owner; transfer ownership to another user first.", 0)
+        }
+        if toLower(targetUser.text("status")) == "suspended" {
+            return ClientReply.Ok(Json {
+                effective: "end-of-cycle",
+                message: "The user was already suspended."
+            })
+        }
+        sRes := tsPost(apiKey, http, "/users/" + pathEncode(targetUser.text("id")) + "/suspend", Json {}, jsonValue(null))
+        if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+        return ClientReply.Ok(Json {
+            effective: "end-of-cycle",
+            message: "Suspended; the seat is free and Restore undoes it. Tailscale bills the seat count set at the start of each month, so reduce the seat count in billing to stop paying for it from next month."
+        })
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+
+        if typeId != "service" || (command != "approve-host" && command != "revoke-host") {
+            return ClientReply.Err("Unknown Tailscale command.", 0)
+        }
+        values := decodePromptArgs(cmdArgs)
+        deviceId := values.text("deviceId")
+        resGot := getResourceInner(typeId, resourceId, accountId)
+        if !resGot.flag("ok") { return ClientReply.Err(resGot.text("error"), 0) }
+        serviceEnc := pathEncode(resGot.get("resource").text("externalId"))
+        hRes := tsGet(apiKey, http, "/tailnet/" + tailnet + "/services/" + serviceEnc + "/devices", Json {})
+        if !hRes.flag("ok") { return ClientReply.Err(hRes.text("error"), hRes.num("status")) }
+
+        var isHost = false
+        for h in hRes.get("body").rows("hosts") {
+            if h.text("stableNodeID") == deviceId {
+                isHost = true
+                break
+            }
+        }
+        if !isHost {
+            return ClientReply.Err("That device does not host this Service.", 0)
+        }
+        apRes := tsPost(
+            apiKey,
+            http,
+            "/tailnet/" + tailnet + "/services/" + serviceEnc + "/device/" + pathEncode(deviceId) + "/approved",
+            Json {},
+            Json { approved: command == "approve-host" }
+        )
+        if !apRes.flag("ok") { return ClientReply.Err(apRes.text("error"), apRes.num("status")) }
+        return ClientReply.Ok(apRes.get("body"))
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+
+        if typeId != "webhook" || formatId != "rotate-secret" {
+            return ClientReply.Err("Unknown Tailscale credential format.", 0)
+        }
+        resGot := getResourceInner(typeId, resourceId, accountId)
+        if !resGot.flag("ok") { return ClientReply.Err(resGot.text("error"), 0) }
+        extId := resGot.get("resource").text("externalId")
+        rotRes := tsPost(apiKey, http, "/webhooks/" + pathEncode(extId) + "/rotate", Json {}, jsonValue(null))
+        if !rotRes.flag("ok") { return ClientReply.Err(rotRes.text("error"), rotRes.num("status")) }
+        secret := rotRes.get("body").text("secret")
+        if secret == "" { return ClientReply.Err("Tailscale did not return a new secret.", 0) }
+        return ClientReply.Ok(Json {
+            content: secret,
+            filename: "tailscale-webhook-" + extId + ".secret",
+            mimeType: "text/plain",
+            fields: [
+                Json {
+                    label: "Signing secret",
+                    value: secret,
+                    sensitive: true,
+                    hint: "Only shown once"
+                }
+            ],
+            warning: "Update your receiver now: the previous secret no longer verifies, and Tailscale will not show this one again."
+        })
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInner(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInner(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInner(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(res.get("resource").get("resolvedOutputs").text(outputKey)))
+        },
+
+        enrichDetail: (resource: Json) => {
+            rtId := resource.text("resourceTypeId")
+            encId := pathEncode(resource.text("externalId"))
+            var outputs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+
+            if rtId == "device" {
+                attrRes := tsGet(apiKey, http, "/device/" + encId + "/attributes", Json {})
+                if attrRes.flag("ok") {
+                    attrs := attrRes.get("body").get("attributes")
+                    outputs = outputs.set("__attributes__", jsonValue((attrs.kind() == "object" ? attrs : Json {}).encode()))
+                }
+                devRes := tsGet(apiKey, http, "/device/" + encId, Json { fields: "all" })
+                if devRes.flag("ok") {
+                    conn := devRes.get("body").get("clientConnectivity")
+                    outputs = outputs.set("__connectivity__", jsonValue((conn.kind() == "object" ? conn : Json {}).encode()))
+                }
+            } else if rtId == "service" {
+                hRes := tsGet(apiKey, http, "/tailnet/" + tailnet + "/services/" + encId + "/devices", Json {})
+                if hRes.flag("ok") {
+                    var names = Json {}
+                    dRes := devicesInner()
+                    if dRes.flag("ok") {
+                        for d in dRes.rows("items") {
+                            dId := d.text("nodeId") != "" ? d.text("nodeId") : d.text("id")
+                            dName := d.text("hostname") != "" ? d.text("hostname") : d.text("name")
+                            if dId != "" { names = names.set(dId, jsonValue(dName)) }
+                        }
+                    }
+                    var enrichedHosts: Json[] = []
+                    for h in hRes.get("body").rows("hosts") {
+                        hostName := names.text(h.text("stableNodeID"))
+                        enrichedHosts.push(h.set("hostname", jsonValue(hostName)))
+                    }
+                    outputs = outputs.set("__hosts__", jsonValue(jsonValue(enrichedHosts).encode()))
+                }
+            } else if rtId == "tailnet" {
+                var streams: Json[] = []
+                for logType in ["configuration", "network"] {
+                    cRes := tsGet(apiKey, http, "/tailnet/" + tailnet + "/logging/" + pathEncode(logType) + "/stream", Json {})
+                    stRes := tsGet(apiKey, http, "/tailnet/" + tailnet + "/logging/" + pathEncode(logType) + "/stream/status", Json {})
+                    var item = Json { logType }
+                    if cRes.flag("ok") && cRes.get("body").present() { item = item.set("config", cRes.get("body")) }
+                    if stRes.flag("ok") && stRes.get("body").present() { item = item.set("status", stRes.get("body")) }
+                    streams.push(item)
+                }
+                outputs = outputs.set("__streams__", jsonValue(jsonValue(streams).encode()))
+            }
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        },
+
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "user-invite" {
+                var roleOpts: Json[] = []
+                for r in inviteRoles() { roleOpts.push(Json { id: r, label: r }) }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "email",
+                            label: "Email",
+                            kind: "text",
+                            required: false,
+                            placeholder: "person@example.com",
+                            description: "Leave blank to create a shareable invite link without sending an email."
+                        },
+                        Json {
+                            key: "role",
+                            label: "Role",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "member",
+                            options: roleOpts
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "key" {
+                tags := knownTags()
+                var scopePolicies: Json[] = []
+                for sc in trustCredentialScopes() {
+                    scopePolicies.push(Json {
+                        id: sc,
+                        label: sc,
+                        category: endsWith(sc, ":read") ? "Read" : "Read and write"
+                    })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "keyType",
+                            label: "Type",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "auth",
+                            options: [
+                                Json { id: "auth", label: "Auth key", description: "Joins devices to the tailnet." },
+                                Json { id: "client", label: "OAuth client", description: "A scoped client ID and secret for automation." }
+                            ]
+                        },
+                        Json {
+                            key: "description",
+                            label: "Description",
+                            kind: "text",
+                            required: false,
+                            description: "Up to 50 letters, numbers, spaces and hyphens."
+                        },
+                        Json {
+                            key: "reusable",
+                            label: "Reusable",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "One-off: one device" },
+                                Json { id: "true", label: "Reusable: any number of devices" }
+                            ],
+                            showWhen: Json { fieldKey: "keyType", fieldValue: "auth" }
+                        },
+                        Json {
+                            key: "ephemeral",
+                            label: "Ephemeral",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "No" },
+                                Json { id: "true", label: "Yes: remove devices soon after they go offline" }
+                            ],
+                            showWhen: Json { fieldKey: "keyType", fieldValue: "auth" }
+                        },
+                        Json {
+                            key: "preauthorized",
+                            label: "Pre-approved",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "No: devices wait for device approval" },
+                                Json { id: "true", label: "Yes: skip device approval" }
+                            ],
+                            showWhen: Json { fieldKey: "keyType", fieldValue: "auth" }
+                        },
+                        Json {
+                            key: "tags",
+                            label: "Tags",
+                            kind: "policy-picker",
+                            required: false,
+                            policies: tags,
+                            showWhen: Json { fieldKey: "keyType", fieldValue: "auth" },
+                            description: "Devices that join with this key are tagged instead of owned by you."
+                        },
+                        Json {
+                            key: "expiryDays",
+                            label: "Expires in (days)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "90",
+                            minValue: 1,
+                            maxValue: 90,
+                            showWhen: Json { fieldKey: "keyType", fieldValue: "auth" }
+                        },
+                        Json {
+                            key: "scopes",
+                            label: "Scopes",
+                            kind: "policy-picker",
+                            required: false,
+                            policies: scopePolicies,
+                            showWhen: Json { fieldKey: "keyType", fieldValue: "client" },
+                            description: "At least one scope is required."
+                        },
+                        Json {
+                            key: "clientTags",
+                            label: "Tags",
+                            kind: "policy-picker",
+                            required: false,
+                            policies: tags,
+                            showWhen: Json { fieldKey: "keyType", fieldValue: "client" },
+                            description: "Tags the client may assign. Required when the client has the devices:core or auth_keys scope."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "webhook" {
+                var evPolicies: Json[] = []
+                for ev in webhookEvents() {
+                    cat := startsWith(ev, "user") ? "Users" : (startsWith(ev, "node") ? "Devices" : "Tailnet")
+                    evPolicies.push(Json { id: ev, label: ev, category: cat })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "endpointUrl",
+                            label: "Endpoint URL",
+                            kind: "text",
+                            required: true,
+                            placeholder: "https://example.com/tailscale"
+                        },
+                        Json {
+                            key: "providerType",
+                            label: "Format",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "",
+                            options: [
+                                Json { id: "", label: "Generic JSON" },
+                                Json { id: "slack", label: "Slack" },
+                                Json { id: "mattermost", label: "Mattermost" },
+                                Json { id: "googlechat", label: "Google Chat" },
+                                Json { id: "discord", label: "Discord" }
+                            ]
+                        },
+                        Json {
+                            key: "subscriptions",
+                            label: "Events",
+                            kind: "policy-picker",
+                            required: true,
+                            policies: evPolicies
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "service" {
+                tags := knownTags()
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Name",
+                            kind: "text",
+                            required: true,
+                            placeholder: "web",
+                            description: "Becomes svc:<name> and the Service's MagicDNS name. Must not match a device name."
+                        },
+                        Json { key: "displayName", label: "Display name", kind: "text", required: false },
+                        Json {
+                            key: "ports",
+                            label: "Ports",
+                            kind: "string-list",
+                            required: true,
+                            addLabel: "+ Add port",
+                            placeholder: "tcp:443",
+                            defaultValue: "tcp:443"
+                        },
+                        Json {
+                            key: "tags",
+                            label: "Tags",
+                            kind: "policy-picker",
+                            required: false,
+                            policies: tags,
+                            description: "Grants and auto-approvers can match the Service by tag."
+                        },
+                        Json { key: "comment", label: "Comment", kind: "text", required: false }
+                    ]
+                })
+            }
+
+            if typeId == "posture-integration" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "provider",
+                            label: "Provider",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "falcon",
+                            options: [
+                                Json { id: "falcon", label: "CrowdStrike Falcon" },
+                                Json { id: "intune", label: "Microsoft Intune" },
+                                Json { id: "jamfpro", label: "Jamf Pro" },
+                                Json { id: "kandji", label: "Kandji" },
+                                Json { id: "kolide", label: "Kolide" },
+                                Json { id: "sentinelone", label: "SentinelOne" }
+                            ]
+                        },
+                        Json {
+                            key: "falconCloud",
+                            label: "Cloud",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "us-1",
+                            options: [
+                                Json { id: "us-1", label: "us-1" },
+                                Json { id: "us-2", label: "us-2" },
+                                Json { id: "eu-1", label: "eu-1" },
+                                Json { id: "us-gov", label: "us-gov" }
+                            ],
+                            showWhen: Json { fieldKey: "provider", fieldValue: "falcon" }
+                        },
+                        Json {
+                            key: "intuneCloud",
+                            label: "Cloud",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "global",
+                            options: [
+                                Json { id: "global", label: "Global" },
+                                Json { id: "us-gov", label: "US Government" }
+                            ],
+                            showWhen: Json { fieldKey: "provider", fieldValue: "intune" }
+                        },
+                        Json {
+                            key: "subdomain",
+                            label: "Tenant domain",
+                            kind: "text",
+                            required: true,
+                            placeholder: "mydomain.sentinelone.net",
+                            description: "The fully qualified domain of your Jamf Pro, Kandji or SentinelOne tenant.",
+                            showWhen: Json { fieldKey: "provider", fieldValues: ["jamfpro", "kandji", "sentinelone"] }
+                        },
+                        Json {
+                            key: "clientId",
+                            label: "Client ID",
+                            kind: "text",
+                            required: true,
+                            description: "For Intune, the application (client) UUID.",
+                            showWhen: Json { fieldKey: "provider", fieldValues: ["falcon", "intune", "jamfpro"] }
+                        },
+                        Json {
+                            key: "tenantId",
+                            label: "Directory (tenant) ID",
+                            kind: "text",
+                            required: true,
+                            showWhen: Json { fieldKey: "provider", fieldValue: "intune" }
+                        },
+                        Json {
+                            key: "clientSecret",
+                            label: "Secret",
+                            kind: "password",
+                            required: true,
+                            description: "The client secret, API token or auth key the provider issued."
+                        }
+                    ]
+                })
+            }
+
+            return ClientReply.Err("Tailscale cannot create " + typeId + " resources.", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "user-invite" {
+                email := trim(fields.text("email"))
+                var item = Json { role: fields.text("role") != "" ? fields.text("role") : "member" }
+                if email != "" { item = item.set("email", jsonValue(email)) }
+                res := tsPost(apiKey, http, "/tailnet/" + tailnet + "/user-invites", Json {}, jsonValue([item]))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                list := res.get("body").list()
+                if list.length == 0 { return ClientReply.Err("Tailscale did not return the new invite.", 0) }
+                return ClientReply.Ok(mapUserInvite(list[0], accountId))
+            }
+
+            if typeId == "key" {
+                desc := trim(fields.text("description"))
+                if desc != "" && !testPattern("^[A-Za-z0-9 -]{1,50}$", "", desc) {
+                    return ClientReply.Err("Use at most 50 letters, numbers, spaces and hyphens in the description.", 0)
+                }
+                var body = Json {}
+                if fields.text("keyType") == "client" {
+                    scopes := pickedList(fields.text("scopes"))
+                    if scopes.length == 0 {
+                        return ClientReply.Err("Choose at least one scope for the OAuth client.", 0)
+                    }
+                    tags := pickedList(fields.text("clientTags"))
+                    body = Json { keyType: "client", scopes }
+                    if tags.length > 0 { body = body.set("tags", jsonValue(tags)) }
+                } else {
+                    daysRaw := fields.text("expiryDays") != "" ? fields.text("expiryDays") : "90"
+                    daysChk := parseStrictInt(daysRaw)
+                    if !daysChk.flag("ok") || daysChk.num("value") < 1 || daysChk.num("value") > 90 {
+                        return ClientReply.Err("Auth keys expire after 1 to 90 days.", 0)
+                    }
+                    tags := pickedList(fields.text("tags"))
+                    var createObj = Json {
+                        reusable: fields.text("reusable") == "true",
+                        ephemeral: fields.text("ephemeral") == "true",
+                        preauthorized: fields.text("preauthorized") == "true"
+                    }
+                    if tags.length > 0 { createObj = createObj.set("tags", jsonValue(tags)) }
+                    body = Json {
+                        keyType: "auth",
+                        capabilities: Json { devices: Json { create: createObj } },
+                        expirySeconds: daysChk.num("value") * 86400
+                    }
+                }
+                if desc != "" { body = body.set("description", jsonValue(desc)) }
+                res := tsPost(apiKey, http, "/tailnet/" + tailnet + "/keys", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                keyObj := res.get("body")
+                var created = mapKey(keyObj, accountId)
+                if keyObj.text("key") != "" {
+                    created = created.set("resolvedOutputs", created.get("resolvedOutputs").set("key", jsonValue(keyObj.text("key"))))
+                }
+                return ClientReply.Ok(created)
+            }
+
+            if typeId == "webhook" {
+                subs := pickedList(fields.text("subscriptions"))
+                if subs.length == 0 { return ClientReply.Err("Choose at least one event.", 0) }
+                var body = Json {
+                    endpointUrl: trim(fields.text("endpointUrl")),
+                    subscriptions: subs
+                }
+                if fields.text("providerType") != "" {
+                    body = body.set("providerType", jsonValue(fields.text("providerType")))
+                }
+                res := tsPost(apiKey, http, "/tailnet/" + tailnet + "/webhooks", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                wh := res.get("body")
+                var created = mapWebhook(wh, accountId)
+                if wh.text("secret") != "" {
+                    created = created.set("resolvedOutputs", created.get("resolvedOutputs").set("secret", jsonValue(wh.text("secret"))))
+                }
+                return ClientReply.Ok(created)
+            }
+
+            if typeId == "service" {
+                bare := stripPrefix(trim(fields.text("name")), "svc:")
+                if !testPattern("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", "", bare) {
+                    return ClientReply.Err("Use lowercase letters, numbers and hyphens for the Service name.", 0)
+                }
+                svcName := "svc:" + bare
+                var noAddrs: string[] = []
+                sb := buildServiceBody(svcName, fields, noAddrs, jsonValue(null))
+                if !sb.flag("ok") { return ClientReply.Err(sb.text("error"), 0) }
+                res := tsPut(apiKey, http, "/tailnet/" + tailnet + "/services/" + pathEncode(svcName), Json {}, sb.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                svcObj := res.get("body").kind() == "object" ? res.get("body") : Json { name: svcName }
+                return ClientReply.Ok(mapService(svcObj, accountId))
+            }
+
+            if typeId == "posture-integration" {
+                provider := fields.text("provider")
+                if !includes(postureProviders(), provider) {
+                    return ClientReply.Err("Choose a posture provider.", 0)
+                }
+                pBody := buildPostureBody(provider, fields)
+                    .set("provider", jsonValue(provider))
+                    .set("clientSecret", jsonValue(fields.text("clientSecret")))
+                res := tsPost(apiKey, http, "/tailnet/" + tailnet + "/posture/integrations", Json {}, pBody)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapPostureIntegration(res.get("body"), accountId))
+            }
+
+            return ClientReply.Err("Tailscale cannot create " + typeId + " resources.", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            resGot := getResourceInner(typeId, resourceId, accountId)
+            if !resGot.flag("ok") { return ClientReply.Err(resGot.text("error"), 0) }
+            resource := resGot.get("resource")
+            curFields := resource.get("fields")
+            extId := resource.text("externalId")
+            encId := pathEncode(extId)
+
+            isChanged := (key: string) => fields.get(key).exists() && fields.text(key) != curFields.text(key)
+
+            if typeId == "device" {
+                if fields.get("name").exists() && trim(fields.text("name")) != curFields.text("name") {
+                    dName := trim(fields.text("name"))
+                    var badLabel = false
+                    for lbl in split(dName, ".") {
+                        if len(lbl) > 63 { badLabel = true }
+                    }
+                    if dName == "" || len(dName) > 253 || badLabel {
+                        return ClientReply.Err("Enter a DNS name whose parts are each at most 63 characters.", 0)
+                    }
+                    r := tsPost(apiKey, http, "/device/" + encId + "/name", Json {}, Json { name: dName })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                if fields.get("tags").exists() && !sameList(fields.text("tags"), curFields.text("tags")) {
+                    tags := splitList(fields.text("tags"))
+                    for t in tags {
+                        if !testPattern("^tag:[A-Za-z0-9-]+$", "", t) {
+                            return ClientReply.Err("Tags look like tag:name (letters, numbers and hyphens).", 0)
+                        }
+                    }
+                    r := tsPost(apiKey, http, "/device/" + encId + "/tags", Json {}, Json { tags })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                if fields.get("keyExpiryDisabled").exists() && fields.text("keyExpiryDisabled") != "" {
+                    nextExp := fields.text("keyExpiryDisabled") == "true"
+                    if nextExp != curFields.flag("keyExpiryDisabled") {
+                        r := tsPost(apiKey, http, "/device/" + encId + "/key", Json {}, Json { keyExpiryDisabled: nextExp })
+                        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                    }
+                }
+                if fields.get("enabledRoutes").exists() && !sameList(fields.text("enabledRoutes"), curFields.text("enabledRoutes")) {
+                    r := tsPost(apiKey, http, "/device/" + encId + "/routes", Json {}, Json { routes: splitList(fields.text("enabledRoutes")) })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                if fields.get("ipv4").exists() && trim(fields.text("ipv4")) != "" && trim(fields.text("ipv4")) != curFields.text("ipv4") {
+                    ipv4 := trim(fields.text("ipv4"))
+                    if !validateCgnatIpv4(ipv4) {
+                        return ClientReply.Err("Choose an address inside 100.64.0.0/10.", 0)
+                    }
+                    r := tsPost(apiKey, http, "/device/" + encId + "/ip", Json {}, Json { ipv4 })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == "user" {
+                if isChanged("role") {
+                    r := tsPost(apiKey, http, "/users/" + encId + "/role", Json {}, Json { role: fields.text("role") })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == "webhook" {
+                if fields.get("subscriptions").exists() && !sameList(fields.text("subscriptions"), curFields.text("subscriptions")) {
+                    subs := splitList(fields.text("subscriptions"))
+                    var unknown: string[] = []
+                    validEvents := webhookEvents()
+                    for ev in subs {
+                        if !includes(validEvents, ev) { unknown.push(ev) }
+                    }
+                    if unknown.length > 0 {
+                        return ClientReply.Err("Unknown webhook events: " + join(unknown, ", ") + ".", 0)
+                    }
+                    if subs.length == 0 {
+                        return ClientReply.Err("Keep at least one event.", 0)
+                    }
+                    r := tsPatch(apiKey, http, "/webhooks/" + encId, Json {}, Json { subscriptions: subs })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == "service" {
+                sb := buildServiceBody(extId, fields, splitList(curFields.text("addresses")), resource)
+                if !sb.flag("ok") { return ClientReply.Err(sb.text("error"), 0) }
+                r := tsPut(apiKey, http, "/tailnet/" + tailnet + "/services/" + encId, Json {}, sb.get("body"))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            } else if typeId == "posture-integration" {
+                var body = Json {
+                    cloudId: fields.get("cloudId").exists() ? fields.text("cloudId") : curFields.text("cloudId"),
+                    clientId: fields.get("clientId").exists() ? fields.text("clientId") : curFields.text("clientId"),
+                    tenantId: fields.get("tenantId").exists() ? fields.text("tenantId") : curFields.text("tenantId")
+                }
+                if fields.text("clientSecret") != "" {
+                    body = body.set("clientSecret", jsonValue(fields.text("clientSecret")))
+                }
+                r := tsPatch(apiKey, http, "/posture/integrations/" + encId, Json {}, body)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            } else if typeId == "tailnet" {
+                var settings = Json {}
+                var hasSettings = false
+                for key in booleanSettings() {
+                    if isChanged(key) {
+                        settings = settings.set(key, jsonValue(fields.text(key) == "true"))
+                        hasSettings = true
+                    }
+                }
+                if isChanged("devicesKeyDurationDays") {
+                    daysChk := parseStrictInt(fields.text("devicesKeyDurationDays"))
+                    if !daysChk.flag("ok") || daysChk.num("value") < 1 || daysChk.num("value") > 180 {
+                        return ClientReply.Err("Key expiry must be 1 to 180 days.", 0)
+                    }
+                    settings = settings.set("devicesKeyDurationDays", jsonValue(daysChk.num("value")))
+                    hasSettings = true
+                }
+                if isChanged("usersRoleAllowedToJoinExternalTailnets") {
+                    settings = settings.set("usersRoleAllowedToJoinExternalTailnets", jsonValue(fields.text("usersRoleAllowedToJoinExternalTailnets")))
+                    hasSettings = true
+                }
+                if isChanged("aclsExternalLink") {
+                    settings = settings.set("aclsExternalLink", jsonValue(fields.text("aclsExternalLink")))
+                    hasSettings = true
+                }
+                if hasSettings {
+                    sRes := tsPatch(apiKey, http, "/tailnet/" + tailnet + "/settings", Json {}, settings)
+                    if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                }
+
+                dnsChanged := isChanged("magicDNS") ||
+                    isChanged("overrideLocalDNS") ||
+                    (fields.get("nameservers").exists() && !sameList(fields.text("nameservers"), curFields.text("nameservers"))) ||
+                    (fields.get("searchPaths").exists() && !sameList(fields.text("searchPaths"), curFields.text("searchPaths")))
+
+                if dnsChanged {
+                    dnsRes := tsGet(apiKey, http, "/tailnet/" + tailnet + "/dns/configuration", Json {})
+                    if !dnsRes.flag("ok") { return ClientReply.Err(dnsRes.text("error"), dnsRes.num("status")) }
+                    dns := dnsRes.get("body").kind() == "object" ? dnsRes.get("body") : Json {}
+                    var nextNs: Json[] = []
+                    if fields.get("nameservers").exists() {
+                        var flagMap = Json {}
+                        for n in dns.rows("nameservers") {
+                            if n.get("useWithExitNode").kind() == "boolean" {
+                                flagMap = flagMap.set(n.text("address"), n.get("useWithExitNode"))
+                            }
+                        }
+                        for addr in splitList(fields.text("nameservers")) {
+                            var entry = Json { address: addr }
+                            if flagMap.get(addr).kind() == "boolean" {
+                                entry = entry.set("useWithExitNode", flagMap.get(addr))
+                            }
+                            nextNs.push(entry)
+                        }
+                    } else {
+                        nextNs = dns.rows("nameservers")
+                    }
+                    nextSearch := fields.get("searchPaths").exists() ? jsonValue(splitList(fields.text("searchPaths"))) : (dns.get("searchPaths").kind() == "array" ? dns.get("searchPaths") : jsonValue([]))
+                    var nextPrefs = dns.get("preferences").kind() == "object" ? dns.get("preferences") : Json {}
+                    if isChanged("magicDNS") {
+                        nextPrefs = nextPrefs.set("magicDNS", jsonValue(fields.text("magicDNS") == "true"))
+                    }
+                    if isChanged("overrideLocalDNS") {
+                        nextPrefs = nextPrefs.set("overrideLocalDNS", jsonValue(fields.text("overrideLocalDNS") == "true"))
+                    }
+                    dnsBody := dns
+                        .set("nameservers", jsonValue(nextNs))
+                        .set("searchPaths", nextSearch)
+                        .set("preferences", nextPrefs)
+                    pRes := tsPost(apiKey, http, "/tailnet/" + tailnet + "/dns/configuration", Json {}, dnsBody)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+            } else {
+                return ClientReply.Err("Tailscale cannot update " + typeId + " resources.", 0)
+            }
+
+            refreshed := getResourceInner(typeId, resourceId, accountId)
+            if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), 0) }
+            return ClientReply.Ok(refreshed.get("resource"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => {
+            resGot := getResourceInner(typeId, resourceId, accountId)
+            if !resGot.flag("ok") { return ClientReply.Err(resGot.text("error"), 0) }
+            encId := pathEncode(resGot.get("resource").text("externalId"))
+
+            if typeId == "device" {
+                r := tsDelete(apiKey, http, "/device/" + encId, Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            if typeId == "user" {
+                r := tsPost(apiKey, http, "/users/" + encId + "/delete", Json {}, jsonValue(null))
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            if typeId == "user-invite" {
+                r := tsDelete(apiKey, http, "/user-invites/" + encId, Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            if typeId == "key" {
+                r := tsDelete(apiKey, http, "/tailnet/" + tailnet + "/keys/" + encId, Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            if typeId == "webhook" {
+                r := tsDelete(apiKey, http, "/webhooks/" + encId, Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            if typeId == "service" {
+                r := tsDelete(apiKey, http, "/tailnet/" + tailnet + "/services/" + encId, Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            if typeId == "posture-integration" {
+                r := tsDelete(apiKey, http, "/posture/integrations/" + encId, Json {})
+                return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+            }
+            return ClientReply.Err("Tailscale cannot delete " + typeId + " resources.", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            accountId := resource.text("accountId")
+
+            isValid := (typeId == "device" && includes(["approve", "deauthorize", "expire"], actionId)) ||
+                (typeId == "user" && includes(["approve", "suspend", "restore"], actionId)) ||
+                (typeId == "user-invite" && actionId == "resend") ||
+                (typeId == "webhook" && actionId == "test")
+
+            if !isValid {
+                return ClientReply.Err("Unknown Tailscale action.", 0)
+            }
+
+            resGot := getResourceInner(typeId, resourceId, accountId)
+            if !resGot.flag("ok") { return ClientReply.Err(resGot.text("error"), 0) }
+            encId := pathEncode(resGot.get("resource").text("externalId"))
+
+            var r = Json { ok: false, "error": "Unknown Tailscale action." }
+            if typeId == "device" {
+                if actionId == "approve" { r = tsPost(apiKey, http, "/device/" + encId + "/authorized", Json {}, Json { authorized: true }) }
+                else if actionId == "deauthorize" { r = tsPost(apiKey, http, "/device/" + encId + "/authorized", Json {}, Json { authorized: false }) }
+                else if actionId == "expire" { r = tsPost(apiKey, http, "/device/" + encId + "/expire", Json {}, Json {}) }
+            } else if typeId == "user" {
+                if actionId == "approve" { r = tsPost(apiKey, http, "/users/" + encId + "/approve", Json {}, jsonValue(null)) }
+                else if actionId == "suspend" { r = tsPost(apiKey, http, "/users/" + encId + "/suspend", Json {}, jsonValue(null)) }
+                else if actionId == "restore" { r = tsPost(apiKey, http, "/users/" + encId + "/restore", Json {}, jsonValue(null)) }
+            } else if typeId == "user-invite" && actionId == "resend" {
+                r = tsPost(apiKey, http, "/user-invites/" + encId + "/resend", Json {}, jsonValue(null))
+            } else if typeId == "webhook" && actionId == "test" {
+                r = tsPost(apiKey, http, "/webhooks/" + encId + "/test", Json {}, jsonValue(null))
+            }
+
+            return r.flag("ok") ? ClientReply.Void : ClientReply.Err(r.text("error"), r.num("status"))
+        },
+
+        getLogs: (typeId: string, resourceId: string, accountId: string, params: Json) => {
+            tailLines := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 0
+
+            if typeId == "device" {
+                prefix := accountId + ":device:"
+                nodeId := startsWith(resourceId, prefix) ? substring(resourceId, len(prefix), len(resourceId)) : resourceId
+                lRes := flowLogLines(nodeId)
+                if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), 0) }
+                var lines: string[] = []
+                for ln in lRes.rows("lines") { lines.push(ln.asText()) }
+                return ClientReply.Ok(Json {
+                    text: tailText(lines, tailLines),
+                    containers: ["network"],
+                    activeContainer: "network"
+                })
+            }
+            if typeId != "tailnet" {
+                return ClientReply.Err("Only the tailnet and its devices have logs.", 0)
+            }
+            containers := ["configuration", "network"]
+            if params.text("container") == "network" {
+                lRes := flowLogLines("")
+                if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), 0) }
+                var lines: string[] = []
+                for ln in lRes.rows("lines") { lines.push(ln.asText()) }
+                return ClientReply.Ok(Json {
+                    text: tailText(lines, tailLines),
+                    containers,
+                    activeContainer: "network"
+                })
+            }
+            endMs := now()
+            startMs := endMs - 30 * 86400000
+            aRes := tsGet(apiKey, http, "/tailnet/" + tailnet + "/logging/configuration", Json {
+                start: isoFromMillis(startMs),
+                end: isoFromMillis(endMs)
+            })
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            var lines: string[] = []
+            for entry in aRes.get("body").rows("logs") {
+                lines.push(formatAuditLog(entry))
+            }
+            return ClientReply.Ok(Json {
+                text: tailText(lines, tailLines),
+                containers,
+                activeContainer: "configuration"
+            })
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+
+            if typeId != "device" && typeId != "tailnet" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            win := flowWindow(timeRange, now())
+            logsRes := networkFlowLogs(win.num("startMs"), win.num("endMs"))
+            if !logsRes.flag("ok") { return ClientReply.Err(logsRes.text("error"), 0) }
+            prefix := accountId + ":device:"
+            nodeId := typeId == "device" ? (startsWith(resourceId, prefix) ? substring(resourceId, len(prefix), len(resourceId)) : resourceId) : ""
+            series := flowSeries(logsRes.rows("logs"), win, nodeId)
+            return ClientReply.Ok(jsonValue(series))
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+
+            if typeId == "tailnet" {
+                dRes := devicesInner()
+                uRes := usersInner()
+                devList := dRes.flag("ok") ? dRes.rows("items") : []
+                var connected = 0
+                var awaiting = 0
+                var updates = 0
+                for d in devList {
+                    if d.flag("connectedToControl") { connected = connected + 1 }
+                    if !d.flag("authorized") { awaiting = awaiting + 1 }
+                    if d.flag("updateAvailable") { updates = updates + 1 }
+                }
+                var stats: Json[] = [
+                    Json { label: "Devices", value: "" + devList.length },
+                    Json { label: "Connected", value: "" + connected },
+                    Json { label: "Awaiting approval", value: "" + awaiting },
+                    Json { label: "Updates available", value: "" + updates }
+                ]
+                if uRes.flag("ok") {
+                    stats.push(Json { label: "Users", value: "" + uRes.rows("items").length })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+
+            rGot := getResourceInner(typeId, resourceId, accountId)
+            if !rGot.flag("ok") { return ClientReply.Err(rGot.text("error"), 0) }
+            r := rGot.get("resource")
+            fObj := r.get("fields")
+
+            if typeId == "device" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Tailscale IP", value: r.get("resolvedOutputs").text("ip") },
+                    Json { label: "Status", value: sidebarStatus(r).text("label") },
+                    Json { label: "Client version", value: fObj.text("clientVersion") }
+                ]))
+            }
+            if typeId == "user" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Role", value: fObj.text("role") },
+                    Json { label: "Devices", value: fObj.text("deviceCount") },
+                    Json { label: "Status", value: fObj.text("status") }
+                ]))
+            }
+            if typeId == "posture-integration" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Matched devices", value: fObj.text("matchedCount") },
+                    Json { label: "Devices at provider", value: fObj.text("providerHostCount") }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderTailscaleDetail(resource, resourceTypes)),
+
+        renderSidebarItem: (resource: Json) => Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: sidebarStatus(resource)
+        },
+
+        installOnSsh: (host: SshExecHost) => {
+            res := runInstallOnSsh(host, apiKey, tailnet, http)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("result"))
+        },
+
+        releaseSshInstall: (refVal: Json) => {
+            refId := refVal.present() && refVal.kind() != "null" ? refVal.asText() : ""
+            dRes := devicesInner()
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), 0) }
+            var targetId = ""
+            for d in dRes.rows("items") {
+                if d.text("nodeId") == refId || d.text("id") == refId {
+                    targetId = d.text("nodeId") != "" ? d.text("nodeId") : d.text("id")
+                    break
+                }
+            }
+            if targetId == "" { return ClientReply.Void }
+            delRes := tsDelete(apiKey, http, "/device/" + pathEncode(targetId), Json {})
+            return delRes.flag("ok") ? ClientReply.Void : ClientReply.Err(delRes.text("error"), delRes.num("status"))
+        },
+
+        capabilities
+    }
+}

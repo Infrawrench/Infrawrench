@@ -1,0 +1,734 @@
+import { fetchOnce } from "std/host"
+import { Bytes, utf8, fromBase64, noBytes } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    trim, join, len, substring, startsWith, endsWith, replace, toLower
+} from "std/str"
+import { now, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
+import {
+    listPageError,
+    listTruncatedError,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { isUuidLike } from "./mappers"
+
+export func allServices() string[] {
+    return [
+        "compute",
+        "image",
+        "block-storage",
+        "network",
+        "load-balancer",
+        "object-store",
+        "dns",
+        "orchestration",
+        "metric",
+        "identity"
+    ]
+}
+
+export func serviceAliases(service: string) string[] {
+    if service == "block-storage" {
+        return ["block-storage", "volumev3", "volume", "volumev2"]
+    }
+    return [service]
+}
+
+func stripVersionSegment(service: string, url: string) string {
+    if service == "image" {
+        m := findMatches("/v2(?:\\.\\d+)?$", "", url).list()
+        if m.length > 0 && m[0].list().length > 0 {
+            tail := m[0].list()[0].asText()
+            if endsWith(url, tail) { return substring(url, 0, len(url) - len(tail)) }
+        }
+    } else if service == "network" {
+        if endsWith(url, "/v2.0") { return substring(url, 0, len(url) - 5) }
+    } else if service == "load-balancer" {
+        m := findMatches("/v2(?:\\.0)?$", "", url).list()
+        if m.length > 0 && m[0].list().length > 0 {
+            tail := m[0].list()[0].asText()
+            if endsWith(url, tail) { return substring(url, 0, len(url) - len(tail)) }
+        }
+    } else if service == "dns" {
+        if endsWith(url, "/v2") { return substring(url, 0, len(url) - 3) }
+    } else if service == "metric" {
+        if endsWith(url, "/v1") { return substring(url, 0, len(url) - 3) }
+    }
+    return url
+}
+
+export func normalizeAuthUrl(raw: string) Json {
+    var url = trim(raw)
+    if url == "" {
+        return Json { ok: false, status: 400, error: "OpenStack plugin: the Keystone URL is empty" }
+    }
+    if !testPattern("^https?://", "i", url) {
+        url = "https://" + url
+    }
+    for endsWith(url, "/") {
+        url = substring(url, 0, len(url) - 1)
+    }
+    if endsWith(url, "/auth/tokens") {
+        url = substring(url, 0, len(url) - 12)
+    }
+    if !endsWith(url, "/v3") {
+        if endsWith(url, "/v2.0") {
+            url = substring(url, 0, len(url) - 5)
+        }
+        url = url + "/v3"
+    }
+    return Json { ok: true, url }
+}
+
+export func headerValue(headers: Json, name: string) string {
+    if headers.kind() != "object" { return "" }
+    lower := toLower(name)
+    for k in headers.keys() {
+        if toLower(k) == lower {
+            return headers.text(k)
+        }
+    }
+    return ""
+}
+
+func stripHtmlAndCollapse(text: string) string {
+    var out = ""
+    var inTag = false
+    var prevSpace = true
+    n := len(text)
+    var i = 0
+    for i < n && len(out) < 400 {
+        ch := substring(text, i, i + 1)
+        if ch == "<" {
+            inTag = true
+            if !prevSpace {
+                out = out + " "
+                prevSpace = true
+            }
+        } else if ch == ">" {
+            inTag = false
+        } else if !inTag {
+            if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
+                if !prevSpace {
+                    out = out + " "
+                    prevSpace = true
+                }
+            } else {
+                out = out + ch
+                prevSpace = false
+            }
+        }
+        i = i + 1
+    }
+    res := trim(out)
+    return len(res) > 400 ? substring(res, 0, 400) : res
+}
+
+export func describeOpenStackError(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        for k in parsed.keys() {
+            v := parsed.get(k)
+            if v.kind() == "object" && v.get("message").kind() == "string" {
+                return v.text("message")
+            }
+        }
+        if parsed.get("faultstring").kind() == "string" {
+            return parsed.text("faultstring")
+        }
+        if parsed.get("message").kind() == "string" {
+            return parsed.text("message")
+        }
+        if parsed.get("title").kind() == "string" {
+            desc := parsed.text("description")
+            if desc != "" {
+                return parsed.text("title") + ": " + desc
+            }
+            return parsed.text("title")
+        }
+    }
+    return stripHtmlAndCollapse(body)
+}
+
+func queryString(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        v := query.get(k)
+        if !v.present() { continue }
+        text := v.asText()
+        if text == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(text))
+    }
+    return parts.length > 0 ? "?" + join(parts, "&") : ""
+}
+
+func linksNext(page: Json, key: string) bool {
+    if page.kind() != "object" { return false }
+    for l in page.rows(key + "_links") {
+        if l.kind() == "object" && l.text("rel") == "next" {
+            return true
+        }
+    }
+    designate := page.get("links")
+    if designate.kind() == "object" && designate.get("next").kind() == "string" && designate.text("next") != "" {
+        return true
+    }
+    glance := page.get("next")
+    return glance.kind() == "string" && glance.asText() != ""
+}
+
+export func authBody(creds: Json, scoped: bool, projectOverride: string) Json {
+    appId := creds.text("applicationCredentialId")
+    appSecret := creds.text("applicationCredentialSecret")
+    if appId != "" && appSecret != "" {
+        return Json {
+            ok: true,
+            body: Json {
+                auth: Json {
+                    identity: Json {
+                        methods: ["application_credential"],
+                        application_credential: Json { id: appId, secret: appSecret }
+                    }
+                }
+            }
+        }
+    }
+    username := creds.text("username")
+    password := creds.text("password")
+    if username == "" || password == "" {
+        return Json {
+            ok: false,
+            status: 400,
+            error: "OpenStack plugin: enter an application credential ID and secret, or a username and password."
+        }
+    }
+    rawUserDom := trim(creds.text("userDomain"))
+    userDomain := rawUserDom != "" ? rawUserDom : "Default"
+    userDomObj := isUuidLike(userDomain) ? Json { id: userDomain } : Json { name: userDomain }
+    userObj := isUuidLike(username) ? Json { id: username, password } : Json { name: username, domain: userDomObj, password }
+    identity := Json {
+        methods: ["password"],
+        password: Json { user: userObj }
+    }
+    projRaw := projectOverride != "" ? projectOverride : creds.text("project")
+    project := trim(projRaw)
+    if !scoped || project == "" {
+        return Json { ok: true, body: Json { auth: Json { identity } } }
+    }
+    rawProjDom := trim(creds.text("projectDomain"))
+    projectDomain := rawProjDom != "" ? rawProjDom : userDomain
+    projDomObj := isUuidLike(projectDomain) ? Json { id: projectDomain } : Json { name: projectDomain }
+    scope := isUuidLike(project) ? Json { project: Json { id: project } } : Json { project: Json { name: project, domain: projDomObj } }
+    return Json { ok: true, body: Json { auth: Json { identity, scope } } }
+}
+
+export func catalogRegions(catalog: Json[]) string[] {
+    var out: string[] = []
+    for s in catalog {
+        for ep in s.rows("endpoints") {
+            r := ep.text("region_id") != "" ? ep.text("region_id") : ep.text("region")
+            if r != "" && !includes(out, r) {
+                out.push(r)
+            }
+        }
+    }
+    return sorted(out, compareText)
+}
+
+export func pickEndpoint(catalog: Json[], service: string, region: string, iface: string) string {
+    for alias in serviceAliases(service) {
+        var entry = jsonValue(null)
+        for c in catalog {
+            if c.text("type") == alias {
+                entry = c
+                break
+            }
+        }
+        if !entry.present() { continue }
+        var candidates: Json[] = []
+        for ep in entry.rows("endpoints") {
+            epReg := ep.text("region_id") != "" ? ep.text("region_id") : ep.text("region")
+            if region == "" || epReg == region {
+                candidates.push(ep)
+            }
+        }
+        var picked = jsonValue(null)
+        for ep in candidates {
+            if ep.text("interface") == iface {
+                picked = ep
+                break
+            }
+        }
+        if !picked.present() {
+            for ep in candidates {
+                if ep.text("interface") == "public" {
+                    picked = ep
+                    break
+                }
+            }
+        }
+        if !picked.present() && candidates.length > 0 {
+            picked = candidates[0]
+        }
+        if picked.present() {
+            var url = picked.text("url")
+            for endsWith(url, "/") {
+                url = substring(url, 0, len(url) - 1)
+            }
+            return stripVersionSegment(service, url)
+        }
+    }
+    return ""
+}
+
+export func catalogHosts(catalog: Json[], region: string, iface: string) Json[] {
+    byHost := dict<string[]>()
+    for service in allServices() {
+        url := pickEndpoint(catalog, service, region, iface)
+        if url == "" { continue }
+        parsed := resolveUrl(url, "")
+        if parsed.kind() != "object" { continue }
+        var host = parsed.text("hostname")
+        if startsWith(host, "[") && endsWith(host, "]") {
+            host = substring(host, 1, len(host) - 1)
+        }
+        host = toLower(host)
+        if host == "" { continue }
+        var list = byHost.getOr(host, [])
+        list.push(service)
+        byHost.put(host, list)
+    }
+    keys := sorted(byHost.keys(), compareText)
+    var out: Json[] = []
+    for host in keys {
+        out.push(Json { host, services: byHost.getOr(host, []) })
+    }
+    return out
+}
+
+export func createApiConfig(creds: Json) Json {
+    norm := normalizeAuthUrl(creds.text("authUrl"))
+    if !norm.flag("ok") { return norm }
+    rawIface := trim(creds.text("interface"))
+    iface := toLower(rawIface != "" ? rawIface : "public")
+    return Json {
+        ok: true,
+        config: Json {
+            authUrl: norm.text("url"),
+            region: trim(creds.text("region")),
+            iface,
+            caCert: trim(creds.text("caCert")),
+            creds
+        }
+    }
+}
+
+export func osRaw(
+    cfg: Json,
+    http: HttpHostServices,
+    method: string,
+    url: string,
+    headers: Json,
+    body: string,
+    hasBody: bool,
+    bodyBytes: Bytes,
+    hasBytes: bool
+) Json {
+    caCert := cfg.text("caCert")
+    parsedUrl := resolveUrl(url, "")
+    host := parsedUrl.kind() == "object" ? parsedUrl.text("hostname") : url
+    port := parsedUrl.kind() == "object" ? parsedUrl.text("port") : ""
+    hostPort := port != "" ? host + ":" + port : host
+
+    if (hasBytes && http.requestBytes != null) || http.request != null {
+        var req = Json { url, method, headers }
+        if caCert != "" {
+            req = req.set("caCert", jsonValue(caCert))
+        }
+        var res = jsonValue(null)
+        if hasBytes && http.requestBytes != null {
+            res = http.requestBytes(req, bodyBytes)
+        } else if http.request != null {
+            if hasBytes {
+                b64 := bodyBytes.base64()
+                if b64 != "" { req = req.set("bodyBase64", jsonValue(b64)) }
+            } else if hasBody {
+                req = req.set("body", jsonValue(body))
+            }
+            res = http.request(req)
+        }
+        if !res.present() {
+            return Json {
+                ok: false,
+                status: 503,
+                error: "OpenStack endpoint " + hostPort + " is unreachable or refused by the bastion. Every service endpoint in the catalog must be reachable from here (directly or through a bastion, using Service Endpoint Hosts under Advanced options on the account), and the CA certificate must match."
+            }
+        }
+        if res.text("error") != "" {
+            errMsg := res.text("error")
+            if testPattern("not allowed for this account|not allowlisted", "", errMsg) {
+                return Json {
+                    ok: false,
+                    status: 503,
+                    error: "The bastion refused OpenStack endpoint " + host + ": " + errMsg + ". A bastion lets through the Keystone URL's host and the hosts picked under Service Endpoint Hosts (Advanced options on the account), so pick " + host + " there."
+                }
+            }
+            return Json {
+                ok: false,
+                status: 503,
+                error: "OpenStack endpoint " + hostPort + " is unreachable or refused by the bastion. Every service endpoint in the catalog must be reachable from here (directly or through a bastion, using Service Endpoint Hosts under Advanced options on the account), and the CA certificate must match."
+            }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            headers: res.get("headers").kind() == "object" ? res.get("headers") : Json {},
+            body: res.text("body")
+        }
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBytes {
+        b64 := bodyBytes.base64()
+        if b64 != "" { reqInput = reqInput.set("bodyBase64", jsonValue(b64)) }
+    } else if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(body).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json {
+            ok: false,
+            status: 503,
+            error: "OpenStack endpoint " + hostPort + " is unreachable. Every service endpoint in the catalog must be reachable from here (directly or through a bastion, using Service Endpoint Hosts under Advanced options on the account), and the CA certificate must match."
+        }
+    }
+    decoded := fromBase64(res.text("bodyBase64"))
+    rawBody := decoded.present() ? decoded.text() : ""
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: res.get("headers").kind() == "object" ? res.get("headers") : Json {},
+        body: rawBody
+    }
+}
+
+export func osIssueToken(cfg: Json, http: HttpHostServices, scoped: bool) Json {
+    bodyRes := authBody(cfg.get("creds"), scoped, "")
+    if !bodyRes.flag("ok") { return bodyRes }
+    res := osRaw(
+        cfg,
+        http,
+        "POST",
+        cfg.text("authUrl") + "/auth/tokens",
+        Json { "Content-Type": "application/json", Accept: "application/json" },
+        bodyRes.get("body").encode(),
+        true,
+        noBytes(),
+        false
+    )
+    if !res.flag("ok") { return res }
+    status := res.num("status")
+    rawBody := res.text("body")
+    if status == 401 {
+        return Json {
+            ok: false,
+            status: 401,
+            error: "Keystone rejected the credentials (401): " + describeOpenStackError(rawBody)
+        }
+    }
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            error: "Keystone authentication failed (" + status + "): " + describeOpenStackError(rawBody)
+        }
+    }
+    tok := headerValue(res.get("headers"), "x-subject-token")
+    if tok == "" {
+        return Json { ok: false, status: 502, error: "Keystone returned no X-Subject-Token header" }
+    }
+    parsed := readJson(rawBody)
+    tokenObj := parsed.get("token")
+    expIso := tokenObj.text("expires_at")
+    expMs := expIso != "" ? isoMillis(expIso) : now() + 3600000
+    return Json {
+        ok: true,
+        tokenInfo: Json {
+            token: tok,
+            expiresAt: expMs,
+            projectId: tokenObj.get("project").text("id"),
+            projectName: tokenObj.get("project").text("name"),
+            userId: tokenObj.get("user").text("id"),
+            catalog: tokenObj.rows("catalog")
+        }
+    }
+}
+
+export func osToken(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, force: bool) Json {
+    if !force && tokenCache.has("token") {
+        cached := tokenCache.getOr("token", jsonValue(null))
+        if cached.kind() == "object" && cached.num("expiresAt") - now() > 60000 {
+            return Json { ok: true, tokenInfo: cached }
+        }
+    }
+    res := osIssueToken(cfg, http, true)
+    if !res.flag("ok") {
+        tokenCache.remove("token")
+        return res
+    }
+    info := res.get("tokenInfo")
+    if info.text("projectId") == "" {
+        tokenCache.remove("token")
+        return Json {
+            ok: false,
+            status: 400,
+            error: "The token is not scoped to a project. Pick a project (and its domain) on the account, or use an application credential."
+        }
+    }
+    tokenCache.put("token", info)
+    return Json { ok: true, tokenInfo: info }
+}
+
+export func osListProjects(cfg: Json, http: HttpHostServices) Json {
+    tRes := osIssueToken(cfg, http, false)
+    if !tRes.flag("ok") { return tRes }
+    tok := tRes.get("tokenInfo").text("token")
+    res := osRaw(
+        cfg,
+        http,
+        "GET",
+        cfg.text("authUrl") + "/auth/projects",
+        Json { "X-Auth-Token": tok, Accept: "application/json" },
+        "",
+        false,
+        noBytes(),
+        false
+    )
+    if !res.flag("ok") { return res }
+    status := res.num("status")
+    rawBody := res.text("body")
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            error: "Keystone could not list projects (" + status + "): " + describeOpenStackError(rawBody)
+        }
+    }
+    parsed := readJson(rawBody)
+    return Json { ok: true, projects: parsed.rows("projects") }
+}
+
+export func osEndpoint(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, service: string) Json {
+    tRes := osToken(cfg, tokenCache, http, false)
+    if !tRes.flag("ok") { return tRes }
+    info := tRes.get("tokenInfo")
+    region := cfg.text("region")
+    url := pickEndpoint(info.rows("catalog"), service, region, cfg.text("iface"))
+    if url == "" {
+        regNote := region != "" ? " in region " + region : ""
+        return Json {
+            ok: false,
+            status: 404,
+            error: "This OpenStack cloud has no " + service + " service" + regNote + " in its catalog."
+        }
+    }
+    pid := info.text("projectId")
+    var resolved = replace(url, "%(tenant_id)s", pid)
+    resolved = replace(resolved, "$(tenant_id)s", pid)
+    resolved = replace(resolved, "%(project_id)s", pid)
+    return Json { ok: true, url: resolved }
+}
+
+export func osHasService(cfg: Json, tokenCache: Dict<Json>, http: HttpHostServices, service: string) Json {
+    tRes := osToken(cfg, tokenCache, http, false)
+    if !tRes.flag("ok") { return tRes }
+    info := tRes.get("tokenInfo")
+    url := pickEndpoint(info.rows("catalog"), service, cfg.text("region"), cfg.text("iface"))
+    return Json { ok: true, present: url != "" }
+}
+
+export func osRequest(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    http: HttpHostServices,
+    service: string,
+    method: string,
+    path: string,
+    opts: Json,
+    bodyBytes: Bytes,
+    hasBytes: bool
+) Json {
+    var base = ""
+    if !startsWith(path, "http") {
+        epRes := osEndpoint(cfg, tokenCache, http, service)
+        if !epRes.flag("ok") { return epRes }
+        base = epRes.text("url")
+    }
+    url := base + path + queryString(opts.get("query"))
+
+    var attemptNum = 0
+    for attemptNum < 2 {
+        tRes := osToken(cfg, tokenCache, http, attemptNum > 0)
+        if !tRes.flag("ok") { return tRes }
+        tok := tRes.get("tokenInfo").text("token")
+
+        var headers = Json {
+            "X-Auth-Token": tok,
+            Accept: "application/json"
+        }
+        if service == "compute" {
+            headers = headers.set("OpenStack-API-Version", jsonValue("compute 2.47"))
+            headers = headers.set("X-OpenStack-Nova-API-Version", jsonValue("2.47"))
+        }
+        hasJsonBody := opts.get("body").exists()
+        if hasJsonBody {
+            headers = headers.set("Content-Type", jsonValue("application/json"))
+        }
+        extraHeaders := opts.get("headers")
+        if extraHeaders.kind() == "object" {
+            for hk in extraHeaders.keys() {
+                headers = headers.set(hk, jsonValue(extraHeaders.text(hk)))
+            }
+        }
+        hasRawBody := opts.get("rawBody").exists()
+        var bodyStr = ""
+        var hasStrBody = false
+        if !hasBytes {
+            if hasRawBody {
+                bodyStr = opts.text("rawBody")
+                hasStrBody = true
+            } else if hasJsonBody {
+                bodyStr = opts.get("body").encode()
+                hasStrBody = true
+            }
+        }
+        res := osRaw(cfg, http, method, url, headers, bodyStr, hasStrBody, bodyBytes, hasBytes)
+        if !res.flag("ok") { return res }
+        status := res.num("status")
+        if status == 401 && attemptNum == 0 {
+            attemptNum = attemptNum + 1
+            continue
+        }
+        if status < 200 || status >= 300 {
+            detail := describeOpenStackError(res.text("body"))
+            if status == 403 {
+                return Json {
+                    ok: false,
+                    status: 403,
+                    error: "OpenStack " + service + " denied " + method + " " + path + " (403): " + detail + ". The user's roles on this project do not allow it."
+                }
+            }
+            return Json {
+                ok: false,
+                status,
+                error: "OpenStack " + service + " API " + status + " for " + method + " " + path + ": " + detail
+            }
+        }
+        return res
+    }
+    return Json { ok: false, status: 401, error: "OpenStack token could not be renewed" }
+}
+
+export func osJson(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    http: HttpHostServices,
+    service: string,
+    method: string,
+    path: string,
+    opts: Json
+) Json {
+    res := osRequest(cfg, tokenCache, http, service, method, path, opts, noBytes(), false)
+    if !res.flag("ok") { return res }
+    rawBody := res.text("body")
+    if rawBody == "" {
+        return Json { ok: true, status: res.num("status"), headers: res.get("headers"), empty: true, body: null }
+    }
+    parsed := readJson(rawBody)
+    if parsed.exists() {
+        return Json { ok: true, status: res.num("status"), headers: res.get("headers"), empty: false, body: parsed }
+    }
+    return Json { ok: true, status: res.num("status"), headers: res.get("headers"), empty: false, body: rawBody }
+}
+
+export func osGet(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    http: HttpHostServices,
+    service: string,
+    path: string,
+    query: Json
+) Json {
+    opts := query.kind() == "object" ? Json { query } : Json {}
+    return osJson(cfg, tokenCache, http, service, "GET", path, opts)
+}
+
+export func osPaginate(
+    cfg: Json,
+    tokenCache: Dict<Json>,
+    http: HttpHostServices,
+    service: string,
+    path: string,
+    key: string,
+    query: Json,
+    opts: Json
+) Json {
+    limit := opts.num("limit") > 0 ? opts.num("limit") : 500
+    maxPages := opts.num("maxPages") > 0 ? opts.num("maxPages") : 100
+    markerField := opts.text("markerField") != "" ? opts.text("markerField") : "id"
+    var out: Json[] = []
+    var marker = ""
+    var page = 0
+    for page < maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("limit", jsonValue(limit))
+        if marker != "" {
+            q = q.set("marker", jsonValue(marker))
+        }
+        res := osGet(cfg, tokenCache, http, service, path, q)
+        if !res.flag("ok") { return res }
+        data := res.flag("empty") ? jsonValue(null) : res.get("body")
+        checked := requireListPage(data, "OpenStack", path, key)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 502, error: checked.text("error"), incompleteList: true }
+        }
+        items := checked.rows("items")
+        for item in items {
+            out.push(item)
+        }
+        if items.length < limit && !linksNext(data, key) {
+            return Json { ok: true, items: out }
+        }
+        var lastMarker = ""
+        if items.length > 0 {
+            lastVal := items[items.length - 1].get(markerField)
+            if lastVal.kind() == "string" {
+                lastMarker = lastVal.asText()
+            }
+        }
+        if lastMarker == "" || lastMarker == marker {
+            reason := items.length > 0 ? "no cursor" : "no rows"
+            listPageError("OpenStack", path, key, jsonValue(items), data)
+            return Json {
+                ok: false,
+                status: 502,
+                error: "OpenStack answered " + path + " with a page that is not a list (" + reason + "). Refusing to read that as the end of the list.",
+                incompleteList: true
+            }
+        }
+        marker = lastMarker
+        page = page + 1
+    }
+    truncErr := listTruncatedError("OpenStack", path, out.length, maxPages, 0)
+    return Json {
+        ok: false,
+        status: 502,
+        error: truncErr.errorMessage(),
+        incompleteList: true
+    }
+}

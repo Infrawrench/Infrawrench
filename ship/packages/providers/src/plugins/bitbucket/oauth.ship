@@ -1,0 +1,74 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { oauthCredentialKey } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { apiBase } from "./api"
+
+// True when a credential set came from Connect with Bitbucket.
+export func isOAuthConnected(credentials: Json) bool {
+    if credentials.kind() != "object" { return false }
+    v := credentials.get(oauthCredentialKey())
+    return v.present() && v.asText() != ""
+}
+
+// An OAuth token is a Bearer token, so an email left over from an earlier API token is ignored.
+export func emailFor(credentials: Json) string {
+    if isOAuthConnected(credentials) { return "" }
+    if credentials.kind() != "object" { return "" }
+    return trim(credentials.text("email"))
+}
+
+func fetchBbJson(httpService: HttpHostServices, token: string, path: string) Json {
+    res := typedRestRequest(Json {
+        vendor: "Bitbucket",
+        url: apiBase() + path,
+        errorPath: path,
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + token,
+            Accept: "application/json"
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") { return jsonValue(null) }
+    return res.get("body")
+}
+
+// After consent: clear the email (OAuth tokens are Bearer), name the account
+// after the user, and pick the workspace when the user belongs to exactly one.
+export func completeBitbucketOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    accessToken := tokens.text("accessToken")
+    var credentials = Json { email: "" }
+
+    user := fetchBbJson(httpService, accessToken, "/user")
+    workspaces := fetchBbJson(httpService, accessToken, "/user/workspaces?pagelen=100")
+
+    var slugs: Json[] = []
+    if workspaces.kind() == "object" {
+        for item in workspaces.rows("values") {
+            ws := item.get("workspace")
+            if ws.kind() == "object" && ws.text("slug") != "" {
+                slugs.push(ws)
+            }
+        }
+    }
+
+    var accountName = ""
+    if slugs.length == 1 {
+        ws := slugs[0]
+        slug := ws.text("slug")
+        credentials = credentials.set("workspace", jsonValue(slug))
+        wsName := ws.text("name") != "" ? ws.text("name") : slug
+        accountName = "Bitbucket " + wsName
+    } else if user.kind() == "object" && user.text("display_name") != "" {
+        accountName = "Bitbucket (" + user.text("display_name") + ")"
+    }
+
+    var out = Json { credentials }
+    if accountName != "" {
+        out = out.set("accountName", jsonValue(accountName))
+    }
+    return out
+}

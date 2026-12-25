@@ -1,0 +1,95 @@
+import { encodeUrlComponent } from "std/url"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { localAgent } from "@infrawrench/ship-providers/agents/local"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+import { readJson, jsonField, jsonSet, jsonSubArray } from "std/json"
+import { directory } from "./directory"
+import { sessionList } from "./sessionRows"
+import { prepareSession, rolloutSummary } from "./requests"
+
+func command(method: string, path: string, body: string) string {
+    payload := setText(setText("{}","method",method),"path",path)
+    return body == "" ? payload : jsonSet(payload,"body",body)
+}
+
+export func request(org: string, token: string, method: string, path: string, body: string) string {
+    if org != "" { return orgRequest(org,token,method,"/agents" + path,body) }
+    return localAgent(readJson(command(method,path,body)).set("database",localAccountDbPath())).encode()
+}
+
+export func loadDirectory(org: string, token: string) string {
+    if org == "" {
+        loaded := request(org,token,"GET","","")
+        if jsonField(loaded,"error") != "" { return loaded }
+        return directory(readJson(loaded)).encode()
+    }
+    accounts := request(org,token,"GET","/accounts","")
+    if jsonField(accounts,"error") != "" { return accounts }
+    settings := request(org,token,"GET","/settings","")
+    if jsonField(settings,"error") != "" { return settings }
+    sessions := request(org,token,"GET","/sessions","")
+    if jsonField(sessions,"error") != "" { return sessions }
+    services := orgRequest(org,token,"GET","/resources/ssh-install/accounts","")
+    scopes := request(org,token,"GET","/link-scopes","")
+    return directory(Json {
+        accounts: readJson(accounts), settings: readJson(settings), sessions: readJson(sessions),
+        services: readJson(services), scopes: readJson(scopes).get("scopes")
+    }).encode()
+}
+
+export func sessionData(data: string, settings: string, sessions: string) string {
+    loaded := readJson(data)
+    return sessionList(Json {
+        accounts: loaded.get("accounts"), services: loaded.get("services"),
+        settings: readJson(settings), sessions: readJson(sessions)
+    }).encode()
+}
+
+export func operation(action: string, id: string, payload: string) string {
+    if action == "save" { return command("PUT","/settings",payload) }
+    if action == "create" {
+        body := prepareSession(readJson(payload)).encode()
+        if jsonField(body,"error") != "" { return body }
+        return command("POST","/sessions",body)
+    }
+    if action == "apply" {
+        var policy = jsonSet("{}","restart",payload == "restart" ? "true" : "false")
+        if id != "" { policy = setText(policy,"sessionId",id) }
+        return command("POST","/t3-policy/apply",policy)
+    }
+    if id != "" && id != "." && id != ".." {
+        path := "/sessions/" + encodeUrlComponent(id)
+        if action == "delete" { return command("DELETE",path,"") }
+        if action == "open" || action == "reconcile" { return command("POST",path + "/" + action,"") }
+    }
+    return "{\"error\":\"Invalid session.\"}"
+}
+
+export func response(action: string, result: string) string {
+    if action == "apply" && jsonField(result,"error") == "" { return rolloutSummary(readJson(result)).encode() }
+    return result
+}
+
+export func mutate(org: string, token: string, action: string, id: string, payload: string) string {
+    intent := operation(action,id,payload)
+    if jsonField(intent,"error") != "" { return intent }
+    result := request(org,token,jsonField(intent,"method"),jsonField(intent,"path"),jsonField(intent,"body"))
+    return response(action,result)
+}
+
+export func localOperation(action: string, id: string, payload: string) string {
+    intent := operation(action,id,payload)
+    return setText(intent,"database",localAccountDbPath())
+}
+
+export func removeSession(list: string, id: string, added: string) string {
+    var rows = "[" + added
+    var servers = jsonField(added,"surface") == "t3-code" ? 1 : 0
+    for row in jsonSubArray(list,"list") {
+        if jsonField(row,"id") == id { continue }
+        rows = rows + (rows == "[" ? "" : ",") + row
+        if jsonField(row,"surface") == "t3-code" { servers = servers + 1 }
+    }
+    return jsonSet(jsonSet(list,"list",rows + "]"),"servers","" + servers)
+}

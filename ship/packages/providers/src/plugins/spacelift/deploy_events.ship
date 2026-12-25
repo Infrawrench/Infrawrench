@@ -1,0 +1,67 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { includes } from "std/collections"
+import { deployTime } from "@infrawrench/ship-plugin-base"
+
+func readField(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+func readOutput(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    outputs := resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { return "" }
+    val := outputs.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+func mapRunDeployStatus(raw: string) string {
+    s := toLower(trim(raw))
+    if s == "finished" { return "success" }
+    if s == "failed" { return "failure" }
+    if includes(["canceled", "discarded", "stopped"], s) { return "canceled" }
+    return "in_progress"
+}
+
+export func spaceliftDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["run"]
+    }
+}
+
+export func spaceliftToDeployEvent(resource: Json, target: Json) Json {
+    fields := resource.get("fields")
+    if toLower(readField(resource, "type")) != "tracked" {
+        return jsonValue(null)
+    }
+    if fields.flag("drift") {
+        return jsonValue(null)
+    }
+    at := deployTime(fields.get("createdAt"))
+    if at == "" { return jsonValue(null) }
+
+    stack := readField(resource, "stackName")
+    repo := target.kind() == "object" ? readField(target, "repository") : ""
+    commitSha := readField(resource, "commit")
+    urlVal := readOutput(resource, "url")
+    name := stack != "" ? stack : resource.text("displayName")
+
+    return Json {
+        kind: "deployment",
+        name,
+        environment: stack != "" ? jsonValue(stack) : jsonValue(null),
+        repository: repo != "" ? jsonValue(repo) : jsonValue(null),
+        commitSha: commitSha != "" ? jsonValue(commitSha) : jsonValue(null),
+        commitAt: null,
+        deployedAt: at,
+        status: mapRunDeployStatus(readField(resource, "state")),
+        isRollback: false,
+        url: urlVal != "" ? jsonValue(urlVal) : jsonValue(null)
+    }
+}

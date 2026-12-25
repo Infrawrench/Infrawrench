@@ -1,0 +1,126 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, join } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { map } from "std/collections"
+import { textOr } from "../records"
+
+func categories() Json {
+    return Json {
+        discounts: "Provider discounts (enterprise agreements, private pricing, Savings Plan negation)",
+        credits: "Credits", commitmentBenefits: "Reservation and Savings Plan benefits on covered usage"
+    }
+}
+
+func modes() Json {
+    return Json { pass_through: "Pass through", partial: "Pass through partly", retain: "Retain" }
+}
+
+func choices(labels: Json) Json[] {
+    return map(labels.keys(),(key: string) => Json { key, label: labels.get(key) })
+}
+
+export func invoiceLimits() Json {
+    return Json {
+        maxTaxRates: 5, maxLogoKB: 100, maxLogoBytes: 102400, maxNotesLength: 4000,
+        maxVoidReasonLength: 1000, maxPeriodDays: 366
+    }
+}
+
+export func pricingChoices() Json {
+    return invoiceLimits().merge(Json { categories: choices(categories()), modes: choices(modes()) })
+}
+
+export func defaultPricing() Json {
+    treatment := Json { mode: "pass_through", passThroughPercent: null }
+    return Json {
+        rerate: Json { enabled: false, scope: [], fallbackUpliftPercent: 0, uplifts: [] },
+        discounts: treatment, credits: treatment, commitmentBenefits: treatment
+    }
+}
+
+// Preserve editable text until submission. A blank field is never a zero uplift.
+func numericField(row: Json, key: string) Json {
+    if row.get(key).kind() != "string" { return row }
+    raw := trim(row.text(key))
+    value := parseNumber(raw)
+    if raw == "" || !finite(value) { return row.set(key,jsonValue(null)) }
+    return row.set(key,value)
+}
+
+export func pricingValues(data: Json) Json {
+    if !data.present() { return data }
+    var pricing = data
+    rerate := numericField(data.get("rerate"),"fallbackUpliftPercent")
+    uplifts := map(rerate.rows("uplifts"),(uplift: Json) => numericField(uplift,"percent"))
+    pricing = pricing.set("rerate",rerate.set("uplifts",uplifts))
+    for field in categories().keys() {
+        pricing = pricing.set(field,numericField(data.get(field),"passThroughPercent"))
+    }
+    return pricing
+}
+
+func validUplift(value: Json) bool {
+    return value.kind() == "number" && finite(value.asNum()) && value.asNum() >= -100 && value.asNum() <= 1000
+}
+
+func scopeName(row: Json) string {
+    service := row.text("service")
+    return row.text("pluginId") + (service == "" ? "" : " " + service)
+}
+
+export func pricingProblem(pricing: Json) string {
+    rerate := pricing.get("rerate")
+    entries := rerate.rows("uplifts")
+    if rerate.rows("scope").length > 100 { return "Re-rating can name at most 100 providers or services." }
+    if entries.length > 100 { return "Re-rating can have at most 100 fallback uplifts." }
+    if !validUplift(rerate.get("fallbackUpliftPercent")) {
+        return "The fallback uplift must be between -100% and 1000%."
+    }
+    for row in entries {
+        if !validUplift(row.get("percent")) {
+            return "The uplift for " + scopeName(row) + " must be between -100% and 1000%."
+        }
+    }
+    var seen = Json {}
+    for row in entries {
+        key := jsonValue([row.text("pluginId"),row.text("service")]).encode()
+        if seen.flag(key) { return "There are two fallback uplifts for " + scopeName(row) + "." }
+        seen = seen.set(key,true)
+    }
+    labels := categories()
+    for key in labels.keys() {
+        treatment := pricing.get(key)
+        mode := treatment.text("mode")
+        label := toLower(labels.text(key))
+        if !modes().get(mode).exists() { return "Unknown treatment \"" + mode + "\" for " + label + "." }
+        if mode == "partial" {
+            percent := treatment.get("passThroughPercent")
+            if percent.kind() != "number" || !finite(percent.asNum()) || percent.asNum() <= 0 || percent.asNum() >= 100 {
+                return "Partly passing through " + label + " needs a share between 0% and 100% (exclusive); use pass through or retain for the ends."
+            }
+        }
+    }
+    return ""
+}
+
+export func pricingDescription(pricing: Json) string[] {
+    var lines: string[] = []
+    rerate := pricing.get("rerate")
+    if rerate.flag("enabled") {
+        labels := map(rerate.rows("scope"),(entry: Json) => scopeName(entry))
+        scope := labels.length == 0 ? "all providers" : join(labels,", ")
+        fallback := (rerate.num("fallbackUpliftPercent") > 0 ? "+" : "") + rerate.text("fallbackUpliftPercent") + "%"
+        count := rerate.rows("uplifts").length
+        overrides := count == 0 ? "" : " (" + count + " per-service override(s))"
+        lines.push("Re-rated to public pricing on " + scope + "; collected " + fallback + " where no list price exists" + overrides)
+    }
+    labels := categories()
+    for key in labels.keys() {
+        treatment := pricing.get(key)
+        mode := treatment.text("mode")
+        if mode == "pass_through" { continue }
+        passed := textOr(treatment.text("passThroughPercent"),"0")
+        lines.push(labels.text(key) + (mode == "retain" ? ": retained" : ": " + passed + "% passed through"))
+    }
+    return lines
+}

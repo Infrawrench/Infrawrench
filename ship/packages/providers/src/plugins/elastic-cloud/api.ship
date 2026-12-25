@@ -1,0 +1,256 @@
+import { jsonValue } from "std/json"
+import { dict } from "std/collections"
+import {
+    appendQuery,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func cloudApiBase() string {
+    return "https://api.elastic-cloud.com"
+}
+
+export func billingApiBase() string {
+    return "https://billing.elastic-cloud.com"
+}
+
+export func vendorName() string {
+    return "Elastic Cloud"
+}
+
+export func projectTypes() string[] {
+    return ["elasticsearch", "observability", "security", "vectordb"]
+}
+
+export func isProjectType(value: string) bool {
+    return value == "elasticsearch" ||
+        value == "observability" ||
+        value == "security" ||
+        value == "vectordb"
+}
+
+export func createEcContext(apiKey: string, caCert: string) Json {
+    return Json {
+        apiKey,
+        caCert,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "ApiKey " + apiKey
+        }
+    }
+}
+
+func ecRequest(
+    ctx: Json,
+    http: HttpHostServices,
+    baseUrl: string,
+    errorBasePath: string,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    extraHeaders: Json
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: vendorName(),
+        url: baseUrl + fullPath,
+        errorPath: errorBasePath + path,
+        method,
+        headers: ctx.get("headers"),
+        extraHeaders,
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, http)
+}
+
+export func cloudGet(ctx: Json, http: HttpHostServices, path: string, query: Json, extraHeaders: Json) Json {
+    return ecRequest(ctx, http, cloudApiBase() + "/api/v1", "/api/v1", "GET", path, query, jsonValue(null), extraHeaders)
+}
+
+export func cloudPost(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return ecRequest(ctx, http, cloudApiBase() + "/api/v1", "/api/v1", "POST", path, query, body, Json {})
+}
+
+export func cloudPut(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return ecRequest(ctx, http, cloudApiBase() + "/api/v1", "/api/v1", "PUT", path, query, body, Json {})
+}
+
+export func cloudPatch(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return ecRequest(ctx, http, cloudApiBase() + "/api/v1", "/api/v1", "PATCH", path, query, body, Json {})
+}
+
+export func cloudDelete(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return ecRequest(ctx, http, cloudApiBase() + "/api/v1", "/api/v1", "DELETE", path, query, jsonValue(null), Json {})
+}
+
+export func serverlessGet(ctx: Json, http: HttpHostServices, path: string, query: Json, extraHeaders: Json) Json {
+    return ecRequest(ctx, http, cloudApiBase(), "", "GET", path, query, jsonValue(null), extraHeaders)
+}
+
+export func serverlessPost(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return ecRequest(ctx, http, cloudApiBase(), "", "POST", path, query, body, Json {})
+}
+
+export func serverlessPatch(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return ecRequest(ctx, http, cloudApiBase(), "", "PATCH", path, query, body, Json {})
+}
+
+export func serverlessDelete(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return ecRequest(ctx, http, cloudApiBase(), "", "DELETE", path, query, jsonValue(null), Json {})
+}
+
+export func billingGet(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return ecRequest(ctx, http, billingApiBase(), "", "GET", path, query, jsonValue(null), Json {})
+}
+
+export func billingPost(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return ecRequest(ctx, http, billingApiBase(), "", "POST", path, query, body, Json {})
+}
+
+export func billingDelete(ctx: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return ecRequest(ctx, http, billingApiBase(), "", "DELETE", path, query, jsonValue(null), Json {})
+}
+
+export func isPermissionStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+func refusedCursorStatus(status: number) bool {
+    return status >= 400 && status < 500 && status != 401 && status != 429
+}
+
+func cursorListMaxPages() number {
+    return 1000
+}
+
+// Walks a route that returns `next_page` without documenting how to send it back:
+// tries `X-Elastic-Next-Page` header first, then `?next_page=...` query param.
+export func readCursorList(
+    path: string,
+    key: string,
+    readPage: (send: Json) => Json
+) Json {
+    rows := dict<Json>()
+    var order: string[] = []
+
+    first := readPage(Json {})
+    if !first.flag("ok") {
+        return Json {
+            ok: false,
+            status: first.num("status"),
+            error: first.text("error"),
+            items: []
+        }
+    }
+    firstCheck := requireListPage(first.get("body"), vendorName(), path, key)
+    if !firstCheck.flag("ok") {
+        return Json {
+            ok: false,
+            status: 0,
+            incomplete: true,
+            error: firstCheck.text("error"),
+            items: []
+        }
+    }
+    for row in firstCheck.rows("items") {
+        rid := row.text("id")
+        if rid != "" && !rows.has(rid) {
+            rows.put(rid, row)
+            order.push(rid)
+        }
+    }
+
+    var token = first.get("body").text("next_page")
+    var carrier = 0
+    var carrierWorks = false
+    var requests = 1
+
+    for token != "" {
+        if carrier >= 2 || requests == cursorListMaxPages() {
+            trunc := listTruncatedError(vendorName(), path, order.length, requests, 0)
+            return Json {
+                ok: false,
+                status: 0,
+                incomplete: true,
+                error: trunc.errorMessage(),
+                items: []
+            }
+        }
+        send := carrier == 0
+            ? Json { headers: Json { "X-Elastic-Next-Page": token } }
+            : Json { query: Json { next_page: token } }
+        pageRes := readPage(send)
+        var pageOk = true
+        if !pageRes.flag("ok") {
+            if refusedCursorStatus(pageRes.num("status")) {
+                pageOk = false
+            } else {
+                return Json {
+                    ok: false,
+                    status: pageRes.num("status"),
+                    error: pageRes.text("error"),
+                    items: []
+                }
+            }
+        }
+        var added = 0
+        var pageEmpty = false
+        var nextToken = ""
+        if pageOk {
+            checked := requireListPage(pageRes.get("body"), vendorName(), path, key)
+            if !checked.flag("ok") {
+                return Json {
+                    ok: false,
+                    status: 0,
+                    incomplete: true,
+                    error: checked.text("error"),
+                    items: []
+                }
+            }
+            pageItems := checked.rows("items")
+            pageEmpty = pageItems.length == 0
+            for row in pageItems {
+                rid := row.text("id")
+                if rid != "" && !rows.has(rid) {
+                    rows.put(rid, row)
+                    order.push(rid)
+                    added = added + 1
+                }
+            }
+            nextToken = pageRes.get("body").text("next_page")
+            if nextToken == "" {
+                var doneItems: Json[] = []
+                for rid in order { doneItems.push(rows.getOr(rid, Json {})) }
+                return Json { ok: true, items: doneItems }
+            }
+        }
+        if pageOk && (added > 0 || (pageEmpty && nextToken != token)) {
+            carrierWorks = true
+            token = nextToken
+            requests = requests + 1
+            continue
+        }
+        if carrierWorks {
+            trunc := listTruncatedError(vendorName(), path, order.length, requests + 1, 0)
+            return Json {
+                ok: false,
+                status: 0,
+                incomplete: true,
+                error: trunc.errorMessage(),
+                items: []
+            }
+        }
+        carrier = carrier + 1
+        requests = requests + 1
+    }
+
+    var out: Json[] = []
+    for rid in order { out.push(rows.getOr(rid, Json {})) }
+    return Json { ok: true, items: out }
+}

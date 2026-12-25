@@ -1,0 +1,18 @@
+import { jsonValue } from "std/json"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://status.baseten.co"
+}
+
+export func mapComponent(name: string) Json {
+    if name == "Homepage and Docs" { return jsonValue(null) }
+    if name == "Model Management API" || name == "Web Application" {
+        return Json { services: [name], providerWide: true }
+    }
+    return Json { services: [name] }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, statusPageUrl(), mapComponent)
+}

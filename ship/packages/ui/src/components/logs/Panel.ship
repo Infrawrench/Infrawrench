@@ -1,0 +1,227 @@
+import { projectLogs } from "./tails"
+import { updateLogQueries } from "./queries"
+import { jsonField, jsonSet, jsonSubArray, jsonArrayItems, jsonFieldKind } from "std/json"
+import { uuid } from "std/crypto"
+import { join } from "std/str"
+import { sleep } from "std/time"
+import { itemBy, addItem } from "../services/form"
+import { logOptions, savedLogs, saveLogQuery, available, changeStream, logButton, logField } from "./model"
+import { SavedLogs } from "./Saved"
+import { LogStream, LogOutput } from "./Streams"
+
+export func LogWorkspace(org: string, token: string, workspace: number, desktop: bool, write: bool, open: (selector: string, label: string) => void) {
+    var scope = ""
+    var revision = 0
+    var catalog = ""
+    var loading = false
+    var saved = ""
+    var active = ""
+    var queryName = ""
+    var alert = false
+    var saving = false
+    var issue = ""
+    var streams = "[]"
+    var search = ""
+    var split = false
+    var paused = false
+    var tail = "500"
+    var history = "{}"
+    var pending: string[] = []
+    var content = ""
+    var applied = ""
+    var processing = false
+    var epoch = ""
+    var refresh = 0
+    var armed = -1
+    var follow = 0
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        revision = revision + 1
+        version := revision
+        catalog = ""
+        loading = true
+        saved = ""
+        active = ""
+        queryName = ""
+        alert = false
+        saving = false
+        issue = ""
+        streams = "[]"
+        search = ""
+        split = false
+        paused = false
+        tail = "500"
+        epoch = uuid()
+        history = "{}"
+        pending.drain()
+        content = ""
+        processing = false
+        armed = -1
+        spawn (() => {
+            directory := logOptions(org,token,desktop)
+            if revision != version { return }
+            catalog = directory
+            loading = false
+            if org != "" {
+                choices := jsonFieldKind(directory,"options") == "array" ? jsonField(directory,"options") : "[]"
+                queries := savedLogs(org,token,choices)
+                if revision == version && saved == "" { saved = queries }
+            }
+        })()
+    }
+    list := jsonArrayItems(streams)
+    options := jsonSubArray(catalog,"options")
+    remaining := available(options,list)
+    session := epoch
+    if list.length > 0 && !paused && armed != refresh {
+        armed = refresh
+        tick := refresh
+        spawn (() => {
+            sleep(3000)
+            if armed == tick && refresh == tick && epoch == session && !paused { refresh = refresh + 1 }
+        })()
+    }
+    // One merger owns the line history. Pollers can finish in any order
+    // without losing another stream's lines or reapplying a stale search.
+    key := session + "/" + streams + (split ? "/split/" : "/all/") + search
+    if !processing && (pending.length > 0 || applied != key) {
+        processing = true
+        applied = key
+        batch := "[" + join(pending.drain(),",") + "]"
+        selected := streams
+        previous := history
+        term := search
+        stack := split
+        spawn (() => {
+            result := projectLogs(selected,previous,batch,term,stack)
+            if epoch != session { return }
+            if jsonFieldKind(result,"history") == "object" {
+                history = jsonField(result,"history")
+                if selected == streams && term == search && stack == split {
+                    content = jsonField(result,"content")
+                    if !paused { follow = follow + 1 }
+                }
+            } else { issue = jsonField(result,"error") }
+            processing = false
+        })()
+    }
+    status := jsonField(catalog,"error")
+    warning := jsonField(content,"warning")
+    panes := jsonSubArray(content,"panes")
+    return (
+        <div class="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
+            {org != "" ? (
+                <SavedLogs catalog={catalog} saved={saved} active={active} name={queryName} alert={alert} write={write}
+                    saving={saving} issue={issue} ready={list.length > 0} search={search}
+                    rename={(v: string) => { queryName = v; issue = "" }}
+                    toggle={(v: bool) => { alert = v; issue = "" }}
+                    choose={(query: string) => {
+                        active = jsonField(query,"id")
+                        queryName = jsonField(query,"name")
+                        alert = jsonField(query,"alert") == "true"
+                        issue = ""
+                        if active != "" {
+                            streams = jsonField(query,"streams")
+                            search = jsonField(query,"search")
+                            epoch = uuid()
+                            history = "{}"
+                            pending.drain()
+                            content = ""
+                            processing = false
+                            armed = -1
+                            refresh = refresh + 1
+                        }
+                    }}
+                    submit={(remove: bool) => {
+                        if saving || !write { return }
+                        saving = true
+                        issue = ""
+                        request := revision
+                        id := active
+                        name := queryName
+                        filter := search
+                        notify := alert
+                        targets := streams
+                        choices := jsonField(catalog,"options")
+                        spawn (() => {
+                            result := saveLogQuery(org,token,id,name,notify,filter,targets,choices,remove)
+                            if revision != request { return }
+                            issue = jsonField(result,"error")
+                            if issue == "" {
+                                updated := updateLogQueries(saved,remove,id,result)
+                                if revision != request { return }
+                                if jsonField(updated,"error") == "" { saved = updated }
+                                active = remove ? "" : jsonField(result,"id")
+                                if remove {
+                                    alert = false
+                                    queryName = ""
+                                }
+                            }
+                            saving = false
+                        })()
+                    }} />
+            ) : null}
+            <div class="flex items-center gap-2 px-3 py-1.5 border-b border-border bg-surface shrink-0 flex-wrap">
+                <select id="logs-add" ariaLabel="Add a log stream" title="Add a log stream" class={logField() + " max-w-64"} value="" disabled={loading || remaining.length == 0}
+                    onChange={(id: string) => {
+                        option := itemBy(remaining,"id",id)
+                        if option != "" {
+                            row := jsonSet(jsonField(option,"stream"),"color","" + (list.length % 8))
+                            streams = addItem(streams,row)
+                            issue = ""
+                        }
+                    }}>
+                    <option value="">{loading ? "Loading resources…" : options.length == 0 ? "No log-capable resources" : remaining.length == 0 ? "All resources added" : "+ Add resource…"}</option>
+                    {remaining.map((opt) => (<option value={jsonField(opt,"id")}>{jsonField(opt,"label")}</option>))}
+                </select>
+                <input id="log-search" ariaLabel="Search across all streams" class={logField() + " flex-1 min-w-40 font-mono"} value={search}
+                    placeholder={"Search all streams: terms, \"phrases\", -not, /regex/"} onInput={(v: string) => { search = v; issue = "" }} />
+                <select id="logs-tail" class={logField()} value={tail} title="Tail lines per stream" ariaLabel="Tail lines per stream" onChange={(v: string) => { tail = v }}>
+                    <option value="100">Last 100</option>
+                    <option value="500">Last 500</option>
+                    <option value="1000">Last 1000</option>
+                </select>
+                <button class={paused ? "px-3 py-1 text-xs border border-border-strong rounded-md text-warning" : logButton()}
+                    onClick={() => {
+                        if paused { refresh = refresh + 1; follow = follow + 1 }
+                        paused = !paused
+                    }}>{paused ? "Resume" : "Pause"}</button>
+                <button class={logButton()} title="Toggle between one merged stream and stacked per-resource panes" onClick={() => { split = !split }}>
+                    {split ? "Interleaved" : "Split view"}
+                </button>
+                <button class={logButton()} onClick={() => {
+                    epoch = uuid()
+                    history = "{}"
+                    pending.drain()
+                    processing = false
+                    content = ""
+                    refresh = refresh + 1
+                }}>Clear</button>
+            </div>
+            {list.length > 0 ? (
+                <div class="flex flex-wrap items-center gap-2 px-3 py-1 border-b border-border bg-surface shrink-0">
+                    {list.map((stream) => (
+                        <LogStream org={org} token={token} row={stream} instance={session} tail={tail} refresh={refresh}
+                            pane={itemBy(panes,"id",jsonField(stream,"id"))} open={open}
+                            sample={(data: string) => { if session == epoch { pending.push(data) } }}
+                            container={(v: string) => { streams = changeStream(list,stream,v) }}
+                            remove={() => { streams = changeStream(list,stream,"") }} />
+                    ))}
+                    {jsonField(content,"match") != "" ? (
+                        <div class="flex-1 flex justify-end"><span class="text-xs text-on-surface-faint">{jsonField(content,"match")}</span></div>
+                    ) : null}
+                </div>
+            ) : null}
+            {warning != "" ? (<div class="px-3 py-1.5 text-xs text-danger font-mono border-b border-border bg-red-500/5 shrink-0" role="alert">{warning}</div>) : null}
+            {status != "" ? (<div class="px-3 py-1.5 text-xs text-danger font-mono border-b border-border bg-red-500/5 shrink-0" role="alert">{status}</div>) : null}
+            {list.length == 0 ? (
+                <div class="flex-1 flex items-center justify-center text-on-surface-faint text-sm p-8 text-center whitespace-normal">
+                    {loading ? "Loading log-capable resources…" : options.length == 0 ? "No resources with log support were found. Pods, deployments, Cloud Run services and managed databases are typical sources." : "Add resources above to start tailing their logs side by side."}
+                </div>
+            ) : (
+                <LogOutput content={content} split={split} follow={"" + follow} />
+            )}
+        </div>
+    )
+}

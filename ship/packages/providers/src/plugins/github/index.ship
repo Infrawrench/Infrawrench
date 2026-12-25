@@ -1,0 +1,143 @@
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { ClientReply, HostServices, HttpHostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { parseOwner as parseGitHubOwner, resolveHost as resolveGitHubHost } from "./api"
+import { createGitHubClient } from "./client"
+import { completeGitHubOAuth, validateOAuthHost } from "./oauth"
+import { listOwnerOptions } from "./owners"
+import { githubPolicyTemplate } from "./preflight"
+import { githubRemediationCommands, githubSeatRemediationCommands } from "./remediation"
+import { parseGitHubStatusFeed } from "./status_feed"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func resolveHost(raw: string) Json {
+    return resolveGitHubHost(raw)
+}
+
+export func parseOwner(raw: string) Json {
+    return parseGitHubOwner(raw)
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseGitHubStatusFeed(body)
+}
+
+export func listGitHubCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "owner" {
+        return ClientReply.Err("GitHub plugin: \"" + fieldKey + "\" has no choices", 0)
+    }
+    res := listOwnerOptions(creds, services)
+    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+    return ClientReply.Ok(res.get("options"))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createGitHubClient(creds, services, types),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseGitHubStatusFeed(body),
+        policyTemplate: (capabilityIds: Json[]) => {
+            var ids: string[] = []
+            for item in capabilityIds {
+                s := item.asText()
+                if s != "" { ids.push(s) }
+            }
+            return ClientReply.Ok(githubPolicyTemplate(ids))
+        },
+        listCredentialOptions: (fieldKey: string, creds: Json) => listGitHubCredentialOptions(fieldKey, creds, HostServices {}),
+        validateServerCredentials: (creds: Json, _services: HostServices) => {
+            hostRes := resolveGitHubHost(creds.text("host"))
+            if !hostRes.flag("ok") {
+                return ClientReply.Ok(jsonValue(hostRes.text("error")))
+            }
+            oauthProblem := validateOAuthHost(creds)
+            return oauthProblem != "" ? ClientReply.Ok(jsonValue(oauthProblem)) : ClientReply.Void
+        },
+        remediationCommands: (finding: Json) => githubRemediationCommands(finding),
+        seatRemediationCommands: (finding: Json) => githubSeatRemediationCommands(finding),
+        completeOAuthConnection: (tokens: Json, http: HttpHostServices) => completeGitHubOAuth(tokens, http)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract, replyOk, replyJson } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "github")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        check := validateManifest(p.manifest)
+        assert(check.flag("success"), "manifest validation should succeed")
+        assertEq(check.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func rejects_empty_credentials() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        match p.createClient(Json {}, mock.services) {
+            _client: PluginClient => fail("expected null client for empty credentials"),
+            _ => assert(true),
+        }
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            headers: Json { "content-type": "application/json" },
+            body: "{\"data\":[],\"items\":[],\"runners\":[],\"seats\":[]}"
+        })
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":octo-org",
+                    externalId: "octo-org",
+                    resourceTypeId: firstTypeId,
+                    displayName: "octo-org",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+
+        feedFn := p.parseStatusFeed
+        assert(feedFn != null, "expected parseStatusFeed")
+        if feedFn != null {
+            incidents := feedFn("{\"incidents\":[]}")
+            assertEq(incidents.length, 0)
+        }
+    }
+}

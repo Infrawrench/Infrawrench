@@ -1,0 +1,197 @@
+import { includes } from "std/collections"
+import { readJson } from "std/json"
+import { startsWith } from "std/str"
+
+export struct CapabilityRow {
+    id: string
+    label: string
+    description: string
+    status: string
+    details: string
+    missing: Json[]
+    helpLink: string
+}
+
+// The catalog owns the order and names. A stale report may omit capabilities
+// and may still mention ones the current plugin no longer declares.
+export func checkRows(declaration: Json, selected: string[], scoped: bool, report: Json) CapabilityRow[] {
+    var results = Json {}
+    for check in report.rows("checks") {
+        id := check.text("capabilityId")
+        if !results.get(id).exists() { results = results.set(id,check) }
+    }
+    var rows: CapabilityRow[] = []
+    for cap in declaration.rows("capabilities") {
+        if scoped && !includes(selected,cap.text("product")) { continue }
+        id := cap.text("id")
+        result := results.get(id)
+        status := result.present() ? result.text("status") : "unchecked"
+        var missing: Json[] = []
+        if status == "missing" {
+            missing = result.rows("missingPermissions")
+            if missing.length == 0 { missing = cap.rows("requiredPermissions") }
+        }
+        help := result.get("helpLink")
+        rows.push(CapabilityRow {
+            id, label: cap.text("label"), status,
+            description: status == "unchecked" ? cap.text("description") : "",
+            details: result.text("message"), missing,
+            helpLink: startsWith(help.text("url"),"https://") && help.text("label") != "" ? help.encode() : "",
+        })
+    }
+    return rows
+}
+
+// A standalone check without a stored app scope lets the user narrow the
+// template manually. The apps editor always follows its live selection.
+export func scopeByApps(mode: string, products: string) bool {
+    return mode == "apps" || readJson(products).kind() == "array"
+}
+
+export func selectedApps(offered: string[], products: string) string[] {
+    stored := readJson(products)
+    if stored.kind() != "array" { return offered }
+    var selected: string[] = []
+    for app in offered {
+        for product in stored.list() {
+            if product.asText() == app {
+                selected.push(app)
+                break
+            }
+        }
+    }
+    return selected
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { jsonValue } from "std/json"
+    import { getPluginPreflight } from "@infrawrench/ship-plugins"
+    import { generatePolicy } from "@infrawrench/ship-ui-core/account-capabilities"
+
+    func sampleDeclaration() Json {
+        return Json {
+            capabilities: [
+                Json {
+                    id: "resources",
+                    product: "infrastructure",
+                    label: "Inventory",
+                    description: "Reads resources.",
+                    requiredPermissions: [Json { id: "list", label: "List resources" }],
+                },
+                Json {
+                    id: "costs",
+                    product: "costs",
+                    label: "Costs",
+                    description: "Reads costs.",
+                },
+                Json {
+                    id: "idle",
+                    product: "costs",
+                    label: "Idle",
+                },
+            ]
+        }
+    }
+
+    [test]
+    func desktop_cost_only_generator_uses_visible_checklist_and_needs_no_credentials() {
+        aws := getPluginPreflight("aws")
+        rows := checkRows(readJson(aws), ["costs"], true, jsonValue(null))
+        var ids: string[] = []
+        for row in rows { ids.push(row.id) }
+        assertEq(ids, ["costs", "idle-findings", "ai-request-logs"])
+
+        rawPolicy := generatePolicy(true, "", "", "aws", ids)
+        result := readJson(rawPolicy)
+        doc := result.text("document")
+        policy := readJson(doc)
+        var sids: string[] = []
+        for stmt in policy.rows("Statement") { sids.push(stmt.text("Sid")) }
+        assert(includes(sids, "InfrawrenchCosts"))
+        assert(!includes(sids, "InfrawrenchResources"))
+        assert(!includes(sids, "InfrawrenchMetrics"))
+        assertContains(doc, "ce:GetCostAndUsage")
+        assert(startsWith(result.get("helpLink").text("url"), "https://"))
+
+        var emptyIds: string[] = []
+        assertEq(generatePolicy(true, "", "", "aws", emptyIds), "")
+    }
+
+    [test]
+    func unscoped_checks_allow_manual_choices_while_app_editor_follows_selection() {
+        declaration := sampleDeclaration()
+        offered := ["infrastructure", "costs"]
+        for products in ["", "null"] {
+            assertEq(scopeByApps("check", products), false)
+            assertEq(scopeByApps("apps", products), true)
+            assertEq(selectedApps(offered, products), offered)
+        }
+
+        saved := jsonValue(["costs", "retired", "costs"]).encode()
+        assertEq(scopeByApps("check", saved), true)
+        assertEq(selectedApps(offered, saved), ["costs"])
+        assertEq(selectedApps(offered, jsonValue(["costs", "infrastructure"]).encode()), offered)
+
+        costRows := checkRows(declaration, ["costs"], true, jsonValue(null))
+        var costIds: string[] = []
+        for row in costRows { costIds.push(row.id) }
+        assertEq(costIds, ["costs", "idle"])
+
+        var emptySel: string[] = []
+        assertEq(checkRows(declaration, emptySel, true, jsonValue(null)).length, 0)
+        assertEq(checkRows(declaration, emptySel, false, jsonValue(null)).length, 3)
+    }
+
+    [test]
+    func credential_checks_merge_in_declaration_order_and_fall_back_to_required_permissions() {
+        declaration := sampleDeclaration()
+        helpLink := Json { url: "https://example.invalid/access", label: "Grant access" }
+        report := Json {
+            checks: [
+                Json { capabilityId: "stale", status: "ok" },
+                Json { capabilityId: "idle", status: "ok", missingPermissions: [Json { id: "ignore" }] },
+                Json { capabilityId: "resources", status: "missing", missingPermissions: [], helpLink },
+                Json { capabilityId: "resources", status: "ok" },
+            ]
+        }
+        var emptySel: string[] = []
+        rows := checkRows(declaration, emptySel, false, report)
+        var statuses: string[] = []
+        var descriptions: string[] = []
+        for row in rows {
+            statuses.push(row.status)
+            descriptions.push(row.description)
+        }
+        assertEq(statuses, ["missing", "unchecked", "ok"])
+        assertEq(descriptions, ["", "Reads costs.", ""])
+        assertEq(rows[0].missing.length, 1)
+        assert(rows[0].missing[0].equivalent(Json { id: "list", label: "List resources" }))
+        assert(readJson(rows[0].helpLink).equivalent(helpLink))
+        assertEq(rows[2].missing.length, 0)
+    }
+
+    [test]
+    func specific_missing_permission_wins_and_invalid_help_links_stay_hidden() {
+        declaration := sampleDeclaration()
+        missingPerm := Json { id: "describe", label: "Describe resource" }
+        report := Json {
+            checks: [
+                Json {
+                    capabilityId: "resources",
+                    status: "missing",
+                    message: "Permission denied",
+                    missingPermissions: [missingPerm],
+                    helpLink: Json { url: "javascript:alert(1)", label: "Unsafe" },
+                }
+            ]
+        }
+        rows := checkRows(declaration, ["infrastructure"], true, report)
+        assertEq(rows.length, 1)
+        assertEq(rows[0].missing.length, 1)
+        assert(rows[0].missing[0].equivalent(missingPerm))
+        assertEq(rows[0].details, "Permission denied")
+        assertEq(rows[0].helpLink, "")
+    }
+}

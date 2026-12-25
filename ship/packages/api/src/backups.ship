@@ -1,0 +1,365 @@
+// Which databases, disks and buckets have a backup, how old it is, and which
+// backups protect something that is gone. Providers declare what holds data
+// (`backupPolicy`) and what is a backup (`backupRole`); nothing is guessed from
+// a name.
+import { Dict, dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { floor, max, round, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+import { isoFromMillis, isoMillis } from "std/time"
+import { replace, split, toLower, trim } from "std/str"
+import { Item, identity, momentOf, orNull } from "./inventory"
+import { tagsOf } from "./tags"
+
+const HOUR = 3600000
+
+struct Copy {
+    item: Item
+    created: number
+    sizeGb: number
+    sourceId: string
+    unclear: bool
+}
+
+// A leading number, as in "7 days"; -1 when there is none.
+func leading(value: Json) number {
+    if value.kind() == "number" { return value.asNum() }
+    if value.kind() != "string" { return -1 }
+    found := findMatches("^\\s*(-?\\d+(?:\\.\\d+)?)", "", value.asText()).list()
+    return found.length > 0 ? parseNumber(found[0].at(1).asText()) : -1
+}
+
+// "on", "off", or "" when the provider does not say.
+func switched(value: Json, present: bool) string {
+    if !value.present() { return "" }
+    if value.kind() == "boolean" { return value.asBool() ? "on" : "off" }
+    if present { return trim(value.asText()) != "" ? "on" : "off" }
+    if value.kind() == "number" { return value.asNum() != 0 ? "on" : "off" }
+    word := toLower(trim(value.asText()))
+    if includes(["true", "1", "yes", "enabled", "on"], word) { return "on" }
+    return includes(["false", "0", "no", "disabled", "off"], word) ? "off" : ""
+}
+
+func lastPart(path: string) string {
+    var last = ""
+    for part in split(path, "/") { if part != "" { last = part } }
+    return last
+}
+
+func distinct(items: string[]) string[] {
+    var out: string[] = []
+    for item in items {
+        clean := toLower(trim(item))
+        if clean != "" && !includes(out, clean) { out.push(clean) }
+    }
+    return out
+}
+
+func sourceText(role: Json, fields: Json) string {
+    template := role.text("sourceTemplate")
+    if template == "" { return fields.text(role.text("sourceKey") != "" ? role.text("sourceKey") : "sourceId") }
+    var out = template
+    for found in findMatches("\\{([^}]+)\\}", "", template).list() {
+        value := trim(fields.text(trim(found.at(1).asText())))
+        if value == "" { return "" }
+        out = replace(out, found.at(0).asText(), value)
+    }
+    return out
+}
+
+func copiesOf(items: Item[]) Copy[] {
+    known := dict<string[]>()
+    for item in items {
+        for token in distinct([item.id, item.externalId, lastPart(item.externalId), item.name]) {
+            key := item.accountId + "\n" + token
+            var held: string[] = []
+            for id in known.getOr(key, held) { held.push(id) }
+            held.push(item.id)
+            known.put(key, held)
+        }
+    }
+    var out: Copy[] = []
+    for item in items {
+        role := item.declared.get("backupRole")
+        if !role.present() || !item.connected { continue }
+        if role.text("backupTypeKey") != "" && role.get("backupTypeValues").present() {
+            var wanted: string[] = []
+            for v in role.rows("backupTypeValues") { wanted.push(toLower(v.asText())) }
+            if !includes(wanted, toLower(trim(item.fields.text(role.text("backupTypeKey"))))) { continue }
+        }
+        raw := leading(item.fields.get(role.text("sizeKey") != "" ? role.text("sizeKey") : "sizeGb"))
+        source := sourceText(role, item.fields)
+        tokens := distinct([source, lastPart(source)])
+        var sourceId = ""
+        var unclear = tokens.length == 0
+        for token in tokens {
+            var none: string[] = []
+            var others: string[] = []
+            for id in known.getOr(item.accountId + "\n" + token, none) { if id != item.id { others.push(id) } }
+            if others.length == 1 {
+                sourceId = others[0]
+                unclear = false
+                break
+            }
+            if others.length > 1 { unclear = true }
+        }
+        out.push(Copy {
+            item,
+            created: momentOf(item.fields.get(role.text("createdKey") != "" ? role.text("createdKey") : "createdAt")),
+            sizeGb: raw >= 0 && role.text("sizeUnit") == "bytes" ? raw / 1073741824 : raw,
+            sourceId,
+            unclear
+        })
+    }
+    return out
+}
+
+func selects(policy: Json, item: Item, tags: Dict<string>) bool {
+    var kinds: string[] = []
+    for t in policy.rows("resourceTypeIds") { kinds.push(t.asText()) }
+    if kinds.length > 0 && !includes(kinds, item.typeId) { return false }
+    if policy.text("tagKey") == "" { return true }
+    for key in tags.keys() {
+        if toLower(key) == toLower(policy.text("tagKey")) { return policy.text("tagValue") == "" || tags.getOr(key, "") == policy.text("tagValue") }
+    }
+    return false
+}
+
+func counted(n: number, unit: string) string { return n + " " + unit + (n == 1 ? "" : "s") }
+
+func spoken(hours: number) string {
+    if hours < 1 { return counted(max(1, round(hours * 60)), "minute") }
+    return hours < 48 ? counted(round(hours), "hour") : counted(round(hours / 24), "day")
+}
+
+func known(value: number) Json { return value < 0 ? jsonValue(null) : jsonValue(value) }
+
+func rank(severity: string) number { return severity == "critical" ? 0 : severity == "high" ? 1 : severity == "medium" ? 2 : 3 }
+
+func quoted(policy: Json) string { return "\"" + (policy.text("name") != "" ? policy.text("name") : "—") + "\"" }
+
+struct Coverage {
+    row: Json
+    findings: Json[]
+    state: string
+    age: number
+}
+
+func coverageOf(item: Item, own: Copy[], policies: Json[], now: number) Coverage {
+    says := item.declared.get("backupPolicy")
+    tags := tagsOf(item.fields)
+    var first = Json {}
+    var agePolicy = Json {}
+    var keepPolicy = Json {}
+    for p in policies {
+        if !selects(p, item, tags) { continue }
+        if first.text("id") == "" { first = p }
+        if p.get("maxRpoHours").present() && (agePolicy.text("id") == "" || p.num("maxRpoHours") < agePolicy.num("maxRpoHours")) { agePolicy = p }
+        if p.get("minRetentionDays").present() && (keepPolicy.text("id") == "" || p.num("minRetentionDays") > keepPolicy.num("minRetentionDays")) { keepPolicy = p }
+    }
+    allowed := agePolicy.text("id") != "" ? agePolicy.num("maxRpoHours") : -1
+    wanted := keepPolicy.text("id") != "" ? keepPolicy.num("minRetentionDays") : -1
+    governing := agePolicy.text("id") != "" ? agePolicy : keepPolicy.text("id") != "" ? keepPolicy : first
+    var at = -1
+    var latest = Json {}
+    for copy in own {
+        if copy.created > at {
+            at = copy.created
+            latest = Json { id: copy.item.id, name: copy.item.name, at: isoFromMillis(copy.created) }
+        }
+    }
+    age := at >= 0 ? max(0, (now - at) / HOUR) : -1
+    keepKey := says.text("retentionDaysFieldKey")
+    flagKey := says.text("automatedBackupFieldKey")
+    keeps := keepKey != "" ? leading(item.fields.get(keepKey)) : -1
+    flag := flagKey != "" ? switched(item.fields.get(flagKey), says.text("automatedBackupWhen") == "present") : ""
+    automatic := keeps >= 0 ? (keeps > 0 ? "on" : "off") : flag
+    declares := keepKey != "" || flagKey != ""
+    late := allowed >= 0 && (age < 0 || age > allowed)
+    state := own.length > 0 ? (late ? "stale" : "protected") : automatic == "on" ? "automated" : declares && automatic == "" ? "unknown" : "unprotected"
+    shared := identity(item).merge(Json {
+        rpoHours: known(age), maxRpoHours: known(allowed), retentionDays: known(keeps), minRetentionDays: known(wanted),
+        latestBackupId: orNull(latest.text("id")), latestBackupName: orNull(latest.text("name")), latestBackupAt: orNull(latest.text("at"))
+    })
+    row := shared.merge(Json {
+        state, backupCount: own.length, automatedBackups: automatic == "" ? jsonValue(null) : jsonValue(automatic == "on"),
+        rpoPolicyId: orNull(agePolicy.text("id")), rpoPolicyName: orNull(agePolicy.text("name")), retentionPolicyId: orNull(keepPolicy.text("id")), retentionPolicyName: orNull(keepPolicy.text("name"))
+    })
+    base := shared.merge(Json { policyId: orNull(governing.text("id")), policyName: orNull(governing.text("name")), sizeGb: jsonValue(null), monthlyCost: jsonValue(null), currency: jsonValue(null) })
+    var out: Json[] = []
+    if state == "unprotected" {
+        why := declares ? item.pluginName + " reports its automated backups as off" : item.pluginName + " exposes no automated backup setting for this type"
+        next := governing.text("id") != "" ? "Policy \"" + governing.text("name") + "\" selects it, so this is an unmet objective." : "Take a snapshot, or add a backup policy so this is checked continuously."
+        out.push(base.merge(Json {
+            kind: "unprotected", severity: governing.text("id") != "" ? "high" : "medium", title: "No backup of this " + toLower(item.typeName),
+            detail: "Nothing in the synced inventory protects " + item.name + ", and " + why + ". " + next
+        }))
+    } else if state == "stale" {
+        why := age < 0
+            ? "The " + own.length + " backup(s) of " + item.name + " carry no readable timestamp, so none of them can prove an RPO of " + spoken(allowed) + "."
+            : "The newest backup of " + item.name + " is " + spoken(age) + " old, against the " + spoken(allowed) + " demanded by policy " + quoted(agePolicy) + "."
+        out.push(base.merge(Json {
+            kind: "rpo-breach", policyId: agePolicy.text("id"), policyName: agePolicy.text("name"), severity: age > allowed * 2 ? "high" : "medium", title: "Newest backup is older than the RPO",
+            detail: why + " Losing it now would cost you everything written since" + (latest.text("at") != "" ? " " + latest.text("at") : "") + "."
+        }))
+    }
+    if wanted >= 0 && keeps >= 0 && keeps < wanted {
+        detail := keeps == 0
+            ? item.name + " has a retention window of 0 days, which is how " + item.pluginName + " reports automated backups being disabled. Policy " + quoted(keepPolicy) + " asks for " + wanted + " day(s)."
+            : item.name + " keeps " + keeps + " day(s) of automated backups; policy " + quoted(keepPolicy) + " asks for " + wanted + ". A mistake found on day " + wanted + " would be unrecoverable."
+        out.push(base.merge(Json {
+            kind: "retention-below-policy", policyId: keepPolicy.text("id"), policyName: keepPolicy.text("name"), severity: keeps == 0 ? "high" : "medium",
+            title: keeps == 0 ? "Automated backups are switched off" : "Retention is shorter than policy", detail
+        }))
+    }
+    return Coverage { row, findings: out, state, age }
+}
+
+func leftover(copy: Copy, cost: Json) Json {
+    size := copy.sizeGb >= 0 ? "It holds " + copy.sizeGb + " GiB. " : ""
+    priced := cost.text("currency") != ""
+    none := jsonValue(null)
+    return identity(copy.item).merge(Json {
+        kind: "orphaned-snapshot", severity: "low", title: "Backup of a resource that no longer exists",
+        detail: copy.item.name + " protects a resource that is not in this account's synced inventory, so it is storage you are paying for and can never restore onto anything. " + size + "If the source was deleted deliberately, so can this be.",
+        policyId: none, policyName: none, rpoHours: none, maxRpoHours: none, retentionDays: none, minRetentionDays: none, latestBackupId: none, latestBackupName: none,
+        latestBackupAt: copy.created >= 0 ? jsonValue(isoFromMillis(copy.created)) : none, sizeGb: known(copy.sizeGb),
+        monthlyCost: priced ? cost.get("amount") : none, currency: priced ? cost.get("currency") : none
+    })
+}
+
+// `costs` holds what each backup cost lately, by account and provider id. A
+// currency of "" means it was billed in several, so no one total is true.
+export func backupCoverage(items: Item[], policies: Json[], costs: Dict<Json>, now: number) Json {
+    var active: Json[] = []
+    for p in policies { if p.flag("enabled") { active.push(p) } }
+    copies := copiesOf(items)
+    bySource := dict<Copy[]>()
+    for copy in copies {
+        if copy.sourceId == "" { continue }
+        var held: Copy[] = []
+        for c in bySource.getOr(copy.sourceId, held) { held.push(c) }
+        held.push(copy)
+        bySource.put(copy.sourceId, held)
+    }
+    var rows: Json[] = []
+    var findings: Json[] = []
+    var safe = 0
+    var bare = 0
+    var unsure = 0
+    var worst = -1
+    for item in items {
+        says := item.declared.get("backupPolicy")
+        if !says.present() || !item.connected { continue }
+        var protectors: string[] = []
+        for p in says.rows("protectedBy") { protectors.push(p.asText()) }
+        var none: Copy[] = []
+        var own: Copy[] = []
+        for c in bySource.getOr(item.id, none) { if protectors.length == 0 || includes(protectors, c.item.typeId) { own.push(c) } }
+        found := coverageOf(item, own, active, now)
+        rows.push(found.row)
+        for f in found.findings { findings.push(f) }
+        worst = max(worst, found.age)
+        if found.state == "unprotected" { bare = bare + 1 } else if found.state == "unknown" { unsure = unsure + 1 } else { safe = safe + 1 }
+    }
+    var orphans = 0
+    var unclear = 0
+    var gb = -1
+    var spent = -1
+    var currency = ""
+    var mixed = false
+    for copy in copies {
+        if copy.unclear {
+            unclear = unclear + 1
+            continue
+        }
+        if copy.sourceId != "" { continue }
+        orphans = orphans + 1
+        if copy.sizeGb >= 0 { gb = max(gb, 0) + copy.sizeGb }
+        cost := copy.item.externalId != "" ? costs.getOr(copy.item.accountId + "\n" + copy.item.externalId, Json {}) : Json {}
+        if cost.text("currency") != "" {
+            spent = max(spent, 0) + cost.num("amount")
+            if currency == "" { currency = cost.text("currency") }
+            mixed = mixed || currency != cost.text("currency")
+        }
+        findings.push(leftover(copy, cost))
+    }
+    ordered := sorted(findings, (a: Json, b: Json) => {
+        if rank(a.text("severity")) != rank(b.text("severity")) { return rank(a.text("severity")) - rank(b.text("severity")) }
+        account := compareLabels(a.text("accountName"), b.text("accountName"))
+        if account != 0 { return account }
+        named := compareLabels(a.text("displayName"), b.text("displayName"))
+        return named != 0 ? named : compareLabels(a.text("kind"), b.text("kind"))
+    })
+    listed := sorted(rows, (a: Json, b: Json) => {
+        account := compareLabels(a.text("accountName"), b.text("accountName"))
+        return account != 0 ? account : compareLabels(a.text("displayName"), b.text("displayName"))
+    })
+    var counts = Json { critical: 0, high: 0, medium: 0, low: 0 }
+    var kinds = Json {}
+    for k in ["unprotected", "rpo-breach", "retention-below-policy", "orphaned-snapshot"] { kinds = kinds.set(k, jsonValue(0)) }
+    for f in ordered {
+        counts = counts.set(f.text("severity"), jsonValue(counts.num(f.text("severity")) + 1))
+        kinds = kinds.set(f.text("kind"), jsonValue(kinds.num(f.text("kind")) + 1))
+    }
+    return Json {
+        findings: jsonValue(ordered), counts, kindCounts: kinds, totalCount: ordered.length, resources: jsonValue(listed),
+        summary: Json {
+            statefulCount: rows.length, protectedCount: safe, unprotectedCount: bare, unknownCount: unsure, backupCount: copies.length,
+            orphanedBackupCount: orphans, unattributableBackupCount: unclear, orphanedGb: known(gb),
+            orphanedMonthlyCost: mixed ? jsonValue(null) : known(spent), currency: mixed ? jsonValue(null) : orNull(currency), worstRpoHours: known(worst)
+        },
+        generatedAt: isoFromMillis(now)
+    }
+}
+
+// How a resource stands, from its restore drills: {standing, lastDrillAt,
+// lastOutcome, lastVerifiedAt, verifiedRtoMinutes, daysUntilStale}.
+export func drillStanding(drills: Json[], validDays: number, now: number) Json {
+    none := jsonValue(null)
+    var last = Json {}
+    var good = Json {}
+    at := (d: Json) => isoMillis(d.text("performedAt"))
+    for d in drills {
+        if last.text("performedAt") == "" || at(d) > at(last) { last = d }
+        if d.text("outcome") == "verified" && (good.text("performedAt") == "" || at(d) > at(good)) { good = d }
+    }
+    if last.text("performedAt") == "" { return Json { standing: "never", lastDrillAt: none, lastOutcome: none, lastVerifiedAt: none, verifiedRtoMinutes: none, daysUntilStale: none } }
+    verified := good.text("performedAt") != ""
+    rto := good.get("rtoMinutes")
+    base := Json { lastDrillAt: last.text("performedAt"), lastOutcome: last.text("outcome"), lastVerifiedAt: verified ? good.get("performedAt") : none, verifiedRtoMinutes: rto.present() ? rto : none }
+    // Trying again later and failing outranks an earlier success.
+    if last.text("outcome") == "failed" || (last.text("outcome") == "blocked" && (!verified || at(last) > at(good))) { return base.merge(Json { standing: "failed", daysUntilStale: none }) }
+    if !verified { return base.merge(Json { standing: "never", daysUntilStale: none }) }
+    left := floor((at(good) + validDays * 86400000 - now) / 86400000)
+    return base.merge(Json { standing: left >= 0 ? "verified" : "stale", daysUntilStale: left })
+}
+
+[cfg(test)]
+mod tests {
+    import { backupCoverage } from "./backups"
+    import { Item } from "./inventory"
+    import { dict } from "std/collections"
+    import { jsonValue } from "std/json"
+    import { assertEq } from "std/testing"
+
+    func thing(id: string, declared: Json, fields: Json) Item {
+        return Item { id, pluginId: "p", pluginName: "P", typeId: id, typeName: "Disk", declared, accountId: "a", accountName: "A", connected: true, name: id, externalId: "x/" + id, parentId: "", fields, outputs: Json {} }
+    }
+
+    [test]
+    func a_disk_is_as_safe_as_its_newest_backup() {
+        disk := Json { backupPolicy: Json { protectedBy: [] } }
+        snapshot := Json { backupRole: Json { sourceKey: "disk", sizeKey: "gb" } }
+        items := [thing("db", disk, Json {}), thing("bare", disk, Json {}), thing("snap", snapshot, Json { disk: "db", createdAt: "2026-01-01T00:00:00Z", gb: 5 }), thing("lost", snapshot, Json { disk: "gone", gb: "8 GB" })]
+        policy := Json { id: "p1", name: "Daily", enabled: true, maxRpoHours: 24, resourceTypeIds: ["db"], minRetentionDays: jsonValue(null) }
+        report := backupCoverage(items, [policy], dict<Json>(), 1767484800000)
+        assertEq(report.get("kindCounts").num("rpo-breach"), 1)
+        assertEq(report.get("kindCounts").num("unprotected"), 1)
+        assertEq(report.get("summary").num("orphanedGb"), 8)
+        assertEq(report.get("summary").num("worstRpoHours"), 72)
+        assertEq(report.rows("findings")[0].text("severity"), "high")
+        assertEq(report.rows("findings")[1].text("severity"), "medium")
+    }
+}

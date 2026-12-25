@@ -1,0 +1,174 @@
+import { jsonValue } from "std/json"
+import { split, trim, toLower } from "std/str"
+import { includes } from "std/collections"
+import { fieldBool, fieldString, tfStr, tfBool, tfRef, tfList } from "@infrawrench/ship-plugin-base"
+
+func localTypes() string[] {
+    return [
+        "alpine", "ansible", "bower", "cargo", "chef", "cocoapods", "composer",
+        "conan", "conda", "cran", "debian", "gems", "generic", "gitlfs", "go",
+        "gradle", "helm", "helmoci", "hex", "huggingfaceml", "ivy",
+        "machinelearning", "maven", "nix", "npm", "nuget", "oci", "opkg", "pub",
+        "puppet", "pypi", "rpm", "sbt", "swift", "vagrant"
+    ]
+}
+
+func remoteTypes() string[] {
+    return [
+        "alpine", "ansible", "bazel", "bower", "cargo", "chef", "cocoapods",
+        "composer", "conan", "conda", "cran", "debian", "docker", "gems",
+        "generic", "gitlfs", "go", "gradle", "helm", "helmoci", "hex", "ivy",
+        "maven", "nix", "npm", "nuget", "oci", "opkg", "p2", "pub", "puppet",
+        "pypi", "rpm", "sbt", "swift", "terraform", "vcs"
+    ]
+}
+
+func virtualTypes() string[] {
+    return [
+        "alpine", "ansible", "bower", "chef", "cocoapods", "composer", "conan",
+        "conda", "cran", "debian", "docker", "gems", "generic", "gitlfs", "go",
+        "gradle", "helm", "helmoci", "hex", "ivy", "maven", "nix", "npm",
+        "nuget", "oci", "p2", "pub", "puppet", "pypi", "rpm", "sbt", "swift",
+        "terraform"
+    ]
+}
+
+export func repositoryResourceType(rclass: string, packageType: string) string {
+    pkg := toLower(packageType)
+    if rclass == "local" {
+        if pkg == "docker" { return "artifactory_local_docker_v2_repository" }
+        return includes(localTypes(), pkg) ? "artifactory_local_" + pkg + "_repository" : ""
+    }
+    if rclass == "remote" {
+        return includes(remoteTypes(), pkg) ? "artifactory_remote_" + pkg + "_repository" : ""
+    }
+    if rclass == "virtual" {
+        return includes(virtualTypes(), pkg) ? "artifactory_virtual_" + pkg + "_repository" : ""
+    }
+    return ""
+}
+
+func csvList(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func mapJfrogTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if rtId == "jfrog-repository" {
+        keyField := fieldString(fields, "key")
+        key := keyField != "" ? keyField : resource.text("externalId")
+        rclass := fieldString(fields, "rclass")
+        tfType := repositoryResourceType(rclass, fieldString(fields, "packageType"))
+        if key == "" || tfType == "" { return jsonValue(null) }
+
+        var attributes = Json { key: tfStr(key) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        notes := fieldString(fields, "notes")
+        if notes != "" { attributes = attributes.set("notes", tfStr(notes)) }
+        incPat := fieldString(fields, "includesPattern")
+        if incPat != "" { attributes = attributes.set("includes_pattern", tfStr(incPat)) }
+        excPat := fieldString(fields, "excludesPattern")
+        if excPat != "" { attributes = attributes.set("excludes_pattern", tfStr(excPat)) }
+
+        if rclass == "remote" {
+            url := fieldString(fields, "remoteUrl")
+            if url == "" { return jsonValue(null) }
+            attributes = attributes.set("url", tfStr(url))
+        }
+        if rclass == "local" || rclass == "remote" {
+            if fields.get("xrayIndex").exists() && fields.get("xrayIndex").kind() != "null" {
+                attributes = attributes.set("xray_index", tfBool(fieldBool(fields, "xrayIndex")))
+            }
+        }
+        if rclass == "virtual" {
+            var memberNodes: Json[] = []
+            for m in csvList(fieldString(fields, "repositories")) {
+                memberNodes.push(tfStr(m))
+            }
+            attributes = attributes.set("repositories", tfList(memberNodes))
+            depRepo := fieldString(fields, "defaultDeploymentRepo")
+            if depRepo != "" {
+                attributes = attributes.set("default_deployment_repo", tfStr(depRepo))
+            }
+        }
+        return Json {
+            resource: Json {
+                "type": tfType,
+                name: key,
+                attributes,
+                importId: key
+            }
+        }
+    }
+
+    if rtId == "jfrog-user" {
+        uField := fieldString(fields, "username")
+        name := uField != "" ? uField : resource.text("externalId")
+        email := fieldString(fields, "email")
+        realm := fieldString(fields, "realm")
+        if name == "" || email == "" || (realm != "" && realm != "internal") {
+            return jsonValue(null)
+        }
+        var attributes = Json {
+            name: tfStr(name),
+            email: tfStr(email)
+        }
+        admin := fieldBool(fields, "admin")
+        attributes = attributes.set("admin", tfBool(admin))
+        if !admin {
+            attributes = attributes.set("disable_ui_access", tfBool(fieldBool(fields, "disableUiAccess")))
+        }
+        var groupNodes: Json[] = []
+        for g in csvList(fieldString(fields, "groups")) {
+            groupNodes.push(tfStr(g))
+        }
+        attributes = attributes.set("groups", tfList(groupNodes))
+        return Json {
+            resource: Json {
+                "type": "artifactory_user",
+                name,
+                attributes,
+                importId: name,
+                comments: [
+                    "The provider generates a password when none is set; set one with var.* if needed."
+                ]
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func jfrogTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "artifactory",
+            source: "jfrog/artifactory",
+            version: "~> 12.11"
+        },
+        providerConfig: Json {
+            url: tfRef("var.artifactory_url"),
+            access_token: tfRef("var.artifactory_access_token")
+        },
+        variables: [
+            Json {
+                name: "artifactory_url",
+                description: "Artifactory URL, e.g. https://acme.jfrog.io/artifactory"
+            },
+            Json {
+                name: "artifactory_access_token",
+                description: "JFrog access token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: ["jfrog-repository", "jfrog-user"]
+    }
+}

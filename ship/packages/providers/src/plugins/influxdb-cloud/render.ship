@@ -1,0 +1,313 @@
+import { readJson, jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { testPattern } from "std/regex"
+import { formatBytes, joinSubtitle, fieldString, fieldNumber } from "@infrawrench/ship-plugin-base"
+
+export func statusOf(raw: string) string {
+    s := toLower(raw)
+    if s == "" { return "unknown" }
+    if s == "active" || s == "success" || s == "ok" { return "healthy" }
+    if s == "inactive" || s == "canceled" { return "degraded" }
+    if testPattern("fail|error|crit", "", s) { return "error" }
+    return "info"
+}
+
+func introspectedTables(resource: Json) Json[] {
+    raw := resource.get("resolvedOutputs").text("__tables__")
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func kvNode(pairs: Json[]) Json {
+    var items: Json[] = []
+    for pair in pairs {
+        k := pair.text("key")
+        v := pair.get("value")
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        valText := v.kind() == "boolean" ? (v.asBool() ? "Yes" : "No") : v.asText()
+        items.push(Json { key: k, value: valText })
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvStr(k: string, val: string) Json {
+    return Json { key: k, value: val }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func actionNode(label: string, act: Json, variant: string) Json {
+    var out = Json { kind: "action", label, action: act }
+    if variant != "" { out = out.set("variant", jsonValue(variant)) }
+    return out
+}
+
+func refreshAction() Json {
+    return actionNode("Refresh", Json { type: "refresh-resource" }, "")
+}
+
+func toggleAction(resource: Json, what: string) Json {
+    if fieldString(resource.get("fields"), "status") == "inactive" {
+        return actionNode("Activate", Json {
+            type: "plugin-action",
+            actionId: "activate",
+            successMessage: what + " activated."
+        }, "")
+    }
+    return actionNode("Deactivate", Json {
+        type: "plugin-action",
+        actionId: "deactivate",
+        successMessage: what + " deactivated."
+    }, "")
+}
+
+func statusDot(resource: Json) Json {
+    s := fieldString(resource.get("fields"), "status")
+    var dot = Json {
+        kind: "status-dot",
+        status: s != "" ? statusOf(s) : "healthy"
+    }
+    if s != "" { dot = dot.set("label", jsonValue(s)) }
+    return dot
+}
+
+func renderTask(resource: Json) Json {
+    fields := resource.get("fields")
+    flux := resource.get("resolvedOutputs").text("__flux")
+    every := fieldString(fields, "every")
+    sched := every != "" ? "every " + every : fieldString(fields, "cron")
+    var sections: Json[] = [
+        sectionNode("Schedule", [
+            kvNode([
+                kvStr("Status", fieldString(fields, "status")),
+                kvStr("Every", every),
+                kvStr("Cron", fieldString(fields, "cron")),
+                kvStr("Offset", fieldString(fields, "offset")),
+                kvStr("Last run", fieldString(fields, "lastRunStatus")),
+                kvStr("Last error", fieldString(fields, "lastRunError")),
+                kvStr("Latest completed", fieldString(fields, "latestCompleted"))
+            ])
+        ])
+    ]
+    if flux != "" {
+        sections.push(sectionNode("Flux", [
+            Json { kind: "text", content: flux, variant: "mono", copyable: true }
+        ]))
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Task", sched]),
+        status: statusDot(resource),
+        sections,
+        headerActions: [
+            refreshAction(),
+            toggleAction(resource, "Task"),
+            actionNode("Run now", Json {
+                type: "plugin-action",
+                actionId: "run",
+                successMessage: "Run requested."
+            }, ""),
+            actionNode("Edit Flux", Json {
+                type: "prompt-nosql-command",
+                command: "set-flux",
+                title: "Edit the task's Flux",
+                description: "Replaces the task's script. The `option task = {…}` block sets its name and schedule unless Every or Cron are set on the task.",
+                fields: [
+                    Json {
+                        key: "flux",
+                        label: "Flux",
+                        kind: "code",
+                        codeLanguage: "plaintext",
+                        required: true,
+                        defaultValue: flux
+                    }
+                ],
+                submitLabel: "Save"
+            }, "")
+        ],
+        logs: Json { defaultTailLines: 100 }
+    }
+}
+
+func renderSimple(resource: Json, subtitle: string, fieldDefs: Json[], extraActions: Json[]) Json {
+    fields := resource.get("fields")
+    var pairs: Json[] = []
+    for def in fieldDefs {
+        pairs.push(kvStr(def.text("label"), fieldString(fields, def.text("key"))))
+    }
+    var actions: Json[] = [refreshAction()]
+    for act in extraActions {
+        actions.push(act)
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([subtitle, fieldString(fields, "region")]),
+        status: statusDot(resource),
+        sections: [sectionNode(subtitle, [kvNode(pairs)])],
+        headerActions: actions
+    }
+}
+
+func defItem(label: string, key: string) Json {
+    return Json { label, key }
+}
+
+export func renderInfluxDetail(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if typeId == "influx-org" {
+        return renderSimple(resource, "Organization", [
+            defItem("Organization ID", "orgId"),
+            defItem("Storage engine", "storageEngine"),
+            defItem("Buckets allowed", "maxBuckets"),
+            defItem("Longest retention (days)", "maxRetentionDays"),
+            defItem("Tasks allowed", "maxTasks"),
+            defItem("Checks allowed", "maxChecks"),
+            defItem("Write limit (KB/s)", "writeKBs"),
+            defItem("Read limit (KB/s)", "readKBs"),
+            defItem("Series cardinality limit", "cardinality")
+        ], [])
+    }
+
+    if typeId == "influx-bucket" {
+        bytesVal := fieldNumber(fields, "storageBytes")
+        daysVal := fieldNumber(fields, "retentionDays")
+        retentionText := daysVal.kind() == "number"
+            ? (daysVal.asNum() == 0 ? "Forever" : "" + daysVal.asNum() + " days")
+            : ""
+        storageText := bytesVal.kind() == "number" ? formatBytes(bytesVal.asNum()) : ""
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: joinSubtitle(["Bucket", fieldString(fields, "region")]),
+            status: Json { kind: "status-dot", status: "healthy" },
+            sections: [
+                sectionNode("Bucket", [
+                    kvNode([
+                        kvStr("Bucket ID", fieldString(fields, "bucketId")),
+                        kvStr("Retention", retentionText),
+                        kvStr("Schema", fieldString(fields, "schemaType")),
+                        kvStr("Storage", storageText),
+                        kvStr("Description", fieldString(fields, "description")),
+                        kvStr("Created", fieldString(fields, "createdAt"))
+                    ])
+                ]),
+                sectionNode("Querying", [
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Queries in the InfluxQL Editor tab run as InfluxQL against this bucket (SELECT … FROM measurement), or as Flux when the text contains a pipe (from(bucket: …) |> range(…))."
+                    }
+                ])
+            ],
+            headerActions: [refreshAction()],
+            sqlEditor: Json {
+                connectionStringOutputKey: "bucketId",
+                defaultQuery: "SHOW MEASUREMENTS",
+                tables: introspectedTables(resource),
+                queryLanguage: "InfluxQL",
+                tableQuery: "SELECT * FROM \"{table}\" LIMIT 100"
+            }
+        }
+    }
+
+    if typeId == "influx-token" {
+        return renderSimple(resource, "API token", [
+            defItem("Token ID", "tokenId"),
+            defItem("Status", "status"),
+            defItem("Permissions", "permissions"),
+            defItem("User", "user"),
+            defItem("Created", "createdAt")
+        ], [toggleAction(resource, "Token")])
+    }
+
+    if typeId == "influx-task" {
+        return renderTask(resource)
+    }
+
+    if typeId == "influx-check" {
+        return renderSimple(resource, "Check", [
+            defItem("Type", "kind"),
+            defItem("Status", "status"),
+            defItem("Every", "every"),
+            defItem("Last run", "lastRunStatus"),
+            defItem("Last error", "lastRunError"),
+            defItem("Description", "description")
+        ], [toggleAction(resource, "Check")])
+    }
+
+    if typeId == "influx-notification-rule" {
+        return renderSimple(resource, "Notification rule", [
+            defItem("Type", "kind"),
+            defItem("Status", "status"),
+            defItem("Every", "every"),
+            defItem("Endpoint", "endpointId"),
+            defItem("Description", "description")
+        ], [toggleAction(resource, "Notification rule")])
+    }
+
+    if typeId == "influx-notification-endpoint" {
+        return renderSimple(resource, "Notification endpoint", [
+            defItem("Type", "kind"),
+            defItem("Status", "status"),
+            defItem("URL", "url"),
+            defItem("Description", "description")
+        ], [toggleAction(resource, "Endpoint")])
+    }
+
+    if typeId == "influx-dashboard" {
+        return renderSimple(resource, "Dashboard", [
+            defItem("Cells", "cells"),
+            defItem("Description", "description"),
+            defItem("Updated", "updatedAt")
+        ], [])
+    }
+
+    if typeId == "influx-telegraf" {
+        return renderSimple(resource, "Telegraf configuration", [
+            defItem("Buckets", "buckets"),
+            defItem("Description", "description")
+        ], [])
+    }
+
+    if typeId == "influx-dedicated-database" {
+        return renderSimple(resource, "Dedicated database", [
+            defItem("Cluster", "clusterId"),
+            defItem("Retention (days)", "retentionDays"),
+            defItem("Max tables", "maxTables"),
+            defItem("Max columns per table", "maxColumnsPerTable"),
+            defItem("Partition template", "partitionTemplate")
+        ], [])
+    }
+
+    if typeId == "influx-dedicated-token" {
+        return renderSimple(resource, "Dedicated database token", [
+            defItem("Token ID", "tokenId"),
+            defItem("Permissions", "permissions"),
+            defItem("Created", "createdAt"),
+            defItem("Expires", "expiresAt")
+        ], [])
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        sections: [sectionNode("Details", [kvNode([])])]
+    }
+}
+
+export func renderInfluxSidebar(resource: Json) Json {
+    s := fieldString(resource.get("fields"), "status")
+    label := resource.text("displayName") != "" ? resource.text("displayName") : resource.text("id")
+    return Json {
+        id: resource.text("id"),
+        label,
+        status: Json {
+            kind: "status-dot",
+            status: s != "" ? statusOf(s) : "healthy"
+        }
+    }
+}

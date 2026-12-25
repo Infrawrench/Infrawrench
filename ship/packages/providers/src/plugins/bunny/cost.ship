@@ -1,0 +1,152 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { abs, round, finite } from "std/math"
+import { startsWith, substring, len, contains } from "std/str"
+import { dict } from "std/collections"
+
+func trafficRegion(part: string) string {
+    if part == "EUTraffic" { return "EU" }
+    if part == "USTraffic" { return "US" }
+    if part == "ASIATraffic" { return "ASIA" }
+    if part == "AFTraffic" { return "AF" }
+    if part == "SATraffic" { return "SA" }
+    return ""
+}
+
+func productLabel(part: string) string {
+    if part == "Storage" { return "Edge Storage" }
+    if part == "DNS" { return "DNS" }
+    if part == "Optimizer" { return "Optimizer" }
+    if part == "Transcribe" { return "Stream transcribing" }
+    if part == "PremiumEncoding" { return "Stream premium encoding" }
+    if part == "ExtraPullZones" { return "Extra pull zones" }
+    if part == "ExtraStorageZones" { return "Extra storage zones" }
+    if part == "ExtraDnsZones" { return "Extra DNS zones" }
+    if part == "ExtraVideoLibraries" { return "Extra video libraries" }
+    if part == "Scripting" { return "Edge Scripting" }
+    if part == "ScriptingRequests" { return "Edge Scripting requests" }
+    if part == "ScriptingCpu" { return "Edge Scripting CPU" }
+    if part == "Drm" { return "Stream DRM" }
+    if part == "MagicContainers" { return "Magic Containers" }
+    if part == "Shield" { return "Bunny Shield" }
+    if part == "WebSockets" { return "WebSockets" }
+    if part == "DB" { return "Bunny Database" }
+    if part == "LoadBalancer" { return "Load balancer" }
+    if part == "AiGateway" { return "AI Gateway" }
+    if part == "Taxes" { return "Taxes" }
+    var out = ""
+    n := len(part)
+    var i = 0
+    for i < n {
+        ch := substring(part, i, i + 1)
+        if i > 0 {
+            prev := substring(part, i - 1, i)
+            if contains("abcdefghijklmnopqrstuvwxyz", prev) && contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch) {
+                out = out + " "
+            }
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+func round6(n: number) number {
+    return round(n * 1000000) / 1000000
+}
+
+export func monthStartMs(ms: number) string {
+    iso := isoFromMillis(ms)
+    if len(iso) < 7 { return "" }
+    return substring(iso, 0, 7) + "-01"
+}
+
+export func billingCostRows(billing: Json, nowMs: number) Json[] {
+    effectiveNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    current := monthStartMs(effectiveNow)
+    var rows: Json[] = []
+    prefix := "MonthlyCharges"
+    prefixLen := len(prefix)
+
+    if billing.kind() == "object" {
+        for key in billing.keys() {
+            if !startsWith(key, prefix) { continue }
+            rawVal := billing.get(key)
+            if rawVal.kind() != "number" { continue }
+            amt := rawVal.asNum()
+            if !finite(amt) || amt == 0 { continue }
+            part := substring(key, prefixLen, len(key))
+            region := trafficRegion(part)
+            var row = Json {
+                date: current,
+                currency: "USD",
+                amount: round6(amt),
+                service: region != "" ? "CDN traffic" : productLabel(part)
+            }
+            if region != "" { row = row.set("region", jsonValue(region)) }
+            if part == "Taxes" { row = row.set("chargeType", jsonValue("tax")) }
+            rows.push(row)
+        }
+    }
+
+    monthTotals := dict<number>()
+    var monthOrder: string[] = []
+    for rec in billing.rows("BillingRecords") {
+        if rec.num("Type") != 3 { continue }
+        stamp := isoMillis(rec.text("Timestamp"))
+        if !finite(stamp) { continue }
+        month := monthStartMs(stamp - 86400000)
+        if month == "" || month >= current { continue }
+        amount := abs(rec.num("Amount"))
+        if !monthTotals.has(month) {
+            monthOrder.push(month)
+            monthTotals.put(month, round6(amount))
+        } else {
+            monthTotals.put(month, round6(monthTotals.getOr(month, 0) + amount))
+        }
+    }
+    for month in monthOrder {
+        rows.push(Json {
+            date: month,
+            currency: "USD",
+            amount: monthTotals.getOr(month, 0),
+            service: "All products"
+        })
+    }
+    return rows
+}
+
+export func creditBalances(billing: Json) Json[] {
+    var out: Json[] = []
+    if billing.kind() != "object" { return out }
+    if billing.get("Balance").kind() == "number" {
+        out.push(Json {
+            key: "balance",
+            label: "Prepaid balance",
+            remaining: round6(billing.num("Balance")),
+            currency: "USD"
+        })
+    }
+    if billing.get("CouponBalance").kind() == "number" && billing.num("CouponBalance") > 0 {
+        out.push(Json {
+            key: "coupon",
+            label: "Coupon balance",
+            remaining: round6(billing.num("CouponBalance")),
+            currency: "USD"
+        })
+    }
+    return out
+}
+
+export func chargesBreakdown(billing: Json, nowMs: number) Json {
+    var out = Json {}
+    for row in billingCostRows(billing, nowMs) {
+        svc := row.text("service")
+        if svc == "All products" { continue }
+        reg := row.text("region")
+        key := reg != "" ? svc + " (" + reg + ")" : (svc != "" ? svc : "Other")
+        prev := out.get(key).kind() == "number" ? out.num(key) : 0
+        out = out.set(key, jsonValue(round6(prev + row.num("amount"))))
+    }
+    return out
+}

@@ -1,0 +1,394 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, join, len, substring, startsWith, endsWith
+} from "std/str"
+import { min } from "std/math"
+import { sleep } from "std/time"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { includes } from "std/collections"
+import { listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { typedSignedS3Fetch } from "@infrawrench/ship-plugin-base/typed_sigv4"
+import { parseXml } from "./xml"
+import { awsErrorCode, classifyAwsFailure, makeAwsError, makeInterruptedError } from "./errors"
+
+export const MAX_LIST_PAGES = 1000
+export const MAX_LIST_ITEMS = 100000
+
+const AWS_JSON_1_0_SERVICES = ["apprunner", "dynamodb", "sqs", "states"]
+const THROTTLE_RETRY_MS = [250, 1000]
+
+export func credsFor(creds: Json, region: string) Json {
+    if region == "" { return creds }
+    return creds.set("region", jsonValue(region))
+}
+
+export func makeId(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+export func awsEndpoint(service: string, region: string) Json {
+    effRegion := region != "" ? region : "us-east-1"
+    if service == "iam" || service == "route53" || service == "cloudfront" {
+        return Json {
+            host: service + ".amazonaws.com",
+            signingName: service,
+            signingRegion: "us-east-1"
+        }
+    }
+    if service == "neptune" || service == "docdb" {
+        return Json {
+            host: "rds." + effRegion + ".amazonaws.com",
+            signingName: "rds",
+            signingRegion: effRegion
+        }
+    }
+    if service == "ecr" {
+        return Json {
+            host: "api.ecr." + effRegion + ".amazonaws.com",
+            signingName: "ecr",
+            signingRegion: effRegion
+        }
+    }
+    if service == "sagemaker" {
+        return Json {
+            host: "api.sagemaker." + effRegion + ".amazonaws.com",
+            signingName: "sagemaker",
+            signingRegion: effRegion
+        }
+    }
+    if service == "ce" {
+        return Json {
+            host: "ce.us-east-1.amazonaws.com",
+            signingName: "ce",
+            signingRegion: "us-east-1"
+        }
+    }
+    if service == "pricing" {
+        return Json {
+            host: "api.pricing.us-east-1.amazonaws.com",
+            signingName: "pricing",
+            signingRegion: "us-east-1"
+        }
+    }
+    if service == "savingsplans" {
+        return Json {
+            host: "savingsplans.amazonaws.com",
+            signingName: "savingsplans",
+            signingRegion: "us-east-1"
+        }
+    }
+    if service == "organizations" {
+        return Json {
+            host: "organizations.us-east-1.amazonaws.com",
+            signingName: "organizations",
+            signingRegion: "us-east-1"
+        }
+    }
+    if service == "inspector2" {
+        host := startsWith(effRegion, "cn-") ? "inspector2." + effRegion + ".amazonaws.com.cn" : "inspector2." + effRegion + ".amazonaws.com"
+        return Json { host, signingName: "inspector2", signingRegion: effRegion }
+    }
+    if service == "bedrock-runtime" {
+        return Json {
+            host: "bedrock-runtime." + effRegion + ".amazonaws.com",
+            signingName: "bedrock",
+            signingRegion: effRegion
+        }
+    }
+    if service == "sts" {
+        host := effRegion == "us-east-1" ? "sts.amazonaws.com" : "sts." + effRegion + ".amazonaws.com"
+        return Json { host, signingName: "sts", signingRegion: effRegion }
+    }
+    return Json {
+        host: service + "." + effRegion + ".amazonaws.com",
+        signingName: service,
+        signingRegion: effRegion
+    }
+}
+
+export func hostForService(creds: Json, service: string) string {
+    ep := awsEndpoint(service, creds.text("region"))
+    return ep.text("host")
+}
+
+export func encodeFormParams(params: Json) string {
+    if params.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in params.keys() {
+        v := params.get(k)
+        if !v.exists() || !v.present() { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(v.asText()))
+    }
+    return join(parts, "&")
+}
+
+export func queryString(params: Json) string {
+    if params.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in params.keys() {
+        v := params.get(k)
+        if !v.exists() || !v.present() { continue }
+        txt := v.asText()
+        if txt == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(txt))
+    }
+    return parts.length > 0 ? "?" + join(parts, "&") : ""
+}
+
+func buildFailure(service: string, method: string, url: string, status: number, headers: Json, bodyText: string, rawErr: string) Json {
+    parsedUrl := resolveUrl(url, "")
+    path := parsedUrl.present() ? parsedUrl.text("path") : "/"
+    detail := trim(bodyText)
+    if detail == "" { detail = rawErr }
+    code := awsErrorCode(headers, bodyText)
+    snippet := detail != "" ? ": " + substring(detail, 0, min(len(detail), 400)) : ""
+    msg := "AWS " + service + " " + method + " " + path + " failed: " + status + snippet
+    errObj := makeAwsError(status, code, msg)
+    if classifyAwsFailure(errObj) == "throttled" {
+        return makeAwsError(status, code, msg + " (AWS rate limit)")
+    }
+    return errObj
+}
+
+// Low-level SigV4-signed HTTP call with throttle retry and optional binary response.
+// opts: { method, url, headers?, body?, bodyBase64?, service, binary?, region? }
+export func fetchSigned(creds: Json, http: HttpHostServices, opts: Json) Json {
+    method := opts.text("method") != "" ? opts.text("method") : "GET"
+    url := opts.text("url")
+    service := opts.text("service") != "" ? opts.text("service") : "ec2"
+    region := opts.text("region") != "" ? opts.text("region") : (creds.text("region") != "" ? creds.text("region") : "us-east-1")
+    headers := opts.get("headers").kind() == "object" ? opts.get("headers") : Json {}
+
+    var signOpts = Json {
+        accessKey: creds.text("accessKeyId"),
+        secretKey: creds.text("secretAccessKey"),
+        region,
+        service,
+        method,
+        url,
+        headers
+    }
+    sessionToken := creds.text("sessionToken")
+    if sessionToken != "" {
+        signOpts = signOpts.set("sessionToken", jsonValue(sessionToken))
+    }
+    if opts.get("bodyBase64").kind() == "string" {
+        signOpts = signOpts.set("bodyBase64", opts.get("bodyBase64"))
+    } else if opts.get("body").kind() == "string" {
+        signOpts = signOpts.set("body", opts.get("body"))
+    }
+    if opts.flag("binary") {
+        signOpts = signOpts.set("binaryResponse", jsonValue(true))
+    }
+
+    var attemptIdx = 0
+    for attemptIdx <= THROTTLE_RETRY_MS.length {
+        res := typedSignedS3Fetch(signOpts, http)
+        if res.flag("ok") {
+            return Json {
+                ok: true,
+                status: res.num("status"),
+                headers: res.get("headers"),
+                bodyText: res.text("bodyText"),
+                bodyBase64: res.text("bodyBase64")
+            }
+        }
+        errObj := buildFailure(service, method, url, res.num("status"), res.get("headers"), res.text("bodyText"), res.text("error"))
+        if classifyAwsFailure(errObj) != "throttled" || attemptIdx >= THROTTLE_RETRY_MS.length {
+            return errObj
+        }
+        sleep(THROTTLE_RETRY_MS[attemptIdx])
+        attemptIdx = attemptIdx + 1
+    }
+    return makeAwsError(0, "", "AWS " + service + " request failed")
+}
+
+// EC2 Query API: XML over GET with ?Action=...&Version=2016-11-15
+export func ec2Call(creds: Json, http: HttpHostServices, action: string, params: Json) Json {
+    ep := awsEndpoint("ec2", creds.text("region"))
+    var q = Json { Action: action, Version: "2016-11-15" }
+    if params.kind() == "object" {
+        for k in params.keys() {
+            q = q.set(k, params.get(k))
+        }
+    }
+    url := "https://" + ep.text("host") + "/?" + encodeFormParams(q)
+    res := fetchSigned(creds, http, Json {
+        method: "GET",
+        url,
+        headers: Json { Host: ep.text("host") },
+        service: ep.text("signingName"),
+        region: ep.text("signingRegion")
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, data: parseXml(res.text("bodyText")), status: res.num("status") }
+}
+
+// Query XML GET API for non-EC2 services (ELBv2, AutoScaling, Redshift, RDS, IAM, ...)
+export func ec2QueryCall(creds: Json, http: HttpHostServices, service: string, action: string, version: string, params: Json) Json {
+    ep := awsEndpoint(service, creds.text("region"))
+    var q = Json { Action: action, Version: version }
+    if params.kind() == "object" {
+        for k in params.keys() {
+            q = q.set(k, params.get(k))
+        }
+    }
+    url := "https://" + ep.text("host") + "/?" + encodeFormParams(q)
+    res := fetchSigned(creds, http, Json {
+        method: "GET",
+        url,
+        headers: Json { Host: ep.text("host") },
+        service: ep.text("signingName"),
+        region: ep.text("signingRegion")
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, data: parseXml(res.text("bodyText")), status: res.num("status") }
+}
+
+// Query API POST for mutations (RDS, IAM, ELBv2, STS, CloudWatch, ...)
+export func queryPostCall(creds: Json, http: HttpHostServices, service: string, action: string, version: string, params: Json) Json {
+    ep := awsEndpoint(service, creds.text("region"))
+    var q = Json { Action: action, Version: version }
+    if params.kind() == "object" {
+        for k in params.keys() {
+            q = q.set(k, params.get(k))
+        }
+    }
+    url := "https://" + ep.text("host") + "/"
+    res := fetchSigned(creds, http, Json {
+        method: "POST",
+        url,
+        headers: Json {
+            Host: ep.text("host"),
+            "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: encodeFormParams(q),
+        service: ep.text("signingName"),
+        region: ep.text("signingRegion")
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, data: parseXml(res.text("bodyText")), status: res.num("status") }
+}
+
+// JSON-RPC over POST with X-Amz-Target (DynamoDB, ECS, Logs, CE, Pricing, ...)
+export func jsonCall(creds: Json, http: HttpHostServices, service: string, target: string, body: Json) Json {
+    ep := awsEndpoint(service, creds.text("region"))
+    url := "https://" + ep.text("host") + "/"
+    bodyStr := body.exists() ? body.encode() : "{}"
+    ct := includes(AWS_JSON_1_0_SERVICES, service) ? "application/x-amz-json-1.0" : "application/x-amz-json-1.1"
+    res := fetchSigned(creds, http, Json {
+        method: "POST",
+        url,
+        headers: Json {
+            Host: ep.text("host"),
+            "Content-Type": ct,
+            "X-Amz-Target": target
+        },
+        body: bodyStr,
+        service: ep.text("signingName"),
+        region: ep.text("signingRegion")
+    })
+    if !res.flag("ok") { return res }
+    txt := trim(res.text("bodyText"))
+    parsed := txt != "" ? readJson(txt) : Json {}
+    return Json { ok: true, data: parsed.exists() ? parsed : Json {}, status: res.num("status") }
+}
+
+// REST JSON call (GET, POST, PUT, PATCH, DELETE)
+export func restJsonCall(creds: Json, http: HttpHostServices, service: string, path: string, body: Json, method: string) Json {
+    ep := awsEndpoint(service, creds.text("region"))
+    effMethod := method != "" ? method : "POST"
+    url := "https://" + ep.text("host") + path
+    hasBody := effMethod == "POST" || effMethod == "PUT" || effMethod == "PATCH"
+    var headers = Json { Host: ep.text("host") }
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+    var reqOpts = Json {
+        method: effMethod,
+        url,
+        headers,
+        service: ep.text("signingName"),
+        region: ep.text("signingRegion")
+    }
+    if hasBody {
+        reqOpts = reqOpts.set("body", jsonValue(body.exists() ? body.encode() : "{}"))
+    }
+    res := fetchSigned(creds, http, reqOpts)
+    if !res.flag("ok") { return res }
+    txt := trim(res.text("bodyText"))
+    parsed := txt != "" ? readJson(txt) : Json {}
+    return Json { ok: true, data: parsed.exists() ? parsed : Json {}, status: res.num("status") }
+}
+
+// REST-JSON GET (Lambda, EKS, EFS, API Gateway, ...)
+export func jsonGetCall(creds: Json, http: HttpHostServices, service: string, path: string) Json {
+    return restJsonCall(creds, http, service, path, Json {}, "GET")
+}
+
+// REST-XML GET (S3 ListBuckets, Route53, CloudFront, ...)
+export func xmlGetCall(creds: Json, http: HttpHostServices, service: string, path: string) Json {
+    ep := awsEndpoint(service, creds.text("region"))
+    effPath := path != "" ? path : "/"
+    url := "https://" + ep.text("host") + effPath
+    res := fetchSigned(creds, http, Json {
+        method: "GET",
+        url,
+        headers: Json { Host: ep.text("host") },
+        service: ep.text("signingName"),
+        region: ep.text("signingRegion")
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, data: parseXml(res.text("bodyText")), status: res.num("status"), headers: res.get("headers") }
+}
+
+// Paginated page collector matching paginate.ts.
+// fetchPage(token: string) -> Json { ok, items: Json[], next: string, ...error }
+export func collectPages(path: string, fetchPage: (token: string) => Json) Json {
+    var items: Json[] = []
+    var token = ""
+    var page = 0
+    for page < MAX_LIST_PAGES {
+        res := fetchPage(token)
+        if !res.flag("ok") {
+            return page == 0 ? res : makeInterruptedError(res)
+        }
+        for row in res.rows("items") {
+            items.push(row)
+        }
+        next := res.text("next")
+        if next == "" || next == token {
+            return Json { ok: true, items: jsonValue(items) }
+        }
+        if items.length >= MAX_LIST_ITEMS {
+            errJs := listTruncatedError("AWS", path, items.length, 0, MAX_LIST_ITEMS)
+            return Json {
+                ok: false,
+                status: 0,
+                code: "ListTruncated",
+                error: errJs.errorMessage() != "" ? errJs.errorMessage() : "AWS list truncated at " + MAX_LIST_ITEMS + " items",
+                incompleteList: true
+            }
+        }
+        token = next
+        page = page + 1
+    }
+    errJs := listTruncatedError("AWS", path, items.length, MAX_LIST_PAGES, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        code: "ListTruncated",
+        error: errJs.errorMessage() != "" ? errJs.errorMessage() : "AWS list truncated at " + MAX_LIST_PAGES + " pages",
+        incompleteList: true
+    }
+}
+
+export func withTokenParam(params: Json, name: string, token: string) Json {
+    if token == "" { return params }
+    return params.set(name, jsonValue(token))
+}
+
+export func stripTrailingSlash(s: string) string {
+    return endsWith(s, "/") ? substring(s, 0, len(s) - 1) : s
+}

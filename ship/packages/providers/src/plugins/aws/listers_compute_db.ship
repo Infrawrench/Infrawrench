@@ -1,0 +1,999 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, toLower
+} from "std/str"
+import { finite } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { dict, includes } from "std/collections"
+import { ensureArray, xmlList } from "./xml"
+import { classifyAwsFailure, isRowUnreadable, reportTypeUnread, listOk } from "./errors"
+import {
+    makeId, ec2QueryCall, jsonCall, restJsonCall, jsonGetCall,
+    collectPages, withTokenParam, queryString
+} from "./transport"
+import {
+    nowIso, regionOf, toStr, strOf, numOf, boolOf,
+    joinIds, joinJsonIds, rdsSecurityGroupIds
+} from "./listers_core"
+
+// =============================================================================
+// Compute listers (from resource-listers-extended/compute.ts)
+// =============================================================================
+
+export func listAutoScalingGroups(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("DescribeAutoScalingGroups", (nextToken: string) => {
+        params := withTokenParam(Json { MaxRecords: "100" }, "NextToken", nextToken)
+        res := ec2QueryCall(creds, http, "autoscaling", "DescribeAutoScalingGroups", "2011-01-01", params)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        result := data.get("DescribeAutoScalingGroupsResult").exists() ? data.get("DescribeAutoScalingGroupsResult") : data
+        return Json {
+            ok: true,
+            items: jsonValue(xmlList(result, "AutoScalingGroups", "member")),
+            next: strOf(result, "NextToken")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for asg in listRes.rows("items") {
+        name := strOf(asg, "AutoScalingGroupName")
+        var azList: string[] = []
+        for az in xmlList(asg, "AvailabilityZones", "member") {
+            azText := toStr(az)
+            if azText != "" { azList.push(azText) }
+        }
+        instances := xmlList(asg, "Instances", "member")
+        launchTemplate := asg.get("LaunchTemplate")
+        ltStr := launchTemplate.kind() == "object" ? strOf(launchTemplate, "LaunchTemplateName") + "@" + strOf(launchTemplate, "Version") : ""
+        subnetIds := joinIds(split(strOf(asg, "VPCZoneIdentifier"), ","))
+        targetGroupArns := joinJsonIds(xmlList(asg, "TargetGroupARNs", "member"))
+        createdTime := strOf(asg, "CreatedTime")
+
+        results.push(Json {
+            id: makeId(accountId, "auto-scaling-group", name),
+            pluginId: "aws",
+            resourceTypeId: "auto-scaling-group",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                minSize: numOf(asg, "MinSize", 0),
+                maxSize: numOf(asg, "MaxSize", 0),
+                desiredCapacity: numOf(asg, "DesiredCapacity", 0),
+                status: strOf(asg, "Status"),
+                healthCheckType: strOf(asg, "HealthCheckType"),
+                availabilityZones: join(azList, ", "),
+                launchTemplate: ltStr,
+                instanceCount: instances.length,
+                subnetIds,
+                targetGroupArns
+            },
+            resolvedOutputs: Json {
+                autoScalingGroupArn: strOf(asg, "AutoScalingGroupARN")
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: createdTime != "" ? createdTime : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listAppRunnerServices(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("AppRunner.ListServices", (nextToken: string) => {
+        body := withTokenParam(Json { MaxResults: 20 }, "NextToken", nextToken)
+        res := jsonCall(creds, http, "apprunner", "AppRunner.ListServices", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(data.rows("ServiceSummaryList")),
+            next: strOf(data, "NextToken")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for svc in listRes.rows("items") {
+        serviceName := strOf(svc, "ServiceName")
+        createdAtVal := strOf(svc, "CreatedAt")
+
+        results.push(Json {
+            id: makeId(accountId, "apprunner-service", serviceName),
+            pluginId: "aws",
+            resourceTypeId: "apprunner-service",
+            accountId,
+            displayName: serviceName,
+            fields: Json {
+                serviceName,
+                region,
+                status: strOf(svc, "Status"),
+                serviceId: strOf(svc, "ServiceId"),
+                sourceType: "",
+                cpu: "",
+                memory: ""
+            },
+            resolvedOutputs: Json {
+                serviceUrl: strOf(svc, "ServiceUrl"),
+                serviceArn: strOf(svc, "ServiceArn")
+            },
+            secretStates: [],
+            externalId: serviceName,
+            createdAt: createdAtVal != "" ? createdAtVal : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listBatchJobQueues(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("/v1/describejobqueues", (nextToken: string) => {
+        body := withTokenParam(Json { maxResults: 100 }, "nextToken", nextToken)
+        res := restJsonCall(creds, http, "batch", "/v1/describejobqueues", body, "POST")
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(data.rows("jobQueues")),
+            next: strOf(data, "nextToken")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for q in listRes.rows("items") {
+        name := strOf(q, "jobQueueName")
+
+        results.push(Json {
+            id: makeId(accountId, "batch-job-queue", name),
+            pluginId: "aws",
+            resourceTypeId: "batch-job-queue",
+            accountId,
+            displayName: name,
+            fields: Json {
+                jobQueueName: name,
+                region,
+                state: strOf(q, "state"),
+                status: strOf(q, "status"),
+                priority: numOf(q, "priority", 0),
+                schedulingPolicyArn: strOf(q, "schedulingPolicyArn")
+            },
+            resolvedOutputs: Json {
+                jobQueueArn: strOf(q, "jobQueueArn")
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listSageMakerEndpoints(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("SageMaker.ListEndpoints", (nextToken: string) => {
+        body := withTokenParam(Json { MaxResults: 100 }, "NextToken", nextToken)
+        res := jsonCall(creds, http, "sagemaker", "SageMaker.ListEndpoints", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(data.rows("Endpoints")),
+            next: strOf(data, "NextToken")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for ep in listRes.rows("items") {
+        name := strOf(ep, "EndpointName")
+        creationTime := strOf(ep, "CreationTime")
+
+        results.push(Json {
+            id: makeId(accountId, "sagemaker-endpoint", name),
+            pluginId: "aws",
+            resourceTypeId: "sagemaker-endpoint",
+            accountId,
+            displayName: name,
+            fields: Json {
+                endpointName: name,
+                region,
+                status: strOf(ep, "EndpointStatus"),
+                endpointConfigName: strOf(ep, "EndpointConfigName"),
+                creationTime,
+                lastModifiedTime: strOf(ep, "LastModifiedTime")
+            },
+            resolvedOutputs: Json {
+                endpointArn: strOf(ep, "EndpointArn")
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: creationTime != "" ? creationTime : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+// arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-... -> model id.
+export func foundationModelIdFromArn(arn: string) string {
+    marker := "foundation-model/"
+    idx := indexOf(arn, marker)
+    return idx >= 0 ? substring(arn, idx + len(marker), len(arn)) : ""
+}
+
+func parseFoundationModel(m: Json) Json {
+    var outputModalities: string[] = []
+    for item in m.rows("outputModalities") {
+        outputModalities.push(toStr(item))
+    }
+    var inferenceTypes: string[] = []
+    for item in m.rows("inferenceTypesSupported") {
+        inferenceTypes.push(toStr(item))
+    }
+    modelId := strOf(m, "modelId")
+    modelName := strOf(m, "modelName")
+    lifecycleStatus := strOf(m.get("modelLifecycle"), "status")
+    return Json {
+        modelId,
+        modelName: modelName != "" ? modelName : modelId,
+        providerName: strOf(m, "providerName"),
+        arn: strOf(m, "modelArn"),
+        text: includes(outputModalities, "TEXT"),
+        onDemand: includes(inferenceTypes, "ON_DEMAND"),
+        streaming: boolOf(m, "responseStreamingSupported"),
+        lifecycle: lifecycleStatus != "" ? lifecycleStatus : "ACTIVE"
+    }
+}
+
+func makeBedrockResource(
+    accountId: string,
+    region: string,
+    nowTs: string,
+    modelId: string,
+    displayName: string,
+    extraFields: Json,
+    arn: string
+) Json {
+    baseFields := Json {
+        modelId,
+        region,
+        status: "active"
+    }
+    fields := extraFields.merge(baseFields)
+    return Json {
+        id: makeId(accountId, "bedrock-model", modelId),
+        pluginId: "aws",
+        resourceTypeId: "bedrock-model",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json { arn },
+        secretStates: [],
+        externalId: modelId,
+        createdAt: nowTs,
+        updatedAt: nowTs
+    }
+}
+
+export func listBedrockModels(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    fmRes := jsonGetCall(creds, http, "bedrock", "/foundation-models")
+    if !fmRes.flag("ok") { return fmRes }
+
+    nowTs := nowIso()
+    byId := dict<Json>()
+    var results: Json[] = []
+    for raw in fmRes.get("data").rows("modelSummaries") {
+        parsed := parseFoundationModel(raw)
+        modelId := parsed.text("modelId")
+        byId.put(modelId, parsed)
+        if parsed.flag("text") && parsed.flag("onDemand") {
+            results.push(makeBedrockResource(
+                accountId,
+                region,
+                nowTs,
+                modelId,
+                parsed.text("modelName"),
+                Json {
+                    modelName: parsed.text("modelName"),
+                    providerName: parsed.text("providerName"),
+                    kind: "foundation-model",
+                    lifecycleStatus: parsed.text("lifecycle"),
+                    sourceModels: "",
+                    streamingSupported: parsed.flag("streaming")
+                },
+                parsed.text("arn")
+            ))
+        }
+    }
+
+    profilesRes := collectPages("/inference-profiles in " + region, (nextToken: string) => {
+        path := "/inference-profiles" + queryString(Json { maxResults: "1000", nextToken })
+        res := jsonGetCall(creds, http, "bedrock", path)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(data.rows("inferenceProfileSummaries")),
+            next: strOf(data, "nextToken")
+        }
+    })
+    if !profilesRes.flag("ok") {
+        if !isRowUnreadable(profilesRes) { return profilesRes }
+        return listOk(results)
+    }
+
+    for p in profilesRes.rows("items") {
+        pStatus := strOf(p, "status")
+        if pStatus != "" && pStatus != "ACTIVE" { continue }
+        isApplication := strOf(p, "type") == "APPLICATION"
+        profileArn := strOf(p, "inferenceProfileArn")
+        profileId := isApplication ? profileArn : strOf(p, "inferenceProfileId")
+        if profileId == "" { continue }
+
+        seenSrc := dict<bool>()
+        var sourceIds: string[] = []
+        for m in p.rows("models") {
+            sid := foundationModelIdFromArn(strOf(m, "modelArn"))
+            if sid != "" && !seenSrc.has(sid) {
+                seenSrc.put(sid, true)
+                sourceIds.push(sid)
+            }
+        }
+
+        var sources: Json[] = []
+        var anyText = false
+        var anyLegacy = false
+        var allStreaming = true
+        for sid in sourceIds {
+            if byId.has(sid) {
+                src := byId.getOr(sid, Json {})
+                sources.push(src)
+                if src.flag("text") { anyText = true }
+                if src.text("lifecycle") == "LEGACY" { anyLegacy = true }
+                if !src.flag("streaming") { allStreaming = false }
+            }
+        }
+        if !anyText || sources.length == 0 { continue }
+
+        first := sources[0]
+        profileName := strOf(p, "inferenceProfileName")
+        name := profileName != "" ? profileName : profileId
+        results.push(makeBedrockResource(
+            accountId,
+            region,
+            nowTs,
+            profileId,
+            name,
+            Json {
+                modelName: name,
+                providerName: first.text("providerName"),
+                kind: isApplication ? "application-inference-profile" : "inference-profile",
+                lifecycleStatus: anyLegacy ? "LEGACY" : "ACTIVE",
+                sourceModels: join(sourceIds, ", "),
+                streamingSupported: allStreaming
+            },
+            profileArn
+        ))
+    }
+
+    return listOk(results)
+}
+
+// =============================================================================
+// Database listers (from resource-listers-extended/database.ts)
+// =============================================================================
+
+func describeDBClusters(creds: Json, http: HttpHostServices, service: string, extraParams: Json) Json {
+    return collectPages(service + ".DescribeDBClusters", (marker: string) => {
+        var params = Json { MaxRecords: "100" }
+        if extraParams.kind() == "object" {
+            for k in extraParams.keys() {
+                params = params.set(k, extraParams.get(k))
+            }
+        }
+        params = withTokenParam(params, "Marker", marker)
+        res := ec2QueryCall(creds, http, service, "DescribeDBClusters", "2014-10-31", params)
+        if !res.flag("ok") { return res }
+        result := res.get("data").get("DescribeDBClustersResult")
+        return Json {
+            ok: true,
+            items: jsonValue(xmlList(result, "DBClusters", "DBCluster")),
+            next: strOf(result, "Marker")
+        }
+    })
+}
+
+// Normalized instance units per hour for an OpenSearch domain's data nodes
+// (e.g. r6g.large.search x 3 -> 12), or 0 when the size can't be read.
+func openSearchNormalizedUnits(instanceType: string, count: number) number {
+    if count <= 0 { return 0 }
+    matches := findMatches("^[a-z0-9-]+\\.([a-z0-9]+)\\.(search|elasticsearch)$", "i", trim(instanceType)).list()
+    if matches.length == 0 || matches[0].list().length < 2 { return 0 }
+    size := toLower(matches[0].list()[1].asText())
+    var factor = 0
+    if size == "nano" {
+        factor = 0.25
+    } else if size == "micro" {
+        factor = 0.5
+    } else if size == "small" {
+        factor = 1
+    } else if size == "medium" {
+        factor = 2
+    } else if size == "large" {
+        factor = 4
+    } else if size == "xlarge" {
+        factor = 8
+    } else {
+        mult := findMatches("^(\\d+)xlarge$", "", size).list()
+        if mult.length > 0 && mult[0].list().length > 1 {
+            parsed := readJson(mult[0].list()[1].asText())
+            if parsed.kind() == "number" && finite(parsed.asNum()) {
+                factor = parsed.asNum() * 8
+            }
+        }
+    }
+    return factor > 0 ? factor * count : 0
+}
+
+// An Aurora Serverless v2 cluster's capacity ceiling (maxAcu), or empty Json.
+export func serverlessMaxAcu(c: Json) Json {
+    scaling := c.get("ServerlessV2ScalingConfiguration")
+    maxCap := numOf(scaling, "MaxCapacity", 0)
+    return finite(maxCap) && maxCap > 0 ? Json { maxAcu: maxCap } : Json {}
+}
+
+// Total EBS storage across an OpenSearch domain's data nodes, or empty Json.
+export func openSearchDataStorage(ebsOptions: Json, clusterConfig: Json) Json {
+    if ebsOptions.kind() == "object" && ebsOptions.get("EBSEnabled").kind() == "boolean" && !ebsOptions.flag("EBSEnabled") {
+        return Json {}
+    }
+    size := numOf(ebsOptions, "VolumeSize", 0)
+    nodes := numOf(clusterConfig, "InstanceCount", 0)
+    total := size * nodes
+    return finite(total) && total > 0 ? Json { dataStorageGb: total } : Json {}
+}
+
+export func listRedshiftClusters(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("Redshift.DescribeClusters", (marker: string) => {
+        params := withTokenParam(Json { MaxRecords: "100" }, "Marker", marker)
+        res := ec2QueryCall(creds, http, "redshift", "DescribeClusters", "2012-12-01", params)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        result := data.get("DescribeClustersResult").exists() ? data.get("DescribeClustersResult") : data
+        return Json {
+            ok: true,
+            items: jsonValue(xmlList(result, "Clusters", "Cluster")),
+            next: strOf(result, "Marker")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for c in listRes.rows("items") {
+        clusterId := strOf(c, "ClusterIdentifier")
+        endpoint := c.get("Endpoint")
+        epAddr := strOf(endpoint, "Address")
+        epPort := strOf(endpoint, "Port")
+        masterUser := strOf(c, "MasterUsername")
+        dbName := strOf(c, "DBName")
+        var sgIds: string[] = []
+        for g in xmlList(c, "VpcSecurityGroups", "VpcSecurityGroup") {
+            sgIds.push(strOf(g, "VpcSecurityGroupId"))
+        }
+        connStr := epAddr != "" ? "postgresql://" + masterUser + "@" + epAddr + ":" + (epPort != "" ? epPort : "5439") + "/" + (dbName != "" ? dbName : "dev") : ""
+        createTime := strOf(c, "ClusterCreateTime")
+
+        results.push(Json {
+            id: makeId(accountId, "redshift-cluster", clusterId),
+            pluginId: "aws",
+            resourceTypeId: "redshift-cluster",
+            accountId,
+            displayName: clusterId,
+            fields: Json {
+                clusterIdentifier: clusterId,
+                region,
+                nodeType: strOf(c, "NodeType"),
+                status: strOf(c, "ClusterStatus"),
+                numberOfNodes: numOf(c, "NumberOfNodes", 0),
+                dbName,
+                availabilityZone: strOf(c, "AvailabilityZone"),
+                encrypted: boolOf(c, "Encrypted"),
+                publiclyAccessible: boolOf(c, "PubliclyAccessible"),
+                vpcId: strOf(c, "VpcId"),
+                securityGroupIds: joinIds(sgIds)
+            },
+            resolvedOutputs: Json {
+                endpoint: epAddr,
+                port: epPort,
+                masterUsername: masterUser,
+                clusterArn: "arn:aws:redshift:" + region + ":" + accountId + ":cluster:" + clusterId,
+                connectionString: connStr
+            },
+            secretStates: [],
+            externalId: clusterId,
+            createdAt: createTime != "" ? createTime : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listRDSClusters(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := describeDBClusters(creds, http, "rds", Json {})
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for c in listRes.rows("items") {
+        clusterId := strOf(c, "DBClusterIdentifier")
+        members := xmlList(c, "DBClusterMembers", "DBClusterMember")
+        var memberIds: string[] = []
+        for m in members {
+            memberIds.push(strOf(m, "DBInstanceIdentifier"))
+        }
+        engine := strOf(c, "Engine")
+        epAddr := strOf(c, "Endpoint")
+        epPort := strOf(c, "Port")
+        masterUser := strOf(c, "MasterUsername")
+        scheme := startsWith(engine, "aurora-postgresql") ? "postgresql" : "mysql"
+        connStr := epAddr != "" ? scheme + "://" + masterUser + "@" + epAddr + ":" + epPort : ""
+        createTime := strOf(c, "ClusterCreateTime")
+
+        var fields = Json {
+            clusterIdentifier: clusterId,
+            region,
+            engine,
+            engineVersion: strOf(c, "EngineVersion"),
+            status: strOf(c, "Status"),
+            multiAZ: boolOf(c, "MultiAZ"),
+            storageEncrypted: boolOf(c, "StorageEncrypted"),
+            allocatedStorage: numOf(c, "AllocatedStorage", 0),
+            dbClusterMembers: members.length,
+            dbClusterMemberIds: joinIds(memberIds),
+            securityGroupIds: rdsSecurityGroupIds(c),
+            dbSubnetGroupName: strOf(c, "DBSubnetGroup")
+        }
+        acu := serverlessMaxAcu(c)
+        if acu.get("maxAcu").exists() {
+            fields = fields.set("maxAcu", acu.get("maxAcu"))
+        }
+
+        results.push(Json {
+            id: makeId(accountId, "rds-cluster", clusterId),
+            pluginId: "aws",
+            resourceTypeId: "rds-cluster",
+            accountId,
+            displayName: clusterId,
+            fields,
+            resolvedOutputs: Json {
+                endpoint: epAddr,
+                readerEndpoint: strOf(c, "ReaderEndpoint"),
+                port: epPort,
+                masterUsername: masterUser,
+                clusterArn: strOf(c, "DBClusterArn"),
+                connectionString: connStr
+            },
+            secretStates: [],
+            externalId: clusterId,
+            createdAt: createTime != "" ? createTime : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listOpenSearchDomains(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := jsonGetCall(creds, http, "es", "/2021-01-01/domain")
+    if !listRes.flag("ok") { return listRes }
+
+    domainNames := listRes.get("data").rows("DomainNames")
+    nowTs := nowIso()
+    var results: Json[] = []
+    var refusals = 0
+    var lastRefusal = Json {}
+
+    for d in domainNames {
+        domainName := strOf(d, "DomainName")
+        detailRes := jsonGetCall(
+            creds,
+            http,
+            "es",
+            "/2021-01-01/opensearch/domain/" + encodeUrlComponent(domainName)
+        )
+        if !detailRes.flag("ok") {
+            if !isRowUnreadable(detailRes) { return detailRes }
+            if classifyAwsFailure(detailRes) == "refused" {
+                refusals = refusals + 1
+                lastRefusal = detailRes
+            }
+            continue
+        }
+
+        ds := detailRes.get("data").get("DomainStatus")
+        clusterConfig := ds.get("ClusterConfig")
+        ebsOptions := ds.get("EBSOptions")
+        encryptionConfig := ds.get("EncryptionAtRestOptions")
+        vpcOptions := ds.get("VPCOptions")
+        instType := strOf(clusterConfig, "InstanceType")
+        instCount := numOf(clusterConfig, "InstanceCount", 0)
+        epStr := strOf(ds, "Endpoint")
+        var resolvedEp = epStr
+        if resolvedEp == "" {
+            eps := ds.get("Endpoints")
+            if eps.kind() == "string" {
+                resolvedEp = eps.asText()
+            } else if eps.kind() == "object" {
+                resolvedEp = strOf(eps, "vpc")
+            }
+        }
+
+        var fields = Json {
+            domainName,
+            region,
+            engineVersion: strOf(ds, "EngineVersion"),
+            instanceType: instType,
+            instanceCount: instCount,
+            normalizedInstanceUnits: openSearchNormalizedUnits(instType, instCount),
+            status: boolOf(ds, "Processing"),
+            volumeType: strOf(ebsOptions, "VolumeType"),
+            volumeSize: numOf(ebsOptions, "VolumeSize", 0),
+            encryptionEnabled: boolOf(encryptionConfig, "Enabled"),
+            vpcId: strOf(vpcOptions, "VPCId"),
+            subnetIds: joinJsonIds(vpcOptions.rows("SubnetIds")),
+            securityGroupIds: joinJsonIds(vpcOptions.rows("SecurityGroupIds"))
+        }
+        dataStorage := openSearchDataStorage(ebsOptions, clusterConfig)
+        if dataStorage.get("dataStorageGb").exists() {
+            fields = fields.set("dataStorageGb", dataStorage.get("dataStorageGb"))
+        }
+
+        results.push(Json {
+            id: makeId(accountId, "opensearch-domain", domainName),
+            pluginId: "aws",
+            resourceTypeId: "opensearch-domain",
+            accountId,
+            displayName: domainName,
+            fields,
+            resolvedOutputs: Json {
+                endpoint: resolvedEp,
+                dashboardEndpoint: epStr != "" ? epStr + "/_dashboards" : "",
+                domainArn: strOf(ds, "ARN")
+            },
+            secretStates: [],
+            externalId: domainName,
+            createdAt: nowTs,
+            updatedAt: nowTs
+        })
+    }
+
+    if domainNames.length > 0 && refusals == domainNames.length {
+        if !reportTypeUnread(lastRefusal) { return lastRefusal }
+        return listOk([])
+    }
+    return listOk(results)
+}
+
+export func listNeptuneClusters(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := describeDBClusters(creds, http, "neptune", Json {
+        "Filters.Filter.1.Name": "engine",
+        "Filters.Filter.1.Values.Value.1": "neptune"
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for c in listRes.rows("items") {
+        if strOf(c, "Engine") != "neptune" { continue }
+        clusterId := strOf(c, "DBClusterIdentifier")
+        members := xmlList(c, "DBClusterMembers", "DBClusterMember")
+        var memberIds: string[] = []
+        for m in members {
+            memberIds.push(strOf(m, "DBInstanceIdentifier"))
+        }
+        createTime := strOf(c, "ClusterCreateTime")
+
+        results.push(Json {
+            id: makeId(accountId, "neptune-cluster", clusterId),
+            pluginId: "aws",
+            resourceTypeId: "neptune-cluster",
+            accountId,
+            displayName: clusterId,
+            fields: Json {
+                clusterIdentifier: clusterId,
+                region,
+                engine: strOf(c, "Engine"),
+                engineVersion: strOf(c, "EngineVersion"),
+                status: strOf(c, "Status"),
+                storageEncrypted: boolOf(c, "StorageEncrypted"),
+                multiAZ: boolOf(c, "MultiAZ"),
+                dbClusterMembers: members.length,
+                dbClusterMemberIds: joinIds(memberIds),
+                securityGroupIds: rdsSecurityGroupIds(c),
+                dbSubnetGroupName: strOf(c, "DBSubnetGroup")
+            },
+            resolvedOutputs: Json {
+                endpoint: strOf(c, "Endpoint"),
+                readerEndpoint: strOf(c, "ReaderEndpoint"),
+                port: strOf(c, "Port"),
+                clusterArn: strOf(c, "DBClusterArn")
+            },
+            secretStates: [],
+            externalId: clusterId,
+            createdAt: createTime != "" ? createTime : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listDocumentDBClusters(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := describeDBClusters(creds, http, "rds", Json {
+        "Filters.Filter.1.Name": "engine",
+        "Filters.Filter.1.Values.Value.1": "docdb"
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for c in listRes.rows("items") {
+        if strOf(c, "Engine") != "docdb" { continue }
+        clusterId := strOf(c, "DBClusterIdentifier")
+        members := xmlList(c, "DBClusterMembers", "DBClusterMember")
+        var memberIds: string[] = []
+        for m in members {
+            memberIds.push(strOf(m, "DBInstanceIdentifier"))
+        }
+        epAddr := strOf(c, "Endpoint")
+        epPort := strOf(c, "Port")
+        masterUser := strOf(c, "MasterUsername")
+        connStr := epAddr != "" ? "mongodb://" + masterUser + "@" + epAddr + ":" + (epPort != "" ? epPort : "27017") + "/" : ""
+        createTime := strOf(c, "ClusterCreateTime")
+
+        results.push(Json {
+            id: makeId(accountId, "documentdb-cluster", clusterId),
+            pluginId: "aws",
+            resourceTypeId: "documentdb-cluster",
+            accountId,
+            displayName: clusterId,
+            fields: Json {
+                clusterIdentifier: clusterId,
+                region,
+                engine: strOf(c, "Engine"),
+                engineVersion: strOf(c, "EngineVersion"),
+                status: strOf(c, "Status"),
+                storageEncrypted: boolOf(c, "StorageEncrypted"),
+                multiAZ: boolOf(c, "MultiAZ"),
+                dbClusterMembers: members.length,
+                dbClusterMemberIds: joinIds(memberIds),
+                securityGroupIds: rdsSecurityGroupIds(c),
+                dbSubnetGroupName: strOf(c, "DBSubnetGroup")
+            },
+            resolvedOutputs: Json {
+                endpoint: epAddr,
+                readerEndpoint: strOf(c, "ReaderEndpoint"),
+                port: epPort,
+                masterUsername: masterUser,
+                clusterArn: strOf(c, "DBClusterArn"),
+                connectionString: connStr
+            },
+            secretStates: [],
+            externalId: clusterId,
+            createdAt: createTime != "" ? createTime : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listEFSFileSystems(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("/2015-02-01/file-systems", (marker: string) => {
+        path := "/2015-02-01/file-systems" + queryString(Json { MaxItems: "100", Marker: marker })
+        res := jsonGetCall(creds, http, "elasticfilesystem", path)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            items: jsonValue(data.rows("FileSystems")),
+            next: strOf(data, "NextMarker")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for fs in listRes.rows("items") {
+        fsId := strOf(fs, "FileSystemId")
+        var name = ""
+        for tag in fs.rows("Tags") {
+            if strOf(tag, "Key") == "Name" {
+                name = strOf(tag, "Value")
+                break
+            }
+        }
+        sizeObj := fs.get("SizeInBytes")
+        creationTime := strOf(fs, "CreationTime")
+
+        results.push(Json {
+            id: makeId(accountId, "efs-file-system", fsId),
+            pluginId: "aws",
+            resourceTypeId: "efs-file-system",
+            accountId,
+            displayName: name != "" ? name : fsId,
+            fields: Json {
+                name,
+                fileSystemId: fsId,
+                region,
+                lifeCycleState: strOf(fs, "LifeCycleState"),
+                performanceMode: strOf(fs, "PerformanceMode"),
+                throughputMode: strOf(fs, "ThroughputMode"),
+                sizeInBytes: numOf(sizeObj, "Value", 0),
+                encrypted: boolOf(fs, "Encrypted"),
+                numberOfMountTargets: numOf(fs, "NumberOfMountTargets", 0)
+            },
+            resolvedOutputs: Json {
+                fileSystemArn: strOf(fs, "FileSystemArn"),
+                fileSystemId: fsId
+            },
+            secretStates: [],
+            externalId: fsId,
+            createdAt: creationTime != "" ? creationTime : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listDBSubnetGroups(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("DescribeDBSubnetGroups", (marker: string) => {
+        params := withTokenParam(Json { MaxRecords: "100" }, "Marker", marker)
+        res := ec2QueryCall(creds, http, "rds", "DescribeDBSubnetGroups", "2014-10-31", params)
+        if !res.flag("ok") { return res }
+        result := res.get("data").get("DescribeDBSubnetGroupsResult")
+        return Json {
+            ok: true,
+            items: jsonValue(xmlList(result, "DBSubnetGroups", "DBSubnetGroup")),
+            next: strOf(result, "Marker")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for g in listRes.rows("items") {
+        name := strOf(g, "DBSubnetGroupName")
+        var subnetIdList: string[] = []
+        for s in xmlList(g, "Subnets", "Subnet") {
+            subnetIdList.push(strOf(s, "SubnetIdentifier"))
+        }
+
+        results.push(Json {
+            id: makeId(accountId, "db-subnet-group", name),
+            pluginId: "aws",
+            resourceTypeId: "db-subnet-group",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                vpcId: strOf(g, "VpcId"),
+                subnetIds: joinIds(subnetIdList),
+                status: strOf(g, "SubnetGroupStatus"),
+                description: strOf(g, "DBSubnetGroupDescription")
+            },
+            resolvedOutputs: Json {
+                subnetGroupArn: strOf(g, "DBSubnetGroupArn")
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}
+
+export func listElastiCacheServerlessCaches(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    listRes := collectPages("DescribeServerlessCaches", (nextToken: string) => {
+        params := withTokenParam(Json { MaxResults: "100" }, "NextToken", nextToken)
+        res := ec2QueryCall(creds, http, "elasticache", "DescribeServerlessCaches", "2015-02-02", params)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        result := data.get("DescribeServerlessCachesResult").exists() ? data.get("DescribeServerlessCachesResult") : data
+        container := result.get("ServerlessCaches")
+        var items: Json[] = []
+        if container.kind() == "object" {
+            if container.get("member").exists() {
+                items = ensureArray(container.get("member"))
+            } else {
+                items = ensureArray(container.get("ServerlessCache"))
+            }
+        }
+        return Json {
+            ok: true,
+            items: jsonValue(items),
+            next: strOf(result, "NextToken")
+        }
+    })
+    if !listRes.flag("ok") { return listRes }
+
+    nowTs := nowIso()
+    var results: Json[] = []
+    for c in listRes.rows("items") {
+        name := strOf(c, "ServerlessCacheName")
+        engine := strOf(c, "Engine")
+        endpoint := c.get("Endpoint")
+        reader := c.get("ReaderEndpoint")
+        limits := c.get("CacheUsageLimits")
+        storage := limits.get("DataStorage")
+        ecpu := limits.get("ECPUPerSecond")
+        subnets := xmlList(c, "SubnetIds", "SubnetId")
+        groups := xmlList(c, "SecurityGroupIds", "SecurityGroupId")
+        address := strOf(endpoint, "Address")
+        port := strOf(endpoint, "Port")
+        fullVer := strOf(c, "FullEngineVersion")
+        engVer := fullVer != "" ? fullVer : strOf(c, "MajorEngineVersion")
+        connType := strOf(c, "ConnectionType")
+        connStr := address != "" && engine != "memcached" ? "rediss://" + address + ":" + (port != "" ? port : "6379") : ""
+        createTime := strOf(c, "CreateTime")
+
+        results.push(Json {
+            id: makeId(accountId, "elasticache-serverless-cache", name),
+            pluginId: "aws",
+            resourceTypeId: "elasticache-serverless-cache",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                engine,
+                engineVersion: engVer,
+                status: strOf(c, "Status"),
+                description: strOf(c, "Description"),
+                maxDataStorageGb: numOf(storage, "Maximum", 0),
+                maxEcpuPerSecond: numOf(ecpu, "Maximum", 0),
+                snapshotRetentionLimit: numOf(c, "SnapshotRetentionLimit", 0),
+                dailySnapshotTime: strOf(c, "DailySnapshotTime"),
+                connectionType: connType != "" ? connType : "vpc",
+                networkType: strOf(c, "NetworkType"),
+                subnetIds: joinJsonIds(subnets),
+                securityGroupIds: joinJsonIds(groups)
+            },
+            resolvedOutputs: Json {
+                endpoint: address,
+                readerEndpoint: strOf(reader, "Address"),
+                port,
+                connectionString: connStr,
+                arn: strOf(c, "ARN")
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: createTime != "" ? createTime : nowTs,
+            updatedAt: nowTs
+        })
+    }
+    return listOk(results)
+}

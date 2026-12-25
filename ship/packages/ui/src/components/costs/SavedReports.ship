@@ -1,0 +1,347 @@
+import { readJson } from "std/json"
+import { uuid } from "std/crypto"
+import { downloadText } from "std/dialog"
+import { orgRequest } from "../organization"
+import { textOr } from "../records"
+import { costsSignIn } from "@infrawrench/ship-ui-core/costs"
+import { reportFile } from "./reportCsv"
+import { reportRoot } from "./reports"
+import { entityPath } from "./feeds"
+import { secondary, Empty } from "./Labels"
+import { ReportVisuals } from "./ReportVisuals"
+import { folderChoices, libraryGroups, libraryItem, reportSummary } from "./reportLibrary"
+
+export func SavedCostReportHeader(report: Json, network: bool, result: Json, busy: bool, act: (action: string) => void) {
+    ready := result.text("from") != "" && result.text("error") == ""
+    link := "text-xs text-on-surface-faint hover:text-on-surface-secondary underline"
+    kind := network ? "network flow report" : "commitment report"
+    dates := ready ? " · "+result.text("from")+" to "+result.text("to") : ""
+    return (
+        <div class="flex flex-wrap items-start justify-between gap-3">
+            <div class="flex flex-col flex-1 min-w-56 gap-0.5">
+                <button class="self-start text-xs text-on-surface-faint hover:text-on-surface-secondary" disabled={busy} onClick={() => { act("back") }}>{"← All "+kind+"s"}</button>
+                <h3 class="text-base font-semibold mt-1 whitespace-normal">{report.text("name")}</h3>
+                {report.text("description") != "" ? <p class="text-xs text-on-surface-muted whitespace-normal">{report.text("description")}</p> : null}
+                <p class="text-xs text-on-surface-faint whitespace-normal">{reportSummary(report,network,false)+dates}</p>
+            </div>
+            <div class="flex flex-wrap gap-3 items-center text-xs">
+                {ready ? <button class={link} onClick={() => { act("series") }}>Export CSV</button> : null}
+                {ready && network ? <button class={link} onClick={() => { act("pairs") }}>Export pairs CSV</button> : null}
+                <button class={link} disabled={busy} onClick={() => { act("share") }}>Share</button>
+                <button class={link} disabled={busy} onClick={() => { act("edit") }}>Edit</button>
+                <button class={link+" hover:text-danger"} disabled={busy} onClick={() => { act("delete") }}>Delete</button>
+            </div>
+        </div>
+    )
+}
+
+func ReportResult(org: string, token: string, network: bool, instance: string, report: Json, busy: bool, act: (action: string) => void) {
+    var owner = ""
+    var generation = 0
+    var result = Json {}
+    var problem = ""
+    var loading = false
+    path := entityPath(reportRoot(network)+"/reports",report.text("id"))
+    key := instance+"/"+report.text("updatedAt")
+    if owner != key {
+        owner = key
+        generation = generation+1
+        ticket := generation
+        problem = ""
+        loading = false
+        result = Json {}
+        if path == "" { result = Json { error: "Invalid selection." } }
+        else if org == "" || token == "" { result = Json { error: costsSignIn() } }
+        else {
+            loading = true
+            spawn (() => {
+                response := readJson(orgRequest(org,token,"POST",path+"/run","{}"))
+                if key != owner || generation != ticket { return }
+                loading = false
+                result = response
+            })()
+        }
+    }
+    metric := textOr(result.text("metric"),textOr(report.get("config").text("metric"),network ? "both" : "coverage"))
+    return (
+        <div class="flex flex-col gap-4 border border-border rounded-xl p-4">
+            <SavedCostReportHeader report={report} network={network} result={result} busy={busy} act={(action: string) => {
+                if action == "series" || action == "pairs" {
+                    file := reportFile(result,report.text("name"),network,action == "pairs")
+                    problem = downloadText(file.text("filename"),file.text("body")) ? "" : "Couldn’t save the file."
+                } else if !busy { act(action) }
+            }} />
+            {problem != "" ? <span role="alert" class="text-sm text-danger">{problem}</span> : null}
+            {loading ? <Empty text="Running report…" /> : result.text("error") != "" ? (
+                <div class="flex gap-2 text-sm text-danger" role="alert">
+                    <span class="whitespace-normal">{result.text("error")}</span>
+                    <button class="underline" onClick={() => { owner = "" }}>Retry</button>
+                </div>
+            ) : <ReportVisuals instance={key} result={result} network={network} metric={metric} />}
+        </div>
+    )
+}
+
+export func SavedCostReportList(network: bool, items: Json[], folders: Json, open: (id: string) => void) {
+    if items.length == 0 {
+        return <Empty text={network ? "No network flow reports yet. A report tracks bytes and estimated cost for the traffic you choose, by pair, class, zone or VPC." : "No commitment reports yet."} />
+    }
+    return (
+        <div class="flex flex-col gap-3">
+            {libraryGroups(items,folders).map((group) => (
+                <div class="flex flex-col gap-1">
+                    {group.text("path") != "" ? <h3 class="text-xs font-semibold uppercase tracking-wide text-on-surface-secondary">{group.text("path")}</h3> : null}
+                    <div class="border border-border rounded-xl overflow-hidden flex flex-col">
+                        {group.rows("rows").map((item) => (
+                            <button class="flex flex-col items-start gap-0.5 p-3 hover:bg-surface-sunken"
+                                ariaLabel={item.text("name") + " " + reportSummary(item,network,true)}
+                                onClick={() => { open(item.text("id")) }}>
+                                <span class="text-sm font-medium text-on-surface-secondary truncate">{item.text("name")}</span>
+                                <span class="text-xs text-on-surface-muted">{reportSummary(item,network,true)}</span>
+                            </button>
+                        ))}
+                    </div>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func SavedReports(org: string, token: string, network: bool, data: Json, save: (job: Json) => void, retry: () => void) {
+    var owner = ""
+    var selectedId = ""
+    var run = ""
+    collection := reportRoot(network)+"/reports"
+    key := org+collection+"/"+data.text("revision")
+    if owner != key {
+        owner = key
+        selectedId = data.text("openReport")
+        run = key+"/"+selectedId
+    }
+    items := data.rows("items")
+    selected := libraryItem(items,selectedId)
+    folders := folderChoices(data.rows("folders"))
+    busy := data.flag("saving")
+    kind := network ? "network flow reports" : "commitment reports"
+    dialog := (mode: string) => {
+        item := mode == "create" ? Json {} : selected
+        save(Json { action: "saved-cost-report", mode, item, network, options: data.get("options"), folders })
+    }
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex items-start justify-between gap-3">
+                <div class="flex flex-col gap-1 flex-1 min-w-0">
+                    <h2 class="text-sm font-semibold text-on-surface-secondary">{network ? "Network flow reports" : "Commitment reports"}</h2>
+                    {network ? <p class="text-xs text-on-surface-muted whitespace-normal">Bytes and estimated cost by flow pair over time, saved and shared like cost reports.</p> : null}
+                </div>
+                <button class={secondary()} disabled={busy} onClick={() => { dialog("create") }}>New report</button>
+            </div>
+            {data.text("error") != "" ? (
+                <div role="alert" class="flex items-center gap-1 text-sm text-danger">
+                    <span class="whitespace-normal">{"Couldn't load " + kind + ": " + data.text("error")}</span>
+                    <button class="underline" onClick={retry}>Retry</button>
+                </div>
+            ) : data.flag("loading") ? (
+                <span role="status" class="text-sm text-on-surface-faint">{"Loading " + kind + "…"}</span>
+            ) : selected.text("id") != "" ? (
+                <ReportResult org={org} token={token} network={network} report={selected} instance={run} busy={busy} act={(action: string) => {
+                    if action == "back" { selectedId = "" } else { dialog(action) }
+                }} />
+            ) : <SavedCostReportList network={network} items={items} folders={folders} open={(id: string) => { selectedId = id; run = uuid() }} />}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { signal } from "std/signal"
+    import { contains } from "std/str"
+    import { assert, assertContains, assertEq, controlClick, fail, renderHtml } from "std/testing"
+    import { reportConfig } from "./reports"
+
+    func sampleFolders() Json[] {
+        return [
+            Json { id: "child", name: "Production", parentFolderId: "ops" },
+            Json { id: "ops", name: "Ops", parentFolderId: jsonValue(null) },
+            Json { id: "test", name: "Test", parentFolderId: jsonValue(null) }
+        ]
+    }
+
+    func sampleItem(network: bool) Json {
+        return Json {
+            id: "a/b",
+            name: "Regions",
+            folderId: "child",
+            description: "Transfer by region",
+            config: reportConfig(network)
+        }
+    }
+
+    [test]
+    func folder_order_unknown_folders_and_metadata_match_shared_cost_report_library() {
+        paths := folderChoices(sampleFolders())
+        assert(paths.equivalent(Json {
+            child: "Ops / Production",
+            ops: "Ops",
+            test: "Test"
+        }))
+        item := sampleItem(true)
+        reports := [
+            item,
+            item.set("id", "stale").set("folderId", "removed").set("name", "Top level"),
+            item.set("id", "legacy").set("folderId", jsonValue(null)).set("name", "Legacy"),
+            item.set("id", "other").set("folderId", "test").set("name", "QA")
+        ]
+        groups := libraryGroups(reports, paths)
+        var groupPaths: string[] = []
+        for grp in groups { groupPaths.push(grp.text("path")) }
+        assertEq(groupPaths, ["", "Ops / Production", "Test"])
+
+        var topNames: string[] = []
+        for row in groups[0].rows("rows") { topNames.push(row.text("name")) }
+        assertEq(topNames, ["Top level", "Legacy"])
+        assertEq(libraryItem(reports, "a/b").text("description"), "Transfer by region")
+        assertEq(libraryItem(reports, "missing").text("id"), "")
+
+        var initIds: string[] = []
+        ids := signal(initIds)
+        root := SavedCostReportList(true, reports, paths, (id: string) => { ids.push(id) })
+        html := renderHtml(root)
+        assertContains(html, "Ops / Production")
+        assertContains(html, "Bytes and estimated cost · Daily · Traffic class")
+        controlClick(root, "Regions Bytes and estimated cost · Daily · Traffic class")
+        assertEq(ids, ["a/b"])
+    }
+
+    [test]
+    func report_detail_exposes_downloads_only_for_successful_run_and_sends_actions_once() {
+        for network in [false, true] {
+            var initActions: string[] = []
+            actions := signal(initActions)
+            report := sampleItem(network)
+            emptyHeader := SavedCostReportHeader(report, network, Json {}, false, (a: string) => { actions.push(a) })
+            assert(!contains(renderHtml(emptyHeader), "Export CSV"))
+            errHeader := SavedCostReportHeader(
+                report,
+                network,
+                Json { from: "2026-01-01", error: "Denied" },
+                false,
+                (a: string) => { actions.push(a) }
+            )
+            assert(!contains(renderHtml(errHeader), "Export CSV"))
+
+            root := SavedCostReportHeader(
+                report,
+                network,
+                Json { from: "2026-01-01", to: "2026-01-08" },
+                false,
+                (a: string) => { actions.push(a) }
+            )
+            html := renderHtml(root)
+            assertContains(html, "Transfer by region")
+            assertContains(html, "2026-01-01 to 2026-01-08")
+            assertEq(contains(html, "Export pairs CSV"), network)
+
+            controlClick(root, "Export CSV")
+            if network { controlClick(root, "Export pairs CSV") }
+            controlClick(root, "Share")
+            controlClick(root, "Edit")
+            controlClick(root, "Delete")
+            controlClick(root, network ? "← All network flow reports" : "← All commitment reports")
+
+            expected := network ? ["series", "pairs", "share", "edit", "delete", "back"] : ["series", "share", "edit", "delete", "back"]
+            assertEq(actions, expected)
+        }
+    }
+
+    [test]
+    func both_report_headers_stay_usable_during_loading_and_failed_list_requests_can_retry() {
+        for network in [true, false] {
+            kind := network ? "network flow reports" : "commitment reports"
+            var initEvents: string[] = []
+            events := signal(initEvents)
+
+            loading := SavedReports(
+                "",
+                "",
+                network,
+                Json { loading: true },
+                (req: Json) => { events.push(req.text("mode")) },
+                () => { events.push("retry") }
+            )
+            loadingHtml := renderHtml(loading)
+            assertContains(loadingHtml, "Loading " + kind + "…")
+            assert(!contains(loadingHtml, "reports yet."))
+            controlClick(loading, "New report")
+
+            failure := SavedReports(
+                "",
+                "",
+                network,
+                Json { error: "Service unavailable" },
+                (req: Json) => { events.push(req.text("mode")) },
+                () => { events.push("retry") }
+            )
+            failureHtml := renderHtml(failure)
+            assertContains(failureHtml, "load " + kind + ": Service unavailable")
+            assert(!contains(failureHtml, "reports yet."))
+            controlClick(failure, "Retry")
+            controlClick(failure, "New report")
+            assertEq(events, ["create", "retry", "create"])
+        }
+    }
+
+    [test]
+    func opened_report_with_no_session_cannot_run_or_export_previous_org_data() {
+        item := sampleItem(true)
+        root := SavedReports(
+            "",
+            "",
+            true,
+            Json { openReport: item.text("id"), items: [item], revision: 1 },
+            (job: Json) => { fail("unexpected mutation") },
+            () => { fail("unexpected retry") }
+        )
+        html := renderHtml(root)
+        assertContains(html, "sign in to sync")
+        assertContains(html, "Retry")
+        assert(!contains(html, "Export pairs CSV"))
+    }
+
+    [test]
+    func create_edit_share_and_delete_dispatch_scoped_dialogs_without_mutations() {
+        item := sampleItem(true)
+        var initRequests: Json[] = []
+        requests := signal(initRequests)
+        root := SavedReports(
+            "",
+            "",
+            true,
+            Json { items: [item], options: Json {}, folders: sampleFolders(), revision: 1 },
+            (job: Json) => { requests.push(job) },
+            () => { fail("unexpected retry") }
+        )
+        controlClick(root, "New report")
+        controlClick(root, "Regions")
+        for label in ["Edit", "Share", "Delete"] {
+            controlClick(root, label)
+        }
+        controlClick(root, "← All network flow reports")
+        assert(!contains(renderHtml(root), "Retry"))
+
+        recorded := requests
+        assertEq(recorded.length, 4)
+        var modes: string[] = []
+        for req in recorded {
+            modes.push(req.text("mode"))
+            assertEq(req.text("action"), "saved-cost-report")
+            assertEq(req.flag("network"), true)
+            assert(!req.get("path").exists())
+        }
+        assertEq(modes, ["create", "edit", "share", "delete"])
+        assert(recorded[0].get("item").equivalent(Json {}))
+        assert(recorded[1].get("item").equivalent(item))
+        assertEq(recorded[1].get("folders").text("child"), "Ops / Production")
+    }
+}

@@ -1,0 +1,82 @@
+import { readJson, jsonValue } from "std/json"
+import { groupBy, map } from "std/collections"
+import { textOr, invalid, dismissedNote } from "../records"
+
+func principal(p: Json) Json {
+    roles := Json { user: "User", group: "Group", role: "Role", "service-account": "Service account", key: "Key", binding: "Binding" }
+    days := p.get("daysSinceLastUsed")
+    age := p.get("ageDays")
+    admin := p.get("admin")
+    unavailable := p.text("activity") == "unknown" || !days.present()
+    return Json {
+        resourceId: p.get("resourceId"), accountId: p.get("accountId"), pluginId: p.get("pluginId"), resourceTypeId: p.get("resourceTypeId"),
+        displayName: p.get("displayName"), role: p.get("role"), kind: roles.get(p.text("role")), type: p.get("resourceTypeName"),
+        via: p.text("parent") == "" ? "" : "via " + p.text("parent"), account: p.get("accountName"), plugin: p.get("pluginName"),
+        revokeActionId: p.get("revokeActionId"), activity: p.get("activity"),
+        used: unavailable ? "Unknown" : days.asNum() <= 0 ? "Today" : days.asText() + "d ago",
+        age: age.present() ? age.asText() + "d" : "Unknown",
+        admin: !admin.present() ? "Unknown" : admin.asBool() ? "Yes" : "No",
+        owner: textOr(p.get("owner").text("displayName"),"Unowned")
+    }
+}
+
+func finding(row: Json, labels: Json) Json {
+    key := jsonValue([row.text("resourceId"),row.text("ruleId")]).encode()
+    item := principal(row.get("principal")).merge(Json {
+        resourceId: row.get("resourceId"), ruleId: row.get("ruleId"), key,
+        title: row.get("title"), reason: row.get("reason"), severity: row.get("severity"), badge: labels.get(row.text("severity"))
+    })
+    if row.get("dismissal").present() { return item.set("dismissal",dismissedNote(row.get("dismissal"))) }
+    return item
+}
+
+func grantIssue(grant: Json) Json {
+    kind := grant.text("kind")
+    account := grant.text("accountName")
+    label := grant.text("principalName") + ": " + grant.text("roleName") + " on " + grant.text("scopeName")
+    issue := kind == "revoke_failed" ? "revoke failed after " + grant.text("revokeAttempts") + " attempts" :
+        kind == "still_present" ? "the provider still reports it after revoking" : "still marked as held past its window"
+    problem := label + (account == "" ? "" : " (" + account + ")") + " · " + issue
+    return Json { problem, detail: grant.get("lastError") }
+}
+
+func buckets(findings: Json[], by: string) Json[] {
+    field := by == "account" ? "accountId" : by
+    var groups: Json[] = []
+    for items in groupBy(findings,(row: Json) => row.text(field)) {
+        first := items[0]
+        title := first.text(by == "account" ? "account" : by == "severity" ? "badge" : "kind")
+        count := "" + items.length + (items.length == 1 ? " finding" : " findings")
+        groups.push(Json { title, subtitle: by == "account" ? first.text("plugin") : "", items, count })
+    }
+    return groups
+}
+
+export func regroup(view: string, by: string) string {
+    return Json { groups: buckets(readJson(view).rows("findings"),by) }.encode()
+}
+
+export func reviewTable(raw: string) string {
+    data := readJson(raw)
+    if data.get("principals").kind() != "array" || data.get("findings").kind() != "array" { return invalid("Invalid access review.") }
+    labels := Json { critical: "Critical", high: "High", medium: "Medium", low: "Low" }
+    principals := map(data.rows("principals"),(p: Json) => principal(p))
+    n := principals.length
+    var chips: Json[] = [Json { key: "principals", label: n == 1 ? "principal" : "principals", count: n }]
+    for key in labels.keys() {
+        chips.push(Json { key, label: labels.text(key), count: data.get("counts").num(key) })
+    }
+    if data.num("dismissedCount") > 0 {
+        chips.push(Json { key: "dismissed", label: "Dismissed", count: data.num("dismissedCount") })
+    }
+    issues := map(data.rows("jitGrantIssues"),(grant: Json) => grantIssue(grant))
+    findings := map(data.rows("findings"),(f: Json) => finding(f,labels))
+    dismissed := map(data.rows("dismissed"),(f: Json) => finding(f,labels))
+    unknownCount := data.num("unknownActivityCount")
+    help := unknownCount == 0 ? "" : "" + unknownCount + " of " + n + " principals report no last-use date at all; they are shown as Unknown and are never counted as unused. "
+    note := "Computed from synced data; nothing here contacts a provider. " + help + "Critical and high findings ride the posture alert, under the same switch."
+    return Json {
+        chips, issues, principals, dismissed, findings, groups: buckets(findings,"severity"), note,
+        findingsLabel: "Findings (" + data.num("totalCount") + ")", principalsLabel: "All principals (" + n + ")"
+    }.encode()
+}

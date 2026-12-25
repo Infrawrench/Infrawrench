@@ -1,0 +1,88 @@
+import { trim, trimEndChars, split, join } from "std/str"
+import { compareText, dict, sorted, includes } from "std/collections"
+import { readJson } from "std/json"
+import { compactDiff } from "./diff"
+
+export func picker(entries: Json[]) Json {
+    var targets: Json[] = []
+    plugins := dict<bool>()
+    types := dict<bool>()
+    tags := dict<bool>()
+    for row in entries {
+        kind := row.text("kind")
+        if row.text("id") == "" || row.text("label") == "" || !includes(["account","resource"],kind) { continue }
+        if row.text("pluginId") != "" { plugins.put(row.text("pluginId"),true) }
+        if row.text("resourceTypeId") != "" { types.put(row.text("resourceTypeId"),true) }
+        var names: string[] = []
+        for item in row.rows("tags") {
+            if item.asText() != "" { tags.put(item.asText(),true) }
+            names.push(item.asText())
+        }
+        targets.push(row.set("key",kind + ":" + row.text("id")).set("tagsLine",join(names," ")))
+    }
+    return Json { targets, plugins: sorted(plugins.keys(),(a: string,b: string) => compareText(a,b)), types: sorted(types.keys(),(a: string,b: string) => compareText(a,b)), tags: sorted(tags.keys(),(a: string,b: string) => compareText(a,b)) }
+}
+
+func normalized(row: Json) string {
+    out := row.text("stdout")
+    diagnostic := row.text("stderr")
+    combined := trim(diagnostic) != "" && trim(out) == "" ? diagnostic : out
+    var lines: string[] = []
+    for line in split(combined,"\n") { lines.push(trimEndChars(line," \t\r")) }
+    return trimEndChars(join(lines,"\n"),"\n")
+}
+
+struct Group {
+    key: string
+    failed: bool
+    code: number
+    output: string
+    count: number
+}
+
+func byFrequency(a: Group, b: Group) number {
+    if a.failed != b.failed { return a.failed ? 1 : -1 }
+    if a.count != b.count { return b.count-a.count }
+    return compareText(a.key,b.key)
+}
+
+export func groupedOutput(results: Json[]) Json {
+    hosts := dict<Json[]>()
+    details := dict<Group>()
+    var succeeded = 0
+    for row in results {
+        status := row.text("status")
+        if status == "pending" || status == "running" { continue }
+        code := row.num("exitCode")
+        if status == "done" && code == 0 { succeeded++ }
+        failed := status == "error" || status == "blocked"
+        output := failed && row.text("error") != "" ? row.text("error") : normalized(row)
+        key := failed ? "err:" + status + ":" + output : "ok:" + code + ":" + output
+        label := row.text("label") + (code != 0 ? " (exit " + code + ")" : "")
+        hosts.append(key,Json { label, "error": row.get("error") })
+        if !details.has(key) { details.put(key,Group { key, failed, code, output, count: 0 }) }
+    }
+    var metadata: Group[] = []
+    for entry in details.values() {
+        metadata.push(Group { key: entry.key, failed: entry.failed, code: entry.code, output: entry.output, count: hosts.getOr(entry.key,[]).length })
+    }
+    total := results.length
+    var groups: Json[] = []
+    ordered := sorted(metadata,(a: Group,b: Group) => byFrequency(a,b))
+    for i, entry := range ordered {
+        var diff: Json[] = []
+        if i > 0 && !entry.failed { diff = compactDiff(ordered[0].output,entry.output) }
+        badge := entry.failed ? "failed" : i > 0 ? "outlier" : entry.count == total ? "all hosts" : "majority"
+        groups.push(Json { badge, output: entry.output, code: entry.code, hosts: hosts.getOr(entry.key,[]), diff })
+    }
+    summary := "" + total + " host" + (total == 1 ? "" : "s") + " · " + succeeded + " succeeded · " + (total-succeeded) + " failed or differing exit · " + groups.length + " distinct output" + (groups.length == 1 ? "" : "s")
+    return Json { summary, groups }
+}
+
+[worker]
+export func fanoutView(raw: string) string {
+    input := readJson(raw)
+    if input.get("targets").kind() == "array" { return picker(input.rows("targets")).encode() }
+    if input.get("results").kind() == "array" { return groupedOutput(input.rows("results")).encode() }
+    return Json { "error": "Invalid host list or run result" }.encode()
+}

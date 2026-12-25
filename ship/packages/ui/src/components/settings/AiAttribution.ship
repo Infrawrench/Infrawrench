@@ -1,0 +1,531 @@
+import { encodeUrlComponent } from "std/url"
+import { dateDaysAgo } from "std/time"
+import { openExternalUrl } from "std/app"
+import { readJson, jsonField, jsonSubArray } from "std/json"
+import { map, includes, sorted } from "std/collections"
+import { toggleItem } from "./costs/form"
+import { join, toLower, trim, splitOrEmpty, containsText } from "std/str"
+import { externalLink, strings } from "../records"
+import { AiCoverage } from "./ai/Coverage"
+import { sortedLocations, selectedLocation, sourceInput, sourceLabel } from "./ai/model"
+import { primary, secondary, inputStyle } from "./styles"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { unsignedValue } from "@infrawrench/ship-ui-core/numbers"
+
+export func dimensionPreset(label: string) string[] {
+    if label == "Team" { return ["team","team_id","user_api_key_team_alias"] }
+    if label == "User" { return ["user","user_id","end_user"] }
+    if label == "Feature" { return ["feature","app","application"] }
+    return ["customer","customer_id","tenant"]
+}
+
+func AiInput(label: string, id: string, text: string, hint: string, secure: bool, onChange: (v: string) => void) {
+    return (
+        <div class="flex flex-col flex-1 min-w-0 gap-1">
+            <label class="text-xs text-on-surface-tertiary" htmlFor={id}>{label}</label>
+            <input id={id} ariaLabel={label} value={text} placeholder={hint} type={secure ? "password" : id == "source-lookback" ? "number" : "text"} autoComplete="off"
+                class="text-sm w-full bg-surface-overlay rounded-lg border border-border-strong px-3 py-2"
+                onInput={(v) => { onChange(v) }} />
+        </div>
+    )
+}
+
+func selectionId(item: string, id: string) string {
+    if item == "" { return "" }
+    if id == "ai-source-kind" { return jsonField(item,"kind") + ":" + jsonField(item,"pluginId") + ":" + jsonField(item,"sourceKindId") }
+    return jsonField(item,"id")
+}
+
+func selectionLabel(item: string, id: string) string {
+    if id == "ai-source-account" { return jsonField(item,"name") }
+    if id == "ai-source-location" {
+        detail := jsonField(item,"detail")
+        return jsonField(item,"label") + (jsonField(item,"recommended") == "true" ? " (recommended)" : "") + (detail == "" ? "" : " · " + detail)
+    }
+    plugin := jsonField(item,"pluginName")
+    return (plugin == "" ? "" : plugin + ": ") + jsonField(item,"label")
+}
+
+func AiSelect(id: string, locked: bool, title: string, selected: string, items: string[], onPick: (v: string) => void) {
+    return (
+        <div class="flex flex-col gap-1">
+            <label class="text-xs text-on-surface-tertiary" htmlFor={id}>{title}</label>
+            <select id={id} ariaLabel={title} class={inputStyle()} value={selected} disabled={locked}
+                onChange={(v: string) => {
+                    if !locked && v != selected {
+                        if v == "" { onPick("") } else {
+                            for item in items { if selectionId(item,id) == v { onPick(item) } }
+                        }
+                    }
+                }}>
+                <option value="">{id == "ai-source-kind" ? "Choose a source…" : id == "ai-source-account" ? "Choose an account…" : "Choose…"}</option>
+                {items.map((item) => (<option value={selectionId(item,id)}>{selectionLabel(item,id)}</option>))}
+            </select>
+        </div>
+    )
+}
+
+export func dimensionSlug(label: string) string {
+    var result = ""
+    var separator = false
+    for ch in splitOrEmpty(toLower(label),"") {
+        if ch != "" {
+            if trim(ch) != "" && containsText("abcdefghijklmnopqrstuvwxyz0123456789_-",ch) {
+                result = result + ch
+                separator = false
+            } else if !separator {
+                result = result + "-"
+                separator = true
+            }
+        }
+    }
+    return result
+}
+
+func freePresets(dimensions: string[]) string[] {
+    var presets: string[] = []
+    for label in ["Team","User","Feature","Customer"] {
+        var taken = false
+        for dim in dimensions { if jsonField(dim,"key") == toLower(label) { taken = true } }
+        if !taken { presets.push(label) }
+    }
+    return presets
+}
+
+export func observedKeys(sources: string[]) string[] {
+    var totals = Json {}
+    for source in sources {
+        observed := readJson(source).get("observedMetadataKeys")
+        for key in observed.keys() { totals = totals.set(key,totals.num(key) + observed.num(key)) }
+    }
+    return sorted(totals.keys(),(a: string,b: string) => totals.num(b) - totals.num(a))
+}
+
+export func metadataSuggestions(observed: string[], chosen: string[]) string[] {
+    var suggestions: string[] = []
+    for key in observed {
+        if suggestions.length == 12 { break }
+        if !includes(chosen,key) { suggestions.push(key) }
+    }
+    return suggestions
+}
+
+func DimensionForm(instance: string, busy: bool, existing: string, dimensions: string[], sources: string[], onClose: () => void, onAction: (method: string,path: string,body: string,msg: string) => void) {
+    var target = ""
+    var key = ""
+    var label = ""
+    var keys: string[] = []
+    var draft = ""
+    if target != instance {
+        target = instance
+        key = jsonField(existing,"key")
+        label = jsonField(existing,"label")
+        keys = strings(readJson(existing).rows("metadataKeys"))
+        draft = ""
+    }
+    presets := freePresets(dimensions)
+    observed := observedKeys(sources)
+    suggestions := metadataSuggestions(observed,keys)
+    add := () => {
+        item := trim(draft)
+        if !busy && item != "" && !includes(keys,item) { keys = toggleItem(keys,item) }
+        draft = ""
+    }
+    ready := trim(label) != "" && trim(key) != "" && keys.length > 0
+    return (
+        <div class="flex flex-col gap-3 border border-border rounded-lg p-4">
+            {existing == "new" && presets.length > 0 ? (
+                <div class="flex flex-wrap gap-2 items-center">
+                    <span class="text-xs text-on-surface-muted">Start from:</span>
+                    {presets.map((name) => (
+                        <button class={secondary()} disabled={busy} onClick={() => {
+                            label = name
+                            keys = dimensionPreset(name)
+                            key = toLower(name)
+                        }}>{name}</button>
+                    ))}
+                </div>
+            ) : null}
+            <div class="flex gap-3">
+                <AiInput label="Label" id="dimension-label" text={label} hint="" secure={false} onChange={(v: string) => { label = v; if existing == "new" && key == "" { key = dimensionSlug(v) } }} />
+                <div class="flex flex-col flex-1 min-w-0 gap-1">
+                    <AiInput label="Key" id="dimension-key" text={key} hint="" secure={false} onChange={(v: string) => { key = toLower(v) }} />
+                    <span class="text-xs text-on-surface-faint">{"Reports show it as the tag key caller:" + (key == "" ? "…" : key)}</span>
+                </div>
+            </div>
+            <div class="flex flex-col gap-1">
+                <span class="text-xs text-on-surface-tertiary">Metadata keys, first present wins</span>
+                <div class="flex flex-wrap gap-2 mb-1">
+                    {keys.map((entry) => (
+                        <div class="flex items-center gap-1 px-2 py-0.5 text-xs border border-border rounded-md">
+                            <span>{entry}</span>
+                            <button ariaLabel={"Remove " + entry} disabled={busy} onClick={() => { keys = toggleItem(keys,entry) }}>×</button>
+                        </div>
+                    ))}
+                </div>
+                <div class="flex gap-2 items-stretch">
+                    <input id="dimension-metadata" ariaLabel="Metadata key" value={draft} suggestions={observed} disabled={busy}
+                        placeholder="Type a key or pick one seen in your logs" class="flex-1 text-sm rounded-lg border border-border-strong bg-surface-overlay px-3 py-2"
+                        onInput={(v: string) => { draft = v }} onSubmit={add} />
+                    <button class={secondary() + " h-[38px]"} disabled={busy} onClick={add}>Add</button>
+                </div>
+                {suggestions.length > 0 ? (
+                    <div class="flex items-center flex-wrap gap-2 mt-1 text-xs">
+                        <span class="text-on-surface-muted">Seen in your logs:</span>
+                        {suggestions.map((entry) => (
+                            <button class="rounded-md border border-dashed border-border px-2 py-0.5" disabled={busy} onClick={() => { keys = toggleItem(keys,entry); draft = "" }}>{entry}</button>
+                        ))}
+                    </div>
+                ) : null}
+            </div>
+            <div class="flex gap-2">
+                <button class={primary()} disabled={busy || !ready} onClick={() => {
+                    if ready && !busy {
+                        body := Json { key, label, metadataKeys: keys }.encode()
+                        onAction(existing == "new" ? "POST" : "PUT","/ai-attribution/dimensions" + (existing == "new" ? "" : "/" + encodeUrlComponent(jsonField(existing,"id"))),body,"")
+                    }
+                }}>{busy ? "Saving…" : "Save"}</button>
+                <button class="text-sm px-3 py-1.5 border border-border rounded-lg" onClick={() => { onClose() }}>Cancel</button>
+            </div>
+        </div>
+    )
+}
+
+func sourceKind(kinds: string[], raw: string) string {
+    for item in kinds {
+        if jsonField(item,"sourceKindId") == jsonField(raw,"sourceKindId") && jsonField(item,"kind") == jsonField(raw,"kind") && jsonField(item,"pluginId") == jsonField(raw,"pluginId") {
+            return item
+        }
+    }
+    return ""
+}
+
+func locationQuery(account: string, kind: string) string {
+    return "/ai-attribution/locations?accountId=" + encodeUrlComponent(account) + "&sourceKindId=" + encodeUrlComponent(jsonField(kind,"sourceKindId"))
+}
+
+func SourceForm(instance: string, busy: bool, existing: string, kinds: string[], locations: string, onQuery: (path: string) => void, onClose: () => void, onAction: (method: string,path: string,body: string,msg: string) => void) {
+    var target = ""
+    var kind = ""
+    var name = ""
+    var account = ""
+    var location = ""
+    var chooseDefault = false
+    var baseUrl = ""
+    var apiKey = ""
+    var enabled = false
+    var days = ""
+    // Switching directly between rows reuses the mounted form. Clear every
+    // draft field, including a pending key, before binding the next source.
+    if target != instance {
+        target = instance
+        kind = sourceKind(kinds,existing)
+        name = jsonField(existing,"name")
+        account = jsonField(existing,"accountId")
+        location = jsonField(existing,"location")
+        chooseDefault = existing == "new"
+        baseUrl = jsonField(existing,"baseUrl")
+        apiKey = ""
+        enabled = existing == "new" || jsonField(existing,"enabled") == "true"
+        days = existing == "new" ? "7" : jsonField(existing,"lookbackDays")
+    }
+    plugin := jsonField(kind,"kind") == "plugin"
+    options := sortedLocations(locations)
+    if plugin && account != "" && chooseDefault && locations != "" {
+        chooseDefault = false
+        if options.length > 0 && options[0].flag("recommended") { location = options[0].get("location").encode() }
+    }
+    selected := selectedLocation(options,readJson(location))
+    guide := externalLink(jsonField(kind,"helpUrl"))
+    lookback := unsignedValue(days,0)
+    ready := lookback >= 1 && lookback <= 90 && lookback <= unsignedValue(jsonField(kind,"maxHistoryDays"),90) && kind != "" && (plugin ? account != "" && location != "" && location != "{}" : jsonField(kind,"kind") == "litellm" && trim(baseUrl) != "" && (trim(apiKey) != "" || jsonField(existing,"hasApiKey") == "true"))
+    return (
+        <div class="flex flex-col border border-border rounded-lg p-4">
+            <AiSelect id="ai-source-kind" locked={busy || existing != "new"} title="Source" selected={selectionId(kind,"ai-source-kind")} items={kinds} onPick={(v: string) => {
+                kind = v
+                account = ""
+                location = ""
+                chooseDefault = existing == "new"
+                apiKey = ""
+                opts := jsonSubArray(v,"accounts")
+                if jsonField(v,"kind") == "plugin" && opts.length == 1 {
+                    account = jsonField(opts[0],"id")
+                    onQuery(locationQuery(jsonField(opts[0],"id"),v))
+                }
+            }} />
+            {kind != "" ? (
+                <div class="flex flex-col gap-3 mt-1">
+                    <div class="flex flex-wrap gap-1 items-center text-xs text-on-surface-muted">
+                        <span class="whitespace-normal">{jsonField(kind,"description")}</span>
+                        {guide != "" ? <button class="underline" onClick={() => { openExternalUrl(guide) }}>Setup guide</button> : null}
+                    </div>
+                    {jsonField(kind,"queriesBillable") == "true" ? <span class="text-xs text-warning whitespace-normal">Reading this source runs a daily query that the provider bills to this account per GB scanned.</span> : null}
+                    {plugin ? (
+                        <div class="flex flex-col gap-3">
+                            {jsonSubArray(kind,"accounts").length == 0 ? (
+                                <div class="flex flex-col gap-1">
+                                    <span class="text-xs text-on-surface-tertiary">Account</span>
+                                    <p class="text-xs text-on-surface-muted">Connect an account of this provider first.</p>
+                                </div>
+                            ) : (
+                                <AiSelect id="ai-source-account" locked={busy} title="Account" selected={account} items={jsonSubArray(kind,"accounts")} onPick={(v: string) => {
+                                    account = jsonField(v,"id")
+                                    location = ""
+                                    chooseDefault = existing == "new"
+                                    if v != "" { onQuery(locationQuery(jsonField(v,"id"),kind)) }
+                                }} />
+                            )}
+                            {account != "" ? (
+                                options.length == 0 ? (
+                                    <div class="flex flex-col gap-1">
+                                        <span class="text-xs text-on-surface-tertiary">{jsonField(kind,"locationLabel")}</span>
+                                        {locations == "" ? <p role="status" class="text-xs text-on-surface-faint">Loading…</p>
+                                            : jsonField(locations,"error") != "" ? <p role="alert" class="text-xs text-danger whitespace-normal">{jsonField(locations,"error")}</p>
+                                            : <p role="status" class="text-xs text-on-surface-muted">Nothing to pick from in this account yet.</p>}
+                                    </div>
+                                ) : <AiSelect id="ai-source-location" locked={busy} title={jsonField(kind,"locationLabel")} selected={selected}
+                                    items={map(options,(item: Json) => item.encode())}
+                                    onPick={(v: string) => { chooseDefault = false; location = jsonField(v,"location") }} />
+                            ) : null}
+                            {jsonField(kind,"acceptsPrefix") == "true" && location != "" && location != "{}" ? (
+                                <AiInput label="Key prefix (optional)" id="ai-source-prefix" text={jsonField(location,"prefix")} hint="logs/requests/" secure={false}
+                                    onChange={(v: string) => { location = readJson(location).set("prefix",v).encode() }} />
+                            ) : null}
+                        </div>
+                    ) : (
+                        <div class="flex flex-col gap-3">
+                            <div class="flex"><AiInput label="Proxy URL" id="source-url" text={baseUrl} hint="https://litellm.example.com" secure={false} onChange={(v: string) => { baseUrl = v }} /></div>
+                            <div class="flex"><AiInput label="Admin key" id="source-key" text={apiKey} hint={jsonField(existing,"hasApiKey") == "true" ? "Leave blank to keep the stored key" : ""} secure={true} onChange={(v: string) => { apiKey = v }} /></div>
+                        </div>
+                    )}
+                    <div class="flex gap-3">
+                        <AiInput label="Name" id="source-name" text={name} hint={jsonField(kind,"label")} secure={false} onChange={(v: string) => { name = v }} />
+                        <div class="flex w-57">
+                            <AiInput label="First collection reaches back (days)" id="source-lookback" text={days} hint="7" secure={false} onChange={(v: string) => { days = v }} />
+                        </div>
+                    </div>
+                    <label class="flex items-center gap-2 text-sm text-on-surface-secondary" htmlFor="source-daily">
+                        <input ariaLabel="Collect daily" id="source-daily" class="size-[13px] shrink-0" type="checkbox" checked={enabled} onChange={(v: bool) => { enabled = v }} />
+                        <span>Collect daily</span>
+                    </label>
+                </div>
+            ) : null}
+            <div class="flex gap-2 mt-3">
+                <button class={primary()} disabled={busy || !ready} onClick={() => {
+                    if ready && !busy {
+                        body := sourceInput(readJson(kind),name,enabled,lookback,account,readJson(location),baseUrl,apiKey)
+                        onAction(existing == "new" ? "POST" : "PUT","/ai-attribution/sources" + (existing == "new" ? "" : "/" + encodeUrlComponent(jsonField(existing,"id"))),body.encode(),"")
+                    }
+                }}>{busy ? "Saving…" : existing == "new" ? "Add source" : "Save"}</button>
+                <button class="text-sm px-3 py-1.5 border border-border rounded-lg" onClick={() => { onClose() }}>Cancel</button>
+            </div>
+        </div>
+    )
+}
+
+func AttributionSummary(row: Json, kind: Json, source: bool) {
+    help := externalLink(row.text("lastErrorHelpUrl"))
+    return (
+        <div class="flex flex-col flex-1 min-w-0 gap-0.5">
+            <div class="flex items-center gap-2 text-sm text-on-surface-secondary">
+                <span>{row.text(source ? "name" : "label")}</span>
+                {!source ? <code class="text-xs text-on-surface-muted">{"caller:" + row.text("key")}</code>
+                    : !row.flag("enabled") ? <span class="text-xs text-on-surface-faint">Paused</span> : null}
+            </div>
+            <p class="text-xs text-on-surface-muted truncate">{source ? sourceLabel(row,kind) : "Metadata keys: " + join(strings(row.rows("metadataKeys")),", ")}</p>
+            {source ? (
+                <span class="text-xs text-on-surface-faint">{(row.text("collectedThrough") == "" ? "Not collected yet" : "Collected through " + row.text("collectedThrough")) + (kind.flag("queriesBillable") ? " · Queries are billed to this account" : "")}</span>
+            ) : null}
+            {row.text("lastError") != "" ? (
+                <div role="alert" class="flex flex-wrap gap-1 text-xs text-danger">
+                    <p class="whitespace-normal">{row.text("lastError")}</p>
+                    {help != "" ? <button class="underline" onClick={() => { openExternalUrl(help) }}>How to fix</button> : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func AttributionRows(items: string[], kinds: string[], source: bool, canEdit: bool, busy: bool, onEdit: (raw: string) => void, onAction: (method: string,path: string,body: string,msg: string) => void) {
+    endpoint := source ? "/ai-attribution/sources/" : "/ai-attribution/dimensions/"
+    return (
+        <div class="flex flex-col">
+            {items.length == 0 ? (
+                <span class="text-sm text-on-surface-muted whitespace-normal">{source ? "No sources yet. Add Bedrock invocation logs, a Cloudflare AI Gateway, a LiteLLM proxy, or JSONL request logs in S3." : "No dimensions yet. Without one, attribution still reports match rates and coverage but splits nothing by caller."}</span>
+            ) : (
+                items.map((item) => (
+                    <div class={source ? "flex items-start justify-between gap-3 py-3 border-b border-border" : "flex items-center justify-between gap-3 py-2 border-b border-border"}>
+                        <AttributionSummary row={readJson(item)} kind={readJson(sourceKind(kinds,item))} source={source} />
+                        {canEdit ? (
+                            <div class="flex gap-2 shrink-0">
+                                {source ? <button class={secondary()} disabled={busy} onClick={() => {
+                                    body := Json { from: dateDaysAgo(unsignedValue(jsonField(item,"lookbackDays"),7)) }
+                                    onAction("POST",endpoint + encodeUrlComponent(jsonField(item,"id")) + "/recollect",body.encode(),"")
+                                }}>Re-collect</button> : null}
+                                <button class={secondary()} ariaLabel={"Edit " + jsonField(item,source ? "name" : "label")} disabled={busy} onClick={() => { onEdit(item) }}>Edit</button>
+                                <button class={secondary()} ariaLabel={"Delete " + jsonField(item,source ? "name" : "label")} disabled={busy}
+                                    onClick={() => { onAction("DELETE",endpoint + encodeUrlComponent(jsonField(item,"id")),"","") }}>Delete</button>
+                            </div>
+                        ) : null}
+                    </div>
+                ))
+            )}
+        </div>
+    )
+}
+
+export func AiAttributionSettingsSection(scope: string, sourceSaved: number, dimensionSaved: number, refreshed: number, pending: string, problem: string, sources: string, dimensions: string, kinds: string, stats: string, spend: string, locations: string, grants: string[], onQuery: (path: string) => void, onAction: (method: string,path: string,body: string,msg: string) => void) {
+    var editingSource = ""
+    var editingDim = ""
+    var lastSource = ""
+    var lastDimension = ""
+    var sourceEditor = 0
+    var dimensionEditor = 0
+    sourceScope := scope + "/" + sourceSaved
+    dimensionScope := scope + "/" + dimensionSaved
+    if lastSource != sourceScope { lastSource = sourceScope; editingSource = "" }
+    if lastDimension != dimensionScope { lastDimension = dimensionScope; editingDim = "" }
+    writeSources := hasOrgPermission(grants,"org:settings:write")
+    writeDimensions := hasOrgPermission(grants,"costs:write")
+    return (
+        <div class="flex flex-col gap-6 w-full">
+            {problem != "" ? <p class="text-sm text-danger whitespace-normal" role="alert">{problem}</p> : null}
+            <span class="text-sm text-on-surface-muted whitespace-normal">{"Split AI spend by team, user, feature or customer using per-request logs, scaled to match the bill. Anything the logs don’t explain stays (unattributed). Billed totals never change."}</span>
+            <div class="rounded-xl border border-border p-5 flex flex-col gap-3">
+                <div class="flex items-start gap-4">
+                    <div class="flex flex-1 flex-col gap-1 min-w-0">
+                        <span class="text-sm font-semibold">Request-log sources</span>
+                        <span class="text-xs text-on-surface-muted whitespace-normal">{"Where per-request logs live. Each closed day is read once and folded into daily totals per model and mapped metadata; raw requests are never stored."}</span>
+                    </div>
+                    {writeSources ? <button class="px-3 py-1.5 text-sm font-medium rounded-lg bg-accent text-on-accent" disabled={pending != ""} onClick={() => { editingSource = editingSource == "new" ? "" : "new"; sourceEditor = sourceEditor + 1 }}>{editingSource != "new" ? <div class="w-14 flex flex-col items-center"><span>Add</span><span>source</span></div> : <span>Cancel</span>}</button> : <div />}
+                </div>
+                <div class="flex flex-col">
+                    {editingSource != "" && writeSources ? (
+                        <div class="mb-4 flex flex-col"><SourceForm instance={sourceScope + "/" + sourceEditor + "/" + (editingSource == "new" ? "new" : jsonField(editingSource,"id"))} busy={pending != ""} existing={editingSource} kinds={jsonSubArray(kinds,"sourceKinds")} locations={locations} onQuery={onQuery} onClose={() => { editingSource = "" }} onAction={onAction} /></div>
+                    ) : <div />}
+                    <AttributionRows items={jsonSubArray(sources,"sources")} kinds={jsonSubArray(kinds,"sourceKinds")} busy={pending != ""} source={true} canEdit={writeSources} onEdit={(v: string) => {
+                        editingSource = v; sourceEditor = sourceEditor + 1
+                        if jsonField(v,"kind") == "plugin" { onQuery(locationQuery(jsonField(v,"accountId"),v)) }
+                    }} onAction={onAction} />
+                </div>
+            </div>
+            <div class="rounded-xl border border-border p-5 flex flex-col gap-3">
+                <div class="flex items-start gap-4">
+                    <div class="flex flex-1 flex-col gap-1 min-w-0">
+                        <span class="text-sm font-semibold">Caller dimensions</span>
+                        <p class="text-xs text-on-surface-muted whitespace-normal">Map request-metadata keys to a dimension (first match wins), usable anywhere as the tag key <code>{"caller:<key>"}</code>. Changes apply from the next collection; re-collect a source to backfill.</p>
+                    </div>
+                    {writeDimensions && jsonSubArray(dimensions,"dimensions").length < 6 ? <button class="px-3 py-1.5 text-sm font-medium rounded-lg bg-accent text-on-accent" disabled={pending != ""} onClick={() => { editingDim = editingDim == "new" ? "" : "new"; dimensionEditor = dimensionEditor + 1 }}>{editingDim != "new" ? <div class="flex flex-col items-center"><span>Add</span><span>dimension</span></div> : <span>Cancel</span>}</button> : <div />}
+                </div>
+                <div class="flex flex-col">
+                    {editingDim != "" && writeDimensions ? (
+                        <div class="mb-4 flex flex-col"><DimensionForm instance={dimensionScope + "/" + dimensionEditor + "/" + (editingDim == "new" ? "new" : jsonField(editingDim,"id"))} busy={pending != ""} existing={editingDim} sources={jsonSubArray(sources,"sources")} dimensions={jsonSubArray(dimensions,"dimensions")} onClose={() => { editingDim = "" }} onAction={onAction} /></div>
+                    ) : <div />}
+                    <AttributionRows items={jsonSubArray(dimensions,"dimensions")} kinds={jsonSubArray(kinds,"sourceKinds")} busy={pending != ""} source={false} canEdit={writeDimensions} onEdit={(v: string) => { editingDim = v; dimensionEditor = dimensionEditor + 1 }} onAction={onAction} />
+                </div>
+            </div>
+            <AiCoverage scope={scope} refreshed={refreshed} stats={readJson(stats)} spend={readJson(spend)} dimensions={readJson(dimensions)} query={onQuery} />
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, fail, renderHtml } from "std/testing"
+    import { contains } from "std/str"
+
+    [test]
+    func source_and_dimension_permissions_expose_only_their_own_controls_and_retain_visible_errors() {
+        display := (grants: string[]) => renderHtml(
+            AiAttributionSettingsSection(
+                "fixture/" + join(grants, ","),
+                0,
+                0,
+                0,
+                "",
+                "Attribution request unavailable",
+                Json {
+                    sources: [
+                        Json { id: "source", kind: "litellm", sourceKindId: "litellm", name: "Synthetic source" },
+                    ],
+                }.encode(),
+                Json {
+                    dimensions: [
+                        Json { id: "dim", key: "team", label: "Team", metadataKeys: ["team"] },
+                    ],
+                }.encode(),
+                Json {
+                    sourceKinds: [
+                        Json { kind: "litellm", sourceKindId: "litellm", label: "LiteLLM" },
+                    ],
+                }.encode(),
+                "{}",
+                "{}",
+                "",
+                grants,
+                (path: string) => { fail("Unexpected query during static render: " + path) },
+                (method: string, path: string, body: string, msg: string) => {
+                    fail("Unexpected action during static render: " + method + " " + path)
+                },
+            ),
+        )
+        readOnly := display([])
+        assertContains(readOnly, "Synthetic source")
+        assertContains(readOnly, "Metadata keys: team")
+        assertContains(readOnly, "Attribution request unavailable")
+        assertContains(readOnly, "role=\"alert\"")
+        for label in [
+            "Re-collect",
+            "Delete Synthetic source",
+            "Edit Synthetic source",
+            "Delete Team",
+            "Edit Team",
+        ] {
+            assert(!contains(readOnly, label))
+        }
+
+        sourcesHtml := display(["\"org:settings:write\""])
+        assertContains(sourcesHtml, "Re-collect")
+        assertContains(sourcesHtml, "Edit Synthetic source")
+        assert(!contains(sourcesHtml, "Delete Team"))
+
+        dimsHtml := display(["\"costs:write\""])
+        assertContains(dimsHtml, "Edit Team")
+        assertContains(dimsHtml, "Delete Team")
+        assert(!contains(dimsHtml, "Re-collect"))
+        assert(!contains(dimsHtml, "Edit Synthetic source"))
+    }
+
+    [test]
+    func caller_presets_stable_observed_order_and_bounded_suggestions() {
+        assertEq(dimensionPreset("Team"), ["team", "team_id", "user_api_key_team_alias"])
+        assertEq(dimensionSlug("Team"), "team")
+        assertEq(dimensionPreset("User"), ["user", "user_id", "end_user"])
+        assertEq(dimensionSlug("User"), "user")
+        assertEq(dimensionPreset("Feature"), ["feature", "app", "application"])
+        assertEq(dimensionSlug("Feature"), "feature")
+        assertEq(dimensionPreset("Customer"), ["customer", "customer_id", "tenant"])
+        assertEq(dimensionSlug("Customer"), "customer")
+
+        assertEq(dimensionSlug("Cost Center"), "cost-center")
+        assertEq(dimensionSlug("my...team"), "my-team")
+        assertEq(dimensionSlug("#_abc  DAY1!"), "-_abc-day1-")
+        assertEq(dimensionSlug("Multiple + spaces"), "multiple-spaces")
+        assertEq(dimensionSlug("Already-normalized"), "already-normalized")
+
+        keys := observedKeys([
+            Json { observedMetadataKeys: Json { team: 3, division: 1, account: 1 } }.encode(),
+            Json { observedMetadataKeys: Json { department: 1, account: 5 } }.encode(),
+        ])
+        assertEq(keys, ["account", "team", "division", "department"])
+        assertEq(metadataSuggestions(keys, ["team"]), ["account", "division", "department"])
+
+        var many: string[] = []
+        var i = 0
+        for i < 19 {
+            many.push("" + i)
+            i = i + 1
+        }
+        assertEq(metadataSuggestions(many, ["0"]).length, 12)
+    }
+}

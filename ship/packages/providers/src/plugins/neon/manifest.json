@@ -1,0 +1,34 @@
+{
+  "id": "neon",
+  "egressHosts": ["*.neon.tech"],
+  "displayName": "Neon",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#0A0A0A\"/>\n    <g transform=\"translate(18,18) scale(1)\">\n      <path d=\"M63 0.018V63.553L38.418 42.25V63.553H0V0L63 0.018ZM7.723 55.839H30.695V25.324L55.278 47.048V7.729L7.723 7.716V55.839Z\" fill=\"#00E599\"/>\n    </g>\n  </svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "A Neon API key. Generate one at https://console.neon.tech/app/settings/api-keys",
+      "sensitive": true,
+      "placeholder": "neon_..."
+    }
+  ],
+  "costs": {
+    "focus": {
+      "default": {
+        "category": "Databases",
+        "subcategory": "Relational Databases"
+      }
+    },
+    "dimensions": ["service", "resource"],
+    "maxHistoryDays": 60
+  },
+  "statusFeed": {
+    "url": "https://api.status.io/1.0/status/6878fc85709daa75be6c7e3c",
+    "format": "custom-json",
+    "statusPageUrl": "https://neonstatus.com"
+  },
+  "ciCredential": {
+    "description": "The connection's API key as NEON_API_KEY, which the Neon CLI reads, to create and delete branches for a job.",
+    "shortLived": false
+  }
+}

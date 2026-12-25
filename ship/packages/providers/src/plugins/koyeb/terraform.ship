@@ -1,0 +1,109 @@
+import { jsonValue } from "std/json"
+import { toLower, len, substring, contains } from "std/str"
+import {
+    fieldBool,
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef
+} from "@infrawrench/ship-plugin-base"
+
+func secretVarName(name: string) string {
+    lower := toLower(name)
+    var out = ""
+    var i = 0
+    n := len(lower)
+    for i < n {
+        ch := substring(lower, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyz0123456789_", ch) {
+            out = out + ch
+        } else {
+            out = out + "_"
+        }
+        i = i + 1
+    }
+    return "koyeb_secret_" + out
+}
+
+export func mapKoyebTerraformResource(r: Json) Json {
+    fields := r.get("fields")
+    rt := r.text("resourceTypeId")
+    nameField := fieldString(fields, "name")
+    name := nameField != "" ? nameField : r.text("displayName")
+
+    if rt == "app" {
+        return Json {
+            resource: Json {
+                "type": "koyeb_app",
+                name,
+                attributes: Json { name: tfStr(name) },
+                importId: r.text("externalId"),
+                comments: [
+                    "The koyeb provider reads its API token from the KOYEB_TOKEN environment variable."
+                ]
+            }
+        }
+    }
+
+    if rt == "secret" {
+        if fieldString(fields, "type") != "SIMPLE" { return jsonValue(null) }
+        variable := secretVarName(name)
+        return Json {
+            resource: Json {
+                "type": "koyeb_secret",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    value: tfRef("var." + variable)
+                },
+                importId: r.text("externalId")
+            },
+            variables: [
+                Json {
+                    name: variable,
+                    description: "Value of the Koyeb secret " + name,
+                    sensitive: true
+                }
+            ]
+        }
+    }
+
+    if rt == "volume" {
+        region := fieldString(fields, "region")
+        sizeVal := fieldNumber(fields, "sizeGb")
+        if region == "" || sizeVal.kind() != "number" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            region: tfStr(region),
+            max_size: tfNum(sizeVal.asNum())
+        }
+        if fieldBool(fields, "readOnly") {
+            attrs = attrs.set("read_only", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "koyeb_volume",
+                name,
+                attributes: attrs,
+                importId: r.text("externalId")
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func koyebTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "koyeb",
+            source: "koyeb/koyeb",
+            version: "~> 0.2"
+        },
+        providerConfig: Json {},
+        variables: [],
+        supportedResourceTypeIds: ["app", "secret", "volume"]
+    }
+}

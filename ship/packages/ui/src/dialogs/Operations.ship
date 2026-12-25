@@ -1,0 +1,90 @@
+import { Association } from "../components/resources/Association"
+import { Command } from "../components/resources/Command"
+import { Connection } from "../components/resources/Connection"
+import { LeaseEditor } from "../components/resources/LeaseEditor"
+import { Spotlight } from "../components/resources/Spotlight"
+import { Workspace } from "../state/Workspace"
+
+export func OperationsDialogHost(app: Workspace, kind: string, dialogId: string) {
+    if kind == "search" {
+        return (
+            <Spotlight org={app.session.orgId} token={app.session.token} instance={dialogId} connect={true}
+                selectHit={(item: string) => {
+                    app.tools.resourceSource = item
+                    app.dialog.kind = "connection"
+                }}
+                close={() => {
+                    app.dialog.kind = ""
+                    app.tools.resourceSource = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                }} />
+        )
+    }
+    if kind == "connection" {
+        return (
+            <Connection org={app.session.orgId} token={app.session.token} instance={dialogId} source={app.tools.resourceSource} target={app.dialog.payload}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                close={(refresh: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.tools.resourceSource = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh {
+                        app.tools.resourceRevision = app.tools.resourceRevision + 1
+                        app.nav.toast = "Resource connected."
+                    }
+                }} />
+        )
+    }
+    if kind == "command" {
+        return (
+            <Command org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                close={(refresh: bool, message: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.tools.resourceSource = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.resourceRevision = app.tools.resourceRevision + 1 }
+                    if message != "" { app.nav.toast = message }
+                }} />
+        )
+    }
+    if kind == "association" && app.session.orgId != "" {
+        return (
+            <Association org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                close={(refresh: bool, message: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.tools.resourceSource = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.resourceRevision = app.tools.resourceRevision + 1 }
+                    if message != "" { app.nav.toast = message }
+                }} />
+        )
+    }
+    if kind == "lease" && app.session.orgId != "" {
+        return (
+            <LeaseEditor org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                close={(refresh: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.tools.resourceSource = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.panelRevision = app.tools.panelRevision + 1 }
+                }} />
+        )
+    }
+    return <div class="hidden" />
+}

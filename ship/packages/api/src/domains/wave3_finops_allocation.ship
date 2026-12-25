@@ -1,0 +1,2680 @@
+import { cleanTagPolicy, tagViolations } from "../tag_gate"
+import { dropCards } from "../cards"
+import { rowProblem } from "../pushed_rows"
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { SqlDb, sqlExec, sqlQuery, sqlQueryOne } from "std/sql"
+import { eprintln } from "std/io"
+import { dict, Dict, includes, compareText, slice, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { trim, toLower, toUpper, startsWith, endsWith, contains, split, replace, len, substring, indexOf } from "std/str"
+import { floor, round, trunc, max, finite, parseNumber } from "std/math"
+import { isoFromMillis } from "std/time"
+import { compareLabels } from "std/intl"
+import { testPattern } from "std/regex"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import { Alert, appUrl, keepRecipients, postTeams, recipientsOf, replyInThreads, teamsCard } from "../deliver"
+import { budgetStatus } from "../budget_status"
+import { currencySettings, explainRate, feedRate, openBook, publishedOn, rateOn } from "../currency"
+import { daySpan } from "../ranges"
+import { rateKey, ratesIn, storeRates } from "../rate_file"
+import { broken, findRow, refusal, rowsOrLog } from "../found"
+import { Batch, changeIn, rowsIn, together } from "../trials"
+import { cardPlacements, placementsIn } from "../cards"
+import { createdIso, nowUnix, newId, listDomainRecords, listDomainRecordsFiltered, getDomainRecord, updatedIso, upsertDomainRecord, deleteDomainRecord, appendRoutes } from "../store"
+import { carriesTags, tagsOf } from "../tags"
+import { currentMillis, hasPermission, isoAt, jsonColumn, recordAuditEvent, recordBareEvent, stringsOf, timeOrNull } from "../auth"
+import { CostView, costRows, emptyCosts, heldRows, ownerForNew, reaches, viewOf, writeCosts } from "../cost_rows"
+import { countTag, inUse, requeueBuiltOn, tagUsers } from "../virtual_tag_pass"
+import { metricsOf, referenceProblem, tagProblem, tidyTag } from "../virtual_tags"
+
+// ============================================================================
+// Domain Record Keys
+// ============================================================================
+
+const UPLOAD_TAG = "infrawrench:upload"
+const DOM_BUDGETS = "budgets"
+const DOM_BUDGET_EVENTS = "budget_events"
+const DOM_COST_ANNOTATIONS = "cost_annotations"
+const DOM_SAVED_FILTERS = "saved_filters"
+const DOM_COST_CENTRES = "cost_centres"
+const DOM_ALLOC_RULES = "cost_allocation_rules"
+const DOM_CURRENCY_RATES = "currency_rates"
+const DOM_TAG_KEY_SETTINGS = "tag_key_settings"
+const DOM_TAG_POLICY = "tag_policy"
+const DOM_VIRTUAL_TAGS = "virtual_tags"
+const DOM_CUSTOM_SOURCES = "custom_cost_sources"
+const DOM_CUSTOM_UPLOADS = "custom_cost_uploads"
+
+const MAX_HIERARCHY_DEPTH = 4
+const MAX_STORED_RATES = 2000
+const MAX_CUSTOM_ROWS_PER_CHUNK = 5000
+const MAX_CUSTOM_ROWS_PER_UPLOAD = 1000000
+const MAX_UPLOAD_DAYS = 1098
+const UPLOAD_CLOSED = "This upload is already complete; start a new upload to add rows."
+
+const EXCHANGE_RATE_CSV_TEMPLATE = "from,to,rate,effective_from,effective_to,billing_period\n" +
+    "EUR,USD,1.08,2026-01-01,,\n" +
+    "GBP,USD,1.27,2026-03-01,2026-03-31,\n" +
+    "JPY,USD,0.0067,,,2026-04\n"
+
+// ============================================================================
+// Shared Helpers: Dates, Formatting, Validation, Sorting
+// ============================================================================
+
+func isoFromSec(sec: number) string {
+    if sec <= 0 { return isoFromMillis(0) }
+    return isoFromMillis(sec * 1000)
+}
+
+func pad2(n: number) string {
+    v := floor(n)
+    if v < 10 && v >= 0 { return "0" + v }
+    return "" + v
+}
+
+func pad4(n: number) string {
+    v := floor(n)
+    if v < 10 && v >= 0 { return "000" + v }
+    if v < 100 && v >= 0 { return "00" + v }
+    if v < 1000 && v >= 0 { return "0" + v }
+    return "" + v
+}
+
+func isValidIsoDay(raw: string) bool {
+    if !testPattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "", raw) { return false }
+    yr := parseNumber(substring(raw, 0, 4))
+    mo := parseNumber(substring(raw, 5, 7))
+    dy := parseNumber(substring(raw, 8, 10))
+    if mo < 1 || mo > 12 { return false }
+    maxD := daysInMonth(yr, mo)
+    return dy >= 1 && dy <= maxD
+}
+
+func isValidCurrencyCode(raw: string) bool {
+    return testPattern("^[A-Z]{3}$", "", raw)
+}
+
+func isLeapYear(yr: number) bool {
+    if yr % 400 == 0 { return true }
+    if yr % 100 == 0 { return false }
+    return yr % 4 == 0
+}
+
+func daysInMonth(yr: number, mo: number) number {
+    if mo == 2 { return isLeapYear(yr) ? 29 : 28 }
+    if mo == 4 || mo == 6 || mo == 9 || mo == 11 { return 30 }
+    return 31
+}
+
+func dayFromSec(sec: number) string {
+    iso := isoFromSec(sec)
+    if len(iso) >= 10 { return substring(iso, 0, 10) }
+    return "2026-01-01"
+}
+
+func addDaysToDay(dayStr: string, delta: number) string {
+    var yr = parseNumber(substring(dayStr, 0, 4))
+    var mo = parseNumber(substring(dayStr, 5, 7))
+    var dy = parseNumber(substring(dayStr, 8, 10))
+    var rem = floor(delta)
+    for rem > 0 {
+        dim := daysInMonth(yr, mo)
+        if dy + rem <= dim {
+            dy = dy + rem
+            rem = 0
+        } else {
+            rem = rem - (dim - dy + 1)
+            dy = 1
+            mo = mo + 1
+            if mo > 12 {
+                mo = 1
+                yr = yr + 1
+            }
+        }
+    }
+    for rem < 0 {
+        if dy + rem >= 1 {
+            dy = dy + rem
+            rem = 0
+        } else {
+            rem = rem + dy
+            mo = mo - 1
+            if mo < 1 {
+                mo = 12
+                yr = yr - 1
+            }
+            dy = daysInMonth(yr, mo)
+        }
+    }
+    return pad4(yr) + "-" + pad2(mo) + "-" + pad2(dy)
+}
+
+func parseJsonStringList(val: Json) string[] {
+    var out: string[] = []
+    if val.kind() != "array" { return out }
+    for item in val.list() {
+        if item.kind() == "string" {
+            out.push(item.asText())
+        }
+    }
+    return out
+}
+
+func jsonStrings(arr: string[]) Json {
+    var items: Json[] = []
+    for s in arr {
+        items.push(jsonValue(s))
+    }
+    return jsonValue(items)
+}
+
+func emptyJsonArr() Json {
+    var items: Json[] = []
+    return jsonValue(items)
+}
+
+func emptyStrArr() string[] {
+    var items: string[] = []
+    return items
+}
+
+func nullOrStr(val: string) Json {
+    return val != "" ? jsonValue(val) : jsonValue(null)
+}
+
+func round2(n: number) number {
+    return round(n * 100) / 100
+}
+
+func round6(n: number) number {
+    return round(n * 1000000) / 1000000
+}
+
+func parseIntStrict(val: Json) number {
+    if val.kind() != "number" { return -999999999 }
+    n := val.asNum()
+    if !finite(n) || trunc(n) != n { return -999999999 }
+    return n
+}
+
+func sortJsonByTextField(items: Json[], field: string, desc: bool) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        key := out[i]
+        keyText := toLower(key.text(field))
+        var j = i - 1
+        for j >= 0 {
+            curText := toLower(out[j].text(field))
+            cmp := compareText(curText, keyText)
+            shouldMove := desc ? (cmp < 0) : (cmp > 0)
+            if !shouldMove { break }
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = key
+        i = i + 1
+    }
+    return out
+}
+
+func sortJsonByNumThenCreated(items: Json[], numField: string) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        key := out[i]
+        kn := key.num(numField)
+        kc := key.num("createdAt")
+        var j = i - 1
+        for j >= 0 {
+            cn := out[j].num(numField)
+            cc := out[j].num("createdAt")
+            if cn < kn || (cn == kn && cc <= kc) { break }
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = key
+        i = i + 1
+    }
+    return out
+}
+
+func lookupUserSummary(db: SqlDb, userId: string) Json {
+    if userId == "" { return jsonValue(null) }
+    return match sqlQueryOne(db, "SELECT id, email, COALESCE(display_name, '') AS name FROM users WHERE id = $1", [jsonValue(userId)]) {
+        err(_) => Json { id: userId, name: jsonValue(null), email: jsonValue(null) },
+        ok(row) => {
+            if !row.present() || row.text("id") == "" {
+                return Json { id: userId, name: jsonValue(null), email: jsonValue(null) }
+            }
+            return Json {
+                id: row.text("id"),
+                name: nullOrStr(row.text("name")),
+                email: nullOrStr(row.text("email"))
+            }
+        },
+    }
+}
+
+func lookupUserDisplayName(db: SqlDb, userId: string) string {
+    u := lookupUserSummary(db, userId)
+    if !u.present() { return "" }
+    if u.text("name") != "" { return u.text("name") }
+    return u.text("email")
+}
+
+// ============================================================================
+// Shared Helpers: ECB Reference FX Rates & Org Currency Lookup
+// ============================================================================
+
+func saveCurrencySettings(db: SqlDb, orgId: string, settings: Json, stamp: number) bool {
+    now := jsonValue(isoAt(stamp))
+    return match sqlExec(
+        db,
+        "INSERT INTO org_currency_settings (organization_id, display_currency, auto_rates, rate_basis, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (organization_id) DO UPDATE SET display_currency = excluded.display_currency, auto_rates = excluded.auto_rates, rate_basis = excluded.rate_basis, updated_at = excluded.updated_at",
+        [jsonValue(orgId), settings.get("displayCurrency"), jsonValue(settings.flag("autoRates")), jsonValue(settings.text("rateBasis")), now, now]
+    ) {
+        ok(_) => true,
+        err(_) => false,
+    }
+}
+
+func formatExchangeRateView(rec: Json) Json {
+    effTo := rec.get("effectiveTo")
+    return Json {
+        id: rec.text("id"),
+        fromCurrency: rec.text("fromCurrency"),
+        toCurrency: rec.text("toCurrency"),
+        rate: rec.text("rate"),
+        effectiveFrom: rec.text("effectiveFrom"),
+        effectiveTo: effTo.kind() == "string" && effTo.asText() != "" ? effTo : jsonValue(null),
+        createdBy: nullOrStr(rec.text("createdBy")),
+        createdAt: createdIso(rec),
+        updatedAt: updatedIso(rec)
+    }
+}
+
+func fxFeedStatusJson(db: SqlDb) Json {
+    row := match sqlQueryOne(db, "SELECT CAST(latest_rate_date AS TEXT) AS latest, CAST(earliest_rate_date AS TEXT) AS earliest, currencies, last_success_at, last_error FROM fx_rate_feed_state WHERE source = 'ecb'", []) {
+        ok(r) => r,
+        err(_) => jsonValue(null),
+    }
+    var currencies = stringsOf(jsonColumn(row, "currencies"))
+    if currencies.length > 0 && !includes(currencies, "EUR") { currencies.push("EUR") }
+    return Json {
+        source: "ecb",
+        sourceName: "European Central Bank euro foreign exchange reference rates",
+        sourceUrl: "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html",
+        latestRateDate: nullOrStr(row.text("latest")),
+        earliestRateDate: nullOrStr(row.text("earliest")),
+        currencies: jsonStrings(sortedText(currencies)),
+        lastSuccessAt: timeOrNull(row, "last_success_at"),
+        lastError: nullOrStr(row.text("last_error"))
+    }
+}
+
+func sortedText(items: string[]) string[] {
+    var out: string[] = []
+    var last = ""
+    // Smallest first, each one once.
+    for out.length < items.length {
+        var next = ""
+        for item in items {
+            if compareText(item, last) > 0 && (next == "" || compareText(item, next) < 0) { next = item }
+        }
+        if next == "" { return out }
+        out.push(next)
+        last = next
+    }
+    return out
+}
+
+// ============================================================================
+// Shared Helpers: Cost Data Loading, Matching & Billing Rule Engine
+// ============================================================================
+
+func addToCurrencyMap(m: Dict<number>, curr: string, delta: number) void {
+    cur := m.getOr(curr, 0)
+    m.put(curr, round6(cur + delta))
+}
+
+func dictNumbersToJson(m: Dict<number>) Json {
+    var obj = Json {}
+    for k in m.keys() {
+        obj = obj.set(k, jsonValue(round2(m.getOr(k, 0))))
+    }
+    return obj
+}
+
+// Evaluates simple safe pricing expressions of the form `cost * K`, `cost + K`,
+// `cost - K`, or `if service == "X" then cost * K else cost`.
+// Evaluates simple cost-query-language predicates like `provider = 'aws' AND service = 'EC2'`.
+// ============================================================================
+// Shared Helper: Minimal Valid PDF 1.4 Renderer (Pure String)
+// ============================================================================
+
+// ============================================================================
+// SECTION 1: BUDGETS (7 routes)
+// ============================================================================
+
+func listActiveBudgets(db: SqlDb, orgId: string) Json[] {
+    all := listDomainRecords(db, DOM_BUDGETS, orgId)
+    var out: Json[] = []
+    for b in all {
+        if b.text("deletedAt") == "" {
+            out.push(b)
+        }
+    }
+    return out
+}
+
+func budgetDepthFromRoot(byId: Dict<Json>, budgetId: string) number {
+    var depth = 1
+    var cur = budgetId
+    var guard = 0
+    for guard < 16 {
+        rec := byId.getOr(cur, Json {})
+        pid := rec.text("parentBudgetId")
+        if pid == "" { break }
+        depth = depth + 1
+        cur = pid
+        guard = guard + 1
+    }
+    return depth
+}
+
+func budgetMaxSubtreeDepth(allBudgets: Json[], rootId: string) number {
+    var best = 1
+    for b in allBudgets {
+        if b.text("parentBudgetId") == rootId {
+            sub := 1 + budgetMaxSubtreeDepth(allBudgets, b.text("id"))
+            if sub > best { best = sub }
+        }
+    }
+    return best
+}
+
+func budgetHasAncestor(byId: Dict<Json>, nodeId: string, candidateAncestorId: string) bool {
+    var cur = nodeId
+    var guard = 0
+    for guard < 16 {
+        if cur == candidateAncestorId { return true }
+        rec := byId.getOr(cur, Json {})
+        pid := rec.text("parentBudgetId")
+        if pid == "" { break }
+        cur = pid
+        guard = guard + 1
+    }
+    return false
+}
+
+func formatBudgetFull(orgId: string, rec: Json) Json {
+    periodVal := rec.get("period").kind() == "object" ? rec.get("period") : jsonValue(null)
+    usageAmt := rec.get("usageAmount").kind() == "number" ? rec.get("usageAmount") : jsonValue(null)
+    return Json {
+        id: rec.text("id"),
+        organizationId: orgId,
+        name: rec.text("name"),
+        amountCents: floor(rec.num("amountCents")),
+        currency: rec.text("currency") != "" ? rec.text("currency") : "USD",
+        filters: rec.get("filters").kind() == "array" ? rec.get("filters") : emptyJsonArr(),
+        savedFilterId: nullOrStr(rec.text("savedFilterId")),
+        scenarioModelId: nullOrStr(rec.text("scenarioModelId")),
+        thresholds: rec.get("thresholds").kind() == "array" ? rec.get("thresholds") : emptyJsonArr(),
+        costBasis: rec.text("costBasis") != "" ? rec.text("costBasis") : "cash",
+        useAdjustedSpend: rec.flag("useAdjustedSpend"),
+        emailRecipients: storedRecipients(rec),
+        createdByUserId: nullOrStr(rec.text("createdByUserId")),
+        deletedAt: nullOrStr(rec.text("deletedAt")),
+        createdAt: createdIso(rec),
+        updatedAt: updatedIso(rec),
+        measure: rec.text("measure") == "usage" ? "usage" : "cost",
+        usageUnit: nullOrStr(rec.text("usageUnit")),
+        usageAmount: usageAmt,
+        period: periodVal,
+        parentBudgetId: nullOrStr(rec.text("parentBudgetId")),
+        visibilityUserId: nullOrStr(rec.text("visibilityUserId"))
+    }
+}
+
+struct BudgetValidation {
+    valid: bool
+    message: string
+    record: Json
+}
+
+func storedRecipients(rec: Json) Json {
+    saved := recipientsOf(rec.get("emailRecipients"))
+    return Json { userIds: saved.userIds, addresses: saved.addresses }
+}
+
+func byStart(periods: Json[]) Json[] { return sorted(periods, (a: Json, b: Json) => compareText(a.text("start"), b.text("start"))) }
+
+// What a budget's figures are counted in: "USD", or "tokens (usage)".
+func countedIn(b: Json) string { return b.text("measure") == "usage" ? b.text("usageUnit") + " (usage)" : b.text("currency") }
+
+func validateBudgetPayload(
+    ctx: RouteContext,
+    orgId: string,
+    body: Json,
+    existingId: string,
+    existingRec: Json,
+    userId: string
+) BudgetValidation {
+    name := trim(body.text("name"))
+    if name == "" || len(name) > 120 {
+        return BudgetValidation { valid: false, message: "name must be between 1 and 120 characters", record: Json {} }
+    }
+
+    measure := body.text("measure") != "" ? body.text("measure") : "cost"
+    if measure != "cost" && measure != "usage" {
+        return BudgetValidation { valid: false, message: "measure must be cost or usage", record: Json {} }
+    }
+
+    costBasis := body.text("costBasis") != "" ? body.text("costBasis") : "cash"
+    if costBasis != "cash" && costBasis != "amortized" && costBasis != "blended" {
+        return BudgetValidation { valid: false, message: "costBasis must be cash, amortized, or blended", record: Json {} }
+    }
+
+    currRaw := body.text("currency") != "" ? toUpper(trim(body.text("currency"))) : "USD"
+    if !isValidCurrencyCode(currRaw) {
+        return BudgetValidation { valid: false, message: "currency must be a 3-letter ISO 4217 code", record: Json {} }
+    }
+
+    // Thresholds validation: 1..10 items
+    rawThresh := body.get("thresholds")
+    if rawThresh.kind() != "array" || rawThresh.list().length < 1 || rawThresh.list().length > 10 {
+        return BudgetValidation { valid: false, message: "thresholds must contain between 1 and 10 entries", record: Json {} }
+    }
+    var cleanThresholds: Json[] = []
+    for t in rawThresh.list() {
+        tKind := t.text("type")
+        if tKind != "actual" && tKind != "forecast" {
+            return BudgetValidation { valid: false, message: "threshold type must be actual or forecast", record: Json {} }
+        }
+        pct := parseIntStrict(t.get("percent"))
+        if pct < 1 || pct > 1000 {
+            return BudgetValidation { valid: false, message: "threshold percent must be an integer between 1 and 1000", record: Json {} }
+        }
+        cleanThresholds.push(Json { "type": tKind, percent: pct })
+    }
+
+    // Period validation
+    var periodVal = jsonValue(null)
+    var isExplicit = false
+    rawPeriod := body.get("period")
+    if rawPeriod.present() && rawPeriod.kind() != "null" {
+        if rawPeriod.kind() != "object" {
+            return BudgetValidation { valid: false, message: "period must be an object or null", record: Json {} }
+        }
+        pk := rawPeriod.text("kind")
+        if pk == "recurring" {
+            unit := rawPeriod.text("unit")
+            if unit != "week" && unit != "month" && unit != "quarter" && unit != "year" {
+                return BudgetValidation { valid: false, message: "recurring period unit must be week, month, quarter, or year", record: Json {} }
+            }
+            interval := parseIntStrict(rawPeriod.get("interval"))
+            if interval < 1 || interval > 12 {
+                return BudgetValidation { valid: false, message: "recurring period interval must be between 1 and 12", record: Json {} }
+            }
+            sd := trim(rawPeriod.text("startDate"))
+            if !isValidIsoDay(sd) {
+                return BudgetValidation { valid: false, message: "The period start date is not a valid date.", record: Json {} }
+            }
+            periodVal = Json { kind: "recurring", unit, interval, startDate: sd }
+        } else if pk == "explicit" {
+            isExplicit = true
+            plist := byStart(rawPeriod.rows("periods"))
+            if plist.length < 1 || plist.length > 60 {
+                return BudgetValidation { valid: false, message: "explicit periods must contain between 1 and 60 entries", record: Json {} }
+            }
+            var cleanPeriods: Json[] = []
+            var prevStart = ""
+            var prevEnd = ""
+            for p in plist {
+                st := trim(p.text("start"))
+                en := trim(p.text("end"))
+                if !isValidIsoDay(st) || !isValidIsoDay(en) {
+                    return BudgetValidation { valid: false, message: "Every period needs a valid start and end date.", record: Json {} }
+                }
+                if compareText(st, en) > 0 {
+                    return BudgetValidation { valid: false, message: "The period starting " + st + " ends before it starts.", record: Json {} }
+                }
+                if prevEnd != "" && compareText(st, prevEnd) <= 0 {
+                    return BudgetValidation { valid: false, message: "The periods starting " + prevStart + " and " + st + " overlap.", record: Json {} }
+                }
+                if measure == "cost" {
+                    ac := parseIntStrict(p.get("amountCents"))
+                    if ac <= 0 {
+                        return BudgetValidation { valid: false, message: "The period starting " + st + " needs an amount greater than zero.", record: Json {} }
+                    }
+                    if p.get("usageAmount").present() {
+                        return BudgetValidation { valid: false, message: "Periods of a spend budget take a money amount, not a usage amount.", record: Json {} }
+                    }
+                    cleanPeriods.push(Json { start: st, end: en, amountCents: ac })
+                } else {
+                    ua := p.num("usageAmount")
+                    if p.get("usageAmount").kind() != "number" || !finite(ua) || ua <= 0 {
+                        return BudgetValidation { valid: false, message: "The period starting " + st + " needs a usage amount greater than zero.", record: Json {} }
+                    }
+                    if p.get("amountCents").present() {
+                        return BudgetValidation { valid: false, message: "Periods of a usage budget take a usage amount, not a money amount.", record: Json {} }
+                    }
+                    cleanPeriods.push(Json { start: st, end: en, usageAmount: ua })
+                }
+                prevStart = st
+                prevEnd = en
+            }
+            // Kept in the order they were given.
+            var given: Json[] = []
+            for p in rawPeriod.rows("periods") {
+                for clean in cleanPeriods { if clean.text("start") == trim(p.text("start")) { given.push(clean) } }
+            }
+            periodVal = Json { kind: "explicit", periods: given }
+        } else {
+            return BudgetValidation { valid: false, message: "period.kind must be recurring or explicit", record: Json {} }
+        }
+    }
+
+    var amountCents = 0
+    var usageUnit = ""
+    var usageAmountVal = jsonValue(null)
+
+    if measure == "cost" {
+        if body.text("usageUnit") != "" || body.get("usageAmount").present() {
+            return BudgetValidation { valid: false, message: "Usage unit and usage amount only apply to a usage budget.", record: Json {} }
+        }
+        if body.get("amountCents").present() {
+            ac := parseIntStrict(body.get("amountCents"))
+            if ac < 0 {
+                return BudgetValidation { valid: false, message: "amountCents must be a non-negative integer", record: Json {} }
+            }
+            amountCents = ac
+        }
+        if !isExplicit && amountCents <= 0 {
+            return BudgetValidation { valid: false, message: "Enter a budget amount greater than zero.", record: Json {} }
+        }
+    } else {
+        // Kept for later, but a usage budget is not measured against it.
+        amountCents = max(0, parseIntStrict(body.get("amountCents")))
+        usageUnit = trim(body.text("usageUnit"))
+        if usageUnit == "" || len(usageUnit) > 64 {
+            return BudgetValidation { valid: false, message: "A usage budget needs a usage unit (for example tokens or GB).", record: Json {} }
+        }
+        if body.text("scenarioModelId") != "" {
+            return BudgetValidation { valid: false, message: "Scenario models adjust spend, so they cannot apply to a usage budget.", record: Json {} }
+        }
+        if body.flag("useAdjustedSpend") {
+            return BudgetValidation { valid: false, message: "Billing rules adjust spend, so they cannot apply to a usage budget.", record: Json {} }
+        }
+        if !isExplicit {
+            ua := body.num("usageAmount")
+            if body.get("usageAmount").kind() != "number" || !finite(ua) || ua <= 0 {
+                return BudgetValidation { valid: false, message: "Enter a usage amount greater than zero.", record: Json {} }
+            }
+            usageAmountVal = jsonValue(ua)
+        } else if body.get("usageAmount").kind() == "number" && body.num("usageAmount") > 0 {
+            usageAmountVal = body.get("usageAmount")
+        }
+    }
+
+    savedFilterId := trim(body.text("savedFilterId"))
+    if savedFilterId != "" {
+        sf := getDomainRecord(ctx.db, DOM_SAVED_FILTERS, orgId, savedFilterId)
+        if sf.text("id") == "" {
+            return BudgetValidation { valid: false, message: "Saved cost filter " + savedFilterId + " not found; it may have been deleted. Refusing to run without it: dropping a filter silently would return unfiltered spend.", record: Json {} }
+        }
+    }
+
+    // A budget that points at nothing would fail every check, and alert nobody.
+    scenarioModelId := trim(body.text("scenarioModelId"))
+    if scenarioModelId != "" {
+        model := findRow(ctx.db, "SELECT id FROM cost_scenario_models WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL", [jsonValue(orgId), jsonValue(scenarioModelId)])
+        if model.row.text("id") == "" { return BudgetValidation { valid: false, message: "Scenario model " + scenarioModelId + " not found; it may have been deleted.", record: Json {} } }
+    }
+    useAdjustedSpend := body.flag("useAdjustedSpend")
+
+    parentBudgetId := trim(body.text("parentBudgetId"))
+    no := (message: string) => BudgetValidation { valid: false, message, record: Json {} }
+    self := Json { measure, usageUnit, currency: currRaw }
+    active := listActiveBudgets(ctx.db, orgId)
+    if existingId != "" {
+        for b in active {
+            if b.text("parentBudgetId") == existingId && countedIn(b) != countedIn(self) {
+                return no("This budget has child budgets counted in " + countedIn(b) + "; a parent must count the same thing as its children.")
+            }
+        }
+    }
+    if parentBudgetId != "" {
+        if parentBudgetId == existingId { return no("A budget cannot be its own parent.") }
+        byId := dict<Json>()
+        for b in active { byId.put(b.text("id"), b) }
+        parentRec := byId.getOr(parentBudgetId, Json {})
+        // One the caller may not see reads as absent.
+        if parentRec.text("id") == "" || !reaches(ctx, orgId, parentRec) { return no("Parent budget not found.") }
+        if existingId != "" && budgetHasAncestor(byId, parentBudgetId, existingId) { return no("A budget cannot roll up into one of its own children.") }
+        if countedIn(parentRec) != countedIn(self) { return no("The parent budget counts " + countedIn(parentRec) + "; a child must count the same thing.") }
+        subtreeDepth := existingId != "" ? budgetMaxSubtreeDepth(active, existingId) : 1
+        if budgetDepthFromRoot(byId, parentBudgetId) + subtreeDepth > MAX_HIERARCHY_DEPTH { return no("Budget hierarchies are limited to " + MAX_HIERARCHY_DEPTH + " levels.") }
+    }
+
+    filtersVal := body.get("filters").kind() == "array" ? body.get("filters") : emptyJsonArr()
+    var emailRecip = storedRecipients(existingRec)
+    if body.get("emailRecipients").kind() == "object" {
+        kept := keepRecipients(ctx.db, orgId, body.get("emailRecipients"))
+        if kept.problem != "" { return BudgetValidation { valid: false, message: kept.problem, record: Json {} } }
+        emailRecip = kept.recipients
+    }
+
+    createdBy := existingRec.text("id") != "" ? existingRec.text("createdByUserId") : userId
+    rec := Json {
+        name,
+        amountCents,
+        currency: currRaw,
+        filters: filtersVal,
+        savedFilterId,
+        scenarioModelId,
+        thresholds: jsonValue(cleanThresholds),
+        costBasis,
+        useAdjustedSpend,
+        emailRecipients: emailRecip,
+        createdByUserId: createdBy,
+        deletedAt: "",
+        measure,
+        usageUnit,
+        usageAmount: usageAmountVal,
+        period: periodVal,
+        parentBudgetId
+    }
+    return BudgetValidation { valid: true, message: "", record: rec }
+}
+
+func formatBudgetEvent(db: SqlDb, rec: Json) Json {
+    noteVal := rec.text("note") == "" || rec.text("notedAt") == "" ? jsonValue(null) : Json {
+        text: rec.text("note"),
+        notedAt: rec.text("notedAt"),
+        notedByUserId: nullOrStr(rec.text("notedByUserId")),
+        notedByName: nullOrStr(lookupUserDisplayName(db, rec.text("notedByUserId"))),
+        annotationId: nullOrStr(rec.text("annotationId"))
+    }
+    return Json {
+        id: rec.text("id"),
+        month: rec.text("month"),
+        thresholdType: rec.text("thresholdType"),
+        thresholdPercent: floor(rec.num("thresholdPercent")),
+        actualAmountCents: floor(rec.num("actualAmountCents")),
+        forecastAmountCents: rec.get("forecastAmountCents").kind() == "number" ? jsonValue(floor(rec.num("forecastAmountCents"))) : jsonValue(null),
+        triggeredAt: rec.text("triggeredAt") != "" ? rec.text("triggeredAt") : isoFromSec(rec.num("createdAt")),
+        periodStart: nullOrStr(rec.text("periodStart")),
+        periodEnd: nullOrStr(rec.text("periodEnd")),
+        actualUsage: rec.get("actualUsage").kind() == "number" ? rec.get("actualUsage") : jsonValue(null),
+        forecastUsage: rec.get("forecastUsage").kind() == "number" ? rec.get("forecastUsage") : jsonValue(null),
+        note: noteVal
+    }
+}
+
+// The budgets somebody may see, oldest first. With limited access that is only the ones
+// measured by theirs.
+export func visibleBudgets(view: CostView, userId: string) Json[] {
+    limited := view.layers.length > 0
+    var out: Json[] = []
+    for b in listActiveBudgets(view.db, view.orgId) { if !limited || userId != "" && b.text("visibilityUserId") == userId { out.push(b) } }
+    return out
+}
+
+export func computeBudgetWithStatus(db: SqlDb, orgId: string, budget: Json, allBudgets: Json[], todayDay: string) Json {
+    status := budgetStatus(db, orgId, allBudgets, budget, todayDay)
+    var fired: Json[] = []
+    for ev in sortJsonByTextField(listDomainRecordsFiltered(db, DOM_BUDGET_EVENTS, orgId, "budgetId", budget.text("id")), "triggeredAt", true) {
+        if status.text("periodKey") == "" || ev.text("month") != status.text("periodKey") { continue }
+        shown := formatBudgetEvent(db, ev)
+        fired.push(Json { id: shown.text("id"), thresholdType: shown.text("thresholdType"), thresholdPercent: shown.num("thresholdPercent"), triggeredAt: shown.text("triggeredAt"), note: shown.get("note") })
+    }
+    return Json {
+        problem: status.text("problem"),
+        id: budget.text("id"),
+        name: budget.text("name"),
+        amountCents: floor(budget.num("amountCents")),
+        currency: budget.text("currency") != "" ? budget.text("currency") : "USD",
+        filters: budget.rows("filters"),
+        thresholds: budget.rows("thresholds"),
+        costBasis: budget.text("costBasis") != "" ? budget.text("costBasis") : "cash",
+        savedFilterId: nullOrStr(budget.text("savedFilterId")),
+        scenarioModelId: nullOrStr(budget.text("scenarioModelId")),
+        scenarioModelName: status.get("scenarioModelName"),
+        useAdjustedSpend: budget.flag("useAdjustedSpend"),
+        emailRecipients: storedRecipients(budget),
+        rawActualCents: status.get("rawActualCents"),
+        month: status.text("month"),
+        actualCents: status.num("actualCents"),
+        forecastCents: status.get("forecastCents"),
+        forecastLowCents: status.get("forecastLowCents"),
+        forecastHighCents: status.get("forecastHighCents"),
+        scenarioForecastCents: status.get("scenarioForecastCents"),
+        currentMonthEvents: fired,
+        placements: placementsIn(cardPlacements(db, orgId, "budget", "budgetId"), budget.text("id")),
+        measure: budget.text("measure") == "usage" ? "usage" : "cost",
+        usageUnit: nullOrStr(budget.text("usageUnit")),
+        usageAmount: budget.get("usageAmount").kind() == "number" ? budget.get("usageAmount") : jsonValue(null),
+        period: budget.get("period").kind() == "object" ? budget.get("period") : jsonValue(null),
+        parentBudgetId: nullOrStr(budget.text("parentBudgetId")),
+        periodStart: status.get("periodStart"),
+        periodEnd: status.get("periodEnd"),
+        periodLimit: status.get("limit"),
+        actualUsage: status.get("actualUsage"),
+        forecastUsage: status.get("forecastUsage"),
+        rolledUp: status.flag("rolledUp"),
+        childCount: status.num("childCount"),
+        hierarchyWarnings: status.get("hierarchyWarnings")
+    }
+}
+
+func budgetsRoutes() Route[] {
+    return [
+        // 1. GET /api/org/:orgId/budgets
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/budgets",
+            auth: "org",
+            permission: "budgets:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                todayDay := dayFromSec(nowUnix(ctx))
+                active := visibleBudgets(viewOf(ctx, orgId), ctx.principal.userId)
+                var out: Json[] = []
+                for b in active {
+                    row := computeBudgetWithStatus(ctx.db, orgId, b, active, todayDay)
+                    if row.text("problem") != "" { return jsonError(400, row.text("problem")) }
+                    out.push(row.dropKey("problem"))
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // 2. POST /api/org/:orgId/budgets
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/budgets",
+            auth: "org",
+            permission: "budgets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                check := validateBudgetPayload(ctx, orgId, ctx.bodyJson, "", Json {}, ctx.principal.userId)
+                if !check.valid { return jsonError(400, check.message) }
+                id := newId("bdg")
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOM_BUDGETS, orgId, id, check.record.set("visibilityUserId", jsonValue(ownerForNew(ctx, orgId))), stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to create budget") }
+                return httpJson(200, formatBudgetFull(orgId, saved), Json {})
+            }
+        },
+        // 3. GET /api/org/:orgId/budgets/:id
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/budgets/:id",
+            auth: "org",
+            permission: "budgets:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                active := visibleBudgets(viewOf(ctx, orgId), ctx.principal.userId)
+                var rec = Json {}
+                for b in active { if b.text("id") == id { rec = b } }
+                if rec.text("id") == "" { return jsonError(404, "Not found") }
+                asOf := ctx.req.queryParam("asOf")
+                if asOf != "" && !testPattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}$", "", asOf) { return jsonError(400, "asOf must be YYYY-MM-DD") }
+                todayDay := asOf != "" ? asOf : dayFromSec(nowUnix(ctx))
+                out := computeBudgetWithStatus(ctx.db, orgId, rec, active, todayDay)
+                return out.text("problem") != "" ? jsonError(400, out.text("problem")) : httpJson(200, out.dropKey("problem"), Json {})
+            }
+        },
+        // 4. PUT /api/org/:orgId/budgets/:id
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/budgets/:id",
+            auth: "org",
+            permission: "budgets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, DOM_BUDGETS, orgId, id)
+                if existing.text("id") == "" || existing.text("deletedAt") != "" || !reaches(ctx, orgId, existing) {
+                    return jsonError(404, "Not found")
+                }
+                check := validateBudgetPayload(ctx, orgId, ctx.bodyJson, id, existing, ctx.principal.userId)
+                if !check.valid { return jsonError(400, check.message) }
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOM_BUDGETS, orgId, id, check.record, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to update budget") }
+                return httpJson(200, formatBudgetFull(orgId, saved), Json {})
+            }
+        },
+        // 5. DELETE /api/org/:orgId/budgets/:id
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/budgets/:id",
+            auth: "org",
+            permission: "budgets:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, DOM_BUDGETS, orgId, id)
+                if existing.text("id") == "" || existing.text("deletedAt") != "" || !reaches(ctx, orgId, existing) {
+                    return jsonError(404, "Not found")
+                }
+                at := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+                // What it held moves up a level, and its cards go with it.
+                failed := together(ctx.db, (batch: Batch) => {
+                    changeIn(batch, "UPDATE budgets SET deleted_at = $3, updated_at = $3 WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id), at])
+                    changeIn(batch, "UPDATE budgets SET parent_budget_id = $3, updated_at = $4 WHERE organization_id = $1 AND parent_budget_id = $2 AND deleted_at IS NULL", [jsonValue(orgId), jsonValue(id), nullOrStr(existing.text("parentBudgetId")), at])
+                    for w in rowsIn(batch, "SELECT id, config FROM dashboard_widgets WHERE organization_id = $1 AND kind = 'budget' AND deleted_at IS NULL", [jsonValue(orgId)]) {
+                        if jsonColumn(w, "config").text("budgetId") == id { changeIn(batch, "UPDATE dashboard_widgets SET deleted_at = $2, updated_at = $2 WHERE id = $1", [w.get("id"), at]) }
+                    }
+                })
+                if failed != "" { return refusal(broken("Budget", failed)) }
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // 6. GET /api/org/:orgId/budgets/:id/events
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/budgets/:id/events",
+            auth: "org",
+            permission: "budgets:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, DOM_BUDGETS, orgId, id)
+                if existing.text("id") == "" || existing.text("deletedAt") != "" || !reaches(ctx, orgId, existing) {
+                    return jsonError(404, "Not found")
+                }
+                events := listDomainRecordsFiltered(ctx.db, DOM_BUDGET_EVENTS, orgId, "budgetId", id)
+                sortedEvents := sortJsonByTextField(events, "triggeredAt", true)
+                var out: Json[] = []
+                for ev in sortedEvents {
+                    if out.length < 100 { out.push(formatBudgetEvent(ctx.db, ev)) }
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // 7. POST /api/org/:orgId/budgets/:id/events/:eventId/note
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/budgets/:id/events/:eventId/note",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                if !hasPermission(ctx.principal, "budgets:read") {
+                    return jsonError(403, "Insufficient permissions")
+                }
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                eventId := paramOf(ctx, "eventId")
+                noteText := trim(ctx.bodyJson.text("note"))
+                if noteText == "" || len(noteText) > 500 {
+                    return jsonError(400, "note must be between 1 and 500 characters")
+                }
+                budget := getDomainRecord(ctx.db, DOM_BUDGETS, orgId, id)
+                if budget.text("id") == "" || budget.text("deletedAt") != "" || !reaches(ctx, orgId, budget) {
+                    return jsonError(404, "Not found")
+                }
+                ev := getDomainRecord(ctx.db, DOM_BUDGET_EVENTS, orgId, eventId)
+                if ev.text("id") == "" || ev.text("budgetId") != id {
+                    return jsonError(404, "Not found")
+                }
+                stamp := nowUnix(ctx)
+                nowIso := isoFromSec(stamp)
+                firedIso := ev.text("triggeredAt") != "" ? ev.text("triggeredAt") : nowIso
+                firedDay := len(firedIso) >= 10 ? substring(firedIso, 0, 10) : dayFromSec(stamp)
+
+                // The first note also marks the day on cost charts. If somebody has
+                // deleted that mark since, a later note does not bring it back.
+                var annotationId = ev.text("annotationId")
+                if ev.text("notedAt") == "" {
+                    annotationId = newId("cann")
+                    made := upsertDomainRecord(ctx.db, DOM_COST_ANNOTATIONS, orgId, annotationId, Json { startDate: firedDay, text: noteText, createdByUserId: ctx.principal.userId }, stamp)
+                    if made.text("id") == "" { return jsonError(500, "Failed to save the note") }
+                } else if annotationId != "" {
+                    mark := getDomainRecord(ctx.db, DOM_COST_ANNOTATIONS, orgId, annotationId)
+                    if mark.text("id") != "" { _mark := upsertDomainRecord(ctx.db, DOM_COST_ANNOTATIONS, orgId, annotationId, mark.set("text", jsonValue(noteText)), stamp) }
+                    else { annotationId = "" }
+                }
+
+                savedEv := upsertDomainRecord(ctx.db, DOM_BUDGET_EVENTS, orgId, eventId, ev.merge(Json { note: noteText, notedAt: nowIso, notedByUserId: ctx.principal.userId, annotationId }), stamp)
+                if savedEv.text("id") == "" { return jsonError(500, "Failed to save the note") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "budget_alert.note", "budget", id, Json {
+                    eventId,
+                    month: savedEv.text("month"),
+                    thresholdType: savedEv.text("thresholdType"),
+                    thresholdPercent: savedEv.num("thresholdPercent"),
+                    note: noteText,
+                    annotationId: nullOrStr(annotationId)
+                })
+                author := lookupUserDisplayName(ctx.db, ctx.principal.userId)
+                said := (author != "" ? author : "Someone") + " explained the " + (savedEv.text("thresholdType") == "forecast" ? "forecast " : "") + savedEv.num("thresholdPercent") + "% alert on budget \"" + budget.text("name") + "\" (" + savedEv.text("month") + "): " + noteText
+                // Everyone who saw the alert sees why.
+                slack := replyInThreads(ctx.services, orgId, savedEv.rows("slackMessages"), said)
+                var msTeams = 0
+                card := teamsCard(Alert { orgId, trigger: "budgetAlerts", severity: "info", title: "Budget \"" + budget.text("name") + "\" alert explained", body: said, context: "", url: appUrl(ctx.services, "/org/" + orgId + "/budgets/" + id), pushData: Json {}, facts: Json {} })
+                for hook in savedEv.rows("msTeamsWebhookIds") {
+                    if postTeams(ctx.services, orgId, hook.asText(), card) == "" { msTeams = msTeams + 1 }
+                }
+                result := formatBudgetEvent(ctx.db, savedEv).set("followUp", Json { slack, msTeams })
+                return httpJson(200, result, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 2: COST CENTRES (9 routes)
+// ============================================================================
+
+func formatCostCentre(rec: Json) Json {
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        description: nullOrStr(rec.text("description")),
+        parentId: nullOrStr(rec.text("parentId")),
+        createdAt: createdIso(rec),
+        updatedAt: updatedIso(rec)
+    }
+}
+
+func formatAllocationRule(rec: Json) Json {
+    matchObj := rec.get("match").kind() == "object" ? rec.get("match") : Json {}
+    return Json {
+        id: rec.text("id"),
+        costCentreId: rec.text("costCentreId"),
+        priority: floor(rec.num("priority")),
+        "match": matchObj,
+        createdAt: createdIso(rec),
+        updatedAt: updatedIso(rec)
+    }
+}
+
+func centreDepthFromRoot(byId: Dict<Json>, centreId: string) number {
+    var depth = 1
+    var cur = centreId
+    var guard = 0
+    for guard < 16 {
+        rec := byId.getOr(cur, Json {})
+        pid := rec.text("parentId")
+        if pid == "" { break }
+        depth = depth + 1
+        cur = pid
+        guard = guard + 1
+    }
+    return depth
+}
+
+func centreMaxSubtreeDepth(allCentres: Json[], rootId: string) number {
+    var best = 1
+    for c in allCentres {
+        if c.text("parentId") == rootId {
+            sub := 1 + centreMaxSubtreeDepth(allCentres, c.text("id"))
+            if sub > best { best = sub }
+        }
+    }
+    return best
+}
+
+func centreHasAncestor(byId: Dict<Json>, nodeId: string, candidateAncestorId: string) bool {
+    var cur = nodeId
+    var guard = 0
+    for guard < 16 {
+        if cur == candidateAncestorId { return true }
+        rec := byId.getOr(cur, Json {})
+        pid := rec.text("parentId")
+        if pid == "" { break }
+        cur = pid
+        guard = guard + 1
+    }
+    return false
+}
+
+// A rule naming a tag that isn't there would fail every report drawn from it.
+func absentTag(db: SqlDb, orgId: string, matched: Json) string {
+    key := matched.text("virtualTagKey")
+    if key == "" { return "" }
+    for tag in listDomainRecords(db, DOM_VIRTUAL_TAGS, orgId) { if tag.text("key") == key { return "" } }
+    return "There is no virtual tag with the key \"" + key + "\". Create it under Settings → Virtual Tags first."
+}
+
+func wrongMatch(check: MatchCheck) HttpReply {
+    field := split(check.message, " ")[0]
+    return httpJson(400, Json { error: "Invalid allocation rule", issues: [Json { path: ["match", field], message: check.message }] }, Json {})
+}
+
+struct MatchCheck {
+    valid: bool
+    message: string
+    clean: Json
+}
+
+func validateAllocationRuleMatch(raw: Json) MatchCheck {
+    if !raw.present() || raw.kind() != "object" {
+        return MatchCheck { valid: false, message: "match must be an object", clean: Json {} }
+    }
+    var out = Json {}
+    tagKey := trim(raw.text("tagKey"))
+    tagValue := trim(raw.text("tagValue"))
+    if tagValue != "" && tagKey == "" {
+        return MatchCheck { valid: false, message: "tagValue requires tagKey", clean: Json {} }
+    }
+    if tagKey != "" { out = out.set("tagKey", jsonValue(tagKey)) }
+    if tagValue != "" { out = out.set("tagValue", jsonValue(tagValue)) }
+
+    vtKey := trim(raw.text("virtualTagKey"))
+    vtValue := trim(raw.text("virtualTagValue"))
+    if vtValue != "" && vtKey == "" {
+        return MatchCheck { valid: false, message: "virtualTagValue requires virtualTagKey", clean: Json {} }
+    }
+    if vtKey != "" { out = out.set("virtualTagKey", jsonValue(vtKey)) }
+    if vtValue != "" { out = out.set("virtualTagValue", jsonValue(vtValue)) }
+
+    accId := trim(raw.text("accountId"))
+    if accId != "" { out = out.set("accountId", jsonValue(accId)) }
+    plugId := trim(raw.text("pluginId"))
+    if plugId != "" { out = out.set("pluginId", jsonValue(plugId)) }
+    svc := trim(raw.text("service"))
+    if svc != "" { out = out.set("service", jsonValue(svc)) }
+    return MatchCheck { valid: true, message: "", clean: out }
+}
+
+func listSortedAllocationRules(db: SqlDb, orgId: string) Json[] {
+    raw := sortJsonByNumThenCreated(listDomainRecords(db, DOM_ALLOC_RULES, orgId), "priority")
+    var out: Json[] = []
+    for r in raw {
+        out.push(formatAllocationRule(r))
+    }
+    return out
+}
+
+func costCentresRoutes() Route[] {
+    return [
+        // 8. GET /api/org/:orgId/cost-centres
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/cost-centres",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                items := listDomainRecords(ctx.db, DOM_COST_CENTRES, orgId)
+                var out: Json[] = []
+                for c in items { out.push(formatCostCentre(c)) }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // 9. POST /api/org/:orgId/cost-centres
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/cost-centres",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                name := trim(ctx.bodyJson.text("name"))
+                if name == "" || len(name) > 120 {
+                    return jsonError(400, "name must be between 1 and 120 characters")
+                }
+                desc := ctx.bodyJson.text("description")
+                if len(desc) > 2000 {
+                    return jsonError(400, "description must be at most 2000 characters")
+                }
+                parentId := trim(ctx.bodyJson.text("parentId"))
+                if parentId != "" {
+                    allCentres := listDomainRecords(ctx.db, DOM_COST_CENTRES, orgId)
+                    byId := dict<Json>()
+                    for c in allCentres { byId.put(c.text("id"), c) }
+                    if byId.getOr(parentId, Json {}).text("id") == "" {
+                        return jsonError(400, "Unknown parent cost centre.")
+                    }
+                    if centreDepthFromRoot(byId, parentId) + 1 > MAX_HIERARCHY_DEPTH {
+                        return jsonError(400, "Cost centres can be nested at most " + MAX_HIERARCHY_DEPTH + " levels deep.")
+                    }
+                }
+                id := newId("cc")
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOM_COST_CENTRES, orgId, id, Json {
+                    name,
+                    description: desc,
+                    parentId
+                }, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to create cost centre") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_centre.create", "cost_centre", id, Json {
+                    name,
+                    parentId: nullOrStr(parentId)
+                })
+                return httpJson(200, formatCostCentre(saved), Json {})
+            }
+        },
+        // 10. GET /api/org/:orgId/cost-centres/rules
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/cost-centres/rules",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, jsonValue(listSortedAllocationRules(ctx.db, orgId)), Json {})
+            }
+        },
+        // 11. POST /api/org/:orgId/cost-centres/rules
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/cost-centres/rules",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                costCentreId := trim(ctx.bodyJson.text("costCentreId"))
+                if costCentreId == "" { return jsonError(400, "costCentreId is required") }
+                mCheck := validateAllocationRuleMatch(ctx.bodyJson.get("match"))
+                if !mCheck.valid { return wrongMatch(mCheck) }
+                absent := absentTag(ctx.db, orgId, mCheck.clean)
+                if absent != "" { return jsonError(400, absent) }
+                cc := getDomainRecord(ctx.db, DOM_COST_CENTRES, orgId, costCentreId)
+                if cc.text("id") == "" { return jsonError(404, "Cost centre not found") }
+                priority := parseIntStrict(ctx.bodyJson.get("priority"))
+                if priority < 0 || priority > 100000 {
+                    return jsonError(400, "priority must be an integer between 0 and 100000")
+                }
+
+                if listDomainRecords(ctx.db, DOM_ALLOC_RULES, orgId).length >= 200 { return jsonError(400, "Failed to create allocation rule") }
+                id := newId("car")
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOM_ALLOC_RULES, orgId, id, Json {
+                    costCentreId,
+                    priority,
+                    "match": mCheck.clean
+                }, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Failed to create allocation rule") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_allocation_rule.create", "cost_allocation_rule", id, Json {
+                    costCentreId,
+                    "match": mCheck.clean
+                })
+                return httpJson(200, formatAllocationRule(saved), Json {})
+            }
+        },
+        // 12. POST /api/org/:orgId/cost-centres/rules/swap
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/cost-centres/rules/swap",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                aId := trim(ctx.bodyJson.text("aId"))
+                bId := trim(ctx.bodyJson.text("bId"))
+                if aId == "" || bId == "" { return jsonError(400, "aId and bId are required") }
+                if aId == bId { return jsonError(400, "Cannot swap a rule with itself") }
+                recA := getDomainRecord(ctx.db, DOM_ALLOC_RULES, orgId, aId)
+                recB := getDomainRecord(ctx.db, DOM_ALLOC_RULES, orgId, bId)
+                if recA.text("id") == "" || recB.text("id") == "" {
+                    return jsonError(404, "One or both rules not found")
+                }
+                stamp := nowUnix(ctx)
+                prioA := floor(recA.num("priority"))
+                prioB := floor(recB.num("priority"))
+                sa := upsertDomainRecord(ctx.db, DOM_ALLOC_RULES, orgId, aId, recA.set("priority", jsonValue(prioB)), stamp)
+                if sa.text("id") == "" { return jsonError(500, "Could not save this change") }
+                sb := upsertDomainRecord(ctx.db, DOM_ALLOC_RULES, orgId, bId, recB.set("priority", jsonValue(prioA)), stamp)
+                if sb.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_allocation_rule.swap", "cost_allocation_rule", aId, Json {
+                    aId,
+                    bId
+                })
+                return httpJson(200, jsonValue(listSortedAllocationRules(ctx.db, orgId)), Json {})
+            }
+        },
+        // 13. PUT /api/org/:orgId/cost-centres/rules/:id
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/cost-centres/rules/:id",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, DOM_ALLOC_RULES, orgId, id)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+                costCentreId := trim(ctx.bodyJson.text("costCentreId"))
+                if costCentreId == "" { return jsonError(400, "costCentreId is required") }
+                mCheck := validateAllocationRuleMatch(ctx.bodyJson.get("match"))
+                if !mCheck.valid { return wrongMatch(mCheck) }
+                absent := absentTag(ctx.db, orgId, mCheck.clean)
+                if absent != "" { return jsonError(400, absent) }
+                cc := getDomainRecord(ctx.db, DOM_COST_CENTRES, orgId, costCentreId)
+                if cc.text("id") == "" { return jsonError(404, "Not found") }
+                priority := parseIntStrict(ctx.bodyJson.get("priority"))
+                if priority < 0 || priority > 100000 {
+                    return jsonError(400, "priority must be an integer between 0 and 100000")
+                }
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOM_ALLOC_RULES, orgId, id, Json {
+                    costCentreId,
+                    priority,
+                    "match": mCheck.clean
+                }, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_allocation_rule.update", "cost_allocation_rule", id, Json {
+                    costCentreId,
+                    "match": mCheck.clean
+                })
+                return httpJson(200, formatAllocationRule(saved), Json {})
+            }
+        },
+        // 14. DELETE /api/org/:orgId/cost-centres/rules/:id
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/cost-centres/rules/:id",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                deleted := deleteDomainRecord(ctx.db, DOM_ALLOC_RULES, orgId, id)
+                if !deleted { return jsonError(404, "Not found") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_allocation_rule.delete", "cost_allocation_rule", id, Json {})
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // 15. PUT /api/org/:orgId/cost-centres/:id
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/cost-centres/:id",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, DOM_COST_CENTRES, orgId, id)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+                name := trim(ctx.bodyJson.text("name"))
+                if name == "" || len(name) > 120 {
+                    return jsonError(400, "name must be between 1 and 120 characters")
+                }
+                desc := ctx.bodyJson.text("description")
+                if len(desc) > 2000 {
+                    return jsonError(400, "description must be at most 2000 characters")
+                }
+                // Omitting parentId leaves the centre where it is; null moves to root
+                var parentId = existing.text("parentId")
+                if ctx.bodyJson.get("parentId").exists() {
+                    if ctx.bodyJson.get("parentId").kind() == "null" {
+                        parentId = ""
+                    } else {
+                        parentId = trim(ctx.bodyJson.text("parentId"))
+                    }
+                }
+                if parentId != "" && parentId != existing.text("parentId") {
+                    if parentId == id {
+                        return jsonError(400, "A cost centre cannot be moved inside itself or one of its own children.")
+                    }
+                    allCentres := listDomainRecords(ctx.db, DOM_COST_CENTRES, orgId)
+                    byId := dict<Json>()
+                    for c in allCentres { byId.put(c.text("id"), c) }
+                    if byId.getOr(parentId, Json {}).text("id") == "" {
+                        return jsonError(400, "Unknown parent cost centre.")
+                    }
+                    if centreHasAncestor(byId, parentId, id) {
+                        return jsonError(400, "A cost centre cannot be moved inside itself or one of its own children.")
+                    }
+                    if centreDepthFromRoot(byId, parentId) + centreMaxSubtreeDepth(allCentres, id) > MAX_HIERARCHY_DEPTH {
+                        return jsonError(400, "Cost centres can be nested at most " + MAX_HIERARCHY_DEPTH + " levels deep.")
+                    }
+                }
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOM_COST_CENTRES, orgId, id, Json {
+                    name,
+                    description: desc,
+                    parentId
+                }, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_centre.update", "cost_centre", id, Json {
+                    name,
+                    parentId: nullOrStr(parentId)
+                })
+                return httpJson(200, formatCostCentre(saved), Json {})
+            }
+        },
+        // 16. DELETE /api/org/:orgId/cost-centres/:id
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/cost-centres/:id",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, DOM_COST_CENTRES, orgId, id)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+                stamp := nowUnix(ctx)
+                newParent := existing.text("parentId")
+                // Re-parent direct children onto deleted centre's own parent
+                for child in listDomainRecords(ctx.db, DOM_COST_CENTRES, orgId) {
+                    if child.text("parentId") == id {
+                        sc := upsertDomainRecord(ctx.db, DOM_COST_CENTRES, orgId, child.text("id"), child.set("parentId", jsonValue(newParent)), stamp)
+                        if sc.text("id") == "" { return jsonError(500, "Could not save this change") }
+                    }
+                }
+                // Delete allocation rules belonging to this centre
+                for rule in listDomainRecordsFiltered(ctx.db, DOM_ALLOC_RULES, orgId, "costCentreId", id) {
+                    _dr := deleteDomainRecord(ctx.db, DOM_ALLOC_RULES, orgId, rule.text("id"))
+                }
+                _dc := deleteDomainRecord(ctx.db, DOM_COST_CENTRES, orgId, id)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_centre.delete", "cost_centre", id, Json {})
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        }
+    ]
+}
+
+func findExistingRate(allRates: Json[], fromCode: string, toCode: string, effFrom: string) Json {
+    for r in allRates {
+        if r.text("fromCurrency") == fromCode && r.text("toCurrency") == toCode && r.text("effectiveFrom") == effFrom {
+            return r
+        }
+    }
+    return Json {}
+}
+
+func noRoom(created: number, stored: number) string {
+    return "This upload would add " + created + " rates to the " + stored + " already stored; an org can hold at most " + MAX_STORED_RATES + ". Remove rates you no longer need, or upload fewer."
+}
+
+func currencyRoutes() Route[] {
+    return [
+        // 46. GET /api/org/:orgId/currency
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/currency",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                settings := currencySettings(ctx.db, orgId)
+                rawRates := sorted(listDomainRecords(ctx.db, DOM_CURRENCY_RATES, orgId), (a: Json, b: Json) => {
+                    pair := compareText(a.text("fromCurrency"), b.text("fromCurrency"))
+                    newest := compareText(b.text("effectiveFrom"), a.text("effectiveFrom"))
+                    return pair != 0 ? pair : (newest != 0 ? newest : compareText(a.text("toCurrency"), b.text("toCurrency")))
+                })
+                var ratesOut: Json[] = []
+                for r in rawRates { ratesOut.push(formatExchangeRateView(r)) }
+                todayDay := dayFromSec(nowUnix(ctx))
+                return httpJson(200, Json {
+                    displayCurrency: settings.get("displayCurrency"),
+                    autoRates: settings.flag("autoRates"),
+                    rateBasis: settings.text("rateBasis"),
+                    rates: jsonValue(ratesOut),
+                    feed: fxFeedStatusJson(ctx.db)
+                }, Json {})
+            }
+        },
+        // 47. PUT /api/org/:orgId/currency
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/currency",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if !ctx.bodyJson.get("displayCurrency").exists() {
+                    return jsonError(400, "displayCurrency is required (3-letter ISO code or null)")
+                }
+                existing := currencySettings(ctx.db, orgId)
+                dcRaw := ctx.bodyJson.get("displayCurrency")
+                var displayCurr = jsonValue(null)
+                if dcRaw.kind() == "string" {
+                    code := toUpper(trim(dcRaw.asText()))
+                    if !isValidCurrencyCode(code) {
+                        return jsonError(400, "displayCurrency must be a 3-letter ISO 4217 code or null")
+                    }
+                    displayCurr = jsonValue(code)
+                } else if dcRaw.kind() != "null" {
+                    return jsonError(400, "displayCurrency must be a 3-letter ISO 4217 code or null")
+                }
+
+                autoRates := ctx.bodyJson.get("autoRates").kind() == "boolean"
+                    ? ctx.bodyJson.flag("autoRates")
+                    : existing.flag("autoRates")
+                var rateBasis = existing.text("rateBasis")
+                if ctx.bodyJson.get("rateBasis").exists() && ctx.bodyJson.get("rateBasis").kind() != "null" {
+                    rb := trim(ctx.bodyJson.text("rateBasis"))
+                    if rb != "daily" && rb != "month_end" {
+                        return jsonError(400, "rateBasis must be daily or month_end")
+                    }
+                    rateBasis = rb
+                }
+                stamp := nowUnix(ctx)
+                payload := Json { displayCurrency: displayCurr, autoRates, rateBasis }
+                if !saveCurrencySettings(ctx.db, orgId, payload, stamp) { return jsonError(500, "Failed to save currency settings") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "currency_settings.update", "currency_settings", orgId, payload)
+                return httpJson(200, payload, Json {})
+            }
+        },
+        // 48. GET /api/org/:orgId/currency/feed
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/currency/feed",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                todayDay := dayFromSec(nowUnix(ctx))
+                qDate := trim(ctx.req.queryParam("date"))
+                date := qDate != "" ? qDate : todayDay
+                if !isValidIsoDay(date) {
+                    return jsonError(400, "date must be YYYY-MM-DD")
+                }
+                qBase := toUpper(trim(ctx.req.queryParam("base")))
+                if qBase != "" && !isValidCurrencyCode(qBase) {
+                    return jsonError(400, "base must be a three-letter currency code")
+                }
+                settings := currencySettings(ctx.db, orgId)
+                dc := settings.text("displayCurrency")
+                base := qBase != "" ? qBase : (dc != "" ? dc : "EUR")
+
+                var ratesOut: Json[] = []
+                book := openBook(ctx.db, orgId, settings.merge(Json { autoRates: true, rateBasis: "daily" }), date, date)
+                feedStatus := fxFeedStatusJson(ctx.db)
+                for code in stringsOf(feedStatus.get("currencies")) {
+                    if code == base { continue }
+                    r := feedRate(book, code, base, date)
+                    if r.found {
+                        ratesOut.push(Json { currency: code, rate: r.rate })
+                    }
+                }
+                return httpJson(200, feedStatus.merge(Json {
+                    date,
+                    base,
+                    rateDate: nullOrStr(publishedOn(book, date)),
+                    rates: jsonValue(ratesOut)
+                }), Json {})
+            }
+        },
+        // 49. GET /api/org/:orgId/currency/lookup
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/currency/lookup",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                todayDay := dayFromSec(nowUnix(ctx))
+                fromCode := toUpper(trim(ctx.req.queryParam("from")))
+                if !isValidCurrencyCode(fromCode) {
+                    return jsonError(400, "from must be a three-letter currency code.")
+                }
+                settings := currencySettings(ctx.db, orgId)
+                qTo := toUpper(trim(ctx.req.queryParam("to")))
+                toCode := qTo != "" ? qTo : settings.text("displayCurrency")
+                if !isValidCurrencyCode(toCode) {
+                    return jsonError(400, qTo != "" ? "to must be a three-letter currency code." : "No display currency is set; pass `to` to name the target currency.")
+                }
+                qDate := trim(ctx.req.queryParam("date"))
+                date := qDate != "" ? qDate : todayDay
+                if !isValidIsoDay(date) {
+                    return jsonError(400, "date must be YYYY-MM-DD.")
+                }
+                book := openBook(ctx.db, orgId, settings, date, date)
+                fx := fromCode == toCode ? rateOn(book, "", "", "") : rateOn(book, fromCode, toCode, date)
+                return httpJson(200, Json {
+                    fromCurrency: fromCode,
+                    toCurrency: toCode,
+                    date,
+                    rateBasis: settings.text("rateBasis"),
+                    rate: fx.found ? jsonValue(fx.rate) : jsonValue(null),
+                    source: nullOrStr(fx.source),
+                    rateDate: nullOrStr(fx.day),
+                    manualRateId: nullOrStr(fx.id),
+                    explanation: explainRate(book, fromCode, toCode, date)
+                }, Json {})
+            }
+        },
+        // 50. PUT /api/org/:orgId/currency/rates
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/currency/rates",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                fromCode := toUpper(trim(ctx.bodyJson.text("fromCurrency")))
+                toCode := toUpper(trim(ctx.bodyJson.text("toCurrency")))
+                if !isValidCurrencyCode(fromCode) || !isValidCurrencyCode(toCode) {
+                    return jsonError(400, "fromCurrency and toCurrency must be three-letter ISO 4217 codes")
+                }
+                if fromCode == toCode {
+                    return jsonError(400, "A rate from " + fromCode + " to itself has no meaning: spend already in the display currency is never converted.")
+                }
+                rateStr := trim(ctx.bodyJson.text("rate"))
+                if !testPattern("^[0-9]+(\\.[0-9]+)?$", "", rateStr) {
+                    return jsonError(400, "rate must be a positive decimal string")
+                }
+                rateNum := parseNumber(rateStr)
+                if !finite(rateNum) || rateNum <= 0 {
+                    return jsonError(400, "rate must be greater than 0")
+                }
+                effFrom := trim(ctx.bodyJson.text("effectiveFrom"))
+                if !isValidIsoDay(effFrom) {
+                    return jsonError(400, "effectiveFrom must be YYYY-MM-DD")
+                }
+                var effTo = ""
+                if ctx.bodyJson.get("effectiveTo").kind() == "string" && trim(ctx.bodyJson.text("effectiveTo")) != "" {
+                    effTo = trim(ctx.bodyJson.text("effectiveTo"))
+                    if !isValidIsoDay(effTo) {
+                        return jsonError(400, "effectiveTo must be YYYY-MM-DD or null")
+                    }
+                    if compareText(effTo, effFrom) < 0 {
+                        return jsonError(400, "effectiveTo must be on or after effectiveFrom.")
+                    }
+                }
+
+                stored := storeRates(ctx.db, orgId, [Json { fromCurrency: fromCode, toCurrency: toCode, rate: rateStr, effectiveFrom: effFrom, effectiveTo: effTo }], ctx.principal.userId, currentMillis(ctx.services), MAX_STORED_RATES, (created: number, held: number) => "An org can hold at most " + MAX_STORED_RATES + " exchange rates.")
+                if stored.problem != "" { return refusal(stored) }
+                kept := findExistingRate(listDomainRecords(ctx.db, DOM_CURRENCY_RATES, orgId), fromCode, toCode, effFrom)
+                rateId := kept.text("id")
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "exchange_rate.upsert", "exchange_rate", rateId, Json {
+                    fromCurrency: fromCode,
+                    toCurrency: toCode,
+                    rate: kept.text("rate"),
+                    effectiveFrom: effFrom,
+                    effectiveTo: nullOrStr(effTo)
+                })
+                return httpJson(200, formatExchangeRateView(kept), Json {})
+            }
+        },
+        // 51. POST /api/org/:orgId/currency/rates/import
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/currency/rates/import",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                file := ratesIn(ctx.bodyJson.text("csv"))
+                counts := dict<number>()
+                for action in ["create", "update", "unchanged", "error"] { counts.put(action, 0) }
+                answer := (applied: bool, rows: Json[], fileError: Json) => Json { dryRun: !applied, applied, rows, counts: dictNumbersToJson(counts), fileError }
+                if file.problem != "" { return httpJson(400, answer(false, [], jsonValue(file.problem)).set("error", jsonValue(file.problem)), Json {}) }
+
+                stored := listDomainRecords(ctx.db, DOM_CURRENCY_RATES, orgId)
+                byKey := dict<Json>()
+                for held in stored { byKey.put(rateKey(held), held) }
+                var rows: Json[] = []
+                for row in file.rows {
+                    rate := row.get("rate")
+                    held := byKey.getOr(rateKey(rate), Json {})
+                    var action = "error"
+                    if rate.exists() {
+                        same := held.text("rate") != "" && parseNumber(held.text("rate")) == parseNumber(rate.text("rate")) && held.text("effectiveTo") == rate.text("effectiveTo")
+                        action = held.text("id") == "" ? "create" : (same ? "unchanged" : "update")
+                    }
+                    counts.put(action, counts.getOr(action, 0) + 1)
+                    said := row.set("action", jsonValue(action))
+                    rows.push(action == "update" ? said.merge(Json { previousRate: held.text("rate"), previousEffectiveTo: nullOrStr(held.text("effectiveTo")) }) : said)
+                }
+                created := counts.getOr("create", 0)
+                if stored.length + created > MAX_STORED_RATES {
+                    full := noRoom(created, stored.length)
+                    return httpJson(400, answer(false, rows, jsonValue(full)).set("error", jsonValue(full)), Json {})
+                }
+                if ctx.bodyJson.flag("dryRun") || counts.getOr("error", 0) > 0 && !ctx.bodyJson.flag("skipInvalid") { return httpJson(200, answer(false, rows, jsonValue(null)), Json {}) }
+
+                var pairs: string[] = []
+                var writes: Json[] = []
+                for row in rows {
+                    if row.text("action") != "create" && row.text("action") != "update" { continue }
+                    rate := row.get("rate")
+                    writes.push(rate)
+                    pair := rate.text("fromCurrency") + ">" + rate.text("toCurrency")
+                    if !includes(pairs, pair) && pairs.length < 50 { pairs.push(pair) }
+                }
+                saved := storeRates(ctx.db, orgId, writes, ctx.principal.userId, currentMillis(ctx.services), MAX_STORED_RATES, noRoom)
+                if saved.status == 400 && saved.problem != "" { return httpJson(400, answer(false, rows, jsonValue(saved.problem)).set("error", jsonValue(saved.problem)), Json {}) }
+                if saved.problem != "" { return refusal(saved) }
+                if pairs.length > 0 {
+                    recordAuditEvent(ctx.services, orgId, ctx.principal, "exchange_rate.import", "exchange_rate", orgId, Json {
+                        created, updated: counts.getOr("update", 0), unchanged: counts.getOr("unchanged", 0), skippedInvalid: counts.getOr("error", 0), pairs: jsonStrings(pairs)
+                    })
+                }
+                return httpJson(200, answer(true, rows, jsonValue(null)), Json {})
+            }
+        },
+        // 52. GET /api/org/:orgId/currency/rates/template
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/currency/rates/template",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                return httpReply(200, Json {
+                    "content-type": "text/csv; charset=utf-8",
+                    "content-disposition": "attachment; filename=\"exchange-rates-template.csv\""
+                }, EXCHANGE_RATE_CSV_TEMPLATE)
+            }
+        },
+        // 53. DELETE /api/org/:orgId/currency/rates/:rateId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/currency/rates/:rateId",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rateId := paramOf(ctx, "rateId")
+                deleted := deleteDomainRecord(ctx.db, DOM_CURRENCY_RATES, orgId, rateId)
+                if !deleted { return jsonError(404, "Exchange rate not found") }
+                recordBareEvent(ctx.services, orgId, ctx.principal, "exchange_rate.delete", "exchange_rate", rateId)
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 8: TAG POLICY & TAG KEYS (6 routes)
+// ============================================================================
+
+func getTagKeySettingsRec(db: SqlDb, orgId: string) Json {
+    rec := getDomainRecord(db, DOM_TAG_KEY_SETTINGS, orgId, "settings")
+    if rec.text("id") == "" {
+        return Json { hidden: emptyJsonArr(), preferred: emptyJsonArr() }
+    }
+    return Json {
+        hidden: rec.get("hidden").kind() == "array" ? rec.get("hidden") : emptyJsonArr(),
+        preferred: rec.get("preferred").kind() == "array" ? rec.get("preferred") : emptyJsonArr()
+    }
+}
+
+export func getTagPolicyRec(db: SqlDb, orgId: string) Json {
+    rec := getDomainRecord(db, DOM_TAG_POLICY, orgId, "policy")
+    if rec.text("id") == "" {
+        return Json { requiredTags: emptyJsonArr(), enforceOnCreate: false }
+    }
+    return Json {
+        requiredTags: rec.get("requiredTags").kind() == "array" ? rec.get("requiredTags") : emptyJsonArr(),
+        enforceOnCreate: rec.flag("enforceOnCreate")
+    }
+}
+
+func validateHiddenTagPattern(pat: string) string {
+    if pat == "" || len(pat) > 512 {
+        return "Each hidden entry must be between 1 and 512 characters"
+    }
+    if pat == "*" {
+        return "A lone '*' is not allowed in hidden tag keys"
+    }
+    starIdx := indexOf(pat, "*")
+    if starIdx >= 0 && starIdx != len(pat) - 1 {
+        return "Wildcard '*' is only allowed at the end of a prefix pattern, e.g. aws:cloudformation:*"
+    }
+    return ""
+}
+
+func matchHiddenRule(tagKey: string, hiddenList: string[]) string {
+    for rule in hiddenList {
+        if endsWith(rule, "*") {
+            prefix := substring(rule, 0, len(rule) - 1)
+            if startsWith(tagKey, prefix) { return rule }
+        } else if tagKey == rule {
+            return rule
+        }
+    }
+    return ""
+}
+
+// What is known of a resource. What its fields say goes before its outputs.
+func knownOf(row: Json) Json {
+    outputs := jsonColumn(row, "outputs_json")
+    fields := jsonColumn(row, "fields_json")
+    base := outputs.kind() == "object" ? outputs : Json {}
+    return fields.kind() == "object" ? base.merge(fields) : base
+}
+
+func tagPolicyAndKeysRoutes() Route[] {
+    return [
+        // 54. GET /api/org/:orgId/tag-keys
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/tag-keys",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                settings := getTagKeySettingsRec(ctx.db, orgId)
+                hiddenList := parseJsonStringList(settings.get("hidden"))
+                preferredList := parseJsonStringList(settings.get("preferred"))
+                includeCosts := hasPermission(ctx.principal, "costs:read")
+
+                invCounts := dict<number>()
+                costRowCounts := dict<number>()
+                costResSet := dict<string>()
+                costResCounts := dict<number>()
+                lastSeenMap := dict<string>()
+                providersMap := dict<string>()
+                billedBy := dict<string[]>()
+                allKeys := dict<bool>()
+
+                // The tags of the 2000 resources that changed last.
+                for r in rowsOrLog(ctx.db, "Tag keys", "SELECT plugin_id, fields_json, outputs_json FROM resources WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 2000", [jsonValue(orgId)]) {
+                    plug := r.text("plugin_id")
+                    for tk in tagsOf(knownOf(r)).keys() {
+                        allKeys.put(tk, true)
+                        invCounts.put(tk, invCounts.getOr(tk, 0) + 1)
+                        curP := providersMap.getOr(tk, "")
+                        if !contains("," + curP + ",", "," + plug + ",") { providersMap.put(tk, curP == "" ? plug : curP + "," + plug) }
+                    }
+                }
+
+                // Cost data scan (trailing 90 days) when caller has costs:read
+                if includeCosts {
+                    todayDay := dayFromSec(nowUnix(ctx))
+                    fromDay := addDaysToDay(todayDay, -90)
+                    spent := costRows(viewOf(ctx, orgId), fromDay, todayDay)
+                    for cr in spent {
+                        tags := cr.get("tags")
+                        if tags.kind() != "object" { continue }
+                        plug := cr.text("pluginId")
+                        cDay := cr.text("date")
+                        resId := cr.text("resourceId")
+                        for tk in tags.keys() {
+                            if tk == "" { continue }
+                            allKeys.put(tk, true)
+                            costRowCounts.put(tk, costRowCounts.getOr(tk, 0) + 1)
+                            if resId != "" {
+                                seenK := tk + "|" + resId
+                                if !costResSet.has(seenK) {
+                                    costResSet.put(seenK, "1")
+                                    costResCounts.put(tk, costResCounts.getOr(tk, 0) + 1)
+                                }
+                            }
+                            prevDay := lastSeenMap.getOr(tk, "")
+                            if cDay != "" && (prevDay == "" || compareText(cDay, prevDay) > 0) {
+                                lastSeenMap.put(tk, cDay)
+                            }
+                            if plug != "" {
+                                var billing = billedBy.getOr(tk, [])
+                                if !includes(billing, plug) {
+                                    billing.push(plug)
+                                    billedBy.put(tk, billing)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                var items: Json[] = []
+                for tk in allKeys.keys() {
+                    isPref := includes(preferredList, tk)
+                    matchedHid := matchHiddenRule(tk, hiddenList)
+                    // A preferred key under a hidden prefix stays visible
+                    isHidden := !isPref && matchedHid != ""
+                    hiddenByVal := isHidden ? jsonValue(matchedHid) : jsonValue(null)
+                    pRaw := providersMap.getOr(tk, "")
+                    var pArr = pRaw != "" ? split(pRaw, ",") : emptyStrArr()
+                    for plug in slice(sorted(billedBy.getOr(tk, []), compareText), 0, 16) { if !includes(pArr, plug) { pArr.push(plug) } }
+                    var sArr: string[] = []
+                    if costRowCounts.has(tk) { sArr.push("costs") }
+                    if invCounts.has(tk) { sArr.push("resources") }
+                    cRows := costRowCounts.getOr(tk, 0)
+                    iCnt := invCounts.getOr(tk, 0)
+                    var prefIdx = 999999
+                    if isPref {
+                        var pi = 0
+                        for pi < preferredList.length {
+                            if preferredList[pi] == tk {
+                                prefIdx = pi
+                                break
+                            }
+                            pi = pi + 1
+                        }
+                    }
+                    items.push(Json {
+                        key: tk,
+                        providers: jsonStrings(sorted(pArr, compareText)),
+                        sources: jsonStrings(sArr),
+                        costRowCount: cRows,
+                        costResourceCount: costResCounts.getOr(tk, 0),
+                        inventoryCount: iCnt,
+                        lastSeen: nullOrStr(lastSeenMap.getOr(tk, "")),
+                        hidden: isHidden,
+                        hiddenBy: hiddenByVal,
+                        preferred: isPref,
+                        _prefIdx: prefIdx,
+                        _usage: cRows + iCnt
+                    })
+                }
+
+                // Preferred ones in their own order, then the most used.
+                ranked := sorted(items, (a: Json, b: Json) => a.num("_prefIdx") != b.num("_prefIdx") ? a.num("_prefIdx") - b.num("_prefIdx") : (a.num("_usage") != b.num("_usage") ? b.num("_usage") - a.num("_usage") : compareLabels(a.text("key"), b.text("key"))))
+                var cleaned: Json[] = []
+                for it in ranked { if cleaned.length < 1000 { cleaned.push(it.dropKey("_prefIdx").dropKey("_usage")) } }
+
+                return httpJson(200, Json {
+                    keys: jsonValue(cleaned),
+                    settings,
+                    lookbackDays: 90,
+                    truncated: ranked.length > 1000
+                }, Json {})
+            }
+        },
+        // 55. GET /api/org/:orgId/tag-keys/settings
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/tag-keys/settings",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, getTagKeySettingsRec(ctx.db, orgId), Json {})
+            }
+        },
+        // 56. PUT /api/org/:orgId/tag-keys/settings
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/tag-keys/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rawHidden := ctx.bodyJson.get("hidden")
+                rawPref := ctx.bodyJson.get("preferred")
+                if rawHidden.kind() != "array" || rawPref.kind() != "array" {
+                    return jsonError(400, "Both hidden and preferred arrays are required")
+                }
+                if rawHidden.list().length > 200 || rawPref.list().length > 100 {
+                    return jsonError(400, "Too many tag key settings entries")
+                }
+
+                var hidden: string[] = []
+                for h in rawHidden.list() {
+                    if h.kind() != "string" { return jsonError(400, "hidden entries must be strings") }
+                    trimmed := trim(h.asText())
+                    patErr := validateHiddenTagPattern(trimmed)
+                    if patErr != "" { return jsonError(400, patErr) }
+                    if !includes(hidden, trimmed) { hidden.push(trimmed) }
+                }
+
+                var preferred: string[] = []
+                for p in rawPref.list() {
+                    if p.kind() != "string" { return jsonError(400, "preferred entries must be strings") }
+                    trimmed := trim(p.asText())
+                    if trimmed == "" || len(trimmed) > 512 {
+                        return jsonError(400, "Each preferred key must be between 1 and 512 characters")
+                    }
+                    if contains(trimmed, "*") {
+                        return jsonError(400, "preferred keys are exact keys, not patterns")
+                    }
+                    if includes(hidden, trimmed) {
+                        return jsonError(400, trimmed + " is both hidden and preferred")
+                    }
+                    if !includes(preferred, trimmed) { preferred.push(trimmed) }
+                }
+
+                stamp := nowUnix(ctx)
+                payload := Json { hidden: jsonStrings(hidden), preferred: jsonStrings(preferred) }
+                saved := upsertDomainRecord(ctx.db, DOM_TAG_KEY_SETTINGS, orgId, "settings", payload, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "tag_key_settings.update", "tag_key_settings", orgId, payload)
+                return httpJson(200, payload, Json {})
+            }
+        },
+        // 57. GET /api/org/:orgId/tag-policy
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/tag-policy",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, getTagPolicyRec(ctx.db, orgId), Json {})
+            }
+        },
+        // 58. PUT /api/org/:orgId/tag-policy
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/tag-policy",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                payload := cleanTagPolicy(ctx.bodyJson.get("requiredTags"), ctx.bodyJson.flag("enforceOnCreate"))
+                var reqKeys: string[] = []
+                for tag in payload.rows("requiredTags") { reqKeys.push(tag.text("key")) }
+                enforce := payload.flag("enforceOnCreate")
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOM_TAG_POLICY, orgId, "policy", payload, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "tag_policy.update", "tag_policy", orgId, Json {
+                    requiredKeys: jsonStrings(reqKeys),
+                    enforceOnCreate: enforce
+                })
+                return httpJson(200, payload, Json {})
+            }
+        },
+        // 59. GET /api/org/:orgId/tag-policy/compliance
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/tag-policy/compliance",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                policy := getTagPolicyRec(ctx.db, orgId)
+                reqTags := policy.rows("requiredTags")
+
+                var emptyAcctRows: Json[] = []
+                acctRows := match sqlQuery(
+                    ctx.db,
+                    "SELECT id, plugin_id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL",
+                    [jsonValue(orgId)]
+                ) {
+                    err(_) => emptyAcctRows,
+                    ok(rows) => rows,
+                }
+                var emptyCompRes: Json[] = []
+                resRows := match sqlQuery(
+                    ctx.db,
+                    "SELECT account_id, fields_json, outputs_json FROM resources WHERE organization_id = $1 AND deleted_at IS NULL",
+                    [jsonValue(orgId)]
+                ) {
+                    err(_) => emptyCompRes,
+                    ok(rows) => rows,
+                }
+
+                totalByAcct := dict<number>()
+                evalByAcct := dict<number>()
+                compByAcct := dict<number>()
+
+                for res in resRows {
+                    aid := res.text("account_id")
+                    totalByAcct.put(aid, totalByAcct.getOr(aid, 0) + 1)
+                    known := knownOf(res)
+                    if !carriesTags(known) { continue }
+                    tMap := tagsOf(known)
+                    evalByAcct.put(aid, evalByAcct.getOr(aid, 0) + 1)
+
+                    if tagViolations(tMap, reqTags).length == 0 {
+                        compByAcct.put(aid, compByAcct.getOr(aid, 0) + 1)
+                    }
+                }
+
+                var accountsOut: Json[] = []
+                for acc in acctRows {
+                    aid := acc.text("id")
+                    tot := totalByAcct.getOr(aid, 0)
+                    ev := evalByAcct.getOr(aid, 0)
+                    comp := compByAcct.getOr(aid, 0)
+                    scoreVal := ev > 0 ? jsonValue(round(comp * 100 / ev)) : jsonValue(null)
+                    accountsOut.push(Json {
+                        accountId: aid,
+                        pluginId: acc.text("plugin_id"),
+                        displayName: acc.text("display_name"),
+                        totalResources: tot,
+                        evaluated: ev,
+                        compliant: comp,
+                        score: scoreVal
+                    })
+                }
+
+                return httpJson(200, Json {
+                    policy,
+                    accounts: jsonValue(accountsOut)
+                }, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 9: VIRTUAL TAGS (7 routes)
+// ============================================================================
+
+func formatVirtualTag(rec: Json) Json {
+    st := rec.get("status")
+    statusObj := st.kind() == "object" ? st : Json {
+        state: "ready",
+        processedAt: isoFromSec(rec.num("updatedAt")),
+        error: jsonValue(null),
+        stats: jsonValue(null)
+    }
+    return Json {
+        id: rec.text("id"),
+        key: rec.text("key"),
+        name: rec.text("name"),
+        description: nullOrStr(rec.text("description")),
+        defaultValue: nullOrStr(rec.text("defaultValue")),
+        rules: rec.get("rules").kind() == "array" ? rec.get("rules") : emptyJsonArr(),
+        status: statusObj,
+        createdByUserId: nullOrStr(rec.text("createdByUserId")),
+        createdAt: createdIso(rec),
+        updatedAt: updatedIso(rec)
+    }
+}
+
+// Why this tag can't be saved, or "".
+func keyTaken(key: string) HttpReply { return jsonError(409, "A virtual tag with the key \"" + key + "\" already exists. Keys are how filters, budgets and reports address a virtual tag, so they must be unique.") }
+
+func virtualTagProblem(db: SqlDb, orgId: string, tag: Json) string {
+    problem := tagProblem(tag)
+    if problem != "" { return problem }
+    for id in metricsOf(tag.rows("rules")) {
+        if !findRow(db, "SELECT id FROM business_metrics WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL", [jsonValue(orgId), jsonValue(id)]).row.get("id").present() { return "Business metric " + id + " does not exist in this organization. Pick a metric from the list." }
+    }
+    return referenceProblem(tag, listDomainRecords(db, DOM_VIRTUAL_TAGS, orgId))
+}
+
+// Someone who sees part of the spend doesn't see what a tag adds up to.
+func shownTag(ctx: RouteContext, orgId: string, rec: Json) Json {
+    out := formatVirtualTag(rec)
+    stats := out.get("status").get("stats")
+    if !stats.present() || viewOf(ctx, orgId).layers.length == 0 { return out }
+    return out.set("status", out.get("status").set("stats", stats.set("currencies", jsonValue([]))))
+}
+
+func virtualTagsRoutes() Route[] {
+    return [
+        // 60. GET /api/org/:orgId/virtual-tags
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/virtual-tags",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rows := listDomainRecords(ctx.db, DOM_VIRTUAL_TAGS, orgId)
+                var out: Json[] = []
+                for r in rows { out.push(shownTag(ctx, orgId, r)) }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // 61. POST /api/org/:orgId/virtual-tags
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/virtual-tags",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                tag := tidyTag(ctx.bodyJson)
+                problem := virtualTagProblem(ctx.db, orgId, tag)
+                if problem != "" { return jsonError(400, problem) }
+                others := listDomainRecords(ctx.db, DOM_VIRTUAL_TAGS, orgId)
+                if others.length >= 100 { return jsonError(400, "An organisation can have at most 100 virtual tags.") }
+                for o in others { if o.text("key") == tag.text("key") { return keyTaken(tag.text("key")) } }
+                id := newId("vtag")
+                stamp := nowUnix(ctx)
+                none := jsonValue(null)
+                saved := upsertDomainRecord(ctx.db, DOM_VIRTUAL_TAGS, orgId, id, tag.merge(Json { createdByUserId: ctx.principal.userId, nextProcessAt: isoFromSec(stamp), status: Json { state: "pending", processedAt: none, error: none, stats: none } }), stamp)
+                if saved.text("id") == "" {
+                    // Somebody may have taken the key since it was checked.
+                    for o in listDomainRecords(ctx.db, DOM_VIRTUAL_TAGS, orgId) { if o.text("key") == tag.text("key") { return keyTaken(tag.text("key")) } }
+                    return jsonError(500, "Could not save this change")
+                }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "virtual_tag.create", "virtual_tag", id, Json {
+                    key: saved.text("key"),
+                    name: saved.text("name"),
+                    rules: saved.get("rules"),
+                    defaultValue: nullOrStr(saved.text("defaultValue"))
+                })
+                return httpJson(200, shownTag(ctx, orgId, saved), Json {})
+            }
+        },
+        // 62. POST /api/org/:orgId/virtual-tags/preview
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/virtual-tags/preview",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                tag := tidyTag(ctx.bodyJson)
+                problem := tagProblem(tag)
+                if problem != "" { return jsonError(400, problem) }
+                clash := referenceProblem(tag, listDomainRecords(ctx.db, DOM_VIRTUAL_TAGS, orgId))
+                if clash != "" { return jsonError(400, clash) }
+                counted := countTag(viewOf(ctx, orgId), tag, 30)
+                return counted.problem != "" ? jsonError(500, counted.problem) : httpJson(200, counted.stats, Json {})
+            }
+        },
+        // 63. GET /api/org/:orgId/virtual-tags/:id
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/virtual-tags/:id",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                rec := getDomainRecord(ctx.db, DOM_VIRTUAL_TAGS, orgId, id)
+                if rec.text("id") == "" { return jsonError(404, "Not found") }
+                return httpJson(200, shownTag(ctx, orgId, rec), Json {})
+            }
+        },
+        // 64. PUT /api/org/:orgId/virtual-tags/:id
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/virtual-tags/:id",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                tag := tidyTag(ctx.bodyJson)
+                wrong := tagProblem(tag)
+                if wrong != "" { return jsonError(400, wrong) }
+                existing := getDomainRecord(ctx.db, DOM_VIRTUAL_TAGS, orgId, id)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+                if existing.text("key") != tag.text("key") { return jsonError(400, "A virtual tag's key cannot be changed (it is \"" + existing.text("key") + "\"): saved filters, budgets, reports and exports store it. Change the name instead, or create a new tag.") }
+                problem := virtualTagProblem(ctx.db, orgId, tag)
+                if problem != "" { return jsonError(400, problem) }
+                stamp := nowUnix(ctx)
+                status := existing.get("status").merge(Json { state: "pending", error: jsonValue(null) })
+                saved := upsertDomainRecord(ctx.db, DOM_VIRTUAL_TAGS, orgId, id, existing.merge(tag).merge(Json { nextProcessAt: isoFromSec(stamp), status }), stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                requeueBuiltOn(ctx.services, orgId, tag.text("key"))
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "virtual_tag.update", "virtual_tag", id, Json {
+                    key: saved.text("key"),
+                    name: saved.text("name"),
+                    rules: saved.get("rules"),
+                    defaultValue: nullOrStr(saved.text("defaultValue"))
+                })
+                return httpJson(200, shownTag(ctx, orgId, saved), Json {})
+            }
+        },
+        // 65. DELETE /api/org/:orgId/virtual-tags/:id
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/virtual-tags/:id",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, DOM_VIRTUAL_TAGS, orgId, id)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+                refs := tagUsers(ctx.db, orgId, existing.text("key"))
+                if refs.length > 0 { return httpJson(409, Json { error: inUse(existing.text("key"), refs), references: refs }, Json {}) }
+                _del := deleteDomainRecord(ctx.db, DOM_VIRTUAL_TAGS, orgId, id)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "virtual_tag.delete", "virtual_tag", id, Json {
+                    key: existing.text("key")
+                })
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // 66. POST /api/org/:orgId/virtual-tags/:id/reprocess
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/virtual-tags/:id/reprocess",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                queued := findRow(ctx.db, "UPDATE virtual_tags SET processing_state = 'pending', next_process_at = $1 WHERE id = $2 AND organization_id = $3 RETURNING id", [jsonValue(isoFromSec(nowUnix(ctx))), jsonValue(id), jsonValue(orgId)])
+                if !queued.row.get("id").present() { return jsonError(404, "Not found") }
+                return httpJson(200, shownTag(ctx, orgId, getDomainRecord(ctx.db, DOM_VIRTUAL_TAGS, orgId, id)), Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 10: CUSTOM COST SOURCES (10 routes)
+// ============================================================================
+
+func formatCustomCostSource(db: SqlDb, orgId: string, rec: Json) Json {
+    sid := rec.text("id")
+    uploads := listDomainRecordsFiltered(db, DOM_CUSTOM_UPLOADS, orgId, "sourceId", sid)
+    var lastAt = ""
+    for u in uploads {
+        if compareText(createdIso(u), lastAt) > 0 { lastAt = createdIso(u) }
+    }
+    return Json {
+        id: sid,
+        name: rec.text("name"),
+        description: nullOrStr(rec.text("description")),
+        defaultCurrency: nullOrStr(rec.text("defaultCurrency")),
+        pluginId: rec.text("pluginId") != "" ? rec.text("pluginId") : ("custom:" + sid),
+        uploadCount: uploads.length,
+        lastUploadAt: nullOrStr(lastAt),
+        createdAt: createdIso(rec),
+        updatedAt: updatedIso(rec)
+    }
+}
+
+func formatCustomCostUpload(db: SqlDb, rec: Json) Json {
+    totalsVal := rec.get("totals").kind() == "object" ? rec.get("totals") : Json {}
+    uploader := rec.text("uploadedByUserId") != "" ? lookupUserSummary(db, rec.text("uploadedByUserId")) : jsonValue(null)
+    return Json {
+        id: rec.text("id"),
+        sourceId: rec.text("sourceId"),
+        fileName: nullOrStr(rec.text("fileName")),
+        format: rec.text("format"),
+        mode: rec.text("mode"),
+        status: rec.text("status"),
+        fromDate: rec.text("fromDate"),
+        toDate: rec.text("toDate"),
+        rowCount: max(0, floor(rec.num("rowCount"))),
+        totals: totalsVal,
+        uploadedBy: uploader,
+        via: rec.text("via") != "" ? rec.text("via") : "api",
+        createdAt: createdIso(rec),
+        completedAt: nullOrStr(rec.text("completedAt"))
+    }
+}
+
+// What an upload's rows still add up to, and the days they really cover.
+func uploadStats(held: Json[], uploadId: string) Json {
+    totals := dict<number>()
+    var count = 0
+    var first = ""
+    var last = ""
+    for r in held {
+        if r.get("tags").text(UPLOAD_TAG) != uploadId { continue }
+        count = count + 1
+        day := r.text("date")
+        if first == "" || compareText(day, first) < 0 { first = day }
+        if compareText(day, last) > 0 { last = day }
+        addToCurrencyMap(totals, r.text("currency"), r.num("amount"))
+    }
+    stats := Json { rowCount: count, totals: dictNumbersToJson(totals) }
+    return count > 0 ? stats.merge(Json { fromDate: first, toDate: last }) : stats
+}
+
+func unsaved(problem: string) HttpReply {
+    eprintln("Custom costs: " + problem)
+    return jsonError(500, "The costs could not be saved. Nothing was changed.")
+}
+
+const ROW_PREFIX = "custom-cost-sources/uploads"
+func uploadedRow(row: Json, pluginId: string, uploadId: string) Json {
+    var tags = Json {}
+    for key in row.get("tags").keys() { tags = tags.set(key, jsonValue(row.get("tags").text(key))) }
+    stored := Json {
+        pluginId,
+        accountId: row.text("subAccount") != "" ? pluginId + "/" + row.text("subAccount") : pluginId,
+        date: row.text("date"),
+        currency: toUpper(row.text("currency")),
+        amount: row.num("amount"),
+        service: row.text("service"),
+        region: row.text("region"),
+        resourceId: row.text("resourceId"),
+        tags: tags.set(UPLOAD_TAG, jsonValue(uploadId)),
+        usageAmount: row.num("usageAmount"),
+        usageUnit: row.text("usageUnit"),
+        chargeType: row.text("chargeType") != "" ? row.text("chargeType") : "usage",
+        commitmentId: row.text("commitmentId")
+    }
+    return row.get("amortizedAmount").present() ? stored.set("amortizedAmount", row.get("amortizedAmount")) : stored
+}
+
+struct AskedSource {
+    fields: Json
+    problem: string
+}
+
+// A source as it is saved: what an update leaves out is cleared.
+func sourceAsked(ctx: RouteContext, orgId: string, id: string) AskedSource {
+    no := (problem: string) => AskedSource { fields: Json {}, problem }
+    name := trim(ctx.bodyJson.text("name"))
+    if name == "" { return no("A custom cost source needs a name.") }
+    if len(name) > 80 { return no("Names are at most 80 characters.") }
+    description := trim(ctx.bodyJson.text("description"))
+    if len(description) > 500 { return no("Descriptions are at most 500 characters.") }
+    defaultCurrency := toUpper(trim(ctx.bodyJson.text("defaultCurrency")))
+    if defaultCurrency != "" && !testPattern("^[A-Z]{3}$", "", defaultCurrency) { return no("The default currency must be a 3-letter ISO code.") }
+    for other in listDomainRecords(ctx.db, DOM_CUSTOM_SOURCES, orgId) {
+        if other.text("id") != id && toLower(other.text("name")) == toLower(name) { return no("A custom cost source named \"" + name + "\" already exists.") }
+    }
+    return AskedSource { fields: Json { name, description, defaultCurrency }, problem: "" }
+}
+
+func rangesOverlap(aFrom: string, aTo: string, bFrom: string, bTo: string) bool {
+    return compareText(aFrom, bTo) <= 0 && compareText(bFrom, aTo) <= 0
+}
+
+func customCostSourcesRoutes() Route[] {
+    return [
+        // 67. GET /api/org/:orgId/custom-cost-sources
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/custom-cost-sources",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rows := listDomainRecords(ctx.db, DOM_CUSTOM_SOURCES, orgId)
+                var out: Json[] = []
+                for r in rows { out.push(formatCustomCostSource(ctx.db, orgId, r)) }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // 68. POST /api/org/:orgId/custom-cost-sources
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/custom-cost-sources",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                asked := sourceAsked(ctx, orgId, "")
+                if asked.problem != "" { return jsonError(400, asked.problem) }
+                name := asked.fields.text("name")
+                id := newId("ccs")
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOM_CUSTOM_SOURCES, orgId, id, asked.fields.merge(Json {
+                    pluginId: "custom:" + id,
+                    createdByUserId: ctx.principal.userId
+                }), stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "custom_cost_source.create", "custom_cost_source", id, Json {
+                    name
+                })
+                return httpJson(200, formatCustomCostSource(ctx.db, orgId, saved), Json {})
+            }
+        },
+        // 69. GET /api/org/:orgId/custom-cost-sources/:id
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/custom-cost-sources/:id",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                rec := getDomainRecord(ctx.db, DOM_CUSTOM_SOURCES, orgId, id)
+                if rec.text("id") == "" { return jsonError(404, "Not found") }
+                return httpJson(200, formatCustomCostSource(ctx.db, orgId, rec), Json {})
+            }
+        },
+        // 70. PUT /api/org/:orgId/custom-cost-sources/:id
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/custom-cost-sources/:id",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                asked := sourceAsked(ctx, orgId, id)
+                if asked.problem != "" { return jsonError(400, asked.problem) }
+                existing := getDomainRecord(ctx.db, DOM_CUSTOM_SOURCES, orgId, id)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+                name := asked.fields.text("name")
+                saved := upsertDomainRecord(ctx.db, DOM_CUSTOM_SOURCES, orgId, id, existing.merge(asked.fields), nowUnix(ctx))
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "custom_cost_source.update", "custom_cost_source", id, Json {
+                    name
+                })
+                return httpJson(200, formatCustomCostSource(ctx.db, orgId, saved), Json {})
+            }
+        },
+        // 71. DELETE /api/org/:orgId/custom-cost-sources/:id
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/custom-cost-sources/:id",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, DOM_CUSTOM_SOURCES, orgId, id)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+
+                held := heldRows(ctx.db, orgId, "custom:" + id)
+                problem := held.problem != "" ? held.problem : emptyCosts(ctx.db, orgId, held.rows)
+                if problem != "" { return unsaved(problem) }
+                zeroed := held.rows.length
+                for up in listDomainRecordsFiltered(ctx.db, DOM_CUSTOM_UPLOADS, orgId, "sourceId", id) {
+                    _du := deleteDomainRecord(ctx.db, DOM_CUSTOM_UPLOADS, orgId, up.text("id"))
+                }
+                _ds := deleteDomainRecord(ctx.db, DOM_CUSTOM_SOURCES, orgId, id)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "custom_cost_source.delete", "custom_cost_source", id, Json {
+                    zeroedRows: zeroed
+                })
+                return httpJson(200, Json { ok: true, zeroedRows: zeroed }, Json {})
+            }
+        },
+        // 72. GET /api/org/:orgId/custom-cost-sources/:id/uploads
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/custom-cost-sources/:id/uploads",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                src := getDomainRecord(ctx.db, DOM_CUSTOM_SOURCES, orgId, id)
+                if src.text("id") == "" { return jsonError(404, "Not found") }
+                uploads := listDomainRecordsFiltered(ctx.db, DOM_CUSTOM_UPLOADS, orgId, "sourceId", id)
+                var out: Json[] = []
+                for u in uploads { out.push(formatCustomCostUpload(ctx.db, u)) }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // 73. POST /api/org/:orgId/custom-cost-sources/:id/uploads
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/custom-cost-sources/:id/uploads",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                src := getDomainRecord(ctx.db, DOM_CUSTOM_SOURCES, orgId, id)
+                if src.text("id") == "" { return jsonError(404, "Not found") }
+
+                format := ctx.bodyJson.text("format")
+                if !includes(["csv", "focus", "rows"], format) { return jsonError(400, "format must be one of csv, focus, rows.") }
+                rawMode := ctx.bodyJson.text("mode")
+                if ctx.bodyJson.get("mode").present() && rawMode != "append" && rawMode != "replace" { return jsonError(400, "mode must be one of append, replace.") }
+                via := ctx.bodyJson.get("via").present() ? ctx.bodyJson.text("via") : "api"
+                if !includes(["web", "desktop", "cli", "api"], via) { return jsonError(400, "via must be one of web, desktop, cli, api.") }
+                fromDate := ctx.bodyJson.text("fromDate")
+                toDate := ctx.bodyJson.text("toDate")
+                if !isValidIsoDay(fromDate) || !isValidIsoDay(toDate) { return jsonError(400, "fromDate and toDate must be YYYY-MM-DD dates.") }
+                if compareText(fromDate, toDate) > 0 { return jsonError(400, "fromDate must not be after toDate.") }
+                if daySpan(fromDate, toDate) > MAX_UPLOAD_DAYS { return jsonError(400, "One upload covers at most " + MAX_UPLOAD_DAYS + " days. Split the file by date.") }
+                fileName := trim(ctx.bodyJson.text("fileName"))
+                if len(fileName) > 255 { return jsonError(400, "File names are at most 255 characters.") }
+
+                // Check overlapping completed uploads with live rows when mode was omitted
+                if rawMode == "" {
+                    var overlapping: Json[] = []
+                    for existingUp in listDomainRecordsFiltered(ctx.db, DOM_CUSTOM_UPLOADS, orgId, "sourceId", id) {
+                        if existingUp.text("status") != "replaced" && existingUp.num("rowCount") > 0 {
+                            if rangesOverlap(fromDate, toDate, existingUp.text("fromDate"), existingUp.text("toDate")) {
+                                overlapping.push(formatCustomCostUpload(ctx.db, existingUp))
+                            }
+                        }
+                    }
+                    if overlapping.length > 0 {
+                        return httpJson(409, Json {
+                            error: "This range overlaps " + overlapping.length + " earlier upload(s). Choose \"append\" to add to that spend or \"replace\" to supersede it.",
+                            code: "overlap",
+                            overlapping: jsonValue(overlapping)
+                        }, Json {})
+                    }
+                }
+
+                uploadId := newId("ccu")
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, DOM_CUSTOM_UPLOADS, orgId, uploadId, Json {
+                    sourceId: id,
+                    fileName,
+                    format,
+                    mode: rawMode != "" ? rawMode : "append",
+                    status: "uploading",
+                    fromDate,
+                    toDate,
+                    rowCount: 0,
+                    totals: Json {},
+                    uploadedByUserId: ctx.principal.userId,
+                    via,
+                    completedAt: ""
+                }, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                return httpJson(200, formatCustomCostUpload(ctx.db, saved), Json {})
+            }
+        },
+        // 74. DELETE /api/org/:orgId/custom-cost-sources/:id/uploads/:uploadId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/custom-cost-sources/:id/uploads/:uploadId",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                uploadId := paramOf(ctx, "uploadId")
+                src := getDomainRecord(ctx.db, DOM_CUSTOM_SOURCES, orgId, id)
+                if src.text("id") == "" { return jsonError(404, "Not found") }
+                up := getDomainRecord(ctx.db, DOM_CUSTOM_UPLOADS, orgId, uploadId)
+                if up.text("id") == "" || up.text("sourceId") != id { return jsonError(404, "Not found") }
+
+                held := heldRows(ctx.db, orgId, "custom:" + id)
+                var mine: Json[] = []
+                for row in held.rows {
+                    if row.get("tags").text(UPLOAD_TAG) == uploadId { mine.push(row) }
+                }
+                problem := held.problem != "" ? held.problem : emptyCosts(ctx.db, orgId, mine)
+                if problem != "" { return unsaved(problem) }
+                zeroed := mine.length
+                _du := deleteDomainRecord(ctx.db, DOM_CUSTOM_UPLOADS, orgId, uploadId)
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "custom_cost_upload.delete", "custom_cost_source", id, Json {
+                    uploadId,
+                    zeroedRows: zeroed
+                })
+                return httpJson(200, Json { ok: true, zeroedRows: zeroed }, Json {})
+            }
+        },
+        // 75. POST /api/org/:orgId/custom-cost-sources/:id/uploads/:uploadId/complete
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/custom-cost-sources/:id/uploads/:uploadId/complete",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                uploadId := paramOf(ctx, "uploadId")
+                src := getDomainRecord(ctx.db, DOM_CUSTOM_SOURCES, orgId, id)
+                if src.text("id") == "" { return jsonError(404, "Not found") }
+                up := getDomainRecord(ctx.db, DOM_CUSTOM_UPLOADS, orgId, uploadId)
+                if up.text("id") == "" || up.text("sourceId") != id { return jsonError(404, "Not found") }
+                if up.text("status") != "uploading" {
+                    return jsonError(400, UPLOAD_CLOSED)
+                }
+
+                stamp := nowUnix(ctx)
+                fromDate := up.text("fromDate")
+                toDate := up.text("toDate")
+                var replacedRows = 0
+
+                if up.text("mode") == "replace" {
+                    touchedUploads := dict<bool>()
+                    held := heldRows(ctx.db, orgId, "custom:" + id)
+                    var others: Json[] = []
+                    for row in held.rows {
+                        otherUpId := row.get("tags").text(UPLOAD_TAG)
+                        rDay := row.text("date")
+                        if otherUpId != uploadId && compareText(rDay, fromDate) >= 0 && compareText(rDay, toDate) <= 0 {
+                            others.push(row)
+                            touchedUploads.put(otherUpId, true)
+                        }
+                    }
+                    problem := held.problem != "" ? held.problem : emptyCosts(ctx.db, orgId, others)
+                    if problem != "" { return unsaved(problem) }
+                    replacedRows = others.length
+                    left := heldRows(ctx.db, orgId, "custom:" + id).rows
+                    for otherUpId in touchedUploads.keys() {
+                        otherUp := getDomainRecord(ctx.db, DOM_CUSTOM_UPLOADS, orgId, otherUpId)
+                        if otherUp.text("id") == "" { continue }
+                        st := uploadStats(left, otherUpId)
+                        newStatus := st.num("rowCount") == 0 && otherUp.text("status") == "complete" ? "replaced" : otherUp.text("status")
+                        u := upsertDomainRecord(ctx.db, DOM_CUSTOM_UPLOADS, orgId, otherUpId, otherUp.merge(st).set("status", jsonValue(newStatus)), stamp)
+                        if u.text("id") == "" { return jsonError(500, "Could not save this change") }
+                    }
+                }
+
+                finalStats := uploadStats(heldRows(ctx.db, orgId, "custom:" + id).rows, uploadId)
+                completed := up.merge(finalStats).merge(Json { status: "complete", completedAt: isoFromSec(stamp) })
+                saved := upsertDomainRecord(ctx.db, DOM_CUSTOM_UPLOADS, orgId, uploadId, completed, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "custom_cost_upload.complete", "custom_cost_source", id, Json {
+                    uploadId,
+                    fileName: nullOrStr(saved.text("fileName")),
+                    rows: saved.num("rowCount"),
+                    mode: saved.text("mode"),
+                    replacedRows
+                })
+                return httpJson(200, formatCustomCostUpload(ctx.db, saved), Json {})
+            }
+        },
+        // 76. POST /api/org/:orgId/custom-cost-sources/:id/uploads/:uploadId/rows
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/custom-cost-sources/:id/uploads/:uploadId/rows",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                uploadId := paramOf(ctx, "uploadId")
+                src := getDomainRecord(ctx.db, DOM_CUSTOM_SOURCES, orgId, id)
+                if src.text("id") == "" { return jsonError(404, "Not found") }
+                up := getDomainRecord(ctx.db, DOM_CUSTOM_UPLOADS, orgId, uploadId)
+                if up.text("id") == "" || up.text("sourceId") != id { return jsonError(404, "Not found") }
+                if up.text("status") != "uploading" {
+                    return jsonError(400, UPLOAD_CLOSED)
+                }
+
+                rows := ctx.bodyJson.rows("rows")
+                if up.num("rowCount") + rows.length > MAX_CUSTOM_ROWS_PER_UPLOAD { return jsonError(400, "An upload holds at most " + MAX_CUSTOM_ROWS_PER_UPLOAD + " rows. Split the file by date.") }
+                if rows.length > MAX_CUSTOM_ROWS_PER_CHUNK { return jsonError(400, ROW_PREFIX + " accepts at most " + MAX_CUSTOM_ROWS_PER_CHUNK + " rows per call (got " + rows.length + ").") }
+                for i, row := range rows { if row.text("accountId") != "" { return jsonError(400, ROW_PREFIX + ": row " + i + " sets accountId; use subAccount for the file's own account label.") } }
+                // Every row is checked before any is written.
+                var validated: Json[] = []
+                for i, row := range rows {
+                    wrong := rowProblem(row, up.text("fromDate"), up.text("toDate"), true)
+                    if wrong != "" { return jsonError(400, ROW_PREFIX + ": row " + i + " " + wrong) }
+                    validated.push(uploadedRow(row, "custom:" + id, uploadId))
+                }
+
+                stamp := nowUnix(ctx)
+                problem := writeCosts(ctx.db, orgId, validated)
+                if problem != "" { return unsaved(problem) }
+
+                stats := uploadStats(heldRows(ctx.db, orgId, "custom:" + id).rows, uploadId)
+                u := upsertDomainRecord(ctx.db, DOM_CUSTOM_UPLOADS, orgId, uploadId, up.merge(Json {
+                    rowCount: stats.num("rowCount"),
+                    totals: stats.get("totals")
+                }), stamp)
+                if u.text("id") == "" { return jsonError(500, "Could not save this change") }
+
+                return httpJson(200, Json { written: validated.length }, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// Exported Domain Entrypoint (76 routes)
+// ============================================================================
+
+export func wave3_finops_allocationDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, budgetsRoutes())
+    routes = appendRoutes(routes, costCentresRoutes())
+    routes = appendRoutes(routes, currencyRoutes())
+    routes = appendRoutes(routes, tagPolicyAndKeysRoutes())
+    routes = appendRoutes(routes, virtualTagsRoutes())
+    routes = appendRoutes(routes, customCostSourcesRoutes())
+    return Domain { name: "wave3_finops_allocation", routes }
+}

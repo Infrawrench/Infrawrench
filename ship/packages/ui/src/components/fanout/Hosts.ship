@@ -1,0 +1,62 @@
+import { jsonField } from "std/json"
+import { hostValue, includesHost } from "./model"
+
+export func HostFilter(id: string, label: string, all: string, value: string, choices: string[], change: (v: string) => void) {
+    return (
+        <select id={id} ariaLabel={label} value={value} class="bg-surface border border-border rounded px-2 py-1 text-sm text-on-surface focus:border-accent" onChange={change}>
+            <option value="">{all}</option>
+            {choices.map((choice) => (<option value={hostValue(choice)}>{hostValue(choice)}</option>))}
+        </select>
+    )
+}
+
+func hostDetails(target: string) string {
+    kind := jsonField(target,"resourceTypeId")
+    host := jsonField(target,"host")
+    return jsonField(target,"pluginId") + (kind != "" ? " · " + kind : "") + (host != "" ? " · " + host : "") + (jsonField(target,"running") == "true" ? "" : " · stopped")
+}
+
+export func HostList(view: string, hosts: string[], selected: string[], busy: bool, change: (item: string) => void) {
+    return (
+        <div id="fanout-hosts" class="flex flex-col border border-border rounded max-h-64 overflow-y-auto shrink-0">
+            {view == "" ? (
+                <span class="p-3 text-sm text-on-surface-muted">Loading hosts…</span>
+            ) : jsonField(view,"targets") == "" ? (
+                <span class="p-3 text-sm text-danger">{jsonField(view,"error") != "" ? jsonField(view,"error") : "Failed to load hosts"}</span>
+            ) : hosts.length == 0 ? (
+                <span class="p-3 text-sm text-on-surface-muted whitespace-normal">No SSH-capable hosts match. SSH accounts and running VMs with an SSH endpoint appear here.</span>
+            ) : null}
+            {hosts.map((host) => (
+                <div class="flex flex-col shrink-0">
+                <label class={jsonField(host,"running") == "true" ? "flex items-center gap-2 px-2 py-1.5 text-sm cursor-pointer hover:bg-surface-overlay shrink-0" : "flex items-center gap-2 px-2 py-1.5 text-sm opacity-50 shrink-0"}>
+                    <input type="checkbox" id={"fanout-host-" + jsonField(host,"key")} ariaLabel={jsonField(host,"label")} checked={includesHost(selected,jsonField(host,"key"))}
+                        disabled={busy || jsonField(host,"running") != "true"} onChange={(checked: bool) => { change(host) }} />
+                    <span class="text-on-surface truncate">{jsonField(host,"label")}</span>
+                    <span class="text-xs text-on-surface-faint truncate">{hostDetails(host)}</span>
+                    {jsonField(host,"tagsLine") != "" ? (<span class="ml-auto text-[10px] text-on-surface-faint truncate">{jsonField(host,"tagsLine")}</span>) : null}
+                </label>
+                {host != hosts[hosts.length - 1] ? (<div class="border-b border-border" />) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func TrustPrompt(question: string, answer: (v: string) => void) {
+    changed := jsonField(question,"previous") != ""
+    return (
+        <div class="border border-border rounded flex flex-col gap-2 p-3 shrink-0" role="alertdialog" ariaLabel="Verify SSH host key">
+            <span class={changed ? "text-sm font-medium text-danger" : "text-sm font-medium text-on-surface"}>{changed ? "SSH host key has changed" : "Unknown SSH host key"}</span>
+            <span class="text-sm font-mono text-on-surface">{jsonField(question,"host") + ":" + jsonField(question,"port")}</span>
+            {changed ? (<span class="text-xs font-mono text-danger">{"Previous  " + jsonField(question,"previous")}</span>) : null}
+            <span class="text-xs font-mono text-on-surface-secondary">{"Received  " + jsonField(question,"fingerprint")}</span>
+            <span class="text-xs text-on-surface-muted whitespace-normal">{changed
+                ? "The fingerprint of this host's SSH key does not match the one you previously trusted. The server may have been rebuilt or its key rotated, or this may be a man-in-the-middle attack. Only continue if you are sure the change is expected."
+                : "Verify the fingerprint with the server administrator before continuing."}</span>
+            <div class="flex items-center gap-2">
+                <button class="px-3 py-1.5 rounded border border-border text-sm text-on-surface-secondary hover:bg-surface-overlay" onClick={() => { answer("reject") }}>Reject</button>
+                <button class="px-3 py-1.5 rounded border border-border text-sm text-on-surface hover:bg-surface-overlay" onClick={() => { answer(jsonField(question,"id")) }}>{changed ? "Replace host key and continue" : "Trust and continue"}</button>
+            </div>
+        </div>
+    )
+}

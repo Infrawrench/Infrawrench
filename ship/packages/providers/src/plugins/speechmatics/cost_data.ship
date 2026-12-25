@@ -1,0 +1,225 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, replace, substring, len } from "std/str"
+import { finite, min, max, pow, parseNumber } from "std/math"
+import { now, isoFromMillis, sleep, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict } from "std/collections"
+import { appendQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+func dayMs() number { return 86400000 }
+func minRequestGapMs() number { return 250 }
+func maxAttempts() number { return 4 }
+func baseBackoffMs() number { return 1000 }
+func maxBackoffMs() number { return 30000 }
+
+func rateCardEntry(key: string) Json {
+    if key == "batch|melia-1" { return Json { service: "Batch Melia 1", usdPerHour: 0.24 } }
+    if key == "batch|standard" { return Json { service: "Batch Standard", usdPerHour: 0.45 } }
+    if key == "batch|enhanced" { return Json { service: "Batch Enhanced", usdPerHour: 0.75 } }
+    if key == "real-time|standard" { return Json { service: "Real-time Standard", usdPerHour: 0.45 } }
+    if key == "real-time|enhanced" { return Json { service: "Real-time Enhanced", usdPerHour: 0.8 } }
+    return jsonValue(null)
+}
+
+func isoDay(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : iso
+}
+
+func addDays(day: string, delta: number) string {
+    ms := isoMillis(day + "T00:00:00.000Z") + delta * dayMs()
+    return isoDay(ms)
+}
+
+func eachDay(fromDay: string, toDay: string) string[] {
+    var days: string[] = []
+    var current = fromDay
+    for current != "" && current <= toDay {
+        days.push(current)
+        nextDay := addDays(current, 1)
+        if nextDay == "" || nextDay <= current { break }
+        current = nextDay
+    }
+    return days
+}
+
+export func normalizeMode(mode: string) string {
+    val := replace(toLower(trim(mode)), "_", "-")
+    return val == "realtime" ? "real-time" : val
+}
+
+export func normalizeOperatingPoint(entry: Json) string {
+    raw := entry.text("operating_point") != "" ? entry.text("operating_point") : entry.text("model")
+    return toLower(trim(raw))
+}
+
+func retryAfterMs(headers: Json, currentMs: number) number {
+    if headers.kind() != "object" { return -1 }
+    raw := trim(headers.text("retry-after"))
+    if raw == "" { return -1 }
+    if testPattern("^\\d+$", "", raw) {
+        secs := parseNumber(raw)
+        if finite(secs) { return min(secs * 1000, maxBackoffMs()) }
+    }
+    atMs := isoMillis(raw)
+    if !finite(atMs) { return -1 }
+    return min(max(atMs - currentMs, 0), maxBackoffMs())
+}
+
+export func speechmaticsCostSetupErrorMessage() string {
+    return "Speechmatics returned 403 Forbidden for GET /v2/usage. This endpoint rejects temporary keys created with a `client_ref`, which are scoped to that client's jobs and cannot read account usage. Set this account's API Key credential to a long-lived batch API key from the Portal (Manage workspace › API keys) rather than a temporary key. Note the Management Token is not an alternative: the Management API has no usage endpoint."
+}
+
+func fetchUsageDay(ctx: Json, http: HttpHostServices, day: string, currentMs: number, skipSleep: bool) Json {
+    region := ctx.text("region")
+    apiKey := ctx.text("apiKey")
+    caCert := ctx.text("caCert")
+    path := appendQuery("/usage", Json { since: day, until: day })
+    url := "https://" + region + ".asr.api.speechmatics.com/v2" + path
+
+    var attempt = 1
+    for attempt <= maxAttempts() {
+        res := typedRestRequest(Json {
+            vendor: "Speechmatics",
+            url,
+            errorPath: path,
+            method: "GET",
+            headers: Json {
+                Authorization: "Bearer " + apiKey,
+                Accept: "application/json"
+            },
+            contentType: "with-body",
+            caCert,
+            responseAs: "text"
+        }, http)
+
+        status := res.num("status")
+        if res.flag("ok") {
+            rawBody := res.text("body")
+            if rawBody == "" {
+                return Json { ok: true, usage: Json {} }
+            }
+            parsed := readJson(rawBody)
+            if !parsed.exists() || parsed.kind() != "object" {
+                snippet := len(rawBody) > 200 ? substring(rawBody, 0, 200) : rawBody
+                return Json {
+                    ok: false,
+                    error: "Speechmatics plugin: GET /v2/usage for " + day + " returned a non-JSON body: " + snippet
+                }
+            }
+            return Json { ok: true, usage: parsed }
+        }
+
+        if status == 403 {
+            return Json {
+                ok: false,
+                isSetupError: true,
+                error: speechmaticsCostSetupErrorMessage()
+            }
+        }
+
+        retryable := status == 429 || status >= 500
+        if !retryable || attempt >= maxAttempts() {
+            return Json {
+                ok: false,
+                error: res.text("error")
+            }
+        }
+
+        raMs := retryAfterMs(res.get("headers"), currentMs)
+        waitMs := raMs >= 0 ? raMs : min(baseBackoffMs() * pow(2, attempt - 1), maxBackoffMs())
+        if !skipSleep && waitMs > 0 {
+            sleep(waitMs)
+        }
+        attempt = attempt + 1
+    }
+    return Json { ok: false, error: "Speechmatics API error for " + path }
+}
+
+export func fetchSpeechmaticsCostData(ctx: Json, http: HttpHostServices, costRange: Json) Json {
+    nowOverride := ctx.get("nowMs")
+    currentMs := nowOverride.kind() == "number" && finite(nowOverride.asNum()) ? nowOverride.asNum() : now()
+    skipSleep := ctx.flag("skipSleep")
+
+    lastClosedDay := addDays(isoDay(currentMs), -1)
+    fromDate := costRange.text("fromDate")
+    rawToDate := costRange.text("toDate")
+    toDate := rawToDate < lastClosedDay ? rawToDate : lastClosedDay
+    if fromDate == "" || toDate == "" || fromDate > toDate {
+        return Json { ok: true, rows: [] }
+    }
+
+    var bucketOrder: string[] = []
+    var bucketDate = dict<string>()
+    var bucketService = dict<string>()
+    var bucketAmount = dict<number>()
+    var bucketUsage = dict<number>()
+
+    days := eachDay(fromDate, toDate)
+    var i = 0
+    for i < days.length {
+        day := days[i]
+        if i > 0 && !skipSleep {
+            sleep(minRequestGapMs())
+        }
+
+        dayRes := fetchUsageDay(ctx, http, day, currentMs, skipSleep)
+        if !dayRes.flag("ok") {
+            return Json {
+                ok: false,
+                isSetupError: dayRes.flag("isSetupError"),
+                rows: [],
+                error: dayRes.text("error")
+            }
+        }
+
+        usage := dayRes.get("usage")
+        for entry in usage.rows("details") {
+            hrsVal := entry.get("duration_hrs")
+            var hours = 0
+            if hrsVal.kind() == "number" {
+                hours = hrsVal.asNum()
+            } else if hrsVal.kind() == "string" {
+                hours = parseNumber(hrsVal.asText())
+            }
+            if !finite(hours) || hours <= 0 { continue }
+
+            rateKey := normalizeMode(entry.text("mode")) + "|" + normalizeOperatingPoint(entry)
+            rate := rateCardEntry(rateKey)
+            if !rate.present() || rate.kind() != "object" { continue }
+
+            service := rate.text("service")
+            usdPerHour := rate.num("usdPerHour")
+            key := day + "|" + service
+            if !bucketAmount.has(key) {
+                bucketOrder.push(key)
+                bucketDate.put(key, day)
+                bucketService.put(key, service)
+                bucketAmount.put(key, hours * usdPerHour)
+                bucketUsage.put(key, hours)
+            } else {
+                bucketAmount.put(key, bucketAmount.getOr(key, 0) + hours * usdPerHour)
+                bucketUsage.put(key, bucketUsage.getOr(key, 0) + hours)
+            }
+        }
+        i = i + 1
+    }
+
+    var rows: Json[] = []
+    for key in bucketOrder {
+        amt := bucketAmount.getOr(key, 0)
+        if amt == 0 { continue }
+        rows.push(Json {
+            date: bucketDate.getOr(key, ""),
+            service: bucketService.getOr(key, ""),
+            currency: "USD",
+            amount: amt,
+            usageAmount: bucketUsage.getOr(key, 0),
+            usageUnit: "Hours"
+        })
+    }
+
+    return Json { ok: true, rows }
+}

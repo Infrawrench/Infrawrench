@@ -1,0 +1,238 @@
+import { jsonValue } from "std/json"
+import { substring, trimEndChars, replace, toBase64 } from "std/str"
+import { round, floor, ceil, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, slice, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { appendQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { promGet, stackGet } from "./api"
+import { fetchBilledUsage, monthStartsInRange } from "./cost_data"
+
+export func stackMetricsWindowMs() number { return 86400000 }
+export func billMetricsWindowMs() number { return 31536000000 }
+export func usagePromUrl() string { return "https://billing.grafana.net/api/prom" }
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+export func billSeries(ctx: Json, httpService: HttpHostServices, orgSlug: string, timeRange: Json) Json {
+    today := substring(isoFromMillis(now()), 0, 10)
+    fromDate := substring(isoFromMillis(timeRange.num("startMs")), 0, 7) + "-01"
+    toDate := substring(isoFromMillis(timeRange.num("endMs")), 0, 10)
+    allMonths := monthStartsInRange(fromDate, toDate, today)
+    months := allMonths.length > 12 ? slice(allMonths, allMonths.length - 12, allMonths.length) : allMonths
+
+    var byProduct = dict<Json[]>()
+    var totalPoints: Json[] = []
+    for month in months {
+        usageRes := fetchBilledUsage(ctx, httpService, orgSlug, month, true)
+        if !usageRes.flag("ok") { return usageRes }
+        timestamp := isoMillis(month + "T00:00:00Z")
+        var sumAmt = 0
+        for item in usageRes.rows("items") {
+            product := item.text("dimensionName") != "" ? item.text("dimensionName") : (item.text("dimensionId") != "" ? item.text("dimensionId") : "Other")
+            amount := item.get("amountDue").kind() == "number" ? item.num("amountDue") : 0
+            sumAmt = sumAmt + amount
+            byProduct.append(product, Json { timestamp, value: amount })
+        }
+        totalPoints.push(Json { timestamp, value: round(sumAmt * 100) / 100 })
+    }
+
+    var out: Json[] = []
+    if totalPoints.length > 0 {
+        out.push(Json { label: "Billed (total)", unit: "USD", points: totalPoints })
+    }
+    prodNames := sorted(byProduct.keys(), compareLabels)
+    for product in prodNames {
+        pts := byProduct.getOr(product, [])
+        var allZero = true
+        for p in pts {
+            if p.num("value") != 0 {
+                allZero = false
+                break
+            }
+        }
+        if allZero { continue }
+        out.push(Json { label: product, unit: "USD", points: pts })
+    }
+    return Json { ok: true, series: out }
+}
+
+export func resolveUsageSource(
+    ctx: Json,
+    httpService: HttpHostServices,
+    stackUrl: string,
+    saToken: string,
+    orgId: string
+) Json {
+    if saToken != "" && stackUrl != "" {
+        res := stackGet(ctx, httpService, stackUrl, saToken, "/datasources", Json {})
+        if res.flag("ok") && res.get("body").kind() == "array" {
+            for d in res.get("body").list() {
+                if d.text("name") == "grafanacloud-usage" && d.text("uid") != "" {
+                    return Json {
+                        kind: "proxy",
+                        stackUrl,
+                        saToken,
+                        datasourceUid: d.text("uid")
+                    }
+                }
+            }
+        }
+    }
+    if orgId != "" {
+        return Json { kind: "billing", orgId }
+    }
+    return jsonValue(null)
+}
+
+func stepFor(timeRange: Json) number {
+    return max(60, ceil((timeRange.num("endMs") - timeRange.num("startMs")) / 1000 / 240))
+}
+
+func queryRange(
+    ctx: Json,
+    httpService: HttpHostServices,
+    source: Json,
+    promql: string,
+    timeRange: Json
+) Json {
+    qs := appendQuery("", Json {
+        query: promql,
+        start: floor(timeRange.num("startMs") / 1000),
+        end: floor(timeRange.num("endMs") / 1000),
+        step: stepFor(timeRange)
+    })
+    if source.text("kind") == "proxy" {
+        path := "/api/datasources/proxy/uid/" + encodeUrlComponent(source.text("datasourceUid")) + "/api/v1/query_range" + qs
+        return promGet(
+            ctx,
+            httpService,
+            "Grafana stack",
+            trimEndChars(source.text("stackUrl"), "/") + path,
+            path,
+            "Bearer " + source.text("saToken")
+        )
+    }
+    return promGet(
+        ctx,
+        httpService,
+        "Grafana usage metrics",
+        usagePromUrl() + "/api/v1/query_range" + qs,
+        "/api/prom/api/v1/query_range",
+        "Basic " + toBase64(source.text("orgId") + ":" + ctx.text("token"))
+    )
+}
+
+func toMetricSeries(body: Json, label: string, unit: string, scale: number) Json[] {
+    var out: Json[] = []
+    data := body.get("data")
+    if data.kind() != "object" { return out }
+    for r in data.rows("result") {
+        var points: Json[] = []
+        for pair in r.rows("values") {
+            vals := pair.list()
+            if vals.length < 2 { continue }
+            tsSec := vals[0].asNum()
+            rawVal := vals[1].kind() == "number" ? vals[1].asNum() : parseNumber(vals[1].asText())
+            if finite(rawVal) {
+                points.push(Json { timestamp: tsSec * 1000, value: rawVal * scale })
+            }
+        }
+        if points.length > 0 {
+            out.push(Json { label, unit, points })
+        }
+    }
+    return out
+}
+
+func sanitizeSelectorId(id: string) string {
+    return replace(replace(id, "\"", ""), "\\", "")
+}
+
+export func stackQueries(ids: Json) Json[] {
+    var out: Json[] = []
+    promId := ids.text("promInstanceId")
+    if promId != "" {
+        sel := "{id=\"" + sanitizeSelectorId(promId) + "\"}"
+        out.push(Json {
+            label: "Active series",
+            unit: "series",
+            promql: "sum(grafanacloud_instance_active_series" + sel + ")",
+            scale: 1
+        })
+        out.push(Json {
+            label: "Samples ingested",
+            unit: "samples/s",
+            promql: "sum(grafanacloud_instance_samples_per_second" + sel + ")",
+            scale: 1
+        })
+        out.push(Json {
+            label: "Samples discarded",
+            unit: "samples/s",
+            promql: "sum(grafanacloud_instance_samples_discarded_per_second" + sel + ")",
+            scale: 1
+        })
+    }
+    logsId := ids.text("logsInstanceId")
+    if logsId != "" {
+        sel := "{id=\"" + sanitizeSelectorId(logsId) + "\"}"
+        out.push(Json {
+            label: "Logs ingested",
+            unit: "MB/s",
+            promql: "sum(grafanacloud_logs_instance_bytes_received_per_second" + sel + ")",
+            scale: 1 / 1000000
+        })
+        out.push(Json {
+            label: "Active log streams",
+            unit: "streams",
+            promql: "sum(grafanacloud_logs_instance_active_streams" + sel + ")",
+            scale: 1
+        })
+    }
+    tracesId := ids.text("tracesInstanceId")
+    if tracesId != "" {
+        sel := "{id=\"" + sanitizeSelectorId(tracesId) + "\"}"
+        out.push(Json {
+            label: "Traces ingested",
+            unit: "MB/s",
+            promql: "sum(grafanacloud_traces_instance_bytes_received_per_second" + sel + ")",
+            scale: 1 / 1000000
+        })
+    }
+    return out
+}
+
+export func stackUsageSeries(
+    ctx: Json,
+    httpService: HttpHostServices,
+    source: Json,
+    ids: Json,
+    timeRange: Json
+) Json {
+    queries := stackQueries(ids)
+    var out: Json[] = []
+    var firstError = ""
+    for q in queries {
+        res := queryRange(ctx, httpService, source, q.text("promql"), timeRange)
+        if res.flag("ok") {
+            scale := q.get("scale").kind() == "number" ? q.num("scale") : 1
+            for s in toMetricSeries(res.get("body"), q.text("label"), q.text("unit"), scale) {
+                out.push(s)
+            }
+        } else if firstError == "" {
+            firstError = res.text("error")
+        }
+    }
+    if out.length == 0 && firstError != "" {
+        return Json { ok: false, error: firstError, series: [] }
+    }
+    return Json { ok: true, series: out }
+}

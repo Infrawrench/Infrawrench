@@ -1,0 +1,335 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join, len, startsWith, substring } from "std/str"
+import { ceil, max } from "std/math"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import {
+    ciComputeKey,
+    ciJobTag,
+    ciRunTag,
+    ciTag,
+    ciTagStrings,
+    ciTagsFromStrings,
+    ciThrowawaySshKey
+} from "@infrawrench/ship-plugin-base"
+import { doDelete, doGet, doGetAll, doPost, doRequestRawBody, idSegment } from "./api"
+
+export func ciDefaultMachine() string { return "s-2vcpu-4gb" }
+export func ciDefaultImage() string { return "ubuntu-24-04-x64" }
+export func ciDefaultRegion() string { return "nyc3" }
+
+const NO_SUCH_ID = "0"
+
+export func doCiMachineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func ciCloudInitScript(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    var body = bootstrap
+    if startsWith(body, "#!") {
+        matches := findMatches("^#![^\\n]*\\n", "", body).list()
+        if matches.length > 0 && matches[0].list().length > 0 {
+            head := matches[0].list()[0].asText()
+            body = substring(body, len(head), len(body))
+        }
+    }
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+export func ciTagMarker(key: string) string {
+    if key == ciTag() { return "iwci" }
+    if key == ciRunTag() { return "iwci-run" }
+    if key == ciJobTag() { return "iwci-job" }
+    var obj = Json {}
+    obj = obj.set(key, jsonValue(""))
+    strs := ciTagStrings(obj)
+    return strs.length > 0 ? strs[0] : key
+}
+
+export func ciTagString(key: string, val: string) string {
+    var obj = Json {}
+    obj = obj.set(key, jsonValue(val))
+    strs := ciTagStrings(obj)
+    if strs.length >= 2 { return strs[1] }
+    return strs.length > 0 ? strs[0] : key
+}
+
+func isRefused(res: Json) bool {
+    return !res.flag("ok") && res.num("status") == 403
+}
+
+func handleOf(dropletId: string, region: string, keyId: string) Json {
+    var h = Json {
+        id: dropletId,
+        region,
+        label: "digitalocean droplet " + dropletId + " (" + region + ")"
+    }
+    if keyId != "" {
+        h = h.set("data", Json { sshKey: keyId })
+    }
+    return h
+}
+
+export func dropletBody(spec: Json, sshKey: Json) Json {
+    region := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    machine := spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine()
+    image := spec.text("image") != "" ? spec.text("image") : ciDefaultImage()
+    return Json {
+        name: doCiMachineName(spec),
+        region,
+        size: machine,
+        image,
+        ssh_keys: [sshKey],
+        user_data: ciCloudInitScript(spec.text("bootstrap"), spec.num("maxSeconds")),
+        tags: ciTagStrings(spec.get("tags")),
+        monitoring: false,
+        with_droplet_agent: false,
+        backups: false,
+        ipv6: false
+    }
+}
+
+func deleteKey(cfg: Json, http: HttpHostServices, id: string) Json {
+    seg := idSegment(id)
+    if !seg.flag("ok") { return seg }
+    res := doDelete(cfg, http, "/account/keys/" + seg.text("value"), Json {})
+    if !res.flag("ok") && res.num("status") != 404 { return res }
+    return Json { ok: true }
+}
+
+export func doCiPreflight(cfg: Json, http: HttpHostServices, kind: string, region: string) Json {
+    if kind != "vm" {
+        return Json { ok: false, error: "DigitalOcean runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    where := region != "" ? region : ciDefaultRegion()
+    var missing: Json[] = []
+
+    if isRefused(doGet(cfg, http, "/droplets", Json { per_page: 1 })) {
+        missing.push(Json { permission: "droplet:read", label: "Follow the job's Droplet" })
+    }
+    if isRefused(doRequestRawBody(cfg, http, "POST", "/droplets", "{}", Json {}, "json")) {
+        missing.push(Json { permission: "droplet:create", label: "Start the job's Droplet" })
+    }
+    if isRefused(doDelete(cfg, http, "/droplets/" + NO_SUCH_ID, Json {})) {
+        missing.push(Json { permission: "droplet:delete", label: "Destroy it when the job ends" })
+    }
+    if isRefused(doGet(cfg, http, "/tags", Json { per_page: 1 })) {
+        missing.push(Json { permission: "tag:read", label: "Find it and leftovers by tag" })
+    }
+    if isRefused(doRequestRawBody(cfg, http, "POST", "/tags", "{}", Json {}, "json")) {
+        missing.push(Json { permission: "tag:create", label: "Tag it as a CI job's" })
+    }
+    if isRefused(doDelete(cfg, http, "/tags/iwci-preflight-no-such-tag", Json {})) {
+        missing.push(Json { permission: "tag:delete", label: "Remove the job's tags afterwards" })
+    }
+    if isRefused(doGet(cfg, http, "/account/keys", Json { per_page: 1 })) {
+        missing.push(Json { permission: "ssh_key:read", label: "Hand that key to the Droplet" })
+    }
+    if isRefused(doRequestRawBody(cfg, http, "POST", "/account/keys", "{}", Json {}, "json")) {
+        missing.push(Json { permission: "ssh_key:create", label: "Add a throwaway SSH key, so no root password is emailed" })
+    }
+    if isRefused(doDelete(cfg, http, "/account/keys/" + NO_SUCH_ID, Json {})) {
+        missing.push(Json { permission: "ssh_key:delete", label: "Remove that key once the Droplet has it" })
+    }
+
+    var problems: string[] = []
+    regRes := doGet(cfg, http, "/regions", Json { per_page: 200 })
+    if regRes.flag("ok") {
+        var found = jsonValue(null)
+        for r in regRes.get("body").rows("regions") {
+            if r.text("slug") == where {
+                found = r
+                break
+            }
+        }
+        if !found.present() {
+            problems.push("DigitalOcean has no region `" + where + "`. Name one such as nyc3, fra1 or sgp1.")
+        } else if !found.flag("available") {
+            problems.push("DigitalOcean is not taking new Droplets in " + where + ". Use another region.")
+        } else {
+            var sizesList: string[] = []
+            for s in found.rows("sizes") { sizesList.push(s.asText()) }
+            if !includes(sizesList, ciDefaultMachine()) {
+                problems.push(where + " does not offer the default size " + ciDefaultMachine() + "; name one it offers in `cloud.machine`.")
+            }
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: where
+        }
+    }
+}
+
+export func doCiStart(cfg: Json, http: HttpHostServices, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "vm" {
+        return Json { ok: false, error: "DigitalOcean runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    if spec.text("gpu") != "" {
+        return Json {
+            ok: false,
+            error: "On DigitalOcean a GPU comes with the size: name a GPU Droplet size in `cloud.machine` and leave `cloud.gpu` out."
+        }
+    }
+    region := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    tags := spec.get("tags")
+    job := tags.kind() == "object" ? tags.text(ciJobTag()) : ""
+    if job != "" {
+        existingRes := doGet(cfg, http, "/droplets", Json {
+            tag_name: ciTagString(ciJobTag(), job),
+            per_page: 20
+        })
+        if !existingRes.flag("ok") { return existingRes }
+        for d in existingRes.get("body").rows("droplets") {
+            if d.text("status") != "archive" {
+                dReg := d.get("region").text("slug")
+                return Json {
+                    ok: true,
+                    handle: handleOf(d.text("id"), dReg != "" ? dReg : region, "")
+                }
+            }
+        }
+    }
+
+    name := doCiMachineName(spec)
+    keyPair := ciThrowawaySshKey(name)
+    if !keyPair.flag("ok") {
+        return Json { ok: false, error: keyPair.text("error") }
+    }
+    keyRes := doPost(cfg, http, "/account/keys", Json {}, Json {
+        name,
+        public_key: keyPair.text("publicKey")
+    })
+    if !keyRes.flag("ok") { return keyRes }
+    sshKeyObj := keyRes.get("body").get("ssh_key")
+    keyIdVal := sshKeyObj.kind() == "object" ? sshKeyObj.get("id") : jsonValue(null)
+    if !keyIdVal.present() {
+        return Json { ok: false, error: "DigitalOcean made no SSH key" }
+    }
+    keyIdStr := keyIdVal.asText()
+
+    createRes := doPost(cfg, http, "/droplets", Json {}, dropletBody(spec, keyIdVal))
+    deleteKey(cfg, http, keyIdStr)
+    if !createRes.flag("ok") { return createRes }
+    droplet := createRes.get("body").get("droplet")
+    dropletId := droplet.kind() == "object" ? droplet.text("id") : ""
+    if dropletId == "" {
+        return Json { ok: false, error: "DigitalOcean started no Droplet" }
+    }
+    return Json { ok: true, handle: handleOf(dropletId, region, keyIdStr) }
+}
+
+export func doCiStatus(cfg: Json, http: HttpHostServices, handle: Json) Json {
+    seg := idSegment(handle.text("id"))
+    if !seg.flag("ok") { return seg }
+    res := doGet(cfg, http, "/droplets/" + seg.text("value"), Json {})
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" } }
+        }
+        return res
+    }
+    droplet := res.get("body").get("droplet")
+    status := droplet.kind() == "object" ? droplet.text("status") : ""
+    var state = "stopped"
+    if status == "new" {
+        state = "starting"
+    } else if status == "active" {
+        state = "running"
+    } else if status == "archive" {
+        state = "gone"
+    }
+    return Json { ok: true, status: Json { state, detail: status } }
+}
+
+func dropTagIfUnused(cfg: Json, http: HttpHostServices, tag: string) void {
+    seg := idSegment(tag)
+    if !seg.flag("ok") { return }
+    getRes := doGet(cfg, http, "/tags/" + seg.text("value"), Json {})
+    if !getRes.flag("ok") { return }
+    found := getRes.get("body").get("tag")
+    resources := found.kind() == "object" ? found.get("resources") : jsonValue(null)
+    cnt := resources.kind() == "object" ? resources.num("count") : 0
+    if cnt > 0 { return }
+    doDelete(cfg, http, "/tags/" + seg.text("value"), Json {})
+}
+
+export func doCiTeardown(cfg: Json, http: HttpHostServices, handle: Json) Json {
+    seg := idSegment(handle.text("id"))
+    if !seg.flag("ok") { return seg }
+    var rawTags: string[] = []
+    getRes := doGet(cfg, http, "/droplets/" + seg.text("value"), Json {})
+    if getRes.flag("ok") {
+        droplet := getRes.get("body").get("droplet")
+        if droplet.kind() == "object" {
+            for t in droplet.rows("tags") {
+                if t.asText() != "" { rawTags.push(t.asText()) }
+            }
+        }
+        delRes := doDelete(cfg, http, "/droplets/" + seg.text("value"), Json {})
+        if !delRes.flag("ok") && delRes.num("status") != 404 { return delRes }
+    } else if getRes.num("status") != 404 {
+        return getRes
+    }
+
+    data := handle.get("data")
+    sshKey := data.kind() == "object" ? data.text("sshKey") : ""
+    if sshKey != "" {
+        delKeyRes := deleteKey(cfg, http, sshKey)
+        if !delKeyRes.flag("ok") { return delKeyRes }
+    }
+
+    sent := ciTagsFromStrings(rawTags)
+    for k in [ciRunTag(), ciJobTag()] {
+        val := sent.text(k)
+        if val != "" {
+            dropTagIfUnused(cfg, http, ciTagString(k, val))
+        }
+    }
+    return Json { ok: true }
+}
+
+export func doCiListTagged(cfg: Json, http: HttpHostServices, tagKey: string) Json {
+    listRes := doGetAll(cfg, http, "/droplets", "droplets", Json {
+        query: Json { tag_name: ciTagMarker(tagKey) }
+    })
+    if !listRes.flag("ok") { return listRes }
+    var out: Json[] = []
+    for d in listRes.rows("items") {
+        var rawTags: string[] = []
+        for t in d.rows("tags") {
+            if t.asText() != "" { rawTags.push(t.asText()) }
+        }
+        tags := ciTagsFromStrings(rawTags)
+        if !tags.get(tagKey).exists() { continue }
+        status := d.text("status")
+        if status == "archive" { continue }
+        dReg := d.get("region").text("slug")
+        var entry = Json {
+            handle: handleOf(d.text("id"), dReg, ""),
+            tags,
+            live: status == "new" || status == "active"
+        }
+        if d.text("created_at") != "" {
+            entry = entry.set("createdAt", jsonValue(d.text("created_at")))
+        }
+        out.push(entry)
+    }
+    return Json { ok: true, items: out }
+}

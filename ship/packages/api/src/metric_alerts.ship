@@ -1,0 +1,229 @@
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { round } from "std/math"
+import { SqlDb } from "std/sql"
+import { toLower } from "std/str"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { ApiServices } from "./types"
+import { currentMillis, currentUnixSec, isoAt, jsonColumn, timeOrNull } from "./auth"
+import { rowsOrLog } from "./found"
+import { Alert, appUrl, nobodyElse, reached, routeAlert } from "./deliver"
+import { Event, publishEvent, resourceEnvironment } from "./events"
+import { Reading, minuteReadings } from "./metrics"
+import { tagsOf } from "./tags"
+
+// "CPU above 90 for 15 minutes", for every resource a rule covers.
+
+const LEASE = 300
+const EVERY = 60
+const PER_PASS = 8
+const MOST_RESOURCES = 500
+const MOST_SCANNED = 10000
+const FEWEST = 3
+const MINUTE = 60000
+
+export struct Verdict {
+    // breaching, cleared, insufficient (too little to go on) or no_data.
+    state: string
+    observed: number
+}
+
+export func breaches(value: number, comparator: string, threshold: number) bool {
+    if comparator == ">" { return value > threshold }
+    if comparator == ">=" { return value >= threshold }
+    if comparator == "<" { return value < threshold }
+    return comparator == "<=" && value <= threshold
+}
+
+// Whether it held for the whole window, which takes readings from both ends.
+func judge(samples: Reading[], comparator: string, threshold: number, windowMs: number, nowMs: number) Verdict {
+    start := nowMs - windowMs
+    var count = 0
+    var earliest = nowMs
+    var latest = start
+    var worst = 0
+    for s in samples {
+        if s.at <= start || s.at > nowMs { continue }
+        if !breaches(s.value, comparator, threshold) { return Verdict { state: "cleared", observed: 0 } }
+        if count == 0 || (comparator == ">" || comparator == ">=" ? s.value > worst : s.value < worst) { worst = s.value }
+        count = count + 1
+        if s.at < earliest { earliest = s.at }
+        if s.at > latest { latest = s.at }
+    }
+    if count == 0 { return Verdict { state: "no_data", observed: 0 } }
+    spread := count >= FEWEST && earliest <= start + windowMs * 2 / 3 && latest >= nowMs - windowMs / 3
+    return Verdict { state: spread ? "breaching" : "insufficient", observed: worst }
+}
+
+func figure(value: number) string { return "" + round(value * 100) / 100 }
+
+// The resources a rule covers now, by id.
+func covered(db: SqlDb, rule: Json) Json[] {
+    var where = "organization_id = $1 AND deleted_at IS NULL"
+    var args = [rule.get("organization_id")]
+    for column in ["plugin_id", "resource_type_id"] {
+        if rule.text(column) == "" { continue }
+        args.push(rule.get(column))
+        where = where + " AND " + column + " = $" + args.length
+    }
+    key := toLower(rule.text("tag_key"))
+    if key == "" { return rowsOrLog(db, "[metric-alerts]", "SELECT id, display_name FROM resources WHERE " + where + " ORDER BY id LIMIT " + MOST_RESOURCES, args) }
+    var out: Json[] = []
+    for row in rowsOrLog(db, "[metric-alerts]", "SELECT id, display_name, fields_json, outputs_json FROM resources WHERE " + where + " ORDER BY id LIMIT " + MOST_SCANNED, args) {
+        tags := tagsOf(jsonColumn(row, "outputs_json").merge(jsonColumn(row, "fields_json")))
+        var fits = false
+        for name in tags.keys() { if toLower(name) == key && (rule.get("tag_value").kind() != "string" || tags.getOr(name, "") == rule.text("tag_value")) { fits = true } }
+        if fits { out.push(row) }
+        if out.length >= MOST_RESOURCES { break }
+    }
+    return out
+}
+
+// Tell people and subscribed systems. `event` is a row of metric_alert_events.
+func tell(services: ApiServices, rule: Json, event: Json, over: bool) bool {
+    orgId := rule.text("organization_id")
+    ruleId := rule.text("id")
+    resourceId := event.text("resource_id")
+    resource := event.text("resource_name")
+    name := rule.text("name")
+    metric := rule.text("metric_key")
+    limit := rule.text("comparator") + " " + figure(rule.num("threshold"))
+    observed := event.num("observed_value")
+    url := appUrl(services, "/org/" + orgId + "/metric-alerts")
+    var title = "Metric alert \"" + name + "\": " + resource
+    var body = "infrawrench metric alert \"" + name + "\": " + metric + " on \"" + resource + "\" is " + figure(observed) + " (" + limit + " for " + rule.num("for_minutes") + " minutes)"
+    if over {
+        title = "Resolved: \"" + name + "\" on " + resource
+        body = "infrawrench metric alert \"" + name + "\" resolved: " + metric + " on \"" + resource + "\" is back within threshold (was " + limit + ")"
+    }
+    _queued := publishEvent(services, orgId, Event {
+        kind: over ? "metric_alert.resolved" : "metric_alert.fired", severity: over ? "info" : "warning", title, url, accountId: "",
+        environment: resourceEnvironment(services, orgId, resourceId),
+        data: Json {
+            ruleId, ruleName: name, metricKey: metric, comparator: rule.text("comparator"), threshold: rule.num("threshold"), forMinutes: rule.num("for_minutes"),
+            resourceId, resourceName: resource, alertEventId: event.text("id"), observed: over ? jsonValue(null) : jsonValue(observed)
+        },
+        key: "metric-alert:" + event.text("id") + (over ? ":resolved" : ":fired")
+    })
+    return reached(routeAlert(services, Alert {
+        orgId, trigger: "metricAlerts", severity: over ? "info" : "warning", title, body, context: metric + " " + limit + (over ? " · resolved" : " · firing"), url,
+        pushData: Json { type: "metric_alert", orgId, ruleId, resourceId, status: over ? "resolved" : "firing" },
+        facts: Json { resourceId, key: name, lifecycleKey: "metric-alert:" + ruleId + ":" + resourceId, phase: over ? "resolved" : "open" }
+    }, nobodyElse(), "", false))
+}
+
+func stampEvent(services: ApiServices, id: Json, column: string) {
+    _kept := rowsOrLog(services.db, "[metric-alerts]", "UPDATE metric_alert_events SET " + column + " = $2 WHERE id = $1 RETURNING id", [id, jsonValue(isoAt(currentUnixSec(services)))])
+}
+
+// Kept either way; told only when nobody heard of it within the cooldown.
+func fire(services: ApiServices, rule: Json, resource: Json, observed: number) {
+    now := currentUnixSec(services)
+    opened := rowsOrLog(
+        services.db, "[metric-alerts]",
+        "INSERT INTO metric_alert_events (id, rule_id, rule_name, organization_id, resource_id, resource_name, status, observed_value, fired_at) VALUES ($1, $2, $3, $4, $5, $6, 'firing', $7, $8) ON CONFLICT DO NOTHING RETURNING *",
+        [jsonValue(uuid()), rule.get("id"), rule.get("name"), rule.get("organization_id"), resource.get("id"), resource.get("display_name"), jsonValue(observed), jsonValue(isoAt(now))]
+    )
+    if opened.length == 0 { return }
+    rest := rule.num("cooldown_minutes") * 60
+    if rest > 0 && rowsOrLog(services.db, "[metric-alerts]", "SELECT id FROM metric_alert_events WHERE rule_id = $1 AND resource_id = $2 AND notified_at >= $3 LIMIT 1", [rule.get("id"), resource.get("id"), jsonValue(isoAt(now - rest))]).length > 0 { return }
+    if tell(services, rule, opened[0], false) { stampEvent(services, opened[0].get("id"), "notified_at") }
+}
+
+// An all-clear goes only to those who heard the alert.
+func clear(services: ApiServices, rule: Json, event: Json) {
+    closed := rowsOrLog(services.db, "[metric-alerts]", "UPDATE metric_alert_events SET status = 'resolved', resolved_at = $2 WHERE id = $1 AND status = 'firing' RETURNING *", [event.get("id"), jsonValue(isoAt(currentUnixSec(services)))])
+    if closed.length == 0 || !timeOrNull(event, "notified_at").present() { return }
+    if tell(services, rule, closed[0], true) { stampEvent(services, event.get("id"), "resolved_notified_at") }
+}
+
+func evaluate(services: ApiServices, rule: Json) {
+    now := currentMillis(services)
+    resources := covered(services.db, rule)
+    open := rowsOrLog(services.db, "[metric-alerts]", "SELECT * FROM metric_alert_events WHERE rule_id = $1 AND status = 'firing' ORDER BY fired_at DESC", [rule.get("id")])
+    var ids: string[] = []
+    for r in resources { ids.push(r.text("id")) }
+    windowMs := rule.num("for_minutes") * MINUTE
+    samples := minuteReadings(services.db, rule.text("organization_id"), rule.text("metric_key"), ids, now - windowMs, now)
+    verdictOf := (id: string) => judge(samples.getOr(id, []), rule.text("comparator"), rule.num("threshold"), windowMs, now)
+    var firing: string[] = []
+    for event in open {
+        id := event.text("resource_id")
+        firing.push(id)
+        // One the rule no longer covers, or that stopped reporting, could never recover.
+        if !includes(ids, id) || includes(["cleared", "no_data"], verdictOf(id).state) { clear(services, rule, event) }
+    }
+    for r in resources {
+        if includes(firing, r.text("id")) { continue }
+        verdict := verdictOf(r.text("id"))
+        if verdict.state == "breaching" { fire(services, rule, r, verdict.observed) }
+    }
+    _next := rowsOrLog(services.db, "[metric-alerts]", "UPDATE metric_alert_rules SET last_eval_at = $2, next_eval_at = $3 WHERE id = $1 RETURNING id", [rule.get("id"), jsonValue(isoFromMillis(now)), jsonValue(isoFromMillis(now + EVERY * 1000))])
+}
+
+export func watchMetrics(services: ApiServices) void {
+    now := currentUnixSec(services)
+    due := "enabled = TRUE AND deleted_at IS NULL AND (next_eval_at IS NULL OR next_eval_at <= $1)"
+    var work: Task<void>[] = []
+    for d in rowsOrLog(services.db, "[metric-alerts]", "SELECT id FROM metric_alert_rules WHERE " + due + " ORDER BY CASE WHEN last_eval_at IS NULL THEN 0 ELSE 1 END, last_eval_at, id LIMIT " + PER_PASS, [jsonValue(isoAt(now))]) {
+        for rule in rowsOrLog(services.db, "[metric-alerts]", "UPDATE metric_alert_rules SET next_eval_at = $2 WHERE id = $3 AND " + due + " RETURNING *", [jsonValue(isoAt(now)), jsonValue(isoAt(now + LEASE)), d.get("id")]) {
+            work.push(spawn evaluate(services, rule))
+        }
+    }
+    for w in work { w.result() }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { Measured, keepSeries } from "./metrics"
+    import { findRow } from "./found"
+
+    [test]
+    func a_window_needs_readings_from_both_ends() {
+        at := (minute: number, value: number) => Reading { at: minute * MINUTE, value }
+        state := (samples: Reading[]) => judge(samples, ">", 90, 15 * MINUTE, 15 * MINUTE).state
+        assertEq(state([]), "no_data")
+        assertEq(state([at(2, 95), at(8, 99), at(14, 93)]), "breaching")
+        assertEq(judge([at(2, 95), at(8, 99), at(14, 93)], ">", 90, 15 * MINUTE, 15 * MINUTE).observed, 99)
+        assertEq(state([at(2, 95), at(8, 80), at(14, 93)]), "cleared")
+        assertEq(state([at(12, 95), at(13, 99), at(14, 93)]), "insufficient")
+        assertEq(judge([at(2, 5), at(8, 3), at(14, 4)], "<", 10, 15 * MINUTE, 15 * MINUTE).observed, 3)
+    }
+
+    [test]
+    func a_rule_fires_once_and_clears() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        clock := [1766656800]
+        services := ApiServices { db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "https://app.test", hostServices: HostServices {}, nowSec: () => clock[0] }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, external_id, display_name, fields_json, outputs_json) VALUES ('r', 'o', 'a', 'p', 't', 'x', 'web', '{\"tags\":{\"Env\":\"prod\"}}', '{}'), ('s', 'o', 'a', 'p', 't', 'y', 'dev', '{\"tags\":{\"Env\":\"dev\"}}', '{}')",
+            "INSERT INTO metric_alert_rules (id, organization_id, name, tag_key, tag_value, metric_key, comparator, threshold, for_minutes) VALUES ('m', 'o', 'Hot', 'env', 'prod', 'CPU', '>', 90, 15)"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        read := (id: string, value: number) => {
+            var points: Json[] = []
+            for m in [2, 7, 13] { points.push(Json { timestamp: (clock[0] - m * 60) * 1000, value }) }
+            keepSeries(db, Measured { orgId: "o", accountId: "a", resourceId: id, pluginId: "p", resourceTypeId: "t" }, [Json { label: "CPU", unit: "%", points }])
+        }
+        read("r", 97)
+        read("s", 97)
+        events := () => rowsOrLog(db, "", "SELECT resource_id, status, observed_value FROM metric_alert_events", [])
+        watchMetrics(services)
+        assertEq(events().length, 1)
+        assertEq(events()[0].text("resource_id") + events()[0].text("status") + events()[0].num("observed_value"), "rfiring97")
+        clock[0] = clock[0] + 61
+        watchMetrics(services)
+        assertEq(events().length, 1)
+        clock[0] = clock[0] + 1200
+        read("r", 20)
+        watchMetrics(services)
+        assertEq(events()[0].text("status"), "resolved")
+        assertEq(findRow(db, "SELECT COUNT(*) AS n FROM metric_alert_events", []).row.num("n"), 1)
+    }
+}

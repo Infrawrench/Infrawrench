@@ -1,0 +1,118 @@
+import { indexBy } from "std/json"
+import { map, chunk, concat } from "std/collections"
+import { textOr } from "../../records"
+import { dimensions, dimensionLabel, keyed } from "../query/dimensions"
+import { totalsChart } from "../drill"
+import { costRangeOptions } from "../periods"
+
+export func choice(value: string, label: string, disabled: bool) Json {
+    return Json { value, label, disabled }
+}
+
+export func field(key: string, label: string, value: string, items: Json[], hint: string, disabled: bool) Json {
+    return Json { key, label, value, items, hint, disabled }
+}
+
+export func grid(fields: Json[]) Json[] {
+    var rows: Json[] = []
+    for cells in chunk(fields,2) { rows.push(Json { cells }) }
+    return rows
+}
+
+export func withCurrent(items: Json[], value: string) Json[] {
+    if value == "" || indexBy(items,"value").get(value).present() { return items }
+    return concat(items,[choice(value,value,false)])
+}
+
+func choices(items: Json[], hint: string, value: string) Json[] {
+    // Usage units come as bare words, everything else with a label.
+    options := map(items,(item: Json) => item.kind() == "string" ? choice(item.asText(),item.asText(),false) : choice(item.text("value"),item.text("label"),false))
+    return withCurrent(concat([choice("",hint,false)],options),value)
+}
+
+export func tagField(config: Json, key: string, data: Json) Json {
+    dimension := config.text(key)
+    tag := dimension == "tag"
+    value := config.text(key+"TagKey")
+    title := key == "xAxis" ? (tag ? "X axis tag key" : "X axis virtual tag") : (tag ? "Tag key" : "Virtual tag")
+    hint := tag ? "Choose a tag key…" : "Choose a virtual tag…"
+    items := choices(data.rows(tag ? "tags" : "virtualTags"),hint,value)
+    return field(key+"TagKey",title,value,items,"",false)
+}
+
+export func dateOptions() Json[] {
+    return map(costRangeOptions(),(row: Json) => choice(row.text("id"),row.text("label"),false))
+}
+
+func basisField(c: Json, accounts: Json[]) Json {
+    basis := textOr(c.text("costBasis"),"cash")
+    var blending = basis == "blended"
+    var amortized = basis == "amortized"
+    for account in accounts {
+        if !account.flag("supportsCosts") { continue }
+        if account.flag("blending") { blending = true }
+        if account.flag("amortization") { amortized = true }
+    }
+    var options = [choice("cash","Cash",false),choice("amortized","Amortized",false)]
+    if blending { options.push(choice("blended","Blended",false)) }
+    hints := Json { cash: "What the provider charged, on the day it charged it.", amortized: "Commitment fees spread across the days they cover.",
+        blended: "Amortized, with commitment discounts shared evenly so every team pays the same rate." }
+    disabled := !amortized && !blending
+    hint := disabled ? "No connected provider reports amortized cost, so every amount here is what was charged." : hints.text(basis)
+    return field("costBasis","Cost basis",basis,options,hint,disabled)
+}
+
+export func mainFields(c: Json, data: Json, measure: string, axis: string) Json[] {
+    hasAxis := axis != ""
+    noTotals := measure == "count" || hasAxis
+    accounts := data.rows("accounts")
+    var hourly = false
+    for a in accounts {
+        if a.flag("supportsCosts") && a.text("granularity") == "hourly" { hourly = true }
+    }
+    charts := [choice("stacked_bar","Stacked bar",false),choice("multi_bar","Bar",false),choice("line","Line",false),
+        choice("area","Area",false),choice("pie","Pie",noTotals),choice("donut","Donut",noTotals),choice("table","Table",false)]
+    bins := [choice("hourly","Hourly",!hourly),choice("daily","Daily",false),choice("weekly","Weekly",false),
+        choice("monthly","Monthly",false),choice("quarterly","Quarterly",false)]
+    hint := hourly ? "" : "Hourly is unavailable: your providers only report daily spend."
+    measures := [choice("cost","Cost",false),choice("usage","Usage quantity",false),choice("count","Count",hasAxis)]
+    var fields = [field("chartType","Chart type",c.text("chartType"),charts,"",false),
+        field("binning","Binning",c.text("binning"),bins,hint,false),field("measure","Measure",measure,measures,"",false)]
+    if measure == "usage" {
+        unit := c.text("usageUnit")
+        fields.push(field("usageUnit","Usage unit",unit,choices(data.rows("usageUnits"),"Choose a unit…",unit),"",false))
+    }
+    dates := c.get("dateRange")
+    preset := dates.text("kind") == "absolute" ? "custom" : dates.text("preset")
+    fields.push(field("dateRange","Date range",preset,concat(dateOptions(),[choice("custom","Custom…",false)]),"",false))
+    if !totalsChart(c.text("chartType")) {
+        axes := map(dimensions(),(key: string) => choice(key,dimensionLabel(key),false))
+        fields.push(field("xAxis","X axis",textOr(axis,"date"),concat([choice("date","Date",false)],axes),"",false))
+    }
+    var groups = [choice("none","None",false)]
+    if hasAxis { groups.push(choice("__date__","Date bin",false)) }
+    for name in dimensions() { groups.push(choice(name,dimensionLabel(name),name == axis && !keyed(axis))) }
+    value := hasAxis && c.flag("segmentByDate") ? "__date__" : c.text("groupBy")
+    fields.push(field("groupBy",hasAxis ? "Segment by" : "Group by",value,groups,"",false))
+    fields.push(basisField(c,accounts))
+    return grid(fields)
+}
+
+export func moreFields(c: Json, data: Json) Json[] {
+    var extra: Json[] = []
+    if c.flag("comparePreviousPeriod") && (c.text("chartType") == "stacked_bar" || c.text("chartType") == "multi_bar") {
+        options := [choice("line","A dashed totals line",false),choice("bars","Paired bars beside each bar",false)]
+        extra.push(field("comparisonStyle","Show the previous period as",textOr(c.text("comparisonStyle"),"line"),options,"",false))
+    }
+    scenarios := data.rows("scenarios")
+    if scenarios.length > 0 {
+        id := c.text("scenarioModelId")
+        current := indexBy(scenarios,"id").get(id)
+        options := map(scenarios,(s: Json) => choice(s.text("id"),s.text("name"),false))
+        disabled := !c.flag("showForecast")
+        hint := disabled ? "Turn on Forecast to overlay a scenario." : current.present() ?
+            "Draws the trend and \"" + current.text("name") + "\" as two dashed lines." : "Known future cost the trend can’t see, drawn beside the forecast."
+        extra.push(field("scenarioModelId","Scenario",id,concat([choice("","None (trend only)",false)],options),hint,disabled))
+    }
+    return extra
+}

@@ -1,0 +1,193 @@
+import { jsonValue } from "std/json"
+import { trim, split } from "std/str"
+import {
+    fieldString,
+    tfStr,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+
+func csvList(raw: string) Json {
+    var items: Json[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { items.push(tfStr(t)) }
+    }
+    return tfList(items)
+}
+
+export func mapOktaTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    importId := resource.text("externalId")
+
+    if typeId == "user" {
+        login := fieldString(fields, "login")
+        if login == "" { return jsonValue(null) }
+        var attributes = Json {
+            login: tfStr(login),
+            email: tfStr(fieldString(fields, "email")),
+            first_name: tfStr(fieldString(fields, "firstName")),
+            last_name: tfStr(fieldString(fields, "lastName"))
+        }
+        displayName := fieldString(fields, "displayName")
+        if displayName != "" { attributes = attributes.set("display_name", tfStr(displayName)) }
+        title := fieldString(fields, "title")
+        if title != "" { attributes = attributes.set("title", tfStr(title)) }
+        department := fieldString(fields, "department")
+        if department != "" { attributes = attributes.set("department", tfStr(department)) }
+        return Json {
+            resource: Json {
+                "type": "okta_user",
+                name: login,
+                attributes,
+                importId
+            }
+        }
+    }
+
+    if typeId == "group" {
+        if fieldString(fields, "type") != "OKTA_GROUP" { return jsonValue(null) }
+        name := fieldString(fields, "name")
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        description := fieldString(fields, "description")
+        if description != "" { attributes = attributes.set("description", tfStr(description)) }
+        return Json {
+            resource: Json {
+                "type": "okta_group",
+                name,
+                attributes,
+                importId
+            }
+        }
+    }
+
+    if typeId == "authorization-server" {
+        name := fieldString(fields, "name")
+        audiences := fieldString(fields, "audiences")
+        if name == "" || audiences == "" { return jsonValue(null) }
+        var attributes = Json {
+            name: tfStr(name),
+            audiences: csvList(audiences)
+        }
+        description := fieldString(fields, "description")
+        if description != "" { attributes = attributes.set("description", tfStr(description)) }
+        return Json {
+            resource: Json {
+                "type": "okta_auth_server",
+                name,
+                attributes,
+                importId
+            }
+        }
+    }
+
+    if typeId == "network-zone" {
+        if fieldString(fields, "type") != "IP" { return jsonValue(null) }
+        name := fieldString(fields, "name")
+        if name == "" { return jsonValue(null) }
+        usage := fieldString(fields, "usage")
+        var attributes = Json {
+            name: tfStr(name),
+            "type": tfStr("IP"),
+            usage: tfStr(usage != "" ? usage : "POLICY")
+        }
+        gateways := fieldString(fields, "gateways")
+        if gateways != "" { attributes = attributes.set("gateways", csvList(gateways)) }
+        proxies := fieldString(fields, "proxies")
+        if proxies != "" { attributes = attributes.set("proxies", csvList(proxies)) }
+        return Json {
+            resource: Json {
+                "type": "okta_network_zone",
+                name,
+                attributes,
+                importId
+            }
+        }
+    }
+
+    if typeId == "event-hook" {
+        name := fieldString(fields, "name")
+        uri := fieldString(fields, "uri")
+        events := fieldString(fields, "events")
+        if name == "" || uri == "" || events == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "okta_event_hook",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    events: csvList(events),
+                    channel: tfMap(Json {
+                        "type": tfStr("HTTP"),
+                        version: tfStr("1.0.0"),
+                        uri: tfStr(uri)
+                    })
+                },
+                importId,
+                comments: [
+                    "Okta never returns the auth header value; add an `auth` block if the endpoint needs one."
+                ]
+            }
+        }
+    }
+
+    if typeId == "domain" {
+        name := fieldString(fields, "domain")
+        if name == "" { return jsonValue(null) }
+        certSrc := fieldString(fields, "certificateSourceType")
+        return Json {
+            resource: Json {
+                "type": "okta_domain",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    certificate_source_type: tfStr(certSrc != "" ? certSrc : "MANUAL")
+                },
+                importId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func oktaTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "okta",
+            source: "okta/okta",
+            version: "~> 7.0"
+        },
+        providerConfig: Json {
+            org_name: tfRef("var.okta_org_name"),
+            base_url: tfRef("var.okta_base_url"),
+            api_token: tfRef("var.okta_api_token")
+        },
+        variables: [
+            Json {
+                name: "okta_org_name",
+                description: "Okta org subdomain, e.g. acme for acme.okta.com"
+            },
+            Json {
+                name: "okta_base_url",
+                description: "Okta base domain: okta.com, oktapreview.com or okta-emea.com"
+            },
+            Json {
+                name: "okta_api_token",
+                description: "Okta API token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "user",
+            "group",
+            "authorization-server",
+            "network-zone",
+            "event-hook",
+            "domain"
+        ]
+    }
+}

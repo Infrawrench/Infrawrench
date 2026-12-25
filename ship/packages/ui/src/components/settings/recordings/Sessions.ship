@@ -1,0 +1,53 @@
+import { secondary } from "../styles"
+import { recordingDescription, statusName } from "./format"
+import { RecordingViewer } from "./Viewer"
+
+func SessionDetails(row: Json) {
+    jumps := row.num("hopCount") - 1
+    return (
+        <div class="flex flex-col flex-1 min-w-0">
+            <div class="flex items-center gap-1 text-sm">
+                <span class="font-medium text-on-surface-secondary truncate">{row.text("username") + "@" + row.text("host")}</span>
+                {jumps > 0 ? <span class="text-on-surface-muted">{"· via " + jumps + (jumps == 1 ? " jump host" : " jump hosts")}</span> : null}
+            </div>
+            <span class="text-xs text-on-surface-muted whitespace-normal">{recordingDescription(row)}</span>
+        </div>
+    )
+}
+
+export func Sessions(org: string, token: string, scope: string, records: Json, status: string, selected: string,
+    enabled: bool, ready: bool, busy: bool, write: bool, change: (value: string) => void, watch: (id: string) => void, remove: (id: string) => void) {
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex items-center justify-between gap-3">
+                <h2 class="text-sm font-semibold text-on-surface-secondary">Sessions</h2>
+                <select id="recording-status" ariaLabel="Filter by status" value={status} onChange={change}
+                    class="bg-surface-overlay border border-border-strong rounded-lg px-2 py-1 text-xs text-on-surface-secondary">
+                    <option value="">All statuses</option>
+                    {["recording","complete","truncated","abandoned"].map((value) => <option value={value}>{statusName(value)}</option>)}
+                </select>
+            </div>
+            {records.text("error") != "" ? null : records.kind() != "array" ? <p class="text-sm text-on-surface-faint">Loading…</p>
+                : records.list().length == 0 ? (
+                    <p class="text-sm text-on-surface-muted">{!ready || enabled ? "No sessions recorded yet." : "Recording is off, so nothing has been captured."}</p>
+                ) : (
+                    <div class="border border-border rounded-xl overflow-hidden flex flex-col">
+                        {records.list().map((row,i) => (
+                            <div class={"p-3 flex flex-col" + (i == 0 ? "" : " border-t border-border")}>
+                                <div class="flex items-center gap-3 flex-wrap">
+                                    <SessionDetails row={row} />
+                                    <span class={row.text("status") == "complete" ? "text-xs px-2 py-0.5 rounded-md text-on-surface-tertiary bg-surface-overlay" : "text-xs px-2 py-0.5 rounded-md text-warning bg-amber-500/10"}>{statusName(row.text("status"))}</span>
+                                    <button class={secondary()} disabled={row.text("id") == ""} onClick={() => { watch(row.text("id")) }}>{selected == row.text("id") ? "Close" : "Watch"}</button>
+                                    {write ? (
+                                        <button class="px-3 py-1.5 text-sm font-medium border border-border hover:bg-red-500/10 text-danger rounded-lg"
+                                            disabled={busy || row.text("id") == ""} onClick={() => { remove(row.text("id")) }}>Delete</button>
+                                    ) : null}
+                                </div>
+                                {selected != "" && selected == row.text("id") ? <RecordingViewer org={org} token={token} scope={scope} row={row} /> : null}
+                            </div>
+                        ))}
+                    </div>
+                )}
+        </div>
+    )
+}

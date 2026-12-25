@@ -1,0 +1,181 @@
+import { SqlDb } from "std/sql"
+import { Dict, dict, includes, compareText, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs } from "std/math"
+import { compareLabels } from "std/intl"
+import { readAllocation, wholeOrg } from "./cost_rows"
+import { adjustmentsFrom, fixedCharge } from "./adjust"
+import { readRules, ruleSummary } from "./billing_rules"
+import { invoiceCurrency, taxLines } from "./billing_profiles"
+import { currencySettings, openBook, rateOn } from "./currency"
+import { Outcome, broken, done } from "./found"
+import { accountBucket, accountRule, namedLines, pricingLines } from "./pricing_lines"
+import { Scope, accountNames, downwards, readScope, topmost, upwards } from "./managed_scope"
+import { addTo, appliesTo, lineRules, priceLines, pricingTags, round6 } from "./msp_pricing"
+import { dayPlus } from "./ranges"
+import { stringsOf } from "./auth"
+
+// Works out what a customer owes for a period, and how it came to that.
+
+// The customer's cost centres and accounts that still exist.
+export struct Billed {
+    centres: string[]
+    accounts: string[]
+    // Every bucket of spend they cover.
+    buckets: string[]
+    missing: string[]
+}
+
+export func billedBy(scope: Scope, customer: Json) Billed {
+    names := accountNames(scope)
+    var live: string[] = []
+    var missing: string[] = []
+    for id in stringsOf(customer.get("costCentreIds")) { if scope.byId.has(id) { live.push(id) } else { missing.push(id) } }
+    var accounts: string[] = []
+    for id in stringsOf(customer.get("accountIds")) { if names.get(id).exists() { accounts.push(id) } else { missing.push(id) } }
+    centres := topmost(scope, live)
+    var buckets: string[] = []
+    for id in centres { for below in downwards(scope, id) { if !includes(buckets, below) { buckets.push(below) } } }
+    for id in accounts { buckets.push(accountBucket(id)) }
+    return Billed { centres, accounts, buckets, missing }
+}
+
+// The rules that decide whose spend is whose, the customer's accounts last.
+export func claimsFor(allocation: Json[], billed: Billed) Json[] {
+    var out: Json[] = []
+    for rule in allocation { out.push(rule) }
+    for id in billed.accounts { out.push(accountRule(id)) }
+    return out
+}
+
+export func totalsOf(lines: Json[], currency: string) Json {
+    var collected = Json {}
+    var adjustment = Json {}
+    var adjusted = Json {}
+    var billed = Json {}
+    for line in lines {
+        code := line.text("currency")
+        collected = addTo(collected, code, line.num("collected"))
+        adjustment = addTo(adjustment, code, line.num("adjustment"))
+        adjusted = addTo(adjusted, code, line.num("adjusted"))
+        billed = line.get("billed").present() ? addTo(billed, currency, line.num("billed")) : addTo(billed, code, line.num("adjusted"))
+    }
+    return Json { collected, adjustment, adjusted, billed }
+}
+
+export func addsUp(totals: Json) bool {
+    all := totals.get("collected").merge(totals.get("adjustment")).merge(totals.get("adjusted"))
+    for code in all.keys() {
+        if abs(totals.get("collected").num(code) + totals.get("adjustment").num(code) - totals.get("adjusted").num(code)) > 0.0000005 { return false }
+    }
+    return true
+}
+
+func changedLine(kind: string, id: string, label: string, currency: string, sum: Json, order: string[]) Json {
+    var effects: Json[] = []
+    for key in order { if sum.get("effects").num(key) != 0 { effects.push(Json { key, amount: sum.get("effects").get(key) }) } }
+    line := Json { kind, refId: id, label, currency, collected: sum.get("collected"), adjustment: round6(sum.num("adjusted") - sum.num("collected")), adjusted: sum.get("adjusted") }
+    return effects.length > 0 ? line.set("effects", jsonValue(effects)) : line
+}
+
+// Sums some buckets, by currency.
+func summed(buckets: Json[], wanted: string[]) Json {
+    var out = Json {}
+    for b in buckets {
+        if !includes(wanted, b.text("bucket")) { continue }
+        code := b.text("currency")
+        so := out.get(code)
+        var effects = so.get("effects").exists() ? so.get("effects") : Json {}
+        for key in b.get("effects").keys() { effects = addTo(effects, key, b.get("effects").num(key)) }
+        out = out.set(code, Json { collected: round6(so.num("collected") + b.num("collected")), adjusted: round6(so.num("adjusted") + b.num("adjusted")), effects })
+    }
+    return out
+}
+
+export func figuresFor(db: SqlDb, orgId: string, customer: Json, profile: Json, first: string, last: string) Outcome {
+    scope := readScope(db, orgId)
+    allocation := readAllocation(db, orgId)
+    ruled := customer.flag("applyBillingRules")
+    read := readRules(db, orgId)
+    if scope.problem + allocation.problem + read.problem != "" { return broken("Invoice", scope.problem + allocation.problem + read.problem) }
+    var rules: Json[] = []
+    if ruled { for rule in read.rows { rules.push(rule) } }
+    adjustments := adjustmentsFrom(rules)
+    mine := billedBy(scope, customer)
+    names := accountNames(scope)
+    pricedBy := lineRules(rules, customer.text("id"), false)
+    lines := pricingLines(wholeOrg(db, orgId), claimsFor(allocation.rows, mine), adjustments, first, last, customer.text("costBasis"), pricingTags(pricedBy), mine.buckets, false)
+    if lines.problem != "" { return broken("Invoice", lines.problem) }
+    priced := priceLines(namedLines(lines.rows, names), customer.get("pricing"), pricedBy, customer.text("name"))
+    var order: string[] = []
+    for effect in priced.effects { order.push(effect.text("key")) }
+
+    var raw: Json[] = []
+    push := (kind: string, id: string, label: string, sums: Json) => {
+        for code in sorted(sums.keys(), (a: string, b: string) => compareLabels(a, b)) {
+            sum := sums.get(code)
+            if sum.num("adjusted") != 0 || sum.num("collected") != 0 { raw.push(changedLine(kind, id, label, code, sum, order)) }
+        }
+    }
+    for id in mine.centres { push("cost_centre", id, scope.byId.getOr(id, Json {}).text("name"), summed(priced.buckets, downwards(scope, id))) }
+    for id in mine.accounts { push("account", id, names.text(id), summed(priced.buckets, [accountBucket(id)])) }
+
+    var fixedEffects: Json[] = []
+    for fee in adjustments.fixed {
+        target := fee.text("targetId")
+        var ours = fee.text("targetKind") == "account" && includes(stringsOf(customer.get("accountIds")), target)
+        if fee.text("targetKind") == "cost_centre" { for id in upwards(scope, target) { if includes(mine.centres, id) { ours = true } } }
+        amount := round6(fixedCharge(fee.num("amount"), fee.text("period"), first, last))
+        if !ours || target == "" || amount == 0 { continue }
+        raw.push(Json { kind: "fixed", refId: target, label: fee.text("name"), currency: fee.text("currency"), collected: 0, adjustment: amount, adjusted: amount, effects: [Json { key: fee.text("ruleId"), amount }] })
+        fixedEffects.push(Json { key: fee.text("ruleId"), ruleId: fee.text("ruleId"), label: fee.text("name"), kind: "fixed", totals: Json {}.set(fee.text("currency"), jsonValue(amount)) })
+    }
+
+    currency := invoiceCurrency(customer, profile)
+    book := openBook(db, orgId, currencySettings(db, orgId), dayPlus(last, -7), last)
+    applied := dict<Json>()
+    var unconverted: string[] = []
+    var out: Json[] = []
+    for line in raw {
+        code := line.text("currency")
+        if code == currency {
+            out.push(line.merge(Json { rate: 1, billed: line.get("adjusted") }))
+            continue
+        }
+        rate := rateOn(book, code, currency, last)
+        if rate.found {
+            applied.put(code, Json { currency: code, rate: rate.rate, effectiveFrom: rate.day, source: rate.source })
+            out.push(line.merge(Json { rate: rate.rate, billed: round6(line.num("adjusted") * rate.rate) }))
+        } else {
+            if !includes(unconverted, code) { unconverted.push(code) }
+            out.push(line.set("rate", jsonValue(null)).set("billed", jsonValue(null)))
+        }
+    }
+    worth := (line: Json) => line.get("billed").present() ? line.num("billed") : line.num("adjusted")
+    out = sorted(out, (a: Json, b: Json) => {
+        larger := worth(b) - worth(a)
+        return larger != 0 ? larger : compareLabels(a.text("label"), b.text("label"))
+    })
+    for tax in taxLines(out, currency, profile.rows("taxRates")) { out.push(tax) }
+
+    var inForce: Json[] = []
+    for rule in rules { if rule.flag("enabled") && appliesTo(rule, customer.text("id")) { inForce.push(ruleSummary(rule)) } }
+    var effects: Json[] = []
+    for effect in priced.effects { effects.push(effect) }
+    for effect in fixedEffects { effects.push(effect) }
+    var centres: Json[] = []
+    for id in mine.centres { centres.push(Json { id, name: scope.byId.getOr(id, Json {}).text("name") }) }
+    var accounts: Json[] = []
+    for id in mine.accounts { accounts.push(Json { id, label: names.text(id) }) }
+    return done(Json {
+        lines: out,
+        totals: totalsOf(out, currency),
+        derivation: Json {
+            costBasis: customer.text("costBasis"), applyBillingRules: ruled, rateDate: last,
+            rates: sorted(applied.values(), (a: Json, b: Json) => compareLabels(a.text("currency"), b.text("currency"))),
+            unconverted: sorted(unconverted, (a: string, b: string) => compareText(a, b)),
+            rules: inForce, scope: Json { costCentres: centres, accounts }, missingScope: mine.missing, pricing: customer.get("pricing"), effects,
+            rerateCoverage: priced.coverage, warnings: priced.warnings, expressionFailures: priced.failures
+        }
+    })
+}

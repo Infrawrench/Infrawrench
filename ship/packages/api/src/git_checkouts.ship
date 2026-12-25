@@ -1,0 +1,385 @@
+import { dict } from "std/collections"
+import { eprintln, println } from "std/io"
+import { get as envGet } from "std/env"
+import { HttpReply, httpRedirect } from "std/http"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { jsonValue } from "std/json"
+import { isoFromMillis } from "std/time"
+import { ApiServices, Route, RouteContext, emptyPrincipal } from "./types"
+import { currentMillis, currentUnixSec, recordAuditEvent } from "./auth"
+import { appUrl } from "./deliver"
+import { broken, findRow, refusal } from "./found"
+import { usernameHandoff, usernamePage, workspaceHandoff, workspacePage } from "./git_handoff"
+import { Payment, completePurchase, keepHold, liveHold, markRefunded, purchaseOf } from "./git_usernames"
+import { connectNamespace, ownNamespace } from "./git_workspaces"
+import { createOrganization } from "./organizations"
+import { stripe, stripeConfigured, stripeId, stripePrice } from "./stripe"
+import { applyCheckout, openProCheckout } from "./subscription_checkout"
+
+// What the Git forge sells: short usernames, and workspaces, which are
+// organizations on the plan. The forge has no Stripe key, so it sends the
+// browser here and gets it back after. Stripe's webhook and the browser coming
+// back both settle a purchase; whichever is first does the work.
+
+const USERNAME = "git_short_username"
+const WORKSPACE = "git_workspace"
+const USERNAME_PATH = "/api/git-username-checkout"
+const WORKSPACE_PATH = "/api/git-workspace-checkout"
+
+// Stripe keeps a page open for at least 30 minutes. A slow request must not
+// land under that, and the name is held until it can no longer be paid for.
+const PAGE_SECONDS = 1860
+const HOLD_GRACE_SECONDS = 300
+
+// Where the browser goes next, or why nobody can say.
+struct Next {
+    url: string
+    problem: string
+}
+
+func go(url: string) Next { return url != "" ? Next { url, problem: "" } : stuck("GIT_BASE_URL is not an address") }
+
+func stuck(problem: string) Next { return Next { url: "", problem } }
+
+export func sellsUsername(session: Json) bool { return session.text("mode") == "payment" && session.get("metadata").text("kind") == USERNAME }
+
+export func sellsWorkspace(session: Json) bool { return session.text("mode") == "subscription" && session.get("metadata").text("kind") == WORKSPACE }
+
+func audit(services: ApiServices, orgId: string, userId: string, action: string, thing: string, id: string, details: Json) void {
+    var who = emptyPrincipal()
+    who.userId = userId
+    recordAuditEvent(services, orgId, who, action, thing, id, details)
+}
+
+// Short usernames ------------------------------------------------------------
+
+struct Price {
+    // "" when the account has none.
+    id: string
+    problem: string
+}
+
+const listedPrices = dict<string>()
+
+// The price this server was given, or the one the account marks as this.
+func usernamePrice(services: ApiServices) Price {
+    known := stripePrice("GIT_SHORT_USERNAME") != "" ? stripePrice("GIT_SHORT_USERNAME") : listedPrices.getOr(USERNAME, "")
+    if known != "" { return Price { id: known, problem: "" } }
+    listed := stripe(services, "GET", "prices", [["lookup_keys[0]", USERNAME], ["active", "true"], ["limit", "1"]], "")
+    if !listed.done { return Price { id: "", problem: listed.message } }
+    for price in listed.value.rows("data") {
+        listedPrices.put(USERNAME, price.text("id"))
+        return Price { id: price.text("id"), problem: "" }
+    }
+    return Price { id: "", problem: "" }
+}
+
+func openUsername(services: ApiServices, token: string) Next {
+    key := envGet("GIT_JOB_TOKEN_KEY")
+    if key == "" || !stripeConfigured() { return go(usernamePage("", "unavailable")) }
+    asked := usernameHandoff(key, token, currentMillis(services))
+    if asked.problem != "" { return stuck(asked.problem) }
+    if asked.refused != "" { return go(usernamePage("", "expired")) }
+    userId := asked.claims.text("userId")
+    found := liveHold(services, asked.claims.text("holdId"), userId)
+    if found.problem != "" { return stuck(found.problem) }
+    hold := found.row
+    if !hold.present() { return go(usernamePage("", "expired")) }
+    // The link followed twice opens the same page, not a second payment.
+    before := hold.text("stripe_checkout_session_id")
+    if before != "" {
+        page := stripe(services, "GET", "checkout/sessions/" + encodeUrlComponent(before), [], "")
+        if !page.done { return stuck(page.message) }
+        if page.value.text("status") == "open" && page.value.text("url") != "" { return go(page.value.text("url")) }
+    }
+    back := hold.text("return_path")
+    price := usernamePrice(services)
+    if price.problem != "" { return stuck(price.problem) }
+    if price.id == "" { return go(usernamePage(back, "unavailable")) }
+    user := findRow(services.db, "SELECT email FROM users WHERE id = $1", [jsonValue(userId)])
+    if user.problem != "" { return stuck(user.problem) }
+    if !user.row.present() { return go(usernamePage(back, "expired")) }
+    cancelled := usernamePage(back, "cancelled")
+    if cancelled == "" { return go("") }
+    email := user.row.text("email")
+    slug := hold.text("slug")
+    ends := currentUnixSec(services) + PAGE_SECONDS
+    var fields = [
+        ["mode", "payment"], ["line_items[0][price]", price.id], ["line_items[0][quantity]", "1"], ["customer_email", email], ["client_reference_id", userId],
+        // A method that settles days later would outlive the hold.
+        ["payment_method_types[0]", "card"],
+        ["payment_intent_data[description]", "ombud.io username " + slug], ["payment_intent_data[receipt_email]", email], ["expires_at", "" + ends],
+        ["success_url", appUrl(services, USERNAME_PATH) + "/return?session_id={CHECKOUT_SESSION_ID}"], ["cancel_url", cancelled]
+    ]
+    // Settling reads who and what from here: the hold may be gone by then.
+    for field in [["kind", USERNAME], ["userId", userId], ["username", slug], ["holdId", hold.text("id")]] {
+        fields.push(["metadata[" + field[0] + "]", field[1]])
+        fields.push(["payment_intent_data[metadata][" + field[0] + "]", field[1]])
+    }
+    session := stripe(services, "POST", "checkout/sessions", fields, "")
+    if !session.done { return stuck(session.message) }
+    if session.value.text("url") == "" { return go(usernamePage(back, "unavailable")) }
+    kept := keepHold(services, hold.text("id"), session.value.text("id"), (ends + HOLD_GRACE_SECONDS) * 1000)
+    return kept != "" ? stuck(kept) : go(session.value.text("url"))
+}
+
+export struct Settled {
+    // False while it is unpaid, or names nobody.
+    done: bool
+    returnPath: string
+    problem: string
+}
+
+func unsettled(problem: string) Settled { return Settled { done: false, returnPath: "", problem } }
+
+// Gives the name that was paid for, or the money back when it is gone.
+export func settleUsername(services: ApiServices, session: Json) Settled {
+    if session.text("payment_status") != "paid" { return unsettled("") }
+    id := session.text("id")
+    about := session.get("metadata")
+    userId := about.text("userId")
+    if userId == "" || about.text("username") == "" {
+        eprintln("[git-username] session " + id + " names no person or no username")
+        return unsettled("")
+    }
+    payment := stripeId(session.get("payment_intent"))
+    bought := completePurchase(services, Payment { userId, slug: about.text("username"), holdId: about.text("holdId"), sessionId: id, paymentIntent: payment, amount: session.get("amount_total"), currency: session.text("currency") })
+    if bought.connected != "" { audit(services, bought.connected, userId, "git.workspace.connect", "git_namespace", bought.namespaceId, Json { slug: bought.slug }) }
+    if bought.problem != "" { return unsettled(bought.problem) }
+    if bought.status == "refund_due" {
+        // Until this goes through the purchase stays due, and Stripe asks again.
+        if payment != "" {
+            refund := stripe(services, "POST", "refunds", [["payment_intent", payment], ["metadata[kind]", USERNAME], ["metadata[reason]", "username_unavailable"]], "git-username-refund-" + id)
+            if !refund.done && refund.code != "charge_already_refunded" { return unsettled(refund.message) }
+        }
+        marked := markRefunded(services, id)
+        if marked != "" { return unsettled(marked) }
+        println("[git-username] refunded session " + id + ": the username was no longer free")
+    }
+    return Settled { done: true, returnPath: bought.returnPath, problem: "" }
+}
+
+func returnUsername(services: ApiServices, sessionId: string) Next {
+    if !stripeConfigured() { return go(usernamePage("", "unavailable")) }
+    session := stripe(services, "GET", "checkout/sessions/" + encodeUrlComponent(sessionId), [], "")
+    if !session.done || !sellsUsername(session.value) { return go(usernamePage("", "expired")) }
+    settled := settleUsername(services, session.value)
+    if settled.problem != "" { return stuck(settled.problem) }
+    if !settled.done { return go(usernamePage("", "cancelled")) }
+    if settled.returnPath != "" { return go(usernamePage(settled.returnPath, "return")) }
+    // The hold went with the purchase, which still says which page it was.
+    purchase := purchaseOf(services, session.value.text("id"))
+    if purchase.problem != "" { return stuck(purchase.problem) }
+    return go(usernamePage(purchase.row.text("kind") == "rename" ? "/settings" : "", "return"))
+}
+
+// Workspaces -----------------------------------------------------------------
+
+// Writes nothing here: somebody who leaves the page leaves nothing behind.
+func openWorkspace(services: ApiServices, token: string) Next {
+    key := envGet("GIT_JOB_TOKEN_KEY")
+    if key == "" || !stripeConfigured() || stripePrice("") == "" { return go(workspacePage("", "unavailable")) }
+    asked := workspaceHandoff(key, token, currentMillis(services))
+    if asked.problem != "" { return stuck(asked.problem) }
+    if asked.refused != "" { return go(workspacePage("", "expired")) }
+    orgId := asked.claims.text("organizationId")
+    userId := asked.claims.text("userId")
+    back := asked.claims.text("returnPath")
+    user := findRow(services.db, "SELECT email FROM users WHERE id = $1", [jsonValue(userId)])
+    if user.problem != "" { return stuck(user.problem) }
+    if !user.row.present() { return go(workspacePage(back, "expired")) }
+    // Paid already, or joined one meanwhile: there is nothing to buy.
+    member := findRow(services.db, "SELECT id FROM organization_members WHERE user_id = $1 LIMIT 1", [jsonValue(userId)])
+    if member.problem != "" { return stuck(member.problem) }
+    if member.row.present() { return go(workspacePage(back, "return")) }
+    cancelled := workspacePage(back, "cancelled")
+    if cancelled == "" { return go("") }
+    // The keys come from the organization's id, so the link followed twice
+    // opens the same page.
+    customer := stripe(services, "POST", "customers", [["email", user.row.text("email")], ["metadata[organizationId]", orgId]], "git-workspace-customer-" + orgId)
+    if !customer.done { return stuck(customer.message) }
+    session := openProCheckout(
+        services, customer.value.text("id"), orgId, true, appUrl(services, WORKSPACE_PATH) + "/return?session_id={CHECKOUT_SESSION_ID}", cancelled,
+        [["metadata[kind]", WORKSPACE], ["metadata[userId]", userId], ["metadata[organizationName]", asked.claims.text("name")], ["metadata[returnPath]", back]],
+        "git-workspace-checkout-" + orgId
+    )
+    if !session.done { return stuck(session.message) }
+    return go(session.value.text("url") != "" ? session.value.text("url") : workspacePage(back, "unavailable"))
+}
+
+export struct Provisioned {
+    // "" while it is unpaid, made, or refused when it could not be.
+    state: string
+    problem: string
+}
+
+func unmade(problem: string) Provisioned { return Provisioned { state: "", problem } }
+
+// Makes the organization that was paid for, and puts it on its plan.
+export func settleWorkspace(services: ApiServices, session: Json) Provisioned {
+    if session.text("status") != "complete" || session.text("payment_status") == "unpaid" { return unmade("") }
+    id := session.text("id")
+    about := session.get("metadata")
+    orgId := about.text("organizationId")
+    userId := about.text("userId")
+    name := about.text("organizationName")
+    customer := stripeId(session.get("customer"))
+    if orgId == "" || userId == "" || name == "" || customer == "" {
+        eprintln("[git-workspace] session " + id + " names no person, name or customer")
+        return unmade("")
+    }
+    user := findRow(services.db, "SELECT id FROM users WHERE id = $1", [jsonValue(userId)])
+    if user.problem != "" { return unmade(user.problem) }
+    if !user.row.present() { return refusedAfterPaying(id, "no_user") }
+    made := createOrganization(services, orgId, name, userId)
+    if made.problem != "" { return unmade(made.problem) }
+    if made.taken { return refusedAfterPaying(id, "taken") }
+
+    // Grants nothing until the subscription itself is written over it.
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    noted := findRow(
+        services.db, "INSERT INTO subscriptions (id, organization_id, stripe_customer_id, status, seat_count, created_at, updated_at) VALUES ($1, $2, $3, 'incomplete', 1, $4, $5) ON CONFLICT (organization_id) DO NOTHING RETURNING id",
+        [jsonValue(uuid()), jsonValue(orgId), jsonValue(customer), now, now]
+    )
+    if noted.problem != "" { return unmade(noted.problem) }
+
+    // Only the call that made it: where the namespace runs after that is
+    // theirs to change, and a repeat must not change it back.
+    if made.created {
+        audit(services, orgId, userId, "organization.create", "organization", orgId, Json { name, source: "ombud.io" })
+        own := ownNamespace(services, userId)
+        if own.problem != "" { return unmade(own.problem) }
+        if own.row.present() && own.row.text("workspace") == "" {
+            joined := connectNamespace(services, userId, orgId)
+            if joined.done { audit(services, orgId, userId, "git.workspace.connect", "git_namespace", own.row.text("id"), Json { slug: own.row.text("slug") }) }
+            if joined.problem != "" { return unmade(joined.problem) }
+        }
+    }
+    problem := applyCheckout(services, session)
+    return problem != "" ? unmade(problem) : Provisioned { state: "made", problem: "" }
+}
+
+// Somebody has to look at this one.
+func refusedAfterPaying(sessionId: string, why: string) Provisioned {
+    eprintln("[git-workspace] session " + sessionId + " is paid but no organization was created: " + why)
+    return Provisioned { state: "refused", problem: "" }
+}
+
+func returnWorkspace(services: ApiServices, sessionId: string) Next {
+    if !stripeConfigured() { return go(workspacePage("", "unavailable")) }
+    session := stripe(services, "GET", "checkout/sessions/" + encodeUrlComponent(sessionId), [], "")
+    if !session.done || !sellsWorkspace(session.value) { return go(workspacePage("", "expired")) }
+    back := session.value.get("metadata").text("returnPath")
+    settled := settleWorkspace(services, session.value)
+    if settled.problem != "" { return stuck(settled.problem) }
+    return go(workspacePage(back, settled.state == "" ? "cancelled" : (settled.state == "made" ? "return" : "failed")))
+}
+
+// ----------------------------------------------------------------------------
+
+// Every answer is a redirect: a browser following a link is the only caller.
+func hop(pattern: string, work: async (ctx: RouteContext) => Next) Route {
+    return Route {
+        method: "GET", pattern, auth: "public", permission: "",
+        handler: (ctx: RouteContext) => {
+            next := work(ctx)
+            return next.problem != "" ? refusal(broken("[git-checkout]", next.problem)) : httpRedirect(303, next.url, Json {})
+        }
+    }
+}
+
+export func gitCheckoutRoutes() Route[] {
+    return [
+        hop(USERNAME_PATH, (ctx: RouteContext) => ctx.req.queryParam("token") == "" ? go(usernamePage("", "expired")) : openUsername(ctx.services, ctx.req.queryParam("token"))),
+        hop(USERNAME_PATH + "/return", (ctx: RouteContext) => ctx.req.queryParam("session_id") == "" ? go(usernamePage("", "cancelled")) : returnUsername(ctx.services, ctx.req.queryParam("session_id"))),
+        hop(WORKSPACE_PATH, (ctx: RouteContext) => ctx.req.queryParam("token") == "" ? go(workspacePage("", "expired")) : openWorkspace(ctx.services, ctx.req.queryParam("token"))),
+        hop(WORKSPACE_PATH + "/return", (ctx: RouteContext) => ctx.req.queryParam("session_id") == "" ? go(workspacePage("", "cancelled")) : returnWorkspace(ctx.services, ctx.req.queryParam("session_id")))
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { set as envSet } from "std/env"
+    import { makeHttpRequest } from "std/http"
+    import { openSql, sqlClose } from "std/sql"
+    import { readJson } from "std/json"
+    import { contains, endsWith } from "std/str"
+    import { assert, assertEq } from "std/testing"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { findRows } from "./found"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+    import { Domain } from "./types"
+
+    [test]
+    func what_was_paid_for_is_given_once_or_refunded() {
+        envSet("STRIPE_SECRET_KEY", "x")
+        envSet("GIT_BASE_URL", "https://forge.test")
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        sessions := dict<Json>()
+        var refunds: string[] = []
+        down := [false]
+        services := ApiServices {
+            db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "", nowSec: () => 1766656800,
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                url := req.text("url")
+                if endsWith(url, "/refunds") {
+                    if down[0] { return Json { status: 402, body: "{}" } }
+                    refunds.push(req.get("headers").text("idempotency-key"))
+                    return Json { status: 200, body: "{}" }
+                }
+                if contains(url, "/subscriptions/") { return Json { status: 200, body: "{\"status\":\"trialing\",\"current_period_start\":1766656800,\"current_period_end\":1769335200,\"items\":{\"data\":[{\"quantity\":2}]}}" } }
+                id := url.slice(url.lastIndexOf("/") + 1)
+                return sessions.has(id) ? Json { status: 200, body: sessions.getOr(id, Json {}).encode() } : Json { status: 404, body: "{}" }
+            } } }
+        }
+        run := (sql: string) => assertEq(findRows(db, sql, []).problem, "")
+        value := (sql: string) => findRow(db, sql, []).row.text("v")
+        for id in ["a", "b", "c"] { addUser(services, id, id + "@t.test", "") }
+        addOrganization(services, "o", "O", 0)
+        addMember(services, "o", "a", "member")
+        run("INSERT INTO git_username_holds (id, slug, slug_lower, user_id, workspace_organization_id, return_path, expires_at) VALUES ('h', 'Abc', 'abc', 'a', 'o', '/page', '2030-01-01T00:00:00.000Z') RETURNING id")
+        router := makeApiRouter([Domain { name: "git", routes: gitCheckoutRoutes() }], services)
+        back := (kind: string, id: string) => router.handle(makeHttpRequest("GET", "https://app.test/api/git-" + kind + "-checkout/return?session_id=" + id, Json {}, ""))
+        name := (id: string, userId: string, slug: string, paid: string) => sessions.put(id, Json { id, mode: "payment", payment_status: paid, payment_intent: "pi_" + id, amount_total: 1000, currency: "usd", metadata: Json { kind: USERNAME, userId, username: slug, holdId: "h" } })
+
+        name("s1", "a", "Abc", "unpaid")
+        assertEq(back("username", "s1").header("location"), "https://forge.test/onboarding/username?checkout=cancelled")
+        name("s1", "a", "Abc", "paid")
+        assertEq(back("username", "s1").header("location"), "https://forge.test/page?checkout=return")
+        assertEq(settleUsername(services, sessions.getOr("s1", Json {})).done, true)
+        assertEq(refunds.length, 0)
+        assertEq(value("SELECT slug || ' ' || workspace_organization_id AS v FROM git_namespaces WHERE user_id = 'a'"), "Abc o")
+        assertEq(value("SELECT count(*) AS v FROM audit_logs WHERE action = 'git.workspace.connect'"), "1")
+
+        // Gone by the time they paid. The refund is owed until it goes through.
+        name("s2", "b", "ABC", "paid")
+        down[0] = true
+        assertEq(back("username", "s2").status(), 500)
+        assertEq(value("SELECT status AS v FROM git_username_purchases WHERE stripe_checkout_session_id = 's2'"), "refund_due")
+        down[0] = false
+        for _twice in [1, 2] { assertEq(back("username", "s2").status(), 303) }
+        assertEq(refunds.length + refunds[0], "1git-username-refund-s2")
+
+        // A second name replaces the first.
+        name("s3", "a", "Xyz", "paid")
+        assertEq(back("username", "s3").header("location"), "https://forge.test/settings?checkout=return")
+        assertEq(value("SELECT slug AS v FROM git_namespaces WHERE user_id = 'a'"), "Xyz")
+
+        run("INSERT INTO git_namespaces (id, slug, slug_lower, kind, user_id) VALUES ('n', 'bee', 'bee', 'user', 'b') RETURNING id")
+        plan := (id: string, userId: string) => sessions.put(id, Json { id, mode: "subscription", status: "complete", payment_status: "paid", customer: "cus", subscription: "sub", metadata: Json { kind: WORKSPACE, userId, organizationId: "new", organizationName: "New", returnPath: "/w" } })
+        plan("s4", "b")
+        for _twice in [1, 2] { assertEq(back("workspace", "s4").header("location"), "https://forge.test/w?workspace=return") }
+        assertEq(value("SELECT m.role || ' ' || s.status || ' ' || s.seat_count || ' ' || (SELECT count(*) FROM scorecards c WHERE c.organization_id = 'new') || ' ' || (SELECT count(*) FROM dashboards d WHERE d.organization_id = 'new') AS v FROM organization_members m JOIN subscriptions s ON s.organization_id = m.organization_id WHERE m.organization_id = 'new'"), "owner trialing 2 1 1")
+        assertEq(value("SELECT workspace_organization_id AS v FROM git_namespaces WHERE user_id = 'b'"), "new")
+        // Somebody else's organization is never joined by paying.
+        plan("s5", "c")
+        assertEq(back("workspace", "s5").header("location"), "https://forge.test/w?workspace=failed")
+        assertEq(value("SELECT count(*) AS v FROM organization_members WHERE user_id = 'c'"), "0")
+        envSet("GIT_BASE_URL", "")
+    }
+}

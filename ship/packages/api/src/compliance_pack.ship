@@ -1,0 +1,461 @@
+import { zip } from "std/archive"
+import { Bytes, utf8 } from "std/bytes"
+import { dict, includes } from "std/collections"
+import { sha256Bytes } from "std/crypto"
+import { jsonValue } from "std/json"
+import { finite, floor, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { join, substring } from "std/str"
+import { isoFromMillis, isoMillis, utcMillis, wallMillis } from "std/time"
+import { currentMillis, hasPermission, timeOrNull } from "./auth"
+import { Asked, Evidence, definitions, gather, sourceAbout, toCsv, unavailable } from "./compliance_evidence"
+import { Enclosure, appUrl } from "./deliver"
+import { findRow, findRows } from "./found"
+import { Parcel, ParcelNotes, brokenParcel } from "./parcels"
+import { reportPdf } from "./pdf_report"
+import { dayOf, dayPlus } from "./ranges"
+import { isTrue } from "./team"
+import { RouteContext } from "./types"
+
+// Where each control of a framework stands, and the evidence pack: a zip of
+// that answer, every source's rows, and the hash of each file.
+
+const DAY_MS = 86400000
+const DEFAULT_DAYS = 90
+const MOST_DAYS = 400
+
+// ---------------------------------------------------------------------------
+// Frameworks and periods
+// ---------------------------------------------------------------------------
+
+export func frameworkOf(id: string) Json {
+    for fw in definitions().rows("frameworks") { if fw.text("id") == id { return fw } }
+    return Json {}
+}
+
+export func frameworkSummary(fw: Json) Json { return fw.dropKey("controls").set("controlCount", fw.rows("controls").length) }
+
+export struct Period {
+    first: string
+    last: string
+    problem: string
+}
+
+func startOf(day: string) number { return isoMillis(day + "T00:00:00Z") }
+
+func isDay(text: string) bool { return testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", text) && finite(startOf(text)) }
+
+// A day given wrongly is refused, never replaced: the period is printed on
+// every page of the pack.
+export func readPeriod(first: string, last: string, nowMs: number) Period {
+    wrong := (problem: string) => Period { first: "", last: "", problem }
+    if first != "" && !isDay(first) { return wrong("from must be a date (YYYY-MM-DD)") }
+    if last != "" && !isDay(last) { return wrong("to must be a date (YYYY-MM-DD)") }
+    to := last != "" ? last : dayOf(nowMs)
+    begin := first != "" ? first : dayOf(startOf(to) - (DEFAULT_DAYS - 1) * DAY_MS)
+    if begin > to { return wrong("from must be on or before to") }
+    if (startOf(to) - startOf(begin)) / DAY_MS + 1 > MOST_DAYS { return wrong("A period can cover at most " + MOST_DAYS + " days") }
+    return Period { first: begin, last: to, problem: "" }
+}
+
+// The last full month or quarter before `today`.
+func periodBefore(cadence: string, today: string) Period {
+    year := parseNumber(substring(today, 0, 4))
+    month := parseNumber(substring(today, 5, 7))
+    monthly := cadence == "monthly"
+    opening := monthly ? month : floor((month - 1) / 3) * 3 + 1
+    return Period { first: dayOf(utcMillis(year, opening - (monthly ? 1 : 3), 1)), last: dayPlus(dayOf(utcMillis(year, opening, 1)), -1), problem: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------
+
+export struct Standing {
+    framework: Json
+    status: Json
+    evidence: Evidence[]
+    problem: string
+}
+
+export func settingWire(row: Json) Json {
+    return Json {
+        frameworkId: row.get("framework_id"), controlId: row.get("control_id"), applicable: isTrue(row, "applicable"), justification: row.get("justification"), ownerUserId: row.get("owner_user_id"), ownerLabel: row.get("owner_label"),
+        notes: row.get("notes"), updatedByUserId: row.get("updated_by_user_id"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func ownerOf(setting: Json, names: Json) Json {
+    id := setting.text("ownerUserId")
+    // Somebody who has left still shows as an owner: that is not the same as
+    // a control nobody ever took.
+    if id != "" { return Json { userId: id, displayName: names.get(id).present() ? names.text(id) : "Former member", isLabel: false } }
+    return setting.text("ownerLabel") != "" ? Json { userId: jsonValue(null), displayName: setting.text("ownerLabel"), isLabel: true } : jsonValue(null)
+}
+
+export func controlRow(control: Json, results: Json, setting: Json, owner: Json) Json {
+    applicable := setting.present() ? setting.flag("applicable") : true
+    orNull := (key: string) => setting.get(key).present() ? setting.get(key) : jsonValue(null)
+    var missing: string[] = []
+    var reasons: string[] = []
+    var labels: string[] = []
+    var present = 0
+    for source in control.rows("sources") {
+        id := source.asText()
+        result := results.get(id)
+        label := result.present() ? result.text("label") : sourceAbout(id).text("label")
+        labels.push(label)
+        if !result.present() || result.text("status") == "unavailable" || result.text("status") == "no-data" {
+            missing.push(id)
+            continue
+        }
+        present = present + 1
+        if result.text("status") != "gap" { continue }
+        for gap in result.rows("gaps") { reasons.push(label + ": " + gap.asText()) }
+        if result.rows("gaps").length == 0 { reasons.push(label + ": " + result.text("summary")) }
+    }
+    if present == 0 { reasons.push("No evidence collected from " + join(labels, ", ")) }
+    if !applicable { reasons = [] }
+    return Json {
+        id: control.get("id"), title: control.get("title"), group: control.get("group"), sources: control.get("sources"), applicable, justification: orNull("justification"), owner, notes: orNull("notes"), settingUpdatedAt: orNull("updatedAt"),
+        status: !applicable ? "not-applicable" : (reasons.length > 0 ? "gaps" : "evidence"), reasons: jsonValue(reasons), missingSources: jsonValue(missing)
+    }
+}
+
+// `everything` is for packs that go out on a schedule. Anybody else sees only
+// the sources they may read themselves.
+export func standingOf(ctx: RouteContext, orgId: string, fw: Json, period: Period, everything: bool) Standing {
+    nowMs := currentMillis(ctx.services)
+    asked := Asked { ctx, orgId, startMs: startOf(period.first), endMs: startOf(period.last) + DAY_MS, nowMs }
+    var ids: string[] = []
+    for control in fw.rows("controls") {
+        for source in control.rows("sources") { if !includes(ids, source.asText()) { ids.push(source.asText()) } }
+    }
+    var gathered: Evidence[] = []
+    var results = Json {}
+    var sources: Json[] = []
+    for id in ids {
+        needed := sourceAbout(id).text("permission")
+        got := everything || hasPermission(ctx.principal, needed) ? gather(asked, id) : unavailable(id, "Reading this evidence needs the " + needed + " permission.")
+        gathered.push(got)
+        results = results.set(id, got.result)
+        sources.push(got.result)
+    }
+    stored := findRows(ctx.db, "SELECT * FROM compliance_control_settings WHERE organization_id = $1 AND framework_id = $2", [jsonValue(orgId), jsonValue(fw.text("id"))])
+    members := findRows(ctx.db, "SELECT u.id, u.display_name, u.email FROM users u JOIN organization_members m ON m.user_id = u.id WHERE m.organization_id = $1", [jsonValue(orgId)])
+    problem := stored.problem != "" ? stored.problem : members.problem
+    if problem != "" { return Standing { framework: fw, status: Json {}, evidence: gathered, problem } }
+    var names = Json {}
+    for m in members.rows { names = names.set(m.text("id"), m.get("display_name").present() ? m.get("display_name") : m.get("email")) }
+    settings := dict<Json>()
+    for row in stored.rows { settings.put(row.text("control_id"), settingWire(row)) }
+    var controls: Json[] = []
+    var counts = Json { evidence: 0, gaps: 0, notApplicable: 0, total: fw.rows("controls").length, unowned: 0 }
+    for control in fw.rows("controls") {
+        setting := settings.getOr(control.text("id"), jsonValue(null))
+        row := controlRow(control, results, setting, ownerOf(setting, names))
+        key := row.text("status") == "not-applicable" ? "notApplicable" : row.text("status")
+        counts = counts.set(key, counts.num(key) + 1)
+        if row.flag("applicable") && !row.get("owner").present() { counts = counts.set("unowned", counts.num("unowned") + 1) }
+        controls.push(row)
+    }
+    status := Json { framework: frameworkSummary(fw), period: Json { "from": period.first, to: period.last }, controls: jsonValue(controls), sources: jsonValue(sources), counts, generatedAt: isoFromMillis(nowMs) }
+    return Standing { framework: fw, status, evidence: gathered, problem: "" }
+}
+
+// ---------------------------------------------------------------------------
+// The pack
+// ---------------------------------------------------------------------------
+
+func controlLabel(status: string) string { return status == "evidence" ? "Evidence present" : (status == "gaps" ? "Gaps" : "Not applicable") }
+
+func evidenceLabel(status: string) string { return status == "present" ? "Evidence present" : (status == "gap" ? "Gap found" : (status == "no-data" ? "No evidence" : "Unavailable")) }
+
+func figure(value: Json) string { return value.present() ? value.asText() : "unknown" }
+
+func textsOf(items: Json[], between: string) Json {
+    var out: string[] = []
+    for item in items { out.push(item.asText()) }
+    return jsonValue(join(out, between))
+}
+
+func controlsCsv(controls: Json[]) string {
+    var rows: Json[][] = []
+    for c in controls {
+        rows.push([
+            c.get("id"), c.get("title"), c.get("group"), jsonValue(controlLabel(c.text("status"))), jsonValue(c.flag("applicable") ? "yes" : "no"), c.get("justification"), c.get("owner").get("displayName"),
+            textsOf(c.rows("sources"), ", "), textsOf(c.rows("missingSources"), ", "), textsOf(c.rows("reasons"), " | "), c.get("notes")
+        ])
+    }
+    return toCsv(["Control", "Title", "Group", "Status", "Applicable", "Justification", "Owner", "Evidence sources", "Missing sources", "Reasons", "Notes"], rows)
+}
+
+func controlCsv(control: Json, results: Json) string {
+    var rows: Json[][] = []
+    for source in control.rows("sources") {
+        r := results.get(source.asText())
+        add := (item: string, value: Json) => {
+            rows.push([control.get("id"), control.get("title"), jsonValue(controlLabel(control.text("status"))), r.get("label"), jsonValue(evidenceLabel(r.text("status"))), jsonValue(item), value])
+        }
+        add("summary", r.get("summary"))
+        for m in r.rows("metrics") { add(m.text("label"), jsonValue(figure(m.get("value")))) }
+        for gap in r.rows("gaps") { add("gap", gap) }
+    }
+    return toCsv(["Control", "Title", "Control status", "Evidence source", "Source status", "Item", "Value"], rows)
+}
+
+func paragraph(text: string, tone: string) Json { return tone == "" ? Json { kind: "text", text } : Json { kind: "text", text, tone } }
+
+func pdfSections(status: Json) Json[] {
+    fw := status.get("framework")
+    counts := status.get("counts")
+    stat := (label: string, key: string, tone: string) => Json { label, value: counts.text(key), tone }
+    var rows: Json[] = []
+    for c in status.rows("controls") {
+        rows.push(jsonValue([c.get("id"), c.get("title"), jsonValue(controlLabel(c.text("status"))), c.get("owner").present() ? c.get("owner").get("displayName") : jsonValue("Unowned")]))
+    }
+    var out = [
+        Json {
+            title: "Summary", subtitle: fw.text("name") + ", " + fw.text("version"),
+            blocks: [
+                Json {
+                    kind: "stats",
+                    items: [
+                        stat("Evidence present", "evidence", "good"), stat("Gaps", "gaps", counts.num("gaps") > 0 ? "bad" : "default"), stat("Not applicable", "notApplicable", "default"),
+                        stat("Without an owner", "unowned", counts.num("unowned") > 0 ? "bad" : "default")
+                    ]
+                },
+                paragraph(fw.text("scopeNote"), "muted")
+            ]
+        },
+        Json { title: "Controls", blocks: [Json { kind: "table", columns: ["Control", "Title", "Status", "Owner"], rows: jsonValue(rows) }] }
+    ]
+    for c in status.rows("controls") {
+        if c.text("status") == "evidence" { continue }
+        var blocks: Json[] = []
+        if c.text("status") == "not-applicable" { blocks.push(paragraph("Justification: " + c.text("justification"), "")) }
+        for reason in c.rows("reasons") { blocks.push(paragraph(reason.asText(), "danger")) }
+        out.push(Json { title: c.text("id") + " " + c.text("title"), subtitle: controlLabel(c.text("status")), blocks: jsonValue(blocks) })
+    }
+    for s in status.rows("sources") {
+        var blocks = [paragraph(s.text("summary"), s.text("status") == "unavailable" ? "muted" : "")]
+        var measures: Json[] = []
+        for m in s.rows("metrics") { measures.push(jsonValue([m.text("label"), figure(m.get("value"))])) }
+        if measures.length > 0 { blocks.push(Json { kind: "table", columns: ["Measure", "Value"], rows: jsonValue(measures), align: ["left", "right"] }) }
+        for gap in s.rows("gaps") { blocks.push(paragraph(gap.asText(), "danger")) }
+        out.push(Json { title: s.text("label"), subtitle: evidenceLabel(s.text("status")) + " · " + (s.text("kind") == "snapshot" ? "as of generation time" : "during the period"), blocks: jsonValue(blocks) })
+    }
+    return out
+}
+
+export struct Packed {
+    name: string
+    // Absent when the files could not be put together.
+    content: Bytes
+    files: number
+    problem: string
+}
+
+struct Files {
+    names: string[]
+    contents: Bytes[]
+}
+
+// Every other file is listed with its hash. The list cannot hold its own, so
+// that is in SHA256SUMS, which `sha256sum -c` reads.
+func filesOf(held: Standing, orgId: string, orgName: string, url: string, generatedBy: string, zone: string) Files {
+    status := held.status
+    fw := status.get("framework")
+    period := status.get("period")
+    nowMs := isoMillis(status.text("generatedAt"))
+    var names: string[] = []
+    var contents: Bytes[] = []
+    var listed: Json[] = []
+    add := (path: string, content: Bytes, description: string) => {
+        names.push(path)
+        contents.push(content)
+        listed.push(Json { path, sha256: sha256Bytes(content), bytes: content.size(), description })
+    }
+    pdf := reportPdf(Json {
+        title: fw.text("name") + " evidence pack", subtitle: "Period " + period.text("from") + " to " + period.text("to"), orgName, url,
+        notes: ["Generated by " + generatedBy + ". Posture, access review, vulnerability, backup coverage and scorecard figures describe the organization at generation time; period sources cover only the dates above."],
+        sections: jsonValue(pdfSections(status)), timezone: zone
+    }, nowMs)
+    add("summary.pdf", pdf, "Printable summary of every control and evidence source")
+    add("controls.csv", utf8(controlsCsv(status.rows("controls"))), "One row per control: status, owner, applicability")
+    add("controls.json", utf8(status.pretty()), "The full status as returned by the API")
+    var results = Json {}
+    var snapshots: Json[] = []
+    for s in status.rows("sources") {
+        results = results.set(s.text("sourceId"), s)
+        if s.text("kind") == "snapshot" { snapshots.push(s.get("sourceId")) }
+    }
+    for control in status.rows("controls") {
+        id := control.text("id")
+        var said: Json[] = []
+        for source in control.rows("sources") { said.push(results.get(source.asText())) }
+        add("controls/" + id + ".csv", utf8(controlCsv(control, results)), "Control " + id + ": evidence per source")
+        add("controls/" + id + ".json", utf8((Json { control, evidence: jsonValue(said) }).pretty()), "Control " + id + " as JSON")
+    }
+    for e in held.evidence {
+        path := "evidence/" + e.result.text("sourceId")
+        if e.csv != "" { add(path + ".csv", utf8(e.csv), e.result.text("label") + ": rows") }
+        add(path + ".json", utf8((Json { result: e.result, evidence: e.json }).pretty()), e.result.text("label") + ": full evidence")
+    }
+    manifest := utf8((Json {
+        format: "infrawrench-evidence-pack", formatVersion: 1, organization: Json { id: orgId, name: orgName }, framework: Json { id: fw.get("id"), name: fw.get("name"), version: fw.get("version") }, period,
+        generatedAt: status.get("generatedAt"), generatedBy, counts: status.get("counts"), snapshotSources: jsonValue(snapshots), files: jsonValue(listed)
+    }).pretty())
+    var sums = sha256Bytes(manifest) + "  manifest.json\n"
+    for file in listed { sums = sums + file.text("sha256") + "  " + file.text("path") + "\n" }
+    var allNames = ["manifest.json", "SHA256SUMS"]
+    var all: Bytes[] = [manifest, utf8(sums)]
+    for i, path := range names {
+        allNames.push(path)
+        all.push(contents[i])
+    }
+    return Files { names: allNames, contents: all }
+}
+
+export func packOf(ctx: RouteContext, orgId: string, held: Standing, generatedBy: string, zone: string) Packed {
+    period := held.status.get("period")
+    name := held.framework.text("id") + "-evidence-" + period.text("from") + "-to-" + period.text("to") + ".zip"
+    org := findRow(ctx.db, "SELECT display_name FROM organizations WHERE id = $1", [jsonValue(orgId)])
+    if org.problem != "" { return Packed { name, content: utf8(""), files: 0, problem: org.problem } }
+    orgName := org.row.get("display_name").present() ? org.row.text("display_name") : orgId
+    files := filesOf(held, orgId, orgName, appUrl(ctx.services, "/org/" + orgId + "/compliance"), generatedBy, zone)
+    content := zip(files.names, files.contents)
+    return Packed { name, content, files: files.names.length - 2, problem: content.present() ? "" : "The files could not be put in one archive" }
+}
+
+// ---------------------------------------------------------------------------
+// On a schedule
+// ---------------------------------------------------------------------------
+
+export func packParcel(ctx: RouteContext, orgId: string, schedule: Json) Parcel {
+    broken := (why: string) => brokenParcel("Could not build the evidence pack: " + why, false)
+    fw := frameworkOf(schedule.text("frameworkId"))
+    if !fw.get("id").present() { return broken("Unknown framework: " + schedule.text("frameworkId")) }
+    nowMs := currentMillis(ctx.services)
+    wall := wallMillis(nowMs, schedule.text("timezone"))
+    period := periodBefore(schedule.text("cadence"), dayOf(wall > 0 ? wall : nowMs))
+    held := standingOf(ctx, orgId, fw, period, true)
+    if held.problem != "" { return broken(held.problem) }
+    pack := packOf(ctx, orgId, held, "Scheduled delivery", schedule.text("timezone"))
+    if pack.problem != "" { return broken(pack.problem) }
+    counts := held.status.get("counts")
+    var lines = [
+        "Period " + period.first + " to " + period.last,
+        counts.num("evidence") + " controls with evidence, " + counts.num("gaps") + " with gaps, " + counts.num("notApplicable") + " not applicable."
+    ]
+    for control in held.status.rows("controls") {
+        if control.text("status") == "gaps" && lines.length < 10 { lines.push("• " + control.text("id") + " " + control.text("title") + ": Gaps") }
+    }
+    url := appUrl(ctx.services, "/org/" + orgId + "/compliance")
+    return Parcel {
+        noun: "compliance", title: fw.text("name") + " evidence pack · " + period.first + " to " + period.last, lines, url,
+        files: [Enclosure { name: pack.name, contentType: "application/zip", content: pack.content }], gone: false, problem: "",
+        notes: ParcelNotes { email: "The evidence pack is attached as " + pack.name + ".", slack: "The evidence pack is in the thread.", teams: url != "" ? "Open Compliance in Infrawrench to download the pack." : "" }
+    }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { makeHttpRequest, httpJson } from "std/http"
+    import { SqlDb, openSql, sqlClose, sqlExec } from "std/sql"
+    import { contains } from "std/str"
+    import { readJson } from "std/json"
+    import { ApiServices, Principal, emptyPrincipal } from "./types"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    // 10 February 2026
+    const NOW = 1770681600
+
+    func asker(db: SqlDb, permissions: string[]) RouteContext {
+        var who = emptyPrincipal()
+        who.permissions = permissions
+        services := ApiServices { db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "https://app.test", hostServices: HostServices {}, nowSec: () => NOW }
+        return RouteContext {
+            req: makeHttpRequest("GET", "/", Json {}, ""), params: dict<string>(), principal: who, db, services, bodyJson: Json {},
+            act: (_who: Principal, _method: string, _path: string, _body: Json) => httpJson(500, Json { error: "the feed is down" }, Json {})
+        }
+    }
+
+    func resultOf(held: Standing, id: string) Json {
+        for e in held.evidence { if e.result.text("sourceId") == id { return e.result } }
+        return Json {}
+    }
+
+    [test]
+    func what_cannot_be_read_is_never_a_clean_result() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        for sql in ["INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')", "DROP TABLE incident_notes", "DROP TABLE incidents"] {
+            assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "")
+        }
+        period := readPeriod("2026-01-01", "2026-01-31", NOW * 1000)
+        held := standingOf(asker(db, []), "o", frameworkOf("soc2"), period, true)
+        assertEq(held.problem, "")
+        for id in ["incidents", "posture"] {
+            assertEq(resultOf(held, id).text("status"), "unavailable")
+            assert(contains(resultOf(held, id).text("error"), "This evidence could not be read: "))
+        }
+        assertEq(resultOf(held, "change-freezes").text("status"), "no-data")
+        control := controlRow(Json { id: "x", sources: ["incidents"] }, Json { incidents: resultOf(held, "incidents") }, jsonValue(null), jsonValue(null))
+        assertEq(control.text("status"), "gaps")
+        assertEq(control.rows("reasons")[0].asText(), "No evidence collected from Incidents and postmortems")
+    }
+
+    [test]
+    func people_see_only_the_evidence_they_may_read() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        period := readPeriod("", "", NOW * 1000)
+        needed := sourceAbout("audit-log").text("permission")
+        refused := resultOf(standingOf(asker(db, []), "o", frameworkOf("soc2"), period, false), "audit-log")
+        assertEq(refused.text("status"), "unavailable")
+        assertEq(refused.text("error"), "Reading this evidence needs the " + needed + " permission.")
+        assertEq(resultOf(standingOf(asker(db, [needed]), "o", frameworkOf("soc2"), period, false), "audit-log").text("status"), "no-data")
+        assertEq(resultOf(standingOf(asker(db, []), "o", frameworkOf("soc2"), period, true), "audit-log").text("status"), "no-data")
+    }
+
+    [test]
+    func a_spreadsheet_never_runs_a_cell() {
+        assertEq(
+            toCsv(["a"], [[jsonValue("=1+1")], [jsonValue("+x")], [jsonValue("-x")], [jsonValue("@x")], [jsonValue("say \"hi\"")], [jsonValue(null)], [jsonValue(-3)]]),
+            "\"a\"\r\n\"\t=1+1\"\r\n\"\t+x\"\r\n\"\t-x\"\r\n\"\t@x\"\r\n\"say \"\"hi\"\"\"\r\n\"\"\r\n\"\t-3\"\r\n"
+        )
+    }
+
+    [test]
+    func the_manifest_hashes_every_other_file() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        held := standingOf(asker(db, []), "o", frameworkOf("soc2"), readPeriod("", "", NOW * 1000), true)
+        files := filesOf(held, "o", "Org", "", "A member", "")
+        listed := readJson(files.contents[0].text()).rows("files")
+        assertEq(files.names.length, listed.length + 2)
+        var sums = sha256Bytes(files.contents[0]) + "  manifest.json\n"
+        for i, file := range listed {
+            assertEq(file.text("path"), files.names[i + 2])
+            assertEq(file.text("sha256"), sha256Bytes(files.contents[i + 2]))
+            assertEq(file.num("bytes"), files.contents[i + 2].size())
+            sums = sums + file.text("sha256") + "  " + file.text("path") + "\n"
+        }
+        assertEq(files.contents[1].text(), sums)
+    }
+
+    [test]
+    func periods_are_whole_days_and_never_corrected() {
+        assertEq(readPeriod("", "", NOW * 1000).first, "2025-11-13")
+        assertEq(readPeriod("", "2026-01-31", NOW * 1000).first, "2025-11-03")
+        assertEq(readPeriod("2026-02-32", "", NOW * 1000).problem, "from must be a date (YYYY-MM-DD)")
+        assertEq(readPeriod("2025-01-01", "2026-02-10", NOW * 1000).problem, "A period can cover at most 400 days")
+        assertEq(periodBefore("monthly", "2026-03-05").last, "2026-02-28")
+        assertEq(periodBefore("quarterly", "2026-02-10").first, "2025-10-01")
+    }
+}

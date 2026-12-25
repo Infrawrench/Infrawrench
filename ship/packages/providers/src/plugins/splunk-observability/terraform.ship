@@ -1,0 +1,137 @@
+import { jsonValue, readJson } from "std/json"
+import { split } from "std/str"
+import {
+    fieldString,
+    tfStr,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+export func mapSplunkTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    nameField := fieldString(fields, "name")
+    name := nameField != "" ? nameField : resource.text("displayName")
+    if name == "" { return jsonValue(null) }
+    description := fieldString(fields, "description")
+    extId := resource.text("externalId")
+
+    if typeId == "team" {
+        var attributes = Json { name: tfStr(name) }
+        if description != "" {
+            attributes = attributes.set("description", tfStr(description))
+        }
+        return Json {
+            resource: Json {
+                type: "signalfx_team",
+                name,
+                attributes,
+                importId: extId,
+                comments: ["Members and notification policies are not exported."]
+            }
+        }
+    }
+
+    if typeId == "dashboard-group" {
+        return Json {
+            resource: Json {
+                type: "signalfx_dashboard_group",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    description: tfStr(description)
+                },
+                importId: extId
+            }
+        }
+    }
+
+    if typeId == "detector" {
+        program := fieldString(fields, "programText")
+        if program == "" { return jsonValue(null) }
+        rawRules := fieldString(fields, "rulesJson")
+        parsedRules := readJson(rawRules != "" ? rawRules : "[]")
+        rules := parsedRules.kind() == "array" ? parsedRules.list() : []
+        if rules.length == 0 { return jsonValue(null) }
+
+        var attributes = Json {
+            name: tfStr(name),
+            program_text: tfStr(program)
+        }
+        if description != "" {
+            attributes = attributes.set("description", tfStr(description))
+        }
+        tagsRaw := fieldString(fields, "tags")
+        var tagItems: Json[] = []
+        if tagsRaw != "" {
+            for tag in split(tagsRaw, ", ") {
+                if tag != "" { tagItems.push(tfStr(tag)) }
+            }
+        }
+        if tagItems.length > 0 {
+            attributes = attributes.set("tags", tfList(tagItems))
+        }
+
+        var ruleMaps: Json[] = []
+        for r in rules {
+            ruleMaps.push(tfMap(Json {
+                detect_label: tfStr(r.text("detectLabel")),
+                severity: tfStr(r.text("severity") != "" ? r.text("severity") : "Warning"),
+                description: tfStr(r.text("description")),
+                disabled: tfBool(r.flag("disabled"))
+            }))
+        }
+        attributes = attributes.set("dynamic \"rule\"", tfBlock(Json {
+            for_each: tfList(ruleMaps),
+            content: tfBlock(Json {
+                detect_label: tfRef("rule.value.detect_label"),
+                severity: tfRef("rule.value.severity"),
+                description: tfRef("rule.value.description"),
+                disabled: tfRef("rule.value.disabled")
+            })
+        }))
+
+        return Json {
+            resource: Json {
+                type: "signalfx_detector",
+                name,
+                attributes,
+                importId: extId,
+                comments: [
+                    "Rule notifications are not exported; add them before applying or alerts go nowhere."
+                ]
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func splunkTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "signalfx",
+            source: "splunk-terraform/signalfx",
+            version: "~> 9.0"
+        },
+        providerConfig: Json {
+            auth_token: tfRef("var.signalfx_auth_token"),
+            api_url: tfRef("var.signalfx_api_url")
+        },
+        variables: [
+            Json {
+                name: "signalfx_auth_token",
+                description: "Splunk Observability Cloud API access token",
+                sensitive: true
+            },
+            Json {
+                name: "signalfx_api_url",
+                description: "API URL of your realm, e.g. https://api.us1.observability.splunkcloud.com"
+            }
+        ],
+        supportedResourceTypeIds: ["detector", "team", "dashboard-group"]
+    }
+}

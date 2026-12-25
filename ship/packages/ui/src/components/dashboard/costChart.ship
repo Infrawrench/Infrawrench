@@ -1,0 +1,299 @@
+import { readJson, jsonValue } from "std/json"
+import { map } from "std/collections"
+import { seriesColor } from "../charts/values"
+import { fixed, abs } from "std/math"
+import { now } from "std/time"
+import { textOr } from "../records"
+import { utcDate } from "../dates"
+import { bucketLabel } from "./periods"
+import { drillView, costRequest, totalsChart, drillChoices, drillIndex, breadcrumbs } from "./drill"
+import { seriesTotal, bounded, columns, pivot } from "./projection"
+import { markers } from "./annotations"
+import { amounts, scenarioLabel, adjustmentLabel, conversionLabel, ratesOn } from "./costNotes"
+import { costTable } from "./costTable"
+
+func tint(series: Json[], index: number) string {
+    if series[index].flag("isOther") { return "#6b7280" }
+    if series.length <= 1 { return "#e4e4e7" }
+    return seriesColor(index)
+}
+
+func piePlot(view: Json, response: Json, series: Json[], cumulative: bool, options: Json, total: string) Json {
+    var slices: Json[] = []
+    for i, s := range response.rows("series") {
+        slices.push(Json { label: s.get("label"), value: seriesTotal(s.rows("points"),cumulative), color: tint(series,i) })
+    }
+    donut := view.text("chartType") == "donut"
+    cost := options.merge(Json { inner: donut ? 0.55 : 0, center: donut ? total : "" })
+    return Json { type: "pie", slices, currency: options.text("currency"), cost }
+}
+
+func sample(row: Json, key: string) Json {
+    value := row.get(key)
+    return value.kind() == "number" ? value : jsonValue(null)
+}
+
+func overlay(rows: Json[], key: string, label: string, color: string, dash: string) Json {
+    return Json { key, label, color, dash, values: map(rows,(r: Json) => sample(r,key)) }
+}
+
+func projectionLines(response: Json, rows: Json[], comparison: bool, dimension: bool) Json[] {
+    var overlays: Json[] = []
+    if comparison { overlays.push(overlay(rows,"__previous__","Previous period","#a1a1aa","4 4")) }
+    if !dimension && response.rows("forecast").length > 0 {
+        overlays.push(overlay(rows,"__forecast__","Forecast","#60a5fa","5 5"))
+    }
+    if !dimension && response.get("scenario").present() {
+        overlays.push(overlay(rows,"__scenario__","Scenario: "+response.get("scenario").text("modelName"),"#fbbf24","2 3"))
+    }
+    return overlays
+}
+
+func dataSeries(series: Json[], rows: Json[]) Json[] {
+    var lines: Json[] = []
+    for i, s := range series {
+        points := map(rows,(r: Json,x: number) => Json { x, y: sample(r,s.text("dataKey")) })
+        lines.push(Json { key: s.text("key"), label: s.text("label"), color: tint(series,i), points })
+    }
+    return lines
+}
+
+func costPlot(view: Json, response: Json, series: Json[], rows: Json[], options: Json, comparing: bool) Json {
+    var band: Json[] = []
+    if response.get("forecast").present() && bounded(response.rows("forecast")) {
+        for r in rows { band.push(r.get("band").present() ? r.get("band") : jsonValue(null)) }
+    }
+    confidence := textOr(response.text("forecastConfidenceLevel"),"80")
+    cost := options.merge(Json {
+        overlays: projectionLines(response,rows,comparing,options.flag("dimension")), band,
+        bandLabel: "Forecast range ("+confidence+"%)", paired: view.text("comparisonStyle") == "bars" && response.get("comparison").present()
+    })
+    return Json { type: view.get("chartType"), series: dataSeries(series,rows), cost }
+}
+
+func comparison(response: Json, style: Json, locale: string) Json {
+    currency := style.text("currency")
+    totals := response.get("totals")
+    previous := response.get("previousTotals")
+    before := previous.num(currency)
+    delta := before == 0 ? 0 : (totals.num(currency)-before)/before*100
+    percent := before == 0 ? "" : (delta > 0 ? "↑ " : "↓ ") + fixed(abs(delta),1) + "%"
+    return Json { total: amounts(totals,style,locale), previous: amounts(previous,style,locale), percent, up: delta > 0 }
+}
+
+export func costChart(raw: string, trail: string, data: string, notes: string, locale: string) string {
+    path := readJson(trail).list()
+    view := drillView(readJson(raw),path)
+    request := costRequest(view)
+    if request.text("error") != "" { return request.encode() }
+    if data == "" { return Json { request, view }.encode() }
+    response := readJson(data)
+    totals := totalsChart(view.text("chartType"))
+    table := view.text("chartType") == "table"
+    axis := totals ? jsonValue(null) : response.get("xAxis")
+    dimension := axis.present()
+    measure := textOr(response.text("measure"),textOr(view.text("measure"),"cost"))
+    usageUnit := response.get("usageUnit")
+    currency := textOr(response.get("currencies").at(0).asText(),"USD")
+    style := Json { measure, currency, usageUnit }
+    bin := view.text("binning") == "cumulative" ? "daily" : view.text("binning")
+    cumulative := view.text("binning") == "cumulative" || view.flag("cumulative")
+    series := columns(response,bin,dimension)
+    rows := pivot(response,bin,dimension,totals,table,cumulative)
+    choices := drillChoices(view,path,dimension ? axis.rows("values") : response.rows("series"))
+    dates := map(rows,(r: Json) => r.text("bucket"))
+    var labels: string[] = []
+    var comparing = false
+    for row in rows {
+        labels.push(dimension ? row.text("label") : bucketLabel(row.text("bucket"),bin,locale))
+        if row.get("__previous__").present() { comparing = true }
+    }
+    var flags: Json[] = []
+    if !dimension && !totals && !table { flags = markers(readJson(notes).list(),dates,bin) }
+    caption := measure == "count" ? "Distinct values with nonzero cost per bin; the total counts each value once." : measure == "usage" ? "Usage quantity in " + usageUnit.asText() + "." : ""
+    summary := comparison(response,style,locale)
+    base := summary.merge(Json {
+        adjusted: adjustmentLabel(response.get("adjustment"),style,locale), projection: scenarioLabel(response.get("scenario"),locale),
+        canAnnotate: !dimension, dates, request, view, choices, crumbs: breadcrumbs(path),
+        conversion: conversionLabel(response.get("conversion")), rates: response.get("conversion"), mixed: response.rows("currencies").length > 1,
+        defaultDay: dates.length == 0 ? utcDate(now()) : dates[dates.length-1], markers: flags, caption
+    })
+    if rows.length == 0 { return base.set("empty",true).encode() }
+    pins := map(flags,(m: Json) => Json { index: m.get("index"), at: m.get("at"), end: m.get("end"), title: m.get("title") })
+    drills := map(series,(s: Json) => drillIndex(choices,s.text("key")))
+    var rowDrills: number[] = []
+    if dimension { rowDrills = map(dates,(key: string) => drillIndex(choices,key)) }
+    // No single day's rate is behind a value that spans the whole range.
+    rateNotes := dimension ? [] : map(dates,(day: string) => ratesOn(response.get("conversion"),day))
+    options := style.merge(Json { dimension, labels, rateNotes, markers: pins, drills, rowDrills })
+    if totals { return base.set("plot",piePlot(view,response,series,cumulative,options,summary.text("total"))).encode() }
+    if table { return base.set("table",costTable(rows,series,options,axis,comparing,locale)).encode() }
+    return base.set("plot",costPlot(view,response,series,rows,options,comparing)).encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { substring } from "std/str"
+    import { costSummaryCard } from "@infrawrench/ship-ui-core/costs"
+    import { chartLayout } from "../charts/layout"
+    import { annotationError } from "./annotations"
+
+    func spendConfigFixture() Json {
+        return readJson(
+            "{\"version\":1,\"chartType\":\"stacked_bar\",\"binning\":\"daily\",\"dateRange\":{\"kind\":\"absolute\",\"to\":\"2026-12-07\",\"from\":\"2026-12-01\"},\"groupBy\":\"provider\",\"filters\":[],\"topN\":5,\"comparePreviousPeriod\":true,\"showForecast\":false}",
+        )
+    }
+
+    func costsQueryResponseFixture() Json {
+        return readJson(
+            "{\"series\":[" +
+                "{\"key\":\"aws\",\"label\":\"AWS\",\"currency\":\"USD\",\"points\":[{\"bucket\":\"2026-12-01\",\"amount\":19},{\"bucket\":\"2026-12-02\",\"amount\":26},{\"bucket\":\"2026-12-03\",\"amount\":28},{\"bucket\":\"2026-12-04\",\"amount\":13},{\"bucket\":\"2026-12-05\",\"amount\":37},{\"bucket\":\"2026-12-06\",\"amount\":21},{\"bucket\":\"2026-12-07\",\"amount\":18}]}," +
+                "{\"key\":\"azure\",\"label\":\"Azure\",\"currency\":\"USD\",\"points\":[{\"bucket\":\"2026-12-01\",\"amount\":8},{\"bucket\":\"2026-12-02\",\"amount\":21},{\"bucket\":\"2026-12-03\",\"amount\":8},{\"bucket\":\"2026-12-04\",\"amount\":7},{\"bucket\":\"2026-12-05\",\"amount\":23},{\"bucket\":\"2026-12-06\",\"amount\":10},{\"bucket\":\"2026-12-07\",\"amount\":8}]}," +
+                "{\"key\":\"gcp\",\"label\":\"GCP\",\"currency\":\"USD\",\"points\":[{\"bucket\":\"2026-12-01\",\"amount\":4},{\"bucket\":\"2026-12-02\",\"amount\":13},{\"bucket\":\"2026-12-03\",\"amount\":6},{\"bucket\":\"2026-12-04\",\"amount\":7},{\"bucket\":\"2026-12-05\",\"amount\":8},{\"bucket\":\"2026-12-06\",\"amount\":12},{\"bucket\":\"2026-12-07\",\"amount\":7}]}" +
+            "],\"totals\":{\"USD\":304},\"currencies\":[\"USD\"]}",
+        )
+    }
+
+    func execChart(config: Json, response: Json, trail: Json, notes: Json) Json {
+        return readJson(costChart(config.encode(), trail.encode(), response.encode(), notes.encode(), "en-GB"))
+    }
+
+    func drawPlot(result: Json) Json {
+        return readJson(chartLayout(result.encode(), 466, 210, "en-GB"))
+    }
+
+    [test]
+    func overview_requests_daily_mtd_forecast_by_dimension_with_optional_adjustments() {
+        for groupBy in ["provider", "service", "account"] {
+            for adjusted in [false, true] {
+                config := costSummaryCard(groupBy, adjusted).config
+                req := readJson(costChart(config, "[]", "", "", "en-GB")).get("request")
+                assertEq(req.text("binning"), "daily")
+                assertEq(req.text("groupBy"), groupBy)
+                assertEq(req.rows("filters").length, 0)
+                assertEq(req.num("topN"), 5)
+                assertEq(req.flag("forecast"), true)
+                if adjusted {
+                    assertEq(req.flag("adjusted"), true)
+                } else {
+                    assert(!req.get("adjusted").exists())
+                }
+                assertEq(req.text("from"), substring(req.text("to"), 0, 8) + "01")
+            }
+        }
+    }
+
+    [test]
+    func pivoted_values_clickable_stack_geometry_breadcrumbs_and_request_filters_agree() {
+        config := spendConfigFixture()
+        response := costsQueryResponseFixture()
+        compared := response
+            .set("comparison", response.get("series"))
+            .set("previousTotals", response.get("totals"))
+        data := execChart(config, compared, readJson("[]"), readJson("[]"))
+        assertEq(data.text("total"), "US$304")
+        assertEq(data.rows("choices")[0].text("key"), "aws")
+
+        graph := drawPlot(data.get("plot"))
+        pt0 := graph.rows("points")[0]
+        assertEq(pt0.text("text"), "1 Dec")
+        assertEq(pt0.rows("hits")[0].num("pick"), 1)
+        var hasPrevious = false
+        for item in pt0.rows("values") {
+            if item.text("label") == "Previous period" { hasPrevious = true }
+        }
+        assert(hasPrevious)
+
+        drilled := execChart(config, response, data.rows("choices")[0].get("next"), readJson("[]"))
+        assertEq(drilled.get("request").text("groupBy"), "service")
+        assert(drilled.get("request").get("filters").equivalent(
+            jsonValue([Json { dimension: "provider", op: "in", values: ["aws"] }]),
+        ))
+        assertContains(drilled.rows("crumbs")[0].text("label"), "AWS")
+        assertEq(execChart(config, response, readJson("[]"), readJson("[]")).get("request").rows("filters").length, 0)
+    }
+
+    [test]
+    func annotations_attach_to_dates_and_hide_on_categorical_axes_and_tables() {
+        config := spendConfigFixture()
+        response := costsQueryResponseFixture()
+        note := Json {
+            id: "t1",
+            startDate: "2026-12-02",
+            endDate: "2026-12-04",
+            text: "Change",
+            costReportId: jsonValue(null),
+        }
+        notes := jsonValue([note])
+        data := execChart(config, response, readJson("[]"), notes)
+        m0 := data.rows("markers")[0]
+        assertEq(m0.num("at"), 1)
+        assertEq(m0.num("end"), 3)
+        assertEq(m0.text("title"), "Change")
+        assertEq(drawPlot(data.get("plot")).rows("markers")[0].text("label"), "Change")
+
+        tableData := execChart(config.set("chartType", "table"), response, readJson("[]"), notes)
+        assertEq(tableData.rows("markers").length, 0)
+        assertEq(tableData.get("table").rows("header")[1].num("pick"), 1)
+        assertEq(tableData.get("table").rows("body")[0].rows("cells")[0].text("text"), "1 Dec")
+        reversedNote := note.set("startDate", "2026-12-04").set("endDate", "2026-12-02")
+        assert(annotationError(reversedNote.encode()) != "")
+    }
+
+    [test]
+    func annotation_notes_over_sparse_buckets_keep_bucket_dates() {
+        config := spendConfigFixture()
+        response := costsQueryResponseFixture()
+        note := Json { id: "b", startDate: "2024-02-29", text: "Scale", costReportId: jsonValue(null) }
+        pts := [
+            Json { bucket: "2024-02-26", amount: 1 },
+            Json { bucket: "2024-03-02", amount: 2 },
+            Json { bucket: "2024-03-03", amount: 3 },
+        ]
+        series := [response.rows("series")[0].set("points", pts)]
+        notes := jsonValue([
+            note.set("endDate", "2024-03-04"),
+            note.set("id", "a").set("text", "Earlier"),
+        ])
+        data := execChart(config, response.set("series", series), readJson("[]"), notes)
+        assertEq(map(data.rows("dates"), (d: Json) => d.asText()), ["2024-02-26", "2024-03-02", "2024-03-03"])
+        assertEq(data.rows("markers").length, 1)
+        m0 := data.rows("markers")[0]
+        assertEq(m0.text("title"), "Earlier")
+        assertEq(m0.num("extra"), 1)
+        assertEq(m0.num("at"), 1)
+        assertEq(m0.num("end"), 2)
+    }
+
+    [test]
+    func partial_months_include_actuals_only_once_in_both_forecast_lines() {
+        config := spendConfigFixture()
+        response := costsQueryResponseFixture()
+        series := [response.rows("series")[0].set("points", [Json { bucket: "2026-12-01", amount: 80 }])]
+        forecast := [
+            Json { bucket: "2026-12-31", amount: 12, low: 10, high: 14 },
+            Json { bucket: "2027-01-01", amount: 16, low: 14, high: 18 },
+        ]
+        scenario := Json {
+            modelName: "Expansion",
+            currency: "USD",
+            totalDelta: 4,
+            outOfScope: [],
+            points: [
+                Json { bucket: "2026-12-31", amount: 14, low: 10, high: 14 },
+                Json { bucket: "2027-01-01", amount: 18, low: 14, high: 18 },
+            ],
+        }
+        payload := response.set("series", series).set("forecast", forecast).set("scenario", scenario)
+        for cumulative in [true, false] {
+            cfg := config.set("binning", "monthly").set("cumulative", cumulative)
+            data := execChart(cfg, payload, readJson("[]"), readJson("[]"))
+            costMeta := data.get("plot").get("cost")
+            assert(costMeta.rows("band")[0].equivalent(jsonValue([90, 94])))
+            overlays := costMeta.rows("overlays")
+            assert(overlays[0].get("values").equivalent(jsonValue([92, cumulative ? 108 : 16])))
+            assert(overlays[1].get("values").equivalent(jsonValue([94, cumulative ? 112 : 18])))
+        }
+    }
+}

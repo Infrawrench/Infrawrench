@@ -1,0 +1,411 @@
+import { Bytes, bytesOf, concatBytes, fromBase64, utf8 } from "std/bytes"
+import { bytesToHex, digestBytes, hmacBytes, pbkdf2Bytes, randomBytes, timingSafeEqual } from "std/crypto"
+import { compareText, includes, sorted } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { finite, floor, max, min, parseNumber } from "std/math"
+import { TcpConn, lookupSrv, lookupTxt, tcpReadExact, tcpWrite } from "std/net"
+import { contains, endsWith, indexOf, join, lastIndexOf, len, replace, split, startsWith, stripPrefix, substring, toLower, toUpper, trim } from "std/str"
+import { decodeUrlComponent } from "std/url"
+import { now } from "std/time"
+import { ClientReply, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { decodeDocument, encodeDocument, int32, int64Text, little } from "./bson"
+import { Endpoint, endpointOf, onEndpoint } from "./endpoints"
+
+// MongoDB, one connection for each call. A cluster is entered at the server
+// that takes writes, wherever the connection string starts looking for it.
+
+const LARGEST_ANSWER = 50331648
+const FEW = 1000
+
+func bad(message: string) ClientReply { return ClientReply.Err(message, 400) }
+
+// Where to connect ----------------------------------------------------------
+
+struct Settings {
+    user: string
+    password: string
+    database: string
+    query: Json
+    hosts: string[]
+    secure: bool
+    problem: string
+}
+
+func trouble(problem: string) Settings { return Settings { user: "", password: "", database: "", query: Json {}, hosts: [], secure: false, problem } }
+
+func cannot(mechanism: string) string {
+    reason := Json {
+        "MONGODB-OIDC": " in the cloud app, because it would authenticate with the Infrawrench server's own identity",
+        "MONGODB-AWS": " in the cloud app, because it would use the Infrawrench server's AWS credentials",
+        "MONGODB-X509": " in the cloud app, because it needs a client certificate file on the server"
+    }.text(mechanism)
+    return "authMechanism=" + mechanism + " is not supported" + (reason != "" ? reason : " in the cloud app") + ". Use a database user and password, or connect from the desktop app."
+}
+
+func settingsOf(url: string, records: (name: string) => Json) Settings {
+    raw := trim(url)
+    srv := startsWith(toLower(raw), "mongodb+srv://")
+    if !srv && !startsWith(toLower(raw), "mongodb://") { return trouble("The connection string must start with mongodb:// or mongodb+srv://") }
+    rest := substring(raw, indexOf(raw, "://") + 3, len(raw))
+    var end = len(rest)
+    for m in ["/", "?"] { if indexOf(rest, m) >= 0 && indexOf(rest, m) < end { end = indexOf(rest, m) } }
+    authority := substring(rest, 0, end)
+    at := lastIndexOf(authority, "@")
+    // The hosts are read on their own, as there may be several.
+    shape := endpointOf("mongodb://" + substring(authority, 0, at + 1) + "host" + substring(rest, end, len(rest)), ["mongodb"], 27017)
+    var query = Json {}
+    for key in shape.query.keys() {
+        if shape.query.text(key) == "" { continue }
+        if endsWith(toLower(key), "file") { return trouble("MongoDB connection string rejected: " + key + " reads a file on the Infrawrench server and is not supported in the cloud app. Remove it from the connection string, or connect from the desktop app.") }
+        query = query.set(toLower(key), shape.query.text(key))
+    }
+    mechanism := toUpper(query.text("authmechanism"))
+    if mechanism != "" && !includes(["DEFAULT", "SCRAM-SHA-1", "SCRAM-SHA-256", "PLAIN"], mechanism) { return trouble("MongoDB connection string rejected: " + cannot(mechanism)) }
+    var hosts: string[] = []
+    for h in split(substring(authority, at + 1, len(authority)), ",") { if trim(h) != "" { hosts.push(trim(decodeUrlComponent(h))) } }
+    if hosts.length == 0 { return trouble("The connection string names no host") }
+    if srv {
+        name := hosts[0]
+        if hosts.length > 1 || contains(name, ":") || split(name, ".").length < 3 { return trouble("A mongodb+srv:// connection string names one host, without a port") }
+        found := records(name)
+        if found.text("problem") != "" { return trouble(found.text("problem")) }
+        // A record may only lead to the same domain it was asked from.
+        parent := substring(name, indexOf(name, "."), len(name))
+        hosts = []
+        for r in found.rows("servers") {
+            if !endsWith(toLower(r.text("name")), toLower(parent)) { return trouble("The service record of " + name + " leads to another domain") }
+            hosts.push(r.text("name") + ":" + r.num("port"))
+        }
+        for pair in split(found.text("text"), "&") {
+            parts := split(pair, "=")
+            if parts.length == 2 && includes(["authsource", "replicaset"], toLower(parts[0])) && query.text(toLower(parts[0])) == "" { query = query.set(toLower(parts[0]), decodeUrlComponent(parts[1])) }
+        }
+    }
+    tls := query.text("tls") != "" ? query.text("tls") : query.text("ssl")
+    return Settings { user: shape.user, password: shape.password, database: decodeUrlComponent(shape.path), query, hosts, secure: tls != "" ? tls == "true" : srv, problem: "" }
+}
+
+func recordsOf(name: string) Json {
+    servers := match lookupSrv("_mongodb._tcp." + name) { ok(r) => Json { servers: r, problem: "" }, err(e) => Json { servers: [], problem: "Failed to resolve _mongodb._tcp." + name + ". Check the connection string." }, }
+    if servers.text("problem") != "" { return servers }
+    return match lookupTxt(name) { ok(t) => servers.set("text", t.length > 0 ? t[0] : ""), err(e) => Json { servers: [], problem: e.message }, }
+}
+
+// Commands -------------------------------------------------------------------
+
+func command(conn: TcpConn, database: string, body: Json) ClientReply {
+    doc := encodeDocument(body.set("$db", database))
+    if doc.problem != "" { return bad(doc.problem) }
+    size := doc.body.size() + 21
+    if size > 48000000 { return bad("The command is larger than 48 MB") }
+    message := concatBytes([bytesOf(little(size, 4)), bytesOf(little(1, 4)), bytesOf([0, 0, 0, 0]), bytesOf(little(2013, 4)), bytesOf([0, 0, 0, 0, 0]), doc.body])
+    sent := match tcpWrite(conn, message) { ok(_) => "", err(e) => e.message, }
+    if sent != "" { return ClientReply.Err(sent, 502) }
+    head := match tcpReadExact(conn, 21) { ok(b) => b, err(e) => utf8("!" + e.message), }
+    if head.at(0) == 33 && head.size() != 21 || head.size() != 21 { return ClientReply.Err(head.slice(1, head.size()).text(), 502) }
+    length := int32(head, 0)
+    if int32(head, 12) != 2013 || head.at(20) != 0 || length < 26 || length > LARGEST_ANSWER { return ClientReply.Err("The server does not speak the MongoDB protocol of version 3.6 and later", 502) }
+    return match tcpReadExact(conn, length - 21) {
+        ok(b) => outcome(b),
+        err(e) => ClientReply.Err(e.message, 502),
+    }
+}
+
+func outcome(body: Bytes) ClientReply {
+    // A checksum may follow the document.
+    doc := decodeDocument(body.slice(0, int32(body, 0)))
+    if doc.num("ok") != 1 && !doc.flag("ok") { return bad(doc.text("errmsg") != "" ? doc.text("errmsg") : "MongoDB refused the command") }
+    refused := doc.rows("writeErrors")
+    if refused.length > 0 { return bad(refused[0].text("errmsg")) }
+    return ClientReply.Ok(doc)
+}
+
+// Logging in -----------------------------------------------------------------
+
+export func scramField(reply: string, key: string) string {
+    for part in split(reply, ",") { if startsWith(part, key + "=") { return substring(part, 2, len(part)) } }
+    return ""
+}
+
+func binary(b: Bytes) Json { return Json { "$binary": Json { base64: b.base64(), subType: "00" } } }
+func payload(reply: ClientReply) string { return fromBase64(replyJson(reply).get("payload").get("$binary").text("base64")).text() }
+
+func both(a: Bytes, b: Bytes) Bytes {
+    var out: number[] = []
+    var i = 0
+    for i < a.size() {
+        out.push(a.at(i) ^ b.at(i))
+        i = i + 1
+    }
+    return bytesOf(out)
+}
+
+export struct Proof {
+    message: string
+    // What the server must answer, having known the password as well.
+    expected: string
+    problem: string
+}
+
+export func prove(hash: string, secret: string, first: string, server: string, nonce: string) Proof {
+    wrong := (problem: string) => Proof { message: "", expected: "", problem }
+    combined := scramField(server, "r")
+    rounds := parseNumber(scramField(server, "i"))
+    salt := fromBase64(scramField(server, "s"))
+    if !startsWith(combined, nonce) || len(combined) <= len(nonce) || !salt.present() || !finite(rounds) || rounds < 4096 || rounds > 1000000 { return wrong("The server's answer while logging in was not valid") }
+    salted := pbkdf2Bytes(hash, utf8(secret), salt, rounds, hash == "sha1" ? 20 : (hash == "sha512" ? 64 : 32))
+    key := hmacBytes(hash, salted, utf8("Client Key"))
+    bare := "c=biws,r=" + combined
+    all := utf8(first + "," + server + "," + bare)
+    proof := both(key, hmacBytes(hash, digestBytes(hash, key), all))
+    return Proof { message: bare + ",p=" + proof.base64(), expected: hmacBytes(hash, hmacBytes(hash, salted, utf8("Server Key")), all).base64(), problem: "" }
+}
+
+func logIn(conn: TcpConn, s: Settings, hello: Json) string {
+    if s.user == "" { return "" }
+    wanted := toUpper(s.query.text("authmechanism"))
+    plain := wanted == "PLAIN"
+    source := s.query.text("authsource") != "" ? s.query.text("authsource") : (plain ? "$external" : (s.database != "" ? s.database : "admin"))
+    if plain {
+        if !s.secure { return "authMechanism=PLAIN sends the password as it is, so it needs tls=true" }
+        reply := command(conn, source, Json { saslStart: 1, mechanism: "PLAIN", payload: binary(utf8("\0" + s.user + "\0" + s.password)) })
+        return match reply { ClientReply.Err(message, _) => message, _ => "", }
+    }
+    var newer = wanted == "SCRAM-SHA-256"
+    if wanted == "" || wanted == "DEFAULT" { for m in hello.rows("saslSupportedMechs") { if m.asText() == "SCRAM-SHA-256" { newer = true } } }
+    hash := newer ? "sha256" : "sha1"
+    secret := newer ? s.password : bytesToHex(digestBytes("md5", utf8(s.user + ":mongo:" + s.password)))
+    nonce := randomBytes(24).base64()
+    first := "n=" + replace(replace(s.user, "=", "=3D"), ",", "=2C") + ",r=" + nonce
+    begun := command(conn, source, Json { saslStart: 1, mechanism: newer ? "SCRAM-SHA-256" : "SCRAM-SHA-1", payload: binary(utf8("n,," + first)), options: Json { skipEmptyExchange: true } })
+    if !replyOk(begun) { return match begun { ClientReply.Err(message, _) => message, _ => "", } }
+    proof := prove(hash, secret, first, payload(begun), nonce)
+    if proof.problem != "" { return proof.problem }
+    id := replyJson(begun).get("conversationId")
+    var reply = command(conn, source, Json { saslContinue: 1, conversationId: id, payload: binary(utf8(proof.message)) })
+    if !replyOk(reply) { return match reply { ClientReply.Err(message, _) => message, _ => "", } }
+    if !timingSafeEqual(scramField(payload(reply), "v"), proof.expected) { return "The server could not show that it knows the password" }
+    if !replyJson(reply).flag("done") { reply = command(conn, source, Json { saslContinue: 1, conversationId: id, payload: binary(utf8("")) }) }
+    return match reply { ClientReply.Err(message, _) => message, _ => "", }
+}
+
+struct Search {
+    primary: string
+    answered: bool
+}
+
+func explained(message: string, to: Endpoint) string {
+    if contains(message, "Timed out connecting") { return "Couldn't connect to MongoDB at " + to.host + ":" + to.port + " within 10s. For Atlas, add this server's address under Network Access; for a private network, configure an SSH tunnel for this account." }
+    return message
+}
+
+func onServer(host: string, s: Settings, ownComputer: bool, search: Search, run: async (conn: TcpConn) => ClientReply) ClientReply {
+    to := endpointOf("mongodb://" + host, ["mongodb"], 27017)
+    insecure := s.query.text("tlsinsecure") == "true" || s.query.text("tlsallowinvalidcertificates") == "true"
+    opts := Json { tls: s.secure, skipVerify: insecure, connectTimeoutMs: 10000, timeoutMs: 60000, ownComputer }
+    return onEndpoint("MongoDB host", to, opts, (message: string) => explained(message, to), (conn: TcpConn) => {
+        source := s.query.text("authsource") != "" ? s.query.text("authsource") : (s.database != "" ? s.database : "admin")
+        var ask = Json { hello: 1 }
+        if s.user != "" { ask = ask.set("saslSupportedMechs", source + "." + s.user) }
+        met := command(conn, "admin", ask)
+        if !replyOk(met) { return met }
+        hello := replyJson(met)
+        writes := hello.flag("isWritablePrimary") || hello.text("msg") == "isdbgrid"
+        if !writes && s.query.text("directconnection") != "true" {
+            search.primary = hello.text("primary")
+            return bad("None of the servers in the connection string takes writes, and the cluster has not chosen one that does")
+        }
+        search.answered = true
+        problem := logIn(conn, s, hello)
+        return problem != "" ? bad(problem) : run(conn)
+    })
+}
+
+func onMongo(url: string, ownComputer: bool, run: async (conn: TcpConn) => ClientReply) ClientReply {
+    s := settingsOf(url, recordsOf)
+    if s.problem != "" { return bad(s.problem) }
+    var queue: string[] = []
+    for h in s.hosts { queue.push(h) }
+    var last = bad("The connection string names no host")
+    var at = 0
+    for at < queue.length && at < 12 {
+        search := Search { primary: "", answered: false }
+        last = onServer(queue[at], s, ownComputer, search, run)
+        if search.answered { return last }
+        if search.primary != "" && !includes(queue, search.primary) { queue.push(search.primary) }
+        at = at + 1
+    }
+    return last
+}
+
+// Everything a cursor leads to, up to `limit`.
+func all(conn: TcpConn, database: string, first: Json, limit: number) ClientReply {
+    var reply = command(conn, database, first)
+    var out: Json[] = []
+    for replyOk(reply) {
+        cursor := replyJson(reply).get("cursor")
+        for doc in cursor.rows(out.length == 0 && cursor.get("firstBatch").present() ? "firstBatch" : "nextBatch") { if limit == 0 || out.length < limit { out.push(doc) } }
+        id := cursor.get("id")
+        if id.kind() == "number" && id.asNum() == 0 || !id.present() { return ClientReply.Ok(jsonValue(out)) }
+        number := id.kind() == "number" ? "" + id.asNum() : id.text("$numberLong")
+        name := cursor.text("ns")
+        collection := substring(name, indexOf(name, ".") + 1, len(name))
+        if limit > 0 && out.length >= limit {
+            _closed := command(conn, database, Json { killCursors: collection, cursors: [Json { "$numberLong": number }] })
+            return ClientReply.Ok(jsonValue(out))
+        }
+        reply = command(conn, database, Json { getMore: Json { "$numberLong": number }, collection })
+    }
+    return reply
+}
+
+func objectId() Json { return Json { "$oid": bytesToHex(concatBytes([bytesOf(reversed(little(floor(now() / 1000), 4))), randomBytes(8)])) } }
+
+func reversed(items: number[]) number[] {
+    var out: number[] = []
+    var i = items.length - 1
+    for i >= 0 {
+        out.push(items[i])
+        i = i - 1
+    }
+    return out
+}
+
+func operators(doc: Json) bool {
+    for key in doc.keys() { if !startsWith(key, "$") { return false } }
+    return doc.keys().length > 0
+}
+
+func changed(reply: ClientReply) ClientReply {
+    if !replyOk(reply) { return reply }
+    return ClientReply.Ok(Json { modifiedCount: replyJson(reply).num("nModified"), matchedCount: replyJson(reply).num("n") })
+}
+
+func perform(conn: TcpConn, name: string, args: Json[]) ClientReply {
+    word := (i: number) => args.length > i && args[i].present() ? (args[i].kind() == "string" ? args[i].asText() : args[i].encode()) : ""
+    database := word(0) != "" ? word(0) : "test"
+    collection := word(1)
+    // A command without arguments that end in a collection needs none.
+    if name == "listDatabases" { return command(conn, "admin", Json { listDatabases: 1 }) }
+    if name == "dbStats" { return command(conn, database, Json { dbStats: 1 }) }
+    if name == "serverVersion" {
+        reply := command(conn, database, Json { buildInfo: 1 })
+        return replyOk(reply) ? ClientReply.Ok(replyJson(reply).get("version")) : reply
+    }
+    if name == "listCollections" {
+        reply := all(conn, database, Json { listCollections: 1, nameOnly: true, authorizedCollections: true, cursor: Json {} }, 0)
+        if !replyOk(reply) { return reply }
+        var names: string[] = []
+        for c in replyJson(reply).list() { names.push(c.text("name")) }
+        return ClientReply.Ok(jsonValue(sorted(names, compareText)))
+    }
+    fine := ClientReply.Ok(Json { ok: true })
+    if name == "dropDatabase" {
+        reply := command(conn, database, Json { dropDatabase: 1 })
+        return replyOk(reply) ? fine : reply
+    }
+    if collection == "" { return bad(name + " requires a collection name") }
+    if name == "createCollection" || name == "dropCollection" {
+        reply := command(conn, database, name == "createCollection" ? Json { create: collection } : Json { drop: collection })
+        return replyOk(reply) ? fine : reply
+    }
+    if name == "collectionStats" { return statsOf(conn, database, collection) }
+
+    first := word(2) == "" ? Json {} : readJson(word(2))
+    if first.kind() != "object" { return bad("\"" + word(2) + "\" is not a JSON object") }
+    if name == "find" {
+        skip := max(0, floor(finite(parseNumber(word(3))) ? parseNumber(word(3)) : 0))
+        limit := floor(finite(parseNumber(word(4))) && word(4) != "" ? parseNumber(word(4)) : 50)
+        if limit < 1 { return bad("The limit must be at least 1") }
+        return all(conn, database, Json { find: collection, filter: first, skip, limit, batchSize: min(limit, FEW) }, limit)
+    }
+    if name == "countDocuments" {
+        reply := all(conn, database, Json { aggregate: collection, pipeline: [Json { "$match": first }, Json { "$group": Json { _id: 1, n: Json { "$sum": 1 } } }], cursor: Json {} }, 1)
+        if !replyOk(reply) { return reply }
+        found := replyJson(reply).list()
+        return ClientReply.Ok(jsonValue(found.length > 0 ? found[0].num("n") : 0))
+    }
+    if name == "insertOne" {
+        id := first.get("_id").present() ? first.get("_id") : objectId()
+        // The id goes first, as every driver writes it.
+        var doc = Json { _id: id }
+        for key in first.keys() { if key != "_id" { doc = doc.set(key, first.get(key)) } }
+        reply := command(conn, database, Json { insert: collection, documents: [doc] })
+        return replyOk(reply) ? ClientReply.Ok(Json { insertedId: id.kind() == "object" && id.text("$oid") != "" ? id.get("$oid") : id }) : reply
+    }
+    if name == "deleteOne" || name == "deleteMany" {
+        if word(2) == "" { return bad(name + " requires a filter") }
+        reply := command(conn, database, Json { delete: collection, deletes: [Json { q: first, limit: name == "deleteOne" ? 1 : 0 }] })
+        return replyOk(reply) ? ClientReply.Ok(Json { deletedCount: replyJson(reply).num("n") }) : reply
+    }
+    second := word(3) == "" ? Json {} : readJson(word(3))
+    if second.kind() != "object" { return bad("\"" + word(3) + "\" is not a JSON object") }
+    if name == "updateOne" {
+        if !operators(second) { return bad("Update document requires atomic operators") }
+        return changed(command(conn, database, Json { update: collection, updates: [Json { q: first, u: second, multi: false }] }))
+    }
+    if second.keys().length > 0 && startsWith(second.keys()[0], "$") { return bad("Replacement document must not contain atomic operators") }
+    return changed(command(conn, database, Json { update: collection, updates: [Json { q: first, u: second, multi: false }] }))
+}
+
+func statsOf(conn: TcpConn, database: string, collection: string) ClientReply {
+    reply := command(conn, database, Json { collStats: collection })
+    if replyOk(reply) {
+        s := replyJson(reply)
+        return ClientReply.Ok(Json { count: s.num("count"), size: s.num("size"), avgObjSize: s.num("avgObjSize"), storageSize: s.num("storageSize"), nindexes: s.num("nindexes"), totalIndexSize: s.num("totalIndexSize") })
+    }
+    // Shared clusters and limited users may not ask that, but may count.
+    counted := command(conn, database, Json { count: collection })
+    if !replyOk(counted) { return counted }
+    indexes := all(conn, database, Json { listIndexes: collection, cursor: Json {} }, 0)
+    return ClientReply.Ok(Json { count: replyJson(counted).num("n"), size: 0, avgObjSize: 0, storageSize: 0, nindexes: replyOk(indexes) ? replyJson(indexes).list().length : 0, totalIndexSize: 0 })
+}
+
+const NAMES = ["listDatabases", "listCollections", "createCollection", "dbStats", "serverVersion", "collectionStats", "find", "countDocuments", "insertOne", "updateOne", "deleteOne", "deleteMany", "dropCollection", "replaceOne", "dropDatabase"]
+
+// The first of `args` names the command, and the next its database.
+export func mongoCommand(url: string, args: Json[]) ClientReply { return mongoFrom(url, args, false) }
+
+// From a server, or from somebody's own computer.
+export func mongoFrom(url: string, args: Json[], ownComputer: bool) ClientReply {
+    name := args.length > 0 ? args[0].asText() : ""
+    if !includes(NAMES, name) { return bad("MongoDB driver: unknown command \"" + name + "\"") }
+    var rest: Json[] = []
+    for i, arg := range args { if i > 0 { rest.push(arg) } }
+    return onMongo(url, ownComputer, (conn: TcpConn) => perform(conn, name, rest))
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func nowhere(_name: string) Json { return Json { problem: "not found" } }
+
+    [test]
+    func a_connection_string_lists_its_servers() {
+        s := settingsOf("mongodb://us%40er:p%3Ass@a.example.com,b.example.com:27018/app?replicaSet=rs0&authSource=admin&TLS=true", nowhere)
+        assertEq(s.problem, "")
+        assertEq(join(s.hosts, " ") + " " + s.user + " " + s.password + " " + s.database, "a.example.com b.example.com:27018 us@er p:ss app")
+        assert(s.secure)
+        assert(!settingsOf("mongodb://a.example.com", nowhere).secure)
+        for refused in ["mongodb://h/?tlsCAFile=/etc/passwd", "mongodb://h/?authMechanism=mongodb-aws", "mongodb://h/?authMechanism=GSSAPI", "http://h", "mongodb://", "mongodb+srv://a.b.c:1/", "mongodb+srv://a.b.c/"] { assert(settingsOf(refused, nowhere).problem != "") }
+    }
+
+    [test]
+    func a_service_record_stays_in_its_domain() {
+        found := (name: string) => Json { servers: [Json { name: "s0." + stripPrefix(name, "db."), port: 27017 }], text: "authSource=admin&replicaSet=x&ssl=false", problem: "" }
+        s := settingsOf("mongodb+srv://u:p@db.abc.example.net/", found)
+        assertEq(s.problem + s.hosts[0] + s.query.text("authsource") + s.query.text("replicaset"), "s0.abc.example.net:27017adminx")
+        assert(s.secure)
+        assert(settingsOf("mongodb+srv://db.abc.example.net/", (_n: string) => Json { servers: [Json { name: "evil.test", port: 1 }], problem: "" }).problem != "")
+    }
+
+    // The exchange in RFC 7677.
+    [test]
+    func the_password_is_proven_and_not_sent() {
+        server := "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+        p := prove("sha256", "pencil", "n=user,r=rOprNGfwEbeRWgbNEkqO", server, "rOprNGfwEbeRWgbNEkqO")
+        assertEq(p.message, "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+        assertEq(p.expected, "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+        assert(prove("sha256", "x", "n=user,r=abc", server, "abc").problem != "")
+    }
+}

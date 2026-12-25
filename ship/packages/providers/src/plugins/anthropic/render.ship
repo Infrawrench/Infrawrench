@@ -1,0 +1,732 @@
+import { jsonValue, readJson } from "std/json"
+import { split, trim, substring, len, lastIndexOf } from "std/str"
+import { numberText } from "std/intl"
+import { includes } from "std/collections"
+import { formatBytes } from "@infrawrench/ship-plugin-base"
+import {
+    toNum,
+    workspaceRoleLabel,
+    rateLimitGroupLabel,
+    limiterLabel
+} from "./mappers"
+
+func fmtInt(n: number) string {
+    return numberText(n, "en-US", "", -1, -1)
+}
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func batchStatus(processingStatus: string) string {
+    if processingStatus == "ended" { return "healthy" }
+    if processingStatus == "canceling" { return "degraded" }
+    if processingStatus == "in_progress" { return "provisioning" }
+    return "unknown"
+}
+
+func datePrefix(s: string) string {
+    return len(s) >= 10 ? substring(s, 0, 10) : s
+}
+
+func workspaceRateLimitSections(raw: string) Json[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() != "array" { return [] }
+    var items: Json[] = []
+    for entry in parsed.list() {
+        if entry.kind() != "object" { continue }
+        groupObj := entry.get("group").kind() == "object" ? entry.get("group") : Json {}
+        groupType := groupObj.text("type") != "" ? groupObj.text("type") : entry.text("group_type")
+        fallback := rateLimitGroupLabel(groupType)
+        group := groupObj.text("display_name") != ""
+            ? groupObj.text("display_name")
+            : (fallback != "" ? fallback : groupType)
+        for l in entry.rows("limits") {
+            src := l.get("source")
+            isOverride := src.kind() == "object" && src.text("type") == "workspace"
+            valStr := fmtInt(toNum(l.get("value")))
+            var displayVal = valStr + " (inherited)"
+            if isOverride {
+                orgLim := l.get("org_limit")
+                orgStr := !orgLim.present() || orgLim.kind() == "null" ? "unlimited" : fmtInt(toNum(orgLim))
+                displayVal = valStr + " (override; org " + orgStr + ")"
+            }
+            items.push(Json {
+                key: group + " · " + limiterLabel(l.text("type")),
+                value: displayVal
+            })
+        }
+    }
+    var children: Json[] = []
+    if items.length > 0 {
+        children.push(Json { kind: "key-value-list", items })
+    } else {
+        children.push(Json { kind: "text", variant: "muted", content: "No rate limits reported." })
+    }
+    children.push(Json {
+        kind: "text",
+        variant: "muted",
+        content: "Overrides are set on the workspace's Rate limits tab in the Claude Console; the API can read them but not change them."
+    })
+    return [Json { kind: "section", title: "Rate Limits", children }]
+}
+
+func renderModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    capItems := [
+        Json { key: "Image input (vision)", value: fields.flag("vision") ? "Yes" : "No" },
+        Json { key: "PDF input", value: fields.flag("pdfInput") ? "Yes" : "No" },
+        Json { key: "Batch API", value: fields.flag("batch") ? "Yes" : "No" },
+        Json { key: "Citations", value: fields.flag("citations") ? "Yes" : "No" },
+        Json { key: "Code execution", value: fields.flag("codeExecution") ? "Yes" : "No" },
+        Json { key: "Structured outputs", value: fields.flag("structuredOutputs") ? "Yes" : "No" },
+        Json { key: "Extended thinking", value: fields.flag("thinking") ? "Yes" : "No" },
+        Json { key: "Context management", value: fields.flag("contextManagement") ? "Yes" : "No" }
+    ]
+    var capChildren: Json[] = [Json { kind: "key-value-list", items: capItems }]
+    if fields.text("thinkingTypes") != "" {
+        capChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Thinking modes: " + fields.text("thinkingTypes")
+        })
+    }
+    if fields.text("effortLevels") != "" {
+        capChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Effort levels: " + fields.text("effortLevels")
+        })
+    }
+    released := fields.text("releasedAt")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: fields.text("modelId"),
+        status: Json { kind: "status-dot", status: "healthy", label: "Available" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Model",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Model ID", value: fields.text("modelId"), copyable: true },
+                            Json { key: "Display Name", value: fields.text("displayName") },
+                            Json { key: "Released", value: released != "" ? released : "—" },
+                            Json { key: "Context Window", value: fmtInt(toNum(fields.get("maxInputTokens"))) + " tokens" },
+                            Json { key: "Max Output", value: fmtInt(toNum(fields.get("maxTokens"))) + " tokens" }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Capabilities",
+                children: capChildren
+            }
+        ],
+        headerActions: [refreshAction()],
+        metricsCapability: Json { defaultTimeRangeMs: 604800000 }
+    }
+}
+
+func renderBatchDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("processingStatus")
+    resultsUrl := fields.text("resultsUrl")
+    batchId := fields.text("batchId") != "" ? fields.text("batchId") : resource.text("externalId")
+
+    var batchItems: Json[] = [
+        Json { key: "Batch ID", value: batchId, copyable: true },
+        Json { key: "Status", value: status },
+        Json { key: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" },
+        Json { key: "Ended", value: fields.text("endedAt") != "" ? fields.text("endedAt") : "—" },
+        Json { key: "Expires", value: fields.text("expiresAt") != "" ? fields.text("expiresAt") : "—" }
+    ]
+    if fields.text("cancelInitiatedAt") != "" {
+        batchItems.push(Json { key: "Cancellation Started", value: fields.text("cancelInitiatedAt") })
+    }
+    if fields.text("archivedAt") != "" {
+        batchItems.push(Json { key: "Archived", value: fields.text("archivedAt") })
+    }
+
+    var resultChildren: Json[] = []
+    if resultsUrl != "" {
+        resultChildren.push(Json { kind: "link", label: "Download results (.jsonl)", url: resultsUrl })
+        resultChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Results are JSON Lines, one object per line, in arbitrary order. Match each line to its request by custom_id."
+        })
+    } else {
+        resultChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "No results yet. results_url is only populated once every request in the batch has succeeded, errored, been canceled, or expired."
+        })
+    }
+
+    var headerActions: Json[] = [refreshAction()]
+    if status == "in_progress" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Cancel batch",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "cancel-batch",
+                confirmMessage: "Cancel this batch? Requests already in flight may still complete and be billed.",
+                successMessage: "Cancellation initiated."
+            }
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Message Batch · " + status,
+        status: Json { kind: "status-dot", status: batchStatus(status), label: status },
+        sections: [
+            Json { kind: "section", title: "Batch", children: [Json { kind: "key-value-list", items: batchItems }] },
+            Json {
+                kind: "section",
+                title: "Requests",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Processing", value: "" + toNum(fields.get("processing")) },
+                            Json { key: "Succeeded", value: "" + toNum(fields.get("succeeded")) },
+                            Json { key: "Errored", value: "" + toNum(fields.get("errored")) },
+                            Json { key: "Canceled", value: "" + toNum(fields.get("canceled")) },
+                            Json { key: "Expired", value: "" + toNum(fields.get("expired")) },
+                            Json { key: "Total", value: "" + toNum(fields.get("totalRequests")) }
+                        ]
+                    }
+                ]
+            },
+            Json { kind: "section", title: "Results", children: resultChildren }
+        ],
+        headerActions
+    }
+}
+
+func renderFileDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    mime := fields.text("mimeType")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: mime != "" ? mime : "File",
+        status: Json { kind: "status-dot", status: "healthy", label: "Stored" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "File",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "File ID", value: resource.text("externalId"), copyable: true },
+                            Json { key: "Filename", value: fields.text("filename") },
+                            Json { key: "MIME Type", value: mime != "" ? mime : "—" },
+                            Json { key: "Size", value: formatBytes(toNum(fields.get("sizeBytes"))) },
+                            Json { key: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" },
+                            Json { key: "Expires", value: fields.text("expiresAt") != "" ? fields.text("expiresAt") : "never" },
+                            Json { key: "Downloadable", value: fields.flag("downloadable") ? "Yes" : "No" }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Files are scoped to the workspace that owns the API key. Reference this file from a message content block by its file_id."
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderWorkspaceDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    archived := fields.text("archivedAt") != ""
+
+    var headerActions: Json[] = [refreshAction()]
+    if !archived {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Archive workspace…",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "archive-workspace",
+                confirmMessage: "Archive this workspace? This immediately revokes EVERY API key scoped to it and cannot be undone. Historical usage and cost data is kept.",
+                successMessage: "Workspace archived. Its API keys have been revoked."
+            }
+        })
+    }
+
+    var wsItems: Json[] = [
+        Json { key: "Workspace ID", value: resource.text("externalId"), copyable: true },
+        Json { key: "Name", value: fields.text("name") },
+        Json { key: "Display Color", value: fields.text("displayColor") != "" ? fields.text("displayColor") : "—" },
+        Json { key: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" }
+    ]
+    if archived {
+        wsItems.push(Json { key: "Archived", value: fields.text("archivedAt") })
+    }
+    if fields.text("tags") != "" {
+        wsItems.push(Json { key: "Tags", value: fields.text("tags") })
+    }
+
+    var resItems: Json[] = [
+        Json { key: "Workspace Geo", value: fields.text("workspaceGeo") != "" ? fields.text("workspaceGeo") : "—" },
+        Json { key: "Default Inference Geo", value: fields.text("defaultInferenceGeo") != "" ? fields.text("defaultInferenceGeo") : "—" },
+        Json { key: "Allowed Inference Geos", value: fields.text("allowedInferenceGeos") != "" ? fields.text("allowedInferenceGeos") : "—" }
+    ]
+    if fields.text("externalKeyId") != "" {
+        resItems.push(Json { key: "CMEK Key", value: fields.text("externalKeyId") })
+    }
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Workspace", children: [Json { kind: "key-value-list", items: wsItems }] },
+        Json {
+            kind: "section",
+            title: "Data Residency",
+            children: [
+                Json { kind: "key-value-list", items: resItems },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Workspace geo cannot change after creation. Archiving is irreversible and revokes every API key in the workspace."
+                }
+            ]
+        }
+    ]
+    rawLimits := outputs.kind() == "object" ? outputs.text("__rateLimits__") : ""
+    for extraSec in workspaceRateLimitSections(rawLimits) {
+        sections.push(extraSec)
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: archived ? "Workspace · archived" : "Workspace",
+        status: Json {
+            kind: "status-dot",
+            status: archived ? "degraded" : "healthy",
+            label: archived ? "Archived" : "Active"
+        },
+        sections,
+        headerActions,
+        metricsCapability: Json { defaultTimeRangeMs: 604800000 }
+    }
+}
+
+func renderUserDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    role := fields.text("role")
+    consoleOnly := includes(["admin", "owner", "primary_owner", "membership_admin"], role)
+    var children: Json[] = [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "User ID", value: resource.text("externalId"), copyable: true },
+                Json { key: "Name", value: fields.text("name") != "" ? fields.text("name") : "—" },
+                Json { key: "Email", value: fields.text("email"), copyable: true },
+                Json { key: "Role", value: role },
+                Json { key: "Joined", value: fields.text("addedAt") != "" ? fields.text("addedAt") : "—" }
+            ]
+        }
+    ]
+    if consoleOnly {
+        children.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Admins and owners cannot be changed or removed through the API. Change their role in the Claude Console first."
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: fields.text("email"),
+        status: Json { kind: "status-dot", status: "healthy", label: role != "" ? role : "member" },
+        sections: [Json { kind: "section", title: "Member", children }],
+        headerActions: [refreshAction()],
+        metricsCapability: Json { defaultTimeRangeMs: 604800000 },
+        logs: Json { defaultTailLines: 100 }
+    }
+}
+
+func renderInviteDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    st := status == "pending" ? "provisioning" : (status == "accepted" ? "healthy" : "degraded")
+    var items: Json[] = [
+        Json { key: "Invite ID", value: resource.text("externalId"), copyable: true },
+        Json { key: "Email", value: fields.text("email"), copyable: true },
+        Json { key: "Role", value: fields.text("role") },
+        Json { key: "Status", value: status },
+        Json { key: "Invited", value: fields.text("invitedAt") != "" ? fields.text("invitedAt") : "—" },
+        Json { key: "Expires", value: fields.text("expiresAt") != "" ? fields.text("expiresAt") : "—" }
+    ]
+    if fields.text("acceptedAt") != "" {
+        items.push(Json { key: "Accepted", value: fields.text("acceptedAt") })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Invite · " + status,
+        status: Json { kind: "status-dot", status: st, label: status },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Invite",
+                children: [
+                    Json { kind: "key-value-list", items },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Invites expire 21 days after creation and the expiry cannot be changed. Deleting an invite frees the seat it consumed."
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderApiKeyDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    var headerActions: Json[] = [refreshAction()]
+    if status == "active" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Deactivate key",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "deactivate-key",
+                confirmMessage: "Deactivate this API key? Anything using it stops working immediately. You can reactivate it later.",
+                successMessage: "Key deactivated."
+            }
+        })
+    } else if status == "inactive" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Reactivate key",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "activate-key",
+                successMessage: "Key reactivated."
+            }
+        })
+    }
+
+    var items: Json[] = [
+        Json { key: "Key ID", value: resource.text("externalId"), copyable: true },
+        Json { key: "Name", value: fields.text("name") },
+        Json { key: "Status", value: status },
+        Json { key: "Hint", value: fields.text("partialKeyHint") != "" ? fields.text("partialKeyHint") : "—" },
+        Json { key: "Workspace", value: fields.text("workspaceId") },
+        Json { key: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" },
+        Json { key: "Expires", value: fields.text("expiresAt") != "" ? fields.text("expiresAt") : "never" }
+    ]
+    if fields.text("scopeType") != "" {
+        items.push(Json { key: "Scope", value: fields.text("scopeType") })
+    }
+    pType := fields.text("principalType")
+    if pType != "" {
+        pLabel := pType == "service_account_actor"
+            ? "Service account"
+            : (pType == "user_actor" ? "User" : pType)
+        items.push(Json { key: "Acts As", value: trim(pLabel + " " + fields.text("principalId")) })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "API Key · " + status,
+        status: Json {
+            kind: "status-dot",
+            status: status == "active" ? "healthy" : "degraded",
+            label: status
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Key",
+                children: [
+                    Json { kind: "key-value-list", items },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "New API keys can only be created in the Claude Console. Revoking sets the key to inactive."
+                    }
+                ]
+            }
+        ],
+        headerActions,
+        metricsCapability: Json { defaultTimeRangeMs: 604800000 }
+    }
+}
+
+func renderWorkspaceMemberDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    role := fields.text("workspaceRole")
+    wsLabel := fields.text("workspaceName") != "" ? fields.text("workspaceName") : fields.text("workspaceId")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Workspace Member · " + wsLabel,
+        status: Json { kind: "status-dot", status: "healthy", label: workspaceRoleLabel(role) },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Membership",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Email", value: fields.text("email") != "" ? fields.text("email") : "—", copyable: true },
+                            Json { key: "Name", value: fields.text("name") != "" ? fields.text("name") : "—" },
+                            Json { key: "User ID", value: fields.text("userId"), copyable: true },
+                            Json { key: "Workspace", value: wsLabel },
+                            Json { key: "Workspace ID", value: fields.text("workspaceId"), copyable: true },
+                            Json { key: "Workspace Role", value: workspaceRoleLabel(role) }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Workspace roles are separate from the organization role. Organization admins have admin access to every workspace whatever their workspace role says."
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderRateLimitDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var limitItems: Json[] = []
+    rawLimits := fields.text("limits")
+    if rawLimits != "" {
+        for entry in split(rawLimits, "; ") {
+            if entry == "" { continue }
+            idx := lastIndexOf(entry, ": ")
+            if idx >= 0 {
+                limitItems.push(Json {
+                    key: substring(entry, 0, idx),
+                    value: substring(entry, idx + 2, len(entry))
+                })
+            }
+        }
+    }
+    if limitItems.length == 0 {
+        limitItems.push(Json { key: "Limits", value: "None" })
+    }
+    var groupItems: Json[] = [
+        Json { key: "Group", value: fields.text("groupName") },
+        Json { key: "Group ID", value: fields.text("groupId") != "" ? fields.text("groupId") : "—", copyable: true }
+    ]
+    if fields.text("models") != "" {
+        groupItems.push(Json { key: "Models", value: fields.text("models") })
+    }
+    groupType := fields.text("groupType")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Rate Limit · " + groupType,
+        status: Json { kind: "status-dot", status: "info", label: groupType },
+        sections: [
+            Json { kind: "section", title: "Limits", children: [Json { kind: "key-value-list", items: limitItems }] },
+            Json {
+                kind: "section",
+                title: "Group",
+                children: [
+                    Json { kind: "key-value-list", items: groupItems },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Organization limits come from your usage tier and are read-only over the API. Workspace overrides are set in the Claude Console and show on each workspace's page."
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderSkillDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    source := fields.text("source")
+    rawVersions := outputs.kind() == "object" ? outputs.text("__versions__") : ""
+    parsedVersions := rawVersions != "" ? readJson(rawVersions) : jsonValue([])
+    var versions: Json[] = []
+    if parsedVersions.kind() == "array" {
+        versions = parsedVersions.list()
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Skill",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Skill ID", value: resource.text("externalId"), copyable: true },
+                        Json { key: "Display Name", value: fields.text("displayName") },
+                        Json { key: "Source", value: source != "" ? source : "—" },
+                        Json { key: "Latest Version", value: fields.text("latestVersionId") != "" ? fields.text("latestVersionId") : "—", copyable: true },
+                        Json { key: "Created", value: fields.text("createdAt") != "" ? fields.text("createdAt") : "—" },
+                        Json { key: "Updated", value: fields.text("updatedAt") != "" ? fields.text("updatedAt") : "—" }
+                    ]
+                },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: source == "custom"
+                        ? "Custom Skills are shared with every API key in the workspace. Deleting this Skill removes all of its versions."
+                        : "Anthropic-published Skills are read-only."
+                }
+            ]
+        }
+    ]
+    if versions.length > 0 {
+        var verItems: Json[] = []
+        for v in versions {
+            desc := v.text("description") != "" ? v.text("description") : (v.text("name") != "" ? v.text("name") : "—")
+            verItems.push(Json {
+                key: datePrefix(v.text("created_at")) + " · " + v.text("id"),
+                value: desc
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Versions",
+            children: [Json { kind: "key-value-list", items: verItems }]
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Skill · " + source,
+        status: Json { kind: "status-dot", status: "healthy", label: source },
+        sections,
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderAnthropicDetail(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "model" { return renderModelDetail(resource) }
+    if typeId == "message-batch" { return renderBatchDetail(resource) }
+    if typeId == "file" { return renderFileDetail(resource) }
+    if typeId == "workspace" { return renderWorkspaceDetail(resource) }
+    if typeId == "organization-user" { return renderUserDetail(resource) }
+    if typeId == "invite" { return renderInviteDetail(resource) }
+    if typeId == "api-key" { return renderApiKeyDetail(resource) }
+    if typeId == "workspace-member" { return renderWorkspaceMemberDetail(resource) }
+    if typeId == "rate-limit" { return renderRateLimitDetail(resource) }
+    if typeId == "skill" { return renderSkillDetail(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: typeId,
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [Json { kind: "section", title: "Details", children: [] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderAnthropicSidebar(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    id := resource.text("id")
+    label := resource.text("displayName")
+
+    if typeId == "model" {
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: "healthy", label: fields.flag("vision") ? "vision" : "text" }
+        }
+    }
+    if typeId == "message-batch" {
+        status := fields.text("processingStatus")
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: batchStatus(status), label: status }
+        }
+    }
+    if typeId == "file" {
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: "healthy", label: formatBytes(toNum(fields.get("sizeBytes"))) }
+        }
+    }
+    if typeId == "workspace" {
+        archived := fields.text("archivedAt") != ""
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: archived ? "degraded" : "healthy", label: archived ? "archived" : "active" }
+        }
+    }
+    if typeId == "organization-user" {
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: "healthy", label: fields.text("role") }
+        }
+    }
+    if typeId == "invite" {
+        status := fields.text("status")
+        st := status == "pending" ? "provisioning" : (status == "accepted" ? "healthy" : "degraded")
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: st, label: status }
+        }
+    }
+    if typeId == "api-key" {
+        status := fields.text("status")
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: status == "active" ? "healthy" : "degraded", label: status }
+        }
+    }
+    if typeId == "workspace-member" {
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: "healthy", label: workspaceRoleLabel(fields.text("workspaceRole")) }
+        }
+    }
+    if typeId == "rate-limit" {
+        rpm := toNum(fields.get("requestsPerMinute"))
+        return Json {
+            id,
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: "info",
+                label: rpm > 0 ? fmtInt(rpm) + " RPM" : fields.text("groupType")
+            }
+        }
+    }
+    if typeId == "skill" {
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: "healthy", label: fields.text("source") }
+        }
+    }
+    return Json { id, label }
+}

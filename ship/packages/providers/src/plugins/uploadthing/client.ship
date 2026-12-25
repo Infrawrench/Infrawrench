@@ -1,0 +1,1262 @@
+import { jsonValue, readJson } from "std/json"
+import { Bytes, fromBase64, utf8, concatBytes } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { trim, split, join, replace, startsWith, endsWith, indexOf, substring, len, toLower } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { round, floor, ceil, min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { resolveUrl, decodeUrlComponent } from "std/url"
+import { dict, includes, slice } from "std/collections"
+import { formatBytes, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func apiBase() string { return "https://api.uploadthing.com" }
+func filePageSize() number { return 500 }
+func maxFilePages() number { return 2000 }
+func fileListingReuseMs() number { return 30000 }
+func metricsWindowMs() number { return 2592000000 }
+func metricsBuckets() number { return 60 }
+func deleteBatchSize() number { return 250 }
+func maxUrlUploadBytes() number { return 268435456 }
+func maxDownloadRedirects() number { return 5 }
+
+func padBase64(input: string) string {
+    var cleaned = replace(input, "\r", "")
+    cleaned = replace(cleaned, "\n", "")
+    cleaned = replace(cleaned, " ", "")
+    cleaned = replace(cleaned, "\t", "")
+    rem := len(cleaned) % 4
+    if rem == 2 { return cleaned + "==" }
+    if rem == 3 { return cleaned + "=" }
+    return cleaned
+}
+
+export func decodeApiKey(raw: string) Json {
+    value := trim(raw)
+    if value == "" { return Json { apiKey: "" } }
+    if startsWith(value, "sk_") { return Json { apiKey: value } }
+    decodedBytes := fromBase64(padBase64(value))
+    if decodedBytes.present() {
+        decoded := readJson(decodedBytes.text())
+        if decoded.kind() == "object" {
+            key := decoded.get("apiKey")
+            if key.kind() == "string" && key.asText() != "" {
+                var out = Json { apiKey: key.asText() }
+                regions := decoded.rows("regions")
+                if regions.length > 0 && regions[0].kind() == "string" && regions[0].asText() != "" {
+                    out = out.set("region", jsonValue(regions[0].asText()))
+                }
+                return out
+            }
+        }
+    }
+    return Json { apiKey: value }
+}
+
+export func encodeStorageToken(apiKey: string, caCert: string) string {
+    return caCert != "" ? Json { apiKey, caCert }.encode() : apiKey
+}
+
+export func decodeStorageToken(token: string) Json {
+    if !startsWith(token, "{") { return Json { apiKey: token } }
+    parsed := readJson(token)
+    if parsed.kind() == "object" && parsed.get("apiKey").kind() == "string" && parsed.get("caCert").kind() == "string" {
+        return Json { apiKey: parsed.text("apiKey"), caCert: parsed.text("caCert") }
+    }
+    return Json { apiKey: token }
+}
+
+func appUrl(appId: string) string {
+    return "https://" + appId + ".ufs.sh"
+}
+
+func fileUrl(appId: string, key: string) string {
+    return appUrl(appId) + "/f/" + key
+}
+
+func extractExternalId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return "" }
+    return join(slice(parts, 2, parts.length), ":")
+}
+
+func fileStatusInfo(status: string) Json {
+    if status == "Uploaded" { return Json { status: "healthy", label: "Uploaded" } }
+    if status == "Uploading" { return Json { status: "provisioning", label: "Uploading" } }
+    if status == "Failed" { return Json { status: "error", label: "Failed" } }
+    if status == "Deletion Pending" { return Json { status: "degraded", label: "Deletion pending" } }
+    return Json { status: "unknown", label: status != "" ? status : "Unknown" }
+}
+
+func isoFromEpochMs(ms: number) string {
+    if !finite(ms) || ms <= 0 { return "" }
+    return isoFromMillis(ms)
+}
+
+func quotaPercent(used: number, limit: number) Json {
+    if !finite(limit) || limit <= 0 { return jsonValue(null) }
+    pct := round((used / limit) * 100)
+    return jsonValue(min(100, pct))
+}
+
+func parseHexInt(hexStr: string) number {
+    lower := toLower(hexStr)
+    var total = 0
+    for ch in split(lower, "") {
+        var digit = 0
+        if ch == "0" { digit = 0 }
+        else if ch == "1" { digit = 1 }
+        else if ch == "2" { digit = 2 }
+        else if ch == "3" { digit = 3 }
+        else if ch == "4" { digit = 4 }
+        else if ch == "5" { digit = 5 }
+        else if ch == "6" { digit = 6 }
+        else if ch == "7" { digit = 7 }
+        else if ch == "8" { digit = 8 }
+        else if ch == "9" { digit = 9 }
+        else if ch == "a" { digit = 10 }
+        else if ch == "b" { digit = 11 }
+        else if ch == "c" { digit = 12 }
+        else if ch == "d" { digit = 13 }
+        else if ch == "e" { digit = 14 }
+        else if ch == "f" { digit = 15 }
+        total = total * 16 + digit
+    }
+    return total
+}
+
+export func assertFetchableUrl(raw: string) string {
+    parsed := resolveUrl(raw, "")
+    if !parsed.present() || parsed.kind() != "object" {
+        return "\"" + raw + "\" is not a valid URL."
+    }
+    scheme := parsed.text("scheme")
+    if scheme != "http" && scheme != "https" {
+        return "Only http and https URLs can be uploaded from (got \"" + scheme + ":\")."
+    }
+    rawHost := parsed.text("hostname")
+    var host = toLower(rawHost)
+    if startsWith(host, "[") && endsWith(host, "]") {
+        host = substring(host, 1, len(host) - 1)
+    }
+    mapped := findMatches("^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$", "i", host).list()
+    if mapped.length > 0 && mapped[0].list().length >= 3 {
+        parts := mapped[0].list()
+        hi := parseHexInt(parts[1].asText())
+        lo := parseHexInt(parts[2].asText())
+        b0 := floor(hi / 256)
+        b1 := hi % 256
+        b2 := floor(lo / 256)
+        b3 := lo % 256
+        host = "" + b0 + "." + b1 + "." + b2 + "." + b3
+    } else if startsWith(host, "::ffff:") {
+        host = substring(host, 7, len(host))
+    }
+    blocked := host == "localhost" ||
+        endsWith(host, ".localhost") ||
+        host == "::1" ||
+        host == "::" ||
+        host == "0.0.0.0" ||
+        testPattern("^127\\.", "", host) ||
+        testPattern("^0\\.", "", host) ||
+        testPattern("^10\\.", "", host) ||
+        testPattern("^192\\.168\\.", "", host) ||
+        testPattern("^172\\.(1[6-9]|2[0-9]|3[01])\\.", "", host) ||
+        testPattern("^169\\.254\\.", "", host) ||
+        testPattern("^fe80:", "i", host) ||
+        testPattern("^f[cd][0-9a-f]{2}:", "i", host)
+    if blocked {
+        return "Refusing to upload from \"" + rawHost + "\": private and loopback addresses are not reachable sources."
+    }
+    return ""
+}
+
+func fileNameFromUrl(raw: string) string {
+    parsed := resolveUrl(raw, "")
+    if parsed.present() && parsed.kind() == "object" {
+        path := parsed.text("path")
+        var last = ""
+        for seg in split(path, "/") {
+            if seg != "" { last = seg }
+        }
+        if last != "" {
+            decoded := decodeUrlComponent(last)
+            return decoded != "" ? decoded : last
+        }
+    }
+    return "upload"
+}
+
+func sanitizeHeaderValue(value: string) string {
+    var out = replace(value, "\"", "")
+    out = replace(out, "\r", "")
+    out = replace(out, "\n", "")
+    return out
+}
+
+func stripLeadingSlashes(value: string) string {
+    var out = value
+    for startsWith(out, "/") {
+        out = substring(out, 1, len(out))
+    }
+    return out
+}
+
+func normalizeQuotaUsage(readings: Json[]) Json[] {
+    var out: Json[] = []
+    var seen: string[] = []
+    for reading in readings {
+        id := reading.text("id")
+        limit := reading.num("limit")
+        used := reading.num("used")
+        if id == "" || !finite(limit) || limit <= 0 { continue }
+        if !finite(used) { continue }
+        if includes(seen, id) { continue }
+        seen.push(id)
+        out.push(reading.set("used", jsonValue(max(0, used))))
+    }
+    return out
+}
+
+func downloadFromUrl(sourceUrl: string) Json {
+    var current = sourceUrl
+    var hop = 0
+    for hop <= maxDownloadRedirects() {
+        errMsg := assertFetchableUrl(current)
+        if errMsg != "" { return Json { ok: false, error: errMsg } }
+        res2 := fetchOnce(Json {
+            url: current,
+            method: "GET",
+            headers: Json {},
+            maxBytes: 67108864,
+            timeoutMs: 60000
+        })
+        if !res2.present() {
+            return Json { ok: false, error: "Could not download " + sourceUrl + ": network error" }
+        }
+        status := res2.num("status")
+        headersObj := res2.get("headers")
+        if status >= 300 && status < 400 {
+            location := headersObj.text("location")
+            if location == "" {
+                return Json { ok: false, error: "Could not download " + sourceUrl + ": redirect " + status + " with no Location" }
+            }
+            nextUrl := resolveUrl(location, current)
+            if !nextUrl.present() || nextUrl.text("href") == "" {
+                return Json { ok: false, error: "Could not download " + sourceUrl + ": invalid redirect Location" }
+            }
+            current = nextUrl.text("href")
+            hop = hop + 1
+            continue
+        }
+        if status < 200 || status >= 300 {
+            return Json { ok: false, error: "Could not download " + sourceUrl + ": HTTP " + status }
+        }
+        clVal := headersObj.text("content-length")
+        if clVal != "" {
+            declared := parseNumber(clVal)
+            if finite(declared) && declared > maxUrlUploadBytes() {
+                return Json {
+                    ok: false,
+                    error: "That file is " + formatBytes(declared) + "; uploads from a URL are capped at " + formatBytes(maxUrlUploadBytes()) + "."
+                }
+            }
+        }
+        ctVal := headersObj.text("content-type")
+        bodyBytes := fromBase64(res2.text("bodyBase64"))
+        if !bodyBytes.present() {
+            return Json { ok: false, error: "Could not read response body from " + sourceUrl }
+        }
+        if bodyBytes.size() > maxUrlUploadBytes() {
+            return Json {
+                ok: false,
+                error: "That file exceeds the " + formatBytes(maxUrlUploadBytes()) + " cap for uploads from a URL."
+            }
+        }
+        return Json {
+            ok: true,
+            contentType: ctVal,
+            size: bodyBytes.size(),
+            bodyBase64: bodyBytes.base64()
+        }
+    }
+    return Json { ok: false, error: "Could not download " + sourceUrl + ": more than " + maxDownloadRedirects() + " redirects" }
+}
+
+func renderAppDetail(resource: Json) Json {
+    f := resource.get("fields")
+    var appId = f.text("appId")
+    if appId == "" { appId = resource.text("externalId") }
+    filesUploaded := f.num("filesUploaded")
+    appUsed := f.num("appTotalBytes")
+    quotaUsed := f.get("totalBytes").kind() == "number" ? f.num("totalBytes") : appUsed
+    limit := f.num("limitBytes")
+    pctVal := quotaPercent(quotaUsed, limit)
+    hasPct := pctVal.kind() == "number"
+    pct := hasPct ? pctVal.asNum() : 0
+    overrides := f.flag("allowAclOverride")
+    defaultAcl := f.text("defaultAcl")
+
+    var storageItems: Json[] = [
+        Json { key: "Files uploaded", value: "" + filesUploaded },
+        Json { key: "Storage used by this app", value: formatBytes(appUsed) }
+    ]
+    if quotaUsed != appUsed {
+        storageItems.push(Json { key: "Counted against quota", value: formatBytes(quotaUsed) })
+    }
+    if limit > 0 {
+        storageItems.push(Json { key: "Quota", value: formatBytes(limit) })
+        storageItems.push(Json { key: "Remaining", value: formatBytes(max(0, limit - quotaUsed)) })
+    }
+    if hasPct {
+        storageItems.push(Json { key: "Quota used", value: "" + pct + "%" })
+    }
+
+    var appItems: Json[] = [
+        Json { key: "App ID", value: appId, copyable: true }
+    ]
+    if f.text("region") != "" {
+        appItems.push(Json { key: "Region", value: f.text("region") })
+    }
+    appItems.push(Json { key: "File URL prefix", value: appUrl(appId) + "/f/", copyable: true })
+
+    sections := [
+        Json {
+            kind: "section",
+            title: "App",
+            children: [Json { kind: "key-value-list", items: appItems }]
+        },
+        Json {
+            kind: "section",
+            title: "Storage",
+            children: [Json { kind: "key-value-list", items: storageItems }]
+        },
+        Json {
+            kind: "section",
+            title: "Access control",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Default ACL", value: defaultAcl != "" ? defaultAcl : "—" },
+                        Json { key: "Per-file overrides", value: overrides ? "Allowed" : "Not allowed" }
+                    ]
+                },
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: overrides
+                        ? "Individual files can be switched between public and private from their own page."
+                        : "Every file uses the app default. Turn on ACL overrides in the UploadThing dashboard to change files individually."
+                }
+            ]
+        }
+    ]
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "UploadThing app",
+        status: Json {
+            kind: "status-dot",
+            status: hasPct && pct >= 90 ? "degraded" : "healthy",
+            label: hasPct ? "" + pct + "% of quota" : "Active"
+        },
+        sections,
+        hiddenChildTypeIds: ["ut-file"],
+        storageBrowser: Json { bucketName: appId },
+        metricsCapability: Json { defaultTimeRangeMs: metricsWindowMs() },
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } },
+            Json {
+                kind: "action",
+                label: "Delete failed uploads",
+                variant: "ghost",
+                action: Json {
+                    type: "plugin-action",
+                    actionId: "delete-failed",
+                    confirmMessage: "Delete every file whose upload never completed? They cannot be served, so nothing that works today will break.",
+                    successMessage: "Failed uploads deleted."
+                }
+            },
+            Json {
+                kind: "action",
+                label: "Open dashboard",
+                variant: "ghost",
+                action: Json { type: "open-url", url: "https://uploadthing.com/dashboard" }
+            }
+        ]
+    }
+}
+
+func renderFileDetail(resource: Json) Json {
+    f := resource.get("fields")
+    var key = f.text("key")
+    if key == "" { key = resource.text("externalId") }
+    url := f.text("ufsUrl")
+    state := fileStatusInfo(f.text("status"))
+    overrides := f.flag("aclOverrideAllowed")
+    defaultAcl := f.text("appDefaultAcl")
+    var sizeLabel = f.text("sizeLabel")
+    if sizeLabel == "" { sizeLabel = formatBytes(f.num("size")) }
+
+    var accessKvItems: Json[] = []
+    if url != "" { accessKvItems.push(Json { key: "URL", value: url, copyable: true }) }
+    if defaultAcl != "" { accessKvItems.push(Json { key: "App default ACL", value: defaultAcl }) }
+
+    var accessChildren: Json[] = [
+        Json { kind: "key-value-list", items: accessKvItems },
+        Json {
+            kind: "text",
+            variant: "muted",
+            content: overrides
+                ? "This app allows per-file access control. A private file is not readable at the URL above; use its Signed URL output instead."
+                : "This app does not allow per-file access control, so this file is " + (defaultAcl != "" ? defaultAcl : "using the app default") + ". Change the default in the UploadThing dashboard."
+        }
+    ]
+    if url != "" {
+        accessChildren.push(Json { kind: "link", label: "Open file", url })
+    }
+
+    var fileItems: Json[] = [
+        Json { key: "Key", value: key, copyable: true },
+        Json { key: "Name", value: f.text("name") }
+    ]
+    if f.text("customId") != "" {
+        fileItems.push(Json { key: "Custom ID", value: f.text("customId"), copyable: true })
+    }
+    fileItems.push(Json { key: "Size", value: sizeLabel })
+    if f.text("contentType") != "" {
+        fileItems.push(Json { key: "Content type", value: f.text("contentType") })
+    }
+    fileItems.push(Json { key: "Status", value: state.text("label") })
+    if f.text("uploadedAt") != "" {
+        fileItems.push(Json { key: "Uploaded", value: f.text("uploadedAt") })
+    }
+
+    var headerActions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+    ]
+    if url != "" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Open file",
+            variant: "ghost",
+            action: Json { type: "open-url", url }
+        })
+    }
+    if overrides {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Make public",
+            variant: "ghost",
+            action: Json {
+                type: "plugin-action",
+                actionId: "make-public",
+                confirmMessage: "Make this file readable by anyone with its URL?",
+                successMessage: "File is now public."
+            }
+        })
+        headerActions.push(Json {
+            kind: "action",
+            label: "Make private",
+            variant: "ghost",
+            action: Json {
+                type: "plugin-action",
+                actionId: "make-private",
+                confirmMessage: "Make this file private? Its public URL will stop working and readers will need a signed URL.",
+                successMessage: "File is now private."
+            }
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: sizeLabel + " · " + state.text("label"),
+        status: Json { kind: "status-dot", status: state.text("status"), label: state.text("label") },
+        sections: [
+            Json {
+                kind: "section",
+                title: "File",
+                children: [Json { kind: "key-value-list", items: fileItems }]
+            },
+            Json {
+                kind: "section",
+                title: "Access",
+                children: accessChildren
+            }
+        ],
+        headerActions
+    }
+}
+
+export func createUploadThingClient(credentials: Json, services: HostServices) PluginClient | null {
+    rawKey := credentials.text("apiKey")
+    if rawKey == "" {
+        return null
+    }
+    decoded := decodeApiKey(rawKey)
+    apiKey := decoded.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    region := decoded.text("region")
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    headers := Json { "x-uploadthing-api-key": apiKey }
+
+    var appInfoCached = false
+    var appInfoVal = Json {}
+    var filesMemoCached = false
+    var filesMemoAt = 0
+    var filesMemoVal: Json[] = []
+
+    apiPost := (path: string, body: Json) => {
+        return typedRestRequest(Json {
+            vendor: "UploadThing",
+            url: apiBase() + path,
+            errorPath: path,
+            method: "POST",
+            headers,
+            body: body.encode(),
+            caCert
+        }, http)
+    }
+
+    apiGet := (path: string) => {
+        return typedRestRequest(Json {
+            vendor: "UploadThing",
+            url: apiBase() + path,
+            errorPath: path,
+            method: "GET",
+            headers,
+            caCert
+        }, http)
+    }
+
+    getAppInfo := () => {
+        if appInfoCached { return Json { ok: true, data: appInfoVal } }
+        res := apiPost("/v7/getAppInfo", Json {})
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        appInfoVal = res.get("body")
+        appInfoCached = true
+        return Json { ok: true, data: appInfoVal }
+    }
+
+    invalidateFiles := () => {
+        filesMemoCached = false
+    }
+
+    walkFiles := () => {
+        var files: Json[] = []
+        var page = 0
+        for page < maxFilePages() {
+            res := apiPost("/v6/listFiles", Json { limit: filePageSize(), offset: files.length })
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            answer := res.get("body")
+            filesField := answer.get("files")
+            if filesField.kind() != "array" {
+                return Json { ok: false, error: "UploadThing API response for /v6/listFiles field \"files\" is not a list" }
+            }
+            if answer.get("hasMore").kind() != "boolean" {
+                return Json { ok: false, error: "UploadThing API response for /v6/listFiles field \"hasMore\" is not a boolean" }
+            }
+            batch := filesField.list()
+            for item in batch { files.push(item) }
+            if !answer.flag("hasMore") {
+                return Json { ok: true, items: files }
+            }
+            if batch.length == 0 {
+                return Json { ok: false, error: "UploadThing API list for /v6/listFiles returned an empty page with hasMore=true (" + files.length + " items)" }
+            }
+            page = page + 1
+        }
+        return Json { ok: false, error: "UploadThing API list for /v6/listFiles exceeded " + maxFilePages() + " pages (" + files.length + " items)" }
+    }
+
+    fetchFiles := () => {
+        if filesMemoCached && (now() - filesMemoAt) < fileListingReuseMs() {
+            return Json { ok: true, items: filesMemoVal }
+        }
+        res := walkFiles()
+        if !res.flag("ok") { return res }
+        filesMemoVal = res.rows("items")
+        filesMemoAt = now()
+        filesMemoCached = true
+        return res
+    }
+
+    mapFile := (file: Json, info: Json, accountId: string) => {
+        key := file.text("key")
+        name := file.text("name")
+        size := file.num("size")
+        uploadedAt := isoFromEpochMs(file.num("uploadedAt"))
+        appId := info.text("appId")
+        url := fileUrl(appId, key)
+        var fields = Json {
+            key,
+            name,
+            size,
+            sizeLabel: formatBytes(size),
+            status: file.text("status"),
+            uploadedAt,
+            ufsUrl: url,
+            aclOverrideAllowed: info.flag("allowACLOverride"),
+            appDefaultAcl: info.text("defaultACL")
+        }
+        if file.text("customId") != "" {
+            fields = fields.set("customId", jsonValue(file.text("customId")))
+        }
+        timestamp := uploadedAt != "" ? uploadedAt : isoFromMillis(now())
+        return Json {
+            id: accountId + ":ut-file:" + key,
+            pluginId: "uploadthing",
+            resourceTypeId: "ut-file",
+            accountId,
+            displayName: name != "" ? name : key,
+            fields,
+            resolvedOutputs: Json { fileKey: key, ufsUrl: url },
+            secretStates: [],
+            externalId: key,
+            parentResourceId: accountId + ":ut-app:" + appId,
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }
+    }
+
+    loadApp := (accountId: string) => {
+        infoRes := getAppInfo()
+        if !infoRes.flag("ok") { return infoRes }
+        usageRes := apiPost("/v6/getUsageInfo", Json {})
+        if !usageRes.flag("ok") { return Json { ok: false, error: usageRes.text("error") } }
+        info := infoRes.get("data")
+        usage := usageRes.get("body")
+        appId := info.text("appId")
+        timestamp := isoFromMillis(now())
+        var fields = Json {
+            appId,
+            defaultAcl: info.text("defaultACL"),
+            allowAclOverride: info.flag("allowACLOverride"),
+            filesUploaded: usage.num("filesUploaded"),
+            appTotalBytes: usage.num("appTotalBytes"),
+            totalBytes: usage.num("totalBytes"),
+            limitBytes: usage.num("limitBytes")
+        }
+        if region != "" {
+            fields = fields.set("region", jsonValue(region))
+        }
+        return Json {
+            ok: true,
+            item: Json {
+                id: accountId + ":ut-app:" + appId,
+                pluginId: "uploadthing",
+                resourceTypeId: "ut-app",
+                accountId,
+                displayName: appId,
+                fields,
+                resolvedOutputs: Json {
+                    appId,
+                    appUrl: appUrl(appId),
+                    fileUrlPrefix: appUrl(appId) + "/f/"
+                },
+                secretStates: [],
+                externalId: appId,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            }
+        }
+    }
+
+    loadFile := (resourceId: string, accountId: string) => {
+        key := extractExternalId(resourceId)
+        if key == "" { return Json { ok: false, error: "UploadThing plugin: cannot parse file key from resource id" } }
+        infoRes := getAppInfo()
+        if !infoRes.flag("ok") { return infoRes }
+        filesRes := fetchFiles()
+        if !filesRes.flag("ok") { return filesRes }
+        var found = Json {}
+        var hasFound = false
+        for f in filesRes.rows("items") {
+            if f.text("key") == key || f.text("customId") == key {
+                found = f
+                hasFound = true
+                break
+            }
+        }
+        if !hasFound {
+            return Json { ok: false, error: "UploadThing plugin: file \"" + key + "\" not found" }
+        }
+        var resource = mapFile(found, infoRes.get("data"), accountId)
+        pollRes := apiGet("/v6/pollUpload/" + pathEncode(found.text("key")))
+        if pollRes.flag("ok") {
+            mime := pollRes.get("body").get("fileData").text("fileType")
+            if mime != "" {
+                resource = resource.set("fields", resource.get("fields").set("contentType", jsonValue(mime)))
+            }
+        }
+        return Json { ok: true, item: resource }
+    }
+
+    uploadBytes := (data: Bytes, name: string, contentType: string, opts: Json) => {
+        var prepBody = Json {
+            fileName: name,
+            fileSize: data.size()
+        }
+        if contentType != "" { prepBody = prepBody.set("fileType", jsonValue(contentType)) }
+        if opts.text("customId") != "" { prepBody = prepBody.set("customId", jsonValue(opts.text("customId"))) }
+        if opts.text("acl") != "" { prepBody = prepBody.set("acl", jsonValue(opts.text("acl"))) }
+        disp := opts.text("contentDisposition")
+        if disp == "inline" || disp == "attachment" {
+            prepBody = prepBody.set("contentDisposition", jsonValue(disp))
+        }
+        prepRes := apiPost("/v7/prepareUpload", prepBody)
+        if !prepRes.flag("ok") { return Json { ok: false, error: prepRes.text("error") } }
+        prepared := prepRes.get("body")
+        uploadUrl := prepared.text("url")
+        fileKey := prepared.text("key")
+
+        boundary := "----infrawrench" + replace(uuid(), "-", "")
+        partCt := contentType != "" ? contentType : "application/octet-stream"
+        partHeader := "--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + sanitizeHeaderValue(name) + "\"\r\nContent-Type: " + sanitizeHeaderValue(partCt) + "\r\n\r\n"
+        trailer := "\r\n--" + boundary + "--\r\n"
+        bodyBytes := concatBytes([utf8(partHeader), data, utf8(trailer)])
+        putHeaders := Json { "Content-Type": "multipart/form-data; boundary=" + boundary }
+
+        if http.requestBytes != null || http.request != null {
+            var reqObj = Json {
+                url: uploadUrl,
+                method: "PUT",
+                headers: putHeaders
+            }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            var res = Json {}
+            if http.requestBytes != null {
+                res = http.requestBytes(reqObj, bodyBytes)
+            } else if http.request != null {
+                reqObj = reqObj.set("bodyBase64", jsonValue(bodyBytes.base64()))
+                res = http.request(reqObj)
+            }
+            if !res.present() {
+                return Json { ok: false, error: "UploadThing upload failed: network error" }
+            }
+            status := res.num("status")
+            if status < 200 || status >= 300 {
+                bodyText := res.text("body")
+                snippet := len(bodyText) > 400 ? substring(bodyText, 0, 400) : bodyText
+                return Json { ok: false, error: "UploadThing upload failed: HTTP " + status + " " + snippet }
+            }
+        } else {
+            res := fetchOnce(Json {
+                url: uploadUrl,
+                method: "PUT",
+                headers: putHeaders,
+                bodyBase64: bodyBytes.base64(),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() {
+                return Json { ok: false, error: "UploadThing upload failed: network error" }
+            }
+            status := res.num("status")
+            if status < 200 || status >= 300 {
+                rb := fromBase64(res.text("bodyBase64"))
+                return Json { ok: false, error: "UploadThing upload failed: HTTP " + status + " " + (rb.present() ? rb.text() : "") }
+            }
+        }
+        invalidateFiles()
+        return Json { ok: true, key: fileKey }
+    }
+
+    caps := dict<async (args: Json[]) => ClientReply>()
+
+    caps.put("uploadStorageObject", (args: Json[]) => {
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        var name = stripLeadingSlashes(key)
+        if name == "" { name = file.text("name") }
+        if name == "" { name = "upload" }
+        b64 := file.text("bodyBase64") != "" ? file.text("bodyBase64") : file.text("contentBase64")
+        data := fromBase64(padBase64(b64))
+        if !data.present() { return ClientReply.Err("UploadThing plugin: could not read file bytes", 0) }
+        ct := file.text("contentType") != "" ? file.text("contentType") : file.text("type")
+        upRes := uploadBytes(data, name, ct, Json {})
+        if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    caps.put("deleteStorageObject", (args: Json[]) => {
+        key := args.length > 1 ? args[1].asText() : ""
+        if !endsWith(key, "/") {
+            res := apiPost("/v6/deleteFiles", Json { fileKeys: [key] })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidateFiles()
+            return ClientReply.Void
+        }
+        filesRes := fetchFiles()
+        if !filesRes.flag("ok") { return ClientReply.Err(filesRes.text("error"), 0) }
+        var fileKeys: string[] = []
+        for f in filesRes.rows("items") {
+            var name = f.text("name")
+            if name == "" { name = f.text("key") }
+            if startsWith(name, key) { fileKeys.push(f.text("key")) }
+        }
+        if fileKeys.length == 0 { return ClientReply.Void }
+        var idx = 0
+        for idx < fileKeys.length {
+            end := min(idx + deleteBatchSize(), fileKeys.length)
+            chunkKeys := slice(fileKeys, idx, end)
+            delRes := apiPost("/v6/deleteFiles", Json { fileKeys: chunkKeys })
+            if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+            idx = end
+        }
+        invalidateFiles()
+        return ClientReply.Void
+    })
+
+    caps.put("makeStorageFolder", (_args: Json[]) => {
+        return ClientReply.Err("UploadThing has no folders; the ones shown are derived from file names, so an empty one cannot exist. Upload a folder, or a file named `folder/file.ext`.", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "ut-app" {
+                res := loadApp(accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(jsonValue([res.get("item")]))
+            }
+            if typeId == "ut-file" {
+                infoRes := getAppInfo()
+                if !infoRes.flag("ok") { return ClientReply.Err(infoRes.text("error"), 0) }
+                filesRes := fetchFiles()
+                if !filesRes.flag("ok") { return ClientReply.Err(filesRes.text("error"), 0) }
+                info := infoRes.get("data")
+                var items: Json[] = []
+                for f in filesRes.rows("items") {
+                    items.push(mapFile(f, info, accountId))
+                }
+                return ClientReply.Ok(jsonValue(items))
+            }
+            return ClientReply.Err("UploadThing plugin: unknown resource type \"" + typeId + "\"", 0)
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            if typeId == "ut-app" {
+                res := loadApp(accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("item"))
+            }
+            if typeId == "ut-file" {
+                res := loadFile(resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("item"))
+            }
+            return ClientReply.Err("UploadThing plugin: unknown resource type \"" + typeId + "\"", 0)
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+            if typeId == "ut-app" {
+                infoRes := getAppInfo()
+                if !infoRes.flag("ok") { return ClientReply.Err(infoRes.text("error"), 0) }
+                appId := infoRes.get("data").text("appId")
+                if outputKey == "appId" { return ClientReply.Ok(jsonValue(appId)) }
+                if outputKey == "appUrl" { return ClientReply.Ok(jsonValue(appUrl(appId))) }
+                if outputKey == "fileUrlPrefix" { return ClientReply.Ok(jsonValue(appUrl(appId) + "/f/")) }
+            }
+            if typeId == "ut-file" {
+                key := extractExternalId(resourceId)
+                if outputKey == "fileKey" { return ClientReply.Ok(jsonValue(key)) }
+                if outputKey == "ufsUrl" {
+                    infoRes := getAppInfo()
+                    if !infoRes.flag("ok") { return ClientReply.Err(infoRes.text("error"), 0) }
+                    return ClientReply.Ok(jsonValue(fileUrl(infoRes.get("data").text("appId"), key)))
+                }
+                if outputKey == "signedUrl" {
+                    accessRes := apiPost("/v6/requestFileAccess", Json { fileKey: key })
+                    if !accessRes.flag("ok") { return ClientReply.Err(accessRes.text("error"), accessRes.num("status")) }
+                    body := accessRes.get("body")
+                    signed := body.text("ufsUrl") != "" ? body.text("ufsUrl") : body.text("url")
+                    return ClientReply.Ok(jsonValue(signed))
+                }
+            }
+            return ClientReply.Err("UploadThing plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId != "ut-file" {
+                return ClientReply.Err("UploadThing plugin: no create config for type \"" + typeId + "\"", 0)
+            }
+            infoRes := getAppInfo()
+            if !infoRes.flag("ok") { return ClientReply.Err(infoRes.text("error"), 0) }
+            info := infoRes.get("data")
+            var fields: Json[] = [
+                Json {
+                    key: "sourceUrl",
+                    label: "File URL",
+                    kind: "text",
+                    required: true,
+                    placeholder: "https://example.com/logo.png",
+                    description: "Infrawrench downloads this URL and uploads the bytes to UploadThing. The URL has to be reachable without authentication."
+                },
+                Json {
+                    key: "fileName",
+                    label: "File Name",
+                    kind: "text",
+                    required: false,
+                    description: "Defaults to the last path segment of the URL."
+                },
+                Json {
+                    key: "customId",
+                    label: "Custom ID",
+                    kind: "text",
+                    required: false,
+                    description: "Optional stable identifier. UploadThing serves the file at this id as well as at its generated key."
+                },
+                Json {
+                    key: "contentDisposition",
+                    label: "Content Disposition",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "inline",
+                    options: [
+                        Json { id: "inline", label: "Inline: display in the browser" },
+                        Json { id: "attachment", label: "Attachment: download as a file" }
+                    ],
+                    description: "How browsers treat the file when its URL is opened. Attachment forces a download, which suits archives and documents."
+                }
+            ]
+            if info.flag("allowACLOverride") {
+                defaultAcl := info.text("defaultACL")
+                fields.push(Json {
+                    key: "acl",
+                    label: "Access",
+                    kind: "select",
+                    required: false,
+                    defaultValue: defaultAcl,
+                    options: [
+                        Json { id: "public-read", label: "Public: served at its URL" },
+                        Json { id: "private", label: "Private: needs a signed URL" }
+                    ],
+                    description: "The app default is " + defaultAcl + "."
+                })
+            }
+            return ClientReply.Ok(Json { fields })
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId != "ut-file" {
+                return ClientReply.Err("UploadThing plugin: createResource not supported for type \"" + typeId + "\"", 0)
+            }
+            sourceUrl := trim(fields.text("sourceUrl"))
+            if sourceUrl == "" { return ClientReply.Err("A file URL is required", 0) }
+            dl := downloadFromUrl(sourceUrl)
+            if !dl.flag("ok") { return ClientReply.Err(dl.text("error"), 0) }
+            fileBytes := fromBase64(dl.text("bodyBase64"))
+            var name = trim(fields.text("fileName"))
+            if name == "" { name = fileNameFromUrl(sourceUrl) }
+            contentType := dl.text("contentType")
+
+            upRes := uploadBytes(fileBytes, name, contentType, fields)
+            if !upRes.flag("ok") { return ClientReply.Err(upRes.text("error"), 0) }
+            key := upRes.text("key")
+            infoRes := getAppInfo()
+            if !infoRes.flag("ok") { return ClientReply.Err(infoRes.text("error"), 0) }
+            info := infoRes.get("data")
+            appId := info.text("appId")
+            timestamp := isoFromMillis(now())
+            size := dl.num("size")
+            var outFields = Json {
+                key,
+                name,
+                size,
+                sizeLabel: formatBytes(size),
+                status: "Uploaded",
+                uploadedAt: timestamp,
+                ufsUrl: fileUrl(appId, key),
+                aclOverrideAllowed: info.flag("allowACLOverride"),
+                appDefaultAcl: info.text("defaultACL")
+            }
+            if fields.text("customId") != "" { outFields = outFields.set("customId", jsonValue(fields.text("customId"))) }
+            if contentType != "" { outFields = outFields.set("contentType", jsonValue(contentType)) }
+            return ClientReply.Ok(Json {
+                id: accountId + ":ut-file:" + key,
+                pluginId: "uploadthing",
+                resourceTypeId: "ut-file",
+                accountId,
+                displayName: name,
+                fields: outFields,
+                resolvedOutputs: Json { fileKey: key, ufsUrl: fileUrl(appId, key) },
+                secretStates: [],
+                externalId: key,
+                parentResourceId: accountId + ":ut-app:" + appId,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            })
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            if typeId != "ut-file" {
+                return ClientReply.Err("UploadThing plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+            }
+            key := extractExternalId(resourceId)
+            if key == "" { return ClientReply.Err("UploadThing plugin: cannot parse file key from resource id", 0) }
+            newName := trim(fields.text("name"))
+            if newName == "" { return ClientReply.Err("A file name is required", 0) }
+            res := apiPost("/v6/renameFiles", Json { updates: [Json { fileKey: key, newName }] })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidateFiles()
+            loaded := loadFile(resourceId, accountId)
+            if !loaded.flag("ok") { return ClientReply.Err(loaded.text("error"), 0) }
+            return ClientReply.Ok(loaded.get("item"))
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if typeId != "ut-file" {
+                return ClientReply.Err("UploadThing plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+            }
+            key := extractExternalId(resourceId)
+            if key == "" { return ClientReply.Err("UploadThing plugin: cannot parse file key from resource id", 0) }
+            res := apiPost("/v6/deleteFiles", Json { fileKeys: [key] })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidateFiles()
+            return ClientReply.Void
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            if typeId == "ut-file" && (actionId == "make-public" || actionId == "make-private") {
+                var key = resource.text("externalId")
+                if key == "" { key = extractExternalId(resourceId) }
+                if key == "" { return ClientReply.Err("UploadThing plugin: cannot parse file key from resource id", 0) }
+                acl := actionId == "make-public" ? "public-read" : "private"
+                res := apiPost("/v6/updateACL", Json { updates: [Json { fileKey: key, acl }] })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "ut-app" && actionId == "delete-failed" {
+                filesRes := fetchFiles()
+                if !filesRes.flag("ok") { return ClientReply.Err(filesRes.text("error"), 0) }
+                var fileKeys: string[] = []
+                for f in filesRes.rows("items") {
+                    if f.text("status") == "Failed" { fileKeys.push(f.text("key")) }
+                }
+                var idx = 0
+                for idx < fileKeys.length {
+                    end := min(idx + deleteBatchSize(), fileKeys.length)
+                    chunkKeys := slice(fileKeys, idx, end)
+                    delRes := apiPost("/v6/deleteFiles", Json { fileKeys: chunkKeys })
+                    if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                    idx = end
+                }
+                invalidateFiles()
+                return ClientReply.Void
+            }
+            return ClientReply.Err("UploadThing plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+        },
+        listStorageObjects: (_bucket: string, prefixVal: Json) => {
+            prefix := prefixVal.present() && prefixVal.kind() != "null" ? prefixVal.asText() : ""
+            filesRes := fetchFiles()
+            if !filesRes.flag("ok") { return ClientReply.Err(filesRes.text("error"), 0) }
+            scope := stripLeadingSlashes(prefix)
+            dirSizes := dict<number>()
+            dirLatest := dict<number>()
+            var dirOrder: string[] = []
+            var entries: Json[] = []
+
+            for file in filesRes.rows("items") {
+                var name = file.text("name")
+                if name == "" { name = file.text("key") }
+                if scope != "" && !startsWith(name, scope) { continue }
+                rest := substring(name, len(scope), len(name))
+                if rest == "" { continue }
+                slash := indexOf(rest, "/")
+                if slash < 0 {
+                    entries.push(Json {
+                        key: file.text("key"),
+                        name: rest,
+                        size: file.num("size"),
+                        lastModified: isoFromEpochMs(file.num("uploadedAt")),
+                        isDirectory: false
+                    })
+                    continue
+                }
+                dirName := substring(rest, 0, slash)
+                if !dirSizes.has(dirName) { dirOrder.push(dirName) }
+                dirSizes.put(dirName, dirSizes.getOr(dirName, 0) + file.num("size"))
+                prevLatest := dirLatest.getOr(dirName, 0)
+                at := file.num("uploadedAt")
+                dirLatest.put(dirName, at > prevLatest ? at : prevLatest)
+            }
+
+            var out: Json[] = []
+            for dirName in dirOrder {
+                out.push(Json {
+                    key: scope + dirName + "/",
+                    name: dirName,
+                    size: dirSizes.getOr(dirName, 0),
+                    lastModified: isoFromEpochMs(dirLatest.getOr(dirName, 0)),
+                    isDirectory: true
+                })
+            }
+            for entry in entries { out.push(entry) }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        getStorageAccessToken: () => ClientReply.Ok(jsonValue(encodeStorageToken(apiKey, caCert))),
+        fetchQuotas: (_opts: Json) => {
+            infoRes := getAppInfo()
+            if !infoRes.flag("ok") { return ClientReply.Err(infoRes.text("error"), 0) }
+            usageRes := apiPost("/v6/getUsageInfo", Json {})
+            if !usageRes.flag("ok") { return ClientReply.Err(usageRes.text("error"), usageRes.num("status")) }
+            info := infoRes.get("data")
+            usage := usageRes.get("body")
+            gib := 1024 * 1024 * 1024
+            readings := normalizeQuotaUsage([
+                Json {
+                    id: "storage/" + info.text("appId"),
+                    service: "storage",
+                    name: "Storage",
+                    used: usage.num("totalBytes") / gib,
+                    limit: usage.num("limitBytes") / gib,
+                    unit: "GB",
+                    adjustable: true
+                }
+            ])
+            return ClientReply.Ok(jsonValue(readings))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if resourceTypeId != "ut-app" { return ClientReply.Ok(jsonValue([])) }
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - metricsWindowMs()
+            filesRes := fetchFiles()
+            if !filesRes.flag("ok") { return ClientReply.Err(filesRes.text("error"), 0) }
+
+            bucketMs := max(3600000, ceil((endMs - startMs) / metricsBuckets()))
+            firstBucket := floor(startMs / bucketMs) * bucketMs
+            var uploads: number[] = []
+            var bytesArr: number[] = []
+            var failed: number[] = []
+            var storedDelta: number[] = []
+            var t = firstBucket
+            for t < endMs {
+                uploads.push(0)
+                bytesArr.push(0)
+                failed.push(0)
+                storedDelta.push(0)
+                t = t + bucketMs
+            }
+            var storedBefore = 0
+            for file in filesRes.rows("items") {
+                at := file.num("uploadedAt")
+                if !finite(at) || at >= endMs { continue }
+                size := file.num("size")
+                stored := file.text("status") == "Uploaded"
+                if at < firstBucket {
+                    if stored { storedBefore = storedBefore + size }
+                    continue
+                }
+                idx := floor((at - firstBucket) / bucketMs)
+                if idx < 0 || idx >= uploads.length { continue }
+                if file.text("status") == "Failed" {
+                    failed[idx] = failed[idx] + 1
+                    continue
+                }
+                uploads[idx] = uploads[idx] + 1
+                bytesArr[idx] = bytesArr[idx] + size
+                if stored { storedDelta[idx] = storedDelta[idx] + size }
+            }
+
+            var uploadPts: Json[] = []
+            var bytePts: Json[] = []
+            var failPts: Json[] = []
+            var storedPts: Json[] = []
+            var running = storedBefore
+            var i = 0
+            for i < uploads.length {
+                stamp := firstBucket + i * bucketMs
+                uploadPts.push(Json { timestamp: stamp, value: uploads[i] })
+                bytePts.push(Json { timestamp: stamp, value: bytesArr[i] })
+                failPts.push(Json { timestamp: stamp, value: failed[i] })
+                running = running + storedDelta[i]
+                storedPts.push(Json { timestamp: stamp, value: running })
+                i = i + 1
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Uploads", unit: "count", points: uploadPts },
+                Json { label: "Bytes uploaded", unit: "bytes", points: bytePts },
+                Json { label: "Failed uploads", unit: "count", points: failPts },
+                Json { label: "Stored bytes", unit: "bytes", points: storedPts }
+            ]))
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            if resourceTypeId == "ut-app" {
+                res := loadApp(accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                fields := res.get("item").get("fields")
+                used := fields.num("appTotalBytes")
+                limit := fields.num("limitBytes")
+                totalBytes := fields.get("totalBytes").kind() == "number" ? fields.num("totalBytes") : used
+                pctVal := quotaPercent(totalBytes, limit)
+                var stats: Json[] = [
+                    Json { label: "Files", value: "" + fields.num("filesUploaded") },
+                    Json { label: "Used", value: formatBytes(used) }
+                ]
+                if limit > 0 {
+                    stats.push(Json { label: "Quota", value: formatBytes(limit) })
+                }
+                if pctVal.kind() == "number" {
+                    pct := pctVal.asNum()
+                    variant := pct >= 90 ? "status-error" : pct >= 75 ? "status-degraded" : "default"
+                    stats.push(Json { label: "Quota used", value: "" + pct + "%", variant })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if resourceTypeId == "ut-file" {
+                res := loadFile(resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                fields := res.get("item").get("fields")
+                state := fileStatusInfo(fields.text("status"))
+                st := state.text("status")
+                variant := st == "healthy" ? "status-healthy" : st == "error" ? "status-error" : "status-degraded"
+                sizeLabel := fields.text("sizeLabel") != "" ? fields.text("sizeLabel") : formatBytes(0)
+                var stats: Json[] = [
+                    Json { label: "Size", value: sizeLabel },
+                    Json { label: "Status", value: state.text("label"), variant }
+                ]
+                if fields.text("contentType") != "" {
+                    stats.push(Json { label: "Type", value: fields.text("contentType") })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        renderDetail: (resource: Json) => {
+            if resource.text("resourceTypeId") == "ut-file" {
+                return ClientReply.Ok(renderFileDetail(resource))
+            }
+            return ClientReply.Ok(renderAppDetail(resource))
+        },
+        renderSidebarItem: (resource: Json) => {
+            if resource.text("resourceTypeId") == "ut-file" {
+                state := fileStatusInfo(resource.get("fields").text("status"))
+                return Json {
+                    id: resource.text("id"),
+                    label: resource.text("displayName"),
+                    status: Json { kind: "status-dot", status: state.text("status"), label: state.text("label") }
+                }
+            }
+            fields := resource.get("fields")
+            pctVal := quotaPercent(fields.num("totalBytes"), fields.num("limitBytes"))
+            hasPct := pctVal.kind() == "number"
+            pct := hasPct ? pctVal.asNum() : 0
+            return Json {
+                id: resource.text("id"),
+                label: resource.text("displayName"),
+                status: Json {
+                    kind: "status-dot",
+                    status: hasPct && pct >= 90 ? "degraded" : "healthy",
+                    label: hasPct ? "" + pct + "%" : "Active"
+                }
+            }
+        },
+        capabilities: caps
+    }
+}

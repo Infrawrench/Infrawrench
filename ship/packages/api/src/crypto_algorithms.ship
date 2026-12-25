@@ -1,0 +1,281 @@
+// What a cryptographic algorithm's name means: which family it is, whether a
+// quantum computer breaks it, and how soon it should be replaced. The tables
+// are in crypto_tables.json.
+import { Dict, dict, includes, sorted } from "std/collections"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { findMatches, testPattern } from "std/regex"
+import { contains, endsWith, join, lastIndexOf, len, startsWith, stripPrefix, substring, toLower, toUpper, trim } from "std/str"
+import { parseNumber } from "std/math"
+
+const BY_ALIAS = dict<Json>()
+const BY_NAME = dict<Json>()
+const CURVES = dict<Json>()
+
+func tables() Json { return embed<Json>("./crypto_tables.json") }
+
+export func cryptoTimeline() Json { return tables().get("timeline") }
+
+export func tlsGroups() Json { return tables().get("tlsGroups") }
+
+// A name without its case, punctuation, vendor or certificate suffix.
+func plain(name: string) string {
+    var low = toLower(name)
+    at := lastIndexOf(low, "@")
+    if at >= 0 && testPattern("^[a-z0-9.-]+$", "", substring(low, at + 1, len(low))) { low = substring(low, 0, at) }
+    return low
+}
+
+func flatten(name: string) string {
+    var low = plain(name)
+    if testPattern("-cert-v[0-9][0-9]$", "", low) { low = substring(low, 0, len(low) - 9) }
+    var parts: string[] = []
+    for m in findMatches("[a-z0-9]+", "", low).list() { parts.push(m.at(0).asText()) }
+    return join(parts, "")
+}
+
+func wordsOf(name: string) string[] {
+    var out: string[] = []
+    for m in findMatches("[a-z0-9]+", "", plain(name)).list() {
+        for w in m.at(0).asText().split("with") { if w != "" { out.push(w) } }
+    }
+    return out
+}
+
+func load() {
+    if BY_NAME.size() > 0 { return }
+    for e in tables().rows("algorithms") {
+        BY_NAME.put(e.text("name"), e)
+        var names = [e.text("name")]
+        for a in e.rows("aliases") { names.push(a.asText()) }
+        for n in names { if !BY_ALIAS.has(flatten(n)) { BY_ALIAS.put(flatten(n), e) } }
+    }
+    for c in tables().rows("curves") {
+        CURVES.put(flatten(c.text("name")), c)
+        for a in c.rows("aliases") { CURVES.put(flatten(a.asText()), c) }
+    }
+}
+
+func named(name: string) Json {
+    load()
+    return BY_NAME.getOr(name, Json {})
+}
+
+export func lookupCurve(name: string) Json {
+    load()
+    return CURVES.getOr(stripPrefix(stripPrefix(flatten(name), "nid"), "x962"), Json {})
+}
+
+func curveWithin(flat: string) Json {
+    aliases := sorted(CURVES.keys(), (a: string, b: string) => len(a) != len(b) ? len(b) - len(a) : (a < b ? -1 : 1))
+    for a in aliases { if a != "ed25519" && a != "ed448" && contains(flat, a) { return CURVES.getOr(a, Json {}) } }
+    return Json {}
+}
+
+export struct Resolved {
+    // Empty when the name means nothing to the table.
+    entry: Json
+    curve: Json
+    // -1 when the name does not say.
+    keySize: number
+}
+
+func only(entry: Json) Resolved { return Resolved { entry, curve: Json {}, keySize: -1 } }
+
+func group(pattern: string, text: string, index: number) string {
+    found := findMatches(pattern, "", text).list()
+    return found.length > 0 ? found[0].at(index).asText() : ""
+}
+
+const RSA_SIZES = ["512", "768", "1024", "1536", "2048", "3072", "4096", "6144", "7680", "8192", "15360", "16384"]
+
+func refine(entry: Json, flat: string, words: string[]) Resolved {
+    family := entry.text("family")
+    name := entry.text("name")
+    if family == "dh" {
+        for m in findMatches("group([0-9]+)(exchange)?", "", flat).list() {
+            // "group14exchange" is a different thing from group 14.
+            if m.at(2).asText() != "" { continue }
+            size := Json { "1": 1024, "14": 2048, "15": 3072, "16": 4096, "17": 6144, "18": 8192 }.num(m.at(1).asText())
+            if size > 0 { return Resolved { entry, curve: Json {}, keySize: size } }
+            break
+        }
+    }
+    if family == "rsa" || family == "dh" || family == "dsa" {
+        for w in words {
+            if testPattern("^(?:sha|shake|sm3|md)", "", w) { continue }
+            digits := group("([0-9]{3,5})$", w, 1)
+            if includes(RSA_SIZES, digits) { return Resolved { entry, curve: Json {}, keySize: parseNumber(digits) } }
+        }
+        return only(entry)
+    }
+    if family == "ecdsa" || family == "ecdh" || family == "ec" {
+        jwt := group("^es(256k?|384|512)$", flat, 1)
+        if jwt != "" { return Resolved { entry, curve: lookupCurve(Json { "256": "P-256", "256k": "secp256k1", "384": "P-384", "512": "P-521" }.text(jwt)), keySize: -1 } }
+        curve := curveWithin(flat)
+        return startsWith(curve.text("name"), "Curve") ? only(entry) : Resolved { entry, curve, keySize: -1 }
+    }
+    if name == "AES" {
+        for w in words {
+            digits := group("([0-9]{3})$", w, 1)
+            if includes(["128", "192", "256"], digits) { return only(named("AES-" + digits)) }
+        }
+        within := group("^a(?:es)?(128|192|256)", flat, 1)
+        if within != "" { return only(named("AES-" + within)) }
+    }
+    if name == "ML-KEM" || name == "ML-DSA" {
+        specific := named(name + "-" + group("(?:mlkem|kyber|mldsa)([0-9]{2,4})", flat, 1))
+        if specific.text("name") != "" { return only(specific) }
+    }
+    if name == "SLH-DSA" {
+        shape := "slhdsa(sha2|shake)(128|192|256)([sf])"
+        specific := named("SLH-DSA-" + toUpper(group(shape, flat, 1)) + "-" + group(shape, flat, 2) + group(shape, flat, 3))
+        if specific.text("name") != "" { return only(specific) }
+    }
+    return only(entry)
+}
+
+export func lookupAlgorithm(name: string) Resolved {
+    load()
+    flat := flatten(name)
+    if flat == "" || flat == "unknown" { return only(Json {}) }
+    if BY_ALIAS.has(flat) { return only(BY_ALIAS.getOr(flat, Json {})) }
+    curve := lookupCurve(name)
+    if curve.text("name") == "Curve25519" { return only(named("X25519")) }
+    if curve.text("name") == "Curve448" { return only(named("X448")) }
+    if curve.text("name") != "" { return Resolved { entry: named("EC"), curve, keySize: -1 } }
+    if testPattern("mlkem|kyber|sntrup|frodo|hqc|mceliece|ntruprime", "", flat) && testPattern("x25519|x448|secp[0-9]|nistp[0-9]|p256|p384|p521|ecdh|curve25519|curve448|sm2", "", flat) {
+        entry := Json { name: trim(name), family: "hybrid-kem", status: "hybrid", primitive: "combiner" }
+        return only(contains(flat, "kyber") ? entry.set("note", named("X25519Kyber768Draft00").get("note")) : entry)
+    }
+    words := wordsOf(name)
+    if testPattern("mldsa|dilithium|slhdsa|falcon", "", flat) && testPattern("rsa|ecdsa|ed25519|ed448|p256|p384|composite", "", flat) { return refine(named("Composite ML-DSA"), flat, words) }
+    for p in tables().rows("patterns") {
+        var hit = p.text("flat") != "" && testPattern(p.text("flat"), "", flat)
+        if !hit && p.text("word") != "" { for w in words { if testPattern(p.text("word"), "", w) { hit = true } } }
+        if hit && BY_NAME.has(p.text("entry")) { return refine(named(p.text("entry")), flat, words) }
+    }
+    return only(Json {})
+}
+
+// 1 is most urgent. What is recorded today can be decrypted later, so key
+// exchange and encryption come before signatures.
+export func cryptoPriority(usage: string, status: string, lifetime: string) number {
+    if status == "hybrid" || status == "pq" || status == "not-affected" { return 4 }
+    if usage == "key-exchange" || usage == "encryption" { return 1 }
+    if usage == "certificate" || usage == "ssh-host-key" || usage == "stored-key" { return 2 }
+    if usage == "signature" || usage == "ssh-user-key" { return lifetime == "long" ? 2 : 3 }
+    return 4
+}
+
+func modulusBits(size: number) number {
+    if size >= 15360 { return 256 }
+    if size >= 7680 { return 192 }
+    if size >= 3072 { return 128 }
+    if size >= 2048 { return 112 }
+    return size >= 1024 ? 80 : 0
+}
+
+// `keySize` is -1 and `curve` empty when they aren't known. Nothing is
+// assumed about either.
+export func classify(algorithm: string, keySize: number, curve: string, usage: string, lifetime: string) Json {
+    found := lookupAlgorithm(algorithm)
+    var entry = found.entry
+    if entry.text("name") == "" {
+        name := trim(algorithm)
+        var out = Json { status: "unknown", priority: cryptoPriority(usage, "unknown", lifetime), family: "unknown", algorithm: name == "" ? "unknown" : name }
+        if keySize >= 0 { out = out.set("keySize", keySize) }
+        return curve != "" ? out.set("curve", curve) : out
+    }
+    given := curve != "" ? lookupCurve(curve) : Json {}
+    shape := given.text("name") != "" ? given : found.curve
+    if entry.text("name") == "EC" {
+        if usage == "key-exchange" { entry = named("ECDH") }
+        else if usage == "signature" || usage == "certificate" || usage == "ssh-host-key" || usage == "ssh-user-key" { entry = named("ECDSA") }
+    }
+    family := entry.text("family")
+    status := entry.text("status")
+    var out = Json { status, priority: cryptoPriority(usage, status, lifetime), family, algorithm: entry.text("name") }
+    curveName := shape.text("name") != "" ? shape.text("name") : (entry.text("curve") != "" ? entry.text("curve") : curve)
+    if curveName != "" { out = out.set("curve", curveName) }
+    size := keySize >= 0 ? keySize : (found.keySize >= 0 ? found.keySize : (entry.get("keySize").present() ? entry.num("keySize") : (shape.get("keySize").present() ? shape.num("keySize") : -1)))
+    if size >= 0 { out = out.set("keySize", size) }
+    bits := entry.get("classicalSecurityBits").present() ? entry.get("classicalSecurityBits") : shape.get("classicalSecurityBits")
+    if bits.present() { out = out.set("classicalSecurityBits", bits) }
+    else if size >= 0 && (family == "rsa" || family == "dsa" || family == "dh") { out = out.set("classicalSecurityBits", modulusBits(size)) }
+    if entry.get("nistQuantumSecurityLevel").present() { out = out.set("nistQuantumSecurityLevel", entry.get("nistQuantumSecurityLevel")) }
+    else if status == "vulnerable" { out = out.set("nistQuantumSecurityLevel", 0) }
+    if entry.text("oid") != "" { out = out.set("oid", entry.text("oid")) }
+    if entry.text("note") != "" { out = out.set("note", entry.text("note")) }
+    return out
+}
+
+func safe(c: Json) bool { return c.text("status") == "hybrid" || c.text("status") == "pq" }
+
+// A list a server or a policy offers. `ordered` lists are in preference order.
+export func classifyList(names: string[], usage: string, ordered: bool) Json {
+    var all: Json[] = []
+    for n in names { if trim(n) != "" { all.push(classify(trim(n), -1, "", usage, "")) } }
+    var relevant: Json[] = []
+    for c in all { if c.text("status") != "unknown" && c.text("status") != "not-affected" { relevant.push(c) } }
+    var good: Json[] = []
+    for c in relevant { if safe(c) { good.push(c) } }
+    if relevant.length == 0 {
+        for c in all { if c.text("status") == "not-affected" { return c.set("hybridOffered", false) } }
+        base := all.length > 0 ? all[0] : classify("unknown", -1, "", usage, "")
+        return base.set("status", "unknown").set("priority", cryptoPriority(usage, "unknown", "")).set("hybridOffered", false)
+    }
+    preferred := !ordered && good.length > 0 ? good[0] : relevant[0]
+    if safe(preferred) {
+        var allPq = good.length == relevant.length
+        for c in good { if c.text("status") != "pq" { allPq = false } }
+        status := allPq ? "pq" : "hybrid"
+        return preferred.set("status", status).set("priority", cryptoPriority(usage, status, "")).set("hybridOffered", true)
+    }
+    if good.length == 0 { return preferred.set("hybridOffered", false) }
+    return preferred.set("hybridOffered", true).set("note", good[0].text("algorithm") + " is offered but not preferred: " + preferred.text("algorithm") + " comes first.")
+}
+
+export func algorithmLabel(asset: Json) string {
+    name := asset.text("algorithm")
+    family := lookupAlgorithm(name).entry.text("family")
+    if (family == "rsa" || family == "dsa" || family == "dh") && asset.get("keySize").present() { return name + "-" + asset.num("keySize") }
+    if (family == "ecdsa" || family == "ecdh" || family == "ec") && asset.get("curve").present() { return name + " " + asset.text("curve") }
+    return name
+}
+
+export func keyAlgorithm(oid: string) string {
+    known := tables().get("oids").text(oid)
+    return known != "" ? known : oid
+}
+
+export func signatureAlgorithm(oid: string) string {
+    known := tables().get("signatures").text(oid)
+    return known != "" ? known : keyAlgorithm(oid)
+}
+
+export func curveOf(oid: string) string {
+    for c in tables().rows("curves") { if c.text("oid") == oid { return c.text("name") } }
+    return oid
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func nothing_is_assumed_about_a_key() {
+        assertEq(classify("RSA", -1, "", "certificate", "").get("keySize").present(), false)
+        assertEq(classify("ssh-rsa", 4096, "", "ssh-user-key", "").num("classicalSecurityBits"), 128)
+        assertEq(classify("RSA_3072", -1, "", "stored-key", "").num("keySize"), 3072)
+        assertEq(classify("something else", -1, "", "stored-key", "").text("status"), "unknown")
+    }
+
+    [test]
+    func a_hybrid_that_is_not_preferred_is_still_vulnerable() {
+        got := classifyList(["x25519", "X25519MLKEM768"], "key-exchange", true)
+        assertEq(got.text("status"), "vulnerable")
+        assertEq(got.flag("hybridOffered"), true)
+        assertEq(classifyList(["x25519", "X25519MLKEM768"], "key-exchange", false).text("status"), "hybrid")
+    }
+}

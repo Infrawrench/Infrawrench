@@ -1,0 +1,28 @@
+import { trim, toLower } from "std/str"
+import { findMatches } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func mapWasabiComponent(name: string) Json {
+    matches := findMatches("^([A-Z]{2}-[A-Z]+-[0-9])\\b", "i", trim(name)).list()
+    if matches.length > 0 {
+        parts := matches[0].list()
+        if parts.length > 1 && parts[1].asText() != "" {
+            return Json {
+                regions: [toLower(parts[1].asText())],
+                services: ["Hot Cloud Storage"]
+            }
+        }
+    }
+    return Json {
+        services: [name],
+        providerWide: true
+    }
+}
+
+export func parseWasabiStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(
+        body,
+        "https://status.wasabi.com",
+        (name: string) => mapWasabiComponent(name)
+    )
+}

@@ -1,0 +1,103 @@
+import { jsonValue } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { anyscaleGet, isPermissionStatus } from "./api"
+
+func toNum(v: Json) number {
+    if v.kind() == "number" { return finite(v.asNum()) ? v.asNum() : 0 }
+    if v.kind() == "string" && v.asText() != "" {
+        n := parseNumber(v.asText())
+        if finite(n) { return n }
+    }
+    return 0
+}
+
+export func fetchCredits(cfg: Json, httpService: HttpHostServices) Json {
+    res := anyscaleGet(cfg, httpService, "/api/v2/organization_billing/credits_v2", Json {})
+    if !res.flag("ok") {
+        if isPermissionStatus(res.num("status")) {
+            return Json {
+                ok: false,
+                credits: null,
+                error: "Anyscale shows credit history only to organization owners. Use an API key belonging to an organization owner, or a service account with the Owner role."
+            }
+        }
+        return Json { ok: false, credits: null, error: res.text("error") }
+    }
+    return Json { ok: true, credits: res.get("body") }
+}
+
+func balanceOf(r: Json, kind: string, idx: number) Json {
+    creditName := r.text("credit_name")
+    name := creditName != "" ? creditName : (kind == "commit" ? "Prepaid commit" : "Credit grant")
+    contractName := r.text("contract_name")
+    label := contractName != "" ? name + " (" + contractName + ")" : name
+    keyName := creditName != "" ? creditName : "" + idx
+    var out = Json {
+        key: kind + ":" + keyName + ":" + r.text("effective_date_start"),
+        label,
+        remaining: toNum(r.get("total_balance_usd")),
+        currency: "USD"
+    }
+    granted := r.get("total_granted_usd")
+    if granted.kind() == "number" {
+        out = out.set("granted", jsonValue(granted.asNum()))
+    }
+    endDate := r.text("effective_date_end")
+    if endDate != "" {
+        out = out.set("expiresAt", jsonValue(endDate + "T23:59:59Z"))
+    }
+    return out
+}
+
+export func creditBalances(credits: Json) Json[] {
+    var out: Json[] = []
+    if credits.kind() != "object" { return out }
+    inUseCredits := credits.rows("in_use_credits")
+    var i = 0
+    for i < inUseCredits.length {
+        out.push(balanceOf(inUseCredits[i], "credit", i))
+        i = i + 1
+    }
+    inUseCommits := credits.rows("in_use_commits")
+    var j = 0
+    for j < inUseCommits.length {
+        out.push(balanceOf(inUseCommits[j], "commit", j))
+        j = j + 1
+    }
+    return out
+}
+
+func pushCreditLines(out: Json[], records: Json[], kind: string, status: string) Json[] {
+    for r in records {
+        cName := r.text("credit_name")
+        contract := r.text("contract_name")
+        name := contract != "" ? cName + " (" + contract + ")" : cName
+        out.push(Json {
+            name,
+            kind,
+            status,
+            balance: toNum(r.get("total_balance_usd")),
+            granted: toNum(r.get("total_granted_usd")),
+            start: r.text("effective_date_start"),
+            end: r.text("effective_date_end")
+        })
+    }
+    return out
+}
+
+export func summarizeCredits(c: Json) Json {
+    var lines: Json[] = []
+    lines = pushCreditLines(lines, c.rows("in_use_credits"), "Credit", "In use")
+    lines = pushCreditLines(lines, c.rows("in_use_commits"), "Commit", "In use")
+    lines = pushCreditLines(lines, c.rows("pending_credits"), "Credit", "Pending")
+    lines = pushCreditLines(lines, c.rows("pending_commits"), "Commit", "Pending")
+    lines = pushCreditLines(lines, c.rows("expired_credits"), "Credit", "Expired")
+    lines = pushCreditLines(lines, c.rows("expired_commits"), "Commit", "Expired")
+    return Json {
+        balance: toNum(c.get("current_balance_usd")),
+        spent: toNum(c.get("amount_spent_usd")),
+        granted: toNum(c.get("total_granted_usd")),
+        lines
+    }
+}

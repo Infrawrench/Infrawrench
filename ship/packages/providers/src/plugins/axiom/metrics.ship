@@ -1,0 +1,130 @@
+import { jsonValue } from "std/json"
+import { round, max } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { aplDataset, aplString, firstRows, rowsToSeries, runApl } from "./apl"
+
+export func defaultMetricsWindowMs() number { return 24 * 60 * 60 * 1000 }
+export func usageMetricsWindowMs() number { return 7 * 24 * 60 * 60 * 1000 }
+func auditDataset() string { return "['axiom-audit']" }
+
+export func ingestTotalApl() string {
+    return auditDataset() + " | where action == \"usageCalculated\" | summarize total = sum(tolong(['properties.hourlyIngestBytes'])) / pow(1024, 3)"
+}
+
+export func queryTotalApl() string {
+    return auditDataset() + " | where action == \"runAPLQueryCost\" | summarize total = sum(todouble(['properties.query_cost_gbms'])) / 3600000"
+}
+
+export func rangeOrDefault(tr: Json, windowMs: number) Json {
+    if tr.kind() == "object" && tr.get("startMs").kind() == "number" && tr.get("endMs").kind() == "number" {
+        return Json { startMs: tr.num("startMs"), endMs: tr.num("endMs") }
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+export func binFor(tr: Json) string {
+    minutes := max(1, round((tr.num("endMs") - tr.num("startMs")) / 60000 / 100))
+    if minutes >= 60 {
+        return "" + round(minutes / 60) + "h"
+    }
+    return "" + minutes + "m"
+}
+
+func windowOpts(tr: Json, edgeUrl: string) Json {
+    var opts = Json {
+        startTime: isoFromMillis(tr.num("startMs")),
+        endTime: isoFromMillis(tr.num("endMs"))
+    }
+    if edgeUrl != "" { opts = opts.set("edgeUrl", jsonValue(edgeUrl)) }
+    return opts
+}
+
+func runAuditSeries(cfg: Json, httpService: HttpHostServices, apl: string, tr: Json) Json[] {
+    res := runApl(cfg, httpService, apl, windowOpts(tr, ""))
+    if !res.flag("ok") { return [] }
+    return rowsToSeries(firstRows(res.get("body")), Json {
+        labels: Json { ingest_gb: "Ingested (GB)", query_gbms: "Query compute (GB·ms)" },
+        units: Json { ingest_gb: "GB", query_gbms: "GB·ms" }
+    })
+}
+
+export func organizationSeries(cfg: Json, httpService: HttpHostServices, tr: Json) Json {
+    bin := binFor(tr)
+    ingest := runAuditSeries(
+        cfg,
+        httpService,
+        auditDataset() + " | where action == \"usageCalculated\" | summarize ingest_gb = sum(tolong(['properties.hourlyIngestBytes'])) / pow(1024, 3) by bin(_time, " + bin + ")",
+        tr
+    )
+    query := runAuditSeries(
+        cfg,
+        httpService,
+        auditDataset() + " | where action == \"runAPLQueryCost\" | summarize query_gbms = sum(todouble(['properties.query_cost_gbms'])) by bin(_time, " + bin + ")",
+        tr
+    )
+    var out: Json[] = []
+    for s in ingest { out.push(s) }
+    for s in query { out.push(s) }
+    return Json { ok: true, series: out }
+}
+
+export func datasetSeries(cfg: Json, httpService: HttpHostServices, dataset: string, edgeUrl: string, tr: Json) Json {
+    bin := binFor(tr)
+    evRes := runApl(
+        cfg,
+        httpService,
+        aplDataset(dataset) + " | summarize events = count() by bin(_time, " + bin + ")",
+        windowOpts(tr, edgeUrl)
+    )
+    if !evRes.flag("ok") { return evRes }
+    events := rowsToSeries(firstRows(evRes.get("body")), Json {
+        labels: Json { events: "Events" },
+        units: Json { events: "events" }
+    })
+    ingest := runAuditSeries(
+        cfg,
+        httpService,
+        auditDataset() + " | where action == \"usageCalculated\" and tostring(['properties.dataset']) == " + aplString(dataset) + " | summarize ingest_gb = sum(tolong(['properties.hourlyIngestBytes'])) / pow(1024, 3) by bin(_time, " + bin + ")",
+        tr
+    )
+    var out: Json[] = []
+    for s in events { out.push(s) }
+    for s in ingest { out.push(s) }
+    return Json { ok: true, series: out }
+}
+
+export func aplSeries(cfg: Json, httpService: HttpHostServices, apl: string, tr: Json, threshold: Json) Json {
+    res := runApl(cfg, httpService, apl, windowOpts(tr, ""))
+    if !res.flag("ok") { return res }
+    var series = rowsToSeries(firstRows(res.get("body")), Json {})
+    if threshold.kind() == "object" && series.length > 0 {
+        series.push(Json {
+            label: threshold.text("label"),
+            points: [
+                Json { timestamp: tr.num("startMs"), value: threshold.num("value") },
+                Json { timestamp: tr.num("endMs"), value: threshold.num("value") }
+            ]
+        })
+    }
+    return Json { ok: true, series }
+}
+
+export func auditTotal(cfg: Json, httpService: HttpHostServices, apl: string, startIso: string) Json {
+    res := runApl(cfg, httpService, apl, Json {
+        startTime: startIso,
+        endTime: isoFromMillis(now())
+    })
+    if !res.flag("ok") { return Json { hasValue: false, value: 0 } }
+    rows := firstRows(res.get("body"))
+    if rows.length > 0 && rows[0].kind() == "object" {
+        for k in rows[0].keys() {
+            v := rows[0].get(k)
+            if v.kind() == "number" {
+                return Json { hasValue: true, value: v.asNum() }
+            }
+        }
+    }
+    return Json { hasValue: true, value: 0 }
+}

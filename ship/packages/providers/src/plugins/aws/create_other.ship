@@ -1,0 +1,1623 @@
+import { HttpHostServices, InstancePricingHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { split, startsWith, endsWith, stripSuffix, substring } from "std/str"
+import { now } from "std/time"
+import { randomBytesHex } from "std/crypto"
+import { xmlList, xmlEscape } from "./xml"
+import {
+    credsFor, queryPostCall, jsonCall, restJsonCall, xmlGetCall, fetchSigned
+} from "./transport"
+import { withCurrentInstanceSizes } from "./constants"
+import {
+    listAllIamPolicies, policiesToOptions,
+    fieldOr, fieldNonEmpty, parseNumberOr, nowIsoStr, regionField,
+    configOk, resourceOk, createNotHandled, wrapCallErr, makeCreatedResource
+} from "./create_shared"
+import { computeGetCreateConfig, computeCreateResource } from "./create_compute"
+import { databaseGetCreateConfig, databaseCreateResource } from "./create_database"
+import { networkingGetCreateConfig, networkingCreateResource } from "./create_networking"
+
+// ---------------------------------------------------------------------------
+// Storage (create-handlers/storage.ts)
+// ---------------------------------------------------------------------------
+
+export func storageGetCreateConfig(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    defaultRegion := creds.text("region")
+
+    if typeId == "s3-bucket" {
+        return configOk(Json {
+            fields: [
+                Json {
+                    key: "name",
+                    label: "Bucket Name",
+                    kind: "text",
+                    required: true,
+                    description: "Globally unique S3 bucket name"
+                },
+                regionField(defaultRegion, "")
+            ]
+        })
+    }
+
+    if typeId == "ecr-repository" {
+        return configOk(Json {
+            fields: [
+                Json { key: "repositoryName", label: "Repository Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "imageTagMutability",
+                    label: "Image Tag Mutability",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "MUTABLE", label: "Mutable" },
+                        Json { id: "IMMUTABLE", label: "Immutable" }
+                    ],
+                    defaultValue: "MUTABLE"
+                },
+                Json {
+                    key: "scanOnPush",
+                    label: "Scan on Push",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "true", label: "Enabled" },
+                        Json { id: "false", label: "Disabled" }
+                    ],
+                    defaultValue: "true"
+                }
+            ]
+        })
+    }
+
+    if typeId == "efs-file-system" {
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Name", kind: "text", required: false },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "performanceMode",
+                    label: "Performance Mode",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "generalPurpose", label: "General Purpose" },
+                        Json { id: "maxIO", label: "Max I/O" }
+                    ],
+                    defaultValue: "generalPurpose"
+                },
+                Json {
+                    key: "throughputMode",
+                    label: "Throughput Mode",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "elastic", label: "Elastic" },
+                        Json { id: "bursting", label: "Bursting" }
+                    ],
+                    defaultValue: "elastic"
+                },
+                Json {
+                    key: "encrypted",
+                    label: "Encrypted",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "true", label: "Yes" },
+                        Json { id: "false", label: "No" }
+                    ],
+                    defaultValue: "true"
+                }
+            ]
+        })
+    }
+
+    return createNotHandled()
+}
+
+export func storageCreateResource(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    if typeId == "s3-bucket" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        bucketName := fieldOr(fields, "name", "")
+        host := bucketName + ".s3." + region + ".amazonaws.com"
+        url := "https://" + host + "/"
+        var reqOpts = Json {
+            method: "PUT",
+            url,
+            headers: Json { Host: host },
+            service: "s3",
+            region
+        }
+        if region != "us-east-1" {
+            bodyXml := "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>" + xmlEscape(region) + "</LocationConstraint></CreateBucketConfiguration>"
+            reqOpts = reqOpts.set("body", jsonValue(bodyXml))
+        }
+        res := fetchSigned(rCreds, http, reqOpts)
+        if !res.flag("ok") { return wrapCallErr(res) }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "s3-bucket",
+            bucketName,
+            bucketName,
+            Json {
+                name: bucketName,
+                region,
+                creationDate: nowIso
+            },
+            Json {
+                bucketArn: "arn:aws:s3:::" + bucketName,
+                endpoint: "https://" + bucketName + ".s3." + region + ".amazonaws.com"
+            },
+            nowIso
+        ))
+    }
+
+    if typeId == "ecr-repository" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        repoName := fieldOr(fields, "repositoryName", "")
+        scanOnPush := fieldOr(fields, "scanOnPush", "") == "true"
+        res := jsonCall(rCreds, http, "ecr", "AmazonEC2ContainerRegistry_V20150921.CreateRepository", Json {
+            repositoryName: repoName,
+            imageTagMutability: fieldNonEmpty(fields, "imageTagMutability", "MUTABLE"),
+            imageScanningConfiguration: Json { scanOnPush }
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        repo := res.get("data").get("repository")
+        repositoryUri := repo.text("repositoryUri")
+        uriParts := split(repositoryUri, "/")
+        serverUrl := uriParts.length > 0 ? uriParts[0] : ""
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "ecr-repository",
+            repoName,
+            repoName,
+            Json {
+                repositoryName: repoName,
+                region,
+                registryId: repo.text("registryId"),
+                imageCount: 0,
+                imageScanOnPush: scanOnPush,
+                encryptionType: "AES256"
+            },
+            Json {
+                repositoryUri,
+                repositoryArn: repo.text("repositoryArn"),
+                serverUrl
+            },
+            nowIso
+        ))
+    }
+
+    if typeId == "efs-file-system" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        perfMode := fieldNonEmpty(fields, "performanceMode", "generalPurpose")
+        tpMode := fieldNonEmpty(fields, "throughputMode", "elastic")
+        encrypted := fieldOr(fields, "encrypted", "") != "false"
+        fsName := fieldOr(fields, "name", "")
+        var bodyObj = Json {
+            CreationToken: "iw-" + now() + "-" + substring(randomBytesHex(6), 0, 10),
+            PerformanceMode: perfMode,
+            ThroughputMode: tpMode,
+            Encrypted: encrypted
+        }
+        if fsName != "" {
+            bodyObj = bodyObj.set("Tags", jsonValue([Json { Key: "Name", Value: fsName }]))
+        }
+        res := restJsonCall(rCreds, http, "elasticfilesystem", "/2015-02-01/file-systems", bodyObj, "POST")
+        if !res.flag("ok") { return wrapCallErr(res) }
+        fs := res.get("data")
+        fsId := fs.text("FileSystemId")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "efs-file-system",
+            fsId,
+            fsName != "" ? fsName : fsId,
+            Json {
+                name: fsName,
+                region,
+                fileSystemId: fsId,
+                lifeCycleState: fs.text("LifeCycleState") != "" ? fs.text("LifeCycleState") : "creating",
+                performanceMode: perfMode,
+                throughputMode: tpMode,
+                sizeInBytes: 0,
+                encrypted,
+                numberOfMountTargets: 0
+            },
+            Json {
+                fileSystemArn: fs.text("FileSystemArn"),
+                fileSystemId: fsId
+            },
+            nowIso
+        ))
+    }
+
+    return createNotHandled()
+}
+
+// ---------------------------------------------------------------------------
+// Messaging (create-handlers/messaging.ts)
+// ---------------------------------------------------------------------------
+
+export func messagingGetCreateConfig(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    defaultRegion := creds.text("region")
+
+    if typeId == "sqs-queue" {
+        return configOk(Json {
+            fields: [
+                Json { key: "queueName", label: "Queue Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "fifo",
+                    label: "FIFO Queue",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "false", label: "Standard" },
+                        Json { id: "true", label: "FIFO" }
+                    ],
+                    defaultValue: "false"
+                }
+            ]
+        })
+    }
+
+    if typeId == "sns-topic" {
+        return configOk(Json {
+            fields: [
+                Json { key: "topicName", label: "Topic Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "fifo",
+                    label: "FIFO Topic",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "false", label: "Standard" },
+                        Json { id: "true", label: "FIFO" }
+                    ],
+                    defaultValue: "false"
+                }
+            ]
+        })
+    }
+
+    if typeId == "kinesis-stream" {
+        return configOk(Json {
+            fields: [
+                Json { key: "streamName", label: "Stream Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "shardCount",
+                    label: "Shard Count",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "1",
+                    minValue: 1,
+                    maxValue: 500
+                }
+            ]
+        })
+    }
+
+    if typeId == "eventbridge-rule" {
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Rule Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "scheduleExpression",
+                    label: "Schedule Expression",
+                    kind: "text",
+                    required: false,
+                    description: "e.g. rate(5 minutes) or cron(0 12 * * ? *)"
+                },
+                Json {
+                    key: "eventPattern",
+                    label: "Event Pattern (JSON)",
+                    kind: "text",
+                    required: false,
+                    description: "JSON event pattern (provide either schedule or pattern)"
+                },
+                Json { key: "description", label: "Description", kind: "text", required: false }
+            ]
+        })
+    }
+
+    if typeId == "mq-broker" {
+        return configOk(Json {
+            fields: [
+                Json { key: "brokerName", label: "Broker Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "engineType",
+                    label: "Engine",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "ACTIVEMQ", label: "ActiveMQ" },
+                        Json { id: "RABBITMQ", label: "RabbitMQ" }
+                    ],
+                    defaultValue: "RABBITMQ"
+                },
+                Json {
+                    key: "hostInstanceType",
+                    label: "Instance Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "mq.t3.micro", label: "mq.t3.micro" },
+                        Json { id: "mq.m5.large", label: "mq.m5.large" },
+                        Json { id: "mq.m5.xlarge", label: "mq.m5.xlarge" }
+                    ],
+                    defaultValue: "mq.t3.micro"
+                },
+                Json {
+                    key: "deploymentMode",
+                    label: "Deployment Mode",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "SINGLE_INSTANCE", label: "Single Instance" },
+                        Json { id: "ACTIVE_STANDBY_MULTI_AZ", label: "Active/Standby Multi-AZ" },
+                        Json { id: "CLUSTER_MULTI_AZ", label: "Cluster Multi-AZ" }
+                    ],
+                    defaultValue: "SINGLE_INSTANCE"
+                },
+                Json { key: "username", label: "Admin Username", kind: "text", required: true, defaultValue: "admin" },
+                Json { key: "password", label: "Admin Password", kind: "text", required: true }
+            ]
+        })
+    }
+
+    return createNotHandled()
+}
+
+export func messagingCreateResource(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    if typeId == "sqs-queue" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        rawName := fieldOr(fields, "queueName", "")
+        isFifo := fieldOr(fields, "fifo", "") == "true"
+        queueName := isFifo ? stripSuffix(rawName, ".fifo") + ".fifo" : rawName
+        var body = Json { QueueName: queueName }
+        if isFifo {
+            body = body.set("Attributes", Json { FifoQueue: "true" })
+        }
+        res := jsonCall(rCreds, http, "sqs", "AmazonSQS.CreateQueue", body)
+        if !res.flag("ok") { return wrapCallErr(res) }
+        queueUrl := res.get("data").text("QueueUrl")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "sqs-queue",
+            queueName,
+            queueName,
+            Json {
+                queueName,
+                region,
+                queueUrl,
+                approximateMessages: 0,
+                approximateMessagesDelayed: 0,
+                approximateMessagesNotVisible: 0,
+                isFifo: endsWith(queueName, ".fifo")
+            },
+            Json { queueArn: "" },
+            nowIso
+        ))
+    }
+
+    if typeId == "sns-topic" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        rawName := fieldOr(fields, "topicName", "")
+        isFifo := fieldOr(fields, "fifo", "") == "true"
+        topicName := isFifo ? stripSuffix(rawName, ".fifo") + ".fifo" : rawName
+        var body = Json { Name: topicName }
+        if isFifo {
+            body = body.set("Attributes", Json { FifoTopic: "true" })
+        }
+        res := jsonCall(rCreds, http, "sns", "SNS.CreateTopic", body)
+        if !res.flag("ok") { return wrapCallErr(res) }
+        topicArn := res.get("data").text("TopicArn")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "sns-topic",
+            topicName,
+            topicName,
+            Json {
+                topicName,
+                region,
+                topicArn,
+                subscriptionCount: 0,
+                isFifo: endsWith(topicName, ".fifo")
+            },
+            Json { topicArn },
+            nowIso
+        ))
+    }
+
+    if typeId == "kinesis-stream" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        streamName := fieldOr(fields, "streamName", "")
+        shardCount := parseNumberOr(fieldNonEmpty(fields, "shardCount", "1"), 1)
+        res := jsonCall(rCreds, http, "kinesis", "Kinesis_20131202.CreateStream", Json {
+            StreamName: streamName,
+            ShardCount: shardCount
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "kinesis-stream",
+            streamName,
+            streamName,
+            Json {
+                streamName,
+                region,
+                status: "CREATING",
+                shardCount,
+                retentionPeriodHours: 24,
+                streamModeDetails: "PROVISIONED",
+                encryptionType: "NONE"
+            },
+            Json { streamArn: "" },
+            nowIso
+        ))
+    }
+
+    if typeId == "eventbridge-rule" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        scheduleExpr := fieldOr(fields, "scheduleExpression", "")
+        eventPattern := fieldOr(fields, "eventPattern", "")
+        description := fieldOr(fields, "description", "")
+        var body = Json { Name: name }
+        if scheduleExpr != "" { body = body.set("ScheduleExpression", jsonValue(scheduleExpr)) }
+        if eventPattern != "" { body = body.set("EventPattern", jsonValue(eventPattern)) }
+        if description != "" { body = body.set("Description", jsonValue(description)) }
+        res := jsonCall(rCreds, http, "events", "AWSEvents.PutRule", body)
+        if !res.flag("ok") { return wrapCallErr(res) }
+        ruleArn := res.get("data").text("RuleArn")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "eventbridge-rule",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                state: "ENABLED",
+                eventBusName: "default",
+                scheduleExpression: scheduleExpr,
+                description
+            },
+            Json { ruleArn },
+            nowIso
+        ))
+    }
+
+    if typeId == "mq-broker" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        brokerName := fieldOr(fields, "brokerName", "")
+        engineType := fieldNonEmpty(fields, "engineType", "RABBITMQ")
+        engineVersion := engineType == "ACTIVEMQ" ? "5.19" : "3.13"
+        hostInstanceType := fieldNonEmpty(fields, "hostInstanceType", "mq.t3.micro")
+        deploymentMode := fieldNonEmpty(fields, "deploymentMode", "SINGLE_INSTANCE")
+        bodyObj := Json {
+            BrokerName: brokerName,
+            EngineType: engineType,
+            EngineVersion: engineVersion,
+            HostInstanceType: hostInstanceType,
+            DeploymentMode: deploymentMode,
+            PubliclyAccessible: false,
+            Users: [
+                Json {
+                    Username: fieldNonEmpty(fields, "username", "admin"),
+                    Password: fieldOr(fields, "password", "")
+                }
+            ]
+        }
+        res := restJsonCall(rCreds, http, "mq", "/v1/brokers", bodyObj, "POST")
+        if !res.flag("ok") { return wrapCallErr(res) }
+        data := res.get("data")
+        brokerId := data.text("BrokerId")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "mq-broker",
+            brokerId,
+            brokerName,
+            Json {
+                brokerName,
+                region,
+                brokerId,
+                engineType,
+                engineVersion,
+                hostInstanceType,
+                deploymentMode,
+                status: "CREATION_IN_PROGRESS"
+            },
+            Json {
+                brokerArn: data.text("BrokerArn"),
+                consoleUrl: ""
+            },
+            nowIso
+        ))
+    }
+
+    return createNotHandled()
+}
+
+// ---------------------------------------------------------------------------
+// IAM (create-handlers/iam.ts)
+// ---------------------------------------------------------------------------
+
+func parsePolicyArns(raw: string) string[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() != "array" { return [] }
+    var out: string[] = []
+    for item in parsed.list() {
+        if item.kind() == "string" {
+            out.push(item.asText())
+        }
+    }
+    return out
+}
+
+func loadIamPolicyPickerOptions(creds: Json, http: HttpHostServices) Json[] {
+    awsTask := spawn listAllIamPolicies(creds, http, "AWS")
+    localTask := spawn listAllIamPolicies(creds, http, "Local")
+    awsRes := awsTask.result()
+    localRes := localTask.result()
+
+    var policies: Json[] = []
+    if awsRes.flag("ok") {
+        for opt in policiesToOptions(awsRes.rows("items"), "AWS Managed") {
+            policies.push(opt)
+        }
+    }
+    if localRes.flag("ok") {
+        for opt in policiesToOptions(localRes.rows("items"), "Customer Managed") {
+            policies.push(opt)
+        }
+    }
+    return policies
+}
+
+export func iamGetCreateConfig(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if typeId == "iam-role" {
+        policies := loadIamPolicyPickerOptions(creds, http)
+        return configOk(Json {
+            fields: [
+                Json { key: "roleName", label: "Role Name", kind: "text", required: true },
+                Json { key: "description", label: "Description", kind: "text", required: false },
+                Json {
+                    key: "assumeRolePolicyDocument",
+                    label: "Assume Role Policy (JSON)",
+                    kind: "text",
+                    required: false,
+                    multiline: true,
+                    description: "Trust policy JSON (defaults to EC2 assume role)",
+                    defaultValue: "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"
+                },
+                Json {
+                    key: "attachedPolicies",
+                    label: "Attached Policies",
+                    kind: "policy-picker",
+                    required: false,
+                    description: "Managed IAM policies to attach to this role",
+                    policies
+                }
+            ]
+        })
+    }
+
+    if typeId == "iam-user" {
+        policies := loadIamPolicyPickerOptions(creds, http)
+        return configOk(Json {
+            fields: [
+                Json { key: "userName", label: "User Name", kind: "text", required: true },
+                Json {
+                    key: "attachedPolicies",
+                    label: "Attached Policies",
+                    kind: "policy-picker",
+                    required: false,
+                    description: "Managed IAM policies to attach to this user",
+                    policies
+                }
+            ]
+        })
+    }
+
+    return createNotHandled()
+}
+
+export func iamCreateResource(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    if typeId == "iam-role" {
+        roleName := fieldOr(fields, "roleName", "")
+        defaultPolicy := "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ec2.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"
+        policyDoc := fieldNonEmpty(fields, "assumeRolePolicyDocument", defaultPolicy)
+        description := fieldOr(fields, "description", "")
+        var createParams = Json {
+            RoleName: roleName,
+            AssumeRolePolicyDocument: policyDoc
+        }
+        if description != "" {
+            createParams = createParams.set("Description", jsonValue(description))
+        }
+        res := queryPostCall(creds, http, "iam", "CreateRole", "2010-05-08", createParams)
+        if !res.flag("ok") { return wrapCallErr(res) }
+        role := res.get("data").get("CreateRoleResult").get("Role")
+        for arn in parsePolicyArns(fieldOr(fields, "attachedPolicies", "")) {
+            attachRes := queryPostCall(creds, http, "iam", "AttachRolePolicy", "2010-05-08", Json {
+                RoleName: roleName,
+                PolicyArn: arn
+            })
+            if !attachRes.flag("ok") { return wrapCallErr(attachRes) }
+        }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "iam-role",
+            roleName,
+            roleName,
+            Json {
+                roleName,
+                roleId: role.text("RoleId"),
+                path: role.text("Path") != "" ? role.text("Path") : "/",
+                createDate: nowIso,
+                description,
+                maxSessionDuration: 3600
+            },
+            Json { roleArn: role.text("Arn") },
+            nowIso
+        ))
+    }
+
+    if typeId == "iam-user" {
+        userName := fieldOr(fields, "userName", "")
+        res := queryPostCall(creds, http, "iam", "CreateUser", "2010-05-08", Json {
+            UserName: userName
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        user := res.get("data").get("CreateUserResult").get("User")
+        for arn in parsePolicyArns(fieldOr(fields, "attachedPolicies", "")) {
+            attachRes := queryPostCall(creds, http, "iam", "AttachUserPolicy", "2010-05-08", Json {
+                UserName: userName,
+                PolicyArn: arn
+            })
+            if !attachRes.flag("ok") { return wrapCallErr(attachRes) }
+        }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "iam-user",
+            userName,
+            userName,
+            Json {
+                userName,
+                userId: user.text("UserId"),
+                path: user.text("Path") != "" ? user.text("Path") : "/",
+                createDate: nowIso,
+                passwordLastUsed: ""
+            },
+            Json { userArn: user.text("Arn") },
+            nowIso
+        ))
+    }
+
+    return createNotHandled()
+}
+
+// ---------------------------------------------------------------------------
+// Observability (create-handlers/observability.ts)
+// ---------------------------------------------------------------------------
+
+export func observabilityGetCreateConfig(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    defaultRegion := creds.text("region")
+
+    if typeId == "cloudwatch-log-group" {
+        return configOk(Json {
+            fields: [
+                Json {
+                    key: "logGroupName",
+                    label: "Log Group Name",
+                    kind: "text",
+                    required: true,
+                    description: "e.g. /aws/lambda/my-function"
+                },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "retentionInDays",
+                    label: "Retention (days)",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "0", label: "Never expire" },
+                        Json { id: "1", label: "1 day" },
+                        Json { id: "7", label: "7 days" },
+                        Json { id: "14", label: "14 days" },
+                        Json { id: "30", label: "30 days" },
+                        Json { id: "60", label: "60 days" },
+                        Json { id: "90", label: "90 days" },
+                        Json { id: "180", label: "6 months" },
+                        Json { id: "365", label: "1 year" }
+                    ],
+                    defaultValue: "0"
+                }
+            ]
+        })
+    }
+
+    if typeId == "cloudwatch-alarm" {
+        return configOk(Json {
+            fields: [
+                Json { key: "alarmName", label: "Alarm Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json { key: "namespace", label: "Namespace", kind: "text", required: true, description: "e.g. AWS/EC2" },
+                Json { key: "metricName", label: "Metric Name", kind: "text", required: true, description: "e.g. CPUUtilization" },
+                Json {
+                    key: "comparisonOperator",
+                    label: "Comparison Operator",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "GreaterThanThreshold", label: "> Threshold" },
+                        Json { id: "GreaterThanOrEqualToThreshold", label: ">= Threshold" },
+                        Json { id: "LessThanThreshold", label: "< Threshold" },
+                        Json { id: "LessThanOrEqualToThreshold", label: "<= Threshold" }
+                    ],
+                    defaultValue: "GreaterThanThreshold"
+                },
+                Json { key: "threshold", label: "Threshold", kind: "number", required: true, defaultValue: "80" },
+                Json { key: "period", label: "Period (seconds)", kind: "number", required: true, defaultValue: "300", minValue: 10 },
+                Json { key: "evaluationPeriods", label: "Evaluation Periods", kind: "number", required: true, defaultValue: "1", minValue: 1 },
+                Json {
+                    key: "statistic",
+                    label: "Statistic",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "Average", label: "Average" },
+                        Json { id: "Sum", label: "Sum" },
+                        Json { id: "Minimum", label: "Minimum" },
+                        Json { id: "Maximum", label: "Maximum" },
+                        Json { id: "SampleCount", label: "Sample Count" }
+                    ],
+                    defaultValue: "Average"
+                }
+            ]
+        })
+    }
+
+    if typeId == "cloudtrail-trail" {
+        bucketsRes := xmlGetCall(creds, http, "s3", "/")
+        bucketList := bucketsRes.flag("ok") ? xmlList(bucketsRes.get("data"), "Buckets", "Bucket") : []
+        var bucketOptions: Json[] = []
+        for b in bucketList {
+            bName := b.text("Name")
+            bucketOptions.push(Json { id: bName, label: bName })
+        }
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Trail Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "s3BucketName",
+                    label: "S3 Bucket",
+                    kind: "select",
+                    required: true,
+                    options: bucketOptions,
+                    description: "S3 bucket for log file delivery"
+                },
+                Json {
+                    key: "isMultiRegion",
+                    label: "Multi-Region",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "true", label: "Yes" },
+                        Json { id: "false", label: "No" }
+                    ],
+                    defaultValue: "true"
+                },
+                Json {
+                    key: "includeGlobalServiceEvents",
+                    label: "Include Global Events",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "true", label: "Yes" },
+                        Json { id: "false", label: "No" }
+                    ],
+                    defaultValue: "true"
+                }
+            ]
+        })
+    }
+
+    return createNotHandled()
+}
+
+export func observabilityCreateResource(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    if typeId == "cloudwatch-log-group" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        logGroupName := fieldOr(fields, "logGroupName", "")
+        res := jsonCall(rCreds, http, "logs", "Logs_20140328.CreateLogGroup", Json { logGroupName })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        retention := parseNumberOr(fieldNonEmpty(fields, "retentionInDays", "0"), 0)
+        if retention > 0 {
+            retRes := jsonCall(rCreds, http, "logs", "Logs_20140328.PutRetentionPolicy", Json {
+                logGroupName,
+                retentionInDays: retention
+            })
+            if !retRes.flag("ok") { return wrapCallErr(retRes) }
+        }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "cloudwatch-log-group",
+            logGroupName,
+            logGroupName,
+            Json {
+                logGroupName,
+                region,
+                storedBytes: 0,
+                retentionInDays: retention,
+                metricFilterCount: 0,
+                kmsKeyId: ""
+            },
+            Json { logGroupArn: "" },
+            nowIso
+        ))
+    }
+
+    if typeId == "cloudwatch-alarm" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        alarmName := fieldOr(fields, "alarmName", "")
+        namespace := fieldOr(fields, "namespace", "")
+        metricName := fieldOr(fields, "metricName", "")
+        comparisonOperator := fieldNonEmpty(fields, "comparisonOperator", "GreaterThanThreshold")
+        threshold := parseNumberOr(fieldNonEmpty(fields, "threshold", "80"), 80)
+        period := parseNumberOr(fieldNonEmpty(fields, "period", "300"), 300)
+        evalPeriods := parseNumberOr(fieldNonEmpty(fields, "evaluationPeriods", "1"), 1)
+        statistic := fieldNonEmpty(fields, "statistic", "Average")
+        res := queryPostCall(rCreds, http, "monitoring", "PutMetricAlarm", "2010-08-01", Json {
+            AlarmName: alarmName,
+            Namespace: namespace,
+            MetricName: metricName,
+            ComparisonOperator: comparisonOperator,
+            Threshold: "" + threshold,
+            Period: "" + period,
+            EvaluationPeriods: "" + evalPeriods,
+            Statistic: statistic
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "cloudwatch-alarm",
+            alarmName,
+            alarmName,
+            Json {
+                alarmName,
+                region,
+                state: "INSUFFICIENT_DATA",
+                metricName,
+                namespace,
+                comparisonOperator,
+                threshold,
+                period,
+                actionsEnabled: true
+            },
+            Json { alarmArn: "" },
+            nowIso
+        ))
+    }
+
+    if typeId == "cloudtrail-trail" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        s3BucketName := fieldOr(fields, "s3BucketName", "")
+        isMultiRegion := fieldOr(fields, "isMultiRegion", "") == "true"
+        includeGlobal := fieldOr(fields, "includeGlobalServiceEvents", "") != "false"
+        res := jsonCall(rCreds, http, "cloudtrail", "com.amazonaws.cloudtrail.v20131101.CloudTrail_20131101.CreateTrail", Json {
+            Name: name,
+            S3BucketName: s3BucketName,
+            IsMultiRegionTrail: isMultiRegion,
+            IncludeGlobalServiceEvents: includeGlobal
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "cloudtrail-trail",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                s3BucketName,
+                isMultiRegion,
+                isOrganizationTrail: false,
+                logFileValidationEnabled: false,
+                includeGlobalServiceEvents: includeGlobal,
+                status: true
+            },
+            Json { trailArn: "" },
+            nowIso
+        ))
+    }
+
+    return createNotHandled()
+}
+
+// ---------------------------------------------------------------------------
+// Management (create-handlers/management.ts)
+// ---------------------------------------------------------------------------
+
+export func managementGetCreateConfig(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    defaultRegion := creds.text("region")
+
+    if typeId == "secrets-manager-secret" {
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Secret Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json { key: "description", label: "Description", kind: "text", required: false },
+                Json { key: "secretValue", label: "Secret Value", kind: "text", required: true }
+            ]
+        })
+    }
+
+    if typeId == "ssm-parameter" {
+        return configOk(Json {
+            fields: [
+                Json {
+                    key: "name",
+                    label: "Parameter Name",
+                    kind: "text",
+                    required: true,
+                    description: "e.g. /app/config/key"
+                },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "type",
+                    label: "Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "String", label: "String" },
+                        Json { id: "SecureString", label: "SecureString" },
+                        Json { id: "StringList", label: "StringList" }
+                    ],
+                    defaultValue: "String"
+                },
+                Json { key: "value", label: "Value", kind: "text", required: true }
+            ]
+        })
+    }
+
+    if typeId == "glue-database" {
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Database Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json { key: "description", label: "Description", kind: "text", required: false }
+            ]
+        })
+    }
+
+    if typeId == "step-function" {
+        aslDefault := "{\n  \"Comment\": \"A minimal state machine that returns a greeting\",\n  \"StartAt\": \"Hello\",\n  \"States\": {\n    \"Hello\": {\n      \"Type\": \"Pass\",\n      \"Result\": \"Hello from Step Functions!\",\n      \"End\": true\n    }\n  }\n}\n"
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "definition",
+                    label: "Definition (ASL JSON)",
+                    kind: "code",
+                    codeLanguage: "json",
+                    required: true,
+                    defaultValue: aslDefault,
+                    description: "State machine definition in Amazon States Language (JSON)"
+                },
+                Json {
+                    key: "type",
+                    label: "Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "STANDARD", label: "Standard" },
+                        Json { id: "EXPRESS", label: "Express" }
+                    ],
+                    defaultValue: "STANDARD"
+                },
+                Json {
+                    key: "roleArn",
+                    label: "IAM Role ARN",
+                    kind: "text",
+                    required: true,
+                    description: "IAM role ARN for the state machine"
+                }
+            ]
+        })
+    }
+
+    if typeId == "cloudformation-stack" {
+        templateDefault := "AWSTemplateFormatVersion: \"2010-09-09\"\nDescription: Minimal stack created by Infrawrench\n\nResources:\n  Placeholder:\n    Type: AWS::CloudFormation::WaitConditionHandle\n"
+        return configOk(Json {
+            fields: [
+                Json { key: "stackName", label: "Stack Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "templateBody",
+                    label: "Template Body",
+                    kind: "code",
+                    codeLanguage: "yaml",
+                    required: true,
+                    defaultValue: templateDefault,
+                    description: "CloudFormation template (YAML or JSON)"
+                }
+            ]
+        })
+    }
+
+    if typeId == "codebuild-project" {
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Project Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "sourceType",
+                    label: "Source Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "CODECOMMIT", label: "CodeCommit" },
+                        Json { id: "GITHUB", label: "GitHub" },
+                        Json { id: "S3", label: "S3" },
+                        Json { id: "BITBUCKET", label: "Bitbucket" },
+                        Json { id: "NO_SOURCE", label: "No Source" }
+                    ],
+                    defaultValue: "NO_SOURCE"
+                },
+                Json {
+                    key: "sourceLocation",
+                    label: "Source Location",
+                    kind: "text",
+                    required: false,
+                    description: "Repository URL or S3 path"
+                },
+                Json {
+                    key: "image",
+                    label: "Build Image",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "aws/codebuild/amazonlinux-x86_64-standard:5.0", label: "Amazon Linux 2023 x86_64 standard:5.0" },
+                        Json { id: "aws/codebuild/amazonlinux-aarch64-standard:3.0", label: "Amazon Linux 2023 aarch64 standard:3.0" },
+                        Json { id: "aws/codebuild/standard:7.0", label: "Ubuntu standard:7.0" },
+                        Json { id: "aws/codebuild/standard:6.0", label: "Ubuntu standard:6.0" }
+                    ],
+                    defaultValue: "aws/codebuild/amazonlinux-x86_64-standard:5.0"
+                },
+                Json {
+                    key: "computeType",
+                    label: "Compute Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "BUILD_GENERAL1_SMALL", label: "Small (3 GB, 2 vCPU)" },
+                        Json { id: "BUILD_GENERAL1_MEDIUM", label: "Medium (7 GB, 4 vCPU)" },
+                        Json { id: "BUILD_GENERAL1_LARGE", label: "Large (15 GB, 8 vCPU)" }
+                    ],
+                    defaultValue: "BUILD_GENERAL1_SMALL"
+                },
+                Json {
+                    key: "serviceRole",
+                    label: "Service Role ARN",
+                    kind: "text",
+                    required: true,
+                    description: "IAM role ARN for CodeBuild"
+                },
+                Json {
+                    key: "buildspec",
+                    label: "Buildspec",
+                    kind: "code",
+                    codeLanguage: "yaml",
+                    required: true,
+                    defaultValue: "version: 0.2\nphases:\n  build:\n    commands:\n      - echo Hello\n",
+                    description: "Inline buildspec used when the source type does not provide one"
+                }
+            ]
+        })
+    }
+
+    if typeId == "apprunner-service" {
+        return configOk(Json {
+            fields: [
+                Json { key: "serviceName", label: "Service Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "imageUri",
+                    label: "Container Image URI",
+                    kind: "text",
+                    required: true,
+                    description: "e.g. public.ecr.aws/nginx/nginx:latest"
+                },
+                Json {
+                    key: "port",
+                    label: "Port",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "8080",
+                    minValue: 1,
+                    maxValue: 65535
+                },
+                Json {
+                    key: "cpu",
+                    label: "CPU",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "256", label: "0.25 vCPU" },
+                        Json { id: "512", label: "0.5 vCPU" },
+                        Json { id: "1024", label: "1 vCPU" },
+                        Json { id: "2048", label: "2 vCPU" },
+                        Json { id: "4096", label: "4 vCPU" }
+                    ],
+                    defaultValue: "1024"
+                },
+                Json {
+                    key: "memory",
+                    label: "Memory",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "512", label: "0.5 GB" },
+                        Json { id: "1024", label: "1 GB" },
+                        Json { id: "2048", label: "2 GB" },
+                        Json { id: "3072", label: "3 GB" },
+                        Json { id: "4096", label: "4 GB" }
+                    ],
+                    defaultValue: "2048"
+                }
+            ]
+        })
+    }
+
+    return createNotHandled()
+}
+
+export func managementCreateResource(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    if typeId == "secrets-manager-secret" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        description := fieldOr(fields, "description", "")
+        var body = Json {
+            Name: name,
+            SecretString: fieldOr(fields, "secretValue", "")
+        }
+        if description != "" {
+            body = body.set("Description", jsonValue(description))
+        }
+        res := jsonCall(rCreds, http, "secretsmanager", "secretsmanager.CreateSecret", body)
+        if !res.flag("ok") { return wrapCallErr(res) }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "secrets-manager-secret",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                description,
+                lastAccessedDate: "",
+                lastChangedDate: "",
+                lastRotatedDate: "",
+                createdDate: nowIso,
+                rotationEnabled: false
+            },
+            Json { secretArn: res.get("data").text("ARN") },
+            nowIso
+        ))
+    }
+
+    if typeId == "ssm-parameter" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        paramType := fieldNonEmpty(fields, "type", "String")
+        res := jsonCall(rCreds, http, "ssm", "AmazonSSM.PutParameter", Json {
+            Name: name,
+            Type: paramType,
+            Value: fieldOr(fields, "value", "")
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        slash := startsWith(name, "/") ? "" : "/"
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "ssm-parameter",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                "type": paramType,
+                version: 1,
+                tier: "Standard",
+                lastModifiedDate: nowIso,
+                dataType: "text"
+            },
+            Json {
+                parameterArn: "arn:aws:ssm:" + region + ":" + accountId + ":parameter" + slash + name,
+                parameterValue: ""
+            },
+            nowIso
+        ))
+    }
+
+    if typeId == "glue-database" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        description := fieldOr(fields, "description", "")
+        var dbInput = Json { Name: name }
+        if description != "" {
+            dbInput = dbInput.set("Description", jsonValue(description))
+        }
+        res := jsonCall(rCreds, http, "glue", "AWSGlue.CreateDatabase", Json {
+            DatabaseInput: dbInput
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "glue-database",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                description,
+                locationUri: "",
+                createTime: nowIso,
+                catalogId: accountId
+            },
+            Json {},
+            nowIso
+        ))
+    }
+
+    if typeId == "step-function" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        smType := fieldNonEmpty(fields, "type", "STANDARD")
+        res := jsonCall(rCreds, http, "states", "AWSStepFunctions.CreateStateMachine", Json {
+            name,
+            definition: fieldNonEmpty(fields, "definition", "{}"),
+            "type": smType,
+            roleArn: fieldOr(fields, "roleArn", "")
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "step-function",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                status: "ACTIVE",
+                "type": smType,
+                creationDate: nowIso
+            },
+            Json { stateMachineArn: res.get("data").text("stateMachineArn") },
+            nowIso
+        ))
+    }
+
+    if typeId == "cloudformation-stack" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        stackName := fieldOr(fields, "stackName", "")
+        res := jsonCall(rCreds, http, "cloudformation", "CloudFormation.CreateStack", Json {
+            StackName: stackName,
+            TemplateBody: fieldOr(fields, "templateBody", "")
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "cloudformation-stack",
+            stackName,
+            stackName,
+            Json {
+                stackName,
+                region,
+                stackId: "",
+                status: "CREATE_IN_PROGRESS",
+                description: "",
+                driftStatus: "",
+                enableTerminationProtection: false
+            },
+            Json { stackArn: "" },
+            nowIso
+        ))
+    }
+
+    if typeId == "codebuild-project" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        sourceType := fieldNonEmpty(fields, "sourceType", "NO_SOURCE")
+        sourceLocation := fieldOr(fields, "sourceLocation", "")
+        buildspec := fieldOr(fields, "buildspec", "")
+        image := fieldNonEmpty(fields, "image", "aws/codebuild/amazonlinux-x86_64-standard:5.0")
+        computeType := fieldNonEmpty(fields, "computeType", "BUILD_GENERAL1_SMALL")
+        var sourceObj = Json { "type": sourceType }
+        if sourceLocation != "" { sourceObj = sourceObj.set("location", jsonValue(sourceLocation)) }
+        if buildspec != "" { sourceObj = sourceObj.set("buildspec", jsonValue(buildspec)) }
+        res := jsonCall(rCreds, http, "codebuild", "CodeBuild_20161006.CreateProject", Json {
+            name,
+            source: sourceObj,
+            artifacts: Json { "type": "NO_ARTIFACTS" },
+            environment: Json {
+                "type": "LINUX_CONTAINER",
+                image,
+                computeType
+            },
+            serviceRole: fieldOr(fields, "serviceRole", "")
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        p := res.get("data").get("project")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "codebuild-project",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                description: "",
+                sourceType,
+                environment: image,
+                computeType,
+                lastBuildStatus: "",
+                badge: false
+            },
+            Json { projectArn: p.text("arn") },
+            nowIso
+        ))
+    }
+
+    if typeId == "apprunner-service" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        serviceName := fieldOr(fields, "serviceName", "")
+        cpu := fieldNonEmpty(fields, "cpu", "1024")
+        memory := fieldNonEmpty(fields, "memory", "2048")
+        res := jsonCall(rCreds, http, "apprunner", "AppRunner.CreateService", Json {
+            ServiceName: serviceName,
+            SourceConfiguration: Json {
+                ImageRepository: Json {
+                    ImageIdentifier: fieldOr(fields, "imageUri", ""),
+                    ImageRepositoryType: "ECR_PUBLIC",
+                    ImageConfiguration: Json {
+                        Port: fieldNonEmpty(fields, "port", "8080")
+                    }
+                },
+                AutoDeploymentsEnabled: false
+            },
+            InstanceConfiguration: Json {
+                Cpu: cpu,
+                Memory: memory
+            }
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        svc := res.get("data").get("Service")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "apprunner-service",
+            serviceName,
+            serviceName,
+            Json {
+                serviceName,
+                region,
+                status: svc.text("Status") != "" ? svc.text("Status") : "OPERATION_IN_PROGRESS",
+                serviceId: svc.text("ServiceId"),
+                sourceType: "IMAGE",
+                cpu,
+                memory
+            },
+            Json {
+                serviceUrl: svc.text("ServiceUrl"),
+                serviceArn: svc.text("ServiceArn")
+            },
+            nowIso
+        ))
+    }
+
+    return createNotHandled()
+}
+
+// ---------------------------------------------------------------------------
+// Top-level dispatchers (create-handlers.ts)
+// ---------------------------------------------------------------------------
+
+func finalizeCreateConfig(instancePricing: InstancePricingHostServices, typeId: string, res: Json) Json {
+    if res.flag("ok") {
+        return Json {
+            ok: true,
+            config: withCurrentInstanceSizes(instancePricing, typeId, res.get("config"))
+        }
+    }
+    return Json { ok: false, error: res.text("error") }
+}
+
+export func awsGetCreateConfig(
+    creds: Json,
+    http: HttpHostServices,
+    instancePricing: InstancePricingHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    r1 := computeGetCreateConfig(creds, http, typeId, parentResourceId)
+    if r1.flag("handled") { return finalizeCreateConfig(instancePricing, typeId, r1) }
+
+    r2 := networkingGetCreateConfig(creds, http, typeId, parentResourceId)
+    if r2.flag("handled") { return finalizeCreateConfig(instancePricing, typeId, r2) }
+
+    r3 := storageGetCreateConfig(creds, http, typeId, parentResourceId)
+    if r3.flag("handled") { return finalizeCreateConfig(instancePricing, typeId, r3) }
+
+    r4 := databaseGetCreateConfig(creds, http, typeId, parentResourceId)
+    if r4.flag("handled") { return finalizeCreateConfig(instancePricing, typeId, r4) }
+
+    r5 := messagingGetCreateConfig(creds, http, typeId, parentResourceId)
+    if r5.flag("handled") { return finalizeCreateConfig(instancePricing, typeId, r5) }
+
+    r6 := iamGetCreateConfig(creds, http, typeId, parentResourceId)
+    if r6.flag("handled") { return finalizeCreateConfig(instancePricing, typeId, r6) }
+
+    r7 := observabilityGetCreateConfig(creds, http, typeId, parentResourceId)
+    if r7.flag("handled") { return finalizeCreateConfig(instancePricing, typeId, r7) }
+
+    r8 := managementGetCreateConfig(creds, http, typeId, parentResourceId)
+    if r8.flag("handled") { return finalizeCreateConfig(instancePricing, typeId, r8) }
+
+    return Json {
+        ok: false,
+        error: "AWS plugin: getCreateConfig not supported for type \"" + typeId + "\""
+    }
+}
+
+func finalizeCreateResource(res: Json) Json {
+    if res.flag("ok") {
+        return Json { ok: true, resource: res.get("resource") }
+    }
+    return Json { ok: false, error: res.text("error") }
+}
+
+export func awsCreateResource(
+    creds: Json,
+    http: HttpHostServices,
+    getResourceFn: (typeId: string, resId: string, accountId: string) => Json,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    r1 := computeCreateResource(creds, http, typeId, accountId, fields, parentResourceId)
+    if r1.flag("handled") { return finalizeCreateResource(r1) }
+
+    r2 := networkingCreateResource(creds, http, getResourceFn, typeId, accountId, fields, parentResourceId)
+    if r2.flag("handled") { return finalizeCreateResource(r2) }
+
+    r3 := storageCreateResource(creds, http, typeId, accountId, fields, parentResourceId)
+    if r3.flag("handled") { return finalizeCreateResource(r3) }
+
+    r4 := databaseCreateResource(creds, http, typeId, accountId, fields, parentResourceId)
+    if r4.flag("handled") { return finalizeCreateResource(r4) }
+
+    r5 := messagingCreateResource(creds, http, typeId, accountId, fields, parentResourceId)
+    if r5.flag("handled") { return finalizeCreateResource(r5) }
+
+    r6 := iamCreateResource(creds, http, typeId, accountId, fields, parentResourceId)
+    if r6.flag("handled") { return finalizeCreateResource(r6) }
+
+    r7 := observabilityCreateResource(creds, http, typeId, accountId, fields, parentResourceId)
+    if r7.flag("handled") { return finalizeCreateResource(r7) }
+
+    r8 := managementCreateResource(creds, http, typeId, accountId, fields, parentResourceId)
+    if r8.flag("handled") { return finalizeCreateResource(r8) }
+
+    return Json {
+        ok: false,
+        error: "AWS plugin: createResource not supported for type \"" + typeId + "\""
+    }
+}

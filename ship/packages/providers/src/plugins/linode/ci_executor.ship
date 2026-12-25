@@ -1,0 +1,232 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join, len, substring, startsWith, toBase64 } from "std/str"
+import { max, ceil } from "std/math"
+import { testPattern, findMatches } from "std/regex"
+import { randomBytesHex } from "std/crypto"
+import { includes } from "std/collections"
+import {
+    ciComputeKey,
+    ciTagStrings,
+    ciTagsFromStrings
+} from "@infrawrench/ship-plugin-base"
+import { linodeGet, linodeGetAll, linodePost, linodeDelete, xFilter } from "./api"
+
+export func ciDefaultMachine() string { return "g6-standard-2" }
+export func ciDefaultImage() string { return "linode/ubuntu24.04" }
+export func ciDefaultRegion() string { return "us-east" }
+
+func ciCloudInitScript(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    var body = bootstrap
+    if startsWith(body, "#!") {
+        matches := findMatches("^#![^\\n]*\\n", "", body).list()
+        if matches.length > 0 && matches[0].list().length > 0 {
+            head := matches[0].list()[0].asText()
+            body = substring(body, len(head), len(body))
+        }
+    }
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+func ciThrowawayPassword() string {
+    return "Iw1!" + randomBytesHex(24)
+}
+
+export func linodeCiMachineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func ciTagMarker(tagKey: string) string {
+    var obj = Json {}
+    obj = obj.set(tagKey, jsonValue(""))
+    strs := ciTagStrings(obj)
+    return strs.length > 0 ? strs[0] : tagKey
+}
+
+export func scopesAllowLinodes(header: string) bool {
+    if header == "" { return false }
+    matches := findMatches("[^\\s,]+", "", header).list()
+    var scopes: string[] = []
+    for m in matches {
+        parts := m.list()
+        if parts.length > 0 && parts[0].asText() != "" {
+            scopes.push(parts[0].asText())
+        }
+    }
+    return includes(scopes, "*") || includes(scopes, "linodes:read_write")
+}
+
+func handleOf(inst: Json, region: string) Json {
+    id := inst.text("id")
+    return Json {
+        id,
+        region,
+        label: "linode " + id + " (" + region + ")"
+    }
+}
+
+export func instanceBody(spec: Json) Json {
+    region := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    machine := spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine()
+    image := spec.text("image") != "" ? spec.text("image") : ciDefaultImage()
+    script := ciCloudInitScript(spec.text("bootstrap"), spec.num("maxSeconds"))
+    return Json {
+        label: linodeCiMachineName(spec),
+        region,
+        "type": machine,
+        image,
+        root_pass: ciThrowawayPassword(),
+        tags: ciTagStrings(spec.get("tags")),
+        metadata: Json { user_data: toBase64(script) },
+        booted: true,
+        backups_enabled: false,
+        private_ip: false
+    }
+}
+
+func utcTimestamp(created: string) string {
+    if created == "" { return "" }
+    return testPattern("([zZ]|[+-]\\d\\d:?\\d\\d)$", "", created) ? created : created + "Z"
+}
+
+export func linodeCiPreflight(cfg: Json, http: HttpHostServices, kind: string, region: string) Json {
+    if kind != "vm" {
+        return Json { ok: false, error: "Linode runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    where := region != "" ? region : ciDefaultRegion()
+    var missing: Json[] = []
+    var problems: string[] = []
+
+    profRes := linodeGet(cfg, http, "/profile", Json {}, Json {})
+    if !profRes.flag("ok") { return profRes }
+    headers := profRes.get("headers")
+    scopeVal := headers.kind() == "object" ? headers.get("x-oauth-scopes") : jsonValue(null)
+    if scopeVal.exists() && scopeVal.kind() == "string" && !scopesAllowLinodes(scopeVal.asText()) {
+        missing.push(Json {
+            permission: "linodes:read_write",
+            label: "Create, follow and delete the job's Linode"
+        })
+    }
+
+    grantsRes := linodeGet(cfg, http, "/profile/grants", Json {}, Json {})
+    if grantsRes.flag("ok") {
+        gObj := grantsRes.get("body").get("global")
+        if gObj.kind() == "object" && !gObj.flag("add_linodes") {
+            missing.push(Json {
+                permission: "add_linodes",
+                label: "Create Linodes (a grant for restricted users)"
+            })
+        }
+    } else if grantsRes.num("status") != 403 {
+        problems.push("Linode refused a read of the user's grants: " + grantsRes.text("error"))
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: where
+        }
+    }
+}
+
+export func linodeCiStart(cfg: Json, http: HttpHostServices, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "vm" {
+        return Json { ok: false, error: "Linode runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    if spec.text("gpu") != "" {
+        return Json {
+            ok: false,
+            error: "On Linode a GPU comes with the plan: name a GPU plan in `cloud.machine` and leave `cloud.gpu` out."
+        }
+    }
+    region := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    label := linodeCiMachineName(spec)
+
+    findRes := linodeGet(cfg, http, "/linode/instances", Json {}, xFilter(Json { label }))
+    if !findRes.flag("ok") { return findRes }
+    for inst in findRes.get("body").rows("data") {
+        if inst.text("status") != "deleting" {
+            instReg := inst.text("region") != "" ? inst.text("region") : region
+            return Json { ok: true, handle: handleOf(inst, instReg) }
+        }
+    }
+
+    createRes := linodePost(cfg, http, "/linode/instances", Json {}, instanceBody(spec), Json {})
+    if !createRes.flag("ok") { return createRes }
+    return Json { ok: true, handle: handleOf(createRes.get("body"), region) }
+}
+
+export func linodeCiStatus(cfg: Json, http: HttpHostServices, handle: Json) Json {
+    res := linodeGet(cfg, http, "/linode/instances/" + handle.text("id"), Json {}, Json {})
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" } }
+        }
+        return res
+    }
+    status := res.get("body").text("status")
+    var state = "running"
+    if status == "provisioning" || status == "booting" {
+        state = "starting"
+    } else if status == "offline" || status == "stopped" || status == "shutting_down" {
+        state = "stopped"
+    } else if status == "deleting" {
+        state = "gone"
+    }
+    return Json { ok: true, status: Json { state, detail: status } }
+}
+
+export func linodeCiTeardown(cfg: Json, http: HttpHostServices, handle: Json) Json {
+    res := linodeDelete(cfg, http, "/linode/instances/" + handle.text("id"), Json {}, Json {})
+    if !res.flag("ok") && res.num("status") != 404 {
+        return res
+    }
+    return Json { ok: true }
+}
+
+export func linodeCiListTagged(cfg: Json, http: HttpHostServices, tagKey: string) Json {
+    res := linodeGetAll(
+        cfg,
+        http,
+        "/linode/instances",
+        "data",
+        Json {},
+        xFilter(Json { tags: ciTagMarker(tagKey) }),
+        false
+    )
+    if !res.flag("ok") { return res }
+
+    var out: Json[] = []
+    for inst in res.rows("items") {
+        var rawTags: string[] = []
+        for t in inst.rows("tags") { rawTags.push(t.asText()) }
+        parsedTags := ciTagsFromStrings(rawTags)
+        if !parsedTags.get(tagKey).exists() { continue }
+        status := inst.text("status")
+        if status == "deleting" { continue }
+        created := utcTimestamp(inst.text("created"))
+        var item = Json {
+            handle: handleOf(inst, inst.text("region")),
+            tags: parsedTags,
+            live: status != "offline" && status != "stopped" && status != "shutting_down"
+        }
+        if created != "" {
+            item = item.set("createdAt", jsonValue(created))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, items: out }
+}

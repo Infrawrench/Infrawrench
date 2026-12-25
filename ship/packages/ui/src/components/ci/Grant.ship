@@ -1,0 +1,154 @@
+import { prepareGrant } from "./permissions"
+import { jsonField, jsonFieldKind, jsonSubArray, jsonQuote, jsonSet, jsonRemove, jsonStrings, jsonArrayItems } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { splitOrEmpty, containsText } from "std/str"
+import { setText } from "../services/form"
+import { orgRequest } from "../organization"
+import { inputStyle, labelStyle } from "../settings/styles"
+import { link, Issue, Pending } from "./Common"
+import { request } from "./model"
+import { Tile, changeList, chosen, Scope, invalidBranch } from "./Scope"
+import { Peer, peerIssue } from "./Peer"
+
+func validGrantName(name: string) bool {
+    if name == "" || name.length > 64 { return false }
+    var first = true
+    for c in splitOrEmpty(name,"") {
+        if c != "" {
+            if !containsText("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",c) && (first || (c != "_" && c != "-")) { return false }
+            first = false
+        }
+    }
+    return !first
+}
+
+export func Grant(org: string, token: string, context: string, target: string, repositories: string, again: () => void, done: (changed: bool) => void) {
+    var current = ""
+    var draft = ""
+    var regions = ""
+    var available = ""
+    var options = ""
+    var busy = false
+    var submit = false
+    var issue = ""
+    id := jsonField(target,"resourceId")
+    editing := jsonField(target,"editing")
+    grantId := jsonField(editing,"id")
+    key := context + "/" + jsonField(target,"instance")
+    if current != key {
+        current = key
+        draft = ""
+        regions = ""
+        available = ""
+        options = ""
+        busy = false
+        submit = false
+        issue = ""
+        spawn (() => {
+            result := request(org,token,"/access/resource-outputs?resourceId=" + encodeUrlComponent(id))
+            if current != key { return }
+            issue = jsonField(result,"error")
+            if issue == "" {
+                prepared := prepareGrant(target,result)
+                if current != key { return }
+                issue = jsonField(prepared,"error")
+                if issue == "" {
+                    available = result
+                    options = jsonField(prepared,"peers")
+                    regions = jsonField(prepared,"regions")
+                    draft = jsonField(prepared,"draft")
+                }
+            }
+        })()
+    }
+    name := jsonField(draft,"ciName")
+    valid := validGrantName(name)
+    outputs := jsonSubArray(available,"outputs")
+    fields := jsonStrings(jsonField(draft,"outputs")).length > 0 || jsonField(draft,"secretVersion") != ""
+    peer := jsonField(draft,"peer")
+    problem := peerIssue(peer,jsonArrayItems(options))
+    usesPeer := jsonField(peer,"lend") == "true" || jsonStrings(jsonField(peer,"jobKinds")).length > 0
+    enabled := valid && !busy && id != "" && jsonField(draft,"resourceId") == id && problem == "" && !invalidBranch(jsonField(draft,"branchPattern")) && (peer == "" ? fields : usesPeer)
+    if submit {
+        submit = false
+        if enabled {
+            busy = true
+            issue = ""
+            body := peer == "" && jsonFieldKind(editing,"peer") != "object" ? jsonRemove(draft,"peer") : draft
+            path := "/ci/access/grants" + (grantId == "" ? "" : "/" + encodeUrlComponent(grantId))
+            spawn (() => {
+                result := orgRequest(org,token,grantId == "" ? "POST" : "PUT",path,body)
+                if current != key { return }
+                busy = false
+                issue = jsonField(result,"error")
+                if issue == "" { done(true) }
+            })()
+        }
+    }
+    return (
+        <div role="form" ariaLabel={editing != "" ? "Edit the grant" : "Grant a resource"} class="flex flex-col gap-4 rounded-lg border border-border bg-surface p-4 shrink-0">
+            <div class="flex items-center gap-3">
+                <Tile plugin={jsonField(target,"pluginId")} small={false} keyIcon={false} />
+                <div class="flex flex-col min-w-0 flex-1">
+                    <p class="truncate text-sm font-medium text-on-surface">{jsonField(target,"name")}</p>
+                    <p class="truncate text-xs text-on-surface-faint">{jsonField(target,"detail")}</p>
+                </div>
+                {editing == "" ? <button class={link()} disabled={busy} onClick={again}>Choose another</button> : null}
+            </div>
+            {draft == "" && issue == "" ? <Pending /> : null}
+            {draft != "" ? (
+                <div class="flex flex-col gap-4 shrink-0">
+                    <div class="flex flex-col">
+                        <span class={labelStyle()}>Outputs jobs may read</span>
+                        {outputs.length == 0 ? <p class="text-xs text-on-surface-muted">This resource has no outputs.</p> : (
+                            <div class="grid grid-cols-2 gap-x-4 gap-y-1.5 rounded-lg border border-border p-2.5">
+                                {outputs.map((o) => (
+                                    <label class="flex items-center gap-2 text-xs min-w-0">
+                                        <input type="checkbox" id={"ci-output-" + jsonField(o,"key")} ariaLabel={jsonField(o,"label")} disabled={busy}
+                                            checked={chosen(draft,"outputs",jsonField(o,"key"))}
+                                            onChange={(v: bool) => { draft = changeList(draft,"outputs",jsonField(o,"key")) }} />
+                                        <span class="truncate">{jsonField(o,"label")}</span>
+                                        <span class="truncate font-mono text-on-surface-faint">{jsonField(o,"key")}</span>
+                                        {jsonField(o,"sensitive") == "true" ? <span class="text-warning">sensitive</span> : null}
+                                    </label>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                    {jsonFieldKind(available,"secretVersions") == "array" ? (
+                        <div class="flex flex-col">
+                            <label htmlFor="ci-version" class={labelStyle()}>Secret value (read as the output value)</label>
+                            <select id="ci-version" ariaLabel="Secret value" class={inputStyle()} disabled={busy} value={jsonField(draft,"secretVersion")}
+                                onChange={(v: string) => { draft = jsonSet(draft,"secretVersion",v == "" ? "null" : jsonQuote(v)) }}>
+                                <option value="">Not granted</option>
+                                <option value="latest">The latest enabled version</option>
+                                {jsonSubArray(available,"secretVersions").map((v) => (
+                                    <option value={jsonField(v,"id")}>{"Version " + jsonField(v,"id") + " (" + jsonField(v,"state") + ")"}</option>
+                                ))}
+                            </select>
+                        </div>
+                    ) : null}
+                    <div class="flex flex-col">
+                        <label htmlFor="ci-grant-name" class={labelStyle()}>Name in pipelines</label>
+                        <input id="ci-grant-name" ariaLabel="Name in pipelines" value={name} ariaInvalid={!valid} disabled={busy}
+                            class={inputStyle() + " font-mono"} onInput={(v: string) => { draft = setText(draft,"ciName",v) }} onSubmit={() => { submit = true }} />
+                        {valid && (fields || peer == "") ? <p class="mt-1 font-mono text-[11px] text-on-surface-faint">{"${{ resources." + name + ".<output> }}"}</p> : null}
+                        {!valid && name != "" ? <p class="mt-1 text-[11px] text-danger">Letters, digits, - and _, starting with a letter or digit.</p> : null}
+                    </div>
+                    {options != "[]" || peer != "" ? (
+                        <Peer options={jsonArrayItems(options)} name={valid ? name : ""} data={peer} regions={regions} disabled={busy}
+                            change={(next: string) => { draft = jsonSet(draft,"peer",next) }} regionChange={(value: string) => { regions = value }} />
+                    ) : null}
+                    <Scope prefix="ci-grant" data={draft} repositories={repositories} repos="repos" pattern="branchPattern" disabled={busy} change={(data: string) => { draft = data }} />
+                </div>
+            ) : null}
+            <div class="flex items-center flex-wrap gap-2">
+                <button class="rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
+                    disabled={!enabled} onClick={() => { submit = true }}>{editing != "" ? "Save" : "Grant"}</button>
+                <button class="rounded-md px-3 py-1.5 text-xs text-on-surface-muted hover:text-on-surface" disabled={busy}
+                    onClick={() => { done(false) }}>Cancel</button>
+                {issue != "" || problem != "" ? <Issue text={issue != "" ? issue : problem} /> : null}
+            </div>
+        </div>
+    )
+}

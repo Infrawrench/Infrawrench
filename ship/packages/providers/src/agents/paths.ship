@@ -1,0 +1,94 @@
+import { Bytes, noBytes, utf8 } from "std/bytes"
+import { realPath, isAbsolute, dirname, directoryId, readBytes, homeDir } from "std/fs"
+import { execFile } from "std/process"
+import { split, startsWith, trim, contains, substring, len } from "std/str"
+import { testPattern } from "std/regex"
+import { concat } from "std/collections"
+import { AgentContext, approve } from "./context"
+import { validBranch } from "./commands/transfer"
+
+export func homePath() string {
+    return realPath(homeDir())
+}
+
+func identity(root: string) string {
+    id := directoryId(root)
+    return id == "" ? "" : root + ":" + id
+}
+
+export func folder(ctx: AgentContext, value: string, branch: string) Json {
+    reconcile := branch != ""
+    if reconcile && !validBranch(branch) { return Json { error: "Invalid agent branch." } }
+    home := homePath()
+    path := startsWith(value,"~/") ? home + substring(value,1,len(value)) : value
+    if !isAbsolute(path) { return Json { error: "Choose an absolute repository path." } }
+    root := realPath(path)
+    if root == "" || root == home || root == dirname(root) ||
+        testPattern("[\\x00-\\x1f\\x7f\\x{202a}-\\x{202e}\\x{2066}-\\x{2069}]","",root) {
+        return Json { error: "Choose a project directory." }
+    }
+    mark := identity(root)
+    if mark == "" { return Json { error: "Choose a project directory." } }
+    if !reconcile && ctx.folders.getOr(mark,"missing") == "" { return Json { root } }
+    answer := reconcile ?
+        approve(ctx,"reconcile","Fetch the agent branch?",root + "\nThis creates or fast-forwards " + branch + ", including its files if checked out. Divergent local commits are preserved.","Fetch branch","Cancel") :
+        approve(ctx,"folder","Use this local repository?",root + "\nInspect this project and send its files and Git history to the VM. This includes uncommitted and untracked files that Git does not ignore. The repository’s setup script may run on the VM.","Use repository","Cancel")
+    if answer != "allow" { return Json { error: "Repository access canceled." } }
+    if realPath(path) != root || identity(root) != mark { return Json { error: "Repository changed after approval." } }
+    ctx.folders.put(mark,branch)
+    top := git(ctx,root,["rev-parse","--show-toplevel"])
+    if top == "" || realPath(top) != root {
+        ctx.folders.remove(mark)
+        return Json { error: "Choose the root of a local Git working tree." }
+    }
+    return Json { root }
+}
+
+// A grant to upload a snapshot never authorizes a local branch update.
+// A fetch grant is bound to the displayed branch and never allows upload.
+func grant(ctx: AgentContext, root: string) string {
+    if root == "" || realPath(root) != root { return "missing" }
+    return ctx.folders.getOr(identity(root),"missing")
+}
+
+export func approved(ctx: AgentContext, root: string) bool {
+    return grant(ctx,root) == ""
+}
+
+export func canFetch(ctx: AgentContext, root: string, branch: string) bool {
+    return validBranch(branch) && grant(ctx,root) == branch
+}
+
+export func safePath(relative: string) bool {
+    if contains(relative,"\\") || contains(relative,"\u0000") { return false }
+    for name in split(relative,"/") {
+        if name == "" || name == ".." || name == "." { return false }
+    }
+    return true
+}
+
+// Repository paths must stay canonical throughout the read.
+export func readLocal(root: string, relative: string, limit: number) Bytes {
+    if root == "" || !safePath(relative) { return noBytes() }
+    path := root + "/" + relative
+    if realPath(path) != path { return noBytes() }
+    data := readBytes(path, limit)
+    return realPath(path) == path ? data : noBytes()
+}
+
+export func gitBytes(ctx: AgentContext, root: string, args: string[]) Bytes {
+    if grant(ctx,root) == "missing" { return noBytes() }
+    prefix := ["-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","credential.helper=","-c","fetch.fsckObjects=true","-c","protocol.allow=never","-c","protocol.file.allow=always","-C",root]
+    options := Json {
+        timeout: 60000, maxBuffer: 268435456,
+        env: {
+            PATH: "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin",
+            GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null"
+        }
+    }
+    return execFile("git", concat(prefix, args), utf8(""), options)
+}
+
+export func git(ctx: AgentContext, root: string, args: string[]) string {
+    return trim(gitBytes(ctx, root, args).text())
+}

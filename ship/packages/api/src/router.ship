@@ -1,0 +1,283 @@
+import { liveConnection, wantsSocket } from "./live"
+import { HttpRequest, HttpReply, httpJson, makeHttpRequest } from "std/http"
+import { dict, Dict, includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { split, startsWith, stripPrefix, toLower, toUpper, trim, indexOf, substring } from "std/str"
+import { decodeUrlComponent } from "std/url"
+import { ApiServices, AuthOutcome, Domain, Principal, Route, RouteContext, emptyPrincipal, jsonError, notFoundReply } from "./types"
+import { authenticateAdmin, authenticateBearer, hasPermission, authenticateOrg, authenticatePerson, databaseReady, keepRefreshedSession } from "./auth"
+import { limitedDenial, viewOf } from "./cost_rows"
+import { applySecurityHeaders } from "./security_headers"
+import { checkRequest } from "./contract"
+import { afterSharing, sharingRefusal } from "./sharing"
+
+struct MatchResult {
+    matched: bool
+    score: number
+    params: Dict<string>
+}
+
+func pathSegments(pathname: string) string[] {
+    var out: string[] = []
+    for seg in split(pathname, "/") {
+        if seg != "" { out.push(seg) }
+    }
+    return out
+}
+
+// Segment matcher with FindMyWay precedence: static (3) > :param (2) > * wildcard (1).
+func matchPattern(pattern: string, pathname: string) MatchResult {
+    pSegs := pathSegments(pattern)
+    aSegs := pathSegments(pathname)
+    params := dict<string>()
+    var score = 0
+    var i = 0
+    for i < pSegs.length {
+        ps := pSegs[i]
+        if ps == "*" {
+            var rest = ""
+            var j = i
+            for j < aSegs.length {
+                rest = rest == "" ? aSegs[j] : rest + "/" + aSegs[j]
+                j = j + 1
+            }
+            params.put("*", rest)
+            return MatchResult { matched: true, score: score + 1, params }
+        }
+        if i >= aSegs.length {
+            return MatchResult { matched: false, score: 0, params }
+        }
+        actual := aSegs[i]
+        if startsWith(ps, ":") {
+            params.put(stripPrefix(ps, ":"), decodeUrlComponent(actual))
+            score = score + 2
+        } else if ps == actual {
+            score = score + 3
+        } else {
+            return MatchResult { matched: false, score: 0, params }
+        }
+        i = i + 1
+    }
+    if aSegs.length != pSegs.length {
+        return MatchResult { matched: false, score: 0, params }
+    }
+    return MatchResult { matched: true, score, params }
+}
+
+func mediaTypeOf(contentType: string) string {
+    semi := indexOf(contentType, ";")
+    head := semi >= 0 ? substring(contentType, 0, semi) : contentType
+    return toLower(trim(head))
+}
+
+// Mirrors web/src/http/server.ts READ_AS_JSON behavior: parse JSON bodies even when sent
+// with `text/plain` or `application/x-www-form-urlencoded` (e.g. fetch without header or curl -d).
+export func parseRequestJson(req: HttpRequest) Json {
+    raw := req.text()
+    if trim(raw) == "" { return jsonValue(null) }
+    mt := mediaTypeOf(req.header("content-type"))
+    if mt == "" || mt == "application/json" || mt == "text/plain" || mt == "application/x-www-form-urlencoded" || startsWith(mt, "application/problem+json") {
+        return readJson(raw)
+    }
+    return jsonValue(null)
+}
+
+func sessionGuardedPrefixes() string[] {
+    return ["/api/auth", "/api/profile", "/api/orgs", "/api/invitations", "/api/admin", "/api/push"]
+}
+
+func matchesPrefix(pathname: string, prefix: string) bool {
+    return pathname == prefix || startsWith(pathname, prefix + "/")
+}
+
+func extractOrgIdPrefix(pathname: string) string {
+    if !startsWith(pathname, "/api/org/") { return "" }
+    segs := pathSegments(pathname)
+    if segs.length < 3 { return "" }
+    return decodeUrlComponent(segs[2])
+}
+
+func runAuthForRoute(req: HttpRequest, route: Route, params: Dict<string>, services: ApiServices) AuthOutcome {
+    if route.auth == "public" || route.auth == "" {
+        return AuthOutcome.Allowed(emptyPrincipal())
+    }
+    if route.auth == "session" {
+        return authenticatePerson(req, services)
+    }
+    if route.auth == "admin" {
+        return authenticateAdmin(req, services)
+    }
+    // The key the public price pages ship with opens this one route.
+    if route.auth == "pricing" && req.header("authorization") == "Bearer iwpub_6ced4dea3b99a1fff93f0cf0fd467f97f26068f6912d6398" {
+        return AuthOutcome.Allowed(emptyPrincipal())
+    }
+    if route.auth == "bearer" || route.auth == "pricing" {
+        return authenticateBearer(req, services)
+    }
+    if route.auth == "org" {
+        orgId := params.getOr("orgId", extractOrgIdPrefix(req.path()))
+        return authenticateOrg(req, orgId, route.permission, services)
+    }
+    return AuthOutcome.Refused(401, "Unauthorized")
+}
+
+// Nobody can be recognized while the database is down. That must not look like
+// a bad session, or a short outage would sign everyone out.
+func refusal(status: number, message: string, services: ApiServices) HttpReply {
+    if status == 401 && !databaseReady(services) { return jsonError(503, "Service temporarily unavailable") }
+    return jsonError(status, message)
+}
+
+// Prefix guards for unmatched routes, matching web/src/http/prefix-guard.ts:
+// - /api/org/:orgId/* runs OrgAuth before 404 (401 unauth, 403 non-member, 404 member)
+// - /api/admin* runs AdminAuth before 404
+// - session prefixes (/api/auth, /api/profile, /api/orgs, /api/invitations, /api/push) run SessionAuth before 404
+// - /api/v1* runs BearerAuth before 404
+func runPrefixGuards(req: HttpRequest, services: ApiServices) HttpReply {
+    pathname := req.path()
+    orgId := extractOrgIdPrefix(pathname)
+    if orgId != "" {
+        res := authenticateOrg(req, orgId, "", services)
+        return match res {
+            AuthOutcome.Refused(st, msg) => refusal(st, msg, services),
+            AuthOutcome.Allowed(p) => keepRefreshedSession(notFoundReply(), p.refreshedSessionCookie, services.production),
+        }
+    }
+    if matchesPrefix(pathname, "/api/admin") {
+        res := authenticateAdmin(req, services)
+        return match res {
+            AuthOutcome.Refused(st, msg) => refusal(st, msg, services),
+            AuthOutcome.Allowed(p) => keepRefreshedSession(notFoundReply(), p.refreshedSessionCookie, services.production),
+        }
+    }
+    for prefix in sessionGuardedPrefixes() {
+        if prefix == "/api/admin" { continue }
+        if matchesPrefix(pathname, prefix) {
+            res := authenticatePerson(req, services)
+            return match res {
+                AuthOutcome.Refused(st, msg) => refusal(st, msg, services),
+                AuthOutcome.Allowed(p) => keepRefreshedSession(notFoundReply(), p.refreshedSessionCookie, services.production),
+            }
+        }
+    }
+    if matchesPrefix(pathname, "/api/v1") {
+        res := authenticateBearer(req, services)
+        return match res {
+            AuthOutcome.Refused(st, msg) => refusal(st, msg, services),
+            AuthOutcome.Allowed(_) => notFoundReply(),
+        }
+    }
+    return notFoundReply()
+}
+
+// Looked up only where it would matter.
+func costDenial(ctx: RouteContext, route: Route, pathname: string) string {
+    orgId := ctx.params.getOr("orgId", "")
+    if route.auth != "org" || orgId == "" { return "" }
+    reason := limitedDenial(toUpper(ctx.req.method()), stripPrefix(pathname, "/api/org/" + orgId))
+    return reason != "" && viewOf(ctx, orgId).layers.length > 0 ? reason : ""
+}
+
+export struct ApiRouter {
+    routes: Route[]
+    handle: async (req: HttpRequest) => HttpReply
+    // What `RouteContext.act` does, for work nobody asked for by request.
+    act: async (who: Principal, method: string, path: string, body: Json) => HttpReply
+}
+
+struct Chosen {
+    found: bool
+    route: Route
+    params: Dict<string>
+}
+
+func nowhere() Route { return Route { method: "", pattern: "", auth: "", permission: "", handler: (_ctx: RouteContext) => notFoundReply() } }
+
+func chooseRoute(routes: Route[], method: string, pathname: string) Chosen {
+    var best = nowhere()
+    var bestScore = -1
+    var params = dict<string>()
+    for route in routes {
+        wanted := toUpper(route.method)
+        if wanted != "*" && wanted != method { continue }
+        found := matchPattern(route.pattern, pathname)
+        if found.matched && found.score > bestScore {
+            bestScore = found.score
+            best = route
+            params = found.params
+        }
+    }
+    return Chosen { found: bestScore >= 0, route: best, params }
+}
+
+func answer(route: Route, ctx: RouteContext, pathname: string) HttpReply {
+    refused := costDenial(ctx, route, pathname)
+    if refused != "" { return httpJson(403, Json { error: refused, code: "cost_scope_restricted" }, Json {}) }
+    checked := checkRequest(toUpper(route.method), route.pattern, ctx.params, ctx.req, ctx.bodyJson)
+    if !checked.fine { return checked.reply }
+    orgId := ctx.params.getOr("orgId", "")
+    if route.auth != "org" || orgId == "" { return route.handler(ctx) }
+    method := toUpper(ctx.req.method()) == "HEAD" ? "GET" : toUpper(ctx.req.method())
+    below := stripPrefix(route.pattern, "/api/org/:orgId")
+    unshared := sharingRefusal(ctx, orgId, method, below)
+    if unshared != null { return unshared }
+    return afterSharing(ctx, orgId, method, below, route.handler(ctx))
+}
+
+// A request from inside the app, for somebody already known.
+func actFor(routes: Route[], services: ApiServices, who: Principal, method: string, path: string, body: Json) HttpReply {
+    req := makeHttpRequest(method, "http://app.internal" + path, Json { "content-type": "application/json" }, body.present() ? body.encode() : "")
+    chosen := chooseRoute(routes, toUpper(method), req.path())
+    if !chosen.found { return notFoundReply() }
+    route := chosen.route
+    if route.auth != "org" || who.orgId == "" || chosen.params.getOr("orgId", "") != who.orgId { return jsonError(403, "Insufficient permissions") }
+    if route.permission != "" && !hasPermission(who, route.permission) { return jsonError(403, "Missing permission: " + route.permission) }
+    return answer(route, RouteContext { req, params: chosen.params, principal: who, db: services.db, services, bodyJson: body, act: (next: Principal, how: string, at: string, sent: Json) => actFor(routes, services, next, how, at, sent) }, req.path())
+}
+
+export func makeApiRouter(domains: Domain[], services: ApiServices) ApiRouter {
+    var allRoutes: Route[] = []
+    for d in domains {
+        for r in d.routes {
+            allRoutes.push(r)
+        }
+    }
+
+    handle := (req: HttpRequest) => {
+        origMethod := toUpper(req.method())
+        isHead := origMethod == "HEAD"
+        routeMethod := isHead ? "GET" : origMethod
+        pathname := req.path()
+
+        if routeMethod == "GET" && wantsSocket(req) { return liveConnection(services, req) }
+        chosen := chooseRoute(allRoutes, routeMethod, pathname)
+
+        var reply = notFoundReply()
+        if chosen.found {
+            matchedRoute := chosen.route
+            authRes := runAuthForRoute(req, matchedRoute, chosen.params, services)
+            match authRes {
+                AuthOutcome.Refused(st, msg) => { reply = refusal(st, msg, services) },
+                AuthOutcome.Allowed(principal) => {
+                    ctx := RouteContext {
+                        req,
+                        params: chosen.params,
+                        principal,
+                        db: services.db,
+                        services,
+                        bodyJson: parseRequestJson(req),
+                        act: (who: Principal, method: string, path: string, body: Json) => actFor(allRoutes, services, who, method, path, body)
+                    }
+                    reply = keepRefreshedSession(answer(matchedRoute, ctx, pathname), principal.refreshedSessionCookie, services.production)
+                },
+            }
+        } else {
+            reply = runPrefixGuards(req, services)
+        }
+
+        secured := applySecurityHeaders(reply, services.production)
+        return isHead ? secured.withoutBody() : secured
+    }
+
+    return ApiRouter { routes: allRoutes, handle, act: (who: Principal, method: string, path: string, body: Json) => actFor(allRoutes, services, who, method, path, body) }
+}

@@ -1,0 +1,368 @@
+import { jsonValue } from "std/json"
+import { now } from "std/time"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { aliRpc, isPermissionGapResult, isServiceUnavailableResult } from "./api"
+import {
+    eciGroupParams,
+    eciListTagged,
+    eciPermission,
+    eciStart,
+    eciStatus,
+    eciTeardown
+} from "./ci_eci"
+import {
+    ecsDefaultMachine,
+    ecsImage,
+    ecsListTagged,
+    ecsPermission,
+    ecsRunParams,
+    ecsStart,
+    ecsStatus,
+    ecsTeardown
+} from "./ci_ecs"
+import {
+    defaultVpc,
+    evaluateDryRun,
+    findSecurityGroup,
+    isDryRunPass,
+    listAvailableVSwitches
+} from "./ci_shared"
+import { defaultVSwitch } from "./create"
+import { productInRegion } from "./regions"
+
+func unsupportedResult(kind: string) Json {
+    return Json {
+        ok: false,
+        error: "Alibaba Cloud runs CI jobs of kind `vm` and `container`, not `" + kind + "`."
+    }
+}
+
+func handleKind(handle: Json) string {
+    data := handle.get("data")
+    return data.kind() == "object" && data.text("kind") == "container" ? "container" : "vm"
+}
+
+func addMissing(missing: Json[], perm: Json) Json[] {
+    pName := perm.text("permission")
+    for m in missing {
+        if m.text("permission") == pName { return missing }
+    }
+    var next = missing
+    next.push(perm)
+    return next
+}
+
+func checkNetwork(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    region: string,
+    missingIn: Json[],
+    problemsIn: string[]
+) Json {
+    var missing = missingIn
+    var problems = problemsIn
+    vpcRes := defaultVpc(apiCfg, httpService, region)
+    if !vpcRes.flag("ok") {
+        if !isPermissionGapResult(vpcRes) { return vpcRes }
+        missing = addMissing(missing, ecsPermission("vpcs"))
+        return Json { ok: true, hasNet: false, missing, problems }
+    }
+    vpcId := vpcRes.text("vpcId")
+    if vpcId == "" {
+        problems.push(region + " has no default VPC, which CI jobs start in. Create one in the VPC console, or use another region.")
+        return Json { ok: true, hasNet: false, missing, problems }
+    }
+    swRes := listAvailableVSwitches(apiCfg, httpService, region, vpcId)
+    if !swRes.flag("ok") {
+        if isPermissionGapResult(swRes) {
+            missing = addMissing(missing, ecsPermission("switches"))
+        } else {
+            return swRes
+        }
+    }
+    var sgId = ""
+    sgRes := findSecurityGroup(apiCfg, httpService, region, vpcId)
+    if sgRes.flag("ok") {
+        sgId = sgRes.text("id")
+    } else if isPermissionGapResult(sgRes) {
+        missing = addMissing(missing, ecsPermission("groups"))
+    } else {
+        return sgRes
+    }
+    return Json { ok: true, hasNet: true, vpcId, securityGroupId: sgId, missing, problems }
+}
+
+func ecsPreflight(apiCfg: Json, httpService: HttpHostServices, homeRegion: string, region: string) Json {
+    var missing: Json[] = []
+    var problems: string[] = []
+
+    netRes := checkNetwork(apiCfg, httpService, region, missing, problems)
+    if !netRes.flag("ok") { return netRes }
+    missing = netRes.rows("missing")
+    var nextProblems: string[] = []
+    for p in netRes.rows("problems") { nextProblems.push(p.asText()) }
+    problems = nextProblems
+
+    descRes := aliRpc(apiCfg, httpService, "ecs", region, "DescribeInstances", Json {
+        RegionId: region,
+        MaxResults: 10
+    }, false)
+    if !descRes.flag("ok") {
+        if isPermissionGapResult(descRes) {
+            missing = addMissing(missing, ecsPermission("describe"))
+        } else {
+            return descRes
+        }
+    }
+
+    delRes := aliRpc(apiCfg, httpService, "ecs", region, "DeleteInstances", Json {
+        RegionId: region,
+        InstanceId: ["i-000000000000000000ff"],
+        Force: true,
+        DryRun: true
+    }, false)
+    if !delRes.flag("ok") {
+        if isPermissionGapResult(delRes) {
+            missing = addMissing(missing, ecsPermission("delete"))
+        } else if !isDryRunPass(delRes) && !testPattern("NotFound", "i", delRes.text("code")) {
+            problems.push("ECS refused a test release in " + region + ": " + delRes.text("error"))
+        }
+    }
+
+    if netRes.flag("hasNet") && netRes.text("securityGroupId") != "" {
+        sgId := netRes.text("securityGroupId")
+        vswRes := defaultVSwitch(apiCfg, httpService, region, ecsDefaultMachine())
+        if !vswRes.flag("ok") {
+            if isPermissionGapResult(vswRes) {
+                missing = addMissing(missing, ecsPermission("images"))
+            } else {
+                problems.push(vswRes.text("error"))
+            }
+        } else {
+            imgRes := ecsImage(apiCfg, httpService, homeRegion, region, ecsDefaultMachine(), "")
+            if !imgRes.flag("ok") {
+                if isPermissionGapResult(imgRes) {
+                    missing = addMissing(missing, ecsPermission("images"))
+                } else {
+                    problems.push(imgRes.text("error"))
+                }
+            } else {
+                vsw := vswRes.get("vswitch")
+                spec := Json {
+                    kind: "vm",
+                    bootstrap: "#!/bin/sh\ntrue\n",
+                    tags: Json { "infrawrench-ci": "preflight" },
+                    name: "infrawrench-ci-preflight",
+                    maxSeconds: 600
+                }
+                pRes := ecsRunParams(spec, region, Json {
+                    zoneId: vsw.text("ZoneId"),
+                    vSwitchId: vsw.text("VSwitchId"),
+                    securityGroupId: sgId
+                }, imgRes.text("imageId"), now())
+                if !pRes.flag("ok") {
+                    problems.push(pRes.text("error"))
+                } else {
+                    runRes := aliRpc(apiCfg, httpService, "ecs", region, "RunInstances", pRes.get("params").set("DryRun", jsonValue(true)), false)
+                    outcome := evaluateDryRun(runRes, ecsPermission("run"))
+                    if !outcome.flag("passed") {
+                        if outcome.get("missing").kind() == "object" {
+                            missing = addMissing(missing, outcome.get("missing"))
+                        }
+                        if outcome.text("problem") != "" {
+                            problems.push("ECS refused a test launch in " + region + ": " + outcome.text("problem"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region
+        }
+    }
+}
+
+func eciPreflight(apiCfg: Json, httpService: HttpHostServices, region: string) Json {
+    var missing: Json[] = []
+    var problems: string[] = []
+    if !productInRegion("eci", region) {
+        problems.push("Elastic Container Instance is not offered in " + region + ".")
+        return Json {
+            ok: true,
+            result: Json { ok: false, missing, problems, region }
+        }
+    }
+
+    netRes := checkNetwork(apiCfg, httpService, region, missing, problems)
+    if !netRes.flag("ok") { return netRes }
+    missing = netRes.rows("missing")
+    var nextProblems: string[] = []
+    for p in netRes.rows("problems") { nextProblems.push(p.asText()) }
+    problems = nextProblems
+
+    eipRes := aliRpc(apiCfg, httpService, "vpc", region, "DescribeEipAddresses", Json {
+        RegionId: region,
+        PageSize: 10
+    }, false)
+    if !eipRes.flag("ok") {
+        if isPermissionGapResult(eipRes) {
+            missing = addMissing(missing, eciPermission("eips"))
+        } else {
+            return eipRes
+        }
+    }
+
+    if netRes.flag("hasNet") && netRes.text("securityGroupId") != "" {
+        swRes := listAvailableVSwitches(apiCfg, httpService, region, netRes.text("vpcId"))
+        switches := swRes.flag("ok") ? swRes.rows("items") : []
+        if switches.length > 0 {
+            var swIds: string[] = []
+            var i = 0
+            for i < switches.length && i < 10 {
+                swIds.push(switches[i].text("VSwitchId"))
+                i = i + 1
+            }
+            spec := Json {
+                kind: "container",
+                bootstrap: "#!/bin/sh\ntrue\n",
+                tags: Json { "infrawrench-ci": "preflight" },
+                name: "infrawrench-ci-preflight",
+                maxSeconds: 600
+            }
+            pRes := eciGroupParams(spec, region, Json {
+                vSwitchIds: swIds,
+                securityGroupId: netRes.text("securityGroupId")
+            })
+            if pRes.flag("ok") {
+                cRes := aliRpc(apiCfg, httpService, "eci", region, "CreateContainerGroup", pRes.get("params").set("DryRun", jsonValue(true)), false)
+                outcome := evaluateDryRun(cRes, eciPermission("create"))
+                if !outcome.flag("passed") {
+                    if outcome.get("missing").kind() == "object" {
+                        missing = addMissing(missing, outcome.get("missing"))
+                    }
+                    prob := outcome.text("problem")
+                    if prob != "" {
+                        if testPattern("CreateServiceLinkedRole", "i", prob) {
+                            missing = addMissing(missing, eciPermission("linkedRole"))
+                        } else if testPattern("NotOpen|NotActivated|ServiceNotEnabled", "i", prob) {
+                            problems.push("Elastic Container Instance is not activated for this account. Activate it in the ECI console first.")
+                        } else {
+                            problems.push("ECI refused a test container group in " + region + ": " + prob)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region
+        }
+    }
+}
+
+export func alibabaCiPreflight(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    kind: string,
+    region: string
+) Json {
+    where := region != "" ? region : homeRegion
+    if kind == "vm" { return ecsPreflight(apiCfg, httpService, homeRegion, where) }
+    if kind == "container" { return eciPreflight(apiCfg, httpService, where) }
+    return unsupportedResult(kind)
+}
+
+export func alibabaCiStart(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    spec: Json
+) Json {
+    region := spec.text("region") != "" ? spec.text("region") : homeRegion
+    kind := spec.text("kind")
+    if kind == "vm" { return ecsStart(apiCfg, httpService, homeRegion, region, spec) }
+    if kind == "container" {
+        if !productInRegion("eci", region) {
+            return Json { ok: false, error: "Elastic Container Instance is not offered in " + region + "." }
+        }
+        return eciStart(apiCfg, httpService, region, spec)
+    }
+    return unsupportedResult(kind)
+}
+
+export func alibabaCiStatus(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    handle: Json
+) Json {
+    if handleKind(handle) == "container" {
+        return eciStatus(apiCfg, httpService, homeRegion, handle)
+    }
+    return ecsStatus(apiCfg, httpService, homeRegion, handle)
+}
+
+export func alibabaCiTeardown(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    handle: Json
+) Json {
+    if handleKind(handle) == "container" {
+        return eciTeardown(apiCfg, httpService, homeRegion, handle)
+    }
+    return ecsTeardown(apiCfg, httpService, homeRegion, handle)
+}
+
+export func alibabaCiListTagged(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    tagKey: string,
+    regions: string[]
+) Json {
+    var targetRegions: string[] = []
+    if regions.length > 0 {
+        for r in regions {
+            if r != "" && !includes(targetRegions, r) { targetRegions.push(r) }
+        }
+    } else {
+        targetRegions.push(homeRegion)
+    }
+
+    var out: Json[] = []
+    for region in targetRegions {
+        ecsRes := ecsListTagged(apiCfg, httpService, tagKey, region)
+        if ecsRes.flag("ok") {
+            for item in ecsRes.rows("items") { out.push(item) }
+        } else if !isPermissionGapResult(ecsRes) && !isServiceUnavailableResult(ecsRes) {
+            return ecsRes
+        }
+
+        if productInRegion("eci", region) {
+            eciRes := eciListTagged(apiCfg, httpService, tagKey, region)
+            if eciRes.flag("ok") {
+                for item in eciRes.rows("items") { out.push(item) }
+            } else if !isPermissionGapResult(eciRes) && !isServiceUnavailableResult(eciRes) {
+                return eciRes
+            }
+        }
+    }
+    return Json { ok: true, items: out }
+}

@@ -1,0 +1,307 @@
+import { concat, includes, slice } from "std/collections"
+import { readJson } from "std/json"
+import { contains, endsWith, join, len, split, startsWith, substring, toLower, trim } from "std/str"
+
+// The access policy of a bucket, in the form that S3 and what speaks like it share.
+
+export struct Policy {
+    doc: Json
+    problem: string
+}
+
+export struct Finding {
+    // Of the statement, or -1.
+    at: number
+    severity: string
+    message: string
+}
+
+export struct ConditionRow {
+    op: string
+    key: string
+    value: string
+}
+
+func withStatements(doc: Json, statements: Json[]) Json { return doc.merge(Json { Statement: statements }) }
+
+export func emptyPolicy() Json { return withStatements(Json { Version: "2012-10-17" }, []) }
+
+export func parsePolicy(text: string) Policy {
+    if trim(text) == "" { return Policy { doc: emptyPolicy(), problem: "" } }
+    read := readJson(text)
+    if !read.exists() { return Policy { doc: emptyPolicy(), problem: "This is not valid JSON." } }
+    if read.kind() != "object" { return Policy { doc: emptyPolicy(), problem: "Top-level must be an object." } }
+    held := read.get("Statement")
+    statements := held.kind() == "array" ? held.list() : held.present() ? [held] : []
+    for statement in statements { if statement.kind() != "object" { return Policy { doc: emptyPolicy(), problem: "Every statement must be an object." } } }
+    var doc = Json { Version: read.text("Version") == "" ? "2012-10-17" : read.text("Version") }
+    if read.text("Id") != "" { doc = doc.set("Id", read.text("Id")) }
+    return Policy { doc: withStatements(doc, statements), problem: "" }
+}
+
+// "" for a policy without statements: the provider then removes the policy.
+export func policyText(doc: Json) string { return doc.rows("Statement").length == 0 ? "" : doc.pretty() }
+
+export func setStatements(doc: Json, statements: Json[]) Json { return withStatements(doc, statements) }
+
+export func texts(value: Json) string[] {
+    if value.kind() == "string" { return value.asText() == "" ? [] : [value.asText()] }
+    var all: string[] = []
+    for entry in value.list() { all.push(entry.asText()) }
+    return all
+}
+
+// One value stands alone, as providers write it.
+export func fromTexts(values: string[]) Json { return values.length == 1 ? Json { v: values[0] }.get("v") : Json { values }.get("values") }
+
+export func blankStatement(arn: string) Json { return Json { Effect: "Allow", Principal: "*", Action: ["s3:GetObject"], Resource: [arn + "/*"] } }
+
+// Principals ------------------------------------------------------------------
+
+export func principalKinds() string[] { return ["AWS", "Service", "Federated", "CanonicalUser"] }
+
+// Which kind a statement names, or "*".
+export func principalKind(principal: Json) string {
+    for kind in principalKinds() { if principal.get(kind).exists() { return kind } }
+    return "*"
+}
+
+export func principalOf(kind: string, lines: string) Json {
+    if kind == "*" { return Json { v: "*" }.get("v") }
+    var values: string[] = []
+    for line in split(lines, "\n") { if trim(line) != "" { values.push(trim(line)) } }
+    return Json {}.set(kind, fromTexts(values))
+}
+
+// Conditions ------------------------------------------------------------------
+
+export func conditionOps() string[] { return ["StringEquals", "StringNotEquals", "StringLike", "StringNotLike", "NumericEquals", "NumericLessThan", "DateGreaterThan", "Bool", "IpAddress", "NotIpAddress", "ArnEquals", "ArnLike"] }
+
+export func conditionRows(condition: Json) ConditionRow[] {
+    var rows: ConditionRow[] = []
+    if condition.kind() != "object" { return rows }
+    for op in condition.keys() { for key in condition.get(op).keys() { rows.push(ConditionRow { op, key, value: join(texts(condition.get(op).get(key)), ",") }) } }
+    return rows
+}
+
+// A row without a key is still being written, and is left out.
+export func conditionOf(rows: ConditionRow[]) Json {
+    var out = Json {}
+    for row in rows {
+        if row.key == "" { continue }
+        var values: string[] = []
+        for value in split(row.value, ",") { if trim(value) != "" { values.push(trim(value)) } }
+        held := values.length == 0 ? Json { v: "" }.get("v") : fromTexts(values)
+        out = out.set(row.op, out.get(row.op).kind() == "object" ? out.get(row.op).set(row.key, held) : Json {}.set(row.key, held))
+    }
+    return out
+}
+
+export func withCondition(statement: Json, rows: ConditionRow[]) Json {
+    condition := conditionOf(rows)
+    return condition.keys().length == 0 ? statement.dropKey("Condition") : statement.set("Condition", condition)
+}
+
+// What looks wrong ------------------------------------------------------------
+
+func objectActions() string[] { return split("s3:GetObject s3:PutObject s3:DeleteObject s3:GetObjectAcl s3:PutObjectAcl s3:GetObjectVersion s3:DeleteObjectVersion s3:GetObjectTagging s3:PutObjectTagging s3:RestoreObject s3:AbortMultipartUpload s3:ListMultipartUploadParts", " ") }
+
+func bucketActions() string[] { return split("s3:ListBucket s3:GetBucketLocation s3:GetBucketVersioning s3:PutBucketVersioning s3:GetBucketAcl s3:PutBucketAcl s3:GetBucketPolicy s3:PutBucketPolicy s3:DeleteBucketPolicy s3:GetBucketCORS s3:PutBucketCORS s3:GetBucketTagging s3:PutBucketTagging s3:GetBucketWebsite s3:PutBucketWebsite s3:GetLifecycleConfiguration s3:PutLifecycleConfiguration", " ") }
+
+func given(value: Json) bool { return value.kind() == "string" ? value.asText() != "" : value.present() }
+
+func everyAction(actions: string[]) bool { return includes(actions, "*") || includes(actions, "s3:*") }
+
+func scopeFinding(at: number, arn: string, actions: string[], resources: string[]) Finding[] {
+    var objects = resources.length > 0
+    var buckets = resources.length > 0
+    for resource in resources { if endsWith(resource, "/*") { buckets = false } else { objects = false } }
+    for action in actions {
+        if includes(objectActions(), action) && !objects { return [Finding { at, severity: "info", message: "Action " + action + " acts on objects; Resource usually ends in \"/*\" (e.g. " + arn + "/*)." }] }
+        if includes(bucketActions(), action) && !buckets { return [Finding { at, severity: "info", message: "Action " + action + " acts on the bucket itself; Resource is usually " + arn + " (no trailing /*)." }] }
+    }
+    return []
+}
+
+export func policyFindings(doc: Json, arn: string) Finding[] {
+    var found: Finding[] = []
+    if arn == "" { return found }
+    for at, statement := range doc.rows("Statement") {
+        say := (severity: string, message: string) => { found.push(Finding { at, severity, message }) }
+        effect := statement.text("Effect")
+        if effect != "Allow" && effect != "Deny" { say("error", "Effect must be \"Allow\" or \"Deny\".") }
+        if !given(statement.get("Action")) && !given(statement.get("NotAction")) { say("error", "Statement needs either Action or NotAction.") }
+        if !given(statement.get("Resource")) && !given(statement.get("NotResource")) { say("error", "Statement needs either Resource or NotResource.") }
+        principal := statement.get("Principal")
+        if principal.kind() == "object" && texts(principal.get(principalKind(principal))).length == 0 { say("error", "Principal needs at least one value.") }
+        actions := texts(statement.get("Action"))
+        if effect == "Allow" && principal.asText() == "*" && !statement.get("Condition").present() {
+            say("warning", everyAction(actions) ? "Grants every action on the bucket to everyone. Almost never what you want." : "Public (Principal: *): anyone on the internet can call these actions.")
+        }
+        resources := texts(statement.get("Resource"))
+        for resource in resources {
+            if resource == "*" { say("warning", "Resource is `*`, but bucket policies only affect this bucket and its objects.") }
+            else if !startsWith(resource, arn) { say("warning", "Resource \"" + resource + "\" does not match this bucket's ARN (" + arn + ").") }
+        }
+        for finding in scopeFinding(at, arn, actions, resources) { found.push(finding) }
+    }
+    return found
+}
+
+export func hasErrors(found: Finding[]) number {
+    var count = 0
+    for finding in found { if finding.severity == "error" { count = count + 1 } }
+    return count
+}
+
+// In plain words --------------------------------------------------------------
+
+func few(values: string[]) string { return values.length <= 2 ? join(values, ", ") : join(slice(values, 0, 2), ", ") + " (+" + (values.length - 2) + " more)" }
+
+func principalWords(principal: Json) string {
+    if !principal.present() { return "the bucket itself" }
+    if principal.asText() == "*" && principal.kind() == "string" { return "anyone on the internet" }
+    var parts: string[] = []
+    names := Json { AWS: "AWS principal", Service: "service", Federated: "federated identity", CanonicalUser: "canonical user" }
+    for kind in principalKinds() {
+        values := texts(principal.get(kind))
+        if values.length > 0 { parts.push(names.text(kind) + (kind == "AWS" && values.length > 1 ? "s " : " ") + few(values)) }
+    }
+    return parts.length == 0 ? "(unknown principal)" : join(parts, " + ")
+}
+
+func actionWords(actions: string[]) string {
+    if actions.length == 0 { return "(no action)" }
+    if everyAction(actions) { return "perform any S3 action" }
+    return actions.length <= 3 ? join(actions, ", ") : few(actions)
+}
+
+func resourceWords(resources: string[], bucket: string) string {
+    if resources.length == 0 { return "(no resource)" }
+    if resources.length > 1 { return resources.length + " resources" }
+    only := resources[0]
+    whole := "arn:aws:s3:::" + bucket
+    if bucket == "" { return only }
+    if only == whole { return "bucket " + bucket }
+    if only == whole + "/*" { return "every object in " + bucket }
+    if endsWith(only, "/*") && startsWith(only, whole + "/") { return "objects matching `" + substring(only, len(whole) + 1, len(only) - 1) + "` in " + bucket }
+    return only
+}
+
+func conditionWords(condition: Json) string {
+    var parts: string[] = []
+    for row in conditionRows(condition) {
+        value := join(split(row.value, ","), ", ")
+        if row.key == "aws:SecureTransport" { parts.push((row.op == "Bool" || row.op == "BoolEquals" ? "" : row.op + " ") + (value == "false" ? "non-HTTPS requests" : "HTTPS requests")) }
+        else if row.key == "aws:SourceIp" { parts.push((startsWith(row.op, "Not") ? "not from IP " : "from IP ") + value) }
+        else if row.key == "aws:SourceVpce" { parts.push((contains(row.op, "Not") ? "not via VPC endpoint " : "via VPC endpoint ") + value) }
+        else if row.key == "aws:PrincipalOrgID" { parts.push((contains(row.op, "Not") ? "not from Organization " : "from Organization ") + value) }
+        else { parts.push(row.op + "(" + row.key + ") = " + value) }
+    }
+    return parts.length == 0 ? "with conditions" : "when " + join(parts, " and ")
+}
+
+export func statementWords(statement: Json, bucket: string) string {
+    who := given(statement.get("NotPrincipal")) ? "everyone except " + principalWords(statement.get("NotPrincipal")) : principalWords(statement.get("Principal"))
+    what := given(statement.get("NotAction")) ? "do anything except " + actionWords(texts(statement.get("NotAction"))) : actionWords(texts(statement.get("Action")))
+    place := given(statement.get("NotResource")) ? "every resource except " + resourceWords(texts(statement.get("NotResource")), "") : resourceWords(texts(statement.get("Resource")), bucket)
+    condition := statement.get("Condition").present() ? ", " + conditionWords(statement.get("Condition")) : ""
+    return (statement.text("Effect") == "Deny" ? "Deny " : "Allow ") + who + " to " + what + " on " + place + condition + "."
+}
+
+// What to choose from ---------------------------------------------------------
+
+func action(id: string, description: string) Json { return Json { id, description } }
+
+export func suggestedActions(typed: string) Json[] {
+    all := [
+        action("s3:*", "All S3 actions"), action("s3:GetObject", "Read object data"), action("s3:PutObject", "Upload / overwrite an object"), action("s3:DeleteObject", "Delete an object"),
+        action("s3:GetObjectAcl", "Read an object's ACL"), action("s3:PutObjectAcl", "Set an object's ACL"), action("s3:GetObjectTagging", "Read object tags"), action("s3:PutObjectTagging", "Set object tags"),
+        action("s3:GetObjectVersion", "Read a specific object version"), action("s3:DeleteObjectVersion", "Delete a specific object version"), action("s3:RestoreObject", "Restore from Glacier"), action("s3:AbortMultipartUpload", "Cancel a multipart upload"),
+        action("s3:ListBucket", "List objects in the bucket"), action("s3:GetBucketLocation", "Read bucket region"), action("s3:GetBucketAcl", "Read bucket ACL"), action("s3:PutBucketAcl", "Set bucket ACL"),
+        action("s3:GetBucketPolicy", "Read this bucket policy"), action("s3:PutBucketPolicy", "Replace this bucket policy"), action("s3:DeleteBucketPolicy", "Remove this bucket policy"), action("s3:GetBucketCORS", "Read CORS config"), action("s3:PutBucketCORS", "Set CORS config"),
+        action("s3:GetBucketVersioning", "Read versioning state"), action("s3:PutBucketVersioning", "Set versioning state"), action("s3:GetLifecycleConfiguration", "Read lifecycle rules"), action("s3:PutLifecycleConfiguration", "Set lifecycle rules")
+    ]
+    wanted := toLower(trim(typed))
+    if wanted == "" { return slice(all, 0, 8) }
+    var some: Json[] = []
+    for one in all { if some.length < 10 && contains(toLower(one.text("id")), wanted) { some.push(one) } }
+    return some
+}
+
+// {id, label, description, input?: {label, placeholder}}
+export func policyTemplates(vendor: string) Json[] {
+    aws := [
+        Json { id: "cross-account", label: "Cross-account read/write", description: "Grant another AWS account read + write access to all objects.", input: Json { label: "AWS account ID", placeholder: "123456789012" } },
+        Json { id: "cloudfront", label: "CloudFront OAI read-only", description: "Restrict object reads to a specific CloudFront Origin Access Identity. Pair with a CloudFront distribution that uses this OAI.", input: Json { label: "CloudFront OAI ID", placeholder: "E1ABCDEFGH1234" } },
+        Json { id: "vpc", label: "Allow only from a VPC endpoint", description: "Deny every request that doesn't come through a specific VPC endpoint. Use to keep an internal bucket off the public internet.", input: Json { label: "VPC endpoint ID", placeholder: "vpce-0123456789abcdef0" } }
+    ]
+    first := [
+        Json { id: "public-read", label: "Public read of all objects", description: "Anyone on the internet can GET any object in the bucket. Useful for static websites; double-check the bucket isn't holding anything private first." },
+        Json { id: "tls", label: "Deny non-HTTPS requests", description: "Reject any request that isn't over TLS. A standard baseline; pair it with a more specific Allow." }
+    ]
+    last := [Json { id: "ip", label: "Restrict to IP allowlist", description: "Deny requests from outside a configured CIDR range.", input: Json { label: "Allowed CIDR", placeholder: "203.0.113.0/24" } }]
+    return concat(concat(first, vendor == "aws-s3" ? aws : []), last)
+}
+
+export func templateStatement(id: string, arn: string, input: string) Json {
+    both := [arn, arn + "/*"]
+    deny := (sid: string, condition: Json) => Json { Sid: sid, Effect: "Deny", Principal: "*", Action: "s3:*", Resource: both, Condition: condition }
+    allow := (sid: string, principal: Json) => Json { Sid: sid, Effect: "Allow", Principal: principal, Action: "s3:GetObject", Resource: arn + "/*" }
+    if id == "tls" { return deny("DenyInsecureTransport", Json { Bool: Json { "aws:SecureTransport": "false" } }) }
+    if id == "vpc" { return deny("DenyOutsideVPCE", Json { StringNotEquals: Json { "aws:SourceVpce": input } }) }
+    if id == "ip" { return deny("RestrictToCIDR", Json { NotIpAddress: Json { "aws:SourceIp": input } }) }
+    if id == "cloudfront" { return allow("AllowCloudFrontOAI", Json { AWS: "arn:aws:iam::cloudfront:user/CloudFront Origin Access Identity " + input }) }
+    if id == "cross-account" { return Json { Sid: "CrossAccountReadWrite", Effect: "Allow", Principal: Json { AWS: "arn:aws:iam::" + input + ":root" }, Action: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"], Resource: both } }
+    return allow("PublicReadGetObject", Json { v: "*" }.get("v"))
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    const ARN = "arn:aws:s3:::logs"
+
+    func only(statement: Json) Json { return setStatements(emptyPolicy(), [statement]) }
+
+    func said(statement: Json) string {
+        var lines: string[] = []
+        for finding in policyFindings(only(statement), ARN) { lines.push(finding.severity + " " + finding.message) }
+        return join(lines, "\n")
+    }
+
+    [test]
+    func a_policy_without_statements_is_removed() {
+        assertEq(policyText(parsePolicy("").doc), "")
+        assertEq(parsePolicy("[]").problem, "Top-level must be an object.")
+        assertEq(parsePolicy("{").problem, "This is not valid JSON.")
+        one := parsePolicy("{\"Statement\":{\"Effect\":\"Deny\"}}").doc
+        assertEq(one.rows("Statement")[0].text("Effect") + one.text("Version"), "Deny2012-10-17")
+    }
+
+    [test]
+    func a_risky_statement_is_pointed_out() {
+        assertEq(said(templateStatement("public-read", ARN, "")), "warning Public (Principal: *): anyone on the internet can call these actions.")
+        assertEq(said(templateStatement("tls", ARN, "")), "")
+        assertEq(said(Json { Effect: "Allow", Principal: principalOf("AWS", "\n"), Action: "s3:ListBucket", Resource: ARN + "/*" }), "error Principal needs at least one value.\ninfo Action s3:ListBucket acts on the bucket itself; Resource is usually " + ARN + " (no trailing /*).")
+        assertEq(hasErrors(policyFindings(only(Json { Effect: "Allow" }), ARN)), 2)
+    }
+
+    [test]
+    func a_statement_reads_as_a_sentence() {
+        assertEq(statementWords(templateStatement("public-read", ARN, ""), "logs"), "Allow anyone on the internet to s3:GetObject on every object in logs.")
+        assertEq(statementWords(templateStatement("tls", ARN, ""), "logs"), "Deny anyone on the internet to perform any S3 action on 2 resources, when non-HTTPS requests.")
+        // Not "from": the statement denies what comes from anywhere else.
+        assertEq(statementWords(templateStatement("ip", ARN, "10.0.0.0/8"), "logs"), "Deny anyone on the internet to perform any S3 action on 2 resources, when not from IP 10.0.0.0/8.")
+        assertEq(statementWords(Json { Effect: "Allow", Principal: Json { AWS: ["a", "b", "c"] }, Action: "s3:GetObject", Resource: ARN + "/in/*" }, "logs"), "Allow AWS principals a, b (+1 more) to s3:GetObject on objects matching `in/` in logs.")
+    }
+
+    [test]
+    func conditions_and_principals_survive_editing() {
+        rows := concat(conditionRows(readJson("{\"IpAddress\":{\"aws:SourceIp\":[\"1.1.1.1\",\"2.2.2.2\"]}}")), [ConditionRow { op: "Bool", key: "", value: "" }])
+        assertEq(rows[0].value, "1.1.1.1,2.2.2.2")
+        assertEq(conditionOf(rows).encode(), "{\"IpAddress\":{\"aws:SourceIp\":[\"1.1.1.1\",\"2.2.2.2\"]}}")
+        assertEq(principalOf("Service", "a\n b \n").encode(), "{\"Service\":[\"a\",\"b\"]}")
+        assertEq(principalKind(principalOf("*", "a")), "*")
+    }
+}

@@ -1,0 +1,288 @@
+import { CostDraft, FilterRows, costDrafts, costFilterJson, editCostFilters } from "./CostFilters"
+import { parseCostQuery } from "./query/parse"
+import { formatCostQuery } from "./query/format"
+import { jsonQuote, jsonField } from "std/json"
+import { trim } from "std/str"
+
+func savedChoices(saved: string[], createdFilters: string[]) string[] {
+    var choices: string[] = []
+    for item in saved { choices.push(item) }
+    for item in createdFilters { choices.push(item) }
+    return choices
+}
+
+export func CostScopeEditor(instance: string, prefix: string, label: string, rows: string, selected: string, saved: string[],
+    load: (dimension: string, tag: string) => string, createFilter: (payload: string) => string,
+    change: (body: string, selectedId: string, blocked: bool) => void) {
+    return <ScopeFields instance={instance} prefix={prefix} label={label} rows={rows} selected={selected} saved={saved}
+        load={load} createFilter={createFilter} change={change} allowSaved={true} />
+}
+
+export func InlineFilters(instance: string, prefix: string, label: string, rows: string,
+    load: (dimension: string, tag: string) => string, change: (body: string, blocked: bool) => void) {
+    return <ScopeFields instance={instance} prefix={prefix} label={label} rows={rows} selected="" saved={[]}
+        load={load} createFilter={(payload: string) => ""} allowSaved={false}
+        change={(body: string, selectedId: string, blocked: bool) => { change(body,blocked) }} />
+}
+
+func ScopeFields(instance: string, prefix: string, label: string, rows: string, selected: string, saved: string[],
+    load: (dimension: string, tag: string) => string, createFilter: (payload: string) => string,
+    change: (body: string, selectedId: string, blocked: bool) => void, allowSaved: bool) {
+    var current = ""
+    var filters: CostDraft[] = []
+    var selectedFilter = ""
+    var createdFilters: string[] = []
+    var naming = false
+    var filterName = ""
+    var savingFilter = false
+    var filterProblem = ""
+    var query = false
+    var queryText = ""
+    var queryError = ""
+    if current != instance {
+        current = instance
+        filters = costDrafts(rows)
+        selectedFilter = selected
+        createdFilters = []
+        query = false
+        queryText = ""
+        queryError = ""
+        naming = false
+        filterName = ""
+        filterProblem = ""
+        savingFilter = false
+    }
+    choices := savedChoices(saved,createdFilters)
+    currentRows := costFilterJson(filters)
+    selectedId := jsonField(selectedFilter,"id")
+    tab := "rounded-md px-2 py-0.5 text-xs "
+    active := tab + "bg-surface-sunken text-on-surface"
+    idle := tab + "text-on-surface-faint hover:text-on-surface-secondary"
+    invalid := query && queryError != ""
+    submitName := () => {
+        if !naming || savingFilter || current != instance || currentRows == "[]" { return }
+        if trim(filterName) == "" { naming = false; filterProblem = ""; return }
+        savingFilter = true
+        change(currentRows,selectedId,true)
+        filterProblem = ""
+        payload := "{\"name\":" + jsonQuote(trim(filterName)) + ",\"filters\":" + currentRows + "}"
+        spawn (() => {
+            response := createFilter(payload)
+            if current != instance { return }
+            if jsonField(response,"id") == "" {
+                filterProblem = jsonField(response,"error") == "" ? "Couldn’t save the filter." : jsonField(response,"error")
+            } else {
+                selectedFilter = response
+                createdFilters = savedChoices(createdFilters,[response])
+                filters = []
+                queryError = ""
+                naming = false
+            }
+            savingFilter = false
+            change(costFilterJson(filters),jsonField(selectedFilter,"id"),queryError != "")
+        })()
+    }
+    var missing = selectedId != ""
+    for choice in choices { if jsonField(choice,"id") == selectedId { missing = false } }
+    return (
+        <div role="group" ariaLabel={label} class="flex flex-col gap-1">
+            <span class="text-xs font-medium text-on-surface-secondary">{label}</span>
+            <div class="flex flex-col gap-2">
+                {!allowSaved ? null : selectedFilter != "" ? (
+                    <div class="flex flex-col gap-1 pb-1">
+                        <div class="self-start flex items-center gap-1.5 bg-surface-sunken border border-border rounded-md px-2.5 py-1 text-xs"
+                            title="Combined (AND) with the rows below. Edit it in the Costs panel to update everything using it.">
+                            <span class="text-on-surface-faint">Saved filter</span>
+                            <span class="font-medium">{missing ? selectedId : jsonField(selectedFilter,"name")}</span>
+                            <button class="text-on-surface-faint hover:text-on-surface-secondary" ariaLabel="Remove saved filter"
+                                title="Remove the saved filter from this config (the filter itself is untouched)" onClick={() => {
+                                    selectedFilter = ""
+                                    change(currentRows,"",queryError != "")
+                                }}><icon name="x" class="size-3" /></button>
+                        </div>
+                        {missing ? <p role="alert" class="text-xs text-warning whitespace-normal">This saved filter no longer exists. Queries will fail until it is removed or restored.</p> : null}
+                    </div>
+                ) : (
+                    <div class="flex flex-col gap-1">
+                        <div class="flex gap-3 items-center">
+                            {choices.length > 0 ? (
+                                <select id={prefix + "-saved-filter"} ariaLabel="Apply saved filter" value="" disabled={savingFilter}
+                                    class="max-w-56 rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-xs text-on-surface"
+                                    onChange={(id: string) => {
+                                        if id == "" || savingFilter { return }
+                                        for choice in choices {
+                                            if jsonField(choice,"id") == id {
+                                                selectedFilter = choice
+                                                naming = false
+                                                filterProblem = ""
+                                                change(currentRows,id,queryError != "")
+                                                return
+                                            }
+                                        }
+                                    }}>
+                                    <option value="">Apply saved filter…</option>
+                                    {choices.map((choice) => (<option value={jsonField(choice,"id")}>{jsonField(choice,"name")}</option>))}
+                                </select>
+                            ) : null}
+                            {!query && currentRows != "[]" && !naming ? <button class="text-xs text-info" onClick={() => { naming = true; filterName = "" }}>Save these rows as a filter…</button> : null}
+                        </div>
+                        {naming && !query && currentRows != "[]" ? (
+                            <div class="flex gap-2 items-center">
+                                <input id="saved-filter-name" autoFocus ariaLabel="Save these rows as a filter named…" placeholder="Filter name" class="flex-1 px-3 py-1.5 text-sm bg-surface-overlay rounded-lg" value={filterName} readOnly={savingFilter} onInput={(v) => { filterName = v }} onSubmit={submitName} />
+                                <button class="text-xs" onClick={() => { if !savingFilter { naming = false; filterProblem = "" } }}>Cancel</button>
+                                <button class="text-xs px-3 py-1.5 bg-accent text-on-accent rounded-lg" onClick={submitName}>{savingFilter ? "Saving…" : "Save filter"}</button>
+                            </div>
+                        ) : null}
+                        {filterProblem != "" ? <span class="text-xs text-danger">{filterProblem}</span> : null}
+                    </div>
+                )}
+                <div class="flex gap-1">
+                    <button class={!query ? active : idle + " disabled:opacity-40"} ariaPressed={!query} disabled={invalid}
+                        title={invalid ? "Fix the query first. Switching now would discard it." : ""} onClick={() => {
+                            if query && !invalid { query = false }
+                        }}>Rows</button>
+                    <button class={query ? active : idle} ariaPressed={query} onClick={() => {
+                        if !query && !savingFilter {
+                            response := formatCostQuery(currentRows)
+                            queryError = jsonField(response,"error")
+                            change(currentRows,selectedId,queryError != "")
+                            if queryError == "" {
+                                queryText = jsonField(response,"text")
+                                query = true
+                            }
+                        }
+                    }}>Query</button>
+                </div>
+                {query ? (
+                    <div class="flex flex-col gap-2.5 pb-0.5">
+                        <textarea id={prefix + "-query"} ariaLabel="Cost filter query" ariaInvalid={invalid} rows={2} maxLength={4000} spellCheck={false} value={queryText}
+                            placeholder="provider = 'aws' AND tag['env'] != 'dev'"
+                            class="w-full text-sm font-mono px-2.5 py-1.5 rounded-lg bg-surface-sunken border border-border text-on-surface"
+                            onInput={(next) => {
+                                queryText = next
+                                response := parseCostQuery(next)
+                                queryError = jsonField(response,"error")
+                                if queryError == "" { filters = costDrafts(jsonField(response,"filters")) }
+                                change(costFilterJson(filters),selectedId,queryError != "")
+                            }} />
+                        <p class="-mr-0.5 text-xs text-on-surface-faint whitespace-normal">
+                            {"Terms joined by AND: "}<code>{"= 'value'"}</code>{", "}<code>{"!= 'value'"}</code>{", "}
+                            <code>{"IN ('a', 'b')"}</code>{", "}<code>{"NOT IN ('a', 'b')"}</code>{", "}
+                            <code>{"tag['owner'] = 'platform'"}</code>{". Text matches ignore letter case: "}
+                            <code>{"~= 'prod-env'"}</code>{" (also ignores spaces, _ and -), "}
+                            <code>{"CONTAINS 'x'"}</code>{", "}<code>{"NOT CONTAINS 'x'"}</code>{", "}
+                            <code>{"STARTS WITH 'x'"}</code>{". For tags: "}<code>{"tag['owner'] IS SET"}</code>{", "}
+                            <code>IS NOT SET</code>{"."}
+                        </p>
+                    </div>
+                ) : (
+                    <FilterRows items={filters} load={load} change={(id: string, field: string, next: string) => {
+                        if savingFilter { return }
+                        queryError = ""
+                        filters = editCostFilters(filters,id,field,next)
+                        change(costFilterJson(filters),selectedId,false)
+                    }} />
+                )}
+                {queryError != "" ? <span role="alert" class="text-xs text-danger font-mono whitespace-pre-wrap">{queryError}</span> : null}
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, renderHtml, controlClick, controlInput } from "std/testing"
+    import { readJson } from "std/json"
+    import { contains } from "std/str"
+    import { sleep } from "std/time"
+
+    [test]
+    func missing_saved_filter_keeps_id_and_removable_chip_while_available_uses_label() {
+        selected := Json { id: "filter-1", name: "Spend in QA", filters: [] }.encode()
+        renderWith := (saved: string[]) => renderHtml(
+            CostScopeEditor(
+                "fixture",
+                "budget",
+                "Scope",
+                "[]",
+                selected,
+                saved,
+                (dim: string, tag: string) => "[]",
+                (payload: string) => "",
+                (body: string, sel: string, blocked: bool) => {},
+            ),
+        )
+        missingHtml := renderWith([])
+        assertContains(missingHtml, "filter-1")
+        assertContains(missingHtml, "This saved filter no longer exists.")
+        assertContains(missingHtml, "Remove saved filter")
+
+        presentHtml := renderWith([selected])
+        assertContains(presentHtml, "Spend in QA")
+        assert(!contains(presentHtml, "no longer exists"))
+    }
+
+    [test]
+    func saved_filter_prompts_preserve_rows_on_cancel_blank_or_failure_and_submit_once() {
+        rows := [Json { dimension: "provider", op: "in", values: ["aws"] }]
+        rowsJson := Json { items: rows }.get("items")
+        var writes: Json[] = []
+        var changes: Json[] = []
+        form := ScopeFields(
+            "test",
+            "budget",
+            "Scope",
+            rowsJson.encode(),
+            "",
+            [],
+            (dim: string, tag: string) => "[]",
+            (body: string) => {
+                parsed := readJson(body)
+                writes.push(parsed)
+                if writes.length == 1 {
+                    return Json { "error": "Name already in use" }.encode()
+                }
+                return parsed.set("id", "saved-id").encode()
+            },
+            (serialized: string, sel: string, blocked: bool) => {
+                changes.push(Json { rows: readJson(serialized), selected: sel, blocked })
+            },
+            true,
+        )
+
+        controlClick(form, "Save these rows as a filter…")
+        controlInput(form, "saved-filter-name", "Discarded")
+        controlClick(form, "Cancel")
+
+        controlClick(form, "Save these rows as a filter…")
+        controlInput(form, "saved-filter-name", "   ")
+        controlClick(form, "Save filter")
+        assertEq(writes.length, 0)
+        assertEq(changes.length, 0)
+
+        controlClick(form, "Save these rows as a filter…")
+        controlInput(form, "saved-filter-name", "First try")
+        controlClick(form, "Save filter")
+        sleep(0)
+        assertContains(renderHtml(form), "Name already in use")
+        assertEq(changes.length, 2)
+        assert(changes[0].equivalent(Json { rows: rowsJson, selected: "", blocked: true }))
+        assert(changes[1].equivalent(Json { rows: rowsJson, selected: "", blocked: false }))
+
+        controlInput(form, "saved-filter-name", "  AWS costs  ")
+        controlClick(form, "Save filter")
+        controlClick(form, "Saving…")
+        sleep(0)
+        assertEq(writes.length, 2)
+        assert(writes[0].equivalent(Json { name: "First try", filters: rowsJson }))
+        assert(writes[1].equivalent(Json { name: "AWS costs", filters: rowsJson }))
+        assertEq(changes.length, 4)
+        assert(changes[2].equivalent(Json { rows: rowsJson, selected: "", blocked: true }))
+        assert(changes[3].equivalent(Json { rows: [], selected: "saved-id", blocked: false }))
+        assertContains(renderHtml(form), "AWS costs")
+
+        controlClick(form, "Remove saved filter")
+        assertEq(changes.length, 5)
+        assert(changes[4].equivalent(Json { rows: [], selected: "", blocked: false }))
+    }
+}

@@ -1,0 +1,116 @@
+import { jsonValue } from "std/json"
+import { split, trim } from "std/str"
+import { fieldString, tfStr, tfBool, tfList, tfMap } from "@infrawrench/ship-plugin-base"
+import { parsePrefixes } from "./mappers"
+
+export func mapCoreWeaveTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    rName := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+    zone := fieldString(fields, "zone")
+    if rName == "" || zone == "" { return jsonValue(null) }
+
+    if rtId == "cks-cluster" {
+        podCidr := fieldString(fields, "podCidrName")
+        serviceCidr := fieldString(fields, "serviceCidrName")
+        vpcId := fieldString(fields, "vpcId")
+        version := fieldString(fields, "version")
+        if podCidr == "" || serviceCidr == "" || vpcId == "" || version == "" {
+            return jsonValue(null)
+        }
+        var lbItems: Json[] = []
+        for rawLb in split(fieldString(fields, "internalLbCidrNames"), ",") {
+            t := trim(rawLb)
+            if t != "" { lbItems.push(tfStr(t)) }
+        }
+        return Json {
+            resource: Json {
+                "type": "coreweave_cks_cluster",
+                name: rName,
+                attributes: Json {
+                    name: tfStr(rName),
+                    zone: tfStr(zone),
+                    version: tfStr(version),
+                    vpc_id: tfStr(vpcId),
+                    public: tfBool(fieldString(fields, "public") == "true"),
+                    pod_cidr_name: tfStr(podCidr),
+                    service_cidr_name: tfStr(serviceCidr),
+                    internal_lb_cidr_names: tfList(lbItems)
+                },
+                importId: resource.text("externalId"),
+                comments: [
+                    "OIDC, webhook, audit policy and kubelet settings are not carried over.",
+                    "Import first and review `terraform plan` before applying."
+                ]
+            }
+        }
+    }
+
+    if rtId == "vpc" {
+        var attributes = Json {
+            name: tfStr(rName),
+            zone: tfStr(zone)
+        }
+        parsed := parsePrefixes(fieldString(fields, "prefixes"))
+        if parsed.flag("ok") && parsed.rows("prefixes").length > 0 {
+            var prefItems: Json[] = []
+            for p in parsed.rows("prefixes") {
+                prefItems.push(tfMap(Json {
+                    name: tfStr(p.text("name")),
+                    value: tfStr(p.text("value"))
+                }))
+            }
+            attributes = attributes.set("vpc_prefixes", tfList(prefItems))
+        }
+        if fieldString(fields, "disablePublicServices") == "true" {
+            attributes = attributes.set("ingress", tfMap(Json {
+                disable_public_services: tfBool(true)
+            }))
+        }
+        if fieldString(fields, "disablePublicAccess") == "true" {
+            attributes = attributes.set("egress", tfMap(Json {
+                disable_public_access: tfBool(true)
+            }))
+        }
+        return Json {
+            resource: Json {
+                "type": "coreweave_networking_vpc",
+                name: rName,
+                attributes,
+                importId: resource.text("externalId"),
+                comments: [
+                    "Host prefixes and DHCP settings are not carried over; the zone default applies."
+                ]
+            }
+        }
+    }
+
+    if rtId == "bucket" {
+        return Json {
+            resource: Json {
+                "type": "coreweave_object_storage_bucket",
+                name: rName,
+                attributes: Json {
+                    name: tfStr(rName),
+                    zone: tfStr(zone)
+                },
+                importId: rName
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func coreweaveTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "coreweave",
+            source: "coreweave/coreweave",
+            version: "~> 0.24"
+        },
+        providerConfig: Json {},
+        variables: [],
+        supportedResourceTypeIds: ["cks-cluster", "vpc", "bucket"]
+    }
+}

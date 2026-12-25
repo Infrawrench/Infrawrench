@@ -1,0 +1,102 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { split, toLower, toUpper } from "std/str"
+import { finite } from "std/math"
+import { includes } from "std/collections"
+import { vultrAll } from "./api"
+
+export func planCatalogTtlMs() number {
+    return 6 * 60 * 60 * 1000
+}
+
+export func planCategory(plan: Json) string {
+    rawType := plan.text("type")
+    var prefix = rawType
+    if prefix == "" {
+        parts := split(plan.text("id"), "-")
+        prefix = parts.length > 0 ? parts[0] : ""
+    }
+    kind := toLower(prefix)
+    if kind == "vc2" { return "Cloud Compute (Regular)" }
+    if kind == "vhf" { return "Cloud Compute (High Frequency)" }
+    if kind == "vhp" { return "Cloud Compute (High Performance)" }
+    if kind == "voc" { return "Optimized Cloud Compute" }
+    if kind == "vx1" { return "VX1 Cloud Compute" }
+    if kind == "vcg" { return "Cloud GPU" }
+    if kind == "vdc" || kind == "vdm" { return "Dedicated Cloud" }
+    return toUpper(kind)
+}
+
+export func fetchPlans(cfg: Json, http: HttpHostServices) Json {
+    return vultrAll(cfg, http, "/plans", "plans", Json { "type": "all" })
+}
+
+export func planMonthly(plan: Json, region: string) Json {
+    if region != "" {
+        locCost := plan.get("location_cost")
+        if locCost.kind() == "object" {
+            regObj := locCost.get(region)
+            if regObj.kind() == "object" {
+                mc := regObj.get("monthly_cost")
+                if mc.kind() == "number" && finite(mc.asNum()) {
+                    return jsonValue(mc.asNum())
+                }
+            }
+        }
+    }
+    baseMc := plan.get("monthly_cost")
+    if baseMc.kind() == "number" && finite(baseMc.asNum()) {
+        return jsonValue(baseMc.asNum())
+    }
+    return jsonValue(null)
+}
+
+export func planSizeOption(plan: Json, region: string) Json {
+    id := plan.text("id")
+    gpuType := plan.text("gpu_type")
+    label := gpuType != "" ? id + " (" + gpuType + ")" : id
+    var opt = Json {
+        id,
+        label,
+        vcpus: plan.num("vcpu_count"),
+        memoryMb: plan.num("ram"),
+        diskGb: plan.num("disk"),
+        category: planCategory(plan)
+    }
+    price := planMonthly(plan, region)
+    if price.kind() == "number" {
+        opt = opt.set("priceMonthly", price)
+    }
+    locs := plan.rows("locations")
+    if locs.length > 0 {
+        opt = opt.set("availableFor", plan.get("locations"))
+    }
+    return opt
+}
+
+export func instanceSizeOptions(plans: Json[], excludeGpu: bool) Json[] {
+    var out: Json[] = []
+    for p in plans {
+        if p.rows("locations").length == 0 { continue }
+        mc := p.get("monthly_cost")
+        if mc.kind() != "number" || mc.asNum() <= 0 { continue }
+        if excludeGpu && (p.text("type") == "vcg" || p.num("gpu_vram_gb") > 0) {
+            continue
+        }
+        out.push(planSizeOption(p, ""))
+    }
+    return out
+}
+
+export func sizePricing(plans: Json[], region: string, ids: string[]) Json {
+    var out = Json {}
+    for p in plans {
+        id := p.text("id")
+        if !includes(ids, id) { continue }
+        price := planMonthly(p, region)
+        if price.kind() == "number" {
+            out = out.set(id, price)
+        }
+    }
+    return out
+}

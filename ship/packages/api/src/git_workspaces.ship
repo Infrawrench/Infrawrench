@@ -1,0 +1,57 @@
+import { jsonValue } from "std/json"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { Found, findRow, findRows, rowsOrLog } from "./found"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+import { eprintln } from "std/io"
+
+// The organization a person's own namespace on the Git forge runs in. It
+// counts only while they are a member of it.
+
+export struct Connected {
+    // Whether it was: not for someone with no namespace, or no member.
+    done: bool
+    problem: string
+}
+
+// { id, slug, workspace }, or null for someone with no username yet.
+export func ownNamespace(services: ApiServices, userId: string) Found {
+    return findRow(
+        services.db,
+        "SELECT n.id, n.slug, (SELECT om.organization_id FROM organization_members om WHERE om.organization_id = n.workspace_organization_id AND om.user_id = n.user_id LIMIT 1) AS workspace FROM git_namespaces n WHERE n.user_id = $1 AND n.kind = 'user'",
+        [jsonValue(userId)]
+    )
+}
+
+// The membership is checked by the write itself, so being removed at the same
+// moment cannot leave them connected.
+export func connectNamespace(services: ApiServices, userId: string, orgId: string) Connected {
+    set := findRow(
+        services.db,
+        "UPDATE git_namespaces SET workspace_organization_id = $1, updated_at = $2 WHERE user_id = $3 AND kind = 'user' AND EXISTS (SELECT 1 FROM organization_members om WHERE om.organization_id = $4 AND om.user_id = $5) RETURNING id",
+        [jsonValue(orgId), jsonValue(isoFromMillis(currentMillis(services))), jsonValue(userId), jsonValue(orgId), jsonValue(userId)]
+    )
+    if set.problem != "" || !set.row.present() { return Connected { done: false, problem: set.problem } }
+    // What CI kept for them under the organization they ran in before.
+    for table in ["ci_git_repositories", "ci_schedules"] {
+        gone := findRows(services.db, "DELETE FROM " + table + " WHERE git_repository_id IN (SELECT id FROM git_repositories WHERE namespace_id = $1) AND organization_id <> $2 RETURNING id", [set.row.get("id"), jsonValue(orgId)])
+        if gone.problem != "" { return Connected { done: true, problem: gone.problem } }
+    }
+    return Connected { done: true, problem: "" }
+}
+
+// Takes the namespaces of people who left out of the organization they ran in,
+// with what CI kept for them there. Nothing reads such a connection as a live
+// one; this clears it from the organization's CI page.
+export func clearLeftNamespaces(services: ApiServices) void {
+    left := "workspace_organization_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM organization_members om WHERE om.organization_id = git_namespaces.workspace_organization_id AND om.user_id = git_namespaces.user_id)"
+    for row in rowsOrLog(services.db, "git", "SELECT id FROM git_namespaces WHERE " + left + " LIMIT 200", []) {
+        problem := together(services.db, (batch: Batch) => {
+            cleared := rowsIn(batch, "UPDATE git_namespaces SET workspace_organization_id = NULL, updated_at = $1 WHERE id = $2 AND " + left + " RETURNING id", [jsonValue(isoFromMillis(currentMillis(services))), row.get("id")])
+            if cleared.length == 0 { return }
+            for table in ["ci_git_repositories", "ci_schedules"] { changeIn(batch, "DELETE FROM " + table + " WHERE git_repository_id IN (SELECT id FROM git_repositories WHERE namespace_id = $1)", [row.get("id")]) }
+        })
+        if problem != "" { eprintln("git: could not disconnect the namespace " + row.text("id") + ": " + problem) }
+    }
+}

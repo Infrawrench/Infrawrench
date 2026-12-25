@@ -1,0 +1,313 @@
+import { jsonValue } from "std/json"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+import { metricsWindowMs } from "./prom"
+
+export func baseKey() string { return "__base__" }
+
+func fieldValText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "boolean" { return val.asBool() ? "Yes" : "No" }
+    if val.kind() == "number" { return "" + val.asNum() }
+    if val.kind() == "string" { return val.asText() }
+    return ""
+}
+
+func kvNode(pairs: Json[]) Json {
+    var items: Json[] = []
+    for p in pairs {
+        txt := fieldValText(p.get("val"))
+        if txt == "" { continue }
+        var item = Json { key: p.text("key"), value: txt }
+        if p.flag("copyable") { item = item.set("copyable", jsonValue(true)) }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvPair(key: string, val: Json, copyable: bool) Json {
+    return Json { key, val, copyable }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func monoNode(content: string) Json {
+    return Json { kind: "text", variant: "mono", content, copyable: true }
+}
+
+func actNode(label: string, actionId: string, confirmMsg: string, successMsg: string) Json {
+    var action = Json { type: "plugin-action", actionId }
+    if confirmMsg != "" { action = action.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { action = action.set("successMessage", jsonValue(successMsg)) }
+    return Json { kind: "action", label, action }
+}
+
+func openUrlAction(label: string, url: string) Json[] {
+    if url == "" { return [] }
+    return [Json { kind: "action", label, action: Json { type: "open-url", url } }]
+}
+
+func findResourceType(resourceTypes: Json[], typeId: string) Json {
+    for t in resourceTypes {
+        if t.text("id") == typeId { return t }
+    }
+    return jsonValue(null)
+}
+
+func mutingActive(fields: Json) bool {
+    endsAt := fields.text("endsAt")
+    if endsAt == "" { return true }
+    endMs := isoMillis(endsAt)
+    return !finite(endMs) || endMs > now()
+}
+
+export func statusFor(resource: Json, resourceTypes: Json[]) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    if typeId == "drop-rule" || typeId == "rollup-rule" {
+        mode := fields.text("mode") != "" ? fields.text("mode") : "ENABLED"
+        st := mode == "ENABLED" ? "healthy" : (mode == "PREVIEW" ? "info" : "unknown")
+        return Json { status: st, label: mode }
+    }
+    if typeId == "muting-rule" {
+        return mutingActive(fields)
+            ? Json { status: "info", label: "Muting" }
+            : Json { status: "unknown", label: "Ended" }
+    }
+    rt := findResourceType(resourceTypes, typeId)
+    return Json { status: "healthy", label: rt.kind() == "object" ? rt.text("displayName") : "" }
+}
+
+func labelSpecsFor(typeId: string) Json[] {
+    if typeId == "monitor" {
+        return [
+            Json { label: "Description", key: "description" },
+            Json { label: "Query type", key: "queryType" },
+            Json { label: "Conditions", key: "conditions" },
+            Json { label: "Interval", key: "intervalSecs" },
+            Json { label: "Collection", key: "collectionSlug" },
+            Json { label: "Bucket", key: "bucketSlug" },
+            Json { label: "Notification policy", key: "notificationPolicySlug" },
+            Json { label: "Labels", key: "labels" },
+            Json { label: "Signals", key: "signalGrouping" },
+            Json { label: "Has schedule", key: "scheduled" }
+        ]
+    }
+    if typeId == "notification-policy" {
+        return [
+            Json { label: "Warn routes to", key: "warnRoute" },
+            Json { label: "Critical routes to", key: "criticalRoute" },
+            Json { label: "Overrides", key: "overrideCount" },
+            Json { label: "Team", key: "teamSlug" }
+        ]
+    }
+    if typeId == "notifier" {
+        return [
+            Json { label: "Type", key: "type" },
+            Json { label: "Target", key: "target" },
+            Json { label: "Skip resolved", key: "skipResolved" }
+        ]
+    }
+    if typeId == "collection" {
+        return [
+            Json { label: "Description", key: "description" },
+            Json { label: "Team", key: "teamSlug" },
+            Json { label: "Default notification policy", key: "notificationPolicySlug" }
+        ]
+    }
+    if typeId == "bucket" {
+        return [
+            Json { label: "Description", key: "description" },
+            Json { label: "Team", key: "teamSlug" },
+            Json { label: "Default notification policy", key: "notificationPolicySlug" },
+            Json { label: "Labels", key: "labels" }
+        ]
+    }
+    if typeId == "team" {
+        return [
+            Json { label: "Description", key: "description" },
+            Json { label: "Members", key: "userEmails" }
+        ]
+    }
+    if typeId == "dashboard" {
+        return [
+            Json { label: "Collection", key: "collectionSlug" },
+            Json { label: "Labels", key: "labels" }
+        ]
+    }
+    if typeId == "slo" {
+        return [
+            Json { label: "Description", key: "description" },
+            Json { label: "Objective", key: "objective" },
+            Json { label: "Window", key: "timeWindow" },
+            Json { label: "Indicator", key: "indicator" },
+            Json { label: "Burn-rate alerting", key: "burnRateAlerting" },
+            Json { label: "Collection", key: "collectionSlug" },
+            Json { label: "Notification policy", key: "notificationPolicySlug" }
+        ]
+    }
+    if typeId == "rollup-rule" {
+        return [
+            Json { label: "Mode", key: "mode" },
+            Json { label: "Output metric", key: "metricName" },
+            Json { label: "Aggregation", key: "aggregation" },
+            Json { label: "Matches", key: "filters" },
+            Json { label: "Drops raw series", key: "dropRaw" },
+            Json { label: "Bucket", key: "bucketSlug" }
+        ]
+    }
+    if typeId == "drop-rule" {
+        return [
+            Json { label: "Mode", key: "mode" },
+            Json { label: "Matches", key: "filters" },
+            Json { label: "Conditional", key: "conditional" },
+            Json { label: "Drops NaN", key: "dropNaN" }
+        ]
+    }
+    if typeId == "recording-rule" {
+        return [
+            Json { label: "Metric", key: "metricName" },
+            Json { label: "Interval", key: "intervalSecs" },
+            Json { label: "Execution group", key: "executionGroup" },
+            Json { label: "Bucket", key: "bucketSlug" }
+        ]
+    }
+    if typeId == "muting-rule" {
+        return [
+            Json { label: "Matches", key: "matchers" },
+            Json { label: "Starts", key: "startsAt" },
+            Json { label: "Ends", key: "endsAt" },
+            Json { label: "Comment", key: "comment" }
+        ]
+    }
+    if typeId == "service-account" {
+        return [
+            Json { label: "Email", key: "email" },
+            Json { label: "Unrestricted", key: "unrestricted" },
+            Json { label: "Metrics restriction", key: "restriction" },
+            Json { label: "Created", key: "createdAt" }
+        ]
+    }
+    if typeId == "service" {
+        return [
+            Json { label: "Description", key: "description" },
+            Json { label: "Team", key: "teamSlug" },
+            Json { label: "Notification policy", key: "notificationPolicySlug" }
+        ]
+    }
+    return []
+}
+
+export func renderChronoDetail(resource: Json, resourceTypes: Json[]) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    resolved := resource.get("resolvedOutputs")
+    base := resolved.text(baseKey())
+    rt := findResourceType(resourceTypes, typeId)
+    typeName := rt.kind() == "object" && rt.text("displayName") != "" ? rt.text("displayName") : typeId
+    st := statusFor(resource, resourceTypes)
+
+    var schema = Json {}
+    if typeId == "tenant" {
+        schema = Json {
+            title: resource.text("displayName"),
+            subtitle: "Tenant",
+            status: Json { kind: "status-dot", status: "healthy", label: fields.text("org") },
+            sections: [sectionNode("Tenant", [
+                kvNode([
+                    kvPair("Organization", fields.get("org"), true),
+                    kvPair("URL", fields.get("url"), true),
+                    kvPair("Monitors", fields.get("monitorCount"), false),
+                    kvPair("Collections", fields.get("collectionCount"), false),
+                    kvPair("Dashboards", fields.get("dashboardCount"), false),
+                    kvPair("SLOs", fields.get("sloCount"), false)
+                ]),
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Run PromQL against the tenant from the PromQL Editor tab."
+                }
+            ])],
+            headerActions: openUrlAction("Open Chronosphere", fields.text("url")),
+            sqlEditor: Json {
+                connectionStringOutputKey: "promUrl",
+                defaultQuery: "sum by (job) (up)",
+                queryLanguage: "PromQL",
+                tableQuery: "{table}"
+            }
+        }
+    } else {
+        var rows: Json[] = []
+        for spec in labelSpecsFor(typeId) {
+            rows.push(kvPair(spec.text("label"), fields.get(spec.text("key")), false))
+        }
+        rows.push(kvPair("Slug", fields.get("slug"), true))
+        rows.push(kvPair("Updated", fields.get("updatedAt"), false))
+
+        var sections: Json[] = [sectionNode(typeName, [kvNode(rows)])]
+        if typeId == "monitor" && fields.text("query") != "" {
+            sections.push(sectionNode("Query", [monoNode(fields.text("query"))]))
+        }
+        if typeId == "recording-rule" && fields.text("expr") != "" {
+            sections.push(sectionNode("Expression", [monoNode(fields.text("expr"))]))
+        }
+
+        var actions: Json[] = []
+        if typeId == "drop-rule" {
+            mode := fields.text("mode") != "" ? fields.text("mode") : "ENABLED"
+            if mode != "ENABLED" {
+                actions.push(actNode("Enable", "mode-enabled", "", "Drop rule enabled"))
+            }
+            if mode != "DISABLED" {
+                actions.push(actNode("Disable", "mode-disabled", "Stop dropping matching series? Ingest volume goes up.", "Drop rule disabled"))
+            }
+            if mode != "PREVIEW" {
+                actions.push(actNode("Preview", "mode-preview", "", "Drop rule in preview"))
+            }
+        }
+        if typeId == "rollup-rule" {
+            if fields.text("mode") == "PREVIEW" {
+                actions.push(actNode("Enable", "mode-enabled", "", "Rollup rule enabled"))
+            } else {
+                actions.push(actNode("Preview", "mode-preview", "Switch this rollup rule to preview?", "Rollup rule in preview"))
+            }
+        }
+        if typeId == "muting-rule" && mutingActive(fields) {
+            actions.push(actNode("End now", "end", "End this muting rule now? Matching alerts notify again.", "Muting ended"))
+        }
+        if typeId == "dashboard" {
+            for a in openUrlAction("Open dashboard", resolved.text("url")) { actions.push(a) }
+        }
+        if typeId == "monitor" && base != "" {
+            for a in openUrlAction("Open in Chronosphere", base + "/monitors/" + fields.text("slug")) { actions.push(a) }
+        }
+
+        subPart := fields.text("teamSlug") != "" ? fields.text("teamSlug") : fields.text("collectionSlug")
+        schema = Json {
+            title: resource.text("displayName"),
+            subtitle: joinSubtitle([typeName, subPart]),
+            status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") },
+            sections,
+            headerActions: actions
+        }
+    }
+
+    if rt.kind() == "object" && rt.flag("supportsMetrics") {
+        schema = schema.set("metricsCapability", Json { defaultTimeRangeMs: metricsWindowMs() })
+    }
+    return schema
+}
+
+export func renderChronoSidebar(resource: Json, resourceTypes: Json[]) Json {
+    st := statusFor(resource, resourceTypes)
+    displayName := resource.text("displayName")
+    id := resource.text("id")
+    return Json {
+        id,
+        label: displayName != "" ? displayName : id,
+        status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") }
+    }
+}

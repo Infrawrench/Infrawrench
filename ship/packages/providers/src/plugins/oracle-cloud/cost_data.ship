@@ -1,0 +1,182 @@
+import { jsonValue, readJson } from "std/json"
+import { substring, join } from "std/str"
+import { finite } from "std/math"
+import { now, utcMillis, isoFromMillis, isoMillis } from "std/time"
+import { Dict, dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ociListAll, isAuthorizationGap } from "./api"
+
+func addDays(dateStr: string, days: number) string {
+    ms := isoMillis(dateStr + "T00:00:00Z") + days * 86400000
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+export func usageWindows(fromDate: string, toDate: string) Json[] {
+    var out: Json[] = []
+    endExclusive := addDays(toDate, 1)
+    var start = fromDate
+    for start < endExclusive {
+        candidate := addDays(start, 90)
+        end := candidate < endExclusive ? candidate : endExclusive
+        out.push(Json { start, end })
+        start = end
+    }
+    return out
+}
+
+func summarize(apiCfg: Json, http: HttpHostServices, region: string, body: Json) Json {
+    return ociListAll(apiCfg, http, Json {
+        service: "usageapi",
+        region,
+        method: "POST",
+        path: "/20200107/usage",
+        query: Json { limit: 1000 },
+        body
+    }, 500)
+}
+
+export func fetchOciCostData(apiCfg: Json, http: HttpHostServices, homeRegion: string, fromDate: string, toDate: string) Json {
+    tenantId := apiCfg.text("tenancyOcid")
+    rows := dict<Json>()
+    var order: string[] = []
+    for win in usageWindows(fromDate, toDate) {
+        base := Json {
+            tenantId,
+            timeUsageStarted: win.text("start") + "T00:00:00Z",
+            timeUsageEnded: win.text("end") + "T00:00:00Z",
+            granularity: "DAILY",
+            queryType: "COST"
+        }
+        spendRes := summarize(apiCfg, http, homeRegion, base.set("groupBy", jsonValue(["service", "skuName", "region", "resourceId"])))
+        if !spendRes.flag("ok") {
+            if isAuthorizationGap(spendRes) {
+                return Json {
+                    ok: false,
+                    isCostSetupError: true,
+                    rows: [],
+                    error: "This API key's user cannot read cost data. Add an IAM policy such as `Allow group <your-group> to read usage-report in tenancy` for a group the user belongs to."
+                }
+            }
+            return Json { ok: false, isCostSetupError: false, rows: [], error: spendRes.text("error") }
+        }
+        compartments := dict<string>()
+        var pathBody = base.set("isAggregateByTime", jsonValue(true))
+        pathBody = pathBody.set("compartmentDepth", jsonValue(6))
+        pathBody = pathBody.set("groupBy", jsonValue(["resourceId", "compartmentPath"]))
+        pathRes := summarize(apiCfg, http, homeRegion, pathBody)
+        if pathRes.flag("ok") {
+            for p in pathRes.rows("items") {
+                rid := p.text("resourceId")
+                cpath := p.text("compartmentPath")
+                if rid != "" && cpath != "" {
+                    compartments.put(rid, cpath)
+                }
+            }
+        }
+        for item in spendRes.rows("items") {
+            if item.flag("isForecast") { continue }
+            amtVal := item.get("computedAmount")
+            if amtVal.kind() != "number" || !finite(amtVal.asNum()) { continue }
+            amt := amtVal.asNum()
+            date := substring(item.text("timeUsageStarted"), 0, 10)
+            service := item.text("service") != "" ? item.text("service") : "Other"
+            region := item.text("region")
+            resourceId := item.text("resourceId")
+            sku := item.text("skuName")
+            currency := item.text("currency") != "" ? item.text("currency") : "USD"
+            compartment := resourceId != "" ? compartments.getOr(resourceId, "") : ""
+            key := join([date, service, region, resourceId, sku, currency], "\u0000")
+            if rows.has(key) {
+                existing := rows.getOr(key, Json {})
+                var updated = existing.set("amount", jsonValue(existing.num("amount") + amt))
+                qtyVal := item.get("computedQuantity")
+                if qtyVal.kind() == "number" && qtyVal.asNum() != 0 && existing.get("usageAmount").kind() == "number" {
+                    updated = updated.set("usageAmount", jsonValue(existing.num("usageAmount") + qtyVal.asNum()))
+                }
+                rows.put(key, updated)
+                continue
+            }
+            var tags = Json {}
+            if sku != "" { tags = tags.set("sku", jsonValue(sku)) }
+            if compartment != "" { tags = tags.set("compartment", jsonValue(compartment)) }
+            var row = Json {
+                date,
+                service,
+                currency,
+                amount: amt
+            }
+            if region != "" { row = row.set("region", jsonValue(region)) }
+            if resourceId != "" { row = row.set("resourceId", jsonValue(resourceId)) }
+            if tags.keys().length > 0 { row = row.set("tags", tags) }
+            qtyVal := item.get("computedQuantity")
+            if qtyVal.kind() == "number" { row = row.set("usageAmount", qtyVal) }
+            if item.text("unit") != "" { row = row.set("usageUnit", jsonValue(item.text("unit"))) }
+            rows.put(key, row)
+            order.push(key)
+        }
+    }
+    var out: Json[] = []
+    for k in order {
+        row := rows.getOr(k, Json {})
+        d := row.text("date")
+        if d >= fromDate && d <= toDate {
+            out.push(row)
+        }
+    }
+    return Json { ok: true, isCostSetupError: false, rows: out, error: "" }
+}
+
+export func monthToDateWithForecast(apiCfg: Json, http: HttpHostServices, homeRegion: string, nowMs: number) Json {
+    tsMs := nowMs > 0 ? nowMs : now()
+    today := substring(isoFromMillis(tsMs), 0, 10)
+    monthStart := substring(today, 0, 7) + "-01"
+    yearNum := readJson(substring(today, 0, 4)).asNum()
+    monthStr := substring(today, 5, 7)
+    monthNum := readJson(substring(monthStr, 0, 1) == "0" ? substring(monthStr, 1, 2) : monthStr).asNum()
+    nextYear := monthNum == 12 ? yearNum + 1 : yearNum
+    nextMonth := monthNum == 12 ? 1 : monthNum + 1
+    nextMonthStart := substring(isoFromMillis(utcMillis(nextYear, nextMonth, 1)), 0, 10)
+    tomorrow := addDays(today, 1)
+
+    var body = Json {
+        tenantId: apiCfg.text("tenancyOcid"),
+        timeUsageStarted: monthStart + "T00:00:00Z",
+        timeUsageEnded: tomorrow + "T00:00:00Z",
+        granularity: "DAILY",
+        queryType: "COST"
+    }
+    hasForecastReq := tomorrow < nextMonthStart
+    if hasForecastReq {
+        body = body.set("forecast", Json {
+            forecastType: "BASIC",
+            timeForecastStarted: tomorrow + "T00:00:00Z",
+            timeForecastEnded: nextMonthStart + "T00:00:00Z"
+        })
+    }
+    var res = summarize(apiCfg, http, homeRegion, body)
+    if !res.flag("ok") && hasForecastReq && res.num("status") == 400 {
+        res = summarize(apiCfg, http, homeRegion, body.dropKey("forecast"))
+    }
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    var spent = 0
+    var forecastExtra = 0
+    var sawForecast = false
+    var currency = "USD"
+    for item in res.rows("items") {
+        if item.text("currency") != "" { currency = item.text("currency") }
+        amt := item.get("computedAmount").kind() == "number" ? item.num("computedAmount") : 0
+        if item.flag("isForecast") {
+            sawForecast = true
+            forecastExtra = forecastExtra + amt
+        } else {
+            spent = spent + amt
+        }
+    }
+    var out = Json { ok: true, currency, spent }
+    if sawForecast {
+        out = out.set("forecast", jsonValue(spent + forecastExtra))
+    }
+    return out
+}

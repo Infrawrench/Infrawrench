@@ -1,0 +1,358 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import { bytesToHex } from "std/crypto"
+import { gunzip } from "std/archive"
+import {
+    trim, split, len, substring, startsWith, toLower, replace
+} from "std/str"
+import { round, finite } from "std/math"
+import { dict } from "std/collections"
+import { testPattern } from "std/regex"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { defaultZone, exoGet, intOr, strVal, numVal } from "./api"
+
+export func presignedUrl(answer: Json, month: string) Json {
+    if answer.kind() != "object" {
+        return Json { ok: true, url: "" }
+    }
+    topUrl := answer.text("presigned_url")
+    if topUrl != "" {
+        return Json { ok: true, url: topUrl }
+    }
+    wrapped := answer.get("focus-report")
+    if wrapped.kind() == "object" {
+        wUrl := wrapped.text("presigned_url")
+        if wUrl != "" {
+            return Json { ok: true, url: wUrl }
+        }
+        if wrapped.keys().length == 0 {
+            return Json { ok: true, url: "" }
+        }
+        return Json {
+            ok: false,
+            error: "Exoscale's FOCUS report answer for " + month + " has no presigned_url"
+        }
+    }
+    if answer.keys().length == 0 {
+        return Json { ok: true, url: "" }
+    }
+    return Json {
+        ok: false,
+        error: "Exoscale's FOCUS report answer for " + month + " has no presigned_url"
+    }
+}
+
+func pad2(n: number) string {
+    return n < 10 ? "0" + n : "" + n
+}
+
+export func monthsBetween(fromDate: string, toDate: string) string[] {
+    var out: string[] = []
+    if len(fromDate) < 7 || len(toDate) < 7 { return out }
+    var y = intOr(substring(fromDate, 0, 4), 0)
+    var m = intOr(substring(fromDate, 5, 7), 0)
+    if y <= 0 || m < 1 || m > 12 { return out }
+    endYm := substring(toDate, 0, 7)
+    for out.length < 24 {
+        ym := "" + y + "-" + pad2(m)
+        if ym > endYm { break }
+        out.push(ym)
+        m = m + 1
+        if m > 12 {
+            m = 1
+            y = y + 1
+        }
+    }
+    return out
+}
+
+func rowHasContent(cells: string[]) bool {
+    for x in cells {
+        if x != "" { return true }
+    }
+    return false
+}
+
+// Minimal RFC 4180 CSV parser (quoted fields, doubled quotes, CRLF).
+export func parseCsv(text: string) Json[] {
+    chars := split(text, "")
+    var rows: string[][] = []
+    var field = ""
+    var row: string[] = []
+    var quoted = false
+    var i = 0
+    n := chars.length
+    for i < n {
+        c := chars[i]
+        if quoted {
+            if c == "\"" && i + 1 < n && chars[i + 1] == "\"" {
+                field = field + "\""
+                i = i + 2
+                continue
+            }
+            if c == "\"" {
+                quoted = false
+            } else {
+                field = field + c
+            }
+        } else if c == "\"" {
+            quoted = true
+        } else if c == "," {
+            row.push(field)
+            field = ""
+        } else if c == "\n" || c == "\r" {
+            if c == "\r" && i + 1 < n && chars[i + 1] == "\n" {
+                i = i + 1
+            }
+            row.push(field)
+            field = ""
+            if rowHasContent(row) {
+                rows.push(row)
+            }
+            row = []
+        } else {
+            field = field + c
+        }
+        i = i + 1
+    }
+    if field != "" || row.length > 0 {
+        row.push(field)
+        if rowHasContent(row) {
+            rows.push(row)
+        }
+    }
+    if rows.length == 0 { return [] }
+    header := rows[0]
+    var out: Json[] = []
+    var rIdx = 1
+    for rIdx < rows.length {
+        cells := rows[rIdx]
+        var obj = Json {}
+        var cIdx = 0
+        for cIdx < header.length {
+            h := trim(header[cIdx])
+            val := cIdx < cells.length ? cells[cIdx] : ""
+            if h != "" {
+                obj = obj.set(h, jsonValue(val))
+            }
+            cIdx = cIdx + 1
+        }
+        out.push(obj)
+        rIdx = rIdx + 1
+    }
+    return out
+}
+
+export func parseFocusBody(text: string) Json {
+    t := trim(text)
+    if t == "" { return Json { ok: true, rows: [] } }
+    if startsWith(t, "PAR1") {
+        return Json {
+            ok: false,
+            error: "Exoscale sent the FOCUS report as Parquet, which Infrawrench cannot read yet."
+        }
+    }
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() != "array" {
+            return Json { ok: false, error: "Exoscale FOCUS report: invalid JSON array" }
+        }
+        return Json { ok: true, rows: parsed.list() }
+    }
+    if startsWith(t, "{") {
+        var rows: Json[] = []
+        for rawLine in split(t, "\n") {
+            line := trim(replace(rawLine, "\r", ""))
+            if line == "" { continue }
+            parsed := readJson(line)
+            if parsed.kind() != "object" {
+                return Json { ok: false, error: "Exoscale FOCUS report: invalid JSON line" }
+            }
+            rows.push(parsed)
+        }
+        return Json { ok: true, rows }
+    }
+    return Json { ok: true, rows: parseCsv(t) }
+}
+
+func chargeTypeFor(row: Json, amount: number) string {
+    cat := toLower(strVal(row.get("ChargeCategory")))
+    if cat == "tax" { return "tax" }
+    if cat == "credit" || amount < 0 { return "credit" }
+    if cat == "adjustment" { return "adjustment" }
+    return ""
+}
+
+func parseTags(v: Json) Json {
+    if !v.present() { return jsonValue(null) }
+    var obj = v
+    if v.kind() == "string" {
+        t := trim(v.asText())
+        if t == "" { return jsonValue(null) }
+        obj = readJson(t)
+    }
+    if obj.kind() != "object" { return jsonValue(null) }
+    var out = Json {}
+    var count = 0
+    for k in obj.keys() {
+        val := obj.get(k)
+        out = out.set(k, jsonValue(val.present() ? val.asText() : ""))
+        count = count + 1
+    }
+    return count > 0 ? out : jsonValue(null)
+}
+
+export func focusRows(rows: Json[], costRange: Json) Json[] {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    amounts := dict<number>()
+    entries := dict<Json>()
+    var order: string[] = []
+
+    for r in rows {
+        if r.kind() != "object" { continue }
+        amount := numVal(r.get("BilledCost"))
+        if !finite(amount) || amount == 0 { continue }
+        rawStart := strVal(r.get("ChargePeriodStart"))
+        dateStr := len(rawStart) >= 10 ? substring(rawStart, 0, 10) : rawStart
+        if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", dateStr) { continue }
+        if dateStr < fromDate || dateStr > toDate { continue }
+
+        svcName := strVal(r.get("ServiceName"))
+        svcCat := strVal(r.get("ServiceCategory"))
+        service := svcName != "" ? svcName : (svcCat != "" ? svcCat : "Other")
+        regId := strVal(r.get("RegionId"))
+        region := regId != "" ? regId : strVal(r.get("RegionName"))
+        resourceId := strVal(r.get("ResourceId"))
+        tags := parseTags(r.get("Tags"))
+        cType := chargeTypeFor(r, amount)
+        rawCurr := strVal(r.get("BillingCurrency"))
+        currency := rawCurr != "" ? rawCurr : "CHF"
+
+        tagsKey := tags.kind() == "object" ? tags.encode() : "{}"
+        key := dateStr + "|" + service + "|" + region + "|" + resourceId + "|" + tagsKey + "|" + cType + "|" + currency
+
+        if amounts.has(key) {
+            amounts.put(key, amounts.getOr(key, 0) + amount)
+        } else {
+            amounts.put(key, amount)
+            var row = Json {
+                date: dateStr,
+                service,
+                currency,
+                amount
+            }
+            if region != "" { row = row.set("region", jsonValue(region)) }
+            if resourceId != "" { row = row.set("resourceId", jsonValue(resourceId)) }
+            if tags.kind() == "object" { row = row.set("tags", tags) }
+            if cType != "" { row = row.set("chargeType", jsonValue(cType)) }
+            entries.put(key, row)
+            order.push(key)
+        }
+    }
+
+    var out: Json[] = []
+    for k in order {
+        row := entries.getOr(k, Json {})
+        rounded := round(amounts.getOr(k, 0) * 1000000) / 1000000
+        out.push(row.set("amount", jsonValue(rounded)))
+    }
+    return out
+}
+
+func downloadReport(url: string, caCert: string, http: HttpHostServices) Json {
+    if http.request != null {
+        var req = Json {
+            url,
+            method: "GET",
+            headers: Json {},
+            responseEncoding: "binary"
+        }
+        if caCert != "" {
+            req = req.set("caCert", jsonValue(caCert))
+        }
+        res := http.request(req)
+        if !res.present() {
+            return Json { ok: false, error: "FOCUS report download failed: network error" }
+        }
+        status := res.num("status")
+        if status < 200 || status >= 300 {
+            return Json { ok: false, error: "FOCUS report download failed: " + status }
+        }
+        var rawBytes = utf8(res.text("body"))
+        if res.text("bodyBase64") != "" {
+            decoded := fromBase64(res.text("bodyBase64"))
+            if decoded.present() { rawBytes = decoded }
+        }
+        if rawBytes.size() >= 2 && bytesToHex(rawBytes.slice(0, 2)) == "1f8b" {
+            inflated := gunzip(rawBytes, 67108864)
+            if !inflated.present() {
+                return Json { ok: false, error: "FOCUS report gzip decompression failed" }
+            }
+            return Json { ok: true, text: inflated.text() }
+        }
+        return Json { ok: true, text: rawBytes.text() }
+    }
+
+    res := fetchOnce(Json {
+        url,
+        method: "GET",
+        headers: Json {},
+        maxBytes: 33554432,
+        timeoutMs: 60000
+    })
+    if !res.present() {
+        return Json { ok: false, error: "FOCUS report download failed: network error" }
+    }
+    status := res.num("status")
+    if status < 200 || status >= 300 {
+        return Json { ok: false, error: "FOCUS report download failed: " + status }
+    }
+    rawBytes := fromBase64(res.text("bodyBase64"))
+    if !rawBytes.present() {
+        return Json { ok: true, text: "" }
+    }
+    if rawBytes.size() >= 2 && bytesToHex(rawBytes.slice(0, 2)) == "1f8b" {
+        inflated := gunzip(rawBytes, 67108864)
+        if !inflated.present() {
+            return Json { ok: false, error: "FOCUS report gzip decompression failed" }
+        }
+        return Json { ok: true, text: inflated.text() }
+    }
+    return Json { ok: true, text: rawBytes.text() }
+}
+
+export func fetchExoscaleCostData(cfg: Json, http: HttpHostServices, costRange: Json) Json {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    var out: Json[] = []
+    for month in monthsBetween(fromDate, toDate) {
+        repRes := exoGet(cfg, http, defaultZone(), "/focus-report/" + month)
+        if !repRes.flag("ok") {
+            st := repRes.num("status")
+            if st == 404 { continue }
+            if st == 401 || st == 403 {
+                return Json {
+                    ok: false,
+                    status: st,
+                    error: "This API key's role cannot read billing reports. Give its IAM role access to the organization's billing."
+                }
+            }
+            return repRes
+        }
+        urlRes := presignedUrl(repRes.get("body"), month)
+        if !urlRes.flag("ok") { return urlRes }
+        url := urlRes.text("url")
+        if url == "" { continue }
+
+        dlRes := downloadReport(url, cfg.text("caCert"), http)
+        if !dlRes.flag("ok") { return dlRes }
+        bodyRes := parseFocusBody(dlRes.text("text"))
+        if !bodyRes.flag("ok") { return bodyRes }
+        for row in focusRows(bodyRes.rows("rows"), costRange) {
+            out.push(row)
+        }
+    }
+    return Json { ok: true, rows: out }
+}

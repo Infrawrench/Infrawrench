@@ -1,0 +1,1568 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, toLower, toUpper, contains, startsWith, endsWith,
+    indexOf, substring, len
+} from "std/str"
+import { round, fixed, finite } from "std/math"
+import { isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { Dict, dict, includes } from "std/collections"
+import { reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ociGet, ociListAll, isAuthorizationGap } from "./api"
+import {
+    invHomeRegion, invRegions, invActualHomeRegion, invCompartments,
+    invAvailabilityDomains, invRegionOfOcid, invScopes
+} from "./inventory"
+
+export func pluginId() string {
+    return "oracle-cloud"
+}
+
+export func attachmentRequestBudget() number {
+    return 300
+}
+
+func isAlive(state: string) bool {
+    return state != "TERMINATED" && state != "DELETED"
+}
+
+export func makeResource(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    resolvedOutputs: Json,
+    createdAt: string,
+    parentResourceId: string
+) Json {
+    created := createdAt != "" ? createdAt : isoFromMillis(0)
+    disp := displayName != "" ? displayName : externalId
+    var out = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: disp,
+        fields,
+        resolvedOutputs,
+        secretStates: [],
+        externalId,
+        createdAt: created,
+        updatedAt: created
+    }
+    if parentResourceId != "" {
+        out = out.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return out
+}
+
+func numFromStr(raw: string) Json {
+    trimmed := trim(raw)
+    if trimmed == "" { return jsonValue(null) }
+    parsed := readJson(trimmed)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return jsonValue(parsed.asNum())
+    }
+    return jsonValue(null)
+}
+
+func trimNumber(n: number) string {
+    f := fixed(n, 2)
+    parsed := readJson(f)
+    if parsed.kind() == "number" {
+        return "" + parsed.asNum()
+    }
+    return "" + n
+}
+
+export func billedWhenStopped(shape: string) bool {
+    u := toUpper(shape)
+    if contains(u, "DENSEIO") || contains(u, "HPC") || (startsWith(u, "BM.") && !startsWith(u, "BM.STANDARD")) {
+        return true
+    }
+    if contains(u, "GPU") {
+        return !contains(u, "GPU.A10")
+    }
+    return false
+}
+
+export func sshUserForImage(image: Json) string {
+    if image.kind() != "object" { return "opc" }
+    osText := toLower(image.text("operatingSystem") + " " + image.text("displayName"))
+    return contains(osText, "ubuntu") ? "ubuntu" : "opc"
+}
+
+export func sizeIdFor(shape: string, ocpusVal: Json, memoryVal: Json) string {
+    if endsWith(toLower(shape), ".flex") && ocpusVal.kind() == "number" && memoryVal.kind() == "number" {
+        return shape + "/" + trimNumber(ocpusVal.asNum()) + "/" + trimNumber(memoryVal.asNum())
+    }
+    return shape
+}
+
+export func parseSizeId(size: string) Json {
+    parts := split(size, "/")
+    shape := parts.length > 0 ? parts[0] : ""
+    if parts.length >= 3 {
+        o := numFromStr(parts[1])
+        m := numFromStr(parts[2])
+        return Json {
+            shape,
+            hasFlex: true,
+            ocpus: o.kind() == "number" ? o.asNum() : null,
+            memoryGb: m.kind() == "number" ? m.asNum() : null
+        }
+    }
+    return Json { shape, hasFlex: false, ocpus: null, memoryGb: null }
+}
+
+func compartmentNames(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices) Dict<string> {
+    out := dict<string>()
+    cRes := invCompartments(apiCfg, inv, http)
+    if !cRes.flag("ok") { return out }
+    for c in cRes.rows("compartments") {
+        out.put(c.text("id"), c.text("name"))
+    }
+    return out
+}
+
+func perScope(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    searchType: string,
+    regionHint: string,
+    fn: (scope: Json) => Json
+) Json {
+    sRes := invScopes(apiCfg, inv, http, searchType, regionHint)
+    if !sRes.flag("ok") {
+        return Json { ok: false, items: [], error: sRes.text("error") }
+    }
+    scopes := sRes.rows("scopes")
+    var refused = 0
+    var out: Json[] = []
+    for scope in scopes {
+        r := fn(scope)
+        if !r.flag("ok") {
+            if isAuthorizationGap(r) {
+                refused = refused + 1
+                continue
+            }
+            return Json { ok: false, items: [], error: r.text("error") }
+        }
+        for item in r.rows("items") {
+            out.push(item)
+        }
+    }
+    if scopes.length > 0 && refused == scopes.length {
+        reportUnreadListPart(Json { idPrefixes: [""] })
+        return Json { ok: true, items: [] }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Tenancy + compartments
+
+export func listTenancy(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, accountId: string) Json {
+    home := invHomeRegion(inv)
+    tRes := ociGet(apiCfg, http, "identity", home, "/20160918/tenancies/" + apiCfg.text("tenancyOcid"), Json {})
+    if !tRes.flag("ok") {
+        return Json { ok: false, items: [], error: tRes.text("error") }
+    }
+    tenancy := tRes.get("data")
+    regRes := invRegions(apiCfg, inv, http)
+    var regionList: string[] = []
+    if regRes.flag("ok") {
+        for r in regRes.rows("regions") { regionList.push(r.asText()) }
+    } else {
+        regionList.push(home)
+    }
+    actualHome := invActualHomeRegion(apiCfg, inv, http)
+    tid := tenancy.text("id")
+    tname := tenancy.text("name")
+    item := makeResource(
+        accountId,
+        "tenancy",
+        tid,
+        tname,
+        Json {
+            name: tname,
+            homeRegion: actualHome,
+            subscribedRegions: join(regionList, ", "),
+            description: tenancy.text("description")
+        },
+        Json { id: tid },
+        "",
+        ""
+    )
+    return Json { ok: true, items: [item] }
+}
+
+export func listCompartments(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, accountId: string) Json {
+    cRes := invCompartments(apiCfg, inv, http)
+    if !cRes.flag("ok") {
+        return Json { ok: false, items: [], error: cRes.text("error") }
+    }
+    tenancy := apiCfg.text("tenancyOcid")
+    var out: Json[] = []
+    for c in cRes.rows("compartments") {
+        cid := c.text("id")
+        if cid == tenancy { continue }
+        out.push(makeResource(
+            accountId,
+            "compartment",
+            cid,
+            c.text("name"),
+            Json {
+                name: c.text("name"),
+                description: c.text("description"),
+                parentId: c.text("parentId"),
+                path: c.text("path"),
+                status: c.text("lifecycleState")
+            },
+            Json { id: cid },
+            c.text("timeCreated"),
+            ""
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Compute
+
+func imageInfo(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, region: string, imageId: string) Json {
+    if imageId == "" { return jsonValue(null) }
+    cacheKey := "image:" + imageId
+    if inv.has(cacheKey) {
+        return inv.getOr(cacheKey, jsonValue(null))
+    }
+    res := ociGet(apiCfg, http, "iaas", region, "/20160918/images/" + imageId, Json {})
+    if !res.flag("ok") { return jsonValue(null) }
+    data := res.get("data")
+    inv.put(cacheKey, data)
+    return data
+}
+
+export func mapInstance(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    inst: Json,
+    names: Dict<string>,
+    netInfo: Json,
+    bootVolumeId: string
+) Json {
+    sourceDetails := inst.get("sourceDetails")
+    imageId := inst.text("imageId") != "" ? inst.text("imageId") : sourceDetails.text("imageId")
+    region := inst.text("region")
+    image := imageInfo(apiCfg, inv, http, region, imageId)
+    cfg := inst.get("shapeConfig")
+    shape := inst.text("shape")
+    ocpusVal := cfg.get("ocpus")
+    memVal := cfg.get("memoryInGBs")
+    vcpusVal := cfg.get("vcpus")
+    cid := inst.text("compartmentId")
+    vnic := netInfo.get("vnic")
+
+    var fields = Json {
+        name: inst.text("displayName"),
+        region,
+        availabilityDomain: inst.text("availabilityDomain"),
+        faultDomain: inst.text("faultDomain"),
+        compartmentId: cid,
+        compartmentName: names.getOr(cid, ""),
+        size: sizeIdFor(shape, ocpusVal, memVal),
+        shape,
+        processor: cfg.text("processorDescription"),
+        status: inst.text("lifecycleState"),
+        imageName: image.kind() == "object" ? image.text("displayName") : "",
+        imageId,
+        subnetId: netInfo.text("subnetId"),
+        bootVolumeId,
+        billedWhenStopped: billedWhenStopped(shape),
+        sshUsername: sshUserForImage(image),
+        timeCreated: inst.text("timeCreated")
+    }
+    if ocpusVal.kind() == "number" { fields = fields.set("ocpus", ocpusVal) }
+    if memVal.kind() == "number" { fields = fields.set("memoryGb", memVal) }
+    if vcpusVal.kind() == "number" { fields = fields.set("vcpus", vcpusVal) }
+
+    return makeResource(
+        accountId,
+        "instance",
+        inst.text("id"),
+        inst.text("displayName"),
+        fields,
+        Json {
+            publicIp: vnic.kind() == "object" ? vnic.text("publicIp") : "",
+            privateIp: vnic.kind() == "object" ? vnic.text("privateIp") : "",
+            id: inst.text("id")
+        },
+        inst.text("timeCreated"),
+        ""
+    )
+}
+
+func instanceExtras(
+    apiCfg: Json,
+    http: HttpHostServices,
+    region: string,
+    compartmentId: string,
+    instances: Json[]
+) Json {
+    if instances.length == 0 {
+        return Json { ok: true, network: Json {}, boot: Json {} }
+    }
+    attRes := ociListAll(apiCfg, http, Json {
+        service: "iaas",
+        region,
+        path: "/20160918/vnicAttachments",
+        query: Json { compartmentId, limit: 1000 }
+    }, 100)
+    var attachments: Json[] = []
+    if attRes.flag("ok") {
+        attachments = attRes.rows("items")
+    } else if attRes.flag("incompleteList") || !isAuthorizationGap(attRes) {
+        return Json { ok: false, error: attRes.text("error"), status: attRes.num("status"), code: attRes.text("code") }
+    }
+    primary := dict<Json>()
+    for a in attachments {
+        if a.text("lifecycleState") != "ATTACHED" { continue }
+        instId := a.text("instanceId")
+        if !primary.has(instId) {
+            primary.put(instId, a)
+        } else {
+            prev := primary.getOr(instId, Json {})
+            curIdx := a.get("nicIndex").kind() == "number" ? a.num("nicIndex") : 0
+            prevIdx := prev.get("nicIndex").kind() == "number" ? prev.num("nicIndex") : 0
+            if curIdx < prevIdx { primary.put(instId, a) }
+        }
+    }
+    var netMap = Json {}
+    for instId in primary.keys() {
+        a := primary.getOr(instId, Json {})
+        vnicId := a.text("vnicId")
+        var entry = Json {}
+        if vnicId != "" {
+            vRes := ociGet(apiCfg, http, "iaas", region, "/20160918/vnics/" + vnicId, Json {})
+            if vRes.flag("ok") {
+                entry = entry.set("vnic", vRes.get("data"))
+            }
+        }
+        if a.text("subnetId") != "" {
+            entry = entry.set("subnetId", jsonValue(a.text("subnetId")))
+        }
+        netMap = netMap.set(instId, entry)
+    }
+
+    var ads: string[] = []
+    for inst in instances {
+        ad := inst.text("availabilityDomain")
+        if ad != "" && !includes(ads, ad) { ads.push(ad) }
+    }
+    var bootMap = Json {}
+    for ad in ads {
+        bRes := ociListAll(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            path: "/20160918/bootVolumeAttachments",
+            query: Json { availabilityDomain: ad, compartmentId, limit: 1000 }
+        }, 100)
+        if bRes.flag("ok") {
+            for r in bRes.rows("items") {
+                if r.text("lifecycleState") == "ATTACHED" {
+                    bootMap = bootMap.set(r.text("instanceId"), jsonValue(r.text("bootVolumeId")))
+                }
+            }
+        } else if bRes.flag("incompleteList") || !isAuthorizationGap(bRes) {
+            return Json { ok: false, error: bRes.text("error"), status: bRes.num("status"), code: bRes.text("code") }
+        }
+    }
+    return Json { ok: true, network: netMap, boot: bootMap }
+}
+
+export func listInstances(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    regionHint: string
+) Json {
+    names := compartmentNames(apiCfg, inv, http)
+    return perScope(apiCfg, inv, http, "instance", regionHint, (scope: Json) => {
+        region := scope.text("region")
+        cid := scope.text("compartmentId")
+        res := ociListAll(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            path: "/20160918/instances",
+            query: Json { compartmentId: cid, limit: 1000 }
+        }, 100)
+        if !res.flag("ok") { return res }
+        var alive: Json[] = []
+        for i in res.rows("items") {
+            if isAlive(i.text("lifecycleState")) { alive.push(i) }
+        }
+        extras := instanceExtras(apiCfg, http, region, cid, alive)
+        if !extras.flag("ok") { return extras }
+        netMap := extras.get("network")
+        bootMap := extras.get("boot")
+        var out: Json[] = []
+        for inst in alive {
+            iid := inst.text("id")
+            out.push(mapInstance(apiCfg, inv, http, accountId, inst, names, netMap.get(iid), bootMap.text(iid)))
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+export func getInstance(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    ocid: string
+) Json {
+    region := invRegionOfOcid(apiCfg, inv, http, ocid)
+    iRes := ociGet(apiCfg, http, "iaas", region, "/20160918/instances/" + ocid, Json {})
+    if !iRes.flag("ok") {
+        return Json { ok: false, resource: null, error: iRes.text("error") }
+    }
+    inst := iRes.get("data")
+    names := compartmentNames(apiCfg, inv, http)
+    instRegion := inst.text("region") != "" ? inst.text("region") : region
+    cid := inst.text("compartmentId")
+
+    attRes := ociListAll(apiCfg, http, Json {
+        service: "iaas",
+        region: instRegion,
+        path: "/20160918/vnicAttachments",
+        query: Json { compartmentId: cid, instanceId: ocid }
+    }, 100)
+    var bestAtt = jsonValue(null)
+    var bestIdx = 999999
+    if attRes.flag("ok") {
+        for a in attRes.rows("items") {
+            if a.text("lifecycleState") != "ATTACHED" { continue }
+            idx := a.get("nicIndex").kind() == "number" ? a.num("nicIndex") : 0
+            if !bestAtt.present() || idx < bestIdx {
+                bestAtt = a
+                bestIdx = idx
+            }
+        }
+    }
+    var netInfo = Json {}
+    if bestAtt.present() {
+        vnicId := bestAtt.text("vnicId")
+        if vnicId != "" {
+            vRes := ociGet(apiCfg, http, "iaas", instRegion, "/20160918/vnics/" + vnicId, Json {})
+            if vRes.flag("ok") { netInfo = netInfo.set("vnic", vRes.get("data")) }
+        }
+        if bestAtt.text("subnetId") != "" {
+            netInfo = netInfo.set("subnetId", jsonValue(bestAtt.text("subnetId")))
+        }
+    }
+    bRes := ociListAll(apiCfg, http, Json {
+        service: "iaas",
+        region: instRegion,
+        path: "/20160918/bootVolumeAttachments",
+        query: Json {
+            availabilityDomain: inst.text("availabilityDomain"),
+            compartmentId: cid,
+            instanceId: ocid
+        }
+    }, 100)
+    var bootId = ""
+    if bRes.flag("ok") {
+        for r in bRes.rows("items") {
+            if r.text("lifecycleState") == "ATTACHED" {
+                bootId = r.text("bootVolumeId")
+                break
+            }
+        }
+    }
+    return Json {
+        ok: true,
+        resource: mapInstance(apiCfg, inv, http, accountId, inst, names, netInfo, bootId)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block storage
+
+func isAttachedState(state: string) bool {
+    return state == "ATTACHED" || state == "ATTACHING"
+}
+
+export func mapVolume(
+    accountId: string,
+    typeId: string,
+    region: string,
+    v: Json,
+    names: Dict<string>,
+    attachedKnown: bool,
+    attachedTo: string[]
+) Json {
+    cid := v.text("compartmentId")
+    var fields = Json {
+        name: v.text("displayName"),
+        region,
+        availabilityDomain: v.text("availabilityDomain"),
+        compartmentId: cid,
+        compartmentName: names.getOr(cid, ""),
+        sizeGb: v.get("sizeInGBs").kind() == "number" ? v.num("sizeInGBs") : 0,
+        vpusPerGb: v.get("vpusPerGB").kind() == "number" ? v.num("vpusPerGB") : 10,
+        status: v.text("lifecycleState")
+    }
+    if typeId == "boot-volume" {
+        if attachedKnown {
+            fields = fields.set("attachedInstanceId", jsonValue(attachedTo.length > 0 ? attachedTo[0] : ""))
+        }
+    } else {
+        fields = fields.set("autoTune", jsonValue(v.flag("isAutoTuneEnabled")))
+        if attachedKnown {
+            fields = fields.set("attachedTo", jsonValue(join(attachedTo, ", ")))
+        }
+    }
+    return makeResource(
+        accountId,
+        typeId,
+        v.text("id"),
+        v.text("displayName"),
+        fields,
+        Json { id: v.text("id") },
+        v.text("timeCreated"),
+        ""
+    )
+}
+
+func loadRegionAttachments(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    path: string,
+    region: string,
+    regCache: Dict<Json>,
+    budgetBox: Dict<number>
+) Json {
+    if regCache.has(region) {
+        return regCache.getOr(region, Json { ok: true, known: false, rows: [] })
+    }
+    cRes := invCompartments(apiCfg, inv, http)
+    if !cRes.flag("ok") {
+        return Json { ok: false, known: false, rows: [], error: cRes.text("error") }
+    }
+    compartments := cRes.rows("compartments")
+    var ads: string[] = [""]
+    if path == "/20160918/bootVolumeAttachments" {
+        adRes := invAvailabilityDomains(apiCfg, inv, http, region)
+        if !adRes.flag("ok") {
+            return Json { ok: false, known: false, rows: [], error: adRes.text("error") }
+        }
+        ads = []
+        for a in adRes.rows("ads") { ads.push(a.asText()) }
+    }
+    needed := compartments.length * ads.length
+    left := budgetBox.getOr("left", attachmentRequestBudget())
+    if needed > left {
+        val := Json { ok: true, known: false, rows: [] }
+        regCache.put(region, val)
+        return val
+    }
+    budgetBox.put("left", left - needed)
+    var rows: Json[] = []
+    for c in compartments {
+        cid := c.text("id")
+        for ad in ads {
+            var q = Json { compartmentId: cid, limit: 1000 }
+            if ad != "" { q = q.set("availabilityDomain", jsonValue(ad)) }
+            res := ociListAll(apiCfg, http, Json { service: "iaas", region, path, query: q }, 100)
+            if !res.flag("ok") {
+                if res.flag("incompleteList") || !isAuthorizationGap(res) {
+                    return Json { ok: false, known: false, rows: [], error: res.text("error") }
+                }
+                val := Json { ok: true, known: false, rows: [] }
+                regCache.put(region, val)
+                return val
+            }
+            for item in res.rows("items") { rows.push(item) }
+        }
+    }
+    val := Json { ok: true, known: true, rows }
+    regCache.put(region, val)
+    return val
+}
+
+func resolveVolumeAttachments(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    path: string,
+    region: string,
+    volumes: Json[],
+    ownRows: Json[],
+    idKey: string,
+    regCache: Dict<Json>,
+    budgetBox: Dict<number>
+) Json {
+    volIds := dict<bool>()
+    for v in volumes { volIds.put(v.text("id"), true) }
+    attached := dict<string[]>()
+    for a in ownRows {
+        vid := a.text(idKey)
+        if vid == "" || !volIds.has(vid) || !isAttachedState(a.text("lifecycleState")) { continue }
+        instId := a.text("instanceId")
+        existing := attached.getOr(vid, [])
+        if !includes(existing, instId) {
+            var next: string[] = []
+            for x in existing { next.push(x) }
+            next.push(instId)
+            attached.put(vid, next)
+        }
+    }
+    var unmatched: string[] = []
+    for v in volumes {
+        vid := v.text("id")
+        if !attached.has(vid) { unmatched.push(vid) }
+    }
+    if unmatched.length > 0 {
+        regRes := loadRegionAttachments(apiCfg, inv, http, path, region, regCache, budgetBox)
+        if !regRes.flag("ok") {
+            return Json { ok: false, map: Json {}, error: regRes.text("error") }
+        }
+        if regRes.flag("known") {
+            unmatchedSet := dict<bool>()
+            for vid in unmatched {
+                unmatchedSet.put(vid, true)
+                attached.put(vid, [])
+            }
+            for a in regRes.rows("rows") {
+                vid := a.text(idKey)
+                if vid == "" || !unmatchedSet.has(vid) || !isAttachedState(a.text("lifecycleState")) { continue }
+                instId := a.text("instanceId")
+                existing := attached.getOr(vid, [])
+                if !includes(existing, instId) {
+                    var next: string[] = []
+                    for x in existing { next.push(x) }
+                    next.push(instId)
+                    attached.put(vid, next)
+                }
+            }
+        }
+    }
+    var outMap = Json {}
+    for vid in attached.keys() {
+        outMap = outMap.set(vid, jsonValue(attached.getOr(vid, [])))
+    }
+    return Json { ok: true, map: outMap }
+}
+
+export func listBlockVolumes(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    regionHint: string
+) Json {
+    names := compartmentNames(apiCfg, inv, http)
+    path := "/20160918/volumeAttachments"
+    regCache := dict<Json>()
+    budgetBox := dict<number>()
+    budgetBox.put("left", attachmentRequestBudget())
+    return perScope(apiCfg, inv, http, "volume", regionHint, (scope: Json) => {
+        region := scope.text("region")
+        cid := scope.text("compartmentId")
+        vRes := ociListAll(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            path: "/20160918/volumes",
+            query: Json { compartmentId: cid, limit: 1000 }
+        }, 100)
+        if !vRes.flag("ok") { return vRes }
+        aRes := ociListAll(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            path,
+            query: Json { compartmentId: cid, limit: 1000 }
+        }, 100)
+        var ownRows: Json[] = []
+        if aRes.flag("ok") {
+            ownRows = aRes.rows("items")
+        } else if aRes.flag("incompleteList") || !isAuthorizationGap(aRes) {
+            return aRes
+        }
+        var alive: Json[] = []
+        for v in vRes.rows("items") {
+            if isAlive(v.text("lifecycleState")) { alive.push(v) }
+        }
+        attRes := resolveVolumeAttachments(apiCfg, inv, http, path, region, alive, ownRows, "volumeId", regCache, budgetBox)
+        if !attRes.flag("ok") { return attRes }
+        attMap := attRes.get("map")
+        var out: Json[] = []
+        for v in alive {
+            vid := v.text("id")
+            entry := attMap.get(vid)
+            known := entry.kind() == "array"
+            var list: string[] = []
+            if known {
+                for item in entry.list() { list.push(item.asText()) }
+            }
+            out.push(mapVolume(accountId, "block-volume", region, v, names, known, list))
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+export func listBootVolumes(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    regionHint: string
+) Json {
+    names := compartmentNames(apiCfg, inv, http)
+    path := "/20160918/bootVolumeAttachments"
+    regCache := dict<Json>()
+    budgetBox := dict<number>()
+    budgetBox.put("left", attachmentRequestBudget())
+    return perScope(apiCfg, inv, http, "bootvolume", regionHint, (scope: Json) => {
+        region := scope.text("region")
+        cid := scope.text("compartmentId")
+        adRes := invAvailabilityDomains(apiCfg, inv, http, region)
+        if !adRes.flag("ok") { return adRes }
+        var out: Json[] = []
+        for adVal in adRes.rows("ads") {
+            ad := adVal.asText()
+            vRes := ociListAll(apiCfg, http, Json {
+                service: "iaas",
+                region,
+                path: "/20160918/bootVolumes",
+                query: Json { availabilityDomain: ad, compartmentId: cid, limit: 1000 }
+            }, 100)
+            if !vRes.flag("ok") { return vRes }
+            aRes := ociListAll(apiCfg, http, Json {
+                service: "iaas",
+                region,
+                path,
+                query: Json { availabilityDomain: ad, compartmentId: cid, limit: 1000 }
+            }, 100)
+            var ownRows: Json[] = []
+            if aRes.flag("ok") {
+                ownRows = aRes.rows("items")
+            } else if aRes.flag("incompleteList") || !isAuthorizationGap(aRes) {
+                return aRes
+            }
+            var alive: Json[] = []
+            for v in vRes.rows("items") {
+                if isAlive(v.text("lifecycleState")) { alive.push(v) }
+            }
+            attRes := resolveVolumeAttachments(apiCfg, inv, http, path, region, alive, ownRows, "bootVolumeId", regCache, budgetBox)
+            if !attRes.flag("ok") { return attRes }
+            attMap := attRes.get("map")
+            for v in alive {
+                vid := v.text("id")
+                entry := attMap.get(vid)
+                known := entry.kind() == "array"
+                var list: string[] = []
+                if known {
+                    for item in entry.list() { list.push(item.asText()) }
+                }
+                out.push(mapVolume(accountId, "boot-volume", region, v, names, known, list))
+            }
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Networking
+
+export func listVcns(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    regionHint: string
+) Json {
+    names := compartmentNames(apiCfg, inv, http)
+    return perScope(apiCfg, inv, http, "vcn", regionHint, (scope: Json) => {
+        region := scope.text("region")
+        cid := scope.text("compartmentId")
+        res := ociListAll(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            path: "/20160918/vcns",
+            query: Json { compartmentId: cid, limit: 1000 }
+        }, 100)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for v in res.rows("items") {
+            if !isAlive(v.text("lifecycleState")) { continue }
+            var cidrs: string[] = []
+            if v.get("cidrBlocks").kind() == "array" {
+                for c in v.rows("cidrBlocks") { cidrs.push(c.asText()) }
+            } else if v.text("cidrBlock") != "" {
+                cidrs.push(v.text("cidrBlock"))
+            }
+            vcid := v.text("compartmentId")
+            out.push(makeResource(
+                accountId,
+                "vcn",
+                v.text("id"),
+                v.text("displayName"),
+                Json {
+                    name: v.text("displayName"),
+                    region,
+                    compartmentId: vcid,
+                    compartmentName: names.getOr(vcid, ""),
+                    cidrBlocks: join(cidrs, ", "),
+                    dnsLabel: v.text("dnsLabel"),
+                    domainName: v.text("vcnDomainName"),
+                    defaultSecurityListId: v.text("defaultSecurityListId"),
+                    status: v.text("lifecycleState")
+                },
+                Json { id: v.text("id") },
+                v.text("timeCreated"),
+                ""
+            ))
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+export func listSubnets(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    regionHint: string
+) Json {
+    names := compartmentNames(apiCfg, inv, http)
+    return perScope(apiCfg, inv, http, "subnet", regionHint, (scope: Json) => {
+        region := scope.text("region")
+        cid := scope.text("compartmentId")
+        res := ociListAll(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            path: "/20160918/subnets",
+            query: Json { compartmentId: cid, limit: 1000 }
+        }, 100)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for s in res.rows("items") {
+            if !isAlive(s.text("lifecycleState")) { continue }
+            var secIds: string[] = []
+            for sid in s.rows("securityListIds") { secIds.push(sid.asText()) }
+            scid := s.text("compartmentId")
+            out.push(makeResource(
+                accountId,
+                "subnet",
+                s.text("id"),
+                s.text("displayName"),
+                Json {
+                    name: s.text("displayName"),
+                    region,
+                    compartmentId: scid,
+                    compartmentName: names.getOr(scid, ""),
+                    vcnId: s.text("vcnId"),
+                    cidrBlock: s.text("cidrBlock"),
+                    availabilityDomain: s.text("availabilityDomain"),
+                    access: s.flag("prohibitPublicIpOnVnic") ? "private" : "public",
+                    securityListIds: join(secIds, ", "),
+                    dnsLabel: s.text("dnsLabel"),
+                    status: s.text("lifecycleState")
+                },
+                Json { id: s.text("id") },
+                s.text("timeCreated"),
+                ""
+            ))
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+func protocolName(proto: string) string {
+    if proto == "all" { return "all" }
+    if proto == "1" { return "ICMP" }
+    if proto == "6" { return "TCP" }
+    if proto == "17" { return "UDP" }
+    if proto == "58" { return "ICMPv6" }
+    return "proto " + proto
+}
+
+func describeRule(rule: Json, peer: string) string {
+    proto := protocolName(rule.text("protocol"))
+    tcpRange := rule.get("tcpOptions").get("destinationPortRange")
+    udpRange := rule.get("udpOptions").get("destinationPortRange")
+    portRange := tcpRange.kind() == "object" ? tcpRange : udpRange
+    var ports = ""
+    if portRange.kind() == "object" {
+        pMin := portRange.num("min")
+        pMax := portRange.num("max")
+        ports = pMin == pMax ? ":" + pMin : ":" + pMin + "-" + pMax
+    }
+    peerStr := peer != "" ? peer : "?"
+    stateless := rule.flag("isStateless") ? " (stateless)" : ""
+    return proto + ports + " " + peerStr + stateless
+}
+
+export func internetOpenPorts(rules: Json[]) string {
+    var ports: string[] = []
+    for r in rules {
+        if r.text("source") != "0.0.0.0/0" { continue }
+        proto := r.text("protocol")
+        if proto == "all" { return "all" }
+        if proto != "6" { continue }
+        portRange := r.get("tcpOptions").get("destinationPortRange")
+        if portRange.kind() != "object" { return "all" }
+        pMin := portRange.num("min")
+        pMax := portRange.num("max")
+        ports.push(pMin == pMax ? "" + pMin : "" + pMin + "-" + pMax)
+    }
+    return join(ports, ", ")
+}
+
+export func adminPortsOpen(rules: Json[]) bool {
+    for r in rules {
+        if r.text("source") != "0.0.0.0/0" { continue }
+        proto := r.text("protocol")
+        if proto == "all" { return true }
+        if proto != "6" { continue }
+        portRange := r.get("tcpOptions").get("destinationPortRange")
+        if portRange.kind() != "object" { return true }
+        pMin := portRange.num("min")
+        pMax := portRange.num("max")
+        if (22 >= pMin && 22 <= pMax) || (3389 >= pMin && 3389 <= pMax) {
+            return true
+        }
+    }
+    return false
+}
+
+export func listSecurityLists(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    regionHint: string
+) Json {
+    names := compartmentNames(apiCfg, inv, http)
+    return perScope(apiCfg, inv, http, "securitylist", regionHint, (scope: Json) => {
+        region := scope.text("region")
+        cid := scope.text("compartmentId")
+        res := ociListAll(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            path: "/20160918/securityLists",
+            query: Json { compartmentId: cid, limit: 1000 }
+        }, 100)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for l in res.rows("items") {
+            if !isAlive(l.text("lifecycleState")) { continue }
+            ingress := l.rows("ingressSecurityRules")
+            egress := l.rows("egressSecurityRules")
+            var inDesc: string[] = []
+            for r in ingress { inDesc.push(describeRule(r, r.text("source"))) }
+            var egDesc: string[] = []
+            for r in egress { egDesc.push(describeRule(r, r.text("destination"))) }
+            lcid := l.text("compartmentId")
+            out.push(makeResource(
+                accountId,
+                "security-list",
+                l.text("id"),
+                l.text("displayName"),
+                Json {
+                    name: l.text("displayName"),
+                    region,
+                    compartmentId: lcid,
+                    compartmentName: names.getOr(lcid, ""),
+                    vcnId: l.text("vcnId"),
+                    ingressRules: join(inDesc, "; "),
+                    egressRules: join(egDesc, "; "),
+                    ingressRuleCount: ingress.length,
+                    egressRuleCount: egress.length,
+                    internetOpenPorts: internetOpenPorts(ingress),
+                    adminPortsOpen: adminPortsOpen(ingress),
+                    status: l.text("lifecycleState")
+                },
+                Json { id: l.text("id") },
+                l.text("timeCreated"),
+                ""
+            ))
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+export func listReservedIps(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    regionHint: string
+) Json {
+    names := compartmentNames(apiCfg, inv, http)
+    return perScope(apiCfg, inv, http, "publicip", regionHint, (scope: Json) => {
+        region := scope.text("region")
+        cid := scope.text("compartmentId")
+        res := ociListAll(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            path: "/20160918/publicIps",
+            query: Json { scope: "REGION", lifetime: "RESERVED", compartmentId: cid, limit: 1000 }
+        }, 100)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for ip in res.rows("items") {
+            if !isAlive(ip.text("lifecycleState")) { continue }
+            ipAddr := ip.text("ipAddress")
+            disp := ip.text("displayName") != "" ? ip.text("displayName") : ipAddr
+            icid := ip.text("compartmentId")
+            out.push(makeResource(
+                accountId,
+                "reserved-ip",
+                ip.text("id"),
+                disp,
+                Json {
+                    name: ip.text("displayName"),
+                    region,
+                    compartmentId: icid,
+                    compartmentName: names.getOr(icid, ""),
+                    ipAddress: ipAddr,
+                    status: ip.text("lifecycleState"),
+                    assignedEntityId: ip.text("assignedEntityId"),
+                    assignedEntityType: ip.text("assignedEntityType")
+                },
+                Json { ipAddress: ipAddr, id: ip.text("id") },
+                ip.text("timeCreated"),
+                ""
+            ))
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+export func listLoadBalancers(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    regionHint: string
+) Json {
+    names := compartmentNames(apiCfg, inv, http)
+    return perScope(apiCfg, inv, http, "loadbalancer", regionHint, (scope: Json) => {
+        region := scope.text("region")
+        cid := scope.text("compartmentId")
+        lbRes := ociListAll(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            path: "/20170115/loadBalancers",
+            query: Json { compartmentId: cid, limit: 1000 }
+        }, 100)
+        if !lbRes.flag("ok") { return lbRes }
+        hRes := ociListAll(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            path: "/20170115/loadBalancerHealths",
+            query: Json { compartmentId: cid, limit: 1000 }
+        }, 100)
+        health := dict<string>()
+        if hRes.flag("ok") {
+            for h in hRes.rows("items") {
+                health.put(h.text("loadBalancerId"), h.text("status"))
+            }
+        } else if hRes.flag("incompleteList") || !isAuthorizationGap(hRes) {
+            return hRes
+        }
+        var out: Json[] = []
+        for lb in lbRes.rows("items") {
+            if !isAlive(lb.text("lifecycleState")) { continue }
+            var ips: string[] = []
+            for ipObj in lb.rows("ipAddresses") {
+                if ipObj.text("ipAddress") != "" { ips.push(ipObj.text("ipAddress")) }
+            }
+            var subnets: string[] = []
+            for s in lb.rows("subnetIds") { subnets.push(s.asText()) }
+            lbcid := lb.text("compartmentId")
+            sd := lb.get("shapeDetails")
+            bs := lb.get("backendSets")
+            ls := lb.get("listeners")
+            var fields = Json {
+                name: lb.text("displayName"),
+                region,
+                compartmentId: lbcid,
+                compartmentName: names.getOr(lbcid, ""),
+                shape: lb.text("shapeName"),
+                isPrivate: lb.flag("isPrivate"),
+                ipAddresses: join(ips, ", "),
+                subnetIds: join(subnets, ", "),
+                backendSetCount: bs.kind() == "object" ? bs.keys().length : 0,
+                listenerCount: ls.kind() == "object" ? ls.keys().length : 0,
+                health: health.getOr(lb.text("id"), ""),
+                status: lb.text("lifecycleState")
+            }
+            if sd.get("minimumBandwidthInMbps").kind() == "number" {
+                fields = fields.set("minBandwidthMbps", sd.get("minimumBandwidthInMbps"))
+            }
+            if sd.get("maximumBandwidthInMbps").kind() == "number" {
+                fields = fields.set("maxBandwidthMbps", sd.get("maximumBandwidthInMbps"))
+            }
+            out.push(makeResource(
+                accountId,
+                "load-balancer",
+                lb.text("id"),
+                lb.text("displayName"),
+                fields,
+                Json { ipAddress: ips.length > 0 ? ips[0] : "", id: lb.text("id") },
+                lb.text("timeCreated"),
+                ""
+            ))
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Object Storage
+
+export func objectStorageNamespace(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, region: string) Json {
+    if inv.has("osNamespace") {
+        return Json { ok: true, namespace: inv.getOr("osNamespace", jsonValue("")).asText() }
+    }
+    res := ociGet(apiCfg, http, "objectstorage", region, "/n", Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, namespace: "", error: res.text("error"), status: res.num("status"), code: res.text("code") }
+    }
+    ns := res.get("data").asText()
+    inv.put("osNamespace", jsonValue(ns))
+    return Json { ok: true, namespace: ns }
+}
+
+export func bucketExternalId(region: string, name: string) string {
+    return region + "/" + name
+}
+
+export func parseBucketExternalId(id: string) Json {
+    slash := indexOf(id, "/")
+    if slash < 0 { return Json { region: "", name: id } }
+    return Json {
+        region: substring(id, 0, slash),
+        name: substring(id, slash + 1, len(id))
+    }
+}
+
+export func mapBucket(accountId: string, region: string, b: Json, names: Dict<string>) Json {
+    cid := b.text("compartmentId")
+    bName := b.text("name")
+    ns := b.text("namespace")
+    var fields = Json {
+        name: bName,
+        region,
+        compartmentId: cid,
+        compartmentName: names.getOr(cid, ""),
+        namespace: ns,
+        storageTier: b.text("storageTier") != "" ? b.text("storageTier") : "Standard",
+        publicAccessType: b.text("publicAccessType") != "" ? b.text("publicAccessType") : "NoPublicAccess",
+        versioning: b.text("versioning") != "" ? b.text("versioning") : "Disabled",
+        autoTiering: b.text("autoTiering") != "" ? b.text("autoTiering") : "Disabled"
+    }
+    if b.get("approximateCount").kind() == "number" {
+        fields = fields.set("approximateCount", b.get("approximateCount"))
+    }
+    if b.get("approximateSize").kind() == "number" {
+        gbStr := fixed(b.num("approximateSize") / 1073741824, 3)
+        gbNum := readJson(gbStr)
+        if gbNum.kind() == "number" {
+            fields = fields.set("approximateSizeGb", gbNum)
+        }
+    }
+    return makeResource(
+        accountId,
+        "bucket",
+        bucketExternalId(region, bName),
+        bName,
+        fields,
+        Json { name: bName, namespace: ns },
+        b.text("timeCreated"),
+        ""
+    )
+}
+
+export func getBucket(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    region: string,
+    name: string,
+    names: Dict<string>,
+    hasNames: bool
+) Json {
+    nsRes := objectStorageNamespace(apiCfg, inv, http, region)
+    if !nsRes.flag("ok") {
+        return Json { ok: false, resource: null, error: nsRes.text("error"), status: nsRes.num("status"), code: nsRes.text("code") }
+    }
+    ns := nsRes.text("namespace")
+    bRes := ociGet(
+        apiCfg,
+        http,
+        "objectstorage",
+        region,
+        "/n/" + encodeUrlComponent(ns) + "/b/" + encodeUrlComponent(name),
+        Json { fields: "approximateCount,approximateSize,autoTiering" }
+    )
+    if !bRes.flag("ok") {
+        return Json { ok: false, resource: null, error: bRes.text("error"), status: bRes.num("status"), code: bRes.text("code") }
+    }
+    resolvedNames := hasNames ? names : compartmentNames(apiCfg, inv, http)
+    return Json { ok: true, resource: mapBucket(accountId, region, bRes.get("data"), resolvedNames) }
+}
+
+export func listBuckets(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    regionHint: string
+) Json {
+    names := compartmentNames(apiCfg, inv, http)
+    return perScope(apiCfg, inv, http, "bucket", regionHint, (scope: Json) => {
+        region := scope.text("region")
+        cid := scope.text("compartmentId")
+        nsRes := objectStorageNamespace(apiCfg, inv, http, region)
+        if !nsRes.flag("ok") { return nsRes }
+        ns := nsRes.text("namespace")
+        sumRes := ociListAll(apiCfg, http, Json {
+            service: "objectstorage",
+            region,
+            path: "/n/" + encodeUrlComponent(ns) + "/b",
+            query: Json { compartmentId: cid, limit: 1000 }
+        }, 100)
+        if !sumRes.flag("ok") { return sumRes }
+        var out: Json[] = []
+        for s in sumRes.rows("items") {
+            bRes := getBucket(apiCfg, inv, http, accountId, region, s.text("name"), names, true)
+            if !bRes.flag("ok") { return bRes }
+            out.push(bRes.get("resource"))
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Autonomous Database
+
+export func autonomousStorageFields(db: Json) Json {
+    var out = Json {}
+    actualTb := db.get("actualUsedDataStorageSizeInTBs")
+    usedGbVal := db.get("usedDataStorageSizeInGBs")
+    if actualTb.kind() == "number" && finite(actualTb.asNum()) {
+        out = out.set("storageUsedGb", jsonValue(round(actualTb.asNum() * 1024 * 100) / 100))
+    } else if usedGbVal.kind() == "number" && finite(usedGbVal.asNum()) {
+        out = out.set("storageUsedGb", jsonValue(round(usedGbVal.asNum() * 100) / 100))
+    }
+    var reserved = 0
+    var hasReserved = false
+    if db.get("dataStorageSizeInGBs").kind() == "number" && db.num("dataStorageSizeInGBs") > 0 {
+        reserved = db.num("dataStorageSizeInGBs")
+        hasReserved = true
+    } else if db.get("dataStorageSizeInTBs").kind() == "number" && db.num("dataStorageSizeInTBs") > 0 {
+        reserved = db.num("dataStorageSizeInTBs") * 1024
+        hasReserved = true
+    }
+    if hasReserved && !db.flag("isAutoScalingForStorageEnabled") {
+        out = out.set("storageLimitGb", jsonValue(reserved))
+    }
+    return out
+}
+
+export func mapAutonomousDatabase(accountId: string, region: string, db: Json, names: Dict<string>) Json {
+    cid := db.text("compartmentId")
+    var computeCount = 0
+    if db.get("computeCount").kind() == "number" {
+        computeCount = db.num("computeCount")
+    } else if db.get("cpuCoreCount").kind() == "number" {
+        computeCount = db.num("cpuCoreCount")
+    }
+    var fields = Json {
+        name: db.text("displayName"),
+        dbName: db.text("dbName"),
+        region,
+        compartmentId: cid,
+        compartmentName: names.getOr(cid, ""),
+        workload: db.text("dbWorkload"),
+        computeModel: db.text("computeModel"),
+        computeCount,
+        autoScaling: db.flag("isAutoScalingEnabled"),
+        status: db.text("lifecycleState"),
+        licenseModel: db.text("licenseModel"),
+        freeTier: db.flag("isFreeTier"),
+        dbVersion: db.text("dbVersion")
+    }
+    if db.get("dataStorageSizeInTBs").kind() == "number" {
+        fields = fields.set("storageTb", db.get("dataStorageSizeInTBs"))
+    }
+    storageExtra := autonomousStorageFields(db)
+    for k in storageExtra.keys() {
+        fields = fields.set(k, storageExtra.get(k))
+    }
+    return makeResource(
+        accountId,
+        "autonomous-database",
+        db.text("id"),
+        db.text("displayName"),
+        fields,
+        Json {
+            serviceConsoleUrl: db.text("serviceConsoleUrl"),
+            sqlDevWebUrl: db.get("connectionUrls").text("sqlDevWebUrl"),
+            connectionStringHigh: db.get("connectionStrings").text("high"),
+            id: db.text("id")
+        },
+        db.text("timeCreated"),
+        ""
+    )
+}
+
+export func listAutonomousDatabases(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    regionHint: string
+) Json {
+    names := compartmentNames(apiCfg, inv, http)
+    return perScope(apiCfg, inv, http, "autonomousdatabase", regionHint, (scope: Json) => {
+        region := scope.text("region")
+        cid := scope.text("compartmentId")
+        res := ociListAll(apiCfg, http, Json {
+            service: "database",
+            region,
+            path: "/20160918/autonomousDatabases",
+            query: Json { compartmentId: cid, limit: 1000 }
+        }, 100)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for d in res.rows("items") {
+            if !isAlive(d.text("lifecycleState")) { continue }
+            out.push(mapAutonomousDatabase(accountId, region, d, names))
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// OKE
+
+export func listOkeClusters(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    regionHint: string
+) Json {
+    names := compartmentNames(apiCfg, inv, http)
+    return perScope(apiCfg, inv, http, "clusterscluster", regionHint, (scope: Json) => {
+        region := scope.text("region")
+        cid := scope.text("compartmentId")
+        res := ociListAll(apiCfg, http, Json {
+            service: "containerengine",
+            region,
+            path: "/20180222/clusters",
+            query: Json { compartmentId: cid, limit: 1000 }
+        }, 100)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for c in res.rows("items") {
+            if !isAlive(c.text("lifecycleState")) { continue }
+            eps := c.get("endpoints")
+            endpoint := eps.text("publicEndpoint")
+            if endpoint == "" { endpoint = eps.text("privateEndpoint") }
+            if endpoint == "" { endpoint = eps.text("kubernetes") }
+            var upgrades: string[] = []
+            for u in c.rows("availableKubernetesUpgrades") { upgrades.push(u.asText()) }
+            ccid := c.text("compartmentId")
+            out.push(makeResource(
+                accountId,
+                "oke-cluster",
+                c.text("id"),
+                c.text("name"),
+                Json {
+                    name: c.text("name"),
+                    region,
+                    compartmentId: ccid,
+                    compartmentName: names.getOr(ccid, ""),
+                    kubernetesVersion: c.text("kubernetesVersion"),
+                    clusterType: c.text("type") != "" ? c.text("type") : "BASIC_CLUSTER",
+                    vcnId: c.text("vcnId"),
+                    endpoint,
+                    availableUpgrades: join(upgrades, ", "),
+                    status: c.text("lifecycleState")
+                },
+                Json { endpoint, id: c.text("id") },
+                c.get("metadata").text("timeCreated"),
+                ""
+            ))
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+export func listNodePools(
+    apiCfg: Json,
+    inv: Dict<Json>,
+    http: HttpHostServices,
+    accountId: string,
+    regionHint: string
+) Json {
+    return perScope(apiCfg, inv, http, "clusterscluster", regionHint, (scope: Json) => {
+        region := scope.text("region")
+        cid := scope.text("compartmentId")
+        res := ociListAll(apiCfg, http, Json {
+            service: "containerengine",
+            region,
+            path: "/20180222/nodePools",
+            query: Json { compartmentId: cid, limit: 1000 }
+        }, 100)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for p in res.rows("items") {
+            if !isAlive(p.text("lifecycleState")) { continue }
+            nsc := p.get("nodeShapeConfig")
+            ncd := p.get("nodeConfigDetails")
+            var fields = Json {
+                name: p.text("name"),
+                region,
+                compartmentId: p.text("compartmentId"),
+                clusterId: p.text("clusterId"),
+                nodeShape: p.text("nodeShape"),
+                nodeCount: ncd.get("size").kind() == "number" ? ncd.num("size") : 0,
+                kubernetesVersion: p.text("kubernetesVersion"),
+                status: p.text("lifecycleState")
+            }
+            if nsc.get("ocpus").kind() == "number" { fields = fields.set("ocpus", nsc.get("ocpus")) }
+            if nsc.get("memoryInGBs").kind() == "number" { fields = fields.set("memoryGb", nsc.get("memoryInGBs")) }
+            out.push(makeResource(
+                accountId,
+                "node-pool",
+                p.text("id"),
+                p.text("name"),
+                fields,
+                Json { id: p.text("id") },
+                "",
+                accountId + ":oke-cluster:" + p.text("clusterId")
+            ))
+        }
+        return Json { ok: true, items: out }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Budgets (root compartment, home region)
+
+export func mapBudget(accountId: string, b: Json) Json {
+    var targets: string[] = []
+    for t in b.rows("targets") { targets.push(t.asText()) }
+    var fields = Json {
+        name: b.text("displayName"),
+        description: b.text("description"),
+        amount: b.num("amount"),
+        targetType: b.text("targetType") != "" ? b.text("targetType") : "COMPARTMENT",
+        targets: join(targets, ", "),
+        processingPeriodType: b.text("processingPeriodType") != "" ? b.text("processingPeriodType") : "MONTH",
+        timeSpendComputed: b.text("timeSpendComputed"),
+        alertRuleCount: b.get("alertRuleCount").kind() == "number" ? b.num("alertRuleCount") : 0,
+        status: b.text("lifecycleState")
+    }
+    if b.get("actualSpend").kind() == "number" { fields = fields.set("actualSpend", b.get("actualSpend")) }
+    if b.get("forecastedSpend").kind() == "number" { fields = fields.set("forecastedSpend", b.get("forecastedSpend")) }
+    return makeResource(
+        accountId,
+        "budget",
+        b.text("id"),
+        b.text("displayName"),
+        fields,
+        Json { id: b.text("id") },
+        b.text("timeCreated"),
+        ""
+    )
+}
+
+export func listBudgets(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, accountId: string) Json {
+    res := ociListAll(apiCfg, http, Json {
+        service: "usage",
+        region: invHomeRegion(inv),
+        path: "/20190111/budgets",
+        query: Json { compartmentId: apiCfg.text("tenancyOcid"), targetType: "ALL", limit: 1000 }
+    }, 100)
+    if !res.flag("ok") {
+        if isAuthorizationGap(res) && reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return Json { ok: true, items: [] }
+        }
+        return Json { ok: false, items: [], error: res.text("error") }
+    }
+    var out: Json[] = []
+    for b in res.rows("items") {
+        out.push(mapBudget(accountId, b))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapAlertRule(accountId: string, r: Json) Json {
+    budgetId := r.text("budgetId")
+    ruleId := r.text("id")
+    threshType := r.text("thresholdType")
+    threshNum := r.num("threshold")
+    suffix := threshType == "PERCENTAGE" ? "%" : ""
+    disp := r.text("displayName") != "" ? r.text("displayName") : (r.text("type") + " " + threshNum + suffix)
+    return makeResource(
+        accountId,
+        "budget-alert-rule",
+        budgetId + "/" + ruleId,
+        disp,
+        Json {
+            name: r.text("displayName"),
+            "type": r.text("type"),
+            thresholdType: threshType,
+            threshold: threshNum,
+            recipients: r.text("recipients"),
+            message: r.text("message"),
+            budgetId,
+            status: r.text("lifecycleState")
+        },
+        Json {},
+        r.text("timeCreated"),
+        accountId + ":budget:" + budgetId
+    )
+}
+
+export func listAlertRules(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, accountId: string) Json {
+    bRes := listBudgets(apiCfg, inv, http, accountId)
+    if !bRes.flag("ok") { return bRes }
+    home := invHomeRegion(inv)
+    var out: Json[] = []
+    for b in bRes.rows("items") {
+        bExtId := b.text("externalId")
+        rRes := ociListAll(apiCfg, http, Json {
+            service: "usage",
+            region: home,
+            path: "/20190111/budgets/" + bExtId + "/alertRules",
+            query: Json { limit: 1000 }
+        }, 100)
+        if !rRes.flag("ok") {
+            if isAuthorizationGap(rRes) && reportUnreadListPart(Json { parentResourceIds: [b.text("id")] }) {
+                continue
+            }
+            return Json { ok: false, items: [], error: rRes.text("error") }
+        }
+        for r in rRes.rows("items") {
+            ruleWithBudget := r.text("budgetId") != "" ? r : r.set("budgetId", jsonValue(bExtId))
+            out.push(mapAlertRule(accountId, ruleWithBudget))
+        }
+    }
+    return Json { ok: true, items: out }
+}

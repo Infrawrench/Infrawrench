@@ -1,0 +1,252 @@
+import { jsonValue, readJson } from "std/json"
+import { indexOf, join, len, startsWith, substring } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import {
+    listPageError,
+    listTruncatedError,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func northflankApiBase() string {
+    return "https://api.northflank.com"
+}
+
+export func nfListMaxPages() number {
+    return 100
+}
+
+export func nfPageSize() number {
+    return 100
+}
+
+export func buildNfQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        if val.kind() == "array" {
+            for item in val.list() {
+                s := item.kind() == "number" ? "" + item.asNum() :
+                    item.kind() == "boolean" ? (item.asBool() ? "true" : "false") :
+                    item.asText()
+                parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+            }
+        } else {
+            s := val.kind() == "number" ? "" + val.asNum() :
+                val.kind() == "boolean" ? (val.asBool() ? "true" : "false") :
+                val.asText()
+            parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+        }
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+export func scopedPath(ctx: Json, path: string, teamScoped: bool) string {
+    teamId := ctx.text("teamId")
+    if !teamScoped || teamId == "" { return path }
+    if startsWith(path, "/v1/") {
+        return "/v1/teams/" + encodeUrlComponent(teamId) + "/" + substring(path, 4, len(path))
+    }
+    return path
+}
+
+func describeDetails(details: Json) string {
+    if details.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in details.keys() {
+        if parts.length >= 3 { break }
+        val := details.get(key)
+        if val.kind() == "array" {
+            var items: string[] = []
+            for item in val.list() { items.push(item.asText()) }
+            parts.push(key + ": " + join(items, ", "))
+        } else if val.kind() == "string" {
+            parts.push(key + ": " + val.asText())
+        }
+    }
+    return join(parts, "; ")
+}
+
+export func friendlyError(status: number, raw: string) string {
+    jsonStart := indexOf(raw, "{")
+    if jsonStart >= 0 {
+        parsed := readJson(substring(raw, jsonStart, len(raw)))
+        if parsed.kind() == "object" {
+            errObj := parsed.get("error")
+            if errObj.kind() == "object" {
+                msg := errObj.text("message")
+                if msg != "" {
+                    details := describeDetails(errObj.get("details"))
+                    if status == 401 {
+                        return "Northflank API error 401: " + msg + ". Check the API token, and that it has not expired or been revoked."
+                    }
+                    if status == 403 {
+                        return "Northflank API error 403: " + msg + ". The token's API role does not grant this permission."
+                    }
+                    suffix := details != "" ? " (" + details + ")" : ""
+                    return "Northflank API error " + status + ": " + msg + suffix
+                }
+            }
+        }
+    }
+    if status == 429 {
+        return "Northflank API error 429: the account's API rate limit (1000 requests an hour by default) is exhausted; it resets within the hour."
+    }
+    return raw
+}
+
+// JSON request against Northflank REST API.
+// options: Json { body?, query?, teamScoped? (default true) }
+// Returns Json { ok, status, body, error }
+export func nfFetch(ctx: Json, httpService: HttpHostServices, method: string, path: string, options: Json) Json {
+    teamScoped := options.kind() == "object" && options.get("teamScoped").kind() == "boolean" ?
+        options.flag("teamScoped") : true
+    fullPath := scopedPath(ctx, path, teamScoped)
+    base := ctx.text("baseUrl") != "" ? ctx.text("baseUrl") : northflankApiBase()
+    query := options.kind() == "object" ? options.get("query") : jsonValue(null)
+    url := base + fullPath + buildNfQuery(query)
+    headers := Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + ctx.text("token")
+    }
+    hasBody := options.kind() == "object" && options.get("body").exists() && options.get("body").kind() != "missing"
+    bodyStr := hasBody ? options.get("body").encode() : ""
+    var reqOpts = Json {
+        vendor: "Northflank",
+        url,
+        errorPath: fullPath,
+        method,
+        headers,
+        contentType: "with-body",
+        responseAs: "json"
+    }
+    if hasBody { reqOpts = reqOpts.set("body", jsonValue(bodyStr)) }
+    caCert := ctx.text("caCert")
+    if caCert != "" { reqOpts = reqOpts.set("caCert", jsonValue(caCert)) }
+
+    res := typedRestRequest(reqOpts, httpService)
+    if !res.flag("ok") {
+        st := res.num("status")
+        msg := st > 0 ? friendlyError(st, res.text("error")) : res.text("error")
+        return Json { ok: false, status: st, body: null, error: msg }
+    }
+    return Json { ok: true, status: res.num("status"), body: res.get("body"), error: "" }
+}
+
+// Returns Json { ok, cursor, incomplete, error }
+export func nextCursor(pagination: Json, path: string, key: string) Json {
+    if pagination.kind() != "object" || !pagination.flag("hasNextPage") {
+        return Json { ok: true, cursor: "" }
+    }
+    c := pagination.text("cursor")
+    if c != "" {
+        return Json { ok: true, cursor: c }
+    }
+    listPageError("Northflank", path, key, pagination.get("cursor"), pagination)
+    msg := "Northflank answered " + path + " with a page that says there is more with no cursor. Refusing to read that as the end of the list."
+    return Json { ok: false, cursor: "", incomplete: true, error: msg }
+}
+
+func listIn(data: Json, key: string, alsoKey: string) Json {
+    if data.kind() == "array" {
+        return key == "" ? data : jsonValue(null)
+    }
+    if data.kind() != "object" {
+        return jsonValue(null)
+    }
+    if key != "" {
+        primary := data.get(key)
+        if primary.exists() { return primary }
+        if alsoKey != "" { return data.get(alsoKey) }
+        return primary
+    }
+    if alsoKey != "" { return data.get(alsoKey) }
+    return jsonValue(null)
+}
+
+// Walk a cursor-paginated listing whose rows are at data[key], or data itself when key == "".
+// options: Json { query?, maxPages?, teamScoped?, partial?, alsoKey? }
+// Returns Json { ok, items, status, incomplete, error }
+export func nfList(ctx: Json, httpService: HttpHostServices, path: string, key: string, options: Json) Json {
+    var out: Json[] = []
+    var cursor = ""
+    maxPages := options.kind() == "object" && options.num("maxPages") > 0 ?
+        options.num("maxPages") : nfListMaxPages()
+    partial := options.kind() == "object" && options.flag("partial")
+    alsoKey := options.kind() == "object" ? options.text("alsoKey") : ""
+    baseQuery := options.kind() == "object" && options.get("query").kind() == "object" ?
+        options.get("query") : Json {}
+    hasTeamScoped := options.kind() == "object" && options.get("teamScoped").kind() == "boolean"
+    teamScoped := hasTeamScoped ? options.flag("teamScoped") : true
+
+    var page = 0
+    for page < maxPages {
+        var q = Json { per_page: nfPageSize() }
+        for qk in baseQuery.keys() {
+            q = q.set(qk, baseQuery.get(qk))
+        }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+
+        res := nfFetch(ctx, httpService, "GET", path, Json {
+            query: q,
+            teamScoped
+        })
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], status: res.num("status"), incomplete: false, error: res.text("error") }
+        }
+        body := res.get("body")
+        data := body.kind() == "object" ? body.get("data") : jsonValue(null)
+
+        var check: Json = Json {}
+        if key == "" {
+            if data.kind() == "array" {
+                check = Json { ok: true, items: data }
+            } else if alsoKey != "" && data.kind() == "object" && data.get(alsoKey).exists() {
+                check = requireListPage(data, "Northflank", path, alsoKey)
+            } else {
+                check = requireListPage(data, "Northflank", path, "")
+            }
+        } else {
+            if data.kind() != "object" {
+                found := listIn(data, key, alsoKey)
+                errJs := listPageError("Northflank", path, key, found, body)
+                return Json { ok: false, items: [], status: 0, incomplete: true, error: errJs.errorMessage() }
+            }
+            if data.get(key).exists() {
+                check = requireListPage(data, "Northflank", path, key)
+            } else if alsoKey != "" && data.get(alsoKey).exists() {
+                check = requireListPage(data, "Northflank", path, alsoKey)
+            } else {
+                check = requireListPage(data, "Northflank", path, key)
+            }
+        }
+
+        if !check.flag("ok") {
+            return Json { ok: false, items: [], status: 0, incomplete: true, error: check.text("error") }
+        }
+        for row in check.rows("items") {
+            out.push(row)
+        }
+
+        pag := body.kind() == "object" ? body.get("pagination") : jsonValue(null)
+        nextRes := nextCursor(pag, path, key)
+        if !nextRes.flag("ok") {
+            return Json { ok: false, items: [], status: 0, incomplete: true, error: nextRes.text("error") }
+        }
+        cursor = nextRes.text("cursor")
+        if cursor == "" {
+            return Json { ok: true, items: out, status: 200, incomplete: false, error: "" }
+        }
+        page = page + 1
+    }
+
+    if partial {
+        return Json { ok: true, items: out, status: 200, incomplete: false, error: "" }
+    }
+    truncErr := listTruncatedError("Northflank", path, out.length, maxPages, 0)
+    return Json { ok: false, items: [], status: 0, incomplete: true, error: truncErr.errorMessage() }
+}

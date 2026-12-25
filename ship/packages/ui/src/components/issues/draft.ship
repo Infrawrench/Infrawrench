@@ -1,0 +1,118 @@
+import { join, replace, trim, len } from "std/str"
+import { orderedRemediationCommands, remediationToolLabel } from "../remediation"
+
+export func postureIssue(finding: Json) Json {
+    if finding.text("resourceId") == "" || finding.text("ruleId") == "" { return Json {} }
+    return Json {
+        sourceKind: "posture_finding", sourceId: finding.text("resourceId") + ":" + finding.text("ruleId"),
+        title: finding.text("title") + ": " + finding.text("displayName"),
+        details: [
+            Json { label: "Resource", value: finding.get("displayName") },
+            Json { label: "Type", value: finding.get("resourceTypeName") },
+            Json { label: "Provider", value: finding.get("pluginName") },
+            Json { label: "Account", value: finding.get("accountName") },
+            Json { label: "Provider id", value: finding.get("externalId") },
+            Json { label: "Rule", value: finding.get("ruleId") },
+            Json { label: "Severity", value: finding.get("label") },
+            Json { label: "Category", value: finding.get("category") },
+        ],
+        note: finding.get("reason"),
+    }
+}
+
+func sourceLabel(kind: string) string {
+    labels := Json {
+        cost_anomaly: "Cost anomaly", orphan: "Orphaned resource", oversized: "Oversized resource",
+        posture_finding: "Posture finding", expiring: "Expiring credential", probe: "Failed probe",
+        extended_support: "Extended support", budget_alert: "Budget alert",
+    }
+    return labels.text(kind)
+}
+
+// Issue attachments are plain evidence. They never run on the client.
+func remediationNotes(data: Json) Json {
+    iac := data.get("iac")
+    commands := orderedRemediationCommands(data)
+    if commands.length == 0 { return Json {} }
+    var blocks: string[] = ["Remediation"]
+    if iac.present() {
+        state := iac.text("stateLabel")
+        address := iac.text("address") + (state == "" ? "" : " (state: " + state + ")")
+        var changes = ["Managed by Terraform at " + address + ". Change the configuration instead of running the CLI commands, or the next apply reverts them."]
+        for change in iac.rows("attributeChanges") {
+            before := change.get("from").present() ? change.text("from") : "(unset)"
+            after := change.get("to").present() ? change.text("to") : "(remove)"
+            changes.push("- " + change.text("attribute") + ": " + before + " -> " + after)
+        }
+        blocks.push(join(changes,"\n"))
+    }
+    var placeholders = ["Set first:"]
+    for value in data.rows("placeholders") {
+        placeholders.push("- " + value.text("name") + ": " + value.text("description"))
+    }
+    if placeholders.length > 1 { blocks.push(join(placeholders,"\n")) }
+    var lines: string[] = []
+    for i,step := range commands {
+        command := step.text("command")
+        blocks.push("" + (i + 1) + ". " + (step.flag("destructive") ? "Destructive: " : "") + step.text("description") + " (" + remediationToolLabel(step.text("tool")) + ")")
+        blocks.push("```sh\n" + command + "\n```")
+        if lines.length < 20 && len(command) <= 2000 && trim(command) != "" { lines.push(command) }
+    }
+    return Json { description: join(blocks,"\n\n"), lines }
+}
+
+export func issueDraft(finding: Json) Json {
+    kind := finding.text("sourceKind")
+    var details: Json[] = []
+    var lines: string[] = []
+    for item in finding.rows("details") {
+        if !item.get("value").present() || item.text("value") == "" { continue }
+        details.push(item)
+        lines.push(item.text("label") + ": " + item.text("value"))
+    }
+    var blocks: string[] = []
+    if lines.length > 0 { blocks.push(join(lines,"\n")) }
+    note := finding.text("note")
+    if note != "" { blocks.push(note) }
+    instructions := remediationNotes(finding.get("remediation"))
+    if instructions.text("description") != "" { blocks.push(instructions.text("description")) }
+    if finding.text("appUrl") != "" { blocks.push("View in Infrawrench: " + finding.text("appUrl")) }
+    blocks.push("Filed from Infrawrench.")
+    return Json {
+        sourceKind: kind, sourceId: finding.text("sourceId"),
+        summary: sourceLabel(kind) + ": " + finding.text("title"), description: join(blocks,"\n\n"),
+        labels: ["infrawrench",replace(kind,"_","-")], details, note, remediation: instructions.get("lines"),
+        appUrl: finding.get("appUrl"), resourceId: finding.get("resourceId"), monthlyCost: finding.get("monthlyCost"),
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { readJson } from "std/json"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func issue_draft_matches_expected_summary_description_and_labels_without_empty_details() {
+        finding := postureIssue(Json {
+            resourceId: "bucket-1",
+            ruleId: "public",
+            title: "Public bucket",
+            displayName: "Assets",
+            reason: "Public read",
+            label: "Critical",
+            category: "public-exposure",
+            externalId: null
+        })
+        draft := issueDraft(finding)
+        assertEq(draft.text("sourceKind"), "posture_finding")
+        assertEq(draft.text("sourceId"), "bucket-1:public")
+        assertEq(draft.text("summary"), "Posture finding: Public bucket: Assets")
+        assertEq(
+            draft.text("description"),
+            "Resource: Assets\nRule: public\nSeverity: Critical\nCategory: public-exposure\n\nPublic read\n\nFiled from Infrawrench."
+        )
+        assert(!contains(draft.text("description"), "Provider id"))
+        assert(draft.get("labels").equivalent(readJson("[\"infrawrench\",\"posture-finding\"]")))
+    }
+}

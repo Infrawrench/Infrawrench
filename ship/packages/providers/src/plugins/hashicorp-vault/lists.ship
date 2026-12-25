@@ -1,0 +1,209 @@
+import { jsonValue } from "std/json"
+import { endsWith, len, substring } from "std/str"
+import { now } from "std/time"
+import { includes, sorted, compareText } from "std/collections"
+import { listTruncatedError, reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import { encodePath, vaultVendor } from "./api"
+
+func maxListRows() number { return 100000 }
+func maxWalkRequests() number { return 1000 }
+func maxDetailReads() number { return 2000 }
+func maxListMs() number { return 200000 }
+func maxNamedFolders() number { return 1000 }
+
+export func listDeadline() number {
+    return now() + maxListMs()
+}
+
+func charAtIndex(s: string, idx: number) string {
+    if idx < 0 || idx >= len(s) { return "" }
+    return substring(s, idx, idx + 1)
+}
+
+func coverUnread(sortedIds: string[], readMap: Json, fromIdx: number, toIdx: number, depth: number, acc: string[]) string[] {
+    var reads = 0
+    var i = fromIdx
+    for i < toIdx {
+        if readMap.flag(sortedIds[i]) { reads = reads + 1 }
+        i = i + 1
+    }
+    if reads == toIdx - fromIdx { return acc }
+    if reads == 0 {
+        acc.push(substring(sortedIds[fromIdx], 0, depth))
+        return acc
+    }
+    var start = fromIdx
+    for start < toIdx {
+        ch := charAtIndex(sortedIds[start], depth)
+        var end = start + 1
+        for end < toIdx && charAtIndex(sortedIds[end], depth) == ch {
+            end = end + 1
+        }
+        if ch != "" {
+            coverUnread(sortedIds, readMap, start, end, depth + 1, acc)
+        } else if !readMap.flag(sortedIds[start]) {
+            acc.push(sortedIds[start])
+        }
+        start = end
+    }
+    return acc
+}
+
+// Prefixes matching every unread id and no read one, as few as it can.
+export func unreadPrefixes(ids: string[], readIds: string[]) string[] {
+    sortedIds := sorted(ids, compareText)
+    var readMap = Json {}
+    for r in readIds { readMap = readMap.set(r, jsonValue(true)) }
+    var out: string[] = []
+    if sortedIds.length == 0 { return out }
+    return coverUnread(sortedIds, readMap, 0, sortedIds.length, 0, out)
+}
+
+// Walk folders under roots using `listFn(path) -> Json { ok, status, keys, error }`.
+// roots: Json[] of { mount, path, idPrefix }
+// Returns Json { ok, status, leaves, error } where each leaf is Json { root, key }
+export func walkFolders(
+    listFn: (path: string) => Json,
+    roots: Json[],
+    deadline: number
+) Json {
+    var leaves: Json[] = []
+    var pending: Json[] = []
+    for root in roots {
+        pending.push(Json { root, prefix: "" })
+    }
+    var refused: string[] = []
+    var hasFirstRefusal = false
+    var firstRefusalErr = ""
+    var listed = 0
+    var requests = 0
+
+    for pending.length > 0 && requests < maxWalkRequests() && now() < deadline {
+        // Pop from pending (deterministic order in single-threaded ShipScript)
+        cur := pending[0]
+        var nextPending: Json[] = []
+        var pi = 1
+        for pi < pending.length {
+            nextPending.push(pending[pi])
+            pi = pi + 1
+        }
+        pending = nextPending
+        requests = requests + 1
+
+        root := cur.get("root")
+        prefix := cur.text("prefix")
+        res := listFn(root.text("path") + encodePath(prefix))
+        if !res.flag("ok") {
+            if res.num("status") == 403 {
+                if !hasFirstRefusal {
+                    hasFirstRefusal = true
+                    firstRefusalErr = res.text("error")
+                }
+                refused.push(root.text("idPrefix") + prefix)
+                continue
+            }
+            return Json { ok: false, status: res.num("status"), leaves: [], error: res.text("error") }
+        }
+        listed = listed + 1
+        for keyJson in res.rows("keys") {
+            k := keyJson.asText()
+            if endsWith(k, "/") {
+                pending.push(Json { root, prefix: prefix + k })
+            } else {
+                leaves.push(Json { root, key: prefix + k })
+            }
+        }
+        if leaves.length + pending.length > maxListRows() {
+            trunc := listTruncatedError(vaultVendor(), root.text("path"), leaves.length + pending.length, 0, maxListRows())
+            return Json { ok: false, status: 0, leaves: [], error: trunc.errorMessage() }
+        }
+    }
+
+    if listed == 0 && hasFirstRefusal {
+        return Json { ok: false, status: 403, leaves: [], error: firstRefusalErr }
+    }
+
+    var unreached: string[] = []
+    if pending.length > maxNamedFolders() {
+        for p in pending {
+            pref := p.get("root").text("idPrefix")
+            if !includes(unreached, pref) { unreached.push(pref) }
+        }
+    } else {
+        for p in pending {
+            unreached.push(p.get("root").text("idPrefix") + p.text("prefix"))
+        }
+    }
+
+    var unread: string[] = []
+    for r in refused { unread.push(r) }
+    for u in unreached { unread.push(u) }
+
+    if unread.length > 0 && !reportUnreadListPart(Json { idPrefixes: unread }) {
+        if hasFirstRefusal {
+            return Json { ok: false, status: 403, leaves: [], error: firstRefusalErr }
+        }
+        rootPath := roots.length > 0 ? roots[0].text("path") : ""
+        trunc := listTruncatedError(vaultVendor(), rootPath, leaves.length, requests, 0)
+        return Json { ok: false, status: 0, leaves: [], error: trunc.errorMessage() }
+    }
+
+    sortedLeaves := sorted(leaves, (a: Json, b: Json) => {
+        idA := a.get("root").text("idPrefix") + a.text("key")
+        idB := b.get("root").text("idPrefix") + b.text("key")
+        return compareText(idA, idB)
+    })
+    return Json { ok: true, status: 200, leaves: sortedLeaves }
+}
+
+// Read detail rows within budget; `readFn(item) -> Json { ok, hasRow, row, status, error }`.
+// Returns Json { ok, rows, status, error }
+export func readWithinBudget(
+    items: Json[],
+    idOf: (item: Json) => string,
+    deadline: number,
+    readFn: (item: Json) => Json
+) Json {
+    var allIds: string[] = []
+    for item in items { allIds.push(idOf(item)) }
+
+    var reachedIds: string[] = []
+    var reachedMap = Json {}
+    var rows: Json[] = []
+    var count = 0
+
+    for item in items {
+        if count >= maxDetailReads() || now() >= deadline { break }
+        id := idOf(item)
+        reachedIds.push(id)
+        reachedMap = reachedMap.set(id, jsonValue(true))
+        count = count + 1
+        rRes := readFn(item)
+        if !rRes.flag("ok") {
+            return Json { ok: false, status: rRes.num("status"), rows: [], error: rRes.text("error") }
+        }
+        if rRes.flag("hasRow") {
+            rows.push(rRes.get("row"))
+        }
+    }
+
+    if reachedIds.length < items.length {
+        prefixes := unreadPrefixes(allIds, reachedIds)
+        tracked := reportUnreadListPart(Json { idPrefixes: prefixes })
+        if !tracked {
+            for item in items {
+                id := idOf(item)
+                if reachedMap.flag(id) { continue }
+                rRes := readFn(item)
+                if !rRes.flag("ok") {
+                    return Json { ok: false, status: rRes.num("status"), rows: [], error: rRes.text("error") }
+                }
+                if rRes.flag("hasRow") {
+                    rows.push(rRes.get("row"))
+                }
+            }
+        }
+    }
+
+    return Json { ok: true, status: 200, rows }
+}

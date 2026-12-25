@@ -1,0 +1,308 @@
+import { buildAad } from "std/crypto"
+import { utf8 } from "std/bytes"
+import { includes, slice } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { findMatches, matchPositions } from "std/regex"
+import { endsWith, join, len, split, startsWith, substring, toLower, trim, trimEndChars } from "std/str"
+import { isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { ApiServices } from "./types"
+import { currentMillis, timeOrNull } from "./auth"
+import { findRow, openSecret } from "./found"
+import { Reading, jiraReading } from "./issue_readings"
+import { ask } from "./outbound"
+import { isTrue } from "./team"
+import { Answer, connectionOf, forgetWebhook, freshSecret, hintOf, jiraTracker, keepWebhook, noAddress, notConnected, orNull, ourFault, refusedBy, removeConnection, said, sealFor, webhookState, webhookUrl } from "./trackers"
+
+// Jira Cloud, with an account's address and API token. The token opens that
+// whole Atlassian account, so it is stored sealed and never leaves here.
+
+struct Login {
+    site: string
+    email: string
+    token: string
+    answer: Answer
+}
+
+// Talking to it --------------------------------------------------------------
+
+func reasonIn(body: string) string {
+    text := trim(body)
+    given := readJson(text)
+    var parts: string[] = []
+    for m in given.rows("errorMessages") { if m.kind() == "string" { parts.push(m.asText()) } }
+    fields := given.get("errors")
+    if fields.kind() == "object" { for name in fields.keys() { if fields.get(name).kind() == "string" { parts.push(name + ": " + fields.text(name)) } } }
+    return parts.length > 0 ? substring(join(parts, "; "), 0, 300) : substring(text, 0, 200)
+}
+
+func describe(status: number, body: string) string {
+    reason := reasonIn(body)
+    suffix := reason != "" ? ": " + reason : ""
+    otherwise := (text: string) => suffix != "" ? suffix : text
+    if status == 400 { return "Jira rejected the request (400)" + otherwise(". The issue fields were not accepted.") }
+    if status == 401 { return "Jira rejected the credentials (401). Check the account email, and create a fresh API token if the old one was revoked." }
+    if status == 403 { return "Jira accepted the credentials but refused the action (403). The account needs Browse Projects and Create Issues on this project" + suffix }
+    if status == 404 { return "Jira returned 404" + otherwise(". Check the site URL, and that the project exists and is visible to this account.") }
+    if status == 429 { return "Jira is rate limiting this site (429). Try again in a moment." }
+    if status == 422 { return "Jira could not create the issue with this configuration (422)" + otherwise(". The project likely has a required field with no default.") }
+    return status >= 500 ? "Jira is unavailable (HTTP " + status + ")" + suffix : "Jira returned HTTP " + status + suffix
+}
+
+func call(services: ApiServices, login: Login, method: string, path: string, body: Json) Answer {
+    if login.answer.problem != "" { return login.answer }
+    var headers = Json { authorization: "Basic " + utf8(login.email + ":" + login.token).base64(), accept: "application/json" }
+    var req = Json { method, url: login.site + path, timeoutMs: 15000 }
+    if body.present() {
+        headers = headers.set("content-type", "application/json")
+        req = req.set("body", jsonValue(body.encode()))
+    }
+    reply := ask(services, req.set("headers", headers))
+    status := reply.num("status")
+    if status == 0 { return refusedBy(0, "Could not reach " + login.site + ": " + reply.text("error")) }
+    if status < 200 || status > 299 { return refusedBy(status, describe(status, reply.text("body"))) }
+    if method == "DELETE" { return said(jsonValue(null)) }
+    value := readJson(reply.text("body"))
+    return value.kind() == "object" ? said(value) : ourFault("Jira answered " + method + " " + path + " with something that is not JSON")
+}
+
+// The address people sign in at, whatever page of it they pasted.
+export func jiraSite(raw: string) Answer {
+    text := trim(raw)
+    if text == "" { return refusedBy(0, "Jira site URL is required") }
+    lower := toLower(text)
+    if startsWith(lower, "http://") { return refusedBy(0, "Jira site URL must use https") }
+    parts := findMatches("^(https://)?([^/?#@]*@)?([a-z0-9.-]+)(:[0-9]*)?([/?#].*)?$", "", lower).list()
+    if parts.length == 0 { return refusedBy(0, "That doesn't look like a URL. Expected https://your-site.atlassian.net") }
+    host := parts[0].at(3).asText()
+    // The token is only ever sent to Atlassian.
+    if !endsWith(host, ".atlassian.net") && !endsWith(host, ".jira.com") {
+        return refusedBy(0, host + " is not a Jira Cloud site. Use the address you sign in at; it ends in .atlassian.net (older sites may use .jira.com).")
+    }
+    return said(jsonValue("https://" + host))
+}
+
+// The connection -------------------------------------------------------------
+
+export func jiraJson(services: ApiServices, row: Json) Json {
+    return Json {
+        siteUrl: row.text("site_url"), accountEmail: row.text("account_email"), tokenHint: row.text("token_hint"),
+        defaultProjectKey: orNull(row.text("default_project_key")), defaultIssueTypeId: orNull(row.text("default_issue_type_id")), acknowledgeOnDone: isTrue(row, "acknowledge_on_done"),
+        webhook: webhookState(services, jiraTracker(), row), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func noLogin(answer: Answer) Login { return Login { site: "", email: "", token: "", answer } }
+
+func loginOf(services: ApiServices, orgId: string) Login {
+    found := connectionOf(services, jiraTracker(), orgId)
+    row := found.value
+    if found.problem != "" { return noLogin(found) }
+    if !row.present() { return noLogin(notConnected(jiraTracker())) }
+    opened := openSecret(row.text("encrypted_api_token"), row.text("api_token_iv"), services.encryptionKey, buildAad("jira", orgId, "apiToken"))
+    if opened.problem != "" {
+        eprintln("[jira] the API token of " + orgId + ": " + opened.problem)
+        return noLogin(refusedBy(0, "The stored Jira API token could not be read. Re-enter it in Settings → Jira."))
+    }
+    return Login { site: row.text("site_url"), email: row.text("account_email"), token: opened.text, answer: said(jsonValue(null)) }
+}
+
+// Without a token the stored one is kept.
+export func connectJira(services: ApiServices, orgId: string, userId: string, given: Json) Answer {
+    site := jiraSite(given.text("siteUrl"))
+    if site.problem != "" { return site }
+    email := trim(given.text("accountEmail"))
+    if email == "" { return refusedBy(0, "Atlassian account email is required") }
+    token := trim(given.text("apiToken"))
+    prior := connectionOf(services, jiraTracker(), orgId)
+    if prior.problem != "" { return prior }
+    if token == "" && !prior.value.present() { return refusedBy(0, "An API token is required to connect Jira") }
+    sealed := sealFor(services, jiraTracker(), orgId, "apiToken", token)
+    if sealed.problem != "" { return ourFault(sealed.problem) }
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    var changes = "site_url = excluded.site_url, account_email = excluded.account_email, default_project_key = excluded.default_project_key, default_issue_type_id = excluded.default_issue_type_id, updated_at = excluded.updated_at"
+    if token != "" { changes = changes + ", encrypted_api_token = excluded.encrypted_api_token, api_token_iv = excluded.api_token_iv, token_hint = excluded.token_hint" }
+    if given.get("acknowledgeOnDone").present() { changes = changes + ", acknowledge_on_done = excluded.acknowledge_on_done" }
+    found := findRow(services.db, "INSERT INTO jira_integrations (organization_id, site_url, account_email, encrypted_api_token, api_token_iv, token_hint, default_project_key, default_issue_type_id, acknowledge_on_done, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (organization_id) DO UPDATE SET " + changes + " RETURNING *", [
+        jsonValue(orgId), site.value, jsonValue(email),
+        jsonValue(token != "" ? sealed.text : prior.value.text("encrypted_api_token")), jsonValue(token != "" ? sealed.iv : prior.value.text("api_token_iv")), jsonValue(token != "" ? hintOf(token) : prior.value.text("token_hint")),
+        orNull(trim(given.text("defaultProjectKey"))), orNull(trim(given.text("defaultIssueTypeId"))), jsonValue(given.flag("acknowledgeOnDone")), orNull(userId), now, now
+    ])
+    return found.problem != "" ? ourFault(found.problem) : said(jiraJson(services, found.row))
+}
+
+// Whether there was one. The webhook is taken away first, if Jira lets us.
+export func disconnectJira(services: ApiServices, orgId: string) Answer {
+    without := removeJiraWebhook(services, orgId)
+    if without.problem != "" { eprintln("[jira] could not remove the status webhook while disconnecting: " + without.problem) }
+    return removeConnection(services, jiraTracker(), orgId)
+}
+
+// The account behind some credentials, or behind the stored ones.
+export func checkJira(services: ApiServices, orgId: string, given: Json) Answer {
+    var login = noLogin(said(jsonValue(null)))
+    if given.text("siteUrl") != "" && given.text("accountEmail") != "" && given.text("apiToken") != "" {
+        site := jiraSite(given.text("siteUrl"))
+        login = Login { site: site.value.asText(), email: given.text("accountEmail"), token: given.text("apiToken"), answer: site }
+    } else { login = loginOf(services, orgId) }
+    me := call(services, login, "GET", "/rest/api/3/myself", jsonValue(null))
+    if me.problem != "" { return me }
+    return said(Json { "ok": true, accountId: me.value.text("accountId"), displayName: me.value.text("displayName"), emailAddress: me.value.get("emailAddress").present() ? me.value.get("emailAddress") : jsonValue(null) })
+}
+
+// Filing ---------------------------------------------------------------------
+
+export func jiraProjects(services: ApiServices, orgId: string) Answer {
+    found := call(services, loginOf(services, orgId), "GET", "/rest/api/3/project/search?maxResults=100&orderBy=key", jsonValue(null))
+    if found.problem != "" { return found }
+    var out: Json[] = []
+    for p in found.value.rows("values") { if p.text("id") != "" && p.text("key") != "" && p.text("name") != "" { out.push(Json { id: p.get("id"), key: p.get("key"), name: p.get("name") }) } }
+    return said(jsonValue(out))
+}
+
+// The types of one project. A subtask needs a parent, which a finding has not.
+export func jiraIssueTypes(services: ApiServices, orgId: string, project: string) Answer {
+    if trim(project) == "" { return refusedBy(0, "A project is required to list issue types") }
+    found := call(services, loginOf(services, orgId), "GET", "/rest/api/3/issue/createmeta/" + encodeUrlComponent(trim(project)) + "/issuetypes?maxResults=100", jsonValue(null))
+    if found.problem != "" { return found }
+    var out: Json[] = []
+    for t in found.value.rows("issueTypes") { if t.text("id") != "" && t.text("name") != "" && !t.flag("subtask") { out.push(Json { id: t.get("id"), name: t.get("name"), subtask: false, description: t.get("description").present() ? t.get("description") : jsonValue(null) }) } }
+    return said(jsonValue(out))
+}
+
+func blocksOf(text: string) string[] {
+    var out: string[] = []
+    var at = 0
+    breaks := findMatches("\\n\\n+", "", text).list()
+    for i, start := range matchPositions("\\n\\n+", "", text) {
+        out.push(substring(text, at, start))
+        at = start + len(breaks[i].at(0).asText())
+    }
+    out.push(substring(text, at, len(text)))
+    return out
+}
+
+// Jira shows a description as the document it is given: a plain string would
+// lose its line breaks. Null when there is nothing to say.
+export func jiraDocument(text: string) Json {
+    var content: Json[] = []
+    for block in blocksOf(substring(text, 0, 30000)) {
+        whole := trim(block)
+        if whole == "" { continue }
+        fence := findMatches("^```([A-Za-z0-9_+-]*)\\n([\\s\\S]*?)\\n```$", "", whole).list()
+        if fence.length > 0 {
+            var code: Json[] = []
+            if fence[0].at(2).asText() != "" { code.push(Json { "type": "text", text: fence[0].at(2) }) }
+            made := Json { "type": "codeBlock", content: code }
+            content.push(fence[0].at(1).asText() != "" ? made.set("attrs", Json { language: fence[0].at(1) }) : made)
+            continue
+        }
+        var parts: Json[] = []
+        for i, line := range split(block, "\n") {
+            if i > 0 { parts.push(Json { "type": "hardBreak" }) }
+            if line != "" { parts.push(Json { "type": "text", text: line }) }
+        }
+        content.push(Json { "type": "paragraph", content: parts })
+    }
+    return content.length > 0 ? Json { "type": "doc", version: 1, content } : jsonValue(null)
+}
+
+// Jira refuses a whole issue over one label with a space in it.
+export func jiraLabels(given: Json[]) string[] {
+    var out: string[] = []
+    for raw in given {
+        var parts: string[] = []
+        for part in findMatches("\\S+", "", raw.asText()).list() { parts.push(part.at(0).asText()) }
+        label := substring(join(parts, "-"), 0, 255)
+        if label != "" && !includes(out, label) && out.length < 20 { out.push(label) }
+    }
+    return out
+}
+
+// { id, key, url }
+export func fileInJira(services: ApiServices, orgId: string, given: Json) Answer {
+    summary := trim(given.text("summary"))
+    if summary == "" { return refusedBy(0, "A summary is required") }
+    if trim(given.text("projectKey")) == "" { return refusedBy(0, "A project is required") }
+    if trim(given.text("issueTypeId")) == "" { return refusedBy(0, "An issue type is required") }
+    login := loginOf(services, orgId)
+    var fields = Json { project: Json { key: trim(given.text("projectKey")) }, issuetype: Json { id: trim(given.text("issueTypeId")) }, summary: substring(summary, 0, 255) }
+    description := jiraDocument(given.text("description"))
+    if description.present() { fields = fields.set("description", description) }
+    labels := jiraLabels(given.rows("labels"))
+    if labels.length > 0 { fields = fields.set("labels", labels) }
+    made := call(services, login, "POST", "/rest/api/3/issue", Json { fields })
+    if made.problem != "" { return made }
+    key := made.value.text("key")
+    if key == "" { return refusedBy(0, "Jira accepted the issue but returned no issue key") }
+    return said(Json { id: made.value.text("id"), key, url: trimEndChars(login.site, "/") + "/browse/" + encodeUrlComponent(key) })
+}
+
+// Live status ----------------------------------------------------------------
+
+export struct JiraReadings {
+    readings: Reading[]
+    answer: Answer
+}
+
+// By id or key, a hundred at a time. What Jira cannot find is left out.
+export func readJira(services: ApiServices, orgId: string, refs: string[]) JiraReadings {
+    var readings: Reading[] = []
+    login := loginOf(services, orgId)
+    var at = 0
+    for at < refs.length {
+        found := call(services, login, "POST", "/rest/api/3/issue/bulkfetch", Json { issueIdsOrKeys: slice(refs, at, at + 100), fields: ["status", "assignee", "updated"] })
+        if found.problem != "" { return JiraReadings { readings, answer: found } }
+        for issue in found.value.rows("issues") {
+            reading := jiraReading(issue)
+            if reading.handle != "" { readings.push(reading) }
+        }
+        at = at + 100
+    }
+    return JiraReadings { readings, answer: login.answer }
+}
+
+// { row, secret, reason }. The secret is there only when a person has to paste
+// it into Jira, and the reason when Jira would not let us do it.
+export func setUpJiraWebhook(services: ApiServices, orgId: string, mode: string) Answer {
+    login := loginOf(services, orgId)
+    if login.answer.problem != "" { return login.answer }
+    token := freshSecret()
+    secret := freshSecret()
+    url := webhookUrl(services, jiraTracker(), token)
+    if url == "" { return noAddress(jiraTracker()) }
+    before := removeJiraWebhook(services, orgId)
+    if before.problem != "" { eprintln("[jira] could not remove the previous status webhook: " + before.problem) }
+    var remoteId = ""
+    var reason = ""
+    if mode == "auto" {
+        // No filter: labels can be taken off by anybody, and a filter that
+        // stopped matching would freeze every status without a word.
+        made := call(services, login, "POST", "/rest/webhooks/1.0/webhook", Json {
+            name: "Infrawrench issue status", description: "Keeps the status of issues filed from Infrawrench up to date.",
+            url, events: ["jira:issue_updated", "jira:issue_deleted"], excludeBody: false, secret
+        })
+        if made.status == 401 || made.status == 403 {
+            reason = "Jira only lets administrators create webhooks through the API. Ask a Jira admin to add it under Settings > System > Webhooks."
+        } else if made.problem != "" { return made } else {
+            parts := split(made.value.text("self"), "/")
+            remoteId = parts[parts.length - 1]
+            if remoteId == "" { return refusedBy(0, "Jira created the webhook but returned no id") }
+        }
+    }
+    kept := keepWebhook(services, jiraTracker(), orgId, token, secret, remoteId)
+    return kept.problem != "" ? kept : said(Json { row: kept.value, secret: remoteId == "" ? secret : "", reason })
+}
+
+// Whether there was one. Already gone in Jira is as good as removed.
+export func removeJiraWebhook(services: ApiServices, orgId: string) Answer {
+    found := connectionOf(services, jiraTracker(), orgId)
+    if found.problem != "" { return found }
+    if found.value.text("webhook_mode") == "" { return said(jsonValue(false)) }
+    if found.value.text("webhook_mode") == "registered" && found.value.text("webhook_remote_id") != "" {
+        gone := call(services, loginOf(services, orgId), "DELETE", "/rest/webhooks/1.0/webhook/" + encodeUrlComponent(found.value.text("webhook_remote_id")), jsonValue(null))
+        if gone.problem != "" && gone.status != 404 { return gone }
+    }
+    return forgetWebhook(services, jiraTracker(), orgId)
+}

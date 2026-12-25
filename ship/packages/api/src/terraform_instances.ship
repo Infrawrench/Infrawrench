@@ -1,0 +1,168 @@
+import { jsonValue } from "std/json"
+import { finite, floor, max, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { endsWith, join, len, substring, toLower, trim, words } from "std/str"
+
+// What a Terraform resource runs, in the instance price data's words. The
+// resource is one as the forge read it from a repository's configuration:
+// {address, type, count, providerRegion, attributes, unknownAttributes}.
+
+// {unpriced} says why not, or {platform, sizeAttribute, instanceType, region,
+// nodes, nodesAttribute, selection, note}, null for what is not known.
+export func readInstance(r: Json) Json {
+    linux := Json { operating_system: "Linux", tenancy: "Shared", pre_installed_sw: "NA", capacity_status: "Used", license_model: "No License required" }
+    return match r.text("type") {
+        "aws_instance" => onAws(r, "ec2", "instance_type", linux.set("tenancy", jsonValue(textOf(r, "tenancy") == "dedicated" ? "Dedicated" : "Shared"))).set("note", "Linux"),
+        "aws_db_instance" => rds(r),
+        "aws_rds_cluster_instance" => rds(r),
+        "aws_docdb_cluster_instance" => onAws(r, "docdb", "instance_class", Json {}),
+        "aws_neptune_cluster_instance" => onAws(r, "neptune", "instance_class", Json {}),
+        "aws_elasticache_cluster" => counted(onAws(r, "elasticache", "node_type", cacheEngine(r)), nodesOf(r, "num_cache_nodes", jsonValue(1)), "num_cache_nodes"),
+        "aws_elasticache_replication_group" => replicated(r),
+        "aws_memorydb_cluster" => counted(onAws(r, "memorydb", "node_type", cacheEngine(r)), withReplicas(nodesOf(r, "num_shards", jsonValue(1)), nodesOf(r, "num_replicas_per_shard", jsonValue(1))), "num_shards"),
+        "aws_redshift_cluster" => counted(onAws(r, "redshift", "node_type", Json {}), nodesOf(r, "number_of_nodes", jsonValue(1)), "number_of_nodes"),
+        "aws_opensearch_domain" => search(r),
+        "aws_elasticsearch_domain" => search(r),
+        "aws_eks_node_group" => eksNodes(r, linux),
+        "google_compute_instance" => google(r),
+        "azurerm_linux_virtual_machine" => azure(r, "size", "Linux", ""),
+        "azurerm_windows_virtual_machine" => azure(r, "size", "Windows", ""),
+        "azurerm_virtual_machine" => azure(r, "vm_size", "Linux", ""),
+        "azurerm_linux_virtual_machine_scale_set" => azure(r, "sku", "Linux", "instances"),
+        "azurerm_windows_virtual_machine_scale_set" => azure(r, "sku", "Windows", "instances"),
+        "hcloud_server" => reading(r, "hetzner", "server_type", orNull(textOf(r, "location")), Json {}),
+        "alicloud_instance" => reading(r, "alibaba", "instance_type", regionOf(r), Json { operating_system: "Linux", "variant.networkType": "VPC" }).set("note", "Linux"),
+        "oci_core_instance" => oracle(r),
+        "ibm_is_instance" => reading(r, "ibm", "profile", regionOf(r), Json {}),
+        _ => jsonValue(null),
+    }
+}
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+func textOf(r: Json, name: string) string { return r.get("attributes").get(name).kind() == "string" ? r.get("attributes").text(name) : "" }
+func isOn(r: Json, name: string) bool { return r.get("attributes").text(name) == "true" }
+func regionOf(r: Json) Json { return r.get("providerRegion").present() ? r.get("providerRegion") : jsonValue(null) }
+
+export func isUnknown(r: Json, name: string) bool {
+    for one in r.rows("unknownAttributes") { if one.asText() == name { return true } }
+    return false
+}
+
+func numberOf(r: Json, name: string) Json {
+    value := r.get("attributes").get(name)
+    if value.kind() == "number" { return value }
+    parsed := value.kind() == "string" ? parseNumber(trim(value.asText())) : parseNumber("")
+    return finite(parsed) ? jsonValue(parsed) : jsonValue(null)
+}
+
+// How many a count attribute says, or null when it is set and not known.
+func nodesOf(r: Json, name: string, otherwise: Json) Json {
+    if isUnknown(r, name) { return jsonValue(null) }
+    value := numberOf(r, name)
+    return value.present() ? jsonValue(max(0, floor(value.asNum()))) : otherwise
+}
+
+func withReplicas(groups: Json, replicas: Json) Json { return groups.present() && replicas.present() ? jsonValue(groups.asNum() * (replicas.asNum() + 1)) : jsonValue(null) }
+
+func reading(r: Json, platform: string, sizeAttribute: string, region: Json, selection: Json) Json {
+    return Json { platform, sizeAttribute, instanceType: orNull(textOf(r, sizeAttribute)), region, nodes: 1, selection }
+}
+
+func counted(made: Json, nodes: Json, attribute: string) Json { return made.set("nodes", nodes).set("nodesAttribute", jsonValue(attribute)) }
+func onAws(r: Json, platform: string, sizeAttribute: string, selection: Json) Json { return reading(r, platform, sizeAttribute, regionOf(r), selection) }
+func search(r: Json) Json { return counted(onAws(r, "opensearch", "cluster_config.instance_type", Json {}), nodesOf(r, "cluster_config.instance_count", jsonValue(1)), "cluster_config.instance_count") }
+
+func cacheEngine(r: Json) Json {
+    engine := match textOf(r, "engine") { "" => "Redis", "redis" => "Redis", "valkey" => "Valkey", "memcached" => "Memcached", _ => "" }
+    return engine != "" ? Json { cache_engine: engine } : Json {}
+}
+
+func replicated(r: Json) Json {
+    made := onAws(r, "elasticache", "node_type", cacheEngine(r))
+    clusters := nodesOf(r, "num_cache_clusters", jsonValue(null))
+    if clusters.present() || isUnknown(r, "num_cache_clusters") { return counted(made, clusters, "num_cache_clusters") }
+    return counted(made, withReplicas(nodesOf(r, "num_node_groups", jsonValue(1)), nodesOf(r, "replicas_per_node_group", jsonValue(0))), "num_node_groups")
+}
+
+// [engine, edition, licence] as the price lists write an RDS engine.
+func rdsEngine(id: string) string[] {
+    own := "Bring your own license"
+    included := "License included"
+    return match id {
+        "postgres" => ["PostgreSQL", "", ""],
+        "mysql" => ["MySQL", "", ""],
+        "mariadb" => ["MariaDB", "", ""],
+        "aurora-postgresql" => ["Aurora PostgreSQL", "", ""],
+        "aurora-mysql" => ["Aurora MySQL", "", ""],
+        "aurora" => ["Aurora MySQL", "", ""],
+        "oracle-ee" => ["Oracle", "Enterprise", own],
+        "oracle-ee-cdb" => ["Oracle", "Enterprise", own],
+        "oracle-se2" => ["Oracle", "Standard Two", included],
+        "oracle-se2-cdb" => ["Oracle", "Standard Two", included],
+        "sqlserver-ee" => ["SQL Server", "Enterprise", included],
+        "sqlserver-se" => ["SQL Server", "Standard", included],
+        "sqlserver-web" => ["SQL Server", "Web", included],
+        "sqlserver-ex" => ["SQL Server", "Express", included],
+        "db2-ae" => ["Db2", "Advanced", ""],
+        "db2-se" => ["Db2", "Standard", ""],
+        _ => [],
+    }
+}
+
+func rds(r: Json) Json {
+    if isUnknown(r, "engine") { return Json { unpriced: "engine is not known from the configuration" } }
+    id := textOf(r, "engine")
+    engine := rdsEngine(id)
+    if engine.length == 0 { return Json { unpriced: id == "" ? "engine is not set" : "no list prices are kept for the " + id + " engine" } }
+    placed := isOn(r, "multi_az") ? "Multi-AZ" : "Single-AZ"
+    var selection = Json { deployment_option: placed, database_engine: engine[0] }
+    if engine[1] != "" { selection = selection.set("database_edition", jsonValue(engine[1])) }
+    if engine[2] != "" { selection = selection.set("license_model", jsonValue(engine[2])) }
+    return onAws(r, "rds", "instance_class", selection).set("note", jsonValue(engine[0] + ", " + placed))
+}
+
+func eksNodes(r: Json, selection: Json) Json {
+    types := r.get("attributes").get("instance_types")
+    // The provider's own default, when the configuration sets none.
+    size := types.kind() == "array" ? orNull(types.at(0).asText()) : isUnknown(r, "instance_types") ? jsonValue(null) : jsonValue("t3.medium")
+    return counted(onAws(r, "ec2", "instance_types", selection), nodesOf(r, "scaling_config.desired_size", jsonValue(null)), "scaling_config.desired_size").set("instanceType", size).set("note", "Linux")
+}
+
+func google(r: Json) Json {
+    spot := toLower(textOf(r, "scheduling.provisioning_model")) == "spot" || isOn(r, "scheduling.preemptible")
+    zone := textOf(r, "zone")
+    region := zone == "" ? regionOf(r) : jsonValue(testPattern("-[a-z]$", "", zone) ? substring(zone, 0, len(zone) - 2) : zone)
+    made := reading(r, "gcp", "machine_type", region, Json { "variant.provisioningModel": spot ? "Spot" : "Standard" })
+    return spot ? made.set("note", "Spot") : made
+}
+
+func azure(r: Json, sizeAttribute: string, os: string, nodes: string) Json {
+    spot := toLower(textOf(r, "priority")) == "spot"
+    // "West Europe" is westeurope written out.
+    region := orNull(join(words(toLower(textOf(r, "location"))), ""))
+    made := reading(r, "azure", sizeAttribute, region, Json { operating_system: os, "variant.priority": spot ? "Spot" : "Regular" }).set("note", jsonValue(spot ? os + ", Spot" : os))
+    return nodes != "" ? counted(made, nodesOf(r, nodes, jsonValue(1)), nodes) : made
+}
+
+// Oracle lists one price for every region, and a flexible shape's by its
+// processors and memory.
+func oracle(r: Json) Json {
+    made := reading(r, "oracle", "shape", jsonValue("global"), Json {})
+    shape := textOf(r, "shape")
+    if !endsWith(shape, ".Flex") { return made }
+    cores := numberOf(r, "shape_config.ocpus")
+    memory := numberOf(r, "shape_config.memory_in_gbs")
+    if !cores.present() || !memory.present() { return Json { unpriced: "flexible shape: priced by its OCPUs and memory, which are not known" } }
+    return made.set("instanceType", jsonValue(shape + "-" + cores.asNum() + "-" + memory.asNum()))
+}
+
+// How a type is billed, by its name: "usage" for what it does, which a
+// configuration does not say, "fixed", "free" of any charge of its own, or
+// "unknown".
+export func billedBy(name: string) string {
+    if testPattern("^(aws_(lambda_|s3_|sqs_|sns_|dynamodb_|ecr_repository$|secretsmanager_|cloudwatch_log_|cloudwatch_event_|scheduler_|apigatewayv2?_|api_gateway_|kinesis_|athena_|glue_|sfn_|cloudfront_)|google_(storage_|pubsub_|cloudfunctions2?_|cloud_run_|artifact_registry_repository$|bigquery_|logging_)|azurerm_(storage_|function_app|eventhub|servicebus)|oci_(objectstorage_|artifacts_container_repository$|functions_)|cloudflare_(r2_|worker|workers_|queue))", "", name) { return "usage" }
+    if testPattern("^(aws_(nat_gateway|lb|alb|elb|eip|ebs_volume|vpc_endpoint|kms_key|eks_cluster|route53_zone|db_proxy|efs_file_system|fsx_|ec2_transit_gateway|vpn_connection|globalaccelerator_accelerator|mq_broker|msk_cluster)|google_(compute_address|compute_global_address|compute_disk|sql_database_instance|container_cluster|container_node_pool|compute_router_nat|redis_instance|filestore_instance|compute_forwarding_rule)|azurerm_(public_ip|managed_disk|kubernetes_cluster|postgresql_|mysql_|mssql_|redis_cache|lb$|application_gateway|nat_gateway)|digitalocean_|linode_|vultr_|scaleway_|exoscale_|upcloud_|hcloud_(volume|load_balancer|primary_ip|floating_ip)|oci_(core_volume|load_balancer|database_|mysql_))", "", name) { return "fixed" }
+    free := testPattern("(_iam_|_identity_|_policy$|_policy_|_attachment$|_association$|_route_table$|_route$|_security_group|_security_list$|_subnet$|_vpc$|_vcn$|_internet_gateway$|_permission$|_member$|_binding$|_service_account|_project_service$|_compartment$|_role$|_user$|_group$|_group_membership$|_key_pair$|_public_access_block$|_alias$|_instance_profile$|_openid_connect_provider$|_workload_identity_pool|_auth_token$|_api_key$|_preauthrequest$|_network_acl|_dhcp_options|_resource_group$|_function_url$|_secret_version$|_ssm_parameter$|_record$|_dns_record$|_route53_record$|_tag$|_tags$)", "", name)
+    // A billed thing whose name also fits.
+    return free && !testPattern("(_autoscaling_group$|_node_group$|_instance_group$|_vpc_endpoint|_log_group$)", "", name) ? "free" : "unknown"
+}

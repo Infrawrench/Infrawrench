@@ -1,0 +1,219 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { trim, replace, len, substring, toUpper, indexOf } from "std/str"
+import { floor, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { findMatches } from "std/regex"
+import { fromMinor, stripeGetAll } from "./api"
+
+export func maxPagesPerDay() number { return 1000 }
+
+func serviceByCategory(key: string) string {
+    if key == "charge" || key == "payment" || key == "refund" || key == "payment_refund" { return "Payments" }
+    if key == "dispute" || key == "dispute_reversal" { return "Disputes" }
+    if key == "payout" || key == "payout_reversal" { return "Payouts" }
+    if key == "transfer" || key == "connect_reserved_funds" { return "Connect" }
+    if key == "topup" { return "Top-ups" }
+    if key == "issuing_authorization" || key == "issuing_transaction" { return "Issuing" }
+    if key == "climate_order" { return "Climate" }
+    if key == "stripe_fx_fee" { return "Currency conversion" }
+    if key == "tax_fee" { return "Stripe Tax" }
+    return ""
+}
+
+export func serviceFromFeeDescription(description: string) string {
+    text := trim(description)
+    if text == "" { return "Stripe fees" }
+    // Split at first "(", ":", " - ", or " – "
+    matches := findMatches("\\s*\\(|:|\\s+-\\s+|\\s+–\\s+", "", text).list()
+    if matches.length == 0 { return text }
+    sep := matches[0].list()[0].asText()
+    idx := indexOf(text, sep)
+    if idx < 0 { return text }
+    head := trim(substring(text, 0, idx))
+    return head != "" ? head : "Stripe fees"
+}
+
+func serviceFor(tx: Json) string {
+    txType := tx.text("type")
+    if txType == "stripe_fee" {
+        return serviceFromFeeDescription(tx.text("description"))
+    }
+    direct := serviceByCategory(txType)
+    if direct != "" { return direct }
+    repCat := tx.text("reporting_category")
+    key := repCat != "" ? repCat : txType
+    mapped := serviceByCategory(key)
+    if mapped != "" { return mapped }
+    if key == "" { return "Stripe fees" }
+    spaced := replace(key, "_", " ")
+    return toUpper(substring(spaced, 0, 1)) + substring(spaced, 1, len(spaced))
+}
+
+func utcDay(seconds: number) string {
+    return substring(isoFromMillis(seconds * 1000), 0, 10)
+}
+
+export func feeLines(tx: Json) Json[] {
+    createdVal := tx.get("created")
+    curRaw := tx.text("currency")
+    if createdVal.kind() != "number" || curRaw == "" { return [] }
+    day := utcDay(createdVal.asNum())
+    currency := toUpper(curRaw)
+    txType := tx.text("type")
+    service := serviceFor(tx)
+
+    if includes(["stripe_fee", "stripe_fx_fee", "tax_fee"], txType) {
+        amt := -(tx.get("amount").kind() == "number" ? tx.num("amount") : 0)
+        if amt == 0 { return [] }
+        return [Json {
+            date: day,
+            service,
+            currency,
+            chargeType: amt < 0 ? "refund" : "usage",
+            feeType: txType,
+            transactionType: txType,
+            amountMinor: amt
+        }]
+    }
+
+    var out: Json[] = []
+    for detail in tx.rows("fee_details") {
+        amt := detail.get("amount").kind() == "number" ? detail.num("amount") : 0
+        if amt == 0 { continue }
+        feeType := detail.text("type") != "" ? detail.text("type") : "stripe_fee"
+        if feeType == "application_fee" || feeType == "withheld_tax" { continue }
+        var chargeType = feeType == "tax" ? "tax" : "usage"
+        if amt < 0 { chargeType = "refund" }
+        out.push(Json {
+            date: day,
+            service,
+            currency,
+            chargeType,
+            feeType,
+            transactionType: txType,
+            amountMinor: amt
+        })
+    }
+    return out
+}
+
+export func feeRows(transactions: Json[]) Json[] {
+    buckets := dict<Json>()
+    for tx in transactions {
+        for line in feeLines(tx) {
+            key := line.text("date") + "|" + line.text("service") + "|" + line.text("currency") + "|" + line.text("chargeType") + "|" + line.text("feeType")
+            if buckets.has(key) {
+                existing := buckets.getOr(key, line)
+                updated := existing.set("amountMinor", jsonValue(existing.num("amountMinor") + line.num("amountMinor")))
+                buckets.put(key, updated)
+            } else {
+                buckets.put(key, line)
+            }
+        }
+    }
+    var rows: Json[] = []
+    for line in buckets.values() {
+        amtMinor := line.num("amountMinor")
+        if amtMinor == 0 { continue }
+        currency := line.text("currency")
+        var row = Json {
+            date: line.text("date"),
+            service: line.text("service"),
+            currency,
+            amount: fromMinor(amtMinor, currency),
+            tags: Json { feeType: line.text("feeType") }
+        }
+        if line.text("chargeType") != "usage" {
+            row = row.set("chargeType", jsonValue(line.text("chargeType")))
+        }
+        rows.push(row)
+    }
+    return sorted(rows, (a: Json, b: Json) => {
+        cmp := compareText(a.text("date"), b.text("date"))
+        if cmp != 0 { return cmp }
+        return compareText(a.text("service"), b.text("service"))
+    })
+}
+
+export func daysBetween(fromDate: string, toDate: string) string[] {
+    var out: string[] = []
+    startMs := isoMillis(fromDate + "T00:00:00Z")
+    endMs := isoMillis(toDate + "T00:00:00Z")
+    if !finite(startMs) || !finite(endMs) { return out }
+    var cur = startMs
+    for cur <= endMs {
+        out.push(substring(isoFromMillis(cur), 0, 10))
+        cur = cur + 86400000
+    }
+    return out
+}
+
+export func transactionsForDay(
+    ctx: Json,
+    httpService: HttpHostServices,
+    day: string,
+    maxPages: number,
+    partial: bool
+) Json {
+    gte := floor(isoMillis(day + "T00:00:00Z") / 1000)
+    limitPages := maxPages > 0 ? maxPages : maxPagesPerDay()
+    return stripeGetAll(
+        ctx,
+        httpService,
+        "/v1/balance_transactions",
+        Json { created: Json { gte, lt: gte + 86400 } },
+        limitPages,
+        partial
+    )
+}
+
+export func fetchFeeCostRows(ctx: Json, httpService: HttpHostServices, fromDate: string, toDate: string) Json {
+    today := substring(isoFromMillis(now()), 0, 10)
+    endDate := compareText(toDate, today) < 0 ? toDate : today
+    days := daysBetween(fromDate, endDate)
+    var allTx: Json[] = []
+    for day in days {
+        res := transactionsForDay(ctx, httpService, day, maxPagesPerDay(), false)
+        if !res.flag("ok") { return res }
+        for tx in res.rows("items") { allTx.push(tx) }
+    }
+    return Json { ok: true, rows: feeRows(allTx) }
+}
+
+export func dailyVolume(transactions: Json[]) Json[] {
+    buckets := dict<Json>()
+    for tx in transactions {
+        createdVal := tx.get("created")
+        curRaw := tx.text("currency")
+        if createdVal.kind() != "number" || curRaw == "" { continue }
+        day := utcDay(createdVal.asNum())
+        currency := toUpper(curRaw)
+        key := day + "|" + currency
+        var b = buckets.has(key) ? buckets.getOr(key, Json {}) : Json {
+            date: day,
+            currency,
+            grossMinor: 0,
+            feesMinor: 0,
+            refundsMinor: 0,
+            payments: 0
+        }
+        txType := tx.text("type")
+        amt := tx.get("amount").kind() == "number" ? tx.num("amount") : 0
+        if txType == "charge" || txType == "payment" {
+            b = b.set("grossMinor", jsonValue(b.num("grossMinor") + amt))
+            b = b.set("payments", jsonValue(b.num("payments") + 1))
+        }
+        if txType == "refund" || txType == "payment_refund" {
+            b = b.set("refundsMinor", jsonValue(b.num("refundsMinor") - amt))
+        }
+        var addedFees = 0
+        for line in feeLines(tx) {
+            addedFees = addedFees + line.num("amountMinor")
+        }
+        b = b.set("feesMinor", jsonValue(b.num("feesMinor") + addedFees))
+        buckets.put(key, b)
+    }
+    return sorted(buckets.values(), (a: Json, b: Json) => compareText(a.text("date"), b.text("date")))
+}

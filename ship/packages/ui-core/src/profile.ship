@@ -1,0 +1,61 @@
+import { dateText, systemLocale } from "std/intl"
+import { jsonField, jsonSubArray } from "std/json"
+import { loadPref, savePref } from "std/app"
+import { splitOrEmpty } from "std/str"
+import { isoMillis } from "std/time"
+import { UserProfileInfo } from "./models"
+
+func localDate(iso: string, style: string) string {
+    if iso == "" { return "" }
+    formatted := dateText(isoMillis(iso),style,systemLocale(),"")
+    return formatted == "" ? iso : formatted
+}
+
+export func profileDate(iso: string) string {
+    return localDate(iso,"date")
+}
+
+export func parseUserProfile(raw: string) UserProfileInfo {
+    idents := jsonSubArray(raw, "identities")
+    var prov = ""
+    for identity in idents {
+        provider := jsonField(identity,"provider")
+        parts := splitOrEmpty(provider,"OAuth")
+        name := parts.length == 2 && parts[0] != "" && parts[1] == "" ? parts[0] : provider
+        if name != "" { prov = prov + (prov == "" ? "" : ", ") + name }
+    }
+    return UserProfileInfo {
+        id: jsonField(raw, "id"),
+        firstName: jsonField(raw, "firstName"),
+        lastName: jsonField(raw, "lastName"),
+        email: jsonField(raw, "email"),
+        emailVerified: jsonField(raw, "emailVerified") == "true",
+        profilePictureUrl: jsonField(raw, "profilePictureUrl"),
+        providerLabel: prov,
+        createdAt: profileDate(jsonField(raw, "createdAt")),
+        lastSignInAt: localDate(jsonField(raw, "lastSignInAt"),"instant"),
+    }
+}
+
+export func loadSavedOrgId() string {
+    return loadPref("active_org_id")
+}
+
+export func loadSavedOrgName() string {
+    nm := loadPref("active_org_name")
+    return nm == "" ? "Local" : nm
+}
+
+export func saveSelectedOrg(orgId: string, orgName: string) {
+    savePref("active_org_id", orgId)
+    savePref("active_org_name", orgName == "" ? "Local" : orgName)
+}
+
+export func loadSavedLocale() string {
+    loc := loadPref("ui_locale")
+    return loc == "" ? "en" : loc
+}
+
+export func saveSavedLocale(locale: string) {
+    savePref("ui_locale", locale)
+}

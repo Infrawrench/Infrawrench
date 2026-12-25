@@ -1,0 +1,45 @@
+import { WorkflowMetricDraft, workflowMetricValue } from "@infrawrench/ship-ui-core/workflows/editor"
+
+export func WorkflowMetrics(
+    defs: WorkflowMetricDraft[],
+    values: string,
+    onEdit: (slot: string, field: string, value: string) => void,
+) {
+    return (
+        <div class="flex flex-col shrink-0 px-3 py-2 border-b border-border gap-1">
+            <div class="flex items-center justify-between">
+                <span class="text-xs opacity-60">Metrics</span>
+                <button class="px-2 py-0.5 rounded bg-surface-overlay text-xs" onClick={() => { onEdit("","add","") }}>+ Add metric</button>
+            </div>
+            {defs.length == 0 ? (
+                <span class="text-xs opacity-50">No metrics. Add one to read/write it from the workflow.</span>
+            ) : (
+                <div class="max-h-32 flex flex-col overflow-y-auto gap-1 pb-1">
+                    {defs.map((def) => (
+                        <div class="flex flex-wrap items-center gap-1 shrink-0">
+                            <input id={"wf-key-" + def.slot} ariaLabel="Metric key" placeholder="key" value={def.key}
+                                class="w-28 px-1 py-0.5 rounded border border-on-surface/15 text-xs font-mono"
+                                onInput={(value) => { onEdit(def.slot,"key",value) }} />
+                            <input id={"wf-label-" + def.slot} ariaLabel="Metric label" placeholder="label" value={def.label}
+                                class="w-32 px-1 py-0.5 rounded border border-on-surface/15 text-xs"
+                                onInput={(value) => { onEdit(def.slot,"label",value) }} />
+                            <select id={"wf-kind-" + def.slot} ariaLabel="Metric type" value={def.kind}
+                                class="w-[76px] px-1 py-0.5 rounded border border-on-surface/15 text-xs"
+                                onChange={(value: string) => { onEdit(def.slot,"kind",value) }}>
+                                <option value="number">number</option>
+                                <option value="string">string</option>
+                                <option value="boolean">boolean</option>
+                            </select>
+                            <input id={"wf-unit-" + def.slot} ariaLabel="Metric unit" placeholder="unit" value={def.unit}
+                                class="w-16 px-1 py-0.5 rounded border border-on-surface/15 text-xs"
+                                onInput={(value) => { onEdit(def.slot,"unit",value) }} />
+                            <span class="text-xs opacity-60 truncate">{"= " + workflowMetricValue(values,def.key)}</span>
+                            <button ariaLabel={"Remove metric " + (def.key == "" ? def.label : def.key)} title={"Remove metric " + (def.key == "" ? def.label : def.key)}
+                                class="px-1 opacity-60 hover:opacity-100" onClick={() => { onEdit(def.slot,"remove","") }}><icon name="x" class="size-3" /></button>
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}

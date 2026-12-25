@@ -1,0 +1,74 @@
+import { fixed, finite } from "std/math"
+import { numberText } from "std/intl"
+
+export func tursoLocations() Json {
+    return Json {
+        ams: Json { location: "Amsterdam, Netherlands", flag: "🇳🇱" },
+        arn: Json { location: "Stockholm, Sweden", flag: "🇸🇪" },
+        bog: Json { location: "Bogotá, Colombia", flag: "🇨🇴" },
+        bom: Json { location: "Mumbai, India", flag: "🇮🇳" },
+        bos: Json { location: "Boston, USA", flag: "🇺🇸" },
+        cdg: Json { location: "Paris, France", flag: "🇫🇷" },
+        den: Json { location: "Denver, USA", flag: "🇺🇸" },
+        dfw: Json { location: "Dallas, USA", flag: "🇺🇸" },
+        ewr: Json { location: "Newark, USA", flag: "🇺🇸" },
+        fra: Json { location: "Frankfurt, Germany", flag: "🇩🇪" },
+        gdl: Json { location: "Guadalajara, Mexico", flag: "🇲🇽" },
+        gig: Json { location: "Rio de Janeiro, Brazil", flag: "🇧🇷" },
+        gru: Json { location: "São Paulo, Brazil", flag: "🇧🇷" },
+        hkg: Json { location: "Hong Kong", flag: "🇭🇰" },
+        iad: Json { location: "Ashburn, USA", flag: "🇺🇸" },
+        jnb: Json { location: "Johannesburg, South Africa", flag: "🇿🇦" },
+        lax: Json { location: "Los Angeles, USA", flag: "🇺🇸" },
+        lhr: Json { location: "London, UK", flag: "🇬🇧" },
+        mad: Json { location: "Madrid, Spain", flag: "🇪🇸" },
+        mia: Json { location: "Miami, USA", flag: "🇺🇸" },
+        nrt: Json { location: "Tokyo, Japan", flag: "🇯🇵" },
+        ord: Json { location: "Chicago, USA", flag: "🇺🇸" },
+        otp: Json { location: "Bucharest, Romania", flag: "🇷🇴" },
+        phx: Json { location: "Phoenix, USA", flag: "🇺🇸" },
+        qro: Json { location: "Querétaro, Mexico", flag: "🇲🇽" },
+        scl: Json { location: "Santiago, Chile", flag: "🇨🇱" },
+        sea: Json { location: "Seattle, USA", flag: "🇺🇸" },
+        sin: Json { location: "Singapore", flag: "🇸🇬" },
+        sjc: Json { location: "San Jose, USA", flag: "🇺🇸" },
+        syd: Json { location: "Sydney, Australia", flag: "🇦🇺" },
+        waw: Json { location: "Warsaw, Poland", flag: "🇵🇱" },
+        yul: Json { location: "Montreal, Canada", flag: "🇨🇦" },
+        yyz: Json { location: "Toronto, Canada", flag: "🇨🇦" },
+        "aws-us-east-1": Json { location: "Virginia, USA", flag: "🇺🇸" },
+        "aws-us-east-2": Json { location: "Ohio, USA", flag: "🇺🇸" },
+        "aws-us-west-2": Json { location: "Oregon, USA", flag: "🇺🇸" },
+        "aws-eu-west-1": Json { location: "Ireland", flag: "🇮🇪" },
+        "aws-ap-south-1": Json { location: "Mumbai, India", flag: "🇮🇳" },
+        "aws-ap-northeast-1": Json { location: "Tokyo, Japan", flag: "🇯🇵" }
+    }
+}
+
+export func formatLocation(code: string) string {
+    if code == "" { return "" }
+    info := tursoLocations().get(code)
+    if info.kind() == "object" {
+        return info.text("flag") + " " + info.text("location") + " (" + code + ")"
+    }
+    return code
+}
+
+export func formatCount(value: number) string {
+    if !finite(value) { return "0" }
+    formatted := numberText(value, "en-US", "", -1, -1)
+    return formatted != "" ? formatted : "" + value
+}
+
+export func formatTursoBytes(value: number) string {
+    if !finite(value) || value <= 0 { return "0 B" }
+    units := ["B", "KB", "MB", "GB", "TB"]
+    var n = value
+    var i = 0
+    for n >= 1000 && i < units.length - 1 {
+        n = n / 1000
+        i = i + 1
+    }
+    digits := n >= 10 || i == 0 ? 0 : 1
+    return fixed(n, digits) + " " + units[i]
+}

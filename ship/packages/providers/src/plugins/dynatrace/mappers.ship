@@ -1,0 +1,497 @@
+import { jsonValue } from "std/json"
+import { trim, join, toLower, toUpper, substring, len } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+
+export func pluginId() string { return "dynatrace" }
+
+export func entityTypeFor(typeId: string) string {
+    if typeId == "host" { return "HOST" }
+    if typeId == "process-group" { return "PROCESS_GROUP" }
+    if typeId == "service" { return "SERVICE" }
+    if typeId == "application" { return "APPLICATION" }
+    if typeId == "kubernetes-cluster" { return "KUBERNETES_CLUSTER" }
+    return ""
+}
+
+export func settingsSchemaFor(typeId: string) string {
+    if typeId == "alerting-profile" { return "builtin:alerting.profile" }
+    if typeId == "maintenance-window" { return "builtin:alerting.maintenance-window" }
+    return ""
+}
+
+export func severityFields() Json[] {
+    return [
+        Json { field: "delayAvailability", level: "AVAILABILITY" },
+        Json { field: "delayErrors", level: "ERRORS" },
+        Json { field: "delaySlowdown", level: "PERFORMANCE" },
+        Json { field: "delayResource", level: "RESOURCE_CONTENTION" },
+        Json { field: "delayCustom", level: "CUSTOM_ALERT" },
+        Json { field: "delayMonitoring", level: "MONITORING_UNAVAILABLE" }
+    ]
+}
+
+export func resourceIdFor(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+export func isoMs(val: Json) string {
+    if val.kind() != "number" { return "" }
+    ms := val.asNum()
+    if !finite(ms) || ms <= 0 { return "" }
+    return isoFromMillis(ms)
+}
+
+func numVal(val: Json) Json {
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if val.kind() == "string" && trim(val.asText()) != "" {
+        n := parseNumber(trim(val.asText()))
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+func round3(n: number) number {
+    return round(n * 1000) / 1000
+}
+
+func listText(val: Json) string {
+    if val.kind() == "string" { return val.asText() }
+    if val.kind() != "array" { return "" }
+    var parts: string[] = []
+    for item in val.list() {
+        s := item.asText()
+        if s != "" { parts.push(s) }
+    }
+    return join(parts, ", ")
+}
+
+export func formatTags(tagsVal: Json) string {
+    if tagsVal.kind() != "array" { return "" }
+    var out: string[] = []
+    for t in tagsVal.list() {
+        if t.kind() != "object" { continue }
+        rep := t.text("stringRepresentation")
+        if rep != "" {
+            out.push(rep)
+        } else {
+            k := t.text("key")
+            v := t.text("value")
+            if v != "" {
+                out.push(k + ":" + v)
+            } else if k != "" {
+                out.push(k)
+            }
+        }
+    }
+    return join(out, ", ")
+}
+
+func zonesText(mzVal: Json) string {
+    if mzVal.kind() != "array" { return "" }
+    var out: string[] = []
+    for z in mzVal.list() {
+        name := z.text("name")
+        if name != "" { out.push(name) }
+    }
+    return join(out, ", ")
+}
+
+func relIds(entity: Json, rel: string, targetType: string) string {
+    rels := entity.get("fromRelationships")
+    if rels.kind() != "object" { return "" }
+    var ids: string[] = []
+    for r in rels.rows(rel) {
+        if targetType != "" && r.text("type") != targetType { continue }
+        rid := r.text("id")
+        if rid != "" { ids.push(rid) }
+    }
+    return join(ids, ", ")
+}
+
+func technologiesText(val: Json) string {
+    if val.kind() != "array" { return "" }
+    var out: string[] = []
+    for t in val.list() {
+        var entry = ""
+        if t.kind() == "string" {
+            entry = t.asText()
+        } else if t.kind() == "object" {
+            tType := t.text("type")
+            tVer := t.text("version")
+            if tType != "" && tVer != "" {
+                entry = tType + " " + tVer
+            } else if tType != "" {
+                entry = tType
+            } else if tVer != "" {
+                entry = tVer
+            }
+        }
+        if entry != "" && !includes(out, entry) {
+            out.push(entry)
+        }
+    }
+    return join(out, ", ")
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    rawFields: Json,
+    rawOutputs: Json
+) Json {
+    nowStr := isoFromMillis(now())
+    var clean = Json {}
+    if rawFields.kind() == "object" {
+        for key in rawFields.keys() {
+            v := rawFields.get(key)
+            if !v.present() || v.kind() == "null" { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            clean = clean.set(key, v)
+        }
+    }
+    var resolved = Json {}
+    if rawOutputs.kind() == "object" {
+        for key in rawOutputs.keys() {
+            v := rawOutputs.text(key)
+            if v != "" { resolved = resolved.set(key, jsonValue(v)) }
+        }
+    }
+    return Json {
+        id: resourceIdFor(accountId, typeId, externalId),
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+}
+
+export func mapEntity(accountId: string, typeId: string, entity: Json) Json {
+    id := entity.text("entityId")
+    props := entity.get("properties")
+    var fields = Json {
+        entityId: id,
+        tags: formatTags(entity.get("tags")),
+        managementZones: zonesText(entity.get("managementZones")),
+        firstSeen: isoMs(entity.get("firstSeenTms")),
+        lastSeen: isoMs(entity.get("lastSeenTms"))
+    }
+    if typeId == "host" {
+        fields = fields.set("osType", jsonValue(props.text("osType")))
+        fields = fields.set("osVersion", jsonValue(props.text("osVersion")))
+        fields = fields.set("cpuCores", numVal(props.get("cpuCores")))
+        fields = fields.set("memoryBytes", numVal(props.get("physicalMemory")))
+        fields = fields.set("monitoringMode", jsonValue(props.text("monitoringMode")))
+        fields = fields.set("state", jsonValue(props.text("state")))
+        fields = fields.set("ipAddresses", jsonValue(listText(props.get("ipAddress"))))
+        fields = fields.set("cloudType", jsonValue(props.text("cloudType")))
+        fields = fields.set("hostGroup", jsonValue(props.text("hostGroupName")))
+        iv := props.get("installerVersion")
+        if iv.kind() == "string" && iv.asText() != "" {
+            fields = fields.set("oneAgentVersion", iv)
+        }
+    } else if typeId == "process-group" {
+        fields = fields.set("technologies", jsonValue(technologiesText(props.get("softwareTechnologies"))))
+        fields = fields.set("runsOn", jsonValue(relIds(entity, "runsOn", "HOST")))
+    } else if typeId == "service" {
+        fields = fields.set("serviceType", jsonValue(props.text("serviceType")))
+        tech := technologiesText(props.get("serviceTechnologyTypes"))
+        if tech == "" { tech = listText(props.get("serviceTechnologyTypes")) }
+        fields = fields.set("technology", jsonValue(tech))
+        fields = fields.set("webServer", jsonValue(props.text("webServerName")))
+        fields = fields.set("runsOn", jsonValue(relIds(entity, "runsOn", "PROCESS_GROUP")))
+    } else if typeId == "application" {
+        fields = fields.set("applicationType", jsonValue(props.text("applicationType")))
+    } else if typeId == "kubernetes-cluster" {
+        fields = fields.set("distribution", jsonValue(props.text("kubernetesDistribution")))
+        fields = fields.set("kubernetesVersion", jsonValue(props.text("kubernetesVersion")))
+        fields = fields.set("cloudType", jsonValue(props.text("cloudType")))
+    }
+    disp := entity.text("displayName") != "" ? entity.text("displayName") : id
+    return makeInstance(accountId, typeId, id, disp, fields, Json { entityId: id })
+}
+
+export func mapProblem(accountId: string, p: Json) Json {
+    id := p.text("problemId") != "" ? p.text("problemId") : p.text("displayId")
+    var affectedIds: string[] = []
+    var affectedNames: string[] = []
+    for a in p.rows("affectedEntities") {
+        eid := a.get("entityId").text("id")
+        if eid != "" && !includes(affectedIds, eid) && affectedIds.length < 50 {
+            affectedIds.push(eid)
+        }
+        aName := a.text("name")
+        if aName != "" && !includes(affectedNames, aName) && affectedNames.length < 20 {
+            affectedNames.push(aName)
+        }
+    }
+    for a in p.rows("impactedEntities") {
+        eid := a.get("entityId").text("id")
+        if eid != "" && !includes(affectedIds, eid) && affectedIds.length < 50 {
+            affectedIds.push(eid)
+        }
+        aName := a.text("name")
+        if aName != "" && !includes(affectedNames, aName) && affectedNames.length < 20 {
+            affectedNames.push(aName)
+        }
+    }
+    rootCause := p.get("rootCauseEntity")
+    dispId := p.text("displayId")
+    title := p.text("title")
+    dispName := trim(dispId + " " + title)
+    fields := Json {
+        displayId: dispId,
+        title,
+        status: p.text("status"),
+        severityLevel: p.text("severityLevel"),
+        impactLevel: p.text("impactLevel"),
+        rootCause: rootCause.text("name"),
+        rootCauseEntityId: rootCause.get("entityId").text("id"),
+        affectedEntities: join(affectedNames, ", "),
+        affectedEntityIds: join(affectedIds, ", "),
+        startTime: isoMs(p.get("startTime")),
+        endTime: isoMs(p.get("endTime")),
+        managementZones: zonesText(p.get("managementZones"))
+    }
+    return makeInstance(accountId, "problem", id, dispName, fields, Json {})
+}
+
+export func mapSlo(accountId: string, s: Json) Json {
+    id := s.text("id")
+    enabledNode := s.get("enabled")
+    isEnabled := enabledNode.kind() == "boolean" && enabledNode.asBool()
+    isDisabled := enabledNode.kind() == "boolean" && !enabledNode.asBool()
+    statusVal := isDisabled ? "DISABLED" : s.text("status")
+    evalNode := s.get("evaluatedPercentage")
+    hasEval := evalNode.kind() == "number" && evalNode.asNum() >= 0
+    budgetNode := s.get("errorBudget")
+    hasBudget := budgetNode.kind() == "number" && !(evalNode.kind() == "number" && evalNode.asNum() == -1)
+
+    var fields = Json {
+        name: s.text("name"),
+        description: s.text("description"),
+        metricExpression: s.text("metricExpression"),
+        filter: s.text("filter"),
+        timeframe: s.text("timeframe"),
+        enabled: isEnabled,
+        status: statusVal,
+        metricName: s.text("metricName"),
+        evaluationType: s.text("evaluationType")
+    }
+    if s.get("target").kind() == "number" { fields = fields.set("target", s.get("target")) }
+    if s.get("warning").kind() == "number" { fields = fields.set("warning", s.get("warning")) }
+    if hasEval { fields = fields.set("evaluatedPercentage", jsonValue(round3(evalNode.asNum()))) }
+    if hasBudget { fields = fields.set("errorBudget", jsonValue(round3(budgetNode.asNum()))) }
+    if s.get("relatedOpenProblems").kind() == "number" {
+        fields = fields.set("relatedOpenProblems", s.get("relatedOpenProblems"))
+    }
+    disp := s.text("name") != "" ? s.text("name") : id
+    return makeInstance(accountId, "slo", id, disp, fields, Json { sloId: id })
+}
+
+export func mapMonitor(accountId: string, m: Json, locationNames: Json) Json {
+    id := m.text("entityId")
+    script := m.get("script")
+    var url = ""
+    reqs := script.rows("requests")
+    if reqs.length > 0 && reqs[0].text("url") != "" {
+        url = reqs[0].text("url")
+    } else {
+        for ev in script.rows("events") {
+            if ev.text("url") != "" {
+                url = ev.text("url")
+                break
+            }
+        }
+    }
+    var tagList: string[] = []
+    for t in m.rows("tags") {
+        if t.kind() == "string" {
+            if t.asText() != "" { tagList.push(t.asText()) }
+        } else if t.kind() == "object" {
+            k := t.text("key")
+            v := t.text("value")
+            if v != "" {
+                tagList.push(k + ":" + v)
+            } else if k != "" {
+                tagList.push(k)
+            }
+        }
+    }
+    var locList: string[] = []
+    rawLocs := m.rows("locations")
+    for l in rawLocs {
+        lid := l.asText()
+        if lid == "" { continue }
+        mapped := locationNames.kind() == "object" && locationNames.text(lid) != "" ? locationNames.text(lid) : lid
+        locList.push(mapped)
+    }
+    var fields = Json {
+        "type": m.text("type"),
+        enabled: m.flag("enabled"),
+        url,
+        locations: join(locList, ", "),
+        entityId: id,
+        tags: join(tagList, ", ")
+    }
+    if m.get("frequencyMin").kind() == "number" {
+        fields = fields.set("frequencyMin", m.get("frequencyMin"))
+    }
+    if m.get("locations").kind() == "array" {
+        fields = fields.set("locationCount", jsonValue(rawLocs.length))
+    }
+    disp := m.text("name") != "" ? m.text("name") : id
+    return makeInstance(accountId, "synthetic-monitor", id, disp, fields, Json { entityId: id })
+}
+
+export func mapAlertingProfile(accountId: string, obj: Json) Json {
+    id := obj.text("objectId")
+    v := obj.get("value")
+    rules := v.rows("severityRules")
+    var fields = Json {
+        name: v.text("name"),
+        ruleCount: rules.length,
+        eventFilterCount: v.rows("eventFilters").length,
+        managementZone: v.text("managementZone"),
+        objectId: id
+    }
+    if rules.length > 0 {
+        fields = fields.set("rulesJson", jsonValue(v.get("severityRules").encode()))
+    }
+    for sf in severityFields() {
+        fKey := sf.text("field")
+        lvl := sf.text("level")
+        for r in rules {
+            if r.text("severityLevel") == lvl {
+                delay := r.get("delayInMinutes").kind() == "number" ? r.num("delayInMinutes") : 0
+                fields = fields.set(fKey, jsonValue(delay))
+                break
+            }
+        }
+    }
+    disp := v.text("name") != "" ? v.text("name") : id
+    return makeInstance(accountId, "alerting-profile", id, disp, fields, Json { objectId: id })
+}
+
+func titleCaseWord(s: string) string {
+    if len(s) == 0 { return "" }
+    return toUpper(substring(s, 0, 1)) + toLower(substring(s, 1, len(s)))
+}
+
+func describeRecurrenceWindow(r: Json) string {
+    if r.kind() != "object" { return "" }
+    tw := r.get("timeWindow")
+    rr := r.get("recurrenceRange")
+    times := tw.kind() == "object" ? trim(tw.text("startTime") + "-" + tw.text("endTime") + " " + tw.text("timeZone")) : ""
+    var dates = ""
+    if rr.kind() == "object" {
+        sDate := rr.text("scheduleStartDate") != "" ? rr.text("scheduleStartDate") : "?"
+        eDate := rr.text("scheduleEndDate") != "" ? rr.text("scheduleEndDate") : "?"
+        dates = " from " + sDate + " to " + eDate
+    }
+    return times + dates
+}
+
+export func describeSchedule(s: Json) string {
+    if s.kind() != "object" { return "" }
+    sType := s.text("scheduleType")
+    if sType == "ONCE" {
+        once := s.get("onceRecurrence")
+        if once.kind() != "object" { return "Once" }
+        st := once.text("startTime") != "" ? once.text("startTime") : "?"
+        et := once.text("endTime") != "" ? once.text("endTime") : "?"
+        return trim("Once, " + st + " to " + et + " " + once.text("timeZone"))
+    }
+    if sType == "DAILY" {
+        return trim("Daily " + describeRecurrenceWindow(s.get("dailyRecurrence")))
+    }
+    if sType == "WEEKLY" {
+        wk := s.get("weeklyRecurrence")
+        dow := wk.text("dayOfWeek") != "" ? wk.text("dayOfWeek") : "week"
+        return trim("Every " + titleCaseWord(dow) + " " + describeRecurrenceWindow(wk))
+    }
+    if sType == "MONTHLY" {
+        mo := s.get("monthlyRecurrence")
+        dom := mo.get("dayOfMonth").kind() == "number" ? "" + mo.num("dayOfMonth") : "?"
+        return trim("Monthly on day " + dom + " " + describeRecurrenceWindow(mo))
+    }
+    return sType
+}
+
+export func describeFilters(filtersVal: Json) string {
+    if filtersVal.kind() != "array" { return "Whole environment" }
+    rows := filtersVal.list()
+    if rows.length == 0 { return "Whole environment" }
+    var parts: string[] = []
+    for f in rows {
+        var segs: string[] = []
+        if f.text("entityType") != "" { segs.push(f.text("entityType")) }
+        if f.text("entityId") != "" { segs.push(f.text("entityId")) }
+        var tags: string[] = []
+        for t in f.rows("entityTags") {
+            if t.asText() != "" { tags.push(t.asText()) }
+        }
+        if tags.length > 0 { segs.push("tags " + join(tags, "+")) }
+        var mzs: string[] = []
+        for z in f.rows("managementZones") {
+            if z.asText() != "" { mzs.push(z.asText()) }
+        }
+        if mzs.length > 0 { segs.push("zones " + join(mzs, "+")) }
+        parts.push(join(segs, " "))
+    }
+    return join(parts, "; ")
+}
+
+export func mapMaintenanceWindow(accountId: string, obj: Json) Json {
+    id := obj.text("objectId")
+    v := obj.get("value")
+    g := v.get("generalProperties")
+    s := v.get("schedule")
+    fields := Json {
+        name: g.text("name"),
+        description: g.text("description"),
+        enabled: v.flag("enabled"),
+        maintenanceType: g.text("maintenanceType"),
+        suppression: g.text("suppression"),
+        disableSynthetic: g.flag("disableSyntheticMonitorExecution"),
+        scheduleType: s.text("scheduleType"),
+        schedule: describeSchedule(s),
+        filters: describeFilters(v.get("filters")),
+        objectId: id
+    }
+    disp := g.text("name") != "" ? g.text("name") : id
+    return makeInstance(accountId, "maintenance-window", id, disp, fields, Json { objectId: id })
+}
+
+export func mapApiToken(accountId: string, t: Json) Json {
+    id := t.text("id")
+    var scopeList: string[] = []
+    for s in t.rows("scopes") {
+        if s.asText() != "" { scopeList.push(s.asText()) }
+    }
+    fields := Json {
+        name: t.text("name"),
+        enabled: t.flag("enabled"),
+        owner: t.text("owner"),
+        scopes: join(scopeList, ", "),
+        personalAccessToken: t.flag("personalAccessToken"),
+        expirationDate: t.text("expirationDate"),
+        lastUsedDate: t.text("lastUsedDate"),
+        lastUsedIpAddress: t.text("lastUsedIpAddress"),
+        creationDate: t.text("creationDate")
+    }
+    disp := t.text("name") != "" ? t.text("name") : id
+    return makeInstance(accountId, "api-token", id, disp, fields, Json {})
+}

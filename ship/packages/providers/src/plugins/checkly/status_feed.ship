@@ -1,0 +1,120 @@
+import { jsonValue } from "std/json"
+import { contains, len, startsWith, substring, toLower, trim } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { findMatches, testPattern } from "std/regex"
+import { dict } from "std/collections"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func checkResourceTypes() string[] {
+    return ["check", "check-group", "private-location"]
+}
+
+func xmlTag(block: string, tagName: string) string {
+    matches := findMatches("<" + tagName + "[^>]*>([\\s\\S]*?)</" + tagName + ">", "i", block).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    if parts.length < 2 { return "" }
+    inner := trim(parts[1].asText())
+    cdata := findMatches("^<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>$", "", inner).list()
+    if cdata.length > 0 && cdata[0].list().length > 1 {
+        return trim(cdata[0].list()[1].asText())
+    }
+    return inner
+}
+
+func stateOf(status: string) string {
+    s := toLower(status)
+    if startsWith(s, "resolved") || startsWith(s, "completed") { return "resolved" }
+    if startsWith(s, "identified") { return "identified" }
+    if startsWith(s, "monitoring") { return "monitoring" }
+    return "investigating"
+}
+
+export func parseChecklyStatusFeed(body: string) Json {
+    if !testPattern("<rss[\\s>]", "i", body) {
+        return Json { ok: false, error: "Checkly status feed: not an RSS document" }
+    }
+    blocks := findMatches("<item[\\s>][\\s\\S]*?</item>", "i", body).list()
+    seen := dict<bool>()
+    var out: Json[] = []
+
+    for b in blocks {
+        blockParts := b.list()
+        if blockParts.length == 0 { continue }
+        block := blockParts[0].asText()
+        guid := xmlTag(block, "guid")
+        link := xmlTag(block, "link")
+        if guid == "" { guid = link }
+        if guid == "" || seen.has(guid) { continue }
+        seen.put(guid, true)
+
+        title := stripStatusHtml(xmlTag(block, "title"))
+        rawDescription := xmlTag(block, "description")
+        description := stripStatusHtml(rawDescription)
+        isMaintenance := contains(guid, "/maintenance/") || testPattern("^maintenance", "i", title)
+        if testPattern("^maintenance scheduled", "i", title) { continue }
+
+        var rawState = ""
+        stMatches := findMatches("Status:\\s*([A-Za-z ]+?)(?:<br|$|\\.|\\n)", "", rawDescription).list()
+        if stMatches.length > 0 && stMatches[0].list().length > 1 {
+            rawState = stMatches[0].list()[1].asText()
+        } else if testPattern("^maintenance (?:completed|ended)", "i", title) {
+            rawState = "completed"
+        }
+        state := stateOf(rawState)
+        if state == "resolved" { continue }
+
+        var components: string[] = []
+        liMatches := findMatches("<li>([\\s\\S]*?)</li>", "i", rawDescription).list()
+        for m in liMatches {
+            mParts := m.list()
+            if mParts.length > 1 {
+                comp := stripStatusHtml(mParts[1].asText())
+                if comp != "" { components.push(comp) }
+            }
+        }
+
+        pubMs := isoMillis(xmlTag(block, "pubDate"))
+        startedAt := finite(pubMs) ? isoFromMillis(pubMs) : "1970-01-01T00:00:00.000Z"
+
+        var affectsChecks = components.length == 0
+        if !affectsChecks {
+            for c in components {
+                if testPattern("check|monitor|runtime|alert|location|api|app", "i", c) {
+                    affectsChecks = true
+                    break
+                }
+            }
+        }
+
+        impact := isMaintenance
+            ? "maintenance"
+            : (testPattern("outage|down|unavailable", "i", title) ? "major" : "minor")
+
+        var item = Json {
+            externalId: guid,
+            title,
+            state,
+            impact,
+            url: link != "" ? link : guid,
+            startedAt,
+            lastUpdateAt: startedAt,
+            regions: [],
+            services: components
+        }
+        if description != "" {
+            clipped := len(description) > 500 ? substring(description, 0, 500) : description
+            item = item.set("lastUpdateText", jsonValue(clipped))
+        }
+        if affectsChecks {
+            item = item.set("resourceTypes", jsonValue(checkResourceTypes()))
+        }
+        if components.length == 0 {
+            item = item.set("providerWide", jsonValue(true))
+        }
+        out.push(item)
+    }
+
+    return Json { ok: true, items: out }
+}

@@ -1,0 +1,28 @@
+import { join, lastIndexOf, len, startsWith, substring } from "std/str"
+import { strings } from "../../records"
+
+// "sha256:4f5a…" as its first twelve digits.
+export func shortDigest(digest: string) string {
+    at := startsWith(digest, "sha") ? lastIndexOf(digest, ":") : -1
+    bare := substring(digest, at + 1, len(digest))
+    return len(bare) > 12 ? substring(bare, 0, 12) : bare
+}
+
+export func artifactVersion(item: Json, tagged: bool) string {
+    text := tagged ? join(strings(item.rows("tags")), ", ") : item.text("version")
+    return text == "" ? "—" : text
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_digest_keeps_what_tells_it_apart() {
+        assertEq(shortDigest("sha256:0123456789abcdef0123"), "0123456789ab")
+        assertEq(shortDigest("v1:0123456789abcdef"), "v1:012345678")
+        assertEq(shortDigest(""), "")
+        assertEq(artifactVersion(Json { tags: ["a", "b"], version: "1" }, true), "a, b")
+        assertEq(artifactVersion(Json { version: "1" }, true), "—")
+    }
+}

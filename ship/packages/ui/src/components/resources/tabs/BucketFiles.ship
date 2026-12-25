@@ -1,0 +1,303 @@
+import { concat, includes, slice } from "std/collections"
+import { focusControl } from "std/app"
+import { uuid } from "std/crypto"
+import { round } from "std/math"
+import { sleep, formatNumericDateTime } from "std/time"
+import { trim } from "std/str"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { localObject } from "@infrawrench/ship-providers/live/abilities"
+import { saveLocalFile } from "@infrawrench/ship-providers/live/localFiles"
+import { Answer, Target, ask } from "../../consoles/model"
+import { recordingBytes } from "../../settings/recordings/format"
+import { allPicked, countLine, nameProblem, shownEntries, togglePick } from "../../ssh/files"
+import { fileName } from "../../ssh/transfer"
+import { askResource } from "./ask"
+import { asFolder, batches, downloadPath, folderAbove, shownPath, typedFolder } from "./bucketPaths"
+import { LocalFile, canChooseFolder, chooseFiles, saveAnswer } from "./localFile"
+
+const SMALL = "px-2 py-0.5 text-xs text-on-surface-tertiary hover:text-on-surface-secondary border border-border-strong rounded disabled:opacity-40"
+const INPUT = "bg-surface-overlay border border-border-strong rounded px-2 py-0.5 text-xs text-on-surface-secondary"
+
+// `what` is list, mkdir or delete.
+func bucketRequest(to: Target, bucket: string, what: string, more: Json) Answer {
+    body := more.set("bucket", bucket)
+    return to.org == "" ? askResource(to, "storage-" + what, body) : ask(to, "/storage/" + what, body.set("accountId", to.accountId))
+}
+
+func sendFile(to: Target, bucket: string, key: string, file: LocalFile, progress: (percent: number) => void) string {
+    if to.org != "" { return file.upload(to.org, to.token, "/v1/storage/upload", Json { accountId: to.accountId, bucket, key }, progress) }
+    held := file.read()
+    if held.text("error") != "" { return held.text("error") }
+    sent := Json { name: fileName(key), bodyBase64: held.get("data"), contentType: held.get("type"), "type": held.get("type") }
+    return askResource(to, "storage-upload", Json { bucket, key, file: sent }).problem
+}
+
+func saveFiles(to: Target, bucket: string, keys: string[]) string {
+    if to.org != "" {
+        for part in batches(keys) {
+            problem := saveAnswer(to.org, to.token, downloadPath(to.accountId, bucket, part), part.length == 1 ? fileName(part[0]) : "download.zip")
+            if problem != "" { return problem }
+        }
+        return ""
+    }
+    for key in keys {
+        read := localObject(Json { path: localAccountDbPath(), accountId: to.accountId, bucket, key })
+        if read.text("error") != "" { return read.text("error") }
+        saved := saveLocalFile(Json { name: fileName(key), data: read.get("data") })
+        if saved.text("error") != "" { return saved.text("error") }
+    }
+    return ""
+}
+
+// The objects of a bucket, as files in folders.
+export func BucketFiles(target: Target, scope: string, bucket: string) {
+    var current = ""
+    var folder = ""
+    var typed = ""
+    var entries: Json[] = []
+    var loading = false
+    var problem = ""
+    var visit = 0
+    var search = ""
+    var picked: string[] = []
+    var last = -1
+    var transfers: Json[] = []
+    var adding = false
+    var newName = ""
+    var newProblem = ""
+    var asking = ""
+    var sure = false
+    var working = false
+    load := (path: string, keep: bool) => {
+        folder = path
+        typed = shownPath(bucket, path)
+        picked = []
+        last = -1
+        search = ""
+        sure = false
+        asking = ""
+        adding = false
+        if !keep { entries = [] }
+        problem = ""
+        loading = true
+        visit = visit + 1
+        ticket := visit
+        spawn (() => {
+            answer := bucketRequest(target, bucket, "list", Json { prefix: path })
+            if ticket != visit { return }
+            loading = false
+            problem = answer.problem
+            entries = answer.value.list()
+        })()
+    }
+    if current != scope {
+        current = scope
+        transfers = []
+        working = false
+        load("", false)
+    }
+    change := (id: string, how: Json) => {
+        var next: Json[] = []
+        for t in transfers { next.push(t.text("id") == id ? t.merge(how) : t) }
+        transfers = next
+    }
+    // Leaves a finished transfer on screen for a moment.
+    settle := (id: string, failed: string) => {
+        change(id, Json { done: true, "error": failed })
+        spawn (() => {
+            sleep(failed == "" ? 2500 : 8000)
+            var left: Json[] = []
+            for t in transfers { if t.text("id") != id { left.push(t) } }
+            transfers = left
+        })()
+    }
+    begin := (name: string) => {
+        id := uuid()
+        transfers = concat(transfers, [Json { id, name }])
+        return id
+    }
+    upload := (whole: bool) => {
+        into := folder
+        ticket := visit
+        spawn (() => {
+            files := chooseFiles("", true, whole)
+            var pending: Task<bool>[] = []
+            for file in files {
+                if file.problem != "" { problem = file.problem; return }
+                one := file
+                pending.push(spawn (() => {
+                    id := begin(one.name)
+                    failed := sendFile(target, bucket, into + one.name, one, (percent: number) => { change(id, Json { percent: round(percent) }) })
+                    settle(id, failed)
+                    return true
+                })())
+            }
+            for job in pending { _sent := job.result() }
+            if files.length > 0 && ticket == visit { load(into, true) }
+        })()
+    }
+    under := (key: string) => {
+        var found: string[] = []
+        var waiting = [key]
+        for waiting.length > 0 {
+            next := waiting[0]
+            waiting = slice(waiting, 1, waiting.length)
+            answer := bucketRequest(target, bucket, "list", Json { prefix: asFolder(next) })
+            if answer.problem != "" { problem = answer.problem; return [] }
+            for entry in answer.value.list() { if entry.flag("isDirectory") { waiting.push(entry.text("key")) } else { found.push(entry.text("key")) } }
+        }
+        return found
+    }
+    download := (keys: string[]) => {
+        if working { return }
+        working = true
+        rows := entries
+        spawn (() => {
+            var files: string[] = []
+            for key in keys {
+                var directory = false
+                for entry in rows { if entry.text("key") == key { directory = entry.flag("isDirectory") } }
+                if directory { for file in under(key) { files.push(file) } } else { files.push(key) }
+            }
+            working = false
+            if files.length == 0 {
+                if problem == "" { problem = "There are no files to download." }
+                return
+            }
+            id := begin(files.length == 1 ? fileName(files[0]) : files.length + " files")
+            settle(id, saveFiles(target, bucket, files))
+        })()
+    }
+    makeFolder := () => {
+        name := trim(newName)
+        wrong := nameProblem(name)
+        if wrong != "" { newProblem = wrong; return }
+        newProblem = ""
+        into := folder
+        ticket := visit
+        spawn (() => {
+            answer := bucketRequest(target, bucket, "mkdir", Json { key: into + name })
+            if ticket != visit { return }
+            if answer.problem != "" { newProblem = answer.problem; return }
+            newName = ""
+            load(into, true)
+        })()
+    }
+    remove := (keys: string[]) => {
+        if working { return }
+        working = true
+        into := folder
+        ticket := visit
+        spawn (() => {
+            var failed = ""
+            for key in keys {
+                answer := bucketRequest(target, bucket, "delete", Json { key })
+                if answer.problem != "" { failed = answer.problem }
+            }
+            working = false
+            if ticket != visit { return }
+            load(into, true)
+            if failed != "" { settle(begin("Delete"), failed) }
+        })()
+    }
+    shown := shownEntries(entries, search)
+    everything := allPicked(shown, picked)
+    return (
+        <div class="relative flex-1 min-h-0 bg-surface flex flex-col" role="region" ariaLabel="Files">
+            <div class="flex items-center gap-2 px-4 py-2 border-b border-border shrink-0">
+                <label htmlFor="bucket-path" class="text-xs text-on-surface-muted font-medium shrink-0">Path</label>
+                <input id="bucket-path" ariaLabel="Path" spellCheck={false} class="flex-1 min-w-0 bg-surface-raised border border-border-strong rounded px-2 py-0.5 text-xs font-mono text-on-surface-secondary"
+                    value={typed} onInput={(v: string) => { typed = v }} onSubmit={() => { load(typedFolder(bucket, trim(typed)), false) }}
+                    onKeyDown={(key: string) => { if key == "escape" { typed = shownPath(bucket, folder) } }} />
+                <input ariaLabel="Filter files" placeholder="Filter…" class={INPUT + " w-36"} value={search} onInput={(v: string) => { search = v; last = -1 }} />
+                <button class={SMALL} title="Load this folder again" onClick={() => { load(folder, true) }}>Refresh</button>
+                <button class={SMALL} onClick={() => { adding = true; newName = ""; newProblem = ""; focusControl("bucket-new-folder") }}>+ Folder</button>
+                <button class={SMALL} title="Upload files" onClick={() => { upload(false) }}>Files</button>
+                {canChooseFolder() && target.org != "" ? <button class={SMALL} title="Upload a folder" onClick={() => { upload(true) }}>Folder</button> : null}
+            </div>
+            {picked.length > 0 ? (
+                <div class="flex items-center gap-3 px-4 py-1.5 bg-accent-muted border-b border-accent-muted-border shrink-0">
+                    <span class="text-xs text-accent-on-muted font-medium">{picked.length + " selected"}</span>
+                    <div class="flex items-center gap-2 ml-auto">
+                        <button class={SMALL} disabled={working} onClick={() => { download(picked) }}>Download</button>
+                        {sure ? (
+                            <div class="flex items-center gap-2">
+                                <span class="text-xs text-on-surface-tertiary">{picked.length == 1 ? "Delete 1 item?" : "Delete " + picked.length + " items?"}</span>
+                                <button class="px-2.5 py-1 text-xs bg-red-600 hover:bg-red-500 text-white rounded disabled:opacity-50" disabled={working} onClick={() => { remove(picked) }}>{working ? "Deleting…" : "Confirm"}</button>
+                                <button class="px-2 py-1 text-xs text-on-surface-muted" onClick={() => { sure = false }}>Cancel</button>
+                            </div>
+                        ) : (<button class="px-2.5 py-1 text-xs text-danger border border-border-strong rounded" disabled={working} onClick={() => { sure = true }}>Delete</button>)}
+                        <button class="text-xs text-on-surface-faint hover:text-on-surface-tertiary" onClick={() => { picked = []; sure = false }}>Clear</button>
+                    </div>
+                </div>
+            ) : null}
+            {adding ? (
+                <div class="flex items-center gap-2 px-4 py-1.5 border-b border-border shrink-0">
+                    <input id="bucket-new-folder" ariaLabel="Folder name" placeholder="Folder name" class={INPUT + " w-48"} value={newName} onInput={(v: string) => { newName = v }} onSubmit={() => { makeFolder() }}
+                        onKeyDown={(key: string) => { if key == "escape" { adding = false } }} />
+                    <button class="px-2 py-0.5 text-xs bg-accent hover:bg-accent-hover text-on-accent rounded" onClick={() => { makeFolder() }}>Create</button>
+                    <button class="text-xs text-on-surface-faint hover:text-on-surface-tertiary" onClick={() => { adding = false }}>Cancel</button>
+                    {newProblem != "" ? <span class="text-xs text-danger" role="alert">{newProblem}</span> : null}
+                </div>
+            ) : null}
+            <div class="flex items-center text-xs text-on-surface-faint border-b border-border px-3 py-1.5 shrink-0 font-medium">
+                <div class="w-7"><input type="checkbox" ariaLabel="Select all items" checked={everything} disabled={shown.length == 0} onChange={(_on: bool) => {
+                    var keys: string[] = []
+                    if !everything { for entry in shown { keys.push(entry.text("key")) } }
+                    picked = keys
+                }} /></div>
+                <span class="flex-1">Name</span>
+                <span class="w-24 text-right">Size</span>
+                <span class="w-44 text-right">Last modified</span>
+                <span class="w-40" />
+            </div>
+            <div class="flex-1 min-h-0 overflow-y-auto">
+                {problem != "" ? <div class="px-4 py-3 text-xs text-danger whitespace-normal" role="alert">{problem}</div> : null}
+                {loading && entries.length == 0 ? <div class="px-4 py-3 text-xs text-on-surface-faint">Loading…</div> : null}
+                {folder != "" && search == "" ? (
+                    <button ariaLabel="Go to parent folder" class="w-full flex items-center px-3 py-1.5 text-xs text-on-surface-muted hover:bg-surface-overlay" onClick={() => { load(folderAbove(folder), false) }}>
+                        <span class="w-7" /><span>..</span>
+                    </button>
+                ) : null}
+                {shown.map((entry, i) => (
+                    <div class={includes(picked, entry.text("key")) ? "flex items-center px-3 py-1.5 text-xs border-b border-border bg-accent-muted" : "flex items-center px-3 py-1.5 text-xs border-b border-border hover:bg-surface-overlay"}>
+                        <div class="w-7"><input type="checkbox" ariaLabel={"Select " + entry.text("name")} checked={includes(picked, entry.text("key"))} onChange={(_on: bool, shift: bool) => { picked = togglePick(shown, picked, i, last, shift); last = i; sure = false }} /></div>
+                        {entry.flag("isDirectory") ? (
+                            <button ariaLabel={"Open folder " + entry.text("name")} class="flex-1 min-w-0 flex items-center gap-1.5 text-left text-on-surface-secondary font-mono hover:text-on-surface" onClick={() => { load(asFolder(entry.text("key")), false) }}>
+                                <icon name="chevron-right" class="size-3 text-warning shrink-0" /><span class="truncate">{entry.text("name") + "/"}</span>
+                            </button>
+                        ) : (<span class="flex-1 min-w-0 pl-4 truncate text-on-surface-secondary font-mono" title={entry.text("name")}>{entry.text("name")}</span>)}
+                        <span class="w-24 text-right text-on-surface-muted">{entry.flag("isDirectory") ? "—" : recordingBytes(entry.num("size"))}</span>
+                        <span class="w-44 text-right text-on-surface-muted">{formatNumericDateTime(entry.text("lastModified"))}</span>
+                        <div class="w-40 flex items-center justify-end gap-2">
+                            {asking == entry.text("key") ? (
+                                <div class="flex items-center gap-2">
+                                    <span class="text-on-surface-tertiary whitespace-nowrap">{entry.flag("isDirectory") ? "Delete folder?" : "Delete?"}</span>
+                                    <button class="px-1.5 py-0.5 bg-red-600 hover:bg-red-500 text-white rounded disabled:opacity-50" ariaLabel={"Confirm deleting " + entry.text("name")} disabled={working} onClick={() => { remove([entry.text("key")]) }}>{working ? "…" : "Yes"}</button>
+                                    <button class="text-on-surface-muted hover:text-on-surface" onClick={() => { asking = "" }}>Cancel</button>
+                                </div>
+                            ) : (
+                                <div class="flex items-center gap-2">
+                                    <button class="text-on-surface-faint hover:text-on-surface" ariaLabel={"Download " + entry.text("name")} title="Download" disabled={working} onClick={() => { download([entry.text("key")]) }}><icon name="download" class="size-3.5" /></button>
+                                    <button class="text-on-surface-faint hover:text-danger" ariaLabel={"Delete " + entry.text("name")} disabled={working} onClick={() => { asking = entry.text("key") }}>Delete</button>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                ))}
+                {!loading && problem == "" && shown.length == 0 ? <div class="px-4 py-6 text-xs text-on-surface-faint text-center">{search != "" ? "No matches" : "Empty folder"}</div> : null}
+            </div>
+            {transfers.length > 0 ? (
+                <div class="border-t border-border px-4 py-2 flex flex-col gap-1 shrink-0" role="status">
+                    {transfers.map((t) => (
+                        <div class="flex items-center gap-2 text-xs">
+                            <span class="text-on-surface-muted truncate flex-1">{t.text("name")}</span>
+                            <span class={t.text("error") != "" ? "text-danger" : t.flag("done") ? "text-success" : "text-on-surface-faint"}>{t.text("error") != "" ? t.text("error") : t.flag("done") ? "Done" : t.num("percent") > 0 ? t.num("percent") + "%" : "Transferring…"}</span>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+            <div class="px-4 py-1 border-t border-border text-xs text-on-surface-faint shrink-0">{loading ? "Loading…" : countLine(shown, search)}</div>
+        </div>
+    )
+}

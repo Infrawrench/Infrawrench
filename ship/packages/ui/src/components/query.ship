@@ -1,0 +1,18 @@
+import { encodeUrlComponent } from "std/url"
+import { replace, join } from "std/str"
+
+// URLSearchParams uses form encoding, including spaces in search queries.
+export func formPart(text: string) string {
+    raw := replace(encodeUrlComponent(text),"%20","+")
+    safe := replace(replace(replace(raw,"!","%21"),"~","%7E"),"'","%27")
+    return replace(replace(safe,"(","%28"),")","%29")
+}
+
+export func queryString(fields: Json) string {
+    var pairs: string[] = []
+    for key in fields.keys() {
+        v := fields.get(key)
+        if v.present() { pairs.push(formPart(key) + "=" + formPart(v.asText())) }
+    }
+    return join(pairs,"&")
+}

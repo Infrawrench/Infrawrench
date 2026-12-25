@@ -1,0 +1,1800 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, startsWith, endsWith, indexOf, substring, len
+} from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, utcMillis, isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted } from "std/collections"
+import {
+    decodePromptArgs,
+    externalIdOf,
+    pathEncode,
+    reportUnreadListPart,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    buildVaultContext,
+    encodePath,
+    errorDetail,
+    trimSlash,
+    vaultPayload,
+    vaultSend,
+    vaultVendor
+} from "./api"
+import { listDeadline, readWithinBudget, walkFolders } from "./lists"
+import {
+    hyphenSerial,
+    idSep,
+    mapAudit,
+    mapAuthMethod,
+    mapCluster,
+    mapKvSecret,
+    mapLease,
+    mapMount,
+    mapPkiCert,
+    mapPkiRole,
+    mapPolicy,
+    mapToken,
+    mapTransitKey,
+    splitId
+} from "./mappers"
+import { editPolicyCommand, renderVaultDetail, renderVaultSidebar } from "./render"
+import { parsePemCertificate } from "./x509"
+
+func maxKvMetadata() number { return 200 }
+func healthStatuses() number[] { return [429, 472, 473, 474, 501, 503, 530] }
+
+func policyTemplate() string {
+    return "# Read secrets under secret/data/app/*\npath \"secret/data/app/*\" {\n  capabilities = [\"read\", \"list\"]\n}\n"
+}
+
+func secretEngines() Json[] {
+    return [
+        Json { id: "kv-v2", label: "KV version 2", description: "Versioned key/value secrets" },
+        Json { id: "kv", label: "KV version 1", description: "Unversioned key/value secrets" },
+        Json { id: "pki", label: "PKI", description: "X.509 certificates" },
+        Json { id: "transit", label: "Transit", description: "Encryption as a service" },
+        Json { id: "database", label: "Databases", description: "Dynamic database credentials" },
+        Json { id: "aws", label: "AWS", description: "Dynamic AWS credentials" },
+        Json { id: "azure", label: "Azure", description: "Dynamic Azure service principals" },
+        Json { id: "gcp", label: "Google Cloud", description: "Dynamic GCP credentials" },
+        Json { id: "ssh", label: "SSH", description: "Signed SSH certificates and OTPs" },
+        Json { id: "totp", label: "TOTP", description: "Time-based one-time passwords" },
+        Json { id: "kubernetes", label: "Kubernetes", description: "Service account tokens" },
+        Json { id: "ldap", label: "LDAP", description: "LDAP credential rotation" },
+        Json { id: "rabbitmq", label: "RabbitMQ", description: "Dynamic RabbitMQ users" },
+        Json { id: "consul", label: "Consul", description: "Consul ACL tokens" },
+        Json { id: "nomad", label: "Nomad", description: "Nomad ACL tokens" },
+        Json { id: "terraform", label: "HCP Terraform", description: "API tokens" }
+    ]
+}
+
+func authMethods() Json[] {
+    return [
+        Json { id: "approle", label: "AppRole" },
+        Json { id: "userpass", label: "Username & password" },
+        Json { id: "oidc", label: "OIDC" },
+        Json { id: "jwt", label: "JWT" },
+        Json { id: "kubernetes", label: "Kubernetes" },
+        Json { id: "ldap", label: "LDAP" },
+        Json { id: "github", label: "GitHub" },
+        Json { id: "aws", label: "AWS" },
+        Json { id: "azure", label: "Azure" },
+        Json { id: "gcp", label: "Google Cloud" },
+        Json { id: "cert", label: "TLS certificates" },
+        Json { id: "okta", label: "Okta" },
+        Json { id: "radius", label: "RADIUS" }
+    ]
+}
+
+func transitKeyTypes() Json[] {
+    return [
+        Json { id: "aes256-gcm96", label: "AES-256-GCM", description: "Encryption (the default)" },
+        Json { id: "aes128-gcm96", label: "AES-128-GCM", description: "Encryption" },
+        Json { id: "chacha20-poly1305", label: "ChaCha20-Poly1305", description: "Encryption" },
+        Json { id: "ed25519", label: "Ed25519", description: "Signing" },
+        Json { id: "ecdsa-p256", label: "ECDSA P-256", description: "Signing" },
+        Json { id: "ecdsa-p384", label: "ECDSA P-384", description: "Signing" },
+        Json { id: "ecdsa-p521", label: "ECDSA P-521", description: "Signing" },
+        Json { id: "rsa-2048", label: "RSA 2048", description: "Signing and encryption" },
+        Json { id: "rsa-3072", label: "RSA 3072", description: "Signing and encryption" },
+        Json { id: "rsa-4096", label: "RSA 4096", description: "Signing and encryption" },
+        Json { id: "hmac", label: "HMAC", description: "HMAC generation and verification" },
+        Json { id: "ml-dsa", label: "ML-DSA", description: "Post-quantum signing (Enterprise)" },
+        Json { id: "slh-dsa", label: "SLH-DSA", description: "Post-quantum signing (Enterprise)" },
+        Json { id: "hybrid", label: "Hybrid ML-DSA and elliptic curve", description: "Signs with both a post-quantum and a classical key (Enterprise)" }
+    ]
+}
+
+func mlDsaSets() Json[] {
+    return [
+        Json { id: "44", label: "ML-DSA-44" },
+        Json { id: "65", label: "ML-DSA-65" },
+        Json { id: "87", label: "ML-DSA-87" }
+    ]
+}
+
+func slhDsaSets() Json[] {
+    var out: Json[] = []
+    for s in ["128s", "128f", "192s", "192f", "256s", "256f"] {
+        out.push(Json { id: "slh-dsa-sha2-" + s, label: "SLH-DSA-SHA2-" + s })
+        out.push(Json { id: "slh-dsa-shake-" + s, label: "SLH-DSA-SHAKE-" + s })
+    }
+    return out
+}
+
+func hybridEcTypes() Json[] {
+    return [
+        Json { id: "ecdsa-p256", label: "ECDSA P-256" },
+        Json { id: "ecdsa-p384", label: "ECDSA P-384" },
+        Json { id: "ecdsa-p521", label: "ECDSA P-521" },
+        Json { id: "ed25519", label: "Ed25519" }
+    ]
+}
+
+func preflightProbes() Json[] {
+    return [
+        Json {
+            capabilityId: "engines",
+            path: "/sys/mounts",
+            list: false,
+            requiredPermissions: [
+                Json { id: "path \"sys/mounts*\" { capabilities = [\"read\", \"create\", \"update\", \"delete\", \"sudo\"] }", label: "sys/mounts" }
+            ]
+        },
+        Json {
+            capabilityId: "policies",
+            path: "/sys/policies/acl",
+            list: true,
+            requiredPermissions: [
+                Json { id: "path \"sys/policies/acl/*\" { capabilities = [\"create\", \"read\", \"update\", \"delete\", \"list\"] }", label: "sys/policies/acl" }
+            ]
+        },
+        Json {
+            capabilityId: "tokens",
+            path: "/auth/token/accessors",
+            list: true,
+            requiredPermissions: [
+                Json { id: "path \"auth/token/accessors\" { capabilities = [\"list\", \"sudo\"] }", label: "auth/token/accessors" }
+            ]
+        },
+        Json {
+            capabilityId: "leases",
+            path: "/sys/leases/lookup/",
+            list: true,
+            requiredPermissions: [
+                Json { id: "path \"sys/leases/lookup/*\" { capabilities = [\"list\", \"sudo\"] }", label: "sys/leases/lookup" }
+            ]
+        },
+        Json {
+            capabilityId: "audit",
+            path: "/sys/audit",
+            list: false,
+            requiredPermissions: [
+                Json { id: "path \"sys/audit*\" { capabilities = [\"read\", \"create\", \"update\", \"delete\", \"sudo\"] }", label: "sys/audit" }
+            ]
+        }
+    ]
+}
+
+func parseBool(raw: string) bool {
+    return testPattern("^(true|yes|1|on)$", "i", trim(raw))
+}
+
+func csvList(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+func parseNumberField(raw: string, label: string) Json {
+    v := trim(raw)
+    if v == "" { return Json { ok: true, hasValue: false, value: 0 } }
+    n := parseNumber(v)
+    if !finite(n) || n < 0 {
+        return Json { ok: false, hasValue: false, value: 0, error: "Vault plugin: \"" + label + "\" must be a non-negative number" }
+    }
+    return Json { ok: true, hasValue: true, value: n }
+}
+
+// Parse a KV value: a JSON object, KEY=value lines, or a bare string ({ value: raw }).
+// Returns Json { ok, data, error }
+export func parseKvValue(raw: string) Json {
+    text := trim(raw)
+    if startsWith(text, "{") {
+        parsed := readJson(text)
+        if !parsed.exists() {
+            return Json { ok: false, data: Json {}, error: "Vault plugin: invalid JSON object value" }
+        }
+        if parsed.kind() == "object" {
+            return Json { ok: true, data: parsed }
+        }
+    }
+    var lines: string[] = []
+    for rawLine in split(text, "\n") {
+        var l = rawLine
+        if endsWith(l, "\r") { l = substring(l, 0, len(l) - 1) }
+        t := trim(l)
+        if t != "" && !startsWith(t, "#") {
+            lines.push(l)
+        }
+    }
+    if lines.length > 0 {
+        var allKv = true
+        for l in lines {
+            if !testPattern("^[^=\\s][^=]*=", "", l) {
+                allKv = false
+                break
+            }
+        }
+        if allKv {
+            var obj = Json {}
+            for l in lines {
+                eq := indexOf(l, "=")
+                k := trim(substring(l, 0, eq))
+                var v = trim(substring(l, eq + 1, len(l)))
+                if len(v) >= 2 && startsWith(v, "\"") && endsWith(v, "\"") {
+                    v = substring(v, 1, len(v) - 1)
+                }
+                obj = obj.set(k, jsonValue(v))
+            }
+            return Json { ok: true, data: obj }
+        }
+    }
+    return Json { ok: true, data: Json { value: raw } }
+}
+
+func keyValuePairs(raw: string) Json {
+    var obj = Json {}
+    for pair in csvList(raw) {
+        eq := indexOf(pair, "=")
+        if eq < 0 {
+            obj = obj.set(pair, jsonValue(""))
+        } else {
+            obj = obj.set(trim(substring(pair, 0, eq)), jsonValue(trim(substring(pair, eq + 1, len(pair)))))
+        }
+    }
+    return obj
+}
+
+func tokenIsGone(status: number, errMsg: string) bool {
+    if status == 400 || status == 404 { return true }
+    return status == 403 && testPattern("bad token", "i", errMsg)
+}
+
+func isDetailAbsentStatus(status: number) bool {
+    return status == 400 || status == 403 || status == 404
+}
+
+export func createVaultClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    ctxRes := buildVaultContext(credentials)
+    if !ctxRes.flag("ok") {
+        return null
+    }
+    ctx := ctxRes
+    http := httpOf(services)
+
+    var loginToken = ""
+    var loginUntil = 0
+    var hasMountsCache = false
+    var mountsCache = Json {}
+
+    appRoleLogin := () => {
+        role := ctx.get("appRole")
+        mount := role.text("mount")
+        body := Json { role_id: role.text("roleId"), secret_id: role.text("secretId") }.encode()
+        res := vaultSend(ctx, http, "/auth/" + encodePath(mount) + "/login", Json {}, Json {
+            method: "POST",
+            hasBody: true,
+            bodyStr: body
+        })
+        if !res.flag("ok") {
+            return Json { ok: false, status: 0, token: "", error: res.text("error") }
+        }
+        status := res.num("status")
+        text := res.text("text")
+        if status < 200 || status >= 300 {
+            return Json {
+                ok: false,
+                status,
+                token: "",
+                error: "Vault AppRole login failed (" + status + "): " + errorDetail(text)
+            }
+        }
+        parsed := readJson(text)
+        auth := parsed.get("auth")
+        cTok := auth.text("client_token")
+        if cTok == "" {
+            return Json { ok: false, status: 500, token: "", error: "Vault AppRole login returned no token" }
+        }
+        leaseDur := auth.get("lease_duration").kind() == "number" && auth.num("lease_duration") > 0 ? auth.num("lease_duration") : 3600
+        loginToken = cTok
+        loginUntil = now() + leaseDur * 800
+        return Json { ok: true, status: 200, token: cTok }
+    }
+
+    getToken := () => {
+        staticTok := ctx.text("token")
+        if staticTok != "" {
+            return Json { ok: true, status: 200, token: staticTok }
+        }
+        if !ctx.flag("hasAppRole") {
+            return Json { ok: false, status: 401, token: "", error: "Vault plugin: no token or AppRole credentials" }
+        }
+        if loginToken != "" && loginUntil > now() {
+            return Json { ok: true, status: 200, token: loginToken }
+        }
+        return appRoleLogin()
+    }
+
+    vaultFetch := (path: string, opts: Json) => {
+        tokRes := getToken()
+        if !tokRes.flag("ok") {
+            return Json { ok: false, status: tokRes.num("status"), body: null, error: tokRes.text("error") }
+        }
+        var res = vaultSend(ctx, http, path, Json { "X-Vault-Token": tokRes.text("token") }, opts)
+        if !res.flag("ok") {
+            return Json { ok: false, status: 0, body: null, error: res.text("error") }
+        }
+        if res.num("status") == 403 && ctx.flag("hasAppRole") && ctx.text("token") == "" && loginToken != "" {
+            loginToken = ""
+            loginUntil = 0
+            retryTok := getToken()
+            if !retryTok.flag("ok") {
+                return Json { ok: false, status: retryTok.num("status"), body: null, error: retryTok.text("error") }
+            }
+            res = vaultSend(ctx, http, path, Json { "X-Vault-Token": retryTok.text("token") }, opts)
+            if !res.flag("ok") {
+                return Json { ok: false, status: 0, body: null, error: res.text("error") }
+            }
+        }
+        status := res.num("status")
+        text := res.text("text")
+        var accepted = false
+        for acc in opts.rows("acceptStatuses") {
+            if acc.asNum() == status { accepted = true }
+        }
+        if !accepted && (status < 200 || status >= 300) {
+            return Json {
+                ok: false,
+                status,
+                body: null,
+                error: "Vault API error " + status + " for " + path + ": " + errorDetail(text)
+            }
+        }
+        if text == "" {
+            return Json { ok: true, status, body: null }
+        }
+        parsed := readJson(text)
+        if parsed.exists() {
+            return Json { ok: true, status, body: parsed }
+        }
+        return Json { ok: true, status, body: text }
+    }
+
+    vaultList := (path: string) => {
+        res := vaultFetch(path, Json { query: Json { list: true } })
+        if !res.flag("ok") {
+            if res.num("status") == 404 {
+                return Json { ok: true, status: 200, keys: [] }
+            }
+            return Json { ok: false, status: res.num("status"), keys: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        dataVal := body.kind() == "object" ? body.get("data") : jsonValue(null)
+        keysVal := dataVal.kind() == "object" ? dataVal.get("keys") : Json {}.get("keys")
+        if !keysVal.exists() && body.kind() == "object" && body.get("warnings").kind() == "array" && body.rows("warnings").length > 0 {
+            return Json { ok: true, status: 200, keys: [] }
+        }
+        var wrapper = Json {}
+        if keysVal.exists() {
+            wrapper = wrapper.set("data.keys", keysVal)
+        }
+        check := requireListPage(wrapper, vaultVendor(), path, "data.keys")
+        if !check.flag("ok") {
+            return Json { ok: false, status: 0, keys: [], error: check.text("error") }
+        }
+        return Json { ok: true, status: 200, keys: check.get("items") }
+    }
+
+    loadMounts := (fresh: bool) => {
+        if !fresh && hasMountsCache {
+            return Json { ok: true, status: 200, mounts: mountsCache }
+        }
+        res := vaultFetch("/sys/mounts", Json {})
+        if !res.flag("ok") {
+            hasMountsCache = false
+            return Json { ok: false, status: res.num("status"), mounts: Json {}, error: res.text("error") }
+        }
+        all := vaultPayload(res.get("body"))
+        var filtered = Json {}
+        for k in all.keys() {
+            v := all.get(k)
+            if endsWith(k, "/") && v.kind() == "object" && v.get("type").exists() {
+                filtered = filtered.set(k, v)
+            }
+        }
+        mountsCache = filtered
+        hasMountsCache = true
+        return Json { ok: true, status: 200, mounts: filtered }
+    }
+
+    mountsOfType := (wantedType: string) => {
+        mRes := loadMounts(false)
+        if !mRes.flag("ok") { return mRes }
+        mounts := mRes.get("mounts")
+        var out: string[] = []
+        for k in mounts.keys() {
+            m := mounts.get(k)
+            mType := m.text("type")
+            ver := m.get("options").kind() == "object" ? m.get("options").text("version") : ""
+            matched := wantedType == "kv-v2" ? (mType == "kv" && ver == "2") : (mType == wantedType)
+            if matched { out.push(trimSlash(k)) }
+        }
+        return Json { ok: true, status: 200, mounts: out }
+    }
+
+    fetchKvMetadata := (mount: string, path: string) => {
+        res := vaultFetch("/" + encodePath(mount) + "/metadata/" + encodePath(path), Json {})
+        if !res.flag("ok") { return res }
+        d := res.get("body").get("data")
+        return Json { ok: true, status: 200, meta: d.kind() == "object" ? d : Json {} }
+    }
+
+    fetchTransitKey := (mount: string, name: string) => {
+        res := vaultFetch("/" + encodePath(mount) + "/keys/" + pathEncode(name), Json {})
+        if !res.flag("ok") { return res }
+        d := res.get("body").get("data")
+        return Json { ok: true, status: 200, hasKey: d.kind() == "object", key: d.kind() == "object" ? d : Json {} }
+    }
+
+    fetchLease := (id: string) => {
+        res := vaultFetch("/sys/leases/lookup", Json {
+            method: "PUT",
+            hasBody: true,
+            bodyStr: Json { lease_id: id }.encode()
+        })
+        if !res.flag("ok") { return res }
+        d := res.get("body").get("data")
+        return Json { ok: true, status: 200, lease: d.kind() == "object" ? d : Json {} }
+    }
+
+    fetchTokenByAccessor := (accessor: string) => {
+        res := vaultFetch("/auth/token/lookup-accessor", Json {
+            method: "POST",
+            hasBody: true,
+            bodyStr: Json { accessor }.encode()
+        })
+        if !res.flag("ok") { return res }
+        d := res.get("body").get("data")
+        merged := d.kind() == "object" ? Json { accessor }.merge(d) : Json { accessor }
+        return Json { ok: true, status: 200, token: merged }
+    }
+
+    fetchCert := (mount: string, serial: string) => {
+        res := vaultFetch("/" + encodePath(mount) + "/cert/" + pathEncode(serial), Json {})
+        if !res.flag("ok") { return res }
+        d := res.get("body").get("data")
+        hasRev := d.kind() == "object" && d.get("revocation_time").kind() == "number"
+        return Json {
+            ok: true,
+            status: 200,
+            pem: d.kind() == "object" ? d.text("certificate") : "",
+            hasRevocation: hasRev,
+            revocation: hasRev ? d.num("revocation_time") : 0
+        }
+    }
+
+    fetchPolicyText := (name: string) => {
+        res := vaultFetch("/sys/policies/acl/" + pathEncode(name), Json {})
+        if !res.flag("ok") { return res }
+        b := res.get("body")
+        d := b.get("data")
+        if d.kind() == "object" && d.get("policy").kind() == "string" {
+            return Json { ok: true, status: 200, hasPolicy: true, policy: d.text("policy") }
+        }
+        if b.kind() == "object" && b.get("policy").kind() == "string" {
+            return Json { ok: true, status: 200, hasPolicy: true, policy: b.text("policy") }
+        }
+        return Json { ok: true, status: 200, hasPolicy: false, policy: "" }
+    }
+
+    fetchCluster := (accountId: string) => {
+        hRes := vaultFetch("/sys/health", Json { acceptStatuses: healthStatuses() })
+        sRes := vaultFetch("/sys/seal-status", Json {})
+        lRes := vaultFetch("/sys/leader", Json {})
+        hasHealth := hRes.flag("ok") && hRes.get("body").kind() == "object"
+        hasSeal := sRes.flag("ok") && sRes.get("body").kind() == "object"
+        if !hasHealth && !hasSeal {
+            probe := vaultFetch("/auth/token/lookup-self", Json {})
+            if !probe.flag("ok") { return probe }
+        }
+        healthObj := hasHealth ? hRes.get("body") : jsonValue(null)
+        sealObj := hasSeal ? sRes.get("body") : jsonValue(null)
+        leaderObj := lRes.flag("ok") && lRes.get("body").kind() == "object" ? lRes.get("body") : jsonValue(null)
+        return Json {
+            ok: true,
+            status: 200,
+            item: mapCluster(accountId, ctx.text("address"), ctx.text("namespace"), healthObj, sealObj, leaderObj)
+        }
+    }
+
+    tokenWorks := () => {
+        res := vaultFetch("/auth/token/lookup-self", Json {})
+        return res.flag("ok")
+    }
+
+    listTypeInternal := (typeId: string, accountId: string) => {
+        if typeId == "vault-cluster" {
+            cRes := fetchCluster(accountId)
+            if !cRes.flag("ok") { return cRes }
+            return Json { ok: true, status: 200, items: [cRes.get("item")] }
+        }
+
+        if typeId == "vault-mount" {
+            mRes := loadMounts(true)
+            if !mRes.flag("ok") { return mRes }
+            mounts := mRes.get("mounts")
+            var out: Json[] = []
+            for p in mounts.keys() {
+                out.push(mapMount(accountId, p, mounts.get(p)))
+            }
+            return Json { ok: true, status: 200, items: out }
+        }
+
+        if typeId == "vault-kv-secret" {
+            mtRes := mountsOfType("kv-v2")
+            if !mtRes.flag("ok") { return mtRes }
+            var roots: Json[] = []
+            for m in mtRes.rows("mounts") {
+                mount := m.asText()
+                roots.push(Json {
+                    mount,
+                    path: "/" + encodePath(mount) + "/metadata/",
+                    idPrefix: accountId + ":vault-kv-secret:" + mount + idSep()
+                })
+            }
+            wRes := walkFolders(vaultList, roots, listDeadline())
+            if !wRes.flag("ok") { return wRes }
+            var out: Json[] = []
+            var detailed = 0
+            for leaf in wRes.rows("leaves") {
+                mount := leaf.get("root").text("mount")
+                key := leaf.text("key")
+                if detailed >= maxKvMetadata() {
+                    out.push(mapKvSecret(accountId, mount, key, false, Json {}))
+                    continue
+                }
+                detailed = detailed + 1
+                metaRes := fetchKvMetadata(mount, key)
+                if !metaRes.flag("ok") {
+                    if isDetailAbsentStatus(metaRes.num("status")) {
+                        out.push(mapKvSecret(accountId, mount, key, false, Json {}))
+                        continue
+                    }
+                    return metaRes
+                }
+                out.push(mapKvSecret(accountId, mount, key, true, metaRes.get("meta")))
+            }
+            return Json { ok: true, status: 200, items: out }
+        }
+
+        if typeId == "vault-auth-method" {
+            res := vaultFetch("/sys/auth", Json {})
+            if !res.flag("ok") { return res }
+            all := vaultPayload(res.get("body"))
+            var out: Json[] = []
+            for p in all.keys() {
+                v := all.get(p)
+                if endsWith(p, "/") && v.kind() == "object" && v.get("type").exists() {
+                    out.push(mapAuthMethod(accountId, p, v))
+                }
+            }
+            return Json { ok: true, status: 200, items: out }
+        }
+
+        if typeId == "vault-policy" {
+            lRes := vaultList("/sys/policies/acl")
+            if !lRes.flag("ok") { return lRes }
+            var out: Json[] = []
+            for nJson in lRes.rows("keys") {
+                name := nJson.asText()
+                pRes := fetchPolicyText(name)
+                if !pRes.flag("ok") {
+                    if isDetailAbsentStatus(pRes.num("status")) {
+                        out.push(mapPolicy(accountId, name, false, ""))
+                        continue
+                    }
+                    return pRes
+                }
+                out.push(mapPolicy(accountId, name, pRes.flag("hasPolicy"), pRes.text("policy")))
+            }
+            return Json { ok: true, status: 200, items: out }
+        }
+
+        if typeId == "vault-pki-role" {
+            mtRes := mountsOfType("pki")
+            if !mtRes.flag("ok") { return mtRes }
+            var out: Json[] = []
+            for mJson in mtRes.rows("mounts") {
+                mount := mJson.asText()
+                lRes := vaultList("/" + encodePath(mount) + "/roles")
+                if !lRes.flag("ok") { return lRes }
+                for nJson in lRes.rows("keys") {
+                    name := nJson.asText()
+                    rRes := vaultFetch("/" + encodePath(mount) + "/roles/" + pathEncode(name), Json {})
+                    if !rRes.flag("ok") {
+                        if isDetailAbsentStatus(rRes.num("status")) {
+                            out.push(mapPkiRole(accountId, mount, name, false, Json {}))
+                            continue
+                        }
+                        return rRes
+                    }
+                    d := rRes.get("body").get("data")
+                    out.push(mapPkiRole(accountId, mount, name, d.kind() == "object", d))
+                }
+            }
+            return Json { ok: true, status: 200, items: out }
+        }
+
+        if typeId == "vault-pki-cert" {
+            mtRes := mountsOfType("pki")
+            if !mtRes.flag("ok") { return mtRes }
+            var roots: Json[] = []
+            for mJson in mtRes.rows("mounts") {
+                mount := mJson.asText()
+                roots.push(Json {
+                    mount,
+                    path: "/" + encodePath(mount) + "/certs",
+                    idPrefix: accountId + ":vault-pki-cert:" + mount + idSep()
+                })
+            }
+            dl := listDeadline()
+            wRes := walkFolders(vaultList, roots, dl)
+            if !wRes.flag("ok") { return wRes }
+            bRes := readWithinBudget(
+                wRes.rows("leaves"),
+                (leaf: Json) => leaf.get("root").text("idPrefix") + hyphenSerial(leaf.text("key")),
+                dl,
+                (leaf: Json) => {
+                    mount := leaf.get("root").text("mount")
+                    key := leaf.text("key")
+                    cRes := fetchCert(mount, key)
+                    if !cRes.flag("ok") {
+                        if isDetailAbsentStatus(cRes.num("status")) {
+                            return Json { ok: true, hasRow: true, row: mapPkiCert(accountId, mount, key, Json {}, false, 0) }
+                        }
+                        return Json { ok: false, status: cRes.num("status"), error: cRes.text("error") }
+                    }
+                    info := parsePemCertificate(cRes.text("pem"))
+                    return Json {
+                        ok: true,
+                        hasRow: true,
+                        row: mapPkiCert(accountId, mount, key, info, cRes.flag("hasRevocation"), cRes.num("revocation"))
+                    }
+                }
+            )
+            if !bRes.flag("ok") { return bRes }
+            return Json { ok: true, status: 200, items: bRes.get("rows") }
+        }
+
+        if typeId == "vault-transit-key" {
+            mtRes := mountsOfType("transit")
+            if !mtRes.flag("ok") { return mtRes }
+            var roots: Json[] = []
+            for mJson in mtRes.rows("mounts") {
+                mount := mJson.asText()
+                roots.push(Json {
+                    mount,
+                    path: "/" + encodePath(mount) + "/keys",
+                    idPrefix: accountId + ":vault-transit-key:" + mount + idSep()
+                })
+            }
+            dl := listDeadline()
+            wRes := walkFolders(vaultList, roots, dl)
+            if !wRes.flag("ok") { return wRes }
+            bRes := readWithinBudget(
+                wRes.rows("leaves"),
+                (leaf: Json) => leaf.get("root").text("idPrefix") + leaf.text("key"),
+                dl,
+                (leaf: Json) => {
+                    mount := leaf.get("root").text("mount")
+                    key := leaf.text("key")
+                    kRes := fetchTransitKey(mount, key)
+                    if !kRes.flag("ok") {
+                        if isDetailAbsentStatus(kRes.num("status")) {
+                            return Json { ok: true, hasRow: true, row: mapTransitKey(accountId, mount, key, false, Json {}) }
+                        }
+                        return Json { ok: false, status: kRes.num("status"), error: kRes.text("error") }
+                    }
+                    return Json { ok: true, hasRow: true, row: mapTransitKey(accountId, mount, key, kRes.flag("hasKey"), kRes.get("key")) }
+                }
+            )
+            if !bRes.flag("ok") { return bRes }
+            return Json { ok: true, status: 200, items: bRes.get("rows") }
+        }
+
+        if typeId == "vault-lease" {
+            dl := listDeadline()
+            idPrefix := accountId + ":vault-lease:"
+            wRes := walkFolders(vaultList, [Json { path: "/sys/leases/lookup/", idPrefix }], dl)
+            if !wRes.flag("ok") { return wRes }
+            bRes := readWithinBudget(
+                wRes.rows("leaves"),
+                (leaf: Json) => idPrefix + leaf.text("key"),
+                dl,
+                (leaf: Json) => {
+                    key := leaf.text("key")
+                    lRes := fetchLease(key)
+                    if !lRes.flag("ok") {
+                        if isDetailAbsentStatus(lRes.num("status")) {
+                            return Json { ok: true, hasRow: true, row: mapLease(accountId, key, false, Json {}) }
+                        }
+                        return Json { ok: false, status: lRes.num("status"), error: lRes.text("error") }
+                    }
+                    return Json { ok: true, hasRow: true, row: mapLease(accountId, key, true, lRes.get("lease")) }
+                }
+            )
+            if !bRes.flag("ok") { return bRes }
+            return Json { ok: true, status: 200, items: bRes.get("rows") }
+        }
+
+        if typeId == "vault-token" {
+            dl := listDeadline()
+            idPrefix := accountId + ":vault-token:"
+            wRes := walkFolders(vaultList, [Json { path: "/auth/token/accessors", idPrefix }], dl)
+            if !wRes.flag("ok") { return wRes }
+            bRes := readWithinBudget(
+                wRes.rows("leaves"),
+                (leaf: Json) => idPrefix + leaf.text("key"),
+                dl,
+                (leaf: Json) => {
+                    key := leaf.text("key")
+                    tRes := fetchTokenByAccessor(key)
+                    if !tRes.flag("ok") {
+                        if tokenIsGone(tRes.num("status"), tRes.text("error")) {
+                            return Json { ok: true, hasRow: false, row: null }
+                        }
+                        return Json { ok: false, status: tRes.num("status"), error: tRes.text("error") }
+                    }
+                    return Json { ok: true, hasRow: true, row: mapToken(accountId, tRes.get("token")) }
+                }
+            )
+            if !bRes.flag("ok") { return bRes }
+            return Json { ok: true, status: 200, items: bRes.get("rows") }
+        }
+
+        if typeId == "vault-audit-device" {
+            res := vaultFetch("/sys/audit", Json {})
+            if !res.flag("ok") { return res }
+            all := vaultPayload(res.get("body"))
+            var out: Json[] = []
+            for p in all.keys() {
+                v := all.get(p)
+                if endsWith(p, "/") && v.kind() == "object" && v.get("type").exists() {
+                    out.push(mapAudit(accountId, p, v))
+                }
+            }
+            return Json { ok: true, status: 200, items: out }
+        }
+
+        return Json { ok: false, status: 0, error: "Vault plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "vault-cluster" {
+            return fetchCluster(accountId)
+        }
+        if typeId == "vault-mount" {
+            mRes := loadMounts(true)
+            if !mRes.flag("ok") { return mRes }
+            m := mRes.get("mounts").get(id + "/")
+            if m.kind() != "object" {
+                return Json { ok: false, status: 404, error: "Vault plugin: secrets engine \"" + id + "\" not found" }
+            }
+            return Json { ok: true, status: 200, item: mapMount(accountId, id, m) }
+        }
+        if typeId == "vault-kv-secret" {
+            sp := splitId(id)
+            if !sp.flag("ok") { return sp }
+            mRes := fetchKvMetadata(sp.text("mount"), sp.text("rest"))
+            if !mRes.flag("ok") { return mRes }
+            return Json { ok: true, status: 200, item: mapKvSecret(accountId, sp.text("mount"), sp.text("rest"), true, mRes.get("meta")) }
+        }
+        if typeId == "vault-auth-method" {
+            res := vaultFetch("/sys/auth", Json {})
+            if !res.flag("ok") { return res }
+            all := vaultPayload(res.get("body"))
+            m := all.get(id + "/")
+            if m.kind() != "object" {
+                return Json { ok: false, status: 404, error: "Vault plugin: auth method \"" + id + "\" not found" }
+            }
+            return Json { ok: true, status: 200, item: mapAuthMethod(accountId, id, m) }
+        }
+        if typeId == "vault-policy" {
+            pRes := fetchPolicyText(id)
+            if !pRes.flag("ok") { return pRes }
+            return Json { ok: true, status: 200, item: mapPolicy(accountId, id, pRes.flag("hasPolicy"), pRes.text("policy")) }
+        }
+        if typeId == "vault-pki-role" {
+            sp := splitId(id)
+            if !sp.flag("ok") { return sp }
+            rRes := vaultFetch("/" + encodePath(sp.text("mount")) + "/roles/" + pathEncode(sp.text("rest")), Json {})
+            if !rRes.flag("ok") { return rRes }
+            d := rRes.get("body").get("data")
+            return Json { ok: true, status: 200, item: mapPkiRole(accountId, sp.text("mount"), sp.text("rest"), true, d.kind() == "object" ? d : Json {}) }
+        }
+        if typeId == "vault-pki-cert" {
+            sp := splitId(id)
+            if !sp.flag("ok") { return sp }
+            cRes := fetchCert(sp.text("mount"), sp.text("rest"))
+            if !cRes.flag("ok") { return cRes }
+            pem := cRes.text("pem")
+            var item = mapPkiCert(accountId, sp.text("mount"), sp.text("rest"), parsePemCertificate(pem), cRes.flag("hasRevocation"), cRes.num("revocation"))
+            if pem != "" {
+                nextOuts := item.get("resolvedOutputs").set("certificate", jsonValue(pem))
+                item = item.set("resolvedOutputs", nextOuts)
+            }
+            return Json { ok: true, status: 200, item }
+        }
+        if typeId == "vault-transit-key" {
+            sp := splitId(id)
+            if !sp.flag("ok") { return sp }
+            kRes := fetchTransitKey(sp.text("mount"), sp.text("rest"))
+            if !kRes.flag("ok") { return kRes }
+            if !kRes.flag("hasKey") {
+                return Json { ok: false, status: 404, error: "Vault plugin: transit key \"" + id + "\" not found" }
+            }
+            return Json { ok: true, status: 200, item: mapTransitKey(accountId, sp.text("mount"), sp.text("rest"), true, kRes.get("key")) }
+        }
+        if typeId == "vault-lease" {
+            lRes := fetchLease(id)
+            if !lRes.flag("ok") { return lRes }
+            return Json { ok: true, status: 200, item: mapLease(accountId, id, true, lRes.get("lease")) }
+        }
+        if typeId == "vault-token" {
+            tRes := fetchTokenByAccessor(id)
+            if !tRes.flag("ok") { return tRes }
+            return Json { ok: true, status: 200, item: mapToken(accountId, tRes.get("token")) }
+        }
+        if typeId == "vault-audit-device" {
+            res := vaultFetch("/sys/audit", Json {})
+            if !res.flag("ok") { return res }
+            all := vaultPayload(res.get("body"))
+            a := all.get(id + "/")
+            if a.kind() != "object" {
+                return Json { ok: false, status: 404, error: "Vault plugin: audit device \"" + id + "\" not found" }
+            }
+            return Json { ok: true, status: 200, item: mapAudit(accountId, id, a) }
+        }
+        return Json { ok: false, status: 0, error: "Vault plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    listSecretVersionsInternal := (typeId: string, resourceId: string) => {
+        if typeId != "vault-kv-secret" { return Json { ok: true, versions: [] } }
+        sp := splitId(externalIdOf(resourceId))
+        if !sp.flag("ok") { return sp }
+        mRes := fetchKvMetadata(sp.text("mount"), sp.text("rest"))
+        if !mRes.flag("ok") { return mRes }
+        meta := mRes.get("meta")
+        versionsObj := meta.get("versions")
+        curVer := meta.num("current_version")
+        hasCur := meta.get("current_version").kind() == "number"
+        var out: Json[] = []
+        if versionsObj.kind() == "object" {
+            for vKey in versionsObj.keys() {
+                info := versionsObj.get(vKey)
+                var state = "enabled"
+                if info.flag("destroyed") {
+                    state = "destroyed"
+                } else if info.text("deletion_time") != "" {
+                    state = "disabled"
+                }
+                var row = Json {
+                    id: vKey,
+                    state,
+                    createdAt: info.text("created_time")
+                }
+                if state == "destroyed" && info.text("deletion_time") != "" {
+                    row = row.set("destroyedAt", jsonValue(info.text("deletion_time")))
+                }
+                vNum := parseNumber(vKey)
+                if hasCur && finite(vNum) && vNum == curVer {
+                    row = row.set("isLatest", jsonValue(true))
+                }
+                out.push(row)
+            }
+        }
+        sortedOut := sorted(out, (a: Json, b: Json) => parseNumber(b.text("id")) - parseNumber(a.text("id")))
+        return Json { ok: true, versions: sortedOut }
+    }
+
+    writePolicy := (name: string, policy: string) => {
+        if trim(policy) == "" {
+            return Json { ok: false, status: 400, error: "Vault plugin: the policy is empty" }
+        }
+        return vaultFetch("/sys/policies/acl/" + pathEncode(name), Json {
+            method: "POST",
+            hasBody: true,
+            bodyStr: Json { policy }.encode()
+        })
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listTypeInternal(typeId, accountId)
+        if res.flag("ok") { return ClientReply.Ok(res.get("items")) }
+        if res.num("status") == 403 && tokenWorks() {
+            if reportUnreadListPart(Json { idPrefixes: [""] }) {
+                return ClientReply.Ok(jsonValue([]))
+            }
+        }
+        return ClientReply.Err(res.text("error"), res.num("status"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "vault-kv-secret" && outputKey == "value" {
+            sp := splitId(externalIdOf(resourceId))
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := vaultFetch("/" + encodePath(sp.text("mount")) + "/data/" + encodePath(sp.text("rest")), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            d := res.get("body").get("data").get("data")
+            return ClientReply.Ok(jsonValue(d.present() && d.kind() != "null" ? d.encode() : "{}"))
+        }
+
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("item")
+        outs := r.get("resolvedOutputs")
+        if outs.get(outputKey).present() { return ClientReply.Ok(jsonValue(outs.text(outputKey))) }
+        f := r.get("fields")
+        if f.get(outputKey).present() { return ClientReply.Ok(jsonValue(f.text(outputKey))) }
+        return ClientReply.Err("Vault plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("listSecretVersions", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        res := listSecretVersionsInternal(typeId, resourceId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("versions"))
+    })
+
+    capabilities.put("accessSecretVersion", (args: Json[]) => {
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        versionId := args.length > 3 ? args[3].asText() : ""
+        sp := splitId(externalIdOf(resourceId))
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+        res := vaultFetch("/" + encodePath(sp.text("mount")) + "/data/" + encodePath(sp.text("rest")), Json {
+            query: Json { version: versionId }
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        d := res.get("body").get("data").get("data")
+        if !d.present() || d.kind() == "null" {
+            return ClientReply.Err("Vault plugin: this version is deleted or destroyed", 0)
+        }
+        return ClientReply.Ok(jsonValue(d.pretty()))
+    })
+
+    capabilities.put("addSecretVersion", (args: Json[]) => {
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        value := args.length > 3 ? args[3].asText() : ""
+        sp := splitId(externalIdOf(resourceId))
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+        kvRes := parseKvValue(value)
+        if !kvRes.flag("ok") { return ClientReply.Err(kvRes.text("error"), 0) }
+        res := vaultFetch("/" + encodePath(sp.text("mount")) + "/data/" + encodePath(sp.text("rest")), Json {
+            method: "POST",
+            hasBody: true,
+            bodyStr: Json { data: kvRes.get("data") }.encode()
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        d := res.get("body").get("data")
+        createdAt := d.text("created_time") != "" ? d.text("created_time") : isoFromMillis(now())
+        return ClientReply.Ok(Json {
+            id: d.text("version"),
+            state: "enabled",
+            createdAt,
+            isLatest: true
+        })
+    })
+
+    capabilities.put("modifySecretVersion", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        versionId := args.length > 3 ? args[3].asText() : ""
+        action := args.length > 4 ? args[4].asText() : ""
+        sp := splitId(externalIdOf(resourceId))
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+        verb := action == "enable" ? "undelete" : (action == "disable" ? "delete" : "destroy")
+        vNum := parseNumber(versionId)
+        res := vaultFetch("/" + encodePath(sp.text("mount")) + "/" + verb + "/" + encodePath(sp.text("rest")), Json {
+            method: action == "destroy" ? "PUT" : "POST",
+            hasBody: true,
+            bodyStr: Json { versions: [finite(vNum) ? vNum : 0] }.encode()
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        vRes := listSecretVersionsInternal(typeId, resourceId)
+        if vRes.flag("ok") {
+            for v in vRes.rows("versions") {
+                if v.text("id") == versionId { return ClientReply.Ok(v) }
+            }
+        }
+        fallbackState := action == "enable" ? "enabled" : (action == "disable" ? "disabled" : "destroyed")
+        return ClientReply.Ok(Json { id: versionId, state: fallbackState, createdAt: "" })
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+
+        if typeId != "vault-policy" || command != editPolicyCommand() {
+            return ClientReply.Err("Vault plugin: unknown command \"" + command + "\"", 0)
+        }
+        name := externalIdOf(resourceId)
+        if name == "root" {
+            return ClientReply.Err("Vault plugin: the root policy cannot be changed", 0)
+        }
+        decoded := decodePromptArgs(cmdArgs)
+        wRes := writePolicy(name, decoded.text("policy"))
+        if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+        return ClientReply.Ok(Json { ok: true })
+    })
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        if typeId != "vault-cluster" { return ClientReply.Ok(jsonValue([])) }
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        f := res.get("item").get("fields")
+        sealed := f.flag("sealed")
+        ver := f.text("version")
+        return ClientReply.Ok(jsonValue([
+            Json {
+                label: "Seal",
+                value: sealed ? "sealed" : "unsealed",
+                variant: sealed ? "status-error" : "status-healthy"
+            },
+            Json { label: "Version", value: ver != "" ? ver : "—" }
+        ]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        if typeId != "vault-cluster" { return ClientReply.Ok(jsonValue([])) }
+        nowMs := now()
+        var out: Json[] = []
+
+        hRes := vaultFetch("/sys/health", Json { acceptStatuses: healthStatuses() })
+        if hRes.flag("ok") && hRes.get("body").kind() == "object" {
+            h := hRes.get("body")
+            out.push(Json {
+                label: "Sealed",
+                unit: "bool",
+                points: [Json { timestamp: nowMs, value: h.flag("sealed") ? 1 : 0 }]
+            })
+            out.push(Json {
+                label: "Standby",
+                unit: "bool",
+                points: [Json { timestamp: nowMs, value: h.flag("standby") ? 1 : 0 }]
+            })
+            if h.get("clock_skew_ms").kind() == "number" {
+                out.push(Json {
+                    label: "Clock skew",
+                    unit: "ms",
+                    points: [Json { timestamp: nowMs, value: h.num("clock_skew_ms") }]
+                })
+            }
+        }
+
+        mRes := vaultFetch("/sys/metrics", Json {})
+        if mRes.flag("ok") && mRes.get("body").kind() == "object" {
+            wanted := [
+                Json { key: "vault.expire.num_leases", label: "Leases", unit: "count" },
+                Json { key: "vault.token.count", label: "Tokens", unit: "count" },
+                Json { key: "vault.secret.kv.count", label: "KV secrets", unit: "count" },
+                Json { key: "vault.identity.num_entities", label: "Identity entities", unit: "count" },
+                Json { key: "vault.runtime.alloc_bytes", label: "Memory allocated", unit: "bytes" },
+                Json { key: "vault.runtime.num_goroutines", label: "Goroutines", unit: "count" }
+            ]
+            var sums = Json {}
+            var seenKeys: string[] = []
+            for g in mRes.get("body").rows("Gauges") {
+                gName := g.text("Name")
+                gVal := g.get("Value")
+                if gName == "" || gVal.kind() != "number" { continue }
+                for w in wanted {
+                    wKey := w.text("key")
+                    if gName == wKey || endsWith(gName, "." + wKey) {
+                        prev := sums.get(wKey).kind() == "number" ? sums.num(wKey) : 0
+                        sums = sums.set(wKey, jsonValue(prev + gVal.asNum()))
+                        if !includes(seenKeys, wKey) { seenKeys.push(wKey) }
+                        break
+                    }
+                }
+            }
+            for sKey in seenKeys {
+                for w in wanted {
+                    if w.text("key") == sKey {
+                        out.push(Json {
+                            label: w.text("label"),
+                            unit: w.text("unit"),
+                            points: [Json { timestamp: nowMs, value: sums.num(sKey) }]
+                        })
+                        break
+                    }
+                }
+            }
+        }
+
+        nowIso := isoFromMillis(nowMs)
+        year := parseNumber(substring(nowIso, 0, 4))
+        month := parseNumber(substring(nowIso, 5, 7))
+        startIso := isoFromMillis(utcMillis(year - 1, month, 1))
+        actRes := vaultFetch("/sys/internal/counters/activity", Json {
+            query: Json { start_time: startIso, end_time: nowIso }
+        })
+        if actRes.flag("ok") && actRes.get("body").kind() == "object" {
+            rawMonths := actRes.get("body").get("data").rows("months")
+            var validMonths: Json[] = []
+            for m in rawMonths {
+                if m.text("timestamp") != "" && m.get("counts").kind() == "object" {
+                    validMonths.push(m)
+                }
+            }
+            if validMonths.length > 0 {
+                makeActivitySeries := (label: string, key: string) => {
+                    var pts: Json[] = []
+                    for m in validMonths {
+                        tMs := isoMillis(m.text("timestamp"))
+                        cnt := m.get("counts").get(key).kind() == "number" ? m.get("counts").num(key) : 0
+                        pts.push(Json { timestamp: tMs, value: cnt })
+                    }
+                    sortedPts := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+                    return Json { label, unit: "count", points: sortedPts }
+                }
+                out.push(makeActivitySeries("Monthly clients", "clients"))
+                out.push(makeActivitySeries("Entity clients", "entity_clients"))
+                out.push(makeActivitySeries("Non-entity clients", "non_entity_clients"))
+            }
+        }
+
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    verifyCredentialsFn := () => {
+        var checks: Json[] = []
+        for probe in preflightProbes() {
+            capId := probe.text("capabilityId")
+            isList := probe.flag("list")
+            res := vaultFetch(probe.text("path"), isList ? Json { query: Json { list: true } } : Json {})
+            if res.flag("ok") {
+                checks.push(Json { capabilityId: capId, status: "ok" })
+                continue
+            }
+            st := res.num("status")
+            if st == 404 && isList {
+                checks.push(Json { capabilityId: capId, status: "ok" })
+            } else if st == 403 || st == 401 {
+                checks.push(Json {
+                    capabilityId: capId,
+                    status: "missing",
+                    missingPermissions: probe.get("requiredPermissions")
+                })
+            } else {
+                checks.push(Json {
+                    capabilityId: capId,
+                    status: "unknown",
+                    message: res.text("error")
+                })
+            }
+        }
+        var result = Json { checks }
+        selfRes := vaultFetch("/auth/token/lookup-self", Json {})
+        if selfRes.flag("ok") && selfRes.get("body").kind() == "object" {
+            sd := selfRes.get("body").get("data")
+            disp := sd.text("display_name")
+            if disp != "" {
+                var pols: string[] = []
+                for p in sd.rows("policies") { pols.push(p.asText()) }
+                result = result.set("identity", jsonValue(disp + " (" + join(pols, ", ") + ")"))
+            }
+        }
+        return ClientReply.Ok(result)
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() != "null" ? parentResourceIdJson.asText() : ""
+        parentMount := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+
+        mountPicker := (mType: string, label: string) => {
+            var out: Json[] = []
+            if parentMount != "" { return out }
+            mRes := mountsOfType(mType)
+            var opts: Json[] = []
+            var first = ""
+            if mRes.flag("ok") {
+                for mJson in mRes.rows("mounts") {
+                    m := mJson.asText()
+                    if first == "" { first = m }
+                    opts.push(Json { id: m, label: m + "/" })
+                }
+            }
+            var field = Json { key: "mount", label, kind: "select", required: true, options: opts }
+            if first != "" { field = field.set("defaultValue", jsonValue(first)) }
+            out.push(field)
+            return out
+        }
+
+        if typeId == "vault-mount" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "type", label: "Engine", kind: "select", required: true, defaultValue: "kv-v2", options: secretEngines() },
+                    Json { key: "path", label: "Path", kind: "text", required: true, placeholder: "secret", description: "Where the engine is mounted, e.g. secret or pki-internal." },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+
+        if typeId == "vault-kv-secret" {
+            var fields: Json[] = []
+            for mp in mountPicker("kv-v2", "KV engine") { fields.push(mp) }
+            fields.push(Json { key: "path", label: "Path", kind: "text", required: true, placeholder: "app/database" })
+            fields.push(Json { key: "value", label: "Value", kind: "text", multiline: true, required: true, placeholder: "{\"username\": \"app\", \"password\": \"…\"}", description: "A JSON object or KEY=value lines." })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "vault-auth-method" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "type", label: "Method", kind: "select", required: true, defaultValue: "approle", options: authMethods() },
+                    Json { key: "path", label: "Path", kind: "text", required: false, placeholder: "Defaults to the method name" },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+
+        if typeId == "vault-policy" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "app-read" },
+                    Json { key: "policy", label: "Policy (HCL)", kind: "code", codeLanguage: "hcl", required: true, defaultValue: policyTemplate() }
+                ]
+            })
+        }
+
+        if typeId == "vault-pki-role" {
+            var fields: Json[] = []
+            for mp in mountPicker("pki", "PKI engine") { fields.push(mp) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "internal-services" })
+            fields.push(Json { key: "allowedDomains", label: "Allowed domains", kind: "string-list", required: false, placeholder: "example.internal" })
+            fields.push(Json {
+                key: "allowSubdomains",
+                label: "Allow subdomains",
+                kind: "select",
+                required: false,
+                defaultValue: "true",
+                options: [Json { id: "true", label: "Yes" }, Json { id: "false", label: "No" }]
+            })
+            fields.push(Json { key: "ttl", label: "TTL", kind: "text", required: false, placeholder: "72h" })
+            fields.push(Json { key: "maxTtl", label: "Max TTL", kind: "text", required: false, placeholder: "720h" })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "vault-transit-key" {
+            var fields: Json[] = []
+            for mp in mountPicker("transit", "Transit engine") { fields.push(mp) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "orders" })
+            fields.push(Json { key: "type", label: "Type", kind: "select", required: true, defaultValue: "aes256-gcm96", options: transitKeyTypes(), description: "Cannot be changed once the key exists." })
+            fields.push(Json {
+                key: "mlDsaParameterSet",
+                label: "Parameter set",
+                kind: "select",
+                required: true,
+                defaultValue: "65",
+                options: mlDsaSets(),
+                showWhen: Json { fieldKey: "type", fieldValues: ["ml-dsa", "hybrid"] }
+            })
+            fields.push(Json {
+                key: "slhDsaParameterSet",
+                label: "Parameter set",
+                kind: "select",
+                required: true,
+                defaultValue: "slh-dsa-sha2-128s",
+                options: slhDsaSets(),
+                showWhen: Json { fieldKey: "type", fieldValue: "slh-dsa" }
+            })
+            fields.push(Json {
+                key: "hybridKeyTypeEc",
+                label: "Elliptic curve algorithm",
+                kind: "select",
+                required: true,
+                defaultValue: "ecdsa-p256",
+                options: hybridEcTypes(),
+                showWhen: Json { fieldKey: "type", fieldValue: "hybrid" }
+            })
+            fields.push(Json {
+                key: "autoRotatePeriod",
+                label: "Rotate automatically every",
+                kind: "text",
+                required: false,
+                placeholder: "720h",
+                description: "A duration of at least 1h. Leave empty for no automatic rotation."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "vault-audit-device" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "file",
+                        options: [
+                            Json { id: "file", label: "File" },
+                            Json { id: "syslog", label: "Syslog" },
+                            Json { id: "socket", label: "Socket" }
+                        ]
+                    },
+                    Json { key: "path", label: "Path", kind: "text", required: false, placeholder: "Defaults to the type" },
+                    Json {
+                        key: "filePath",
+                        label: "File path",
+                        kind: "text",
+                        required: false,
+                        placeholder: "/var/log/vault/audit.log",
+                        description: "On the Vault server; use stdout to log to the server's output.",
+                        showWhen: Json { fieldKey: "type", fieldValue: "file" }
+                    },
+                    Json {
+                        key: "address",
+                        label: "Address",
+                        kind: "text",
+                        required: false,
+                        placeholder: "logs.internal:9090",
+                        showWhen: Json { fieldKey: "type", fieldValue: "socket" }
+                    },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+
+        return ClientReply.Err("Vault plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() != "null" ? parentResourceIdJson.asText() : ""
+
+        txt := (k: string) => trim(fields.text(k))
+        mount := parentResourceId != "" ? externalIdOf(parentResourceId) : trimSlash(txt("mount"))
+        makeRef := (ext: string) => accountId + ":" + typeId + ":" + ext
+
+        if typeId == "vault-mount" {
+            path := trimSlash(txt("path"))
+            if path == "" { return ClientReply.Err("Vault plugin: a mount path is required", 0) }
+            engine := txt("type") != "" ? txt("type") : "kv-v2"
+            var body = Json {
+                "type": engine == "kv-v2" ? "kv" : engine,
+                description: txt("description")
+            }
+            if engine == "kv-v2" { body = body.set("options", Json { version: "2" }) }
+            res := vaultFetch("/sys/mounts/" + encodePath(path), Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: body.encode()
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(typeId, makeRef(path), accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+        }
+
+        if typeId == "vault-kv-secret" {
+            path := trimSlash(txt("path"))
+            if mount == "" || path == "" {
+                return ClientReply.Err("Vault plugin: pick a KV engine and enter a path", 0)
+            }
+            kvRes := parseKvValue(fields.text("value"))
+            if !kvRes.flag("ok") { return ClientReply.Err(kvRes.text("error"), 0) }
+            res := vaultFetch("/" + encodePath(mount) + "/data/" + encodePath(path), Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: Json { data: kvRes.get("data") }.encode()
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(typeId, makeRef(mount + idSep() + path), accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+        }
+
+        if typeId == "vault-auth-method" {
+            aType := txt("type")
+            path := trimSlash(txt("path")) != "" ? trimSlash(txt("path")) : aType
+            res := vaultFetch("/sys/auth/" + encodePath(path), Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: Json { "type": aType, description: txt("description") }.encode()
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(typeId, makeRef(path), accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+        }
+
+        if typeId == "vault-policy" {
+            name := txt("name")
+            if name == "" { return ClientReply.Err("Vault plugin: a policy name is required", 0) }
+            pol := fields.text("policy")
+            wRes := writePolicy(name, pol)
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+            return ClientReply.Ok(mapPolicy(accountId, name, true, pol))
+        }
+
+        if typeId == "vault-pki-role" {
+            name := txt("name")
+            if mount == "" || name == "" {
+                return ClientReply.Err("Vault plugin: pick a PKI engine and enter a name", 0)
+            }
+            domains := csvList(fields.text("allowedDomains"))
+            var body = Json { allow_subdomains: parseBool(fields.text("allowSubdomains")) }
+            if domains.length > 0 { body = body.set("allowed_domains", jsonValue(domains)) }
+            if txt("ttl") != "" { body = body.set("ttl", jsonValue(txt("ttl"))) }
+            if txt("maxTtl") != "" { body = body.set("max_ttl", jsonValue(txt("maxTtl"))) }
+            res := vaultFetch("/" + encodePath(mount) + "/roles/" + pathEncode(name), Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: body.encode()
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(typeId, makeRef(mount + idSep() + name), accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+        }
+
+        if typeId == "vault-transit-key" {
+            name := txt("name")
+            if mount == "" || name == "" {
+                return ClientReply.Err("Vault plugin: pick a Transit engine and enter a name", 0)
+            }
+            kType := txt("type") != "" ? txt("type") : "aes256-gcm96"
+            var body = Json { "type": kType }
+            if kType == "ml-dsa" || kType == "hybrid" {
+                ps := txt("mlDsaParameterSet")
+                body = body.set("parameter_set", jsonValue(ps != "" ? ps : "65"))
+            }
+            if kType == "slh-dsa" {
+                ps := txt("slhDsaParameterSet")
+                body = body.set("parameter_set", jsonValue(ps != "" ? ps : "slh-dsa-sha2-128s"))
+            }
+            if kType == "hybrid" {
+                ec := txt("hybridKeyTypeEc")
+                body = body.set("hybrid_key_type_pqc", jsonValue("ml-dsa"))
+                body = body.set("hybrid_key_type_ec", jsonValue(ec != "" ? ec : "ecdsa-p256"))
+            }
+            if txt("autoRotatePeriod") != "" {
+                body = body.set("auto_rotate_period", jsonValue(txt("autoRotatePeriod")))
+            }
+            res := vaultFetch("/" + encodePath(mount) + "/keys/" + pathEncode(name), Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: body.encode()
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(typeId, makeRef(mount + idSep() + name), accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+        }
+
+        if typeId == "vault-audit-device" {
+            aType := txt("type") != "" ? txt("type") : "file"
+            path := trimSlash(txt("path")) != "" ? trimSlash(txt("path")) : aType
+            var options = Json {}
+            if aType == "file" {
+                fp := txt("filePath")
+                options = options.set("file_path", jsonValue(fp != "" ? fp : "stdout"))
+            }
+            if aType == "socket" && txt("address") != "" {
+                options = options.set("address", jsonValue(txt("address")))
+            }
+            res := vaultFetch("/sys/audit/" + encodePath(path), Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: Json { "type": aType, description: txt("description"), options }.encode()
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(typeId, makeRef(path), accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+        }
+
+        return ClientReply.Err("Vault plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+        has := (k: string) => fields.get(k).exists()
+        txt := (k: string) => trim(fields.text(k))
+
+        buildTune := () => {
+            var body = Json {}
+            if has("description") { body = body.set("description", jsonValue(txt("description"))) }
+            if has("defaultLeaseTtl") {
+                nRes := parseNumberField(fields.text("defaultLeaseTtl"), "Default TTL")
+                if !nRes.flag("ok") { return nRes }
+                body = body.set("default_lease_ttl", jsonValue(nRes.flag("hasValue") ? nRes.num("value") : 0))
+            }
+            if has("maxLeaseTtl") {
+                nRes := parseNumberField(fields.text("maxLeaseTtl"), "Max TTL")
+                if !nRes.flag("ok") { return nRes }
+                body = body.set("max_lease_ttl", jsonValue(nRes.flag("hasValue") ? nRes.num("value") : 0))
+            }
+            if has("listingVisibility") { body = body.set("listing_visibility", jsonValue(txt("listingVisibility"))) }
+            if has("tokenType") && txt("tokenType") != "" { body = body.set("token_type", jsonValue(txt("tokenType"))) }
+            return Json { ok: true, body }
+        }
+
+        if typeId == "vault-mount" {
+            tRes := buildTune()
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            res := vaultFetch("/sys/mounts/" + encodePath(id) + "/tune", Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: tRes.get("body").encode()
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(typeId, resourceId, accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+        }
+
+        if typeId == "vault-auth-method" {
+            tRes := buildTune()
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+            res := vaultFetch("/sys/auth/" + encodePath(id) + "/tune", Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: tRes.get("body").encode()
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(typeId, resourceId, accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+        }
+
+        if typeId == "vault-kv-secret" {
+            sp := splitId(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            var body = Json {}
+            if has("maxVersions") {
+                nRes := parseNumberField(fields.text("maxVersions"), "Max versions")
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+                body = body.set("max_versions", jsonValue(nRes.flag("hasValue") ? nRes.num("value") : 0))
+            }
+            if has("casRequired") { body = body.set("cas_required", jsonValue(parseBool(fields.text("casRequired")))) }
+            if has("deleteVersionAfter") {
+                dva := txt("deleteVersionAfter")
+                body = body.set("delete_version_after", jsonValue(dva != "" ? dva : "0s"))
+            }
+            if has("customMetadata") { body = body.set("custom_metadata", keyValuePairs(fields.text("customMetadata"))) }
+            res := vaultFetch("/" + encodePath(sp.text("mount")) + "/metadata/" + encodePath(sp.text("rest")), Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: body.encode()
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(typeId, resourceId, accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+        }
+
+        if typeId == "vault-pki-role" {
+            sp := splitId(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            var body = Json {}
+            flagPairs := [
+                ["allowSubdomains", "allow_subdomains"],
+                ["allowBareDomains", "allow_bare_domains"],
+                ["allowGlobDomains", "allow_glob_domains"],
+                ["allowAnyName", "allow_any_name"],
+                ["allowIpSans", "allow_ip_sans"],
+                ["allowLocalhost", "allow_localhost"],
+                ["enforceHostnames", "enforce_hostnames"],
+                ["serverFlag", "server_flag"],
+                ["clientFlag", "client_flag"]
+            ]
+            for pair in flagPairs {
+                if has(pair[0]) { body = body.set(pair[1], jsonValue(parseBool(fields.text(pair[0])))) }
+            }
+            if has("allowedDomains") { body = body.set("allowed_domains", jsonValue(csvList(fields.text("allowedDomains")))) }
+            if has("ttl") {
+                nRes := parseNumberField(fields.text("ttl"), "TTL")
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+                body = body.set("ttl", jsonValue(nRes.flag("hasValue") ? nRes.num("value") : 0))
+            }
+            if has("maxTtl") {
+                nRes := parseNumberField(fields.text("maxTtl"), "Max TTL")
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+                body = body.set("max_ttl", jsonValue(nRes.flag("hasValue") ? nRes.num("value") : 0))
+            }
+            res := vaultFetch("/" + encodePath(sp.text("mount")) + "/roles/" + pathEncode(sp.text("rest")), Json {
+                method: "PATCH",
+                hasBody: true,
+                bodyStr: body.encode(),
+                contentType: "application/merge-patch+json"
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(typeId, resourceId, accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+        }
+
+        if typeId == "vault-transit-key" {
+            sp := splitId(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            var body = Json {}
+            if has("minDecryptionVersion") {
+                nRes := parseNumberField(fields.text("minDecryptionVersion"), "Min decryption version")
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+                body = body.set("min_decryption_version", jsonValue(nRes.flag("hasValue") ? nRes.num("value") : 0))
+            }
+            if has("minEncryptionVersion") {
+                nRes := parseNumberField(fields.text("minEncryptionVersion"), "Min encryption version")
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+                body = body.set("min_encryption_version", jsonValue(nRes.flag("hasValue") ? nRes.num("value") : 0))
+            }
+            if has("deletionAllowed") { body = body.set("deletion_allowed", jsonValue(parseBool(fields.text("deletionAllowed")))) }
+            if has("autoRotatePeriod") {
+                nRes := parseNumberField(fields.text("autoRotatePeriod"), "Auto-rotate period")
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+                body = body.set("auto_rotate_period", jsonValue(nRes.flag("hasValue") ? nRes.num("value") : 0))
+            }
+            res := vaultFetch("/" + encodePath(sp.text("mount")) + "/keys/" + pathEncode(sp.text("rest")) + "/config", Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: body.encode()
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            got := getResourceInternal(typeId, resourceId, accountId)
+            return got.flag("ok") ? ClientReply.Ok(got.get("item")) : ClientReply.Err(got.text("error"), got.num("status"))
+        }
+
+        return ClientReply.Err("Vault plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "vault-mount" {
+            res := vaultFetch("/sys/mounts/" + encodePath(id), Json { method: "DELETE" })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasMountsCache = false
+            return ClientReply.Void
+        }
+        if typeId == "vault-auth-method" {
+            res := vaultFetch("/sys/auth/" + encodePath(id), Json { method: "DELETE" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "vault-kv-secret" {
+            sp := splitId(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := vaultFetch("/" + encodePath(sp.text("mount")) + "/metadata/" + encodePath(sp.text("rest")), Json { method: "DELETE" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "vault-policy" {
+            if id == "root" || id == "default" {
+                return ClientReply.Err("Vault plugin: the " + id + " policy is built in and cannot be deleted", 0)
+            }
+            res := vaultFetch("/sys/policies/acl/" + pathEncode(id), Json { method: "DELETE" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "vault-pki-role" {
+            sp := splitId(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := vaultFetch("/" + encodePath(sp.text("mount")) + "/roles/" + pathEncode(sp.text("rest")), Json { method: "DELETE" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "vault-transit-key" {
+            sp := splitId(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := vaultFetch("/" + encodePath(sp.text("mount")) + "/keys/" + pathEncode(sp.text("rest")), Json { method: "DELETE" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "vault-lease" {
+            res := vaultFetch("/sys/leases/revoke", Json {
+                method: "PUT",
+                hasBody: true,
+                bodyStr: Json { lease_id: id }.encode()
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "vault-token" {
+            res := vaultFetch("/auth/token/revoke-accessor", Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: Json { accessor: id }.encode()
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if typeId == "vault-audit-device" {
+            res := vaultFetch("/sys/audit/" + encodePath(id), Json { method: "DELETE" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        return ClientReply.Err("Vault plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+        combo := typeId + ":" + actionId
+
+        if combo == "vault-cluster:seal" {
+            res := vaultFetch("/sys/seal", Json { method: "POST" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if combo == "vault-cluster:step-down" {
+            res := vaultFetch("/sys/step-down", Json { method: "POST" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if combo == "vault-pki-cert:revoke" {
+            sp := splitId(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := vaultFetch("/" + encodePath(sp.text("mount")) + "/revoke", Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: Json { serial_number: sp.text("rest") }.encode()
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if combo == "vault-transit-key:rotate" {
+            sp := splitId(id)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := vaultFetch("/" + encodePath(sp.text("mount")) + "/keys/" + pathEncode(sp.text("rest")) + "/rotate", Json { method: "POST" })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if combo == "vault-lease:renew" {
+            res := vaultFetch("/sys/leases/renew", Json {
+                method: "PUT",
+                hasBody: true,
+                bodyStr: Json { lease_id: id }.encode()
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        if combo == "vault-token:renew" {
+            res := vaultFetch("/auth/token/renew-accessor", Json {
+                method: "POST",
+                hasBody: true,
+                bodyStr: Json { accessor: id }.encode()
+            })
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+        return ClientReply.Err("Vault plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderVaultDetail(resource, ctx.text("address"), resourceTypes)),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        verifyCredentials: () => verifyCredentialsFn(),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderSidebarItem: (resource: Json) => renderVaultSidebar(resource),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        capabilities
+    }
+}

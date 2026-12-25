@@ -1,0 +1,101 @@
+import { jsonValue } from "std/json"
+import { join, trim } from "std/str"
+import { fixed, floor } from "std/math"
+import { numberText } from "std/intl"
+import { testPattern } from "std/regex"
+import { rateNames } from "./search"
+
+export func priceLabel(value: number, currency: string, digits: number) string {
+    if testPattern("^[A-Za-z]{3}$","",currency) {
+        label := numberText(value,"en-US",currency,2,digits)
+        if label != "" { return label }
+    }
+    return fixed(value,digits) + " " + currency
+}
+
+func monthly(row: Json) string {
+    if !row.get("monthlyAmount").present() { return "" }
+    return priceLabel(row.num("monthlyAmount"),row.get("price").text("currency"),2)
+}
+
+func amount(price: Json) string {
+    value := price.num("amount")
+    digits := value == 0 ? 2 : value < 0.1 ? 4 : value < 10 ? 3 : 2
+    units := price.text("unit")
+    return priceLabel(value,price.text("currency"),digits) + (units == "hour" ? "/hr" : units == "month" ? "/mo" : "/GB-mo")
+}
+
+func rate(price: Json) string {
+    base := rateNames().text(price.text("rateType"))
+    term := price.text("term")
+    option := price.text("paymentOption")
+    return base + (term == "" ? "" : " " + term) + (option == "" ? "" : " (" + option + ")")
+}
+
+func gb(value: number) string {
+    return floor(value) == value ? "" + value : fixed(value,value < 10 ? 2 : 1)
+}
+
+func specs(data: Json) string {
+    var parts: string[] = []
+    if data.get("vcpus").present() { parts.push(data.text("vcpus") + " vCPU") }
+    if data.get("memoryGb").present() { parts.push(gb(data.num("memoryGb")) + " GB") }
+    if data.num("gpuCount") != 0 {
+        model := data.get("gpuModel").present() ? data.text("gpuModel") : "GPU"
+        parts.push(trim(data.text("gpuCount") + "× " + model))
+    }
+    if data.get("storageGb").present() { parts.push(gb(data.num("storageGb")) + " GB disk") }
+    return join(parts," · ")
+}
+
+export func product(row: Json, accounts: Json[]) Json {
+    pluginId := row.text("pluginId")
+    price := row.get("price")
+    var matches: Json[] = []
+    if row.get("estimate").present() {
+        for account in accounts {
+            if account.text("pluginId") == pluginId {
+                matches.push(Json { id: account.get("id"), name: account.get("displayName") })
+            }
+        }
+    }
+    var info: string[] = []
+    for field in ["pluginName","serviceLabel","series"] {
+        if row.text(field) != "" { info.push(row.text(field)) }
+    }
+    var other: string[] = []
+    for alt in row.rows("otherPrices") { other.push(rate(alt) + ": " + amount(alt)) }
+    comparable := row.get("comparable")
+    converted := comparable.present() && comparable.text("currency") != price.text("currency") ?
+        priceLabel(comparable.num("amount"),comparable.text("currency"),2) : ""
+    return Json {
+        pluginId, name: row.get("name"), sku: row.get("sku"), estimate: row.get("estimate"), monthly: monthly(row),
+        accounts: matches, region: row.get("regionLabel"), info: join(info," · "), specs: specs(row.get("specs")),
+        amount: amount(price), rate: rate(price), other, converted
+    }
+}
+
+func unavailable(provider: Json) string {
+    state := provider.text("state")
+    if state == "no-account" { return "Not searched: this provider's price API needs an account." }
+    if state == "no-region" { return "No region in this area." }
+    if state == "loading" { return "Still fetching; refresh in a moment." }
+    if state == "error" { return "Prices could not be read: " + provider.text("error") }
+    return "Nothing meets every spec at this rate."
+}
+
+export func catalogCompare(data: Json, accounts: Json[]) Json {
+    var rows: Json[] = []
+    for provider in data.rows("providers") {
+        var alternatives: string[] = []
+        for row in provider.rows("alternatives") { alternatives.push(row.text("name") + " " + monthly(row)) }
+        best := provider.get("best")
+        rows.push(Json {
+            name: provider.get("pluginName"), region: provider.text("regionLabel"),
+            best: best.present() ? product(best,accounts) : jsonValue(null),
+            reason: best.present() ? "" : unavailable(provider), alternatives: join(alternatives,", ")
+        })
+    }
+    warning := data.flag("mixedCurrencies") ? "Providers quote in different currencies, ordered by face value. Set a display currency in Settings to compare them." : ""
+    return Json { rows, warning }
+}

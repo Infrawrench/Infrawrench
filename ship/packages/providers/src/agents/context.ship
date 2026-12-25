@@ -1,0 +1,113 @@
+import { sql } from "std/sqlite"
+import { Operation } from "./schema"
+import { Session, askWithin, sendEvent } from "std/session"
+import { Dict, dict } from "std/collections"
+import { readJson } from "std/json"
+import { uuid } from "std/crypto"
+import { Directory } from "../metadata"
+import { HostReview } from "../ssh/trust"
+import { AgentStore, agentStore, selectRows, executeStatement } from "./store"
+
+export struct AgentContext {
+    catalog: Directory
+    store: AgentStore
+    port: Session
+    interactive: bool
+    folders: Dict<string>
+}
+
+export func agentContext(catalog: Directory, port: Session, interactive: bool) AgentContext {
+    return AgentContext { catalog,store: agentStore(catalog.path),port,interactive,folders: dict<string>() }
+}
+
+export func rows(ctx: AgentContext, step: Json) Json {
+    return selectRows(ctx.store,step)
+}
+
+export func save(ctx: AgentContext, step: Json) bool {
+    guarded := step.set("minChanges",1).set("maxChanges",1)
+    return executeStatement(ctx.store,guarded).num("changes") == 1
+}
+
+export func unavailable() Json {
+    return Json { error: "Could not open local agent data. Check Keychain access and reopen Agents." }
+}
+
+export func notify(ctx: AgentContext, status: string) {
+    if ctx.interactive { sendEvent(ctx.port,Json { status }) }
+}
+
+func ask(ctx: AgentContext, question: Json, timeout: number) string {
+    if !ctx.interactive || question.text("id") == "" { return "expired" }
+    answer := readJson(askWithin(ctx.port,Json { question },timeout))
+    if answer.text("id") != question.text("id") || answer.get("allow").kind() != "boolean" { return "expired" }
+    return answer.flag("allow") ? "allow" : "decline"
+}
+
+export func reviewKey(ctx: AgentContext) HostReview {
+    return HostReview {
+        ask: (question: Json) => ask(ctx,question,85000) == "allow" ? question.text("id") : ""
+    }
+}
+
+export func approve(ctx: AgentContext, kind: string, title: string, detail: string, allow: string, decline: string) string {
+    return ask(ctx,Json { id: uuid(),kind,title,detail,allow,decline },180000)
+}
+
+// Serialize setup, reconcile, policy updates and deletion across windows.
+// Expire abandoned operations after a host crash. Never hold an SQLite
+// transaction open while waiting for a provider or for the operator.
+export func exclusive(ctx: AgentContext, id: string, action: () => Json) Json {
+    token := uuid()
+    lock := sql`INSERT INTO ${Operation}(session_id, owner, expires) VALUES (${id}, ${token}, unixepoch()+3600)
+        ON CONFLICT(session_id) DO UPDATE SET owner=excluded.owner, expires=excluded.expires
+        WHERE expires <= unixepoch()`
+    if !save(ctx,lock) {
+        held := rows(ctx,sql`SELECT 1 FROM ${Operation} WHERE session_id=${id}`)
+        if held.list().length != 1 { return unavailable() }
+        return Json { error: "Another operation is already in progress for this session." }
+    }
+    defer save(ctx,sql`DELETE FROM ${Operation} WHERE session_id=${id} AND owner=${token}`)
+    return action()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { makeAgentFixture } from "./test_fixture"
+
+    [test]
+    func two_windows_cannot_set_up_and_delete_the_same_session_at_once() {
+        f := makeAgentFixture()
+        defer f.close()
+
+        a := f.context(true)
+        var calls = 0
+        action := () => {
+            calls = calls + 1
+            return Json { success: true }
+        }
+
+        outer := exclusive(a, "demo", () => {
+            b := f.context(true)
+            blocked := exclusive(b, "demo", action)
+            assertContains(blocked.text("error"), "in progress")
+            assertEq(calls, 0)
+            return exclusive(b, "other", action)
+        })
+        assert(outer.flag("success"))
+        assert(exclusive(a, "demo", action).flag("success"))
+        assertEq(calls, 2)
+
+        // An operation returning an error still releases its lease via defer.
+        failed := exclusive(a, "demo", () => Json { error: "provider disconnected" })
+        assertContains(failed.text("error"), "provider disconnected")
+        assert(exclusive(f.context(true), "demo", action).flag("success"))
+        assertEq(calls, 3)
+
+        // An expired lease left behind by a crashed window can be reclaimed.
+        assert(save(a, sql`INSERT INTO ${Operation}(session_id, owner, expires) VALUES ('stale', 'dead-owner', 1)`))
+        assert(exclusive(f.context(true), "stale", action).flag("success"))
+        assertEq(calls, 4)
+    }
+}

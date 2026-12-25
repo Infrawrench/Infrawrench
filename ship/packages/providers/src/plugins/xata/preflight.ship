@@ -1,0 +1,127 @@
+import { now, isoFromMillis } from "std/time"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { xataGet, xataPost, xataListOf, orgPath, projectPath, branchPath } from "./api"
+
+func keysUrl() string {
+    return "https://console.xata.io"
+}
+
+func perm(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+func probeResult(capId: string, perms: Json[], res: Json) Json {
+    if res.flag("ok") {
+        return Json { capabilityId: capId, status: "ok" }
+    }
+    status := res.num("status")
+    if status == 401 || status == 403 {
+        return Json {
+            capabilityId: capId,
+            status: "missing",
+            missingPermissions: perms,
+            helpLink: Json { label: "Xata API keys", url: keysUrl() }
+        }
+    }
+    return Json {
+        capabilityId: capId,
+        status: "unknown",
+        message: res.text("error")
+    }
+}
+
+func unknownCheck(capId: string) Json {
+    return Json {
+        capabilityId: capId,
+        status: "unknown",
+        message: "No branch to test against."
+    }
+}
+
+export func verifyXataCredentials(ctx: Json, http: HttpHostServices) Json {
+    pOrg := perm("org:read", "org:read")
+    pProj := perm("project:read", "project:read")
+    pBranch := perm("branch:read", "branch:read")
+    pCreds := perm("credentials:read", "credentials:read")
+    pMetrics := perm("metrics:read", "metrics:read and logs:read")
+    pKeys := perm("keys:read", "keys:read")
+
+    var orgId = ""
+    var targetOrg = ""
+    var targetProj = ""
+    var targetBranch = ""
+
+    var invRes = Json { ok: true }
+    orgsRes := xataGet(ctx, http, "/organizations", Json {})
+    if !orgsRes.flag("ok") {
+        invRes = orgsRes
+    } else {
+        orgsChecked := xataListOf(orgsRes.get("body"), "/organizations", "organizations")
+        if !orgsChecked.flag("ok") {
+            invRes = orgsChecked
+        } else {
+            orgs := orgsChecked.rows("items")
+            if orgs.length > 0 { orgId = orgs[0].text("id") }
+            var foundBranch = false
+            for o in orgs {
+                if foundBranch || !invRes.flag("ok") { break }
+                oid := o.text("id")
+                op := orgPath(oid)
+                if !op.flag("ok") { invRes = op; break }
+                pPath := op.text("path") + "/projects"
+                projsRes := xataGet(ctx, http, pPath, Json {})
+                if !projsRes.flag("ok") { invRes = projsRes; break }
+                projsChecked := xataListOf(projsRes.get("body"), pPath, "projects")
+                if !projsChecked.flag("ok") { invRes = projsChecked; break }
+                for p in projsChecked.rows("items") {
+                    pid := p.text("id")
+                    pp := projectPath(oid, pid)
+                    if !pp.flag("ok") { invRes = pp; break }
+                    bPath := pp.text("path") + "/branches"
+                    brRes := xataGet(ctx, http, bPath, Json {})
+                    if !brRes.flag("ok") { invRes = brRes; break }
+                    brChecked := xataListOf(brRes.get("body"), bPath, "branches")
+                    if !brChecked.flag("ok") { invRes = brChecked; break }
+                    branches := brChecked.rows("items")
+                    if branches.length > 0 {
+                        targetOrg = oid
+                        targetProj = pid
+                        targetBranch = branches[0].text("id")
+                        foundBranch = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    inventory := probeResult("inventory", [pOrg, pProj, pBranch], invRes)
+
+    var connect = unknownCheck("connect")
+    var observability = unknownCheck("observability")
+    if targetBranch != "" {
+        bp := branchPath(targetOrg, targetProj, targetBranch)
+        if bp.flag("ok") {
+            bPath := bp.text("path")
+            connect = probeResult("connect", [pCreds], xataGet(ctx, http, bPath + "/credentials", Json {}))
+            nowMs := now()
+            metricsRes := xataPost(ctx, http, bPath + "/metrics", Json {}, Json {
+                start: isoFromMillis(nowMs - 600000),
+                end: isoFromMillis(nowMs),
+                metrics: ["cpu"],
+                aggregations: ["avg"]
+            })
+            observability = probeResult("observability", [pMetrics], metricsRes)
+        }
+    }
+
+    var keys = unknownCheck("keys")
+    if orgId != "" {
+        op := orgPath(orgId)
+        if op.flag("ok") {
+            keys = probeResult("keys", [pKeys], xataGet(ctx, http, op.text("path") + "/api-keys", Json {}))
+        }
+    }
+
+    return Json { checks: [inventory, connect, observability, keys] }
+}

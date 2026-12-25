@@ -1,0 +1,65 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, startsWith } from "std/str"
+import { now, isoMillis } from "std/time"
+import { finite } from "std/math"
+import { testPattern, findMatches } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+import { tDatabase, tRegion, tKeyspace, tCollection, tTenant, tCdc } from "./constants"
+
+func statusPageUrl() string {
+    return "https://status.astra.datastax.com"
+}
+
+export func mapAstraComponent(name: string) Json {
+    n := trim(name)
+    if n == "Astra Portal" {
+        return Json { services: [n], providerWide: true }
+    }
+    if n == "Astra Serverless DB" {
+        return Json {
+            services: [n],
+            resourceTypes: [tDatabase(), tRegion(), tKeyspace(), tCollection()]
+        }
+    }
+    if n == "Astra Streaming" {
+        return Json { services: [n], resourceTypes: [tTenant(), tCdc()] }
+    }
+    if n == "Astra Classic DB" {
+        return jsonValue(null)
+    }
+    awsMatches := findMatches("^AWS\\s+([a-z]{2}-[a-z]+-\\d)$", "i", n).list()
+    if awsMatches.length > 0 && awsMatches[0].list().length > 1 {
+        return Json {
+            regions: [toLower(awsMatches[0].list()[1].asText())],
+            services: [n]
+        }
+    }
+    if testPattern("^[a-z]{2}-[a-z]+-\\d$", "", n) {
+        return Json { regions: [n], services: ["AWS " + n] }
+    }
+    if startsWith(n, "Google Cloud Platform") {
+        return Json { services: [n], resourceTypes: [tDatabase(), tRegion(), tTenant()] }
+    }
+    if testPattern("^[a-z]+[a-z0-9]*\\d?$", "", n) {
+        return Json { regions: [n], services: ["Azure " + n] }
+    }
+    return Json { services: [n] }
+}
+
+export func parseAstraStatusFeed(body: string) Json[] {
+    all := parseStatuspageIncidents(body, statusPageUrl(), mapAstraComponent)
+    cutoff := now() - 14 * 24 * 60 * 60 * 1000
+    var kept: Json[] = []
+    for item in all {
+        resolvedAt := item.text("resolvedAt")
+        if resolvedAt == "" {
+            kept.push(item)
+            continue
+        }
+        ms := isoMillis(resolvedAt)
+        if finite(ms) && ms >= cutoff {
+            kept.push(item)
+        }
+    }
+    return kept
+}

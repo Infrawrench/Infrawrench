@@ -1,0 +1,100 @@
+import { includes, dict, Dict } from "std/collections"
+import { indexBy } from "std/json"
+import { startsWith, len } from "std/str"
+import { testPattern } from "std/regex"
+import { listLocalAccounts } from "@infrawrench/ship-storage"
+import { Plugin, PluginClient, emptyPlugin } from "@infrawrench/ship-plugin-base/types"
+
+export struct Directory {
+    path: string
+    plugins: Dict<Plugin>
+    accounts: Dict<Json>
+    clients: Dict<PluginClient>
+    types: Dict<Json>
+}
+
+export func safeKey(key: string) bool {
+    return key != "" && !includes(["__proto__","constructor","prototype"],key)
+}
+
+export func directory(path: string, plugins: Dict<Plugin>) Directory {
+    accounts := dict<Json>()
+    for row in listLocalAccounts(path) {
+        pluginId := row.text("pluginId")
+        if !safeKey(pluginId) || !plugins.has(pluginId) { continue }
+        plugin := plugins.getOr(pluginId,emptyPlugin())
+        if plugin.manifest.text("id") != pluginId { continue }
+        accounts.put(row.text("id"),row.dropKey("createdAt"))
+    }
+    return Directory { path, plugins, accounts, clients: dict<PluginClient>(), types: dict<Json>() }
+}
+
+export func resourceTypes(catalog: Directory, pluginId: string) Json {
+    if !catalog.types.has(pluginId) {
+        plugin := catalog.plugins.getOr(pluginId,emptyPlugin())
+        catalog.types.put(pluginId,indexBy(plugin.resourceTypes,"id"))
+    }
+    return catalog.types.getOr(pluginId,Json {})
+}
+
+export func scopedId(account: string, kind: string, id: string) bool {
+    prefix := account + ":" + kind + ":"
+    return account != "" && kind != "" && startsWith(id,prefix) && len(id) > len(prefix) && !testPattern("[\\x00-\\x1f]","",id)
+}
+
+export func publicField(field: Json) bool {
+    return safeKey(field.text("key")) && !field.flag("sensitive") && !includes(["secret","password","association"],field.text("kind"))
+}
+
+export func publicOutput(output: Json) bool {
+    return safeKey(output.text("key")) && output.get("sensitive").kind() == "boolean" && !output.flag("sensitive") && !output.flag("hidden")
+}
+
+export func safeFields(kind: Json, values: Json) Json {
+    var result = Json {}
+    for field in kind.rows("fields") {
+        if !publicField(field) { continue }
+        key := field.text("key")
+        value := values.get(key)
+        if includes(["string","number","boolean"],value.kind()) { result = result.set(key,value) }
+    }
+    return result
+}
+
+export func safeOutputs(kind: Json, values: Json) Json {
+    var result = Json {}
+    for output in kind.rows("outputs") {
+        key := output.text("key")
+        value := values.get(key)
+        if publicOutput(output) && value.kind() == "string" { result = result.set(key,value) }
+    }
+    return result
+}
+
+func typeInfo(kind: Json) Json {
+    var outputs: Json[] = []
+    for output in kind.rows("outputs") {
+        if publicOutput(output) { outputs.push(Json { key: output.text("key"), label: output.text("label") }) }
+    }
+    return Json {
+        id: kind.text("id"), displayName: kind.text("displayName"), pluralDisplayName: kind.get("pluralDisplayName"), outputs,
+        supportsCreate: kind.flag("supportsCreate"), supportsUpdate: kind.flag("supportsUpdate"),
+        supportsDelete: kind.get("supportsDelete").kind() != "boolean" || kind.flag("supportsDelete"), storage: kind.flag("supportsStorageBrowser")
+    }
+}
+
+// Workflow declarations are metadata. Constructing them never opens a client
+// or looks up an account's credentials.
+export func workflowPlugins(catalog: Directory) Json[] {
+    groups := dict<Json[]>()
+    for account in catalog.accounts.values() { groups.append(account.text("pluginId"),account) }
+    var result: Json[] = []
+    for id in groups.keys() {
+        manifest := catalog.plugins.getOr(id,emptyPlugin()).manifest
+        kinds := resourceTypes(catalog,id)
+        var types: Json[] = []
+        for key in kinds.keys() { types.push(typeInfo(kinds.get(key))) }
+        result.push(Json { pluginId: id, displayName: manifest.text("displayName"), accounts: groups.getOr(id,[]), resourceTypes: types })
+    }
+    return result
+}

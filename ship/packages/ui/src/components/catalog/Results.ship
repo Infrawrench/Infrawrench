@@ -1,0 +1,171 @@
+import { jsonField, jsonSubArray, jsonStrings } from "std/json"
+import { openExternalUrl } from "std/app"
+import { indexed } from "../services/form"
+import { priceLink, estimateTarget } from "./model"
+
+func Estimate(row: string, choose: (data: string) => void) {
+    var shown = ""
+    accounts := jsonSubArray(row,"accounts")
+    identity := jsonField(row,"pluginId") + "/" + jsonField(row,"sku") + "/" + jsonField(row,"region")
+    if jsonField(row,"estimate") == "" { return <div /> }
+    if accounts.length == 0 {
+        return <span class="text-xs text-on-surface-faint" title="Connect an account on this provider to open its create form.">No account</span>
+    }
+    return (
+        <div class="relative" onClickOutside={() => { shown = "" }}>
+            <button class={priceLink()} onClick={() => {
+                if accounts.length == 1 { choose(estimateTarget(row,jsonField(accounts[0],"id"))) } else {
+                    shown = shown == identity ? "" : identity
+                }
+            }}>Use in estimate</button>
+            {shown == identity ? (
+                <div role="menu" class="absolute right-0 top-5 z-20 min-w-48 rounded-lg border border-border bg-surface-raised p-1 shadow-lg flex flex-col">
+                    <span class="px-2 py-1 text-[11px] text-on-surface-faint">Create through</span>
+                    {accounts.map((a) => (
+                        <button role="menuitem" class="w-full rounded px-2 py-1 text-left text-sm hover:bg-surface-overlay" onClick={() => {
+                            shown = ""
+                            choose(estimateTarget(row,jsonField(a,"id")))
+                        }}>{jsonField(a,"name")}</button>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func marker(draft: string, column: string) string {
+    return jsonField(draft,"sort") != column ? "" : jsonField(draft,"order") == "asc" ? " ↑" : " ↓"
+}
+
+func coverageTone(row: string) string {
+    level := jsonField(row,"tone")
+    return level == "error" ? "text-danger" : level == "warning" ? "text-warning" : "text-on-surface-faint"
+}
+
+func Coverage(data: string) {
+    return (
+        <div class="mb-4 flex flex-col gap-1.5 text-xs">
+            {jsonSubArray(data,"messages").map((m) => (
+                <span role={jsonField(m,"tone") == "error" ? "alert" : "status"} class={coverageTone(m) + " whitespace-normal"}>{jsonField(m,"text")}</span>
+            ))}
+            <div class="flex flex-wrap text-xs text-on-surface-faint">
+                <span class="mr-1">Sources:</span>
+                {indexed(jsonSubArray(data,"sources")).map((s) => (
+                    <div class="flex items-center">
+                        {s.index > 0 ? (<span class="mr-1">,</span>) : null}
+                        <button class="underline" onClick={() => { openExternalUrl(jsonField(s.data,"url")) }}>{jsonField(s.data,"name")}</button>
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+func Price(row: string) {
+    return (
+        <div class="w-12/100 px-3 py-2 flex flex-col items-end">
+            <span>{jsonField(row,"amount")}</span>
+            <span class="text-[11px] text-on-surface-faint">{jsonField(row,"rate")}</span>
+            {jsonStrings(jsonField(row,"other")).map((text) => (
+                <span class="mt-1 text-[11px] text-on-surface-faint whitespace-normal text-right">{text}</span>
+            ))}
+        </div>
+    )
+}
+
+func rowClass(index: number) string {
+    return "flex items-start text-sm text-on-surface " + (index > 0 ? "border-t border-border" : "")
+}
+
+export func Results(draft: string, data: string, loading: bool, sort: (key: string) => void, compare: (row: string) => void,
+    estimate: (target: string) => void, more: () => void) {
+    rows := jsonSubArray(data,"rows")
+    return (
+        <div class="flex flex-col">
+            {jsonSubArray(data,"messages").length > 0 ? (<Coverage data={data} />) : null}
+            {jsonField(data,"warning") != "" ? (<span class="mb-3 text-xs text-warning whitespace-normal">{jsonField(data,"warning")}</span>) : null}
+            <span role="status" class="mb-2 text-xs text-on-surface-faint">{loading ? "Updating…" : jsonField(data,"count")}</span>
+            {rows.length == 0 ? (
+                <span class="text-sm text-on-surface-faint">Nothing in the catalog matches these filters.</span>
+            ) : (
+                <div class="overflow-x-auto rounded-xl border border-border">
+                    <div class="min-w-[850px] flex flex-col">
+                        <div class="flex items-center text-xs font-medium text-on-surface-faint border-b border-border">
+                            <button class="w-31/100 px-4 py-2 text-left" onClick={() => { sort("name") }}>{"Instance" + marker(draft,"name")}</button>
+                            <button class="w-24/100 px-3 py-2 text-left" onClick={() => { sort("vcpus") }}>{"Specs" + marker(draft,"vcpus")}</button>
+                            <span class="w-10/100 px-3 py-2">Region</span>
+                            <span class="w-12/100 px-3 py-2 text-right">Rate</span>
+                            <button class="flex-1 px-3 py-2 text-right" onClick={() => { sort("price") }}>{"Per month" + marker(draft,"price")}</button>
+                            <div class="w-[109px]" />
+                        </div>
+                        {indexed(rows).map((entry) => (
+                            <div class={rowClass(entry.index)}>
+                                <div class="w-31/100 px-4 py-2 flex flex-col">
+                                    <span class="font-medium whitespace-normal">{jsonField(entry.data,"name")}</span>
+                                    <span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(entry.data,"info")}</span>
+                                </div>
+                                <span class="w-24/100 px-3 py-2 text-xs text-on-surface-secondary whitespace-normal">{jsonField(entry.data,"specs")}</span>
+                                <span class="w-10/100 px-3 py-2 text-xs whitespace-normal">{jsonField(entry.data,"region")}</span>
+                                <Price row={entry.data} />
+                                <div class="flex-1 px-3 py-2 flex flex-col items-end">
+                                    <span class="font-medium">{jsonField(entry.data,"monthly")}</span>
+                                    {jsonField(entry.data,"converted") != "" ? (<span class="text-[11px] text-on-surface-faint">{jsonField(entry.data,"converted")}</span>) : null}
+                                </div>
+                                <div class="w-[109px] flex flex-col items-end gap-1 px-3 py-2">
+                                    <button class={priceLink()} onClick={() => { compare(entry.data) }}>Compare</button>
+                                    <Estimate row={entry.data} choose={estimate} />
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
+            {jsonField(data,"more") == "true" ? (
+                <button class="mt-3 self-start text-sm text-accent underline" disabled={loading} onClick={more}>Show more</button>
+            ) : null}
+        </div>
+    )
+}
+
+func Best(row: string, alternatives: string, estimate: (target: string) => void) {
+    return (
+        <div class="flex flex-1 items-start">
+            <span class="w-23/100 px-3 py-2 whitespace-normal">{jsonField(row,"name")}</span>
+            <span class="w-21/100 px-3 py-2 text-xs text-on-surface-secondary whitespace-normal">{jsonField(row,"specs")}</span>
+            <span class="w-14/100 px-3 py-2 text-right font-medium">{jsonField(row,"monthly")}</span>
+            <span class="flex-1 px-3 py-2 text-xs text-on-surface-faint whitespace-normal">{alternatives}</span>
+            <div class="w-[109px] flex justify-end px-3 py-2"><Estimate row={row} choose={estimate} /></div>
+        </div>
+    )
+}
+
+export func Comparisons(data: string, loading: bool, estimate: (target: string) => void) {
+    return (
+        <div class="flex flex-col">
+            {loading ? (<span class="mb-2 text-xs text-on-surface-faint" role="status">Updating…</span>) : null}
+            {jsonField(data,"warning") != "" ? (<span class="mb-3 text-xs text-warning whitespace-normal">{jsonField(data,"warning")}</span>) : null}
+            <div class="overflow-x-auto rounded-xl border border-border">
+                <div class="min-w-[850px] flex flex-col">
+                    <div class="flex items-center text-xs font-medium text-on-surface-faint border-b border-border">
+                        <span class="w-25/100 px-4 py-2">Provider</span>
+                        <span class="w-17/100 px-3 py-2">Cheapest match</span>
+                        <span class="w-16/100 px-3 py-2">Specs</span>
+                        <span class="w-11/100 px-3 py-2 text-right">Per month</span>
+                        <span class="flex-1 px-3 py-2">Runners-up</span>
+                    </div>
+                    {indexed(jsonSubArray(data,"rows")).map((entry) => (
+                        <div class={rowClass(entry.index)}>
+                            <div class="w-25/100 px-4 py-2 flex flex-col">
+                                <span class="font-medium whitespace-normal">{jsonField(entry.data,"name")}</span>
+                                {jsonField(entry.data,"region") != "" ? (<span class="text-xs text-on-surface-faint">{jsonField(entry.data,"region")}</span>) : null}
+                            </div>
+                            {jsonField(entry.data,"best") != "" ? (
+                                <Best row={jsonField(entry.data,"best")} alternatives={jsonField(entry.data,"alternatives")} estimate={estimate} />
+                            ) : (<span class="flex-1 px-3 py-2 text-xs text-on-surface-faint whitespace-normal">{jsonField(entry.data,"reason")}</span>)}
+                        </div>
+                    ))}
+                </div>
+            </div>
+        </div>
+    )
+}

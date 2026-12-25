@@ -1,0 +1,523 @@
+import { jsonValue } from "std/json"
+import { utf8 } from "std/bytes"
+import { split } from "std/str"
+import { now, nowIso } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { ClientReply, HostServices, PluginClient } from "@infrawrench/ship-plugin-base/types"
+import { parseKubeconfig } from "./kubeconfig_policy"
+import { buildResourcePath, k8sFetch } from "./shared"
+import {
+    listClusters,
+    listNamespaces,
+    listNodes,
+    listPods,
+    listDeployments,
+    listServices,
+    listStatefulSets,
+    listDaemonSets,
+    listJobs,
+    listCronJobs,
+    listIngresses,
+    listConfigMaps,
+    listSecrets,
+    listCertificates
+} from "./resource_listers"
+import { parseNodeRates } from "./node_rates"
+import {
+    defaultNodeLabelKeys,
+    defaultPodLabelKeys,
+    defaultPvcLabelKeys,
+    discoverLabelKeys,
+    nodeAttributes,
+    parseLabelKeySetting
+} from "./cost_labels"
+import { computeClusterCost } from "./cluster_cost"
+import { buildCostIndex } from "./cost_surface"
+import { allocationToCostRows } from "./cost_data"
+import { fetchK8sQuotas } from "./quotas"
+import { buildCostMetricSeries } from "./metric_series"
+import { fetchKubernetesNetworkFlows } from "./network_flows"
+import {
+    listK8sJitScopes,
+    listK8sJitRoles,
+    resolveK8sJitPrincipal,
+    listK8sJitPrincipals,
+    grantK8sJitAccess,
+    revokeK8sJitAccess,
+    checkK8sJitAccess
+} from "./jit_access"
+import { kubeContext, lendKubeconfig } from "./ci_credential"
+import { ciPreflight, ciStart, ciStatus, ciTeardown, ciListTagged } from "./ci_executor"
+import {
+    renderClusterDetail,
+    renderNamespaceDetail,
+    renderPodDetail,
+    renderDeploymentDetail,
+    renderServiceDetail,
+    renderStatefulSetDetail,
+    renderDaemonSetDetail,
+    renderJobDetail,
+    renderCronJobDetail,
+    renderIngressDetail,
+    renderConfigMapDetail,
+    renderSecretDetail,
+    renderCertificateDetail,
+    renderGenericDetail
+} from "./detail_renderers"
+import { fetchDashboardStats } from "./dashboard_stats"
+import { renderPeerPane } from "./peer_pane"
+import { getCreateConfig, createResource } from "./create_ops"
+import {
+    getManifest,
+    applyManifest,
+    importYaml,
+    describeResource,
+    getLogs
+} from "./manifest_logs"
+
+export func listLabelKeyOptionsForKind(credentials: Json, services: HostServices, kind: string) Json {
+    kubeconfig := credentials.text("kubeconfig")
+    if kubeconfig == "" {
+        return Json { ok: false, error: "Paste the kubeconfig first." }
+    }
+    parsed := parseKubeconfig(kubeconfig)
+    if !parsed.flag("ok") { return parsed }
+    path := kind == "node" ? "/api/v1/nodes" : (kind == "pod" ? "/api/v1/pods" : "/api/v1/persistentvolumeclaims")
+    res := k8sFetch(parsed, services, path, Json {})
+    if !res.flag("ok") { return res }
+    opts := discoverLabelKeys(res.get("data").rows("items"), kind)
+    return Json { ok: true, options: opts }
+}
+
+func listResourcesInternal(
+    parsed: Json,
+    services: HostServices,
+    typeId: string,
+    accountId: string,
+    regionHint: string
+) Json {
+    if typeId == "k8s-cluster" { return listClusters(parsed, services, accountId) }
+    if typeId == "k8s-namespace" { return listNamespaces(parsed, services, accountId) }
+    if typeId == "k8s-node" { return listNodes(parsed, services, accountId) }
+    if typeId == "k8s-pod" { return listPods(parsed, services, accountId, false) }
+    if typeId == "k8s-deployment" { return listDeployments(parsed, services, accountId, false) }
+    if typeId == "k8s-service" { return listServices(parsed, services, accountId, regionHint) }
+    if typeId == "k8s-statefulset" { return listStatefulSets(parsed, services, accountId, false) }
+    if typeId == "k8s-daemonset" { return listDaemonSets(parsed, services, accountId, false) }
+    if typeId == "k8s-job" { return listJobs(parsed, services, accountId) }
+    if typeId == "k8s-cronjob" { return listCronJobs(parsed, services, accountId) }
+    if typeId == "k8s-ingress" { return listIngresses(parsed, services, accountId) }
+    if typeId == "k8s-configmap" { return listConfigMaps(parsed, services, accountId) }
+    if typeId == "k8s-secret" { return listSecrets(parsed, services, accountId) }
+    if typeId == "k8s-certificate" { return listCertificates(parsed, services, accountId) }
+    return Json { ok: false, error: "Kubernetes plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func getResourceInternal(parsed: Json, services: HostServices, typeId: string, resourceId: string, accountId: string) Json {
+    res := listResourcesInternal(parsed, services, typeId, accountId, "")
+    if !res.flag("ok") { return res }
+    for item in res.rows("items") {
+        if item.text("id") == resourceId {
+            return Json { ok: true, resource: item }
+        }
+    }
+    return Json { ok: false, error: "Kubernetes plugin: resource " + typeId + "/" + resourceId + " not found" }
+}
+
+export func createKubernetesClient(credentials: Json, services: HostServices) PluginClient | null {
+    kubeconfig := credentials.text("kubeconfig")
+    if kubeconfig == "" {
+        return null
+    }
+    parsed := parseKubeconfig(kubeconfig)
+    if !parsed.flag("ok") {
+        return null
+    }
+
+    ratesField := credentials.text("nodeHourlyRates")
+    rates := parseNodeRates(ratesField)
+    gpuMetricsSetting := credentials.text("gpuMetricsSource")
+    nodeLabelKeys := parseLabelKeySetting(credentials.text("costNodeLabelKeys"), defaultNodeLabelKeys(), "node")
+    pvcLabelKeys := parseLabelKeySetting(credentials.text("costPvcLabelKeys"), defaultPvcLabelKeys(), "pvc")
+    podLabelKeys := parseLabelKeySetting(credentials.text("costPodLabelKeys"), defaultPodLabelKeys(), "pod")
+
+    var costCacheAt = 0
+    var hasCostCache = false
+    var costCacheResult = Json {}
+    var lastCostIndex = jsonValue(null)
+
+    resolveClusterCost := () => {
+        nowMs := now()
+        if hasCostCache && nowMs - costCacheAt < 30000 {
+            return costCacheResult
+        }
+        res := computeClusterCost(parsed, services, rates, gpuMetricsSetting, nowMs)
+        if res.flag("ok") {
+            costCacheAt = nowMs
+            hasCostCache = true
+            costCacheResult = res
+        }
+        return res
+    }
+
+    resolveCostIndex := () => {
+        res := resolveClusterCost()
+        if !res.flag("ok") {
+            hasCostCache = false
+            return jsonValue(null)
+        }
+        var idx = buildCostIndex(
+            res.get("allocation"),
+            res.text("rateSource"),
+            res.get("utilization").get("status"),
+            nowIso(),
+            res.get("gpuMetrics")
+        )
+        var nodeAttrs = Json {}
+        nLabels := res.get("nodeLabels")
+        if nLabels.kind() == "object" {
+            for nName in nLabels.keys() {
+                nodeAttrs = nodeAttrs.set(nName, nodeAttributes(nLabels.get(nName)))
+            }
+        }
+        idx = idx.set("nodeAttributes", nodeAttrs)
+        lastCostIndex = idx
+        return idx
+    }
+
+    ciHomeNamespace := () => {
+        ctx := kubeContext(kubeconfig)
+        if ctx.flag("ok") && ctx.text("namespace") != "" {
+            return ctx.text("namespace")
+        }
+        return "default"
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("listLabelKeyOptions", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : "pod"
+        path := kind == "node" ? "/api/v1/nodes" : (kind == "pod" ? "/api/v1/pods" : "/api/v1/persistentvolumeclaims")
+        res := k8sFetch(parsed, services, path, Json {})
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(discoverLabelKeys(res.get("data").rows("items"), kind)))
+    })
+
+    capabilities.put("lendCiCredential", (args: Json[]) => {
+        req := args.length > 0 ? args[0] : Json {}
+        res := lendKubeconfig(kubeconfig, parsed, services, req)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("material"))
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := ciPreflight(parsed, services, ciHomeNamespace(), kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := ciStart(parsed, services, ciHomeNamespace(), spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := ciStatus(parsed, services, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := ciTeardown(parsed, services, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        var regions: string[] = []
+        if args.length > 1 {
+            for r in args[1].list() { regions.push(r.asText()) }
+        }
+        res := ciListTagged(parsed, services, ciHomeNamespace(), tagKey, regions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("fetchNetworkFlows", (args: Json[]) => {
+        rangeVal := args.length > 1 ? args[1] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        res := fetchKubernetesNetworkFlows(parsed, services, ratesField, rangeVal)
+        // Something to set up, not a failure: the caller shows where to read how.
+        if res.flag("setupError") { return ClientReply.Ok(res) }
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("listJitScopes", (_args: Json[]) => {
+        res := listK8sJitScopes(parsed, services)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("scopes"))
+    })
+
+    capabilities.put("listJitRoles", (args: Json[]) => {
+        scopeId := args.length > 0 ? args[0].asText() : ""
+        res := listK8sJitRoles(parsed, services, scopeId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("roles"))
+    })
+
+    capabilities.put("resolveJitPrincipal", (args: Json[]) => {
+        identity := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(resolveK8sJitPrincipal(identity))
+    })
+
+    capabilities.put("listJitPrincipals", (args: Json[]) => {
+        query := args.length > 0 ? args[0].asText() : ""
+        res := listK8sJitPrincipals(parsed, services, query)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("principals"))
+    })
+
+    capabilities.put("grantJitAccess", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := grantK8sJitAccess(parsed, services, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("revokeJitAccess", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := revokeK8sJitAccess(parsed, services, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("checkJitAccess", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := checkK8sJitAccess(parsed, services, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.text("presence")))
+    })
+
+    capabilities.put("listNamespacesForImport", (_args: Json[]) => {
+        res := k8sFetch(parsed, services, "/api/v1/namespaces", Json {})
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        var names: string[] = []
+        for ns in res.get("data").rows("items") {
+            names.push(ns.get("metadata").text("name"))
+        }
+        return ClientReply.Ok(jsonValue(sorted(names, (a: string, b: string) => compareText(a, b))))
+    })
+
+    capabilities.put("importSecret", (args: Json[]) => {
+        config := args.length > 1 ? args[1] : (args.length > 0 ? args[0] : Json {})
+        ns := config.text("namespace")
+        secretName := config.text("secretName")
+        dataObj := config.get("data")
+        var encoded = Json {}
+        if dataObj.kind() == "object" {
+            for k in dataObj.keys() {
+                encoded = encoded.set(k, jsonValue(utf8(dataObj.text(k)).base64()))
+            }
+        }
+        var labels = Json {}
+        labels = labels.set("app.kubernetes.io/managed-by", jsonValue("infrawrench"))
+        body := Json {
+            apiVersion: "v1",
+            kind: "Secret",
+            metadata: Json { name: secretName, namespace: ns, labels },
+            type: "Opaque",
+            data: encoded
+        }
+        res := k8sFetch(parsed, services, "/api/v1/namespaces/" + encodeUrlComponent(ns) + "/secrets", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("renderPeerPane", (args: Json[]) => {
+        context := args.length > 0 ? args[0] : Json {}
+        costs := resolveCostIndex()
+        res := renderPeerPane(context, parsed, services, costs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("schema"))
+    })
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        res := getManifest(resourceId, parsed, services)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.text("yaml")))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestText := args.length > 2 ? args[2].asText() : (args.length > 1 ? args[1].asText() : "")
+        res := applyManifest(resourceId, manifestText, parsed, services)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("importYaml", (args: Json[]) => {
+        yamlText := args.length > 1 ? args[1].asText() : (args.length > 0 ? args[0].asText() : "")
+        res := importYaml(yamlText, parsed, services)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(Json { applied: res.num("applied") })
+    })
+
+    capabilities.put("describeResource", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        res := describeResource(typeId, resourceId, parsed, services)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.text("text")))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(parsed, services, typeId, accountId, "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(parsed, services, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        renderDetail: (resource: Json) => {
+            rtId := resource.text("resourceTypeId")
+            if rtId == "k8s-cluster" { return ClientReply.Ok(renderClusterDetail(resource, lastCostIndex)) }
+            if rtId == "k8s-namespace" { return ClientReply.Ok(renderNamespaceDetail(resource, lastCostIndex)) }
+            if rtId == "k8s-pod" { return ClientReply.Ok(renderPodDetail(resource, lastCostIndex)) }
+            if rtId == "k8s-deployment" { return ClientReply.Ok(renderDeploymentDetail(resource, lastCostIndex)) }
+            if rtId == "k8s-service" { return ClientReply.Ok(renderServiceDetail(resource)) }
+            if rtId == "k8s-statefulset" { return ClientReply.Ok(renderStatefulSetDetail(resource, lastCostIndex)) }
+            if rtId == "k8s-daemonset" { return ClientReply.Ok(renderDaemonSetDetail(resource, lastCostIndex)) }
+            if rtId == "k8s-job" { return ClientReply.Ok(renderJobDetail(resource)) }
+            if rtId == "k8s-cronjob" { return ClientReply.Ok(renderCronJobDetail(resource)) }
+            if rtId == "k8s-ingress" { return ClientReply.Ok(renderIngressDetail(resource)) }
+            if rtId == "k8s-configmap" { return ClientReply.Ok(renderConfigMapDetail(resource)) }
+            if rtId == "k8s-secret" { return ClientReply.Ok(renderSecretDetail(resource)) }
+            if rtId == "k8s-certificate" { return ClientReply.Ok(renderCertificateDetail(resource)) }
+            return ClientReply.Ok(renderGenericDetail(resource))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+            if typeId == "k8s-cluster" && outputKey == "serverVersion" {
+                verRes := k8sFetch(parsed, services, "/version", Json {})
+                if verRes.flag("ok") && verRes.get("data").text("gitVersion") != "" {
+                    return ClientReply.Ok(jsonValue(verRes.get("data").text("gitVersion")))
+                }
+                return ClientReply.Ok(jsonValue("unknown"))
+            }
+            if typeId == "k8s-service" && outputKey == "serviceName" {
+                parts := split(resourceId, ":")
+                return ClientReply.Ok(jsonValue(parts.length > 0 ? parts[parts.length - 1] : ""))
+            }
+            return ClientReply.Err("Kubernetes plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            res := getCreateConfig(typeId, parentId, parsed, services)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("config"))
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            res := createResource(typeId, accountId, fields, parentId, parsed, services)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        deleteResource: (_typeId: string, resourceId: string, _accountId: string) => {
+            pathRes := buildResourcePath(resourceId)
+            if !pathRes.flag("ok") { return ClientReply.Err(pathRes.text("error"), 0) }
+            res := k8sFetch(parsed, services, pathRes.text("path"), Json { method: "DELETE" })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+        getLogs: (typeId: string, resourceId: string, _accountId: string, options: Json) => {
+            res := getLogs(typeId, resourceId, options, parsed, services)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("result"))
+        },
+        renderSidebarItem: (resource: Json) => Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "info" }
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceInternal(parsed, services, resourceTypeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            costs := resolveCostIndex()
+            stats := fetchDashboardStats(res.get("resource"), parsed, services, costs)
+            return ClientReply.Ok(jsonValue(stats))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            costs := resolveCostIndex()
+            if !costs.present() { return ClientReply.Ok(jsonValue([])) }
+            known := [
+                "k8s-cluster",
+                "k8s-namespace",
+                "k8s-pod",
+                "k8s-deployment",
+                "k8s-statefulset",
+                "k8s-daemonset"
+            ]
+            if !includes(known, resourceTypeId) {
+                return ClientReply.Ok(jsonValue(buildCostMetricSeries("k8s-cluster", Json {}, "cluster", costs, timeRange)))
+            }
+            res := getResourceInternal(parsed, services, resourceTypeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            resource := res.get("resource")
+            return ClientReply.Ok(jsonValue(buildCostMetricSeries(
+                resourceTypeId,
+                resource.get("fields"),
+                resource.text("displayName"),
+                costs,
+                timeRange
+            )))
+        },
+        fetchCostData: (opts: Json) => {
+            timeRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("dateRange").kind() == "object"
+                    ? opts.get("dateRange")
+                    : (opts.get("timeRange").kind() == "object"
+                        ? opts.get("timeRange")
+                        : (opts.get("range").kind() == "object" ? opts.get("range") : opts)))
+            res := resolveClusterCost()
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            labelCtx := Json {
+                nodeLabels: res.get("nodeLabels"),
+                claimLabels: res.get("claimLabels"),
+                podLabels: res.get("podLabels"),
+                nodeLabelKeys,
+                pvcLabelKeys,
+                podLabelKeys
+            }
+            rows := allocationToCostRows(res.get("allocation"), timeRange, labelCtx)
+            return ClientReply.Ok(jsonValue(rows))
+        },
+        fetchQuotas: (_opts: Json) => {
+            res := fetchK8sQuotas(parsed, services)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("quotas"))
+        },
+        capabilities
+    }
+}

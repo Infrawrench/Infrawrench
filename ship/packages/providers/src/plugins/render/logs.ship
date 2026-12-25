@@ -1,0 +1,99 @@
+import { jsonValue } from "std/json"
+import { join, toUpper, trimStart } from "std/str"
+import { min, max } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { includes, reversed } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { renderGet } from "./api"
+
+export func logFilters() string[] {
+    return ["All logs", "Application", "Requests", "Builds"]
+}
+
+func typeForFilter(filterVal: string) string {
+    if filterVal == "Application" { return "app" }
+    if filterVal == "Requests" { return "request" }
+    if filterVal == "Builds" { return "build" }
+    return ""
+}
+
+func labelValue(l: Json, name: string) string {
+    for x in l.rows("labels") {
+        if x.text("name") == name { return x.text("value") }
+    }
+    return ""
+}
+
+export func formatLogLine(l: Json) string {
+    level := labelValue(l, "level")
+    inst := labelValue(l, "instance")
+    var parts: string[] = []
+    if l.text("timestamp") != "" { parts.push(l.text("timestamp")) }
+    if level != "" { parts.push(toUpper(level)) }
+    if inst != "" { parts.push("[" + inst + "]") }
+    prefix := join(parts, " ")
+    return trimStart(prefix + " " + l.text("message"))
+}
+
+export func fetchRenderLogs(
+    ctx: Json,
+    httpService: HttpHostServices,
+    ownerId: string,
+    resourceId: string,
+    tailLines: number,
+    filterVal: string,
+    filters: string[]
+) Json {
+    active := filterVal != "" && includes(filters, filterVal) ? filterVal : filters[0]
+    pageMax := 100
+    maxPages := 3
+    rawTail := tailLines > 0 ? tailLines : 200
+    want := min(pageMax * maxPages, max(1, rawTail))
+    var lines: Json[] = []
+    nowMs := now()
+    var end = isoFromMillis(nowMs)
+    var start = isoFromMillis(nowMs - 7 * 24 * 3600000)
+    logType := typeForFilter(active)
+
+    var page = 0
+    for page < maxPages && lines.length < want {
+        var q = Json {
+            ownerId,
+            resource: [resourceId],
+            direction: "backward",
+            limit: min(pageMax, want - lines.length),
+            startTime: start,
+            endTime: end
+        }
+        if logType != "" { q = q.set("type", jsonValue([logType])) }
+        res := renderGet(ctx, httpService, "/logs", q)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        for l in body.rows("logs") { lines.push(l) }
+        if !body.flag("hasMore") || body.text("nextEndTime") == "" || body.text("nextStartTime") == "" {
+            break
+        }
+        start = body.text("nextStartTime")
+        end = body.text("nextEndTime")
+        page = page + 1
+    }
+
+    var sliced: Json[] = []
+    var i = 0
+    for i < lines.length && i < want {
+        sliced.push(lines[i])
+        i = i + 1
+    }
+    var text = ""
+    for l in reversed(sliced) {
+        text = text + formatLogLine(l) + "\n"
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            text,
+            containers: filters,
+            activeContainer: active
+        }
+    }
+}

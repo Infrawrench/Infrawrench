@@ -1,0 +1,170 @@
+import { jsonValue } from "std/json"
+import { trim, split, replace, join } from "std/str"
+import { finite, parseNumber } from "std/math"
+import {
+    fieldString, tfStr, tfNum, tfBool, tfRef, tfList
+} from "@infrawrench/ship-plugin-base"
+import { findSize } from "./catalog"
+import { decodeId, typeWarehouse, typeDatabase, typeSchema, typeResourceMonitor } from "./mappers"
+
+func quotedImportId(parts: string[]) string {
+    var out: string[] = []
+    for p in parts {
+        out.push("\"" + replace(p, "\"", "\"\"") + "\"")
+    }
+    return join(out, ".")
+}
+
+func numberAttr(raw: string) Json {
+    if raw == "" { return Json { ok: false } }
+    n := parseNumber(raw)
+    if !finite(n) { return Json { ok: false } }
+    return Json { ok: true, val: tfNum(n) }
+}
+
+export func mapSnowflakeTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    fName := fieldString(fields, "name")
+    name := fName != "" ? fName : resource.text("displayName")
+    comment := fieldString(fields, "comment")
+    var attributes = Json {}
+
+    if rtId == typeWarehouse() {
+        attributes = attributes.set("name", tfStr(name))
+        sizeObj := findSize(fieldString(fields, "size"))
+        if sizeObj.kind() == "object" {
+            attributes = attributes.set("warehouse_size", tfStr(sizeObj.text("sql")))
+        }
+        autoSuspRaw := fieldString(fields, "autoSuspend")
+        autoSusp := numberAttr(autoSuspRaw)
+        if autoSusp.flag("ok") && autoSuspRaw != "0" {
+            attributes = attributes.set("auto_suspend", autoSusp.get("val"))
+        }
+        autoResume := fieldString(fields, "autoResume")
+        if autoResume != "" {
+            attributes = attributes.set("auto_resume", tfStr(autoResume == "true" ? "true" : "false"))
+        }
+        minC := numberAttr(fieldString(fields, "minClusterCount"))
+        maxC := numberAttr(fieldString(fields, "maxClusterCount"))
+        if maxC.flag("ok") { attributes = attributes.set("max_cluster_count", maxC.get("val")) }
+        if minC.flag("ok") { attributes = attributes.set("min_cluster_count", minC.get("val")) }
+        monitor := fieldString(fields, "resourceMonitor")
+        if monitor != "" { attributes = attributes.set("resource_monitor", tfStr(monitor)) }
+        if comment != "" { attributes = attributes.set("comment", tfStr(comment)) }
+        return Json {
+            resource: Json {
+                "type": "snowflake_warehouse",
+                name,
+                attributes,
+                importId: quotedImportId([name])
+            }
+        }
+    }
+
+    if rtId == typeDatabase() {
+        attributes = attributes.set("name", tfStr(name))
+        attributes = attributes.set("is_transient", tfBool(fieldString(fields, "kind") == "TRANSIENT"))
+        retention := numberAttr(fieldString(fields, "retentionTime"))
+        if retention.flag("ok") {
+            attributes = attributes.set("data_retention_time_in_days", retention.get("val"))
+        }
+        if comment != "" { attributes = attributes.set("comment", tfStr(comment)) }
+        return Json {
+            resource: Json {
+                "type": "snowflake_database",
+                name,
+                attributes,
+                importId: quotedImportId([name]),
+                comments: ["Set is_transient explicitly before import to avoid a replacement plan."]
+            }
+        }
+    }
+
+    if rtId == typeSchema() {
+        extParts := decodeId(resource.text("externalId"))
+        extDb := extParts.length > 0 ? extParts[0] : ""
+        fDb := fieldString(fields, "database")
+        db := fDb != "" ? fDb : extDb
+        if db == "" { return jsonValue(null) }
+        attributes = attributes.set("database", tfStr(db))
+        attributes = attributes.set("name", tfStr(name))
+        attributes = attributes.set("with_managed_access", tfStr(fieldString(fields, "managedAccess") == "true" ? "true" : "false"))
+        attributes = attributes.set("is_transient", tfStr(fieldString(fields, "transient") == "true" ? "true" : "false"))
+        if comment != "" { attributes = attributes.set("comment", tfStr(comment)) }
+        return Json {
+            resource: Json {
+                "type": "snowflake_schema",
+                name: db + "_" + name,
+                attributes,
+                importId: quotedImportId([db, name])
+            }
+        }
+    }
+
+    if rtId == typeResourceMonitor() {
+        attributes = attributes.set("name", tfStr(name))
+        quota := numberAttr(fieldString(fields, "creditQuota"))
+        if quota.flag("ok") { attributes = attributes.set("credit_quota", quota.get("val")) }
+        freq := fieldString(fields, "frequency")
+        if freq != "" { attributes = attributes.set("frequency", tfStr(freq)) }
+        notifyRaw := fieldString(fields, "notifyAt")
+        if notifyRaw != "" {
+            var notifyVals: Json[] = []
+            for part in split(notifyRaw, ",") {
+                n := parseNumber(trim(part))
+                if finite(n) && n > 0 { notifyVals.push(tfNum(n)) }
+            }
+            if notifyVals.length > 0 {
+                attributes = attributes.set("notify_triggers", tfList(notifyVals))
+            }
+        }
+        suspend := numberAttr(fieldString(fields, "suspendAt"))
+        if suspend.flag("ok") { attributes = attributes.set("suspend_trigger", suspend.get("val")) }
+        immediate := numberAttr(fieldString(fields, "suspendImmediatelyAt"))
+        if immediate.flag("ok") { attributes = attributes.set("suspend_immediate_trigger", immediate.get("val")) }
+        return Json {
+            resource: Json {
+                "type": "snowflake_resource_monitor",
+                name,
+                attributes,
+                importId: quotedImportId([name]),
+                comments: [
+                    "start_timestamp and notify_users are not carried over; warehouse assignment lives",
+                    "on snowflake_warehouse.resource_monitor."
+                ]
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func snowflakeTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "snowflake",
+            source: "snowflakedb/snowflake",
+            version: "~> 2.0"
+        },
+        providerConfig: Json {
+            organization_name: tfRef("var.snowflake_organization_name"),
+            account_name: tfRef("var.snowflake_account_name"),
+            user: tfRef("var.snowflake_user"),
+            authenticator: tfStr("SNOWFLAKE_JWT"),
+            private_key: tfRef("var.snowflake_private_key")
+        },
+        variables: [
+            Json { name: "snowflake_organization_name", description: "Snowflake organization name" },
+            Json { name: "snowflake_account_name", description: "Snowflake account name" },
+            Json { name: "snowflake_user", description: "User the key pair belongs to" },
+            Json { name: "snowflake_private_key", description: "PEM private key", sensitive: true }
+        ],
+        supportedResourceTypeIds: [
+            typeWarehouse(),
+            typeDatabase(),
+            typeSchema(),
+            typeResourceMonitor()
+        ]
+    }
+}

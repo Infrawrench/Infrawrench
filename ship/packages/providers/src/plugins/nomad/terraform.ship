@@ -1,0 +1,181 @@
+import { jsonValue } from "std/json"
+import { len, substring, contains } from "std/str"
+import {
+    fieldString,
+    tfStr,
+    tfNum,
+    tfRef,
+    tfMap,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+import { parseMeta } from "./mappers"
+
+func ident(s: string) string {
+    var out = ""
+    n := len(s)
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ch) {
+            out = out + ch
+        } else {
+            out = out + "_"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+export func mapNomadTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if rtId == "nomad-namespace" {
+        name := fieldString(fields, "name")
+        if name == "" || name == "default" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        quota := fieldString(fields, "quota")
+        if quota != "" { attributes = attributes.set("quota", tfStr(quota)) }
+        meta := parseMeta(fieldString(fields, "meta"))
+        if meta.keys().length > 0 {
+            var metaEntries = Json {}
+            for k in meta.keys() {
+                metaEntries = metaEntries.set(k, tfStr(meta.text(k)))
+            }
+            attributes = attributes.set("meta", tfMap(metaEntries))
+        }
+        return Json {
+            resource: Json {
+                "type": "nomad_namespace",
+                name,
+                attributes,
+                importId: name
+            }
+        }
+    }
+
+    if rtId == "nomad-node-pool" {
+        name := fieldString(fields, "name")
+        if name == "" || name == "all" || name == "default" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        algo := fieldString(fields, "schedulerAlgorithm")
+        if algo != "" {
+            attributes = attributes.set("scheduler_config", tfBlock(Json {
+                scheduler_algorithm: tfStr(algo)
+            }))
+        }
+        return Json {
+            resource: Json {
+                "type": "nomad_node_pool",
+                name,
+                attributes,
+                importId: name
+            }
+        }
+    }
+
+    if rtId == "nomad-acl-policy" {
+        name := fieldString(fields, "name")
+        rules := resource.get("resolvedOutputs").text("rules")
+        if name == "" || rules == "" { return jsonValue(null) }
+        var attributes = Json {
+            name: tfStr(name),
+            rules_hcl: tfStr(rules)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        return Json {
+            resource: Json {
+                "type": "nomad_acl_policy",
+                name,
+                attributes,
+                importId: name
+            }
+        }
+    }
+
+    if rtId == "nomad-job" {
+        id := fieldString(fields, "id")
+        ns := fieldString(fields, "namespace") != "" ? fieldString(fields, "namespace") : "default"
+        if id == "" || fieldString(fields, "parentId") != "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "nomad_job",
+                name: ns + "_" + id,
+                attributes: Json {
+                    jobspec: tfRef("file(\"${path.module}/jobs/" + id + ".nomad.hcl\")")
+                },
+                importId: id + "@" + ns,
+                comments: [
+                    "Save the job's source as jobs/" + id + ".nomad.hcl (the job's Describe tab, or nomad job inspect -hcl " + id + ")."
+                ]
+            }
+        }
+    }
+
+    if rtId == "nomad-variable" {
+        path := fieldString(fields, "path")
+        ns := fieldString(fields, "namespace") != "" ? fieldString(fields, "namespace") : "default"
+        if path == "" { return jsonValue(null) }
+        variable := "nomad_variable_" + ident(ns + "_" + path)
+        return Json {
+            resource: Json {
+                "type": "nomad_variable",
+                name: ns + "_" + path,
+                attributes: Json {
+                    path: tfStr(path),
+                    namespace: tfStr(ns),
+                    items_wo: tfRef("jsonencode(var." + variable + ")"),
+                    items_wo_version: tfNum(1)
+                },
+                importId: path + "@" + ns,
+                comments: ["Bump items_wo_version whenever the items change."]
+            },
+            variables: [
+                Json {
+                    name: variable,
+                    description: "Items of Nomad variable " + path,
+                    sensitive: true
+                }
+            ]
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func nomadTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "nomad",
+            source: "hashicorp/nomad",
+            version: "~> 2.6"
+        },
+        providerConfig: Json {
+            address: tfRef("var.nomad_address"),
+            secret_id: tfRef("var.nomad_token")
+        },
+        variables: [
+            Json {
+                name: "nomad_address",
+                description: "Nomad address, e.g. https://nomad.example.com:4646"
+            },
+            Json {
+                name: "nomad_token",
+                description: "Nomad ACL token (management to manage ACLs)",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "nomad-namespace",
+            "nomad-node-pool",
+            "nomad-acl-policy",
+            "nomad-job",
+            "nomad-variable"
+        ]
+    }
+}

@@ -1,0 +1,147 @@
+import { join } from "std/str"
+import { map, filter } from "std/collections"
+import { amount, strings } from "../records"
+import { allocationInfo } from "./allocationModel"
+import { metricSummary, metricCoverage, importerSummary } from "./metricRuleModel"
+import { MetricImporter } from "./MetricImporter"
+import { MetricValues } from "./MetricValues"
+import { MetricUpload } from "./MetricUpload"
+import { AllocationEditor } from "./AllocationEditor"
+import { removeRecord } from "./feeds"
+import { AmountRow, Empty, secondary } from "./Labels"
+
+func moneyList(totals: Json) string {
+    return join(map(totals.keys(),(code: string) => amount(totals.num(code),code)),", ")
+}
+
+func TagGovernance(data: Json) {
+    compliance := data.get("compliance")
+    spend := data.get("untagged")
+    policy := compliance.get("policy").rows("requiredTags").length > 0
+    centres := data.rows("centres")
+    if !policy && centres.length == 0 {
+        return <Empty text="No tag policy or cost centres yet. An admin can require tags like owner and env under Settings → Tag Policy, and set up cost centres under Settings → Cost Centres." />
+    }
+    return (
+        <div class="flex flex-col gap-3">
+            {policy ? (
+                <div class="rounded-xl border border-border bg-surface-raised p-4 flex flex-col gap-2">
+                    <h3 class="text-sm font-medium">Untagged spend</h3>
+                    <span class="text-xs text-on-surface-faint">{"Last 30 days · requires " + join(strings(spend.rows("requiredKeys")),", ")}</span>
+                    {spend.rows("currencies").length == 0 ? <Empty text="No spend collected in this period." /> : null}
+                    {strings(spend.rows("currencies")).map((code) => (
+                        <AmountRow label={code} value={amount(spend.get("untaggedTotals").num(code),code) + " untagged"}
+                            note={"of " + amount(spend.get("totals").num(code),code)} detail="" />
+                    ))}
+                    <h3 class="text-sm font-medium">Tag compliance by account</h3>
+                    {compliance.rows("accounts").map((account) => (
+                        <AmountRow label={account.text("displayName")} detail="" note={account.text("compliant") + " of " + account.text("evaluated")}
+                            value={account.get("score").present() ? account.text("score") + "%" : "no taggable resources"} />
+                    ))}
+                </div>
+            ) : null}
+            {centres.length > 0 ? (
+                <div class="rounded-xl border border-border bg-surface-raised p-4 flex flex-col gap-2">
+                    <h3 class="text-sm font-medium">Showback by cost centre</h3>
+                    {centres.map((centre) => (
+                        <AmountRow label={(centre.num("depth") > 0 ? "↳ " : "") + centre.text("name")} detail=""
+                            value={moneyList(centre.get(centre.get("subtreeTotals").present() ? "subtreeTotals" : "totals"))}
+                            note={centre.text("costCentreId") != "" && filter(centres,(entry: Json) => entry.text("parentId") == centre.text("costCentreId")).length > 0 ?
+                                "own " + moneyList(centre.get("totals")) : ""} />
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func Allocation(org: string, token: string, topic: string, data: Json, save: (job: Json) => void) {
+    var editing = false
+    var item = Json {}
+    var detail = ""
+    if topic == "tags" { return <TagGovernance data={data} /> }
+    info := allocationInfo(topic)
+    if detail == "importer" { return <MetricImporter org={org} token={token} metric={item} save={save} close={() => { detail = "" }} /> }
+    if detail == "values" { return <MetricValues org={org} token={token} metric={item} save={save} close={() => { detail = "" }} /> }
+    if detail == "csv" { return <MetricUpload metric={item} forecast={false} save={save} cancel={() => { detail = "" }} /> }
+    if editing { return <AllocationEditor org={org} token={token} topic={topic} item={item} save={save} cancel={() => { editing = false }} /> }
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex gap-3 items-center justify-between">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <h2 class="text-sm font-semibold text-on-surface">{topic == "metrics" ? "Unit costs" : topic == "filters" ? "Saved filters" : "Scenario models"}</h2>
+                    <p class="mt-0.5 text-xs text-on-surface-faint whitespace-normal">{info.text("summary")}</p>
+                </div>
+                <button class={secondary()} onClick={() => { editing = true; item = Json {} }}>{info.text("create")}</button>
+            </div>
+            {data.rows("items").length == 0 ? topic == "metrics" ? (
+                <p class="text-sm text-on-surface-faint whitespace-normal">
+                    {"No business metrics yet. Add one, then import daily values from a connected account, a CSV, a workflow with "}
+                    <code class="text-on-surface-secondary">infra.businessMetrics.write</code>{", over the API, or by hand."}
+                </p>
+            ) : <Empty text={info.text("empty")} /> : null}
+            {data.rows("items").map((entry) => (
+                <div class="flex rounded-xl p-3 border border-border gap-3 items-center text-xs">
+                    <div class="flex flex-col flex-1 min-w-0 gap-1">
+                        <span class="text-sm font-medium">{entry.text("name")}</span>
+                        <span class="text-on-surface-faint">{topic == "filters" ? "" + entry.rows("filters").length + " filters" :
+                            topic == "metrics" ? metricSummary(entry) : "" + entry.rows("adjustments").length + " adjustments · " + entry.text("currency")}</span>
+                        {topic == "metrics" ? <span class="text-on-surface-faint whitespace-normal">{metricCoverage(entry)}</span> : null}
+                        {topic == "metrics" && entry.get("importer").present() ? (
+                            <span class={entry.get("importer").text("lastStatus") == "error" ? "text-danger whitespace-normal" : "text-on-surface-faint whitespace-normal"}>
+                                {importerSummary(entry.get("importer"))}
+                            </span>
+                        ) : null}
+                        {entry.text("description") != "" ? <span class="whitespace-normal">{entry.text("description")}</span> : null}
+                    </div>
+                    {topic == "metrics" ? (
+                        <div class="flex gap-3 items-center">
+                            <button class="underline" onClick={() => { item = entry; detail = "values" }}>Values</button>
+                            <button class="underline" onClick={() => { item = entry; detail = "importer" }}>
+                                {entry.get("importer").present() ? "Importer" : "Import…"}
+                            </button>
+                            <button class="underline" onClick={() => { item = entry; detail = "csv" }}>Upload CSV</button>
+                        </div>
+                    ) : null}
+                    <button class="underline" onClick={() => { item = entry; editing = true }}>Edit</button>
+                    <button class="underline hover:text-danger" onClick={() => {
+                        save(removeRecord(info.text("root"),entry,"Delete the " + info.text("noun") + " “" + entry.text("name") + "”?"))
+                    }}>Delete</button>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertContains, renderHtml } from "std/testing"
+
+    [test]
+    func allocation_exposes_section_controls_alongside_meaningful_empty_states() {
+        empty := Json { items: [] }
+        noop := (_job: Json) => {}
+
+        metricsHtml := renderHtml(Allocation("", "", "metrics", empty, noop))
+        assertContains(metricsHtml, "New metric")
+        assertContains(metricsHtml, "No business metrics yet")
+        assertContains(metricsHtml, ">infra.businessMetrics.write</code>")
+
+        filtersHtml := renderHtml(Allocation("", "", "filters", empty, noop))
+        assertContains(filtersHtml, "New filter")
+        assertContains(filtersHtml, "No saved filters yet")
+
+        scenariosHtml := renderHtml(Allocation("", "", "scenarios", empty, noop))
+        assertContains(scenariosHtml, "New scenario")
+        assertContains(scenariosHtml, "No scenario models yet")
+    }
+
+    [test]
+    func business_metrics_expose_value_management_actions() {
+        metric := Json { id: "org/metric", name: "Active users", key: "active", unit: "user" }
+        html := renderHtml(Allocation("", "", "metrics", Json { items: [metric] }, (_job: Json) => {}))
+        for label in ["Active users", "Values", "Import…", "Upload CSV", "Edit", "Delete"] {
+            assertContains(html, label)
+        }
+    }
+}

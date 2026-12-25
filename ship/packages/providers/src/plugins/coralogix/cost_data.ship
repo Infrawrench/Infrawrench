@@ -1,0 +1,136 @@
+import { jsonValue } from "std/json"
+import { trim, stripPrefix, replace, substring, len } from "std/str"
+import { min, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { isPermissionError } from "./api"
+import { pillarLabel, priorityLabel, fetchUsageCells } from "./usage"
+
+const DAY_MS = 86400000
+
+export func defaultUnitPriceUsd() number {
+    return 1.5
+}
+
+export func chunkDays() number {
+    return 31
+}
+
+export func parseUnitPrice(raw: string) Json {
+    value := replace(stripPrefix(trim(raw), "$"), ",", ".")
+    if value == "" {
+        return Json { ok: true, price: defaultUnitPriceUsd() }
+    }
+    n := parseNumber(value)
+    if !finite(n) || n <= 0 {
+        return Json {
+            ok: false,
+            isSetupError: true,
+            error: "The account's price per unit (\"" + raw + "\") is not a positive number. Edit the account and enter your plan's price per Coralogix unit in US dollars, or clear the field to use the published $1.50."
+        }
+    }
+    return Json { ok: true, price: n }
+}
+
+func utcDate(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+}
+
+export func chunkRange(dateRange: Json, days: number) Json[] {
+    step := days > 0 ? days : chunkDays()
+    var out: Json[] = []
+    var start = isoMillis(dateRange.text("fromDate") + "T00:00:00Z")
+    end := isoMillis(dateRange.text("toDate") + "T00:00:00Z")
+    if !finite(start) || !finite(end) { return out }
+    for start <= end {
+        chunkEnd := min(end, start + (step - 1) * DAY_MS)
+        out.push(Json {
+            fromDate: utcDate(start),
+            toDate: utcDate(chunkEnd)
+        })
+        start = chunkEnd + DAY_MS
+    }
+    return out
+}
+
+export func cellsToCostRows(cells: Json[], unitPrice: number, regionId: string) Json[] {
+    var rowMap = Json {}
+    var keyOrder: string[] = []
+    for c in cells {
+        units := c.num("units")
+        if !(units > 0) { continue }
+        prioKey := c.text("priority")
+        priority := prioKey != "" ? priorityLabel(prioKey) : ""
+        pillar := c.text("pillar")
+        date := c.text("date")
+        key := date + "|" + pillar + "|" + priority
+        existing := rowMap.get(key)
+        if existing.kind() == "object" {
+            nextAmount := existing.num("amount") + units * unitPrice
+            nextUsage := existing.num("usageAmount") + units
+            rowMap = rowMap.set(key, existing.set("amount", jsonValue(nextAmount)).set("usageAmount", jsonValue(nextUsage)))
+            continue
+        }
+        var tags = Json { pillar }
+        if priority != "" {
+            tags = tags.set("priority", jsonValue(priority))
+        }
+        row := Json {
+            date,
+            service: pillarLabel(pillar),
+            region: regionId,
+            tags,
+            currency: "USD",
+            amount: units * unitPrice,
+            usageAmount: units,
+            usageUnit: "units"
+        }
+        rowMap = rowMap.set(key, row)
+        keyOrder.push(key)
+    }
+    var out: Json[] = []
+    for k in keyOrder {
+        out.push(rowMap.get(k))
+    }
+    return out
+}
+
+export func fetchCoralogixCostData(ctx: Json, httpService: HttpHostServices, dateRange: Json, unitPrice: number) Json {
+    var cells: Json[] = []
+    chunks := chunkRange(dateRange, chunkDays())
+    cutoff := utcDate(now() - chunkDays() * DAY_MS)
+    var i = 0
+    for i < chunks.length {
+        chunk := chunks[i]
+        res := fetchUsageCells(ctx, httpService, chunk)
+        if res.flag("ok") {
+            for c in res.rows("cells") { cells.push(c) }
+            i = i + 1
+            continue
+        }
+        if isPermissionError(res) {
+            return Json {
+                ok: false,
+                isSetupError: true,
+                rows: [],
+                error: "Coralogix refused the data usage request. Give the API key the DataUsage preset (the data-usage:Read permission) in Settings, API Keys."
+            }
+        }
+        old := chunk.text("toDate") < cutoff
+        if res.num("status") == 400 && (old || i < chunks.length - 1) {
+            i = i + 1
+            continue
+        }
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            rows: [],
+            error: res.text("error")
+        }
+    }
+    return Json {
+        ok: true,
+        rows: cellsToCostRows(cells, unitPrice, ctx.get("region").text("id"))
+    }
+}

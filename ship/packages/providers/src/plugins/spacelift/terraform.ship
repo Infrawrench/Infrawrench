@@ -1,0 +1,243 @@
+import { jsonValue } from "std/json"
+import { toLower } from "std/str"
+import {
+    fieldBool,
+    fieldString,
+    sanitizeTerraformName,
+    tfStr,
+    tfBool,
+    tfRef,
+    tfList
+} from "@infrawrench/ship-plugin-base"
+import { labelList } from "./mappers"
+
+func setOptStr(attrs: Json, key: string, value: string) Json {
+    return value != "" ? attrs.set(key, tfStr(value)) : attrs
+}
+
+func setLabelsAttr(attrs: Json, fields: Json) Json {
+    labels := labelList(fieldString(fields, "labels"))
+    if labels.length == 0 { return attrs }
+    var items: Json[] = []
+    for x in labels {
+        items.push(tfStr(x))
+    }
+    return attrs.set("labels", tfList(items))
+}
+
+func mapStackResource(r: Json) Json {
+    fields := r.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : r.text("displayName")
+    repository := fieldString(fields, "repository")
+    branch := fieldString(fields, "branch")
+    if name == "" || repository == "" || branch == "" { return jsonValue(null) }
+
+    var attrs = Json {
+        name: tfStr(name),
+        repository: tfStr(repository),
+        branch: tfStr(branch)
+    }
+    attrs = setOptStr(attrs, "space_id", fieldString(fields, "space"))
+    attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+    attrs = setOptStr(attrs, "project_root", fieldString(fields, "projectRoot"))
+    attrs = setOptStr(attrs, "runner_image", fieldString(fields, "runnerImage"))
+    attrs = setOptStr(attrs, "worker_pool_id", fieldString(fields, "workerPoolId"))
+
+    if fields.get("autodeploy").exists() {
+        attrs = attrs.set("autodeploy", tfBool(fieldBool(fields, "autodeploy")))
+    }
+    if fields.get("autoretry").exists() {
+        attrs = attrs.set("autoretry", tfBool(fieldBool(fields, "autoretry")))
+    }
+    if fields.get("protectFromDeletion").exists() {
+        attrs = attrs.set("protect_from_deletion", tfBool(fieldBool(fields, "protectFromDeletion")))
+    }
+    if fields.get("managesState").exists() {
+        attrs = attrs.set("manage_state", tfBool(fieldBool(fields, "managesState")))
+    }
+
+    vendor := fieldString(fields, "vendor")
+    version := fieldString(fields, "toolVersion")
+    var comments: string[] = []
+    if vendor == "Terraform" || vendor == "OpenTofu" {
+        if version != "" {
+            attrs = attrs.set("terraform_version", tfStr(version))
+        }
+        attrs = attrs.set("terraform_workflow_tool", tfStr(vendor == "OpenTofu" ? "OPEN_TOFU" : "TERRAFORM_FOSS"))
+    } else if vendor != "" {
+        comments.push("This is a " + vendor + " stack: add its " + toLower(vendor) + " block by hand.")
+    }
+
+    attrs = setLabelsAttr(attrs, fields)
+    var res = Json {
+        "type": "spacelift_stack",
+        name,
+        attributes: attrs,
+        importId: r.text("externalId")
+    }
+    if comments.length > 0 {
+        res = res.set("comments", jsonValue(comments))
+    }
+    return Json { resource: res }
+}
+
+export func spaceliftTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "spacelift",
+            source: "spacelift-io/spacelift",
+            version: "~> 1.55"
+        },
+        providerConfig: Json {
+            api_key_endpoint: tfRef("var.spacelift_api_key_endpoint"),
+            api_key_id: tfRef("var.spacelift_api_key_id"),
+            api_key_secret: tfRef("var.spacelift_api_key_secret")
+        },
+        variables: [
+            Json {
+                name: "spacelift_api_key_endpoint",
+                description: "Spacelift account URL, e.g. https://acme.app.spacelift.io"
+            },
+            Json {
+                name: "spacelift_api_key_id",
+                description: "Spacelift API key ID"
+            },
+            Json {
+                name: "spacelift_api_key_secret",
+                description: "Spacelift API key secret",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: ["stack", "space", "context", "context-variable", "policy", "module"]
+    }
+}
+
+export func mapSpaceliftTerraformResource(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : r.text("displayName")
+
+    if typeId == "stack" {
+        return mapStackResource(r)
+    }
+
+    if typeId == "space" {
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name) }
+        attrs = setOptStr(attrs, "parent_space_id", fieldString(fields, "parentSpace"))
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        if fields.get("inheritEntities").exists() {
+            attrs = attrs.set("inherit_entities", tfBool(fieldBool(fields, "inheritEntities")))
+        }
+        attrs = setLabelsAttr(attrs, fields)
+        return Json {
+            resource: Json {
+                "type": "spacelift_space",
+                name,
+                attributes: attrs,
+                importId: r.text("externalId")
+            }
+        }
+    }
+
+    if typeId == "context" {
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name) }
+        attrs = setOptStr(attrs, "space_id", fieldString(fields, "space"))
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        attrs = setLabelsAttr(attrs, fields)
+        return Json {
+            resource: Json {
+                "type": "spacelift_context",
+                name,
+                attributes: attrs,
+                importId: r.text("externalId")
+            }
+        }
+    }
+
+    if typeId == "context-variable" {
+        contextId := fieldString(fields, "contextId")
+        if name == "" || contextId == "" || fieldString(fields, "type") == "file" {
+            return jsonValue(null)
+        }
+        var attrs = Json {
+            context_id: tfStr(contextId),
+            name: tfStr(name)
+        }
+        secret := fieldBool(fields, "writeOnly")
+        var variables: Json[] = []
+        if secret {
+            varName := "spacelift_" + toLower(sanitizeTerraformName(contextId + "_" + name))
+            attrs = attrs.set("value", tfRef("var." + varName))
+            variables.push(Json {
+                name: varName,
+                description: "Value of " + name + " in context " + contextId,
+                sensitive: true
+            })
+        } else {
+            attrs = attrs.set("value", tfStr(fieldString(fields, "value")))
+        }
+        attrs = attrs.set("write_only", tfBool(secret))
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        var out = Json {
+            resource: Json {
+                "type": "spacelift_environment_variable",
+                name: contextId + "_" + name,
+                attributes: attrs,
+                importId: "context/" + contextId + "/" + name
+            }
+        }
+        if variables.length > 0 {
+            out = out.set("variables", jsonValue(variables))
+        }
+        return out
+    }
+
+    if typeId == "policy" {
+        body := fieldString(fields, "body")
+        pType := fieldString(fields, "type")
+        if name == "" || body == "" || pType == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            "type": tfStr(pType),
+            body: tfStr(body)
+        }
+        attrs = setOptStr(attrs, "space_id", fieldString(fields, "space"))
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        attrs = setLabelsAttr(attrs, fields)
+        return Json {
+            resource: Json {
+                "type": "spacelift_policy",
+                name,
+                attributes: attrs,
+                importId: r.text("externalId")
+            }
+        }
+    }
+
+    if typeId == "module" {
+        repository := fieldString(fields, "repository")
+        branch := fieldString(fields, "branch")
+        if repository == "" || branch == "" { return jsonValue(null) }
+        var attrs = Json {
+            repository: tfStr(repository),
+            branch: tfStr(branch)
+        }
+        attrs = setOptStr(attrs, "name", fieldString(fields, "name"))
+        attrs = setOptStr(attrs, "terraform_provider", fieldString(fields, "terraformProvider"))
+        attrs = setOptStr(attrs, "space_id", fieldString(fields, "space"))
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        attrs = setLabelsAttr(attrs, fields)
+        return Json {
+            resource: Json {
+                "type": "spacelift_module",
+                name: name != "" ? name : repository,
+                attributes: attrs,
+                importId: r.text("externalId")
+            }
+        }
+    }
+
+    return jsonValue(null)
+}

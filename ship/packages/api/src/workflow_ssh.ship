@@ -1,0 +1,274 @@
+import { Bytes, concatBytes, fromBase64 } from "std/bytes"
+import { buildAad, decrypt, uuid } from "std/crypto"
+import { Dict, dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { dialTcp } from "std/net"
+import { SshClient, sshStart } from "std/ssh"
+import { contains } from "std/str"
+import { Oneshot, awaitOneshotTimeout, oneshot } from "std/sync"
+import { now, sleep } from "std/time"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+import { Files, listFolder, makeFolder, readFile, removePath, saveFile, withFiles } from "./files"
+import { findRow } from "./found"
+import { withAccount } from "./provider_call"
+import { Target, connectHost } from "./remote"
+import { Answer, Stopper, answered, refusedAnswer } from "./sandbox"
+import { ApiServices } from "./types"
+
+// SSH and files for workflow code. Nobody is there to accept a host's key, so
+// the first one seen is kept and the host is held to it from then on.
+
+const DAY_MS = 86400000
+const PROBE_MS = 180000
+const BETWEEN_MS = 4000
+
+struct Stream {
+    client: SshClient
+    out: Bytes[]
+    problems: Bytes[]
+    over: bool
+    code: number
+    news: Oneshot
+}
+
+export struct Streams {
+    open: Dict<Stream | null>
+}
+
+export func newStreams() Streams { return Streams { open: dict<Stream | null>() } }
+
+export func closeStreams(streams: Streams) void {
+    for id in streams.open.keys() { closeStream(streams, id) }
+}
+
+func closeStream(streams: Streams, id: string) void {
+    match streams.open.getOr(id, null) {
+        one: Stream => {
+            streams.open.remove(id)
+            one.client.end()
+        },
+        _ => {},
+    }
+}
+
+struct Place {
+    target: Target
+    problem: string
+}
+
+func nowhere(problem: string) Place { return Place { target: Target { host: "", port: 22, user: "", privateKey: "" }, problem } }
+
+func privateKeyOf(services: ApiServices, orgId: string, named: string) Answer {
+    found := findRow(services.db, "SELECT id, encrypted_private_key AS sealed, private_key_iv AS iv FROM ssh_keys WHERE organization_id = $1 AND (id = $2 OR name = $3) LIMIT 1", [jsonValue(orgId), jsonValue(named), jsonValue(named)])
+    if found.problem != "" { return refusedAnswer("The SSH key could not be read.") }
+    if !found.row.present() { return refusedAnswer("SSH key \"" + named + "\" not found in this organization.") }
+    if found.row.text("sealed") == "" || found.row.text("iv") == "" { return refusedAnswer("SSH key \"" + named + "\" has no private key data (imported public-only keys cannot authenticate).") }
+    return match decrypt(found.row.text("sealed"), found.row.text("iv"), services.encryptionKey, buildAad("sshKey", found.row.text("id"), "privateKey")) {
+        ok(text) => answered(jsonValue(text)),
+        err(_) => refusedAnswer("SSH key \"" + named + "\" could not be decrypted."),
+    }
+}
+
+func hostShown(client: PluginClient, key: string, wanted: Json) string {
+    reply := client.getResource(wanted.text("typeId"), wanted.text("resourceId"), wanted.text("accountId"))
+    if !replyOk(reply) { return "" }
+    one := replyJson(reply)
+    return one.get("resolvedOutputs").text(key) != "" ? one.get("resolvedOutputs").text(key) : one.get("fields").text(key)
+}
+
+// Where a resource is, and with `login` also how to get in.
+func placeOf(services: ApiServices, orgId: string, wanted: Json, login: bool) Place {
+    var place = nowhere("")
+    reply := withAccount(services, orgId, wanted.text("accountId"), (plugin: Plugin, client: PluginClient) => {
+        if client.getSshConfig != null {
+            own := client.getSshConfig()
+            if replyOk(own) && replyJson(own).text("host") != "" {
+                config := replyJson(own)
+                place = Place { target: Target { host: config.text("host"), port: config.num("port") > 0 ? config.num("port") : 22, user: wanted.text("username") != "" ? wanted.text("username") : config.text("username"), privateKey: config.text("privateKey") }, problem: "" }
+                return ClientReply.Void
+            }
+        }
+        var end = Json {}
+        for kind in plugin.resourceTypes { if kind.text("id") == wanted.text("typeId") { end = kind.get("sshEndpoint") } }
+        if !end.present() {
+            place = nowhere("Resource type \"" + wanted.text("typeId") + "\" does not expose an SSH endpoint, and its plugin has no native SSH support.")
+            return ClientReply.Void
+        }
+        if login && wanted.text("sshKeyId") == "" {
+            place = nowhere("ssh() needs an org SSH key to authenticate. Pass { sshKey: \"<key id or name>\" }.")
+            return ClientReply.Void
+        }
+        host := hostShown(client, end.text("hostOutputKey"), wanted)
+        if host == "" {
+            place = nowhere("Could not resolve the SSH host (output \"" + end.text("hostOutputKey") + "\") for this resource. Is it running yet?")
+            return ClientReply.Void
+        }
+        user := wanted.text("username") != "" ? wanted.text("username") : (end.text("defaultUsername") != "" ? end.text("defaultUsername") : "root")
+        key := login ? privateKeyOf(services, orgId, wanted.text("sshKeyId")) : answered(jsonValue(""))
+        place = Place { target: Target { host, port: 22, user, privateKey: key.value.asText() }, problem: key.problem }
+        return ClientReply.Void
+    })
+    if replyOk(reply) { return place }
+    return nowhere(contains(replyError(reply), "The account this belongs to") ? "Account " + wanted.text("accountId") + " not found in this organization." : replyError(reply))
+}
+
+func why(target: Target, problem: string, trust: Json) string {
+    if !trust.present() { return contains(problem, "SSH error") ? problem : "SSH error: " + problem }
+    return "SSH host key for " + target.host + ":" + target.port + " changed (stored=" + trust.text("storedFingerprint") + ", presented=" + trust.text("presentedFingerprint") + "). Re-pin it from SSH settings before connecting from a workflow."
+}
+
+struct Opened {
+    clients: SshClient[]
+    problem: string
+}
+
+func open(services: ApiServices, orgId: string, wanted: Json) Opened {
+    var none: SshClient[] = []
+    place := placeOf(services, orgId, wanted, true)
+    if place.problem != "" { return Opened { clients: none, problem: place.problem } }
+    dial := dialAddress("SSH host", place.target.host)
+    if dial.problem != "" { return Opened { clients: none, problem: dial.problem } }
+    connected := connectHost(services, orgId, wanted.flag("skipHostKeyCheck") ? "any" : "first use", none, dial.address, place.target, Json {}, () => {})
+    if connected.problem != "" { return Opened { clients: none, problem: why(place.target, connected.problem, connected.trust) } }
+    return Opened { clients: [connected.client], problem: "" }
+}
+
+func begin(services: ApiServices, orgId: string, wanted: Json, streams: Streams) Answer {
+    opened := open(services, orgId, wanted)
+    if opened.problem != "" { return refusedAnswer(opened.problem) }
+    client := opened.clients[0]
+    stream := Stream { client, out: [], problems: [], over: false, code: 0, news: oneshot() }
+    heard := (data: Bytes, isError: bool) => {
+        if isError { stream.problems.push(data) } else { stream.out.push(data) }
+        stream.news.resolve(jsonValue(true))
+    }
+    left := (code: number) => {
+        stream.over = true
+        stream.code = code < 0 ? 0 : code
+        stream.news.resolve(jsonValue(true))
+        client.end()
+    }
+    if !sshStart(client, wanted.text("command"), heard, left) {
+        client.end()
+        return refusedAnswer("SSH error: the command could not be started")
+    }
+    id := uuid()
+    streams.open.put(id, stream)
+    return answered(Json { streamId: id })
+}
+
+func next(streams: Streams, id: string, limitMs: number) Answer {
+    return match streams.open.getOr(id, null) {
+        one: Stream => take(streams, id, one, limitMs),
+        _ => answered(Json { done: true }),
+    }
+}
+
+func take(streams: Streams, id: string, one: Stream, limitMs: number) Answer {
+    if one.out.length == 0 && one.problems.length == 0 && !one.over { _news := awaitOneshotTimeout(one.news, limitMs) }
+    one.news = oneshot()
+    if one.out.length > 0 || one.problems.length > 0 {
+        var chunk = Json { done: false }
+        if one.out.length > 0 { chunk = chunk.set("stdoutBase64", jsonValue(concatBytes(one.out).base64())) }
+        if one.problems.length > 0 { chunk = chunk.set("stderrBase64", jsonValue(concatBytes(one.problems).base64())) }
+        one.out = []
+        one.problems = []
+        return answered(chunk)
+    }
+    if one.over {
+        streams.open.remove(id)
+        return answered(Json { done: true, code: one.code })
+    }
+    return refusedAnswer("timeout")
+}
+
+func exec(services: ApiServices, orgId: string, wanted: Json, streams: Streams) Answer {
+    started := now()
+    begun := begin(services, orgId, wanted, streams)
+    if begun.problem != "" { return begun }
+    id := begun.value.text("streamId")
+    limit := wanted.num("timeoutMs") > 0 ? wanted.num("timeoutMs") : DAY_MS
+    var out: Bytes[] = []
+    var problems: Bytes[] = []
+    for true {
+        left := limit - (now() - started)
+        got := left > 0 ? next(streams, id, left) : refusedAnswer("timeout")
+        if got.problem != "" {
+            closeStream(streams, id)
+            return refusedAnswer("SSH command timed out after " + limit + "ms")
+        }
+        if got.value.flag("done") { return answered(Json { stdoutBase64: concatBytes(out).base64(), stderrBase64: concatBytes(problems).base64(), code: got.value.num("code") }) }
+        if got.value.text("stdoutBase64") != "" { out.push(fromBase64(got.value.text("stdoutBase64"))) }
+        if got.value.text("stderrBase64") != "" { problems.push(fromBase64(got.value.text("stderrBase64"))) }
+    }
+    return refusedAnswer("The command ended")
+}
+
+func answers(host: string, port: number) bool {
+    dial := dialAddress("SSH host", host)
+    if dial.problem != "" { return false }
+    return match dialTcp(dial.address, port, Json { timeoutMs: BETWEEN_MS }) {
+        ok(conn) => {
+            conn.close()
+            return true
+        },
+        err(_) => false,
+    }
+}
+
+func probe(services: ApiServices, orgId: string, wanted: Json, stopper: Stopper) Answer {
+    until := now() + (wanted.num("timeoutMs") > 0 ? wanted.num("timeoutMs") : PROBE_MS)
+    for now() < until {
+        if stopper.stopped { return answered(jsonValue(false)) }
+        place := placeOf(services, orgId, wanted, false)
+        if place.problem == "" && answers(place.target.host, wanted.num("port") > 0 ? wanted.num("port") : place.target.port) { return answered(jsonValue(true)) }
+        if now() + BETWEEN_MS >= until { break }
+        sleep(BETWEEN_MS)
+    }
+    return answered(jsonValue(false))
+}
+
+func files(services: ApiServices, orgId: string, wanted: Json, run: async (open: Files) => string, value: () => Json) Answer {
+    place := placeOf(services, orgId, wanted, true)
+    if place.problem != "" { return refusedAnswer(place.problem) }
+    ended := withFiles(services, orgId, "first use", place.target, run)
+    if ended.problem != "" { return refusedAnswer(ended.trust.present() ? why(place.target, ended.problem, ended.trust) : ended.problem) }
+    return answered(value())
+}
+
+export func sshAnswer(services: ApiServices, orgId: string, method: string, args: Json[], streams: Streams, stopper: Stopper) Answer {
+    first := args.length > 0 ? args[0] : jsonValue(null)
+    path := args.length > 1 ? args[1].asText() : ""
+    nothing := () => jsonValue(null)
+    if method == "sshExec" { return exec(services, orgId, first, streams) }
+    if method == "sshStreamStart" { return begin(services, orgId, first, streams) }
+    if method == "sshStreamRead" { return next(streams, first.asText(), DAY_MS) }
+    if method == "sshStreamClose" {
+        closeStream(streams, first.asText())
+        return answered(jsonValue(null))
+    }
+    if method == "sshProbe" { return probe(services, orgId, first, stopper) }
+    if method == "sftpList" {
+        var entries: Json[] = []
+        look := (open: Files) => {
+            found := listFolder(open, path)
+            entries = found.entries
+            return found.problem
+        }
+        return files(services, orgId, first, look, () => jsonValue(entries))
+    }
+    if method == "sftpGet" {
+        var content = ""
+        fetch := (open: Files) => {
+            found := readFile(open, path)
+            content = found.data.base64()
+            return found.problem
+        }
+        return files(services, orgId, first, fetch, () => Json { base64: content })
+    }
+    if method == "sftpPut" { return files(services, orgId, first, (open: Files) => saveFile(open, path, fromBase64(args.length > 2 ? args[2].asText() : "")), nothing) }
+    if method == "sftpMkdir" { return files(services, orgId, first, (open: Files) => makeFolder(open, path), nothing) }
+    if method == "sftpDelete" { return files(services, orgId, first, (open: Files) => removePath(open, path, args.length > 2 && args[2].asBool()), nothing) }
+    return refusedAnswer("Unknown SSH operation")
+}

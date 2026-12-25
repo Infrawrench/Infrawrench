@@ -1,0 +1,281 @@
+import { jsonValue } from "std/json"
+import { split } from "std/str"
+import {
+    fieldString, fieldNumber, tfStr, tfNum, tfBool, tfRef
+} from "@infrawrench/ship-plugin-base"
+import {
+    T_PROJECT, T_SERVICE, T_USER, T_DATABASE, T_POOL,
+    T_TOPIC, T_ACL, T_INTEGRATION, T_VPC
+} from "./constants"
+
+func serviceTfResource(svcType: string) string {
+    if svcType == "pg" { return "aiven_pg" }
+    if svcType == "mysql" { return "aiven_mysql" }
+    if svcType == "kafka" { return "aiven_kafka" }
+    if svcType == "kafka_connect" { return "aiven_kafka_connect" }
+    if svcType == "kafka_mirrormaker" { return "aiven_kafka_mirrormaker" }
+    if svcType == "opensearch" { return "aiven_opensearch" }
+    if svcType == "clickhouse" { return "aiven_clickhouse" }
+    if svcType == "valkey" { return "aiven_valkey" }
+    if svcType == "grafana" { return "aiven_grafana" }
+    if svcType == "flink" { return "aiven_flink" }
+    if svcType == "dragonfly" { return "aiven_dragonfly" }
+    if svcType == "thanos" { return "aiven_thanos" }
+    return ""
+}
+
+func userTfResource(svcType: string) string {
+    if svcType == "pg" { return "aiven_pg_user" }
+    if svcType == "mysql" { return "aiven_mysql_user" }
+    if svcType == "kafka" { return "aiven_kafka_user" }
+    if svcType == "valkey" { return "aiven_valkey_user" }
+    if svcType == "opensearch" { return "aiven_opensearch_user" }
+    return ""
+}
+
+func databaseTfResource(svcType: string) string {
+    if svcType == "pg" { return "aiven_pg_database" }
+    if svcType == "mysql" { return "aiven_mysql_database" }
+    return ""
+}
+
+func lastSlashPart(ext: string) string {
+    segs := split(ext, "/")
+    if segs.length == 0 { return "" }
+    return segs[segs.length - 1]
+}
+
+export func mapAivenTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    project := fieldString(fields, "project")
+    service := fieldString(fields, "serviceName")
+    ext := resource.text("externalId")
+
+    if rtId == T_PROJECT() {
+        var attrs = Json {
+            project: tfStr(fieldString(fields, "name"))
+        }
+        bgId := fieldString(fields, "billingGroupId")
+        if bgId != "" {
+            attrs = attrs.set("billing_group", tfStr(bgId))
+        }
+        orgId := fieldString(fields, "organizationId")
+        if orgId != "" {
+            attrs = attrs.set("parent_id", tfStr(orgId))
+        }
+        return Json {
+            resource: Json {
+                "type": "aiven_project",
+                name: ext,
+                attributes: attrs,
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == T_SERVICE() {
+        tfType := serviceTfResource(fieldString(fields, "serviceType"))
+        if tfType == "" || project == "" {
+            return jsonValue(null)
+        }
+        svcName := fieldString(fields, "name")
+        var attrs = Json {
+            project: tfStr(project),
+            service_name: tfStr(svcName),
+            plan: tfStr(fieldString(fields, "plan")),
+            cloud_name: tfStr(fieldString(fields, "cloud"))
+        }
+        dow := fieldString(fields, "maintenanceDow")
+        if dow != "" {
+            attrs = attrs.set("maintenance_window_dow", tfStr(dow))
+            attrs = attrs.set("maintenance_window_time", tfStr(fieldString(fields, "maintenanceTime")))
+        }
+        if fields.get("terminationProtection").kind() == "boolean" && fields.flag("terminationProtection") {
+            attrs = attrs.set("termination_protection", tfBool(true))
+        }
+        vpcId := fieldString(fields, "projectVpcId")
+        if vpcId != "" {
+            attrs = attrs.set("project_vpc_id", tfStr(project + "/" + vpcId))
+        }
+        return Json {
+            resource: Json {
+                "type": tfType,
+                name: svcName,
+                attributes: attrs,
+                importId: ext,
+                comments: [
+                    "user_config (advanced settings) is not exported; copy it from `terraform plan` after import."
+                ]
+            }
+        }
+    }
+
+    if rtId == T_USER() {
+        tfType := userTfResource(fieldString(fields, "serviceType"))
+        if tfType == "" { return jsonValue(null) }
+        username := fieldString(fields, "username")
+        return Json {
+            resource: Json {
+                "type": tfType,
+                name: service + "_" + username,
+                attributes: Json {
+                    project: tfStr(project),
+                    service_name: tfStr(service),
+                    username: tfStr(username)
+                },
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == T_DATABASE() {
+        tfType := databaseTfResource(fieldString(fields, "serviceType"))
+        if tfType == "" { return jsonValue(null) }
+        dbName := fieldString(fields, "name")
+        return Json {
+            resource: Json {
+                "type": tfType,
+                name: service + "_" + dbName,
+                attributes: Json {
+                    project: tfStr(project),
+                    service_name: tfStr(service),
+                    database_name: tfStr(dbName)
+                },
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == T_POOL() {
+        poolName := fieldString(fields, "name")
+        var attrs = Json {
+            project: tfStr(project),
+            service_name: tfStr(service),
+            pool_name: tfStr(poolName),
+            database_name: tfStr(fieldString(fields, "database"))
+        }
+        username := fieldString(fields, "username")
+        if username != "" { attrs = attrs.set("username", tfStr(username)) }
+        poolMode := fieldString(fields, "poolMode")
+        if poolMode != "" { attrs = attrs.set("pool_mode", tfStr(poolMode)) }
+        poolSize := fieldNumber(fields, "poolSize")
+        if poolSize.kind() == "number" { attrs = attrs.set("pool_size", tfNum(poolSize.asNum())) }
+        return Json {
+            resource: Json {
+                "type": "aiven_connection_pool",
+                name: service + "_" + poolName,
+                attributes: attrs,
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == T_TOPIC() {
+        partitions := fieldNumber(fields, "partitions")
+        replication := fieldNumber(fields, "replication")
+        if partitions.kind() != "number" || replication.kind() != "number" {
+            return jsonValue(null)
+        }
+        topicName := fieldString(fields, "name")
+        return Json {
+            resource: Json {
+                "type": "aiven_kafka_topic",
+                name: service + "_" + topicName,
+                attributes: Json {
+                    project: tfStr(project),
+                    service_name: tfStr(service),
+                    topic_name: tfStr(topicName),
+                    partitions: tfNum(partitions.asNum()),
+                    replication: tfNum(replication.asNum())
+                },
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == T_ACL() {
+        return Json {
+            resource: Json {
+                "type": "aiven_kafka_acl",
+                name: service + "_acl_" + lastSlashPart(ext),
+                attributes: Json {
+                    project: tfStr(project),
+                    service_name: tfStr(service),
+                    topic: tfStr(fieldString(fields, "topic")),
+                    permission: tfStr(fieldString(fields, "permission")),
+                    username: tfStr(fieldString(fields, "username"))
+                },
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == T_INTEGRATION() {
+        var attrs = Json {
+            project: tfStr(project),
+            integration_type: tfStr(fieldString(fields, "integrationType"))
+        }
+        src := fieldString(fields, "source")
+        if src != "" { attrs = attrs.set("source_service_name", tfStr(src)) }
+        dest := fieldString(fields, "destination")
+        if dest != "" { attrs = attrs.set("destination_service_name", tfStr(dest)) }
+        return Json {
+            resource: Json {
+                "type": "aiven_service_integration",
+                name: "integration_" + lastSlashPart(ext),
+                attributes: attrs,
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == T_VPC() {
+        cloud := fieldString(fields, "cloud")
+        return Json {
+            resource: Json {
+                "type": "aiven_project_vpc",
+                name: project + "_" + cloud,
+                attributes: Json {
+                    project: tfStr(project),
+                    cloud_name: tfStr(cloud),
+                    network_cidr: tfStr(fieldString(fields, "networkCidr"))
+                },
+                importId: ext
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func aivenTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "aiven",
+            source: "aiven/aiven",
+            version: "~> 4.0"
+        },
+        providerConfig: Json {
+            api_token: tfRef("var.aiven_api_token")
+        },
+        variables: [
+            Json {
+                name: "aiven_api_token",
+                description: "Aiven API token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            T_PROJECT(),
+            T_SERVICE(),
+            T_USER(),
+            T_DATABASE(),
+            T_POOL(),
+            T_TOPIC(),
+            T_ACL(),
+            T_INTEGRATION(),
+            T_VPC()
+        ]
+    }
+}

@@ -1,0 +1,51 @@
+import { jsonValue } from "std/json"
+import { trim, split, startsWith, substring, len } from "std/str"
+import { findMatches } from "std/regex"
+import { finite, parseNumber } from "std/math"
+
+func unescapePromLabel(raw: string) string {
+    var out = ""
+    n := len(raw)
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if ch == "\\" && i + 1 < n {
+            out = out + substring(raw, i + 1, i + 2)
+            i = i + 2
+        } else {
+            out = out + ch
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// Parse Prometheus text exposition format, skipping comments and non-numeric values.
+export func parsePrometheus(text: string) Json[] {
+    var out: Json[] = []
+    for raw in split(text, "\n") {
+        line := trim(raw)
+        if line == "" || startsWith(line, "#") { continue }
+        matches := findMatches("^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\\{(.*)\\})?\\s+(\\S+)", "", line).list()
+        if matches.length == 0 { continue }
+        parts := matches[0].list()
+        if parts.length < 4 { continue }
+        metricName := parts[1].asText()
+        labelBlock := parts[2].present() ? parts[2].asText() : ""
+        valText := parts[3].asText()
+        val := parseNumber(valText)
+        if !finite(val) { continue }
+        var labels = Json {}
+        if labelBlock != "" {
+            labelMatches := findMatches("([a-zA-Z_][a-zA-Z0-9_]*)=\"((?:[^\"\\\\]|\\\\.)*)\"", "", labelBlock).list()
+            for lm in labelMatches {
+                lparts := lm.list()
+                if lparts.length >= 3 {
+                    labels = labels.set(lparts[1].asText(), jsonValue(unescapePromLabel(lparts[2].asText())))
+                }
+            }
+        }
+        out.push(Json { name: metricName, labels, value: val })
+    }
+    return out
+}

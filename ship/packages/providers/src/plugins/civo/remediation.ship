@@ -1,0 +1,105 @@
+import { trim, split } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import {
+    remediationDateStamp,
+    remediationField,
+    shellQuote
+} from "@infrawrench/ship-plugin-base"
+
+func civoCmd(command: string, description: string, destructive: bool) Json {
+    return Json { tool: "civo", command, description, destructive }
+}
+
+func tokenPlaceholder() Json {
+    return Json {
+        name: "CIVO_TOKEN",
+        description: "A Civo API key for this account"
+    }
+}
+
+export func civoRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind != "orphan" && kind != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    extId := trim(resource.text("externalId"))
+    parts := split(extId, "/")
+    if parts.length != 2 { return [] }
+    idRegion := parts[0]
+    id := parts[1]
+    fields := resource.get("fields")
+    fieldRegion := remediationField(fields, "region")
+    region := fieldRegion != "" ? fieldRegion : idRegion
+    if region == "" || id == "" { return [] }
+
+    r := "--region " + shellQuote(region)
+    q := shellQuote(id)
+    rtId := resource.text("resourceTypeId")
+
+    if kind == "sleep-schedule" {
+        if rtId != "instance" { return [] }
+        return [
+            civoCmd(
+                "civo instance stop " + q + " " + r,
+                "Stop the instance (Civo keeps billing a shut-off instance; only deleting it stops charges).",
+                false
+            ),
+            civoCmd(
+                "civo instance start " + q + " " + r,
+                "Start the instance again.",
+                false
+            )
+        ]
+    }
+
+    if rtId == "instance" {
+        snapName := "infrawrench-" + id + "-" + remediationDateStamp()
+        return [
+            civoCmd(
+                "civo instance snapshot create " + q + " --name " + shellQuote(snapName) + " " + r,
+                "Snapshot the instance first so it can be restored later; wait for the snapshot to complete before deleting.",
+                false
+            ),
+            civoCmd(
+                "civo instance remove " + q + " " + r + " -y",
+                "Delete the shut-off instance and its disk; billing stops.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "volume" {
+        return [
+            civoCmd(
+                "civo volume remove " + q + " " + r + " -y",
+                "Delete the detached volume and all of its data.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "reserved-ip" {
+        return [
+            civoCmd(
+                "civo ip delete " + q + " " + r + " -y",
+                "Release the unassigned reserved IP; the address cannot be got back.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "load-balancer" {
+        url := "https://api.civo.com/v2/loadbalancers/" + encodeUrlComponent(id) + "?region=" + encodeUrlComponent(region)
+        return [
+            Json {
+                tool: "curl",
+                command: "curl -sS -X DELETE " + shellQuote(url) + " -H \"Authorization: bearer $CIVO_TOKEN\"",
+                description: "Delete the load balancer with no backends; its public IP is released.",
+                destructive: true,
+                placeholders: [tokenPlaceholder()]
+            }
+        ]
+    }
+
+    return []
+}

@@ -1,0 +1,233 @@
+import { indexBy, readJson } from "std/json"
+import { map, includes } from "std/collections"
+import { max } from "std/math"
+import { editable } from "./input"
+import { summary } from "./card"
+import { textOr } from "../../records"
+
+// Follow parent links once per candidate. Stop on a malformed cycle rather
+// than recursing forever or offering a cyclic branch as a valid parent.
+func parentOptions(budgets: Json[], current: string) Json {
+    byId := indexBy(budgets,"id")
+    var candidates: Json[] = []
+    var height = 1
+    for budget in budgets {
+        id := budget.text("id")
+        if id == current { continue }
+        var path: string[] = []
+        var ancestor = budget
+        var eligible = true
+        for ancestor.present() {
+            key := ancestor.text("id")
+            if includes(path,key) {
+                eligible = false
+                break
+            }
+            path.push(key)
+            if key == current {
+                height = max(height,path.length)
+                eligible = false
+                break
+            }
+            if ancestor.text("parentBudgetId") == "" { break }
+            ancestor = byId.get(ancestor.text("parentBudgetId"))
+        }
+        if eligible {
+            candidates.push(Json { id, name: budget.get("name"), currency: budget.get("currency"),
+                usage: budget.text("measure") == "usage", unit: budget.text("usageUnit"), depth: path.length })
+        }
+    }
+    var parents: Json[] = []
+    for candidate in candidates {
+        if candidate.num("depth")+height <= 4 { parents.push(candidate.dropKey("depth")) }
+    }
+    return Json { parents, hasChildren: height > 1 }
+}
+
+func recipients(email: Json, members: Json[]) Json[] {
+    users := indexBy(members,"userId")
+    var result: Json[] = []
+    for id in email.rows("userIds") {
+        person := users.get(id.asText())
+        label := textOr(person.text("name"),textOr(person.text("email"),id.asText()))
+        result.push(Json { id, label, kind: "member" })
+    }
+    for address in email.rows("addresses") {
+        result.push(Json { id: address, label: address, kind: "address" })
+    }
+    return result
+}
+
+func choice(options: Json[], id: string, fallback: string) Json {
+    item := indexBy(options,"id").get(id)
+    if id == "" || item.present() { return item }
+    return Json { id, name: fallback }
+}
+
+func periodRows(period: Json, usage: bool) Json[] {
+    var items: Json[] = []
+    if period.text("kind") == "explicit" {
+        for i, item := range period.rows("periods") {
+            value := usage ? item.text("usageAmount") : "" + item.num("amountCents")/100
+            items.push(Json { id: "p"+i, a: item.get("start"), b: item.get("end"), c: value })
+        }
+    }
+    return items
+}
+
+export func budgetEditor(raw: string, selection: string, people: string, saved: string, locale: string) string {
+    budgets := readJson(raw).list()
+    current := readJson(selection)
+    tree := parentOptions(budgets,current.text("id"))
+    var existing: Json[] = []
+    for b in budgets {
+        existing.push(Json { id: b.get("id"), name: b.get("name"), summary: summary(b,locale," / ").text("value") })
+    }
+    if !current.present() { return Json { parents: tree.get("parents"), existing }.encode() }
+    input := editable(current)
+    usage := input.text("measure") == "usage"
+    basis := input.text("costBasis")
+    thresholds := map(input.rows("thresholds"),(t: Json,i: number) => Json { id: "e"+i, a: t.text("type"), b: t.text("percent"), c: "" })
+    return tree.merge(Json {
+        input, existing, thresholds, recipients: recipients(input.get("emailRecipients"),readJson(people).list()),
+        periods: periodRows(input.get("period"),usage),
+        filter: choice(readJson(saved).list(),input.text("savedFilterId"),"Current filter"),
+        parent: choice(budgets,input.text("parentBudgetId"),"Current parent"),
+        amount: input.num("amountCents") > 0 ? "" + input.num("amountCents")/100 : "", measure: usage ? "Usage quantity" : "Spend",
+        basis: basis == "blended" ? "Blended" : basis == "amortized" ? "Amortized" : "Cash"
+    }).encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { budgetError } from "./input"
+    import { budgetSubmission } from "./draft"
+
+    func sampleBudgetsFixture() Json[] {
+        return readJson(
+            "[{\"id\":\"b-api\",\"name\":\"Application services\",\"amountCents\":100000,\"currency\":\"USD\",\"filters\":[],\"thresholds\":[{\"type\":\"actual\",\"percent\":80},{\"type\":\"forecast\",\"percent\":90}],\"costBasis\":\"cash\",\"savedFilterId\":null,\"scenarioModelId\":null,\"scenarioModelName\":null,\"useAdjustedSpend\":false,\"emailRecipients\":{\"userIds\":[],\"addresses\":[]},\"month\":\"2026-12\",\"actualCents\":84200,\"forecastCents\":92400,\"currentMonthEvents\":[],\"placements\":[],\"measure\":\"cost\",\"periodStart\":\"2026-12-01\",\"periodEnd\":\"2026-12-31\",\"periodLimit\":100000}," +
+            "{\"id\":\"b-db\",\"name\":\"Managed storage\",\"amountCents\":7000,\"currency\":\"USD\",\"filters\":[],\"thresholds\":[{\"type\":\"actual\",\"percent\":80},{\"type\":\"forecast\",\"percent\":90}],\"costBasis\":\"cash\",\"savedFilterId\":null,\"scenarioModelId\":null,\"scenarioModelName\":null,\"useAdjustedSpend\":false,\"emailRecipients\":{\"userIds\":[],\"addresses\":[]},\"month\":\"2026-12\",\"actualCents\":2100,\"forecastCents\":4500,\"currentMonthEvents\":[],\"placements\":[],\"measure\":\"cost\",\"periodStart\":\"2026-12-01\",\"periodEnd\":\"2026-12-31\",\"periodLimit\":7000}]",
+        ).list()
+    }
+
+    [test]
+    func budget_cannot_become_its_own_descendant() {
+        sample := sampleBudgetsFixture()
+        parent := sample[0]
+        nested := sample[1].set("parentBudgetId", parent.text("id"))
+        budgetsRaw := Json { items: [parent, nested] }.get("items").encode()
+
+        view := readJson(budgetEditor(budgetsRaw, parent.encode(), "", "", "en-GB"))
+        assertEq(view.rows("parents").length, 0)
+        assertEq(view.flag("hasChildren"), true)
+        assertEq(view.text("amount"), "1000")
+
+        childView := readJson(budgetEditor(budgetsRaw, nested.encode(), "", "", "en-GB"))
+        assertEq(childView.rows("parents")[0].text("id"), parent.text("id"))
+    }
+
+    [test]
+    func broken_parent_cycle_cannot_hang_picker_and_overlapping_periods_fail() {
+        sample := sampleBudgetsFixture()
+        cyclic := Json {
+            items: [
+                sample[0].set("id", "a").set("parentBudgetId", "b"),
+                sample[1].set("id", "b").set("parentBudgetId", "a"),
+            ],
+        }.get("items").encode()
+        assertEq(readJson(budgetEditor(cyclic, "", "", "", "en-GB")).rows("parents").length, 0)
+
+        periods := [
+            Json { start: "2024-02-29", end: "2024-03-01", amountCents: 222 },
+            Json { start: "2024-03-01", end: "2024-03-02", amountCents: 300 },
+        ]
+        assertContains(budgetError(Json { period: Json { kind: "explicit", periods } }.encode()), "overlap")
+    }
+
+    [test]
+    func rename_round_trips_stored_period_parent_recipients_and_hidden_options_without_status() {
+        base := sampleBudgetsFixture()[0]
+        source := base.merge(Json {
+            name: "QA",
+            costBasis: "amortized",
+            savedFilterId: "team",
+            parentBudgetId: "root",
+            amountCents: 0,
+            period: Json {
+                kind: "explicit",
+                periods: [Json { start: "2026-12-01", end: "2026-12-31", amountCents: 12345 }],
+            },
+            useAdjustedSpend: true,
+            scenarioModelId: "growth",
+            emailRecipients: Json { userIds: ["ada"], addresses: ["alerts@example.test"] },
+        })
+        expectedInput := Json {
+            name: "QA",
+            amountCents: 0,
+            currency: "USD",
+            filters: [],
+            thresholds: [
+                Json { "type": "actual", percent: 80 },
+                Json { "type": "forecast", percent: 90 },
+            ],
+            costBasis: "amortized",
+            savedFilterId: "team",
+            scenarioModelId: "growth",
+            parentBudgetId: "root",
+            period: Json {
+                kind: "explicit",
+                periods: [Json { start: "2026-12-01", end: "2026-12-31", amountCents: 12345 }],
+            },
+            useAdjustedSpend: true,
+            emailRecipients: Json { userIds: ["ada"], addresses: ["alerts@example.test"] },
+        }
+        result := readJson(budgetEditor(
+            Json { items: [source] }.get("items").encode(),
+            source.encode(),
+            "[]",
+            "[]",
+            "en-GB",
+        ))
+        assert(result.get("input").equivalent(expectedInput))
+        assertEq(result.text("amount"), "")
+        assert(result.get("parent").equivalent(Json { id: "root", name: "Current parent" }))
+
+        payload := budgetSubmission(Json {
+            name: "Renamed",
+            amount: result.text("amount"),
+            mode: "Explicit periods",
+            periods: result.get("periods"),
+            currency: result.get("input").text("currency"),
+            thresholds: result.get("thresholds"),
+            filters: result.get("input").get("filters"),
+            basis: result.text("basis"),
+            adjusted: result.get("input").flag("useAdjustedSpend"),
+            scenario: result.get("input").text("scenarioModelId"),
+            filterId: result.get("filter").text("id"),
+            parentId: result.get("parent").text("id"),
+            recipients: result.get("recipients"),
+            hadRecipients: true,
+            hadBasis: true,
+        })
+        assert(payload.equivalent(expectedInput.set("name", "Renamed")))
+
+        usageWithBasis := budgetSubmission(Json {
+            name: "logs",
+            currency: "USD",
+            amount: "12.34",
+            basis: "Blended",
+            mode: "Calendar month",
+            thresholds: [
+                Json { a: "forecast", b: "80" },
+                Json { a: "actual", b: "100" },
+            ],
+            filters: [],
+            usage: true,
+            usageUnit: "GB",
+            quantity: "42",
+            hadBasis: true,
+        })
+        assertEq(usageWithBasis.text("costBasis"), "blended")
+    }
+}

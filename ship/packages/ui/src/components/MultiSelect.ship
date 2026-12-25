@@ -1,0 +1,234 @@
+import { focusControl } from "std/app"
+import { jsonArrayItems, jsonField, jsonStrings } from "std/json"
+import { contains, toLower, trim } from "std/str"
+import { indexed, toggleChoice, hasChoice, itemBy } from "./services/form"
+
+func optionRows(options: string[], query: string, searchIds: bool) string[] {
+    search := toLower(trim(query))
+    if search == "" { return options }
+    var rows: string[] = []
+    for row in options {
+        if contains(toLower(jsonField(row,"label")),search) || (searchIds && contains(toLower(jsonField(row,"id")),search)) { rows.push(row) }
+    }
+    return rows
+}
+
+func selectedLabel(options: string[], id: string) string {
+    text := jsonField(itemBy(options,"id",id),"label")
+    return text == "" ? id : text
+}
+
+func chips(values: string[]) string[] {
+    var shown: string[] = []
+    for value in values {
+        if shown.length >= 4 { return shown }
+        shown.push(value)
+    }
+    return shown
+}
+
+func optionClass(highlight: bool) string {
+    return "flex shrink-0 items-center gap-2 rounded px-2 py-1 text-left text-sm text-on-surface " + (highlight ? "bg-surface-sunken" : "hover:bg-surface-sunken")
+}
+
+func SearchOption(id: string, label: string, highlight: bool, selected: bool, disabled: bool, choose: () => void) {
+    return (
+        <button tabIndex={-1} role="option" id={id} disabled={disabled} ariaLabel={label} ariaSelected={selected} class={optionClass(highlight) + " disabled:opacity-50"} onClick={choose}>
+            <span class={"size-3.5 shrink-0 flex items-center justify-center rounded-sm border text-[10px] " + (selected ? "bg-accent border-accent text-on-accent" : "border-border-strong")}>{selected ? "✓" : ""}</span>
+            <span class="truncate">{label}</span>
+        </button>
+    )
+}
+
+// Keep the search in normal flow so scrolling dialogs never clip its options.
+// Values are JSON strings; IDs are opaque and may themselves contain delimiters.
+export func MultiSelect(id: string, label: string, hint: string, options: string[], value: string, expanded: bool, status: string,
+    expand: (open: bool) => void, change: (value: string) => void) {
+    return (
+        <MultiSelectField id={id} label={label} hint={hint} options={options} value={value} expanded={expanded} status={status}
+            disabled={false} limit={-1} searchIds={true} expand={expand} change={change} />
+    )
+}
+
+export func MultiSelectField(id: string, label: string, hint: string, options: string[], value: string, expanded: bool, status: string,
+    disabled: bool, limit: number, searchIds: bool, expand: (open: bool) => void, change: (value: string) => void) {
+    var query = ""
+    var index = 0
+    var previous = ""
+    key := expanded ? id : ""
+    if key != previous { previous = key; index = 0; query = "" }
+    rows := optionRows(options,query,searchIds)
+    if index >= rows.length && index != 0 { index = 0 }
+    values := jsonStrings(value)
+    items := jsonArrayItems(value)
+    full := limit >= 0 && values.length >= limit
+    toggle := (item: string) => {
+        if disabled || (full && !hasChoice(items,item)) { return }
+        change(toggleChoice(items,item))
+    }
+    display := chips(values)
+    input := id + "-query"
+    return (
+        <div class="flex flex-col min-w-0">
+            <div class="w-full flex flex-wrap items-center gap-1 min-w-0 rounded-lg border border-border bg-surface-sunken px-2 py-1.5 text-left text-sm text-on-surface">
+                {display.map((item) => (
+                    <div class="flex max-w-full items-center gap-1 rounded border border-border bg-surface-raised px-1.5 py-0.5 text-xs">
+                        <span class="truncate">{selectedLabel(options,item)}</span>
+                        <button disabled={disabled} class="text-on-surface-faint hover:text-on-surface" ariaLabel={"Remove " + selectedLabel(options,item)}
+                            onClick={() => { toggle(item) }}><icon name="x" class="size-3" /></button>
+                    </div>
+                ))}
+                {values.length > display.length ? (<span class="text-xs text-on-surface-secondary">{"+" + (values.length - display.length) + " more"}</span>) : null}
+                <button id={id} class="flex min-w-[48px] flex-1 min-h-5 items-center text-left text-sm text-on-surface-faint"
+                    disabled={disabled} ariaLabel={label} ariaExpanded={expanded} ariaHaspopup="listbox" onClick={() => {
+                        if disabled { return }
+                        expand(!expanded)
+                        if !expanded { focusControl(input) }
+                    }}>
+                    <span class="flex-1">{values.length == 0 ? hint : ""}</span>
+                    <icon name="chevron-down" class="size-3.5 shrink-0" />
+                </button>
+            </div>
+            {expanded ? (
+                <div class="mt-1 flex flex-col rounded-lg border border-border bg-surface-raised p-1.5">
+                    <input id={input} role="combobox" listNavigation autoFocus disabled={disabled} ariaExpanded={true} ariaLabel={"Filter " + label}
+                        ariaAutocomplete="list" ariaControls={id + "-list"} ariaActivedescendant={rows.length == 0 ? "" : id + "-option-" + index}
+                        placeholder="Type to filter…" value={query} onInput={(v: string) => { query = v; index = 0 }}
+                        class="w-full rounded border border-border bg-surface-sunken px-2 py-1 text-sm text-on-surface focus:border-accent-subtle"
+                        onKeyDown={(k: string) => {
+                            if k == "escape" { expand(false); focusControl(id); return }
+                            if k == "backspace" && query == "" && values.length > 0 { toggle(values[values.length - 1]) }
+                            if rows.length == 0 { return }
+                            if k == "down" { index = index + 1 >= rows.length ? 0 : index + 1 }
+                            if k == "up" { index = index == 0 ? rows.length - 1 : index - 1 }
+                            if k == "home" { index = 0 }
+                            if k == "end" { index = rows.length - 1 }
+                        }}
+                        onSubmit={() => { if index < rows.length { toggle(jsonField(rows[index],"id")) } }} />
+                    <div class="mt-1 flex items-center justify-between px-1 text-[11px] text-on-surface-faint">
+                        <span>{values.length > 0 ? "" + values.length + " selected" : "" + options.length + " available"}</span>
+                        {values.length > 0 ? (<button disabled={disabled} class="text-info hover:text-info-strong" onClick={() => { if !disabled { change("[]"); focusControl(input) } }}>Clear</button>) : null}
+                    </div>
+                    <div role="listbox" id={id + "-list"} ariaLabel={label} ariaMultiselectable={true} scrollIndex={index}
+                        class="mt-1 max-h-48 overflow-y-auto flex flex-col">
+                        {indexed(rows).map((row) => (
+                            <SearchOption id={id + "-option-" + row.index} highlight={row.index == index} selected={hasChoice(items,jsonField(row.data,"id"))}
+                                disabled={disabled || (full && !hasChoice(items,jsonField(row.data,"id")))}
+                                label={jsonField(row.data,"label")} choose={() => { toggle(jsonField(row.data,"id")); focusControl(input) }} />
+                        ))}
+                    </div>
+                    {rows.length == 0 ? (
+                        <span role="status" class="px-2 py-1 text-sm text-on-surface-faint whitespace-normal">{options.length == 0 && status != "" ? status : "No matches for “" + query + "”"}</span>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { signal } from "std/signal"
+    import { readJson } from "std/json"
+    import {
+        assert,
+        assertEq,
+        assertContains,
+        renderHtml,
+        hasControl,
+        controlClick,
+        controlInput
+    } from "std/testing"
+
+    func reportOptions() string[] {
+        return [
+            Json { label: "Cost center", id: "one,two" }.encode(),
+            Json { label: "Kubernetes", id: "beta/id" }.encode(),
+            Json { label: "Owner", id: "a\"b" }.encode()
+        ]
+    }
+
+    [test]
+    func selectors_search_ids_preserve_punctuation_and_handle_filter_and_clear_controls() {
+        options := reportOptions()
+        var initUpdates: string[] = []
+        updates := signal(initUpdates)
+        var initToggles: bool[] = []
+        toggles := signal(initToggles)
+
+        tree := MultiSelectField(
+            "report",
+            "Values",
+            "Any",
+            options,
+            "[\"one,two\"]",
+            true,
+            "",
+            false,
+            -1,
+            true,
+            (open: bool) => { toggles.push(open) },
+            (next: string) => { updates.push(next) }
+        )
+
+        controlInput(tree, "report-query", " BETA/ID ")
+        assert(hasControl(tree, "report-option-0"))
+        assert(!hasControl(tree, "report-option-1"))
+        controlClick(tree, "report-option-0")
+
+        controlInput(tree, "report-query", "unknown")
+        assertContains(renderHtml(tree), "No matches for")
+        assert(!hasControl(tree, "report-option-0"))
+
+        controlInput(tree, "report-query", "")
+        controlClick(tree, "report-option-2")
+        controlClick(tree, "report-option-0")
+        controlClick(tree, "Remove Cost center")
+        controlClick(tree, "Clear")
+        controlClick(tree, "report")
+
+        recorded := updates
+        assertEq(recorded.length, 5)
+        assert(readJson(recorded[0]).equivalent(readJson("[\"one,two\",\"beta/id\"]")))
+        assert(readJson(recorded[1]).equivalent(readJson("[\"one,two\",\"a\\\"b\"]")))
+        assertEq(recorded[2], "[]")
+        assertEq(recorded[3], "[]")
+        assertEq(recorded[4], "[]")
+
+        toggleList := toggles
+        assertEq(toggleList.length, 1)
+        assertEq(toggleList[0], false)
+    }
+
+    [test]
+    func option_rows_chips_and_multi_select_wrapper_filter_and_render_labels() {
+        options := reportOptions()
+        byId := optionRows(options, " BETA/ID ", true)
+        assertEq(byId.length, 1)
+        assertEq(jsonField(byId[0], "id"), "beta/id")
+        assertEq(optionRows(options, " BETA/ID ", false).length, 0)
+        assertEq(optionRows(options, "unknown", true).length, 0)
+
+        shown := chips(["a", "b", "c", "d", "e", "f"])
+        assertEq(shown.length, 4)
+        assertEq(shown[3], "d")
+        assertEq(selectedLabel(options, "one,two"), "Cost center")
+        assertEq(selectedLabel(options, "missing"), "missing")
+
+        wrapped := MultiSelect(
+            "report",
+            "Values",
+            "Any",
+            options,
+            "[\"one,two\"]",
+            true,
+            "",
+            (open: bool) => {},
+            (next: string) => {}
+        )
+        html := renderHtml(wrapped)
+        assertContains(html, "Cost center")
+        assertContains(html, "Kubernetes")
+        assertContains(html, "Owner")
+    }
+}

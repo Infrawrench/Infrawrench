@@ -1,0 +1,251 @@
+import { includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { len, trim, split } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { repoKey, repoOption } from "../../issues/destination"
+import { orgRequest } from "../../organization"
+import { textOr } from "../../records"
+
+export func githubDraft(data: Json) Json {
+    repo := data.get("defaultRepo")
+    return Json {
+        enabled: data.flag("enabled"), defaultRepo: repoKey(repo) == "" ? jsonValue(null) : repoOption(repo),
+        labels: data.rows("labels"), assignees: data.rows("assignees"),
+        resolveAction: textOr(data.text("resolveAction"),"comment"), routes: data.rows("routes"),
+        pullRequestsEnabled: data.flag("pullRequestsEnabled"), iacSources: data.rows("iacSources"),
+        acknowledgeOnDone: data.flag("acknowledgeOnDone")
+    }
+}
+
+// Match the checks in client-core/github-issues.ts before sending a write.
+export func githubProblem(draft: Json) string {
+    if draft.flag("enabled") && repoKey(draft.get("defaultRepo")) == "" { return "Choose a default repository before enabling" }
+    if draft.rows("labels").length > 20 { return "At most 20 labels" }
+    if draft.rows("assignees").length > 10 { return "At most 10 assignees" }
+    for label in draft.rows("labels") {
+        if label.asText() == "" || len(label.asText()) > 50 { return "Labels must be 1 to 50 characters" }
+    }
+    if draft.rows("routes").length > 50 { return "At most 50 routes" }
+    for route in draft.rows("routes") {
+        if route.rows("labels").length > 20 { return "At most 20 labels per route" }
+        if route.rows("assignees").length > 10 { return "At most 10 assignees per route" }
+        rule := route.get("match")
+        if rule.text("kind") == "tag" && trim(rule.text("tagKey")) == "" { return "A tag route needs a key" }
+        if rule.text("kind") == "cost_centre" && rule.text("costCentreId") == "" { return "A cost centre route needs a cost centre" }
+    }
+    if draft.rows("iacSources").length > 20 { return "At most 20 Terraform sources" }
+    var used: string[] = []
+    for src in draft.rows("iacSources") {
+        account := src.text("iacAccountId")
+        if includes(used,account) { return "Each IaC state scope can map to one repository" }
+        used.push(account)
+        if len(src.text("directory")) > 512 { return "Directory path is too long" }
+        if includes(split(src.text("directory"),"/"),"..") { return "Directory paths cannot contain .." }
+    }
+    return ""
+}
+
+// Server ids survive edits and reordering. New rows are deliberately id-less,
+// since the server assigns their ids when it accepts the entire settings form.
+export func updateRow(draft: Json, field: string, index: number, action: string, patch: Json) Json {
+    rows := draft.rows(field)
+    var updated: Json[] = []
+    swap := action == "up" ? index - 1 : action == "down" ? index + 1 : index
+    if action != "add" && (index < 0 || index >= rows.length || swap < 0 || swap >= rows.length) { return draft }
+    for i, row := range rows {
+        if i == index && action == "remove" { continue }
+        if i == index && action == "edit" { updated.push(row.merge(patch)) }
+        else if swap != index && i == index { updated.push(rows[swap]) }
+        else if swap != index && i == swap { updated.push(rows[index]) }
+        else { updated.push(row) }
+    }
+    if action == "add" { updated.push(patch) }
+    return draft.set(field,updated)
+}
+
+export func firstCentre(centres: Json) Json {
+    return Json { kind: "cost_centre", costCentreId: centres.at(0).text("id") }
+}
+
+export func newRoute(centres: Json, repos: Json) Json {
+    return Json { "match": firstCentre(centres), repo: repoOption(repos.get("rows").at(0)), labels: [], assignees: [] }
+}
+
+export func stateOptions(data: Json) Json[] {
+    var used: string[] = []
+    var options: Json[] = []
+    for state in data.rows("states") {
+        id := state.text("accountId")
+        if includes(used,id) { continue }
+        used.push(id)
+        name := id == "" ? "Organization-wide" : textOr(state.text("accountName"),id)
+        options.push(Json { accountId: state.get("accountId"), label: name + " (" + state.text("label") + ")" })
+    }
+    return options
+}
+
+export func newSource(draft: Json, scopes: Json[], repos: Json) Json {
+    var used: string[] = []
+    for source in draft.rows("iacSources") { used.push(source.text("iacAccountId")) }
+    for scope in scopes {
+        if !includes(used,scope.text("accountId")) {
+            return Json { iacAccountId: scope.get("accountId"), repo: repoOption(repos.get("rows").at(0)), baseBranch: null, directory: "" }
+        }
+    }
+    return jsonValue(null)
+}
+
+export func loadBranches(org: string, token: string, repo: Json) Json {
+    query := "?installationId=" + encodeUrlComponent(repo.text("installationId")) + "&repo=" + encodeUrlComponent(repo.text("fullName"))
+    return readJson(orgRequest(org,token,"GET","/github-issues/branches" + query,""))
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func repeatGhChar(ch: string, count: number) string {
+        var out = ""
+        for i := 0; i < count; i++ {
+            out = out + ch
+        }
+        return out
+    }
+
+    func fillGhStrings(val: string, count: number) string[] {
+        var out: string[] = []
+        for i := 0; i < count; i++ {
+            out.push(val)
+        }
+        return out
+    }
+
+    func fillGhJson(item: Json, count: number) Json[] {
+        var out: Json[] = []
+        for i := 0; i < count; i++ {
+            out.push(item)
+        }
+        return out
+    }
+
+    [test]
+    func route_order_identifiers_and_state_scopes_survive_independent_edits() {
+        repo := Json { installationId: 17, fullName: "example/checkout" }
+        repos := Json {
+            rows: [
+                repo.set("id", "example"),
+                Json { installationId: 18, id: "review", fullName: "review/catalog" },
+            ],
+        }
+        var emptyStrs: string[] = []
+        storedRoute := Json {
+            id: "stored",
+            repo,
+            labels: emptyStrs,
+            assignees: emptyStrs,
+            "match": Json { kind: "tag", tagKey: "env", tagValue: null },
+        }
+        initial := githubDraft(Json {
+            defaultRepo: repo,
+            updatedAt: "yesterday",
+            routes: [storedRoute],
+        })
+        added := updateRow(initial, "routes", -1, "add", newRoute(jsonValue([Json { id: "ops" }]), repos))
+        moved := updateRow(added, "routes", 1, "up", Json {})
+        changed := updateRow(moved, "routes", 0, "edit", Json { labels: ["review"] })
+
+        expectedRoutes := jsonValue([
+            Json {
+                repo,
+                labels: ["review"],
+                assignees: emptyStrs,
+                "match": Json { kind: "cost_centre", costCentreId: "ops" },
+            },
+            initial.rows("routes")[0],
+        ])
+        assert(changed.get("routes").equivalent(expectedRoutes))
+        assert(!changed.get("updatedAt").exists())
+        assert(updateRow(changed, "routes", 0, "up", Json {}).equivalent(changed))
+        assert(updateRow(changed, "routes", 0, "remove", Json {}).equivalent(initial))
+
+        scopes := stateOptions(Json {
+            states: [
+                Json { accountId: null, label: "Shared" },
+                Json { accountId: null, label: "Older" },
+                Json { accountId: "acct", accountName: "Example", label: "Prod" },
+            ],
+        })
+        assertEq(scopes.length, 2)
+        assert(scopes[0].equivalent(Json { accountId: null, label: "Organization-wide (Shared)" }))
+        assert(scopes[1].equivalent(Json { accountId: "acct", label: "Example (Prod)" }))
+
+        first := newSource(initial, scopes, repos)
+        assert(first.equivalent(Json { iacAccountId: null, repo, baseBranch: null, directory: "" }))
+        next := updateRow(initial, "iacSources", -1, "add", first)
+        second := newSource(next, scopes, repos)
+        assertEq(second.text("iacAccountId"), "acct")
+        assertEq(newSource(updateRow(next, "iacSources", -1, "add", second), scopes, repos).present(), false)
+    }
+
+    [test]
+    func github_validation_enforces_list_limits_destinations_and_directory_traversal() {
+        repo := Json { installationId: 17, fullName: "example/checkout" }
+        var emptyStrs: string[] = []
+        route := Json {
+            repo,
+            labels: emptyStrs,
+            assignees: emptyStrs,
+            "match": Json { kind: "tag", tagKey: "key", tagValue: null },
+        }
+        source := Json { repo, iacAccountId: null, baseBranch: null, directory: "infra/staging" }
+
+        cases := [
+            Json { input: Json {}, expected: "" },
+            Json { input: Json { enabled: true }, expected: "Choose a default repository before enabling" },
+            Json { input: Json { labels: fillGhStrings("label", 21) }, expected: "At most 20 labels" },
+            Json { input: Json { labels: [repeatGhChar("x", 51)] }, expected: "Labels must be 1 to 50 characters" },
+            Json { input: Json { assignees: fillGhStrings("test", 11) }, expected: "At most 10 assignees" },
+            Json { input: Json { routes: fillGhJson(route, 51) }, expected: "At most 50 routes" },
+            Json {
+                input: Json { routes: [route.set("match", Json { kind: "tag", tagKey: "  " })] },
+                expected: "A tag route needs a key",
+            },
+            Json {
+                input: Json { routes: [route.set("match", Json { kind: "cost_centre", costCentreId: "" })] },
+                expected: "A cost centre route needs a cost centre",
+            },
+            Json {
+                input: Json { routes: [route.set("labels", fillGhStrings("label", 21))] },
+                expected: "At most 20 labels per route",
+            },
+            Json {
+                input: Json { routes: [route.set("assignees", fillGhStrings("test", 11))] },
+                expected: "At most 10 assignees per route",
+            },
+            Json {
+                input: Json { iacSources: [source, source] },
+                expected: "Each IaC state scope can map to one repository",
+            },
+            Json {
+                input: Json { iacSources: fillGhJson(source, 21) },
+                expected: "At most 20 Terraform sources",
+            },
+            Json {
+                input: Json { iacSources: [source.set("directory", "../infra")] },
+                expected: "Directory paths cannot contain ..",
+            },
+            Json {
+                input: Json { iacSources: [source.set("directory", repeatGhChar("x", 513))] },
+                expected: "Directory path is too long",
+            },
+            Json {
+                input: Json { iacSources: [source.set("directory", "folder..name")] },
+                expected: "",
+            },
+        ]
+        for entry in cases {
+            draft := githubDraft(entry.get("input"))
+            assertEq(githubProblem(draft), entry.text("expected"))
+        }
+    }
+}

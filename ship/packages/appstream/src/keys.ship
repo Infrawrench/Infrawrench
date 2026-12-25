@@ -1,0 +1,157 @@
+import { utf8 } from "std/bytes"
+import { split, toLower, toUpper } from "std/str"
+import { InputEvent, evdevFromCode, keyEvent, keysymEvent } from "./input"
+
+// The host always has a US keyboard, and a browser won't say which one its
+// user has. So what is kept is the character, not the key: it goes out as
+// whichever US key types it, with Shift added or lifted where the two layouts
+// disagree. A character no US key types (£, é) goes as an X11 keysym.
+
+const SHIFT = 42
+
+// Each key, and what it types without and with Shift.
+const US_KEYS = [
+    ["Backquote", "`", "~"], ["Digit1", "1", "!"], ["Digit2", "2", "@"], ["Digit3", "3", "#"], ["Digit4", "4", "$"], ["Digit5", "5", "%"],
+    ["Digit6", "6", "^"], ["Digit7", "7", "&"], ["Digit8", "8", "*"], ["Digit9", "9", "("], ["Digit0", "0", ")"],
+    ["Minus", "-", "_"], ["Equal", "=", "+"], ["BracketLeft", "[", "{"], ["BracketRight", "]", "}"], ["Backslash", "\\", "|"],
+    ["Semicolon", ";", ":"], ["Quote", "'", "\""], ["Comma", ",", "<"], ["Period", ".", ">"], ["Slash", "/", "?"], ["Space", " ", " "]
+]
+
+struct UsKey {
+    // 0 when no US key types the character.
+    keycode: number
+    shift: bool
+}
+
+func usKey(character: string) UsKey {
+    upper := toUpper(character)
+    if upper >= "A" && upper <= "Z" && upper.length == 1 && toLower(upper) == toLower(character) { return UsKey { keycode: evdevFromCode("Key" + upper), shift: character == upper } }
+    for key in US_KEYS { if key[1] == character || key[2] == character { return UsKey { keycode: evdevFromCode(key[0]), shift: key[1] != character } } }
+    return UsKey { keycode: 0, shift: false }
+}
+
+func codePoint(character: string) number {
+    data := utf8(character)
+    first := data.at(0)
+    if first < 128 { return first }
+    count := first >= 240 ? 4 : (first >= 224 ? 3 : 2)
+    var value = first % (count == 2 ? 32 : (count == 3 ? 16 : 8))
+    var i = 1
+    for i < count {
+        value = value * 64 + data.at(i) % 64
+        i = i + 1
+    }
+    return value
+}
+
+// Latin-1 is its own keysym; the rest is the code point with a flag on top.
+export func keysymOf(character: string) number {
+    point := codePoint(character)
+    if (point >= 32 && point <= 126) || (point >= 160 && point <= 255) { return point }
+    return 16777216 + point
+}
+
+// The parts of a browser's key event that matter here.
+export struct KeyPress {
+    code: string
+    key: string
+    shift: bool
+    capsLock: bool
+}
+
+export struct Held {
+    code: string
+    // What was sent for it, which the release has to match.
+    keycode: number
+}
+
+export struct KeyState { held: Held[] }
+
+export func keyState() KeyState {
+    var held: Held[] = []
+    return KeyState { held }
+}
+
+func letGo(state: KeyState, code: string) number {
+    var keycode = 0
+    var rest: Held[] = []
+    for entry in state.held { if entry.code == code { keycode = entry.keycode } else { rest.push(entry) } }
+    state.held = rest
+    return keycode
+}
+
+export func pressKey(state: KeyState, event: KeyPress, timeMs: number) InputEvent[] {
+    var out: InputEvent[] = []
+    // Already down: the browser is repeating it. The host never repeats by
+    // itself, so each repeat is a release and a press.
+    before := letGo(state, event.code)
+    if before != 0 { out.push(keyEvent(timeMs, before, false)) }
+
+    if split(event.key, "").length != 1 {
+        position := evdevFromCode(event.code)
+        if position == 0 { return out }
+        state.held.push(Held { code: event.code, keycode: position })
+        out.push(keyEvent(timeMs, position, true))
+        return out
+    }
+    target := usKey(event.key)
+    if target.keycode == 0 {
+        // The host taps it, so there is nothing to let go of later.
+        keysym := keysymOf(event.key)
+        out.push(keysymEvent(timeMs, keysym, true))
+        out.push(keysymEvent(timeMs, keysym, false))
+        return out
+    }
+    // The host has Caps Lock on as well, and will apply it to a letter again.
+    letter := toLower(event.key) != toUpper(event.key)
+    wanted := event.capsLock && letter ? !target.shift : target.shift
+    // Put back at once: Shift may be let go of while the key is still down.
+    if wanted != event.shift { out.push(keyEvent(timeMs, SHIFT, wanted)) }
+    out.push(keyEvent(timeMs, target.keycode, true))
+    if wanted != event.shift { out.push(keyEvent(timeMs, SHIFT, event.shift)) }
+    state.held.push(Held { code: event.code, keycode: target.keycode })
+    return out
+}
+
+export func releaseKey(state: KeyState, code: string, timeMs: number) InputEvent[] {
+    keycode := letGo(state, code)
+    if keycode == 0 { return [] }
+    return [keyEvent(timeMs, keycode, false)]
+}
+
+// A window that loses the keyboard never hears its keys go up.
+export func releaseAll(state: KeyState, timeMs: number) InputEvent[] {
+    var out: InputEvent[] = []
+    for entry in state.held { out.push(keyEvent(timeMs, entry.keycode, false)) }
+    state.held = []
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func sent(events: InputEvent[]) string {
+        var text = ""
+        for event in events { text = text + (text == "" ? "" : " ") + (event.pressed ? "+" : "-") + event.value }
+        return text
+    }
+
+    [test]
+    func a_key_lets_go_of_what_it_pressed_even_after_shift_is_up() {
+        state := keyState()
+        // On a British keyboard @ is where the host expects a quote.
+        assertEq(sent(pressKey(state, KeyPress { code: "Quote", key: "@", shift: true, capsLock: false }, 1)), "+3")
+        assertEq(sent(releaseKey(state, "Quote", 2)), "-3")
+        assertEq(sent(releaseKey(state, "Quote", 3)), "")
+    }
+
+    [test]
+    func caps_lock_is_not_applied_twice() {
+        state := keyState()
+        assertEq(sent(pressKey(state, KeyPress { code: "KeyA", key: "A", shift: false, capsLock: true }, 1)), "+30")
+        assertEq(sent(releaseAll(state, 2)), "-30")
+        // Without it the host needs Shift for a moment.
+        assertEq(sent(pressKey(state, KeyPress { code: "KeyA", key: "A", shift: false, capsLock: false }, 3)), "+42 +30 -42")
+    }
+}

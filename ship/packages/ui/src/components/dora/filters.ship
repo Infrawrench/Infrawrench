@@ -1,0 +1,111 @@
+import { readJson } from "std/json"
+import { isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+import { floor, finite, parseNumber } from "std/math"
+import { split, trim, toLower, replace, len, join } from "std/str"
+import { invalid, strings } from "../records"
+import { queryString } from "../query"
+
+export func windowQuery(raw: string, time: number) string {
+    filters := readJson(raw)
+    n := parseNumber(filters.text("days"))
+    days := includes([7,30,90,180,365],n) ? n : 30
+    var params = Json { from: isoFromMillis(time-days*86400000), to: isoFromMillis(time) }
+    if filters.text("dimension") != "" {
+        params = params.set("dimension",filters.text("dimension"))
+        if filters.text("value") != "" { params = params.set("value",filters.text("value")) }
+    }
+    detail := queryString(params)
+    if filters.text("group") != "" { params = params.set("groupBy",filters.text("group")) }
+    return Json { detail, report: queryString(params) }.encode()
+}
+
+func patterns(raw: string) string[] {
+    var seen: string[] = []
+    var values: string[] = []
+    for part in split(replace(raw,",","\n"),"\n") {
+        value := trim(part)
+        key := toLower(value)
+        if key != "" && !includes(seen,key) {
+            seen.push(key)
+            values.push(value)
+        }
+    }
+    return values
+}
+
+func tooMany(values: string[]) bool {
+    if values.length > 50 { return true }
+    for value in values {
+        if len(value) > 100 { return true }
+    }
+    return false
+}
+
+export func editSettings(raw: string) string {
+    data := readJson(raw)
+    if data.get("error").present() { return raw }
+    return data.merge(Json {
+        production: join(strings(data.rows("productionEnvironments")),"\n"),
+        pipelines: join(strings(data.rows("pipelinePatterns")),"\n")
+    }).encode()
+}
+
+export func settings(raw: string) string {
+    data := readJson(raw)
+    failureWindowHours := parseNumber(data.text("failureWindowHours"))
+    if !finite(failureWindowHours) || failureWindowHours != floor(failureWindowHours) || failureWindowHours < 1 || failureWindowHours > 720 {
+        return invalid("The failure window must be a whole number of hours from 1 to 720.")
+    }
+    productionEnvironments := patterns(data.text("production"))
+    pipelinePatterns := patterns(data.text("pipelines"))
+    if tooMany(productionEnvironments) || tooMany(pipelinePatterns) {
+        return invalid("Check the patterns: at most 50, each at most 100 characters.")
+    }
+    if productionEnvironments.length == 0 { return invalid("Name at least one production environment.") }
+    return Json {
+        failureWindowHours, productionEnvironments, pipelinePatterns, countFailedDeploys: data.get("countFailedDeploys"),
+        includeResourceChanges: data.get("includeResourceChanges"), digestEnabled: data.get("digestEnabled")
+    }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { isoMillis } from "std/time"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func delivery_window_query_and_settings_validate_time_windows_and_patterns() {
+        nowMs := isoMillis("2026-12-15T10:00:00Z")
+        queryRes := readJson(windowQuery(
+            Json {
+                days: "7",
+                dimension: "custom + role",
+                value: "team & partners",
+                group: "service"
+            }.encode(),
+            nowMs
+        ))
+        reportQuery := queryRes.text("report")
+        detailQuery := queryRes.text("detail")
+        assertContains(reportQuery, "from=2026-12-08T10%3A00%3A00.000Z")
+        assertContains(reportQuery, "value=team+%26+partners")
+        assertEq(reportQuery, detailQuery + "&groupBy=service")
+
+        form := Json {
+            production: "prod,\nProd, live",
+            pipelines: " *web*",
+            failureWindowHours: "24",
+            countFailedDeploys: true,
+            includeResourceChanges: true,
+            digestEnabled: false
+        }
+        parsed := readJson(settings(form.encode()))
+        assertEq(parsed.text("error"), "")
+        assertEq(strings(parsed.rows("productionEnvironments")), ["prod", "live"])
+        assertEq(strings(parsed.rows("pipelinePatterns")), ["*web*"])
+
+        badWindow := readJson(settings(form.set("failureWindowHours", "1.5").encode()))
+        assert(badWindow.text("error") != "")
+    }
+}

@@ -1,0 +1,95 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { oauthCredentialKey, pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { usCloudHost, euCloudHost } from "./api"
+
+export func validateOAuthHost(credentials: Json) string {
+    if credentials.kind() != "object" { return "" }
+    oauthVal := credentials.get(oauthCredentialKey())
+    if !oauthVal.present() { return "" }
+    if oauthVal.kind() == "string" && oauthVal.asText() == "" { return "" }
+    if trim(credentials.text("host")) != "" {
+        return "Connect with PostHog works for PostHog Cloud only. For a self-hosted instance, clear the connection and use a personal API key."
+    }
+    return ""
+}
+
+func asStrings(val: Json) string[] {
+    if val.kind() != "array" { return [] }
+    var out: string[] = []
+    for item in val.list() {
+        s := item.asText()
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+func getJsonViaHttp(httpService: HttpHostServices, token: string, url: string) Json {
+    res := typedRestRequest(Json {
+        vendor: "PostHog",
+        url,
+        errorPath: url,
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + token,
+            Accept: "application/json"
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") { return jsonValue(null) }
+    parsed := res.get("body")
+    return parsed.kind() == "object" ? parsed : jsonValue(null)
+}
+
+export func completePostHogOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    raw := tokens.get("raw")
+    reported := toLower(raw.text("posthog_region"))
+    region := reported == "eu" ? "eu" : "us"
+    base := region == "eu" ? euCloudHost() : usCloudHost()
+    accessToken := tokens.text("accessToken")
+    var credentials = Json { region }
+
+    var orgId = ""
+    orgs := asStrings(raw.get("scoped_organizations"))
+    if orgs.length == 1 {
+        orgId = orgs[0]
+    } else if orgs.length == 0 {
+        teams := asStrings(raw.get("scoped_teams"))
+        if teams.length > 0 {
+            project := getJsonViaHttp(
+                httpService,
+                accessToken,
+                base + "/api/projects/" + pathEncode(teams[0]) + "/"
+            )
+            if project.kind() == "object" {
+                orgField := project.get("organization")
+                if orgField.kind() == "string" {
+                    orgId = orgField.asText()
+                } else if orgField.kind() == "object" && orgField.get("id").present() {
+                    orgId = orgField.text("id")
+                }
+            }
+        }
+    }
+    if orgId != "" {
+        credentials = credentials.set("organizationId", jsonValue(orgId))
+    }
+
+    orgSegment := orgId != "" ? pathEncode(orgId) : "@current"
+    org := getJsonViaHttp(
+        httpService,
+        accessToken,
+        base + "/api/organizations/" + orgSegment + "/"
+    )
+    orgName := org.kind() == "object" && org.get("name").kind() == "string" ? org.text("name") : ""
+    if orgName != "" {
+        return Json {
+            credentials,
+            accountName: "PostHog (" + orgName + ")"
+        }
+    }
+    return Json { credentials }
+}

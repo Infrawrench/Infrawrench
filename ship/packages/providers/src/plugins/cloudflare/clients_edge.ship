@@ -1,0 +1,1943 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, startsWith, toUpper } from "std/str"
+import { min, finite, floor } from "std/math"
+import { uuid } from "std/crypto"
+import { utf8 } from "std/bytes"
+import { Dict, includes } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    cfGet, cfPost, cfPut, cfPatch, cfDelete, cfListPaged,
+    getAccountId, listZonesRaw, resolveZoneName,
+    collectPerParent, collectPerZone, applyAuthErrorHint,
+    nowIso, strVal, numVal, parseNumJson, splitCsv, splitSlash2, splitSlash3
+} from "./api"
+
+// ── Tunnels ─────────────────────────────────────────────────────────────────
+
+func mapTunnel(t: Json, accountId: string) Json {
+    id := t.text("id")
+    name := t.text("name")
+    conns := t.rows("connections")
+    status := t.text("status") != "" ? t.text("status") : (conns.length > 0 ? "active" : "inactive")
+    createdAt := t.text("created_at")
+    return Json {
+        id: accountId + ":tunnel:" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "tunnel",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields: Json {
+            name,
+            status,
+            tunnelType: t.text("tun_type"),
+            remoteConfig: t.flag("remote_config"),
+            connectionsCount: conns.length,
+            createdAt
+        },
+        resolvedOutputs: Json { tunnelId: id },
+        secretStates: [],
+        externalId: id,
+        createdAt: createdAt != "" ? createdAt : nowIso(),
+        updatedAt: nowIso()
+    }
+}
+
+export func listTunnels(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/cfd_tunnel", Json {}, 100, 100)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for t in res.rows("items") {
+        if t.text("deleted_at") != "" { continue }
+        out.push(mapTunnel(t, accountId))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func createTunnel(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    secret := utf8(uuid()).base64()
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/cfd_tunnel", Json {
+        name: fields.text("name"),
+        tunnel_secret: secret
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapTunnel(res.get("result"), accountId) }
+}
+
+export func deleteTunnel(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/cfd_tunnel/" + pathEncode(externalId))
+}
+
+export func getTunnelToken(state: Dict<Json>, httpService: HttpHostServices, tunnelExternalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/cfd_tunnel/" + pathEncode(tunnelExternalId) + "/token", Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, text: res.get("result").asText() }
+}
+
+export func setTunnelIngress(state: Dict<Json>, httpService: HttpHostServices, tunnelExternalId: string, hostname: string, service: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfPut(
+        state,
+        httpService,
+        "/accounts/" + acctRes.text("accountId") + "/cfd_tunnel/" + pathEncode(tunnelExternalId) + "/configurations",
+        Json {
+            config: Json {
+                ingress: [
+                    Json { hostname, service },
+                    Json { service: "http_status:404" }
+                ]
+            }
+        }
+    )
+}
+
+export func exportTunnelCredential(state: Dict<Json>, httpService: HttpHostServices, resource: Json) Json {
+    extId := resource.text("externalId")
+    tokRes := getTunnelToken(state, httpService, extId)
+    if !tokRes.flag("ok") { return tokRes }
+    token := tokRes.text("text")
+    name := resource.get("fields").text("name") != "" ? resource.get("fields").text("name") : (extId != "" ? extId : "tunnel")
+    return Json {
+        ok: true,
+        result: Json {
+            content: token,
+            filename: name + ".token",
+            mimeType: "text/plain",
+            fields: [
+                Json { label: "Tunnel ID", value: extId },
+                Json { label: "Run Token", value: token, sensitive: true, hint: "Paste into cloudflared" }
+            ],
+            warning: "Run with: cloudflared tunnel run --token <token>. Anyone with this token can impersonate the tunnel. Rotate via the Cloudflare dashboard if exposed."
+        }
+    }
+}
+
+// ── SSL Certificates ────────────────────────────────────────────────────────
+
+func mapSSLCertificate(cert: Json, accountId: string, zoneId: string, zoneName: string) Json {
+    id := cert.text("id")
+    var hosts = ""
+    if cert.get("hosts").kind() == "array" {
+        var hList: string[] = []
+        for h in cert.rows("hosts") { hList.push(h.asText()) }
+        hosts = join(hList, ", ")
+    } else {
+        hosts = cert.text("hosts")
+    }
+    certsArr := cert.rows("certificates")
+    firstCert := certsArr.length > 0 ? certsArr[0] : Json {}
+    issuer := firstCert.text("issuer") != "" ? firstCert.text("issuer") : cert.text("certificate_authority")
+    sig := cert.text("signature") != "" ? cert.text("signature") : firstCert.text("signature")
+    timestamp := nowIso()
+    return Json {
+        id: accountId + ":ssl-certificate:" + zoneId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "ssl-certificate",
+        accountId,
+        displayName: hosts != "" ? hosts : "Certificate " + substring(id, 0, min(8, len(id))),
+        fields: Json {
+            hosts,
+            issuer,
+            status: cert.text("status"),
+            "type": cert.text("type"),
+            expiresOn: firstCert.text("expires_on"),
+            signature: sig,
+            zoneName
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: zoneId + "/" + id,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func listAllSSLCertificates(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            res := cfListPaged(state, httpService, "/zones/" + zoneId + "/custom_certificates", Json {}, 50, 100)
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for c in res.rows("items") { part.push(mapSSLCertificate(c, accountId, zoneId, zoneName)) }
+            return Json { ok: true, items: part }
+        },
+        "SSL certificates",
+        "Zone · SSL and Certificates:Read"
+    )
+}
+
+export func createSSLCertificate(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create an SSL certificate" } }
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/custom_certificates", Json {
+        certificate: fields.text("certificate"),
+        private_key: fields.text("privateKey")
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapSSLCertificate(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func deleteSSLCertificate(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid SSL certificate ID" } }
+    return cfDelete(state, httpService, "/zones/" + pair.text("first") + "/custom_certificates/" + pair.text("second"))
+}
+
+// ── Page Rules ──────────────────────────────────────────────────────────────
+
+func mapPageRule(rule: Json, accountId: string, zoneId: string, zoneName: string) Json {
+    id := rule.text("id")
+    var tParts: string[] = []
+    for t in rule.rows("targets") {
+        c := t.get("constraint")
+        tParts.push(c.kind() == "object" ? c.text("value") : "")
+    }
+    targets := join(tParts, ", ")
+    var aParts: string[] = []
+    for a in rule.rows("actions") { aParts.push(a.text("id")) }
+    actions := join(aParts, ", ")
+    createdOn := rule.text("created_on")
+    modifiedOn := rule.text("modified_on")
+    return Json {
+        id: accountId + ":page-rule:" + zoneId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "page-rule",
+        accountId,
+        displayName: targets != "" ? targets : "Rule " + substring(id, 0, min(8, len(id))),
+        fields: Json {
+            targets,
+            actions,
+            status: rule.text("status"),
+            priority: numVal(rule.get("priority"), 0),
+            createdOn,
+            modifiedOn,
+            zoneName
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: zoneId + "/" + id,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: createdOn != "" ? createdOn : nowIso(),
+        updatedAt: modifiedOn != "" ? modifiedOn : nowIso()
+    }
+}
+
+export func listAllPageRules(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            res := cfGet(state, httpService, "/zones/" + zoneId + "/pagerules", Json {})
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for r in res.get("result").list() { part.push(mapPageRule(r, accountId, zoneId, zoneName)) }
+            return Json { ok: true, items: part }
+        },
+        "page rules",
+        "Zone · Page Rules:Read"
+    )
+}
+
+export func createPageRule(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create a page rule" } }
+    var actionObj = Json { id: fields.text("action") }
+    if fields.text("actionValue") != "" {
+        actionObj = actionObj.set("value", jsonValue(fields.text("actionValue")))
+    }
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/pagerules", Json {
+        targets: [Json { target: "url", constraint: Json { operator: "matches", value: fields.text("urlPattern") } }],
+        actions: [actionObj],
+        status: "active"
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapPageRule(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func editPageRule(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid page rule ID" } }
+    zoneId := pair.text("first")
+    ruleId := pair.text("second")
+    curRes := cfGet(state, httpService, "/zones/" + zoneId + "/pagerules/" + ruleId, Json {})
+    if !curRes.flag("ok") { return curRes }
+    cur := curRes.get("result")
+    rawStatus := fields.text("status") != "" ? fields.text("status") : cur.text("status")
+    status := rawStatus == "active" || rawStatus == "disabled" ? rawStatus : "active"
+    var body = Json {
+        targets: cur.get("targets").kind() == "array" ? cur.get("targets") : jsonValue([]),
+        actions: cur.get("actions").kind() == "array" ? cur.get("actions") : jsonValue([]),
+        status
+    }
+    prioNum := parseNumJson(fields.text("priority"))
+    if prioNum.kind() == "number" { body = body.set("priority", prioNum) }
+    res := cfPut(state, httpService, "/zones/" + zoneId + "/pagerules/" + ruleId, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapPageRule(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func deletePageRule(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid page rule ID" } }
+    return cfDelete(state, httpService, "/zones/" + pair.text("first") + "/pagerules/" + pair.text("second"))
+}
+
+// ── Firewall Rules & Rules Engine (Rate Limit / Redirect / Cache) ───────────
+
+func findPhaseRuleset(state: Dict<Json>, httpService: HttpHostServices, zoneId: string, phase: string) Json {
+    res := cfListPaged(state, httpService, "/zones/" + zoneId + "/rulesets", Json {}, 50, 50)
+    if !res.flag("ok") { return res }
+    for rs in res.rows("items") {
+        if rs.text("phase") == phase { return Json { ok: true, found: true, ruleset: rs } }
+    }
+    return Json { ok: true, found: false, ruleset: null }
+}
+
+func validateFirewallAction(raw: string) Json {
+    act := raw == "" ? "block" : raw
+    allowed := ["block", "challenge", "js_challenge", "managed_challenge", "log", "skip"]
+    if !includes(allowed, act) {
+        return Json {
+            ok: false,
+            error: "Cloudflare plugin: \"" + act + "\" is not a valid WAF custom-rule action. Cloudflare accepts " + join(allowed, ", ") + "."
+        }
+    }
+    return Json { ok: true, action: act }
+}
+
+func mapFirewallRule(rule: Json, accountId: string, zoneId: string, zoneName: string, rulesetId: string) Json {
+    id := rule.text("id")
+    desc := rule.text("description")
+    extId := rulesetId != "" ? zoneId + "/" + rulesetId + "/" + id : zoneId + "/" + id
+    enabled := rule.get("enabled").kind() == "boolean" ? rule.flag("enabled") : true
+    var fields = Json {
+        description: desc,
+        expression: rule.text("expression"),
+        action: rule.text("action"),
+        enabled,
+        zoneName
+    }
+    if rule.get("priority").present() && rule.get("priority").kind() != "null" {
+        fields = fields.set("priority", jsonValue(numVal(rule.get("priority"), 0)))
+    }
+    timestamp := nowIso()
+    return Json {
+        id: accountId + ":firewall-rule:" + extId,
+        pluginId: "cloudflare",
+        resourceTypeId: "firewall-rule",
+        accountId,
+        displayName: desc != "" ? desc : "Rule " + substring(id, 0, min(8, len(id))),
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: extId,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func listAllFirewallRules(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            found := findPhaseRuleset(state, httpService, zoneId, "http_request_firewall_custom")
+            if !found.flag("ok") { return found }
+            var part: Json[] = []
+            if found.flag("found") {
+                rsId := found.get("ruleset").text("id")
+                fullRes := cfGet(state, httpService, "/zones/" + zoneId + "/rulesets/" + rsId, Json {})
+                if !fullRes.flag("ok") { return fullRes }
+                for r in fullRes.get("result").rows("rules") {
+                    part.push(mapFirewallRule(r, accountId, zoneId, zoneName, rsId))
+                }
+            }
+            return Json { ok: true, items: part }
+        },
+        "firewall rules",
+        "Zone · Zone WAF:Read"
+    )
+}
+
+export func createFirewallRule(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create a firewall rule" } }
+    actRes := validateFirewallAction(fields.text("action"))
+    if !actRes.flag("ok") { return actRes }
+
+    var rulesetId = ""
+    found := findPhaseRuleset(state, httpService, zoneId, "http_request_firewall_custom")
+    if found.flag("ok") && found.flag("found") {
+        rulesetId = found.get("ruleset").text("id")
+    }
+    ruleBody := Json {
+        description: fields.text("description"),
+        expression: fields.text("expression"),
+        action: actRes.text("action"),
+        enabled: true
+    }
+    var resultRule = Json {}
+    if rulesetId != "" {
+        res := cfPost(state, httpService, "/zones/" + zoneId + "/rulesets/" + rulesetId + "/rules", ruleBody)
+        if !res.flag("ok") { return res }
+        rules := res.get("result").rows("rules")
+        resultRule = rules.length > 0 ? rules[rules.length - 1] : res.get("result")
+    } else {
+        res := cfPost(state, httpService, "/zones/" + zoneId + "/rulesets", Json {
+            name: "Custom Firewall Rules",
+            kind: "zone",
+            phase: "http_request_firewall_custom",
+            rules: [ruleBody]
+        })
+        if !res.flag("ok") { return res }
+        full := res.get("result")
+        rulesetId = full.text("id")
+        rules := full.rows("rules")
+        resultRule = rules.length > 0 ? rules[0] : full
+    }
+    return Json { ok: true, item: mapFirewallRule(resultRule, accountId, zoneId, resolveZoneName(state, httpService, zoneId), rulesetId) }
+}
+
+export func editFirewallRule(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    parts := splitSlash3(externalId)
+    if !parts.flag("ok") { return Json { ok: false, error: "Invalid firewall rule ID" } }
+    zoneId := parts.text("first")
+    rulesetId := parts.text("second")
+    ruleId := parts.text("third")
+    actRes := validateFirewallAction(fields.text("action"))
+    if !actRes.flag("ok") { return actRes }
+    res := cfPatch(state, httpService, "/zones/" + zoneId + "/rulesets/" + rulesetId + "/rules/" + ruleId, Json {
+        description: fields.text("description"),
+        expression: fields.text("expression"),
+        action: actRes.text("action"),
+        enabled: fields.text("enabled") != "false"
+    })
+    if !res.flag("ok") { return res }
+    full := res.get("result")
+    var updated = full.set("id", jsonValue(ruleId))
+    for r in full.rows("rules") {
+        if r.text("id") == ruleId { updated = r; break }
+    }
+    return Json { ok: true, item: mapFirewallRule(updated, accountId, zoneId, resolveZoneName(state, httpService, zoneId), rulesetId) }
+}
+
+export func deleteFirewallRule(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    parts := splitSlash3(externalId)
+    if !parts.flag("ok") { return Json { ok: false, error: "Invalid firewall rule ID" } }
+    return cfDelete(state, httpService, "/zones/" + parts.text("first") + "/rulesets/" + parts.text("second") + "/rules/" + parts.text("third"))
+}
+
+// Generic phase rules (rate-limit-rule, redirect-rule, cache-rule)
+func phaseSpecInfo(typeId: string) Json {
+    if typeId == "rate-limit-rule" {
+        return Json {
+            phase: "http_ratelimit",
+            rulesetName: "Rate Limiting Rules",
+            errorNoun: "rate limiting rules",
+            scopeHint: "Zone · Zone WAF:Read"
+        }
+    }
+    if typeId == "redirect-rule" {
+        return Json {
+            phase: "http_request_dynamic_redirect",
+            rulesetName: "Redirect Rules",
+            errorNoun: "redirect rules",
+            scopeHint: "Zone · Dynamic Redirect:Read"
+        }
+    }
+    return Json {
+        phase: "http_request_cache_settings",
+        rulesetName: "Cache Rules",
+        errorNoun: "cache rules",
+        scopeHint: "Zone · Cache Settings:Read"
+    }
+}
+
+func mapPhaseRule(typeId: string, rule: Json, accountId: string, zoneId: string, zoneName: string, rulesetId: string) Json {
+    id := rule.text("id")
+    extId := zoneId + "/" + rulesetId + "/" + id
+    enabled := rule.get("enabled").kind() == "boolean" ? rule.flag("enabled") : true
+    desc := rule.text("description")
+    var fields = Json {}
+    var disp = ""
+
+    if typeId == "rate-limit-rule" {
+        rl := rule.get("ratelimit")
+        var chars: string[] = []
+        if rl.kind() == "object" {
+            for c in rl.rows("characteristics") { chars.push(c.asText()) }
+        }
+        rpp := rl.kind() == "object" ? numVal(rl.get("requests_per_period"), 0) : 0
+        period := rl.kind() == "object" ? numVal(rl.get("period"), 0) : 0
+        fields = Json {
+            description: desc,
+            expression: rule.text("expression"),
+            action: rule.text("action") != "" ? rule.text("action") : "block",
+            enabled,
+            requestsPerPeriod: rpp,
+            period,
+            characteristics: join(chars, ", "),
+            zoneName
+        }
+        disp = desc != "" ? desc : "" + rpp + "/" + period + "s"
+    } else if typeId == "redirect-rule" {
+        ap := rule.get("action_parameters")
+        fv := ap.kind() == "object" ? ap.get("from_value") : Json {}
+        tu := fv.kind() == "object" ? fv.get("target_url") : Json {}
+        target := tu.kind() == "object" ? (tu.text("value") != "" ? tu.text("value") : tu.text("expression")) : ""
+        fields = Json {
+            description: desc,
+            expression: rule.text("expression"),
+            action: rule.text("action") != "" ? rule.text("action") : "redirect",
+            enabled,
+            target,
+            statusCode: fv.kind() == "object" ? numVal(fv.get("status_code"), 0) : 0,
+            preserveQuery: fv.kind() == "object" && fv.flag("preserve_query_string"),
+            zoneName
+        }
+        disp = desc != "" ? desc : (target != "" ? target : "Redirect")
+    } else {
+        ap := rule.get("action_parameters")
+        edgeTtl := ap.kind() == "object" ? ap.get("edge_ttl") : Json {}
+        cacheOn := ap.kind() == "object" && ap.flag("cache")
+        fields = Json {
+            description: desc,
+            expression: rule.text("expression"),
+            action: rule.text("action") != "" ? rule.text("action") : "set_cache_settings",
+            enabled,
+            cache: cacheOn,
+            zoneName
+        }
+        if edgeTtl.kind() == "object" && edgeTtl.get("default").present() && edgeTtl.get("default").kind() != "null" {
+            fields = fields.set("edgeTtl", jsonValue(numVal(edgeTtl.get("default"), 0)))
+        }
+        disp = desc != "" ? desc : (cacheOn ? "Cache" : "Bypass cache")
+    }
+
+    timestamp := nowIso()
+    return Json {
+        id: accountId + ":" + typeId + ":" + extId,
+        pluginId: "cloudflare",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: disp,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: extId,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func buildPhaseRuleBody(typeId: string, fields: Json) Json {
+    enabled := fields.text("enabled") != "false"
+    if typeId == "rate-limit-rule" {
+        rawAct := fields.text("action")
+        act := includes(["block", "challenge", "js_challenge", "managed_challenge", "log"], rawAct) ? rawAct : "block"
+        chars := splitCsv(fields.text("characteristics") != "" ? fields.text("characteristics") : "ip.src")
+        period := numVal(fields.get("period"), 60)
+        rpp := numVal(fields.get("requestsPerPeriod"), 100)
+        mitTimeout := numVal(fields.get("mitigationTimeout"), period)
+        return Json {
+            description: fields.text("description"),
+            expression: fields.text("expression"),
+            action: act,
+            enabled,
+            ratelimit: Json {
+                characteristics: chars,
+                period,
+                requests_per_period: rpp,
+                mitigation_timeout: mitTimeout
+            }
+        }
+    }
+    if typeId == "redirect-rule" {
+        sc := numVal(fields.get("statusCode"), 301)
+        validSc := (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) ? sc : 301
+        return Json {
+            description: fields.text("description"),
+            expression: fields.text("expression"),
+            action: "redirect",
+            enabled,
+            action_parameters: Json {
+                from_value: Json {
+                    target_url: Json { value: fields.text("target") },
+                    status_code: validSc,
+                    preserve_query_string: fields.text("preserveQuery") == "true"
+                }
+            }
+        }
+    }
+    cacheOn := fields.text("cache") != "false"
+    var ap = Json { cache: cacheOn }
+    edgeTtlNum := parseNumJson(fields.text("edgeTtl"))
+    if cacheOn && edgeTtlNum.kind() == "number" {
+        ap = ap.set("edge_ttl", Json { mode: "override_origin", default: edgeTtlNum })
+    }
+    return Json {
+        description: fields.text("description"),
+        expression: fields.text("expression"),
+        action: "set_cache_settings",
+        enabled,
+        action_parameters: ap
+    }
+}
+
+export func listAllPhaseRules(state: Dict<Json>, httpService: HttpHostServices, accountId: string, typeId: string) Json {
+    spec := phaseSpecInfo(typeId)
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            found := findPhaseRuleset(state, httpService, zoneId, spec.text("phase"))
+            if !found.flag("ok") { return found }
+            var part: Json[] = []
+            if found.flag("found") {
+                rsId := found.get("ruleset").text("id")
+                fullRes := cfGet(state, httpService, "/zones/" + zoneId + "/rulesets/" + rsId, Json {})
+                if !fullRes.flag("ok") { return fullRes }
+                for r in fullRes.get("result").rows("rules") {
+                    part.push(mapPhaseRule(typeId, r, accountId, zoneId, zoneName, rsId))
+                }
+            }
+            return Json { ok: true, items: part }
+        },
+        spec.text("errorNoun"),
+        spec.text("scopeHint")
+    )
+}
+
+export func createPhaseRule(state: Dict<Json>, httpService: HttpHostServices, accountId: string, typeId: string, fields: Json, parentExternalId: string) Json {
+    spec := phaseSpecInfo(typeId)
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create a " + spec.text("errorNoun") } }
+    var rulesetId = ""
+    found := findPhaseRuleset(state, httpService, zoneId, spec.text("phase"))
+    if found.flag("ok") && found.flag("found") { rulesetId = found.get("ruleset").text("id") }
+    ruleBody := buildPhaseRuleBody(typeId, fields)
+    var resultRule = Json {}
+    if rulesetId != "" {
+        res := cfPost(state, httpService, "/zones/" + zoneId + "/rulesets/" + rulesetId + "/rules", ruleBody)
+        if !res.flag("ok") { return res }
+        rules := res.get("result").rows("rules")
+        resultRule = rules.length > 0 ? rules[rules.length - 1] : res.get("result")
+    } else {
+        res := cfPost(state, httpService, "/zones/" + zoneId + "/rulesets", Json {
+            name: spec.text("rulesetName"),
+            kind: "zone",
+            phase: spec.text("phase"),
+            rules: [ruleBody]
+        })
+        if !res.flag("ok") { return res }
+        full := res.get("result")
+        rulesetId = full.text("id")
+        rules := full.rows("rules")
+        resultRule = rules.length > 0 ? rules[0] : full
+    }
+    return Json { ok: true, item: mapPhaseRule(typeId, resultRule, accountId, zoneId, resolveZoneName(state, httpService, zoneId), rulesetId) }
+}
+
+export func editPhaseRule(state: Dict<Json>, httpService: HttpHostServices, accountId: string, typeId: string, externalId: string, fields: Json) Json {
+    parts := splitSlash3(externalId)
+    if !parts.flag("ok") { return Json { ok: false, error: "Invalid rule ID" } }
+    zoneId := parts.text("first")
+    rulesetId := parts.text("second")
+    ruleId := parts.text("third")
+    ruleBody := buildPhaseRuleBody(typeId, fields)
+    res := cfPatch(state, httpService, "/zones/" + zoneId + "/rulesets/" + rulesetId + "/rules/" + ruleId, ruleBody)
+    if !res.flag("ok") { return res }
+    full := res.get("result")
+    var updated = full.set("id", jsonValue(ruleId))
+    for r in full.rows("rules") {
+        if r.text("id") == ruleId { updated = r; break }
+    }
+    return Json { ok: true, item: mapPhaseRule(typeId, updated, accountId, zoneId, resolveZoneName(state, httpService, zoneId), rulesetId) }
+}
+
+export func deletePhaseRule(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    parts := splitSlash3(externalId)
+    if !parts.flag("ok") { return Json { ok: false, error: "Invalid rule ID" } }
+    return cfDelete(state, httpService, "/zones/" + parts.text("first") + "/rulesets/" + parts.text("second") + "/rules/" + parts.text("third"))
+}
+
+// ── IP Access Rules ─────────────────────────────────────────────────────────
+
+func mapIpAccessRule(rule: Json, accountId: string, zoneId: string, zoneName: string) Json {
+    id := rule.text("id")
+    cfg := rule.get("configuration")
+    target := cfg.kind() == "object" ? cfg.text("target") : ""
+    val := cfg.kind() == "object" ? cfg.text("value") : ""
+    mode := rule.text("mode")
+    notes := rule.text("notes")
+    var disp = notes
+    if disp == "" && (mode != "" || val != "") { disp = mode + " " + val }
+    if disp == "" { disp = "Rule " + substring(id, 0, min(8, len(id))) }
+    timestamp := nowIso()
+    return Json {
+        id: accountId + ":ip-access-rule:" + zoneId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "ip-access-rule",
+        accountId,
+        displayName: disp,
+        fields: Json { mode, target, value: val, notes, zoneName },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: zoneId + "/" + id,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func listAllIpAccessRules(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            res := cfListPaged(state, httpService, "/zones/" + zoneId + "/firewall/access_rules/rules", Json {}, 100, 100)
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for r in res.rows("items") { part.push(mapIpAccessRule(r, accountId, zoneId, zoneName)) }
+            return Json { ok: true, items: part }
+        },
+        "IP access rules",
+        "Zone · Firewall Services:Read"
+    )
+}
+
+export func createIpAccessRule(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create an IP access rule" } }
+    var body = Json {
+        mode: fields.text("mode") != "" ? fields.text("mode") : "block",
+        configuration: Json {
+            target: fields.text("target") != "" ? fields.text("target") : "ip",
+            value: fields.text("value")
+        }
+    }
+    if fields.text("notes") != "" { body = body.set("notes", jsonValue(fields.text("notes"))) }
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/firewall/access_rules/rules", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapIpAccessRule(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func editIpAccessRule(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid IP access rule ID" } }
+    zoneId := pair.text("first")
+    ruleId := pair.text("second")
+    var body = Json {}
+    if fields.text("mode") != "" { body = body.set("mode", jsonValue(fields.text("mode"))) }
+    if fields.get("notes").present() { body = body.set("notes", jsonValue(fields.text("notes"))) }
+    res := cfPatch(state, httpService, "/zones/" + zoneId + "/firewall/access_rules/rules/" + ruleId, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapIpAccessRule(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func deleteIpAccessRule(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid IP access rule ID" } }
+    return cfDelete(state, httpService, "/zones/" + pair.text("first") + "/firewall/access_rules/rules/" + pair.text("second"))
+}
+
+// ── Access Applications & Policies ──────────────────────────────────────────
+
+func normalizeAppType(raw: string) string {
+    allowed := [
+        "self_hosted", "saas", "ssh", "vnc", "app_launcher", "warp", "biso",
+        "bookmark", "dash_sso", "infrastructure", "rdp", "mcp", "mcp_portal", "proxy_endpoint"
+    ]
+    return includes(allowed, raw) ? raw : "self_hosted"
+}
+
+func mapAccessApplication(app: Json, accountId: string) Json {
+    id := app.text("id")
+    name := app.text("name")
+    domain := app.text("domain")
+    createdAt := app.text("created_at")
+    updatedAt := app.text("updated_at")
+    return Json {
+        id: accountId + ":access-application:" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "access-application",
+        accountId,
+        displayName: name != "" ? name : (domain != "" ? domain : id),
+        fields: Json {
+            name,
+            domain,
+            "type": app.text("type"),
+            sessionDuration: app.text("session_duration"),
+            createdAt,
+            updatedAt
+        },
+        resolvedOutputs: Json { aud: app.text("aud") },
+        secretStates: [],
+        externalId: id,
+        createdAt: createdAt != "" ? createdAt : nowIso(),
+        updatedAt: updatedAt != "" ? updatedAt : nowIso()
+    }
+}
+
+export func listAccessApplications(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Access applications", "Account · Access: Apps and Policies:Read") }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/access/apps", Json {}, 50, 100)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "Access applications", "Account · Access: Apps and Policies:Read") }
+    var out: Json[] = []
+    for a in res.rows("items") { out.push(mapAccessApplication(a, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func createAccessApplication(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/access/apps", Json {
+        name: fields.text("name"),
+        domain: fields.text("domain"),
+        "type": normalizeAppType(fields.text("type"))
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapAccessApplication(res.get("result"), accountId) }
+}
+
+export func editAccessApplication(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    var body = Json {
+        name: fields.text("name"),
+        domain: fields.text("domain"),
+        "type": normalizeAppType(fields.text("type"))
+    }
+    if fields.text("sessionDuration") != "" {
+        body = body.set("session_duration", jsonValue(fields.text("sessionDuration")))
+    }
+    res := cfPut(state, httpService, "/accounts/" + acctRes.text("accountId") + "/access/apps/" + pathEncode(externalId), body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapAccessApplication(res.get("result"), accountId) }
+}
+
+export func deleteAccessApplication(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/access/apps/" + pathEncode(externalId))
+}
+
+func formatAccessPolicyRules(rulesVal: Json) string {
+    if rulesVal.kind() != "array" { return "" }
+    var items: string[] = []
+    for r in rulesVal.list() {
+        if r.kind() != "object" { continue }
+        var entries: string[] = []
+        for k in r.keys() {
+            v := r.get(k)
+            if v.kind() == "object" {
+                var vals: string[] = []
+                for ik in v.keys() { vals.push(strVal(v.get(ik))) }
+                entries.push(k + ":" + join(vals, ","))
+            } else {
+                entries.push(k + ":" + strVal(v))
+            }
+        }
+        items.push(join(entries, "+"))
+    }
+    return join(items, "; ")
+}
+
+func mapAccessPolicy(policy: Json, accountId: string, appId: string) Json {
+    id := policy.text("id")
+    name := policy.text("name")
+    createdAt := policy.text("created_at")
+    updatedAt := policy.text("updated_at")
+    return Json {
+        id: accountId + ":access-policy:" + appId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "access-policy",
+        accountId,
+        displayName: name != "" ? name : "Policy " + substring(id, 0, min(8, len(id))),
+        fields: Json {
+            name,
+            decision: policy.text("decision"),
+            precedence: numVal(policy.get("precedence"), 0),
+            includeRules: formatAccessPolicyRules(policy.get("include")),
+            excludeRules: formatAccessPolicyRules(policy.get("exclude")),
+            requireRules: formatAccessPolicyRules(policy.get("require")),
+            applicationId: appId
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: appId + "/" + id,
+        parentResourceId: accountId + ":access-application:" + appId,
+        createdAt: createdAt != "" ? createdAt : nowIso(),
+        updatedAt: updatedAt != "" ? updatedAt : nowIso()
+    }
+}
+
+export func listAllAccessPolicies(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    appsRes := cfListPaged(state, httpService, "/accounts/" + cfAccountId + "/access/apps", Json {}, 50, 100)
+    if !appsRes.flag("ok") { return appsRes }
+    return collectPerParent(
+        appsRes.rows("items"),
+        (app: Json) => {
+            appId := app.text("id")
+            res := cfListPaged(state, httpService, "/accounts/" + cfAccountId + "/access/apps/" + pathEncode(appId) + "/policies", Json {}, 50, 100)
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for p in res.rows("items") { part.push(mapAccessPolicy(p, accountId, appId)) }
+            return Json { ok: true, items: part }
+        },
+        "Access policies",
+        "Account · Access: Apps and Policies:Read"
+    )
+}
+
+func normalizeDecision(raw: string) string {
+    return includes(["allow", "deny", "non_identity", "bypass"], raw) ? raw : "allow"
+}
+
+export func createAccessPolicy(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    appId := fields.text("appId") != "" ? fields.text("appId") : parentExternalId
+    if appId == "" { return Json { ok: false, error: "Cloudflare plugin: appId is required to create an access policy" } }
+    var includeRules: Json[] = []
+    for entry in splitCsv(fields.text("includeEmail")) {
+        if startsWith(entry, "@") {
+            includeRules.push(Json { email_domain: Json { domain: substring(entry, 1, len(entry)) } })
+        } else {
+            includeRules.push(Json { email: Json { email: entry } })
+        }
+    }
+    if includeRules.length == 0 {
+        return Json { ok: false, error: "Cloudflare plugin: at least one include email or domain is required" }
+    }
+    res := cfPost(state, httpService, "/accounts/" + cfAccountId + "/access/apps/" + pathEncode(appId) + "/policies", Json {
+        name: fields.text("name"),
+        decision: normalizeDecision(fields.text("decision")),
+        include: includeRules
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapAccessPolicy(res.get("result"), accountId, appId) }
+}
+
+export func editAccessPolicy(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid access policy ID" } }
+    appId := pair.text("first")
+    policyId := pair.text("second")
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    path := "/accounts/" + cfAccountId + "/access/apps/" + pathEncode(appId) + "/policies/" + pathEncode(policyId)
+    curRes := cfGet(state, httpService, path, Json {})
+    if !curRes.flag("ok") { return curRes }
+    cur := curRes.get("result")
+    var body = Json {
+        name: fields.get("name").present() ? fields.text("name") : cur.text("name"),
+        decision: normalizeDecision(fields.text("decision") != "" ? fields.text("decision") : cur.text("decision")),
+        include: cur.get("include").kind() == "array" ? cur.get("include") : jsonValue([])
+    }
+    if cur.get("exclude").kind() == "array" { body = body.set("exclude", cur.get("exclude")) }
+    if cur.get("require").kind() == "array" { body = body.set("require", cur.get("require")) }
+    precNum := parseNumJson(fields.text("precedence"))
+    if precNum.kind() == "number" { body = body.set("precedence", precNum) }
+    res := cfPut(state, httpService, path, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapAccessPolicy(res.get("result"), accountId, appId) }
+}
+
+// ── Load Balancers ──────────────────────────────────────────────────────────
+
+func mapLoadBalancer(lb: Json, accountId: string, zoneId: string, zoneName: string) Json {
+    id := lb.text("id")
+    name := lb.text("name")
+    var poolList: string[] = []
+    for p in lb.rows("default_pools") { poolList.push(p.asText()) }
+    createdOn := lb.text("created_on")
+    modifiedOn := lb.text("modified_on")
+    enabled := lb.get("enabled").kind() == "boolean" ? lb.flag("enabled") : true
+    return Json {
+        id: accountId + ":load-balancer:" + zoneId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "load-balancer",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields: Json {
+            name,
+            fallbackPool: lb.text("fallback_pool"),
+            defaultPools: join(poolList, ", "),
+            enabled,
+            proxied: lb.flag("proxied"),
+            ttl: numVal(lb.get("ttl"), 0),
+            steeringPolicy: lb.text("steering_policy"),
+            createdOn,
+            modifiedOn,
+            zoneName
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: zoneId + "/" + id,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: createdOn != "" ? createdOn : nowIso(),
+        updatedAt: modifiedOn != "" ? modifiedOn : nowIso()
+    }
+}
+
+export func listAllLoadBalancers(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            res := cfGet(state, httpService, "/zones/" + zoneId + "/load_balancers", Json {})
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for lb in res.get("result").list() { part.push(mapLoadBalancer(lb, accountId, zoneId, zoneName)) }
+            return Json { ok: true, items: part }
+        },
+        "load balancers",
+        "Zone · Load Balancers:Read"
+    )
+}
+
+export func createLoadBalancer(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create a load balancer" } }
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/load_balancers", Json {
+        name: fields.text("name"),
+        fallback_pool: fields.text("fallbackPool"),
+        default_pools: splitCsv(fields.text("defaultPools"))
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapLoadBalancer(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func editLoadBalancer(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid load balancer ID" } }
+    zoneId := pair.text("first")
+    lbId := pair.text("second")
+    var body = Json {}
+    if fields.get("name").present() { body = body.set("name", jsonValue(fields.text("name"))) }
+    if fields.get("fallbackPool").present() { body = body.set("fallback_pool", jsonValue(fields.text("fallbackPool"))) }
+    if fields.get("defaultPools").present() { body = body.set("default_pools", jsonValue(splitCsv(fields.text("defaultPools")))) }
+    if fields.get("enabled").present() { body = body.set("enabled", jsonValue(fields.text("enabled") == "true")) }
+    if fields.get("proxied").present() { body = body.set("proxied", jsonValue(fields.text("proxied") == "true")) }
+    ttlNum := parseNumJson(fields.text("ttl"))
+    if ttlNum.kind() == "number" { body = body.set("ttl", ttlNum) }
+    sp := fields.text("steeringPolicy")
+    if includes(["off", "geo", "random", "dynamic_latency", "proximity", "least_outstanding_requests", "least_connections"], sp) {
+        body = body.set("steering_policy", jsonValue(sp))
+    }
+    res := cfPatch(state, httpService, "/zones/" + zoneId + "/load_balancers/" + lbId, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapLoadBalancer(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func deleteLoadBalancer(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid load balancer ID" } }
+    return cfDelete(state, httpService, "/zones/" + pair.text("first") + "/load_balancers/" + pair.text("second"))
+}
+
+// ── Custom Hostnames ────────────────────────────────────────────────────────
+
+func mapCustomHostname(h: Json, accountId: string, zoneId: string, zoneName: string) Json {
+    id := h.text("id")
+    hostname := h.text("hostname")
+    ssl := h.get("ssl")
+    createdAt := h.text("created_at")
+    return Json {
+        id: accountId + ":custom-hostname:" + zoneId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "custom-hostname",
+        accountId,
+        displayName: hostname != "" ? hostname : id,
+        fields: Json {
+            hostname,
+            status: h.text("status"),
+            sslStatus: ssl.kind() == "object" ? ssl.text("status") : "",
+            sslMethod: ssl.kind() == "object" ? ssl.text("method") : "",
+            sslType: ssl.kind() == "object" ? ssl.text("type") : "",
+            createdAt,
+            zoneName
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: zoneId + "/" + id,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: createdAt != "" ? createdAt : nowIso(),
+        updatedAt: nowIso()
+    }
+}
+
+export func listAllCustomHostnames(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            res := cfListPaged(state, httpService, "/zones/" + zoneId + "/custom_hostnames", Json {}, 50, 100)
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for h in res.rows("items") { part.push(mapCustomHostname(h, accountId, zoneId, zoneName)) }
+            return Json { ok: true, items: part }
+        },
+        "custom hostnames",
+        "Zone · SSL and Certificates:Read"
+    )
+}
+
+func normalizeDcvMethod(raw: string) string {
+    return includes(["http", "txt", "email"], raw) ? raw : "http"
+}
+
+export func createCustomHostname(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create a custom hostname" } }
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/custom_hostnames", Json {
+        hostname: fields.text("hostname"),
+        ssl: Json { method: normalizeDcvMethod(fields.text("sslMethod")), "type": "dv" }
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapCustomHostname(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func editCustomHostname(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid custom hostname ID" } }
+    zoneId := pair.text("first")
+    hostnameId := pair.text("second")
+    res := cfPatch(state, httpService, "/zones/" + zoneId + "/custom_hostnames/" + hostnameId, Json {
+        ssl: Json { method: normalizeDcvMethod(fields.text("sslMethod")), "type": "dv" }
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapCustomHostname(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func deleteCustomHostname(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid custom hostname ID" } }
+    return cfDelete(state, httpService, "/zones/" + pair.text("first") + "/custom_hostnames/" + pair.text("second"))
+}
+
+// ── Hyperdrive ──────────────────────────────────────────────────────────────
+
+func mapHyperdrive(c: Json, accountId: string) Json {
+    id := c.text("id")
+    name := c.text("name")
+    origin := c.get("origin")
+    caching := c.get("caching")
+    timestamp := nowIso()
+    return Json {
+        id: accountId + ":hyperdrive:" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "hyperdrive",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields: Json {
+            name,
+            originHost: origin.kind() == "object" ? origin.text("host") : "",
+            originPort: origin.kind() == "object" ? numVal(origin.get("port"), 0) : 0,
+            originScheme: origin.kind() == "object" ? origin.text("scheme") : "",
+            database: origin.kind() == "object" ? origin.text("database") : "",
+            user: origin.kind() == "object" ? origin.text("user") : "",
+            cachingDisabled: caching.kind() == "object" && caching.flag("disabled")
+        },
+        resolvedOutputs: Json { hyperdriveId: id },
+        secretStates: [],
+        externalId: id,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func listHyperdrives(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Hyperdrive configs", "Account · Hyperdrive:Read") }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/hyperdrive/configs", Json {}, 50, 100)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "Hyperdrive configs", "Account · Hyperdrive:Read") }
+    var out: Json[] = []
+    for c in res.rows("items") { out.push(mapHyperdrive(c, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+func normalizeOriginScheme(raw: string) string {
+    return includes(["postgres", "postgresql", "mysql"], raw) ? raw : "postgres"
+}
+
+export func createHyperdrive(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/hyperdrive/configs", Json {
+        name: fields.text("name"),
+        origin: Json {
+            scheme: normalizeOriginScheme(fields.text("scheme")),
+            host: fields.text("host"),
+            port: numVal(fields.get("port"), 5432),
+            database: fields.text("database"),
+            user: fields.text("user"),
+            password: fields.text("password")
+        }
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapHyperdrive(res.get("result"), accountId) }
+}
+
+export func editHyperdrive(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json, changedKeys: string[]) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    originKeys := ["originHost", "originPort", "originScheme", "database", "user", "password"]
+    var touchesOrigin = false
+    for k in originKeys {
+        if includes(changedKeys, k) { touchesOrigin = true; break }
+    }
+    var body = Json {}
+    if fields.get("name").present() { body = body.set("name", jsonValue(fields.text("name"))) }
+    if fields.get("cachingDisabled").present() {
+        body = body.set("caching", Json { disabled: fields.text("cachingDisabled") == "true" })
+    }
+    if touchesOrigin {
+        var orig = Json {
+            scheme: normalizeOriginScheme(fields.text("originScheme")),
+            host: fields.text("originHost"),
+            port: numVal(fields.get("originPort"), 5432),
+            database: fields.text("database"),
+            user: fields.text("user")
+        }
+        if fields.text("password") != "" { orig = orig.set("password", jsonValue(fields.text("password"))) }
+        body = body.set("origin", orig)
+    }
+    res := cfPatch(state, httpService, "/accounts/" + acctRes.text("accountId") + "/hyperdrive/configs/" + pathEncode(externalId), body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapHyperdrive(res.get("result"), accountId) }
+}
+
+export func deleteHyperdrive(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/hyperdrive/configs/" + pathEncode(externalId))
+}
+
+// ── Email Routing Rules ─────────────────────────────────────────────────────
+
+func mapEmailRoutingRule(rule: Json, accountId: string, zoneId: string, zoneName: string) Json {
+    tag := rule.text("tag") != "" ? rule.text("tag") : rule.text("id")
+    name := rule.text("name")
+    var mParts: string[] = []
+    for m in rule.rows("matchers") {
+        mParts.push(m.text("type") + ":" + m.text("field") + "=" + m.text("value"))
+    }
+    var aParts: string[] = []
+    for a in rule.rows("actions") {
+        var valStr = ""
+        if a.get("value").kind() == "array" {
+            var vs: string[] = []
+            for v in a.rows("value") { vs.push(v.asText()) }
+            valStr = join(vs, ", ")
+        } else {
+            valStr = a.text("value")
+        }
+        aParts.push(a.text("type") + ": " + valStr)
+    }
+    enabled := rule.get("enabled").kind() == "boolean" ? rule.flag("enabled") : true
+    timestamp := nowIso()
+    return Json {
+        id: accountId + ":email-routing-rule:" + zoneId + "/" + tag,
+        pluginId: "cloudflare",
+        resourceTypeId: "email-routing-rule",
+        accountId,
+        displayName: name != "" ? name : "Rule " + substring(tag, 0, min(8, len(tag))),
+        fields: Json {
+            name,
+            enabled,
+            matchers: join(mParts, ", "),
+            actions: join(aParts, "; "),
+            priority: numVal(rule.get("priority"), 0),
+            zoneName
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: zoneId + "/" + tag,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func listAllEmailRoutingRules(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            res := cfListPaged(state, httpService, "/zones/" + zoneId + "/email/routing/rules", Json {}, 50, 100)
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for r in res.rows("items") { part.push(mapEmailRoutingRule(r, accountId, zoneId, zoneName)) }
+            return Json { ok: true, items: part }
+        },
+        "email routing rules",
+        "Zone · Email Routing Rules:Read"
+    )
+}
+
+export func createEmailRoutingRule(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create an email routing rule" } }
+    mf := fields.text("matcherField")
+    if mf != "" && mf != "to" {
+        return Json { ok: false, error: "Cloudflare plugin: email routing rules can only match on the recipient (\"to\"), not \"" + mf + "\"" }
+    }
+    rawAct := fields.text("actionType") != "" ? fields.text("actionType") : "forward"
+    actType := includes(["drop", "forward", "worker"], rawAct) ? rawAct : "forward"
+    var actObj = Json { "type": actType }
+    if actType != "drop" && fields.text("actionValue") != "" {
+        actObj = actObj.set("value", jsonValue([fields.text("actionValue")]))
+    }
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/email/routing/rules", Json {
+        name: fields.text("name"),
+        enabled: true,
+        matchers: [Json { "type": "literal", field: "to", value: fields.text("matcherValue") }],
+        actions: [actObj]
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapEmailRoutingRule(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func editEmailRoutingRule(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid email routing rule ID" } }
+    zoneId := pair.text("first")
+    tag := pair.text("second")
+    path := "/zones/" + zoneId + "/email/routing/rules/" + tag
+    curRes := cfGet(state, httpService, path, Json {})
+    if !curRes.flag("ok") { return curRes }
+    cur := curRes.get("result")
+    res := cfPut(state, httpService, path, Json {
+        name: fields.get("name").present() ? fields.text("name") : cur.text("name"),
+        enabled: fields.get("enabled").present() ? fields.text("enabled") == "true" : cur.flag("enabled"),
+        matchers: cur.get("matchers").kind() == "array" ? cur.get("matchers") : jsonValue([]),
+        actions: cur.get("actions").kind() == "array" ? cur.get("actions") : jsonValue([])
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapEmailRoutingRule(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+// ── Waiting Rooms ───────────────────────────────────────────────────────────
+
+func mapWaitingRoom(room: Json, accountId: string, zoneId: string, zoneName: string) Json {
+    id := room.text("id")
+    name := room.text("name")
+    createdOn := room.text("created_on")
+    modifiedOn := room.text("modified_on")
+    return Json {
+        id: accountId + ":waiting-room:" + zoneId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "waiting-room",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields: Json {
+            name,
+            host: room.text("host"),
+            path: room.text("path"),
+            totalActiveUsers: numVal(room.get("total_active_users"), 0),
+            newUsersPerMinute: numVal(room.get("new_users_per_minute"), 0),
+            queueingMethod: room.text("queueing_method"),
+            sessionDuration: numVal(room.get("session_duration"), 0),
+            suspended: room.flag("suspended"),
+            zoneName
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: zoneId + "/" + id,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: createdOn != "" ? createdOn : nowIso(),
+        updatedAt: modifiedOn != "" ? modifiedOn : nowIso()
+    }
+}
+
+export func listAllWaitingRooms(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            res := cfListPaged(state, httpService, "/zones/" + zoneId + "/waiting_rooms", Json {}, 50, 100)
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for r in res.rows("items") { part.push(mapWaitingRoom(r, accountId, zoneId, zoneName)) }
+            return Json { ok: true, items: part }
+        },
+        "waiting rooms",
+        "Zone · Waiting Rooms:Read"
+    )
+}
+
+export func createWaitingRoom(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create a waiting room" } }
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/waiting_rooms", Json {
+        name: fields.text("name"),
+        host: fields.text("host"),
+        total_active_users: numVal(fields.get("totalActiveUsers"), 200),
+        new_users_per_minute: numVal(fields.get("newUsersPerMinute"), 200)
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapWaitingRoom(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func editWaitingRoom(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid waiting room ID" } }
+    zoneId := pair.text("first")
+    roomId := pair.text("second")
+    var body = Json {
+        name: fields.text("name"),
+        host: fields.text("host"),
+        total_active_users: numVal(fields.get("totalActiveUsers"), 200),
+        new_users_per_minute: numVal(fields.get("newUsersPerMinute"), 200)
+    }
+    if fields.text("path") != "" { body = body.set("path", jsonValue(fields.text("path"))) }
+    qm := fields.text("queueingMethod")
+    if includes(["fifo", "random", "passthrough", "reject"], qm) {
+        body = body.set("queueing_method", jsonValue(qm))
+    }
+    if fields.text("sessionDuration") != "" {
+        body = body.set("session_duration", jsonValue(numVal(fields.get("sessionDuration"), 5)))
+    }
+    if fields.get("suspended").present() {
+        body = body.set("suspended", jsonValue(fields.text("suspended") == "true"))
+    }
+    res := cfPatch(state, httpService, "/zones/" + zoneId + "/waiting_rooms/" + roomId, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapWaitingRoom(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func deleteWaitingRoom(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid waiting room ID" } }
+    return cfDelete(state, httpService, "/zones/" + pair.text("first") + "/waiting_rooms/" + pair.text("second"))
+}
+
+// ── Spectrum Applications ───────────────────────────────────────────────────
+
+func mapSpectrumApplication(app: Json, accountId: string, zoneId: string, zoneName: string) Json {
+    id := app.text("id")
+    protocol := app.text("protocol")
+    dns := app.get("dns")
+    dnsName := dns.kind() == "object" ? dns.text("name") : ""
+    var odList: string[] = []
+    for o in app.rows("origin_direct") { odList.push(o.asText()) }
+    originDns := app.get("origin_dns")
+    createdOn := app.text("created_on")
+    modifiedOn := app.text("modified_on")
+    return Json {
+        id: accountId + ":spectrum-application:" + zoneId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "spectrum-application",
+        accountId,
+        displayName: dnsName != "" ? dnsName : protocol + " " + substring(id, 0, min(8, len(id))),
+        fields: Json {
+            protocol,
+            dns: dnsName,
+            originDirect: join(odList, ", "),
+            originDns: originDns.kind() == "object" ? originDns.text("name") : "",
+            originPort: strVal(app.get("origin_port")),
+            ipFirewall: app.flag("ip_firewall"),
+            proxyProtocol: app.text("proxy_protocol") != "" ? app.text("proxy_protocol") : "off",
+            tls: app.text("tls"),
+            createdOn,
+            modifiedOn,
+            zoneName
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: zoneId + "/" + id,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: createdOn != "" ? createdOn : nowIso(),
+        updatedAt: modifiedOn != "" ? modifiedOn : nowIso()
+    }
+}
+
+export func listAllSpectrumApplications(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            res := cfListPaged(state, httpService, "/zones/" + zoneId + "/spectrum/apps", Json {}, 50, 100)
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for a in res.rows("items") { part.push(mapSpectrumApplication(a, accountId, zoneId, zoneName)) }
+            return Json { ok: true, items: part }
+        },
+        "Spectrum applications",
+        "Zone · Spectrum:Read"
+    )
+}
+
+export func createSpectrumApplication(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create a spectrum application" } }
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/spectrum/apps", Json {
+        protocol: fields.text("protocol") != "" ? fields.text("protocol") : "tcp/22",
+        traffic_type: "direct",
+        dns: Json { "type": "CNAME", name: fields.text("dns") },
+        origin_direct: splitCsv(fields.text("originDirect")),
+        ip_firewall: fields.text("ipFirewall") == "true"
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapSpectrumApplication(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func editSpectrumApplication(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid spectrum application ID" } }
+    zoneId := pair.text("first")
+    appId := pair.text("second")
+    pp := fields.text("proxyProtocol")
+    validPp := includes(["off", "v1", "v2", "simple"], pp) ? pp : "off"
+    var body = Json {
+        protocol: fields.text("protocol") != "" ? fields.text("protocol") : "tcp/22",
+        traffic_type: "direct",
+        dns: Json { "type": "CNAME", name: fields.text("dns") },
+        origin_direct: splitCsv(fields.text("originDirect")),
+        ip_firewall: fields.text("ipFirewall") == "true",
+        proxy_protocol: validPp
+    }
+    tls := fields.text("tls")
+    if includes(["off", "flexible", "full", "strict"], tls) {
+        body = body.set("tls", jsonValue(tls))
+    }
+    res := cfPut(state, httpService, "/zones/" + zoneId + "/spectrum/apps/" + appId, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapSpectrumApplication(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func deleteSpectrumApplication(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid spectrum application ID" } }
+    return cfDelete(state, httpService, "/zones/" + pair.text("first") + "/spectrum/apps/" + pair.text("second"))
+}
+
+// ── Logpush Jobs ────────────────────────────────────────────────────────────
+
+func parseLogpushJobId(jobId: string) Json {
+    n := parseNumJson(jobId)
+    if n.kind() != "number" || floor(n.asNum()) != n.asNum() {
+        return Json { ok: false, error: "Cloudflare plugin: \"" + jobId + "\" is not a valid Logpush job id. Job ids are integers." }
+    }
+    return Json { ok: true, id: "" + floor(n.asNum()) }
+}
+
+func mapLogpushJob(job: Json, accountId: string, zoneId: string, zoneName: string) Json {
+    id := strVal(job.get("id"))
+    name := job.text("name")
+    dataset := job.text("dataset")
+    destConf := job.text("destination_conf")
+    destParts := split(destConf, "://")
+    destType := destParts.length > 0 ? destParts[0] : ""
+    timestamp := nowIso()
+    return Json {
+        id: accountId + ":logpush-job:" + zoneId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "logpush-job",
+        accountId,
+        displayName: name != "" ? name : dataset + " → " + destType,
+        fields: Json {
+            name,
+            enabled: job.flag("enabled"),
+            dataset,
+            destinationType: destType,
+            frequency: job.text("frequency"),
+            logpullOptions: job.text("logpull_options"),
+            lastComplete: job.text("last_complete"),
+            lastError: job.text("last_error"),
+            zoneName
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: zoneId + "/" + id,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func listAllLogpushJobs(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            res := cfGet(state, httpService, "/zones/" + zoneId + "/logpush/jobs", Json {})
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for j in res.get("result").list() {
+                if j.kind() != "object" { continue }
+                part.push(mapLogpushJob(j, accountId, zoneId, zoneName))
+            }
+            return Json { ok: true, items: part }
+        },
+        "logpush jobs",
+        "Zone · Logs:Read"
+    )
+}
+
+export func createLogpushJob(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create a logpush job" } }
+    datasets := [
+        "access_requests", "audit_logs", "audit_logs_v2", "biso_user_actions", "casb_findings",
+        "device_posture_results", "dex_application_tests", "dex_device_state_events", "dlp_forensic_copies",
+        "dns_firewall_logs", "dns_logs", "email_security_alerts", "email_security_post_delivery_events",
+        "firewall_events", "gateway_dns", "gateway_http", "gateway_network", "http_requests", "ipsec_logs",
+        "magic_ids_detections", "mcp_portal_logs", "nel_reports", "network_analytics_logs", "page_shield_events",
+        "sinkhole_http_logs", "spectrum_events", "ssh_logs", "warp_config_changes", "warp_toggle_changes",
+        "workers_trace_events", "zaraz_events", "zero_trust_network_sessions"
+    ]
+    var body = Json {
+        destination_conf: fields.text("destinationConf"),
+        enabled: true
+    }
+    ds := fields.text("dataset")
+    if includes(datasets, ds) { body = body.set("dataset", jsonValue(ds)) }
+    if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/logpush/jobs", body)
+    if !res.flag("ok") { return res }
+    if res.get("result").kind() != "object" {
+        return Json { ok: false, error: "Cloudflare plugin: failed to create logpush job (null response)" }
+    }
+    return Json { ok: true, item: mapLogpushJob(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func editLogpushJob(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid logpush job ID" } }
+    zoneId := pair.text("first")
+    idRes := parseLogpushJobId(pair.text("second"))
+    if !idRes.flag("ok") { return idRes }
+    var body = Json {}
+    if fields.get("enabled").present() { body = body.set("enabled", jsonValue(fields.text("enabled") == "true")) }
+    freq := fields.text("frequency")
+    if freq == "high" || freq == "low" { body = body.set("frequency", jsonValue(freq)) }
+    if fields.get("logpullOptions").present() { body = body.set("logpull_options", jsonValue(fields.text("logpullOptions"))) }
+    if fields.text("destinationConf") != "" { body = body.set("destination_conf", jsonValue(fields.text("destinationConf"))) }
+    res := cfPut(state, httpService, "/zones/" + zoneId + "/logpush/jobs/" + idRes.text("id"), body)
+    if !res.flag("ok") { return res }
+    if res.get("result").kind() != "object" {
+        return Json { ok: false, error: "Cloudflare plugin: failed to update logpush job (null response)" }
+    }
+    return Json { ok: true, item: mapLogpushJob(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func deleteLogpushJob(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid logpush job ID" } }
+    idRes := parseLogpushJobId(pair.text("second"))
+    if !idRes.flag("ok") { return idRes }
+    return cfDelete(state, httpService, "/zones/" + pair.text("first") + "/logpush/jobs/" + idRes.text("id"))
+}
+
+// ── Healthchecks ────────────────────────────────────────────────────────────
+
+func mapHealthcheck(hc: Json, accountId: string, zoneId: string, zoneName: string) Json {
+    id := hc.text("id")
+    name := hc.text("name")
+    createdOn := hc.text("created_on")
+    modifiedOn := hc.text("modified_on")
+    return Json {
+        id: accountId + ":healthcheck:" + zoneId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "healthcheck",
+        accountId,
+        displayName: name != "" ? name : (hc.text("address") != "" ? hc.text("address") : id),
+        fields: Json {
+            name,
+            address: hc.text("address"),
+            "type": hc.text("type"),
+            status: hc.text("status"),
+            description: hc.text("description"),
+            suspended: hc.flag("suspended"),
+            interval: numVal(hc.get("interval"), 0),
+            timeout: numVal(hc.get("timeout"), 0),
+            retries: numVal(hc.get("retries"), 0),
+            consecutiveFails: numVal(hc.get("consecutive_fails"), 0),
+            consecutiveSuccesses: numVal(hc.get("consecutive_successes"), 0),
+            zoneName
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: zoneId + "/" + id,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: createdOn != "" ? createdOn : nowIso(),
+        updatedAt: modifiedOn != "" ? modifiedOn : nowIso()
+    }
+}
+
+export func listAllHealthchecks(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            res := cfListPaged(state, httpService, "/zones/" + zoneId + "/healthchecks", Json {}, 50, 100)
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for hc in res.rows("items") { part.push(mapHealthcheck(hc, accountId, zoneId, zoneName)) }
+            return Json { ok: true, items: part }
+        },
+        "health checks",
+        "Zone · Health Checks:Read"
+    )
+}
+
+export func createHealthcheck(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create a health check" } }
+    hcType := toUpper(fields.text("type") != "" ? fields.text("type") : "HTTPS")
+    var body = Json {
+        name: fields.text("name"),
+        address: fields.text("address"),
+        "type": hcType
+    }
+    if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+    if hcType == "HTTP" || hcType == "HTTPS" {
+        var httpCfg = Json {
+            method: "GET",
+            path: fields.text("path") != "" ? fields.text("path") : "/"
+        }
+        if fields.text("expectedCodes") != "" {
+            httpCfg = httpCfg.set("expected_codes", jsonValue(splitCsv(fields.text("expectedCodes"))))
+        }
+        body = body.set("http_config", httpCfg)
+    }
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/healthchecks", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapHealthcheck(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func editHealthcheck(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid health check ID" } }
+    zoneId := pair.text("first")
+    checkId := pair.text("second")
+    var body = Json {
+        name: fields.text("name"),
+        address: fields.text("address")
+    }
+    if fields.get("description").present() { body = body.set("description", jsonValue(fields.text("description"))) }
+    if fields.get("suspended").present() { body = body.set("suspended", jsonValue(fields.text("suspended") == "true")) }
+    iv := parseNumJson(fields.text("interval"))
+    if iv.kind() == "number" { body = body.set("interval", iv) }
+    to := parseNumJson(fields.text("timeout"))
+    if to.kind() == "number" { body = body.set("timeout", to) }
+    rt := parseNumJson(fields.text("retries"))
+    if rt.kind() == "number" { body = body.set("retries", rt) }
+    res := cfPatch(state, httpService, "/zones/" + zoneId + "/healthchecks/" + checkId, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapHealthcheck(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func deleteHealthcheck(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid health check ID" } }
+    return cfDelete(state, httpService, "/zones/" + pair.text("first") + "/healthchecks/" + pair.text("second"))
+}
+
+// ── Notification Policies ───────────────────────────────────────────────────
+
+func summarizeMechanisms(m: Json) string {
+    if m.kind() != "object" { return "" }
+    var parts: string[] = []
+    emails := m.rows("email")
+    if emails.length > 0 {
+        var eList: string[] = []
+        for e in emails { eList.push(e.text("id")) }
+        parts.push(join(eList, ", "))
+    }
+    webhooks := m.rows("webhooks")
+    if webhooks.length > 0 { parts.push("" + webhooks.length + " webhook(s)") }
+    pd := m.rows("pagerduty")
+    if pd.length > 0 { parts.push("" + pd.length + " PagerDuty") }
+    return join(parts, "; ")
+}
+
+func mapNotificationPolicy(p: Json, accountId: string) Json {
+    id := p.text("id")
+    name := p.text("name")
+    created := p.text("created")
+    modified := p.text("modified")
+    return Json {
+        id: accountId + ":notification-policy:" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "notification-policy",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields: Json {
+            name,
+            alertType: p.text("alert_type"),
+            enabled: p.flag("enabled"),
+            description: p.text("description"),
+            mechanisms: summarizeMechanisms(p.get("mechanisms"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: id,
+        createdAt: created != "" ? created : nowIso(),
+        updatedAt: modified != "" ? modified : nowIso()
+    }
+}
+
+export func listNotificationPolicies(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "notification policies", "Account · Notifications:Read") }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/alerting/v3/policies", Json {})
+    if !res.flag("ok") { return applyAuthErrorHint(res, "notification policies", "Account · Notifications:Read") }
+    var out: Json[] = []
+    for p in res.get("result").list() { out.push(mapNotificationPolicy(p, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+func emailMechanisms(csv: string) Json {
+    var emails: Json[] = []
+    for e in splitCsv(csv) { emails.push(Json { id: e }) }
+    return Json { email: emails }
+}
+
+export func createNotificationPolicy(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    alertType := fields.text("alertType") != "" ? fields.text("alertType") : "universal_ssl_event_type"
+    var body = Json {
+        name: fields.text("name"),
+        alert_type: alertType,
+        enabled: fields.text("enabled") != "false",
+        mechanisms: emailMechanisms(fields.text("email"))
+    }
+    if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/alerting/v3/policies", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapNotificationPolicy(res.get("result"), accountId) }
+}
+
+export func editNotificationPolicy(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    var body = Json {}
+    if fields.get("name").present() { body = body.set("name", jsonValue(fields.text("name"))) }
+    if fields.get("enabled").present() { body = body.set("enabled", jsonValue(fields.text("enabled") == "true")) }
+    if fields.get("description").present() { body = body.set("description", jsonValue(fields.text("description"))) }
+    if fields.text("email") != "" { body = body.set("mechanisms", emailMechanisms(fields.text("email"))) }
+    res := cfPut(state, httpService, "/accounts/" + acctRes.text("accountId") + "/alerting/v3/policies/" + pathEncode(externalId), body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapNotificationPolicy(res.get("result"), accountId) }
+}
+
+export func deleteNotificationPolicy(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/alerting/v3/policies/" + pathEncode(externalId))
+}
+
+// ── Turnstile Widgets ───────────────────────────────────────────────────────
+
+func mapTurnstileWidget(w: Json, accountId: string) Json {
+    sitekey := w.text("sitekey")
+    name := w.text("name")
+    var domains: string[] = []
+    for d in w.rows("domains") { domains.push(d.asText()) }
+    createdOn := w.text("created_on")
+    modifiedOn := w.text("modified_on")
+    return Json {
+        id: accountId + ":turnstile-widget:" + sitekey,
+        pluginId: "cloudflare",
+        resourceTypeId: "turnstile-widget",
+        accountId,
+        displayName: name != "" ? name : sitekey,
+        fields: Json {
+            name,
+            mode: w.text("mode"),
+            domains: join(domains, ", "),
+            region: w.text("region") != "" ? w.text("region") : "world",
+            botFightMode: w.flag("bot_fight_mode"),
+            clearanceLevel: w.text("clearance_level"),
+            offlabel: w.flag("offlabel")
+        },
+        resolvedOutputs: Json { siteKey: sitekey },
+        secretStates: [],
+        externalId: sitekey,
+        createdAt: createdOn != "" ? createdOn : nowIso(),
+        updatedAt: modifiedOn != "" ? modifiedOn : nowIso()
+    }
+}
+
+export func listTurnstileWidgets(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return applyAuthErrorHint(acctRes, "Turnstile widgets", "Account · Turnstile:Read") }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/challenges/widgets", Json {}, 50, 100)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "Turnstile widgets", "Account · Turnstile:Read") }
+    var out: Json[] = []
+    for w in res.rows("items") { out.push(mapTurnstileWidget(w, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+func normalizeWidgetMode(raw: string) string {
+    return includes(["non-interactive", "invisible", "managed"], raw) ? raw : "managed"
+}
+
+export func createTurnstileWidget(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    var body = Json {
+        name: fields.text("name"),
+        mode: normalizeWidgetMode(fields.text("mode")),
+        domains: splitCsv(fields.text("domains"))
+    }
+    region := fields.text("region")
+    if region == "world" || region == "china" { body = body.set("region", jsonValue(region)) }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/challenges/widgets", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapTurnstileWidget(res.get("result"), accountId) }
+}
+
+export func editTurnstileWidget(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    var body = Json {
+        name: fields.text("name"),
+        mode: normalizeWidgetMode(fields.text("mode")),
+        domains: splitCsv(fields.text("domains"))
+    }
+    if fields.get("botFightMode").present() { body = body.set("bot_fight_mode", jsonValue(fields.text("botFightMode") == "true")) }
+    if fields.get("offlabel").present() { body = body.set("offlabel", jsonValue(fields.text("offlabel") == "true")) }
+    res := cfPut(state, httpService, "/accounts/" + acctRes.text("accountId") + "/challenges/widgets/" + pathEncode(externalId), body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapTurnstileWidget(res.get("result"), accountId) }
+}
+
+export func getTurnstileWidgetSecret(state: Dict<Json>, httpService: HttpHostServices, sitekey: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/challenges/widgets/" + pathEncode(sitekey), Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, text: res.get("result").text("secret") }
+}
+
+export func deleteTurnstileWidget(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/challenges/widgets/" + pathEncode(externalId))
+}

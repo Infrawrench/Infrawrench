@@ -1,0 +1,611 @@
+// Checks on pull requests: what a change to infrastructure costs, what depends
+// on it, and the cryptography it adds, posted where the change is reviewed.
+import { Dict, dict, includes } from "std/collections"
+import { HttpReply, httpJson } from "std/http"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { max, min, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { join, len, split, startsWith, substring, toLower, trim } from "std/str"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { currentMillis, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { alreadyThere, findRow, rowsOrLog } from "./found"
+import { Gh, connectedTo, githubConfigured, githubEndCheck, githubFile, githubInstallation, githubMergeBase, githubOpenPulls, githubPull, githubPullComment, githubPullFiles, githubStartCheck, isConnected, repoNameFits } from "./github"
+import { analyzeFiles } from "./pull_cost"
+import { analyzeCrypto, cryptoAnnotations, cryptoConclusion, cryptoMarkdown, mostCryptoFiles, readableForCrypto } from "./pull_crypto"
+import { SourceFile, fileKind, inDirectories, plainDirectory } from "./pull_diff"
+import { checksUrl, clampText, commentMarker, commentText, costAnnotations, costConclusion, costMarkdown, costTitle, plural } from "./pull_text"
+import { isTrue } from "./team"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+
+const CHECK_NAME = "Infrawrench: cost and blast radius"
+const MOST_CHECKS = 10
+const MOST_PULLS = 30
+const MOST_YAML = 20
+const MOST_FILES = 50
+const MOST_CHARS = 524288
+const MOST_REPOSITORIES = 100
+const MOST_DIRECTORIES = 20
+const LONGEST_DIRECTORY = 255
+const KEPT_DAYS = 90
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+// What a check says --------------------------------------------------------
+
+func rank(conclusion: string) number { return conclusion == "failure" ? 2 : (conclusion == "neutral" ? 1 : 0) }
+
+func conclusionOf(report: Json, repository: Json) string {
+    cost := costConclusion(report, repository)
+    crypto := cryptoConclusion(report.get("crypto"))
+    return rank(crypto) > rank(cost) ? crypto : cost
+}
+
+func titleOf(report: Json) string {
+    var parts: string[] = []
+    uses := report.get("crypto").num("introducedCount")
+    if report.rows("files").length > 0 || uses == 0 { parts.push(costTitle(report)) }
+    if uses > 0 { parts.push(plural(uses, "new use", "new uses") + " of classical cryptography") }
+    return substring(join(parts, ", "), 0, 200)
+}
+
+func markdownOf(services: ApiServices, orgId: string, report: Json) string {
+    crypto := report.get("crypto").present() ? cryptoMarkdown(report.get("crypto")) : ""
+    return clampText(costMarkdown(services, orgId, report) + (crypto != "" ? "\n\n" + crypto : ""))
+}
+
+// GitHub takes 50 notes at a time; the later ones keep up to 20 of the places.
+func annotationsOf(report: Json) Json[] {
+    crypto := cryptoAnnotations(report.get("crypto"))
+    var out: Json[] = []
+    for a in costAnnotations(report) { if out.length < 50 - min(crypto.length, 20) { out.push(a) } }
+    for a in crypto { if out.length < 50 { out.push(a) } }
+    return out
+}
+
+func commentOf(services: ApiServices, orgId: string, report: Json, repository: Json, headSha: string) string {
+    cost := costConclusion(report, repository)
+    var said = ""
+    if cost != "success" { said = "> " + (cost == "failure" ? "❌ " : "") + "The monthly cost increase is above this repository's threshold.\n\n" }
+    if cryptoConclusion(report.get("crypto")) == "failure" { said = said + "> ❌ This pull request introduces cryptography the organization requires to be fixed.\n\n" }
+    return commentText(said + markdownOf(services, orgId, report), headSha)
+}
+
+func worthComment(report: Json) bool { return report.rows("files").length > 0 || report.get("crypto").num("introducedCount") > 0 }
+
+func previewOf(services: ApiServices, orgId: string, report: Json, repository: Json) Json {
+    return Json { report, conclusion: conclusionOf(report, repository), title: titleOf(report), markdown: markdownOf(services, orgId, report) }
+}
+
+// Reading a pull request ---------------------------------------------------
+
+struct Sources {
+    cost: SourceFile[]
+    crypto: SourceFile[]
+    withCrypto: bool
+    unread: Json
+    capped: string[]
+    notes: string[]
+    // Why it could not be read, and what GitHub answered.
+    problem: Gh | null
+}
+
+struct Reader {
+    services: ApiServices
+    installation: number
+    repo: string
+    held: Dict<Gh>
+    // Why a file is there but can't be read as text.
+    unreadable: Dict<string>
+}
+
+func fileKey(path: string, at: string) string { return at + "\u001f" + path }
+
+func readInto(r: Reader, path: string, at: string) void {
+    file := githubFile(r.services, r.installation, r.repo, path, at)
+    if file.status == 422 && !file.done { r.unreadable.put(fileKey(path, at), file.message) } else { r.held.put(fileKey(path, at), file) }
+}
+
+struct Wanted {
+    path: string
+    at: string
+}
+
+// Reads them a few at a time; each is read once.
+func readAll(r: Reader, wanted: Wanted[]) void {
+    var i = 0
+    for i < wanted.length {
+        var work: Task<void>[] = []
+        for work.length < 8 && i < wanted.length {
+            w := wanted[i]
+            if !r.held.has(fileKey(w.path, w.at)) { work.push(spawn readInto(r, w.path, w.at)) }
+            i = i + 1
+        }
+        for one in work { one.result() }
+    }
+}
+
+
+func textAt(r: Reader, path: string, at: string) Json {
+    held := r.held.getOr(fileKey(path, at), Gh { done: true, value: jsonValue(null), status: 404, message: "", missing: "", installationId: r.installation })
+    return held.done && held.value.present() ? held.value.get("content") : jsonValue(null)
+}
+
+func textOrNull(value: Json) string | null { return value.kind() == "string" ? value.asText() : null }
+
+func brokenAt(r: Reader, wanted: Wanted[]) Gh | null {
+    for w in wanted {
+        if !r.held.has(fileKey(w.path, w.at)) { continue }
+        held := r.held.getOr(fileKey(w.path, w.at), Gh { done: true, value: Json {}, status: 0, message: "", missing: "", installationId: 0 })
+        if !held.done { return held }
+    }
+    return null
+}
+
+func cryptoEnabled(services: ApiServices, orgId: string) bool {
+    found := findRow(services.db, "SELECT pr_check_enabled FROM code_crypto_settings WHERE organization_id = $1", [jsonValue(orgId)])
+    return !found.row.present() || isTrue(found.row, "pr_check_enabled")
+}
+
+func beforeName(f: Json) string { return f.text("previous") != "" ? f.text("previous") : f.text("path") }
+
+func sourcesOf(services: ApiServices, orgId: string, repository: Json, pull: Json) Sources {
+    var out = Sources { cost: [], crypto: [], withCrypto: cryptoEnabled(services, orgId), unread: Json {}, capped: [], notes: [], problem: null }
+    installation := repository.num("installationId")
+    repo := repository.text("repo")
+    changed := githubPullFiles(services, installation, repo, pull.num("number"))
+    if !changed.done {
+        out.problem = changed
+        return out
+    }
+    head := pull.text("headSha")
+    shared := githubMergeBase(services, installation, repo, pull.text("baseSha"), head)
+    base := shared != "" ? shared : pull.text("baseSha")
+    truncated := changed.value.flag("truncated")
+    if truncated { out.notes.push("The pull request changes more files than the check reads.") }
+    var directories: string[] = []
+    for d in repository.get("directories").list() { directories.push(d.asText()) }
+
+    var cost: Json[] = []
+    var crypto: Json[] = []
+    var yaml = 0
+    var over = false
+    for f in changed.value.rows("files") {
+        path := f.text("path")
+        if !inDirectories(path, directories) { continue }
+        named := fileKind(path, "") != ""
+        probed := !named && testPattern("\\.ya?ml$", "i", path) && !startsWith(path, ".github/")
+        if probed { yaml = yaml + 1 }
+        if named || (probed && yaml <= MOST_YAML) { cost.push(f) }
+        if !out.withCrypto || f.text("status") == "removed" || !readableForCrypto(path) { continue }
+        if crypto.length < mostCryptoFiles() { crypto.push(f) } else { over = true }
+        if over { out.unread = out.unread.set("file-cap", jsonValue(out.unread.num("file-cap") + 1)) }
+    }
+    if over { out.capped.push("file-count") }
+    if truncated { out.capped.push("changes") }
+
+    r := Reader { services, installation, repo, held: dict<Gh>(), unreadable: dict<string>() }
+    var wanted: Wanted[] = []
+    want := (f: Json) => {
+        if f.text("status") != "removed" { wanted.push(Wanted { path: f.text("path"), at: head }) }
+        if f.text("status") != "added" { wanted.push(Wanted { path: beforeName(f), at: base }) }
+    }
+    // More than are kept, as some YAML turns out to be something else.
+    for i, f := range cost { if i < MOST_FILES + MOST_YAML { want(f) } }
+    for f in crypto { want(f) }
+    readAll(r, wanted)
+    out.problem = brokenAt(r, wanted)
+    if out.problem != null { return out }
+
+    after := (f: Json) => f.text("status") == "removed" ? jsonValue(null) : textAt(r, f.text("path"), head)
+    before := (f: Json) => f.text("status") == "added" ? jsonValue(null) : textAt(r, beforeName(f), base)
+    for f in cost {
+        path := f.text("path")
+        if out.cost.length >= MOST_FILES {
+            out.notes.push("Only the first " + MOST_FILES + " infrastructure files were read.")
+            break
+        }
+        garbled := r.unreadable.getOr(fileKey(path, head), r.unreadable.getOr(fileKey(beforeName(f), base), ""))
+        if garbled != "" {
+            out.notes.push(garbled + ".")
+            continue
+        }
+        was := before(f)
+        now := after(f)
+        if !was.present() && !now.present() { continue }
+        if len(was.asText()) > MOST_CHARS || len(now.asText()) > MOST_CHARS {
+            out.notes.push(path + " is too large to analyse.")
+            continue
+        }
+        if fileKind(path, now.present() ? now.asText() : was.asText()) == "" { continue }
+        out.cost.push(SourceFile { path, previous: f.text("previous"), before: textOrNull(was), after: textOrNull(now) })
+    }
+    for f in crypto {
+        now := after(f)
+        if !now.present() {
+            out.unread = out.unread.set("unread", jsonValue(out.unread.num("unread") + 1))
+            continue
+        }
+        out.crypto.push(SourceFile { path: f.text("path"), previous: f.text("previous"), before: textOrNull(before(f)), after: textOrNull(now) })
+    }
+    return out
+}
+
+func reportOf(services: ApiServices, orgId: string, sources: Sources, repo: string, directories: Json) Json {
+    var only: string[] = []
+    for d in directories.list() { only.push(d.asText()) }
+    var report = analyzeFiles(services, orgId, sources.cost, repo, only)
+    var notes: string[] = []
+    for n in report.get("notes").list() { notes.push(n.asText()) }
+    for n in sources.notes { notes.push(n) }
+    report = report.set("notes", jsonValue(notes))
+    if !sources.withCrypto { return report }
+    settings := findRow(services.db, "SELECT default_new_classical_severity FROM crypto_settings WHERE organization_id = $1", [jsonValue(orgId)]).row
+    severity := settings.text("default_new_classical_severity") != "" ? settings.text("default_new_classical_severity") : "should-fix"
+    return report.set("crypto", analyzeCrypto(sources.crypto, severity, sources.unread, sources.capped))
+}
+
+// Settings -----------------------------------------------------------------
+
+func repositoryOf(row: Json) Json {
+    return Json {
+        id: row.text("id"), installationId: row.num("installation_id"), repo: row.text("repo"),
+        enabled: isTrue(row, "enabled"), commentEnabled: isTrue(row, "comment_enabled"),
+        costThreshold: row.get("cost_threshold").present() ? row.get("cost_threshold") : jsonValue(null),
+        thresholdConclusion: row.text("threshold_conclusion") != "" ? row.text("threshold_conclusion") : "neutral",
+        directories: jsonColumn(row, "directories").kind() == "array" ? jsonColumn(row, "directories") : jsonValue([]),
+        createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func repositoriesOf(services: ApiServices, orgId: string) Json[] {
+    var out: Json[] = []
+    for row in rowsOrLog(services.db, "[pr-checks]", "SELECT * FROM pr_check_repositories WHERE organization_id = $1 ORDER BY repo", [jsonValue(orgId)]) { out.push(repositoryOf(row)) }
+    return out
+}
+
+func repositoryFor(services: ApiServices, orgId: string, id: string) Json {
+    row := findRow(services.db, "SELECT * FROM pr_check_repositories WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)]).row
+    return row.present() ? repositoryOf(row) : jsonValue(null)
+}
+
+// The settings as they are kept, or { problem }.
+func cleaned(services: ApiServices, orgId: string, body: Json) Json {
+    repo := trim(body.text("repo"))
+    var directories: string[] = []
+    for d in body.get("directories").list() {
+        plain := plainDirectory(d.asText())
+        if plain != "" && !includes(directories, plain) { directories.push(plain) }
+    }
+    refused := (problem: string) => Json { problem }
+    if body.num("installationId") <= 0 || !repoNameFits(repo) { return refused("Pick a repository.") }
+    limit := body.get("costThreshold")
+    if limit.present() && limit.asNum() < 0 { return refused("The cost threshold must be zero or more.") }
+    if limit.present() && limit.asNum() > 10000000 { return refused("The cost threshold is too large.") }
+    if directories.length > MOST_DIRECTORIES { return refused("At most " + MOST_DIRECTORIES + " directories.") }
+    for d in directories {
+        if len(d) > LONGEST_DIRECTORY { return refused("A directory is too long.") }
+        if includes(split(d, "/"), "..") { return refused("Directories cannot contain '..'.") }
+    }
+    if !isConnected(services, orgId, body.num("installationId")) { return refused("That GitHub installation is not connected to this organization.") }
+    return body.merge(Json { repo, directories, problem: "" })
+}
+
+func audited(ctx: RouteContext, orgId: string, action: string, id: string, details: Json) void {
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "pr_checks." + action, "pr_check_repository", id, details)
+}
+
+func aboutOf(saved: Json) Json {
+    return Json { repo: saved.text("repo"), enabled: saved.flag("enabled"), commentEnabled: saved.flag("commentEnabled"), costThreshold: saved.get("costThreshold") }
+}
+
+func saveRepository(ctx: RouteContext, id: string) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    value := cleaned(ctx.services, orgId, ctx.bodyJson)
+    if value.text("problem") != "" { return jsonError(400, value.text("problem")) }
+    now := isoFromMillis(currentMillis(ctx.services))
+    limit := value.get("costThreshold").present() ? value.get("costThreshold") : jsonValue(null)
+    settings := [value.get("installationId"), value.get("repo"), value.get("enabled"), value.get("commentEnabled"), limit, value.get("thresholdConclusion"), jsonValue(value.get("directories").encode()), jsonValue(now)]
+    taken := jsonError(409, value.text("repo") + " already has checks configured.")
+    if id == "" {
+        if repositoriesOf(ctx.services, orgId).length >= MOST_REPOSITORIES { return jsonError(400, "At most " + MOST_REPOSITORIES + " repositories can have checks.") }
+        made := findRow(
+            ctx.services.db,
+            "INSERT INTO pr_check_repositories (installation_id, repo, enabled, comment_enabled, cost_threshold, threshold_conclusion, directories, updated_at, created_at, id, organization_id, created_by_user_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING RETURNING *",
+            [settings[0], settings[1], settings[2], settings[3], settings[4], settings[5], settings[6], settings[7], jsonValue(now), jsonValue(uuid()), jsonValue(orgId), orNull(ctx.principal.userId)]
+        )
+        if made.problem != "" { return failedToSave(made.problem) }
+        if !made.row.present() { return taken }
+        saved := repositoryOf(made.row)
+        audited(ctx, orgId, "create", saved.text("id"), aboutOf(saved))
+        return httpJson(201, saved, Json {})
+    }
+    changed := findRow(
+        ctx.services.db,
+        "UPDATE pr_check_repositories SET installation_id = $1, repo = $2, enabled = $3, comment_enabled = $4, cost_threshold = $5, threshold_conclusion = $6, directories = $7, updated_at = $8 WHERE id = $9 AND organization_id = $10 RETURNING *",
+        [settings[0], settings[1], settings[2], settings[3], settings[4], settings[5], settings[6], settings[7], jsonValue(id), jsonValue(orgId)]
+    )
+    if alreadyThere(changed.problem) { return taken }
+    if changed.problem != "" { return failedToSave(changed.problem) }
+    if !changed.row.present() { return jsonError(404, "Unknown repository.") }
+    saved := repositoryOf(changed.row)
+    audited(ctx, orgId, "update", saved.text("id"), aboutOf(saved).set("thresholdConclusion", saved.get("thresholdConclusion")))
+    return httpJson(200, saved, Json {})
+}
+
+func failedToSave(problem: string) HttpReply {
+    eprintln("[pr-checks] unexpected route failure: " + problem)
+    return jsonError(500, "Pull request check request failed")
+}
+
+func level(granted: string) string { return granted == "read" || granted == "write" || granted == "admin" ? granted : "none" }
+
+func statusOf(services: ApiServices, orgId: string) Json {
+    configured := githubConfigured()
+    var installations: Json[] = []
+    for row in connectedTo(services, orgId) {
+        there := configured ? githubInstallation(services, row.num("id")) : jsonValue(null)
+        allowed := there.get("permissions")
+        login := there.get("account").text("login")
+        installations.push(Json {
+            installationId: row.num("id"), accountLogin: orNull(login != "" ? login : row.text("account_login")),
+            checks: level(allowed.text("checks")), pullRequests: level(allowed.text("pull_requests")), contents: level(allowed.text("contents")),
+            suspended: there.text("suspended_at") != "", manageUrl: orNull(there.text("html_url")), checked: there.present()
+        })
+    }
+    return Json { appConfigured: configured, installations, repositories: repositoriesOf(services, orgId) }
+}
+
+// History ------------------------------------------------------------------
+
+func runOf(row: Json) Json {
+    report := jsonColumn(row, "report")
+    var shown = jsonValue(null)
+    if report.kind() == "object" {
+        // Older checks also listed kinds of file that are no longer read.
+        var files: Json[] = []
+        for f in report.rows("files") { if f.text("kind") == "terraform" || f.text("kind") == "kubernetes" { files.push(f) } }
+        shown = report.set("files", jsonValue(files))
+    }
+    return Json {
+        id: row.text("id"), repositoryId: row.text("repository_id"), repo: row.text("repo"), pullNumber: row.num("pull_number"),
+        pullTitle: row.get("pull_title"), pullUrl: row.get("pull_url"), headSha: row.text("head_sha"), status: row.text("status"),
+        conclusion: row.get("conclusion"), checkRunUrl: row.get("check_run_url"), commentUrl: row.get("comment_url"),
+        report: shown, error: row.get("error"), createdAt: timeOrNull(row, "created_at"), completedAt: timeOrNull(row, "completed_at")
+    }
+}
+
+func runsFor(services: ApiServices, orgId: string, repositoryId: string, limit: number) Json[] {
+    var args = [jsonValue(orgId), jsonValue(limit)]
+    if repositoryId != "" { args.push(jsonValue(repositoryId)) }
+    var out: Json[] = []
+    for row in rowsOrLog(
+        services.db, "[pr-checks]",
+        "SELECT u.*, r.repo FROM pr_check_runs u JOIN pr_check_repositories r ON r.id = u.repository_id WHERE u.organization_id = $1" + (repositoryId != "" ? " AND u.repository_id = $3" : "") + " ORDER BY u.created_at DESC LIMIT $2",
+        args
+    ) { out.push(runOf(row)) }
+    return out
+}
+
+// The pass -----------------------------------------------------------------
+
+func finish(services: ApiServices, runId: string, status: string, conclusion: string, report: Json, comment: Json, problem: string) void {
+    saved := findRow(
+        services.db,
+        "UPDATE pr_check_runs SET status = $1, conclusion = $2, report = $3, comment_id = $4, comment_url = $5, error = $6, completed_at = $7 WHERE id = $8 RETURNING id",
+        [jsonValue(status), orNull(conclusion), report.present() ? jsonValue(report.encode()) : jsonValue(null), comment.num("id") > 0 ? comment.get("id") : jsonValue(null), orNull(comment.text("url")), orNull(substring(problem, 0, 2000)), jsonValue(isoFromMillis(currentMillis(services))), jsonValue(runId)]
+    )
+    if saved.problem != "" { eprintln("[pr-checks] could not save check " + runId + ": " + saved.problem) }
+}
+
+func checkPull(services: ApiServices, orgId: string, repository: Json, pull: Json, runId: string) void {
+    installation := repository.num("installationId")
+    repo := repository.text("repo")
+    number := pull.num("number")
+    details := checksUrl(services, orgId)
+    none := jsonValue(null)
+    failedWith := (message: string) => {
+        eprintln("[pr-checks] check failed on " + repo + "#" + number + ": " + message)
+        finish(services, runId, "failed", "", none, none, message)
+    }
+    check := githubStartCheck(services, installation, repo, CHECK_NAME, pull.text("headSha"), runId, details)
+    if !check.done { return failedWith(check.message) }
+    _noted := rowsOrLog(services.db, "[pr-checks]", "UPDATE pr_check_runs SET check_run_id = $1, check_run_url = $2 WHERE id = $3 RETURNING id", [check.value.get("id"), orNull(check.value.text("url")), jsonValue(runId)])
+    gaveUp := (message: string) => {
+        _ended := githubEndCheck(services, installation, repo, check.value.num("id"), "neutral", Json { title: "Infrawrench could not analyse this pull request", summary: "The check stopped before it finished: " + substring(message, 0, 1000) }, details)
+        failedWith(message)
+    }
+    sources := sourcesOf(services, orgId, repository, pull)
+    stopped := match sources.problem {
+        g: Gh => g.message,
+        _ => "",
+    }
+    if stopped != "" { return gaveUp(stopped) }
+    var report = reportOf(services, orgId, sources, repo, repository.get("directories"))
+    conclusion := conclusionOf(report, repository)
+    ended := githubEndCheck(services, installation, repo, check.value.num("id"), conclusion, Json { title: titleOf(report), summary: markdownOf(services, orgId, report), annotations: annotationsOf(report) }, details)
+    if !ended.done { return gaveUp(ended.message) }
+    var comment = none
+    if repository.flag("commentEnabled") && worthComment(report) {
+        earlier := findRow(services.db, "SELECT CAST(comment_id AS double precision) AS comment FROM pr_check_runs WHERE repository_id = $1 AND pull_number = $2 AND comment_id IS NOT NULL ORDER BY created_at DESC LIMIT 1", [repository.get("id"), jsonValue(number)]).row
+        posted := githubPullComment(services, installation, repo, number, earlier.num("comment"), commentMarker(), commentOf(services, orgId, report, repository, pull.text("headSha")))
+        if posted.done { comment = posted.value } else {
+            eprintln("[pr-checks] comment failed on " + repo + "#" + number + ": " + posted.message)
+            var notes: string[] = []
+            for n in report.get("notes").list() { notes.push(n.asText()) }
+            notes.push("The summary comment could not be posted.")
+            report = report.set("notes", jsonValue(notes))
+        }
+    }
+    finish(services, runId, "completed", conclusion, report, comment, "")
+}
+
+export func tidyPullChecks(services: ApiServices) void {
+    _gone := rowsOrLog(services.db, "[pr-checks]", "DELETE FROM pr_check_runs WHERE created_at < $1 RETURNING id", [jsonValue(isoFromMillis(currentMillis(services) - KEPT_DAYS * 86400000))])
+}
+
+// Checks each open pull request once for every commit pushed to it.
+export func checkPulls(services: ApiServices) void {
+    if !githubConfigured() { return }
+    var left = MOST_CHECKS
+    due := rowsOrLog(services.db, "[pr-checks]", "SELECT r.* FROM pr_check_repositories r WHERE r.enabled = $1 AND EXISTS (SELECT 1 FROM github_installations i WHERE i.organization_id = r.organization_id AND i.installation_id = r.installation_id AND i.deleted_at IS NULL)", [jsonValue(true)])
+    for row in due {
+        if left <= 0 { return }
+        repository := repositoryOf(row)
+        orgId := row.text("organization_id")
+        pulls := githubOpenPulls(services, repository.num("installationId"), repository.text("repo"), MOST_PULLS)
+        if !pulls.done {
+            eprintln("[pr-checks] could not list pull requests in " + repository.text("repo") + ": " + pulls.message)
+            continue
+        }
+        for pull in pulls.value.list() {
+            if left <= 0 { return }
+            runId := uuid()
+            // Whoever writes the row does the check.
+            claimed := rowsOrLog(
+                services.db, "[pr-checks]",
+                "INSERT INTO pr_check_runs (id, organization_id, repository_id, pull_number, pull_title, pull_url, head_sha, base_sha, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'running', $9) ON CONFLICT DO NOTHING RETURNING id",
+                [jsonValue(runId), jsonValue(orgId), repository.get("id"), pull.get("number"), jsonValue(substring(pull.text("title"), 0, 500)), orNull(pull.text("url")), pull.get("headSha"), pull.get("baseSha"), jsonValue(isoFromMillis(currentMillis(services)))]
+            )
+            if claimed.length == 0 { continue }
+            left = left - 1
+            checkPull(services, orgId, repository, pull, runId)
+        }
+    }
+}
+
+// Routes -------------------------------------------------------------------
+
+func refusedByGithub(g: Gh) HttpReply {
+    for status in [400, 404, 410, 422] { if g.status == status { return jsonError(400, g.message) } }
+    return jsonError(502, g.message)
+}
+
+func previewPull(ctx: RouteContext, orgId: string) HttpReply {
+    repository := repositoryFor(ctx.services, orgId, ctx.bodyJson.text("repositoryId"))
+    if !repository.present() { return jsonError(404, "Unknown repository") }
+    pull := githubPull(ctx.services, repository.num("installationId"), repository.text("repo"), ctx.bodyJson.num("pullNumber"))
+    if !pull.done { return refusedByGithub(pull) }
+    if !pull.value.present() { return jsonError(404, "No such pull request") }
+    sources := sourcesOf(ctx.services, orgId, repository, pull.value)
+    return match sources.problem {
+        g: Gh => refusedByGithub(g),
+        _ => httpJson(200, previewOf(ctx.services, orgId, reportOf(ctx.services, orgId, sources, repository.text("repo"), repository.get("directories")), repository), Json {}),
+    }
+}
+
+func previewFiles(ctx: RouteContext, orgId: string) HttpReply {
+    repo := trim(ctx.bodyJson.text("repo"))
+    if repo != "" && !repoNameFits(repo) { return jsonError(400, "repo must be owner/name") }
+    var repository = jsonValue(null)
+    if repo != "" { for r in repositoriesOf(ctx.services, orgId) { if toLower(r.text("repo")) == toLower(repo) { repository = r } } }
+    var files: SourceFile[] = []
+    for f in ctx.bodyJson.rows("files") { files.push(SourceFile { path: f.text("path"), previous: "", before: textOrNull(f.get("before")), after: textOrNull(f.get("after")) }) }
+    sources := Sources { cost: files, crypto: files, withCrypto: cryptoEnabled(ctx.services, orgId), unread: Json {}, capped: [], notes: [], problem: null }
+    report := reportOf(ctx.services, orgId, sources, repository.present() ? repository.text("repo") : repo, repository.get("directories"))
+    return httpJson(200, previewOf(ctx.services, orgId, report, repository), Json {})
+}
+
+export func prCheckRoutes() Route[] {
+    return [
+        Route { method: "GET", pattern: "/api/org/:orgId/pr-checks", auth: "org", permission: "iac:read", handler: (ctx: RouteContext) => httpJson(200, statusOf(ctx.services, paramOf(ctx, "orgId")), Json {}) },
+        Route { method: "POST", pattern: "/api/org/:orgId/pr-checks/preview", auth: "org", permission: "iac:read", handler: (ctx: RouteContext) => ctx.bodyJson.get("repositoryId").exists() ? previewPull(ctx, paramOf(ctx, "orgId")) : previewFiles(ctx, paramOf(ctx, "orgId")) },
+        Route { method: "GET", pattern: "/api/org/:orgId/pr-checks/repositories", auth: "org", permission: "iac:read", handler: (ctx: RouteContext) => httpJson(200, jsonValue(repositoriesOf(ctx.services, paramOf(ctx, "orgId"))), Json {}) },
+        Route { method: "POST", pattern: "/api/org/:orgId/pr-checks/repositories", auth: "org", permission: "org:settings:write", handler: (ctx: RouteContext) => saveRepository(ctx, "") },
+        Route {
+            method: "GET", pattern: "/api/org/:orgId/pr-checks/repositories/:id", auth: "org", permission: "iac:read",
+            handler: (ctx: RouteContext) => {
+                repository := repositoryFor(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "id"))
+                return repository.present() ? httpJson(200, repository, Json {}) : jsonError(404, "Unknown repository")
+            }
+        },
+        Route { method: "PUT", pattern: "/api/org/:orgId/pr-checks/repositories/:id", auth: "org", permission: "org:settings:write", handler: (ctx: RouteContext) => saveRepository(ctx, paramOf(ctx, "id")) },
+        Route {
+            method: "DELETE", pattern: "/api/org/:orgId/pr-checks/repositories/:id", auth: "org", permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                _runs := rowsOrLog(ctx.services.db, "[pr-checks]", "DELETE FROM pr_check_runs WHERE organization_id = $1 AND repository_id = $2 RETURNING id", [jsonValue(orgId), jsonValue(id)])
+                gone := findRow(ctx.services.db, "DELETE FROM pr_check_repositories WHERE organization_id = $1 AND id = $2 RETURNING repo", [jsonValue(orgId), jsonValue(id)])
+                if gone.problem != "" { return failedToSave(gone.problem) }
+                if !gone.row.present() { return jsonError(404, "Unknown repository") }
+                audited(ctx, orgId, "delete", id, Json { repo: gone.row.text("repo") })
+                return httpJson(200, Json { "ok": true }, Json {})
+            }
+        },
+        Route {
+            method: "GET", pattern: "/api/org/:orgId/pr-checks/runs", auth: "org", permission: "iac:read",
+            handler: (ctx: RouteContext) => {
+                asked := ctx.req.queryParam("limit")
+                return httpJson(200, jsonValue(runsFor(ctx.services, paramOf(ctx, "orgId"), ctx.req.queryParam("repositoryId"), asked != "" ? min(max(parseNumber(asked), 1), 200) : 50)), Json {})
+            }
+        }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, assertEq } from "std/testing"
+    import { jwtSignHs256 } from "std/crypto"
+    import { makeHttpRequest } from "std/http"
+    import { readJson } from "std/json"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+    import { Domain } from "./types"
+
+    func reportWith(uses: number) Json {
+        var introduced: Json[] = []
+        for introduced.length < uses { introduced.push(Json { path: "a.ts", line: introduced.length + 1, algorithm: "RSA-2048", usage: "stored-key", status: "vulnerable", severity: "must-fix", title: "RSA" }) }
+        var changes: Json[] = []
+        for changes.length < 60 { changes.push(Json { address: "aws_instance.a" + changes.length, action: "create", path: "main.tf", line: 1, monthlyDelta: 5, currency: "USD", warnings: [] }) }
+        return Json { files: [Json { path: "main.tf", kind: "terraform", analysed: true }], changes, totals: Json { monthlyDelta: 300, currency: "USD", pricedChanges: 60 }, blast: Json {}, notes: [], crypto: Json { introduced, introducedCount: uses, capsHit: [], skippedCounts: Json {} } }
+    }
+
+    [test]
+    func the_worst_part_decides_and_both_are_told() {
+        limited := Json { costThreshold: 100, thresholdConclusion: "neutral" }
+        assertEq(conclusionOf(reportWith(0), Json {}), "success")
+        assertEq(conclusionOf(reportWith(0), limited), "neutral")
+        assertEq(conclusionOf(reportWith(1), limited), "failure")
+        assertContains(titleOf(reportWith(2)), ", 2 new uses of classical cryptography")
+        var ours = 0
+        for a in annotationsOf(reportWith(30)) { if a.text("path") == "a.ts" { ours = ours + 1 } }
+        assertEq(annotationsOf(reportWith(30)).length, 50)
+        assertEq(ours, 20)
+        assertEq(annotationsOf(reportWith(0)).length, 50)
+    }
+
+    [test]
+    func repositories_are_set_up_and_changes_previewed() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        now := 1766656800
+        services := ApiServices { db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", hostServices: HostServices {}, nowSec: () => now }
+        addUser(services, "u", "u@app.test", "U")
+        addOrganization(services, "o", "Org", 0)
+        addMember(services, "o", "u", "owner")
+        assertEq(match sqlExec(db, "INSERT INTO github_installations (id, organization_id, installation_id, account_login) VALUES ('g', 'o', 7, 'acme')", []) { ok(_) => "", err(e) => e.message }, "")
+        router := makeApiRouter([Domain { name: "pull-checks", routes: prCheckRoutes() }], services)
+        token := jwtSignHs256(Json { sub: "u", email: "u@app.test", exp: now + 600 }, "s", Json {})
+        ask := (method: string, path: string, body: Json) => router.handle(makeHttpRequest(method, "https://app.test/api/org/o/pr-checks" + path, Json { authorization: "Bearer " + token, "content-type": "application/json" }, body.present() ? body.encode() : ""))
+        wanted := Json { installationId: 7, repo: "acme/app", enabled: true, commentEnabled: true, costThreshold: 10, thresholdConclusion: "failure", directories: ["/infra/", "infra"] }
+        made := ask("POST", "/repositories", wanted)
+        assertEq(made.status(), 201)
+        saved := readJson(made.bodyText())
+        assertEq(saved.get("directories").encode(), "[\"infra\"]")
+        assertEq(ask("POST", "/repositories", wanted).status(), 409)
+        assertEq(ask("POST", "/repositories", wanted.merge(Json { repo: "acme/b", installationId: 8 })).status(), 400)
+        assertEq(readJson(ask("GET", "", jsonValue(null)).bodyText()).rows("repositories")[0].num("costThreshold"), 10)
+        file := Json { path: "infra/key.tf", before: null, after: "resource \"tls_private_key\" \"k\" {\n  algorithm = \"RSA\"\n}\n" }
+        preview := readJson(ask("POST", "/preview", Json { files: [file, file.merge(Json { path: "other/key.tf" })], repo: "ACME/app" }).bodyText())
+        assertEq(preview.get("report").rows("changes").length, 1)
+        assertEq(preview.get("report").rows("changes")[0].text("address"), "tls_private_key.k")
+        assertEq(ask("DELETE", "/repositories/" + saved.text("id"), jsonValue(null)).status(), 200)
+        assertEq(ask("GET", "/repositories/" + saved.text("id"), jsonValue(null)).status(), 404)
+    }
+}

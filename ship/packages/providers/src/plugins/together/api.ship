@@ -1,0 +1,193 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import { encodeUrlComponent } from "std/url"
+import { join, contains, split, startsWith, substring, len } from "std/str"
+import {
+    pathEncode, requireListPage, listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func apiHost() string { return "https://api.together.ai" }
+export func apiBase() string { return "https://api.together.ai/v1" }
+export func vendorName() string { return "Together" }
+export func v1EndpointsClosedCode() string { return "endpoints_v1_create_access_disabled" }
+
+export func createTogetherContext(apiKey: string, caCert: string) Json {
+    return Json { apiKey, caCert }
+}
+
+export func errorPathForUrl(url: string) string {
+    base := apiBase()
+    if startsWith(url, base) {
+        tail := substring(url, len(base), len(url))
+        return tail != "" ? tail : "/"
+    }
+    return url
+}
+
+export func routeHasGone(status: number) bool {
+    return status == 404 || status == 405 || status == 410
+}
+
+export func refusedTheWrite(status: number) bool {
+    return status == 400 || status == 409 || status == 412 || status == 422
+}
+
+export func endpointPath(project: string, endpointId: string) string {
+    return "/v2/projects/" + pathEncode(project) + "/endpoints/" + pathEncode(endpointId)
+}
+
+export func deploymentPath(project: string, endpointId: string, deploymentId: string) string {
+    return endpointPath(project, endpointId) + "/deployments/" + pathEncode(deploymentId)
+}
+
+func serializeQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        var s = ""
+        if val.kind() == "number" {
+            s = "" + val.asNum()
+        } else if val.kind() == "boolean" {
+            s = val.asBool() ? "true" : "false"
+        } else {
+            s = val.asText()
+        }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+    }
+    return parts.length > 0 ? "?" + join(parts, "&") : ""
+}
+
+func appendQueryStr(path: string, query: Json) string {
+    qs := serializeQuery(query)
+    if qs == "" { return path }
+    if contains(path, "?") {
+        return path + "&" + split(qs, "?")[1]
+    }
+    return path + qs
+}
+
+export func tgRequest(ctx: Json, httpService: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    fullPath := appendQueryStr(path, query)
+    url := apiHost() + fullPath
+    var headers = Json {
+        Authorization: "Bearer " + ctx.text("apiKey"),
+        Accept: "application/json"
+    }
+    hasBody := body.exists() && body.kind() != "null" && body.kind() != "missing"
+    var encodedBody = ""
+    if hasBody {
+        encodedBody = body.encode()
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+    caCert := ctx.text("caCert")
+
+    var status = 0
+    var text = ""
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(encodedBody)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, body: null, error: vendorName() + " network error for " + errorPathForUrl(url) }
+        }
+        status = res.num("status")
+        text = res.text("body")
+    } else {
+        var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if hasBody {
+            reqInput = reqInput.set("bodyBase64", jsonValue(utf8(encodedBody).base64()))
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json { ok: false, status: 0, body: null, error: vendorName() + " network error for " + errorPathForUrl(url) }
+        }
+        status = res.num("status")
+        decoded := fromBase64(res.text("bodyBase64"))
+        text = decoded.present() ? decoded.text() : ""
+    }
+
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            body: null,
+            error: "Together API error " + status + " for " + errorPathForUrl(url) + ": " + text
+        }
+    }
+    if status == 204 || text == "" {
+        return Json { ok: true, status, body: null, error: "" }
+    }
+    parsed := readJson(text)
+    if parsed.kind() == "missing" {
+        return Json { ok: true, status, body: null, error: "" }
+    }
+    return Json { ok: true, status, body: parsed, error: "" }
+}
+
+export func tgGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return tgRequest(ctx, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func tgPost(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return tgRequest(ctx, httpService, "POST", path, query, body)
+}
+
+export func tgPut(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return tgRequest(ctx, httpService, "PUT", path, query, body)
+}
+
+export func tgPatch(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return tgRequest(ctx, httpService, "PATCH", path, query, body)
+}
+
+export func tgDelete(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return tgRequest(ctx, httpService, "DELETE", path, query, jsonValue(null))
+}
+
+export func tgUndocumented(ctx: Json, httpService: HttpHostServices, method: string, v1Path: string, body: Json) Json {
+    return tgRequest(ctx, httpService, method, "/v1" + v1Path, Json {}, body)
+}
+
+export func tgDmiGetAll(ctx: Json, httpService: HttpHostServices, path: string, listKey: string, query: Json, pageSizeVal: number, maxPagesVal: number, partial: bool) Json {
+    size := pageSizeVal > 0 ? pageSizeVal : 100
+    limit := maxPagesVal > 0 ? maxPagesVal : 100
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    for pages < limit {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("limit", jsonValue(size))
+        if cursor != "" {
+            q = q.set("after", jsonValue(cursor))
+        }
+        res := tgGet(ctx, httpService, path, q)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error"), incompleteList: false }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, vendorName(), path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: checked.text("error"), incompleteList: true }
+        }
+        for row in checked.rows("items") {
+            all.push(row)
+        }
+        nextVal := body.get("next_cursor")
+        nextCursor := nextVal.kind() == "string" ? nextVal.asText() : ""
+        if nextCursor == "" || nextCursor == cursor {
+            return Json { ok: true, status: 200, items: all, error: "", incompleteList: false }
+        }
+        cursor = nextCursor
+        pages = pages + 1
+    }
+    if partial {
+        return Json { ok: true, status: 200, items: all, error: "", incompleteList: false }
+    }
+    truncErr := listTruncatedError(vendorName(), path, all.length, limit, 0)
+    return Json { ok: false, status: 0, items: [], error: truncErr.errorMessage(), incompleteList: true }
+}

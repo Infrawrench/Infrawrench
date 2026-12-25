@@ -1,0 +1,127 @@
+import { jsonField, jsonStrings, jsonSubArray, jsonSet } from "std/json"
+import { toUpper, asciiSlug } from "std/str"
+import { serviceLimit, setText, indexed, withItem, serviceInput, addItem } from "./form"
+import { tierLabel } from "./Common"
+import { MultiChoice, Schedule } from "./Choices"
+
+func SectionTitle(text: string) {
+    return (<span class="text-[11px] font-semibold text-on-surface-faint tracking-wider">{toUpper(text)}</span>)
+}
+
+func ServiceField(limit: number, id: string, title: string, hint: string, value: string, busy: bool, edit: (v: string) => void) {
+    return (
+        <div class={id == "service-description" ? "flex flex-col shrink-0 pb-1.5" : "flex flex-col shrink-0"}>
+            <label htmlFor={id} class="text-xs font-medium text-on-surface-secondary mb-1">{title}</label>
+            {id == "service-description" ? (
+                <textarea maxLength={limit} id={id} ariaLabel={title} readOnly={busy} value={value} class={serviceInput() + " h-[54px]"} onInput={edit} />
+            ) : (
+                <input id={id} maxLength={limit} ariaLabel={title} readOnly={busy} value={value} placeholder={hint}
+                    class={id == "service-slug" ? serviceInput() + " font-mono" : serviceInput()} onInput={edit} />
+            )}
+        </div>
+    )
+}
+
+func TierButtons(draft: string, busy: bool, change: (next: string) => void) {
+    options := ["","1","2","3","4"]
+    current := jsonField(draft,"tier")
+    return (
+        <div class="flex flex-col shrink-0">
+            <span class="text-xs font-medium text-on-surface-secondary mb-1">Tier</span>
+            <div class="flex gap-1 rounded-lg border border-border bg-surface-sunken p-1" role="radiogroup" ariaLabel="Tier">
+                {options.map((tier) => (
+                    <button role="radio" ariaChecked={tier == current} onClick={() => { change(setText(draft,"tier",tier)) }} disabled={busy}
+                        class={tier == current ? "flex-1 rounded-md px-1.5 py-1 text-xs text-center bg-surface-raised font-medium text-on-surface" : "flex-1 rounded-md px-1.5 py-1 text-xs text-center text-on-surface-secondary hover:text-on-surface"}>
+                        {tierLabel(tier)}
+                    </button>
+                ))}
+            </div>
+            {current != "" ? (<span class="mt-1.5 text-xs text-on-surface-faint whitespace-normal">{jsonField(jsonField(draft,"descriptions"),current)}</span>) : null}
+        </div>
+    )
+}
+
+func Links(draft: string, busy: bool, change: (next: string) => void) {
+    links := indexed(jsonSubArray(draft,"links"))
+    return (
+        <div class="flex flex-col shrink-0" role="group" ariaLabel="Links">
+            <span class="text-xs font-medium text-on-surface-secondary mb-1">Links</span>
+            <div class="flex flex-col gap-1.5">
+                {links.map((row) => (
+                    <div class="flex items-center gap-1.5 shrink-0">
+                        <div class="flex w-28 shrink-0">
+                            <input maxLength={serviceLimit(draft,"linkLabelMaxLength")} id={"service-link-name-" + row.index} ariaLabel={"Link " + (row.index + 1) + " label"} readOnly={busy}
+                                placeholder="Label" value={jsonField(row.data,"label")} class={serviceInput()}
+                                onInput={(v: string) => { change(withItem(draft,"links",row.index,setText(row.data,"label",v))) }} />
+                        </div>
+                        <div class="flex flex-1 min-w-0">
+                            <input maxLength={serviceLimit(draft,"linkUrlMaxLength")} id={"service-link-url-" + row.index} type="url" ariaLabel={"Link " + (row.index + 1) + " URL"} readOnly={busy}
+                                placeholder="https://" value={jsonField(row.data,"url")} class={serviceInput()}
+                                onInput={(v: string) => { change(withItem(draft,"links",row.index,setText(row.data,"url",v))) }} />
+                        </div>
+                        <button class="shrink-0 rounded-md p-1 text-on-surface-faint hover:bg-surface-sunken hover:text-danger" disabled={busy}
+                            ariaLabel={"Remove link " + (row.index + 1)} title="Remove" onClick={() => { change(withItem(draft,"links",row.index,"")) }}>
+                            <icon name="x" class="size-3.5" />
+                        </button>
+                    </div>
+                ))}
+                <button class="self-start flex items-center gap-1 px-2 py-1 text-xs rounded-lg text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-50"
+                    disabled={busy || links.length >= serviceLimit(draft,"maxLinks")}
+                    onClick={() => { change(jsonSet(draft,"links",addItem(jsonField(draft,"links"),"{\"label\":\"\",\"url\":\"\"}"))) }}>
+                    <icon name="plus" class="size-3" />
+                    <span>Add link</span>
+                </button>
+            </div>
+        </div>
+    )
+}
+
+export func ServiceFields(instance: string, org: string, token: string, draft: string, busy: bool, change: (value: string) => void) {
+    slug := asciiSlug(jsonField(draft,"name"),serviceLimit(draft,"slugMaxLength"))
+    return (
+        <div class="flex flex-col gap-6 p-5 shrink-0">
+            <section class="flex flex-col gap-3 shrink-0">
+                <SectionTitle text="Details" />
+                <ServiceField limit={serviceLimit(draft,"nameMaxLength")} id="service-name" title="Name" hint="Checkout API" value={jsonField(draft,"name")} busy={busy} edit={(v: string) => { change(setText(draft,"name",v)) }} />
+                <ServiceField limit={serviceLimit(draft,"slugMaxLength")} id="service-slug" title="Slug (optional)" hint={slug == "" ? "Derived from the name" : slug} value={jsonField(draft,"slug")} busy={busy} edit={(v: string) => { change(setText(draft,"slug",v)) }} />
+                <ServiceField limit={serviceLimit(draft,"descriptionMaxLength")} id="service-description" title="Description (optional)" hint="" value={jsonField(draft,"description")} busy={busy} edit={(v: string) => { change(setText(draft,"description",v)) }} />
+                <TierButtons draft={draft} busy={busy} change={change} />
+            </section>
+            <section class="flex flex-col gap-3 shrink-0">
+                <SectionTitle text="Ownership" />
+                <ServiceField limit={serviceLimit(draft,"ownerTeamMaxLength")} id="service-team" title="Owning team (optional)" hint="Payments" value={jsonField(draft,"ownerTeam")} busy={busy} edit={(v: string) => { change(setText(draft,"ownerTeam",v)) }} />
+                <MultiChoice org={org} token={token} instance={instance} label="Owners" hint="Choose members…" empty="No members to choose from"
+                    path="/ownership/members" field="members" selected={jsonSubArray(draft,"ownerUserIds")} limit={serviceLimit(draft,"maxOwners")} busy={busy}
+                    change={(ids: string) => { change(jsonSet(draft,"ownerUserIds",ids)) }} />
+                <Schedule org={org} token={token} instance={instance} value={jsonField(draft,"onCallScheduleId")} name={jsonField(draft,"onCallScheduleName")} busy={busy} change={(id: string) => { change(setText(draft,"onCallScheduleId",id)) }} />
+            </section>
+            <section class="flex flex-col gap-3 shrink-0">
+                <SectionTitle text="Reliability" />
+                <MultiChoice org={org} token={token} instance={instance} label="SLOs" hint="Link SLOs…" empty="No SLOs yet"
+                    path="/slos" field="slos" selected={jsonSubArray(draft,"sloIds")} limit={serviceLimit(draft,"maxSlos")} busy={busy}
+                    change={(ids: string) => { change(jsonSet(draft,"sloIds",ids)) }} />
+                <MultiChoice org={org} token={token} instance={instance} label="Runbooks" hint="Link runbooks…" empty="No runbooks yet"
+                    path="/runbooks" field="runbooks" selected={jsonSubArray(draft,"runbookIds")} limit={serviceLimit(draft,"maxRunbooks")} busy={busy}
+                    change={(ids: string) => { change(jsonSet(draft,"runbookIds",ids)) }} />
+                <Links draft={draft} busy={busy} change={change} />
+            </section>
+            <section class="flex flex-col gap-3 shrink-0">
+                <SectionTitle text="Budget" />
+                <div class="flex gap-2">
+                    <div class="flex flex-col w-24 shrink-0">
+                        <label class="text-xs font-medium text-on-surface-secondary mb-1" htmlFor="service-currency">Currency</label>
+                        <input id="service-currency" ariaLabel="Currency" maxLength={3} class={serviceInput() + " font-mono"} readOnly={busy}
+                            suggestions={jsonStrings(jsonField(draft,"currencies"))} value={jsonField(draft,"budgetCurrency")}
+                            onInput={(v: string) => { change(setText(draft,"budgetCurrency",toUpper(v))) }} />
+                    </div>
+                    <div class="flex flex-col flex-1 min-w-0">
+                        <label class="text-xs font-medium text-on-surface-secondary mb-1" htmlFor="service-budget">Monthly budget (optional)</label>
+                        <input id="service-budget" ariaLabel="Monthly budget (optional)" class={serviceInput()} type="number" min="0" step="any" readOnly={busy}
+                            value={jsonField(draft,"monthlyBudget")} onInput={(v: string) => { change(setText(draft,"monthlyBudget",v)) }} />
+                    </div>
+                </div>
+                <span class="text-xs text-on-surface-faint whitespace-normal">The cost scorecard check compares the last 30 days of member spend with this.</span>
+            </section>
+        </div>
+    )
+}

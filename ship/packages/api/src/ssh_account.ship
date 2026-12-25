@@ -1,0 +1,159 @@
+import { fromBase64 } from "std/bytes"
+import { jsonValue } from "std/json"
+import { SshClient, dialSsh, dialSshThrough, fingerprint, sshExec } from "std/ssh"
+import { testPattern } from "std/regex"
+import { awaitOneshotTimeout, oneshot } from "std/sync"
+import { ClientReply, HostServices, SshHostServices } from "@infrawrench/ship-plugin-base/types"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+import { Target, connectHost, storedKey } from "./remote"
+import { accountRoute } from "./terminal"
+import { ApiServices } from "./types"
+
+// Commands on a connected account's own SSH host, for its provider's code. A
+// job runs there with nobody watching, so only a key the organization has
+// already accepted is good enough, on the host and on every one before it.
+
+const READY_MS = 30000
+const OUTPUT_LIMIT = 1048576
+
+struct Way {
+    clients: SshClient[]
+    // Where to dial: the address that was cleared, or the host by name when
+    // the host before it looks it up.
+    address: string
+    target: Target
+    problem: string
+}
+
+func hangUp(clients: SshClient[]) void {
+    var i = clients.length - 1
+    for i >= 0 {
+        clients[i].end()
+        i = i - 1
+    }
+}
+
+func keyRefusal(trust: Json) string {
+    where := trust.text("host") + ":" + trust.num("port")
+    shown := trust.text("presentedFingerprint")
+    return trust.text("kind") == "unknown"
+        ? "No host key is pinned for " + where + " (presented " + shown + "). Open a terminal to it from Infrawrench once to trust it."
+        : "The host key of " + where + " changed (pinned " + trust.text("storedFingerprint") + ", presented " + shown + "). If the change is expected, trust the new key from the terminal."
+}
+
+func dialled(services: ApiServices, orgId: string, way: Way, target: Target, address: string) string {
+    connected := connectHost(services, orgId, "ask", way.clients, address, target, Json {}, () => {})
+    if connected.problem != "" { return connected.trust.present() ? keyRefusal(connected.trust) : connected.problem }
+    way.clients.push(connected.client)
+    return ""
+}
+
+// Every host on the way to an account's own, connected.
+func wayTo(services: ApiServices, orgId: string, accountId: string) Way {
+    var clients: SshClient[] = []
+    route := accountRoute(services, orgId, accountId)
+    way := Way { clients, address: "", target: Target { host: "", port: 22, user: "", privateKey: "" }, problem: route.problem }
+    if route.problem != "" { return way }
+    first := dialAddress("SSH host", route.hops[0].host)
+    way.problem = first.problem
+    way.address = first.address
+    last := route.hops.length - 1
+    for i, hop := range route.hops {
+        if way.problem != "" { return way }
+        if i == last {
+            way.target = hop
+            return way
+        }
+        way.problem = dialled(services, orgId, way, hop, way.address)
+        if way.problem != "" { hangUp(way.clients) }
+        way.address = route.hops[i + 1].host
+    }
+    return way
+}
+
+func runScript(services: ApiServices, orgId: string, accountId: string, script: string, timeoutMs: number) ClientReply {
+    way := wayTo(services, orgId, accountId)
+    if way.problem != "" { return ClientReply.Err(way.problem, 0) }
+    problem := dialled(services, orgId, way, way.target, way.address)
+    if problem != "" {
+        hangUp(way.clients)
+        return ClientReply.Err(problem, 0)
+    }
+    done := oneshot()
+    _running := spawn finished(way.clients[way.clients.length - 1], script, (result: Json) => { done.resolve(result) })
+    result := awaitOneshotTimeout(done, timeoutMs > 0 ? timeoutMs : 300000)
+    hangUp(way.clients)
+    if !result.present() { return ClientReply.Err("SSH installation timed out.", 0) }
+    if result.text("error") != "" { return ClientReply.Err(result.text("error"), 0) }
+    code := result.num("code")
+    if code != 0 { return ClientReply.Err(result.text("stderr") != "" ? result.text("stderr") : "SSH installation failed (exit " + (code < 0 ? "unknown" : "" + code) + ").", 0) }
+    return ClientReply.Ok(jsonValue(result.text("stdout")))
+}
+
+func finished(client: SshClient, script: string, tell: (result: Json) => void) void {
+    tell(sshExec(client, "sh -s", script, true, OUTPUT_LIMIT, (_text: string) => true))
+}
+
+// The key type a public key names first (`ssh-ed25519`), or "".
+func keyType(key: string) string {
+    blob := fromBase64(key)
+    if blob.size() < 4 { return "" }
+    size := blob.at(0) * 16777216 + blob.at(1) * 65536 + blob.at(2) * 256 + blob.at(3)
+    if size == 0 || 4 + size > blob.size() { return "" }
+    name := blob.slice(4, 4 + size).text()
+    return testPattern("^[a-z0-9@.-]+$", "", name) ? name : ""
+}
+
+// The key the host offers, when it is the accepted one. Asking for it ends
+// before anything logs in.
+func offeredKey(services: ApiServices, orgId: string, accountId: string) ClientReply {
+    way := wayTo(services, orgId, accountId)
+    if way.problem != "" { return ClientReply.Err(way.problem, 0) }
+    where := way.target.host + ":" + way.target.port
+    done := oneshot()
+    var offered = ""
+    look := (key: string) => {
+        offered = key
+        done.resolve(jsonValue(""))
+        return false
+    }
+    ready := (_client: SshClient) => {}
+    closed := (reason: string) => { done.resolve(jsonValue(reason)) }
+    options := Json { host: way.address, port: way.target.port, username: way.target.user, readyTimeoutMs: READY_MS }
+    client := way.clients.length > 0 ? dialSshThrough(way.clients[way.clients.length - 1], options, look, ready, closed) : dialSsh(options, look, ready, closed)
+    _ended := awaitOneshotTimeout(done, READY_MS + 5000)
+    why := client.failure()
+    client.destroy()
+    hangUp(way.clients)
+    if offered == "" { return ClientReply.Err(why != "" ? why : where + " closed the connection before offering a host key.", 0) }
+    known := storedKey(services, orgId, way.target.host, way.target.port)
+    if known.problem != "" { return ClientReply.Err(known.problem, 0) }
+    shown := fingerprint(offered)
+    if shown != known.fingerprint {
+        return ClientReply.Err(keyRefusal(Json { kind: known.fingerprint == "" ? "unknown" : "mismatch", host: way.target.host, port: way.target.port, presentedFingerprint: shown, storedFingerprint: known.fingerprint }), 0)
+    }
+    kind := keyType(offered)
+    return kind != "" ? ClientReply.Ok(jsonValue(kind + " " + offered)) : ClientReply.Err("The host offered a key that is not an SSH public key.", 0)
+}
+
+func pinned(services: ApiServices, orgId: string, host: string, port: number) ClientReply {
+    known := storedKey(services, orgId, host, port)
+    return known.problem != "" ? ClientReply.Err(known.problem, 500) : ClientReply.Ok(known.fingerprint != "" ? jsonValue(known.fingerprint) : jsonValue(null))
+}
+
+// The same services, with the account's own host to run things on.
+export func withOwnHost(services: ApiServices, orgId: string, accountId: string) ApiServices {
+    given := services.hostServices
+    if given.ssh != null { return services }
+    ssh := SshHostServices {
+        exec: (script: string, opts: Json) => runScript(services, orgId, accountId, script, opts.num("timeoutMs")),
+        hostKey: () => offeredKey(services, orgId, accountId),
+        pinnedHostKey: (host: string, port: number) => pinned(services, orgId, host, port)
+    }
+    return ApiServices {
+        db: services.db, production: services.production, encryptionKey: services.encryptionKey, sessionSecret: services.sessionSecret,
+        adminEmails: services.adminEmails, baseUrl: services.baseUrl, plugins: services.plugins, sessionVerifier: services.sessionVerifier,
+        nowSec: services.nowSec, jwksUrl: services.jwksUrl, identity: services.identity, pricing: services.pricing,
+        hostServices: HostServices { http: given.http, secrets: given.secrets, instancePricing: given.instancePricing, sql: given.sql, oauth: given.oauth, kv: given.kv, docker: given.docker, ssh }
+    }
+}

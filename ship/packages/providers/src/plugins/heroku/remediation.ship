@@ -1,0 +1,75 @@
+import { trim, indexOf, substring, len } from "std/str"
+import { floor, finite } from "std/math"
+import { fieldNumber, remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func splitScopedExternal(externalId: string) string[] {
+    id := trim(externalId)
+    slash := indexOf(id, "/")
+    if slash < 0 { return ["", ""] }
+    return [substring(id, 0, slash), substring(id, slash + 1, len(id))]
+}
+
+export func herokuRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    resource := finding.get("resource")
+    fields := resource.get("fields")
+
+    if kind == "sleep-schedule" {
+        if resource.text("resourceTypeId") != "formation" { return [] }
+        scoped := splitScopedExternal(resource.text("externalId"))
+        scopeApp := scoped[0]
+        scopeType := scoped[1]
+        var app = remediationField(fields, "appName")
+        if app == "" { app = remediationField(fields, "appId") }
+        if app == "" { app = scopeApp }
+        var procType = remediationField(fields, "type")
+        if procType == "" { procType = scopeType }
+        if app == "" || procType == "" { return [] }
+
+        storedVal := fieldNumber(fields, "quantity")
+        stored := storedVal.kind() == "number" ? storedVal.asNum() : 0
+        quantity := finite(stored) && floor(stored) == stored && stored > 0 ? stored : 1
+        plural := quantity == 1 ? "" : "s"
+
+        return [
+            Json {
+                tool: "heroku",
+                command: "heroku ps:scale " + shellQuote(procType + "=0") + " --app " + shellQuote(app),
+                description: "Scale the " + procType + " process type to 0 dynos; it stops billing for dyno hours.",
+                destructive: false
+            },
+            Json {
+                tool: "heroku",
+                command: "heroku ps:scale " + shellQuote(procType + "=" + quantity) + " --app " + shellQuote(app),
+                description: "Scale it back up to " + quantity + " dyno" + plural + ".",
+                destructive: false
+            }
+        ]
+    }
+
+    if kind == "orphan" {
+        if resource.text("resourceTypeId") != "add-on" { return [] }
+        addon := remediationField(fields, "name") != "" ? remediationField(fields, "name") : trim(resource.text("externalId"))
+        if addon == "" { return [] }
+        app := remediationField(fields, "appName")
+        appFlags := app != "" ? " --app " + shellQuote(app) + " --confirm " + shellQuote(app) : ""
+        var commands: Json[] = []
+        if app != "" && remediationField(fields, "service") == "heroku-postgresql" {
+            commands.push(Json {
+                tool: "heroku",
+                command: "heroku pg:backups:capture " + shellQuote(addon) + " --app " + shellQuote(app),
+                description: "Capture a backup of the database first; it stays with the app.",
+                destructive: false
+            })
+        }
+        commands.push(Json {
+            tool: "heroku",
+            command: "heroku addons:destroy " + shellQuote(addon) + appFlags,
+            description: "Permanently destroy the add-on and its data; it stops billing immediately.",
+            destructive: true
+        })
+        return commands
+    }
+
+    return []
+}

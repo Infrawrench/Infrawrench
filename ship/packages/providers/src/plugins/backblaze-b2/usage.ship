@@ -1,0 +1,455 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, len, substring, toLower } from "std/str"
+import { min, max, round, finite, parseNumber } from "std/math"
+import { now, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { dict, Dict, sorted, compareText } from "std/collections"
+import {
+    requireListPage,
+    withinListCap,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    allBucketTypes,
+    vendorName,
+    isCapabilityRefusal,
+    b2GetSession,
+    b2Call,
+    b2RawGet
+} from "./api"
+
+const PRICING_AS_OF = "2026-10-06"
+const STORAGE_USD_PER_TB_MONTH = 6.95
+const FREE_STORAGE_BYTES = 10000000000
+const EGRESS_USD_PER_GB = 0.01
+const FREE_EGRESS_MULTIPLE = 3
+const CLASS_D_FREE_PER_DAY = 2500
+const CLASS_D_USD_PER_10K = 0.004
+const HOURS_PER_BILLING_MONTH = 720
+const REPORT_PAGE_SIZE = 10000
+const MAX_REPORT_PAGES = 20
+const MAX_REPORT_MONTHS = 61
+const CACHE_TTL_MS = 10 * 60 * 1000
+
+export func pricingAsOf() string { return PRICING_AS_OF }
+export func storageUsdPerTbMonth() number { return STORAGE_USD_PER_TB_MONTH }
+export func defaultMetricsWindowMs() number { return 30 * 86400000 }
+
+export func reportsBucketName(accountId: string) string {
+    return "b2-reports-" + accountId
+}
+
+func pad2(n: number) string {
+    return n < 10 ? "0" + n : "" + n
+}
+
+func round6(n: number) number {
+    return round(n * 1000000) / 1000000
+}
+
+func parseNumOrZero(raw: string) number {
+    t := trim(raw)
+    if t == "" { return 0 }
+    n := parseNumber(t)
+    return finite(n) ? n : 0
+}
+
+export func parseCsv(text: string) Json[] {
+    var rows: Json[] = []
+    var row: string[] = []
+    var cell = ""
+    var quoted = false
+    n := len(text)
+    var i = 0
+    for i < n {
+        ch := substring(text, i, i + 1)
+        if quoted {
+            if ch == "\"" {
+                if i + 1 < n && substring(text, i + 1, i + 2) == "\"" {
+                    cell = cell + "\""
+                    i = i + 2
+                    continue
+                } else {
+                    quoted = false
+                }
+            } else {
+                cell = cell + ch
+            }
+        } else if ch == "\"" {
+            quoted = true
+        } else if ch == "," {
+            row.push(cell)
+            cell = ""
+        } else if ch == "\n" || ch == "\r" {
+            if ch == "\r" && i + 1 < n && substring(text, i + 1, i + 2) == "\n" {
+                i = i + 1
+            }
+            row.push(cell)
+            cell = ""
+            var anyNonEmpty = false
+            for c in row {
+                if c != "" { anyNonEmpty = true; break }
+            }
+            if anyNonEmpty { rows.push(jsonValue(row)) }
+            row = []
+        } else {
+            cell = cell + ch
+        }
+        i = i + 1
+    }
+    row.push(cell)
+    var anyLast = false
+    for c in row {
+        if c != "" { anyLast = true; break }
+    }
+    if anyLast { rows.push(jsonValue(row)) }
+    return rows
+}
+
+export func parseUsageCsv(text: string) Json[] {
+    allRows := parseCsv(text)
+    if allRows.length < 2 { return [] }
+    header := allRows[0].list()
+    idx := dict<number>()
+    var hIdx = 0
+    for h in header {
+        idx.put(toLower(trim(h.asText())), hIdx)
+        hIdx = hIdx + 1
+    }
+    var out: Json[] = []
+    var rIdx = 1
+    for rIdx < allRows.length {
+        cols := allRows[rIdx].list()
+        dateIdx := idx.getOr("date", -1)
+        date := (dateIdx >= 0 && dateIdx < cols.length) ? trim(cols[dateIdx].asText()) : ""
+        if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", date) {
+            rIdx = rIdx + 1
+            continue
+        }
+        colText := (name: string) => {
+            ci := idx.getOr(name, -1)
+            return (ci >= 0 && ci < cols.length) ? cols[ci].asText() : ""
+        }
+        out.push(Json {
+            date,
+            bucketId: trim(colText("bucket_id")),
+            bucketName: trim(colText("bucket_name")),
+            location: trim(colText("reporting_location")),
+            storageByteHours: parseNumOrZero(colText("storage_byte_hours")),
+            storedGb: parseNumOrZero(colText("stored_gb")),
+            downloadedBytes: parseNumOrZero(colText("downloaded_bytes")),
+            uploadedGb: parseNumOrZero(colText("uploaded_gb")),
+            deletedGb: parseNumOrZero(colText("deleted_gb")),
+            classA: parseNumOrZero(colText("api_txn_class_a")),
+            classB: parseNumOrZero(colText("api_txn_class_b")),
+            classC: parseNumOrZero(colText("api_txn_class_c")),
+            classD: parseNumOrZero(colText("api_txn_class_d"))
+        })
+        rIdx = rIdx + 1
+    }
+    return out
+}
+
+export func monthsBetween(fromDate: string, toDate: string) Json {
+    var out: Json[] = []
+    var y = parseNumber(substring(fromDate, 0, 4))
+    var m = parseNumber(substring(fromDate, 5, 7))
+    endY := parseNumber(substring(toDate, 0, 4))
+    endM := parseNumber(substring(toDate, 5, 7))
+    if !finite(y) || !finite(m) || !finite(endY) || !finite(endM) {
+        return Json { ok: true, items: [] }
+    }
+    for y < endY || (y == endY && m <= endM) {
+        out.push(jsonValue("" + y + "-" + pad2(m)))
+        m = m + 1
+        if m > 12 {
+            m = 1
+            y = y + 1
+        }
+    }
+    return withinListCap(out, MAX_REPORT_MONTHS, vendorName(), "usage report months")
+}
+
+func findReportsBucket(state: Dict<Json>, ctx: Json, httpService: HttpHostServices) Json {
+    sRes := b2GetSession(state, ctx, httpService)
+    if !sRes.flag("ok") { return sRes }
+    s := sRes.get("session")
+    name := reportsBucketName(s.text("accountId"))
+    res := b2Call(state, ctx, "b2_list_buckets", "POST", Json {
+        accountId: s.text("accountId"),
+        bucketTypes: allBucketTypes(),
+        bucketName: name
+    }, Json {}, httpService)
+    if !res.flag("ok") {
+        if isCapabilityRefusal(res) {
+            return Json {
+                ok: false,
+                isSetupError: true,
+                error: "This application key cannot list the usage reports bucket " + name + ". Give it read access to that bucket (listBuckets, listFiles and readFiles), or use a key that covers all buckets."
+            }
+        }
+        return res
+    }
+    page := requireListPage(res.get("data"), vendorName(), "b2_list_buckets", "buckets")
+    if !page.flag("ok") {
+        return Json { ok: false, isSetupError: false, error: page.text("error") }
+    }
+    for b in page.rows("items") {
+        if b.text("bucketName") == name {
+            return Json { ok: true, id: b.text("bucketId"), name: b.text("bucketName") }
+        }
+    }
+    return Json {
+        ok: false,
+        isSetupError: true,
+        error: "Backblaze has not turned on usage reports for this account yet, so there is no " + name + " bucket to read usage from. Ask Backblaze support to enable Usage Reports; spend appears the day after the first report lands."
+    }
+}
+
+func listReportFiles(state: Dict<Json>, ctx: Json, bucketId: string, month: string, httpService: HttpHostServices) Json {
+    var files: Json[] = []
+    var start = ""
+    var page = 0
+    for page < MAX_REPORT_PAGES {
+        var reqBody = Json {
+            bucketId,
+            prefix: month + "-",
+            maxFileCount: REPORT_PAGE_SIZE
+        }
+        if start != "" {
+            reqBody = reqBody.set("startFileName", jsonValue(start))
+        }
+        res := b2Call(state, ctx, "b2_list_file_names", "POST", reqBody, Json {}, httpService)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        checked := requireListPage(data, vendorName(), "b2_list_file_names", "files")
+        if !checked.flag("ok") {
+            return Json { ok: false, error: checked.text("error") }
+        }
+        for fItem in checked.rows("items") {
+            files.push(fItem)
+        }
+        nextName := data.kind() == "object" ? data.text("nextFileName") : ""
+        if nextName == "" {
+            return Json { ok: true, files }
+        }
+        start = nextName
+        page = page + 1
+    }
+    truncErr := listTruncatedError(vendorName(), "b2_list_file_names", files.length, MAX_REPORT_PAGES, 0)
+    return Json { ok: false, error: truncErr.errorMessage() }
+}
+
+func encodePathSegments(fileName: string) string {
+    var parts: string[] = []
+    for seg in split(fileName, "/") {
+        parts.push(encodeUrlComponent(seg))
+    }
+    return join(parts, "/")
+}
+
+export func loadUsageMonth(state: Dict<Json>, ctx: Json, usageCache: Dict<Json>, month: string, httpService: HttpHostServices) Json {
+    if usageCache.has(month) {
+        hit := usageCache.getOr(month, Json {})
+        if hit.kind() == "object" && now() - hit.num("at") < CACHE_TTL_MS {
+            return Json { ok: true, rows: hit.rows("rows") }
+        }
+    }
+    bRes := findReportsBucket(state, ctx, httpService)
+    if !bRes.flag("ok") { return bRes }
+    bucketId := bRes.text("id")
+    bucketName := bRes.text("name")
+
+    fRes := listReportFiles(state, ctx, bucketId, month, httpService)
+    if !fRes.flag("ok") { return fRes }
+
+    sRes := b2GetSession(state, ctx, httpService)
+    if !sRes.flag("ok") { return sRes }
+    s := sRes.get("session")
+
+    byKey := dict<Json>()
+    var keys: string[] = []
+    for fItem in fRes.rows("files") {
+        if fItem.text("action") == "folder" { continue }
+        fileName := fItem.text("fileName")
+        if !testPattern("(^|/)usage[^/]*\\.csv$", "i", fileName) { continue }
+        url := s.text("downloadUrl") + "/file/" + encodeUrlComponent(bucketName) + "/" + encodePathSegments(fileName)
+        dlRes := b2RawGet(ctx, url, Json { Authorization: s.text("token") }, "download " + fileName, httpService)
+        if !dlRes.flag("ok") { return dlRes }
+        for r in parseUsageCsv(dlRes.text("body")) {
+            bIdent := r.text("bucketId") != "" ? r.text("bucketId") : r.text("bucketName")
+            k := r.text("date") + "|" + bIdent
+            if !byKey.has(k) { keys.push(k) }
+            byKey.put(k, r)
+        }
+    }
+    var merged: Json[] = []
+    for k in keys {
+        merged.push(byKey.getOr(k, Json {}))
+    }
+    ordered := sorted(merged, (a: Json, b: Json) => compareText(a.text("date"), b.text("date")))
+    usageCache.put(month, Json { at: now(), rows: ordered })
+    return Json { ok: true, rows: ordered }
+}
+
+export func loadUsageRange(state: Dict<Json>, ctx: Json, usageCache: Dict<Json>, fromDate: string, toDate: string, httpService: HttpHostServices) Json {
+    mRes := monthsBetween(fromDate, toDate)
+    if !mRes.flag("ok") { return mRes }
+    var out: Json[] = []
+    for mVal in mRes.rows("items") {
+        rRes := loadUsageMonth(state, ctx, usageCache, mVal.asText(), httpService)
+        if !rRes.flag("ok") { return rRes }
+        for row in rRes.rows("rows") {
+            d := row.text("date")
+            if d >= fromDate && d <= toDate {
+                out.push(row)
+            }
+        }
+    }
+    return Json { ok: true, rows: out }
+}
+
+export func priceMonth(rows: Json[]) Json[] {
+    var out: Json[] = []
+    byDay := dict<Json>()
+    var dayOrder: string[] = []
+    var totalByteHours = 0
+    var totalDownloaded = 0
+
+    for r in rows {
+        d := r.text("date")
+        totalByteHours = totalByteHours + r.num("storageByteHours")
+        totalDownloaded = totalDownloaded + r.num("downloadedBytes")
+        if byDay.has(d) {
+            existing := byDay.getOr(d, Json { items: [] })
+            var nextItems = existing.rows("items")
+            nextItems.push(r)
+            byDay.put(d, Json { items: nextItems })
+        } else {
+            dayOrder.push(d)
+            byDay.put(d, Json { items: [r] })
+        }
+    }
+
+    days := dayOrder.length
+    avgStoredBytes := days > 0 ? totalByteHours / (days * 24) : 0
+    freeEgressBytes := FREE_EGRESS_MULTIPLE * avgStoredBytes
+    overageBytes := max(0, totalDownloaded - freeEgressBytes)
+    egressUsd := (overageBytes / 1000000000) * EGRESS_USD_PER_GB
+
+    for date in dayOrder {
+        dayRows := byDay.getOr(date, Json { items: [] }).rows("items")
+        var dayByteHours = 0
+        var dayClassD = 0
+        for r in dayRows {
+            dayByteHours = dayByteHours + r.num("storageByteHours")
+            dayClassD = dayClassD + r.num("classD")
+        }
+        freeByteHours := min(dayByteHours, FREE_STORAGE_BYTES * 24)
+        classDUsd := (max(0, dayClassD - CLASS_D_FREE_PER_DAY) / 10000) * CLASS_D_USD_PER_10K
+
+        for r in dayRows {
+            var base = Json { date, currency: "USD" }
+            if r.text("location") != "" { base = base.set("region", jsonValue(r.text("location"))) }
+            if r.text("bucketId") != "" { base = base.set("resourceId", jsonValue(r.text("bucketId"))) }
+            if r.text("bucketName") != "" { base = base.set("tags", Json { bucket: r.text("bucketName") }) }
+
+            sbh := r.num("storageByteHours")
+            if sbh > 0 {
+                share := dayByteHours > 0 ? sbh / dayByteHours : 0
+                billable := sbh - freeByteHours * share
+                out.push(base.merge(Json {
+                    service: "Storage",
+                    amount: round6((billable / 1000000000000 / HOURS_PER_BILLING_MONTH) * STORAGE_USD_PER_TB_MONTH),
+                    usageAmount: round6(sbh / 1000000000),
+                    usageUnit: "GB-Hours"
+                }))
+            }
+
+            dl := r.num("downloadedBytes")
+            if dl > 0 {
+                share := totalDownloaded > 0 ? dl / totalDownloaded : 0
+                out.push(base.merge(Json {
+                    service: "Download",
+                    amount: round6(egressUsd * share),
+                    usageAmount: round6(dl / 1000000000),
+                    usageUnit: "GB"
+                }))
+            }
+
+            calls := r.num("classA") + r.num("classB") + r.num("classC") + r.num("classD")
+            if calls > 0 {
+                share := dayClassD > 0 ? r.num("classD") / dayClassD : 0
+                out.push(base.merge(Json {
+                    service: "API transactions",
+                    amount: round6(classDUsd * share),
+                    usageAmount: calls,
+                    usageUnit: "Requests"
+                }))
+            }
+        }
+    }
+    return out
+}
+
+export func fetchB2CostData(state: Dict<Json>, ctx: Json, usageCache: Dict<Json>, fromDate: string, toDate: string, httpService: HttpHostServices) Json {
+    mRes := monthsBetween(fromDate, toDate)
+    if !mRes.flag("ok") { return mRes }
+    var out: Json[] = []
+    for mVal in mRes.rows("items") {
+        rRes := loadUsageMonth(state, ctx, usageCache, mVal.asText(), httpService)
+        if !rRes.flag("ok") { return rRes }
+        for costRow in priceMonth(rRes.rows("rows")) {
+            d := costRow.text("date")
+            if d >= fromDate && d <= toDate {
+                out.push(costRow)
+            }
+        }
+    }
+    return Json { ok: true, rows: out }
+}
+
+func buildSeries(days: string[], byDay: Dict<Json>, label: string, unit: string, fieldKey: string, divisor: number) Json {
+    var points: Json[] = []
+    for d in days {
+        dayRows := byDay.getOr(d, Json { items: [] }).rows("items")
+        var total = 0
+        for r in dayRows {
+            total = total + r.num(fieldKey) / divisor
+        }
+        points.push(Json {
+            timestamp: isoMillis(d + "T00:00:00Z"),
+            value: round6(total)
+        })
+    }
+    return Json { label, unit, points }
+}
+
+export func usageSeries(rows: Json[], bucketId: string, filterByBucket: bool) Json[] {
+    byDay := dict<Json>()
+    var dayKeys: string[] = []
+    for r in rows {
+        if filterByBucket && r.text("bucketId") != bucketId { continue }
+        d := r.text("date")
+        if byDay.has(d) {
+            existing := byDay.getOr(d, Json { items: [] })
+            var nextItems = existing.rows("items")
+            nextItems.push(r)
+            byDay.put(d, Json { items: nextItems })
+        } else {
+            dayKeys.push(d)
+            byDay.put(d, Json { items: [r] })
+        }
+    }
+    days := sorted(dayKeys, (a: string, b: string) => compareText(a, b))
+    return [
+        buildSeries(days, byDay, "Stored", "GB", "storedGb", 1),
+        buildSeries(days, byDay, "Downloaded", "GB", "downloadedBytes", 1000000000),
+        buildSeries(days, byDay, "Uploaded", "GB", "uploadedGb", 1),
+        buildSeries(days, byDay, "Deleted", "GB", "deletedGb", 1),
+        buildSeries(days, byDay, "Class B transactions", "requests", "classB", 1),
+        buildSeries(days, byDay, "Class C transactions", "requests", "classC", 1)
+    ]
+}

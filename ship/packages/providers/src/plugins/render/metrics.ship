@@ -1,0 +1,192 @@
+import { jsonValue } from "std/json"
+import { join, startsWith, substring, len } from "std/str"
+import { max, round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { renderGet } from "./api"
+
+export func defaultMetricsWindowMs() number { return 24 * 3600000 }
+export func diskPercentLabel() string { return "Disk Used %" }
+
+func specCpu() Json {
+    return Json { path: "/metrics/cpu", label: "CPU", unit: "cores", scale: 1, extraQuery: Json { aggregationMethod: "AVG" }, omitResolution: false }
+}
+func specMemory() Json {
+    return Json { path: "/metrics/memory", label: "Memory", unit: "MiB", scale: 1 / (1024 * 1024), extraQuery: Json { aggregationMethod: "AVG" }, omitResolution: false }
+}
+func specInstances() Json {
+    return Json { path: "/metrics/instance-count", label: "Instances", unit: "instances", scale: 1, extraQuery: Json {}, omitResolution: false }
+}
+func specRequests() Json {
+    return Json { path: "/metrics/http-requests", label: "HTTP Requests", unit: "requests", scale: 1, extraQuery: Json {}, omitResolution: false }
+}
+func specLatency() Json {
+    return Json { path: "/metrics/http-latency", label: "HTTP Latency p95", unit: "ms", scale: 1, extraQuery: Json { quantile: 0.95 }, omitResolution: false }
+}
+func specBandwidth() Json {
+    return Json { path: "/metrics/bandwidth", label: "Bandwidth", unit: "MiB", scale: 1 / (1024 * 1024), extraQuery: Json {}, omitResolution: true }
+}
+func specDiskUsage() Json {
+    return Json { path: "/metrics/disk-usage", label: "Disk Used", unit: "GiB", scale: 1 / (1024 * 1024 * 1024), extraQuery: Json {}, omitResolution: false }
+}
+func specDiskCapacity() Json {
+    return Json { path: "/metrics/disk-capacity", label: "Disk Capacity", unit: "GiB", scale: 1 / (1024 * 1024 * 1024), extraQuery: Json {}, omitResolution: false }
+}
+func specConnections() Json {
+    return Json { path: "/metrics/active-connections", label: "Active Connections", unit: "connections", scale: 1, extraQuery: Json {}, omitResolution: false }
+}
+func specReplicationLag() Json {
+    return Json { path: "/metrics/replication-lag", label: "Replication Lag", unit: "s", scale: 1, extraQuery: Json {}, omitResolution: false }
+}
+
+export func metricSpecsFor(typeId: string, serviceType: string) Json[] {
+    if typeId == "service" {
+        if serviceType == "static_site" {
+            return [specBandwidth(), specRequests()]
+        }
+        if serviceType == "web_service" {
+            return [specCpu(), specMemory(), specInstances(), specRequests(), specLatency(), specBandwidth()]
+        }
+        return [specCpu(), specMemory(), specInstances()]
+    }
+    if typeId == "postgres" {
+        return [specCpu(), specMemory(), specDiskUsage(), specDiskCapacity(), specConnections(), specReplicationLag()]
+    }
+    if typeId == "key-value" {
+        return [specCpu(), specMemory(), specConnections()]
+    }
+    if typeId == "disk" {
+        return [specDiskUsage(), specDiskCapacity()]
+    }
+    return []
+}
+
+func seriesLabel(base: string, s: Json, many: bool) string {
+    if !many { return base }
+    var extraParts: string[] = []
+    for l in s.rows("labels") {
+        fld := l.text("field")
+        val := l.text("value")
+        if fld != "resource" && fld != "service" && val != "" {
+            extraParts.push(val)
+        }
+    }
+    extra := join(extraParts, " ")
+    return extra != "" ? base + " (" + extra + ")" : base
+}
+
+export func toMetricSeries(spec: Json, rows: Json[]) Json[] {
+    var list: Json[] = []
+    for r in rows {
+        if r.rows("values").length > 0 { list.push(r) }
+    }
+    many := list.length > 1
+    scale := spec.num("scale")
+    specUnit := spec.text("unit")
+    specLabel := spec.text("label")
+
+    var out: Json[] = []
+    for r in list {
+        var pts: Json[] = []
+        for v in r.rows("values") {
+            t := isoMillis(v.text("timestamp"))
+            rawVal := v.get("value")
+            n := rawVal.kind() == "number" ? rawVal.asNum() : parseNumber(rawVal.asText())
+            if finite(t) && finite(n) {
+                pts.push(Json { timestamp: t, value: n * scale })
+            }
+        }
+        ordered := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        unit := specUnit != "" ? specUnit : r.text("unit")
+        out.push(Json {
+            label: seriesLabel(specLabel, r, many),
+            unit,
+            points: ordered
+        })
+    }
+    return out
+}
+
+export func diskPercentSeries(series: Json[]) Json[] {
+    usageLabel := "Disk Used"
+    capLabel := "Disk Capacity"
+    var out: Json[] = []
+    for used in series {
+        uLabel := used.text("label")
+        if !startsWith(uLabel, usageLabel) { continue }
+        suffix := substring(uLabel, len(usageLabel), len(uLabel))
+        var capSeries = jsonValue(null)
+        for s in series {
+            if s.text("label") == capLabel + suffix { capSeries = s }
+        }
+        if capSeries.kind() != "object" { continue }
+        capAt := dict<number>()
+        for p in capSeries.rows("points") {
+            capAt.put("" + p.num("timestamp"), p.num("value"))
+        }
+        var pts: Json[] = []
+        for p in used.rows("points") {
+            key := "" + p.num("timestamp")
+            if capAt.has(key) {
+                capVal := capAt.getOr(key, 0)
+                if capVal > 0 {
+                    pts.push(Json {
+                        timestamp: p.num("timestamp"),
+                        value: (p.num("value") / capVal) * 100
+                    })
+                }
+            }
+        }
+        if pts.length > 0 {
+            out.push(Json {
+                label: diskPercentLabel() + suffix,
+                unit: "%",
+                points: pts
+            })
+        }
+    }
+    return out
+}
+
+export func fetchRenderMetrics(
+    ctx: Json,
+    httpService: HttpHostServices,
+    specs: Json[],
+    resourceId: string,
+    timeRange: Json
+) Json[] {
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - defaultMetricsWindowMs()
+    resolutionSeconds := max(60, round((endMs - startMs) / 1000 / 300))
+    startIso := isoFromMillis(startMs)
+    endIso := isoFromMillis(endMs)
+
+    var allSeries: Json[] = []
+    for spec in specs {
+        var q = Json {
+            resource: resourceId,
+            startTime: startIso,
+            endTime: endIso
+        }
+        if !spec.flag("omitResolution") {
+            q = q.set("resolutionSeconds", jsonValue(resolutionSeconds))
+        }
+        extra := spec.get("extraQuery")
+        if extra.kind() == "object" {
+            for k in extra.keys() {
+                q = q.set(k, extra.get(k))
+            }
+        }
+        res := renderGet(ctx, httpService, spec.text("path"), q)
+        if res.flag("ok") && res.get("body").kind() == "array" {
+            for s in toMetricSeries(spec, res.get("body").list()) {
+                allSeries.push(s)
+            }
+        }
+    }
+    for pct in diskPercentSeries(allSeries) {
+        allSeries.push(pct)
+    }
+    return allSeries
+}

@@ -1,0 +1,110 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { uuid } from "std/crypto"
+import { primary, secondary } from "../settings/styles"
+
+import { loadPolicies, savePolicy, validPolicy } from "./policies"
+import { PolicyEditor } from "./PolicyEditor"
+
+export func Policies(org: string, token: string, revision: number, workspace: number, read: bool, write: bool, remove: (id: string) => void) {
+    var scope = ""
+    var requested = ""
+    var refresh = 0
+    var view = ""
+    var issue = ""
+    var editing = ""
+    var fields = ""
+    var instance = ""
+    var busy = false
+    var saveIssue = ""
+    context := org + "/" + workspace + (read ? "/read" : "/none") + (write ? "/write" : "")
+    if scope != context {
+        scope = context
+        view = ""
+        issue = ""
+        instance = ""
+        busy = false
+        saveIssue = ""
+        requested = ""
+    }
+    if !read {
+        return (<p class="text-sm text-on-surface-muted whitespace-normal">{"Your role does not include access:read, so you cannot see just-in-time access policies."}</p>)
+    }
+    key := context + "/" + revision + "/" + refresh
+    if requested != key {
+        requested = key
+        spawn (() => {
+            result := loadPolicies(org,token,write)
+            if requested != key { return }
+            issue = jsonField(result,"error")
+            if issue == "" { view = result }
+        })()
+    }
+    items := jsonSubArray(view,"items")
+    supported := jsonSubArray(view,"accounts").length > 0
+    return (
+        <div class="flex flex-col gap-6 shrink-0">
+            <div class="flex flex-col">
+                <h1 class="text-lg font-semibold text-on-surface">Just-in-time access</h1>
+                <p class="text-sm text-on-surface-muted max-w-[672px] whitespace-normal">{"Policies decide which cloud roles members may request, for how long, and who approves. Grants are made and removed by the account's provider when a request is approved and when its time is up."}</p>
+            </div>
+            {issue != "" ? (<p role="alert" class="text-sm text-danger whitespace-normal">{issue}</p>) : null}
+            {write && instance != "" ? (
+                <PolicyEditor org={org} token={token} instance={instance} fields={fields} view={view} busy={busy} issue={saveIssue}
+                    change={(value: string) => { if !busy { fields = value; saveIssue = "" } }}
+                    cancel={() => { if !busy { instance = ""; fields = "" } }}
+                    save={() => {
+                        if busy || !write || !validPolicy(fields) { return }
+                        form := instance
+                        draft := fields
+                        id := editing
+                        busy = true
+                        saveIssue = ""
+                        spawn (() => {
+                            result := savePolicy(org,token,id,draft)
+                            if scope != context || instance != form { return }
+                            busy = false
+                            saveIssue = jsonField(result,"error")
+                            if saveIssue == "" { instance = ""; fields = ""; refresh = refresh + 1 }
+                        })()
+                    }} />
+            ) : write ? (
+                <div class="flex flex-col items-start">
+                    <button class={primary()} disabled={!supported} onClick={() => {
+                        instance = uuid(); editing = ""; fields = jsonField(view,"initial"); saveIssue = ""
+                    }}>New policy</button>
+                    {view != "" && !supported ? (
+                        <p class="text-sm text-on-surface-muted mt-2 whitespace-normal">None of your connected accounts support just-in-time access yet. AWS (IAM Identity Center), Google Cloud and Kubernetes accounts do.</p>
+                    ) : null}
+                </div>
+            ) : null}
+            {view == "" ? (
+                <p class="text-sm text-on-surface-faint">Loading…</p>
+            ) : items.length == 0 ? (
+                <p class="text-sm text-on-surface-muted">No policies yet.</p>
+            ) : (
+                <div class="border border-border rounded-xl overflow-hidden flex flex-col shrink-0">
+                    {items.map((item,i) => (
+                        <div class={"p-4 flex flex-col gap-1 " + (i + 1 < items.length ? "border-b border-border" : "")}>
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <div class="flex items-center gap-2">
+                                    <span class="text-sm font-medium text-on-surface">{jsonField(item,"name")}</span>
+                                    {jsonField(item,"enabled") != "true" ? (<span class="px-2 py-0.5 rounded-md text-xs bg-surface-overlay text-on-surface-tertiary">Off</span>) : null}
+                                </div>
+                                {write ? (
+                                    <div class="flex gap-2">
+                                        <button class={secondary()} disabled={busy} onClick={() => {
+                                            instance = uuid(); editing = jsonField(item,"id"); fields = jsonField(item,"fields"); saveIssue = ""
+                                        }}>Edit</button>
+                                        <button class={secondary()} disabled={busy} onClick={() => { remove(jsonField(item,"id")) }}>Delete</button>
+                                    </div>
+                                ) : null}
+                            </div>
+                            <p class="text-sm text-on-surface-secondary whitespace-normal">{jsonField(item,"targets")}</p>
+                            <p class="text-xs text-on-surface-tertiary whitespace-normal">{jsonField(item,"summary")}</p>
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}

@@ -1,0 +1,481 @@
+import { jsonValue, readJson } from "std/json"
+import { fixed, finite, parseNumber } from "std/math"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledOutputItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+import { activatedStatuses } from "./mappers"
+
+export func enrichEnvironmentsKey() string { return "__environments" }
+export func enrichDeploymentsKey() string { return "__deployments" }
+export func enrichDailyKey() string { return "__daily" }
+
+func failedDeploymentStatuses() string[] {
+    return ["DEPLOY_FAILED", "BUILD_FAILED", "FAILED", "BUILD_STOPPED"]
+}
+
+func inProgressDeploymentStatuses() string[] {
+    return ["BUILDING", "DEPLOYING", "LOADING_MODEL", "UPDATING", "WAKING_UP", "DEACTIVATING"]
+}
+
+func promotionInProgressStatuses() string[] {
+    return ["RELEASING", "RAMPING_UP", "RAMPING_DOWN", "PAUSED"]
+}
+
+func logResourceTypes() string[] {
+    return ["deployment", "environment", "training-job"]
+}
+
+func activeTrainingStatuses() string[] {
+    return ["created", "pending", "deploying", "running"]
+}
+
+func parseJsonArray(raw: string) Json[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    if parsed.kind() == "array" { return parsed.list() }
+    return []
+}
+
+export func deploymentStatus(status: string) string {
+    if status == "ACTIVE" { return "healthy" }
+    if status == "UNHEALTHY" { return "degraded" }
+    if status == "SCALED_TO_ZERO" || status == "INACTIVE" { return "info" }
+    if includes(failedDeploymentStatuses(), status) { return "error" }
+    if includes(inProgressDeploymentStatuses(), status) { return "provisioning" }
+    return "unknown"
+}
+
+export func resourceStatus(resource: Json) string {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "deployment" || typeId == "environment" {
+        st := fields.text("status")
+        return st != "" ? deploymentStatus(st) : "unknown"
+    }
+    if typeId == "training-job" {
+        s := fields.text("status")
+        if s == "running" { return "healthy" }
+        if s == "failed" || s == "deploy_failed" { return "error" }
+        if s == "preempted" { return "degraded" }
+        if includes(activeTrainingStatuses(), s) { return "provisioning" }
+        return "info"
+    }
+    if typeId == "training-project" {
+        s := fields.text("latestJobStatus")
+        if s == "running" { return "healthy" }
+        if s == "failed" || s == "deploy_failed" { return "error" }
+        return "info"
+    }
+    return "info"
+}
+
+func makePluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool, destructive: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func consoleUrl(resource: Json) string {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    extId := resource.text("externalId")
+    if typeId == "model" {
+        return "https://app.baseten.co/models/" + extId + "/overview"
+    }
+    if typeId == "deployment" || typeId == "environment" {
+        mid := fields.text("modelId")
+        return mid != "" ? "https://app.baseten.co/models/" + mid + "/overview" : ""
+    }
+    if typeId == "chain" {
+        return "https://app.baseten.co/chains/" + extId + "/overview"
+    }
+    if typeId == "training-project" || typeId == "training-job" {
+        return "https://app.baseten.co/training"
+    }
+    if typeId == "model-api" {
+        return "https://app.baseten.co/model-apis"
+    }
+    if typeId == "secret" {
+        return "https://app.baseten.co/settings/secrets"
+    }
+    return ""
+}
+
+func boolField(fields: Json, key: string) bool {
+    v := fields.get(key)
+    if v.kind() == "boolean" { return v.asBool() }
+    if v.kind() == "string" { return v.asText() == "true" }
+    return false
+}
+
+func numField(fields: Json, key: string) number {
+    v := fields.get(key)
+    if v.kind() == "number" { return v.asNum() }
+    if v.kind() == "string" && v.asText() != "" {
+        n := parseNumber(v.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+func deploymentActions(resource: Json) Json[] {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    var actions: Json[] = []
+    isProd := boolField(fields, "isProduction")
+    isDev := boolField(fields, "isDevelopment")
+
+    if status == "INACTIVE" {
+        actions.push(makePluginAction(
+            "Activate",
+            "activate",
+            "",
+            "Activation requested. Replicas start according to the autoscaling settings.",
+            false,
+            false
+        ))
+    } else if includes(activatedStatuses(), status) {
+        actions.push(makePluginAction(
+            "Deactivate",
+            "deactivate",
+            "Deactivate this deployment? Its replicas stop and requests to it fail until it is activated again.",
+            "Deactivation requested.",
+            true,
+            false
+        ))
+    }
+    if numField(fields, "minReplica") > 0 && !isDev {
+        actions.push(makePluginAction(
+            "Scale to zero when idle",
+            "scale-to-zero",
+            "Set min replicas to 0? The deployment scales to zero after the scale-down delay and the next request waits for a cold start.",
+            "Min replicas set to 0.",
+            false,
+            false
+        ))
+    }
+    if includes(failedDeploymentStatuses(), status) {
+        actions.push(makePluginAction("Retry", "retry", "", "Retry requested.", false, false))
+    }
+    if !isProd {
+        actions.push(makePluginAction(
+            "Promote to production",
+            "promote",
+            "Promote this deployment to production? Production traffic moves to it and the previous production deployment is scaled down.",
+            "Promotion started.",
+            false,
+            false
+        ))
+        curEnv := fields.text("environment")
+        var envOpts: Json[] = []
+        var firstEnv = ""
+        for item in parseJsonArray(fields.text(enrichEnvironmentsKey())) {
+            eName := item.asText()
+            if eName == "" || eName == "production" || eName == curEnv { continue }
+            if firstEnv == "" { firstEnv = eName }
+            envOpts.push(Json { id: eName, label: eName })
+        }
+        if envOpts.length > 0 {
+            actions.push(Json {
+                kind: "action",
+                label: "Promote to environment",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "promoteToEnvironment",
+                    title: "Promote to environment",
+                    description: "Moves the environment's traffic to this deployment. The environment keeps its own autoscaling settings.",
+                    fields: [
+                        Json {
+                            key: "environment",
+                            label: "Environment",
+                            kind: "select",
+                            required: true,
+                            defaultValue: firstEnv,
+                            options: envOpts
+                        },
+                        Json {
+                            key: "scaleDownPrevious",
+                            label: "Scale down the previous deployment",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "true",
+                            options: [
+                                Json { id: "true", label: "Yes" },
+                                Json { id: "false", label: "No, keep it running" }
+                            ]
+                        }
+                    ],
+                    submitLabel: "Promote"
+                }
+            })
+        }
+    }
+    return actions
+}
+
+func environmentActions(resource: Json) Json[] {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    var actions: Json[] = []
+
+    if status == "INACTIVE" {
+        actions.push(makePluginAction("Activate", "activate", "", "Activation requested.", false, false))
+    } else if includes(activatedStatuses(), status) {
+        actions.push(makePluginAction(
+            "Deactivate",
+            "deactivate",
+            "Deactivate the deployment serving this environment? Requests to the environment fail until it is activated again.",
+            "Deactivation requested.",
+            true,
+            false
+        ))
+    }
+
+    promo := fields.text("promotionStatus")
+    inPromo := includes(promotionInProgressStatuses(), promo)
+    if inPromo {
+        if promo == "PAUSED" {
+            actions.push(makePluginAction("Resume promotion", "resume-promotion", "", "Promotion resumed.", false, false))
+        } else {
+            actions.push(makePluginAction("Pause promotion", "pause-promotion", "", "Promotion paused.", false, false))
+        }
+        actions.push(makePluginAction(
+            "Cancel promotion",
+            "cancel-promotion",
+            "Cancel the promotion in progress? Traffic returns to the current deployment.",
+            "Promotion canceled.",
+            true,
+            false
+        ))
+    }
+
+    curDepId := fields.text("currentDeploymentId")
+    var depOpts: Json[] = []
+    var firstDep = ""
+    for item in parseJsonArray(fields.text(enrichDeploymentsKey())) {
+        did := item.text("id")
+        if did == "" || did == curDepId { continue }
+        dLabel := item.text("name") != "" ? item.text("name") : did
+        if firstDep == "" { firstDep = did }
+        depOpts.push(Json { id: did, label: dLabel })
+    }
+    if depOpts.length > 0 && !inPromo {
+        actions.push(Json {
+            kind: "action",
+            label: "Promote a deployment",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "promoteToEnvironment",
+                title: "Promote a deployment",
+                description: "Moves this environment's traffic to the chosen deployment.",
+                fields: [
+                    Json {
+                        key: "deploymentId",
+                        label: "Deployment",
+                        kind: "select",
+                        required: true,
+                        defaultValue: firstDep,
+                        options: depOpts
+                    },
+                    Json {
+                        key: "scaleDownPrevious",
+                        label: "Scale down the previous deployment",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "true",
+                        options: [
+                            Json { id: "true", label: "Yes" },
+                            Json { id: "false", label: "No, keep it running" }
+                        ]
+                    }
+                ],
+                submitLabel: "Promote"
+            }
+        })
+    }
+    return actions
+}
+
+func headerActions(resource: Json) Json[] {
+    typeId := resource.text("resourceTypeId")
+    var actions: Json[] = []
+    if typeId == "deployment" {
+        actions = deploymentActions(resource)
+    } else if typeId == "environment" {
+        actions = environmentActions(resource)
+    } else if typeId == "training-job" {
+        if includes(activeTrainingStatuses(), resource.get("fields").text("status")) {
+            actions.push(makePluginAction(
+                "Stop",
+                "stop",
+                "Stop this training job? Progress since the last checkpoint is lost.",
+                "Stop requested.",
+                true,
+                false
+            ))
+        }
+    }
+    url := consoleUrl(resource)
+    if url != "" {
+        actions.push(Json {
+            kind: "action",
+            label: "Open in Baseten",
+            action: Json { "type": "open-url", url }
+        })
+    }
+    actions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+    return actions
+}
+
+func detailItems(resource: Json, resourceTypes: Json[]) Json[] {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    var typeDef = jsonValue(null)
+    for rt in resourceTypes {
+        if rt.text("id") == typeId {
+            typeDef = rt
+            break
+        }
+    }
+    var items: Json[] = []
+    if typeDef.kind() != "object" { return items }
+    for def in typeDef.rows("fields") {
+        if def.text("kind") == "password" { continue }
+        fKey := def.text("key")
+        val := fields.get(fKey)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        valStr := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+        items.push(Json { key: def.text("label"), value: valStr })
+    }
+    return items
+}
+
+func usageSection(resource: Json) Json {
+    rows := parseJsonArray(resource.get("fields").text(enrichDailyKey()))
+    if rows.length == 0 { return jsonValue(null) }
+    var tableRows: Json[] = []
+    for r in rows {
+        tableRows.push(Json {
+            cells: Json {
+                date: r.text("date"),
+                requests: "" + r.num("requests"),
+                minutes: "" + r.num("minutes"),
+                cost: fixed(r.num("cost"), 2)
+            }
+        })
+    }
+    return Json {
+        kind: "section",
+        title: "Billed usage by day",
+        children: [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "date", label: "Date", mono: true },
+                    Json { key: "requests", label: "Requests" },
+                    Json { key: "minutes", label: "Replica minutes" },
+                    Json { key: "cost", label: "Cost (USD)" }
+                ],
+                rows: tableRows
+            }
+        ]
+    }
+}
+
+export func renderBasetenDetail(resource: Json, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: detailItems(resource, resourceTypes)
+                }
+            ]
+        }
+    ]
+    rawOutputs := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, typeId)
+    var outputs: Json[] = []
+    for item in rawOutputs {
+        if item.text("value") != "" {
+            outputs.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if outputs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Endpoints",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: outputs
+                }
+            ]
+        })
+    }
+    if typeId == "deployment" && fields.text("idle") == "yes" {
+        sections.push(Json {
+            kind: "section",
+            title: "Idle replicas",
+            children: [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "This deployment keeps min replicas running but served no requests in the last 7 days. Scaling min replicas to 0 removes the always-on cost; the first request after idling waits for a cold start."
+                }
+            ]
+        })
+    }
+    usage := usageSection(resource)
+    if usage.kind() == "object" {
+        sections.push(usage)
+    }
+
+    subtitle := joinSubtitle([
+        resourceTypeDisplayName(resourceTypes, typeId),
+        fields.text("instanceType"),
+        fields.text("environment"),
+        fields.text("teamName")
+    ])
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle,
+        status: Json { kind: "status-dot", status: resourceStatus(resource) },
+        sections,
+        headerActions: headerActions(resource)
+    }
+    if includes(logResourceTypes(), typeId) {
+        schema = schema.set("logs", Json { defaultTailLines: 200 })
+    }
+    return schema
+}
+
+export func renderBasetenSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) }
+    }
+}

@@ -1,0 +1,628 @@
+import { jsonValue } from "std/json"
+import { now, utcMillis, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { utf8 } from "std/bytes"
+import { finite, round, max, parseNumber } from "std/math"
+import { split, join, trim, replace } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { sorted, slice } from "std/collections"
+import {
+    T_PROJECT, T_SERVICE, T_USER, T_DATABASE, T_POOL, T_TOPIC,
+    T_ACL, T_CONNECTOR, T_SUBJECT, T_INTEGRATION, T_VPC,
+    T_PEERING, T_BILLING_GROUP
+} from "./constants"
+
+export func DISK_MAX_NODE_SERIES() string { return "Disk used (max node)" }
+
+export func cleanFields(fields: Json) Json {
+    var out = Json {}
+    if fields.kind() != "object" { return out }
+    for k in fields.keys() {
+        val := fields.get(k)
+        if !val.present() { continue }
+        kind := val.kind()
+        if kind == "string" && val.asText() == "" { continue }
+        if kind == "number" && !finite(val.asNum()) { continue }
+        if kind == "string" || kind == "number" || kind == "boolean" {
+            out = out.set(k, val)
+        }
+    }
+    return out
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    cleaned := cleanFields(fields)
+    nowStr := isoFromMillis(now())
+    createdAt := cleaned.get("createdAt").kind() == "string" ? cleaned.text("createdAt") : nowStr
+    name := displayName != "" ? displayName : externalId
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "aiven",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: name,
+        fields: cleaned,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt,
+        updatedAt: nowStr
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+export func splitParts(externalId: string, count: number) Json {
+    segs := split(externalId, "/")
+    if segs.length < count {
+        return Json {
+            ok: false,
+            error: "Aiven plugin: malformed resource id \"" + externalId + "\""
+        }
+    }
+    var out: string[] = []
+    var i = 0
+    for i < count - 1 {
+        out.push(segs[i])
+        i = i + 1
+    }
+    rest := slice(segs, count - 1, segs.length)
+    out.push(join(rest, "/"))
+    return Json { ok: true, parts: out }
+}
+
+func tagString(tags: Json) string {
+    if tags.kind() != "object" { return "" }
+    var items: string[] = []
+    for k in tags.keys() {
+        items.push(k + "=" + tags.text(k))
+    }
+    return join(items, ", ")
+}
+
+func parseOptNum(val: Json) Json {
+    if !val.present() { return jsonValue(null) }
+    if val.kind() == "number" {
+        return finite(val.asNum()) ? val : jsonValue(null)
+    }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        if finite(n) { return jsonValue(n) }
+    }
+    return jsonValue(null)
+}
+
+func joinEmails(arr: Json) string {
+    var emails: string[] = []
+    for item in arr.list() {
+        e := item.text("email")
+        if e != "" { emails.push(e) }
+    }
+    return join(emails, ", ")
+}
+
+export func mapProject(accountId: string, p: Json) Json {
+    name := p.text("project_name")
+    return makeInstance(
+        accountId,
+        T_PROJECT(),
+        name,
+        name,
+        Json {
+            name,
+            defaultCloud: p.text("default_cloud"),
+            billingGroupId: p.text("billing_group_id"),
+            billingGroupName: p.text("billing_group_name"),
+            organizationId: p.text("organization_id"),
+            estimatedBalance: parseOptNum(p.get("estimated_balance")),
+            paymentMethod: p.text("payment_method"),
+            techEmails: joinEmails(p.get("tech_emails")),
+            tags: tagString(p.get("tags")),
+            trialExpires: p.text("trial_expiration_time")
+        },
+        "",
+        ""
+    )
+}
+
+export func kafkaSaslComponent(svc: Json) Json {
+    for c in svc.rows("components") {
+        route := c.text("route") != "" ? c.text("route") : "dynamic"
+        if c.text("component") == "kafka" &&
+            c.text("kafka_authentication_method") == "sasl" &&
+            route != "privatelink" {
+            return c
+        }
+    }
+    return jsonValue(null)
+}
+
+export func serviceVersion(svc: Json) string {
+    uc := svc.get("user_config")
+    if uc.kind() == "object" {
+        for k in uc.keys() {
+            if testPattern("_version$", "", k) && uc.get(k).kind() == "string" {
+                return uc.text(k)
+            }
+        }
+    }
+    meta := svc.get("metadata")
+    if meta.kind() == "object" {
+        for k in ["service_version", "pg_version", "mysql_version", "kafka_version", "opensearch_version"] {
+            if meta.get(k).kind() == "string" {
+                return meta.text(k)
+            }
+        }
+    }
+    return ""
+}
+
+export func mapService(accountId: string, project: string, svc: Json) Json {
+    name := svc.text("service_name")
+    params := svc.get("service_uri_params")
+    svcType := svc.text("service_type")
+    sasl := svcType == "kafka" ? kafkaSaslComponent(svc) : jsonValue(null)
+    saslEndpoint := sasl.kind() == "object" && sasl.text("host") != ""
+        ? sasl.text("host") + ":" + sasl.text("port")
+        : ""
+    maint := svc.get("maintenance")
+    pendingMaint := maint.kind() == "object" && maint.get("updates").kind() == "array"
+        ? jsonValue(maint.rows("updates").length)
+        : jsonValue(null)
+    integCount := svc.get("service_integrations").kind() == "array"
+        ? jsonValue(svc.rows("service_integrations").length)
+        : jsonValue(null)
+
+    return makeInstance(
+        accountId,
+        T_SERVICE(),
+        project + "/" + name,
+        name,
+        Json {
+            name,
+            project,
+            serviceType: svcType,
+            plan: svc.text("plan"),
+            cloud: svc.text("cloud_name"),
+            cloudDescription: svc.text("cloud_description"),
+            state: svc.text("state"),
+            version: serviceVersion(svc),
+            nodeCount: parseOptNum(svc.get("node_count")),
+            cpuPerNode: parseOptNum(svc.get("node_cpu_count")),
+            memoryMbPerNode: parseOptNum(svc.get("node_memory_mb")),
+            diskSpaceMb: parseOptNum(svc.get("disk_space_mb")),
+            terminationProtection: svc.get("termination_protection"),
+            maintenanceDow: maint.text("dow"),
+            maintenanceTime: maint.text("time"),
+            pendingMaintenance: pendingMaint,
+            projectVpcId: svc.text("project_vpc_id"),
+            host: params.text("host"),
+            port: parseOptNum(params.get("port")),
+            kafkaSasl: saslEndpoint,
+            integrations: integCount,
+            tags: tagString(svc.get("tags")),
+            createdAt: svc.text("create_time")
+        },
+        T_PROJECT(),
+        project
+    )
+}
+
+export func serviceConnectionString(svc: Json, caPem: string) string {
+    if svc.text("service_type") == "kafka" {
+        sasl := kafkaSaslComponent(svc)
+        if sasl.kind() != "object" || sasl.text("host") == "" {
+            return ""
+        }
+        users := svc.rows("users")
+        var admin = jsonValue(null)
+        for u in users {
+            if u.text("type") == "primary" {
+                admin = u
+                break
+            }
+        }
+        if !admin.present() && users.length > 0 {
+            admin = users[0]
+        }
+        username := admin.present() && admin.text("username") != "" ? admin.text("username") : "avnadmin"
+        password := admin.present() ? admin.text("password") : ""
+        var qParts: string[] = [
+            "sasl=" + encodeUrlComponent("scram-sha-256"),
+            "user=" + encodeUrlComponent(username),
+            "password=" + encodeUrlComponent(password),
+            "ssl=true"
+        ]
+        if caPem != "" {
+            qParts.push("ssl_ca=" + encodeUrlComponent(utf8(caPem).base64()))
+        }
+        return "kafka://" + sasl.text("host") + ":" + sasl.text("port") + "?" + join(qParts, "&")
+    }
+    return svc.text("service_uri")
+}
+
+export func mapUser(accountId: string, project: string, service: string, u: Json, svcType: string) Json {
+    username := u.text("username")
+    return makeInstance(
+        accountId,
+        T_USER(),
+        project + "/" + service + "/" + username,
+        username,
+        Json {
+            username,
+            project,
+            serviceName: service,
+            serviceType: svcType,
+            "type": u.text("type"),
+            authentication: u.text("authentication"),
+            certExpires: u.text("access_cert_not_valid_after_time"),
+            passwordUpdated: u.text("password_updated_time")
+        },
+        T_SERVICE(),
+        project + "/" + service
+    )
+}
+
+export func mapDatabase(accountId: string, project: string, service: string, db: string, svcType: string) Json {
+    return makeInstance(
+        accountId,
+        T_DATABASE(),
+        project + "/" + service + "/" + db,
+        db,
+        Json {
+            name: db,
+            project,
+            serviceName: service,
+            serviceType: svcType
+        },
+        T_SERVICE(),
+        project + "/" + service
+    )
+}
+
+export func mapPool(accountId: string, project: string, service: string, p: Json) Json {
+    name := p.text("pool_name")
+    return makeInstance(
+        accountId,
+        T_POOL(),
+        project + "/" + service + "/" + name,
+        name,
+        Json {
+            name,
+            project,
+            serviceName: service,
+            database: p.text("database"),
+            username: p.text("username"),
+            poolMode: p.text("pool_mode"),
+            poolSize: parseOptNum(p.get("pool_size"))
+        },
+        T_SERVICE(),
+        project + "/" + service
+    )
+}
+
+export func mapTopic(accountId: string, project: string, service: string, t: Json) Json {
+    name := t.text("topic_name")
+    partVal := t.get("partitions")
+    partitions := partVal.kind() == "array" ? jsonValue(partVal.list().length) : parseOptNum(partVal)
+    return makeInstance(
+        accountId,
+        T_TOPIC(),
+        project + "/" + service + "/" + name,
+        name,
+        Json {
+            name,
+            project,
+            serviceName: service,
+            partitions,
+            replication: parseOptNum(t.get("replication")),
+            retentionHours: parseOptNum(t.get("retention_hours")),
+            minInsyncReplicas: parseOptNum(t.get("min_insync_replicas")),
+            cleanupPolicy: t.text("cleanup_policy"),
+            state: t.text("state"),
+            description: t.text("topic_description")
+        },
+        T_SERVICE(),
+        project + "/" + service
+    )
+}
+
+export func mapAcl(accountId: string, project: string, service: string, a: Json) Json {
+    id := a.text("id")
+    username := a.text("username") != "" ? a.text("username") : "*"
+    topic := a.text("topic") != "" ? a.text("topic") : "*"
+    perm := a.text("permission")
+    return makeInstance(
+        accountId,
+        T_ACL(),
+        project + "/" + service + "/" + id,
+        username + " → " + topic + " (" + perm + ")",
+        Json {
+            username: a.text("username"),
+            topic: a.text("topic"),
+            permission: perm,
+            project,
+            serviceName: service
+        },
+        T_SERVICE(),
+        project + "/" + service
+    )
+}
+
+export func mapConnector(accountId: string, project: string, service: string, c: Json, state: string) Json {
+    name := c.text("name")
+    cfg := c.get("config")
+    pluginObj := c.get("plugin")
+    connClass := cfg.text("connector.class") != "" ? cfg.text("connector.class") : pluginObj.text("class")
+    tasksCount := c.get("tasks").kind() == "array" ? jsonValue(c.rows("tasks").length) : jsonValue(null)
+    return makeInstance(
+        accountId,
+        T_CONNECTOR(),
+        project + "/" + service + "/" + name,
+        name,
+        Json {
+            name,
+            project,
+            serviceName: service,
+            connectorClass: connClass,
+            pluginTitle: pluginObj.text("title"),
+            direction: pluginObj.text("type"),
+            state,
+            tasks: tasksCount
+        },
+        T_SERVICE(),
+        project + "/" + service
+    )
+}
+
+export func mapSubject(accountId: string, project: string, service: string, subject: string) Json {
+    return makeInstance(
+        accountId,
+        T_SUBJECT(),
+        project + "/" + service + "/" + subject,
+        subject,
+        Json {
+            name: subject,
+            project,
+            serviceName: service
+        },
+        T_SERVICE(),
+        project + "/" + service
+    )
+}
+
+export func mapIntegration(accountId: string, project: string, i: Json) Json {
+    id := i.text("service_integration_id")
+    source := i.text("source_service") != "" ? i.text("source_service") : i.text("source_endpoint")
+    dest := i.text("dest_service") != "" ? i.text("dest_service") : i.text("dest_endpoint")
+    intType := i.text("integration_type") != "" ? i.text("integration_type") : "integration"
+    srcLabel := source != "" ? source : "?"
+    dstLabel := dest != "" ? dest : "?"
+    return makeInstance(
+        accountId,
+        T_INTEGRATION(),
+        project + "/" + id,
+        intType + ": " + srcLabel + " → " + dstLabel,
+        Json {
+            integrationType: i.text("integration_type"),
+            project,
+            source,
+            destination: dest,
+            enabled: i.get("enabled"),
+            active: i.get("active")
+        },
+        T_PROJECT(),
+        project
+    )
+}
+
+export func mapVpc(accountId: string, project: string, v: Json) Json {
+    id := v.text("project_vpc_id")
+    cloud := v.text("cloud_name") != "" ? v.text("cloud_name") : "vpc"
+    cidr := v.text("network_cidr")
+    disp := trim(cloud + " " + cidr)
+    peerCount := v.get("peering_connections").kind() == "array"
+        ? jsonValue(v.rows("peering_connections").length)
+        : jsonValue(null)
+    return makeInstance(
+        accountId,
+        T_VPC(),
+        project + "/" + id,
+        disp,
+        Json {
+            cloud: v.text("cloud_name"),
+            project,
+            networkCidr: cidr,
+            state: v.text("state"),
+            peerings: peerCount,
+            createdAt: v.text("create_time")
+        },
+        T_PROJECT(),
+        project
+    )
+}
+
+export func peeringId(project: string, vpcId: string, p: Json) string {
+    rg := p.text("peer_resource_group")
+    reg := p.text("peer_region")
+    extra := rg != "" ? "rg:" + rg : (reg != "" ? "region:" + reg : "")
+    var segs: string[] = [project, vpcId, p.text("peer_cloud_account"), p.text("peer_vpc")]
+    if extra != "" { segs.push(extra) }
+    return join(segs, "/")
+}
+
+export func mapPeering(accountId: string, project: string, vpcId: string, p: Json) Json {
+    var cidrs: string[] = []
+    for c in p.rows("user_peer_network_cidrs") {
+        s := c.asText()
+        if s != "" { cidrs.push(s) }
+    }
+    stateInfo := p.get("state_info")
+    return makeInstance(
+        accountId,
+        T_PEERING(),
+        peeringId(project, vpcId, p),
+        p.text("peer_cloud_account") + " / " + p.text("peer_vpc"),
+        Json {
+            peerCloudAccount: p.text("peer_cloud_account"),
+            peerVpc: p.text("peer_vpc"),
+            peerRegion: p.text("peer_region"),
+            peerResourceGroup: p.text("peer_resource_group"),
+            state: p.text("state"),
+            stateMessage: stateInfo.text("message"),
+            cidrs: join(cidrs, ", "),
+            project,
+            vpcId,
+            createdAt: p.text("create_time")
+        },
+        T_VPC(),
+        project + "/" + vpcId
+    )
+}
+
+export func mapBillingGroup(accountId: string, b: Json) Json {
+    id := b.text("billing_group_id")
+    name := b.text("billing_group_name") != "" ? b.text("billing_group_name") : id
+    pm := b.text("payment_method") != "" ? b.text("payment_method") : b.text("billing_type")
+    return makeInstance(
+        accountId,
+        T_BILLING_GROUP(),
+        id,
+        name,
+        Json {
+            name: b.text("billing_group_name"),
+            currency: b.text("billing_currency"),
+            paymentMethod: pm,
+            estimatedBalance: parseOptNum(b.get("estimated_balance_usd")),
+            organization: b.text("account_name"),
+            billingEmails: joinEmails(b.get("billing_emails"))
+        },
+        "",
+        ""
+    )
+}
+
+func cellValue(cell: Json) Json {
+    if cell.kind() == "object" && cell.get("v").exists() {
+        return cell.get("v")
+    }
+    return cell
+}
+
+export func parseChartTime(raw: Json) number {
+    if raw.kind() == "number" {
+        n := raw.asNum()
+        return n < 1000000000000 ? n * 1000 : n
+    }
+    if raw.kind() != "string" {
+        return parseNumber("")
+    }
+    rawStr := raw.asText()
+    compact := replace(replace(replace(rawStr, " ", ""), "\t", ""), "\n", "")
+    matches := findMatches("^Date\\((\\d+),(\\d+),(\\d+)(?:,(\\d+))?(?:,(\\d+))?(?:,(\\d+))?\\)$", "", compact).list()
+    if matches.length > 0 {
+        m := matches[0].list()
+        y := parseNumber(m[1].asText())
+        mo := parseNumber(m[2].asText())
+        d := parseNumber(m[3].asText())
+        h := m.length > 4 && m[4].kind() == "string" && m[4].asText() != "" ? parseNumber(m[4].asText()) : 0
+        mi := m.length > 5 && m[5].kind() == "string" && m[5].asText() != "" ? parseNumber(m[5].asText()) : 0
+        sec := m.length > 6 && m[6].kind() == "string" && m[6].asText() != "" ? parseNumber(m[6].asText()) : 0
+        return utcMillis(y, mo + 1, d) + h * 3600000 + mi * 60000 + sec * 1000
+    }
+    return isoMillis(rawStr)
+}
+
+export func chartsToSeries(metrics: Json) Json[] {
+    if metrics.kind() != "object" { return [] }
+    var out: Json[] = []
+    var diskMax: Json[] = []
+
+    for key in metrics.keys() {
+        metric := metrics.get(key)
+        data := metric.get("data")
+        cols := data.rows("cols")
+        rows := data.rows("rows")
+        if cols.length < 2 || rows.length == 0 { continue }
+
+        hints := metric.get("hints")
+        title := hints.text("title") != "" ? hints.text("title") : replace(key, "_", " ")
+        avgFlag := testPattern("%|percent|usage|load", "i", key + " " + title) &&
+            !testPattern("bytes|net_|disk_?io", "i", key)
+
+        var points: Json[] = []
+        for row in rows {
+            cells := row.kind() == "array" ? row.list() : row.rows("c")
+            if cells.length == 0 { continue }
+            timestamp := parseChartTime(cellValue(cells[0]))
+            if !finite(timestamp) { continue }
+
+            var total = 0
+            var count = 0
+            var maxVal = -1000000000000000
+            var idx = 1
+            for idx < cells.length {
+                v := cellValue(cells[idx])
+                idx = idx + 1
+                if !v.present() { continue }
+                if v.kind() == "string" && v.asText() == "" { continue }
+                var numVal = parseNumber("")
+                if v.kind() == "number" {
+                    numVal = v.asNum()
+                } else if v.kind() == "string" {
+                    numVal = parseNumber(v.asText())
+                } else if v.kind() == "boolean" {
+                    numVal = v.asBool() ? 1 : 0
+                }
+                if !finite(numVal) { continue }
+                total = total + numVal
+                if count == 0 || numVal > maxVal { maxVal = numVal }
+                count = count + 1
+            }
+            if count == 0 { continue }
+            if key == "disk_usage" {
+                diskMax.push(Json {
+                    timestamp,
+                    value: round(maxVal * 1000) / 1000
+                })
+            }
+            val := avgFlag ? total / count : total
+            points.push(Json {
+                timestamp,
+                value: round(val * 1000) / 1000
+            })
+        }
+
+        if points.length == 0 { continue }
+        sortedPts := sorted(points, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        var series = Json {
+            label: title,
+            points: sortedPts
+        }
+        if testPattern("%", "", title) {
+            series = series.set("unit", jsonValue("%"))
+        }
+        out.push(series)
+    }
+
+    if diskMax.length > 0 {
+        sortedDisk := sorted(diskMax, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        out.push(Json {
+            label: DISK_MAX_NODE_SERIES(),
+            unit: "%",
+            points: sortedDisk
+        })
+    }
+
+    return out
+}

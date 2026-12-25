@@ -1,0 +1,32 @@
+import { concat, includes, filter } from "std/collections"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { finite, parseNumber } from "std/math"
+
+export func optionalNumber(text: string) Json {
+    value := parseNumber(trim(text))
+    return trim(text) == "" || !finite(value) ? jsonValue(null) : jsonValue(value)
+}
+
+export func replaceRow(rows: Json[], index: number, item: Json) Json[] {
+    var out: Json[] = []
+    for i, old := range rows {
+        if i != index { out.push(old) } else if item.present() { out.push(item) }
+    }
+    return out
+}
+
+export func removeRow(rows: Json[], index: number) Json[] {
+    return replaceRow(rows,index,jsonValue(null))
+}
+
+export func swapRows(rows: Json[], index: number, target: number) Json[] {
+    if index < 0 || target < 0 || index >= rows.length || target >= rows.length { return rows }
+    var out: Json[] = []
+    for i, old := range rows { out.push(i == index ? rows[target] : i == target ? rows[index] : old) }
+    return out
+}
+
+export func toggleItem(values: string[], target: string) string[] {
+    return includes(values,target) ? filter(values,(value: string) => value != target) : concat(values,[target])
+}

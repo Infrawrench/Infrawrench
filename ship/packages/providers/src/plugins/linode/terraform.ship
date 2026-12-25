@@ -1,0 +1,324 @@
+import { jsonValue } from "std/json"
+import { trim, split } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+import { parseNum, splitSlashPair } from "./api"
+
+func splitComma(raw: string) string[] {
+    if raw == "" { return [] }
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func withTags(fields: Json, attrs: Json) Json {
+    list := splitComma(fieldString(fields, "tags"))
+    if list.length == 0 { return attrs }
+    var items: Json[] = []
+    for t in list { items.push(tfStr(t)) }
+    return attrs.set("tags", tfList(items))
+}
+
+func makeBlock(resType: string, resource: Json, attributes: Json, comments: string[], importId: string) Json {
+    disp := resource.text("displayName")
+    extId := resource.text("externalId")
+    name := disp != "" ? disp : (extId != "" ? extId : resType)
+    imp := importId != "" ? importId : extId
+    var resObj = Json {
+        "type": resType,
+        name,
+        attributes,
+        importId: imp
+    }
+    if comments.length > 0 {
+        resObj = resObj.set("comments", jsonValue(comments))
+    }
+    return Json { resource: resObj }
+}
+
+export func mapLinodeTerraformResource(r: Json) Json {
+    fields := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    disp := r.text("displayName")
+    extId := r.text("externalId")
+
+    if rtId == "linode" {
+        region := fieldString(fields, "region")
+        planType := fieldString(fields, "type")
+        if region == "" || planType == "" { return jsonValue(null) }
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        var attrs = Json {
+            label: tfStr(label),
+            region: tfStr(region),
+            "type": tfStr(planType)
+        }
+        image := fieldString(fields, "image")
+        if image != "" { attrs = attrs.set("image", tfStr(image)) }
+        if fields.get("backupsEnabled").kind() == "boolean" && fields.flag("backupsEnabled") {
+            attrs = attrs.set("backups_enabled", tfBool(true))
+        }
+        return makeBlock("linode_instance", r, withTags(fields, attrs), [
+            "`image` is the image the Linode was deployed from; changing it in Terraform rebuilds the Linode.",
+            "root_pass and authorized_keys are not exported: set them before applying a rebuild."
+        ], "")
+    }
+
+    if rtId == "volume" {
+        region := fieldString(fields, "region")
+        sizeVal := fieldNumber(fields, "sizeGb")
+        if region == "" || sizeVal.kind() != "number" { return jsonValue(null) }
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        var attrs = Json {
+            label: tfStr(label),
+            region: tfStr(region),
+            size: tfNum(sizeVal.asNum())
+        }
+        linodeId := fieldString(fields, "linodeId")
+        if linodeId != "" {
+            parsedId := parseNum(linodeId)
+            if parsedId.kind() == "number" {
+                attrs = attrs.set("linode_id", tfNum(parsedId.asNum()))
+            }
+        }
+        return makeBlock("linode_volume", r, withTags(fields, attrs), [], "")
+    }
+
+    if rtId == "nodebalancer" {
+        region := fieldString(fields, "region")
+        if region == "" { return jsonValue(null) }
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        throttleVal := fieldNumber(fields, "clientConnThrottle")
+        throttle := throttleVal.kind() == "number" ? throttleVal.asNum() : 0
+        attrs := withTags(fields, Json {
+            label: tfStr(label),
+            region: tfStr(region),
+            client_conn_throttle: tfNum(throttle)
+        })
+        return makeBlock(
+            "linode_nodebalancer",
+            r,
+            attrs,
+            ["Ports and backends are separate linode_nodebalancer_config / _node resources."],
+            ""
+        )
+    }
+
+    if rtId == "lke-cluster" {
+        region := fieldString(fields, "region")
+        version := fieldString(fields, "k8sVersion")
+        nodeType := fieldString(fields, "nodeType")
+        if region == "" || version == "" || nodeType == "" { return jsonValue(null) }
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        countVal := fieldNumber(fields, "nodeCount")
+        count := countVal.kind() == "number" ? countVal.asNum() : 3
+        ha := fields.get("highAvailability").kind() == "boolean" && fields.flag("highAvailability")
+        attrs := withTags(fields, Json {
+            label: tfStr(label),
+            region: tfStr(region),
+            k8s_version: tfStr(version),
+            pool: tfBlock(Json {
+                "type": tfStr(nodeType),
+                count: tfNum(count)
+            }),
+            control_plane: tfBlock(Json {
+                high_availability: tfBool(ha)
+            })
+        })
+        return makeBlock(
+            "linode_lke_cluster",
+            r,
+            attrs,
+            ["Only the largest node pool is exported; add a pool block per extra pool."],
+            ""
+        )
+    }
+
+    if rtId == "bucket" {
+        region := fieldString(fields, "region")
+        name := fieldString(fields, "name")
+        if region == "" || name == "" { return jsonValue(null) }
+        var attrs = Json {
+            label: tfStr(name),
+            region: tfStr(region)
+        }
+        acl := fieldString(fields, "acl")
+        if acl != "" { attrs = attrs.set("acl", tfStr(acl)) }
+        if fields.get("corsEnabled").kind() == "boolean" {
+            attrs = attrs.set("cors_enabled", tfBool(fields.flag("corsEnabled")))
+        }
+        return makeBlock("linode_object_storage_bucket", r, attrs, [], region + ":" + name)
+    }
+
+    if rtId == "firewall" {
+        inbound := fieldString(fields, "inboundPolicy")
+        outbound := fieldString(fields, "outboundPolicy")
+        if inbound == "" || outbound == "" { return jsonValue(null) }
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        var attrs = Json {
+            label: tfStr(label),
+            inbound_policy: tfStr(inbound),
+            outbound_policy: tfStr(outbound)
+        }
+        if fieldString(fields, "status") == "disabled" {
+            attrs = attrs.set("disabled", tfBool(true))
+        }
+        return makeBlock(
+            "linode_firewall",
+            r,
+            withTags(fields, attrs),
+            ["Rules are not stored in inventory: add inbound/outbound blocks before applying, or the import will plan to remove them."],
+            ""
+        )
+    }
+
+    if rtId == "domain" {
+        domain := fieldString(fields, "domain")
+        if domain == "" { return jsonValue(null) }
+        domType := fieldString(fields, "type") != "" ? fieldString(fields, "type") : "master"
+        var attrs = Json {
+            domain: tfStr(domain),
+            "type": tfStr(domType)
+        }
+        soa := fieldString(fields, "soaEmail")
+        if soa != "" { attrs = attrs.set("soa_email", tfStr(soa)) }
+        ttlVal := fieldNumber(fields, "ttlSec")
+        if ttlVal.kind() == "number" && ttlVal.asNum() != 0 {
+            attrs = attrs.set("ttl_sec", tfNum(ttlVal.asNum()))
+        }
+        return makeBlock("linode_domain", r, withTags(fields, attrs), [], "")
+    }
+
+    if rtId == "domain-record" {
+        pair := splitSlashPair(extId)
+        domainId := pair.text("first")
+        recordId := pair.text("second")
+        recType := fieldString(fields, "type")
+        target := fieldString(fields, "target")
+        if domainId == "" || recordId == "" || recType == "" || target == "" { return jsonValue(null) }
+        domIdNum := parseNum(domainId)
+        if domIdNum.kind() != "number" { return jsonValue(null) }
+        recName := fieldString(fields, "name")
+        var attrs = Json {
+            domain_id: tfNum(domIdNum.asNum()),
+            name: tfStr(recName == "@" ? "" : recName),
+            record_type: tfStr(recType),
+            target: tfStr(target)
+        }
+        ttlVal := fieldNumber(fields, "ttlSec")
+        if ttlVal.kind() == "number" && ttlVal.asNum() != 0 {
+            attrs = attrs.set("ttl_sec", tfNum(ttlVal.asNum()))
+        }
+        if recType == "MX" || recType == "SRV" {
+            prioVal := fieldNumber(fields, "priority")
+            attrs = attrs.set("priority", tfNum(prioVal.kind() == "number" ? prioVal.asNum() : 10))
+        }
+        return makeBlock("linode_domain_record", r, attrs, [], domainId + "," + recordId)
+    }
+
+    if rtId == "vpc" {
+        region := fieldString(fields, "region")
+        if region == "" { return jsonValue(null) }
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        var attrs = Json {
+            label: tfStr(label),
+            region: tfStr(region)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        return makeBlock("linode_vpc", r, attrs, ["Subnets are separate linode_vpc_subnet resources."], "")
+    }
+
+    if rtId == "stackscript" {
+        script := fieldString(fields, "script")
+        images := splitComma(fieldString(fields, "images"))
+        if script == "" || images.length == 0 { return jsonValue(null) }
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        var imgItems: Json[] = []
+        for img in images { imgItems.push(tfStr(img)) }
+        isPub := fields.get("isPublic").kind() == "boolean" && fields.flag("isPublic")
+        return makeBlock("linode_stackscript", r, Json {
+            label: tfStr(label),
+            description: tfStr(fieldString(fields, "description")),
+            script: tfStr(script),
+            images: tfList(imgItems),
+            is_public: tfBool(isPub)
+        }, [], "")
+    }
+
+    if rtId == "database" {
+        engine := fieldString(fields, "engine")
+        version := fieldString(fields, "version")
+        region := fieldString(fields, "region")
+        planType := fieldString(fields, "type")
+        pair := splitSlashPair(extId)
+        dbId := pair.text("second")
+        if engine == "" || version == "" || region == "" || planType == "" { return jsonValue(null) }
+        label := fieldString(fields, "label") != "" ? fieldString(fields, "label") : disp
+        majorParts := split(version, ".")
+        major := majorParts.length > 0 ? majorParts[0] : version
+        sizeVal := fieldNumber(fields, "clusterSize")
+        clusterSize := sizeVal.kind() == "number" ? sizeVal.asNum() : 1
+        var attrs = Json {
+            label: tfStr(label),
+            engine_id: tfStr(engine + "/" + major),
+            region: tfStr(region),
+            "type": tfStr(planType),
+            cluster_size: tfNum(clusterSize)
+        }
+        allow := splitComma(fieldString(fields, "allowList"))
+        if allow.length > 0 {
+            var allowItems: Json[] = []
+            for ip in allow { allowItems.push(tfStr(ip)) }
+            attrs = attrs.set("allow_list", tfList(allowItems))
+        }
+        tfType := engine == "postgresql" ? "linode_database_postgresql_v2" : "linode_database_mysql_v2"
+        return makeBlock(tfType, r, attrs, [], dbId)
+    }
+
+    if rtId == "reserved-ip" {
+        region := fieldString(fields, "region")
+        if region == "" { return jsonValue(null) }
+        return makeBlock("linode_reserved_ip", r, withTags(fields, Json { region: tfStr(region) }), [], "")
+    }
+
+    return jsonValue(null)
+}
+
+export func linodeTerraformExport() Json {
+    return Json {
+        provider: Json { name: "linode", source: "linode/linode", version: "~> 3.0" },
+        providerConfig: Json { token: tfRef("var.linode_token") },
+        variables: [
+            Json {
+                name: "linode_token",
+                description: "Linode personal access token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "linode",
+            "volume",
+            "nodebalancer",
+            "lke-cluster",
+            "bucket",
+            "firewall",
+            "domain",
+            "domain-record",
+            "vpc",
+            "stackscript",
+            "database",
+            "reserved-ip"
+        ]
+    }
+}

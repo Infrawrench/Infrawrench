@@ -1,0 +1,25 @@
+import { words } from "std/str"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+func mapComponent(name: string) Json {
+    tokens := words(name)
+    if tokens.length > 0 {
+        last := tokens[tokens.length - 1]
+        if testPattern("^[a-z0-9-]+$", "", last) {
+            return Json { regions: [last] }
+        }
+    }
+    return Json { services: [name] }
+}
+
+export func parseClickHouseStatusFeed(body: string) Json[] {
+    incidents := parseStatuspageIncidents(body, "https://status.clickhouse.com", mapComponent)
+    var active: Json[] = []
+    for inc in incidents {
+        if inc.text("state") != "resolved" && inc.text("resolvedAt") == "" {
+            active.push(inc)
+        }
+    }
+    return active
+}

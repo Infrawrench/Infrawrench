@@ -1,0 +1,201 @@
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8 } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, indexOf, trimEndChars } from "std/str"
+import { floor } from "std/math"
+import { isoFromMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { encodeUrlComponent, decodeUrlComponent } from "std/url"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func decodeUrlPart(raw: string) string {
+    return decodeUrlComponent(raw)
+}
+
+export func normaliseAddress(raw: string) string {
+    var value = trim(raw)
+    if value == "" { return "" }
+    if !testPattern("^https?://", "i", value) {
+        scheme := testPattern("^(localhost|127\\.)", "", value) ? "http://" : "https://"
+        value = scheme + value
+    }
+    qIdx := indexOf(value, "?")
+    if qIdx >= 0 { value = substring(value, 0, qIdx) }
+    hIdx := indexOf(value, "#")
+    if hIdx >= 0 { value = substring(value, 0, hIdx) }
+    value = trimEndChars(value, "/")
+    suffixMatches := findMatches("/(v1|ui)(/.*)?$", "i", value).list()
+    if suffixMatches.length > 0 {
+        caps := suffixMatches[0].list()
+        if caps.length > 0 {
+            matched := caps[0].asText()
+            if len(matched) > 0 && len(matched) <= len(value) {
+                value = substring(value, 0, len(value) - len(matched))
+            }
+        }
+    }
+    return trimEndChars(value, "/")
+}
+
+export func buildContext(credentials: Json) Json {
+    address := normaliseAddress(credentials.text("address"))
+    if address == "" {
+        return Json { ok: false, error: "Nomad plugin: missing the Nomad address" }
+    }
+    return Json {
+        ok: true,
+        address,
+        token: trim(credentials.text("token")),
+        region: trim(credentials.text("region")),
+        caCert: trim(credentials.text("caCert")),
+        error: ""
+    }
+}
+
+export func joinId(parts: string[]) string {
+    var encoded: string[] = []
+    for p in parts { encoded.push(pathEncode(p)) }
+    return join(encoded, "/")
+}
+
+export func splitId(id: string, count: number) Json {
+    rawParts := split(id, "/")
+    var decoded: string[] = []
+    for p in rawParts { decoded.push(decodeUrlPart(p)) }
+    if decoded.length < count {
+        return Json { ok: false, status: 400, parts: [], error: "Nomad plugin: malformed id \"" + id + "\"" }
+    }
+    return Json { ok: true, status: 200, parts: decoded, error: "" }
+}
+
+export func nsToIso(nsVal: Json) string {
+    if nsVal.kind() != "number" { return "" }
+    n := nsVal.asNum()
+    if n <= 0 { return "" }
+    return isoFromMillis(floor(n / 1000000))
+}
+
+export func encodePath(path: string) string {
+    var encoded: string[] = []
+    for s in split(path, "/") { encoded.push(pathEncode(s)) }
+    return join(encoded, "/")
+}
+
+func buildNomadQuery(region: string, query: Json) string {
+    var parts: string[] = []
+    if region != "" {
+        parts.push("region=" + encodeUrlComponent(region))
+    }
+    if query.kind() == "object" {
+        for k in query.keys() {
+            v := query.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            var strVal = ""
+            if v.kind() == "boolean" {
+                strVal = v.asBool() ? "true" : "false"
+            } else if v.kind() == "number" {
+                strVal = "" + v.asNum()
+            } else {
+                strVal = v.asText()
+            }
+            if strVal == "" { continue }
+            parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(strVal))
+        }
+    }
+    return join(parts, "&")
+}
+
+export func nomadRequest(ctx: Json, httpService: HttpHostServices, method: string, path: string, query: Json, body: Json, accept: string) Json {
+    reqMethod := method != "" ? method : "GET"
+    acceptHeader := accept != "" ? accept : "application/json"
+    qs := buildNomadQuery(ctx.text("region"), query)
+    url := ctx.text("address") + "/v1" + path + (qs != "" ? "?" + qs : "")
+
+    token := ctx.text("token")
+    caCert := ctx.text("caCert")
+    var headers = Json { Accept: acceptHeader }
+    if token != "" {
+        headers = headers.set("X-Nomad-Token", jsonValue(token))
+    }
+    hasBody := body.exists() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+
+    var status = 0
+    var rawBody = ""
+
+    if httpService.request != null {
+        var req = Json { url, method: reqMethod, headers }
+        if hasBody { req = req.set("body", jsonValue(encodedBody)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, body: null, empty: true, error: "Nomad network error for " + reqMethod + " " + path }
+        }
+        status = res.num("status")
+        rawBody = res.text("body")
+    } else {
+        var reqInput = Json { url, method: reqMethod, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if hasBody {
+            reqInput = reqInput.set("bodyBase64", jsonValue(utf8(encodedBody).base64()))
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json { ok: false, status: 0, body: null, empty: true, error: "Nomad network error for " + reqMethod + " " + path }
+        }
+        status = res.num("status")
+        decoded := fromBase64(res.text("bodyBase64"))
+        rawBody = decoded.present() ? decoded.text() : ""
+    }
+
+    if status < 200 || status >= 300 {
+        trimmed := trim(rawBody)
+        snippet := len(trimmed) > 500 ? substring(trimmed, 0, 500) : trimmed
+        hint := ""
+        if status == 403 {
+            hint = token == "" ? " (ACLs are enabled: add a token)" : " (the token's policies do not allow this)"
+        }
+        return Json {
+            ok: false,
+            status,
+            body: null,
+            empty: true,
+            error: "Nomad API error " + status + " for " + reqMethod + " " + path + ": " + snippet + hint
+        }
+    }
+
+    if acceptHeader == "text/plain" {
+        return Json { ok: true, status, body: rawBody, empty: rawBody == "", error: "" }
+    }
+    if rawBody == "" {
+        return Json { ok: true, status, body: null, empty: true, error: "" }
+    }
+    parsed := readJson(rawBody)
+    if parsed.exists() {
+        return Json { ok: true, status, body: parsed, empty: false, error: "" }
+    }
+    return Json { ok: true, status, body: rawBody, empty: false, error: "" }
+}
+
+export func nomadGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return nomadRequest(ctx, httpService, "GET", path, query, jsonValue(null), "application/json")
+}
+
+export func nomadGetText(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return nomadRequest(ctx, httpService, "GET", path, query, jsonValue(null), "text/plain")
+}
+
+export func nomadPost(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return nomadRequest(ctx, httpService, "POST", path, query, body, "application/json")
+}
+
+export func nomadPut(ctx: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return nomadRequest(ctx, httpService, "PUT", path, query, body, "application/json")
+}
+
+export func nomadDelete(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return nomadRequest(ctx, httpService, "DELETE", path, query, jsonValue(null), "application/json")
+}

@@ -1,0 +1,273 @@
+import { dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { trim, len, substring } from "std/str"
+import { resolveUrl } from "std/url"
+import { ClientReply, HostServices, Plugin, PluginClient } from "@infrawrench/ship-plugin-base/types"
+import { Way, localServices } from "./live/services"
+import { publicResult } from "./redaction"
+
+func message(value: Json) Json {
+    if value.kind() != "string" { return jsonValue(null) }
+    text := trim(value.asText())
+    if text == "" { return jsonValue(null) }
+    return jsonValue(len(text) > 600 ? substring(text,0,599) + "…" : text)
+}
+
+func help(link: Json) Json {
+    if link.get("label").kind() != "string" || link.get("url").kind() != "string" { return jsonValue(null) }
+    url := resolveUrl(link.text("url"),"")
+    if url.text("scheme") != "https" || url.flag("credentials") { return jsonValue(null) }
+    return Json { label: link.text("label"), url: link.text("url") }
+}
+
+func verdict(capabilityId: string, check: Json, fallback: string) Json {
+    base := Json { capabilityId, status: "unknown", missingPermissions: [], message: null, helpLink: null }
+    if !check.present() { return base.set("message",fallback) }
+    if check.text("status") == "ok" { return base.set("status","ok") }
+    report := base.set("message",message(check.get("message")))
+    if check.text("status") != "missing" { return report }
+    var missing: Json[] = []
+    for item in check.rows("missingPermissions") {
+        if item.get("id").kind() == "string" && item.get("label").kind() == "string" {
+            missing.push(Json { id: item.text("id"), label: item.text("label") })
+        }
+    }
+    return report.merge(Json { status: "missing", missingPermissions: missing, helpLink: help(check.get("helpLink")) })
+}
+
+// Keep the declaration's order and show unknown capabilities explicitly.
+// Raw SDK exceptions must not escape through identity or verdict messages.
+export func preflight(plugin: Plugin, manifest: Json, credentials: Json, secrets: string[]) Json {
+    return match plugin.createClient(credentials, localServices(manifest, credentials, Way {})) {
+        client: PluginClient => {
+            var fallback = "This plugin does not implement a credential probe yet."
+            var identity = jsonValue(null)
+            byId := dict<Json>()
+            if client.verifyCredentials != null {
+                verified := client.verifyCredentials()
+                match verified {
+                    ClientReply.Ok(val) => {
+                        details := publicResult(val,secrets)
+                        if details.get("checks").kind() != "array" {
+                            fallback = "Credential probe failed"
+                        } else {
+                            fallback = "The probe returned no verdict for this capability."
+                            identity = message(details.get("identity"))
+                            for check in details.rows("checks") {
+                                id := check.text("capabilityId")
+                                if !byId.has(id) { byId.put(id,check) }
+                            }
+                        }
+                    },
+                    ClientReply.Void => { fallback = "Credential probe failed" },
+                    ClientReply.Err(_, _) => { fallback = "Credential probe failed" },
+                }
+            }
+            var checks: Json[] = []
+            for capability in manifest.get("preflight").rows("capabilities") {
+                id := capability.text("id")
+                checks.push(verdict(id,byId.getOr(id,jsonValue(null)),fallback))
+            }
+            return Json { pluginId: manifest.text("id"), supported: true, identity, checks }
+        },
+        null => Json { "error": "Provider request failed." },
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+    import { contains, endsWith } from "std/str"
+
+    func sampleManifest() Json {
+        return Json {
+            id: "fake",
+            credentialFields: [Json { key: "token", sensitive: true }],
+            preflight: Json {
+                capabilities: [
+                    Json { id: "resources" },
+                    Json { id: "inventory" },
+                    Json { id: "costs" }
+                ]
+            }
+        }
+    }
+
+    [test]
+    func returns_declared_verdicts_in_order_and_sanitizes_output() {
+        manifest := sampleManifest()
+        samplePlugin := Plugin {
+            manifest,
+            resourceTypes: [],
+            createClient: (_creds: Json, _services: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([])),
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                renderDetail: (_r: Json) => ClientReply.Ok(Json {}),
+                verifyCredentials: () => ClientReply.Ok(Json {
+                    identity: " user abc-private ",
+                    checks: [
+                        Json { capabilityId: "other", status: "ok" },
+                        Json { capabilityId: "costs", status: "ok" },
+                        Json {
+                            capabilityId: "resources",
+                            status: "missing",
+                            message: "Check abc-private",
+                            helpLink: Json { label: "No", url: "javascript:alert(1)" },
+                            missingPermissions: [
+                                Json { id: "p", label: "Permission", extra: true },
+                                Json { id: "invalid" }
+                            ]
+                        },
+                        Json { capabilityId: "resources", status: "ok" }
+                    ]
+                })
+            }
+        }
+
+        result := preflight(samplePlugin, manifest, Json { token: "abc-private" }, ["abc-private"])
+        assertEq(result.text("pluginId"), "fake")
+        assert(result.flag("supported"))
+        assertEq(result.text("identity"), "user [REDACTED]")
+        assert(!contains(result.encode(), "abc-private"))
+
+        checks := result.rows("checks")
+        assertEq(checks.length, 3)
+        assertEq(checks[0].text("capabilityId"), "resources")
+        assertEq(checks[0].text("status"), "missing")
+        assertEq(checks[0].text("message"), "Check [REDACTED]")
+        assertEq(checks[0].get("helpLink").kind(), "null")
+        missing := checks[0].rows("missingPermissions")
+        assertEq(missing.length, 1)
+        assertJsonEq(missing[0], Json { id: "p", label: "Permission" })
+
+        assertEq(checks[1].text("capabilityId"), "inventory")
+        assertEq(checks[1].text("status"), "unknown")
+        assertEq(checks[1].text("message"), "The probe returned no verdict for this capability.")
+
+        assertEq(checks[2].text("capabilityId"), "costs")
+        assertEq(checks[2].text("status"), "ok")
+
+        // Valid HTTPS helpLink without embedded credentials is preserved; credentialed URL is stripped.
+        linkManifest := Json {
+            id: "fake",
+            preflight: Json {
+                capabilities: [Json { id: "good" }, Json { id: "cred" }]
+            }
+        }
+        linkPlugin := Plugin {
+            manifest: linkManifest,
+            resourceTypes: [],
+            createClient: (_creds: Json, _services: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([])),
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                renderDetail: (_r: Json) => ClientReply.Ok(Json {}),
+                verifyCredentials: () => ClientReply.Ok(Json {
+                    checks: [
+                        Json {
+                            capabilityId: "good",
+                            status: "missing",
+                            helpLink: Json { label: "Docs", url: "https://docs.example.test/iam" }
+                        },
+                        Json {
+                            capabilityId: "cred",
+                            status: "missing",
+                            helpLink: Json { label: "Leaky", url: "https://user:pw@docs.example.test/iam" }
+                        }
+                    ]
+                })
+            }
+        }
+        linkRes := preflight(linkPlugin, linkManifest, Json {}, [])
+        linkChecks := linkRes.rows("checks")
+        assertJsonEq(linkChecks[0].get("helpLink"), Json { label: "Docs", url: "https://docs.example.test/iam" })
+        assertEq(linkChecks[1].get("helpLink").kind(), "null")
+    }
+
+    [test]
+    func handles_missing_probe_errors_and_client_creation_failure() {
+        manifest := sampleManifest()
+
+        nullPlugin := Plugin {
+            manifest,
+            resourceTypes: [],
+            createClient: (_creds: Json, _services: HostServices) => null
+        }
+        failed := preflight(nullPlugin, manifest, Json {}, [])
+        assertEq(failed.text("error"), "Provider request failed.")
+
+        noProbePlugin := Plugin {
+            manifest,
+            resourceTypes: [],
+            createClient: (_creds: Json, _services: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([])),
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                renderDetail: (_r: Json) => ClientReply.Ok(Json {})
+            }
+        }
+        unprobed := preflight(noProbePlugin, manifest, Json {}, [])
+        for row in unprobed.rows("checks") {
+            assertEq(row.text("status"), "unknown")
+            assertEq(row.text("message"), "This plugin does not implement a credential probe yet.")
+        }
+
+        errPlugin := Plugin {
+            manifest,
+            resourceTypes: [],
+            createClient: (_creds: Json, _services: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([])),
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                renderDetail: (_r: Json) => ClientReply.Ok(Json {}),
+                verifyCredentials: () => ClientReply.Err("denied abc-private", 403)
+            }
+        }
+        denied := preflight(errPlugin, manifest, Json { token: "abc-private" }, ["abc-private"])
+        assert(!contains(denied.encode(), "abc-private"))
+        for row in denied.rows("checks") {
+            assertEq(row.text("status"), "unknown")
+            assertEq(row.text("message"), "Credential probe failed")
+        }
+
+        malformedPlugin := Plugin {
+            manifest,
+            resourceTypes: [],
+            createClient: (_creds: Json, _services: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([])),
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                renderDetail: (_r: Json) => ClientReply.Ok(Json {}),
+                verifyCredentials: () => ClientReply.Ok(Json { checks: "not-an-array" })
+            }
+        }
+        badReport := preflight(malformedPlugin, manifest, Json {}, [])
+        assertEq(badReport.rows("checks")[0].text("message"), "Credential probe failed")
+    }
+
+    [test]
+    func truncates_overlong_messages_after_redaction() {
+        manifest := Json {
+            id: "fake",
+            preflight: Json { capabilities: [Json { id: "resources" }] }
+        }
+        var longText = "secret-xyz "
+        for i := 0; i < 80; i++ {
+            longText = longText + "abcdefghij"
+        }
+        longPlugin := Plugin {
+            manifest,
+            resourceTypes: [],
+            createClient: (_creds: Json, _services: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([])),
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                renderDetail: (_r: Json) => ClientReply.Ok(Json {}),
+                verifyCredentials: () => ClientReply.Ok(Json {
+                    checks: [Json { capabilityId: "resources", status: "missing", message: longText }]
+                })
+            }
+        }
+        report := preflight(longPlugin, manifest, Json {}, ["secret-xyz"])
+        msg := report.rows("checks")[0].text("message")
+        assert(!contains(msg, "secret-xyz"))
+        assert(contains(msg, "[REDACTED]"))
+        assertEq(len(msg), 600)
+        assert(endsWith(msg, "…"))
+    }
+}

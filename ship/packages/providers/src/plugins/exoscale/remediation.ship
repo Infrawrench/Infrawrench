@@ -1,0 +1,111 @@
+import { trim, indexOf, substring, len, contains } from "std/str"
+import {
+    remediationDateStamp,
+    remediationField,
+    shellQuote
+} from "@infrawrench/ship-plugin-base"
+
+func exoCmd(command: string, description: string, destructive: bool) Json {
+    return Json {
+        tool: "exo",
+        command,
+        description,
+        destructive
+    }
+}
+
+func zonalRef(resource: Json) Json {
+    extVal := resource.get("externalId")
+    ext := extVal.kind() == "string" ? trim(extVal.asText()) : ""
+    slash := indexOf(ext, "/")
+    id := slash >= 0 ? substring(ext, slash + 1, len(ext)) : ext
+    rawZone := slash >= 0 ? substring(ext, 0, slash) : ""
+    zone := rawZone != "" ? rawZone : remediationField(resource.get("fields"), "region")
+    if id == "" || zone == "" || contains(id, "/") {
+        return Json { ok: false, zone: "", id: "" }
+    }
+    return Json { ok: true, zone, id }
+}
+
+export func exoscaleRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" || kind == "oversized" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    ref := zonalRef(resource)
+    if !ref.flag("ok") { return [] }
+
+    id := shellQuote(ref.text("id"))
+    z := shellQuote(ref.text("zone"))
+    rtId := resource.text("resourceTypeId")
+
+    if kind == "sleep-schedule" {
+        if rtId != "instance" { return [] }
+        return [
+            exoCmd(
+                "exo compute instance stop -f -z " + z + " " + id,
+                "Stop the instance; Exoscale keeps billing its disk while it is stopped.",
+                false
+            ),
+            exoCmd(
+                "exo compute instance start -f -z " + z + " " + id,
+                "Start the instance again.",
+                false
+            )
+        ]
+    }
+
+    if rtId == "instance" {
+        return [
+            exoCmd(
+                "exo compute instance snapshot create -z " + z + " " + id,
+                "Snapshot the instance's disk so it can be restored later.",
+                false
+            ),
+            exoCmd(
+                "exo compute instance delete -f -z " + z + " " + id,
+                "Delete the stopped instance and its disk; only the snapshot remains.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "block-storage" {
+        disp := resource.text("displayName") != "" ? resource.text("displayName") : ref.text("id")
+        snapName := shellQuote(disp + "-" + remediationDateStamp())
+        return [
+            exoCmd(
+                "exo compute block-storage snapshot create --name " + snapName + " -z " + z + " " + id,
+                "Snapshot the volume before deleting it.",
+                false
+            ),
+            exoCmd(
+                "exo compute block-storage delete -f -z " + z + " " + id,
+                "Delete the unattached volume and all of its data.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "elastic-ip" {
+        return [
+            exoCmd(
+                "exo compute elastic-ip delete -f -z " + z + " " + id,
+                "Release the unattached elastic IP; the address cannot be got back.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "nlb" {
+        return [
+            exoCmd(
+                "exo compute load-balancer delete -f -z " + z + " " + id,
+                "Delete the network load balancer that has no services; its IP is released.",
+                true
+            )
+        ]
+    }
+
+    return []
+}

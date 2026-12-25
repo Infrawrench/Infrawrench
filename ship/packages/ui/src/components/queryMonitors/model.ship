@@ -1,0 +1,39 @@
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonFieldKind } from "std/json"
+import { orgRequest } from "../organization"
+import { queryView, resultView } from "./monitors"
+import { queryInput, sqlProblem } from "./validation"
+
+export func queryMonitors(org: string, token: string) string {
+    monitors := orgRequest(org,token,"GET","/query-monitors","")
+    if jsonField(monitors,"error") != "" { return monitors }
+    if jsonFieldKind(monitors,"monitors") != "array" { return "{\"error\":\"Could not read query monitors.\"}" }
+    accounts := orgRequest(org,token,"GET","/query-monitors/targets","")
+    return queryView(monitors,accounts)
+}
+
+export func queryWarning(sql: string) string {
+    return sqlProblem(sql)
+}
+
+export func submitQuery(org: string, token: string, action: string, id: string, fields: string) string {
+    path := "/query-monitors" + (id == "" ? "" : "/" + encodeUrlComponent(id))
+    if action == "delete" && id != "" { return orgRequest(org,token,"DELETE",path,"") }
+    checked := queryInput(fields,action == "test")
+    if jsonFieldKind(checked,"body") != "object" { return checked }
+    body := jsonField(checked,"body")
+    if action == "test" {
+        response := orgRequest(org,token,"POST","/query-monitors/test",body)
+        if jsonFieldKind(response,"rows") != "array" { return response }
+        return resultView(response)
+    }
+    return orgRequest(org,token,id == "" ? "POST" : "PATCH",path,body)
+}
+
+export func queryPrimary() string {
+    return "rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent disabled:opacity-50"
+}
+
+export func queryBadge(state: string) string {
+    return "rounded-md px-2 py-0.5 text-xs " + (state == "ok" ? "bg-emerald-500/10 text-success" : state == "breaching" ? "bg-red-500/10 text-danger" : "bg-surface-overlay text-on-surface-tertiary")
+}

@@ -1,0 +1,150 @@
+import { jsonValue } from "std/json"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedApiCall } from "@infrawrench/ship-plugin-base/typed_api_client"
+
+export func makeDatadogConfig(apiKey: string, appKey: string, site: Json, caCert: string) Json {
+    var cfg = Json {
+        vendor: "Datadog",
+        baseUrl: site.text("apiUrl"),
+        headers: Json {
+            Accept: "application/json",
+            "DD-API-KEY": apiKey,
+            "DD-APPLICATION-KEY": appKey
+        },
+        contentType: "with-body"
+    }
+    if caCert != "" {
+        cfg = cfg.set("caCert", jsonValue(caCert))
+    }
+    return cfg
+}
+
+export func ddGet(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return typedApiCall(cfg, httpService, "GET", path, query, jsonValue(null), "json")
+}
+
+export func ddPost(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiCall(cfg, httpService, "POST", path, query, body, "json")
+}
+
+export func ddPut(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiCall(cfg, httpService, "PUT", path, query, body, "json")
+}
+
+export func ddPatch(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiCall(cfg, httpService, "PATCH", path, query, body, "json")
+}
+
+export func ddDelete(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return typedApiCall(cfg, httpService, "DELETE", path, query, jsonValue(null), "json")
+}
+
+export func isPermissionStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+export func isRefusalStatus(status: number) bool {
+    return status >= 400 && status < 500 && status != 401 && status != 429
+}
+
+export func ddRequireListPage(body: Json, path: string, key: string) Json {
+    res := requireListPage(body, "Datadog", path, key)
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            incompleteList: true,
+            status: 0,
+            error: res.text("error")
+        }
+    }
+    return res
+}
+
+export func readPages(
+    path: string,
+    key: string,
+    pageSize: number,
+    maxPages: number,
+    partial: bool,
+    fetchPage: (page: number) => Json
+) Json {
+    var out: Json[] = []
+    var page = 0
+    for page < maxPages {
+        res := fetchPage(page)
+        if !res.flag("ok") { return res }
+        pageRes := ddRequireListPage(res.get("body"), path, key)
+        if !pageRes.flag("ok") { return pageRes }
+        batch := pageRes.rows("items")
+        for item in batch { out.push(item) }
+        if batch.length < pageSize {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: out }
+    }
+    errVal := listTruncatedError("Datadog", path, out.length, maxPages, 0)
+    return Json {
+        ok: false,
+        incompleteList: true,
+        status: 0,
+        error: errVal.errorMessage()
+    }
+}
+
+export func readJsonApiPages(
+    path: string,
+    pageSize: number,
+    maxPages: number,
+    partial: bool,
+    fetchPage: (page: number) => Json
+) Json {
+    var data: Json[] = []
+    var included: Json[] = []
+    var page = 0
+    for page < maxPages {
+        res := fetchPage(page)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        for inc in body.rows("included") {
+            included.push(inc)
+        }
+        pageRes := ddRequireListPage(body, path, "data")
+        if !pageRes.flag("ok") { return pageRes }
+        batch := pageRes.rows("items")
+        for item in batch { data.push(item) }
+        if batch.length < pageSize {
+            return Json { ok: true, data, included }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, data, included }
+    }
+    errVal := listTruncatedError("Datadog", path, data.length, maxPages, 0)
+    return Json {
+        ok: false,
+        incompleteList: true,
+        status: 0,
+        error: errVal.errorMessage()
+    }
+}
+
+export func ddPaged(
+    cfg: Json,
+    httpService: HttpHostServices,
+    path: string,
+    extraQuery: Json
+) Json {
+    pageSize := 100
+    maxPages := 500
+    return readJsonApiPages(path, pageSize, maxPages, false, (page: number) => {
+        var q = extraQuery.kind() == "object" ? extraQuery : Json {}
+        q = q.set("page[size]", jsonValue(pageSize))
+        q = q.set("page[number]", jsonValue(page))
+        return ddGet(cfg, httpService, path, q)
+    })
+}

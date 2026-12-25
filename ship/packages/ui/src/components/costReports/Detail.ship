@@ -1,0 +1,137 @@
+import { ReportAlert } from "./Alert"
+import { ReportForecasts } from "./Forecasts"
+import { ReportAnnotations } from "./Annotations"
+import { DeliverySection } from "../delivery/DeliveryDialog"
+import { jsonField, jsonSet, jsonQuote } from "std/json"
+import { exportOrgPdf } from "@infrawrench/ship-ui-core/dashboards"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+import { downloadReportData, downloadJob } from "./ExportJobs"
+import { CostGraphCard } from "../dashboard/CostGraphCard"
+import { ReportPlacement, RowActions } from "./Rows"
+import { costReportsModel, costsPath, reportLinkStyle } from "./model"
+
+func downloadReport(org: string, token: string, row: string) string {
+    plan := costReportsModel("focus",jsonSet("{}","row",row))
+    if jsonField(plan,"error") != "" { return jsonField(plan,"error") }
+    saved := downloadReportData(org,token,"POST","/costs/focus-export",jsonField(plan,"request"),jsonField(plan,"filename"))
+    return saved ? "" : "Couldn’t save the file."
+}
+
+func ReportHeader(tracked: string, org: string, token: string, scope: string, row: string, starred: bool, starDisabled: bool, act: (action: string, row: string) => void) {
+    var owner = ""
+    var downloading = false
+    var pdf = false
+    var focus = false
+    var pdfProblem = ""
+    var focusProblem = ""
+    if owner != scope {
+        owner = scope
+        pdf = false
+        downloading = false
+        focus = false
+        pdfProblem = ""
+        focusProblem = ""
+    }
+    name := jsonField(row,"name")
+    path := costsPath(jsonField(row,"id"))
+    link := reportLinkStyle() + " disabled:opacity-50"
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            <div class="flex gap-3 items-center min-h-14">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <div class="flex items-center gap-2">
+                        <button class="flex items-center gap-1 text-xs text-on-surface-faint hover:text-on-surface-secondary underline" onClick={() => { act("open","") }}>
+                            <icon name="arrow-left" class="size-3" /><span>All reports</span>
+                        </button>
+                        <span class="text-xs text-on-surface-faint truncate">{jsonField(row,"path")}</span>
+                    </div>
+                    <div class="flex items-center gap-1 mt-1">
+                        <span role="heading" class="text-sm font-semibold text-on-surface truncate">{name}</span>
+                        <button class={starred ? "size-7 flex items-center justify-center text-warning hover:bg-surface-overlay rounded-md" : "size-7 flex items-center justify-center text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-overlay rounded-md"}
+                            disabled={starDisabled} ariaPressed={starred} ariaLabel={(starred ? "Unstar " : "Star ") + name} onClick={() => { act("star",row) }}>
+                            <span class="text-base">{starred ? "★" : "☆"}</span>
+                        </button>
+                    </div>
+                    {jsonField(row,"description") != "" ? (<span class="text-xs text-on-surface-faint mt-0.5 truncate">{jsonField(row,"description")}</span>) : null}
+                </div>
+                <div class="flex gap-2 items-center shrink-0">
+                    <button class={link} disabled={pdf} onClick={() => {
+                        if pdf { return }
+                        pdf = true
+                        pdfProblem = ""
+                        spawn (() => {
+                            saved :=  exportOrgPdf(org,token,path,name,"report")
+                            if owner != scope { return }
+                            pdf = false
+                            if !saved { pdfProblem = "Couldn’t export the report as a PDF." }
+                        })()
+                    }}>{pdf ? "Preparing PDF…" : "Download PDF"}</button>
+                    <button class={link} disabled={focus} onClick={() => {
+                        if focus { return }
+                        focus = true
+                        focusProblem = ""
+                        spawn (() => {
+                            problem := downloadReport(org,token,row)
+                            if owner != scope { return }
+                            focus = false
+                            focusProblem = problem
+                        })()
+                    }}>{focus ? "Preparing FOCUS CSV…" : "Download FOCUS CSV"}</button>
+                    <button class={link} onClick={() => { act("export",row) }}>Export…</button>
+                    {jsonField(tracked,"active") == "true" ? (
+                        <span role="status" class="text-xs text-on-surface-secondary">{"Export " + jsonField(tracked,"progress") + "%"}</span>
+                    ) : jsonField(tracked,"status") == "succeeded" ? (
+                        <button class="text-xs text-success underline" disabled={downloading} onClick={() => {
+                            if downloading { return }
+                            downloading = true
+                            spawn (() => {
+                                saved := downloadJob(org,token,tracked)
+                                if owner != scope { return }
+                                downloading = false
+                                if saved { act("untrack","") } else { focusProblem = "Couldn’t download the export." }
+                            })()
+                        }}>Export ready: Download</button>
+                    ) : null}
+                    <RowActions row={row} folder={false} act={act} />
+                </div>
+            </div>
+            {jsonField(tracked,"status") == "failed" ? (
+                <div role="alert" class="flex gap-2 text-xs text-danger">
+                    <span class="whitespace-normal">{"The export failed: " + jsonField(tracked,"detail")}</span>
+                    <button class="underline" onClick={() => { act("untrack","") }}>Dismiss</button>
+                </div>
+            ) : null}
+            {pdfProblem != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{pdfProblem}</span>) : null}
+            {focusProblem != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{"Couldn’t download the FOCUS CSV: " + focusProblem}</span>) : null}
+        </div>
+    )
+}
+
+export func CostReportDetail(tracked: string, org: string, token: string, scope: string, row: string, starred: bool, starDisabled: bool, act: (action: string, row: string) => void) {
+    id := jsonField(row,"id")
+    card := DashboardCardItem { id: "report-detail", kind: "cost_graph", title: jsonField(row,"name"), subtitle: "", detail: "", accountId: "",
+        resourceId: id, gridX: 0, gridW: 1, gridH: 1, config: jsonField(row,"config"), pluginId: "", graphId: "" }
+    return (
+        <div id={"report-detail-" + id} class="flex flex-col flex-1 min-h-0 overflow-y-auto">
+            <div class="w-full max-w-5xl mx-auto p-6 flex flex-col gap-3 shrink-0">
+                <ReportHeader tracked={tracked} org={org} token={token} scope={scope} row={row} starred={starred} starDisabled={starDisabled} act={act} />
+                <div class="h-96 shrink-0 flex flex-col">
+                    <CostGraphCard onRates={(_rates: string) => {}} org={org} token={token} card={card} scope={scope} onEdit={() => { act("save",row) }} onRemove={() => {}}
+                        onSaveDrill={(steps: string, config: string) => { act("drill",jsonSet(jsonSet(row,"drillPath",steps),"drillConfig",config)) }}
+                        onAnnotate={(date: string, annotation: string) => {
+                            draft := jsonSet(row,"date",jsonQuote(date))
+                            act("annotation",annotation == "" ? draft : jsonSet(draft,"annotation",annotation))
+                        }} />
+                </div>
+                <div class="flex"><ReportPlacement row={row} act={act} /></div>
+                <ReportForecasts org={org} token={token} scope={scope} row={row} act={act} />
+                <ReportAnnotations org={org} token={token} scope={scope} row={row} act={act} />
+                <DeliverySection org={org} token={token} instance={scope} path={costsPath(id) + "/notifications"} dashboard={false} canManage={true}
+                    choose={(mode: string, delivery: string) => {
+                        act(mode == "confirm" ? "delete-schedule" : "schedule",delivery == "" ? row : jsonSet(row,"delivery",delivery))
+                    }} />
+                <ReportAlert org={org} token={token} scope={scope} id={id} />
+            </div>
+        </div>
+    )
+}

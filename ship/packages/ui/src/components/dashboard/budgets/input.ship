@@ -1,0 +1,59 @@
+import { readJson } from "std/json"
+import { sorted, compareText } from "std/collections"
+import { trim } from "std/str"
+import { validDay } from "../../dates"
+
+// Keep optional fields when editing a title or a threshold. Server status,
+// computed forecasts and hierarchy warnings are read-only.
+export func editable(budget: Json) Json {
+    var input = Json { name: budget.get("name"), amountCents: budget.get("amountCents"), currency: budget.get("currency"),
+        filters: budget.get("filters"), thresholds: budget.get("thresholds") }
+    for key in ["costBasis","savedFilterId","scenarioModelId","usageUnit","parentBudgetId"] {
+        if budget.text(key) != "" { input = input.set(key,budget.get(key)) }
+    }
+    for key in ["usageAmount","period","emailRecipients"] {
+        if budget.get(key).present() { input = input.set(key,budget.get(key)) }
+    }
+    if budget.flag("useAdjustedSpend") { input = input.set("useAdjustedSpend",true) }
+    if budget.text("measure") == "usage" { input = input.set("measure","usage") }
+    return input
+}
+
+func explicitError(entries: Json[], usage: bool) string {
+    periods := sorted(entries,(a: Json,b: Json) => compareText(a.text("start"),b.text("start")))
+    for i, row := range periods {
+        start := row.text("start")
+        end := row.text("end")
+        if !validDay(start) || !validDay(end) { return "Every period needs a valid start and end date." }
+        if compareText(end,start) < 0 { return "The period starting " + start + " ends before it starts." }
+        if i > 0 && compareText(start,periods[i-1].text("end")) <= 0 {
+            return "The periods starting " + periods[i-1].text("start") + " and " + start + " overlap."
+        }
+        if usage {
+            if row.num("usageAmount") <= 0 { return "The period starting " + start + " needs a usage amount greater than zero." }
+            if row.get("amountCents").exists() { return "Periods of a usage budget take a usage amount, not a money amount." }
+        } else {
+            if row.num("amountCents") <= 0 { return "The period starting " + start + " needs an amount greater than zero." }
+            if row.get("usageAmount").exists() { return "Periods of a spend budget take a money amount, not a usage amount." }
+        }
+    }
+    return ""
+}
+
+export func budgetError(raw: string) string {
+    input := readJson(raw)
+    period := input.get("period")
+    explicit := period.text("kind") == "explicit"
+    usage := input.text("measure") == "usage"
+    if usage {
+        if trim(input.text("usageUnit")) == "" { return "A usage budget needs a usage unit (for example tokens or GB)." }
+        if input.text("scenarioModelId") != "" { return "Scenario models adjust spend, so they cannot apply to a usage budget." }
+        if input.flag("useAdjustedSpend") { return "Billing rules adjust spend, so they cannot apply to a usage budget." }
+        if !explicit && input.num("usageAmount") <= 0 { return "Enter a usage amount greater than zero." }
+    } else {
+        if input.text("usageUnit") != "" || input.get("usageAmount").exists() { return "Usage unit and usage amount only apply to a usage budget." }
+        if !explicit && input.num("amountCents") <= 0 { return "Enter a budget amount greater than zero." }
+    }
+    if period.text("kind") == "recurring" && !validDay(period.text("startDate")) { return "The period start date is not a valid date." }
+    return explicit ? explicitError(period.rows("periods"),usage) : ""
+}

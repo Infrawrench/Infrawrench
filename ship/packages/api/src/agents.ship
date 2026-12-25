@@ -1,0 +1,921 @@
+import { HttpReply, httpJson } from "std/http"
+import { SqlDb } from "std/sql"
+import { dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { join, len, split, startsWith, stripSuffix, substring, toUpper, trim } from "std/str"
+import { randomBytesHex, randomToken, uuid } from "std/crypto"
+import { testPattern } from "std/regex"
+import { isoFromMillis, isoMillis } from "std/time"
+import { eprintln } from "std/io"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { ApiServices, Principal, Route, RouteContext, emptyPrincipal, jsonError, paramOf } from "./types"
+import { bearerTokenOf, currentMillis, jsonColumn, keyedHash, memberAccess, recordAuditEvent, secondsOf, stringsOf, timeOrNull } from "./auth"
+import { agentPermissions, grants, intersectPermissions } from "./permissions"
+import { systemRoleId } from "./identity"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { Batch, adoptTrial, changeIn, mergeTrial, openTrial, rowsIn, takeTurn, together } from "./trials"
+
+// Agents: the ones that open a workspace by themselves and are claimed later,
+// and the ones another platform makes through a link somebody approved.
+
+const REQUEST_MS = 900000
+const HOUR_MS = 3600000
+const LABEL_MAX = 80
+const EXTERNAL_MAX = 120
+const LIVE_AGENTS = 200
+const LETTERS = "ABCDEFGHJKMNPQRSTVWXYZ0123456789"
+
+func refuse(status: number, message: string, code: string, more: Json) HttpReply {
+    var body = Json { error: message }
+    if code != "" { body = body.set("code", jsonValue(code)) }
+    return httpJson(status, body.merge(more), Json {})
+}
+
+func broke(what: string, problem: string) HttpReply {
+    eprintln("[agents] " + what + ": " + problem)
+    return jsonError(500, "Internal Server Error")
+}
+
+func answer(status: number, body: Json) HttpReply { return httpJson(status, body, Json {}) }
+
+export func siteOf(ctx: RouteContext) string {
+    if ctx.services.baseUrl != "" { return stripSuffix(ctx.services.baseUrl, "/") }
+    host := trim(ctx.req.header("host"))
+    proto := trim(split(ctx.req.header("x-forwarded-proto") + ",", ",")[0])
+    return host == "" ? "https://app.infrawrench.com" : (proto != "" ? proto : "https") + "://" + host
+}
+
+// "" when the header names no address.
+func callerIp(ctx: RouteContext) string {
+    first := trim(split(ctx.req.header("x-forwarded-for") + ",", ",")[0])
+    return testPattern("^([0-9]{1,3}[.]){3}[0-9]{1,3}$|^[0-9a-fA-F:.]*:[0-9a-fA-F:.]*$", "", first) ? first : ""
+}
+
+func hexValue(text: string) number {
+    var at = 0
+    var i = 0
+    for i < 2 {
+        digit := substring(text, i, i + 1)
+        var n = 0
+        for n < 16 && substring("0123456789abcdef", n, n + 1) != digit { n = n + 1 }
+        at = at * 16 + n
+        i = i + 1
+    }
+    return at
+}
+
+// Eight letters somebody can read out: none that look like another.
+func mintCode() string {
+    hex := randomBytesHex(8)
+    var code = ""
+    var i = 0
+    for i < 8 {
+        at := hexValue(substring(hex, i * 2, i * 2 + 2)) % 32
+        code = code + substring(LETTERS, at, at + 1)
+        i = i + 1
+    }
+    return code
+}
+
+func readable(code: string) string { return substring(code, 0, 4) + "-" + substring(code, 4, 8) }
+
+// "" when it cannot be a code.
+func tidyCode(raw: string) string {
+    upper := toUpper(raw)
+    var code = ""
+    var i = 0
+    for i < len(upper) {
+        letter := substring(upper, i, i + 1)
+        if testPattern("^[A-Z0-9]$", "", letter) {
+            if !testPattern("^[" + LETTERS + "]$", "", letter) { return "" }
+            code = code + letter
+        }
+        i = i + 1
+    }
+    return len(code) == 8 ? code : ""
+}
+
+struct Tries {
+    count: number
+    resets: number
+}
+
+const tries = dict<Tries>()
+
+// Ten guesses a quarter of an hour, so nobody can search for a live code.
+func tooMany(services: ApiServices, what: string, userId: string) bool {
+    now := currentMillis(services)
+    key := what + ":" + userId
+    before := tries.getOr(key, Tries { count: 0, resets: 0 })
+    if before.resets < now {
+        tries.put(key, Tries { count: 1, resets: now + REQUEST_MS })
+        return false
+    }
+    tries.put(key, Tries { count: before.count + 1, resets: before.resets })
+    return before.count + 1 > 10
+}
+
+func throttled() HttpReply { return jsonError(429, "Too many attempts. Wait a few minutes and try again.") }
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func unique(items: string[]) string[] {
+    var out: string[] = []
+    for item in items { if !includes(out, item) { out.push(item) } }
+    return out
+}
+
+// Whoever approved the link is who its actions are recorded against.
+func approver(link: Json) Principal {
+    var who = emptyPrincipal()
+    who.authenticated = true
+    who.kind = "user"
+    who.userId = link.text("approved_by_user_id")
+    who.orgId = link.text("organization_id")
+    return who
+}
+
+// ---------------------------------------------------------------------------
+// What may be granted
+// ---------------------------------------------------------------------------
+
+func scopeGroups(within: string[]) Json[] {
+    var out: Json[] = []
+    for group in embed<Json>("./agent_scopes.json").list() {
+        var scopes: Json[] = []
+        for scope in group.rows("scopes") { if includes(within, scope.text("value")) { scopes.push(scope) } }
+        if scopes.length > 0 { out.push(Json { title: group.text("title"), scopes: jsonValue(scopes) }) }
+    }
+    return out
+}
+
+export func agentScopes() string[] {
+    var out: string[] = []
+    for group in embed<Json>("./agent_scopes.json").list() {
+        for scope in group.rows("scopes") { out.push(scope.text("value")) }
+    }
+    return out
+}
+
+// What somebody's own role lets them pass on to an agent. Break-glass access
+// does not count: it ends, and the link would not.
+export func grantable(services: ApiServices, orgId: string, userId: string) string[] {
+    return intersectPermissions(memberAccess(services, orgId, userId, false).permissions, agentPermissions(true))
+}
+
+func linkScopes(services: ApiServices, link: Json) string[] {
+    var none: string[] = []
+    if link.text("approved_by_user_id") == "" || secondsOf(link, "revoked_at") > 0 { return none }
+    return intersectPermissions(grantable(services, link.text("organization_id"), link.text("approved_by_user_id")), stringsOf(jsonColumn(link, "scopes")))
+}
+
+func perProvider(scope: string) bool { return testPattern("^(resources|secrets|storage):[^:]+$", "", scope) }
+
+struct Grant {
+    scopes: string[]
+    providers: string[]
+    refused: HttpReply | null
+}
+
+func noGrant(reply: HttpReply) Grant {
+    var none: string[] = []
+    return Grant { scopes: none, providers: none, refused: reply }
+}
+
+func allText(value: Json) bool {
+    if value.kind() != "array" { return false }
+    for item in value.list() { if item.kind() != "string" { return false } }
+    return true
+}
+
+func checkGrant(services: ApiServices, link: Json, scopes: Json, providers: Json) Grant {
+    if !allText(scopes) { return noGrant(refuse(400, "`scopes` must be an array of permission strings.", "", Json {})) }
+    ceiling := linkScopes(services, link)
+    wanted := unique(stringsOf(scopes))
+    var outside: string[] = []
+    for scope in wanted { if !includes(ceiling, scope) { outside.push(scope) } }
+    if outside.length > 0 {
+        return noGrant(refuse(400, "These scopes are outside what this link may grant: " + join(outside, ", "), "scope_not_allowed", Json { scopes: jsonValue(outside) }))
+    }
+    var limits: string[] = []
+    if providers.present() {
+        if !allText(providers) { return noGrant(refuse(400, "`providers` must be an array of plugin ids.", "", Json {})) }
+        limits = unique(stringsOf(providers))
+        var bad: string[] = []
+        for id in limits { if !testPattern("^[a-z0-9][a-z0-9-]{0,63}$", "", id) { bad.push(id) } }
+        if bad.length > 0 { return noGrant(refuse(400, "Not plugin ids: " + join(bad, ", "), "invalid_provider", Json {})) }
+    }
+    if limits.length > 0 {
+        var wide: string[] = []
+        for scope in wanted { if !perProvider(scope) { wide.push(scope) } }
+        if wide.length > 0 {
+            return noGrant(refuse(400, "These scopes cannot be limited to providers, so they cannot be combined with `providers`: " + join(wide, ", "), "scope_not_allowed", Json { scopes: jsonValue(wide) }))
+        }
+    }
+    var unknown: string[] = []
+    for id in limits { if installedPlugin(id) == null { unknown.push(id) } }
+    if unknown.length > 0 {
+        return noGrant(refuse(400, "Unknown providers: " + join(unknown, ", "), "invalid_provider", Json { providers: jsonValue(unknown) }))
+    }
+    return Grant { scopes: wanted, providers: limits, refused: null }
+}
+
+// ---------------------------------------------------------------------------
+// Links
+// ---------------------------------------------------------------------------
+
+func providerName(id: string) string {
+    return match installedPlugin(id) {
+        null => id,
+        plugin => plugin.manifest.text("displayName"),
+    }
+}
+
+func connected(db: SqlDb, orgId: string) Json[] {
+    var out: Json[] = []
+    for row in rowsOrLog(db, "[agents] providers", "SELECT DISTINCT plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)]) {
+        out.push(Json { id: row.text("plugin_id"), displayName: providerName(row.text("plugin_id")) })
+    }
+    return sorted(out, (a: Json, b: Json) => compareLabels(a.text("displayName"), b.text("displayName")))
+}
+
+func describeLink(services: ApiServices, link: Json) Json {
+    orgId := link.text("organization_id")
+    now := linkScopes(services, link)
+    var narrow: string[] = []
+    for scope in now { if perProvider(scope) { narrow.push(scope) } }
+    org := findRow(services.db, "SELECT display_name FROM organizations WHERE id = $1", [jsonValue(orgId)]).row
+    person := findRow(services.db, "SELECT email FROM users WHERE id = $1", [link.get("approved_by_user_id")]).row
+    return Json {
+        id: link.text("id"),
+        organizationId: orgId,
+        organizationName: org.text("display_name"),
+        platform: link.text("platform"),
+        label: link.text("label"),
+        scopes: jsonValue(stringsOf(jsonColumn(link, "scopes"))),
+        effectiveScopes: jsonValue(now),
+        narrowableScopes: jsonValue(narrow),
+        scopeGroups: jsonValue(scopeGroups(now)),
+        providers: jsonValue(connected(services.db, orgId)),
+        approvedBy: person.text("email") != "" ? Json { email: person.text("email") } : jsonValue(null),
+        createdAt: timeOrNull(link, "created_at")
+    }
+}
+
+func describeAgent(row: Json) Json {
+    return Json {
+        id: row.text("id"),
+        externalId: row.text("external_id"),
+        label: row.text("label"),
+        scopes: jsonValue(stringsOf(jsonColumn(row, "scopes"))),
+        providers: jsonValue(stringsOf(jsonColumn(row, "providers"))),
+        credentialPrefix: orNull(row.text("credential_prefix")),
+        lastSeenAt: timeOrNull(row, "last_seen_at"),
+        revokedAt: timeOrNull(row, "revoked_at"),
+        createdAt: timeOrNull(row, "created_at")
+    }
+}
+
+func linkById(services: ApiServices, orgId: string, id: string) Json {
+    return findRow(services.db, "SELECT * FROM agent_links WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)]).row
+}
+
+func agentOf(services: ApiServices, linkId: string, id: string) Json {
+    return findRow(services.db, "SELECT * FROM agent_auth_registrations WHERE id = $1 AND link_id = $2", [jsonValue(id), jsonValue(linkId)]).row
+}
+
+func linkByToken(services: ApiServices, token: string) Json {
+    if !startsWith(token, "iwl_") { return Json {} }
+    return findRow(services.db, "SELECT * FROM agent_links WHERE hashed_credential = $1 AND revoked_at IS NULL", [jsonValue(keyedHash(token, "agent-link-credential", services))]).row
+}
+
+// The link and every agent made through it, together.
+export func revokeLink(services: ApiServices, linkId: string) bool {
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    var ended = false
+    problem := together(services.db, (batch: Batch) => {
+        rows := rowsIn(batch, "UPDATE agent_links SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL RETURNING id", [now, jsonValue(linkId)])
+        ended = rows.length > 0
+        changeIn(batch, "UPDATE agent_auth_registrations SET revoked_at = $1 WHERE link_id = $2 AND revoked_at IS NULL", [now, jsonValue(linkId)])
+    })
+    if problem != "" { eprintln("[agents] could not revoke link " + linkId + ": " + problem) }
+    return ended && problem == ""
+}
+
+// A link somebody approved in the app itself, without a code to compare. It
+// has no credential until `issueLinkCredential`.
+export func approvedLink(services: ApiServices, orgId: string, platform: string, label: string, scopes: string[], userId: string) string {
+    id := uuid()
+    made := findRow(services.db, "INSERT INTO agent_links (id, organization_id, platform, label, scopes, approved_by_user_id, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id", [
+        jsonValue(id), jsonValue(orgId), jsonValue(platform), jsonValue(label), jsonValue(jsonValue(scopes).encode()), jsonValue(userId), jsonValue(isoFromMillis(currentMillis(services)))
+    ])
+    return made.row.text("id")
+}
+
+// A new credential for a link nothing has used yet, or "".
+export func issueLinkCredential(services: ApiServices, linkId: string) string {
+    token := randomToken("iwl_", 32)
+    row := findRow(services.db, "UPDATE agent_links SET hashed_credential = $1, credential_prefix = $2 WHERE id = $3 AND revoked_at IS NULL AND last_seen_at IS NULL RETURNING id", [
+        jsonValue(keyedHash(token, "agent-link-credential", services)), jsonValue(substring(token, 0, 8)), jsonValue(linkId)
+    ]).row
+    return row.text("id") != "" ? token : ""
+}
+
+// ---------------------------------------------------------------------------
+// Asking for a link
+// ---------------------------------------------------------------------------
+
+func labelOf(value: Json, most: number) string {
+    text := value.kind() == "string" ? trim(value.asText()) : ""
+    return len(text) <= most ? text : ""
+}
+
+func startRequest(ctx: RouteContext) HttpReply {
+    services := ctx.services
+    platform := ctx.bodyJson.text("platform")
+    if !testPattern("^[a-z0-9-]{1,40}$", "", platform) { return refuse(400, "`platform` must match [a-z0-9-]{1,40}.", "invalid_platform", Json {}) }
+    label := labelOf(ctx.bodyJson.get("label"), LABEL_MAX)
+    if label == "" { return jsonError(400, "`label` must be 1 to 80 characters.") }
+    asked := ctx.bodyJson.get("requestedScopes")
+    if asked.exists() && asked.kind() != "array" { return jsonError(400, "`requestedScopes` must be an array of permission strings.") }
+    known := agentScopes()
+    var scopes: string[] = []
+    for scope in unique(stringsOf(asked)) { if includes(known, scope) { scopes.push(scope) } }
+    now := currentMillis(services)
+    ip := callerIp(ctx)
+    device := randomToken("", 32)
+    code := mintCode()
+    var full = ""
+    problem := together(services.db, (batch: Batch) => {
+        takeTurn(batch, "infrawrench:agent-link-request")
+        changeIn(batch, "DELETE FROM agent_link_requests WHERE expires_at < $1", [jsonValue(isoFromMillis(now - 24 * HOUR_MS))])
+        since := jsonValue(isoFromMillis(now - HOUR_MS))
+        everyone := rowsIn(batch, "SELECT count(*) AS n FROM agent_link_requests WHERE created_at >= $1", [since])
+        if everyone.length > 0 && everyone[0].num("n") >= 2000 { full = "everyone" }
+        if ip != "" && full == "" {
+            mine := rowsIn(batch, "SELECT count(*) AS n FROM agent_link_requests WHERE created_from_ip = $1 AND created_at >= $2", [jsonValue(ip), since])
+            if mine.length > 0 && mine[0].num("n") >= 20 { full = "address" }
+        }
+        if full != "" { batch.problem = full }
+        changeIn(batch, "INSERT INTO agent_link_requests (id, platform, label, requested_scopes, hashed_device_code, hashed_user_code, status, expires_at, created_from_ip, created_at) VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9)", [
+            jsonValue(uuid()), jsonValue(platform), jsonValue(label), jsonValue(jsonValue(scopes).encode()),
+            jsonValue(keyedHash(device, "agent-link-device-code", services)), jsonValue(keyedHash(code, "agent-link-user-code", services)),
+            jsonValue(isoFromMillis(now + REQUEST_MS)), orNull(ip), jsonValue(isoFromMillis(now))
+        ])
+    })
+    if full == "everyone" { return jsonError(429, "Link requests are temporarily paused. Try again later.") }
+    if full == "address" { return refuse(429, "A maximum of 20 link requests can be opened per hour from one address.", "rate_limited", Json {}) }
+    if problem != "" { return broke("link request", problem) }
+    page := siteOf(ctx) + "/link-agents"
+    return answer(201, Json {
+        deviceCode: device,
+        userCode: readable(code),
+        verificationUrl: page,
+        verificationUrlComplete: page + "?code=" + readable(code),
+        expiresIn: 900,
+        interval: 5
+    })
+}
+
+func pollRequest(ctx: RouteContext) HttpReply {
+    services := ctx.services
+    device := ctx.bodyJson.text("deviceCode")
+    if device == "" { return jsonError(400, "`deviceCode` is required.") }
+    found := findRow(services.db, "SELECT * FROM agent_link_requests WHERE hashed_device_code = $1", [jsonValue(keyedHash(device, "agent-link-device-code", services))])
+    if found.problem != "" { return broke("link poll", found.problem) }
+    row := found.row
+    status := row.text("status")
+    now := currentMillis(services)
+    ends := isoMillis(row.text("expires_at"))
+    if row.text("id") == "" || status == "consumed" { return answer(200, Json { status: "expired" }) }
+    if status == "denied" { return answer(200, Json { status: "denied" }) }
+    if status == "approved" { return ends + REQUEST_MS < now ? answer(200, Json { status: "expired" }) : collect(ctx, row) }
+    if ends < now { return answer(200, Json { status: "expired" }) }
+    polled := row.text("last_polled_at") != "" ? isoMillis(row.text("last_polled_at")) : 0
+    if now - polled < 4000 { return jsonError(429, "slow_down") }
+    _noted := findRow(services.db, "UPDATE agent_link_requests SET last_polled_at = $1 WHERE id = $2 RETURNING id", [jsonValue(isoFromMillis(now)), row.get("id")])
+    return answer(200, Json { status: "pending" })
+}
+
+// The credential is handed over once: whoever marks the request used gets it.
+func collect(ctx: RouteContext, request: Json) HttpReply {
+    services := ctx.services
+    token := randomToken("iwl_", 32)
+    linkId := uuid()
+    var won = false
+    problem := together(services.db, (batch: Batch) => {
+        taken := rowsIn(batch, "UPDATE agent_link_requests SET status = 'consumed' WHERE id = $1 AND status = 'approved' AND organization_id IS NOT NULL AND decided_by_user_id IS NOT NULL RETURNING *", [request.get("id")])
+        if taken.length == 0 { return }
+        row := taken[0]
+        won = true
+        changeIn(batch, "INSERT INTO agent_links (id, organization_id, platform, label, scopes, approved_by_user_id, hashed_credential, credential_prefix, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)", [
+            jsonValue(linkId), row.get("organization_id"), row.get("platform"), row.get("label"), jsonValue(jsonValue(stringsOf(jsonColumn(row, "approved_scopes"))).encode()), row.get("decided_by_user_id"),
+            jsonValue(keyedHash(token, "agent-link-credential", services)), jsonValue(substring(token, 0, 8)), jsonValue(isoFromMillis(currentMillis(services)))
+        ])
+        changeIn(batch, "UPDATE agent_link_requests SET link_id = $1 WHERE id = $2", [jsonValue(linkId), row.get("id")])
+    })
+    if problem != "" { return broke("link collection", problem) }
+    link := won ? linkByToken(services, token) : Json {}
+    if link.text("id") == "" { return answer(200, Json { status: "expired" }) }
+    recordAuditEvent(services, link.text("organization_id"), approver(link), "agent_link.create", "agent_link", linkId, Json {
+        platform: link.text("platform"), label: link.text("label"), scopes: jsonColumn(link, "scopes")
+    })
+    return answer(200, Json { status: "approved", credential: token, link: describeLink(services, link) })
+}
+
+struct Pending {
+    row: Json
+    problem: string
+}
+
+func pendingRequest(services: ApiServices, raw: string) Pending {
+    code := tidyCode(raw)
+    if code == "" { return Pending { row: Json {}, problem: "That code doesn't look right. Check it and try again." } }
+    row := findRow(services.db, "SELECT * FROM agent_link_requests WHERE hashed_user_code = $1", [jsonValue(keyedHash(code, "agent-link-user-code", services))]).row
+    if row.text("id") == "" || row.text("status") != "pending" { return Pending { row: Json {}, problem: "That code is not valid. Start linking again to get a new one." } }
+    if isoMillis(row.text("expires_at")) < currentMillis(services) { return Pending { row: Json {}, problem: "That code has expired. Start linking again to get a new one." } }
+    return Pending { row, problem: "" }
+}
+
+func lookUp(ctx: RouteContext) HttpReply {
+    userId := ctx.principal.userId
+    if tooMany(ctx.services, "link", userId) { return throttled() }
+    code := ctx.bodyJson.text("code")
+    if code == "" { return jsonError(400, "Enter the code the platform showed you.") }
+    pending := pendingRequest(ctx.services, code)
+    if pending.problem != "" { return jsonError(400, pending.problem) }
+    orgs := findRows(ctx.db, "SELECT o.id, o.display_name FROM organization_members m JOIN organizations o ON o.id = m.organization_id WHERE m.user_id = $1 ORDER BY m.created_at, o.id", [jsonValue(userId)])
+    if orgs.problem != "" { return broke("link lookup", orgs.problem) }
+    known := agentScopes()
+    var organizations: Json[] = []
+    for org in orgs.rows {
+        may := grantable(ctx.services, org.text("id"), userId)
+        canApprove := includes(may, "team:invite")
+        var scopes: string[] = []
+        if canApprove { for scope in known { if includes(may, scope) { scopes.push(scope) } } }
+        organizations.push(Json { id: org.text("id"), name: org.text("display_name"), canApprove, grantableScopes: jsonValue(scopes) })
+    }
+    return answer(200, Json {
+        platform: pending.row.text("platform"),
+        label: pending.row.text("label"),
+        requestedScopes: jsonValue(stringsOf(jsonColumn(pending.row, "requested_scopes"))),
+        expiresAt: timeOrNull(pending.row, "expires_at"),
+        organizations: jsonValue(organizations)
+    })
+}
+
+func approve(ctx: RouteContext) HttpReply {
+    userId := ctx.principal.userId
+    if tooMany(ctx.services, "link", userId) { return throttled() }
+    code := ctx.bodyJson.text("code")
+    orgId := ctx.bodyJson.text("organizationId")
+    if code == "" || orgId == "" { return jsonError(400, "`code` and `organizationId` are required.") }
+    wanted := ctx.bodyJson.get("scopes")
+    if !allText(wanted) || wanted.list().length == 0 { return jsonError(400, "Choose at least one permission for this link.") }
+    pending := pendingRequest(ctx.services, code)
+    if pending.problem != "" { return jsonError(400, pending.problem) }
+    may := grantable(ctx.services, orgId, userId)
+    if !includes(may, "team:invite") { return jsonError(403, "You need permission to invite people in that organization to link a platform.") }
+    known := agentScopes()
+    scopes := unique(stringsOf(wanted))
+    var beyond: string[] = []
+    for scope in scopes { if !includes(known, scope) || !includes(may, scope) { beyond.push(scope) } }
+    if beyond.length > 0 { return refuse(400, "You cannot grant: " + join(beyond, ", "), "scope_not_allowed", Json { scopes: jsonValue(beyond) }) }
+    done := findRow(ctx.db, "UPDATE agent_link_requests SET status = 'approved', organization_id = $1, approved_scopes = $2, decided_by_user_id = $3 WHERE id = $4 AND status = 'pending' AND expires_at >= $5 RETURNING id", [
+        jsonValue(orgId), jsonValue(jsonValue(scopes).encode()), jsonValue(userId), pending.row.get("id"), jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    ])
+    if done.problem != "" { return broke("link approval", done.problem) }
+    if done.row.text("id") == "" { return jsonError(409, "That request was already decided or has expired.") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "agent_link.approve", "agent_link_request", pending.row.text("id"), Json {
+        platform: pending.row.text("platform"), label: pending.row.text("label"), scopes: jsonValue(scopes)
+    })
+    return answer(200, Json { "ok": true })
+}
+
+func deny(ctx: RouteContext) HttpReply {
+    if tooMany(ctx.services, "link", ctx.principal.userId) { return throttled() }
+    code := ctx.bodyJson.text("code")
+    if code == "" { return jsonError(400, "`code` is required.") }
+    pending := pendingRequest(ctx.services, code)
+    if pending.problem != "" { return jsonError(400, pending.problem) }
+    done := findRow(ctx.db, "UPDATE agent_link_requests SET status = 'denied', decided_by_user_id = $1 WHERE id = $2 AND status = 'pending' RETURNING id", [jsonValue(ctx.principal.userId), pending.row.get("id")])
+    if done.problem != "" { return broke("link refusal", done.problem) }
+    return answer(200, Json { "ok": true })
+}
+
+// ---------------------------------------------------------------------------
+// What a platform does with its link
+// ---------------------------------------------------------------------------
+
+func asLink(ctx: RouteContext, run: (link: Json) => HttpReply) HttpReply {
+    link := linkByToken(ctx.services, bearerTokenOf(ctx.req))
+    if link.text("id") == "" { return jsonError(401, "Unauthorized") }
+    now := currentMillis(ctx.services)
+    _seen := findRow(ctx.db, "UPDATE agent_links SET last_seen_at = $1 WHERE id = $2 AND (last_seen_at IS NULL OR last_seen_at < $3) RETURNING id", [
+        jsonValue(isoFromMillis(now)), link.get("id"), jsonValue(isoFromMillis(now - 60000))
+    ])
+    return run(link)
+}
+
+func note(ctx: RouteContext, link: Json, action: string, id: string, more: Json) void {
+    recordAuditEvent(ctx.services, link.text("organization_id"), approver(link), action, startsWith(action, "agent_link") ? "agent_link" : "agent_registration", id, more)
+}
+
+func liveAgent(services: ApiServices, linkId: string, externalId: string) string {
+    return findRow(services.db, "SELECT id FROM agent_auth_registrations WHERE link_id = $1 AND external_id = $2 AND revoked_at IS NULL", [jsonValue(linkId), jsonValue(externalId)]).row.text("id")
+}
+
+func alreadyThere(id: string) HttpReply {
+    return refuse(409, "An agent with that externalId already exists.", "exists", Json { agentId: id })
+}
+
+func createAgent(ctx: RouteContext, link: Json) HttpReply {
+    services := ctx.services
+    linkId := link.text("id")
+    orgId := link.text("organization_id")
+    externalId := labelOf(ctx.bodyJson.get("externalId"), EXTERNAL_MAX)
+    if externalId == "" { return jsonError(400, "`externalId` must be 1 to 120 characters.") }
+    label := labelOf(ctx.bodyJson.get("label"), LABEL_MAX)
+    if label == "" { return jsonError(400, "`label` must be 1 to 80 characters.") }
+    grant := checkGrant(services, link, ctx.bodyJson.get("scopes"), ctx.bodyJson.get("providers"))
+    if grant.refused != null { return grant.refused }
+    if link.text("approved_by_user_id") == "" { return jsonError(403, "The person who approved this link no longer exists.") }
+    before := liveAgent(services, linkId, externalId)
+    if before != "" { return alreadyThere(before) }
+    roleId := systemRoleId(services, orgId, "member")
+    id := uuid()
+    token := randomToken("iwa_", 32)
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    var full = false
+    problem := together(services.db, (batch: Batch) => {
+        takeTurn(batch, "infrawrench:agent-link:" + linkId)
+        // Revoking takes this row too, so no agent appears after its link has gone.
+        still := rowsIn(batch, "UPDATE agent_links SET label = label WHERE id = $1 AND revoked_at IS NULL RETURNING id", [jsonValue(linkId)])
+        if batch.problem == "" && still.length == 0 { batch.problem = "revoked" }
+        live := rowsIn(batch, "SELECT count(*) AS n FROM agent_auth_registrations WHERE link_id = $1 AND revoked_at IS NULL", [jsonValue(linkId)])
+        if live.length > 0 && live[0].num("n") >= LIVE_AGENTS {
+            full = true
+            batch.problem = "full"
+        }
+        changeIn(batch, "INSERT INTO agent_auth_registrations (id, organization_id, kind, label, hashed_credential, credential_prefix, claimed_by_user_id, claimed_at, link_id, external_id, scopes, providers, created_at) VALUES ($1, $2, 'platform', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)", [
+            jsonValue(id), jsonValue(orgId), jsonValue(label), jsonValue(keyedHash(token, "agent-credential", services)), jsonValue(substring(token, 0, 8)), link.get("approved_by_user_id"), now,
+            jsonValue(linkId), jsonValue(externalId), jsonValue(jsonValue(grant.scopes).encode()), jsonValue(jsonValue(grant.providers).encode()), now
+        ])
+        changeIn(batch, "INSERT INTO users (id, email, display_name) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [jsonValue("agent_" + id), jsonValue(id + "@agent.invalid"), jsonValue(label)])
+        changeIn(batch, "INSERT INTO organization_members (id, user_id, organization_id, role, role_id, created_at) VALUES ($1, $2, $3, 'member', $4, $5) ON CONFLICT DO NOTHING", [
+            jsonValue(uuid()), jsonValue("agent_" + id), jsonValue(orgId), jsonValue(roleId), now
+        ])
+    })
+    if full { return refuse(409, "This link already has 200 live agents. Revoke some first.", "too_many_agents", Json {}) }
+    if problem == "revoked" { return jsonError(401, "Unauthorized") }
+    if problem != "" {
+        // Two requests at once: the other one made it.
+        winner := liveAgent(services, linkId, externalId)
+        return winner != "" ? alreadyThere(winner) : broke("agent creation", problem)
+    }
+    note(ctx, link, "agent.create", id, Json { linkId, platform: link.text("platform"), externalId, scopes: jsonValue(grant.scopes), providers: jsonValue(grant.providers) })
+    return answer(201, Json { agent: describeAgent(agentOf(services, linkId, id)), credential: token })
+}
+
+struct Edit {
+    patch: Json
+    refused: HttpReply | null
+}
+
+// The change a request asks for, checked against the link. `patch` holds only
+// what was given.
+func editOf(services: ApiServices, link: Json, agent: Json, body: Json) Edit {
+    var patch = Json {}
+    if body.get("label").exists() {
+        label := labelOf(body.get("label"), LABEL_MAX)
+        if label == "" { return Edit { patch, refused: jsonError(400, "`label` must be 1 to 80 characters.") } }
+        patch = patch.set("label", jsonValue(label))
+    }
+    if body.get("scopes").exists() || body.get("providers").exists() {
+        scopes := body.get("scopes").present() ? body.get("scopes") : jsonValue(stringsOf(jsonColumn(agent, "scopes")))
+        providers := body.get("providers").exists() ? body.get("providers") : jsonValue(stringsOf(jsonColumn(agent, "providers")))
+        grant := checkGrant(services, link, scopes, providers)
+        if grant.refused != null { return Edit { patch, refused: grant.refused } }
+        patch = patch.set("scopes", jsonValue(grant.scopes)).set("providers", jsonValue(grant.providers))
+    }
+    return Edit { patch, refused: null }
+}
+
+func saveEdit(services: ApiServices, id: string, patch: Json) string {
+    if patch.keys().length == 0 { return "" }
+    return together(services.db, (batch: Batch) => {
+        if patch.get("label").exists() {
+            changeIn(batch, "UPDATE agent_auth_registrations SET label = $1 WHERE id = $2 AND revoked_at IS NULL", [patch.get("label"), jsonValue(id)])
+            changeIn(batch, "UPDATE users SET display_name = $1 WHERE id = $2", [patch.get("label"), jsonValue("agent_" + id)])
+        }
+        if patch.get("scopes").exists() {
+            changeIn(batch, "UPDATE agent_auth_registrations SET scopes = $1, providers = $2 WHERE id = $3 AND revoked_at IS NULL", [jsonValue(patch.get("scopes").encode()), jsonValue(patch.get("providers").encode()), jsonValue(id)])
+        }
+    })
+}
+
+func updateAgent(ctx: RouteContext, link: Json) HttpReply {
+    linkId := link.text("id")
+    agent := agentOf(ctx.services, linkId, paramOf(ctx, "id"))
+    if agent.text("id") == "" || agent.text("revoked_at") != "" { return jsonError(404, "Agent not found") }
+    edit := editOf(ctx.services, link, agent, ctx.bodyJson)
+    if edit.refused != null { return edit.refused }
+    problem := saveEdit(ctx.services, agent.text("id"), edit.patch)
+    if problem != "" { return broke("agent update", problem) }
+    note(ctx, link, "agent.update", agent.text("id"), Json { linkId, by: "platform" }.merge(edit.patch))
+    return answer(200, Json { agent: describeAgent(agentOf(ctx.services, linkId, agent.text("id"))) })
+}
+
+func rotateAgent(ctx: RouteContext, link: Json) HttpReply {
+    linkId := link.text("id")
+    id := paramOf(ctx, "id")
+    token := randomToken("iwa_", 32)
+    done := findRow(ctx.db, "UPDATE agent_auth_registrations SET hashed_credential = $1, credential_prefix = $2 WHERE id = $3 AND link_id = $4 AND revoked_at IS NULL RETURNING *", [
+        jsonValue(keyedHash(token, "agent-credential", ctx.services)), jsonValue(substring(token, 0, 8)), jsonValue(id), jsonValue(linkId)
+    ])
+    if done.problem != "" { return broke("agent rotation", done.problem) }
+    if done.row.text("id") == "" { return jsonError(404, "Agent not found") }
+    note(ctx, link, "agent.rotate", id, Json { linkId })
+    return answer(200, Json { agent: describeAgent(done.row), credential: token })
+}
+
+func revokeRegistration(services: ApiServices, id: string) bool {
+    return findRow(services.db, "UPDATE agent_auth_registrations SET revoked_at = $1, hashed_claim_code = NULL, claim_code_expires_at = NULL WHERE id = $2 AND revoked_at IS NULL RETURNING id", [
+        jsonValue(isoFromMillis(currentMillis(services))), jsonValue(id)
+    ]).row.text("id") != ""
+}
+
+func dropAgent(ctx: RouteContext, link: Json) HttpReply {
+    agent := agentOf(ctx.services, link.text("id"), paramOf(ctx, "id"))
+    if agent.text("id") == "" { return jsonError(404, "Agent not found") }
+    if revokeRegistration(ctx.services, agent.text("id")) { note(ctx, link, "agent.revoke", agent.text("id"), Json { linkId: link.text("id"), by: "platform" }) }
+    return answer(200, Json { "ok": true })
+}
+
+func listAgents(ctx: RouteContext, link: Json) HttpReply {
+    found := findRows(ctx.db, "SELECT * FROM agent_auth_registrations WHERE link_id = $1 ORDER BY created_at DESC", [link.get("id")])
+    if found.problem != "" { return broke("agent list", found.problem) }
+    var out: Json[] = []
+    for row in found.rows { out.push(describeAgent(row)) }
+    return answer(200, jsonValue(out))
+}
+
+func unlink(ctx: RouteContext, link: Json) HttpReply {
+    if !revokeLink(ctx.services, link.text("id")) { return jsonError(500, "Internal Server Error") }
+    note(ctx, link, "agent_link.revoke", link.text("id"), Json { platform: link.text("platform"), by: "platform" })
+    return answer(200, Json { "ok": true })
+}
+
+// ---------------------------------------------------------------------------
+// Agents that open a workspace by themselves
+// ---------------------------------------------------------------------------
+
+func register(ctx: RouteContext) HttpReply {
+    given := ctx.bodyJson.get("label")
+    label := given.kind() == "string" ? substring(given.asText(), 0, LABEL_MAX) : ""
+    id := uuid()
+    token := randomToken("iwa_", 32)
+    made := openTrial(ctx.services, id, label, keyedHash(token, "agent-credential", ctx.services), substring(token, 0, 8), callerIp(ctx))
+    if made.status == 429 { return refuse(429, made.problem, "rate_limited", Json {}) }
+    if made.problem != "" {
+        eprintln("[agents] registration failed: " + made.problem)
+        return jsonError(500, "Could not open a trial workspace.")
+    }
+    return answer(200, Json {
+        registration_id: id,
+        credential: token,
+        organization_id: made.organizationId,
+        trial_expires_at: isoFromMillis(made.trialEnds),
+        claim_url: siteOf(ctx) + "/claim",
+        notice: "This workspace is a trial and will be deleted 24 hours after it was created unless a person claims it. Start the claim ceremony with POST /api/agent/identity/claim."
+    })
+}
+
+func registrationByToken(ctx: RouteContext) Json {
+    token := bearerTokenOf(ctx.req)
+    if !startsWith(token, "iwa_") { return Json {} }
+    return findRow(ctx.db, "SELECT r.*, o.trial_expires_at, o.display_name AS workspace_name FROM agent_auth_registrations r JOIN organizations o ON o.id = r.organization_id WHERE r.hashed_credential = $1 AND r.revoked_at IS NULL", [
+        jsonValue(keyedHash(token, "agent-credential", ctx.services))
+    ]).row
+}
+
+func trialLeft(services: ApiServices, row: Json) Json {
+    if row.text("trial_expires_at") == "" { return jsonValue(null) }
+    left := isoMillis(row.text("trial_expires_at")) - currentMillis(services)
+    return jsonValue(left > 0 ? left : 0)
+}
+
+func whoAmI(ctx: RouteContext) HttpReply {
+    row := registrationByToken(ctx)
+    if row.text("id") == "" { return jsonError(401, "Unauthorized") }
+    code := row.text("claim_code_expires_at")
+    return answer(200, Json {
+        registration_id: row.text("id"),
+        organization_id: row.text("organization_id"),
+        claimed: row.text("claimed_at") != "",
+        claim_pending: code != "" && isoMillis(code) > currentMillis(ctx.services),
+        trial_expires_in_ms: trialLeft(ctx.services, row)
+    })
+}
+
+func startClaim(ctx: RouteContext) HttpReply {
+    row := registrationByToken(ctx)
+    if row.text("id") == "" { return jsonError(401, "Unauthorized") }
+    if row.text("claimed_at") != "" { return jsonError(400, "This registration is already claimed.") }
+    code := mintCode()
+    ends := isoFromMillis(currentMillis(ctx.services) + REQUEST_MS)
+    saved := findRow(ctx.db, "UPDATE agent_auth_registrations SET hashed_claim_code = $1, claim_code_expires_at = $2 WHERE id = $3 RETURNING id", [jsonValue(keyedHash(code, "agent-claim-code", ctx.services)), jsonValue(ends), row.get("id")])
+    if saved.problem != "" { return broke("claim start", saved.problem) }
+    page := siteOf(ctx) + "/claim"
+    return answer(200, Json { user_code: readable(code), verification_uri: page, verification_uri_complete: page + "?code=" + code, expires_at: ends, interval: 5 })
+}
+
+func claimable(services: ApiServices, raw: string) Pending {
+    code := tidyCode(raw)
+    if code == "" { return Pending { row: Json {}, problem: "That code doesn't look right. Ask your agent for a new one." } }
+    row := findRow(services.db, "SELECT r.*, o.trial_expires_at, o.display_name AS workspace_name FROM agent_auth_registrations r JOIN organizations o ON o.id = r.organization_id WHERE r.hashed_claim_code = $1 AND r.claimed_at IS NULL AND r.revoked_at IS NULL", [
+        jsonValue(keyedHash(code, "agent-claim-code", services))
+    ]).row
+    if row.text("id") == "" { return Pending { row, problem: "That code is not valid. Ask your agent for a new one." } }
+    ends := row.text("claim_code_expires_at")
+    if ends == "" || isoMillis(ends) < currentMillis(services) { return Pending { row, problem: "That code has expired. Ask your agent for a new one." } }
+    return Pending { row, problem: "" }
+}
+
+func lookUpClaim(ctx: RouteContext) HttpReply {
+    services := ctx.services
+    userId := ctx.principal.userId
+    if tooMany(services, "claim", userId) { return throttled() }
+    code := ctx.bodyJson.text("code")
+    if code == "" { return jsonError(400, "Enter the code your agent gave you.") }
+    found := claimable(services, code)
+    if found.problem != "" { return jsonError(400, found.problem) }
+    orgs := findRows(ctx.db, "SELECT o.id, o.display_name FROM organization_members m JOIN organizations o ON o.id = m.organization_id WHERE m.user_id = $1 ORDER BY m.created_at, o.id", [jsonValue(userId)])
+    if orgs.problem != "" { return broke("claim lookup", orgs.problem) }
+    var targets: Json[] = []
+    for org in orgs.rows {
+        if org.text("id") == found.row.text("organization_id") { continue }
+        if grants(memberAccess(services, org.text("id"), userId, true).permissions, "accounts:write") {
+            targets.push(Json { id: org.text("id"), displayName: org.text("display_name") })
+        }
+    }
+    return answer(200, Json {
+        registrationId: found.row.text("id"),
+        workspaceName: found.row.text("workspace_name"),
+        trialExpiresInMs: trialLeft(services, found.row),
+        mergeTargets: jsonValue(targets)
+    })
+}
+
+func confirmClaim(ctx: RouteContext) HttpReply {
+    services := ctx.services
+    userId := ctx.principal.userId
+    if tooMany(services, "claim", userId) { return throttled() }
+    code := ctx.bodyJson.text("code")
+    if code == "" { return jsonError(400, "Enter the code your agent gave you.") }
+    found := claimable(services, code)
+    if found.problem != "" { return jsonError(400, found.problem) }
+    id := found.row.text("id")
+    trialId := found.row.text("organization_id")
+    merging := ctx.bodyJson.text("mode") == "merge"
+    withHistory := merging && ctx.bodyJson.flag("moveHistory")
+    claimed := merging ? mergeTrial(services, id, trialId, userId, ctx.bodyJson.text("targetOrganizationId"), withHistory) : adoptTrial(services, id, trialId, userId)
+    if claimed.problem != "" { return jsonError(claimed.status, claimed.problem) }
+    said := Json { mode: merging ? "merge" : "adopt", accountsMoved: claimed.accountsMoved, historyMoved: withHistory }
+    recordAuditEvent(services, claimed.organizationId, ctx.principal, "agent.claim", "agent_registration", id, said)
+    return answer(200, Json { organizationId: claimed.organizationId }.merge(said))
+}
+
+// ---------------------------------------------------------------------------
+// What an organization sees of its agents
+// ---------------------------------------------------------------------------
+
+func jsonOrNull(row: Json, column: string) Json {
+    value := jsonColumn(row, column)
+    return value.kind() == "array" ? value : jsonValue(null)
+}
+
+func registrations(ctx: RouteContext) HttpReply {
+    found := findRows(ctx.db, "SELECT r.*, u.email AS claimed_by_email FROM agent_auth_registrations r LEFT JOIN users u ON u.id = r.claimed_by_user_id WHERE r.organization_id = $1 ORDER BY r.created_at DESC", [jsonValue(paramOf(ctx, "orgId"))])
+    if found.problem != "" { return broke("agent registrations", found.problem) }
+    var out: Json[] = []
+    for row in found.rows {
+        out.push(Json {
+            id: row.text("id"),
+            label: orNull(row.text("label")),
+            kind: row.text("kind"),
+            prefix: orNull(row.text("credential_prefix")),
+            claimedAt: timeOrNull(row, "claimed_at"),
+            claimedByUserId: orNull(row.text("claimed_by_user_id")),
+            claimedByEmail: orNull(row.text("claimed_by_email")),
+            lastSeenAt: timeOrNull(row, "last_seen_at"),
+            revokedAt: timeOrNull(row, "revoked_at"),
+            createdAt: timeOrNull(row, "created_at"),
+            linkId: orNull(row.text("link_id")),
+            externalId: orNull(row.text("external_id")),
+            scopes: jsonOrNull(row, "scopes"),
+            providers: jsonOrNull(row, "providers")
+        })
+    }
+    return answer(200, jsonValue(out))
+}
+
+func registrationOf(ctx: RouteContext) Json {
+    return findRow(ctx.db, "SELECT * FROM agent_auth_registrations WHERE id = $1 AND organization_id = $2", [jsonValue(paramOf(ctx, "id")), jsonValue(paramOf(ctx, "orgId"))]).row
+}
+
+func editRegistration(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    agent := registrationOf(ctx)
+    id := agent.text("id")
+    if id == "" { return jsonError(404, "Agent registration not found") }
+    linkId := agent.text("link_id")
+    if linkId == "" { return jsonError(400, "Only agents made through a connected platform have scopes to edit.") }
+    link := linkById(ctx.services, orgId, linkId)
+    if link.text("id") == "" || link.text("revoked_at") != "" || agent.text("revoked_at") != "" { return jsonError(409, "That agent or its platform link has been revoked.") }
+    edit := editOf(ctx.services, link, agent, ctx.bodyJson)
+    if edit.refused != null { return edit.refused }
+    if edit.patch.get("scopes").exists() {
+        // Nobody hands an agent more than they hold. Reaching further providers
+        // widens every scope it already had.
+        may := grantable(ctx.services, orgId, ctx.principal.userId)
+        before := stringsOf(jsonColumn(agent, "scopes"))
+        limits := stringsOf(jsonColumn(agent, "providers"))
+        after := stringsOf(edit.patch.get("providers"))
+        var wider = limits.length > 0 && after.length == 0
+        if limits.length > 0 { for provider in after { if !includes(limits, provider) { wider = true } } }
+        var beyond: string[] = []
+        for scope in stringsOf(edit.patch.get("scopes")) {
+            if (wider || !includes(before, scope)) && !grants(may, scope) { beyond.push(scope) }
+        }
+        if beyond.length > 0 { return refuse(400, "You cannot grant: " + join(beyond, ", "), "scope_not_allowed", Json { scopes: jsonValue(beyond) }) }
+    }
+    problem := saveEdit(ctx.services, id, edit.patch)
+    if problem != "" { return broke("agent update", problem) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "agent.update", "agent_registration", id, Json { linkId, by: "member" }.merge(edit.patch))
+    return answer(200, Json { agent: describeAgent(agentOf(ctx.services, linkId, id)) })
+}
+
+func endRegistration(ctx: RouteContext) HttpReply {
+    agent := registrationOf(ctx)
+    if agent.text("id") == "" { return jsonError(404, "Agent registration not found") }
+    revoked := revokeRegistration(ctx.services, agent.text("id"))
+    recordAuditEvent(ctx.services, paramOf(ctx, "orgId"), ctx.principal, "agent.revoke", "agent_registration", agent.text("id"), Json { alreadyRevoked: !revoked })
+    return answer(200, Json { "ok": true, revoked })
+}
+
+func links(ctx: RouteContext) HttpReply {
+    found := findRows(ctx.db, "SELECT * FROM agent_links WHERE organization_id = $1 ORDER BY created_at DESC", [jsonValue(paramOf(ctx, "orgId"))])
+    if found.problem != "" { return broke("agent links", found.problem) }
+    var out: Json[] = []
+    for link in found.rows {
+        out.push(describeLink(ctx.services, link).merge(Json {
+            credentialPrefix: orNull(link.text("credential_prefix")),
+            lastSeenAt: timeOrNull(link, "last_seen_at"),
+            revokedAt: timeOrNull(link, "revoked_at")
+        }))
+    }
+    return answer(200, jsonValue(out))
+}
+
+func endLink(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    link := linkById(ctx.services, orgId, paramOf(ctx, "id"))
+    if link.text("id") == "" { return jsonError(404, "Agent link not found") }
+    revoked := revokeLink(ctx.services, link.text("id"))
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "agent_link.revoke", "agent_link", link.text("id"), Json { platform: link.text("platform"), by: "member", alreadyRevoked: !revoked })
+    return answer(200, Json { "ok": true, revoked })
+}
+
+func route(method: string, pattern: string, auth: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) Route {
+    return Route { method, pattern, auth, permission, handler }
+}
+
+export func agentIdentityRoutes() Route[] {
+    return [
+        route("POST", "/api/agent/identity", "public", "", register),
+        route("GET", "/api/agent/identity", "public", "", whoAmI),
+        route("POST", "/api/agent/identity/claim", "public", "", startClaim),
+        route("POST", "/api/agent/claim/lookup", "session", "", lookUpClaim),
+        route("POST", "/api/agent/claim", "session", "", confirmClaim),
+        route("GET", "/api/org/:orgId/agent-registrations", "org", "team:read", registrations),
+        route("PATCH", "/api/org/:orgId/agent-registrations/:id", "org", "team:invite", editRegistration),
+        route("DELETE", "/api/org/:orgId/agent-registrations/:id", "org", "team:invite", endRegistration),
+        route("GET", "/api/agent-link", "public", "", (ctx: RouteContext) => asLink(ctx, (link: Json) => answer(200, describeLink(ctx.services, link)))),
+        route("DELETE", "/api/agent-link", "public", "", (ctx: RouteContext) => asLink(ctx, (link: Json) => unlink(ctx, link))),
+        route("GET", "/api/agent-link/agents", "public", "", (ctx: RouteContext) => asLink(ctx, (link: Json) => listAgents(ctx, link))),
+        route("POST", "/api/agent-link/agents", "public", "", (ctx: RouteContext) => asLink(ctx, (link: Json) => createAgent(ctx, link))),
+        route("PATCH", "/api/agent-link/agents/:id", "public", "", (ctx: RouteContext) => asLink(ctx, (link: Json) => updateAgent(ctx, link))),
+        route("DELETE", "/api/agent-link/agents/:id", "public", "", (ctx: RouteContext) => asLink(ctx, (link: Json) => dropAgent(ctx, link))),
+        route("POST", "/api/agent-link/agents/:id/rotate", "public", "", (ctx: RouteContext) => asLink(ctx, (link: Json) => rotateAgent(ctx, link))),
+        route("POST", "/api/agent-links/requests", "public", "", startRequest),
+        route("POST", "/api/agent-links/requests/token", "public", "", pollRequest),
+        route("POST", "/api/agent-links/requests/lookup", "session", "", lookUp),
+        route("POST", "/api/agent-links/requests/approve", "session", "", approve),
+        route("POST", "/api/agent-links/requests/deny", "session", "", deny),
+        route("GET", "/api/org/:orgId/agent-links", "org", "team:read", links),
+        route("DELETE", "/api/org/:orgId/agent-links/:id", "org", "team:invite", endLink)
+    ]
+}

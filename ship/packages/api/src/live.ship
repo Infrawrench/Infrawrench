@@ -1,0 +1,219 @@
+import { noLiveRun, stopLiveRun, workflowSaid } from "./workflow_run"
+import { bastionConnection } from "./bastion"
+import { Bytes } from "std/bytes"
+import { bytesToHex, randomBytes, sha256 } from "std/crypto"
+import { eprintln } from "std/io"
+import { HttpReply, HttpRequest, httpSocket, httpText, makeHttpRequest } from "std/http"
+import { jsonValue, readJson } from "std/json"
+import { toLower } from "std/str"
+import { WebSocket } from "std/ws"
+import { replyError, replyJson, replyOk, ClientReply, Plugin, PluginClient } from "@infrawrench/ship-plugin-base/types"
+import { authenticateBearer, currentUnixSec, hasPermission, isoAt, jsonColumn, memberAccess, stringsOf } from "./auth"
+import { Joined, attachViewer, viewerLeft, viewerSaid } from "./consoles"
+import { findRow, rowsOrLog } from "./found"
+import { appsConnection } from "./linux_live"
+import { closeKubeSessions, kubeSaid, noKubeSessions } from "./kube"
+import { intersectPermissions } from "./permissions"
+import { withAccount } from "./provider_call"
+import { closeTerminal, newTerminal, openTerminal, ownerSaid } from "./terminal"
+import { ApiServices, AuthOutcome, Principal, emptyPrincipal } from "./types"
+
+// The app's live connections. Browsers cannot send a header when they open a
+// socket, so they first ask for a token that works once, for thirty seconds.
+
+const TOKEN_SECONDS = 30
+const PERMISSION = "resources:execute"
+
+// Empty when it could not be saved.
+export func mintLiveToken(services: ApiServices, orgId: string, who: Principal) string {
+    token := bytesToHex(randomBytes(32))
+    none := jsonValue(null)
+    machine := who.kind == "api_key" || who.kind == "agent"
+    now := currentUnixSec(services)
+    saved := findRow(
+        services.db,
+        "INSERT INTO ws_tokens (hashed_token, organization_id, user_id, scopes, agent_registration_id, expires_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING hashed_token",
+        [jsonValue(sha256(token)), jsonValue(orgId), jsonValue(who.userId), machine ? jsonValue(jsonValue(who.scopes).encode()) : none, who.agentId != "" ? jsonValue(who.agentId) : none, jsonValue(isoAt(now + TOKEN_SECONDS))]
+    )
+    if saved.problem != "" { eprintln("[ws] a token could not be saved: " + saved.problem) }
+    _old := rowsOrLog(services.db, "[ws] old tokens", "DELETE FROM ws_tokens WHERE expires_at < $1 RETURNING hashed_token", [jsonValue(isoAt(now))])
+    return saved.problem == "" && saved.row.present() ? token : ""
+}
+
+export func openLiveToken(services: ApiServices, token: string) AuthOutcome {
+    if token == "" { return AuthOutcome.Refused(401, "Unauthorized") }
+    used := findRow(services.db, "DELETE FROM ws_tokens WHERE hashed_token = $1 AND expires_at > $2 RETURNING organization_id, user_id, scopes, agent_registration_id", [jsonValue(sha256(token)), jsonValue(isoAt(currentUnixSec(services)))])
+    if used.problem != "" { return AuthOutcome.Refused(500, "Internal Server Error") }
+    row := used.row
+    if !row.present() {
+        return match authenticateBearer(makeHttpRequest("GET", "http://localhost/", Json { authorization: "Bearer " + token }, ""), services) {
+            AuthOutcome.Refused(_, _) => AuthOutcome.Refused(401, "Unauthorized"),
+            AuthOutcome.Allowed(p) => p.orgId == "" ? AuthOutcome.Refused(401, "Unauthorized") : (hasPermission(p, PERMISSION) ? AuthOutcome.Allowed(p) : AuthOutcome.Refused(403, "Forbidden")),
+        }
+    }
+    var who = emptyPrincipal()
+    who.authenticated = true
+    who.orgId = row.text("organization_id")
+    who.userId = row.text("user_id")
+    who.kind = "session"
+    scopes := jsonColumn(row, "scopes")
+    if scopes.kind() == "array" { who.scopes = stringsOf(scopes) }
+    if row.text("agent_registration_id") != "" {
+        who.kind = "agent"
+        who.agentId = row.text("agent_registration_id")
+        who.permissions = who.scopes
+    } else if scopes.kind() == "array" {
+        who.kind = "api_key"
+        who.permissions = intersectPermissions(memberAccess(services, who.orgId, who.userId, false).permissions, who.scopes)
+    } else { who.permissions = memberAccess(services, who.orgId, who.userId, true).permissions }
+    return hasPermission(who, PERMISSION) ? AuthOutcome.Allowed(who) : AuthOutcome.Refused(403, "Forbidden")
+}
+
+export func wantsSocket(req: HttpRequest) bool { return toLower(req.header("upgrade")) == "websocket" }
+
+func turnedAway(status: number) HttpReply {
+    words := status == 400 ? "Bad Request" : (status == 401 ? "Unauthorized" : (status == 403 ? "Forbidden" : (status == 404 ? "Not Found" : "Internal Server Error")))
+    return httpText(status, words, Json { "content-type": "text/plain" })
+}
+
+export func liveConnection(services: ApiServices, req: HttpRequest) HttpReply {
+    if req.path() == "/api/bastions/agent" {
+        return match bastionConnection(services, req) {
+            reply: HttpReply => reply,
+            _ => turnedAway(401),
+        }
+    }
+    apps := req.path() == "/api/apps"
+    if !apps && req.path() != "/api/ws" { return turnedAway(404) }
+    return match openLiveToken(services, req.queryParam("token")) {
+        AuthOutcome.Refused(status, _) => turnedAway(status),
+        AuthOutcome.Allowed(who) => apps ? appsSocket(services, req, who) : appSocket(services, who),
+    }
+}
+
+func appsSocket(services: ApiServices, req: HttpRequest, who: Principal) HttpReply {
+    return match appsConnection(services, req, who) {
+        reply: HttpReply => reply,
+        _ => turnedAway(400),
+    }
+}
+
+func runQuery(services: ApiServices, socket: WebSocket, who: Principal, msg: Json) void {
+    accountId := msg.text("accountId")
+    reply := withAccount(services, who.orgId, accountId, (_plugin: Plugin, client: PluginClient) => {
+        missing := ClientReply.Err("Plugin does not support query execution", 400)
+        if client.capabilities == null { return missing }
+        capabilities := client.capabilities
+        if !capabilities.has("executeQuery") { return missing }
+        run := capabilities.getOr("executeQuery", (_args: Json[]) => missing)
+        return run([jsonValue(accountId), jsonValue(accountId), msg.get("sql")])
+    })
+    if !replyOk(reply) {
+        gone := replyError(reply) == "The account this belongs to is no longer connected."
+        _sent := socket.send(Json { "type": "sql:error", error: gone ? "Account not found" : replyError(reply) }.encode())
+        return
+    }
+    result := replyJson(reply)
+    _sent := socket.send(Json { "type": "sql:result", rows: result.get("rows"), durationMs: result.get("durationMs") }.encode())
+}
+
+func appSocket(services: ApiServices, who: Principal) HttpReply {
+    terminal := newTerminal()
+    kube := noKubeSessions()
+    workflow := noLiveRun()
+    var opened = false
+    var watching = Joined { sessionId: "", participantId: "" }
+    machine := who.kind == "api_key" || who.kind == "agent"
+    return httpSocket(
+        (_socket: WebSocket) => {},
+        (socket: WebSocket, data: Bytes, _isText: bool) => {
+            msg := readJson(data.text())
+            kind := msg.text("type")
+            if kind == "ssh:open" && msg.text("accountId") != "" {
+                if opened {
+                    _sent := socket.send(Json { "type": "ssh:error", error: "This connection already has a terminal." }.encode())
+                } else {
+                    opened = true
+                    openTerminal(services, socket, who, msg, terminal)
+                }
+            } else if kind == "ssh:data" || kind == "ssh:resize" || (kind == "console:viewport" && terminal.sessionId != "") {
+                ownerSaid(services, terminal, msg)
+            } else if kind == "console:attach" && msg.text("sharedConsoleId") != "" {
+                watching = attachViewer(services, socket, who.orgId, who.userId, machine, msg.text("sharedConsoleId"))
+            } else if kind == "console:input" || kind == "console:viewport" {
+                viewerSaid(services, watching, msg)
+            } else if kind == "sql:query" && msg.text("accountId") != "" && msg.text("sql") != "" {
+                runQuery(services, socket, who, msg)
+            } else if workflowSaid(services, socket, who.orgId, who.userId, hasPermission(who, "workflows:write"), msg, workflow) {
+                return
+            } else { _known := kubeSaid(services, socket, who.orgId, msg, kube) }
+        },
+        (_socket: WebSocket) => {
+            closeTerminal(services, terminal)
+            viewerLeft(watching)
+            closeKubeSessions(kube)
+            stopLiveRun(workflow)
+        }
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { sqlExec, openSql } from "std/sql"
+    import { generateKey } from "std/crypto"
+    import { len } from "std/str"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { addMember, addOrganization, addUser } from "./identity"
+
+    func setUp(clock: () => number) ApiServices {
+        services := ApiServices { db: openSql(":memory:", Json {}), production: false, encryptionKey: generateKey(), sessionSecret: "s", adminEmails: [], baseUrl: "https://app.test", hostServices: HostServices {}, nowSec: clock }
+        assert(initCoreSchema(services.db), "schema")
+        _user := addUser(services, "user_1", "one@app.test", "One")
+        _org := addOrganization(services, "org_1", "One", 0)
+        _member := addMember(services, "org_1", "user_1", "owner")
+        return services
+    }
+
+    func person(kind: string, scopes: string[]) Principal {
+        var who = emptyPrincipal()
+        who.kind = kind
+        who.userId = "user_1"
+        who.scopes = scopes
+        return who
+    }
+
+    func answer(services: ApiServices, token: string) string {
+        return match openLiveToken(services, token) {
+            AuthOutcome.Refused(status, _) => "" + status,
+            AuthOutcome.Allowed(who) => who.kind + " " + who.orgId + " " + who.userId,
+        }
+    }
+
+    [test]
+    func a_token_opens_one_connection_and_soon_expires() {
+        var now = 1750000000
+        services := setUp(() => now)
+        token := mintLiveToken(services, "org_1", person("session", []))
+        assertEq(len(token), 64)
+        assertEq(answer(services, token), "session org_1 user_1")
+        assertEq(answer(services, token), "401")
+        late := mintLiveToken(services, "org_1", person("session", []))
+        now = now + 31
+        assertEq(answer(services, late), "401")
+        assertEq(answer(services, ""), "401")
+        assertEq(answer(services, "guess"), "401")
+    }
+
+    [test]
+    func a_token_never_holds_more_than_what_asked_for_it() {
+        services := setUp(() => 1750000000)
+        assertEq(answer(services, mintLiveToken(services, "org_1", person("api_key", ["costs:read"]))), "403")
+        assertEq(answer(services, mintLiveToken(services, "org_1", person("api_key", ["resources:execute"]))), "api_key org_1 user_1")
+        // Somebody who has left since asking.
+        token := mintLiveToken(services, "org_1", person("session", []))
+        _gone := sqlExec(services.db, "DELETE FROM organization_members WHERE user_id = 'user_1'", [])
+        assertEq(answer(services, token), "403")
+    }
+}

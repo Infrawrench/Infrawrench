@@ -1,0 +1,85 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, startsWith } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func extractTag(block: string, tagName: string) string {
+    matches := findMatches("<" + tagName + "[^>]*>([\\s\\S]*?)</" + tagName + ">", "i", block).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    if parts.length < 2 { return "" }
+    inner := trim(parts[1].asText())
+    cdata := findMatches("^<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>$", "", inner).list()
+    if cdata.length > 0 && cdata[0].list().length > 1 {
+        return trim(cdata[0].list()[1].asText())
+    }
+    return inner
+}
+
+func stateOf(rawStatus: string) string {
+    s := toLower(rawStatus)
+    if startsWith(s, "resolved") || startsWith(s, "postmortem") || startsWith(s, "completed") {
+        return "resolved-final"
+    }
+    if startsWith(s, "monitoring") { return "monitoring" }
+    if startsWith(s, "identified") { return "identified" }
+    return "investigating"
+}
+
+export func parseAuth0StatusFeed(body: string) Json {
+    if !testPattern("<feed", "i", body) {
+        return Json { "ok": false, "error": "auth0 status feed: not an Atom document", incidents: [] }
+    }
+    var out: Json[] = []
+    entries := findMatches("<entry[\\s>][\\s\\S]*?</entry>", "i", body).list()
+    for entryMatch in entries {
+        parts := entryMatch.list()
+        if parts.length == 0 { continue }
+        block := parts[0].asText()
+        id := extractTag(block, "id")
+        title := stripStatusHtml(extractTag(block, "title"))
+        if id == "" || title == "" { continue }
+
+        contentHtml := extractTag(block, "content")
+        html := contentHtml != "" ? contentHtml : extractTag(block, "summary")
+        latestMatches := findMatches("<strong>([^<]+)</strong>\\s*-\\s*([\\s\\S]*?)</p>", "i", html).list()
+        var latestStatus = "investigating"
+        var latestBody = ""
+        if latestMatches.length > 0 {
+            lparts := latestMatches[0].list()
+            if lparts.length > 1 && lparts[1].asText() != "" {
+                latestStatus = lparts[1].asText()
+            }
+            if lparts.length > 2 {
+                latestBody = lparts[2].asText()
+            }
+        }
+        state := stateOf(latestStatus)
+        if state == "resolved-final" { continue }
+
+        var link = ""
+        linkMatches := findMatches("<link[^>]*href=\"([^\"]+)\"", "i", block).list()
+        if linkMatches.length > 0 && linkMatches[0].list().length > 1 {
+            link = linkMatches[0].list()[1].asText()
+        }
+        updated := extractTag(block, "updated")
+        impact := testPattern("maintenance", "i", title)
+            ? "maintenance"
+            : (testPattern("outage|disruption|unavailable", "i", title) ? "major" : "minor")
+
+        var item = Json {
+            externalId: id,
+            title,
+            state,
+            impact,
+            startedAt: updated != "" ? updated : "1970-01-01T00:00:00.000Z",
+            regions: ["us"],
+            services: []
+        }
+        if link != "" { item = item.set("url", jsonValue(link)) }
+        if updated != "" { item = item.set("lastUpdateAt", jsonValue(updated)) }
+        if latestBody != "" { item = item.set("lastUpdateText", jsonValue(stripStatusHtml(latestBody))) }
+        out.push(item)
+    }
+    return Json { "ok": true, incidents: out }
+}

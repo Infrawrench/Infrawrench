@@ -1,0 +1,1903 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, replace, startsWith, stripSuffix, substring, len, indexOf, toLower
+} from "std/str"
+import { floor, round, min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { randomBytesHex } from "std/crypto"
+import { dict, includes, sorted, slice, reversed } from "std/collections"
+import { testPattern } from "std/regex"
+import { compareLabels } from "std/intl"
+import {
+    decodePromptArgs,
+    externalIdOf,
+    pathEncode,
+    withDetailMetricsCapability,
+    withinListCap
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf, SecretHostServices } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepIfAble, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    isUnavailable,
+    tigerGet,
+    tigerPost,
+    tigerPut,
+    tigerPatch,
+    tigerDelete
+} from "./api"
+import {
+    awsRegions,
+    datadogSites,
+    defaultDatabase,
+    defaultRole,
+    exporterTypes,
+    parseSizeId,
+    regions,
+    sizeLabel,
+    sizeOptions,
+    tAllowList,
+    tBackup,
+    tExporter,
+    tPeering,
+    tProject,
+    tReplica,
+    tService,
+    tVpc
+} from "./catalog"
+import {
+    mapAllowList,
+    mapBackup,
+    mapExporter,
+    mapPeering,
+    mapProject,
+    mapReplica,
+    mapService,
+    mapVpc,
+    postgresUri,
+    splitExternalId
+} from "./mappers"
+import {
+    cpuPercentLabel,
+    memoryPercentLabel,
+    metricsWindowMs,
+    ratioSeries,
+    serviceMetrics,
+    toSeries
+} from "./metrics"
+import {
+    enrichAllowListsKey,
+    enrichBackupRegionsKey,
+    enrichExportersKey,
+    enrichVpcsKey,
+    renderTimescaleDetail,
+    renderTimescaleSidebar
+} from "./render"
+
+func cacheMs() number { return 20000 }
+func maxBackupsPerService() number { return 10000 }
+export func passwordSecret() string { return "tsdbadminPassword" }
+
+func noPasswordMessage() string {
+    return "Tiger Cloud does not return a service's password after it is created. Use “Set password” on the service and Infrawrench keeps the new one for the PostgreSQL tab and connection strings."
+}
+
+func csvList(raw: string) string[] {
+    text := trim(raw)
+    if text == "" { return [] }
+    var values: string[] = []
+    if startsWith(text, "[") {
+        parsed := readJson(text)
+        if parsed.kind() == "array" {
+            for item in parsed.list() {
+                t := trim(item.asText())
+                if t != "" { values.push(t) }
+            }
+            if values.length > 0 { return values }
+        }
+    }
+    normalized := replace(text, "\n", ",")
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { values.push(t) }
+    }
+    return values
+}
+
+func boolish(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "boolean" { return val }
+    raw := val.asText()
+    if raw == "" { return jsonValue(null) }
+    return jsonValue(raw == "true" || raw == "1" || raw == "yes")
+}
+
+func hexNibble(ch: string) number {
+    return indexOf("0123456789abcdef", toLower(ch))
+}
+
+export func generatePassword(length: number) string {
+    alphabet := "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    alphaLen := len(alphabet)
+    n := length > 0 ? length : 24
+    hex := randomBytesHex(n)
+    var out = ""
+    var i = 0
+    for i < n && i * 2 + 2 <= len(hex) {
+        hi := hexNibble(substring(hex, i * 2, i * 2 + 1))
+        lo := hexNibble(substring(hex, i * 2 + 1, i * 2 + 2))
+        b := (hi >= 0 ? hi : 0) * 16 + (lo >= 0 ? lo : 0)
+        idx := b % alphaLen
+        out = out + substring(alphabet, idx, idx + 1)
+        i = i + 1
+    }
+    return out
+}
+
+func padEnd(s: string, width: number) string {
+    var out = s
+    for len(out) < width {
+        out = out + " "
+    }
+    return out
+}
+
+func svcPath(projectId: string, serviceId: string) string {
+    return "/projects/" + pathEncode(projectId) + "/services/" + pathEncode(serviceId)
+}
+
+func usesIamRole(form: Json) bool {
+    auth := form.text("awsAuth")
+    return auth == "" || auth == "IAM_ROLE"
+}
+
+func iamRoleCredentials(form: Json) Json {
+    arn := trim(form.text("roleArn"))
+    if arn == "" {
+        return Json { ok: false, error: "Give the IAM role ARN." }
+    }
+    return Json { ok: true, creds: Json { "type": "IAM_ROLE", aws_role_arn: arn } }
+}
+
+func awsCredentials(form: Json) Json {
+    if usesIamRole(form) { return iamRoleCredentials(form) }
+    ak := form.text("accessKey")
+    sk := form.text("secretKey")
+    if ak == "" || sk == "" {
+        return Json { ok: false, error: "Give both halves of the access key." }
+    }
+    return Json {
+        ok: true,
+        creds: Json {
+            "type": "ACCESS_KEY",
+            aws_access_key: trim(ak),
+            aws_secret_key: sk
+        }
+    }
+}
+
+func awsCredentialsUpdate(form: Json) Json {
+    if usesIamRole(form) { return iamRoleCredentials(form) }
+    var creds = Json { "type": "ACCESS_KEY" }
+    if form.text("accessKey") != "" { creds = creds.set("aws_access_key", jsonValue(trim(form.text("accessKey")))) }
+    if form.text("secretKey") != "" { creds = creds.set("aws_secret_key", jsonValue(form.text("secretKey"))) }
+    return Json { ok: true, creds }
+}
+
+func cloudWatchTarget(logGroup: Json, logStream: Json, awsRegion: Json) Json {
+    var target = Json {}
+    if logGroup.present() { target = target.set("log_group_name", jsonValue(logGroup.asText())) }
+    if logStream.present() { target = target.set("log_stream_name", jsonValue(logStream.asText())) }
+    if awsRegion.present() { target = target.set("aws_region", jsonValue(awsRegion.asText())) }
+    return target
+}
+
+export func exporterCreateBody(form: Json) Json {
+    eType := form.text("type")
+    eName := trim(form.text("name"))
+    if eName == "" { return Json { ok: false, error: "Give the exporter a name." } }
+    regionCode := form.text("region")
+    if regionCode == "" { return Json { ok: false, error: "Pick a region." } }
+    include := form.text("includePgMetrics") == "true"
+
+    if eType == "DATADOG_METRICS" {
+        if form.text("datadogApiKey") == "" {
+            return Json { ok: false, error: "Give a Datadog API key." }
+        }
+        site := form.text("datadogSite") != "" ? form.text("datadogSite") : "datadoghq.com"
+        return Json {
+            ok: true,
+            body: Json {
+                name: eName,
+                "type": eType,
+                region_code: regionCode,
+                config: Json {
+                    api_key: form.text("datadogApiKey"),
+                    site,
+                    include_pg_metrics: include
+                }
+            }
+        }
+    }
+    if eType == "PROMETHEUS_METRICS" {
+        if form.text("promUser") == "" || form.text("promPassword") == "" {
+            return Json { ok: false, error: "Give a scrape username and password." }
+        }
+        return Json {
+            ok: true,
+            body: Json {
+                name: eName,
+                "type": eType,
+                region_code: regionCode,
+                config: Json {
+                    username: form.text("promUser"),
+                    password: form.text("promPassword"),
+                    include_pg_metrics: include
+                }
+            }
+        }
+    }
+    if eType == "AZURE_MONITOR_METRICS" {
+        if form.text("azureConnectionString") == "" {
+            return Json { ok: false, error: "Give the Azure Monitor connection string." }
+        }
+        return Json {
+            ok: true,
+            body: Json {
+                name: eName,
+                "type": eType,
+                region_code: regionCode,
+                config: Json {
+                    connection_string: form.text("azureConnectionString"),
+                    include_pg_metrics: include
+                }
+            }
+        }
+    }
+    if eType == "CLOUDWATCH_METRICS" || eType == "CLOUDWATCH_LOGS" {
+        credsRes := awsCredentials(form)
+        if !credsRes.flag("ok") { return credsRes }
+        var cfg = cloudWatchTarget(form.get("logGroup"), form.get("logStream"), form.get("awsRegion"))
+        cfg = cfg.set("credentials", credsRes.get("creds"))
+        if eType == "CLOUDWATCH_METRICS" {
+            if form.get("namespace").present() {
+                cfg = cfg.set("namespace", jsonValue(form.text("namespace")))
+            }
+            cfg = cfg.set("include_pg_metrics", jsonValue(include))
+        }
+        return Json {
+            ok: true,
+            body: Json {
+                name: eName,
+                "type": eType,
+                region_code: regionCode,
+                config: cfg
+            }
+        }
+    }
+    return Json { ok: false, error: "Pick a destination." }
+}
+
+export func exporterUpdateFrom(current: Json, form: Json, includePgMetrics: Json) Json {
+    c := current.get("config").kind() == "object" ? current.get("config") : Json {}
+    include := includePgMetrics.kind() == "boolean" ? includePgMetrics.asBool() : c.flag("include_pg_metrics")
+    eType := current.text("type")
+
+    if eType == "DATADOG_METRICS" {
+        var cfg = Json {
+            site: c.text("site") != "" ? c.text("site") : "datadoghq.com",
+            include_pg_metrics: include
+        }
+        if form.text("apiKey") != "" { cfg = cfg.set("api_key", jsonValue(form.text("apiKey"))) }
+        return Json { ok: true, body: Json { "type": eType, config: cfg } }
+    }
+    if eType == "PROMETHEUS_METRICS" {
+        var cfg = Json {
+            username: c.text("username"),
+            include_pg_metrics: include
+        }
+        if form.text("password") != "" { cfg = cfg.set("password", jsonValue(form.text("password"))) }
+        return Json { ok: true, body: Json { "type": eType, config: cfg } }
+    }
+    if eType == "AZURE_MONITOR_METRICS" {
+        var cfg = Json { include_pg_metrics: include }
+        if form.text("connectionString") != "" {
+            cfg = cfg.set("connection_string", jsonValue(form.text("connectionString")))
+        }
+        return Json { ok: true, body: Json { "type": eType, config: cfg } }
+    }
+    if eType == "CLOUDWATCH_METRICS" || eType == "CLOUDWATCH_LOGS" {
+        var creds = Json { "type": "ACCESS_KEY" }
+        if form.text("awsAuth") != "" {
+            cRes := awsCredentialsUpdate(form)
+            if !cRes.flag("ok") { return cRes }
+            creds = cRes.get("creds")
+        } else {
+            curCreds := c.get("credentials")
+            if curCreds.kind() == "object" && curCreds.text("type") == "IAM_ROLE" {
+                creds = Json { "type": "IAM_ROLE", aws_role_arn: curCreds.text("aws_role_arn") }
+            }
+        }
+        var cfg = cloudWatchTarget(c.get("log_group_name"), c.get("log_stream_name"), c.get("aws_region"))
+        cfg = cfg.set("credentials", creds)
+        if eType == "CLOUDWATCH_METRICS" {
+            if c.get("namespace").present() { cfg = cfg.set("namespace", c.get("namespace")) }
+            cfg = cfg.set("include_pg_metrics", jsonValue(include))
+        }
+        return Json { ok: true, body: Json { "type": eType, config: cfg } }
+    }
+    return Json { ok: true, body: null }
+}
+
+func exporterCreateFields() Json[] {
+    metricsTypes := ["DATADOG_METRICS", "PROMETHEUS_METRICS", "CLOUDWATCH_METRICS", "AZURE_MONITOR_METRICS"]
+    cwTypes := ["CLOUDWATCH_METRICS", "CLOUDWATCH_LOGS"]
+    return [
+        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "datadog-prod" },
+        Json {
+            key: "type",
+            label: "Destination",
+            kind: "select",
+            required: true,
+            options: exporterTypes(),
+            defaultValue: "DATADOG_METRICS"
+        },
+        Json {
+            key: "region",
+            label: "Region",
+            kind: "region-picker",
+            required: true,
+            regions: regions(),
+            description: "Only services in this region can send to the exporter; it cannot be changed later."
+        },
+        Json {
+            key: "includePgMetrics",
+            label: "Include PostgreSQL metrics",
+            kind: "select",
+            required: false,
+            options: [
+                Json { id: "false", label: "No, operational metrics only" },
+                Json { id: "true", label: "Yes, add per-table and per-index statistics" }
+            ],
+            defaultValue: "false",
+            showWhen: Json { fieldKey: "type", fieldValues: metricsTypes }
+        },
+        Json {
+            key: "datadogApiKey",
+            label: "Datadog API key",
+            kind: "password",
+            required: true,
+            showWhen: Json { fieldKey: "type", fieldValue: "DATADOG_METRICS" }
+        },
+        Json {
+            key: "datadogSite",
+            label: "Datadog site",
+            kind: "select",
+            required: true,
+            options: datadogSites(),
+            defaultValue: "datadoghq.com",
+            showWhen: Json { fieldKey: "type", fieldValue: "DATADOG_METRICS" }
+        },
+        Json {
+            key: "promUser",
+            label: "Scrape username",
+            kind: "text",
+            required: true,
+            showWhen: Json { fieldKey: "type", fieldValue: "PROMETHEUS_METRICS" }
+        },
+        Json {
+            key: "promPassword",
+            label: "Scrape password",
+            kind: "password",
+            required: true,
+            showWhen: Json { fieldKey: "type", fieldValue: "PROMETHEUS_METRICS" }
+        },
+        Json {
+            key: "azureConnectionString",
+            label: "Azure Monitor connection string",
+            kind: "password",
+            required: true,
+            showWhen: Json { fieldKey: "type", fieldValue: "AZURE_MONITOR_METRICS" }
+        },
+        Json {
+            key: "namespace",
+            label: "CloudWatch namespace",
+            kind: "text",
+            required: true,
+            placeholder: "TigerCloud",
+            showWhen: Json { fieldKey: "type", fieldValue: "CLOUDWATCH_METRICS" }
+        },
+        Json {
+            key: "logGroup",
+            label: "Log group (must exist)",
+            kind: "text",
+            required: true,
+            showWhen: Json { fieldKey: "type", fieldValues: cwTypes }
+        },
+        Json {
+            key: "logStream",
+            label: "Log stream",
+            kind: "text",
+            required: true,
+            showWhen: Json { fieldKey: "type", fieldValues: cwTypes }
+        },
+        Json {
+            key: "awsRegion",
+            label: "AWS region of the log group",
+            kind: "region-picker",
+            required: true,
+            regions: awsRegions(),
+            showWhen: Json { fieldKey: "type", fieldValues: cwTypes }
+        },
+        Json {
+            key: "awsAuth",
+            label: "Authenticate with",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "IAM_ROLE", label: "An IAM role Tiger Cloud assumes" },
+                Json { id: "ACCESS_KEY", label: "An access key pair" }
+            ],
+            defaultValue: "IAM_ROLE",
+            showWhen: Json { fieldKey: "type", fieldValues: cwTypes }
+        },
+        Json {
+            key: "roleArn",
+            label: "IAM role ARN",
+            kind: "text",
+            required: true,
+            placeholder: "arn:aws:iam::123456789012:role/tiger-exporter",
+            showWhen: Json {
+                allOf: [
+                    Json { fieldKey: "type", fieldValues: cwTypes },
+                    Json { fieldKey: "awsAuth", fieldValue: "IAM_ROLE" }
+                ]
+            }
+        },
+        Json {
+            key: "accessKey",
+            label: "Access key ID",
+            kind: "text",
+            required: true,
+            showWhen: Json {
+                allOf: [
+                    Json { fieldKey: "type", fieldValues: cwTypes },
+                    Json { fieldKey: "awsAuth", fieldValue: "ACCESS_KEY" }
+                ]
+            }
+        },
+        Json {
+            key: "secretKey",
+            label: "Secret access key",
+            kind: "password",
+            required: true,
+            showWhen: Json {
+                allOf: [
+                    Json { fieldKey: "type", fieldValues: cwTypes },
+                    Json { fieldKey: "awsAuth", fieldValue: "ACCESS_KEY" }
+                ]
+            }
+        }
+    ]
+}
+
+export func createTimescaleClient(creds: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    return createTimescaleClientWithServices(creds, services, resourceTypes, secretsOf(services))
+}
+
+export func createTimescaleClientWithServices(
+    creds: Json,
+    services: HostServices,
+    resourceTypes: Json[],
+    secretsSvc: SecretHostServices
+) PluginClient | null {
+    accessKey := trim(creds.text("accessKey"))
+    secretKey := trim(creds.text("secretKey"))
+    if accessKey == "" || secretKey == "" {
+        return null
+    }
+    ctx := Json { accessKey, secretKey }
+    http := httpOf(services)
+    var cache = dict<Json>()
+
+    invalidateCache := () => {
+        for k in cache.keys() { cache.remove(k) }
+    }
+
+    cacheGet := (key: string) => {
+        if !cache.has(key) { return Json { hit: false } }
+        entry := cache.getOr(key, Json {})
+        if now() - entry.num("at") >= cacheMs() { return Json { hit: false } }
+        return Json { hit: true, value: entry.get("value") }
+    }
+
+    cachePut := (key: string, value: Json) => {
+        cache.put(key, Json { at: now(), value })
+    }
+
+    fetchProjects := () => {
+        cached := cacheGet("projects:all")
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        res := tigerGet(ctx, http, "/projects", Json {})
+        if !res.flag("ok") { return res }
+        items := res.get("body").kind() == "array" ? res.get("body") : jsonValue([])
+        cachePut("projects:all", items)
+        return Json { ok: true, items }
+    }
+
+    fetchServicesOf := (projectId: string) => {
+        ck := "services:" + projectId
+        cached := cacheGet(ck)
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        res := tigerGet(ctx, http, "/projects/" + pathEncode(projectId) + "/services", Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        if res.get("body").kind() == "array" {
+            for s in res.get("body").list() {
+                if s.text("project_id") == "" {
+                    out.push(s.set("project_id", jsonValue(projectId)))
+                } else {
+                    out.push(s)
+                }
+            }
+        }
+        items := jsonValue(out)
+        cachePut(ck, items)
+        return Json { ok: true, items }
+    }
+
+    fetchAllServices := () => {
+        pRes := fetchProjects()
+        if !pRes.flag("ok") { return pRes }
+        var all: Json[] = []
+        for p in pRes.rows("items") {
+            sRes := fetchServicesOf(p.text("id"))
+            if !sRes.flag("ok") { return sRes }
+            for s in sRes.rows("items") { all.push(s) }
+        }
+        return Json { ok: true, items: all }
+    }
+
+    fetchOptionalList := (ck: string, path: string) => {
+        cached := cacheGet(ck)
+        if cached.flag("hit") { return Json { ok: true, items: cached.get("value") } }
+        res := tigerGet(ctx, http, path, Json {})
+        if !res.flag("ok") {
+            if isUnavailable(res.num("status")) {
+                empty := jsonValue([])
+                cachePut(ck, empty)
+                return Json { ok: true, items: empty }
+            }
+            return res
+        }
+        items := res.get("body").kind() == "array" ? res.get("body") : jsonValue([])
+        cachePut(ck, items)
+        return Json { ok: true, items }
+    }
+
+    fetchVpcsOf := (projectId: string) => fetchOptionalList("vpcs:" + projectId, "/projects/" + pathEncode(projectId) + "/vpcs")
+    fetchExportersOf := (projectId: string) => fetchOptionalList("exporters:" + projectId, "/projects/" + pathEncode(projectId) + "/exporters")
+    fetchAllowListsOf := (projectId: string) => fetchOptionalList("allowLists:" + projectId, "/projects/" + pathEncode(projectId) + "/allow-lists")
+
+    fetchRetentionOf := (projectId: string, serviceId: string) => {
+        res := tigerGet(ctx, http, svcPath(projectId, serviceId) + "/backup-retention", Json {})
+        if !res.flag("ok") {
+            if res.num("status") == 401 { return res }
+            return Json { ok: true, has: false, days: 0 }
+        }
+        daysVal := res.get("body").get("retention_days")
+        if daysVal.kind() == "number" {
+            return Json { ok: true, has: true, days: daysVal.asNum() }
+        }
+        return Json { ok: true, has: false, days: 0 }
+    }
+
+    findService := (projectId: string, serviceId: string) => {
+        res := tigerGet(ctx, http, svcPath(projectId, serviceId), Json {})
+        if !res.flag("ok") { return res }
+        svc := res.get("body")
+        fixedSvc := svc.text("project_id") == "" ? svc.set("project_id", jsonValue(projectId)) : svc
+        return Json { ok: true, service: fixedSvc }
+    }
+
+    secretKeyFor := (accountId: string, projectId: string, serviceId: string) => accountId + ":" + tService() + ":" + projectId + "/" + serviceId
+
+    storedPassword := (accountId: string, projectId: string, serviceId: string) => readKept(secretsSvc, secretKeyFor(accountId, projectId, serviceId), passwordSecret())
+
+    storePassword := (accountId: string, projectId: string, serviceId: string, password: string) => keepIfAble(secretsSvc, secretKeyFor(accountId, projectId, serviceId), passwordSecret(), password)
+
+    setPassword := (resourceId: string, accountId: string, requested: string) => {
+        sp := splitExternalId(externalIdOf(resourceId), 2)
+        if !sp.flag("ok") { return sp }
+        parts := sp.rows("parts")
+        projectId := parts[0].asText()
+        serviceId := parts[1].asText()
+        trimmed := trim(requested)
+        password := trimmed != "" ? trimmed : generatePassword(24)
+        if len(password) < 8 {
+            return Json { ok: false, error: "Use at least 8 characters." }
+        }
+        res := tigerPost(ctx, http, svcPath(projectId, serviceId) + "/updatePassword", Json { password })
+        if !res.flag("ok") { return res }
+        kept := storePassword(accountId, projectId, serviceId, password)
+        if !kept.flag("ok") { return kept }
+        return Json {
+            ok: true,
+            result: Json {
+                ok: true,
+                message: canKeep(secretsSvc) ? "Password set. The PostgreSQL tab and connection string outputs use it now." : "Password set, but this host cannot store it; note it down now."
+            }
+        }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == tProject() {
+            pRes := fetchProjects()
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for p in pRes.rows("items") {
+                sRes := fetchServicesOf(p.text("id"))
+                hasCount := sRes.flag("ok")
+                count := hasCount ? sRes.rows("items").length : 0
+                out.push(mapProject(accountId, p, hasCount, count, ""))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tService() {
+            sRes := fetchAllServices()
+            if !sRes.flag("ok") { return sRes }
+            var out: Json[] = []
+            for s in sRes.rows("items") {
+                rRes := fetchRetentionOf(s.text("project_id"), s.text("service_id"))
+                if !rRes.flag("ok") { return rRes }
+                out.push(mapService(accountId, s, rRes.flag("has"), rRes.num("days")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tReplica() {
+            sRes := fetchAllServices()
+            if !sRes.flag("ok") { return sRes }
+            var out: Json[] = []
+            for s in sRes.rows("items") {
+                for r in s.rows("read_replica_sets") {
+                    out.push(mapReplica(accountId, s, r))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tVpc() {
+            pRes := fetchProjects()
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for p in pRes.rows("items") {
+                pid := p.text("id")
+                vRes := fetchVpcsOf(pid)
+                if !vRes.flag("ok") { return vRes }
+                for v in vRes.rows("items") { out.push(mapVpc(accountId, pid, v)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tPeering() {
+            pRes := fetchProjects()
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for p in pRes.rows("items") {
+                pid := p.text("id")
+                vRes := fetchVpcsOf(pid)
+                if !vRes.flag("ok") { return vRes }
+                for v in vRes.rows("items") {
+                    vid := v.text("id")
+                    peerPath := "/projects/" + pathEncode(pid) + "/vpcs/" + pathEncode(vid) + "/peerings"
+                    prRes := tigerGet(ctx, http, peerPath, Json {})
+                    if !prRes.flag("ok") {
+                        if isUnavailable(prRes.num("status")) { continue }
+                        return prRes
+                    }
+                    if prRes.get("body").kind() == "array" {
+                        for peering in prRes.get("body").list() {
+                            out.push(mapPeering(accountId, pid, vid, peering))
+                        }
+                    }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tExporter() {
+            pRes := fetchProjects()
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for p in pRes.rows("items") {
+                pid := p.text("id")
+                eRes := fetchExportersOf(pid)
+                if !eRes.flag("ok") { return eRes }
+                sRes := fetchServicesOf(pid)
+                if !sRes.flag("ok") { return sRes }
+                servicesList := sRes.rows("items")
+                for e in eRes.rows("items") {
+                    eid := e.text("exporter_id")
+                    var attached: string[] = []
+                    for s in servicesList {
+                        if s.text("metric_exporter_id") == eid || s.text("log_exporter_id") == eid {
+                            attached.push(s.text("name") != "" ? s.text("name") : s.text("service_id"))
+                        }
+                    }
+                    out.push(mapExporter(accountId, pid, e, attached))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tAllowList() {
+            pRes := fetchProjects()
+            if !pRes.flag("ok") { return pRes }
+            var out: Json[] = []
+            for p in pRes.rows("items") {
+                pid := p.text("id")
+                aRes := fetchAllowListsOf(pid)
+                if !aRes.flag("ok") { return aRes }
+                for a in aRes.rows("items") { out.push(mapAllowList(accountId, pid, a)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tBackup() {
+            sRes := fetchAllServices()
+            if !sRes.flag("ok") { return sRes }
+            var out: Json[] = []
+            for s in sRes.rows("items") {
+                bPath := svcPath(s.text("project_id"), s.text("service_id")) + "/backups"
+                bRes := tigerGet(ctx, http, bPath, Json {})
+                var backups: Json[] = []
+                if !bRes.flag("ok") {
+                    if !isUnavailable(bRes.num("status")) { return bRes }
+                } else if bRes.get("body").kind() == "array" {
+                    backups = bRes.get("body").list()
+                }
+                capped := withinListCap(backups, maxBackupsPerService(), "Tiger Cloud", bPath)
+                if !capped.flag("ok") { return capped }
+                ordered := sorted(capped.rows("items"), (a: Json, b: Json) => compareLabels(b.text("started_at"), a.text("started_at")))
+                for b in ordered {
+                    out.push(mapBackup(accountId, s, b))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Tiger Cloud plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == tService() {
+            sp := splitExternalId(ext, 2)
+            if !sp.flag("ok") { return sp }
+            parts := sp.rows("parts")
+            pid := parts[0].asText()
+            sid := parts[1].asText()
+            fRes := findService(pid, sid)
+            if !fRes.flag("ok") { return fRes }
+            rRes := fetchRetentionOf(pid, sid)
+            if !rRes.flag("ok") { return rRes }
+            return Json { ok: true, resource: mapService(accountId, fRes.get("service"), rRes.flag("has"), rRes.num("days")) }
+        }
+        listRes := listResourcesInternal(typeId, accountId)
+        if !listRes.flag("ok") { return listRes }
+        for r in listRes.rows("items") {
+            if r.text("externalId") == ext {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Tiger Cloud plugin: " + typeId + " " + ext + " not found" }
+    }
+
+    projectField := (parentResourceId: string) => {
+        if parentResourceId != "" { return Json { ok: true, fields: [] } }
+        pRes := fetchProjects()
+        if !pRes.flag("ok") { return pRes }
+        projs := pRes.rows("items")
+        var opts: Json[] = []
+        for p in projs {
+            pid := p.text("id")
+            opts.push(Json { id: pid, label: p.text("name") != "" ? p.text("name") : pid, description: pid })
+        }
+        var fld = Json {
+            key: "projectId",
+            label: "Project",
+            kind: "select",
+            required: true,
+            options: opts
+        }
+        if projs.length == 1 {
+            fld = fld.set("defaultValue", jsonValue(projs[0].text("id")))
+        }
+        return Json { ok: true, fields: [fld] }
+    }
+
+    projectOf := (fields: Json, parentResourceId: string) => {
+        if parentResourceId != "" {
+            ext := externalIdOf(parentResourceId)
+            return Json { ok: true, projectId: split(ext, "/")[0] }
+        }
+        if fields.text("projectId") != "" {
+            return Json { ok: true, projectId: fields.text("projectId") }
+        }
+        pRes := fetchProjects()
+        if !pRes.flag("ok") { return pRes }
+        projs := pRes.rows("items")
+        if projs.length == 1 {
+            return Json { ok: true, projectId: projs[0].text("id") }
+        }
+        return Json { ok: false, error: "Pick a project." }
+    }
+
+    setAllowList := (projectId: string, base: string, wanted: string) => {
+        alRes := fetchAllowListsOf(projectId)
+        if !alRes.flag("ok") { return alRes }
+        lists := alRes.rows("items")
+
+        detachOthers := () => {
+            for l in lists {
+                lid := l.text("allow_list_id")
+                if lid == wanted { continue }
+                dRes := tigerPost(ctx, http, base + "/detachFromAllowList", Json { allow_list_id: lid })
+                if !dRes.flag("ok") {
+                    st := dRes.num("status")
+                    if st == 401 || st == 0 || st >= 500 { return dRes }
+                }
+            }
+            return Json { ok: true }
+        }
+
+        if wanted == "" {
+            det := detachOthers()
+            if !det.flag("ok") { return det }
+            return Json { ok: true, result: Json { ok: true, message: "IP restriction removed." } }
+        }
+        att := tigerPost(ctx, http, base + "/attachToAllowList", Json { allow_list_id: wanted })
+        if !att.flag("ok") {
+            st := att.num("status")
+            if st != 400 && st != 409 && st != 422 { return att }
+            det := detachOthers()
+            if !det.flag("ok") { return det }
+            att2 := tigerPost(ctx, http, base + "/attachToAllowList", Json { allow_list_id: wanted })
+            if !att2.flag("ok") { return att2 }
+        }
+        return Json { ok: true, result: Json { ok: true, message: "IP allow list attached." } }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("rerollOutput", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 3 ? args[3].asText() : ""
+        if typeId != tService() {
+            return ClientReply.Err("Only a service's password can be reissued.", 0)
+        }
+        res := setPassword(resourceId, accountId, "")
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 ? args[4] : Json {}
+        form := decodePromptArgs(rawArgs)
+        ext := externalIdOf(resourceId)
+        invalidateCache()
+
+        if typeId == tExporter() && command == "rotate-exporter-secret" {
+            sp := splitExternalId(ext, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            path := "/projects/" + pathEncode(parts[0].asText()) + "/exporters/" + pathEncode(parts[1].asText())
+            curRes := tigerGet(ctx, http, path, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            uRes := exporterUpdateFrom(curRes.get("body"), form, jsonValue(null))
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+            if !uRes.get("body").present() {
+                return ClientReply.Err("This exporter has no credential to rotate.", 0)
+            }
+            pRes := tigerPatch(ctx, http, path, uRes.get("body"))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Credentials replaced." })
+        }
+
+        if typeId != tService() {
+            return ClientReply.Err("Tiger Cloud plugin: command \"" + command + "\" is not supported for \"" + typeId + "\"", 0)
+        }
+        sp := splitExternalId(ext, 2)
+        if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+        parts := sp.rows("parts")
+        pid := parts[0].asText()
+        sid := parts[1].asText()
+        base := svcPath(pid, sid)
+
+        if command == "set-password" {
+            res := setPassword(resourceId, accountId, form.text("password"))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("result"))
+        }
+        if command == "fork" {
+            strategy := form.text("strategy") != "" ? form.text("strategy") : "NOW"
+            var body = Json { fork_strategy: strategy }
+            if trim(form.text("name")) != "" { body = body.set("name", jsonValue(trim(form.text("name")))) }
+            if strategy == "PITR" {
+                if form.text("targetTime") == "" {
+                    return ClientReply.Err("Pick the point in time to recover to.", 0)
+                }
+                body = body.set("target_time", jsonValue(form.text("targetTime")))
+            }
+            if form.text("computeSize") != "" {
+                parsed := parseSizeId(form.text("computeSize"))
+                if !parsed.flag("ok") { return ClientReply.Err("Pick a compute size from the list.", 0) }
+                body = body.set("cpu_millis", jsonValue("" + parsed.num("cpuMillis")))
+                body = body.set("memory_gbs", jsonValue("" + parsed.num("memoryGbs")))
+            }
+            if form.text("environment") != "" {
+                body = body.set("environment_tag", jsonValue(form.text("environment")))
+            }
+            fRes := tigerPost(ctx, http, base + "/forkService", body)
+            if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), fRes.num("status")) }
+            fork := fRes.get("body")
+            if fork.text("service_id") != "" {
+                parentKept := storedPassword(accountId, pid, sid)
+                if !parentKept.flag("ok") { return ClientReply.Err(parentKept.text("error"), 0) }
+                parentPw := parentKept.text("value")
+                pw := fork.text("initial_password") != "" ? fork.text("initial_password") : parentPw
+                if pw != "" {
+                    forkProj := fork.text("project_id") != "" ? fork.text("project_id") : pid
+                    kept := storePassword(accountId, forkProj, fork.text("service_id"), pw)
+                    if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                }
+            }
+            msg := replace("Fork " + fork.text("name") + " is being created.", "  ", " ")
+            return ClientReply.Ok(Json { ok: true, message: msg })
+        }
+        if command == "attach-vpc" {
+            if form.text("vpcId") == "" { return ClientReply.Err("Pick a VPC.", 0) }
+            r := tigerPost(ctx, http, base + "/attachToVPC", Json { vpc_id: form.text("vpcId") })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Attach requested; the endpoint moves within a few minutes." })
+        }
+        if command == "attach-exporter" {
+            if form.text("exporterId") == "" { return ClientReply.Err("Pick an exporter.", 0) }
+            r := tigerPost(ctx, http, base + "/attachToExporter", Json { exporter_id: form.text("exporterId") })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Exporter attached." })
+        }
+        if command == "detach-exporter" {
+            if form.text("exporterId") == "" { return ClientReply.Err("Pick an exporter.", 0) }
+            r := tigerPost(ctx, http, base + "/detachFromExporter", Json { exporter_id: form.text("exporterId") })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Exporter detached." })
+        }
+        if command == "set-allow-list" {
+            res := setAllowList(pid, base, form.text("allowListId"))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("result"))
+        }
+        if command == "backup-regions" {
+            addReg := form.text("add")
+            remReg := form.text("remove")
+            if addReg == "" && remReg == "" {
+                return ClientReply.Ok(Json { ok: true, message: "Nothing changed." })
+            }
+            if addReg != "" {
+                r := tigerPost(ctx, http, base + "/backup-regions", Json { region_code: addReg })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            if remReg != "" {
+                r := tigerDelete(ctx, http, base + "/backup-regions/" + pathEncode(remReg))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            return ClientReply.Ok(Json { ok: true, message: "Cross-region backups updated." })
+        }
+        return ClientReply.Err("Tiger Cloud plugin: command \"" + command + "\" is not supported", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            ext := externalIdOf(resourceId)
+
+            if typeId == tExporter() && outputKey == "prometheusEndpoint" {
+                rRes := getResourceInternal(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                return ClientReply.Ok(jsonValue(rRes.get("resource").get("fields").text("prometheusEndpoint")))
+            }
+            if typeId == tReplica() {
+                sp := splitExternalId(ext, 3)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                pid := parts[0].asText()
+                sid := parts[1].asText()
+                rid := parts[2].asText()
+                fRes := findService(pid, sid)
+                if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), fRes.num("status")) }
+                var rep = Json {}
+                for r in fRes.get("service").rows("read_replica_sets") {
+                    if r.text("id") == rid {
+                        rep = r
+                        break
+                    }
+                }
+                ep := rep.get("endpoint")
+                host := ep.kind() == "object" ? ep.text("host") : ""
+                port := ep.kind() == "object" ? ep.text("port") : ""
+                if outputKey == "host" { return ClientReply.Ok(jsonValue(host)) }
+                if outputKey == "port" { return ClientReply.Ok(jsonValue(port)) }
+                if outputKey == "connectionString" {
+                    if host == "" { return ClientReply.Err("This read replica set has no endpoint yet.", 0) }
+                    kept := storedPassword(accountId, pid, sid)
+                    if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                    pw := kept.text("value")
+                    if pw == "" { return ClientReply.Err(noPasswordMessage(), 0) }
+                    return ClientReply.Ok(jsonValue(postgresUri(host, port, defaultRole(), pw, defaultDatabase())))
+                }
+                return ClientReply.Err("Tiger Cloud plugin: unknown output \"" + outputKey + "\"", 0)
+            }
+            if typeId != tService() {
+                return ClientReply.Err("Tiger Cloud plugin: cannot resolve \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+            }
+            sp := splitExternalId(ext, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            pid := parts[0].asText()
+            sid := parts[1].asText()
+            fRes := findService(pid, sid)
+            if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), fRes.num("status")) }
+            svc := fRes.get("service")
+            ep := svc.get("endpoint")
+            host := ep.kind() == "object" ? ep.text("host") : ""
+            port := ep.kind() == "object" ? ep.text("port") : ""
+
+            if outputKey == "host" { return ClientReply.Ok(jsonValue(host)) }
+            if outputKey == "port" { return ClientReply.Ok(jsonValue(port)) }
+            if outputKey == "database" { return ClientReply.Ok(jsonValue(defaultDatabase())) }
+            if outputKey == "username" { return ClientReply.Ok(jsonValue(defaultRole())) }
+            if outputKey == "password" {
+                kept := storedPassword(accountId, pid, sid)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                pw := kept.text("value")
+                if pw == "" { return ClientReply.Err(noPasswordMessage(), 0) }
+                return ClientReply.Ok(jsonValue(pw))
+            }
+            if outputKey == "connectionString" || outputKey == "poolerConnectionString" {
+                pooler := svc.get("connection_pooler")
+                target := outputKey == "poolerConnectionString" ? (pooler.kind() == "object" ? pooler.get("endpoint") : Json {}) : ep
+                tHost := target.kind() == "object" ? target.text("host") : ""
+                tPort := target.kind() == "object" ? target.text("port") : ""
+                if tHost == "" {
+                    msg := outputKey == "poolerConnectionString" ? "The connection pooler is not enabled for this service." : "This service has no endpoint yet."
+                    return ClientReply.Err(msg, 0)
+                }
+                kept := storedPassword(accountId, pid, sid)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                pw := kept.text("value")
+                if pw == "" { return ClientReply.Err(noPasswordMessage(), 0) }
+                return ClientReply.Ok(jsonValue(postgresUri(tHost, tPort, defaultRole(), pw, defaultDatabase())))
+            }
+            return ClientReply.Err("Tiger Cloud plugin: unknown output \"" + outputKey + "\"", 0)
+        },
+
+        enrichDetail: (resource: Json) => {
+            if resource.text("resourceTypeId") != tService() {
+                return ClientReply.Ok(resource)
+            }
+            ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+            sp := splitExternalId(ext, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            pid := parts[0].asText()
+            sid := parts[1].asText()
+
+            var outputs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+
+            vRes := fetchVpcsOf(pid)
+            if vRes.flag("ok") {
+                var vItems: Json[] = []
+                for v in vRes.rows("items") {
+                    vid := v.text("id")
+                    vName := v.text("name") != "" ? v.text("name") : vid
+                    cidr := v.text("cidr") != "" ? v.text("cidr") : "?"
+                    var item = Json { id: vid, label: vName + " (" + cidr + ")" }
+                    if v.text("region_code") != "" { item = item.set("region", jsonValue(v.text("region_code"))) }
+                    vItems.push(item)
+                }
+                outputs = outputs.set(enrichVpcsKey(), jsonValue(jsonValue(vItems).encode()))
+            }
+
+            eRes := tigerGet(ctx, http, "/projects/" + pathEncode(pid) + "/exporters", Json {})
+            if eRes.flag("ok") && eRes.get("body").kind() == "array" {
+                var eItems: Json[] = []
+                for e in eRes.get("body").list() {
+                    eid := e.text("exporter_id")
+                    var item = Json {
+                        id: eid,
+                        label: e.text("name") != "" ? e.text("name") : eid
+                    }
+                    if e.text("region_code") != "" { item = item.set("region", jsonValue(e.text("region_code"))) }
+                    if e.text("type") != "" { item = item.set("type", jsonValue(e.text("type"))) }
+                    eItems.push(item)
+                }
+                outputs = outputs.set(enrichExportersKey(), jsonValue(jsonValue(eItems).encode()))
+            }
+
+            alRes := tigerGet(ctx, http, "/projects/" + pathEncode(pid) + "/allow-lists", Json {})
+            if alRes.flag("ok") && alRes.get("body").kind() == "array" {
+                var alItems: Json[] = []
+                for a in alRes.get("body").list() {
+                    aid := a.text("allow_list_id")
+                    desc := a.text("description") != "" ? a.text("description") : aid
+                    cnt := a.rows("cidr_blocks").length
+                    alItems.push(Json { id: aid, label: desc + " (" + cnt + " ranges)" })
+                }
+                outputs = outputs.set(enrichAllowListsKey(), jsonValue(jsonValue(alItems).encode()))
+            }
+
+            brRes := tigerGet(ctx, http, svcPath(pid, sid) + "/backup-regions", Json {})
+            if brRes.flag("ok") && brRes.get("body").kind() == "array" {
+                var brItems: string[] = []
+                for r in brRes.get("body").list() {
+                    rc := r.text("region_code")
+                    if rc != "" { brItems.push(rc) }
+                }
+                outputs = outputs.set(enrichBackupRegionsKey(), jsonValue(jsonValue(brItems).encode()))
+            }
+
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(withDetailMetricsCapability(
+            renderTimescaleDetail(resource),
+            resourceTypes,
+            resource.text("resourceTypeId"),
+            metricsWindowMs()
+        )),
+
+        renderSidebarItem: (resource: Json) => renderTimescaleSidebar(resource),
+
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentStr := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+
+            if typeId == tService() {
+                pfRes := projectField(parentStr)
+                if !pfRes.flag("ok") { return ClientReply.Err(pfRes.text("error"), pfRes.num("status")) }
+                var fields: Json[] = []
+                for pf in pfRes.rows("fields") { fields.push(pf) }
+                var computeOpts: Json[] = [
+                    Json { id: "shared", label: "Shared CPU / memory", description: "Free and trial plans" }
+                ]
+                for opt in sizeOptions() { computeOpts.push(opt) }
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "metrics-prod" })
+                fields.push(Json {
+                    key: "serviceType",
+                    label: "Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "TIMESCALEDB", label: "TimescaleDB", description: "PostgreSQL with hypertables, compression and continuous aggregates" },
+                        Json { id: "POSTGRES", label: "PostgreSQL", description: "Plain PostgreSQL" }
+                    ],
+                    defaultValue: "TIMESCALEDB"
+                })
+                fields.push(Json {
+                    key: "region",
+                    label: "Region",
+                    kind: "region-picker",
+                    required: false,
+                    regions: regions(),
+                    defaultValue: "us-east-1"
+                })
+                fields.push(Json {
+                    key: "computeSize",
+                    label: "Compute",
+                    kind: "select",
+                    required: true,
+                    options: computeOpts,
+                    defaultValue: "500/2"
+                })
+                fields.push(Json {
+                    key: "haReplicas",
+                    label: "HA replicas",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "0", label: "None" },
+                        Json { id: "1", label: "1 (high availability)" },
+                        Json { id: "2", label: "2 (highest availability)" }
+                    ],
+                    defaultValue: "0"
+                })
+                fields.push(Json {
+                    key: "environment",
+                    label: "Environment",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "DEV", label: "Development" },
+                        Json { id: "PROD", label: "Production" }
+                    ],
+                    defaultValue: "DEV"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == tReplica() {
+                var fields: Json[] = []
+                if parentStr == "" {
+                    sRes := fetchAllServices()
+                    if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                    var svcOpts: Json[] = []
+                    for s in sRes.rows("items") {
+                        svcOpts.push(Json {
+                            id: s.text("project_id") + "/" + s.text("service_id"),
+                            label: s.text("name") != "" ? s.text("name") : s.text("service_id"),
+                            description: s.text("region_code") + " · " + s.text("service_id")
+                        })
+                    }
+                    fields.push(Json {
+                        key: "service",
+                        label: "Primary service",
+                        kind: "select",
+                        required: true,
+                        options: svcOpts
+                    })
+                }
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "reporting" })
+                fields.push(Json {
+                    key: "nodes",
+                    label: "Nodes",
+                    kind: "number",
+                    required: true,
+                    minValue: 1,
+                    maxValue: 10,
+                    stepValue: 1,
+                    defaultValue: "1"
+                })
+                fields.push(Json {
+                    key: "computeSize",
+                    label: "Compute per node",
+                    kind: "select",
+                    required: true,
+                    options: sizeOptions(),
+                    defaultValue: "500/2"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == tVpc() {
+                pfRes := projectField(parentStr)
+                if !pfRes.flag("ok") { return ClientReply.Err(pfRes.text("error"), pfRes.num("status")) }
+                var fields: Json[] = []
+                for pf in pfRes.rows("fields") { fields.push(pf) }
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "prod-vpc" })
+                fields.push(Json {
+                    key: "cidr",
+                    label: "CIDR",
+                    kind: "text",
+                    required: true,
+                    placeholder: "10.0.0.0/24",
+                    description: "A private IPv4 range that does not overlap the AWS VPCs you will peer with."
+                })
+                fields.push(Json {
+                    key: "region",
+                    label: "Region",
+                    kind: "region-picker",
+                    required: true,
+                    regions: awsRegions(),
+                    defaultValue: "us-east-1"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == tPeering() {
+                var fields: Json[] = []
+                if parentStr == "" {
+                    pRes := fetchProjects()
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                    var vpcOpts: Json[] = []
+                    for p in pRes.rows("items") {
+                        pid := p.text("id")
+                        vRes := fetchVpcsOf(pid)
+                        if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+                        for v in vRes.rows("items") {
+                            vid := v.text("id")
+                            vpcOpts.push(Json {
+                                id: pid + "/" + vid,
+                                label: v.text("name") != "" ? v.text("name") : vid,
+                                description: v.text("region_code") + " · " + v.text("cidr")
+                            })
+                        }
+                    }
+                    fields.push(Json {
+                        key: "vpc",
+                        label: "Tiger Cloud VPC",
+                        kind: "select",
+                        required: true,
+                        options: vpcOpts
+                    })
+                }
+                fields.push(Json { key: "peerAccountId", label: "Your AWS account ID", kind: "text", required: true, placeholder: "123456789012" })
+                fields.push(Json { key: "peerVpcId", label: "Your VPC ID", kind: "text", required: true, placeholder: "vpc-0123456789abcdef0" })
+                fields.push(Json { key: "peerRegion", label: "Your VPC's region", kind: "region-picker", required: true, regions: awsRegions() })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == tExporter() {
+                pfRes := projectField(parentStr)
+                if !pfRes.flag("ok") { return ClientReply.Err(pfRes.text("error"), pfRes.num("status")) }
+                var fields: Json[] = []
+                for pf in pfRes.rows("fields") { fields.push(pf) }
+                for ef in exporterCreateFields() { fields.push(ef) }
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == tAllowList() {
+                pfRes := projectField(parentStr)
+                if !pfRes.flag("ok") { return ClientReply.Err(pfRes.text("error"), pfRes.num("status")) }
+                var fields: Json[] = []
+                for pf in pfRes.rows("fields") { fields.push(pf) }
+                fields.push(Json { key: "description", label: "Description", kind: "text", required: true, placeholder: "Office and CI runners" })
+                fields.push(Json {
+                    key: "cidrBlocks",
+                    label: "CIDR blocks",
+                    kind: "string-list",
+                    required: true,
+                    placeholder: "203.0.113.0/24",
+                    description: "Public ranges, each /17 or smaller. Attach the list to a service from the service's page."
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            return ClientReply.Err("Tiger Cloud plugin: creating \"" + typeId + "\" is not supported", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentStr := parentResourceId.present() && parentResourceId.kind() != "null" ? parentResourceId.asText() : ""
+            invalidateCache()
+
+            if typeId == tService() {
+                pRes := projectOf(fields, parentStr)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                projectId := pRes.text("projectId")
+                sName := trim(fields.text("name"))
+                if sName == "" || len(sName) > 128 {
+                    return ClientReply.Err("Name must be 1 to 128 characters.", 0)
+                }
+                var addons: string[] = fields.text("serviceType") == "POSTGRES" ? [] : ["time-series"]
+                var body = Json { name: sName, addons }
+                if fields.text("region") != "" { body = body.set("region_code", jsonValue(fields.text("region"))) }
+                cSize := fields.text("computeSize")
+                if cSize == "shared" {
+                    body = body.set("cpu_millis", jsonValue("shared"))
+                    body = body.set("memory_gbs", jsonValue("shared"))
+                } else if cSize != "" {
+                    parsed := parseSizeId(cSize)
+                    if !parsed.flag("ok") { return ClientReply.Err("Pick a compute size from the list.", 0) }
+                    body = body.set("cpu_millis", jsonValue("" + parsed.num("cpuMillis")))
+                    body = body.set("memory_gbs", jsonValue("" + parsed.num("memoryGbs")))
+                }
+                haStr := fields.text("haReplicas")
+                ha := haStr != "" ? parseNumber(haStr) : 0
+                if finite(ha) && ha > 0 { body = body.set("replica_count", jsonValue(ha)) }
+                if fields.text("environment") != "" { body = body.set("environment_tag", jsonValue(fields.text("environment"))) }
+
+                res := tigerPost(ctx, http, "/projects/" + pathEncode(projectId) + "/services", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                rawSvc := res.get("body")
+                created := rawSvc.text("project_id") == "" ? rawSvc.set("project_id", jsonValue(projectId)) : rawSvc
+                if created.text("initial_password") != "" {
+                    kept := storePassword(accountId, projectId, created.text("service_id"), created.text("initial_password"))
+                    if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                }
+                return ClientReply.Ok(mapService(accountId, created, false, 0))
+            }
+
+            if typeId == tReplica() {
+                svcExt := parentStr != "" ? externalIdOf(parentStr) : fields.text("service")
+                sp := splitExternalId(svcExt, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                projectId := parts[0].asText()
+                serviceId := parts[1].asText()
+                parsed := parseSizeId(fields.text("computeSize"))
+                if !parsed.flag("ok") { return ClientReply.Err("Pick a compute size from the list.", 0) }
+                nodesStr := fields.text("nodes")
+                nodes := nodesStr != "" ? parseNumber(nodesStr) : 1
+                if !finite(nodes) || floor(nodes) != nodes || nodes < 1 {
+                    return ClientReply.Err("Nodes must be a whole number of at least 1.", 0)
+                }
+                rName := trim(fields.text("name"))
+                cRes := tigerPost(ctx, http, svcPath(projectId, serviceId) + "/replicaSets", Json {
+                    name: rName,
+                    nodes,
+                    cpu_millis: parsed.num("cpuMillis"),
+                    memory_gbs: parsed.num("memoryGbs")
+                })
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                fRes := findService(projectId, serviceId)
+                if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), fRes.num("status")) }
+                svc := fRes.get("service")
+                var foundRep = Json { id: "pending", name: fields.text("name"), status: "creating" }
+                for r in svc.rows("read_replica_sets") {
+                    if r.text("name") == rName {
+                        foundRep = r
+                        break
+                    }
+                }
+                return ClientReply.Ok(mapReplica(accountId, svc, foundRep))
+            }
+
+            if typeId == tVpc() {
+                pRes := projectOf(fields, parentStr)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                projectId := pRes.text("projectId")
+                res := tigerPost(ctx, http, "/projects/" + pathEncode(projectId) + "/vpcs", Json {
+                    name: trim(fields.text("name")),
+                    cidr: trim(fields.text("cidr")),
+                    region_code: fields.text("region")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapVpc(accountId, projectId, res.get("body")))
+            }
+
+            if typeId == tPeering() {
+                vpcExt := parentStr != "" ? externalIdOf(parentStr) : fields.text("vpc")
+                sp := splitExternalId(vpcExt, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                projectId := parts[0].asText()
+                vpcId := parts[1].asText()
+                awsAcct := trim(fields.text("peerAccountId"))
+                if !testPattern("^\\d{12}$", "", awsAcct) {
+                    return ClientReply.Err("The AWS account ID is 12 digits.", 0)
+                }
+                res := tigerPost(ctx, http, "/projects/" + pathEncode(projectId) + "/vpcs/" + pathEncode(vpcId) + "/peerings", Json {
+                    peer_account_id: awsAcct,
+                    peer_region_code: fields.text("peerRegion"),
+                    peer_vpc_id: trim(fields.text("peerVpcId"))
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapPeering(accountId, projectId, vpcId, res.get("body")))
+            }
+
+            if typeId == tExporter() {
+                pRes := projectOf(fields, parentStr)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                projectId := pRes.text("projectId")
+                bodyRes := exporterCreateBody(fields)
+                if !bodyRes.flag("ok") { return ClientReply.Err(bodyRes.text("error"), 0) }
+                res := tigerPost(ctx, http, "/projects/" + pathEncode(projectId) + "/exporters", bodyRes.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapExporter(accountId, projectId, res.get("body"), []))
+            }
+
+            if typeId == tAllowList() {
+                pRes := projectOf(fields, parentStr)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                projectId := pRes.text("projectId")
+                blocks := csvList(fields.text("cidrBlocks"))
+                if blocks.length == 0 { return ClientReply.Err("Add at least one CIDR block.", 0) }
+                res := tigerPost(ctx, http, "/projects/" + pathEncode(projectId) + "/allow-lists", Json {
+                    description: trim(fields.text("description")),
+                    cidr_blocks: blocks
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapAllowList(accountId, projectId, res.get("body")))
+            }
+
+            return ClientReply.Err("Tiger Cloud plugin: creating \"" + typeId + "\" is not supported", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            ext := externalIdOf(resourceId)
+            invalidateCache()
+
+            if typeId == tService() {
+                sp := splitExternalId(ext, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                base := svcPath(parts[0].asText(), parts[1].asText())
+                if fields.get("name").exists() && trim(fields.text("name")) != "" {
+                    r := tigerPost(ctx, http, base + "/rename", Json { name: trim(fields.text("name")) })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                if fields.text("environment") != "" {
+                    r := tigerPost(ctx, http, base + "/setEnvironment", Json { environment: fields.text("environment") })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                if fields.text("computeSize") != "" {
+                    parsed := parseSizeId(fields.text("computeSize"))
+                    if !parsed.flag("ok") { return ClientReply.Err("Pick a compute size from the list.", 0) }
+                    r := tigerPost(ctx, http, base + "/resize", Json {
+                        cpu_millis: "" + parsed.num("cpuMillis"),
+                        memory_gbs: "" + parsed.num("memoryGbs")
+                    })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                if fields.get("haReplicas").exists() || fields.get("syncReplicas").exists() {
+                    var haBody = Json {}
+                    if fields.text("haReplicas") != "" {
+                        haBody = haBody.set("replica_count", jsonValue(parseNumber(fields.text("haReplicas"))))
+                    }
+                    if fields.text("syncReplicas") != "" {
+                        haBody = haBody.set("sync_replica_count", jsonValue(parseNumber(fields.text("syncReplicas"))))
+                    }
+                    if haBody.num("sync_replica_count") == 1 && haBody.get("replica_count").kind() == "number" && haBody.num("replica_count") < 2 {
+                        return ClientReply.Err("A synchronous replica needs HA replicas set to 2.", 0)
+                    }
+                    if haBody.keys().length > 0 {
+                        r := tigerPost(ctx, http, base + "/setHA", haBody)
+                        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                    }
+                }
+                pooler := boolish(fields, "poolerEnabled")
+                if pooler.kind() == "boolean" {
+                    pPath := pooler.asBool() ? base + "/enablePooler" : base + "/disablePooler"
+                    r := tigerPost(ctx, http, pPath, jsonValue(null))
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                tiering := boolish(fields, "dataTiering")
+                if tiering.kind() == "boolean" {
+                    if tiering.asBool() {
+                        r := tigerPost(ctx, http, base + "/enableDataTiering", jsonValue(null))
+                        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                    } else {
+                        return ClientReply.Err("Tiered storage cannot be turned off through the API; contact Tiger Data support.", 0)
+                    }
+                }
+                if fields.text("backupRetentionDays") != "" {
+                    days := parseNumber(fields.text("backupRetentionDays"))
+                    if !finite(days) || floor(days) != days || days < 1 {
+                        return ClientReply.Err("Backup retention is a whole number of days, at least 1.", 0)
+                    }
+                    r := tigerPut(ctx, http, base + "/backup-retention", Json {
+                        "type": "TIME",
+                        retention_days: days
+                    })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == tReplica() {
+                sp := splitExternalId(ext, 3)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                base := svcPath(parts[0].asText(), parts[1].asText()) + "/replicaSets/" + pathEncode(parts[2].asText())
+                if fields.text("computeSize") != "" {
+                    parsed := parseSizeId(fields.text("computeSize"))
+                    if !parsed.flag("ok") { return ClientReply.Err("Pick a compute size from the list.", 0) }
+                    r := tigerPost(ctx, http, base + "/resize", Json {
+                        cpu_millis: "" + parsed.num("cpuMillis"),
+                        memory_gbs: "" + parsed.num("memoryGbs")
+                    })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                if fields.text("environment") != "" {
+                    r := tigerPost(ctx, http, base + "/setEnvironment", Json { environment: fields.text("environment") })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+                pooler := boolish(fields, "poolerEnabled")
+                if pooler.kind() == "boolean" {
+                    pPath := pooler.asBool() ? base + "/enablePooler" : base + "/disablePooler"
+                    r := tigerPost(ctx, http, pPath, jsonValue(null))
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == tVpc() {
+                sp := splitExternalId(ext, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                if trim(fields.text("name")) != "" {
+                    r := tigerPost(ctx, http, "/projects/" + pathEncode(parts[0].asText()) + "/vpcs/" + pathEncode(parts[1].asText()) + "/rename", Json {
+                        name: trim(fields.text("name"))
+                    })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == tExporter() {
+                sp := splitExternalId(ext, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                path := "/projects/" + pathEncode(parts[0].asText()) + "/exporters/" + pathEncode(parts[1].asText())
+                curRes := tigerGet(ctx, http, path, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := curRes.get("body")
+                var renamed = Json { "type": current.text("type") }
+                if trim(fields.text("name")) != "" {
+                    renamed = renamed.set("name", jsonValue(trim(fields.text("name"))))
+                }
+                include := boolish(fields, "includePgMetrics")
+                if !include.present() {
+                    r := tigerPatch(ctx, http, path, renamed)
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                } else {
+                    if current.text("type") == "CLOUDWATCH_LOGS" {
+                        return ClientReply.Err("Log exporters have no PostgreSQL metrics setting.", 0)
+                    }
+                    uRes := exporterUpdateFrom(current, Json {}, include)
+                    if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+                    if !uRes.get("body").present() {
+                        return ClientReply.Err("Log exporters have no PostgreSQL metrics setting.", 0)
+                    }
+                    merged := renamed.merge(uRes.get("body"))
+                    r := tigerPatch(ctx, http, path, merged)
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else if typeId == tAllowList() {
+                sp := splitExternalId(ext, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                var body = Json {}
+                if fields.get("description").exists() {
+                    body = body.set("description", jsonValue(trim(fields.text("description"))))
+                }
+                if fields.get("cidrBlocks").exists() {
+                    blocks := csvList(fields.text("cidrBlocks"))
+                    if blocks.length == 0 {
+                        return ClientReply.Err("An IP allow list needs at least one CIDR block; delete it instead.", 0)
+                    }
+                    body = body.set("cidr_blocks", jsonValue(blocks))
+                }
+                if body.keys().length > 0 {
+                    r := tigerPatch(ctx, http, "/projects/" + pathEncode(parts[0].asText()) + "/allow-lists/" + pathEncode(parts[1].asText()), body)
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            } else {
+                return ClientReply.Err("Tiger Cloud plugin: updating \"" + typeId + "\" is not supported", 0)
+            }
+
+            invalidateCache()
+            got := getResourceInternal(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            ext := externalIdOf(resourceId)
+            invalidateCache()
+
+            if typeId == tService() {
+                sp := splitExternalId(ext, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                r := tigerDelete(ctx, http, svcPath(parts[0].asText(), parts[1].asText()))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == tReplica() {
+                sp := splitExternalId(ext, 3)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                r := tigerDelete(ctx, http, svcPath(parts[0].asText(), parts[1].asText()) + "/replicaSets/" + pathEncode(parts[2].asText()))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == tVpc() {
+                sp := splitExternalId(ext, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                r := tigerDelete(ctx, http, "/projects/" + pathEncode(parts[0].asText()) + "/vpcs/" + pathEncode(parts[1].asText()))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == tPeering() {
+                sp := splitExternalId(ext, 3)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                r := tigerDelete(ctx, http, "/projects/" + pathEncode(parts[0].asText()) + "/vpcs/" + pathEncode(parts[1].asText()) + "/peerings/" + pathEncode(parts[2].asText()))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == tExporter() {
+                sp := splitExternalId(ext, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                r := tigerDelete(ctx, http, "/projects/" + pathEncode(parts[0].asText()) + "/exporters/" + pathEncode(parts[1].asText()))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == tAllowList() {
+                sp := splitExternalId(ext, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                r := tigerDelete(ctx, http, "/projects/" + pathEncode(parts[0].asText()) + "/allow-lists/" + pathEncode(parts[1].asText()))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Tiger Cloud plugin: deleting \"" + typeId + "\" is not supported", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+            if typeId != tService() {
+                return ClientReply.Err("Tiger Cloud plugin: unknown action \"" + actionId + "\"", 0)
+            }
+            sp := splitExternalId(ext, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            pid := parts[0].asText()
+            sid := parts[1].asText()
+            base := svcPath(pid, sid)
+            invalidateCache()
+
+            if actionId == "pause" {
+                r := tigerPost(ctx, http, base + "/stop", jsonValue(null))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "resume" {
+                r := tigerPost(ctx, http, base + "/start", jsonValue(null))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "enable-tiering" {
+                r := tigerPost(ctx, http, base + "/enableDataTiering", jsonValue(null))
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "detach-vpc" {
+                fRes := findService(pid, sid)
+                if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), fRes.num("status")) }
+                svc := fRes.get("service")
+                vpcObj := svc.get("vpc_endpoint").kind() == "object" ? svc.get("vpc_endpoint") : svc.get("vpcEndpoint")
+                vpcId := vpcObj.kind() == "object" ? vpcObj.text("vpc_id") : ""
+                if vpcId == "" { return ClientReply.Err("This service is not attached to a VPC.", 0) }
+                r := tigerPost(ctx, http, base + "/detachFromVPC", Json { vpc_id: vpcId })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Tiger Cloud plugin: unknown action \"" + actionId + "\"", 0)
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRangeArg := opts.get("timeRange").kind() == "object"
+                ? opts.get("timeRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            if typeId != tService() { return ClientReply.Ok(jsonValue([])) }
+            sp := splitExternalId(externalIdOf(resourceId), 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            base := svcPath(parts[0].asText(), parts[1].asText())
+            endMs := timeRangeArg.get("endMs").kind() == "number" ? timeRangeArg.num("endMs") : now()
+            startMs := timeRangeArg.get("startMs").kind() == "number" ? timeRangeArg.num("startMs") : endMs - metricsWindowMs()
+            fromIso := isoFromMillis(startMs)
+            toIso := isoFromMillis(endMs)
+
+            var byName = dict<Json>()
+            var nonEmpty: Json[] = []
+            for pick in serviceMetrics() {
+                mName := pick.text("name")
+                res := tigerPost(ctx, http, base + "/metrics/series", Json {
+                    metric_name: mName,
+                    "from": fromIso,
+                    to: toIso
+                })
+                if !res.flag("ok") {
+                    if res.num("status") == 401 { return ClientReply.Err(res.text("error"), 401) }
+                    continue
+                }
+                raw := res.get("body").kind() == "array" ? res.get("body").list() : []
+                seriesList := toSeries(pick, raw)
+                if seriesList.length > 0 {
+                    byName.put(mName, seriesList[0])
+                }
+                for s in seriesList {
+                    if s.rows("points").length > 0 { nonEmpty.push(s) }
+                }
+            }
+
+            cpuRatio := ratioSeries(
+                cpuPercentLabel(),
+                byName.getOr("timescale_cloud_system_cpu_usage_millicores", jsonValue(null)),
+                byName.getOr("timescale_cloud_system_cpu_total_millicores", jsonValue(null))
+            )
+            memRatio := ratioSeries(
+                memoryPercentLabel(),
+                byName.getOr("timescale_cloud_system_memory_usage_bytes", jsonValue(null)),
+                byName.getOr("timescale_cloud_system_memory_total_bytes", jsonValue(null))
+            )
+            var out: Json[] = []
+            if cpuRatio.kind() == "object" { out.push(cpuRatio) }
+            if memRatio.kind() == "object" { out.push(memRatio) }
+            for s in nonEmpty { out.push(s) }
+            return ClientReply.Ok(jsonValue(out))
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+            st := f.text("status")
+            variant := (st == "READY" || st == "active") ? "status-healthy" : (st == "PAUSED" ? "status-degraded" : "default")
+            if typeId == tService() {
+                computeStr := f.get("cpuMillis").present() ? sizeLabel(f.num("cpuMillis"), f.num("memoryGb")) : "Shared"
+                storageStr := f.get("storageUsedMb").present() ? "" + (round((f.num("storageUsedMb") / 1024) * 10) / 10) + " GB" : ""
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: st, variant },
+                    Json { label: "Compute", value: computeStr },
+                    Json { label: "Storage", value: storageStr },
+                    Json { label: "Region", value: f.text("region") }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([Json { label: "Status", value: st, variant }]))
+        },
+
+        getLogs: (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+            containers := ["All", "Warnings and errors"]
+            reqContainer := params.text("container")
+            active := includes(containers, reqContainer) ? reqContainer : "All"
+            if typeId != tService() {
+                return ClientReply.Ok(Json { text: "", containers, activeContainer: active })
+            }
+            sp := splitExternalId(externalIdOf(resourceId), 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            base := svcPath(parts[0].asText(), parts[1].asText())
+            rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+            tail := min(max(rawTail, 1), 2000)
+
+            var lines: string[] = []
+            var cursor = ""
+            var page = 0
+            for page < 5 && lines.length < tail {
+                var q = Json {}
+                if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+                if active != "All" {
+                    q = q.set("severities", jsonValue(["WARNING", "ERROR", "FATAL", "PANIC"]))
+                }
+                res := tigerGet(ctx, http, base + "/logs", q)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                body := res.get("body")
+                entries := body.rows("entries")
+                var pageCount = 0
+                if entries.length > 0 {
+                    for e in entries {
+                        tStr := stripSuffix(replace(e.text("timestamp"), "T", " "), "Z")
+                        sev := padEnd(e.text("severity"), 7)
+                        lines.push(tStr + "  " + sev + "  " + e.text("message"))
+                        pageCount = pageCount + 1
+                    }
+                } else {
+                    for l in body.rows("logs") {
+                        lines.push(l.asText())
+                        pageCount = pageCount + 1
+                    }
+                }
+                cursor = body.text("last_cursor")
+                if cursor == "" || pageCount == 0 { break }
+                page = page + 1
+            }
+
+            clipped := lines.length > tail ? slice(lines, 0, tail) : lines
+            ordered := reversed(clipped)
+            var outText = ""
+            for l in ordered {
+                outText = outText + l + "\n"
+            }
+            return ClientReply.Ok(Json {
+                text: outText != "" ? outText : "No log lines in the retention window.\n",
+                containers,
+                activeContainer: active
+            })
+        },
+
+        capabilities
+    }
+}

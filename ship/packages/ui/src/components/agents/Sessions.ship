@@ -1,0 +1,104 @@
+import { jsonField, jsonStrings } from "std/json"
+import { splitOrEmpty } from "std/str"
+import { openExternalUrl } from "std/app"
+import { indexed } from "../services/form"
+
+func Description(row: string, act: (kind: string, row: string) => void) {
+    status := jsonField(row,"status")
+    kind := jsonField(row,"surface")
+    policy := jsonField(row,"policy")
+    org := jsonField(row,"organization")
+    return (
+        <div class="flex flex-col min-w-0 flex-1 gap-1 text-xs text-on-surface-muted select-text">
+            <div class="flex gap-2 items-center">
+                {status == "failed" ? (
+                    <span class="text-danger" role="img" ariaLabel={jsonField(row,"reason")} title={jsonField(row,"reason")}><icon name="circle-alert" class="size-3.5" /></span>
+                ) : null}
+                <span class="font-medium text-sm text-on-surface truncate">{jsonField(row,"name")}</span>
+                <span class="shrink-0">{jsonField(row,"label")}</span>
+            </div>
+            {kind == "nibblets" ? (
+                <div class="flex flex-col gap-1">
+                    <span>Nibblets server · agents and their apps managed in Nibblets</span>
+                    <div class="flex flex-wrap gap-3">
+                        {jsonField(row,"linked") == "true" ? (
+                            <button class="text-accent underline" title="See this link and its agents in Settings → Agent Credentials" onClick={() => { act("settings",row) }}>Linked to this organization</button>
+                        ) : (<span>Not linked to this organization</span>)}
+                        {status == "up" ? (
+                            <button class="text-accent underline" title="Works once Authorize server has linked it to Nibblets Connect" onClick={() => { openExternalUrl("https://app.nibblets.dev") }}>Open Nibblets</button>
+                        ) : null}
+                    </div>
+                </div>
+            ) : kind == "t3-code" ? (
+                <span>{"T3 Code server driving " + jsonField(row,"tool") + " · projects managed in T3 Code"}</span>
+            ) : (
+                <div class="flex flex-col gap-1">
+                    <span class="truncate">{jsonField(row,"repo")}</span>
+                    <span class="font-mono text-on-surface-tertiary">{jsonField(row,"branch")}</span>
+                </div>
+            )}
+            {kind == "t3-code" && org != "" ? (<span>{"Managed by " + org}</span>) : null}
+            {policy != "" ? (
+                <span class="text-warning">{policy == "pending" ? "Policy installed. T3 Code applies it when it next restarts." : policy == "outdated" ? "This server does not have the current T3 Code policy." : "This server still has the removed T3 Code policy."}</span>
+            ) : null}
+            {kind == "t3-code" && jsonField(row,"access") == "tailscale" ? (<span>Reached over Tailscale</span>) : null}
+            {jsonStrings(jsonField(row,"installs")).map((line) => (
+                <span class="font-mono text-on-surface-tertiary">{line}</span>
+            ))}
+            <span class="text-on-surface-tertiary truncate">{jsonField(row,"location")}</span>
+        </div>
+    )
+}
+
+func Session(row: string, last: bool, opening: string, applying: string, deleting: string, act: (kind: string, row: string) => void) {
+    id := jsonField(row,"id")
+    kind := jsonField(row,"surface")
+    retry := jsonField(row,"retry") == "true"
+    policy := jsonField(row,"policy")
+    logs := jsonField(row,"logs")
+    lines := splitOrEmpty(logs,"\n").length
+    button := "px-2 py-1 rounded border border-border text-xs disabled:opacity-50"
+    title := kind == "nibblets" ? "Sign in to agents and link Nibblets Connect over SSH" : kind == "t3-code" ? "Run the T3 Connect and provider sign-in steps over SSH" : ""
+    return (
+        <div class={"flex flex-col p-3 gap-2 shrink-0 bg-surface-overlay " + (last ? "" : "border-b border-border")}>
+            <div class="flex items-start justify-between gap-3">
+                <Description row={row} act={act} />
+                <div class="flex gap-2 flex-wrap">
+                    {jsonField(row,"status") == "up" || retry ? (
+                        <button disabled={opening != "" || jsonField(row,"resourceId") == ""} ariaBusy={opening == id}
+                            onClick={() => { act("open",row) }} title={retry ? "" : title} class={button}>
+                            {opening == id ? (retry ? "Retrying..." : "Opening...") : retry ? "Retry setup" : kind == "terminal" ? "Open" : "Authorize server"}
+                        </button>
+                    ) : null}
+                    {policy != "" ? (
+                        <button disabled={applying != ""} ariaBusy={applying == id || applying == "*"}
+                            title="Restarts T3 Code on this server, interrupting running agent turns." onClick={() => { act("apply",row) }} class={button}>
+                            {applying == id ? "Applying..." : policy == "pending" ? "Restart T3 Code" : "Apply and restart"}
+                        </button>
+                    ) : null}
+                    {jsonField(row,"reconcile") == "true" ? (
+                        <button class={button} onClick={() => { act("reconcile",row) }}>Reconcile</button>
+                    ) : null}
+                    <button class="px-2 py-1 rounded border border-red-500/40 text-xs text-danger hover:bg-red-500/10 disabled:opacity-50"
+                        onClick={() => { act("delete",row) }} disabled={deleting != ""} ariaBusy={deleting == id}>{deleting == id ? "Deleting..." : "Delete"}</button>
+                </div>
+            </div>
+            {logs != "" ? (
+                <div class="flex flex-col overflow-auto rounded bg-surface px-2 py-1 shrink-0" pixelHeight={lines > 5 ? 96 : lines * 16.5 + 8}>
+                    <pre class="font-mono select-text text-[11px] leading-[16.5px] text-on-surface-muted shrink-0 whitespace-pre">{logs}</pre>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func Sessions(rows: string[], opening: string, applying: string, deleting: string, act: (kind: string, row: string) => void) {
+    return (
+        <div class="flex flex-col shrink-0 border border-border rounded-lg overflow-hidden">
+            {rows.length == 0 ? (<span class="p-4 text-xs text-on-surface-muted">No agent VMs yet.</span>) : null}
+            {indexed(rows).map((item) => (
+                <Session row={item.data} last={item.index + 1 == rows.length} opening={opening} applying={applying} deleting={deleting} act={act} />
+            ))}
+        </div>
+    )
+}

@@ -1,0 +1,138 @@
+import { jsonField, jsonSubArray, jsonArrayItems } from "std/json"
+import { parseNumber } from "std/math"
+import { toggleChoice, hasChoice, indexed } from "../services/form"
+import { GraphPlot } from "../dashboard/GraphPlot"
+
+export func CategoryChoices(options: string[], selection: string, editor: bool, change: (value: string) => void) {
+    values := jsonArrayItems(selection)
+    return (
+        <div class="flex flex-wrap items-center gap-2" role="group" ariaLabel={editor ? "Cost categories" : "Cost categories shown"}>
+            {!editor ? (<span class="text-xs text-on-surface-faint">Categories:</span>) : null}
+            {options.map((category) => (
+                <div class={"flex items-center rounded-md border border-border px-2 text-xs text-on-surface " + (editor ? "gap-1.5 py-1" : "gap-1 py-0.5")}>
+                    <input type="checkbox" class="size-[13px]" ariaLabel={jsonField(category,"label")} id={(editor ? "eff-edit-" : "eff-show-") + jsonField(category,"id")}
+                        checked={hasChoice(values,jsonField(category,"id"))} onChange={(checked: bool) => { change(toggleChoice(values,jsonField(category,"id"))) }} />
+                    <button tabIndex={-1} onClick={() => { change(toggleChoice(values,jsonField(category,"id"))) }}>{jsonField(category,"label")}</button>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+func Breakdown(rows: string[]) {
+    return (
+        <div class="flex flex-col gap-2">
+            <span class="text-xs font-medium text-on-surface-secondary">By cost category</span>
+            <div class="flex flex-col gap-1.5">
+                {rows.map((row) => (
+                    <div class="flex items-center gap-3 text-xs tabular-nums text-on-surface">
+                        <span class="w-40 whitespace-normal">{jsonField(row,"label")}</span>
+                        <div class="flex-1 h-2.5 rounded-sm bg-surface-sunken">
+                            <div class="flex h-full overflow-hidden rounded-sm" percentWidth={parseNumber(jsonField(row,"width"))}>
+                                {jsonSubArray(row,"parts").map((part) => (
+                                    <div class="h-full" percentWidth={parseNumber(jsonField(part,"width"))} backgroundColor={jsonField(part,"color")} title={jsonField(part,"label")} />
+                                ))}
+                            </div>
+                        </div>
+                        <span class="w-24 text-right">{jsonField(row,"total")}</span>
+                        <span class="w-16 text-right text-on-surface-secondary">{jsonField(row,"efficiency")}</span>
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+func NumberCells(line: string, header: bool) {
+    cell := "px-3 text-right tabular-nums whitespace-nowrap"
+    return (
+        <div class="flex flex-1 items-center min-w-0">
+            <span role="cell" percentWidth={12} class={cell}>{header ? "Total" : jsonField(line,"total")}</span>
+            <span role="cell" percentWidth={12} class={cell}>{header ? "Used" : jsonField(line,"used")}</span>
+            <span role="cell" percentWidth={22} class={cell}>{header ? "Requested, unused" : jsonField(line,"unused")}</span>
+            <span role="cell" percentWidth={16} class={cell}>{header ? "Unmeasured" : jsonField(line,"unmeasured")}</span>
+            <span role="cell" percentWidth={12} class={cell}>{header ? "Idle" : jsonField(line,"idle")}</span>
+            <span role="cell" percentWidth={13} class={cell}>{header ? "Overhead" : jsonField(line,"overhead")}</span>
+            <span role="cell" percentWidth={13} class={cell + " font-medium"}>{header ? "Efficiency" : jsonField(line,"efficiency")}</span>
+        </div>
+    )
+}
+
+func GroupLine(line: string, expanded: bool, toggle: () => void) {
+    return (
+        <div class="flex flex-col">
+            <div class="flex items-center py-1.5" role="row">
+                <button class={"w-40 px-3 text-left hover:underline whitespace-normal " + (jsonField(line,"kind") == "group" ? "" : "italic text-on-surface-secondary")}
+                    ariaExpanded={expanded} onClick={toggle}>{jsonField(line,"label")}</button>
+                <NumberCells line={line} header={false} />
+            </div>
+            {expanded ? (
+                <div class="flex flex-col">
+                    {jsonSubArray(line,"children").map((child) => (
+                        <div role="row" class="flex items-center border-t border-border py-1.5 bg-surface-sunken/40 text-on-surface-secondary">
+                            <span role="rowheader" class="w-40 pl-8 pr-3 whitespace-normal">{jsonField(child,"label")}</span>
+                            <NumberCells line={child} header={false} />
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func UsageRows(view: string, scope: string) {
+    var owner = ""
+    var expanded = "[]"
+    if owner != scope { owner = scope; expanded = "[]" }
+    values := jsonArrayItems(expanded)
+    return (
+        <div class="overflow-x-auto rounded-lg border border-border text-xs text-on-surface" role="table">
+            <div class="flex flex-col shrink-0" pixelMinWidth={parseNumber(jsonField(view,"minimum"))}>
+                <div role="row" class="flex items-center py-2 font-medium bg-surface-sunken text-on-surface-secondary">
+                    <span role="columnheader" class="w-40 px-3 whitespace-normal">{jsonField(view,"group")}</span>
+                    <NumberCells line="" header={true} />
+                </div>
+                {indexed(jsonSubArray(view,"rows")).map((line) => (
+                    <div class={line.index > 0 ? "border-t border-border" : ""}>
+                        <GroupLine line={line.data} expanded={hasChoice(values,jsonField(line.data,"key"))}
+                            toggle={() => { expanded = toggleChoice(values,jsonField(line.data,"key")) }} />
+                    </div>
+                ))}
+                <div role="row" class="flex items-center border-t border-border bg-surface-sunken py-1.5 font-medium">
+                    <span role="rowheader" class="w-40 px-3">Total</span>
+                    <NumberCells line={jsonField(view,"total")} header={false} />
+                </div>
+            </div>
+        </div>
+    )
+}
+
+export func UsageResults(scope: string, view: string) {
+    return (
+        <div class="flex flex-col gap-5">
+            <div class="flex gap-3 items-stretch">
+                {jsonSubArray(view,"tiles").map((tile) => (
+                    <div class="flex flex-col flex-1 min-w-0 rounded-lg border border-border px-3 py-2">
+                        <span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(tile,"label")}</span>
+                        <span class="text-base font-semibold text-on-surface tabular-nums whitespace-normal">{jsonField(tile,"value")}</span>
+                        {jsonField(tile,"hint") != "" ? (<span class="text-[11px] text-on-surface-faint whitespace-normal">{jsonField(tile,"hint")}</span>) : null}
+                    </div>
+                ))}
+            </div>
+            <div class="flex flex-col gap-2">
+                <span class="text-xs font-medium text-on-surface-secondary">Cost by usage, with efficiency</span>
+                <div class="flex flex-col shrink-0 h-64 w-full"><GraphPlot result={jsonField(view,"chart")} title="Cost by usage, with efficiency" /></div>
+                <div class="flex flex-wrap gap-3 text-xs text-on-surface-secondary">
+                    {jsonSubArray(view,"usage").map((series) => (
+                        <div class="flex items-center gap-1">
+                            <div class="size-2.5 rounded-sm" backgroundColor={jsonField(series,"color")} />
+                            <span>{jsonField(series,"label")}</span>
+                        </div>
+                    ))}
+                </div>
+            </div>
+            {jsonSubArray(view,"breakdown").length > 0 ? (<Breakdown rows={jsonSubArray(view,"breakdown")} />) : null}
+            <UsageRows view={view} scope={scope} />
+        </div>
+    )
+}

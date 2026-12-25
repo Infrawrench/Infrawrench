@@ -1,0 +1,185 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { concat, includes } from "std/collections"
+import { orgRequest } from "../organization"
+import { changeFinding, display, preferences, finishedAction } from "./model"
+import { Filters, SeverityCards } from "./Filters"
+import { Findings, Accepted } from "./Table"
+import { Sources } from "./Sources"
+
+func Results(view: string, filter: string, message: string, pending: string[], expanded: string, editing: string,
+    everywhere: bool, reason: string, accepted: bool, more: () => void, toggle: () => void,
+    open: (row: string) => void, service: (id: string) => void, change: (filter: string) => void,
+    expand: (key: string) => void, edit: (key: string) => void, scope: (all: bool) => void,
+    replace: (text: string) => void, submit: (row: string, restore: bool) => void) {
+    dismissed := jsonSubArray(view,"accepted")
+    return (
+        <div class="flex flex-col shrink-0">
+            <SeverityCards view={view} filter={filter} change={change} />
+            {message != "" ? (<p role="alert" class="mb-4 text-xs text-danger whitespace-normal">{message}</p>) : null}
+            {jsonField(view,"empty") == "true" ? (
+                <div>
+                    {jsonSubArray(view,"sources").length > 0 ? (
+                        <p class="mb-6 text-sm text-on-surface-faint whitespace-normal">{dismissed.length > 0 ? "No open findings. Everything reported was dismissed as an accepted risk; see the list below." : "No open findings from the connected scanners."}</p>
+                    ) : null}
+                </div>
+            ) : (
+                <div class="flex flex-col shrink-0">
+                    <Filters view={view} filter={filter} change={change} />
+                    {jsonSubArray(view,"rows").length == 0 ? (
+                        <p class="mb-6 text-sm text-on-surface-faint">No findings match these filters.</p>
+                    ) : (
+                        <Findings view={view} expanded={expanded} editing={editing} pending={pending} everywhere={everywhere} reason={reason}
+                            more={more} open={open} service={service} expand={expand} edit={edit} scope={scope} replace={replace} submit={submit} />
+                    )}
+                </div>
+            )}
+            {dismissed.length > 0 ? (<Accepted rows={dismissed} expanded={accepted} pending={pending} toggle={toggle} submit={submit} />) : null}
+        </div>
+    )
+}
+
+export func VulnerabilitiesPanel(org: string, token: string, workspace: number, revision: number,
+    open: (row: string) => void, service: (id: string) => void, posture: () => void) {
+    var scope = ""
+    var requested = ""
+    var data = ""
+    var view = ""
+    var issue = ""
+    var refresh = 0
+    var settings = ""
+    var saving = false
+    var saveIssue = ""
+    var pending: string[] = []
+    var actionIssue = ""
+    var filter = "{\"running\":\"all\"}"
+    var limit = 200
+    var selected = ""
+    var sequence = 0
+    var generation = 0
+    var editing = ""
+    var expanded = ""
+    var everywhere = false
+    var reason = ""
+    var accepted = false
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        data = ""
+        view = ""
+        settings = ""
+        saving = false
+        saveIssue = ""
+        pending = []
+        actionIssue = ""
+        editing = ""
+        expanded = ""
+        everywhere = false
+        reason = ""
+        accepted = false
+        filter = "{\"running\":\"all\"}"
+        limit = 200
+        if org != "" {
+            spawn (() => {
+                value := preferences(org,token,"")
+                if scope == context && jsonField(value,"error") == "" { settings = value }
+            })()
+        }
+    }
+    if org == "" {
+        return (
+            <div class="flex-1 min-h-0 overflow-y-auto p-6 flex flex-col">
+                <h1 class="text-xl font-semibold mb-1">Vulnerabilities</h1>
+                <p class="text-sm text-on-surface-muted whitespace-normal">{"Vulnerability findings are a cloud feature: the cloud poller collects them from each provider's scanner, and a local workspace has no poller. Sign in to an organization to see what is running with a known vulnerability."}</p>
+            </div>
+        )
+    }
+    key := context + "/" + revision + "/" + refresh
+    if requested != key {
+        requested = key
+        issue = ""
+        spawn (() => {
+            reply := orgRequest(org,token,"GET","/vulnerabilities","")
+            if scope != context || requested != key { return }
+            issue = jsonField(reply,"error")
+            if issue == "" { data = reply; generation = generation + 1 }
+        })()
+    }
+    query := "" + generation + "/" + limit + "/" + filter
+    if data != "" && selected != query {
+        selected = query
+        sequence = sequence + 1
+        ticket := sequence
+        spawn (() => {
+            result := display(data,filter,limit)
+            if scope != context || sequence != ticket { return }
+            if jsonField(result,"error") == "" { view = result } else { issue = jsonField(result,"error") }
+        })()
+    }
+    return (
+        <div class="flex-1 min-h-0 min-w-0 overflow-y-auto p-6 flex flex-col">
+            <div class="mb-1 flex flex-wrap items-baseline justify-between gap-3 shrink-0">
+                <h1 class="text-xl font-semibold">Vulnerabilities</h1>
+                <button class="underline text-xs text-on-surface-tertiary hover:text-on-surface-secondary" onClick={posture}>Configuration checks are in Posture</button>
+            </div>
+            <p class="mb-6 text-sm text-on-surface-muted whitespace-normal">{"What your providers' own scanners found, joined to the resources running the affected image. Nothing here scans; it reads the last collection."}</p>
+            {issue != "" && view == "" ? (
+                <div role="alert" class="flex items-center gap-1 text-sm text-danger">
+                    <span>{"Couldn't load the vulnerabilities: " + issue}</span>
+                    <button class="underline" onClick={() => { refresh = refresh + 1 }}>Retry</button>
+                </div>
+            ) : view == "" ? (
+                <p role="status" class="text-sm text-on-surface-faint">Loading vulnerabilities…</p>
+            ) : (
+                <div class="flex flex-col shrink-0">
+                    {issue != "" ? (<p role="alert" class="mb-4 text-xs text-danger whitespace-normal">{"Couldn't refresh; showing the last loaded findings. " + issue}</p>) : null}
+                    <Results view={view} filter={filter} message={actionIssue} pending={pending} expanded={expanded} editing={editing}
+                        everywhere={everywhere} reason={reason} accepted={accepted} open={open} service={service}
+                        more={() => { limit = limit + 200 }} toggle={() => { accepted = !accepted }}
+                        change={(value: string) => { filter = value; limit = 200 }}
+                        expand={(id: string) => { expanded = expanded == id ? "" : id }}
+                        edit={(id: string) => {
+                            editing = editing == id ? "" : id
+                            reason = ""
+                            everywhere = false
+                            actionIssue = ""
+                        }}
+                        scope={(all: bool) => { everywhere = all }} replace={(value: string) => { reason = value }}
+                        submit={(row: string, restore: bool) => {
+                            id := jsonField(row,"key")
+                            if scope != context || id == "" || includes(pending,id) || (!restore && editing != id) { return }
+                            pending = concat(pending,[id])
+                            actionIssue = ""
+                            all := everywhere
+                            note := reason
+                            spawn (() => {
+                                reply := changeFinding(org,token,row,restore,all,note)
+                                if scope != context { return }
+                                pending = finishedAction(pending,id)
+                                failure := jsonField(reply,"error")
+                                if failure != "" { actionIssue = failure; return }
+                                refresh = refresh + 1
+                                // A different row can have its own unsaved note now.
+                                if editing == id {
+                                    editing = ""
+                                    reason = ""
+                                    everywhere = false
+                                }
+                            })()
+                        }} />
+                    <Sources view={view} settings={settings} busy={saving} issue={saveIssue} save={(patch: string) => {
+                        if scope != context || settings == "" || saving { return }
+                        saving = true
+                        saveIssue = ""
+                        spawn (() => {
+                            reply := preferences(org,token,patch)
+                            if scope != context { return }
+                            saving = false
+                            saveIssue = jsonField(reply,"error")
+                            if saveIssue == "" { settings = reply }
+                        })()
+                    }} />
+                </div>
+            )}
+        </div>
+    )
+}

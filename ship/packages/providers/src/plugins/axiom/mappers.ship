@@ -1,0 +1,368 @@
+import { jsonValue } from "std/json"
+import { join, startsWith, substring, len, replace } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { edgeDeploymentLabel, edgeDeploymentHost } from "./api"
+
+export func axiomPluginId() string { return "axiom" }
+export func axiomAppUrl() string { return "https://app.axiom.co" }
+
+export func resourceIdFor(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    parentResourceId: string,
+    resolvedOutputs: Json
+) Json {
+    var clean = Json {}
+    for k in fields.keys() {
+        v := fields.get(k)
+        if v.present() && v.kind() != "null" {
+            clean = clean.set(k, v)
+        }
+    }
+    nowStr := isoFromMillis(now())
+    var inst = Json {
+        id: resourceIdFor(accountId, typeId, externalId),
+        pluginId: axiomPluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolvedOutputs.kind() == "object" ? resolvedOutputs : Json {},
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func edgeLabel(id: string) string {
+    if id == "" { return "" }
+    known := edgeDeploymentLabel(id)
+    return known != "" ? known : id
+}
+
+export func datasetEdgeUrl(d: Json, defaultEdge: string) string {
+    if d.text("edgeDeploymentUrl") != "" { return d.text("edgeDeploymentUrl") }
+    edgeId := d.text("edgeDeployment") != "" ? d.text("edgeDeployment") : defaultEdge
+    host := edgeDeploymentHost(edgeId)
+    return host != "" ? "https://" + host : ""
+}
+
+export func mapOrganization(accountId: string, org: Json) Json {
+    lic := org.get("license").kind() == "object" ? org.get("license") : Json {}
+    var edges: string[] = []
+    for e in lic.rows("edgeDeployments") {
+        lbl := edgeLabel(e.asText())
+        if lbl != "" { edges.push(lbl) }
+    }
+    orgId := org.text("id")
+    extId := orgId != "" ? orgId : "org"
+    disp := org.text("name") != "" ? org.text("name") : (orgId != "" ? orgId : "Axiom")
+    outputs := orgId != "" ? Json { orgId } : Json {}
+    return makeInstance(accountId, "organization", extId, disp, Json {
+        name: org.get("name"),
+        plan: org.get("plan"),
+        paymentStatus: org.get("paymentStatus"),
+        defaultEdgeDeployment: edgeLabel(org.text("defaultEdgeDeployment")),
+        edgeDeployments: join(edges, ", "),
+        billingPeriodStart: lic.get("billingPeriodStart"),
+        billingPeriodEnd: lic.get("billingPeriodEnd"),
+        monthlyIngestGb: lic.get("monthlyIngestGb"),
+        monthlyQueryGbHours: lic.get("monthlyQueryGbHours"),
+        maxDatasets: lic.get("maxDatasets"),
+        maxMonitors: lic.get("maxMonitors"),
+        maxUsers: lic.get("maxUsers"),
+        maxFields: lic.get("maxFields"),
+        primaryEmail: org.get("primaryEmail"),
+        orgId: org.get("id")
+    }, "", outputs)
+}
+
+export func mapDataset(accountId: string, d: Json, defaultEdge: string) Json {
+    id := d.text("id") != "" ? d.text("id") : d.text("name")
+    name := d.text("name") != "" ? d.text("name") : id
+    edgeUrl := datasetEdgeUrl(d, defaultEdge)
+    var mapFields: string[] = []
+    for mf in d.rows("mapFields") { mapFields.push(mf.asText()) }
+    edgeId := d.text("edgeDeployment") != "" ? d.text("edgeDeployment") : defaultEdge
+    var outputs = Json { name }
+    if edgeUrl != "" { outputs = outputs.set("edgeUrl", jsonValue(edgeUrl)) }
+    return makeInstance(accountId, "dataset", id, name, Json {
+        name,
+        description: d.text("description"),
+        useRetentionPeriod: d.flag("useRetentionPeriod"),
+        retentionDays: d.get("retentionDays"),
+        kind: d.get("kind"),
+        edgeDeployment: edgeLabel(edgeId),
+        mapFields: join(mapFields, ", "),
+        createdBy: d.get("who"),
+        createdAt: d.get("created"),
+        updatedAt: d.get("updatedAt"),
+        sharedByOrg: d.get("sharedByOrg")
+    }, "", outputs)
+}
+
+export func mapField(accountId: string, dataset: string, f: Json) Json {
+    name := f.text("name")
+    return makeInstance(accountId, "field", dataset + "/" + name, name, Json {
+        name,
+        "type": f.get("type"),
+        unit: f.text("unit"),
+        description: f.text("description"),
+        hidden: f.flag("hidden"),
+        dataset
+    }, resourceIdFor(accountId, "dataset", dataset), Json {})
+}
+
+export func mapVirtualField(accountId: string, v: Json) Json {
+    id := v.text("id") != "" ? v.text("id") : v.text("name")
+    disp := v.text("name") != "" ? v.text("name") : id
+    ds := v.text("dataset")
+    parentId := ds != "" ? resourceIdFor(accountId, "dataset", ds) : ""
+    return makeInstance(accountId, "virtual-field", id, disp, Json {
+        name: v.get("name"),
+        expression: v.get("expression"),
+        "type": v.text("type"),
+        unit: v.text("unit"),
+        description: v.text("description"),
+        dataset: v.get("dataset")
+    }, parentId, Json {})
+}
+
+export func mapMonitor(accountId: string, m: Json, notifierNames: Json, stateVal: string) Json {
+    var idList: string[] = []
+    var nameList: string[] = []
+    for nid in m.rows("notifierIds") {
+        s := nid.asText()
+        idList.push(s)
+        looked := notifierNames.kind() == "object" ? notifierNames.text(s) : ""
+        nameList.push(looked != "" ? looked : s)
+    }
+    mId := m.text("id")
+    disp := m.text("name") != "" ? m.text("name") : mId
+    aplQ := m.text("aplQuery") != "" ? m.text("aplQuery") : m.text("mplQuery")
+    outputs := mId != "" ? Json { monitorId: mId } : Json {}
+    var fields = Json {
+        name: m.get("name"),
+        description: m.text("description"),
+        aplQuery: aplQ,
+        operator: m.text("operator"),
+        threshold: m.get("threshold"),
+        intervalMinutes: m.get("intervalMinutes"),
+        rangeMinutes: m.get("rangeMinutes"),
+        alertOnNoData: m.flag("alertOnNoData"),
+        notifyByGroup: m.flag("notifyByGroup"),
+        notifyEveryRun: m.flag("notifyEveryRun"),
+        "type": m.get("type"),
+        disabled: m.flag("disabled"),
+        disabledUntil: m.get("disabledUntil"),
+        notifiers: join(nameList, ", "),
+        notifierIds: join(idList, ", "),
+        createdAt: m.get("createdAt"),
+        updatedAt: m.get("updatedAt")
+    }
+    if stateVal != "" { fields = fields.set("state", jsonValue(stateVal)) }
+    return makeInstance(accountId, "monitor", mId, disp, fields, "", outputs)
+}
+
+export func notifierChannel(props: Json) Json {
+    if props.kind() != "object" { return Json { channel: "", target: "" } }
+    if props.get("email").kind() == "object" {
+        var emails: string[] = []
+        for e in props.get("email").rows("emails") { emails.push(e.asText()) }
+        return Json { channel: "email", target: join(emails, ", ") }
+    }
+    if props.get("slack").kind() == "object" {
+        return Json { channel: "slack", target: props.get("slack").text("slackUrl") }
+    }
+    if props.get("pagerduty").kind() == "object" {
+        return Json { channel: "pagerduty", target: "" }
+    }
+    if props.get("opsgenie").kind() == "object" {
+        return Json { channel: "opsgenie", target: props.get("opsgenie").flag("isEU") ? "EU" : "" }
+    }
+    if props.get("microsoftTeams").kind() == "object" {
+        return Json { channel: "microsoftTeams", target: props.get("microsoftTeams").text("microsoftTeamsUrl") }
+    }
+    if props.get("discordWebhook").kind() == "object" {
+        return Json { channel: "discordWebhook", target: props.get("discordWebhook").text("discordWebhookUrl") }
+    }
+    if props.get("discord").kind() == "object" {
+        return Json { channel: "discord", target: props.get("discord").text("discordChannel") }
+    }
+    if props.get("customWebhook").kind() == "object" {
+        return Json { channel: "customWebhook", target: props.get("customWebhook").text("url") }
+    }
+    if props.get("webhook").kind() == "object" {
+        return Json { channel: "webhook", target: props.get("webhook").text("url") }
+    }
+    if props.get("jiraServiceManagement").kind() == "object" {
+        return Json { channel: "jiraServiceManagement", target: "" }
+    }
+    if props.get("amp").kind() == "object" {
+        return Json { channel: "amp", target: props.get("amp").text("webhookUrl") }
+    }
+    if props.get("cursor").kind() == "object" {
+        return Json { channel: "cursor", target: props.get("cursor").text("webhookUrl") }
+    }
+    if props.get("claudeCode").kind() == "object" {
+        return Json { channel: "claudeCode", target: props.get("claudeCode").text("routineId") }
+    }
+    if props.get("chatgptWorkspaceAgent").kind() == "object" {
+        return Json { channel: "chatgptWorkspaceAgent", target: props.get("chatgptWorkspaceAgent").text("triggerId") }
+    }
+    return Json { channel: "", target: "" }
+}
+
+export func redactUrl(target: string) string {
+    if !startsWith(target, "https://") && !startsWith(target, "http://") { return target }
+    parsed := resolveUrl(target, "")
+    if parsed.kind() == "object" && parsed.text("origin") != "" {
+        return parsed.text("origin") + "/…"
+    }
+    return target
+}
+
+export func mapNotifier(accountId: string, n: Json) Json {
+    ch := notifierChannel(n.get("properties"))
+    channel := ch.text("channel")
+    rawTarget := ch.text("target")
+    target := channel == "email" ? rawTarget : redactUrl(rawTarget)
+    nId := n.text("id")
+    disp := n.text("name") != "" ? n.text("name") : nId
+    outputs := nId != "" ? Json { notifierId: nId } : Json {}
+    return makeInstance(accountId, "notifier", nId, disp, Json {
+        name: n.get("name"),
+        target,
+        channel,
+        disabledUntil: n.get("disabledUntil"),
+        createdBy: n.get("createdBy"),
+        createdAt: n.get("createdAt")
+    }, "", outputs)
+}
+
+export func mapDashboard(accountId: string, d: Json) Json {
+    inner := d.get("dashboard").kind() == "object" ? d.get("dashboard") : Json {}
+    uid := d.text("uid") != "" ? d.text("uid") :
+        inner.text("uid") != "" ? inner.text("uid") :
+        d.text("id")
+    url := uid != "" ? axiomAppUrl() + "/dashboards/" + encodeUrlComponent(uid) : ""
+    rawOwner := inner.text("owner")
+    owner := rawOwner == "X-AXIOM-EVERYONE" ? jsonValue("Everyone") : inner.get("owner")
+    disp := inner.text("name") != "" ? inner.text("name") : uid
+    var outputs = Json { uid }
+    if url != "" { outputs = outputs.set("url", jsonValue(url)) }
+    return makeInstance(accountId, "dashboard", uid, disp, Json {
+        name: inner.get("name"),
+        description: inner.text("description"),
+        charts: inner.rows("charts").length,
+        owner,
+        uid,
+        version: d.get("version"),
+        updatedAt: d.get("updatedAt"),
+        url
+    }, "", outputs)
+}
+
+export func mapView(accountId: string, v: Json) Json {
+    id := v.text("id") != "" ? v.text("id") : v.text("name")
+    disp := v.text("name") != "" ? v.text("name") : id
+    var dsList: string[] = []
+    for ds in v.rows("datasets") { dsList.push(ds.asText()) }
+    return makeInstance(accountId, "view", id, disp, Json {
+        name: v.get("name"),
+        aplQuery: v.get("aplQuery"),
+        description: v.text("description"),
+        datasets: join(dsList, ", ")
+    }, "", Json {})
+}
+
+export func mapStarredQuery(accountId: string, q: Json) Json {
+    qId := q.text("id")
+    disp := q.text("name") != "" ? q.text("name") : qId
+    innerQ := q.get("query").kind() == "object" ? q.get("query") : Json {}
+    return makeInstance(accountId, "starred-query", qId, disp, Json {
+        name: q.get("name"),
+        apl: innerQ.text("apl"),
+        dataset: q.get("dataset"),
+        who: q.get("who")
+    }, "", Json {})
+}
+
+export func mapAnnotation(accountId: string, a: Json) Json {
+    timeStr := a.text("time")
+    when := len(timeStr) >= 16 ? replace(substring(timeStr, 0, 16), "T", " ") : replace(timeStr, "T", " ")
+    baseTitle := a.text("title") != "" ? a.text("title") : (a.text("type") != "" ? a.text("type") : "Annotation")
+    disp := when != "" ? baseTitle + " (" + when + ")" : baseTitle
+    var dsList: string[] = []
+    for ds in a.rows("datasets") { dsList.push(ds.asText()) }
+    return makeInstance(accountId, "annotation", a.text("id"), disp, Json {
+        title: a.text("title"),
+        description: a.text("description"),
+        url: a.text("url"),
+        "type": a.get("type"),
+        time: a.get("time"),
+        endTime: a.get("endTime"),
+        datasets: join(dsList, ", ")
+    }, "", Json {})
+}
+
+export func capabilitiesText(c: Json) string {
+    if c.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in c.keys() {
+        arr := c.get(k)
+        if arr.kind() == "array" && arr.list().length > 0 {
+            var vals: string[] = []
+            for v in arr.list() { vals.push(v.asText()) }
+            parts.push(k + ": " + join(vals, "/"))
+        }
+    }
+    return join(parts, ", ")
+}
+
+export func mapToken(accountId: string, t: Json) Json {
+    dsCaps := t.get("datasetCapabilities")
+    var dsParts: string[] = []
+    if dsCaps.kind() == "object" {
+        for ds in dsCaps.keys() {
+            dsParts.push(ds + " (" + capabilitiesText(dsCaps.get(ds)) + ")")
+        }
+    }
+    tId := t.text("id")
+    disp := t.text("name") != "" ? t.text("name") : tId
+    outputs := tId != "" ? Json { tokenId: tId } : Json {}
+    return makeInstance(accountId, "api-token", tId, disp, Json {
+        name: t.get("name"),
+        description: t.text("description"),
+        expiresAt: t.get("expiresAt"),
+        orgCapabilities: capabilitiesText(t.get("orgCapabilities")),
+        datasetCapabilities: join(dsParts, "; ")
+    }, "", outputs)
+}
+
+export func mapUser(accountId: string, u: Json) Json {
+    uId := u.text("id")
+    disp := u.text("name") != "" ? u.text("name") : (u.text("email") != "" ? u.text("email") : uId)
+    roleObj := u.get("role")
+    roleVal := roleObj.kind() == "object" ? (roleObj.text("name") != "" ? roleObj.get("name") : roleObj.get("id")) : jsonValue(null)
+    email := u.text("email")
+    outputs := email != "" ? Json { email } : Json {}
+    return makeInstance(accountId, "user", uId, disp, Json {
+        name: u.get("name"),
+        email: u.get("email"),
+        role: roleVal
+    }, "", outputs)
+}

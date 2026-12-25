@@ -1,0 +1,569 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, toUpper, startsWith, endsWith, stripPrefix, split, join, len, substring, contains } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+
+export func pluginId() string {
+    return "coralogix"
+}
+
+export func instance(accountId: string, typeId: string, externalId: string, displayName: string, fields: Json, outputs: Json) Json {
+    nowIso := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            clean = clean.set(k, v)
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            s := v.asText()
+            if s != "" {
+                resolved = resolved.set(k, jsonValue(s))
+            }
+        }
+    }
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func joinList(arr: Json) string {
+    if arr.kind() != "array" { return "" }
+    var parts: string[] = []
+    for item in arr.list() {
+        s := item.asText()
+        if s != "" { parts.push(s) }
+    }
+    return join(parts, ", ")
+}
+
+func joinStrings(items: string[]) string {
+    var parts: string[] = []
+    for s in items {
+        if s != "" { parts.push(s) }
+    }
+    return join(parts, ", ")
+}
+
+export func humanEnum(value: string, prefix: string) string {
+    if value == "" { return "" }
+    var rest = prefix != "" ? stripPrefix(value, prefix) : value
+    if endsWith(rest, "_OR_UNSPECIFIED") {
+        rest = substring(rest, 0, len(rest) - 15)
+    }
+    var words: string[] = []
+    for part in split(toLower(rest), "_") {
+        if part != "" { words.push(part) }
+    }
+    if words.length == 0 { return "" }
+    text := join(words, " ")
+    return toUpper(substring(text, 0, 1)) + substring(text, 1, len(text))
+}
+
+// ---------------------------------------------------------------------------
+// Alerts: GET /alerts/alerts/v3
+// ---------------------------------------------------------------------------
+
+export func alertPriorityLabel(p: string) string {
+    matches := findMatches("P([1-5])", "", p).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        return "P" + matches[0].list()[1].asText()
+    }
+    return "P5"
+}
+
+export func alertPriorityValue(label: string) string {
+    u := toUpper(trim(label))
+    if u == "P1" { return "ALERT_DEF_PRIORITY_P1" }
+    if u == "P2" { return "ALERT_DEF_PRIORITY_P2" }
+    if u == "P3" { return "ALERT_DEF_PRIORITY_P3" }
+    if u == "P4" { return "ALERT_DEF_PRIORITY_P4" }
+    return "ALERT_DEF_PRIORITY_P5_OR_UNSPECIFIED"
+}
+
+export func alertStatusLabel(s: string) string {
+    if s == "ALERT_DEF_STATUS_ALERTING" { return "Alerting" }
+    if s == "ALERT_DEF_STATUS_OK" { return "OK" }
+    if s == "ALERT_DEF_STATUS_NO_DATA" { return "No data" }
+    return ""
+}
+
+export func mapAlert(accountId: string, a: Json) Json {
+    id := a.text("id")
+    p := a.get("alertDefProperties").kind() == "object" ? a.get("alertDefProperties") : Json {}
+    entityLabels := p.get("entityLabels")
+    var labelParts: string[] = []
+    if entityLabels.kind() == "object" {
+        for k in entityLabels.keys() {
+            labelParts.push(k + ":" + entityLabels.text(k))
+        }
+    }
+    enabledVal := p.get("enabled")
+    enabled := enabledVal.kind() == "boolean" ? enabledVal.asBool() : true
+    name := p.text("name")
+    alertVersionId := a.text("alertVersionId")
+
+    var fields = Json {
+        name,
+        description: p.text("description"),
+        priority: alertPriorityLabel(p.text("priority")),
+        enabled,
+        "type": humanEnum(p.text("type"), "ALERT_DEF_TYPE_"),
+        status: alertStatusLabel(a.text("status")),
+        groupBy: joinList(p.get("groupByKeys")),
+        labels: join(labelParts, ", ")
+    }
+    if a.text("lastTriggeredTime") != "" {
+        fields = fields.set("lastTriggeredAt", jsonValue(a.text("lastTriggeredTime")))
+    }
+    if a.text("createdTime") != "" {
+        fields = fields.set("createdAt", jsonValue(a.text("createdTime")))
+    }
+    if a.text("updatedTime") != "" {
+        fields = fields.set("updatedAt", jsonValue(a.text("updatedTime")))
+    }
+    if alertVersionId != "" {
+        fields = fields.set("alertVersionId", jsonValue(alertVersionId))
+    }
+
+    var outputs = Json { alertId: id }
+    if alertVersionId != "" {
+        outputs = outputs.set("alertVersionId", jsonValue(alertVersionId))
+    }
+
+    return instance(accountId, "alert", id, name != "" ? name : id, fields, outputs)
+}
+
+// ---------------------------------------------------------------------------
+// Dashboards: GET /dashboards/dashboards/v1/catalog/list
+// ---------------------------------------------------------------------------
+
+export func mapDashboard(accountId: string, d: Json) Json {
+    id := d.text("id")
+    name := d.text("name")
+    folder := d.get("folder").kind() == "object" ? d.get("folder").text("name") : ""
+    var fields = Json {
+        name,
+        description: d.text("description"),
+        pinned: d.flag("isPinned"),
+        isDefault: d.flag("isDefault"),
+        locked: d.flag("isLocked")
+    }
+    if folder != "" { fields = fields.set("folder", jsonValue(folder)) }
+    if d.text("slugName") != "" { fields = fields.set("slug", jsonValue(d.text("slugName"))) }
+    if d.text("createTime") != "" { fields = fields.set("createdAt", jsonValue(d.text("createTime"))) }
+    if d.text("updateTime") != "" { fields = fields.set("updatedAt", jsonValue(d.text("updateTime"))) }
+
+    return instance(accountId, "dashboard", id, name != "" ? name : id, fields, Json { dashboardId: id })
+}
+
+// ---------------------------------------------------------------------------
+// TCO policies: GET /dataplans/policies/v1
+// ---------------------------------------------------------------------------
+
+export func policyPriorityLabel(p: string) string {
+    if p == "PRIORITY_TYPE_HIGH" { return "High (Frequent Search)" }
+    if p == "PRIORITY_TYPE_MEDIUM" { return "Medium (Monitoring)" }
+    if p == "PRIORITY_TYPE_LOW" { return "Low (Compliance)" }
+    if p == "PRIORITY_TYPE_BLOCK" { return "Block" }
+    return ""
+}
+
+export func policyPriorityChoice(p: string) string {
+    if p == "PRIORITY_TYPE_HIGH" { return "High" }
+    if p == "PRIORITY_TYPE_MEDIUM" { return "Medium" }
+    if p == "PRIORITY_TYPE_LOW" { return "Low" }
+    if p == "PRIORITY_TYPE_BLOCK" { return "Block" }
+    return ""
+}
+
+export func policyPriorityValue(choice: string) string {
+    l := toLower(trim(choice))
+    if l == "high" { return "PRIORITY_TYPE_HIGH" }
+    if l == "medium" { return "PRIORITY_TYPE_MEDIUM" }
+    if l == "low" { return "PRIORITY_TYPE_LOW" }
+    if l == "block" { return "PRIORITY_TYPE_BLOCK" }
+    return ""
+}
+
+func ruleVerb(ruleTypeId: string) string {
+    if ruleTypeId == "RULE_TYPE_ID_IS" { return "is" }
+    if ruleTypeId == "RULE_TYPE_ID_IS_NOT" { return "is not" }
+    if ruleTypeId == "RULE_TYPE_ID_START_WITH" { return "starts with" }
+    if ruleTypeId == "RULE_TYPE_ID_INCLUDES" { return "includes" }
+    return "is"
+}
+
+export func describeRule(rule: Json) string {
+    if rule.kind() != "object" { return "" }
+    name := rule.text("name")
+    if name == "" { return "" }
+    verb := ruleVerb(rule.text("ruleTypeId"))
+    return verb + " " + join(split(name, ","), ", ")
+}
+
+export func policySource(p: Json) string {
+    if p.get("spanRules").present() && p.get("spanRules").kind() == "object" { return "Spans" }
+    if p.get("rumRules").present() && p.get("rumRules").kind() == "object" { return "RUM" }
+    return "Logs"
+}
+
+export func mapPolicy(accountId: string, p: Json) Json {
+    id := p.text("id")
+    name := p.text("name")
+    logSevs := p.get("logRules").kind() == "object" ? p.get("logRules").rows("severities") : []
+    rumSevs := p.get("rumRules").kind() == "object" ? p.get("rumRules").rows("severities") : []
+    rawSevs := logSevs.length > 0 ? logSevs : rumSevs
+    var severities: string[] = []
+    for s in rawSevs {
+        h := humanEnum(s.asText(), "SEVERITY_")
+        if h != "" { severities.push(h) }
+    }
+    var current = ""
+    overrideStatus := p.get("priorityOverrideStatus")
+    if overrideStatus.kind() == "object" && overrideStatus.get("quotaBased").kind() == "object" {
+        current = overrideStatus.get("quotaBased").text("currentPriority")
+    }
+    apps := describeRule(p.get("applicationRule"))
+    subs := describeRule(p.get("subsystemRule"))
+    spanRules := p.get("spanRules")
+    services := spanRules.kind() == "object" ? describeRule(spanRules.get("serviceRule")) : ""
+    actions := spanRules.kind() == "object" ? describeRule(spanRules.get("actionRule")) : ""
+    enabledVal := p.get("enabled")
+    enabled := enabledVal.kind() == "boolean" ? enabledVal.asBool() : true
+
+    var fields = Json {
+        name,
+        description: p.text("description"),
+        priority: policyPriorityChoice(p.text("priority")),
+        priorityLabel: policyPriorityLabel(p.text("priority")),
+        enabled,
+        source: policySource(p),
+        applications: apps != "" ? apps : "All",
+        subsystems: subs != "" ? subs : "All",
+        severities: join(severities, ", "),
+        services,
+        actions,
+        currentPriority: current != "" ? policyPriorityLabel(current) : ""
+    }
+    if p.get("order").kind() == "number" {
+        fields = fields.set("order", p.get("order"))
+    }
+    if p.get("archiveRetention").kind() == "object" && p.get("archiveRetention").text("id") != "" {
+        fields = fields.set("archiveRetentionId", jsonValue(p.get("archiveRetention").text("id")))
+    }
+    if p.text("createdAt") != "" { fields = fields.set("createdAt", jsonValue(p.text("createdAt"))) }
+    if p.text("updatedAt") != "" { fields = fields.set("updatedAt", jsonValue(p.text("updatedAt"))) }
+
+    return instance(accountId, "tco-policy", id, name != "" ? name : id, fields, Json { policyId: id })
+}
+
+// ---------------------------------------------------------------------------
+// Parsing rule groups: GET /parsing-rules/rule-groups/v1
+// ---------------------------------------------------------------------------
+
+func isAsciiUpper(ch: string) bool {
+    return len(ch) == 1 && contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch)
+}
+
+export func ruleKind(rule: Json) string {
+    params := rule.get("parameters")
+    if params.kind() != "object" { return "" }
+    keys := params.keys()
+    if keys.length == 0 { return "" }
+    var key = keys[0]
+    if endsWith(key, "Parameters") {
+        key = substring(key, 0, len(key) - 10)
+    }
+    var snake = ""
+    var i = 0
+    n := len(key)
+    for i < n {
+        ch := substring(key, i, i + 1)
+        if isAsciiUpper(ch) {
+            snake = snake + "_" + ch
+        } else {
+            snake = snake + ch
+        }
+        i = i + 1
+    }
+    return humanEnum(toUpper(snake), "")
+}
+
+func pickMatcherValues(matchers: Json[], key: string) string {
+    var vals: string[] = []
+    for m in matchers {
+        if m.kind() != "object" { continue }
+        inner := m.get(key)
+        if inner.kind() != "object" { continue }
+        v := inner.text("value")
+        if v == "" { continue }
+        vals.push(key == "severity" ? humanEnum(v, "VALUE_") : v)
+    }
+    return joinStrings(vals)
+}
+
+export func mapRuleGroup(accountId: string, g: Json) Json {
+    id := g.text("id")
+    name := g.text("name")
+    var rules: Json[] = []
+    for s in g.rows("ruleSubgroups") {
+        for r in s.rows("rules") {
+            rules.push(r)
+        }
+    }
+    var kinds: string[] = []
+    for r in rules {
+        k := ruleKind(r)
+        if k != "" && !includes(kinds, k) {
+            kinds.push(k)
+        }
+    }
+    matchers := g.rows("ruleMatchers")
+    apps := pickMatcherValues(matchers, "applicationName")
+    subs := pickMatcherValues(matchers, "subsystemName")
+    sevs := pickMatcherValues(matchers, "severity")
+    enabledVal := g.get("enabled")
+    enabled := enabledVal.kind() == "boolean" ? enabledVal.asBool() : true
+
+    var fields = Json {
+        name,
+        description: g.text("description"),
+        enabled,
+        ruleCount: rules.length,
+        ruleKinds: join(kinds, ", "),
+        applications: apps != "" ? apps : "All",
+        subsystems: subs != "" ? subs : "All",
+        severities: sevs
+    }
+    if g.get("order").kind() == "number" {
+        fields = fields.set("order", g.get("order"))
+    }
+    if g.text("creator") != "" {
+        fields = fields.set("creator", jsonValue(g.text("creator")))
+    }
+
+    return instance(accountId, "parsing-rule-group", id, name != "" ? name : id, fields, Json { ruleGroupId: id })
+}
+
+// ---------------------------------------------------------------------------
+// Enrichments: GET /enrichment-rules/enrichment-rules/v1 and custom enrichments
+// ---------------------------------------------------------------------------
+
+export func enrichmentKind(e: Json) string {
+    t := e.get("enrichmentType")
+    if t.kind() != "object" { return "" }
+    if t.get("geoIp").present() && t.get("geoIp").kind() == "object" {
+        return t.get("geoIp").flag("withAsn") ? "Geo IP with ASN" : "Geo IP"
+    }
+    if t.get("suspiciousIp").present() && t.get("suspiciousIp").kind() == "object" {
+        return "Suspicious IP"
+    }
+    if t.get("aws").present() && t.get("aws").kind() == "object" {
+        return "AWS"
+    }
+    if t.get("customEnrichment").present() && t.get("customEnrichment").kind() == "object" {
+        return "Custom"
+    }
+    return ""
+}
+
+export func mapEnrichment(accountId: string, e: Json, customNames: Json) Json {
+    id := e.text("id")
+    kind := enrichmentKind(e)
+    et := e.get("enrichmentType")
+    var customId = ""
+    var customName = ""
+    if et.kind() == "object" && et.get("customEnrichment").kind() == "object" {
+        cidVal := et.get("customEnrichment").get("id")
+        if cidVal.present() && cidVal.kind() != "null" {
+            customId = cidVal.asText()
+            found := customNames.kind() == "object" ? customNames.text(customId) : ""
+            customName = found != "" ? found : "#" + customId
+        }
+    }
+    fieldName := e.text("fieldName")
+    var labelParts: string[] = []
+    if kind != "" { labelParts.push(kind) }
+    if fieldName != "" { labelParts.push(fieldName) }
+    label := join(labelParts, ": ")
+
+    var datasets: string[] = []
+    for target in e.rows("targets") {
+        ds := target.text("dataset")
+        if ds != "" { datasets.push(ds) }
+    }
+
+    var fields = Json {
+        fieldName,
+        enrichedFieldName: e.text("enrichedFieldName"),
+        kind,
+        selectedColumns: joinList(e.get("selectedColumns")),
+        datasets: join(datasets, ", ")
+    }
+    if customName != "" { fields = fields.set("customEnrichment", jsonValue(customName)) }
+    if customId != "" { fields = fields.set("customEnrichmentId", jsonValue(customId)) }
+    if et.kind() == "object" && et.get("aws").kind() == "object" && et.get("aws").text("resourceType") != "" {
+        fields = fields.set("awsResourceType", jsonValue(et.get("aws").text("resourceType")))
+    }
+
+    return instance(accountId, "enrichment", id, label != "" ? label : id, fields, Json { enrichmentId: id })
+}
+
+export func mapCustomEnrichment(accountId: string, c: Json) Json {
+    id := c.text("id")
+    name := c.text("name")
+    var fields = Json {
+        name,
+        description: c.text("description"),
+        queryOnly: c.flag("isQueryOnly")
+    }
+    if c.text("fileName") != "" { fields = fields.set("fileName", jsonValue(c.text("fileName"))) }
+    if c.get("fileSize").kind() == "number" { fields = fields.set("fileSize", c.get("fileSize")) }
+    if c.get("version").kind() == "number" { fields = fields.set("version", c.get("version")) }
+
+    return instance(accountId, "custom-enrichment", id, name != "" ? name : id, fields, Json { customEnrichmentId: id })
+}
+
+// ---------------------------------------------------------------------------
+// Outgoing webhooks: GET /integrations/webhooks/v1
+// ---------------------------------------------------------------------------
+
+func webhookTypeLabel(raw: string) string {
+    if raw == "GENERIC" { return "Generic webhook" }
+    if raw == "SLACK" { return "Slack" }
+    if raw == "PAGERDUTY" { return "PagerDuty" }
+    if raw == "SEND_LOG" { return "Send log" }
+    if raw == "EMAIL_GROUP" { return "Email group" }
+    if raw == "MICROSOFT_TEAMS" { return "Microsoft Teams" }
+    if raw == "MS_TEAMS_WORKFLOW" { return "Microsoft Teams workflow" }
+    if raw == "JIRA" { return "Jira" }
+    if raw == "OPSGENIE" { return "Opsgenie" }
+    if raw == "DEMISTO" { return "Cortex XSOAR (Demisto)" }
+    if raw == "AWS_EVENT_BRIDGE" { return "Amazon EventBridge" }
+    if raw == "IBM_EVENT_NOTIFICATIONS" { return "IBM Event Notifications" }
+    return humanEnum(raw, "")
+}
+
+export func mapWebhook(accountId: string, w: Json) Json {
+    id := w.text("id")
+    name := w.text("name")
+    var fields = Json {
+        name,
+        "type": webhookTypeLabel(w.text("type"))
+    }
+    if w.text("url") != "" { fields = fields.set("url", jsonValue(w.text("url"))) }
+    if w.get("externalId").kind() == "number" { fields = fields.set("externalId", w.get("externalId")) }
+    if w.text("createdAt") != "" { fields = fields.set("createdAt", jsonValue(w.text("createdAt"))) }
+    if w.text("updatedAt") != "" { fields = fields.set("updatedAt", jsonValue(w.text("updatedAt"))) }
+
+    var outputs = Json { webhookId: id }
+    if w.get("externalId").present() && w.get("externalId").kind() != "null" {
+        outputs = outputs.set("externalId", jsonValue(w.text("externalId")))
+    }
+
+    return instance(accountId, "outgoing-webhook", id, name != "" ? name : id, fields, outputs)
+}
+
+// ---------------------------------------------------------------------------
+// Quota rules: GET /dataplan/quota-rules/v1
+// ---------------------------------------------------------------------------
+
+export func allocationTypeLabel(t: string) string {
+    if t == "QUOTA_ALLOCATION_TYPE_LOCKED_UNITS" { return "Locked units" }
+    if t == "QUOTA_ALLOCATION_TYPE_PERCENTAGE" { return "Percentage" }
+    return ""
+}
+
+export func mapQuotaRule(accountId: string, r: Json) Json {
+    entity := r.text("entityType")
+    allocType := r.text("allocationType")
+    unitWord := allocType == "QUOTA_ALLOCATION_TYPE_LOCKED_UNITS" ? " units" : "%"
+    hasAlloc := r.get("allocation").kind() == "number"
+    allocText := hasAlloc ? ("" + r.num("allocation") + unitWord) : ""
+    enabledVal := r.get("enabled")
+    enabled := enabledVal.kind() == "boolean" ? enabledVal.asBool() : true
+
+    var fields = Json {
+        entityType: entity,
+        allocationType: allocationTypeLabel(allocType),
+        allocationText: allocText,
+        canOverflow: r.flag("canOverflow"),
+        enabled,
+        cxManaged: r.flag("cxManaged")
+    }
+    if hasAlloc {
+        fields = fields.set("allocation", r.get("allocation"))
+    }
+
+    return instance(accountId, "quota-rule", entity, entity, fields, Json { entityType: entity })
+}
+
+// ---------------------------------------------------------------------------
+// Events2Metrics: GET /events2metrics/events2metrics/v2
+// ---------------------------------------------------------------------------
+
+export func mapE2M(accountId: string, e: Json) Json {
+    id := e.text("id")
+    name := e.text("name")
+    logsQ := e.get("logsQuery")
+    spansQ := e.get("spansQuery")
+    q := logsQ.kind() == "object" ? logsQ : (spansQ.kind() == "object" ? spansQ : Json {})
+
+    var sevs: string[] = []
+    if logsQ.kind() == "object" {
+        for s in logsQ.rows("severityFilters") {
+            h := humanEnum(s.asText(), "SEVERITY_")
+            if h != "" { sevs.push(h) }
+        }
+    }
+    var metrics: string[] = []
+    for m in e.rows("metricFields") {
+        n := m.text("targetBaseMetricName")
+        if n != "" { metrics.push(n) }
+    }
+    var labels: string[] = []
+    for l in e.rows("metricLabels") {
+        n := l.text("targetLabel")
+        if n != "" { labels.push(n) }
+    }
+
+    perms := e.get("permutations")
+    var fields = Json {
+        name,
+        description: e.text("description"),
+        source: e.text("type") == "E2M_TYPE_SPANS2METRICS" ? "Spans" : "Logs",
+        applications: joinList(q.get("applicationnameFilters")),
+        subsystems: joinList(q.get("subsystemnameFilters")),
+        severities: join(sevs, ", "),
+        metrics: join(metrics, ", "),
+        labels: join(labels, ", "),
+        limitExceeded: perms.kind() == "object" ? perms.flag("hasExceededLimit") : false
+    }
+    if q.text("lucene") != "" { fields = fields.set("query", jsonValue(q.text("lucene"))) }
+    if perms.kind() == "object" && perms.get("limit").kind() == "number" {
+        fields = fields.set("permutationsLimit", perms.get("limit"))
+    }
+    if e.text("createTime") != "" { fields = fields.set("createdAt", jsonValue(e.text("createTime"))) }
+    if e.text("updateTime") != "" { fields = fields.set("updatedAt", jsonValue(e.text("updateTime"))) }
+
+    return instance(accountId, "events2metrics", id, name != "" ? name : id, fields, Json { e2mId: id })
+}

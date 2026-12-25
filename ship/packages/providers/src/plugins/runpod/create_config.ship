@@ -1,0 +1,617 @@
+import { jsonValue } from "std/json"
+import { join, toLower, endsWith } from "std/str"
+import { fixed, min } from "std/math"
+import { sorted, includes, dict } from "std/collections"
+
+export func noneSentinel() string { return "none" }
+export func anySentinel() string { return "any" }
+
+export func cpuFlavors() Json[] {
+    return [
+        Json { id: "cpu3c", label: "Compute-optimized (3rd gen)", description: "cpu3c, 2 GB RAM per vCPU" },
+        Json { id: "cpu3g", label: "General purpose (3rd gen)", description: "cpu3g, 4 GB RAM per vCPU" },
+        Json { id: "cpu3m", label: "Memory-optimized (3rd gen)", description: "cpu3m, 8 GB RAM per vCPU" },
+        Json { id: "cpu5c", label: "Compute-optimized (5th gen)", description: "cpu5c, 2 GB RAM per vCPU" },
+        Json { id: "cpu5g", label: "General purpose (5th gen)", description: "cpu5g, 4 GB RAM per vCPU" },
+        Json { id: "cpu5m", label: "Memory-optimized (5th gen)", description: "cpu5m, 8 GB RAM per vCPU" }
+    ]
+}
+
+func money(val: Json) string {
+    if val.kind() != "number" { return "" }
+    n := val.asNum()
+    if n <= 0 { return "" }
+    return "$" + fixed(n, 2) + "/hr"
+}
+
+export func gpuOption(g: Json) Json {
+    price := g.get("price")
+    var parts: string[] = []
+    if g.num("memory") > 0 {
+        parts.push("" + g.num("memory") + " GB VRAM")
+    }
+    if price.kind() == "object" {
+        sec := money(price.get("secure"))
+        if sec != "" { parts.push("Secure " + sec) }
+        comm := money(price.get("community"))
+        if comm != "" { parts.push("Community " + comm) }
+    }
+    if g.text("availability") != "" {
+        parts.push("Stock: " + g.text("availability"))
+    }
+    gid := g.text("id")
+    gname := g.text("name")
+    label := gname != "" && gname != gid ? gname + " (" + gid + ")" : gid
+    var out = Json { id: gid, label }
+    if parts.length > 0 {
+        out = out.set("description", jsonValue(join(parts, " · ")))
+    }
+    return out
+}
+
+func stockRank(availability: string) number {
+    stock := toLower(availability)
+    if stock == "high" { return 0 }
+    if stock == "medium" { return 1 }
+    if stock == "low" { return 2 }
+    return 3
+}
+
+func gpuSortPrice(g: Json) number {
+    price := g.get("price")
+    if price.kind() == "object" {
+        if price.get("secure").kind() == "number" { return price.num("secure") }
+        if price.get("community").kind() == "number" { return price.num("community") }
+    }
+    return 999
+}
+
+export func sortGpuTypes(types: Json[]) Json[] {
+    return sorted(types, (a: Json, b: Json) => {
+        dr := stockRank(a.text("availability")) - stockRank(b.text("availability"))
+        if dr != 0 { return dr }
+        return gpuSortPrice(a) - gpuSortPrice(b)
+    })
+}
+
+func minStockRank(cards: Json[]) number {
+    var best = 3
+    for g in cards {
+        r := stockRank(g.text("availability"))
+        if r < best { best = r }
+    }
+    return best
+}
+
+func poolPrice(cards: Json[]) number {
+    if cards.length == 0 { return 999 }
+    price := cards[0].get("price")
+    if price.kind() == "object" && price.get("serverless").kind() == "number" {
+        return price.num("serverless")
+    }
+    return 999
+}
+
+export func poolOptions(types: Json[]) Json[] {
+    byPool := dict<Json[]>()
+    var poolOrder: string[] = []
+    for g in types {
+        pool := g.text("pool")
+        if pool == "" { continue }
+        if !byPool.has(pool) {
+            poolOrder.push(pool)
+        }
+        byPool.append(pool, g)
+    }
+    var entries: Json[] = []
+    for p in poolOrder {
+        cards := byPool.getOr(p, [])
+        entries.push(Json {
+            pool: p,
+            rank: minStockRank(cards),
+            price: poolPrice(cards),
+            cards
+        })
+    }
+    ordered := sorted(entries, (a: Json, b: Json) => {
+        dr := a.num("rank") - b.num("rank")
+        if dr != 0 { return dr }
+        return a.num("price") - b.num("price")
+    })
+
+    var out: Json[] = []
+    for entry in ordered {
+        pool := entry.text("pool")
+        cards := entry.rows("cards")
+        byStock := sorted(cards, (a: Json, b: Json) => stockRank(a.text("availability")) - stockRank(b.text("availability")))
+        best := byStock.length > 0 ? byStock[0] : Json {}
+        first := cards.length > 0 ? cards[0] : Json {}
+        var parts: string[] = []
+        if first.num("memory") > 0 {
+            parts.push("" + first.num("memory") + " GB VRAM")
+        }
+        firstPrice := first.get("price")
+        if firstPrice.kind() == "object" {
+            svMoney := money(firstPrice.get("serverless"))
+            if svMoney != "" { parts.push(svMoney + " per GPU") }
+        }
+        if best.text("availability") != "" {
+            parts.push("Stock: " + best.text("availability"))
+        }
+        var names: string[] = []
+        for g in cards {
+            names.push(g.text("name") != "" ? g.text("name") : g.text("id"))
+        }
+        var opt = Json {
+            id: pool,
+            label: join(names, ", ") + " (" + pool + ")"
+        }
+        if parts.length > 0 {
+            opt = opt.set("description", jsonValue(join(parts, " · ")))
+        }
+        out.push(opt)
+    }
+    return out
+}
+
+export func cpuOption(c: Json) Json {
+    cid := c.text("id")
+    cname := c.text("name")
+    group := c.text("group")
+    label := group != "" ? cname + " (" + group + ")" : cname
+    return Json {
+        id: cid,
+        label,
+        description: cid + ", " + c.num("ramGbPerVcpu") + " GB RAM per vCPU"
+    }
+}
+
+export func regionOption(dc: Json, poolByGpuId: Json, usePoolMap: bool) Json {
+    var available: string[] = []
+    for g in dc.rows("gpuAvailability") {
+        if g.text("availability") == "NONE" { continue }
+        gid := g.text("id")
+        mapped := usePoolMap ? (poolByGpuId.kind() == "object" ? poolByGpuId.text(gid) : "") : gid
+        if mapped != "" && !includes(available, mapped) {
+            available.push(mapped)
+        }
+    }
+    dcId := dc.text("id")
+    var out = Json { id: dcId, label: dcId }
+    if dc.text("name") != "" {
+        out = out.set("location", jsonValue(dc.text("name")))
+    }
+    if available.length > 0 {
+        out = out.set("availableFor", jsonValue(available))
+    }
+    return out
+}
+
+func textField(key: string, label: string, opts: Json) Json {
+    base := Json { key, label, kind: "text", required: true }
+    return opts.kind() == "object" ? base.merge(opts) : base
+}
+
+func numField(key: string, label: string, defaultVal: number, opts: Json) Json {
+    base := Json {
+        key,
+        label,
+        kind: "number",
+        required: true,
+        defaultValue: "" + defaultVal,
+        minValue: 0
+    }
+    return opts.kind() == "object" ? base.merge(opts) : base
+}
+
+func selectField(key: string, label: string, options: Json[], opts: Json) Json {
+    var base = Json {
+        key,
+        label,
+        kind: "select",
+        required: true,
+        options
+    }
+    if options.length > 0 {
+        base = base.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return opts.kind() == "object" ? base.merge(opts) : base
+}
+
+func envField() Json {
+    return Json {
+        key: "env",
+        label: "Environment Variables",
+        kind: "text",
+        required: false,
+        multiline: true,
+        placeholder: "KEY=value\nOTHER_KEY=value",
+        description: "One KEY=value per line"
+    }
+}
+
+func templateOptions(templates: Json[], serverless: bool) Json[] {
+    var out: Json[] = []
+    for t in templates {
+        if t.flag("serverless") != serverless { continue }
+        tid := t.text("id")
+        tname := t.text("name") != "" ? t.text("name") : tid
+        var descParts: string[] = []
+        if t.flag("official") { descParts.push("Runpod official") }
+        if t.text("image") != "" { descParts.push(t.text("image")) }
+        out.push(Json {
+            id: tid,
+            label: tname,
+            description: join(descParts, " · ")
+        })
+    }
+    return out
+}
+
+const PORTS_DEFAULT = "8888/http,22/tcp"
+const VCPU_DESCRIPTION = "A power of two, and valid for the flavor"
+
+export func buildCreateConfigFromData(typeId: string, data: Json) Json {
+    if typeId == "pod" {
+        gpus := data.rows("gpus")
+        cpus := data.rows("cpus")
+        dcs := data.rows("dcs")
+        templates := data.rows("templates")
+        volumes := data.rows("volumes")
+        auths := data.rows("auths")
+
+        var gpuOpts: Json[] = []
+        for g in sortGpuTypes(gpus) { gpuOpts.push(gpuOption(g)) }
+
+        var cpuOpts: Json[] = []
+        if cpus.length > 0 {
+            for c in cpus { cpuOpts.push(cpuOption(c)) }
+        } else {
+            cpuOpts = cpuFlavors()
+        }
+
+        var regions: Json[] = [Json { id: anySentinel(), label: "Any", location: "Wherever capacity is available" }]
+        for d in dcs { regions.push(regionOption(d, Json {}, false)) }
+
+        var tmplOpts: Json[] = [Json { id: noneSentinel(), label: "No template" }]
+        for opt in templateOptions(templates, false) { tmplOpts.push(opt) }
+
+        var volOpts: Json[] = [Json { id: noneSentinel(), label: "None" }]
+        for v in volumes {
+            vid := v.text("id")
+            vname := v.text("name") != "" ? v.text("name") : vid
+            vdc := v.text("dataCenter") != "" ? v.text("dataCenter") : "?"
+            volOpts.push(Json {
+                id: vid,
+                label: vname,
+                description: "" + v.num("size") + " GB in " + vdc + " (the pod is placed there)"
+            })
+        }
+
+        var authOpts: Json[] = [Json { id: noneSentinel(), label: "None (public image)" }]
+        for a in auths {
+            aid := a.text("id")
+            authOpts.push(Json { id: aid, label: a.text("name") != "" ? a.text("name") : aid })
+        }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json { placeholder: "my-pod" }),
+                    selectField("computeType", "Compute", [
+                        Json { id: "GPU", label: "GPU pod" },
+                        Json { id: "CPU", label: "CPU pod" }
+                    ], Json {}),
+                    selectField("gpuTypeId", "GPU Type", gpuOpts, Json {
+                        showWhen: Json { fieldKey: "computeType", fieldValue: "GPU" },
+                        description: "Hourly list prices per GPU; stock is Runpod's current availability"
+                    }),
+                    numField("gpuCount", "GPUs", 1, Json {
+                        minValue: 1,
+                        maxValue: 8,
+                        showWhen: Json { fieldKey: "computeType", fieldValue: "GPU" }
+                    }),
+                    selectField("cpuFlavorId", "CPU Flavor", cpuOpts, Json {
+                        showWhen: Json { fieldKey: "computeType", fieldValue: "CPU" }
+                    }),
+                    numField("vcpuCount", "vCPUs", 2, Json {
+                        minValue: 2,
+                        description: VCPU_DESCRIPTION,
+                        showWhen: Json { fieldKey: "computeType", fieldValue: "CPU" }
+                    }),
+                    selectField("cloudType", "Cloud", [
+                        Json { id: "SECURE", label: "Secure Cloud", description: "Runpod data centers, higher reliability" },
+                        Json { id: "COMMUNITY", label: "Community Cloud", description: "Vetted hosts, lower price" }
+                    ], Json {}),
+                    Json {
+                        key: "dataCenterId",
+                        label: "Data Center",
+                        kind: "region-picker",
+                        required: false,
+                        description: "Leave on Any to let Runpod place the pod wherever the GPU is free",
+                        regions,
+                        defaultValue: anySentinel(),
+                        filterByFieldKey: "gpuTypeId"
+                    },
+                    selectField("templateId", "Template", tmplOpts, Json { required: false }),
+                    textField("imageName", "Container Image", Json {
+                        required: false,
+                        placeholder: "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
+                        description: "Required unless a template is chosen"
+                    }),
+                    numField("containerDiskInGb", "Container Disk (GB)", 50, Json { minValue: 1 }),
+                    numField("volumeInGb", "Pod Volume (GB)", 20, Json {
+                        description: "Persistent across restarts. At least 10 GB, or 0 for none, in which case nothing survives a restart. Not used with a network volume",
+                        showWhen: Json { fieldKey: "computeType", fieldValue: "GPU" }
+                    }),
+                    textField("volumeMountPath", "Volume Mount Path", Json {
+                        defaultValue: "/workspace",
+                        description: "Where the pod volume or network volume is mounted"
+                    }),
+                    textField("ports", "Exposed Ports", Json {
+                        required: false,
+                        defaultValue: PORTS_DEFAULT,
+                        description: "Comma-separated port/protocol pairs. Runpod exposes nothing by default; 22/tcp enables direct SSH"
+                    }),
+                    selectField("networkVolumeId", "Network Volume", volOpts, Json { required: false }),
+                    selectField("containerRegistryAuthId", "Registry Credentials", authOpts, Json { required: false }),
+                    Json {
+                        key: "sshPublicKey",
+                        label: "SSH Public Key",
+                        kind: "ssh-key-picker",
+                        required: false,
+                        description: "Used as PUBLIC_KEY instead of the keys in your Runpod account settings. Leave empty to use those"
+                    },
+                    envField()
+                ]
+            }
+        }
+    }
+
+    if typeId == "serverless-endpoint" {
+        gpus := data.rows("gpus")
+        cpus := data.rows("cpus")
+        dcs := data.rows("dcs")
+        templates := data.rows("templates")
+        volumes := data.rows("volumes")
+
+        var poolByGpu = Json {}
+        for g in gpus {
+            if g.text("id") != "" && g.text("pool") != "" {
+                poolByGpu = poolByGpu.set(g.text("id"), jsonValue(g.text("pool")))
+            }
+        }
+
+        var svCpuOpts: Json[] = []
+        for c in cpus {
+            cPrice := c.get("price")
+            if cPrice.kind() == "object" && cPrice.num("serverlessPerVcpu") > 0 {
+                svCpuOpts.push(cpuOption(c))
+            }
+        }
+        if svCpuOpts.length == 0 {
+            for f in cpuFlavors() {
+                if !endsWith(f.text("id"), "m") {
+                    svCpuOpts.push(f)
+                }
+            }
+        }
+
+        var tmplOpts: Json[] = [Json { id: noneSentinel(), label: "No template" }]
+        for opt in templateOptions(templates, true) { tmplOpts.push(opt) }
+
+        var regions: Json[] = [Json { id: anySentinel(), label: "Any", location: "Every data center with capacity" }]
+        for d in dcs { regions.push(regionOption(d, poolByGpu, true)) }
+
+        var volOpts: Json[] = [Json { id: noneSentinel(), label: "None" }]
+        for v in volumes {
+            vid := v.text("id")
+            vname := v.text("name") != "" ? v.text("name") : vid
+            vdc := v.text("dataCenter") != "" ? v.text("dataCenter") : "?"
+            volOpts.push(Json {
+                id: vid,
+                label: vname,
+                description: "" + v.num("size") + " GB in " + vdc
+            })
+        }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json {}),
+                    selectField("templateId", "Serverless Template", tmplOpts, Json {
+                        required: false,
+                        description: "Copied when the endpoint is created; later edits to it do not apply"
+                    }),
+                    textField("imageName", "Container Image", Json {
+                        required: false,
+                        placeholder: "ghcr.io/acme/worker:latest",
+                        description: "Required unless a template is chosen"
+                    }),
+                    selectField("endpointType", "Routing", [
+                        Json { id: "QUEUE", label: "Queue", description: "Submit jobs through Runpod's queue" },
+                        Json { id: "LOAD_BALANCER", label: "Load balancer", description: "Send requests straight to paths your workers define" }
+                    ], Json {}),
+                    selectField("computeType", "Compute", [
+                        Json { id: "GPU", label: "GPU workers" },
+                        Json { id: "CPU", label: "CPU workers" }
+                    ], Json {}),
+                    selectField("gpuPool", "GPU Pool", poolOptions(sortGpuTypes(gpus)), Json {
+                        showWhen: Json { fieldKey: "computeType", fieldValue: "GPU" },
+                        description: "Workers run on whichever card in the pool has capacity"
+                    }),
+                    numField("gpuCount", "GPUs per Worker", 1, Json {
+                        minValue: 1,
+                        maxValue: 8,
+                        showWhen: Json { fieldKey: "computeType", fieldValue: "GPU" }
+                    }),
+                    selectField("cpuFlavorId", "CPU Flavor", svCpuOpts, Json {
+                        showWhen: Json { fieldKey: "computeType", fieldValue: "CPU" }
+                    }),
+                    numField("vcpuCount", "vCPUs per Worker", 2, Json {
+                        minValue: 2,
+                        description: VCPU_DESCRIPTION,
+                        showWhen: Json { fieldKey: "computeType", fieldValue: "CPU" }
+                    }),
+                    numField("workersMin", "Active Workers (min)", 0, Json {
+                        description: "Always-on workers bill continuously; 0 scales to zero"
+                    }),
+                    numField("workersMax", "Max Workers", 3, Json { minValue: 1 }),
+                    selectField("scalerType", "Scaling", [
+                        Json { id: "QUEUE_DELAY", label: "Queue delay", description: "Add workers when jobs wait too long. Queue routing only" },
+                        Json { id: "REQUEST_COUNT", label: "Request count", description: "Add workers by requests per worker. Required for a load balancer" }
+                    ], Json {}),
+                    numField("scalerValue", "Scaling Threshold", 4, Json {
+                        minValue: 0.5,
+                        description: "Seconds in queue, or requests per worker"
+                    }),
+                    numField("idleTimeout", "Idle Timeout (s)", 5, Json {
+                        minValue: 1,
+                        maxValue: 3600,
+                        description: "Not used by a queue endpoint scaling on request count"
+                    }),
+                    numField("executionTimeoutMs", "Execution Timeout (ms)", 300000, Json {
+                        minValue: 1,
+                        description: "How long one request may run before it fails"
+                    }),
+                    selectField("flashboot", "FlashBoot", [
+                        Json { id: "FLASHBOOT", label: "On", description: "Faster cold starts" },
+                        Json { id: "PRIORITY_FLASHBOOT", label: "On, with priority capacity", description: "Faster cold starts on priority capacity" },
+                        Json { id: "OFF", label: "Off" }
+                    ], Json {}),
+                    Json {
+                        key: "dataCenterId",
+                        label: "Data Center",
+                        kind: "region-picker",
+                        required: false,
+                        regions,
+                        defaultValue: anySentinel(),
+                        filterByFieldKey: "gpuPool"
+                    },
+                    selectField("networkVolumeId", "Network Volume", volOpts, Json { required: false })
+                ]
+            }
+        }
+    }
+
+    if typeId == "template" {
+        auths := data.rows("auths")
+        var authOpts: Json[] = [Json { id: noneSentinel(), label: "None (public image)" }]
+        for a in auths {
+            aid := a.text("id")
+            authOpts.push(Json { id: aid, label: a.text("name") != "" ? a.text("name") : aid })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json { description: "Must be unique in your account" }),
+                    textField("imageName", "Container Image", Json { placeholder: "ghcr.io/acme/worker:latest" }),
+                    selectField("isServerless", "Used For", [
+                        Json { id: "false", label: "Pods" },
+                        Json { id: "true", label: "Serverless workers" }
+                    ], Json {}),
+                    selectField("category", "Category", [
+                        Json { id: "NVIDIA", label: "NVIDIA GPU" },
+                        Json { id: "AMD", label: "AMD GPU" },
+                        Json { id: "CPU", label: "CPU" }
+                    ], Json {}),
+                    numField("containerDiskInGb", "Container Disk (GB)", 50, Json { minValue: 1 }),
+                    numField("volumeInGb", "Volume (GB)", 20, Json {
+                        description: "At least 10 GB, or 0 for none",
+                        showWhen: Json { fieldKey: "isServerless", fieldValue: "false" }
+                    }),
+                    textField("volumeMountPath", "Volume Mount Path", Json {
+                        defaultValue: "/workspace",
+                        showWhen: Json { fieldKey: "isServerless", fieldValue: "false" }
+                    }),
+                    textField("ports", "Exposed Ports", Json { required: false, defaultValue: PORTS_DEFAULT }),
+                    textField("startCommand", "Start Command", Json {
+                        required: false,
+                        description: "Overrides the image CMD; leave empty to use the image's own"
+                    }),
+                    selectField("containerRegistryAuthId", "Registry Credentials", authOpts, Json { required: false }),
+                    envField()
+                ]
+            }
+        }
+    }
+
+    if typeId == "network-volume" {
+        dcs := data.rows("dcs")
+        var regions: Json[] = []
+        for d in dcs {
+            if d.rows("networkVolumeTypes").length > 0 {
+                var r = Json { id: d.text("id"), label: d.text("id") }
+                if d.text("name") != "" { r = r.set("location", jsonValue(d.text("name"))) }
+                regions.push(r)
+            }
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json {}),
+                    Json {
+                        key: "dataCenterId",
+                        label: "Data Center",
+                        kind: "region-picker",
+                        required: true,
+                        description: "Only data centers that support network storage are listed",
+                        regions
+                    },
+                    numField("size", "Size (GB)", 50, Json {
+                        minValue: 10,
+                        maxValue: 4096,
+                        description: "Can be grown later, never shrunk"
+                    }),
+                    selectField("storageType", "Storage Tier", [
+                        Json { id: "default", label: "Data center default" },
+                        Json { id: "STANDARD", label: "Standard" },
+                        Json { id: "HIGH_PERFORMANCE", label: "High performance" }
+                    ], Json {})
+                ]
+            }
+        }
+    }
+
+    if typeId == "container-registry-auth" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("name", "Name", Json { description: "Must be unique in your account" }),
+                    textField("username", "Registry Username", Json {}),
+                    Json {
+                        key: "password",
+                        label: "Registry Password or Token",
+                        kind: "password",
+                        required: true
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "ssh-key" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    textField("publicKey", "Public Key", Json {
+                        multiline: true,
+                        placeholder: "ssh-ed25519 AAAA… me@laptop"
+                    }),
+                    textField("name", "Name", Json {
+                        required: false,
+                        description: "Stored as the key's comment when the key has none"
+                    })
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, config: null, error: "Runpod plugin: \"" + typeId + "\" cannot be created" }
+}

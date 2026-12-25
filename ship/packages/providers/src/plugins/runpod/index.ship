@@ -1,0 +1,110 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { embed } from "std/embed"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createRunpodClient } from "./client"
+import { runpodRemediationCommands } from "./remediation"
+import { parseRunpodStatusFeed } from "./status_feed"
+import { runpodTerraformExport, mapRunpodTerraformResource } from "./terraform"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(runpodTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapRunpodTerraformResource(resource))
+    })
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createRunpodClient(creds, types, services),
+        testCredentials: testCredentials(),
+        remediationCommands: (finding: Json) => runpodRemediationCommands(finding),
+        parseStatusFeed: (body: string) => feedRows(parseRunpodStatusFeed(body)),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { feedProblem } from "@infrawrench/ship-plugin-base"
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "runpod")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "runpod manifest should be valid")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"pods\":[],\"pagination\":{\"hasNextPage\":false}}"
+        })
+        match p.createClient(Json {}, mock.services) {
+            null => assert(true),
+            _ => fail("expected null client for empty credentials")
+        }
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":pod_1",
+                    pluginId: "runpod",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    externalId: "pod_1",
+                    displayName: "GPU Pod",
+                    name: "GPU Pod",
+                    status: "running",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources(pod) should succeed")
+                assertEq(replyJson(listReply).kind(), "array")
+            },
+            _ => fail("expected PluginClient")
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "runpod should define parseStatusFeed")
+        if parseFeed != null {
+            emptyIncidents := parseFeed("{\"included\":[]}")
+            assertEq(emptyIncidents.length, 0)
+            assert(feedProblem(parseFeed("")) != "")
+        }
+    }
+}

@@ -1,0 +1,1292 @@
+import { deliveryTargets } from "../delivery_schedule"
+import { inOrder } from "../ordered"
+import { businessMetricRoutes } from "../business_metrics"
+import { canSee, giveToCreator, sharesOf, sharesOfRole, visible } from "../sharing"
+import { customGraphRoutes } from "../custom_graphs"
+import { importerRoutes } from "../metric_imports"
+import { networkFlowRoutes } from "../network_reports"
+import { listRoles, roleOfMember } from "../team"
+import { grants } from "../permissions"
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { SqlDb, sqlQueryOne } from "std/sql"
+import { dict, includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, endsWith, split, join, len, substring } from "std/str"
+import { round, trunc, finite, parseNumber } from "std/math"
+import { utcMillis, isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices, Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import {
+    nowUnix,
+    newId,
+    listDomainRecords,
+    listDomainRecordsFiltered,
+    getDomainRecord,
+    upsertDomainRecord,
+    patchDomainRecord,
+    deleteDomainRecord,
+    createdIso,
+    updatedIso,
+    appendRoutes
+} from "../store"
+import { currentMillis, jsonColumn, recordAuditEvent, recordBareEvent, stringsOf, timeOrNull } from "../auth"
+import { addSchedule } from "../delivery_schedules"
+import { costRows, ownerForNew, viewOf } from "../cost_rows"
+import { aiAttributionRoutes } from "../ai_sources"
+import { findRow, findRows, rowsOrLog } from "../found"
+import { EfficiencyRun, efficiencyCsv, efficiencyOptions, efficiencyRecords, efficiencyValues, runEfficiency } from "../k8s_efficiency"
+import { createWidget, deleteDashboard, deleteWidget, duplicateWidget, pinResource, pinWorkflow, previewKpi, reorderCards, unpinResource, unpinWorkflow, updateWidget } from "../dashboard_cards"
+import { addSchedule, changeSchedule, dropSchedule, everySchedule, schedulesOf, sendSchedule } from "../dashboard_schedules"
+import { cardStates } from "../pinned"
+import { seriesBetween } from "../metrics"
+import { dashboardFile } from "../documents"
+
+// ==================== DOMAIN RECORD KEYS ====================
+
+const DOM_DASHBOARDS = "dashboards"
+const DOM_DASHBOARD_PINS = "dashboard_pins"
+const DOM_DASHBOARD_WF_PINS = "dashboard_workflow_pins"
+const DOM_DASHBOARD_WIDGETS = "dashboard_widgets"
+
+
+const DOM_K8S_EFF_REPORTS = "k8s_efficiency_reports"
+
+
+// External domain keys referenced for read enrichment & cross-domain validation
+const DOM_WORKFLOWS = "workflows"
+
+const DAY_MS = 86400000
+
+// ==================== SHARED PURE HELPERS ====================
+
+func isoFromSec(sec: number) string {
+    return isoFromMillis(sec * 1000)
+}
+
+func emptyStringList() string[] {
+    var out: string[] = []
+    return out
+}
+
+func isoDayFromMs(ms: number) string {
+    s := isoFromMillis(ms)
+    if len(s) < 10 { return "1970-01-01" }
+    return substring(s, 0, 10)
+}
+
+func todayIsoDay(ctx: RouteContext) string {
+    return isoDayFromMs(nowUnix(ctx) * 1000)
+}
+
+func parseDayMs(s: string) number {
+    parts := split(s, "-")
+    if parts.length != 3 { return 0 }
+    y := parseNumber(parts[0])
+    m := parseNumber(parts[1])
+    d := parseNumber(parts[2])
+    return utcMillis(y, m, d)
+}
+
+struct DayWindow {
+    valid: bool
+    startDay: string
+    endDay: string
+    errMsg: string
+}
+
+func parseIntQuery(raw: string, fallback: number, minVal: number, maxVal: number) number {
+    cleaned := trim(raw)
+    if cleaned == "" { return fallback }
+    if !testPattern("^-?[0-9]+$", "", cleaned) { return -999999 }
+    n := parseNumber(cleaned)
+    if !finite(n) || trunc(n) != n { return -999999 }
+    if n < minVal || n > maxVal { return -999999 }
+    return n
+}
+
+func round4(n: number) number {
+    return round(n * 10000) / 10000
+}
+
+func slugifyName(raw: string, fallback: string) string {
+    lower := toLower(trim(raw))
+    var out = ""
+    var prevDash = false
+    var i = 0
+    for i < len(lower) {
+        ch := substring(lower, i, i + 1)
+        if testPattern("^[a-z0-9]$", "", ch) {
+            out = out + ch
+            prevDash = false
+        } else if !prevDash && len(out) > 0 {
+            out = out + "-"
+            prevDash = true
+        }
+        i = i + 1
+    }
+    if endsWith(out, "-") && len(out) > 0 {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out != "" ? out : fallback
+}
+
+func sortStringsAsc(items: string[]) string[] {
+    var out: string[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        key := out[i]
+        var j = i - 1
+        for j >= 0 && out[j] > key {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = key
+        i = i + 1
+    }
+    return out
+}
+
+func sortJsonByTextAsc(items: Json[], field: string) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curKey := toLower(cur.text(field))
+        var j = i - 1
+        for j >= 0 && toLower(out[j].text(field)) > curKey {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func sortJsonByNumAsc(items: Json[], field: string) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curVal := cur.num(field)
+        var j = i - 1
+        for j >= 0 && out[j].num(field) > curVal {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func sortJsonByNumDesc(items: Json[], field: string) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curVal := cur.num(field)
+        var j = i - 1
+        for j >= 0 && out[j].num(field) < curVal {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+func resolvePluginFor(ctx: RouteContext, pluginId: string) Plugin | null {
+    if ctx.services.plugins != null {
+        plugMap := ctx.services.plugins
+        if plugMap.has(pluginId) {
+            return plugMap.getOr(pluginId, null)
+        }
+    }
+    return installedPlugin(pluginId)
+}
+
+func findOrgAccount(db: SqlDb, orgId: string, accountId: string) Json {
+    return match sqlQueryOne(
+        db,
+        "SELECT id, plugin_id, display_name, 'active' AS status, created_at, updated_at FROM accounts WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL",
+        [jsonValue(orgId), jsonValue(accountId)]
+    ) {
+        err(_) => Json {},
+        ok(row) => {
+            if !row.present() || row.text("id") == "" { return Json {} }
+            return row
+        },
+    }
+}
+
+func findOrgResource(db: SqlDb, orgId: string, resourceId: string) Json {
+    return match sqlQueryOne(
+        db,
+        "SELECT id, account_id, plugin_id, resource_type_id, external_id, display_name, COALESCE(fields_json->>'region', '') AS region, COALESCE(fields_json->>'status', '') AS status, CAST(fields_json AS TEXT) AS fields_json, CAST(outputs_json AS TEXT) AS outputs_json FROM resources WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL",
+        [jsonValue(orgId), jsonValue(resourceId)]
+    ) {
+        err(_) => Json {},
+        ok(row) => {
+            if !row.present() || row.text("id") == "" { return Json {} }
+            return row
+        },
+    }
+}
+
+// ==================== SECTION 1: DASHBOARDS & NOTIFICATIONS ====================
+
+func alwaysValidTabKinds() string[] {
+    return [
+        "agents", "costs", "savings", "cost-reports", "resource-reports",
+        "cost-canvases", "k8s-efficiency", "invoices", "graph", "logs",
+        "changes", "expiring", "posture", "crypto", "vulnerabilities",
+        "compliance", "access-review", "jit-access", "offboarding", "backups",
+        "home", "wallboard", "calendar", "runbooks", "query-monitors", "dns",
+        "iac", "environment-diff", "environments", "env-files", "ssh-fanout",
+        "metric-alerts", "probes", "heartbeats", "status-pages", "quotas",
+        "price-catalog", "migration-estimates", "incidents", "slos", "services",
+        "delivery", "ci", "workflows", "settings"
+    ]
+}
+
+func formatDashboardFull(rec: Json, orgId: string) Json {
+    createdIso := rec.text("createdAtIso") != "" ? rec.text("createdAtIso") : isoFromSec(rec.num("createdAt"))
+    updatedIso := rec.text("updatedAtIso") != "" ? rec.text("updatedAtIso") : isoFromSec(rec.num("updatedAt"))
+    return Json {
+        id: rec.text("id"),
+        organizationId: orgId,
+        name: rec.text("name"),
+        isDefault: rec.flag("isDefault"),
+        createdAt: createdIso,
+        updatedAt: updatedIso,
+        deletedAt: jsonValue(null),
+        syncVersion: rec.num("syncVersion")
+    }
+}
+
+func formatWidgetCard(rec: Json) Json {
+    cfg := rec.get("config").present() && rec.get("config").kind() == "object" ? rec.get("config") : Json {}
+    return Json {
+        id: rec.text("id"),
+        dashboardId: rec.text("dashboardId"),
+        kind: rec.text("kind"),
+        title: rec.text("title"),
+        config: cfg,
+        gridX: rec.num("gridX"),
+        gridY: rec.num("gridY"),
+        gridW: rec.num("gridW"),
+        gridH: rec.num("gridH")
+    }
+}
+
+func ensureOrgDefaultDashboard(ctx: RouteContext, orgId: string) Json {
+    for d in listDomainRecords(ctx.db, DOM_DASHBOARDS, orgId) { if d.flag("isDefault") { return d } }
+    id := newId("dash")
+    return upsertDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, id, Json { id, organizationId: orgId, name: "Home", isDefault: true, syncVersion: 0 }, nowUnix(ctx))
+}
+
+func listSystemAndCustomRoles(services: ApiServices, orgId: string) Json[] {
+    var out: Json[] = []
+    for r in listRoles(services, orgId) {
+        out.push(Json {
+            roleId: r.text("id"),
+            roleName: r.text("name"),
+            isSystem: r.flag("isSystem"),
+            systemKey: r.get("systemKey"),
+            canReadDashboards: grants(stringsOf(r.get("permissions")), "dashboards:read"),
+            seesAll: grants(stringsOf(r.get("permissions")), "sharing:override")
+        })
+    }
+    return out
+}
+
+func findRole(services: ApiServices, orgId: string, roleId: string) Json {
+    roles := listSystemAndCustomRoles(services, orgId)
+    for r in roles {
+        if r.text("roleId") == roleId { return r }
+    }
+    return Json {}
+}
+
+func roleDefaultOf(db: SqlDb, orgId: string, roleId: string) string {
+    return findRow(db, "SELECT default_dashboard_id FROM roles WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(roleId)]).row.text("default_dashboard_id")
+}
+
+// "" when stored.
+func setMyDefault(ctx: RouteContext, orgId: string, dashboardId: string) string {
+    picked := dashboardId != "" ? jsonValue(dashboardId) : jsonValue(null)
+    return findRow(ctx.db, "UPDATE organization_members SET default_dashboard_id = $1 WHERE organization_id = $2 AND user_id = $3 RETURNING user_id", [picked, jsonValue(orgId), jsonValue(ctx.principal.userId)]).problem
+}
+
+func setRoleDefault(ctx: RouteContext, orgId: string, roleId: string, dashboardId: string) string {
+    picked := dashboardId != "" ? jsonValue(dashboardId) : jsonValue(null)
+    return findRow(ctx.db, "UPDATE roles SET default_dashboard_id = $1, updated_at = $2 WHERE organization_id = $3 AND id = $4 RETURNING id", [picked, jsonValue(isoFromSec(nowUnix(ctx))), jsonValue(orgId), jsonValue(roleId)]).problem
+}
+
+func resolveCallerDefaultDashboard(ctx: RouteContext, orgId: string) Json {
+    orgDef := ensureOrgDefaultDashboard(ctx, orgId)
+    orgDefId := orgDef.text("id")
+    userId := ctx.principal.userId
+
+    var userPickId = ""
+    if userId != "" {
+        userPickId = findRow(ctx.db, "SELECT default_dashboard_id FROM organization_members WHERE organization_id = $1 AND user_id = $2", [jsonValue(orgId), jsonValue(userId)]).row.text("default_dashboard_id")
+    }
+
+    // Look up role default for caller's role
+    var roleDefObj = jsonValue(null)
+    var rolePickId = ""
+    if ctx.principal.userId != "" {
+        roleInfo := findRole(ctx.services, orgId, roleOfMember(ctx.services, orgId, ctx.principal.userId).text("id"))
+        if roleInfo.text("roleId") != "" {
+            roleDefault := roleDefaultOf(ctx.db, orgId, roleInfo.text("roleId"))
+            if roleDefault != "" {
+                rolePickId = roleDefault
+                roleDefObj = Json {
+                    roleId: roleInfo.text("roleId"),
+                    roleName: roleInfo.text("roleName"),
+                    dashboardId: rolePickId
+                }
+            }
+        }
+    }
+
+    shares := sharesOf(ctx, orgId, "dashboard")
+    var skipped: string[] = []
+    var chosen = orgDef
+    var source = "org"
+
+    if userPickId != "" {
+        uDash := getDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, userPickId)
+        if uDash.text("id") != "" && visible(shares, userPickId) {
+            chosen = uDash
+            source = "user"
+        } else {
+            skipped.push("user")
+        }
+    }
+
+    if source == "org" && rolePickId != "" {
+        rDash := getDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, rolePickId)
+        if rDash.text("id") != "" && visible(shares, rolePickId) {
+            chosen = rDash
+            source = "role"
+        } else {
+            skipped.push("role")
+        }
+    }
+
+    return Json {
+        dashboardId: chosen.text("id"),
+        dashboardName: chosen.text("name"),
+        source,
+        userDefaultDashboardId: userPickId != "" ? jsonValue(userPickId) : jsonValue(null),
+        roleDefault: roleDefObj,
+        orgDefaultDashboardId: orgDefId,
+        skipped
+    }
+}
+
+func loadDashboardCards(db: SqlDb, orgId: string, dashboardId: string) Json {
+    rawPins := sortJsonByNumAsc(listDomainRecordsFiltered(db, DOM_DASHBOARD_PINS, orgId, "dashboardId", dashboardId), "gridX")
+    // A card of a deleted resource stays in the table, but is not shown.
+    shown := dict<bool>()
+    for row in rowsOrLog(db, "[dashboards] pins", "SELECT p.id FROM dashboard_pins p JOIN resources r ON r.id = p.resource_id WHERE p.dashboard_id = $1 AND p.deleted_at IS NULL AND r.deleted_at IS NULL", [jsonValue(dashboardId)]) { shown.put(row.text("id"), true) }
+    var pins: Json[] = []
+    for p in rawPins {
+        if !shown.has(p.text("id")) { continue }
+        pins.push(Json {
+            pinId: p.text("id"),
+            resourceId: p.text("resourceId"),
+            gridX: p.num("gridX"),
+            gridY: p.num("gridY"),
+            gridW: p.num("gridW") > 0 ? p.num("gridW") : 1,
+            gridH: p.num("gridH") > 0 ? p.num("gridH") : 1
+        })
+    }
+
+    rawWfPins := sortJsonByNumAsc(listDomainRecordsFiltered(db, DOM_DASHBOARD_WF_PINS, orgId, "dashboardId", dashboardId), "gridX")
+    var workflowPins: Json[] = []
+    for wp in rawWfPins {
+        wfId := wp.text("workflowId")
+        wf := getDomainRecord(db, DOM_WORKFLOWS, orgId, wfId)
+        if wf.text("id") == "" { continue }
+        latest := findRow(db, "SELECT status FROM workflow_runs WHERE workflow_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1", [jsonValue(wfId)]).row
+        values := dict<Json>()
+        for held in rowsOrLog(db, "[dashboards] metrics", "SELECT key, CAST(value AS TEXT) AS value FROM workflow_metrics WHERE workflow_id = $1 AND deleted_at IS NULL", [jsonValue(wfId)]) { values.put(held.text("key"), held.text("value") != "" ? jsonColumn(held, "value") : jsonValue(null)) }
+        var metricList: Json[] = []
+        for def in wf.rows("metricDefs") {
+            value := values.getOr(def.text("key"), jsonValue(null))
+            metricList.push(Json { key: def.get("key"), label: def.get("label").present() ? def.get("label") : def.get("key"), unit: def.text("unit") != "" ? def.get("unit") : jsonValue(null), value: value.present() ? value : jsonValue(null) })
+        }
+        workflowPins.push(Json {
+            pinId: wp.text("id"),
+            workflowId: wfId,
+            gridX: wp.num("gridX"),
+            name: wf.text("name"),
+            lastRunAt: wf.text("lastRunAtIso") != "" ? wf.get("lastRunAtIso") : jsonValue(null),
+            lastStatus: latest.present() ? latest.get("status") : jsonValue(null),
+            metrics: metricList
+        })
+    }
+
+    rawWidgets := sortJsonByNumAsc(listDomainRecordsFiltered(db, DOM_DASHBOARD_WIDGETS, orgId, "dashboardId", dashboardId), "gridX")
+    var widgets: Json[] = []
+    for w in rawWidgets {
+        widgets.push(formatWidgetCard(w))
+    }
+
+    return Json { pins, workflowPins, widgets }
+}
+
+
+// The cards the caller may see: one showing a report or canvas that isn't
+// shared with them is left out.
+func shownCards(ctx: RouteContext, orgId: string, dashboardId: string) Json {
+    cards := loadDashboardCards(ctx.db, orgId, dashboardId)
+    reports := sharesOf(ctx, orgId, "cost_report")
+    canvases := sharesOf(ctx, orgId, "cost_canvas")
+    var out: Json[] = []
+    for w in cards.rows("widgets") {
+        if w.text("kind") == "cost_report" && !visible(reports, w.get("config").text("reportId")) { continue }
+        if w.text("kind") == "cost_canvas" && !visible(canvases, w.get("config").text("canvasId")) { continue }
+        out.push(w)
+    }
+    return cards.set("widgets", jsonValue(out))
+}
+
+func dashboardsRoutes() Route[] {
+    return [
+        // 1. GET /api/org/:orgId/dashboard-notifications
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dashboard-notifications",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => everySchedule(ctx)
+        },
+        // 2. GET /api/org/:orgId/dashboards
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dashboards",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                resolved := resolveCallerDefaultDashboard(ctx, orgId)
+                resolvedId := resolved.text("dashboardId")
+                var out: Json[] = []
+                for d in inOrder(ctx.db, "dashboards", "is_default DESC, created_at", DOM_DASHBOARDS, orgId) {
+                    out.push(Json {
+                        id: d.text("id"),
+                        name: d.text("name"),
+                        isDefault: d.flag("isDefault"),
+                        isResolvedDefault: d.text("id") == resolvedId
+                    })
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // 3. POST /api/org/:orgId/dashboards
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.get("name").kind() != "string" {
+                    return jsonError(400, "name must be a string")
+                }
+                name := ctx.bodyJson.text("name")
+                stamp := nowUnix(ctx)
+                iso := isoFromSec(stamp)
+                dashId := newId("dash")
+                saved := upsertDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, dashId, Json {
+                    id: dashId,
+                    organizationId: orgId,
+                    name,
+                    isDefault: false,
+                    syncVersion: 0,
+                    createdByUserId: ctx.principal.userId,
+                    createdAtIso: iso,
+                    updatedAtIso: iso
+                }, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                giveToCreator(ctx.db, orgId, "dashboard", dashId, ctx.principal.userId)
+                return httpJson(200, formatDashboardFull(saved, orgId), Json {})
+            }
+        },
+        // 4. GET /api/org/:orgId/dashboards/default
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dashboards/default",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, resolveCallerDefaultDashboard(ctx, orgId), Json {})
+            }
+        },
+        // 5. GET /api/org/:orgId/dashboards/default/full
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dashboards/default/full",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                resolution := resolveCallerDefaultDashboard(ctx, orgId)
+                dashId := resolution.text("dashboardId")
+                dash := getDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, dashId)
+                if dash.text("id") == "" || !canSee(ctx, orgId, "dashboard", dashId) { return jsonError(404, "Not found") }
+                cards := shownCards(ctx, orgId, dashId)
+                return httpJson(200, Json {
+                    dashboard: formatDashboardFull(dash, orgId),
+                    pins: cards.get("pins"),
+                    workflowPins: cards.get("workflowPins"),
+                    widgets: cards.get("widgets"),
+                    resolution
+                }, Json {})
+            }
+        },
+        // 6. PUT /api/org/:orgId/dashboards/default/me
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/dashboards/default/me",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                dashId := trim(ctx.bodyJson.text("dashboardId"))
+                if dashId == "" { return jsonError(400, "dashboardId is required") }
+                dash := getDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, dashId)
+                if dash.text("id") == "" { return jsonError(404, "Dashboard not found") }
+                if setMyDefault(ctx, orgId, dashId) != "" { return jsonError(500, "Internal Server Error") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "dashboard.default.user.set", "dashboard", dashId, Json { name: dash.text("name") })
+                return httpJson(200, resolveCallerDefaultDashboard(ctx, orgId), Json {})
+            }
+        },
+        // 7. DELETE /api/org/:orgId/dashboards/default/me
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/dashboards/default/me",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                userId := ctx.principal.userId != "" ? ctx.principal.userId : "caller"
+                if setMyDefault(ctx, orgId, "") != "" { return jsonError(500, "Internal Server Error") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "dashboard.default.user.clear", "user", userId, Json {})
+                return httpJson(200, resolveCallerDefaultDashboard(ctx, orgId), Json {})
+            }
+        },
+        // 8. POST /api/org/:orgId/dashboards/kpi
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/kpi",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => previewKpi(ctx)
+        },
+        // 9. POST /api/org/:orgId/dashboards/pin
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/pin",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => pinResource(ctx, paramOf(ctx, "orgId"))
+        },
+        // 10. GET /api/org/:orgId/dashboards/pin/:pinId
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dashboards/pin/:pinId",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pinId := paramOf(ctx, "pinId")
+                pin := getDomainRecord(ctx.db, DOM_DASHBOARD_PINS, orgId, pinId)
+                if pin.text("id") == "" { return jsonError(404, "Pin not found") }
+                dash := getDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, pin.text("dashboardId"))
+                if dash.text("id") == "" { return jsonError(404, "Pin not found") }
+                resRow := findOrgResource(ctx.db, orgId, pin.text("resourceId"))
+                if resRow.text("id") == "" { return jsonError(404, "Pin not found") }
+
+                pluginId := resRow.text("plugin_id")
+                resTypeId := resRow.text("resource_type_id")
+                plug := resolvePluginFor(ctx, pluginId)
+                var pluginLogoSvg = ""
+                var pluginDisplayName = pluginId
+                var iconKey = ""
+                var showcase: Json[] = []
+                if plug != null {
+                    pluginLogoSvg = plug.manifest.text("logoSvg")
+                    if plug.manifest.text("displayName") != "" {
+                        pluginDisplayName = plug.manifest.text("displayName")
+                    }
+                    for rt in plug.resourceTypes {
+                        if rt.text("id") == resTypeId {
+                            iconKey = rt.text("iconKey")
+                            if rt.get("fields").kind() == "array" {
+                                for f in rt.rows("fields") {
+                                    if f.flag("showcase") {
+                                        showcase.push(Json {
+                                            key: f.text("key"),
+                                            label: f.text("label") != "" ? f.text("label") : f.text("key")
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                fieldsRaw := resRow.text("fields_json")
+                outputsRaw := resRow.text("outputs_json")
+                fieldsObj := fieldsRaw != "" ? readJson(fieldsRaw) : Json {}
+                outputsObj := outputsRaw != "" ? readJson(outputsRaw) : Json {}
+                probeStatus := cardStates(ctx.services, orgId, [resRow]).getOr(resRow.text("id"), Json { phase: "ok" })
+
+                var out = Json {
+                    pinId: pin.text("id"),
+                    resourceId: pin.text("resourceId"),
+                    gridX: pin.num("gridX"),
+                    gridY: pin.num("gridY"),
+                    gridW: pin.num("gridW") > 0 ? pin.num("gridW") : 1,
+                    gridH: pin.num("gridH") > 0 ? pin.num("gridH") : 1,
+                    displayName: resRow.text("display_name"),
+                    pluginId,
+                    resourceTypeId: resTypeId,
+                    accountId: resRow.text("account_id"),
+                    fieldsJson: fieldsObj,
+                    outputsJson: outputsObj,
+                    pluginLogoSvg,
+                    pluginDisplayName,
+                    showcase,
+                    status: probeStatus
+                }
+                if iconKey != "" { out = out.set("iconKey", jsonValue(iconKey)) }
+                return httpJson(200, out, Json {})
+            }
+        },
+        // 11. GET /api/org/:orgId/dashboards/pin/:pinId/range
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dashboards/pin/:pinId/range",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                pinId := paramOf(ctx, "pinId")
+                rawFrom := trim(ctx.req.queryParam("fromMs"))
+                rawTo := trim(ctx.req.queryParam("toMs"))
+                if rawFrom == "" || rawTo == "" {
+                    return jsonError(400, "Invalid fromMs/toMs")
+                }
+                fromMs := parseNumber(rawFrom)
+                toMs := parseNumber(rawTo)
+                if !finite(fromMs) || !finite(toMs) || fromMs >= toMs {
+                    return jsonError(400, "Invalid fromMs/toMs")
+                }
+                pin := getDomainRecord(ctx.db, DOM_DASHBOARD_PINS, orgId, pinId)
+                if pin.text("id") == "" { return jsonError(404, "Pin not found") }
+                resRow := findOrgResource(ctx.db, orgId, pin.text("resourceId"))
+                if resRow.text("id") == "" { return jsonError(404, "Pin not found") }
+                if resRow.text("resource_type_id") == "__account__" {
+                    var emptySeries: Json[] = []
+                    return httpJson(200, Json { series: emptySeries }, Json {})
+                }
+
+                return httpJson(200, Json { series: seriesBetween(ctx.db, orgId, resRow.text("id"), fromMs, toMs) }, Json {})
+            }
+        },
+        // 12. POST /api/org/:orgId/dashboards/probe
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/probe",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.get("items").kind() != "array" {
+                    return jsonError(400, "items must be an array")
+                }
+                var results = Json {}
+                var known: Json[] = []
+                for item in ctx.bodyJson.rows("items") {
+                    resId := item.text("resourceId")
+                    resRow := findOrgResource(ctx.db, orgId, resId)
+                    if resRow.text("id") == "" { results = results.set(resId, Json { phase: "error", "error": "Resource not found" }) } else { known.push(resRow) }
+                }
+                states := cardStates(ctx.services, orgId, known)
+                for r in known { results = results.set(r.text("id"), states.getOr(r.text("id"), Json { phase: "ok" })) }
+                return httpJson(200, results, Json {})
+            }
+        },
+        // 13. GET /api/org/:orgId/dashboards/role-defaults
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dashboards/role-defaults",
+            auth: "org",
+            permission: "team:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                roles := listSystemAndCustomRoles(ctx.services, orgId)
+                var out: Json[] = []
+                for row in rowsOrLog(ctx.db, "[dashboards] roles", "SELECT id, default_dashboard_id FROM roles WHERE organization_id = $1 ORDER BY created_at, id", [jsonValue(orgId)]) {
+                    var r = Json {}
+                    for one in roles { if one.text("roleId") == row.text("id") { r = one } }
+                    if !r.present() { continue }
+                    rid := row.text("id")
+                    dashId := row.text("default_dashboard_id")
+                    out.push(Json {
+                        roleId: rid,
+                        roleName: r.text("roleName"),
+                        isSystem: r.flag("isSystem"),
+                        systemKey: r.get("systemKey"),
+                        dashboardId: dashId != "" ? jsonValue(dashId) : jsonValue(null)
+                    })
+                }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // 14. PUT /api/org/:orgId/dashboards/role-defaults/:roleId
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/dashboards/role-defaults/:roleId",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                roleId := paramOf(ctx, "roleId")
+                dashId := trim(ctx.bodyJson.text("dashboardId"))
+                if dashId == "" { return jsonError(400, "dashboardId is required") }
+                roleInfo := findRole(ctx.services, orgId, roleId)
+                if roleInfo.text("roleId") == "" { return jsonError(404, "Role not found") }
+                dash := getDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, dashId)
+                if dash.text("id") == "" { return jsonError(404, "Dashboard not found") }
+                if !roleInfo.flag("canReadDashboards") {
+                    return jsonError(422, "The " + roleInfo.text("roleName") + " role cannot view dashboards (it lacks dashboards:read), so a default dashboard would never apply to it.")
+                }
+                canonRoleId := roleInfo.text("roleId")
+                if !roleInfo.flag("seesAll") && !visible(sharesOfRole(ctx.db, orgId, "dashboard", canonRoleId), dashId) {
+                    return jsonError(422, "This dashboard is not shared with the " + roleInfo.text("roleName") + " role. Share it with the role (or the whole organization) first.")
+                }
+                if setRoleDefault(ctx, orgId, canonRoleId, dashId) != "" { return jsonError(500, "Internal Server Error") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "dashboard.default.role.set", "role", canonRoleId, Json {
+                    roleName: roleInfo.text("roleName"),
+                    dashboardId: dashId,
+                    dashboardName: dash.text("name")
+                })
+                return httpJson(200, Json {
+                    roleId: canonRoleId,
+                    roleName: roleInfo.text("roleName"),
+                    isSystem: roleInfo.flag("isSystem"),
+                    systemKey: roleInfo.get("systemKey"),
+                    dashboardId: dashId
+                }, Json {})
+            }
+        },
+        // 15. DELETE /api/org/:orgId/dashboards/role-defaults/:roleId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/dashboards/role-defaults/:roleId",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                roleId := paramOf(ctx, "roleId")
+                roleInfo := findRole(ctx.services, orgId, roleId)
+                if roleInfo.text("roleId") == "" { return jsonError(404, "Role not found") }
+                canonRoleId := roleInfo.text("roleId")
+                if setRoleDefault(ctx, orgId, canonRoleId, "") != "" { return jsonError(500, "Internal Server Error") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "dashboard.default.role.clear", "role", canonRoleId, Json {
+                    roleName: roleInfo.text("roleName")
+                })
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // 16. POST /api/org/:orgId/dashboards/unpin
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/unpin",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => unpinResource(ctx, paramOf(ctx, "orgId"))
+        },
+        // 17. POST /api/org/:orgId/dashboards/validate-tabs
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/validate-tabs",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.get("tabs").kind() != "array" {
+                    return jsonError(400, "tabs must be an array")
+                }
+                alwaysValid := alwaysValidTabKinds()
+                var validTabIds: string[] = []
+                for tab in ctx.bodyJson.rows("tabs") {
+                    tabId := tab.text("id")
+                    target := tab.get("target")
+                    if tabId == "" || target.kind() != "object" { continue }
+                    kind := target.text("kind")
+                    if kind == "linux-app" { continue }
+                    if includes(alwaysValid, kind) {
+                        if !includes(validTabIds, tabId) { validTabIds.push(tabId) }
+                    } else if kind == "chat" {
+                        convId := target.text("conversationId")
+                        if convId == "" {
+                            if !includes(validTabIds, tabId) { validTabIds.push(tabId) }
+                        } else {
+                            // Only the caller's own, and not once put away.
+                            if findRow(ctx.db, "SELECT id FROM chat_conversations WHERE id = $1 AND organization_id = $2 AND user_id = $3 AND archived_at IS NULL", [jsonValue(convId), jsonValue(orgId), jsonValue(ctx.principal.userId)]).row.present() {
+                                if !includes(validTabIds, tabId) { validTabIds.push(tabId) }
+                            }
+                        }
+                    } else if kind == "dashboard" {
+                        did := target.text("dashboardId")
+                        if did != "" && getDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, did).text("id") != "" && canSee(ctx, orgId, "dashboard", did) {
+                            if !includes(validTabIds, tabId) { validTabIds.push(tabId) }
+                        }
+                    } else if kind == "account" {
+                        aid := target.text("accountId")
+                        if aid != "" && findOrgAccount(ctx.db, orgId, aid).text("id") != "" {
+                            if !includes(validTabIds, tabId) { validTabIds.push(tabId) }
+                        }
+                    } else if kind == "resource" {
+                        rid := target.text("resourceId")
+                        if rid != "" && findOrgResource(ctx.db, orgId, rid).text("id") != "" {
+                            if !includes(validTabIds, tabId) { validTabIds.push(tabId) }
+                        }
+                    }
+                }
+                return httpJson(200, Json { validTabIds }, Json {})
+            }
+        },
+        // 18. POST /api/org/:orgId/dashboards/widgets
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/widgets",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => createWidget(ctx, paramOf(ctx, "orgId"))
+        },
+        // 19. PATCH /api/org/:orgId/dashboards/widgets/:widgetId
+        Route {
+            method: "PATCH",
+            pattern: "/api/org/:orgId/dashboards/widgets/:widgetId",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => updateWidget(ctx, paramOf(ctx, "orgId"), paramOf(ctx, "widgetId"))
+        },
+        // 20. DELETE /api/org/:orgId/dashboards/widgets/:widgetId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/dashboards/widgets/:widgetId",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => deleteWidget(ctx, paramOf(ctx, "orgId"), paramOf(ctx, "widgetId"))
+        },
+        // 21. POST /api/org/:orgId/dashboards/widgets/:widgetId/duplicate
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/widgets/:widgetId/duplicate",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => duplicateWidget(ctx, paramOf(ctx, "orgId"), paramOf(ctx, "widgetId"))
+        },
+        // 22. POST /api/org/:orgId/dashboards/workflow-pin
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/workflow-pin",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => pinWorkflow(ctx, paramOf(ctx, "orgId"))
+        },
+        // 23. POST /api/org/:orgId/dashboards/workflow-unpin
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/workflow-unpin",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => unpinWorkflow(ctx, paramOf(ctx, "orgId"))
+        },
+        // 24. GET /api/org/:orgId/dashboards/:id
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dashboards/:id",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                dashId := paramOf(ctx, "id")
+                dash := getDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, dashId)
+                if dash.text("id") == "" || !canSee(ctx, orgId, "dashboard", dashId) { return jsonError(404, "Not found") }
+                cards := shownCards(ctx, orgId, dashId)
+                return httpJson(200, Json {
+                    dashboard: formatDashboardFull(dash, orgId),
+                    pins: cards.get("pins"),
+                    workflowPins: cards.get("workflowPins"),
+                    widgets: cards.get("widgets")
+                }, Json {})
+            }
+        },
+        // 25. DELETE /api/org/:orgId/dashboards/:id
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/dashboards/:id",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => deleteDashboard(ctx, paramOf(ctx, "orgId"), paramOf(ctx, "id"))
+        },
+        // 26. GET /api/org/:orgId/dashboards/:id/notifications
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dashboards/:id/notifications",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => schedulesOf(ctx)
+        },
+        // 27. POST /api/org/:orgId/dashboards/:id/notifications
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/:id/notifications",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => addSchedule(ctx)
+        },
+        // 28. GET /api/org/:orgId/dashboards/:id/notifications/targets
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dashboards/:id/notifications/targets",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                dashId := paramOf(ctx, "id")
+                if getDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, dashId).text("id") == "" {
+                    return jsonError(404, "Dashboard not found")
+                }
+                return httpJson(200, deliveryTargets(ctx.db, orgId), Json {})
+            }
+        },
+        // 29. PUT /api/org/:orgId/dashboards/:id/notifications/:notificationId
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/dashboards/:id/notifications/:notificationId",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => changeSchedule(ctx)
+        },
+        // 30. DELETE /api/org/:orgId/dashboards/:id/notifications/:notificationId
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/dashboards/:id/notifications/:notificationId",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => dropSchedule(ctx)
+        },
+        // 31. POST /api/org/:orgId/dashboards/:id/notifications/:notificationId/send
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/:id/notifications/:notificationId/send",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => sendSchedule(ctx)
+        },
+        // 32. GET /api/org/:orgId/dashboards/:id/pdf
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/dashboards/:id/pdf",
+            auth: "org",
+            permission: "dashboards:read",
+            handler: (ctx: RouteContext) => dashboardFile(ctx)
+        },
+        // 33. POST /api/org/:orgId/dashboards/:id/rename
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/:id/rename",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                dashId := paramOf(ctx, "id")
+                if ctx.bodyJson.get("name").kind() != "string" {
+                    return jsonError(400, "name must be a string")
+                }
+                name := ctx.bodyJson.text("name")
+                existing := getDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, dashId)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+                stamp := nowUnix(ctx)
+                upd := patchDomainRecord(ctx.db, DOM_DASHBOARDS, orgId, dashId, Json {
+                    name,
+                    updatedAtIso: isoFromSec(stamp)
+                }, stamp)
+                if upd.text("id") == "" { return jsonError(500, "Could not save this change") }
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // 34. POST /api/org/:orgId/dashboards/:id/reorder
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/dashboards/:id/reorder",
+            auth: "org",
+            permission: "dashboards:write",
+            handler: (ctx: RouteContext) => reorderCards(ctx, paramOf(ctx, "orgId"), paramOf(ctx, "id"))
+        }
+    ]
+}
+
+// ==================== SECTION 2: CUSTOM GRAPHS ====================
+
+
+// ==================== SECTION 3: BUSINESS METRICS ====================
+
+// ==================== SECTION 4: KUBERNETES EFFICIENCY REPORTS ====================
+
+func formatK8sEfficiencyReport(rec: Json) Json {
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        description: rec.get("description").kind() == "string" ? rec.get("description") : jsonValue(null),
+        config: rec.get("config").kind() == "object" ? rec.get("config") : Json {},
+        folderId: rec.get("folderId").kind() == "string" ? rec.get("folderId") : jsonValue(null),
+        createdByUserId: rec.text("createdByUserId") != "" ? jsonValue(rec.text("createdByUserId")) : jsonValue(null),
+        createdAt: createdIso(rec),
+        updatedAt: updatedIso(rec)
+    }
+}
+
+func efficiencyReply(run: EfficiencyRun) HttpReply {
+    return run.problem != "" ? jsonError(503, run.problem) : httpJson(200, run.result, Json {})
+}
+
+func k8sEfficiencyReportsRoutes() Route[] {
+    return [
+        // 67. GET /api/org/:orgId/k8s-efficiency-reports
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/k8s-efficiency-reports",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                all := sortJsonByTextAsc(listDomainRecords(ctx.db, DOM_K8S_EFF_REPORTS, orgId), "name")
+                var out: Json[] = []
+                for r in all { out.push(formatK8sEfficiencyReport(r)) }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        // 68. POST /api/org/:orgId/k8s-efficiency-reports
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/k8s-efficiency-reports",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                name := trim(ctx.bodyJson.text("name"))
+                if name == "" || len(name) > 120 {
+                    return jsonError(400, "name must be between 1 and 120 characters")
+                }
+                desc := trim(ctx.bodyJson.text("description"))
+                if len(ctx.bodyJson.text("description")) > 2000 {
+                    return jsonError(400, "description must be at most 2000 characters")
+                }
+                folderId := ctx.bodyJson.get("folderId").kind() == "string" ? ctx.bodyJson.get("folderId") : jsonValue(null)
+                if folderId.asText() != "" && getDomainRecord(ctx.db, "cost_report_folders", orgId, folderId.asText()).text("id") == "" { return jsonError(400, "Unknown folder.") }
+                stamp := nowUnix(ctx)
+                rid := newId("k8seff")
+                saved := upsertDomainRecord(ctx.db, DOM_K8S_EFF_REPORTS, orgId, rid, Json {
+                    id: rid,
+                    name,
+                    description: desc != "" ? jsonValue(desc) : jsonValue(null),
+                    config: ctx.bodyJson.get("config"),
+                    folderId,
+                    createdByUserId: ctx.principal.userId
+                }, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "kubernetes_efficiency_report.create", "kubernetes_efficiency_report", rid, Json { name })
+                return httpJson(200, formatK8sEfficiencyReport(saved), Json {})
+            }
+        },
+        // 69. GET /api/org/:orgId/k8s-efficiency-reports/options
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/k8s-efficiency-reports/options",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return efficiencyReply(efficiencyOptions(ctx, orgId))
+            }
+        },
+        // 70. POST /api/org/:orgId/k8s-efficiency-reports/query
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/k8s-efficiency-reports/query",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return efficiencyReply(runEfficiency(ctx, orgId, ctx.bodyJson.get("config")))
+            }
+        },
+        // 71. GET /api/org/:orgId/k8s-efficiency-reports/values
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/k8s-efficiency-reports/values",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                tagKey := trim(ctx.req.queryParam("tagKey"))
+                if tagKey == "" { return jsonError(400, "tagKey is required") }
+                return efficiencyReply(efficiencyValues(ctx, orgId, tagKey))
+            }
+        },
+        // 72. GET /api/org/:orgId/k8s-efficiency-reports/:id
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/k8s-efficiency-reports/:id",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rid := paramOf(ctx, "id")
+                rec := getDomainRecord(ctx.db, DOM_K8S_EFF_REPORTS, orgId, rid)
+                if rec.text("id") == "" { return jsonError(404, "Not found") }
+                return httpJson(200, formatK8sEfficiencyReport(rec), Json {})
+            }
+        },
+        // 73. PUT /api/org/:orgId/k8s-efficiency-reports/:id
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/k8s-efficiency-reports/:id",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rid := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, DOM_K8S_EFF_REPORTS, orgId, rid)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+                name := trim(ctx.bodyJson.text("name"))
+                if name == "" || len(name) > 120 {
+                    return jsonError(400, "name must be between 1 and 120 characters")
+                }
+                desc := trim(ctx.bodyJson.text("description"))
+                if len(ctx.bodyJson.text("description")) > 2000 {
+                    return jsonError(400, "description must be at most 2000 characters")
+                }
+                folderId := ctx.bodyJson.get("folderId").kind() == "string" ? ctx.bodyJson.get("folderId") : jsonValue(null)
+                if folderId.asText() != "" && folderId.asText() != existing.text("folderId") && getDomainRecord(ctx.db, "cost_report_folders", orgId, folderId.asText()).text("id") == "" { return jsonError(400, "Unknown folder.") }
+                stamp := nowUnix(ctx)
+                updated := patchDomainRecord(ctx.db, DOM_K8S_EFF_REPORTS, orgId, rid, Json {
+                    name,
+                    description: desc != "" ? jsonValue(desc) : jsonValue(null),
+                    config: ctx.bodyJson.get("config"),
+                    folderId
+                }, stamp)
+                if updated.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "kubernetes_efficiency_report.update", "kubernetes_efficiency_report", rid, Json { name })
+                return httpJson(200, formatK8sEfficiencyReport(updated), Json {})
+            }
+        },
+        // 74. DELETE /api/org/:orgId/k8s-efficiency-reports/:id
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/k8s-efficiency-reports/:id",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rid := paramOf(ctx, "id")
+                if !deleteDomainRecord(ctx.db, DOM_K8S_EFF_REPORTS, orgId, rid) {
+                    return jsonError(404, "Not found")
+                }
+                recordBareEvent(ctx.services, orgId, ctx.principal, "kubernetes_efficiency_report.delete", "kubernetes_efficiency_report", rid)
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // 75. GET /api/org/:orgId/k8s-efficiency-reports/:id/export
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/k8s-efficiency-reports/:id/export",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rid := paramOf(ctx, "id")
+                rawFmt := trim(ctx.req.queryParam("format"))
+                format := rawFmt != "" ? rawFmt : "csv"
+                if format != "csv" && format != "ndjson" {
+                    return jsonError(400, "format must be csv or ndjson")
+                }
+                pp := trim(ctx.req.queryParam("perPeriod"))
+                perPeriod := pp == "true" || pp == "1"
+                rec := getDomainRecord(ctx.db, DOM_K8S_EFF_REPORTS, orgId, rid)
+                if rec.text("id") == "" { return jsonError(404, "Not found") }
+                run := runEfficiency(ctx, orgId, rec.get("config"))
+                if run.problem != "" { return jsonError(503, run.problem) }
+                result := run.result
+                slug := slugifyName(rec.text("name"), "efficiency")
+                fileName := slug + "-" + result.text("from") + "-" + result.text("to") + "." + format
+
+                records := efficiencyRecords(result, perPeriod)
+                var lines: string[] = []
+                for r in records { lines.push(r.encode()) }
+                return httpReply(200, Json {
+                    "content-type": format == "csv" ? "text/csv; charset=utf-8" : "application/x-ndjson",
+                    "content-disposition": "attachment; filename=\"" + fileName + "\""
+                }, format == "csv" ? efficiencyCsv(records) : join(lines, "\n") + "\n")
+            }
+        },
+        // 76. POST /api/org/:orgId/k8s-efficiency-reports/:id/run
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/k8s-efficiency-reports/:id/run",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rid := paramOf(ctx, "id")
+                rec := getDomainRecord(ctx.db, DOM_K8S_EFF_REPORTS, orgId, rid)
+                if rec.text("id") == "" { return jsonError(404, "Not found") }
+                run := runEfficiency(ctx, orgId, rec.get("config"))
+                if run.problem != "" { return jsonError(503, run.problem) }
+                result := run.result
+                return httpJson(200, Json {
+                    reportId: rid,
+                    name: rec.text("name"),
+                    result
+                }, Json {})
+            }
+        }
+    ]
+}
+
+
+// ==================== DOMAIN EXPORT ====================
+
+export func wave3_analytics_dashboardsDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, dashboardsRoutes())
+    routes = appendRoutes(routes, customGraphRoutes())
+    routes = appendRoutes(routes, importerRoutes())
+    routes = appendRoutes(routes, businessMetricRoutes())
+    routes = appendRoutes(routes, k8sEfficiencyReportsRoutes())
+    routes = appendRoutes(routes, aiAttributionRoutes())
+    routes = appendRoutes(routes, networkFlowRoutes())
+    return Domain { name: "wave3_analytics_dashboards", routes }
+}

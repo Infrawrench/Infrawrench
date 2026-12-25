@@ -1,0 +1,334 @@
+import { Dict, dict } from "std/collections"
+import { get as envGet } from "std/env"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { floor, max, round } from "std/math"
+import { trim } from "std/str"
+import { isoMillis, isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { sendMeter } from "./ci_pass"
+import { findRow, rowsOrLog } from "./found"
+import { includedGitBytes } from "./git_namespaces"
+import { clearLeftNamespaces } from "./git_workspaces"
+import { Month, hostingCharge, hostingPrice, monthAt } from "./hosting"
+import { stripe, stripeConfigured, stripePrice } from "./stripe"
+import { isTrue, planOf } from "./team"
+import { Batch, changeIn, rowsIn, takeTurn, together } from "./trials"
+
+// Bills what the Git forge and managed hosting used. Each hour is written down
+// first and sent after, so nothing is lost when Stripe is away. A use keeps its
+// identifier for ever, and Stripe takes each one once, so it does no harm when
+// two servers send the same one.
+
+const HOUR_MS = 3600000
+const GIB = 1073741824
+// Stripe takes what is up to 35 days old.
+const OLDEST_MS = 2937600000
+const KEPT_MS = 34560000000
+const AT_ONCE = 200
+
+func setting(name: string) string { return trim(envGet(name)) }
+
+func hourOf(millis: number) string { return isoFromMillis(floor(millis / HOUR_MS) * HOUR_MS) }
+
+// ---------------------------------------------------------------------------
+// Sending what is owed
+// ---------------------------------------------------------------------------
+
+struct Payer {
+    // "bill", "never" for a complimentary organization, "later" for one Stripe
+    // does not know yet, or "unread".
+    kind: string
+    customer: string
+}
+
+func payerOf(services: ApiServices, orgId: string) Payer {
+    found := findRow(services.db, "SELECT o.complimentary, (SELECT s.stripe_customer_id FROM subscriptions s WHERE s.organization_id = o.id LIMIT 1) AS customer FROM organizations o WHERE o.id = $1", [jsonValue(orgId)])
+    if found.problem != "" {
+        eprintln("usage: " + found.problem)
+        return Payer { kind: "unread", customer: "" }
+    }
+    if !found.row.present() || isTrue(found.row, "complimentary") { return Payer { kind: "never", customer: "" } }
+    customer := found.row.text("customer")
+    return Payer { kind: customer != "" ? "bill" : "later", customer }
+}
+
+// Which rows can be settled now. Those of an organization Stripe does not know
+// yet wait their turn outside the list, or enough of them would fill it and
+// hold up everybody else. $1 is the oldest time Stripe takes.
+func settleable(at: string, amount: string, also: string) string {
+    return "(" + also + at + " < $1 OR " + amount + " <= 0 OR EXISTS (SELECT 1 FROM subscriptions b WHERE b.organization_id = u.organization_id AND b.stripe_customer_id IS NOT NULL) OR EXISTS (SELECT 1 FROM organizations o WHERE o.id = u.organization_id AND o.complimentary))"
+}
+
+struct Use {
+    orgId: string
+    // Of the event at Stripe.
+    identifier: string
+    meter: string
+    value: number
+    at: number
+}
+
+// "sent", "dropped" for what is not billed, or "" to try again later.
+func settle(services: ApiServices, payers: Dict<Payer>, use: Use) string {
+    if use.meter == "" || use.value <= 0 { return "dropped" }
+    old := currentMillis(services) - use.at > OLDEST_MS
+    if !payers.has(use.orgId) { payers.put(use.orgId, payerOf(services, use.orgId)) }
+    payer := payers.getOr(use.orgId, Payer { kind: "unread", customer: "" })
+    if payer.kind == "unread" { return "" }
+    if payer.kind == "never" { return "dropped" }
+    if old {
+        eprintln("usage: " + use.identifier + " of " + use.orgId + " is older than Stripe accepts; not billed")
+        return "dropped"
+    }
+    if payer.kind == "later" { return "" }
+    return sendMeter(services, use.meter, use.identifier, payer.customer, use.value, use.at) ? "sent" : ""
+}
+
+// Sends what `table` says is unreported. `also` is a condition for more rows
+// that can be settled, ending in OR.
+func reportHours(services: ApiServices, table: string, amount: string, also: string, useOf: (row: Json) => Use) void {
+    now := currentMillis(services)
+    payers := dict<Payer>()
+    for row in rowsOrLog(services.db, "usage", "SELECT u.*, CAST(u." + amount + " AS double precision) AS amount FROM " + table + " u WHERE u.reported_at IS NULL AND " + settleable("u.hour", "u." + amount, also) + " ORDER BY u.hour LIMIT " + AT_ONCE, [jsonValue(isoFromMillis(now - OLDEST_MS))]) {
+        if settle(services, payers, useOf(row)) != "" { _marked := rowsOrLog(services.db, "usage", "UPDATE " + table + " SET reported_at = $1 WHERE id = $2", [jsonValue(isoFromMillis(currentMillis(services))), row.get("id")]) }
+    }
+}
+
+func forgetHours(services: ApiServices, table: string) void {
+    _gone := rowsOrLog(services.db, "usage", "DELETE FROM " + table + " WHERE reported_at IS NOT NULL AND hour < $1", [jsonValue(isoFromMillis(currentMillis(services) - KEPT_MS))])
+}
+
+// ---------------------------------------------------------------------------
+// The Git forge
+// ---------------------------------------------------------------------------
+
+func storageMeter() string { return setting("INFRAWRENCH_STRIPE_GIT_STORAGE_METER_EVENT") }
+
+// Once an hour for each organization that keeps anything on the forge. What is
+// billed is private storage above what a paid plan includes: a free one cannot
+// go over.
+func sampleGitStorage(services: ApiServices) void {
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    hour := jsonValue(hourOf(currentMillis(services)))
+    owners := rowsOrLog(
+        services.db, "git",
+        "SELECT n.organization_id, CAST(SUM(r.size_bytes) AS double precision) AS bytes, CAST(COALESCE(SUM(CASE WHEN r.visibility = 'private' THEN r.size_bytes END), 0) AS double precision) AS private_bytes FROM git_namespaces n JOIN git_repositories r ON r.namespace_id = n.id WHERE n.kind = 'org' AND n.organization_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM git_storage_samples s WHERE s.organization_id = n.organization_id AND s.hour = $1) GROUP BY n.organization_id HAVING SUM(r.size_bytes) > 0",
+        [hour]
+    )
+    metered := stripeConfigured() && storageMeter() != ""
+    for owner in owners {
+        paid := planOf(services, owner.text("organization_id")).paid
+        billable := paid ? max(0, round(owner.num("private_bytes")) - includedGitBytes(true)) : 0
+        // With nothing to send it is settled as it is written, so setting up
+        // the meter later never bills the past.
+        _kept := rowsOrLog(services.db, "git", "INSERT INTO git_storage_samples (id, organization_id, hour, bytes, private_bytes, billable_bytes, reported_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING", [
+            jsonValue(uuid()), owner.get("organization_id"), hour, jsonValue(round(owner.num("bytes"))), jsonValue(round(owner.num("private_bytes"))), jsonValue(billable), metered && billable > 0 ? jsonValue(null) : now
+        ])
+    }
+}
+
+// What the forge's review agents and chats spent. The forge writes it down but
+// has no Stripe key. The usage row's id is the event's identifier.
+func reportGitAgents(services: ApiServices) void {
+    meter := setting("INFRAWRENCH_STRIPE_CHAT_METER_EVENT")
+    if meter == "" || !stripeConfigured() { return }
+    payers := dict<Payer>()
+    rows := rowsOrLog(
+        services.db, "git",
+        "SELECT u.id, u.organization_id, u.created_at, CAST(u.cost_micros AS double precision) AS amount FROM workflow_ai_usage u WHERE u.stripe_usage_record_id IS NULL AND (u.workflow_id LIKE 'git-review:%' OR u.workflow_id LIKE 'git-chat:%') AND " + settleable("u.created_at", "u.cost_micros", "") + " ORDER BY u.created_at LIMIT " + AT_ONCE,
+        [jsonValue(isoFromMillis(currentMillis(services) - OLDEST_MS))]
+    )
+    for row in rows {
+        id := row.text("id")
+        came := settle(services, payers, Use { orgId: row.text("organization_id"), identifier: id, meter, value: row.num("amount"), at: isoMillis(row.text("created_at")) })
+        if came != "" { _marked := rowsOrLog(services.db, "git", "UPDATE workflow_ai_usage SET stripe_usage_record_id = $1 WHERE id = $2 AND stripe_usage_record_id IS NULL", [jsonValue(came == "sent" ? id : "not-billed"), jsonValue(id)]) }
+    }
+}
+
+// Subscriptions Stripe would not change, and until when they are left alone.
+const leftAlone = dict<number>()
+
+// Puts the storage price on the subscription of an organization that has a
+// namespace, so what it stores has something to be billed to. Each namespace is
+// looked at until its subscription carries the price. "" is every organization.
+export func ensureStoragePrices(services: ApiServices, orgId: string) void {
+    price := stripePrice("GIT_STORAGE")
+    if price == "" || !stripeConfigured() { return }
+    now := currentMillis(services)
+    var asked = 0
+    for row in rowsOrLog(
+        services.db, "git",
+        "SELECT n.id, n.organization_id, s.stripe_subscription_id FROM git_namespaces n JOIN subscriptions s ON s.organization_id = n.organization_id WHERE n.kind = 'org' AND n.storage_price_ensured_at IS NULL AND s.stripe_subscription_id IS NOT NULL AND s.status <> 'canceled' AND ($1 = '' OR n.organization_id = $2) ORDER BY n.created_at LIMIT 500",
+        [jsonValue(orgId), jsonValue(orgId)]
+    ) {
+        subscription := row.text("stripe_subscription_id")
+        if leftAlone.getOr(subscription, 0) > now { continue }
+        if asked == 20 { return }
+        asked = asked + 1
+        problem := putPrice(services, subscription, price)
+        if problem != "" {
+            leftAlone.put(subscription, now + HOUR_MS)
+            eprintln("git: could not put the storage price on the subscription of " + row.text("organization_id") + "; will retry: " + problem)
+            continue
+        }
+        leftAlone.remove(subscription)
+        _marked := rowsOrLog(services.db, "git", "UPDATE git_namespaces SET storage_price_ensured_at = $1 WHERE id = $2", [jsonValue(isoFromMillis(now)), row.get("id")])
+    }
+}
+
+func putPrice(services: ApiServices, subscription: string, price: string) string {
+    items := stripe(services, "GET", "subscription_items", [["subscription", subscription], ["limit", "100"]], "")
+    if !items.done { return items.message }
+    if items.value.get("data").kind() != "array" { return "Stripe's list of subscription items has no data" }
+    for item in items.value.rows("data") { if item.get("price").text("id") == price { return "" } }
+    return stripe(services, "POST", "subscription_items", [["subscription", subscription], ["price", price]], "git-storage-price-" + subscription + "-" + price).message
+}
+
+export func billGitStorage(services: ApiServices) void {
+    sampleGitStorage(services)
+    if storageMeter() != "" && stripeConfigured() {
+        reportHours(services, "git_storage_samples", "billable_bytes", "", (row: Json) => Use {
+            orgId: row.text("organization_id"), identifier: "git-storage-" + row.text("id"), meter: storageMeter(), value: row.num("amount") / GIB, at: isoMillis(row.text("hour"))
+        })
+    }
+    forgetHours(services, "git_storage_samples")
+    reportGitAgents(services)
+    ensureStoragePrices(services, "")
+    clearLeftNamespaces(services)
+}
+
+// ---------------------------------------------------------------------------
+// Managed hosting
+// ---------------------------------------------------------------------------
+
+// The setting that names each component's meter at Stripe.
+func meterNames() Json {
+    return Json {
+        workers_requests: "WORKERS_REQUESTS", workers_cpu_ms: "WORKERS_CPU", lambda_requests: "LAMBDA_REQUESTS", lambda_gb_seconds: "LAMBDA_GB_SECONDS", lambda_snapstart_cache_gb_seconds: "LAMBDA_SNAPSTART_CACHE",
+        lambda_snapstart_restore_gb: "LAMBDA_SNAPSTART_RESTORE", neon_cu_hours: "NEON_CU", neon_storage_gib_hours: "NEON_STORAGE", registry_storage_gib_hours: "REGISTRY_STORAGE", custom_domains: "CUSTOM_DOMAINS"
+    }
+}
+
+func hostingMeter(component: string) string {
+    name := meterNames().text(component)
+    return name != "" ? setting("INFRAWRENCH_STRIPE_HOSTING_" + name + "_METER") : ""
+}
+
+// Writes down one hour of one component, unless it is there. Nothing in the
+// table stops a second row for the hour, which would be billed as well, so the
+// servers take turns.
+func sampleHosting(services: ApiServices, orgId: string, component: string, quantity: number, hour: string, month: Month) void {
+    org := jsonValue(orgId)
+    kind := jsonValue(component)
+    problem := together(services.db, (batch: Batch) => {
+        takeTurn(batch, "infrawrench:hosting-usage:" + orgId + ":" + component)
+        there := rowsIn(batch, "SELECT id FROM git_hosting_usage_samples WHERE organization_id = $1 AND component = $2 AND hour = $3 LIMIT 1", [org, kind, jsonValue(hour)])
+        if batch.problem != "" || there.length > 0 { return }
+        before := rowsIn(batch, "SELECT CAST(COALESCE(SUM(quantity), 0) AS double precision) AS units FROM git_hosting_usage_samples WHERE organization_id = $1 AND component = $2 AND hour >= $3 AND hour < $4", [org, kind, jsonValue(month.start), jsonValue(month.end)])
+        if batch.problem != "" { return }
+        charge := hostingCharge(hostingPrice(component), quantity, before[0].num("units"))
+        owed := stripeConfigured() && hostingMeter(component) != "" && charge.units > 0
+        changeIn(batch, "INSERT INTO git_hosting_usage_samples (id, organization_id, hour, component, quantity, billable_quantity, estimated_cost_micros, reported_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", [
+            jsonValue(uuid()), org, jsonValue(hour), kind, jsonValue(quantity), jsonValue(charge.units), jsonValue(charge.micros), owed ? jsonValue(null) : jsonValue(hour)
+        ])
+    })
+    if problem != "" { eprintln("hosting: could not sample " + component + " of " + orgId + ": " + problem) }
+}
+
+// The container registry, and the domains on our own Cloudflare account: what a
+// project runs on the customer's accounts is not ours to bill. The rest is
+// written by the Workers that serve it.
+func sampleHostingInventory(services: ApiServices) void {
+    hour := hourOf(currentMillis(services))
+    month := monthAt(isoMillis(hour))
+    fresh := (org: string, component: string) => "NOT EXISTS (SELECT 1 FROM git_hosting_usage_samples s WHERE s.organization_id = " + org + " AND s.component = '" + component + "' AND s.hour = $1)"
+    for row in rowsOrLog(
+        services.db, "hosting",
+        "SELECT n.organization_id, CAST(SUM(i.total_bytes) AS double precision) AS bytes FROM git_container_images i JOIN git_repositories r ON r.id = i.repository_id JOIN git_namespaces n ON n.id = r.namespace_id WHERE n.kind = 'org' AND n.organization_id IS NOT NULL AND " + fresh("n.organization_id", "registry_storage_gib_hours") + " GROUP BY n.organization_id HAVING SUM(i.total_bytes) > 0",
+        [jsonValue(hour)]
+    ) { sampleHosting(services, row.text("organization_id"), "registry_storage_gib_hours", row.num("bytes") / GIB, hour, month) }
+    for row in rowsOrLog(
+        services.db, "hosting",
+        "SELECT p.organization_id, CAST(COUNT(*) AS double precision) AS domains FROM git_hosting_custom_domains d JOIN git_hosting_projects p ON p.id = d.project_id WHERE p.organization_id IS NOT NULL AND p.cloudflare_account_id IS NULL AND d.status = 'active' AND " + fresh("p.organization_id", "custom_domains") + " GROUP BY p.organization_id",
+        [jsonValue(hour)]
+    ) { sampleHosting(services, row.text("organization_id"), "custom_domains", row.num("domains") / 730, hour, month) }
+}
+
+export func billHosting(services: ApiServices) void {
+    sampleHostingInventory(services)
+    if stripeConfigured() {
+        // What has no meter is settled for everyone, so that setting one up
+        // later never bills the past.
+        var metered = "''"
+        for component in meterNames().keys() { if hostingMeter(component) != "" { metered = metered + ", '" + component + "'" } }
+        reportHours(services, "git_hosting_usage_samples", "billable_quantity", "u.component NOT IN (" + metered + ") OR ", (row: Json) => Use {
+            orgId: row.text("organization_id"), identifier: "hosting-" + row.text("id"), meter: hostingMeter(row.text("component")), value: row.num("amount"), at: isoMillis(row.text("hour"))
+        })
+    }
+    forgetHours(services, "git_hosting_usage_samples")
+}
+
+[cfg(test)]
+mod tests {
+    import { set as envSet } from "std/env"
+    import { openSql, sqlClose } from "std/sql"
+    import { contains, endsWith } from "std/str"
+    import { assert, assertEq } from "std/testing"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addOrganization } from "./identity"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func an_hour_is_billed_once_and_waits_for_whoever_cannot_pay_yet() {
+        settings := ["STRIPE_SECRET_KEY", "INFRAWRENCH_STRIPE_GIT_STORAGE_METER_EVENT", "STRIPE_GIT_STORAGE_PRICE_ID", "INFRAWRENCH_STRIPE_HOSTING_CUSTOM_DOMAINS_METER"]
+        for name in settings { envSet(name, "x") }
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        var events: string[] = []
+        added := [0]
+        down := [true]
+        services := ApiServices {
+            db, baseUrl: "", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "", nowSec: () => 1766656800,
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                if down[0] { return Json { status: 400, body: "{}" } }
+                if endsWith(req.text("url"), "/meter_events") { events.push(req.text("body")) } else if req.text("method") == "POST" { added[0] = added[0] + 1 }
+                return Json { status: 200, body: added[0] > 0 ? "{\"data\":[{\"price\":{\"id\":\"x\"}}]}" : "{\"data\":[]}" }
+            } } }
+        }
+        run := (sql: string) => assertEq(findRow(db, sql, []).problem, "")
+        value := (sql: string) => findRow(db, sql, []).row.text("v")
+        for id in ["paid", "later"] { addOrganization(services, id, id, 0) }
+        run("INSERT INTO subscriptions (id, organization_id, stripe_customer_id, stripe_subscription_id, status) VALUES ('s', 'paid', 'cus_1', 'sub_1', 'active') RETURNING id")
+        run("INSERT INTO git_namespaces (id, slug, slug_lower, kind, organization_id) VALUES ('n', 'paid', 'paid', 'org', 'paid') RETURNING id")
+        run("INSERT INTO git_repositories (id, namespace_id, name, name_lower, visibility, size_bytes) VALUES ('r', 'n', 'r', 'r', 'private', 12884901888) RETURNING id")
+        run("INSERT INTO git_storage_samples (id, organization_id, hour, bytes, private_bytes, billable_bytes) VALUES ('w', 'later', '2025-12-25T01:00:00.000Z', 9, 9, 9) RETURNING id")
+
+        billGitStorage(services)
+        assertEq(value("SELECT billable_bytes || ' ' || (reported_at IS NULL) AS v FROM git_storage_samples WHERE organization_id = 'paid'"), "2147483648 1")
+        assertEq(value("SELECT storage_price_ensured_at AS v FROM git_namespaces"), "")
+        down[0] = false
+        for _twice in [1, 2] { billGitStorage(services) }
+        assertEq(events.length, 1)
+        assert(contains(events[0], "2.000") && contains(events[0], "cus_1") && contains(events[0], "git-storage-"))
+        assertEq(value("SELECT reported_at AS v FROM git_storage_samples WHERE id = 'w'"), "")
+
+        // Refused a moment ago, so the subscription is left alone for now.
+        assertEq(added[0], 0)
+        leftAlone.remove("sub_1")
+        for _twice in [1, 2] { ensureStoragePrices(services, "") }
+        assertEq(added[0], 1)
+        assert(value("SELECT storage_price_ensured_at AS v FROM git_namespaces") != "")
+
+        run("INSERT INTO git_hosting_projects (id, repository_id, organization_id, slug, slug_lower) VALUES ('p', 'r', 'paid', 'p', 'p') RETURNING id")
+        run("INSERT INTO git_hosting_custom_domains (id, project_id, hostname, hostname_lower, status) VALUES ('d', 'p', 'd.test', 'd.test', 'active') RETURNING id")
+        run("INSERT INTO git_hosting_usage_samples (id, organization_id, hour, component, quantity, billable_quantity, estimated_cost_micros, reported_at) VALUES ('u', 'paid', '2025-12-02T00:00:00.000Z', 'custom_domains', 5, 0, 0, '2025-12-02T00:00:00.000Z') RETURNING id")
+        for _twice in [1, 2] { billHosting(services) }
+        assertEq(value("SELECT count(*) AS v FROM git_hosting_usage_samples WHERE id <> 'u' AND billable_quantity > 0 AND reported_at IS NOT NULL"), "1")
+        assertEq(events.length, 2)
+        for name in settings { envSet(name, "") }
+    }
+}

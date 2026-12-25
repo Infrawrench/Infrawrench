@@ -1,0 +1,733 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, indexOf, substring, len, replace } from "std/str"
+import { finite, round } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+
+export func pluginId() string {
+    return "honeycomb"
+}
+
+export func allDatasetsSlug() string {
+    return "__all__"
+}
+
+export func definitionKeys() string[] {
+    return [
+        "trace_id",
+        "span_id",
+        "parent_id",
+        "name",
+        "service_name",
+        "duration_ms",
+        "error",
+        "status",
+        "route",
+        "user",
+        "span_kind",
+        "annotation_type",
+        "link_trace_id",
+        "link_span_id",
+        "log_message",
+        "log_severity"
+    ]
+}
+
+export func resourceIdFor(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+func cleanFields(fields: Json) Json {
+    var out = Json {}
+    if fields.kind() != "object" { return out }
+    for key in fields.keys() {
+        val := fields.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        out = out.set(key, val)
+    }
+    return out
+}
+
+func makeInstance(accountId: string, typeId: string, externalId: string, displayName: string, fields: Json, parentResourceId: string, resolvedOutputs: Json) Json {
+    stamp := isoFromMillis(now())
+    var out = Json {
+        id: resourceIdFor(accountId, typeId, externalId),
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: resolvedOutputs.kind() == "object" ? resolvedOutputs : Json {},
+        secretStates: [],
+        externalId,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+    if parentResourceId != "" {
+        out = out.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return out
+}
+
+export func datasetField(dataset: string) string {
+    return dataset == allDatasetsSlug() ? "" : dataset
+}
+
+export func splitExternalId(externalId: string) string[] {
+    return split(externalId, "/")
+}
+
+export func tagsText(tags: Json) string {
+    if tags.kind() != "array" { return "" }
+    var out: string[] = []
+    for t in tags.list() {
+        k := t.text("key")
+        if k == "" { continue }
+        out.push(k + ":" + t.text("value"))
+    }
+    return join(out, ", ")
+}
+
+export func parseTags(text: string) Json[] {
+    var out: Json[] = []
+    for part in split(text, ",") {
+        t := trim(part)
+        if t == "" { continue }
+        idx := indexOf(t, ":")
+        if idx > 0 {
+            out.push(Json {
+                key: trim(substring(t, 0, idx)),
+                value: trim(substring(t, idx + 1, len(t)))
+            })
+        } else {
+            out.push(Json { key: t, value: "" })
+        }
+    }
+    return out
+}
+
+func recipientLabel(r: Json) string {
+    target := r.text("target")
+    rType := r.text("type")
+    if target != "" {
+        return (rType != "" ? rType : "recipient") + ": " + target
+    }
+    if rType != "" { return rType }
+    return r.text("id")
+}
+
+func epochToIso(raw: Json) Json {
+    if raw.kind() != "number" { return jsonValue(null) }
+    secs := raw.asNum()
+    if !finite(secs) || secs <= 0 { return jsonValue(null) }
+    return jsonValue(isoFromMillis(secs * 1000))
+}
+
+func teamUrl(env: Json, path: string) string {
+    uiUrl := env.text("uiUrl")
+    team := env.text("team")
+    if uiUrl == "" || team == "" { return "" }
+    return uiUrl + "/" + encodeUrlComponent(team) + "/environments/" + encodeUrlComponent(env.text("slug")) + path
+}
+
+func formatFilterValue(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "array" {
+        var parts: string[] = []
+        for item in val.list() { parts.push(item.asText()) }
+        return " " + join(parts, ",")
+    }
+    return " " + val.asText()
+}
+
+export func describeQuery(q: Json) string {
+    if q.kind() != "object" { return "" }
+    var calcs: string[] = []
+    for c in q.rows("calculations") {
+        op := c.text("op") != "" ? c.text("op") : "COUNT"
+        col := c.text("column")
+        calcs.push(col != "" ? op + "(" + col + ")" : op)
+    }
+    var filters: string[] = []
+    for flt in q.rows("filters") {
+        col := flt.text("column")
+        op := flt.text("op")
+        valStr := formatFilterValue(flt.get("value"))
+        filters.push(trim(col + " " + op + valStr))
+    }
+    combo := q.text("filter_combination") != "" ? q.text("filter_combination") : "AND"
+    var parts: string[] = [calcs.length > 0 ? join(calcs, ", ") : "COUNT"]
+    if filters.length > 0 {
+        parts.push("WHERE " + join(filters, " " + combo + " "))
+    }
+    var bds: string[] = []
+    for bd in q.rows("breakdowns") { bds.push(bd.asText()) }
+    if bds.length > 0 {
+        parts.push("GROUP BY " + join(bds, ", "))
+    }
+    tr := q.get("time_range")
+    if tr.kind() == "number" && tr.asNum() > 0 {
+        parts.push("over " + round(tr.asNum() / 60) + "m")
+    }
+    return join(parts, " ")
+}
+
+export func mapEnvironment(accountId: string, env: Json) Json {
+    attrs := env.get("attrs").kind() == "object" ? env.get("attrs") : Json {}
+    slug := env.text("slug")
+    envId := env.text("id")
+    name := attrs.text("name") != "" ? attrs.text("name") : (env.text("name") != "" ? env.text("name") : slug)
+    url := teamUrl(env, "")
+    var fields = Json {
+        name,
+        slug,
+        connected: env.flag("connected"),
+        region: env.text("region")
+    }
+    if attrs.get("description").present() {
+        fields = fields.set("description", attrs.get("description"))
+    }
+    if attrs.get("color").present() {
+        fields = fields.set("color", attrs.get("color"))
+    }
+    settings := attrs.get("settings")
+    if settings.kind() == "object" && settings.get("delete_protected").kind() == "boolean" {
+        fields = fields.set("deleteProtected", settings.get("delete_protected"))
+    }
+    if envId != "" {
+        fields = fields.set("environmentId", jsonValue(envId))
+    }
+    if env.text("team") != "" {
+        fields = fields.set("team", jsonValue(env.text("team")))
+    }
+    var outputs = Json { slug }
+    if envId != "" { outputs = outputs.set("environmentId", jsonValue(envId)) }
+    if url != "" { outputs = outputs.set("url", jsonValue(url)) }
+    return makeInstance(accountId, "environment", slug, name, fields, "", outputs)
+}
+
+export func mapDataset(accountId: string, env: Json, d: Json, definitions: Json) Json {
+    slug := d.text("slug") != "" ? d.text("slug") : d.text("name")
+    name := d.text("name") != "" ? d.text("name") : slug
+    envSlug := env.text("slug")
+    url := teamUrl(env, "/datasets/" + encodeUrlComponent(slug))
+    var fields = Json {
+        name,
+        description: d.text("description"),
+        slug,
+        datasetType: d.text("dataset_type") != "" ? d.text("dataset_type") : "events",
+        environment: envSlug,
+        region: env.text("region")
+    }
+    if d.get("expand_json_depth").kind() == "number" {
+        fields = fields.set("expandJsonDepth", d.get("expand_json_depth"))
+    }
+    settings := d.get("settings")
+    if settings.kind() == "object" && settings.get("delete_protected").kind() == "boolean" {
+        fields = fields.set("deleteProtected", settings.get("delete_protected"))
+    }
+    if definitions.kind() == "object" {
+        for key in definitionKeys() {
+            defObj := definitions.get(key)
+            if defObj.kind() == "object" && defObj.text("name") != "" {
+                fields = fields.set("def_" + key, jsonValue(defObj.text("name")))
+            }
+        }
+    }
+    if d.get("regular_columns_count").kind() == "number" {
+        fields = fields.set("columnCount", d.get("regular_columns_count"))
+    }
+    if d.get("last_written_at").kind() == "string" && d.text("last_written_at") != "" {
+        fields = fields.set("lastWrittenAt", d.get("last_written_at"))
+    }
+    if d.get("created_at").kind() == "string" && d.text("created_at") != "" {
+        fields = fields.set("createdAt", d.get("created_at"))
+    }
+    var outputs = Json { slug }
+    if url != "" { outputs = outputs.set("url", jsonValue(url)) }
+    return makeInstance(
+        accountId,
+        "dataset",
+        envSlug + "/" + slug,
+        name,
+        fields,
+        resourceIdFor(accountId, "environment", envSlug),
+        outputs
+    )
+}
+
+export func mapColumn(accountId: string, env: Json, dataset: string, c: Json) Json {
+    envSlug := env.text("slug")
+    keyName := c.text("key_name")
+    colId := c.text("id") != "" ? c.text("id") : keyName
+    var fields = Json {
+        description: c.text("description"),
+        hidden: c.get("hidden").kind() == "boolean" ? c.flag("hidden") : false,
+        dataset,
+        environment: envSlug
+    }
+    if keyName != "" { fields = fields.set("keyName", jsonValue(keyName)) }
+    if c.text("type") != "" { fields = fields.set("type", jsonValue(c.text("type"))) }
+    if c.get("last_written").present() { fields = fields.set("lastWrittenAt", c.get("last_written")) }
+    if c.get("created_at").present() { fields = fields.set("createdAt", c.get("created_at")) }
+    if c.get("updated_at").present() { fields = fields.set("updatedAt", c.get("updated_at")) }
+    outputs := keyName != "" ? Json { keyName } : Json {}
+    return makeInstance(
+        accountId,
+        "column",
+        envSlug + "/" + dataset + "/" + colId,
+        keyName != "" ? keyName : colId,
+        fields,
+        resourceIdFor(accountId, "dataset", envSlug + "/" + dataset),
+        outputs
+    )
+}
+
+export func mapDerivedColumn(accountId: string, env: Json, dataset: string, c: Json) Json {
+    envSlug := env.text("slug")
+    alias := c.text("alias")
+    cid := c.text("id")
+    var fields = Json {
+        description: c.text("description"),
+        dataset: datasetField(dataset),
+        environment: envSlug
+    }
+    if alias != "" { fields = fields.set("alias", jsonValue(alias)) }
+    if c.get("expression").present() { fields = fields.set("expression", c.get("expression")) }
+    outputs := alias != "" ? Json { alias } : Json {}
+    return makeInstance(
+        accountId,
+        "derived-column",
+        envSlug + "/" + dataset + "/" + cid,
+        alias != "" ? alias : cid,
+        fields,
+        resourceIdFor(accountId, "environment", envSlug),
+        outputs
+    )
+}
+
+export func mapTrigger(accountId: string, env: Json, dataset: string, t: Json) Json {
+    envSlug := env.text("slug")
+    tid := t.text("id")
+    tName := t.text("name")
+    recipients := t.rows("recipients")
+    var recLabels: string[] = []
+    var recIds: string[] = []
+    for r in recipients {
+        recLabels.push(recipientLabel(r))
+        rid := r.text("id")
+        if rid != "" { recIds.push(rid) }
+    }
+    thresh := t.get("threshold")
+    qObj := t.get("query")
+    qId := t.text("query_id") != "" ? t.text("query_id") : (qObj.kind() == "object" ? qObj.text("id") : "")
+    dsSlug := t.text("dataset_slug") != "" ? t.text("dataset_slug") : dataset
+    var fields = Json {
+        description: t.text("description"),
+        disabled: t.get("disabled").kind() == "boolean" ? t.flag("disabled") : false,
+        triggered: t.get("triggered").kind() == "boolean" ? t.flag("triggered") : false,
+        query: describeQuery(qObj),
+        recipients: join(recLabels, ", "),
+        recipientIds: join(recIds, ", "),
+        tags: tagsText(t.get("tags")),
+        dataset: datasetField(dsSlug),
+        environment: envSlug,
+        region: env.text("region")
+    }
+    if tName != "" { fields = fields.set("name", jsonValue(tName)) }
+    if thresh.kind() == "object" {
+        if thresh.get("op").present() { fields = fields.set("thresholdOp", thresh.get("op")) }
+        if thresh.get("value").kind() == "number" { fields = fields.set("thresholdValue", thresh.get("value")) }
+        if thresh.get("exceeded_limit").kind() == "number" { fields = fields.set("exceededLimit", thresh.get("exceeded_limit")) }
+    }
+    if t.get("frequency").kind() == "number" { fields = fields.set("frequency", t.get("frequency")) }
+    if t.get("alert_type").present() { fields = fields.set("alertType", t.get("alert_type")) }
+    if qId != "" { fields = fields.set("queryId", jsonValue(qId)) }
+    if t.get("created_at").present() { fields = fields.set("createdAt", t.get("created_at")) }
+    if t.get("updated_at").present() { fields = fields.set("updatedAt", t.get("updated_at")) }
+    outputs := tid != "" ? Json { triggerId: tid } : Json {}
+    return makeInstance(
+        accountId,
+        "trigger",
+        envSlug + "/" + dataset + "/" + tid,
+        tName != "" ? tName : tid,
+        fields,
+        resourceIdFor(accountId, "environment", envSlug),
+        outputs
+    )
+}
+
+export func sloDatasetPath(s: Json, fallback: string) string {
+    slugs := s.rows("dataset_slugs")
+    if slugs.length == 1 && slugs[0].asText() != "" {
+        return slugs[0].asText()
+    }
+    if slugs.length > 1 {
+        return allDatasetsSlug()
+    }
+    return fallback
+}
+
+export func mapSlo(accountId: string, env: Json, dataset: string, s: Json) Json {
+    envSlug := env.text("slug")
+    path := sloDatasetPath(s, dataset)
+    sid := s.text("id")
+    sName := s.text("name")
+    var slugs: string[] = []
+    for ds in s.rows("dataset_slugs") { slugs.push(ds.asText()) }
+    var fields = Json {
+        description: s.text("description"),
+        datasets: join(slugs, ", "),
+        tags: tagsText(s.get("tags")),
+        dataset: datasetField(path),
+        environment: envSlug,
+        region: env.text("region")
+    }
+    if sName != "" { fields = fields.set("name", jsonValue(sName)) }
+    if s.get("target_per_million").kind() == "number" {
+        fields = fields.set("targetPercent", jsonValue(s.num("target_per_million") / 10000))
+    }
+    if s.get("time_period_days").kind() == "number" {
+        fields = fields.set("timePeriodDays", s.get("time_period_days"))
+    }
+    sliObj := s.get("sli")
+    if sliObj.kind() == "object" && sliObj.text("alias") != "" {
+        fields = fields.set("sli", jsonValue(sliObj.text("alias")))
+    }
+    if s.get("status").present() { fields = fields.set("status", s.get("status")) }
+    if s.get("compliance").kind() == "number" { fields = fields.set("compliance", s.get("compliance")) }
+    if s.get("budget_remaining").kind() == "number" { fields = fields.set("budgetRemaining", s.get("budget_remaining")) }
+    if s.get("created_at").present() { fields = fields.set("createdAt", s.get("created_at")) }
+    outputs := sid != "" ? Json { sloId: sid } : Json {}
+    return makeInstance(
+        accountId,
+        "slo",
+        envSlug + "/" + path + "/" + sid,
+        sName != "" ? sName : sid,
+        fields,
+        resourceIdFor(accountId, "environment", envSlug),
+        outputs
+    )
+}
+
+export func mapBurnAlert(accountId: string, env: Json, dataset: string, sloId: string, b: Json) Json {
+    envSlug := env.text("slug")
+    bid := b.text("id")
+    alertType := b.text("alert_type")
+    recipients := b.rows("recipients")
+    var recLabels: string[] = []
+    var recIds: string[] = []
+    for r in recipients {
+        recLabels.push(recipientLabel(r))
+        rid := r.text("id")
+        if rid != "" { recIds.push(rid) }
+    }
+    kindLabel := alertType == "budget_rate" ? "Budget rate" : "Exhaustion time"
+    var detail = ""
+    if alertType == "budget_rate" {
+        pct := b.get("budget_rate_decrease_threshold_per_million").kind() == "number"
+            ? b.num("budget_rate_decrease_threshold_per_million") / 10000
+            : 0
+        winStr := b.get("budget_rate_window_minutes").kind() == "number"
+            ? "" + b.num("budget_rate_window_minutes")
+            : "?"
+        detail = "" + pct + "% in " + winStr + "m"
+    } else {
+        exhStr := b.get("exhaustion_minutes").kind() == "number"
+            ? "" + b.num("exhaustion_minutes")
+            : "?"
+        detail = exhStr + "m to exhaustion"
+    }
+    sloObj := b.get("slo")
+    resolvedSloId := sloObj.kind() == "object" && sloObj.text("id") != "" ? sloObj.text("id") : sloId
+    var fields = Json {
+        description: b.text("description"),
+        triggered: b.get("triggered").kind() == "boolean" ? b.flag("triggered") : false,
+        recipients: join(recLabels, ", "),
+        recipientIds: join(recIds, ", "),
+        sloId: resolvedSloId,
+        dataset: datasetField(dataset),
+        environment: envSlug
+    }
+    if alertType != "" { fields = fields.set("alertType", jsonValue(alertType)) }
+    if b.get("exhaustion_minutes").kind() == "number" {
+        fields = fields.set("exhaustionMinutes", b.get("exhaustion_minutes"))
+    }
+    if b.get("budget_rate_window_minutes").kind() == "number" {
+        fields = fields.set("budgetRateWindowMinutes", b.get("budget_rate_window_minutes"))
+    }
+    if b.get("budget_rate_decrease_threshold_per_million").kind() == "number" {
+        fields = fields.set("budgetRateDecreasePercent", jsonValue(b.num("budget_rate_decrease_threshold_per_million") / 10000))
+    }
+    if b.get("created_at").present() { fields = fields.set("createdAt", b.get("created_at")) }
+    outputs := bid != "" ? Json { burnAlertId: bid } : Json {}
+    return makeInstance(
+        accountId,
+        "burn-alert",
+        envSlug + "/" + dataset + "/" + bid,
+        kindLabel + ": " + detail,
+        fields,
+        resourceIdFor(accountId, "slo", envSlug + "/" + dataset + "/" + sloId),
+        outputs
+    )
+}
+
+export func mapBoard(accountId: string, env: Json, b: Json) Json {
+    envSlug := env.text("slug")
+    bid := b.text("id")
+    bName := b.text("name")
+    links := b.get("links")
+    url := links.kind() == "object" ? links.text("board_url") : ""
+    var fields = Json {
+        description: b.text("description"),
+        panelCount: b.rows("panels").length,
+        tags: tagsText(b.get("tags")),
+        environment: envSlug
+    }
+    if bName != "" { fields = fields.set("name", jsonValue(bName)) }
+    if b.get("type").present() { fields = fields.set("type", b.get("type")) }
+    if url != "" { fields = fields.set("url", jsonValue(url)) }
+    var outputs = Json {}
+    if bid != "" { outputs = outputs.set("boardId", jsonValue(bid)) }
+    if url != "" { outputs = outputs.set("url", jsonValue(url)) }
+    return makeInstance(
+        accountId,
+        "board",
+        envSlug + "/" + bid,
+        bName != "" ? bName : bid,
+        fields,
+        resourceIdFor(accountId, "environment", envSlug),
+        outputs
+    )
+}
+
+export func filtersText(filters: Json) string {
+    if filters.kind() != "array" { return "" }
+    var out: string[] = []
+    for flt in filters.list() {
+        op := flt.text("operation") != "" ? flt.text("operation") : flt.text("op")
+        col := flt.text("column")
+        valStr := formatFilterValue(flt.get("value"))
+        out.push(trim(col + " " + op + valStr))
+    }
+    return join(out, "; ")
+}
+
+export func mapBoardView(accountId: string, env: Json, boardId: string, v: Json) Json {
+    envSlug := env.text("slug")
+    vid := v.text("id")
+    vName := v.text("name")
+    var fields = Json {
+        filters: filtersText(v.get("filters")),
+        boardId,
+        environment: envSlug
+    }
+    if vName != "" { fields = fields.set("name", jsonValue(vName)) }
+    outputs := vid != "" ? Json { viewId: vid } : Json {}
+    return makeInstance(
+        accountId,
+        "board-view",
+        envSlug + "/" + boardId + "/" + vid,
+        vName != "" ? vName : vid,
+        fields,
+        resourceIdFor(accountId, "board", envSlug + "/" + boardId),
+        outputs
+    )
+}
+
+export func mapMarker(accountId: string, env: Json, dataset: string, m: Json) Json {
+    envSlug := env.text("slug")
+    mid := m.text("id")
+    startIso := epochToIso(m.get("start_time"))
+    endIso := epochToIso(m.get("end_time"))
+    label := m.text("message") != "" ? m.text("message") : (m.text("type") != "" ? m.text("type") : "Marker")
+    display := startIso.kind() == "string"
+        ? label + " (" + replace(substring(startIso.asText(), 0, 16), "T", " ") + ")"
+        : label
+    var fields = Json {
+        message: m.text("message"),
+        "type": m.text("type"),
+        url: m.text("url"),
+        dataset: datasetField(dataset),
+        environment: envSlug
+    }
+    if startIso.present() { fields = fields.set("startTime", startIso) }
+    if endIso.present() { fields = fields.set("endTime", endIso) }
+    if m.get("color").present() { fields = fields.set("color", m.get("color")) }
+    outputs := mid != "" ? Json { markerId: mid } : Json {}
+    return makeInstance(
+        accountId,
+        "marker",
+        envSlug + "/" + dataset + "/" + mid,
+        display,
+        fields,
+        resourceIdFor(accountId, "environment", envSlug),
+        outputs
+    )
+}
+
+export func mapMarkerSetting(accountId: string, env: Json, dataset: string, m: Json) Json {
+    envSlug := env.text("slug")
+    mid := m.text("id")
+    mType := m.text("type") != "" ? m.text("type") : "marker"
+    dsLabel := datasetField(dataset) != "" ? datasetField(dataset) : "all datasets"
+    var fields = Json {
+        dataset: datasetField(dataset),
+        environment: envSlug
+    }
+    if m.get("type").present() { fields = fields.set("type", m.get("type")) }
+    if m.get("color").present() { fields = fields.set("color", m.get("color")) }
+    return makeInstance(
+        accountId,
+        "marker-setting",
+        envSlug + "/" + dataset + "/" + mid,
+        mType + " (" + dsLabel + ")",
+        fields,
+        resourceIdFor(accountId, "environment", envSlug),
+        Json {}
+    )
+}
+
+export func mapSavedQuery(accountId: string, env: Json, dataset: string, a: Json, spec: Json) Json {
+    envSlug := env.text("slug")
+    aid := a.text("id")
+    aName := a.text("name")
+    qId := a.text("query_id")
+    var fields = Json {
+        description: a.text("description"),
+        dataset: datasetField(dataset),
+        environment: envSlug
+    }
+    if aName != "" { fields = fields.set("name", jsonValue(aName)) }
+    if spec.kind() == "object" { fields = fields.set("query", jsonValue(describeQuery(spec))) }
+    if qId != "" { fields = fields.set("queryId", jsonValue(qId)) }
+    if a.get("source").present() { fields = fields.set("source", a.get("source")) }
+    if a.get("created_at").present() { fields = fields.set("createdAt", a.get("created_at")) }
+    outputs := qId != "" ? Json { queryId: qId } : Json {}
+    return makeInstance(
+        accountId,
+        "saved-query",
+        envSlug + "/" + dataset + "/" + aid,
+        aName != "" ? aName : aid,
+        fields,
+        resourceIdFor(accountId, "environment", envSlug),
+        outputs
+    )
+}
+
+export func recipientTarget(r: Json) string {
+    d := r.get("details")
+    if d.kind() != "object" { return "" }
+    if d.text("email_address") != "" { return d.text("email_address") }
+    if d.text("slack_channel") != "" { return d.text("slack_channel") }
+    if d.text("pagerduty_integration_name") != "" { return d.text("pagerduty_integration_name") }
+    if d.text("webhook_name") != "" { return d.text("webhook_name") }
+    return ""
+}
+
+export func mapRecipient(accountId: string, r: Json, triggerCount: Json) Json {
+    rid := r.text("id")
+    target := recipientTarget(r)
+    rType := r.text("type")
+    display := target != "" ? target + " (" + (rType != "" ? rType : "recipient") + ")" : rid
+    details := r.get("details")
+    url := details.kind() == "object" ? details.text("webhook_url") : ""
+    var fields = Json {
+        target,
+        url
+    }
+    if rType != "" { fields = fields.set("type", jsonValue(rType)) }
+    if triggerCount.kind() == "number" { fields = fields.set("triggerCount", triggerCount) }
+    if r.get("created_at").present() { fields = fields.set("createdAt", r.get("created_at")) }
+    if r.get("updated_at").present() { fields = fields.set("updatedAt", r.get("updated_at")) }
+    outputs := rid != "" ? Json { recipientId: rid } : Json {}
+    return makeInstance(accountId, "recipient", rid, display, fields, "", outputs)
+}
+
+export func mapSignal(accountId: string, env: Json, s: Json) Json {
+    envSlug := env.text("slug")
+    sid := s.text("id")
+    ms := s.text("measured_signal")
+    watches := ms == "presence" ? "Presence" : "Error rate"
+    svc := s.text("service_name") != "" ? s.text("service_name") : "service"
+    var fields = Json {
+        enabled: s.get("enabled").kind() == "boolean" ? s.flag("enabled") : false,
+        currentlyAnomalous: s.get("currently_anomalous").kind() == "boolean" ? s.flag("currently_anomalous") : false,
+        environment: envSlug
+    }
+    if s.get("service_name").present() { fields = fields.set("serviceName", s.get("service_name")) }
+    if s.get("measured_signal").present() { fields = fields.set("measuredSignal", s.get("measured_signal")) }
+    if s.get("sensitivity").present() { fields = fields.set("sensitivity", s.get("sensitivity")) }
+    if s.get("status").present() { fields = fields.set("status", s.get("status")) }
+    lastAnom := epochToIso(s.get("last_anomaly_started_at"))
+    if lastAnom.present() { fields = fields.set("lastAnomalyAt", lastAnom) }
+    if s.get("dataset_slug").present() { fields = fields.set("dataset", s.get("dataset_slug")) }
+    return makeInstance(
+        accountId,
+        "signal",
+        envSlug + "/" + sid,
+        svc + ": " + watches,
+        fields,
+        resourceIdFor(accountId, "environment", envSlug),
+        Json {}
+    )
+}
+
+func permissionLabel(key: string) string {
+    if key == "send_events" { return "Send events" }
+    if key == "create_datasets" { return "Create datasets" }
+    if key == "manage_markers" { return "Manage markers" }
+    if key == "manage_triggers" { return "Manage triggers" }
+    if key == "manage_boards" { return "Manage public boards" }
+    if key == "manage_privateBoards" { return "Manage private boards" }
+    if key == "run_queries" { return "Run queries" }
+    if key == "manage_columns" { return "Manage queries and columns" }
+    if key == "manage_slos" { return "Manage SLOs" }
+    if key == "manage_recipients" { return "Manage recipients" }
+    if key == "manage_signals" { return "Manage signals" }
+    if key == "read_service_maps" { return "Read service maps" }
+    if key == "visible_team_members" { return "Visible to team members" }
+    return key
+}
+
+export func permissionsText(perms: Json) string {
+    if perms.kind() != "object" { return "" }
+    var out: string[] = []
+    for k in perms.keys() {
+        v := perms.get(k)
+        if v.kind() == "boolean" && v.asBool() {
+            out.push(permissionLabel(k))
+        }
+    }
+    return join(out, ", ")
+}
+
+export func mapApiKey(accountId: string, k: Json, envSlugById: Json) Json {
+    kid := k.text("id")
+    attrs := k.get("attributes").kind() == "object" ? k.get("attributes") : Json {}
+    envId := k.text("environmentId")
+    envSlug := envId != "" && envSlugById.kind() == "object" ? envSlugById.text(envId) : ""
+    kName := attrs.text("name")
+    timestamps := attrs.get("timestamps")
+    var fields = Json {
+        disabled: attrs.get("disabled").kind() == "boolean" ? attrs.flag("disabled") : false,
+        permissions: permissionsText(attrs.get("permissions"))
+    }
+    if kName != "" { fields = fields.set("name", jsonValue(kName)) }
+    if attrs.get("key_type").present() { fields = fields.set("keyType", attrs.get("key_type")) }
+    if envId != "" { fields = fields.set("environmentId", jsonValue(envId)) }
+    if envSlug != "" { fields = fields.set("environment", jsonValue(envSlug)) }
+    if timestamps.kind() == "object" {
+        if timestamps.get("created").present() { fields = fields.set("createdAt", timestamps.get("created")) }
+        if timestamps.get("updated").present() { fields = fields.set("updatedAt", timestamps.get("updated")) }
+    }
+    return makeInstance(
+        accountId,
+        "api-key",
+        kid,
+        kName != "" ? kName : kid,
+        fields,
+        "",
+        Json { keyId: kid }
+    )
+}

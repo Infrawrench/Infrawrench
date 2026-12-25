@@ -1,0 +1,605 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, lastIndexOf, startsWith,
+    contains, toLower
+} from "std/str"
+import { finite, parseNumber } from "std/math"
+import { numberText } from "std/intl"
+import { encodeUrlComponent } from "std/url"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { pricingAsOf } from "./catalog"
+import { defaultMetricsWindowMs, usageMetricsWindowMs } from "./metrics"
+
+const CONSOLE = "https://console.coreweave.com"
+
+export func summaryKey() string { return "__usageSummary__" }
+
+func fmtUsd(val: Json, digits: number) string {
+    if !val.present() { return "" }
+    n := val.kind() == "number" ? val.asNum() : parseNumber(val.asText())
+    if !finite(n) { return "" }
+    return "$" + numberText(n, "en-US", "", digits, digits)
+}
+
+func fmtNum(val: Json, digits: number) string {
+    if !val.present() { return "" }
+    n := val.kind() == "number" ? val.asNum() : parseNumber(val.asText())
+    if !finite(n) { return "" }
+    return numberText(n, "en-US", "", 0, digits)
+}
+
+func kvEntry(key: string, val: Json, copyable: bool) Json {
+    if !val.present() { return jsonValue(null) }
+    var text = ""
+    if val.kind() == "boolean" {
+        text = val.asBool() ? "Yes" : "No"
+    } else {
+        text = val.asText()
+    }
+    if text == "" { return jsonValue(null) }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvNode(entries: Json[]) Json {
+    var list: Json[] = []
+    for e in entries {
+        if e.present() { list.push(e) }
+    }
+    return Json { kind: "key-value-list", items: list }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openInConsole(url: string) Json {
+    return Json {
+        kind: "action",
+        label: "Open in CoreWeave Console",
+        action: Json { "type": "open-url", url }
+    }
+}
+
+export func clusterStatus(status: string) string {
+    s := toLower(status)
+    if contains(s, "healthy") && !contains(s, "unhealthy") { return "healthy" }
+    if contains(s, "running") || contains(s, "ready") { return "healthy" }
+    if contains(s, "unhealthy") || contains(s, "fail") || contains(s, "error") { return "error" }
+    if contains(s, "creat") || contains(s, "updat") || contains(s, "provision") { return "provisioning" }
+    if contains(s, "delet") { return "info" }
+    return "unknown"
+}
+
+func nodePoolStatus(f: Json) string {
+    if f.text("state") == "scaled-to-zero" { return "info" }
+    ready := f.text("ready")
+    if startsWith(ready, "True") { return "healthy" }
+    if startsWith(ready, "False") { return "degraded" }
+    if f.num("queuedNodes") > 0 || f.num("inProgressNodes") > 0 { return "degraded" }
+    return "unknown"
+}
+
+func statusFor(r: Json) string {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    if rtId == "cks-cluster" || rtId == "vpc" {
+        return clusterStatus(f.text("status"))
+    }
+    if rtId == "node-pool" {
+        return nodePoolStatus(f)
+    }
+    if rtId == "access-key" {
+        return toLower(f.text("status")) == "active" ? "healthy" : "info"
+    }
+    return ""
+}
+
+func pricingNote() string {
+    return "Estimated: FOCUS export usage times your negotiated rates, else CoreWeave's published on-demand prices (read " + pricingAsOf() + "). Credits, other discounts and tax are not included."
+}
+
+func renderOrganization(r: Json) Json {
+    f := r.get("fields")
+    rawSummary := r.get("resolvedOutputs").text(summaryKey())
+    summary := rawSummary != "" ? readJson(rawSummary) : jsonValue(null)
+    orgName := f.get("name").present() ? f.get("name") : jsonValue(r.text("displayName"))
+    var sections: Json[] = [
+        sectionNode("Organization", [
+            kvNode([
+                kvEntry("Name", orgName, false),
+                kvEntry("Pricing", f.get("pricing"), false),
+                kvEntry("Usage export", f.get("usageExport"), false)
+            ])
+        ])
+    ]
+    if summary.present() && summary.kind() == "object" {
+        var monthChildren: Json[] = [
+            kvNode([
+                kvEntry("GPU-hours", jsonValue(fmtNum(summary.get("gpuHours"), 1)), false),
+                kvEntry("Estimated spend", jsonValue(fmtUsd(summary.get("estimatedUsd"), 2)), false)
+            ]),
+            mutedNode(pricingNote())
+        ]
+        var unpricedList: string[] = []
+        for u in summary.rows("unpricedSkus") {
+            if u.asText() != "" { unpricedList.push(u.asText()) }
+        }
+        if unpricedList.length > 0 {
+            monthChildren.push(mutedNode("No published price for " + join(unpricedList, ", ") + ": their usage is shown without money. Add your contract rate under Negotiated rates on the account to price it."))
+        }
+        sections.push(sectionNode("This month", monthChildren))
+
+        bySku := summary.rows("bySku")
+        if bySku.length > 0 {
+            var skuRows: Json[] = []
+            for s in bySku {
+                pricing := s.text("pricing")
+                var pricingLabel = "Not published"
+                if pricing == "negotiated" {
+                    pricingLabel = "Negotiated rate"
+                } else if pricing == "list" {
+                    pricingLabel = "List price"
+                }
+                qtyText := trim(fmtNum(s.get("quantity"), 1) + " " + s.text("unit"))
+                skuRows.push(Json {
+                    cells: Json {
+                        sku: s.text("sku"),
+                        quantity: qtyText,
+                        usd: pricing == "unpriced" ? "" : fmtUsd(s.get("usd"), 2),
+                        pricing: pricingLabel
+                    }
+                })
+            }
+            sections.push(sectionNode("By instance type", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "sku", label: "SKU", mono: true, width: "wide" },
+                        Json { key: "quantity", label: "Usage" },
+                        Json { key: "usd", label: "Estimated" },
+                        Json { key: "pricing", label: "Priced at" }
+                    ],
+                    rows: skuRows
+                }
+            ]))
+        }
+
+        byCluster := summary.rows("byCluster")
+        if byCluster.length > 0 {
+            var clRows: Json[] = []
+            for c in byCluster {
+                clRows.push(Json {
+                    cells: Json {
+                        cluster: c.text("cluster"),
+                        gpuHours: fmtNum(c.get("gpuHours"), 1),
+                        usd: fmtUsd(c.get("usd"), 2)
+                    }
+                })
+            }
+            sections.push(sectionNode("By cluster", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "cluster", label: "Cluster", width: "wide" },
+                        Json { key: "gpuHours", label: "GPU-hours" },
+                        Json { key: "usd", label: "Estimated" }
+                    ],
+                    rows: clRows
+                }
+            ]))
+        }
+
+        byPlan := summary.rows("byPlan")
+        if byPlan.length > 0 {
+            var pRows: Json[] = []
+            for p in byPlan {
+                pRows.push(Json {
+                    cells: Json {
+                        plan: p.text("plan"),
+                        usd: fmtUsd(p.get("usd"), 2)
+                    }
+                })
+            }
+            sections.push(sectionNode("By capacity plan", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "plan", label: "Capacity plan", width: "wide" },
+                        Json { key: "usd", label: "Estimated" }
+                    ],
+                    rows: pRows
+                }
+            ]))
+        }
+    } else {
+        sections.push(sectionNode("This month", [
+            mutedNode("No usage could be read. The FOCUS usage export is in public preview and CoreWeave Support enables it per organization; Check credentials on the account says whether it is on.")
+        ]))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "CoreWeave organization",
+        sections,
+        headerActions: [openInConsole(CONSOLE + "/billing")]
+    }
+}
+
+func renderCluster(r: Json) Json {
+    f := r.get("fields")
+    cName := f.text("name")
+    zone := f.text("zone")
+    hasRunRate := f.get("hourlyRunRate").present()
+    runRateStr := hasRunRate ? fmtUsd(f.get("hourlyRunRate"), 2) + "/hour" : ""
+    var capChildren: Json[] = [
+        kvNode([
+            kvEntry("Node Pools", jsonValue(fmtNum(f.get("nodePoolCount"), 0)), false),
+            kvEntry("Nodes", jsonValue(fmtNum(f.get("nodeCount"), 0)), false),
+            kvEntry("GPUs", jsonValue(fmtNum(f.get("gpuCount"), 0)), false),
+            kvEntry("Estimated run rate", jsonValue(runRateStr), false)
+        ])
+    ]
+    if hasRunRate {
+        capChildren.push(mutedNode("Current Nodes at your negotiated rate or the on-demand list price."))
+    }
+    vpcLabel := f.text("vpcName") != "" ? f.text("vpcName") : f.text("vpcId")
+    consoleUrl := (zone != "" && cName != "") ? CONSOLE + "/zones/" + encodeUrlComponent(zone) + "/clusters/" + encodeUrlComponent(cName) + "/node-pools" : CONSOLE + "/clusters"
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["CKS cluster", zone, f.text("version")]),
+        status: Json {
+            kind: "status-dot",
+            status: clusterStatus(f.text("status")),
+            label: f.text("status")
+        },
+        sections: [
+            sectionNode("Cluster", [
+                kvNode([
+                    kvEntry("Status", f.get("status"), false),
+                    kvEntry("Zone", jsonValue(zone), false),
+                    kvEntry("Kubernetes version", f.get("version"), false),
+                    kvEntry("Self-serve upgrade available", f.get("upgradeable"), false),
+                    kvEntry("Public API server", f.get("public"), false),
+                    kvEntry("API server endpoint", f.get("apiServerEndpoint"), true),
+                    kvEntry("Cluster ID", r.get("externalId"), true),
+                    kvEntry("Created", f.get("createdAt"), false)
+                ])
+            ]),
+            sectionNode("Capacity", capChildren),
+            sectionNode("Network", [
+                kvNode([
+                    kvEntry("VPC", jsonValue(vpcLabel), false),
+                    kvEntry("Pod CIDR prefix", f.get("podCidrName"), false),
+                    kvEntry("Service CIDR prefix", f.get("serviceCidrName"), false),
+                    kvEntry("Internal load balancer prefixes", f.get("internalLbCidrNames"), false)
+                ])
+            ])
+        ],
+        childTables: [
+            Json {
+                title: "Node Pools",
+                typeId: "node-pool",
+                createLabel: "Create Node Pool",
+                emptyText: "No Node Pools yet. A new cluster has no compute until you add one, and provisioning can take up to 15 minutes.",
+                columns: [
+                    Json { key: "name", label: "Name", source: Json { kind: "display-name" } },
+                    Json { key: "instanceType", label: "Instance type", source: Json { kind: "field", fieldKey: "instanceType" }, format: "mono" },
+                    Json { key: "target", label: "Target", source: Json { kind: "field", fieldKey: "targetNodes" } },
+                    Json { key: "current", label: "Current", source: Json { kind: "field", fieldKey: "currentNodes" } },
+                    Json { key: "gpus", label: "GPUs", source: Json { kind: "field", fieldKey: "gpuCount" } },
+                    Json { key: "rate", label: "USD/hour", source: Json { kind: "field", fieldKey: "hourlyRunRate" } }
+                ]
+            }
+        ],
+        headerActions: [openInConsole(consoleUrl)]
+    }
+}
+
+func renderNodePool(r: Json) Json {
+    f := r.get("fields")
+    scaledToZero := f.text("state") == "scaled-to-zero"
+    action := scaledToZero ? Json {
+        kind: "action",
+        label: "Restore size",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "restore",
+            successMessage: "Node Pool scaling back up"
+        }
+    } : Json {
+        kind: "action",
+        label: "Scale to zero",
+        variant: "danger",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "scale-to-zero",
+            confirmMessage: "Scale this Node Pool to zero Nodes? Running workloads are evicted. Restore size brings it back, but capacity is not held.",
+            successMessage: "Node Pool scaling to zero"
+        }
+    }
+    isAuto := f.flag("autoscaling")
+    instPrice := f.get("hourlyRate").present() ? fmtUsd(f.get("hourlyRate"), 2) + "/hour" : "Not published"
+    runRate := f.get("hourlyRunRate").present() ? fmtUsd(f.get("hourlyRunRate"), 2) + "/hour" : ""
+    statusLabel := f.text("ready") != "" ? f.text("ready") : f.text("state")
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Node Pool", f.text("clusterName"), f.text("instanceType")]),
+        status: Json {
+            kind: "status-dot",
+            status: nodePoolStatus(f),
+            label: statusLabel
+        },
+        sections: [
+            sectionNode("Node Pool", [
+                kvNode([
+                    kvEntry("Cluster", f.get("clusterName"), false),
+                    kvEntry("Instance type", f.get("instanceType"), true),
+                    kvEntry("GPU", f.get("gpuModel"), false),
+                    kvEntry("Compute class", f.get("computeClass"), false),
+                    kvEntry("State", f.get("state"), false),
+                    kvEntry("Ready", f.get("ready"), false),
+                    kvEntry("Created", f.get("createdAt"), false)
+                ])
+            ]),
+            sectionNode("Size", [
+                kvNode([
+                    kvEntry("Target Nodes", jsonValue(fmtNum(f.get("targetNodes"), 0)), false),
+                    kvEntry("Current Nodes", jsonValue(fmtNum(f.get("currentNodes"), 0)), false),
+                    kvEntry("Queued Nodes", jsonValue(fmtNum(f.get("queuedNodes"), 0)), false),
+                    kvEntry("Booting Nodes", jsonValue(fmtNum(f.get("inProgressNodes"), 0)), false),
+                    kvEntry("GPUs", jsonValue(fmtNum(f.get("gpuCount"), 0)), false),
+                    kvEntry("Autoscaling", f.get("autoscaling"), false),
+                    kvEntry("Autoscaler minimum", jsonValue(isAuto ? fmtNum(f.get("minNodes"), 0) : ""), false),
+                    kvEntry("Autoscaler maximum", jsonValue(isAuto ? fmtNum(f.get("maxNodes"), 0) : ""), false),
+                    kvEntry("Scale-down strategy", f.get("scaleDownStrategy"), false)
+                ])
+            ]),
+            sectionNode("Cost", [
+                kvNode([
+                    kvEntry("Instance price", jsonValue(instPrice), false),
+                    kvEntry("Estimated run rate", jsonValue(runRate), false)
+                ])
+            ]),
+            sectionNode("Configuration", [
+                kvNode([
+                    kvEntry("Active configuration", f.get("nodeProfile"), true),
+                    kvEntry("Pending configuration", f.get("pendingConfiguration"), false),
+                    kvEntry("GPU driver", f.get("gpuDriver"), false)
+                ])
+            ])
+        ],
+        headerActions: [action]
+    }
+}
+
+func renderInstanceType(r: Json) Json {
+    f := r.get("fields")
+    title := f.text("name") != "" ? f.text("name") : r.text("displayName")
+    gpuMem := f.get("gpuMemoryGb").present() ? fmtNum(f.get("gpuMemoryGb"), 0) + " GB" : ""
+    ramStr := f.get("ramGb").present() ? fmtNum(f.get("ramGb"), 0) + " GB" : ""
+    storageStr := f.get("storageTb").present() ? fmtNum(f.get("storageTb"), 2) + " TB" : ""
+    zonesText := f.text("zones") != "" ? f.text("zones") : "Contact CoreWeave for availability"
+
+    return Json {
+        title,
+        subtitle: joinSubtitle(["Instance type", r.text("externalId"), f.text("family")]),
+        sections: [
+            sectionNode("Hardware", [
+                kvNode([
+                    kvEntry("Instance ID", r.get("externalId"), true),
+                    kvEntry("GPU", f.get("gpuModel"), false),
+                    kvEntry("GPUs", jsonValue(fmtNum(f.get("gpuCount"), 0)), false),
+                    kvEntry("Memory per GPU", jsonValue(gpuMem), false),
+                    kvEntry("CPU", f.get("cpuModel"), false),
+                    kvEntry("vCPUs", jsonValue(fmtNum(f.get("vcpus"), 0)), false),
+                    kvEntry("RAM", jsonValue(ramStr), false),
+                    kvEntry("Local storage", jsonValue(storageStr), false),
+                    kvEntry("Rack-scale (NVL72)", f.get("rackScale"), false)
+                ])
+            ]),
+            sectionNode("Price", [
+                kvNode([
+                    kvEntry("Per instance-hour", jsonValue(fmtUsd(f.get("hourlyUsd"), 2)), false),
+                    kvEntry("Per GPU-hour", jsonValue(fmtUsd(f.get("gpuHourlyUsd"), 4)), false),
+                    kvEntry("Per month (730 hours)", jsonValue(fmtUsd(f.get("monthlyUsd"), 2)), false),
+                    kvEntry("Source", f.get("priceSource"), false)
+                ]),
+                mutedNode("Published North America on-demand prices as of " + pricingAsOf() + ".")
+            ]),
+            sectionNode("Availability", [
+                kvNode([
+                    kvEntry("Zones", jsonValue(zonesText), false),
+                    kvEntry("Nodes in use in this account", jsonValue(fmtNum(f.get("inUseNodes"), 0)), false)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderVpc(r: Json) Json {
+    f := r.get("fields")
+    var prefixes: string[] = []
+    for p in split(f.text("prefixes"), ",") {
+        t := trim(p)
+        if t != "" { prefixes.push(t) }
+    }
+    var prefixChild = mutedNode("No named prefixes. A CKS cluster needs a pod, a service and an internal load balancer prefix.")
+    if prefixes.length > 0 {
+        var rows: Json[] = []
+        for p in prefixes {
+            eq := lastIndexOf(p, "=")
+            pName := eq >= 0 ? substring(p, 0, eq) : p
+            cidr := eq >= 0 ? substring(p, eq + 1, len(p)) : ""
+            rows.push(Json { cells: Json { name: pName, cidr } })
+        }
+        prefixChild = Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Name", width: "wide" },
+                Json { key: "cidr", label: "CIDR", mono: true }
+            ],
+            rows
+        }
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["VPC", f.text("zone")]),
+        status: Json {
+            kind: "status-dot",
+            status: clusterStatus(f.text("status")),
+            label: f.text("status")
+        },
+        sections: [
+            sectionNode("VPC", [
+                kvNode([
+                    kvEntry("Status", f.get("status"), false),
+                    kvEntry("Zone", f.get("zone"), false),
+                    kvEntry("VPC ID", r.get("externalId"), true),
+                    kvEntry("Host prefixes", f.get("hostPrefixes"), false),
+                    kvEntry("Block public ingress", f.get("disablePublicServices"), false),
+                    kvEntry("Block Internet egress", f.get("disablePublicAccess"), false),
+                    kvEntry("Created", f.get("createdAt"), false)
+                ])
+            ]),
+            sectionNode("VPC prefixes", [prefixChild])
+        ],
+        headerActions: [openInConsole(CONSOLE + "/vpcs")]
+    }
+}
+
+func renderBucket(r: Json) Json {
+    f := r.get("fields")
+    estMonthly := f.get("estimatedMonthlyUsd").present() ? fmtUsd(f.get("estimatedMonthlyUsd"), 2) : ""
+    archiveDays := (f.flag("archiveEnabled") && f.get("archiveAfterDays").present()) ? fmtNum(f.get("archiveAfterDays"), 0) + " days without access" : ""
+    capText := f.get("capacityCapGb").present() ? fmtNum(f.get("capacityCapGb"), 2) + " GB" : "None"
+    bucketName := f.text("name") != "" ? f.text("name") : r.text("externalId")
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Object Storage bucket", f.text("zone")]),
+        sections: [
+            sectionNode("Bucket", [
+                kvNode([
+                    kvEntry("Zone", f.get("zone"), false),
+                    kvEntry("Size", f.get("size"), false),
+                    kvEntry("Estimated monthly cost", jsonValue(estMonthly), false),
+                    kvEntry("Audit logging", f.get("auditLogging"), false),
+                    kvEntry("Archive idle objects", f.get("archiveEnabled"), false),
+                    kvEntry("Archive after", jsonValue(archiveDays), false),
+                    kvEntry("Capacity cap", jsonValue(capText), false),
+                    kvEntry("Created", f.get("createdAt"), false)
+                ]),
+                mutedNode("Estimated at the hot-tier rate (or your negotiated object storage rate). CoreWeave bills objects by access tier, so data that has gone warm or cold costs less.")
+            ]),
+            sectionNode("S3 access", [
+                kvNode([
+                    kvEntry("Endpoint", jsonValue("https://cwobject.com"), true),
+                    kvEntry("Region", f.get("zone"), true),
+                    kvEntry("Addressing", jsonValue("Virtual-hosted"), false)
+                ])
+            ])
+        ],
+        storageBrowser: Json { bucketName }
+    }
+}
+
+func renderAccessKey(r: Json) Json {
+    f := r.get("fields")
+    active := toLower(f.text("status")) == "active"
+    expiresText := f.text("expiresAt") != "" ? f.text("expiresAt") : "Never"
+    action := active ? Json {
+        kind: "action",
+        label: "Suspend owner's keys",
+        variant: "danger",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "suspend-principal",
+            confirmMessage: "Suspend every Object Storage access key this principal owns? Anything using them stops authenticating until they are reactivated.",
+            successMessage: "Access keys suspended"
+        }
+    } : Json {
+        kind: "action",
+        label: "Reactivate owner's keys",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "activate-principal",
+            successMessage: "Access keys reactivated"
+        }
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Object Storage access key", f.text("principal")]),
+        status: Json {
+            kind: "status-dot",
+            status: active ? "healthy" : "info",
+            label: f.text("status")
+        },
+        sections: [
+            sectionNode("Access key", [
+                kvNode([
+                    kvEntry("Access key ID", f.get("accessKeyId"), true),
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Status", f.get("status"), false),
+                    kvEntry("Owner", f.get("principal"), true),
+                    kvEntry("Expires", jsonValue(expiresText), false)
+                ]),
+                mutedNode("CoreWeave suspends and reactivates keys per owner, so these actions apply to every key this principal holds.")
+            ])
+        ],
+        headerActions: [action]
+    }
+}
+
+export func renderCoreWeaveDetail(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var schema = Json {}
+    var windowMs = defaultMetricsWindowMs()
+    if rtId == "organization" {
+        schema = renderOrganization(r)
+        windowMs = usageMetricsWindowMs()
+    } else if rtId == "cks-cluster" {
+        schema = renderCluster(r)
+    } else if rtId == "node-pool" {
+        schema = renderNodePool(r)
+    } else if rtId == "instance-type" {
+        schema = renderInstanceType(r)
+    } else if rtId == "vpc" {
+        schema = renderVpc(r)
+    } else if rtId == "bucket" {
+        schema = renderBucket(r)
+    } else if rtId == "access-key" {
+        schema = renderAccessKey(r)
+    } else {
+        f := r.get("fields")
+        var entries: Json[] = []
+        for k in f.keys() {
+            entries.push(kvEntry(k, f.get(k), false))
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvNode(entries)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, windowMs)
+}
+
+export func renderCoreWeaveSidebar(r: Json) Json {
+    st := statusFor(r)
+    var out = Json {
+        id: r.text("id"),
+        label: r.text("displayName")
+    }
+    if st != "" {
+        out = out.set("status", Json { kind: "status-dot", status: st })
+    }
+    return out
+}

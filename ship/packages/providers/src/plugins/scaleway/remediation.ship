@@ -1,0 +1,80 @@
+import { trim, len, substring, lastIndexOf } from "std/str"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func zonedId(resource: Json) Json {
+    ext := trim(resource.text("externalId"))
+    slash := lastIndexOf(ext, "/")
+    id := slash >= 0 ? substring(ext, slash + 1, len(ext)) : ext
+    zoneFromExt := slash >= 0 ? substring(ext, 0, slash) : ""
+    zone := zoneFromExt != "" ? zoneFromExt : remediationField(resource.get("fields"), "zone")
+    if id == "" || zone == "" {
+        return Json { ok: false, id: "", zone: "" }
+    }
+    return Json { ok: true, id, zone }
+}
+
+export func scalewayRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    target := zonedId(resource)
+    if !target.flag("ok") { return [] }
+    id := target.text("id")
+    zone := target.text("zone")
+    z := "zone=" + shellQuote(zone)
+    rtId := resource.text("resourceTypeId")
+
+    if kind == "oversized" {
+        targetSize := finding.text("targetSize")
+        if rtId != "instance" || targetSize == "" { return [] }
+        return [
+            Json {
+                tool: "scw",
+                command: "scw instance server stop " + shellQuote(id) + " " + z + " --wait",
+                description: "Power off the Instance; Scaleway only changes the type while it is stopped, which causes downtime.",
+                destructive: false
+            },
+            Json {
+                tool: "scw",
+                command: "scw instance server update " + shellQuote(id) + " commercial-type=" + shellQuote(targetSize) + " " + z,
+                description: "Change the Instance's commercial type to " + targetSize + ".",
+                destructive: false
+            },
+            Json {
+                tool: "scw",
+                command: "scw instance server start " + shellQuote(id) + " " + z + " --wait",
+                description: "Power the Instance back on.",
+                destructive: false
+            }
+        ]
+    }
+
+    if kind == "sleep-schedule" {
+        if rtId != "instance" { return [] }
+        return [
+            Json {
+                tool: "scw",
+                command: "scw instance server stop " + shellQuote(id) + " " + z + " --wait",
+                description: "Power off the Instance, which stops compute billing (volumes and IPs keep billing).",
+                destructive: false
+            },
+            Json {
+                tool: "scw",
+                command: "scw instance server start " + shellQuote(id) + " " + z + " --wait",
+                description: "Power the Instance back on.",
+                destructive: false
+            }
+        ]
+    }
+
+    if rtId != "flexible-ip" { return [] }
+    return [
+        Json {
+            tool: "scw",
+            command: "scw instance ip delete " + shellQuote(id) + " " + z,
+            description: "Release the detached flexible IP; the address cannot be got back.",
+            destructive: true
+        }
+    ]
+}

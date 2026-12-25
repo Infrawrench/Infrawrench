@@ -1,0 +1,471 @@
+[
+  {
+    "id": "instance",
+    "description": "A Lambda Cloud on-demand GPU instance",
+    "dependsOn": [
+      {
+        "fieldKey": "filesystemIds",
+        "targetTypeId": "filesystem",
+        "label": "mounts"
+      },
+      {
+        "fieldKey": "firewallRulesetIds",
+        "targetTypeId": "firewall-ruleset",
+        "label": "protected by"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "server",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "sshEndpoint": {
+      "hostOutputKey": "ip",
+      "privateHostOutputKey": "privateIp",
+      "runningWhen": {
+        "fieldKey": "status",
+        "value": "active"
+      },
+      "defaultUsername": "ubuntu"
+    },
+    "displayName": "Instance",
+    "pluralDisplayName": "Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["booting", "active", "unhealthy", "terminating", "terminated", "preempted"],
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "regionName",
+        "label": "Region Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "instanceType",
+        "label": "Instance Type",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "gpuDescription",
+        "label": "GPU",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gpus",
+        "label": "GPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "vcpus",
+        "label": "vCPUs",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "memoryGib",
+        "label": "Memory (GiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "storageGib",
+        "label": "Local Storage (GiB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "architecture",
+        "label": "Architecture",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pricePerHour",
+        "label": "Price ($/hr)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "imageFamily",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sshKeyNames",
+        "label": "SSH Keys",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "filesystemIds",
+        "label": "Filesystems",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firewallRulesetIds",
+        "label": "Firewall Rulesets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value pairs. Keys starting with lambda-ai- are reserved"
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "firstHealthy",
+        "label": "First Healthy",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "restartBlocked",
+        "label": "Restart Unavailable Because",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "ip",
+        "label": "Public IPv4",
+        "sensitive": false,
+        "dnsValue": "ipv4"
+      },
+      {
+        "key": "privateIp",
+        "label": "Private IPv4",
+        "sensitive": false
+      },
+      {
+        "key": "sshCommand",
+        "label": "SSH Command",
+        "sensitive": false
+      },
+      {
+        "key": "jupyterUrl",
+        "label": "JupyterLab URL",
+        "sensitive": true,
+        "hidden": true,
+        "description": "Opens JupyterLab on the instance; the link carries its login token"
+      },
+      {
+        "key": "jupyterToken",
+        "label": "JupyterLab Token",
+        "sensitive": true,
+        "hidden": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "filesystem",
+    "description": "A persistent Lambda Cloud filesystem in one region",
+    "showInSidebar": true,
+    "iconKey": "volume",
+    "supportsCreate": true,
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "inUse",
+          "when": "equals",
+          "value": "false"
+        }
+      ],
+      "reason": "No instance mounts this filesystem, but Lambda bills its stored data every month until it is deleted."
+    },
+    "displayName": "Filesystem",
+    "pluralDisplayName": "Filesystems",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "mountPoint",
+        "label": "Default Mount Point",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inUse",
+        "label": "In Use",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "usedGb",
+        "label": "Used (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "description": "Approximate; Lambda refreshes it every few hours"
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "firewall-ruleset",
+    "description": "Inbound firewall rules for the instances in one region that use this ruleset",
+    "dependsOn": [
+      {
+        "fieldKey": "instanceIds",
+        "targetTypeId": "instance",
+        "label": "protects"
+      }
+    ],
+    "showInSidebar": true,
+    "iconKey": "firewall",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "postureChecks": [
+      {
+        "id": "lambda-ssh-open-to-internet",
+        "title": "SSH open to the internet",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "sshOpenToInternet",
+            "when": "truthy"
+          }
+        ],
+        "reason": "A rule allows TCP port 22 from 0.0.0.0/0, so any address can attempt to log in."
+      }
+    ],
+    "displayName": "Firewall Ruleset",
+    "pluralDisplayName": "Firewall Rulesets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "rules",
+        "label": "Rules",
+        "kind": "string",
+        "required": true,
+        "description": "One rule per line: protocol ports source description, e.g. `tcp 22 0.0.0.0/0 SSH` or `icmp - 0.0.0.0/0 ping`. Ports is a port, a min-max range, or - for all"
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rule Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "instanceIds",
+        "label": "Instances",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "openToInternet",
+        "label": "Open to the Internet",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sshOpenToInternet",
+        "label": "SSH Open to the Internet",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "global-firewall",
+    "description": "Inbound firewall rules Lambda applies to every instance in every region",
+    "iconKey": "firewall",
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "postureChecks": [
+      {
+        "id": "lambda-global-ssh-open-to-internet",
+        "title": "SSH open to the internet on every instance",
+        "severity": "medium",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "sshOpenToInternet",
+            "when": "truthy"
+          }
+        ],
+        "reason": "The global ruleset allows TCP port 22 from 0.0.0.0/0, which applies to every instance on the account."
+      }
+    ],
+    "displayName": "Global Firewall Rules",
+    "pluralDisplayName": "Global Firewall Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "rules",
+        "label": "Rules",
+        "kind": "string",
+        "required": true,
+        "description": "One rule per line: protocol ports source description, e.g. `tcp 22 0.0.0.0/0 SSH` or `icmp - 0.0.0.0/0 ping`. Ports is a port, a min-max range, or - for all"
+      },
+      {
+        "key": "ruleCount",
+        "label": "Rule Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "openToInternet",
+        "label": "Open to the Internet",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sshOpenToInternet",
+        "label": "SSH Open to the Internet",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "ssh-key",
+    "description": "An SSH public key that can be installed on new instances",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "displayName": "SSH Key",
+    "pluralDisplayName": "SSH Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "publicKey",
+        "label": "Public Key",
+        "kind": "string",
+        "required": false,
+        "crypto": {
+          "role": "ssh-key"
+        }
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

@@ -1,0 +1,49 @@
+import { jsonValue } from "std/json"
+import { fieldNumber, fieldString, tfStr, tfNum, tfRef } from "@infrawrench/ship-plugin-base"
+
+export func mapIncidentIoTerraformResource(resource: Json) Json {
+    if resource.text("resourceTypeId") != "incident-io-severity" {
+        return jsonValue(null)
+    }
+    fields := resource.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+    if name == "" { return jsonValue(null) }
+    desc := fieldString(fields, "description")
+    var attributes = Json {
+        name: tfStr(name),
+        description: tfStr(desc != "" ? desc : name)
+    }
+    rankVal := fieldNumber(fields, "rank")
+    if rankVal.kind() == "number" {
+        attributes = attributes.set("rank", tfNum(rankVal.asNum()))
+    }
+    return Json {
+        resource: Json {
+            type: "incident_severity",
+            name,
+            attributes,
+            importId: resource.text("externalId")
+        }
+    }
+}
+
+export func incidentIoTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "incident",
+            source: "incident-io/incident",
+            version: "~> 5.0"
+        },
+        providerConfig: Json {
+            api_key: tfRef("var.incident_io_api_key")
+        },
+        variables: [
+            Json {
+                name: "incident_io_api_key",
+                description: "incident.io API key (Settings, API keys)",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: ["incident-io-severity"]
+    }
+}

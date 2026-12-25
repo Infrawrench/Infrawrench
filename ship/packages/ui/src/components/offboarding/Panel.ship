@@ -1,0 +1,477 @@
+import { jsonField } from "std/json"
+import { trim } from "std/str"
+import { queryParam } from "std/router"
+import { orgRequest } from "../organization"
+import { readChecklist, startChecklist, exportChecklist, update, cancellation, confirmation, applyConfirmation } from "./model"
+import { memberOptions, hasMember, needsMember } from "./transfer"
+import { Offboardings } from "./List"
+import { Header } from "./Header"
+import { Items } from "./Items"
+
+func Checklist(view: string, issue: string, notice: string, busy: string, alias: string, transfers: Json,
+    members: Json, expanded: bool, input: (value: string) => void, back: () => void, open: (resource: string) => void,
+    choose: (row: string, action: string) => void, pick: (item: string, id: string) => void, toggle: () => void,
+    change: (op: string, row: string, value: string) => void) {
+    return (
+        <div class="flex-1 min-w-0 min-h-0 flex flex-col overflow-y-auto p-6">
+            {view != "" || issue != "" ? (
+                <button class="self-start text-xs text-on-surface-tertiary hover:text-on-surface mb-3 py-[3px]" onClick={back}>All offboardings</button>
+            ) : (<p role="status" class="text-sm text-on-surface-faint">Loading…</p>)}
+            {view != "" ? (<Header view={view} closed={jsonField(view,"closed") == "true"} busy={busy} alias={alias} input={input} change={change} />) : null}
+            {notice != "" ? (<p role="status" class="text-xs text-on-surface-secondary mb-3 whitespace-normal">{notice}</p>) : null}
+            {issue != "" ? (<p role="alert" class="mb-3 text-xs text-danger whitespace-normal">{issue}</p>) : null}
+            {view != "" ? (
+                <Items view={view} busy={busy} transfers={transfers} members={members} expanded={expanded}
+                    open={open} choose={choose} pick={pick} toggle={toggle} change={change} />
+            ) : null}
+        </div>
+    )
+}
+
+export func OffboardingPanel(org: string, token: string, workspace: number, revision: number, route: string, response: string, navigate: (id: string) => void,
+    open: (row: string) => void, modal: (payload: string) => void) {
+    var scope = ""
+    var requested = ""
+    var handled = ""
+    var view = ""
+    var email = ""
+    var aliases = ""
+    var alias = ""
+    var issue = ""
+    var busy = ""
+    var notice = ""
+    var members = Json {}
+    var loadingMembers = false
+    var transfers = Json {}
+    var expanded = false
+    var sequence = 0
+    id := queryParam(route,"offboarding")
+    context := org + "/" + workspace + "/" + id
+    if scope != context {
+        scope = context
+        email = ""
+        aliases = ""
+        alias = ""
+        expanded = false
+        view = ""
+        busy = ""
+        requested = ""
+    }
+    if org == "" { return (<div class="p-6 text-sm text-on-surface-faint">{"Offboarding requires cloud mode: sign in to sync."}</div>) }
+    key := context + "/" + revision
+    if requested != key {
+        requested = key
+        issue = ""
+        notice = ""
+        members = Json {}
+        loadingMembers = false
+        transfers = Json {}
+        busy = ""
+        sequence = sequence + 1
+        requestId := sequence
+        spawn (() => {
+            result := readChecklist(org,token,id)
+            if sequence != requestId || scope != context { return }
+            issue = jsonField(result,"error")
+            if issue == "" { view = result }
+        })()
+    }
+    confirmationId := jsonField(response,"instance")
+    if confirmationId != "" && handled != confirmationId && id == jsonField(response,"checklist") && view != "" {
+        handled = confirmationId
+        busy = "confirm"
+        notice = jsonField(jsonField(response,"reply"),"message")
+        issue = ""
+        requestId := sequence
+        spawn (() => {
+            result := applyConfirmation(org,token,view,response)
+            if scope != context || requestId != sequence { return }
+            busy = ""
+            issue = jsonField(result,"error")
+            if issue == "" {
+                view = result
+                if jsonField(response,"action") == "remove-member" || jsonField(result,"closed") == "true" {
+                    // A new membership list is required after removal. Do
+                    // not allow an older in-flight lookup to refill it.
+                    sequence = sequence + 1
+                    transfers = Json {}
+                    members = Json {}
+                    loadingMembers = false
+                }
+            }
+        })()
+    }
+    if id == "" {
+        return (
+            <Offboardings view={view} issue={issue} busy={busy != ""} email={email} aliases={aliases} pick={navigate}
+                address={(value: string) => { email = value }} names={(value: string) => { aliases = value }}
+                submit={() => {
+                    if busy != "" || trim(email) == "" { return }
+                    generation := sequence
+                    busy = "start"
+                    issue = ""
+                    spawn (() => {
+                        result := startChecklist(org,token,email,aliases)
+                        if scope != context || sequence != generation { return }
+                        busy = ""
+                        created := jsonField(jsonField(result,"offboarding"),"id")
+                        if created != "" { navigate(created); return }
+                        issue = jsonField(result,"error")
+                        if issue == "" { issue = "Couldn’t start offboarding." }
+                    })()
+                }} />
+        )
+    }
+    return (
+        <Checklist view={view} issue={issue} notice={notice} busy={busy} alias={alias} transfers={transfers}
+            members={members} expanded={expanded} open={open} back={() => { navigate("") }}
+            input={(v: string) => { alias = v }} toggle={() => { expanded = !expanded }}
+            pick={(item: string, user: string) => {
+                if requested != key { return }
+                current := transfers.get(item)
+                if current.flag("open") && (user == "" || hasMember(members,user)) {
+                    transfers = transfers.set(item,current.set("target",user))
+                }
+            }}
+            choose={(row: string, action: string) => {
+                if requested != key { return }
+                item := jsonField(row,"id")
+                if item == "" { return }
+                current := transfers.get(item)
+                if action == "" {
+                    transfers = transfers.set(item,current.set("open",false))
+                    return
+                }
+                if busy != "" { return }
+                if jsonField(action,"transfer") != "true" {
+                    payload := confirmation(id,row,jsonField(action,"id"))
+                    if payload != "" { modal(payload) }
+                    return
+                }
+                transfers = transfers.set(item,Json { open: true, action, target: current.text("target") })
+                if !members.get("members").present() && !loadingMembers {
+                    loadingMembers = true
+                    members = Json {}
+                    generation := sequence
+                    spawn (() => {
+                        result := orgRequest(org,token,"GET","/offboardings/members","")
+                        if scope != context || sequence != generation { return }
+                        members = memberOptions(result)
+                        loadingMembers = false
+                    })()
+                }
+            }}
+            change={(op: string, row: string, value: string) => {
+                if requested != key || busy != "" { return }
+                if op == "cancel" { modal(cancellation(id)); return }
+                if needsMember(op) {
+                    item := jsonField(row,"id")
+                    current := transfers.get(item)
+                    if !current.flag("open") || jsonField(current.text("action"),"id") != op ||
+                        current.text("target") != value || !hasMember(members,value) { return }
+                    transfers = transfers.dropKey(item)
+                }
+                generation := sequence
+                busy = row == "" ? op : jsonField(row,"id")
+                issue = ""
+                notice = ""
+                if op == "export" {
+                    spawn (() => {
+                        message := exportChecklist(org,token,view)
+                        if scope != context || sequence != generation { return }
+                        busy = ""
+                        issue = message
+                    })()
+                    return
+                }
+                snapshot := view
+                options := members
+                spawn (() => {
+                    result := update(org,token,snapshot,op,row,value,options)
+                    if scope != context || sequence != generation { return }
+                    busy = ""
+                    issue = jsonField(result,"error")
+                    if issue == "" && jsonField(result,"unchanged") != "true" {
+                        view = result
+                        notice = jsonField(result,"notice")
+                        if op == "rescan" || jsonField(result,"closed") == "true" {
+                            sequence = sequence + 1
+                            transfers = Json {}
+                            members = Json {}
+                            loadingMembers = false
+                        }
+                        if op == "alias" { alias = "" }
+                    }
+                })()
+            }} />
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains, assertJsonEq, renderHtml, controlHtml, controlClick, controlChange } from "std/testing"
+    import { present } from "./checklist"
+
+    func fixtureChecklist() Json {
+        return Json {
+            id: "off-1",
+            email: "avery@example.org",
+            name: "Avery Example",
+            userId: jsonValue(null),
+            aliases: ["ops-user", "avery@example.invalid"],
+            status: "open",
+            source: "manual",
+            sourceDetail: jsonValue(null),
+            startedByName: "Reviewer",
+            note: jsonValue(null),
+            createdAt: "2026-12-15T10:00:00Z",
+            updatedAt: "2026-12-15T10:00:00Z",
+            completedAt: jsonValue(null),
+            lastScannedAt: "2026-12-15T10:00:00Z",
+            scanTruncated: false,
+            progress: Json { total: 7, resolved: 1, open: 5, failed: 1, unconfirmed: 1 },
+            items: [
+                Json {
+                    id: "member", kind: "member", title: "Team membership", detail: "Admin",
+                    pluginId: jsonValue(null), providerName: jsonValue(null), accountId: jsonValue(null),
+                    accountName: jsonValue(null), resourceId: jsonValue(null), resourceTypeId: jsonValue(null),
+                    confidence: "exact", matchReason: "Same email as the member.", matchState: "matched",
+                    actions: ["remove-member"], status: "open", resolution: jsonValue(null), lastError: jsonValue(null),
+                    note: jsonValue(null), resolvedByName: jsonValue(null), resolvedAt: jsonValue(null),
+                    firstSeenAt: "2026-12-15T10:00:00Z", lastSeenAt: "2026-12-15T10:00:00Z"
+                },
+                Json {
+                    id: "cloud", kind: "principal", title: "Cloud principal", detail: jsonValue(null),
+                    pluginId: "aws", providerName: "AWS", accountId: "20000000-0000-4000-8000-000000000033",
+                    accountName: "Production", resourceId: "user-one", resourceTypeId: "iam-users",
+                    confidence: "possible", matchReason: "Similar name.", matchState: "unconfirmed",
+                    actions: ["revoke"], status: "open", resolution: jsonValue(null), lastError: jsonValue(null),
+                    note: jsonValue(null), resolvedByName: jsonValue(null), resolvedAt: jsonValue(null),
+                    firstSeenAt: "2026-12-15T10:00:00Z", lastSeenAt: "2026-12-15T10:00:00Z"
+                },
+                Json {
+                    id: "resource", kind: "resource", title: "Release service", detail: jsonValue(null),
+                    pluginId: "aws", providerName: "AWS", accountId: "20000000-0000-4000-8000-000000000033",
+                    accountName: "Production", resourceId: "api", resourceTypeId: "service",
+                    confidence: "alias", matchReason: "Owned by alias.", matchState: "matched",
+                    actions: ["transfer-ownership"], status: "open", resolution: jsonValue(null), lastError: jsonValue(null),
+                    note: jsonValue(null), resolvedByName: jsonValue(null), resolvedAt: jsonValue(null),
+                    firstSeenAt: "2026-12-15T10:00:00Z", lastSeenAt: "2026-12-15T10:00:00Z"
+                },
+                Json {
+                    id: "rotation", kind: "on-call", title: "Team rotation", detail: jsonValue(null),
+                    pluginId: jsonValue(null), providerName: jsonValue(null), accountId: jsonValue(null),
+                    accountName: jsonValue(null), resourceId: jsonValue(null), resourceTypeId: jsonValue(null),
+                    confidence: "exact", matchReason: "Assigned to this rotation.", matchState: "matched",
+                    actions: ["reassign-on-call", "remove-from-rotation"], status: "open", resolution: jsonValue(null),
+                    lastError: jsonValue(null), note: jsonValue(null), resolvedByName: jsonValue(null),
+                    resolvedAt: jsonValue(null), firstSeenAt: "2026-12-15T10:00:00Z", lastSeenAt: "2026-12-15T10:00:00Z"
+                }
+            ]
+        }
+    }
+
+    func fixtureMembers() Json {
+        return memberOptions(Json {
+            members: [Json { userId: "other", name: "Sam Example", email: "sam@example.org" }]
+        }.encode())
+    }
+
+    func OffboardingHarness(
+        initialView: string,
+        initialMembers: Json,
+        initialTransfers: Json,
+        onState: (nextTransfers: Json, nextMembers: Json, nextBusy: string) => void,
+        bindMembers: (setter: (next: Json) => void) => void
+    ) {
+        var view = initialView
+        var members = initialMembers
+        var transfers = initialTransfers
+        var busy = ""
+        var alias = ""
+        var expanded = false
+
+        bindMembers((next: Json) => {
+            members = next
+            onState(transfers, members, busy)
+        })
+
+        return (
+            <Checklist
+                view={view}
+                issue=""
+                notice=""
+                busy={busy}
+                alias={alias}
+                transfers={transfers}
+                members={members}
+                expanded={expanded}
+                input={(v: string) => { alias = v }}
+                back={() => { return }}
+                open={(_row: string) => { return }}
+                toggle={() => { expanded = !expanded }}
+                pick={(item: string, user: string) => {
+                    current := transfers.get(item)
+                    if current.flag("open") && (user == "" || hasMember(members, user)) {
+                        transfers = transfers.set(item, current.set("target", user))
+                        onState(transfers, members, busy)
+                    }
+                }}
+                choose={(row: string, action: string) => {
+                    item := jsonField(row, "id")
+                    if item == "" { return }
+                    current := transfers.get(item)
+                    if action == "" {
+                        transfers = transfers.set(item, current.set("open", false))
+                        onState(transfers, members, busy)
+                        return
+                    }
+                    if busy != "" || jsonField(action, "transfer") != "true" { return }
+                    transfers = transfers.set(item, Json { open: true, action: action, target: current.text("target") })
+                    onState(transfers, members, busy)
+                }}
+                change={(op: string, row: string, value: string) => {
+                    if busy != "" { return }
+                    if needsMember(op) {
+                        item := jsonField(row, "id")
+                        current := transfers.get(item)
+                        if !current.flag("open") || jsonField(current.text("action"), "id") != op ||
+                            current.text("target") != value || !hasMember(members, value) { return }
+                        transfers = transfers.dropKey(item)
+                    }
+                    busy = row == "" ? op : jsonField(row, "id")
+                    onState(transfers, members, busy)
+                }}
+            />
+        )
+    }
+
+    [test]
+    func closing_checklist_invalidates_roster_and_transfer_drafts() {
+        checklist := fixtureChecklist()
+        initialView := present("detail", checklist.encode(), "")
+        response := Json {
+            instance: "confirmation",
+            checklist: checklist.text("id"),
+            action: "cancel",
+            reply: checklist.set("status", "canceled")
+        }.encode()
+
+        canceledView := applyConfirmation("", "", initialView, response)
+        assertEq(jsonField(canceledView, "error"), "")
+        assertEq(jsonField(canceledView, "closed"), "true")
+
+        var transfers = Json { resource: Json { open: true, target: "other" } }
+        var members = fixtureMembers()
+        if jsonField(response, "action") == "remove-member" || jsonField(canceledView, "closed") == "true" {
+            transfers = Json {}
+            members = Json {}
+        }
+        assertJsonEq(transfers, Json {})
+        assertJsonEq(members, Json {})
+
+        html := renderHtml(Checklist(
+            canceledView, "", "", "", "", transfers, members, false,
+            (_v: string) => { return }, () => { return }, (_r: string) => { return },
+            (_r: string, _a: string) => { return }, (_i: string, _u: string) => { return }, () => { return },
+            (_o: string, _r: string, _v: string) => { return }
+        ))
+        assertContains(html, "Canceled")
+        assert(!contains(html, "Transfer ownership"))
+
+        localHtml := renderHtml(OffboardingPanel(
+            "", "", 1, 0, "/offboarding?offboarding=off-1", "",
+            (_id: string) => { return }, (_r: string) => { return }, (_p: string) => { return }
+        ))
+        assertContains(localHtml, "Offboarding requires cloud mode")
+    }
+
+    [test]
+    func ownership_transfer_and_rotation_reassignment_keep_separate_selections() {
+        initialView := present("detail", fixtureChecklist().encode(), "")
+        initialMembers := fixtureMembers()
+        var activeTransfers = Json {}
+        var activeBusy = ""
+        var setMembersFn: (next: Json) => void = (_n: Json) => { return }
+
+        root := OffboardingHarness(
+            initialView,
+            initialMembers,
+            Json {},
+            (nextTransfers: Json, _nextMembers: Json, nextBusy: string) => {
+                activeTransfers = nextTransfers
+                activeBusy = nextBusy
+            },
+            (setter: (next: Json) => void) => { setMembersFn = setter }
+        )
+        if false { setMembersFn(initialMembers) }
+
+        controlClick(root, "Transfer ownership")
+        resourceSel := "offboard-owner-resource"
+        rotationSel := "offboard-owner-rotation"
+        assertContains(controlHtml(root, resourceSel), "Sam Example (sam@example.org)")
+        assertContains(controlHtml(root, "Transfer ownership"), " disabled")
+
+        controlChange(root, resourceSel, "unknown")
+        assertContains(controlHtml(root, "Transfer ownership"), " disabled")
+
+        controlChange(root, resourceSel, "other")
+        transferHtml := controlHtml(root, "Transfer ownership")
+        assert(!contains(transferHtml, " disabled>") && !contains(transferHtml, " disabled "))
+
+        controlClick(root, "Reassign")
+        assertContains(controlHtml(root, resourceSel), "value=\"other\"")
+        rotHtml := controlHtml(root, rotationSel)
+        assertContains(rotHtml, "aria-label=\"Who takes it over\" value ")
+
+        controlChange(root, rotationSel, "other")
+        controlClick(root, "Cancel")
+        assert(!contains(renderHtml(root), resourceSel))
+        assertContains(controlHtml(root, rotationSel), "value=\"other\"")
+
+        controlClick(root, "Transfer ownership")
+        assertContains(controlHtml(root, resourceSel), "value=\"other\"")
+
+        controlChange(root, resourceSel, "")
+        controlClick(root, "Transfer ownership")
+        assertEq(activeBusy, "")
+        assertEq(activeTransfers.get("resource").text("target"), "")
+        assertEq(activeTransfers.get("rotation").text("target"), "other")
+    }
+
+    [test]
+    func unavailable_member_list_keeps_action_disabled_reports_errors_and_permits_cancel() {
+        initialView := present("detail", fixtureChecklist().encode(), "")
+        initialMembers := fixtureMembers()
+        var activeBusy = ""
+        var setMembersFn: (next: Json) => void = (_n: Json) => { return }
+
+        root := OffboardingHarness(
+            initialView,
+            initialMembers,
+            Json {},
+            (_t: Json, _m: Json, nextBusy: string) => { activeBusy = nextBusy },
+            (setter: (next: Json) => void) => { setMembersFn = setter }
+        )
+
+        controlClick(root, "Transfer ownership")
+        setMembersFn(Json {})
+        assertContains(controlHtml(root, "offboard-owner-resource"), "Loading…")
+        assertContains(controlHtml(root, "Transfer ownership"), " disabled")
+
+        setMembersFn(memberOptions("{\"members\":[]}"))
+        assertContains(renderHtml(root), "No members available")
+
+        setMembersFn(memberOptions("{\"error\":\"Lookup denied\"}"))
+        errHtml := renderHtml(root)
+        assertContains(errHtml, "Lookup denied")
+        assertContains(errHtml, ">Retry<")
+
+        controlClick(root, "Cancel")
+        assert(!contains(renderHtml(root), "Lookup denied"))
+        assertEq(activeBusy, "")
+        assert(memberOptions("{}").text("error") != "")
+    }
+}

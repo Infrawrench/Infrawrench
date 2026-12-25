@@ -1,0 +1,10 @@
+import { RoleSettingsData } from "@infrawrench/ship-ui-core/models"
+
+export struct TeamState {
+    roles: RoleSettingsData = RoleSettingsData { roles: "", permissions: "", dashboards: "", defaults: "" }
+    roleMode: string = ""
+    roleDraft: string = ""
+    roleSaving: bool = false
+    roleIssue: string = ""
+    directory: Json = Json {}
+}

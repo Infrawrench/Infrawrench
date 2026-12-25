@@ -1,0 +1,306 @@
+import { includes, slice } from "std/collections"
+import { join, split, startsWith, stripPrefix, toUpper } from "std/str"
+import { testPattern } from "std/regex"
+
+// Every permission, in the order the settings pages show them.
+const CATALOG: string[] = [
+    "accounts:read",
+    "accounts:write",
+    "accounts:delete",
+    "resources:read",
+    "resources:write",
+    "resources:delete",
+    "resources:execute",
+    "secrets:read",
+    "secrets:write",
+    "storage:read",
+    "storage:write",
+    "dashboards:read",
+    "dashboards:write",
+    "workflows:read",
+    "workflows:write",
+    "workflows:approve",
+    "deployments:read",
+    "deployments:write",
+    "costs:read",
+    "costs:write",
+    "budgets:read",
+    "budgets:write",
+    "metric-alerts:read",
+    "metric-alerts:write",
+    "freezes:read",
+    "freezes:write",
+    "freezes:override",
+    "ci:read",
+    "ci:write",
+    "ci:approve",
+    "ci-access:write",
+    "git:read",
+    "git:write",
+    "git:admin",
+    "incidents:read",
+    "incidents:write",
+    "tag-policy:override",
+    "config:read",
+    "config:write",
+    "iac:read",
+    "iac:write",
+    "audit:read",
+    "access:read",
+    "access:request",
+    "access:approve",
+    "team:read",
+    "team:invite",
+    "team:role:write",
+    "team:remove",
+    "apikeys:read",
+    "apikeys:write",
+    "billing:read",
+    "billing:write",
+    "ssh-keys:read",
+    "ssh-keys:write",
+    "session-recordings:read",
+    "session-recordings:write",
+    "bastions:read",
+    "bastions:write",
+    "chat:read",
+    "chat:write",
+    "jira:read",
+    "jira:write",
+    "linear:read",
+    "linear:write",
+    "github-issues:read",
+    "github-issues:write",
+    "invoices:read",
+    "invoices:write",
+    "invoices:issue",
+    "pages:write",
+    "sharing:override",
+    "org:apps:write",
+    "org:settings:write"
+]
+
+const MEMBER: string[] = [
+    "accounts:read",
+    "resources:read",
+    "resources:execute",
+    "secrets:read",
+    "storage:read",
+    "dashboards:read",
+    "dashboards:write",
+    "workflows:read",
+    "workflows:write",
+    "workflows:approve",
+    "deployments:read",
+    "costs:read",
+    "budgets:read",
+    "metric-alerts:read",
+    "freezes:read",
+    "ci:read",
+    "git:read",
+    "git:write",
+    "incidents:read",
+    "incidents:write",
+    "iac:read",
+    "team:read",
+    "audit:read",
+    "access:read",
+    "access:request",
+    "ssh-keys:read",
+    "bastions:read",
+    "billing:read",
+    "chat:read",
+    "chat:write",
+    "jira:read",
+    "linear:read",
+    "github-issues:read"
+]
+
+// A credential that runs unattended never holds these, whoever claimed it.
+const AGENT_DENIED: string[] = ["apikeys:read", "apikeys:write", "billing:read", "billing:write", "org:apps:write", "org:settings:write"]
+
+export func allPermissions() string[] {
+    return CATALOG
+}
+
+export func without(permissions: string[], denied: string[]) string[] {
+    var out: string[] = []
+    for permission in permissions {
+        if !includes(denied, permission) { out.push(permission) }
+    }
+    return out
+}
+
+export func isSystemRole(key: string) bool {
+    return key == "owner" || key == "admin" || key == "member"
+}
+
+// System roles resolve from code: the permissions stored on their rows are ignored.
+export func systemRolePermissions(key: string) string[] {
+    if key == "owner" { return ["*"] }
+    if key == "admin" { return without(CATALOG, ["billing:write", "org:settings:write"]) }
+    if key == "member" { return MEMBER }
+    return []
+}
+
+func covers(granted: string, required: string) bool {
+    if granted == "*" { return true }
+    have := split(granted, ":")
+    want := split(required, ":")
+    if have.length != want.length { return false }
+    var i = 0
+    for i < have.length {
+        if have[i] != "*" && have[i] != want[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+export func grants(granted: string[], required: string) bool {
+    for entry in granted {
+        if covers(entry, required) { return true }
+    }
+    return false
+}
+
+export func expandPermission(entry: string) string[] {
+    if !testPattern("[*]", "", entry) { return [entry] }
+    var out: string[] = []
+    for permission in CATALOG {
+        if covers(entry, permission) { out.push(permission) }
+    }
+    return out
+}
+
+// What `base` allows, limited to what `limit` names. No scopes means no access.
+export func intersectPermissions(base: string[], limit: string[]) string[] {
+    var allowed: string[] = []
+    for entry in limit {
+        for permission in expandPermission(entry) { allowed.push(permission) }
+    }
+    var out: string[] = []
+    for entry in base {
+        for permission in expandPermission(entry) {
+            if includes(allowed, permission) && !includes(out, permission) { out.push(permission) }
+        }
+    }
+    return out
+}
+
+export func isSubsetOf(target: string[], caller: string[]) bool {
+    if includes(caller, "*") { return true }
+    for entry in target {
+        for permission in expandPermission(entry) {
+            if !grants(caller, permission) { return false }
+        }
+    }
+    return true
+}
+
+export func agentPermissions(claimed: bool) string[] {
+    base := without(CATALOG, AGENT_DENIED)
+    // An agent nobody has claimed cannot send mail to addresses it chooses.
+    return claimed ? base : without(base, ["team:invite"])
+}
+
+func providerScoped(permission: string) string[] {
+    parts := split(permission, ":")
+    if parts.length == 2 && includes(["resources", "secrets", "storage"], parts[0]) { return parts }
+    return []
+}
+
+// Limit an agent to some providers. It then holds nothing that covers the whole organization.
+export func narrowToProviders(permissions: string[], providers: string[]) string[] {
+    if providers.length == 0 { return permissions }
+    var out: string[] = []
+    for permission in permissions {
+        parts := providerScoped(permission)
+        if parts.length == 0 { continue }
+        for provider in providers {
+            // A provider named `*` would otherwise be every provider.
+            if !testPattern("^[a-z0-9][a-z0-9-]{0,63}$", "", provider) { continue }
+            narrowed := parts[0] + ":" + provider + ":" + parts[1]
+            if !includes(out, narrowed) { out.push(narrowed) }
+        }
+    }
+    return out
+}
+
+struct DenyRule {
+    prefix: string
+    // Reads are refused too.
+    always: bool
+    reason: string
+}
+
+const KEY_RULES: DenyRule[] = [
+    DenyRule { prefix: "/api-keys", always: true, reason: "API keys cannot manage API keys. Mint and revoke keys from the web UI." },
+    DenyRule { prefix: "/billing", always: true, reason: "API keys cannot change billing. Manage the subscription from the web UI." },
+    DenyRule { prefix: "/push", always: true, reason: "API keys cannot register devices or change push preferences." },
+    DenyRule { prefix: "/team", always: false, reason: "API keys cannot change team membership or roles. They may read them." },
+    DenyRule { prefix: "/access-requests", always: false, reason: "API keys cannot request, approve, deny or revoke break-glass access. They may read the queue." },
+    DenyRule { prefix: "/jit-access/requests", always: false, reason: "API keys cannot request, approve, deny, extend, cancel or revoke just-in-time access. They may read requests and manage policies." },
+    DenyRule { prefix: "/ci/access", always: false, reason: "API keys cannot change what CI jobs may use (lent connections, resource grants, cloud jobs, lent SSH keys). Change it from the CI tab or Settings, SSH keys. They may read it." },
+    DenyRule { prefix: "/shared-consoles", always: false, reason: "API keys cannot share or join a console. They may list the sessions currently shared." }
+]
+
+const AGENT_RULES: DenyRule[] = [
+    DenyRule { prefix: "/agent-registrations", always: false, reason: "Agents cannot revoke agent registrations. Revoke them from Settings → Agents." },
+    DenyRule { prefix: "/agent-links", always: false, reason: "Agents cannot revoke platform links. Revoke them from Settings → Agents." },
+    DenyRule { prefix: "/team/invitations", always: false, reason: "Agents cannot invite people. Send invitations from Settings → Team." }
+]
+
+func denial(rules: DenyRule[], method: string, pathname: string) string {
+    var segments: string[] = []
+    for segment in split(pathname, "/") {
+        if segment != "" { segments.push(segment) }
+    }
+    if segments.length < 3 || segments[0] != "api" || segments[1] != "org" { return "" }
+    path := "/" + join(slice(segments, 3), "/")
+    mutating := includes(["POST", "PUT", "PATCH", "DELETE"], toUpper(method))
+    for rule in rules {
+        if path != rule.prefix && !startsWith(path, rule.prefix + "/") { continue }
+        if rule.always || mutating { return rule.reason }
+    }
+    return ""
+}
+
+// Routes that need a person, whatever scopes the credential holds. Empty when allowed.
+export func apiKeyRouteDenial(method: string, pathname: string) string {
+    return denial(KEY_RULES, method, pathname)
+}
+
+export func agentRouteDenial(method: string, pathname: string) string {
+    fromKeys := denial(KEY_RULES, method, pathname)
+    if startsWith(fromKeys, "API keys") { return "Agents" + stripPrefix(fromKeys, "API keys") }
+    if fromKeys != "" { return fromKeys }
+    return denial(AGENT_RULES, method, pathname)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { includes } from "std/collections"
+
+    [test]
+    func a_credential_never_exceeds_its_owner() {
+        assertEq(intersectPermissions(["*"], []).length, 0)
+        assertEq(intersectPermissions(["costs:read"], ["*"]).length, 1)
+        assertEq(intersectPermissions(MEMBER, ["accounts:write", "costs:read"]).length, 1)
+        assert(!includes(systemRolePermissions("admin"), "billing:write"))
+        assertEq(systemRolePermissions("nobody").length, 0)
+        assert(grants(["resources:*"], "resources:read") && !grants(["resources:*"], "resources:aws:read"))
+        assert(isSubsetOf(["costs:read"], MEMBER) && !isSubsetOf(["*"], MEMBER))
+    }
+
+    [test]
+    func some_routes_need_a_person() {
+        assert(apiKeyRouteDenial("GET", "/api/org/o/api-keys") != "")
+        assertEq(apiKeyRouteDenial("GET", "/api/org/o/team/roles"), "")
+        assert(apiKeyRouteDenial("patch", "/api/org/o/team/roles/x") != "")
+        assertEq(apiKeyRouteDenial("POST", "/api/org/o/teammates"), "")
+        assertEq(agentRouteDenial("GET", "/api/org/o/billing"), "Agents cannot change billing. Manage the subscription from the web UI.")
+        assert(agentRouteDenial("DELETE", "/api/org/o/agent-links/x") != "" && apiKeyRouteDenial("DELETE", "/api/org/o/agent-links/x") == "")
+        assertEq(narrowToProviders(["resources:read", "costs:read"], ["aws", "*"]).length, 1)
+    }
+}

@@ -1,0 +1,310 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { trim, split } from "std/str"
+import { decodePromptArgs } from "@infrawrench/ship-plugin-base"
+import { upcloudGet, upcloudSend, intOr, splitPair, trailingId, unwrap, strVal } from "./api"
+import { publicMac, slug } from "./create"
+
+export func deleteResource(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string) Json {
+    id := trailingId(resourceId)
+    pair := splitPair(id)
+    a := pair[0]
+    b := pair[1]
+
+    if typeId == "server" {
+        sRes := upcloudGet(cfg, http, "/server/" + id)
+        if !sRes.flag("ok") { return sRes }
+        srv := sRes.get("body").get("server")
+        if strVal(srv.get("state")) != "stopped" {
+            return Json { ok: false, error: "Stop the server before deleting it." }
+        }
+        return upcloudSend(cfg, http, "DELETE", "/server/" + id + "/?storages=1&backups=keep_latest", jsonValue(null))
+    }
+    if typeId == "storage" || typeId == "backup" || typeId == "template" {
+        return upcloudSend(cfg, http, "DELETE", "/storage/" + id, jsonValue(null))
+    }
+    if typeId == "network" {
+        return upcloudSend(cfg, http, "DELETE", "/network/" + id, jsonValue(null))
+    }
+    if typeId == "router" {
+        return upcloudSend(cfg, http, "DELETE", "/router/" + id, jsonValue(null))
+    }
+    if typeId == "floating-ip" {
+        return upcloudSend(cfg, http, "DELETE", "/ip_address/" + id, jsonValue(null))
+    }
+    if typeId == "kubernetes-cluster" {
+        return upcloudSend(cfg, http, "DELETE", "/kubernetes/" + id, jsonValue(null))
+    }
+    if typeId == "node-group" {
+        return upcloudSend(cfg, http, "DELETE", "/kubernetes/" + a + "/node-groups/" + encodeUrlComponent(b), jsonValue(null))
+    }
+    if typeId == "database" {
+        return upcloudSend(cfg, http, "DELETE", "/database/" + id, jsonValue(null))
+    }
+    if typeId == "database-user" {
+        return upcloudSend(cfg, http, "DELETE", "/database/" + a + "/users/" + encodeUrlComponent(b), jsonValue(null))
+    }
+    if typeId == "database-db" {
+        return upcloudSend(cfg, http, "DELETE", "/database/" + a + "/databases/" + encodeUrlComponent(b), jsonValue(null))
+    }
+    if typeId == "load-balancer" {
+        return upcloudSend(cfg, http, "DELETE", "/load-balancer/" + id, jsonValue(null))
+    }
+    if typeId == "object-storage" {
+        return upcloudSend(cfg, http, "DELETE", "/object-storage-2/" + id, jsonValue(null))
+    }
+    if typeId == "bucket" {
+        return upcloudSend(cfg, http, "DELETE", "/object-storage-2/" + a + "/buckets/" + encodeUrlComponent(b), jsonValue(null))
+    }
+    if typeId == "object-storage-user" {
+        return upcloudSend(cfg, http, "DELETE", "/object-storage-2/" + a + "/users/" + encodeUrlComponent(b), jsonValue(null))
+    }
+    return Json { ok: false, error: "UpCloud plugin: \"" + typeId + "\" cannot be deleted here" }
+}
+
+export func attachStorage(cfg: Json, http: HttpHostServices, storageId: string, serverId: string) Json {
+    return upcloudSend(cfg, http, "POST", "/server/" + serverId + "/storage/attach", Json {
+        storage_device: Json { "type": "disk", storage: storageId }
+    })
+}
+
+export func detachStorage(cfg: Json, http: HttpHostServices, storageId: string) Json {
+    sRes := upcloudGet(cfg, http, "/storage/" + storageId)
+    if !sRes.flag("ok") { return sRes }
+    st := sRes.get("body").get("storage")
+    srvs := unwrap(st, "servers", "server")
+    if srvs.length == 0 || strVal(srvs[0]) == "" {
+        return Json { ok: false, error: "The storage is not attached to a server." }
+    }
+    serverId := strVal(srvs[0])
+    srvRes := upcloudGet(cfg, http, "/server/" + serverId)
+    if !srvRes.flag("ok") { return srvRes }
+    devs := unwrap(srvRes.get("body").get("server"), "storage_devices", "storage_device")
+    var address = ""
+    for d in devs {
+        if strVal(d.get("storage")) == storageId {
+            address = strVal(d.get("address"))
+            break
+        }
+    }
+    if address == "" {
+        return Json { ok: false, error: "The server does not list this storage." }
+    }
+    return upcloudSend(cfg, http, "POST", "/server/" + serverId + "/storage/detach", Json {
+        storage_device: Json { address }
+    })
+}
+
+export func attachResource(
+    cfg: Json,
+    http: HttpHostServices,
+    sourceTypeId: string,
+    sourceResourceId: string,
+    targetTypeId: string,
+    targetResourceId: string
+) Json {
+    source := trailingId(sourceResourceId)
+    target := trailingId(targetResourceId)
+    if targetTypeId != "server" {
+        return Json { ok: false, error: "UpCloud plugin: cannot attach to " + targetTypeId }
+    }
+    if sourceTypeId == "storage" {
+        return attachStorage(cfg, http, source, target)
+    }
+    if sourceTypeId == "floating-ip" {
+        macRes := publicMac(cfg, http, target)
+        if !macRes.flag("ok") { return macRes }
+        return upcloudSend(cfg, http, "PATCH", "/ip_address/" + source, Json {
+            ip_address: Json { mac: macRes.text("mac") }
+        })
+    }
+    return Json { ok: false, error: "UpCloud plugin: cannot attach " + sourceTypeId + " to a server" }
+}
+
+export func invokeAction(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string, actionId: string) Json {
+    id := trailingId(resourceId)
+    if typeId == "server" {
+        if actionId == "start" {
+            return upcloudSend(cfg, http, "POST", "/server/" + id + "/start", Json { server: Json {} })
+        }
+        if actionId == "stop" {
+            return upcloudSend(cfg, http, "POST", "/server/" + id + "/stop", Json {
+                stop_server: Json { stop_type: "soft", timeout: "60" }
+            })
+        }
+        if actionId == "hard-stop" {
+            return upcloudSend(cfg, http, "POST", "/server/" + id + "/stop", Json {
+                stop_server: Json { stop_type: "hard", timeout: "60" }
+            })
+        }
+        if actionId == "restart" {
+            return upcloudSend(cfg, http, "POST", "/server/" + id + "/restart", Json {
+                restart_server: Json { stop_type: "soft", timeout: "60", timeout_action: "destroy" }
+            })
+        }
+        if actionId == "firewall-on" || actionId == "firewall-off" {
+            return upcloudSend(cfg, http, "PUT", "/server/" + id, Json {
+                server: Json { firewall: actionId == "firewall-on" ? "on" : "off" }
+            })
+        }
+    }
+    if typeId == "storage" && actionId == "detach" {
+        return detachStorage(cfg, http, id)
+    }
+    if typeId == "backup" && actionId == "restore" {
+        return upcloudSend(cfg, http, "POST", "/storage/" + id + "/restore", jsonValue(null))
+    }
+    if typeId == "floating-ip" && actionId == "unassign" {
+        return upcloudSend(cfg, http, "PATCH", "/ip_address/" + id, Json { ip_address: Json { mac: null } })
+    }
+    if typeId == "database" && (actionId == "power-on" || actionId == "power-off") {
+        return upcloudSend(cfg, http, "PATCH", "/database/" + id, Json { powered: actionId == "power-on" })
+    }
+    if typeId == "load-balancer" && (actionId == "start" || actionId == "stop") {
+        return upcloudSend(cfg, http, "PATCH", "/load-balancer/" + id, Json {
+            configured_status: actionId == "start" ? "started" : "stopped"
+        })
+    }
+    return Json { ok: false, error: "UpCloud plugin: unknown action \"" + actionId + "\" for " + typeId }
+}
+
+export func firewallRuleBody(v: Json) Json {
+    protocol := v.text("protocol") != "" ? v.text("protocol") : "tcp"
+    srcParts := split(v.text("source"), "-")
+    srcStart := srcParts.length > 0 ? trim(srcParts[0]) : ""
+    srcEnd := srcParts.length > 1 ? trim(srcParts[1]) : ""
+    portParts := split(v.text("port"), "-")
+    portStart := portParts.length > 0 ? trim(portParts[0]) : ""
+    portEnd := portParts.length > 1 ? trim(portParts[1]) : ""
+
+    var rule = Json {
+        direction: v.text("direction") != "" ? v.text("direction") : "in",
+        action: v.text("action") != "" ? v.text("action") : "accept",
+        family: v.text("family") != "" ? v.text("family") : "IPv4"
+    }
+    if protocol != "any" {
+        rule = rule.set("protocol", jsonValue(protocol))
+    }
+    if srcStart != "" {
+        rule = rule.set("source_address_start", jsonValue(srcStart))
+        rule = rule.set("source_address_end", jsonValue(srcEnd != "" ? srcEnd : srcStart))
+    }
+    if portStart != "" && (protocol == "tcp" || protocol == "udp") {
+        rule = rule.set("destination_port_start", jsonValue(portStart))
+        rule = rule.set("destination_port_end", jsonValue(portEnd != "" ? portEnd : portStart))
+    }
+    if v.text("comment") != "" {
+        rule = rule.set("comment", jsonValue(v.text("comment")))
+    }
+    return Json { firewall_rule: rule }
+}
+
+export func executeCommand(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    command: string,
+    rawArgs: Json
+) Json {
+    id := trailingId(resourceId)
+    pair := splitPair(id)
+    a := pair[0]
+    b := pair[1]
+    v := decodePromptArgs(rawArgs)
+    key := typeId + ":" + command
+
+    if key == "server:resize" {
+        return upcloudSend(cfg, http, "PUT", "/server/" + id, Json { server: Json { plan: v.text("plan") } })
+    }
+    if key == "server:add-rule" {
+        return upcloudSend(cfg, http, "POST", "/server/" + id + "/firewall_rule", firewallRuleBody(v))
+    }
+    if key == "server:remove-rule" {
+        return upcloudSend(cfg, http, "DELETE", "/server/" + id + "/firewall_rule/" + v.text("position"), jsonValue(null))
+    }
+    if key == "server:attach-storage" {
+        if v.text("storageId") == "" { return Json { ok: false, error: "Pick a storage." } }
+        return attachStorage(cfg, http, v.text("storageId"), id)
+    }
+    if key == "storage:attach" {
+        if v.text("serverId") == "" { return Json { ok: false, error: "Pick a server." } }
+        return attachStorage(cfg, http, id, v.text("serverId"))
+    }
+    if key == "storage:backup" {
+        title := v.text("title") != "" ? v.text("title") : "backup-" + now()
+        return upcloudSend(cfg, http, "POST", "/storage/" + id + "/backup", Json { storage: Json { title } })
+    }
+    if key == "storage:clone" {
+        var stBody = Json { title: v.text("title"), zone: v.text("zone") }
+        if v.text("tier") != "" { stBody = stBody.set("tier", jsonValue(v.text("tier"))) }
+        return upcloudSend(cfg, http, "POST", "/storage/" + id + "/clone", Json { storage: stBody })
+    }
+    if key == "floating-ip:assign" {
+        if v.text("serverId") == "" { return Json { ok: false, error: "Pick a server." } }
+        macRes := publicMac(cfg, http, v.text("serverId"))
+        if !macRes.flag("ok") { return macRes }
+        return upcloudSend(cfg, http, "PATCH", "/ip_address/" + id, Json {
+            ip_address: Json { mac: macRes.text("mac") }
+        })
+    }
+    if key == "kubernetes-cluster:upgrade" {
+        if v.text("version") == "" { return Json { ok: false, error: "Pick the version." } }
+        return upcloudSend(cfg, http, "POST", "/kubernetes/" + id + "/upgrade", Json { version: v.text("version") })
+    }
+    if key == "node-group:delete-node" {
+        return upcloudSend(
+            cfg,
+            http,
+            "DELETE",
+            "/kubernetes/" + a + "/node-groups/" + encodeUrlComponent(b) + "/" + encodeUrlComponent(v.text("node")),
+            jsonValue(null)
+        )
+    }
+    if key == "database:upgrade" {
+        if v.text("version") == "" { return Json { ok: false, error: "Pick the version." } }
+        return upcloudSend(cfg, http, "POST", "/database/" + id + "/upgrade", Json { target_version: v.text("version") })
+    }
+    if key == "database:fork" {
+        title := v.text("title")
+        var fBody = Json {
+            title,
+            hostname_prefix: slug(title != "" ? title : "fork"),
+            zone: v.text("zone"),
+            plan: v.text("plan")
+        }
+        if v.text("cloneTime") != "" { fBody = fBody.set("clone_time", jsonValue(v.text("cloneTime"))) }
+        return upcloudSend(cfg, http, "POST", "/database/" + id + "/clone", fBody)
+    }
+    if key == "load-balancer:add-member" {
+        backend := v.text("backend") != "" ? v.text("backend") : "default"
+        mName := v.text("name") != "" ? v.text("name") : "member-" + (now() % 100000)
+        return upcloudSend(
+            cfg,
+            http,
+            "POST",
+            "/load-balancer/" + id + "/backends/" + encodeUrlComponent(backend) + "/members",
+            Json {
+                name: mName,
+                ip: v.text("ip"),
+                port: intOr(v.text("port"), 80),
+                weight: intOr(v.text("weight"), 100),
+                max_sessions: 1000,
+                "type": "static",
+                enabled: true
+            }
+        )
+    }
+    if key == "load-balancer:remove-member" {
+        return upcloudSend(
+            cfg,
+            http,
+            "DELETE",
+            "/load-balancer/" + id + "/backends/" + encodeUrlComponent(v.text("backend")) + "/members/" + encodeUrlComponent(v.text("member")),
+            jsonValue(null)
+        )
+    }
+    return Json { ok: false, error: "UpCloud plugin: unknown command \"" + command + "\" for " + typeId }
+}

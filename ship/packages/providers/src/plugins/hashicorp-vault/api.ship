@@ -1,0 +1,153 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import {
+    trim, split, join, len, substring, endsWith, trimEndChars
+} from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { pathEncode, appendQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func vaultVendor() string { return "HashiCorp Vault" }
+
+// Strip leading and trailing slashes (`secret/` -> `secret`).
+export func trimSlash(p: string) string {
+    var s = trim(p)
+    for len(s) > 0 && substring(s, 0, 1) == "/" {
+        s = substring(s, 1, len(s))
+    }
+    return trimEndChars(s, "/")
+}
+
+// `vault.example.com` -> `https://vault.example.com:8200`-style origin, minus `/v1` and `/ui`.
+export func normaliseAddress(raw: string) string {
+    var value = trim(raw)
+    if value == "" { return "" }
+    if !testPattern("^https?://", "i", value) {
+        value = "https://" + value
+    }
+    value = trimEndChars(value, "/")
+    matches := findMatches("/(v1|ui)(/.*)?$", "i", value).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        matched := matches[0].list()[0].asText()
+        if endsWith(value, matched) {
+            value = substring(value, 0, len(value) - len(matched))
+        }
+    }
+    return trimEndChars(value, "/")
+}
+
+export func errorDetail(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" && parsed.get("errors").kind() == "array" {
+        var errs: string[] = []
+        for e in parsed.rows("errors") {
+            s := e.asText()
+            if s != "" { errs.push(s) }
+        }
+        if errs.length > 0 { return join(errs, "; ") }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+// Encode each segment of a Vault path, keeping the slashes.
+export func encodePath(path: string) string {
+    var parts: string[] = []
+    for seg in split(path, "/") {
+        parts.push(pathEncode(seg))
+    }
+    return join(parts, "/")
+}
+
+// Build validated Vault context from credentials.
+// Returns Json { ok, error, address, namespace, token, hasAppRole, appRole, caCert }
+export func buildVaultContext(credentials: Json) Json {
+    address := normaliseAddress(credentials.text("address"))
+    if address == "" {
+        return Json { ok: false, error: "Vault plugin: missing the Vault address" }
+    }
+    tok := trim(credentials.text("token"))
+    roleId := trim(credentials.text("roleId"))
+    secretId := trim(credentials.text("secretId"))
+    if tok == "" && !(roleId != "" && secretId != "") {
+        return Json { ok: false, error: "Vault plugin: enter a token, or an AppRole role ID and secret ID" }
+    }
+    ns := trimSlash(credentials.text("namespace"))
+    caCert := credentials.text("caCert")
+    var out = Json {
+        ok: true,
+        address,
+        namespace: ns,
+        token: tok,
+        hasAppRole: tok == "",
+        caCert
+    }
+    if tok == "" {
+        mountRaw := trimSlash(credentials.text("appRoleMount"))
+        out = out.set("appRole", Json {
+            roleId,
+            secretId,
+            mount: mountRaw != "" ? mountRaw : "approle"
+        })
+    }
+    return out
+}
+
+// Low-level HTTP transport for Vault.
+// opts: { method, query, hasBody, bodyStr, contentType }
+// Returns Json { ok, status, text, error }
+export func vaultSend(
+    ctx: Json,
+    httpService: HttpHostServices,
+    path: string,
+    extraHeaders: Json,
+    opts: Json
+) Json {
+    fullUrl := appendQuery(ctx.text("address") + "/v1" + path, opts.get("query"))
+    method := opts.text("method") != "" ? opts.text("method") : "GET"
+    hasBody := opts.flag("hasBody")
+    bodyStr := opts.text("bodyStr")
+    ct := opts.text("contentType") != "" ? opts.text("contentType") : "application/json"
+
+    var headers = Json { Accept: "application/json" }
+    ns := ctx.text("namespace")
+    if ns != "" { headers = headers.set("X-Vault-Namespace", jsonValue(ns)) }
+    if hasBody { headers = headers.set("Content-Type", jsonValue(ct)) }
+    if extraHeaders.kind() == "object" {
+        for k in extraHeaders.keys() {
+            headers = headers.set(k, jsonValue(extraHeaders.text(k)))
+        }
+    }
+
+    caCert := ctx.text("caCert")
+    if httpService.request != null {
+        var req = Json { url: fullUrl, method, headers }
+        if hasBody { req = req.set("body", jsonValue(bodyStr)) }
+        if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+        rJson := httpService.request(req)
+        if !rJson.present() {
+            return Json { ok: false, status: 0, text: "", error: "Vault network error for " + path }
+        }
+        return Json { ok: true, status: rJson.num("status"), text: rJson.text("body") }
+    }
+
+    var reqInput = Json { url: fullUrl, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyStr).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, text: "", error: "Vault network error for " + path }
+    }
+    bytes := fromBase64(res.text("bodyBase64"))
+    rawText := bytes.present() ? bytes.text() : ""
+    return Json { ok: true, status: res.num("status"), text: rawText }
+}
+
+// `sys/*` responses carry their payload in `data` on current Vault and at the top level on older ones.
+export func vaultPayload(res: Json) Json {
+    if res.kind() != "object" { return Json {} }
+    d := res.get("data")
+    if d.kind() == "object" { return d }
+    return res
+}

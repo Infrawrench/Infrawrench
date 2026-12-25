@@ -1,0 +1,99 @@
+export func truthy(v: Json) bool {
+    if !v.present() { return false }
+    if v.kind() == "boolean" { return v.asBool() }
+    if v.kind() == "string" { return v.asText() == "true" }
+    return false
+}
+
+export func unwrapReplication(raw: Json) Json {
+    if !raw.present() || raw.kind() != "object" { return Json {} }
+    if raw.get("value").exists() {
+        val := raw.get("value")
+        return val.kind() == "object" ? val : Json {}
+    }
+    var out = Json {}
+    src := raw.get("asReplicationSource")
+    if src.present() && src.kind() == "object" {
+        out = out.set("asReplicationSource", src)
+    }
+    dst := raw.get("asReplicationDestination")
+    if dst.present() && dst.kind() == "object" {
+        out = out.set("asReplicationDestination", dst)
+    }
+    return out
+}
+
+export func keyCapabilities() Json[] {
+    return [
+        Json { id: "listBuckets", label: "List buckets", category: "Buckets" },
+        Json { id: "listAllBucketNames", label: "List all bucket names", category: "Buckets" },
+        Json { id: "readBuckets", label: "Read bucket settings", category: "Buckets" },
+        Json { id: "writeBuckets", label: "Create and change buckets", category: "Buckets" },
+        Json { id: "deleteBuckets", label: "Delete buckets", category: "Buckets" },
+        Json { id: "readBucketEncryption", label: "Read bucket encryption", category: "Buckets" },
+        Json { id: "writeBucketEncryption", label: "Change bucket encryption", category: "Buckets" },
+        Json { id: "readBucketRetentions", label: "Read Object Lock settings", category: "Buckets" },
+        Json { id: "writeBucketRetentions", label: "Change Object Lock settings", category: "Buckets" },
+        Json { id: "readBucketNotifications", label: "Read event notifications", category: "Buckets" },
+        Json { id: "writeBucketNotifications", label: "Change event notifications", category: "Buckets" },
+        Json { id: "readBucketLogging", label: "Read access logging", category: "Buckets" },
+        Json { id: "writeBucketLogging", label: "Change access logging", category: "Buckets" },
+        Json { id: "listFiles", label: "List files", category: "Files" },
+        Json { id: "readFiles", label: "Download files", category: "Files" },
+        Json { id: "shareFiles", label: "Share files (download authorizations)", category: "Files" },
+        Json { id: "writeFiles", label: "Upload files", category: "Files" },
+        Json { id: "deleteFiles", label: "Delete files", category: "Files" },
+        Json { id: "readFileLegalHolds", label: "Read legal holds", category: "Files" },
+        Json { id: "writeFileLegalHolds", label: "Change legal holds", category: "Files" },
+        Json { id: "readFileRetentions", label: "Read file retention", category: "Files" },
+        Json { id: "writeFileRetentions", label: "Change file retention", category: "Files" },
+        Json { id: "bypassGovernance", label: "Bypass governance retention", category: "Files" },
+        Json { id: "listKeys", label: "List application keys", category: "Keys" },
+        Json { id: "writeKeys", label: "Create application keys", category: "Keys" },
+        Json { id: "deleteKeys", label: "Delete application keys", category: "Keys" }
+    ]
+}
+
+export func eventTypes() Json[] {
+    return [
+        Json { id: "b2:ObjectCreated:*", label: "Any object created", category: "Object created" },
+        Json { id: "b2:ObjectCreated:Upload", label: "Uploaded", category: "Object created" },
+        Json { id: "b2:ObjectCreated:MultipartUpload", label: "Multipart upload finished", category: "Object created" },
+        Json { id: "b2:ObjectCreated:Copy", label: "Copied", category: "Object created" },
+        Json { id: "b2:ObjectCreated:Replica", label: "Replicated", category: "Object created" },
+        Json { id: "b2:ObjectCreated:MultipartReplica", label: "Multipart replica", category: "Object created" },
+        Json { id: "b2:ObjectDeleted:*", label: "Any object deleted", category: "Object deleted" },
+        Json { id: "b2:ObjectDeleted:Delete", label: "Deleted", category: "Object deleted" },
+        Json { id: "b2:ObjectDeleted:LifecycleRule", label: "Deleted by a lifecycle rule", category: "Object deleted" },
+        Json { id: "b2:HideMarkerCreated:*", label: "Any hide marker", category: "Hide marker" },
+        Json { id: "b2:HideMarkerCreated:Hide", label: "Hidden", category: "Hide marker" },
+        Json { id: "b2:HideMarkerCreated:LifecycleRule", label: "Hidden by a lifecycle rule", category: "Hide marker" },
+        Json { id: "b2:MultipartUploadCreated:LiveRead", label: "Live Read upload started", category: "Multipart" }
+    ]
+}
+
+export func corsOperations() Json[] {
+    return [
+        Json { id: "s3_get", label: "S3 GetObject", category: "S3-compatible API" },
+        Json { id: "s3_head", label: "S3 HeadObject", category: "S3-compatible API" },
+        Json { id: "s3_put", label: "S3 PutObject", category: "S3-compatible API" },
+        Json { id: "s3_delete", label: "S3 DeleteObject", category: "S3-compatible API" },
+        Json { id: "b2_download_file_by_name", label: "Download by name", category: "Native API" },
+        Json { id: "b2_download_file_by_id", label: "Download by id", category: "Native API" },
+        Json { id: "b2_upload_file", label: "Upload file", category: "Native API" },
+        Json { id: "b2_upload_part", label: "Upload part", category: "Native API" }
+    ]
+}
+
+export func replicationBody(repl: Json) Json {
+    var out = Json {}
+    src := repl.get("asReplicationSource")
+    if src.present() && src.kind() == "object" {
+        out = out.set("asReplicationSource", src)
+    }
+    dst := repl.get("asReplicationDestination")
+    if dst.present() && dst.kind() == "object" {
+        out = out.set("asReplicationDestination", dst)
+    }
+    return out
+}

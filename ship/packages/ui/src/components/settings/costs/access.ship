@@ -1,0 +1,32 @@
+import { includes } from "std/collections"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+
+export func isCostSetting(key: string) bool {
+    return includes(["cost-centres","virtual-tags","billing-rules","cost-exports","custom-cost-sources"],key)
+}
+
+export func costWriter(grants: string[], section: string) bool {
+    if !isCostSetting(section) || !hasOrgPermission(grants,"costs:read") { return false }
+    return hasOrgPermission(grants,section == "billing-rules" || section == "cost-exports" ? "org:settings:write" : "costs:write")
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func five_cost_sections_use_separate_authoring_permissions_and_require_read_grant() {
+        sections := ["cost-centres", "billing-rules", "virtual-tags", "custom-cost-sources", "cost-exports"]
+        for key in sections {
+            orgScoped := key == "billing-rules" || key == "cost-exports"
+            assert(isCostSetting(key))
+            assert(!costWriter(["\"costs:read\""], key))
+            assert(!costWriter(["\"org:settings:write\"", "\"costs:write\""], key))
+            assertEq(costWriter(["\"costs:read\"", "\"org:settings:write\""], key), orgScoped)
+            assertEq(costWriter(["\"costs:*\""], key), !orgScoped)
+            assert(costWriter(["\"*\""], key))
+        }
+        assert(!isCostSetting("tag-policy"))
+        assert(!costWriter(["\"*\""], "currency"))
+    }
+}

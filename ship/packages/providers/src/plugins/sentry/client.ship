@@ -1,0 +1,1215 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, len, substring, startsWith, contains, split } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import { numberText, compareLabels } from "std/intl"
+import { findMatches, testPattern } from "std/regex"
+import { externalIdOf, pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    isPermissionError,
+    sentryGet,
+    sentryPost,
+    sentryPut,
+    sentryDelete,
+    sentryGetAll
+} from "./api"
+import { fetchSentryCostData, fetchStats, fetchUsageSummary } from "./cost_data"
+import {
+    isDedicatedDetectorType,
+    mapClientKey,
+    mapCronMonitor,
+    mapDetector,
+    mapIssue,
+    mapOrganization,
+    mapProject,
+    mapRelease,
+    mapTeam,
+    mapUptimeMonitor,
+    mapWorkflow,
+    orgUrl,
+    parseScopedId
+} from "./mappers"
+import {
+    defaultMetricsWindowMs,
+    usageMetricsWindowMs,
+    cronSeries,
+    issueSeries,
+    organizationSeries,
+    projectSeries,
+    rangeOrDefault,
+    uptimeSeries
+} from "./metrics"
+import { verifySentryCredentials } from "./preflight"
+import { parseRates } from "./rates"
+import { resolveInstance } from "./regions"
+import {
+    topIssuesKey,
+    usageSummaryKey,
+    renderSentryDetail,
+    renderSentrySidebar
+} from "./render"
+
+const MAX_RUNTIME_MINUTES = 10080
+
+export func platformsList() Json[] {
+    return [
+        Json { id: "javascript", label: "Browser JavaScript" },
+        Json { id: "javascript-react", label: "React" },
+        Json { id: "javascript-nextjs", label: "Next.js" },
+        Json { id: "javascript-vue", label: "Vue" },
+        Json { id: "javascript-angular", label: "Angular" },
+        Json { id: "node", label: "Node.js" },
+        Json { id: "node-express", label: "Express" },
+        Json { id: "python", label: "Python" },
+        Json { id: "python-django", label: "Django" },
+        Json { id: "python-flask", label: "Flask" },
+        Json { id: "python-fastapi", label: "FastAPI" },
+        Json { id: "go", label: "Go" },
+        Json { id: "java", label: "Java" },
+        Json { id: "java-spring-boot", label: "Spring Boot" },
+        Json { id: "ruby", label: "Ruby" },
+        Json { id: "ruby-rails", label: "Rails" },
+        Json { id: "php", label: "PHP" },
+        Json { id: "php-laravel", label: "Laravel" },
+        Json { id: "dotnet", label: ".NET" },
+        Json { id: "dotnet-aspnetcore", label: "ASP.NET Core" },
+        Json { id: "rust", label: "Rust" },
+        Json { id: "elixir", label: "Elixir" },
+        Json { id: "android", label: "Android" },
+        Json { id: "apple-ios", label: "iOS" },
+        Json { id: "flutter", label: "Flutter" },
+        Json { id: "react-native", label: "React Native" },
+        Json { id: "other", label: "Other" }
+    ]
+}
+
+export func assertUsableToken(token: string) string {
+    if startsWith(token, "sntrys_") {
+        return "Sentry plugin: this is an organization token (sntrys_), which only covers CI uploads. Use an internal integration token (sntryi_) or a personal token (sntryu_) instead."
+    }
+    return ""
+}
+
+func issueActionBody(actionId: string) Json {
+    if actionId == "resolve" { return Json { status: "resolved" } }
+    if actionId == "unresolve" { return Json { status: "unresolved" } }
+    if actionId == "archive" { return Json { status: "ignored", substatus: "archived_until_escalating" } }
+    if actionId == "archive-forever" { return Json { status: "ignored", substatus: "archived_forever" } }
+    return jsonValue(null)
+}
+
+func isValidUptimeInterval(iv: number) bool {
+    return iv == 60 || iv == 300 || iv == 600 || iv == 1200 || iv == 1800 || iv == 3600
+}
+
+func parseNonNegNum(raw: string, label: string) Json {
+    v := trim(raw)
+    if v == "" { return Json { ok: true, hasValue: false, value: 0, error: "" } }
+    n := parseNumber(v)
+    if !finite(n) || n < 0 {
+        return Json {
+            ok: false,
+            hasValue: false,
+            value: 0,
+            error: "Sentry plugin: \"" + label + "\" must be a non-negative number, got \"" + v + "\""
+        }
+    }
+    return Json { ok: true, hasValue: true, value: n, error: "" }
+}
+
+func writeIdOf(resourceId: string) Json {
+    id := externalIdOf(resourceId)
+    if id == "" {
+        return Json { ok: false, id: "", error: "Sentry plugin: malformed id \"" + resourceId + "\"" }
+    }
+    return Json { ok: true, id, error: "" }
+}
+
+export func parseSchedule(raw: string) Json {
+    value := trim(raw)
+    ivMatches := findMatches("^(\\d+)\\s*(minute|hour|day|week|month|year)s?$", "i", value).list()
+    if ivMatches.length > 0 && ivMatches[0].list().length >= 3 {
+        caps := ivMatches[0].list()
+        n := parseNumber(caps[1].asText())
+        unit := toLower(caps[2].asText())
+        return Json {
+            ok: true,
+            schedule_type: "interval",
+            schedule: [jsonValue(n), jsonValue(unit)],
+            error: ""
+        }
+    }
+    var tokens: string[] = []
+    for part in split(value, " ") {
+        for sub in split(part, "\t") {
+            t := trim(sub)
+            if t != "" { tokens.push(t) }
+        }
+    }
+    if tokens.length == 5 || startsWith(value, "@") {
+        return Json {
+            ok: true,
+            schedule_type: "crontab",
+            schedule: value,
+            error: ""
+        }
+    }
+    return Json {
+        ok: false,
+        error: "Sentry plugin: \"" + value + "\" is not a crontab (five fields, e.g. 0 * * * *) or an interval (e.g. 10 minute)"
+    }
+}
+
+func slugifyTeam(name: string) string {
+    lower := toLower(name)
+    var out = ""
+    var prevDash = false
+    n := len(lower)
+    var i = 0
+    for i < n {
+        ch := substring(lower, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyz0123456789_-", ch) {
+            out = out + ch
+            prevDash = false
+        } else if !prevDash {
+            out = out + "-"
+            prevDash = true
+        }
+        i = i + 1
+    }
+    for startsWith(out, "-") {
+        out = substring(out, 1, len(out))
+    }
+    for len(out) > 0 && substring(out, len(out) - 1, len(out)) == "-" {
+        out = substring(out, 0, len(out) - 1)
+    }
+    return out
+}
+
+func rateLimitBodyOf(fields: Json) Json {
+    cRes := parseNonNegNum(fields.text("rateLimitCount"), "Rate limit")
+    if !cRes.flag("ok") { return cRes }
+    wRes := parseNonNegNum(fields.text("rateLimitWindow"), "Rate limit window")
+    if !wRes.flag("ok") { return wRes }
+    hasC := cRes.flag("hasValue")
+    hasW := wRes.flag("hasValue")
+    if !hasC && !hasW {
+        return Json { ok: true, value: null, error: "" }
+    }
+    if !hasC || !hasW {
+        return Json { ok: false, value: null, error: "Sentry plugin: a rate limit needs both a count and a window" }
+    }
+    return Json {
+        ok: true,
+        value: Json { count: cRes.num("value"), window: wRes.num("value") },
+        error: ""
+    }
+}
+
+export func listSentryCredentialOptions(fieldKey: string, credentials: Json, services: HostServices) ClientReply {
+    if fieldKey != "organization" {
+        return ClientReply.Ok(jsonValue([]))
+    }
+    token := trim(credentials.text("authToken"))
+    if token == "" {
+        return ClientReply.Err("Enter an auth token first.", 0)
+    }
+    tokErr := assertUsableToken(token)
+    if tokErr != "" {
+        return ClientReply.Err(tokErr, 0)
+    }
+    instRes := resolveInstance(credentials.text("region"), credentials.text("baseUrl"))
+    if !instRes.flag("ok") {
+        return ClientReply.Err(instRes.text("error"), 0)
+    }
+    inst := instRes.get("instance")
+    var ctx = Json { token, instance: inst }
+    if credentials.text("caCert") != "" {
+        ctx = ctx.set("caCert", jsonValue(credentials.text("caCert")))
+    }
+    httpService := httpOf(services)
+
+    res := sentryGetAll(ctx, httpService, "/organizations/", Json {}, Json {})
+    if !res.flag("ok") {
+        if isPermissionError(res.num("status")) {
+            return ClientReply.Err(
+                "Sentry rejected the token. Check that it is an internal integration or personal token with the org:read scope.",
+                res.num("status")
+            )
+        }
+        return ClientReply.Err(res.text("error"), res.num("status"))
+    }
+    orgs := res.rows("items")
+    if orgs.length == 0 {
+        return ClientReply.Err(
+            "The token can see no organizations in the " + inst.text("label") + " region. Check the region (Organization Settings shows the data storage location).",
+            0
+        )
+    }
+    var opts: Json[] = []
+    for o in orgs {
+        slug := o.text("slug")
+        lbl := o.text("name") != "" ? o.text("name") : slug
+        opts.push(Json { id: slug, label: lbl, description: slug })
+    }
+    sortedOpts := sorted(opts, (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label")))
+    return ClientReply.Ok(jsonValue(sortedOpts))
+}
+
+func isoNoMillis(ms: number) string {
+    iso := isoFromMillis(ms)
+    return substring(iso, 0, 19) + "Z"
+}
+
+export func createSentryClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    token := trim(credentials.text("authToken"))
+    if token == "" {
+        return null
+    }
+    tokErr := assertUsableToken(token)
+    if tokErr != "" {
+        return null
+    }
+    instRes := resolveInstance(credentials.text("region"), credentials.text("baseUrl"))
+    if !instRes.flag("ok") {
+        return null
+    }
+    inst := instRes.get("instance")
+    org := trim(credentials.text("organization"))
+    if org == "" {
+        return null
+    }
+    ratesRes := parseRates(credentials)
+    if !ratesRes.flag("ok") {
+        return null
+    }
+    rates := ratesRes.get("rates")
+
+    var ctx = Json { token, instance: inst }
+    if credentials.text("caCert") != "" {
+        ctx = ctx.set("caCert", jsonValue(credentials.text("caCert")))
+    }
+    httpService := httpOf(services)
+    orgEnc := pathEncode(org)
+
+    var projectsCache = dict<Json>()
+
+    loadProjects := () => {
+        if projectsCache.has("items") {
+            return Json { ok: true, items: projectsCache.getOr("items", jsonValue([])), error: "" }
+        }
+        res := sentryGetAll(ctx, httpService, "/organizations/" + orgEnc + "/projects/", Json {}, Json {})
+        if !res.flag("ok") { return res }
+        projectsCache.put("items", res.get("items"))
+        return res
+    }
+
+    loadProjectSlugs := () => {
+        res := loadProjects()
+        if !res.flag("ok") {
+            if isPermissionError(res.num("status")) {
+                return Json { ok: true, slugs: Json {}, error: "" }
+            }
+            return Json { ok: false, status: res.num("status"), error: res.text("error") }
+        }
+        var slugsJson = Json {}
+        for p in res.rows("items") {
+            pid := p.get("id").asText()
+            slug := p.text("slug")
+            if pid != "" {
+                slugsJson = slugsJson.set(pid, jsonValue(slug))
+            }
+        }
+        return Json { ok: true, slugs: slugsJson, error: "" }
+    }
+
+    slugDictFromJson := (obj: Json) => {
+        var d = dict<string>()
+        if obj.kind() == "object" {
+            for k in obj.keys() { d.put(k, obj.text(k)) }
+        }
+        return d
+    }
+
+    fetchMonitorCounts := () => {
+        cRes := sentryGetAll(ctx, httpService, "/organizations/" + orgEnc + "/monitors/", Json {}, Json {})
+        if !cRes.flag("ok") {
+            return Json { ok: false, status: cRes.num("status"), cron: 0, uptime: 0, error: cRes.text("error") }
+        }
+        uRes := sentryGetAll(ctx, httpService, "/organizations/" + orgEnc + "/uptime/", Json {}, Json {})
+        var upItems: Json[] = []
+        if uRes.flag("ok") {
+            upItems = uRes.rows("items")
+        } else if !isPermissionError(uRes.num("status")) && uRes.num("status") != 404 {
+            return Json { ok: false, status: uRes.num("status"), cron: 0, uptime: 0, error: uRes.text("error") }
+        }
+        var cronActive = 0
+        for m in cRes.rows("items") {
+            if m.text("status") != "disabled" { cronActive = cronActive + 1 }
+        }
+        var upActive = 0
+        for m in upItems {
+            if m.text("status") != "disabled" { upActive = upActive + 1 }
+        }
+        return Json { ok: true, status: 200, cron: cronActive, uptime: upActive, error: "" }
+    }
+
+    fetchStats24h := (projectIds: string[]) => {
+        endMs := now()
+        startMs := endMs - 24 * 3600000
+        var q = Json {
+            groupBy: ["project", "outcome"],
+            category: ["error", "transaction", "span", "replay"],
+            outcome: ["accepted", "filtered", "rate_limited"],
+            start: isoNoMillis(startMs),
+            end: isoNoMillis(endMs),
+            interval: "1h"
+        }
+        if projectIds.length > 0 {
+            q = q.set("project", jsonValue(projectIds))
+        }
+        res := fetchStats(ctx, httpService, org, q)
+        if !res.flag("ok") { return res }
+        var out = Json {}
+        for g in res.get("body").rows("groups") {
+            byObj := g.get("by")
+            pid := byObj.get("project").asText()
+            qty := g.get("totals").num("sum(quantity)")
+            cur := out.get(pid).kind() == "object" ? out.get(pid) : Json { accepted24h: 0, dropped24h: 0 }
+            if byObj.text("outcome") == "accepted" {
+                cur = cur.set("accepted24h", jsonValue(cur.num("accepted24h") + qty))
+            } else {
+                cur = cur.set("dropped24h", jsonValue(cur.num("dropped24h") + qty))
+            }
+            out = out.set(pid, cur)
+        }
+        return Json { ok: true, stats: out, error: "" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "organization" {
+            oRes := sentryGet(ctx, httpService, "/organizations/" + orgEnc + "/", Json {})
+            if !oRes.flag("ok") { return oRes }
+            orgObj := oRes.get("body")
+            sRes := loadProjectSlugs()
+            var summaryObj = jsonValue(null)
+            if sRes.flag("ok") {
+                sumRes := fetchUsageSummary(ctx, httpService, org, rates, slugDictFromJson(sRes.get("slugs")), 0, fetchMonitorCounts)
+                if sumRes.flag("ok") {
+                    summaryObj = sumRes.get("summary")
+                }
+            }
+            mtdVal := !inst.flag("selfHosted") && summaryObj.kind() == "object" ? summaryObj.get("totalCost") : jsonValue(null)
+            var r = mapOrganization(accountId, inst, orgObj, mtdVal)
+            if summaryObj.kind() == "object" {
+                outs := r.get("resolvedOutputs").set(usageSummaryKey(), jsonValue(summaryObj.encode()))
+                r = r.set("resolvedOutputs", outs)
+            }
+            return Json { ok: true, resource: r, error: "" }
+        }
+        if typeId == "project" {
+            pRes := sentryGet(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(id) + "/", Json {})
+            if !pRes.flag("ok") { return pRes }
+            p := pRes.get("body")
+            pid := p.get("id").asText()
+            stRes := fetchStats24h([pid])
+            var pStats = stRes.flag("ok") && stRes.get("stats").get(pid).kind() == "object" ? stRes.get("stats").get(pid) : Json {}
+
+            var iQuery = Json {
+                query: "is:unresolved",
+                statsPeriod: "14d",
+                sort: "freq",
+                limit: 10
+            }
+            if pid != "" {
+                iQuery = iQuery.set("project", jsonValue([pid]))
+            }
+            iRes := sentryGet(ctx, httpService, "/organizations/" + orgEnc + "/issues/", iQuery)
+            hasList := iRes.flag("ok") && iRes.get("body").kind() == "array"
+            if hasList {
+                issList := iRes.get("body").list()
+                xHitsStr := iRes.get("headers").text("x-hits")
+                var unresCount = issList.length
+                if xHitsStr != "" {
+                    hitsNum := parseNumber(xHitsStr)
+                    if finite(hitsNum) { unresCount = hitsNum }
+                }
+                pStats = pStats.set("unresolved", jsonValue(unresCount))
+                var r = mapProject(accountId, inst, org, p, pStats)
+                var top: Json[] = []
+                for iss in issList {
+                    cRaw := iss.get("count")
+                    cNum := cRaw.kind() == "number" ? cRaw.asNum() : (cRaw.kind() == "string" && cRaw.asText() != "" ? parseNumber(cRaw.asText()) : 0)
+                    top.push(Json {
+                        id: iss.get("id").asText(),
+                        shortId: iss.text("shortId") != "" ? iss.text("shortId") : iss.get("id").asText(),
+                        title: iss.text("title"),
+                        level: iss.text("level"),
+                        count: finite(cNum) ? cNum : 0,
+                        userCount: iss.get("userCount").kind() == "number" ? iss.num("userCount") : 0,
+                        lastSeen: iss.text("lastSeen")
+                    })
+                }
+                outs := r.get("resolvedOutputs").set(topIssuesKey(), jsonValue(jsonValue(top).encode()))
+                r = r.set("resolvedOutputs", outs)
+                return Json { ok: true, resource: r, error: "" }
+            }
+            return Json { ok: true, resource: mapProject(accountId, inst, org, p, pStats), error: "" }
+        }
+        if typeId == "team" {
+            res := sentryGet(ctx, httpService, "/teams/" + orgEnc + "/" + pathEncode(id) + "/", Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapTeam(accountId, org, res.get("body")), error: "" }
+        }
+        if typeId == "release" {
+            res := sentryGet(ctx, httpService, "/organizations/" + orgEnc + "/releases/" + pathEncode(id) + "/", Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapRelease(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "issue" {
+            res := sentryGet(ctx, httpService, "/organizations/" + orgEnc + "/issues/" + pathEncode(id) + "/", Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapIssue(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "client-key" {
+            sp := parseScopedId(id)
+            if !sp.flag("ok") { return sp }
+            pSlug := sp.text("projectSlug")
+            kId := sp.text("id")
+            res := sentryGet(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(pSlug) + "/keys/" + pathEncode(kId) + "/", Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapClientKey(accountId, org, pSlug, res.get("body")), error: "" }
+        }
+        if typeId == "alert" {
+            res := sentryGet(ctx, httpService, "/organizations/" + orgEnc + "/workflows/" + pathEncode(id) + "/", Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapWorkflow(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "monitor" {
+            dRes := sentryGet(ctx, httpService, "/organizations/" + orgEnc + "/detectors/" + pathEncode(id) + "/", Json {})
+            if !dRes.flag("ok") { return dRes }
+            sRes := loadProjectSlugs()
+            if !sRes.flag("ok") { return sRes }
+            return Json { ok: true, resource: mapDetector(accountId, dRes.get("body"), slugDictFromJson(sRes.get("slugs"))), error: "" }
+        }
+        if typeId == "cron-monitor" {
+            res := sentryGet(ctx, httpService, "/organizations/" + orgEnc + "/monitors/" + pathEncode(id) + "/", Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapCronMonitor(accountId, res.get("body")), error: "" }
+        }
+        if typeId == "uptime-monitor" {
+            sp := parseScopedId(id)
+            if !sp.flag("ok") { return sp }
+            pSlug := sp.text("projectSlug")
+            mId := sp.text("id")
+            res := sentryGet(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(pSlug) + "/uptime/" + pathEncode(mId) + "/", Json {})
+            if !res.flag("ok") { return res }
+            mObj := res.get("body")
+            if mObj.text("projectSlug") == "" {
+                mObj = mObj.set("projectSlug", jsonValue(pSlug))
+            }
+            return Json { ok: true, resource: mapUptimeMonitor(accountId, mObj), error: "" }
+        }
+        return Json { ok: false, error: "Sentry plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    updateIssue := (issueId: string, actionId: string) => {
+        body := issueActionBody(actionId)
+        if !body.present() {
+            return Json { ok: false, error: "Sentry plugin: unknown issue action \"" + actionId + "\"" }
+        }
+        return sentryPut(ctx, httpService, "/organizations/" + orgEnc + "/issues/", Json { id: [issueId] }, body)
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "organization" {
+                res := sentryGet(ctx, httpService, "/organizations/" + orgEnc + "/", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(jsonValue([mapOrganization(accountId, inst, res.get("body"), jsonValue(null))]))
+            }
+            if typeId == "project" {
+                projectsCache.remove("items")
+                pRes := loadProjects()
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                stRes := fetchStats24h([])
+                if !stRes.flag("ok") && stRes.flag("incompleteList") {
+                    return ClientReply.Err(stRes.text("error"), stRes.num("status"))
+                }
+                statsMap := stRes.flag("ok") ? stRes.get("stats") : Json {}
+                var out: Json[] = []
+                for p in pRes.rows("items") {
+                    pid := p.get("id").asText()
+                    out.push(mapProject(accountId, inst, org, p, statsMap.get(pid)))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "team" {
+                res := sentryGetAll(ctx, httpService, "/organizations/" + orgEnc + "/teams/", Json {}, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for t in res.rows("items") { out.push(mapTeam(accountId, org, t)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "release" {
+                res := sentryGetAll(ctx, httpService, "/organizations/" + orgEnc + "/releases/", Json {}, Json { maxPages: 1, partial: true })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for r in res.rows("items") { out.push(mapRelease(accountId, r)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "issue" {
+                iPath := "/organizations/" + orgEnc + "/issues/"
+                res := sentryGet(ctx, httpService, iPath, Json {
+                    query: "is:unresolved",
+                    statsPeriod: "14d",
+                    sort: "freq",
+                    limit: 100
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                checked := requireListPage(res.get("body"), "Sentry", iPath, "")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                var out: Json[] = []
+                for iss in checked.rows("items") { out.push(mapIssue(accountId, iss)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "client-key" {
+                pRes := loadProjects()
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                projs := pRes.rows("items")
+                var slugs = dict<string>()
+                for p in projs { slugs.put(p.get("id").asText(), p.text("slug")) }
+
+                kRes := sentryGetAll(ctx, httpService, "/organizations/" + orgEnc + "/project-keys/", Json {}, Json {})
+                if kRes.flag("ok") {
+                    var out: Json[] = []
+                    for k in kRes.rows("items") {
+                        pid := k.get("projectId").asText()
+                        if slugs.has(pid) {
+                            out.push(mapClientKey(accountId, org, slugs.getOr(pid, ""), k))
+                        }
+                    }
+                    return ClientReply.Ok(jsonValue(out))
+                }
+                if kRes.num("status") != 404 {
+                    return ClientReply.Err(kRes.text("error"), kRes.num("status"))
+                }
+                var fallback: Json[] = []
+                for p in projs {
+                    pSlug := p.text("slug")
+                    pkRes := sentryGetAll(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(pSlug) + "/keys/", Json {}, Json {})
+                    if !pkRes.flag("ok") { return ClientReply.Err(pkRes.text("error"), pkRes.num("status")) }
+                    for k in pkRes.rows("items") {
+                        fallback.push(mapClientKey(accountId, org, pSlug, k))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(fallback))
+            }
+            if typeId == "alert" {
+                res := sentryGetAll(ctx, httpService, "/organizations/" + orgEnc + "/workflows/", Json {}, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for w in res.rows("items") { out.push(mapWorkflow(accountId, w)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "monitor" {
+                dRes := sentryGetAll(ctx, httpService, "/organizations/" + orgEnc + "/detectors/", Json {}, Json {})
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                sRes := loadProjectSlugs()
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+                slugDict := slugDictFromJson(sRes.get("slugs"))
+                var out: Json[] = []
+                for d in dRes.rows("items") {
+                    if !isDedicatedDetectorType(d.text("type")) {
+                        out.push(mapDetector(accountId, d, slugDict))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "cron-monitor" {
+                res := sentryGetAll(ctx, httpService, "/organizations/" + orgEnc + "/monitors/", Json {}, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for m in res.rows("items") { out.push(mapCronMonitor(accountId, m)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "uptime-monitor" {
+                res := sentryGetAll(ctx, httpService, "/organizations/" + orgEnc + "/uptime/", Json {}, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for m in res.rows("items") { out.push(mapUptimeMonitor(accountId, m)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            return ClientReply.Err("Sentry plugin: unknown resource type \"" + typeId + "\"", 0)
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("resource")
+            outVal := r.get("resolvedOutputs").get(outputKey)
+            if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fVal := r.get("fields").get(outputKey)
+            if fVal.present() { return ClientReply.Ok(jsonValue(fVal.asText())) }
+            return ClientReply.Err("Sentry plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceImpl(rtId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+
+            showVal := (v: Json, suffix: string) => {
+                if !v.present() { return "—" }
+                if v.kind() == "number" {
+                    return numberText(v.asNum(), "en-US", "", 0, 3) + suffix
+                }
+                return v.asText() + suffix
+            }
+
+            if rtId == "organization" {
+                mtd := f.get("monthToDate")
+                val := mtd.kind() == "number" ? "$" + numberText(mtd.asNum(), "en-US", "", 0, 0) : "—"
+                return ClientReply.Ok(jsonValue([Json { label: "Estimated month to date", value: val }]))
+            }
+            if rtId == "project" {
+                nVal := f.get("unresolvedIssues")
+                variant := nVal.kind() == "number" ? (nVal.asNum() > 0 ? "status-degraded" : "status-healthy") : "default"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Unresolved issues", value: showVal(nVal, ""), variant },
+                    Json { label: "Events (24h)", value: showVal(f.get("events24h"), "") },
+                    Json { label: "Dropped (24h)", value: showVal(f.get("dropped24h"), "") }
+                ]))
+            }
+            if rtId == "cron-monitor" {
+                h := f.text("health")
+                variant := h == "error" ? "status-error" : (h == "ok" ? "status-healthy" : "default")
+                val := f.text("status") == "disabled" ? "paused" : (h != "" ? h : "—")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: val, variant },
+                    Json { label: "Last check-in", value: showVal(f.get("lastCheckIn"), "") }
+                ]))
+            }
+            if rtId == "uptime-monitor" {
+                up := f.text("uptimeStatus")
+                variant := up == "down" ? "status-error" : (up == "up" ? "status-healthy" : "default")
+                val := f.text("status") == "disabled" ? "paused" : (up != "" ? up : "—")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Uptime", value: val, variant },
+                    Json { label: "Interval", value: showVal(f.get("intervalSeconds"), " s") }
+                ]))
+            }
+            if rtId == "issue" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Events", value: showVal(f.get("count"), "") },
+                    Json { label: "Users", value: showVal(f.get("userCount"), "") }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            id := externalIdOf(resourceId)
+
+            if rtId == "organization" {
+                res := organizationSeries(ctx, httpService, org, rangeOrDefault(timeRange, usageMetricsWindowMs()))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if rtId == "project" {
+                pRes := loadProjects()
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                var pid = ""
+                for p in pRes.rows("items") {
+                    if p.text("slug") == id {
+                        pid = p.get("id").asText()
+                        break
+                    }
+                }
+                if pid == "" {
+                    oneRes := sentryGet(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(id) + "/", Json {})
+                    if !oneRes.flag("ok") { return ClientReply.Err(oneRes.text("error"), oneRes.num("status")) }
+                    pid = oneRes.get("body").get("id").asText()
+                }
+                res := projectSeries(ctx, httpService, org, pid, rangeOrDefault(timeRange, defaultMetricsWindowMs()))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if rtId == "issue" {
+                res := issueSeries(ctx, httpService, org, id, rangeOrDefault(timeRange, defaultMetricsWindowMs()))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if rtId == "cron-monitor" {
+                res := cronSeries(ctx, httpService, org, id, rangeOrDefault(timeRange, defaultMetricsWindowMs()))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if rtId == "uptime-monitor" {
+                sp := parseScopedId(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := uptimeSeries(ctx, httpService, org, sp.text("id"), rangeOrDefault(timeRange, defaultMetricsWindowMs()))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            if inst.flag("selfHosted") {
+                return ClientReply.Err("A self-hosted Sentry has no Sentry bill: usage is free and the cost of running it is your own infrastructure's. Usage still shows on the organization's Metrics tab.", 0)
+            }
+            sRes := loadProjectSlugs()
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            res := fetchSentryCostData(ctx, httpService, org, rates, slugDictFromJson(sRes.get("slugs")), costRange, 0, fetchMonitorCounts)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+
+        verifyCredentials: () => ClientReply.Ok(verifySentryCredentials(ctx, httpService, org)),
+
+        getCreateConfig: (typeId: string, parentResourceIdVal: Json) => {
+            parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+
+            if typeId == "project" {
+                tRes := sentryGetAll(ctx, httpService, "/organizations/" + orgEnc + "/teams/", Json {}, Json {})
+                teams := tRes.flag("ok") ? tRes.rows("items") : []
+                var teamOpts: Json[] = []
+                for t in teams {
+                    slug := t.text("slug")
+                    teamOpts.push(Json {
+                        id: slug,
+                        label: t.text("name") != "" ? t.text("name") : slug,
+                        description: slug
+                    })
+                }
+                var teamField = Json {
+                    key: "team",
+                    label: "Team",
+                    kind: "select",
+                    required: true,
+                    description: "The team that owns the project.",
+                    options: teamOpts
+                }
+                if teams.length > 0 {
+                    teamField = teamField.set("defaultValue", jsonValue(teams[0].text("slug")))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "checkout-api" },
+                        teamField,
+                        Json {
+                            key: "platform",
+                            label: "Platform",
+                            kind: "select",
+                            required: false,
+                            description: "What the project is written in; Sentry uses it for setup guides and grouping.",
+                            defaultValue: "other",
+                            options: platformsList()
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "team" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Name",
+                            kind: "text",
+                            required: true,
+                            placeholder: "backend",
+                            description: "Lowercase letters, numbers, hyphens and underscores; used as the team's slug."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "client-key" {
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    pRes := loadProjects()
+                    projs := pRes.flag("ok") ? pRes.rows("items") : []
+                    var projOpts: Json[] = []
+                    for p in projs {
+                        slug := p.text("slug")
+                        projOpts.push(Json { id: slug, label: p.text("name") != "" ? p.text("name") : slug })
+                    }
+                    var projField = Json {
+                        key: "project",
+                        label: "Project",
+                        kind: "select",
+                        required: true,
+                        options: projOpts
+                    }
+                    if projs.length > 0 {
+                        projField = projField.set("defaultValue", jsonValue(projs[0].text("slug")))
+                    }
+                    fields.push(projField)
+                }
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Frontend" })
+                fields.push(Json {
+                    key: "rateLimitCount",
+                    label: "Rate limit (events)",
+                    kind: "number",
+                    required: false,
+                    description: "Optional: events accepted per window through this key."
+                })
+                fields.push(Json {
+                    key: "rateLimitWindow",
+                    label: "Rate limit window (seconds)",
+                    kind: "number",
+                    required: false,
+                    description: "Optional: length of the window, e.g. 60 or 3600."
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            return ClientReply.Err("Sentry plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+            parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+
+            name := trim(fields.text("name"))
+            if name == "" {
+                return ClientReply.Err("Sentry plugin: a name is required", 0)
+            }
+
+            if typeId == "project" {
+                team := trim(fields.text("team"))
+                if team == "" { return ClientReply.Err("Sentry plugin: pick a team for the project", 0) }
+                var body = Json { name }
+                if fields.text("platform") != "" {
+                    body = body.set("platform", jsonValue(fields.text("platform")))
+                }
+                res := sentryPost(ctx, httpService, "/teams/" + orgEnc + "/" + pathEncode(team) + "/projects/", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                projectsCache.remove("items")
+                return ClientReply.Ok(mapProject(accountId, inst, org, res.get("body"), Json {}))
+            }
+
+            if typeId == "team" {
+                slug := slugifyTeam(name)
+                res := sentryPost(ctx, httpService, "/organizations/" + orgEnc + "/teams/", Json {}, Json { slug })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapTeam(accountId, org, res.get("body")))
+            }
+
+            if typeId == "client-key" {
+                project := parentResourceId != "" ? externalIdOf(parentResourceId) : trim(fields.text("project"))
+                if project == "" { return ClientReply.Err("Sentry plugin: pick a project for the key", 0) }
+                rlRes := rateLimitBodyOf(fields)
+                if !rlRes.flag("ok") { return ClientReply.Err(rlRes.text("error"), 0) }
+                var body = Json { name }
+                if rlRes.get("value").kind() == "object" {
+                    body = body.set("rateLimit", rlRes.get("value"))
+                }
+                res := sentryPost(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(project) + "/keys/", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapClientKey(accountId, org, project, res.get("body")))
+            }
+
+            return ClientReply.Err("Sentry plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            wRes := writeIdOf(resourceId)
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            id := wRes.text("id")
+            has := (k: string) => fields.get(k).exists()
+            text := (k: string) => trim(fields.text(k))
+
+            if typeId == "project" {
+                var body = Json {}
+                if has("name") && text("name") != "" {
+                    body = body.set("name", jsonValue(text("name")))
+                }
+                if has("platform") {
+                    body = body.set("platform", text("platform") != "" ? jsonValue(text("platform")) : jsonValue(null))
+                }
+                res := sentryPut(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(id) + "/", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                projectsCache.remove("items")
+            } else if typeId == "team" {
+                if has("name") && text("name") != "" {
+                    res := sentryPut(ctx, httpService, "/teams/" + orgEnc + "/" + pathEncode(id) + "/", Json {}, Json { name: text("name") })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+            } else if typeId == "client-key" {
+                sp := parseScopedId(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                pSlug := sp.text("projectSlug")
+                kId := sp.text("id")
+                var body = Json {}
+                if has("name") && text("name") != "" {
+                    body = body.set("name", jsonValue(text("name")))
+                }
+                if has("rateLimitCount") || has("rateLimitWindow") {
+                    curRes := getResourceImpl(typeId, resourceId, accountId)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    curF := curRes.get("resource").get("fields")
+                    cStr := has("rateLimitCount") ? text("rateLimitCount") : curF.text("rateLimitCount")
+                    wStr := has("rateLimitWindow") ? text("rateLimitWindow") : curF.text("rateLimitWindow")
+                    rlRes := rateLimitBodyOf(Json { rateLimitCount: cStr, rateLimitWindow: wStr })
+                    if !rlRes.flag("ok") { return ClientReply.Err(rlRes.text("error"), 0) }
+                    body = body.set("rateLimit", rlRes.get("value"))
+                }
+                res := sentryPut(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(pSlug) + "/keys/" + pathEncode(kId) + "/", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "alert" {
+                curRes := sentryGet(ctx, httpService, "/organizations/" + orgEnc + "/workflows/" + pathEncode(id) + "/", Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := curRes.get("body")
+                var cfg = current.get("config").kind() == "object" ? current.get("config") : Json {}
+                if has("frequency") {
+                    fRes := parseNonNegNum(fields.text("frequency"), "Action interval")
+                    if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), 0) }
+                    if fRes.flag("hasValue") {
+                        cfg = cfg.set("frequency", jsonValue(fRes.num("value")))
+                    }
+                }
+                newName := has("name") && text("name") != "" ? text("name") : current.text("name")
+                enabledVal := current.get("enabled").kind() == "boolean" ? current.flag("enabled") : true
+                body := Json {
+                    id: current.get("id"),
+                    name: newName,
+                    enabled: enabledVal,
+                    environment: current.get("environment").present() ? current.get("environment") : jsonValue(null),
+                    config: cfg,
+                    triggers: current.get("triggers"),
+                    actionFilters: current.get("actionFilters").kind() == "array" ? current.get("actionFilters") : jsonValue([]),
+                    detectorIds: current.get("detectorIds").kind() == "array" ? current.get("detectorIds") : jsonValue([]),
+                    owner: current.get("owner").present() ? current.get("owner") : jsonValue(null)
+                }
+                res := sentryPut(ctx, httpService, "/organizations/" + orgEnc + "/workflows/" + pathEncode(id) + "/", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "cron-monitor" {
+                var schedObj = Json {}
+                var hasSched = false
+                if has("schedule") && text("schedule") != "" {
+                    scRes := parseSchedule(text("schedule"))
+                    if !scRes.flag("ok") { return ClientReply.Err(scRes.text("error"), 0) }
+                    schedObj = Json {
+                        schedule_type: scRes.get("schedule_type"),
+                        schedule: scRes.get("schedule")
+                    }
+                    hasSched = true
+                }
+                var tuning = Json {}
+                if has("timezone") && text("timezone") != "" {
+                    tuning = tuning.set("timezone", jsonValue(text("timezone")))
+                }
+                if has("checkinMargin") {
+                    mRes := parseNonNegNum(fields.text("checkinMargin"), "Check-in margin")
+                    if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+                    tuning = tuning.set("checkin_margin", mRes.flag("hasValue") ? jsonValue(mRes.num("value")) : jsonValue(null))
+                }
+                if has("maxRuntime") {
+                    rRes := parseNonNegNum(fields.text("maxRuntime"), "Max runtime")
+                    if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                    if rRes.flag("hasValue") && (rRes.num("value") < 1 || rRes.num("value") > MAX_RUNTIME_MINUTES) {
+                        return ClientReply.Err("Sentry plugin: max runtime must be between 1 and " + MAX_RUNTIME_MINUTES + " minutes", 0)
+                    }
+                    tuning = tuning.set("max_runtime", rRes.flag("hasValue") ? jsonValue(rRes.num("value")) : jsonValue(null))
+                }
+                var body = Json {}
+                if has("name") && text("name") != "" {
+                    body = body.set("name", jsonValue(text("name")))
+                }
+                if hasSched {
+                    body = body.set("config", schedObj.merge(tuning))
+                } else if tuning.keys().length > 0 {
+                    curRes := sentryGet(ctx, httpService, "/organizations/" + orgEnc + "/monitors/" + pathEncode(id) + "/", Json {})
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    curCfg := curRes.get("body").get("config")
+                    var mergedCfg = tuning
+                    if curCfg.kind() == "object" {
+                        if curCfg.get("schedule_type").present() { mergedCfg = mergedCfg.set("schedule_type", curCfg.get("schedule_type")) }
+                        if curCfg.get("schedule").present() { mergedCfg = mergedCfg.set("schedule", curCfg.get("schedule")) }
+                    }
+                    body = body.set("config", mergedCfg)
+                }
+                res := sentryPut(ctx, httpService, "/organizations/" + orgEnc + "/monitors/" + pathEncode(id) + "/", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "uptime-monitor" {
+                sp := parseScopedId(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                pSlug := sp.text("projectSlug")
+                mId := sp.text("id")
+                var body = Json {}
+                if has("name") && text("name") != "" {
+                    body = body.set("name", jsonValue(text("name")))
+                }
+                if has("checkUrl") && text("checkUrl") != "" {
+                    urlStr := text("checkUrl")
+                    if !testPattern("^https?://", "i", urlStr) {
+                        return ClientReply.Err("Sentry plugin: the URL must start with http:// or https://", 0)
+                    }
+                    body = body.set("url", jsonValue(urlStr))
+                }
+                if has("intervalSeconds") && text("intervalSeconds") != "" {
+                    iv := parseNumber(text("intervalSeconds"))
+                    if !finite(iv) || !isValidUptimeInterval(iv) {
+                        return ClientReply.Err("Sentry plugin: the interval must be 60, 300, 600, 1200, 1800 or 3600 seconds", 0)
+                    }
+                    body = body.set("intervalSeconds", jsonValue(iv))
+                }
+                if has("timeoutMs") && text("timeoutMs") != "" {
+                    tRes := parseNonNegNum(fields.text("timeoutMs"), "Timeout")
+                    if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+                    if !tRes.flag("hasValue") || tRes.num("value") < 1000 || tRes.num("value") > 60000 {
+                        return ClientReply.Err("Sentry plugin: the timeout must be between 1000 and 60000 ms", 0)
+                    }
+                    body = body.set("timeoutMs", jsonValue(tRes.num("value")))
+                }
+                res := sentryPut(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(pSlug) + "/uptime/" + pathEncode(mId) + "/", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else {
+                return ClientReply.Err("Sentry plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+            }
+
+            gRes := getResourceImpl(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("resource"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            wRes := writeIdOf(resourceId)
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            id := wRes.text("id")
+
+            if typeId == "project" {
+                res := sentryDelete(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(id) + "/", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                projectsCache.remove("items")
+                return ClientReply.Void
+            }
+            if typeId == "team" {
+                res := sentryDelete(ctx, httpService, "/teams/" + orgEnc + "/" + pathEncode(id) + "/", Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "client-key" {
+                sp := parseScopedId(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := sentryDelete(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(sp.text("projectSlug")) + "/keys/" + pathEncode(sp.text("id")) + "/", Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "alert" {
+                res := sentryDelete(ctx, httpService, "/organizations/" + orgEnc + "/workflows/" + pathEncode(id) + "/", Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "monitor" {
+                res := sentryDelete(ctx, httpService, "/organizations/" + orgEnc + "/detectors/" + pathEncode(id) + "/", Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "cron-monitor" {
+                res := sentryDelete(ctx, httpService, "/organizations/" + orgEnc + "/monitors/" + pathEncode(id) + "/", Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "uptime-monitor" {
+                sp := parseScopedId(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := sentryDelete(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(sp.text("projectSlug")) + "/uptime/" + pathEncode(sp.text("id")) + "/", Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Err("Sentry plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            wRes := writeIdOf(resourceId)
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            id := wRes.text("id")
+            isToggle := actionId == "enable" || actionId == "disable"
+
+            if typeId == "issue" {
+                res := updateIssue(id, actionId)
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "project" {
+                matches := findMatches("^(resolve|archive)-issue:(\\d+)$", "", actionId).list()
+                if matches.length > 0 && matches[0].list().length >= 3 {
+                    caps := matches[0].list()
+                    res := updateIssue(caps[2].asText(), caps[1].asText())
+                    return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+                }
+            }
+            if typeId == "client-key" && isToggle {
+                sp := parseScopedId(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := sentryPut(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(sp.text("projectSlug")) + "/keys/" + pathEncode(sp.text("id")) + "/", Json {}, Json {
+                    isActive: actionId == "enable"
+                })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "alert" && isToggle {
+                res := sentryPut(ctx, httpService, "/organizations/" + orgEnc + "/workflows/", Json { id: [id] }, Json {
+                    enabled: actionId == "enable"
+                })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "monitor" && isToggle {
+                res := sentryPut(ctx, httpService, "/organizations/" + orgEnc + "/detectors/", Json { id: [id] }, Json {
+                    enabled: actionId == "enable"
+                })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "cron-monitor" {
+                var body = jsonValue(null)
+                if actionId == "pause" {
+                    body = Json { status: "disabled" }
+                } else if actionId == "resume" {
+                    body = Json { status: "active" }
+                } else if actionId == "mute" {
+                    body = Json { isMuted: true }
+                } else if actionId == "unmute" {
+                    body = Json { isMuted: false }
+                }
+                if body.present() {
+                    res := sentryPut(ctx, httpService, "/organizations/" + orgEnc + "/monitors/" + pathEncode(id) + "/", Json {}, body)
+                    return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+                }
+            }
+            if typeId == "uptime-monitor" && (actionId == "pause" || actionId == "resume") {
+                sp := parseScopedId(id)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                res := sentryPut(ctx, httpService, "/projects/" + orgEnc + "/" + pathEncode(sp.text("projectSlug")) + "/uptime/" + pathEncode(sp.text("id")) + "/", Json {}, Json {
+                    status: actionId == "pause" ? "disabled" : "active"
+                })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Err("Sentry plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => {
+            links := Json {
+                alerts: orgUrl(inst, org, "monitors/alerts/"),
+                monitors: orgUrl(inst, org, "monitors/")
+            }
+            return ClientReply.Ok(renderSentryDetail(resource, rates, links, resourceTypes))
+        },
+
+        renderSidebarItem: (resource: Json) => renderSentrySidebar(resource)
+    }
+}

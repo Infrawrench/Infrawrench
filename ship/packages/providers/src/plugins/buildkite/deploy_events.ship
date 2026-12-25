@@ -1,0 +1,70 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { includes } from "std/collections"
+import { deployTime } from "@infrawrench/ship-plugin-base"
+
+func readField(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+func readOutput(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    outputs := resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { return "" }
+    val := outputs.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+export func buildkiteToDeployEvent(resource: Json, target: Json) Json {
+    fields := resource.get("fields")
+    prVal := fields.get("pullRequest")
+    if prVal.present() && prVal.kind() != "null" {
+        return jsonValue(null)
+    }
+    finishedAt := deployTime(fields.get("finishedAt"))
+    at := finishedAt != "" ? finishedAt : deployTime(fields.get("createdAt"))
+    if at == "" {
+        return jsonValue(null)
+    }
+
+    pipelineName := readField(resource, "pipelineName")
+    pipelineSlug := readField(resource, "pipelineSlug")
+    name := pipelineName != "" ? pipelineName : (pipelineSlug != "" ? pipelineSlug : resource.text("displayName"))
+    repo := target.kind() == "object" ? readField(target, "repository") : ""
+    commitSha := readField(resource, "commit")
+    state := toLower(readField(resource, "state"))
+    var status = "in_progress"
+    if state == "passed" {
+        status = "success"
+    } else if state == "failed" {
+        status = "failure"
+    } else if includes(["canceled", "skipped", "not_run"], state) {
+        status = "canceled"
+    }
+    urlVal := readOutput(resource, "url")
+
+    return Json {
+        kind: "pipeline",
+        name,
+        environment: null,
+        repository: repo != "" ? jsonValue(repo) : jsonValue(null),
+        commitSha: commitSha != "" ? jsonValue(commitSha) : jsonValue(null),
+        commitAt: null,
+        deployedAt: at,
+        status,
+        isRollback: false,
+        url: urlVal != "" ? jsonValue(urlVal) : jsonValue(null)
+    }
+}
+
+export func buildkiteDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["build"]
+    }
+}

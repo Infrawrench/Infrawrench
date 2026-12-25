@@ -1,0 +1,124 @@
+import { readBytes, createFile, fileInfo, fileExists } from "std/fs"
+import { startsWith, contains } from "std/str"
+
+func failed() Json {
+    return Json { "error": "Could not install the shell command." }
+}
+
+export func installCli(home: string, source: string) Json {
+    if !startsWith(home,"/") || home == "/" || home == "/tmp" || contains(home,"/../") { return failed() }
+    data := readBytes(source, 67108864)
+    if data.slice(0, 20).text() != "#!/usr/bin/env node\n" {
+        return Json { error: "Invalid CLI artifact." }
+    }
+    target := home + "/.local/bin/infrawrench"
+    if createFile(target, data, true) { return Json { path: target } }
+    if fileInfo(target).kind != "missing" {
+        return Json { error: "The command already exists. No file was replaced." }
+    }
+    return failed()
+}
+
+[host]
+export func installCommand(request: Json) Json {
+    for path in ["ship/dist/cli/infrawrench.cjs","app/packages/desktop/out/cli/infrawrench.cjs"] {
+        if fileExists(path) {
+            return installCli(request.text("home"),path)
+        }
+    }
+    return Json { "error": "Build the standalone CLI with node app/packages/desktop/scripts/build-cli.mjs first." }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, assertJsonEq } from "std/testing"
+    import { utf8 } from "std/bytes"
+    import { tempFolder } from "std/fs"
+    import { execFile } from "std/process"
+    import { get as envGet } from "std/env"
+    import { jsonValue, readJson } from "std/json"
+
+    [test]
+    func install_cli_installs_working_command_and_never_replaces_existing_or_broken_symlink() {
+        dir := tempFolder("ship-shell-")
+        home := dir.path()
+        source := home + "/fixture.cjs"
+        script := "#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify(process.argv.slice(2)))"
+        assert(createFile(source, utf8(script), false))
+
+        assert(installCli("/", source).text("error") != "")
+        assert(installCli(home, home + "/missing").text("error") != "")
+
+        installed := installCli(home, source)
+        assertEq(installed.text("error"), "")
+        target := installed.text("path")
+        assertEq(target, home + "/.local/bin/infrawrench")
+        assertEq(fileInfo(target).kind, "file")
+        assert(fileInfo(target).executable)
+
+        runOut := execFile(
+            target,
+            ["abc def", "--flag"],
+            utf8(""),
+            Json { env: Json { HOME: home, PATH: envGet("PATH", "/usr/bin:/bin") }, timeout: 5000, maxBuffer: 65536 }
+        )
+        assert(runOut.present())
+        assertJsonEq(readJson(runOut.text()), jsonValue(["abc def", "--flag"]))
+
+        before := readBytes(target, 65536).text()
+        sourceUpdated := home + "/fixture-updated.cjs"
+        assert(createFile(sourceUpdated, utf8("#!/usr/bin/env node\nthrow Error()"), false))
+        replaceRes := installCli(home, sourceUpdated)
+        assert(replaceRes.text("error") != "")
+        assertContains(replaceRes.text("error"), "already exists")
+        assertEq(readBytes(target, 65536).text(), before)
+
+        linkDir := tempFolder("ship-shell-link-")
+        linkHome := linkDir.path()
+        binDir := linkHome + "/.local/bin"
+        linkTarget := binDir + "/infrawrench"
+        mkOut := execFile(
+            "mkdir",
+            ["-p", binDir],
+            utf8(""),
+            Json { env: Json { PATH: envGet("PATH", "/usr/bin:/bin") }, timeout: 5000, maxBuffer: 4096 }
+        )
+        assert(mkOut.present())
+        lnOut := execFile(
+            "ln",
+            ["-s", linkHome + "/missing", linkTarget],
+            utf8(""),
+            Json { env: Json { PATH: envGet("PATH", "/usr/bin:/bin") }, timeout: 5000, maxBuffer: 4096 }
+        )
+        assert(lnOut.present())
+        assertEq(fileInfo(linkTarget).kind, "link")
+
+        symlinkRes := installCli(linkHome, sourceUpdated)
+        assert(symlinkRes.text("error") != "")
+        assertContains(symlinkRes.text("error"), "already exists")
+        assertEq(fileInfo(linkTarget).kind, "link")
+
+        linkDir.close()
+        dir.close()
+    }
+
+    [test]
+    func install_cli_rejects_invalid_home_paths_and_non_node_artifacts() {
+        dir := tempFolder("ship-shell-bad-")
+        home := dir.path()
+        validSource := home + "/ok.cjs"
+        assert(createFile(validSource, utf8("#!/usr/bin/env node\n"), false))
+
+        badHomes := ["", "/", "/tmp", "relative/home", home + "/../escape"]
+        for badHome in badHomes {
+            assert(installCli(badHome, validSource).text("error") != "")
+        }
+
+        badArtifact := home + "/not-node.sh"
+        assert(createFile(badArtifact, utf8("#!/bin/sh\necho hi\n"), false))
+        artifactRes := installCli(home, badArtifact)
+        assertEq(artifactRes.text("error"), "Invalid CLI artifact.")
+
+        dir.close()
+    }
+}

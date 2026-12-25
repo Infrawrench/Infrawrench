@@ -1,0 +1,351 @@
+import { readJson, jsonField, jsonSubArray } from "std/json"
+import { clamp, finite, floor, fixed, parseNumber } from "std/math"
+import { trim } from "std/str"
+import { now, isoMillis } from "std/time"
+import { dateLabel } from "../records"
+import { OpenSourcePlan } from "./OpenSourcePlan"
+import { unsignedValue } from "@infrawrench/ship-ui-core/numbers"
+
+func seatText(count: number, kind: string) string {
+    return "" + count + " " + kind + (count == 1 ? "seat" : "seats")
+}
+
+func seatDetails(monthly: number, prepaid: number) string {
+    var text = ""
+    if monthly > 0 { text = seatText(monthly,"monthly ") + " at $50 each" }
+    if prepaid > 0 { text = text + (text == "" ? "" : " + ") + seatText(prepaid,"prepaid ") }
+    return seatText(monthly + prepaid,"") + ": " + text
+}
+
+func billingTerm(months: number) string {
+    if months % 12 != 0 { return "" + months + " months" }
+    return "" + (months / 12) + (months == 12 ? " year" : " years")
+}
+
+// Keep checkout and the displayed price on the same whole-slot quantity.
+export func slotCount(value: string) number {
+    count := parseNumber(trim(value))
+    return finite(count) ? clamp(floor(count),1,25) : 1
+}
+
+func badgeStyle(status: string) string {
+    base := "text-xs font-medium px-2 py-1 rounded-md "
+    if status == "Open source" || status == "Complimentary" { return base + "bg-purple-500/10 text-notice" }
+    if status == "Trial" { return base + "bg-accent/10 text-info" }
+    if status == "Active" || status == "Prepaid" { return base + "bg-green-500/10 text-success" }
+    if status == "Past due" { return base + "bg-yellow-500/10 text-warning" }
+    return base + "bg-surface-overlay text-on-surface-tertiary"
+}
+
+func CapacitySlot(slot: Json) {
+    expires := slot.text("expiresAt")
+    live := slot.text("status") == "active" && isoMillis(expires) > now()
+    label := slot.text("status") == "refunded" ? "Refunded" : live ? "Active" : "Expired"
+    paid := slot.get("amountPaidCents")
+    purchase := "bought " + dateLabel(slot.text("startsAt"),"date") + (paid.present() ? " for $" + fixed(paid.asNum()/100,2) : "")
+    return (
+        <div class="flex justify-between items-center py-2.5 text-sm border-t border-border">
+            <div class="flex items-baseline gap-2">
+                <span class="text-on-surface-secondary">{seatText(slot.num("quantity"),"")}</span>
+                <span class="text-xs text-on-surface-muted">{purchase}</span>
+            </div>
+            <div class="flex items-center gap-3">
+                <span class="text-xs text-on-surface-muted">{(live ? "expires " : "expired ") + dateLabel(expires,"date")}</span>
+                <span class={badgeStyle(label)}>{label}</span>
+            </div>
+        </div>
+    )
+}
+
+func CapacityOptions(capacity: Json, busy: bool, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    var quantity = 1
+    price := capacity.num("priceUsd")
+    term := billingTerm(capacity.num("termMonths"))
+    return (
+        <div class="flex flex-col border border-border rounded-xl p-5 mt-8">
+            <div class="flex justify-between items-center mb-1">
+                <span class="text-sm font-medium text-on-surface-secondary">Prepaid capacity</span>
+                <span class="text-xs text-on-surface-muted">{seatText(capacity.num("seats"),"") + " active"}</span>
+            </div>
+            <span class="text-xs text-on-surface-muted mb-4 whitespace-normal">{"A capacity slot is one seat prepaid for " + term + " at $" + price + ", with no monthly charge. Slots add to your monthly seats and expire at the end of their term."}</span>
+            {capacity.flag("purchasable") ? (
+                <div class="flex items-end gap-3 mb-5">
+                    <div class="flex flex-col gap-1">
+                        <span class="text-xs text-on-surface-muted">Slots</span>
+                        <input id="billing-slots" ariaLabel="Slots" type="number" min={1} max={25}
+                            class="w-20 px-2 py-1.5 text-sm bg-surface-overlay border border-border rounded-lg text-on-surface"
+                            value={"" + quantity} onInput={(value: string) => { quantity = slotCount(value) }} />
+                    </div>
+                    <button disabled={busy || price <= 0} class="px-4 py-2 rounded-lg text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent"
+                        onClick={() => {
+                            if !busy && price > 0 { onAction("POST","/billing/capacity/checkout",Json { quantity }.encode(),"") }
+                        }}>{busy ? "Redirecting..." : "Buy for $" + (price * quantity) + " (" + term + ")"}</button>
+                </div>
+            ) : null}
+            {capacity.rows("slots").map((slot) => <CapacitySlot slot={slot} />)}
+        </div>
+    )
+}
+
+export func BillingSettingsSection(raw: string, grants: string[], busy: bool, onAction: (method: string, path: string, body: string, msg: string) => void) {
+    issue := jsonField(raw,"billingIssue")
+    billing := jsonField(raw,"status")
+    capacity := jsonField(billing,"capacity")
+    prepaid := unsignedValue(jsonField(capacity,"seats"),-1)
+    if prepaid < 0 { return <span class="text-sm text-danger">Failed to load billing status.</span> }
+    sub := jsonField(billing,"subscription")
+    status := jsonField(sub,"status")
+    paid := status == "active" || status == "trialing" || status == "past_due"
+    monthly := paid ? unsignedValue(jsonField(sub,"seatCount"),0) : 0
+    login := jsonField(jsonField(billing,"openSource"),"githubLogin")
+    complimentary := jsonField(billing,"complimentary") == "true" || login != ""
+    free := !complimentary && !paid && prepaid == 0
+    title := login != "" ? "Open Source Plan" : complimentary ? "Complimentary Plan" : free ? "Free Plan" : "Pro Plan"
+    badge := login != "" ? "Open source" : complimentary ? "Complimentary" : status == "active" ? "Active" : status == "trialing" ? "Trial" : status == "past_due" ? "Past due" : prepaid > 0 ? "Prepaid" : "Free"
+    return (
+        <div class="flex flex-col">
+            <div class="border border-border rounded-xl p-5 flex flex-col mb-6">
+                <div class="flex items-center justify-between mb-4">
+                    <div class="flex flex-col gap-1">
+                        <span class="text-sm font-medium text-on-surface-secondary">{title}</span>
+                        <span class="text-xs text-on-surface-muted">{free ? "1 user, 3 accounts, no audit trail" : complimentary ? "All Pro features included" + (login == "" ? "" : " through " + login) + ". This organization is never billed" : seatDetails(monthly,prepaid)}</span>
+                    </div>
+                    <span class={badgeStyle(badge)}>{badge}</span>
+                </div>
+                {paid && !complimentary && jsonField(sub,"currentPeriodEnd") != "" ? <span class="text-xs text-on-surface-muted">{(status == "trialing" ? "Trial ends: " : "Current period ends: ") + dateLabel(jsonField(sub,"currentPeriodEnd"),"date")}</span> : <div />}
+            </div>
+            {issue != "" ? <span role="alert" class="text-sm text-danger mb-3">{issue}</span> : null}
+            {complimentary && paid ? (
+                <div class="flex items-center gap-3 mb-3">
+                    <span class="text-xs text-on-surface-muted">The monthly subscription is still active. Cancel it to stop paying for seats.</span>
+                    <button disabled={busy} class="px-3 py-1.5 text-xs font-medium border border-border-strong text-on-surface-secondary hover:text-on-surface rounded-lg"
+                        onClick={() => {
+                            if !busy { onAction("POST","/billing/portal","{}","") }
+                        }}>{busy ? "Redirecting..." : "Manage subscription"}</button>
+                </div>
+            ) : null}
+            {!complimentary ? (
+                <div class="flex gap-3">
+                    {!paid ? (
+                        <button disabled={busy} class="px-4 py-2 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg"
+                            onClick={() => {
+                                if !busy { onAction("POST","/billing/checkout","{}","") }
+                            }}>{busy ? "Redirecting..." : free ? "Upgrade to Pro - $50/seat/month" : "Add monthly seats - $50/seat/month"}</button>
+                    ) : null}
+                    {paid || prepaid > 0 ? (
+                        <button disabled={busy} class="px-4 py-2 text-sm font-medium border border-border-strong text-on-surface-secondary hover:text-on-surface rounded-lg"
+                            onClick={() => {
+                                if !busy { onAction("POST","/billing/portal","{}","") }
+                            }}>{busy ? "Redirecting..." : paid ? "Manage subscription" : "Invoices & payment methods"}</button>
+                    ) : null}
+                </div>
+            ) : null}
+            {!complimentary && !paid && (sub == "" || sub == "null") ? <span class="text-xs text-on-surface-muted mt-2">Includes a 1-month free trial. Cancel any time before it ends.</span> : null}
+            {!complimentary && (jsonField(capacity,"purchasable") == "true" || jsonSubArray(capacity,"slots").length > 0) ? <CapacityOptions capacity={readJson(capacity)} busy={busy} onAction={onAction} /> : <div />}
+            {!complimentary || login != "" ? <OpenSourcePlan page={readJson(raw)} grants={grants} busy={busy} onAction={onAction} /> : <div />}
+            {free ? (
+                <div class="flex flex-col mt-8 rounded-xl border border-border p-5">
+                    <span class="text-sm font-medium text-on-surface-secondary mb-3">Pro plan includes:</span>
+                    <div class="flex flex-col gap-2">
+                        {["Unlimited team members","Unlimited cloud accounts","Full audit trail","API key management","Desktop cloud sync","Team management & invitations","Infrawrench CI, unlimited usage-billed runs","ombud.io: any organization name, unlimited private repositories, 10 GiB included","Review agents, billed with your AI usage"].map((line) => (
+                            <span class="text-sm text-on-surface-tertiary">{line}</span>
+                        ))}
+                    </div>
+                </div>
+            ) : <div />}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, renderHtml, controlHtml, controlClick, controlInput } from "std/testing"
+    import { contains, split } from "std/str"
+    import { findMatches } from "std/regex"
+
+    func prepaidPlan() Json {
+        return Json {
+            subscription: null,
+            capacity: Json { seats: 4, purchasable: true, slots: [], termMonths: 24, priceUsd: 100 }
+        }
+    }
+
+    func monthlyPlan() Json {
+        return Json {
+            subscription: Json {
+                status: "active",
+                seatCount: 3,
+                currentPeriodEnd: "2027-01-01T12:00:00Z"
+            },
+            capacity: Json {
+                seats: 2,
+                purchasable: false,
+                termMonths: 12,
+                priceUsd: 50,
+                slots: [
+                    Json {
+                        id: "future", quantity: 2, status: "active",
+                        startsAt: "2026-01-01T12:00:00Z", expiresAt: "2099-01-01T12:00:00Z", amountPaidCents: 10000
+                    },
+                    Json {
+                        id: "past", quantity: 1, status: "active",
+                        startsAt: "2024-01-01T12:00:00Z", expiresAt: "2025-01-01T12:00:00Z", amountPaidCents: 5025
+                    },
+                    Json {
+                        id: "returned", quantity: 1, status: "refunded",
+                        startsAt: "2025-01-01T12:00:00Z", expiresAt: "2099-01-01T12:00:00Z", amountPaidCents: null
+                    }
+                ]
+            }
+        }
+    }
+
+    func freePlan() Json {
+        return Json {
+            subscription: null,
+            capacity: Json { seats: 0, purchasable: false, slots: [], termMonths: 24, priceUsd: 100 }
+        }
+    }
+
+    func billingRaw(plan: Json, billingIssue: string) string {
+        return Json { status: plan, billingIssue, program: Json { criteria: Json {} } }.encode()
+    }
+
+    [test]
+    func slot_counts_are_whole_limited_to_one_purchase_and_drive_price_and_post_body() {
+        plan := prepaidPlan()
+        var requests: Json[] = []
+        editor := CapacityOptions(plan.get("capacity"), false, (method: string, path: string, body: string, msg: string) => {
+            requests.push(Json { method, path, body: readJson(body) })
+        })
+        fieldHtml := controlHtml(editor, "billing-slots")
+        assertContains(fieldHtml, "type=\"number\"")
+        assertContains(fieldHtml, "max=\"25\"")
+        assertContains(fieldHtml, "min=\"1\"")
+
+        inputs := ["", "-3", "26", "25", "0", "3.75"]
+        expected := [1, 1, 25, 25, 1, 3]
+        for i, val := range inputs {
+            want := expected[i]
+            assertEq(slotCount(val), want)
+            controlInput(editor, "billing-slots", val)
+            assertContains(controlHtml(editor, "billing-slots"), "value=\"" + want + "\"")
+            assertContains(renderHtml(editor), "Buy for $" + (want * 100) + " (2 years)")
+        }
+        assertEq(requests.length, 0)
+        controlClick(editor, "Buy for $300 (2 years)")
+        assertEq(requests.length, 1)
+        assert(requests[0].equivalent(Json {
+            method: "POST",
+            path: "/billing/capacity/checkout",
+            body: Json { quantity: 3 }
+        }))
+    }
+
+    [test]
+    func free_and_prepaid_plans_offer_relevant_upgrade_and_portal_actions() {
+        var trialReqs: Json[] = []
+        trialRoot := BillingSettingsSection(billingRaw(freePlan(), ""), [], false, (method: string, path: string, body: string, msg: string) => {
+            trialReqs.push(Json { method, path, body: readJson(body) })
+        })
+        trialHtml := renderHtml(trialRoot)
+        assertContains(trialHtml, "Free Plan")
+        assertContains(trialHtml, "Includes a 1-month free trial.")
+        assert(!contains(trialHtml, "Invoices"))
+        controlClick(trialRoot, "Upgrade to Pro - $50/seat/month")
+        assertEq(trialReqs.length, 1)
+        assert(trialReqs[0].equivalent(Json { method: "POST", path: "/billing/checkout", body: Json {} }))
+
+        var seatReqs: Json[] = []
+        seatsRoot := BillingSettingsSection(billingRaw(prepaidPlan(), ""), [], false, (method: string, path: string, body: string, msg: string) => {
+            seatReqs.push(Json { method, path, body: readJson(body) })
+        })
+        seatsHtml := renderHtml(seatsRoot)
+        assertContains(seatsHtml, "4 seats: 4 prepaid seats")
+        assert(!contains(seatsHtml, "Free Plan"))
+        controlClick(seatsRoot, "Invoices &amp; payment methods")
+        controlClick(seatsRoot, "Add monthly seats - $50/seat/month")
+        assertEq(seatReqs.length, 2)
+        assert(seatReqs[0].equivalent(Json { method: "POST", path: "/billing/portal", body: Json {} }))
+        assert(seatReqs[1].equivalent(Json { method: "POST", path: "/billing/checkout", body: Json {} }))
+    }
+
+    [test]
+    func active_expired_and_refunded_slots_use_dates_labels_and_optional_paid_amounts() {
+        var reqs: Json[] = []
+        planRoot := BillingSettingsSection(billingRaw(monthlyPlan(), ""), [], false, (method: string, path: string, body: string, msg: string) => {
+            reqs.push(Json { method, path, body: readJson(body) })
+        })
+        html := renderHtml(planRoot)
+        assertContains(html, "5 seats: 3 monthly seats at $50 each + 2 prepaid seats")
+        assertContains(html, "Current period ends:")
+        assert(!contains(html, "T12:00:00Z"))
+        assertContains(html, "for $100.00")
+        assertContains(html, "for $50.25")
+        assert(!contains(html, "for $0.00"))
+        assertContains(html, "Expired")
+        assertContains(html, "Refunded")
+        assertContains(html, "expires ")
+        assertContains(html, "expired ")
+        assert(!contains(html, "billing-slots"))
+        controlClick(planRoot, "Manage subscription")
+        assertEq(reqs.length, 1)
+        assert(reqs[0].equivalent(Json { method: "POST", path: "/billing/portal", body: Json {} }))
+    }
+
+    [test]
+    func in_flight_checkout_blocks_duplicate_actions_and_failed_checkout_remains_retryable() {
+        var pendingReqs: Json[] = []
+        pendingRoot := BillingSettingsSection(billingRaw(prepaidPlan(), ""), [], true, (method: string, path: string, body: string, msg: string) => {
+            pendingReqs.push(Json { method, path, body: readJson(body) })
+        })
+        html := renderHtml(pendingRoot)
+        assertEq(split(html, "Redirecting...").length - 1, 3)
+        assertEq(findMatches("<button[^>]+disabled(?:=| |>)", "", html).list().length, 3)
+        controlClick(pendingRoot, "Redirecting...")
+        assertEq(pendingReqs.length, 0)
+
+        var failedReqs: Json[] = []
+        failedRoot := BillingSettingsSection(billingRaw(prepaidPlan(), "Checkout stopped"), [], false, (method: string, path: string, body: string, msg: string) => {
+            failedReqs.push(Json { method, path, body: readJson(body) })
+        })
+        failedHtml := renderHtml(failedRoot)
+        assertContains(failedHtml, "role=\"alert\"")
+        assertContains(failedHtml, "Checkout stopped")
+        controlClick(failedRoot, "Buy for $100 (2 years)")
+        assertEq(failedReqs.length, 1)
+        assert(failedReqs[0].equivalent(Json {
+            method: "POST",
+            path: "/billing/capacity/checkout",
+            body: Json { quantity: 1 }
+        }))
+    }
+
+    [test]
+    func complimentary_orgs_keep_portal_for_active_subscriptions_and_cannot_buy_seats() {
+        var orgReqs: Json[] = []
+        compPlan := monthlyPlan().merge(Json {
+            complimentary: true,
+            openSource: Json { githubLogin: "sample" }
+        })
+        orgRoot := BillingSettingsSection(billingRaw(compPlan, ""), [], false, (method: string, path: string, body: string, msg: string) => {
+            orgReqs.push(Json { method, path, body: readJson(body) })
+        })
+        orgHtml := renderHtml(orgRoot)
+        assertContains(orgHtml, "Open Source Plan")
+        assertContains(orgHtml, "All Pro features included through sample.")
+        assertContains(orgHtml, "Cancel it to stop paying for seats.")
+        assert(!contains(orgHtml, "Prepaid capacity"))
+        controlClick(orgRoot, "Manage subscription")
+        assertEq(orgReqs.length, 1)
+
+        for st in ["trialing", "past_due"] {
+            base := monthlyPlan()
+            subPlan := base.set("subscription", base.get("subscription").set("status", st))
+            subRoot := BillingSettingsSection(billingRaw(subPlan, ""), [], false, (method: string, path: string, body: string, msg: string) => {})
+            subHtml := renderHtml(subRoot)
+            assertContains(subHtml, st == "trialing" ? "Trial ends:" : "Past due")
+            assert(!contains(subHtml, "Add monthly seats"))
+        }
+    }
+}

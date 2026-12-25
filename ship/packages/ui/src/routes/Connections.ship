@@ -1,0 +1,22 @@
+import { routeParam } from "std/router"
+import { resolveResource } from "@infrawrench/ship-ui-core/resources"
+import { FilesTab } from "../components/ssh/FilesTab"
+import { SharedConsole } from "../components/ssh/SharedConsole"
+import { openWorkspaceTarget } from "../state/openTarget"
+import { Workspace } from "../state/Workspace"
+
+export func FilesRoute(app: Workspace) {
+    path := app.nav.route
+    if app.account.loading { return <span class="p-6 text-sm text-on-surface-muted">Loading…</span> }
+    return (
+        <FilesTab org={app.session.orgId} token={app.session.token} desktop={app.desktop} workspace={app.session.revision} path={path}
+            resource={resolveResource(app.account.resources, routeParam("/resource/:accountId/:resourceId", path, "accountId"), routeParam("/resource/:accountId/:resourceId", path, "resourceId"))} />
+    )
+}
+
+export func SharedConsoleRoute(app: Workspace) {
+    return (
+        <SharedConsole orgs={app.session.organizations} token={app.session.token} invite={routeParam("/share/:token", app.nav.route, "token")} signingIn={app.session.signingIn || app.session.restoreBrowser}
+            signIn={() => { app.session.signInRequested = true }} leave={() => { openWorkspaceTarget(app, "/home", "Home", false) }} />
+    )
+}

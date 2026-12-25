@@ -1,0 +1,1493 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    trim, join, len, substring, indexOf, startsWith, stripPrefix, removeChars
+} from "std/str"
+import { floor, min, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { queryParam } from "std/router"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes, unique, slice } from "std/collections"
+import { ensureArray } from "./xml"
+import {
+    classifyAwsFailure,
+    isRowUnreadable,
+    reportTypeUnread,
+    listOk
+} from "./errors"
+import {
+    makeId,
+    ec2Call,
+    ec2QueryCall,
+    jsonCall,
+    restJsonCall,
+    jsonGetCall,
+    collectPages,
+    withTokenParam,
+    queryString
+} from "./transport"
+
+func regionOf(creds: Json) string {
+    r := creds.text("region")
+    return r != "" ? r : "us-east-1"
+}
+
+func nowIsoStr() string {
+    return isoFromMillis(now())
+}
+
+func emptyListOk() Json {
+    var empty: Json[] = []
+    return listOk(empty)
+}
+
+func textOr(val: Json, fallback: string) string {
+    return val.present() ? val.asText() : fallback
+}
+
+func numOr(val: Json, fallback: number) number {
+    if !val.exists() || !val.present() { return fallback }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? n : fallback
+    }
+    if val.kind() == "string" {
+        s := trim(val.asText())
+        if s == "" { return fallback }
+        n := parseNumber(s)
+        return finite(n) ? n : fallback
+    }
+    return fallback
+}
+
+func boolVal(val: Json) bool {
+    if val.kind() == "boolean" { return val.asBool() }
+    return val.asText() == "true"
+}
+
+func xmlMembers(node: Json, containerKey: string, itemKey: string) Json[] {
+    if node.kind() != "object" { return [] }
+    container := node.get(containerKey)
+    if container.kind() != "object" { return [] }
+    return ensureArray(container.get(itemKey))
+}
+
+func joinIds(values: Json[]) string {
+    var parts: string[] = []
+    for v in values {
+        if !v.present() { continue }
+        s := trim(v.asText())
+        if s != "" { parts.push(s) }
+    }
+    return join(parts, ", ")
+}
+
+func isoDate(val: Json) string {
+    if val.kind() == "number" {
+        n := val.asNum()
+        if finite(n) { return isoFromMillis(n * 1000) }
+    }
+    if val.kind() == "string" { return val.asText() }
+    return ""
+}
+
+// --- Pure ShipScript X.509 SPKI public key algorithm parser ---
+
+func b64Chars() string {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+}
+
+func decodeBase64ToBytes(raw: string) number[] {
+    clean := removeChars(raw, " \t\r\n")
+    n := len(clean)
+    if n == 0 || n % 4 != 0 { return [] }
+    alpha := b64Chars()
+    var out: number[] = []
+    var i = 0
+    for i < n {
+        c0 := substring(clean, i, i + 1)
+        c1 := substring(clean, i + 1, i + 2)
+        c2 := substring(clean, i + 2, i + 3)
+        c3 := substring(clean, i + 3, i + 4)
+        v0 := indexOf(alpha, c0)
+        v1 := indexOf(alpha, c1)
+        if v0 < 0 || v1 < 0 { return [] }
+        v2 := c2 == "=" ? 0 : indexOf(alpha, c2)
+        v3 := c3 == "=" ? 0 : indexOf(alpha, c3)
+        if (c2 != "=" && v2 < 0) || (c3 != "=" && v3 < 0) { return [] }
+        triple := v0 * 262144 + v1 * 4096 + v2 * 64 + v3
+        out.push(floor(triple / 65536) % 256)
+        if c2 != "=" { out.push(floor(triple / 256) % 256) }
+        if c3 != "=" { out.push(triple % 256) }
+        i = i + 4
+    }
+    return out
+}
+
+func readTlv(b: number[], pos: number) Json {
+    if pos < 0 || pos + 1 >= b.length { return Json { ok: false } }
+    tag := b[pos]
+    lenByte := b[pos + 1]
+    var contentLen = lenByte
+    var startPos = pos + 2
+    if lenByte >= 128 {
+        nBytes := lenByte - 128
+        if nBytes == 0 || nBytes > 4 || startPos + nBytes > b.length {
+            return Json { ok: false }
+        }
+        contentLen = 0
+        var i = 0
+        for i < nBytes {
+            contentLen = contentLen * 256 + b[startPos + i]
+            i = i + 1
+        }
+        startPos = startPos + nBytes
+    }
+    endPos := startPos + contentLen
+    if endPos > b.length { return Json { ok: false } }
+    return Json { ok: true, tag, start: startPos, end: endPos }
+}
+
+func tlvChildren(b: number[], parent: Json) Json[] {
+    if !parent.flag("ok") { return [] }
+    var out: Json[] = []
+    var pos = parent.num("start")
+    endPos := parent.num("end")
+    for pos < endPos {
+        t := readTlv(b, pos)
+        if !t.flag("ok") { return [] }
+        out.push(t)
+        pos = t.num("end")
+    }
+    return out
+}
+
+func readOid(b: number[], t: Json) string {
+    if !t.flag("ok") || t.num("tag") != 6 { return "" }
+    startPos := t.num("start")
+    endPos := t.num("end")
+    if startPos >= endPos || startPos >= b.length { return "" }
+    first := b[startPos]
+    firstArc := min(floor(first / 40), 2)
+    secondArc := first - firstArc * 40
+    var arcs: string[] = ["" + firstArc, "" + secondArc]
+    var value = 0
+    var i = startPos + 1
+    for i < endPos {
+        byteVal := b[i]
+        low7 := byteVal % 128
+        value = value * 128 + low7
+        if byteVal < 128 {
+            arcs.push("" + value)
+            value = 0
+        }
+        i = i + 1
+    }
+    return join(arcs, ".")
+}
+
+func bitLenByte(val: number) number {
+    var bits = 0
+    var v = val
+    for v > 0 {
+        v = floor(v / 2)
+        bits = bits + 1
+    }
+    return bits
+}
+
+func rsaBits(b: number[], bitString: Json) number {
+    if !bitString.flag("ok") { return 0 }
+    key := readTlv(b, bitString.num("start") + 1)
+    if !key.flag("ok") { return 0 }
+    kids := tlvChildren(b, key)
+    if kids.length == 0 { return 0 }
+    modulus := kids[0]
+    if modulus.num("tag") != 2 { return 0 }
+    var startPos = modulus.num("start")
+    endPos := modulus.num("end")
+    for startPos < endPos - 1 && b[startPos] == 0 {
+        startPos = startPos + 1
+    }
+    if startPos >= endPos || startPos >= b.length { return 0 }
+    top := b[startPos]
+    if top <= 0 { return 0 }
+    return (endPos - startPos - 1) * 8 + bitLenByte(top)
+}
+
+func slhDsaSets() string[] {
+    return [
+        "SHA2-128s",
+        "SHA2-128f",
+        "SHA2-192s",
+        "SHA2-192f",
+        "SHA2-256s",
+        "SHA2-256f",
+        "SHAKE-128s",
+        "SHAKE-128f",
+        "SHAKE-192s",
+        "SHAKE-192f",
+        "SHAKE-256s",
+        "SHAKE-256f"
+    ]
+}
+
+func curveName(curveOid: string) string {
+    if curveOid == "1.2.840.10045.3.1.1" { return "P192" }
+    if curveOid == "1.3.132.0.33" { return "P224" }
+    if curveOid == "1.2.840.10045.3.1.7" { return "P256" }
+    if curveOid == "1.3.132.0.34" { return "P384" }
+    if curveOid == "1.3.132.0.35" { return "P521" }
+    if curveOid == "1.3.132.0.10" { return "secp256k1" }
+    return ""
+}
+
+func fixedAlgorithmName(alg: string) string {
+    if alg == "1.2.840.10040.4.1" { return "DSA" }
+    if alg == "1.2.840.10046.2.1" { return "DH" }
+    if alg == "1.3.101.110" { return "X25519" }
+    if alg == "1.3.101.111" { return "X448" }
+    if alg == "1.3.101.112" { return "Ed25519" }
+    if alg == "1.3.101.113" { return "Ed448" }
+
+    nistKem := "2.16.840.1.101.3.4.4."
+    if startsWith(alg, nistKem) {
+        arc := parseNumber(substring(alg, len(nistKem), len(alg)))
+        if arc == 1 { return "ML-KEM-512" }
+        if arc == 2 { return "ML-KEM-768" }
+        if arc == 3 { return "ML-KEM-1024" }
+        return ""
+    }
+
+    nistSig := "2.16.840.1.101.3.4.3."
+    if startsWith(alg, nistSig) {
+        arc := parseNumber(substring(alg, len(nistSig), len(alg)))
+        if arc == 17 || arc == 32 { return "ML-DSA-44" }
+        if arc == 18 || arc == 33 { return "ML-DSA-65" }
+        if arc == 19 || arc == 34 { return "ML-DSA-87" }
+        if finite(arc) && arc >= 20 && arc <= 46 {
+            sets := slhDsaSets()
+            idx := arc >= 35 ? arc - 35 : arc - 20
+            if idx >= 0 && idx < sets.length {
+                return "SLH-DSA-" + sets[idx]
+            }
+        }
+        return ""
+    }
+
+    compositePrefix := "1.3.6.1.5.5.7.6."
+    if startsWith(alg, compositePrefix) {
+        arc := parseNumber(substring(alg, len(compositePrefix), len(alg)))
+        if finite(arc) && arc >= 37 && arc <= 54 {
+            return "Composite ML-DSA"
+        }
+    }
+    return ""
+}
+
+func firstCertificateDer(pem: string) number[] {
+    matches := findMatches("-----BEGIN CERTIFICATE-----([\\s\\S]+?)-----END CERTIFICATE-----", "", pem).list()
+    if matches.length == 0 { return [] }
+    parts := matches[0].list()
+    if parts.length < 2 { return [] }
+    return decodeBase64ToBytes(parts[1].asText())
+}
+
+func certificateKeyAlgorithm(pem: string) string {
+    der := firstCertificateDer(pem)
+    if der.length == 0 { return "" }
+    root := readTlv(der, 0)
+    if !root.flag("ok") { return "" }
+    certKids := tlvChildren(der, root)
+    if certKids.length == 0 { return "" }
+    tbs := certKids[0]
+    parts := tlvChildren(der, tbs)
+    if parts.length == 0 { return "" }
+    spkiIdx := (parts[0].num("tag") == 160 ? 1 : 0) + 5
+    if spkiIdx >= parts.length { return "" }
+    spki := parts[spkiIdx]
+    spkiKids := tlvChildren(der, spki)
+    if spkiKids.length == 0 { return "" }
+    algId := spkiKids[0]
+    hasPubKey := spkiKids.length > 1
+    algKids := tlvChildren(der, algId)
+    if algKids.length == 0 { return "" }
+    alg := readOid(der, algKids[0])
+    if alg == "" { return "" }
+
+    if includes(["1.2.840.113549.1.1.1", "1.2.840.113549.1.1.10"], alg) {
+        bits := hasPubKey ? rsaBits(der, spkiKids[1]) : 0
+        return bits > 0 ? "RSA-" + bits : "RSA"
+    }
+    if includes(["1.2.840.10045.2.1", "1.3.132.1.12", "1.3.132.1.13"], alg) {
+        curve := algKids.length > 1 ? curveName(readOid(der, algKids[1])) : ""
+        return curve != "" ? "ECDSA-" + curve : "EC"
+    }
+    fixed := fixedAlgorithmName(alg)
+    return fixed != "" ? fixed : alg
+}
+
+// --- Security listers ---
+
+export func listIAMRoles(creds: Json, http: HttpHostServices, accountId: string) Json {
+    rolesRes := collectPages("iam:ListRoles", (marker: string) => {
+        params := withTokenParam(Json { MaxItems: "1000" }, "Marker", marker)
+        res := ec2QueryCall(creds, http, "iam", "ListRoles", "2010-05-08", params)
+        if !res.flag("ok") { return res }
+        listResult := res.get("data").get("ListRolesResult")
+        items := xmlMembers(listResult, "Roles", "member")
+        nextMarker := listResult.text("IsTruncated") == "true" ? listResult.text("Marker") : ""
+        return Json { ok: true, items: jsonValue(items), next: nextMarker }
+    })
+    if !rolesRes.flag("ok") { return rolesRes }
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for r in rolesRes.rows("items") {
+        roleName := r.text("RoleName")
+        out.push(Json {
+            id: makeId(accountId, "iam-role", roleName),
+            pluginId: "aws",
+            resourceTypeId: "iam-role",
+            accountId,
+            displayName: roleName,
+            fields: Json {
+                roleName,
+                roleId: r.text("RoleId"),
+                path: textOr(r.get("Path"), "/"),
+                createDate: r.text("CreateDate"),
+                description: r.text("Description"),
+                maxSessionDuration: numOr(r.get("MaxSessionDuration"), 3600)
+            },
+            resolvedOutputs: Json {
+                roleArn: r.text("Arn")
+            },
+            secretStates: [],
+            externalId: roleName,
+            createdAt: textOr(r.get("CreateDate"), nowStr),
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}
+
+export func listACMCertificates(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    certsRes := collectPages("acm:ListCertificates", (nextToken: string) => {
+        body := withTokenParam(Json { MaxItems: 1000 }, "NextToken", nextToken)
+        res := jsonCall(creds, http, "acm", "CertificateManager.ListCertificates", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json { ok: true, items: jsonValue(data.rows("CertificateSummaryList")), next: data.text("NextToken") }
+    })
+    if !certsRes.flag("ok") { return certsRes }
+
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for cert in certsRes.rows("items") {
+        arn := cert.text("CertificateArn")
+        detailRes := jsonCall(
+            creds,
+            http,
+            "acm",
+            "CertificateManager.DescribeCertificate",
+            Json { CertificateArn: arn }
+        )
+        if detailRes.flag("ok") {
+            c := detailRes.get("data").get("Certificate")
+            var sanList: string[] = []
+            for s in c.rows("SubjectAlternativeNames") {
+                sanList.push(s.asText())
+            }
+            inUseBy := c.rows("InUseBy")
+            results.push(Json {
+                id: makeId(accountId, "acm-certificate", arn),
+                pluginId: "aws",
+                resourceTypeId: "acm-certificate",
+                accountId,
+                displayName: c.text("DomainName"),
+                fields: Json {
+                    domainName: c.text("DomainName"),
+                    region,
+                    status: c.text("Status"),
+                    type: c.text("Type"),
+                    issuer: c.text("Issuer"),
+                    notBefore: c.text("NotBefore"),
+                    notAfter: c.text("NotAfter"),
+                    keyAlgorithm: c.text("KeyAlgorithm"),
+                    subjectAlternativeNames: join(sanList, ", "),
+                    inUseBy: inUseBy.length,
+                    inUseByArns: joinIds(inUseBy)
+                },
+                resolvedOutputs: Json { certificateArn: arn },
+                secretStates: [],
+                externalId: arn,
+                createdAt: textOr(c.get("CreatedAt"), nowStr),
+                updatedAt: nowStr
+            })
+        } else {
+            if !isRowUnreadable(detailRes) { return detailRes }
+            results.push(Json {
+                id: makeId(accountId, "acm-certificate", arn),
+                pluginId: "aws",
+                resourceTypeId: "acm-certificate",
+                accountId,
+                displayName: cert.text("DomainName"),
+                fields: Json {
+                    domainName: cert.text("DomainName"),
+                    region,
+                    status: cert.text("Status"),
+                    type: cert.text("Type"),
+                    issuer: "",
+                    notBefore: "",
+                    notAfter: "",
+                    keyAlgorithm: cert.text("KeyAlgorithm"),
+                    subjectAlternativeNames: "",
+                    inUseBy: 0,
+                    inUseByArns: ""
+                },
+                resolvedOutputs: Json { certificateArn: arn },
+                secretStates: [],
+                externalId: arn,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+    }
+    return listOk(results)
+}
+
+export func listWAFWebACLs(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    aclsRes := collectPages("wafv2:ListWebACLs", (nextMarker: string) => {
+        body := withTokenParam(Json { Scope: "REGIONAL", Limit: 100 }, "NextMarker", nextMarker)
+        res := jsonCall(creds, http, "wafv2", "AWSWAF_20190729.ListWebACLs", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json { ok: true, items: jsonValue(data.rows("WebACLs")), next: data.text("NextMarker") }
+    })
+    if !aclsRes.flag("ok") { return aclsRes }
+
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for acl in aclsRes.rows("items") {
+        name := acl.text("Name")
+        aclId := acl.text("Id")
+        arn := acl.text("ARN")
+        detailRes := jsonCall(
+            creds,
+            http,
+            "wafv2",
+            "AWSWAF_20190729.GetWebACL",
+            Json { Name: name, Scope: "REGIONAL", Id: aclId }
+        )
+        if detailRes.flag("ok") {
+            w := detailRes.get("data").get("WebACL")
+            rules := w.rows("Rules")
+            defaultAction := w.get("DefaultAction")
+            allowVal := defaultAction.get("Allow")
+            isAllow := allowVal.exists() && allowVal.present()
+            results.push(Json {
+                id: makeId(accountId, "waf-web-acl", name),
+                pluginId: "aws",
+                resourceTypeId: "waf-web-acl",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    region,
+                    scope: "REGIONAL",
+                    description: w.text("Description"),
+                    ruleCount: rules.length,
+                    defaultAction: isAllow ? "ALLOW" : "BLOCK",
+                    capacity: numOr(w.get("Capacity"), 0)
+                },
+                resolvedOutputs: Json {
+                    webAclArn: arn,
+                    webAclId: aclId
+                },
+                secretStates: [],
+                externalId: name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        } else {
+            if !isRowUnreadable(detailRes) { return detailRes }
+            results.push(Json {
+                id: makeId(accountId, "waf-web-acl", name),
+                pluginId: "aws",
+                resourceTypeId: "waf-web-acl",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    region,
+                    scope: "REGIONAL",
+                    description: acl.text("Description"),
+                    ruleCount: 0,
+                    defaultAction: "ALLOW"
+                },
+                resolvedOutputs: Json {
+                    webAclArn: arn,
+                    webAclId: aclId
+                },
+                secretStates: [],
+                externalId: name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+    }
+    return listOk(results)
+}
+
+export func listSSMParameters(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    paramsRes := collectPages("ssm:DescribeParameters", (nextToken: string) => {
+        body := withTokenParam(Json { MaxResults: 50 }, "NextToken", nextToken)
+        res := jsonCall(creds, http, "ssm", "AmazonSSM.DescribeParameters", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json { ok: true, items: jsonValue(data.rows("Parameters")), next: data.text("NextToken") }
+    })
+    if !paramsRes.flag("ok") { return paramsRes }
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for p in paramsRes.rows("items") {
+        name := p.text("Name")
+        slash := startsWith(name, "/") ? "" : "/"
+        out.push(Json {
+            id: makeId(accountId, "ssm-parameter", name),
+            pluginId: "aws",
+            resourceTypeId: "ssm-parameter",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                type: p.text("Type"),
+                version: numOr(p.get("Version"), 0),
+                tier: textOr(p.get("Tier"), "Standard"),
+                lastModifiedDate: p.text("LastModifiedDate"),
+                dataType: textOr(p.get("DataType"), "text")
+            },
+            resolvedOutputs: Json {
+                parameterArn: "arn:aws:ssm:" + region + ":" + accountId + ":parameter" + slash + name,
+                parameterValue: ""
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}
+
+export func listCognitoUserPools(creds: Json, http: HttpHostServices, accountId: string) Json {
+    poolsRes := collectPages("cognito-idp:ListUserPools", (nextToken: string) => {
+        body := withTokenParam(Json { MaxResults: 60 }, "NextToken", nextToken)
+        res := jsonCall(creds, http, "cognito-idp", "AWSCognitoIdentityProviderService.ListUserPools", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json { ok: true, items: jsonValue(data.rows("UserPools")), next: data.text("NextToken") }
+    })
+    if !poolsRes.flag("ok") { return poolsRes }
+
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for pool in poolsRes.rows("items") {
+        poolId := pool.text("Id")
+        name := pool.text("Name")
+        detailRes := jsonCall(
+            creds,
+            http,
+            "cognito-idp",
+            "AWSCognitoIdentityProviderService.DescribeUserPool",
+            Json { UserPoolId: poolId }
+        )
+        if detailRes.flag("ok") {
+            up := detailRes.get("data").get("UserPool")
+            results.push(Json {
+                id: makeId(accountId, "cognito-user-pool", poolId),
+                pluginId: "aws",
+                resourceTypeId: "cognito-user-pool",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    userPoolId: poolId,
+                    status: pool.text("Status"),
+                    mfaConfiguration: textOr(up.get("MfaConfiguration"), "OFF"),
+                    estimatedNumberOfUsers: numOr(up.get("EstimatedNumberOfUsers"), 0),
+                    creationDate: up.text("CreationDate"),
+                    lastModifiedDate: up.text("LastModifiedDate"),
+                    domain: up.text("Domain")
+                },
+                resolvedOutputs: Json {
+                    userPoolId: poolId,
+                    userPoolArn: up.text("Arn")
+                },
+                secretStates: [],
+                externalId: poolId,
+                createdAt: textOr(up.get("CreationDate"), nowStr),
+                updatedAt: nowStr
+            })
+        } else {
+            if !isRowUnreadable(detailRes) { return detailRes }
+            results.push(Json {
+                id: makeId(accountId, "cognito-user-pool", poolId),
+                pluginId: "aws",
+                resourceTypeId: "cognito-user-pool",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    userPoolId: poolId,
+                    status: pool.text("Status"),
+                    mfaConfiguration: "OFF",
+                    estimatedNumberOfUsers: 0,
+                    creationDate: pool.text("CreationDate"),
+                    lastModifiedDate: pool.text("LastModifiedDate"),
+                    domain: ""
+                },
+                resolvedOutputs: Json {
+                    userPoolId: poolId,
+                    userPoolArn: ""
+                },
+                secretStates: [],
+                externalId: poolId,
+                createdAt: textOr(pool.get("CreationDate"), nowStr),
+                updatedAt: nowStr
+            })
+        }
+    }
+    return listOk(results)
+}
+
+// --- Keys, certificates & TLS/SSH policy listers ---
+
+export func listKMSKeys(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    keysRes := collectPages("kms:ListKeys", (marker: string) => {
+        body := withTokenParam(Json { Limit: 1000 }, "Marker", marker)
+        res := jsonCall(creds, http, "kms", "TrentService.ListKeys", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        nextMarker := data.flag("Truncated") ? data.text("NextMarker") : ""
+        return Json { ok: true, items: jsonValue(data.rows("Keys")), next: nextMarker }
+    })
+    if !keysRes.flag("ok") { return keysRes }
+    keys := keysRes.rows("items")
+    if keys.length == 0 { return emptyListOk() }
+
+    aliasesByKey := dict<string[]>()
+    aliasesRes := collectPages("kms:ListAliases", (marker: string) => {
+        body := withTokenParam(Json { Limit: 100 }, "Marker", marker)
+        res := jsonCall(creds, http, "kms", "TrentService.ListAliases", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        nextMarker := data.flag("Truncated") ? data.text("NextMarker") : ""
+        return Json { ok: true, items: jsonValue(data.rows("Aliases")), next: nextMarker }
+    })
+    if aliasesRes.flag("ok") {
+        for aliasObj in aliasesRes.rows("items") {
+            target := aliasObj.text("TargetKeyId")
+            aliasName := aliasObj.text("AliasName")
+            if target == "" || aliasName == "" { continue }
+            var current = aliasesByKey.getOr(target, [])
+            current.push(aliasName)
+            aliasesByKey.put(target, current)
+        }
+    } else {
+        if !isRowUnreadable(aliasesRes) { return aliasesRes }
+    }
+
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    var refusals = 0
+    var lastRefusal = Json {}
+    var described = 0
+
+    for key in keys {
+        keyId := key.text("KeyId")
+        aliases := aliasesByKey.getOr(keyId, [])
+        var isAwsAlias = false
+        for a in aliases {
+            if startsWith(a, "alias/aws/") {
+                isAwsAlias = true
+                break
+            }
+        }
+        if isAwsAlias { continue }
+
+        described = described + 1
+        detailRes := jsonCall(creds, http, "kms", "TrentService.DescribeKey", Json { KeyId: keyId })
+        if !detailRes.flag("ok") {
+            if !isRowUnreadable(detailRes) { return detailRes }
+            if classifyAwsFailure(detailRes) == "refused" {
+                refusals = refusals + 1
+                lastRefusal = detailRes
+            }
+            continue
+        }
+        meta := detailRes.get("data").get("KeyMetadata")
+        if meta.text("KeyManager") == "AWS" { continue }
+
+        keySpec := meta.text("KeySpec")
+        keyState := meta.text("KeyState")
+        var rotation = Json {}
+        if keySpec == "SYMMETRIC_DEFAULT" && !startsWith(keyState, "Pending") {
+            rotRes := jsonCall(creds, http, "kms", "TrentService.GetKeyRotationStatus", Json { KeyId: keyId })
+            if rotRes.flag("ok") {
+                st := rotRes.get("data")
+                rotation = rotation.set("rotationEnabled", jsonValue(st.flag("KeyRotationEnabled")))
+                if st.get("RotationPeriodInDays").kind() == "number" {
+                    rotation = rotation.set("rotationPeriodInDays", st.get("RotationPeriodInDays"))
+                }
+                rotation = rotation.set("nextRotationDate", jsonValue(isoDate(st.get("NextRotationDate"))))
+            } else {
+                rotText := rotRes.text("code") + " " + rotRes.text("error")
+                if !testPattern("UnsupportedOperation", "", rotText) {
+                    if !isRowUnreadable(rotRes) { return rotRes }
+                }
+            }
+        }
+
+        var shortAliases: string[] = []
+        for a in aliases {
+            shortAliases.push(stripPrefix(a, "alias/"))
+        }
+        alias := join(shortAliases, ", ")
+        arn := meta.text("Arn") != "" ? meta.text("Arn") : key.text("KeyArn")
+        creationIso := isoDate(meta.get("CreationDate"))
+
+        var fields = Json {
+            alias,
+            keyId,
+            description: meta.text("Description"),
+            keySpec,
+            keyUsage: meta.text("KeyUsage"),
+            keyState,
+            origin: meta.text("Origin"),
+            multiRegion: meta.flag("MultiRegion")
+        }
+        if rotation.keys().length > 0 {
+            fields = fields.merge(rotation)
+        }
+        fields = fields.set("deletionDate", jsonValue(isoDate(meta.get("DeletionDate"))))
+        fields = fields.set("creationDate", jsonValue(creationIso))
+        fields = fields.set("region", jsonValue(region))
+
+        results.push(Json {
+            id: makeId(accountId, "kms-key", keyId),
+            pluginId: "aws",
+            resourceTypeId: "kms-key",
+            accountId,
+            displayName: alias != "" ? alias : keyId,
+            fields,
+            resolvedOutputs: Json { keyArn: arn },
+            secretStates: [],
+            externalId: keyId,
+            createdAt: creationIso != "" ? creationIso : nowStr,
+            updatedAt: nowStr
+        })
+    }
+
+    if described > 0 && refusals == described {
+        if !reportTypeUnread(lastRefusal) { return lastRefusal }
+        return emptyListOk()
+    }
+    return listOk(results)
+}
+
+export func listEC2KeyPairs(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    res := ec2Call(creds, http, "DescribeKeyPairs", Json {})
+    if !res.flag("ok") { return res }
+    pairs := xmlMembers(res.get("data"), "keySet", "item")
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for pair in pairs {
+        keyName := pair.text("keyName")
+        keyPairId := pair.text("keyPairId")
+        extId := keyPairId != "" ? keyPairId : keyName
+        createTime := pair.text("createTime")
+        out.push(Json {
+            id: makeId(accountId, "ec2-key-pair", extId),
+            pluginId: "aws",
+            resourceTypeId: "ec2-key-pair",
+            accountId,
+            displayName: keyName != "" ? keyName : keyPairId,
+            fields: Json {
+                keyName,
+                keyPairId,
+                keyType: pair.text("keyType"),
+                keyFingerprint: pair.text("keyFingerprint"),
+                createTime,
+                region
+            },
+            resolvedOutputs: Json { keyName },
+            secretStates: [],
+            externalId: extId,
+            createdAt: createTime != "" ? createTime : nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}
+
+export func listIAMServerCertificates(creds: Json, http: HttpHostServices, accountId: string) Json {
+    certsRes := collectPages("iam:ListServerCertificates", (marker: string) => {
+        params := withTokenParam(Json { MaxItems: "1000" }, "Marker", marker)
+        res := ec2QueryCall(creds, http, "iam", "ListServerCertificates", "2010-05-08", params)
+        if !res.flag("ok") { return res }
+        result := res.get("data").get("ListServerCertificatesResult")
+        items := xmlMembers(result, "ServerCertificateMetadataList", "member")
+        nextMarker := result.text("IsTruncated") == "true" ? result.text("Marker") : ""
+        return Json { ok: true, items: jsonValue(items), next: nextMarker }
+    })
+    if !certsRes.flag("ok") { return certsRes }
+
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for cert in certsRes.rows("items") {
+        name := cert.text("ServerCertificateName")
+        var keyAlgorithm = ""
+        getRes := ec2QueryCall(
+            creds,
+            http,
+            "iam",
+            "GetServerCertificate",
+            "2010-05-08",
+            Json { ServerCertificateName: name }
+        )
+        if getRes.flag("ok") {
+            body := getRes.get("data").get("GetServerCertificateResult").get("ServerCertificate").text("CertificateBody")
+            keyAlgorithm = certificateKeyAlgorithm(body)
+        } else {
+            if !isRowUnreadable(getRes) { return getRes }
+        }
+        pathVal := cert.text("Path") != "" ? cert.text("Path") : "/"
+        uploadDate := cert.text("UploadDate")
+        results.push(Json {
+            id: makeId(accountId, "iam-server-certificate", name),
+            pluginId: "aws",
+            resourceTypeId: "iam-server-certificate",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                serverCertificateId: cert.text("ServerCertificateId"),
+                path: pathVal,
+                keyAlgorithm,
+                uploadDate,
+                expiration: cert.text("Expiration")
+            },
+            resolvedOutputs: Json { certificateArn: cert.text("Arn") },
+            secretStates: [],
+            externalId: name,
+            createdAt: uploadDate != "" ? uploadDate : nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return listOk(results)
+}
+
+export func listTransferServers(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    serversRes := collectPages("transfer:ListServers", (nextToken: string) => {
+        body := withTokenParam(Json { MaxResults: 1000 }, "NextToken", nextToken)
+        res := jsonCall(creds, http, "transfer", "TransferService.ListServers", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json { ok: true, items: jsonValue(data.rows("Servers")), next: data.text("NextToken") }
+    })
+    if !serversRes.flag("ok") { return serversRes }
+
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for listed in serversRes.rows("items") {
+        serverId := listed.text("ServerId")
+        var server = listed
+        detailRes := jsonCall(
+            creds,
+            http,
+            "transfer",
+            "TransferService.DescribeServer",
+            Json { ServerId: serverId }
+        )
+        if detailRes.flag("ok") {
+            srv := detailRes.get("data").get("Server")
+            if srv.kind() == "object" {
+                server = listed.merge(srv)
+            }
+        } else {
+            if !isRowUnreadable(detailRes) { return detailRes }
+        }
+
+        var protocols: string[] = []
+        for pv in ensureArray(server.get("Protocols")) {
+            protocols.push(pv.asText())
+        }
+        sftp := includes(protocols, "SFTP")
+        var hostKeyTypes = ""
+        if sftp {
+            hkRes := collectPages("transfer:ListHostKeys:" + serverId, (nextToken: string) => {
+                body := withTokenParam(
+                    Json { ServerId: serverId, MaxResults: 1000 },
+                    "NextToken",
+                    nextToken
+                )
+                res := jsonCall(creds, http, "transfer", "TransferService.ListHostKeys", body)
+                if !res.flag("ok") { return res }
+                data := res.get("data")
+                return Json { ok: true, items: jsonValue(data.rows("HostKeys")), next: data.text("NextToken") }
+            })
+            if hkRes.flag("ok") {
+                var typesList: string[] = []
+                for hk in hkRes.rows("items") {
+                    hkType := hk.text("Type")
+                    if hkType != "" { typesList.push(hkType) }
+                }
+                hostKeyTypes = join(unique(typesList), ", ")
+            } else {
+                if !isRowUnreadable(hkRes) { return hkRes }
+            }
+        }
+
+        securityPolicy := server.text("SecurityPolicyName")
+        endpointType := server.text("EndpointType")
+        arn := server.text("Arn")
+        var outputs = Json { serverArn: arn }
+        if sftp && endpointType == "PUBLIC" {
+            outputs = outputs.set("endpoint", jsonValue(serverId + ".server.transfer." + region + ".amazonaws.com"))
+        }
+
+        results.push(Json {
+            id: makeId(accountId, "transfer-server", serverId),
+            pluginId: "aws",
+            resourceTypeId: "transfer-server",
+            accountId,
+            displayName: serverId,
+            fields: Json {
+                serverId,
+                state: server.text("State"),
+                protocols: join(protocols, ", "),
+                endpointType,
+                securityPolicy,
+                sshKexPolicy: sftp ? securityPolicy : "",
+                ftpsTlsPolicy: includes(protocols, "FTPS") ? securityPolicy : "",
+                hostKeyTypes,
+                hostKeyFingerprint: server.text("HostKeyFingerprint"),
+                domain: server.text("Domain"),
+                identityProviderType: server.text("IdentityProviderType"),
+                userCount: numOr(server.get("UserCount"), 0),
+                certificateArn: server.text("Certificate"),
+                region
+            },
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: serverId,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return listOk(results)
+}
+
+func halNextPosition(data: Json) string {
+    href := data.get("_links").get("next").text("href")
+    if href == "" { return "" }
+    return queryParam(href, "position")
+}
+
+export func listAPIGatewayDomains(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    domainsRes := collectPages("apigateway:domainnames", (position: string) => {
+        q := queryString(withTokenParam(Json { limit: 500 }, "position", position))
+        res := jsonGetCall(creds, http, "apigateway", "/domainnames" + q)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        embedded := data.get("_embedded")
+        rawItems := data.get("item").present() ? data.get("item") : embedded.get("item")
+        items := ensureArray(rawItems)
+        nextPos := data.text("position") != "" ? data.text("position") : halNextPosition(data)
+        return Json { ok: true, items: jsonValue(items), next: nextPos }
+    })
+    if !domainsRes.flag("ok") { return domainsRes }
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for domain in domainsRes.rows("items") {
+        domainName := domain.text("domainName")
+        domainNameId := domain.text("domainNameId")
+        typesArr := ensureArray(domain.get("endpointConfiguration").get("types"))
+        endpointType := typesArr.length > 0 ? typesArr[0].asText() : ""
+        extId := domainNameId != "" ? domainName + "+" + domainNameId : domainName
+        certArn := domain.get("regionalCertificateArn").present() ? domain.text("regionalCertificateArn") : domain.text("certificateArn")
+        targetDomain := domain.get("regionalDomainName").present() ? domain.text("regionalDomainName") : domain.text("distributionDomainName")
+        var outputs = Json { domainNameArn: domain.text("domainNameArn") }
+        if endpointType != "PRIVATE" && domainName != "" {
+            outputs = outputs.set("endpoint", jsonValue(domainName))
+        }
+        out.push(Json {
+            id: makeId(accountId, "api-gateway-domain", extId),
+            pluginId: "aws",
+            resourceTypeId: "api-gateway-domain",
+            accountId,
+            displayName: domainName,
+            fields: Json {
+                domainName,
+                endpointType,
+                securityPolicy: domain.text("securityPolicy"),
+                endpointAccessMode: domain.text("endpointAccessMode"),
+                status: domain.text("domainNameStatus"),
+                certificateArn: certArn,
+                targetDomainName: targetDomain,
+                domainNameId,
+                region
+            },
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: extId,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}
+
+// --- DevTools listers ---
+
+export func listCodeBuildProjects(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    namesRes := collectPages("codebuild:ListProjects", (nextToken: string) => {
+        body := withTokenParam(Json {}, "nextToken", nextToken)
+        res := jsonCall(creds, http, "codebuild", "CodeBuild_20161006.ListProjects", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json { ok: true, items: jsonValue(data.rows("projects")), next: data.text("nextToken") }
+    })
+    if !namesRes.flag("ok") { return namesRes }
+    projectNames := namesRes.rows("items")
+    if projectNames.length == 0 { return emptyListOk() }
+
+    var projects: Json[] = []
+    var i = 0
+    for i < projectNames.length {
+        batch := slice(projectNames, i, min(i + 100, projectNames.length))
+        batchRes := jsonCall(
+            creds,
+            http,
+            "codebuild",
+            "CodeBuild_20161006.BatchGetProjects",
+            Json { names: jsonValue(batch) }
+        )
+        if !batchRes.flag("ok") { return batchRes }
+        for proj in batchRes.get("data").rows("projects") {
+            projects.push(proj)
+        }
+        i = i + 100
+    }
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for p in projects {
+        name := p.text("name")
+        source := p.get("source")
+        envObj := p.get("environment")
+        cwLogs := p.get("logsConfig").get("cloudWatchLogs")
+        out.push(Json {
+            id: makeId(accountId, "codebuild-project", name),
+            pluginId: "aws",
+            resourceTypeId: "codebuild-project",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                description: p.text("description"),
+                sourceType: source.text("type"),
+                environment: envObj.text("image"),
+                computeType: envObj.text("computeType"),
+                lastBuildStatus: p.text("lastBuildStatus"),
+                badge: p.get("badge").flag("badgeEnabled"),
+                _logGroupName: cwLogs.text("groupName"),
+                _logStreamPrefix: cwLogs.text("streamName")
+            },
+            resolvedOutputs: Json {
+                projectArn: p.text("arn")
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: textOr(p.get("created"), nowStr),
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}
+
+export func listCodePipelines(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    pipesRes := collectPages("codepipeline:ListPipelines", (nextToken: string) => {
+        body := withTokenParam(Json { maxResults: 1000 }, "nextToken", nextToken)
+        res := jsonCall(creds, http, "codepipeline", "CodePipeline_20150709.ListPipelines", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json { ok: true, items: jsonValue(data.rows("pipelines")), next: data.text("nextToken") }
+    })
+    if !pipesRes.flag("ok") { return pipesRes }
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for p in pipesRes.rows("items") {
+        name := p.text("name")
+        out.push(Json {
+            id: makeId(accountId, "codepipeline-pipeline", name),
+            pluginId: "aws",
+            resourceTypeId: "codepipeline-pipeline",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                stageCount: 0,
+                version: numOr(p.get("version"), 0),
+                createdAt: p.text("created"),
+                updatedAt: p.text("updated"),
+                pipelineType: p.text("pipelineType")
+            },
+            resolvedOutputs: Json {
+                pipelineArn: "arn:aws:codepipeline:" + region + ":" + accountId + ":" + name
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: textOr(p.get("created"), nowStr),
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}
+
+export func listCloudFormationStacks(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    stacksRes := collectPages("cloudformation:DescribeStacks", (nextToken: string) => {
+        params := withTokenParam(Json {}, "NextToken", nextToken)
+        res := ec2QueryCall(creds, http, "cloudformation", "DescribeStacks", "2010-05-15", params)
+        if !res.flag("ok") { return res }
+        result := res.get("data").get("DescribeStacksResult")
+        items := xmlMembers(result, "Stacks", "member")
+        return Json { ok: true, items: jsonValue(items), next: result.text("NextToken") }
+    })
+    if !stacksRes.flag("ok") { return stacksRes }
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for s in stacksRes.rows("items") {
+        stackName := s.text("StackName")
+        drift := s.get("DriftInformation")
+        out.push(Json {
+            id: makeId(accountId, "cloudformation-stack", stackName),
+            pluginId: "aws",
+            resourceTypeId: "cloudformation-stack",
+            accountId,
+            displayName: stackName,
+            fields: Json {
+                stackName,
+                region,
+                stackId: s.text("StackId"),
+                status: s.text("StackStatus"),
+                description: s.text("Description"),
+                driftStatus: drift.kind() == "object" ? drift.text("StackDriftStatus") : "",
+                enableTerminationProtection: s.text("EnableTerminationProtection") == "true"
+            },
+            resolvedOutputs: Json {
+                stackArn: s.text("StackId")
+            },
+            secretStates: [],
+            externalId: stackName,
+            createdAt: textOr(s.get("CreationTime"), nowStr),
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}
+
+export func listGlueDatabases(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    dbsRes := collectPages("glue:GetDatabases", (nextToken: string) => {
+        body := withTokenParam(Json { MaxResults: 100 }, "NextToken", nextToken)
+        res := jsonCall(creds, http, "glue", "AWSGlue.GetDatabases", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json { ok: true, items: jsonValue(data.rows("DatabaseList")), next: data.text("NextToken") }
+    })
+    if !dbsRes.flag("ok") { return dbsRes }
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for db in dbsRes.rows("items") {
+        name := db.text("Name")
+        out.push(Json {
+            id: makeId(accountId, "glue-database", name),
+            pluginId: "aws",
+            resourceTypeId: "glue-database",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                description: db.text("Description"),
+                locationUri: db.text("LocationUri"),
+                createTime: db.text("CreateTime"),
+                catalogId: db.text("CatalogId")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt: textOr(db.get("CreateTime"), nowStr),
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}
+
+export func listAPIGateways(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    apisRes := collectPages("apigateway:v2/apis", (nextToken: string) => {
+        q := queryString(withTokenParam(Json {}, "nextToken", nextToken))
+        res := jsonGetCall(creds, http, "apigateway", "/v2/apis" + q)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json { ok: true, items: jsonValue(data.rows("items")), next: data.text("nextToken") }
+    })
+    if !apisRes.flag("ok") { return apisRes }
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for api in apisRes.rows("items") {
+        name := api.text("name")
+        apiId := api.text("apiId")
+        routeCount := api.text("routeSelectionExpression") != "" ? 1 : 0
+        out.push(Json {
+            id: makeId(accountId, "api-gateway", apiId),
+            pluginId: "aws",
+            resourceTypeId: "api-gateway",
+            accountId,
+            displayName: name != "" ? name : apiId,
+            fields: Json {
+                name,
+                apiId,
+                region,
+                protocolType: textOr(api.get("protocolType"), "HTTP"),
+                description: api.text("description"),
+                routeCount,
+                createdDate: api.text("createdDate")
+            },
+            resolvedOutputs: Json {
+                apiEndpoint: api.text("apiEndpoint"),
+                apiId
+            },
+            secretStates: [],
+            externalId: apiId,
+            createdAt: textOr(api.get("createdDate"), nowStr),
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}
+
+// --- Observability & backup listers ---
+
+export func listCloudWatchAlarms(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    alarmsRes := collectPages("monitoring:DescribeAlarms", (nextToken: string) => {
+        params := withTokenParam(Json { MaxRecords: "100" }, "NextToken", nextToken)
+        res := ec2QueryCall(creds, http, "monitoring", "DescribeAlarms", "2010-08-01", params)
+        if !res.flag("ok") { return res }
+        result := res.get("data").get("DescribeAlarmsResult")
+        items := xmlMembers(result, "MetricAlarms", "member")
+        return Json { ok: true, items: jsonValue(items), next: result.text("NextToken") }
+    })
+    if !alarmsRes.flag("ok") { return alarmsRes }
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for a in alarmsRes.rows("items") {
+        alarmName := a.text("AlarmName")
+        dimensions := xmlMembers(a, "Dimensions", "member")
+        byName := dict<string>()
+        var dimOrder: string[] = []
+        for d in dimensions {
+            dName := d.text("Name")
+            if dName != "" {
+                if !byName.has(dName) {
+                    dimOrder.push(dName)
+                }
+                byName.put(dName, d.text("Value"))
+            }
+        }
+        var dimPairs: string[] = []
+        for dn in dimOrder {
+            dimPairs.push(dn + "=" + byName.getOr(dn, ""))
+        }
+        out.push(Json {
+            id: makeId(accountId, "cloudwatch-alarm", alarmName),
+            pluginId: "aws",
+            resourceTypeId: "cloudwatch-alarm",
+            accountId,
+            displayName: alarmName,
+            fields: Json {
+                alarmName,
+                region,
+                state: a.text("StateValue"),
+                metricName: a.text("MetricName"),
+                namespace: a.text("Namespace"),
+                comparisonOperator: a.text("ComparisonOperator"),
+                threshold: numOr(a.get("Threshold"), 0),
+                period: numOr(a.get("Period"), 0),
+                actionsEnabled: boolVal(a.get("ActionsEnabled")),
+                dimensions: join(dimPairs, ", "),
+                instanceId: byName.getOr("InstanceId", ""),
+                dbInstanceId: byName.getOr("DBInstanceIdentifier", ""),
+                dbClusterId: byName.getOr("DBClusterIdentifier", ""),
+                functionName: byName.getOr("FunctionName", ""),
+                bucketName: byName.getOr("BucketName", ""),
+                queueName: byName.getOr("QueueName", ""),
+                tableName: byName.getOr("TableName", ""),
+                autoScalingGroupName: byName.getOr("AutoScalingGroupName", ""),
+                cacheClusterId: byName.getOr("CacheClusterId", "")
+            },
+            resolvedOutputs: Json {
+                alarmArn: a.text("AlarmArn")
+            },
+            secretStates: [],
+            externalId: alarmName,
+            createdAt: textOr(a.get("AlarmConfigurationUpdatedTimestamp"), nowStr),
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}
+
+export func listCloudWatchLogGroups(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    groupsRes := collectPages("logs:DescribeLogGroups", (nextToken: string) => {
+        body := withTokenParam(Json { limit: 50 }, "nextToken", nextToken)
+        res := jsonCall(creds, http, "logs", "Logs_20140328.DescribeLogGroups", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json { ok: true, items: jsonValue(data.rows("logGroups")), next: data.text("nextToken") }
+    })
+    if !groupsRes.flag("ok") { return groupsRes }
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for lg in groupsRes.rows("items") {
+        logGroupName := lg.text("logGroupName")
+        creationMs := numOr(lg.get("creationTime"), 0)
+        createdAt := creationMs > 0 ? isoFromMillis(creationMs) : nowStr
+        out.push(Json {
+            id: makeId(accountId, "cloudwatch-log-group", logGroupName),
+            pluginId: "aws",
+            resourceTypeId: "cloudwatch-log-group",
+            accountId,
+            displayName: logGroupName,
+            fields: Json {
+                logGroupName,
+                region,
+                storedBytes: numOr(lg.get("storedBytes"), 0),
+                retentionInDays: numOr(lg.get("retentionInDays"), 0),
+                metricFilterCount: numOr(lg.get("metricFilterCount"), 0),
+                kmsKeyId: lg.text("kmsKeyId")
+            },
+            resolvedOutputs: Json {
+                logGroupArn: lg.text("arn")
+            },
+            secretStates: [],
+            externalId: logGroupName,
+            createdAt,
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}
+
+export func listCloudTrailTrails(creds: Json, http: HttpHostServices, accountId: string) Json {
+    region := regionOf(creds)
+    res := jsonCall(creds, http, "cloudtrail", "CloudTrail_20131101.DescribeTrails", Json {})
+    if !res.flag("ok") { return res }
+    trails := res.get("data").rows("trailList")
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for t in trails {
+        name := t.text("Name")
+        out.push(Json {
+            id: makeId(accountId, "cloudtrail-trail", name),
+            pluginId: "aws",
+            resourceTypeId: "cloudtrail-trail",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                region,
+                s3BucketName: t.text("S3BucketName"),
+                isMultiRegion: t.flag("IsMultiRegionTrail"),
+                isOrganizationTrail: t.flag("IsOrganizationTrail"),
+                logFileValidationEnabled: t.flag("LogFileValidationEnabled"),
+                includeGlobalServiceEvents: t.flag("IncludeGlobalServiceEvents"),
+                status: true
+            },
+            resolvedOutputs: Json {
+                trailArn: t.text("TrailARN")
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}
+
+export func listBackupVaults(creds: Json, http: HttpHostServices, accountId: string) Json {
+    vaultsRes := collectPages("backup:backup-vaults", (nextToken: string) => {
+        q := queryString(withTokenParam(Json { maxResults: 1000 }, "nextToken", nextToken))
+        res := restJsonCall(creds, http, "backup", "/backup-vaults" + q, Json {}, "GET")
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json { ok: true, items: jsonValue(data.rows("BackupVaultList")), next: data.text("NextToken") }
+    })
+    if !vaultsRes.flag("ok") { return vaultsRes }
+
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for v in vaultsRes.rows("items") {
+        vaultName := v.text("BackupVaultName")
+        out.push(Json {
+            id: makeId(accountId, "backup-vault", vaultName),
+            pluginId: "aws",
+            resourceTypeId: "backup-vault",
+            accountId,
+            displayName: vaultName,
+            fields: Json {
+                backupVaultName: vaultName,
+                numberOfRecoveryPoints: numOr(v.get("NumberOfRecoveryPoints"), 0),
+                encryptionKeyArn: v.text("EncryptionKeyArn"),
+                creationDate: v.text("CreationDate")
+            },
+            resolvedOutputs: Json {
+                backupVaultArn: v.text("BackupVaultArn")
+            },
+            secretStates: [],
+            externalId: vaultName,
+            createdAt: textOr(v.get("CreationDate"), nowStr),
+            updatedAt: nowStr
+        })
+    }
+    return listOk(out)
+}

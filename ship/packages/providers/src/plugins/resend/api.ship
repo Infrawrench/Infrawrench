@@ -1,0 +1,208 @@
+import { jsonValue, readJson } from "std/json"
+import { join, stripPrefix, substring } from "std/str"
+import { min, finite, parseNumber } from "std/math"
+import { sleep } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import {
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices, OAuthHostServices, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func resendApiBase() string { return "https://api.resend.com" }
+export func resendDashboardBase() string { return "https://resend.com" }
+func vendorName() string { return "Resend" }
+func maxRetries() number { return 3 }
+
+export func isRestrictedKey(errorName: string) bool {
+    return errorName == "restricted_api_key" || errorName == "invalid_permission"
+}
+
+export func buildResendQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in query.keys() {
+        val := query.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "array" {
+            items := val.list()
+            if items.length == 0 { continue }
+            var strs: string[] = []
+            for item in items { strs.push(item.asText()) }
+            parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(join(strs, ",")))
+        } else {
+            s := val.asText()
+            if s == "" { continue }
+            parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(s))
+        }
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+export func parseResendError(rawText: string) Json {
+    parsed := readJson(rawText)
+    if parsed.kind() == "object" && parsed.get("message").kind() == "string" {
+        return Json {
+            message: parsed.text("message"),
+            name: parsed.get("name").kind() == "string" ? parsed.text("name") : ""
+        }
+    }
+    return Json {
+        message: substring(rawText, 0, 500),
+        name: ""
+    }
+}
+
+export func resendRequest(
+    cfg: Json,
+    httpService: HttpHostServices,
+    oauthService: OAuthHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    qs := buildResendQuery(query)
+    url := resendApiBase() + path + qs
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    getOAuthToken := oauthService.getAccessToken
+
+    var attemptNum = 0
+    for attemptNum <= maxRetries() {
+        var bearer = cfg.text("apiKey")
+        if getOAuthToken != null {
+            token := getOAuthToken()
+            if !replyOk(token) { return Json { ok: false, status: 0, body: null, error: replyError(token), errorName: "" } }
+            bearer = replyJson(token).asText()
+        }
+
+        res := typedRestRequest(Json {
+            vendor: vendorName(),
+            url,
+            errorPath: path,
+            method,
+            headers: Json {
+                Authorization: "Bearer " + bearer,
+                Accept: "application/json"
+            },
+            body: encodedBody,
+            caCert: cfg.text("caCert"),
+            contentType: "with-body",
+            responseAs: "text"
+        }, httpService)
+
+        status := res.num("status")
+        if res.flag("ok") {
+            rawBody := res.text("body")
+            if status == 204 || rawBody == "" {
+                return Json { ok: true, status, body: null, error: "", errorName: "" }
+            }
+            return Json { ok: true, status, body: readJson(rawBody), error: "", errorName: "" }
+        }
+
+        prefix := vendorName() + " API error " + status + " for " + path + ": "
+        rawErrBody := stripPrefix(res.text("error"), prefix)
+        parsedErr := parseResendError(rawErrBody)
+        errName := parsedErr.text("name")
+
+        if status == 429 && attemptNum < maxRetries() {
+            if errName != "daily_quota_exceeded" && errName != "monthly_quota_exceeded" {
+                retryHeader := res.get("headers").text("retry-after")
+                secs := retryHeader != "" ? parseNumber(retryHeader) : -1
+                waitMs := finite(secs) && secs > 0 ? min(secs, 10) * 1000 : 1000
+                sleep(waitMs)
+                attemptNum = attemptNum + 1
+                continue
+            }
+        }
+
+        return Json {
+            ok: false,
+            status,
+            body: null,
+            error: vendorName() + " API error " + status + " for " + path + ": " + parsedErr.text("message"),
+            errorName: errName
+        }
+    }
+
+    return Json { ok: false, status: 429, body: null, error: "Resend API error 429 for " + path, errorName: "" }
+}
+
+export func resendGet(cfg: Json, httpService: HttpHostServices, oauthService: OAuthHostServices, path: string, query: Json) Json {
+    return resendRequest(cfg, httpService, oauthService, "GET", path, query, jsonValue(null))
+}
+
+export func resendPost(cfg: Json, httpService: HttpHostServices, oauthService: OAuthHostServices, path: string, body: Json) Json {
+    return resendRequest(cfg, httpService, oauthService, "POST", path, Json {}, body)
+}
+
+export func resendPatch(cfg: Json, httpService: HttpHostServices, oauthService: OAuthHostServices, path: string, body: Json) Json {
+    return resendRequest(cfg, httpService, oauthService, "PATCH", path, Json {}, body)
+}
+
+export func resendDelete(cfg: Json, httpService: HttpHostServices, oauthService: OAuthHostServices, path: string) Json {
+    return resendRequest(cfg, httpService, oauthService, "DELETE", path, Json {}, jsonValue(null))
+}
+
+export func resendGetAll(
+    cfg: Json,
+    httpService: HttpHostServices,
+    oauthService: OAuthHostServices,
+    path: string,
+    maxPages: number,
+    partial: bool
+) Json {
+    limitPages := maxPages > 0 ? maxPages : 500
+    var all: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < limitPages {
+        var q = Json { limit: 100 }
+        if cursor != "" { q = q.set("after", jsonValue(cursor)) }
+        res := resendGet(cfg, httpService, oauthService, path, q)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                error: res.text("error"),
+                errorName: res.text("errorName"),
+                status: res.num("status")
+            }
+        }
+        body := res.get("body")
+        check := requireListPage(body, vendorName(), path, "data")
+        if !check.flag("ok") {
+            return Json {
+                ok: false,
+                items: [],
+                error: check.text("error"),
+                errorName: "",
+                status: res.num("status")
+            }
+        }
+        rows := check.rows("items")
+        for row in rows { all.push(row) }
+        hasMore := body.flag("has_more")
+        if !hasMore || rows.length == 0 {
+            return Json { ok: true, items: all, error: "", errorName: "", status: 200 }
+        }
+        lastId := rows[rows.length - 1].text("id")
+        if lastId == "" || lastId == cursor {
+            return Json { ok: true, items: all, error: "", errorName: "", status: 200 }
+        }
+        cursor = lastId
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: all, error: "", errorName: "", status: 200 }
+    }
+    errJs := listTruncatedError(vendorName(), path, all.length, limitPages, 0)
+    return Json {
+        ok: false,
+        items: [],
+        error: errJs.errorMessage(),
+        errorName: "",
+        status: 200
+    }
+}

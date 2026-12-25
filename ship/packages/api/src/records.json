@@ -1,0 +1,3183 @@
+{
+  "access_requests": {
+    "columns": [
+      ["status", "status", "text", true],
+      ["decidedAt", "decided_at", "iso", false],
+      ["decidedByUserId", "decided_by_user_id", "text", false],
+      ["decidedByName", "decided_by_name", "text", false],
+      ["decisionNote", "decision_note", "text", false],
+      ["grantedAt", "granted_at", "iso", false],
+      ["grantExpiresAt", "grant_expires_at", "iso", false],
+      ["userId", "user_id", "text", true],
+      ["userName", "user_name", "text", false],
+      ["permissions", "permissions", "json", true],
+      ["reason", "reason", "text", true],
+      ["durationMinutes", "duration_minutes", "number", true],
+      ["expiresAt", "expires_at", "iso", true],
+      ["revokedAt", "revoked_at", "iso", false],
+      ["revokedByName", "revoked_by_name", "text", false],
+      ["revokedByUserId", "revoked_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "access_requests",
+    "updated": false
+  },
+  "agent_links": {
+    "columns": [
+      ["label", "label", "text", true],
+      ["platform", "platform", "text", true],
+      ["scopes", "scopes", "json", true],
+      ["revokedAt", "revoked_at", "time", false],
+      ["lastSeenAt", "last_seen_at", "time", false],
+      ["approvedByUserId", "approved_by_user_id", "text", false],
+      ["credentialPrefix", "credential_prefix", "text", false],
+      ["credentialHash", "hashed_credential", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "approvedByEmail": ["approved_by_user_id", "users", "email"]
+    },
+    "soft": false,
+    "table": "agent_links",
+    "updated": false
+  },
+  "agent_registrations": {
+    "columns": [
+      ["label", "label", "text", false],
+      ["kind", "kind", "text", true],
+      ["credentialHash", "hashed_credential", "text", false],
+      ["claimedAt", "claimed_at", "time", false],
+      ["claimedByUserId", "claimed_by_user_id", "text", false],
+      ["linkId", "link_id", "text", false],
+      ["scopes", "scopes", "json", false],
+      ["providers", "providers", "json", false],
+      ["revokedAt", "revoked_at", "time", false],
+      ["prefix", "credential_prefix", "text", false],
+      ["lastSeenAt", "last_seen_at", "time", false],
+      ["externalId", "external_id", "text", false],
+      ["claimCodeHash", "hashed_claim_code", "text", false],
+      ["claimCodeExpiresAt", "claim_code_expires_at", "time", false],
+      ["createdFromIp", "created_from_ip", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "claimedByEmail": ["claimed_by_user_id", "users", "email"],
+      "trialExpiresAt": ["organization_id", "organizations", "trial_expires_at"]
+    },
+    "soft": false,
+    "table": "agent_auth_registrations",
+    "updated": false
+  },
+  "agent_settings": {
+    "columns": [
+      ["accountId", "account_id", "text", true],
+      ["pluginId", "plugin_id", "text", true],
+      ["resourceTypeId", "resource_type_id", "text", true],
+      ["tool", "tool", "text", true],
+      ["surface", "surface", "text", true],
+      ["fields", "fields_json", "json", true],
+      ["serviceAccountIds", "service_account_ids", "json", true],
+      ["t3Access", "t3_access", "text", true],
+      ["t3Policy", "t3_policy", "json", false]
+    ],
+    "created": false,
+    "id": "id",
+    "soft": false,
+    "table": "agent_settings",
+    "updated": true
+  },
+  "ai_attribution_dimensions": {
+    "columns": [
+      ["key", "key", "text", true],
+      ["label", "label", "text", true],
+      ["metadataKeys", "metadata_keys", "json", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "ai_attribution_dimensions",
+    "updated": true
+  },
+  "alert_deliveries": {
+    "columns": [
+      ["state", "state", "text", true],
+      ["deliverAfter", "deliver_after", "iso", false],
+      ["escalateAt", "escalate_at", "iso", false],
+      ["acknowledgedAt", "acknowledged_at", "iso", false],
+      ["acknowledgedByUserId", "acknowledged_by_user_id", "text", false],
+      ["acknowledgedVia", "acknowledged_via", "text", false],
+      ["ruleId", "rule_id", "text", false],
+      ["ruleName", "rule_name", "text", false],
+      ["trigger", "trigger", "text", true],
+      ["severity", "severity", "text", true],
+      ["payload", "payload", "json", true],
+      ["destinations", "destinations", "json", false],
+      ["escalation", "escalation", "json", false],
+      ["attemptCount", "attempt_count", "number", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "alert_deliveries",
+    "updated": true
+  },
+  "alert_email_settings": {
+    "columns": [
+      ["externalPolicy", "external_policy", "text", true],
+      ["allowedDomains", "allowed_domains", "json", true]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_alert_email_settings",
+    "updated": true
+  },
+  "alert_email_suppressions": {
+    "columns": [["email", "email", "text", true]],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "alert_email_suppressions",
+    "updated": false
+  },
+  "alert_rules": {
+    "columns": [
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["name", "name", "text", true],
+      ["enabled", "enabled", "bool", true],
+      ["position", "position", "number", true],
+      ["conditions", "conditions", "json", true],
+      ["destinations", "destinations", "json", true],
+      ["continueOnMatch", "continue_on_match", "bool", true],
+      ["quietHours", "quiet_hours", "json", false],
+      ["escalation", "escalation", "json", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "alert_rules",
+    "updated": true
+  },
+  "backup_policies": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["resourceTypeIds", "resource_type_ids", "text", true],
+      ["tagKey", "tag_key", "text", false],
+      ["tagValue", "tag_value", "text", false],
+      ["maxRpoHours", "max_rpo_hours", "number", false],
+      ["minRetentionDays", "min_retention_days", "number", false],
+      ["enabled", "enabled", "bool", true],
+      ["createdBy", "created_by", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "backup_policies",
+    "updated": true
+  },
+  "budget_events": {
+    "columns": [
+      ["note", "note", "text", false],
+      ["budgetId", "budget_id", "text", true],
+      ["month", "month", "text", true],
+      ["thresholdType", "threshold_type", "text", true],
+      ["thresholdPercent", "threshold_percent", "number", true],
+      ["actualAmountCents", "actual_amount_cents", "number", true],
+      ["forecastAmountCents", "forecast_amount_cents", "number", false],
+      ["triggeredAt", "triggered_at", "iso", false],
+      ["notifiedAt", "notified_at", "iso", false],
+      ["periodStart", "period_start", "text", false],
+      ["periodEnd", "period_end", "text", false],
+      ["actualUsage", "actual_usage", "number", false],
+      ["forecastUsage", "forecast_usage", "number", false],
+      ["notedAt", "noted_at", "iso", false],
+      ["notedByUserId", "noted_by_user_id", "text", false],
+      ["annotationId", "annotation_id", "text", false],
+      ["slackMessages", "slack_messages", "json", false],
+      ["msTeamsWebhookIds", "ms_teams_webhook_ids", "json", false]
+    ],
+    "created": false,
+    "id": "id",
+    "soft": false,
+    "table": "budget_alert_events",
+    "updated": false
+  },
+  "budgets": {
+    "columns": [
+      ["parentBudgetId", "parent_budget_id", "text", false],
+      ["deletedAt", "deleted_at", "iso", false],
+      ["name", "name", "text", true],
+      ["amountCents", "amount_cents", "number", true],
+      ["currency", "currency", "text", false],
+      ["filters", "filters", "json", false],
+      ["thresholds", "thresholds", "json", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["costBasis", "cost_basis", "text", false],
+      ["savedFilterId", "saved_filter_id", "text", false],
+      ["scenarioModelId", "scenario_model_id", "text", false],
+      ["useAdjustedSpend", "use_adjusted_spend", "bool", false],
+      ["visibilityUserId", "visibility_user_id", "text", false],
+      ["measure", "measure", "text", false],
+      ["usageUnit", "usage_unit", "text", false],
+      ["usageAmount", "usage_amount", "number", false],
+      ["period", "period", "json", false],
+      ["emailRecipients", "email_recipients", "json", false]
+    ],
+    "created": true,
+    "id": "id",
+    "order": "t.created_at",
+    "soft": true,
+    "table": "budgets",
+    "updated": true
+  },
+  "business_metric_forecast_values": {
+    "columns": [
+      ["metricId", "metric_id", "text", true],
+      ["day", "day", "date", true],
+      ["value", "value", "number", true],
+      ["updatedByUserId", "updated_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "business_metric_forecast_values",
+    "updated": true
+  },
+  "business_metric_values": {
+    "columns": [
+      ["metricId", "metric_id", "text", true],
+      ["day", "day", "date", true],
+      ["value", "value", "number", true],
+      ["label", "label", "text", true],
+      ["labels", "labels", "json", true],
+      ["source", "source", "text", true],
+      ["updatedByUserId", "updated_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "business_metric_values",
+    "updated": true
+  },
+  "business_metrics": {
+    "columns": [
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["key", "key", "text", true],
+      ["name", "name", "text", true],
+      ["unit", "unit", "text", true],
+      ["description", "description", "text", false],
+      ["kind", "kind", "text", false],
+      ["currency", "currency", "text", false],
+      ["costScope", "cost_scope", "json", false],
+      ["savedFilterId", "saved_filter_id", "text", false],
+      ["labelMappings", "label_mappings", "json", false],
+      ["thresholds", "thresholds", "json", false]
+    ],
+    "created": true,
+    "id": "id",
+    "order": "t.key",
+    "soft": true,
+    "table": "business_metrics",
+    "updated": true
+  },
+  "change_freezes": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["reason", "reason", "text", false],
+      ["startsAt", "starts_at", "iso", true],
+      ["endsAt", "ends_at", "iso", false],
+      ["active", "active", "bool", true],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["endedByUserId", "ended_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "change_freezes",
+    "updated": true
+  },
+  "chat_conversations": {
+    "columns": [
+      ["userId", "user_id", "text", false],
+      ["costCanvasId", "cost_canvas_id", "text", false],
+      ["title", "title", "text", true],
+      ["model", "model", "text", true],
+      ["systemPrompt", "system_prompt", "text", false],
+      ["archivedAt", "archived_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "chat_conversations",
+    "updated": true
+  },
+  "chat_messages": {
+    "columns": [
+      ["conversationId", "conversation_id", "text", true],
+      ["role", "role", "text", true],
+      ["content", "content", "json", true],
+      ["inputTokens", "input_tokens", "number", false],
+      ["outputTokens", "output_tokens", "number", false],
+      ["cacheReadTokens", "cache_read_tokens", "number", false],
+      ["cacheWriteTokens", "cache_write_tokens", "number", false],
+      ["stopReason", "stop_reason", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "scope": {
+      "column": "conversation_id",
+      "table": "chat_conversations"
+    },
+    "soft": false,
+    "table": "chat_messages",
+    "updated": false
+  },
+  "chat_pending_actions": {
+    "columns": [
+      ["status", "status", "text", true],
+      ["result", "result", "text", false],
+      ["isError", "is_error", "bool", true],
+      ["resolvedAt", "resolved_at", "iso", false],
+      ["conversationId", "conversation_id", "text", true],
+      ["messageId", "message_id", "text", true],
+      ["toolUseId", "tool_use_id", "text", true],
+      ["toolName", "tool_name", "text", true],
+      ["toolInput", "tool_input", "json", true],
+      ["summary", "summary", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "scope": {
+      "column": "conversation_id",
+      "table": "chat_conversations"
+    },
+    "soft": false,
+    "table": "chat_pending_actions",
+    "updated": false
+  },
+  "chat_pending_secret_requests": {
+    "columns": [
+      ["secretId", "secret_id", "text", false],
+      ["status", "status", "text", true],
+      ["resolvedAt", "resolved_at", "iso", false],
+      ["conversationId", "conversation_id", "text", true],
+      ["messageId", "message_id", "text", true],
+      ["toolUseId", "tool_use_id", "text", true],
+      ["name", "name", "text", true],
+      ["title", "title", "text", false],
+      ["description", "description", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "scope": {
+      "column": "conversation_id",
+      "table": "chat_conversations"
+    },
+    "soft": false,
+    "table": "chat_pending_secret_requests",
+    "updated": true
+  },
+  "ci_schedules": {
+    "columns": [
+      ["installationId", "installation_id", "number", true],
+      ["repoFullName", "repo_full_name", "text", true],
+      ["defaultBranch", "default_branch", "text", true],
+      ["sha", "sha", "text", false],
+      ["pipelines", "pipelines", "json", false],
+      ["error", "error", "text", false],
+      ["refreshAfter", "refresh_after", "iso", false],
+      ["refreshedAt", "refreshed_at", "iso", false],
+      ["readOkAt", "read_ok_at", "iso", false],
+      ["firedThrough", "fired_through", "iso", false],
+      ["manual", "manual", "json", false],
+      ["gitRepositoryId", "git_repository_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "ci_schedules",
+    "updated": false
+  },
+  "commitment_reports": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["config", "config", "json", true],
+      ["folderId", "folder_id", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "order": "t.name",
+    "soft": true,
+    "table": "commitment_reports",
+    "updated": true
+  },
+  "commitments": {
+    "columns": [
+      ["accountId", "account_id", "text", true],
+      ["pluginId", "plugin_id", "text", true],
+      ["commitmentId", "commitment_id", "text", true],
+      ["kind", "kind", "text", true],
+      ["description", "description", "text", true],
+      ["scope", "scope", "text", false],
+      ["region", "region", "text", false],
+      ["startDate", "start_date", "iso", false],
+      ["endDate", "end_date", "iso", false],
+      ["termDays", "term_days", "number", false],
+      ["paymentOption", "payment_option", "text", false],
+      ["currency", "currency", "text", false],
+      ["upfrontAmount", "upfront_amount", "number", false],
+      ["recurringAmount", "recurring_amount", "number", false],
+      ["recurringPeriod", "recurring_period", "text", false],
+      ["hourlyCommitmentAmount", "hourly_commitment_amount", "number", false],
+      ["unitCommitments", "unit_commitments", "json", false],
+      ["state", "state", "text", true],
+      ["providerUtilization", "provider_utilization", "json", false],
+      ["lastSeenAt", "last_seen_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "account_commitments",
+    "updated": true
+  },
+  "cost_alert_events": {
+    "columns": [
+      ["alertId", "alert_id", "text", true],
+      ["periodKey", "period_key", "text", true],
+      ["windowFrom", "window_from", "text", true],
+      ["windowTo", "window_to", "text", true],
+      ["previousFrom", "previous_from", "text", true],
+      ["previousTo", "previous_to", "text", true],
+      ["groupKey", "group_key", "text", false],
+      ["currency", "currency", "text", true],
+      ["previousAmountCents", "previous_amount_cents", "number", true],
+      ["currentAmountCents", "current_amount_cents", "number", true],
+      ["changePercent", "change_percent", "number", false],
+      ["direction", "direction", "text", true],
+      ["firedAt", "fired_at", "iso", false],
+      ["notifiedAt", "notified_at", "iso", false]
+    ],
+    "created": false,
+    "id": "id",
+    "soft": false,
+    "table": "cost_alert_events",
+    "updated": false
+  },
+  "cost_alerts": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["filters", "filters", "json", true],
+      ["groupBy", "group_by", "text", false],
+      ["groupByTagKey", "group_by_tag_key", "text", false],
+      ["cadence", "cadence", "text", true],
+      ["thresholdPercent", "threshold_percent", "number", false],
+      ["thresholdAmountCents", "threshold_amount_cents", "number", false],
+      ["direction", "direction", "text", true],
+      ["enabled", "enabled", "bool", true],
+      ["lastEvaluatedAt", "last_evaluated_at", "iso", false],
+      ["emailRecipients", "email_recipients", "json", true],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["visibilityUserId", "visibility_user_id", "text", false]
+    ],
+    "created": true,
+    "derived": ["deleted", "lastFiredAt"],
+    "id": "id",
+    "order": "t.created_at",
+    "soft": true,
+    "table": "cost_alerts",
+    "updated": true
+  },
+  "cost_allocation_rules": {
+    "columns": [
+      ["costCentreId", "cost_centre_id", "text", true],
+      ["priority", "priority", "number", true],
+      ["match", "match", "json", true]
+    ],
+    "created": true,
+    "id": "id",
+    "order": "t.priority, t.created_at",
+    "soft": false,
+    "table": "cost_allocation_rules",
+    "updated": true
+  },
+  "cost_annotations": {
+    "columns": [
+      ["text", "text", "text", true],
+      ["startDate", "start_date", "date", true],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["endDate", "end_date", "date", false],
+      ["costReportId", "cost_report_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "costAnomalyId": ["id", "cost_anomalies", "id", "annotation_id"],
+      "budgetEventId": ["id", "budget_alert_events", "id", "annotation_id"],
+      "budgetId": ["id", "budget_alert_events", "budget_id", "annotation_id"]
+    },
+    "order": "t.start_date DESC, t.id",
+    "soft": false,
+    "table": "cost_annotations",
+    "updated": true
+  },
+  "cost_anomalies": {
+    "columns": [
+      ["day", "day", "text", true],
+      ["kind", "kind", "text", true],
+      ["dimension", "dimension", "text", true],
+      ["dimensionKey", "dimension_key", "text", true],
+      ["currency", "currency", "text", true],
+      ["actualCents", "actual_amount_cents", "number", true],
+      ["baselineCents", "baseline_amount_cents", "number", true],
+      ["thresholdCents", "threshold_amount_cents", "number", true],
+      ["detectedAt", "detected_at", "iso", true],
+      ["notifiedAt", "notified_at", "iso", false],
+      ["hints", "hints", "json", false],
+      ["contributors", "contributors", "json", false],
+      ["suppressionId", "suppressed_by_id", "text", false],
+      ["contributorsComputedAt", "contributors_computed_at", "iso", false]
+    ],
+    "created": false,
+    "group": {
+      "acknowledgement": [
+        ["explanation", "explanation", "text", false],
+        ["acknowledgedAt", "acknowledged_at", "iso", false],
+        ["acknowledgedByUserId", "acknowledged_by_user_id", "text", false],
+        ["annotationId", "annotation_id", "text", false]
+      ],
+      "feedback": [
+        ["verdict", "feedback_verdict", "text", false],
+        ["reason", "feedback_reason", "text", false],
+        ["note", "feedback_note", "text", false],
+        ["at", "feedback_at", "iso", false],
+        ["byUserId", "feedback_by_user_id", "text", false],
+        ["suppressionId", "feedback_suppression_id", "text", false]
+      ]
+    },
+    "id": "id",
+    "soft": false,
+    "table": "cost_anomalies",
+    "updated": false
+  },
+  "cost_anomaly_settings": {
+    "columns": [
+      ["sigmas", "sigmas", "number", true],
+      ["minDeltaCents", "min_delta_cents", "number", true],
+      ["newSourceMinCents", "new_source_min_cents", "number", true],
+      ["smsAlerts", "sms_alerts", "text", true],
+      ["feedbackTuning", "feedback_tuning", "bool", true],
+      ["emailRecipients", "email_recipients", "json", true],
+      ["smsLastPagedAt", "sms_last_paged_at", "iso", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_cost_anomaly_settings",
+    "updated": true
+  },
+  "cost_anomaly_suppressions": {
+    "columns": [
+      ["scope", "scope", "text", true],
+      ["scopeKey", "scope_key", "text", true],
+      ["tagKey", "tag_key", "text", false],
+      ["recurrence", "recurrence", "text", true],
+      ["anchorDay", "anchor_day", "text", true],
+      ["startsOn", "starts_on", "text", true],
+      ["expiresOn", "expires_on", "text", true],
+      ["reason", "reason", "text", false],
+      ["note", "note", "text", false],
+      ["sourceAnomalyId", "source_anomaly_id", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "derived": ["scopeLabel"],
+    "id": "id",
+    "join": {
+      "createdByName": ["created_by_user_id", "users", "name"]
+    },
+    "order": "t.expires_on, t.created_at",
+    "soft": false,
+    "table": "cost_anomaly_suppressions",
+    "updated": true
+  },
+  "cost_canvas_notifications": {
+    "columns": [
+      ["costCanvasId", "cost_canvas_id", "text", false],
+      ["cadence", "cadence", "text", true],
+      ["sendDay", "send_day", "number", true],
+      ["sendDayOfMonth", "send_day_of_month", "number", true],
+      ["hour", "hour", "number", true],
+      ["timezone", "timezone", "text", true],
+      ["slackChannelIds", "slack_channel_ids", "json", true],
+      ["teamsWebhookIds", "teams_webhook_ids", "json", true],
+      ["emailRecipients", "email_recipients", "json", true],
+      ["enabled", "enabled", "bool", true],
+      ["attachPdf", "attach_pdf", "bool", true],
+      ["nextSendAt", "next_send_at", "iso", false],
+      ["lastSentAt", "last_sent_at", "iso", false],
+      ["lastStatus", "last_status", "text", false],
+      ["lastError", "last_error", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["costReportId", "cost_report_id", "text", false],
+      ["attemptCount", "attempt_count", "number", false],
+      ["lastAttemptAt", "last_attempt_at", "iso", false],
+      ["visibilityUserId", "visibility_user_id", "text", false],
+      ["dashboardId", "dashboard_id", "text", false],
+      ["complianceFrameworkId", "compliance_framework_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "needs": "cost_canvas_id",
+    "order": "t.created_at, t.id",
+    "soft": false,
+    "table": "report_notifications",
+    "updated": true
+  },
+  "cost_canvases": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["spec", "spec", "json", true],
+      ["prompt", "prompt", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "derived": ["deleted"],
+    "id": "id",
+    "order": "t.name",
+    "soft": true,
+    "table": "cost_canvases",
+    "updated": true
+  },
+  "cost_centres": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["parentId", "parent_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "order": "t.name",
+    "soft": false,
+    "table": "cost_centres",
+    "updated": true
+  },
+  "cost_efficiency_settings": {
+    "columns": [
+      ["commitmentExpiryEnabled", "commitment_expiry_enabled", "bool", true],
+      ["commitmentExpiryHorizonDays", "commitment_expiry_horizon_days", "json", true],
+      ["commitmentExpiryAlertOnExpired", "commitment_expiry_alert_on_expired", "bool", true],
+      ["commitmentIdleEnabled", "commitment_idle_enabled", "bool", true],
+      ["commitmentIdleThresholdPercent", "commitment_idle_threshold_percent", "number", true],
+      ["commitmentIdleWindowDays", "commitment_idle_window_days", "number", true],
+      ["commitmentIdleMinMeasuredDays", "commitment_idle_min_measured_days", "number", true],
+      ["commitmentIdleMinWasteCents", "commitment_idle_min_waste_cents", "number", true],
+      ["unitCostRegressionEnabled", "unit_cost_regression_enabled", "bool", true],
+      ["unitCostThresholdPercent", "unit_cost_threshold_percent", "number", true],
+      ["unitCostWindowDays", "unit_cost_window_days", "number", true],
+      ["unitCostMinReportedDays", "unit_cost_min_reported_days", "number", true],
+      ["unitCostMinSpendCents", "unit_cost_min_spend_cents", "number", true],
+      ["emailRecipients", "email_recipients", "json", true]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_cost_efficiency_settings",
+    "updated": true
+  },
+  "cost_exports": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["format", "format", "text", true],
+      ["schema", "output_schema", "text", true],
+      ["query", "query", "json", true],
+      ["cadence", "cadence", "text", true],
+      ["hour", "hour", "number", true],
+      ["timezone", "timezone", "text", true],
+      ["restatementDays", "restatement_days", "number", true],
+      ["enabled", "enabled", "bool", true],
+      ["destination", "destination", "json", true],
+      ["credentialHint", "credential_hint", "text", false],
+      ["credCiphertext", "encrypted_credentials", "text", false],
+      ["credIv", "credentials_iv", "text", false],
+      ["lastRunAt", "last_run_at", "iso", false],
+      ["lastStatus", "last_status", "text", true],
+      ["lastError", "last_error", "text", false],
+      ["nextRunAt", "next_run_at", "iso", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["lastObjectCount", "last_object_count", "number", false],
+      ["lastRowCount", "last_row_count", "number", false],
+      ["destinationKind", "destination_kind", "text", true]
+    ],
+    "created": true,
+    "derived": ["deleted", "hasCredentials"],
+    "id": "id",
+    "order": "t.created_at",
+    "soft": true,
+    "table": "cost_exports",
+    "updated": true
+  },
+  "cost_forecasts": {
+    "columns": [
+      ["isDefault", "is_default", "bool", true],
+      ["reportId", "cost_report_id", "text", true],
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["scenarioModelIds", "scenario_model_ids", "json", true],
+      ["driverMetricId", "driver_metric_id", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["position", "position", "number", false]
+    ],
+    "created": true,
+    "id": "id",
+    "order": "t.position, t.created_at",
+    "soft": false,
+    "table": "cost_report_forecasts",
+    "updated": true
+  },
+  "cost_report_anomaly_alerts": {
+    "columns": [
+      ["enabled", "enabled", "bool", true],
+      ["sigmas", "sigmas", "number", true],
+      ["minDeltaCents", "min_delta_cents", "number", true],
+      ["destinations", "destinations", "json", true],
+      ["lastEvaluatedAt", "last_evaluated_at", "iso", false],
+      ["lastError", "last_error", "text", false],
+      ["visibilityUserId", "visibility_user_id", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["reportId", "cost_report_id", "text", true]
+    ],
+    "created": true,
+    "derived": ["recent"],
+    "id": "cost_report_id",
+    "join": {
+      "reportName": ["cost_report_id", "cost_reports", "name"]
+    },
+    "ownId": true,
+    "soft": false,
+    "table": "cost_report_anomaly_alerts",
+    "updated": true
+  },
+  "cost_report_folders": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["parentFolderId", "parent_folder_id", "text", false]
+    ],
+    "created": true,
+    "derived": ["createdByUserId"],
+    "id": "id",
+    "order": "t.name",
+    "soft": false,
+    "table": "cost_report_folders",
+    "updated": true
+  },
+  "cost_report_notifications": {
+    "columns": [
+      ["enabled", "enabled", "bool", true],
+      ["costReportId", "cost_report_id", "text", false],
+      ["cadence", "cadence", "text", true],
+      ["sendDay", "send_day", "number", true],
+      ["sendDayOfMonth", "send_day_of_month", "number", true],
+      ["hour", "hour", "number", true],
+      ["timezone", "timezone", "text", true],
+      ["slackChannelIds", "slack_channel_ids", "json", true],
+      ["teamsWebhookIds", "teams_webhook_ids", "json", true],
+      ["emailRecipients", "email_recipients", "json", true],
+      ["nextSendAt", "next_send_at", "iso", false],
+      ["lastSentAt", "last_sent_at", "iso", false],
+      ["lastStatus", "last_status", "text", false],
+      ["lastError", "last_error", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["attemptCount", "attempt_count", "number", false],
+      ["lastAttemptAt", "last_attempt_at", "iso", false],
+      ["visibilityUserId", "visibility_user_id", "text", false],
+      ["dashboardId", "dashboard_id", "text", false],
+      ["attachPdf", "attach_pdf", "bool", false],
+      ["costCanvasId", "cost_canvas_id", "text", false],
+      ["complianceFrameworkId", "compliance_framework_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "needs": "cost_report_id",
+    "order": "t.created_at, t.id",
+    "soft": false,
+    "table": "report_notifications",
+    "updated": true
+  },
+  "cost_reports": {
+    "columns": [
+      ["folderId", "folder_id", "text", false],
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["config", "config", "json", true],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "derived": ["deleted"],
+    "id": "id",
+    "order": "t.name",
+    "soft": true,
+    "table": "cost_reports",
+    "updated": true
+  },
+  "cost_scenarios": {
+    "columns": [
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["currency", "currency", "text", true],
+      ["adjustments", "adjustments", "json", true]
+    ],
+    "created": true,
+    "id": "id",
+    "order": "t.name",
+    "soft": true,
+    "table": "cost_scenario_models",
+    "updated": true
+  },
+  "cost_visibility_scope": {
+    "columns": [
+      ["principalKind", "principal_kind", "text", true],
+      ["principalId", "principal_id", "text", true],
+      ["costCentreIds", "cost_centre_ids", "json", true],
+      ["accountIds", "account_ids", "json", true],
+      ["savedFilterId", "saved_filter_id", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "cost_visibility_scopes",
+    "updated": true
+  },
+  "crypto_code_settings": {
+    "columns": [["prCheckEnabled", "pr_check_enabled", "bool", true]],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "code_crypto_settings",
+    "updated": true
+  },
+  "crypto_dismissals": {
+    "columns": [
+      ["assetKey", "asset_key", "text", true],
+      ["dismissedAt", "dismissed_at", "iso", true],
+      ["dismissedByUserId", "dismissed_by", "text", false],
+      ["reason", "reason", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "dismissedBy": ["dismissed_by", "users", "name"]
+    },
+    "soft": false,
+    "table": "crypto_dismissals",
+    "updated": false
+  },
+  "crypto_endpoint_probes": {
+    "columns": [
+      ["endpointId", "endpoint_id", "text", true],
+      ["checkedAt", "checked_at", "iso", true],
+      ["tlsVersion", "tls_version", "text", false],
+      ["negotiatedGroup", "negotiated_group", "text", false],
+      ["hybridSupported", "hybrid_supported", "text", false],
+      ["pqOnlySupported", "pq_only_supported", "bool", false],
+      ["errorClass", "error_class", "text", false]
+    ],
+    "created": false,
+    "group": {
+      "certificate": [
+        ["algorithm", "certificate_algorithm", "text", false],
+        ["keySize", "certificate_key_size", "number", false],
+        ["curve", "certificate_curve", "text", false]
+      ],
+      "ssh": [
+        ["banner", "ssh_banner", "text", false],
+        ["kexAlgorithms", "ssh_kex_algorithms", "json", false],
+        ["hostKeyAlgorithms", "ssh_host_key_algorithms", "json", false]
+      ]
+    },
+    "id": "id",
+    "soft": false,
+    "table": "crypto_endpoint_probes",
+    "updated": false
+  },
+  "crypto_endpoints": {
+    "columns": [
+      ["origin", "origin", "text", true],
+      ["enabled", "enabled", "bool", true],
+      ["host", "host", "text", true],
+      ["port", "port", "number", true],
+      ["protocol", "protocol", "text", true],
+      ["createdByUserId", "created_by", "text", false],
+      ["lastProbeStartedAt", "last_probe_started_at", "time", false]
+    ],
+    "created": true,
+    "group": {
+      "resource": [
+        ["pluginId", "resource_plugin_id", "text", false],
+        ["accountId", "resource_account_id", "text", false],
+        ["resourceTypeId", "resource_type_id", "text", false],
+        ["resourceId", "resource_id", "text", false],
+        ["field", "resource_field", "text", false],
+        ["name", "resource_name", "text", false],
+        ["count", "resource_count", "number", true]
+      ]
+    },
+    "id": "id",
+    "join": {
+      "createdBy": ["created_by", "users", "name"]
+    },
+    "soft": false,
+    "table": "crypto_endpoints",
+    "updated": true
+  },
+  "crypto_settings": {
+    "columns": [
+      ["probingEnabled", "probing_enabled", "bool", true],
+      ["defaultNewClassicalSeverity", "default_new_classical_severity", "text", true],
+      ["discoveredOmitted", "discovered_omitted", "number", true],
+      ["lastDiscoveryAt", "last_discovery_at", "iso", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "crypto_settings",
+    "updated": true
+  },
+  "currency_rates": {
+    "columns": [
+      ["fromCurrency", "from_currency", "text", true],
+      ["toCurrency", "to_currency", "text", true],
+      ["rate", "rate", "text", true],
+      ["effectiveFrom", "effective_from", "date", true],
+      ["effectiveTo", "effective_to", "date", false],
+      ["createdBy", "created_by", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "org_exchange_rates",
+    "updated": true
+  },
+  "custom_cost_sources": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["defaultCurrency", "default_currency", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "derived": ["pluginId"],
+    "id": "id",
+    "order": "t.name",
+    "soft": false,
+    "table": "custom_cost_sources",
+    "updated": true
+  },
+  "custom_cost_uploads": {
+    "columns": [
+      ["sourceId", "source_id", "text", true],
+      ["fileName", "file_name", "text", false],
+      ["format", "format", "text", true],
+      ["mode", "mode", "text", true],
+      ["status", "status", "text", true],
+      ["fromDate", "from_date", "date", true],
+      ["toDate", "to_date", "date", true],
+      ["rowCount", "row_count", "number", true],
+      ["totals", "totals", "json", true],
+      ["uploadedByUserId", "uploaded_by_user_id", "text", false],
+      ["via", "via", "text", true],
+      ["completedAt", "completed_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "custom_cost_uploads",
+    "updated": false
+  },
+  "custom_graphs": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["source", "source", "text", true],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["sourceAuthorUserId", "source_author_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": true,
+    "table": "custom_graphs",
+    "updated": true
+  },
+  "dashboard_notifications": {
+    "columns": [
+      ["dashboardId", "dashboard_id", "text", false],
+      ["nextSendAt", "next_send_at", "iso", false],
+      ["lastSentAt", "last_sent_at", "iso", false],
+      ["lastStatus", "last_status", "text", false],
+      ["lastError", "last_error", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["costReportId", "cost_report_id", "text", false],
+      ["cadence", "cadence", "text", false],
+      ["sendDay", "send_day", "number", false],
+      ["sendDayOfMonth", "send_day_of_month", "number", false],
+      ["hour", "hour", "number", false],
+      ["timezone", "timezone", "text", false],
+      ["slackChannelIds", "slack_channel_ids", "json", false],
+      ["teamsWebhookIds", "teams_webhook_ids", "json", false],
+      ["emailRecipients", "email_recipients", "json", false],
+      ["enabled", "enabled", "bool", false],
+      ["attemptCount", "attempt_count", "number", false],
+      ["lastAttemptAt", "last_attempt_at", "iso", false],
+      ["visibilityUserId", "visibility_user_id", "text", false],
+      ["attachPdf", "attach_pdf", "bool", false],
+      ["costCanvasId", "cost_canvas_id", "text", false],
+      ["complianceFrameworkId", "compliance_framework_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "needs": "dashboard_id",
+    "order": "t.created_at, t.id",
+    "soft": false,
+    "table": "report_notifications",
+    "updated": true
+  },
+  "dashboard_pins": {
+    "columns": [
+      ["dashboardId", "dashboard_id", "text", true],
+      ["resourceId", "resource_id", "text", true],
+      ["gridX", "grid_x", "number", true],
+      ["gridY", "grid_y", "number", true],
+      ["gridW", "grid_w", "number", true],
+      ["gridH", "grid_h", "number", true],
+      ["syncVersion", "sync_version", "number", true]
+    ],
+    "created": true,
+    "id": "id",
+    "scope": {
+      "column": "dashboard_id",
+      "table": "dashboards"
+    },
+    "soft": true,
+    "table": "dashboard_pins",
+    "updated": false
+  },
+  "dashboard_widgets": {
+    "columns": [
+      ["dashboardId", "dashboard_id", "text", true],
+      ["kind", "kind", "text", true],
+      ["title", "title", "text", true],
+      ["config", "config", "json", true],
+      ["gridX", "grid_x", "number", true],
+      ["gridY", "grid_y", "number", true],
+      ["gridW", "grid_w", "number", true],
+      ["gridH", "grid_h", "number", true],
+      ["syncVersion", "sync_version", "number", true]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": true,
+    "table": "dashboard_widgets",
+    "updated": true
+  },
+  "dashboard_workflow_pins": {
+    "columns": [
+      ["gridX", "grid_x", "number", true],
+      ["dashboardId", "dashboard_id", "text", true],
+      ["workflowId", "workflow_id", "text", true],
+      ["syncVersion", "sync_version", "number", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "name": ["workflow_id", "workflows", "name"]
+    },
+    "soft": true,
+    "table": "dashboard_workflow_pins",
+    "updated": false
+  },
+  "dashboards": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["isDefault", "is_default", "bool", true],
+      ["deletedAt", "deleted_at", "iso", false],
+      ["syncVersion", "sync_version", "number", true]
+    ],
+    "created": true,
+    "derived": ["createdByUserId"],
+    "id": "id",
+    "soft": false,
+    "table": "dashboards",
+    "updated": true
+  },
+  "digest_email_recipients": {
+    "columns": [
+      ["email", "email", "text", true],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "digest_email_recipients",
+    "updated": false
+  },
+  "digest_settings": {
+    "columns": [
+      ["enabled", "enabled", "bool", true],
+      ["lastSentWeekStart", "last_sent_week_start", "text", false],
+      ["lastSentAt", "last_sent_at", "iso", false],
+      ["timezone", "timezone", "text", true],
+      ["sendDay", "send_day", "number", true],
+      ["sendHour", "send_hour", "number", true],
+      ["narrativeEnabled", "narrative_enabled", "bool", true],
+      ["attemptCount", "attempt_count", "number", true],
+      ["lastAttemptAt", "last_attempt_at", "iso", false],
+      ["lastStatus", "last_status", "text", false],
+      ["lastError", "last_error", "text", false],
+      ["nextAttemptAt", "next_attempt_at", "iso", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_digest_settings",
+    "updated": true
+  },
+  "dora_settings": {
+    "columns": [
+      ["failureWindowHours", "failure_window_hours", "number", true],
+      ["productionEnvironments", "production_environments", "json", true],
+      ["pipelinePatterns", "pipeline_patterns", "json", true],
+      ["countFailedDeploys", "count_failed_deploys", "bool", true],
+      ["includeResourceChanges", "include_resource_changes", "bool", true],
+      ["digestEnabled", "digest_enabled", "bool", true],
+      ["updatedByUserId", "updated_by_user_id", "text", false]
+    ],
+    "created": false,
+    "id": "",
+    "soft": false,
+    "table": "org_dora_settings",
+    "updated": true
+  },
+  "environment_instances": {
+    "columns": [
+      ["status", "status", "text", true],
+      ["completedAt", "completed_at", "iso", false],
+      ["templateId", "template_id", "text", false],
+      ["templateName", "template_name", "text", true],
+      ["name", "name", "text", true],
+      ["namePrefix", "name_prefix", "text", true],
+      ["parameters", "parameters", "json", true],
+      ["expiresAt", "expires_at", "iso", true],
+      ["error", "error", "text", false],
+      ["note", "note", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "lists": {
+      "members": {
+        "columns": [
+          ["id", "id", "text", true],
+          ["memberKey", "member_key", "text", true],
+          ["pluginId", "plugin_id", "text", true],
+          ["resourceTypeId", "resource_type_id", "text", true],
+          ["accountId", "account_id", "text", true],
+          ["resourceId", "resource_id", "text", false],
+          ["externalId", "external_id", "text", false],
+          ["displayName", "display_name", "text", true],
+          ["status", "status", "text", true],
+          ["error", "error", "text", false],
+          ["leaseId", "lease_id", "text", false],
+          ["nextRepairAt", "next_repair_at", "iso", false],
+          ["repairAttempts", "repair_attempts", "number", true],
+          ["repairError", "repair_error", "text", false],
+          ["position", "position", "number", true],
+          ["createdAt", "created_at", "iso", true],
+          ["updatedAt", "updated_at", "iso", true]
+        ],
+        "order": "position",
+        "org": true,
+        "parent": "instance_id",
+        "position": true,
+        "table": "environment_instance_members"
+      }
+    },
+    "soft": false,
+    "table": "environment_instances",
+    "updated": true
+  },
+  "environment_settings": {
+    "columns": [
+      ["maxTtlHours", "max_ttl_hours", "number", true],
+      ["defaultTtlHours", "default_ttl_hours", "number", true],
+      ["updatedByUserId", "updated_by_user_id", "text", false]
+    ],
+    "created": false,
+    "id": "",
+    "soft": false,
+    "table": "environment_settings",
+    "updated": true
+  },
+  "environment_templates": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["parameters", "parameters", "json", true],
+      ["members", "members", "json", true],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "derived": ["topoOrder"],
+    "id": "id",
+    "soft": false,
+    "table": "environment_templates",
+    "updated": true
+  },
+  "event_deliveries": {
+    "columns": [
+      ["subscriptionId", "subscription_id", "text", true],
+      ["eventId", "event_id", "text", true],
+      ["eventType", "event_type", "text", true],
+      ["state", "state", "text", true],
+      ["attemptCount", "attempt_count", "number", true],
+      ["nextAttemptAt", "next_attempt_at", "iso", false],
+      ["lastAttemptAt", "last_attempt_at", "iso", false],
+      ["deliveredAt", "delivered_at", "iso", false],
+      ["responseStatus", "response_status", "number", false],
+      ["responseExcerpt", "response_excerpt", "text", false],
+      ["error", "error", "text", false],
+      ["test", "is_test", "bool", true],
+      ["redeliveryOf", "redelivery_of", "text", false],
+      ["attempts", "attempts", "json", true],
+      ["payload", "payload", "json", true],
+      ["idempotencyKey", "idempotency_key", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "event_deliveries",
+    "updated": true
+  },
+  "event_subscriptions": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["enabled", "enabled", "bool", true],
+      ["destinationLabel", "destination_label", "text", true],
+      ["eventTypes", "event_types", "list", true],
+      ["minSeverity", "min_severity", "text", false],
+      ["accountIds", "account_ids", "list", true],
+      ["environments", "environments", "list", true],
+      ["encryptedSecret", "encrypted_secret", "text", false],
+      ["secretIv", "secret_iv", "text", false],
+      ["secretHint", "secret_hint", "text", false],
+      ["previousEncryptedSecret", "previous_encrypted_secret", "text", false],
+      ["previousSecretIv", "previous_secret_iv", "text", false],
+      ["previousSecretExpiresAtSec", "previous_secret_expires_at", "time", false],
+      ["disabledReason", "disabled_reason", "text", false],
+      ["disabledAt", "disabled_at", "iso", false],
+      ["consecutiveFailures", "consecutive_failures", "number", true],
+      ["failingSince", "failing_since", "iso", false],
+      ["lastSuccessAt", "last_success_at", "iso", false],
+      ["lastFailureAt", "last_failure_at", "iso", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "derived": ["destinationKind"],
+    "group": {
+      "destination": [
+        ["kind", "destination_kind", "text", true],
+        ["url", "url", "text", false],
+        ["accountId", "publish_account_id", "text", false],
+        ["resourceTypeId", "publish_resource_type_id", "text", false],
+        ["resourceId", "publish_resource_id", "text", false]
+      ]
+    },
+    "id": "id",
+    "soft": false,
+    "table": "event_subscriptions",
+    "updated": true
+  },
+  "expiry_settings": {
+    "columns": [
+      ["enabled", "enabled", "bool", true],
+      ["leadDays", "lead_days", "number", true],
+      ["lastNotifiedAt", "last_notified_at", "iso", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_expiry_settings",
+    "updated": true
+  },
+  "extended_support_settings": {
+    "columns": [
+      ["enabled", "enabled", "bool", true],
+      ["leadDays", "lead_days", "number", true],
+      ["lastNotifiedAt", "last_notified_at", "iso", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_extended_support_settings",
+    "updated": true
+  },
+  "git_namespaces": {
+    "columns": [
+      ["slug", "slug", "text", true],
+      ["slugLower", "slug_lower", "text", true],
+      ["renamedAt", "renamed_at", "iso", false],
+      ["kind", "kind", "text", true],
+      ["defaultVisibility", "default_visibility", "text", true],
+      ["claimedByUserId", "claimed_by_user_id", "text", false],
+      ["userId", "user_id", "text", false],
+      ["displayName", "display_name", "text", false],
+      ["description", "description", "text", false],
+      ["avatarUrl", "avatar_url", "text", false],
+      ["websiteUrl", "website_url", "text", false],
+      ["location", "location", "text", false],
+      ["workspaceOrganizationId", "workspace_organization_id", "text", false],
+      ["storagePriceEnsuredAt", "storage_price_ensured_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "git_namespaces",
+    "updated": true
+  },
+  "github_installations": {
+    "columns": [
+      ["deletedAt", "deleted_at", "iso", false],
+      ["installationId", "installation_id", "number", true],
+      ["accountLogin", "account_login", "text", false],
+      ["accountType", "account_type", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": true,
+    "table": "github_installations",
+    "updated": true
+  },
+  "github_issue_links": {
+    "columns": [
+      ["state", "state", "text", true],
+      ["status", "status", "text", false],
+      ["statusCategory", "status_category", "text", false],
+      ["assignee", "assignee", "text", false],
+      ["issueUpdatedAt", "issue_updated_at", "iso", false],
+      ["statusSyncedAt", "status_synced_at", "iso", false],
+      ["resolvedAt", "resolved_at", "iso", false],
+      ["repo", "repo", "text", true],
+      ["issueNumber", "issue_number", "number", true],
+      ["issueUrl", "issue_url", "text", true],
+      ["sourceKind", "source_kind", "text", true],
+      ["sourceId", "source_id", "text", true],
+      ["fingerprint", "fingerprint", "text", true],
+      ["installationId", "installation_id", "number", true],
+      ["autoFiled", "auto_filed", "bool", true],
+      ["pullRequestNumber", "pull_request_number", "number", false],
+      ["pullRequestUrl", "pull_request_url", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "github_issue_links",
+    "updated": true
+  },
+  "github_issue_settings": {
+    "columns": [
+      ["enabled", "enabled", "bool", true],
+      ["defaultRepo", "default_repo", "json", false],
+      ["labels", "labels", "json", true],
+      ["assignees", "assignees", "json", true],
+      ["routes", "routes", "json", true],
+      ["resolveAction", "resolve_action", "text", true],
+      ["pullRequestsEnabled", "pull_requests_enabled", "bool", true],
+      ["iacSources", "iac_sources", "json", true],
+      ["acknowledgeOnDone", "acknowledge_on_done", "bool", true],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "github_issue_settings",
+    "updated": true
+  },
+  "heartbeat_pings": {
+    "columns": [
+      ["heartbeatId", "heartbeat_id", "text", true],
+      ["kind", "kind", "text", true],
+      ["receivedAt", "received_at", "iso", true],
+      ["receivedAtMs", "received_at", "millis", true],
+      ["durationMs", "duration_ms", "number", false],
+      ["method", "method", "text", true],
+      ["userAgent", "user_agent", "text", false],
+      ["body", "body", "text", false]
+    ],
+    "created": false,
+    "id": "id",
+    "soft": false,
+    "table": "heartbeat_pings",
+    "updated": false
+  },
+  "heartbeats": {
+    "columns": [
+      ["pingWindowStartMs", "ping_window_start", "millis", false],
+      ["pingWindowCount", "ping_window_count", "number", true],
+      ["lastStartAt", "last_start_at", "iso", false],
+      ["lastStartAtMs", "last_start_at", "millis", false],
+      ["lastDurationMs", "last_duration_ms", "number", false],
+      ["lastPingAt", "last_ping_at", "iso", false],
+      ["lastPingAtMs", "last_ping_at", "millis", false],
+      ["lastFailAt", "last_fail_at", "iso", false],
+      ["lastFailAtMs", "last_fail_at", "millis", false],
+      ["nextExpectedAt", "next_expected_at", "iso", false],
+      ["nextExpectedAtMs", "next_expected_at", "millis", false],
+      ["status", "status", "text", true],
+      ["downReason", "down_reason", "text", false],
+      ["deadlineAt", "deadline_at", "iso", false],
+      ["deadlineAtMs", "deadline_at", "millis", false],
+      ["lastStateChangeAt", "last_state_change_at", "iso", false],
+      ["name", "name", "text", true],
+      ["scheduleKind", "schedule_kind", "text", true],
+      ["cronExpression", "cron_expression", "text", false],
+      ["timezone", "timezone", "text", true],
+      ["intervalMinutes", "interval_minutes", "number", false],
+      ["graceMinutes", "grace_minutes", "number", true],
+      ["enabled", "enabled", "bool", true],
+      ["pingToken", "ping_token", "text", true],
+      ["accountId", "account_id", "text", false],
+      ["resourceId", "resource_id", "text", false],
+      ["pluginId", "plugin_id", "text", false],
+      ["resourceTypeId", "resource_type_id", "text", false],
+      ["fieldKey", "field_key", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "heartbeats",
+    "updated": true
+  },
+  "iac_states": {
+    "columns": [
+      ["label", "label", "text", true],
+      ["accountId", "account_id", "text", false],
+      ["format", "format", "text", true],
+      ["formatVersion", "format_version", "text", true],
+      ["terraformVersion", "terraform_version", "text", false],
+      ["serial", "serial", "number", false],
+      ["lineage", "lineage", "text", false],
+      ["resourceCount", "resource_count", "number", true],
+      ["dataSourceCount", "data_source_count", "number", true],
+      ["redactedAttributeCount", "redacted_attribute_count", "number", true],
+      ["parseWarnings", "parse_warnings", "json", true],
+      ["uploadedByUserId", "uploaded_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "accountName": ["account_id", "accounts", "display_name"],
+      "uploadedByName": ["uploaded_by_user_id", "users", "name"]
+    },
+    "lists": {
+      "entries": {
+        "columns": [
+          ["id", "id", "text", true],
+          ["address", "address", "text", true],
+          ["module", "module", "text", false],
+          ["mode", "mode", "text", true],
+          ["terraformType", "terraform_type", "text", true],
+          ["terraformName", "terraform_name", "text", true],
+          ["indexKey", "index_key", "text", false],
+          ["providerName", "provider_name", "text", false],
+          ["identifiers", "identifiers", "json", true],
+          ["attributes", "attributes", "json", true],
+          ["redactedAttributeKeys", "redacted_attribute_keys", "json", true],
+          ["createdAt", "created_at", "iso", true]
+        ],
+        "order": "address",
+        "org": true,
+        "parent": "state_id",
+        "table": "iac_managed_resources"
+      }
+    },
+    "soft": false,
+    "table": "iac_states",
+    "updated": false
+  },
+  "idle_findings": {
+    "columns": [
+      ["accountId", "account_id", "text", true],
+      ["pluginId", "plugin_id", "text", true],
+      ["ruleId", "rule_id", "text", true],
+      ["subjectKey", "subject_key", "text", true],
+      ["resourceId", "resource_id", "text", false],
+      ["resourceTypeId", "resource_type_id", "text", false],
+      ["displayName", "display_name", "text", true],
+      ["subjectLabel", "subject_label", "text", false],
+      ["reason", "reason", "text", true],
+      ["evidence", "evidence", "json", true],
+      ["estimate", "estimate", "json", false],
+      ["fields", "fields", "json", true],
+      ["lookbackDays", "lookback_days", "number", true],
+      ["firstDetectedAt", "first_detected_at", "iso", true],
+      ["evaluatedAt", "evaluated_at", "iso", true]
+    ],
+    "created": false,
+    "id": "id",
+    "soft": false,
+    "table": "account_idle_findings",
+    "updated": false
+  },
+  "idle_findings_settings": {
+    "columns": [
+      ["enabled", "enabled", "bool", true],
+      ["lookbackDays", "lookback_days", "number", true],
+      ["rules", "rules", "json", true],
+      ["updatedByUserId", "updated_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_idle_finding_settings",
+    "updated": true
+  },
+  "incident_notes": {
+    "columns": [
+      ["incidentId", "incident_id", "text", true],
+      ["body", "body", "text", true],
+      ["authorUserId", "author_user_id", "text", false],
+      ["occurredAt", "occurred_at", "iso", true]
+    ],
+    "created": true,
+    "derived": ["authorName"],
+    "id": "id",
+    "join": {
+      "authorName": ["author_user_id", "users", "name"]
+    },
+    "scope": {
+      "column": "incident_id",
+      "table": "incidents"
+    },
+    "soft": false,
+    "table": "incident_notes",
+    "updated": false
+  },
+  "incidents": {
+    "columns": [
+      ["title", "title", "text", true],
+      ["severity", "severity", "text", true],
+      ["status", "status", "text", true],
+      ["summary", "summary", "text", false],
+      ["startedAt", "started_at", "iso", true],
+      ["mitigatedAt", "mitigated_at", "iso", false],
+      ["resolvedAt", "resolved_at", "iso", false],
+      ["declaredByUserId", "declared_by_user_id", "text", false],
+      ["resolvedByUserId", "resolved_by_user_id", "text", false],
+      ["affectedResourceIds", "affected_resource_ids", "json", true],
+      ["affectedAccountIds", "affected_account_ids", "json", true],
+      ["issueUrl", "issue_url", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "declaredByName": ["declared_by_user_id", "users", "name"]
+    },
+    "lists": {
+      "artifacts": {
+        "columns": [
+          ["id", "id", "text", true],
+          ["kind", "kind", "text", true],
+          ["status", "status", "text", true],
+          ["label", "label", "text", false],
+          ["refId", "ref_id", "text", false],
+          ["refSecondary", "ref_secondary", "text", false],
+          ["error", "error", "text", false],
+          ["request", "request_json", "json", false],
+          ["createdAt", "created_at", "iso", true],
+          ["updatedAt", "updated_at", "iso", true]
+        ],
+        "order": "created_at, c.kind",
+        "parent": "incident_id",
+        "table": "incident_artifacts"
+      }
+    },
+    "soft": false,
+    "table": "incidents",
+    "updated": true
+  },
+  "invoices": {
+    "columns": [
+      ["managedAccountId", "managed_account_id", "text", true],
+      ["managedAccountName", "managed_account_name", "text", true],
+      ["number", "number", "text", false],
+      ["status", "status", "text", true],
+      ["periodFrom", "period_from", "date", true],
+      ["periodTo", "period_to", "date", true],
+      ["currency", "currency", "text", true],
+      ["notes", "notes", "text", false],
+      ["issuedAt", "issued_at", "iso", false],
+      ["sentAt", "sent_at", "iso", false],
+      ["voidedAt", "voided_at", "iso", false],
+      ["voidReason", "void_reason", "text", false],
+      ["supersedesInvoiceId", "supersedes_invoice_id", "text", false],
+      ["supersededByInvoiceId", "superseded_by_invoice_id", "text", false],
+      ["approvedByUserId", "approved_by_user_id", "text", false],
+      ["sentByUserId", "sent_by_user_id", "text", false],
+      ["voidedByUserId", "voided_by_user_id", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["totals", "totals", "json", false],
+      ["lines", "lines", "json", false],
+      ["derivation", "derivation", "json", false],
+      ["billing", "billing", "json", false],
+      ["computedAt", "computed_at", "iso", false]
+    ],
+    "created": true,
+    "group": {
+      "delivery": [
+        ["status", "delivery_status", "text", false],
+        ["recipients", "delivery_recipients", "json", false],
+        ["delivered", "delivery_delivered", "number", false],
+        ["attemptedAt", "delivery_attempted_at", "iso", false],
+        ["deliveredAt", "delivered_at", "iso", false],
+        ["attemptCount", "delivery_attempt_count", "number", true],
+        ["error", "delivery_error", "text", false]
+      ]
+    },
+    "id": "id",
+    "soft": false,
+    "table": "managed_invoices",
+    "updated": true
+  },
+  "jira_integrations": {
+    "columns": [
+      ["webhookLastDeliveryAt", "webhook_last_delivery_at", "iso", false],
+      ["siteUrl", "site_url", "text", true],
+      ["accountEmail", "account_email", "text", true],
+      ["encryptedApiToken", "encrypted_api_token", "text", true],
+      ["apiTokenIv", "api_token_iv", "text", true],
+      ["tokenHint", "token_hint", "text", true],
+      ["defaultProjectKey", "default_project_key", "text", false],
+      ["defaultIssueTypeId", "default_issue_type_id", "text", false],
+      ["acknowledgeOnDone", "acknowledge_on_done", "bool", true],
+      ["webhookMode", "webhook_mode", "text", false],
+      ["webhookToken", "webhook_token", "text", false],
+      ["webhookRemoteId", "webhook_remote_id", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["encryptedWebhookSecret", "encrypted_webhook_secret", "text", false],
+      ["webhookSecretIv", "webhook_secret_iv", "text", false]
+    ],
+    "created": true,
+    "derived": ["webhookUrl"],
+    "id": "",
+    "soft": false,
+    "table": "jira_integrations",
+    "updated": true
+  },
+  "jira_issue_links": {
+    "columns": [
+      ["status", "status", "text", false],
+      ["statusCategory", "status_category", "text", false],
+      ["assignee", "assignee", "text", false],
+      ["issueUpdatedAt", "issue_updated_at", "iso", false],
+      ["statusSyncedAt", "status_synced_at", "iso", false],
+      ["sourceKind", "source_kind", "text", true],
+      ["sourceId", "source_id", "text", true],
+      ["issueId", "issue_id", "text", false],
+      ["issueKey", "issue_key", "text", true],
+      ["issueUrl", "issue_url", "text", true],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "jira_issue_links",
+    "updated": false
+  },
+  "jit_access_policies": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["enabled", "enabled", "bool", true],
+      ["accountId", "account_id", "text", true],
+      ["pluginId", "plugin_id", "text", true],
+      ["targets", "targets", "json", true],
+      ["maxDurationMinutes", "max_duration_minutes", "number", true],
+      ["defaultDurationMinutes", "default_duration_minutes", "number", true],
+      ["requestTimeoutMinutes", "request_timeout_minutes", "number", true],
+      ["requesterUserIds", "requester_user_ids", "json", true],
+      ["requesterRoleIds", "requester_role_ids", "json", true],
+      ["approverUserIds", "approver_user_ids", "json", true],
+      ["approverRoleIds", "approver_role_ids", "json", true],
+      ["approverOnCallScheduleIds", "approver_on_call_schedule_ids", "json", true],
+      ["allowSelfApprovalDuringIncident", "allow_self_approval_during_incident", "bool", true],
+      ["requireReason", "require_reason", "bool", true],
+      ["requireTicket", "require_ticket", "bool", true],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "accountName": ["account_id", "accounts", "display_name"]
+    },
+    "soft": false,
+    "table": "jit_access_policies",
+    "updated": true
+  },
+  "jit_access_requests": {
+    "columns": [
+      ["status", "status", "text", true],
+      ["endedAt", "ended_at", "iso", false],
+      ["decidedAt", "decided_at", "iso", false],
+      ["decidedByUserId", "decided_by_user_id", "text", false],
+      ["decidedByName", "decided_by_name", "text", false],
+      ["decisionNote", "decision_note", "text", false],
+      ["selfApproved", "self_approved", "bool", true],
+      ["incidentId", "incident_id", "text", false],
+      ["nextActionAt", "next_action_at", "iso", false],
+      ["endedByName", "ended_by_name", "text", false],
+      ["policyId", "policy_id", "text", false],
+      ["policyName", "policy_name", "text", false],
+      ["accountId", "account_id", "text", true],
+      ["accountName", "account_name", "text", false],
+      ["pluginId", "plugin_id", "text", true],
+      ["scopeId", "scope_id", "text", true],
+      ["scopeName", "scope_name", "text", true],
+      ["roleId", "role_id", "text", true],
+      ["roleName", "role_name", "text", true],
+      ["userId", "user_id", "text", true],
+      ["userName", "user_name", "text", false],
+      ["principalId", "principal_id", "text", true],
+      ["principalName", "principal_name", "text", true],
+      ["principalKind", "principal_kind", "text", true],
+      ["principalMatched", "principal_matched", "bool", true],
+      ["reason", "reason", "text", true],
+      ["ticket", "ticket", "text", false],
+      ["durationMinutes", "duration_minutes", "number", true],
+      ["requestExpiresAt", "request_expires_at", "iso", true],
+      ["grantedAt", "granted_at", "iso", false],
+      ["grantExpiresAt", "grant_expires_at", "iso", false],
+      ["preexisting", "preexisting", "bool", true],
+      ["extendedMinutes", "extended_minutes", "number", true],
+      ["endReason", "end_reason", "text", false],
+      ["lastError", "last_error", "text", false],
+      ["revokeAttempts", "revoke_attempts", "number", true],
+      ["userEmail", "user_email", "text", false],
+      ["grantRef", "grant_ref", "text", false],
+      ["endedByUserId", "ended_by_user_id", "text", false],
+      ["grantAttempts", "grant_attempts", "number", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "jit_access_requests",
+    "updated": true
+  },
+  "k8s_efficiency_reports": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["config", "config", "json", true],
+      ["folderId", "folder_id", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": true,
+    "table": "kubernetes_efficiency_reports",
+    "updated": true
+  },
+  "leaked_secrets": {
+    "columns": [
+      ["status", "status", "text", true],
+      ["rotatedAt", "rotated_at", "iso", false],
+      ["rotationMethod", "rotation_method", "text", false],
+      ["scannerAccountId", "scanner_account_id", "text", true],
+      ["scannerPluginId", "scanner_plugin_id", "text", true],
+      ["detectedAt", "detected_at", "iso", true],
+      ["firstSeenAt", "first_seen_at", "iso", true],
+      ["dismissedReason", "dismissed_reason", "text", false],
+      ["dismissedComment", "dismissed_comment", "text", false],
+      ["dismissedAt", "dismissed_at", "iso", false],
+      ["externalRef", "external_ref", "text", true],
+      ["tokenType", "token_type", "text", true],
+      ["tokenTypeLabel", "token_type_label", "text", false],
+      ["ownerPluginId", "owner_plugin_id", "text", false],
+      ["tokenFormatId", "token_format_id", "text", false],
+      ["fingerprint", "fingerprint", "text", false],
+      ["secretHint", "secret_hint", "text", false],
+      ["repository", "repository", "text", false],
+      ["path", "path", "text", false],
+      ["line", "line", "number", false],
+      ["commitSha", "commit_sha", "text", false],
+      ["upstreamUrl", "upstream_url", "text", false],
+      ["upstreamState", "upstream_state", "text", false],
+      ["upstreamResolution", "upstream_resolution", "text", false],
+      ["validity", "validity", "text", false],
+      ["publiclyLeaked", "publicly_leaked", "bool", false],
+      ["lastSeenAt", "last_seen_at", "iso", false],
+      ["matchKind", "match_kind", "text", false],
+      ["matchConfidence", "match_confidence", "text", false],
+      ["matchedAccountId", "matched_account_id", "text", false],
+      ["matchedPluginId", "matched_plugin_id", "text", false],
+      ["matchedResourceId", "matched_resource_id", "text", false],
+      ["matchedResourceTypeId", "matched_resource_type_id", "text", false],
+      ["matchedFieldKey", "matched_field_key", "text", false],
+      ["candidateAccountIds", "candidate_account_ids", "list", false],
+      ["rotatedByUserId", "rotated_by_user_id", "text", false],
+      ["dismissedByUserId", "dismissed_by_user_id", "text", false],
+      ["upstreamResolvedAt", "upstream_resolved_at", "iso", false],
+      ["upstreamResolveError", "upstream_resolve_error", "text", false],
+      ["notifiedAt", "notified_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "dismissedBy": ["dismissed_by_user_id", "users", "name"],
+      "rotatedBy": ["rotated_by_user_id", "users", "name"],
+      "scannerAccountName": ["scanner_account_id", "accounts", "display_name"]
+    },
+    "soft": false,
+    "table": "leaked_secrets",
+    "updated": true
+  },
+  "linear_issue_links": {
+    "columns": [
+      ["status", "status", "text", false],
+      ["statusCategory", "status_category", "text", false],
+      ["assignee", "assignee", "text", false],
+      ["issueUpdatedAt", "issue_updated_at", "iso", false],
+      ["statusSyncedAt", "status_synced_at", "iso", false],
+      ["sourceKind", "source_kind", "text", true],
+      ["sourceId", "source_id", "text", true],
+      ["issueId", "issue_id", "text", false],
+      ["issueIdentifier", "issue_identifier", "text", true],
+      ["issueUrl", "issue_url", "text", true],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "linear_issue_links",
+    "updated": false
+  },
+  "log_workspace_queries": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["resources", "resources", "json", true],
+      ["search", "search", "text", true],
+      ["alertEnabled", "alert_enabled", "bool", true],
+      ["nextEvalAt", "next_eval_at", "iso", false],
+      ["lastEvalAt", "last_eval_at", "iso", false],
+      ["lastMatchAt", "last_match_at", "iso", false],
+      ["lastAlertedAt", "last_alerted_at", "iso", false],
+      ["lastEvalError", "last_eval_error", "text", false],
+      ["lastMatchSample", "last_match_sample", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "log_workspace_queries",
+    "updated": true
+  },
+  "metric_alert_events": {
+    "columns": [
+      ["status", "status", "text", true],
+      ["resolvedAt", "resolved_at", "iso", false],
+      ["ruleId", "rule_id", "text", true],
+      ["resourceId", "resource_id", "text", true],
+      ["resourceName", "resource_name", "text", true],
+      ["observedValue", "observed_value", "number", true],
+      ["firedAt", "fired_at", "iso", false],
+      ["notifiedAt", "notified_at", "iso", false],
+      ["resolvedNotifiedAt", "resolved_notified_at", "iso", false],
+      ["ruleName", "rule_name", "text", true]
+    ],
+    "created": false,
+    "id": "id",
+    "soft": false,
+    "table": "metric_alert_events",
+    "updated": false
+  },
+  "metric_alert_rules": {
+    "columns": [
+      ["lastEvalAt", "last_eval_at", "iso", false],
+      ["deletedAt", "deleted_at", "iso", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["enabled", "enabled", "bool", true],
+      ["name", "name", "text", true],
+      ["pluginId", "plugin_id", "text", false],
+      ["resourceTypeId", "resource_type_id", "text", false],
+      ["tagKey", "tag_key", "text", false],
+      ["tagValue", "tag_value", "text", false],
+      ["metricKey", "metric_key", "text", true],
+      ["comparator", "comparator", "text", true],
+      ["threshold", "threshold", "number", true],
+      ["forMinutes", "for_minutes", "number", false],
+      ["cooldownMinutes", "cooldown_minutes", "number", false],
+      ["nextEvalAt", "next_eval_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": true,
+    "table": "metric_alert_rules",
+    "updated": true
+  },
+  "msteams_webhooks": {
+    "columns": [
+      ["label", "label", "text", true],
+      ["encryptedUrl", "encrypted_url", "text", true],
+      ["urlIv", "url_iv", "text", true],
+      ["urlDigest", "url_digest", "text", true],
+      ["urlHost", "url_host", "text", true],
+      ["urlHint", "url_hint", "text", true],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "msteams_webhooks",
+    "updated": true
+  },
+  "network_flow_k8s_settings": {
+    "columns": [
+      ["billedQuery", "billed_query", "text", false],
+      ["updatedByUserId", "updated_by_user_id", "text", false],
+      ["accountId", "account_id", "text", true]
+    ],
+    "created": true,
+    "id": "account_id",
+    "soft": false,
+    "table": "kubernetes_network_settings",
+    "updated": true
+  },
+  "network_flow_reports": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["config", "config", "json", true],
+      ["folderId", "folder_id", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": true,
+    "table": "network_flow_reports",
+    "updated": true
+  },
+  "network_flow_settings": {
+    "columns": [
+      ["enabled", "enabled", "bool", true],
+      ["initialLookbackDays", "initial_lookback_days", "number", true],
+      ["updatedByUserId", "updated_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_network_flow_settings",
+    "updated": true
+  },
+  "offboardings": {
+    "columns": [
+      ["aliases", "aliases", "json", true],
+      ["note", "note", "text", false],
+      ["userId", "subject_user_id", "text", false],
+      ["name", "subject_name", "text", false],
+      ["scanTruncated", "scan_truncated", "bool", true],
+      ["lastScannedAt", "last_scanned_at", "iso", false],
+      ["email", "email", "text", true],
+      ["status", "status", "text", true],
+      ["source", "source", "text", true],
+      ["sourceDetail", "source_detail", "text", false],
+      ["startedByName", "started_by_name", "text", false],
+      ["completedAt", "completed_at", "iso", false],
+      ["startedByUserId", "started_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "lists": {
+      "items": {
+        "columns": [
+          ["id", "id", "text", true],
+          ["key", "item_key", "text", true],
+          ["kind", "kind", "text", true],
+          ["title", "title", "text", true],
+          ["detail", "detail", "text", false],
+          ["pluginId", "plugin_id", "text", false],
+          ["providerName", "provider_name", "text", false],
+          ["accountId", "account_id", "text", false],
+          ["accountName", "account_name", "text", false],
+          ["resourceId", "resource_id", "text", false],
+          ["resourceTypeId", "resource_type_id", "text", false],
+          ["confidence", "confidence", "text", true],
+          ["matchReason", "match_reason", "text", true],
+          ["matchState", "match_state", "text", true],
+          ["actions", "actions", "json", true],
+          ["ref", "ref", "json", true],
+          ["status", "status", "text", true],
+          ["resolution", "resolution", "text", false],
+          ["lastError", "last_error", "text", false],
+          ["note", "note", "text", false],
+          ["resolvedByUserId", "resolved_by_user_id", "text", false],
+          ["resolvedByName", "resolved_by_name", "text", false],
+          ["resolvedAt", "resolved_at", "iso", false],
+          ["firstSeenAt", "first_seen_at", "iso", true],
+          ["lastSeenAt", "last_seen_at", "iso", true],
+          ["updatedAt", "updated_at", "iso", true]
+        ],
+        "order": "first_seen_at",
+        "org": true,
+        "parent": "offboarding_id",
+        "table": "offboarding_items"
+      }
+    },
+    "soft": false,
+    "table": "offboardings",
+    "updated": true
+  },
+  "on_call_overrides": {
+    "columns": [
+      ["scheduleId", "schedule_id", "text", true],
+      ["userId", "user_id", "text", true],
+      ["startsAt", "starts_at", "iso", true],
+      ["endsAt", "ends_at", "iso", true],
+      ["reason", "reason", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "on_call_overrides",
+    "updated": false
+  },
+  "on_call_schedules": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["timezone", "timezone", "text", true],
+      ["rotationDays", "rotation_days", "number", true],
+      ["handoffTime", "handoff_time", "text", true],
+      ["startDate", "start_date", "text", true],
+      ["enabled", "enabled", "bool", true],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "derived": ["currentOnCallUserId", "memberUserIds"],
+    "id": "id",
+    "lists": {
+      "participantUserIds": {
+        "order": "position",
+        "ownId": true,
+        "parent": "schedule_id",
+        "position": true,
+        "table": "on_call_participants",
+        "value": "user_id"
+      }
+    },
+    "soft": false,
+    "table": "on_call_schedules",
+    "updated": true
+  },
+  "org_hosting_settings": {
+    "columns": [["updatedByUserId", "updated_by_user_id", "text", false]],
+    "created": true,
+    "group": {
+      "limits": [
+        ["neonMinCu", "neon_min_cu", "number", true],
+        ["neonMaxCu", "neon_max_cu", "number", true],
+        ["neonSuspendTimeoutSeconds", "neon_suspend_timeout_seconds", "number", true],
+        ["neonMaxStorageGb", "neon_max_storage_gb", "number", true],
+        ["neonMaxPreviewBranches", "neon_max_preview_branches", "number", true],
+        ["neonPreviewBranchTtlHours", "neon_preview_branch_ttl_hours", "number", true],
+        ["neonMonthlyBudgetCents", "neon_monthly_budget_cents", "number", false],
+        ["neonRegion", "neon_region", "text", true],
+        ["awsMemoryMb", "aws_memory_mb", "number", true],
+        ["awsTimeoutSeconds", "aws_timeout_seconds", "number", true],
+        ["awsMaxConcurrency", "aws_max_concurrency", "number", true],
+        ["awsSnapstartEnabled", "aws_snapstart_enabled", "bool", true],
+        ["awsRegion", "aws_region", "text", true],
+        ["awsMonthlyBudgetCents", "aws_monthly_budget_cents", "number", false],
+        ["skewProtectionMaxAgeSeconds", "skew_protection_max_age_seconds", "number", true],
+        ["maxRetainedVersions", "max_retained_versions", "number", true],
+        ["defaultPreviewProtection", "default_preview_protection", "text", true],
+        ["monthlyHostingBudgetCents", "monthly_hosting_budget_cents", "number", false]
+      ]
+    },
+    "id": "",
+    "soft": false,
+    "table": "org_hosting_settings",
+    "updated": true
+  },
+  "org_products": {
+    "columns": [["disabled", "disabled_products", "json", true]],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_product_settings",
+    "updated": true
+  },
+  "org_scorecard_snapshots": {
+    "columns": [
+      ["day", "day", "date", true],
+      ["score", "score", "number", true],
+      ["grade", "grade", "text", true],
+      ["pillars", "pillars", "json", true]
+    ],
+    "created": true,
+    "id": "",
+    "keys": ["day"],
+    "separator": ":",
+    "soft": false,
+    "table": "org_scorecard_snapshots",
+    "updated": false
+  },
+  "posture_dismissals": {
+    "columns": [
+      ["resourceId", "resource_id", "text", true],
+      ["ruleId", "rule_id", "text", true],
+      ["dismissedAt", "created_at", "iso", true],
+      ["dismissedByUserId", "dismissed_by", "text", false],
+      ["reason", "reason", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "dismissedBy": ["dismissed_by", "users", "name"]
+    },
+    "soft": false,
+    "table": "posture_dismissals",
+    "updated": true
+  },
+  "posture_settings": {
+    "columns": [
+      ["enabled", "enabled", "bool", true],
+      ["lastNotifiedAt", "last_notified_at", "iso", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_posture_settings",
+    "updated": true
+  },
+  "probes": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["url", "url", "text", true],
+      ["method", "method", "text", false],
+      ["intervalSeconds", "interval_seconds", "number", false],
+      ["timeoutMs", "timeout_ms", "number", false],
+      ["failureThreshold", "failure_threshold", "number", false],
+      ["enabled", "enabled", "bool", false],
+      ["accountId", "account_id", "text", false],
+      ["resourceId", "resource_id", "text", false],
+      ["pluginId", "plugin_id", "text", false],
+      ["resourceTypeId", "resource_type_id", "text", false],
+      ["outputKey", "output_key", "text", false],
+      ["consecutiveFailures", "consecutive_failures", "number", false],
+      ["status", "status", "text", false],
+      ["lastProbeAt", "last_probe_at", "iso", false],
+      ["nextProbeAt", "next_probe_at", "iso", false],
+      ["lastStatusCode", "last_status_code", "number", false],
+      ["lastLatencyMs", "last_latency_ms", "number", false],
+      ["lastError", "last_error", "text", false],
+      ["lastStateChangeAt", "last_state_change_at", "iso", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "synthetic_probes",
+    "updated": true
+  },
+  "push_devices": {
+    "columns": [
+      ["userId", "user_id", "text", true],
+      ["expoPushToken", "expo_push_token", "text", true],
+      ["platform", "platform", "text", true],
+      ["deviceName", "device_name", "text", false],
+      ["lastSeenAt", "last_seen_at", "iso", true],
+      ["failureCount", "failure_count", "number", true],
+      ["disabledAt", "disabled_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "scope": {
+      "column": "user_id"
+    },
+    "soft": false,
+    "table": "push_devices",
+    "updated": true
+  },
+  "push_preferences": {
+    "columns": [
+      ["userId", "user_id", "text", true],
+      ["mutedTriggers", "muted_triggers", "list", true]
+    ],
+    "created": true,
+    "id": "user_id",
+    "soft": false,
+    "table": "push_preferences",
+    "updated": true,
+    "ownId": true
+  },
+  "query_monitors": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["state", "state", "text", true],
+      ["lastValue", "last_value", "number", false],
+      ["lastRunAt", "last_run_at", "iso", false],
+      ["lastError", "last_error", "text", false],
+      ["breachStreak", "breach_streak", "number", true],
+      ["lastAlertedAt", "last_alerted_at", "iso", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["description", "description", "text", false],
+      ["accountId", "account_id", "text", true],
+      ["resourceId", "resource_id", "text", false],
+      ["resourceTypeId", "resource_type_id", "text", false],
+      ["sql", "sql", "text", true],
+      ["mode", "mode", "text", true],
+      ["operator", "operator", "text", true],
+      ["threshold", "threshold", "number", true],
+      ["intervalMinutes", "interval_minutes", "number", true],
+      ["consecutiveBreaches", "consecutive_breaches", "number", true],
+      ["enabled", "enabled", "bool", true],
+      ["nextRunAt", "next_run_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "query_monitors",
+    "updated": true
+  },
+  "quota_settings": {
+    "columns": [
+      ["enabled", "enabled", "bool", true],
+      ["threshold", "threshold", "number", true],
+      ["runwayDays", "runway_days", "number", true],
+      ["allowanceThreshold", "allowance_threshold", "number", true],
+      ["lastNotifiedAt", "last_notified_at", "iso", false],
+      ["updatedByUserId", "updated_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_quota_settings",
+    "updated": true
+  },
+  "resource_changes": {
+    "columns": [
+      ["resourceId", "resource_id", "text", true],
+      ["accountId", "account_id", "text", true],
+      ["pluginId", "plugin_id", "text", true],
+      ["resourceTypeId", "resource_type_id", "text", true],
+      ["displayName", "display_name", "text", true],
+      ["changeKind", "change_kind", "text", true],
+      ["diff", "diff", "json", true],
+      ["origin", "origin", "text", false],
+      ["createdAtUnix", "created_at", "time", true],
+      ["revertedAt", "reverted_at", "iso", false],
+      ["revertedByUserId", "reverted_by_user_id", "text", false],
+      ["revertClaimedAt", "revert_claimed_at", "iso", false],
+      ["revertClaimOwner", "revert_claim_owner", "text", false],
+      ["revertWriteAttemptedAt", "revert_write_attempted_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "resource_changes",
+    "updated": false
+  },
+  "resource_leases": {
+    "columns": [
+      ["resourceId", "resource_id", "text", true],
+      ["accountId", "account_id", "text", true],
+      ["pluginId", "plugin_id", "text", true],
+      ["resourceTypeId", "resource_type_id", "text", true],
+      ["resourceName", "display_name", "text", true],
+      ["expiresAt", "expires_at", "iso", true],
+      ["autoDelete", "auto_delete", "bool", true],
+      ["note", "note", "text", false],
+      ["status", "status", "text", true],
+      ["firstWarningAt", "first_warning_at", "iso", false],
+      ["finalWarningAt", "final_warning_at", "iso", false],
+      ["deleteAttempts", "delete_attempts", "number", true],
+      ["lastError", "last_error", "text", false],
+      ["completedAt", "completed_at", "iso", false],
+      ["nextCheckAt", "next_check_at", "iso", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "accountName": ["account_id", "accounts", "display_name"]
+    },
+    "soft": false,
+    "table": "resource_leases",
+    "updated": true
+  },
+  "resource_ownership": {
+    "columns": [
+      ["recordUuid", "id", "text", true],
+      ["accountId", "account_id", "text", true],
+      ["pluginId", "plugin_id", "text", true],
+      ["resourceTypeId", "resource_type_id", "text", true],
+      ["resourceName", "resource_name", "text", true],
+      ["ownerUserId", "owner_user_id", "text", false],
+      ["ownerLabel", "owner_label", "text", false],
+      ["purpose", "purpose", "text", false],
+      ["ticketUrl", "ticket_url", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["resourceId", "resource_id", "text", true]
+    ],
+    "created": true,
+    "id": "resource_id",
+    "soft": false,
+    "table": "resource_ownership",
+    "updated": true
+  },
+  "resource_reports": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["config", "config", "json", true],
+      ["folderId", "folder_id", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "order": "t.name",
+    "soft": true,
+    "table": "resource_reports",
+    "updated": true
+  },
+  "restore_drills": {
+    "columns": [
+      ["resourceId", "resource_id", "text", true],
+      ["performedAt", "performed_at", "iso", true],
+      ["outcome", "outcome", "text", true],
+      ["rtoMinutes", "rto_minutes", "number", false],
+      ["restoredFrom", "restored_from", "text", false],
+      ["notes", "notes", "text", false],
+      ["performedByUserId", "performed_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "performedByName": ["performed_by_user_id", "users", "name"]
+    },
+    "soft": false,
+    "table": "restore_drills",
+    "updated": false
+  },
+  "runbook_runs": {
+    "columns": [
+      ["status", "status", "text", true],
+      ["completedAt", "completed_at", "iso", false],
+      ["summary", "summary", "text", false],
+      ["runbookId", "runbook_id", "text", true],
+      ["runbookName", "runbook_name", "text", true],
+      ["incidentId", "incident_id", "text", false],
+      ["startedByUserId", "started_by_user_id", "text", false],
+      ["startedAt", "started_at", "iso", true]
+    ],
+    "created": false,
+    "id": "id",
+    "join": {
+      "startedByName": ["started_by_user_id", "users", "name"]
+    },
+    "lists": {
+      "steps": {
+        "columns": [
+          ["id", "id", "text", true],
+          ["stepId", "step_id", "text", true],
+          ["position", "position", "number", true],
+          ["title", "title", "text", true],
+          ["kind", "kind", "text", true],
+          ["status", "status", "text", true],
+          ["note", "note", "text", false],
+          ["workflowRunId", "workflow_run_id", "text", false],
+          ["actorUserId", "actor_user_id", "text", false],
+          ["updatedAt", "updated_at", "iso", false]
+        ],
+        "order": "position",
+        "parent": "run_id",
+        "position": true,
+        "table": "runbook_run_steps"
+      }
+    },
+    "soft": false,
+    "table": "runbook_runs",
+    "updated": false
+  },
+  "runbooks": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["steps", "steps", "json", true],
+      ["resourceTypeIds", "resource_type_ids", "text", true],
+      ["tagKey", "tag_key", "text", false],
+      ["tagValue", "tag_value", "text", false],
+      ["enabled", "enabled", "bool", true],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "createdByName": ["created_by_user_id", "users", "name"]
+    },
+    "soft": false,
+    "table": "runbooks",
+    "updated": true
+  },
+  "saved_cost_filters": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["filters", "filters", "json", true],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "derived": ["deleted", "query"],
+    "id": "id",
+    "order": "t.name",
+    "soft": true,
+    "table": "saved_cost_filters",
+    "updated": true
+  },
+  "saved_filters": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["filters", "filters", "json", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": true,
+    "table": "saved_cost_filters",
+    "updated": true
+  },
+  "savings_events": {
+    "columns": [
+      ["costAnnotationId", "cost_annotation_id", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["note", "note", "text", false],
+      ["costCentreId", "cost_centre_id", "text", false],
+      ["horizonMonths", "horizon_months", "number", false],
+      ["endedOn", "ended_on", "date", false],
+      ["kind", "kind", "text", true],
+      ["source", "source", "text", true],
+      ["title", "title", "text", true],
+      ["occurredOn", "occurred_on", "date", true],
+      ["accountId", "account_id", "text", false],
+      ["pluginId", "plugin_id", "text", false],
+      ["resourceTypeId", "resource_type_id", "text", false],
+      ["resourceId", "resource_id", "text", false],
+      ["externalId", "external_id", "text", false],
+      ["resourceName", "resource_name", "text", false],
+      ["tags", "tags", "json", false],
+      ["projectedMonthlyAmount", "projected_monthly_amount", "number", false],
+      ["currency", "currency", "text", false],
+      ["baselineDailyEstimate", "baseline_daily_estimate", "number", false],
+      ["postDailyEstimate", "post_daily_estimate", "number", false],
+      ["offFraction", "off_fraction", "number", false],
+      ["scheduleId", "schedule_id", "text", false],
+      ["dedupeKey", "dedupe_key", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "join": {
+      "accountName": ["account_id", "accounts", "display_name"]
+    },
+    "soft": false,
+    "table": "savings_events",
+    "updated": true
+  },
+  "savings_settings": {
+    "columns": [
+      ["horizonMonths", "horizon_months", "number", true],
+      ["shortfallThresholdPercent", "shortfall_threshold_percent", "number", true],
+      ["baselineWindowDays", "baseline_window_days", "number", true]
+    ],
+    "created": false,
+    "id": "",
+    "soft": false,
+    "table": "org_savings_settings",
+    "updated": true
+  },
+  "savings_views": {
+    "columns": [
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["status", "status", "text", false],
+      ["filter", "filter", "json", false],
+      ["sort", "sort", "json", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": true,
+    "table": "savings_views",
+    "updated": true
+  },
+  "scorecard_history": {
+    "columns": [
+      ["scorecardId", "scorecard_id", "text", true],
+      ["serviceId", "service_id", "text", true],
+      ["day", "day", "date", true],
+      ["score", "score", "number", false],
+      ["level", "level", "text", false]
+    ],
+    "created": false,
+    "id": "",
+    "keys": ["scorecard_id", "service_id", "day"],
+    "separator": ":",
+    "soft": false,
+    "table": "scorecard_history",
+    "updated": false
+  },
+  "scorecard_results": {
+    "columns": [
+      ["scorecardId", "scorecard_id", "text", true],
+      ["serviceId", "service_id", "text", true],
+      ["score", "score", "number", false],
+      ["level", "level", "text", false],
+      ["checks", "check_results", "json", true],
+      ["evaluatedAt", "evaluated_at", "iso", true]
+    ],
+    "created": false,
+    "id": "",
+    "keys": ["scorecard_id", "service_id"],
+    "separator": ":",
+    "soft": false,
+    "table": "scorecard_results",
+    "updated": false
+  },
+  "scorecard_settings": {
+    "columns": [
+      ["nextEvalAt", "next_eval_at", "iso", false],
+      ["defaultSeededAt", "default_seeded_at", "iso", false],
+      ["lastEvalAt", "last_eval_at", "iso", false],
+      ["lastError", "last_error", "text", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_scorecard_settings",
+    "updated": true
+  },
+  "scorecards": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["checks", "checks", "json", true],
+      ["levels", "levels", "json", true],
+      ["applicableTiers", "applicable_tiers", "json", true],
+      ["alertOnLevelDrop", "alert_on_level_drop", "bool", true],
+      ["enabled", "enabled", "bool", true],
+      ["isDefault", "is_default", "bool", true],
+      ["lastEvaluatedAt", "last_evaluated_at", "iso", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "scorecards",
+    "updated": true
+  },
+  "seats": {
+    "columns": [
+      ["pendingRemovalOn", "pending_removal_on", "iso", false],
+      ["accountId", "account_id", "text", true],
+      ["pluginId", "plugin_id", "text", true],
+      ["memberId", "member_id", "text", true],
+      ["seatKey", "seat_key", "text", false],
+      ["name", "name", "text", false],
+      ["email", "email", "text", false],
+      ["login", "login", "text", false],
+      ["product", "product", "text", true],
+      ["category", "category", "text", true],
+      ["seatType", "seat_type", "text", true],
+      ["monthlyPrice", "monthly_price", "number", false],
+      ["currency", "currency", "text", false],
+      ["priceSource", "price_source", "text", false],
+      ["priceNote", "price_note", "text", false],
+      ["activityBasis", "activity_basis", "text", true],
+      ["lastActiveAt", "last_active_at", "iso", false],
+      ["activityWindowDays", "activity_window_days", "number", false],
+      ["activitySource", "activity_source", "text", false],
+      ["assignedAt", "assigned_at", "iso", false],
+      ["removable", "removable", "bool", false],
+      ["removalNote", "removal_note", "text", false],
+      ["downgrade", "downgrade", "json", false],
+      ["context", "context", "json", false],
+      ["resourceTypeId", "resource_type_id", "text", false],
+      ["externalId", "external_id", "text", false],
+      ["lastSeenAt", "last_seen_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "account_seats",
+    "updated": true
+  },
+  "services": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["slug", "slug", "text", true],
+      ["description", "description", "text", false],
+      ["tier", "tier", "number", false],
+      ["ownerTeam", "owner_team", "text", false],
+      ["links", "links", "json", true],
+      ["onCallScheduleId", "on_call_schedule_id", "text", false],
+      ["rules", "rules", "json", true],
+      ["monthlyBudget", "monthly_budget", "number", false],
+      ["budgetCurrency", "budget_currency", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "lists": {
+      "ownerUserIds": {
+        "order": "created_at",
+        "parent": "service_id",
+        "table": "service_owners",
+        "value": "user_id"
+      },
+      "runbookIds": {
+        "fixed": {
+          "kind": "runbook"
+        },
+        "order": "created_at",
+        "org": true,
+        "parent": "service_id",
+        "table": "service_links",
+        "value": "target_id"
+      },
+      "sloIds": {
+        "fixed": {
+          "kind": "slo"
+        },
+        "order": "created_at",
+        "org": true,
+        "parent": "service_id",
+        "table": "service_links",
+        "value": "target_id"
+      }
+    },
+    "soft": false,
+    "table": "services",
+    "updated": true
+  },
+  "session_recording_settings": {
+    "columns": [
+      ["enabled", "enabled", "bool", true],
+      ["captureInput", "capture_input", "bool", true],
+      ["retentionDays", "retention_days", "number", true]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_session_recording_settings",
+    "updated": true
+  },
+  "slack_channels": {
+    "columns": [
+      ["installationId", "installation_id", "text", true],
+      ["channelId", "channel_id", "text", true],
+      ["channelName", "channel_name", "text", true],
+      ["isPrivate", "is_private", "bool", true]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "slack_channels",
+    "updated": true
+  },
+  "slack_user_links": {
+    "columns": [
+      ["teamId", "team_id", "text", true],
+      ["slackUserId", "slack_user_id", "text", true],
+      ["userId", "user_id", "text", true]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "slack_user_links",
+    "updated": true
+  },
+  "slos": {
+    "columns": [
+      ["sli", "sli", "number", false],
+      ["goodEvents", "good_events", "number", true],
+      ["totalEvents", "total_events", "number", true],
+      ["budgetRemaining", "budget_remaining", "number", false],
+      ["burnRates", "burn_rates", "json", true],
+      ["burnAlert", "burn_alert", "text", true],
+      ["exhaustedAt", "exhausted_at", "iso", false],
+      ["lastEvalAt", "last_eval_at", "iso", false],
+      ["lastError", "last_error", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["sliKind", "sli_kind", "text", true],
+      ["probeId", "probe_id", "text", false],
+      ["latencyThresholdMs", "latency_threshold_ms", "number", false],
+      ["resourceId", "resource_id", "text", false],
+      ["metricKey", "metric_key", "text", false],
+      ["comparator", "comparator", "text", false],
+      ["threshold", "threshold", "number", false],
+      ["targetPercent", "target_percent", "number", true],
+      ["windowDays", "window_days", "number", false],
+      ["alertsEnabled", "alerts_enabled", "bool", false],
+      ["suggestFreeze", "suggest_freeze", "bool", false],
+      ["enabled", "enabled", "bool", false],
+      ["nextEvalAt", "next_eval_at", "iso", false],
+      ["burnAlertChangedAt", "burn_alert_changed_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "slos",
+    "updated": true
+  },
+  "ssh_host_keys": {
+    "columns": [
+      ["host", "host", "text", true],
+      ["port", "port", "number", true],
+      ["fingerprint", "fingerprint", "text", true]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "ssh_host_keys",
+    "updated": true
+  },
+  "ssh_keys": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["keyType", "key_type", "text", false],
+      ["isImported", "is_imported", "bool", true],
+      ["fingerprint", "fingerprint", "text", false],
+      ["encryptedPublicKey", "encrypted_public_key", "text", true],
+      ["publicKeyIv", "public_key_iv", "text", true],
+      ["encryptedPrivateKey", "encrypted_private_key", "text", false],
+      ["privateKeyIv", "private_key_iv", "text", false],
+      ["userId", "user_id", "text", false]
+    ],
+    "created": true,
+    "derived": ["ownerEmail", "ownerName"],
+    "id": "id",
+    "soft": false,
+    "table": "ssh_keys",
+    "updated": false
+  },
+  "ssh_snippets": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["command", "command", "text", true],
+      ["description", "description", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "ssh_snippets",
+    "updated": true
+  },
+  "starred_items": {
+    "columns": [
+      ["userId", "user_id", "text", true],
+      ["kind", "kind", "text", true],
+      ["objectId", "object_id", "text", true],
+      ["starredAt", "created_at", "iso", true]
+    ],
+    "created": true,
+    "derived": ["label"],
+    "id": "id",
+    "soft": false,
+    "table": "starred_items",
+    "updated": false
+  },
+  "status_page_notices": {
+    "columns": [
+      ["statusPageId", "status_page_id", "text", true],
+      ["incidentId", "incident_id", "text", false],
+      ["title", "title", "text", true],
+      ["body", "body", "text", false],
+      ["state", "state", "text", true],
+      ["affectedComponentIds", "affected_component_ids", "json", true],
+      ["startedAt", "started_at", "iso", true],
+      ["resolvedAt", "resolved_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "scope": {
+      "column": "status_page_id",
+      "table": "status_pages"
+    },
+    "soft": false,
+    "table": "status_page_notices",
+    "updated": true
+  },
+  "status_pages": {
+    "columns": [
+      ["slug", "slug", "text", true],
+      ["title", "title", "text", true],
+      ["description", "description", "text", false],
+      ["published", "published", "bool", true],
+      ["showHistory", "show_history", "bool", true],
+      ["showUptime", "show_uptime", "bool", true],
+      ["supportUrl", "support_url", "text", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["customHostname", "custom_hostname", "text", false],
+      ["customHostnameStatus", "custom_hostname_status", "text", false],
+      ["cloudflareCustomHostnameId", "cloudflare_custom_hostname_id", "text", false],
+      ["customHostnameError", "custom_hostname_error", "text", false],
+      ["customHostnameVerification", "custom_hostname_verification", "json", false]
+    ],
+    "created": true,
+    "id": "id",
+    "lists": {
+      "components": {
+        "columns": [
+          ["id", "id", "text", true],
+          ["probeId", "probe_id", "text", true],
+          ["label", "label", "text", false],
+          ["groupName", "group_name", "text", false],
+          ["position", "position", "number", true],
+          ["createdAt", "created_at", "iso", true]
+        ],
+        "order": "position",
+        "parent": "status_page_id",
+        "position": true,
+        "table": "status_page_components"
+      }
+    },
+    "soft": false,
+    "table": "status_pages",
+    "updated": true
+  },
+  "synthetic_probes": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["url", "url", "text", true],
+      ["method", "method", "text", true],
+      ["intervalSeconds", "interval_seconds", "number", true],
+      ["timeoutMs", "timeout_ms", "number", true],
+      ["failureThreshold", "failure_threshold", "number", true],
+      ["enabled", "enabled", "bool", true],
+      ["accountId", "account_id", "text", false],
+      ["resourceId", "resource_id", "text", false],
+      ["pluginId", "plugin_id", "text", false],
+      ["resourceTypeId", "resource_type_id", "text", false],
+      ["outputKey", "output_key", "text", false],
+      ["status", "status", "text", true],
+      ["consecutiveFailures", "consecutive_failures", "number", true],
+      ["lastProbeAt", "last_probe_at", "iso", false],
+      ["lastStatusCode", "last_status_code", "number", false],
+      ["lastLatencyMs", "last_latency_ms", "number", false],
+      ["lastError", "last_error", "text", false],
+      ["lastStateChangeAt", "last_state_change_at", "iso", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["nextProbeAt", "next_probe_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "synthetic_probes",
+    "updated": true
+  },
+  "tag_key_settings": {
+    "columns": [
+      ["hidden", "hidden_keys", "json", true],
+      ["preferred", "preferred_keys", "json", true]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_tag_key_settings",
+    "updated": true
+  },
+  "tag_policy": {
+    "columns": [
+      ["requiredTags", "required_tags", "json", true],
+      ["enforceOnCreate", "enforce_on_create", "bool", true]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_tag_policies",
+    "updated": true
+  },
+  "twilio_recipients": {
+    "columns": [
+      ["displayName", "display_name", "text", true],
+      ["phoneNumber", "phone_number", "text", true],
+      ["sms", "sms", "bool", true],
+      ["voice", "voice", "bool", true]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "twilio_recipients",
+    "updated": true
+  },
+  "twilio_settings": {
+    "columns": [
+      ["enabled", "enabled", "bool", true],
+      ["fromNumber", "from_number", "text", false],
+      ["failureThreshold", "failure_threshold", "number", true],
+      ["windowMinutes", "window_minutes", "number", true],
+      ["cooldownMinutes", "cooldown_minutes", "number", true],
+      ["encryptedAccountSid", "encrypted_account_sid", "text", false],
+      ["accountSidIv", "account_sid_iv", "text", false],
+      ["encryptedAuthToken", "encrypted_auth_token", "text", false],
+      ["authTokenIv", "auth_token_iv", "text", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "twilio_settings",
+    "updated": true
+  },
+  "virtual_tags": {
+    "columns": [
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["key", "key", "text", true],
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["defaultValue", "default_value", "text", false],
+      ["rules", "rules", "json", false],
+      ["nextProcessAt", "next_process_at", "iso", false]
+    ],
+    "created": true,
+    "group": {
+      "status": [
+        ["state", "processing_state", "text", true],
+        ["processedAt", "processed_at", "iso", false],
+        ["error", "processing_error", "text", false],
+        ["stats", "stats", "json", false]
+      ]
+    },
+    "id": "id",
+    "order": "t.key",
+    "soft": false,
+    "table": "virtual_tags",
+    "updated": true
+  },
+  "vulnerabilities": {
+    "columns": [
+      ["accountId", "account_id", "text", true],
+      ["pluginId", "plugin_id", "text", true],
+      ["findingId", "finding_id", "text", true],
+      ["advisoryId", "advisory_id", "text", true],
+      ["aliases", "aliases", "json", false],
+      ["title", "title", "text", false],
+      ["severity", "severity", "text", true],
+      ["cvssScore", "cvss_score", "number", false],
+      ["cvssVector", "cvss_vector", "text", false],
+      ["packageName", "package_name", "text", false],
+      ["packageEcosystem", "package_ecosystem", "text", false],
+      ["installedVersion", "installed_version", "text", false],
+      ["fixedVersion", "fixed_version", "text", false],
+      ["fixAvailable", "fix_available", "bool", false],
+      ["exploitAvailable", "exploit_available", "bool", false],
+      ["artifactKind", "artifact_kind", "text", true],
+      ["artifactName", "artifact_name", "text", true],
+      ["artifactDigest", "artifact_digest", "text", false],
+      ["artifactTags", "artifact_tags", "json", false],
+      ["artifactResourceId", "artifact_resource_id", "text", false],
+      ["artifactUrl", "artifact_url", "text", false],
+      ["firstSeenAt", "first_seen_at", "iso", false],
+      ["lastSeenAt", "last_seen_at", "iso", false],
+      ["url", "url", "text", false],
+      ["collectedAt", "collected_at", "iso", false],
+      ["alertedAt", "alerted_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "account_vulnerability_findings",
+    "updated": false
+  },
+  "vulnerability_dismissals": {
+    "columns": [
+      ["advisoryId", "advisory_id", "text", true],
+      ["artifactKey", "artifact_key", "text", true],
+      ["dismissedAt", "updated_at", "iso", true],
+      ["dismissedByUserId", "dismissed_by", "text", false],
+      ["reason", "reason", "text", false]
+    ],
+    "created": true,
+    "id": "",
+    "join": {
+      "dismissedBy": ["dismissed_by", "users", "name"]
+    },
+    "soft": false,
+    "table": "vulnerability_dismissals",
+    "updated": false,
+    "keys": ["advisory_id", "artifact_key"],
+    "separator": "\n",
+    "ownId": true,
+    "order": "t.updated_at DESC"
+  },
+  "vulnerability_findings": {
+    "columns": [
+      ["accountId", "account_id", "text", true],
+      ["pluginId", "plugin_id", "text", true],
+      ["findingId", "finding_id", "text", true],
+      ["advisoryId", "advisory_id", "text", true],
+      ["aliases", "aliases", "json", false],
+      ["title", "title", "text", false],
+      ["severity", "severity", "text", true],
+      ["cvssScore", "cvss_score", "number", false],
+      ["cvssVector", "cvss_vector", "text", false],
+      ["packageName", "package_name", "text", false],
+      ["packageEcosystem", "package_ecosystem", "text", false],
+      ["installedVersion", "installed_version", "text", false],
+      ["fixedVersion", "fixed_version", "text", false],
+      ["fixAvailable", "fix_available", "bool", false],
+      ["exploitAvailable", "exploit_available", "bool", false],
+      ["artifactKind", "artifact_kind", "text", true],
+      ["artifactName", "artifact_name", "text", true],
+      ["artifactDigest", "artifact_digest", "text", false],
+      ["artifactTags", "artifact_tags", "json", false],
+      ["artifactResourceId", "artifact_resource_id", "text", false],
+      ["artifactUrl", "artifact_url", "text", false],
+      ["firstSeenAt", "first_seen_at", "iso", false],
+      ["lastSeenAt", "last_seen_at", "iso", false],
+      ["url", "url", "text", false],
+      ["collectedAt", "collected_at", "iso", false],
+      ["alertedAt", "alerted_at", "iso", false]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "account_vulnerability_findings",
+    "updated": false
+  },
+  "vulnerability_kev": {
+    "columns": [
+      ["vendorProject", "vendor_project", "text", false],
+      ["product", "product", "text", false],
+      ["name", "name", "text", false],
+      ["dateAdded", "date_added", "date", true],
+      ["dueDate", "due_date", "date", false],
+      ["knownRansomware", "known_ransomware", "bool", false],
+      ["cveId", "cve_id", "text", true]
+    ],
+    "created": false,
+    "id": "cve_id",
+    "scope": {},
+    "soft": false,
+    "table": "kev_vulnerabilities",
+    "updated": true
+  },
+  "vulnerability_settings": {
+    "columns": [
+      ["alertsEnabled", "enabled", "bool", true],
+      ["minSeverity", "min_severity", "text", true],
+      ["runningOnly", "running_only", "bool", true],
+      ["lastNotifiedAt", "last_notified_at", "iso", false]
+    ],
+    "created": true,
+    "id": "",
+    "soft": false,
+    "table": "org_vulnerability_settings",
+    "updated": true
+  },
+  "workflow_approvals": {
+    "columns": [
+      ["status", "status", "text", true],
+      ["decidedAtIso", "decided_at", "iso", false],
+      ["decidedAtSec", "decided_at", "time", false],
+      ["decidedByUserId", "decided_by_user_id", "text", false],
+      ["decidedByName", "decided_by_name", "text", false],
+      ["workflowId", "workflow_id", "text", true],
+      ["runId", "run_id", "text", true],
+      ["title", "title", "text", true],
+      ["message", "message", "text", true],
+      ["expiresAt", "expires_at", "iso", true]
+    ],
+    "created": true,
+    "id": "id",
+    "soft": false,
+    "table": "workflow_approvals",
+    "updated": false
+  },
+  "workflow_metrics": {
+    "columns": [
+      ["label", "label", "text", true],
+      ["unit", "unit", "text", false],
+      ["syncVersion", "sync_version", "number", true],
+      ["deletedAtIso", "deleted_at", "iso", false],
+      ["type", "type", "text", true],
+      ["workflowId", "workflow_id", "text", true],
+      ["key", "key", "text", true],
+      ["value", "value", "json", false]
+    ],
+    "created": false,
+    "id": "id",
+    "soft": true,
+    "table": "workflow_metrics",
+    "updated": true
+  },
+  "workflow_secrets": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["encryptedValue", "encrypted_value", "text", false],
+      ["encryptedValueIv", "encrypted_value_iv", "text", false]
+    ],
+    "created": true,
+    "derived": ["hasValue"],
+    "id": "id",
+    "soft": false,
+    "table": "workflow_secrets",
+    "updated": true
+  },
+  "workflows": {
+    "columns": [
+      ["name", "name", "text", true],
+      ["description", "description", "text", false],
+      ["source", "source", "text", true],
+      ["trigger", "trigger", "json", true],
+      ["metricDefs", "metric_defs", "json", true],
+      ["enabled", "enabled", "bool", true],
+      ["webhookToken", "webhook_token", "text", false],
+      ["webhookSecretCiphertext", "webhook_secret", "text", false],
+      ["gitLastSha", "git_last_sha", "text", false],
+      ["budgetLastFiredKey", "budget_last_fired_key", "text", false],
+      ["nextRunAtIso", "next_run_at", "iso", false],
+      ["lastRunAtIso", "last_run_at", "iso", false],
+      ["createdByUserId", "created_by_user_id", "text", false],
+      ["sourceAuthorUserId", "source_author_user_id", "text", false],
+      ["syncVersion", "sync_version", "number", true],
+      ["deletedAtIso", "deleted_at", "iso", false]
+    ],
+    "created": true,
+    "derived": ["hasWebhookSecret", "webhookSecretIv"],
+    "id": "id",
+    "lists": {
+      "secretIds": {
+        "order": "created_at",
+        "parent": "workflow_id",
+        "table": "workflow_secret_assignments",
+        "value": "secret_id"
+      }
+    },
+    "soft": true,
+    "table": "workflows",
+    "updated": true
+  }
+}

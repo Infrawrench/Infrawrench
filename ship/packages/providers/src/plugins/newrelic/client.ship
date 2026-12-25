@@ -1,0 +1,908 @@
+import { jsonValue } from "std/json"
+import { trim, replace, toLower, join } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { includes, sorted, slice, concat } from "std/collections"
+import { numberText } from "std/intl"
+import {
+    externalIdOf,
+    reportUnreadListPart,
+    requireListPage,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    makeContext,
+    nerdgraph,
+    isForbidden,
+    nrqlString,
+    listAccounts
+} from "./api"
+import { fetchNewRelicCostData, fetchUsageSummary } from "./cost_data"
+import {
+    entityQueryFor,
+    entityFieldsGql,
+    conditionFieldsGql,
+    mapAccount,
+    mapCondition,
+    mapEntity,
+    mapPolicy,
+    parseScopedId
+} from "./mappers"
+import {
+    defaultMetricsWindowMs,
+    usageMetricsWindowMs,
+    rangeOrDefault,
+    apmSeries,
+    browserSeries,
+    hostSeries,
+    syntheticSeries,
+    conditionSeries,
+    usageSeries
+} from "./metrics"
+import { parseRates } from "./rates"
+import { resolveRegion } from "./regions"
+import {
+    usageSummaryKey,
+    renderNewRelicDetail,
+    renderNewRelicSidebar
+} from "./render"
+
+func maxEntityPages() number { return 500 }
+func maxAlertPages() number { return 1000 }
+func maxAlertAccounts() number { return 1000 }
+
+func incidentPreferences() string[] {
+    return ["PER_POLICY", "PER_CONDITION", "PER_CONDITION_AND_TARGET"]
+}
+
+func monitorUpdateOp(monitorType: string) Json {
+    if monitorType == "SIMPLE" {
+        return Json { mutation: "syntheticsUpdateSimpleMonitor", input: "SyntheticsUpdateSimpleMonitorInput" }
+    }
+    if monitorType == "BROWSER" {
+        return Json { mutation: "syntheticsUpdateSimpleBrowserMonitor", input: "SyntheticsUpdateSimpleBrowserMonitorInput" }
+    }
+    if monitorType == "SCRIPT_API" {
+        return Json { mutation: "syntheticsUpdateScriptApiMonitor", input: "SyntheticsUpdateScriptApiMonitorInput" }
+    }
+    if monitorType == "SCRIPT_BROWSER" {
+        return Json { mutation: "syntheticsUpdateScriptBrowserMonitor", input: "SyntheticsUpdateScriptBrowserMonitorInput" }
+    }
+    if monitorType == "STEP_MONITOR" {
+        return Json { mutation: "syntheticsUpdateStepMonitor", input: "SyntheticsUpdateStepMonitorInput" }
+    }
+    if monitorType == "BROKEN_LINKS" {
+        return Json { mutation: "syntheticsUpdateBrokenLinksMonitor", input: "SyntheticsUpdateBrokenLinksMonitorInput" }
+    }
+    if monitorType == "CERT_CHECK" {
+        return Json { mutation: "syntheticsUpdateCertCheckMonitor", input: "SyntheticsUpdateCertCheckMonitorInput" }
+    }
+    return jsonValue(null)
+}
+
+func conditionUpdateOp(condType: string) Json {
+    if condType == "STATIC" {
+        return Json { mutation: "alertsNrqlConditionStaticUpdate", input: "AlertsNrqlConditionUpdateStaticInput" }
+    }
+    if condType == "BASELINE" {
+        return Json { mutation: "alertsNrqlConditionBaselineUpdate", input: "AlertsNrqlConditionUpdateBaselineInput" }
+    }
+    if condType == "OUTLIER" {
+        return Json { mutation: "alertsNrqlConditionOutlierUpdate", input: "AlertsNrqlConditionUpdateOutlierInput" }
+    }
+    return jsonValue(null)
+}
+
+func alertAccountWindow(accounts: Json[]) Json {
+    limit := maxAlertAccounts()
+    if accounts.length <= limit {
+        return Json { nowList: accounts, laterList: [] }
+    }
+    ordered := sorted(accounts, (a: Json, b: Json) => a.num("id") - b.num("id"))
+    minute := floor(now() / 60000)
+    frac := (minute * 0.61803398875) % 1
+    start := floor(frac * ordered.length)
+    rotated := concat(slice(ordered, start, ordered.length), slice(ordered, 0, start))
+    return Json {
+        nowList: slice(rotated, 0, limit),
+        laterList: slice(rotated, limit, rotated.length)
+    }
+}
+
+func showStat(fields: Json, key: string, suffix: string) string {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return "—" }
+    return v.asText() + suffix
+}
+
+export func createNewRelicClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    regRes := resolveRegion(credentials.text("region"))
+    if !regRes.flag("ok") {
+        return null
+    }
+    region := regRes.get("region")
+    caCert := credentials.text("caCert")
+    httpService := httpOf(services)
+    ctx := makeContext(apiKey, region, caCert)
+
+    rawAccount := trim(credentials.text("accountId"))
+    var usageAccountId = jsonValue(null)
+    if rawAccount != "" {
+        parsedAcc := parseNumber(rawAccount)
+        if !finite(parsedAcc) || floor(parsedAcc) != parsedAcc {
+            return null
+        }
+        usageAccountId = jsonValue(parsedAcc)
+    }
+
+    ratesRes := parseRates(credentials)
+    if !ratesRes.flag("ok") {
+        return null
+    }
+    rates := ratesRes.get("rates")
+
+    var hasAccountsCache = false
+    var cachedAccounts: Json[] = []
+
+    loadAccounts := () => {
+        if hasAccountsCache {
+            return Json { ok: true, accounts: cachedAccounts }
+        }
+        res := listAccounts(ctx, httpService)
+        if !res.flag("ok") { return res }
+        cachedAccounts = res.rows("accounts")
+        hasAccountsCache = true
+        return Json { ok: true, accounts: cachedAccounts }
+    }
+
+    accountById := (idNum: number) => {
+        aRes := loadAccounts()
+        if aRes.flag("ok") {
+            for a in aRes.rows("accounts") {
+                if a.num("id") == idNum { return a }
+            }
+        }
+        return Json { id: idNum, name: "" + idNum }
+    }
+
+    searchEntities := (queryStr: string) => {
+        path := "actor.entitySearch.results"
+        var all: Json[] = []
+        var cursorVal = jsonValue(null)
+        gql := "query($query: String!, $cursor: String) {\n  actor { entitySearch(query: $query) { results(cursor: $cursor) { nextCursor entities { " + entityFieldsGql() + " } } } }\n}"
+        limit := maxEntityPages()
+        var page = 0
+        for page < limit {
+            res := nerdgraph(ctx, httpService, gql, Json { query: queryStr, cursor: cursorVal }, true)
+            if !res.flag("ok") {
+                return Json {
+                    ok: false,
+                    status: res.num("status"),
+                    errorClass: res.text("errorClass"),
+                    items: [],
+                    error: res.text("error")
+                }
+            }
+            resultsObj := res.get("data").get("actor").get("entitySearch").get("results")
+            checked := requireListPage(resultsObj, "New Relic", path, "entities")
+            if !checked.flag("ok") {
+                return Json { ok: false, status: 0, errorClass: "", items: [], error: checked.text("error") }
+            }
+            pageRows := checked.rows("items")
+            for row in pageRows {
+                all.push(row)
+            }
+            nextCursor := resultsObj.kind() == "object" ? resultsObj.text("nextCursor") : ""
+            if nextCursor == "" {
+                var whole: Json[] = []
+                for row in all {
+                    if row.present() && row.kind() != "null" { whole.push(row) }
+                }
+                if whole.length != all.length {
+                    lpErr := listPageError("New Relic", path, "entities", jsonValue(all), jsonValue(null))
+                    return Json { ok: false, status: 0, errorClass: "", items: [], error: lpErr.errorMessage() }
+                }
+                return Json { ok: true, status: 200, errorClass: "", items: whole }
+            }
+            cursorVal = jsonValue(nextCursor)
+            page = page + 1
+        }
+        truncErr := listTruncatedError("New Relic", path, all.length, limit, 0)
+        return Json { ok: false, status: 0, errorClass: "", items: [], error: truncErr.errorMessage() }
+    }
+
+    policiesIn := (account: Json) => {
+        path := "actor.account.alerts.policiesSearch"
+        var all: Json[] = []
+        var cursorVal = jsonValue(null)
+        gql := "query($accountId: Int!, $cursor: String) {\n  actor { account(id: $accountId) { alerts { policiesSearch(cursor: $cursor) { nextCursor policies { id name incidentPreference accountId } } } } }\n}"
+        limit := maxAlertPages()
+        var page = 0
+        for page < limit {
+            res := nerdgraph(ctx, httpService, gql, Json { accountId: account.num("id"), cursor: cursorVal }, false)
+            if !res.flag("ok") {
+                return Json { ok: false, status: res.num("status"), errorClass: res.text("errorClass"), items: [], error: res.text("error") }
+            }
+            psObj := res.get("data").get("actor").get("account").get("alerts").get("policiesSearch")
+            checked := requireListPage(psObj, "New Relic", path, "policies")
+            if !checked.flag("ok") {
+                return Json { ok: false, status: 0, errorClass: "", items: [], error: checked.text("error") }
+            }
+            for row in checked.rows("items") { all.push(row) }
+            nextCursor := psObj.kind() == "object" ? psObj.text("nextCursor") : ""
+            if nextCursor == "" {
+                return Json { ok: true, status: 200, errorClass: "", items: all }
+            }
+            cursorVal = jsonValue(nextCursor)
+            page = page + 1
+        }
+        truncErr := listTruncatedError("New Relic", path, all.length, limit, 0)
+        return Json { ok: false, status: 0, errorClass: "", items: [], error: truncErr.errorMessage() }
+    }
+
+    conditionsIn := (account: Json) => {
+        path := "actor.account.alerts.nrqlConditionsSearch"
+        var all: Json[] = []
+        var cursorVal = jsonValue(null)
+        gql := "query($accountId: Int!, $cursor: String) {\n  actor { account(id: $accountId) { alerts { nrqlConditionsSearch(cursor: $cursor) { nextCursor nrqlConditions { " + conditionFieldsGql() + " } } } } }\n}"
+        limit := maxAlertPages()
+        var page = 0
+        for page < limit {
+            res := nerdgraph(ctx, httpService, gql, Json { accountId: account.num("id"), cursor: cursorVal }, false)
+            if !res.flag("ok") {
+                return Json { ok: false, status: res.num("status"), errorClass: res.text("errorClass"), items: [], error: res.text("error") }
+            }
+            csObj := res.get("data").get("actor").get("account").get("alerts").get("nrqlConditionsSearch")
+            checked := requireListPage(csObj, "New Relic", path, "nrqlConditions")
+            if !checked.flag("ok") {
+                return Json { ok: false, status: 0, errorClass: "", items: [], error: checked.text("error") }
+            }
+            for row in checked.rows("items") { all.push(row) }
+            nextCursor := csObj.kind() == "object" ? csObj.text("nextCursor") : ""
+            if nextCursor == "" {
+                return Json { ok: true, status: 200, errorClass: "", items: all }
+            }
+            cursorVal = jsonValue(nextCursor)
+            page = page + 1
+        }
+        truncErr := listTruncatedError("New Relic", path, all.length, limit, 0)
+        return Json { ok: false, status: 0, errorClass: "", items: [], error: truncErr.errorMessage() }
+    }
+
+    listAlertResources := (accountId: string, typeId: string) => {
+        aRes := loadAccounts()
+        if !aRes.flag("ok") { return Json { ok: false, items: [], error: aRes.text("error") } }
+        accounts := aRes.rows("accounts")
+        win := alertAccountWindow(accounts)
+        nowList := win.rows("nowList")
+        laterList := win.rows("laterList")
+        var tracked = true
+        if laterList.length > 0 {
+            var prefixes: string[] = []
+            for a in laterList {
+                prefixes.push(accountId + ":" + typeId + ":" + a.num("id") + ":")
+            }
+            tracked = reportUnreadListPart(Json { idPrefixes: prefixes })
+        }
+        reading := tracked ? nowList : accounts
+        var out: Json[] = []
+        var refusalCount = 0
+        var firstRefusalErr = ""
+        for a in reading {
+            if typeId == "alert-policy" {
+                pRes := policiesIn(a)
+                if !pRes.flag("ok") {
+                    if pRes.num("status") == 403 {
+                        if firstRefusalErr == "" { firstRefusalErr = pRes.text("error") }
+                        refusalCount = refusalCount + 1
+                        continue
+                    }
+                    return Json { ok: false, items: [], error: pRes.text("error") }
+                }
+                for p in pRes.rows("items") {
+                    out.push(mapPolicy(accountId, a, p))
+                }
+            } else {
+                cRes := conditionsIn(a)
+                if !cRes.flag("ok") {
+                    if cRes.num("status") == 403 {
+                        if firstRefusalErr == "" { firstRefusalErr = cRes.text("error") }
+                        refusalCount = refusalCount + 1
+                        continue
+                    }
+                    return Json { ok: false, items: [], error: cRes.text("error") }
+                }
+                pRes := policiesIn(a)
+                if !pRes.flag("ok") {
+                    if pRes.num("status") == 403 {
+                        if firstRefusalErr == "" { firstRefusalErr = pRes.text("error") }
+                        refusalCount = refusalCount + 1
+                        continue
+                    }
+                    return Json { ok: false, items: [], error: pRes.text("error") }
+                }
+                var policyNames = Json {}
+                for p in pRes.rows("items") {
+                    pid := p.text("id")
+                    pName := p.text("name") != "" ? p.text("name") : pid
+                    if pid != "" { policyNames = policyNames.set(pid, jsonValue(pName)) }
+                }
+                for c in cRes.rows("items") {
+                    out.push(mapCondition(accountId, a, c, policyNames))
+                }
+            }
+        }
+        if reading.length > 0 && refusalCount == reading.length {
+            if !reportUnreadListPart(Json { idPrefixes: [""] }) {
+                return Json { ok: false, items: [], error: firstRefusalErr }
+            }
+            return Json { ok: true, items: [] }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    fetchCondition := (nrAccountId: number, conditionId: string) => {
+        gql := "query($accountId: Int!, $id: ID!) { actor { account(id: $accountId) { alerts { nrqlCondition(id: $id) { " + conditionFieldsGql() + " } } } } }"
+        res := nerdgraph(ctx, httpService, gql, Json { accountId: nrAccountId, id: conditionId }, false)
+        if !res.flag("ok") { return Json { ok: false, condition: null, error: res.text("error") } }
+        c := res.get("data").get("actor").get("account").get("alerts").get("nrqlCondition")
+        if c.kind() != "object" {
+            return Json { ok: false, condition: null, error: "New Relic plugin: alert condition " + conditionId + " not found" }
+        }
+        return Json { ok: true, condition: c }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "account" {
+            nrId := parseNumber(id)
+            account := accountById(nrId)
+            isUsage := usageAccountId.kind() == "number" && nrId == usageAccountId.asNum()
+            if !isUsage {
+                return Json { ok: true, item: mapAccount(accountId, region, account, usageAccountId, jsonValue(null)) }
+            }
+            sumRes := fetchUsageSummary(ctx, httpService, nrId, rates, now())
+            if !sumRes.flag("ok") {
+                return Json { ok: true, item: mapAccount(accountId, region, account, usageAccountId, jsonValue(null)) }
+            }
+            summary := sumRes.get("summary")
+            r := mapAccount(accountId, region, account, usageAccountId, summary.get("totalCost"))
+            outs := r.get("resolvedOutputs").set(usageSummaryKey(), jsonValue(summary.encode()))
+            return Json { ok: true, item: r.set("resolvedOutputs", outs) }
+        }
+        if typeId == "alert-policy" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return Json { ok: false, error: sc.text("error") } }
+            nrAccId := sc.num("nrAccountId")
+            policyId := sc.text("id")
+            gql := "query($accountId: Int!, $id: ID!) { actor { account(id: $accountId) { alerts { policy(id: $id) { id name incidentPreference accountId } } } } }"
+            res := nerdgraph(ctx, httpService, gql, Json { accountId: nrAccId, id: policyId }, false)
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            p := res.get("data").get("actor").get("account").get("alerts").get("policy")
+            if p.kind() != "object" {
+                return Json { ok: false, error: "New Relic plugin: alert policy " + policyId + " not found" }
+            }
+            return Json { ok: true, item: mapPolicy(accountId, accountById(nrAccId), p) }
+        }
+        if typeId == "alert-condition" {
+            sc := parseScopedId(id)
+            if !sc.flag("ok") { return Json { ok: false, error: sc.text("error") } }
+            nrAccId := sc.num("nrAccountId")
+            condId := sc.text("id")
+            cRes := fetchCondition(nrAccId, condId)
+            if !cRes.flag("ok") { return Json { ok: false, error: cRes.text("error") } }
+            c := cRes.get("condition")
+            account := accountById(nrAccId)
+            var policyNames = Json {}
+            if c.get("policyId").present() && c.get("policyId").kind() != "null" {
+                pRes := policiesIn(account)
+                if pRes.flag("ok") {
+                    for p in pRes.rows("items") {
+                        pid := p.text("id")
+                        pName := p.text("name") != "" ? p.text("name") : pid
+                        if pid != "" { policyNames = policyNames.set(pid, jsonValue(pName)) }
+                    }
+                }
+            }
+            return Json { ok: true, item: mapCondition(accountId, account, c, policyNames) }
+        }
+        if entityQueryFor(typeId) != "" {
+            sRes := searchEntities("id = " + nrqlString(id))
+            if !sRes.flag("ok") { return Json { ok: false, error: sRes.text("error") } }
+            items := sRes.rows("items")
+            var matched = jsonValue(null)
+            for e in items {
+                if e.text("guid") == id {
+                    matched = e
+                    break
+                }
+            }
+            if matched.kind() != "object" && items.length > 0 {
+                matched = items[0]
+            }
+            if matched.kind() != "object" {
+                return Json { ok: false, error: "New Relic plugin: entity " + id + " not found" }
+            }
+            return Json { ok: true, item: mapEntity(accountId, typeId, region, matched) }
+        }
+        return Json { ok: false, error: "New Relic plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    updateConditionInternal := (extId: string, condition: Json) => {
+        sc := parseScopedId(extId)
+        if !sc.flag("ok") { return Json { ok: false, error: sc.text("error") } }
+        nrAccId := sc.num("nrAccountId")
+        cid := sc.text("id")
+        cRes := fetchCondition(nrAccId, cid)
+        if !cRes.flag("ok") { return Json { ok: false, error: cRes.text("error") } }
+        cType := cRes.get("condition").text("type")
+        op := conditionUpdateOp(cType)
+        if op.kind() != "object" {
+            effType := cType != "" ? cType : "unknown"
+            return Json { ok: false, error: "New Relic plugin: conditions of type \"" + effType + "\" cannot be edited" }
+        }
+        gql := "mutation($accountId: Int!, $id: ID!, $condition: " + op.text("input") + "!) { " + op.text("mutation") + "(accountId: $accountId, id: $id, condition: $condition) { id } }"
+        res := nerdgraph(ctx, httpService, gql, Json { accountId: nrAccId, id: cid, condition }, false)
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        return Json { ok: true }
+    }
+
+    updateMonitorInternal := (resourceId: string, accountId: string, monitor: Json) => {
+        guid := externalIdOf(resourceId)
+        rRes := getResourceInternal("synthetic-monitor", resourceId, accountId)
+        if !rRes.flag("ok") { return Json { ok: false, error: rRes.text("error") } }
+        mType := rRes.get("item").get("fields").text("monitorType")
+        op := monitorUpdateOp(mType)
+        if op.kind() != "object" {
+            return Json { ok: false, error: "New Relic plugin: monitors of type \"" + mType + "\" cannot be edited" }
+        }
+        mutName := op.text("mutation")
+        gql := "mutation($guid: EntityGuid!, $monitor: " + op.text("input") + "!) { " + mutName + "(guid: $guid, monitor: $monitor) { errors { description type } } }"
+        res := nerdgraph(ctx, httpService, gql, Json { guid, monitor }, false)
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        mutObj := res.get("data").get(mutName)
+        var errs: Json[] = []
+        if mutObj.kind() == "object" { errs = mutObj.rows("errors") }
+        if errs.length > 0 {
+            var msgs: string[] = []
+            for e in errs {
+                d := e.text("description")
+                msgs.push(d != "" ? d : "update failed")
+            }
+            return Json { ok: false, error: "New Relic: " + join(msgs, "; ") }
+        }
+        return Json { ok: true }
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "account" {
+                aRes := loadAccounts()
+                if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+                var out: Json[] = []
+                for a in aRes.rows("accounts") {
+                    out.push(mapAccount(accountId, region, a, usageAccountId, jsonValue(null)))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "alert-policy" || typeId == "alert-condition" {
+                res := listAlertResources(accountId, typeId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("items"))
+            }
+            query := entityQueryFor(typeId)
+            if query == "" {
+                return ClientReply.Err("New Relic plugin: unknown resource type \"" + typeId + "\"", 0)
+            }
+            sRes := searchEntities(query)
+            if !sRes.flag("ok") {
+                if isForbidden(sRes) && reportUnreadListPart(Json { idPrefixes: [""] }) {
+                    return ClientReply.Ok(jsonValue([]))
+                }
+                return ClientReply.Err(sRes.text("error"), sRes.num("status"))
+            }
+            var out: Json[] = []
+            for e in sRes.rows("items") {
+                out.push(mapEntity(accountId, typeId, region, e))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            item := res.get("item")
+            outVal := item.get("resolvedOutputs").get(outputKey)
+            if outVal.exists() && outVal.present() {
+                return ClientReply.Ok(jsonValue(outVal.asText()))
+            }
+            fVal := item.get("fields").get(outputKey)
+            if fVal.exists() && fVal.present() {
+                return ClientReply.Ok(jsonValue(fVal.asText()))
+            }
+            return ClientReply.Err("New Relic plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceInternal(resourceTypeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            f := res.get("item").get("fields")
+            severity := f.text("alertSeverity")
+            sevVariant := severity == "CRITICAL"
+                ? "status-error"
+                : (severity == "WARNING"
+                    ? "status-degraded"
+                    : (severity == "NOT_ALERTING" ? "status-healthy" : "default"))
+            severityStat := Json {
+                label: "Alerts",
+                value: severity != "" ? toLower(replace(severity, "_", " ")) : "—",
+                variant: sevVariant
+            }
+            if resourceTypeId == "account" {
+                mtdStr := f.get("monthToDate").kind() == "number"
+                    ? "$" + numberText(f.num("monthToDate"), "en-US", "", 0, 0)
+                    : "—"
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Estimated month to date", value: mtdStr }
+                ]))
+            }
+            if resourceTypeId == "apm-application" {
+                return ClientReply.Ok(jsonValue([
+                    severityStat,
+                    Json { label: "Apdex", value: showStat(f, "apdex", "") },
+                    Json { label: "Response time", value: showStat(f, "responseTimeMs", " ms") },
+                    Json { label: "Error rate", value: showStat(f, "errorRate", "%") }
+                ]))
+            }
+            if resourceTypeId == "browser-application" {
+                return ClientReply.Ok(jsonValue([
+                    severityStat,
+                    Json { label: "Page load", value: showStat(f, "pageLoadTime", " s") },
+                    Json { label: "JS errors", value: showStat(f, "jsErrorRate", "%") }
+                ]))
+            }
+            if resourceTypeId == "host" {
+                return ClientReply.Ok(jsonValue([
+                    severityStat,
+                    Json { label: "CPU", value: showStat(f, "cpuPercent", "%") },
+                    Json { label: "Memory", value: showStat(f, "memoryPercent", "%") }
+                ]))
+            }
+            if resourceTypeId == "synthetic-monitor" {
+                return ClientReply.Ok(jsonValue([
+                    severityStat,
+                    Json { label: "Status", value: showStat(f, "status", "") },
+                    Json { label: "Success rate", value: showStat(f, "successRate", "%") }
+                ]))
+            }
+            if resourceTypeId == "alert-condition" {
+                enabled := f.get("enabled").kind() == "boolean" && f.flag("enabled")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Enabled", value: enabled ? "Yes" : "No" }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : Json {}
+            id := externalIdOf(resourceId)
+            timeWindow := rangeOrDefault(timeRange, defaultMetricsWindowMs())
+
+            if resourceTypeId == "account" {
+                nrId := parseNumber(id)
+                uRange := rangeOrDefault(timeRange, usageMetricsWindowMs())
+                res := usageSeries(ctx, httpService, nrId, uRange)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if resourceTypeId == "apm-application" ||
+                resourceTypeId == "browser-application" ||
+                resourceTypeId == "host" ||
+                resourceTypeId == "synthetic-monitor" {
+                rRes := getResourceInternal(resourceTypeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                fields := rRes.get("item").get("fields")
+                nrAccId := parseNumber(fields.text("nrAccountId"))
+                if !finite(nrAccId) || floor(nrAccId) != nrAccId {
+                    return ClientReply.Ok(jsonValue([]))
+                }
+                if resourceTypeId == "apm-application" {
+                    res := apmSeries(ctx, httpService, nrAccId, id, timeWindow)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                    return ClientReply.Ok(res.get("series"))
+                }
+                if resourceTypeId == "browser-application" {
+                    res := browserSeries(ctx, httpService, nrAccId, id, timeWindow)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                    return ClientReply.Ok(res.get("series"))
+                }
+                if resourceTypeId == "host" {
+                    res := hostSeries(ctx, httpService, nrAccId, id, timeWindow)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                    return ClientReply.Ok(res.get("series"))
+                }
+                monitorId := fields.text("monitorId")
+                if monitorId == "" { return ClientReply.Ok(jsonValue([])) }
+                res := syntheticSeries(ctx, httpService, nrAccId, monitorId, timeWindow)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if resourceTypeId == "alert-condition" {
+                sc := parseScopedId(id)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                nrAccId := sc.num("nrAccountId")
+                cRes := fetchCondition(nrAccId, sc.text("id"))
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                nrqlObj := cRes.get("condition").get("nrql")
+                dataAcc := nrqlObj.kind() == "object" && nrqlObj.get("dataAccountId").kind() == "number"
+                    ? nrqlObj.num("dataAccountId")
+                    : nrAccId
+                queryStr := nrqlObj.kind() == "object" ? nrqlObj.text("query") : ""
+                res := conditionSeries(ctx, httpService, dataAcc, queryStr, timeWindow)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchCostData: (opts: Json) => {
+            dateRange := opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("costRange").kind() == "object"
+                    ? opts.get("costRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            if usageAccountId.kind() != "number" {
+                return ClientReply.Err("Pick a usage account under Edit credentials: New Relic records usage in the organization's parent (or reporting) account, and cost is read from there.", 0)
+            }
+            res := fetchNewRelicCostData(ctx, httpService, usageAccountId.asNum(), rates, dateRange, now())
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId != "alert-policy" {
+                return ClientReply.Err("New Relic plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+            }
+            aRes := loadAccounts()
+            var accounts: Json[] = []
+            if aRes.flag("ok") { accounts = aRes.rows("accounts") }
+            var opts: Json[] = []
+            for a in accounts {
+                aidStr := "" + a.num("id")
+                opts.push(Json { id: aidStr, label: a.text("name"), description: aidStr })
+            }
+            var accField = Json {
+                key: "nrAccountId",
+                label: "Account",
+                kind: "select",
+                required: true,
+                description: "The New Relic account the policy belongs to.",
+                options: opts
+            }
+            if usageAccountId.kind() == "number" {
+                accField = accField.set("defaultValue", jsonValue("" + usageAccountId.asNum()))
+            } else if accounts.length > 0 {
+                accField = accField.set("defaultValue", jsonValue("" + accounts[0].num("id")))
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    accField,
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "Production services"
+                    },
+                    Json {
+                        key: "incidentPreference",
+                        label: "Incident preference",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "PER_CONDITION",
+                        description: "How violations of this policy's conditions are grouped into incidents.",
+                        options: [
+                            Json { id: "PER_POLICY", label: "One incident per policy" },
+                            Json { id: "PER_CONDITION", label: "One incident per condition" },
+                            Json { id: "PER_CONDITION_AND_TARGET", label: "One incident per condition and entity" }
+                        ]
+                    }
+                ]
+            })
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId != "alert-policy" {
+                return ClientReply.Err("New Relic plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+            }
+            rawAcc := trim(fields.text("nrAccountId"))
+            nrAccId := rawAcc != ""
+                ? parseNumber(rawAcc)
+                : (usageAccountId.kind() == "number" ? usageAccountId.asNum() : -0.5)
+            if !finite(nrAccId) || floor(nrAccId) != nrAccId {
+                return ClientReply.Err("New Relic plugin: pick an account", 0)
+            }
+            name := trim(fields.text("name"))
+            if name == "" {
+                return ClientReply.Err("New Relic plugin: a policy needs a name", 0)
+            }
+            rawPref := fields.text("incidentPreference")
+            pref := includes(incidentPreferences(), rawPref) ? rawPref : "PER_CONDITION"
+            gql := "mutation($accountId: Int!, $policy: AlertsPolicyInput!) { alertsPolicyCreate(accountId: $accountId, policy: $policy) { id name incidentPreference accountId } }"
+            res := nerdgraph(ctx, httpService, gql, Json {
+                accountId: nrAccId,
+                policy: Json { name, incidentPreference: pref }
+            }, false)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            created := res.get("data").get("alertsPolicyCreate")
+            if created.kind() != "object" {
+                return ClientReply.Err("New Relic plugin: policy create returned nothing", 0)
+            }
+            return ClientReply.Ok(mapPolicy(accountId, accountById(nrAccId), created))
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            id := externalIdOf(resourceId)
+
+            if typeId == "alert-policy" {
+                sc := parseScopedId(id)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                nrAccId := sc.num("nrAccountId")
+                policyId := sc.text("id")
+                var policy = Json {}
+                if fields.get("name").exists() && trim(fields.text("name")) != "" {
+                    policy = policy.set("name", jsonValue(trim(fields.text("name"))))
+                }
+                if fields.get("incidentPreference").exists() && includes(incidentPreferences(), fields.text("incidentPreference")) {
+                    policy = policy.set("incidentPreference", jsonValue(fields.text("incidentPreference")))
+                }
+                gql := "mutation($accountId: Int!, $id: ID!, $policy: AlertsPolicyUpdateInput!) { alertsPolicyUpdate(accountId: $accountId, id: $id, policy: $policy) { id name incidentPreference accountId } }"
+                res := nerdgraph(ctx, httpService, gql, Json { accountId: nrAccId, id: policyId, policy }, false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                updated := res.get("data").get("alertsPolicyUpdate")
+                if updated.kind() != "object" {
+                    return ClientReply.Err("New Relic plugin: policy update returned nothing", 0)
+                }
+                return ClientReply.Ok(mapPolicy(accountId, accountById(nrAccId), updated))
+            }
+            if typeId == "alert-condition" {
+                var cond = Json {}
+                if fields.get("name").exists() && trim(fields.text("name")) != "" {
+                    cond = cond.set("name", jsonValue(trim(fields.text("name"))))
+                }
+                if fields.get("description").exists() {
+                    cond = cond.set("description", jsonValue(fields.text("description")))
+                }
+                if fields.get("runbookUrl").exists() {
+                    cond = cond.set("runbookUrl", jsonValue(fields.text("runbookUrl")))
+                }
+                uRes := updateConditionInternal(id, cond)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+                return ClientReply.Ok(got.get("item"))
+            }
+            if typeId == "synthetic-monitor" {
+                var mon = Json {}
+                if fields.get("name").exists() && trim(fields.text("name")) != "" {
+                    mon = mon.set("name", jsonValue(trim(fields.text("name"))))
+                }
+                if fields.get("period").exists() && fields.text("period") != "" {
+                    mon = mon.set("period", jsonValue(fields.text("period")))
+                }
+                uRes := updateMonitorInternal(resourceId, accountId, mon)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), 0) }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+                return ClientReply.Ok(got.get("item"))
+            }
+            return ClientReply.Err("New Relic plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            id := externalIdOf(resourceId)
+
+            if typeId == "alert-policy" {
+                sc := parseScopedId(id)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                res := nerdgraph(
+                    ctx,
+                    httpService,
+                    "mutation($accountId: Int!, $id: ID!) { alertsPolicyDelete(accountId: $accountId, id: $id) { id } }",
+                    Json { accountId: sc.num("nrAccountId"), id: sc.text("id") },
+                    false
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "alert-condition" {
+                sc := parseScopedId(id)
+                if !sc.flag("ok") { return ClientReply.Err(sc.text("error"), 0) }
+                res := nerdgraph(
+                    ctx,
+                    httpService,
+                    "mutation($accountId: Int!, $id: ID!) { alertsConditionDelete(accountId: $accountId, id: $id) { id } }",
+                    Json { accountId: sc.num("nrAccountId"), id: sc.text("id") },
+                    false
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "synthetic-monitor" {
+                res := nerdgraph(
+                    ctx,
+                    httpService,
+                    "mutation($guid: EntityGuid!) { syntheticsDeleteMonitor(guid: $guid) { deletedGuid } }",
+                    Json { guid: id },
+                    false
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "dashboard" {
+                res := nerdgraph(
+                    ctx,
+                    httpService,
+                    "mutation($guid: EntityGuid!) { dashboardDelete(guid: $guid) { status errors { description type } } }",
+                    Json { guid: id },
+                    false
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                delObj := res.get("data").get("dashboardDelete")
+                var errs: Json[] = []
+                if delObj.kind() == "object" { errs = delObj.rows("errors") }
+                if errs.length > 0 {
+                    var msgs: string[] = []
+                    for e in errs {
+                        d := e.text("description")
+                        msgs.push(d != "" ? d : "delete failed")
+                    }
+                    return ClientReply.Err("New Relic: " + join(msgs, "; "), 0)
+                }
+                return ClientReply.Void
+            }
+            if typeId == "workload" {
+                res := nerdgraph(
+                    ctx,
+                    httpService,
+                    "mutation($guid: EntityGuid!) { workloadDelete(guid: $guid) { guid } }",
+                    Json { guid: id },
+                    false
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("New Relic plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            accountId := resource.text("accountId") != "" ? resource.text("accountId") : args.text("accountId")
+            id := externalIdOf(resourceId)
+
+            if typeId == "alert-condition" && (actionId == "enable" || actionId == "disable") {
+                res := updateConditionInternal(id, Json { enabled: actionId == "enable" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Void
+            }
+            if typeId == "synthetic-monitor" && (actionId == "enable" || actionId == "disable") {
+                res := updateMonitorInternal(resourceId, accountId, Json { status: actionId == "enable" ? "ENABLED" : "DISABLED" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("New Relic plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderNewRelicDetail(resource, region, rates, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderNewRelicSidebar(resource)
+    }
+}

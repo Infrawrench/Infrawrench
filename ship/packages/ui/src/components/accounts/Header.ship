@@ -1,0 +1,71 @@
+import { trim } from "std/str"
+import { findPlugin, pluginLogoSvg } from "@infrawrench/ship-plugins"
+import { focusControl } from "std/app"
+import { renameAccountSmart } from "@infrawrench/ship-ui-core/accounts"
+import { AccountRow } from "@infrawrench/ship-ui-core/models"
+
+export func AccountHeader(account: AccountRow, scope: string, org: string, token: string, apps: bool, checks: bool,
+    renamed: (name: string) => void, modal: (mode: string) => void, notify: (message: string) => void) {
+    var current = ""
+    var editing = false
+    var saving = false
+    var draft = ""
+    if current != scope {
+        current = scope
+        editing = false
+        saving = false
+        draft = ""
+    }
+    save := () => {
+        if saving { return }
+        name := trim(draft)
+        if name == "" || name == account.displayName { editing = false; return }
+        saving = true
+        spawn (() => {
+            result := renameAccountSmart(org,token,account.id,name)
+            if current != scope { return }
+            saving = false
+            if result != "ok" { notify(result); return }
+            editing = false
+            renamed(name)
+        })()
+    }
+    action := "text-xs text-on-surface-faint hover:text-on-surface px-2 py-1 rounded hover:bg-surface-overlay"
+    return (
+        <div class="mb-6 flex items-start justify-between gap-2 shrink-0">
+            <div class="flex min-w-0 items-center gap-3">
+                {pluginLogoSvg(account.pluginId) != "" ? <icon svg={pluginLogoSvg(account.pluginId)} class="size-8 shrink-0" /> : null}
+                <div class="flex min-w-0 flex-col">
+                    {editing ? (
+                        <div class="flex items-center gap-2">
+                            <input id="account-rename-input" ariaLabel="Account name" value={draft} disabled={saving}
+                                onInput={(v: string) => { draft = v }} onSubmit={save}
+                                onKeyDown={(key: string) => { if key == "escape" && !saving { editing = false } }}
+                                class="w-[227px] min-w-0 px-2 py-1 text-lg font-semibold bg-transparent border border-border rounded focus:border-accent text-on-surface" />
+                            <button disabled={saving} class="px-2 py-1 text-xs bg-accent text-on-accent rounded hover:bg-accent-hover disabled:opacity-50" onClick={save}>Save</button>
+                            <button disabled={saving} class="px-2 py-1 text-xs text-on-surface-muted hover:text-on-surface hover:bg-surface-overlay rounded disabled:opacity-50"
+                                onClick={() => { editing = false }}>Cancel</button>
+                        </div>
+                    ) : <h1 class="text-lg font-semibold text-on-surface truncate">{account.displayName}</h1>}
+                    <span class="text-xs text-on-surface-muted mt-0.5">{findPlugin(account.pluginId).displayName}</span>
+                </div>
+            </div>
+            <div class="flex items-center gap-1 flex-wrap">
+                {!editing ? (
+                    <div class="flex items-center gap-1 flex-wrap">
+                        <button class={action} onClick={() => {
+                            draft = account.displayName
+                            editing = true
+                            focusControl("account-rename-input")
+                        }}>Rename</button>
+                        <button class={action} onClick={() => { modal("credentials") }}>Update credentials</button>
+                        {org != "" ? <button class={action} onClick={() => { modal("terraform") }}>Export to Terraform</button> : null}
+                        {apps ? <button class={action} onClick={() => { modal("apps") }}>Change apps</button> : null}
+                        {checks ? <button class={action} onClick={() => { modal("check") }}>Check credentials</button> : null}
+                    </div>
+                ) : null}
+                <button disabled={saving} class="text-xs text-on-surface-faint hover:text-danger px-2 py-1 rounded hover:bg-red-500/10" onClick={() => { modal("remove") }}>Remove</button>
+            </div>
+        </div>
+    )
+}

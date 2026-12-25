@@ -1,0 +1,39 @@
+import { queryParam } from "std/router"
+import {
+    loadSettingsRawJson,
+    settingsApiDelete,
+    settingsApiPatch,
+    settingsApiPost,
+    settingsApiPut,
+} from "@infrawrench/ship-ui-core/settings-api"
+import { Workspace } from "../../../state/Workspace"
+
+// Keep a snapshot of the target instead of consulting the selected
+// organization or settings section after a network round trip.
+export struct SettingsRequest {
+    orgId: string
+    token: string
+    revision: number
+    workspace: number
+    lookup: number
+    section: string
+    method: string
+    path: string
+    body: string
+    notice: string
+}
+
+export func currentRequest(app: Workspace, job: SettingsRequest) bool {
+    return job.workspace == app.session.revision && job.orgId == app.session.orgId &&
+        job.token == app.session.token && job.revision == app.settings.revision &&
+        queryParam(app.nav.route, "section") == job.section
+}
+
+export func sendSettings(job: SettingsRequest) string {
+    if job.method == "GET" { return loadSettingsRawJson(job.orgId,job.token,job.path) }
+    if job.method == "POST" { return settingsApiPost(job.orgId,job.token,job.path,job.body) }
+    if job.method == "PUT" { return settingsApiPut(job.orgId,job.token,job.path,job.body) }
+    if job.method == "PATCH" { return settingsApiPatch(job.orgId,job.token,job.path,job.body) }
+    if job.method == "DELETE" { return settingsApiDelete(job.orgId,job.token,job.path) }
+    return Json { error: "Unsupported settings action." }.encode()
+}

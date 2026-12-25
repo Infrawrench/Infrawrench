@@ -1,0 +1,331 @@
+import { Bytes, noBytes } from "std/bytes"
+import { jsonValue } from "std/json"
+import { check, primaryKey, table } from "std/orm"
+import { MemoryDb, Records, memoryDb, records, sql, readRows } from "std/sqlite"
+import { uuid } from "std/crypto"
+import { vaultRemove } from "@infrawrench/ship-storage/vault"
+import { prepare } from "./schema"
+import { createKey, unlock, seal, unseal } from "./archive"
+
+[table("local_agent_state")]
+[check(slot == 1)]
+struct StoredImage {
+    [primaryKey] slot: number
+    id: string
+    payload: Bytes
+}
+
+export struct AgentStore {
+    path: string
+    handle: Handle
+}
+
+export struct Handle {
+    id: string
+    key: Bytes
+    locked: bool
+}
+
+func locked() Handle {
+    return Handle { id: "", key: noBytes(), locked: true }
+}
+
+func initialize(path: string, images: Records<StoredImage>, id: string, key: Bytes) bool {
+    store := memoryDb()
+    ready := prepare(store, path)
+    payload := ready ? seal(id, key, store) : noBytes()
+    store.close()
+    return payload.present() && images.insert({ slot: 1, id, payload })
+}
+
+// Only create a key on first write. If another window gets there first,
+// discard our new vault entry and open the winner's image.
+func handleFor(path: string, writing: bool) Handle {
+    query := sql`SELECT id FROM ${StoredImage} WHERE slot = 1`
+    var current = readRows(path, query)
+    if current.get("error").exists() { return locked() }
+    if current.rows("rows").length == 0 {
+        if !writing { return Handle { id: "", key: noBytes(), locked: false } }
+        id := uuid()
+        key := createKey(id)
+        if key.present() {
+            if initialize(path, records<StoredImage>(path), id, key) {
+                return Handle { id, key, locked: false }
+            }
+            vaultRemove("local agent storage", id)
+        }
+        current = readRows(path, query)
+    }
+    id := current.get("rows").at(0).text("id")
+    if id == "" { return locked() }
+    key := unlock(id)
+    return Handle { id, key, locked: !key.present() }
+}
+
+export func agentStore(path: string) AgentStore {
+    images := records<StoredImage>(path)
+    return AgentStore { path, handle: images.ensure() ? handleFor(path, false) : locked() }
+}
+
+func run(db: MemoryDb, path: string, step: Json) Json {
+    if !prepare(db, path) { return jsonValue(undefined) }
+    result := db.run(step)
+    return result.get("error").exists() ? jsonValue(undefined) : result
+}
+
+func freshRead(path: string, step: Json) Json {
+    db := memoryDb()
+    result := run(db, path, step)
+    db.close()
+    return result
+}
+
+// Commit only against the exact ciphertext we opened. A simultaneous writer
+// can win between read and update. Retry against its image without holding
+// any SQLite lock during vault access, migration or encryption.
+func transaction(store: AgentStore, step: Json, writing: bool, attempts: number) Json {
+    if store.handle.locked || attempts == 0 { return jsonValue(undefined) }
+    images := records<StoredImage>(store.path)
+    return match images.first({ slot: 1 }) {
+        ok(row) => runImage(store,images,row,step,writing,attempts)
+        err(e) => !writing && store.handle.id == "" && e.code == "NOT_FOUND" ? freshRead(store.path,step) : jsonValue(undefined)
+    }
+}
+
+func runImage(store: AgentStore, images: Records<StoredImage>, current: StoredImage, step: Json, writing: bool, attempts: number) Json {
+    handle := store.handle
+    if current.id != handle.id { return jsonValue(undefined) }
+    db := unseal(handle.id,handle.key,current.payload)
+    result := run(db,store.path,step)
+    payload := writing && result.exists() ? seal(handle.id,handle.key,db) : noBytes()
+    db.close()
+    if !writing || !result.exists() { return result }
+    if !payload.present() { return jsonValue(undefined) }
+    if images.update({ payload }, { slot: 1, id: handle.id, payload: current.payload }) { return result }
+    return transaction(store,step,true,attempts-1)
+}
+
+export func selectRows(store: AgentStore, step: Json) Json {
+    return transaction(store,step,false,1).get("rows")
+}
+
+export func executeStatement(store: AgentStore, step: Json) Json {
+    if store.handle.id == "" && !store.handle.locked { store.handle = handleFor(store.path,true) }
+    return transaction(store,step,true,5)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, fail } from "std/testing"
+    import { concatBytes, utf8, utf8Decoder } from "std/bytes"
+    import { randomBytes, sealBytes, openBytes } from "std/crypto"
+    import { tempFolder, readBytes } from "std/fs"
+    import { restoreDb, transact } from "std/sqlite"
+    import { contains } from "std/str"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import {
+        vaultWrite,
+        testVaultReset,
+        testVaultDeny,
+        testVaultClearDeny,
+        testVaultEntries
+    } from "@infrawrench/ship-storage/vault"
+
+    func openStore(path: string) AgentStore {
+        client := agentStore(path)
+        assert(!client.handle.locked, "Store unavailable")
+        return client
+    }
+
+    func flipByteAt(source: Bytes, idx: number) Bytes {
+        origByte := source.slice(idx, idx + 1)
+        altA := utf8("A")
+        altB := utf8("B")
+        flipped := origByte.base64() == altA.base64() ? altB : altA
+        return concatBytes([source.slice(0, idx), flipped, source.slice(idx + 1, source.size())])
+    }
+
+    [test]
+    func agent_state_reopens_stays_private_and_survives_concurrent_views() {
+        testVaultReset()
+        dir := tempFolder("ship-agent-store-")
+        defer dir.close()
+        defer testVaultReset()
+        path := dir.path() + "/data.db"
+
+        accountId := manageAccount(
+            path,
+            "create",
+            Json {
+                displayName: "Local test",
+                pluginId: "test",
+                credentials: Json { token: "secret token" }
+            }.encode()
+        )
+        assert(accountId != "")
+
+        first := openStore(path)
+        accRows := selectRows(first, sql`SELECT id FROM accounts`)
+        assert(accRows.equivalent(jsonValue([Json { id: accountId }])))
+        assertEq(readRows(path, sql`SELECT * FROM local_agent_state`).rows("rows").length, 0)
+
+        fieldsText := "{\"test\":\"sensitive text\"}"
+        inserted := executeStatement(
+            first,
+            sql`INSERT INTO agent_settings(account_id,plugin_id,resource_type_id,fields_json) VALUES(${accountId},'example','vm',${fieldsText})`
+        )
+        assert(inserted.exists())
+
+        other := openStore(path)
+        otherRows := selectRows(other, sql`SELECT fields_json FROM agent_settings`)
+        assert(otherRows.equivalent(jsonValue([Json { fields_json: fieldsText }])))
+
+        assert(executeStatement(other, sql`UPDATE agent_settings SET tool='claude-code'`).exists())
+        assert(executeStatement(first, sql`UPDATE agent_settings SET surface='t3-code'`).exists())
+
+        merged := selectRows(other, sql`SELECT tool,surface FROM agent_settings`)
+        assert(merged.equivalent(jsonValue([Json { tool: "claude-code", surface: "t3-code" }])))
+
+        rawDb := readBytes(path, 10000000)
+        assert(rawDb.present() && rawDb.size() > 0)
+        dec := utf8Decoder()
+        rawText := dec.decode(rawDb) + dec.finish()
+        assert(!contains(rawText, "sensitive text"))
+
+        images := records<StoredImage>(path)
+        origPayload := match images.first({ slot: 1 }) {
+            ok(row) => row.payload
+            err(_) => {
+                fail("expected stored image row")
+                noBytes()
+            }
+        }
+        assert(origPayload.size() > 43)
+        corrupt := flipByteAt(origPayload, 42)
+        assert(images.update({ payload: corrupt }, { slot: 1 }))
+
+        assert(!selectRows(first, sql`SELECT * FROM agent_settings`).exists())
+        assert(!executeStatement(other, sql`DELETE FROM agent_settings`).exists())
+
+        stillCorrupt := match images.first({ slot: 1 }) {
+            ok(row) => row.payload
+            err(_) => {
+                fail("expected corrupt image row")
+                noBytes()
+            }
+        }
+        assertEq(stillCorrupt.base64(), corrupt.base64())
+
+        assert(images.update({ payload: origPayload }, { slot: 1 }))
+        testVaultDeny("get", true)
+        lockedStore := agentStore(path)
+        assert(lockedStore.handle.locked)
+        testVaultClearDeny()
+    }
+
+    [test]
+    func v1_encrypted_agent_data_can_be_upgraded_and_read_back_by_desktop_format() {
+        testVaultReset()
+        dir := tempFolder("ship-agent-v1-")
+        defer dir.close()
+        defer testVaultReset()
+        path := dir.path() + "/data.db"
+        transact(path, "create", [sql`SELECT 1`])
+
+        id := uuid()
+        key := randomBytes(32)
+        assertEq(key.size(), 32)
+
+        v1Db := memoryDb()
+        defer v1Db.close()
+        applied := v1Db.apply([
+            sql`CREATE TABLE IF NOT EXISTS agent_settings (
+                id TEXT PRIMARY KEY DEFAULT 'default',
+                account_id TEXT NOT NULL,
+                plugin_id TEXT NOT NULL,
+                resource_type_id TEXT NOT NULL,
+                tool TEXT NOT NULL DEFAULT 'codex',
+                fields_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )`,
+            sql`CREATE TABLE IF NOT EXISTS agent_sessions (
+                id TEXT PRIMARY KEY,
+                repo TEXT NOT NULL,
+                project_name TEXT NOT NULL,
+                workspace_name TEXT,
+                account_id TEXT NOT NULL,
+                plugin_id TEXT NOT NULL,
+                resource_type_id TEXT NOT NULL,
+                tool TEXT NOT NULL DEFAULT 'codex',
+                branch_name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                vm_resource_id TEXT,
+                logs_json TEXT NOT NULL DEFAULT '[]',
+                setup_plan_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )`,
+            sql`CREATE INDEX IF NOT EXISTS agent_sessions_status_idx ON agent_sessions(status)`,
+            sql`INSERT INTO agent_settings(account_id,plugin_id,resource_type_id) VALUES('test','example','vm')`
+        ])
+        assert(applied)
+        assert(v1Db.setVersion(1))
+
+        aad := "agent-store-v1:" + id
+        payload := sealBytes(v1Db.snapshot(), key, aad)
+        assert(payload.present())
+
+        images := records<StoredImage>(path)
+        assert(images.ensure())
+        assert(images.insert({ slot: 1, id, payload }))
+        assert(vaultWrite("local agent storage", id, key.base64()))
+
+        next := openStore(path)
+        upgraded := selectRows(next, sql`SELECT tool,surface FROM agent_settings`)
+        assert(upgraded.equivalent(jsonValue([Json { tool: "codex", surface: "terminal" }])))
+
+        assert(executeStatement(next, sql`UPDATE agent_settings SET tool='claude-code'`).exists())
+
+        updatedPayload := match images.first({ slot: 1 }) {
+            ok(row) => row.payload
+            err(_) => {
+                fail("expected updated image row")
+                noBytes()
+            }
+        }
+        plain := openBytes(updatedPayload, key, aad)
+        assert(plain.present())
+
+        restored := restoreDb(plain)
+        defer restored.close()
+        toolRes := restored.run(sql`SELECT tool FROM agent_settings`)
+        assert(toolRes.rows("rows")[0].equivalent(Json { tool: "claude-code" }))
+        assertEq(restored.version(), 6)
+        tempAccounts := restored.run(sql`SELECT name FROM sqlite_master WHERE name='accounts'`)
+        assertEq(tempAccounts.rows("rows").length, 0)
+    }
+
+    [test]
+    func simultaneous_first_writes_preserve_both_rows_with_only_one_key() {
+        testVaultReset()
+        dir := tempFolder("ship-agent-race-")
+        defer dir.close()
+        defer testVaultReset()
+        path := dir.path() + "/data.db"
+        transact(path, "create", [sql`SELECT 1`])
+
+        a := openStore(path)
+        b := openStore(path)
+        assertEq(testVaultEntries("local agent storage").keys().length, 0)
+
+        t1 := spawn executeStatement(a, sql`INSERT INTO resources(id) VALUES('a')`)
+        t2 := spawn executeStatement(b, sql`INSERT INTO resources(id) VALUES('b')`)
+        r1 := t1.result()
+        r2 := t2.result()
+        assert(r1.exists() && r2.exists())
+
+        assertEq(testVaultEntries("local agent storage").keys().length, 1)
+        stored := selectRows(b, sql`SELECT id FROM resources ORDER BY id`)
+        assert(stored.equivalent(jsonValue([Json { id: "a" }, Json { id: "b" }])))
+    }
+}

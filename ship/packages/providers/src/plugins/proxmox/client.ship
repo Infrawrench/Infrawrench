@@ -1,0 +1,1586 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, lastIndexOf, toUpper, replace
+} from "std/str"
+import { round, min, max, fixed, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { testPattern } from "std/regex"
+import { externalIdOf, reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    createProxmoxConfig,
+    pveGet,
+    pvePost,
+    pvePut,
+    pveDelete,
+    pveWaitForTask
+} from "./api"
+import {
+    backupExternalId,
+    backupGuest,
+    bytesToGib,
+    cpuType,
+    epochIso,
+    memoryMb,
+    parseBackupExternalId,
+    parsePropertyString,
+    parseStorageExternalId,
+    pickAgentAddresses,
+    pickCtAddresses,
+    resizableVmDisks,
+    rrdTimeframe,
+    rrdToSeries,
+    sizeToGib,
+    summarizeNetworks,
+    summarizeVmDisks,
+    truthy,
+    vmStatus
+} from "./mappers"
+import {
+    rtCluster,
+    rtNode,
+    rtVm,
+    rtCt,
+    rtStorage,
+    rtBackup,
+    rtBackupJob,
+    rtPool,
+    rtHaResource,
+    rtHaRule,
+    rtFwRule,
+    rtSecurityGroup,
+    rtFwAlias,
+    rtIpset,
+    seg
+} from "./constants"
+import {
+    clusterResources,
+    invalidateCache,
+    locateGuest,
+    guestPath,
+    storagesWithContent,
+    storageContent,
+    makePveInstance
+} from "./helpers"
+import {
+    enrichKey,
+    renderProxmoxDetail,
+    renderProxmoxSidebar
+} from "./render"
+import { proxmoxCreateConfig, proxmoxCreateResource } from "./create"
+import { proxmoxInvokeAction, proxmoxPromptCommand } from "./actions"
+import { proxmoxVerifyCredentials } from "./preflight"
+import {
+    pveCiPreflight,
+    pveCiStart,
+    pveCiStatus,
+    pveCiTeardown,
+    pveCiListTagged
+} from "./ci_executor"
+
+func mapFirewallRule(r: Json) Json {
+    return Json {
+        pos: r.num("pos"),
+        "type": r.text("type") != "" ? r.text("type") : "in",
+        action: r.text("action"),
+        enable: truthy(r.get("enable")),
+        "macro": r.text("macro"),
+        proto: r.text("proto"),
+        source: r.text("source"),
+        dest: r.text("dest"),
+        sport: r.text("sport"),
+        dport: r.text("dport"),
+        iface: r.text("iface"),
+        log: r.text("log") != "" ? r.text("log") : "nolog",
+        comment: r.text("comment")
+    }
+}
+
+func describeRule(f: Json) string {
+    macroVal := f.text("macro")
+    proto := f.text("proto")
+    dport := f.text("dport")
+    var what = macroVal
+    if what == "" {
+        if proto != "" && dport != "" { what = proto + "/" + dport }
+        else if proto != "" { what = proto }
+        else if dport != "" { what = dport }
+        else { what = "any" }
+    }
+    src := f.text("source") != "" ? " from " + f.text("source") : ""
+    return toUpper(f.text("type")) + " " + f.text("action") + " " + what + src
+}
+
+func taskLine(t: Json) string {
+    iso := epochIso(t.get("starttime"))
+    start := replace(substring(iso, 0, min(len(iso), 19)), "T", " ")
+    tid := t.text("id") != "" ? " " + t.text("id") : ""
+    st := t.text("status") != "" ? t.text("status") : "running"
+    return start + " " + t.text("type") + tid + " " + t.text("user") + " " + st
+}
+
+func membersFromDetail(detail: Json) Json {
+    var row = detail
+    if detail.kind() == "array" {
+        items := detail.list()
+        row = items.length > 0 ? items[0] : jsonValue(null)
+    }
+    if row.kind() != "object" { return jsonValue(null) }
+    m := row.get("members")
+    return m.kind() == "array" ? m : jsonValue(null)
+}
+
+func buildUpdateParams(fields: Json, keyMap: Json, boolKeys: string[]) Json {
+    var params = Json {}
+    var del: string[] = []
+    for formKey in keyMap.keys() {
+        if !fields.get(formKey).exists() { continue }
+        apiKey := keyMap.text(formKey)
+        v := fields.text(formKey)
+        if includes(boolKeys, formKey) {
+            params = params.set(apiKey, jsonValue((v == "true" || v == "1") ? 1 : 0))
+        } else if v == "" {
+            del.push(apiKey)
+        } else {
+            params = params.set(apiKey, jsonValue(v))
+        }
+    }
+    if del.length > 0 {
+        params = params.set("delete", jsonValue(join(del, ",")))
+    }
+    return params
+}
+
+func mapVmResource(acctId: string, g: Json, config: Json, hasConfig: bool) Json {
+    vmid := g.num("vmid")
+    c := hasConfig ? config : Json {}
+    name := c.text("name") != "" ? c.text("name") : (g.text("name") != "" ? g.text("name") : "VM " + vmid)
+    isTmpl := g.get("template").present() ? truthy(g.get("template")) : truthy(c.get("template"))
+    tags := c.get("tags").present() ? c.text("tags") : g.text("tags")
+    lk := g.text("lock") != "" ? g.text("lock") : c.text("lock")
+
+    var fields = Json {
+        name,
+        vmid,
+        node: g.text("node"),
+        status: vmStatus(g),
+        template: isTmpl,
+        diskGb: bytesToGib(g.num("maxdisk")),
+        tags,
+        pool: g.text("pool"),
+        haState: g.text("hastate"),
+        lock: lk
+    }
+    if hasConfig {
+        cores := c.get("cores").present() ? parseNumber(c.text("cores")) : 1
+        sockets := c.get("sockets").present() ? parseNumber(c.text("sockets")) : 1
+        fields = fields.set("cores", jsonValue(finite(cores) ? cores : 1))
+        fields = fields.set("sockets", jsonValue(finite(sockets) ? sockets : 1))
+        mem := memoryMb(c.get("memory"))
+        memVal := mem.kind() == "number" ? mem.asNum() : round(g.num("maxmem") / 1024 / 1024)
+        fields = fields.set("memoryMb", jsonValue(memVal))
+        if c.get("balloon").present() {
+            bal := parseNumber(c.text("balloon"))
+            if finite(bal) { fields = fields.set("balloonMb", jsonValue(bal)) }
+        }
+        ct := cpuType(c.get("cpu"))
+        fields = fields.set("cpuType", jsonValue(ct != "" ? ct : "kvm64"))
+        fields = fields.set("ostype", jsonValue(c.text("ostype") != "" ? c.text("ostype") : "other"))
+        fields = fields.set("disks", jsonValue(summarizeVmDisks(c)))
+        fields = fields.set("networks", jsonValue(summarizeNetworks(c)))
+        agentProps := parsePropertyString(c.text("agent") != "" ? c.text("agent") : "0")
+        agentVal := agentProps.get("enabled").present() ? agentProps.get("enabled") : agentProps.get("")
+        fields = fields.set("agent", jsonValue(truthy(agentVal)))
+        fields = fields.set("onboot", jsonValue(truthy(c.get("onboot"))))
+        fields = fields.set("protection", jsonValue(truthy(c.get("protection"))))
+        fields = fields.set("description", jsonValue(trim(c.text("description"))))
+    } else {
+        fields = fields.set("cores", jsonValue(g.num("maxcpu")))
+        fields = fields.set("memoryMb", jsonValue(round(g.num("maxmem") / 1024 / 1024)))
+    }
+    return makePveInstance(
+        acctId,
+        rtVm(),
+        "" + vmid,
+        name + " (" + vmid + ")",
+        fields,
+        "",
+        Json { vmid: "" + vmid, node: g.text("node") }
+    )
+}
+
+func mapCtResource(acctId: string, g: Json, config: Json, hasConfig: bool) Json {
+    vmid := g.num("vmid")
+    c := hasConfig ? config : Json {}
+    name := c.text("hostname") != "" ? c.text("hostname") : (g.text("name") != "" ? g.text("name") : "CT " + vmid)
+    rootfs := parsePropertyString(c.text("rootfs"))
+    isTmpl := g.get("template").present() ? truthy(g.get("template")) : truthy(c.get("template"))
+    tags := c.get("tags").present() ? c.text("tags") : g.text("tags")
+    lk := g.text("lock") != "" ? g.text("lock") : c.text("lock")
+    st := g.text("status") == "running" || g.text("status") == "stopped" ? g.text("status") : "unknown"
+    diskGb := rootfs.text("size") != "" ? sizeToGib(rootfs.text("size")) : bytesToGib(g.num("maxdisk"))
+
+    var fields = Json {
+        name,
+        vmid,
+        node: g.text("node"),
+        status: st,
+        template: isTmpl,
+        diskGb,
+        tags,
+        pool: g.text("pool"),
+        haState: g.text("hastate"),
+        lock: lk
+    }
+    if hasConfig {
+        if c.get("cores").present() {
+            cores := parseNumber(c.text("cores"))
+            if finite(cores) { fields = fields.set("cores", jsonValue(cores)) }
+        }
+        mem := c.get("memory").present() ? parseNumber(c.text("memory")) : 512
+        swap := c.get("swap").present() ? parseNumber(c.text("swap")) : 512
+        fields = fields.set("memoryMb", jsonValue(finite(mem) ? mem : 512))
+        fields = fields.set("swapMb", jsonValue(finite(swap) ? swap : 512))
+        rfParts := split(rootfs.text(""), ":")
+        rfStore := rfParts.length > 0 ? rfParts[0] : ""
+        rfSize := rootfs.text("size")
+        fields = fields.set("rootfs", jsonValue(rfStore + (rfSize != "" ? " " + rfSize : "")))
+        fields = fields.set("ostype", jsonValue(c.text("ostype")))
+        fields = fields.set("unprivileged", jsonValue(truthy(c.get("unprivileged"))))
+        fields = fields.set("features", jsonValue(c.text("features")))
+        fields = fields.set("networks", jsonValue(summarizeNetworks(c)))
+        fields = fields.set("onboot", jsonValue(truthy(c.get("onboot"))))
+        fields = fields.set("protection", jsonValue(truthy(c.get("protection"))))
+        fields = fields.set("description", jsonValue(trim(c.text("description"))))
+    } else {
+        fields = fields.set("memoryMb", jsonValue(round(g.num("maxmem") / 1024 / 1024)))
+    }
+    return makePveInstance(
+        acctId,
+        rtCt(),
+        "" + vmid,
+        name + " (" + vmid + ")",
+        fields,
+        "",
+        Json { vmid: "" + vmid, node: g.text("node") }
+    )
+}
+
+export func createProxmoxClient(creds: Json, types: Json[], services: HostServices) PluginClient | null {
+    cfgRes := createProxmoxConfig(creds)
+    if !cfgRes.flag("ok") {
+        return null
+    }
+    cfg := cfgRes.get("config")
+    uiUrl := cfg.text("baseUrl")
+    http := httpOf(services)
+    cache := dict<Json>()
+
+    guestAddresses := (loc: Json) => {
+        if loc.get("resource").text("status") != "running" {
+            return Json { ipv4: "", ipv6: "" }
+        }
+        path := guestPath(loc)
+        if loc.text("kind") == "qemu" {
+            res := pveGet(cfg, http, path + "/agent/network-get-interfaces", Json {})
+            if !res.flag("ok") { return Json { ipv4: "", ipv6: "" } }
+            return pickAgentAddresses(res.get("data").rows("result"))
+        }
+        res := pveGet(cfg, http, path + "/interfaces", Json {})
+        if !res.flag("ok") || res.get("data").kind() != "array" {
+            return Json { ipv4: "", ipv6: "" }
+        }
+        return pickCtAddresses(res.get("data").list())
+    }
+
+    backupLocation := (externalId: string) => {
+        parsed := parseBackupExternalId(externalId)
+        if !parsed.flag("ok") { return parsed }
+        if parsed.text("node") != "" { return parsed }
+        stRes := storagesWithContent(cfg, cache, http, "backup")
+        if !stRes.flag("ok") { return stRes }
+        for s in stRes.rows("stores") {
+            if s.text("storage") == parsed.text("storage") {
+                return Json {
+                    ok: true,
+                    node: s.text("node"),
+                    storage: parsed.text("storage"),
+                    volid: parsed.text("volid")
+                }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Proxmox plugin: no node can reach backup storage " + parsed.text("storage") }
+    }
+
+    listCluster := (acctId: string) => {
+        stRes := pveGet(cfg, http, "/cluster/status", Json {})
+        if !stRes.flag("ok") { return stRes }
+        statusList := stRes.get("data").kind() == "array" ? stRes.get("data").list() : []
+        verRes := pveGet(cfg, http, "/version", Json {})
+        fwRes := pveGet(cfg, http, "/cluster/firewall/options", Json {})
+
+        var cluster = jsonValue(null)
+        var nodes: Json[] = []
+        for s in statusList {
+            if s.text("type") == "cluster" && !cluster.present() { cluster = s }
+            if s.text("type") == "node" { nodes.push(s) }
+        }
+        var name = "Proxmox VE"
+        if cluster.present() && cluster.text("name") != "" { name = cluster.text("name") }
+        else if nodes.length > 0 && nodes[0].text("name") != "" { name = nodes[0].text("name") }
+
+        var onlineCount = 0
+        for n in nodes {
+            if truthy(n.get("online")) { onlineCount = onlineCount + 1 }
+        }
+        nodeCount := (cluster.present() && cluster.get("nodes").kind() == "number") ? cluster.num("nodes") : nodes.length
+        var fields = Json {
+            name,
+            quorate: cluster.present() ? truthy(cluster.get("quorate")) : true,
+            nodeCount,
+            onlineNodes: onlineCount,
+            pveVersion: verRes.flag("ok") ? verRes.get("data").text("version") : ""
+        }
+        if fwRes.flag("ok") && fwRes.get("data").kind() == "object" {
+            fw := fwRes.get("data")
+            fields = fields.set("firewallEnabled", jsonValue(truthy(fw.get("enable"))))
+            fields = fields.set("firewallPolicyIn", jsonValue(fw.text("policy_in") != "" ? fw.text("policy_in") : "DROP"))
+            fields = fields.set("firewallPolicyOut", jsonValue(fw.text("policy_out") != "" ? fw.text("policy_out") : "ACCEPT"))
+        }
+        return Json {
+            ok: true,
+            items: [makePveInstance(acctId, rtCluster(), "cluster", name, fields, "", Json { apiUrl: uiUrl })]
+        }
+    }
+
+    listNodes := (acctId: string) => {
+        resAll := clusterResources(cfg, cache, http)
+        if !resAll.flag("ok") { return resAll }
+        stRes := pveGet(cfg, http, "/cluster/status", Json {})
+        ips := dict<string>()
+        if stRes.flag("ok") && stRes.get("data").kind() == "array" {
+            for s in stRes.get("data").list() {
+                if s.text("type") == "node" && s.text("name") != "" {
+                    ips.put(s.text("name"), s.text("ip"))
+                }
+            }
+        }
+        var out: Json[] = []
+        for n in resAll.rows("items") {
+            if n.text("type") != "node" || n.text("node") == "" { continue }
+            name := n.text("node")
+            online := n.text("status") == "online"
+            ip := ips.getOr(name, "")
+            var fields = Json {
+                name,
+                status: online ? "online" : (n.text("status") == "offline" ? "offline" : "unknown"),
+                ip,
+                cpuCount: n.num("maxcpu"),
+                memoryGb: bytesToGib(n.num("maxmem"))
+            }
+            if online {
+                nsRes := pveGet(cfg, http, "/nodes/" + seg(name) + "/status", Json {})
+                if nsRes.flag("ok") && nsRes.get("data").kind() == "object" {
+                    st := nsRes.get("data")
+                    fields = fields.set("cpuModel", jsonValue(st.get("cpuinfo").text("model")))
+                    fields = fields.set("pveVersion", jsonValue(st.text("pveversion")))
+                    kern := st.get("current-kernel").text("release")
+                    if kern == "" { kern = st.text("kversion") }
+                    fields = fields.set("kernel", jsonValue(kern))
+                }
+                subRes := pveGet(cfg, http, "/nodes/" + seg(name) + "/subscription", Json {})
+                if subRes.flag("ok") && subRes.get("data").kind() == "object" {
+                    sub := subRes.get("data")
+                    lvl := sub.text("productname") != "" ? sub.text("productname") : sub.text("level")
+                    fields = fields.set("subscriptionLevel", jsonValue(lvl))
+                    fields = fields.set("subscriptionStatus", jsonValue(sub.text("status")))
+                    if sub.text("nextduedate") != "" {
+                        fields = fields.set("subscriptionDue", jsonValue(sub.text("nextduedate")))
+                    }
+                }
+            }
+            var outs = Json { nodeName: name }
+            if ip != "" { outs = outs.set("ip", jsonValue(ip)) }
+            out.push(makePveInstance(acctId, rtNode(), name, name, fields, "", outs))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listGuests := (acctId: string, kind: string) => {
+        resAll := clusterResources(cfg, cache, http)
+        if !resAll.flag("ok") { return resAll }
+        var out: Json[] = []
+        for g in resAll.rows("items") {
+            if g.text("type") != kind || !g.get("vmid").present() || g.text("node") == "" { continue }
+            cRes := pveGet(cfg, http, "/nodes/" + seg(g.text("node")) + "/" + kind + "/" + g.num("vmid") + "/config", Json {})
+            hasCfg := cRes.flag("ok") && cRes.get("data").kind() == "object"
+            cfgData := hasCfg ? cRes.get("data") : Json {}
+            if kind == "qemu" {
+                out.push(mapVmResource(acctId, g, cfgData, hasCfg))
+            } else {
+                out.push(mapCtResource(acctId, g, cfgData, hasCfg))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listStorage := (acctId: string) => {
+        resAll := clusterResources(cfg, cache, http)
+        if !resAll.flag("ok") { return resAll }
+        sCfgRes := pveGet(cfg, http, "/storage", Json {})
+        cfgMap := dict<Json>()
+        if sCfgRes.flag("ok") && sCfgRes.get("data").kind() == "array" {
+            for s in sCfgRes.get("data").list() {
+                if s.text("storage") != "" { cfgMap.put(s.text("storage"), s) }
+            }
+        }
+        var out: Json[] = []
+        for r in resAll.rows("items") {
+            if r.text("type") != "storage" || r.text("storage") == "" || r.text("node") == "" { continue }
+            stName := r.text("storage")
+            node := r.text("node")
+            sc := cfgMap.getOr(stName, Json {})
+            hasSc := cfgMap.has(stName)
+            stType := hasSc && sc.text("type") != "" ? sc.text("type") : r.text("plugintype")
+            stContent := hasSc && sc.text("content") != "" ? sc.text("content") : r.text("content")
+            stShared := hasSc && sc.get("shared").present() ? truthy(sc.get("shared")) : truthy(r.get("shared"))
+            stEnabled := !(hasSc && truthy(sc.get("disable")))
+            ext := node + "/" + stName
+            out.push(makePveInstance(acctId, rtStorage(), ext, stName + " (" + node + ")", Json {
+                storage: stName,
+                node,
+                "type": stType,
+                content: stContent,
+                shared: stShared,
+                enabled: stEnabled,
+                totalGb: bytesToGib(r.num("maxdisk"))
+            }, "", Json { storage: stName }))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listBackups := (acctId: string) => {
+        resAll := clusterResources(cfg, cache, http)
+        if !resAll.flag("ok") { return resAll }
+        stRes := storagesWithContent(cfg, cache, http, "backup")
+        if !stRes.flag("ok") { return stRes }
+        stores := stRes.rows("stores")
+        storageId := (node: string, storage: string) => acctId + ":" + rtStorage() + ":" + node + "/" + storage
+
+        var readShared: string[] = []
+        for s in stores {
+            if s.flag("shared") { readShared.push(s.text("storage")) }
+        }
+        var unread: string[] = []
+        for r in resAll.rows("items") {
+            if r.text("type") != "storage" || r.text("storage") == "" || r.text("node") == "" { continue }
+            st := r.text("status")
+            if st == "" || st == "available" { continue }
+            if !includes(split(r.text("content"), ","), "backup") { continue }
+            if truthy(r.get("shared")) && includes(readShared, r.text("storage")) { continue }
+            sid := storageId(r.text("node"), r.text("storage"))
+            if !includes(unread, sid) { unread.push(sid) }
+        }
+
+        var refusals: Json[] = []
+        var out: Json[] = []
+        for s in stores {
+            node := s.text("node")
+            storage := s.text("storage")
+            shared := s.flag("shared")
+            cRes := storageContent(cfg, http, node, storage, "backup")
+            if !cRes.flag("ok") {
+                if cRes.num("status") != 403 { return cRes }
+                refusals.push(cRes)
+                sid := storageId(node, storage)
+                if !includes(unread, sid) { unread.push(sid) }
+                continue
+            }
+            for b in cRes.rows("items") {
+                volid := b.text("volid")
+                guest := backupGuest(volid, b.get("vmid"))
+                vmid := guest.text("vmid")
+                gType := guest.text("guestType")
+                createdIso := epochIso(b.get("ctime"))
+                when := replace(substring(createdIso, 0, min(len(createdIso), 16)), "T", " ")
+                label := (vmid != "" ? vmid + " " : "") + (when != "" ? when : volid)
+                ext := backupExternalId(node, volid, shared)
+                enc := b.text("encrypted")
+                fields := Json {
+                    volid,
+                    storage,
+                    node,
+                    vmid,
+                    guestType: gType != "" ? gType : "qemu",
+                    vmId: gType == "qemu" ? vmid : "",
+                    ctId: gType == "lxc" ? vmid : "",
+                    createdAt: createdIso,
+                    sizeGb: bytesToGib(b.num("size")),
+                    format: b.text("format"),
+                    encrypted: enc != "" && enc != "0",
+                    verifyState: b.get("verification").text("state"),
+                    notes: trim(b.text("notes")),
+                    protected: truthy(b.get("protected"))
+                }
+                out.push(makePveInstance(acctId, rtBackup(), ext, label, fields, storageId(node, storage), Json { volid }))
+            }
+        }
+
+        if unread.length > 0 {
+            names := sorted(unread, (a: string, b: string) => compareText(a, b))
+            if !reportUnreadListPart(Json { parentResourceIds: names }) {
+                if refusals.length > 0 { return refusals[0] }
+                var extNames: string[] = []
+                for id in names { extNames.push(externalIdOf(id)) }
+                return Json {
+                    ok: false,
+                    error: "Proxmox VE backup storage is not available, so its backups were not read: " + join(extNames, ", ")
+                }
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listBackupJobs := (acctId: string) => {
+        res := pveGet(cfg, http, "/cluster/backup", Json {})
+        if !res.flag("ok") { return res }
+        jobs := res.get("data").kind() == "array" ? res.get("data").list() : []
+        var out: Json[] = []
+        for j in jobs {
+            jid := j.text("id")
+            prune := j.get("prune-backups")
+            var pruneStr = ""
+            if prune.kind() == "object" {
+                var pParts: string[] = []
+                for k in prune.keys() { pParts.push(k + "=" + prune.text(k)) }
+                pruneStr = join(pParts, ",")
+            } else {
+                pruneStr = prune.asText()
+            }
+            sched := j.text("schedule")
+            stor := j.text("storage")
+            comment := j.text("comment")
+            fields := Json {
+                jobId: jid,
+                schedule: sched,
+                storage: stor,
+                selection: j.text("vmid"),
+                all: truthy(j.get("all")),
+                exclude: j.text("exclude"),
+                pool: j.text("pool"),
+                node: j.text("node"),
+                mode: j.text("mode") != "" ? j.text("mode") : "snapshot",
+                compress: j.text("compress") != "" ? j.text("compress") : "0",
+                enabled: j.get("enabled").exists() ? truthy(j.get("enabled")) : true,
+                comment,
+                notesTemplate: j.text("notes-template"),
+                pruneBackups: pruneStr,
+                repeatMissed: truthy(j.get("repeat-missed")),
+                nextRun: epochIso(j.get("next-run"))
+            }
+            label := comment != "" ? comment : sched + " → " + stor
+            out.push(makePveInstance(acctId, rtBackupJob(), jid, label, fields, "", Json {}))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listPools := (acctId: string) => {
+        res := pveGet(cfg, http, "/pools", Json {})
+        if !res.flag("ok") { return res }
+        pools := res.get("data").kind() == "array" ? res.get("data").list() : []
+        var out: Json[] = []
+        for p in pools {
+            pid := p.text("poolid")
+            var members = p.get("members").kind() == "array" ? p.get("members") : jsonValue(null)
+            if !members.present() {
+                d1 := pveGet(cfg, http, "/pools", Json { poolid: pid })
+                if d1.flag("ok") { members = membersFromDetail(d1.get("data")) }
+            }
+            if !members.present() {
+                d2 := pveGet(cfg, http, "/pools/" + seg(pid), Json {})
+                if d2.flag("ok") { members = membersFromDetail(d2.get("data")) }
+            }
+            var fields = Json { poolid: pid, comment: p.text("comment") }
+            if members.kind() == "array" {
+                var list: string[] = []
+                for m in members.list() {
+                    if m.get("vmid").present() { list.push(m.text("vmid")) }
+                    else if m.text("storage") != "" { list.push("storage:" + m.text("storage")) }
+                    else { list.push(m.text("id")) }
+                }
+                fields = fields.set("members", jsonValue(join(list, ", ")))
+                fields = fields.set("memberCount", jsonValue(list.length))
+            }
+            out.push(makePveInstance(acctId, rtPool(), pid, pid, fields, "", Json {}))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listHaResources := (acctId: string) => {
+        res := pveGet(cfg, http, "/cluster/ha/resources", Json {})
+        if !res.flag("ok") { return res }
+        stRes := pveGet(cfg, http, "/cluster/ha/status/current", Json {})
+        svc := dict<Json>()
+        if stRes.flag("ok") && stRes.get("data").kind() == "array" {
+            for s in stRes.get("data").list() {
+                if s.text("sid") != "" { svc.put(s.text("sid"), s) }
+            }
+        }
+        rows := res.get("data").kind() == "array" ? res.get("data").list() : []
+        var out: Json[] = []
+        for r in rows {
+            sid := r.text("sid")
+            parts := split(sid, ":")
+            gType := parts.length > 0 ? parts[0] : ""
+            gid := parts.length > 1 ? parts[1] : ""
+            st := svc.getOr(sid, Json {})
+            curState := st.text("state") != "" ? st.text("state") : st.text("status")
+            maxR := r.get("max_restart").present() ? parseNumber(r.text("max_restart")) : 1
+            maxRel := r.get("max_relocate").present() ? parseNumber(r.text("max_relocate")) : 1
+            fields := Json {
+                sid,
+                guestType: gType == "ct" ? "ct" : "vm",
+                vmid: gid,
+                vmId: gType == "vm" ? gid : "",
+                ctId: gType == "ct" ? gid : "",
+                state: r.text("state") != "" ? r.text("state") : "started",
+                maxRestart: finite(maxR) ? maxR : 1,
+                maxRelocate: finite(maxRel) ? maxRel : 1,
+                failback: r.get("failback").exists() ? truthy(r.get("failback")) : true,
+                group: r.text("group"),
+                comment: r.text("comment"),
+                node: st.text("node"),
+                currentState: curState
+            }
+            out.push(makePveInstance(acctId, rtHaResource(), sid, sid, fields, "", Json {}))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listHaRules := (acctId: string) => {
+        res := pveGet(cfg, http, "/cluster/ha/rules", Json {})
+        if !res.flag("ok") {
+            if res.num("status") == 501 || res.num("status") == 404 {
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        rules := res.get("data").kind() == "array" ? res.get("data").list() : []
+        var out: Json[] = []
+        for r in rules {
+            rid := r.text("rule")
+            rType := r.text("type")
+            aff := r.text("affinity") != "" ? r.text("affinity") : (rType == "node-affinity" ? "positive" : "")
+            out.push(makePveInstance(acctId, rtHaRule(), rid, rid, Json {
+                rule: rid,
+                "type": rType,
+                resources: r.text("resources"),
+                nodes: r.text("nodes"),
+                affinity: aff,
+                strict: truthy(r.get("strict")),
+                disable: truthy(r.get("disable")),
+                comment: r.text("comment")
+            }, "", Json {}))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listFirewallRules := (acctId: string) => {
+        res := pveGet(cfg, http, "/cluster/firewall/rules", Json {})
+        if !res.flag("ok") { return res }
+        rules := res.get("data").kind() == "array" ? res.get("data").list() : []
+        var out: Json[] = []
+        for r in rules {
+            fields := mapFirewallRule(r)
+            posStr := "" + fields.num("pos")
+            out.push(makePveInstance(acctId, rtFwRule(), posStr, "#" + posStr + " " + describeRule(fields), fields, "", Json {}))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listSecurityGroups := (acctId: string) => {
+        res := pveGet(cfg, http, "/cluster/firewall/groups", Json {})
+        if !res.flag("ok") { return res }
+        groups := res.get("data").kind() == "array" ? res.get("data").list() : []
+        var out: Json[] = []
+        for g in groups {
+            gname := g.text("group")
+            rRes := pveGet(cfg, http, "/cluster/firewall/groups/" + seg(gname), Json {})
+            cnt := (rRes.flag("ok") && rRes.get("data").kind() == "array") ? rRes.get("data").list().length : 0
+            out.push(makePveInstance(acctId, rtSecurityGroup(), gname, gname, Json {
+                group: gname,
+                comment: g.text("comment"),
+                ruleCount: cnt
+            }, "", Json {}))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listAliases := (acctId: string) => {
+        res := pveGet(cfg, http, "/cluster/firewall/aliases", Json {})
+        if !res.flag("ok") { return res }
+        aliases := res.get("data").kind() == "array" ? res.get("data").list() : []
+        var out: Json[] = []
+        for a in aliases {
+            aname := a.text("name")
+            cidr := a.text("cidr")
+            out.push(makePveInstance(acctId, rtFwAlias(), aname, aname, Json {
+                name: aname,
+                cidr,
+                comment: a.text("comment")
+            }, "", Json { cidr }))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listIpsets := (acctId: string) => {
+        res := pveGet(cfg, http, "/cluster/firewall/ipset", Json {})
+        if !res.flag("ok") { return res }
+        sets := res.get("data").kind() == "array" ? res.get("data").list() : []
+        var out: Json[] = []
+        for s in sets {
+            sname := s.text("name")
+            eRes := pveGet(cfg, http, "/cluster/firewall/ipset/" + seg(sname), Json {})
+            entries := (eRes.flag("ok") && eRes.get("data").kind() == "array") ? eRes.get("data").list() : []
+            var list: string[] = []
+            for e in entries {
+                prefix := truthy(e.get("nomatch")) ? "!" : ""
+                list.push(prefix + e.text("cidr"))
+            }
+            out.push(makePveInstance(acctId, rtIpset(), sname, sname, Json {
+                name: sname,
+                comment: s.text("comment"),
+                entries: join(list, ", "),
+                entryCount: list.length
+            }, "", Json {}))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    runList := (typeId: string, acctId: string) => {
+        if typeId == rtCluster() { return listCluster(acctId) }
+        if typeId == rtNode() { return listNodes(acctId) }
+        if typeId == rtVm() { return listGuests(acctId, "qemu") }
+        if typeId == rtCt() { return listGuests(acctId, "lxc") }
+        if typeId == rtStorage() { return listStorage(acctId) }
+        if typeId == rtBackup() { return listBackups(acctId) }
+        if typeId == rtBackupJob() { return listBackupJobs(acctId) }
+        if typeId == rtPool() { return listPools(acctId) }
+        if typeId == rtHaResource() { return listHaResources(acctId) }
+        if typeId == rtHaRule() { return listHaRules(acctId) }
+        if typeId == rtFwRule() { return listFirewallRules(acctId) }
+        if typeId == rtSecurityGroup() { return listSecurityGroups(acctId) }
+        if typeId == rtFwAlias() { return listAliases(acctId) }
+        if typeId == rtIpset() { return listIpsets(acctId) }
+        return Json { ok: false, error: "Proxmox plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    runGet := (typeId: string, resourceId: string, acctId: string) => {
+        allRes := runList(typeId, acctId)
+        if !allRes.flag("ok") { return allRes }
+        ext := externalIdOf(resourceId)
+        items := allRes.rows("items")
+        for r in items {
+            if r.text("id") == resourceId || r.text("externalId") == ext {
+                return Json { ok: true, resource: r }
+            }
+        }
+        slash := indexOf(ext, "/")
+        if typeId == rtBackup() && slash > 0 {
+            volid := substring(ext, slash + 1, len(ext))
+            for r in items {
+                if r.text("externalId") == volid {
+                    return Json { ok: true, resource: r }
+                }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Proxmox plugin: " + typeId + " " + ext + " not found" }
+    }
+
+    // -------------------------------------------------------------------------
+    // Exported client methods
+
+    listResourcesFn := (typeId: string, acctId: string) => {
+        res := runList(typeId, acctId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, acctId: string) => {
+        res := runGet(typeId, resourceId, acctId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, _acctId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == rtVm() || typeId == rtCt() {
+            locRes := locateGuest(cfg, cache, http, ext)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            loc := locRes.get("loc")
+            if outputKey == "vmid" { return ClientReply.Ok(jsonValue("" + loc.num("vmid"))) }
+            if outputKey == "node" { return ClientReply.Ok(jsonValue(loc.text("node"))) }
+            if outputKey == "ipv4" || outputKey == "ipv6" {
+                addrs := guestAddresses(loc)
+                return ClientReply.Ok(jsonValue(addrs.text(outputKey)))
+            }
+        }
+        if typeId == rtNode() {
+            if outputKey == "nodeName" { return ClientReply.Ok(jsonValue(ext)) }
+            if outputKey == "ip" {
+                stRes := pveGet(cfg, http, "/cluster/status", Json {})
+                if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+                if stRes.get("data").kind() == "array" {
+                    for s in stRes.get("data").list() {
+                        if s.text("type") == "node" && s.text("name") == ext {
+                            return ClientReply.Ok(jsonValue(s.text("ip")))
+                        }
+                    }
+                }
+                return ClientReply.Ok(jsonValue(""))
+            }
+        }
+        if typeId == rtCluster() && outputKey == "apiUrl" { return ClientReply.Ok(jsonValue(uiUrl)) }
+        if typeId == rtStorage() && outputKey == "storage" {
+            sp := parseStorageExternalId(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(sp.text("storage")))
+        }
+        if typeId == rtBackup() && outputKey == "volid" {
+            bp := parseBackupExternalId(ext)
+            if !bp.flag("ok") { return ClientReply.Err(bp.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(bp.text("volid")))
+        }
+        if typeId == rtBackupJob() && outputKey == "jobId" { return ClientReply.Ok(jsonValue(ext)) }
+        if typeId == rtPool() && outputKey == "poolid" { return ClientReply.Ok(jsonValue(ext)) }
+        if typeId == rtHaResource() && outputKey == "sid" { return ClientReply.Ok(jsonValue(ext)) }
+        if typeId == rtSecurityGroup() && outputKey == "group" { return ClientReply.Ok(jsonValue(ext)) }
+        if typeId == rtFwAlias() && outputKey == "cidr" {
+            aRes := pveGet(cfg, http, "/cluster/firewall/aliases/" + seg(ext), Json {})
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            return ClientReply.Ok(jsonValue(aRes.get("data").text("cidr")))
+        }
+        return ClientReply.Err("Proxmox plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        t := resource.text("resourceTypeId")
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+        allRes := clusterResources(cfg, cache, http)
+        all := allRes.flag("ok") ? allRes.rows("items") : []
+        var nodes: string[] = []
+        for r in all {
+            if r.text("type") == "node" && r.text("status") == "online" && r.text("node") != "" {
+                nodes.push(r.text("node"))
+            }
+        }
+        nodes = sorted(nodes, (a: string, b: string) => compareText(a, b))
+        var data = Json { nodes, pools: [] }
+
+        if t == rtVm() || t == rtCt() {
+            locRes := locateGuest(cfg, cache, http, ext)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            loc := locRes.get("loc")
+            path := guestPath(loc)
+
+            snapRes := pveGet(cfg, http, path + "/snapshot", Json {})
+            var snaps: Json[] = []
+            if snapRes.flag("ok") && snapRes.get("data").kind() == "array" {
+                for s in snapRes.get("data").list() {
+                    if s.text("name") == "current" { continue }
+                    snaps.push(Json {
+                        name: s.text("name"),
+                        description: trim(s.text("description")),
+                        time: epochIso(s.get("snaptime")),
+                        vmstate: truthy(s.get("vmstate")),
+                        parent: s.text("parent")
+                    })
+                }
+            }
+            fwRes := pveGet(cfg, http, path + "/firewall/rules", Json {})
+            var fwRules: Json[] = []
+            if fwRes.flag("ok") && fwRes.get("data").kind() == "array" {
+                for r in fwRes.get("data").list() { fwRules.push(mapFirewallRule(r)) }
+            }
+            pRes := pveGet(cfg, http, "/pools", Json {})
+            var pools: string[] = []
+            if pRes.flag("ok") && pRes.get("data").kind() == "array" {
+                for p in pRes.get("data").list() {
+                    if p.text("poolid") != "" { pools.push(p.text("poolid")) }
+                }
+            }
+            pools = sorted(pools, (a: string, b: string) => compareText(a, b))
+
+            cfgRes := pveGet(cfg, http, path + "/config", Json {})
+            var disks: string[] = []
+            if cfgRes.flag("ok") && cfgRes.get("data").kind() == "object" {
+                gCfg := cfgRes.get("data")
+                if loc.text("kind") == "qemu" {
+                    disks = resizableVmDisks(gCfg)
+                } else {
+                    for k in gCfg.keys() {
+                        if k == "rootfs" || testPattern("^mp\\d+$", "", k) { disks.push(k) }
+                    }
+                    disks = sorted(disks, (a: string, b: string) => compareText(a, b))
+                }
+            }
+
+            bkRes := storagesWithContent(cfg, cache, http, "backup")
+            var backupStorages: string[] = []
+            if bkRes.flag("ok") {
+                for s in bkRes.rows("stores") {
+                    if !includes(backupStorages, s.text("storage")) { backupStorages.push(s.text("storage")) }
+                }
+            }
+            stRes := storagesWithContent(cfg, cache, http, loc.text("kind") == "qemu" ? "images" : "rootdir")
+            var storages: string[] = []
+            if stRes.flag("ok") {
+                for s in stRes.rows("stores") {
+                    if !includes(storages, s.text("storage")) { storages.push(s.text("storage")) }
+                }
+            }
+
+            data = data.set("snapshots", jsonValue(snaps))
+            data = data.set("firewallRules", jsonValue(fwRules))
+            data = data.set("pools", jsonValue(pools))
+            data = data.set("disks", jsonValue(disks))
+            data = data.set("backupStorages", jsonValue(backupStorages))
+            data = data.set("storages", jsonValue(storages))
+
+            addrs := guestAddresses(loc)
+            var outs = resource.get("resolvedOutputs")
+            if addrs.text("ipv4") != "" { outs = outs.set("ipv4", jsonValue(addrs.text("ipv4"))) }
+            if addrs.text("ipv6") != "" { outs = outs.set("ipv6", jsonValue(addrs.text("ipv6"))) }
+            outs = outs.set(enrichKey(), jsonValue(data.encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outs))
+        }
+
+        if t == rtStorage() {
+            sp := parseStorageExternalId(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            node := sp.text("node")
+            storage := sp.text("storage")
+            stRes := pveGet(cfg, http, "/nodes/" + seg(node) + "/storage/" + seg(storage) + "/status", Json {})
+            stData := stRes.flag("ok") ? stRes.get("data") : Json {}
+            data = data.set("storageStatus", Json {
+                totalGb: bytesToGib(stData.num("total")),
+                usedGb: bytesToGib(stData.num("used")),
+                availGb: bytesToGib(stData.num("avail"))
+            })
+            cRes := storageContent(cfg, http, node, storage, "")
+            var contentList: Json[] = []
+            if cRes.flag("ok") {
+                for c in cRes.rows("items") {
+                    if c.text("content") == "backup" { continue }
+                    if contentList.length >= 200 { break }
+                    contentList.push(Json {
+                        volid: c.text("volid"),
+                        content: c.text("content"),
+                        format: c.text("format"),
+                        sizeGb: bytesToGib(c.num("size")),
+                        vmid: c.get("vmid").present() ? c.text("vmid") : ""
+                    })
+                }
+            }
+            data = data.set("content", jsonValue(contentList))
+        }
+
+        if t == rtSecurityGroup() {
+            rRes := pveGet(cfg, http, "/cluster/firewall/groups/" + seg(ext), Json {})
+            var rules: Json[] = []
+            if rRes.flag("ok") && rRes.get("data").kind() == "array" {
+                for r in rRes.get("data").list() { rules.push(mapFirewallRule(r)) }
+            }
+            data = data.set("firewallRules", jsonValue(rules))
+        }
+
+        if t == rtIpset() {
+            eRes := pveGet(cfg, http, "/cluster/firewall/ipset/" + seg(ext), Json {})
+            var entries: Json[] = []
+            if eRes.flag("ok") && eRes.get("data").kind() == "array" {
+                for e in eRes.get("data").list() {
+                    entries.push(Json {
+                        cidr: e.text("cidr"),
+                        comment: e.text("comment"),
+                        nomatch: truthy(e.get("nomatch"))
+                    })
+                }
+            }
+            data = data.set("ipsetEntries", jsonValue(entries))
+        }
+
+        if t == rtCluster() {
+            haRes := pveGet(cfg, http, "/cluster/ha/status/current", Json {})
+            var haStatus: Json[] = []
+            if haRes.flag("ok") && haRes.get("data").kind() == "array" {
+                for h in haRes.get("data").list() {
+                    if h.text("type") == "service" { continue }
+                    haStatus.push(Json { id: h.text("id"), node: h.text("node"), status: h.text("status") })
+                }
+            }
+            nbRes := pveGet(cfg, http, "/cluster/backup-info/not-backed-up", Json {})
+            var notBacked: Json[] = []
+            if nbRes.flag("ok") && nbRes.get("data").kind() == "array" {
+                for g in nbRes.get("data").list() {
+                    notBacked.push(Json { vmid: g.text("vmid"), name: g.text("name"), "type": g.text("type") })
+                }
+            }
+            logRes := pveGet(cfg, http, "/cluster/log", Json { max: 30 })
+            var clusterLog: Json[] = []
+            if logRes.flag("ok") && logRes.get("data").kind() == "array" {
+                for l in logRes.get("data").list() {
+                    clusterLog.push(Json {
+                        time: epochIso(l.get("time")),
+                        node: l.text("node"),
+                        user: l.text("user"),
+                        msg: l.text("msg")
+                    })
+                }
+            }
+            data = data.set("haStatus", jsonValue(haStatus))
+            data = data.set("notBackedUp", jsonValue(notBacked))
+            data = data.set("clusterLog", jsonValue(clusterLog))
+        }
+
+        if t == rtHaResource() || t == rtBackup() {
+            var storages: string[] = []
+            if t == rtBackup() {
+                restoreContent := resource.get("fields").text("guestType") == "lxc" ? "rootdir" : "images"
+                stRes := storagesWithContent(cfg, cache, http, restoreContent)
+                if stRes.flag("ok") {
+                    for s in stRes.rows("stores") {
+                        if !includes(storages, s.text("storage")) { storages.push(s.text("storage")) }
+                    }
+                }
+            }
+            data = data.set("storages", jsonValue(storages))
+        }
+
+        outs := resource.get("resolvedOutputs").set(enrichKey(), jsonValue(data.encode()))
+        return ClientReply.Ok(resource.set("resolvedOutputs", outs))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        var typeId = opts.text("resourceTypeId")
+        if typeId == "" { typeId = opts.text("typeId") }
+        var resourceId = opts.text("resourceId")
+        if resourceId == "" { resourceId = opts.text("id") }
+        ext := externalIdOf(resourceId)
+        allRes := clusterResources(cfg, cache, http)
+        if !allRes.flag("ok") { return ClientReply.Err(allRes.text("error"), allRes.num("status")) }
+        all := allRes.rows("items")
+
+        if typeId == rtVm() || typeId == rtCt() {
+            id := parseNumber(ext)
+            for r in all {
+                if finite(id) && r.num("vmid") == id {
+                    running := r.text("status") == "running"
+                    return ClientReply.Ok(jsonValue([
+                        Json { label: "Status", value: r.text("status") != "" ? r.text("status") : "unknown", variant: running ? "status-healthy" : "status-error" },
+                        Json { label: "CPU", value: running ? fixed(r.num("cpu") * 100, 1) + "%" : "-" },
+                        Json { label: "Memory", value: running ? "" + bytesToGib(r.num("mem")) + " / " + bytesToGib(r.num("maxmem")) + " GiB" : "" + bytesToGib(r.num("maxmem")) + " GiB" },
+                        Json { label: "Node", value: r.text("node") }
+                    ]))
+                }
+            }
+            return ClientReply.Ok(jsonValue([]))
+        }
+        if typeId == rtNode() {
+            for r in all {
+                if r.text("type") == "node" && r.text("node") == ext {
+                    var guestCount = 0
+                    for x in all {
+                        xt := x.text("type")
+                        if (xt == "qemu" || xt == "lxc") && x.text("node") == ext {
+                            guestCount = guestCount + 1
+                        }
+                    }
+                    return ClientReply.Ok(jsonValue([
+                        Json { label: "Status", value: r.text("status") != "" ? r.text("status") : "unknown", variant: r.text("status") == "online" ? "status-healthy" : "status-error" },
+                        Json { label: "CPU", value: fixed(r.num("cpu") * 100, 1) + "%" },
+                        Json { label: "Memory", value: "" + bytesToGib(r.num("mem")) + " / " + bytesToGib(r.num("maxmem")) + " GiB" },
+                        Json { label: "Guests", value: "" + guestCount }
+                    ]))
+                }
+            }
+            return ClientReply.Ok(jsonValue([]))
+        }
+        if typeId == rtStorage() {
+            sp := parseStorageExternalId(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            for r in all {
+                if r.text("type") == "storage" && r.text("node") == sp.text("node") && r.text("storage") == sp.text("storage") {
+                    pct := r.num("maxdisk") > 0 ? (r.num("disk") / r.num("maxdisk")) * 100 : 0
+                    variant := pct > 90 ? "status-error" : (pct > 75 ? "status-degraded" : "status-healthy")
+                    return ClientReply.Ok(jsonValue([
+                        Json { label: "Used", value: "" + bytesToGib(r.num("disk")) + " / " + bytesToGib(r.num("maxdisk")) + " GiB" },
+                        Json { label: "Usage", value: fixed(pct, 0) + "%", variant }
+                    ]))
+                }
+            }
+            return ClientReply.Ok(jsonValue([]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        var typeId = opts.text("resourceTypeId")
+        if typeId == "" { typeId = opts.text("typeId") }
+        var resourceId = opts.text("resourceId")
+        if resourceId == "" { resourceId = opts.text("id") }
+        timeRange := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        ext := externalIdOf(resourceId)
+        tsNow := now()
+        startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : tsNow - 3600000
+        endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : tsNow
+        tf := rrdTimeframe(endMs - startMs)
+
+        var path = ""
+        if typeId == rtNode() {
+            path = "/nodes/" + seg(ext) + "/rrddata"
+        } else if typeId == rtVm() || typeId == rtCt() {
+            locRes := locateGuest(cfg, cache, http, ext)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            path = guestPath(locRes.get("loc")) + "/rrddata"
+        } else if typeId == rtStorage() {
+            sp := parseStorageExternalId(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            path = "/nodes/" + seg(sp.text("node")) + "/storage/" + seg(sp.text("storage")) + "/rrddata"
+        } else {
+            return ClientReply.Ok(jsonValue([]))
+        }
+
+        res := pveGet(cfg, http, path, Json { timeframe: tf, cf: "AVERAGE" })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        rows := res.get("data").kind() == "array" ? res.get("data").list() : []
+        var inRange: Json[] = []
+        for r in rows {
+            t := r.num("time") * 1000
+            if t >= startMs - 60000 && t <= endMs + 60000 {
+                inRange.push(r)
+            }
+        }
+        kind := typeId == rtNode() ? "node" : (typeId == rtStorage() ? "storage" : "guest")
+        return ClientReply.Ok(jsonValue(rrdToSeries(kind, inRange)))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _acctId: string, params: Json) => {
+        ext := externalIdOf(resourceId)
+        rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+        tail := min(max(rawTail, 10), 5000)
+        container := params.text("container")
+
+        if typeId == rtNode() {
+            containers := ["System journal", "Recent tasks"]
+            active := includes(containers, container) ? container : containers[0]
+            if active == "System journal" {
+                res := pveGet(cfg, http, "/nodes/" + seg(ext) + "/journal", Json { lastentries: tail })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var lines: string[] = []
+                if res.get("data").kind() == "array" {
+                    for l in res.get("data").list() { lines.push(l.asText() + "\n") }
+                }
+                return ClientReply.Ok(Json { text: join(lines, ""), containers, activeContainer: active })
+            }
+            res := pveGet(cfg, http, "/nodes/" + seg(ext) + "/tasks", Json { limit: 50 })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var lines: string[] = []
+            if res.get("data").kind() == "array" {
+                for t in res.get("data").list() { lines.push(taskLine(t) + "\n") }
+            }
+            return ClientReply.Ok(Json { text: join(lines, ""), containers, activeContainer: active })
+        }
+
+        if typeId == rtVm() || typeId == rtCt() {
+            locRes := locateGuest(cfg, cache, http, ext)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            loc := locRes.get("loc")
+            tRes := pveGet(cfg, http, "/nodes/" + seg(loc.text("node")) + "/tasks", Json {
+                vmid: loc.num("vmid"),
+                limit: 25,
+                source: "all"
+            })
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            tasks := tRes.get("data").kind() == "array" ? tRes.get("data").list() : []
+            var containers: string[] = []
+            for t in tasks {
+                containers.push(taskLine(t) + " · " + t.text("upid"))
+            }
+            if containers.length == 0 {
+                return ClientReply.Ok(Json {
+                    text: "No tasks recorded for this guest on its current node.\n",
+                    containers: [],
+                    activeContainer: ""
+                })
+            }
+            active := includes(containers, container) ? container : containers[0]
+            sepIdx := lastIndexOf(active, "· ")
+            upid := sepIdx >= 0 ? substring(active, sepIdx + 2, len(active)) : ""
+            upidParts := split(upid, ":")
+            taskNode := upidParts.length > 1 && upidParts[1] != "" ? upidParts[1] : loc.text("node")
+            lRes := pveGet(cfg, http, "/nodes/" + seg(taskNode) + "/tasks/" + seg(upid) + "/log", Json { limit: tail })
+            if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+            var lines: string[] = []
+            if lRes.get("data").kind() == "array" {
+                for l in lRes.get("data").list() { lines.push(l.text("t") + "\n") }
+            }
+            return ClientReply.Ok(Json { text: join(lines, ""), containers, activeContainer: active })
+        }
+
+        return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        res := proxmoxCreateConfig(cfg, cache, http, typeId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    createResourceFn := (typeId: string, acctId: string, fields: Json, _parentResourceId: Json) => {
+        res := proxmoxCreateResource(cfg, cache, http, typeId, acctId, fields, runGet, runList)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        if resourceId == "" { resourceId = resource.text("externalId") }
+        res := proxmoxInvokeAction(cfg, cache, http, typeId, resourceId, actionId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _acctId: string) => {
+        ext := externalIdOf(resourceId)
+        var dRes = Json { ok: false, error: "Proxmox plugin: " + typeId + " cannot be deleted" }
+
+        if typeId == rtVm() || typeId == rtCt() {
+            locRes := locateGuest(cfg, cache, http, ext)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            loc := locRes.get("loc")
+            if loc.get("resource").text("status") == "running" {
+                what := loc.text("kind") == "qemu" ? "the VM" : "the container"
+                return ClientReply.Err("Stop " + what + " before deleting it.", 0)
+            }
+            dRes = pveDelete(cfg, http, guestPath(loc), Json { purge: true, "destroy-unreferenced-disks": true })
+            if dRes.flag("ok") && dRes.get("data").kind() == "string" && dRes.get("data").asText() != "" {
+                wRes := pveWaitForTask(cfg, http, loc.text("node"), dRes.get("data").asText(), 60000, 2000)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), wRes.num("status")) }
+            }
+        } else if typeId == rtBackup() {
+            bLoc := backupLocation(ext)
+            if !bLoc.flag("ok") { return ClientReply.Err(bLoc.text("error"), bLoc.num("status")) }
+            dRes = pveDelete(cfg, http, "/nodes/" + seg(bLoc.text("node")) + "/storage/" + seg(bLoc.text("storage")) + "/content/" + seg(bLoc.text("volid")), Json {})
+        } else if typeId == rtBackupJob() {
+            dRes = pveDelete(cfg, http, "/cluster/backup/" + seg(ext), Json {})
+        } else if typeId == rtPool() {
+            dRes = pveDelete(cfg, http, "/pools", Json { poolid: ext })
+        } else if typeId == rtHaResource() {
+            dRes = pveDelete(cfg, http, "/cluster/ha/resources/" + seg(ext), Json {})
+        } else if typeId == rtHaRule() {
+            dRes = pveDelete(cfg, http, "/cluster/ha/rules/" + seg(ext), Json {})
+        } else if typeId == rtFwRule() {
+            dRes = pveDelete(cfg, http, "/cluster/firewall/rules/" + seg(ext), Json {})
+        } else if typeId == rtSecurityGroup() {
+            dRes = pveDelete(cfg, http, "/cluster/firewall/groups/" + seg(ext), Json {})
+        } else if typeId == rtFwAlias() {
+            dRes = pveDelete(cfg, http, "/cluster/firewall/aliases/" + seg(ext), Json {})
+        } else if typeId == rtIpset() {
+            dRes = pveDelete(cfg, http, "/cluster/firewall/ipset/" + seg(ext), Json { force: true })
+        }
+
+        if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+        invalidateCache(cache)
+        return ClientReply.Void
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, acctId: string, fields: Json) => {
+        ext := externalIdOf(resourceId)
+        var uRes = Json { ok: true }
+
+        if typeId == rtCluster() {
+            params := buildUpdateParams(fields, Json {
+                firewallEnabled: "enable",
+                firewallPolicyIn: "policy_in",
+                firewallPolicyOut: "policy_out"
+            }, ["firewallEnabled"])
+            if params.keys().length > 0 { uRes = pvePut(cfg, http, "/cluster/firewall/options", params) }
+        } else if typeId == rtVm() {
+            locRes := locateGuest(cfg, cache, http, ext)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            params := buildUpdateParams(fields, Json {
+                name: "name",
+                cores: "cores",
+                sockets: "sockets",
+                memoryMb: "memory",
+                balloonMb: "balloon",
+                cpuType: "cpu",
+                ostype: "ostype",
+                agent: "agent",
+                onboot: "onboot",
+                protection: "protection",
+                tags: "tags",
+                description: "description"
+            }, ["agent", "onboot", "protection"])
+            if params.keys().length > 0 { uRes = pvePut(cfg, http, guestPath(locRes.get("loc")) + "/config", params) }
+        } else if typeId == rtCt() {
+            locRes := locateGuest(cfg, cache, http, ext)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            params := buildUpdateParams(fields, Json {
+                name: "hostname",
+                cores: "cores",
+                memoryMb: "memory",
+                swapMb: "swap",
+                features: "features",
+                onboot: "onboot",
+                protection: "protection",
+                tags: "tags",
+                description: "description"
+            }, ["onboot", "protection"])
+            if params.keys().length > 0 { uRes = pvePut(cfg, http, guestPath(locRes.get("loc")) + "/config", params) }
+        } else if typeId == rtStorage() {
+            sp := parseStorageExternalId(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            var params = Json {}
+            if fields.get("content").exists() && fields.text("content") != "" {
+                params = params.set("content", jsonValue(fields.text("content")))
+            }
+            if fields.get("enabled").exists() {
+                en := fields.text("enabled") == "true" || fields.text("enabled") == "1"
+                params = params.set("disable", jsonValue(en ? 0 : 1))
+            }
+            if params.keys().length > 0 { uRes = pvePut(cfg, http, "/storage/" + seg(sp.text("storage")), params) }
+        } else if typeId == rtBackup() {
+            bLoc := backupLocation(ext)
+            if !bLoc.flag("ok") { return ClientReply.Err(bLoc.text("error"), bLoc.num("status")) }
+            var params = Json {}
+            if fields.get("notes").exists() { params = params.set("notes", jsonValue(fields.text("notes"))) }
+            if fields.get("protected").exists() {
+                pr := fields.text("protected") == "true" || fields.text("protected") == "1"
+                params = params.set("protected", jsonValue(pr ? 1 : 0))
+            }
+            if params.keys().length > 0 {
+                uRes = pvePut(cfg, http, "/nodes/" + seg(bLoc.text("node")) + "/storage/" + seg(bLoc.text("storage")) + "/content/" + seg(bLoc.text("volid")), params)
+            }
+        } else if typeId == rtBackupJob() {
+            params := buildUpdateParams(fields, Json {
+                schedule: "schedule",
+                storage: "storage",
+                selection: "vmid",
+                all: "all",
+                exclude: "exclude",
+                pool: "pool",
+                node: "node",
+                mode: "mode",
+                compress: "compress",
+                enabled: "enabled",
+                comment: "comment",
+                notesTemplate: "notes-template",
+                pruneBackups: "prune-backups",
+                repeatMissed: "repeat-missed"
+            }, ["all", "enabled", "repeatMissed"])
+            if params.keys().length > 0 { uRes = pvePut(cfg, http, "/cluster/backup/" + seg(ext), params) }
+        } else if typeId == rtPool() {
+            if fields.get("comment").exists() {
+                uRes = pvePut(cfg, http, "/pools", Json { poolid: ext, comment: fields.text("comment") })
+            }
+        } else if typeId == rtHaResource() {
+            params := buildUpdateParams(fields, Json {
+                state: "state",
+                maxRestart: "max_restart",
+                maxRelocate: "max_relocate",
+                failback: "failback",
+                comment: "comment"
+            }, ["failback"])
+            if params.keys().length > 0 { uRes = pvePut(cfg, http, "/cluster/ha/resources/" + seg(ext), params) }
+        } else if typeId == rtHaRule() {
+            curRes := pveGet(cfg, http, "/cluster/ha/rules/" + seg(ext), Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            var params = buildUpdateParams(fields, Json {
+                resources: "resources",
+                nodes: "nodes",
+                affinity: "affinity",
+                strict: "strict",
+                disable: "disable",
+                comment: "comment"
+            }, ["strict", "disable"])
+            ruleType := curRes.get("data").text("type")
+            params = params.set("type", jsonValue(ruleType))
+            if ruleType != "node-affinity" {
+                params = params.dropKey("nodes").dropKey("strict")
+            }
+            uRes = pvePut(cfg, http, "/cluster/ha/rules/" + seg(ext), params)
+        } else if typeId == rtFwRule() {
+            params := buildUpdateParams(fields, Json {
+                "type": "type",
+                action: "action",
+                enable: "enable",
+                "macro": "macro",
+                proto: "proto",
+                source: "source",
+                dest: "dest",
+                sport: "sport",
+                dport: "dport",
+                iface: "iface",
+                log: "log",
+                comment: "comment"
+            }, ["enable"])
+            if params.keys().length > 0 { uRes = pvePut(cfg, http, "/cluster/firewall/rules/" + seg(ext), params) }
+        } else if typeId == rtSecurityGroup() {
+            if fields.get("comment").exists() {
+                uRes = pvePost(cfg, http, "/cluster/firewall/groups", Json { group: ext, rename: ext, comment: fields.text("comment") })
+            }
+        } else if typeId == rtFwAlias() {
+            curRes := pveGet(cfg, http, "/cluster/firewall/aliases/" + seg(ext), Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("data")
+            var params = Json {}
+            cidrVal := fields.get("cidr").exists() ? fields.text("cidr") : cur.text("cidr")
+            if cidrVal != "" { params = params.set("cidr", jsonValue(cidrVal)) }
+            commVal := fields.get("comment").exists() ? fields.text("comment") : cur.text("comment")
+            if fields.get("comment").exists() || cur.get("comment").exists() {
+                params = params.set("comment", jsonValue(commVal))
+            }
+            uRes = pvePut(cfg, http, "/cluster/firewall/aliases/" + seg(ext), params)
+        } else if typeId == rtIpset() {
+            if fields.get("comment").exists() {
+                uRes = pvePost(cfg, http, "/cluster/firewall/ipset", Json { name: ext, rename: ext, comment: fields.text("comment") })
+            }
+        } else {
+            return ClientReply.Err("Proxmox plugin: " + typeId + " cannot be edited", 0)
+        }
+
+        if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+        invalidateCache(cache)
+        gRes := runGet(typeId, resourceId, acctId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        return ClientReply.Ok(gRes.get("resource"))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("describeResource", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        ext := externalIdOf(resourceId)
+        if typeId == rtVm() || typeId == rtCt() {
+            locRes := locateGuest(cfg, cache, http, ext)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            cRes := pveGet(cfg, http, guestPath(locRes.get("loc")) + "/config", Json {})
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            c := cRes.get("data")
+            var keys: string[] = []
+            if c.kind() == "object" {
+                for k in c.keys() {
+                    if k != "digest" { keys.push(k) }
+                }
+            }
+            ordered := sorted(keys, (a: string, b: string) => compareText(a, b))
+            var lines: string[] = []
+            for k in ordered {
+                lines.push(k + ": " + replace(c.text(k), "\n", "\n  "))
+            }
+            return ClientReply.Ok(jsonValue(join(lines, "\n")))
+        }
+        if typeId == rtBackupJob() {
+            jRes := pveGet(cfg, http, "/cluster/backup/" + seg(ext), Json {})
+            if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), jRes.num("status")) }
+            job := jRes.get("data")
+            var lines: string[] = []
+            if job.kind() == "object" {
+                for k in job.keys() {
+                    v := job.get(k)
+                    txt := (v.kind() == "object" || v.kind() == "array") ? v.encode() : v.asText()
+                    lines.push(k + ": " + txt)
+                }
+            }
+            return ClientReply.Ok(jsonValue(join(lines, "\n")))
+        }
+        if typeId == rtStorage() {
+            sp := parseStorageExternalId(ext)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            sRes := pveGet(cfg, http, "/storage/" + seg(sp.text("storage")), Json {})
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("data")
+            var lines: string[] = []
+            if s.kind() == "object" {
+                for k in s.keys() {
+                    if k == "digest" { continue }
+                    lines.push(k + ": " + s.text(k))
+                }
+            }
+            return ClientReply.Ok(jsonValue(join(lines, "\n")))
+        }
+        return ClientReply.Ok(jsonValue(""))
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawCmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        res := proxmoxPromptCommand(cfg, cache, http, typeId, resourceId, command, rawCmdArgs, runGet)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        res := pveCiPreflight(cfg, http, kind)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := pveCiStart(cfg, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := pveCiStatus(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := pveCiTeardown(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := pveCiListTagged(cfg, http, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderProxmoxDetail(resource, types, uiUrl)),
+        renderSidebarItem: (resource: Json) => renderProxmoxSidebar(resource),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        verifyCredentials: () => ClientReply.Ok(proxmoxVerifyCredentials(cfg, http)),
+        capabilities
+    }
+}

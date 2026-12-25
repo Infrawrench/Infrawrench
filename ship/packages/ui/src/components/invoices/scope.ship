@@ -1,0 +1,45 @@
+import { concat } from "std/collections"
+import { strings, textOr } from "../records"
+import { amountsText } from "./amounts"
+
+export func unassignedView(data: Json, locale: string) Json {
+    total := amountsText(data.get("totals").get("unassigned"),locale)
+    all := amountsText(data.get("totals").get("all"),locale)
+    var entries: Json[] = []
+    var keys: string[] = []
+    for row in data.rows("rows") {
+        id := row.get("id")
+        key := row.text("kind") + ":" + (id.present() ? id.asText() : "null")
+        entries.push(row.merge(Json { key, amount: amountsText(row.get("amounts"),locale) }))
+        if row.text("kind") != "unallocated" { keys.push(key) }
+    }
+    summary := entries.length > 0 ? total + " unassigned, of " + all + " in total." :
+        all != "" ? "Every cost in this period is billed to a customer." : "No spend in this period."
+    return Json { entries, keys, summary }
+}
+
+export func assignmentPreview(preview: Json, locale: string) Json {
+    target := preview.get("target").text("name")
+    var items: Json[] = []
+    var changing = 0
+    for item in preview.rows("items") {
+        if !item.flag("unchanged") { changing = changing+1 }
+        was := item.flag("unchanged") ? "already there" : textOr(item.text("fromManagedAccountName"),"no customer")
+        amount := textOr(amountsText(item.get("amounts"),locale),"—")
+        items.push(item.merge(Json { was, amount }))
+    }
+    var moves: string[] = []
+    for row in preview.rows("moves") {
+        amount := textOr(amountsText(row.get("amounts"),locale),"0")
+        origin := row.text("fromManagedAccountName")
+        if target == "" { moves.push(amount + " stops being billed to " + origin) }
+        else if origin != "" { moves.push(amount + " moves from " + origin + " to " + target) }
+        else { moves.push(amount + " of unassigned spend becomes billed to " + target) }
+    }
+    drafts := preview.num("affectedDrafts")
+    var warnings: string[] = []
+    if drafts > 0 {
+        warnings.push("" + drafts + (drafts == 1 ? " draft invoice" : " draft invoices") + " will change.")
+    }
+    return Json { items, changing, moves, warnings: concat(warnings,strings(preview.rows("warnings"))) }
+}

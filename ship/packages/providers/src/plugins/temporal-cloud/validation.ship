@@ -1,0 +1,169 @@
+import { trim, split, len, indexOf, substring, contains, replace } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { resolveUrl } from "std/url"
+import { utf8 } from "std/bytes"
+import { jsonValue } from "std/json"
+
+export func retentionMinDays() number { return 1 }
+export func retentionMaxDays() number { return 90 }
+export func maxNamespaceTags() number { return 10 }
+
+export func searchAttributeLimit(attrType: string) number {
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_BOOL" { return 20 }
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_DATETIME" { return 20 }
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_DOUBLE" { return 20 }
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_INT" { return 20 }
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_KEYWORD" { return 40 }
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_KEYWORD_LIST" { return 5 }
+    if attrType == "SEARCH_ATTRIBUTE_TYPE_TEXT" { return 5 }
+    return 0
+}
+
+export func isSearchAttributeType(attrType: string) bool {
+    return searchAttributeLimit(attrType) > 0
+}
+
+export func validateRetention(raw: string) Json {
+    trimmed := trim(raw)
+    if trimmed == "" {
+        return Json {
+            ok: false,
+            days: 0,
+            error: "Retention must be a whole number of days from " + retentionMinDays() + " to " + retentionMaxDays()
+        }
+    }
+    days := parseNumber(trimmed)
+    if !finite(days) || floor(days) != days || days < retentionMinDays() || days > retentionMaxDays() {
+        return Json {
+            ok: false,
+            days: 0,
+            error: "Retention must be a whole number of days from " + retentionMinDays() + " to " + retentionMaxDays()
+        }
+    }
+    return Json { ok: true, days, error: "" }
+}
+
+export func validateNamespaceName(raw: string) Json {
+    name := trim(raw)
+    if len(name) < 2 || len(name) > 39 {
+        return Json { ok: false, value: "", error: "A namespace name must be 2 to 39 characters long" }
+    }
+    if !testPattern("^[a-z][a-z0-9-]*[a-z0-9]$", "", name) {
+        return Json {
+            ok: false,
+            value: "",
+            error: "A namespace name uses lowercase letters, digits and hyphens, starts with a letter and ends with a letter or digit"
+        }
+    }
+    return Json { ok: true, value: name, error: "" }
+}
+
+export func validateDescription(raw: string) Json {
+    text := trim(raw)
+    if len(text) > 255 {
+        return Json { ok: false, value: "", error: "A description can be at most 255 characters" }
+    }
+    if testPattern("[^\\x20-\\x7E\\s]", "", text) {
+        return Json { ok: false, value: "", error: "A description can only contain printable ASCII characters" }
+    }
+    return Json { ok: true, value: text, error: "" }
+}
+
+export func validateSearchAttributeName(raw: string) Json {
+    name := trim(raw)
+    if len(name) == 0 || len(name) > 64 {
+        return Json { ok: false, value: "", error: "A search attribute name must be 1 to 64 characters long" }
+    }
+    if !testPattern("^[a-zA-Z0-9.,:\\-_/@ ]+$", "", name) {
+        return Json {
+            ok: false,
+            value: "",
+            error: "A search attribute name may contain letters, digits, spaces and . , : - _ / @ only"
+        }
+    }
+    return Json { ok: true, value: name, error: "" }
+}
+
+// "team=payments, env=prod" -> { team: "payments", env: "prod" }, validated.
+export func parseTagList(raw: string) Json {
+    var out = Json {}
+    for part in split(raw, ",") {
+        item := trim(part)
+        if item == "" { continue }
+        eq := indexOf(item, "=")
+        key := trim(eq >= 0 ? substring(item, 0, eq) : item)
+        val := trim(eq >= 0 ? substring(item, eq + 1, len(item)) : "")
+        if !testPattern("^[a-z0-9._\\-@]{1,63}$", "", key) {
+            return Json {
+                ok: false,
+                tags: Json {},
+                error: "Tag key \"" + key + "\" must be 1 to 63 lowercase letters, digits, or . _ - @ (write tags as key=value)"
+            }
+        }
+        if !testPattern("^[a-z0-9._\\-@]{1,63}$", "", val) {
+            return Json {
+                ok: false,
+                tags: Json {},
+                error: "Tag value \"" + val + "\" must be 1 to 63 lowercase letters, digits, or . _ - @ (write tags as key=value)"
+            }
+        }
+        if out.get(key).exists() {
+            return Json { ok: false, tags: Json {}, error: "Tag key \"" + key + "\" appears twice" }
+        }
+        out = out.set(key, jsonValue(val))
+    }
+    if out.keys().length > maxNamespaceTags() {
+        return Json {
+            ok: false,
+            tags: Json {},
+            error: "A namespace can have at most " + maxNamespaceTags() + " tags"
+        }
+    }
+    return Json { ok: true, tags: out, error: "" }
+}
+
+export func validateHttpsUrl(raw: string) Json {
+    text := trim(raw)
+    if text == "" { return Json { ok: true, value: "", error: "" } }
+    parsed := resolveUrl(text, "")
+    if !parsed.present() || parsed.kind() != "object" {
+        return Json { ok: false, value: "", error: "The codec server endpoint must be a full URL" }
+    }
+    if parsed.text("scheme") != "https" {
+        return Json { ok: false, value: "", error: "The codec server endpoint must use https" }
+    }
+    return Json { ok: true, value: text, error: "" }
+}
+
+export func validateNexusEndpointName(raw: string) Json {
+    name := trim(raw)
+    if !testPattern("^[a-zA-Z][a-zA-Z0-9-]*[a-zA-Z0-9]$", "", name) {
+        return Json {
+            ok: false,
+            value: "",
+            error: "A Nexus endpoint name uses letters, digits and hyphens, starts with a letter and ends with a letter or digit"
+        }
+    }
+    return Json { ok: true, value: name, error: "" }
+}
+
+export func encodeCaCertificate(raw: string) Json {
+    text := trim(raw)
+    if text == "" { return Json { ok: true, value: "", error: "" } }
+    if !contains(text, "-----BEGIN") {
+        var compact = replace(text, " ", "")
+        compact = replace(compact, "\r", "")
+        compact = replace(compact, "\n", "")
+        compact = replace(compact, "\t", "")
+        return Json { ok: true, value: compact, error: "" }
+    }
+    if !contains(text, "-----BEGIN CERTIFICATE-----") {
+        return Json {
+            ok: false,
+            value: "",
+            error: "The CA certificate must be PEM, starting with -----BEGIN CERTIFICATE-----"
+        }
+    }
+    return Json { ok: true, value: utf8(text + "\n").base64(), error: "" }
+}

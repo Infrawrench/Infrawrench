@@ -1,0 +1,247 @@
+import { sqlExec, sqlQuery } from "std/sql"
+import { dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs, round } from "std/math"
+import { numberText } from "std/intl"
+import { eprintln } from "std/io"
+import { contains, join, len, substring, toUpper } from "std/str"
+import { uuid } from "std/crypto"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, jsonColumn } from "./auth"
+import { rowsOrLog } from "./found"
+import { listDomainRecords } from "./store"
+import { Period, budgetStatus, periodOf } from "./budget_status"
+import { nobodyWatching, runWorkflow } from "./workflow_run"
+import { Alert, appUrl, reached, recipientsOf, routeAlert } from "./deliver"
+import { pageEveryone } from "./twilio"
+import { Event, publishEvent } from "./events"
+
+// Tells people when a budget passes one of its thresholds. Each threshold
+// fires once a period, however many servers are looking.
+
+const EVERY_SEC = 3600
+const USUAL_PERCENT = 100
+
+func money(cents: number, currency: string) string {
+    shown := numberText(cents / 100, "en-US", currency, 0, 0)
+    return shown != "" ? shown : numberText(cents / 100, "en-US", "", 2, 2) + " " + currency
+}
+
+func quantity(value: number, unit: string) string {
+    size := abs(value)
+    var shown = numberText(value, "en-US", "", 0, size < 10 ? 2 : 1)
+    if size >= 10000 {
+        step := size >= 999950000000 ? 1000000000000 : (size >= 999950000 ? 1000000000 : (size >= 999950 ? 1000000 : 1000))
+        shown = numberText(value / step, "en-US", "", 0, 1) + (step == 1000 ? "K" : (step == 1000000 ? "M" : (step == 1000000000 ? "B" : "T")))
+    }
+    return shown + " " + unit
+}
+
+// What a reader should know about how the number was reached.
+func caveats(status: Json, forecast: bool, currency: string) string[] {
+    var out: string[] = []
+    children := status.num("childCount")
+    if status.flag("rolledUp") { out.push("sum of " + children + " child budget" + (children == 1 ? "" : "s")) }
+    if forecast && status.text("scenarioModelName") != "" { out.push("includes scenario \"" + status.text("scenarioModelName") + "\"") }
+    if status.flag("adjustedSpend") {
+        out.push(status.get("rawActualCents").kind() == "number" ? "billing rules applied; collected spend " + money(status.num("rawActualCents"), currency) : "billing rules applied")
+    }
+    if status.flag("converted") { out.push("converted to the org display currency at your stated rates") }
+    var left: string[] = []
+    for code in status.rows("unconvertedCurrencies") { left.push(code.asText()) }
+    if left.length > 0 { out.push("excludes spend in " + join(left, ", ") + "; no rate configured") }
+    return out
+}
+
+func watching(watchers: Json[], budgetId: string) Json[] {
+    var out: Json[] = []
+    for wf in watchers { if jsonColumn(wf, "trigger").text("budgetId") == budgetId { out.push(wf) } }
+    return out
+}
+
+func startOne(services: ApiServices, orgId: string, workflowId: string, event: Json) void {
+    ran := runWorkflow(services, orgId, workflowId, "budget", "", event, nobodyWatching())
+    if ran.problem != "" { eprintln("[budget-triggers] workflow " + workflowId + " failed for budget " + event.text("budgetId") + ": " + ran.problem) }
+}
+
+// Workflows that run when a budget gets far enough, once for each crossing.
+func startWorkflows(services: ApiServices, orgId: string, budget: Json, status: Json, period: Period, watchers: Json[]) void {
+    usage := budget.text("measure") == "usage"
+    for wf in watchers {
+        trigger := jsonColumn(wf, "trigger")
+        metric := trigger.text("metric") == "forecast" ? "forecast" : "actual"
+        percent := trigger.num("percent") > 0 ? trigger.num("percent") : USUAL_PERCENT
+        observed := status.num(metric + (usage ? "Usage" : "Cents"))
+        bar := usage ? period.limit * percent / 100 : round(period.limit * percent / 100)
+        if observed == 0 || observed < bar { continue }
+        key := period.key + ":" + metric + ":" + percent
+        claimed := rowsOrLog(services.db, "[budget-triggers] claim", "UPDATE workflows SET budget_last_fired_key = $1, updated_at = $2 WHERE id = $3 AND (budget_last_fired_key IS NULL OR budget_last_fired_key <> $4) RETURNING id", [jsonValue(key), jsonValue(isoAt(currentUnixSec(services))), wf.get("id"), jsonValue(key)])
+        if claimed.length == 0 { continue }
+        var event = Json {
+            kind: "budget", budgetId: budget.get("id"), budgetName: budget.get("name"), month: period.key, currency: budget.get("currency"), metric, percent,
+            amountCents: usage ? 0 : period.limit, observedCents: usage ? 0 : observed, actualCents: usage ? 0 : status.num("actualCents"),
+            forecastCents: usage ? jsonValue(null) : status.get("forecastCents"), measure: usage ? "usage" : "cost", periodStart: period.first, periodEnd: period.last
+        }
+        if usage { event = event.merge(Json { usageUnit: budget.text("usageUnit"), usageLimit: period.limit, observedUsage: observed, actualUsage: status.num("actualUsage"), forecastUsage: status.get("forecastUsage") }) }
+        // A workflow may wait days for an approval; the pass does not.
+        _run := spawn startOne(services, orgId, wf.text("id"), event)
+    }
+}
+
+func judge(services: ApiServices, orgId: string, budgets: Json[], budget: Json, watchers: Json[]) void {
+    db := services.db
+    today := substring(isoAt(currentUnixSec(services)), 0, 10)
+    period := periodOf(budget, today)
+    if (budget.rows("thresholds").length == 0 && watchers.length == 0) || !period.active || !(period.limit > 0) { return }
+    status := budgetStatus(db, orgId, budgets, budget, today)
+    if status.text("problem") != "" {
+        eprintln("Budget " + budget.text("id") + ": " + status.text("problem"))
+        return
+    }
+    startWorkflows(services, orgId, budget, status, period, watchers)
+    usage := budget.text("measure") == "usage"
+    currency := budget.text("currency")
+    show := (value: number) => usage ? quantity(value, budget.text("usageUnit")) : money(value, currency)
+    ahead := usage ? status.num("forecastUsage") : (status.get("scenarioForecastCents").kind() == "number" ? status.num("scenarioForecastCents") : status.num("forecastCents"))
+    sofar := usage ? status.num("actualUsage") : status.num("actualCents")
+    for threshold in budget.rows("thresholds") {
+        forecast := threshold.text("type") == "forecast"
+        percent := threshold.num("percent")
+        observed := forecast ? ahead : sofar
+        bar := usage ? period.limit * percent / 100 : round(period.limit * percent / 100)
+        if observed < bar || observed == 0 { continue }
+        id := uuid()
+        fired := rowsOrLog(
+            db,
+            "Budget alert",
+            "INSERT INTO budget_alert_events (id, budget_id, organization_id, month, threshold_type, threshold_percent, actual_amount_cents, forecast_amount_cents, period_start, period_end, actual_usage, forecast_usage, triggered_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (budget_id, month, threshold_type, threshold_percent) DO NOTHING RETURNING id",
+            [
+                jsonValue(id), budget.get("id"), jsonValue(orgId), jsonValue(period.key), threshold.get("type"), jsonValue(percent),
+                jsonValue(usage ? 0 : sofar), usage ? jsonValue(null) : status.get("forecastCents"), jsonValue(period.first), jsonValue(period.last),
+                usage ? jsonValue(sofar) : jsonValue(null), usage ? status.get("forecastUsage") : jsonValue(null), jsonValue(isoAt(currentUnixSec(services)))
+            ]
+        )
+        // Somebody was already told about this one.
+        if fired.length == 0 { continue }
+
+        kind := (forecast ? "forecasted " : "") + (usage ? "usage" : "spend")
+        notes := caveats(status, forecast, currency)
+        span := len(period.key) == 7 ? period.key : (period.first == period.last ? period.first : period.first + " to " + period.last)
+        name := budget.text("name")
+        said := "infrawrench budget \"" + name + "\": " + kind + " " + show(observed) + " has reached " + percent + "% of " + show(period.limit) + " for " + span + (notes.length > 0 ? " (" + join(notes, "; ") + ")" : "")
+        paged := pageEveryone(services, orgId, said, false)
+        // A budget only its owner may see is not told to the whole organization.
+        if budget.text("visibilityUserId") == "" {
+            _queued := publishEvent(services, orgId, Event {
+                kind: "budget.threshold.crossed", severity: percent >= 100 ? "critical" : "warning", title: "Budget \"" + name + "\" at " + percent + "%",
+                url: appUrl(services, "/org/" + orgId + "/budgets/" + budget.text("id")), accountId: "", environment: "", key: "budget:" + id,
+                data: Json {
+                    budgetId: budget.text("id"), budgetName: name, periodKey: period.key, periodStart: period.first, periodEnd: period.last, thresholdType: forecast ? "forecast" : "actual",
+                    thresholdPercent: percent, measure: usage ? "usage" : "spend", observed, limit: period.limit, currency: usage ? jsonValue(null) : budget.get("currency")
+                }
+            })
+        }
+        page := appUrl(services, "/org/" + orgId + "/budgets/" + budget.text("id"))
+        var facts = usage ? Json { key: name } : Json { amountCents: observed, currency, key: name }
+        // An issue is read by everyone who can see the repository.
+        if budget.text("visibilityUserId") == "" {
+            details := [
+                Json { label: "Budget", value: name }, Json { label: "Period", value: span }, Json { label: "Threshold", value: (forecast ? "Forecast" : "Actual") + " " + percent + "%" },
+                Json { label: toUpper(substring(kind, 0, 1)) + substring(kind, 1, len(kind)), value: show(observed) + " of " + show(period.limit) }
+            ]
+            if notes.length > 0 { details.push(Json { label: "Notes", value: join(notes, "; ") }) }
+            facts = facts.set("finding", Json { sourceKind: "budget_alert", sourceId: id, title: "\"" + name + "\" " + (forecast ? "is forecast to reach" : "passed") + " " + percent + "% of its budget (" + span + ")", details, appUrl: page })
+        }
+        if budget.text("visibilityUserId") != "" { facts = facts.set("seenBy", budget.get("visibilityUserId")) }
+        routed := routeAlert(services, Alert {
+            orgId,
+            trigger: "budgetAlerts",
+            severity: percent >= 100 ? "critical" : "warning",
+            title: "Budget \"" + name + "\" at " + percent + "%",
+            body: said,
+            context: span + " · " + kind,
+            url: appUrl(services, "/org/" + orgId + "/budgets/" + budget.text("id")),
+            pushData: Json { type: "budget_breach", orgId, budgetId: budget.text("id"), month: period.key, thresholdPercent: percent },
+            facts
+        }, recipientsOf(budget.get("emailRecipients")), "you are on the recipient list of the budget \"" + name + "\"", false)
+        told := paged.succeeded > 0 || reached(routed)
+        kept := routed.slackMessages.length + routed.webhooks.length > 0
+        if !told && !kept { continue }
+        match sqlExec(
+            db,
+            "UPDATE budget_alert_events SET notified_at = $2, slack_messages = $3, ms_teams_webhook_ids = $4 WHERE id = $1",
+            [
+                jsonValue(id), told ? jsonValue(isoAt(currentUnixSec(services))) : jsonValue(null),
+                kept ? jsonValue(jsonValue(routed.slackMessages).encode()) : jsonValue(null), kept ? jsonValue(jsonValue(routed.webhooks).encode()) : jsonValue(null)
+            ]
+        ) {
+            ok(_) => {},
+            err(e) => { eprintln("Budget alert " + id + ": " + e.message) },
+        }
+    }
+}
+
+export func watchBudgets(services: ApiServices, orgId: string) void {
+    var live: Json[] = []
+    for b in listDomainRecords(services.db, "budgets", orgId) { if b.text("deletedAt") == "" { live.push(b) } }
+    var watchers: Json[] = []
+    for wf in rowsOrLog(services.db, "[budget-triggers] workflows", "SELECT id, trigger FROM workflows WHERE organization_id = $1 AND enabled = true AND deleted_at IS NULL", [jsonValue(orgId)]) { if jsonColumn(wf, "trigger").text("kind") == "budget" { watchers.push(wf) } }
+    for b in live { judge(services, orgId, live, b, watching(watchers, b.text("id"))) }
+}
+
+var lastWatched = dict<number>()
+
+export func watchEveryonesBudgets(services: ApiServices) void {
+    now := currentUnixSec(services)
+    for row in rowsOrLog(services.db, "Budget pass", "SELECT DISTINCT organization_id FROM budgets WHERE deleted_at IS NULL", []) {
+        orgId := row.text("organization_id")
+        if now - lastWatched.getOr(orgId, 0) < EVERY_SEC { continue }
+        lastWatched.put(orgId, now)
+        watchBudgets(services, orgId)
+    }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlQueryOne } from "std/sql"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { writeCosts } from "./cost_rows"
+    import { upsertDomainRecord } from "./store"
+
+    [test]
+    func a_threshold_fires_once_a_period() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        // Friday 16 January 2026
+        services := ApiServices { db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "https://app.test", hostServices: HostServices {}, nowSec: () => 1768550400 }
+        var rows: Json[] = []
+        for day in ["09", "10", "11", "12", "13", "14", "15"] { rows.push(Json { accountId: "a", pluginId: "aws", date: "2026-01-" + day, currency: "USD", service: "EC2", amount: 10 }) }
+        assertEq(writeCosts(db, "org", rows), "")
+        saved := upsertDomainRecord(db, "budgets", "org", "b", Json {
+            name: "Cloud", amountCents: 10000, currency: "USD", costBasis: "cash", measure: "cost", filters: [], thresholds: [Json { "type": "actual", percent: 50 }, Json { "type": "actual", percent: 90 }, Json { "type": "forecast", percent: 100 }]
+        }, 1768550400)
+        assertEq(saved.text("id"), "b")
+        status := budgetStatus(db, "org", [saved], saved, "2026-01-16")
+        assertEq(status.num("actualCents"), 7000)
+        // Seven days at 10, then sixteen more.
+        assertEq(status.num("forecastCents"), 23000)
+        watchBudgets(services, "org")
+        watchBudgets(services, "org")
+        match sqlQueryOne(db, "SELECT COUNT(*) AS n, MAX(forecast_amount_cents) AS ahead FROM budget_alert_events", []) {
+            ok(row) => {
+                assertEq(row.num("n"), 2)
+                assertEq(row.num("ahead"), 23000)
+            },
+            err(e) => { assertEq(e.message, "") },
+        }
+    }
+
+    [test]
+    func big_quantities_are_shortened() {
+        assertEq(quantity(12345, "GB"), "12.3K GB")
+        assertEq(quantity(9.126, "h"), "9.13 h")
+        assertEq(money(123456, "USD"), "$1,235")
+    }
+}

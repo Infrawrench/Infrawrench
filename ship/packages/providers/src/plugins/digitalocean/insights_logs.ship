@@ -1,0 +1,156 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { join, trimEnd } from "std/str"
+import { floor, max, min } from "std/math"
+import { testPattern } from "std/regex"
+import { isoMillis } from "std/time"
+import { sorted } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { doGet, doPost, tailExternalId } from "./api"
+
+export func dropletLogViews() string[] {
+    return ["all", "errors"]
+}
+
+const DROPLET_LOG_LOOKBACK = "24h"
+const OTEL_SEVERITY_ERROR = 17
+
+func clampLimit(tail: number) number {
+    return min(max(floor(tail), 1), 1000)
+}
+
+export func buildDropletLogSearch(dropletId: string, view: string, tail: number) Json {
+    byDroplet := Json {
+        or: Json {
+            expressions: [
+                Json {
+                    condition: Json {
+                        field: Json { name: "resource.urn" },
+                        operator: "FILTER_OPERATOR_EQ",
+                        value: Json { string_value: "do:droplet:" + dropletId }
+                    }
+                },
+                Json {
+                    condition: Json {
+                        field: Json { name: "ResourceAttributes['do.droplet.id']" },
+                        operator: "FILTER_OPERATOR_EQ",
+                        value: Json { string_value: dropletId }
+                    }
+                }
+            ]
+        }
+    }
+
+    var filterObj = byDroplet
+    if view == "errors" {
+        filterObj = Json {
+            and: Json {
+                expressions: [
+                    byDroplet,
+                    Json {
+                        condition: Json {
+                            field: Json { name: "severity_number" },
+                            operator: "FILTER_OPERATOR_GTE",
+                            value: Json { number_value: OTEL_SEVERITY_ERROR }
+                        }
+                    }
+                ]
+            }
+        }
+    }
+
+    return Json {
+        time_range: Json {
+            "from": Json { relative: DROPLET_LOG_LOOKBACK },
+            to: Json { relative: "now" }
+        },
+        filter: filterObj,
+        order_by: [
+            Json {
+                field: Json { name: "timestamp" },
+                direction: "SORT_DIRECTION_DESC"
+            }
+        ],
+        pagination: Json { limit: clampLimit(tail) }
+    }
+}
+
+func formatRecord(r: Json) string {
+    timestamp := r.text("timestamp") != "" ? r.text("timestamp") : "?"
+    sev := r.text("severity_text") != "" ? r.text("severity_text") : "-"
+    svc := r.text("service_name") != "" ? r.text("service_name") : "-"
+    body := r.text("body")
+    return trimEnd(join([timestamp, sev, svc, body], "  "))
+}
+
+export func fetchDropletInsightsLogs(cfg: Json, http: HttpHostServices, droplet: Json, params: Json) Json {
+    containers := dropletLogViews()
+    view := params.text("container") == "errors" ? "errors" : "all"
+    dropletId := droplet.text("externalId") != "" ? droplet.text("externalId") : tailExternalId(droplet.text("id"))
+    region := droplet.get("fields").text("region")
+    if dropletId == "" || region == "" {
+        return Json {
+            text: "This Droplet has no region on record, so its Insights logs can't be queried.\n",
+            containers,
+            activeContainer: view
+        }
+    }
+    tail := params.num("tailLines") > 0 ? params.num("tailLines") : 200
+    res := doPost(
+        cfg,
+        http,
+        "/insights/query/" + pathEncode(region) + "/logs/search",
+        Json {},
+        buildDropletLogSearch(dropletId, view, tail)
+    )
+    if !res.flag("ok") {
+        errMsg := res.text("error")
+        hint := testPattern("\\b403\\b", "", errMsg) ? "The API token needs the `insights:read` scope; mint one at https://cloud.digitalocean.com/account/api/tokens." : "DigitalOcean Insights (public preview) may not be available in " + region + " yet."
+        return Json {
+            text: "Couldn't load Insights logs: " + errMsg + "\n" + hint + "\n",
+            containers,
+            activeContainer: view
+        }
+    }
+
+    records := res.get("body").rows("data")
+    var limited: Json[] = []
+    var i = 0
+    for i < records.length && i < tail {
+        limited.push(records[i])
+        i = i + 1
+    }
+    var lines: string[] = []
+    var j = limited.length - 1
+    for j >= 0 {
+        lines.push(formatRecord(limited[j]))
+        j = j - 1
+    }
+    text := lines.length > 0 ? join(lines, "\n") + "\n" : (view == "errors" ? "No error logs from this Droplet in the last " + DROPLET_LOG_LOOKBACK + ".\n" : "No Insights logs from this Droplet in the last " + DROPLET_LOG_LOOKBACK + ". Install the DigitalOcean Observability agent on the Droplet to collect them.\n")
+    return Json { text, containers, activeContainer: view }
+}
+
+export func fetchDoksStatusMessages(cfg: Json, http: HttpHostServices, clusterId: string, params: Json) Json {
+    containers := ["status"]
+    res := doGet(cfg, http, "/kubernetes/clusters/" + pathEncode(clusterId) + "/status_messages", Json {})
+    if !res.flag("ok") {
+        return Json {
+            text: "Couldn't load status messages: " + res.text("error") + "\n",
+            containers,
+            activeContainer: "status"
+        }
+    }
+    messages := res.get("body").rows("messages")
+    ordered := sorted(messages, (a: Json, b: Json) => isoMillis(a.text("timestamp")) - isoMillis(b.text("timestamp")))
+    tail := params.num("tailLines") > 0 ? params.num("tailLines") : 200
+    startIdx := ordered.length > tail ? ordered.length - tail : 0
+    var lines: string[] = []
+    var i = startIdx
+    for i < ordered.length {
+        m := ordered[i]
+        timestamp := m.text("timestamp") != "" ? m.text("timestamp") : "?"
+        lines.push(trimEnd(timestamp + "  " + m.text("message")))
+        i = i + 1
+    }
+    text := lines.length > 0 ? join(lines, "\n") + "\n" : "No status messages. DigitalOcean posts one here when something affects the cluster's lifecycle, such as delayed provisioning.\n"
+    return Json { text, containers, activeContainer: "status" }
+}

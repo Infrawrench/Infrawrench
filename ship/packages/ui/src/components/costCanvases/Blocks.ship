@@ -1,0 +1,113 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+import { CostGraphCard } from "../dashboard/CostGraphCard"
+import { GraphPlot } from "../dashboard/GraphPlot"
+import { CanvasAnomalies, CanvasTable, CanvasBudgets, blockStyle } from "./Tables"
+
+func CanvasKpi(item: string) {
+    return (
+        <div class={blockStyle() + " h-full flex flex-col gap-1"}>
+            <span class="text-xs text-on-surface-muted truncate" title={jsonField(item,"title")}>{jsonField(item,"title")}</span>
+            <span class="text-xl font-semibold text-on-surface tabular-nums">{jsonField(item,"value")}</span>
+            {jsonField(item,"change") != "" ? (
+                <span class={"text-xs tabular-nums whitespace-normal " + (jsonField(item,"up") == "true" ? "text-danger" : "text-success")}>{jsonField(item,"change") + " vs previous period"}</span>
+            ) : null}
+            {jsonField(item,"range") != "" ? (<span class="text-[11px] text-on-surface-faint">{jsonField(item,"range")}</span>) : null}
+            {jsonField(item,"note") != "" ? (<span class="text-[11px] text-on-surface-faint whitespace-normal">{jsonField(item,"note")}</span>) : null}
+        </div>
+    )
+}
+
+func PlotBlock(item: string, compact: bool) {
+    title := jsonField(item,"title")
+    spec := jsonField(item,"spec")
+    return (
+        <div class={blockStyle() + " flex flex-col gap-2 " + (compact ? "" : "min-h-64")}>
+            <span class="text-sm font-medium text-on-surface">{title}</span>
+            {jsonField(spec,"chart") != "" ? (
+                <div class="flex flex-col flex-1 min-h-48"><GraphPlot result={jsonField(spec,"chart")} title={title} /></div>
+            ) : (<span class="text-sm text-on-surface-faint">No output.</span>)}
+            {jsonField(spec,"notice") != "" ? (<span class="text-[11px] text-on-surface-faint whitespace-normal">{jsonField(spec,"notice")}</span>) : null}
+        </div>
+    )
+}
+
+func CanvasBlock(trackers: Json, onFile: (finding: Json) => void, item: string, org: string, token: string, scope: string, compact: bool, annotate: (date: string, note: string) => void) {
+    kind := jsonField(item,"kind")
+    title := jsonField(item,"title")
+    if jsonField(item,"empty") == "true" { return <div /> }
+    if jsonField(item,"loading") == "true" { return <span class={blockStyle() + " text-sm text-on-surface-faint"}>Loading…</span> }
+    if jsonField(item,"error") != "" {
+        return (
+            <div class={blockStyle() + " flex flex-col gap-1"}>
+                {title != "" ? (<span class="text-sm font-medium text-on-surface">{title}</span>) : null}
+                <span role="alert" class="text-xs text-danger whitespace-normal">{jsonField(item,"error")}</span>
+            </div>
+        )
+    }
+    if kind == "text" {
+        return <div class="p-1 flex flex-col"><markdown key={jsonField(item,"id")} text={jsonField(item,"text")} /></div>
+    }
+    if kind == "kpi" { return <CanvasKpi item={item} /> }
+    if kind == "table" { return <CanvasTable item={item} /> }
+    if kind == "budgets" { return <CanvasBudgets trackers={trackers} onFile={onFile} item={item} /> }
+    if kind == "anomalies" { return <CanvasAnomalies item={item} /> }
+    if kind == "custom_graph" { return <PlotBlock item={item} compact={compact} /> }
+    card := DashboardCardItem { id: "block-" + jsonField(item,"id"), kind: "canvas_graph", title: title, subtitle: "", detail: "", accountId: "",
+        resourceId: "", gridX: 0, gridW: 1, gridH: 1, config: jsonField(item,"config"), pluginId: "", graphId: "" }
+    return (
+        <div class={"shrink-0 flex flex-col " + (compact ? "h-64" : "h-80")}>
+            <CostGraphCard onRates={(_rates: string) => {}} card={card} org={org} token={token} scope={scope} onEdit={() => {}} onRemove={() => {}}
+                onAnnotate={annotate} onSaveDrill={(steps: string, config: string) => {}} />
+        </div>
+    )
+}
+
+func BlockCell(trackers: Json, onFile: (finding: Json) => void, item: string, org: string, token: string, scope: string, compact: bool, editing: bool, busy: bool,
+    edit: (action: string, id: string) => void, annotate: (date: string, note: string) => void) {
+    var hovered = false
+    id := jsonField(item,"id")
+    style := "rounded bg-surface-overlay border border-border px-1.5 py-0.5 text-[11px] text-on-surface-muted hover:text-on-surface disabled:opacity-50"
+    return (
+        <div class={"relative flex-1 min-w-0 flex flex-col " + (jsonField(item,"changed") == "true" ? "rounded-2xl border-2 border-warning" : "")}
+            onHover={(inside: bool) => { hovered = inside }}>
+            <CanvasBlock trackers={trackers} onFile={onFile} org={org} token={token} scope={scope} item={item} compact={compact} annotate={annotate} />
+            {editing ? (
+                <div class={"absolute right-2 top-2 z-10 flex gap-1" + (hovered ? "" : " opacity-0 focus-within:opacity-100")}>
+                    {jsonField(item,"kind") == "chart" ? (
+                        <button class={style} disabled={busy} onClick={() => { edit("chart",id) }}>Edit</button>
+                    ) : null}
+                    <button class={style} ariaLabel="Move up" disabled={busy || jsonField(item,"first") == "true"} onClick={() => { edit("up",id) }}>↑</button>
+                    <button class={style} ariaLabel="Move down" disabled={busy || jsonField(item,"last") == "true"} onClick={() => { edit("down",id) }}>↓</button>
+                    <button class={style} disabled={busy} onClick={() => { edit("remove",id) }}>Remove</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func CanvasBlocks(trackers: Json, onFile: (finding: Json) => void, view: string, org: string, token: string, scope: string, compact: bool, editing: bool, busy: bool,
+    edit: (action: string, id: string) => void, annotate: (date: string, note: string) => void) {
+    rows := jsonSubArray(view,"rows")
+    if view == "" { return <span role="status" class="text-sm text-on-surface-faint">Loading canvas…</span> }
+    if rows.length == 0 {
+        return (
+            <div class="rounded-2xl border border-border bg-surface-raised shadow-card px-6 py-10 text-center text-sm text-on-surface-faint whitespace-normal">
+                This canvas has no blocks yet. Describe what it should show in the chat.
+            </div>
+        )
+    }
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            {rows.map((row) => (
+                <div class="flex gap-3 items-stretch shrink-0">
+                    {jsonSubArray(row,"cells").map((item) => (
+                        <BlockCell trackers={trackers} onFile={onFile} item={item} org={org} token={token} scope={scope} compact={compact} editing={editing} busy={busy}
+                            edit={edit} annotate={annotate} />
+                    ))}
+                    {jsonSubArray(row,"padding").map((n) => (<div class="flex-1" />))}
+                </div>
+            ))}
+        </div>
+    )
+}

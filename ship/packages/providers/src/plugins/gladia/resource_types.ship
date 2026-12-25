@@ -1,0 +1,116 @@
+import { f, o, rt } from "@infrawrench/ship-plugin-base"
+
+export func workspaceResourceType() Json {
+    return rt(Json {
+        name: "Workspace",
+        plural: "Workspace",
+        id: "workspace",
+        description: "The Gladia API key, its recent transcription activity, and the Speech playground",
+        fields: [
+            f("endpoint", "API Endpoint", Json { required: false }),
+            f("recentJobs", "Recent Jobs Sampled", Json { kind: "number", required: false }),
+            f("doneJobs", "Completed", Json { kind: "number", required: false }),
+            f("erroredJobs", "Errored", Json { kind: "number", required: false }),
+            f("runningJobs", "Queued or Processing", Json { kind: "number", required: false }),
+            f("sampledBillingTime", "Sampled Billed Time (s)", Json { kind: "number", required: false }),
+            f("sampledAudioDuration", "Sampled Audio Duration (s)", Json { kind: "number", required: false }),
+            f("oldestSampledAt", "Oldest Sampled Job", Json { required: false })
+        ],
+        outputs: [
+            o("endpoint", "API Endpoint", Json {})
+        ],
+        supportsDelete: false,
+        pinnable: true,
+        supportsMetrics: true,
+        iconKey: "workspace"
+    })
+}
+
+export func transcriptionResourceType() Json {
+    return rt(Json {
+        name: "Transcription",
+        id: "transcription",
+        description: "A pre-recorded Gladia transcription job and its result",
+        fields: [
+            f("status", "Status", Json {
+                showcase: true,
+                kind: "enum",
+                enumValues: ["queued", "processing", "done", "error"]
+            }),
+            f("filename", "File", Json { required: false }),
+            f("audioDuration", "Audio Duration (s)", Json { kind: "number", required: false }),
+            f("billingTime", "Billed Time (s)", Json { kind: "number", required: false }),
+            f("transcriptionTime", "Processing Time (s)", Json { kind: "number", required: false }),
+            f("languages", "Detected Languages", Json { required: false }),
+            f("channels", "Channels", Json { kind: "number", required: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false }),
+            f("completedAt", "Completed", Json { required: false }),
+            f("errorCode", "Error Code", Json { kind: "number", required: false }),
+            f("requestId", "Request ID", Json { required: false }),
+            f("kind", "Kind", Json { showcase: true, required: false })
+        ],
+        outputs: [
+            o("transcriptionId", "Transcription ID", Json {
+                description: "Gladia job UUID, usable with /v2/pre-recorded/{id}"
+            }),
+            o("resultUrl", "Result URL", Json {
+                description: "Polling URL Gladia returned when the job was created"
+            }),
+            o("fullTranscript", "Full Transcript", Json {
+                description: "result.transcription.full_transcript, empty until the job is done"
+            })
+        ],
+        supportsDelete: true,
+        iconKey: "transcription"
+    })
+}
+
+export func liveSessionResourceType() Json {
+    return rt(Json {
+        name: "Live Session",
+        id: "live-session",
+        description: "A real-time Gladia transcription session, with its stream format, billed time and the transcript Gladia kept once the stream closed",
+        fields: [
+            f("status", "Status", Json {
+                showcase: true,
+                kind: "enum",
+                enumValues: ["queued", "processing", "done", "error"]
+            }),
+            f("model", "Model", Json { showcase: true, required: false }),
+            f("streamFormat", "Stream Format", Json {
+                required: false,
+                description: "Encoding, sample rate, bit depth and channel count the stream was opened with."
+            }),
+            f("audioDuration", "Audio Duration (s)", Json { kind: "number", required: false }),
+            f("billingTime", "Billed Time (s)", Json { kind: "number", required: false }),
+            f("transcriptionTime", "Processing Time (s)", Json { kind: "number", required: false }),
+            f("languages", "Detected Languages", Json { required: false }),
+            f("channels", "Channels", Json { kind: "number", required: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false }),
+            f("completedAt", "Completed", Json { required: false }),
+            f("errorCode", "Error Code", Json { kind: "number", required: false }),
+            f("requestId", "Request ID", Json { required: false })
+        ],
+        outputs: [
+            o("sessionId", "Session ID", Json {
+                description: "Gladia live session UUID, usable with /v2/live/{id}"
+            }),
+            o("resultUrl", "Result URL", Json {
+                description: "GET this for the session's result"
+            }),
+            o("fullTranscript", "Full Transcript", Json {
+                description: "result.transcription.full_transcript, empty until the session is done"
+            })
+        ],
+        supportsDelete: true,
+        iconKey: "transcription"
+    })
+}
+
+export func gladiaResourceTypes() Json[] {
+    return [
+        workspaceResourceType(),
+        transcriptionResourceType(),
+        liveSessionResourceType()
+    ]
+}

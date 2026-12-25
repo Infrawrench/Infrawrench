@@ -1,0 +1,168 @@
+import { range, includes } from "std/collections"
+import { readJson } from "std/json"
+import { toLower, trim } from "std/str"
+import { dimensions, dimensionLabel, keyed } from "../dashboard/query/dimensions"
+import { orgRequest } from "../organization"
+import { textOr } from "../records"
+import { entityPath } from "./feeds"
+import { changeRule, metricLabelsInUse, newLabelMapping, metricThreshold } from "./metricRuleModel"
+import { field } from "./Labels"
+
+func MappingRow(row: Json, known: string[], keys: Json, loading: bool, set: (next: Json) => void, remove: () => void) {
+    target := row.get("target")
+    dimension := target.text("kind") == "cost_centre" ? "cost_centre" : target.text("dimension")
+    tag := target.text("tagKey")
+    return (
+        <div class="flex items-center flex-wrap gap-2">
+            <input ariaLabel="Label" placeholder="e.g. customer" value={row.text("label")} maxLength={64} class={field()+" flex-1"}
+                onInput={(next) => { set(row.set("label",toLower(trim(next)))) }} />
+            {known.length > 0 ? (
+                <select ariaLabel="Reported labels" value={includes(known,row.text("label")) ? row.text("label") : ""} class={field()}
+                    onChange={(next: string) => { if next != "" { set(row.set("label",next)) } }}>
+                    <option value="">Reported labels</option>
+                    {known.map((key) => (<option value={key}>{key}</option>))}
+                </select>
+            ) : null}
+            <select ariaLabel="Maps to" value={dimension} class={field()} onChange={(next: string) => {
+                set(row.set("target",next == "cost_centre" ? Json { kind: "cost_centre" } : Json { kind: "dimension", dimension: next }))
+            }}>
+                {dimensions().map((name) => (<option value={name}>{dimensionLabel(name)}</option>))}
+                <option value="cost_centre">Cost centre</option>
+            </select>
+            {keyed(dimension) ? (
+                <select ariaLabel="Tag key" value={tag} class={field()} disabled={loading}
+                    onChange={(next: string) => { set(row.set("target",target.set("tagKey",next))) }}>
+                    <option value="">{loading ? "Loading…" : "Choose a key"}</option>
+                    {keys.keys().map((id) => (<option value={id}>{keys.text(id)}</option>))}
+                    {tag != "" && keys.text(tag) == "" ? <option value={tag}>{tag}</option> : null}
+                </select>
+            ) : <span class="text-on-surface-faint">{dimension == "cost_centre" ? "Matched by centre name or id" : "Matched by value"}</span>}
+            <button class="underline hover:text-danger" onClick={remove}>Remove</button>
+        </div>
+    )
+}
+
+func ThresholdRow(draft: Json, row: Json, labels: string[], set: (next: Json) => void, remove: () => void) {
+    revenue := draft.text("kind") == "currency"
+    margin := row.text("mode") == "margin"
+    per := row.text("groupByLabel")
+    return (
+        <div class="flex items-center flex-wrap gap-2">
+            <select ariaLabel="Calculation" value={row.text("mode")} class={field()}
+                onChange={(next: string) => { set(row.set("mode",next).dropKey("scale")) }}>
+                <option value="unit_cost">{"Cost per " + textOr(draft.text("unit"),"unit")}</option>
+                {revenue || margin ? <option value="margin">Margin</option> : null}
+            </select>
+            <select ariaLabel="Direction" value={row.text("direction")} class={field()} onChange={(next: string) => { set(row.set("direction",next)) }}>
+                <option value="above">above</option><option value="below">below</option>
+            </select>
+            <input type="number" step="any" ariaLabel="Limit" value={row.text("value")} class={field()+" w-24"}
+                onInput={(next) => { set(row.set("value",next)) }} />
+            <span class="text-on-surface-faint">{margin ? "%" : revenue ? draft.text("currency") : "in spend currency"}</span>
+            {!margin ? (
+                <select ariaLabel="Scale" value={textOr(row.text("scale"),"1")} class={field()}
+                    onChange={(next: string) => { set(next == "1" ? row.dropKey("scale") : row.set("scale",next)) }}>
+                    <option value="1">Per unit</option><option value="100">Per hundred</option>
+                    <option value="1000">Per thousand</option><option value="1000000">Per million</option>
+                    <option value="1000000000">Per billion</option>
+                </select>
+            ) : null}
+            <input type="number" min={1} max={90} step="1" ariaLabel="Window in days" value={row.get("windowDays").present() ? row.text("windowDays") : "7"}
+                class={field()+" w-16"} onInput={(next) => { set(row.set("windowDays",next)) }} />
+            <span>days</span>
+            {labels.length > 0 || per != "" ? (
+                <select ariaLabel="Per label" value={per} class={field()} onChange={(next: string) => {
+                    set(next == "" ? row.dropKey("groupByLabel") : row.set("groupByLabel",next))
+                }}>
+                    <option value="">for the whole metric</option>
+                    {labels.map((label) => (<option value={label}>{"per " + label}</option>))}
+                    {per != "" && !includes(labels,per) ? <option value={per}>{"per " + per + " (unmapped)"}</option> : null}
+                </select>
+            ) : null}
+            <button class="underline hover:text-danger" onClick={remove}>Remove</button>
+        </div>
+    )
+}
+
+export func MetricRules(org: string, token: string, draft: Json, change: (next: Json) => void) {
+    var owner = ""
+    var known: string[] = []
+    var keys = Json {}
+    var requested = false
+    var loading = false
+    var failure = ""
+    root := entityPath("/business-metrics",draft.text("id"))
+    key := org + "/labels/" + root
+    cloud := org != "" && token != ""
+    if owner != key {
+        owner = key
+        known = []
+        keys = Json {}
+        requested = false
+        loading = false
+        failure = ""
+        if cloud && root != "" {
+            spawn (() => {
+                result := readJson(orgRequest(org,token,"GET",root + "/labels",""))
+                if owner != key { return }
+                var options: string[] = []
+                for row in result.rows("labels") {
+                    if row.text("key") != "" { options.push(row.text("key")) }
+                }
+                known = options
+            })()
+        }
+    }
+    mappings := draft.rows("labelMappings")
+    thresholds := draft.rows("thresholds")
+    labels := metricLabelsInUse(draft)
+    var needsKeys = false
+    for row in mappings {
+        if keyed(row.get("target").text("dimension")) { needsKeys = true }
+    }
+    if cloud && needsKeys && !requested {
+        requested = true
+        loading = true
+        failure = ""
+        spawn (() => {
+            result := readJson(orgRequest(org,token,"GET","/costs/dimensions?dimension=tag-keys",""))
+            if owner != key { return }
+            var options = Json {}
+            for row in result.rows("values") {
+                value := row.kind() == "string" ? row.asText() : row.text("value")
+                if value != "" { options = options.set(value,textOr(row.text("label"),value)) }
+            }
+            keys = options
+            failure = result.text("error")
+            loading = false
+        })()
+    }
+    return (
+        <div class="flex flex-col gap-2 text-xs">
+            <h4 class="font-medium text-on-surface-secondary">Label mappings</h4>
+            <p class="text-on-surface-faint whitespace-normal">Map a label to a cost dimension to compute unit cost and margin per value.</p>
+            {range(0,mappings.length).map((index) => (
+                <MappingRow row={mappings[index]} known={known} keys={keys} loading={loading}
+                    set={(next: Json) => { change(changeRule(draft,"labelMappings",index,next,false)) }}
+                    remove={() => { change(changeRule(draft,"labelMappings",index,Json {},true)) }} />
+            ))}
+            {failure != "" && needsKeys ? (
+                <div role="alert" class="flex items-center gap-2 text-danger">
+                    <span>{failure}</span>
+                    <button class="underline" onClick={() => { requested = false }}>Retry</button>
+                </div>
+            ) : null}
+            {mappings.length < 8 ? <button class="self-start text-info underline"
+                onClick={() => { change(changeRule(draft,"labelMappings",mappings.length,newLabelMapping(draft,known),false)) }}>Add a mapping</button> : null}
+            <h4 class="mt-2 font-medium text-on-surface-secondary">Alert thresholds</h4>
+            <p class="text-on-surface-faint whitespace-normal">Alert when unit cost or margin over a trailing window crosses a limit. Windows with under half their days reported are skipped.</p>
+            {range(0,thresholds.length).map((index) => (
+                <ThresholdRow draft={draft} row={thresholds[index]} labels={labels}
+                    set={(next: Json) => { change(changeRule(draft,"thresholds",index,next,false)) }}
+                    remove={() => { change(changeRule(draft,"thresholds",index,Json {},true)) }} />
+            ))}
+            {thresholds.length < 10 ? <button class="self-start text-info underline"
+                onClick={() => { change(changeRule(draft,"thresholds",thresholds.length,metricThreshold(draft),false)) }}>Add a threshold</button> : null}
+        </div>
+    )
+}

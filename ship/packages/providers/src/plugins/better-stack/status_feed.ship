@@ -1,0 +1,175 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, startsWith, len, substring } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { includes, sorted } from "std/collections"
+import { pathEncode, stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func statusPageBase() string { return "https://status.betterstack.com" }
+
+func uptimeTypes() string[] {
+    return [
+        "monitor",
+        "monitor-group",
+        "heartbeat",
+        "heartbeat-group",
+        "status-page",
+        "status-page-section",
+        "status-page-resource",
+        "status-report",
+        "on-call-calendar",
+        "incident",
+        "escalation-policy"
+    ]
+}
+
+func telemetryTypes() string[] {
+    return ["source", "source-group", "dashboard", "telemetry-alert"]
+}
+
+export func mapBetterStackComponent(rawName: string) Json {
+    name := trim(rawName)
+    lower := toLower(name)
+    if startsWith(lower, "uptime") {
+        return Json { service: name, resourceTypes: uptimeTypes(), providerWide: false }
+    }
+    if startsWith(lower, "telemetry") || startsWith(lower, "logs") {
+        return Json { service: name, resourceTypes: telemetryTypes(), providerWide: false }
+    }
+    return Json { service: name, resourceTypes: [], providerWide: true }
+}
+
+// Returns Json { ok, incidents, error }
+export func parseBetterStackStatusFeed(body: string) Json {
+    doc := readJson(body)
+    if doc.kind() != "object" || doc.get("included").kind() != "array" {
+        return Json {
+            ok: false,
+            incidents: [],
+            error: "Better Stack status feed: not a status page document"
+        }
+    }
+
+    var components = Json {}
+    var updates = Json {}
+    included := doc.rows("included")
+
+    for item in included {
+        itemId := item.text("id")
+        if itemId == "" { continue }
+        itemType := item.text("type")
+        attrs := item.get("attributes")
+        if itemType == "status_page_resource" {
+            components = components.set(itemId, jsonValue(attrs.text("public_name")))
+        } else if itemType == "status_update" {
+            updates = updates.set(itemId, Json {
+                message: attrs.text("message"),
+                publishedAt: attrs.text("published_at")
+            })
+        }
+    }
+
+    var out: Json[] = []
+    nowMs := now()
+
+    for item in included {
+        if item.text("type") != "status_report" { continue }
+        itemId := item.text("id")
+        if itemId == "" { continue }
+        attrs := item.get("attributes")
+        state := attrs.text("aggregate_state")
+        if state == "resolved" || state == "operational" { continue }
+
+        reportType := attrs.text("report_type")
+        startedMs := isoMillis(attrs.text("starts_at"))
+        if reportType == "maintenance" && finite(startedMs) && startedMs > nowMs { continue }
+
+        affected := attrs.rows("affected_resources")
+        var services: string[] = []
+        var types: string[] = []
+        var providerWide = false
+        var statuses: string[] = []
+
+        for r in affected {
+            statuses.push(r.text("status"))
+            resId := r.text("status_page_resource_id")
+            if resId == "" { continue }
+            compName := components.text(resId)
+            if compName == "" { continue }
+            mapped := mapBetterStackComponent(compName)
+            svc := mapped.text("service")
+            if svc != "" && !includes(services, svc) { services.push(svc) }
+            for rt in mapped.rows("resourceTypes") {
+                rtName := rt.asText()
+                if rtName != "" && !includes(types, rtName) { types.push(rtName) }
+            }
+            if mapped.flag("providerWide") { providerWide = true }
+        }
+
+        var allMaintenance = statuses.length > 0
+        var hasDowntime = false
+        for st in statuses {
+            if st != "maintenance" { allMaintenance = false }
+            if st == "downtime" { hasDowntime = true }
+        }
+        impact := reportType == "maintenance" || allMaintenance ? "maintenance" : hasDowntime ? "major" : "minor"
+
+        rels := item.get("relationships")
+        updRefs := rels.kind() == "object" ? rels.get("status_updates").rows("data") : []
+        var validUpdates: Json[] = []
+        for ref in updRefs {
+            uId := ref.text("id")
+            if uId == "" { continue }
+            u := updates.get(uId)
+            if u.kind() == "object" && u.text("publishedAt") != "" {
+                validUpdates.push(u)
+            }
+        }
+        sortedUpdates := sorted(validUpdates, (a: Json, b: Json) => {
+            ta := isoMillis(a.text("publishedAt"))
+            tb := isoMillis(b.text("publishedAt"))
+            if tb > ta { return 1 }
+            if tb < ta { return -1 }
+            return 0
+        })
+        hasLatest := sortedUpdates.length > 0
+        latest := hasLatest ? sortedUpdates[0] : Json {}
+        var latestText = ""
+        if hasLatest && latest.text("message") != "" {
+            cleaned := stripStatusHtml(latest.text("message"))
+            latestText = len(cleaned) > 500 ? substring(cleaned, 0, 500) : cleaned
+        }
+
+        title := attrs.text("title") != "" ? attrs.text("title") : "Better Stack incident"
+        segment := reportType == "maintenance" ? "maintenance" : "incident"
+        url := statusPageBase() + "/" + segment + "/" + pathEncode(itemId)
+        startedIso := finite(startedMs) ? isoFromMillis(startedMs) : isoFromMillis(0)
+
+        var inc = Json {
+            externalId: itemId,
+            title,
+            state: "investigating",
+            impact,
+            url,
+            startedAt: startedIso,
+            regions: [],
+            services,
+            providerWide: providerWide || services.length == 0
+        }
+        if hasLatest {
+            latMs := isoMillis(latest.text("publishedAt"))
+            if finite(latMs) {
+                inc = inc.set("lastUpdateAt", jsonValue(isoFromMillis(latMs)))
+            }
+        }
+        if latestText != "" {
+            inc = inc.set("lastUpdateText", jsonValue(latestText))
+        }
+        if types.length > 0 {
+            inc = inc.set("resourceTypes", jsonValue(types))
+        }
+        out.push(inc)
+    }
+
+    return Json { ok: true, incidents: out }
+}

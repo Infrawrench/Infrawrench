@@ -1,0 +1,150 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { split, substring } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+import { civoGet, civoList, regional } from "./api"
+import { instancePolicyOptions, listSizes, sizeOptions } from "./create"
+
+func stash(resource: Json, values: Json) Json {
+    existing := resource.get("resolvedOutputs")
+    var outputs = existing.kind() == "object" ? existing : Json {}
+    if values.kind() == "object" {
+        for k in values.keys() {
+            v := values.get(k)
+            if v.present() && v.kind() != "null" {
+                outputs = outputs.set("__" + k + "__", jsonValue(v.encode()))
+            }
+        }
+    }
+    return resource.set("resolvedOutputs", outputs)
+}
+
+export func monthToDate(nowMs: number) Json {
+    iso := isoFromMillis(nowMs > 0 ? nowMs : now())
+    return Json {
+        "from": substring(iso, 0, 7) + "-01T00:00:00Z",
+        to: substring(iso, 0, 19) + "Z"
+    }
+}
+
+export func enrichDetail(cfg: Json, http: HttpHostServices, resource: Json) Json {
+    regObj := regional(resource.text("id"))
+    region := regObj.text("region")
+    id := regObj.text("id")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "instance" {
+        sizes := listSizes(cfg, http)
+        current := resource.get("fields").text("size")
+        all := sizeOptions(sizes, "instance")
+        var hasCur = false
+        var curDisk = 0
+        for s in all {
+            if s.text("id") == current {
+                hasCur = true
+                curDisk = s.num("diskGb")
+                break
+            }
+        }
+        var bigger: Json[] = []
+        for s in all {
+            if s.text("id") != current && (!hasCur || s.num("diskGb") >= curDisk) {
+                bigger.push(s)
+            }
+        }
+        return stash(resource, Json { sizes: bigger })
+    }
+
+    if rtId == "firewall" {
+        res := civoList(cfg, http, "/firewalls/" + id + "/rules", Json { region })
+        if !res.flag("ok") { return resource }
+        return stash(resource, Json { rules: res.get("items") })
+    }
+
+    if rtId == "kubernetes-cluster" {
+        cRes := civoGet(cfg, http, "/kubernetes/clusters/" + id, Json { region })
+        aRes := civoGet(cfg, http, "/kubernetes/applications", Json {})
+        var nodes: Json[] = []
+        var installed: string[] = []
+        if cRes.flag("ok") {
+            cluster := cRes.get("body")
+            for p in cluster.rows("pools") {
+                poolId := p.text("id")
+                for n in p.rows("instances") {
+                    nodes.push(Json {
+                        hostname: n.text("hostname"),
+                        status: n.text("status"),
+                        ip: n.text("public_ip"),
+                        pool: poolId
+                    })
+                }
+            }
+            for ia in cluster.rows("installed_applications") {
+                nm := ia.text("application") != "" ? ia.text("application") : ia.text("name")
+                if nm != "" { installed.push(nm) }
+            }
+        }
+        var apps: Json[] = []
+        if aRes.flag("ok") && aRes.get("body").kind() == "array" {
+            for a in aRes.get("body").list() {
+                nm := a.text("name")
+                if includes(installed, nm) { continue }
+                apps.push(Json {
+                    id: nm,
+                    label: a.text("title") != "" ? a.text("title") : nm,
+                    category: a.text("category") != "" ? a.text("category") : "Other"
+                })
+            }
+        }
+        return stash(resource, Json { nodes, apps })
+    }
+
+    if rtId == "node-pool" {
+        parts := split(id, "/")
+        clusterId := parts.length > 0 ? parts[0] : ""
+        poolId := parts.length > 1 ? parts[1] : ""
+        cRes := civoGet(cfg, http, "/kubernetes/clusters/" + clusterId, Json { region })
+        if !cRes.flag("ok") { return resource }
+        for p in cRes.get("body").rows("pools") {
+            if p.text("id") == poolId {
+                insts := p.get("instances")
+                if insts.kind() == "array" {
+                    return stash(resource, Json { nodes: insts })
+                }
+                break
+            }
+        }
+        return resource
+    }
+
+    if rtId == "database" {
+        res := civoList(cfg, http, "/databases/" + id + "/backups", Json { region })
+        if !res.flag("ok") { return resource }
+        return stash(resource, Json { backups: res.get("items") })
+    }
+
+    if rtId == "load-balancer" {
+        lbRes := civoGet(cfg, http, "/loadbalancers/" + id, Json { region })
+        instOpts := instancePolicyOptions(cfg, http, region)
+        var values = Json { instanceOptions: instOpts }
+        if lbRes.flag("ok") {
+            values = values.set("lb", lbRes.get("body"))
+        }
+        return stash(resource, values)
+    }
+
+    if rtId == "object-store" {
+        res := civoGet(cfg, http, "/objectstores/" + id + "/stats", Json { region })
+        if !res.flag("ok") { return resource }
+        return stash(resource, Json { stats: res.get("body") })
+    }
+
+    if rtId == "account" {
+        res := civoGet(cfg, http, "/charges", monthToDate(0))
+        if !res.flag("ok") { return resource }
+        return stash(resource, Json { charges: res.get("body") })
+    }
+
+    return resource
+}

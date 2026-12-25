@@ -1,0 +1,220 @@
+// Provider-independent service and scorecard form definitions.
+
+export func serviceLimits() Json {
+    return Json {
+        nameMaxLength: 120,
+        slugMaxLength: 64,
+        descriptionMaxLength: 1000,
+        ownerTeamMaxLength: 120,
+        maxOwners: 20,
+        maxLinks: 20,
+        linkLabelMaxLength: 80,
+        linkUrlMaxLength: 2000,
+        maxRules: 20,
+        ruleValueMaxLength: 256,
+        maxSlos: 50,
+        maxRunbooks: 50,
+        maxMembersPerRequest: 500
+    }
+}
+
+export func tierDescriptions() Json {
+    return Json {
+        "1": "Critical: customer-facing, an outage is an incident",
+        "2": "Important: degraded experience when it is down",
+        "3": "Internal: tools and back-office systems",
+        "4": "Experimental: prototypes and sandboxes"
+    }
+}
+
+export func currencies() string[] {
+    return ["USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "INR", "SEK", "NZD"]
+}
+
+export func serviceDefaults() Json {
+    return Json {
+        name: "",
+        description: null,
+        tier: null,
+        ownerTeam: null,
+        ownerUserIds: [],
+        links: [],
+        onCallScheduleId: null,
+        sloIds: [],
+        runbookIds: [],
+        rules: [],
+        monthlyBudget: null,
+        budgetCurrency: null
+    }
+}
+
+export func scoreLimits() Json {
+    return Json {
+        nameMaxLength: 120,
+        descriptionMaxLength: 1000,
+        maxChecks: 30,
+        minWeight: 1,
+        maxWeight: 10,
+        maxLevels: 6,
+        levelNameMaxLength: 40,
+        checkNameMaxLength: 120,
+        historyDays: 90
+    }
+}
+
+export func severities() string[] {
+    return ["critical", "high", "medium", "low"]
+}
+
+export func defaultLevels() Json[] {
+    return [
+        Json { key: "bronze", name: "Bronze", minScore: 50, color: "#b0793e" },
+        Json { key: "silver", name: "Silver", minScore: 75, color: "#9aa4ad" },
+        Json { key: "gold", name: "Gold", minScore: 90, color: "#d4a72c" }
+    ]
+}
+
+export func checkTypes() Json[] {
+    return [
+        Json {
+            "type": "has_owner",
+            label: "Has an owner",
+            description: "The service names an owning team or at least one owning member.",
+            defaultWeight: 2,
+            params: []
+        },
+        Json {
+            "type": "has_on_call",
+            label: "Has an on-call schedule",
+            description: "The service links an enabled on-call schedule.",
+            defaultWeight: 2,
+            params: []
+        },
+        Json {
+            "type": "slo_within_budget",
+            label: "SLO within budget",
+            description: "The service links at least one SLO, and every linked SLO has at least the minimum share of its error budget left.",
+            defaultWeight: 2,
+            params: [
+                Json {
+                    key: "minBudgetRemainingPercent",
+                    label: "Minimum budget remaining (%)",
+                    description: "Fail when any linked SLO has less than this share of its error budget left.",
+                    kind: "number",
+                    "default": 0,
+                    min: 0,
+                    max: 100
+                }
+            ]
+        },
+        Json {
+            "type": "has_runbook",
+            label: "Has a runbook",
+            description: "The service links at least one enabled runbook.",
+            defaultWeight: 1,
+            params: []
+        },
+        Json {
+            "type": "backups_verified",
+            label: "Backed up and restore-tested",
+            description: "Every stateful member is backed up within the org's backup policy and has a passing restore drill within the window. Not applicable to services with no stateful members.",
+            defaultWeight: 2,
+            params: [
+                Json {
+                    key: "drillWithinDays",
+                    label: "Restore drill within (days)",
+                    description: "How recent the last verified restore drill must be.",
+                    kind: "number",
+                    "default": 90,
+                    min: 1,
+                    max: 730
+                }
+            ]
+        },
+        Json {
+            "type": "no_critical_posture",
+            label: "No serious posture findings",
+            description: "No member has an open posture finding at the chosen severities.",
+            defaultWeight: 2,
+            params: [
+                Json {
+                    key: "severities",
+                    label: "Severities that fail",
+                    description: "Open findings at any of these severities fail the check.",
+                    kind: "severity_list",
+                    "default": ["critical", "high"]
+                }
+            ]
+        },
+        Json {
+            "type": "no_orphans",
+            label: "No orphaned resources",
+            description: "No member is flagged by the orphan finder.",
+            defaultWeight: 1,
+            params: []
+        },
+        Json {
+            "type": "required_tags",
+            label: "Required tags present",
+            description: "Every taggable member carries the required tags. Leave the list empty to use the org's tag policy.",
+            defaultWeight: 1,
+            params: [
+                Json {
+                    key: "tags",
+                    label: "Required tag keys",
+                    description: "Tag keys every taggable member must carry. Empty uses the org tag policy.",
+                    kind: "string_list",
+                    "default": []
+                }
+            ]
+        },
+        Json {
+            "type": "cost_within_budget",
+            label: "Cost within budget",
+            description: "The last 30 days of member spend is within the service's monthly budget. Not applicable when the service has no budget.",
+            defaultWeight: 1,
+            params: []
+        },
+        Json {
+            "type": "no_critical_vulnerabilities",
+            label: "No critical vulnerabilities on running members",
+            description: "No member is running an artifact with an open (not dismissed) vulnerability at the chosen severities. Not applicable when no vulnerability scanner has reported yet.",
+            defaultWeight: 2,
+            params: [
+                Json {
+                    key: "severities",
+                    label: "Severities that fail",
+                    description: "Open vulnerabilities at any of these severities fail the check.",
+                    kind: "severity_list",
+                    "default": ["critical"]
+                }
+            ]
+        },
+        Json {
+            "type": "change_failure_rate",
+            label: "Change failure rate under threshold",
+            description: "The share of the service's production changes that led to a failure (DORA change failure rate) stays at or under the threshold. Not applicable when the service shipped no production change in the window.",
+            defaultWeight: 1,
+            params: [
+                Json {
+                    key: "maxFailureRatePercent",
+                    label: "Maximum change failure rate (%)",
+                    description: "Fail when more than this share of production changes failed.",
+                    kind: "number",
+                    "default": 15,
+                    min: 0,
+                    max: 100
+                },
+                Json {
+                    key: "windowDays",
+                    label: "Window (days)",
+                    description: "How many trailing days of production changes to count.",
+                    kind: "number",
+                    "default": 30,
+                    min: 1,
+                    max: 90
+                }
+            ]
+        }
+    ]
+}

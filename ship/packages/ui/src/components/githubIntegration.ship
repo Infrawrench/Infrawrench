@@ -1,0 +1,27 @@
+import { readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "./organization"
+import { externalLink } from "./records"
+
+// Only replace an existing repository list after a successful response. A
+// disconnected installation, unlike a temporary error, clears its old list.
+export func githubRepositories(org: string, token: string) Json {
+    status := readJson(orgRequest(org,token,"GET","/github/status",""))
+    if status.text("error") != "" { return status }
+    if !status.get("configured").present() { return Json { error: "Missing GitHub status." } }
+    if !status.flag("configured") { return Json { configured: false, repos: [] } }
+    result := readJson(orgRequest(org,token,"GET","/github/repos",""))
+    if result.text("error") != "" { return result }
+    if !result.get("repos").present() { return Json { error: "Missing GitHub repositories." } }
+    return result.set("configured",true)
+}
+
+// Opening the system browser is left to the still-mounted caller.
+export func githubInstallation(org: string, token: string, destination: string) Json {
+    path := "/github/install-url?return=" + encodeUrlComponent(destination)
+    response := readJson(orgRequest(org,token,"GET",path,""))
+    if response.text("error") != "" { return response }
+    url := externalLink(response.text("url"))
+    if url == "" { return Json { error: "Could not open GitHub." } }
+    return Json { url }
+}

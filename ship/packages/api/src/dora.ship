@@ -1,0 +1,553 @@
+// The four DORA numbers: how often an organization deploys to production, how
+// long a commit takes to get there, how many changes fail, and how long it
+// takes to recover. They are worked out from recorded deployments, declared
+// incidents and, if asked, changes seen in the inventory.
+
+import { Dict, dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { ceil, finite, floor, max, min, round } from "std/math"
+import { SqlDb } from "std/sql"
+import { endsWith, indexOf, len, split, startsWith, substring, toLower, trim } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { jsonColumn, stringsOf, timeOrNull } from "./auth"
+import { findRow, findRows } from "./found"
+import { orNull } from "./inventory"
+import { ownersOf } from "./owners"
+import { primaryService, servicesByResource } from "./service_members"
+import { isTrue } from "./team"
+
+const HOUR_MS = 3600000
+const DAY_MS = 86400000
+// So that one organization cannot make a report endless.
+const LOAD_LIMIT = 20000
+const BREAKDOWN_ROWS = 25
+
+// Settings -----------------------------------------------------------------
+
+export struct DoraSettings {
+    value: Json
+    problem: string
+}
+
+export func doraSettings(db: SqlDb, orgId: string) DoraSettings {
+    found := findRow(db, "SELECT * FROM org_dora_settings WHERE organization_id = $1", [jsonValue(orgId)])
+    row := found.row
+    if row.text("organization_id") == "" {
+        return DoraSettings {
+            value: Json {
+                failureWindowHours: 24, productionEnvironments: ["production", "prod", "prd", "live", "main"], pipelinePatterns: ["*deploy*", "*release*"],
+                countFailedDeploys: false, includeResourceChanges: false, digestEnabled: true, updatedAt: null
+            },
+            problem: found.problem
+        }
+    }
+    return DoraSettings {
+        value: Json {
+            failureWindowHours: row.num("failure_window_hours"), productionEnvironments: jsonColumn(row, "production_environments"), pipelinePatterns: jsonColumn(row, "pipeline_patterns"),
+            countFailedDeploys: isTrue(row, "count_failed_deploys"), includeResourceChanges: isTrue(row, "include_resource_changes"), digestEnabled: isTrue(row, "digest_enabled"),
+            updatedAt: timeOrNull(row, "updated_at")
+        },
+        problem: ""
+    }
+}
+
+// Without blanks and repeats, whatever their case.
+export func normalizeDoraPatterns(given: string[]) string[] {
+    seen := dict<bool>()
+    var out: string[] = []
+    for item in given {
+        pattern := trim(item)
+        if pattern == "" || seen.has(toLower(pattern)) { continue }
+        seen.put(toLower(pattern), true)
+        out.push(pattern)
+    }
+    return out
+}
+
+// `*` stands for anything; everything else is taken as it is.
+export func matchesDoraPattern(text: string, pattern: string) bool {
+    v := toLower(text)
+    parts := split(toLower(pattern), "*")
+    if parts.length == 1 { return v == parts[0] }
+    if !startsWith(v, parts[0]) { return false }
+    var pos = len(parts[0])
+    for i, part := range parts {
+        if i == 0 || i == parts.length - 1 { continue }
+        at := indexOf(substring(v, pos, len(v)), part)
+        if at < 0 { return false }
+        pos = pos + at + len(part)
+    }
+    last := parts[parts.length - 1]
+    return len(v) - len(last) >= pos && endsWith(v, last)
+}
+
+func matchesAny(text: string, patterns: string[]) bool {
+    for p in patterns { if matchesDoraPattern(text, p) { return true } }
+    return false
+}
+
+// A pipeline has no environment of its own: its name says that it deploys.
+func countsAsProduction(event: Json, environments: string[], pipelines: string[]) bool {
+    place := event.text("environment")
+    pipeline := event.text("kind") == "pipeline"
+    if place == "" ? !pipeline : !matchesAny(place, environments) { return false }
+    return !pipeline || matchesAny(event.text("name"), pipelines)
+}
+
+// Analysis -----------------------------------------------------------------
+
+export struct DoraAnalysis {
+    // Changes to production, oldest first. Names that start with `_` are ours.
+    changes: Json[]
+    restores: Json[]
+}
+
+// Some sources shorten a commit's name. Seven characters is git's own least.
+func sameCommit(a: string, b: string) bool {
+    x := toLower(a)
+    y := toLower(b)
+    if len(x) < 7 || len(y) < 7 { return x == y }
+    return len(x) <= len(y) ? startsWith(y, x) : startsWith(x, y)
+}
+
+func inOrder(items: Json[], key: string) Json[] { return sorted(items, (a: Json, b: Json) => a.num(key) != b.num(key) ? a.num(key) - b.num(key) : compareLabels(a.text("id"), b.text("id"))) }
+
+// Which deployment each rollback undid. One is a rollback if its source says
+// so, or if it ships a commit again that was live before the last one.
+func rollbacksIn(events: Json[]) Dict<string> {
+    streams := dict<Json[]>()
+    for e in events {
+        if e.text("status") != "success" { continue }
+        target := e.text("targetResourceId") != "" ? e.text("targetResourceId") : (e.text("repository") != "" ? e.text("repository") : e.text("name"))
+        key := target + "\n" + toLower(e.text("environment"))
+        var list = streams.getOr(key, [])
+        list.push(e)
+        streams.put(key, list)
+    }
+    out := dict<string>()
+    for key in streams.keys() {
+        list := inOrder(streams.getOr(key, []), "_ms")
+        for i, cur := range list {
+            if i == 0 { continue }
+            before := list[i - 1]
+            sha := cur.text("commitSha")
+            var back = cur.flag("isRollback")
+            if !back && sha != "" && before.text("commitSha") != "" && !sameCommit(before.text("commitSha"), sha) {
+                for j := i - 2; j >= 0 && !back; j-- { back = list[j].text("commitSha") != "" && sameCommit(list[j].text("commitSha"), sha) }
+            }
+            if back { out.put(cur.text("id"), before.text("id")) }
+        }
+    }
+    return out
+}
+
+// A change fails once, by whatever went wrong first.
+func failing(change: Json, kind: string, refId: string, title: string, at: string) Json {
+    known := change.get("failure")
+    if known.present() && isoMillis(at) >= isoMillis(known.text("at")) { return change }
+    return change.set("failure", Json { kind, refId, title, at })
+}
+
+// `events`, `incidents` and `resourceChanges` carry times as ISO text.
+export func analyzeDora(given: Json[], incidents: Json[], resourceChanges: Json[], settings: Json) DoraAnalysis {
+    windowMs := settings.num("failureWindowHours") * HOUR_MS
+    environments := stringsOf(settings.get("productionEnvironments"))
+    pipelines := stringsOf(settings.get("pipelinePatterns"))
+    none := jsonValue(null)
+    byId := dict<Json>()
+    var events: Json[] = []
+    for e in given {
+        timed := e.set("_ms", jsonValue(isoMillis(e.text("deployedAt"))))
+        events.push(timed)
+        byId.put(e.text("id"), timed)
+    }
+    rollbacks := rollbacksIn(events)
+
+    var changes: Json[] = []
+    for e in events {
+        worked := e.text("status") == "success"
+        broke := e.text("status") == "failure" && settings.flag("countFailedDeploys")
+        if (!worked && !broke) || !countsAsProduction(e, environments, pipelines) { continue }
+        lead := worked && e.text("commitAt") != "" ? (e.num("_ms") - isoMillis(e.text("commitAt"))) / HOUR_MS : -1
+        known := worked && e.text("commitAt") != "" && finite(lead)
+        changes.push(Json {
+            id: e.get("id"), "type": "deploy", name: e.get("name"), environment: e.get("environment"), repository: e.get("repository"), commitSha: e.get("commitSha"),
+            at: e.get("deployedAt"), status: e.get("status"), source: e.get("source"), pluginId: e.get("pluginId"), url: e.get("url"), isRollback: rollbacks.has(e.text("id")),
+            leadTimeHours: known ? jsonValue(max(0, lead)) : none,
+            failure: broke ? Json { kind: "failed_deploy", refId: e.get("id"), title: e.get("name"), at: e.get("deployedAt") } : none,
+            scope: e.get("scope"), _ms: e.get("_ms"), _resources: [e.text("resourceId"), e.text("targetResourceId")], _account: e.text("accountId")
+        })
+    }
+    if settings.flag("includeResourceChanges") {
+        for c in resourceChanges {
+            at := isoMillis(c.text("at"))
+            undone := c.text("revertedAt") != "" && isoMillis(c.text("revertedAt")) - at <= windowMs
+            changes.push(Json {
+                id: c.get("id"), "type": "resource_change", name: c.get("displayName"), environment: null, repository: null, commitSha: null,
+                at: c.get("at"), status: "success", source: "change_timeline", pluginId: c.get("pluginId"), url: null, isRollback: false, leadTimeHours: null,
+                failure: undone ? Json { kind: "reverted", refId: c.get("id"), title: c.get("displayName"), at: c.get("revertedAt") } : none,
+                scope: c.get("scope"), _ms: at, _resources: [c.text("resourceId")], _account: c.text("accountId")
+            })
+        }
+    }
+    changes = inOrder(changes, "_ms")
+    places := dict<number>()
+    for i, c := range changes { places.put(c.text("id"), i) }
+
+    var restores: Json[] = []
+    for id in rollbacks.keys() {
+        place := places.getOr(rollbacks.getOr(id, ""), -1)
+        if place < 0 { continue }
+        back := byId.getOr(id, Json {})
+        undone := changes[place]
+        gap := back.num("_ms") - undone.num("_ms")
+        if gap < 0 || gap > windowMs { continue }
+        changes[place] = failing(undone, "rollback", id, back.text("name"), back.text("deployedAt"))
+        restores.push(Json { kind: "rollback", id, title: back.get("name"), startedAt: undone.get("at"), restoredAt: back.get("deployedAt"), hours: gap / HOUR_MS, changeId: undone.get("id"), _ms: back.get("_ms") })
+    }
+    // An incident is blamed on the last change that touched what it names, or
+    // on the last change of all when it names nothing.
+    for incident in incidents {
+        began := isoMillis(incident.text("startedAt"))
+        resources := stringsOf(incident.get("affectedResourceIds"))
+        accounts := stringsOf(incident.get("affectedAccountIds"))
+        var blamed = -1
+        for i := changes.length - 1; i >= 0 && blamed < 0; i-- {
+            c := changes[i]
+            if c.num("_ms") > began { continue }
+            if began - c.num("_ms") > windowMs { break }
+            var touched = resources.length == 0 && accounts.length == 0
+            for id in stringsOf(c.get("_resources")) { if id != "" && includes(resources, id) { touched = true } }
+            if c.text("_account") != "" && includes(accounts, c.text("_account")) { touched = true }
+            if touched { blamed = i }
+        }
+        if blamed >= 0 { changes[blamed] = failing(changes[blamed], "incident", incident.text("id"), incident.text("title"), incident.text("startedAt")) }
+        if incident.text("resolvedAt") == "" { continue }
+        ended := isoMillis(incident.text("resolvedAt"))
+        restores.push(Json {
+            kind: "incident", id: incident.get("id"), title: incident.get("title"), startedAt: incident.get("startedAt"), restoredAt: incident.get("resolvedAt"),
+            hours: max(0, ended - began) / HOUR_MS, changeId: blamed >= 0 ? changes[blamed].get("id") : none, _ms: ended
+        })
+    }
+    return DoraAnalysis { changes, restores: inOrder(restores, "_ms") }
+}
+
+func within(items: Json[], fromMs: number, toMs: number) Json[] {
+    var out: Json[] = []
+    for item in items { if item.num("_ms") >= fromMs && item.num("_ms") < toMs { out.push(item) } }
+    return out
+}
+
+// An empty `value` asks for the changes where it is not known. Recoveries that
+// no change is blamed for belong to no scope.
+export func scopeDora(all: DoraAnalysis, dimension: string, value: string) DoraAnalysis {
+    if dimension == "" { return all }
+    kept := dict<bool>()
+    var changes: Json[] = []
+    for c in all.changes {
+        if c.get("scope").get(dimension).text("key") != value { continue }
+        changes.push(c)
+        kept.put(c.text("id"), true)
+    }
+    var restores: Json[] = []
+    for r in all.restores { if r.text("changeId") != "" && kept.has(r.text("changeId")) { restores.push(r) } }
+    return DoraAnalysis { changes, restores }
+}
+
+// The numbers --------------------------------------------------------------
+
+func quantile(ordered: number[], q: number) Json {
+    if ordered.length == 0 { return jsonValue(null) }
+    pos := (ordered.length - 1) * q
+    lo := floor(pos)
+    return jsonValue(ordered[lo] + (ordered[ceil(pos)] - ordered[lo]) * (pos - lo))
+}
+
+const METRICS: string[] = ["deployment_frequency", "lead_time", "change_failure_rate", "time_to_restore"]
+const BANDS: string[] = ["elite", "high", "medium", "low"]
+
+// The bands of the State of DevOps research, or null without a value.
+export func doraBand(metric: string, value: Json) Json {
+    if value.kind() != "number" || !finite(value.asNum()) { return jsonValue(null) }
+    v := value.asNum()
+    limits := match metric {
+        "deployment_frequency" => [1, 1 / 7, 1 / 30],
+        "lead_time" => [24, 168, 720],
+        "change_failure_rate" => [0.05, 0.1, 0.15],
+        _ => [1, 24, 168],
+    }
+    for i, limit := range limits {
+        good := match metric { "deployment_frequency" => v >= limit, "change_failure_rate" => v <= limit, _ => v < limit, }
+        if good { return jsonValue(BANDS[i]) }
+    }
+    return jsonValue("low")
+}
+
+func ascending(items: number[]) number[] { return sorted(items, (a: number, b: number) => a - b) }
+
+export func summarizeDora(all: DoraAnalysis, fromMs: number, toMs: number) Json {
+    days := max(1 / 24, (toMs - fromMs) / DAY_MS)
+    var deploys = 0
+    var failures = 0
+    var leads: number[] = []
+    var recoveries: number[] = []
+    changes := within(all.changes, fromMs, toMs)
+    for c in changes {
+        if c.text("type") == "deploy" && c.text("status") == "success" { deploys = deploys + 1 }
+        if c.get("failure").present() { failures = failures + 1 }
+        if c.get("leadTimeHours").present() { leads.push(c.num("leadTimeHours")) }
+    }
+    for r in within(all.restores, fromMs, toMs) { recoveries.push(r.num("hours")) }
+    leads = ascending(leads)
+    recoveries = ascending(recoveries)
+    perDay := deploys / days
+    none := jsonValue(null)
+    lead := quantile(leads, 0.5)
+    rate := changes.length > 0 ? jsonValue(failures / changes.length) : none
+    recovery := quantile(recoveries, 0.5)
+    return Json {
+        // Knowing of no change at all is not the same as deploying rarely.
+        deploymentFrequency: Json { value: perDay, band: changes.length > 0 ? doraBand("deployment_frequency", jsonValue(perDay)) : none, sample: deploys, deploys, days },
+        leadTime: Json { value: lead, band: doraBand("lead_time", lead), sample: leads.length, p90Hours: quantile(leads, 0.9) },
+        changeFailureRate: Json { value: rate, band: doraBand("change_failure_rate", rate), sample: changes.length, changes: changes.length, failures },
+        timeToRestore: Json { value: recovery, band: doraBand("time_to_restore", recovery), sample: recoveries.length, restores: recoveries.length }
+    }
+}
+
+func metricIn(summary: Json, metric: string) Json {
+    return summary.get(match metric { "deployment_frequency" => "deploymentFrequency", "lead_time" => "leadTime", "change_failure_rate" => "changeFailureRate", _ => "timeToRestore", })
+}
+
+// The metrics in another band than before. One that had nothing to measure on
+// either side has not changed: a quiet month says nothing.
+export func doraBandChanges(before: Json, now: Json) Json[] {
+    var out: Json[] = []
+    for metric in METRICS {
+        old := metricIn(before, metric)
+        cur := metricIn(now, metric)
+        if old.text("band") == "" || cur.text("band") == "" || old.text("band") == cur.text("band") { continue }
+        var better = false
+        for band in BANDS {
+            if band == old.text("band") { break }
+            if band == cur.text("band") { better = true }
+        }
+        out.push(Json {
+            metric, previousBand: old.get("band"), band: cur.get("band"), direction: better ? "improved" : "worsened",
+            value: cur.get("value"), previousValue: old.get("value"), sample: cur.get("sample")
+        })
+    }
+    return out
+}
+
+func tenth(n: number) string { return "" + round(n * 10) / 10 }
+
+// "4.2/day", "6.5h" or "12.5%", as the metric is told.
+export func doraFigure(metric: string, n: number) string {
+    if metric == "deployment_frequency" {
+        if n <= 0 { return "none" }
+        if n >= 1 { return tenth(n) + "/day" }
+        return n * 7 >= 1 ? tenth(n * 7) + "/week" : tenth(n * 30) + "/month"
+    }
+    if metric == "change_failure_rate" { return tenth(n * 100) + "%" }
+    if n < 1 { return max(1, round(n * 60)) + "m" }
+    return n < 48 ? tenth(n) + "h" : tenth(n / 24) + "d"
+}
+
+// The report ---------------------------------------------------------------
+
+export func doraDimensions() Json[] {
+    return [Json { id: "environment", label: "Environment" }, Json { id: "repository", label: "Repository" }, Json { id: "owner", label: "Owner" }, Json { id: "service", label: "Service" }]
+}
+
+// Why this is not something changes are grouped by, or "".
+export func doraDimensionProblem(id: string) string {
+    for d in doraDimensions() { if d.text("id") == id { return "" } }
+    return "Unknown dimension \"" + id + "\"; one of environment, repository, owner, service"
+}
+
+// Weeks start on Monday.
+func bucketStart(at: number, bucket: string) number {
+    day := floor(at / DAY_MS)
+    return (bucket == "day" ? day : day - ((day + 3) % 7 + 7) % 7) * DAY_MS
+}
+
+func trendOf(all: DoraAnalysis, fromMs: number, toMs: number, bucket: string) Json[] {
+    step := bucket == "day" ? DAY_MS : 7 * DAY_MS
+    var out: Json[] = []
+    for start := bucketStart(fromMs, bucket); start < toMs; start = start + step {
+        sum := summarizeDora(all, max(start, fromMs), min(start + step, toMs))
+        out.push(Json {
+            start: isoFromMillis(start), deploys: sum.get("deploymentFrequency").get("deploys"), changes: sum.get("changeFailureRate").get("changes"),
+            failures: sum.get("changeFailureRate").get("failures"), restores: sum.get("timeToRestore").get("restores"),
+            leadTimeMedianHours: sum.get("leadTime").get("value"), changeFailureRate: sum.get("changeFailureRate").get("value"), restoreMedianHours: sum.get("timeToRestore").get("value")
+        })
+    }
+    return out
+}
+
+func breakdownOf(all: DoraAnalysis, dimension: string, fromMs: number, toMs: number) Json[] {
+    groups := dict<Json>()
+    for c in within(all.changes, fromMs, toMs) {
+        v := c.get("scope").get(dimension)
+        id := v.present() ? "k:" + v.text("key") : "none"
+        g := groups.getOr(id, Json { key: v.present() ? v.get("key") : jsonValue(null), label: v.text("label"), count: 0 })
+        groups.put(id, g.set("count", jsonValue(g.num("count") + 1)))
+    }
+    var out: Json[] = []
+    for i, g := range sorted(groups.values(), (a: Json, b: Json) => a.num("count") != b.num("count") ? b.num("count") - a.num("count") : compareLabels(a.text("label"), b.text("label"))) {
+        if i >= BREAKDOWN_ROWS { break }
+        out.push(Json { key: g.get("key"), label: g.get("label"), summary: summarizeDora(scopeDora(all, dimension, g.text("key")), fromMs, toMs) })
+    }
+    return out
+}
+
+func scopeValues(all: DoraAnalysis, fromMs: number, toMs: number) Json {
+    shown := within(all.changes, fromMs, toMs)
+    var out = Json {}
+    for d in doraDimensions() {
+        seen := dict<Json>()
+        for c in shown {
+            v := c.get("scope").get(d.text("id"))
+            if v.present() && !seen.has(v.text("key")) { seen.put(v.text("key"), v) }
+        }
+        out = out.set(d.text("id"), jsonValue(sorted(seen.values(), (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label")))))
+    }
+    return out
+}
+
+export func doraReport(all: DoraAnalysis, eventTimes: number[], settings: Json, fromMs: number, toMs: number, bucket: string, dimension: string, value: string, groupBy: string) Json {
+    chosen := scopeDora(all, dimension, value)
+    var events = 0
+    for at in eventTimes { if at >= fromMs && at < toMs { events = events + 1 } }
+    return Json {
+        "from": isoFromMillis(fromMs), to: isoFromMillis(toMs), bucket,
+        filter: dimension != "" ? Json { dimension, value: orNull(value) } : jsonValue(null), groupBy,
+        summary: summarizeDora(chosen, fromMs, toMs),
+        previous: summarizeDora(chosen, fromMs - (toMs - fromMs), fromMs),
+        trend: trendOf(chosen, fromMs, toMs, bucket),
+        breakdown: breakdownOf(chosen, groupBy, fromMs, toMs),
+        dimensions: doraDimensions(), settings, eventCount: events,
+        scopeValues: scopeValues(all, fromMs, toMs)
+    }
+}
+
+// What a list shows of the changes or recoveries in a period, newest first.
+export func doraRows(items: Json[], fromMs: number, toMs: number) Json[] {
+    found := within(items, fromMs, toMs)
+    var out: Json[] = []
+    for i := found.length - 1; i >= 0; i-- { out.push(found[i].dropKey("_ms").dropKey("_resources").dropKey("_account")) }
+    return out
+}
+
+// Reading ------------------------------------------------------------------
+
+export struct DoraLoaded {
+    analysis: DoraAnalysis
+    settings: Json
+    // When every deployment was, to any environment.
+    eventTimes: number[]
+    // Why there is nothing here. Figures from half the data would be wrong.
+    problem: string
+}
+
+// Everything a report on this period needs: the period, the one before it to
+// compare with, and time before that in which its first changes could be blamed.
+export func loadDora(db: SqlDb, orgId: string, fromMs: number, toMs: number, nowMs: number) DoraLoaded {
+    settings := doraSettings(db, orgId)
+    nothing := (problem: string) => DoraLoaded { analysis: DoraAnalysis { changes: [], restores: [] }, settings: settings.value, eventTimes: [], problem }
+    if settings.problem != "" { return nothing(settings.problem) }
+    start := fromMs - (toMs - fromMs) - settings.value.num("failureWindowHours") * HOUR_MS
+    span := [jsonValue(orgId), jsonValue(isoFromMillis(start)), jsonValue(isoFromMillis(toMs))]
+    deployed := findRows(
+        db,
+        "SELECT e.*, c.committed_at AS found_commit_at FROM deploy_events e LEFT JOIN dora_commit_times c ON c.organization_id = e.organization_id AND c.repository = e.repository AND c.commit_sha = e.commit_sha WHERE e.organization_id = $1 AND e.deployed_at >= $2 AND e.deployed_at < $3 ORDER BY e.deployed_at DESC LIMIT " + LOAD_LIMIT,
+        span
+    )
+    if deployed.problem != "" { return nothing(deployed.problem) }
+    declared := findRows(
+        db,
+        "SELECT id, title, severity, started_at, resolved_at, affected_resource_ids, affected_account_ids FROM incidents WHERE organization_id = $1 AND started_at < $3 AND (started_at >= $2 OR resolved_at >= $2) LIMIT " + LOAD_LIMIT,
+        span
+    )
+    if declared.problem != "" { return nothing(declared.problem) }
+    var changed: Json[] = []
+    if settings.value.flag("includeResourceChanges") {
+        // What a sleep schedule did is not a change anybody made.
+        seen := findRows(
+            db,
+            "SELECT id, resource_id, account_id, plugin_id, display_name, change_kind, created_at, reverted_at FROM resource_changes WHERE organization_id = $1 AND created_at >= $2 AND created_at < $3 AND origin IS NULL ORDER BY created_at DESC LIMIT " + LOAD_LIMIT,
+            span
+        )
+        if seen.problem != "" { return nothing(seen.problem) }
+        changed = seen.rows
+    }
+
+    owners := ownersOf(db, orgId)
+    services := servicesByResource(db, orgId, nowMs)
+    // By what was deployed to, and otherwise by the deployment itself.
+    scopeOf := (target: string, own: string, place: string, repository: string) => {
+        owner := owners.getOr(target, owners.getOr(own, Json {}))
+        name := owner.text("displayName")
+        service := primaryService(services.has(target) ? services.getOr(target, []) : services.getOr(own, []))
+        none := jsonValue(null)
+        return Json {
+            environment: place != "" ? Json { key: toLower(place), label: place } : none,
+            repository: repository != "" ? Json { key: toLower(repository), label: repository } : none,
+            owner: name != "" ? Json { key: owner.text("userId") != "" ? "user:" + owner.text("userId") : "label:" + toLower(name), label: name } : none,
+            service: service.text("id") != "" ? Json { key: service.get("id"), label: service.get("name") } : none
+        }
+    }
+    var events: Json[] = []
+    var eventTimes: number[] = []
+    for r in deployed.rows {
+        eventTimes.push(isoMillis(r.text("deployed_at")))
+        events.push(Json {
+            id: r.get("id"), source: r.get("source"), kind: r.get("kind"), name: r.get("name"), environment: orNull(r.text("environment")), repository: orNull(r.text("repository")),
+            commitSha: orNull(r.text("commit_sha")), commitAt: timeOrNull(r, r.text("commit_at") != "" ? "commit_at" : "found_commit_at"), deployedAt: timeOrNull(r, "deployed_at"),
+            status: r.get("status"), isRollback: isTrue(r, "is_rollback"), accountId: orNull(r.text("account_id")), pluginId: orNull(r.text("plugin_id")),
+            resourceId: orNull(r.text("resource_id")), targetResourceId: orNull(r.text("target_resource_id")), url: orNull(r.text("url")),
+            scope: scopeOf(r.text("target_resource_id"), r.text("resource_id"), r.text("environment"), r.text("repository"))
+        })
+    }
+    var incidents: Json[] = []
+    for r in declared.rows {
+        incidents.push(Json {
+            id: r.get("id"), title: r.get("title"), severity: r.get("severity"), startedAt: timeOrNull(r, "started_at"), resolvedAt: timeOrNull(r, "resolved_at"),
+            affectedResourceIds: jsonColumn(r, "affected_resource_ids"), affectedAccountIds: jsonColumn(r, "affected_account_ids")
+        })
+    }
+    var resourceChanges: Json[] = []
+    for r in changed {
+        resourceChanges.push(Json {
+            id: r.get("id"), resourceId: r.get("resource_id"), accountId: r.get("account_id"), pluginId: r.get("plugin_id"), displayName: r.get("display_name"), changeKind: r.get("change_kind"),
+            at: timeOrNull(r, "created_at"), revertedAt: timeOrNull(r, "reverted_at"), scope: scopeOf("", r.text("resource_id"), "", "")
+        })
+    }
+    return DoraLoaded { analysis: analyzeDora(events, incidents, resourceChanges, settings.value), settings: settings.value, eventTimes, problem: "" }
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func failures_are_blamed_on_one_change() {
+        settings := Json { failureWindowHours: 24, productionEnvironments: ["prod*"], pipelinePatterns: ["*deploy*"], countFailedDeploys: false, includeResourceChanges: false }
+        deploy := (id: string, hour: number, sha: string, resource: string) => Json {
+            id, source: "api", kind: "deployment", name: "api", environment: "Production", repository: "acme/api", commitSha: sha, commitAt: isoFromMillis((hour - 2) * HOUR_MS), deployedAt: isoFromMillis(hour * HOUR_MS),
+            status: "success", isRollback: false, resourceId: resource, scope: Json {}
+        }
+        // c ships again what b replaced, under a shortened name.
+        events := [deploy("a", 100, "aaaaaaaaaa", "r1"), deploy("b", 110, "bbbbbbbbbb", "r2"), deploy("c", 111, "aaaaaaa", "r3")]
+        incident := Json { id: "i", title: "Down", startedAt: isoFromMillis(112 * HOUR_MS), resolvedAt: isoFromMillis(115 * HOUR_MS), affectedResourceIds: ["r1"], affectedAccountIds: [] }
+        all := analyzeDora(events, [incident], [], settings)
+        var said = ""
+        for c in all.changes { said = said + c.text("id") + ":" + c.get("failure").text("kind") + (c.flag("isRollback") ? "*" : "") + " " }
+        assertEq(said, "a:incident b:rollback c:* ")
+        sum := summarizeDora(all, 96 * HOUR_MS, 120 * HOUR_MS)
+        assertEq(sum.get("leadTime").num("value"), 2)
+        assertEq(sum.get("timeToRestore").num("value"), 2)
+        assertEq(sum.get("changeFailureRate").text("band"), "low")
+        assertEq(summarizeDora(scopeDora(all, "owner", "user:u"), 0, 120 * HOUR_MS).get("deploymentFrequency").get("band").present(), false)
+    }
+}

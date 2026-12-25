@@ -1,0 +1,33 @@
+// How the tabs of a resource's page look.
+
+export func bar() string { return "flex flex-wrap items-center gap-2 px-3 py-1.5 border-b border-border bg-surface shrink-0" }
+
+export func heading() string { return "text-xs font-semibold text-on-surface-muted tracking-wide" }
+
+export func quiet() string { return "px-3 py-1 text-xs text-on-surface-tertiary hover:text-on-surface border border-border-strong rounded-md disabled:opacity-50" }
+
+export func strong() string { return "px-3 py-1 text-xs font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-md whitespace-nowrap" }
+
+export func danger() string { return "px-3 py-1 text-xs font-medium bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white rounded-md" }
+
+export func chooser() string { return "text-xs bg-surface-overlay text-on-surface border border-border-strong rounded px-2 py-0.5" }
+
+export func field() string { return "px-3 py-1.5 rounded text-sm bg-surface-overlay border border-border text-on-surface placeholder:text-on-surface-faint focus:border-border-strong" }
+
+export func Waiting(text: string) { return <div role="status" class="flex flex-1 items-center justify-center py-16 text-on-surface-faint text-sm">{text}</div> }
+
+export func Trouble(text: string) { return <div role="alert" class="shrink-0 px-4 py-2 border-b border-border bg-red-500/10 text-danger text-xs font-mono whitespace-pre-wrap">{text}</div> }
+
+// A whole tab that could not be read.
+export func Failed(text: string, retry: () => void) {
+    return (
+        <div class="flex flex-1 flex-col items-center justify-center gap-3 p-6">
+            <span role="alert" class="text-danger text-sm font-mono whitespace-pre-wrap max-w-lg">{text}</span>
+            <button class={quiet()} onClick={() => { retry() }}>Retry</button>
+        </div>
+    )
+}
+
+export func scrim() string { return "absolute inset-0 z-40 bg-black/60 flex items-center justify-center p-6" }
+
+export func panel(width: string) string { return "bg-surface-raised border border-border-strong rounded-xl shadow-2xl p-5 max-w-full max-h-full overflow-y-auto flex flex-col gap-4 " + width }

@@ -1,0 +1,276 @@
+import { jsonField, jsonSubArray, jsonArrayItems } from "std/json"
+import { trim, splitOrEmpty } from "std/str"
+import { httpPostEvents } from "std/http"
+import { formatMicros } from "std/intl"
+import { externalSource } from "std/signal"
+import { sleep } from "std/time"
+import { chatMessageBody, chatMessageUrl, loadChatSpend, updateChatModel } from "@infrawrench/ship-ui-core/chat"
+import { ChatModelPicker } from "./Models"
+import { MessageList } from "./Messages"
+import { readHistory, conversationView, resolveAction } from "./model"
+import { liveTools, delaySeconds, sleepMarkers, stageReply } from "./turn"
+
+func spendMessage(data: string) string {
+    cap := formatMicros(jsonField(data,"monthlyCapMicros"),"USD")
+    if jsonField(data,"freeTier") == "true" { return "Free-tier chat limit reached (" + cap + "/month). Add a payment method in Settings → Billing to keep chatting, or wait for next month." }
+    return "Monthly chat spend cap reached (" + cap + "). Increase the cap in org settings or wait for next month."
+}
+
+export func Conversation(org: string, token: string, id: string, scope: string, title: string, model: string,
+    initial: string, placeholder: string, activity: (data: string) => void) {
+    stream := externalSource()
+    var owner = ""
+    var epoch = 0
+    var view = ""
+    var loading = true
+    var issue = ""
+    var draft = ""
+    var spend = ""
+    var selected = ""
+    var posting = ""
+    var resumeTurn = false
+    var resolving = ""
+    var action = ""
+    var sending = false
+    var user = ""
+    var streaming = ""
+    var tools = "[]"
+    var ended = false
+    var sleeping = 0
+    var delay = 0
+    var sleepIds: string[] = []
+    var retry = false
+    var sequence = 0
+    key := scope + "/" + org + "/" + id
+    if owner != key || retry {
+        refresh := owner == key
+        retry = false
+        owner = key
+        epoch = epoch + 1
+        ticket := epoch
+        loading = true
+        view = ""
+        issue = ""
+        if !refresh { draft = "" }
+        spend = ""
+        selected = ""
+        posting = ""
+        resumeTurn = false
+        resolving = ""
+        action = ""
+        sending = false
+        user = ""
+        streaming = ""
+        tools = "[]"
+        ended = false
+        sleeping = 0
+        delay = 0
+        sleepIds = []
+        sequence = 0
+        spawn (() => {
+            history := readHistory(org,token,id)
+            next := conversationView(history,id)
+            if !stream.active() || epoch != ticket { return }
+            view = next
+            loading = false
+            issue = jsonField(next,"error")
+            if !refresh && issue == "" && jsonField(next,"empty") == "true" && jsonField(jsonField(next,"conversation"),"id") == id && trim(initial) != "" {
+                posting = initial
+            }
+            usage := loadChatSpend(org,token)
+            if stream.active() && epoch == ticket { spend = usage }
+        })()
+    }
+    if (posting != "" || resumeTurn) && !sending && !loading {
+        ticket := epoch
+        message := posting
+        resume := resumeTurn
+        resumeTurn = false
+        sending = true
+        posting = ""
+        issue = ""
+        user = resume ? "" : message
+        streaming = ""
+        tools = "[]"
+        ended = false
+        sleeping = 0
+        delay = 0
+        sleepIds = []
+        sequence = sequence + 1
+        spawn (() => {
+            body := resume ? "{\"resume\":true}" : chatMessageBody(message)
+            httpPostEvents(chatMessageUrl(org,id),token,body,180,(data: string, finished: bool, failed: bool) => {
+                if !stream.active() || epoch != ticket { return false }
+                kind := jsonField(data,"type")
+                if ended && (kind == "text_delta" || kind == "tool_use_start" || kind == "sleep") {
+                    view = stageReply(view,user,streaming,tools)
+                    user = ""
+                    streaming = ""
+                    tools = "[]"
+                    ended = false
+                    sequence = sequence + 1
+                    step := sequence
+                    // Refresh the completed tool turn without delaying the
+                    // next delta. A slow result cannot replace a later turn.
+                    spawn (() => {
+                        saved := readHistory(org,token,id)
+                        historyView := conversationView(saved,id)
+                        if !stream.active() || epoch != ticket || sequence != step || !sending || ended { return }
+                        if jsonField(historyView,"error") == "" && jsonSubArray(historyView,"rows").length == jsonSubArray(view,"rows").length {
+                            view = historyView
+                            activity(saved)
+                        }
+                    })()
+                }
+                if kind == "text_delta" {
+                    streaming = streaming + jsonField(data,"delta")
+                } else if kind == "tool_use_start" || kind == "tool_executed" {
+                    tools = liveTools(tools,data)
+                } else if kind == "sleep" {
+                    delay = delaySeconds(delay,data)
+                    sleepIds = sleepMarkers(sleepIds,jsonField(data,"toolUseId"))
+                } else if kind == "turn_end" {
+                    ended = true
+                    if jsonField(data,"hasPending") == "true" { return false }
+                } else if kind == "spend_blocked" {
+                    issue = spendMessage(data)
+                } else if kind == "error" {
+                    issue = jsonField(data,"message") == "" ? "Chat request failed." : jsonField(data,"message")
+                }
+                if failed && issue == "" { issue = "Couldn’t confirm the reply. Check the conversation before retrying." }
+                return !finished && issue == ""
+            })
+            if !stream.active() || epoch != ticket { return }
+            if !ended && issue == "" { issue = "Couldn’t confirm the reply. Check the conversation before retrying." }
+            history := readHistory(org,token,id)
+            next := conversationView(history,id)
+            if !stream.active() || epoch != ticket { return }
+            if jsonField(next,"error") == "" {
+                if jsonSubArray(next,"rows").length > jsonSubArray(view,"rows").length || (resume && ended) || jsonField(next,"blocked") == "true" {
+                    view = next
+                    user = ""
+                    streaming = ""
+                    tools = "[]"
+                } else if issue != "" && streaming == "" && tools == "[]" && user != "" {
+                    // A rejected request with no persisted user message can
+                    // be edited and sent again explicitly.
+                    draft = user
+                    user = ""
+                } else if issue == "" && (streaming != "" || user != "") {
+                    issue = "Couldn’t confirm the reply. Check the conversation before retrying."
+                }
+                activity(history)
+            } else if issue == "" { issue = jsonField(next,"error") }
+            step := sequence
+            sleeping = issue == "" ? delay : 0
+            if sleeping == 0 { sleepIds = [] }
+            sending = false
+            usage := loadChatSpend(org,token)
+            if !stream.active() || epoch != ticket || sequence != step { return }
+            spend = usage
+            if sleeping > 0 {
+                for sleeping > 0 {
+                    sleep(1000)
+                    if !stream.active() || epoch != ticket || sequence != step { return }
+                    sleeping = sleeping - 1
+                }
+                sleepIds = []
+                check := readHistory(org,token,id)
+                answer := conversationView(check,id)
+                if !stream.active() || epoch != ticket || sequence != step || sending || resolving != "" { return }
+                if jsonField(answer,"error") != "" {
+                    issue = jsonField(answer,"error")
+                } else {
+                    view = answer
+                    if jsonField(answer,"blocked") == "false" { resumeTurn = true }
+                }
+            }
+        })()
+    }
+    summary := jsonField(view,"conversation")
+    name := jsonField(summary,"title")
+    active := selected != "" ? selected : jsonField(summary,"model") != "" ? jsonField(summary,"model") : model
+    resolvingTurn := sending || loading || resolving != "" || posting != "" || resumeTurn
+    busy := resolvingTurn || sleeping > 0
+    loadFailed := jsonField(view,"error") != ""
+    locked := busy || loadFailed || trim(draft) == ""
+    submit := () => {
+        if locked || posting != "" || sending || trim(draft) == "" { return }
+        posting = trim(draft)
+        draft = ""
+    }
+    cost := splitOrEmpty(spend,"\n")
+    follow := key + "/" + sequence + "/" + jsonField(view,"count") + "/" + user.length + "/" + streaming.length + "/" + jsonArrayItems(tools).length + "/" + issue.length
+    return (
+        <div class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+            <div class="px-6 py-3 border-b border-border flex items-center justify-between shrink-0">
+                <div class="flex items-center gap-3 min-w-0">
+                    <h1 class="text-sm font-semibold text-on-surface truncate">{name == "" ? title : name}</h1>
+                    {active != "" ? (
+                        <ChatModelPicker creating={false} selected={active} disabled={busy}
+                            change={(choice: string) => {
+                                if busy || choice == active { return }
+                                ticket := epoch
+                                previous := selected
+                                selected = choice
+                                resolving = "model"
+                                issue = ""
+                                spawn (() => {
+                                    response := updateChatModel(org,token,id,choice)
+                                    if !stream.active() || epoch != ticket { return }
+                                    resolving = ""
+                                    if jsonField(response,"ok") == "true" {
+                                        activity("")
+                                    } else {
+                                        selected = previous
+                                        issue = "Couldn’t change the model."
+                                    }
+                                })()
+                            }} />
+                    ) : null}
+                </div>
+                <div class="flex flex-col shrink-0 text-xs text-on-surface-muted items-end">
+                    <span>{spend == "" ? "Spend: $0.00" : cost[0]}</span>
+                    {cost.length > 1 ? <span class="text-warning font-medium">{cost[1]}</span> : null}
+                </div>
+            </div>
+            <div class="flex-1 min-h-0 overflow-y-auto px-6" scrollEndKey={follow}>
+                <MessageList view={view} loading={loading} busy={resolvingTurn} replying={sending} user={user} streaming={streaming} tools={tools}
+                    issue={issue} action={action} request={resolving} sleepIds={sleepIds} seconds={sleeping} retry={() => { if !busy { retry = true } }}
+                    resolve={(mode: string, request: string, value: string) => {
+                        if resolvingTurn || request == "" || resolving != "" { return }
+                        action = mode
+                        resolving = request
+                        issue = ""
+                        ticket := epoch
+                        spawn (() => {
+                            problem := resolveAction(org,token,id,mode,request,value)
+                            if !stream.active() || epoch != ticket { return }
+                            history := readHistory(org,token,id)
+                            next := conversationView(history,id)
+                            if !stream.active() || epoch != ticket { return }
+                            resolving = ""
+                            action = ""
+                            issue = problem == "" ? jsonField(next,"error") : problem
+                            if jsonField(next,"error") == "" {
+                                view = next
+                                activity(history)
+                                if problem == "" && jsonField(next,"canResume") == "true" && sleeping == 0 { resumeTurn = true }
+                            }
+                        })()
+                    }} />
+            </div>
+            <div class="p-4 border-t border-border shrink-0">
+                <div class="max-w-3xl w-full mx-auto flex items-stretch gap-2">
+                    <textarea rows="2" disabled={sending || sleeping > 0} id="chat-message-input" ariaLabel="Message" value={draft}
+                        placeholder={placeholder} onInput={(v) => { draft = v }} onSubmit={submit}
+                        class="flex-1 resize-none rounded-lg border border-border bg-surface-overlay px-3 py-2 text-sm text-on-surface placeholder:text-on-surface/50 focus:ring-1 focus:ring-accent-subtle" />
+                    <button class="relative px-4 py-2 rounded-lg text-sm font-medium text-on-accent shrink-0" disabled={locked} onClick={submit}>
+                        <div ariaHidden class={locked ? "absolute inset-0 rounded-lg bg-accent opacity-50" : "absolute inset-0 rounded-lg bg-accent hover:bg-accent-hover"} />
+                        <span class="relative">Send</span>
+                    </button>
+                </div>
+            </div>
+        </div>
+    )
+}

@@ -29,6 +29,14 @@ export function CiValuesCard({ client, accounts }: { client: CiClient; accounts:
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
 
+  // A draft belongs to one scope. An automatic account change (for example
+  // disabling the last installation) must clear it just like using the picker.
+  useEffect(() => {
+    setName("");
+    setValue("");
+    setKind("secrets");
+  }, [client, installationId, repo]);
+
   // Keep the chosen account valid as accounts are switched on and off.
   useEffect(() => {
     if (installationId === null || !enabled.some((a) => a.installationId === installationId)) {
@@ -68,7 +76,7 @@ export function CiValuesCard({ client, accounts }: { client: CiClient; accounts:
 
   const nameOk = CI_VALUE_NAME.test(name);
   const save = async () => {
-    if (!nameOk) return;
+    if (busy || !nameOk) return;
     setBusy(true);
     setError(null);
     try {
@@ -121,6 +129,7 @@ export function CiValuesCard({ client, accounts }: { client: CiClient; accounts:
           {gt("Account")}
           <select
             value={installationId}
+            disabled={busy}
             onChange={(e) => {
               setInstallationId(Number(e.target.value));
               setRepo("");
@@ -136,7 +145,12 @@ export function CiValuesCard({ client, accounts }: { client: CiClient; accounts:
         </label>
         <label className="flex items-center gap-1.5">
           {gt("Scope")}
-          <select value={repo} onChange={(e) => setRepo(e.target.value)} className={inputClass}>
+          <select
+            value={repo}
+            disabled={busy}
+            onChange={(e) => setRepo(e.target.value)}
+            className={inputClass}
+          >
             <option value="">{gt("Every repository")}</option>
             {repos.map((r) => (
               <option key={r} value={r}>
@@ -240,7 +254,12 @@ export function CiValuesCard({ client, accounts }: { client: CiClient; accounts:
           {gt("Kind")}
           <select
             value={kind}
-            onChange={(e) => setKind(e.target.value as Kind)}
+            disabled={busy}
+            onChange={(e) => {
+              // Never turn a typed secret into a visible, publishable variable.
+              setValue("");
+              setKind(e.target.value as Kind);
+            }}
             className={inputClass}
           >
             <option value="secrets">{gt("Secret")}</option>
@@ -251,6 +270,7 @@ export function CiValuesCard({ client, accounts }: { client: CiClient; accounts:
           {gt("Name")}
           <input
             value={name}
+            disabled={busy}
             onChange={(e) => setName(e.target.value)}
             placeholder="NPM_TOKEN"
             className={`${inputClass} font-mono`}
@@ -264,6 +284,7 @@ export function CiValuesCard({ client, accounts }: { client: CiClient; accounts:
             <input
               type="password"
               value={value}
+              disabled={busy}
               onChange={(e) => setValue(e.target.value)}
               className={inputClass}
               autoComplete="new-password"
@@ -271,6 +292,7 @@ export function CiValuesCard({ client, accounts }: { client: CiClient; accounts:
           ) : (
             <input
               value={value}
+              disabled={busy}
               onChange={(e) => setValue(e.target.value)}
               className={inputClass}
               autoComplete="off"

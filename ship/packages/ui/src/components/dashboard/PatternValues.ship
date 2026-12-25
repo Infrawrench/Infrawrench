@@ -1,0 +1,56 @@
+import { map, slice } from "std/collections"
+import { trim, join } from "std/str"
+import { Choice } from "../settings/AllocationRules"
+import { costFilterMatches } from "./query/matching"
+
+func preview(op: string, values: string[], options: Choice[]) string {
+    if values.length == 0 || options.length == 0 { return "" }
+    var examples: string[] = []
+    var count = 0
+    for option in options {
+        if !costFilterMatches(op,values,option.value) { continue }
+        count = count + 1
+        if examples.length < 3 { examples.push(option.label) }
+    }
+    if count == 0 { return "Matches none of the values seen in cost data yet." }
+    return "Matches " + count + " known values, e.g. " + join(examples,", ")
+}
+
+export func PatternValues(id: string, op: string, values: string[], options: Choice[],
+    change: (id: string, field: string, next: string) => void) {
+    var draft = ""
+    var source = ""
+    if source != id {
+        source = id
+        draft = ""
+    }
+    hint := preview(op,values,options)
+    commit := () => {
+        next := trim(draft)
+        draft = ""
+        if next != "" { change(id,"append",next) }
+    }
+    return (
+        <div class="flex flex-col flex-1 min-w-0 gap-1">
+            <div class="flex flex-wrap gap-1 items-center rounded-lg border border-border bg-surface-sunken px-1.5 py-1">
+                {values.map((value) => (
+                    <div class="flex gap-1 items-center rounded bg-surface px-1.5 py-0.5 text-xs">
+                        <span>{value}</span>
+                        <button ariaLabel={"Remove " + value} class="text-on-surface-faint hover:text-on-surface"
+                            onClick={() => { change(id,"drop",value) }}><icon name="x" class="size-2.5" /></button>
+                    </div>
+                ))}
+                <input id={"filter-" + id} ariaLabel="Filter text" class="min-w-24 flex-1 text-xs bg-transparent"
+                    placeholder={values.length == 0 ? "Type a value, then Enter" : ""} value={draft}
+                    onInput={(text) => { if text == draft + "," { commit() } else { draft = text } }}
+                    suggestions={map(slice(options,0,200),(choice: Choice) => choice.value)} listNavigation onKeyDown={(key: string) => {
+                        if key == "backspace" && draft == "" && values.length > 0 {
+                            change(id,"drop",values[values.length-1])
+                        }
+                    }}
+                    onSubmit={commit} onBlur={commit} />
+            </div>
+            {hint != "" ? <p role="status" class="text-xs text-on-surface-faint whitespace-normal">{hint}</p> : null}
+        </div>
+    )
+}

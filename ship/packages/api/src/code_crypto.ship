@@ -1,0 +1,866 @@
+// The cryptography in an organization's GitHub repositories. Each listed
+// repository's default branch is read when it moves, when somebody asks, or
+// when the scanner itself changes. What a file held is kept by its content, so
+// a new commit only costs the files it changed.
+
+import { Bytes, bytesOf, concatBytes, utf8 } from "std/bytes"
+import { Dict, compareText, dict, includes, slice, sorted } from "std/collections"
+import { digestBytes, uuid } from "std/crypto"
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { floor, max, min, parseNumber } from "std/math"
+import { SqlDb } from "std/sql"
+import { indexOf, join, replace, split, substring, toLower, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { isoFromMillis, now, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, jsonColumn, recordAuditEvent, timeOrNull } from "./auth"
+import { algorithmLabel } from "./crypto_algorithms"
+import { assetKey } from "./crypto_inventory"
+import { pathSkipped, scanBytes } from "./crypto_scan"
+import { Outcome, broken, done, findRow, findRows, refusal, refused, rowsOrLog } from "./found"
+import { githubArchive, githubBlob, githubBlobs, githubBranchSha, githubConfigured, githubDefaultBranch, isConnected, repoNameFits } from "./github"
+import { isTrue } from "./team"
+import { endTar, feedTar, readTar } from "./tar"
+
+// What was read by another version is read again.
+const SCANNER = "1"
+const MOST_REPOSITORIES = 100
+const COOLDOWN_SECONDS = 60
+const HEAD_CHECK_MS = 300000
+const LEASE_MS = 900000
+const STEP_MS = 480000
+const MOST_ATTEMPTS = 6
+const SCANS_KEPT = 5
+const MOST_FILES = 20000
+const MOST_FILE_BYTES = 1048576
+const MOST_BYTES = 268435456
+const MOST_ASSETS = 20000
+// Past this many files to read, the whole archive is cheaper.
+const MOST_BLOBS = 100
+const READERS = 6
+const MOST_IN_BILL = 50000
+
+const RANK = "CASE a.status WHEN 'vulnerable' THEN 0 WHEN 'unknown' THEN 1 WHEN 'hybrid' THEN 2 WHEN 'pq' THEN 3 ELSE 4 END"
+const DISMISSED = " LEFT JOIN code_crypto_dismissals d ON d.organization_id = a.organization_id AND d.repo = LOWER(r.repo) AND d.asset_key = a.asset_key"
+const REPOSITORY = "r.id, r.organization_id, CAST(r.installation_id AS double precision) AS installation_id, r.repo, r.enabled, r.default_branch, r.last_checked_at, r.last_error, r.scan_requested_at, r.scan_requested_by_user_id, r.created_at"
+const INSTALLED = " JOIN github_installations g ON g.organization_id = r.organization_id AND g.installation_id = r.installation_id AND g.deleted_at IS NULL"
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func nowIso(services: ApiServices) string { return isoFromMillis(currentMillis(services)) }
+
+// Adds the values to `args`, giving "$4, $5, …".
+func marks(args: Json[], values: Json[]) string {
+    var out: string[] = []
+    for v in values {
+        args.push(v)
+        out.push("$" + args.length)
+    }
+    return join(out, ", ")
+}
+
+func texts(items: string[]) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(jsonValue(item)) }
+    return out
+}
+
+// "" when it was saved.
+func write(services: ApiServices, sql: string, args: Json[]) string { return findRow(services.db, sql, args).problem }
+
+// ------------------------------------------------------------------ scans
+
+struct Scans {
+    finished: Json
+    running: Json
+    failed: Json
+}
+
+func noScans() Scans { return Scans { finished: Json {}, running: Json {}, failed: Json {} } }
+
+func scansOf(db: SqlDb, orgId: string) Dict<Scans> {
+    out := dict<Scans>()
+    for row in rowsOrLog(db, "code-crypto", "SELECT * FROM code_crypto_scans WHERE organization_id = $1 ORDER BY created_at DESC", [jsonValue(orgId)]) {
+        id := row.text("repository_id")
+        if !out.has(id) { out.put(id, noScans()) }
+        own := out.getOr(id, noScans())
+        status := row.text("status")
+        if status == "running" && !own.running.get("id").present() { own.running = row }
+        if status == "done" && !own.finished.get("id").present() { own.finished = row }
+        // A failure matters until a later scan went well.
+        if status == "failed" && !own.finished.get("id").present() && !own.failed.get("id").present() { own.failed = row }
+    }
+    return out
+}
+
+func shownScan(row: Json) Json {
+    if !row.get("id").present() { return jsonValue(null) }
+    caps := jsonColumn(row, "caps_hit")
+    skipped := jsonColumn(row, "skipped_counts")
+    return Json {
+        id: row.text("id"),
+        commitSha: row.text("commit_sha"),
+        branch: row.text("branch"),
+        scannerVersion: row.text("scanner_version"),
+        status: row.text("status"),
+        trigger: row.text("trigger"),
+        filesScanned: row.num("files_scanned"),
+        assetsCount: row.num("assets_count"),
+        capsHit: caps.kind() == "array" ? caps : jsonValue([]),
+        skippedCounts: skipped.kind() == "object" ? skipped : Json {},
+        "error": orNull(row.text("error")),
+        startedAt: timeOrNull(row, "started_at"),
+        finishedAt: timeOrNull(row, "finished_at")
+    }
+}
+
+// ------------------------------------------------------------ repositories
+
+func emptyCounts() Json {
+    return Json { total: 0, byStatus: Json { vulnerable: 0, hybrid: 0, pq: 0, "not-affected": 0, unknown: 0 }, byPriority: Json { "1": 0, "2": 0, "3": 0, "4": 0 } }
+}
+
+func counted(counts: Json, row: Json) Json {
+    n := row.num("n")
+    var status = counts.get("byStatus")
+    var priority = counts.get("byPriority")
+    if status.get(row.text("status")).present() { status = status.set(row.text("status"), status.num(row.text("status")) + n) }
+    urgency := "" + row.num("priority")
+    if priority.get(urgency).present() { priority = priority.set(urgency, priority.num(urgency) + n) }
+    return Json { total: counts.num("total") + n, byStatus: status, byPriority: priority }
+}
+
+func described(db: SqlDb, orgId: string, rows: Json[]) Json[] {
+    scans := scansOf(db, orgId)
+    var current: string[] = []
+    for row in rows {
+        id := scans.getOr(row.text("id"), noScans()).finished.text("id")
+        if id != "" { current.push(id) }
+    }
+    byScan := dict<Json[]>()
+    if current.length > 0 {
+        var args = [jsonValue(orgId)]
+        // Only a quoted key can be followed by a bare colon, however the text is spaced.
+        sql := "SELECT a.scan_id, a.status, a.priority, CASE WHEN d.id IS NULL THEN 0 ELSE 1 END AS put_aside, CAST(COUNT(*) AS double precision) AS n, CAST(SUM(CASE WHEN REPLACE(CAST(a.detail AS TEXT), ': ', ':') LIKE '%\"leakedPrivateKey\":true%' THEN 1 ELSE 0 END) AS double precision) AS leaked FROM code_crypto_assets a JOIN code_crypto_repositories r ON r.id = a.repository_id" + DISMISSED + " WHERE a.organization_id = $1 AND a.scan_id IN (" + marks(args, texts(current)) + ") GROUP BY a.scan_id, a.status, a.priority, CASE WHEN d.id IS NULL THEN 0 ELSE 1 END"
+        for row in rowsOrLog(db, "code-crypto", sql, args) { byScan.append(row.text("scan_id"), row) }
+    }
+    var out: Json[] = []
+    for row in rows {
+        own := scans.getOr(row.text("id"), noScans())
+        var counts = emptyCounts()
+        var aside = 0
+        var leaked = 0
+        for c in byScan.getOr(own.finished.text("id"), []) {
+            if c.num("put_aside") == 1 {
+                aside = aside + c.num("n")
+                continue
+            }
+            counts = counted(counts, c)
+            leaked = leaked + c.num("leaked")
+        }
+        out.push(Json {
+            id: row.text("id"),
+            installationId: row.num("installation_id"),
+            repo: row.text("repo"),
+            enabled: isTrue(row, "enabled"),
+            defaultBranch: orNull(row.text("default_branch")),
+            counts,
+            dismissedCount: aside,
+            leakedPrivateKeys: leaked,
+            lastScan: shownScan(own.finished),
+            runningScan: shownScan(own.running),
+            scanRequestedAt: timeOrNull(row, "scan_requested_at"),
+            lastError: orNull(row.text("last_error") != "" ? row.text("last_error") : own.failed.text("error")),
+            createdAt: timeOrNull(row, "created_at")
+        })
+    }
+    return out
+}
+
+func repositoryRow(db: SqlDb, orgId: string, id: string) Outcome {
+    got := findRow(db, "SELECT " + REPOSITORY + " FROM code_crypto_repositories r WHERE r.organization_id = $1 AND r.id = $2", [jsonValue(orgId), jsonValue(id)])
+    if got.problem != "" { return broken("read the repository", got.problem) }
+    return got.row.present() ? done(got.row) : refused(404, "Unknown repository")
+}
+
+func shownOne(db: SqlDb, orgId: string, id: string) Outcome {
+    got := repositoryRow(db, orgId, id)
+    return got.problem == "" ? done(described(db, orgId, [got.value])[0]) : got
+}
+
+func addRepository(services: ApiServices, orgId: string, given: Json, userId: string) Outcome {
+    db := services.db
+    repo := trim(given.text("repo"))
+    if !repoNameFits(repo) { return refused(400, "Pick a repository.") }
+    if !isConnected(services, orgId, given.num("installationId")) { return refused(400, "That GitHub installation is not connected to this organization.") }
+    held := findRow(db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM code_crypto_repositories WHERE organization_id = $1", [jsonValue(orgId)])
+    if held.problem != "" { return broken("add the repository", held.problem) }
+    if held.row.num("n") >= MOST_REPOSITORIES { return refused(400, "At most " + MOST_REPOSITORIES + " repositories can be scanned.") }
+    at := jsonValue(nowIso(services))
+    id := uuid()
+    made := findRow(
+        db,
+        "INSERT INTO code_crypto_repositories (id, organization_id, installation_id, repo, enabled, scan_requested_at, scan_requested_by_user_id, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING RETURNING id",
+        [jsonValue(id), jsonValue(orgId), given.get("installationId"), jsonValue(repo), jsonValue(true), at, orNull(userId), orNull(userId), at, at]
+    )
+    if made.problem != "" { return broken("add the repository", made.problem) }
+    return made.row.present() ? shownOne(db, orgId, id) : refused(409, repo + " is already on the list.")
+}
+
+func changeRepository(services: ApiServices, orgId: string, id: string, patch: Json) Outcome {
+    got := repositoryRow(services.db, orgId, id)
+    if got.problem != "" { return got }
+    if patch.get("enabled").present() && patch.flag("enabled") != isTrue(got.value, "enabled") {
+        // Turned on it is looked at right away; turned off, nothing waits.
+        problem := write(services, "UPDATE code_crypto_repositories SET enabled = $1, " + (patch.flag("enabled") ? "last_checked_at" : "scan_requested_at") + " = NULL, updated_at = $2 WHERE organization_id = $3 AND id = $4", [patch.get("enabled"), jsonValue(nowIso(services)), jsonValue(orgId), jsonValue(id)])
+        if problem != "" { return broken("change the repository", problem) }
+    }
+    return shownOne(services.db, orgId, id)
+}
+
+func askForScan(services: ApiServices, orgId: string, id: string, userId: string) Outcome {
+    db := services.db
+    got := repositoryRow(db, orgId, id)
+    if got.problem != "" { return got }
+    if !isTrue(got.value, "enabled") { return refused(409, "Scanning is turned off for this repository.") }
+    waiting := "A scan of this repository is already waiting to start."
+    if got.value.text("scan_requested_at") != "" { return refused(409, waiting) }
+    own := scansOf(db, orgId).getOr(id, noScans())
+    if own.running.get("id").present() { return refused(409, "A scan of this repository is already running.") }
+    newest := own.finished.get("id").present() ? own.finished : own.failed
+    if newest.get("id").present() && currentMillis(services) - isoMillis(newest.text("started_at")) < COOLDOWN_SECONDS * 1000 { return refused(409, "This repository was scanned a moment ago.") }
+    at := jsonValue(nowIso(services))
+    asked := findRow(db, "UPDATE code_crypto_repositories SET scan_requested_at = $1, scan_requested_by_user_id = $2, updated_at = $3 WHERE organization_id = $4 AND id = $5 AND scan_requested_at IS NULL RETURNING id", [at, orNull(userId), at, jsonValue(orgId), jsonValue(id)])
+    if asked.problem != "" { return broken("ask for a scan", asked.problem) }
+    return asked.row.present() ? shownOne(db, orgId, id) : refused(409, waiting)
+}
+
+// ------------------------------------------------------------------ assets
+
+struct Current {
+    ids: string[]
+    // By scan: {repo, commitSha, repositoryId}.
+    about: Dict<Json>
+}
+
+func currentScans(db: SqlDb, orgId: string, repositoryId: string) Current {
+    out := Current { ids: [], about: dict<Json>() }
+    scans := scansOf(db, orgId)
+    for row in rowsOrLog(db, "code-crypto", "SELECT id, repo FROM code_crypto_repositories WHERE organization_id = $1", [jsonValue(orgId)]) {
+        if repositoryId != "" && row.text("id") != repositoryId { continue }
+        last := scans.getOr(row.text("id"), noScans()).finished
+        if !last.get("id").present() { continue }
+        out.ids.push(last.text("id"))
+        out.about.put(last.text("id"), Json { repo: row.text("repo"), commitSha: last.text("commit_sha"), repositoryId: row.text("id") })
+    }
+    return out
+}
+
+func assetOf(row: Json, path: string) Json {
+    var out = Json { source: "static", location: Json { kind: "file", path, line: row.num("line"), column: row.num("column") } }
+    for k in ["algorithm", "usage", "status", "priority", "confidence"] { out = out.set(k, row.get(k)) }
+    out = out.set("ruleId", row.text("rule_id"))
+    detail := jsonColumn(row, "detail")
+    out = out.set("detail", detail.kind() == "object" ? detail : Json {})
+    if row.get("key_size").present() { out = out.set("keySize", row.get("key_size")) }
+    return row.text("curve") != "" ? out.set("curve", row.text("curve")) : out
+}
+
+func blobUrl(repo: string, sha: string, path: string, line: number) string {
+    var parts: string[] = []
+    for part in split(path, "/") { parts.push(encodeUrlComponent(part)) }
+    return "https://github.com/" + repo + "/blob/" + encodeUrlComponent(sha) + "/" + join(parts, "/") + "#L" + line
+}
+
+func listAssets(services: ApiServices, orgId: string, ctx: RouteContext) Json {
+    db := services.db
+    generatedAt := nowIso(services)
+    asked := (name: string) => ctx.req.queryParam(name)
+    scans := currentScans(db, orgId, asked("repositoryId"))
+    if scans.ids.length == 0 { return Json { assets: [], totalCount: 0, counts: emptyCounts(), generatedAt } }
+    var args = [jsonValue(orgId)]
+    var only = " FROM code_crypto_assets a JOIN code_crypto_repositories r ON r.id = a.repository_id" + DISMISSED + " LEFT JOIN users u ON u.id = d.dismissed_by WHERE a.organization_id = $1 AND a.scan_id IN (" + marks(args, texts(scans.ids)) + ")"
+    for k in ["status", "usage"] { if asked(k) != "" { only = only + " AND a." + k + " = " + marks(args, [jsonValue(asked(k))]) } }
+    if asked("priority") != "" { only = only + " AND a.priority = " + marks(args, [jsonValue(parseNumber(asked("priority")))]) }
+    if asked("path") != "" {
+        escaped := replace(replace(replace(asked("path"), "\\", "\\\\"), "%", "\\%"), "_", "\\_")
+        only = only + " AND a.path LIKE " + marks(args, [jsonValue(escaped + "%")]) + " ESCAPE '\\'"
+    }
+    only = only + " AND d.id IS " + (asked("dismissed") == "true" ? "NOT NULL" : "NULL")
+    var counts = emptyCounts()
+    for row in rowsOrLog(db, "code-crypto", "SELECT a.status, a.priority, CAST(COUNT(*) AS double precision) AS n" + only + " GROUP BY a.status, a.priority", args) { counts = counted(counts, row) }
+    limit := asked("limit") != "" ? min(max(parseNumber(asked("limit")), 1), 5000) : 1000
+    var assets: Json[] = []
+    for row in rowsOrLog(db, "code-crypto", "SELECT a.*, d.reason AS aside_reason, d.dismissed_at AS aside_at, u.display_name AS aside_name, u.email AS aside_email" + only + " ORDER BY a.priority, " + RANK + ", a.repository_id, a.path, a.line, a.\"column\" LIMIT " + floor(limit), args) {
+        about := scans.about.getOr(row.text("scan_id"), Json {})
+        asset := assetOf(row, row.text("path"))
+        var shown = asset.merge(about).merge(Json { key: row.text("asset_key"), label: algorithmLabel(asset), url: blobUrl(about.text("repo"), about.text("commitSha"), row.text("path"), row.num("line")) })
+        if row.text("aside_at") != "" {
+            shown = shown.set("dismissal", Json { assetKey: row.text("asset_key"), reason: orNull(row.text("aside_reason")), dismissedBy: orNull(row.text("aside_name") != "" ? row.text("aside_name") : row.text("aside_email")), dismissedAt: timeOrNull(row, "aside_at") })
+        }
+        assets.push(shown)
+    }
+    return Json { assets, totalCount: counts.num("total"), counts, generatedAt }
+}
+
+// Everything the last scans found, for the bill of materials, and how many
+// were left out of it.
+export func codeAssetsForBill(db: SqlDb, orgId: string) Json {
+    scans := currentScans(db, orgId, "")
+    if scans.ids.length == 0 { return Json { assets: [], omitted: 0 } }
+    var args = [jsonValue(orgId)]
+    only := " FROM code_crypto_assets a WHERE a.organization_id = $1 AND a.scan_id IN (" + marks(args, texts(scans.ids)) + ")"
+    total := findRow(db, "SELECT CAST(COUNT(*) AS double precision) AS n" + only, args).row.num("n")
+    var assets: Json[] = []
+    for row in rowsOrLog(db, "code-crypto", "SELECT a.*" + only + " ORDER BY a.priority, " + RANK + ", a.repository_id, a.path, a.line LIMIT " + MOST_IN_BILL, args) {
+        assets.push(assetOf(row, "github.com/" + scans.about.getOr(row.text("scan_id"), Json {}).text("repo") + "/" + row.text("path")))
+    }
+    return Json { assets, omitted: max(0, total - assets.length) }
+}
+
+// -------------------------------------------------------------- dismissals
+
+func dismiss(services: ApiServices, orgId: string, given: Json, userId: string) Outcome {
+    db := services.db
+    key := trim(given.text("assetKey"))
+    if !testPattern("^ca1_[0-9a-f]{40}$", "", key) { return refused(400, "assetKey is not an asset key") }
+    got := repositoryRow(db, orgId, given.text("repositoryId"))
+    if got.problem != "" { return got }
+    repo := toLower(trim(got.value.text("repo")))
+    reason := orNull(substring(trim(given.text("reason")), 0, 500))
+    at := nowIso(services)
+    saved := write(
+        services,
+        "INSERT INTO code_crypto_dismissals (id, organization_id, repo, asset_key, reason, dismissed_by, dismissed_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (organization_id, repo, asset_key) DO UPDATE SET reason = excluded.reason, dismissed_by = excluded.dismissed_by, dismissed_at = excluded.dismissed_at",
+        [jsonValue(uuid()), jsonValue(orgId), jsonValue(repo), jsonValue(key), reason, orNull(userId), jsonValue(at)]
+    )
+    if saved != "" { return broken("dismiss the asset", saved) }
+    who := findRow(db, "SELECT display_name, email FROM users WHERE id = $1", [jsonValue(userId)]).row
+    return done(Json { repo, assetKey: key, reason, dismissedBy: orNull(who.text("display_name") != "" ? who.text("display_name") : who.text("email")), dismissedAt: at })
+}
+
+func restore(services: ApiServices, orgId: string, repositoryId: string, key: string) Outcome {
+    got := repositoryRow(services.db, orgId, repositoryId)
+    if got.problem != "" { return got }
+    gone := findRow(services.db, "DELETE FROM code_crypto_dismissals WHERE organization_id = $1 AND repo = $2 AND asset_key = $3 RETURNING id", [jsonValue(orgId), jsonValue(toLower(trim(got.value.text("repo")))), jsonValue(trim(key))])
+    if gone.problem != "" { return broken("restore the asset", gone.problem) }
+    return gone.row.present() ? done(Json {}) : refused(404, "That asset is not dismissed")
+}
+
+// ----------------------------------------------------------------- reading
+
+// One go at reading a commit. What it read is kept, so the next go carries on.
+struct Reading {
+    services: ApiServices
+    repository: Json
+    deadline: number
+    // By blob and path: {blobSha, path, assets, skipped, bytes}.
+    results: Dict<Json>
+    unsaved: Json[]
+    left: Json[]
+    next: number
+    late: bool
+    problem: string
+}
+
+func keyOf(blobSha: string, path: string) string { return blobSha + "\u001f" + path }
+
+func saveResults(r: Reading) void {
+    batch := r.unsaved
+    r.unsaved = []
+    if batch.length == 0 || r.problem != "" { return }
+    var args: Json[] = []
+    var groups: string[] = []
+    for one in batch {
+        groups.push("(" + marks(args, [r.repository.get("organization_id"), r.repository.get("id"), one.get("blobSha"), one.get("path"), jsonValue(SCANNER), jsonValue(one.get("assets").encode()), one.get("skipped"), one.get("bytes")]) + ")")
+    }
+    r.problem = write(r.services, "INSERT INTO code_crypto_blob_results (organization_id, repository_id, blob_sha, path, scanner_version, assets, skipped, bytes) VALUES " + join(groups, ", ") + " ON CONFLICT DO NOTHING", args)
+}
+
+func keep(r: Reading, file: Json, content: Bytes) void {
+    if !content.present() {
+        // Not saved: it may be there next time.
+        return r.results.put(keyOf(file.text("sha"), file.text("path")), Json { blobSha: file.text("sha"), path: file.text("path"), assets: [], skipped: "unread", bytes: 0 })
+    }
+    seen := scanBytes(file.text("path"), content)
+    var assets: Json[] = []
+    for a in seen.assets { assets.push(a.dropKey("source").dropKey("location").merge(Json { line: a.get("location").num("line"), column: a.get("location").num("column") })) }
+    result := Json { blobSha: file.text("sha"), path: file.text("path"), assets, skipped: orNull(seen.skipped), bytes: seen.bytes }
+    r.results.put(keyOf(file.text("sha"), file.text("path")), result)
+    r.unsaved.push(result)
+    if r.unsaved.length >= 200 { saveResults(r) }
+}
+
+// The name Git gives these bytes.
+func blobSha(content: Bytes) string {
+    digest := digestBytes("sha1", concatBytes([utf8("blob " + content.size()), bytesOf([0]), content]))
+    hex := "0123456789abcdef"
+    var out = ""
+    var i = 0
+    for i < digest.size() {
+        b := digest.at(i)
+        out = out + hex.slice(floor(b / 16), floor(b / 16) + 1) + hex.slice(b % 16, b % 16 + 1)
+        i = i + 1
+    }
+    return out
+}
+
+func readArchive(r: Reading, sha: string) void {
+    wanted := dict<Json>()
+    for file in r.left { wanted.put(file.text("path"), file) }
+    // Everything in it sits in one folder named after the commit.
+    inside := (path: string) => indexOf(path, "/") < 0 ? "" : path.slice(indexOf(path, "/") + 1)
+    tar := readTar((path: string) => wanted.has(inside(path)), (path: string, content: Bytes) => {
+        file := wanted.getOr(inside(path), Json {})
+        // Git can hand out other bytes than it keeps, such as changed line ends.
+        if blobSha(content) == file.text("sha") {
+            wanted.remove(inside(path))
+            keep(r, file, content)
+        }
+    })
+    problem := githubArchive(r.services, r.repository.num("installation_id"), r.repository.text("repo"), sha, max(1, floor(r.deadline - now())), (part: Bytes) => {
+        more := feedTar(tar, part)
+        if now() >= r.deadline { r.late = true }
+        return more && !r.late && r.problem == ""
+    })
+    if now() >= r.deadline { r.late = true }
+    if !r.late && r.problem == "" { r.problem = problem != "" ? problem : endTar(tar) }
+    saveResults(r)
+    r.left = wanted.values()
+}
+
+func readBlobs(r: Reading, last: number) void {
+    for r.next < last && !r.late && r.problem == "" {
+        file := r.left[r.next]
+        r.next = r.next + 1
+        if now() >= r.deadline {
+            r.late = true
+            return
+        }
+        got := githubBlob(r.services, r.repository.num("installation_id"), r.repository.text("repo"), file.text("sha"))
+        if got.problem != "" {
+            r.problem = got.problem
+            return
+        }
+        keep(r, file, got.content)
+    }
+}
+
+struct Seen {
+    // False when time ran out first.
+    complete: bool
+    problem: string
+    assets: Json[]
+    files: number
+    caps: string[]
+    skipped: Json
+}
+
+func capOf(reason: string) string { return Json { "too-large": "file-size", "file-cap": "file-count", "total-bytes-cap": "total-bytes", "asset-cap": "assets-per-file" }.text(reason) }
+
+func skip(seen: Seen, reason: string) void {
+    seen.skipped = seen.skipped.set(reason, seen.skipped.num(reason) + 1)
+    if capOf(reason) != "" && !includes(seen.caps, capOf(reason)) { seen.caps.push(capOf(reason)) }
+}
+
+func readCommit(services: ApiServices, repository: Json, sha: string) Seen {
+    seen := Seen { complete: false, problem: "", assets: [], files: 0, caps: [], skipped: Json {} }
+    r := Reading { services, repository, deadline: now() + STEP_MS, results: dict<Json>(), unsaved: [], left: [], next: 0, late: false, problem: "" }
+    tree := githubBlobs(services, repository.num("installation_id"), repository.text("repo"), sha)
+    if !tree.done {
+        seen.problem = tree.message
+        return seen
+    }
+    if tree.value.flag("truncated") { seen.caps.push("tree") }
+    var files: Json[] = []
+    var planned = 0
+    for file in sorted(tree.value.rows("files"), (a: Json, b: Json) => compareText(a.text("path"), b.text("path"))) {
+        why := pathSkipped(file.text("path"))
+        size := file.num("size")
+        if why != "" { skip(seen, why) }
+        else if files.length >= MOST_FILES { skip(seen, "file-cap") }
+        else if size > MOST_FILE_BYTES { skip(seen, "too-large") }
+        else if planned + size > MOST_BYTES { skip(seen, "total-bytes-cap") }
+        else {
+            planned = planned + size
+            files.push(file)
+        }
+    }
+    own := [repository.get("organization_id"), repository.get("id"), jsonValue(SCANNER)]
+    mine := " FROM code_crypto_blob_results WHERE organization_id = $1 AND repository_id = $2 AND scanner_version "
+    seen.problem = write(services, "DELETE" + mine + "<> $3", own)
+    held := findRows(services.db, "SELECT blob_sha, path, assets, skipped, CAST(bytes AS double precision) AS bytes" + mine + "= $3", own)
+    if seen.problem == "" { seen.problem = held.problem }
+    if seen.problem != "" { return seen }
+    wanted := dict<bool>()
+    for file in files { wanted.put(keyOf(file.text("sha"), file.text("path")), true) }
+    var stale: Json[] = []
+    for row in held.rows {
+        if wanted.has(keyOf(row.text("blob_sha"), row.text("path"))) { r.results.put(keyOf(row.text("blob_sha"), row.text("path")), Json { blobSha: row.text("blob_sha"), path: row.text("path"), assets: jsonColumn(row, "assets"), skipped: row.get("skipped"), bytes: row.num("bytes") }) }
+        else { stale.push(row) }
+    }
+    for file in files { if !r.results.has(keyOf(file.text("sha"), file.text("path"))) { r.left.push(file) } }
+    if r.left.length > MOST_BLOBS { readArchive(r, sha) }
+    if !r.late && r.problem == "" && r.left.length > 0 {
+        last := min(r.left.length, MOST_BLOBS)
+        var work: Task<void>[] = []
+        for work.length < min(READERS, last) { work.push(spawn readBlobs(r, last)) }
+        for one in work { one.result() }
+        saveResults(r)
+    }
+    seen.caps = sorted(seen.caps, compareText)
+    seen.problem = r.problem
+    if r.late || r.problem != "" { return seen }
+    for file in files {
+        result := r.results.getOr(keyOf(file.text("sha"), file.text("path")), Json { skipped: "unread" })
+        if result.text("skipped") != "" {
+            skip(seen, result.text("skipped"))
+            if result.text("skipped") != "asset-cap" { continue }
+        }
+        seen.files = seen.files + 1
+        for a in result.rows("assets") {
+            if seen.assets.length >= MOST_ASSETS {
+                if !includes(seen.caps, "assets") { seen.caps.push("assets") }
+                break
+            }
+            seen.assets.push(a.dropKey("line").dropKey("column").merge(Json { source: "static", location: Json { kind: "file", path: file.text("path"), line: a.num("line"), column: a.num("column") } }))
+        }
+    }
+    seen.caps = sorted(seen.caps, compareText)
+    seen.complete = true
+    var at = 0
+    for at < stale.length {
+        var args = [own[0], own[1], own[2]]
+        var each: string[] = []
+        for row in slice(stale, at, min(at + 200, stale.length)) { each.push("(blob_sha = " + marks(args, [row.get("blob_sha")]) + " AND path = " + marks(args, [row.get("path")]) + ")") }
+        left := write(services, "DELETE" + mine + "= $3 AND (" + join(each, " OR ") + ")", args)
+        if left != "" { eprintln("[code-crypto] could not forget old files: " + left) }
+        at = at + 200
+    }
+    return seen
+}
+
+// -------------------------------------------------------------- the pass
+
+func failScan(services: ApiServices, id: string, why: string) void {
+    problem := write(services, "UPDATE code_crypto_scans SET status = 'failed', error = $1, lease_expires_at = NULL, finished_at = $2 WHERE id = $3 AND status = 'running'", [jsonValue(substring(why, 0, 1000)), jsonValue(nowIso(services)), jsonValue(id)])
+    if problem != "" { eprintln("[code-crypto] could not close scan " + id + ": " + problem) }
+}
+
+// Free for any server to carry on with.
+func release(services: ApiServices, id: string) void {
+    problem := write(services, "UPDATE code_crypto_scans SET lease_expires_at = $1 WHERE id = $2 AND status = 'running'", [jsonValue(nowIso(services)), jsonValue(id)])
+    if problem != "" { eprintln("[code-crypto] could not release scan " + id + ": " + problem) }
+}
+
+func finish(services: ApiServices, scan: Json, seen: Seen) string {
+    db := services.db
+    at := jsonValue(nowIso(services))
+    var from_ = 0
+    for from_ < seen.assets.length {
+        var args: Json[] = []
+        var groups: string[] = []
+        for a in slice(seen.assets, from_, min(from_ + 500, seen.assets.length)) {
+            loc := a.get("location")
+            groups.push("(" + marks(args, [
+                jsonValue(uuid()), scan.get("organization_id"), scan.get("id"), scan.get("repository_id"), jsonValue(assetKey(a)),
+                loc.get("path"), loc.get("line"), loc.get("column"), a.get("algorithm"),
+                a.get("keySize").present() ? a.get("keySize") : jsonValue(null), orNull(a.text("curve")),
+                a.get("usage"), a.get("status"), a.get("priority"), a.get("confidence"), a.get("ruleId"), jsonValue(a.get("detail").encode()), at
+            ]) + ")")
+        }
+        problem := write(services, "INSERT INTO code_crypto_assets (id, organization_id, scan_id, repository_id, asset_key, path, line, \"column\", algorithm, key_size, curve, usage, status, priority, confidence, rule_id, detail, created_at) VALUES " + join(groups, ", "), args)
+        if problem != "" { return problem }
+        from_ = from_ + 500
+    }
+    closed := findRow(
+        db,
+        "UPDATE code_crypto_scans SET status = 'done', files_scanned = $1, assets_count = $2, caps_hit = $3, skipped_counts = $4, error = NULL, lease_expires_at = NULL, finished_at = $5 WHERE id = $6 AND status = 'running' RETURNING id",
+        [jsonValue(seen.files), jsonValue(seen.assets.length), jsonValue(jsonValue(seen.caps).encode()), jsonValue(seen.skipped.encode()), at, scan.get("id")]
+    )
+    if closed.problem != "" { return closed.problem }
+    // Somebody else closed it, so what was just stored belongs to nothing.
+    if !closed.row.present() { return write(services, "DELETE FROM code_crypto_assets WHERE scan_id = $1", [scan.get("id")]) }
+    var args = [scan.get("repository_id")]
+    var kept: Json[] = []
+    for row in rowsOrLog(db, "code-crypto", "SELECT id FROM code_crypto_scans WHERE repository_id = $1 ORDER BY created_at DESC LIMIT " + SCANS_KEPT, args) { kept.push(row.get("id")) }
+    if kept.length == SCANS_KEPT {
+        old := write(services, "DELETE FROM code_crypto_scans WHERE repository_id = $1 AND status <> 'running' AND id NOT IN (" + marks(args, kept) + ")", args)
+        if old != "" { eprintln("[code-crypto] could not remove old scans: " + old) }
+    }
+    return ""
+}
+
+func step(services: ApiServices, repository: Json, scan: Json) void {
+    seen := readCommit(services, repository, scan.text("commit_sha"))
+    if seen.problem == "" && !seen.complete { return release(services, scan.text("id")) }
+    problem := seen.problem != "" ? seen.problem : finish(services, scan, seen)
+    if problem != "" {
+        eprintln("[code-crypto] scan of " + repository.text("repo") + " failed: " + problem)
+        // The database's own words are for the log.
+        failScan(services, scan.text("id"), seen.problem != "" ? problem : "The scan's results could not be saved.")
+    }
+}
+
+struct Claimed {
+    scan: Json
+    repository: Json
+}
+
+func unfinished(services: ApiServices, most: number) Claimed[] {
+    db := services.db
+    at := currentMillis(services)
+    var out: Claimed[] = []
+    for row in rowsOrLog(db, "code-crypto", "SELECT " + REPOSITORY + ", s.id AS scan_id, s.attempts FROM code_crypto_scans s JOIN code_crypto_repositories r ON r.id = s.repository_id" + INSTALLED + " WHERE s.status = 'running' AND (s.lease_expires_at IS NULL OR s.lease_expires_at < $1) ORDER BY s.created_at LIMIT " + most, [jsonValue(isoFromMillis(at))]) {
+        if row.num("attempts") >= MOST_ATTEMPTS || !isTrue(row, "enabled") {
+            failScan(services, row.text("scan_id"), isTrue(row, "enabled") ? "The scan did not finish. The repository may be too large to read in the time a scan gets." : "The repository was turned off while the scan was running.")
+            continue
+        }
+        won := findRow(db, "UPDATE code_crypto_scans SET lease_expires_at = $1, attempts = attempts + 1 WHERE id = $2 AND status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < $3) RETURNING *", [jsonValue(isoFromMillis(at + LEASE_MS)), row.get("scan_id"), jsonValue(isoFromMillis(at))])
+        if won.row.present() { out.push(Claimed { scan: won.row, repository: row }) }
+    }
+    return out
+}
+
+func dueRepositories(services: ApiServices, most: number) Json[] {
+    db := services.db
+    at := currentMillis(services)
+    var out: Json[] = []
+    for row in rowsOrLog(db, "code-crypto", "SELECT " + REPOSITORY + " FROM code_crypto_repositories r" + INSTALLED + " WHERE r.enabled = $1 AND (r.scan_requested_at IS NOT NULL OR r.last_checked_at IS NULL OR r.last_checked_at < $2) ORDER BY CASE WHEN r.scan_requested_at IS NULL THEN 1 ELSE 0 END, r.scan_requested_at, CASE WHEN r.last_checked_at IS NULL THEN 0 ELSE 1 END, r.last_checked_at LIMIT " + most, [jsonValue(true), jsonValue(isoFromMillis(at - HEAD_CHECK_MS))]) {
+        var args = [jsonValue(isoFromMillis(at)), row.get("id")]
+        // Whoever moves the time on looks at it.
+        same := row.text("last_checked_at") == "" ? "IS NULL" : "= " + marks(args, [timeOrNull(row, "last_checked_at")])
+        won := findRow(db, "UPDATE code_crypto_repositories SET last_checked_at = $1 WHERE id = $2 AND last_checked_at " + same + " RETURNING id", args)
+        if won.row.present() { out.push(row) }
+    }
+    return out
+}
+
+// "manual", "push" or "" for no scan.
+func reasonFor(repository: Json, last: Json, sha: string) string {
+    if last.text("status") == "running" { return "" }
+    if repository.text("scan_requested_at") != "" { return "manual" }
+    return last.text("commit_sha") != sha || last.text("scanner_version") != SCANNER ? "push" : ""
+}
+
+func startScan(services: ApiServices, repository: Json, sha: string, branch: string, reason: string) Json {
+    at := currentMillis(services)
+    who := reason == "manual" ? orNull(repository.text("scan_requested_by_user_id")) : jsonValue(null)
+    // At most one runs per repository, which the database sees to.
+    made := findRow(
+        services.db,
+        "INSERT INTO code_crypto_scans (id, organization_id, repository_id, commit_sha, branch, scanner_version, status, \"trigger\", requested_by_user_id, attempts, lease_expires_at, started_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, 'running', $7, $8, 1, $9, $10, $11) ON CONFLICT DO NOTHING RETURNING *",
+        [jsonValue(uuid()), repository.get("organization_id"), repository.get("id"), jsonValue(sha), jsonValue(branch), jsonValue(SCANNER), jsonValue(reason), who, jsonValue(isoFromMillis(at + LEASE_MS)), jsonValue(isoFromMillis(at)), jsonValue(isoFromMillis(at))]
+    )
+    if made.problem != "" {
+        eprintln("[code-crypto] could not start a scan of " + repository.text("repo") + ": " + made.problem)
+        return Json {}
+    }
+    problem := write(services, "UPDATE code_crypto_repositories SET scan_requested_at = NULL, scan_requested_by_user_id = NULL WHERE id = $1", [repository.get("id")])
+    if problem != "" { eprintln("[code-crypto] " + problem) }
+    return made.row
+}
+
+export func scanRepositories(services: ApiServices) void {
+    if !githubConfigured() { return }
+    // Reading is slow, so each pass does little of it.
+    var steps = 2
+    for one in unfinished(services, steps) {
+        steps = steps - 1
+        step(services, one.repository, one.scan)
+    }
+    for repository in dueRepositories(services, 20) {
+        repo := repository.text("repo")
+        id := repository.num("installation_id")
+        at := jsonValue(nowIso(services))
+        branch := githubDefaultBranch(services, id, repo)
+        head := branch.done ? githubBranchSha(services, id, repo, branch.value.asText()) : branch
+        if !head.done {
+            eprintln("[code-crypto] could not read " + repo + ": " + head.message)
+            _noted := write(services, "UPDATE code_crypto_repositories SET last_error = $1, updated_at = $2 WHERE id = $3", [jsonValue(substring(head.message, 0, 1000)), at, repository.get("id")])
+            continue
+        }
+        sha := head.value.asText()
+        noted := write(services, "UPDATE code_crypto_repositories SET default_branch = $1, head_sha = $2, last_error = NULL, updated_at = $3 WHERE id = $4", [branch.value, jsonValue(sha), at, repository.get("id")])
+        last := findRow(services.db, "SELECT status, commit_sha, scanner_version FROM code_crypto_scans WHERE repository_id = $1 ORDER BY created_at DESC LIMIT 1", [repository.get("id")])
+        if noted != "" || last.problem != "" {
+            eprintln("[code-crypto] could not check " + repo + ": " + (noted != "" ? noted : last.problem))
+            continue
+        }
+        reason := reasonFor(repository, last.row.present() ? last.row : Json {}, sha)
+        if reason == "" { continue }
+        scan := startScan(services, repository, sha, branch.value.asText(), reason)
+        if !scan.get("id").present() { continue }
+        if steps <= 0 {
+            release(services, scan.text("id"))
+            continue
+        }
+        steps = steps - 1
+        step(services, repository, scan)
+    }
+}
+
+// ----------------------------------------------------------------- routes
+
+func audited(ctx: RouteContext, action: string, got: Outcome, status: number, detail: (value: Json) => Json) HttpReply {
+    if got.problem != "" { return refusal(got) }
+    recordAuditEvent(ctx.services, paramOf(ctx, "orgId"), ctx.principal, "crypto.code.repository." + action, "crypto-code-repository", got.value.text("id"), detail(got.value))
+    return httpJson(status, got.value, Json {})
+}
+
+export func codeCryptoRoutes() Route[] {
+    base := "/api/org/:orgId/crypto/code"
+    one := base + "/repositories/:repositoryId"
+    return [
+        Route {
+            method: "GET", pattern: base + "/repositories", auth: "org", permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rows := findRows(ctx.db, "SELECT " + REPOSITORY + " FROM code_crypto_repositories r WHERE r.organization_id = $1 ORDER BY r.repo", [jsonValue(orgId)])
+                if rows.problem != "" { return refusal(broken("list repositories", rows.problem)) }
+                return httpJson(200, Json { appConfigured: githubConfigured(), repositories: described(ctx.db, orgId, rows.rows), limits: Json { maxRepositories: MOST_REPOSITORIES, scanNowCooldownSeconds: COOLDOWN_SECONDS } }, Json {})
+            }
+        },
+        Route {
+            method: "POST", pattern: base + "/repositories", auth: "org", permission: "org:settings:write",
+            handler: (ctx: RouteContext) => audited(ctx, "create", addRepository(ctx.services, paramOf(ctx, "orgId"), ctx.req.json(), ctx.principal.userId), 201, (made: Json) => Json { repo: made.get("repo"), installationId: made.get("installationId") })
+        },
+        Route {
+            method: "PUT", pattern: one, auth: "org", permission: "org:settings:write",
+            handler: (ctx: RouteContext) => audited(ctx, "update", changeRepository(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "repositoryId"), ctx.req.json()), 200, (made: Json) => Json { repo: made.get("repo"), enabled: made.get("enabled") })
+        },
+        Route {
+            method: "DELETE", pattern: one, auth: "org", permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                gone := findRow(ctx.db, "DELETE FROM code_crypto_repositories WHERE organization_id = $1 AND id = $2 RETURNING id, repo", [jsonValue(orgId), jsonValue(paramOf(ctx, "repositoryId"))])
+                if gone.problem != "" { return refusal(broken("remove the repository", gone.problem)) }
+                if !gone.row.present() { return jsonError(404, "Unknown repository") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "crypto.code.repository.delete", "crypto-code-repository", gone.row.text("id"), Json { repo: gone.row.text("repo") })
+                return httpReply(204, Json {}, "")
+            }
+        },
+        Route {
+            method: "POST", pattern: one + "/scan", auth: "org", permission: "resources:write",
+            handler: (ctx: RouteContext) => audited(ctx, "scan", askForScan(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "repositoryId"), ctx.principal.userId), 202, (asked: Json) => Json { repo: asked.get("repo") })
+        },
+        Route {
+            method: "GET", pattern: base + "/assets", auth: "org", permission: "resources:read",
+            handler: (ctx: RouteContext) => httpJson(200, listAssets(ctx.services, paramOf(ctx, "orgId"), ctx), Json {})
+        },
+        Route {
+            method: "POST", pattern: base + "/dismissals", auth: "org", permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                got := dismiss(ctx.services, orgId, ctx.req.json(), ctx.principal.userId)
+                if got.problem != "" { return refusal(got) }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "crypto.code.asset.dismissed", "crypto-code-asset", got.value.text("assetKey"), Json { repo: got.value.get("repo"), reason: got.value.get("reason") })
+                return httpJson(200, got.value.dropKey("repo"), Json {})
+            }
+        },
+        Route {
+            method: "DELETE", pattern: base + "/dismissals", auth: "org", permission: "resources:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                key := ctx.req.queryParam("assetKey")
+                got := restore(ctx.services, orgId, ctx.req.queryParam("repositoryId"), key)
+                if got.problem != "" { return refusal(got) }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "crypto.code.asset.restored", "crypto-code-asset", key, Json { repositoryId: ctx.req.queryParam("repositoryId") })
+                return httpReply(204, Json {}, "")
+            }
+        }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { jwtSignHs256 } from "std/crypto"
+    import { set as envSet } from "std/env"
+    import { makeHttpRequest } from "std/http"
+    import { readJson } from "std/json"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { contains, endsWith } from "std/str"
+    import { assert, assertEq } from "std/testing"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+    import { Domain } from "./types"
+
+    func run(db: SqlDb, sql: string) { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+
+    [test]
+    func a_repository_is_read_when_it_moves_and_only_what_changed() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        weak := utf8("from cryptography.hazmat.primitives.asymmetric import rsa\nrsa.generate_private_key(public_exponent=65537, key_size=2048)\n").base64()
+        // Not UTF-8, as older sources are.
+        old := concatBytes([utf8("# caf"), bytesOf([233]), utf8("\nfrom cryptography.hazmat.primitives.asymmetric import rsa\nrsa.generate_private_key(public_exponent=65537, key_size=2048)\n")]).base64()
+        head := ["one"]
+        var reads: string[] = []
+        clock := [1766656800]
+        services := ApiServices {
+            db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                url := req.text("url")
+                if endsWith(url, "/access_tokens") { return Json { status: 201, body: "{\"token\":\"t\",\"expires_at\":\"2099-01-01T00:00:00Z\"}" } }
+                if endsWith(url, "/repos/acme/app") { return Json { status: 200, body: "{\"default_branch\":\"main\"}" } }
+                if endsWith(url, "/git/ref/heads/main") { return Json { status: 200, body: Json { object: Json { sha: head[0] } }.encode() } }
+                if contains(url, "/git/trees/") {
+                    var tree = [Json { path: "a.py", type: "blob", mode: "100644", sha: "s1", size: 40 }, Json { path: "link.py", type: "blob", mode: "120000", sha: "s9", size: 4 }]
+                    if head[0] == "two" { tree.push(Json { path: "b.py", type: "blob", mode: "100644", sha: "s2", size: 40 }) }
+                    return Json { status: 200, body: Json { tree }.encode() }
+                }
+                if contains(url, "/git/blobs/") {
+                    reads.push(url.slice(url.length - 2))
+                    return Json { status: 200, body: Json { encoding: "base64", content: endsWith(url, "s1") ? weak : old }.encode() }
+                }
+                return Json { status: 404, body: "{}" }
+            } } },
+            nowSec: () => clock[0]
+        }
+        envSet("GITHUB_APP_ID", "1")
+        // Made for this test, and signs nothing real.
+        envSet("GITHUB_APP_PRIVATE_KEY", "-----BEGIN PRIVATE" + " KEY-----\nMIICeAIBADANBgkqhkiG9w0BAQEFAASCAmIwggJeAgEAAoGBALU0NMjFzUr+4AMZLuOhYgoQo220+KE/Nmu0GPr6zkExuPV/nsuyfxjUATXTI5qjb+OFV5pymdjAMdQZFLoi+AVKF3k36jflzrMF2SnSvHObU5etgfxmtU2nVyIbtlSX0Oh/Mp/oRFG+16RdBMS2BwpfF0+ZOoTY8SRYK3/SjkmnAgMBAAECgYEAhT20KoW4JRMxKVYVMnBypLADXCIcSIUwwRWW4MYXb7zeIjcLTwEbj+gkU63DmmvfVE+yUPE/yy/X8/vVT+FyuUPwZQ8hLnY25UKtu0iJAs9lGVygrpETdD32e01G67UwjX3u3WBUNysTMn/x9Qv39TzvHpttAw+v5ezWRfFuBFECQQDgsGMbIHp4S/YcrPhX79Vo6GD8raDAcaPpsU3lasfX4cTiusUGvKVombYSgvMsNPMiA61mt7gjXTbeOPculHUjAkEAznSFbdTQHqMSSCbA8UBjHzh6IyD8qq8dBVwsJITajZ1WK9BEHIUdhk5DWzIpGJ7n1mNPWrSza0Ojt2Yq+bzrrQJBAMhfBEKQuCbHNvdjmSRykNI5SSSMgiqcLRyeLWVF0GnIwJehD0tut+OMED554PmvTpMqzFwpwmBnJCMQkf5MDhkCQD+PzjiXSY/1Ir7F96cO7LWC/M9t63xdN3EcBJcls+ffpdUNZLrnHMTpuYENO2vSGIx/vMGvWoHOrEvdj6Odz20CQQC5L8meGBljPcvfHcZZn4A1AuhK59xbqmbGG4sskPWMledmy3ZTrk/FZqwi7ECpdKHgmpmgjZMKWcX72H+pVoqQ\n-----END PRIVATE" + " KEY-----")
+        addUser(services, "u", "u@app.test", "U")
+        addOrganization(services, "o", "Org", 0)
+        addMember(services, "o", "u", "owner")
+        run(db, "INSERT INTO github_installations (id, organization_id, installation_id, account_login) VALUES ('g', 'o', 7, 'acme')")
+        router := makeApiRouter([Domain { name: "code", routes: codeCryptoRoutes() }], services)
+        ask := (method: string, path: string, body: Json) => router.handle(makeHttpRequest(method, "https://app.test/api/org/o/crypto/code" + path, Json { authorization: "Bearer " + jwtSignHs256(Json { sub: "u", email: "u@app.test", exp: clock[0] + 600 }, "s", Json {}), "content-type": "application/json" }, body.present() ? body.encode() : ""))
+        nothing := jsonValue(null)
+        made := readJson(ask("POST", "/repositories", Json { installationId: 7, repo: "acme/app" }).bodyText())
+        assert(made.text("scanRequestedAt") != "")
+        scanRepositories(services)
+        list := () => readJson(ask("GET", "/repositories", nothing).bodyText()).rows("repositories")[0]
+        assertEq(list().get("lastScan").text("trigger"), "manual")
+        assertEq(list().get("counts").num("total"), 1)
+        found := readJson(ask("GET", "/assets", nothing).bodyText()).rows("assets")[0]
+        assertEq(found.text("url"), "https://github.com/acme/app/blob/one/a.py#L2")
+
+        dismissal := Json { repositoryId: made.text("id"), assetKey: found.text("key"), reason: "legacy" }
+        assertEq(ask("POST", "/dismissals", dismissal).status(), 200)
+        assertEq(list().num("dismissedCount"), 1)
+        // Unmoved, it is left alone; moved, only the new file is read.
+        clock[0] = clock[0] + 400
+        scanRepositories(services)
+        assertEq(join(reads, ","), "s1")
+        head[0] = "two"
+        clock[0] = clock[0] + 400
+        scanRepositories(services)
+        assertEq(join(reads, ","), "s1,s2")
+        assertEq(list().get("lastScan").num("filesScanned"), 2)
+        assertEq(list().num("dismissedCount"), 1)
+        assertEq(list().get("counts").num("total"), 1)
+        // A scan whose server went away is carried on, but not for ever.
+        run(db, "UPDATE code_crypto_scans SET status = 'running', lease_expires_at = '2025-01-01T00:00:00.000Z', attempts = 6 WHERE commit_sha = 'two'")
+        scanRepositories(services)
+        assertEq(list().get("lastScan").text("commitSha"), "one")
+        assertEq(ask("POST", "/repositories/" + made.text("id") + "/scan", nothing).status(), 202)
+        assertEq(ask("POST", "/repositories/" + made.text("id") + "/scan", nothing).status(), 409)
+    }
+}

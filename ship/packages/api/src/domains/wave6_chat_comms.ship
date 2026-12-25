@@ -1,0 +1,726 @@
+import { httpJson, httpRedirect, httpReply } from "std/http"
+import { SqlDb, sqlQueryOne } from "std/sql"
+import { encrypt, decrypt, buildAad, hmacSha256, timingSafeEqual, uuid } from "std/crypto"
+import { dict, Dict, compareText } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, startsWith, endsWith, contains, split, replace, len, substring, indexOf, stripPrefix, stripSuffix, toBase64 } from "std/str"
+import { abs, finite, parseNumber } from "std/math"
+import { isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { encodeUrlComponent, decodeUrlComponent } from "std/url"
+import { get as envGet } from "std/env"
+import { httpOf } from "@infrawrench/ship-plugin-base/types"
+import { Domain, AuthOutcome, Route, RouteContext, jsonError, paramOf } from "../types"
+import { nowUnix, listDomainRecords, getDomainRecord, upsertDomainRecord, patchDomainRecord, deleteDomainRecord, appendRoutes } from "../store"
+import { readSigned, signedValue, slackConfigured, slackRoutes, slackWorkspaceName } from "../slack"
+import { Asker, answerButton, answerCommand, replyToSlack } from "../slack_commands"
+import { Alert, postTeams, teamsCard } from "../deliver"
+import { authenticatePerson, keyedHash, recordAuditEvent } from "../auth"
+import { trackerRoutes } from "../tracker_routes"
+
+const SESSION_COOKIE_NAME = "wos-session"
+
+// ============================================================================
+// Constants & Domain Keys
+// ============================================================================
+
+const DOM_CHAT_CONVERSATIONS = "chat_conversations"
+const DOM_CHAT_MESSAGES = "chat_messages"
+const DOM_CHAT_PENDING = "chat_pending_actions"
+const DOM_CHAT_SECRET_REQS = "chat_pending_secret_requests"
+const DOM_WORKFLOW_SECRETS = "workflow_secrets"
+
+const DOM_SLACK_USER_LINKS = "slack_user_links"
+
+const DOM_MSTEAMS_WEBHOOKS = "msteams_webhooks"
+
+
+
+const DEFAULT_CHAT_MODEL = "claude-sonnet-5-5"
+const ASK_QUESTION_TOOL_NAME = "ask_question"
+const ASK_QUESTION_OTHER_ID = "other"
+
+const SLACK_LINK_CSRF_COOKIE = "slack_link_csrf"
+const SLACK_LINK_PATH = "/api/slack/link"
+const SLACK_SIGNATURE_MAX_AGE_SECS = 300
+const SLACK_LINK_CSRF_MAX_AGE_SECS = 900
+
+
+func allowedTeamsHostSuffixes() string[] {
+    return [
+        ".logic.azure.com",
+        ".api.powerautomate.com",
+        ".api.powerplatform.com",
+        ".flow.microsoft.com",
+        ".webhook.office.com"
+    ]
+}
+
+// ============================================================================
+// Shared Pure Helpers
+// ============================================================================
+
+func isoFromSec(sec: number) string {
+    return isoFromMillis(sec * 1000)
+}
+
+func strOrNull(val: string) Json {
+    if val != "" {
+        return jsonValue(val)
+    }
+    return jsonValue(null)
+}
+
+func publicBaseUrl(ctx: RouteContext) string {
+    if ctx.services.baseUrl != "" {
+        return stripSuffix(ctx.services.baseUrl, "/")
+    }
+    envUrl := trim(envGet("APP_URL"))
+    if envUrl != "" {
+        return stripSuffix(envUrl, "/")
+    }
+    host := trim(ctx.req.header("host"))
+    if host != "" {
+        proto := trim(ctx.req.header("x-forwarded-proto"))
+        scheme := proto != "" ? proto : (ctx.services.production ? "https" : "http")
+        return scheme + "://" + host
+    }
+    return "http://localhost:3000"
+}
+
+func escapeHtml(s: string) string {
+    var out = replace(s, "&", "&amp;")
+    out = replace(out, "<", "&lt;")
+    out = replace(out, ">", "&gt;")
+    out = replace(out, "\"", "&quot;")
+    return out
+}
+
+func parseFormParams(raw: string) Dict<string> {
+    out := dict<string>()
+    if trim(raw) == "" { return out }
+    for part in split(raw, "&") {
+        if part == "" { continue }
+        eqIdx := indexOf(part, "=")
+        if eqIdx < 0 {
+            k := decodeUrlComponent(replace(part, "+", " "))
+            out.put(k, "")
+        } else {
+            k := decodeUrlComponent(replace(substring(part, 0, eqIdx), "+", " "))
+            v := decodeUrlComponent(replace(substring(part, eqIdx + 1, len(part)), "+", " "))
+            out.put(k, v)
+        }
+    }
+    return out
+}
+
+func encryptSecretValue(ctx: RouteContext, plaintext: string, aad: string) Json {
+    if ctx.services.encryptionKey == "" {
+        return Json { ok: false, error: "Server encryption key not configured" }
+    }
+    var ct = ""
+    var iv = ""
+    var encOk = false
+    match encrypt(plaintext, ctx.services.encryptionKey, aad) {
+        ok(payload) => {
+            ct = payload.ciphertext
+            iv = payload.iv
+            encOk = true
+        },
+        err(_) => {},
+    }
+    if !encOk {
+        return Json { ok: false, error: "Failed to encrypt secret" }
+    }
+    return Json { ok: true, ciphertext: ct, iv }
+}
+
+func parseHttpsUrl(raw: string) Json {
+    cleaned := trim(raw)
+    if cleaned == "" { return Json { ok: false, error: "Webhook URL is required" } }
+    lowerRaw := toLower(cleaned)
+    if startsWith(lowerRaw, "http://") {
+        return Json { ok: false, error: "Webhook URL must use https" }
+    }
+    if !startsWith(lowerRaw, "https://") {
+        return Json { ok: false, error: "That doesn't look like a URL" }
+    }
+    rest := substring(cleaned, 8, len(cleaned))
+    if rest == "" { return Json { ok: false, error: "That doesn't look like a URL" } }
+    var authEnd = len(rest)
+    slashIdx := indexOf(rest, "/")
+    qIdx := indexOf(rest, "?")
+    hashIdx := indexOf(rest, "#")
+    if slashIdx >= 0 && slashIdx < authEnd { authEnd = slashIdx }
+    if qIdx >= 0 && qIdx < authEnd { authEnd = qIdx }
+    if hashIdx >= 0 && hashIdx < authEnd { authEnd = hashIdx }
+    authority := substring(rest, 0, authEnd)
+    if authority == "" || contains(authority, "@") || contains(authority, " ") {
+        return Json { ok: false, error: "That doesn't look like a URL" }
+    }
+    colonIdx := indexOf(authority, ":")
+    host := toLower(colonIdx >= 0 ? substring(authority, 0, colonIdx) : authority)
+    if host == "" || !testPattern("^[a-z0-9.-]+$", "", host) || startsWith(host, ".") || endsWith(host, ".") || contains(host, "..") {
+        return Json { ok: false, error: "That doesn't look like a URL" }
+    }
+    return Json { ok: true, url: cleaned, host, origin: "https://" + host }
+}
+
+func sortJsonByTextAsc(items: Json[], field: string) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curVal := cur.text(field)
+        var j = i - 1
+        for j >= 0 && compareText(out[j].text(field), curVal) > 0 {
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+
+
+// ============================================================================
+// SECTION 2: Slack
+// ============================================================================
+
+func slackSigningSecret() string {
+    return trim(envGet("SLACK_SIGNING_SECRET"))
+}
+
+func isSlackInboundConfigured() bool {
+    return slackConfigured() && slackSigningSecret() != ""
+}
+
+// ============================================================================
+// SECTION 3: Slack Inbound & Account Linking Routes (4 routes)
+// ============================================================================
+
+func verifySlackSignature(ctx: RouteContext, rawBody: string) bool {
+    secret := slackSigningSecret()
+    if secret == "" { return false }
+    stampHeader := trim(ctx.req.header("x-slack-request-timestamp"))
+    sigHeader := trim(ctx.req.header("x-slack-signature"))
+    if stampHeader == "" || sigHeader == "" { return false }
+    if !testPattern("^[0-9]+$", "", stampHeader) { return false }
+    reqSec := parseNumber(stampHeader)
+    if !finite(reqSec) { return false }
+    nowSec := nowUnix(ctx)
+    if abs(nowSec - reqSec) > SLACK_SIGNATURE_MAX_AGE_SECS { return false }
+    baseStr := "v0:" + stampHeader + ":" + rawBody
+    expected := "v0=" + hmacSha256(baseStr, secret)
+    return timingSafeEqual(sigHeader, expected)
+}
+
+// The other half of `verifySlackLinkToken`: good for fifteen minutes.
+func slackLinkToken(orgId: string, teamId: string, slackUserId: string, nowSec: number) string {
+    return signedValue("slack-link:" + slackSigningSecret(), Json { o: orgId, t: teamId, s: slackUserId, e: (nowSec + 900) * 1000 })
+}
+
+func askerOf(teamId: string, slackUserId: string, nowSec: number) Asker {
+    return Asker { teamId, slackUserId, linkToken: (orgId: string) => slackLinkToken(orgId, teamId, slackUserId, nowSec) }
+}
+
+func verifySlackLinkToken(token: string, nowSec: number) Json {
+    if slackSigningSecret() == "" { return Json { ok: false } }
+    v := readSigned("slack-link:" + slackSigningSecret(), token, nowSec * 1000)
+    if v.text("o") == "" || v.text("t") == "" || v.text("s") == "" { return Json { ok: false } }
+    return Json { ok: true, organizationId: v.get("o"), teamId: v.get("t"), slackUserId: v.get("s") }
+}
+
+func isOrgMember(db: SqlDb, orgId: string, userId: string) bool {
+    row := match sqlQueryOne(
+        db,
+        "SELECT role FROM organization_members WHERE organization_id = $1 AND user_id = $2",
+        [jsonValue(orgId), jsonValue(userId)]
+    ) {
+        ok(r) => r,
+        err(_) => jsonValue(null),
+    }
+    return row.present() && row.text("role") != ""
+}
+
+func orgDisplayName(db: SqlDb, orgId: string) string {
+    row := match sqlQueryOne(
+        db,
+        "SELECT COALESCE(display_name, '') AS name FROM organizations WHERE id = $1",
+        [jsonValue(orgId)]
+    ) {
+        ok(r) => r,
+        err(_) => jsonValue(null),
+    }
+    if row.present() && row.text("name") != "" {
+        return row.text("name")
+    }
+    return orgId
+}
+
+func renderSlackLinkHtml(slackUserId: string, workspace: string, orgName: string, token: string, csrf: string) string {
+    return "<!doctype html>\n" +
+        "<html lang=\"en\">\n" +
+        "<head>\n" +
+        "<meta charset=\"utf-8\">\n" +
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" +
+        "<title>Link Slack to Infrawrench</title>\n" +
+        "</head>\n" +
+        "<body>\n" +
+        "<main>\n" +
+        "  <h1>Link your Slack account</h1>\n" +
+        "  <p>Link Slack user <code>" + escapeHtml(slackUserId) + "</code> in workspace " +
+        "  <strong>" + escapeHtml(workspace) + "</strong> to your Infrawrench account in " +
+        "  <strong>" + escapeHtml(orgName) + "</strong>?</p>\n" +
+        "  <form method=\"post\" action=\"" + SLACK_LINK_PATH + "\">\n" +
+        "    <input type=\"hidden\" name=\"token\" value=\"" + escapeHtml(token) + "\">\n" +
+        "    <input type=\"hidden\" name=\"csrf\" value=\"" + escapeHtml(csrf) + "\">\n" +
+        "    <button type=\"submit\">Link account</button>\n" +
+        "  </form>\n" +
+        "</main>\n" +
+        "</body>\n" +
+        "</html>"
+}
+
+func formatSlackLinkCsrfCookie(csrf: string, secure: bool, maxAge: number) string {
+    var parts = SLACK_LINK_CSRF_COOKIE + "=" + csrf + "; Path=" + SLACK_LINK_PATH + "; HttpOnly; SameSite=Lax; Max-Age=" + maxAge
+    if secure {
+        parts = parts + "; Secure"
+    }
+    return parts
+}
+
+func slackInboundRoutes() Route[] {
+    return [
+        // 18. POST /api/slack/commands
+        Route {
+            method: "POST",
+            pattern: "/api/slack/commands",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                if !isSlackInboundConfigured() {
+                    return jsonError(503, "Slack slash commands and interactivity are not configured on this server.")
+                }
+                rawBody := ctx.req.text()
+                if !verifySlackSignature(ctx, rawBody) {
+                    return jsonError(401, "Invalid Slack signature")
+                }
+
+                form := parseFormParams(rawBody)
+                teamId := form.getOr("team_id", "")
+                slackUserId := form.getOr("user_id", "")
+                responseUrl := form.getOr("response_url", "")
+                cmdText := trim(form.getOr("text", ""))
+                if teamId == "" || slackUserId == "" || responseUrl == "" {
+                    return jsonError(400, "Malformed command payload")
+                }
+
+                replyToSlack(ctx, responseUrl, answerCommand(ctx, askerOf(teamId, slackUserId, nowUnix(ctx)), cmdText))
+                return httpReply(200, Json {}, "")
+            }
+        },
+        // 19. POST /api/slack/interactions
+        Route {
+            method: "POST",
+            pattern: "/api/slack/interactions",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                if !isSlackInboundConfigured() {
+                    return jsonError(503, "Slack slash commands and interactivity are not configured on this server.")
+                }
+                rawBody := ctx.req.text()
+                if !verifySlackSignature(ctx, rawBody) {
+                    return jsonError(401, "Invalid Slack signature")
+                }
+
+                form := parseFormParams(rawBody)
+                payloadRaw := form.getOr("payload", "")
+                if trim(payloadRaw) == "" {
+                    return jsonError(400, "Malformed interaction payload")
+                }
+                parsed := readJson(payloadRaw)
+                if !parsed.exists() || parsed.kind() == "missing" {
+                    return jsonError(400, "Malformed interaction payload")
+                }
+
+                pressed := parsed.rows("actions")
+                teamId := parsed.get("team").text("id")
+                slackUserId := parsed.get("user").text("id")
+                if parsed.text("type") == "block_actions" && pressed.length > 0 && teamId != "" && slackUserId != "" {
+                    replyToSlack(ctx, parsed.text("response_url"), answerButton(ctx, askerOf(teamId, slackUserId, nowUnix(ctx)), pressed[0].text("action_id"), readJson(pressed[0].text("value"))))
+                }
+                return httpReply(200, Json {}, "")
+            }
+        },
+        // 20. GET /api/slack/link
+        Route {
+            method: "GET",
+            pattern: "/api/slack/link",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                token := ctx.req.queryParam("token")
+                hasSession := ctx.req.cookie(SESSION_COOKIE_NAME) != "" || ctx.req.header("authorization") != ""
+                if !hasSession {
+                    returnTo := "/api/slack/link?token=" + encodeUrlComponent(token)
+                    return httpRedirect(302, "/api/auth/sign-in?return_to=" + encodeUrlComponent(returnTo), Json {})
+                }
+
+                authRes := authenticatePerson(ctx.req, ctx.services)
+                return match authRes {
+                    AuthOutcome.Refused(st, msg) => jsonError(st, msg),
+                    AuthOutcome.Allowed(person) => {
+                        if person.userId == "" {
+                            return jsonError(401, "Unauthorized")
+                        }
+                        baseUrl := publicBaseUrl(ctx)
+                        verified := verifySlackLinkToken(token, nowUnix(ctx))
+                        if !verified.flag("ok") {
+                            return httpRedirect(302, baseUrl + "/?slack=error", Json {})
+                        }
+                        orgId := verified.text("organizationId")
+                        if !isOrgMember(ctx.db, orgId, person.userId) {
+                            return httpRedirect(302, baseUrl + "/?slack=error", Json {})
+                        }
+                        csrf := uuid()
+                        orgName := orgDisplayName(ctx.db, orgId)
+                        workspace := slackWorkspaceName(ctx.services, orgId, verified.text("teamId"))
+                        html := renderSlackLinkHtml(verified.text("slackUserId"), workspace, orgName, token, csrf)
+                        secure := startsWith(baseUrl, "https://") || ctx.services.production
+                        reply := httpReply(200, Json { "Content-Type": "text/html; charset=UTF-8" }, html)
+                        return reply.withCookie(formatSlackLinkCsrfCookie(csrf, secure, SLACK_LINK_CSRF_MAX_AGE_SECS))
+                    },
+                }
+            }
+        },
+        // 21. POST /api/slack/link
+        Route {
+            method: "POST",
+            pattern: "/api/slack/link",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                baseUrl := publicBaseUrl(ctx)
+                form := parseFormParams(ctx.req.text())
+                token := form.getOr("token", "")
+                formCsrf := form.getOr("csrf", "")
+                cookieCsrf := ctx.req.cookie(SLACK_LINK_CSRF_COOKIE)
+
+                if formCsrf == "" || cookieCsrf == "" || !timingSafeEqual(formCsrf, cookieCsrf) {
+                    return httpRedirect(302, baseUrl + "/?slack=error", Json {})
+                }
+
+                authRes := authenticatePerson(ctx.req, ctx.services)
+                return match authRes {
+                    AuthOutcome.Refused(st, msg) => jsonError(st, msg),
+                    AuthOutcome.Allowed(person) => {
+                        if person.userId == "" {
+                            return jsonError(401, "Unauthorized")
+                        }
+                        stamp := nowUnix(ctx)
+                        verified := verifySlackLinkToken(token, stamp)
+                        if !verified.flag("ok") {
+                            return httpRedirect(302, baseUrl + "/?slack=error", Json {})
+                        }
+                        orgId := verified.text("organizationId")
+                        if !isOrgMember(ctx.db, orgId, person.userId) {
+                            return httpRedirect(302, baseUrl + "/?slack=error", Json {})
+                        }
+
+                        teamId := verified.text("teamId")
+                        slackUserId := verified.text("slackUserId")
+                        linkId := teamId + ":" + slackUserId
+                        saved := upsertDomainRecord(
+                            ctx.db,
+                            DOM_SLACK_USER_LINKS,
+                            orgId,
+                            linkId,
+                            Json {
+                                id: linkId,
+                                organizationId: orgId,
+                                teamId,
+                                slackUserId,
+                                userId: person.userId,
+                                updatedAtIso: isoFromSec(stamp)
+                            },
+                            stamp
+                        )
+                        if saved.text("id") == "" {
+                            return httpRedirect(302, baseUrl + "/?slack=error", Json {})
+                        }
+
+                        secure := startsWith(baseUrl, "https://") || ctx.services.production
+                        redir := httpRedirect(302, baseUrl + "/org/" + orgId + "/settings/paging?slack=linked", Json {})
+                        return redir.withCookie(formatSlackLinkCsrfCookie("", secure, 0))
+                    },
+                }
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// SECTION 4: Microsoft Teams Routes (5 routes)
+// ============================================================================
+
+func validateTeamsWebhookUrl(raw: string) Json {
+    parsed := parseHttpsUrl(raw)
+    if !parsed.flag("ok") {
+        return parsed
+    }
+    host := parsed.text("host")
+    urlStr := parsed.text("url")
+    var allowed = false
+    for suffix in allowedTeamsHostSuffixes() {
+        bare := stripPrefix(suffix, ".")
+        if host == bare || endsWith(host, suffix) {
+            allowed = true
+            break
+        }
+    }
+    if !allowed {
+        return Json {
+            ok: false,
+            error: host + " is not a Microsoft Teams webhook host. Copy the URL from a Teams channel's Workflows automation; it ends in .logic.azure.com, .api.powerautomate.com, .api.powerplatform.com or similar."
+        }
+    }
+    n := len(urlStr)
+    tail := n > 4 ? substring(urlStr, n - 4, n) : urlStr
+    hint := host + " · …" + tail
+    return Json { ok: true, url: urlStr, host, hint }
+}
+
+func formatMsTeamsWebhook(rec: Json) Json {
+    return Json {
+        id: rec.text("id"),
+        label: rec.text("label"),
+        urlHint: rec.text("urlHint")
+    }
+}
+
+func msteamsRoutes() Route[] {
+    return [
+        // 22. GET /api/org/:orgId/msteams/status
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/msteams/status",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                all := sortJsonByTextAsc(listDomainRecords(ctx.db, DOM_MSTEAMS_WEBHOOKS, orgId), "label")
+                var webhooks: Json[] = []
+                for w in all {
+                    webhooks.push(formatMsTeamsWebhook(w))
+                }
+                return httpJson(200, Json { webhooks: jsonValue(webhooks) }, Json {})
+            }
+        },
+        // 23. POST /api/org/:orgId/msteams/webhooks
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/msteams/webhooks",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson.kind() == "object" ? ctx.bodyJson : Json {}
+
+                labelField := body.get("label")
+                if labelField.kind() != "string" || trim(labelField.asText()) == "" {
+                    return jsonError(400, "label is required")
+                }
+                label := trim(labelField.asText())
+
+                urlField := body.get("url")
+                if urlField.kind() != "string" || trim(urlField.asText()) == "" {
+                    return jsonError(400, "url is required")
+                }
+                parsed := validateTeamsWebhookUrl(urlField.asText())
+                if !parsed.flag("ok") {
+                    return jsonError(400, parsed.text("error"))
+                }
+
+                cleanUrl := parsed.text("url")
+                host := parsed.text("host")
+                hint := parsed.text("hint")
+
+                enc := encryptSecretValue(ctx, cleanUrl, buildAad("msteams", orgId, "webhookUrl"))
+                if !enc.flag("ok") {
+                    return jsonError(500, enc.text("error"))
+                }
+
+                digest := keyedHash(cleanUrl, "msteams-webhook", ctx.services)
+                existing := listDomainRecords(ctx.db, DOM_MSTEAMS_WEBHOOKS, orgId)
+                var targetId = ""
+                for w in existing {
+                    if w.text("urlDigest") == digest {
+                        targetId = w.text("id")
+                        break
+                    }
+                }
+                if targetId == "" {
+                    targetId = uuid()
+                }
+
+                stamp := nowUnix(ctx)
+                rec := Json {
+                    id: targetId,
+                    organizationId: orgId,
+                    label,
+                    encryptedUrl: enc.text("ciphertext"),
+                    urlIv: enc.text("iv"),
+                    urlDigest: digest,
+                    urlHost: host,
+                    urlHint: hint,
+                    createdByUserId: strOrNull(ctx.principal.userId),
+                    updatedAtIso: isoFromSec(stamp)
+                }
+                saved := upsertDomainRecord(ctx.db, DOM_MSTEAMS_WEBHOOKS, orgId, targetId, rec, stamp)
+                if saved.text("id") == "" {
+                    return jsonError(500, "Failed to save Teams webhook")
+                }
+                recordAuditEvent(
+                    ctx.services,
+                    orgId,
+                    ctx.principal,
+                    "msteams.webhook.upsert",
+                    "msteams_webhook",
+                    targetId,
+                    Json { label, urlHost: host }
+                )
+                return httpJson(200, formatMsTeamsWebhook(saved), Json {})
+            }
+        },
+        // 24. PATCH /api/org/:orgId/msteams/webhooks/:id
+        Route {
+            method: "PATCH",
+            pattern: "/api/org/:orgId/msteams/webhooks/:id",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                body := ctx.bodyJson.kind() == "object" ? ctx.bodyJson : Json {}
+
+                labelField := body.get("label")
+                if labelField.kind() != "string" {
+                    return jsonError(400, "label must be a string")
+                }
+                label := trim(labelField.asText())
+                if label == "" {
+                    return jsonError(400, "label cannot be empty")
+                }
+
+                existing := getDomainRecord(ctx.db, DOM_MSTEAMS_WEBHOOKS, orgId, id)
+                if existing.text("id") == "" {
+                    return jsonError(404, "Teams channel not found")
+                }
+
+                stamp := nowUnix(ctx)
+                updated := patchDomainRecord(
+                    ctx.db,
+                    DOM_MSTEAMS_WEBHOOKS,
+                    orgId,
+                    id,
+                    Json { label, updatedAtIso: isoFromSec(stamp) },
+                    stamp
+                )
+                if updated.text("id") == "" {
+                    return jsonError(404, "Teams channel not found")
+                }
+                recordAuditEvent(
+                    ctx.services,
+                    orgId,
+                    ctx.principal,
+                    "msteams.webhook.rename",
+                    "msteams_webhook",
+                    id,
+                    Json { label }
+                )
+                return httpJson(200, formatMsTeamsWebhook(updated), Json {})
+            }
+        },
+        // 25. DELETE /api/org/:orgId/msteams/webhooks/:id
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/msteams/webhooks/:id",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                deleted := deleteDomainRecord(ctx.db, DOM_MSTEAMS_WEBHOOKS, orgId, id)
+                if !deleted {
+                    return jsonError(404, "Teams channel not found")
+                }
+                recordAuditEvent(
+                    ctx.services,
+                    orgId,
+                    ctx.principal,
+                    "msteams.webhook.delete",
+                    "msteams_webhook",
+                    id,
+                    Json {}
+                )
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        // 26. POST /api/org/:orgId/msteams/test
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/msteams/test",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                webhooks := listDomainRecords(ctx.db, DOM_MSTEAMS_WEBHOOKS, orgId)
+                if webhooks.length == 0 {
+                    return jsonError(400, "No Microsoft Teams channels are configured")
+                }
+
+                var attempted = 0
+                var succeeded = 0
+                var lastErr = ""
+
+                card := teamsCard(Alert {
+                    orgId, trigger: "", severity: "info", title: "Infrawrench test alert", body: "Microsoft Teams delivery is working.",
+                    context: "", url: "", pushData: jsonValue(null), facts: Json {}
+                })
+                for w in webhooks {
+                    attempted = attempted + 1
+                    problem := postTeams(ctx.services, orgId, w.text("id"), card)
+                    if problem == "" { succeeded = succeeded + 1 } else { lastErr = problem }
+                }
+
+                if succeeded == 0 {
+                    return jsonError(400, lastErr != "" ? lastErr : "Failed to send Teams test message")
+                }
+                return httpJson(200, Json {
+                    ok: true,
+                    webhookCount: webhooks.length,
+                    attempted,
+                    succeeded
+                }, Json {})
+            }
+        }
+    ]
+}
+
+// ============================================================================
+// Exported Domain Entry Point
+// ============================================================================
+
+export func wave6_chat_commsDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, slackRoutes())
+    routes = appendRoutes(routes, slackInboundRoutes())
+    routes = appendRoutes(routes, msteamsRoutes())
+    routes = appendRoutes(routes, trackerRoutes())
+    return Domain { name: "wave6_chat_comms", routes }
+}

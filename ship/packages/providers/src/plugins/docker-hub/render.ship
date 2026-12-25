@@ -1,0 +1,318 @@
+import { jsonValue, readJson } from "std/json"
+import { toLower, stripSuffix } from "std/str"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import {
+    camelToTitle,
+    formatBytes,
+    joinSubtitle,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+export func teamsKey() string { return "__teams__" }
+export func grantTeamCommand() string { return "grant-team-access" }
+
+func findResourceType(resourceTypes: Json[], typeId: string) Json {
+    for rt in resourceTypes {
+        if rt.text("id") == typeId { return rt }
+    }
+    return jsonValue(null)
+}
+
+func isSizeField(key: string) bool {
+    return key == "storageBytes" || key == "storageSize" || key == "sizeBytes"
+}
+
+func fieldsNode(r: Json, resourceTypes: Json[], skip: string[]) Json {
+    rt := findResourceType(resourceTypes, r.text("resourceTypeId"))
+    var labels = Json {}
+    if rt.kind() == "object" {
+        for fd in rt.rows("fields") {
+            k := fd.text("key")
+            if k != "" && fd.text("label") != "" {
+                labels = labels.set(k, jsonValue(fd.text("label")))
+            }
+        }
+    }
+    fields := r.get("fields")
+    var items: Json[] = []
+    if fields.kind() == "object" {
+        for key in fields.keys() {
+            if includes(skip, key) { continue }
+            val := fields.get(key)
+            if !val.present() || val.kind() == "null" { continue }
+            if val.kind() == "string" && val.asText() == "" { continue }
+            var label = labels.text(key) != "" ? labels.text(key) : camelToTitle(key)
+            var textVal = val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+            if isSizeField(key) && val.kind() == "number" {
+                label = stripSuffix(label, " (bytes)")
+                textVal = formatBytes(val.asNum())
+            }
+            items.push(Json { key: label, value: textVal })
+        }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func pluginAction(label: string, actionId: string, successMessage: string, confirmMsg: string) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMsg != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMsg))
+    }
+    return Json { kind: "action", label, action: act }
+}
+
+func toggleActions(r: Json, what: string) Json[] {
+    activeField := r.get("fields").get("active")
+    if activeField.kind() == "boolean" && !activeField.asBool() {
+        return [pluginAction("Reactivate", "activate", what + " reactivated", "")]
+    }
+    return [
+        pluginAction(
+            "Deactivate",
+            "deactivate",
+            what + " deactivated",
+            "Deactivate this " + toLower(what) + "? Anything using it stops authenticating until you reactivate it."
+        )
+    ]
+}
+
+func tokenStatus(r: Json) Json {
+    fields := r.get("fields")
+    activeField := fields.get("active")
+    if activeField.kind() == "boolean" && !activeField.asBool() {
+        return Json { status: "degraded", label: "Inactive" }
+    }
+    expires := fields.text("expiresAt")
+    if expires != "" {
+        expMs := isoMillis(expires)
+        if finite(expMs) && expMs < now() {
+            return Json { status: "error", label: "Expired" }
+        }
+    }
+    return Json {
+        status: "healthy",
+        label: fields.flag("neverExpires") ? "Never expires" : "Active"
+    }
+}
+
+export func renderDockerHubDetail(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    typeId := r.text("resourceTypeId")
+
+    if typeId == "dockerhub-namespace" {
+        isOrg := f.text("kind") == "organization"
+        name := f.text("name")
+        skip := isOrg ? [] : ["members", "teams", "restrictedImages", "allowOfficialImages", "allowVerifiedPublishers"]
+        var sections: Json[] = [makeSection("Namespace", [fieldsNode(r, resourceTypes, skip)])]
+        if isOrg {
+            sections.push(makeSection("Image access", [
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Restrict Images (Business subscriptions) limits what members may pull to the sources allowed here. Change it with Edit."
+                }
+            ]))
+        }
+        var schema = Json {
+            title: name,
+            subtitle: joinSubtitle([isOrg ? "Organization" : "Personal namespace", f.text("fullName")]),
+            status: Json { kind: "status-dot", status: "healthy", label: isOrg ? "Organization" : "User" },
+            sections,
+            headerActions: [
+                openUrlAction(
+                    "Open in Docker Hub",
+                    isOrg ? "https://app.docker.com/admin/orgs/" + name : "https://hub.docker.com/u/" + name
+                )
+            ]
+        }
+        if isOrg {
+            schema = schema.set("logs", Json { defaultTailLines: 100 })
+        }
+        return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+    }
+
+    if typeId == "dockerhub-repository" {
+        id := r.text("externalId") != "" ? r.text("externalId") : f.text("namespace") + "/" + f.text("name")
+        outputs := r.get("resolvedOutputs")
+        var actions: Json[] = [openUrlAction("Open in Docker Hub", "https://hub.docker.com/r/" + id)]
+        rawTeams := outputs.text(teamsKey())
+        parsedTeams := rawTeams != "" ? readJson(rawTeams) : jsonValue(null)
+        teamsList := parsedTeams.kind() == "array" ? parsedTeams.list() : []
+        if teamsList.length > 0 {
+            var teamOpts: Json[] = []
+            for t in teamsList {
+                teamOpts.push(Json { id: t.get("id").asText(), label: t.text("name") })
+            }
+            actions.push(Json {
+                kind: "action",
+                label: "Grant team access",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: grantTeamCommand(),
+                    title: "Grant a team access to this repository",
+                    description: "Sets the team's permission on this repository, replacing any it already had.",
+                    submitLabel: "Grant",
+                    fields: [
+                        Json {
+                            key: "teamId",
+                            label: "Team",
+                            kind: "select",
+                            required: true,
+                            options: teamOpts
+                        },
+                        Json {
+                            key: "permission",
+                            label: "Permission",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "read",
+                            options: [
+                                Json { id: "read", label: "Read-only", description: "Pull" },
+                                Json { id: "write", label: "Read & Write", description: "Pull and push" },
+                                Json { id: "admin", label: "Admin", description: "Pull, push, settings and delete" }
+                            ]
+                        }
+                    ]
+                }
+            })
+        }
+        isPriv := f.flag("isPrivate")
+        imgRef := outputs.text("image") != "" ? outputs.text("image") : id
+        var sections: Json[] = [
+            makeSection("Repository", [
+                fieldsNode(r, resourceTypes, ["fullDescription"]),
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Pull", value: "docker pull " + imgRef, copyable: true }
+                    ]
+                }
+            ])
+        ]
+        if f.text("fullDescription") != "" {
+            sections.push(makeSection("Overview", [
+                Json { kind: "text", variant: "mono", content: f.text("fullDescription") }
+            ]))
+        }
+        schema := Json {
+            title: id,
+            subtitle: joinSubtitle(["Repository", isPriv ? "private" : "public", f.text("contentTypes")]),
+            status: Json {
+                kind: "status-dot",
+                status: isPriv ? "healthy" : "info",
+                label: isPriv ? "Private" : "Public"
+            },
+            sections,
+            headerActions: actions,
+            artifactRegistry: Json { format: "docker", supportsTags: true }
+        }
+        return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+    }
+
+    if typeId == "dockerhub-tag" {
+        outputs := r.get("resolvedOutputs")
+        var outItems: Json[] = []
+        if outputs.text("image") != "" {
+            outItems.push(Json { key: "Image", value: outputs.text("image"), copyable: true })
+        }
+        if outputs.text("pinned") != "" {
+            outItems.push(Json { key: "Pinned", value: outputs.text("pinned"), copyable: true })
+        }
+        isInactive := f.text("status") == "inactive"
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Tag", f.text("platforms")]),
+            status: Json {
+                kind: "status-dot",
+                status: isInactive ? "degraded" : "healthy",
+                label: isInactive ? "Inactive (no push or pull for a month)" : "Active"
+            },
+            sections: [
+                makeSection("Tag", [
+                    fieldsNode(r, resourceTypes, []),
+                    Json { kind: "key-value-list", items: outItems }
+                ])
+            ]
+        }
+    }
+
+    if typeId == "dockerhub-access-token" {
+        st := tokenStatus(r)
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Personal access token", f.text("scopes")]),
+            status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") },
+            sections: [makeSection("Token", [fieldsNode(r, resourceTypes, [])])],
+            headerActions: toggleActions(r, "Token")
+        }
+    }
+
+    if typeId == "dockerhub-org-access-token" {
+        st := tokenStatus(r)
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Organization access token", f.text("organization")]),
+            status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") },
+            sections: [makeSection("Token", [fieldsNode(r, resourceTypes, [])])],
+            headerActions: toggleActions(r, "Token")
+        }
+    }
+
+    if typeId == "dockerhub-invite" {
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Invite", f.text("organization")]),
+            status: Json { kind: "status-dot", status: "provisioning", label: "Pending" },
+            sections: [makeSection("Invite", [fieldsNode(r, resourceTypes, [])])],
+            headerActions: [pluginAction("Resend", "resend", "Invite resent", "")]
+        }
+    }
+
+    if typeId == "dockerhub-member" {
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Member", f.text("organization"), f.text("role")]),
+            sections: [makeSection("Member", [fieldsNode(r, resourceTypes, [])])]
+        }
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Team", f.text("organization")]),
+        sections: [makeSection("Team", [fieldsNode(r, resourceTypes, [])])]
+    }
+}
+
+export func renderDockerHubSidebar(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    var status = ""
+    if typeId == "dockerhub-repository" {
+        if !r.get("fields").flag("isPrivate") { status = "info" }
+    } else if typeId == "dockerhub-access-token" || typeId == "dockerhub-org-access-token" {
+        status = tokenStatus(r).text("status")
+    }
+    label := r.text("displayName") != "" ? r.text("displayName") : (r.text("externalId") != "" ? r.text("externalId") : r.text("id"))
+    var out = Json { id: r.text("id"), label }
+    if status != "" {
+        out = out.set("status", Json { kind: "status-dot", status })
+    }
+    return out
+}

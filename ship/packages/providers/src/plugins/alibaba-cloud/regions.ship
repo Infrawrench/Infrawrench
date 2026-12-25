@@ -1,0 +1,213 @@
+import { toLower, contains, len } from "std/str"
+import { sorted, includes } from "std/collections"
+import { findMatches } from "std/regex"
+import { jsonValue } from "std/json"
+
+export func defaultRegion() string {
+    return "ap-southeast-1"
+}
+
+export func aliRegions() Json[] {
+    return [
+        Json { id: "cn-hangzhou", label: "China (Hangzhou)", location: "Hangzhou, China", flag: "🇨🇳" },
+        Json { id: "cn-shanghai", label: "China (Shanghai)", location: "Shanghai, China", flag: "🇨🇳" },
+        Json { id: "cn-nanjing", label: "China (Nanjing - Local Region)", location: "Nanjing, China", flag: "🇨🇳" },
+        Json { id: "cn-fuzhou", label: "China (Fuzhou - Local Region)", location: "Fuzhou, China", flag: "🇨🇳" },
+        Json { id: "cn-wuhan-lr", label: "China (Wuhan - Local Region)", location: "Wuhan, China", flag: "🇨🇳" },
+        Json { id: "cn-qingdao", label: "China (Qingdao)", location: "Qingdao, China", flag: "🇨🇳" },
+        Json { id: "cn-beijing", label: "China (Beijing)", location: "Beijing, China", flag: "🇨🇳" },
+        Json { id: "cn-zhangjiakou", label: "China (Zhangjiakou)", location: "Zhangjiakou, China", flag: "🇨🇳" },
+        Json { id: "cn-huhehaote", label: "China (Hohhot)", location: "Hohhot, China", flag: "🇨🇳" },
+        Json { id: "cn-wulanchabu", label: "China (Ulanqab)", location: "Ulanqab, China", flag: "🇨🇳" },
+        Json { id: "cn-shenzhen", label: "China (Shenzhen)", location: "Shenzhen, China", flag: "🇨🇳" },
+        Json { id: "cn-heyuan", label: "China (Heyuan)", location: "Heyuan, China", flag: "🇨🇳" },
+        Json { id: "cn-guangzhou", label: "China (Guangzhou)", location: "Guangzhou, China", flag: "🇨🇳" },
+        Json { id: "cn-chengdu", label: "China (Chengdu)", location: "Chengdu, China", flag: "🇨🇳" },
+        Json { id: "cn-zhongwei", label: "China (Zhongwei)", location: "Zhongwei, China", flag: "🇨🇳" },
+        Json { id: "cn-hongkong", label: "China (Hong Kong)", location: "Hong Kong", flag: "🇭🇰" },
+        Json { id: "ap-northeast-1", label: "Japan (Tokyo)", location: "Tokyo, Japan", flag: "🇯🇵" },
+        Json { id: "ap-northeast-2", label: "South Korea (Seoul)", location: "Seoul, South Korea", flag: "🇰🇷" },
+        Json { id: "ap-southeast-1", label: "Singapore", location: "Singapore", flag: "🇸🇬" },
+        Json { id: "ap-southeast-3", label: "Malaysia (Kuala Lumpur)", location: "Kuala Lumpur, Malaysia", flag: "🇲🇾" },
+        Json { id: "ap-southeast-8", label: "Malaysia (Johor)", location: "Johor, Malaysia", flag: "🇲🇾" },
+        Json { id: "ap-southeast-5", label: "Indonesia (Jakarta)", location: "Jakarta, Indonesia", flag: "🇮🇩" },
+        Json { id: "ap-southeast-6", label: "Philippines (Manila)", location: "Manila, Philippines", flag: "🇵🇭" },
+        Json { id: "ap-southeast-7", label: "Thailand (Bangkok)", location: "Bangkok, Thailand", flag: "🇹🇭" },
+        Json { id: "us-east-1", label: "US (Virginia)", location: "Virginia, USA", flag: "🇺🇸" },
+        Json { id: "us-west-1", label: "US (Silicon Valley)", location: "Silicon Valley, USA", flag: "🇺🇸" },
+        Json { id: "us-southeast-1", label: "US (Atlanta)", location: "Atlanta, USA", flag: "🇺🇸" },
+        Json { id: "na-south-1", label: "Mexico", location: "Querétaro, Mexico", flag: "🇲🇽" },
+        Json { id: "sa-east-1", label: "Brazil (Sao Paulo)", location: "São Paulo, Brazil", flag: "🇧🇷" },
+        Json { id: "eu-west-1", label: "UK (London)", location: "London, UK", flag: "🇬🇧" },
+        Json { id: "eu-central-1", label: "Germany (Frankfurt)", location: "Frankfurt, Germany", flag: "🇩🇪" },
+        Json { id: "eu-west-2", label: "France (Paris)", location: "Paris, France", flag: "🇫🇷" },
+        Json { id: "eu-west-3", label: "Netherlands (Amsterdam)", location: "Amsterdam, Netherlands", flag: "🇳🇱" },
+        Json { id: "me-east-1", label: "UAE (Dubai)", location: "Dubai, UAE", flag: "🇦🇪" },
+        Json { id: "me-central-1", label: "Saudi Arabia (Riyadh)", location: "Riyadh, Saudi Arabia", flag: "🇸🇦" }
+    ]
+}
+
+export func publicRegionIds() string[] {
+    var out: string[] = []
+    for r in aliRegions() {
+        out.push(r.text("id"))
+    }
+    return out
+}
+
+export func isKnownRegion(id: string) bool {
+    return includes(publicRegionIds(), id)
+}
+
+export func regionInfo(id: string) Json {
+    for r in aliRegions() {
+        if r.text("id") == id { return r }
+    }
+    return jsonValue(null)
+}
+
+// Map a display name ("Indonesia (Jakarta)", "Singapore", "China (Hangzhou)")
+// found in status-page titles or bill rows back to a region id.
+export func regionIdForLabel(text: string) string {
+    lower := toLower(text)
+    regions := aliRegions()
+    for r in regions {
+        if r.text("id") == lower { return lower }
+    }
+    ordered := sorted(regions, (a: Json, b: Json) => {
+        la := len(a.text("label"))
+        lb := len(b.text("label"))
+        if la > lb { return -1 }
+        if la < lb { return 1 }
+        return 0
+    })
+    for r in ordered {
+        if contains(lower, toLower(r.text("label"))) {
+            return r.text("id")
+        }
+    }
+    for r in ordered {
+        matches := findMatches("\\(([^)]+)\\)", "", r.text("label")).list()
+        if matches.length > 0 {
+            parts := matches[0].list()
+            if parts.length > 1 {
+                city := parts[1].asText()
+                if city != "" && contains(lower, toLower(city)) {
+                    return r.text("id")
+                }
+            }
+        }
+    }
+    return ""
+}
+
+export func apiVersionFor(product: string) string {
+    if product == "ecs" { return "2014-05-26" }
+    if product == "vpc" { return "2016-04-28" }
+    if product == "slb" { return "2014-05-15" }
+    if product == "alb" { return "2020-06-16" }
+    if product == "rds" { return "2014-08-15" }
+    if product == "redis" { return "2015-01-01" }
+    if product == "cs" { return "2015-12-15" }
+    if product == "fc" { return "2023-03-30" }
+    if product == "cms" { return "2019-01-01" }
+    if product == "sts" { return "2015-04-01" }
+    if product == "alidns" { return "2015-01-09" }
+    if product == "bss" { return "2017-12-14" }
+    if product == "ram" { return "2015-05-01" }
+    if product == "quotas" { return "2020-05-10" }
+    if product == "eci" { return "2018-08-08" }
+    return ""
+}
+
+func publicWithout(excluded: string[], region: string) bool {
+    return isKnownRegion(region) && !includes(excluded, region)
+}
+
+export func productInRegion(product: string, region: string) bool {
+    if product == "ecs" || product == "vpc" {
+        return isKnownRegion(region)
+    }
+    if product == "slb" || product == "rds" || product == "cms" {
+        return publicWithout(["sa-east-1", "eu-west-3"], region)
+    }
+    if product == "alb" {
+        return publicWithout(["cn-huhehaote", "eu-west-3"], region)
+    }
+    if product == "redis" {
+        return publicWithout(["sa-east-1", "eu-west-3", "eu-west-2", "ap-southeast-8", "cn-zhongwei"], region)
+    }
+    if product == "cs" {
+        return publicWithout(["ap-southeast-6", "sa-east-1", "eu-west-3"], region)
+    }
+    if product == "fc" {
+        return includes([
+            "ap-northeast-1",
+            "ap-northeast-2",
+            "ap-southeast-1",
+            "ap-southeast-3",
+            "ap-southeast-5",
+            "ap-southeast-7",
+            "cn-beijing",
+            "cn-chengdu",
+            "cn-hangzhou",
+            "cn-hongkong",
+            "cn-huhehaote",
+            "cn-qingdao",
+            "cn-shanghai",
+            "cn-shenzhen",
+            "cn-wulanchabu",
+            "cn-zhangjiakou",
+            "eu-central-1",
+            "eu-west-1",
+            "me-central-1",
+            "us-east-1",
+            "us-west-1"
+        ], region)
+    }
+    if product == "sts" {
+        return publicWithout(["ap-southeast-6", "us-southeast-1", "eu-west-3"], region)
+    }
+    if product == "eci" {
+        return publicWithout([
+            "cn-zhongwei",
+            "ap-southeast-8",
+            "us-southeast-1",
+            "na-south-1",
+            "sa-east-1",
+            "eu-west-2",
+            "eu-west-3"
+        ], region)
+    }
+    return true
+}
+
+export func isOssRegion(region: string) bool {
+    return publicWithout([
+        "cn-zhongwei",
+        "ap-southeast-8",
+        "us-southeast-1",
+        "na-south-1",
+        "sa-east-1",
+        "eu-west-2",
+        "eu-west-3",
+        "me-central-1"
+    ], region)
+}
+
+export func endpointFor(product: string, region: string) string {
+    if product == "alidns" { return "alidns.aliyuncs.com" }
+    if product == "bss" { return "business.ap-southeast-1.aliyuncs.com" }
+    if product == "ram" { return "ram.aliyuncs.com" }
+    if product == "quotas" { return "quotas.aliyuncs.com" }
+    if product == "redis" { return "r-kvstore." + region + ".aliyuncs.com" }
+    if product == "cms" { return "metrics." + region + ".aliyuncs.com" }
+    if product == "fc" {
+        return region == "me-central-1" ? "me-central-1.fc.aliyuncs.com" : "fcv3." + region + ".aliyuncs.com"
+    }
+    return product + "." + region + ".aliyuncs.com"
+}
+
+export func ossEndpoint(region: string) string {
+    return "oss-" + region + ".aliyuncs.com"
+}

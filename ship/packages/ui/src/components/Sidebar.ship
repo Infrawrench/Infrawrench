@@ -1,0 +1,324 @@
+import { ToolIcon } from "./ToolIcon"
+import { matchPath, routeParam, queryParam } from "std/router"
+import { AccountRow, ChatConversationRow, DashboardRow, ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { appExpanded, recentTools } from "@infrawrench/ship-ui-core/navigation"
+import { toolsForProductMode, visibleProducts } from "@infrawrench/ship-ui-core/products"
+import { SidebarAccounts } from "./accounts/Sidebar"
+import { routeShowsInfrastructureSidebar, toolKeyFromPath } from "@infrawrench/ship-ui-core/routes"
+import { firstAppSetting } from "@infrawrench/ship-ui-core/settings"
+
+func sidebarChats(rows: ChatConversationRow[]) ChatConversationRow[] {
+    var out: ChatConversationRow[] = []
+    for row in rows {
+        if out.length < 8 { out.push(row) }
+    }
+    return out
+}
+
+export func Sidebar(
+    collapsed: bool,
+    currentRoute: string,
+    activeOrgId: string,
+    activeOrgName: string,
+    bearerToken: string,
+    onOpenResource: (resource: ResourceRow, rows: ResourceRow[]) => void,
+    orgMenuOpen: bool,
+    disabledProducts: string[],
+    showGit: bool,
+    dashboards: DashboardRow[],
+    accounts: AccountRow[],
+    chatSessions: ChatConversationRow[],
+    expandedApps: string[],
+    addingDashboard: bool,
+    newDashName: string,
+    shellInstalled: bool,
+    cloudAuthenticated: bool,
+    onToggleOrgMenu: () => void,
+    onSetCollapsed: (c: bool) => void,
+    onGoHome: () => void,
+    onToggleAddDashboard: () => void,
+    onNewDashNameChange: (v: string) => void,
+    onCreateDashboard: () => void,
+    onCancelDashboard: () => void,
+    onOpenDashboard: (id: string, name: string) => void,
+    onPin: (dashboardId: string, dragId: string) => void,
+    onDeleteDashboard: (id: string) => void,
+    onOpenChat: (id: string, title: string) => void,
+    onNewChat: () => void,
+    onArchiveChat: (id: string) => void,
+    desktop: bool,
+    workspace: number,
+    resourceRevision: number,
+    reconnecting: string,
+    onDeleteAccount: (target: AccountRow) => void,
+    onReconnectAccount: (target: AccountRow, catalog: Json) => void,
+    onConnect: (account: AccountRow, resource: ResourceRow | null, item: string) => void,
+    onOpenAccount: (id: string, displayName: string) => void,
+    onToggleProduct: (productId: string) => void,
+    onOpenTool: (toolKey: string, label: string) => void,
+    onOpenManageAccounts: () => void,
+    onOpenSettings: () => void,
+    onAppSettings: (key: string) => void,
+    onInstallShell: () => void,
+    onSignInCloud: () => void,
+) {
+    var hoveredChat = ""
+    recent := recentTools(currentRoute, activeOrgId, disabledProducts)
+    return (
+        !collapsed ? (
+            <div class="w-60 shrink-0 bg-sidebar border-r border-sidebar flex flex-col overflow-hidden">
+                <div class="flex items-center justify-between p-1 border-b border-sidebar">
+                    <button
+                        class="flex-1 min-w-0 flex items-center justify-between px-3 py-2 text-sm font-semibold text-on-surface-secondary hover:bg-sidebar-overlay rounded-md"
+                        ariaExpanded={orgMenuOpen} ariaLabel={activeOrgName}
+                        onClick={() => { onToggleOrgMenu() }}
+                    >
+                        <span class="truncate">{activeOrgName}</span>
+                        <icon name={orgMenuOpen ? "chevron-up" : "chevron-down"} class="ml-2 size-3 shrink-0 text-sidebar-faint" />
+                    </button>
+                    <button
+                        class="px-2 text-xs text-sidebar-faint hover:text-sidebar-tertiary"
+                        ariaLabel="Collapse sidebar"
+                        onClick={() => { onSetCollapsed(true) }}
+                    >
+                        <icon name="panel-left-close" class="size-3.5" />
+                    </button>
+                </div>
+
+                <div class="flex-1 overflow-y-auto">
+                    <div class="py-2 flex flex-col shrink-0">
+                        <button
+                            class={matchPath("/home", currentRoute)
+                                ? "mx-2 mb-0.5 flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs bg-sidebar-overlay text-on-surface"
+                                : "mx-2 mb-0.5 flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-sidebar-tertiary hover:bg-sidebar-overlay hover:text-on-surface-secondary"
+                            }
+                            onClick={() => { onGoHome() }}
+                        >
+                            <icon name="home" class="size-3.5 opacity-60" />
+                            <span>Home</span>
+                        </button>
+
+                        <div class={activeOrgId == "" ? "mb-2 flex flex-col" : "flex flex-col"}>
+                            <div class="flex items-center justify-between px-3 py-1">
+                                <span class="text-xs font-medium tracking-wide text-sidebar-muted">DASHBOARDS</span>
+                                <button
+                                    class="size-5 flex items-center justify-center rounded text-sidebar-faint hover:text-on-surface-secondary hover:bg-sidebar-overlay"
+                                    title="New dashboard" ariaLabel="Create new dashboard"
+                                    onClick={() => { onToggleAddDashboard() }}
+                                >
+                                    <icon name="plus" class="size-3" />
+                                </button>
+                            </div>
+                            {dashboards.map((dash) => (
+                                <div
+                                    onDrop={(item: string) => { onPin(dash.id,item) }}
+                                    class={matchPath("/dashboard/:dashboardId", currentRoute) && routeParam("/dashboard/:dashboardId", currentRoute, "dashboardId") == dash.id
+                                        ? "group mx-2 flex items-center rounded-lg text-xs bg-sidebar-overlay text-on-surface"
+                                        : "group mx-2 flex items-center rounded-lg text-xs text-sidebar-tertiary hover:bg-sidebar-overlay hover:text-on-surface-secondary"
+                                    }
+                                >
+                                    <button
+                                        class="flex-1 min-w-0 flex items-center gap-2 px-3 py-1.5 text-left"
+                                        ariaLabel={dash.name}
+                                        dragId={Json { kind: "dashboard", org: activeOrgId, id: dash.id, title: dash.name }.encode()} dragLabel={dash.name}
+                                        onClick={() => { onOpenDashboard(dash.id, dash.name) }}
+                                    >
+                                        <span class="opacity-50 shrink-0">⊞</span>
+                                        <span class="truncate">{dash.name}</span>
+                                    </button>
+                                    {!dash.isDefault ? (
+                                        <button
+                                            title="Delete dashboard" ariaLabel={"Delete dashboard " + dash.name}
+                                            class="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 mr-1.5 size-5 flex items-center justify-center rounded text-sidebar-faint hover:text-danger hover:bg-red-500/10 shrink-0"
+                                            onClick={() => { onDeleteDashboard(dash.id) }}
+                                        >
+                                            <icon name="close" class="size-3" />
+                                        </button>
+                                    ) : <div />}
+                                </div>
+                            ))}
+                            {addingDashboard ? (
+                                <div class="mx-2 px-3 py-1.5">
+                                    <input autoFocus id="new-dashboard-name" ariaLabel="New dashboard name"
+                                        value={newDashName} placeholder="Dashboard name…"
+                                        onInput={(v: string) => { onNewDashNameChange(v) }}
+                                        onSubmit={() => { onCreateDashboard() }}
+                                        onBlur={() => { onCreateDashboard() }}
+                                        onKeyDown={(key: string) => { if key == "escape" { onCancelDashboard() } }}
+                                        class="w-full bg-sidebar-overlay border border-sidebar-strong rounded px-2 py-1 text-xs text-on-surface-secondary"
+                                    />
+                                </div>
+                            ) : <div class="hidden" />}
+                        </div>
+
+                        {activeOrgId != "" ? (
+                            <div class="mb-2 flex flex-col">
+                                <div class="flex items-center justify-between px-3 py-1">
+                                    <button
+                                        class="text-xs font-medium tracking-wide text-sidebar-muted hover:text-on-surface-secondary"
+                                        onClick={() => { onOpenChat("", "Chat") }}
+                                    >
+                                        CHAT
+                                    </button>
+                                    <button
+                                        class="size-5 flex items-center justify-center rounded text-sidebar-faint hover:text-on-surface-secondary hover:bg-sidebar-overlay"
+                                        ariaLabel="Start new chat"
+                                        onClick={() => { onNewChat() }}
+                                    >
+                                        <icon name="plus" class="size-3" />
+                                    </button>
+                                </div>
+                                {sidebarChats(chatSessions).map((chat) => (
+                                    <div
+                                        onHover={(h: bool) => {
+                                            if h { hoveredChat = chat.id } else if hoveredChat == chat.id { hoveredChat = "" }
+                                        }}
+                                        class={matchPath("/chat", currentRoute) && queryParam(currentRoute, "conversation") == chat.id
+                                            ? "mx-2 flex items-center rounded-lg bg-sidebar-overlay text-on-surface"
+                                            : "mx-2 flex items-center rounded-lg text-sidebar-tertiary hover:bg-sidebar-overlay hover:text-on-surface-secondary"
+                                        }
+                                    >
+                                        <button class="flex-1 min-w-0 text-left px-3 py-1.5 text-xs" onClick={() => { onOpenChat(chat.id, chat.title) }}>
+                                            <span class="truncate">{chat.title}</span>
+                                        </button>
+                                        <button ariaLabel="Archive chat" class="w-7 h-6 flex items-center justify-center text-sidebar-faint hover:text-danger shrink-0" onClick={() => { onArchiveChat(chat.id) }}>
+                                            {hoveredChat == chat.id ? <icon name="close" class="size-3" /> : <div />}
+                                        </button>
+                                    </div>
+                                ))}
+                                {chatSessions.length > 8 ? (
+                                    <button class="mt-0.5 mx-2 px-3 py-1 text-xs text-left text-sidebar-faint hover:text-on-surface-secondary" onClick={() => { onOpenChat("", "Chat") }}>All chats…</button>
+                                ) : <div />}
+                            </div>
+                        ) : <div />}
+
+                        {recent.length > 0 ? (
+                            <div class="mb-2 flex flex-col">
+                                <div class="px-3 h-8 flex items-center text-xs font-medium tracking-wide text-sidebar-muted">RECENT</div>
+                                {recent.map((tool) => (
+                                    <button
+                                        class={toolKeyFromPath(currentRoute) == tool.key
+                                            ? "mx-2 flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs bg-sidebar-overlay text-on-surface"
+                                            : "mx-2 flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-sidebar-tertiary hover:bg-sidebar-overlay hover:text-on-surface-secondary"}
+                                        ariaLabel={tool.label} onClick={() => { onOpenTool(tool.key, tool.label) }}
+                                    >
+                                        <ToolIcon tool={tool.key} fallback="layers" classes="size-3.5 opacity-60 shrink-0" />
+                                        <span class="truncate">{tool.label}</span>
+                                    </button>
+                                ))}
+                            </div>
+                        ) : <div />}
+
+                        {routeShowsInfrastructureSidebar(currentRoute) && accounts.length > 0 ? (
+                            <SidebarAccounts accounts={accounts} org={activeOrgId} token={bearerToken} desktop={desktop} workspace={workspace}
+                                revision={resourceRevision} reconnecting={reconnecting}
+                                onOpenAccount={onOpenAccount} onOpenResource={onOpenResource}
+                                onDeleteAccount={onDeleteAccount} onReconnectAccount={onReconnectAccount} onConnect={onConnect} />
+                        ) : <div />}
+
+                        <div class="mb-2 flex flex-col">
+                            <div class="px-3 h-8 flex items-center">
+                                <span class="text-xs font-medium tracking-wide text-sidebar-muted">APPS</span>
+                            </div>
+                            {visibleProducts(disabledProducts).map((p) => (
+                                toolsForProductMode(p.id, activeOrgId != "", showGit).length > 0 ? (
+                                    <div class="flex flex-col">
+                                        <div class="relative flex items-center">
+                                            <button
+                                                class={"flex-1 min-w-0 mx-2 flex items-center gap-2 rounded-lg pl-2.5 py-1.5 text-xs text-on-surface-tertiary hover:bg-surface-overlay hover:text-on-surface-secondary " + (activeOrgId != "" && firstAppSetting(p.id) != "" ? "pr-8" : "pr-2.5")}
+                                                ariaExpanded={appExpanded(expandedApps, p.id, currentRoute)}
+                                                ariaLabel={p.name} onClick={() => { onToggleProduct(p.id) }}
+                                            >
+                                                <icon
+                                                    name={appExpanded(expandedApps, p.id, currentRoute) ? "chevron-down" : "chevron-right"}
+                                                    class="size-2.5 opacity-60"
+                                                />
+                                                <icon name={p.id} class="size-3.5 opacity-70" />
+                                                <span class="truncate text-on-surface-secondary">{p.name}</span>
+                                            </button>
+                                            {activeOrgId != "" && firstAppSetting(p.id) != "" ? (
+                                                <button class="absolute right-3 top-1 z-10 size-5 rounded flex items-center justify-center text-on-surface-tertiary hover:bg-surface-sunken hover:text-on-surface"
+                                                    ariaLabel={p.name + " settings"} title={p.name + " settings"}
+                                                    onClick={() => { onAppSettings(firstAppSetting(p.id)) }}>
+                                                    <icon name="settings" class="size-3.5 opacity-70" />
+                                                </button>
+                                            ) : null}
+                                        </div>
+                                        {appExpanded(expandedApps, p.id, currentRoute) ? (
+                                            <div class="flex flex-col">
+                                                {toolsForProductMode(p.id, activeOrgId != "", showGit).map((tool) => (
+                                                    <button
+                                                        class={toolKeyFromPath(currentRoute) == tool.key
+                                                            ? "mx-2 flex items-center gap-2 rounded-lg pl-7 pr-2.5 py-1.5 text-xs bg-sidebar-overlay text-on-surface"
+                                                            : "mx-2 flex items-center gap-2 rounded-lg pl-7 pr-2.5 py-1.5 text-xs text-sidebar-tertiary hover:bg-sidebar-overlay hover:text-on-surface-secondary"
+                                                        }
+                                                        ariaLabel={tool.label} onClick={() => { onOpenTool(tool.key, tool.label) }}
+                                                    >
+                                                        <ToolIcon tool={tool.key} fallback="layers" classes="size-3.5 opacity-60 shrink-0" />
+                                                        <span class="truncate">{tool.label}</span>
+                                                    </button>
+                                                ))}
+                                                {activeOrgId != "" && firstAppSetting(p.id) != "" ? (
+                                                    <button class="mx-2 flex items-center gap-2 rounded-lg pl-7 py-1.5 text-xs text-sidebar-tertiary hover:bg-sidebar-overlay"
+                                                        onClick={() => { onAppSettings(firstAppSetting(p.id)) }}>
+                                                        <icon name="settings" class="size-3.5" />
+                                                        <span>Settings</span>
+                                                    </button>
+                                                ) : <div />}
+                                            </div>
+                                        ) : <div />}
+                                    </div>
+                                ) : <div />
+                            ))}
+                        </div>
+                    </div>
+                </div>
+
+                <div class="border-t border-sidebar p-2 flex flex-col">
+                    <button
+                        class="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-sidebar-muted hover:text-on-surface-secondary hover:bg-sidebar-overlay"
+                        onClick={() => { onOpenManageAccounts() }}
+                    >
+                        <icon name="plug" class="size-3.5 opacity-60" />
+                        <span>Manage accounts</span>
+                    </button>
+                    {activeOrgId != "" ? (
+                        <button
+                            class="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-sidebar-muted hover:text-on-surface-secondary hover:bg-sidebar-overlay"
+                            onClick={() => { onOpenSettings() }}
+                        >
+                            <icon name="settings" class="size-3.5" />
+                            <span>Settings</span>
+                        </button>
+                    ) : <div />}
+                    {!shellInstalled ? (
+                        <button
+                            class="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-sidebar-muted hover:text-on-surface-secondary hover:bg-sidebar-overlay"
+                            onClick={() => { onInstallShell() }}
+                        >
+                            <span class="text-xs font-mono">{">_"}</span>
+                            <span>Install shell command</span>
+                        </button>
+                    ) : <div />}
+                    {!cloudAuthenticated ? (
+                        <button
+                            class="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs text-sidebar-muted hover:text-on-surface-secondary hover:bg-sidebar-overlay"
+                            onClick={() => { onSignInCloud() }}
+                        >
+                            <icon name="cloud" class="size-3.5" />
+                            <span>Sign in to cloud</span>
+                        </button>
+                    ) : <div />}
+                </div>
+            </div>
+        ) : (
+            <button
+                class="w-8 shrink-0 bg-sidebar border-r border-sidebar flex items-center justify-center text-sidebar-faint hover:text-on-surface-secondary"
+                ariaLabel="Expand sidebar"
+                onClick={() => { onSetCollapsed(false) }}
+            >
+                <icon name="panel-left-open" class="size-3.5" />
+            </button>
+        )
+    )
+}

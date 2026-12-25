@@ -1,0 +1,171 @@
+import { sleep } from "std/time"
+import { readExportJob } from "./ExportJobs"
+import { jsonField, jsonQuote, jsonSet } from "std/json"
+import { parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { queryParam } from "std/router"
+import { isStarred } from "@infrawrench/ship-ui-core/stars"
+import { addItem } from "../services/form"
+import { CostReportList } from "./List"
+import { CostReportDetail } from "./Detail"
+import { libraryData, libraryInput, libraryEvent, costReportsModel, costReportLocation, reportCommand, commitCostReport } from "./model"
+
+func keyboardAction(key: string, count: number) string {
+    if key == "cmd+a" { return "all" }
+    if count == 0 { return "" }
+    if key == "escape" { return "clear" }
+    if key == "m" { return "move" }
+    if key == "delete" || key == "cmd+backspace" { return "delete" }
+    return ""
+}
+
+func ReportBrowser(tracked: string, org: string, token: string, scope: string, view: string, starred: bool, starDisabled: bool,
+    act: (action: string, row: string) => void, drop: (item: string, target: string) => void) {
+    report := jsonField(view,"report")
+    if report == "" { return <CostReportList scope={scope} view={view} act={act} drop={drop} /> }
+    return <CostReportDetail tracked={tracked} org={org} token={token} scope={scope} row={report} starred={starred} starDisabled={starDisabled} act={act} />
+}
+
+export func CostReportsPanel(tracked: string, track: (previous: string, job: string) => void, org: string, token: string, route: string, workspace: number, revision: number, createRequest: string, reset: string, stars: string[], starDisabled: bool,
+    star: (id: string, name: string) => void, open: (path: string, title: string) => void, modal: (kind: string, data: string) => void) {
+    var loaded = ""
+    var visit = 0
+    var refresh = 0
+    var polling = ""
+    var owner = ""
+    var view = ""
+    var data = ""
+    var pending = "[]"
+    var loading = false
+    var failure = ""
+    var seen = ""
+    id := queryParam(route,"report")
+    page := "" + workspace + "/" + org + "/" + route + "/" + reset
+    if page != owner {
+        owner = page
+        visit = visit + 1
+        view = ""
+        data = ""
+        pending = "[]"
+        failure = ""
+        loading = false
+    }
+    scope := page + "/" + visit + "/" + revision + "/" + refresh
+    if org == "" {
+        return (
+            <div class="flex flex-1 items-center justify-center px-8 text-center text-sm text-on-surface-faint whitespace-normal">
+                Cost reports live in Infrawrench Cloud. Sign in and pick an organization to see them.
+            </div>
+        )
+    }
+    if jsonField(tracked,"active") == "true" {
+        ticket := scope + "/" + tracked
+        if polling != ticket {
+            polling = ticket
+            spawn (() => {
+                sleep(parseNumber(jsonField(tracked,"pollMs")))
+                if polling != ticket { return }
+                next := readExportJob(org,token,jsonField(tracked,"id"),"GET","")
+                if polling != ticket { return }
+                polling = ""
+                if jsonField(next,"id") == jsonField(tracked,"id") { track(tracked,next) }
+            })()
+        }
+    } else if polling != "" { polling = "" }
+    if loaded != scope {
+        loaded = scope
+        loading = true
+        failure = ""
+        prior := jsonField(view,"selection")
+        ticket := scope
+        spawn (() => {
+            fresh := libraryData(org,token)
+            if loaded != ticket { return }
+            if jsonField(fresh,"error") != "" { failure = jsonField(fresh,"error"); loading = false; return }
+            result := costReportsModel("list",libraryInput(fresh,id,prior))
+            if loaded != ticket { return }
+            data = fresh
+            failure = jsonField(result,"error")
+            if failure == "" { view = result }
+            loading = false
+        })()
+    }
+    input := libraryInput(data,id,jsonField(view,"selection"))
+    if !loading && pending != "[]" {
+        events := pending
+        pending = "[]"
+        loading = true
+        ticket := scope
+        spawn (() => {
+            updated := costReportsModel("list",jsonSet(input,"events",events))
+            if loaded != ticket { return }
+            loading = false
+            failure = jsonField(updated,"error")
+            if failure == "" { view = updated }
+        })()
+    }
+    if createRequest != "" && seen != createRequest && view != "" && !loading {
+        seen = createRequest
+        modal("cost-report-modal",reportCommand(input,"save",""))
+    }
+    return (
+        <div class="flex flex-col flex-1 min-h-0">
+            {failure != "" ? (
+                <div class="flex gap-3 px-6 py-4 w-full max-w-5xl mx-auto">
+                    <span role="alert" class="flex-1 text-sm text-danger whitespace-normal">{failure}</span>
+                    <button class="text-xs underline" onClick={() => { if view == "" { refresh = refresh + 1 } else { failure = "" } }}>{view == "" ? "Retry" : "Dismiss"}</button>
+                </div>
+            ) : view == "" ? (<span role="status" class="px-6 py-6 text-sm text-on-surface-faint">Loading reports…</span>) : null}
+            {view != "" ? (
+                <ReportBrowser tracked={tracked} org={org} token={token} scope={scope} view={view} starred={isStarred(stars,"cost_report",id)} starDisabled={starDisabled}
+                    act={(what: string, item: string) => {
+                        if loaded != scope { return }
+                        action := what == "key" ? keyboardAction(item,parseNumber(jsonField(view,"count"))) : what
+                        row := what == "key" ? "" : item
+                        if action == "" { return }
+                        if action == "all" || action == "clear" || action == "toggle" || action == "contents" || action == "range" {
+                            event := libraryEvent(action == "range" ? "toggle" : action,jsonField(row,action == "contents" ? "id" : "key"),"")
+                            pending = addItem(pending,action == "range" ? jsonSet(event,"range","true") : event)
+                            return
+                        }
+                        if action == "open" { open(costReportLocation(jsonField(row,"id")),"Reports"); return }
+                        if action == "dashboard" { open("/dashboard/" + encodeUrlComponent(jsonField(row,"dashboardId")),jsonField(row,"dashboardName")); return }
+                        if action == "star" { star(id,jsonField(row,"name")); return }
+                        if action == "untrack" { track(tracked,""); return }
+                        if action == "reload" { refresh = refresh + 1; return }
+                        if loading || pending != "[]" { return }
+                        command := reportCommand(input,action,row)
+                        if action == "duplicate" || action == "drill" {
+                            loading = true
+                            ticket := scope
+                            spawn (() => {
+                                result := commitCostReport(org,token,command)
+                                if loaded != ticket { return }
+                                loading = false
+                                failure = jsonField(result,"error")
+                                if jsonField(result,"open") != "" { open(costReportLocation(jsonField(result,"open")),"Reports") }
+                            })()
+                            return
+                        }
+                        modal("cost-report-modal",command)
+                    }}
+                    drop={(item: string, target: string) => {
+                        if loaded != scope || loading || pending != "[]" { return }
+                        command := jsonSet(input,"event",libraryEvent("drop",item,target))
+                        loading = true
+                        ticket := scope
+                        spawn (() => {
+                            reply := commitCostReport(org,token,command)
+                            if loaded != ticket { return }
+                            loading = false
+                            failure = jsonField(reply,"error")
+                            if failure == "" {
+                                if jsonField(reply,"clear") == "true" { view = jsonSet(view,"selection","{\"keys\":[]}") }
+                                refresh = refresh + 1
+                            }
+                        })()
+                    }} />
+            ) : null}
+        </div>
+    )
+}

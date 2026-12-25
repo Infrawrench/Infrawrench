@@ -1,0 +1,244 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { decodeUrlComponent } from "std/url"
+import { jsonValue, readJson } from "std/json"
+import { utf8 } from "std/bytes"
+import { trim, split, join, len, substring, indexOf, startsWith, trimEndChars, toLower } from "std/str"
+import { ceil } from "std/math"
+import { testPattern } from "std/regex"
+import {
+    appendQuery,
+    pathEncode,
+    requireListPage,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+
+const VENDOR = "RabbitMQ"
+const PAGE_SIZE = 500
+
+export func decodeUrlPart(raw: string) string {
+    return decodeUrlComponent(raw)
+}
+
+export func seg(s: string) string {
+    return pathEncode(s)
+}
+
+export func normaliseUrl(raw: string) string {
+    var value = trim(raw)
+    if value == "" { return "" }
+    if !testPattern("^https?://", "i", value) {
+        scheme := testPattern(":15672(/|$)", "", value) ? "http://" : "https://"
+        value = scheme + value
+    }
+    qIdx := indexOf(value, "?")
+    if qIdx >= 0 { value = substring(value, 0, qIdx) }
+    hIdx := indexOf(value, "#")
+    if hIdx >= 0 { value = substring(value, 0, hIdx) }
+    value = trimEndChars(value, "/")
+    if len(value) >= 4 && toLower(substring(value, len(value) - 4, len(value))) == "/api" {
+        value = substring(value, 0, len(value) - 4)
+    }
+    return trimEndChars(value, "/")
+}
+
+export func errorDetail(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        var parts: string[] = []
+        eVal := parsed.get("error")
+        if eVal.present() {
+            if eVal.kind() == "string" {
+                if eVal.asText() != "" { parts.push(eVal.asText()) }
+            } else {
+                parts.push(eVal.encode())
+            }
+        }
+        rVal := parsed.get("reason")
+        if rVal.present() {
+            if rVal.kind() == "string" {
+                if rVal.asText() != "" { parts.push(rVal.asText()) }
+            } else {
+                parts.push(rVal.encode())
+            }
+        }
+        if parts.length > 0 { return join(parts, ": ") }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+export func buildContext(credentials: Json) Json {
+    baseUrl := normaliseUrl(credentials.text("url"))
+    if baseUrl == "" {
+        return Json { ok: false, error: "RabbitMQ plugin: missing the management API URL" }
+    }
+    username := trim(credentials.text("username"))
+    password := credentials.text("password")
+    token := trim(credentials.text("token"))
+    var authorization = ""
+    if token != "" {
+        authorization = "Bearer " + token
+    } else if username != "" {
+        authorization = "Basic " + utf8(username + ":" + password).base64()
+    } else {
+        return Json { ok: false, error: "RabbitMQ plugin: enter a username and password, or an OAuth 2 token" }
+    }
+    caCert := credentials.text("caCert")
+    var out = Json {
+        ok: true,
+        baseUrl,
+        authorization,
+        error: ""
+    }
+    if username != "" && token == "" {
+        out = out.set("username", jsonValue(username))
+    }
+    if trim(caCert) != "" {
+        out = out.set("caCert", jsonValue(caCert))
+    }
+    return out
+}
+
+export func rmqFetch(ctx: Json, httpService: HttpHostServices, path: string, opts: Json) Json {
+    method := opts.kind() == "object" && opts.text("method") != "" ? opts.text("method") : "GET"
+    query := opts.kind() == "object" ? opts.get("query") : Json {}
+    fullPath := appendQuery(path, query)
+    url := ctx.text("baseUrl") + "/api" + fullPath
+    hasBody := opts.kind() == "object" && opts.get("body").exists() && opts.get("body").kind() != "null"
+    encodedBody := hasBody ? opts.get("body").encode() : ""
+
+    var reqOpts = Json {
+        vendor: VENDOR,
+        url,
+        errorPath: path,
+        method,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: ctx.text("authorization")
+        },
+        contentType: "with-body",
+        responseAs: "text"
+    }
+    if hasBody {
+        reqOpts = reqOpts.set("body", jsonValue(encodedBody))
+    }
+    if opts.kind() == "object" && opts.get("headers").kind() == "object" {
+        reqOpts = reqOpts.set("extraHeaders", opts.get("headers"))
+    }
+    if ctx.text("caCert") != "" {
+        reqOpts = reqOpts.set("caCert", jsonValue(ctx.text("caCert")))
+    }
+
+    res := typedRestRequest(reqOpts, httpService)
+    status := res.num("status")
+    if !res.flag("ok") {
+        rawErr := res.text("error")
+        prefix := VENDOR + " API error " + status + " for " + path + ": "
+        rawBody := startsWith(rawErr, prefix) ? substring(rawErr, len(prefix), len(rawErr)) : rawErr
+        hint := status == 401 ? " (check the username and password; the guest user can only sign in from localhost)" : ""
+        msg := VENDOR + " API error " + status + " for " + method + " " + path + ": " + errorDetail(rawBody) + hint
+        return Json { ok: false, status, body: null, error: msg }
+    }
+
+    rawText := res.text("body")
+    if rawText == "" {
+        return Json { ok: true, status, body: null, error: "" }
+    }
+    parsed := readJson(rawText)
+    if parsed.exists() {
+        return Json { ok: true, status, body: parsed, error: "" }
+    }
+    return Json { ok: true, status, body: rawText, error: "" }
+}
+
+export func rmqList(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    res := rmqFetch(ctx, httpService, path, Json { query })
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+    }
+    checked := requireListPage(res.get("body"), VENDOR, path, "")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, items: [], error: checked.text("error"), incompleteList: true }
+    }
+    return Json { ok: true, status: res.num("status"), items: checked.get("items"), error: "" }
+}
+
+export func rmqOptionalList(ctx: Json, httpService: HttpHostServices, path: string) Json {
+    res := rmqList(ctx, httpService, path, Json {})
+    if !res.flag("ok") && res.num("status") == 404 {
+        return Json { ok: true, status: 404, items: [], error: "" }
+    }
+    return res
+}
+
+export func rmqPaged(ctx: Json, httpService: HttpHostServices, path: string, opts: Json) Json {
+    maxRows := opts.num("max") > 0 ? opts.num("max") : 50000
+    partial := opts.flag("partial")
+    baseQuery := opts.get("query").kind() == "object" ? opts.get("query") : Json {}
+    maxPages := ceil(maxRows / PAGE_SIZE)
+    if maxPages < 1 { maxPages = 1 }
+
+    var out: Json[] = []
+    var page = 1
+    for page <= maxPages {
+        var q = baseQuery
+        q = q.set("page", jsonValue(page))
+        q = q.set("page_size", jsonValue(PAGE_SIZE))
+        q = q.set("pagination", jsonValue(true))
+        res := rmqFetch(ctx, httpService, path, Json { query: q })
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        if body.kind() == "array" {
+            return Json { ok: true, status: res.num("status"), items: body, error: "" }
+        }
+        checked := requireListPage(body, VENDOR, path, "items")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: checked.text("error"), incompleteList: true }
+        }
+        for row in checked.rows("items") {
+            out.push(row)
+        }
+        pageCountVal := body.get("page_count")
+        if pageCountVal.kind() != "number" {
+            errJs := listPageError(VENDOR, path, "page_count", pageCountVal, body)
+            return Json { ok: false, status: 0, items: [], error: errJs.errorMessage(), incompleteList: true }
+        }
+        if page >= pageCountVal.asNum() {
+            return Json { ok: true, status: res.num("status"), items: out, error: "" }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, status: 200, items: out, error: "" }
+    }
+    truncJs := listTruncatedError(VENDOR, path, out.length, maxPages, 0)
+    return Json { ok: false, status: 0, items: [], error: truncJs.errorMessage(), incompleteList: true }
+}
+
+export func joinId(parts: string[]) string {
+    var encoded: string[] = []
+    for p in parts {
+        encoded.push(pathEncode(p))
+    }
+    return join(encoded, "/")
+}
+
+export func splitId(id: string, count: number) Json {
+    rawParts := split(id, "/")
+    var decoded: string[] = []
+    for p in rawParts {
+        decoded.push(decodeUrlPart(p))
+    }
+    if decoded.length < count {
+        return Json { ok: false, status: 400, parts: [], error: "RabbitMQ plugin: malformed id \"" + id + "\"" }
+    }
+    return Json { ok: true, status: 200, parts: decoded, error: "" }
+}
+
+export func isTagRefusal(status: number, errMsg: string) bool {
+    if status != 401 { return false }
+    return testPattern("not (administrator|monitor|management) user|not authorised to access", "i", errMsg)
+}

@@ -1,0 +1,134 @@
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { dict, sorted, compareText } from "std/collections"
+import { ClientReply, HostServices, Plugin, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { adminRequest } from "./api"
+import { createPineconeClient } from "./client"
+import { parsePineconeStatusFeed } from "./status_feed"
+import { pineconeTerraformExport, mapPineconeTerraformResource } from "./terraform"
+import { pineconeRemediationCommands } from "./remediation"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func listPineconeCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "projectId" { return ClientReply.Ok(jsonValue([])) }
+    clientId := trim(creds.text("clientId"))
+    clientSecret := trim(creds.text("clientSecret"))
+    if clientId == "" || clientSecret == "" {
+        return ClientReply.Err("Enter the service account client ID and secret first.", 0)
+    }
+    http := httpOf(services)
+    tokenCache := dict<Json>()
+    res := adminRequest(
+        Json { apiKey: "", clientId, clientSecret, caCert: creds.text("caCert") },
+        tokenCache,
+        http,
+        "GET",
+        "/admin/projects",
+        Json {},
+        jsonValue(null)
+    )
+    if !res.flag("ok") {
+        return ClientReply.Err("Pinecone did not list projects for this service account: " + res.text("error"), res.num("status"))
+    }
+    body := res.get("body")
+    rows := body.kind() == "object" ? body.rows("data") : []
+    var opts: Json[] = []
+    for p in rows {
+        opts.push(Json { id: p.text("id"), label: p.text("name"), description: p.text("id") })
+    }
+    ordered := sorted(opts, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+    return ClientReply.Ok(jsonValue(ordered))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(pineconeTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapPineconeTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createPineconeClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parsePineconeStatusFeed(body),
+        remediationCommands: (finding: Json) => pineconeRemediationCommands(finding),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listPineconeCredentialOptions(fieldKey, creds, HostServices {}),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "pinecone")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected pinecone resource types")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"indexes\":[],\"collections\":[],\"backups\":[],\"data\":[]}"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "missing credentials should return null")
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                listed := unwrapReply(client.listResources(firstTypeId, "acc_1"))
+                assertEq(listed.kind(), "array")
+                detail := unwrapReply(client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":idx-1",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    name: "sample-pinecone",
+                    displayName: "sample-pinecone",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }))
+                assertEq(detail.kind(), "object")
+            },
+            _ => { fail("expected PluginClient for pinecone") },
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "expected parseStatusFeed")
+        if parseFeed != null {
+            assertEq(parseFeed("{\"incidents\":[]}").length, 0)
+            assertEq(parseFeed("").length, 0)
+        }
+    }
+}

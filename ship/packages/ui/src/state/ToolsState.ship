@@ -1,0 +1,18 @@
+export struct ToolsState {
+    create: string = ""
+    createTarget: string = ""
+    agentLaunch: string = ""
+    reload: number = 0
+    checklistUpdate: string = ""
+    resourceSource: string = ""
+    reportUpdate: string = ""
+    reportExport: string = ""
+    agentReply: string = ""
+    ciResult: string = ""
+    fileSecret: string = ""
+    fileReply: string = ""
+    resourceRevision: number = 0
+    panelRevision: number = 0
+    // Hosts whose applications have a tab, by account and resource.
+    appHosts: Json = Json {}
+}

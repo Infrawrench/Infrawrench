@@ -1,0 +1,551 @@
+import { jsonValue } from "std/json"
+import {
+    split, join, len, substring, toUpper
+} from "std/str"
+import { min, finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { Dict, slice } from "std/collections"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+
+export func confluentPluginId() string {
+    return "confluent-cloud"
+}
+
+export func resourceId(accountId: string, typeId: string, route: string) string {
+    return accountId + ":" + typeId + ":" + route
+}
+
+export func routeOf(id: string) string[] {
+    return split(externalIdOf(id), "/")
+}
+
+export func envScoped(id: string) Json {
+    parts := routeOf(id)
+    if parts.length < 2 {
+        return Json { env: "", id: parts.length > 0 ? parts[0] : "" }
+    }
+    rest := slice(parts, 1, parts.length)
+    return Json { env: parts[0], id: join(rest, "/") }
+}
+
+export func connectorRoute(id: string) Json {
+    parts := routeOf(id)
+    rest := parts.length > 2 ? slice(parts, 2, parts.length) : []
+    return Json {
+        env: parts.length > 0 ? parts[0] : "",
+        cluster: parts.length > 1 ? parts[1] : "",
+        name: join(rest, "/")
+    }
+}
+
+func putVal(fields: Json, key: string, val: Json) Json {
+    if !val.exists() || val.kind() == "null" || val.kind() == "missing" { return fields }
+    if val.kind() == "string" && val.asText() == "" { return fields }
+    if val.kind() == "number" && !finite(val.asNum()) { return fields }
+    return fields.set(key, val)
+}
+
+func putStr(fields: Json, key: string, s: string) Json {
+    if s == "" { return fields }
+    return fields.set(key, jsonValue(s))
+}
+
+func makeInstance(accountId: string, typeId: string, route: string, displayName: string, fields: Json, opts: Json) Json {
+    nowIso := isoFromMillis(now())
+    extId := opts.text("externalId") != "" ? opts.text("externalId") : route
+    createdAt := opts.text("createdAt") != "" ? opts.text("createdAt") : nowIso
+    updatedAt := opts.text("updatedAt") != "" ? opts.text("updatedAt") : createdAt
+    ro := opts.get("resolvedOutputs").kind() == "object" ? opts.get("resolvedOutputs") : Json {}
+    var inst = Json {
+        id: resourceId(accountId, typeId, route),
+        pluginId: confluentPluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: ro,
+        secretStates: [],
+        externalId: extId,
+        createdAt,
+        updatedAt
+    }
+    if opts.text("parentResourceId") != "" {
+        inst = inst.set("parentResourceId", jsonValue(opts.text("parentResourceId")))
+    }
+    return inst
+}
+
+func envParent(accountId: string, env: string) string {
+    return env != "" ? resourceId(accountId, "environment", env) : ""
+}
+
+export func bootstrapHost(endpoint: string) string {
+    if endpoint == "" { return "" }
+    matches := findMatches("^[A-Z_]+://", "", endpoint).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        prefix := matches[0].list()[0].asText()
+        return substring(endpoint, len(prefix), len(endpoint))
+    }
+    return endpoint
+}
+
+export func placementKey(cloud: string, region: string, availability: string) string {
+    if cloud == "" || region == "" { return "" }
+    return toUpper(cloud) + "/" + region + "/" + toUpper(availability)
+}
+
+export func parsePlacement(key: string) Json {
+    parts := split(key, "/")
+    return Json {
+        cloud: parts.length > 0 ? parts[0] : "",
+        region: parts.length > 1 ? parts[1] : "",
+        availability: parts.length > 2 ? parts[2] : ""
+    }
+}
+
+export func partitionLimit(kind: string, units: Json) Json {
+    if units.kind() != "number" { return jsonValue(null) }
+    u := units.asNum()
+    if !finite(u) || u <= 0 { return jsonValue(null) }
+    if kind == "Basic" { return jsonValue(min(30 * u, 1500)) }
+    if kind == "Standard" { return jsonValue(min(250 * u, 2500)) }
+    if kind == "Enterprise" { return jsonValue(min(3000 * u, 96000)) }
+    if kind == "Dedicated" { return jsonValue(min(4500 * u, 100000)) }
+    if kind == "Freight" { return jsonValue(min(3000 * u, 50000)) }
+    return jsonValue(null)
+}
+
+export func mapEnvironment(accountId: string, e: Json) Json {
+    id := e.text("id")
+    display := e.text("display_name") != "" ? e.text("display_name") : id
+    meta := e.get("metadata")
+    sg := e.get("stream_governance_config")
+    var fields = Json {}
+    fields = putStr(fields, "name", display)
+    fields = putStr(fields, "streamGovernance", sg.text("package"))
+    fields = putStr(fields, "environmentId", id)
+    fields = putStr(fields, "createdAt", meta.text("created_at"))
+    var opts = Json {
+        resolvedOutputs: Json { environmentId: id }
+    }
+    if meta.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(meta.text("created_at"))) }
+    if meta.text("updated_at") != "" { opts = opts.set("updatedAt", jsonValue(meta.text("updated_at"))) }
+    return makeInstance(accountId, "environment", id, display, fields, opts)
+}
+
+export func mapKafkaCluster(accountId: string, c: Json, envName: string, usage: Json) Json {
+    id := c.text("id")
+    spec := c.get("spec")
+    statusObj := c.get("status")
+    meta := c.get("metadata")
+    env := spec.get("environment").text("id")
+    config := spec.get("config")
+    kind := config.text("kind")
+    display := spec.text("display_name") != "" ? spec.text("display_name") : id
+
+    var fields = Json {}
+    fields = putStr(fields, "name", display)
+    var units = jsonValue(null)
+    if kind == "Dedicated" {
+        units = statusObj.get("cku").kind() == "number" ? statusObj.get("cku") : config.get("cku")
+        fields = putVal(fields, "cku", units)
+    } else {
+        units = config.get("max_ecku")
+        fields = putVal(fields, "maxEcku", units)
+    }
+    fields = putStr(fields, "clusterType", kind)
+    fields = putVal(fields, "partitionLimit", partitionLimit(kind, units))
+    fields = putStr(fields, "availability", spec.text("availability"))
+    fields = putStr(fields, "cloud", spec.text("cloud"))
+    fields = putStr(fields, "region", spec.text("region"))
+    fields = putStr(fields, "placement", placementKey(spec.text("cloud"), spec.text("region"), spec.text("availability")))
+    fields = putStr(fields, "phase", statusObj.text("phase"))
+    fields = putStr(fields, "environmentId", env)
+    fields = putStr(fields, "environmentName", envName)
+    fields = putStr(fields, "networkId", spec.get("network").text("id"))
+    fields = putStr(fields, "bootstrapEndpoint", spec.text("kafka_bootstrap_endpoint"))
+    fields = putStr(fields, "restEndpoint", spec.text("http_endpoint"))
+    if spec.get("deletion_protection").kind() == "boolean" {
+        fields = fields.set("deletionProtection", spec.get("deletion_protection"))
+    }
+    fields = putStr(fields, "clusterId", id)
+    fields = putStr(fields, "createdAt", meta.text("created_at"))
+    if meta.text("resource_name") != "" {
+        fields = fields.set("crn", jsonValue(meta.text("resource_name")))
+    }
+
+    if usage.kind() == "object" {
+        fields = putVal(fields, "topics", usage.get("topics"))
+        fields = putVal(fields, "partitions", usage.get("partitions"))
+        fields = putVal(fields, "retainedBytes", usage.get("retainedBytes"))
+        fields = putVal(fields, "bytesIn7d", usage.get("bytesIn7d"))
+        fields = putVal(fields, "bytesOut7d", usage.get("bytesOut7d"))
+        if usage.get("bytesIn7d").kind() == "number" && usage.get("bytesOut7d").kind() == "number" {
+            isIdle := usage.num("bytesIn7d") == 0 && usage.num("bytesOut7d") == 0
+            fields = fields.set("idle", jsonValue(isIdle ? "true" : "false"))
+        }
+    }
+
+    bootstrap := bootstrapHost(spec.text("kafka_bootstrap_endpoint"))
+    var ro = Json { clusterId: id }
+    if bootstrap != "" { ro = ro.set("bootstrapServers", jsonValue(bootstrap)) }
+    if spec.text("http_endpoint") != "" { ro = ro.set("restEndpoint", jsonValue(spec.text("http_endpoint"))) }
+
+    var opts = Json {
+        externalId: id,
+        resolvedOutputs: ro
+    }
+    parent := envParent(accountId, env)
+    if parent != "" { opts = opts.set("parentResourceId", jsonValue(parent)) }
+    if meta.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(meta.text("created_at"))) }
+    if meta.text("updated_at") != "" { opts = opts.set("updatedAt", jsonValue(meta.text("updated_at"))) }
+    return makeInstance(accountId, "kafka-cluster", env + "/" + id, display, fields, opts)
+}
+
+export func mapConnector(accountId: string, env: string, cluster: string, name: string, c: Json, usage: Json) Json {
+    connectorId := c.get("id").text("id")
+    statusObj := c.get("status")
+    infoObj := c.get("info")
+    cfgObj := infoObj.get("config")
+    tasks := statusObj.rows("tasks")
+    var failedCount = 0
+    for t in tasks {
+        if t.text("state") == "FAILED" { failedCount = failedCount + 1 }
+    }
+    connObj := statusObj.get("connector")
+    rawTrace := connObj.text("trace")
+    trace := len(rawTrace) > 2000 ? substring(rawTrace, 0, 2000) : rawTrace
+
+    var fields = Json {
+        tasks: tasks.length,
+        failedTasks: failedCount
+    }
+    fields = putStr(fields, "name", name)
+    fields = putStr(fields, "connectorClass", cfgObj.text("connector.class"))
+    cType := statusObj.text("type") != "" ? statusObj.text("type") : infoObj.text("type")
+    fields = putStr(fields, "connectorType", cType)
+    fields = putStr(fields, "state", connObj.text("state"))
+    fields = putStr(fields, "trace", trace)
+    fields = putStr(fields, "connectorId", connectorId)
+    fields = putStr(fields, "clusterId", cluster)
+    fields = putStr(fields, "environmentId", env)
+    fields = putVal(fields, "tasksMax", cfgObj.get("tasks.max"))
+
+    if usage.kind() == "object" {
+        fields = putVal(fields, "recordsIn7d", usage.get("recordsIn7d"))
+        fields = putVal(fields, "recordsOut7d", usage.get("recordsOut7d"))
+        if usage.get("recordsIn7d").kind() == "number" && usage.get("recordsOut7d").kind() == "number" {
+            isIdle := usage.num("recordsIn7d") == 0 && usage.num("recordsOut7d") == 0
+            fields = fields.set("idle", jsonValue(isIdle ? "true" : "false"))
+        }
+    }
+
+    ro := connectorId != "" ? Json { connectorId } : Json {}
+    return makeInstance(
+        accountId,
+        "connector",
+        env + "/" + cluster + "/" + name,
+        name,
+        fields,
+        Json {
+            externalId: connectorId != "" ? connectorId : name,
+            parentResourceId: resourceId(accountId, "kafka-cluster", env + "/" + cluster),
+            resolvedOutputs: ro
+        }
+    )
+}
+
+export func mapComputePool(accountId: string, p: Json) Json {
+    id := p.text("id")
+    spec := p.get("spec")
+    statusObj := p.get("status")
+    meta := p.get("metadata")
+    env := spec.get("environment").text("id")
+    display := spec.text("display_name") != "" ? spec.text("display_name") : id
+
+    var fields = Json {}
+    fields = putStr(fields, "name", display)
+    if spec.get("max_cfu").present() && spec.get("max_cfu").kind() != "null" {
+        maxCfuStr := spec.get("max_cfu").kind() == "number" ? "" + spec.num("max_cfu") : spec.text("max_cfu")
+        fields = putStr(fields, "maxCfu", maxCfuStr)
+    }
+    fields = putVal(fields, "currentCfu", statusObj.get("current_cfu"))
+    fields = putStr(fields, "cloud", spec.text("cloud"))
+    fields = putStr(fields, "region", spec.text("region"))
+    fields = putStr(fields, "phase", statusObj.text("phase"))
+    if spec.get("default_pool").kind() == "boolean" {
+        fields = fields.set("defaultPool", spec.get("default_pool"))
+    }
+    fields = putStr(fields, "environmentId", env)
+    fields = putStr(fields, "poolId", id)
+    fields = putStr(fields, "createdAt", meta.text("created_at"))
+
+    var opts = Json {
+        externalId: id,
+        resolvedOutputs: Json { poolId: id }
+    }
+    parent := envParent(accountId, env)
+    if parent != "" { opts = opts.set("parentResourceId", jsonValue(parent)) }
+    if meta.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(meta.text("created_at"))) }
+    return makeInstance(accountId, "flink-compute-pool", env + "/" + id, display, fields, opts)
+}
+
+export func mapKsqlCluster(accountId: string, k: Json) Json {
+    id := k.text("id")
+    spec := k.get("spec")
+    statusObj := k.get("status")
+    meta := k.get("metadata")
+    env := spec.get("environment").text("id")
+    display := spec.text("display_name") != "" ? spec.text("display_name") : id
+
+    var fields = Json {}
+    fields = putStr(fields, "name", display)
+    fields = putVal(fields, "csu", spec.get("csu"))
+    fields = putStr(fields, "phase", statusObj.text("phase"))
+    if statusObj.get("is_paused").kind() == "boolean" {
+        fields = fields.set("paused", statusObj.get("is_paused"))
+    }
+    fields = putStr(fields, "kafkaClusterId", spec.get("kafka_cluster").text("id"))
+    fields = putStr(fields, "environmentId", env)
+    fields = putStr(fields, "endpoint", statusObj.text("http_endpoint"))
+    fields = putVal(fields, "storageGb", statusObj.get("storage"))
+    fields = putStr(fields, "topicPrefix", statusObj.text("topic_prefix"))
+    fields = putStr(fields, "ksqlId", id)
+    fields = putStr(fields, "createdAt", meta.text("created_at"))
+
+    var ro = Json { ksqlId: id }
+    if statusObj.text("http_endpoint") != "" {
+        ro = ro.set("endpoint", jsonValue(statusObj.text("http_endpoint")))
+    }
+    var opts = Json {
+        externalId: id,
+        resolvedOutputs: ro
+    }
+    parent := envParent(accountId, env)
+    if parent != "" { opts = opts.set("parentResourceId", jsonValue(parent)) }
+    if meta.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(meta.text("created_at"))) }
+    return makeInstance(accountId, "ksqldb-cluster", env + "/" + id, display, fields, opts)
+}
+
+export func mapSchemaRegistry(accountId: string, s: Json) Json {
+    id := s.text("id")
+    spec := s.get("spec")
+    statusObj := s.get("status")
+    meta := s.get("metadata")
+    env := spec.get("environment").text("id")
+    display := spec.text("display_name") != "" ? spec.text("display_name") : id
+
+    var fields = Json {}
+    fields = putStr(fields, "name", display)
+    fields = putStr(fields, "package", spec.text("package"))
+    fields = putStr(fields, "cloud", spec.text("cloud"))
+    fields = putStr(fields, "region", spec.text("region"))
+    fields = putStr(fields, "phase", statusObj.text("phase"))
+    fields = putStr(fields, "endpoint", spec.text("http_endpoint"))
+    fields = putStr(fields, "privateEndpoint", spec.text("private_http_endpoint"))
+    fields = putStr(fields, "environmentId", env)
+    fields = putStr(fields, "registryId", id)
+
+    var ro = Json { registryId: id }
+    if spec.text("http_endpoint") != "" {
+        ro = ro.set("endpoint", jsonValue(spec.text("http_endpoint")))
+    }
+    var opts = Json {
+        externalId: id,
+        resolvedOutputs: ro
+    }
+    parent := envParent(accountId, env)
+    if parent != "" { opts = opts.set("parentResourceId", jsonValue(parent)) }
+    if meta.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(meta.text("created_at"))) }
+    return makeInstance(accountId, "schema-registry", env + "/" + id, display, fields, opts)
+}
+
+export func mapServiceAccount(accountId: string, s: Json) Json {
+    id := s.text("id")
+    meta := s.get("metadata")
+    display := s.text("display_name") != "" ? s.text("display_name") : id
+    var fields = Json {}
+    fields = putStr(fields, "name", display)
+    fields = putStr(fields, "description", s.text("description"))
+    fields = putStr(fields, "serviceAccountId", id)
+    fields = putStr(fields, "createdAt", meta.text("created_at"))
+    var opts = Json {
+        resolvedOutputs: Json { serviceAccountId: id }
+    }
+    if meta.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(meta.text("created_at"))) }
+    return makeInstance(accountId, "service-account", id, display, fields, opts)
+}
+
+export func apiKeyScope(k: Json) Json {
+    r := k.get("spec").get("resource")
+    rId := r.text("id")
+    rKind := r.text("kind")
+    if rId == "" || rKind == "Cloud" {
+        return Json { scope: "Cloud", kind: "Cloud" }
+    }
+    return Json { scope: rId, kind: rKind }
+}
+
+export func mapApiKey(accountId: string, k: Json, ownerNames: Dict<string>) Json {
+    id := k.text("id")
+    spec := k.get("spec")
+    meta := k.get("metadata")
+    ownerObj := spec.get("owner")
+    ownerId := ownerObj.text("id")
+    ownerName := ownerNames.getOr(ownerId, "")
+    ownerDisplay := ownerName != "" ? ownerName + " (" + ownerId + ")" : ownerId
+    sc := apiKeyScope(k)
+    display := spec.text("display_name") != "" ? spec.text("display_name") : id
+
+    var fields = Json {}
+    fields = putStr(fields, "name", spec.text("display_name"))
+    fields = putStr(fields, "description", spec.text("description"))
+    fields = putStr(fields, "owner", ownerDisplay)
+    fields = putStr(fields, "ownerId", ownerId)
+    fields = putStr(fields, "ownerKind", ownerObj.text("kind"))
+    fields = putStr(fields, "scope", sc.text("scope"))
+    fields = putStr(fields, "scopeKind", sc.text("kind"))
+    fields = putStr(fields, "environmentId", spec.get("resource").text("environment"))
+    fields = putStr(fields, "keyId", id)
+    fields = putStr(fields, "createdAt", meta.text("created_at"))
+
+    var opts = Json {
+        resolvedOutputs: Json { keyId: id }
+    }
+    if meta.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(meta.text("created_at"))) }
+    return makeInstance(accountId, "api-key", id, display, fields, opts)
+}
+
+func stringArrayJoin(arr: Json) string {
+    var parts: string[] = []
+    if arr.kind() == "array" {
+        for item in arr.list() {
+            s := item.asText()
+            if s != "" { parts.push(s) }
+        }
+    }
+    return join(parts, ", ")
+}
+
+export func mapNetwork(accountId: string, n: Json) Json {
+    id := n.text("id")
+    spec := n.get("spec")
+    statusObj := n.get("status")
+    meta := n.get("metadata")
+    env := spec.get("environment").text("id")
+    display := spec.text("display_name") != "" ? spec.text("display_name") : id
+
+    var fields = Json {}
+    fields = putStr(fields, "name", display)
+    fields = putStr(fields, "cloud", spec.text("cloud"))
+    fields = putStr(fields, "region", spec.text("region"))
+    fields = putStr(fields, "connectionTypes", stringArrayJoin(spec.get("connection_types")))
+    fields = putStr(fields, "cidr", spec.text("cidr"))
+    fields = putStr(fields, "zones", stringArrayJoin(spec.get("zones")))
+    fields = putStr(fields, "phase", statusObj.text("phase"))
+    fields = putStr(fields, "dnsDomain", statusObj.text("dns_domain"))
+    fields = putStr(fields, "idleSince", statusObj.text("idle_since"))
+    fields = putStr(fields, "error", statusObj.text("error_message"))
+    fields = putStr(fields, "environmentId", env)
+    fields = putStr(fields, "networkId", id)
+
+    var ro = Json { networkId: id }
+    if statusObj.text("dns_domain") != "" {
+        ro = ro.set("dnsDomain", jsonValue(statusObj.text("dns_domain")))
+    }
+    var opts = Json {
+        externalId: id,
+        resolvedOutputs: ro
+    }
+    parent := envParent(accountId, env)
+    if parent != "" { opts = opts.set("parentResourceId", jsonValue(parent)) }
+    if meta.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(meta.text("created_at"))) }
+    return makeInstance(accountId, "network", env + "/" + id, display, fields, opts)
+}
+
+export func connectionKinds() string[] {
+    return [
+        "Peering",
+        "Transit Gateway Attachment",
+        "Private Link Access",
+        "Private Link Attachment"
+    ]
+}
+
+export func connectionSlugForKind(kind: string) string {
+    if kind == "Peering" { return "peering" }
+    if kind == "Transit Gateway Attachment" { return "tgwa" }
+    if kind == "Private Link Access" { return "pla" }
+    if kind == "Private Link Attachment" { return "platt" }
+    return ""
+}
+
+export func connectionKindForSlug(slug: string) string {
+    if slug == "peering" { return "Peering" }
+    if slug == "tgwa" { return "Transit Gateway Attachment" }
+    if slug == "pla" { return "Private Link Access" }
+    if slug == "platt" { return "Private Link Attachment" }
+    return ""
+}
+
+export func mapNetworkConnection(accountId: string, kind: string, c: Json) Json {
+    id := c.text("id")
+    spec := c.get("spec")
+    statusObj := c.get("status")
+    meta := c.get("metadata")
+    env := spec.get("environment").text("id")
+    cloudVal := spec.get("cloud")
+    cloud := cloudVal.kind() == "string" ? cloudVal.asText() : (cloudVal.kind() == "object" ? cloudVal.text("kind") : "")
+    region := spec.get("region").kind() == "string" ? spec.text("region") : ""
+    network := spec.get("network").text("id")
+    display := spec.text("display_name") != "" ? spec.text("display_name") : id
+
+    var fields = Json {}
+    fields = putStr(fields, "name", display)
+    fields = putStr(fields, "connectionKind", kind)
+    fields = putStr(fields, "cloud", cloud)
+    fields = putStr(fields, "region", region)
+    fields = putStr(fields, "networkId", network)
+    fields = putStr(fields, "phase", statusObj.text("phase"))
+    fields = putStr(fields, "error", statusObj.text("error_message"))
+    fields = putStr(fields, "environmentId", env)
+    fields = putStr(fields, "connectionId", id)
+
+    slug := connectionSlugForKind(kind)
+    var opts = Json {
+        externalId: id,
+        resolvedOutputs: Json { connectionId: id }
+    }
+    parent := envParent(accountId, env)
+    if parent != "" { opts = opts.set("parentResourceId", jsonValue(parent)) }
+    if meta.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(meta.text("created_at"))) }
+    return makeInstance(accountId, "network-connection", env + "/" + slug + "/" + id, display, fields, opts)
+}
+
+export func mapEncryptionKey(accountId: string, k: Json) Json {
+    id := k.text("id")
+    keyObj := k.get("key")
+    valObj := k.get("validation")
+    meta := k.get("metadata")
+    ref := keyObj.text("key_arn") != "" ? keyObj.text("key_arn") :
+        (keyObj.text("key_id") != "" ? keyObj.text("key_id") : keyObj.text("key_name"))
+    provider := k.text("provider") != "" ? k.text("provider") : keyObj.text("kind")
+    display := k.text("display_name") != "" ? k.text("display_name") : id
+
+    var fields = Json {}
+    fields = putStr(fields, "name", display)
+    fields = putStr(fields, "provider", provider)
+    fields = putStr(fields, "keyReference", ref)
+    fields = putStr(fields, "state", k.text("state"))
+    fields = putStr(fields, "validation", valObj.text("phase"))
+    fields = putStr(fields, "validationRegion", valObj.text("region"))
+    fields = putStr(fields, "keyId", id)
+    fields = putStr(fields, "createdAt", meta.text("created_at"))
+
+    var opts = Json {
+        resolvedOutputs: Json { keyId: id }
+    }
+    if meta.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(meta.text("created_at"))) }
+    return makeInstance(accountId, "encryption-key", id, display, fields, opts)
+}

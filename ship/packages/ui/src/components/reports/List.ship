@@ -1,0 +1,69 @@
+import { groupedReports } from "./catalog"
+import { jsonField, jsonSubArray } from "std/json"
+import { toUpper } from "std/str"
+import { ToolIcon } from "../ToolIcon"
+import { orgRequest } from "../organization"
+import { primary } from "../migration/Common"
+import { reportFolders, reportLocation } from "./model"
+
+func ReportGroup(group: string, open: (path: string, title: string) => void) {
+    path := jsonField(group,"path")
+    return (
+        <div class="mb-5 flex flex-col shrink-0" ariaLabel={path == "" ? "Top level" : path}>
+            {path != "" ? (
+                <span role="heading" class="mb-2 text-xs font-semibold tracking-wide text-on-surface-faint">{toUpper(path)}</span>
+            ) : null}
+            <div class="flex flex-col gap-2">
+                {jsonSubArray(group,"reports").map((r) => (
+                    <button class="flex flex-col items-start w-full rounded-xl border border-border bg-surface-raised shadow-card px-4 py-3 text-left hover:bg-surface-sunken"
+                        onClick={() => { open(reportLocation(jsonField(r,"id")),"Resource reports") }}>
+                        <span class="text-sm font-medium text-on-surface whitespace-normal">{jsonField(r,"name")}</span>
+                        {jsonField(r,"description") != "" ? (<span class="mt-0.5 text-xs text-on-surface-secondary whitespace-normal">{jsonField(r,"description")}</span>) : null}
+                        <span class="mt-1 text-xs text-on-surface-faint">{jsonField(r,"columns") + " columns · " + jsonField(r,"filters") + " filters"}</span>
+                    </button>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func ReportList(org: string, token: string, scope: string, open: (path: string, title: string) => void, create: () => void) {
+    var loaded = ""
+    var view = ""
+    if scope != loaded {
+        loaded = scope
+        view = ""
+        oid := org
+        tok := token
+        current := scope
+        spawn (() => {
+            reports := orgRequest(oid,tok,"GET","/resource-reports","")
+            if loaded != current { return }
+            if jsonField(reports,"error") != "" { view = reports; return }
+            folders := reportFolders(oid,tok)
+            data := groupedReports(reports,folders)
+            if loaded == current { view = data }
+        })()
+    }
+    groups := jsonSubArray(view,"groups")
+    failure := jsonField(view,"error")
+    return (
+        <div class="flex flex-col shrink-0">
+            <div class="flex items-center mb-4 gap-3">
+                <ToolIcon tool="resource-reports" fallback="table" classes="size-[18px] text-on-surface-secondary" />
+                <span role="heading" class="flex-1 text-lg font-semibold text-on-surface">Resource reports</span>
+                <button class={primary()} onClick={create}>New report</button>
+            </div>
+            <span class="mb-4 text-sm text-on-surface-faint whitespace-normal">Saved tables of your synced resources, with the columns you pick and what each resource costs.</span>
+            {failure != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{failure}</span>) : view == "" ? (
+                <span class="text-sm text-on-surface-faint">Loading reports…</span>
+            ) : groups.length == 0 ? (
+                <div class="rounded-xl border border-dashed border-border p-8 flex justify-center text-center text-sm text-on-surface-faint whitespace-normal">
+                    No resource reports yet. Create one to list resources across every account with their cost.
+                </div>
+            ) : (
+                <div class="flex flex-col">{groups.map((group) => (<ReportGroup group={group} open={open} />))}</div>
+            )}
+        </div>
+    )
+}

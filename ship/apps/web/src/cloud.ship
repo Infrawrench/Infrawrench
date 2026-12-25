@@ -1,0 +1,77 @@
+import { currentPath } from "std/router"
+import { browserSession, redirectBrowser } from "std/app"
+import { encodeUrlComponent, validExternalUrl } from "std/url"
+import { httpResponse } from "std/http"
+import { jsGlobal, jsSync, jsValue } from "std/js"
+import { jsonValue, readJson } from "std/json"
+import { sleep } from "std/time"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+
+export struct Reply {
+    data: Json
+    // Why there is no data, in the server's words when it gave any.
+    problem: string
+}
+
+// Whether an answer means "sign in first". Some actions want a fresh sign-in,
+// and say so with a code.
+func wantsSignIn(status: number, body: string) bool {
+    return status == 401 || (status == 403 && readJson(body).text("code") == "reauthentication_required")
+}
+
+func replyOf(status: number, body: string, failure: string) Reply {
+    if status >= 200 && status < 300 { return Reply { data: readJson(body), problem: "" } }
+    said := readJson(body)
+    reason := said.kind() == "object" && said.text("error") != "" ? said.text("error") : body
+    return Reply { data: jsonValue(null), problem: reason != "" ? reason : failure != "" ? failure : "HTTP " + status }
+}
+
+func signInAddress(returnTo: string) string { return "/api/auth/sign-in?return_to=" + encodeUrlComponent(returnTo) }
+
+// Leaves this page, so what called it never goes on.
+func leave(address: string) {
+    if !redirectBrowser(cloudBaseUrl() + address) { return }
+    for true { sleep(60000) }
+}
+
+export func openPage(address: string) { _left := redirectBrowser(cloudBaseUrl() + address) }
+
+export func openOrg(orgId: string) { openPage("/org/" + encodeUrlComponent(orgId)) }
+
+// Another site, in this tab.
+export func openSite(url: string) bool {
+    return validExternalUrl(url) && !jsSync(jsGlobal("location"), "assign", [jsValue(url)]).failed()
+}
+
+// Asks this page's own server. Someone who is not signed in goes to do that,
+// and comes back to this address.
+export func ask(method: string, path: string, body: Json) Reply {
+    answer := readJson(httpResponse(method, cloudBaseUrl() + path, browserSession(), method == "GET" ? "" : body.encode(), "{}", 60))
+    status := answer.num("status")
+    if wantsSignIn(status, answer.text("body")) { leave(signInAddress(currentPath())) }
+    return replyOf(status, answer.text("body"), answer.text("error"))
+}
+
+// These pages show at once, and send a visitor who has to sign in there.
+export func checkSignedIn() { _me := ask("GET", "/api/auth/me", Json {}) }
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_refusal_is_told_in_the_servers_words() {
+        assertEq(replyOf(200, "{\"id\":\"o\"}", "").data.text("id"), "o")
+        assertEq(replyOf(400, "{\"error\":\"Enter a name\"}", "").problem, "Enter a name")
+        assertEq(replyOf(502, "Bad gateway", "").problem, "Bad gateway")
+        assertEq(replyOf(0, "", "HTTP request failed").problem, "HTTP request failed")
+        assertEq(replyOf(500, "", "").problem, "HTTP 500")
+    }
+
+    [test]
+    func signing_in_comes_back_with_the_code_in_the_address() {
+        assertEq(signInAddress("/claim?code=AB-CD"), "/api/auth/sign-in?return_to=%2Fclaim%3Fcode%3DAB-CD")
+        assert(wantsSignIn(401, "") && wantsSignIn(403, "{\"code\":\"reauthentication_required\"}"))
+        assert(!wantsSignIn(403, "{\"error\":\"Forbidden\"}"))
+    }
+}

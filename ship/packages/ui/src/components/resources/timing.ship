@@ -1,0 +1,121 @@
+import { readJson } from "std/json"
+import { includes, map, slice } from "std/collections"
+import { finite, round, parseNumber } from "std/math"
+import { join, split } from "std/str"
+import { isoMillis, localTimeZone, wallMillis } from "std/time"
+import { dateText } from "std/intl"
+import { testPattern } from "std/regex"
+import { zoneChoices } from "../dates"
+import { money } from "../charts/values"
+import { textOr, invalid } from "../records"
+
+func dayLabels() string[] {
+    return ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]
+}
+
+func dayList(days: Json[]) string {
+    active := map(days,(d: Json) => d.asNum())
+    var labels: string[] = []
+    var start = 0
+    var end = 0
+    for i, label := range dayLabels() {
+        if !includes(active,i + 1) { continue }
+        if labels.length == 0 { start = i }
+        end = i
+        labels.push(label)
+    }
+    count := labels.length
+    if count == 7 { return "Every day" }
+    if count == 0 { return "No days" }
+    if count > 1 && count == end - start + 1 { return labels[0] + "–" + labels[count - 1] }
+    return join(labels,", ")
+}
+
+func timingOf(row: Json) Json {
+    return Json {
+        daysOfWeek: row.get("daysOfWeek"), stopTime: row.get("stopTime"),
+        startTime: row.get("startTime"), timezone: row.get("timezone")
+    }
+}
+
+export func sleepList(raw: string, resource: string, account: string, locale: string) string {
+    var rows: Json[] = []
+    for row in readJson(raw).rows("schedules") {
+        if resource != "" && resource != row.text("resourceId") { continue }
+        if account != "" && account != row.text("accountId") { continue }
+        timing := timingOf(row)
+        label := dayList(row.rows("daysOfWeek")) + " · off " + row.text("stopTime") + " → on " + row.text("startTime")
+        price := row.get("projectedMonthlySaving")
+        currency := row.text("currency")
+        saving := price.present() && currency != "" ? money(price.asNum(),currency,locale) : ""
+        status := row.text("lastRunStatus")
+        failed := status == "failed" ? "Last run failed: " + textOr(row.text("lastRunError"),"unknown error") : ""
+        action := row.text("nextTransitionAction")
+        nextAt := row.text("nextTransitionAt")
+        var next = "No transition scheduled"
+        if nextAt != "" && action != "" {
+            next = (action == "stop" ? "Next off at " : "Next on at ") + textOr(dateText(isoMillis(nextAt),"instant",locale,""),"Invalid Date")
+        }
+        rows.push(row.merge(Json { timing, label, saving, failed, skipped: status == "skipped_freeze", next }))
+    }
+    return Json { rows }.encode()
+}
+
+export func timingOptions(existing: string) string {
+    row := readJson(existing)
+    defaults := Json { daysOfWeek: [1,2,3,4,5], stopTime: "19:00", startTime: "08:00", timezone: textOr(localTimeZone(),"UTC") }
+    timing := row.present() ? timingOf(row) : defaults
+    return Json { timing, days: dayLabels(), zones: zoneChoices(timing.text("timezone")) }.encode()
+}
+
+func timingProblem(timing: Json) string {
+    days := timing.rows("daysOfWeek")
+    if days.length == 0 { return "Pick at least one day of the week." }
+    var seen: number[] = []
+    for day in days {
+        n := day.asNum()
+        if day.kind() != "number" || n % 1 != 0 || n < 1 || n > 7 {
+            return "Days of week must be ISO weekdays 1 (Mon) through 7 (Sun)."
+        }
+        if includes(seen,n) { return "Each day of the week can appear only once." }
+        seen.push(n)
+    }
+    clock := "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+    if !testPattern(clock,"",timing.text("stopTime")) { return "Off time must be 24-hour \"HH:MM\"." }
+    if !testPattern(clock,"",timing.text("startTime")) { return "On time must be 24-hour \"HH:MM\"." }
+    if timing.text("startTime") == timing.text("stopTime") { return "Off and on times must differ." }
+    if !finite(wallMillis(0,timing.text("timezone"))) { return "Unknown timezone." }
+    return ""
+}
+
+func minutes(time: string) number {
+    parts := split(time,":")
+    return parseNumber(parts[0]) * 60 + parseNumber(parts[1])
+}
+
+func offHours(timing: Json) number {
+    span := minutes(timing.text("startTime")) - minutes(timing.text("stopTime"))
+    // Overnight schedules remain off through unselected days until the
+    // next scheduled start. Only the on-window repeats on each selected day.
+    days := timing.rows("daysOfWeek").length
+    off := (span < 0 ? 7 * 1440 : 0) + days * span
+    return off / (7 * 1440) * 7 * 24
+}
+
+export func quoteTiming(raw: string, response: string, locale: string) string {
+    timing := readJson(raw)
+    problem := timingProblem(timing)
+    if problem != "" { return invalid(problem) }
+    preview := readJson(response)
+    price := preview.get("projectedMonthlySaving")
+    currency := preview.text("currency")
+    var summary = "Off ~" + round(offHours(timing)) + "h per week"
+    if price.present() && currency != "" { summary = summary + " · projected saving " + money(price.asNum(),currency,locale) + "/mo" }
+    var steps: string[] = []
+    for row in slice(preview.rows("nextTransitions"),0,3) {
+        at := row.text("at")
+        when := dateText(isoMillis(at),"weekday-time-24",locale,timing.text("timezone"))
+        steps.push((row.text("action") == "stop" ? "Off " : "On ") + textOr(when,at))
+    }
+    return Json { summary, noSpend: preview.present() && !price.present(), next: join(steps," · ") }.encode()
+}

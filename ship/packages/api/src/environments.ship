@@ -1,0 +1,527 @@
+import { SqlDb, sqlExec, sqlQuery, sqlQueryOne } from "std/sql"
+import { jsonValue } from "std/json"
+import { buildAad, encrypt, uuid } from "std/crypto"
+import { concat, dict, Dict, includes } from "std/collections"
+import { max, min, pow } from "std/math"
+import { isoFromMillis, sleep } from "std/time"
+import { eprintln } from "std/io"
+import { endsWith, join, len, split, startsWith, substring, toLower } from "std/str"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { currentMillis, currentUnixSec, isoAt, secondsOf } from "./auth"
+import { findRow } from "./found"
+import { withAccount } from "./provider_call"
+import { deleteAtProvider } from "./lease_pass"
+import { createHolding, keepHeld, storeValue } from "./secret_store"
+
+// Creating and tearing down an ephemeral environment.
+//
+// Every member has a row before the provider is asked for anything, and its
+// resource id is written the moment the provider gives one, so there is always
+// something to find and tear down. Nothing keeps running without a lease: when
+// one cannot be attached the resource is deleted again. A resource is only ever
+// deleted by an id the provider gave us, never because its name matches.
+
+const REPAIR_CLAIM_SEC = 600
+const STALLED_SEC = 1800
+const MAX_NAME = 63
+
+export func slug(value: string) string {
+    var out = ""
+    for piece in split(toLower(value), "") {
+        plain := (piece >= "a" && piece <= "z") || (piece >= "0" && piece <= "9")
+        if plain { out = out + piece } else if out != "" && !endsWith(out, "-") { out = out + "-" }
+    }
+    out = substring(out, 0, 24)
+    return endsWith(out, "-") ? substring(out, 0, len(out) - 1) : out
+}
+
+func prefixed(name: string, prefix: string) string {
+    if prefix == "" { return name }
+    if name == "" { return prefix }
+    room := MAX_NAME - len(prefix) - 1
+    tail := len(name) > room ? substring(name, len(name) - room, len(name)) : name
+    return prefix + "-" + (startsWith(tail, "-") ? substring(tail, 1, len(tail)) : tail)
+}
+
+// The name a member should end up with.
+export func expectedName(member: Json, parameters: Json, prefix: string) string {
+    key := member.text("nameFieldKey")
+    if key == "" { return member.text("sourceName") }
+    value := member.get("fields").get(key)
+    raw := value.text("kind") == "parameter" ? parameters.text(value.text("parameter")) : (value.text("kind") == "literal" ? value.text("value") : "")
+    return raw == "" ? member.text("sourceName") : prefixed(raw, prefix)
+}
+
+struct Fields {
+    values: Json
+    problem: string
+}
+
+func fieldsFor(member: Json, parameters: Json, created: Dict<Json>, prefix: string) Fields {
+    var out = Json {}
+    fields := member.get("fields")
+    for key in fields.keys() {
+        value := fields.get(key)
+        kind := value.text("kind")
+        if kind == "literal" {
+            out = out.set(key, jsonValue(value.text("value")))
+        } else if kind == "parameter" {
+            given := parameters.text(value.text("parameter"))
+            if given == "" { return Fields { values: out, problem: "Parameter \"" + value.text("parameter") + "\" has no value." } }
+            out = out.set(key, jsonValue(given))
+        } else {
+            other := value.text("member")
+            if !created.has(other) { return Fields { values: out, problem: "\"" + other + "\" has not been created yet." } }
+            source := created.getOr(other, Json {})
+            if kind == "member-id" {
+                out = out.set(key, source.get("externalId"))
+            } else {
+                output := source.get("outputs").get(value.text("outputKey"))
+                if !output.exists() { return Fields { values: out, problem: "\"" + other + "\" did not produce an output named \"" + value.text("outputKey") + "\"." } }
+                out = out.set(key, output)
+            }
+        }
+    }
+    name := member.text("nameFieldKey")
+    if name != "" && out.get(name).exists() { out = out.set(name, jsonValue(prefixed(out.text(name), prefix))) }
+    return Fields { values: out, problem: "" }
+}
+
+// Run a statement, trying a few times. Returns what went wrong, or nothing.
+func write(db: SqlDb, sql: string, args: Json[]) string {
+    var problem = ""
+    var tries = 0
+    for tries < 3 {
+        problem = match sqlExec(db, sql, args) { ok(_) => "", err(e) => e.message }
+        if problem == "" { return "" }
+        tries = tries + 1
+        if tries < 3 { sleep(150) }
+    }
+    return problem
+}
+
+func now(services: ApiServices) Json { return jsonValue(isoFromMillis(currentMillis(services))) }
+
+func markMember(services: ApiServices, instanceId: string, key: string, status: string, problem: string) string {
+    return write(services.db, "UPDATE environment_instance_members SET status = $1, error = $2, updated_at = $3 WHERE instance_id = $4 AND member_key = $5", [jsonValue(status), problem != "" ? jsonValue(problem) : jsonValue(null), now(services), jsonValue(instanceId), jsonValue(key)])
+}
+
+func markInstance(services: ApiServices, instanceId: string, status: string, problem: string, done: bool) string {
+    return write(services.db, "UPDATE environment_instances SET status = $1, error = $2, completed_at = $3, updated_at = $4 WHERE id = $5", [jsonValue(status), problem != "" ? jsonValue(problem) : jsonValue(null), done ? now(services) : jsonValue(null), now(services), jsonValue(instanceId)])
+}
+
+// Save what a provider just created, and any secret it only shows once.
+// Never synced yet, so a list that does not show it at first is no sign that it
+// is gone. One that comes back from the dead is another resource to whatever
+// was granted the old one.
+export func saveCreated(services: ApiServices, orgId: string, accountId: string, pluginId: string, typeId: string, resource: Json) string {
+    outputs := resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : (resource.get("outputs").kind() == "object" ? resource.get("outputs") : Json {})
+    fields := resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+    problem := write(
+        services.db,
+        "INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, external_id, display_name, fields_json, outputs_json, parent_resource_id, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (id) DO UPDATE SET external_id = excluded.external_id, display_name = excluded.display_name, fields_json = excluded.fields_json, outputs_json = excluded.outputs_json, parent_resource_id = excluded.parent_resource_id, incarnation = CASE WHEN resources.deleted_at IS NULL THEN resources.incarnation ELSE resources.incarnation + 1 END, deleted_at = NULL, updated_at = excluded.updated_at",
+        [
+            resource.get("id"), jsonValue(orgId), jsonValue(accountId), jsonValue(pluginId), jsonValue(typeId),
+            resource.text("externalId") != "" ? resource.get("externalId") : jsonValue(null),
+            jsonValue(resource.text("displayName") != "" ? resource.text("displayName") : resource.text("id")),
+            jsonValue(fields.encode()), jsonValue(outputs.encode()),
+            resource.text("parentResourceId") != "" ? resource.get("parentResourceId") : jsonValue(null),
+            now(services)
+        ]
+    )
+    if problem != "" { return problem }
+    for state in resource.rows("secretStates") {
+        resolution := state.get("resolution")
+        if resolution.text("kind") != "plaintext" { continue }
+        kept := storeValue(services, resource.text("id"), state.text("fieldKey"), resolution.text("value"))
+        if kept != "" { return kept }
+    }
+    return ""
+}
+
+func attachLease(services: ApiServices, instance: Json, member: Json, resourceId: string, expires: number) string {
+    orgId := jsonValue(instance.text("organizationId"))
+    found := findRow(services.db, "SELECT id FROM resource_leases WHERE organization_id = $1 AND resource_id = $2 AND status = 'active'", [orgId, jsonValue(resourceId)])
+    if found.problem != "" { return found.problem }
+    existing := found.row.text("id")
+    leaseId := existing != "" ? existing : uuid()
+    if existing == "" {
+        problem := write(
+            services.db,
+            "INSERT INTO resource_leases (id, organization_id, account_id, resource_id, plugin_id, resource_type_id, display_name, expires_at, auto_delete, note, status, next_check_at, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'active', NULL, $12, $11, $11)",
+            [
+                jsonValue(leaseId), orgId, member.get("accountId"), jsonValue(resourceId), member.get("pluginId"), member.get("resourceTypeId"),
+                member.get("displayName"), jsonValue(isoAt(expires)), jsonValue(true), jsonValue("Ephemeral environment \"" + instance.text("name") + "\""), now(services),
+                instance.text("createdByUserId") != "" ? instance.get("createdByUserId") : jsonValue(null)
+            ]
+        )
+        if problem != "" { return problem }
+    }
+    return write(services.db, "UPDATE environment_instance_members SET lease_id = $1, updated_at = $2 WHERE instance_id = $3 AND member_key = $4", [jsonValue(leaseId), now(services), instance.get("id"), member.get("memberKey")])
+}
+
+// Create one member. Gives back what later members can refer to.
+func createMember(services: ApiServices, instance: Json, row: Json, member: Json, needed: string[], created: Dict<Json>, expires: number) ClientReply {
+    orgId := instance.text("organizationId")
+    accountId := row.text("accountId")
+    typeId := row.text("resourceTypeId")
+    fields := fieldsFor(member, instance.get("parameters"), created, instance.text("namePrefix"))
+    if fields.problem != "" { return ClientReply.Err(fields.problem, 400) }
+    return withAccount(services, orgId, accountId, (plugin: Plugin, client: PluginClient) => {
+        if client.createResource == null { return ClientReply.Err(plugin.manifest.text("displayName") + " cannot create " + typeId, 400) }
+        reply := createHolding(client, typeId, accountId, fields.values, jsonValue(null))
+        if !replyOk(reply) { return reply }
+        answer := replyJson(reply)
+        resource := answer.get("resource").kind() == "object" ? answer.get("resource") : answer
+        id := resource.text("id")
+        if id == "" { return ClientReply.Err("The provider did not say what it created", 502) }
+        name := resource.text("displayName") != "" ? resource.text("displayName") : row.text("displayName")
+
+        // First of all, so that it can be found whatever happens next.
+        var problem = write(
+            services.db,
+            "UPDATE environment_instance_members SET status = 'created', resource_id = $1, external_id = $2, display_name = $3, updated_at = $4 WHERE instance_id = $5 AND member_key = $6",
+            [jsonValue(id), resource.text("externalId") != "" ? resource.get("externalId") : jsonValue(null), jsonValue(name), now(services), instance.get("id"), row.get("memberKey")]
+        )
+        if problem == "" { problem = saveCreated(services, orgId, accountId, row.text("pluginId"), typeId, resource) }
+        unkept := keepHeld(client)
+        if problem == "" { problem = unkept }
+        if problem == "" { problem = attachLease(services, instance, row.set("displayName", jsonValue(name)), id, expires) }
+        if problem != "" {
+            undo := deleteAtProvider(services, orgId, accountId, typeId, id)
+            if undo == "" {
+                _cleared := write(services.db, "UPDATE environment_instance_members SET resource_id = NULL, external_id = NULL, lease_id = NULL WHERE instance_id = $1 AND member_key = $2", [instance.get("id"), row.get("memberKey")])
+                return ClientReply.Err(problem + " (the resource was rolled back)", 500)
+            }
+            // It exists and nothing will expire it. Every place that might
+            // still be readable gets its id.
+            eprintln("[environments] UNRECORDED RESOURCE: org " + orgId + " instance " + instance.text("id") + " member " + row.text("memberKey") + " holds " + typeId + " " + id + " in account " + accountId)
+            _kept := write(services.db, "UPDATE environment_instance_members SET resource_id = $1 WHERE instance_id = $2 AND member_key = $3", [jsonValue(id), instance.get("id"), row.get("memberKey")])
+            return ClientReply.Err(problem + ". Its resource " + id + " has no expiry and could not be rolled back (" + undo + "), so tear this environment down", 500)
+        }
+
+        var outputs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+        for key in needed {
+            if outputs.get(key).exists() { continue }
+            if client.resolveOutput == null { return ClientReply.Err("The provider cannot give the output \"" + key + "\"", 400) }
+            resolve := client.resolveOutput
+            output := resolve(typeId, id, key, accountId)
+            if !replyOk(output) { return output }
+            outputs = outputs.set(key, replyJson(output))
+        }
+        return ClientReply.Ok(Json { externalId: resource.text("externalId") != "" ? resource.text("externalId") : id, outputs })
+    })
+}
+
+// `members` are the template's, in the order to create them. The instance and
+// all its rows must already be saved.
+export func createEnvironment(services: ApiServices, orgId: string, instance: Json, members: Json[], expires: number) void {
+    created := dict<Json>()
+    var problem = ""
+    for member in members {
+        key := member.text("key")
+        var row = Json {}
+        for candidate in instance.rows("members") { if candidate.text("memberKey") == key { row = candidate } }
+        var needed: string[] = []
+        for other in members {
+            fields := other.get("fields")
+            for name in fields.keys() {
+                value := fields.get(name)
+                if value.text("kind") == "output" && value.text("member") == key && !includes(needed, value.text("outputKey")) { needed.push(value.text("outputKey")) }
+            }
+        }
+        match createMember(services, instance.set("organizationId", jsonValue(orgId)), row, member, needed, created, expires) {
+            ClientReply.Ok(value) => { created.put(key, value) },
+            ClientReply.Err(message, _) => {
+                problem = (member.text("sourceName") != "" ? member.text("sourceName") : key) + ": " + message
+                lost := markMember(services, instance.text("id"), key, "failed", message)
+                if lost != "" { eprintln("[environments] could not record that " + key + " failed: " + lost) }
+            },
+            _ => {},
+        }
+        if problem != "" { break }
+    }
+    // Something may be left of a failed run, so it stays open to be torn down.
+    status := problem == "" ? "active" : (created.keys().length > 0 ? "partial" : "failed")
+    lost := markInstance(services, instance.text("id"), status, problem, status == "failed")
+    if lost != "" { eprintln("[environments] could not record that " + instance.text("id") + " is " + status + " (" + problem + "): " + lost) }
+}
+
+// A member that may have reached the provider without its id being saved. A
+// resource with the expected name is reported and left alone.
+func lookFor(services: ApiServices, orgId: string, member: Json) string {
+    reply := withAccount(services, orgId, member.text("accountId"), (_plugin: Plugin, client: PluginClient) => client.listResources(member.text("resourceTypeId"), member.text("accountId")))
+    if !replyOk(reply) || replyJson(reply).kind() != "array" { return replyError(reply) != "" ? replyError(reply) : "The provider could not list its resources" }
+    listed := replyJson(reply)
+    var found: string[] = []
+    for resource in listed.list() {
+        if resource.text("displayName") == member.text("displayName") { found.push(resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")) }
+    }
+    if found.length == 0 { return "" }
+    named := " (" + join(found, ", ") + ")"
+    said := found.length > 1 ? "" + found.length + " resources carry the name this member would have had" + named : "a resource carries the name this member would have had" + named + ", but nothing proves this environment created it"
+    return said + ". It has been left running. Delete it yourself if it is not wanted, then tear this environment down again to close it out"
+}
+
+export func tearDownEnvironment(services: ApiServices, orgId: string, instance: Json) void {
+    instanceId := instance.text("id")
+    _busy := markInstance(services, instanceId, "tearing-down", "", false)
+    members := instance.rows("members")
+    var attempted = -1
+    for member in members { if member.text("status") != "pending" { attempted = max(attempted, member.num("position")) } }
+    var problems: string[] = []
+    // What was made last goes first, because it may depend on the others.
+    var i = members.length - 1
+    for i >= 0 {
+        member := members[i]
+        i = i - 1
+        if member.text("status") == "deleted" { continue }
+        resourceId := member.text("resourceId")
+        var problem = ""
+        if resourceId != "" {
+            stored := match sqlQueryOne(services.db, "SELECT deleted_at FROM resources WHERE id = $1 AND organization_id = $2", [jsonValue(resourceId), jsonValue(orgId)]) {
+                ok(row) => row,
+                err(_) => Json {},
+            }
+            gone := stored.present() && stored.get("deleted_at").present()
+            if !gone { problem = deleteAtProvider(services, orgId, member.text("accountId"), member.text("resourceTypeId"), resourceId) }
+        } else if member.num("position") <= attempted + 1 {
+            problem = lookFor(services, orgId, member)
+        }
+        if problem != "" { problems.push(member.text("displayName") + ": " + problem) }
+        lost := markMember(services, instanceId, member.text("memberKey"), problem == "" ? "deleted" : "failed", problem)
+        if lost != "" { problems.push(member.text("displayName") + ": " + lost) }
+        // A failed delete keeps its lease, which goes on trying.
+        if problem == "" && resourceId != "" {
+            _done := sqlExec(services.db, "UPDATE resource_leases SET status = 'canceled', next_check_at = NULL, completed_at = $1, updated_at = $1 WHERE organization_id = $2 AND resource_id = $3 AND status = 'active'", [now(services), jsonValue(orgId), jsonValue(resourceId)])
+        }
+    }
+    status := problems.length == 0 ? "deleted" : "partial"
+    lost := markInstance(services, instanceId, status, join(problems, "; "), problems.length == 0)
+    if lost != "" { eprintln("[environments] could not record that " + instanceId + " is " + status + ": " + lost) }
+}
+
+func rowsOf(db: SqlDb, sql: string, args: Json[]) Json[] {
+    return match sqlQuery(db, sql, args) {
+        ok(rows) => rows,
+        err(e) => {
+            eprintln("[environments] " + e.message)
+            var none: Json[] = []
+            return none
+        },
+    }
+}
+
+// Close what its leases have already deleted, show runs that died half way, and
+// give a lease to anything that is running without one.
+export func tidyEnvironments(services: ApiServices, onlyOrg: string) void {
+    at := currentUnixSec(services)
+    scope := onlyOrg != "" ? " AND organization_id = $2" : ""
+    var cutoff: Json[] = [jsonValue(isoAt(at - STALLED_SEC))]
+    var due: Json[] = [jsonValue(isoAt(at))]
+    if onlyOrg != "" {
+        cutoff.push(jsonValue(onlyOrg))
+        due.push(jsonValue(onlyOrg))
+    }
+    _stalled := write(services.db, "UPDATE environment_instances SET status = 'partial', error = 'This run stopped before it finished. Tear the environment down to check any resources it created against the provider.', updated_at = $" + (cutoff.length + 1) + " WHERE status IN ('creating', 'tearing-down') AND updated_at <= $1" + scope, concat(cutoff, [now(services)]))
+
+    for instance in rowsOf(services.db, "SELECT id FROM environment_instances WHERE status <> 'deleted' AND expires_at <= $1" + scope + " LIMIT 50", due) {
+        var open = 0
+        for member in rowsOf(services.db, "SELECT m.member_key, m.status, r.deleted_at FROM environment_instance_members m LEFT JOIN resources r ON r.id = m.resource_id WHERE m.instance_id = $1", [instance.get("id")]) {
+            if member.text("status") == "deleted" { continue }
+            // Only a row that says so means it is gone. A missing one does not.
+            if member.get("deleted_at").present() {
+                _m := markMember(services, instance.text("id"), member.text("member_key"), "deleted", "")
+            } else { open = open + 1 }
+        }
+        if open == 0 { _c := markInstance(services, instance.text("id"), "deleted", "", true) }
+    }
+
+    bare := rowsOf(
+        services.db,
+        "SELECT m.*, i.name AS instance_name, i.expires_at AS instance_expires_at, i.created_by_user_id FROM environment_instance_members m JOIN environment_instances i ON i.id = m.instance_id WHERE m.resource_id IS NOT NULL AND m.lease_id IS NULL AND m.status IN ('created', 'failed') AND i.status NOT IN ('deleted', 'creating') AND (m.next_repair_at IS NULL OR m.next_repair_at <= $1)" + (onlyOrg != "" ? " AND m.organization_id = $2" : "") + " LIMIT 10",
+        due
+    )
+    for row in bare {
+        claimed := match sqlExec(services.db, "UPDATE environment_instance_members SET next_repair_at = $1 WHERE id = $2 AND (next_repair_at IS NULL OR next_repair_at <= $3)", [jsonValue(isoAt(at + REPAIR_CLAIM_SEC)), row.get("id"), jsonValue(isoAt(at))]) {
+            ok(info) => info.num("rowCount") > 0,
+            err(_) => false,
+        }
+        if !claimed { continue }
+        instance := Json { id: row.text("instance_id"), organizationId: row.text("organization_id"), name: row.text("instance_name"), createdByUserId: row.get("created_by_user_id") }
+        member := Json { memberKey: row.text("member_key"), accountId: row.text("account_id"), pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"), displayName: row.text("display_name") }
+        problem := attachLease(services, instance, member, row.text("resource_id"), max(secondsOf(row, "instance_expires_at"), at + 300))
+        if problem != "" {
+            eprintln("[environments] " + row.text("resource_id") + " has no expiry: " + problem)
+            tries := row.num("repair_attempts")
+            // One minute, doubling up to an hour.
+            wait := min(60 * pow(2, min(max(tries, 0), 6)), 3600)
+            _f := write(
+                services.db,
+                "UPDATE environment_instance_members SET repair_attempts = $1, repair_error = $2, next_repair_at = $3, updated_at = $4 WHERE id = $5",
+                [jsonValue(tries + 1), jsonValue(problem), jsonValue(isoAt(at + wait)), now(services), row.get("id")]
+            )
+        } else {
+            _c := write(services.db, "UPDATE environment_instance_members SET repair_error = NULL WHERE id = $1", [row.get("id")])
+        }
+    }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { HostServices, emptyClient } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { runLeases } from "./lease_pass"
+    import { getDomainRecord, upsertDomainRecord } from "./store"
+
+    const START = 1767654000
+
+    // A cloud that remembers what it has. `refuse` holds what it will not do.
+    struct Cloud {
+        services: ApiServices
+        exists: Dict<bool>
+        refuse: Dict<bool>
+        log: string[]
+    }
+
+    func cloud() Cloud {
+        db := openSql(":memory:", Json {})
+        key := generateKey()
+        exists := dict<bool>()
+        refuse := dict<bool>()
+        var log: string[] = []
+        base := emptyClient()
+        client := PluginClient {
+            listResources: (_t: string, _a: string) => {
+                var found: Json[] = []
+                for id in exists.keys() { found.push(Json { id, displayName: id }) }
+                return ClientReply.Ok(jsonValue(found))
+            },
+            getResource: base.getResource,
+            renderDetail: base.renderDetail,
+            createResource: (_t: string, _a: string, fields: Json, _p: Json) => {
+                name := fields.text("name")
+                if refuse.has("create " + name) { return ClientReply.Err("Quota reached", 400) }
+                exists.put(name, true)
+                log.push("create " + name + " " + fields.text("network"))
+                return ClientReply.Ok(Json { resource: Json { id: name, externalId: "x-" + name, displayName: name, fields, secretStates: [Json { fieldKey: "password", resolution: Json { kind: "plaintext", value: "s3cret" } }] } })
+            },
+            deleteResource: (_t: string, id: string, _a: string) => {
+                if refuse.has("delete " + id) { return ClientReply.Err("In use", 409) }
+                if !exists.has(id) { return ClientReply.Err("Not found", 404) }
+                exists.remove(id)
+                log.push("delete " + id)
+                return ClientReply.Void
+            },
+            resolveOutput: (_t: string, id: string, output: string, _a: string) => ClientReply.Ok(jsonValue(id + "/" + output))
+        }
+        plugins := dict<Plugin>()
+        plugins.put("cloud", Plugin { manifest: Json { id: "cloud", displayName: "Cloud" }, resourceTypes: [], createClient: (_c: Json, _h: HostServices) => client })
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => START }
+        assert(initCoreSchema(db))
+        sealed := match encrypt("{\"key\":\"k\"}", key, buildAad("account", "acc", "credentials")) { ok(v) => v.ciphertext + "', '" + v.iv, err(_) => "', '", }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('acc', 'o', 'cloud', 'Cloud', '" + sealed + "')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        return Cloud { services, exists, refuse, log }
+    }
+
+    func start(cloud: Cloud, id: string) Json {
+        network := Json { key: "net", pluginId: "cloud", resourceTypeId: "network", accountId: "acc", sourceName: "net", nameFieldKey: "name", fields: Json { name: Json { kind: "literal", value: "net" } } }
+        server := Json {
+            key: "vm", pluginId: "cloud", resourceTypeId: "vm", accountId: "acc", sourceName: "vm", nameFieldKey: "name",
+            fields: Json { name: Json { kind: "literal", value: "vm" }, network: Json { kind: "output", member: "net", outputKey: "id" } }
+        }
+        var rows: Json[] = []
+        for member in [network, server] {
+            rows.push(Json { id: id + member.text("key"), memberKey: member.text("key"), pluginId: "cloud", resourceTypeId: member.text("resourceTypeId"), accountId: "acc", displayName: expectedName(member, Json {}, id), status: "pending", repairAttempts: 0, position: rows.length })
+        }
+        saved := upsertDomainRecord(cloud.services.db, "environment_instances", "o", id, Json { templateName: "T", name: id, namePrefix: id, parameters: Json {}, status: "creating", expiresAt: isoAt(START + 7200), members: rows }, START)
+        assertEq(saved.text("id"), id)
+        createEnvironment(cloud.services, "o", saved, [network, server], START + 7200)
+        return again(cloud, id)
+    }
+
+    func again(cloud: Cloud, id: string) Json { return getDomainRecord(cloud.services.db, "environment_instances", "o", id) }
+
+    func count(cloud: Cloud, sql: string) number {
+        return match sqlQueryOne(cloud.services.db, "SELECT COUNT(*) AS n FROM " + sql, []) { ok(row) => row.num("n"), err(e) => { eprintln(e.message) return -1 }, }
+    }
+
+    [test]
+    func an_environment_exists_at_the_provider_and_is_gone_after_teardown() {
+        made := cloud()
+        defer sqlClose(made.services.db)
+        env := start(made, "one")
+        assertEq(env.text("status"), "active")
+        assertEq(join(made.log, "; "), "create one-net ; create one-vm one-net/id")
+        assertEq(count(made, "resource_leases WHERE status = 'active'"), 2)
+        assertEq(count(made, "secret_field_states"), 2)
+
+        // The provider will not delete one of them, so it keeps its lease.
+        made.refuse.put("delete one-net", true)
+        tearDownEnvironment(made.services, "o", env)
+        stuck := again(made, "one")
+        assertEq(stuck.text("status"), "partial")
+        assertEq(stuck.text("error"), "one-net: In use")
+        assert(made.exists.has("one-net") && !made.exists.has("one-vm"))
+        assertEq(count(made, "resource_leases WHERE status = 'active'"), 1)
+        made.refuse.remove("delete one-net")
+        tearDownEnvironment(made.services, "o", stuck)
+        assertEq(again(made, "one").text("status"), "deleted")
+        assertEq(made.exists.keys().length, 0)
+    }
+
+    [test]
+    func a_failed_run_says_what_it_left_behind() {
+        made := cloud()
+        defer sqlClose(made.services.db)
+        made.refuse.put("create two-vm", true)
+        env := start(made, "two")
+        assertEq(env.text("status"), "partial")
+        assertEq(env.text("error"), "vm: Quota reached")
+        assertEq(count(made, "resource_leases WHERE status = 'active'"), 1)
+        // Something with the same name that this did not make is not touched.
+        made.exists.put("two-vm", true)
+        tearDownEnvironment(made.services, "o", env)
+        assertEq(again(made, "two").text("status"), "partial")
+        assert(made.exists.has("two-vm") && !made.exists.has("two-net"))
+    }
+
+    [test]
+    func a_lease_warns_twice_and_waits_for_a_freeze_before_it_deletes() {
+        made := cloud()
+        defer sqlClose(made.services.db)
+        _env := start(made, "three")
+        at := (seconds: number) => {
+            made.services.nowSec = () => START + seconds
+            runLeases(made.services)
+        }
+        at(1)
+        assertEq(count(made, "resource_leases WHERE first_warning_at IS NOT NULL AND final_warning_at IS NULL"), 2)
+        // Late: the last warning is only now sent, so nothing goes yet.
+        at(7300)
+        assertEq(count(made, "resource_leases WHERE final_warning_at IS NOT NULL"), 2)
+        assertEq(made.exists.keys().length, 2)
+        _frozen := upsertDomainRecord(made.services.db, "change_freezes", "o", "f", Json { name: "Holidays", active: true, startsAt: isoAt(START), endsAt: jsonValue(null) }, START)
+        at(7400)
+        assertEq(made.exists.keys().length, 2)
+        assertEq(count(made, "resource_leases WHERE last_error LIKE 'Deferred%'"), 2)
+        _over := sqlExec(made.services.db, "UPDATE change_freezes SET active = FALSE", [])
+        made.refuse.put("delete three-vm", true)
+        at(8100)
+        assert(!made.exists.has("three-net") && made.exists.has("three-vm"))
+        assertEq(count(made, "resource_leases WHERE status = 'active' AND last_error = 'In use'"), 1)
+        made.refuse.remove("delete three-vm")
+        at(8800)
+        assertEq(made.exists.keys().length, 0)
+        assertEq(count(made, "resource_leases WHERE status = 'deleted'"), 2)
+        assertEq(count(made, "audit_logs WHERE action = 'resource_lease.auto_delete'"), 2)
+        tidyEnvironments(made.services, "")
+        assertEq(again(made, "three").text("status"), "deleted")
+    }
+}

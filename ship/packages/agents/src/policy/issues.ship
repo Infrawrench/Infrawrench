@@ -1,0 +1,105 @@
+import { Dict, includes } from "std/collections"
+import { trim } from "std/str"
+
+export func problem(issues: Dict<Json[]>, text: string) {
+    issues.append("error",Json { level: "error", text })
+}
+
+export func warning(issues: Dict<Json[]>, text: string) {
+    issues.append("warning",Json { level: "warning", text })
+}
+
+export func invalidType(issues: Dict<Json[]>, path: string) {
+    problem(issues,path + " has the wrong type.")
+}
+
+export func checkKeys(issues: Dict<Json[]>, value: Json, path: string, names: string[]) {
+    for key in value.keys() {
+        if includes(names,key) { continue }
+        full := path == "" ? key : path + "." + key
+        problem(issues,"T3 Code does not know \"" + key + "\" at " + full + " and would refuse to start.")
+    }
+}
+
+export func withOption(issues: Dict<Json[]>, output: Json, source: Json, path: string, key: string, kind: string) Json {
+    value := source.get(key)
+    if !value.exists() { return output }
+    full := path == "" ? key : path + "." + key
+    if value.kind() != kind {
+        invalidType(issues,full)
+        return output
+    }
+    if kind == "string" && trim(value.asText()) == "" { problem(issues,full + " cannot be empty.") }
+    return output.set(key,value)
+}
+
+[cfg(test)]
+mod tests {
+    import { dict } from "std/collections"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func records_problems_warnings_and_invalid_types() {
+        issues := dict<Json[]>()
+        problem(issues, "Broken field.")
+        warning(issues, "Careful.")
+        invalidType(issues, "limits.connect")
+        errors := issues.getOr("error", [])
+        warnings := issues.getOr("warning", [])
+        assertEq(errors.length, 2)
+        assertEq(errors[0].text("level"), "error")
+        assertEq(errors[0].text("text"), "Broken field.")
+        assertEq(errors[1].text("text"), "limits.connect has the wrong type.")
+        assertEq(warnings.length, 1)
+        assertEq(warnings[0].text("level"), "warning")
+        assertEq(warnings[0].text("text"), "Careful.")
+    }
+
+    [test]
+    func check_keys_reports_unknown_keys_at_root_and_nested_paths() {
+        rootIssues := dict<Json[]>()
+        checkKeys(rootIssues, Json { organization: "Farm", extra: 1 }, "", ["organization"])
+        rootErrors := rootIssues.getOr("error", [])
+        assertEq(rootErrors.length, 1)
+        assertEq(rootErrors[0].text("text"), "T3 Code does not know \"extra\" at extra and would refuse to start.")
+
+        nestedIssues := dict<Json[]>()
+        checkKeys(nestedIssues, Json { mode: "off", bad: true }, "limits.updates", ["mode"])
+        nestedErrors := nestedIssues.getOr("error", [])
+        assertEq(nestedErrors.length, 1)
+        assertEq(nestedErrors[0].text("text"), "T3 Code does not know \"bad\" at limits.updates.bad and would refuse to start.")
+
+        cleanIssues := dict<Json[]>()
+        checkKeys(cleanIssues, Json { organization: "Farm" }, "", ["organization", "supportUrl"])
+        assert(!cleanIssues.has("error"))
+    }
+
+    [test]
+    func with_option_validates_presence_kind_and_non_empty_strings() {
+        issues := dict<Json[]>()
+        missing := withOption(issues, Json {}, Json {}, "", "supportUrl", "string")
+        assertEq(missing.keys().length, 0)
+        assert(!issues.has("error"))
+
+        wrongKind := withOption(issues, Json {}, Json { supportUrl: 42 }, "", "supportUrl", "string")
+        assertEq(wrongKind.keys().length, 0)
+        assertEq(issues.getOr("error", [])[0].text("text"), "supportUrl has the wrong type.")
+
+        blankIssues := dict<Json[]>()
+        blank := withOption(blankIssues, Json {}, Json { supportUrl: "   " }, "", "supportUrl", "string")
+        assertEq(blank.text("supportUrl"), "   ")
+        assertEq(blankIssues.getOr("error", [])[0].text("text"), "supportUrl cannot be empty.")
+
+        okIssues := dict<Json[]>()
+        withStr := withOption(okIssues, Json {}, Json { supportUrl: "https://help.test" }, "", "supportUrl", "string")
+        withBool := withOption(okIssues, withStr, Json { connect: false }, "limits", "connect", "boolean")
+        assertEq(withBool.text("supportUrl"), "https://help.test")
+        assert(!withBool.flag("connect"))
+        assert(!okIssues.has("error"))
+
+        nestedIssues := dict<Json[]>()
+        ignored := withOption(nestedIssues, Json {}, Json { connect: "yes" }, "limits", "connect", "boolean")
+        assertEq(ignored.keys().length, 0)
+        assertEq(nestedIssues.getOr("error", [])[0].text("text"), "limits.connect has the wrong type.")
+    }
+}

@@ -1,0 +1,420 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { trim, split, toLower, toUpper, contains } from "std/str"
+import { sleep } from "std/time"
+import { testPattern } from "std/regex"
+import { sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { credsFor, jsonCall } from "./transport"
+import { getCallerIdentity } from "./hooks"
+
+const PRIVILEGED_NAME_RE = "admin|poweruser|fullaccess"
+
+func isResourceNotFound(res: Json) bool {
+    text := res.text("code") + " " + res.text("error")
+    return testPattern("ResourceNotFoundException", "", text)
+}
+
+func ssoCall(creds: Json, http: HttpHostServices, region: string, op: string, body: Json) Json {
+    return jsonCall(credsFor(creds, region), http, "sso", "SWBExternalService." + op, body)
+}
+
+func identityStoreCall(creds: Json, http: HttpHostServices, region: string, op: string, body: Json) Json {
+    return jsonCall(credsFor(creds, region), http, "identitystore", "AWSIdentityStore." + op, body)
+}
+
+func probeIdentityCenterRegion(creds: Json, http: HttpHostServices, region: string) Json {
+    res := ssoCall(creds, http, region, "ListInstances", Json {})
+    if !res.flag("ok") { return jsonValue(null) }
+    for inst in res.get("data").rows("Instances") {
+        if inst.kind() != "object" { continue }
+        instArn := inst.text("InstanceArn")
+        storeId := inst.text("IdentityStoreId")
+        status := inst.text("Status") != "" ? inst.text("Status") : "ACTIVE"
+        if instArn != "" && storeId != "" && status == "ACTIVE" {
+            return Json {
+                instanceArn: instArn,
+                identityStoreId: storeId,
+                region
+            }
+        }
+    }
+    return jsonValue(null)
+}
+
+func extractRegionNames(raw: Json) string[] {
+    var out: string[] = []
+    var items: Json[] = []
+    if raw.kind() == "array" {
+        items = raw.list()
+    } else if raw.kind() == "object" {
+        if raw.get("regions").kind() == "array" {
+            items = raw.rows("regions")
+        } else if raw.get("items").kind() == "array" {
+            items = raw.rows("items")
+        }
+    }
+    for item in items {
+        if item.kind() == "string" && item.asText() != "" {
+            out.push(item.asText())
+        } else if item.kind() == "object" && item.text("id") != "" {
+            out.push(item.text("id"))
+        }
+    }
+    return out
+}
+
+func findIdentityCenterInstance(creds: Json, http: HttpHostServices, getRegionsFn: () => Json) Json {
+    homeRegion := creds.text("region") != "" ? creds.text("region") : "us-east-1"
+    home := probeIdentityCenterRegion(creds, http, homeRegion)
+    if home.present() && home.kind() == "object" {
+        return Json { ok: true, instance: home }
+    }
+    regRaw := getRegionsFn()
+    for r in extractRegionNames(regRaw) {
+        if r == homeRegion { continue }
+        found := probeIdentityCenterRegion(creds, http, r)
+        if found.present() && found.kind() == "object" {
+            return Json { ok: true, instance: found }
+        }
+    }
+    return Json {
+        ok: false,
+        error: "No IAM Identity Center instance is visible to these credentials. Just-in-time access on " +
+            "AWS assigns permission sets through IAM Identity Center: connect the organization's " +
+            "management account or a delegated administrator, with sso:ListInstances allowed."
+    }
+}
+
+export func listAwsJitScopes(creds: Json, http: HttpHostServices, getRegionsFn: () => Json) Json {
+    var scopes: Json[] = []
+    var next = ""
+    var orgFailed = false
+    var orgErr = Json {}
+    for true {
+        var body = Json {}
+        if next != "" { body = body.set("NextToken", jsonValue(next)) }
+        res := jsonCall(
+            credsFor(creds, "us-east-1"),
+            http,
+            "organizations",
+            "AWSOrganizationsV20161128.ListAccounts",
+            body
+        )
+        if !res.flag("ok") {
+            orgFailed = true
+            orgErr = res
+            break
+        }
+        data := res.get("data")
+        for acct in data.rows("Accounts") {
+            if acct.kind() != "object" { continue }
+            id := acct.text("Id")
+            if id == "" { continue }
+            rawState := acct.text("State") != "" ? acct.text("State") : (acct.text("Status") != "" ? acct.text("Status") : "ACTIVE")
+            if toUpper(rawState) != "ACTIVE" { continue }
+            name := acct.text("Name") != "" ? acct.text("Name") : id
+            scopes.push(Json { id, name, description: id })
+        }
+        next = data.text("NextToken")
+        if next == "" || scopes.length >= 5000 { break }
+    }
+
+    if orgFailed {
+        idRes := getCallerIdentity(creds, http)
+        if idRes.flag("ok") && idRes.text("account") != "" {
+            acctId := idRes.text("account")
+            return Json {
+                ok: true,
+                scopes: [Json { id: acctId, name: acctId, description: "This account" }]
+            }
+        }
+        return orgErr
+    }
+
+    ordered := sorted(scopes, (a: Json, b: Json) => compareLabels(a.text("name"), b.text("name")))
+    return Json { ok: true, scopes: ordered }
+}
+
+func arnTail(arn: string) string {
+    parts := split(arn, "/")
+    last := parts.length > 0 ? parts[parts.length - 1] : ""
+    return last != "" ? last : arn
+}
+
+export func listAwsJitRoles(creds: Json, http: HttpHostServices, getRegionsFn: () => Json, scopeId: string) Json {
+    instRes := findIdentityCenterInstance(creds, http, getRegionsFn)
+    if !instRes.flag("ok") { return instRes }
+    inst := instRes.get("instance")
+    instRegion := inst.text("region")
+    instArn := inst.text("instanceArn")
+
+    var arns: string[] = []
+    var next = ""
+    for true {
+        var body = Json { InstanceArn: instArn, MaxResults: 100 }
+        if next != "" { body = body.set("NextToken", jsonValue(next)) }
+        res := ssoCall(creds, http, instRegion, "ListPermissionSets", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        for a in data.rows("PermissionSets") {
+            if a.asText() != "" { arns.push(a.asText()) }
+        }
+        next = data.text("NextToken")
+        if next == "" || arns.length >= 3500 { break }
+    }
+
+    var roles: Json[] = []
+    for arn in arns {
+        descRes := ssoCall(creds, http, instRegion, "DescribePermissionSet", Json {
+            InstanceArn: instArn,
+            PermissionSetArn: arn
+        })
+        if descRes.flag("ok") {
+            ps := descRes.get("data").get("PermissionSet")
+            name := ps.kind() == "object" && ps.text("Name") != "" ? ps.text("Name") : arnTail(arn)
+            var role = Json {
+                id: arn,
+                name,
+                privileged: testPattern(PRIVILEGED_NAME_RE, "i", name)
+            }
+            if ps.kind() == "object" && ps.text("Description") != "" {
+                role = role.set("description", jsonValue(ps.text("Description")))
+            }
+            roles.push(role)
+        } else {
+            roles.push(Json { id: arn, name: arnTail(arn) })
+        }
+    }
+    ordered := sorted(roles, (a: Json, b: Json) => compareLabels(a.text("name"), b.text("name")))
+    return Json { ok: true, roles: ordered }
+}
+
+func toPrincipal(user: Json) Json {
+    if user.kind() != "object" { return jsonValue(null) }
+    userId := user.text("UserId")
+    if userId == "" { return jsonValue(null) }
+    var primaryEmail = ""
+    var firstEmail = ""
+    for em in user.rows("Emails") {
+        if em.kind() != "object" { continue }
+        v := em.text("Value")
+        if v == "" { continue }
+        if firstEmail == "" { firstEmail = v }
+        if em.flag("Primary") && primaryEmail == "" { primaryEmail = v }
+    }
+    userName := user.text("UserName")
+    email := primaryEmail != "" ? primaryEmail : (firstEmail != "" ? firstEmail : userName)
+    dispName := user.text("DisplayName")
+    name := dispName != "" ? dispName : (userName != "" ? userName : (email != "" ? email : userId))
+    return Json {
+        id: userId,
+        name,
+        kind: "user",
+        email: email != "" ? jsonValue(email) : jsonValue(null)
+    }
+}
+
+export func resolveAwsJitPrincipal(creds: Json, http: HttpHostServices, getRegionsFn: () => Json, identity: Json) Json {
+    instRes := findIdentityCenterInstance(creds, http, getRegionsFn)
+    if !instRes.flag("ok") { return instRes }
+    inst := instRes.get("instance")
+    instRegion := inst.text("region")
+    storeId := inst.text("identityStoreId")
+
+    email := trim(identity.text("email"))
+    if email == "" { return Json { ok: true, principal: jsonValue(null) } }
+
+    for attrPath in ["emails.value", "userName"] {
+        idRes := identityStoreCall(creds, http, instRegion, "GetUserId", Json {
+            IdentityStoreId: storeId,
+            AlternateIdentifier: Json {
+                UniqueAttribute: Json {
+                    AttributePath: attrPath,
+                    AttributeValue: email
+                }
+            }
+        })
+        if !idRes.flag("ok") {
+            if isResourceNotFound(idRes) { continue }
+            return idRes
+        }
+        userId := idRes.get("data").text("UserId")
+        if userId == "" { continue }
+        descRes := identityStoreCall(creds, http, instRegion, "DescribeUser", Json {
+            IdentityStoreId: storeId,
+            UserId: userId
+        })
+        if descRes.flag("ok") {
+            userObj := descRes.get("data").set("UserId", jsonValue(userId))
+            return Json { ok: true, principal: toPrincipal(userObj) }
+        }
+        fallbackName := identity.text("name") != "" ? identity.text("name") : email
+        return Json {
+            ok: true,
+            principal: Json { id: userId, name: fallbackName, kind: "user", email }
+        }
+    }
+    return Json { ok: true, principal: jsonValue(null) }
+}
+
+export func listAwsJitPrincipals(creds: Json, http: HttpHostServices, getRegionsFn: () => Json, query: string) Json {
+    instRes := findIdentityCenterInstance(creds, http, getRegionsFn)
+    if !instRes.flag("ok") { return instRes }
+    inst := instRes.get("instance")
+    instRegion := inst.text("region")
+    storeId := inst.text("identityStoreId")
+
+    needle := toLower(trim(query))
+    var out: Json[] = []
+    var next = ""
+    var pages = 0
+    for pages < 20 && out.length < 200 {
+        var body = Json { IdentityStoreId: storeId, MaxResults: 100 }
+        if next != "" { body = body.set("NextToken", jsonValue(next)) }
+        res := identityStoreCall(creds, http, instRegion, "ListUsers", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        for u in data.rows("Users") {
+            p := toPrincipal(u)
+            if !p.present() || p.kind() != "object" { continue }
+            if needle != "" &&
+                !contains(toLower(p.text("name")), needle) &&
+                !contains(toLower(p.text("email")), needle) {
+                continue
+            }
+            out.push(p)
+        }
+        next = data.text("NextToken")
+        pages = pages + 1
+        if next == "" { break }
+    }
+    ordered := sorted(out, (a: Json, b: Json) => compareLabels(a.text("name"), b.text("name")))
+    return Json { ok: true, principals: ordered }
+}
+
+func principalTypeOf(spec: Json) string {
+    return spec.get("principal").text("kind") == "group" ? "GROUP" : "USER"
+}
+
+func checkAccessWithInstance(creds: Json, http: HttpHostServices, inst: Json, spec: Json) Json {
+    instRegion := inst.text("region")
+    instArn := inst.text("instanceArn")
+    pType := principalTypeOf(spec)
+    pId := spec.get("principal").text("id")
+    var next = ""
+    for true {
+        var body = Json {
+            InstanceArn: instArn,
+            AccountId: spec.text("scopeId"),
+            PermissionSetArn: spec.text("roleId"),
+            MaxResults: 100
+        }
+        if next != "" { body = body.set("NextToken", jsonValue(next)) }
+        res := ssoCall(creds, http, instRegion, "ListAccountAssignments", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        for a in data.rows("AccountAssignments") {
+            if a.kind() == "object" && a.text("PrincipalId") == pId && a.text("PrincipalType") == pType {
+                return Json { ok: true, presence: "present" }
+            }
+        }
+        next = data.text("NextToken")
+        if next == "" { break }
+    }
+    return Json { ok: true, presence: "absent" }
+}
+
+export func checkAwsJitAccess(creds: Json, http: HttpHostServices, getRegionsFn: () => Json, spec: Json) Json {
+    instRes := findIdentityCenterInstance(creds, http, getRegionsFn)
+    if !instRes.flag("ok") { return instRes }
+    return checkAccessWithInstance(creds, http, instRes.get("instance"), spec)
+}
+
+func awaitAssignment(creds: Json, http: HttpHostServices, inst: Json, kind: string, initial: Json) Json {
+    instRegion := inst.text("region")
+    instArn := inst.text("instanceArn")
+    var status = initial.kind() == "object" ? initial : Json {}
+    var attempt = 0
+    for attempt < 40 && status.text("Status") == "IN_PROGRESS" {
+        sleep(1500)
+        var reqBody = Json { InstanceArn: instArn }
+        reqBody = reqBody.set("AccountAssignment" + kind + "RequestId", jsonValue(status.text("RequestId")))
+        res := ssoCall(creds, http, instRegion, "DescribeAccountAssignment" + kind + "Status", reqBody)
+        if !res.flag("ok") { return res }
+        nextStatus := res.get("data").get("AccountAssignment" + kind + "Status")
+        if nextStatus.kind() == "object" { status = nextStatus }
+        attempt = attempt + 1
+    }
+    verb := kind == "Creation" ? "create" : "remove"
+    ingVerb := kind == "Creation" ? "creating" : "removing"
+    if status.text("Status") == "FAILED" {
+        reason := status.text("FailureReason") != "" ? status.text("FailureReason") : "no reason given"
+        return Json {
+            ok: false,
+            error: "IAM Identity Center could not " + verb + " the assignment: " + reason
+        }
+    }
+    if status.text("Status") == "IN_PROGRESS" {
+        reqId := status.text("RequestId") != "" ? status.text("RequestId") : "unknown"
+        return Json {
+            ok: false,
+            error: "IAM Identity Center is still " + ingVerb + " the assignment (request " + reqId + "); it will be checked again."
+        }
+    }
+    return Json { ok: true, status }
+}
+
+func assignmentBody(inst: Json, spec: Json) Json {
+    return Json {
+        InstanceArn: inst.text("instanceArn"),
+        TargetId: spec.text("scopeId"),
+        TargetType: "AWS_ACCOUNT",
+        PermissionSetArn: spec.text("roleId"),
+        PrincipalType: principalTypeOf(spec),
+        PrincipalId: spec.get("principal").text("id")
+    }
+}
+
+export func grantAwsJitAccess(creds: Json, http: HttpHostServices, getRegionsFn: () => Json, spec: Json) Json {
+    instRes := findIdentityCenterInstance(creds, http, getRegionsFn)
+    if !instRes.flag("ok") { return instRes }
+    inst := instRes.get("instance")
+
+    checkRes := checkAccessWithInstance(creds, http, inst, spec)
+    if !checkRes.flag("ok") { return checkRes }
+    if checkRes.text("presence") == "present" {
+        return Json { ok: true, result: Json { ref: jsonValue(null) } }
+    }
+
+    createRes := ssoCall(creds, http, inst.text("region"), "CreateAccountAssignment", assignmentBody(inst, spec))
+    if !createRes.flag("ok") { return createRes }
+    waitRes := awaitAssignment(creds, http, inst, "Creation", createRes.get("data").get("AccountAssignmentCreationStatus"))
+    if !waitRes.flag("ok") { return waitRes }
+    reqId := waitRes.get("status").text("RequestId")
+    return Json {
+        ok: true,
+        result: Json { ref: reqId != "" ? jsonValue(reqId) : jsonValue(null) }
+    }
+}
+
+export func revokeAwsJitAccess(creds: Json, http: HttpHostServices, getRegionsFn: () => Json, spec: Json) Json {
+    instRes := findIdentityCenterInstance(creds, http, getRegionsFn)
+    if !instRes.flag("ok") { return instRes }
+    inst := instRes.get("instance")
+
+    checkRes := checkAccessWithInstance(creds, http, inst, spec)
+    if !checkRes.flag("ok") { return checkRes }
+    if checkRes.text("presence") == "absent" {
+        return Json { ok: true }
+    }
+
+    delRes := ssoCall(creds, http, inst.text("region"), "DeleteAccountAssignment", assignmentBody(inst, spec))
+    if !delRes.flag("ok") {
+        if isResourceNotFound(delRes) { return Json { ok: true } }
+        return delRes
+    }
+    waitRes := awaitAssignment(creds, http, inst, "Deletion", delRes.get("data").get("AccountAssignmentDeletionStatus"))
+    if !waitRes.flag("ok") { return waitRes }
+    return Json { ok: true }
+}

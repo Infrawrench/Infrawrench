@@ -1,0 +1,26 @@
+import { jsonValue } from "std/json"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusFeedDeclaration() Json {
+    return Json {
+        url: "https://groqstatus.com/api/v2/incidents.json",
+        format: "statuspage-v2",
+        statusPageUrl: "https://groqstatus.com"
+    }
+}
+
+func mapComponent(name: string) Json {
+    if name == "Website" { return jsonValue(null) }
+    return Json { services: [name] }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    parsed := parseStatuspageIncidents(body, "https://groqstatus.com", mapComponent)
+    var active: Json[] = []
+    for incident in parsed {
+        if incident.text("state") != "resolved" && incident.text("resolvedAt") == "" {
+            active.push(incident)
+        }
+    }
+    return active
+}

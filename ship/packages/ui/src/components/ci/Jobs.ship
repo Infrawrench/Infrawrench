@@ -1,0 +1,49 @@
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { setText, itemBy } from "../services/form"
+import { currentRun } from "./model"
+import { Issue } from "./Common"
+import { JobMenu } from "./JobMenu"
+import { JobLog } from "./JobLog"
+import { Downloads } from "./Downloads"
+import { Graph } from "./Graph"
+
+export func Jobs(org: string, token: string, context: string, view: string, session: string, streamError: string, height: number,
+    picked: string, pick: (uid: string) => void, toggle: (uid: string) => void, modal: (payload: string) => void) {
+    var narrow = false
+    run := jsonField(view,"run")
+    runId := jsonField(run,"id")
+    status := jsonField(run,"status")
+    pipelines := jsonSubArray(view,"pipelines")
+    files := jsonSubArray(view,"downloads")
+    selected := itemBy(jsonSubArray(view,"output"),"uid",picked)
+    if status != "running" && jsonField(view,"reported") != "true" {
+        return <p class="text-xs text-on-surface-faint">{currentRun(status) ? "Jobs show here when the run starts." : "No jobs ran."}</p>
+    }
+    if status != "running" && pipelines.length == 0 {
+        return <p class="text-xs text-on-surface-faint">{status == "skipped" ? "" : "No pipeline ran for this event."}</p>
+    }
+    return (
+        <div class={narrow ? "flex flex-col gap-4 shrink-0" : "flex items-start gap-4 shrink-0"}
+            onResize={(w: number,h: number) => { if w > 0 && narrow != (w < 736) { narrow = w < 736 } }}>
+            <JobMenu context={context} pipelines={pipelines} narrow={narrow} selected={jsonField(selected,"uid")} pick={pick} />
+            <div class={narrow ? "w-full flex flex-col min-w-0 gap-4" : "flex flex-col flex-1 min-w-0 gap-4"}>
+                {streamError != "" ? <Issue text={"The live log stopped: " + streamError} /> : null}
+                {selected != "" ? (
+                    <JobLog org={org} token={token} runId={runId} job={selected} truncated={jsonField(session,"truncated") == "true"} />
+                ) : pipelines.length == 0 ? (
+                    <p role="status" class="text-xs text-on-surface-faint">Waiting for the runner to start the pipelines…</p>
+                ) : (
+                    <div class="flex flex-col gap-4 min-w-0">
+                        {pipelines.map((pipeline) => (
+                            <Graph pipeline={pipeline} runId={runId} full={false} visibleHeight={height} pick={pick} toggle={toggle}
+                                expand={() => {
+                                    modal(setText(jsonSet("{\"kind\":\"graph\"}","pipeline",pipeline),"run",runId))
+                                }} />
+                        ))}
+                        {files.length > 0 ? <Downloads org={org} token={token} runId={runId} files={files} showJob={true} /> : null}
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

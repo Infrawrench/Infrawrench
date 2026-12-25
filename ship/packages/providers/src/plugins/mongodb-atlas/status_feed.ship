@@ -1,0 +1,27 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { findMatches, testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+const STATUS_PAGE_URL = "https://status.mongodb.com"
+
+export func mapComponent(name: string) Json {
+    trimmed := trim(name)
+    if trimmed == "" || testPattern("support portal", "i", trimmed) {
+        return jsonValue(null)
+    }
+    if trimmed == "MongoDB Cloud" {
+        return Json { services: ["Atlas"], providerWide: true }
+    }
+    m := findMatches("^MongoDB\\s+(?:Atlas\\s+)?(.*)$", "i", trimmed).list()
+    var service = trimmed
+    if m.length > 0 && m[0].list().length > 1 {
+        rest := trim(m[0].list()[1].asText())
+        if rest != "" { service = rest }
+    }
+    return Json { services: [service] }
+}
+
+export func parseAtlasStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, STATUS_PAGE_URL, mapComponent)
+}

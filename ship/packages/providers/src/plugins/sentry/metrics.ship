@@ -1,0 +1,280 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { substring, toLower } from "std/str"
+import { max, min, floor, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, includes, sorted } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { sentryGet, sentryGetAll } from "./api"
+import { maxStatsDays, fetchStats } from "./cost_data"
+import { usageCategoryOf } from "./rates"
+
+const DAY_MS = 86400000
+const WEEK_MS = 604800000
+const DEFAULT_METRICS_WINDOW_MS = 86400000
+const USAGE_METRICS_WINDOW_MS = 2592000000
+const CHECKIN_PAGES = 10
+
+export func defaultMetricsWindowMs() number { return DEFAULT_METRICS_WINDOW_MS }
+export func usageMetricsWindowMs() number { return USAGE_METRICS_WINDOW_MS }
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+func isoNoMillis(ms: number) string {
+    iso := isoFromMillis(ms)
+    return substring(iso, 0, 19) + "Z"
+}
+
+export func statsWindow(timeRange: Json, nowMs: number) Json {
+    effectiveNow := nowMs > 0 ? nowMs : now()
+    floorMs := effectiveNow - (maxStatsDays() - 1) * DAY_MS
+    startMs := max(timeRange.num("startMs"), floorMs)
+    endMs := max(startMs + 60000, min(timeRange.num("endMs"), effectiveNow))
+    interval := endMs - startMs <= WEEK_MS ? "1h" : "1d"
+    return Json {
+        start: isoNoMillis(startMs),
+        end: isoNoMillis(endMs),
+        interval
+    }
+}
+
+func outcomeLabel(outcome: string) string {
+    if outcome == "accepted" { return "accepted" }
+    if outcome == "filtered" { return "filtered" }
+    if outcome == "rate_limited" { return "rate limited" }
+    return ""
+}
+
+export func seriesFromStats(resBody: Json, categories: string[]) Json[] {
+    intervals := resBody.rows("intervals")
+    var order: string[] = []
+    var seriesMap = dict<Json>()
+    var pointArrays = dict<Json[]>()
+
+    for g in resBody.rows("groups") {
+        byObj := g.get("by")
+        cat := usageCategoryOf(byObj.text("category"))
+        if !cat.present() { continue }
+        if categories.length > 0 && !includes(categories, cat.text("key")) { continue }
+        outRaw := byObj.text("outcome") != "" ? byObj.text("outcome") : "accepted"
+        outLbl := outcomeLabel(outRaw)
+        if outLbl == "" { continue }
+        label := cat.text("service") + " " + outLbl
+        if !seriesMap.has(label) {
+            order.push(label)
+            seriesMap.put(label, Json { label, unit: toLower(cat.text("unit")) })
+            var initPts: Json[] = []
+            for at in intervals {
+                initPts.push(Json { timestamp: isoMillis(at.asText()), value: 0 })
+            }
+            pointArrays.put(label, initPts)
+        }
+        pts := pointArrays.getOr(label, [])
+        divisor := cat.num("divisor")
+        vals := g.get("series").rows("sum(quantity)")
+        var i = 0
+        for v in vals {
+            if i < pts.length {
+                pts[i] = Json {
+                    timestamp: pts[i].num("timestamp"),
+                    value: pts[i].num("value") + v.asNum() / divisor
+                }
+            }
+            i = i + 1
+        }
+        pointArrays.put(label, pts)
+    }
+
+    var out: Json[] = []
+    for label in order {
+        pts := pointArrays.getOr(label, [])
+        var hasNonZero = false
+        for p in pts {
+            if p.num("value") > 0 {
+                hasNonZero = true
+                break
+            }
+        }
+        if hasNonZero {
+            meta := seriesMap.getOr(label, Json {})
+            out.push(Json {
+                label: meta.text("label"),
+                unit: meta.text("unit"),
+                points: pts
+            })
+        }
+    }
+    return out
+}
+
+export func organizationSeries(ctx: Json, httpService: HttpHostServices, org: string, timeRange: Json) Json {
+    w := statsWindow(timeRange, 0)
+    res := fetchStats(ctx, httpService, org, Json {
+        groupBy: ["category", "outcome"],
+        outcome: ["accepted", "filtered", "rate_limited"],
+        start: w.text("start"),
+        end: w.text("end"),
+        interval: w.text("interval")
+    })
+    if !res.flag("ok") { return Json { ok: false, series: [], error: res.text("error") } }
+    return Json { ok: true, series: seriesFromStats(res.get("body"), []), error: "" }
+}
+
+export func projectSeries(ctx: Json, httpService: HttpHostServices, org: string, projectId: string, timeRange: Json) Json {
+    w := statsWindow(timeRange, 0)
+    res := fetchStats(ctx, httpService, org, Json {
+        groupBy: ["category", "outcome"],
+        outcome: ["accepted", "filtered", "rate_limited"],
+        project: [projectId],
+        start: w.text("start"),
+        end: w.text("end"),
+        interval: w.text("interval")
+    })
+    if !res.flag("ok") { return Json { ok: false, series: [], error: res.text("error") } }
+    return Json {
+        ok: true,
+        series: seriesFromStats(res.get("body"), ["errors", "spans", "transactions", "replays"]),
+        error: ""
+    }
+}
+
+export func issueSeries(ctx: Json, httpService: HttpHostServices, org: string, issueId: string, timeRange: Json) Json {
+    res := sentryGet(ctx, httpService, "/organizations/" + pathEncode(org) + "/issues/" + pathEncode(issueId) + "/", Json {})
+    if !res.flag("ok") { return Json { ok: false, series: [], error: res.text("error") } }
+    statsObj := res.get("body").get("stats")
+    isLong := timeRange.num("endMs") - timeRange.num("startMs") > 2 * DAY_MS
+    var buckets: Json[] = []
+    if statsObj.kind() == "object" {
+        if isLong && statsObj.get("30d").kind() == "array" {
+            buckets = statsObj.rows("30d")
+        } else if statsObj.get("24h").kind() == "array" {
+            buckets = statsObj.rows("24h")
+        }
+    }
+    startBound := timeRange.num("startMs") - DAY_MS
+    endBound := timeRange.num("endMs")
+    var pts: Json[] = []
+    for b in buckets {
+        if b.kind() == "array" && b.list().length >= 2 {
+            tMs := b.at(0).asNum() * 1000
+            cnt := b.at(1).asNum()
+            if tMs >= startBound && tMs <= endBound {
+                pts.push(Json { timestamp: tMs, value: cnt })
+            }
+        }
+    }
+    if pts.length == 0 {
+        return Json { ok: true, series: [], error: "" }
+    }
+    return Json {
+        ok: true,
+        series: [Json { label: "Events", unit: "events", points: pts }],
+        error: ""
+    }
+}
+
+export func cronSeries(ctx: Json, httpService: HttpHostServices, org: string, slug: string, timeRange: Json) Json {
+    startMs := timeRange.num("startMs")
+    endMs := timeRange.num("endMs")
+    res := sentryGetAll(
+        ctx,
+        httpService,
+        "/organizations/" + pathEncode(org) + "/monitors/" + pathEncode(slug) + "/checkins/",
+        Json {},
+        Json {
+            maxPages: CHECKIN_PAGES,
+            partial: true,
+            stopDateField: "dateCreated",
+            stopBeforeMs: startMs
+        }
+    )
+    if !res.flag("ok") { return Json { ok: false, series: [], error: res.text("error") } }
+
+    var inRange: Json[] = []
+    for c in res.rows("items") {
+        dc := c.text("dateCreated")
+        if dc == "" { continue }
+        tMs := isoMillis(dc)
+        if finite(tMs) && tMs >= startMs && tMs <= endMs {
+            inRange.push(c.set("_tsMs", jsonValue(tMs)))
+        }
+    }
+    ordered := sorted(inRange, (a: Json, b: Json) => a.num("_tsMs") - b.num("_tsMs"))
+
+    var durationPts: Json[] = []
+    var failurePts: Json[] = []
+    for c in ordered {
+        tMs := c.num("_tsMs")
+        if c.get("duration").kind() == "number" {
+            durationPts.push(Json { timestamp: tMs, value: c.num("duration") / 1000 })
+        }
+        st := c.text("status")
+        if st != "" && st != "in_progress" {
+            failed := st == "error" || st == "missed" || st == "timeout"
+            failurePts.push(Json { timestamp: tMs, value: failed ? 1 : 0 })
+        }
+    }
+    var out: Json[] = []
+    if durationPts.length > 0 {
+        out.push(Json { label: "Run duration", unit: "s", points: durationPts })
+    }
+    if failurePts.length > 0 {
+        out.push(Json { label: "Failed check-ins", unit: "count", points: failurePts })
+    }
+    return Json { ok: true, series: out, error: "" }
+}
+
+export func uptimeSeries(ctx: Json, httpService: HttpHostServices, org: string, detectorId: string, timeRange: Json) Json {
+    span := timeRange.num("endMs") - timeRange.num("startMs")
+    resolution := span <= DAY_MS ? "15m" : (span <= WEEK_MS ? "1h" : "1d")
+    res := sentryGet(ctx, httpService, "/organizations/" + pathEncode(org) + "/uptime-stats/", Json {
+        uptimeDetectorId: detectorId,
+        since: floor(timeRange.num("startMs") / 1000),
+        until: floor(timeRange.num("endMs") / 1000),
+        resolution
+    })
+    if !res.flag("ok") { return Json { ok: false, series: [], error: res.text("error") } }
+
+    body := res.get("body")
+    var buckets: Json[] = []
+    if body.kind() == "object" {
+        if body.get(detectorId).kind() == "array" {
+            buckets = body.rows(detectorId)
+        } else {
+            ks := body.keys()
+            if ks.length > 0 && body.get(ks[0]).kind() == "array" {
+                buckets = body.rows(ks[0])
+            }
+        }
+    }
+    var successPts: Json[] = []
+    var failurePts: Json[] = []
+    for b in buckets {
+        if b.kind() == "array" && b.list().length >= 2 {
+            tMs := b.at(0).asNum() * 1000
+            counts := b.at(1)
+            successPts.push(Json { timestamp: tMs, value: counts.num("success") })
+            failurePts.push(Json {
+                timestamp: tMs,
+                value: counts.num("failure") + counts.num("failure_incident")
+            })
+        }
+    }
+    if successPts.length == 0 {
+        return Json { ok: true, series: [], error: "" }
+    }
+    return Json {
+        ok: true,
+        series: [
+            Json { label: "Successful checks", unit: "count", points: successPts },
+            Json { label: "Failed checks", unit: "count", points: failurePts }
+        ],
+        error: ""
+    }
+}

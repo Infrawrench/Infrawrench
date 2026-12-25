@@ -1,0 +1,154 @@
+import { jsonValue } from "std/json"
+import { trim, split, replace, indexOf, substring, len, stripPrefix } from "std/str"
+import { floor, round, finite, parseNumber } from "std/math"
+import { utcMillis, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+
+func dayMs() number { return 86400000 }
+
+export func defaultPlanId() string { return "developer" }
+
+export func listRates() Json {
+    return Json {
+        buildMinute: 0.04,
+        actionsMinute: 0.006,
+        macosMinute: 0.08,
+        sandboxMinute: 0.006,
+        ciVcpuMinute: 0.003,
+        storageGbMonth: 0.2
+    }
+}
+
+export func depotPlans() Json[] {
+    return [
+        Json {
+            id: "developer",
+            label: "Developer ($20/month)",
+            summary: "500 build min, 2,000 Actions min, 2,000 sandbox min, 25 GB storage included",
+            rates: Json {
+                planFee: 20,
+                includedBuildMinutes: 500,
+                includedActionsMinutes: 2000,
+                includedStorageGb: 25,
+                includedSandboxMinutes: 2000
+            }
+        },
+        Json {
+            id: "startup",
+            label: "Startup ($200/month)",
+            summary: "5,000 build min, 20,000 Actions min, 20,000 sandbox min, 250 GB storage included",
+            rates: Json {
+                planFee: 200,
+                includedBuildMinutes: 5000,
+                includedActionsMinutes: 20000,
+                includedStorageGb: 250,
+                includedSandboxMinutes: 20000
+            }
+        },
+        Json {
+            id: "business",
+            label: "Business (custom contract)",
+            summary: "No fee or allowance assumed; set yours under Rate overrides",
+            rates: Json {
+                planFee: 0,
+                includedBuildMinutes: 0,
+                includedActionsMinutes: 0,
+                includedStorageGb: 0,
+                includedSandboxMinutes: 0
+            }
+        },
+        Json {
+            id: "usage-only",
+            label: "Usage only (list rates, no plan)",
+            summary: "Every minute and GB priced at the published overage rate",
+            rates: Json {
+                planFee: 0,
+                includedBuildMinutes: 0,
+                includedActionsMinutes: 0,
+                includedStorageGb: 0,
+                includedSandboxMinutes: 0
+            }
+        }
+    ]
+}
+
+export func overrideKeys() string[] {
+    return [
+        "planFee",
+        "includedBuildMinutes",
+        "includedActionsMinutes",
+        "includedStorageGb",
+        "includedSandboxMinutes",
+        "buildMinute",
+        "actionsMinute",
+        "macosMinute",
+        "sandboxMinute",
+        "ciVcpuMinute",
+        "storageGbMonth",
+        "cycleStartDay"
+    ]
+}
+
+func findPlan(planId: string) Json {
+    wanted := trim(planId)
+    plans := depotPlans()
+    for p in plans {
+        if p.text("id") == wanted { return p }
+    }
+    for p in plans {
+        if p.text("id") == defaultPlanId() { return p }
+    }
+    return plans[0]
+}
+
+export func resolveRates(planId: string, overrides: string) Json {
+    plan := findPlan(planId)
+    var rates = listRates().merge(plan.get("rates")).set("cycleStartDay", jsonValue(1))
+    var ignored: string[] = []
+    validKeys := overrideKeys()
+
+    normalized := replace(replace(overrides, "\r\n", "\n"), "\r", "\n")
+    for line in split(normalized, "\n") {
+        for raw in split(line, ",") {
+            entry := trim(raw)
+            if entry == "" { continue }
+            eq := indexOf(entry, "=")
+            if eq < 0 {
+                ignored.push(entry)
+                continue
+            }
+            key := trim(substring(entry, 0, eq))
+            rawVal := stripPrefix(trim(substring(entry, eq + 1, len(entry))), "$")
+            val := rawVal != "" ? parseNumber(rawVal) : -1
+            if !includes(validKeys, key) || !finite(val) || val < 0 {
+                ignored.push(entry)
+                continue
+            }
+            if key == "cycleStartDay" {
+                if floor(val) != val || val < 1 || val > 28 {
+                    ignored.push(entry)
+                    continue
+                }
+            }
+            rates = rates.set(key, jsonValue(val))
+        }
+    }
+    return Json { plan, rates, ignored }
+}
+
+// The billing cycle containing dayMs (a UTC midnight), as [startMs, endMs) UTC midnights.
+export func cycleBounds(dayMsVal: number, cycleStartDay: number) Json {
+    iso := isoFromMillis(dayMsVal)
+    year := parseNumber(substring(iso, 0, 4))
+    month := parseNumber(substring(iso, 5, 7))
+    day := parseNumber(substring(iso, 8, 10))
+    effMonth := day < cycleStartDay ? month - 1 : month
+    startMs := utcMillis(year, effMonth, cycleStartDay)
+    endMs := utcMillis(year, effMonth + 1, cycleStartDay)
+    return Json { startMs, endMs }
+}
+
+export func cycleLengthDays(dayMsVal: number, cycleStartDay: number) number {
+    bounds := cycleBounds(dayMsVal, cycleStartDay)
+    return round((bounds.num("endMs") - bounds.num("startMs")) / dayMs())
+}

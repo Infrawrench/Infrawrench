@@ -1,0 +1,149 @@
+import { httpJson } from "std/http"
+import { SqlDb } from "std/sql"
+import { jsonValue } from "std/json"
+import { eprintln } from "std/io"
+import { slice } from "std/collections"
+import { floor, max } from "std/math"
+import { toLower } from "std/str"
+import { isoFromMillis } from "std/time"
+import { Route, RouteContext, paramOf } from "./types"
+import { currentMillis, jsonColumn, timeOrNull } from "./auth"
+import { findRow, findRows } from "./found"
+import { budgetFraction, budgetTime, trimmed } from "./slo_watch"
+
+// The screen on the wall: what is wrong now, from what is already stored.
+
+const LINES = 8
+
+// One thing the wall reads. A read that fails is shown as one, never as zero.
+struct Read {
+    rows: Json[]
+    failed: bool
+}
+
+func read(db: SqlDb, name: string, sql: string, orgId: string) Read {
+    found := findRows(db, sql, [jsonValue(orgId), jsonValue(true)])
+    if found.problem != "" { eprintln("[wallboard] " + name + ": " + found.problem) }
+    return Read { rows: found.rows, failed: found.problem != "" }
+}
+
+func line(id: string, label: string, detail: string, since: Json) Json { return Json { id, label, detail, since } }
+
+func missing(row: Json, key: string) bool { return !row.get(key).present() }
+
+func sign(operator: string) string { return operator == "gt" ? ">" : operator == "gte" ? "≥" : operator == "lt" ? "<" : operator == "lte" ? "≤" : operator == "eq" ? "=" : "≠" }
+
+func breach(monitor: Json) string {
+    saw := !missing(monitor, "last_value") ? "" + monitor.num("last_value") : monitor.text("mode") == "rowCount" ? "row count" : "value"
+    return saw + " " + sign(monitor.text("operator")) + " " + monitor.num("threshold")
+}
+
+func monitorLines(rows: Json[], breaching: bool) Json[] {
+    var out: Json[] = []
+    for row in rows {
+        // One that never ran has not failed.
+        silent := row.text("state") == "unknown" && !missing(row, "last_run_at") && !missing(row, "last_error")
+        if breaching && row.text("state") == "breaching" { out.push(line("monitor:" + row.text("id"), row.text("name"), breach(row), jsonValue(null))) }
+        if !breaching && silent { out.push(line("monitor:" + row.text("id"), row.text("name"), row.text("last_error"), jsonValue(null))) }
+    }
+    return out
+}
+
+func sloLine(row: Json) Json {
+    if missing(row, "sli") || missing(row, "budget_remaining") { return jsonValue(null) }
+    left := row.num("budget_remaining")
+    id := "slo:" + row.text("id")
+    if left <= 0 { return line(id, row.text("name"), "error budget spent, over by " + budgetTime(left * budgetFraction(row.num("target_percent")) * row.num("window_days") * 1440), timeOrNull(row, "exhausted_at")) }
+    if row.text("burn_alert") != "fast" { return jsonValue(null) }
+    rate := jsonColumn(row, "burn_rates").get("1h")
+    detail := rate.kind() == "number" ? "burning its error budget at " + trimmed(rate.asNum(), rate.asNum() >= 10 ? 1 : 2) + "×" : "burning its error budget fast"
+    return line(id, row.text("name"), detail, timeOrNull(row, "burn_alert_changed_at"))
+}
+
+func tile(id: string, label: string, value: string, detail: string, failed: bool, status: string) Json {
+    said := failed ? "could not be read" : detail
+    return Json { id, label, value, detail: said != "" ? jsonValue(said) : jsonValue(null), status: failed ? "degraded" : status }
+}
+
+export func wallboard(db: SqlDb, orgId: string, now: number) Json {
+    incidentRows := read(db, "incidents", "SELECT id, title, severity, status, started_at FROM incidents WHERE organization_id = $1 AND $2 = $2 AND resolved_at IS NULL ORDER BY started_at DESC LIMIT " + LINES, orgId)
+    probes := read(db, "probes", "SELECT id, name, status, last_error, last_state_change_at FROM synthetic_probes WHERE organization_id = $1 AND enabled = $2", orgId)
+    monitors := read(db, "query monitors", "SELECT id, name, state, mode, operator, threshold, last_value, last_error, last_run_at FROM query_monitors WHERE organization_id = $1 AND enabled = $2 ORDER BY last_run_at DESC", orgId)
+    slos := read(db, "SLOs", "SELECT id, name, sli, budget_remaining, burn_alert, burn_alert_changed_at, burn_rates, exhausted_at, target_percent, window_days FROM slos WHERE organization_id = $1 AND enabled = $2", orgId)
+    // What the pager says about an account, so the wall never disagrees.
+    syncs := read(db, "accounts", "SELECT p.id, p.resource_type_id, p.opened_at, a.display_name FROM paging_incidents p JOIN accounts a ON a.id = p.account_id WHERE p.organization_id = $1 AND $2 = $2 AND p.closed_at IS NULL AND a.deleted_at IS NULL ORDER BY p.opened_at DESC LIMIT " + LINES, orgId)
+    accounts := findRow(db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+    accountsFailed := syncs.failed || accounts.problem != ""
+
+    var incidents: Json[] = []
+    var worst = false
+    for row in incidentRows.rows {
+        if toLower(row.text("severity")) == "sev1" { worst = true }
+        incidents.push(Json { id: row.get("id"), title: row.get("title"), severity: row.get("severity"), status: row.get("status"), startedAt: timeOrNull(row, "started_at") })
+    }
+    var down: Json[] = []
+    for row in probes.rows {
+        if row.text("status") == "down" && down.length < LINES { down.push(line("probe:" + row.text("id"), row.text("name"), missing(row, "last_error") ? "not responding" : row.text("last_error"), timeOrNull(row, "last_state_change_at"))) }
+    }
+    breaching := monitorLines(monitors.rows, true)
+    silent := monitorLines(monitors.rows, false)
+    var burning: Json[] = []
+    var lowest = jsonValue(null)
+    for row in slos.rows {
+        if !missing(row, "budget_remaining") && (!lowest.present() || row.num("budget_remaining") < lowest.num("budget_remaining")) { lowest = row }
+        one := sloLine(row)
+        if one.present() { burning.push(one) }
+    }
+    var broken: Json[] = []
+    for row in syncs.rows { broken.push(line("sync:" + row.text("id"), row.text("display_name"), row.text("resource_type_id") + " not syncing", timeOrNull(row, "opened_at"))) }
+    if accountsFailed { broken = slice(broken, 0, 0) }
+    total := accountsFailed ? 0 : accounts.row.num("n")
+
+    var all: Json[] = []
+    for group in [down, breaching, silent, burning, broken] { for one in group { all.push(one) } }
+    failures := slice(all, 0, LINES)
+    var failedSources: string[] = []
+    if incidentRows.failed { failedSources.push("incidents") }
+    if probes.failed { failedSources.push("probes") }
+    if monitors.failed { failedSources.push("query monitors") }
+    if slos.failed { failedSources.push("SLOs") }
+    if accountsFailed { failedSources.push("accounts") }
+
+    var tiles = [
+        tile("incidents", "Open incidents", "" + incidents.length, "", incidentRows.failed, incidents.length == 0 ? "ok" : "degraded"),
+        tile("probes", "Probes up", (probes.rows.length - down.length) + "/" + probes.rows.length, "", probes.failed, down.length > 0 ? "down" : "ok"),
+        tile("monitors", "Monitors breaching", "" + breaching.length, silent.length > 0 ? silent.length + " not reporting" : "", monitors.failed, breaching.length > 0 || silent.length > 0 ? "degraded" : "ok"),
+        tile("accounts", "Accounts syncing", max(0, total - broken.length) + "/" + total, "", accountsFailed, broken.length > 0 ? "degraded" : "ok")
+    ]
+    if slos.failed || slos.rows.length > 0 {
+        value := !lowest.present() ? "-" : lowest.num("budget_remaining") <= 0 ? "spent" : floor(lowest.num("budget_remaining") * 100) + "%"
+        tiles.push(tile("slos", "Lowest error budget", value, lowest.present() ? lowest.text("name") : "no data yet", slos.failed, burning.length > 0 ? "degraded" : "ok"))
+    }
+    troubled := incidents.length > 0 || failures.length > 0 || failedSources.length > 0
+    return Json { status: down.length > 0 || worst ? "down" : troubled ? "degraded" : "ok", tiles, incidents, failures, failedSources, generatedAt: isoFromMillis(now) }
+}
+
+export func wallboardRoute() Route {
+    return Route { method: "GET", pattern: "/api/org/:orgId/wallboard", auth: "org", permission: "resources:read", handler: (ctx: RouteContext) => httpJson(200, wallboard(ctx.db, paramOf(ctx, "orgId"), currentMillis(ctx.services)), Json {}) }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_line_says_what_was_seen_against_what_is_watched() {
+        monitor := Json { id: "m", name: "Rows", state: "breaching", mode: "rowCount", operator: "gte", threshold: 5, last_value: 7 }
+        assertEq(breach(monitor), "7 ≥ 5")
+        assertEq(breach(monitor.dropKey("last_value")), "row count ≥ 5")
+        assertEq(monitorLines([Json { id: "n", name: "New", state: "unknown", last_error: "x" }], false).length, 0)
+    }
+
+    [test]
+    func only_a_spent_or_fast_burning_budget_makes_a_line() {
+        slo := Json { id: "s", name: "Up", sli: 0.9, budget_remaining: -0.5, target_percent: 99, window_days: 30, burn_alert: "none" }
+        assertEq(sloLine(slo).text("detail"), "error budget spent, over by 3h 36m")
+        assert(!sloLine(slo.set("budget_remaining", jsonValue(0.5))).present())
+        assertEq(sloLine(slo.set("budget_remaining", jsonValue(0.5)).set("burn_alert", jsonValue("fast")).set("burn_rates", Json { "1h": 14.44 })).text("detail"), "burning its error budget at 14.4×")
+    }
+}

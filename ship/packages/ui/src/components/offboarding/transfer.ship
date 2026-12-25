@@ -1,0 +1,149 @@
+import { readJson } from "std/json"
+import { includes } from "std/collections"
+import { trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { strings } from "../records"
+
+export func needsMember(action: string) bool {
+    return action == "transfer-ownership" || action == "reassign-on-call"
+}
+
+export func itemActionable(item: Json) bool {
+    return includes(["open","failed"],item.text("status")) && includes(["matched","confirmed"],item.text("matchState"))
+}
+
+export func memberOptions(raw: string) Json {
+    reply := readJson(raw)
+    if reply.text("error") != "" { return Json { error: reply.text("error") } }
+    if reply.get("members").kind() != "array" { return Json { error: "Could not load members." } }
+    var members: Json[] = []
+    for item in reply.rows("members") {
+        id := item.text("userId")
+        email := item.text("email")
+        name := item.text("name")
+        if item.get("userId").kind() != "string" || trim(id) == "" || (name == "" && email == "") { continue }
+        label := name == "" ? email : email == "" ? name : name + " (" + email + ")"
+        members.push(Json { id, label })
+    }
+    return Json { members }
+}
+
+export func hasMember(options: Json, id: string) bool {
+    if id == "" || options.text("error") != "" { return false }
+    for member in options.rows("members") {
+        if member.text("id") == id { return true }
+    }
+    return false
+}
+
+// Recheck the current checklist and the offered member, not just the
+// enabled state of a button rendered before a refresh.
+export func transferRequest(view: string, itemId: string, action: string, target: string, options: Json) Json {
+    current := readJson(view)
+    source := current.get("source")
+    id := source.text("id")
+    if !needsMember(action) || source.text("status") != "open" || current.text("id") != id || source.get("id").kind() != "string" ||
+        trim(id) == "" || id == "." || id == ".." || trim(itemId) == "" || itemId == "." || itemId == ".." {
+        return Json { error: "Choose an open checklist item." }
+    }
+    if !hasMember(options,target) { return Json { error: "Choose a member." } }
+    for item in source.rows("items") {
+        if item.get("id").kind() != "string" || item.text("id") != itemId { continue }
+        if !itemActionable(item) || !includes(strings(item.rows("actions")),action) { break }
+        path := "/offboardings/" + encodeUrlComponent(id) + "/items/" + encodeUrlComponent(itemId) + "/action"
+        return Json { method: "POST", path, body: Json { action, targetUserId: target } }
+    }
+    return Json { error: "This action is no longer available. Rescan to update the checklist." }
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+    import { present } from "./checklist"
+
+    [test]
+    func only_offered_member_and_actionable_current_item_can_prepare_transfer() {
+        resourceItem := Json {
+            id: "resource", kind: "resource", title: "Release service", detail: jsonValue(null),
+            pluginId: "aws", providerName: "AWS", accountId: "20000000-0000-4000-8000-000000000033",
+            accountName: "Production", resourceId: "api", resourceTypeId: "service",
+            confidence: "alias", matchReason: "Owned by alias.", matchState: "matched",
+            actions: ["transfer-ownership"], status: "open", resolution: jsonValue(null),
+            lastError: jsonValue(null), note: jsonValue(null), resolvedByName: jsonValue(null),
+            resolvedAt: jsonValue(null), firstSeenAt: "2026-12-15T10:00:00Z", lastSeenAt: "2026-12-15T10:00:00Z"
+        }
+        checklist := Json {
+            id: "off-1",
+            email: "avery@example.org",
+            name: "Avery Example",
+            aliases: ["ops-user"],
+            status: "open",
+            source: "manual",
+            startedByName: "Reviewer",
+            createdAt: "2026-12-15T10:00:00Z",
+            scanTruncated: false,
+            progress: Json { total: 3, resolved: 0, open: 3, failed: 0, unconfirmed: 1 },
+            items: [
+                Json {
+                    id: "cloud", kind: "principal", title: "Cloud principal",
+                    confidence: "possible", matchReason: "Similar name.", matchState: "unconfirmed",
+                    actions: ["revoke"], status: "open"
+                },
+                resourceItem,
+                Json {
+                    id: "rotation", kind: "on-call", title: "Team rotation",
+                    confidence: "exact", matchReason: "Assigned to this rotation.", matchState: "matched",
+                    actions: ["reassign-on-call", "remove-from-rotation"], status: "open"
+                }
+            ]
+        }
+        offered := present("detail", checklist.encode(), "")
+        members := memberOptions(Json {
+            members: [Json { userId: "other", name: "Sam Example", email: "sam@example.org" }]
+        }.encode())
+
+        validIds := ["resource", "rotation"]
+        validActions := ["transfer-ownership", "reassign-on-call"]
+        var idx = 0
+        for idx < validIds.length {
+            id := validIds[idx]
+            action := validActions[idx]
+            assertJsonEq(
+                transferRequest(offered, id, action, "other", members),
+                Json {
+                    method: "POST",
+                    path: "/offboardings/off-1/items/" + id + "/action",
+                    body: Json { action: action, targetUserId: "other" }
+                }
+            )
+            for badUser in ["", "not-listed"] {
+                assert(transferRequest(offered, id, action, badUser, members).text("error") != "")
+            }
+            idx = idx + 1
+        }
+
+        badIds := ["cloud", "resource", "rotation", "..", "missing"]
+        badActions := ["transfer-ownership", "reassign-on-call", "remove-from-rotation", "transfer-ownership", "transfer-ownership"]
+        var bi = 0
+        for bi < badIds.length {
+            assert(transferRequest(offered, badIds[bi], badActions[bi], "other", members).text("error") != "")
+            bi = bi + 1
+        }
+
+        closed := present("detail", checklist.set("status", "completed").encode(), "")
+        assert(transferRequest(closed, "resource", "transfer-ownership", "other", members).text("error") != "")
+
+        for stateVal in ["matched", "confirmed", "unconfirmed", "rejected"] {
+            for statusVal in ["open", "failed", "done", "skipped", "gone"] {
+                row := resourceItem.set("matchState", stateVal).set("status", statusVal)
+                current := present("detail", checklist.set("items", [row]).encode(), "")
+                expectedActionable := (stateVal == "matched" || stateVal == "confirmed") &&
+                    (statusVal == "open" || statusVal == "failed")
+                actualPost := transferRequest(current, "resource", "transfer-ownership", "other", members).text("method") == "POST"
+                assertEq(actualPost, expectedActionable)
+                assertEq(itemActionable(row), expectedActionable)
+            }
+        }
+    }
+}

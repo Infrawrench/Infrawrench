@@ -1,0 +1,57 @@
+import { readJson } from "std/json"
+import { parseNumber } from "std/math"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { sshKeys } from "@infrawrench/ship-providers/ssh/keys"
+import { orgRequest } from "../organization"
+import { serviceInput } from "../services/form"
+
+// Which login, port and key to reach a host with.
+
+export func keysOf(org: string, token: string) Json {
+    data := org == "" ? sshKeys(Json { action: "list", path: localAccountDbPath() }) : readJson(orgRequest(org, token, "GET", "/ssh-keys", ""))
+    var keys: Json[] = []
+    // An imported key only has its public half on the server.
+    for key in data.list() { if !key.flag("isImported") { keys.push(key) } }
+    return Json { keys, "error": data.text("error") }
+}
+
+export func KeyChoices(keys: Json[], loading: bool, selected: string, disabled: bool, local: bool, pick: (id: string) => void) {
+    return (
+        <div class="flex flex-col gap-1">
+            <span class="text-xs text-on-surface-muted">SSH key</span>
+            {loading ? <span class="text-xs text-on-surface-faint">Loading keys…</span> : keys.length == 0 ? (
+                <span class="text-xs text-on-surface-faint whitespace-normal">{local ? "No SSH keys are stored on this computer." : "No SSH keys found. Go to Settings to create one."}</span>
+            ) : (
+                <div class="flex flex-col gap-0.5 max-h-40 overflow-y-auto border border-border rounded-lg p-1" role="radiogroup" ariaLabel="SSH key">
+                    {keys.map((key) => (
+                        <label class={selected == key.text("id") ? "flex items-center gap-2 px-2 py-1.5 rounded bg-accent-muted text-accent-on-muted text-xs" : "flex items-center gap-2 px-2 py-1.5 rounded text-on-surface-tertiary text-xs hover:bg-surface-overlay"}>
+                            <input type="radio" name="host-key" ariaLabel={key.text("name")} disabled={disabled} checked={selected == key.text("id")} onChange={(on: bool) => { if on { pick(key.text("id")) } }} />
+                            <span class="flex-1 truncate font-mono">{key.text("name")}</span>
+                            <span class="truncate">{key.text("ownerName")}</span>
+                        </label>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func LoginFields(username: string, port: string, disabled: bool, named: (value: string) => void, ported: (value: string) => void) {
+    return (
+        <div class="flex gap-3">
+            <div class="flex-1 flex flex-col gap-1">
+                <label htmlFor="host-login" class="text-xs text-on-surface-muted">SSH username</label>
+                <input id="host-login" spellCheck={false} disabled={disabled} class={serviceInput() + " font-mono"} value={username} onInput={(v: string) => { named(v) }} />
+            </div>
+            <div class="w-28 flex flex-col gap-1">
+                <label htmlFor="host-port" class="text-xs text-on-surface-muted">SSH port</label>
+                <input id="host-port" type="number" disabled={disabled} class={serviceInput()} value={port} onInput={(v: string) => { ported(v) }} />
+            </div>
+        </div>
+    )
+}
+
+export func portNumber(text: string) number {
+    value := parseNumber(text)
+    return value > 0 ? value : 0
+}

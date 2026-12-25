@@ -1,0 +1,348 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, isoMillis, dayInZone, wallMillis } from "std/time"
+import { trim, len, substring, indexOf, join } from "std/str"
+import { floor, min, round, finite } from "std/math"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted, slice } from "std/collections"
+import { compareLabels } from "std/intl"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ddGet, ddPost } from "./api"
+
+export func DD_MAX_POINTS_PER_SERIES() number { return 1440 }
+func MAX_OPTIONS() number { return 2000 }
+func METRIC_LIST_LOOKBACK_S() number { return 7 * 86400 }
+func TAG_WINDOW_S() number { return 7 * 86400 }
+func MAX_LABEL_LENGTH() number { return 120 }
+func DEFAULT_MAX_ROWS() number { return 50000 }
+func DAY_MS() number { return 86400000 }
+
+func isMetricName(s: string) bool {
+    return testPattern("^[A-Za-z][A-Za-z0-9_.]{0,199}$", "", s)
+}
+
+func isTagKey(s: string) bool {
+    return testPattern("^[A-Za-z][A-Za-z0-9_.:/\\-]{0,199}$", "", s)
+}
+
+export func isBusinessMetricDay(day: string) bool {
+    if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", day) { return false }
+    ms := isoMillis(day + "T00:00:00Z")
+    if !finite(ms) { return false }
+    return substring(isoFromMillis(ms), 0, 10) == day
+}
+
+export func isValidTimezone(tz: string) bool {
+    if !testPattern("^[A-Za-z0-9_+\\-/]{1,64}$", "", tz) { return false }
+    return dayInZone(0, tz) != ""
+}
+
+export func nextBusinessMetricDay(day: string) string {
+    ms := isoMillis(day + "T00:00:00Z") + DAY_MS()
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+export func zonedDayStartMs(day: string, timezone: string) number {
+    naive := isoMillis(day + "T00:00:00Z")
+    if timezone == "UTC" { return naive }
+    w1 := wallMillis(naive, timezone)
+    if !finite(w1) { return naive }
+    guess1 := naive - (w1 - naive)
+    w2 := wallMillis(guess1, timezone)
+    if !finite(w2) { return guess1 }
+    return naive - (w2 - guess1)
+}
+
+export func parseDatadogMetricParams(params: Json) Json {
+    metric := trim(params.text("metric"))
+    if metric == "" { return Json { ok: false, error: "Pick a Datadog metric." } }
+    if !isMetricName(metric) {
+        return Json { ok: false, error: "\"" + metric + "\" is not a Datadog metric name." }
+    }
+    rawScope := trim(params.text("scope"))
+    scope := rawScope != "" ? rawScope : "*"
+    if testPattern("[{}\\n\\r]", "", scope) || len(scope) > 1000 {
+        return Json { ok: false, error: "The scope is a list of tags such as env:prod,service:web." }
+    }
+    groupBy := trim(params.text("groupBy"))
+    if groupBy != "" && !isTagKey(groupBy) {
+        return Json { ok: false, error: "\"" + groupBy + "\" is not a Datadog tag key." }
+    }
+    rawSpace := trim(params.text("spaceAggregation"))
+    space := rawSpace != "" ? rawSpace : "sum"
+    if !includes(["sum", "avg", "min", "max"], space) {
+        return Json { ok: false, error: "\"" + space + "\" is not a way to combine sources." }
+    }
+    rawRollup := trim(params.text("rollup"))
+    rollup := rawRollup != "" ? rawRollup : "sum"
+    if !includes(["sum", "avg", "min", "max", "count"], rollup) {
+        return Json { ok: false, error: "\"" + rollup + "\" is not a rollup method." }
+    }
+    return Json {
+        ok: true,
+        params: Json {
+            metric,
+            scope,
+            groupBy,
+            spaceAggregation: space,
+            rollup,
+            asCount: trim(params.text("valueMode")) == "count"
+        }
+    }
+}
+
+export func datadogMetricQuery(p: Json) string {
+    gb := p.text("groupBy")
+    groups := gb != "" ? " by {" + gb + "}" : ""
+    asCountSuffix := p.flag("asCount") ? ".as_count()" : ""
+    return p.text("spaceAggregation") + ":" + p.text("metric") + "{" + p.text("scope") + "}" + groups + asCountSuffix
+}
+
+func fetchMetricTags(cfg: Json, httpService: HttpHostServices, metric: string) Json {
+    res := ddGet(cfg, httpService, "/api/v2/metrics/" + pathEncode(metric) + "/all-tags", Json {
+        "window[seconds]": TAG_WINDOW_S()
+    })
+    if !res.flag("ok") { return res }
+    var tags: string[] = []
+    for t in res.get("body").get("data").get("attributes").rows("tags") {
+        s := t.asText()
+        if s != "" { tags.push(s) }
+    }
+    return Json { ok: true, tags }
+}
+
+export func listDatadogMetricSourceOptions(
+    cfg: Json,
+    httpService: HttpHostServices,
+    fieldKey: string,
+    params: Json,
+    nowMs: number
+) Json {
+    effectiveNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    if fieldKey == "metric" {
+        res := ddGet(cfg, httpService, "/api/v1/metrics", Json {
+            from: floor(effectiveNow / 1000) - METRIC_LIST_LOOKBACK_S()
+        })
+        if !res.flag("ok") { return res }
+        seen := dict<bool>()
+        var uniq: string[] = []
+        for m in res.get("body").rows("metrics") {
+            s := m.asText()
+            if s != "" && !seen.has(s) {
+                seen.put(s, true)
+                uniq.push(s)
+            }
+        }
+        ordered := sorted(uniq, (a: string, b: string) => compareLabels(a, b))
+        capped := slice(ordered, 0, min(MAX_OPTIONS(), ordered.length))
+        var opts: Json[] = []
+        for m in capped { opts.push(Json { id: m, label: m }) }
+        return Json { ok: true, options: opts }
+    }
+
+    if fieldKey == "scope" {
+        metric := trim(params.text("metric"))
+        allOpt := Json { id: "*", label: "Every source", description: "No tag filter" }
+        if !isMetricName(metric) {
+            return Json { ok: true, options: [allOpt] }
+        }
+        tRes := fetchMetricTags(cfg, httpService, metric)
+        if !tRes.flag("ok") { return tRes }
+        seen := dict<bool>()
+        var uniq: string[] = []
+        for t in tRes.rows("tags") {
+            s := t.asText()
+            if s != "" && !seen.has(s) {
+                seen.put(s, true)
+                uniq.push(s)
+            }
+        }
+        ordered := sorted(uniq, (a: string, b: string) => compareLabels(a, b))
+        capped := slice(ordered, 0, min(MAX_OPTIONS(), ordered.length))
+        var opts: Json[] = [allOpt]
+        for t in capped { opts.push(Json { id: t, label: t }) }
+        return Json { ok: true, options: opts }
+    }
+
+    if fieldKey == "groupBy" {
+        metric := trim(params.text("metric"))
+        noneOpt := Json { id: "", label: "No breakdown", description: "One value per day" }
+        if !isMetricName(metric) {
+            return Json { ok: true, options: [noneOpt] }
+        }
+        tRes := fetchMetricTags(cfg, httpService, metric)
+        if !tRes.flag("ok") { return tRes }
+        counts := dict<number>()
+        for t in tRes.rows("tags") {
+            tag := t.asText()
+            colon := indexOf(tag, ":")
+            k := colon >= 0 ? substring(tag, 0, colon) : tag
+            if k != "" {
+                counts.put(k, counts.getOr(k, 0) + 1)
+            }
+        }
+        ordered := sorted(counts.keys(), (a: string, b: string) => compareLabels(a, b))
+        capped := slice(ordered, 0, min(MAX_OPTIONS(), ordered.length))
+        var opts: Json[] = [noneOpt]
+        for k in capped {
+            n := counts.getOr(k, 0)
+            opts.push(Json {
+                id: k,
+                label: k,
+                description: "" + n + (n == 1 ? " value" : " values")
+            })
+        }
+        return Json { ok: true, options: opts }
+    }
+
+    return Json { ok: true, options: [] }
+}
+
+export func rollupSecondsFor(fromDay: string, toDay: string, timezone: string) number {
+    endDay := nextBusinessMetricDay(toDay)
+    var day = fromDay
+    for day <= endDay {
+        if zonedDayStartMs(day, timezone) % 3600000 != 0 {
+            return 900
+        }
+        day = nextBusinessMetricDay(day)
+    }
+    return 3600
+}
+
+func labelOfGroupTags(groupTags: Json[]) string {
+    if groupTags.length == 0 { return "" }
+    var vals: string[] = []
+    for gt in groupTags {
+        t := gt.asText()
+        colon := indexOf(t, ":")
+        vals.push(colon >= 0 ? substring(t, colon + 1, len(t)) : t)
+    }
+    joined := join(vals, ", ")
+    return len(joined) > MAX_LABEL_LENGTH() ? substring(joined, 0, MAX_LABEL_LENGTH()) : joined
+}
+
+export func runDatadogMetricSource(
+    cfg: Json,
+    httpService: HttpHostServices,
+    params: Json,
+    rangeObj: Json,
+    signal: Json,
+    nowMs: number
+) Json {
+    pRes := parseDatadogMetricParams(params)
+    if !pRes.flag("ok") { return pRes }
+    p := pRes.get("params")
+
+    fromDay := rangeObj.text("from")
+    toDay := rangeObj.text("to")
+    timezone := rangeObj.text("timezone")
+    if !isBusinessMetricDay(fromDay) || !isBusinessMetricDay(toDay) || toDay < fromDay {
+        return Json { ok: false, error: "The import window must be two YYYY-MM-DD days, oldest first." }
+    }
+    if !isValidTimezone(timezone) {
+        return Json { ok: false, error: "Unknown timezone \"" + timezone + "\"." }
+    }
+
+    effectiveNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    startMs := zonedDayStartMs(fromDay, timezone)
+    endMs := min(zonedDayStartMs(nextBusinessMetricDay(toDay), timezone), effectiveNow)
+    reqMaxRows := rangeObj.num("maxRows")
+    maxRows := reqMaxRows > 0 ? min(reqMaxRows, DEFAULT_MAX_ROWS()) : DEFAULT_MAX_ROWS()
+    intervalS := rollupSecondsFor(fromDay, toDay, timezone)
+    intervalMs := intervalS * 1000
+    chunkMs := DD_MAX_POINTS_PER_SERIES() * intervalMs
+    baseQuery := datadogMetricQuery(p)
+    query := baseQuery + ".rollup(" + p.text("rollup") + ", " + intervalS + ")"
+
+    var points: Json[] = []
+    var calls = 0
+    labels := dict<bool>()
+    var chunkStart = startMs
+    for chunkStart < endMs {
+        if signal.present() && signal.flag("aborted") {
+            return Json { ok: false, error: "The run was cancelled." }
+        }
+        chunkEnd := min(chunkStart + chunkMs, endMs)
+        res := ddPost(cfg, httpService, "/api/v2/query/timeseries", Json {}, Json {
+            data: Json {
+                "type": "timeseries_request",
+                attributes: Json {
+                    from: chunkStart,
+                    to: chunkEnd,
+                    interval: intervalMs,
+                    queries: [Json { data_source: "metrics", name: "a", query }]
+                }
+            }
+        })
+        if !res.flag("ok") { return res }
+        calls = calls + 1
+        body := res.get("body")
+        errs := body.get("errors")
+        if errs.kind() == "string" && errs.asText() != "" {
+            return Json { ok: false, error: "Datadog rejected the query: " + errs.asText() }
+        }
+        if errs.kind() == "array" && errs.list().length > 0 {
+            var errParts: string[] = []
+            for eItem in errs.list() {
+                errParts.push(eItem.kind() == "object" ? eItem.encode() : eItem.asText())
+            }
+            return Json { ok: false, error: "Datadog rejected the query: " + join(errParts, ",") }
+        }
+        attrs := body.get("data").get("attributes")
+        var times: number[] = []
+        for tNode in attrs.rows("times") {
+            t := tNode.asNum()
+            times.push(t < 1000000000000 ? t * 1000 : t)
+        }
+        if times.length >= 2 && times[1] - times[0] != intervalMs {
+            widened := round((times[1] - times[0]) / 1000)
+            return Json {
+                ok: false,
+                error: "Datadog widened the rollup to " + widened + "s. Import a shorter window."
+            }
+        }
+        series := attrs.rows("series")
+        values := attrs.rows("values")
+        var i = 0
+        for i < series.length {
+            s := series[i]
+            row := i < values.length ? values[i].list() : []
+            label := labelOfGroupTags(s.rows("group_tags"))
+            if label != "" { labels.put(label, true) }
+            var j = 0
+            for j < times.length {
+                timestamp := times[j]
+                valNode := j < row.length ? row[j] : jsonValue(null)
+                j = j + 1
+                if valNode.kind() != "number" || !finite(valNode.asNum()) { continue }
+                if timestamp < startMs || timestamp >= endMs { continue }
+                var pt = Json { date: dayInZone(timestamp, timezone), value: valNode.asNum() }
+                if label != "" { pt = pt.set("label", jsonValue(label)) }
+                points.push(pt)
+                if points.length > maxRows {
+                    return Json {
+                        ok: false,
+                        error: "Datadog returned more than " + maxRows + " points. Import a shorter window or a coarser breakdown."
+                    }
+                }
+            }
+            i = i + 1
+        }
+        chunkStart = chunkStart + chunkMs
+    }
+
+    ordered := sorted(points, (a: Json, b: Json) => compareLabels(a.text("date"), b.text("date")))
+    gb := p.text("groupBy")
+    labelCount := labels.keys().length
+    breakdown := gb != "" ? ", " + labelCount + " " + gb + (labelCount == 1 ? " value" : " values") : ""
+    unitWord := intervalS == 3600 ? "hourly" : "15-minute"
+    note := "Read " + ordered.length + " " + unitWord + " points of " + baseQuery + breakdown + " (" + calls + (calls == 1 ? " request" : " requests") + ")."
+    return Json {
+        ok: true,
+        result: Json {
+            points: ordered,
+            notes: [note]
+        }
+    }
+}

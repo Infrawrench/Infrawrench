@@ -1,0 +1,184 @@
+import { readJson, jsonValue, indexBy } from "std/json"
+import { round } from "std/math"
+import { map, sorted, unique, includes } from "std/collections"
+import { compareLabels } from "std/intl"
+import { isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { join } from "std/str"
+import { textOr, strings } from "../records"
+import { checkTypes, scoreLimits } from "./definitions"
+
+export func tierLabel(item: Json) string {
+    return item.get("tier").present() ? "Tier " + item.text("tier") : "Untiered"
+}
+
+export func scoreBadge(result: Json, cards: Json) Json {
+    if !result.get("score").present() { return Json { text: "Not scored", color: "" } }
+    card := cards.get(result.text("scorecardId"))
+    var color = ""
+    for level in card.rows("levels") {
+        if level.text("key") == result.text("level") {
+            value := level.text("color")
+            if testPattern("^#[0-9a-fA-F]{6}$","",value) { color = value }
+            break
+        }
+    }
+    text := textOr(result.text("levelName"),"No level") + " · " + round(result.num("score")) + "%"
+    return Json { text, color }
+}
+
+func history(points: Json[]) Json {
+    var readings: Json[] = []
+    for point in points {
+        if point.get("score").present() {
+            readings.push(Json { timestamp: isoMillis(point.text("day") + "T00:00:00Z"), value: point.get("score") })
+        }
+    }
+    if readings.length == 0 { return jsonValue(null) }
+    return Json {
+        title: "Score history", series: [Json { unit: "%", label: "Score", points: readings }],
+        timeRangeLabel: "Last " + scoreLimits().text("historyDays") + " days, one point per day"
+    }
+}
+
+export func serviceScores(raw: string, definitions: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    cards := indexBy(readJson(definitions).rows("scorecards"),"id")
+    var results: Json[] = []
+    for result in data.rows("results") {
+        chart := history(data.get("history").rows(result.text("scorecardId")))
+        results.push(result.merge(scoreBadge(result,cards)).set("chart",chart))
+    }
+    return Json { results }.encode()
+}
+
+func cardSummary(card: Json) string {
+    tiers := map(card.rows("applicableTiers"),(t: Json) => "Tier " + t.asText())
+    scope := tiers.length == 0 ? "every service" : join(tiers,", ")
+    return "" + card.rows("checks").length + " checks · " + card.rows("levels").length + " levels · " + scope
+}
+
+func matrixCell(card: Json, service: Json, result: Json, byId: Json) Json {
+    cell := Json { id: card.get("id"), name: card.get("name") }
+    if !result.present() {
+        tiers := strings(card.rows("applicableTiers"))
+        applies := card.flag("enabled") && (tiers.length == 0 || includes(tiers,service.text("tier")))
+        return cell.set("status",applies ? "Pending" : "Not applicable")
+    }
+    var failing: string[] = []
+    for check in result.rows("checks") {
+        if includes(["fail","error"],check.text("status")) { failing.push(check.text("type")) }
+    }
+    level := result.get("level").present() ? result.text("level") : "__none__"
+    return cell.merge(scoreBadge(result,byId)).merge(Json { level, failing })
+}
+
+export func scoreOverview(raw: string) string {
+    data := readJson(raw)
+    if data.text("error") != "" { return raw }
+    cards := map(data.rows("scorecards"),(card: Json) => card.set("summary",cardSummary(card)))
+    byId := indexBy(cards,"id")
+    var results = Json {}
+    for item in data.rows("results") {
+        service := item.text("serviceId")
+        var row = results.get(service).present() ? results.get(service) : Json {}
+        row = row.set(item.text("scorecardId"),item)
+        results = results.set(service,row)
+    }
+    var owners: string[] = []
+    var services: Json[] = []
+    for service in data.rows("services") {
+        team := service.text("ownerTeam")
+        if team != "" { owners.push(team) }
+        tier := service.get("tier").present() ? service.get("tier") : jsonValue("none")
+        subtitle := tierLabel(service) + (team == "" ? "" : " · " + team)
+        row := results.get(service.text("id"))
+        cells := map(cards,(card: Json) => matrixCell(card,service,row.get(card.text("id")),byId))
+        services.push(service.merge(Json { tier, subtitle, cells }))
+    }
+    names := sorted(unique(owners),(a: string,b: string) => compareLabels(a,b))
+    teams := map(names,(name: string) => Json { name })
+    types := map(checkTypes(),(def: Json) => Json { "type": def.get("type"), label: def.get("label") })
+    return Json { teams, types, cards, services }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func sampleOverview() Json {
+        card := Json {
+            id: "readiness",
+            name: "Production readiness",
+            description: "Ownership, reliability, recoverability, security and cost basics for every service.",
+            checks: [
+                Json { id: "has_owner", "type": "has_owner", name: null, weight: 2, params: Json {} },
+                Json { id: "has_on_call", "type": "has_on_call", name: null, weight: 2, params: Json {} },
+                Json {
+                    id: "slo_within_budget",
+                    "type": "slo_within_budget",
+                    name: null,
+                    weight: 2,
+                    params: Json { minBudgetRemainingPercent: 0 }
+                }
+            ],
+            levels: [
+                Json { key: "bronze", name: "Bronze", minScore: 50, color: "#b0793e" },
+                Json { key: "silver", name: "Silver", minScore: 75, color: "#9aa4ad" },
+                Json { key: "gold", name: "Gold", minScore: 90, color: "#d4a72c" }
+            ],
+            applicableTiers: [],
+            alertOnLevelDrop: true,
+            enabled: true,
+            createdAt: "2026-12-15T10:00:00Z",
+            updatedAt: "2026-12-15T10:00:00Z",
+            lastEvaluatedAt: "2026-12-15T10:00:00Z",
+            isDefault: true
+        }
+        return Json {
+            scorecards: [card],
+            services: [
+                Json { id: "payments", name: "Checkout API", slug: "checkout-api", tier: 1, ownerTeam: "Payments" },
+                Json { id: "archive", name: "Archive", slug: "cold-store", tier: null, ownerTeam: null }
+            ],
+            results: [
+                Json {
+                    scorecardId: "readiness",
+                    scorecardName: "Production readiness",
+                    score: 67,
+                    level: "bronze",
+                    levelName: "Bronze",
+                    serviceId: "payments",
+                    evaluatedAt: "2026-12-15T10:00:00Z",
+                    checks: [
+                        Json { checkId: "has_owner", "type": "has_owner", name: "Has an owner", weight: 2, status: "pass", detail: null },
+                        Json { checkId: "has_on_call", "type": "has_on_call", name: "Has an on-call schedule", weight: 2, status: "pass", detail: null },
+                        Json { checkId: "slo_within_budget", "type": "slo_within_budget", name: "SLO within budget", weight: 2, status: "fail", detail: "Budget exhausted." }
+                    ]
+                }
+            ]
+        }
+    }
+
+    [test]
+    func matrix_distinguishes_pending_disabled_below_threshold_and_failing_data() {
+        base := sampleOverview()
+        firstResult := base.rows("results")[0]
+        checks := firstResult.rows("checks")
+        firstCheckType := checks[0].text("type")
+        updatedChecks := [checks[0].set("status", "error"), checks[1], checks[2]]
+        updatedResult := firstResult.set("level", jsonValue(null)).set("checks", updatedChecks)
+
+        cards := base.rows("scorecards")
+        disabledCard := cards[0].set("id", "disabled").set("enabled", false)
+        data := base.set("scorecards", [cards[0], disabledCard]).set("results", [updatedResult])
+
+        rows := readJson(scoreOverview(data.encode())).rows("services")
+        firstCell := rows[0].rows("cells")[0]
+        assertEq(firstCell.text("level"), "__none__")
+        assert(includes(strings(firstCell.rows("failing")), firstCheckType))
+        assertEq(rows[1].rows("cells")[0].text("status"), "Pending")
+        assertEq(rows[1].rows("cells")[1].text("status"), "Not applicable")
+    }
+}

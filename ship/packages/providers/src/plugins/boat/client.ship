@@ -1,0 +1,926 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, join, len, startsWith } from "std/str"
+import { fixed, finite, trunc, parseNumber } from "std/math"
+import { now } from "std/time"
+import { uuid } from "std/crypto"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes } from "std/collections"
+import {
+    buildCostEstimate,
+    decodePromptArgs,
+    pathEncode
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, keepIfAble, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    makeBoatConfig,
+    boatGet,
+    boatPost,
+    boatPatch,
+    boatPut,
+    boatDelete,
+    listOf,
+    listSandboxes
+} from "./api"
+import {
+    boatCiPreflight,
+    boatCiStart,
+    boatCiStatus,
+    boatCiTeardown,
+    boatCiListTagged
+} from "./ci_executor"
+import { fetchBoatCosts } from "./cost_data"
+import { buildCreateConfig, noneSentinel } from "./create_config"
+import {
+    externalOf,
+    mapApiKey,
+    mapEnvironment,
+    mapSandbox,
+    mapSavedSnapshot,
+    mapWebhook,
+    parseEnv,
+    parseLabels,
+    sandboxSizeIds,
+    webhookEvents
+} from "./mappers"
+import { quotasFrom } from "./quotas"
+import {
+    cmdAuthorizeSshKey,
+    cmdHostPort,
+    cmdResume,
+    cmdFork,
+    cmdSaveSnapshot,
+    cmdPrompt,
+    cmdSetEnvVar,
+    cmdDeleteEnvVar,
+    renderBoatDetail,
+    renderBoatSidebarItem
+} from "./render"
+import { hoursPerMonth, hourlyPrice, sizeById } from "./sizes"
+
+func cacheTtlMs() number { return 60000 }
+func maxTtlSeconds() number { return 2592000 }
+func webhookSecretField() string { return "signingSecret" }
+func hostedUrlsField() string { return "hostedUrls" }
+
+func trimmed(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return trim(v.asText())
+}
+
+func picked(v: Json) string {
+    s := trimmed(v)
+    return s == noneSentinel() ? "" : s
+}
+
+func sizeOf(v: Json) Json {
+    s := picked(v)
+    if s == "" { return Json { ok: true, value: "", error: "" } }
+    if !includes(sandboxSizeIds(), s) {
+        return Json { ok: false, value: "", error: "boat plugin: unknown size \"" + s + "\"" }
+    }
+    return Json { ok: true, value: s, error: "" }
+}
+
+export func ttlOf(raw: string) Json {
+    s := trim(raw)
+    if s == "" { return Json { ok: true, mode: "unset", value: 0, error: "" } }
+    if s == noneSentinel() { return Json { ok: true, mode: "null", value: 0, error: "" } }
+    n := parseNumber(s)
+    if !finite(n) || trunc(n) != n || n < 1 || n > maxTtlSeconds() {
+        return Json { ok: false, mode: "error", value: 0, error: "boat plugin: auto-stop is 1 to 2592000 seconds (30 days)" }
+    }
+    return Json { ok: true, mode: "number", value: n, error: "" }
+}
+
+export func parseEvents(text: string) Json {
+    valid := webhookEvents()
+    var events: string[] = []
+    matches := findMatches("[^,\\s]+", "", text).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length == 0 { continue }
+        ev := trim(parts[0].asText())
+        if ev == "" { continue }
+        if !includes(valid, ev) {
+            return Json { ok: false, events: [], error: "boat plugin: unknown webhook event \"" + ev + "\"" }
+        }
+        if !includes(events, ev) {
+            events.push(ev)
+        }
+    }
+    if events.length == 0 {
+        return Json { ok: false, events: [], error: "boat plugin: choose at least one event" }
+    }
+    return Json { ok: true, events, error: "" }
+}
+
+export func parsePorts(text: string) Json {
+    var ports: number[] = []
+    matches := findMatches("[^,\\s]+", "", text).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length == 0 { continue }
+        part := trim(parts[0].asText())
+        if part == "" { continue }
+        n := parseNumber(part)
+        if !finite(n) || trunc(n) != n || n < 1 || n > 65535 {
+            return Json { ok: false, ports: [], error: "boat plugin: \"" + part + "\" is not a port" }
+        }
+        if !includes(ports, n) {
+            ports.push(n)
+        }
+    }
+    return Json { ok: true, ports, error: "" }
+}
+
+func buildSandboxCreateBody(fields: Json) Json {
+    name := trimmed(fields.get("name"))
+    if len(name) > 120 {
+        return Json { ok: false, body: Json {}, error: "boat plugin: a name is at most 120 characters" }
+    }
+    environment := trimmed(fields.get("environment"))
+    visibility := picked(fields.get("visibility"))
+    labelsRes := parseLabels(fields.text("labels"))
+    if !labelsRes.flag("ok") { return Json { ok: false, body: Json {}, error: labelsRes.text("error") } }
+    envRes := parseEnv(fields.text("env"))
+    if !envRes.flag("ok") { return Json { ok: false, body: Json {}, error: envRes.text("error") } }
+    portsRes := parsePorts(fields.text("hostedPorts"))
+    if !portsRes.flag("ok") { return Json { ok: false, body: Json {}, error: portsRes.text("error") } }
+    ttlRes := ttlOf(fields.text("ttlSeconds"))
+    if !ttlRes.flag("ok") { return Json { ok: false, body: Json {}, error: ttlRes.text("error") } }
+    fromSnap := picked(fields.get("from"))
+    sizeRes := sizeOf(fields.get("size"))
+    if !sizeRes.flag("ok") { return Json { ok: false, body: Json {}, error: sizeRes.text("error") } }
+    setup := fields.text("setupScript")
+
+    var body = Json {}
+    if name != "" { body = body.set("name", jsonValue(name)) }
+    if sizeRes.text("value") != "" { body = body.set("type", jsonValue(sizeRes.text("value"))) }
+    if fromSnap != "" { body = body.set("from", jsonValue(fromSnap)) }
+    if environment == noneSentinel() {
+        body = body.set("noEnv", jsonValue(true))
+    } else if environment != "" {
+        body = body.set("environment", jsonValue(environment))
+    }
+    if ttlRes.text("mode") == "null" {
+        body = body.set("ttlSeconds", jsonValue(null))
+    } else if ttlRes.text("mode") == "number" {
+        body = body.set("ttlSeconds", jsonValue(ttlRes.num("value")))
+    }
+    if visibility == "shared" || visibility == "private" {
+        body = body.set("visibility", jsonValue(visibility))
+    }
+    labelsObj := labelsRes.get("labels")
+    if labelsObj.keys().length > 0 { body = body.set("labels", labelsObj) }
+    envObj := envRes.get("env")
+    if envObj.keys().length > 0 { body = body.set("env", envObj) }
+    if trim(setup) != "" { body = body.set("setupScript", jsonValue(setup)) }
+    portItems := portsRes.rows("ports")
+    if portItems.length > 0 {
+        var hosted: Json[] = []
+        for p in portItems {
+            hosted.push(Json { port: p.asNum() })
+        }
+        body = body.set("hostedPorts", jsonValue(hosted))
+    }
+    return Json { ok: true, body, error: "" }
+}
+
+export func createBoatClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := trimmed(credentials.get("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    org := trimmed(credentials.get("org"))
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    secrets := secretsOf(services)
+    cfg := makeBoatConfig(apiKey, org, caCert)
+
+    var limitsAt = 0
+    var limitsCached = jsonValue(null)
+
+    fetchLimits := () => {
+        if limitsCached.present() && now() - limitsAt <= cacheTtlMs() {
+            return Json { ok: true, limits: limitsCached, error: "" }
+        }
+        res := boatGet(cfg, http, "/limits", Json {})
+        if !res.flag("ok") {
+            limitsCached = jsonValue(null)
+            return Json { ok: false, limits: null, error: res.text("error"), status: res.num("status") }
+        }
+        limitsCached = res.get("body")
+        limitsAt = now()
+        return Json { ok: true, limits: limitsCached, error: "" }
+    }
+
+    fetchSavedSnapshotList := () => {
+        res := boatGet(cfg, http, "/saved-snapshots", Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), snapshots: [], allowance: null, error: res.text("error") }
+        }
+        body := res.get("body")
+        checked := listOf(body, "/saved-snapshots", "snapshots")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, snapshots: [], allowance: null, error: checked.text("error") }
+        }
+        return Json {
+            ok: true,
+            status: 200,
+            snapshots: checked.get("items"),
+            allowance: body.get("allowance"),
+            error: ""
+        }
+    }
+
+    fetchEnvironments := () => {
+        res := boatGet(cfg, http, "/environments", Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        return listOf(res.get("body"), "/environments", "environments")
+    }
+
+    fetchWebhooks := () => {
+        res := boatGet(cfg, http, "/webhooks", Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        return listOf(res.get("body"), "/webhooks", "webhooks")
+    }
+
+    fetchApiKeys := () => {
+        res := boatGet(cfg, http, "/api-keys", Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        return listOf(res.get("body"), "/api-keys", "apiKeys")
+    }
+
+    fetchSandbox := (id: string) => {
+        res := boatGet(cfg, http, "/sandboxes/" + pathEncode(id), Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, sandbox: null, error: res.text("error") }
+        }
+        sb := res.get("body").get("sandbox")
+        if sb.kind() != "object" {
+            return Json { ok: false, sandbox: null, error: "boat plugin: sandbox " + id + " not found" }
+        }
+        return Json { ok: true, sandbox: sb, error: "" }
+    }
+
+    readHostedUrls := (resourceId: string) => {
+        kept := readKept(secrets, resourceId, hostedUrlsField())
+        parsed := readJson(kept.text("value"))
+        return kept.set("urls", parsed.kind() == "object" ? parsed : Json {})
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == "sandbox" {
+            res := listSandboxes(cfg, http, true)
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapSandbox(s, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "saved-snapshot" {
+            res := fetchSavedSnapshotList()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for s in res.rows("snapshots") { out.push(mapSavedSnapshot(s, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "environment" {
+            res := fetchEnvironments()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for e in res.rows("items") { out.push(mapEnvironment(e, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "webhook" {
+            res := fetchWebhooks()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for w in res.rows("items") { out.push(mapWebhook(w, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "api-key" {
+            res := fetchApiKeys()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for k in res.rows("items") { out.push(mapApiKey(k, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        return Json { ok: false, items: [], error: "boat plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalOf(resourceId)
+        if typeId == "sandbox" {
+            res := fetchSandbox(id)
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapSandbox(res.get("sandbox"), accountId), error: "" }
+        }
+        if typeId == "saved-snapshot" {
+            res := boatGet(cfg, http, "/saved-snapshots/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            snap := res.get("body").get("snapshot")
+            if snap.kind() != "object" {
+                return Json { ok: false, item: null, error: "boat plugin: " + typeId + " " + id + " not found" }
+            }
+            return Json { ok: true, item: mapSavedSnapshot(snap, accountId), error: "" }
+        }
+        if typeId == "webhook" {
+            res := boatGet(cfg, http, "/webhooks/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            wh := res.get("body").get("webhook")
+            if wh.kind() != "object" {
+                return Json { ok: false, item: null, error: "boat plugin: " + typeId + " " + id + " not found" }
+            }
+            return Json { ok: true, item: mapWebhook(wh, accountId), error: "" }
+        }
+        listRes := listResourcesImpl(typeId, accountId)
+        if !listRes.flag("ok") { return Json { ok: false, item: null, error: listRes.text("error") } }
+        for r in listRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, item: r, error: "" }
+            }
+        }
+        return Json { ok: false, item: null, error: "boat plugin: " + typeId + " " + id + " not found" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesImpl(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        id := externalOf(resourceId)
+        if typeId == "sandbox" && outputKey == "desktopUrl" {
+            res := fetchSandbox(id)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.get("sandbox").text("desktopUrl")))
+        }
+        if typeId == "sandbox" && outputKey == "hostedUrls" {
+            kept := readHostedUrls(resourceId)
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            urls := kept.get("urls")
+            var vals: string[] = []
+            for k in urls.keys() { vals.push(urls.text(k)) }
+            return ClientReply.Ok(jsonValue(join(vals, "\n")))
+        }
+        if typeId == "webhook" && outputKey == "signingSecret" {
+            kept := readKept(secrets, resourceId, webhookSecretField())
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            secret := trim(kept.text("value"))
+            if secret != "" { return ClientReply.Ok(jsonValue(secret)) }
+            return ClientReply.Err("boat shows a webhook's signing secret only when it is created or rotated. Rotate it from Infrawrench to store a new one.", 0)
+        }
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.get("item").get("resolvedOutputs").text(outputKey)))
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        var limitsVal = jsonValue(null)
+        var envs: Json[] = []
+        var snaps: Json[] = []
+        var sandboxes: Json[] = []
+        if typeId == "sandbox" {
+            lRes := fetchLimits()
+            if lRes.flag("ok") { limitsVal = lRes.get("limits") }
+            eRes := fetchEnvironments()
+            if eRes.flag("ok") { envs = eRes.rows("items") }
+            sRes := fetchSavedSnapshotList()
+            if sRes.flag("ok") { snaps = sRes.rows("snapshots") }
+        } else if typeId == "saved-snapshot" {
+            sbRes := listSandboxes(cfg, http, true)
+            if sbRes.flag("ok") { sandboxes = sbRes.rows("items") }
+        }
+        cfgRes := buildCreateConfig(typeId, limitsVal, envs, snaps, sandboxes)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+        return ClientReply.Ok(cfgRes.get("config"))
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        name := trimmed(fields.get("name"))
+        if typeId == "sandbox" {
+            bodyRes := buildSandboxCreateBody(fields)
+            if !bodyRes.flag("ok") { return ClientReply.Err(bodyRes.text("error"), 0) }
+            res := boatPost(cfg, http, "/sandboxes", bodyRes.get("body"), Json {
+                "Idempotency-Key": uuid()
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            sb := res.get("body").get("sandbox")
+            if sb.kind() != "object" { return ClientReply.Err("boat plugin: create returned no sandbox", 0) }
+            return ClientReply.Ok(mapSandbox(sb, accountId))
+        }
+        if typeId == "saved-snapshot" {
+            if !testPattern("^[a-z0-9][a-z0-9-]{0,62}$", "", name) {
+                return ClientReply.Err("boat plugin: a snapshot name is lowercase letters, digits and dashes, up to 63", 0)
+            }
+            sandboxId := trimmed(fields.get("sandboxId"))
+            if sandboxId == "" { return ClientReply.Err("boat plugin: choose the sandbox to save", 0) }
+            res := boatPost(cfg, http, "/saved-snapshots", Json { name, sandboxId }, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            snap := res.get("body").get("snapshot")
+            if snap.kind() != "object" { return ClientReply.Err("boat plugin: save returned no snapshot", 0) }
+            return ClientReply.Ok(mapSavedSnapshot(snap, accountId))
+        }
+        if typeId == "environment" {
+            if !testPattern("^[a-zA-Z0-9._-]{1,64}$", "", name) {
+                return ClientReply.Err("boat plugin: an environment name is letters, numbers, dot, dash and underscore, up to 64", 0)
+            }
+            res := boatPost(cfg, http, "/environments", Json { name }, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            for e in res.get("body").rows("environments") {
+                if e.text("name") == name {
+                    return ClientReply.Ok(mapEnvironment(e, accountId))
+                }
+            }
+            return ClientReply.Err("boat plugin: the new environment was not in boat's answer", 0)
+        }
+        if typeId == "webhook" {
+            url := trimmed(fields.get("url"))
+            if !startsWith(url, "https://") {
+                return ClientReply.Err("boat plugin: the URL must be HTTPS", 0)
+            }
+            evRes := parseEvents(fields.text("events"))
+            if !evRes.flag("ok") { return ClientReply.Err(evRes.text("error"), 0) }
+            var body = Json { url, events: evRes.get("events") }
+            if name != "" { body = body.set("name", jsonValue(name)) }
+            res := boatPost(cfg, http, "/webhooks", body, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            wh := res.get("body").get("webhook")
+            if wh.kind() != "object" { return ClientReply.Err("boat plugin: create returned no webhook", 0) }
+            resource := mapWebhook(wh, accountId)
+            if res.get("body").text("secret") != "" {
+                kept := keepIfAble(secrets, resource.text("id"), webhookSecretField(), res.get("body").text("secret"))
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            }
+            return ClientReply.Ok(resource)
+        }
+        return ClientReply.Err("boat plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        raw := externalOf(resourceId)
+        id := pathEncode(raw)
+
+        if typeId == "sandbox" {
+            curRes := fetchSandbox(raw)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            current := curRes.get("sandbox")
+            var body = Json {}
+            if fields.get("name").exists() && trimmed(fields.get("name")) != current.text("name") {
+                n := trimmed(fields.get("name"))
+                if n == "" || len(n) > 120 {
+                    return ClientReply.Err("boat plugin: a name is 1 to 120 characters", 0)
+                }
+                body = body.set("name", jsonValue(n))
+            }
+            if fields.get("ttlSeconds").exists() {
+                rawTtl := trimmed(fields.get("ttlSeconds"))
+                curTtl := current.get("ttlSeconds")
+                if rawTtl == "" {
+                    if curTtl.present() && curTtl.kind() != "null" {
+                        body = body.set("ttlSeconds", jsonValue(null))
+                    }
+                } else {
+                    ttlRes := ttlOf(rawTtl)
+                    if !ttlRes.flag("ok") { return ClientReply.Err(ttlRes.text("error"), 0) }
+                    if ttlRes.text("mode") == "null" {
+                        if curTtl.present() && curTtl.kind() != "null" {
+                            body = body.set("ttlSeconds", jsonValue(null))
+                        }
+                    } else if ttlRes.text("mode") == "number" {
+                        nextVal := ttlRes.num("value")
+                        if curTtl.kind() != "number" || curTtl.asNum() != nextVal {
+                            body = body.set("ttlSeconds", jsonValue(nextVal))
+                        }
+                    }
+                }
+            }
+            sub := trimmed(fields.get("subdomain"))
+            if fields.get("subdomain").exists() && sub != "" && sub != current.text("subdomain") {
+                if len(sub) < 3 || len(sub) > 40 || !testPattern("^[a-z0-9]([a-z0-9-]*[a-z0-9])?$", "", sub) {
+                    return ClientReply.Err("boat plugin: a subdomain is 3 to 40 lowercase letters, digits and dashes", 0)
+                }
+                body = body.set("subdomain", jsonValue(sub))
+            }
+            if body.keys().length == 0 {
+                return ClientReply.Ok(mapSandbox(current, accountId))
+            }
+            patchRes := boatPatch(cfg, http, "/sandboxes/" + id, body)
+            if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+            updated := patchRes.get("body").get("sandbox")
+            if updated.kind() == "object" {
+                return ClientReply.Ok(mapSandbox(updated, accountId))
+            }
+            refetched := fetchSandbox(raw)
+            if !refetched.flag("ok") { return ClientReply.Err(refetched.text("error"), refetched.num("status")) }
+            return ClientReply.Ok(mapSandbox(refetched.get("sandbox"), accountId))
+        }
+
+        if typeId == "environment" {
+            var body = Json {}
+            if fields.get("name").exists() && trimmed(fields.get("name")) != "" {
+                body = body.set("name", jsonValue(trimmed(fields.get("name"))))
+            }
+            flags := [
+                "isDefault",
+                "safeForThirdParties",
+                "passGithub",
+                "passSecrets",
+                "passSandboxCredentials",
+                "passAgentsCredentials",
+                "proxyAiCredentials"
+            ]
+            for flagName in flags {
+                if fields.get(flagName).exists() {
+                    body = body.set(flagName, jsonValue(trimmed(fields.get(flagName)) == "true"))
+                }
+            }
+            if body.keys().length > 0 {
+                putRes := boatPut(cfg, http, "/environments/" + id, body)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "webhook" {
+            var body = Json {}
+            if fields.get("name").exists() {
+                n := trimmed(fields.get("name"))
+                body = body.set("name", n != "" ? jsonValue(n) : jsonValue(null))
+            }
+            if fields.get("url").exists() {
+                u := trimmed(fields.get("url"))
+                if !startsWith(u, "https://") {
+                    return ClientReply.Err("boat plugin: the URL must be HTTPS", 0)
+                }
+                body = body.set("url", jsonValue(u))
+            }
+            if fields.get("events").exists() {
+                evRes := parseEvents(fields.text("events"))
+                if !evRes.flag("ok") { return ClientReply.Err(evRes.text("error"), 0) }
+                body = body.set("events", evRes.get("events"))
+            }
+            if body.keys().length == 0 {
+                got := getResourceImpl(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("item"))
+            }
+            patchRes := boatPatch(cfg, http, "/webhooks/" + id, body)
+            if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+            wh := patchRes.get("body").get("webhook")
+            if wh.kind() == "object" {
+                return ClientReply.Ok(mapWebhook(wh, accountId))
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        return ClientReply.Err("boat plugin: cannot update \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        raw := externalOf(resourceId)
+        id := pathEncode(raw)
+        if typeId == "sandbox" {
+            res := boatDelete(cfg, http, "/sandboxes/" + id, Json { "X-Ascii-Confirm-Delete": raw })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "saved-snapshot" {
+            res := boatDelete(cfg, http, "/saved-snapshots/" + id, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "environment" {
+            res := boatDelete(cfg, http, "/environments/" + id, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "webhook" {
+            res := boatDelete(cfg, http, "/webhooks/" + id, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "api-key" {
+            res := boatDelete(cfg, http, "/api-keys/" + id, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("boat plugin: cannot delete \"" + typeId + "\"", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        var raw = resource.text("externalId")
+        if raw == "" { raw = externalOf(resourceId) }
+        id := pathEncode(raw)
+        if typeId == "sandbox" {
+            if actionId == "stop" {
+                res := boatPost(cfg, http, "/sandboxes/" + id + "/stop", Json { force: false }, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "force-stop" {
+                res := boatPost(cfg, http, "/sandboxes/" + id + "/stop", Json { force: true }, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "share" {
+                res := boatPost(cfg, http, "/sandboxes/" + id + "/share", jsonValue(null), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "unshare" {
+                res := boatPost(cfg, http, "/sandboxes/" + id + "/unshare", jsonValue(null), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "interrupt" {
+                res := boatPost(cfg, http, "/sandboxes/" + id + "/interrupt", jsonValue(null), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "environment" && actionId == "upgrade" {
+            res := boatPost(cfg, http, "/environments/" + id + "/upgrade", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "webhook" && actionId == "rotate-secret" {
+            res := boatPost(cfg, http, "/webhooks/" + id + "/rotate", jsonValue(null), jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            if res.get("body").text("secret") != "" {
+                kept := keepIfAble(secrets, resourceId != "" ? resourceId : raw, webhookSecretField(), res.get("body").text("secret"))
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("boat plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+    }
+
+    estimateCostFn := (typeId: string, fields: Json) => {
+        if typeId != "sandbox" { return ClientReply.Ok(jsonValue(null)) }
+        sizeId := trimmed(fields.get("size"))
+        if sizeId == "" { sizeId = "default" }
+        size := sizeById(sizeId)
+        if !size.present() { return ClientReply.Ok(jsonValue(null)) }
+        lRes := fetchLimits()
+        limitsVal := lRes.flag("ok") ? lRes.get("limits") : jsonValue(null)
+        rate := hourlyPrice(size, limitsVal)
+        est := buildCostEstimate([
+            Json {
+                label: size.text("id") + " sandbox (" + size.num("vcpus") + " vCPU, " + size.num("memoryGb") + " GB)",
+                monthlyAmount: rate * hoursPerMonth(),
+                detail: "" + hoursPerMonth() + " h × $" + fixed(rate, 4) + "/h if it never stops",
+                quantity: 1,
+                unit: "sandbox"
+            }
+        ], "USD", "")
+        if !est.present() { return ClientReply.Ok(jsonValue(null)) }
+        return ClientReply.Ok(est.set("partial", jsonValue(true)).set("notes", jsonValue([
+            "Billed per second while running and nothing while stopped; auto-stop usually keeps the real figure far lower.",
+            "Machine time inside your plan's included hours is already paid for by the plan."
+        ])))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        res := fetchBoatCosts(cfg, http, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        lRes := fetchLimits()
+        if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+        wallet := lRes.get("limits").get("wallet")
+        if wallet.kind() != "object" || wallet.get("balanceDollars").kind() != "number" {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        return ClientReply.Ok(jsonValue([
+            Json {
+                key: "wallet",
+                label: "Wallet",
+                remaining: wallet.num("balanceDollars"),
+                currency: "USD"
+            }
+        ]))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        lRes := fetchLimits()
+        if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+        sRes := fetchSavedSnapshotList()
+        var allowance = jsonValue(null)
+        if sRes.flag("ok") {
+            allowance = sRes.get("allowance")
+        } else if sRes.num("status") != 403 {
+            return ClientReply.Err(sRes.text("error"), sRes.num("status"))
+        }
+        return ClientReply.Ok(jsonValue(quotasFrom(lRes.get("limits"), allowance)))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        values := decodePromptArgs(cmdArgs)
+        raw := externalOf(resourceId)
+        id := pathEncode(raw)
+
+        if typeId == "sandbox" {
+            if command == cmdAuthorizeSshKey() {
+                key := trimmed(values.get("publicKey"))
+                if key == "" { return ClientReply.Err("Paste or pick a public key.", 0) }
+                res := boatPost(cfg, http, "/sandboxes/" + id + "/sshkey", Json { key }, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                b := res.get("body")
+                return ClientReply.Ok(Json {
+                    sshUser: b.text("sshUser") != "" ? b.text("sshUser") : "user",
+                    machineIp: b.get("machineIp").present() ? b.get("machineIp") : jsonValue(null),
+                    sshEndpoint: b.get("sshEndpoint").present() ? b.get("sshEndpoint") : jsonValue(null),
+                    hostKey: b.get("hostKey").present() ? b.get("hostKey") : jsonValue(null)
+                })
+            }
+            if command == cmdHostPort() {
+                port := parseNumber(values.text("port"))
+                if !finite(port) || trunc(port) != port || port < 1 || port > 65535 {
+                    return ClientReply.Err("A port is 1 to 65535.", 0)
+                }
+                res := boatPost(cfg, http, "/sandboxes/" + id + "/host", Json {
+                    port,
+                    "public": values.text("access") == "public",
+                    localhost: values.text("localhost") == "true"
+                }, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                b := res.get("body")
+                urlVal := b.text("url")
+                if urlVal != "" {
+                    known := readHostedUrls(resourceId)
+                    if !known.flag("ok") { return ClientReply.Err(known.text("error"), 0) }
+                    kept := keepIfAble(secrets, resourceId, hostedUrlsField(), known.get("urls").set("" + port, jsonValue(urlVal)).encode())
+                    if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                }
+                return ClientReply.Ok(Json {
+                    url: urlVal != "" ? jsonValue(urlVal) : jsonValue(null),
+                    access: b.get("access").present() ? b.get("access") : jsonValue(null)
+                })
+            }
+            if command == cmdResume() {
+                sizeRes := sizeOf(values.get("size"))
+                if !sizeRes.flag("ok") { return ClientReply.Err(sizeRes.text("error"), 0) }
+                ttlRes := ttlOf(values.text("ttlSeconds"))
+                if !ttlRes.flag("ok") { return ClientReply.Err(ttlRes.text("error"), 0) }
+                var body = Json {}
+                if sizeRes.text("value") != "" { body = body.set("type", jsonValue(sizeRes.text("value"))) }
+                if ttlRes.text("mode") == "null" {
+                    body = body.set("ttlSeconds", jsonValue(null))
+                } else if ttlRes.text("mode") == "number" {
+                    body = body.set("ttlSeconds", jsonValue(ttlRes.num("value")))
+                }
+                res := boatPost(cfg, http, "/sandboxes/" + id + "/resume", body, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("body"))
+            }
+            if command == cmdFork() {
+                sizeRes := sizeOf(values.get("size"))
+                if !sizeRes.flag("ok") { return ClientReply.Err(sizeRes.text("error"), 0) }
+                ttlRes := ttlOf(values.text("ttlSeconds"))
+                if !ttlRes.flag("ok") { return ClientReply.Err(ttlRes.text("error"), 0) }
+                var body = Json {}
+                if sizeRes.text("value") != "" { body = body.set("type", jsonValue(sizeRes.text("value"))) }
+                if ttlRes.text("mode") == "null" {
+                    body = body.set("ttlSeconds", jsonValue(null))
+                } else if ttlRes.text("mode") == "number" {
+                    body = body.set("ttlSeconds", jsonValue(ttlRes.num("value")))
+                }
+                res := boatPost(cfg, http, "/sandboxes/" + id + "/fork", body, Json {
+                    "Idempotency-Key": uuid()
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("body"))
+            }
+            if command == cmdSaveSnapshot() {
+                name := trimmed(values.get("name"))
+                if !testPattern("^[a-z0-9][a-z0-9-]{0,62}$", "", name) {
+                    return ClientReply.Err("A snapshot name is lowercase letters, digits and dashes, up to 63.", 0)
+                }
+                res := boatPost(cfg, http, "/saved-snapshots", Json { name, sandboxId: raw }, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("body"))
+            }
+            if command == cmdPrompt() {
+                promptText := values.text("prompt")
+                if trim(promptText) == "" { return ClientReply.Err("Write a prompt.", 0) }
+                provider := trimmed(values.get("provider"))
+                if provider == "" { provider = "claude-code" }
+                model := trimmed(values.get("model"))
+                var body = Json { provider, prompt: promptText }
+                if model != "" { body = body.set("model", jsonValue(model)) }
+                if values.text("new") == "true" { body = body.set("new", jsonValue(true)) }
+                res := boatPost(cfg, http, "/sandboxes/" + id + "/prompt", body, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("body"))
+            }
+        }
+
+        if typeId == "environment" {
+            key := trimmed(values.get("key"))
+            if !testPattern("^[A-Za-z_][A-Za-z0-9_]{0,127}$", "", key) {
+                return ClientReply.Err("\"" + key + "\" is not a valid variable name.", 0)
+            }
+            if command == cmdSetEnvVar() {
+                res := boatPut(cfg, http, "/environments/" + id + "/vars/" + pathEncode(key), Json {
+                    value: values.text("value")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("body"))
+            }
+            if command == cmdDeleteEnvVar() {
+                res := boatDelete(cfg, http, "/environments/" + id + "/vars/" + pathEncode(key), jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("body"))
+            }
+        }
+
+        return ClientReply.Err("boat plugin: command \"" + command + "\" is not supported for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        res := boatCiPreflight(cfg, http, kind)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := boatCiStart(cfg, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := boatCiStatus(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := boatCiTeardown(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := boatCiListTagged(cfg, http, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        estimateCost: (typeId: string, fields: Json) => estimateCostFn(typeId, fields),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        fetchQuotas: (opts: Json) => fetchQuotasFn(opts),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderBoatDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderBoatSidebarItem(resource),
+        capabilities
+    }
+}

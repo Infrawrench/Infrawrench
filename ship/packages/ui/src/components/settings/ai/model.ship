@@ -1,0 +1,217 @@
+import { readJson, jsonValue } from "std/json"
+import { finite, round } from "std/math"
+import { dateDaysAgo } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { trim, join, split } from "std/str"
+import { unsignedValue } from "@infrawrench/ship-ui-core/numbers"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { textOr } from "../../records"
+
+export func aiActionAllowed(grants: string[], method: string, path: string) bool {
+    pieces := split(path,"/")
+    if pieces.length < 3 || pieces[0] != "" || pieces[1] != "ai-attribution" { return false }
+    source := pieces[2] == "sources"
+    if !source && pieces[2] != "dimensions" { return false }
+    if !hasOrgPermission(grants,source ? "org:settings:write" : "costs:write") { return false }
+    if pieces.length == 3 { return method == "POST" }
+    if pieces[3] == "" || pieces[3] == "." || pieces[3] == ".." { return false }
+    if pieces.length == 4 { return method == "PUT" || method == "DELETE" }
+    return pieces.length == 5 && pieces[4] == "recollect" && source && method == "POST"
+}
+
+export func statsQuery(period: string, dimension: string) string {
+    days := period == "7" || period == "90" ? unsignedValue(period,30) : 30
+    params := "?from=" + dateDaysAgo(days-1) + "&to=" + dateDaysAgo(0)
+    if dimension != "" { return "/ai-attribution/spend" + params + "&dimension=" + encodeUrlComponent(dimension) }
+    return "/ai-attribution/stats" + params
+}
+
+export func aiCoverage(percent: Json) string {
+    if percent.kind() != "number" || !finite(percent.asNum()) { return "n/a" }
+    return "" + (round(percent.asNum()*10) / 10) + "%"
+}
+
+export func matchRate(row: Json) string {
+    count := row.num("requests")
+    return count <= 0 ? "n/a" : aiCoverage(jsonValue(row.num("matchedRequests") / count * 100))
+}
+
+export func sourceLabel(row: Json, kind: Json) string {
+    location := row.get("location")
+    var parts: string[] = []
+    for key in location.keys() {
+        if key != "region" && location.text(key) != "" { parts.push(location.text(key)) }
+    }
+    where := row.text("kind") == "litellm" ? row.text("baseUrl") : join(parts,"/")
+    var result = textOr(kind.text("label"),row.text("sourceKindId"))
+    if row.text("accountName") != "" { result = result + " · " + row.text("accountName") }
+    if where != "" { result = result + " · " + where }
+    return result
+}
+
+export func sortedLocations(response: string) Json[] {
+    rows := readJson(response).rows("locations")
+    var result: Json[] = []
+    for item in rows { if item.flag("recommended") { result.push(item) } }
+    for item in rows { if !item.flag("recommended") { result.push(item) } }
+    return result
+}
+
+export func selectedLocation(locations: Json[], current: Json) string {
+    for row in locations {
+        target := row.get("location")
+        var matches = true
+        for key in target.keys() {
+            if key != "prefix" && target.text(key) != current.text(key) { matches = false }
+        }
+        if matches { return row.text("id") }
+    }
+    return ""
+}
+
+export func sourceInput(kind: Json, name: string, enabled: bool, lookback: number, account: string, location: Json, url: string, key: string) Json {
+    plugin := kind.text("kind") == "plugin"
+    var body = Json { name: textOr(trim(name),kind.text("label")), kind: kind.text("kind"), sourceKindId: kind.text("sourceKindId"),
+        enabled, lookbackDays: lookback, accountId: plugin ? jsonValue(account) : jsonValue(null), location: plugin ? location : Json {} }
+    if !plugin {
+        body = body.set("baseUrl",url)
+        if trim(key) != "" { body = body.set("apiKey",key) }
+    }
+    return body
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { endsWith } from "std/str"
+
+    [test]
+    func coverage_and_zero_requests_match_contract() {
+        assertEq(aiCoverage(jsonValue(0)), "0%")
+        assertEq(aiCoverage(jsonValue(1)), "1%")
+        assertEq(aiCoverage(jsonValue(8.856)), "8.9%")
+        assertEq(aiCoverage(jsonValue(99.98)), "100%")
+        assertEq(aiCoverage(jsonValue(null)), "n/a")
+
+        assertEq(matchRate(Json { requests: 0, matchedRequests: 0 }), "n/a")
+        assertEq(matchRate(Json { requests: 50, matchedRequests: 0 }), "0%")
+        assertEq(matchRate(Json { requests: 34, matchedRequests: 2 }), "5.9%")
+        assertEq(matchRate(Json { requests: 100, matchedRequests: 100 }), "100%")
+        assertEq(matchRate(Json { requests: -1, matchedRequests: 0 }), "n/a")
+    }
+
+    [test]
+    func unavailable_grants_and_cross_route_operations_are_rejected() {
+        writes := ["\"org:settings:write\""]
+        dimensions := ["\"costs:write\""]
+        var empty: string[] = []
+        sourceRoutes := [
+            Json { method: "POST", path: "/ai-attribution/sources" },
+            Json { method: "POST", path: "/ai-attribution/sources/id%2Fx/recollect" },
+            Json { method: "PUT", path: "/ai-attribution/sources/one" },
+            Json { method: "DELETE", path: "/ai-attribution/sources/one" },
+        ]
+        for route in sourceRoutes {
+            method := route.text("method")
+            path := route.text("path")
+            assertEq(aiActionAllowed(writes, method, path), true)
+            assertEq(aiActionAllowed(dimensions, method, path), false)
+            assertEq(aiActionAllowed(empty, method, path), false)
+        }
+        assertEq(aiActionAllowed(dimensions, "PUT", "/ai-attribution/dimensions/one"), true)
+        assertEq(aiActionAllowed(writes, "POST", "/ai-attribution/dimensions"), false)
+        assertEq(aiActionAllowed(dimensions, "POST", "/ai-attribution/dimensions/a/recollect"), false)
+        for badPath in [
+            "/ai-attribution/sources/",
+            "/ai-attribution/sources/..",
+            "/ai-attribution/sources/foo/bar",
+            "/ai-attribution/source-kinds",
+        ] {
+            assertEq(aiActionAllowed(writes, "DELETE", badPath), false)
+        }
+    }
+
+    [test]
+    func location_choice_follows_recommendation_and_preserves_user_prefix() {
+        incoming := Json {
+            locations: [
+                Json { id: "archive", location: Json { bucket: "archive" } },
+                Json { id: "new", recommended: true, location: Json { bucket: "logs", region: "eu" } },
+                Json { id: "other", location: Json { bucket: "logs", region: "us" } },
+            ],
+        }.encode()
+        ordered := sortedLocations(incoming)
+        var ids: string[] = []
+        for entry in ordered { ids.push(entry.text("id")) }
+        assertEq(ids, ["new", "archive", "other"])
+        assertEq(
+            selectedLocation(ordered, Json { region: "eu", bucket: "logs", prefix: "custom/" }),
+            "new",
+        )
+        assertEq(
+            selectedLocation(ordered, Json { region: "other", bucket: "logs" }),
+            "",
+        )
+        assertEq(
+            sourceLabel(
+                Json {
+                    kind: "plugin",
+                    accountName: "Prod",
+                    location: Json { bucket: "logs", region: "eu", prefix: "custom/" },
+                },
+                Json { label: "S3" },
+            ),
+            "S3 · Prod · logs/custom/",
+        )
+    }
+
+    [test]
+    func proxy_keys_are_write_only_and_plugin_inputs_omit_unrelated_credentials() {
+        proxy := Json { kind: "litellm", sourceKindId: "litellm", label: "LiteLLM" }
+        plugin := Json { kind: "plugin", sourceKindId: "bucket", label: "Bucket" }
+        saved := Json {
+            kind: "litellm",
+            sourceKindId: "litellm",
+            name: "LiteLLM",
+            accountId: jsonValue(null),
+            location: Json {},
+            enabled: false,
+            lookbackDays: 14,
+            baseUrl: "https://fixture.invalid",
+        }
+        for key in ["", "  ", "synthetic"] {
+            actual := sourceInput(
+                proxy,
+                "",
+                false,
+                14,
+                "ignored",
+                Json { old: "value" },
+                "https://fixture.invalid",
+                key,
+            )
+            expected := trim(key) != "" ? saved.set("apiKey", key) : saved
+            assert(actual.equivalent(expected))
+        }
+        pluginBody := sourceInput(
+            plugin,
+            "  EU ",
+            true,
+            7,
+            "eu",
+            Json { bucket: "one" },
+            "https://fixture.invalid",
+            "synthetic",
+        )
+        assert(pluginBody.equivalent(Json {
+            kind: "plugin",
+            sourceKindId: "bucket",
+            name: "EU",
+            accountId: "eu",
+            location: Json { bucket: "one" },
+            enabled: true,
+            lookbackDays: 7,
+        }))
+        assert(endsWith(statsQuery("7", "billing/units & cost"), "&dimension=billing%2Funits%20%26%20cost"))
+    }
+}

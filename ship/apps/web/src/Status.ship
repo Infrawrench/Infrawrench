@@ -1,0 +1,190 @@
+import { fixed, parseNumber } from "std/math"
+import { dateText } from "std/intl"
+import { title } from "std/dom"
+import { jsCall, jsGlobal, jsValue } from "std/js"
+import { readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { isoMillis } from "std/time"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { Loading } from "./parts"
+
+func percent(fraction: number) string { return parseNumber(fixed(fraction * 100, 2)) + "%" }
+
+// Grey without readings: no news is not good news here.
+func dayColor(uptime: Json) string {
+    if uptime.kind() != "number" { return "bg-neutral-700" }
+    if uptime.asNum() >= 0.999 { return "bg-emerald-500" }
+    return uptime.asNum() >= 0.99 ? "bg-amber-500" : "bg-red-500"
+}
+
+func dayTitle(day: Json) string {
+    return day.text("day") + ": " + (day.get("uptime").kind() == "number" ? percent(day.num("uptime")) + " uptime" : "no data")
+}
+
+func stateLabel(state: string) string {
+    if state == "operational" { return "Operational" }
+    if state == "degraded" { return "Degraded" }
+    return state == "down" ? "Down" : "No data"
+}
+
+func noticeLabel(state: string) string {
+    if state == "investigating" { return "Investigating" }
+    if state == "identified" { return "Identified" }
+    if state == "monitoring" { return "Monitoring" }
+    return state == "resolved" ? "Resolved" : state
+}
+
+func pageAccent(state: string) string {
+    if state == "operational" { return "text-success" }
+    if state == "degraded" { return "text-warning" }
+    return state == "major_outage" ? "text-danger" : "text-on-surface-tertiary"
+}
+
+// Components under their group's name, in the order the groups first appear.
+func groupsOf(components: Json[]) Json[] {
+    var names: string[] = []
+    for item in components {
+        var known = false
+        for name in names { if name == item.text("groupName") { known = true } }
+        if !known { names.push(item.text("groupName")) }
+    }
+    var groups: Json[] = []
+    for name in names {
+        var members: Json[] = []
+        for item in components { if item.text("groupName") == name { members.push(item) } }
+        groups.push(Json { name, components: members })
+    }
+    return groups
+}
+
+func Component(item: Json, showUptime: bool, last: bool) {
+    state := item.text("state")
+    label := stateLabel(state)
+    history := item.rows("history")
+    return (
+        <div class={"flex flex-col gap-2 px-4 py-3 " + (last ? "" : "border-b border-border")}>
+            <div class="flex items-center justify-between gap-3">
+                <span class="text-sm font-medium text-on-surface">{item.text("name")}</span>
+                <span class="flex items-center gap-2 text-xs">
+                    {showUptime && item.get("uptime24h").kind() == "number" ? <span class="text-on-surface-faint">{percent(item.num("uptime24h")) + " 24h"}</span> : null}
+                    {state == "down" || state == "degraded" ? <span title={label} class="inline-flex"><icon name="triangle-alert" class={"size-3 " + (state == "down" ? "text-danger" : "text-warning")} /></span> : null}
+                    <span class="text-on-surface-secondary">{label}</span>
+                </span>
+            </div>
+            {history.length > 0 ? (
+                <div ariaHidden class="flex gap-[2px]">
+                    {history.map((day) => (<span title={dayTitle(day)} class={"h-6 flex-1 rounded-[1px] " + dayColor(day.get("uptime"))} />))}
+                </div>
+            ) : null}
+            {history.length > 0 ? (
+                <div ariaHidden class="flex justify-between text-[10px] text-on-surface-faint">
+                    <span>{history.length + " days ago"}</span>
+                    <span>Today</span>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func Notice(notice: Json) {
+    return (
+        <div role="article" class={"rounded-xl border px-4 py-3 " + (notice.text("state") == "resolved" ? "border-border bg-surface-raised" : "border-amber-500/40 bg-amber-500/5")}>
+            <div class="flex flex-wrap items-baseline gap-2">
+                <span class="text-xs font-semibold uppercase tracking-wide text-on-surface-tertiary">{noticeLabel(notice.text("state"))}</span>
+                <span class="text-xs text-on-surface-faint">{dateText(isoMillis(notice.text("resolvedAt") != "" ? notice.text("resolvedAt") : notice.text("startedAt")), "short-time", "", "")}</span>
+            </div>
+            <h2 class="text-sm font-medium text-on-surface">{notice.text("title")}</h2>
+            {notice.text("body") != "" ? <p class="text-sm text-on-surface-secondary whitespace-pre-line">{notice.text("body")}</p> : null}
+        </div>
+    )
+}
+
+func PublicStatus(page: Json) {
+    state := page.text("state")
+    components := page.rows("components")
+    return (
+        <div class="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-10">
+            <header class="flex flex-col gap-2">
+                <h1 class="text-xl font-semibold text-on-surface">{page.text("title")}</h1>
+                {page.text("description") != "" ? <p class="text-sm text-on-surface-secondary">{page.text("description")}</p> : null}
+            </header>
+            <div class="flex items-center gap-3 rounded-xl border border-border bg-surface-raised px-4 py-3">
+                {state == "degraded" || state == "major_outage" ? <icon name="triangle-alert" class={"size-3.5 " + pageAccent(state)} /> : null}
+                <span class={"text-sm font-medium " + pageAccent(state)}>{page.text("summary")}</span>
+            </div>
+            {page.rows("notices").length > 0 ? (
+                <section class="flex flex-col gap-2" ariaLabel="Updates">
+                    {page.rows("notices").map((notice) => (<Notice notice={notice} />))}
+                </section>
+            ) : null}
+            {components.length == 0 ? <p class="text-sm text-on-surface-faint">No components are being published on this page yet.</p> : null}
+            {groupsOf(components).map((group) => (
+                <section class="flex flex-col gap-2">
+                    {group.text("name") != "" ? <h2 class="text-xs font-semibold uppercase tracking-wide text-on-surface-tertiary">{group.text("name")}</h2> : null}
+                    <div class="overflow-hidden rounded-xl border border-border">
+                        {group.rows("components").map((item, index) => (<Component item={item} showUptime={page.flag("showUptime")} last={index + 1 == group.rows("components").length} />))}
+                    </div>
+                </section>
+            ))}
+            <footer class="flex flex-wrap items-center justify-between gap-2 text-xs text-on-surface-faint">
+                <span>{"Updated " + dateText(isoMillis(page.text("generatedAt")), "instant", "", "")}</span>
+                {page.text("supportUrl") != "" ? <a href={page.text("supportUrl")} target="_blank" rel="noreferrer noopener" class="underline hover:text-on-surface">Contact support</a> : null}
+            </footer>
+        </div>
+    )
+}
+
+export func StatusPage(slug: string) {
+    var state = "loading"
+    var page = Json {}
+    var started = false
+    if !started {
+        started = true
+        spawn (() => {
+            // Without the session cookie: this page is anonymous, for someone
+            // who has an account too.
+            answer := jsCall(jsGlobal("self"), "fetch", [jsValue(cloudBaseUrl() + "/api/status/" + encodeUrlComponent(slug)), jsValue(Json { credentials: "omit", headers: Json { accept: "application/json" } })])
+            if answer.num("status") == 404 { state = "missing"; return }
+            found := answer.flag("ok") ? readJson(jsCall(answer, "text", []).asText()) : Json {}
+            if found.text("title") == "" { state = "error"; return }
+            _shown := title(found.text("title"))
+            page = found
+            state = "ready"
+        })()
+    }
+    if state == "loading" { return <Loading /> }
+    if state == "ready" { return <div class="min-h-screen bg-surface"><PublicStatus page={page} /></div> }
+    return (
+        <div class="flex h-screen items-center justify-center bg-surface px-4 text-center">
+            <div>
+                <h1 class="text-lg font-semibold text-on-surface">{state == "missing" ? "Status page not found" : "Status page unavailable"}</h1>
+                <p class="mt-2 text-sm text-on-surface-secondary">{state == "missing" ? "This link is no longer valid, or the page hasn't been published." : "Something went wrong loading this page. Try again in a moment."}</p>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { jsonValue } from "std/json"
+
+    [test]
+    func a_day_is_only_green_when_it_was_up() {
+        assertEq(dayColor(jsonValue(null)), "bg-neutral-700")
+        assertEq(dayColor(jsonValue(0)), "bg-red-500")
+        assertEq(dayColor(jsonValue(0.995)), "bg-amber-500")
+        assertEq(dayColor(jsonValue(1)), "bg-emerald-500")
+        assertEq(dayTitle(Json { day: "2026-01-02", uptime: 0.99999 }), "2026-01-02: 100% uptime")
+        assertEq(dayTitle(Json { day: "2026-01-02", uptime: jsonValue(null) }), "2026-01-02: no data")
+        assertEq(percent(0.98765), "98.77%")
+    }
+
+    [test]
+    func a_group_split_by_another_is_still_one() {
+        groups := groupsOf([Json { name: "a", groupName: "API" }, Json { name: "b", groupName: jsonValue(null) }, Json { name: "c", groupName: "API" }])
+        assertEq(groups.length, 2)
+        assertEq(groups[0].rows("components").length, 2)
+        assertEq(groups[1].text("name"), "")
+    }
+}

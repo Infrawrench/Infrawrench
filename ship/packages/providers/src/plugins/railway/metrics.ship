@@ -1,0 +1,148 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { max, round, finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { sorted } from "std/collections"
+import { railwayGql } from "./api"
+import { qHttpMetrics, qMetrics } from "./queries"
+
+export func defaultMetricsWindowMs() number { return 24 * 3600000 }
+
+func serviceMeasurementMeta(key: string) Json {
+    if key == "CPU_USAGE" { return Json { label: "CPU", unit: "vCPU" } }
+    if key == "CPU_LIMIT" { return Json { label: "CPU Limit", unit: "vCPU" } }
+    if key == "MEMORY_USAGE_GB" { return Json { label: "Memory", unit: "GB" } }
+    if key == "MEMORY_LIMIT_GB" { return Json { label: "Memory Limit", unit: "GB" } }
+    if key == "NETWORK_RX_GB" { return Json { label: "Network In", unit: "GB" } }
+    if key == "NETWORK_TX_GB" { return Json { label: "Network Out", unit: "GB" } }
+    if key == "EPHEMERAL_DISK_USAGE_GB" { return Json { label: "Ephemeral Disk", unit: "GB" } }
+    return jsonValue(null)
+}
+
+func volumeMeasurementMeta(key: string) Json {
+    if key == "DISK_USAGE_GB" { return Json { label: "Disk Used", unit: "GB" } }
+    return jsonValue(null)
+}
+
+func metricWindow(timeRange: Json) Json {
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - defaultMetricsWindowMs()
+    step := max(60, round((endMs - startMs) / 1000 / 300))
+    return Json {
+        startDate: isoFromMillis(startMs),
+        endDate: isoFromMillis(endMs),
+        step
+    }
+}
+
+export func toSeries(rows: Json[], isVolume: bool) Json[] {
+    var out: Json[] = []
+    for r in rows {
+        meta := isVolume ? volumeMeasurementMeta(r.text("measurement")) : serviceMeasurementMeta(r.text("measurement"))
+        if meta.kind() != "object" { continue }
+        vals := r.rows("values")
+        if vals.length == 0 { continue }
+        var pts: Json[] = []
+        for v in vals {
+            valObj := v.get("value")
+            if valObj.kind() != "number" || !finite(valObj.asNum()) { continue }
+            pts.push(Json { timestamp: v.num("ts") * 1000, value: valObj.asNum() })
+        }
+        pts = sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        out.push(Json {
+            label: meta.text("label"),
+            unit: meta.text("unit"),
+            points: pts
+        })
+    }
+    return out
+}
+
+export func httpSeries(requests: Json[], durations: Json[]) Json[] {
+    var out: Json[] = []
+    if requests.length > 0 {
+        var pts: Json[] = []
+        for s in requests {
+            pts.push(Json { timestamp: s.num("ts") * 1000, value: s.num("value") })
+        }
+        out.push(Json { label: "HTTP Requests", unit: "requests", points: pts })
+    }
+    if durations.length > 0 {
+        for q in ["p50", "p95", "p99"] {
+            var pts: Json[] = []
+            for s in durations {
+                pts.push(Json { timestamp: s.num("ts") * 1000, value: s.num(q) })
+            }
+            out.push(Json { label: "HTTP Latency " + q, unit: "ms", points: pts })
+        }
+    }
+    return out
+}
+
+export func fetchServiceMetrics(
+    ctx: Json,
+    httpService: HttpHostServices,
+    environmentId: string,
+    serviceId: string,
+    withHttp: bool,
+    timeRange: Json
+) Json[] {
+    w := metricWindow(timeRange)
+    var out: Json[] = []
+    baseRes := railwayGql(ctx, httpService, qMetrics(), Json {
+        environmentId,
+        serviceId,
+        startDate: w.text("startDate"),
+        endDate: w.text("endDate"),
+        measurements: [
+            "CPU_USAGE", "CPU_LIMIT", "MEMORY_USAGE_GB", "MEMORY_LIMIT_GB",
+            "NETWORK_RX_GB", "NETWORK_TX_GB", "EPHEMERAL_DISK_USAGE_GB"
+        ],
+        sampleRateSeconds: w.num("step")
+    })
+    if baseRes.flag("ok") {
+        for s in toSeries(baseRes.get("data").rows("metrics"), false) {
+            out.push(s)
+        }
+    }
+    if withHttp {
+        httpRes := railwayGql(ctx, httpService, qHttpMetrics(), Json {
+            environmentId,
+            serviceId,
+            startDate: w.text("startDate"),
+            endDate: w.text("endDate"),
+            stepSeconds: w.num("step")
+        })
+        if httpRes.flag("ok") {
+            data := httpRes.get("data")
+            hm := data.get("httpMetrics")
+            hd := data.get("httpDurationMetrics")
+            reqs := hm.kind() == "object" ? hm.rows("samples") : []
+            durs := hd.kind() == "object" ? hd.rows("samples") : []
+            for s in httpSeries(reqs, durs) {
+                out.push(s)
+            }
+        }
+    }
+    return out
+}
+
+export func fetchVolumeMetrics(
+    ctx: Json,
+    httpService: HttpHostServices,
+    environmentId: string,
+    volumeId: string,
+    timeRange: Json
+) Json {
+    w := metricWindow(timeRange)
+    res := railwayGql(ctx, httpService, qMetrics(), Json {
+        environmentId,
+        volumeId,
+        startDate: w.text("startDate"),
+        endDate: w.text("endDate"),
+        measurements: ["DISK_USAGE_GB"],
+        sampleRateSeconds: w.num("step")
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, series: toSeries(res.get("data").rows("metrics"), true) }
+}

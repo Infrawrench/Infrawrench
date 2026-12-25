@@ -1,0 +1,416 @@
+import { jsonValue } from "std/json"
+import { indexOf, len, substring, contains } from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { now, sleep, isoFromMillis, isoMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import {
+    pathEncode,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { buildRenderQuery, summarizeBody } from "./kit"
+
+export func apiBase() string { return "https://api.render.com/v1" }
+func pageSizeDefault() number { return 100 }
+func maxPagesDefault() number { return 500 }
+func maxRetrySeconds() number { return 5 }
+func dayMs() number { return 86400000 }
+func hourMs() number { return 3600000 }
+func minWindowMs() number { return 4 }
+func newestSteps() number { return 12 }
+
+func extractRawBodyFromError(errText: string) string {
+    marker := ": "
+    idx := indexOf(errText, marker)
+    if idx < 0 { return errText }
+    return substring(errText, idx + 2, len(errText))
+}
+
+export func renderRequest(
+    ctx: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    qs := buildRenderQuery(query)
+    fullPath := qs != "" ? (contains(path, "?") ? path + "&" + qs : path + "?" + qs) : path
+    baseUrl := ctx.text("baseUrl") != "" ? ctx.text("baseUrl") : apiBase()
+    hasBody := body.present() && body.kind() != "null"
+    headers := Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + ctx.text("apiKey")
+    }
+    var reqOpts = Json {
+        vendor: "Render",
+        url: baseUrl + fullPath,
+        errorPath: path,
+        method,
+        headers,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }
+    if hasBody {
+        reqOpts = reqOpts.set("body", jsonValue(body.encode()))
+    }
+    var res = typedRestRequest(reqOpts, httpService)
+    if !res.flag("ok") && res.num("status") == 429 {
+        resetStr := res.get("headers").text("ratelimit-reset")
+        resetSec := parseNumber(resetStr)
+        if finite(resetSec) && resetSec >= 0 && resetSec <= maxRetrySeconds() {
+            sleep(resetSec * 1000)
+            res = typedRestRequest(reqOpts, httpService)
+        }
+    }
+    if !res.flag("ok") {
+        st := res.num("status")
+        rawBody := extractRawBodyFromError(res.text("error"))
+        msg := st > 0 ?
+            "Render API error " + st + " for " + method + " " + path + ": " + summarizeBody(rawBody) :
+            res.text("error")
+        return Json { ok: false, status: st, error: msg, incomplete: false }
+    }
+    return Json { ok: true, status: res.num("status"), body: res.get("body") }
+}
+
+export func renderGet(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return renderRequest(ctx, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func renderPost(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return renderRequest(ctx, httpService, "POST", path, Json {}, body)
+}
+
+export func renderPut(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return renderRequest(ctx, httpService, "PUT", path, Json {}, body)
+}
+
+export func renderPatch(ctx: Json, httpService: HttpHostServices, path: string, body: Json) Json {
+    return renderRequest(ctx, httpService, "PATCH", path, Json {}, body)
+}
+
+export func renderDelete(ctx: Json, httpService: HttpHostServices, path: string) Json {
+    return renderRequest(ctx, httpService, "DELETE", path, Json {}, jsonValue(null))
+}
+
+func cursorOf(row: Json) string {
+    if row.kind() != "object" { return "" }
+    c := row.get("cursor")
+    return c.kind() == "string" ? c.asText() : ""
+}
+
+func cutShort(rows: Json[]) bool {
+    if rows.length == 0 { return false }
+    if rows.length % pageSizeDefault() != 0 { return false }
+    return cursorOf(rows[rows.length - 1]) == ""
+}
+
+func wholeList(path: string, rows: Json[]) Json {
+    if !cutShort(rows) {
+        return Json { ok: true, items: rows }
+    }
+    truncErr := listTruncatedError("Render", path, rows.length, 0, 0)
+    return Json { ok: false, status: 0, error: truncErr.errorMessage(), incomplete: true }
+}
+
+func timeOf(row: Json) number {
+    return isoMillis(row.text("createdAt"))
+}
+
+func unwrapKey(row: Json, key: string) Json {
+    if row.kind() == "object" && row.get(key).exists() && row.get(key).kind() == "object" {
+        return row.get(key)
+    }
+    return row
+}
+
+func getAllCursor(
+    ctx: Json,
+    httpService: HttpHostServices,
+    path: string,
+    query: Json,
+    pageSize: number,
+    maxPages: number,
+    partial: bool
+) Json {
+    var all: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("limit", jsonValue(pageSize))
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        res := renderGet(ctx, httpService, path, q)
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("body"), "Render", path, "")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, error: checked.text("error"), incomplete: true }
+        }
+        rows := checked.rows("items")
+        for r in rows { all.push(r) }
+        if rows.length < pageSize {
+            return Json { ok: true, items: all }
+        }
+        var hasNonObj = false
+        for r in rows {
+            if r.kind() != "object" { hasNonObj = true }
+        }
+        if hasNonObj {
+            return Json { ok: true, items: all }
+        }
+        nextCur := rows.length > 0 ? cursorOf(rows[rows.length - 1]) : ""
+        if nextCur == "" || nextCur == cursor {
+            return Json { ok: true, items: all }
+        }
+        cursor = nextCur
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    truncErr := listTruncatedError("Render", path, all.length, maxPages, 0)
+    return Json { ok: false, status: 0, error: truncErr.errorMessage(), incomplete: true }
+}
+
+func getAllUnwrapped(ctx: Json, httpService: HttpHostServices, path: string, query: Json, wrapperKey: string) Json {
+    res := getAllCursor(ctx, httpService, path, query, pageSizeDefault(), maxPagesDefault(), false)
+    if !res.flag("ok") { return res }
+    checked := wholeList(path, res.rows("items"))
+    if !checked.flag("ok") { return checked }
+    var out: Json[] = []
+    for r in checked.rows("items") {
+        out.push(unwrapKey(r, wrapperKey))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listOwners(ctx: Json, httpService: HttpHostServices) Json {
+    return getAllUnwrapped(ctx, httpService, "/owners", Json {}, "owner")
+}
+
+export func listServices(ctx: Json, httpService: HttpHostServices, query: Json) Json {
+    return getAllUnwrapped(ctx, httpService, "/services", query, "service")
+}
+
+export func listProjects(ctx: Json, httpService: HttpHostServices, query: Json) Json {
+    return getAllUnwrapped(ctx, httpService, "/projects", query, "project")
+}
+
+export func listEnvironments(ctx: Json, httpService: HttpHostServices, projectId: string) Json {
+    return getAllUnwrapped(ctx, httpService, "/environments", Json { projectId: [projectId] }, "environment")
+}
+
+export func listDisks(ctx: Json, httpService: HttpHostServices, query: Json) Json {
+    return getAllUnwrapped(ctx, httpService, "/disks", query, "disk")
+}
+
+export func listPostgres(ctx: Json, httpService: HttpHostServices, query: Json) Json {
+    return getAllUnwrapped(ctx, httpService, "/postgres", query, "postgres")
+}
+
+export func listKeyValues(ctx: Json, httpService: HttpHostServices, query: Json) Json {
+    return getAllUnwrapped(ctx, httpService, "/key-value", query, "keyValue")
+}
+
+export func listBlueprints(ctx: Json, httpService: HttpHostServices, query: Json) Json {
+    return getAllUnwrapped(ctx, httpService, "/blueprints", query, "blueprint")
+}
+
+export func listEnvVars(ctx: Json, httpService: HttpHostServices, serviceId: string) Json {
+    res := getAllCursor(ctx, httpService, "/services/" + pathEncode(serviceId) + "/env-vars", Json {}, pageSizeDefault(), maxPagesDefault(), false)
+    if !res.flag("ok") { return res }
+    checked := wholeList("/services/{serviceId}/env-vars", res.rows("items"))
+    if !checked.flag("ok") { return checked }
+    var out: Json[] = []
+    for r in checked.rows("items") { out.push(unwrapKey(r, "envVar")) }
+    return Json { ok: true, items: out }
+}
+
+export func listCustomDomains(ctx: Json, httpService: HttpHostServices, serviceId: string) Json {
+    res := getAllCursor(ctx, httpService, "/services/" + pathEncode(serviceId) + "/custom-domains", Json {}, pageSizeDefault(), maxPagesDefault(), false)
+    if !res.flag("ok") { return res }
+    checked := wholeList("/services/{serviceId}/custom-domains", res.rows("items"))
+    if !checked.flag("ok") { return checked }
+    var out: Json[] = []
+    for r in checked.rows("items") { out.push(unwrapKey(r, "customDomain")) }
+    return Json { ok: true, items: out }
+}
+
+func readEnvGroupWindow(ctx: Json, httpService: HttpHostServices, query: Json, hasAfter: bool, afterMs: number, hasBefore: bool, beforeMs: number) Json {
+    var q = query.kind() == "object" ? query : Json {}
+    if hasAfter { q = q.set("createdAfter", jsonValue(isoFromMillis(afterMs))) }
+    if hasBefore { q = q.set("createdBefore", jsonValue(isoFromMillis(beforeMs))) }
+    return getAllCursor(ctx, httpService, "/env-groups", q, pageSizeDefault(), maxPagesDefault(), false)
+}
+
+export func listEnvGroups(ctx: Json, httpService: HttpHostServices, query: Json) Json {
+    path := "/env-groups"
+    firstRes := readEnvGroupWindow(ctx, httpService, query, false, 0, false, 0)
+    if !firstRes.flag("ok") { return firstRes }
+    first := firstRes.rows("items")
+    if !cutShort(first) {
+        var out: Json[] = []
+        for r in first { out.push(unwrapKey(r, "envGroup")) }
+        return Json { ok: true, items: out }
+    }
+
+    byId := dict<Json>()
+    var order: string[] = []
+    var reads = 1
+    var queue: Json[] = [Json { hasAfter: false, afterMs: 0, hasBefore: false, beforeMs: 0 }]
+    var qIdx = 0
+
+    for qIdx < queue.length {
+        top := queue[qIdx]
+        qIdx = qIdx + 1
+        lo := top.flag("hasAfter") ? top.num("afterMs") : 0
+        hi := top.flag("hasBefore") ? top.num("beforeMs") : now() + dayMs()
+        if hi - lo <= minWindowMs() {
+            truncErr := listTruncatedError("Render", path, order.length, 0, 0)
+            return Json { ok: false, status: 0, error: truncErr.errorMessage(), incomplete: true }
+        }
+        mid := floor((lo + hi) / 2)
+        halves := [
+            Json { hasAfter: top.flag("hasAfter"), afterMs: top.num("afterMs"), hasBefore: true, beforeMs: mid + 1 },
+            Json { hasAfter: true, afterMs: mid - 1, hasBefore: top.flag("hasBefore"), beforeMs: top.num("beforeMs") }
+        ]
+        for h in halves {
+            reads = reads + 1
+            if reads > maxPagesDefault() {
+                truncErr := listTruncatedError("Render", path, order.length, 0, 0)
+                return Json { ok: false, status: 0, error: truncErr.errorMessage(), incomplete: true }
+            }
+            wRes := readEnvGroupWindow(ctx, httpService, query, h.flag("hasAfter"), h.num("afterMs"), h.flag("hasBefore"), h.num("beforeMs"))
+            if !wRes.flag("ok") { return wRes }
+            rows := wRes.rows("items")
+            for raw in rows {
+                grp := unwrapKey(raw, "envGroup")
+                at := timeOf(grp)
+                if (h.flag("hasAfter") && finite(at) && at < h.num("afterMs")) ||
+                    (h.flag("hasBefore") && finite(at) && at > h.num("beforeMs")) {
+                    truncErr := listTruncatedError("Render", path, order.length, 0, 0)
+                    return Json { ok: false, status: 0, error: truncErr.errorMessage(), incomplete: true }
+                }
+                gid := grp.text("id")
+                if !byId.has(gid) { order.push(gid) }
+                byId.put(gid, grp)
+            }
+            if cutShort(rows) {
+                queue.push(h)
+            }
+        }
+    }
+
+    var out: Json[] = []
+    for gid in order {
+        out.push(byId.getOr(gid, Json {}))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listEnvGroupChoices(ctx: Json, httpService: HttpHostServices, query: Json) Json {
+    res := getAllCursor(ctx, httpService, "/env-groups", query, pageSizeDefault(), maxPagesDefault(), true)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for r in res.rows("items") { out.push(unwrapKey(r, "envGroup")) }
+    return Json { ok: true, items: out }
+}
+
+func newestRows(
+    readPage: (pageSize: number, createdAfter: string) => Json,
+    count: number
+) Json {
+    firstRes := readPage(count, "")
+    if !firstRes.flag("ok") { return firstRes }
+    first := firstRes.rows("items")
+    if first.length < count || first.length == 0 {
+        return Json { ok: true, items: first }
+    }
+    oldest := timeOf(first[0])
+    newest := timeOf(first[first.length - 1])
+    if !finite(oldest) || !finite(newest) || !(oldest < newest) {
+        return Json { ok: true, items: first }
+    }
+
+    nowMs := now()
+    var hasFound = false
+    var found: Json[] = []
+    var shortSpan = 0
+    var hasFullSpan = false
+    var fullSpan = 0
+    var span = hourMs()
+    var step = 0
+    for step < newestSteps() {
+        after := nowMs - span
+        wRes := readPage(pageSizeDefault(), isoFromMillis(after))
+        if !wRes.flag("ok") { return wRes }
+        rows := wRes.rows("items")
+        var beforeWindow = false
+        for r in rows {
+            t := timeOf(r)
+            if finite(t) && t < after { beforeWindow = true }
+        }
+        if beforeWindow {
+            return Json { ok: true, items: first }
+        }
+        if rows.length < pageSizeDefault() {
+            found = rows
+            hasFound = true
+            shortSpan = span
+            if rows.length >= count || after <= oldest {
+                break
+            }
+            span = !hasFullSpan ? span * 8 : (span + fullSpan) / 2
+        } else {
+            fullSpan = span
+            hasFullSpan = true
+            span = (shortSpan + span) / 2
+        }
+        step = step + 1
+    }
+    if !hasFound {
+        return Json { ok: true, items: first }
+    }
+    ordered := sorted(found, (a: Json, b: Json) => {
+        ta := timeOf(a)
+        tb := timeOf(b)
+        va := finite(ta) ? ta : 0
+        vb := finite(tb) ? tb : 0
+        return vb - va
+    })
+    var out: Json[] = []
+    var i = 0
+    for i < ordered.length && i < count {
+        out.push(ordered[i])
+        i = i + 1
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listRecentDeploys(ctx: Json, httpService: HttpHostServices, serviceId: string, count: number) Json {
+    path := "/services/" + pathEncode(serviceId) + "/deploys"
+    return newestRows((pageSize: number, createdAfter: string) => {
+        q := createdAfter != "" ? Json { createdAfter } : Json {}
+        res := getAllCursor(ctx, httpService, path, q, pageSize, 1, true)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for r in res.rows("items") { out.push(unwrapKey(r, "deploy")) }
+        return Json { ok: true, items: out }
+    }, count)
+}
+
+export func listRecentJobs(ctx: Json, httpService: HttpHostServices, serviceId: string, count: number) Json {
+    path := "/services/" + pathEncode(serviceId) + "/jobs"
+    return newestRows((pageSize: number, createdAfter: string) => {
+        q := createdAfter != "" ? Json { createdAfter } : Json {}
+        res := getAllCursor(ctx, httpService, path, q, pageSize, 1, true)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for r in res.rows("items") { out.push(unwrapKey(r, "job")) }
+        return Json { ok: true, items: out }
+    }, count)
+}

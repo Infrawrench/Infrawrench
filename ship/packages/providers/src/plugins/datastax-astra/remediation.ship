@@ -1,0 +1,62 @@
+import { trim } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { shellQuote, remediationField } from "@infrawrench/ship-plugin-base"
+import { tDatabase, tPcuGroup } from "./constants"
+
+func astraCmd(command: string, description: string, destructive: bool) Json {
+    return Json { tool: "astra", command, description, destructive }
+}
+
+func resourceIdentifier(resource: Json, fieldKey: string) string {
+    fields := resource.get("fields")
+    fromField := remediationField(fields, fieldKey)
+    if fromField != "" { return fromField }
+    return trim(resource.text("externalId"))
+}
+
+export func astraRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" || kind == "oversized" {
+        return []
+    }
+    resource := finding.get("resource")
+    typeId := resource.text("resourceTypeId")
+
+    if typeId == tDatabase() && kind == "orphan" {
+        id := resourceIdentifier(resource, "databaseId")
+        if id == "" { return [] }
+        q := shellQuote(id)
+        return [
+            astraCmd("astra db resume " + q, "Resume the database if it is still needed.", false),
+            astraCmd("astra db delete " + q + " --yes", "Or terminate it, with all of its data, if it is not.", true)
+        ]
+    }
+
+    if typeId == tPcuGroup() {
+        id := resourceIdentifier(resource, "pcuGroupId")
+        if id == "" { return [] }
+        q := shellQuote(id)
+        reservedRaw := remediationField(resource.get("fields"), "reserved")
+        reservedNum := reservedRaw != "" ? parseNumber(reservedRaw) : 0
+        parkable := !(finite(reservedNum) && reservedNum > 0)
+
+        if kind == "sleep-schedule" {
+            if !parkable { return [] }
+            return [
+                astraCmd("astra pcu park " + q, "Park the PCU group, releasing its provisioned capacity.", false),
+                astraCmd("astra pcu unpark " + q, "Unpark it again.", false)
+            ]
+        }
+        delDesc := parkable ? "Or delete the PCU group if no database will use it." : "Delete the PCU group if no database will use it; check your reserved-capacity commitment terms first."
+        delCmd := astraCmd("astra pcu delete " + q + " --yes", delDesc, true)
+        if !parkable {
+            return [delCmd]
+        }
+        return [
+            astraCmd("astra pcu park " + q, "Park the PCU group so its hourly capacity stops billing while nothing runs on it.", false),
+            delCmd
+        ]
+    }
+
+    return []
+}

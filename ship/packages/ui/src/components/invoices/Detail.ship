@@ -1,0 +1,373 @@
+import { jsonField, jsonStrings } from "std/json"
+import { invoiceButton, invoiceLabel, modalData, invoiceCommand, readInvoice } from "./model"
+import { StatusChip } from "./List"
+import { Derivation, InvoiceLines } from "./Breakdown"
+
+func Billing(data: string) {
+    return (
+        <div class="flex gap-4 rounded-lg border border-border p-3 text-sm">
+            <div class="flex-1 min-w-0 flex flex-col gap-0.5">
+                <span class="text-xs tracking-wide text-on-surface-faint">BILL TO</span>
+                <span class="font-medium text-on-surface">{jsonField(data,"name")}</span>
+                {jsonStrings(jsonField(data,"address")).map((line) => (
+                    <span class="whitespace-pre-wrap text-on-surface-secondary">{line}</span>
+                ))}
+                <span class="mt-1 text-xs text-on-surface-faint whitespace-normal">{jsonField(data,"to")}</span>
+            </div>
+            <div class="flex-1 min-w-0 flex flex-col gap-0.5">
+                <span class="text-xs tracking-wide text-on-surface-faint">PAYMENT</span>
+                <span class="text-on-surface whitespace-normal">{jsonField(data,"terms")}</span>
+                {jsonStrings(jsonField(data,"bank")).map((line) => (
+                    <span class="whitespace-pre-wrap text-on-surface-secondary">{line}</span>
+                ))}
+                {jsonField(data,"origin") != "" ? (<span class="mt-1 text-xs text-on-surface-faint whitespace-normal">{jsonField(data,"origin")}</span>) : null}
+            </div>
+        </div>
+    )
+}
+
+func Delivery(data: string) {
+    state := jsonField(data,"status")
+    tone := state == "" ? "text-on-surface-faint" : state == "succeeded" ? "text-success" : state == "pending" || state == "partial" ? "text-warning" : "text-danger"
+    return (
+        <div class="flex flex-col gap-1 text-xs text-on-surface-faint">
+            <span class={tone + " whitespace-normal"}>{jsonField(data,"text")}</span>
+            {jsonField(data,"recipients") != "" ? (<span class="whitespace-normal">{jsonField(data,"recipients")}</span>) : null}
+            {jsonField(data,"message") != "" ? (<span class="whitespace-normal">{jsonField(data,"message")}</span>) : null}
+        </div>
+    )
+}
+
+func Header(data: string, open: (id: string) => void) {
+    return (
+        <div class="flex flex-col gap-1">
+            <div class="flex items-center gap-3">
+                <span class="text-lg font-semibold text-on-surface">{jsonField(data,"title")}</span>
+                <StatusChip row={data} />
+            </div>
+            <span class="text-sm text-on-surface">{jsonField(data,"name")}</span>
+            <span class={invoiceLabel()}>{jsonField(data,"period") + " · " + jsonField(data,"basis") + " basis"}</span>
+            <span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(data,"state")}</span>
+            {jsonField(data,"voided") != "" ? (<span class="text-xs text-danger whitespace-normal">{"Voided: " + jsonField(data,"voided")}</span>) : null}
+            {jsonField(data,"replacement") != "" ? (
+                <button class="self-start text-xs text-on-surface-secondary underline" onClick={() => { open(jsonField(data,"replacement")) }}>Superseded by a corrective invoice →</button>
+            ) : null}
+            {jsonField(data,"corrects") != "" ? (
+                <button class="self-start text-xs text-on-surface-secondary underline" onClick={() => { open(jsonField(data,"corrects")) }}>Corrects an earlier, voided invoice</button>
+            ) : null}
+            {jsonField(data,"delivery") != "" ? (<Delivery data={jsonField(data,"delivery")} />) : null}
+        </div>
+    )
+}
+
+export func InvoiceActions(data: string, write: bool, issue: bool, busy: bool, act: (name: string) => void, modal: (data: string) => void) {
+    blockers := jsonField(data,"blockers")
+    approve := jsonField(blockers,"approve")
+    withdraw := jsonField(blockers,"void")
+    send := jsonField(blockers,"send")
+    return (
+        <div class="flex flex-col gap-5">
+            <div class="flex flex-wrap gap-2">
+                {issue ? (
+                    <button class={invoiceButton()} disabled={busy || approve != ""} title={approve == "" ? "Freeze these figures" : approve}
+                        onClick={() => { if !busy && approve == "" { act("approve") } }}>Approve</button>
+                ) : null}
+                {issue ? (
+                    <button class={invoiceButton()} disabled={busy || send != ""} title={jsonField(data,"sendHint")}
+                        onClick={() => {
+                            if busy || send != "" { return }
+                            if jsonField(data,"resendConfirm") == "" { act("send") } else { modal(modalData("resend",data)) }
+                        }}>{jsonField(data,"send")}</button>
+                ) : null}
+                {issue ? (
+                    <button class={invoiceButton()} disabled={busy || withdraw != ""} title={withdraw == "" ? "Withdraw this invoice" : withdraw}
+                        onClick={() => { if !busy && withdraw == "" { modal(modalData("void",data)) } }}>Void</button>
+                ) : null}
+                {write && jsonField(blockers,"delete") == "" ? (
+                    <button class={invoiceButton()} disabled={busy} onClick={() => { if !busy { modal(modalData("delete",data)) } }}>Delete draft</button>
+                ) : null}
+                <button class={invoiceButton()} disabled={busy} onClick={() => { if !busy { act("pdf") } }}>Download PDF</button>
+                <button class={invoiceButton()} disabled={busy} onClick={() => { if !busy { act("csv") } }}>Download CSV</button>
+            </div>
+            {approve != "" && jsonField(data,"status") == "draft" ? (
+                <span class="text-sm text-warning whitespace-normal">{approve}</span>
+            ) : null}
+        </div>
+    )
+}
+
+export func InvoiceDetail(org: string, token: string, id: string, scope: string, write: bool, issue: bool,
+    open: (id: string) => void, modal: (data: string) => void, changed: () => void) {
+    var owner = ""
+    var generation = 0
+    var busy = false
+    var load = false
+    var failure = ""
+    var view = ""
+    var action = ""
+    if owner != scope {
+        owner = scope
+        load = true
+        action = ""
+        failure = ""
+        view = ""
+        busy = false
+        generation = generation + 1
+    }
+    if load && !busy {
+        load = false
+        busy = true
+        failure = ""
+        ticket := generation
+        spawn (() => {
+            response := readInvoice(org,token,id)
+            if generation != ticket { return }
+            failure = jsonField(response,"error")
+            if failure == "" { view = response }
+            busy = false
+        })()
+    }
+    if action != "" && !busy {
+        op := action
+        action = ""
+        if op == "pdf" || op == "csv" || issue {
+            ticket := generation
+            current := view
+            busy = true
+            failure = ""
+            spawn (() => {
+                response := invoiceCommand(org,token,current,op,"",false)
+                if generation != ticket { return }
+                failure = jsonField(response,"error")
+                busy = false
+                if failure == "" && op != "pdf" && op != "csv" {
+                    view = ""
+                    load = true
+                    changed()
+                }
+            })()
+        }
+    }
+    return (
+        <div class="flex flex-col gap-5">
+            <button class={invoiceButton() + " self-start min-h-[35px] flex items-center gap-1"} onClick={() => { open("") }}>
+                <icon name="arrow-left" class="size-3" /><span>All invoices</span>
+            </button>
+            {view != "" ? (<Header data={view} open={open} />) : null}
+            {failure != "" ? (
+                <div class="flex items-center gap-2 text-sm text-danger" role="alert">
+                    <span class="whitespace-normal">{failure}</span>
+                    <button class="underline" onClick={() => { load = true }}>Retry</button>
+                </div>
+            ) : null}
+            {view != "" ? (
+                <div class="flex flex-col gap-5">
+                    <InvoiceActions data={view} write={write} issue={issue} busy={busy} modal={modal} act={(name: string) => { if !busy { action = name } }} />
+                    {jsonField(view,"missing") != "" ? (<span class="text-sm text-warning whitespace-normal">{jsonField(view,"missing")}</span>) : null}
+                    {jsonField(view,"billing") != "" ? (<Billing data={jsonField(view,"billing")} />) : null}
+                    <InvoiceLines data={view} />
+                    <Derivation data={jsonField(view,"derivation")} />
+                </div>
+            ) : busy ? (<span class="text-sm text-on-surface-faint">Loading…</span>) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, renderHtml, hasControl, controlHtml, controlClick } from "std/testing"
+    import { readJson } from "std/json"
+    import { contains } from "std/str"
+    import { invoiceData } from "./data"
+
+    func baseInvoice(id: string, status: string, number: Json, issuedAt: Json, sentAt: Json, delivery: Json, live: bool) Json {
+        return Json {
+            id,
+            managedAccountId: "customer",
+            managedAccountName: "Acorn Labs",
+            number,
+            status,
+            periodFrom: "2026-11-01",
+            periodTo: "2026-11-30",
+            currency: "GBP",
+            totals: Json {
+                collected: Json { GBP: 1200 },
+                adjustment: Json { GBP: 60 },
+                adjusted: Json { GBP: 1260 },
+                billed: Json { GBP: 1260 }
+            },
+            issuedAt,
+            sentAt,
+            delivery,
+            voidedAt: null,
+            voidReason: null,
+            supersedesInvoiceId: null,
+            supersededByInvoiceId: null,
+            createdAt: "2026-12-15T10:00:00Z",
+            updatedAt: "2026-12-15T10:00:00Z",
+            notes: "Hosting for November",
+            lines: [
+                Json {
+                    kind: "cost_centre",
+                    refId: "platform",
+                    label: "Platform",
+                    currency: "GBP",
+                    collected: 1200,
+                    adjustment: 60,
+                    adjusted: 1260,
+                    rate: 1,
+                    billed: 1260
+                }
+            ],
+            derivation: Json {
+                costBasis: "amortized",
+                applyBillingRules: true,
+                rateDate: "2026-11-30",
+                rates: [],
+                unconverted: [],
+                rules: [],
+                scope: Json {
+                    costCentres: [Json { id: "platform", name: "Platform" }],
+                    accounts: []
+                },
+                missingScope: []
+            },
+            billing: Json {
+                profileId: "north",
+                profileName: "UK services",
+                legalName: "Acorn Labs Limited",
+                attention: "Harper Bell",
+                address: "Harbour House\nLiverpool",
+                taxId: null,
+                poNumber: "PO-1024",
+                to: ["accounts@example.invalid", "billing@example.invalid"],
+                cc: [],
+                paymentTermsDays: 30,
+                issueDate: "2026-12-01",
+                dueDate: "2026-12-31",
+                taxRates: [],
+                bank: null,
+                footer: "Thank you for your business.",
+                logoId: null,
+                numberPrefix: "INV",
+                numberIncludesYear: true
+            },
+            live,
+            computedAt: "2026-12-15T10:00:00Z"
+        }
+    }
+
+    func draftInvoice() Json {
+        return baseInvoice("draft", "draft", readJson("null"), readJson("null"), readJson("null"), readJson("null"), true)
+    }
+
+    func issuedInvoice() Json {
+        return baseInvoice("issued", "approved", readJson("\"INV-2026-0002\""), readJson("\"2026-12-01T10:00:00Z\""), readJson("null"), readJson("null"), false)
+    }
+
+    func sentInvoice() Json {
+        delivery := Json {
+            status: "succeeded",
+            recipients: ["accounts@example.invalid", "billing@example.invalid"],
+            delivered: 2,
+            attemptedAt: "2026-12-01T10:00:00Z",
+            deliveredAt: "2026-12-01T10:00:00Z",
+            attempts: 1,
+            error: null
+        }
+        return baseInvoice("sent", "sent", readJson("\"INV-2026-0001\""), readJson("\"2026-12-01T10:00:00Z\""), readJson("\"2026-12-01T10:00:00Z\""), delivery, false)
+    }
+
+    [test]
+    func draft_explains_missing_exchange_rates_visibly_and_ignores_blocked_actions() {
+        draft := draftInvoice()
+        missingInvoice := draft.set("derivation", draft.get("derivation").set("unconverted", ["USD"]))
+        missingData := invoiceData("detail", Json { invoice: missingInvoice }.encode(), "en-GB")
+        var missingCalls: string[] = []
+        missingRoot := InvoiceActions(missingData, true, true, false,
+            (name: string) => { missingCalls.push(name) },
+            (payload: string) => { missingCalls.push("review " + readJson(payload).text("action")) }
+        )
+        missingHtml := renderHtml(missingRoot)
+        assertContains(missingHtml, "spend in USD")
+        assertContains(missingHtml, "Settings → Currency")
+        for label in ["Approve", "Send", "Void"] {
+            assertContains(controlHtml(missingRoot, label), "disabled")
+            controlClick(missingRoot, label)
+        }
+        assertEq(missingCalls.length, 0)
+
+        readyData := invoiceData("detail", Json { invoice: draft }.encode(), "en-GB")
+        var readyCalls: string[] = []
+        readyRoot := InvoiceActions(readyData, true, true, false,
+            (name: string) => { readyCalls.push(name) },
+            (payload: string) => { readyCalls.push("review " + readJson(payload).text("action")) }
+        )
+        assert(!contains(renderHtml(readyRoot), "Settings → Currency"))
+        controlClick(readyRoot, "Approve")
+        controlClick(readyRoot, "Delete draft")
+        assertEq(readyCalls, ["approve", "review delete"])
+    }
+
+    [test]
+    func issued_and_delivered_invoices_distinguish_initial_send_retry_and_second_copy() {
+        issuedData := invoiceData("detail", Json { invoice: issuedInvoice() }.encode(), "en-GB")
+        var issuedCalls: string[] = []
+        issuedRoot := InvoiceActions(issuedData, true, true, false,
+            (name: string) => { issuedCalls.push(name) },
+            (payload: string) => { issuedCalls.push("review " + readJson(payload).text("action")) }
+        )
+        assert(!hasControl(issuedRoot, "Delete draft"))
+        controlClick(issuedRoot, "Approve")
+        controlClick(issuedRoot, "Send")
+        controlClick(issuedRoot, "Void")
+        assertEq(issuedCalls, ["send", "review void"])
+
+        sent := sentInvoice()
+        deliveredData := invoiceData("detail", Json { invoice: sent }.encode(), "en-GB")
+        var deliveredCalls: string[] = []
+        deliveredRoot := InvoiceActions(deliveredData, true, true, false,
+            (name: string) => { deliveredCalls.push(name) },
+            (payload: string) => { deliveredCalls.push("review " + readJson(payload).text("action")) }
+        )
+        controlClick(deliveredRoot, "Send again")
+        assertEq(deliveredCalls, ["review resend"])
+
+        failedInvoice := sent.set("delivery", sent.get("delivery").merge(Json { status: "failed", delivered: 0 }))
+        failedData := invoiceData("detail", Json { invoice: failedInvoice }.encode(), "en-GB")
+        var failedCalls: string[] = []
+        failedRoot := InvoiceActions(failedData, true, true, false,
+            (name: string) => { failedCalls.push(name) },
+            (payload: string) => { failedCalls.push("review " + readJson(payload).text("action")) }
+        )
+        controlClick(failedRoot, "Retry delivery")
+        assertEq(failedCalls, ["send"])
+    }
+
+    [test]
+    func no_invoice_mutation_controls_exposed_without_permissions_and_busy_ignores_clicks() {
+        readOnlyData := invoiceData("detail", Json { invoice: draftInvoice() }.encode(), "en-GB")
+        var readOnlyCalls: string[] = []
+        readOnlyRoot := InvoiceActions(readOnlyData, false, false, false,
+            (name: string) => { readOnlyCalls.push(name) },
+            (payload: string) => { readOnlyCalls.push("review " + readJson(payload).text("action")) }
+        )
+        assert(hasControl(readOnlyRoot, "Download PDF"))
+        assert(hasControl(readOnlyRoot, "Download CSV"))
+        for hidden in ["Approve", "Send", "Void", "Delete draft"] {
+            assert(!hasControl(readOnlyRoot, hidden))
+        }
+
+        lockedData := invoiceData("detail", Json { invoice: sentInvoice() }.encode(), "en-GB")
+        var lockedCalls: string[] = []
+        lockedRoot := InvoiceActions(lockedData, true, true, true,
+            (name: string) => { lockedCalls.push(name) },
+            (payload: string) => { lockedCalls.push("review " + readJson(payload).text("action")) }
+        )
+        for label in ["Approve", "Send again", "Void", "Download PDF", "Download CSV"] {
+            assertContains(controlHtml(lockedRoot, label), "disabled")
+            controlClick(lockedRoot, label)
+        }
+        assertEq(lockedCalls.length, 0)
+    }
+}

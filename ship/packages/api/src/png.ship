@@ -1,0 +1,27 @@
+import { deflate } from "std/archive"
+import { Bytes, bytesOf, concatBytes, utf8 } from "std/bytes"
+import { JsValue, construct, jsGlobal, jsValue, sync } from "std/js"
+import { crc32 } from "js:node:zlib"
+
+// Pictures as PNG files.
+
+func big(value: number) Bytes { return bytesOf([(value >> 24) & 255, (value >> 16) & 255, (value >> 8) & 255, value & 255]) }
+
+func part(name: string, data: Bytes) Bytes {
+    body := concatBytes([utf8(name), data])
+    return concatBytes([big(data.size()), body, big(sync(jsValue(crc32)(body)).asNum())])
+}
+
+// `pixels` is a Uint8Array of red, green, blue and alpha, row after row.
+export func pngOf(pixels: JsValue, width: number, height: number) Bytes {
+    stride := width * 4
+    // Each row starts with how it was filtered: 0, not at all.
+    raw := construct(jsGlobal("Uint8Array")((stride + 1) * height))
+    var row = 0
+    for row < height {
+        _copied := sync(raw.set(sync(pixels.subarray(row * stride, (row + 1) * stride)), row * (stride + 1) + 1))
+        row = row + 1
+    }
+    head := concatBytes([big(width), big(height), bytesOf([8, 6, 0, 0, 0])])
+    return concatBytes([bytesOf([137, 80, 78, 71, 13, 10, 26, 10]), part("IHDR", head), part("IDAT", deflate(raw.bytes())), part("IEND", bytesOf([]))])
+}

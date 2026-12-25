@@ -1,0 +1,506 @@
+import { jsonValue, readJson } from "std/json"
+import { now, sleep } from "std/time"
+import { resolveUrl } from "std/url"
+import { hmacSha256Raw } from "std/crypto"
+import { Bytes, utf8, fromBase64, concatBytes } from "std/bytes"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, contains, replace, toLower
+} from "std/str"
+import { floor, finite } from "std/math"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { findMatches } from "std/regex"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const HEX_DIGITS = "0123456789abcdef"
+
+export func defaultZone() string {
+    return "ch-gva-2"
+}
+
+export func exoscaleVendor() string {
+    return "Exoscale"
+}
+
+export func knownZones() string[] {
+    return [
+        "ch-gva-2",
+        "ch-dk-2",
+        "de-fra-1",
+        "de-muc-1",
+        "at-vie-1",
+        "at-vie-2",
+        "bg-sof-1",
+        "hr-zag-1",
+        "es-mad-1"
+    ]
+}
+
+export func endpointFor(zone: string) string {
+    return "https://api-" + zone + ".exoscale.com/v2"
+}
+
+export func endpointForConfig(cfg: Json, zone: string) string {
+    tmpl := cfg.text("endpointTemplate")
+    if tmpl != "" {
+        return replace(tmpl, "{zone}", zone)
+    }
+    return endpointFor(zone)
+}
+
+func hexNibble(ch: string) number {
+    if len(ch) != 1 { return -1 }
+    return indexOf(HEX_DIGITS, toLower(ch))
+}
+
+func byteArrayToBase64(vals: number[]) string {
+    var out = ""
+    var i = 0
+    n := vals.length
+    for i < n {
+        b0 := vals[i]
+        has1 := i + 1 < n
+        has2 := i + 2 < n
+        b1 := has1 ? vals[i + 1] : 0
+        b2 := has2 ? vals[i + 2] : 0
+        c0 := floor(b0 / 4)
+        c1 := (b0 % 4) * 16 + floor(b1 / 16)
+        c2 := (b1 % 16) * 4 + floor(b2 / 64)
+        c3 := b2 % 64
+        out = out + substring(BASE64_ALPHABET, c0, c0 + 1)
+        out = out + substring(BASE64_ALPHABET, c1, c1 + 1)
+        out = out + (has1 ? substring(BASE64_ALPHABET, c2, c2 + 1) : "=")
+        out = out + (has2 ? substring(BASE64_ALPHABET, c3, c3 + 1) : "=")
+        i = i + 3
+    }
+    return out
+}
+
+func percentDecode(raw: string) string {
+    if !contains(raw, "%") { return raw }
+    var parts: Bytes[] = []
+    var pctBytes: number[] = []
+    var literalStart = 0
+    var i = 0
+    n := len(raw)
+    for i < n {
+        if substring(raw, i, i + 1) == "%" && i + 2 < n {
+            hi := hexNibble(substring(raw, i + 1, i + 2))
+            lo := hexNibble(substring(raw, i + 2, i + 3))
+            if hi >= 0 && lo >= 0 {
+                if i > literalStart {
+                    parts.push(utf8(substring(raw, literalStart, i)))
+                }
+                pctBytes.push(hi * 16 + lo)
+                i = i + 3
+                literalStart = i
+                continue
+            }
+        }
+        if pctBytes.length > 0 {
+            chunk := fromBase64(byteArrayToBase64(pctBytes))
+            if !chunk.present() { return raw }
+            parts.push(chunk)
+            pctBytes = []
+        }
+        i = i + 1
+    }
+    if pctBytes.length > 0 {
+        chunk := fromBase64(byteArrayToBase64(pctBytes))
+        if !chunk.present() { return raw }
+        parts.push(chunk)
+    }
+    if literalStart < n {
+        parts.push(utf8(substring(raw, literalStart, n)))
+    }
+    combined := concatBytes(parts)
+    if !combined.present() || !combined.validUtf8() { return raw }
+    return combined.text()
+}
+
+// Compute base64(HMAC-SHA256(secret, message)) for EXO2-HMAC-SHA256.
+export func signature(secret: string, message: string) string {
+    raw := hmacSha256Raw(utf8(secret), utf8(message))
+    return raw.present() ? raw.base64() : ""
+}
+
+// Build the EXO2-HMAC-SHA256 Authorization header for one request.
+export func authorization(
+    apiKey: string,
+    apiSecret: string,
+    method: string,
+    url: string,
+    body: string,
+    expiresUnix: number
+) string {
+    parsed := resolveUrl(url, "")
+    pathname := parsed.kind() == "object" ? parsed.text("path") : "/"
+    rawQuery := parsed.kind() == "object" ? parsed.text("query") : ""
+
+    counts := dict<number>()
+    firstVal := dict<string>()
+    if rawQuery != "" {
+        for seg in split(rawQuery, "&") {
+            if seg == "" { continue }
+            eqIdx := indexOf(seg, "=")
+            rawK := eqIdx < 0 ? seg : substring(seg, 0, eqIdx)
+            rawV := eqIdx < 0 ? "" : substring(seg, eqIdx + 1, len(seg))
+            k := percentDecode(replace(rawK, "+", " "))
+            v := percentDecode(replace(rawV, "+", " "))
+            if counts.has(k) {
+                counts.put(k, counts.getOr(k, 0) + 1)
+            } else {
+                counts.put(k, 1)
+                firstVal.put(k, v)
+            }
+        }
+    }
+
+    var singleKeys: string[] = []
+    for k in counts.keys() {
+        if counts.getOr(k, 0) == 1 {
+            singleKeys.push(k)
+        }
+    }
+    signedKeys := sorted(singleKeys, (a: string, b: string) => compareText(a, b))
+    var values = ""
+    for k in signedKeys {
+        values = values + firstVal.getOr(k, "")
+    }
+
+    expStr := "" + floor(expiresUnix)
+    message := method + " " + pathname + "\n" + body + "\n" + values + "\n\n" + expStr
+    sig := signature(apiSecret, message)
+
+    var parts: string[] = ["EXO2-HMAC-SHA256 credential=" + apiKey]
+    if signedKeys.length > 0 {
+        parts.push("signed-query-args=" + join(signedKeys, ";"))
+    }
+    parts.push("expires=" + expStr)
+    parts.push("signature=" + sig)
+    return join(parts, ",")
+}
+
+export func createExoscaleConfig(creds: Json) Json {
+    apiKey := trim(creds.text("apiKey"))
+    apiSecret := trim(creds.text("apiSecret"))
+    if apiKey == "" || apiSecret == "" {
+        return Json {
+            ok: false,
+            error: "Exoscale plugin: enter the API key and its secret"
+        }
+    }
+    var cfg = Json {
+        ok: true,
+        apiKey,
+        apiSecret,
+        caCert: creds.text("caCert"),
+        pollMs: creds.get("pollMs").kind() == "number" ? creds.num("pollMs") : 1500
+    }
+    tmpl := creds.text("endpointTemplate")
+    if tmpl != "" {
+        cfg = cfg.set("endpointTemplate", jsonValue(tmpl))
+    }
+    return cfg
+}
+
+func summariseErrorBody(rawBody: string) string {
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" && parsed.text("message") != "" {
+        return parsed.text("message")
+    }
+    return len(rawBody) > 500 ? substring(rawBody, 0, 500) : rawBody
+}
+
+func pathWithoutQuery(path: string) string {
+    q := indexOf(path, "?")
+    return q < 0 ? path : substring(path, 0, q)
+}
+
+export func exoRequest(cfg: Json, http: HttpHostServices, zone: string, method: string, path: string, body: Json) Json {
+    cleanPath := pathWithoutQuery(path)
+    url := endpointForConfig(cfg, zone) + path
+    hasBody := body.present() && body.kind() != "null"
+    payload := hasBody ? body.encode() : ""
+    expires := floor(now() / 1000) + 600
+    authHeader := authorization(
+        cfg.text("apiKey"),
+        cfg.text("apiSecret"),
+        method,
+        url,
+        payload,
+        expires
+    )
+    headers := Json {
+        Accept: "application/json",
+        Authorization: authHeader
+    }
+    res := typedRestRequest(Json {
+        vendor: exoscaleVendor(),
+        url,
+        errorPath: cleanPath,
+        method,
+        headers,
+        body: payload,
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, http)
+    if !res.flag("ok") {
+        status := res.num("status")
+        prefix := exoscaleVendor() + " API error " + status + " for " + cleanPath + ": "
+        errStr := res.text("error")
+        rawBody := startsWith(errStr, prefix) ? substring(errStr, len(prefix), len(errStr)) : errStr
+        summary := summariseErrorBody(rawBody)
+        msg := status > 0 ? prefix + summary : errStr
+        return Json {
+            ok: false,
+            status,
+            error: msg
+        }
+    }
+    resBody := res.get("body")
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        body: resBody.present() && resBody.kind() != "null" ? resBody : Json {}
+    }
+}
+
+export func exoGet(cfg: Json, http: HttpHostServices, zone: string, path: string) Json {
+    return exoRequest(cfg, http, zone, "GET", path, jsonValue(null))
+}
+
+export func exoPost(cfg: Json, http: HttpHostServices, zone: string, path: string, body: Json) Json {
+    return exoRequest(cfg, http, zone, "POST", path, body)
+}
+
+export func exoPut(cfg: Json, http: HttpHostServices, zone: string, path: string, body: Json) Json {
+    return exoRequest(cfg, http, zone, "PUT", path, body)
+}
+
+export func exoDelete(cfg: Json, http: HttpHostServices, zone: string, path: string) Json {
+    return exoRequest(cfg, http, zone, "DELETE", path, jsonValue(null))
+}
+
+// Poll GET /operation/{id} briefly while pending; fail with status on failure/timeout.
+export func exoSettle(cfg: Json, http: HttpHostServices, zone: string, initialRes: Json) Json {
+    if !initialRes.flag("ok") { return initialRes }
+    var op = initialRes.get("body")
+    pollMs := cfg.get("pollMs").kind() == "number" ? cfg.num("pollMs") : 1500
+    var i = 0
+    for i < 20 && op.text("state") == "pending" && op.text("id") != "" {
+        if pollMs > 0 { sleep(pollMs) }
+        nextRes := exoGet(cfg, http, zone, "/operation/" + op.text("id"))
+        if !nextRes.flag("ok") { return nextRes }
+        op = nextRes.get("body")
+        i = i + 1
+    }
+    st := op.text("state")
+    if st == "failure" || st == "timeout" {
+        reason := op.text("reason")
+        msg := op.text("message") != "" ? op.text("message") : (reason != "" ? reason : "unknown reason")
+        code := reason == "not-found" ? 404 : (reason == "forbidden" ? 403 : 400)
+        return Json {
+            ok: false,
+            status: code,
+            error: "Exoscale operation " + st + ": " + msg
+        }
+    }
+    return Json { ok: true, op }
+}
+
+// Fetch live zone list; fails if /zone fails or returns no zones.
+export func liveZones(cfg: Json, http: HttpHostServices) Json {
+    res := exoGet(cfg, http, defaultZone(), "/zone")
+    if !res.flag("ok") { return res }
+    var names: string[] = []
+    for z in res.get("body").rows("zones") {
+        n := z.text("name")
+        if n != "" { names.push(n) }
+    }
+    if names.length == 0 {
+        return Json { ok: false, status: 500, error: "Exoscale's zone list holds no zones" }
+    }
+    return Json { ok: true, zones: names }
+}
+
+// Zones to offer on a form: live zone list, or knownZones() fallback if reading fails.
+export func formZones(cfg: Json, http: HttpHostServices) string[] {
+    res := liveZones(cfg, http)
+    if !res.flag("ok") { return knownZones() }
+    var out: string[] = []
+    for z in res.rows("zones") {
+        s := z.asText()
+        if s != "" { out.push(s) }
+    }
+    return out.length > 0 ? out : knownZones()
+}
+
+export func meansNothingThere(status: number) bool {
+    return status == 403 || status == 404
+}
+
+export func trailingId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return resourceId }
+    var rest: string[] = []
+    var i = 2
+    for i < parts.length {
+        rest.push(parts[i])
+        i = i + 1
+    }
+    return join(rest, ":")
+}
+
+export func zonal(resourceId: string) Json {
+    ext := trailingId(resourceId)
+    i := indexOf(ext, "/")
+    if i < 0 {
+        return Json { zone: defaultZone(), id: ext }
+    }
+    return Json {
+        zone: substring(ext, 0, i),
+        id: substring(ext, i + 1, len(ext))
+    }
+}
+
+export func zonalExt(ext: string) Json {
+    i := indexOf(ext, "/")
+    if i < 0 {
+        return Json { zone: defaultZone(), id: ext }
+    }
+    return Json {
+        zone: substring(ext, 0, i),
+        id: substring(ext, i + 1, len(ext))
+    }
+}
+
+export func byId(id: string) Json {
+    return id != "" ? Json { id } : Json {}
+}
+
+export func listValue(raw: string) string[] {
+    t := trim(raw)
+    if t == "" { return [] }
+    var out: string[] = []
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" && !includes(out, s) { out.push(s) }
+            }
+            return out
+        }
+    }
+    matches := findMatches("[^\\n,]+", "", t).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length == 0 { continue }
+        s := trim(parts[0].asText())
+        if s != "" && !includes(out, s) { out.push(s) }
+    }
+    return out
+}
+
+export func parseNumberText(raw: string) Json {
+    var t = trim(raw)
+    if t == "" { return jsonValue(null) }
+    if startsWith(t, "+") { t = substring(t, 1, len(t)) }
+    if startsWith(t, ".") { t = "0" + t }
+    if startsWith(t, "-.") { t = "-0" + substring(t, 1, len(t)) }
+    var neg = false
+    if startsWith(t, "-") {
+        neg = true
+        t = substring(t, 1, len(t))
+    }
+    dot := indexOf(t, ".")
+    intPart := dot < 0 ? t : substring(t, 0, dot)
+    fracPart := dot < 0 ? "" : substring(t, dot, len(t))
+    var i = 0
+    for i < len(intPart) - 1 && substring(intPart, i, i + 1) == "0" {
+        i = i + 1
+    }
+    norm := (neg ? "-" : "") + substring(intPart, i, len(intPart)) + fracPart
+    parsed := readJson(norm)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return jsonValue(parsed.asNum())
+    }
+    return jsonValue(null)
+}
+
+export func intOr(raw: string, fallback: number) number {
+    parsed := parseNumberText(raw)
+    if parsed.kind() == "number" {
+        return floor(parsed.asNum())
+    }
+    return fallback
+}
+
+export func intOpt(raw: string) Json {
+    parsed := parseNumberText(raw)
+    if parsed.kind() == "number" {
+        return jsonValue(floor(parsed.asNum()))
+    }
+    return jsonValue(null)
+}
+
+export func strVal(v: Json) string {
+    if !v.present() { return "" }
+    k := v.kind()
+    if k == "string" || k == "number" || k == "boolean" { return v.asText() }
+    return ""
+}
+
+export func numVal(v: Json) number {
+    if v.kind() == "number" {
+        return finite(v.asNum()) ? v.asNum() : 0
+    }
+    if v.kind() == "string" {
+        parsed := parseNumberText(v.asText())
+        if parsed.kind() == "number" { return parsed.asNum() }
+    }
+    return 0
+}
+
+export func labelsText(labels: Json) string {
+    if labels.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in labels.keys() {
+        v := strVal(labels.get(k))
+        if v != "" {
+            parts.push(k + "=" + v)
+        } else {
+            parts.push(k)
+        }
+    }
+    return join(parts, ", ")
+}
+
+export func labelsFromText(raw: string) Json {
+    var out = Json {}
+    for pair in listValue(raw) {
+        i := indexOf(pair, "=")
+        if i < 0 {
+            out = out.set(pair, jsonValue(""))
+        } else {
+            out = out.set(trim(substring(pair, 0, i)), jsonValue(trim(substring(pair, i + 1, len(pair)))))
+        }
+    }
+    return out
+}
+
+export func utf8ToBase64(text: string) string {
+    return utf8(text).base64()
+}
+
+export func base64ToUtf8(b64: string) string {
+    var clean = replace(b64, "\n", "")
+    clean = replace(clean, "\r", "")
+    clean = replace(clean, " ", "")
+    clean = replace(clean, "\t", "")
+    decoded := fromBase64(clean)
+    return decoded.present() ? decoded.text() : ""
+}

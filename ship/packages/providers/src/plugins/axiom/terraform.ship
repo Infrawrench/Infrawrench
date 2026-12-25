@@ -1,0 +1,226 @@
+import { jsonValue } from "std/json"
+import { split, trim, toLower, len, substring, contains } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+
+func csvItems(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+func varName(prefix: string, name: string) string {
+    var clean = ""
+    n := len(name)
+    var i = 0
+    for i < n {
+        ch := substring(name, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ch) {
+            clean = clean + toLower(ch)
+        } else {
+            clean = clean + "_"
+        }
+        i = i + 1
+    }
+    return prefix + "_" + clean
+}
+
+export func mapAxiomTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    extId := resource.text("externalId")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "dataset" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        kindVal := fieldString(fields, "kind")
+        if kindVal != "" { attributes = attributes.set("kind", tfStr(kindVal)) }
+        if fields.get("useRetentionPeriod").kind() == "boolean" && fields.flag("useRetentionPeriod") {
+            attributes = attributes.set("use_retention_period", tfBool(true))
+            days := fieldNumber(fields, "retentionDays")
+            if days.kind() == "number" {
+                attributes = attributes.set("retention_days", tfNum(days.asNum()))
+            }
+        }
+        mapFields := csvItems(fieldString(fields, "mapFields"))
+        if mapFields.length > 0 {
+            var mfVals: Json[] = []
+            for m in mapFields { mfVals.push(tfStr(m)) }
+            attributes = attributes.set("map_fields", tfList(mfVals))
+        }
+        return Json {
+            resource: Json {
+                "type": "axiom_dataset",
+                name,
+                attributes,
+                importId: extId
+            }
+        }
+    }
+
+    if rtId == "virtual-field" {
+        name := fieldString(fields, "name")
+        dataset := fieldString(fields, "dataset")
+        expression := fieldString(fields, "expression")
+        if name == "" || dataset == "" || expression == "" { return jsonValue(null) }
+        var attributes = Json {
+            name: tfStr(name),
+            dataset: tfStr(dataset),
+            expression: tfStr(expression)
+        }
+        for k in ["description", "type", "unit"] {
+            v := fieldString(fields, k)
+            if v != "" { attributes = attributes.set(k, tfStr(v)) }
+        }
+        return Json {
+            resource: Json {
+                "type": "axiom_virtual_field",
+                name: dataset + "_" + name,
+                attributes,
+                importId: extId
+            }
+        }
+    }
+
+    if rtId == "monitor" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        mType := fieldString(fields, "type")
+        apl := fieldString(fields, "aplQuery")
+        if name == "" || mType == "" || apl == "" { return jsonValue(null) }
+        var attributes = Json {
+            name: tfStr(name),
+            "type": tfStr(mType),
+            apl_query: tfStr(apl)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        op := fieldString(fields, "operator")
+        if op != "" { attributes = attributes.set("operator", tfStr(op)) }
+
+        numPairs := [
+            ["threshold", "threshold"],
+            ["intervalMinutes", "interval_minutes"],
+            ["rangeMinutes", "range_minutes"]
+        ]
+        for pair in numPairs {
+            v := fieldNumber(fields, pair[0])
+            if v.kind() == "number" {
+                attributes = attributes.set(pair[1], tfNum(v.asNum()))
+            }
+        }
+        boolPairs := [
+            ["alertOnNoData", "alert_on_no_data"],
+            ["notifyByGroup", "notify_by_group"],
+            ["notifyEveryRun", "notify_every_run"]
+        ]
+        for pair in boolPairs {
+            if fields.get(pair[0]).kind() == "boolean" && fields.flag(pair[0]) {
+                attributes = attributes.set(pair[1], tfBool(true))
+            }
+        }
+
+        notifiers := csvItems(fieldString(fields, "notifierIds"))
+        var comments: string[] = []
+        if notifiers.length > 0 {
+            var nVals: Json[] = []
+            for nid in notifiers { nVals.push(tfStr(nid)) }
+            attributes = attributes.set("notifier_ids", tfList(nVals))
+            comments.push("notifier_ids are literal ids; point them at exported axiom_notifier blocks if you export those too.")
+        }
+
+        return Json {
+            resource: Json {
+                "type": "axiom_monitor",
+                name,
+                attributes,
+                importId: extId,
+                comments
+            }
+        }
+    }
+
+    if rtId == "notifier" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        channel := fieldString(fields, "channel")
+        if name == "" || channel == "" { return jsonValue(null) }
+        target := fieldString(fields, "target")
+        var properties = jsonValue(null)
+        var variables: Json[] = []
+
+        if channel == "email" {
+            var emailVals: Json[] = []
+            for e in csvItems(target) { emailVals.push(tfStr(e)) }
+            properties = Json { email: tfMap(Json { emails: tfList(emailVals) }) }
+        } else if channel == "slack" {
+            vName := varName("axiom_slack_url", name)
+            variables.push(Json { name: vName, description: "Slack webhook URL for " + name, sensitive: true })
+            properties = Json { slack: tfMap(Json { slack_url: tfRef("var." + vName) }) }
+        } else if channel == "webhook" {
+            vName := varName("axiom_webhook_url", name)
+            variables.push(Json { name: vName, description: "Webhook URL for " + name, sensitive: true })
+            properties = Json { webhook: tfMap(Json { url: tfRef("var." + vName) }) }
+        } else if channel == "discordWebhook" {
+            vName := varName("axiom_discord_webhook_url", name)
+            variables.push(Json { name: vName, description: "Discord webhook URL for " + name, sensitive: true })
+            properties = Json { discord_webhook: tfMap(Json { discord_webhook_url: tfRef("var." + vName) }) }
+        } else if channel == "pagerduty" {
+            vName := varName("axiom_pagerduty_routing_key", name)
+            variables.push(Json { name: vName, description: "PagerDuty routing key for " + name, sensitive: true })
+            properties = Json { pagerduty: tfMap(Json { routing_key: tfRef("var." + vName) }) }
+        } else if channel == "opsgenie" {
+            vName := varName("axiom_opsgenie_api_key", name)
+            variables.push(Json { name: vName, description: "Opsgenie API key for " + name, sensitive: true })
+            properties = Json {
+                opsgenie: tfMap(Json {
+                    api_key: tfRef("var." + vName),
+                    is_eu: tfBool(target == "EU")
+                })
+            }
+        } else {
+            return jsonValue(null)
+        }
+
+        var out = Json {
+            resource: Json {
+                "type": "axiom_notifier",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    properties: tfMap(properties)
+                },
+                importId: extId
+            }
+        }
+        if variables.length > 0 {
+            out = out.set("variables", jsonValue(variables))
+        }
+        return out
+    }
+
+    return jsonValue(null)
+}
+
+export func axiomTerraformExport() Json {
+    return Json {
+        provider: Json { name: "axiom", source: "axiomhq/axiom", version: "~> 1.6" },
+        providerConfig: Json { api_token: tfRef("var.axiom_api_token") },
+        variables: [
+            Json { name: "axiom_api_token", description: "Axiom API token", sensitive: true }
+        ],
+        supportedResourceTypeIds: ["dataset", "virtual-field", "monitor", "notifier"]
+    }
+}

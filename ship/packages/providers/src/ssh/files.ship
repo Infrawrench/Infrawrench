@@ -1,0 +1,293 @@
+import { Bytes, noBytes } from "std/bytes"
+import { dirname } from "std/fs"
+import { SshClient, SftpClient, sshOpenSftp, sftpReadFile, sftpWriteFileExclusive, sftpRename, sftpUnlink } from "std/ssh"
+import { uuid } from "std/crypto"
+import { HostReview } from "./trust"
+import { withConnection } from "./connection"
+
+export struct RemoteReadResult {
+    ok: bool
+    bytes: Bytes
+    error: string
+}
+
+export func withFiles(path: string, config: Json, review: HostReview, action: async (files: SftpClient) => Json) Json {
+    return withConnection(path, config, review, 600000, (client: SshClient) => {
+        files := sshOpenSftp(client)
+        if !files.present() {
+            return Json { error: "Could not complete the SFTP transfer." }
+        }
+        res := action(files)
+        files.close()
+        return res.present() ? res : Json { error: "Could not complete the SFTP transfer." }
+    })
+}
+
+export func readRemote(files: SftpClient, file: string, limit: number) RemoteReadResult {
+    if limit < 0 || limit > 268435456 {
+        return RemoteReadResult { ok: false, bytes: noBytes(), error: "Could not read the remote file." }
+    }
+    return match sftpReadFile(files, file, limit) {
+        ok(b) => RemoteReadResult { ok: true, bytes: b, error: "" },
+        err(e) => RemoteReadResult { ok: false, bytes: noBytes(), error: e.message != "" ? e.message : "Could not read the remote file." },
+    }
+}
+
+export func writePrivateFile(files: SftpClient, file: string, bytes: Bytes) Json {
+    if !bytes.present() {
+        return Json { error: "Could not save the remote file." }
+    }
+    dir := dirname(file)
+    temporary := (dir == "/" ? "/" : dir + "/") + ".infrawrench-" + uuid()
+    // Create exclusively with mode 0600, then rename in the same directory.
+    // Never open the target itself, which might have been replaced by a link.
+    if sftpWriteFileExclusive(files, temporary, bytes, 384) {
+        if sftpRename(files, temporary, file) {
+            return Json { ok: true }
+        }
+        sftpUnlink(files, temporary)
+    }
+    return Json { error: "Could not save the remote file." }
+}
+
+export func uploadRemoteFile(path: string, config: Json, review: HostReview, remotePath: string, bytes: Bytes) bool {
+    res := withFiles(path, config, review, (files: SftpClient) => writePrivateFile(files, remotePath, bytes))
+    return res.flag("ok")
+}
+
+export func downloadRemoteFile(path: string, config: Json, review: HostReview, remotePath: string) Bytes {
+    var out = noBytes()
+    withFiles(path, config, review, (files: SftpClient) => {
+        res := readRemote(files, remotePath, 268435456)
+        if res.ok {
+            out = res.bytes
+            return Json { ok: true }
+        }
+        return Json { error: res.error }
+    })
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { utf8 } from "std/bytes"
+    import { tempFolder, createFile, realPath, fileExists } from "std/fs"
+    import { execFile } from "std/process"
+    import { get as envGet } from "std/env"
+    import { readJson } from "std/json"
+    import { transact, sql } from "std/sqlite"
+    import { testVaultReset } from "@infrawrench/ship-storage/vault"
+
+    func findSshFixture() string {
+        candidates := [
+            "scripts/ssh-fixture.cjs",
+            "../../scripts/ssh-fixture.cjs",
+            "ship/scripts/ssh-fixture.cjs"
+        ]
+        for candidate in candidates {
+            if fileExists(candidate) {
+                resolved := realPath(candidate)
+                if resolved != "" { return resolved }
+            }
+        }
+        return ""
+    }
+
+    func startSshPeer(dirPath: string) Json {
+        fixture := findSshFixture()
+        assert(fixture != "", "scripts/ssh-fixture.cjs must exist")
+        daemonPath := dirPath + "/peer-daemon.cjs"
+        launcherPath := dirPath + "/peer-launch.cjs"
+        infoPath := dirPath + "/peer-info.json"
+
+        daemonScript := "const fs = require('node:fs');\n" +
+            "const cp = require('node:child_process');\n" +
+            "const [fixture, infoPath] = process.argv.slice(2);\n" +
+            "const peer = cp.spawn(process.execPath, [fixture], { stdio: ['pipe', 'pipe', 'ignore'] });\n" +
+            "let buf = '';\n" +
+            "let wrote = false;\n" +
+            "peer.stdout.on('data', (chunk) => {\n" +
+            "  buf += chunk.toString();\n" +
+            "  const nl = buf.indexOf('\\n');\n" +
+            "  if (!wrote && nl !== -1) {\n" +
+            "    wrote = true;\n" +
+            "    const parsed = JSON.parse(buf.slice(0, nl));\n" +
+            "    parsed.pid = String(process.pid);\n" +
+            "    fs.writeFileSync(infoPath + '.tmp', JSON.stringify(parsed));\n" +
+            "    fs.renameSync(infoPath + '.tmp', infoPath);\n" +
+            "  }\n" +
+            "});\n" +
+            "const stop = () => {\n" +
+            "  try { peer.stdin.end(); peer.kill(); } catch {}\n" +
+            "  process.exit(0);\n" +
+            "};\n" +
+            "peer.on('exit', () => process.exit(0));\n" +
+            "process.on('SIGTERM', stop);\n" +
+            "process.on('SIGINT', stop);\n" +
+            "setTimeout(stop, 12000);\n"
+
+        launcherScript := "const fs = require('node:fs');\n" +
+            "const cp = require('node:child_process');\n" +
+            "const [daemonPath, fixture, infoPath] = process.argv.slice(2);\n" +
+            "const child = cp.spawn(process.execPath, [daemonPath, fixture, infoPath], { detached: true, stdio: 'ignore' });\n" +
+            "child.unref();\n" +
+            "const deadline = Date.now() + 5000;\n" +
+            "while (!fs.existsSync(infoPath) && Date.now() < deadline) {\n" +
+            "  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);\n" +
+            "}\n" +
+            "if (!fs.existsSync(infoPath)) process.exit(1);\n" +
+            "process.stdout.write(fs.readFileSync(infoPath, 'utf8'));\n"
+
+        assert(createFile(daemonPath, utf8(daemonScript), false))
+        assert(createFile(launcherPath, utf8(launcherScript), false))
+        out := execFile(
+            "node",
+            [launcherPath, daemonPath, fixture, infoPath],
+            utf8(""),
+            Json { env: Json { PATH: envGet("PATH", "/usr/bin:/bin") }, timeout: 8000, maxBuffer: 65536 }
+        )
+        assert(out.present(), "failed to start loopback SSH peer")
+        peer := readJson(out.text())
+        assert(peer.num("port") > 0, "loopback SSH peer must report a port")
+        assert(peer.text("privateKey") != "", "loopback SSH peer must report a privateKey")
+        return peer
+    }
+
+    func stopSshPeer(peer: Json) void {
+        pid := peer.text("pid")
+        if pid != "" {
+            execFile(
+                "kill",
+                ["-TERM", pid],
+                utf8(""),
+                Json { env: Json { PATH: envGet("PATH", "/usr/bin:/bin") }, timeout: 5000, maxBuffer: 4096 }
+            )
+        }
+    }
+
+    func repeatDemoPayload() string {
+        var block = ""
+        for i := 0; i < 100; i++ {
+            block = block + "demo ☂"
+        }
+        var full = ""
+        for i := 0; i < 80; i++ {
+            full = full + block
+        }
+        return full
+    }
+
+    [test]
+    func sftp_gates_access_writes_exclusively_checks_download_bytes_and_waits_for_close() {
+        testVaultReset()
+        dir := tempFolder("ship-ssh-files-")
+        path := dir.path() + "/data.db"
+        transact(path, "create", [sql`SELECT 1`])
+        peer := startSshPeer(dir.path())
+        endpoint := Json {
+            host: "127.0.0.1",
+            username: "fixture",
+            port: peer.num("port"),
+            privateKey: peer.text("privateKey")
+        }
+
+        rawText := repeatDemoPayload()
+        rawBytes := utf8(rawText)
+        var approve = false
+        var sent = false
+        var prompts = 0
+        review := HostReview {
+            ask: (q: Json) => {
+                prompts = prompts + 1
+                return approve ? q.text("id") : ""
+            }
+        }
+
+        upload := (remote: string) => withFiles(path, endpoint, review, (sftp: SftpClient) => {
+            sent = true
+            return writePrivateFile(sftp, remote, rawBytes)
+        })
+
+        readViaSftp := (remote: string, limit: number) => {
+            var outcome = RemoteReadResult { ok: false, bytes: noBytes(), error: "" }
+            res := withFiles(path, endpoint, review, (sftp: SftpClient) => {
+                outcome = readRemote(sftp, remote, limit)
+                return outcome.ok ? Json { ok: true } : Json { error: outcome.error }
+            })
+            if !outcome.ok && outcome.error == "" {
+                outcome = RemoteReadResult { ok: false, bytes: noBytes(), error: res.text("error") }
+            }
+            return outcome
+        }
+
+        deniedUpload := upload("/tmp/test")
+        assertContains(deniedUpload.text("error"), "not accepted")
+        assertEq(sent, false)
+
+        approve = true
+        firstUpload := upload("/tmp/test")
+        assertEq(firstUpload.flag("ok"), true)
+        assertEq(sent, true)
+
+        loaded := readViaSftp("/tmp/test", rawBytes.size())
+        assertEq(loaded.ok, true)
+        assertEq(loaded.bytes.size(), rawBytes.size())
+        assertEq(loaded.bytes.text(), rawText)
+
+        tooMuch := readViaSftp("/tmp/test", 100)
+        assertEq(tooMuch.ok, false)
+        assertContains(tooMuch.error, "limit")
+        assertEq(tooMuch.bytes.present(), false)
+
+        badTarget := upload("/tmp/denied")
+        assert(badTarget.text("error") != "")
+
+        missingRead := readViaSftp("/tmp/missing", 100)
+        assert(missingRead.error != "")
+        assertEq(prompts, 2)
+
+        stopSshPeer(peer)
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func sftp_helpers_roundtrip_and_reject_invalid_limits_or_missing_bytes() {
+        testVaultReset()
+        dir := tempFolder("ship-ssh-files-hlp-")
+        path := dir.path() + "/data.db"
+        transact(path, "create", [sql`SELECT 1`])
+        peer := startSshPeer(dir.path())
+        endpoint := Json {
+            host: "127.0.0.1",
+            username: "fixture",
+            port: peer.num("port"),
+            privateKey: peer.text("privateKey")
+        }
+        review := HostReview { ask: (q: Json) => q.text("id") }
+
+        payload := utf8("hello sftp ☂")
+        assert(uploadRemoteFile(path, endpoint, review, "/tmp/test", payload))
+        fetched := downloadRemoteFile(path, endpoint, review, "/tmp/test")
+        assert(fetched.present())
+        assertEq(fetched.text(), "hello sftp ☂")
+
+        boundsRes := withFiles(path, endpoint, review, (sftp: SftpClient) => {
+            neg := readRemote(sftp, "/tmp/test", -1)
+            assertEq(neg.ok, false)
+            assert(neg.error != "")
+            huge := readRemote(sftp, "/tmp/test", 268435457)
+            assertEq(huge.ok, false)
+            assert(huge.error != "")
+            emptyWrite := writePrivateFile(sftp, "/tmp/test", noBytes())
+            assert(emptyWrite.text("error") != "")
+            return Json { ok: true }
+        })
+        assertEq(boundsRes.flag("ok"), true)
+
+        stopSshPeer(peer)
+        dir.close()
+        testVaultReset()
+    }
+}

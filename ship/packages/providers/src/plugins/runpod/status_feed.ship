@@ -1,0 +1,190 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, startsWith, len, substring } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { dict, includes } from "std/collections"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+const STATUS_PAGE = "https://uptime.runpod.io"
+
+export func mapComponent(rawName: string) Json {
+    name := trim(rawName)
+    if testPattern("^[A-Z]{2,3}-[A-Z]{2,3}-\\d+$", "", name) {
+        return Json { region: name }
+    }
+    lower := toLower(name)
+    if startsWith(lower, "serverless") {
+        return Json { service: name, resourceTypes: ["serverless-endpoint"] }
+    }
+    if startsWith(lower, "pod proxy") || lower == "cpu cloud" {
+        return Json { service: name, resourceTypes: ["pod"] }
+    }
+    if startsWith(lower, "graphql") ||
+        startsWith(lower, "ui:") ||
+        startsWith(lower, "upstream") ||
+        startsWith(lower, "rest") {
+        return Json { service: name, providerWide: true }
+    }
+    return Json { service: name }
+}
+
+func impactRank(impact: string) number {
+    if impact == "maintenance" { return 0 }
+    if impact == "minor" { return 1 }
+    if impact == "major" { return 2 }
+    if impact == "critical" { return 3 }
+    return 1
+}
+
+func impactOf(statuses: string[], reportType: string) string {
+    if reportType == "maintenance" { return "maintenance" }
+    if statuses.length > 0 {
+        var allMaint = true
+        for s in statuses {
+            if s != "maintenance" { allMaint = false }
+        }
+        if allMaint { return "maintenance" }
+    }
+    var worst = "minor"
+    for s in statuses {
+        impact := s == "downtime" ? "major" : (s == "maintenance" ? "maintenance" : "minor")
+        if impactRank(impact) > impactRank(worst) {
+            worst = impact
+        }
+    }
+    return worst
+}
+
+export func parseRunpodStatusFeed(body: string) Json {
+    doc := readJson(body)
+    if doc.kind() != "object" || doc.get("included").kind() != "array" {
+        return Json { ok: false, incidents: [], error: "Runpod status feed: not a status page document" }
+    }
+
+    components := dict<string>()
+    updates := dict<Json>()
+    included := doc.rows("included")
+
+    for item in included {
+        id := item.text("id")
+        if id == "" { continue }
+        attrs := item.get("attributes")
+        itemType := item.text("type")
+        if itemType == "status_page_resource" {
+            components.put(id, attrs.kind() == "object" ? attrs.text("public_name") : "")
+        } else if itemType == "status_update" {
+            updates.put(id, Json {
+                message: attrs.kind() == "object" ? attrs.text("message") : "",
+                publishedAt: attrs.kind() == "object" ? attrs.text("published_at") : ""
+            })
+        }
+    }
+
+    nowMs := now()
+    var out: Json[] = []
+
+    for item in included {
+        if item.text("type") != "status_report" { continue }
+        id := item.text("id")
+        if id == "" { continue }
+        attrs := item.get("attributes")
+        if attrs.kind() != "object" { continue }
+        state := attrs.text("aggregate_state")
+        if state == "resolved" || state == "operational" { continue }
+
+        affected := attrs.rows("affected_resources")
+        var regions: string[] = []
+        var services: string[] = []
+        var types: string[] = []
+        var providerWide = false
+        var affectedStatuses: string[] = []
+
+        for r in affected {
+            st := r.text("status")
+            if st != "" { affectedStatuses.push(st) }
+            resId := r.get("status_page_resource_id").asText()
+            if resId == "" || !components.has(resId) { continue }
+            compName := components.getOr(resId, "")
+            if compName == "" { continue }
+            m := mapComponent(compName)
+            if m.text("region") != "" && !includes(regions, m.text("region")) {
+                regions.push(m.text("region"))
+            }
+            if m.text("service") != "" && !includes(services, m.text("service")) {
+                services.push(m.text("service"))
+            }
+            for t in m.rows("resourceTypes") {
+                tv := t.asText()
+                if tv != "" && !includes(types, tv) { types.push(tv) }
+            }
+            if m.flag("providerWide") { providerWide = true }
+        }
+
+        // Find latest status update by publishedAt
+        rels := item.get("relationships")
+        suRel := rels.kind() == "object" ? rels.get("status_updates") : jsonValue(null)
+        var suRefs: Json[] = []
+        if suRel.kind() == "object" { suRefs = suRel.rows("data") }
+        var latestUpdate = jsonValue(null)
+        var latestMs = -1
+        for ref in suRefs {
+            refId := ref.text("id")
+            if refId == "" || !updates.has(refId) { continue }
+            u := updates.getOr(refId, Json {})
+            pubStr := u.text("publishedAt")
+            if pubStr == "" { continue }
+            pubMs := isoMillis(pubStr)
+            if !finite(pubMs) { continue }
+            if latestMs < 0 || pubMs > latestMs {
+                latestMs = pubMs
+                latestUpdate = u
+            }
+        }
+
+        startsAtStr := attrs.text("starts_at")
+        startedMs := startsAtStr != "" ? isoMillis(startsAtStr) : (0 - 1)
+        hasValidStart := startsAtStr != "" && finite(startedMs)
+        reportType := attrs.text("report_type")
+
+        // Announced maintenance that has not begun is not an outage yet.
+        if reportType == "maintenance" && hasValidStart && startedMs > nowMs {
+            continue
+        }
+
+        title := attrs.text("title") != "" ? attrs.text("title") : "Runpod incident"
+        urlKind := reportType == "maintenance" ? "maintenance" : "incident"
+        url := STATUS_PAGE + "/" + urlKind + "/" + encodeUrlComponent(id)
+        startedAt := hasValidStart ? isoFromMillis(startedMs) : isoFromMillis(0)
+
+        var incident = Json {
+            externalId: id,
+            title,
+            state: "investigating",
+            impact: impactOf(affectedStatuses, reportType),
+            url,
+            startedAt,
+            regions,
+            services,
+            providerWide: providerWide || (regions.length == 0 && services.length == 0)
+        }
+        if latestUpdate.kind() == "object" {
+            incident = incident.set("lastUpdateAt", jsonValue(isoFromMillis(latestMs)))
+            rawMsg := latestUpdate.text("message")
+            if rawMsg != "" {
+                cleaned := stripStatusHtml(rawMsg)
+                if cleaned != "" {
+                    clipped := len(cleaned) > 500 ? substring(cleaned, 0, 500) : cleaned
+                    incident = incident.set("lastUpdateText", jsonValue(clipped))
+                }
+            }
+        }
+        if types.length > 0 {
+            incident = incident.set("resourceTypes", jsonValue(types))
+        }
+        out.push(incident)
+    }
+
+    return Json { ok: true, incidents: out }
+}

@@ -1,0 +1,1057 @@
+import { jsonValue } from "std/json"
+import { join, replace, split, substring, toUpper } from "std/str"
+import { fixed } from "std/math"
+import { includes } from "std/collections"
+import {
+    cdnTtlOptions,
+    describeFirewallRule,
+    describeForwardingRule,
+    parseJsonArray,
+    safeParseJson,
+    uptimeRegions
+} from "./service_listers"
+
+func makeAction(label: string, act: Json, variant: string) Json {
+    var out = Json { kind: "action", label, action: act }
+    if variant != "" { out = out.set("variant", jsonValue(variant)) }
+    return out
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func makeMuted(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func pickerPrompt(
+    command: string,
+    title: string,
+    fieldKey: string,
+    fieldLabel: string,
+    fieldKind: string,
+    options: Json[],
+    description: string,
+    emptyMsg: string,
+    submitLabel: string,
+    danger: bool
+) Json {
+    if options.length == 0 {
+        return Json {
+            "type": "prompt-nosql-command",
+            command,
+            title,
+            description: emptyMsg,
+            descriptionVariant: "error",
+            blocked: true,
+            fields: []
+        }
+    }
+    var pickerField = Json { key: fieldKey, label: fieldLabel, kind: fieldKind, required: true }
+    if fieldKind == "policy-picker" {
+        var pols: Json[] = []
+        for o in options { pols.push(o.set("category", jsonValue(fieldLabel))) }
+        pickerField = pickerField.set("policies", jsonValue(pols))
+    } else {
+        pickerField = pickerField.set("options", jsonValue(options)).set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    var out = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        fields: [pickerField],
+        submitLabel
+    }
+    if description != "" { out = out.set("description", jsonValue(description)) }
+    if danger { out = out.set("danger", jsonValue(true)) }
+    return out
+}
+
+func nonEmptyCsv(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        if part != "" { out.push(part) }
+    }
+    return out
+}
+
+func findOptionLabel(opts: Json[], id: string, fallback: string) string {
+    for o in opts {
+        if o.text("id") == id { return o.text("label") }
+    }
+    return fallback
+}
+
+export func applyLoadBalancerDetail(detail: Json, resource: Json) Json {
+    fields := resource.get("fields")
+    out := resource.get("resolvedOutputs")
+    rules := parseJsonArray(out.text("__rules__"))
+    hcRaw := safeParseJson(out.text("__healthCheck__"))
+    health := hcRaw.kind() == "object" ? hcRaw : Json {}
+    droplets := parseJsonArray(out.text("__droplets__"))
+    certs := parseJsonArray(out.text("__certificates__"))
+    current := nonEmptyCsv(fields.text("dropletIds"))
+    byTag := fields.text("dropletTag") != ""
+    isGlobal := fields.text("lbType") == "GLOBAL"
+
+    var attached: Json[] = []
+    var available: Json[] = []
+    for d in droplets {
+        if includes(current, d.text("id")) {
+            attached.push(d)
+        } else {
+            available.push(d)
+        }
+    }
+
+    var endpointItems: Json[] = [
+        Json { key: "IPv4", value: out.text("ip") != "" ? out.text("ip") : "Not assigned yet", copyable: true }
+    ]
+    if out.text("ipv6") != "" {
+        endpointItems.push(Json { key: "IPv6", value: out.text("ipv6"), copyable: true })
+    }
+    endpointItems.push(Json {
+        key: "Targets",
+        value: byTag ? "Droplets tagged \"" + fields.text("dropletTag") + "\"" : "" + current.length + " Droplet" + (current.length == 1 ? "" : "s")
+    })
+
+    var ruleChildren: Json[] = []
+    if rules.length > 0 {
+        var rows: Json[] = []
+        for r in rules {
+            desc := describeForwardingRule(r)
+            rows.push(Json {
+                cells: Json {
+                    rule: desc,
+                    remove: makeAction(
+                        "Remove",
+                        Json {
+                            "type": "prompt-nosql-command",
+                            command: "lb-remove-rule",
+                            title: "Remove forwarding rule",
+                            description: "Stop forwarding " + desc + "?",
+                            danger: true,
+                            submitLabel: "Remove",
+                            fields: [
+                                Json {
+                                    key: "rule",
+                                    label: "Rule",
+                                    kind: "text",
+                                    required: true,
+                                    hidden: true,
+                                    defaultValue: r.encode()
+                                }
+                            ]
+                        },
+                        "ghost"
+                    )
+                }
+            })
+        }
+        ruleChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "rule", label: "Rule" },
+                Json { key: "remove", label: "", width: "narrow" }
+            ],
+            rows
+        })
+    } else {
+        ruleChildren.push(makeMuted("No forwarding rules."))
+    }
+
+    hcProto := health.text("protocol") != "" ? health.text("protocol") : "http"
+    hcPort := health.get("port").present() ? health.get("port").asText() : "80"
+    hcPath := health.text("path") != "" ? health.text("path") : "/"
+    hcInterval := health.get("check_interval_seconds").present() ? health.get("check_interval_seconds").asText() : "10"
+    hcTimeout := health.get("response_timeout_seconds").present() ? health.get("response_timeout_seconds").asText() : "5"
+    hcUnhealthy := health.get("unhealthy_threshold").present() ? health.get("unhealthy_threshold").asText() : "5"
+    hcHealthy := health.get("healthy_threshold").present() ? health.get("healthy_threshold").asText() : "3"
+
+    var sections = detail.rows("sections")
+    sections.push(makeSection("Endpoint", [Json { kind: "key-value-list", items: endpointItems }]))
+    sections.push(makeSection("Forwarding Rules", ruleChildren))
+    sections.push(makeSection("Health Check", [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Probe", value: hcProto + ":" + hcPort + (hcProto == "tcp" ? "" : hcPath) },
+                Json { key: "Interval", value: hcInterval + " s" },
+                Json { key: "Timeout", value: hcTimeout + " s" },
+                Json { key: "Thresholds", value: hcUnhealthy + " fails to remove, " + hcHealthy + " passes to restore" }
+            ]
+        }
+    ]))
+
+    if !byTag && !isGlobal {
+        var targetChildren: Json[] = []
+        if attached.length > 0 || current.length > 0 {
+            var rows: Json[] = []
+            for id in current {
+                rows.push(Json { cells: Json { droplet: findOptionLabel(attached, id, "Droplet " + id) } })
+            }
+            targetChildren.push(Json {
+                kind: "table",
+                columns: [Json { key: "droplet", label: "Droplet" }],
+                rows
+            })
+        } else {
+            targetChildren.push(makeMuted("No Droplets behind this load balancer. It is still billed per node."))
+        }
+        sections.push(makeSection("Target Droplets", targetChildren))
+    }
+
+    var entryProtos: Json[] = []
+    for p in ["http", "https", "http2", "http3", "tcp", "udp"] {
+        entryProtos.push(Json { id: p, label: toUpper(p) })
+    }
+    var targetProtos: Json[] = []
+    for p in ["http", "https", "http2", "tcp", "udp"] {
+        targetProtos.push(Json { id: p, label: toUpper(p) })
+    }
+
+    var certField = Json {
+        key: "certificateId",
+        label: "Certificate",
+        kind: "select",
+        required: false,
+        options: certs,
+        showWhen: Json {
+            allOf: [
+                Json { fieldKey: "entryProtocol", fieldValues: ["https", "http2", "http3"] },
+                Json { fieldKey: "tlsPassthrough", fieldValue: "false" }
+            ]
+        }
+    }
+    if certs.length > 0 { certField = certField.set("defaultValue", jsonValue(certs[0].text("id"))) }
+
+    var headerActions = detail.rows("headerActions")
+    headerActions.push(makeAction(
+        "+ Add rule",
+        Json {
+            "type": "prompt-nosql-command",
+            command: "lb-add-rule",
+            title: "Add forwarding rule",
+            submitLabel: "Add",
+            fields: [
+                Json { key: "entryProtocol", label: "Entry Protocol", kind: "select", required: true, options: entryProtos, defaultValue: "https" },
+                Json { key: "entryPort", label: "Entry Port", kind: "number", required: true, defaultValue: "443", minValue: 1, maxValue: 65535 },
+                Json { key: "targetProtocol", label: "Target Protocol", kind: "select", required: true, options: targetProtos, defaultValue: "http" },
+                Json { key: "targetPort", label: "Target Port", kind: "number", required: true, defaultValue: "80", minValue: 1, maxValue: 65535 },
+                Json {
+                    key: "tlsPassthrough",
+                    label: "TLS Passthrough",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "false",
+                    options: [
+                        Json { id: "false", label: "No, terminate TLS here" },
+                        Json { id: "true", label: "Yes, pass encrypted traffic to the Droplets" }
+                    ],
+                    showWhen: Json { fieldKey: "entryProtocol", fieldValues: ["https", "http2", "http3"] }
+                },
+                certField
+            ]
+        },
+        "ghost"
+    ))
+    headerActions.push(makeAction(
+        "Health check…",
+        Json {
+            "type": "prompt-nosql-command",
+            command: "lb-health-check",
+            title: "Edit health check",
+            submitLabel: "Save",
+            fields: [
+                Json {
+                    key: "protocol",
+                    label: "Protocol",
+                    kind: "select",
+                    required: true,
+                    defaultValue: hcProto,
+                    options: [
+                        Json { id: "http", label: "HTTP" },
+                        Json { id: "https", label: "HTTPS" },
+                        Json { id: "tcp", label: "TCP" }
+                    ]
+                },
+                Json { key: "port", label: "Port", kind: "number", required: true, defaultValue: hcPort, minValue: 1, maxValue: 65535 },
+                Json {
+                    key: "path",
+                    label: "Path",
+                    kind: "text",
+                    required: false,
+                    defaultValue: hcPath,
+                    showWhen: Json { fieldKey: "protocol", fieldValues: ["http", "https"] }
+                },
+                Json { key: "checkIntervalSeconds", label: "Interval (s)", kind: "number", required: true, defaultValue: hcInterval, minValue: 3, maxValue: 300 },
+                Json { key: "responseTimeoutSeconds", label: "Timeout (s)", kind: "number", required: true, defaultValue: hcTimeout, minValue: 3, maxValue: 300 },
+                Json { key: "unhealthyThreshold", label: "Unhealthy Threshold", kind: "number", required: true, defaultValue: hcUnhealthy, minValue: 2, maxValue: 10 },
+                Json { key: "healthyThreshold", label: "Healthy Threshold", kind: "number", required: true, defaultValue: hcHealthy, minValue: 2, maxValue: 10 }
+            ]
+        },
+        "ghost"
+    ))
+
+    if !byTag && !isGlobal {
+        headerActions.push(makeAction(
+            "+ Add Droplets",
+            pickerPrompt(
+                "lb-add-droplets",
+                "Add Droplets",
+                "dropletIds",
+                "Droplets",
+                "policy-picker",
+                available,
+                "Only Droplets in the load balancer's region are listed.",
+                "Every Droplet in this region is already behind the load balancer.",
+                "Add",
+                false
+            ),
+            "ghost"
+        ))
+        if current.length > 0 {
+            var remOpts: Json[] = []
+            for id in current {
+                remOpts.push(Json { id, label: findOptionLabel(attached, id, "Droplet " + id) })
+            }
+            headerActions.push(makeAction(
+                "Remove Droplets…",
+                pickerPrompt(
+                    "lb-remove-droplets",
+                    "Remove Droplets",
+                    "dropletIds",
+                    "Droplets",
+                    "policy-picker",
+                    remOpts,
+                    "Traffic stops reaching these Droplets; the Droplets keep running.",
+                    "",
+                    "Remove",
+                    true
+                ),
+                "ghost"
+            ))
+        }
+    }
+
+    return detail.set("sections", jsonValue(sections)).set("headerActions", jsonValue(headerActions))
+}
+
+func fwRuleTable(rules: Json[], direction: string) Json {
+    if rules.length == 0 {
+        return makeMuted(direction == "inbound" ? "No inbound rules: all inbound traffic is dropped." : "No outbound rules: all outbound traffic is dropped.")
+    }
+    var rows: Json[] = []
+    for r in rules {
+        desc := describeFirewallRule(r, direction)
+        rows.push(Json {
+            cells: Json {
+                rule: desc,
+                remove: makeAction(
+                    "Remove",
+                    Json {
+                        "type": "prompt-nosql-command",
+                        command: "fw-remove-rule",
+                        title: "Remove rule",
+                        description: "Remove \"" + desc + "\"?",
+                        danger: true,
+                        submitLabel: "Remove",
+                        fields: [
+                            Json {
+                                key: "rule",
+                                label: "Rule",
+                                kind: "text",
+                                required: true,
+                                hidden: true,
+                                defaultValue: direction + ":" + r.encode()
+                            }
+                        ]
+                    },
+                    "ghost"
+                )
+            }
+        })
+    }
+    return Json {
+        kind: "table",
+        columns: [
+            Json { key: "rule", label: "Rule" },
+            Json { key: "remove", label: "", width: "narrow" }
+        ],
+        rows
+    }
+}
+
+export func applyFirewallDetail(detail: Json, resource: Json) Json {
+    fields := resource.get("fields")
+    out := resource.get("resolvedOutputs")
+    inbound := parseJsonArray(out.text("__inbound__"))
+    outbound := parseJsonArray(out.text("__outbound__"))
+    pending := parseJsonArray(out.text("__pending__"))
+    droplets := parseJsonArray(out.text("__droplets__"))
+    allTagsRaw := parseJsonArray(out.text("__tags__"))
+    current := nonEmptyCsv(fields.text("dropletIds"))
+    currentTags := nonEmptyCsv(fields.text("tags"))
+
+    var curDropletLabels: string[] = []
+    for id in current { curDropletLabels.push(findOptionLabel(droplets, id, "Droplet " + id)) }
+
+    var appliesChildren: Json[] = [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Droplets", value: curDropletLabels.length > 0 ? join(curDropletLabels, ", ") : "None" },
+                Json { key: "Tags", value: currentTags.length > 0 ? join(currentTags, ", ") : "None" }
+            ]
+        }
+    ]
+    if pending.length > 0 {
+        appliesChildren.push(makeMuted("Applying changes to " + pending.length + " Droplet(s); refresh in a moment."))
+    }
+
+    var sections = detail.rows("sections")
+    sections.push(makeSection("Inbound Rules", [fwRuleTable(inbound, "inbound")]))
+    sections.push(makeSection("Outbound Rules", [fwRuleTable(outbound, "outbound")]))
+    sections.push(makeSection("Applies To", appliesChildren))
+
+    var availDroplets: Json[] = []
+    for d in droplets {
+        if !includes(current, d.text("id")) { availDroplets.push(d) }
+    }
+    var availTags: Json[] = []
+    for tVal in allTagsRaw {
+        t := tVal.asText()
+        if t != "" && !includes(currentTags, t) {
+            availTags.push(Json { id: t, label: t })
+        }
+    }
+
+    var headerActions = detail.rows("headerActions")
+    headerActions.push(makeAction(
+        "+ Add rule",
+        Json {
+            "type": "prompt-nosql-command",
+            command: "fw-add-rule",
+            title: "Add firewall rule",
+            submitLabel: "Add",
+            fields: [
+                Json {
+                    key: "direction",
+                    label: "Direction",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "inbound",
+                    options: [
+                        Json { id: "inbound", label: "Inbound" },
+                        Json { id: "outbound", label: "Outbound" }
+                    ]
+                },
+                Json {
+                    key: "action",
+                    label: "Action",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "allow",
+                    options: [
+                        Json { id: "allow", label: "Allow" },
+                        Json { id: "deny", label: "Deny" }
+                    ]
+                },
+                Json {
+                    key: "protocol",
+                    label: "Protocol",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "tcp",
+                    options: [
+                        Json { id: "tcp", label: "TCP" },
+                        Json { id: "udp", label: "UDP" },
+                        Json { id: "icmp", label: "ICMP" }
+                    ]
+                },
+                Json {
+                    key: "ports",
+                    label: "Ports",
+                    kind: "text",
+                    required: false,
+                    placeholder: "443, 8000-9000, or blank for all",
+                    showWhen: Json { fieldKey: "protocol", fieldValuesNot: ["icmp"] }
+                },
+                Json {
+                    key: "addresses",
+                    label: "Addresses",
+                    kind: "string-list",
+                    required: false,
+                    defaultValue: "0.0.0.0/0,::/0",
+                    description: "IPv4/IPv6 addresses or CIDRs the rule matches."
+                }
+            ]
+        },
+        "ghost"
+    ))
+    headerActions.push(makeAction(
+        "+ Apply to Droplets",
+        pickerPrompt("fw-add-droplets", "Apply to Droplets", "dropletIds", "Droplets", "policy-picker", availDroplets, "", "Every Droplet is already protected by this firewall.", "Apply", false),
+        "ghost"
+    ))
+    headerActions.push(makeAction(
+        "+ Apply to tags",
+        pickerPrompt("fw-add-tags", "Apply to tags", "tags", "Tags", "policy-picker", availTags, "Every Droplet with one of these tags is protected, now and later.", "No other tags exist on this account.", "Apply", false),
+        "ghost"
+    ))
+    if current.length > 0 {
+        var remDrop: Json[] = []
+        for id in current { remDrop.push(Json { id, label: findOptionLabel(droplets, id, "Droplet " + id) }) }
+        headerActions.push(makeAction(
+            "Remove Droplets…",
+            pickerPrompt("fw-remove-droplets", "Remove Droplets", "dropletIds", "Droplets", "policy-picker", remDrop, "", "", "Remove", true),
+            "ghost"
+        ))
+    }
+    if currentTags.length > 0 {
+        var remTags: Json[] = []
+        for t in currentTags { remTags.push(Json { id: t, label: t }) }
+        headerActions.push(makeAction(
+            "Remove tags…",
+            pickerPrompt("fw-remove-tags", "Remove tags", "tags", "Tags", "policy-picker", remTags, "", "", "Remove", true),
+            "ghost"
+        ))
+    }
+
+    return detail.set("sections", jsonValue(sections)).set("headerActions", jsonValue(headerActions))
+}
+
+export func applyCdnEndpointDetail(detail: Json, resource: Json) Json {
+    fields := resource.get("fields")
+    certs := parseJsonArray(resource.get("resolvedOutputs").text("__certificates__"))
+    ttl := fields.text("ttl") != "" ? fields.text("ttl") : "3600"
+    ttlLabel := findOptionLabel(cdnTtlOptions(), ttl, ttl + " s")
+
+    var epChildren: Json[] = [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "CDN Hostname", value: fields.text("endpoint"), copyable: true },
+                Json { key: "Origin", value: fields.text("origin"), copyable: true },
+                Json { key: "Cache TTL", value: ttlLabel },
+                Json { key: "Custom Domain", value: fields.text("customDomain") != "" ? fields.text("customDomain") : "None" }
+            ]
+        }
+    ]
+    if fields.text("customDomain") != "" {
+        epHost := fields.text("endpoint") != "" ? fields.text("endpoint") : "the CDN hostname"
+        epChildren.push(makeMuted("Point a CNAME for " + fields.text("customDomain") + " at " + epHost + "."))
+    }
+
+    var sections = detail.rows("sections")
+    sections.push(makeSection("Endpoint", epChildren))
+
+    var certField = Json {
+        key: "certificateId",
+        label: "Certificate",
+        kind: "select",
+        required: false,
+        options: certs
+    }
+    defCert := fields.text("certificateId") != "" ? fields.text("certificateId") : (certs.length > 0 ? certs[0].text("id") : "")
+    if defCert != "" { certField = certField.set("defaultValue", jsonValue(defCert)) }
+
+    var headerActions = detail.rows("headerActions")
+    headerActions.push(makeAction(
+        "Purge cache…",
+        Json {
+            "type": "prompt-nosql-command",
+            command: "cdn-purge",
+            title: "Purge CDN cache",
+            description: "Edge servers fetch these paths from the origin again on the next request. Use * for everything, or a folder like images/*.",
+            submitLabel: "Purge",
+            fields: [
+                Json { key: "files", label: "Paths", kind: "string-list", required: true, defaultValue: "*" }
+            ]
+        },
+        "ghost"
+    ))
+    headerActions.push(makeAction(
+        "Custom domain…",
+        Json {
+            "type": "prompt-nosql-command",
+            command: "cdn-custom-domain",
+            title: "Custom domain",
+            description: "Leave the domain empty to remove it.",
+            submitLabel: "Save",
+            fields: [
+                Json {
+                    key: "customDomain",
+                    label: "Domain",
+                    kind: "text",
+                    required: false,
+                    defaultValue: fields.text("customDomain"),
+                    placeholder: "assets.example.com"
+                },
+                certField
+            ]
+        },
+        "ghost"
+    ))
+
+    return detail.set("sections", jsonValue(sections)).set("headerActions", jsonValue(headerActions))
+}
+
+func alertTypeOptions() Json[] {
+    return [
+        Json { id: "down", label: "Down from any region" },
+        Json { id: "down_global", label: "Down from every region" },
+        Json { id: "latency", label: "Latency above a threshold" },
+        Json { id: "ssl_expiry", label: "Certificate expiring soon" }
+    ]
+}
+
+export func applyUptimeCheckDetail(detail: Json, resource: Json) Json {
+    fields := resource.get("fields")
+    out := resource.get("resolvedOutputs")
+    stateRaw := safeParseJson(out.text("__state__"))
+    state := stateRaw.kind() == "object" ? stateRaw : Json {}
+    alerts := parseJsonArray(out.text("__alerts__"))
+    regions := state.get("regions").kind() == "object" ? state.get("regions") : Json {}
+    outage := state.get("previous_outage").kind() == "object" ? state.get("previous_outage") : Json {}
+    uRegs := uptimeRegions()
+
+    var regionRows: Json[] = []
+    for rk in regions.keys() {
+        s := regions.get(rk)
+        pctVal := s.get("thirty_day_uptime_percentage")
+        uptimeStr := pctVal.kind() == "number" ? fixed(pctVal.asNum(), 3) + "%" : ""
+        regionRows.push(Json {
+            cells: Json {
+                region: findOptionLabel(uRegs, rk, rk),
+                status: s.text("status"),
+                since: s.text("status_changed_at"),
+                uptime: uptimeStr
+            }
+        })
+    }
+
+    var statusChildren: Json[] = []
+    if regionRows.length > 0 {
+        statusChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "region", label: "Region" },
+                Json { key: "status", label: "Status" },
+                Json { key: "since", label: "Since" },
+                Json { key: "uptime", label: "30-day uptime" }
+            ],
+            rows: regionRows
+        })
+    } else {
+        statusChildren.push(makeMuted("No results yet. The first probes run within a few minutes of creation."))
+    }
+    if outage.text("started_at") != "" {
+        oReg := findOptionLabel(uRegs, outage.text("region"), outage.text("region"))
+        ended := outage.text("ended_at") != "" ? outage.text("ended_at") : "ongoing"
+        dur := outage.get("duration_seconds").present() ? outage.get("duration_seconds").asText() : "?"
+        statusChildren.push(makeMuted("Last outage: " + oReg + ", " + outage.text("started_at") + " to " + ended + " (" + dur + " s)."))
+    }
+
+    aTypes := alertTypeOptions()
+    var alertChildren: Json[] = []
+    if alerts.length > 0 {
+        var rows: Json[] = []
+        for a in alerts {
+            notif := a.get("notifications").kind() == "object" ? a.get("notifications") : Json {}
+            var notifyParts: string[] = []
+            for e in notif.rows("email") { notifyParts.push(e.asText()) }
+            for sl in notif.rows("slack") { notifyParts.push("Slack " + sl.text("channel")) }
+            rows.push(Json {
+                cells: Json {
+                    name: a.text("name"),
+                    "type": findOptionLabel(aTypes, a.text("type"), a.text("type")),
+                    notify: join(notifyParts, ", "),
+                    remove: makeAction(
+                        "Delete",
+                        Json {
+                            "type": "prompt-nosql-command",
+                            command: "uptime-delete-alert",
+                            title: "Delete alert",
+                            description: "Delete the \"" + a.text("name") + "\" alert?",
+                            danger: true,
+                            submitLabel: "Delete",
+                            fields: [
+                                Json {
+                                    key: "alertId",
+                                    label: "Alert",
+                                    kind: "text",
+                                    required: true,
+                                    hidden: true,
+                                    defaultValue: a.text("id")
+                                }
+                            ]
+                        },
+                        "ghost"
+                    )
+                }
+            })
+        }
+        alertChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Name" },
+                Json { key: "type", label: "Type" },
+                Json { key: "notify", label: "Notifies" },
+                Json { key: "remove", label: "", width: "narrow" }
+            ],
+            rows
+        })
+    } else {
+        alertChildren.push(makeMuted("No alerts. Add one to get emailed or pinged on Slack when the check fails."))
+    }
+
+    var sections = detail.rows("sections")
+    sections.push(makeSection("Status", statusChildren))
+    sections.push(makeSection("Alerts", alertChildren))
+
+    enabledVal := fields.get("enabled")
+    enabled := !((enabledVal.kind() == "boolean" && !enabledVal.asBool()) || enabledVal.asText() == "false")
+    var periodOpts: Json[] = []
+    for p in ["2m", "3m", "5m", "10m", "15m", "30m", "1h"] {
+        periodOpts.push(Json { id: p, label: p })
+    }
+
+    var headerActions = detail.rows("headerActions")
+    headerActions.push(makeAction(
+        "+ Add alert",
+        Json {
+            "type": "prompt-nosql-command",
+            command: "uptime-add-alert",
+            title: "Add alert",
+            submitLabel: "Add",
+            fields: [
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                Json { key: "type", label: "Trigger", kind: "select", required: true, defaultValue: "down", options: aTypes },
+                Json {
+                    key: "threshold",
+                    label: "Threshold",
+                    kind: "number",
+                    required: false,
+                    showWhen: Json { fieldKey: "type", fieldValues: ["latency", "ssl_expiry"] },
+                    description: "Milliseconds for latency (default 1000), days before expiry for certificates (default 30)."
+                },
+                Json { key: "period", label: "For At Least", kind: "select", required: true, defaultValue: "2m", options: periodOpts },
+                Json { key: "emails", label: "Email", kind: "string-list", required: false, description: "Must be verified on the DigitalOcean account." },
+                Json { key: "slackUrl", label: "Slack Webhook URL", kind: "text", required: false, placeholder: "https://hooks.slack.com/services/…" },
+                Json { key: "slackChannel", label: "Slack Channel", kind: "text", required: false, placeholder: "#alerts" }
+            ]
+        },
+        "ghost"
+    ))
+    headerActions.push(makeAction(
+        enabled ? "Pause" : "Resume",
+        Json {
+            "type": "plugin-action",
+            actionId: enabled ? "uptime-disable" : "uptime-enable",
+            successMessage: enabled ? "Check paused." : "Check resumed."
+        },
+        ""
+    ))
+
+    return detail.set("sections", jsonValue(sections)).set("headerActions", jsonValue(headerActions))
+}
+
+export func applyVpcNatGatewayDetail(detail: Json, resource: Json) Json {
+    vpcs := parseJsonArray(resource.get("resolvedOutputs").text("__vpcs__"))
+    var children: Json[] = []
+    if vpcs.length > 0 {
+        var rows: Json[] = []
+        for v in vpcs {
+            rows.push(Json { cells: Json { vpc: v.text("vpc_uuid"), gateway: v.text("gateway_ip") } })
+        }
+        children.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "vpc", label: "VPC" },
+                Json { key: "gateway", label: "Gateway IP" }
+            ],
+            rows
+        })
+    } else {
+        children.push(makeMuted("No VPC attached."))
+    }
+    children.push(makeMuted("Droplets route through the gateway IP above. Droplets without a public interface reach the internet only this way."))
+    var sections = detail.rows("sections")
+    sections.push(makeSection("Attached VPCs", children))
+    return detail.set("sections", jsonValue(sections))
+}
+
+func deploymentLabel(d: Json) string {
+    raw := replace(d.text("createdAt"), "T", " ")
+    when := substring(raw, 0, 16)
+    cause := d.text("cause")
+    return when + " · " + d.text("phase") + (cause != "" ? " · " + cause : "")
+}
+
+export func applyAppDetail(detail: Json, resource: Json) Json {
+    fields := resource.get("fields")
+    out := resource.get("resolvedOutputs")
+    deployments := parseJsonArray(out.text("__deployments__"))
+    domains := parseJsonArray(out.text("__domains__"))
+    pinned := out.text("__pinned__")
+    inProgress := out.text("__inProgressDeploymentId__")
+    components := nonEmptyCsv(fields.text("components"))
+
+    var appItems: Json[] = []
+    if fields.text("liveUrl") != "" {
+        appItems.push(Json { key: "Live URL", value: fields.text("liveUrl"), copyable: true })
+    }
+    if out.text("defaultIngress") != "" {
+        appItems.push(Json { key: "Default Ingress", value: out.text("defaultIngress"), copyable: true })
+    }
+    for dom in domains {
+        appItems.push(Json { key: "Domain", value: dom.text("domain") + " (" + dom.text("phase") + ")" })
+    }
+    var appChildren: Json[] = [Json { kind: "key-value-list", items: appItems }]
+    if pinned != "" {
+        appChildren.push(makeMuted("The app is pinned to a rollback: new deployments, including Auto Deploy on push, are paused until you commit or revert it."))
+    }
+
+    var depChildren: Json[] = []
+    if deployments.length > 0 {
+        var rows: Json[] = []
+        for d in deployments {
+            rows.push(Json {
+                cells: Json {
+                    created: d.text("createdAt"),
+                    phase: d.text("phase"),
+                    cause: d.text("cause")
+                }
+            })
+        }
+        depChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "created", label: "Created" },
+                Json { key: "phase", label: "Phase" },
+                Json { key: "cause", label: "Cause" }
+            ],
+            rows
+        })
+    } else {
+        depChildren.push(makeMuted("No deployments yet."))
+    }
+
+    var sections = detail.rows("sections")
+    sections.push(makeSection("App", appChildren))
+    sections.push(makeSection("Deployments", depChildren))
+
+    activeDepId := fields.text("activeDeploymentId")
+    var rollbackTargets: Json[] = []
+    for d in deployments {
+        ph := d.text("phase")
+        if (ph == "SUPERSEDED" || ph == "ACTIVE") && d.text("id") != activeDepId {
+            rollbackTargets.push(Json { id: d.text("id"), label: deploymentLabel(d) })
+        }
+    }
+
+    var headerActions = detail.rows("headerActions")
+    headerActions.push(makeAction("Deploy", Json { "type": "plugin-action", actionId: "app-deploy", successMessage: "Deployment started." }, ""))
+    headerActions.push(makeAction(
+        "Force rebuild",
+        Json {
+            "type": "plugin-action",
+            actionId: "app-force-rebuild",
+            confirmMessage: "Rebuild every component from source, ignoring cached builds?",
+            successMessage: "Rebuild started."
+        },
+        "ghost"
+    ))
+    if components.length > 0 {
+        var compPols: Json[] = []
+        for c in components { compPols.push(Json { id: c, label: c, category: "Components" }) }
+        headerActions.push(makeAction(
+            "Restart…",
+            Json {
+                "type": "prompt-nosql-command",
+                command: "app-restart-components",
+                title: "Restart app",
+                description: "Restarts running instances without a new build. Leave empty to restart every component.",
+                submitLabel: "Restart",
+                fields: [
+                    Json {
+                        key: "components",
+                        label: "Components",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: compPols
+                    }
+                ]
+            },
+            "ghost"
+        ))
+    } else {
+        headerActions.push(makeAction(
+            "Restart…",
+            Json {
+                "type": "plugin-action",
+                actionId: "app-restart",
+                confirmMessage: "Restart every component of this app?",
+                successMessage: "Restart started."
+            },
+            "ghost"
+        ))
+    }
+    headerActions.push(makeAction(
+        "Roll back…",
+        pickerPrompt(
+            "app-rollback",
+            "Roll back",
+            "deploymentId",
+            "Deployment",
+            "select",
+            rollbackTargets,
+            "Redeploys a previous build. DigitalOcean doesn't roll back databases or anything outside the app.",
+            "There is no earlier successful deployment to roll back to.",
+            "Roll back",
+            false
+        ),
+        "ghost"
+    ))
+    if inProgress != "" {
+        headerActions.push(makeAction(
+            "Cancel deployment",
+            Json {
+                "type": "plugin-action",
+                actionId: "app-cancel-deployment",
+                confirmMessage: "Cancel the deployment in progress?",
+                successMessage: "Deployment cancelled."
+            },
+            "danger"
+        ))
+    }
+    if pinned != "" {
+        headerActions.push(makeAction(
+            "Commit rollback",
+            Json { "type": "plugin-action", actionId: "app-commit-rollback", successMessage: "Rollback committed; deployments resume." },
+            ""
+        ))
+        headerActions.push(makeAction(
+            "Revert rollback",
+            Json {
+                "type": "plugin-action",
+                actionId: "app-revert-rollback",
+                confirmMessage: "Return to the deployment that was live before the rollback?",
+                successMessage: "Rollback reverted."
+            },
+            "ghost"
+        ))
+    }
+
+    var next = detail.set("logs", Json { defaultTailLines: 200 })
+    next = next.set("manifestEditor", Json { language: "json", resourceKind: "App Spec" })
+    next = next.set("sections", jsonValue(sections))
+    next = next.set("headerActions", jsonValue(headerActions))
+    return next
+}
+
+func formatPct(val: Json) string {
+    if !val.present() || val.kind() != "number" { return "" }
+    return fixed(val.asNum() * 100, 1) + "%"
+}
+
+export func applyAutoscalePoolDetail(detail: Json, resource: Json) Json {
+    out := resource.get("resolvedOutputs")
+    members := parseJsonArray(out.text("__members__"))
+    history := parseJsonArray(out.text("__history__"))
+    utilRaw := safeParseJson(out.text("__utilization__"))
+    util := utilRaw.kind() == "object" ? utilRaw : Json {}
+
+    cpuStr := formatPct(util.get("cpu"))
+    memStr := formatPct(util.get("memory"))
+
+    var memChildren: Json[] = []
+    if members.length > 0 {
+        var rows: Json[] = []
+        for m in members {
+            u := m.get("current_utilization").kind() == "object" ? m.get("current_utilization") : Json {}
+            health := m.text("unhealthy_reason") != "" ? m.text("health_status") + ": " + m.text("unhealthy_reason") : m.text("health_status")
+            rows.push(Json {
+                cells: Json {
+                    droplet: m.text("droplet_id"),
+                    status: m.text("status"),
+                    health,
+                    cpu: formatPct(u.get("cpu")),
+                    memory: formatPct(u.get("memory"))
+                }
+            })
+        }
+        memChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "droplet", label: "Droplet" },
+                Json { key: "status", label: "Status" },
+                Json { key: "health", label: "Health" },
+                Json { key: "cpu", label: "CPU" },
+                Json { key: "memory", label: "Memory" }
+            ],
+            rows
+        })
+    } else {
+        memChildren.push(makeMuted("No Droplets in the pool right now."))
+    }
+
+    var hisChildren: Json[] = []
+    if history.length > 0 {
+        var rows: Json[] = []
+        for h in history {
+            cur := h.get("current_instance_count").present() ? h.get("current_instance_count").asText() : "?"
+            des := h.get("desired_instance_count").present() ? h.get("desired_instance_count").asText() : "?"
+            rows.push(Json {
+                cells: Json {
+                    when: h.text("created_at"),
+                    reason: h.text("reason"),
+                    change: cur + " → " + des,
+                    status: h.text("status")
+                }
+            })
+        }
+        hisChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "when", label: "When" },
+                Json { key: "reason", label: "Reason" },
+                Json { key: "change", label: "Droplets" },
+                Json { key: "status", label: "Status" }
+            ],
+            rows
+        })
+    } else {
+        hisChildren.push(makeMuted("No scaling events yet."))
+    }
+
+    var sections = detail.rows("sections")
+    sections.push(makeSection("Current Utilization", [
+        Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "CPU", value: cpuStr != "" ? cpuStr : "n/a" },
+                Json { key: "Memory", value: memStr != "" ? memStr : "n/a" }
+            ]
+        }
+    ]))
+    sections.push(makeSection("Members", memChildren))
+    sections.push(makeSection("Scaling History", hisChildren))
+
+    var headerActions = detail.rows("headerActions")
+    headerActions.push(makeAction(
+        "Delete pool and Droplets",
+        Json {
+            "type": "plugin-action",
+            actionId: "autoscale-delete-with-droplets",
+            confirmMessage: "Delete this autoscale pool AND destroy every Droplet in it? This cannot be undone. Regular Delete keeps the Droplets.",
+            successMessage: "Pool and Droplets are being deleted.",
+            destructive: true
+        },
+        "danger"
+    ))
+
+    return detail.set("sections", jsonValue(sections)).set("headerActions", jsonValue(headerActions))
+}

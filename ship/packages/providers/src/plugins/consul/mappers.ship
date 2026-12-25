@@ -1,0 +1,533 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, len, substring, indexOf, replace } from "std/str"
+import { round } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+import { joinId } from "./api"
+
+export func consulPluginId() string { return "consul" }
+
+export func writableConfigKinds() string[] {
+    return [
+        "service-defaults",
+        "proxy-defaults",
+        "service-router",
+        "service-splitter",
+        "service-resolver",
+        "service-intentions",
+        "ingress-gateway",
+        "terminating-gateway",
+        "api-gateway",
+        "http-route",
+        "tcp-route",
+        "inline-certificate",
+        "file-system-certificate",
+        "mesh",
+        "exported-services",
+        "sameness-group",
+        "jwt-provider",
+        "control-plane-request-limit"
+    ]
+}
+
+export func consulWrittenConfigKinds() string[] {
+    return ["bound-api-gateway"]
+}
+
+func uniqueStrings(items: string[]) string[] {
+    var out: string[] = []
+    for item in items {
+        if !includes(out, item) { out.push(item) }
+    }
+    return out
+}
+
+export func configKinds() string[] {
+    var out: string[] = []
+    for k in writableConfigKinds() { out.push(k) }
+    for k in consulWrittenConfigKinds() { out.push(k) }
+    return out
+}
+
+export func configTemplate(kind: string, name: string) string {
+    var base = Json { Kind: kind, Name: name }
+    if kind == "service-defaults" {
+        base = base.set("Protocol", jsonValue("http"))
+    } else if kind == "proxy-defaults" {
+        base = base.set("Name", jsonValue("global"))
+        base = base.set("Config", Json { protocol: "http" })
+    } else if kind == "service-intentions" {
+        base = base.set("Sources", jsonValue([Json { Name: "web", Action: "allow" }]))
+    } else if kind == "service-splitter" {
+        base = base.set("Splits", jsonValue([
+            Json { Weight: 90, ServiceSubset: "v1" },
+            Json { Weight: 10, ServiceSubset: "v2" }
+        ]))
+    } else if kind == "service-resolver" {
+        base = base.set("DefaultSubset", jsonValue("v1"))
+        base = base.set("Subsets", Json {
+            v1: Json { Filter: "Service.Meta.version == v1" },
+            v2: Json { Filter: "Service.Meta.version == v2" }
+        })
+    } else if kind == "service-router" {
+        base = base.set("Routes", jsonValue([
+            Json {
+                Match: Json { HTTP: Json { PathPrefix: "/admin" } },
+                Destination: Json { Service: "admin" }
+            }
+        ]))
+    } else if kind == "mesh" {
+        base = base.set("Name", jsonValue("mesh"))
+        base = base.set("TransparentProxy", Json { MeshDestinationsOnly: false })
+    } else if kind == "exported-services" {
+        base = base.set("Services", jsonValue([
+            Json { Name: "web", Consumers: [Json { Peer: "cluster-02" }] }
+        ]))
+    }
+    return base.pretty()
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    resolvedOutputs: Json
+) Json {
+    stamp := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if v.present() && v.kind() != "null" {
+                clean = clean.set(k, v)
+            }
+        }
+    }
+    outputs := resolvedOutputs.kind() == "object" ? resolvedOutputs : Json {}
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: consulPluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+}
+
+export func metaText(m: Json) string {
+    if m.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in m.keys() {
+        parts.push(k + "=" + m.text(k))
+    }
+    return join(parts, ", ")
+}
+
+export func parseMeta(raw: string) Json {
+    var out = Json {}
+    if raw == "" { return out }
+    normalized := replace(raw, "\n", ",")
+    for part in split(normalized, ",") {
+        eq := indexOf(part, "=")
+        if eq > 0 {
+            k := trim(substring(part, 0, eq))
+            v := trim(substring(part, eq + 1, len(part)))
+            if k != "" {
+                out = out.set(k, jsonValue(v))
+            }
+        }
+    }
+    return out
+}
+
+export func aclNames(links: Json[]) string {
+    var out: string[] = []
+    for l in links {
+        name := l.text("Name")
+        if name != "" {
+            out.push(name)
+        } else {
+            out.push(l.text("ID"))
+        }
+    }
+    return join(out, ", ")
+}
+
+export func countChecks(checks: Json[]) Json {
+    var passing = 0
+    var warning = 0
+    var critical = 0
+    for ch in checks {
+        st := ch.text("Status")
+        if st == "passing" { passing = passing + 1 }
+        else if st == "warning" { warning = warning + 1 }
+        else if st == "critical" { critical = critical + 1 }
+    }
+    return Json { passing, warning, critical }
+}
+
+export func mapNode(accountId: string, n: Json, checks: Json[], servicesCount: Json) Json {
+    name := n.text("Node")
+    counts := countChecks(checks)
+    var fields = Json {
+        name,
+        address: n.get("Address"),
+        datacenter: n.get("Datacenter"),
+        partition: n.get("Partition"),
+        meta: metaText(n.get("Meta")),
+        passing: counts.num("passing"),
+        warning: counts.num("warning"),
+        critical: counts.num("critical")
+    }
+    if servicesCount.kind() == "number" {
+        fields = fields.set("services", servicesCount)
+    }
+    return makeInstance(
+        accountId,
+        "consul-node",
+        joinId([name]),
+        name,
+        fields,
+        Json { address: n.text("Address") }
+    )
+}
+
+export func mapService(accountId: string, name: string, tags: string[], checks: Json[], extra: Json) Json {
+    ns := extra.text("namespace")
+    extId := ns != "" && ns != "default" ? joinId([name, ns]) : joinId([name])
+    counts := countChecks(checks)
+    var fields = Json {
+        name,
+        tags: join(uniqueStrings(tags), ", "),
+        passing: counts.num("passing"),
+        warning: counts.num("warning"),
+        critical: counts.num("critical")
+    }
+    if ns != "" { fields = fields.set("namespace", jsonValue(ns)) }
+    if extra.get("instances").kind() == "number" {
+        fields = fields.set("instances", extra.get("instances"))
+    }
+    if extra.text("kind") != "" {
+        fields = fields.set("kind", jsonValue(extra.text("kind")))
+    }
+    return makeInstance(
+        accountId,
+        "consul-service",
+        extId,
+        name,
+        fields,
+        Json { name, dnsName: name + ".service.consul" }
+    )
+}
+
+export func mapCheck(accountId: string, c: Json) Json {
+    node := c.text("Node")
+    checkId := c.text("CheckID")
+    name := c.text("Name")
+    rawOutput := c.text("Output")
+    clipped := len(rawOutput) > 2000 ? substring(rawOutput, 0, 2000) : rawOutput
+    label := (name != "" ? name : checkId) + " (" + node + ")"
+    var fields = Json {
+        name: c.get("Name"),
+        checkId: c.get("CheckID"),
+        status: c.get("Status"),
+        node: c.get("Node"),
+        "type": c.get("Type"),
+        output: clipped,
+        notes: c.get("Notes")
+    }
+    if c.text("ServiceName") != "" { fields = fields.set("serviceName", jsonValue(c.text("ServiceName"))) }
+    if c.text("ServiceID") != "" { fields = fields.set("serviceId", jsonValue(c.text("ServiceID"))) }
+    return makeInstance(accountId, "consul-check", joinId([node, checkId]), label, fields, Json {})
+}
+
+export func intentionId(i: Json) string {
+    sourcePeer := i.text("SourcePeer")
+    sourceName := i.text("SourceName")
+    destName := i.text("DestinationName")
+    left := sourcePeer != "" ? "peer:" + sourcePeer + "/" + sourceName : sourceName
+    return joinId([left, destName])
+}
+
+export func mapIntention(accountId: string, i: Json) Json {
+    sourcePeer := i.text("SourcePeer")
+    sourceName := i.text("SourceName")
+    destName := i.text("DestinationName")
+    src := sourcePeer != "" ? sourcePeer + "/" + sourceName : sourceName
+    perms := i.rows("Permissions")
+    var fields = Json {
+        source: i.get("SourceName"),
+        destination: i.get("DestinationName"),
+        description: i.get("Description"),
+        sourceType: i.get("SourceType"),
+        precedence: i.get("Precedence")
+    }
+    if i.text("Action") != "" { fields = fields.set("action", jsonValue(i.text("Action"))) }
+    if perms.length > 0 { fields = fields.set("permissions", jsonValue(i.get("Permissions").encode())) }
+    return makeInstance(
+        accountId,
+        "consul-intention",
+        intentionId(i),
+        src + " → " + destName,
+        fields,
+        Json {}
+    )
+}
+
+export func configSummary(e: Json) string {
+    kind := e.text("Kind")
+    if kind == "service-defaults" {
+        var parts: string[] = []
+        if e.text("Protocol") != "" { parts.push("protocol " + e.text("Protocol")) }
+        if e.text("MutualTLSMode") != "" { parts.push("mTLS " + e.text("MutualTLSMode")) }
+        return join(parts, ", ")
+    }
+    if kind == "service-intentions" {
+        return "" + e.rows("Sources").length + " sources"
+    }
+    if kind == "service-router" {
+        return "" + e.rows("Routes").length + " routes"
+    }
+    if kind == "service-splitter" {
+        var parts: string[] = []
+        for s in e.rows("Splits") {
+            target := s.text("ServiceSubset") != "" ? s.text("ServiceSubset") : s.text("Service")
+            parts.push(trim("" + s.num("Weight") + "% " + target))
+        }
+        return join(parts, ", ")
+    }
+    if kind == "exported-services" {
+        return "" + e.rows("Services").length + " services"
+    }
+    if kind == "ingress-gateway" || kind == "api-gateway" {
+        return "" + e.rows("Listeners").length + " listeners"
+    }
+    return ""
+}
+
+export func configId(e: Json) string {
+    kind := e.text("Kind")
+    name := e.text("Name")
+    ns := e.text("Namespace")
+    if ns != "" && ns != "default" {
+        return joinId([kind, name, ns])
+    }
+    return joinId([kind, name])
+}
+
+export func configBody(e: Json) Json {
+    return e
+        .dropKey("Kind")
+        .dropKey("Name")
+        .dropKey("Namespace")
+        .dropKey("Partition")
+        .dropKey("CreateIndex")
+        .dropKey("ModifyIndex")
+        .dropKey("Hash")
+}
+
+export func mapConfigEntry(accountId: string, e: Json) Json {
+    summary := configSummary(e)
+    var fields = Json {
+        kind: e.get("Kind"),
+        name: e.get("Name"),
+        namespace: e.get("Namespace"),
+        partition: e.get("Partition"),
+        modifyIndex: e.get("ModifyIndex")
+    }
+    if summary != "" { fields = fields.set("summary", jsonValue(summary)) }
+    return makeInstance(
+        accountId,
+        "consul-config-entry",
+        configId(e),
+        e.text("Kind") + "/" + e.text("Name"),
+        fields,
+        Json { config: configBody(e).encode() }
+    )
+}
+
+export func mapPolicy(accountId: string, p: Json) Json {
+    id := p.text("ID")
+    name := p.text("Name")
+    var dcs: string[] = []
+    for d in p.rows("Datacenters") {
+        dcs.push(d.asText())
+    }
+    builtIn := id == "00000000-0000-0000-0000-000000000001" ||
+        name == "global-management" ||
+        name == "builtin/global-read-only"
+    var outputs = Json { id }
+    if p.get("Rules").present() && p.get("Rules").kind() != "null" {
+        outputs = outputs.set("rules", jsonValue(p.text("Rules")))
+    }
+    return makeInstance(
+        accountId,
+        "consul-acl-policy",
+        id,
+        name != "" ? name : id,
+        Json {
+            name: p.get("Name"),
+            description: p.get("Description"),
+            datacenters: join(dcs, ", "),
+            builtIn
+        },
+        outputs
+    )
+}
+
+func joinServiceIdentities(items: Json[]) string {
+    var out: string[] = []
+    for s in items { out.push(s.text("ServiceName")) }
+    return join(out, ", ")
+}
+
+func joinNodeIdentities(items: Json[]) string {
+    var out: string[] = []
+    for s in items { out.push(s.text("NodeName") + "@" + s.text("Datacenter")) }
+    return join(out, ", ")
+}
+
+export func mapRole(accountId: string, r: Json) Json {
+    id := r.text("ID")
+    name := r.text("Name")
+    return makeInstance(
+        accountId,
+        "consul-acl-role",
+        id,
+        name != "" ? name : id,
+        Json {
+            name: r.get("Name"),
+            description: r.get("Description"),
+            policies: aclNames(r.rows("Policies")),
+            serviceIdentities: joinServiceIdentities(r.rows("ServiceIdentities")),
+            nodeIdentities: joinNodeIdentities(r.rows("NodeIdentities"))
+        },
+        Json { id }
+    )
+}
+
+export func mapToken(accountId: string, t: Json) Json {
+    accessorId := t.text("AccessorID")
+    desc := t.text("Description")
+    var isMgmt = false
+    for p in t.rows("Policies") {
+        if p.text("Name") == "global-management" || p.text("ID") == "00000000-0000-0000-0000-000000000001" {
+            isMgmt = true
+        }
+    }
+    return makeInstance(
+        accountId,
+        "consul-acl-token",
+        accessorId,
+        desc != "" ? desc : accessorId,
+        Json {
+            accessorId: t.get("AccessorID"),
+            description: t.get("Description"),
+            policies: aclNames(t.rows("Policies")),
+            roles: aclNames(t.rows("Roles")),
+            serviceIdentities: joinServiceIdentities(t.rows("ServiceIdentities")),
+            nodeIdentities: joinNodeIdentities(t.rows("NodeIdentities")),
+            local: t.get("Local"),
+            authMethod: t.get("AuthMethod"),
+            createTime: t.get("CreateTime"),
+            expirationTime: t.get("ExpirationTime"),
+            management: isMgmt
+        },
+        Json {}
+    )
+}
+
+export func mapSession(accountId: string, s: Json) Json {
+    id := s.text("ID")
+    name := s.text("Name")
+    var checks: string[] = []
+    for nc in s.rows("NodeChecks") {
+        v := nc.asText()
+        if v != "" { checks.push(v) }
+    }
+    for sc in s.rows("ServiceChecks") {
+        v := sc.text("ID")
+        if v != "" { checks.push(v) }
+    }
+    for ch in s.rows("Checks") {
+        v := ch.asText()
+        if v != "" { checks.push(v) }
+    }
+    var fields = Json {
+        id: s.get("ID"),
+        name: s.get("Name"),
+        node: s.get("Node"),
+        behavior: s.get("Behavior"),
+        ttl: s.get("TTL"),
+        checks: join(uniqueStrings(checks), ", ")
+    }
+    if s.get("LockDelay").kind() == "number" {
+        fields = fields.set("lockDelay", jsonValue("" + round(s.num("LockDelay") / 1000000000) + "s"))
+    }
+    return makeInstance(
+        accountId,
+        "consul-session",
+        id,
+        name != "" ? name : id,
+        fields,
+        Json {}
+    )
+}
+
+export func mapPeering(accountId: string, p: Json) Json {
+    name := p.text("Name")
+    var addrs: string[] = []
+    for a in p.rows("PeerServerAddresses") { addrs.push(a.asText()) }
+    var fields = Json {
+        name: p.get("Name"),
+        state: p.get("State"),
+        peerServerName: p.get("PeerServerName"),
+        peerServerAddresses: join(addrs, ", "),
+        partition: p.get("Partition")
+    }
+    stream := p.get("StreamStatus")
+    if stream.kind() == "object" {
+        fields = fields.set("importedServices", jsonValue(stream.rows("ImportedServices").length))
+        fields = fields.set("exportedServices", jsonValue(stream.rows("ExportedServices").length))
+    }
+    return makeInstance(accountId, "consul-peering", joinId([name]), name, fields, Json {})
+}
+
+export func mapNamespace(accountId: string, n: Json) Json {
+    name := n.text("Name")
+    return makeInstance(
+        accountId,
+        "consul-namespace",
+        joinId([name]),
+        name,
+        Json {
+            name: n.get("Name"),
+            description: n.text("Description"),
+            partition: n.get("Partition"),
+            meta: metaText(n.get("Meta"))
+        },
+        Json { name }
+    )
+}
+
+export func mapPartition(accountId: string, p: Json) Json {
+    name := p.text("Name")
+    return makeInstance(
+        accountId,
+        "consul-partition",
+        joinId([name]),
+        name,
+        Json {
+            name: p.get("Name"),
+            description: p.get("Description")
+        },
+        Json { name }
+    )
+}

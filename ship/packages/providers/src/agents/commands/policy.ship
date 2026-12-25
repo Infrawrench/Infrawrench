@@ -1,0 +1,140 @@
+import { compact } from "@infrawrench/ship-agents/policy/document"
+import { quote } from "./shared"
+
+export func policyCommands(policy: Json) string {
+    common := `
+t3_policy_as_root() {
+  if [ "$(id -u)" = "0" ]; then "$@"; else sudo -n "$@"; fi
+}
+`
+    if !policy.present() {
+        return `${common}
+remove_t3_policy() {
+  # Only a policy Infrawrench installed; one an administrator placed by hand stays.
+  if [ -f '/etc/t3code/.infrawrench-managed' ]; then
+    t3_policy_as_root rm -f '/etc/t3code/policy.json' '/etc/t3code/.infrawrench-managed' || return 1
+    printf 'Removed the managed policy Infrawrench installed earlier.\\n'
+  fi
+}
+`
+    }
+    json := compact(policy).pretty() + "\n"
+    return `${common}
+install_t3_policy() {
+  policy_tmp="$(mktemp)"
+  cat > "$policy_tmp" <<'INFRAWRENCH_T3_POLICY'
+${json}INFRAWRENCH_T3_POLICY
+  if ! t3 policy check "$policy_tmp" >&2; then
+    rm -f "$policy_tmp"
+    echo "T3 Code rejected the organization's managed policy (t3 policy check above). Fix it in Infrawrench under Agents > T3 Code policy; T3 Code refuses to start with a policy it cannot enforce. A t3 older than managed policy has no 'policy' command: update it with 'npm install -g t3@latest'." >&2
+    return 1
+  fi
+  if ! t3_policy_as_root install -d -m 755 '/etc/t3code' ||
+    ! t3_policy_as_root install -m 644 "$policy_tmp" '/etc/t3code/policy.json'; then
+    rm -f "$policy_tmp"
+    echo "Could not write /etc/t3code/policy.json: it needs root or passwordless sudo." >&2
+    return 1
+  fi
+  if ! t3_policy_as_root touch '/etc/t3code/.infrawrench-managed'; then
+    rm -f "$policy_tmp"
+    return 1
+  fi
+  rm -f "$policy_tmp"
+  return 0
+}
+`
+}
+
+export func applyPolicy(policy: Json, restart: bool) string {
+    script := `
+export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:$PATH"
+if command -v mise >/dev/null 2>&1; then
+  eval "$(mise activate bash)" || true
+fi
+hash -r
+if ! command -v t3 >/dev/null 2>&1; then
+  echo "The t3 CLI is not installed on this server." >&2
+  exit 3
+fi
+${policyCommands(policy)}
+${policy.present() ? "install_t3_policy || exit 4" : "remove_t3_policy || exit 6"}
+${
+  restart
+    ? `if ! command -v systemctl >/dev/null 2>&1; then
+  echo "No systemd on this server, so T3 Code was not restarted. Restart it yourself to apply the policy." >&2
+  exit 5
+fi
+: "\${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
+export XDG_RUNTIME_DIR
+if ! systemctl --user restart t3code.service 2>/dev/null &&
+  ! systemctl restart t3code.service 2>/dev/null; then
+  echo "Could not restart T3 Code (systemctl --user restart t3code.service)." >&2
+  exit 5
+fi
+# Says whether the running server loaded the installed policy.
+t3 policy show || true
+`
+    : ""
+}`
+    return "timeout 180s bash -lc " + quote(script)
+}
+
+export func policyFailure(code: number) string {
+    if code == 3 { return "T3 Code is not installed on this server." }
+    if code == 4 { return "T3 Code rejected the policy." }
+    if code == 5 { return "The policy was installed but T3 Code could not be restarted." }
+    if code == 6 { return "Could not remove the managed T3 Code policy." }
+    if code == 124 { return "The server did not finish applying the policy in time." }
+    return "Applying the policy failed (exit " + code + ")."
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { checkShellSyntax, extractBashScript } from "../test_fixture"
+
+    [test]
+    func t3_policy_apply_confirms_root_changes_and_handles_restart_modes() {
+        policies := [
+            jsonValue(null),
+            Json { schemaVersion: 1, organization: "Team's ${HOME}" }
+        ]
+        for policy in policies {
+            for restart in [true, false] {
+                cmd := applyPolicy(policy, restart)
+                checkShellSyntax(cmd)
+                inner := extractBashScript(cmd)
+                assertContains(cmd, "timeout 180s bash -lc ")
+
+                if policy.present() {
+                    assertContains(inner, "install_t3_policy || exit 4")
+                    assertContains(inner, "Team's ${HOME}")
+                    assertContains(inner, "t3 policy check \"$policy_tmp\"")
+                    assertContains(inner, "if ! t3_policy_as_root touch '/etc/t3code/.infrawrench-managed'; then")
+                    assert(!contains(inner, "remove_t3_policy"))
+                } else {
+                    assertContains(inner, "remove_t3_policy || exit 6")
+                    assertContains(inner, "t3_policy_as_root rm -f '/etc/t3code/policy.json' '/etc/t3code/.infrawrench-managed' || return 1")
+                    assert(!contains(inner, "install_t3_policy"))
+                }
+
+                if restart {
+                    assertContains(inner, "systemctl --user restart t3code.service")
+                    assertContains(inner, "exit 5")
+                    assertContains(inner, "t3 policy show || true")
+                } else {
+                    assert(!contains(inner, "systemctl --user restart"))
+                }
+            }
+        }
+
+        assertContains(policyFailure(3), "not installed")
+        assertContains(policyFailure(4), "rejected")
+        assertContains(policyFailure(5), "restarted")
+        assertContains(policyFailure(6), "remove")
+        assertContains(policyFailure(124), "in time")
+        assertEq(policyFailure(99), "Applying the policy failed (exit 99).")
+    }
+}

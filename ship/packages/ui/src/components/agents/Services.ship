@@ -1,0 +1,62 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { toLower, containsText } from "std/str"
+import { hasChoice } from "../services/form"
+import { attached } from "./model"
+
+func matching(services: string[], query: string) string[] {
+    if query == "" { return services }
+    needle := toLower(query)
+    var found: string[] = []
+    for row in services {
+        if containsText(toLower(jsonField(row,"displayName")),needle) || containsText(toLower(jsonField(row,"serviceName")),needle) { found.push(row) }
+    }
+    return found
+}
+
+func Option(service: string, chosen: bool, toggle: (key: string, value: string) => void) {
+    logo := jsonField(service,"logoSvg")
+    displayName := jsonField(service,"displayName")
+    serviceName := jsonField(service,"serviceName")
+    return (
+        <button role="option" ariaLabel={displayName + " " + serviceName} ariaSelected={chosen} title={jsonField(service,"description")}
+            onClick={() => { toggle("service",jsonField(service,"accountId")) }}
+            class={"shrink-0 w-full text-left px-3 py-2.5 flex items-center gap-3 " + (chosen ? "bg-accent-muted" : "hover:bg-surface-overlay")}>
+            <span class={chosen ? "size-2 rounded-full shrink-0 bg-accent" : "size-2 rounded-full shrink-0 bg-surface-sunken"} />
+            {logo != "" ? (<icon svg={logo} class="size-4 shrink-0 text-on-surface-secondary" />) : null}
+            <div class="min-w-0 flex-1 flex flex-col gap-0.5">
+                <span class={chosen ? "text-sm truncate text-accent-on-muted" : "text-sm truncate text-on-surface-secondary"}>{displayName}</span>
+                <span class={chosen ? "text-[11px] text-accent/70" : "text-[11px] text-on-surface-faint"}>{serviceName}</span>
+            </div>
+        </button>
+    )
+}
+
+export func Services(instance: string, services: string[], settings: string, toggle: (key: string, value: string) => void) {
+    var term = ""
+    var current = ""
+    if current != instance { current = instance; term = "" }
+    selected := attached(services,settings)
+    ids := jsonSubArray(settings,"serviceAccountIds")
+    found := matching(services,term)
+    detail := selected.length == 0 ? "None attached" : selected.length == 1 ? jsonField(selected[0],"serviceName") : selected.length + " attached"
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <span class="text-xs font-medium text-on-surface-tertiary">Services</span>
+            <span class="text-xs text-on-surface-faint">Installed on the VM over SSH once it is set up.</span>
+            <div class="flex flex-col border border-border-strong rounded-lg overflow-hidden">
+                <div class="px-3 py-2 border-b border-border-strong bg-surface-overlay/50 flex items-center gap-2">
+                    <input id="agent-service-search" type="text" ariaLabel="Search services" placeholder="Search services…" value={term} onInput={(v: string) => { term = v }}
+                        class="flex-1 min-w-0 bg-transparent text-sm text-on-surface-secondary placeholder:text-on-surface-faint focus:outline-none" />
+                    {term == "" ? (<span class="text-xs text-accent shrink-0">{detail}</span>) : null}
+                </div>
+                <div class="flex flex-col overflow-y-auto" pixelHeight={found.length == 0 ? 40 : found.length > 3 ? 176 : found.length * 58.5}
+                    role="listbox" ariaMultiselectable="true" ariaLabel="Services">
+                    {found.map((row) => (
+                        <Option service={row} chosen={hasChoice(ids,jsonField(row,"accountId"))} toggle={toggle} />
+                    ))}
+                    {found.length == 0 ? (<span class="p-3 text-xs text-on-surface-faint">No matches</span>) : null}
+                </div>
+            </div>
+        </div>
+    )
+}

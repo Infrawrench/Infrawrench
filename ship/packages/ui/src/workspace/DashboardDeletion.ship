@@ -1,0 +1,53 @@
+import { pushPath, routeParam } from "std/router"
+import { watch } from "std/signal"
+import { encodeUrlComponent } from "std/url"
+import { jsonField } from "std/json"
+import { isDefaultDashboard } from "@infrawrench/ship-ui-core/cards"
+import { deleteDashboardSmart, loadDashboards } from "@infrawrench/ship-ui-core/dashboards"
+import { findTab, forgetRecentTab, removeDashboardTabs } from "@infrawrench/ship-ui-core/navigation"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { isStarred, toggleObjectStar } from "@infrawrench/ship-ui-core/stars"
+import { Workspace } from "../state/Workspace"
+
+export func watchDashboardDeletion(app: Workspace) {
+    watch(() => {
+        // Sidebar and header deletes close all tabs for the removed dashboard.
+        if app.dashboard.removeDashboard != "" && app.dashboard.deletingDashboard == "" {
+            did := app.dashboard.removeDashboard
+            app.dashboard.removeDashboard = ""
+            if !isDefaultDashboard(app.dashboard.rows,did) {
+                app.dashboard.deletingDashboard = did
+                oid := app.session.orgId
+                tok := app.session.token
+                generation := app.session.revision
+                spawn (() => {
+                    status := deleteDashboardSmart(oid,tok,did)
+                    if generation != app.session.revision { return }
+                    if status != "ok" {
+                        app.dashboard.deletingDashboard = ""
+                        app.nav.toast = "Could not delete the dashboard."
+                        return
+                    }
+                    updated := loadDashboards(oid,tok)
+                    if generation != app.session.revision { return }
+                    app.dashboard.rows = updated
+                    app.dashboard.deletingDashboard = ""
+                    app.nav.recentTabs = forgetRecentTab(app.nav.recentTabs,"/dashboard/" + encodeUrlComponent(did),app.nav.recentScope)
+                    remaining := removeDashboardTabs(app.nav.tabs,did)
+                    app.nav.tabs = remaining
+                    if routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") == did {
+                        next := findTab(remaining,app.nav.activeTab)
+                        app.nav.activeTab = next.id
+                        app.nav.route = pushPath(next.path)
+                    }
+                    if isStarred(app.stars.items,"dashboard",did) { app.stars.items = toggleObjectStar(app.stars.items,"dashboard",did,"") }
+                    if jsonField(app.dashboard.defaultId,"dashboardId") == did {
+                        app.dashboard.defaultId = ""
+                        updatedDefault := loadSettingsRawJson(oid,tok,"/dashboards/default")
+                        if generation == app.session.revision && jsonField(updatedDefault,"dashboardId") != "" { app.dashboard.defaultId = updatedDefault }
+                    }
+                })()
+            }
+        }
+    })
+}

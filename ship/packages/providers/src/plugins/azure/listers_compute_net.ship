@@ -1,0 +1,1064 @@
+import { jsonValue } from "std/json"
+import { contains, join, split, startsWith, toLower } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { dict } from "std/collections"
+import {
+    armBase,
+    isThrottled,
+    listAllPages,
+    maxArmListPages,
+    readOptionalArmList
+} from "./http"
+import {
+    extractName,
+    extractResourceGroup,
+    extractVaultName,
+    joinRefs,
+    makeResourceId,
+    nowIsoStr,
+    propsOf,
+    refId,
+    registryHost,
+    siteContainerImage,
+    subnetRef,
+    userAssignedIdentityNames
+} from "./listers_shared"
+
+// ─── Compute ────────────────────────────────────────────────────────────────
+
+export func listVMs(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Compute/virtualMachines?api-version=2024-03-01&$expand=instanceView"
+    )
+    if !listRes.flag("ok") { return listRes }
+    items := listRes.rows("items")
+    var budgetLeft = maxArmListPages() - listRes.num("pagesRead")
+    var results: Json[] = []
+    nowStr := nowIsoStr()
+
+    for vm in items {
+        name := vm.text("name")
+        location := vm.text("location")
+        azureId := vm.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(vm)
+        hwProfile := props.get("hardwareProfile")
+        storageProfile := props.get("storageProfile")
+        osDisk := storageProfile.kind() == "object" ? storageProfile.get("osDisk") : Json {}
+        imageRef := storageProfile.kind() == "object" ? storageProfile.get("imageReference") : Json {}
+
+        instanceView := props.get("instanceView")
+        var powerState = ""
+        if instanceView.kind() == "object" {
+            for st in instanceView.rows("statuses") {
+                if startsWith(st.text("code"), "PowerState/") {
+                    powerState = st.text("displayStatus")
+                    break
+                }
+            }
+        }
+
+        imageStr := imageRef.kind() == "object" && imageRef.present() ?
+            imageRef.text("publisher") + "/" + imageRef.text("offer") + "/" + imageRef.text("sku") :
+            ""
+
+        osDiskName := extractName(refId(osDisk, "managedDisk"))
+        var dataDiskList: string[] = []
+        if storageProfile.kind() == "object" {
+            for d in storageProfile.rows("dataDisks") {
+                dataDiskList.push(extractName(refId(d, "managedDisk")))
+            }
+        }
+        dataDiskNames := joinRefs(dataDiskList)
+
+        var fields = Json {
+            name,
+            resourceGroup: rg,
+            location,
+            vmSize: hwProfile.kind() == "object" ? hwProfile.text("vmSize") : "",
+            provisioningState: props.text("provisioningState"),
+            powerState,
+            osType: osDisk.kind() == "object" ? osDisk.text("osType") : "",
+            imageReference: imageStr,
+            osDiskSizeGb: osDisk.kind() == "object" ? osDisk.num("diskSizeGB") : 0,
+            osDiskName,
+            dataDiskNames,
+            managedIdentities: joinRefs(userAssignedIdentityNames(vm)),
+            sshUsername: props.get("osProfile").kind() == "object" ? props.get("osProfile").text("adminUsername") : ""
+        }
+        var outputs = Json {}
+
+        netProfile := props.get("networkProfile")
+        nics := netProfile.kind() == "object" ? netProfile.rows("networkInterfaces") : []
+        nicId := nics.length > 0 ? nics[0].text("id") : ""
+        if nicId == "" {
+            fields = fields.merge(Json {
+                vnetName: "",
+                subnetName: "",
+                networkResourceGroup: "",
+                networkSecurityGroup: "",
+                publicIpName: ""
+            })
+            outputs = Json { publicIp: "", privateIp: "", fqdn: "" }
+        } else if budgetLeft > 0 {
+            budgetLeft = budgetLeft - 1
+            nicRes := armGetFn(armBase() + nicId + "?api-version=2023-09-01")
+            if !nicRes.flag("ok") {
+                if isThrottled(nicRes) { budgetLeft = 0 }
+            } else {
+                nicProps := propsOf(nicRes.get("body"))
+                ipConfigs := nicProps.rows("ipConfigurations")
+                ipCfgProps := ipConfigs.length > 0 ? propsOf(ipConfigs[0]) : Json {}
+                subParts := split(subnetRef(refId(ipCfgProps, "subnet")), "/")
+                publicIpId := refId(ipCfgProps, "publicIPAddress")
+                fields = fields.merge(Json {
+                    networkSecurityGroup: extractName(refId(nicProps, "networkSecurityGroup")),
+                    networkResourceGroup: subParts.length == 3 ? subParts[0] : "",
+                    vnetName: subParts.length == 3 ? subParts[1] : "",
+                    subnetName: subParts.length == 3 ? subParts[2] : "",
+                    publicIpName: extractName(publicIpId)
+                })
+                privateIp := ipCfgProps.text("privateIPAddress")
+                if publicIpId == "" {
+                    outputs = Json { privateIp, publicIp: "", fqdn: "" }
+                } else if budgetLeft > 0 {
+                    budgetLeft = budgetLeft - 1
+                    pipRes := armGetFn(armBase() + publicIpId + "?api-version=2023-09-01")
+                    if !pipRes.flag("ok") {
+                        if isThrottled(pipRes) { budgetLeft = 0 }
+                        outputs = Json { privateIp }
+                    } else {
+                        pipProps := propsOf(pipRes.get("body"))
+                        dnsSettings := pipProps.get("dnsSettings")
+                        outputs = Json {
+                            privateIp,
+                            publicIp: pipProps.text("ipAddress"),
+                            fqdn: dnsSettings.kind() == "object" ? dnsSettings.text("fqdn") : ""
+                        }
+                    }
+                } else {
+                    outputs = Json { privateIp }
+                }
+            }
+        }
+
+        createdAt := props.text("timeCreated") != "" ? props.text("timeCreated") : nowStr
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-vm", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-vm",
+            accountId,
+            displayName: name,
+            fields,
+            resolvedOutputs: outputs,
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listDisks(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Compute/disks?api-version=2023-10-02"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for disk in listRes.rows("items") {
+        name := disk.text("name")
+        azureId := disk.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(disk)
+        sku := disk.get("sku")
+        enc := props.get("encryption")
+        encType := enc.kind() == "object" && enc.text("type") != "" ? enc.text("type") : "None"
+        createdAt := props.text("timeCreated") != "" ? props.text("timeCreated") : nowStr
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-disk", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-disk",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location: disk.text("location"),
+                diskSizeGb: props.num("diskSizeGB"),
+                diskState: props.text("diskState"),
+                sku: sku.kind() == "object" ? sku.text("name") : "",
+                osType: props.text("osType"),
+                managedBy: extractName(props.text("managedBy")),
+                encryption: encType
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listAKSClusters(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.ContainerService/managedClusters?api-version=2024-01-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for cluster in listRes.rows("items") {
+        name := cluster.text("name")
+        azureId := cluster.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(cluster)
+        agentPools := props.rows("agentPoolProfiles")
+        var totalNodes = 0
+        var hasAutoscale = false
+        var autoNodeCount = 0
+        var autoMaxNodes = 0
+        seenSizes := dict<bool>()
+        var sizeList: string[] = []
+        var subnetList: string[] = []
+        for pool in agentPools {
+            totalNodes = totalNodes + pool.num("count")
+            if pool.flag("enableAutoScaling") && pool.get("maxCount").kind() == "number" {
+                hasAutoscale = true
+                autoNodeCount = autoNodeCount + pool.num("count")
+                autoMaxNodes = autoMaxNodes + pool.num("maxCount")
+            }
+            vmSz := pool.text("vmSize")
+            if vmSz != "" && !seenSizes.has(vmSz) {
+                seenSizes.put(vmSz, true)
+                sizeList.push(vmSz)
+            }
+            subnetList.push(subnetRef(pool.text("vnetSubnetID")))
+        }
+        firstPool := agentPools.length > 0 ? agentPools[0] : Json {}
+        netProfile := props.get("networkProfile")
+        powerObj := props.get("powerState")
+        powerCode := powerObj.kind() == "object" && powerObj.text("code") != "" ? powerObj.text("code") : "Running"
+        addons := props.get("addonProfiles")
+        omsConfig := addons.kind() == "object" && addons.get("omsagent").kind() == "object" ? addons.get("omsagent").get("config") : Json {}
+        idProfile := props.get("identityProfile")
+        kubeletId := idProfile.kind() == "object" && idProfile.get("kubeletidentity").kind() == "object" ? idProfile.get("kubeletidentity").text("resourceId") : ""
+        skuObj := cluster.get("sku")
+        tier := skuObj.kind() == "object" && skuObj.text("tier") != "" ? skuObj.text("tier") : "Free"
+        supportPlan := props.text("supportPlan") != "" ? props.text("supportPlan") : "KubernetesOfficial"
+
+        var identNames = userAssignedIdentityNames(cluster)
+        identNames.push(extractName(kubeletId))
+
+        var fields = Json {
+            name,
+            resourceGroup: rg,
+            location: cluster.text("location"),
+            kubernetesVersion: props.text("kubernetesVersion"),
+            provisioningState: props.text("provisioningState"),
+            powerState: powerCode,
+            nodeCount: totalNodes,
+            nodePoolCount: agentPools.length,
+            autoscaleNodeCount: hasAutoscale ? jsonValue(autoNodeCount) : jsonValue(""),
+            autoscaleMaxNodes: hasAutoscale ? jsonValue(autoMaxNodes) : jsonValue(""),
+            vmSize: firstPool.text("vmSize"),
+            vmSizes: join(sizeList, ","),
+            osDiskSizeGb: firstPool.num("osDiskSizeGB"),
+            networkPlugin: netProfile.kind() == "object" ? netProfile.text("networkPlugin") : "",
+            entraId: props.get("aadProfile").present(),
+            tier,
+            supportPlan,
+            nodeResourceGroup: props.text("nodeResourceGroup"),
+            subnetRefs: joinRefs(subnetList),
+            logAnalyticsWorkspace: extractName(omsConfig.kind() == "object" ? omsConfig.text("logAnalyticsWorkspaceResourceID") : ""),
+            managedIdentities: joinRefs(identNames)
+        }
+
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-aks-cluster", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-aks-cluster",
+            accountId,
+            displayName: name,
+            fields,
+            resolvedOutputs: Json { fqdn: props.text("fqdn") },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listFunctionApps(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Web/sites?api-version=2023-01-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for fa in listRes.rows("items") {
+        if !contains(toLower(fa.text("kind")), "functionapp") { continue }
+        name := fa.text("name")
+        azureId := fa.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(fa)
+        siteConfig := props.get("siteConfig")
+        linuxFx := siteConfig.kind() == "object" ? siteConfig.text("linuxFxVersion") : ""
+        winFx := siteConfig.kind() == "object" ? siteConfig.text("windowsFxVersion") : ""
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-function-app", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-function-app",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location: fa.text("location"),
+                state: props.text("state"),
+                kind: fa.text("kind"),
+                runtime: linuxFx != "" ? linuxFx : winFx,
+                runtimeVersion: siteConfig.kind() == "object" ? siteConfig.text("netFrameworkVersion") : "",
+                appServicePlan: extractName(props.text("serverFarmId")),
+                httpsOnly: props.flag("httpsOnly"),
+                subnetRef: subnetRef(props.text("virtualNetworkSubnetId")),
+                containerRegistry: registryHost(linuxFx),
+                containerImage: siteContainerImage(fa),
+                managedIdentities: joinRefs(userAssignedIdentityNames(fa))
+            },
+            resolvedOutputs: Json {
+                defaultHostName: props.text("defaultHostName"),
+                outboundIpAddresses: props.text("outboundIpAddresses")
+            },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listAppServices(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Web/sites?api-version=2023-01-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for app in listRes.rows("items") {
+        if contains(toLower(app.text("kind")), "functionapp") { continue }
+        name := app.text("name")
+        azureId := app.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(app)
+        siteConfig := props.get("siteConfig")
+        linuxFx := siteConfig.kind() == "object" ? siteConfig.text("linuxFxVersion") : ""
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-app-service", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-app-service",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location: app.text("location"),
+                state: props.text("state"),
+                kind: app.text("kind"),
+                appServicePlan: extractName(props.text("serverFarmId")),
+                httpsOnly: props.flag("httpsOnly"),
+                linuxFxVersion: linuxFx,
+                subnetRef: subnetRef(props.text("virtualNetworkSubnetId")),
+                containerRegistry: registryHost(linuxFx),
+                containerImage: siteContainerImage(app),
+                managedIdentities: joinRefs(userAssignedIdentityNames(app))
+            },
+            resolvedOutputs: Json {
+                defaultHostName: props.text("defaultHostName"),
+                outboundIpAddresses: props.text("outboundIpAddresses")
+            },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listAppServicePlans(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Web/serverfarms?api-version=2023-01-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    var budgetLeft = maxArmListPages() - listRes.num("pagesRead")
+    nowStr := nowIsoStr()
+    filterParam := encodeUrlComponent("name.value eq 'FileSystemStorage'")
+    var results: Json[] = []
+    for plan in listRes.rows("items") {
+        name := plan.text("name")
+        azureId := plan.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(plan)
+        sku := plan.get("sku")
+        var fields = Json {
+            name,
+            resourceGroup: rg,
+            location: plan.text("location"),
+            kind: plan.text("kind"),
+            sku: sku.kind() == "object" ? sku.text("name") : "",
+            tier: sku.kind() == "object" ? sku.text("tier") : "",
+            size: sku.kind() == "object" ? sku.text("size") : "",
+            capacity: sku.kind() == "object" ? sku.num("capacity") : 0,
+            workerCount: props.num("numberOfWorkers"),
+            maximumWorkers: props.num("maximumNumberOfWorkers"),
+            operatingSystem: props.flag("reserved") ? "Linux" : "Windows",
+            siteCount: props.num("numberOfSites"),
+            status: props.text("status"),
+            provisioningState: props.text("provisioningState")
+        }
+        if azureId != "" && budgetLeft > 0 {
+            budgetLeft = budgetLeft - 1
+            usageRes := readOptionalArmList(armGetFn, armBase() + azureId + "/usages?api-version=2023-01-01&$filter=" + filterParam)
+            if !usageRes.flag("ok") {
+                if isThrottled(usageRes) { budgetLeft = 0 }
+            } else {
+                for u in usageRes.rows("items") {
+                    uName := u.get("name")
+                    if uName.kind() == "object" && uName.text("value") == "FileSystemStorage" {
+                        usedVal := u.get("currentValue")
+                        limVal := u.get("limit")
+                        if usedVal.kind() == "number" && limVal.kind() == "number" && limVal.asNum() > 0 {
+                            fields = fields.set("fileSystemUsedBytes", usedVal)
+                            fields = fields.set("fileSystemLimitBytes", limVal)
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-app-service-plan", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-app-service-plan",
+            accountId,
+            displayName: name,
+            fields,
+            resolvedOutputs: Json { resourceId: azureId },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listContainerInstances(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.ContainerInstance/containerGroups?api-version=2023-05-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for cg in listRes.rows("items") {
+        name := cg.text("name")
+        azureId := cg.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(cg)
+        containers := props.rows("containers")
+        initContainers := props.rows("initContainers")
+        ipAddr := props.get("ipAddress")
+        var regList: string[] = []
+        for cred in props.rows("imageRegistryCredentials") {
+            regList.push(cred.text("server"))
+        }
+        var imgList: string[] = []
+        for c in containers {
+            img := propsOf(c).text("image")
+            regList.push(registryHost(img))
+            imgList.push(img)
+        }
+        for c in initContainers {
+            imgList.push(propsOf(c).text("image"))
+        }
+        var subList: string[] = []
+        for s in props.rows("subnetIds") {
+            subList.push(subnetRef(s.text("id")))
+        }
+        ipStr := ipAddr.kind() == "object" ? ipAddr.text("ip") : ""
+        fqdnStr := ipAddr.kind() == "object" ? ipAddr.text("fqdn") : ""
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-container-instance", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-container-instance",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location: cg.text("location"),
+                provisioningState: props.text("provisioningState"),
+                osType: props.text("osType"),
+                restartPolicy: props.text("restartPolicy"),
+                containers: containers.length,
+                ipAddress: ipStr,
+                fqdn: fqdnStr,
+                imageRegistries: joinRefs(regList),
+                subnetRefs: joinRefs(subList),
+                images: joinRefs(imgList)
+            },
+            resolvedOutputs: Json { ipAddress: ipStr, fqdn: fqdnStr },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listContainerRegistries(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.ContainerRegistry/registries?api-version=2023-07-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    var budgetLeft = maxArmListPages() - listRes.num("pagesRead")
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for reg in listRes.rows("items") {
+        name := reg.text("name")
+        azureId := reg.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(reg)
+        sku := reg.get("sku")
+        pubAccess := props.text("publicNetworkAccess") != "" ? props.text("publicNetworkAccess") : "Enabled"
+        var fields = Json {
+            name,
+            resourceGroup: rg,
+            location: reg.text("location"),
+            sku: sku.kind() == "object" ? sku.text("name") : "",
+            provisioningState: props.text("provisioningState"),
+            adminEnabled: props.flag("adminUserEnabled"),
+            publicNetworkAccess: pubAccess
+        }
+        if azureId != "" && budgetLeft > 0 {
+            budgetLeft = budgetLeft - 1
+            uRes := armGetFn(armBase() + azureId + "/listUsages?api-version=2023-07-01")
+            if !uRes.flag("ok") {
+                if isThrottled(uRes) { budgetLeft = 0 }
+            } else {
+                body := uRes.get("body")
+                if body.kind() == "object" && body.get("value").kind() == "array" {
+                    for u in body.rows("value") {
+                        uName := u.text("name")
+                        usedVal := u.get("currentValue")
+                        limVal := u.get("limit")
+                        if usedVal.kind() == "number" && limVal.kind() == "number" && limVal.asNum() > 0 {
+                            if uName == "Size" {
+                                fields = fields.set("storageUsedBytes", usedVal)
+                                fields = fields.set("storageQuotaBytes", limVal)
+                            } else if uName == "Webhooks" {
+                                fields = fields.set("webhookCount", usedVal)
+                                fields = fields.set("webhookLimit", limVal)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        createdAt := props.text("creationDate") != "" ? props.text("creationDate") : nowStr
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-container-registry", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-container-registry",
+            accountId,
+            displayName: name,
+            fields,
+            resolvedOutputs: Json { loginServer: props.text("loginServer") },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+// ─── Networking ─────────────────────────────────────────────────────────────
+
+export func listVNets(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Network/virtualNetworks?api-version=2023-09-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for vnet in listRes.rows("items") {
+        name := vnet.text("name")
+        azureId := vnet.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(vnet)
+        addrSpace := props.get("addressSpace")
+        var prefixes: string[] = []
+        if addrSpace.kind() == "object" {
+            for p in addrSpace.rows("addressPrefixes") {
+                if p.asText() != "" { prefixes.push(p.asText()) }
+            }
+        }
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-vnet", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-vnet",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location: vnet.text("location"),
+                addressPrefixes: join(prefixes, ", "),
+                provisioningState: props.text("provisioningState"),
+                subnetCount: props.rows("subnets").length,
+                enableDdosProtection: props.flag("enableDdosProtection")
+            },
+            resolvedOutputs: Json { resourceId: azureId },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listSubnets(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Network/virtualNetworks?api-version=2023-09-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    var budgetLeft = maxArmListPages() - listRes.num("pagesRead")
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+
+    for vnet in listRes.rows("items") {
+        vnetName := vnet.text("name")
+        vnetId := vnet.text("id")
+        rg := extractResourceGroup(vnetId)
+        location := vnet.text("location")
+        props := propsOf(vnet)
+        subnets := props.rows("subnets")
+
+        var hasUsage = false
+        usageMap := dict<Json>()
+        if vnetId != "" && subnets.length > 0 && budgetLeft > 0 {
+            budgetLeft = budgetLeft - 1
+            uRes := readOptionalArmList(armGetFn, armBase() + vnetId + "/usages?api-version=2023-09-01")
+            if !uRes.flag("ok") {
+                if isThrottled(uRes) { budgetLeft = 0 }
+            } else {
+                hasUsage = true
+                for u in uRes.rows("items") {
+                    uid := toLower(u.text("id"))
+                    usedVal := u.get("currentValue")
+                    limVal := u.get("limit")
+                    if uid != "" && usedVal.kind() == "number" && limVal.kind() == "number" {
+                        usageMap.put(uid, Json { used: usedVal.asNum(), size: limVal.asNum() })
+                    }
+                }
+            }
+        }
+
+        for subnet in subnets {
+            name := subnet.text("name")
+            azureId := subnet.text("id") != "" ? subnet.text("id") : vnetId + "/subnets/" + name
+            sProps := propsOf(subnet)
+            var fields = Json {
+                name,
+                resourceGroup: rg,
+                location,
+                vnetName,
+                addressPrefix: sProps.text("addressPrefix"),
+                provisioningState: sProps.text("provisioningState"),
+                networkSecurityGroup: extractName(refId(sProps, "networkSecurityGroup")),
+                routeTable: extractName(refId(sProps, "routeTable")),
+                natGateway: extractName(refId(sProps, "natGateway"))
+            }
+            if hasUsage {
+                counts := usageMap.getOr(toLower(azureId), Json {})
+                if counts.kind() == "object" && counts.get("size").kind() == "number" && counts.num("used") >= 0 && counts.num("size") > 0 {
+                    fields = fields.set("ipAddressesUsed", jsonValue(counts.num("used")))
+                    fields = fields.set("ipAddressCapacity", jsonValue(counts.num("size")))
+                } else {
+                    fields = fields.set("ipAddressesUsed", jsonValue(""))
+                    fields = fields.set("ipAddressCapacity", jsonValue(""))
+                }
+            }
+            results.push(Json {
+                id: makeResourceId(accountId, "azure-subnet", rg + "/" + vnetName + "/" + name),
+                pluginId: "azure",
+                resourceTypeId: "azure-subnet",
+                accountId,
+                displayName: vnetName + "/" + name,
+                fields,
+                resolvedOutputs: Json { resourceId: azureId },
+                secretStates: [],
+                externalId: rg + "/" + vnetName + "/" + name,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            })
+        }
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listRouteTables(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Network/routeTables?api-version=2023-09-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for rtObj in listRes.rows("items") {
+        name := rtObj.text("name")
+        azureId := rtObj.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(rtObj)
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-route-table", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-route-table",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location: rtObj.text("location"),
+                provisioningState: props.text("provisioningState"),
+                routeCount: props.rows("routes").length,
+                subnetCount: props.rows("subnets").length
+            },
+            resolvedOutputs: Json { resourceId: azureId },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listNatGateways(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Network/natGateways?api-version=2023-09-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for nat in listRes.rows("items") {
+        name := nat.text("name")
+        azureId := nat.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(nat)
+        sku := nat.get("sku")
+        pips := props.rows("publicIpAddresses")
+        var pipNames: string[] = []
+        for pip in pips {
+            pipNames.push(extractName(pip.text("id")))
+        }
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-nat-gateway", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-nat-gateway",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location: nat.text("location"),
+                sku: sku.kind() == "object" ? sku.text("name") : "",
+                provisioningState: props.text("provisioningState"),
+                idleTimeout: props.num("idleTimeoutInMinutes"),
+                publicIpCount: pips.length,
+                subnetCount: props.rows("subnets").length,
+                publicIpNames: joinRefs(pipNames)
+            },
+            resolvedOutputs: Json { resourceId: azureId },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listLoadBalancers(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Network/loadBalancers?api-version=2023-09-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for lb in listRes.rows("items") {
+        name := lb.text("name")
+        azureId := lb.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(lb)
+        sku := lb.get("sku")
+        frontends := props.rows("frontendIPConfigurations")
+        backendPools := props.rows("backendAddressPools")
+        rules := props.rows("loadBalancingRules")
+        natRules := props.rows("inboundNatRules")
+        frontendIp := frontends.length > 0 ? propsOf(frontends[0]).text("privateIPAddress") : ""
+        var pipNames: string[] = []
+        var subRefs: string[] = []
+        for fe in frontends {
+            feProps := propsOf(fe)
+            pipNames.push(extractName(refId(feProps, "publicIPAddress")))
+            subRefs.push(subnetRef(refId(feProps, "subnet")))
+        }
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-load-balancer", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-load-balancer",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location: lb.text("location"),
+                sku: sku.kind() == "object" ? sku.text("name") : "",
+                provisioningState: props.text("provisioningState"),
+                frontendIpCount: frontends.length,
+                backendPoolCount: backendPools.length,
+                ruleCount: rules.length,
+                inboundNatRuleCount: natRules.length,
+                totalRuleCount: rules.length + natRules.length,
+                publicIpNames: joinRefs(pipNames),
+                subnetRefs: joinRefs(subRefs)
+            },
+            resolvedOutputs: Json { frontendIp },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listNSGs(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Network/networkSecurityGroups?api-version=2023-09-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for nsg in listRes.rows("items") {
+        name := nsg.text("name")
+        azureId := nsg.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(nsg)
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-nsg", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-nsg",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location: nsg.text("location"),
+                provisioningState: props.text("provisioningState"),
+                securityRuleCount: props.rows("securityRules").length,
+                subnetCount: props.rows("subnets").length,
+                nicCount: props.rows("networkInterfaces").length
+            },
+            resolvedOutputs: Json { resourceId: azureId },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listPublicIPs(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Network/publicIPAddresses?api-version=2023-09-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for pip in listRes.rows("items") {
+        name := pip.text("name")
+        azureId := pip.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(pip)
+        sku := pip.get("sku")
+        dnsSettings := props.get("dnsSettings")
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-public-ip", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-public-ip",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location: pip.text("location"),
+                sku: sku.kind() == "object" ? sku.text("name") : "",
+                allocationMethod: props.text("publicIPAllocationMethod"),
+                provisioningState: props.text("provisioningState"),
+                ipVersion: props.text("publicIPAddressVersion")
+            },
+            resolvedOutputs: Json {
+                ipAddress: props.text("ipAddress"),
+                fqdn: dnsSettings.kind() == "object" ? dnsSettings.text("fqdn") : ""
+            },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listAppGateways(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Network/applicationGateways?api-version=2023-09-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for gw in listRes.rows("items") {
+        name := gw.text("name")
+        azureId := gw.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(gw)
+        sku := props.get("sku")
+        frontends := props.rows("frontendIPConfigurations")
+        gwIps := props.rows("gatewayIPConfigurations")
+        sslCerts := props.rows("sslCertificates")
+        frontendIp := frontends.length > 0 ? propsOf(frontends[0]).text("privateIPAddress") : ""
+
+        sslPolicy := props.get("sslPolicy")
+        var sslPolicyName = ""
+        if sslPolicy.kind() == "object" && sslPolicy.text("policyName") != "" {
+            sslPolicyName = sslPolicy.text("policyName")
+        } else if sslPolicy.kind() == "object" && sslPolicy.text("policyType") != "" && sslPolicy.text("policyType") != "Predefined" {
+            sslPolicyName = sslPolicy.text("policyType")
+        } else if props.text("defaultPredefinedSslPolicy") != "" {
+            sslPolicyName = props.text("defaultPredefinedSslPolicy")
+        }
+
+        var pipNames: string[] = []
+        var subRefs: string[] = []
+        for cfg in gwIps {
+            subRefs.push(subnetRef(refId(propsOf(cfg), "subnet")))
+        }
+        for fe in frontends {
+            feProps := propsOf(fe)
+            pipNames.push(extractName(refId(feProps, "publicIPAddress")))
+            subRefs.push(subnetRef(refId(feProps, "subnet")))
+        }
+        var kvNames: string[] = []
+        for cert in sslCerts {
+            kvNames.push(extractVaultName(propsOf(cert).text("keyVaultSecretId")))
+        }
+
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-app-gateway", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-app-gateway",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location: gw.text("location"),
+                sku: sku.kind() == "object" ? sku.text("name") : "",
+                tier: sku.kind() == "object" ? sku.text("tier") : "",
+                capacity: sku.kind() == "object" ? sku.num("capacity") : 0,
+                provisioningState: props.text("provisioningState"),
+                operationalState: props.text("operationalState"),
+                backendPoolCount: props.rows("backendAddressPools").length,
+                httpListenerCount: props.rows("httpListeners").length,
+                publicIpNames: joinRefs(pipNames),
+                subnetRefs: joinRefs(subRefs),
+                keyVaults: joinRefs(kvNames),
+                sslPolicy: sslPolicyName
+            },
+            resolvedOutputs: Json { frontendIp },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}
+
+export func listFirewalls(armGetFn: (url: string) => Json, subscriptionId: string, accountId: string) Json {
+    listRes := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Network/azureFirewalls?api-version=2023-09-01"
+    )
+    if !listRes.flag("ok") { return listRes }
+    nowStr := nowIsoStr()
+    var results: Json[] = []
+    for fw in listRes.rows("items") {
+        name := fw.text("name")
+        azureId := fw.text("id")
+        rg := extractResourceGroup(azureId)
+        props := propsOf(fw)
+        sku := props.get("sku")
+        ipConfigs := props.rows("ipConfigurations")
+        privateIp := ipConfigs.length > 0 ? propsOf(ipConfigs[0]).text("privateIPAddress") : ""
+        results.push(Json {
+            id: makeResourceId(accountId, "azure-firewall", rg + "/" + name),
+            pluginId: "azure",
+            resourceTypeId: "azure-firewall",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                resourceGroup: rg,
+                location: fw.text("location"),
+                sku: sku.kind() == "object" ? sku.text("name") : "",
+                tier: sku.kind() == "object" ? sku.text("tier") : "",
+                provisioningState: props.text("provisioningState"),
+                threatIntelMode: props.text("threatIntelMode")
+            },
+            resolvedOutputs: Json { privateIp },
+            secretStates: [],
+            externalId: rg + "/" + name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: results }
+}

@@ -1,0 +1,352 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { join, split, trim } from "std/str"
+import { isoFromMillis, now } from "std/time"
+import { randomBytesHex } from "std/crypto"
+import { findMatches, testPattern } from "std/regex"
+import { compareText, dict, includes, sorted } from "std/collections"
+import { doGet, doGetAll, doPost, idSegment, pickerOpts, tailExternalId } from "./api"
+import { regionDisplay } from "./constants"
+import { buildProjectField, kafkaAclFields } from "./create_shared"
+
+export func estimateDoDatabaseMonthlyPrice(slug: string, memoryGb: number) number {
+    if memoryGb <= 0 { return 0 }
+    if testPattern("^db-r-", "i", slug) { return memoryGb * 30.45 }
+    if testPattern("^db-b-", "i", slug) { return memoryGb * 8 }
+    if testPattern("^db-s-", "i", slug) { return memoryGb * 15.2 }
+    return 0
+}
+
+func engineAliases(engine: string) string[] {
+    if engine == "valkey" || engine == "redis" { return ["valkey", "redis"] }
+    return [engine]
+}
+
+func fallbackEngineRegions(engine: string) string[] {
+    if engine == "kafka" || engine == "opensearch" {
+        return ["ams3", "fra1", "lon1", "nyc3", "sfo3", "sgp1", "syd1", "tor1"]
+    }
+    return ["ams3", "blr1", "fra1", "lon1", "nyc3", "sfo3", "sgp1", "syd1", "tor1"]
+}
+
+func parseFirstInt(pattern: string, text: string) number {
+    matches := findMatches(pattern, "i", text).list()
+    if matches.length == 0 || matches[0].list().length < 2 { return 0 }
+    parsed := readJson(matches[0].list()[1].asText())
+    return parsed.kind() == "number" ? parsed.asNum() : 0
+}
+
+export func databaseGetCreateConfig(cfg: Json, http: HttpHostServices, typeId: string, parentResourceId: string) Json {
+    if typeId == "managed-database" {
+        regRes := doGetAll(cfg, http, "/regions", "regions", pickerOpts())
+        if !regRes.flag("ok") { return regRes }
+        optRes := doGet(cfg, http, "/databases/options", Json {})
+        if !optRes.flag("ok") { return optRes }
+        projectField := buildProjectField(cfg, http, parentResourceId)
+
+        nonDbaas := ["nyc1", "nyc2", "ams2", "sfo1", "sfo2", "sgp2"]
+        optionsObj := optRes.get("body").get("options")
+
+        engineRegions := dict<string[]>()
+        if optionsObj.kind() == "object" {
+            for engine in optionsObj.keys() {
+                info := optionsObj.get(engine)
+                labels := engineAliases(engine)
+                for slugVal in info.rows("regions") {
+                    slug := slugVal.asText()
+                    if slug == "" || includes(nonDbaas, slug) { continue }
+                    cur := engineRegions.getOr(slug, [])
+                    for lbl in labels {
+                        if !includes(cur, lbl) { cur.push(lbl) }
+                    }
+                    engineRegions.put(slug, cur)
+                }
+            }
+        }
+
+        for engine in ["pg", "mysql", "redis", "valkey", "mongodb", "kafka", "opensearch"] {
+            labels := engineAliases(engine)
+            var haveLive = false
+            for rk in engineRegions.keys() {
+                arr := engineRegions.getOr(rk, [])
+                for lbl in labels {
+                    if includes(arr, lbl) { haveLive = true }
+                }
+            }
+            if haveLive { continue }
+            for slug in fallbackEngineRegions(engine) {
+                if includes(nonDbaas, slug) { continue }
+                cur := engineRegions.getOr(slug, [])
+                for lbl in labels {
+                    if !includes(cur, lbl) { cur.push(lbl) }
+                }
+                engineRegions.put(slug, cur)
+            }
+        }
+
+        hasCapable := engineRegions.keys().length > 0
+        var regions: Json[] = []
+        for r in regRes.rows("items") {
+            slug := r.text("slug")
+            if !r.flag("available") || includes(nonDbaas, slug) { continue }
+            if hasCapable && !engineRegions.has(slug) { continue }
+            info := regionDisplay(slug)
+            var opt = Json { id: slug, label: r.text("name") }
+            if info.present() {
+                opt = opt.set("location", jsonValue(info.text("location")))
+                opt = opt.set("flag", jsonValue(info.text("flag")))
+            }
+            if engineRegions.has(slug) {
+                avail := sorted(engineRegions.getOr(slug, []), (a: string, b: string) => compareText(a, b))
+                opt = opt.set("availableFor", jsonValue(avail))
+            }
+            regions.push(opt)
+        }
+
+        sizeEngines := dict<string[]>()
+        if optionsObj.kind() == "object" {
+            for engine in optionsObj.keys() {
+                info := optionsObj.get(engine)
+                labels := engineAliases(engine)
+                for layout in info.rows("layouts") {
+                    for slugVal in layout.rows("sizes") {
+                        slug := slugVal.asText()
+                        if slug == "" { continue }
+                        cur := sizeEngines.getOr(slug, [])
+                        for lbl in labels {
+                            if !includes(cur, lbl) { cur.push(lbl) }
+                        }
+                        sizeEngines.put(slug, cur)
+                    }
+                }
+            }
+        }
+
+        var parsedSizes: Json[] = []
+        for slug in sizeEngines.keys() {
+            vcpus := parseFirstInt("(\\d+)\\s*v?cpu", slug)
+            memoryGb := parseFirstInt("(\\d+)gb", slug)
+            if vcpus <= 0 || memoryGb <= 0 { continue }
+            price := estimateDoDatabaseMonthlyPrice(slug, memoryGb)
+            parts := split(slug, "-")
+            cat := parts.length >= 2 ? parts[0] + "-" + parts[1] : "Database"
+            avail := sorted(sizeEngines.getOr(slug, []), (a: string, b: string) => compareText(a, b))
+            var item = Json {
+                id: slug,
+                label: slug,
+                vcpus,
+                memoryMb: memoryGb * 1024,
+                diskGb: 0,
+                category: cat,
+                availableFor: avail
+            }
+            if price > 0 { item = item.set("priceMonthly", jsonValue(price)) }
+            parsedSizes.push(item)
+        }
+        dbSizes := sorted(parsedSizes, (a: Json, b: Json) => {
+            if a.num("vcpus") != b.num("vcpus") { return a.num("vcpus") - b.num("vcpus") }
+            if a.num("memoryMb") != b.num("memoryMb") { return a.num("memoryMb") - b.num("memoryMb") }
+            return compareText(a.text("id"), b.text("id"))
+        })
+
+        var fields: Json[] = [
+            Json { key: "name", label: "Name", kind: "text", required: true }
+        ]
+        for pf in projectField { fields.push(pf) }
+        fields.push(Json {
+            key: "engine",
+            label: "Engine",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "pg", label: "PostgreSQL" },
+                Json { id: "mysql", label: "MySQL" },
+                Json { id: "valkey", label: "Valkey (Redis-compatible caching)" },
+                Json { id: "mongodb", label: "MongoDB" },
+                Json { id: "kafka", label: "Kafka" },
+                Json { id: "opensearch", label: "OpenSearch" }
+            ],
+            defaultValue: "pg"
+        })
+
+        var regField = Json {
+            key: "region",
+            label: "Region",
+            kind: "region-picker",
+            required: true,
+            regions,
+            filterByFieldKey: "engine"
+        }
+        if regions.length > 0 { regField = regField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+        fields.push(regField)
+
+        var szField = Json {
+            key: "size",
+            label: "Node Size",
+            kind: "size-picker",
+            required: true,
+            sizes: dbSizes,
+            filterByFieldKey: "engine"
+        }
+        if dbSizes.length > 0 { szField = szField.set("defaultValue", jsonValue(dbSizes[0].text("id"))) }
+        fields.push(szField)
+
+        fields.push(Json {
+            key: "nodeCount",
+            label: "Node Count",
+            kind: "number",
+            required: true,
+            defaultValue: "1",
+            minValue: 1,
+            maxValue: 5,
+            stepValue: 1
+        })
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    if typeId == "db-user" {
+        var kafkaFields: Json[] = []
+        if parentResourceId != "" {
+            clusterId := tailExternalId(parentResourceId)
+            seg := idSegment(clusterId)
+            if seg.flag("ok") {
+                cRes := doGet(cfg, http, "/databases/" + seg.text("value"), Json {})
+                if cRes.flag("ok") && cRes.get("body").get("database").text("engine") == "kafka" {
+                    kafkaFields = kafkaAclFields()
+                }
+            }
+        }
+        var fields: Json[] = [
+            Json {
+                key: "name",
+                label: "Username",
+                kind: "text",
+                required: true,
+                description: "Letters, digits, and `_-` only. Must be unique within the cluster. DO will auto-generate the password and we'll persist it locally so the cluster's connection string can use it.",
+                placeholder: "infrawrench",
+                defaultValue: "infrawrench-" + randomBytesHex(3)
+            }
+        ]
+        for kf in kafkaFields { fields.push(kf) }
+        return Json { ok: true, handled: true, config: Json { fields } }
+    }
+
+    return Json { ok: true, handled: false }
+}
+
+export func databaseCreateResource(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string,
+    parentExternalId: string,
+    effectiveParentId: string,
+    assignToProjectIfNeeded: (urn: string) => void
+) Json {
+    if typeId == "managed-database" {
+        ncParsed := fields.text("nodeCount") != "" ? readJson(trim(fields.text("nodeCount"))) : jsonValue(1)
+        numNodes := ncParsed.kind() == "number" && ncParsed.asNum() > 0 ? ncParsed.asNum() : 1
+        postRes := doPost(cfg, http, "/databases", Json {}, Json {
+            name: fields.text("name"),
+            engine: fields.text("engine"),
+            region: fields.text("region"),
+            size: fields.text("size"),
+            num_nodes: numNodes
+        })
+        if !postRes.flag("ok") { return postRes }
+        db := postRes.get("body").get("database")
+        dbId := db.text("id")
+        assignToProjectIfNeeded("do:dbaas:" + dbId)
+        nowStr := isoFromMillis(now())
+        createdAt := db.text("created_at") != "" ? db.text("created_at") : nowStr
+        var inst = Json {
+            id: accountId + ":managed-database:" + dbId,
+            pluginId: "digitalocean",
+            resourceTypeId: "managed-database",
+            accountId,
+            displayName: db.text("name"),
+            fields: Json {
+                name: db.text("name"),
+                engine: db.text("engine"),
+                version: db.text("version"),
+                region: db.text("region"),
+                size: db.text("size"),
+                nodeCount: db.get("num_nodes").kind() == "number" ? db.num("num_nodes") : 1
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: dbId,
+            createdAt,
+            updatedAt: createdAt
+        }
+        if effectiveParentId != "" { inst = inst.set("parentResourceId", jsonValue(effectiveParentId)) }
+        return Json { ok: true, handled: true, item: inst }
+    }
+
+    if typeId == "db-user" {
+        if parentResourceId == "" {
+            return Json { ok: false, error: "db-user must be created from a managed-database's detail page" }
+        }
+        clusterId := parentExternalId
+        if clusterId == "" {
+            return Json { ok: false, error: "Could not parse cluster id from parentResourceId" }
+        }
+        username := trim(fields.text("name"))
+        if username == "" { return Json { ok: false, error: "Username is required" } }
+        seg := idSegment(clusterId)
+        if !seg.flag("ok") { return seg }
+        clusterPath := "/databases/" + seg.text("value")
+
+        var body = Json { name: username }
+        cRes := doGet(cfg, http, clusterPath, Json {})
+        if cRes.flag("ok") && cRes.get("body").get("database").text("engine") == "kafka" {
+            topic := trim(fields.text("topic")) != "" ? trim(fields.text("topic")) : "*"
+            permission := trim(fields.text("permission")) != "" ? trim(fields.text("permission")) : "admin"
+            body = body.set("settings", Json { acl: [Json { topic, permission }] })
+        }
+
+        postRes := doPost(cfg, http, clusterPath + "/users", Json {}, body)
+        if !postRes.flag("ok") { return postRes }
+        user := postRes.get("body").get("user")
+        password := user.text("password")
+        if password == "" {
+            return Json {
+                ok: false,
+                error: "DigitalOcean did not return a password for the new user. Confirm the API token has `database:view_credentials` scope and try again."
+            }
+        }
+        name := user.text("name") != "" ? user.text("name") : username
+        nowStr := isoFromMillis(now())
+        return Json {
+            ok: true,
+            handled: true,
+            item: Json {
+                id: accountId + ":db-user:" + clusterId + ":" + name,
+                pluginId: "digitalocean",
+                resourceTypeId: "db-user",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    role: user.text("role"),
+                    databaseId: clusterId
+                },
+                resolvedOutputs: Json {},
+                secretStates: [
+                    Json {
+                        fieldKey: "password",
+                        resolution: Json { kind: "plaintext", value: password }
+                    }
+                ],
+                externalId: name,
+                parentResourceId: accountId + ":managed-database:" + clusterId,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    return Json { ok: true, handled: false }
+}

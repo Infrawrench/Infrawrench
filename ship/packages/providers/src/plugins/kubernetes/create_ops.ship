@@ -1,0 +1,1062 @@
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { split, join, trim, substring } from "std/str"
+import { floor, trunc, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, nowIso } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { sorted, compareText, slice } from "std/collections"
+import { isSystemNamespace } from "./resource_listers"
+import { certManagerApi, k8sFetch } from "./shared"
+
+func toBase36(val: number) string {
+    digits := "0123456789abcdefghijklmnopqrstuvwxyz"
+    var n = floor(val)
+    if n <= 0 { return "0" }
+    var out = ""
+    for n > 0 {
+        rem := n % 36
+        out = substring(digits, rem, rem + 1) + out
+        n = floor(n / 36)
+    }
+    return out
+}
+
+func parseIntOr(raw: string, fallback: number) number {
+    if trim(raw) == "" { return fallback }
+    n := parseNumber(raw)
+    if !finite(n) { return fallback }
+    return trunc(n)
+}
+
+export func certificateKeyOptions() Json[] {
+    return [
+        Json { id: "RSA-2048", label: "RSA 2048", algorithm: "RSA", size: 2048 },
+        Json { id: "RSA-4096", label: "RSA 4096", algorithm: "RSA", size: 4096 },
+        Json { id: "ECDSA-P256", label: "ECDSA P-256", algorithm: "ECDSA", size: 256 },
+        Json { id: "ECDSA-P384", label: "ECDSA P-384", algorithm: "ECDSA", size: 384 },
+        Json { id: "Ed25519", label: "Ed25519", algorithm: "Ed25519" }
+    ]
+}
+
+func namespaceField(parsed: Json, services: HostServices) Json {
+    var options: Json[] = [Json { id: "default", label: "default" }]
+    nsRes := k8sFetch(parsed, services, "/api/v1/namespaces", Json {})
+    if nsRes.flag("ok") {
+        var found: Json[] = []
+        for ns in nsRes.get("data").rows("items") {
+            name := ns.get("metadata").text("name")
+            if name != "" && !isSystemNamespace(name) {
+                found.push(Json { id: name, label: name })
+            }
+        }
+        options = sorted(found, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+    }
+    return Json {
+        key: "namespace",
+        label: "Namespace",
+        kind: "select",
+        required: true,
+        defaultValue: "default",
+        options
+    }
+}
+
+func certificateIssuerOptions(parsed: Json, services: HostServices, namespace: string) Json[] {
+    ciRes := k8sFetch(parsed, services, certManagerApi() + "/clusterissuers", Json {})
+    issPath := namespace != "" ?
+        certManagerApi() + "/namespaces/" + encodeUrlComponent(namespace) + "/issuers" :
+        certManagerApi() + "/issuers"
+    issRes := k8sFetch(parsed, services, issPath, Json {})
+
+    var clusterOpts: Json[] = []
+    if ciRes.flag("ok") {
+        for item in ciRes.get("data").rows("items") {
+            name := item.get("metadata").text("name")
+            if name != "" {
+                clusterOpts.push(Json {
+                    id: "ClusterIssuer:" + name,
+                    label: name + " (ClusterIssuer)"
+                })
+            }
+        }
+    }
+    var nsOpts: Json[] = []
+    if issRes.flag("ok") {
+        for item in issRes.get("data").rows("items") {
+            meta := item.get("metadata")
+            name := meta.text("name")
+            ns := meta.text("namespace") != "" ? meta.text("namespace") : "default"
+            if name != "" {
+                nsOpts.push(Json {
+                    id: "Issuer:" + ns + ":" + name,
+                    label: name + " (Issuer in " + ns + ")"
+                })
+            }
+        }
+    }
+
+    sortedCi := sorted(clusterOpts, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+    sortedNs := sorted(nsOpts, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+    var out: Json[] = []
+    for o in sortedCi { out.push(o) }
+    for o in sortedNs { out.push(o) }
+    return out
+}
+
+export func getCreateConfig(typeId: string, parentResourceId: string, parsed: Json, services: HostServices) Json {
+    parentParts := parentResourceId != "" ? split(parentResourceId, ":") : []
+    parentTypeId := parentParts.length > 1 ? parentParts[1] : ""
+    parentIsNamespace := parentTypeId == "k8s-namespace"
+
+    if typeId == "k8s-pod" {
+        var fields: Json[] = [Json {
+            key: "name",
+            label: "Pod Name",
+            kind: "text",
+            required: true,
+            defaultValue: "scratch-" + toBase36(now()),
+            description: "A unique name for your scratch pod"
+        }]
+        if !parentIsNamespace { fields.push(namespaceField(parsed, services)) }
+        fields.push(Json {
+            key: "image",
+            label: "OS Image",
+            kind: "select",
+            required: true,
+            defaultValue: "ubuntu:24.04",
+            description: "Base OS for your scratch pod",
+            options: [
+                Json { id: "ubuntu:24.04", label: "Ubuntu 24.04 LTS" },
+                Json { id: "ubuntu:22.04", label: "Ubuntu 22.04 LTS" },
+                Json { id: "debian:12", label: "Debian 12 (Bookworm)" },
+                Json { id: "debian:11", label: "Debian 11 (Bullseye)" },
+                Json { id: "alpine:3.20", label: "Alpine 3.20" },
+                Json { id: "fedora:40", label: "Fedora 40" },
+                Json { id: "rockylinux:9", label: "Rocky Linux 9" },
+                Json { id: "amazonlinux:2023", label: "Amazon Linux 2023" },
+                Json { id: "archlinux:latest", label: "Arch Linux (latest)" },
+                Json { id: "custom", label: "Custom image…" }
+            ]
+        })
+        fields.push(Json {
+            key: "customImage",
+            label: "Custom Image",
+            kind: "text",
+            required: true,
+            description: "Full container image reference (e.g. myregistry.io/myimage:tag)",
+            showWhen: Json { fieldKey: "image", fieldValue: "custom" }
+        })
+        fields.push(Json {
+            key: "ttl",
+            label: "Time to Live",
+            kind: "select",
+            required: true,
+            defaultValue: "3600",
+            description: "Pod auto-terminates and is cleaned up after this duration",
+            options: [
+                Json { id: "900", label: "15 minutes" },
+                Json { id: "1800", label: "30 minutes" },
+                Json { id: "3600", label: "1 hour" },
+                Json { id: "7200", label: "2 hours" },
+                Json { id: "14400", label: "4 hours" },
+                Json { id: "28800", label: "8 hours" },
+                Json { id: "86400", label: "24 hours" }
+            ]
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "k8s-configmap" {
+        var fields: Json[] = [Json { key: "name", label: "Name", kind: "text", required: true }]
+        if !parentIsNamespace {
+            fields.push(Json { key: "namespace", label: "Namespace", kind: "text", required: true, defaultValue: "default" })
+        }
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "k8s-namespace" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [Json {
+                    key: "name",
+                    label: "Namespace Name",
+                    kind: "text",
+                    required: true,
+                    description: "Lowercase letters, numbers, and hyphens"
+                }]
+            }
+        }
+    }
+
+    if typeId == "k8s-secret" {
+        var fields: Json[] = [Json { key: "name", label: "Secret Name", kind: "text", required: true }]
+        if !parentIsNamespace { fields.push(namespaceField(parsed, services)) }
+        fields.push(Json {
+            key: "type",
+            label: "Secret Type",
+            kind: "select",
+            required: true,
+            defaultValue: "Opaque",
+            options: [
+                Json { id: "Opaque", label: "Opaque (generic)" },
+                Json { id: "kubernetes.io/dockerconfigjson", label: "Docker Registry" },
+                Json { id: "kubernetes.io/tls", label: "TLS Certificate" },
+                Json { id: "kubernetes.io/basic-auth", label: "Basic Auth" }
+            ]
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "k8s-deployment" {
+        var fields: Json[] = [Json { key: "name", label: "Deployment Name", kind: "text", required: true }]
+        if !parentIsNamespace { fields.push(namespaceField(parsed, services)) }
+        fields.push(Json {
+            key: "image",
+            label: "Container Image",
+            kind: "text",
+            required: true,
+            description: "e.g. nginx:latest or myregistry.io/myapp:v1"
+        })
+        fields.push(Json {
+            key: "replicas",
+            label: "Replicas",
+            kind: "number",
+            required: true,
+            defaultValue: "1",
+            minValue: 1,
+            maxValue: 100,
+            stepValue: 1
+        })
+        fields.push(Json {
+            key: "containerPort",
+            label: "Container Port",
+            kind: "number",
+            required: false,
+            description: "Port the container listens on",
+            defaultValue: "80"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "k8s-service" {
+        var fields: Json[] = [Json { key: "name", label: "Service Name", kind: "text", required: true }]
+        if !parentIsNamespace { fields.push(namespaceField(parsed, services)) }
+        fields.push(Json {
+            key: "type",
+            label: "Service Type",
+            kind: "select",
+            required: true,
+            defaultValue: "ClusterIP",
+            options: [
+                Json { id: "ClusterIP", label: "ClusterIP" },
+                Json { id: "NodePort", label: "NodePort" },
+                Json { id: "LoadBalancer", label: "LoadBalancer" }
+            ]
+        })
+        fields.push(Json {
+            key: "port",
+            label: "Port",
+            kind: "number",
+            required: true,
+            defaultValue: "80",
+            description: "Port the service exposes"
+        })
+        fields.push(Json {
+            key: "targetPort",
+            label: "Target Port",
+            kind: "number",
+            required: true,
+            defaultValue: "80",
+            description: "Port on the target pods"
+        })
+        fields.push(Json {
+            key: "selector",
+            label: "Selector (app label)",
+            kind: "text",
+            required: true,
+            description: "Value of the app label to select pods, e.g. my-app"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "k8s-ingress" {
+        var fields: Json[] = [Json { key: "name", label: "Ingress Name", kind: "text", required: true }]
+        if !parentIsNamespace { fields.push(namespaceField(parsed, services)) }
+        fields.push(Json {
+            key: "ingressClassName",
+            label: "Ingress Class",
+            kind: "text",
+            required: false,
+            description: "e.g. nginx, traefik"
+        })
+        fields.push(Json {
+            key: "host",
+            label: "Host",
+            kind: "text",
+            required: true,
+            description: "e.g. app.example.com"
+        })
+        fields.push(Json {
+            key: "serviceName",
+            label: "Backend Service",
+            kind: "resource-picker",
+            required: true,
+            description: "Name of the Service to route to",
+            associationSources: [
+                Json { pluginId: "kubernetes", resourceTypeId: "k8s-service", outputKey: "serviceName" }
+            ],
+            scopeFromFieldKey: "namespace"
+        })
+        fields.push(Json {
+            key: "servicePort",
+            label: "Service Port",
+            kind: "number",
+            required: true,
+            defaultValue: "80"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "k8s-job" {
+        var fields: Json[] = [Json { key: "name", label: "Job Name", kind: "text", required: true }]
+        if !parentIsNamespace { fields.push(namespaceField(parsed, services)) }
+        fields.push(Json {
+            key: "image",
+            label: "Container Image",
+            kind: "text",
+            required: true,
+            description: "e.g. busybox:latest"
+        })
+        fields.push(Json {
+            key: "command",
+            label: "Command",
+            kind: "text",
+            required: false,
+            description: "e.g. echo hello"
+        })
+        fields.push(Json {
+            key: "completions",
+            label: "Completions",
+            kind: "number",
+            required: false,
+            defaultValue: "1"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "k8s-cronjob" {
+        var fields: Json[] = [Json { key: "name", label: "CronJob Name", kind: "text", required: true }]
+        if !parentIsNamespace { fields.push(namespaceField(parsed, services)) }
+        fields.push(Json {
+            key: "schedule",
+            label: "Schedule",
+            kind: "text",
+            required: true,
+            description: "Cron expression, e.g. */5 * * * *"
+        })
+        fields.push(Json {
+            key: "image",
+            label: "Container Image",
+            kind: "text",
+            required: true,
+            description: "e.g. busybox:latest"
+        })
+        fields.push(Json {
+            key: "command",
+            label: "Command",
+            kind: "text",
+            required: false,
+            description: "e.g. echo hello"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "k8s-statefulset" {
+        var fields: Json[] = [Json { key: "name", label: "StatefulSet Name", kind: "text", required: true }]
+        if !parentIsNamespace { fields.push(namespaceField(parsed, services)) }
+        fields.push(Json {
+            key: "image",
+            label: "Container Image",
+            kind: "text",
+            required: true,
+            description: "e.g. postgres:16"
+        })
+        fields.push(Json {
+            key: "replicas",
+            label: "Replicas",
+            kind: "number",
+            required: true,
+            defaultValue: "1",
+            minValue: 1,
+            maxValue: 100
+        })
+        fields.push(Json {
+            key: "serviceName",
+            label: "Headless Service Name",
+            kind: "resource-picker",
+            required: true,
+            description: "Name of the governing headless Service",
+            associationSources: [
+                Json { pluginId: "kubernetes", resourceTypeId: "k8s-service", outputKey: "serviceName" }
+            ],
+            scopeFromFieldKey: "namespace"
+        })
+        fields.push(Json {
+            key: "containerPort",
+            label: "Container Port",
+            kind: "number",
+            required: false,
+            defaultValue: "80"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "k8s-daemonset" {
+        var fields: Json[] = [Json { key: "name", label: "DaemonSet Name", kind: "text", required: true }]
+        if !parentIsNamespace { fields.push(namespaceField(parsed, services)) }
+        fields.push(Json {
+            key: "image",
+            label: "Container Image",
+            kind: "text",
+            required: true,
+            description: "e.g. fluentd:latest"
+        })
+        fields.push(Json {
+            key: "containerPort",
+            label: "Container Port",
+            kind: "number",
+            required: false
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "k8s-certificate" {
+        parentNamespace := parentIsNamespace ? join(slice(parentParts, 2, parentParts.length), ":") : ""
+        keyOpts := certificateKeyOptions()
+        var keySelectOpts: Json[] = []
+        for k in keyOpts {
+            keySelectOpts.push(Json { id: k.text("id"), label: k.text("label") })
+        }
+        var fields: Json[] = [Json { key: "name", label: "Certificate Name", kind: "text", required: true }]
+        if !parentIsNamespace { fields.push(namespaceField(parsed, services)) }
+        fields.push(Json {
+            key: "issuer",
+            label: "Issuer",
+            kind: "select",
+            required: true,
+            description: "A ClusterIssuer signs for any namespace; an Issuer only for certificates in its own",
+            options: certificateIssuerOptions(parsed, services, parentNamespace)
+        })
+        fields.push(Json {
+            key: "dnsNames",
+            label: "DNS Names",
+            kind: "string-list",
+            required: true,
+            description: "Hostnames the certificate covers, e.g. app.example.com"
+        })
+        fields.push(Json {
+            key: "secretName",
+            label: "Secret Name",
+            kind: "text",
+            required: false,
+            description: "Secret the certificate is written to. Defaults to the certificate name plus -tls"
+        })
+        fields.push(Json {
+            key: "keyAlgorithm",
+            label: "Key Algorithm",
+            kind: "select",
+            required: true,
+            defaultValue: keyOpts[0].text("id"),
+            options: keySelectOpts
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    return Json { ok: false, error: "No create config for type \"" + typeId + "\"" }
+}
+
+func managedLabels() Json {
+    var labels = Json {}
+    labels = labels.set("app.kubernetes.io/managed-by", jsonValue("infrawrench"))
+    return labels
+}
+
+export func createResource(
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string,
+    parsed: Json,
+    services: HostServices
+) Json {
+    nowStr := nowIso()
+    parentParts := parentResourceId != "" ? split(parentResourceId, ":") : []
+    parentTypeId := parentParts.length > 1 ? parentParts[1] : ""
+    parentNamespace := parentTypeId == "k8s-namespace" ? join(slice(parentParts, 2, parentParts.length), ":") : ""
+    namespace := fields.text("namespace") != "" ? fields.text("namespace") : (parentNamespace != "" ? parentNamespace : "default")
+    name := fields.text("name") != "" ? fields.text("name") : "unnamed"
+
+    if typeId == "k8s-pod" {
+        rawImage := fields.text("image") != "" ? fields.text("image") : "ubuntu:24.04"
+        image := rawImage == "custom" ? (fields.text("customImage") != "" ? fields.text("customImage") : "ubuntu:24.04") : rawImage
+        ttlSeconds := parseIntOr(fields.text("ttl"), 3600)
+        expiresAt := isoFromMillis(now() + ttlSeconds * 1000)
+
+        var labels = managedLabels()
+        labels = labels.set("infrawrench.io/ephemeral", jsonValue("true"))
+        var annotations = Json {}
+        annotations = annotations.set("infrawrench.io/ttl-seconds", jsonValue("" + ttlSeconds))
+        annotations = annotations.set("infrawrench.io/expires-at", jsonValue(expiresAt))
+
+        body := Json {
+            apiVersion: "v1",
+            kind: "Pod",
+            metadata: Json { name, namespace, labels, annotations },
+            spec: Json {
+                activeDeadlineSeconds: ttlSeconds,
+                restartPolicy: "Never",
+                containers: [Json {
+                    name: "scratch",
+                    image,
+                    command: ["sleep", "" + ttlSeconds],
+                    stdin: true,
+                    tty: true
+                }]
+            }
+        }
+        res := k8sFetch(parsed, services, "/api/v1/namespaces/" + encodeUrlComponent(namespace) + "/pods", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":k8s-pod:" + namespace + ":" + name,
+                pluginId: "kubernetes",
+                resourceTypeId: "k8s-pod",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    namespace,
+                    image,
+                    status: "Pending",
+                    containerName: "scratch",
+                    ephemeral: "true",
+                    ttlSeconds,
+                    expiresAt
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                parentResourceId: accountId + ":k8s-namespace:" + namespace,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "k8s-configmap" {
+        body := Json {
+            apiVersion: "v1",
+            kind: "ConfigMap",
+            metadata: Json { name, namespace, labels: managedLabels() },
+            data: Json {}
+        }
+        res := k8sFetch(parsed, services, "/api/v1/namespaces/" + encodeUrlComponent(namespace) + "/configmaps", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":k8s-configmap:" + namespace + ":" + name,
+                pluginId: "kubernetes",
+                resourceTypeId: "k8s-configmap",
+                accountId,
+                displayName: name,
+                fields: Json { name, namespace, dataCount: 0, keys: "" },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                parentResourceId: accountId + ":k8s-namespace:" + namespace,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "k8s-namespace" {
+        body := Json {
+            apiVersion: "v1",
+            kind: "Namespace",
+            metadata: Json { name, labels: managedLabels() }
+        }
+        res := k8sFetch(parsed, services, "/api/v1/namespaces", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":k8s-namespace:" + name,
+                pluginId: "kubernetes",
+                resourceTypeId: "k8s-namespace",
+                accountId,
+                displayName: name,
+                fields: Json { name },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                parentResourceId: accountId + ":k8s-cluster:cluster",
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "k8s-secret" {
+        secretType := fields.text("type") != "" ? fields.text("type") : "Opaque"
+        body := Json {
+            apiVersion: "v1",
+            kind: "Secret",
+            metadata: Json { name, namespace, labels: managedLabels() },
+            type: secretType,
+            data: Json {}
+        }
+        res := k8sFetch(parsed, services, "/api/v1/namespaces/" + encodeUrlComponent(namespace) + "/secrets", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":k8s-secret:" + namespace + ":" + name,
+                pluginId: "kubernetes",
+                resourceTypeId: "k8s-secret",
+                accountId,
+                displayName: name,
+                fields: Json { name, namespace, type: secretType, keys: "", dataCount: 0 },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                parentResourceId: accountId + ":k8s-namespace:" + namespace,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "k8s-deployment" {
+        image := fields.text("image") != "" ? fields.text("image") : "nginx:latest"
+        replicas := parseIntOr(fields.text("replicas"), 1)
+        containerPort := parseIntOr(fields.text("containerPort"), 80)
+        labels := managedLabels().set("app", jsonValue(name))
+        body := Json {
+            apiVersion: "apps/v1",
+            kind: "Deployment",
+            metadata: Json { name, namespace, labels },
+            spec: Json {
+                replicas,
+                selector: Json { matchLabels: Json { app: name } },
+                template: Json {
+                    metadata: Json { labels: Json { app: name } },
+                    spec: Json {
+                        containers: [Json {
+                            name,
+                            image,
+                            ports: [Json { containerPort }]
+                        }]
+                    }
+                }
+            }
+        }
+        res := k8sFetch(parsed, services, "/apis/apps/v1/namespaces/" + encodeUrlComponent(namespace) + "/deployments", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":k8s-deployment:" + namespace + ":" + name,
+                pluginId: "kubernetes",
+                resourceTypeId: "k8s-deployment",
+                accountId,
+                displayName: name,
+                fields: Json { name, namespace, replicas },
+                resolvedOutputs: Json { readyReplicas: "0", image },
+                secretStates: [],
+                parentResourceId: accountId + ":k8s-namespace:" + namespace,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "k8s-service" {
+        svcType := fields.text("type") != "" ? fields.text("type") : "ClusterIP"
+        port := parseIntOr(fields.text("port"), 80)
+        targetPort := parseIntOr(fields.text("targetPort"), 80)
+        selector := fields.text("selector") != "" ? fields.text("selector") : name
+        body := Json {
+            apiVersion: "v1",
+            kind: "Service",
+            metadata: Json { name, namespace, labels: managedLabels() },
+            spec: Json {
+                type: svcType,
+                selector: Json { app: selector },
+                ports: [Json { port, targetPort, protocol: "TCP" }]
+            }
+        }
+        res := k8sFetch(parsed, services, "/api/v1/namespaces/" + encodeUrlComponent(namespace) + "/services", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":k8s-service:" + namespace + ":" + name,
+                pluginId: "kubernetes",
+                resourceTypeId: "k8s-service",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    namespace,
+                    type: svcType,
+                    clusterIP: "",
+                    ports: "" + port + "→" + targetPort + "/TCP"
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                parentResourceId: accountId + ":k8s-namespace:" + namespace,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "k8s-ingress" {
+        host := fields.text("host") != "" ? fields.text("host") : "localhost"
+        serviceName := fields.text("serviceName")
+        servicePort := parseIntOr(fields.text("servicePort"), 80)
+        var spec = Json {
+            rules: [Json {
+                host,
+                http: Json {
+                    paths: [Json {
+                        path: "/",
+                        pathType: "Prefix",
+                        backend: Json {
+                            service: Json { name: serviceName, port: Json { number: servicePort } }
+                        }
+                    }]
+                }
+            }]
+        }
+        if fields.text("ingressClassName") != "" {
+            spec = spec.set("ingressClassName", jsonValue(fields.text("ingressClassName")))
+        }
+        body := Json {
+            apiVersion: "networking.k8s.io/v1",
+            kind: "Ingress",
+            metadata: Json { name, namespace, labels: managedLabels() },
+            spec
+        }
+        res := k8sFetch(parsed, services, "/apis/networking.k8s.io/v1/namespaces/" + encodeUrlComponent(namespace) + "/ingresses", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":k8s-ingress:" + namespace + ":" + name,
+                pluginId: "kubernetes",
+                resourceTypeId: "k8s-ingress",
+                accountId,
+                displayName: name,
+                fields: Json {
+                    name,
+                    namespace,
+                    ingressClassName: fields.text("ingressClassName"),
+                    hosts: host,
+                    address: ""
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                parentResourceId: accountId + ":k8s-namespace:" + namespace,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "k8s-job" {
+        image := fields.text("image") != "" ? fields.text("image") : "busybox:latest"
+        completions := parseIntOr(fields.text("completions"), 1)
+        var container = Json { name: "job", image }
+        if fields.text("command") != "" {
+            container = container.set("command", jsonValue(["/bin/sh", "-c", fields.text("command")]))
+        }
+        body := Json {
+            apiVersion: "batch/v1",
+            kind: "Job",
+            metadata: Json { name, namespace, labels: managedLabels() },
+            spec: Json {
+                completions,
+                template: Json {
+                    spec: Json {
+                        restartPolicy: "Never",
+                        containers: [container]
+                    }
+                }
+            }
+        }
+        res := k8sFetch(parsed, services, "/apis/batch/v1/namespaces/" + encodeUrlComponent(namespace) + "/jobs", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":k8s-job:" + namespace + ":" + name,
+                pluginId: "kubernetes",
+                resourceTypeId: "k8s-job",
+                accountId,
+                displayName: name,
+                fields: Json { name, namespace, completions: "" + completions, status: "Active", image },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                parentResourceId: accountId + ":k8s-namespace:" + namespace,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "k8s-cronjob" {
+        image := fields.text("image") != "" ? fields.text("image") : "busybox:latest"
+        schedule := fields.text("schedule") != "" ? fields.text("schedule") : "*/5 * * * *"
+        var container = Json { name: "cronjob", image }
+        if fields.text("command") != "" {
+            container = container.set("command", jsonValue(["/bin/sh", "-c", fields.text("command")]))
+        }
+        body := Json {
+            apiVersion: "batch/v1",
+            kind: "CronJob",
+            metadata: Json { name, namespace, labels: managedLabels() },
+            spec: Json {
+                schedule,
+                jobTemplate: Json {
+                    spec: Json {
+                        template: Json {
+                            spec: Json {
+                                restartPolicy: "Never",
+                                containers: [container]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        res := k8sFetch(parsed, services, "/apis/batch/v1/namespaces/" + encodeUrlComponent(namespace) + "/cronjobs", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":k8s-cronjob:" + namespace + ":" + name,
+                pluginId: "kubernetes",
+                resourceTypeId: "k8s-cronjob",
+                accountId,
+                displayName: name,
+                fields: Json { name, namespace, schedule, suspended: "false", lastSchedule: "" },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                parentResourceId: accountId + ":k8s-namespace:" + namespace,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "k8s-statefulset" {
+        image := fields.text("image") != "" ? fields.text("image") : "nginx:latest"
+        replicas := parseIntOr(fields.text("replicas"), 1)
+        serviceName := fields.text("serviceName") != "" ? fields.text("serviceName") : name
+        containerPort := parseIntOr(fields.text("containerPort"), 80)
+        labels := managedLabels().set("app", jsonValue(name))
+        body := Json {
+            apiVersion: "apps/v1",
+            kind: "StatefulSet",
+            metadata: Json { name, namespace, labels },
+            spec: Json {
+                serviceName,
+                replicas,
+                selector: Json { matchLabels: Json { app: name } },
+                template: Json {
+                    metadata: Json { labels: Json { app: name } },
+                    spec: Json {
+                        containers: [Json { name, image, ports: [Json { containerPort }] }]
+                    }
+                }
+            }
+        }
+        res := k8sFetch(parsed, services, "/apis/apps/v1/namespaces/" + encodeUrlComponent(namespace) + "/statefulsets", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":k8s-statefulset:" + namespace + ":" + name,
+                pluginId: "kubernetes",
+                resourceTypeId: "k8s-statefulset",
+                accountId,
+                displayName: name,
+                fields: Json { name, namespace, replicas, readyReplicas: 0, image },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                parentResourceId: accountId + ":k8s-namespace:" + namespace,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "k8s-daemonset" {
+        image := fields.text("image") != "" ? fields.text("image") : "fluentd:latest"
+        var container = Json { name, image }
+        if fields.text("containerPort") != "" {
+            container = container.set("ports", jsonValue([Json { containerPort: parseIntOr(fields.text("containerPort"), 80) }]))
+        }
+        labels := managedLabels().set("app", jsonValue(name))
+        body := Json {
+            apiVersion: "apps/v1",
+            kind: "DaemonSet",
+            metadata: Json { name, namespace, labels },
+            spec: Json {
+                selector: Json { matchLabels: Json { app: name } },
+                template: Json {
+                    metadata: Json { labels: Json { app: name } },
+                    spec: Json { containers: [container] }
+                }
+            }
+        }
+        res := k8sFetch(parsed, services, "/apis/apps/v1/namespaces/" + encodeUrlComponent(namespace) + "/daemonsets", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return res }
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":k8s-daemonset:" + namespace + ":" + name,
+                pluginId: "kubernetes",
+                resourceTypeId: "k8s-daemonset",
+                accountId,
+                displayName: name,
+                fields: Json { name, namespace, desiredNumberScheduled: 0, numberReady: 0, image },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                parentResourceId: accountId + ":k8s-namespace:" + namespace,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    if typeId == "k8s-certificate" {
+        issuerParts := split(fields.text("issuer"), ":")
+        issuerKind := issuerParts.length > 0 ? issuerParts[0] : ""
+        issuerRest := slice(issuerParts, 1, issuerParts.length)
+        issuerName := issuerRest.length > 0 ? issuerRest[issuerRest.length - 1] : ""
+        if (issuerKind != "ClusterIssuer" && issuerKind != "Issuer") || issuerName == "" {
+            return Json { ok: false, error: "Pick the issuer that signs this certificate" }
+        }
+        if issuerKind == "Issuer" && issuerRest.length > 1 && issuerRest[0] != namespace {
+            return Json {
+                ok: false,
+                error: "Issuer " + issuerName + " is in namespace " + issuerRest[0] +
+                    " and can only sign certificates there. Pick a ClusterIssuer or an Issuer in " + namespace
+            }
+        }
+        var dnsNames: string[] = []
+        for entry in split(fields.text("dnsNames"), ",") {
+            e := trim(entry)
+            if e != "" { dnsNames.push(e) }
+        }
+        if dnsNames.length == 0 {
+            return Json { ok: false, error: "Add at least one DNS name" }
+        }
+        secretName := fields.text("secretName") != "" ? fields.text("secretName") : name + "-tls"
+        keyOpts := certificateKeyOptions()
+        var chosenKey = keyOpts[0]
+        wantedKeyId := fields.text("keyAlgorithm")
+        for opt in keyOpts {
+            if opt.text("id") == wantedKeyId {
+                chosenKey = opt
+                break
+            }
+        }
+        var privKey = Json { algorithm: chosenKey.text("algorithm") }
+        if chosenKey.get("size").kind() == "number" {
+            privKey = privKey.set("size", chosenKey.get("size"))
+        }
+        body := Json {
+            apiVersion: "cert-manager.io/v1",
+            kind: "Certificate",
+            metadata: Json { name, namespace, labels: managedLabels() },
+            spec: Json {
+                secretName,
+                dnsNames,
+                issuerRef: Json { name: issuerName, kind: issuerKind, group: "cert-manager.io" },
+                privateKey: privKey
+            }
+        }
+        res := k8sFetch(parsed, services, certManagerApi() + "/namespaces/" + encodeUrlComponent(namespace) + "/certificates", Json {
+            method: "POST",
+            body: body.encode()
+        })
+        if !res.flag("ok") { return res }
+        var outFields = Json {
+            name,
+            namespace,
+            ready: "Unknown",
+            dnsNames: join(dnsNames, ", "),
+            issuer: issuerKind + "/" + issuerName,
+            secret: namespace + "/" + secretName,
+            keyAlgorithm: chosenKey.text("id"),
+            privateKeyAlgorithm: chosenKey.text("algorithm")
+        }
+        if chosenKey.get("size").kind() == "number" {
+            outFields = outFields.set("privateKeySize", chosenKey.get("size"))
+        }
+        return Json {
+            ok: true,
+            resource: Json {
+                id: accountId + ":k8s-certificate:" + namespace + ":" + name,
+                pluginId: "kubernetes",
+                resourceTypeId: "k8s-certificate",
+                accountId,
+                displayName: name,
+                fields: outFields,
+                resolvedOutputs: Json {},
+                secretStates: [],
+                parentResourceId: accountId + ":k8s-namespace:" + namespace,
+                createdAt: nowStr,
+                updatedAt: nowStr
+            }
+        }
+    }
+
+    return Json { ok: false, error: "Kubernetes plugin: createResource not supported for type \"" + typeId + "\"" }
+}

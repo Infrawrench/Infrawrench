@@ -1,0 +1,167 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { toUpper, len } from "std/str"
+import { floor, finite, trunc } from "std/math"
+import { dict, includes } from "std/collections"
+import { hetznerGetAll } from "./api"
+import { bytesPerTb, parseDecimal } from "./pricing"
+
+export func hetznerPriceCatalogService() string {
+    return "cloud-servers"
+}
+
+func liveLocations(st: Json) Json {
+    locs := st.rows("locations")
+    if locs.length > 0 {
+        var allowed: string[] = []
+        for l in locs {
+            if !l.get("deprecation").present() {
+                n := l.text("name")
+                if n != "" { allowed.push(n) }
+            }
+        }
+        return Json { constrained: true, names: allowed }
+    }
+    if st.get("deprecation").present() || st.flag("deprecated") {
+        return Json { constrained: true, names: [] }
+    }
+    return Json { constrained: false, names: [] }
+}
+
+func architectureLabel(arch: string) string {
+    if arch == "x86" { return "x86_64" }
+    if arch == "arm" { return "arm64" }
+    return ""
+}
+
+func seriesLabel(st: Json) string {
+    cat := st.text("category")
+    if cat != "" { return cat }
+    cpu := st.text("cpu_type")
+    if cpu == "shared" { return "Shared vCPU" }
+    if cpu == "dedicated" { return "Dedicated vCPU" }
+    return ""
+}
+
+func trafficLabel(priced: Json[]) string {
+    if priced.length == 0 { return "" }
+    first := priced[0].get("included_traffic")
+    if first.kind() != "number" || first.asNum() <= 0 { return "" }
+    bytes := trunc(first.asNum())
+    for p in priced {
+        cur := p.get("included_traffic")
+        if cur.kind() != "number" || trunc(cur.asNum()) != bytes {
+            return ""
+        }
+    }
+    tb := floor(bytes / bytesPerTb())
+    return tb > 0 ? "" + tb + " TB included traffic" : ""
+}
+
+export func hetznerServerTypeToProduct(st: Json, currency: string) Json {
+    live := liveLocations(st)
+    constrained := live.flag("constrained")
+    var liveNames: string[] = []
+    for n in live.rows("names") { liveNames.push(n.asText()) }
+
+    var priced: Json[] = []
+    for p in st.rows("prices") {
+        loc := p.text("location")
+        pm := p.get("price_monthly")
+        if loc == "" || pm.kind() != "object" || !pm.get("net").present() { continue }
+        if constrained && !includes(liveNames, loc) { continue }
+        priced.push(p)
+    }
+
+    var prices: Json[] = []
+    stName := st.text("name")
+    for p in priced {
+        loc := p.text("location")
+        dec := parseDecimal(p.get("price_monthly").get("net"), stName + " " + loc + " monthly")
+        if !dec.flag("ok") { continue }
+        prices.push(Json {
+            region: loc,
+            rateType: "on-demand",
+            unit: "month",
+            amount: dec.num("value"),
+            currency
+        })
+    }
+    if prices.length == 0 { return jsonValue(null) }
+
+    var specs = Json {
+        vcpus: st.num("cores"),
+        memoryGb: st.num("memory"),
+        storageGb: st.num("disk")
+    }
+    if st.text("storage_type") != "" { specs = specs.set("storageType", jsonValue(st.text("storage_type"))) }
+    arch := architectureLabel(st.text("architecture"))
+    if arch != "" { specs = specs.set("architecture", jsonValue(arch)) }
+    net := trafficLabel(priced)
+    if net != "" { specs = specs.set("network", jsonValue(net)) }
+
+    var prod = Json {
+        sku: stName,
+        name: toUpper(stName),
+        serviceId: hetznerPriceCatalogService(),
+        family: "compute",
+        specs,
+        prices,
+        estimate: Json {
+            resourceTypeId: "server",
+            fields: Json { serverType: stName, location: "{region}" }
+        }
+    }
+    series := seriesLabel(st)
+    if series != "" { prod = prod.set("series", jsonValue(series)) }
+    return prod
+}
+
+func normalizePriceCatalogProducts(products: Json[]) Json[] {
+    var out: Json[] = []
+    seen := dict<bool>()
+    for product in products {
+        if product.kind() != "object" { continue }
+        sku := product.text("sku")
+        if sku == "" || seen.has(sku) { continue }
+        var validPrices: Json[] = []
+        for p in product.rows("prices") {
+            amtVal := p.get("amount")
+            curr := p.text("currency")
+            reg := p.text("region")
+            if amtVal.kind() == "number" && finite(amtVal.asNum()) && amtVal.asNum() >= 0 && len(curr) == 3 && reg != "" {
+                validPrices.push(p)
+            }
+        }
+        if validPrices.length == 0 { continue }
+        seen.put(sku, true)
+        out.push(product.set("prices", jsonValue(validPrices)))
+    }
+    return out
+}
+
+export func fetchHetznerPriceCatalog(
+    cloudCfg: Json,
+    http: HttpHostServices,
+    getCurrency: () => Json,
+    request: Json
+) Json {
+    if request.text("serviceId") != hetznerPriceCatalogService() {
+        return Json { ok: true, result: Json { products: [] } }
+    }
+    stRes := hetznerGetAll(cloudCfg, http, "/server_types", "server_types", Json {})
+    if !stRes.flag("ok") { return stRes }
+    currRes := getCurrency()
+    if !currRes.flag("ok") { return currRes }
+    currency := currRes.text("currency")
+
+    var products: Json[] = []
+    for st in stRes.rows("items") {
+        prod := hetznerServerTypeToProduct(st, currency)
+        if prod.present() { products.push(prod) }
+    }
+    return Json {
+        ok: true,
+        result: Json { products: normalizePriceCatalogProducts(products) }
+    }
+}

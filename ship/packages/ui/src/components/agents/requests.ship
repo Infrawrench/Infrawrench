@@ -1,0 +1,166 @@
+import { workspace } from "@infrawrench/ship-agents/project"
+import { trim, join } from "std/str"
+import { unique, map } from "std/collections"
+import { agentSurface } from "./sessionRows"
+import { scopeGroups, groupChoices } from "./directory"
+
+export func prepareSession(input: Json) Json {
+    settings := input.get("settings")
+    surface := agentSurface(settings)
+    projectName := trim(input.text("name"))
+    repo := surface == "terminal" ? trim(input.text("repo")) : ""
+    if !settings.present() || projectName == "" || (surface == "terminal" && repo == "") {
+        return Json { "error": "Enter the project name and repository for this session." }
+    }
+    workspaceName := surface == "terminal" ? workspace(repo) : surface == "nibblets" ? "nibblets" : "projects"
+    request := Json { settings, projectName, repo, workspaceName }
+    if surface != "nibblets" || !input.get("scopes").present() { return request }
+    scopes := unique(map(input.rows("scopes"),(item: Json) => item.asText()))
+    selected := groupChoices(input.rows("groups"))
+    permitted := groupChoices(scopeGroups(scopes))
+    if scopes.length == 0 { return Json { "error": "Choose at least one link permission." } }
+    for scope in scopes {
+        if !selected.has(scope) || !permitted.has(scope) { return Json { "error": "Choose permissions available to this agent." } }
+    }
+    return request.set("nibbletsLink",Json { scopes })
+}
+
+export func rolloutSummary(data: Json) Json {
+    labels := Json {
+        applied: "Applied and restarted", installed: "Applies at the next T3 Code restart",
+        "setting-up": "Starts on it once setup finishes", skipped: "Not applied, the policy does not fit", failed: "Could not apply"
+    }
+    var messages: string[] = []
+    for outcome in labels.keys() {
+        var names: string[] = []
+        for server in data.rows("servers") {
+            if server.text("outcome") != outcome { continue }
+            note := server.text("message")
+            names.push(server.text("projectName") + (note == "" ? "" : " (" + note + ")"))
+        }
+        if names.length > 0 { messages.push(labels.text(outcome) + ": " + join(names,", ") + ".") }
+    }
+    return Json { message: messages.length == 0 ? "Every T3 Code server already has this policy." : join(messages," ") }
+}
+
+[cfg(test)]
+mod tests {
+    import { directory } from "./directory"
+    import { assert, assertEq } from "std/testing"
+
+    func savedSettings() Json {
+        return Json {
+            accountId: "acct-aws",
+            pluginId: "aws",
+            resourceTypeId: "ec2",
+            tool: "codex",
+            fields: Json {
+                location: "London",
+                machine: "t3.medium",
+                diskGb: "40",
+                sshKey: ""
+            },
+            surface: "terminal"
+        }
+    }
+
+    [test]
+    func agent_surfaces_use_own_workspace_and_limit_link_grants_to_caller_scopes() {
+        saved := savedSettings()
+        loaded := directory(Json {
+            settings: saved,
+            accounts: [],
+            sessions: [],
+            services: [],
+            scopes: ["accounts:read", "resources:read", "resources:write", "costs:read"]
+        })
+        groups := loaded.get("groups")
+
+        terminalReq := prepareSession(Json {
+            groups,
+            name: "  Console  ",
+            repo: "https://example.org/alpha.git",
+            settings: saved
+        })
+        assertEq(terminalReq.text("projectName"), "Console")
+        assertEq(terminalReq.text("workspaceName"), "alpha")
+
+        t3Req := prepareSession(Json {
+            groups,
+            name: "  Console  ",
+            repo: "https://example.org/alpha.git",
+            settings: saved.set("surface", "t3-code")
+        })
+        assertEq(t3Req.text("repo"), "")
+        assertEq(t3Req.text("workspaceName"), "projects")
+
+        nibbletsSettings := saved.set("surface", "nibblets")
+        nibbletsReq := prepareSession(Json {
+            groups,
+            name: "  Console  ",
+            repo: "https://example.org/alpha.git",
+            settings: nibbletsSettings,
+            scopes: ["resources:read", "resources:read"]
+        })
+        assertEq(nibbletsReq.text("repo"), "")
+        assertEq(nibbletsReq.text("workspaceName"), "nibblets")
+        linkScopes := nibbletsReq.get("nibbletsLink").rows("scopes")
+        assertEq(linkScopes.length, 1)
+        assertEq(linkScopes[0].asText(), "resources:read")
+
+        emptyScopesReq := prepareSession(Json {
+            groups,
+            name: "  Console  ",
+            repo: "https://example.org/alpha.git",
+            settings: nibbletsSettings,
+            scopes: []
+        })
+        assert(emptyScopesReq.text("error") != "")
+
+        disallowedScopeReq := prepareSession(Json {
+            groups,
+            name: "  Console  ",
+            repo: "https://example.org/alpha.git",
+            settings: nibbletsSettings,
+            scopes: ["organization:write"]
+        })
+        assert(disallowedScopeReq.text("error") != "")
+
+        unlinkedReq := prepareSession(Json {
+            groups,
+            name: "  Console  ",
+            repo: "https://example.org/alpha.git",
+            settings: nibbletsSettings
+        })
+        assert(!unlinkedReq.get("nibbletsLink").exists())
+
+        missingRepoReq := prepareSession(Json {
+            groups,
+            name: "  Console  ",
+            repo: "",
+            settings: saved
+        })
+        assert(missingRepoReq.text("error") != "")
+
+        unscopedDir := directory(Json {
+            settings: saved,
+            accounts: [],
+            sessions: [],
+            services: [],
+            scopes: null
+        })
+        assertEq(unscopedDir.flag("linkable"), false)
+    }
+
+    [test]
+    func prepare_session_refuses_invalid_permissions_even_with_forged_menu() {
+        saved := savedSettings()
+        forged := Json {
+            settings: saved.set("surface", "nibblets"),
+            groups: [Json { scopes: [Json { value: "billing:write" }] }],
+            scopes: ["billing:write"],
+            name: "Demo"
+        }
+        assert(prepareSession(forged).text("error") != "")
+    }
+}

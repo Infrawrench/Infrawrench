@@ -1,0 +1,1540 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, indexOf, substring, len, replace, toLower } from "std/str"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { finite, floor, parseNumber } from "std/math"
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+import { externalIdOf, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    mgmtGet,
+    mgmtPost,
+    mgmtPatch,
+    deployGet,
+    deployPost,
+    paged,
+    rowsOf,
+    environmentVariablesOf
+} from "./api"
+import {
+    makeInstance,
+    siteUrlOf,
+    toProject,
+    toDeployment,
+    toDeployKey,
+    toPreviewKey,
+    toCustomDomain,
+    toLogStream,
+    toUsageLimit
+} from "./mappers"
+import { usageMetricLabel } from "./constants"
+import { resolveTeamId, verifyConvexCredentials } from "./preflight"
+import { getConvexCreateConfig } from "./create_config"
+import { renderConvexDetail, renderConvexSidebar } from "./render"
+
+func provisioningMs() number {
+    return 15 * 60 * 1000
+}
+
+func optBool(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.exists() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "boolean" { return val }
+    s := val.asText()
+    if s == "" { return jsonValue(null) }
+    return jsonValue(s == "true")
+}
+
+func reqField(fields: Json, key: string, what: string) Json {
+    v := trim(fields.text(key))
+    if v == "" {
+        return Json { ok: false, value: "", error: "Convex plugin: " + what + " is required." }
+    }
+    return Json { ok: true, value: v }
+}
+
+func headSplit(extId: string) string[] {
+    idx := indexOf(extId, "/")
+    if idx < 0 { return [extId, ""] }
+    return [substring(extId, 0, idx), substring(extId, idx + 1, len(extId))]
+}
+
+func listValue(raw: string) string[] {
+    trimmed := trim(raw)
+    if trimmed == "" { return [] }
+    if startsWith(trimmed, "[") {
+        parsed := readJson(trimmed)
+        if parsed.kind() == "array" {
+            var arr: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { arr.push(s) }
+            }
+            return arr
+        }
+    }
+    normalized := replace(trimmed, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func roleIdOf(role: Json) number {
+    if role.kind() == "number" { return role.asNum() }
+    return role.num("id")
+}
+
+func roleLabelOf(role: Json) string {
+    if role.kind() == "number" { return "" + role.asNum() }
+    name := role.text("name")
+    return name != "" ? name : "" + role.num("id")
+}
+
+func parseIsoToMs(fields: Json, key: string) Json {
+    val := fields.get(key)
+    if !val.exists() {
+        return Json { ok: true, present: false }
+    }
+    raw := trim(val.asText())
+    if raw == "" {
+        return Json { ok: true, present: true, value: null }
+    }
+    ms := isoMillis(raw)
+    if !finite(ms) {
+        return Json { ok: false, error: "Convex plugin: \"" + val.asText() + "\" is not a date." }
+    }
+    return Json { ok: true, present: true, value: ms }
+}
+
+func newestNamedKey(keys: Json[], name: string) Json {
+    var best = jsonValue(null)
+    var bestTime = -1
+    for k in keys {
+        if k.text("name") != name { continue }
+        ct := k.num("creationTime")
+        if !best.present() || ct > bestTime {
+            best = k
+            bestTime = ct
+        }
+    }
+    return best
+}
+
+func findKeyNameById(keys: Json[], idStr: string) Json {
+    for k in keys {
+        if k.text("id") == idStr {
+            return Json { ok: true, name: k.text("name") }
+        }
+    }
+    return Json { ok: false, status: 404, error: "Convex plugin: the deploy key no longer exists." }
+}
+
+export func logStreamBody(fields: Json) Json {
+    streamType := fields.text("streamType") != "" ? fields.text("streamType") : "webhook"
+    topics := listValue(fields.text("topics"))
+
+    if streamType == "webhook" {
+        urlRes := reqField(fields, "url", "a URL")
+        if !urlRes.flag("ok") { return urlRes }
+        fmt := fields.text("format") != "" ? fields.text("format") : "jsonl"
+        var body = Json { logStreamType: streamType, url: urlRes.text("value"), format: fmt }
+        if topics.length > 0 { body = body.set("topics", jsonValue(topics)) }
+        return Json { ok: true, body }
+    }
+    if streamType == "datadog" {
+        keyRes := reqField(fields, "apiKey", "a Datadog API key")
+        if !keyRes.flag("ok") { return keyRes }
+        site := fields.text("siteLocation") != "" ? fields.text("siteLocation") : "US1"
+        var body = Json {
+            logStreamType: streamType,
+            siteLocation: site,
+            ddApiKey: keyRes.text("value"),
+            ddTags: listValue(fields.text("tags"))
+        }
+        if fields.text("service") != "" { body = body.set("service", jsonValue(fields.text("service"))) }
+        if topics.length > 0 { body = body.set("topics", jsonValue(topics)) }
+        return Json { ok: true, body }
+    }
+    if streamType == "axiom" {
+        keyRes := reqField(fields, "apiKey", "an Axiom API key")
+        if !keyRes.flag("ok") { return keyRes }
+        dsRes := reqField(fields, "datasetName", "a dataset")
+        if !dsRes.flag("ok") { return dsRes }
+        var body = Json {
+            logStreamType: streamType,
+            apiKey: keyRes.text("value"),
+            datasetName: dsRes.text("value"),
+            attributes: []
+        }
+        if fields.text("ingestUrl") != "" { body = body.set("ingestUrl", jsonValue(fields.text("ingestUrl"))) }
+        if topics.length > 0 { body = body.set("topics", jsonValue(topics)) }
+        return Json { ok: true, body }
+    }
+    if streamType == "sentry" {
+        dsnRes := reqField(fields, "dsn", "a Sentry DSN")
+        if !dsnRes.flag("ok") { return dsnRes }
+        return Json { ok: true, body: Json { logStreamType: streamType, dsn: dsnRes.text("value") } }
+    }
+    if streamType == "postHogLogs" {
+        keyRes := reqField(fields, "apiKey", "a PostHog project token")
+        if !keyRes.flag("ok") { return keyRes }
+        var body = Json { logStreamType: streamType, apiKey: keyRes.text("value") }
+        if fields.text("host") != "" { body = body.set("host", jsonValue(fields.text("host"))) }
+        if topics.length > 0 { body = body.set("topics", jsonValue(topics)) }
+        return Json { ok: true, body }
+    }
+    if streamType == "postHogErrorTracking" {
+        keyRes := reqField(fields, "apiKey", "a PostHog project token")
+        if !keyRes.flag("ok") { return keyRes }
+        var body = Json { logStreamType: streamType, apiKey: keyRes.text("value") }
+        if fields.text("host") != "" { body = body.set("host", jsonValue(fields.text("host"))) }
+        return Json { ok: true, body }
+    }
+    return Json { ok: false, error: "Convex plugin: unsupported log stream type \"" + streamType + "\"." }
+}
+
+export func usageLimitBody(fields: Json) Json {
+    limStrRes := reqField(fields, "limit", "a limit")
+    if !limStrRes.flag("ok") { return limStrRes }
+    lim := parseNumber(limStrRes.text("value"))
+    if !finite(lim) || floor(lim) != lim || lim < 1 {
+        return Json { ok: false, error: "Convex plugin: the limit must be a whole number of at least 1." }
+    }
+    metricRes := reqField(fields, "metric", "a metric")
+    if !metricRes.flag("ok") { return metricRes }
+    win := fields.text("window") == "day" ? "day" : "month"
+    limType := fields.text("limitType") == "disable" ? "disable" : "warning"
+    enabled := fields.text("enabled") != "false"
+    return Json {
+        ok: true,
+        body: Json {
+            metric: metricRes.text("value"),
+            window: win,
+            limitType: limType,
+            limit: lim,
+            enabled
+        }
+    }
+}
+
+func fetchProjects(ctx: Json, http: HttpHostServices, teamCache: Dict<number>) Json {
+    tidRes := resolveTeamId(ctx, http, teamCache)
+    if !tidRes.flag("ok") { return tidRes }
+    team := pathEncode("" + tidRes.num("teamId"))
+    return paged(ctx, http, "/teams/{team_id}/projects", "/teams/" + team + "/projects", Json {})
+}
+
+func fetchDeployments(ctx: Json, http: HttpHostServices, teamCache: Dict<number>, urlCache: Dict<string>) Json {
+    tidRes := resolveTeamId(ctx, http, teamCache)
+    if !tidRes.flag("ok") { return tidRes }
+    team := pathEncode("" + tidRes.num("teamId"))
+    res := paged(ctx, http, "/teams/{team_id}/list_deployments", "/teams/" + team + "/list_deployments", Json {})
+    if !res.flag("ok") { return res }
+    var cloud: Json[] = []
+    for d in res.rows("items") {
+        if d.text("kind") == "local" { continue }
+        dUrl := d.text("deploymentUrl")
+        dName := d.text("name")
+        if dUrl != "" && dName != "" && !urlCache.has(dName) {
+            urlCache.put(dName, dUrl)
+        }
+        cloud.push(d)
+    }
+    return Json { ok: true, items: cloud }
+}
+
+func getDeploymentRaw(ctx: Json, http: HttpHostServices, name: string, urlCache: Dict<string>) Json {
+    res := mgmtGet(ctx, http, "/deployments/" + pathEncode(name), Json {})
+    if !res.flag("ok") { return res }
+    d := res.get("body")
+    dUrl := d.text("deploymentUrl")
+    if dUrl != "" && !urlCache.has(name) {
+        urlCache.put(name, dUrl)
+    }
+    return Json { ok: true, deployment: d }
+}
+
+func resolveDeploymentUrl(ctx: Json, http: HttpHostServices, name: string, urlCache: Dict<string>) Json {
+    if urlCache.has(name) {
+        return Json { ok: true, url: urlCache.getOr(name, "") }
+    }
+    res := getDeploymentRaw(ctx, http, name, urlCache)
+    if !res.flag("ok") { return res }
+    d := res.get("deployment")
+    dUrl := d.text("deploymentUrl") != "" ? d.text("deploymentUrl") : "https://" + name + ".convex.cloud"
+    urlCache.put(name, dUrl)
+    return Json { ok: true, url: dUrl }
+}
+
+func skipDeploymentError(res: Json, deployment: Json) bool {
+    status := res.num("status")
+    if status == 404 { return true }
+    if status == 503 && now() - deployment.num("createTime") < provisioningMs() { return true }
+    return false
+}
+
+func listConvexResources(ctx: Json, http: HttpHostServices, teamCache: Dict<number>, urlCache: Dict<string>, typeId: string, accountId: string, onlyDeployments: Json) Json {
+    if typeId == "convex-team" {
+        tidRes := resolveTeamId(ctx, http, teamCache)
+        if !tidRes.flag("ok") { return tidRes }
+        tid := tidRes.num("teamId")
+        teamStr := pathEncode("" + tid)
+        projsRes := fetchProjects(ctx, http, teamCache)
+        if !projsRes.flag("ok") { return projsRes }
+        projects := projsRes.rows("items")
+        slug := projects.length > 0 ? projects[0].text("teamSlug") : ""
+
+        memsRes := paged(ctx, http, "/teams/{team_id}/list_members", "/teams/" + teamStr + "/list_members", Json {})
+        if !memsRes.flag("ok") && memsRes.flag("incomplete") { return memsRes }
+        invsRes := paged(ctx, http, "/teams/{team_id}/list_pending_invites", "/teams/" + teamStr + "/list_pending_invites", Json {})
+        if !invsRes.flag("ok") && invsRes.flag("incomplete") { return invsRes }
+
+        var fields = Json {
+            teamId: tid,
+            slug,
+            projectCount: projects.length
+        }
+        if memsRes.flag("ok") {
+            members := memsRes.rows("items")
+            var admins = 0
+            for m in members {
+                if m.text("role") == "admin" { admins = admins + 1 }
+            }
+            fields = fields.set("memberCount", jsonValue(members.length))
+            fields = fields.set("adminCount", jsonValue(admins))
+        }
+        if invsRes.flag("ok") {
+            var pending = 0
+            for i in invsRes.rows("items") {
+                if !i.flag("expired") { pending = pending + 1 }
+            }
+            fields = fields.set("pendingInvites", jsonValue(pending))
+        }
+        displayName := slug != "" ? slug : "Team " + tid
+        return Json {
+            ok: true,
+            items: [makeInstance(accountId, "convex-team", "" + tid, displayName, fields, "", "", "")]
+        }
+    }
+
+    if typeId == "convex-project" {
+        projsRes := fetchProjects(ctx, http, teamCache)
+        if !projsRes.flag("ok") { return projsRes }
+        var out: Json[] = []
+        for p in projsRes.rows("items") {
+            out.push(toProject(p, accountId))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "convex-deployment" {
+        depsRes := fetchDeployments(ctx, http, teamCache, urlCache)
+        if !depsRes.flag("ok") { return depsRes }
+        projsRes := fetchProjects(ctx, http, teamCache)
+        if !projsRes.flag("ok") { return projsRes }
+        var slugs = Json {}
+        for p in projsRes.rows("items") {
+            slugs = slugs.set("" + p.num("id"), jsonValue(p.text("slug")))
+        }
+        var out: Json[] = []
+        for d in depsRes.rows("items") {
+            pSlug := slugs.text("" + d.num("projectId"))
+            out.push(toDeployment(d, accountId, pSlug))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "convex-env-var" {
+        var deps: Json[] = []
+        if onlyDeployments.kind() == "array" {
+            deps = onlyDeployments.list()
+        } else {
+            depsRes := fetchDeployments(ctx, http, teamCache, urlCache)
+            if !depsRes.flag("ok") { return depsRes }
+            deps = depsRes.rows("items")
+        }
+        var out: Json[] = []
+        for d in deps {
+            dName := d.text("name")
+            dUrl := d.text("deploymentUrl") != "" ? d.text("deploymentUrl") : "https://" + dName + ".convex.cloud"
+            res := deployGet(ctx, http, dUrl, "/list_environment_variables", Json {})
+            if !res.flag("ok") {
+                if skipDeploymentError(res, d) { continue }
+                return res
+            }
+            varsRes := environmentVariablesOf(res.get("body"))
+            if !varsRes.flag("ok") { return varsRes }
+            keys := sorted(varsRes.get("vars").keys(), compareText)
+            for name in keys {
+                out.push(makeInstance(
+                    accountId,
+                    typeId,
+                    dName + "/" + name,
+                    name,
+                    Json { name, deploymentName: dName },
+                    "convex-deployment",
+                    dName,
+                    ""
+                ))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "convex-default-env-var" {
+        projsRes := fetchProjects(ctx, http, teamCache)
+        if !projsRes.flag("ok") { return projsRes }
+        var out: Json[] = []
+        for p in projsRes.rows("items") {
+            pid := p.num("id")
+            varsRes := paged(
+                ctx,
+                http,
+                "/projects/{project_id}/list_default_environment_variables",
+                "/projects/" + pathEncode("" + pid) + "/list_default_environment_variables",
+                Json {}
+            )
+            if !varsRes.flag("ok") { return varsRes }
+            for v in varsRes.rows("items") {
+                vName := v.text("name")
+                for dt in v.rows("deploymentTypes") {
+                    tStr := dt.asText()
+                    out.push(makeInstance(
+                        accountId,
+                        typeId,
+                        "" + pid + "/" + tStr + "/" + vName,
+                        vName + " (" + tStr + ")",
+                        Json { name: vName, projectId: pid, deploymentType: tStr },
+                        "convex-project",
+                        "" + pid,
+                        ""
+                    ))
+                }
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "convex-deploy-key" {
+        var deps: Json[] = []
+        if onlyDeployments.kind() == "array" {
+            deps = onlyDeployments.list()
+        } else {
+            depsRes := fetchDeployments(ctx, http, teamCache, urlCache)
+            if !depsRes.flag("ok") { return depsRes }
+            deps = depsRes.rows("items")
+        }
+        var out: Json[] = []
+        for d in deps {
+            dName := d.text("name")
+            res := mgmtGet(ctx, http, "/deployments/" + pathEncode(dName) + "/list_deploy_keys", Json {})
+            if !res.flag("ok") {
+                if skipDeploymentError(res, d) { continue }
+                return res
+            }
+            checked := rowsOf(res.get("body"), "/deployments/{deployment_name}/list_deploy_keys", "")
+            if !checked.flag("ok") { return checked }
+            for k in checked.rows("items") {
+                out.push(toDeployKey(k, dName, accountId))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "convex-preview-deploy-key" {
+        projsRes := fetchProjects(ctx, http, teamCache)
+        if !projsRes.flag("ok") { return projsRes }
+        var out: Json[] = []
+        for p in projsRes.rows("items") {
+            pid := p.num("id")
+            res := mgmtGet(ctx, http, "/projects/" + pathEncode("" + pid) + "/list_preview_deploy_keys", Json { includeManaged: true })
+            if !res.flag("ok") { return res }
+            checked := rowsOf(res.get("body"), "/projects/{project_id}/list_preview_deploy_keys", "items")
+            if !checked.flag("ok") { return checked }
+            for k in checked.rows("items") {
+                out.push(toPreviewKey(k, pid, accountId))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "convex-custom-domain" {
+        var deps: Json[] = []
+        if onlyDeployments.kind() == "array" {
+            deps = onlyDeployments.list()
+        } else {
+            depsRes := fetchDeployments(ctx, http, teamCache, urlCache)
+            if !depsRes.flag("ok") { return depsRes }
+            deps = depsRes.rows("items")
+        }
+        var out: Json[] = []
+        for d in deps {
+            dName := d.text("name")
+            res := mgmtGet(ctx, http, "/deployments/" + pathEncode(dName) + "/custom_domains", Json {})
+            if !res.flag("ok") {
+                if skipDeploymentError(res, d) { continue }
+                return res
+            }
+            checked := rowsOf(res.get("body"), "/deployments/{deployment_name}/custom_domains", "domains")
+            if !checked.flag("ok") { return checked }
+            for cd in checked.rows("items") {
+                out.push(toCustomDomain(cd, accountId))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "convex-log-stream" {
+        var deps: Json[] = []
+        if onlyDeployments.kind() == "array" {
+            deps = onlyDeployments.list()
+        } else {
+            depsRes := fetchDeployments(ctx, http, teamCache, urlCache)
+            if !depsRes.flag("ok") { return depsRes }
+            deps = depsRes.rows("items")
+        }
+        var out: Json[] = []
+        for d in deps {
+            dName := d.text("name")
+            dUrl := d.text("deploymentUrl") != "" ? d.text("deploymentUrl") : "https://" + dName + ".convex.cloud"
+            res := deployGet(ctx, http, dUrl, "/list_log_streams", Json {})
+            if !res.flag("ok") {
+                if skipDeploymentError(res, d) { continue }
+                return res
+            }
+            checked := rowsOf(res.get("body"), "/list_log_streams", "")
+            if !checked.flag("ok") { return checked }
+            for s in checked.rows("items") {
+                out.push(toLogStream(s, dName, accountId))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "convex-usage-limit" {
+        var deps: Json[] = []
+        if onlyDeployments.kind() == "array" {
+            deps = onlyDeployments.list()
+        } else {
+            depsRes := fetchDeployments(ctx, http, teamCache, urlCache)
+            if !depsRes.flag("ok") { return depsRes }
+            deps = depsRes.rows("items")
+        }
+        var out: Json[] = []
+        for d in deps {
+            dName := d.text("name")
+            dUrl := d.text("deploymentUrl") != "" ? d.text("deploymentUrl") : "https://" + dName + ".convex.cloud"
+            res := deployGet(ctx, http, dUrl, "/list_usage_limits", Json {})
+            if !res.flag("ok") {
+                if skipDeploymentError(res, d) { continue }
+                return res
+            }
+            checked := rowsOf(res.get("body"), "/list_usage_limits", "usageLimits")
+            if !checked.flag("ok") { return checked }
+            limits := checked.rows("items")
+            if limits.length == 0 { continue }
+            usageRes := deployGet(ctx, http, dUrl, "/get_current_usage", Json {})
+            usage := usageRes.flag("ok") ? usageRes.get("body") : jsonValue(null)
+            for l in limits {
+                out.push(toUsageLimit(l, dName, accountId, usage))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "convex-member" {
+        tidRes := resolveTeamId(ctx, http, teamCache)
+        if !tidRes.flag("ok") { return tidRes }
+        tid := tidRes.num("teamId")
+        res := paged(ctx, http, "/teams/{team_id}/list_members", "/teams/" + pathEncode("" + tid) + "/list_members", Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for m in res.rows("items") {
+            var crLabels: string[] = []
+            for cr in m.rows("customRoles") {
+                crLabels.push(roleLabelOf(cr))
+            }
+            mName := m.text("name")
+            mEmail := m.text("email")
+            out.push(makeInstance(
+                accountId,
+                typeId,
+                "" + tid + "/" + m.text("id"),
+                mName != "" ? mName : mEmail,
+                Json {
+                    email: mEmail,
+                    name: mName,
+                    role: m.text("role"),
+                    customRoles: join(crLabels, ", ")
+                },
+                "convex-team",
+                "" + tid,
+                ""
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "convex-invite" {
+        tidRes := resolveTeamId(ctx, http, teamCache)
+        if !tidRes.flag("ok") { return tidRes }
+        tid := tidRes.num("teamId")
+        res := paged(ctx, http, "/teams/{team_id}/list_pending_invites", "/teams/" + pathEncode("" + tid) + "/list_pending_invites", Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for i in res.rows("items") {
+            email := i.text("email")
+            out.push(makeInstance(
+                accountId,
+                typeId,
+                "" + tid + "/" + email,
+                email,
+                Json { email, role: i.text("role"), expired: i.flag("expired") },
+                "convex-team",
+                "" + tid,
+                ""
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "convex-custom-role" {
+        tidRes := resolveTeamId(ctx, http, teamCache)
+        if !tidRes.flag("ok") { return tidRes }
+        tid := tidRes.num("teamId")
+        res := paged(ctx, http, "/teams/{team_id}/list_custom_roles", "/teams/" + pathEncode("" + tid) + "/list_custom_roles", Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for r in res.rows("items") {
+            stmts := r.get("statements")
+            out.push(makeInstance(
+                accountId,
+                typeId,
+                "" + tid + "/" + r.text("id"),
+                r.text("name"),
+                Json {
+                    name: r.text("name"),
+                    description: r.text("description"),
+                    statementCount: stmts.list().length,
+                    statements: stmts.encode(),
+                    createdAt: isoFromMillis(r.num("createTime"))
+                },
+                "convex-team",
+                "" + tid,
+                ""
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    if typeId == "convex-access-token" {
+        tidRes := resolveTeamId(ctx, http, teamCache)
+        if !tidRes.flag("ok") { return tidRes }
+        tid := tidRes.num("teamId")
+        res := paged(ctx, http, "/teams/{team_id}/list_access_tokens", "/teams/" + pathEncode("" + tid) + "/list_access_tokens", Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for t in res.rows("items") {
+            lastUsed := t.get("lastUsedTime").kind() == "number" && t.num("lastUsedTime") > 0 ? isoFromMillis(t.num("lastUsedTime")) : ""
+            expires := t.get("expiresAt").kind() == "number" && t.num("expiresAt") > 0 ? isoFromMillis(t.num("expiresAt")) : ""
+            out.push(makeInstance(
+                accountId,
+                typeId,
+                "" + tid + "/" + t.text("id"),
+                t.text("name"),
+                Json {
+                    name: t.text("name"),
+                    createdAt: isoFromMillis(t.num("creationTime")),
+                    lastUsedAt: lastUsed,
+                    expiresAt: expires
+                },
+                "convex-team",
+                "" + tid,
+                ""
+            ))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    return Json { ok: false, error: "Convex plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func getConvexResource(ctx: Json, http: HttpHostServices, teamCache: Dict<number>, urlCache: Dict<string>, typeId: string, resourceId: string, accountId: string) Json {
+    extId := externalIdOf(resourceId)
+    if typeId == "convex-project" {
+        res := mgmtGet(ctx, http, "/projects/" + pathEncode(extId), Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: toProject(res.get("body"), accountId) }
+    }
+    if typeId == "convex-deployment" {
+        depRes := getDeploymentRaw(ctx, http, extId, urlCache)
+        if !depRes.flag("ok") { return depRes }
+        d := depRes.get("deployment")
+        projRes := mgmtGet(ctx, http, "/projects/" + pathEncode("" + d.num("projectId")), Json {})
+        pSlug := projRes.flag("ok") ? projRes.get("body").text("slug") : ""
+        return Json { ok: true, resource: toDeployment(d, accountId, pSlug) }
+    }
+    var listRes = Json { ok: false }
+    if includes(["convex-env-var", "convex-deploy-key", "convex-custom-domain", "convex-log-stream", "convex-usage-limit"], typeId) {
+        parts := headSplit(extId)
+        depRes := getDeploymentRaw(ctx, http, parts[0], urlCache)
+        if !depRes.flag("ok") { return depRes }
+        listRes = listConvexResources(ctx, http, teamCache, urlCache, typeId, accountId, jsonValue([depRes.get("deployment")]))
+    } else {
+        listRes = listConvexResources(ctx, http, teamCache, urlCache, typeId, accountId, jsonValue(null))
+    }
+    if !listRes.flag("ok") { return listRes }
+    for r in listRes.rows("items") {
+        if r.text("id") == resourceId {
+            return Json { ok: true, resource: r }
+        }
+    }
+    return Json { ok: false, status: 404, error: "Convex plugin: " + typeId + "/" + extId + " not found" }
+}
+
+export func createConvexClient(creds: Json, services: HostServices, types: Json[]) PluginClient | null {
+    token := trim(creds.text("accessToken"))
+    if token == "" {
+        return null
+    }
+    ctx := Json {
+        token,
+        caCert: creds.text("caCert"),
+        baseUrl: creds.text("baseUrl")
+    }
+    http := httpOf(services)
+    teamCache := dict<number>()
+    urlCache := dict<string>()
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+    capabilities.put("teamId", (_args: Json[]) => {
+        res := resolveTeamId(ctx, http, teamCache)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.num("teamId")))
+    })
+
+    return PluginClient {
+        verifyCredentials: () => ClientReply.Ok(verifyConvexCredentials(ctx, http, teamCache)),
+
+        listResources: (typeId: string, accountId: string) => {
+            res := listConvexResources(ctx, http, teamCache, urlCache, typeId, accountId, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.rows("items")))
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getConvexResource(ctx, http, teamCache, urlCache, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+            extId := externalIdOf(resourceId)
+            parts := headSplit(extId)
+            first := parts[0]
+            rest := parts[1]
+            combo := typeId + "." + outputKey
+
+            if combo == "convex-team.teamId" { return ClientReply.Ok(jsonValue(extId)) }
+            if combo == "convex-team.slug" {
+                projsRes := fetchProjects(ctx, http, teamCache)
+                if !projsRes.flag("ok") { return ClientReply.Err(projsRes.text("error"), projsRes.num("status")) }
+                projs := projsRes.rows("items")
+                return ClientReply.Ok(jsonValue(projs.length > 0 ? projs[0].text("teamSlug") : ""))
+            }
+            if combo == "convex-project.projectId" { return ClientReply.Ok(jsonValue(extId)) }
+            if combo == "convex-project.slug" {
+                res := mgmtGet(ctx, http, "/projects/" + pathEncode(extId), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(jsonValue(res.get("body").text("slug")))
+            }
+            if combo == "convex-deployment.deploymentName" { return ClientReply.Ok(jsonValue(extId)) }
+            if combo == "convex-deployment.deploymentUrl" {
+                urlRes := resolveDeploymentUrl(ctx, http, extId, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                return ClientReply.Ok(jsonValue(urlRes.text("url")))
+            }
+            if combo == "convex-deployment.siteUrl" {
+                urlRes := resolveDeploymentUrl(ctx, http, extId, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                dUrl := urlRes.text("url")
+                canonRes := deployGet(ctx, http, dUrl, "/get_canonical_urls", Json {})
+                if canonRes.flag("ok") && canonRes.get("body").text("convexSiteUrl") != "" {
+                    return ClientReply.Ok(jsonValue(canonRes.get("body").text("convexSiteUrl")))
+                }
+                return ClientReply.Ok(jsonValue(siteUrlOf(dUrl)))
+            }
+            if combo == "convex-env-var.value" {
+                urlRes := resolveDeploymentUrl(ctx, http, first, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                res := deployGet(ctx, http, urlRes.text("url"), "/list_environment_variables", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                envMap := res.get("body").get("environmentVariables")
+                val := envMap.get(rest)
+                if !val.exists() || val.kind() == "null" {
+                    return ClientReply.Err("Convex plugin: " + rest + " is not set.", 0)
+                }
+                return ClientReply.Ok(jsonValue(val.asText()))
+            }
+            if combo == "convex-default-env-var.value" {
+                sub := headSplit(rest)
+                depType := sub[0]
+                varName := sub[1]
+                var extra = Json {}
+                if varName != "" { extra = extra.set("name", jsonValue(varName)) }
+                varsRes := paged(
+                    ctx,
+                    http,
+                    "/projects/{project_id}/list_default_environment_variables",
+                    "/projects/" + pathEncode(first) + "/list_default_environment_variables",
+                    extra
+                )
+                if !varsRes.flag("ok") { return ClientReply.Err(varsRes.text("error"), varsRes.num("status")) }
+                for v in varsRes.rows("items") {
+                    if v.text("name") != varName { continue }
+                    for dt in v.rows("deploymentTypes") {
+                        if dt.asText() == depType {
+                            return ClientReply.Ok(jsonValue(v.text("value")))
+                        }
+                    }
+                }
+                return ClientReply.Err("Convex plugin: " + varName + " is not set for " + depType + ".", 0)
+            }
+            if combo == "convex-custom-domain.url" {
+                sub := headSplit(rest)
+                return ClientReply.Ok(jsonValue("https://" + sub[1]))
+            }
+            if combo == "convex-deploy-key.deployKey" || combo == "convex-preview-deploy-key.previewDeployKey" {
+                return ClientReply.Err("Convex shows a deploy key only when it is created. Create a new key to get a fresh value.", 0)
+            }
+            if combo == "convex-log-stream.hmacSecret" {
+                urlRes := resolveDeploymentUrl(ctx, http, first, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                res := deployGet(ctx, http, urlRes.text("url"), "/get_log_stream/" + pathEncode(rest), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                sec := res.get("body").get("hmacSecret")
+                if sec.kind() != "string" {
+                    return ClientReply.Err("Convex plugin: only webhook streams have a secret.", 0)
+                }
+                return ClientReply.Ok(jsonValue(sec.asText()))
+            }
+            return ClientReply.Err("Convex plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        enrichDetail: (resource: Json) => {
+            if resource.text("resourceTypeId") != "convex-deployment" {
+                return ClientReply.Ok(resource)
+            }
+            name := resource.text("externalId")
+            urlRes := resolveDeploymentUrl(ctx, http, name, urlCache)
+            if !urlRes.flag("ok") { return ClientReply.Ok(resource) }
+            dUrl := urlRes.text("url")
+            usageRes := deployGet(ctx, http, dUrl, "/get_current_usage", Json {})
+            urlsRes := deployGet(ctx, http, dUrl, "/get_canonical_urls", Json {})
+            var fields = resource.get("fields")
+            if usageRes.flag("ok") && usageRes.get("body").kind() == "object" {
+                fields = fields.set("_usage", jsonValue(usageRes.get("body").encode()))
+            }
+            if urlsRes.flag("ok") && urlsRes.get("body").kind() == "object" {
+                uBody := urlsRes.get("body")
+                if uBody.text("convexSiteUrl") != "" {
+                    fields = fields.set("siteUrl", jsonValue(uBody.text("convexSiteUrl")))
+                }
+                if uBody.text("convexCloudUrl") != "" {
+                    fields = fields.set("canonicalCloudUrl", jsonValue(uBody.text("convexCloudUrl")))
+                }
+            }
+            return ClientReply.Ok(resource.set("fields", fields))
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderConvexDetail(resource, types)),
+
+        renderSidebarItem: (resource: Json) => renderConvexSidebar(resource),
+
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            if typeId != "convex-deployment" { return ClientReply.Ok(jsonValue([])) }
+            res := getConvexResource(ctx, http, teamCache, urlCache, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+            lastDep := f.text("lastDeployAt")
+            lastDepShort := len(lastDep) >= 10 ? substring(lastDep, 0, 10) : lastDep
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Type", value: f.text("deploymentType") },
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Last deploy", value: lastDepShort != "" ? lastDepShort : "never" }
+            ]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            if typeId != "convex-deployment" { return ClientReply.Ok(jsonValue([])) }
+            urlRes := resolveDeploymentUrl(ctx, http, externalIdOf(resourceId), urlCache)
+            if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+            usageRes := deployGet(ctx, http, urlRes.text("url"), "/get_current_usage", Json {})
+            if !usageRes.flag("ok") { return ClientReply.Err(usageRes.text("error"), usageRes.num("status")) }
+            nowMs := now()
+            metricsObj := usageRes.get("body").get("metrics")
+            var series: Json[] = []
+            if metricsObj.kind() == "object" {
+                for metricKey in metricsObj.keys() {
+                    m := metricsObj.get(metricKey)
+                    u := m.get("usage")
+                    label := usageMetricLabel(metricKey)
+                    unit := m.text("unit")
+                    series.push(Json {
+                        label: label + ", today",
+                        unit,
+                        points: [Json { timestamp: nowMs, value: u.num("current_day") }]
+                    })
+                    series.push(Json {
+                        label: label + ", month to date",
+                        unit,
+                        points: [Json { timestamp: nowMs, value: u.num("current_month") }]
+                    })
+                }
+            }
+            return ClientReply.Ok(jsonValue(series))
+        },
+
+        fetchQuotas: (_opts: Json) => {
+            depsRes := fetchDeployments(ctx, http, teamCache, urlCache)
+            if !depsRes.flag("ok") { return ClientReply.Err(depsRes.text("error"), depsRes.num("status")) }
+            var readings: Json[] = []
+            for d in depsRes.rows("items") {
+                dName := d.text("name")
+                dRegion := d.text("region")
+                dUrl := d.text("deploymentUrl") != "" ? d.text("deploymentUrl") : "https://" + dName + ".convex.cloud"
+                limRes := deployGet(ctx, http, dUrl, "/list_usage_limits", Json {})
+                if !limRes.flag("ok") {
+                    if skipDeploymentError(limRes, d) { continue }
+                    return ClientReply.Err(limRes.text("error"), limRes.num("status"))
+                }
+                checked := rowsOf(limRes.get("body"), "/list_usage_limits", "usageLimits")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), checked.num("status")) }
+                var enabledLimits: Json[] = []
+                for l in checked.rows("items") {
+                    if l.flag("enabled") { enabledLimits.push(l) }
+                }
+                if enabledLimits.length == 0 { continue }
+                usageRes := deployGet(ctx, http, dUrl, "/get_current_usage", Json {})
+                if !usageRes.flag("ok") {
+                    if skipDeploymentError(usageRes, d) { continue }
+                    return ClientReply.Err(usageRes.text("error"), usageRes.num("status"))
+                }
+                metricsObj := usageRes.get("body").get("metrics")
+                for l in enabledLimits {
+                    metricKey := l.text("metric")
+                    m := metricsObj.get(metricKey)
+                    if m.kind() != "object" { continue }
+                    u := m.get("usage")
+                    win := l.text("window")
+                    used := win == "day" ? u.num("current_day") : u.num("current_month")
+                    var q = Json {
+                        id: dName + "/" + l.text("id"),
+                        service: "usage-limits",
+                        name: usageMetricLabel(metricKey) + " per " + win + " (" + dName + ", " + l.text("limitType") + ")",
+                        limit: l.num("limit"),
+                        used,
+                        unit: m.text("unit"),
+                        adjustable: true,
+                        docsUrl: "https://docs.convex.dev/production/state/limits"
+                    }
+                    if dRegion != "" { q = q.set("region", jsonValue(dRegion)) }
+                    readings.push(q)
+                }
+            }
+            return ClientReply.Ok(jsonValue(readings))
+        },
+
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            res := getConvexCreateConfig(ctx, http, teamCache, typeId, parentStr)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("config"))
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            parent := parentStr != "" ? externalIdOf(parentStr) : ""
+
+            if typeId == "convex-project" {
+                tidRes := resolveTeamId(ctx, http, teamCache)
+                if !tidRes.flag("ok") { return ClientReply.Err(tidRes.text("error"), tidRes.num("status")) }
+                nameRes := reqField(fields, "name", "a project name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                var body = Json { projectName: nameRes.text("value") }
+                depType := fields.text("deploymentType")
+                if depType != "" {
+                    body = body.set("deploymentType", jsonValue(depType))
+                    if fields.text("region") != "" { body = body.set("deploymentRegion", jsonValue(fields.text("region"))) }
+                    if fields.text("class") != "" { body = body.set("deploymentClass", jsonValue(fields.text("class"))) }
+                }
+                res := mgmtPost(ctx, http, "/teams/" + pathEncode("" + tidRes.num("teamId")) + "/create_project", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                pidStr := res.get("body").text("projectId")
+                got := getConvexResource(ctx, http, teamCache, urlCache, typeId, accountId + ":" + typeId + ":" + pidStr, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "convex-deployment" {
+                pid := trim(parent != "" ? parent : fields.text("projectId"))
+                if pid == "" { return ClientReply.Err("Convex plugin: a project is required.", 0) }
+                var body = Json { "type": fields.text("deploymentType") != "" ? fields.text("deploymentType") : "dev" }
+                if fields.text("region") != "" { body = body.set("region", jsonValue(fields.text("region"))) }
+                if fields.text("class") != "" { body = body.set("class", jsonValue(fields.text("class"))) }
+                if fields.text("reference") != "" { body = body.set("reference", jsonValue(fields.text("reference"))) }
+                isDef := optBool(fields, "isDefault")
+                if isDef.kind() == "boolean" { body = body.set("isDefault", isDef) }
+                if fields.text("expiresAt") != "" {
+                    expRes := parseIsoToMs(fields, "expiresAt")
+                    if !expRes.flag("ok") { return ClientReply.Err(expRes.text("error"), 0) }
+                    if expRes.flag("present") { body = body.set("expiresAt", expRes.get("value")) }
+                }
+                res := mgmtPost(ctx, http, "/projects/" + pathEncode(pid) + "/create_deployment", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                d := res.get("body")
+                if d.text("deploymentUrl") != "" && d.text("name") != "" {
+                    urlCache.put(d.text("name"), d.text("deploymentUrl"))
+                }
+                return ClientReply.Ok(toDeployment(d, accountId, ""))
+            }
+
+            if typeId == "convex-env-var" {
+                nameRes := reqField(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                valRes := reqField(fields, "value", "a value")
+                if !valRes.flag("ok") { return ClientReply.Err(valRes.text("error"), 0) }
+                dep := trim(parent != "" ? parent : fields.text("deploymentName"))
+                if dep == "" { return ClientReply.Err("Convex plugin: a deployment is required.", 0) }
+                urlRes := resolveDeploymentUrl(ctx, http, dep, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                name := nameRes.text("value")
+                postRes := deployPost(ctx, http, urlRes.text("url"), "/update_environment_variables", Json {}, Json {
+                    changes: [Json { name, value: valRes.text("value") }]
+                })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                return ClientReply.Ok(makeInstance(
+                    accountId,
+                    typeId,
+                    dep + "/" + name,
+                    name,
+                    Json { name, deploymentName: dep },
+                    "convex-deployment",
+                    dep,
+                    ""
+                ))
+            }
+
+            if typeId == "convex-default-env-var" {
+                nameRes := reqField(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                pid := trim(parent != "" ? parent : fields.text("projectId"))
+                if pid == "" { return ClientReply.Err("Convex plugin: a project is required.", 0) }
+                depTypes := listValue(fields.text("deploymentTypes"))
+                if depTypes.length == 0 { return ClientReply.Err("Convex plugin: pick at least one deployment type.", 0) }
+                valRes := reqField(fields, "value", "a value")
+                if !valRes.flag("ok") { return ClientReply.Err(valRes.text("error"), 0) }
+                name := nameRes.text("value")
+                var changes: Json[] = []
+                for dt in depTypes {
+                    changes.push(Json { name, deploymentType: dt, value: valRes.text("value") })
+                }
+                postRes := mgmtPost(ctx, http, "/projects/" + pathEncode(pid) + "/update_default_environment_variables", Json {}, Json { changes })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                return ClientReply.Ok(makeInstance(
+                    accountId,
+                    typeId,
+                    pid + "/" + depTypes[0] + "/" + name,
+                    name + " (" + depTypes[0] + ")",
+                    Json { name, projectId: parseNumber(pid), deploymentType: depTypes[0] },
+                    "convex-project",
+                    pid,
+                    ""
+                ))
+            }
+
+            if typeId == "convex-deploy-key" {
+                dep := trim(parent != "" ? parent : fields.text("deploymentName"))
+                if dep == "" { return ClientReply.Err("Convex plugin: a deployment is required.", 0) }
+                nameRes := reqField(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                name := nameRes.text("value")
+                actions := listValue(fields.text("allowedActions"))
+                var body = Json { name }
+                if actions.length > 0 { body = body.set("allowedActions", jsonValue(actions)) }
+                if fields.text("expiresAt") != "" {
+                    expRes := parseIsoToMs(fields, "expiresAt")
+                    if !expRes.flag("ok") { return ClientReply.Err(expRes.text("error"), 0) }
+                    if expRes.flag("present") { body = body.set("expiresAt", expRes.get("value")) }
+                }
+                res := mgmtPost(ctx, http, "/deployments/" + pathEncode(dep) + "/create_deploy_key", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                deployKey := res.get("body").text("deployKey")
+
+                var resource = makeInstance(accountId, typeId, dep + "/" + name, name, Json { name, deploymentName: dep }, "", "", "")
+                listRes := mgmtGet(ctx, http, "/deployments/" + pathEncode(dep) + "/list_deploy_keys", Json {})
+                if listRes.flag("ok") {
+                    checked := rowsOf(listRes.get("body"), "/deployments/{deployment_name}/list_deploy_keys", "")
+                    if checked.flag("ok") {
+                        foundKey := newestNamedKey(checked.rows("items"), name)
+                        if foundKey.present() {
+                            resource = toDeployKey(foundKey, dep, accountId)
+                        }
+                    }
+                }
+                outputs := resource.get("resolvedOutputs").set("deployKey", jsonValue(deployKey))
+                return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+            }
+
+            if typeId == "convex-preview-deploy-key" {
+                pid := trim(parent != "" ? parent : fields.text("projectId"))
+                if pid == "" { return ClientReply.Err("Convex plugin: a project is required.", 0) }
+                nameRes := reqField(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                name := nameRes.text("value")
+                var body = Json { name }
+                if fields.text("expiresAt") != "" {
+                    expRes := parseIsoToMs(fields, "expiresAt")
+                    if !expRes.flag("ok") { return ClientReply.Err(expRes.text("error"), 0) }
+                    if expRes.flag("present") { body = body.set("expiresAt", expRes.get("value")) }
+                }
+                res := mgmtPost(ctx, http, "/projects/" + pathEncode(pid) + "/create_preview_deploy_key", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                previewKey := res.get("body").text("previewDeployKey")
+
+                pidNum := parseNumber(pid)
+                var resource = makeInstance(accountId, typeId, pid + "/" + name, name, Json { name, projectId: pidNum }, "", "", "")
+                listRes := mgmtGet(ctx, http, "/projects/" + pathEncode(pid) + "/list_preview_deploy_keys", Json {})
+                if listRes.flag("ok") {
+                    checked := rowsOf(listRes.get("body"), "/projects/{project_id}/list_preview_deploy_keys", "items")
+                    if checked.flag("ok") {
+                        foundKey := newestNamedKey(checked.rows("items"), name)
+                        if foundKey.present() {
+                            resource = toPreviewKey(foundKey, pidNum, accountId)
+                        }
+                    }
+                }
+                outputs := resource.get("resolvedOutputs").set("previewDeployKey", jsonValue(previewKey))
+                return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+            }
+
+            if typeId == "convex-custom-domain" {
+                dep := trim(parent != "" ? parent : fields.text("deploymentName"))
+                if dep == "" { return ClientReply.Err("Convex plugin: a deployment is required.", 0) }
+                domRes := reqField(fields, "domain", "a domain")
+                if !domRes.flag("ok") { return ClientReply.Err(domRes.text("error"), 0) }
+                domain := toLower(domRes.text("value"))
+                dest := fields.text("requestDestination") == "convexSite" ? "convexSite" : "convexCloud"
+                postRes := mgmtPost(ctx, http, "/deployments/" + pathEncode(dep) + "/create_custom_domain", Json {}, Json {
+                    domain,
+                    requestDestination: dest
+                })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                return ClientReply.Ok(toCustomDomain(Json {
+                    domain,
+                    deploymentName: dep,
+                    requestDestination: dest,
+                    creationTime: now()
+                }, accountId))
+            }
+
+            if typeId == "convex-log-stream" {
+                dep := trim(parent != "" ? parent : fields.text("deploymentName"))
+                if dep == "" { return ClientReply.Err("Convex plugin: a deployment is required.", 0) }
+                bodyRes := logStreamBody(fields)
+                if !bodyRes.flag("ok") { return ClientReply.Err(bodyRes.text("error"), 0) }
+                urlRes := resolveDeploymentUrl(ctx, http, dep, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                postRes := deployPost(ctx, http, urlRes.text("url"), "/create_log_stream", Json {}, bodyRes.get("body"))
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                resBody := postRes.get("body")
+                newId := resBody.text("id")
+                hmacSecret := resBody.text("hmacSecret")
+
+                got := getConvexResource(ctx, http, teamCache, urlCache, typeId, accountId + ":" + typeId + ":" + dep + "/" + newId, accountId)
+                sType := bodyRes.get("body").text("logStreamType")
+                var created = makeInstance(accountId, typeId, dep + "/" + newId, sType, Json { streamType: sType, deploymentName: dep }, "", "", "")
+                if got.flag("ok") {
+                    created = got.get("resource")
+                }
+                if hmacSecret != "" {
+                    outputs := created.get("resolvedOutputs").set("hmacSecret", jsonValue(hmacSecret))
+                    created = created.set("resolvedOutputs", outputs)
+                }
+                return ClientReply.Ok(created)
+            }
+
+            if typeId == "convex-usage-limit" {
+                dep := trim(parent != "" ? parent : fields.text("deploymentName"))
+                if dep == "" { return ClientReply.Err("Convex plugin: a deployment is required.", 0) }
+                bodyRes := usageLimitBody(fields)
+                if !bodyRes.flag("ok") { return ClientReply.Err(bodyRes.text("error"), 0) }
+                urlRes := resolveDeploymentUrl(ctx, http, dep, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                postRes := deployPost(ctx, http, urlRes.text("url"), "/create_usage_limit", Json {}, bodyRes.get("body"))
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                return ClientReply.Ok(toUsageLimit(postRes.get("body").get("usageLimit"), dep, accountId, jsonValue(null)))
+            }
+
+            if typeId == "convex-invite" {
+                tidRes := resolveTeamId(ctx, http, teamCache)
+                if !tidRes.flag("ok") { return ClientReply.Err(tidRes.text("error"), tidRes.num("status")) }
+                tid := tidRes.num("teamId")
+                emailRes := reqField(fields, "email", "an email")
+                if !emailRes.flag("ok") { return ClientReply.Err(emailRes.text("error"), 0) }
+                email := emailRes.text("value")
+                role := fields.text("role") == "admin" ? "admin" : "developer"
+                postRes := mgmtPost(ctx, http, "/teams/" + pathEncode("" + tid) + "/invite_team_member", Json {}, Json { email, role })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                return ClientReply.Ok(makeInstance(
+                    accountId,
+                    typeId,
+                    "" + tid + "/" + email,
+                    email,
+                    Json { email, role: fields.text("role") != "" ? fields.text("role") : "developer", expired: false },
+                    "convex-team",
+                    "" + tid,
+                    ""
+                ))
+            }
+
+            if typeId == "convex-custom-role" {
+                tidRes := resolveTeamId(ctx, http, teamCache)
+                if !tidRes.flag("ok") { return ClientReply.Err(tidRes.text("error"), tidRes.num("status")) }
+                tid := tidRes.num("teamId")
+                actions := listValue(fields.text("actions"))
+                if actions.length == 0 { return ClientReply.Err("Convex plugin: pick at least one permission.", 0) }
+                nameRes := reqField(fields, "name", "a name")
+                if !nameRes.flag("ok") { return ClientReply.Err(nameRes.text("error"), 0) }
+                var body = Json {
+                    name: nameRes.text("value"),
+                    statements: [
+                        Json {
+                            effect: fields.text("effect") == "deny" ? "deny" : "allow",
+                            actions,
+                            resource: fields.text("resource") != "" ? fields.text("resource") : "project:*"
+                        }
+                    ]
+                }
+                if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+                postRes := mgmtPost(ctx, http, "/teams/" + pathEncode("" + tid) + "/create_custom_role", Json {}, body)
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                role := postRes.get("body")
+                stmts := role.get("statements")
+                return ClientReply.Ok(makeInstance(
+                    accountId,
+                    typeId,
+                    "" + tid + "/" + role.text("id"),
+                    role.text("name"),
+                    Json {
+                        name: role.text("name"),
+                        description: role.text("description"),
+                        statementCount: stmts.list().length,
+                        statements: stmts.encode(),
+                        createdAt: isoFromMillis(role.num("createTime"))
+                    },
+                    "convex-team",
+                    "" + tid,
+                    ""
+                ))
+            }
+
+            return ClientReply.Err("Convex plugin: cannot create \"" + typeId + "\".", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            extId := externalIdOf(resourceId)
+            parts := headSplit(extId)
+            first := parts[0]
+            rest := parts[1]
+
+            if typeId == "convex-project" {
+                var body = Json {}
+                if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+                if fields.text("slug") != "" { body = body.set("slug", jsonValue(fields.text("slug"))) }
+                res := mgmtPatch(ctx, http, "/projects/" + pathEncode(extId), Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(toProject(res.get("body"), accountId))
+            }
+
+            if typeId == "convex-deployment" {
+                var body = Json {}
+                if fields.text("deploymentType") != "" { body = body.set("deploymentType", jsonValue(fields.text("deploymentType"))) }
+                if fields.text("class") != "" { body = body.set("class", jsonValue(fields.text("class"))) }
+                if fields.text("reference") != "" { body = body.set("reference", jsonValue(fields.text("reference"))) }
+                for key in ["isDefault", "dashboardEditConfirmation", "sendLogsToClient"] {
+                    b := optBool(fields, key)
+                    if b.kind() == "boolean" { body = body.set(key, b) }
+                }
+                expRes := parseIsoToMs(fields, "expiresAt")
+                if !expRes.flag("ok") { return ClientReply.Err(expRes.text("error"), 0) }
+                if expRes.flag("present") { body = body.set("expiresAt", expRes.get("value")) }
+                res := mgmtPatch(ctx, http, "/deployments/" + pathEncode(extId), Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "convex-env-var" {
+                if fields.text("value") != "" {
+                    urlRes := resolveDeploymentUrl(ctx, http, first, urlCache)
+                    if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                    res := deployPost(ctx, http, urlRes.text("url"), "/update_environment_variables", Json {}, Json {
+                        changes: [Json { name: rest, value: fields.text("value") }]
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+            } else if typeId == "convex-default-env-var" {
+                if fields.text("value") != "" {
+                    sub := headSplit(rest)
+                    res := mgmtPost(ctx, http, "/projects/" + pathEncode(first) + "/update_default_environment_variables", Json {}, Json {
+                        changes: [Json { name: sub[1], deploymentType: sub[0], value: fields.text("value") }]
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+            } else if typeId == "convex-log-stream" {
+                urlRes := resolveDeploymentUrl(ctx, http, first, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                dUrl := urlRes.text("url")
+                curRes := deployGet(ctx, http, dUrl, "/get_log_stream/" + pathEncode(rest), Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                var body = Json { logStreamType: curRes.get("body").text("logStreamType") }
+                if fields.text("url") != "" { body = body.set("url", jsonValue(fields.text("url"))) }
+                if fields.text("format") != "" { body = body.set("format", jsonValue(fields.text("format"))) }
+                if fields.get("service").exists() {
+                    svc := fields.text("service")
+                    body = body.set("service", svc != "" ? jsonValue(svc) : jsonValue(null))
+                }
+                if fields.text("datasetName") != "" { body = body.set("datasetName", jsonValue(fields.text("datasetName"))) }
+                res := deployPost(ctx, http, dUrl, "/update_log_stream/" + pathEncode(rest), Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "convex-usage-limit" {
+                urlRes := resolveDeploymentUrl(ctx, http, first, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                dUrl := urlRes.text("url")
+                limRes := deployGet(ctx, http, dUrl, "/list_usage_limits", Json {})
+                if !limRes.flag("ok") { return ClientReply.Err(limRes.text("error"), limRes.num("status")) }
+                checked := rowsOf(limRes.get("body"), "/list_usage_limits", "usageLimits")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), checked.num("status")) }
+                var current = jsonValue(null)
+                for l in checked.rows("items") {
+                    if l.text("id") == rest { current = l; break }
+                }
+                if !current.present() {
+                    return ClientReply.Err("Convex plugin: the usage limit no longer exists.", 404)
+                }
+                merged := Json {
+                    metric: fields.text("metric") != "" ? fields.text("metric") : current.text("metric"),
+                    window: fields.text("window") != "" ? fields.text("window") : current.text("window"),
+                    limitType: fields.text("limitType") != "" ? fields.text("limitType") : current.text("limitType"),
+                    limit: fields.text("limit") != "" ? fields.text("limit") : "" + current.num("limit"),
+                    enabled: fields.text("enabled") != "" ? fields.text("enabled") : (current.flag("enabled") ? "true" : "false")
+                }
+                bodyRes := usageLimitBody(merged)
+                if !bodyRes.flag("ok") { return ClientReply.Err(bodyRes.text("error"), 0) }
+                res := deployPost(ctx, http, dUrl, "/update_usage_limit/" + pathEncode(rest), Json {}, bodyRes.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "convex-member" {
+                if fields.text("role") != "" {
+                    res := mgmtPost(ctx, http, "/teams/" + pathEncode(first) + "/update_team_member_role", Json {}, Json {
+                        memberId: parseNumber(rest),
+                        role: fields.text("role")
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+            } else if typeId == "convex-custom-role" {
+                rolesRes := paged(ctx, http, "/teams/{team_id}/list_custom_roles", "/teams/" + pathEncode(first) + "/list_custom_roles", Json {})
+                if !rolesRes.flag("ok") { return ClientReply.Err(rolesRes.text("error"), rolesRes.num("status")) }
+                var current = jsonValue(null)
+                for r in rolesRes.rows("items") {
+                    if r.text("id") == rest { current = r; break }
+                }
+                if !current.present() {
+                    return ClientReply.Err("Convex plugin: the role no longer exists.", 404)
+                }
+                var desc = jsonValue(null)
+                if fields.get("description").exists() {
+                    desc = fields.get("description")
+                } else if current.get("description").present() {
+                    desc = current.get("description")
+                }
+                res := mgmtPost(ctx, http, "/teams/" + pathEncode(first) + "/update_custom_role", Json {}, Json {
+                    id: current.num("id"),
+                    name: fields.text("name") != "" ? fields.text("name") : current.text("name"),
+                    description: desc,
+                    statements: current.get("statements")
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else {
+                return ClientReply.Err("Convex plugin: cannot update \"" + typeId + "\".", 0)
+            }
+
+            got := getConvexResource(ctx, http, teamCache, urlCache, typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extId := externalIdOf(resourceId)
+            parts := headSplit(extId)
+            first := parts[0]
+            rest := parts[1]
+
+            if typeId == "convex-project" {
+                res := mgmtPost(ctx, http, "/projects/" + pathEncode(extId) + "/delete", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-deployment" {
+                res := mgmtPost(ctx, http, "/deployments/" + pathEncode(extId) + "/delete", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-env-var" {
+                urlRes := resolveDeploymentUrl(ctx, http, first, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                res := deployPost(ctx, http, urlRes.text("url"), "/update_environment_variables", Json {}, Json {
+                    changes: [Json { name: rest, value: null }]
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-default-env-var" {
+                sub := headSplit(rest)
+                res := mgmtPost(ctx, http, "/projects/" + pathEncode(first) + "/update_default_environment_variables", Json {}, Json {
+                    changes: [Json { name: sub[1], deploymentType: sub[0], value: null }]
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-deploy-key" {
+                listRes := mgmtGet(ctx, http, "/deployments/" + pathEncode(first) + "/list_deploy_keys", Json {})
+                if !listRes.flag("ok") { return ClientReply.Err(listRes.text("error"), listRes.num("status")) }
+                checked := rowsOf(listRes.get("body"), "/deployments/{deployment_name}/list_deploy_keys", "")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), checked.num("status")) }
+                keyRes := findKeyNameById(checked.rows("items"), rest)
+                if !keyRes.flag("ok") { return ClientReply.Err(keyRes.text("error"), keyRes.num("status")) }
+                delRes := mgmtPost(ctx, http, "/deployments/" + pathEncode(first) + "/delete_deploy_key", Json {}, Json { id: keyRes.text("name") })
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-preview-deploy-key" {
+                listRes := mgmtGet(ctx, http, "/projects/" + pathEncode(first) + "/list_preview_deploy_keys", Json { includeManaged: true })
+                if !listRes.flag("ok") { return ClientReply.Err(listRes.text("error"), listRes.num("status")) }
+                checked := rowsOf(listRes.get("body"), "/projects/{project_id}/list_preview_deploy_keys", "items")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), checked.num("status")) }
+                keyRes := findKeyNameById(checked.rows("items"), rest)
+                if !keyRes.flag("ok") { return ClientReply.Err(keyRes.text("error"), keyRes.num("status")) }
+                delRes := mgmtPost(ctx, http, "/projects/" + pathEncode(first) + "/delete_preview_deploy_key", Json {}, Json { id: keyRes.text("name") })
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-custom-domain" {
+                sub := headSplit(rest)
+                delRes := mgmtPost(ctx, http, "/deployments/" + pathEncode(first) + "/delete_custom_domain", Json {}, Json {
+                    domain: sub[1],
+                    requestDestination: sub[0]
+                })
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-log-stream" {
+                urlRes := resolveDeploymentUrl(ctx, http, first, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                delRes := deployPost(ctx, http, urlRes.text("url"), "/delete_log_stream/" + pathEncode(rest), Json {}, jsonValue(null))
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-usage-limit" {
+                urlRes := resolveDeploymentUrl(ctx, http, first, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                delRes := deployPost(ctx, http, urlRes.text("url"), "/delete_usage_limit/" + pathEncode(rest), Json {}, jsonValue(null))
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-invite" {
+                delRes := mgmtPost(ctx, http, "/teams/" + pathEncode(first) + "/cancel_team_member_invite", Json {}, Json { email: rest })
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-custom-role" {
+                delRes := mgmtPost(ctx, http, "/teams/" + pathEncode(first) + "/delete_custom_role", Json {}, Json { id: parseNumber(rest) })
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-access-token" {
+                tokRes := paged(ctx, http, "/teams/{team_id}/list_access_tokens", "/teams/" + pathEncode(first) + "/list_access_tokens", Json {})
+                if !tokRes.flag("ok") { return ClientReply.Err(tokRes.text("error"), tokRes.num("status")) }
+                var tokName = ""
+                for t in tokRes.rows("items") {
+                    if t.text("id") == rest { tokName = t.text("name"); break }
+                }
+                if tokName == "" { return ClientReply.Err("Convex plugin: the token no longer exists.", 404) }
+                delRes := mgmtPost(ctx, http, "/teams/" + pathEncode(first) + "/delete_access_token", Json {}, Json { id: tokName })
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Convex plugin: \"" + typeId + "\" cannot be deleted.", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            extId := externalIdOf(resourceId)
+
+            if typeId == "convex-deployment" && (actionId == "pause" || actionId == "unpause") {
+                urlRes := resolveDeploymentUrl(ctx, http, extId, urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                ep := actionId == "pause" ? "/pause_deployment" : "/unpause_deployment"
+                res := deployPost(ctx, http, urlRes.text("url"), ep, Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-log-stream" && actionId == "rotate-secret" {
+                parts := headSplit(extId)
+                urlRes := resolveDeploymentUrl(ctx, http, parts[0], urlCache)
+                if !urlRes.flag("ok") { return ClientReply.Err(urlRes.text("error"), urlRes.num("status")) }
+                res := deployPost(ctx, http, urlRes.text("url"), "/rotate_webhook_secret/" + pathEncode(parts[1]), Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "convex-invite" && actionId == "resend" {
+                parts := headSplit(extId)
+                tidStr := parts[0]
+                email := parts[1]
+                invRes := paged(ctx, http, "/teams/{team_id}/list_pending_invites", "/teams/" + pathEncode(tidStr) + "/list_pending_invites", Json {})
+                if !invRes.flag("ok") { return ClientReply.Err(invRes.text("error"), invRes.num("status")) }
+                var invite = jsonValue(null)
+                for i in invRes.rows("items") {
+                    if i.text("email") == email { invite = i; break }
+                }
+                if !invite.present() {
+                    return ClientReply.Err("Convex plugin: the invite to " + email + " is no longer pending.", 404)
+                }
+                role := invite.text("role")
+                var customRoleIds: number[] = []
+                for cr in invite.rows("customRoles") {
+                    customRoleIds.push(roleIdOf(cr))
+                }
+                if role == "custom" && customRoleIds.length == 0 {
+                    return ClientReply.Err("Convex plugin: the invite to " + email + " has no custom roles to send again, so it was left as it is.", 0)
+                }
+                cancelRes := mgmtPost(ctx, http, "/teams/" + pathEncode(tidStr) + "/cancel_team_member_invite", Json {}, Json { email })
+                if !cancelRes.flag("ok") { return ClientReply.Err(cancelRes.text("error"), cancelRes.num("status")) }
+                var body = Json { email, role }
+                if role == "custom" { body = body.set("customRoles", jsonValue(customRoleIds)) }
+                sendRes := mgmtPost(ctx, http, "/teams/" + pathEncode(tidStr) + "/invite_team_member", Json {}, body)
+                if !sendRes.flag("ok") {
+                    return ClientReply.Err("Convex plugin: the invite to " + email + " was cancelled but could not be sent again, so they need inviting again. " + sendRes.text("error"), sendRes.num("status"))
+                }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Convex plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\".", 0)
+        },
+
+        capabilities
+    }
+}

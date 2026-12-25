@@ -1,0 +1,1718 @@
+import { jsonValue } from "std/json"
+import { trim, join, len, substring, startsWith, stripPrefix, endsWith, toUpper } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { dict, Dict, sorted, includes, compareText } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    HttpHostServices,
+    PluginClient,
+    httpOf,
+    SecretHostServices
+} from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepIfAble, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    createEcContext,
+    cloudGet,
+    cloudPost,
+    cloudPut,
+    cloudPatch,
+    cloudDelete,
+    serverlessGet,
+    serverlessPost,
+    serverlessPatch,
+    serverlessDelete,
+    billingGet,
+    billingPost,
+    billingDelete,
+    projectTypes,
+    isProjectType,
+    readCursorList,
+    vendorName
+} from "./api"
+import {
+    fetchCostsOverview,
+    fetchElasticCostData,
+    fetchElasticCreditBalance,
+    listOrganizations
+} from "./cost_data"
+import {
+    hotTier,
+    mapBudget,
+    mapDeployment,
+    mapExtension,
+    mapOrganization,
+    mapProject,
+    mapServerlessTrafficFilter,
+    mapTrafficFilter,
+    parseBudgetExternalId,
+    parseProjectExternalId,
+    parseTags,
+    projectTypeLabel,
+    splitList
+} from "./mappers"
+import {
+    costMetricsWindowMs,
+    instanceCostSeries,
+    organizationCostSeries,
+    rangeOrDefault
+} from "./metrics"
+import {
+    deploymentNamesKey,
+    instanceCostsKey,
+    overviewKey,
+    parseJson,
+    regionFiltersKey,
+    renderElasticDetail,
+    renderElasticSidebar,
+    tiersKey,
+    usd
+} from "./render"
+
+func serverlessFilterMaxPages() number {
+    return 50
+}
+
+func isSourceFilterType(fType: string) bool {
+    return fType == "ip" ||
+        fType == "vpce" ||
+        fType == "gcp_private_service_connect_endpoint" ||
+        fType == "psc_endpoint"
+}
+
+func recipientGroups() Json[] {
+    return [
+        Json { id: "organization-admins", label: "Organization admins" },
+        Json { id: "billing-admins", label: "Billing admins" },
+        Json {
+            id: "resource-viewers",
+            label: "Resource viewers",
+            description: "Deployment and project budgets only"
+        },
+        Json {
+            id: "resource-editors",
+            label: "Resource editors",
+            description: "Deployment and project budgets only"
+        },
+        Json {
+            id: "resource-admins",
+            label: "Resource admins",
+            description: "Deployment and project budgets only"
+        }
+    ]
+}
+
+func startOfMonthIso() string {
+    iso := isoFromMillis(now())
+    if len(iso) >= 7 {
+        return substring(iso, 0, 7) + "-01T00:00:00.000Z"
+    }
+    return iso
+}
+
+export func thresholdsToAlerts(value: string) Json[] {
+    var out: Json[] = []
+    for raw in splitList(value) {
+        cleaned := endsWith(raw, "%") ? substring(raw, 0, len(raw) - 1) : raw
+        n := parseNumber(cleaned)
+        if !finite(n) || n <= 0 { continue }
+        out.push(Json {
+            operator: "gte",
+            threshold: round(n),
+            threshold_type: "percentage"
+        })
+    }
+    return out
+}
+
+export func sourcesToRules(sources: string[], existing: Json[]) Json[] {
+    known := dict<string>()
+    for r in existing {
+        src := r.text("source")
+        desc := r.text("description")
+        if src != "" && desc != "" {
+            known.put(src, desc)
+        }
+    }
+    var out: Json[] = []
+    for src in sources {
+        prevDesc := known.getOr(src, "")
+        if prevDesc != "" {
+            out.push(Json { source: src, description: prevDesc })
+        } else {
+            out.push(Json { source: src })
+        }
+    }
+    return out
+}
+
+func regionList(body: Json) Json[] {
+    if body.kind() == "array" { return body.list() }
+    if body.kind() == "object" { return body.rows("items") }
+    return []
+}
+
+func isScopedEmpty(res: Json) bool {
+    if res.flag("incomplete") { return false }
+    st := res.num("status")
+    return st == 403 || st == 404
+}
+
+func fetchDeployment(ctx: Json, http: HttpHostServices, id: string) Json {
+    return cloudGet(
+        ctx,
+        http,
+        "/deployments/" + pathEncode(id),
+        Json { show_plans: true, show_instance_metrics: true },
+        Json {}
+    )
+}
+
+func fetchDeploymentListing(ctx: Json, http: HttpHostServices) Json {
+    path := "/deployments"
+    res := cloudGet(ctx, http, path, Json {}, Json {})
+    if !res.flag("ok") { return res }
+    checked := requireListPage(res.get("body"), vendorName(), path, "deployments")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, incomplete: true, error: checked.text("error"), items: [] }
+    }
+    return Json { ok: true, items: checked.rows("items") }
+}
+
+func fetchDeployments(ctx: Json, http: HttpHostServices) Json {
+    listingRes := fetchDeploymentListing(ctx, http)
+    if !listingRes.flag("ok") { return listingRes }
+    var out: Json[] = []
+    for d in listingRes.rows("items") {
+        did := d.text("id")
+        if did == "" { continue }
+        fullRes := fetchDeployment(ctx, http, did)
+        if fullRes.flag("ok") {
+            out.push(fullRes.get("body"))
+            continue
+        }
+        if fullRes.num("status") == 401 {
+            return fullRes
+        }
+        var esRes = jsonValue(null)
+        for r in d.rows("resources") {
+            if r.text("kind") == "elasticsearch" {
+                esRes = r
+                break
+            }
+        }
+        var esArr: Json[] = []
+        if esRes.kind() == "object" {
+            var meta = Json {}
+            if esRes.text("cloud_id") != "" {
+                meta = meta.set("cloud_id", jsonValue(esRes.text("cloud_id")))
+            }
+            var esObj = Json { info: Json { metadata: meta } }
+            if esRes.text("ref_id") != "" { esObj = esObj.set("ref_id", jsonValue(esRes.text("ref_id"))) }
+            if esRes.text("region") != "" { esObj = esObj.set("region", jsonValue(esRes.text("region"))) }
+            esArr.push(esObj)
+        }
+        var thin = Json { id: did, resources: Json { elasticsearch: esArr } }
+        if d.text("name") != "" { thin = thin.set("name", jsonValue(d.text("name"))) }
+        out.push(thin)
+    }
+    return Json { ok: true, items: out }
+}
+
+func fetchProjectsOfType(ctx: Json, http: HttpHostServices, pType: string) Json {
+    path := "/api/v1/serverless/projects/" + pathEncode(pType)
+    res := readCursorList(path, "items", (send: Json) => {
+        q := send.get("query").kind() == "object" ? send.get("query") : Json {}
+        h := send.get("headers").kind() == "object" ? send.get("headers") : Json {}
+        return serverlessGet(ctx, http, path, q, h)
+    })
+    if !res.flag("ok") {
+        if isScopedEmpty(res) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+    return res
+}
+
+func fetchRulesets(ctx: Json, http: HttpHostServices, region: string) Json {
+    path := "/deployments/traffic-filter/rulesets"
+    var q = Json { include_associations: true }
+    if region != "" { q = q.set("region", jsonValue(region)) }
+    res := cloudGet(ctx, http, path, q, Json {})
+    if !res.flag("ok") { return res }
+    checked := requireListPage(res.get("body"), vendorName(), path, "rulesets")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, incomplete: true, error: checked.text("error"), items: [] }
+    }
+    return Json { ok: true, items: checked.rows("items") }
+}
+
+func fetchServerlessFilters(ctx: Json, http: HttpHostServices) Json {
+    path := "/api/v1/serverless/traffic-filters"
+    var out: Json[] = []
+    var token = ""
+    var page = 0
+    for page < serverlessFilterMaxPages() {
+        headers := token != "" ? Json { "X-Elastic-Next-Page": token } : Json {}
+        res := serverlessGet(ctx, http, path, Json {}, headers)
+        if !res.flag("ok") {
+            st := res.num("status")
+            if page == 0 && (st == 403 || st == 404) {
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        checked := requireListPage(res.get("body"), vendorName(), path, "items")
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, incomplete: true, error: checked.text("error"), items: [] }
+        }
+        for item in checked.rows("items") { out.push(item) }
+        token = res.get("body").text("next_page")
+        if token == "" {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    trunc := listTruncatedError(vendorName(), path, out.length, serverlessFilterMaxPages(), 0)
+    return Json { ok: false, status: 0, incomplete: true, error: trunc.errorMessage(), items: [] }
+}
+
+func fetchBudgets(ctx: Json, http: HttpHostServices, orgId: string) Json {
+    path := "/api/v1/billing/organization/" + pathEncode(orgId) + "/budgets"
+    res := billingGet(ctx, http, path, Json {})
+    if !res.flag("ok") { return res }
+    checked := requireListPage(res.get("body"), vendorName(), path, "")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, incomplete: true, error: checked.text("error"), items: [] }
+    }
+    return Json { ok: true, items: checked.rows("items") }
+}
+
+func loadInstanceNames(ctx: Json, http: HttpHostServices, strictIncomplete: bool) Json {
+    names := dict<string>()
+    depRes := fetchDeploymentListing(ctx, http)
+    if !depRes.flag("ok") {
+        if strictIncomplete && depRes.flag("incomplete") {
+            return Json { ok: false, incomplete: true, error: depRes.text("error") }
+        }
+    } else {
+        for d in depRes.rows("items") {
+            did := d.text("id")
+            if did != "" {
+                names.put(did, d.text("name") != "" ? d.text("name") : did)
+            }
+        }
+    }
+    for pType in projectTypes() {
+        pRes := fetchProjectsOfType(ctx, http, pType)
+        if !pRes.flag("ok") {
+            if strictIncomplete && pRes.flag("incomplete") {
+                return Json { ok: false, incomplete: true, error: pRes.text("error") }
+            }
+        } else {
+            for p in pRes.rows("items") {
+                pid := p.text("id")
+                if pid != "" {
+                    names.put(pid, p.text("name") != "" ? p.text("name") : pid)
+                }
+            }
+        }
+    }
+    var mapObj = Json {}
+    for k in names.keys() {
+        mapObj = mapObj.set(k, jsonValue(names.getOr(k, k)))
+    }
+    return Json { ok: true, names: mapObj }
+}
+
+func jsonToDict(obj: Json) Dict<string> {
+    out := dict<string>()
+    if obj.kind() != "object" { return out }
+    for k in obj.keys() {
+        out.put(k, obj.text(k))
+    }
+    return out
+}
+
+func associateFilter(ctx: Json, http: HttpHostServices, rulesetId: string, deploymentId: string) Json {
+    return cloudPost(
+        ctx,
+        http,
+        "/deployments/traffic-filter/rulesets/" + pathEncode(rulesetId) + "/associations",
+        Json {},
+        Json { entity_type: "deployment", id: deploymentId }
+    )
+}
+
+func dissociateFilter(ctx: Json, http: HttpHostServices, rulesetId: string, deploymentId: string) Json {
+    return cloudDelete(
+        ctx,
+        http,
+        "/deployments/traffic-filter/rulesets/" + pathEncode(rulesetId) + "/associations/deployment/" + pathEncode(deploymentId),
+        Json {}
+    )
+}
+
+func getOrganizationInternal(ctx: Json, http: HttpHostServices, accountId: string, orgId: string) Json {
+    orgsRes := listOrganizations(ctx, http)
+    if !orgsRes.flag("ok") { return orgsRes }
+    var org = Json { id: orgId, name: orgId }
+    for o in orgsRes.rows("items") {
+        if o.text("id") == orgId {
+            org = o
+            break
+        }
+    }
+    ovRes := fetchCostsOverview(ctx, http, orgId)
+    overview := ovRes.flag("ok") && ovRes.get("body").kind() == "object" ? ovRes.get("body") : jsonValue(null)
+    costsRes := billingGet(
+        ctx,
+        http,
+        "/api/v2/billing/organizations/" + pathEncode(orgId) + "/costs/instances",
+        Json {
+            "from": startOfMonthIso(),
+            to: isoFromMillis(now()),
+            include_names: true
+        }
+    )
+    costs := costsRes.flag("ok") && costsRes.get("body").kind() == "object" ? costsRes.get("body") : jsonValue(null)
+    mapped := mapOrganization(accountId, org, overview)
+    var outputs = mapped.get("resolvedOutputs")
+    if overview.present() {
+        outputs = outputs.set(overviewKey(), jsonValue(overview.encode()))
+    }
+    if costs.present() {
+        outputs = outputs.set(instanceCostsKey(), jsonValue(costs.encode()))
+    }
+    return Json { ok: true, resource: mapped.set("resolvedOutputs", outputs) }
+}
+
+func getDeploymentInternal(ctx: Json, http: HttpHostServices, accountId: string, id: string) Json {
+    depRes := fetchDeployment(ctx, http, id)
+    if !depRes.flag("ok") { return depRes }
+    mapped := mapDeployment(accountId, depRes.get("body"))
+    esRef := mapped.get("fields").text("esRefId")
+    region := mapped.get("fields").text("region")
+    var tiers = jsonValue(null)
+    if esRef != "" {
+        tRes := cloudGet(
+            ctx,
+            http,
+            "/deployments/" + pathEncode(id) + "/elasticsearch/" + pathEncode(esRef) + "/tiers",
+            Json {},
+            Json {}
+        )
+        if tRes.flag("ok") && tRes.get("body").kind() == "object" {
+            tiers = tRes.get("body")
+        }
+    }
+    rsRes := fetchRulesets(ctx, http, region)
+    var regFilters: Json[] = []
+    if rsRes.flag("ok") {
+        for r in rsRes.rows("items") {
+            rid := r.text("id")
+            if rid == "" { continue }
+            if region != "" && r.text("region") != region { continue }
+            var rf = Json { id: rid, name: r.text("name") != "" ? r.text("name") : rid }
+            if r.text("type") != "" { rf = rf.set("type", jsonValue(r.text("type"))) }
+            regFilters.push(rf)
+        }
+    }
+    var outputs = mapped.get("resolvedOutputs")
+    if tiers.present() {
+        outputs = outputs.set(tiersKey(), jsonValue(tiers.encode()))
+    }
+    outputs = outputs.set(regionFiltersKey(), jsonValue(jsonValue(regFilters).encode()))
+    return Json { ok: true, resource: mapped.set("resolvedOutputs", outputs) }
+}
+
+func getProjectInternal(ctx: Json, http: HttpHostServices, accountId: string, externalId: string) Json {
+    parsed := parseProjectExternalId(externalId)
+    pType := parsed.text("type")
+    id := parsed.text("id")
+    tEnc := pathEncode(pType)
+    iEnc := pathEncode(id)
+    pRes := serverlessGet(ctx, http, "/api/v1/serverless/projects/" + tEnc + "/" + iEnc, Json {}, Json {})
+    if !pRes.flag("ok") { return pRes }
+    stRes := serverlessGet(ctx, http, "/api/v1/serverless/projects/" + tEnc + "/" + iEnc + "/status", Json {}, Json {})
+    phase := stRes.flag("ok") ? stRes.get("body").text("phase") : ""
+    return Json { ok: true, resource: mapProject(accountId, pType, pRes.get("body"), phase) }
+}
+
+func getResourceInternal(ctx: Json, http: HttpHostServices, typeId: string, resourceId: string, accountId: string) Json {
+    id := externalIdOf(resourceId)
+    if typeId == "organization" {
+        return getOrganizationInternal(ctx, http, accountId, id)
+    }
+    if typeId == "deployment" {
+        return getDeploymentInternal(ctx, http, accountId, id)
+    }
+    if typeId == "project" {
+        return getProjectInternal(ctx, http, accountId, id)
+    }
+    if typeId == "traffic-filter" {
+        res := cloudGet(
+            ctx,
+            http,
+            "/deployments/traffic-filter/rulesets/" + pathEncode(id),
+            Json { include_associations: true },
+            Json {}
+        )
+        if !res.flag("ok") { return res }
+        mapped := mapTrafficFilter(accountId, res.get("body"))
+        namesRes := loadInstanceNames(ctx, http, false)
+        namesObj := namesRes.flag("ok") ? namesRes.get("names") : Json {}
+        outputs := mapped.get("resolvedOutputs").set(deploymentNamesKey(), jsonValue(namesObj.encode()))
+        return Json { ok: true, resource: mapped.set("resolvedOutputs", outputs) }
+    }
+    if typeId == "serverless-traffic-filter" {
+        res := serverlessGet(ctx, http, "/api/v1/serverless/traffic-filters/" + pathEncode(id), Json {}, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapServerlessTrafficFilter(accountId, res.get("body")) }
+    }
+    if typeId == "extension" {
+        res := cloudGet(
+            ctx,
+            http,
+            "/deployments/extensions/" + pathEncode(id),
+            Json { include_deployments: true },
+            Json {}
+        )
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapExtension(accountId, res.get("body")) }
+    }
+    if typeId == "budget" {
+        parsed := parseBudgetExternalId(id)
+        orgId := parsed.text("orgId")
+        budgetId := parsed.text("budgetId")
+        res := billingGet(
+            ctx,
+            http,
+            "/api/v1/billing/organization/" + pathEncode(orgId) + "/budgets/" + pathEncode(budgetId),
+            Json {}
+        )
+        if !res.flag("ok") { return res }
+        namesRes := loadInstanceNames(ctx, http, false)
+        namesDict := namesRes.flag("ok") ? jsonToDict(namesRes.get("names")) : dict<string>()
+        return Json { ok: true, resource: mapBudget(accountId, orgId, res.get("body"), namesDict) }
+    }
+    return Json { ok: false, error: "Elastic Cloud plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func serverlessRegions(ctx: Json, http: HttpHostServices) Json[] {
+    res := serverlessGet(ctx, http, "/api/v1/serverless/regions", Json {}, Json {})
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for r in regionList(res.get("body")) {
+        if r.text("id") != "" { out.push(r) }
+    }
+    return out
+}
+
+func regionPickerField(regions: Json[], description: string) Json {
+    var items: Json[] = []
+    for r in regions {
+        if r.get("project_creation_enabled").kind() == "boolean" && !r.flag("project_creation_enabled") {
+            continue
+        }
+        var locParts: string[] = []
+        if r.text("csp") != "" { locParts.push(toUpper(r.text("csp"))) }
+        if r.text("name") != "" { locParts.push(r.text("name")) }
+        items.push(Json {
+            id: r.text("id"),
+            label: r.text("id"),
+            location: join(locParts, " · ")
+        })
+    }
+    return Json {
+        key: "region",
+        label: "Region",
+        kind: "region-picker",
+        required: true,
+        description,
+        regions: items
+    }
+}
+
+func hostedRegions(ctx: Json, http: HttpHostServices) string[] {
+    var regs: string[] = []
+    depRes := fetchDeploymentListing(ctx, http)
+    if depRes.flag("ok") {
+        for d in depRes.rows("items") {
+            for r in d.rows("resources") {
+                reg := r.text("region")
+                if reg != "" && !includes(regs, reg) { regs.push(reg) }
+            }
+        }
+    }
+    rsRes := fetchRulesets(ctx, http, "")
+    if rsRes.flag("ok") {
+        for r in rsRes.rows("items") {
+            reg := r.text("region")
+            if reg != "" && !includes(regs, reg) { regs.push(reg) }
+        }
+    }
+    return sorted(regs, (a: string, b: string) => compareText(a, b))
+}
+
+func updateDeploymentInternal(ctx: Json, http: HttpHostServices, id: string, fields: Json) Json {
+    deployment := pathEncode(id)
+    if fields.get("name").exists() && trim(fields.text("name")) != "" {
+        res := cloudPut(
+            ctx,
+            http,
+            "/deployments/" + deployment,
+            Json {},
+            Json { name: trim(fields.text("name")), prune_orphans: false }
+        )
+        if !res.flag("ok") { return res }
+    }
+    if fields.get("tags").exists() {
+        res := cloudPut(
+            ctx,
+            http,
+            "/deployments/" + deployment + "/tags",
+            Json {},
+            Json { tags: parseTags(fields.text("tags")) }
+        )
+        if !res.flag("ok") { return res }
+    }
+    hasHotSize := fields.get("hotSizeGb").exists() && fields.text("hotSizeGb") != ""
+    hasHotZones := fields.get("hotZones").exists()
+    if hasHotSize || hasHotZones {
+        dRes := fetchDeployment(ctx, http, id)
+        if !dRes.flag("ok") { return dRes }
+        esList := dRes.get("body").get("resources").rows("elasticsearch")
+        es := esList.length > 0 ? esList[0] : Json {}
+        esRef := es.text("ref_id")
+        if esRef == "" {
+            return Json { ok: false, error: "This deployment has no Elasticsearch resource to resize." }
+        }
+        refEnc := pathEncode(esRef)
+        tiersRes := cloudGet(
+            ctx,
+            http,
+            "/deployments/" + deployment + "/elasticsearch/" + refEnc + "/tiers",
+            Json {},
+            Json {}
+        )
+        if !tiersRes.flag("ok") { return tiersRes }
+        hot := tiersRes.get("body").get("hot_content")
+        current := hotTier(es.get("info").get("plan_info").get("current").get("plan").rows("cluster_topology"))
+
+        var config = Json {}
+        var hasMemoryConfig = false
+        var memSize = 0
+        if hasHotSize {
+            mb := round(parseNumber(fields.text("hotSizeGb")) * 1024)
+            if !finite(mb) || mb <= 0 {
+                return Json { ok: false, error: "Enter a hot tier size in GB." }
+            }
+            sizes := hot.rows("available_sizes")
+            if sizes.length > 0 {
+                var found = false
+                var optLabels: string[] = []
+                for s in sizes {
+                    if s.kind() == "number" {
+                        if s.asNum() == mb { found = true }
+                        optLabels.push("" + (round((s.asNum() / 1024) * 100) / 100))
+                    }
+                }
+                if !found {
+                    return Json {
+                        ok: false,
+                        error: "Elastic Cloud offers these hot tier sizes for this deployment (GB RAM per zone): " + join(optLabels, ", ") + "."
+                    }
+                }
+            }
+            config = config.set("memory_size", jsonValue(mb))
+            hasMemoryConfig = true
+            memSize = mb
+        }
+        var hasZoneConfig = false
+        var zoneCount = 0
+        if hasHotZones && fields.text("hotZones") != "" {
+            zc := parseNumber(fields.text("hotZones"))
+            config = config.set("zone_count", jsonValue(zc))
+            hasZoneConfig = true
+            zoneCount = zc
+        }
+
+        curMem := hot.get("memory_size").kind() == "number"
+            ? hot.num("memory_size")
+            : (current.kind() == "object" && current.get("size").get("value").kind() == "number" ? current.get("size").num("value") : -1)
+        curZones := hot.get("zone_count").kind() == "number"
+            ? hot.num("zone_count")
+            : (current.kind() == "object" && current.get("zone_count").kind() == "number" ? current.num("zone_count") : -1)
+
+        sameMem := (!hasMemoryConfig && curMem < 0) || (hasMemoryConfig && memSize == curMem)
+        sameZones := !hasZoneConfig || zoneCount == curZones
+        if sameMem && sameZones {
+            return Json { ok: true }
+        }
+        patchRes := cloudPatch(
+            ctx,
+            http,
+            "/deployments/" + deployment + "/elasticsearch/" + refEnc + "/tiers",
+            Json {},
+            Json { hot_content: config }
+        )
+        if !patchRes.flag("ok") { return patchRes }
+    }
+    return Json { ok: true }
+}
+
+export func createElasticCloudClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    return createElasticCloudClientWithServices(credentials, services, resourceTypes, secretsOf(services))
+}
+
+export func createElasticCloudClientWithServices(
+    credentials: Json,
+    services: HostServices,
+    resourceTypes: Json[],
+    secretsSvc: SecretHostServices
+) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    ctx := createEcContext(apiKey, caCert)
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "organization" {
+                orgsRes := listOrganizations(ctx, http)
+                if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+                var out: Json[] = []
+                for o in orgsRes.rows("items") {
+                    oid := o.text("id")
+                    ovRes := fetchCostsOverview(ctx, http, oid)
+                    ov := ovRes.flag("ok") && ovRes.get("body").kind() == "object" ? ovRes.get("body") : jsonValue(null)
+                    out.push(mapOrganization(accountId, o, ov))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "deployment" {
+                res := fetchDeployments(ctx, http)
+                if !res.flag("ok") {
+                    if isScopedEmpty(res) { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                var out: Json[] = []
+                for d in res.rows("items") {
+                    out.push(mapDeployment(accountId, d))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "project" {
+                var out: Json[] = []
+                for pType in projectTypes() {
+                    res := fetchProjectsOfType(ctx, http, pType)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    for p in res.rows("items") {
+                        if p.text("id") == "" { continue }
+                        out.push(mapProject(accountId, pType, p, ""))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "traffic-filter" {
+                res := fetchRulesets(ctx, http, "")
+                if !res.flag("ok") {
+                    if isScopedEmpty(res) { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                var out: Json[] = []
+                for r in res.rows("items") {
+                    out.push(mapTrafficFilter(accountId, r))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "serverless-traffic-filter" {
+                res := fetchServerlessFilters(ctx, http)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for t in res.rows("items") {
+                    out.push(mapServerlessTrafficFilter(accountId, t))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "extension" {
+                path := "/deployments/extensions"
+                res := cloudGet(ctx, http, path, Json {}, Json {})
+                if !res.flag("ok") {
+                    if isScopedEmpty(res) { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(res.text("error"), res.num("status"))
+                }
+                checked := requireListPage(res.get("body"), vendorName(), path, "extensions")
+                if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                var out: Json[] = []
+                for e in checked.rows("items") {
+                    out.push(mapExtension(accountId, e))
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "budget" {
+                orgsRes := listOrganizations(ctx, http)
+                if !orgsRes.flag("ok") {
+                    if isScopedEmpty(orgsRes) { return ClientReply.Ok(jsonValue([])) }
+                    return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status"))
+                }
+                namesRes := loadInstanceNames(ctx, http, true)
+                if !namesRes.flag("ok") { return ClientReply.Err(namesRes.text("error"), 0) }
+                namesDict := jsonToDict(namesRes.get("names"))
+                var out: Json[] = []
+                for o in orgsRes.rows("items") {
+                    oid := o.text("id")
+                    bRes := fetchBudgets(ctx, http, oid)
+                    if !bRes.flag("ok") {
+                        if isScopedEmpty(bRes) { continue }
+                        return ClientReply.Err(bRes.text("error"), bRes.num("status"))
+                    }
+                    for b in bRes.rows("items") {
+                        out.push(mapBudget(accountId, oid, b, namesDict))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            return ClientReply.Err("Elastic Cloud plugin: unknown resource type \"" + typeId + "\"", 0)
+        },
+
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(ctx, http, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if typeId == "project" && outputKey == "password" {
+                kept := readKept(secretsSvc, resourceId, "password")
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                if kept.text("value") != "" { return ClientReply.Ok(kept.get("value")) }
+                return ClientReply.Err("Elastic Cloud only shows a project's admin password when the project is created or its credentials are reset. Use Reset credentials to issue a new one.", 0)
+            }
+            res := getResourceInternal(ctx, http, typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            resource := res.get("resource")
+            outVal := resource.get("resolvedOutputs").get(outputKey)
+            if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+            fVal := resource.get("fields").get(outputKey)
+            if fVal.present() { return ClientReply.Ok(jsonValue(fVal.asText())) }
+            return ClientReply.Err("Elastic Cloud plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceInternal(ctx, http, resourceTypeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+            if resourceTypeId == "organization" {
+                mtd := usd(f.get("monthToDate"))
+                hr := usd(f.get("hourlyRate"))
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Month to Date", value: mtd != "" ? mtd : "—" },
+                    Json { label: "Hourly Rate", value: hr != "" ? hr : "—" }
+                ]))
+            }
+            if resourceTypeId == "deployment" {
+                instances := parseJson(f.get("instancesJson")).list()
+                var maxPressure = -1
+                var maxDisk = -1
+                for inst in instances {
+                    if inst.get("memoryPressure").kind() == "number" {
+                        p := inst.num("memoryPressure")
+                        if p > maxPressure { maxPressure = p }
+                    }
+                    if inst.get("diskAvailableMb").kind() == "number" &&
+                        inst.num("diskAvailableMb") > 0 &&
+                        inst.get("diskUsedMb").kind() == "number" {
+                        d := round((inst.num("diskUsedMb") / inst.num("diskAvailableMb")) * 100)
+                        if d > maxDisk { maxDisk = d }
+                    }
+                }
+                healthy := !(f.get("healthy").kind() == "boolean" && !f.flag("healthy"))
+                var pressStat = Json {
+                    label: "JVM Memory Pressure",
+                    value: maxPressure >= 0 ? "" + maxPressure + "%" : "—"
+                }
+                if maxPressure >= 75 {
+                    pressStat = pressStat.set("variant", jsonValue("status-error"))
+                } else if maxPressure >= 60 {
+                    pressStat = pressStat.set("variant", jsonValue("status-degraded"))
+                }
+                return ClientReply.Ok(jsonValue([
+                    Json {
+                        label: "Health",
+                        value: healthy ? "Healthy" : "Unhealthy",
+                        variant: healthy ? "status-healthy" : "status-error"
+                    },
+                    pressStat,
+                    Json { label: "Disk Used", value: maxDisk >= 0 ? "" + maxDisk + "%" : "—" },
+                    Json { label: "Version", value: f.get("version").present() ? f.text("version") : "—" }
+                ]))
+            }
+            if resourceTypeId == "project" {
+                var stats: Json[] = [
+                    Json { label: "Status", value: f.get("phase").present() ? f.text("phase") : "—" },
+                    Json { label: "Type", value: f.get("projectType").present() ? f.text("projectType") : "—" }
+                ]
+                if f.get("searchPower").present() {
+                    stats.push(Json { label: "Search Power", value: f.text("searchPower") })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if resourceTypeId == "budget" {
+                active := !(f.get("active").kind() == "boolean" && !f.flag("active"))
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Monthly", value: f.get("amount").present() ? f.text("amount") + " ECU" : "—" },
+                    Json { label: "Active", value: active ? "Yes" : "No" }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            id := externalIdOf(resourceId)
+            metricRange := rangeOrDefault(timeRange, costMetricsWindowMs())
+
+            if resourceTypeId == "organization" {
+                res := organizationCostSeries(ctx, http, id, metricRange)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(res.get("series"))
+            }
+            if resourceTypeId == "deployment" || resourceTypeId == "project" {
+                var instanceId = id
+                var instanceType = "deployments"
+                var orgHint = ""
+                if resourceTypeId == "project" {
+                    parsed := parseProjectExternalId(id)
+                    pType := parsed.text("type")
+                    instanceId = parsed.text("id")
+                    instanceType = "projects"
+                    pRes := serverlessGet(
+                        ctx,
+                        http,
+                        "/api/v1/serverless/projects/" + pathEncode(pType) + "/" + pathEncode(instanceId),
+                        Json {},
+                        Json {}
+                    )
+                    if pRes.flag("ok") {
+                        orgHint = pRes.get("body").get("metadata").text("organization_id")
+                    }
+                }
+                var orgIds: string[] = []
+                if orgHint != "" {
+                    orgIds.push(orgHint)
+                } else {
+                    orgsRes := listOrganizations(ctx, http)
+                    if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+                    for o in orgsRes.rows("items") {
+                        if o.text("id") != "" { orgIds.push(o.text("id")) }
+                    }
+                }
+                var lastErr = ""
+                for oid in orgIds {
+                    res := instanceCostSeries(ctx, http, oid, instanceId, instanceType, metricRange)
+                    if res.flag("ok") { return ClientReply.Ok(res.get("series")) }
+                    lastErr = res.text("error")
+                }
+                if lastErr != "" { return ClientReply.Err(lastErr, 0) }
+                return ClientReply.Ok(jsonValue([]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("costRange").kind() == "object"
+                    ? opts.get("costRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            res := fetchElasticCostData(ctx, http, costRange, 0)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+
+        fetchCreditBalance: (_opts: Json) => {
+            res := fetchElasticCreditBalance(ctx, http, 0)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "project" {
+                regions := serverlessRegions(ctx, http)
+                var ptOpts: Json[] = []
+                for t in projectTypes() {
+                    ptOpts.push(Json { id: t, label: projectTypeLabel(t) })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "my-project" },
+                        Json {
+                            key: "projectType",
+                            label: "Project type",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "elasticsearch",
+                            options: ptOpts
+                        },
+                        regionPickerField(regions, "Where the project runs. It cannot be moved later."),
+                        Json {
+                            key: "optimizedFor",
+                            label: "Optimized for",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "general_purpose",
+                            showWhen: Json { fieldKey: "projectType", fieldValue: "elasticsearch" },
+                            options: [
+                                Json {
+                                    id: "general_purpose",
+                                    label: "General purpose",
+                                    description: "Full-text search, sparse vectors and compressed dense vectors"
+                                },
+                                Json {
+                                    id: "vector",
+                                    label: "Vector",
+                                    description: "Uncompressed, high-dimensional dense vectors"
+                                }
+                            ]
+                        },
+                        Json {
+                            key: "productTier",
+                            label: "Product tier",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "complete",
+                            showWhen: Json { fieldKey: "projectType", fieldValue: "observability" },
+                            options: [
+                                Json { id: "complete", label: "Complete" },
+                                Json { id: "logs_essentials", label: "Logs Essentials" }
+                            ]
+                        }
+                    ]
+                })
+            }
+            if typeId == "traffic-filter" {
+                regs := hostedRegions(ctx, http)
+                var regOpts: Json[] = []
+                for r in regs { regOpts.push(Json { id: r, label: r }) }
+                depRes := fetchDeploymentListing(ctx, http)
+                var depPolicies: Json[] = []
+                if depRes.flag("ok") {
+                    for d in depRes.rows("items") {
+                        did := d.text("id")
+                        if did == "" { continue }
+                        var cat = "Deployments"
+                        for r in d.rows("resources") {
+                            if r.text("region") != "" {
+                                cat = r.text("region")
+                                break
+                            }
+                        }
+                        depPolicies.push(Json {
+                            id: did,
+                            label: d.text("name") != "" ? d.text("name") : did,
+                            category: cat
+                        })
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "office-ips" },
+                        Json {
+                            key: "region",
+                            label: "Region",
+                            kind: "select",
+                            required: true,
+                            description: "A ruleset only applies to deployments in its own region. The list shows the regions your deployments run in.",
+                            options: regOpts
+                        },
+                        Json {
+                            key: "sources",
+                            label: "Allowed IP addresses or CIDR ranges",
+                            kind: "string-list",
+                            required: true,
+                            placeholder: "203.0.113.0/24",
+                            addLabel: "Add source"
+                        },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "includeByDefault",
+                            label: "Apply to new deployments",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "No" },
+                                Json {
+                                    id: "true",
+                                    label: "Yes",
+                                    description: "New deployments in this region get it automatically"
+                                }
+                            ]
+                        },
+                        Json {
+                            key: "deploymentIds",
+                            label: "Apply to deployments",
+                            kind: "policy-picker",
+                            required: false,
+                            description: "Only deployments in the selected region can use the filter.",
+                            policies: depPolicies
+                        }
+                    ]
+                })
+            }
+            if typeId == "serverless-traffic-filter" {
+                regions := serverlessRegions(ctx, http)
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "office-ips" },
+                        regionPickerField(regions, "A filter only applies to projects in its own region."),
+                        Json {
+                            key: "sources",
+                            label: "Allowed IP addresses or CIDR ranges",
+                            kind: "string-list",
+                            required: true,
+                            placeholder: "203.0.113.0/24",
+                            addLabel: "Add source"
+                        },
+                        Json { key: "description", label: "Description", kind: "text", required: false },
+                        Json {
+                            key: "includeByDefault",
+                            label: "Apply to new projects",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "No" },
+                                Json { id: "true", label: "Yes" }
+                            ]
+                        }
+                    ]
+                })
+            }
+            if typeId == "extension" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Name",
+                            kind: "text",
+                            required: true,
+                            placeholder: "my-synonyms",
+                            description: "Letters, digits, dots, dashes and underscores only."
+                        },
+                        Json {
+                            key: "extensionType",
+                            label: "Type",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "bundle",
+                            options: [
+                                Json { id: "bundle", label: "Bundle", description: "Scripts, dictionaries or synonym files" },
+                                Json { id: "plugin", label: "Plugin", description: "A compiled Elasticsearch plugin" }
+                            ]
+                        },
+                        Json {
+                            key: "version",
+                            label: "Elasticsearch version",
+                            kind: "text",
+                            required: true,
+                            placeholder: "8.*",
+                            description: "The exact version for plugins (8.15.0); bundles accept a wildcard (8.*)."
+                        },
+                        Json {
+                            key: "downloadUrl",
+                            label: "Download URL",
+                            kind: "text",
+                            required: true,
+                            placeholder: "https://example.com/my-bundle.zip",
+                            description: "A public URL Elastic Cloud downloads the ZIP archive from."
+                        },
+                        Json { key: "description", label: "Description", kind: "text", required: false }
+                    ]
+                })
+            }
+            if typeId == "budget" {
+                orgsRes := listOrganizations(ctx, http)
+                if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+                orgs := orgsRes.rows("items")
+                namesRes := loadInstanceNames(ctx, http, false)
+                namesObj := namesRes.flag("ok") ? namesRes.get("names") : Json {}
+                firstOrgId := orgs.length > 0 ? orgs[0].text("id") : ""
+
+                var orgField = Json {
+                    key: "organizationId",
+                    label: "Organization",
+                    kind: "text",
+                    required: true,
+                    hidden: true,
+                    defaultValue: firstOrgId
+                }
+                if orgs.length > 1 {
+                    var orgOpts: Json[] = []
+                    for o in orgs {
+                        oid := o.text("id")
+                        orgOpts.push(Json { id: oid, label: o.text("name") != "" ? o.text("name") : oid })
+                    }
+                    orgField = Json {
+                        key: "organizationId",
+                        label: "Organization",
+                        kind: "select",
+                        required: true,
+                        defaultValue: firstOrgId,
+                        options: orgOpts
+                    }
+                }
+
+                var scopeEntries: Json[] = []
+                for k in namesObj.keys() {
+                    scopeEntries.push(Json { id: k, label: namesObj.text(k) })
+                }
+                sortedScopes := sorted(scopeEntries, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+                var scopeOpts: Json[] = [Json { id: "organization", label: "The whole organization" }]
+                for s in sortedScopes { scopeOpts.push(s) }
+
+                return ClientReply.Ok(Json {
+                    fields: [
+                        orgField,
+                        Json { key: "name", label: "Name", kind: "text", required: false, placeholder: "Production" },
+                        Json {
+                            key: "amount",
+                            label: "Monthly amount (ECU)",
+                            kind: "number",
+                            required: true,
+                            minValue: 1,
+                            description: "One ECU has a nominal value of $1.00."
+                        },
+                        Json {
+                            key: "scope",
+                            label: "Applies to",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "organization",
+                            options: scopeOpts
+                        },
+                        Json {
+                            key: "alertThresholds",
+                            label: "Alert at (% of budget)",
+                            kind: "string-list",
+                            required: false,
+                            defaultValue: "50,80,100",
+                            addLabel: "Add threshold"
+                        },
+                        Json {
+                            key: "recipients",
+                            label: "Who gets alerts",
+                            kind: "policy-picker",
+                            required: false,
+                            description: "Organization and billing admins are notified when nothing is picked. Resource roles only apply to deployment and project budgets.",
+                            policies: recipientGroups()
+                        }
+                    ]
+                })
+            }
+            return ClientReply.Err("Elastic Cloud plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "project" {
+                pType := fields.text("projectType") != "" ? fields.text("projectType") : "elasticsearch"
+                if !isProjectType(pType) {
+                    return ClientReply.Err("Unknown project type \"" + pType + "\"", 0)
+                }
+                var body = Json {
+                    name: trim(fields.text("name")),
+                    region_id: fields.text("region")
+                }
+                if pType == "elasticsearch" && fields.text("optimizedFor") != "" {
+                    body = body.set("optimized_for", jsonValue(fields.text("optimizedFor")))
+                }
+                if pType == "observability" && fields.text("productTier") != "" {
+                    body = body.set("product_tier", jsonValue(fields.text("productTier")))
+                }
+                res := serverlessPost(ctx, http, "/api/v1/serverless/projects/" + pathEncode(pType), Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                created := res.get("body")
+                resource := mapProject(accountId, pType, created, "initializing")
+                pw := created.get("credentials").text("password")
+                if pw != "" {
+                    kept := keepIfAble(secretsSvc, resource.text("id"), "password", pw)
+                    if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                }
+                return ClientReply.Ok(resource)
+            }
+            if typeId == "traffic-filter" {
+                var body = Json {
+                    name: trim(fields.text("name")),
+                    "type": "ip",
+                    region: fields.text("region"),
+                    include_by_default: fields.text("includeByDefault") == "true",
+                    rules: sourcesToRules(splitList(fields.text("sources")), [])
+                }
+                if fields.text("description") != "" {
+                    body = body.set("description", jsonValue(fields.text("description")))
+                }
+                res := cloudPost(ctx, http, "/deployments/traffic-filter/rulesets", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                rulesetId := res.get("body").text("id")
+                depIds := parseJson(fields.get("deploymentIds")).list()
+                for d in depIds {
+                    did := d.asText()
+                    if did != "" {
+                        aRes := associateFilter(ctx, http, rulesetId, did)
+                        if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+                    }
+                }
+                got := getResourceInternal(ctx, http, "traffic-filter", accountId + ":traffic-filter:" + rulesetId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+            if typeId == "serverless-traffic-filter" {
+                var body = Json {
+                    name: trim(fields.text("name")),
+                    "type": "ip",
+                    region: fields.text("region"),
+                    include_by_default: fields.text("includeByDefault") == "true",
+                    rules: sourcesToRules(splitList(fields.text("sources")), [])
+                }
+                if fields.text("description") != "" {
+                    body = body.set("description", jsonValue(fields.text("description")))
+                }
+                res := serverlessPost(ctx, http, "/api/v1/serverless/traffic-filters", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapServerlessTrafficFilter(accountId, res.get("body")))
+            }
+            if typeId == "extension" {
+                extType := fields.text("extensionType") != "" ? fields.text("extensionType") : "bundle"
+                var body = Json {
+                    name: trim(fields.text("name")),
+                    extension_type: extType,
+                    version: trim(fields.text("version")),
+                    download_url: trim(fields.text("downloadUrl"))
+                }
+                if fields.text("description") != "" {
+                    body = body.set("description", jsonValue(fields.text("description")))
+                }
+                res := cloudPost(ctx, http, "/deployments/extensions", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapExtension(accountId, res.get("body")))
+            }
+            if typeId == "budget" {
+                var orgId = fields.text("organizationId")
+                if orgId == "" {
+                    orgsRes := listOrganizations(ctx, http)
+                    if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+                    orgs := orgsRes.rows("items")
+                    if orgs.length > 0 { orgId = orgs[0].text("id") }
+                }
+                if orgId == "" {
+                    return ClientReply.Err("This API key cannot see an Elastic Cloud organization.", 0)
+                }
+                scope := fields.text("scope") != "" ? fields.text("scope") : "organization"
+                recipients := parseJson(fields.get("recipients")).list()
+                amount := round(parseNumber(fields.text("amount")))
+                if !finite(amount) || amount <= 0 {
+                    return ClientReply.Err("Enter a monthly amount greater than zero.", 0)
+                }
+                var body = Json {
+                    amount,
+                    period: "monthly",
+                    active: true,
+                    scope_type: scope == "organization" ? "organization" : "cloud_resource",
+                    scope_values: scope == "organization" ? [orgId] : [scope],
+                    alerts: thresholdsToAlerts(fields.text("alertThresholds"))
+                }
+                if trim(fields.text("name")) != "" {
+                    body = body.set("name", jsonValue(trim(fields.text("name"))))
+                }
+                if recipients.length > 0 {
+                    body = body.set("recipient_group", jsonValue(recipients))
+                }
+                res := billingPost(ctx, http, "/api/v1/billing/organization/" + pathEncode(orgId) + "/budget", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                newId := res.get("body").text("id")
+                got := getResourceInternal(ctx, http, "budget", accountId + ":budget:" + orgId + "/" + newId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+            return ClientReply.Err("Elastic Cloud plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            id := externalIdOf(resourceId)
+
+            if typeId == "deployment" {
+                upd := updateDeploymentInternal(ctx, http, id, fields)
+                if !upd.flag("ok") { return ClientReply.Err(upd.text("error"), upd.num("status")) }
+                got := getResourceInternal(ctx, http, "deployment", resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+            if typeId == "project" {
+                parsed := parseProjectExternalId(id)
+                pType := parsed.text("type")
+                projectId := parsed.text("id")
+                tEnc := pathEncode(pType)
+                iEnc := pathEncode(projectId)
+                var body = Json {}
+                if fields.get("name").exists() {
+                    body = body.set("name", jsonValue(trim(fields.text("name"))))
+                }
+                if fields.get("searchPower").exists() && fields.text("searchPower") != "" {
+                    if pType != "elasticsearch" && pType != "vectordb" {
+                        return ClientReply.Err("Search power only applies to Elasticsearch and Vector Database projects.", 0)
+                    }
+                    power := round(parseNumber(fields.text("searchPower")))
+                    if !finite(power) || power < 28 || power > 3000 {
+                        return ClientReply.Err("Search power must be between 28 and 3000.", 0)
+                    }
+                    body = body.set("search_lake", Json { search_power: power })
+                }
+                if fields.get("tags").exists() {
+                    curRes := serverlessGet(ctx, http, "/api/v1/serverless/projects/" + tEnc + "/" + iEnc, Json {}, Json {})
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    curTags := curRes.get("body").get("metadata").get("tags")
+                    nextMap := dict<string>()
+                    for t in parseTags(fields.text("tags")) {
+                        nextMap.put(t.text("key"), t.text("value"))
+                    }
+                    var patchTags = Json {}
+                    if curTags.kind() == "object" {
+                        for k in curTags.keys() {
+                            if !nextMap.has(k) {
+                                patchTags = patchTags.set(k, jsonValue(null))
+                            }
+                        }
+                    }
+                    for k in nextMap.keys() {
+                        v := nextMap.getOr(k, "")
+                        patchTags = patchTags.set(k, v != "" ? jsonValue(v) : jsonValue(null))
+                    }
+                    if patchTags.keys().length > 0 {
+                        body = body.set("metadata", Json { tags: patchTags })
+                    }
+                }
+                if body.keys().length > 0 {
+                    pRes := serverlessPatch(ctx, http, "/api/v1/serverless/projects/" + tEnc + "/" + iEnc, Json {}, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                got := getResourceInternal(ctx, http, "project", resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+            if typeId == "traffic-filter" {
+                curRes := cloudGet(ctx, http, "/deployments/traffic-filter/rulesets/" + pathEncode(id), Json {}, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := curRes.get("body")
+                var rules = current.rows("rules")
+                if fields.get("sources").exists() {
+                    curType := current.text("type") != "" ? current.text("type") : "ip"
+                    if !isSourceFilterType(curType) {
+                        return ClientReply.Err("This filter's rules are private endpoint or remote cluster rules; change them in the Elastic Cloud console.", 0)
+                    }
+                    rules = sourcesToRules(splitList(fields.text("sources")), rules)
+                }
+                var cleanRules: Json[] = []
+                for r in rules {
+                    cleanRules.push(r.dropKey("id"))
+                }
+                body := Json {
+                    name: fields.get("name").exists() ? trim(fields.text("name")) : current.text("name"),
+                    description: fields.get("description").exists() ? fields.text("description") : current.text("description"),
+                    "type": current.get("type"),
+                    region: current.get("region"),
+                    include_by_default: fields.get("includeByDefault").exists()
+                        ? fields.text("includeByDefault") == "true"
+                        : current.flag("include_by_default"),
+                    rules: cleanRules
+                }
+                putRes := cloudPut(ctx, http, "/deployments/traffic-filter/rulesets/" + pathEncode(id), Json {}, body)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                got := getResourceInternal(ctx, http, "traffic-filter", resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+            if typeId == "serverless-traffic-filter" {
+                var body = Json {}
+                if fields.get("name").exists() {
+                    body = body.set("name", jsonValue(trim(fields.text("name"))))
+                }
+                if fields.get("description").exists() {
+                    body = body.set("description", jsonValue(fields.text("description")))
+                }
+                if fields.get("includeByDefault").exists() {
+                    body = body.set("include_by_default", jsonValue(fields.text("includeByDefault") == "true"))
+                }
+                if fields.get("sources").exists() {
+                    curRes := serverlessGet(ctx, http, "/api/v1/serverless/traffic-filters/" + pathEncode(id), Json {}, Json {})
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    current := curRes.get("body")
+                    if current.text("type") == "private_endpoint" {
+                        return ClientReply.Err("Azure Private Link rules are not source lists; change them in the Elastic Cloud console.", 0)
+                    }
+                    body = body.set("rules", jsonValue(sourcesToRules(splitList(fields.text("sources")), current.rows("rules"))))
+                }
+                pRes := serverlessPatch(ctx, http, "/api/v1/serverless/traffic-filters/" + pathEncode(id), Json {}, body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                if pRes.get("body").text("id") != "" {
+                    return ClientReply.Ok(mapServerlessTrafficFilter(accountId, pRes.get("body")))
+                }
+                got := getResourceInternal(ctx, http, typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+            if typeId == "extension" {
+                curRes := cloudGet(ctx, http, "/deployments/extensions/" + pathEncode(id), Json {}, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := curRes.get("body")
+                dlUrl := fields.get("downloadUrl").exists() ? fields.text("downloadUrl") : current.text("download_url")
+                var body = Json {
+                    name: fields.get("name").exists() ? trim(fields.text("name")) : current.text("name"),
+                    description: fields.get("description").exists() ? fields.text("description") : current.text("description"),
+                    version: fields.get("version").exists() ? trim(fields.text("version")) : current.text("version"),
+                    extension_type: current.get("extension_type")
+                }
+                if dlUrl != "" {
+                    body = body.set("download_url", jsonValue(dlUrl))
+                }
+                pRes := cloudPost(ctx, http, "/deployments/extensions/" + pathEncode(id), Json {}, body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                return ClientReply.Ok(mapExtension(accountId, pRes.get("body")))
+            }
+            if typeId == "budget" {
+                parsed := parseBudgetExternalId(id)
+                orgId := parsed.text("orgId")
+                budgetId := parsed.text("budgetId")
+                curRes := billingGet(
+                    ctx,
+                    http,
+                    "/api/v1/billing/organization/" + pathEncode(orgId) + "/budgets/" + pathEncode(budgetId),
+                    Json {}
+                )
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := curRes.get("body")
+                amount := fields.get("amount").exists()
+                    ? round(parseNumber(fields.text("amount")))
+                    : (current.get("amount").kind() == "number" ? current.num("amount") : 0)
+                if !finite(amount) || amount <= 0 {
+                    return ClientReply.Err("Enter a monthly amount greater than zero.", 0)
+                }
+                var alerts: Json[] = []
+                if fields.get("alertThresholds").exists() {
+                    for a in thresholdsToAlerts(fields.text("alertThresholds")) {
+                        alerts.push(a)
+                    }
+                    for a in current.rows("alerts") {
+                        if a.text("threshold_type") == "amount" {
+                            alerts.push(Json {
+                                operator: a.get("operator"),
+                                threshold: a.get("threshold"),
+                                threshold_type: a.get("threshold_type")
+                            })
+                        }
+                    }
+                } else {
+                    for a in current.rows("alerts") {
+                        alerts.push(Json {
+                            operator: a.get("operator"),
+                            threshold: a.get("threshold"),
+                            threshold_type: a.get("threshold_type")
+                        })
+                    }
+                }
+                active := fields.get("active").exists()
+                    ? fields.text("active") == "true"
+                    : !(current.get("active").kind() == "boolean" && !current.flag("active"))
+                period := current.text("period") != "" ? current.text("period") : "monthly"
+                scopeType := current.text("scope_type") != "" ? current.text("scope_type") : "organization"
+                scopeValues := current.get("scope_values").kind() == "array"
+                    ? current.get("scope_values")
+                    : jsonValue([orgId])
+                var body = Json {
+                    amount,
+                    period,
+                    active,
+                    scope_type: scopeType,
+                    scope_values: scopeValues,
+                    alerts
+                }
+                if fields.get("name").exists() {
+                    if trim(fields.text("name")) != "" {
+                        body = body.set("name", jsonValue(trim(fields.text("name"))))
+                    }
+                } else if current.text("name") != "" {
+                    body = body.set("name", jsonValue(current.text("name")))
+                }
+                if current.rows("recipient_group").length > 0 {
+                    body = body.set("recipient_group", current.get("recipient_group"))
+                }
+                pRes := billingPost(
+                    ctx,
+                    http,
+                    "/api/v1/billing/organization/" + pathEncode(orgId) + "/budget/" + pathEncode(budgetId),
+                    Json {},
+                    body
+                )
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                got := getResourceInternal(ctx, http, "budget", resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+            return ClientReply.Err("Elastic Cloud plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+        },
+
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            id := externalIdOf(resourceId)
+
+            if typeId == "deployment" {
+                res := cloudPost(ctx, http, "/deployments/" + pathEncode(id) + "/_shutdown", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "project" {
+                parsed := parseProjectExternalId(id)
+                res := serverlessDelete(
+                    ctx,
+                    http,
+                    "/api/v1/serverless/projects/" + pathEncode(parsed.text("type")) + "/" + pathEncode(parsed.text("id")),
+                    Json {}
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "traffic-filter" {
+                res := cloudDelete(
+                    ctx,
+                    http,
+                    "/deployments/traffic-filter/rulesets/" + pathEncode(id),
+                    Json { ignore_associations: true }
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "serverless-traffic-filter" {
+                res := serverlessDelete(ctx, http, "/api/v1/serverless/traffic-filters/" + pathEncode(id), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "extension" {
+                res := cloudDelete(ctx, http, "/deployments/extensions/" + pathEncode(id), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "budget" {
+                parsed := parseBudgetExternalId(id)
+                res := billingDelete(
+                    ctx,
+                    http,
+                    "/api/v1/billing/organization/" + pathEncode(parsed.text("orgId")) + "/budgets/" + pathEncode(parsed.text("budgetId")),
+                    Json {}
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Elastic Cloud plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+
+            if typeId == "deployment" {
+                if actionId == "restart-elasticsearch" || actionId == "restart-kibana" {
+                    kind := actionId == "restart-kibana" ? "kibana" : "elasticsearch"
+                    dRes := fetchDeployment(ctx, http, id)
+                    if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                    resList := dRes.get("body").get("resources").rows(kind)
+                    refId := resList.length > 0 ? resList[0].text("ref_id") : ""
+                    if refId == "" {
+                        label := kind == "kibana" ? "Kibana" : "Elasticsearch"
+                        return ClientReply.Err("This deployment has no " + label + " resource.", 0)
+                    }
+                    pRes := cloudPost(
+                        ctx,
+                        http,
+                        "/deployments/" + pathEncode(id) + "/" + pathEncode(kind) + "/" + pathEncode(refId) + "/_restart",
+                        Json {},
+                        jsonValue(null)
+                    )
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                    return ClientReply.Void
+                }
+                if startsWith(actionId, "attach-filter:") {
+                    res := associateFilter(ctx, http, stripPrefix(actionId, "attach-filter:"), id)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if startsWith(actionId, "detach-filter:") {
+                    res := dissociateFilter(ctx, http, stripPrefix(actionId, "detach-filter:"), id)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+            if typeId == "traffic-filter" && startsWith(actionId, "detach-deployment:") {
+                res := dissociateFilter(ctx, http, id, stripPrefix(actionId, "detach-deployment:"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "project" {
+                parsed := parseProjectExternalId(id)
+                tEnc := pathEncode(parsed.text("type"))
+                iEnc := pathEncode(parsed.text("id"))
+                if actionId == "resume" {
+                    res := serverlessPost(
+                        ctx,
+                        http,
+                        "/api/v1/serverless/projects/" + tEnc + "/" + iEnc + "/_resume",
+                        Json {},
+                        jsonValue(null)
+                    )
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "reset-credentials" {
+                    res := serverlessPost(
+                        ctx,
+                        http,
+                        "/api/v1/serverless/projects/" + tEnc + "/" + iEnc + "/_reset-credentials",
+                        Json {},
+                        jsonValue(null)
+                    )
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    pw := res.get("body").text("password")
+                    if pw != "" {
+                        if !canKeep(secretsSvc) {
+                            return ClientReply.Err("The credentials were reset, but this host cannot store the new password. Reset them again from the Elastic Cloud console to see it.", 0)
+                        }
+                        kept := keepValue(secretsSvc, resourceId, "password", pw)
+                        if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                    }
+                    return ClientReply.Void
+                }
+            }
+            return ClientReply.Err("Elastic Cloud plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+
+        renderDetail: (resource: Json) => ClientReply.Ok(renderElasticDetail(resource, resourceTypes)),
+
+        renderSidebarItem: (resource: Json) => renderElasticSidebar(resource)
+    }
+}

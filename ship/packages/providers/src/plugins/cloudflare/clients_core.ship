@@ -1,0 +1,1593 @@
+import { jsonValue, readJson } from "std/json"
+import { utf8 } from "std/bytes"
+import {
+    trim, split, join, len, substring, endsWith, indexOf, replace, toUpper
+} from "std/str"
+import { finite, min, max, round } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+import { buildMultipartBody, pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    cfBaseUrl, cfRequest, cfRawHttp, cfGet, cfPost, cfPut, cfPatch, cfDelete,
+    cfListPaged, cfSetAccountId, getAccountId, listZonesRaw, resolveZoneName,
+    collectPerZone, applyAuthErrorHint, refusedBesideAnswer, formatCfErrorObj,
+    listPageCheck, nowIso, strVal, numVal, boolVal, splitSlash2
+} from "./api"
+import {
+    buildZoneSettingDescriptors, coerceZoneSettingValue,
+    buildWorkerSettingDescriptors, applyWorkerSettingChanges
+} from "./zone_worker_settings"
+
+// ── Zones ───────────────────────────────────────────────────────────────────
+
+func originTlsCompliance(state: Dict<Json>, httpService: HttpHostServices, zoneId: string) Json {
+    res := cfGet(state, httpService, "/zones/" + zoneId + "/settings/origin_tls_compliance_modes", Json {})
+    if !res.flag("ok") {
+        if !refusedBesideAnswer(res) { return res }
+        return Json { ok: true, hasValue: false, value: "" }
+    }
+    setting := res.get("result")
+    val := setting.kind() == "object" ? setting.get("value") : jsonValue(null)
+    if val.kind() != "array" {
+        return Json { ok: true, hasValue: false, value: "" }
+    }
+    var modes: string[] = []
+    for m in val.list() { modes.push(strVal(m)) }
+    ordered := sorted(modes, (a: string, b: string) => compareText(a, b))
+    return Json {
+        ok: true,
+        hasValue: true,
+        value: ordered.length > 0 ? join(ordered, ", ") : "none"
+    }
+}
+
+func mapZone(state: Dict<Json>, z: Json, accountId: string, hasOriginComp: bool, originComp: string) Json {
+    id := z.text("id")
+    name := z.text("name")
+    var nsList: string[] = []
+    for ns in z.rows("name_servers") { nsList.push(ns.asText()) }
+    nameservers := join(nsList, ", ")
+    acctObj := z.get("account")
+    if acctObj.kind() == "object" && acctObj.text("id") != "" {
+        cfSetAccountId(state, acctObj.text("id"))
+    }
+    planObj := z.get("plan")
+    planName := planObj.kind() == "object" && planObj.text("name") != "" ? planObj.text("name") : "Free"
+    zoneType := z.text("type") != "" ? z.text("type") : "full"
+    var fields = Json {
+        name,
+        status: z.text("status"),
+        plan: planName,
+        nameservers,
+        "type": zoneType,
+        paused: z.flag("paused")
+    }
+    if hasOriginComp {
+        fields = fields.set("originTlsCompliance", jsonValue(originComp))
+    }
+    createdAt := z.text("created_on") != "" ? z.text("created_on") : nowIso()
+    updatedAt := z.text("modified_on") != "" ? z.text("modified_on") : nowIso()
+    return Json {
+        id: accountId + ":zone:" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "zone",
+        accountId,
+        displayName: name,
+        fields,
+        resolvedOutputs: Json { zoneId: id, nameservers },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt
+    }
+}
+
+export func listZones(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    zonesRes := listZonesRaw(state, httpService)
+    if !zonesRes.flag("ok") {
+        return applyAuthErrorHint(zonesRes, "zones", "Zone · Zone:Read")
+    }
+    var out: Json[] = []
+    for z in zonesRes.rows("items") {
+        comp := originTlsCompliance(state, httpService, z.text("id"))
+        if !comp.flag("ok") {
+            return applyAuthErrorHint(comp, "zones", "Zone · Zone:Read")
+        }
+        out.push(mapZone(state, z, accountId, comp.flag("hasValue"), comp.text("value")))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func getZone(state: Dict<Json>, httpService: HttpHostServices, externalId: string, accountId: string) Json {
+    res := cfGet(state, httpService, "/zones/" + externalId, Json {})
+    if !res.flag("ok") { return res }
+    comp := originTlsCompliance(state, httpService, externalId)
+    if !comp.flag("ok") { return comp }
+    return Json { ok: true, item: mapZone(state, res.get("result"), accountId, comp.flag("hasValue"), comp.text("value")) }
+}
+
+export func createZone(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfPost(state, httpService, "/zones", Json {
+        account: Json { id: acctRes.text("accountId") },
+        name: fields.text("name"),
+        "type": "full"
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapZone(state, res.get("result"), accountId, false, "") }
+}
+
+export func deleteZone(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    return cfDelete(state, httpService, "/zones/" + externalId)
+}
+
+export func setZoneDnssec(state: Dict<Json>, httpService: HttpHostServices, zoneId: string, enabled: bool) Json {
+    res := cfPatch(state, httpService, "/zones/" + zoneId + "/dnssec", Json {
+        status: enabled ? "active" : "disabled"
+    })
+    if !res.flag("ok") { return applyAuthErrorHint(res, "DNSSEC", "Zone · DNS:Edit") }
+    return Json { ok: true }
+}
+
+export func purgeZoneCacheEverything(state: Dict<Json>, httpService: HttpHostServices, zoneId: string) Json {
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/purge_cache", Json {
+        purge_everything: true
+    })
+    if !res.flag("ok") { return applyAuthErrorHint(res, "cache purge", "Zone · Cache Purge:Purge") }
+    return Json { ok: true }
+}
+
+export func getZoneManifest(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    res := cfGet(state, httpService, "/zones/" + externalId + "/settings", Json {})
+    if !res.flag("ok") { return applyAuthErrorHint(res, "zone settings", "Zone · Zone Settings:Read") }
+    rawList := res.get("result").kind() == "array" ? res.get("result").list() : []
+    descriptors := buildZoneSettingDescriptors(rawList)
+    return Json { ok: true, text: Json { settings: descriptors }.encode() }
+}
+
+export func applyZoneManifest(state: Dict<Json>, httpService: HttpHostServices, externalId: string, manifestStr: string) Json {
+    parsed := readJson(manifestStr)
+    if parsed.kind() != "array" {
+        return Json { ok: false, error: "Zone settings must be an array of {id, value} objects" }
+    }
+    for row in parsed.list() {
+        id := row.text("id")
+        val := coerceZoneSettingValue(id, row.text("value"))
+        res := cfPatch(state, httpService, "/zones/" + externalId + "/settings/" + id, Json { value: val })
+        if !res.flag("ok") { return applyAuthErrorHint(res, "zone settings", "Zone · Zone Settings:Edit") }
+    }
+    return Json { ok: true }
+}
+
+// ── DNS Records ─────────────────────────────────────────────────────────────
+
+func mapDnsRecord(r: Json, accountId: string, zoneId: string) Json {
+    id := r.text("id")
+    recType := r.text("type")
+    name := r.text("name")
+    content := r.text("content")
+    var fields = Json {
+        "type": recType,
+        name,
+        content,
+        ttl: numVal(r.get("ttl"), 1),
+        proxied: r.flag("proxied"),
+        zoneName: r.text("zone_name")
+    }
+    if r.get("priority").present() && r.get("priority").kind() != "null" {
+        fields = fields.set("priority", jsonValue(numVal(r.get("priority"), 0)))
+    }
+    if r.text("comment") != "" {
+        fields = fields.set("comment", jsonValue(r.text("comment")))
+    }
+    createdAt := r.text("created_on") != "" ? r.text("created_on") : nowIso()
+    updatedAt := r.text("modified_on") != "" ? r.text("modified_on") : nowIso()
+    return Json {
+        id: accountId + ":dns-record:" + zoneId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "dns-record",
+        accountId,
+        displayName: recType + " " + name,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: zoneId + "/" + id,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt,
+        updatedAt
+    }
+}
+
+export func listAllDnsRecords(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, _zoneName: string) => {
+            res := cfListPaged(state, httpService, "/zones/" + zoneId + "/dns_records", Json {}, 100, 100)
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for r in res.rows("items") { part.push(mapDnsRecord(r, accountId, zoneId)) }
+            return Json { ok: true, items: part }
+        },
+        "DNS records",
+        "Zone · DNS:Read"
+    )
+}
+
+export func listDnsRecordsForZone(state: Dict<Json>, httpService: HttpHostServices, zoneId: string, accountId: string) Json {
+    res := cfListPaged(state, httpService, "/zones/" + zoneId + "/dns_records", Json {}, 100, 100)
+    if !res.flag("ok") { return applyAuthErrorHint(res, "DNS records", "Zone · DNS:Read") }
+    var out: Json[] = []
+    for r in res.rows("items") { out.push(mapDnsRecord(r, accountId, zoneId)) }
+    return Json { ok: true, items: out }
+}
+
+export func getDnsRecord(state: Dict<Json>, httpService: HttpHostServices, externalId: string, accountId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid DNS record ID" } }
+    zoneId := pair.text("first")
+    recordId := pair.text("second")
+    res := cfGet(state, httpService, "/zones/" + zoneId + "/dns_records/" + recordId, Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapDnsRecord(res.get("result"), accountId, zoneId) }
+}
+
+export func createDnsRecord(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create a DNS record" } }
+    var body = Json {
+        "type": fields.text("type"),
+        name: fields.text("name"),
+        content: fields.text("content"),
+        ttl: numVal(fields.get("ttl"), 1),
+        proxied: fields.text("proxied") == "true"
+    }
+    if fields.text("priority") != "" {
+        body = body.set("priority", jsonValue(numVal(fields.get("priority"), 0)))
+    }
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/dns_records", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapDnsRecord(res.get("result"), accountId, zoneId) }
+}
+
+export func updateDnsRecord(state: Dict<Json>, httpService: HttpHostServices, externalId: string, accountId: string, fields: Json) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid DNS record ID" } }
+    zoneId := pair.text("first")
+    recordId := pair.text("second")
+    var body = Json {}
+    if fields.get("type").present() { body = body.set("type", jsonValue(fields.text("type"))) }
+    if fields.get("name").present() { body = body.set("name", jsonValue(fields.text("name"))) }
+    if fields.get("content").present() { body = body.set("content", jsonValue(fields.text("content"))) }
+    if fields.get("ttl").present() { body = body.set("ttl", jsonValue(numVal(fields.get("ttl"), 1))) }
+    if fields.get("proxied").present() { body = body.set("proxied", jsonValue(fields.text("proxied") == "true")) }
+    if fields.get("priority").present() && fields.text("priority") != "" {
+        body = body.set("priority", jsonValue(numVal(fields.get("priority"), 0)))
+    }
+    if fields.get("comment").present() { body = body.set("comment", jsonValue(fields.text("comment"))) }
+    res := cfPatch(state, httpService, "/zones/" + zoneId + "/dns_records/" + recordId, body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapDnsRecord(res.get("result"), accountId, zoneId) }
+}
+
+export func deleteDnsRecord(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid DNS record ID" } }
+    return cfDelete(state, httpService, "/zones/" + pair.text("first") + "/dns_records/" + pair.text("second"))
+}
+
+// ── Workers ─────────────────────────────────────────────────────────────────
+
+export func listWorkers(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    res := cfGet(state, httpService, "/accounts/" + cfAccountId + "/workers/scripts", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.get("result").list() {
+        name := s.text("id")
+        var tailNames: string[] = []
+        for tc in s.rows("tail_consumers") {
+            svc := tc.text("service")
+            if svc != "" { tailNames.push(svc) }
+        }
+        createdOn := s.text("created_on")
+        modifiedOn := s.text("modified_on")
+        out.push(Json {
+            id: accountId + ":worker:" + name,
+            pluginId: "cloudflare",
+            resourceTypeId: "worker",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                createdOn,
+                modifiedOn,
+                compatibilityDate: s.text("compatibility_date"),
+                routes: "",
+                tailConsumers: join(tailNames, ", ")
+            },
+            resolvedOutputs: Json { workerName: name },
+            secretStates: [],
+            externalId: name,
+            createdAt: createdOn != "" ? createdOn : nowIso(),
+            updatedAt: modifiedOn != "" ? modifiedOn : nowIso()
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func createWorker(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    name := fields.text("name")
+    script := fields.text("script") != "" ? fields.text("script") : "export default { async fetch() { return new Response(\"Hello\"); } };"
+    compatDate := fields.text("compatibilityDate") != "" ? fields.text("compatibilityDate") : substring(nowIso(), 0, 10)
+    metaJson := Json {
+        main_module: "worker.js",
+        compatibility_date: compatDate
+    }.encode()
+    mp := buildMultipartBody([
+        Json { kind: "field", name: "metadata", value: metaJson },
+        Json { kind: "file", name: "worker.js", fileName: "worker.js", contentType: "application/javascript+module", data: script }
+    ])
+    path := "/accounts/" + cfAccountId + "/workers/scripts/" + pathEncode(name)
+    res := cfRawHttp(
+        state,
+        httpService,
+        "PUT",
+        cfBaseUrl() + path,
+        path,
+        Json { "Content-Type": mp.text("contentType") },
+        "",
+        mp.text("bodyBase64"),
+        "json"
+    )
+    if !res.flag("ok") { return res }
+    timestamp := nowIso()
+    return Json {
+        ok: true,
+        item: Json {
+            id: accountId + ":worker:" + name,
+            pluginId: "cloudflare",
+            resourceTypeId: "worker",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                createdOn: timestamp,
+                modifiedOn: timestamp,
+                compatibilityDate: compatDate,
+                routes: "",
+                tailConsumers: ""
+            },
+            resolvedOutputs: Json { workerName: name },
+            secretStates: [],
+            externalId: name,
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }
+    }
+}
+
+export func deleteWorker(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/workers/scripts/" + pathEncode(externalId))
+}
+
+export func getWorkerManifest(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    base := "/accounts/" + cfAccountId + "/workers/scripts/" + pathEncode(externalId)
+    rawRes := cfGet(state, httpService, base + "/settings", Json {})
+    if !rawRes.flag("ok") { return rawRes }
+    raw := rawRes.get("result")
+
+    var subdomainEnabled = false
+    subRes := cfGet(state, httpService, base + "/subdomain", Json {})
+    if subRes.flag("ok") {
+        subdomainEnabled = subRes.get("result").flag("enabled")
+    }
+
+    var crons: string[] = []
+    schedRes := cfGet(state, httpService, base + "/schedules", Json {})
+    if schedRes.flag("ok") {
+        for sc in schedRes.get("result").rows("schedules") {
+            c := sc.text("cron")
+            if c != "" { crons.push(c) }
+        }
+    }
+
+    descriptors := buildWorkerSettingDescriptors(raw, subdomainEnabled, crons)
+    return Json { ok: true, text: Json { settings: descriptors }.encode() }
+}
+
+export func applyWorkerManifest(state: Dict<Json>, httpService: HttpHostServices, externalId: string, manifestStr: string) Json {
+    parsed := readJson(manifestStr)
+    if parsed.kind() != "array" {
+        return Json { ok: false, error: "Worker settings must be an array of {id, value} objects" }
+    }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    base := "/accounts/" + cfAccountId + "/workers/scripts/" + pathEncode(externalId)
+
+    curRes := cfGet(state, httpService, base + "/script-settings", Json {})
+    if !curRes.flag("ok") { return curRes }
+    apply := applyWorkerSettingChanges(curRes.get("result"), parsed.list())
+
+    if apply.get("settings").kind() == "object" {
+        editRes := cfPatch(state, httpService, base + "/script-settings", apply.get("settings"))
+        if !editRes.flag("ok") { return editRes }
+    }
+    if apply.get("subdomainEnabled").kind() == "boolean" {
+        subRes := cfPost(state, httpService, base + "/subdomain", Json {
+            enabled: apply.flag("subdomainEnabled")
+        })
+        if !subRes.flag("ok") { return subRes }
+    }
+    if apply.get("crons").kind() == "array" {
+        var schedBody: Json[] = []
+        for c in apply.rows("crons") {
+            schedBody.push(Json { cron: c.asText() })
+        }
+        schedRes := cfPut(state, httpService, base + "/schedules", jsonValue(schedBody))
+        if !schedRes.flag("ok") { return schedRes }
+    }
+    return Json { ok: true }
+}
+
+// ── Worker Observability (Logs, Traces, Telemetry Series, Enrich) ──────────
+
+func workerLogFilterDefs() Json[] {
+    return [
+        Json { id: "all events", filters: [] },
+        Json {
+            id: "errors",
+            filters: [Json { key: "$metadata.level", operation: "eq", "type": "string", value: "error" }]
+        },
+        Json {
+            id: "warnings and errors",
+            filters: [Json { key: "$metadata.level", operation: "in", "type": "string", value: "warn,error" }]
+        },
+        Json {
+            id: "failed invocations",
+            filters: [
+                Json { key: "$workers.outcome", operation: "exists", "type": "string" },
+                Json { key: "$workers.outcome", operation: "neq", "type": "string", value: "ok" }
+            ]
+        },
+        Json {
+            id: "invocations only",
+            filters: [Json { key: "$metadata.type", operation: "eq", "type": "string", value: "cf-worker-event" }]
+        },
+        Json {
+            id: "console logs only",
+            filters: [Json { key: "$metadata.type", operation: "eq", "type": "string", value: "cf-worker-log" }]
+        }
+    ]
+}
+
+func runTelemetryQuery(state: Dict<Json>, httpService: HttpHostServices, body: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    reqBody := body.set("dry", jsonValue(true))
+    res := cfPost(state, httpService, "/accounts/" + cfAccountId + "/workers/observability/telemetry/query", reqBody)
+    if !res.flag("ok") {
+        return applyAuthErrorHint(res, "Workers Observability data", "Account · Workers Observability:Edit")
+    }
+    return Json { ok: true, result: res.get("result") }
+}
+
+export func getWorkerObservabilityState(state: Dict<Json>, httpService: HttpHostServices, scriptName: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    res := cfGet(state, httpService, "/accounts/" + cfAccountId + "/workers/scripts/" + pathEncode(scriptName) + "/script-settings", Json {})
+    if !res.flag("ok") { return res }
+    o := res.get("result").get("observability")
+    enabled := o.kind() == "object" && o.flag("enabled")
+    logs := o.kind() == "object" ? o.get("logs") : jsonValue(null)
+    traces := o.kind() == "object" ? o.get("traces") : jsonValue(null)
+    logsEnabled := enabled && (logs.kind() == "object" ? !(logs.get("enabled").kind() == "boolean" && !logs.flag("enabled")) : true)
+    invLogs := enabled && (logs.kind() == "object" ? !(logs.get("invocation_logs").kind() == "boolean" && !logs.flag("invocation_logs")) : true)
+    tracesEnabled := enabled && traces.kind() == "object" && traces.flag("enabled")
+    return Json {
+        ok: true,
+        state: Json {
+            enabled,
+            logsEnabled,
+            invocationLogs: invLogs,
+            tracesEnabled,
+            headSamplingRate: o.kind() == "object" && o.get("head_sampling_rate").kind() == "number" ? o.get("head_sampling_rate") : jsonValue(null),
+            logsSamplingRate: logs.kind() == "object" && logs.get("head_sampling_rate").kind() == "number" ? logs.get("head_sampling_rate") : jsonValue(null),
+            tracesSamplingRate: traces.kind() == "object" && traces.get("head_sampling_rate").kind() == "number" ? traces.get("head_sampling_rate") : jsonValue(null)
+        }
+    }
+}
+
+func padRight5(s: string) string {
+    var out = s
+    for len(out) < 5 { out = out + " " }
+    return out
+}
+
+func formatMsTenths(v: Json) string {
+    if v.kind() != "number" || !finite(v.asNum()) { return "" }
+    n := round(v.asNum() * 10) / 10
+    return "" + n + "ms"
+}
+
+export func formatWorkerLogLine(ev: Json) string {
+    m := ev.get("$metadata")
+    w := ev.get("$workers")
+    tsMs := ev.get("timestamp").kind() == "number" ? ev.num("timestamp") : -1
+    tsStr := tsMs >= 0 ? isoFromMillis(tsMs) : ""
+    reqId := m.text("requestId") != "" ? m.text("requestId") : (w.kind() == "object" ? w.text("requestId") : "")
+    req := reqId != "" ? "req=" + substring(reqId, 0, min(8, len(reqId))) : ""
+    isInv := m.text("type") == "cf-worker-event" || (m.text("message") == "" && w.kind() == "object" && w.get("outcome").present())
+    if isInv {
+        outcome := w.kind() == "object" ? w.text("outcome") : ""
+        level := outcome != "" && outcome != "ok" ? "ERROR" : "INFO"
+        var trigger = m.text("trigger")
+        if trigger == "" {
+            var tParts: string[] = []
+            evType := w.kind() == "object" ? w.text("eventType") : ""
+            if evType != "" { tParts.push(evType) }
+            if m.text("url") != "" { tParts.push(m.text("url")) }
+            trigger = join(tParts, " ")
+        }
+        var bits: string[] = []
+        if tsStr != "" { bits.push(tsStr) }
+        bits.push(padRight5(level))
+        if trigger != "" { bits.push(trigger) }
+        if m.get("statusCode").present() && m.get("statusCode").kind() != "null" {
+            bits.push(strVal(m.get("statusCode")))
+        }
+        if outcome != "" { bits.push("outcome=" + outcome) }
+        if w.kind() == "object" && w.get("cpuTimeMs").present() && w.get("cpuTimeMs").kind() != "null" {
+            bits.push("cpu=" + formatMsTenths(w.get("cpuTimeMs")))
+        }
+        if w.kind() == "object" && w.get("wallTimeMs").present() && w.get("wallTimeMs").kind() != "null" {
+            bits.push("wall=" + formatMsTenths(w.get("wallTimeMs")))
+        }
+        if m.text("region") != "" { bits.push("colo=" + m.text("region")) }
+        if req != "" { bits.push(req) }
+        if m.text("error") != "" { bits.push(m.text("error")) }
+        return join(bits, "  ")
+    }
+    lvl := padRight5(toUpper(m.text("level") != "" ? m.text("level") : "log"))
+    var msg = m.text("message")
+    if msg == "" { msg = m.text("error") }
+    if msg == "" {
+        src := ev.get("source")
+        if src.kind() == "string" {
+            msg = src.asText()
+        } else if src.kind() == "object" && src.text("message") != "" {
+            msg = src.text("message")
+        } else if src.present() && src.kind() != "null" {
+            msg = src.encode()
+        }
+    }
+    var bits: string[] = []
+    if tsStr != "" { bits.push(tsStr) }
+    bits.push(lvl)
+    if req != "" { bits.push(req) }
+    if msg != "" { bits.push(msg) }
+    return join(bits, "  ")
+}
+
+export func fetchWorkerLogs(state: Dict<Json>, httpService: HttpHostServices, scriptName: string, params: Json) Json {
+    defs := workerLogFilterDefs()
+    var containers: string[] = []
+    var activeDef = defs[0]
+    wanted := params.text("container")
+    for d in defs {
+        id := d.text("id")
+        containers.push(id)
+        if id == wanted { activeDef = d }
+    }
+    rawTail := numVal(params.get("tailLines"), 200)
+    limit := min(2000, max(1, rawTail > 0 ? rawTail : 200))
+    svcFilter := Json { key: "$metadata.service", operation: "eq", "type": "string", value: scriptName }
+    var filters: Json[] = [svcFilter]
+    for flt in activeDef.rows("filters") { filters.push(flt) }
+
+    toMs := now()
+    dayMs := 24 * 3600000
+    retentionMs := 7 * dayMs
+
+    q1 := runTelemetryQuery(state, httpService, Json {
+        queryId: "infrawrench-worker-logs",
+        view: "events",
+        limit,
+        timeframe: Json { "from": toMs - dayMs, to: toMs },
+        parameters: Json {
+            datasets: ["cloudflare-workers"],
+            filterCombination: "and",
+            filters
+        }
+    })
+    if !q1.flag("ok") { return q1 }
+    var events = q1.get("result").get("events").rows("events")
+    if events.length == 0 {
+        q2 := runTelemetryQuery(state, httpService, Json {
+            queryId: "infrawrench-worker-logs",
+            view: "events",
+            limit,
+            timeframe: Json { "from": toMs - retentionMs, to: toMs },
+            parameters: Json {
+                datasets: ["cloudflare-workers"],
+                filterCombination: "and",
+                filters
+            }
+        })
+        if !q2.flag("ok") { return q2 }
+        events = q2.get("result").get("events").rows("events")
+    }
+    if events.length == 0 {
+        obsRes := getWorkerObservabilityState(state, httpService, scriptName)
+        var text = ""
+        if obsRes.flag("ok") {
+            obs := obsRes.get("state")
+            if !obs.flag("enabled") {
+                text = "Workers Logs is off for this Worker, so Cloudflare isn't storing its logs. Turn it on in this Worker's Settings tab (Observability), or set `observability.enabled = true` in your Wrangler config and redeploy, then send it some traffic.\n"
+            } else if !obs.flag("logsEnabled") {
+                text = "Observability is on but its logs are turned off for this Worker. Turn on Logs under Observability in the Settings tab.\n"
+            }
+        }
+        if text == "" {
+            activeId := activeDef.text("id")
+            scopeNote := activeId == "all events" ? "" : " matching \"" + activeId + "\""
+            text = "No log events" + scopeNote + " in the last 7 days. Workers Logs keeps up to 7 days (3 on Free); newly enabled Workers only show events from then on.\n"
+        }
+        return Json {
+            ok: true,
+            result: Json { text, containers, activeContainer: activeDef.text("id") }
+        }
+    }
+
+    ordered := sorted(events, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    startIdx := ordered.length > limit ? ordered.length - limit : 0
+    var lines: string[] = []
+    var i = startIdx
+    for i < ordered.length {
+        lines.push(formatWorkerLogLine(ordered[i]))
+        i = i + 1
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            text: join(lines, "\n") + "\n",
+            containers,
+            activeContainer: activeDef.text("id")
+        }
+    }
+}
+
+export func fetchRecentWorkerTraces(state: Dict<Json>, httpService: HttpHostServices, scriptName: string, limit: number) Json {
+    toMs := now()
+    res := runTelemetryQuery(state, httpService, Json {
+        queryId: "infrawrench-worker-traces",
+        view: "traces",
+        limit,
+        timeframe: Json { "from": toMs - 24 * 3600000, to: toMs },
+        parameters: Json {
+            filters: [Json { key: "$metadata.service", operation: "eq", "type": "string", value: scriptName }]
+        }
+    })
+    if !res.flag("ok") { return res }
+    traces := res.get("result").rows("traces")
+    ordered := sorted(traces, (a: Json, b: Json) => b.num("traceStartMs") - a.num("traceStartMs"))
+    var trimmed: Json[] = []
+    var i = 0
+    for i < ordered.length && i < limit {
+        trimmed.push(ordered[i])
+        i = i + 1
+    }
+    return Json { ok: true, traces: trimmed }
+}
+
+func buildCalcSeries(calc: Json, labelPrefix: string, fixedLabel: string, unit: string) Json[] {
+    if calc.kind() != "object" { return [] }
+    bucketsByGroup := dict<Json>()
+    var groupOrder: string[] = []
+    for bucket in calc.rows("series") {
+        tMs := isoMillis(bucket.text("time"))
+        if !finite(tMs) { continue }
+        tKey := "" + tMs
+        for d in bucket.rows("data") {
+            var gParts: string[] = []
+            for g in d.rows("groups") { gParts.push(strVal(g.get("value"))) }
+            grp := join(gParts, " / ")
+            if !bucketsByGroup.has(grp) {
+                groupOrder.push(grp)
+                bucketsByGroup.put(grp, Json {})
+            }
+            cur := bucketsByGroup.getOr(grp, Json {})
+            prev := cur.get(tKey).kind() == "number" ? cur.num(tKey) : 0
+            cur = cur.set(tKey, jsonValue(prev + numVal(d.get("value"), 0)))
+            bucketsByGroup.put(grp, cur)
+        }
+    }
+    sortedGroups := sorted(groupOrder, (a: string, b: string) => compareText(a, b))
+    var out: Json[] = []
+    for grp in sortedGroups {
+        m := bucketsByGroup.getOr(grp, Json {})
+        var pts: Json[] = []
+        for k in m.keys() {
+            t := numVal(jsonValue(k), 0)
+            pts.push(Json { timestamp: t, value: m.num(k) })
+        }
+        orderedPts := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        lbl := fixedLabel != "" ? fixedLabel : labelPrefix + (grp != "" ? grp : "unknown")
+        out.push(Json { label: lbl, unit, points: orderedPts })
+    }
+    return out
+}
+
+func findCalcByAlias(res: Json, alias: string) Json {
+    for c in res.rows("calculations") {
+        if c.text("alias") == alias || c.text("calculation") == alias { return c }
+    }
+    return jsonValue(null)
+}
+
+export func fetchWorkerTelemetrySeries(state: Dict<Json>, httpService: HttpHostServices, scriptName: string, startMs: number, endMs: number) Json[] {
+    var out: Json[] = []
+    svcFilter := Json { key: "$metadata.service", operation: "eq", "type": "string", value: scriptName }
+    tf := Json { "from": startMs, to: endMs }
+
+    lvlRes := runTelemetryQuery(state, httpService, Json {
+        queryId: "infrawrench-worker-log-levels",
+        view: "calculations",
+        chart: true,
+        timeframe: tf,
+        parameters: Json {
+            datasets: ["cloudflare-workers"],
+            filters: [svcFilter],
+            calculations: [Json { operator: "count", alias: "events" }],
+            groupBys: [Json { "type": "string", value: "$metadata.level" }],
+            limit: 10
+        }
+    })
+    if lvlRes.flag("ok") {
+        for s in buildCalcSeries(findCalcByAlias(lvlRes.get("result"), "events"), "Log events: ", "", "events") {
+            out.push(s)
+        }
+    }
+
+    spanRes := runTelemetryQuery(state, httpService, Json {
+        queryId: "infrawrench-worker-spans",
+        view: "calculations",
+        chart: true,
+        timeframe: tf,
+        parameters: Json {
+            filters: [
+                svcFilter,
+                Json { key: "$metadata.spanName", operation: "exists", "type": "string" }
+            ],
+            calculations: [
+                Json { operator: "count", alias: "spans" },
+                Json { operator: "median", key: "$metadata.duration", keyType: "number", alias: "span_p50" },
+                Json { operator: "p99", key: "$metadata.duration", keyType: "number", alias: "span_p99" }
+            ]
+        }
+    })
+    if spanRes.flag("ok") {
+        r := spanRes.get("result")
+        for s in buildCalcSeries(findCalcByAlias(r, "spans"), "", "Spans", "spans") { out.push(s) }
+        for s in buildCalcSeries(findCalcByAlias(r, "span_p50"), "", "Span duration p50", "ms") { out.push(s) }
+        for s in buildCalcSeries(findCalcByAlias(r, "span_p99"), "", "Span duration p99", "ms") { out.push(s) }
+    }
+
+    var filtered: Json[] = []
+    for s in out {
+        var hasPos = false
+        for p in s.rows("points") {
+            if p.num("value") > 0 { hasPos = true; break }
+        }
+        if hasPos { filtered.push(s) }
+    }
+    return filtered
+}
+
+export func enrichWorkerDetail(state: Dict<Json>, httpService: HttpHostServices, resource: Json) Json {
+    scriptName := resource.text("externalId") != "" ? resource.text("externalId") : resource.get("fields").text("name")
+    if scriptName == "" { return resource }
+    var outputs = resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { outputs = Json {} }
+    var changed = false
+
+    obsRes := getWorkerObservabilityState(state, httpService, scriptName)
+    var tracesEnabled = false
+    if obsRes.flag("ok") {
+        obs := obsRes.get("state")
+        outputs = outputs.set("__observability__", jsonValue(obs.encode()))
+        tracesEnabled = obs.flag("tracesEnabled")
+        changed = true
+    }
+    if tracesEnabled {
+        tRes := fetchRecentWorkerTraces(state, httpService, scriptName, 25)
+        if tRes.flag("ok") {
+            outputs = outputs.set("__traces__", jsonValue(jsonValue(tRes.rows("traces")).encode()))
+        } else {
+            outputs = outputs.set("__tracesError__", jsonValue(tRes.text("error")))
+        }
+        changed = true
+    }
+    if !changed { return resource }
+    return resource.set("resolvedOutputs", outputs)
+}
+
+// ── Worker Routes ───────────────────────────────────────────────────────────
+
+func mapWorkerRoute(route: Json, accountId: string, zoneId: string, zoneName: string) Json {
+    id := route.text("id")
+    pattern := route.text("pattern")
+    script := route.text("script") != "" ? route.text("script") : route.text("script_name")
+    timestamp := nowIso()
+    return Json {
+        id: accountId + ":worker-route:" + zoneId + "/" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "worker-route",
+        accountId,
+        displayName: pattern != "" ? pattern : "Route " + substring(id, 0, min(8, len(id))),
+        fields: Json { pattern, script, zoneName },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: zoneId + "/" + id,
+        parentResourceId: accountId + ":zone:" + zoneId,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func listAllWorkerRoutes(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    return collectPerZone(
+        state,
+        httpService,
+        (zoneId: string, zoneName: string) => {
+            res := cfGet(state, httpService, "/zones/" + zoneId + "/workers/routes", Json {})
+            if !res.flag("ok") { return res }
+            var part: Json[] = []
+            for r in res.get("result").list() { part.push(mapWorkerRoute(r, accountId, zoneId, zoneName)) }
+            return Json { ok: true, items: part }
+        },
+        "worker routes",
+        "Zone · Workers Routes:Read"
+    )
+}
+
+export func createWorkerRoute(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json, parentExternalId: string) Json {
+    zoneId := fields.text("zoneId") != "" ? fields.text("zoneId") : parentExternalId
+    if zoneId == "" { return Json { ok: false, error: "Cloudflare plugin: zoneId is required to create a worker route" } }
+    res := cfPost(state, httpService, "/zones/" + zoneId + "/workers/routes", Json {
+        pattern: fields.text("pattern"),
+        script: fields.text("scriptName")
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapWorkerRoute(res.get("result"), accountId, zoneId, resolveZoneName(state, httpService, zoneId)) }
+}
+
+export func deleteWorkerRoute(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    pair := splitSlash2(externalId)
+    if !pair.flag("ok") { return Json { ok: false, error: "Invalid worker route ID" } }
+    return cfDelete(state, httpService, "/zones/" + pair.text("first") + "/workers/routes/" + pair.text("second"))
+}
+
+// ── R2 Buckets & Object Plane ───────────────────────────────────────────────
+
+func isOtherJurisdiction(j: string) bool {
+    return j == "eu" || j == "fedramp"
+}
+
+export func r2BucketRef(name: string, jurisdiction: string) string {
+    return isOtherJurisdiction(jurisdiction) ? jurisdiction + "/" + name : name
+}
+
+export func parseR2BucketRef(ref: string) Json {
+    slash := indexOf(ref, "/")
+    if slash > 0 {
+        prefix := substring(ref, 0, slash)
+        if isOtherJurisdiction(prefix) {
+            return Json { name: substring(ref, slash + 1, len(ref)), jurisdiction: prefix }
+        }
+    }
+    return Json { name: ref, jurisdiction: "" }
+}
+
+export func r2S3Endpoint(cfAccountId: string, jurisdiction: string) string {
+    if isOtherJurisdiction(jurisdiction) {
+        return "https://" + cfAccountId + "." + jurisdiction + ".r2.cloudflarestorage.com"
+    }
+    return "https://" + cfAccountId + ".r2.cloudflarestorage.com"
+}
+
+func r2JurisdictionHeaders(jurisdiction: string) Json {
+    return isOtherJurisdiction(jurisdiction) ? Json { "cf-r2-jurisdiction": jurisdiction } : Json {}
+}
+
+func mapR2Bucket(b: Json, accountId: string, cfAccountId: string, requestedJurisdiction: string) Json {
+    name := b.text("name")
+    own := b.text("jurisdiction")
+    jurisdiction := isOtherJurisdiction(own) ? own : (own == "default" ? "" : requestedJurisdiction)
+    ref := r2BucketRef(name, jurisdiction)
+    createdOn := b.text("creation_date") != "" ? b.text("creation_date") : b.text("created")
+    storageClass := b.text("storage_class") != "" ? b.text("storage_class") : "Standard"
+    return Json {
+        id: accountId + ":r2-bucket:" + ref,
+        pluginId: "cloudflare",
+        resourceTypeId: "r2-bucket",
+        accountId,
+        displayName: name,
+        fields: Json {
+            name,
+            location: b.text("location"),
+            storageClass,
+            jurisdiction: jurisdiction != "" ? jurisdiction : "default",
+            createdOn
+        },
+        resolvedOutputs: Json {
+            bucketName: name,
+            s3Endpoint: r2S3Endpoint(cfAccountId, jurisdiction)
+        },
+        secretStates: [],
+        externalId: ref,
+        createdAt: createdOn != "" ? createdOn : nowIso(),
+        updatedAt: nowIso()
+    }
+}
+
+export func listAllR2Buckets(state: Dict<Json>, httpService: HttpHostServices, jurisdiction: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    path := "/accounts/" + cfAccountId + "/r2/buckets"
+    var out: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < 100 {
+        var q = Json { per_page: 1000 }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        res := cfRequest(state, httpService, "GET", path, q, jsonValue(null), r2JurisdictionHeaders(jurisdiction))
+        if !res.flag("ok") { return res }
+        resVal := res.get("result")
+        var checked = Json { ok: true, items: [] }
+        if resVal.kind() == "array" {
+            checked = listPageCheck(resVal, path, "")
+        } else if resVal.kind() == "object" && !resVal.get("buckets").present() {
+            checked = Json { ok: true, items: [] }
+        } else {
+            checked = listPageCheck(resVal, path, "buckets")
+        }
+        if !checked.flag("ok") { return checked }
+        buckets := checked.rows("items")
+        for b in buckets { out.push(b) }
+        ri := res.get("resultInfo")
+        nextCursor := ri.kind() == "object" ? ri.text("cursor") : ""
+        if nextCursor == "" || buckets.length == 0 {
+            return Json { ok: true, items: out }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+    return Json { ok: false, incompleteList: true, error: "Cloudflare API list for " + path + " exceeded 100 pages (" + out.length + " items)" }
+}
+
+export func listR2Buckets(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    seen := dict<bool>()
+    var out: Json[] = []
+
+    defRes := listAllR2Buckets(state, httpService, "")
+    if !defRes.flag("ok") { return defRes }
+    for b in defRes.rows("items") {
+        mapped := mapR2Bucket(b, accountId, cfAccountId, "")
+        if !seen.has(mapped.text("id")) {
+            seen.put(mapped.text("id"), true)
+            out.push(mapped)
+        }
+    }
+    for j in ["eu", "fedramp"] {
+        jRes := listAllR2Buckets(state, httpService, j)
+        if !jRes.flag("ok") {
+            if jRes.flag("incompleteList") || !refusedBesideAnswer(jRes) { return jRes }
+            continue
+        }
+        for b in jRes.rows("items") {
+            mapped := mapR2Bucket(b, accountId, cfAccountId, j)
+            if !seen.has(mapped.text("id")) {
+                seen.put(mapped.text("id"), true)
+                out.push(mapped)
+            }
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func getR2Bucket(state: Dict<Json>, httpService: HttpHostServices, externalId: string, accountId: string) Json {
+    parsed := parseR2BucketRef(externalId)
+    name := parsed.text("name")
+    if name == "" { return Json { ok: false, error: "Cloudflare plugin: no R2 bucket named." } }
+    jurisdiction := parsed.text("jurisdiction")
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    res := cfRequest(state, httpService, "GET", "/accounts/" + cfAccountId + "/r2/buckets/" + pathEncode(name), Json {}, jsonValue(null), r2JurisdictionHeaders(jurisdiction))
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapR2Bucket(res.get("result"), accountId, cfAccountId, jurisdiction) }
+}
+
+export func createR2Bucket(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    var body = Json { name: fields.text("name") }
+    loc := fields.text("locationHint")
+    if includes(["apac", "eeur", "enam", "weur", "wnam", "oc"], loc) {
+        body = body.set("locationHint", jsonValue(loc))
+    }
+    sc := fields.text("storageClass")
+    if sc == "Standard" || sc == "InfrequentAccess" {
+        body = body.set("storageClass", jsonValue(sc))
+    }
+    res := cfPost(state, httpService, "/accounts/" + cfAccountId + "/r2/buckets", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapR2Bucket(res.get("result"), accountId, cfAccountId, "") }
+}
+
+export func editR2Bucket(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string, fields: Json) Json {
+    sc := fields.text("storageClass")
+    if sc != "Standard" && sc != "InfrequentAccess" {
+        return Json { ok: false, error: "Unknown R2 storage class \"" + sc + "\"." }
+    }
+    parsed := parseR2BucketRef(externalId)
+    name := parsed.text("name")
+    if name == "" { return Json { ok: false, error: "Cloudflare plugin: no R2 bucket named." } }
+    jurisdiction := parsed.text("jurisdiction")
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    var hdrs = r2JurisdictionHeaders(jurisdiction)
+    hdrs = hdrs.set("cf-r2-storage-class", jsonValue(sc))
+    res := cfRequest(state, httpService, "PATCH", "/accounts/" + cfAccountId + "/r2/buckets/" + pathEncode(name), Json {}, Json {}, hdrs)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapR2Bucket(res.get("result"), accountId, cfAccountId, jurisdiction) }
+}
+
+export func getR2DevDomain(state: Dict<Json>, httpService: HttpHostServices, bucketName: string, jurisdiction: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    res := cfRequest(
+        state,
+        httpService,
+        "GET",
+        "/accounts/" + cfAccountId + "/r2/buckets/" + pathEncode(bucketName) + "/domains/managed",
+        Json {},
+        jsonValue(null),
+        r2JurisdictionHeaders(jurisdiction)
+    )
+    if !res.flag("ok") { return res }
+    r := res.get("result")
+    return Json { ok: true, domain: r.text("domain"), enabled: r.flag("enabled") }
+}
+
+export func setR2DevDomain(state: Dict<Json>, httpService: HttpHostServices, bucketName: string, enabled: bool, jurisdiction: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    return cfRequest(
+        state,
+        httpService,
+        "PUT",
+        "/accounts/" + cfAccountId + "/r2/buckets/" + pathEncode(bucketName) + "/domains/managed",
+        Json {},
+        Json { enabled },
+        r2JurisdictionHeaders(jurisdiction)
+    )
+}
+
+export func deleteR2Bucket(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    parsed := parseR2BucketRef(externalId)
+    name := parsed.text("name")
+    if name == "" { return Json { ok: false, error: "Cloudflare plugin: no R2 bucket named." } }
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    return cfRequest(
+        state,
+        httpService,
+        "DELETE",
+        "/accounts/" + cfAccountId + "/r2/buckets/" + pathEncode(name),
+        Json {},
+        jsonValue(null),
+        r2JurisdictionHeaders(parsed.text("jurisdiction"))
+    )
+}
+
+export func listR2StorageObjects(state: Dict<Json>, httpService: HttpHostServices, bucket: string, prefix: string) Json {
+    parsed := parseR2BucketRef(bucket)
+    name := parsed.text("name")
+    if name == "" { return Json { ok: false, error: "Cloudflare plugin: no R2 bucket named." } }
+    jurisdiction := parsed.text("jurisdiction")
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+    path := "/accounts/" + cfAccountId + "/r2/buckets/" + name + "/objects"
+    res := cfRequest(
+        state,
+        httpService,
+        "GET",
+        path,
+        Json { prefix, delimiter: "/" },
+        jsonValue(null),
+        r2JurisdictionHeaders(jurisdiction)
+    )
+    if !res.flag("ok") { return res }
+
+    var objects: Json[] = []
+    ri := res.get("resultInfo")
+    if ri.kind() == "object" {
+        for pVal in ri.rows("delimited") {
+            p := pVal.asText()
+            var shortName = endsWith(p, "/") ?
+                substring(p, len(prefix), max(len(prefix), len(p) - 1)) :
+                substring(p, len(prefix), len(p))
+            if shortName == "" { shortName = p }
+            objects.push(Json {
+                key: p,
+                name: shortName,
+                size: 0,
+                lastModified: "",
+                isDirectory: true
+            })
+        }
+    }
+    for item in res.get("result").list() {
+        k := item.text("key")
+        if k == prefix { continue }
+        shortName := substring(k, len(prefix), len(k))
+        if shortName == "" { continue }
+        httpMeta := item.get("http_metadata")
+        objects.push(Json {
+            key: k,
+            name: shortName,
+            size: numVal(item.get("size"), 0),
+            lastModified: item.text("last_modified"),
+            isDirectory: false,
+            contentType: httpMeta.kind() == "object" ? httpMeta.text("contentType") : ""
+        })
+    }
+    return Json { ok: true, items: objects }
+}
+
+export func deleteR2StorageObject(state: Dict<Json>, httpService: HttpHostServices, bucket: string, key: string) Json {
+    parsed := parseR2BucketRef(bucket)
+    name := parsed.text("name")
+    if name == "" { return Json { ok: false, error: "Cloudflare plugin: no R2 bucket named." } }
+    jurisdiction := parsed.text("jurisdiction")
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+
+    if endsWith(key, "/") {
+        listed := listR2StorageObjects(state, httpService, bucket, key)
+        if !listed.flag("ok") { return listed }
+        for obj in listed.rows("items") {
+            delChild := deleteR2StorageObject(state, httpService, bucket, obj.text("key"))
+            if !delChild.flag("ok") { return delChild }
+        }
+    }
+    return cfRequest(
+        state,
+        httpService,
+        "DELETE",
+        "/accounts/" + cfAccountId + "/r2/buckets/" + name + "/objects/" + encodeUrlComponent(key),
+        Json {},
+        jsonValue(null),
+        r2JurisdictionHeaders(jurisdiction)
+    )
+}
+
+export func uploadR2StorageObject(state: Dict<Json>, httpService: HttpHostServices, bucket: string, key: string, file: Json) Json {
+    parsed := parseR2BucketRef(bucket)
+    name := parsed.text("name")
+    if name == "" { return Json { ok: false, error: "Cloudflare plugin: no R2 bucket named." } }
+    jurisdiction := parsed.text("jurisdiction")
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+
+    var bodyBase64 = ""
+    var ct = "application/octet-stream"
+    if file.kind() == "object" {
+        if file.text("type") != "" { ct = file.text("type") }
+        else if file.text("contentType") != "" { ct = file.text("contentType") }
+        if file.text("bodyBase64") != "" {
+            bodyBase64 = file.text("bodyBase64")
+        } else if file.text("contentBase64") != "" {
+            bodyBase64 = file.text("contentBase64")
+        } else if file.get("body").kind() == "string" {
+            bodyBase64 = utf8(file.text("body")).base64()
+        }
+    } else if file.kind() == "string" {
+        bodyBase64 = file.asText()
+    }
+    var hdrs = r2JurisdictionHeaders(jurisdiction)
+    hdrs = hdrs.set("Content-Type", jsonValue(ct))
+    path := "/accounts/" + cfAccountId + "/r2/buckets/" + name + "/objects/" + encodeUrlComponent(key)
+    res := cfRawHttp(state, httpService, "PUT", cfBaseUrl() + path, path, hdrs, "", bodyBase64, "text")
+    if !res.flag("ok") { return Json { ok: false, error: "R2 upload error " + res.num("status") + ": " + res.text("rawBody") } }
+    return Json { ok: true }
+}
+
+export func makeR2StorageFolder(state: Dict<Json>, httpService: HttpHostServices, bucket: string, key: string) Json {
+    parsed := parseR2BucketRef(bucket)
+    name := parsed.text("name")
+    if name == "" { return Json { ok: false, error: "Cloudflare plugin: no R2 bucket named." } }
+    jurisdiction := parsed.text("jurisdiction")
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    cfAccountId := acctRes.text("accountId")
+
+    folderKey := endsWith(key, "/") ? key : key + "/"
+    var hdrs = r2JurisdictionHeaders(jurisdiction)
+    hdrs = hdrs.set("Content-Type", jsonValue("application/x-directory"))
+    hdrs = hdrs.set("Content-Length", jsonValue("0"))
+    path := "/accounts/" + cfAccountId + "/r2/buckets/" + name + "/objects/" + encodeUrlComponent(folderKey)
+    res := cfRawHttp(state, httpService, "PUT", cfBaseUrl() + path, path, hdrs, "", "", "text")
+    if !res.flag("ok") { return Json { ok: false, error: "R2 mkdir error " + res.num("status") + ": " + res.text("rawBody") } }
+    return Json { ok: true }
+}
+
+// ── KV Namespaces & Key/Value Plane ─────────────────────────────────────────
+
+func mapKVNamespace(ns: Json, accountId: string) Json {
+    id := ns.text("id")
+    title := ns.text("title")
+    timestamp := nowIso()
+    return Json {
+        id: accountId + ":kv-namespace:" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "kv-namespace",
+        accountId,
+        displayName: title != "" ? title : id,
+        fields: Json {
+            title,
+            supportsUrlEncoding: ns.flag("supports_url_encoding")
+        },
+        resolvedOutputs: Json { namespaceId: id },
+        secretStates: [],
+        externalId: id,
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+export func listKVNamespaces(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/storage/kv/namespaces", Json {}, 100, 100)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for ns in res.rows("items") { out.push(mapKVNamespace(ns, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func createKVNamespace(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/storage/kv/namespaces", Json {
+        title: fields.text("title")
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapKVNamespace(res.get("result"), accountId) }
+}
+
+export func deleteKVNamespace(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/storage/kv/namespaces/" + pathEncode(externalId))
+}
+
+export func listKVKeys(state: Dict<Json>, httpService: HttpHostServices, namespaceId: string, params: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    var q = Json {}
+    if params.text("prefix") != "" { q = q.set("prefix", jsonValue(params.text("prefix"))) }
+    if params.text("cursor") != "" { q = q.set("cursor", jsonValue(params.text("cursor"))) }
+    if params.get("limit").kind() == "number" && params.num("limit") > 0 {
+        q = q.set("limit", jsonValue(params.num("limit")))
+    }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/storage/kv/namespaces/" + encodeUrlComponent(namespaceId) + "/keys", q)
+    if !res.flag("ok") { return res }
+    var items: Json[] = []
+    for k in res.get("result").list() {
+        var entry = Json { name: k.text("name") }
+        if k.get("expiration").present() && k.get("expiration").kind() != "null" {
+            entry = entry.set("expiration", k.get("expiration"))
+        }
+        if k.get("metadata").present() && k.get("metadata").kind() != "null" {
+            entry = entry.set("metadata", k.get("metadata"))
+        }
+        items.push(entry)
+    }
+    var out = Json { items }
+    ri := res.get("resultInfo")
+    if ri.kind() == "object" && ri.text("cursor") != "" {
+        out = out.set("nextCursor", jsonValue(ri.text("cursor")))
+    }
+    return Json { ok: true, result: out }
+}
+
+export func getKVValue(state: Dict<Json>, httpService: HttpHostServices, namespaceId: string, key: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    path := "/accounts/" + acctRes.text("accountId") + "/storage/kv/namespaces/" + encodeUrlComponent(namespaceId) + "/values/" + encodeUrlComponent(key)
+    res := cfRawHttp(state, httpService, "GET", cfBaseUrl() + path, path, Json {}, "", "", "text")
+    if !res.flag("ok") { return Json { ok: false, error: "KV get value error " + res.num("status") + ": " + res.text("rawBody") } }
+    return Json { ok: true, text: res.text("body") }
+}
+
+export func putKVValue(state: Dict<Json>, httpService: HttpHostServices, namespaceId: string, key: string, value: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    path := "/accounts/" + acctRes.text("accountId") + "/storage/kv/namespaces/" + encodeUrlComponent(namespaceId) + "/values/" + encodeUrlComponent(key)
+    res := cfRawHttp(state, httpService, "PUT", cfBaseUrl() + path, path, Json { "Content-Type": "text/plain" }, value, "", "text")
+    if !res.flag("ok") { return Json { ok: false, error: "KV put value error " + res.num("status") + ": " + res.text("rawBody") } }
+    return Json { ok: true }
+}
+
+export func deleteKVKey(state: Dict<Json>, httpService: HttpHostServices, namespaceId: string, key: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/storage/kv/namespaces/" + encodeUrlComponent(namespaceId) + "/values/" + encodeUrlComponent(key))
+}
+
+// ── D1 Databases ────────────────────────────────────────────────────────────
+
+func mapD1Database(db: Json, accountId: string) Json {
+    uuidStr := db.text("uuid") != "" ? db.text("uuid") : db.text("id")
+    name := db.text("name")
+    fileSizeVal := db.get("file_size")
+    fileSize := fileSizeVal.present() && fileSizeVal.kind() != "null" ? strVal(fileSizeVal) : ""
+    createdAt := db.text("created_at")
+    return Json {
+        id: accountId + ":d1-database:" + uuidStr,
+        pluginId: "cloudflare",
+        resourceTypeId: "d1-database",
+        accountId,
+        displayName: name != "" ? name : uuidStr,
+        fields: Json {
+            name,
+            version: db.text("version"),
+            numTables: numVal(db.get("num_tables"), 0),
+            fileSize,
+            createdAt
+        },
+        resolvedOutputs: Json { databaseId: uuidStr },
+        secretStates: [],
+        externalId: uuidStr,
+        createdAt: createdAt != "" ? createdAt : nowIso(),
+        updatedAt: nowIso()
+    }
+}
+
+export func listD1Databases(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/d1/database", Json {}, 100, 100)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for db in res.rows("items") { out.push(mapD1Database(db, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func getD1Database(state: Dict<Json>, httpService: HttpHostServices, externalId: string, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/d1/database/" + pathEncode(externalId), Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapD1Database(res.get("result"), accountId) }
+}
+
+export func createD1Database(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/d1/database", Json {
+        name: fields.text("name")
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapD1Database(res.get("result"), accountId) }
+}
+
+export func deleteD1Database(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/d1/database/" + pathEncode(externalId))
+}
+
+export func executeD1Query(state: Dict<Json>, httpService: HttpHostServices, externalId: string, sql: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    start := now()
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/d1/database/" + pathEncode(externalId) + "/query", Json { sql })
+    if !res.flag("ok") { return res }
+    var rows: Json[] = []
+    for item in res.get("result").list() {
+        for r in item.rows("results") {
+            if r.kind() == "object" { rows.push(r) }
+        }
+    }
+    return Json { ok: true, result: Json { rows, durationMs: now() - start } }
+}
+
+export func introspectD1Database(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    tablesRes := executeD1Query(
+        state,
+        httpService,
+        externalId,
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name"
+    )
+    if !tablesRes.flag("ok") { return tablesRes }
+    var out: Json[] = []
+    for tbl in tablesRes.get("result").rows("rows") {
+        tableName := tbl.text("name")
+        if tableName == "" { continue }
+        escaped := replace(tableName, "'", "''")
+        colsRes := executeD1Query(state, httpService, externalId, "PRAGMA table_info('" + escaped + "')")
+        if !colsRes.flag("ok") { continue }
+        var cols: Json[] = []
+        var pkCols: string[] = []
+        for c in colsRes.get("result").rows("rows") {
+            cName := c.text("name")
+            if numVal(c.get("pk"), 0) > 0 { pkCols.push(cName) }
+            cols.push(Json { name: cName, "type": c.text("type") != "" ? c.text("type") : "TEXT" })
+        }
+        var meta = Json { name: tableName, columns: cols }
+        if pkCols.length > 0 { meta = meta.set("pkColumns", jsonValue(pkCols)) }
+        out.push(meta)
+    }
+    return Json { ok: true, tables: out }
+}
+
+// ── Queues ──────────────────────────────────────────────────────────────────
+
+func mapQueue(q: Json, accountId: string) Json {
+    id := q.text("queue_id") != "" ? q.text("queue_id") : q.text("id")
+    name := q.text("queue_name") != "" ? q.text("queue_name") : q.text("name")
+    producersLen := q.rows("producers").length
+    consumersLen := q.rows("consumers").length
+    settings := q.get("settings")
+    createdOn := q.text("created_on")
+    modifiedOn := q.text("modified_on")
+    return Json {
+        id: accountId + ":queue:" + id,
+        pluginId: "cloudflare",
+        resourceTypeId: "queue",
+        accountId,
+        displayName: name != "" ? name : id,
+        fields: Json {
+            name,
+            producersTotal: q.get("producers_total_count").kind() == "number" ? q.num("producers_total_count") : producersLen,
+            consumersTotal: q.get("consumers_total_count").kind() == "number" ? q.num("consumers_total_count") : consumersLen,
+            createdOn,
+            modifiedOn,
+            deliveryDelay: settings.kind() == "object" ? numVal(settings.get("delivery_delay"), 0) : 0,
+            deliveryPaused: settings.kind() == "object" && settings.flag("delivery_paused"),
+            messageRetentionPeriod: settings.kind() == "object" ? numVal(settings.get("message_retention_period"), 0) : 0
+        },
+        resolvedOutputs: Json { queueId: id, queueName: name },
+        secretStates: [],
+        externalId: id,
+        createdAt: createdOn != "" ? createdOn : nowIso(),
+        updatedAt: modifiedOn != "" ? modifiedOn : nowIso()
+    }
+}
+
+export func listQueues(state: Dict<Json>, httpService: HttpHostServices, accountId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfListPaged(state, httpService, "/accounts/" + acctRes.text("accountId") + "/queues", Json {}, 100, 100)
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for q in res.rows("items") { out.push(mapQueue(q, accountId)) }
+    return Json { ok: true, items: out }
+}
+
+export func getQueue(state: Dict<Json>, httpService: HttpHostServices, accountId: string, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/queues/" + pathEncode(externalId), Json {})
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapQueue(res.get("result"), accountId) }
+}
+
+export func createQueue(state: Dict<Json>, httpService: HttpHostServices, accountId: string, fields: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/queues", Json {
+        queue_name: fields.text("queue_name")
+    })
+    if !res.flag("ok") { return res }
+    return Json { ok: true, item: mapQueue(res.get("result"), accountId) }
+}
+
+export func deleteQueue(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    return cfDelete(state, httpService, "/accounts/" + acctRes.text("accountId") + "/queues/" + pathEncode(externalId))
+}
+
+export func listQueueConsumers(state: Dict<Json>, httpService: HttpHostServices, externalId: string) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    res := cfGet(state, httpService, "/accounts/" + acctRes.text("accountId") + "/queues/" + pathEncode(externalId) + "/consumers", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for c in res.get("result").list() {
+        settings := c.get("settings")
+        var entry = Json {
+            consumerId: c.text("consumer_id"),
+            "type": c.text("type") != "" ? c.text("type") : "worker"
+        }
+        if c.get("script_name").kind() == "string" { entry = entry.set("scriptName", jsonValue(c.text("script_name"))) }
+        if c.get("dead_letter_queue").kind() == "string" { entry = entry.set("deadLetterQueue", jsonValue(c.text("dead_letter_queue"))) }
+        if c.get("created_on").kind() == "string" { entry = entry.set("createdOn", jsonValue(c.text("created_on"))) }
+        if settings.kind() == "object" {
+            if settings.get("batch_size").kind() == "number" { entry = entry.set("batchSize", settings.get("batch_size")) }
+            if settings.get("max_concurrency").kind() == "number" || settings.get("max_concurrency").kind() == "null" {
+                entry = entry.set("maxConcurrency", settings.get("max_concurrency"))
+            }
+            if settings.get("max_retries").kind() == "number" { entry = entry.set("maxRetries", settings.get("max_retries")) }
+            if settings.get("max_wait_time_ms").kind() == "number" { entry = entry.set("maxWaitTimeMs", settings.get("max_wait_time_ms")) }
+            if settings.get("retry_delay").kind() == "number" { entry = entry.set("retryDelay", settings.get("retry_delay")) }
+            if settings.get("visibility_timeout_ms").kind() == "number" { entry = entry.set("visibilityTimeoutMs", settings.get("visibility_timeout_ms")) }
+        }
+        out.push(entry)
+    }
+    return Json { ok: true, items: out }
+}
+
+export func publishQueueMessage(state: Dict<Json>, httpService: HttpHostServices, externalId: string, payload: Json) Json {
+    acctRes := getAccountId(state, httpService)
+    if !acctRes.flag("ok") { return acctRes }
+    extras := payload.get("extras")
+    fmt := extras.kind() == "object" && extras.text("format") != "" ? extras.text("format") : "json"
+    delayRaw := extras.kind() == "object" ? trim(extras.text("delaySeconds")) : ""
+    var hasDelay = false
+    var delaySec = 0
+    if delayRaw != "" {
+        parsedDelay := readJson(delayRaw)
+        if parsedDelay.kind() == "number" && finite(parsedDelay.asNum()) {
+            hasDelay = true
+            delaySec = parsedDelay.asNum()
+        }
+    }
+    var body = Json {}
+    if fmt == "json" {
+        parsedBody := readJson(payload.text("body"))
+        if !parsedBody.present() && trim(payload.text("body")) != "null" {
+            return Json { ok: false, error: "Body is not valid JSON" }
+        }
+        body = Json { content_type: "json", body: parsedBody }
+    } else {
+        body = Json { content_type: "text", body: payload.text("body") }
+    }
+    if hasDelay { body = body.set("delay_seconds", jsonValue(delaySec)) }
+    res := cfPost(state, httpService, "/accounts/" + acctRes.text("accountId") + "/queues/" + pathEncode(externalId) + "/messages", body)
+    if !res.flag("ok") { return res }
+    return Json { ok: true, result: Json { summary: "Message pushed to queue." } }
+}

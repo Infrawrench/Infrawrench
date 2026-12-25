@@ -1,0 +1,49 @@
+import { jsonValue } from "std/json"
+import { trim, split } from "std/str"
+import { testPattern } from "std/regex"
+
+// The pricing panel's reading of a pod or serverless endpoint.
+export func runpodInstancePricing(resource: Json) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var instanceTypes: string[] = []
+
+    if typeId == "pod" {
+        gpu := fields.text("gpuTypeId")
+        flavor := fields.text("cpuFlavorId")
+        if gpu != "" {
+            instanceTypes.push(gpu)
+        } else if flavor != "" {
+            if testPattern("-\\d+-\\d+$", "", flavor) {
+                instanceTypes.push(flavor)
+            } else {
+                vcpus := fields.get("vcpus").asText()
+                mem := fields.get("memoryGb").asText()
+                instanceTypes.push(flavor + "-" + vcpus + "-" + mem)
+            }
+        }
+    } else if typeId == "serverless-endpoint" {
+        raw := fields.text("gpuTypeIds")
+        if raw != "" {
+            for part in split(raw, ",") {
+                t := trim(part)
+                if t != "" { instanceTypes.push(t) }
+            }
+        }
+    }
+
+    if instanceTypes.length == 0 { return jsonValue(null) }
+
+    var out = Json {
+        platform: "runpod",
+        instanceTypes,
+        region: "global"
+    }
+    cloud := fields.text("cloudType")
+    if cloud != "" {
+        var selection = Json {}
+        selection = selection.set("variant.cloudType", jsonValue(cloud))
+        out = out.set("selection", selection)
+    }
+    return out
+}

@@ -1,0 +1,21 @@
+import { compareText } from "std/collections"
+import { queryString } from "../query"
+import { utcDate, previousPeriod, validDay } from "../dates"
+
+export func reportingPeriod(framework: string, preset: string, fromDate: string, toDate: string, time: number) string {
+    var first = fromDate
+    var last = toDate
+    if preset == "custom" {
+        if !validDay(first) || !validDay(last) || compareText(first,last) > 0 { return Json { invalid: true }.encode() }
+    } else if preset == "previous-month" || preset == "previous-quarter" {
+        period := previousPeriod(time,preset == "previous-month" ? 1 : 3)
+        first = period.text("from")
+        last = period.text("to")
+    } else {
+        first = utcDate(time-(preset == "last-30" ? 29 : 89)*86400000)
+        last = utcDate(time)
+    }
+    query := queryString(Json { framework, from: first, to: last })
+    file := framework + "-evidence-" + first + "-to-" + last + ".zip"
+    return Json { from: first, to: last, label: first + " to " + last + " (UTC)", query, file }.encode()
+}

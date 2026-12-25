@@ -1,0 +1,67 @@
+import { indexBy } from "std/json"
+import { compareBase } from "std/intl"
+import { sorted, includes, unique } from "std/collections"
+import { max } from "std/math"
+import { childrenByParent, orderedTree } from "../hierarchy"
+
+export func folderTree(folders: Json[]) Json[] {
+    ordered := sorted(folders,(a: Json,b: Json) => compareBase(a.text("name"),b.text("name")))
+    return orderedTree(ordered,folders,"parentFolderId"," / ")
+}
+
+func subtreeHeight(children: Json, subject: string) number {
+    if subject == "" { return 1 }
+    var seen = Json {}
+    var height = 0
+    var stack = [Json { id: subject, level: 1 }]
+    for stack.length > 0 {
+        node := stack.popOr(Json {})
+        id := node.text("id")
+        if seen.flag(id) { continue }
+        seen = seen.set(id,true)
+        height = max(height,node.num("level"))
+        for child in children.rows(id) {
+            stack.push(Json { id: child.text("id"), level: node.num("level")+1 })
+        }
+    }
+    return height
+}
+
+func blocked(byId: Json, children: Json, subject: string, target: string) string {
+    if target != "" && !byId.get(target).exists() { return "Unknown parent folder." }
+    var seen = Json {}
+    var cursor = target
+    var depth = 0
+    for cursor != "" && !seen.flag(cursor) && byId.get(cursor).exists() {
+        if cursor == subject { return "A folder cannot be moved inside itself or one of its subfolders." }
+        seen = seen.set(cursor,true)
+        depth = depth + 1
+        cursor = byId.get(cursor).text("parentFolderId")
+    }
+    if depth + subtreeHeight(children,subject) > 3 { return "Folders can be nested at most 3 levels deep." }
+    return ""
+}
+
+export func folderProblem(folders: Json[], subject: string, target: string) string {
+    byId := indexBy(folders,"id")
+    return blocked(byId,childrenByParent(folders,byId,"parentFolderId"),subject,target)
+}
+
+export func bulkProblem(folders: Json[], ids: string[], target: string) string {
+    if ids.length == 0 { return "" }
+    // Moving a parent and child together makes them siblings at the destination.
+    var simulated: Json[] = []
+    for folder in folders {
+        simulated.push(includes(ids,folder.text("id")) ? folder.set("parentFolderId",target) : folder)
+    }
+    byId := indexBy(simulated,"id")
+    children := childrenByParent(simulated,byId,"parentFolderId")
+    for id in unique(ids) {
+        if !byId.get(id).exists() { continue }
+        problem := id == target ? "A folder cannot be moved inside itself." : blocked(byId,children,id,target)
+        if problem == "" { continue }
+        name := byId.get(id).text("name")
+        return name == "" ? problem : "\"" + name + "\": " + problem
+    }
+    return ""
+}

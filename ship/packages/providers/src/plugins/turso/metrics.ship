@@ -1,0 +1,85 @@
+import { jsonValue } from "std/json"
+import { floor, min, finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { slice } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { tursoFetch } from "./api"
+
+func dayMs() number { return 86400000 }
+func maxDays() number { return 31 }
+
+export func tursoMetricsCapability() Json {
+    return Json { defaultTimeRangeMs: 7 * dayMs() }
+}
+
+export func dayBuckets(startMs: number, endMs: number) number[] {
+    step := dayMs()
+    first := floor(startMs / step) * step
+    var days: number[] = []
+    var day = first
+    for day < endMs {
+        days.push(day)
+        day = day + step
+    }
+    cap := maxDays()
+    if days.length > cap {
+        return slice(days, days.length - cap, days.length)
+    }
+    return days
+}
+
+export func fetchDatabaseUsageSeries(token: string, httpService: HttpHostServices, databasePath: string, timeRange: Json) Json[] {
+    endMs := timeRange.present() && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+    startMs := timeRange.present() && timeRange.get("startMs").kind() == "number"
+        ? timeRange.num("startMs")
+        : endMs - 7 * dayMs()
+    days := dayBuckets(startMs, endMs)
+    step := dayMs()
+
+    var totals: Json[] = []
+    for day in days {
+        fromIso := isoFromMillis(day)
+        toIso := isoFromMillis(min(day + step, endMs))
+        path := databasePath + "/usage?from=" + pathEncode(fromIso) + "&to=" + pathEncode(toIso)
+        res := tursoFetch(token, httpService, "GET", path, "")
+        if res.flag("ok") {
+            total := res.get("body").get("database").get("total")
+            totals.push(total.kind() == "object" ? total : jsonValue(null))
+        } else {
+            totals.push(jsonValue(null))
+        }
+    }
+
+    seriesDefs := [
+        Json { key: "rows_read", label: "Rows Read", unit: "rows" },
+        Json { key: "rows_written", label: "Rows Written", unit: "rows" },
+        Json { key: "storage_bytes", label: "Storage", unit: "bytes" },
+        Json { key: "bytes_synced", label: "Bytes Synced", unit: "bytes" }
+    ]
+
+    var out: Json[] = []
+    for def in seriesDefs {
+        key := def.text("key")
+        var points: Json[] = []
+        var i = 0
+        for i < days.length {
+            total := totals[i]
+            if total.kind() == "object" {
+                val := total.get(key)
+                if val.kind() == "number" && finite(val.asNum()) {
+                    points.push(Json { timestamp: days[i], value: val.asNum() })
+                }
+            }
+            i = i + 1
+        }
+        if points.length > 0 {
+            out.push(Json {
+                label: def.text("label"),
+                unit: def.text("unit"),
+                points
+            })
+        }
+    }
+    return out
+}

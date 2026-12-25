@@ -1,0 +1,591 @@
+import { jsonValue } from "std/json"
+import { toLower, toUpper, replace, join, substring } from "std/str"
+import { testPattern } from "std/regex"
+import { floor, ceil, round, finite } from "std/math"
+import { now, isoFromMillis, isoMillis, dayInZone, wallMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { compareLabels } from "std/intl"
+import { sorted, dict, Dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    pageLimit,
+    usdCentsCreditTypeId,
+    creditTypeDivisor,
+    creditTypeUnit,
+    metronomePaginate,
+    listCustomers,
+    getCustomer,
+    listBillableMetrics,
+    getBillableMetric,
+    listCreditTypes
+} from "./api"
+
+export func measureUsage() string { return "usage" }
+export func measureRevenue() string { return "revenue" }
+
+func maxDays() number { return 730 }
+func maxLabelLength() number { return 120 }
+func rawRowFactor() number { return 4 }
+func dayMs() number { return 86400000 }
+
+export func businessMetricSourceDeclaration() Json {
+    return Json {
+        label: "Metronome usage or revenue",
+        description: "Import a billable metric's daily usage, or the revenue invoiced each day, from Metronome. Optionally store one value per customer.",
+        kind: "metric",
+        readOnly: "enforced",
+        fields: [
+            Json {
+                key: "measure",
+                label: "Measure",
+                type: "select",
+                required: true,
+                defaultValue: measureUsage(),
+                options: [
+                    Json {
+                        id: measureUsage(),
+                        label: "Billable metric usage",
+                        description: "The daily total of one billable metric, as Metronome aggregates it."
+                    },
+                    Json {
+                        id: measureRevenue(),
+                        label: "Invoiced revenue",
+                        description: "The daily total of every non-void invoice, from Metronome's daily invoice breakdowns."
+                    }
+                ]
+            },
+            Json {
+                key: "billableMetric",
+                label: "Billable metric",
+                type: "select",
+                dependsOn: ["measure"],
+                description: "The metric to import for usage. Metronome reports usage in UTC days. SUM and COUNT metrics are summed from hourly usage into days in the importer's timezone; other aggregations (MAX, UNIQUE, LATEST, SQL) stay on their UTC day."
+            },
+            Json {
+                key: "creditType",
+                label: "Currency or pricing unit",
+                type: "select",
+                dependsOn: ["measure"],
+                defaultValue: usdCentsCreditTypeId(),
+                description: "Which invoices to total for revenue. USD is stored in dollars, not cents. Revenue is stored on the UTC day Metronome bills it to, since invoice breakdowns are only available in UTC days."
+            },
+            Json {
+                key: "customer",
+                label: "Customer",
+                type: "select",
+                defaultValue: "",
+                description: "Limit the import to one customer, or read every customer."
+            },
+            Json {
+                key: "groupByCustomer",
+                label: "Break down by customer",
+                type: "select",
+                required: true,
+                defaultValue: "no",
+                options: [
+                    Json { id: "no", label: "No, store one total per day" },
+                    Json { id: "yes", label: "Yes, store a value per customer per day" }
+                ],
+                description: "When on, each day's value is split by customer name, so unit costs can be read per customer. The day's total is unchanged."
+            }
+        ]
+    }
+}
+
+export func isBusinessMetricDay(day: string) bool {
+    if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", day) { return false }
+    ms := isoMillis(day + "T00:00:00Z")
+    if !finite(ms) { return false }
+    return substring(isoFromMillis(ms), 0, 10) == day
+}
+
+export func isValidTimezone(tz: string) bool {
+    if !testPattern("^[A-Za-z0-9_+\\-/]{1,64}$", "", tz) { return false }
+    return dayInZone(0, tz) != ""
+}
+
+export func nextBusinessMetricDay(day: string) string {
+    ms := isoMillis(day + "T00:00:00Z") + dayMs()
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+export func zonedDayStartMs(day: string, timezone: string) number {
+    naive := isoMillis(day + "T00:00:00Z")
+    if timezone == "UTC" { return naive }
+    w1 := wallMillis(naive, timezone)
+    if !finite(w1) { return naive }
+    guess1 := naive - (w1 - naive)
+    w2 := wallMillis(guess1, timezone)
+    if !finite(w2) { return guess1 }
+    return naive - (w2 - guess1)
+}
+
+export func localDayOf(epochMs: number, timezone: string) string {
+    return dayInZone(epochMs, timezone)
+}
+
+export func isUtcAligned(fromDay: string, toDay: string, timezone: string) bool {
+    last := nextBusinessMetricDay(toDay)
+    var day = fromDay
+    for day <= last {
+        if zonedDayStartMs(day, timezone) != isoMillis(day + "T00:00:00Z") {
+            return false
+        }
+        day = nextBusinessMetricDay(day)
+    }
+    return true
+}
+
+export func useHourlyWindows(aggregationType: string, utcAligned: bool) bool {
+    if utcAligned { return false }
+    lower := toLower(aggregationType)
+    return lower == "sum" || lower == "count"
+}
+
+func utcMidnightIso(day: string) string {
+    return day + "T00:00:00Z"
+}
+
+func floorUtcDay(ms: number) number {
+    return floor(ms / dayMs()) * dayMs()
+}
+
+func ceilUtcDay(ms: number) number {
+    return ceil(ms / dayMs()) * dayMs()
+}
+
+func describeAggregation(metric: Json) string {
+    aggType := metric.text("aggregation_type")
+    sql := metric.text("sql")
+    if sql != "" && aggType == "" { return "SQL metric" }
+    upper := toUpper(aggType)
+    if upper == "" { return "" }
+    aggKey := metric.text("aggregation_key")
+    if aggKey != "" && upper != "COUNT" {
+        return upper + " of " + aggKey
+    }
+    return upper
+}
+
+func customerLabel(c: Json) string {
+    var base = c.text("name")
+    if base == "" {
+        aliases := c.rows("ingest_aliases")
+        if aliases.length > 0 { base = aliases[0].asText() }
+    }
+    if base == "" { base = c.text("id") }
+    return substring(base, 0, maxLabelLength())
+}
+
+export func listBusinessMetricSourceOptions(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    fieldKey: string,
+    params: Json
+) Json {
+    measure := params.text("measure") != "" ? params.text("measure") : measureUsage()
+    if fieldKey == "billableMetric" {
+        if measure != measureUsage() {
+            return Json { ok: true, options: [Json { id: "", label: "Not used for revenue" }] }
+        }
+        res := listBillableMetrics(token, caCert, http, false, 0, 0, jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        var opts: Json[] = []
+        for m in res.rows("rows") {
+            id := m.text("id")
+            name := m.text("name")
+            opts.push(Json {
+                id,
+                label: name != "" ? name : id,
+                description: describeAggregation(m)
+            })
+        }
+        return Json {
+            ok: true,
+            options: sorted(opts, (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label")))
+        }
+    }
+    if fieldKey == "creditType" {
+        if measure != measureRevenue() {
+            return Json { ok: true, options: [Json { id: "", label: "Not used for usage" }] }
+        }
+        res := listCreditTypes(token, caCert, http, 0, 0, jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        var opts: Json[] = []
+        for ct in res.rows("rows") {
+            id := ct.text("id")
+            name := ct.text("name")
+            unit := creditTypeUnit(name)
+            isCurrNode := ct.get("is_currency")
+            isNonCurrency := isCurrNode.kind() == "boolean" && !isCurrNode.asBool()
+            desc := isNonCurrency
+                ? "Custom pricing unit"
+                : creditTypeDivisor(name) == 100
+                    ? "Currency, stored in whole units (Metronome reports cents)"
+                    : "Currency"
+            opts.push(Json {
+                id,
+                label: unit != "" ? unit : name,
+                description: desc
+            })
+        }
+        return Json {
+            ok: true,
+            options: sorted(opts, (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label")))
+        }
+    }
+    if fieldKey == "customer" {
+        res := listCustomers(token, caCert, http, false, 0, 0, jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        var custOpts: Json[] = []
+        for c in res.rows("rows") {
+            id := c.text("id")
+            aliases := c.rows("ingest_aliases")
+            var aliasTexts: string[] = []
+            for a in aliases {
+                txt := a.asText()
+                if txt != "" { aliasTexts.push(txt) }
+            }
+            label := c.text("name")
+            if label == "" && aliasTexts.length > 0 { label = aliasTexts[0] }
+            if label == "" { label = id }
+            var item = Json { id, label }
+            if aliasTexts.length > 0 {
+                item = item.set("description", jsonValue(join(aliasTexts, ", ")))
+            }
+            custOpts.push(item)
+        }
+        ordered := sorted(custOpts, (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label")))
+        var out: Json[] = [Json { id: "", label: "All customers" }]
+        for opt in ordered { out.push(opt) }
+        return Json { ok: true, options: out }
+    }
+    return Json { ok: false, error: "Metronome has no choices for the field \"" + fieldKey + "\"." }
+}
+
+func validateRange(windowRange: Json) string {
+    fromDay := windowRange.text("from")
+    toDay := windowRange.text("to")
+    timezone := windowRange.text("timezone")
+    if !isBusinessMetricDay(fromDay) || !isBusinessMetricDay(toDay) {
+        return "The import window must be two YYYY-MM-DD days."
+    }
+    if fromDay > toDay {
+        return "The import window ends before it starts."
+    }
+    if !isValidTimezone(timezone) {
+        return "Unknown timezone \"" + timezone + "\"."
+    }
+    days := (isoMillis(utcMidnightIso(toDay)) - isoMillis(utcMidnightIso(fromDay))) / dayMs() + 1
+    if days > maxDays() {
+        return "The import window is longer than " + maxDays() + " days."
+    }
+    return ""
+}
+
+func loadCustomerNames(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    deadlineMs: number,
+    timeoutSec: number,
+    signal: Json
+) Json {
+    active := listCustomers(token, caCert, http, false, deadlineMs, timeoutSec, signal)
+    if !active.flag("ok") { return Json { ok: false, error: active.text("error") } }
+    archived := listCustomers(token, caCert, http, true, deadlineMs, timeoutSec, signal)
+    if !archived.flag("ok") { return Json { ok: false, error: archived.text("error") } }
+    var entries: Json[] = []
+    var seen = dict<bool>()
+    for c in active.rows("rows") {
+        id := c.text("id")
+        if id != "" {
+            entries.push(Json { id, label: customerLabel(c) })
+            seen.put(id, true)
+        }
+    }
+    for c in archived.rows("rows") {
+        id := c.text("id")
+        if id != "" && !seen.has(id) {
+            entries.push(Json { id, label: customerLabel(c) })
+            seen.put(id, true)
+        }
+    }
+    return Json { ok: true, entries }
+}
+
+func buildNameMap(entries: Json[]) Dict<string> {
+    names := dict<string>()
+    for entry in entries {
+        names.put(entry.text("id"), entry.text("label"))
+    }
+    return names
+}
+
+func finalizePoints(bucketKeys: string[], bucketMap: Dict<Json>, maxRows: number) Json {
+    if bucketKeys.length > maxRows {
+        return Json {
+            ok: false,
+            error: "Metronome returned more than " + maxRows + " daily values. Shorten the window, pick one customer, or turn off the per-customer breakdown."
+        }
+    }
+    var points: Json[] = []
+    for k in bucketKeys {
+        points.push(bucketMap.getOr(k, Json {}))
+    }
+    ordered := sorted(points, (a: Json, b: Json) => {
+        cmp := compareLabels(a.text("date"), b.text("date"))
+        if cmp != 0 { return cmp }
+        return compareLabels(a.text("label"), b.text("label"))
+    })
+    return Json { ok: true, points: ordered }
+}
+
+func runUsage(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    params: Json,
+    windowRange: Json,
+    deadlineMs: number,
+    timeoutSec: number,
+    signal: Json
+) Json {
+    metricId := params.text("billableMetric")
+    if metricId == "" {
+        return Json { ok: false, error: "Pick a billable metric to import usage from." }
+    }
+    customerId := params.text("customer")
+    grouped := params.text("groupByCustomer") == "yes"
+    fromDay := windowRange.text("from")
+    toDay := windowRange.text("to")
+    timezone := windowRange.text("timezone")
+    maxRows := windowRange.num("maxRows") > 0 ? windowRange.num("maxRows") : 50000
+
+    metricRes := getBillableMetric(token, caCert, http, metricId, deadlineMs, timeoutSec, signal)
+    if !metricRes.flag("ok") { return Json { ok: false, error: metricRes.text("error") } }
+    metric := metricRes.get("data")
+
+    var names = dict<string>()
+    if grouped {
+        namesRes := loadCustomerNames(token, caCert, http, deadlineMs, timeoutSec, signal)
+        if !namesRes.flag("ok") { return Json { ok: false, error: namesRes.text("error") } }
+        names = buildNameMap(namesRes.rows("entries"))
+    }
+
+    if signal.present() && signal.flag("aborted") {
+        return Json { ok: false, error: "The run was cancelled." }
+    }
+
+    hourly := useHourlyWindows(metric.text("aggregation_type"), isUtcAligned(fromDay, toDay, timezone))
+    startMs := hourly
+        ? floorUtcDay(zonedDayStartMs(fromDay, timezone))
+        : isoMillis(utcMidnightIso(fromDay))
+    endMs := hourly
+        ? ceilUtcDay(zonedDayStartMs(nextBusinessMetricDay(toDay), timezone))
+        : isoMillis(utcMidnightIso(nextBusinessMetricDay(toDay)))
+
+    var body = Json {
+        window_size: hourly ? "hour" : "day",
+        starting_on: replace(isoFromMillis(startMs), ".000Z", "Z"),
+        ending_before: replace(isoFromMillis(endMs), ".000Z", "Z"),
+        billable_metrics: [Json { id: metricId }]
+    }
+    if customerId != "" {
+        body = body.set("customer_ids", jsonValue([customerId]))
+    }
+
+    rawCap := maxRows * rawRowFactor() * (hourly ? 24 : 1)
+    capMsg := "Metronome returned more than " + rawCap + " usage rows. Shorten the window or pick one customer."
+    paged := metronomePaginate(
+        token, caCert, http, "/v1/usage", [], "POST", body.encode(),
+        deadlineMs, timeoutSec, signal, 0, rawCap, capMsg
+    )
+    if !paged.flag("ok") { return Json { ok: false, error: paged.text("error") } }
+
+    rows := paged.rows("rows")
+    bucketMap := dict<Json>()
+    var bucketKeys: string[] = []
+    for row in rows {
+        rowMetricId := row.text("billable_metric_id")
+        if rowMetricId != "" && rowMetricId != metricId { continue }
+        startTimestamp := row.text("start_timestamp")
+        parsedMs := isoMillis(startTimestamp)
+        if !finite(parsedMs) {
+            return Json { ok: false, error: "Metronome returned a usage window with no start time (" + startTimestamp + ")." }
+        }
+        date := hourly ? localDayOf(parsedMs, timezone) : substring(startTimestamp, 0, 10)
+        if date < fromDay || date > toDay { continue }
+        valNode := row.get("value")
+        val := valNode.kind() == "number" && finite(valNode.asNum()) ? valNode.asNum() : 0
+        var label = ""
+        if grouped {
+            cid := row.text("customer_id")
+            label = names.getOr(cid, "Customer " + substring(cid, 0, 8))
+        }
+        bKey := Json { date, label }.encode()
+        if bucketMap.has(bKey) {
+            prev := bucketMap.getOr(bKey, Json {})
+            bucketMap.put(bKey, prev.set("value", jsonValue(prev.num("value") + val)))
+        } else {
+            var pt = Json { date, value: val }
+            if label != "" { pt = pt.set("label", jsonValue(label)) }
+            bucketMap.put(bKey, pt)
+            bucketKeys.push(bKey)
+        }
+    }
+
+    finalized := finalizePoints(bucketKeys, bucketMap, maxRows)
+    if !finalized.flag("ok") { return Json { ok: false, error: finalized.text("error") } }
+
+    windowKind := hourly ? "hourly" : "daily"
+    tzNote := hourly
+        ? "Hourly usage summed into " + timezone + " days"
+        : timezone == "UTC"
+            ? "Daily usage in UTC days"
+            : "Daily usage on UTC days (this metric does not add up across hours)"
+    return Json {
+        ok: true,
+        result: Json {
+            points: finalized.get("points"),
+            notes: [
+                metric.text("name") + ": " + rows.length + " " + windowKind + " usage windows",
+                tzNote
+            ]
+        }
+    }
+}
+
+func runRevenue(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    params: Json,
+    windowRange: Json,
+    deadlineMs: number,
+    timeoutSec: number,
+    signal: Json
+) Json {
+    creditTypeId := params.text("creditType") != "" ? params.text("creditType") : usdCentsCreditTypeId()
+    customerId := params.text("customer")
+    grouped := params.text("groupByCustomer") == "yes"
+    fromDay := windowRange.text("from")
+    toDay := windowRange.text("to")
+    maxRows := windowRange.num("maxRows") > 0 ? windowRange.num("maxRows") : 50000
+
+    var customers: Json[] = []
+    if customerId != "" {
+        var label = customerId
+        if grouped {
+            cRes := getCustomer(token, caCert, http, customerId, deadlineMs, timeoutSec, signal)
+            if !cRes.flag("ok") { return Json { ok: false, error: cRes.text("error") } }
+            label = customerLabel(cRes.get("data"))
+        }
+        customers.push(Json { id: customerId, label })
+    } else {
+        namesRes := loadCustomerNames(token, caCert, http, deadlineMs, timeoutSec, signal)
+        if !namesRes.flag("ok") { return Json { ok: false, error: namesRes.text("error") } }
+        customers = namesRes.rows("entries")
+    }
+
+    if signal.present() && signal.flag("aborted") {
+        return Json { ok: false, error: "The run was cancelled." }
+    }
+
+    query := [
+        Json { k: "window_size", v: "day" },
+        Json { k: "starting_on", v: utcMidnightIso(fromDay) },
+        Json { k: "ending_before", v: utcMidnightIso(nextBusinessMetricDay(toDay)) },
+        Json { k: "credit_type_id", v: creditTypeId },
+        Json { k: "limit", v: "" + pageLimit() }
+    ]
+    rawCap := maxRows * rawRowFactor()
+    capMsg := "Metronome returned more than " + rawCap + " invoice breakdowns. Shorten the window or pick one customer."
+    var rawRows = 0
+    var unit = ""
+    bucketMap := dict<Json>()
+    var bucketKeys: string[] = []
+
+    for customer in customers {
+        cid := customer.text("id")
+        clabel := customer.text("label")
+        paged := metronomePaginate(
+            token, caCert, http,
+            "/v1/customers/" + encodeUrlComponent(cid) + "/invoices/breakdowns",
+            query, "GET", "",
+            deadlineMs, timeoutSec, signal, rawRows, rawCap, capMsg
+        )
+        if !paged.flag("ok") { return Json { ok: false, error: paged.text("error") } }
+        breakdowns := paged.rows("rows")
+        rawRows = rawRows + breakdowns.length
+        for inv in breakdowns {
+            if toUpper(inv.text("status")) == "VOID" { continue }
+            ct := inv.get("credit_type")
+            ctId := ct.text("id")
+            if ctId != "" && ctId != creditTypeId { continue }
+            start := inv.text("breakdown_start_timestamp")
+            date := substring(start, 0, 10)
+            if !isBusinessMetricDay(date) {
+                missingStr := start != "" ? start : "missing"
+                return Json { ok: false, error: "Metronome returned an invoice breakdown with no day (" + missingStr + ")." }
+            }
+            if date < fromDay || date > toDay { continue }
+            totalNode := inv.get("total")
+            total := totalNode.kind() == "number" && finite(totalNode.asNum()) ? totalNode.asNum() : 0
+            ctName := ct.text("name")
+            if unit == "" && ctName != "" { unit = ctName }
+            val := total / creditTypeDivisor(ctName)
+            label := grouped ? clabel : ""
+            bKey := Json { date, label }.encode()
+            if bucketMap.has(bKey) {
+                prev := bucketMap.getOr(bKey, Json {})
+                bucketMap.put(bKey, prev.set("value", jsonValue(prev.num("value") + val)))
+            } else {
+                var pt = Json { date, value: val }
+                if label != "" { pt = pt.set("label", jsonValue(label)) }
+                bucketMap.put(bKey, pt)
+                bucketKeys.push(bKey)
+            }
+        }
+    }
+
+    finalized := finalizePoints(bucketKeys, bucketMap, maxRows)
+    if !finalized.flag("ok") { return Json { ok: false, error: finalized.text("error") } }
+
+    custWord := customers.length == 1 ? "customer" : "customers"
+    unitSuffix := unit != "" ? " in " + creditTypeUnit(unit) : ""
+    return Json {
+        ok: true,
+        result: Json {
+            points: finalized.get("points"),
+            notes: [
+                "Invoice breakdowns for " + customers.length + " " + custWord + unitSuffix,
+                "Revenue on UTC days"
+            ]
+        }
+    }
+}
+
+export func runBusinessMetricSource(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    params: Json,
+    windowRange: Json,
+    signal: Json
+) Json {
+    rangeErr := validateRange(windowRange)
+    if rangeErr != "" { return Json { ok: false, error: rangeErr } }
+    timeoutMs := windowRange.num("timeoutMs")
+    deadlineMs := timeoutMs > 0 ? now() + timeoutMs : 0
+    timeoutSec := timeoutMs > 0 ? round(timeoutMs / 1000) : 0
+    measure := params.text("measure") != "" ? params.text("measure") : measureUsage()
+    if measure == measureRevenue() {
+        return runRevenue(token, caCert, http, params, windowRange, deadlineMs, timeoutSec, signal)
+    }
+    if measure == measureUsage() {
+        return runUsage(token, caCert, http, params, windowRange, deadlineMs, timeoutSec, signal)
+    }
+    return Json { ok: false, error: "Unknown Metronome measure \"" + measure + "\"." }
+}

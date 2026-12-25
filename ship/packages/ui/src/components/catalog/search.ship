@@ -1,0 +1,78 @@
+import { jsonValue } from "std/json"
+import { min, finite, parseNumber } from "std/math"
+import { trim } from "std/str"
+import { map } from "std/collections"
+import { queryString } from "../query"
+
+const pageSize = 100
+const maxLimit = 500
+
+export func rateNames() Json {
+    return Json { "on-demand": "On-demand", spot: "Spot", reserved: "Reserved", "savings-plan": "Savings plan" }
+}
+
+func choices(names: Json) Json[] {
+    return map(names.keys(),(id: string) => Json { id, label: names.get(id) })
+}
+
+export func areaNames() Json {
+    return Json {
+        "north-america": "North America", europe: "Europe", "asia-pacific": "Asia Pacific", "south-america": "South America",
+        oceania: "Oceania", "middle-east": "Middle East", africa: "Africa"
+    }
+}
+
+export func defaults() Json {
+    draft := Json {
+        mode: "search", q: "", pluginId: "", area: "north-america", region: "", rateType: "on-demand",
+        minVcpus: "", maxVcpus: "", minMemoryGb: "", maxMemoryGb: "", gpu: "any", gpuModel: "", maxMonthlyPrice: "",
+        sort: "price", order: "asc", limit: pageSize, vcpus: "4", memoryGb: "16", gpuCount: "", model: "", reference: null
+    }
+    return Json { draft, page: pageSize, areas: choices(areaNames()), rates: choices(rateNames()) }
+}
+
+export func moreProducts(data: Json) bool {
+    return data.num("total") > data.rows("rows").length && data.num("limit") < maxLimit
+}
+
+func optional(value: string) Json {
+    return value == "" ? jsonValue(null) : jsonValue(value)
+}
+
+func spec(text: string) Json {
+    if trim(text) == "" { return jsonValue(null) }
+    value := parseNumber(text)
+    return finite(value) && value >= 0 ? jsonValue(value) : jsonValue(null)
+}
+
+func comparison(form: Json) Json {
+    reference := form.get("reference")
+    if reference.present() {
+        return Json { referencePluginId: reference.get("pluginId"), referenceSku: reference.get("sku") }
+    }
+    return Json {
+        vcpus: spec(form.text("vcpus")), memoryGb: spec(form.text("memoryGb")),
+        gpuCount: spec(form.text("gpuCount")), gpuModel: optional(form.text("model"))
+    }
+}
+
+func search(form: Json, common: Json) Json {
+    plugin := form.text("pluginId")
+    gpu := form.text("gpu")
+    limit := form.get("limit").present() ? min(form.num("limit"),maxLimit) : pageSize
+    return Json { q: optional(trim(form.text("q"))), pluginIds: optional(plugin) }.merge(common).merge(Json {
+        region: optional(plugin == "" ? "" : form.text("region")), rateType: optional(form.text("rateType")),
+        minVcpus: spec(form.text("minVcpus")), maxVcpus: spec(form.text("maxVcpus")),
+        minMemoryGb: spec(form.text("minMemoryGb")), maxMemoryGb: spec(form.text("maxMemoryGb")),
+        gpu: optional(gpu), gpuModel: optional(gpu == "none" ? "" : form.text("gpuModel")),
+        maxMonthlyPrice: spec(form.text("maxMonthlyPrice")), sort: optional(form.text("sort")), order: optional(form.text("order")), limit
+    })
+}
+
+export func catalogPath(form: Json) string {
+    area := Json { area: optional(form.text("area")) }
+    comparing := form.text("mode") == "compare"
+    fields := comparing ? comparison(form).merge(area).set("rateType",optional(form.text("rateType"))) : search(form,area)
+    params := queryString(fields)
+    return (comparing ? "/price-catalog/compare" : "/price-catalog/search") + (params == "" ? "" : "?" + params)
+}

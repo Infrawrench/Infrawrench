@@ -1,0 +1,362 @@
+{
+  "id": "cloudflare",
+  "egressHosts": ["api.cloudflare.com", "api.sql.cloudflarestorage.com"],
+  "displayName": "Cloudflare",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#F6821F\"/>\n    <g transform=\"translate(10,20) scale(3.33)\" fill=\"white\">\n      <path d=\"M16.5088 16.8447c.1475-.5068.0908-.9707-.1553-1.3154-.2246-.3164-.6045-.499-1.0615-.5205l-8.6592-.1123a.1559.1559 0 0 1-.1333-.0713c-.0283-.042-.0351-.0986-.021-.1553.0278-.084.1123-.1484.2036-.1562l8.7359-.1123c1.0351-.0489 2.1601-.8868 2.5537-1.9136l.499-1.3013c.0215-.0561.0293-.1128.0147-.168-.5625-2.5463-2.835-4.4453-5.5499-4.4453-2.5039 0-4.6284 1.6177-5.3876 3.8614-.4927-.3658-1.1187-.5625-1.794-.499-1.2026.119-2.1665 1.083-2.2861 2.2856-.0283.31-.0069.6128.0635.894C1.5683 13.171 0 14.7754 0 16.752c0 .1748.0142.3515.0352.5273.0141.083.0844.1475.1689.1475h15.9814c.0909 0 .1758-.0645.2032-.1553l.12-.4268zm2.7568-5.5634c-.0771 0-.1611 0-.2383.0112-.0566 0-.1054.0415-.127.0976l-.3378 1.1744c-.1475.5068-.0918.9707.1543 1.3164.2256.3164.6055.498 1.0625.5195l1.8437.1133c.0557 0 .1055.0263.1329.0703.0283.043.0351.1074.0214.1562-.0283.084-.1132.1485-.204.1553l-1.921.1123c-1.041.0488-2.1582.8867-2.5527 1.914l-.1406.3585c-.0283.0713.0215.1416.0986.1416h6.5977c.0771 0 .1474-.0489.169-.126.1122-.4082.1757-.837.1757-1.2803 0-2.6025-2.125-4.727-4.7344-4.727\"/>\n    </g>\n  </svg>",
+  "tokenFormats": [
+    {
+      "id": "api-token",
+      "label": "Cloudflare API token",
+      "scannerTypes": ["cloudflare_account_api_token", "cloudflare_user_api_token"],
+      "credentialFields": ["apiToken"],
+      "manageUrl": "https://dash.cloudflare.com/profile/api-tokens"
+    }
+  ],
+  "credentialFields": [
+    {
+      "key": "apiToken",
+      "label": "API Token",
+      "description": "A Cloudflare API token. Use the link below to open the token creator with recommended scopes pre-filled, then paste the token here.",
+      "sensitive": true,
+      "placeholder": "Scoped API token...",
+      "helpLink": {
+        "label": "Create a token with these scopes",
+        "url": "https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22ssl_and_certificates%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22page_rules%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22load_balancers%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22load_balancing_monitors_and_pools%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22access%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22ai%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_kv_storage%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_r2%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22d1%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22queues%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22query_cache%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22waiting_rooms%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22firewall_services%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22logs%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22healthcheck%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22challenge_widgets%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22notifications%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22vectorize%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22aig%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22pipelines%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22r2_catalog%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22r2_catalog_sql%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22cache%22%2C%22type%22%3A%22purge%22%7D%2C%7B%22key%22%3A%22cache_settings%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22ai_search%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22zone_waf%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22email_routing_rule%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22secrets_store%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_observability%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22analytics%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22account_analytics%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22billing%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=Infrawrench"
+      }
+    }
+  ],
+  "rateLimit": {
+    "capacity": 80,
+    "refillPerSecond": 6
+  },
+  "costs": {
+    "focus": {
+      "services": [
+        {
+          "match": "Workers KV",
+          "category": "Databases",
+          "subcategory": "NoSQL Databases"
+        },
+        {
+          "match": "Durable Objects",
+          "category": "Compute",
+          "subcategory": "Serverless Compute"
+        },
+        {
+          "match": "Workers AI",
+          "category": "AI and Machine Learning",
+          "subcategory": "Generative AI"
+        },
+        {
+          "match": "AI Gateway",
+          "category": "AI and Machine Learning",
+          "subcategory": "AI Platforms"
+        },
+        {
+          "match": "Vectorize",
+          "category": "Databases",
+          "subcategory": "Other (Databases)"
+        },
+        {
+          "match": "Hyperdrive",
+          "category": "Databases",
+          "subcategory": "Caching"
+        },
+        {
+          "match": "D1",
+          "category": "Databases",
+          "subcategory": "Relational Databases"
+        },
+        {
+          "match": "Workers",
+          "category": "Compute",
+          "subcategory": "Serverless Compute"
+        },
+        {
+          "match": "Pages",
+          "category": "Web",
+          "subcategory": "Application Platforms"
+        },
+        {
+          "match": "Containers",
+          "category": "Compute",
+          "subcategory": "Containers"
+        },
+        {
+          "match": "R2",
+          "category": "Storage",
+          "subcategory": "Object Storage"
+        },
+        {
+          "match": "Queues",
+          "category": "Integration",
+          "subcategory": "Messaging"
+        },
+        {
+          "match": "Workflows",
+          "category": "Integration",
+          "subcategory": "Workflow Orchestration"
+        },
+        {
+          "match": "Images",
+          "category": "Media",
+          "subcategory": "Content Creation"
+        },
+        {
+          "match": "Stream",
+          "category": "Media",
+          "subcategory": "Media Streaming"
+        },
+        {
+          "match": "Calls",
+          "category": "Media",
+          "subcategory": "Media Streaming"
+        },
+        {
+          "match": "Argo",
+          "category": "Networking",
+          "subcategory": "Network Routing"
+        },
+        {
+          "match": "Load Balancing",
+          "category": "Networking",
+          "subcategory": "Application Networking"
+        },
+        {
+          "match": "Spectrum",
+          "category": "Networking",
+          "subcategory": "Application Networking"
+        },
+        {
+          "match": "Magic Transit",
+          "category": "Networking",
+          "subcategory": "Network Security"
+        },
+        {
+          "match": "Magic WAN",
+          "category": "Networking",
+          "subcategory": "Network Connectivity"
+        },
+        {
+          "match": "Zero Trust",
+          "category": "Security",
+          "subcategory": "Security Posture Management"
+        },
+        {
+          "match": "Access",
+          "category": "Identity",
+          "subcategory": "Identity and Access Management"
+        },
+        {
+          "match": "Bot Management",
+          "category": "Networking",
+          "subcategory": "Network Security"
+        },
+        {
+          "match": "Rate Limiting",
+          "category": "Networking",
+          "subcategory": "Network Security"
+        },
+        {
+          "match": "WAF",
+          "category": "Networking",
+          "subcategory": "Network Security"
+        },
+        {
+          "match": "Registrar",
+          "category": "Networking",
+          "subcategory": "Network Routing"
+        },
+        {
+          "match": "DNS",
+          "category": "Networking",
+          "subcategory": "Network Routing"
+        },
+        {
+          "match": "Email",
+          "category": "Business Applications",
+          "subcategory": "Other (Business Applications)"
+        },
+        {
+          "match": "Logpush",
+          "category": "Management and Governance",
+          "subcategory": "Observability"
+        },
+        {
+          "match": "Plan",
+          "category": "Networking",
+          "subcategory": "Content Delivery"
+        }
+      ]
+    },
+    "dimensions": ["service", "tag"],
+    "maxHistoryDays": 90,
+    "periodNative": true
+  },
+  "aiRequestLogs": {
+    "sourceKinds": [
+      {
+        "id": "ai-gateway",
+        "label": "AI Gateway request logs",
+        "description": "Reads a gateway's request log and splits the spend of the providers behind it (OpenAI, Anthropic, Bedrock…) by the cf-aig-metadata your callers send.",
+        "locationLabel": "Gateway",
+        "maxHistoryDays": 30,
+        "helpUrl": "https://developers.cloudflare.com/ai-gateway/observability/custom-metadata/"
+      }
+    ]
+  },
+  "statusFeed": {
+    "url": "https://www.cloudflarestatus.com/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://www.cloudflarestatus.com"
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "resources",
+        "label": "Resource inventory",
+        "description": "Zones, DNS, Workers, R2, KV and the other resource types the plugin lists. Individual resource types may need further per-feature scopes.",
+        "requiredPermissions": [
+          {
+            "id": "Zone Read",
+            "label": "List zones (underpins every zone-scoped resource)"
+          },
+          {
+            "id": "Account Settings Read",
+            "label": "Read account-level resources (Workers, R2, KV, D1…)"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "metrics",
+        "label": "Metrics & dashboards",
+        "description": "Zone and Workers analytics for resource dashboards.",
+        "requiredPermissions": [
+          {
+            "id": "Analytics Read",
+            "label": "Read zone analytics (traffic, cache, threats)"
+          },
+          {
+            "id": "Account Analytics Read",
+            "label": "Read account analytics (Workers metrics)"
+          }
+        ]
+      },
+      {
+        "id": "costs",
+        "label": "Cost reporting",
+        "description": "Billing-cycle spend via the Billable Usage API.",
+        "requiredPermissions": [
+          {
+            "id": "Billing Read",
+            "label": "Read billable usage for cost graphs"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "Cloudflare API token template",
+      "language": "text"
+    }
+  },
+  "oauth": {
+    "authorizeUrl": "https://dash.cloudflare.com/oauth2/auth",
+    "tokenUrl": "https://dash.cloudflare.com/oauth2/token",
+    "scopes": [
+      "user-details.read",
+      "memberships.read",
+      "account-settings.read",
+      "zone.read",
+      "zone.write",
+      "zone-settings.read",
+      "zone-settings.write",
+      "dns.read",
+      "dns.write",
+      "ssl-and-certificates.read",
+      "ssl-and-certificates.write",
+      "page-rules.read",
+      "page-rules.write",
+      "load-balancers.read",
+      "load-balancers.write",
+      "load-balancing-monitors-and-pools.read",
+      "load-balancing-monitors-and-pools.write",
+      "access.read",
+      "access.write",
+      "workers-scripts.read",
+      "workers-scripts.write",
+      "ai.read",
+      "workers-kv-storage.read",
+      "workers-kv-storage.write",
+      "workers-r2.read",
+      "workers-r2.write",
+      "workers-routes.read",
+      "workers-routes.write",
+      "d1.read",
+      "d1.write",
+      "queues.read",
+      "queues.write",
+      "query-cache.read",
+      "query-cache.write",
+      "argotunnel.read",
+      "argotunnel.write",
+      "waiting-rooms.read",
+      "waiting-rooms.write",
+      "firewall-services.read",
+      "firewall-services.write",
+      "logs.read",
+      "logs.write",
+      "healthcheck.read",
+      "healthcheck.write",
+      "challenge-widgets.read",
+      "challenge-widgets.write",
+      "notifications.read",
+      "notifications.write",
+      "vectorize.read",
+      "vectorize.write",
+      "aig.read",
+      "aig.write",
+      "pipelines.read",
+      "pipelines.write",
+      "r2-catalog.read",
+      "r2-catalog.write",
+      "r2-catalog-sql.read",
+      "cache.purge",
+      "cache-settings.read",
+      "cache-settings.write",
+      "ai-search.read",
+      "ai-search.write",
+      "zone-waf.read",
+      "zone-waf.write",
+      "dynamic-redirect.read",
+      "dynamic-redirect.write",
+      "email-routing-rule.read",
+      "email-routing-rule.write",
+      "secrets-store.read",
+      "secrets-store.write",
+      "workers-observability.read",
+      "workers-observability.write",
+      "analytics.read",
+      "account-analytics.read",
+      "offline_access"
+    ],
+    "tokenField": "apiToken",
+    "clients": {
+      "server": {
+        "auth": "client_secret_basic",
+        "pkce": true
+      },
+      "desktop": {
+        "loopbackHost": "127.0.0.1"
+      }
+    },
+    "access": "read-write",
+    "existingGrantsOnly": true,
+    "refresh": "rotating",
+    "docsUrl": "https://developers.cloudflare.com/fundamentals/oauth/"
+  },
+  "ciCredential": {
+    "description": "The connection's API token as CLOUDFLARE_API_TOKEN and its account as CLOUDFLARE_ACCOUNT_ID, which Wrangler and Cloudflare's CLI read.",
+    "shortLived": false
+  }
+}

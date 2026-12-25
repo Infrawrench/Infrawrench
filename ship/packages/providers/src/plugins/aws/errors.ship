@@ -1,0 +1,112 @@
+import { trim, split, toLower } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { jsonValue } from "std/json"
+import { reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+
+// AWS error classification matching aws-errors.ts.
+// Failure kinds: "credential" | "throttled" | "refused" | "no-endpoint" | "gone" | "other"
+
+const CREDENTIAL_RE = "\\b(ExpiredToken(Exception)?|RequestExpired|InvalidClientTokenId|UnrecognizedClient(Exception)?|SignatureDoesNotMatch|InvalidSignature(Exception)?|InvalidAccessKeyId|AuthFailure|IncompleteSignature(Exception)?|MissingAuthenticationToken(Exception)?|InvalidToken|TokenRefreshRequired)\\b|security token included in the request is (invalid|expired)|signature we calculated does not match"
+
+const THROTTLED_RE = "\\b(Throttl(ing|ed)(Exception)?|ThrottledException|TooManyRequests(Exception)?|RequestLimitExceeded|RequestThrottled(Exception)?|BandwidthLimitExceeded|LimitExceededException|SlowDown|EC2ThrottledException|ProvisionedThroughputExceeded(Exception)?)\\b|Rate exceeded"
+
+const NO_ENDPOINT_RE = "\\bENOTFOUND\\b|\\bERR_NAME_NOT_RESOLVED\\b"
+
+const REFUSED_RE = "\\b(AccessDenied(Exception)?|UnauthorizedOperation|AuthorizationError(Exception)?|UnauthorizedException|ForbiddenException|Forbidden|OptInRequired|SubscriptionRequired(Exception)?|NotSignedUp|RegionDisabled(Exception)?|UnsupportedRegion|InvalidAction|UnknownOperation(Exception)?)\\b|not authorized to perform"
+
+const GONE_RE = "\\b\\w*NotFound(Exception)?\\b|\\bNoSuch[A-Z]\\w*|\\bQueueDoesNotExist\\b|\\bNonExistentQueue\\b|\\bWAFNonexistentItem(Exception)?\\b"
+
+export func makeAwsError(status: number, code: string, message: string) Json {
+    return Json {
+        ok: false,
+        status,
+        code,
+        error: message,
+        interrupted: false
+    }
+}
+
+export func makeInterruptedError(errObj: Json) Json {
+    return Json {
+        ok: false,
+        status: errObj.num("status"),
+        code: errObj.text("code"),
+        error: errObj.text("error"),
+        interrupted: true
+    }
+}
+
+// Extract AWS error code from response headers or XML/JSON error body.
+export func awsErrorCode(headers: Json, body: string) string {
+    if headers.kind() == "object" {
+        for hk in headers.keys() {
+            if toLower(hk) == "x-amzn-errortype" {
+                raw := headers.text(hk)
+                parts := split(raw, ":")
+                code := trim(parts.length > 0 ? parts[0] : "")
+                if code != "" { return code }
+            }
+        }
+    }
+    xmlMatches := findMatches("<Code>([^<]+)</Code>", "", body).list()
+    if xmlMatches.length > 0 && xmlMatches[0].list().length > 1 {
+        return trim(xmlMatches[0].list()[1].asText())
+    }
+    jsonMatches := findMatches("\"(?:__type|code|Code)\"\\s*:\\s*\"([^\"]+)\"", "", body).list()
+    if jsonMatches.length > 0 && jsonMatches[0].list().length > 1 {
+        raw := jsonMatches[0].list()[1].asText()
+        parts := split(raw, "#")
+        return trim(parts.length > 0 ? parts[parts.length - 1] : raw)
+    }
+    return ""
+}
+
+export func classifyAwsFailure(errObj: Json) string {
+    if errObj.kind() == "object" && (errObj.flag("interrupted") || errObj.flag("incompleteList")) {
+        return "other"
+    }
+    var text = ""
+    var status = 0
+    if errObj.kind() == "object" {
+        code := errObj.text("code")
+        msg := errObj.text("error")
+        if msg == "" { msg = errObj.text("message") }
+        text = code + " " + msg
+        status = errObj.num("status")
+    } else {
+        text = errObj.asText()
+    }
+    if testPattern(CREDENTIAL_RE, "i", text) { return "credential" }
+    if status == 429 || testPattern(THROTTLED_RE, "i", text) { return "throttled" }
+    if testPattern(NO_ENDPOINT_RE, "", text) { return "no-endpoint" }
+    if status == 403 || (status == 0 && testPattern("\\b403\\b", "", text)) { return "refused" }
+    if testPattern(REFUSED_RE, "", text) { return "refused" }
+    if status == 404 || testPattern(GONE_RE, "", text) { return "gone" }
+    return "other"
+}
+
+export func isRegionUnavailable(errObj: Json) bool {
+    kind := classifyAwsFailure(errObj)
+    return kind == "refused" || kind == "no-endpoint"
+}
+
+export func isRowUnreadable(errObj: Json) bool {
+    kind := classifyAwsFailure(errObj)
+    return kind == "refused" || kind == "gone"
+}
+
+export func isAccessDeniedError(errObj: Json) bool {
+    text := errObj.kind() == "object" ? (errObj.text("code") + " " + errObj.text("error")) : errObj.asText()
+    if errObj.kind() == "object" && errObj.num("status") == 403 { return true }
+    return testPattern("AccessDenied|UnauthorizedOperation|not authorized|status: 403|failed: 403", "i", text)
+}
+
+// Report a refused list as unread during sync; returns true if swallowed, false if caller should surface refusal.
+export func reportTypeUnread(refusal: Json) bool {
+    return reportUnreadListPart(Json { idPrefixes: [""] })
+}
+
+// Helper for lister results: returns { ok: true, items } or { ok: false, ... }
+export func listOk(items: Json[]) Json {
+    return Json { ok: true, items: jsonValue(items) }
+}

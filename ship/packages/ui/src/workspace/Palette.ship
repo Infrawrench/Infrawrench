@@ -1,0 +1,86 @@
+import { matchPath } from "std/router"
+import { watch } from "std/signal"
+import { jsonArrayItems } from "std/json"
+import { trim } from "std/str"
+import { sleep } from "std/time"
+import { findTab, recordRecentTabs } from "@infrawrench/ship-ui-core/navigation"
+import { isStarred, localSearchItems, saveObjectStar, toggleObjectStar } from "@infrawrench/ship-ui-core/stars"
+import { actionsOnly, paletteSearch } from "../command-palette/model"
+import { Workspace } from "../state/Workspace"
+
+export func watchPalette(app: Workspace) {
+    watch(() => {
+        activeRecent := findTab(app.nav.tabs,app.nav.activeTab)
+        recentKey := activeRecent.path + "/" + activeRecent.title
+        if app.nav.lastRecent != recentKey && (activeRecent.path == app.nav.route || matchPath("/moment",app.nav.route)) {
+            app.nav.lastRecent = recentKey
+            app.nav.recentTabs = recordRecentTabs(app.nav.recentTabs,activeRecent,app.nav.recentScope)
+        }
+    })
+    watch(() => {
+        searchScope := app.palette.open ? "open-" + app.session.revision : ""
+        if app.palette.scope != searchScope {
+            app.palette.scope = searchScope
+            app.palette.local = []
+            app.palette.generation = app.palette.generation + 1
+            app.palette.term = ""
+            app.palette.remote = []
+            app.palette.loading = false
+            app.palette.error = ""
+            if app.palette.open && app.desktop && app.session.orgId == "" { app.palette.local = localSearchItems() }
+        }
+    })
+    watch(() => {
+        term := app.palette.open && app.session.orgId != "" && !actionsOnly(app.palette.query) ? trim(app.palette.query) : ""
+        if term != app.palette.term {
+            app.palette.term = term
+            app.palette.generation = app.palette.generation + 1
+            app.palette.remote = []
+            app.palette.error = ""
+            app.palette.loading = term != ""
+            if app.palette.loading {
+                generation := app.palette.generation
+                oid := app.session.orgId
+                tok := app.session.token
+                query := term
+                spawn (() => {
+                    sleep(150)
+                    if app.palette.generation != generation { return }
+                    raw := paletteSearch(oid,tok,query,app.desktop)
+                    if app.palette.generation != generation || app.session.loadedOrg != oid { return }
+                    if trim(raw) != "[]" && jsonArrayItems(raw).length == 0 {
+                        app.palette.error = "Couldn’t search saved objects."
+                    }
+                    app.palette.remote = jsonArrayItems(raw)
+                    app.palette.loading = false
+                })()
+            }
+        }
+    })
+    watch(() => {
+        if app.stars.request != "" && app.stars.ready && !app.stars.saving {
+            oid := app.session.orgId
+            tok := app.session.token
+            id := app.stars.request
+            kind := app.stars.kind
+            name := app.stars.name
+            generation := app.session.revision
+            previous := app.stars.items
+            remove := isStarred(previous,kind,id)
+            app.stars.saving = true
+            app.stars.request = ""
+            app.stars.items = toggleObjectStar(previous,kind,id,name)
+            spawn (() => {
+                saved := saveObjectStar(oid,tok,kind,id,remove)
+                if generation != app.session.revision { return }
+                if !saved {
+                    app.stars.items = previous
+                    app.nav.toast = "Couldn't update the star."
+                } else if app.palette.open {
+                    app.nav.toast = (remove ? "Unstarred " : "Starred ") + name
+                }
+                app.stars.saving = false
+            })()
+        }
+    })
+}

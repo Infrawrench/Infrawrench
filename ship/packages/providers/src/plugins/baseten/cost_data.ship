@@ -1,0 +1,394 @@
+import { jsonValue } from "std/json"
+import { substring, len } from "std/str"
+import { round } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { basetenGet } from "./api"
+import { money, roundPlaces } from "./mappers"
+
+export func billingEarliest() string {
+    return "2026-01-01"
+}
+
+export func costHelpUrl() string {
+    return "https://app.baseten.co/settings/billing"
+}
+
+func chunkDays() number {
+    return 30
+}
+
+export func addDays(dateStr: string, days: number) string {
+    ms := isoMillis(dateStr + "T00:00:00Z") + days * 86400000
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : dateStr
+}
+
+export func daysBetween(fromDate: string, toDate: string) number {
+    return round((isoMillis(toDate + "T00:00:00Z") - isoMillis(fromDate + "T00:00:00Z")) / 86400000)
+}
+
+export func chunkRange(fromDate: string, toDate: string, size: number) Json[] {
+    effSize := size > 0 ? size : chunkDays()
+    var out: Json[] = []
+    var start = fromDate
+    for start <= toDate {
+        cand := addDays(start, effSize - 1)
+        end := cand < toDate ? cand : toDate
+        out.push(Json { start, end })
+        start = addDays(end, 1)
+    }
+    return out
+}
+
+export func fetchUsageSummary(cfg: Json, httpService: HttpHostServices, fromDate: string, toDate: string) Json {
+    res := basetenGet(cfg, httpService, "/v1/billing/usage_summary", Json {
+        start_date: fromDate + "T00:00:00Z",
+        end_date: addDays(toDate, 1) + "T00:00:00Z"
+    })
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), body: Json {}, error: res.text("error") }
+    }
+    body := res.get("body")
+    return Json { ok: true, status: res.num("status"), body: body.kind() == "object" ? body : Json {} }
+}
+
+func serviceByKind(kind: string, fallback: string) string {
+    if kind == "MODEL_DEPLOYMENT" { return "Dedicated Inference" }
+    if kind == "CHAINLET" { return "Chains" }
+    if kind == "LOOPS_RUN" || kind == "LOOPS_SAMPLER" || kind == "LOOPS_TRAINER" { return "Loops" }
+    if kind == "TRAINING_JOB" { return "Training" }
+    return fallback
+}
+
+export func billedResourceId(r: Json) string {
+    kind := r.text("kind")
+    if kind == "MODEL_DEPLOYMENT" {
+        mid := r.text("model_id")
+        return mid != "" ? mid + "/" + r.text("id") : ""
+    }
+    if kind == "CHAINLET" {
+        cm := r.get("chain_metadata")
+        return cm.kind() == "object" ? cm.text("chain_id") : ""
+    }
+    if kind == "TRAINING_JOB" {
+        return r.text("id")
+    }
+    return ""
+}
+
+func addTagIf(tags: Json, key: string, val: string) Json {
+    if val == "" { return tags }
+    return tags.set(key, jsonValue(val))
+}
+
+func resourceTags(r: Json) Json {
+    kind := r.text("kind")
+    cm := r.get("chain_metadata")
+    var tags = Json {}
+    tags = addTagIf(tags, "model", r.text("model_name"))
+    if kind == "MODEL_DEPLOYMENT" {
+        tags = addTagIf(tags, "deployment", r.text("name"))
+    }
+    tags = addTagIf(tags, "environment", r.text("environment_name"))
+    tags = addTagIf(tags, "instance_type", r.text("instance_type"))
+    tags = addTagIf(tags, "base_model", r.text("base_model"))
+    if cm.kind() == "object" {
+        tags = addTagIf(tags, "chain", cm.text("chain_name"))
+    }
+    if kind == "CHAINLET" {
+        tags = addTagIf(tags, "chainlet", r.text("name"))
+    }
+    if kind == "TRAINING_JOB" {
+        tags = addTagIf(tags, "training_job", r.text("name"))
+    }
+    tags = addTagIf(tags, "team", r.text("team_name"))
+    return tags
+}
+
+func loopsTokens(usage: Json) number {
+    meters := ["sample", "train", "cached_prefill", "uncached_prefill"]
+    var total = 0
+    for m in meters {
+        meterObj := usage.get(m)
+        if meterObj.kind() == "object" && meterObj.get("tokens").kind() == "number" {
+            total = total + meterObj.num("tokens")
+        }
+    }
+    return total
+}
+
+func dateSlice10(val: Json) string {
+    s := val.asText()
+    return len(s) >= 10 ? substring(s, 0, 10) : s
+}
+
+export func summaryToRows(summary: Json, fromDate: string, toDate: string) Json {
+    var rows: Json[] = []
+    var missingDaily = false
+
+    ded := summary.get("dedicated_usage")
+    if ded.kind() == "object" {
+        for item in ded.rows("breakdown") {
+            r := item.get("billable_resource")
+            dailyVal := item.get("daily")
+            if dailyVal.kind() != "array" {
+                if money(item.get("subtotal")) != 0 { missingDaily = true }
+                continue
+            }
+            resId := billedResourceId(r)
+            tags := resourceTags(r)
+            hasTags := tags.keys().length > 0
+            svc := serviceByKind(r.text("kind"), "Dedicated Inference")
+            for day in dailyVal.list() {
+                dateStr := dateSlice10(day.get("date"))
+                if dateStr < fromDate || dateStr > toDate { continue }
+                amount := money(day.get("subtotal"))
+                mins := day.get("minutes").kind() == "number" ? day.num("minutes") : 0
+                if amount == 0 && mins == 0 { continue }
+                var row = Json {
+                    date: dateStr,
+                    service: svc,
+                    currency: "USD",
+                    amount: roundPlaces(amount, 6)
+                }
+                if resId != "" { row = row.set("resourceId", jsonValue(resId)) }
+                if hasTags { row = row.set("tags", tags) }
+                if mins != 0 {
+                    row = row.set("usageAmount", jsonValue(mins)).set("usageUnit", jsonValue("minutes"))
+                }
+                rows.push(row)
+            }
+        }
+    }
+
+    tr := summary.get("training_usage")
+    if tr.kind() == "object" {
+        for item in tr.rows("breakdown") {
+            r := item.get("billable_resource")
+            dailyVal := item.get("daily")
+            if dailyVal.kind() != "array" {
+                if money(item.get("subtotal")) != 0 { missingDaily = true }
+                continue
+            }
+            bResId := billedResourceId(r)
+            resId := bResId != "" ? bResId : r.text("id")
+            tags := resourceTags(r)
+            hasTags := tags.keys().length > 0
+            svc := serviceByKind(r.text("kind"), "Training")
+            for day in dailyVal.list() {
+                dateStr := dateSlice10(day.get("date"))
+                if dateStr < fromDate || dateStr > toDate { continue }
+                amount := money(day.get("subtotal"))
+                mins := day.get("minutes").kind() == "number" ? day.num("minutes") : 0
+                if amount == 0 && mins == 0 { continue }
+                var row = Json {
+                    date: dateStr,
+                    service: svc,
+                    resourceId: resId,
+                    currency: "USD",
+                    amount: roundPlaces(amount, 6)
+                }
+                if hasTags { row = row.set("tags", tags) }
+                if mins != 0 {
+                    row = row.set("usageAmount", jsonValue(mins)).set("usageUnit", jsonValue("minutes"))
+                }
+                rows.push(row)
+            }
+        }
+    }
+
+    ma := summary.get("model_apis_usage")
+    if ma.kind() == "object" {
+        for item in ma.rows("breakdown") {
+            dailyVal := item.get("daily")
+            if dailyVal.kind() != "array" {
+                if money(item.get("subtotal")) != 0 { missingDaily = true }
+                continue
+            }
+            modelName := item.text("model_name")
+            var tags = Json {}
+            tags = addTagIf(tags, "model", modelName)
+            tags = addTagIf(tags, "model_family", item.text("model_family"))
+            for day in dailyVal.list() {
+                dateStr := dateSlice10(day.get("date"))
+                if dateStr < fromDate || dateStr > toDate { continue }
+                amount := money(day.get("subtotal"))
+                inTok := day.get("input_tokens").kind() == "number" ? day.num("input_tokens") : 0
+                outTok := day.get("output_tokens").kind() == "number" ? day.num("output_tokens") : 0
+                tokens := inTok + outTok
+                if amount == 0 && tokens == 0 { continue }
+                var row = Json {
+                    date: dateStr,
+                    service: "Model APIs",
+                    resourceId: modelName,
+                    tags,
+                    currency: "USD",
+                    amount: roundPlaces(amount, 6)
+                }
+                if tokens != 0 {
+                    row = row.set("usageAmount", jsonValue(tokens)).set("usageUnit", jsonValue("tokens"))
+                }
+                rows.push(row)
+            }
+        }
+    }
+
+    lp := summary.get("loops_usage")
+    if lp.kind() == "object" {
+        for item in lp.rows("breakdown") {
+            dailyVal := item.get("daily")
+            if dailyVal.kind() != "array" {
+                if money(item.get("subtotal")) != 0 { missingDaily = true }
+                continue
+            }
+            baseModel := item.text("base_model")
+            var tags = Json {}
+            tags = addTagIf(tags, "base_model", baseModel)
+            for day in dailyVal.list() {
+                dateStr := dateSlice10(day.get("date"))
+                if dateStr < fromDate || dateStr > toDate { continue }
+                amount := money(day.get("subtotal"))
+                tokens := loopsTokens(day)
+                if amount == 0 && tokens == 0 { continue }
+                var row = Json {
+                    date: dateStr,
+                    service: "Loops",
+                    resourceId: "loops/" + baseModel,
+                    tags,
+                    currency: "USD",
+                    amount: roundPlaces(amount, 6)
+                }
+                if tokens != 0 {
+                    row = row.set("usageAmount", jsonValue(tokens)).set("usageUnit", jsonValue("tokens"))
+                }
+                rows.push(row)
+            }
+        }
+    }
+
+    return Json { rows, missingDaily }
+}
+
+func fillDailyBreakdown(block: Json, dateStr: string, kind: string) Json {
+    if block.kind() != "object" { return jsonValue(null) }
+    var nextBreakdown: Json[] = []
+    for item in block.rows("breakdown") {
+        if item.get("daily").kind() == "array" {
+            nextBreakdown.push(item)
+            continue
+        }
+        var day = Json { date: dateStr, subtotal: item.get("subtotal") }
+        if kind == "dedicated" {
+            if item.get("minutes").exists() { day = day.set("minutes", item.get("minutes")) }
+            if item.get("inference_requests").exists() { day = day.set("inference_requests", item.get("inference_requests")) }
+        } else if kind == "training" {
+            if item.get("minutes").exists() { day = day.set("minutes", item.get("minutes")) }
+        } else if kind == "model_apis" {
+            if item.get("input_tokens").exists() { day = day.set("input_tokens", item.get("input_tokens")) }
+            if item.get("output_tokens").exists() { day = day.set("output_tokens", item.get("output_tokens")) }
+            if item.get("cached_input_tokens").exists() { day = day.set("cached_input_tokens", item.get("cached_input_tokens")) }
+        } else if kind == "loops" {
+            if item.get("sample").present() { day = day.set("sample", item.get("sample")) }
+            if item.get("train").present() { day = day.set("train", item.get("train")) }
+            if item.get("cached_prefill").present() { day = day.set("cached_prefill", item.get("cached_prefill")) }
+            if item.get("uncached_prefill").present() { day = day.set("uncached_prefill", item.get("uncached_prefill")) }
+        }
+        nextBreakdown.push(item.set("daily", jsonValue([day])))
+    }
+    return block.set("breakdown", jsonValue(nextBreakdown))
+}
+
+func singleDayRows(summary: Json, dateStr: string) Json[] {
+    withDaily := Json {
+        dedicated_usage: fillDailyBreakdown(summary.get("dedicated_usage"), dateStr, "dedicated"),
+        training_usage: fillDailyBreakdown(summary.get("training_usage"), dateStr, "training"),
+        model_apis_usage: fillDailyBreakdown(summary.get("model_apis_usage"), dateStr, "model_apis"),
+        loops_usage: fillDailyBreakdown(summary.get("loops_usage"), dateStr, "loops")
+    }
+    return summaryToRows(withDaily, dateStr, dateStr).rows("rows")
+}
+
+export func billingDeniedMessage() string {
+    return "Baseten refused the billing usage summary for this API key. Use a key created by a workspace member who can see Billing (an organization admin's personal key, or a full-access team key)."
+}
+
+export func fetchBasetenCostData(cfg: Json, httpService: HttpHostServices, dateRange: Json) Json {
+    rawFrom := dateRange.text("fromDate")
+    fromDate := rawFrom < billingEarliest() ? billingEarliest() : rawFrom
+    toDate := dateRange.text("toDate")
+    if fromDate > toDate {
+        return Json { ok: true, rows: [] }
+    }
+    var rows: Json[] = []
+    for chunk in chunkRange(fromDate, toDate, chunkDays()) {
+        start := chunk.text("start")
+        end := chunk.text("end")
+        sumRes := fetchUsageSummary(cfg, httpService, start, end)
+        if !sumRes.flag("ok") {
+            st := sumRes.num("status")
+            if st == 401 || st == 403 {
+                return Json { ok: false, isSetupError: true, rows: [], error: billingDeniedMessage() }
+            }
+            return Json { ok: false, rows: [], error: sumRes.text("error") }
+        }
+        converted := summaryToRows(sumRes.get("body"), start, end)
+        if !converted.flag("missingDaily") {
+            for r in converted.rows("rows") { rows.push(r) }
+            continue
+        }
+        span := daysBetween(start, end)
+        var i = 0
+        for i <= span {
+            dayStr := addDays(start, i)
+            dayRes := fetchUsageSummary(cfg, httpService, dayStr, dayStr)
+            if !dayRes.flag("ok") {
+                st := dayRes.num("status")
+                if st == 401 || st == 403 {
+                    return Json { ok: false, isSetupError: true, rows: [], error: billingDeniedMessage() }
+                }
+                return Json { ok: false, rows: [], error: dayRes.text("error") }
+            }
+            for r in singleDayRows(dayRes.get("body"), dayStr) {
+                rows.push(r)
+            }
+            i = i + 1
+        }
+    }
+    return Json { ok: true, rows }
+}
+
+export func fetchDeploymentUsage(cfg: Json, httpService: HttpHostServices, days: number, nowMs: number) Json {
+    iso := isoFromMillis(nowMs)
+    toDate := len(iso) >= 10 ? substring(iso, 0, 10) : billingEarliest()
+    candFrom := addDays(toDate, -(days - 1))
+    fromDate := candFrom < billingEarliest() ? billingEarliest() : candFrom
+    sumRes := fetchUsageSummary(cfg, httpService, fromDate, toDate)
+    if !sumRes.flag("ok") {
+        st := sumRes.num("status")
+        if st == 400 || st == 401 || st == 403 || st == 404 {
+            return Json { ok: true, available: false, usage: Json {} }
+        }
+        return Json { ok: false, available: false, usage: Json {}, error: sumRes.text("error") }
+    }
+    var usage = Json {}
+    ded := sumRes.get("body").get("dedicated_usage")
+    if ded.kind() == "object" {
+        for item in ded.rows("breakdown") {
+            r := item.get("billable_resource")
+            if r.text("kind") != "MODEL_DEPLOYMENT" { continue }
+            did := r.text("id")
+            if did == "" { continue }
+            prev := usage.get(did).kind() == "object" ? usage.get(did) : Json { requests: 0, minutes: 0, cost: 0 }
+            reqs := item.get("inference_requests").kind() == "number" ? item.num("inference_requests") : 0
+            mins := item.get("minutes").kind() == "number" ? item.num("minutes") : 0
+            cost := money(item.get("subtotal"))
+            usage = usage.set(did, Json {
+                requests: prev.num("requests") + reqs,
+                minutes: prev.num("minutes") + mins,
+                cost: prev.num("cost") + cost
+            })
+        }
+    }
+    return Json { ok: true, available: true, usage }
+}

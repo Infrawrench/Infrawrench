@@ -1,0 +1,37 @@
+import { readJson } from "std/json"
+import { filter, map } from "std/collections"
+import { join } from "std/str"
+import { orgRequest } from "../organization"
+import { entityPath } from "./feeds"
+
+// What points at a saved filter or a scenario model: saving either one changes
+// every budget, report and graph that uses it.
+
+export func loadDependents(org: string, token: string, root: string, id: string) Json[] {
+    path := entityPath(root,id)
+    // Only a caveat: when it can't be read, editing works without it.
+    return org == "" || path == "" ? [] : readJson(orgRequest(org,token,"GET",path + "/referents","")).rows("referents")
+}
+
+export func dependentsWarning(topic: string, rows: Json[]) string {
+    if rows.length == 0 { return "" }
+    kinds := Json { budget: "budget", cost_report: "report", cost_graph_widget: "dashboard graph", cost_forecast: "forecast", cost_visibility_scope: "cost visibility scope on a" }
+    named := map(rows,(row: Json) => kinds.text(row.text("kind")) + " \"" + row.text("name") + "\"" + (row.text("dashboardName") == "" ? "" : " on " + row.text("dashboardName")))
+    budgets := topic == "scenarios" && filter(rows,(row: Json) => row.text("kind") == "budget").length > 0
+    return "Saving changes " + join(named,", ") + "." +
+        (budgets ? " Those budgets judge their forecast thresholds against this model, so this can change which alerts fire." : "")
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func the_warning_names_what_uses_a_filter_or_a_model() {
+        rows := [Json { kind: "budget", name: "prod" }, Json { kind: "cost_graph_widget", name: "Spend", dashboardName: "Ops" }]
+        assertEq(dependentsWarning("filters",rows), "Saving changes budget \"prod\", dashboard graph \"Spend\" on Ops.")
+        assertEq(dependentsWarning("scenarios",[rows[1]]), "Saving changes dashboard graph \"Spend\" on Ops.")
+        assertEq(dependentsWarning("scenarios",[rows[0]]), "Saving changes budget \"prod\". Those budgets judge their forecast thresholds against this model, so this can change which alerts fire.")
+        assertEq(dependentsWarning("filters",[]), "")
+    }
+}

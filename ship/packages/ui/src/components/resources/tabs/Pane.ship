@@ -1,0 +1,108 @@
+import { includes } from "std/collections"
+import { Target } from "../../consoles/model"
+import { DocumentBrowser } from "../../consoles/DocumentBrowser"
+import { Artifacts } from "./Artifacts"
+import { BucketFiles } from "./BucketFiles"
+import { BucketPolicy } from "./BucketPolicy"
+import { Changes } from "./Changes"
+import { Chat } from "./Chat"
+import { Describe } from "./Describe"
+import { Keys } from "./Keys"
+import { Logs } from "./Logs"
+import { Manifest } from "./Manifest"
+import { Metrics } from "./Metrics"
+import { Publish } from "./Publish"
+import { Settings } from "./Settings"
+import { Speech } from "./Speech"
+import { Versions } from "./Versions"
+
+// The tabs that a resource's provider offers beyond its overview.
+
+func ownDocuments(schema: Json) bool { return includes(["firestore", "dynamodb"], schema.get("noSqlBrowser").text("driver")) }
+
+func offeredTab(view: Json, schema: Json, tab: string, cloud: bool) bool {
+    return match tab {
+        "Files" => view.flag("hasStorageBrowser") && view.text("storageBucketName") != "",
+        "Manifest" => view.flag("hasManifestEditor"),
+        "Settings" => schema.get("settingsEditor").present(),
+        "Bucket Policy" => schema.get("bucketPolicyEditor").present(),
+        "Describe" => schema.get("describe").present(),
+        "Logs" => schema.get("logs").present(),
+        "Metrics" => schema.get("metricsCapability").present() || (cloud && view.flag("hasCapacityRunway")),
+        "Changes" => cloud,
+        "Artifacts" => view.flag("hasArtifactRegistry"),
+        "Keys" => view.flag("hasKvBrowser"),
+        "Versions" => view.flag("hasSecretVersions"),
+        "Documents" => ownDocuments(schema),
+        "Playground" => schema.get("chatPanel").present(),
+        "Publish" => schema.get("publishPanel").present(),
+        "Speech" => schema.get("speechPanel").present(),
+        _ => false,
+    }
+}
+
+func among(view: Json, cloud: bool, names: string[]) string[] {
+    var tabs: string[] = []
+    for name in names { if offeredTab(view, view.get("detailSchema"), name, cloud) { tabs.push(name) } }
+    return tabs
+}
+
+export func fileTabs(view: Json, cloud: bool) string[] { return among(view, cloud, ["Files"]) }
+
+export func providerTabs(view: Json, cloud: bool) string[] { return among(view, cloud, ["Manifest", "Settings", "Bucket Policy", "Describe", "Logs", "Metrics", "Changes"]) }
+
+export func dataTabs(view: Json, cloud: bool) string[] { return among(view, cloud, ["Artifacts", "Keys", "Versions", "Documents", "Playground", "Publish", "Speech"]) }
+
+// Documents of a MongoDB peer have a browser of their own.
+export func isProviderTab(view: Json, tab: string, cloud: bool) bool { return offeredTab(view, view.get("detailSchema"), tab, cloud) }
+
+export func providerTabLabel(schema: Json, tab: string) string {
+    named := match tab {
+        "Manifest" => schema.get("manifestEditor").text("resourceKind"),
+        "Settings" => schema.get("settingsEditor").text("tabLabel"),
+        "Playground" => schema.get("chatPanel").text("tabLabel"),
+        "Publish" => schema.get("publishPanel").text("tabLabel"),
+        "Speech" => schema.get("speechPanel").text("tabLabel"),
+        _ => "",
+    }
+    return named == "" ? tab : named
+}
+
+export func ProviderPane(tab: string, target: Target, scope: string, view: Json, write: bool, may: (permission: string) => bool) {
+    schema := view.get("detailSchema")
+    browser := schema.get("noSqlBrowser")
+    return (
+        tab == "Files" ? <BucketFiles target={target} scope={scope} bucket={view.text("storageBucketName")} />
+        : tab == "Manifest" ? <Manifest target={target} scope={scope} capability={schema.get("manifestEditor")} write={write} />
+        : tab == "Settings" ? <Settings target={target} scope={scope} capability={schema.get("settingsEditor")} write={write} />
+        : tab == "Bucket Policy" ? <BucketPolicy target={target} scope={scope} capability={schema.get("bucketPolicyEditor")} write={write} />
+        : tab == "Describe" ? <Describe target={target} scope={scope} language={schema.get("describe").text("language")} />
+        : tab == "Logs" ? <Logs target={target} scope={scope} capability={schema.get("logs")} />
+        : tab == "Metrics" ? <Metrics target={target} scope={scope} capability={schema.get("metricsCapability")} runway={target.org != "" && view.flag("hasCapacityRunway")} />
+        : tab == "Changes" ? <Changes target={target} scope={scope} write={write} />
+        : tab == "Artifacts" ? <Artifacts target={target} scope={scope} capability={schema.get("artifactRegistry")} />
+        : tab == "Keys" ? <Keys target={target} scope={scope} capability={schema.get("kvBrowser")} />
+        : tab == "Versions" ? <Versions target={target} scope={scope} capability={schema.get("secretVersions")} mayRead={may("secrets:read")} mayWrite={may("secrets:write")} />
+        : tab == "Documents" ? <DocumentBrowser target={target} scope={scope} database={browser.text("databaseLabel")} single={browser.flag("singleCollection")} />
+        : tab == "Playground" ? <Chat target={target} scope={scope} capability={schema.get("chatPanel")} />
+        : tab == "Publish" ? <Publish target={target} scope={scope} capability={schema.get("publishPanel")} />
+        : tab == "Speech" ? <Speech target={target} scope={scope} capability={schema.get("speechPanel")} />
+        : null
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { join } from "std/str"
+
+    [test]
+    func a_tab_is_shown_when_the_provider_has_it() {
+        view := Json { hasStorageBrowser: true, storageBucketName: "", hasKvBrowser: true, hasCapacityRunway: true, detailSchema: Json { logs: Json {}, noSqlBrowser: Json { driver: "mongodb-peer" } } }
+        assertEq(join(fileTabs(view, true), ","), "")
+        assertEq(join(providerTabs(view, true), ","), "Logs,Metrics,Changes")
+        assertEq(join(providerTabs(view, false), ","), "Logs")
+        assertEq(join(dataTabs(view, true), ","), "Keys")
+        assertEq(providerTabLabel(Json { settingsEditor: Json { tabLabel: "Security" } }, "Settings"), "Security")
+    }
+}

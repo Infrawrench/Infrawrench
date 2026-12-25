@@ -1,0 +1,1741 @@
+import { jsonValue } from "std/json"
+import { contains, split, trim } from "std/str"
+import { fixed, finite, parseNumber } from "std/math"
+import { now, isoMillis } from "std/time"
+import { dict, includes } from "std/collections"
+import { reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient } from "@infrawrench/ship-plugin-base/types"
+import {
+    herokuListAll,
+    herokuNewest,
+    herokuRequest,
+    newPoolState,
+    poolIsLow
+} from "./api"
+import {
+    herokuCiListTagged,
+    herokuCiPreflight,
+    herokuCiStart,
+    herokuCiStatus,
+    herokuCiTeardown
+} from "./ci_executor"
+import { fetchHerokuCostData } from "./cost_data"
+import {
+    enc,
+    externalOf,
+    parseFormArg,
+    parseScopedId,
+    rotatedByClock,
+    strVal
+} from "./kit"
+import { fetchHerokuLogs } from "./logs"
+import {
+    mapAddon,
+    mapApp,
+    mapConfigVar,
+    mapCoupling,
+    mapDomain,
+    mapDyno,
+    mapFormation,
+    mapLogDrain,
+    mapPipeline,
+    mapRelease,
+    mapReviewApp,
+    mapSniEndpoint,
+    mapSpace,
+    mapTeam
+} from "./mappers"
+import {
+    enrichCouplingsKey,
+    enrichFormationKey,
+    enrichMembersKey,
+    enrichPlansKey,
+    enrichReleasesKey,
+    enrichReviewConfigKey,
+    enrichSizesKey,
+    renderHerokuDetail,
+    renderHerokuSidebarItem
+} from "./render"
+
+func listTtlMs() number { return 60000 }
+func releasesPerApp() number { return 10 }
+
+export func featuredServices() string[] {
+    return ["heroku-postgresql", "heroku-redis", "heroku-kafka", "scheduler"]
+}
+
+export func herokuRegions() Json[] {
+    return [
+        Json { id: "us", label: "United States", location: "Common Runtime", flag: "\u{1F1FA}\u{1F1F8}" },
+        Json { id: "eu", label: "Europe", location: "Common Runtime", flag: "\u{1F1EA}\u{1F1FA}" },
+        Json { id: "virginia", label: "Virginia", location: "Private Spaces", flag: "\u{1F1FA}\u{1F1F8}" },
+        Json { id: "oregon", label: "Oregon", location: "Private Spaces", flag: "\u{1F1FA}\u{1F1F8}" },
+        Json { id: "montreal", label: "Montreal", location: "Private Spaces", flag: "\u{1F1E8}\u{1F1E6}" },
+        Json { id: "dublin", label: "Dublin", location: "Private Spaces", flag: "\u{1F1EE}\u{1F1EA}" },
+        Json { id: "frankfurt", label: "Frankfurt", location: "Private Spaces", flag: "\u{1F1E9}\u{1F1EA}" },
+        Json { id: "london", label: "London", location: "Private Spaces", flag: "\u{1F1EC}\u{1F1E7}" },
+        Json { id: "mumbai", label: "Mumbai", location: "Private Spaces", flag: "\u{1F1EE}\u{1F1F3}" },
+        Json { id: "singapore", label: "Singapore", location: "Private Spaces", flag: "\u{1F1F8}\u{1F1EC}" },
+        Json { id: "sydney", label: "Sydney", location: "Private Spaces", flag: "\u{1F1E6}\u{1F1FA}" },
+        Json { id: "tokyo", label: "Tokyo", location: "Private Spaces", flag: "\u{1F1EF}\u{1F1F5}" }
+    ]
+}
+
+export func listHerokuCredentialOptions(fieldKey: string, credentials: Json, services: HostServices) ClientReply {
+    if fieldKey != "team" { return ClientReply.Ok(jsonValue([])) }
+    key := trim(credentials.text("apiKey"))
+    if key == "" { return ClientReply.Err("Enter a Heroku API key first.", 0) }
+    caCert := credentials.text("caCert")
+    poolState := newPoolState()
+    res := herokuListAll(key, caCert, services, poolState, "/teams", jsonValue(null))
+    if !res.flag("ok") {
+        st := res.num("status")
+        if st == 401 || st == 403 {
+            return ClientReply.Err("Heroku rejected the API key.", st)
+        }
+        return ClientReply.Err(res.text("error"), st)
+    }
+    var out: Json[] = []
+    for t in res.rows("items") {
+        role := t.text("role")
+        out.push(Json {
+            id: t.text("id"),
+            label: t.text("name"),
+            description: role != "" ? "Your role: " + role : t.text("id")
+        })
+    }
+    return ClientReply.Ok(jsonValue(out))
+}
+
+export func createHerokuClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := strVal(credentials.get("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    team := strVal(credentials.get("team"))
+    caCert := credentials.text("caCert")
+    poolState := newPoolState()
+
+    var appsCachedAt = 0
+    var appsCache: Json[] = []
+    var hasAppsCache = false
+
+    var addonsCachedAt = 0
+    var addonsCache: Json[] = []
+    var hasAddonsCache = false
+
+    var teamsCachedAt = 0
+    var teamsCache: Json[] = []
+    var hasTeamsCache = false
+
+    invalidate := () => {
+        hasAppsCache = false
+        hasAddonsCache = false
+    }
+
+    loadApps := () => {
+        if hasAppsCache && now() - appsCachedAt < listTtlMs() {
+            return Json { ok: true, items: appsCache }
+        }
+        path := team != "" ? "/teams/" + enc(team) + "/apps" : "/apps"
+        res := herokuListAll(apiKey, caCert, services, poolState, path, jsonValue(null))
+        if !res.flag("ok") { return res }
+        appsCache = res.rows("items")
+        appsCachedAt = now()
+        hasAppsCache = true
+        return Json { ok: true, items: appsCache }
+    }
+
+    loadAddons := () => {
+        if hasAddonsCache && now() - addonsCachedAt < listTtlMs() {
+            return Json { ok: true, items: addonsCache }
+        }
+        path := team != "" ? "/teams/" + enc(team) + "/addons" : "/addons"
+        res := herokuListAll(apiKey, caCert, services, poolState, path, jsonValue(null))
+        if !res.flag("ok") { return res }
+        addonsCache = res.rows("items")
+        addonsCachedAt = now()
+        hasAddonsCache = true
+        return Json { ok: true, items: addonsCache }
+    }
+
+    loadTeams := () => {
+        if hasTeamsCache && now() - teamsCachedAt < listTtlMs() {
+            return Json { ok: true, items: teamsCache }
+        }
+        res := herokuListAll(apiKey, caCert, services, poolState, "/teams", jsonValue(null))
+        if !res.flag("ok") { return res }
+        all := res.rows("items")
+        var filtered: Json[] = []
+        if team != "" {
+            for t in all {
+                if t.text("id") == team || t.text("name") == team {
+                    filtered.push(t)
+                }
+            }
+        } else {
+            filtered = all
+        }
+        teamsCache = filtered
+        teamsCachedAt = now()
+        hasTeamsCache = true
+        return Json { ok: true, items: teamsCache }
+    }
+
+    appRef := (appId: string) => {
+        appsRes := loadApps()
+        if appsRes.flag("ok") {
+            for a in appsRes.rows("items") {
+                if a.text("id") == appId {
+                    return Json { ok: true, app: Json { id: a.text("id"), name: a.text("name") } }
+                }
+            }
+        }
+        res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId), Json {})
+        if !res.flag("ok") { return res }
+        a := res.get("data")
+        return Json { ok: true, app: Json { id: a.text("id"), name: a.text("name") } }
+    }
+
+    loadPipelines := () => {
+        res := herokuListAll(apiKey, caCert, services, poolState, "/pipelines", jsonValue(null))
+        if !res.flag("ok") { return res }
+        all := res.rows("items")
+        if team == "" { return Json { ok: true, items: all } }
+        teamsRes := loadTeams()
+        if !teamsRes.flag("ok") { return teamsRes }
+        var teamIds: string[] = []
+        for t in teamsRes.rows("items") { teamIds.push(t.text("id")) }
+        var filtered: Json[] = []
+        for p in all {
+            owner := p.get("owner")
+            if owner.text("type") == "team" && includes(teamIds, owner.text("id")) {
+                filtered.push(p)
+            }
+        }
+        return Json { ok: true, items: filtered }
+    }
+
+    couplingsOrNone := (pipelineId: string) => {
+        res := herokuListAll(apiKey, caCert, services, poolState, "/pipelines/" + enc(pipelineId) + "/pipeline-couplings", jsonValue(null))
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 403 || st == 404 {
+                return Json { ok: true, items: [] }
+            }
+            return res
+        }
+        return res
+    }
+
+    recentReleases := (appId: string, maxCount: number) => {
+        return herokuNewest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/releases", "version", maxCount)
+    }
+
+    perParent := (parents: Json[], unreadFn: (p: Json) => Json, loadFn: (p: Json) => Json) => {
+        var out: Json[] = []
+        ordered := rotatedByClock(parents)
+        for parent in ordered {
+            if poolIsLow(poolState) && reportUnreadListPart(unreadFn(parent)) {
+                continue
+            }
+            res := loadFn(parent)
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 403 {
+                    if !reportUnreadListPart(unreadFn(parent)) { return res }
+                    continue
+                }
+                if st == 404 { continue }
+                return res
+            }
+            for item in res.rows("items") { out.push(item) }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    perApp := (accountId: string, loadFn: (app: Json) => Json) => {
+        appsRes := loadApps()
+        if !appsRes.flag("ok") { return appsRes }
+        return perParent(
+            appsRes.rows("items"),
+            (a: Json) => Json { parentResourceIds: [accountId + ":app:" + a.text("id")] },
+            loadFn
+        )
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "team" {
+            res := loadTeams()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for t in res.rows("items") { out.push(mapTeam(t, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "app" {
+            res := loadApps()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for a in res.rows("items") { out.push(mapApp(a, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "formation" {
+            return perApp(accountId, (a: Json) => {
+                res := herokuListAll(apiKey, caCert, services, poolState, "/apps/" + enc(a.text("id")) + "/formation", jsonValue(null))
+                if !res.flag("ok") { return res }
+                var out: Json[] = []
+                for fm in res.rows("items") { out.push(mapFormation(fm, a, accountId)) }
+                return Json { ok: true, items: out }
+            })
+        }
+        if typeId == "dyno" {
+            return perApp(accountId, (a: Json) => {
+                res := herokuListAll(apiKey, caCert, services, poolState, "/apps/" + enc(a.text("id")) + "/dynos", jsonValue(null))
+                if !res.flag("ok") { return res }
+                var out: Json[] = []
+                for d in res.rows("items") { out.push(mapDyno(d, a, accountId)) }
+                return Json { ok: true, items: out }
+            })
+        }
+        if typeId == "release" {
+            return perApp(accountId, (a: Json) => {
+                res := recentReleases(a.text("id"), releasesPerApp())
+                if !res.flag("ok") { return res }
+                var out: Json[] = []
+                for r in res.rows("items") { out.push(mapRelease(r, a, accountId)) }
+                return Json { ok: true, items: out }
+            })
+        }
+        if typeId == "config-var" {
+            addonsRes := loadAddons()
+            if !addonsRes.flag("ok") && addonsRes.flag("incompleteList") {
+                return addonsRes
+            }
+            var addonsList: Json[] = []
+            if addonsRes.flag("ok") { addonsList = addonsRes.rows("items") }
+            return perApp(accountId, (a: Json) => {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(a.text("id")) + "/config-vars", Json {})
+                if !res.flag("ok") { return res }
+                fromAddon := dict<string>()
+                appId := a.text("id")
+                for ad in addonsList {
+                    if ad.get("app").text("id") != appId { continue }
+                    adName := ad.text("name")
+                    for v in ad.rows("config_vars") {
+                        fromAddon.put(v.asText(), adName)
+                    }
+                }
+                varsObj := res.get("data")
+                var out: Json[] = []
+                if varsObj.kind() == "object" {
+                    for k in varsObj.keys() {
+                        out.push(mapConfigVar(k, a, fromAddon, accountId))
+                    }
+                }
+                return Json { ok: true, items: out }
+            })
+        }
+        if typeId == "add-on" {
+            res := loadAddons()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for ad in res.rows("items") { out.push(mapAddon(ad, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "domain" {
+            return perApp(accountId, (a: Json) => {
+                res := herokuListAll(apiKey, caCert, services, poolState, "/apps/" + enc(a.text("id")) + "/domains", jsonValue(null))
+                if !res.flag("ok") { return res }
+                var out: Json[] = []
+                for d in res.rows("items") { out.push(mapDomain(d, a, accountId)) }
+                return Json { ok: true, items: out }
+            })
+        }
+        if typeId == "sni-endpoint" {
+            return perApp(accountId, (a: Json) => {
+                res := herokuListAll(apiKey, caCert, services, poolState, "/apps/" + enc(a.text("id")) + "/sni-endpoints", jsonValue(null))
+                if !res.flag("ok") { return res }
+                var out: Json[] = []
+                for s in res.rows("items") { out.push(mapSniEndpoint(s, a, accountId)) }
+                return Json { ok: true, items: out }
+            })
+        }
+        if typeId == "log-drain" {
+            return perApp(accountId, (a: Json) => {
+                res := herokuListAll(apiKey, caCert, services, poolState, "/apps/" + enc(a.text("id")) + "/log-drains", jsonValue(null))
+                if !res.flag("ok") { return res }
+                var out: Json[] = []
+                for d in res.rows("items") { out.push(mapLogDrain(d, a, accountId)) }
+                return Json { ok: true, items: out }
+            })
+        }
+        if typeId == "pipeline" {
+            pipesRes := loadPipelines()
+            if !pipesRes.flag("ok") { return pipesRes }
+            return perParent(
+                pipesRes.rows("items"),
+                (p: Json) => Json { idPrefixes: [accountId + ":pipeline:" + p.text("id")] },
+                (p: Json) => {
+                    pid := p.text("id")
+                    coupRes := couplingsOrNone(pid)
+                    if !coupRes.flag("ok") { return coupRes }
+                    revRes := herokuRequest(apiKey, caCert, services, poolState, "/pipelines/" + enc(pid) + "/review-app-config", Json {})
+                    hasRev := revRes.flag("ok") && revRes.get("data").kind() == "object"
+                    revAuto := hasRev && revRes.get("data").flag("automatic_review_apps")
+                    return Json {
+                        ok: true,
+                        items: [mapPipeline(p, coupRes.rows("items").length, hasRev, revAuto, accountId)]
+                    }
+                }
+            )
+        }
+        if typeId == "pipeline-coupling" {
+            appsRes := loadApps()
+            if !appsRes.flag("ok") && appsRes.flag("incompleteList") {
+                return appsRes
+            }
+            names := dict<string>()
+            if appsRes.flag("ok") {
+                for a in appsRes.rows("items") {
+                    names.put(a.text("id"), a.text("name"))
+                }
+            }
+            pipesRes := loadPipelines()
+            if !pipesRes.flag("ok") { return pipesRes }
+            return perParent(
+                pipesRes.rows("items"),
+                (p: Json) => Json { parentResourceIds: [accountId + ":pipeline:" + p.text("id")] },
+                (p: Json) => {
+                    res := herokuListAll(apiKey, caCert, services, poolState, "/pipelines/" + enc(p.text("id")) + "/pipeline-couplings", jsonValue(null))
+                    if !res.flag("ok") { return res }
+                    var out: Json[] = []
+                    for c in res.rows("items") { out.push(mapCoupling(c, p, names, accountId)) }
+                    return Json { ok: true, items: out }
+                }
+            )
+        }
+        if typeId == "review-app" {
+            pipesRes := loadPipelines()
+            if !pipesRes.flag("ok") { return pipesRes }
+            return perParent(
+                pipesRes.rows("items"),
+                (p: Json) => Json { parentResourceIds: [accountId + ":pipeline:" + p.text("id")] },
+                (p: Json) => {
+                    pid := p.text("id")
+                    res := herokuListAll(apiKey, caCert, services, poolState, "/pipelines/" + enc(pid) + "/review-apps", jsonValue(null))
+                    if !res.flag("ok") { return res }
+                    var out: Json[] = []
+                    for r in res.rows("items") { out.push(mapReviewApp(r, pid, accountId)) }
+                    return Json { ok: true, items: out }
+                }
+            )
+        }
+        if typeId == "space" {
+            res := herokuListAll(apiKey, caCert, services, poolState, "/spaces", jsonValue(null))
+            if !res.flag("ok") { return res }
+            var teamIds: string[] = []
+            if team != "" {
+                teamsRes := loadTeams()
+                if !teamsRes.flag("ok") { return teamsRes }
+                for t in teamsRes.rows("items") { teamIds.push(t.text("id")) }
+            }
+            var out: Json[] = []
+            for s in res.rows("items") {
+                if team != "" {
+                    sTeamId := s.get("team").text("id")
+                    if sTeamId == "" || !includes(teamIds, sTeamId) { continue }
+                }
+                out.push(mapSpace(s, accountId))
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Heroku plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalOf(resourceId)
+        if typeId == "app" {
+            res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapApp(res.get("data"), accountId) }
+        }
+        if typeId == "add-on" {
+            res := herokuRequest(apiKey, caCert, services, poolState, "/addons/" + enc(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapAddon(res.get("data"), accountId) }
+        }
+        if typeId == "pipeline" {
+            res := herokuRequest(apiKey, caCert, services, poolState, "/pipelines/" + enc(id), Json {})
+            if !res.flag("ok") { return res }
+            coupRes := couplingsOrNone(id)
+            if !coupRes.flag("ok") { return coupRes }
+            return Json { ok: true, resource: mapPipeline(res.get("data"), coupRes.rows("items").length, false, false, accountId) }
+        }
+        if typeId == "space" {
+            res := herokuRequest(apiKey, caCert, services, poolState, "/spaces/" + enc(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapSpace(res.get("data"), accountId) }
+        }
+        if includes(["formation", "dyno", "release", "domain", "sni-endpoint"], typeId) {
+            scoped := parseScopedId(id)
+            if !scoped.flag("ok") { return scoped }
+            appId := scoped.text("scope")
+            childId := scoped.text("id")
+            appRes := appRef(appId)
+            if !appRes.flag("ok") { return appRes }
+            app := appRes.get("app")
+            seg := typeId == "formation" ? "formation" : (typeId == "dyno" ? "dynos" : (typeId == "release" ? "releases" : (typeId == "domain" ? "domains" : "sni-endpoints")))
+            res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/" + seg + "/" + enc(childId), Json {})
+            if !res.flag("ok") { return res }
+            body := res.get("data")
+            if typeId == "formation" { return Json { ok: true, resource: mapFormation(body, app, accountId) } }
+            if typeId == "dyno" { return Json { ok: true, resource: mapDyno(body, app, accountId) } }
+            if typeId == "release" { return Json { ok: true, resource: mapRelease(body, app, accountId) } }
+            if typeId == "domain" { return Json { ok: true, resource: mapDomain(body, app, accountId) } }
+            return Json { ok: true, resource: mapSniEndpoint(body, app, accountId) }
+        }
+        if typeId == "config-var" {
+            scoped := parseScopedId(id)
+            if !scoped.flag("ok") { return scoped }
+            appId := scoped.text("scope")
+            key := scoped.text("id")
+            appRes := appRef(appId)
+            if !appRes.flag("ok") { return appRes }
+            varsRes := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/config-vars", Json {})
+            if !varsRes.flag("ok") { return varsRes }
+            vars := varsRes.get("data")
+            if vars.kind() != "object" || !vars.get(key).exists() {
+                return Json { ok: false, status: 404, error: "Heroku plugin: config var " + key + " not found" }
+            }
+            return Json { ok: true, resource: mapConfigVar(key, appRes.get("app"), dict<string>(), accountId) }
+        }
+
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Heroku plugin: " + typeId + " " + id + " not found" }
+    }
+
+    appPicker := (parentResourceId: string, label: string) => {
+        var empty: Json[] = []
+        if contains(parentResourceId, ":app:") { return empty }
+        appsRes := loadApps()
+        var options: Json[] = []
+        if appsRes.flag("ok") {
+            for a in appsRes.rows("items") {
+                var opt = Json { id: a.text("id"), label: a.text("name") }
+                tName := a.get("team").text("name")
+                if tName != "" { opt = opt.set("description", jsonValue(tName)) }
+                options.push(opt)
+            }
+        }
+        var field = Json {
+            key: "appId",
+            label,
+            kind: "select",
+            required: true,
+            options
+        }
+        if options.length > 0 {
+            field = field.set("defaultValue", jsonValue(options[0].text("id")))
+        }
+        return [field]
+    }
+
+    appIdFrom := (fields: Json, parentResourceId: string) => {
+        var id = strVal(fields.get("appId"))
+        if id == "" && contains(parentResourceId, ":app:") {
+            id = externalOf(parentResourceId)
+        }
+        return id
+    }
+
+    regionOptions := (privateOnly: bool) => {
+        knownRegions := herokuRegions()
+        res := herokuListAll(apiKey, caCert, services, poolState, "/regions", jsonValue(null))
+        if res.flag("ok") {
+            var list: Json[] = []
+            for r in res.rows("items") {
+                rName := r.text("name")
+                privCap := r.flag("private_capable")
+                matches := privateOnly ? privCap : (!privCap || rName == "us" || rName == "eu")
+                if !matches { continue }
+                var known = jsonValue(null)
+                for k in knownRegions {
+                    if k.text("id") == rName {
+                        known = k
+                        break
+                    }
+                }
+                lbl := known.kind() == "object" ? known.text("label") : rName
+                loc := r.text("description") != "" ? r.text("description") : (known.kind() == "object" ? known.text("location") : "")
+                var opt = Json { id: rName, label: lbl, location: loc }
+                if known.kind() == "object" && known.text("flag") != "" {
+                    opt = opt.set("flag", jsonValue(known.text("flag")))
+                }
+                list.push(opt)
+            }
+            if list.length > 0 { return list }
+        }
+        var fallback: Json[] = []
+        wantLoc := privateOnly ? "Private Spaces" : "Common Runtime"
+        for k in knownRegions {
+            if k.text("location") == wantLoc { fallback.push(k) }
+        }
+        return fallback
+    }
+
+    teamOptions := (withPersonal: bool) => {
+        teamsRes := loadTeams()
+        var out: Json[] = []
+        if withPersonal && team == "" {
+            out.push(Json { id: "", label: "Personal account" })
+        }
+        if teamsRes.flag("ok") {
+            for t in teamsRes.rows("items") {
+                tName := t.text("name")
+                out.push(Json { id: tName, label: tName })
+            }
+        }
+        return out
+    }
+
+    // ── Capabilities ───────────────────────────────────────────────────
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := herokuCiPreflight(apiKey, caCert, team, services, poolState, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := herokuCiStart(apiKey, caCert, team, services, poolState, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := herokuCiStatus(apiKey, caCert, services, poolState, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := herokuCiTeardown(apiKey, caCert, services, poolState, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := herokuCiListTagged(apiKey, caCert, team, services, poolState, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    })
+
+    // ── Discovery / read methods ───────────────────────────────────────
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "config-var" && outputKey == "value" {
+            scoped := parseScopedId(externalOf(resourceId))
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            varsRes := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(scoped.text("scope")) + "/config-vars", Json {})
+            if !varsRes.flag("ok") { return ClientReply.Err(varsRes.text("error"), varsRes.num("status")) }
+            vars := varsRes.get("data")
+            return ClientReply.Ok(jsonValue(vars.kind() == "object" ? vars.text(scoped.text("id")) : ""))
+        }
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("resource")
+        outVal := r.get("resolvedOutputs").get(outputKey)
+        if outVal.present() && outVal.kind() != "null" { return ClientReply.Ok(jsonValue(outVal.asText())) }
+        fieldVal := r.get("fields").get(outputKey)
+        return ClientReply.Ok(jsonValue(fieldVal.present() && fieldVal.kind() != "null" ? fieldVal.asText() : ""))
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalOf(resource.text("id"))
+        typeId := resource.text("resourceTypeId")
+        var fields = resource.get("fields")
+        if fields.kind() != "object" { fields = Json {} }
+
+        if typeId == "app" {
+            relRes := recentReleases(id, 20)
+            if relRes.flag("ok") {
+                fields = fields.set(enrichReleasesKey(), jsonValue(jsonValue(relRes.rows("items")).encode()))
+            }
+            fmRes := herokuListAll(apiKey, caCert, services, poolState, "/apps/" + enc(id) + "/formation", jsonValue(null))
+            if fmRes.flag("ok") {
+                var fmList: Json[] = []
+                for fm in fmRes.rows("items") {
+                    sz := fm.get("dyno_size").text("name") != "" ? fm.get("dyno_size").text("name") : fm.text("size")
+                    fmList.push(Json {
+                        "type": fm.text("type"),
+                        quantity: fm.num("quantity"),
+                        size: sz,
+                        command: fm.text("command")
+                    })
+                }
+                fields = fields.set(enrichFormationKey(), jsonValue(jsonValue(fmList).encode()))
+            }
+            szRes := herokuListAll(apiKey, caCert, services, poolState, "/apps/" + enc(id) + "/available-dyno-sizes", jsonValue(null))
+            if szRes.flag("ok") {
+                var szList: Json[] = []
+                for s in szRes.rows("items") {
+                    szList.push(Json { name: s.text("name") })
+                }
+                fields = fields.set(enrichSizesKey(), jsonValue(jsonValue(szList).encode()))
+            }
+            return ClientReply.Ok(resource.set("fields", fields))
+        }
+
+        if typeId == "add-on" {
+            service := fields.text("service")
+            if service != "" {
+                plansRes := herokuListAll(apiKey, caCert, services, poolState, "/addon-services/" + enc(service) + "/plans", jsonValue(null))
+                if plansRes.flag("ok") {
+                    var visiblePlans: Json[] = []
+                    for p in plansRes.rows("items") {
+                        if p.get("visible").kind() == "boolean" && !p.flag("visible") { continue }
+                        visiblePlans.push(Json {
+                            name: p.text("name"),
+                            human_name: p.text("human_name"),
+                            price: p.get("price")
+                        })
+                    }
+                    fields = fields.set(enrichPlansKey(), jsonValue(jsonValue(visiblePlans).encode()))
+                }
+            }
+            return ClientReply.Ok(resource.set("fields", fields))
+        }
+
+        if typeId == "pipeline" {
+            names := dict<string>()
+            appsRes := loadApps()
+            if appsRes.flag("ok") {
+                for a in appsRes.rows("items") {
+                    names.put(a.text("id"), a.text("name"))
+                }
+            }
+            coupRes := herokuListAll(apiKey, caCert, services, poolState, "/pipelines/" + enc(id) + "/pipeline-couplings", jsonValue(null))
+            if coupRes.flag("ok") {
+                var coupList: Json[] = []
+                for c in coupRes.rows("items") {
+                    aid := c.get("app").text("id")
+                    coupList.push(Json {
+                        appId: aid,
+                        appName: names.getOr(aid, aid),
+                        stage: c.text("stage")
+                    })
+                }
+                fields = fields.set(enrichCouplingsKey(), jsonValue(jsonValue(coupList).encode()))
+            }
+            revRes := herokuRequest(apiKey, caCert, services, poolState, "/pipelines/" + enc(id) + "/review-app-config", Json {})
+            if revRes.flag("ok") && revRes.get("data").present() {
+                fields = fields.set(enrichReviewConfigKey(), jsonValue(revRes.get("data").encode()))
+            }
+            return ClientReply.Ok(resource.set("fields", fields))
+        }
+
+        if typeId == "team" {
+            memRes := herokuListAll(apiKey, caCert, services, poolState, "/teams/" + enc(id) + "/members", jsonValue(null))
+            if memRes.flag("ok") {
+                fields = fields.set(enrichMembersKey(), jsonValue(jsonValue(memRes.rows("items")).encode()))
+            }
+            return ClientReply.Ok(resource.set("fields", fields))
+        }
+
+        return ClientReply.Ok(resource)
+    }
+
+    // ── Create / Update / Delete methods ───────────────────────────────
+
+    getCreateConfigFn := (typeId: string, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+
+        if typeId == "app" {
+            regions := regionOptions(false)
+            stacksRes := herokuListAll(apiKey, caCert, services, poolState, "/stacks", jsonValue(null))
+            teams := teamOptions(true)
+            spacesRes := herokuListAll(apiKey, caCert, services, poolState, "/spaces", jsonValue(null))
+            var liveStacks: Json[] = []
+            if stacksRes.flag("ok") {
+                for s in stacksRes.rows("items") {
+                    st := s.text("state")
+                    if st != "deprecated" && st != "retired" { liveStacks.push(s) }
+                }
+            }
+            var spaces: Json[] = []
+            if spacesRes.flag("ok") { spaces = spacesRes.rows("items") }
+
+            var fields: Json[] = [
+                Json {
+                    key: "name",
+                    label: "Name",
+                    kind: "text",
+                    required: false,
+                    description: "Lowercase letters, digits and dashes. Leave blank for a generated name."
+                }
+            ]
+            if teams.length > 1 || team != "" {
+                fields.push(Json {
+                    key: "team",
+                    label: "Owner",
+                    kind: "select",
+                    required: false,
+                    defaultValue: teams.length > 0 ? teams[0].text("id") : "",
+                    options: teams
+                })
+            }
+            fields.push(Json {
+                key: "region",
+                label: "Region",
+                kind: "region-picker",
+                required: false,
+                defaultValue: "us",
+                regions
+            })
+            if spaces.length > 0 {
+                var spaceOpts: Json[] = [Json { id: "", label: "Common Runtime" }]
+                for sp in spaces {
+                    spaceOpts.push(Json {
+                        id: sp.text("name"),
+                        label: sp.text("name"),
+                        description: sp.get("region").text("name")
+                    })
+                }
+                fields.push(Json {
+                    key: "space",
+                    label: "Private Space",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "",
+                    description: "Run in a team's Private Space instead of the Common Runtime.",
+                    options: spaceOpts
+                })
+            }
+            if liveStacks.length > 0 {
+                var defStack = ""
+                var stackOpts: Json[] = [Json { id: "", label: "Default" }]
+                for s in liveStacks {
+                    sName := s.text("name")
+                    if s.flag("default") && defStack == "" { defStack = sName }
+                    stackOpts.push(Json { id: sName, label: sName })
+                }
+                fields.push(Json {
+                    key: "stack",
+                    label: "Stack",
+                    kind: "select",
+                    required: false,
+                    defaultValue: defStack,
+                    options: stackOpts
+                })
+            }
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "config-var" {
+            var fields = appPicker(parentResourceId, "App")
+            fields.push(Json {
+                key: "key",
+                label: "Key",
+                kind: "text",
+                required: true,
+                placeholder: "DATABASE_URL"
+            })
+            fields.push(Json {
+                key: "value",
+                label: "Value",
+                kind: "password",
+                required: true
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "add-on" {
+            var plans: Json[] = []
+            for svc in featuredServices() {
+                pRes := herokuListAll(apiKey, caCert, services, poolState, "/addon-services/" + enc(svc) + "/plans", jsonValue(null))
+                if pRes.flag("ok") {
+                    for p in pRes.rows("items") {
+                        if p.get("visible").kind() == "boolean" && !p.flag("visible") { continue }
+                        plans.push(p)
+                    }
+                }
+            }
+            var planOpts: Json[] = []
+            for p in plans {
+                pName := p.text("name")
+                svcPart := split(pName, ":")[0]
+                hName := p.text("human_name")
+                lbl := hName != "" ? svcPart + ": " + hName : pName
+                var opt = Json { id: pName, label: lbl }
+                price := p.get("price")
+                if price.kind() == "object" && price.get("cents").kind() == "number" {
+                    unit := price.text("unit") != "" ? price.text("unit") : "month"
+                    opt = opt.set("description", jsonValue("$" + fixed(price.num("cents") / 100, 2) + " / " + unit))
+                }
+                planOpts.push(opt)
+            }
+            planOpts.push(Json { id: "", label: "Another add-on…" })
+
+            var fields = appPicker("", "Attach To")
+            fields.push(Json {
+                key: "plan",
+                label: "Plan",
+                kind: "select",
+                required: false,
+                defaultValue: plans.length > 0 ? plans[0].text("name") : "",
+                options: planOpts
+            })
+            fields.push(Json {
+                key: "otherPlan",
+                label: "Add-on Plan",
+                kind: "text",
+                required: false,
+                placeholder: "papertrail:choklad",
+                description: "service:plan from the Elements Marketplace, used when Plan is Another add-on.",
+                showWhen: Json { fieldKey: "plan", fieldValue: "" }
+            })
+            fields.push(Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: false
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "domain" {
+            var fields = appPicker(parentResourceId, "App")
+            fields.push(Json {
+                key: "hostname",
+                label: "Hostname",
+                kind: "text",
+                required: true,
+                placeholder: "www.example.com"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "sni-endpoint" {
+            var fields = appPicker(parentResourceId, "App")
+            fields.push(Json {
+                key: "certificateChain",
+                label: "Certificate Chain (PEM)",
+                kind: "text",
+                multiline: true,
+                required: true,
+                placeholder: "-----BEGIN CERTIFICATE-----"
+            })
+            fields.push(Json {
+                key: "privateKey",
+                label: "Private Key (PEM)",
+                kind: "text",
+                multiline: true,
+                required: true,
+                placeholder: "-----BEGIN PRIVATE KEY-----"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "log-drain" {
+            var fields = appPicker(parentResourceId, "App")
+            fields.push(Json {
+                key: "url",
+                label: "Drain URL",
+                kind: "text",
+                required: true,
+                placeholder: "syslog+tls://logs.example.com:6514"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "pipeline" {
+            teams := teamOptions(true)
+            var fields: Json[] = [
+                Json { key: "name", label: "Name", kind: "text", required: true }
+            ]
+            if teams.length > 1 || team != "" {
+                fields.push(Json {
+                    key: "team",
+                    label: "Owner",
+                    kind: "select",
+                    required: false,
+                    defaultValue: teams.length > 0 ? teams[0].text("id") : "",
+                    options: teams
+                })
+            }
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "pipeline-coupling" {
+            var fields: Json[] = []
+            if !contains(parentResourceId, ":pipeline:") {
+                pipesRes := loadPipelines()
+                if !pipesRes.flag("ok") { return ClientReply.Err(pipesRes.text("error"), pipesRes.num("status")) }
+                var pipeOpts: Json[] = []
+                for p in pipesRes.rows("items") {
+                    pipeOpts.push(Json { id: p.text("id"), label: p.text("name") })
+                }
+                var pf = Json {
+                    key: "pipelineId",
+                    label: "Pipeline",
+                    kind: "select",
+                    required: true,
+                    options: pipeOpts
+                }
+                if pipeOpts.length > 0 { pf = pf.set("defaultValue", jsonValue(pipeOpts[0].text("id"))) }
+                fields.push(pf)
+            }
+            for af in appPicker("", "App") { fields.push(af) }
+            fields.push(Json {
+                key: "stage",
+                label: "Stage",
+                kind: "select",
+                required: true,
+                defaultValue: "staging",
+                options: [
+                    Json { id: "development", label: "Development" },
+                    Json { id: "staging", label: "Staging" },
+                    Json { id: "production", label: "Production" }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "space" {
+            teams := teamOptions(false)
+            regions := regionOptions(true)
+            var teamField = Json {
+                key: "team",
+                label: "Team",
+                kind: "select",
+                required: true,
+                options: teams
+            }
+            if teams.length > 0 { teamField = teamField.set("defaultValue", jsonValue(teams[0].text("id"))) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    teamField,
+                    Json {
+                        key: "region",
+                        label: "Region",
+                        kind: "region-picker",
+                        required: true,
+                        defaultValue: "virginia",
+                        regions
+                    },
+                    Json {
+                        key: "shield",
+                        label: "Shield",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        description: "Shield Private Spaces add compliance controls (HIPAA, PCI) at a higher price.",
+                        options: [
+                            Json { id: "false", label: "Standard" },
+                            Json { id: "true", label: "Shield" }
+                        ]
+                    }
+                ]
+            })
+        }
+
+        return ClientReply.Err("Heroku plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+
+        if typeId == "app" {
+            tVal := strVal(fields.get("team")) != "" ? strVal(fields.get("team")) : team
+            var body = Json {}
+            if strVal(fields.get("name")) != "" { body = body.set("name", jsonValue(strVal(fields.get("name")))) }
+            if strVal(fields.get("stack")) != "" { body = body.set("stack", jsonValue(strVal(fields.get("stack")))) }
+            if strVal(fields.get("space")) != "" {
+                body = body.set("space", jsonValue(strVal(fields.get("space"))))
+            } else if strVal(fields.get("region")) != "" {
+                body = body.set("region", jsonValue(strVal(fields.get("region"))))
+            }
+            var res = Json {}
+            if tVal != "" {
+                res = herokuRequest(apiKey, caCert, services, poolState, "/teams/apps", Json {
+                    method: "POST",
+                    body: body.set("team", jsonValue(tVal))
+                })
+            } else {
+                res = herokuRequest(apiKey, caCert, services, poolState, "/apps", Json {
+                    method: "POST",
+                    body
+                })
+            }
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Ok(mapApp(res.get("data"), accountId))
+        }
+
+        if typeId == "config-var" {
+            appId := appIdFrom(fields, parentResourceId)
+            if appId == "" { return ClientReply.Err("Heroku plugin: choose an app", 0) }
+            key := strVal(fields.get("key"))
+            if key == "" { return ClientReply.Err("Heroku plugin: enter a key", 0) }
+            var body = Json {}
+            body = body.set(key, jsonValue(fields.text("value")))
+            res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/config-vars", Json {
+                method: "PATCH",
+                body
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            refRes := appRef(appId)
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+            return ClientReply.Ok(mapConfigVar(key, refRes.get("app"), dict<string>(), accountId))
+        }
+
+        if typeId == "add-on" {
+            appId := appIdFrom(fields, "")
+            if appId == "" { return ClientReply.Err("Heroku plugin: choose an app", 0) }
+            plan := strVal(fields.get("plan")) != "" ? strVal(fields.get("plan")) : strVal(fields.get("otherPlan"))
+            if plan == "" { return ClientReply.Err("Heroku plugin: choose a plan", 0) }
+            var body = Json { plan }
+            if strVal(fields.get("name")) != "" { body = body.set("name", jsonValue(strVal(fields.get("name")))) }
+            res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/addons", Json {
+                method: "POST",
+                body
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Ok(mapAddon(res.get("data"), accountId))
+        }
+
+        if typeId == "domain" {
+            appId := appIdFrom(fields, parentResourceId)
+            if appId == "" { return ClientReply.Err("Heroku plugin: choose an app", 0) }
+            res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/domains", Json {
+                method: "POST",
+                body: Json { hostname: strVal(fields.get("hostname")), sni_endpoint: null }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            refRes := appRef(appId)
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+            return ClientReply.Ok(mapDomain(res.get("data"), refRes.get("app"), accountId))
+        }
+
+        if typeId == "sni-endpoint" {
+            appId := appIdFrom(fields, parentResourceId)
+            if appId == "" { return ClientReply.Err("Heroku plugin: choose an app", 0) }
+            res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/sni-endpoints", Json {
+                method: "POST",
+                body: Json {
+                    certificate_chain: fields.text("certificateChain"),
+                    private_key: fields.text("privateKey")
+                }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            refRes := appRef(appId)
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+            return ClientReply.Ok(mapSniEndpoint(res.get("data"), refRes.get("app"), accountId))
+        }
+
+        if typeId == "log-drain" {
+            appId := appIdFrom(fields, parentResourceId)
+            if appId == "" { return ClientReply.Err("Heroku plugin: choose an app", 0) }
+            res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/log-drains", Json {
+                method: "POST",
+                body: Json { url: strVal(fields.get("url")) }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            refRes := appRef(appId)
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+            return ClientReply.Ok(mapLogDrain(res.get("data"), refRes.get("app"), accountId))
+        }
+
+        if typeId == "pipeline" {
+            teamName := strVal(fields.get("team")) != "" ? strVal(fields.get("team")) : team
+            var ownerObj = jsonValue(null)
+            if teamName != "" {
+                teamsRes := loadTeams()
+                if !teamsRes.flag("ok") { return ClientReply.Err(teamsRes.text("error"), teamsRes.num("status")) }
+                for t in teamsRes.rows("items") {
+                    if t.text("name") == teamName || t.text("id") == teamName {
+                        ownerObj = Json { id: t.text("id"), "type": "team" }
+                        break
+                    }
+                }
+            }
+            var body = Json { name: strVal(fields.get("name")) }
+            if ownerObj.kind() == "object" { body = body.set("owner", ownerObj) }
+            res := herokuRequest(apiKey, caCert, services, poolState, "/pipelines", Json {
+                method: "POST",
+                body
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapPipeline(res.get("data"), 0, false, false, accountId))
+        }
+
+        if typeId == "pipeline-coupling" {
+            var pipelineId = strVal(fields.get("pipelineId"))
+            if pipelineId == "" && contains(parentResourceId, ":pipeline:") {
+                pipelineId = externalOf(parentResourceId)
+            }
+            if pipelineId == "" { return ClientReply.Err("Heroku plugin: choose a pipeline", 0) }
+            appId := appIdFrom(fields, "")
+            if appId == "" { return ClientReply.Err("Heroku plugin: choose an app", 0) }
+            stage := strVal(fields.get("stage")) != "" ? strVal(fields.get("stage")) : "staging"
+            cRes := herokuRequest(apiKey, caCert, services, poolState, "/pipeline-couplings", Json {
+                method: "POST",
+                body: Json { app: appId, pipeline: pipelineId, stage }
+            })
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            pRes := herokuRequest(apiKey, caCert, services, poolState, "/pipelines/" + enc(pipelineId), Json {})
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            refRes := appRef(appId)
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+            app := refRes.get("app")
+            names := dict<string>()
+            names.put(app.text("id"), app.text("name"))
+            return ClientReply.Ok(mapCoupling(cRes.get("data"), pRes.get("data"), names, accountId))
+        }
+
+        if typeId == "space" {
+            var body = Json {
+                name: strVal(fields.get("name")),
+                team: strVal(fields.get("team")) != "" ? strVal(fields.get("team")) : team,
+                shield: fields.text("shield") == "true"
+            }
+            if strVal(fields.get("region")) != "" {
+                body = body.set("region", jsonValue(strVal(fields.get("region"))))
+            }
+            res := herokuRequest(apiKey, caCert, services, poolState, "/spaces", Json {
+                method: "POST",
+                body
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapSpace(res.get("data"), accountId))
+        }
+
+        return ClientReply.Err("Heroku plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalOf(resourceId)
+
+        if typeId == "team" {
+            var body = Json {}
+            if strVal(fields.get("name")) != "" { body = body.set("name", jsonValue(strVal(fields.get("name")))) }
+            if fields.get("default").exists() { body = body.set("default", jsonValue(fields.text("default") == "true")) }
+            if body.keys().length > 0 {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/teams/" + enc(id), Json { method: "PATCH", body })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            hasTeamsCache = false
+            ref := getResourceInternal(typeId, resourceId, accountId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), ref.num("status")) }
+            return ClientReply.Ok(ref.get("resource"))
+        }
+
+        if typeId == "app" {
+            var body = Json {}
+            if strVal(fields.get("name")) != "" { body = body.set("name", jsonValue(strVal(fields.get("name")))) }
+            if fields.get("maintenance").exists() { body = body.set("maintenance", jsonValue(fields.text("maintenance") == "true")) }
+            if strVal(fields.get("buildStack")) != "" { body = body.set("build_stack", jsonValue(strVal(fields.get("buildStack")))) }
+            if body.keys().length > 0 {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(id), Json { method: "PATCH", body })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            if fields.get("acm").exists() {
+                acmRes := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(id) + "/acm", Json {
+                    method: fields.text("acm") == "true" ? "POST" : "DELETE"
+                })
+                if !acmRes.flag("ok") { return ClientReply.Err(acmRes.text("error"), acmRes.num("status")) }
+            }
+            invalidate()
+            ref := getResourceInternal(typeId, resourceId, accountId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), ref.num("status")) }
+            return ClientReply.Ok(ref.get("resource"))
+        }
+
+        if typeId == "formation" {
+            scoped := parseScopedId(id)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            var body = Json {}
+            qtyStr := strVal(fields.get("quantity"))
+            if qtyStr != "" { body = body.set("quantity", jsonValue(parseNumber(qtyStr))) }
+            sizeStr := strVal(fields.get("size"))
+            if sizeStr != "" { body = body.set("dyno_size", Json { name: sizeStr }) }
+            if body.keys().length > 0 {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(scoped.text("scope")) + "/formation/" + enc(scoped.text("id")), Json {
+                    method: "PATCH",
+                    body
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            ref := getResourceInternal(typeId, resourceId, accountId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), ref.num("status")) }
+            return ClientReply.Ok(ref.get("resource"))
+        }
+
+        if typeId == "config-var" {
+            scoped := parseScopedId(id)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            if fields.text("value") != "" {
+                var body = Json {}
+                body = body.set(scoped.text("id"), jsonValue(fields.text("value")))
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(scoped.text("scope")) + "/config-vars", Json {
+                    method: "PATCH",
+                    body
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            ref := getResourceInternal(typeId, resourceId, accountId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), ref.num("status")) }
+            return ClientReply.Ok(ref.get("resource"))
+        }
+
+        if typeId == "add-on" {
+            if strVal(fields.get("name")) != "" {
+                curRes := herokuRequest(apiKey, caCert, services, poolState, "/addons/" + enc(id), Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                cur := curRes.get("data")
+                planObj := cur.get("plan")
+                planVal := planObj.text("name") != "" ? planObj.text("name") : planObj.text("id")
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(cur.get("app").text("id")) + "/addons/" + enc(id), Json {
+                    method: "PATCH",
+                    body: Json { name: strVal(fields.get("name")), plan: planVal }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invalidate()
+            }
+            ref := getResourceInternal(typeId, resourceId, accountId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), ref.num("status")) }
+            return ClientReply.Ok(ref.get("resource"))
+        }
+
+        if typeId == "domain" {
+            if fields.get("sniEndpointId").exists() {
+                scoped := parseScopedId(id)
+                if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+                sni := strVal(fields.get("sniEndpointId"))
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(scoped.text("scope")) + "/domains/" + enc(scoped.text("id")), Json {
+                    method: "PATCH",
+                    body: Json { sni_endpoint: sni != "" ? jsonValue(sni) : jsonValue(null) }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            ref := getResourceInternal(typeId, resourceId, accountId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), ref.num("status")) }
+            return ClientReply.Ok(ref.get("resource"))
+        }
+
+        if typeId == "sni-endpoint" {
+            chain := fields.text("certificateChain")
+            pkey := fields.text("privateKey")
+            if chain != "" && pkey != "" {
+                scoped := parseScopedId(id)
+                if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(scoped.text("scope")) + "/sni-endpoints/" + enc(scoped.text("id")), Json {
+                    method: "PATCH",
+                    body: Json { certificate_chain: chain, private_key: pkey }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if chain != "" || pkey != "" {
+                return ClientReply.Err("Replace the certificate chain and private key together.", 0)
+            }
+            ref := getResourceInternal(typeId, resourceId, accountId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), ref.num("status")) }
+            return ClientReply.Ok(ref.get("resource"))
+        }
+
+        if typeId == "pipeline" {
+            if strVal(fields.get("name")) != "" {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/pipelines/" + enc(id), Json {
+                    method: "PATCH",
+                    body: Json { name: strVal(fields.get("name")) }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            ref := getResourceInternal(typeId, resourceId, accountId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), ref.num("status")) }
+            return ClientReply.Ok(ref.get("resource"))
+        }
+
+        if typeId == "pipeline-coupling" {
+            if strVal(fields.get("stage")) != "" {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/pipeline-couplings/" + enc(id), Json {
+                    method: "PATCH",
+                    body: Json { stage: strVal(fields.get("stage")) }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            ref := getResourceInternal(typeId, resourceId, accountId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), ref.num("status")) }
+            return ClientReply.Ok(ref.get("resource"))
+        }
+
+        if typeId == "space" {
+            if strVal(fields.get("name")) != "" {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/spaces/" + enc(id), Json {
+                    method: "PATCH",
+                    body: Json { name: strVal(fields.get("name")) }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            ref := getResourceInternal(typeId, resourceId, accountId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), ref.num("status")) }
+            return ClientReply.Ok(ref.get("resource"))
+        }
+
+        return ClientReply.Err("Heroku plugin: cannot update \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalOf(resourceId)
+        var res = Json { ok: true }
+
+        if typeId == "app" {
+            res = herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(id), Json { method: "DELETE" })
+        } else if typeId == "config-var" {
+            scoped := parseScopedId(id)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            var body = Json {}
+            body = body.set(scoped.text("id"), jsonValue(null))
+            res = herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(scoped.text("scope")) + "/config-vars", Json {
+                method: "PATCH",
+                body
+            })
+        } else if typeId == "add-on" {
+            adRes := herokuRequest(apiKey, caCert, services, poolState, "/addons/" + enc(id), Json {})
+            if !adRes.flag("ok") { return ClientReply.Err(adRes.text("error"), adRes.num("status")) }
+            appId := adRes.get("data").get("app").text("id")
+            res = herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/addons/" + enc(id), Json { method: "DELETE" })
+        } else if includes(["domain", "sni-endpoint", "log-drain"], typeId) {
+            scoped := parseScopedId(id)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            seg := typeId == "domain" ? "domains" : (typeId == "sni-endpoint" ? "sni-endpoints" : "log-drains")
+            res = herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(scoped.text("scope")) + "/" + seg + "/" + enc(scoped.text("id")), Json { method: "DELETE" })
+        } else if typeId == "pipeline" {
+            res = herokuRequest(apiKey, caCert, services, poolState, "/pipelines/" + enc(id), Json { method: "DELETE" })
+        } else if typeId == "pipeline-coupling" {
+            res = herokuRequest(apiKey, caCert, services, poolState, "/pipeline-couplings/" + enc(id), Json { method: "DELETE" })
+        } else if typeId == "review-app" {
+            res = herokuRequest(apiKey, caCert, services, poolState, "/review-apps/" + enc(id), Json { method: "DELETE" })
+        } else if typeId == "space" {
+            res = herokuRequest(apiKey, caCert, services, poolState, "/spaces/" + enc(id), Json { method: "DELETE" })
+        } else {
+            return ClientReply.Err("Heroku plugin: cannot delete \"" + typeId + "\"", 0)
+        }
+
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        invalidate()
+        return ClientReply.Void
+    }
+
+    // ── Actions ────────────────────────────────────────────────────────
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        if resourceId == "" { resourceId = resource.text("externalId") }
+        id := externalOf(resourceId)
+
+        if typeId == "app" {
+            if actionId == "restart-all" {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(id) + "/dynos", Json { method: "DELETE" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "clear-cache" {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(id) + "/build-cache", Json { method: "DELETE" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "refresh-acm" {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(id) + "/acm", Json { method: "PATCH" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+
+        if typeId == "formation" {
+            scoped := parseScopedId(id)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            appId := scoped.text("scope")
+            procType := scoped.text("id")
+            if actionId == "restart" {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/formations/" + enc(procType), Json { method: "DELETE" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "stop" {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/formation/" + enc(procType), Json {
+                    method: "PATCH",
+                    body: Json { quantity: 0 }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "start" {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/formation/" + enc(procType), Json {
+                    method: "PATCH",
+                    body: Json { quantity: 1 }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+
+        if typeId == "dyno" {
+            scoped := parseScopedId(id)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            appId := scoped.text("scope")
+            dynoId := scoped.text("id")
+            if actionId == "restart" {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/dynos/" + enc(dynoId), Json { method: "DELETE" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "stop" {
+                res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(appId) + "/dynos/" + enc(dynoId) + "/actions/stop", Json { method: "POST" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+
+        if typeId == "release" && actionId == "rollback" {
+            scoped := parseScopedId(id)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(scoped.text("scope")) + "/releases", Json {
+                method: "POST",
+                body: Json { release: scoped.text("id") }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("Heroku plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+    }
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        var cmdArgs: Json[] = []
+        if args.length > 4 { cmdArgs = args[4].list() }
+        firstArg := cmdArgs.length > 0 ? cmdArgs[0] : jsonValue("")
+        v := parseFormArg(firstArg)
+        id := externalOf(resourceId)
+        combo := typeId + ":" + command
+
+        if combo == "app:runDyno" {
+            var body = Json {
+                command: strVal(v.get("command")),
+                attach: false,
+                "type": "run:detached"
+            }
+            if strVal(v.get("size")) != "" { body = body.set("size", jsonValue(strVal(v.get("size")))) }
+            res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(id) + "/dynos", Json {
+                method: "POST",
+                body
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        if combo == "app:rollback" {
+            res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(id) + "/releases", Json {
+                method: "POST",
+                body: Json { release: strVal(v.get("release")) }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        if combo == "add-on:changePlan" {
+            adRes := herokuRequest(apiKey, caCert, services, poolState, "/addons/" + enc(id), Json {})
+            if !adRes.flag("ok") { return ClientReply.Err(adRes.text("error"), adRes.num("status")) }
+            ad := adRes.get("data")
+            service := ad.get("addon_service").text("name")
+            plan := strVal(v.get("plan"))
+            fullPlan := contains(plan, ":") || service == "" ? plan : service + ":" + plan
+            res := herokuRequest(apiKey, caCert, services, poolState, "/apps/" + enc(ad.get("app").text("id")) + "/addons/" + enc(id), Json {
+                method: "PATCH",
+                body: Json { plan: fullPlan }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        if combo == "pipeline:promote" {
+            source := strVal(v.get("source"))
+            coupRes := herokuListAll(apiKey, caCert, services, poolState, "/pipelines/" + enc(id) + "/pipeline-couplings", jsonValue(null))
+            if !coupRes.flag("ok") { return ClientReply.Err(coupRes.text("error"), coupRes.num("status")) }
+            couplings := coupRes.rows("items")
+            var fromStage = ""
+            var foundSource = false
+            for c in couplings {
+                if c.get("app").text("id") == source {
+                    fromStage = c.text("stage")
+                    foundSource = true
+                    break
+                }
+            }
+            if !foundSource { return ClientReply.Err("Heroku plugin: that app is not in this pipeline", 0) }
+            nextStage := fromStage == "development" ? "staging" : (fromStage == "staging" ? "production" : "")
+            var targets: Json[] = []
+            for c in couplings {
+                if c.text("stage") == nextStage {
+                    targets.push(Json { app: Json { id: c.get("app").text("id") } })
+                }
+            }
+            if targets.length == 0 {
+                stageLabel := nextStage != "" ? nextStage : "next"
+                return ClientReply.Err("There are no apps in the " + stageLabel + " stage to promote to.", 0)
+            }
+            res := herokuRequest(apiKey, caCert, services, poolState, "/pipeline-promotions", Json {
+                method: "POST",
+                body: Json {
+                    pipeline: Json { id },
+                    source: Json { app: Json { id: source } },
+                    targets
+                }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        if combo == "pipeline:reviewConfig" {
+            stale := strVal(v.get("staleDays"))
+            var body = Json {
+                automatic_review_apps: v.text("automatic") == "true",
+                wait_for_ci: v.text("waitForCi") == "true",
+                destroy_stale_apps: stale != ""
+            }
+            if stale != "" { body = body.set("stale_days", jsonValue(parseNumber(stale))) }
+            res := herokuRequest(apiKey, caCert, services, poolState, "/pipelines/" + enc(id) + "/review-app-config", Json {
+                method: "PATCH",
+                body
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        return ClientReply.Err("Heroku plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    // ── Logs / Costs / Credits ─────────────────────────────────────────
+
+    getLogsFn := (typeId: string, resourceId: string, accountId: string, params: Json) => {
+        tailLines := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 0
+        container := params.text("container")
+        id := externalOf(resourceId)
+
+        if typeId == "app" {
+            res := fetchHerokuLogs(apiKey, caCert, services, poolState, id, tailLines, container, "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("result"))
+        }
+        if typeId == "dyno" || typeId == "formation" {
+            rRes := getResourceInternal(typeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            fields := rRes.get("resource").get("fields")
+            appId := fields.text("appId")
+            dynoName := typeId == "dyno" ? fields.text("name") : fields.text("type")
+            res := fetchHerokuLogs(apiKey, caCert, services, poolState, appId, tailLines, container, dynoName)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("result"))
+        }
+        return ClientReply.Err("Heroku plugin: no logs for \"" + typeId + "\"", 0)
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        teamsRes := loadTeams()
+        if !teamsRes.flag("ok") { return ClientReply.Err(teamsRes.text("error"), teamsRes.num("status")) }
+        res := fetchHerokuCostData(apiKey, caCert, services, poolState, teamsRes.rows("items"), team == "", costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("rows")))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        res := herokuListAll(apiKey, caCert, services, poolState, "/account/credits", jsonValue(null))
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 401 || st == 403 {
+                return ClientReply.Err("Heroku refused the account's credits for this key.", st)
+            }
+            return ClientReply.Err(res.text("error"), st)
+        }
+        nowMs := now()
+        var out: Json[] = []
+        for c in res.rows("items") {
+            balVal := c.get("balance")
+            if balVal.kind() != "number" { continue }
+            expStr := c.text("expires_at")
+            if expStr != "" {
+                expMs := isoMillis(expStr)
+                if finite(expMs) && expMs <= nowMs { continue }
+            }
+            var item = Json {
+                key: c.text("id"),
+                label: c.text("title") != "" ? c.text("title") : "Heroku credit",
+                remaining: balVal.asNum() / 100,
+                currency: "USD"
+            }
+            if c.get("amount").kind() == "number" {
+                item = item.set("granted", jsonValue(c.num("amount") / 100))
+            }
+            if expStr != "" {
+                item = item.set("expiresAt", jsonValue(expStr))
+            }
+            out.push(item)
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderHerokuDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderHerokuSidebarItem(resource),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        capabilities
+    }
+}

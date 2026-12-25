@@ -1,0 +1,115 @@
+import { join, split, trim } from "std/str"
+import { strings } from "../../records"
+
+// The id travels with the draft, so removing a row keeps focus and selection
+// attached to the surviving fields, even before a tag has a key.
+export struct RequiredTag {
+    id: string
+    key: string
+    values: string
+}
+
+export func tagRows(policy: Json) RequiredTag[] {
+    var rows: RequiredTag[] = []
+    for item in policy.rows("requiredTags") {
+        rows.push(RequiredTag {
+            id: "saved-" + rows.length, key: item.text("key"),
+            values: join(strings(item.rows("allowedValues")),", ")
+        })
+    }
+    return rows
+}
+
+export func reviseTags(rows: RequiredTag[], id: string, field: string, value: string) RequiredTag[] {
+    var next: RequiredTag[] = []
+    for row in rows {
+        if row.id != id { next.push(row) } else if field != "remove" {
+            next.push(RequiredTag { id, key: field == "key" ? value : row.key, values: field == "values" ? value : row.values })
+        }
+    }
+    if field == "add" { next.push(RequiredTag { id, key: "", values: "" }) }
+    return next
+}
+
+export func tagBody(rows: RequiredTag[], enforce: bool) Json {
+    var requiredTags: Json[] = []
+    for row in rows {
+        key := trim(row.key)
+        if key != "" {
+            var values: string[] = []
+            for part in split(row.values,",") {
+                value := trim(part)
+                if value != "" { values.push(value) }
+            }
+            var tag = Json { key }
+            if values.length > 0 { tag = tag.set("allowedValues",values) }
+            requiredTags.push(tag)
+        }
+    }
+    return Json { requiredTags, enforceOnCreate: enforce }
+}
+
+export func validReport(report: Json) bool {
+    return report.get("policy").get("requiredTags").kind() == "array" && report.get("accounts").kind() == "array"
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func policy_edits_preserve_row_identities_and_omit_blank_keys_and_empty_restrictions() {
+        initial := tagRows(Json {
+            requiredTags: [
+                Json { key: "owner", allowedValues: ["ops", "platform"] },
+                Json { key: "stage" },
+            ],
+        })
+        assertEq(initial[0].values, "ops, platform")
+
+        var rows = reviseTags(initial, "new-0", "add", "")
+        rows = reviseTags(rows, "new-0", "key", "  build \"id\" \\ λ ")
+        rows = reviseTags(rows, "new-0", "values", " prod, , \"test\", dev\\ci, prod  ,")
+        rows = reviseTags(rows, "saved-0", "remove", "")
+        rows = reviseTags(rows, "saved-1", "values", " , , ")
+        rows = reviseTags(rows, "new-1", "add", "")
+        rows = reviseTags(rows, "new-1", "values", "skip")
+
+        var ids: string[] = []
+        for row in rows {
+            ids.push(row.id)
+        }
+        assertEq(ids, ["saved-1", "new-0", "new-1"])
+
+        expected := Json {
+            requiredTags: [
+                Json { key: "stage" },
+                Json { key: "build \"id\" \\ λ", allowedValues: ["prod", "\"test\"", "dev\\ci", "prod"] },
+            ],
+            enforceOnCreate: true,
+        }
+        assert(tagBody(rows, true).equivalent(expected))
+
+        var emptyTags: RequiredTag[] = []
+        var emptyJson: Json[] = []
+        assert(tagBody(emptyTags, false).equivalent(Json { requiredTags: emptyJson, enforceOnCreate: false }))
+        assertEq(initial.length, 2)
+    }
+
+    [test]
+    func failed_compliance_request_differs_from_valid_empty_policy() {
+        var emptyJson: Json[] = []
+        assertEq(validReport(Json { policy: Json { requiredTags: emptyJson }, accounts: emptyJson }), true)
+
+        brokenCases := [
+            Json {},
+            Json { error: "Offline" },
+            Json { policy: Json { requiredTags: emptyJson } },
+            Json { policy: Json { requiredTags: "[]" }, accounts: emptyJson },
+            Json { accounts: emptyJson, policy: Json {} },
+        ]
+        for broken in brokenCases {
+            assertEq(validReport(broken), false)
+        }
+    }
+}

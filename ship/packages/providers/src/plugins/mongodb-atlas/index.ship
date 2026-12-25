@@ -1,0 +1,138 @@
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, Plugin, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { contextFromCredentials, isPermissionStatus, listOrgs } from "./api"
+import { createMongoDBAtlasClient } from "./client"
+import { mongodbAtlasRemediationCommands } from "./remediation"
+import { parseAtlasStatusFeed } from "./status_feed"
+import { mongodbAtlasTerraformExport, mapMongoDBAtlasTerraformResource } from "./terraform"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func listAtlasCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "orgId" { return ClientReply.Ok(jsonValue([])) }
+    if trim(creds.text("clientId")) == "" || trim(creds.text("clientSecret")) == "" {
+        return ClientReply.Err("Enter the client ID and secret first.", 0)
+    }
+    ctxRes := contextFromCredentials(creds)
+    if !ctxRes.flag("ok") { return ClientReply.Err(ctxRes.text("error"), 0) }
+    httpService := httpOf(services)
+    oRes := listOrgs(ctxRes.get("ctx"), dict<Json>(), dict<Json>(), httpService)
+    if !oRes.flag("ok") {
+        if isPermissionStatus(oRes.num("status")) {
+            return ClientReply.Err("MongoDB Atlas rejected the credential. Check the client ID and secret (or public and private key), and that the organization's API access list allows this address.", oRes.num("status"))
+        }
+        return ClientReply.Err(oRes.text("error"), oRes.num("status"))
+    }
+    orgs := oRes.rows("orgs")
+    if orgs.length == 0 {
+        return ClientReply.Err("The credential can see no Atlas organization.", 0)
+    }
+    var opts: Json[] = []
+    for o in orgs {
+        opts.push(Json { id: o.text("id"), label: o.text("name"), description: o.text("id") })
+    }
+    return ClientReply.Ok(jsonValue(opts))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(mongodbAtlasTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapMongoDBAtlasTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createMongoDBAtlasClient(creds, services, types),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseAtlasStatusFeed(body),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listAtlasCredentialOptions(fieldKey, creds, HostServices {}),
+        remediationCommands: (finding: Json) => mongodbAtlasRemediationCommands(finding),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "mongodb-atlas")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "mongodb-atlas manifest should be valid")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"access_token\":\"tok\",\"expires_in\":3600,\"id\":\"org_1\",\"name\":\"Test Org\",\"results\":[],\"totalCount\":0}"
+        })
+        match p.createClient(Json {}, mock.services) {
+            null => assert(true),
+            _ => fail("expected null client for empty credentials")
+        }
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":org_1",
+                    pluginId: "mongodb-atlas",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    externalId: "org_1",
+                    displayName: "Test Org",
+                    name: "Test Org",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources(organization) should succeed")
+                assertEq(replyJson(listReply).kind(), "array")
+            },
+            _ => fail("expected PluginClient")
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "mongodb-atlas should define parseStatusFeed")
+        if parseFeed != null {
+            emptyIncidents := parseFeed("{\"incidents\":[]}")
+            assertEq(emptyIncidents.length, 0)
+        }
+    }
+}

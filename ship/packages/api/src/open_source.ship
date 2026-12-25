@@ -1,0 +1,275 @@
+// The free plan for open source: a GitHub organization with a project that
+// people use and work on, checked again every week.
+
+import { includes, sorted } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { findMatches, testPattern } from "std/regex"
+import { join, split, toLower, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { isoFromMillis, isoMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, timeOrNull } from "./auth"
+import { Found, Outcome, alreadyThere, broken, done, findRow, findRows, refused, rowsOrLog } from "./found"
+import { githubAnswer, githubApp, githubConfigured, isConnected } from "./github"
+import { orNull } from "./inventory"
+import { isTrue } from "./team"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+const MIN_STARS = 1000
+const MIN_CONTRIBUTORS = 25
+const ACTIVE_WITHIN_DAYS = 365
+const RECHECK_DAYS = 7
+const GRACE_DAYS = 30
+const CANDIDATES = 10
+const DAY_MS = 86400000
+const LEASE_MS = 3600000
+const PER_PASS = 10
+const NOT_NOW = "GitHub could not be asked just now. Try again in a minute."
+
+// Those the Open Source Initiative has approved.
+const LICENSES = "0bsd aal afl-1.1 afl-1.2 afl-2.0 afl-2.1 afl-3.0 agpl-3.0 agpl-3.0-only agpl-3.0-or-later alglib-documentation apl-1.0 apsl-1.0 apsl-1.1 apsl-1.2 apsl-2.0 apache-1.1 apache-2.0 artistic-1.0 artistic-1.0-perl artistic-1.0-cl8 artistic-2.0 bsd-1-clause bsd-2-clause bsd-2-clause-patent bsd-3-clause bsd-3-clause-lbnl bsd-3-clause-open-mpi bsd-ask-to-endorse bsl-1.0 blueoak-1.0.0 cal-1.0 cal-1.0-combined-work-exception catosl-1.1 cddl-1.0 cddl-1.1 cecill-2.1 cern-ohl-p-2.0 cern-ohl-s-2.0 cern-ohl-w-2.0 cnri-python cnri-python-gpl-compatible cpal-1.0 cpl-1.0 cua-opl-1.0 ecl-1.0 ecl-2.0 efl-1.0 efl-2.0 epl-1.0 epl-2.0 eudatagrid eupl-1.1 eupl-1.2 entessa fair frameworx-1.0 gpl-2.0 gpl-2.0+ gpl-2.0-only gpl-2.0-or-later gpl-3.0 gpl-3.0+ gpl-3.0-only gpl-3.0-or-later gpl-3.0-with-gcc-exception hpnd icu ipa ipl-1.0 isc intel jam lgpl-2.0 lgpl-2.0+ lgpl-2.0-only lgpl-2.0-or-later lgpl-2.1 lgpl-2.1+ lgpl-2.1-only lgpl-2.1-or-later lgpl-3.0 lgpl-3.0+ lgpl-3.0-only lgpl-3.0-or-later lpl-1.0 lpl-1.02 lppl-1.3c liliq-p-1.1 liliq-r-1.1 liliq-rplus-1.1 mit mit-0 mit-modern-variant mpl-1.0 mpl-1.1 mpl-2.0 mpl-2.0-no-copyleft-exception ms-pl ms-rl miros motosoto mulanpsl-2.0 multics nasa-1.3 ncsa ngpl nposl-3.0 ntp naumen nokia oclc-2.0 ofl-1.1 ofl-1.1-rfn ofl-1.1-no-rfn ogtsl oldap-2.8 olfl-1.3 osc-1.0 oset-pl-2.1 osl-1.0 osl-2.0 osl-2.1 osl-3.0 php-3.0 php-3.01 postgresql python-2.0 python-2.0.1 qpl-1.0 rpl-1.1 rpl-1.5 rpsl-1.0 rscpl sissl spl-1.0 simpl-2.0 sleepycat ucl-1.0 upl-1.0 unicode-3.0 unicode-dfs-2016 unlicense vsl-1.0 w3c w3c-20150513 watcom-1.0 wordnet xnet zpl-2.0 zpl-2.1 zlib curl wxwindows"
+
+func planJson(row: Json) Json {
+    return Json {
+        status: row.get("status"), githubLogin: row.get("github_login"),
+        repository: Json { fullName: row.get("repository_full_name"), stars: row.num("stars"), contributors: row.get("contributors").present() ? jsonValue(row.num("contributors")) : jsonValue(null), license: row.get("license") },
+        verifiedAt: timeOrNull(row, "verified_at"), checkedAt: timeOrNull(row, "checked_at"), endsAt: timeOrNull(row, "ends_at"), endReason: orNull(row.text("end_reason"))
+    }
+}
+
+func planRow(services: ApiServices, orgId: string) Found { return findRow(services.db, "SELECT * FROM open_source_programs WHERE organization_id = $1", [jsonValue(orgId)]) }
+
+// The plan as the billing page sums it up, or null when there is none.
+export func openSourceSummary(services: ApiServices, orgId: string) Outcome {
+    found := planRow(services, orgId)
+    if found.problem != "" { return broken("[open-source]", found.problem) }
+    if !found.row.present() || found.row.text("status") == "ended" { return done(jsonValue(null)) }
+    return done(Json { status: found.row.get("status"), githubLogin: found.row.get("github_login"), endsAt: timeOrNull(found.row, "ends_at") })
+}
+
+export func openSourceStatus(services: ApiServices, orgId: string) Outcome {
+    found := planRow(services, orgId)
+    if found.problem != "" { return broken("[open-source]", found.problem) }
+    connected := findRows(services.db, "SELECT installation_id, account_login, account_type FROM github_installations WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY created_at", [jsonValue(orgId)])
+    if connected.problem != "" { return broken("[open-source]", connected.problem) }
+    var organizations: Json[] = []
+    for row in connected.rows { if row.text("account_type") != "User" { organizations.push(Json { installationId: row.num("installation_id"), login: orNull(row.text("account_login")) }) } }
+    return done(Json {
+        criteria: Json { minStars: MIN_STARS, minContributors: MIN_CONTRIBUTORS, activeWithinDays: ACTIVE_WITHIN_DAYS, graceDays: GRACE_DAYS },
+        program: found.row.present() ? planJson(found.row) : jsonValue(null), githubAppConfigured: githubConfigured(), githubOrganizations: organizations
+    })
+}
+
+// Asking GitHub -------------------------------------------------------------
+
+struct Counted {
+    contributors: Json
+    tooMany: bool
+    problem: string
+}
+
+// One to a page, so the number of the last page is the number of people.
+func countPeople(services: ApiServices, installationId: number, repo: string) Counted {
+    none := jsonValue(null)
+    reply := githubAnswer(services, installationId, "/repos/" + repo + "/contributors?per_page=1&anon=1")
+    status := reply.num("status")
+    if status == 204 { return Counted { contributors: jsonValue(0), tooMany: false, problem: "" } }
+    if status >= 200 && status < 300 {
+        last := findMatches("<[^>]*[?&]page=([0-9]+)[^>]*>;\\s*rel=\"last\"", "", reply.get("headers").text("link"))
+        return Counted { contributors: last.at(0).present() ? jsonValue(parseNumber(last.at(0).at(1).asText())) : jsonValue(readJson(reply.text("body")).list().length), tooMany: false, problem: "" }
+    }
+    if status == 403 {
+        many := testPattern("too large to list contributors", "i", readJson(reply.text("body")).text("message")) && reply.get("headers").text("x-ratelimit-remaining") != "0"
+        return Counted { contributors: none, tooMany: many, problem: many ? "" : "GitHub's contributor listing answered 403" }
+    }
+    if status == 0 { return Counted { contributors: none, tooMany: false, problem: "GitHub could not be reached: " + reply.text("error") } }
+    return Counted { contributors: none, tooMany: false, problem: status == 429 || status >= 500 ? "GitHub's contributor listing answered " + status : "" }
+}
+
+func shortfallsOf(repo: Json, now: number) Json[] {
+    var out: Json[] = []
+    for flag in ["private", "fork", "archived"] { if repo.flag(flag) { out.push(jsonValue(flag)) } }
+    license := toLower(trim(repo.text("license")))
+    if license == "" || !includes(split(LICENSES, " "), license) { out.push(jsonValue("license")) }
+    if repo.num("stars") < MIN_STARS { out.push(jsonValue("stars")) }
+    if !repo.flag("contributorListTooLarge") && (!repo.get("contributors").present() || repo.num("contributors") < MIN_CONTRIBUTORS) { out.push(jsonValue("contributors")) }
+    pushed := isoMillis(repo.text("pushedAt"))
+    if repo.text("pushedAt") == "" || !finite(pushed) || pushed < now - ACTIVE_WITHIN_DAYS * DAY_MS { out.push(jsonValue("inactive")) }
+    return out
+}
+
+func inWords(shortfall: string) string {
+    return match shortfall {
+        "private" => "It is private.",
+        "fork" => "It is a fork.",
+        "archived" => "It is archived.",
+        "license" => "GitHub does not detect an OSI-approved licence in it.",
+        "stars" => "It has fewer than 1,000 stars.",
+        "contributors" => "It has fewer than " + MIN_CONTRIBUTORS + " contributors.",
+        _ => "Nothing has been pushed to it in the last " + ACTIVE_WITHIN_DAYS + " days.",
+    }
+}
+
+struct Standing {
+    // "qualifies", "uninstalled", "person", "taken" or "short".
+    kind: string
+    // GitHub could not say, which changes nothing.
+    problem: string
+    accountId: number
+    login: string
+    // Every candidate with its shortfalls, best first.
+    repositories: Json[]
+}
+
+func standing(services: ApiServices, orgId: string, installationId: number, mustBe: number) Standing {
+    var none: Json[] = []
+    plain := (kind: string, problem: string, accountId: number, login: string) => Standing { kind, problem, accountId, login, repositories: none }
+    reply := githubApp(services, "GET", "/app/installations/" + installationId, jsonValue(null))
+    status := reply.num("status")
+    if status == 404 { return plain("uninstalled", "", 0, "") }
+    if status < 200 || status >= 300 { return plain("", status == 0 ? "GitHub could not be reached: " + reply.text("error") : "GitHub answered " + status, 0, "") }
+    said := readJson(reply.text("body"))
+    account := said.get("account")
+    id := account.num("id")
+    login := account.text("login")
+    if account.get("id").kind() != "number" || login == "" || account.text("type") == "" { return plain("", "GitHub's answer named no account", 0, "") }
+    if said.text("suspended_at") != "" || (mustBe != 0 && id != mustBe) { return plain("uninstalled", "", id, login) }
+    if account.text("type") != "Organization" { return plain("person", "", id, login) }
+    held := findRow(services.db, "SELECT id FROM open_source_programs WHERE github_account_id = $1 AND status <> 'ended' AND organization_id <> $2 LIMIT 1", [jsonValue(id), jsonValue(orgId)])
+    if held.problem != "" { return plain("", held.problem, id, login) }
+    if held.row.present() { return plain("taken", "", id, login) }
+    query := "org:" + login + " is:public fork:false archived:false"
+    listed := githubAnswer(services, installationId, "/search/repositories?q=" + encodeUrlComponent(query) + "&sort=stars&order=desc&per_page=" + CANDIDATES)
+    if listed.num("status") < 200 || listed.num("status") >= 300 { return plain("", "GitHub's repository search answered " + listed.num("status"), id, login) }
+    items := readJson(listed.text("body")).get("items")
+    if items.kind() != "array" { return plain("", "GitHub's repository search answered without results", id, login) }
+    now := currentMillis(services)
+    var repos: Json[] = []
+    for item in items.list() {
+        if item.get("full_name").kind() != "string" || item.get("stargazers_count").kind() != "number" { continue }
+        var counted = Counted { contributors: jsonValue(null), tooMany: false, problem: "" }
+        if item.num("stargazers_count") >= MIN_STARS { counted = countPeople(services, installationId, item.text("full_name")) }
+        if counted.problem != "" { return plain("", counted.problem, id, login) }
+        repo := Json {
+            fullName: item.text("full_name"), "private": item.flag("private"), fork: item.flag("fork"), archived: item.flag("archived"), stars: item.num("stargazers_count"),
+            contributors: counted.contributors, contributorListTooLarge: counted.tooMany, license: orNull(item.get("license").text("spdx_id")), pushedAt: orNull(item.text("pushed_at"))
+        }
+        repos.push(repo.set("shortfalls", jsonValue(shortfallsOf(repo, now))))
+    }
+    ranked := sorted(repos, (a: Json, b: Json) => a.rows("shortfalls").length != b.rows("shortfalls").length ? a.rows("shortfalls").length - b.rows("shortfalls").length : b.num("stars") - a.num("stars"))
+    fits := ranked.length > 0 && ranked[0].get("shortfalls").list().length == 0
+    return Standing { kind: fits ? "qualifies" : "short", problem: "", accountId: id, login, repositories: ranked }
+}
+
+// Granting ------------------------------------------------------------------
+
+func grant(services: ApiServices, orgId: string, userId: string, installationId: number, at: Standing) string {
+    now := currentMillis(services)
+    stamp := jsonValue(isoFromMillis(now))
+    best := at.repositories[0]
+    return together(services.db, (batch: Batch) => {
+        // Written to itself so that two grants take turns.
+        org := rowsIn(batch, "UPDATE organizations SET updated_at = updated_at WHERE id = $1 RETURNING complimentary", [jsonValue(orgId)])
+        if org.length == 0 {
+            if batch.problem == "" { batch.problem = "organization " + orgId + " does not exist" }
+            return
+        }
+        before := rowsIn(batch, "SELECT status, granted_complimentary FROM open_source_programs WHERE organization_id = $1", [jsonValue(orgId)])
+        turnOn := !isTrue(org[0], "complimentary")
+        // What was free for another reason stays so when this ends.
+        ours := turnOn || (before.length > 0 && before[0].text("status") != "ended" && isTrue(before[0], "granted_complimentary"))
+        if turnOn { changeIn(batch, "UPDATE organizations SET complimentary = $1, updated_at = $2 WHERE id = $3", [jsonValue(true), stamp, jsonValue(orgId)]) }
+        changeIn(
+            batch,
+            "INSERT INTO open_source_programs (id, organization_id, status, installation_id, github_account_id, github_login, repository_full_name, stars, contributors, license, granted_complimentary, verified_by_user_id, verified_at, checked_at, next_check_at, created_at, updated_at) VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) ON CONFLICT (organization_id) DO UPDATE SET status = 'active', installation_id = excluded.installation_id, github_account_id = excluded.github_account_id, github_login = excluded.github_login, repository_full_name = excluded.repository_full_name, stars = excluded.stars, contributors = excluded.contributors, license = excluded.license, granted_complimentary = excluded.granted_complimentary, verified_by_user_id = excluded.verified_by_user_id, verified_at = excluded.verified_at, checked_at = excluded.checked_at, next_check_at = excluded.next_check_at, ends_at = NULL, end_reason = NULL, updated_at = excluded.updated_at",
+            [jsonValue(uuid()), jsonValue(orgId), jsonValue(installationId), jsonValue(at.accountId), jsonValue(at.login), best.get("fullName"), best.get("stars"), best.get("contributors"), jsonValue(best.text("license")), jsonValue(ours), orNull(userId), stamp, stamp, jsonValue(isoFromMillis(now + RECHECK_DAYS * DAY_MS)), stamp, stamp]
+        )
+    })
+}
+
+// The answer to a request for the plan. `more.granted` says it was given.
+export func verifyOpenSource(services: ApiServices, orgId: string, userId: string, installationId: number) Outcome {
+    if !githubConfigured() { return refused(503, "This server has no GitHub App to verify a GitHub organization through.") }
+    earlier := planRow(services, orgId)
+    if earlier.problem != "" { return broken("[open-source]", earlier.problem) }
+    if !isConnected(services, orgId, installationId) { return refused(404, "That GitHub App installation is not connected to this organization.") }
+    at := standing(services, orgId, installationId, 0)
+    taken := at.login + " already backs another organization's open source plan. A GitHub organization can back one at a time."
+    if at.problem != "" {
+        eprintln("[open-source] " + orgId + ": " + at.problem)
+        return refused(503, NOT_NOW)
+    }
+    if at.kind == "uninstalled" { return refused(400, "The GitHub App is no longer installed on that account. Install it on the GitHub organization again, then verify.") }
+    if at.kind == "person" { return refused(400, at.login + " is a personal GitHub account. The open source plan is for GitHub organizations: install the app on the organization that owns the project.") }
+    if at.kind == "taken" { return refused(409, taken) }
+    var row = earlier.row
+    if at.kind == "qualifies" {
+        problem := grant(services, orgId, userId, installationId, at)
+        if problem != "" { return alreadyThere(problem) ? refused(409, taken) : broken("[open-source]", problem) }
+        row = planRow(services, orgId).row
+    }
+    var repositories: Json[] = []
+    for r in at.repositories { repositories.push(r.dropKey("private").dropKey("fork").dropKey("archived")) }
+    return done(Json { granted: at.kind == "qualifies", githubLogin: at.login, program: row.present() ? planJson(row) : jsonValue(null), repositories })
+}
+
+// Checking again ------------------------------------------------------------
+
+func reasonOf(at: Standing) string {
+    if at.kind == "uninstalled" { return "The Infrawrench GitHub App is no longer installed on the GitHub organisation." }
+    if at.kind == "person" { return at.login + " is no longer a GitHub organisation." }
+    if at.repositories.length == 0 { return at.login + " has no public repositories that are not forks or archived." }
+    var why: string[] = []
+    for s in at.repositories[0].get("shortfalls").list() { why.push(inWords(s.asText())) }
+    return "No repository in " + at.login + " qualifies. The closest, " + at.repositories[0].text("fullName") + ": " + join(why, " ")
+}
+
+func recheck(services: ApiServices, row: Json) {
+    orgId := row.text("organization_id")
+    var none: Json[] = []
+    at := isConnected(services, orgId, row.num("installation_id"))
+        ? standing(services, orgId, row.num("installation_id"), row.num("github_account_id"))
+        : Standing { kind: "uninstalled", problem: "", accountId: 0, login: "", repositories: none }
+    // The claim runs out in an hour, and then it is tried again.
+    if at.problem != "" { return eprintln("[open-source] " + orgId + ": " + at.problem + "; will retry") }
+    now := currentMillis(services)
+    stamp := jsonValue(isoFromMillis(now))
+    next := jsonValue(isoFromMillis(now + RECHECK_DAYS * DAY_MS))
+    if at.kind == "qualifies" {
+        best := at.repositories[0]
+        _kept := rowsOrLog(
+            services.db, "[open-source]",
+            "UPDATE open_source_programs SET status = 'active', github_login = $1, repository_full_name = $2, stars = $3, contributors = $4, license = $5, checked_at = $6, next_check_at = $7, ends_at = NULL, end_reason = NULL, updated_at = $6 WHERE id = $8 RETURNING id",
+            [jsonValue(at.login), best.get("fullName"), best.get("stars"), best.get("contributors"), jsonValue(best.text("license")), stamp, next, row.get("id")]
+        )
+        return
+    }
+    reason := reasonOf(at)
+    already := isoMillis(row.text("ends_at"))
+    ends := row.text("status") == "ending" && row.text("ends_at") != "" && finite(already) ? already : now + GRACE_DAYS * DAY_MS
+    if ends > now {
+        _ending := rowsOrLog(
+            services.db, "[open-source]", "UPDATE open_source_programs SET status = 'ending', ends_at = $1, end_reason = $2, checked_at = $3, next_check_at = $4, updated_at = $3 WHERE id = $5 RETURNING id",
+            [jsonValue(isoFromMillis(ends)), jsonValue(reason), stamp, next, row.get("id")]
+        )
+        if row.text("status") == "active" { eprintln("[open-source] " + orgId + "'s plan ends " + isoFromMillis(ends) + ": " + reason) }
+        return
+    }
+    problem := together(services.db, (batch: Batch) => {
+        changeIn(batch, "UPDATE open_source_programs SET status = 'ended', ends_at = $1, end_reason = $2, checked_at = $1, granted_complimentary = $3, updated_at = $1 WHERE id = $4", [stamp, jsonValue(reason), jsonValue(false), row.get("id")])
+        if isTrue(row, "granted_complimentary") { changeIn(batch, "UPDATE organizations SET complimentary = $1, updated_at = $2 WHERE id = $3", [jsonValue(false), stamp, jsonValue(orgId)]) }
+    })
+    eprintln("[open-source] " + orgId + (problem != "" ? ": " + problem : "'s plan ended: " + reason))
+}
+
+export func recheckOpenSource(services: ApiServices) void {
+    if !githubConfigured() { return }
+    now := currentMillis(services)
+    stamp := jsonValue(isoFromMillis(now))
+    for due in rowsOrLog(services.db, "[open-source]", "SELECT id FROM open_source_programs WHERE status <> 'ended' AND next_check_at <= $1 ORDER BY next_check_at LIMIT " + PER_PASS, [stamp]) {
+        for row in rowsOrLog(services.db, "[open-source]", "UPDATE open_source_programs SET next_check_at = $1 WHERE id = $2 AND status <> 'ended' AND next_check_at <= $3 RETURNING *", [jsonValue(isoFromMillis(now + LEASE_MS)), due.get("id"), stamp]) { recheck(services, row) }
+    }
+}

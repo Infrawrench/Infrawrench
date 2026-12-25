@@ -1,0 +1,127 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, replace, startsWith, substring, len } from "std/str"
+import { findMatches } from "std/regex"
+import { appendQuery } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func tailscaleBaseUrl() string {
+    return "https://api.tailscale.com/api/v2"
+}
+
+export func booleanSettings() string[] {
+    return [
+        "devicesApprovalOn",
+        "devicesAutoUpdatesOn",
+        "usersApprovalOn",
+        "networkFlowLoggingOn",
+        "regionalRoutingOn",
+        "postureIdentityCollectionOn",
+        "httpsEnabled",
+        "aclsExternallyManagedOn"
+    ]
+}
+
+export func redactTailscaleSecrets(message: string, token: string) string {
+    var out = message
+    if token != "" {
+        out = replace(out, token, "[redacted]")
+    }
+    matches := findMatches("tskey-[A-Za-z0-9_-]+", "", out).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length > 0 && parts[0].asText() != "" {
+            out = replace(out, parts[0].asText(), "[redacted]")
+        }
+    }
+    return out
+}
+
+export func isNotFoundError(errMsg: string) bool {
+    return startsWith(errMsg, "Tailscale API error 404:")
+}
+
+export func tailscaleRequest(
+    apiKey: string,
+    http: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    extraHeaders: Json
+) Json {
+    token := trim(apiKey)
+    fullPath := appendQuery(path, query)
+    url := tailscaleBaseUrl() + fullPath
+    hasBody := body.present() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+
+    var headers = Json { Authorization: "Bearer " + token }
+    if extraHeaders.kind() == "object" {
+        for key in extraHeaders.keys() {
+            headers = headers.set(key, jsonValue(extraHeaders.text(key)))
+        }
+    }
+
+    res := typedRestRequest(Json {
+        vendor: "Tailscale",
+        url,
+        errorPath: path,
+        method,
+        headers,
+        body: encodedBody,
+        contentType: "with-body",
+        responseAs: "text"
+    }, http)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        prefix := "Tailscale API error " + status + " for " + path + ": "
+        var msg = rawErr
+        if startsWith(rawErr, prefix) {
+            msg = "Tailscale API error " + status + ": " + substring(rawErr, len(prefix), len(rawErr))
+        }
+        return Json {
+            ok: false,
+            status,
+            "error": redactTailscaleSecrets(msg, token)
+        }
+    }
+    trimmed := trim(res.text("body"))
+    if trimmed == "" {
+        return Json { ok: true, status: 200, body: null }
+    }
+    parsed := readJson(trimmed)
+    if !parsed.exists() {
+        return Json {
+            ok: false,
+            status: 200,
+            "error": redactTailscaleSecrets("Tailscale API returned invalid JSON: " + trimmed, token)
+        }
+    }
+    return Json { ok: true, status: 200, body: parsed }
+}
+
+export func tsGet(apiKey: string, http: HttpHostServices, path: string, query: Json) Json {
+    return tailscaleRequest(apiKey, http, "GET", path, query, jsonValue(null), Json {})
+}
+
+export func tsGetWithHeaders(apiKey: string, http: HttpHostServices, path: string, query: Json, extraHeaders: Json) Json {
+    return tailscaleRequest(apiKey, http, "GET", path, query, jsonValue(null), extraHeaders)
+}
+
+export func tsPost(apiKey: string, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return tailscaleRequest(apiKey, http, "POST", path, query, body, Json {})
+}
+
+export func tsPut(apiKey: string, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return tailscaleRequest(apiKey, http, "PUT", path, query, body, Json {})
+}
+
+export func tsPatch(apiKey: string, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return tailscaleRequest(apiKey, http, "PATCH", path, query, body, Json {})
+}
+
+export func tsDelete(apiKey: string, http: HttpHostServices, path: string, query: Json) Json {
+    return tailscaleRequest(apiKey, http, "DELETE", path, query, jsonValue(null), Json {})
+}

@@ -1,0 +1,822 @@
+[
+  {
+    "id": "influx-org",
+    "description": "The InfluxDB Cloud organization the token belongs to, with its plan limits",
+    "iconKey": "folder",
+    "supportsMetrics": true,
+    "displayName": "Organization",
+    "pluralDisplayName": "Organizations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "storageEngine",
+        "label": "Storage Engine",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "maxBuckets",
+        "label": "Bucket Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxRetentionDays",
+        "label": "Max Retention (days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxTasks",
+        "label": "Task Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxChecks",
+        "label": "Check Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "writeKBs",
+        "label": "Write Rate Limit (KB/s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "readKBs",
+        "label": "Read Rate Limit (KB/s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cardinality",
+        "label": "Series Cardinality Limit",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "influx-bucket",
+    "description": "A bucket and its retention period; queryable with InfluxQL or Flux",
+    "dependsOn": [
+      {
+        "fieldKey": "orgId",
+        "targetTypeId": "influx-org",
+        "label": "in"
+      }
+    ],
+    "iconKey": "bucket",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "supportsRestQuery": true,
+    "displayName": "Bucket",
+    "pluralDisplayName": "Buckets",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "bucketId",
+        "label": "Bucket ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "orgId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "retentionDays",
+        "label": "Retention (days)",
+        "kind": "number",
+        "required": false,
+        "description": "How long data is kept. 0 keeps it forever (where the plan allows)."
+      },
+      {
+        "key": "schemaType",
+        "label": "Schema",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "storageBytes",
+        "label": "Storage (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "influx-token",
+    "description": "An API token (authorization) and the permissions it grants",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "expiryFields": [
+      {
+        "fieldKey": "createdAt",
+        "from": "created",
+        "kind": "api-token",
+        "label": "Token due for rotation"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "allAccess",
+      "revokeActionId": "deactivate"
+    },
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "status",
+          "when": "equals",
+          "value": "inactive"
+        }
+      ],
+      "reason": "This token is inactive; delete it if nothing will reactivate it."
+    },
+    "displayName": "API Token",
+    "pluralDisplayName": "API Tokens",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "inactive"]
+      },
+      {
+        "key": "permissions",
+        "label": "Permissions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allAccess",
+        "label": "All Access",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "user",
+        "label": "User",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true,
+        "description": "Only available right after creation"
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "influx-task",
+    "description": "A scheduled Flux task",
+    "iconKey": "clock",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "lifecycle": {
+      "startActionId": "activate",
+      "stopActionId": "deactivate",
+      "statusFieldKey": "status",
+      "runningValues": ["active"],
+      "stoppedValues": ["inactive"]
+    },
+    "displayName": "Task",
+    "pluralDisplayName": "Tasks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "taskId",
+        "label": "Task ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "inactive"]
+      },
+      {
+        "key": "every",
+        "label": "Every",
+        "kind": "string",
+        "required": false,
+        "schedule": "cron",
+        "description": "Duration such as 1h or 15m. Leave empty when using cron."
+      },
+      {
+        "key": "cron",
+        "label": "Cron",
+        "kind": "string",
+        "required": false,
+        "schedule": "cron",
+        "description": "Cron expression, used instead of Every."
+      },
+      {
+        "key": "offset",
+        "label": "Offset",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "lastRunStatus",
+        "label": "Last Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRunError",
+        "label": "Last Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "latestCompleted",
+        "label": "Latest Completed",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "influx-check",
+    "description": "A threshold or deadman check that writes statuses on a schedule",
+    "iconKey": "alert",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Check",
+    "pluralDisplayName": "Checks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "inactive"]
+      },
+      {
+        "key": "kind",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "every",
+        "label": "Every",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRunStatus",
+        "label": "Last Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRunError",
+        "label": "Last Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "influx-notification-rule",
+    "description": "Sends check statuses to a notification endpoint",
+    "dependsOn": [
+      {
+        "fieldKey": "endpointId",
+        "targetTypeId": "influx-notification-endpoint",
+        "label": "notifies"
+      }
+    ],
+    "iconKey": "bell",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Notification Rule",
+    "pluralDisplayName": "Notification Rules",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "inactive"]
+      },
+      {
+        "key": "kind",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "every",
+        "label": "Every",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpointId",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "influx-notification-endpoint",
+    "description": "A Slack, PagerDuty or HTTP destination for notifications",
+    "iconKey": "bell",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Notification Endpoint",
+    "pluralDisplayName": "Notification Endpoints",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["active", "inactive"]
+      },
+      {
+        "key": "kind",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "influx-dashboard",
+    "description": "A dashboard in the InfluxDB Cloud UI",
+    "iconKey": "chart",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Dashboard",
+    "pluralDisplayName": "Dashboards",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "cells",
+        "label": "Cells",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "influx-telegraf",
+    "description": "A Telegraf agent configuration stored in InfluxDB Cloud",
+    "iconKey": "agent",
+    "supportsDelete": true,
+    "displayName": "Telegraf Configuration",
+    "pluralDisplayName": "Telegraf Configurations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "buckets",
+        "label": "Buckets",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "influx-dedicated-database",
+    "description": "A database on an InfluxDB 3 Cloud Dedicated cluster",
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Dedicated Database",
+    "pluralDisplayName": "Dedicated Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "retentionDays",
+        "label": "Retention (days)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "description": "0 keeps data forever."
+      },
+      {
+        "key": "maxTables",
+        "label": "Max Tables",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxColumnsPerTable",
+        "label": "Max Columns per Table",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "partitionTemplate",
+        "label": "Partition Template",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "influx-dedicated-token",
+    "description": "A database token on a Cloud Dedicated cluster",
+    "iconKey": "key",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Database token expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "adminIndicatorKey": "allDatabases"
+    },
+    "displayName": "Dedicated Database Token",
+    "pluralDisplayName": "Dedicated Database Tokens",
+    "fields": [
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "permissions",
+        "label": "Permissions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "allDatabases",
+        "label": "All Databases",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true,
+        "description": "Only available right after creation"
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

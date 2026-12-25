@@ -1,0 +1,327 @@
+import { jsonValue } from "std/json"
+import { split, join, toLower } from "std/str"
+import { now } from "std/time"
+import { testPattern } from "std/regex"
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ociGet, ociRequest, ociListAll } from "./api"
+
+func cacheTtlMs() number {
+    return 60000
+}
+
+export func searchTypes() string[] {
+    return [
+        "instance",
+        "volume",
+        "bootvolume",
+        "vcn",
+        "subnet",
+        "securitylist",
+        "publicip",
+        "loadbalancer",
+        "bucket",
+        "autonomousdatabase",
+        "clusterscluster"
+    ]
+}
+
+export func createInventory(homeRegion: string) Dict<Json> {
+    inv := dict<Json>()
+    inv.put("homeRegion", jsonValue(homeRegion))
+    return inv
+}
+
+export func invHomeRegion(inv: Dict<Json>) string {
+    return inv.getOr("homeRegion", jsonValue("us-ashburn-1")).asText()
+}
+
+func cacheFresh(inv: Dict<Json>, key: string) bool {
+    if !inv.has(key) { return false }
+    entry := inv.getOr(key, Json {})
+    return now() - entry.num("at") < cacheTtlMs()
+}
+
+export func invRegions(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices) Json {
+    if cacheFresh(inv, "regions") {
+        return Json { ok: true, regions: inv.getOr("regions", Json {}).get("value") }
+    }
+    home := invHomeRegion(inv)
+    res := ociGet(apiCfg, http, "identity", home, "/20160918/tenancies/" + apiCfg.text("tenancyOcid") + "/regionSubscriptions", Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, regions: [], error: res.text("error"), status: res.num("status"), code: res.text("code") }
+    }
+    var homeNames: string[] = []
+    var otherNames: string[] = []
+    for sub in res.get("data").list() {
+        if sub.text("status") != "READY" { continue }
+        rName := sub.text("regionName")
+        if rName == "" { continue }
+        if sub.flag("isHomeRegion") {
+            homeNames.push(rName)
+        } else {
+            otherNames.push(rName)
+        }
+    }
+    var names: string[] = []
+    for n in homeNames { names.push(n) }
+    for n in otherNames { names.push(n) }
+    if names.length == 0 { names.push(home) }
+    inv.put("regions", Json { at: now(), value: names })
+    return Json { ok: true, regions: names }
+}
+
+export func invActualHomeRegion(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices) string {
+    home := invHomeRegion(inv)
+    res := ociGet(apiCfg, http, "identity", home, "/20160918/tenancies/" + apiCfg.text("tenancyOcid") + "/regionSubscriptions", Json {})
+    if !res.flag("ok") { return home }
+    for sub in res.get("data").list() {
+        if sub.flag("isHomeRegion") && sub.text("regionName") != "" {
+            return sub.text("regionName")
+        }
+    }
+    return home
+}
+
+func compartmentPathOf(byId: Dict<Json>, tenancy: string, rootName: string, id: string, depth: number) string {
+    if id == tenancy || depth > 8 { return rootName }
+    if !byId.has(id) { return rootName }
+    c := byId.getOr(id, Json {})
+    return compartmentPathOf(byId, tenancy, rootName, c.text("compartmentId"), depth + 1) + "/" + c.text("name")
+}
+
+export func invCompartments(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices) Json {
+    if cacheFresh(inv, "compartments") {
+        return Json { ok: true, compartments: inv.getOr("compartments", Json {}).get("value") }
+    }
+    home := invHomeRegion(inv)
+    tenancy := apiCfg.text("tenancyOcid")
+    tenancyRes := ociGet(apiCfg, http, "identity", home, "/20160918/tenancies/" + tenancy, Json {})
+    rootName := tenancyRes.flag("ok") && tenancyRes.get("data").text("name") != "" ? tenancyRes.get("data").text("name") : "root"
+    rootDesc := tenancyRes.flag("ok") ? tenancyRes.get("data").text("description") : ""
+
+    childRes := ociListAll(apiCfg, http, Json {
+        service: "identity",
+        region: home,
+        path: "/20160918/compartments",
+        query: Json {
+            compartmentId: tenancy,
+            compartmentIdInSubtree: true,
+            accessLevel: "ACCESSIBLE",
+            lifecycleState: "ACTIVE",
+            limit: 1000
+        }
+    }, 100)
+    if !childRes.flag("ok") {
+        return Json {
+            ok: false,
+            compartments: [],
+            error: childRes.text("error"),
+            status: childRes.num("status"),
+            code: childRes.text("code"),
+            incompleteList: childRes.flag("incompleteList")
+        }
+    }
+    children := childRes.rows("items")
+    byId := dict<Json>()
+    for c in children {
+        cid := c.text("id")
+        if cid != "" { byId.put(cid, c) }
+    }
+    var out: Json[] = [
+        Json {
+            id: tenancy,
+            name: rootName,
+            parentId: "",
+            path: rootName,
+            description: rootDesc,
+            lifecycleState: "ACTIVE"
+        }
+    ]
+    for c in children {
+        cid := c.text("id")
+        var item = Json {
+            id: cid,
+            name: c.text("name"),
+            parentId: c.text("compartmentId"),
+            path: compartmentPathOf(byId, tenancy, rootName, cid, 0),
+            description: c.text("description"),
+            lifecycleState: c.text("lifecycleState")
+        }
+        if c.text("timeCreated") != "" {
+            item = item.set("timeCreated", jsonValue(c.text("timeCreated")))
+        }
+        out.push(item)
+    }
+    inv.put("compartments", Json { at: now(), value: out })
+    return Json { ok: true, compartments: out }
+}
+
+export func invAvailabilityDomains(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, region: string) Json {
+    cacheKey := "ad:" + region
+    if cacheFresh(inv, cacheKey) {
+        return Json { ok: true, ads: inv.getOr(cacheKey, Json {}).get("value") }
+    }
+    res := ociGet(apiCfg, http, "identity", region, "/20160918/availabilityDomains", Json {
+        compartmentId: apiCfg.text("tenancyOcid")
+    })
+    if !res.flag("ok") {
+        return Json { ok: false, ads: [], error: res.text("error"), status: res.num("status"), code: res.text("code") }
+    }
+    var names: string[] = []
+    for ad in res.get("data").list() {
+        n := ad.text("name")
+        if n != "" { names.push(n) }
+    }
+    ordered := sorted(names, (a: string, b: string) => compareText(a, b))
+    inv.put(cacheKey, Json { at: now(), value: ordered })
+    return Json { ok: true, ads: ordered }
+}
+
+func invRegionKeys(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices) Json {
+    if cacheFresh(inv, "regionKeys") {
+        return inv.getOr("regionKeys", Json {}).get("value")
+    }
+    home := invHomeRegion(inv)
+    res := ociGet(apiCfg, http, "identity", home, "/20160918/regions", Json {})
+    if !res.flag("ok") { return Json {} }
+    var keyMap = Json {}
+    for r in res.get("data").list() {
+        k := toLower(r.text("key"))
+        n := r.text("name")
+        if k != "" && n != "" {
+            keyMap = keyMap.set(k, jsonValue(n))
+        }
+    }
+    inv.put("regionKeys", Json { at: now(), value: keyMap })
+    return keyMap
+}
+
+export func invRegionOfOcid(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, ocid: string) string {
+    home := invHomeRegion(inv)
+    parts := split(ocid, ".")
+    segment := parts.length > 3 ? parts[3] : ""
+    if segment == "" { return home }
+    if testPattern("^[a-z]{2}-[a-z]+-\\d+$", "", segment) { return segment }
+    keyMap := invRegionKeys(apiCfg, inv, http)
+    found := keyMap.text(toLower(segment))
+    return found != "" ? found : home
+}
+
+// Returns Json { ok: true, index: Json } when Search succeeded, or Json { ok: false } when unavailable.
+func invSearchIndex(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, region: string) Json {
+    cacheKey := "search:" + region
+    if cacheFresh(inv, cacheKey) {
+        return inv.getOr(cacheKey, Json {}).get("value")
+    }
+    var items: Json[] = []
+    var pageToken = ""
+    var i = 0
+    queryText := "query " + join(searchTypes(), ", ") + " resources"
+    for i < 100 {
+        var q = Json { limit: 1000 }
+        if pageToken != "" { q = q.set("page", jsonValue(pageToken)) }
+        res := ociRequest(apiCfg, http, Json {
+            service: "query",
+            region,
+            method: "POST",
+            path: "/20180409/resources",
+            query: q,
+            body: Json { "type": "Structured", query: queryText }
+        })
+        if !res.flag("ok") {
+            val := Json { available: false, index: Json {} }
+            inv.put(cacheKey, Json { at: now(), value: val })
+            return val
+        }
+        dataVal := res.get("data")
+        pageItemsVal := dataVal.kind() == "object" ? dataVal.get("items") : jsonValue(null)
+        if pageItemsVal.kind() != "array" {
+            val := Json { available: false, index: Json {} }
+            inv.put(cacheKey, Json { at: now(), value: val })
+            return val
+        }
+        for item in pageItemsVal.list() {
+            items.push(item)
+        }
+        pageToken = res.get("headers").text("opc-next-page")
+        if pageToken == "" { break }
+        i = i + 1
+    }
+    if pageToken != "" {
+        val := Json { available: false, index: Json {} }
+        inv.put(cacheKey, Json { at: now(), value: val })
+        return val
+    }
+    var idx = Json {}
+    for item in items {
+        rt := toLower(item.text("resourceType"))
+        cid := item.text("compartmentId")
+        if rt == "" || cid == "" { continue }
+        existing := idx.get(rt).kind() == "array" ? idx.rows(rt) : []
+        var cids: string[] = []
+        for e in existing { cids.push(e.asText()) }
+        if !includes(cids, cid) { cids.push(cid) }
+        idx = idx.set(rt, jsonValue(cids))
+    }
+    val := Json { available: true, index: idx }
+    inv.put(cacheKey, Json { at: now(), value: val })
+    return val
+}
+
+export func invScopes(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, searchType: string, regionHint: string) Json {
+    regRes := invRegions(apiCfg, inv, http)
+    if !regRes.flag("ok") {
+        return Json { ok: false, scopes: [], error: regRes.text("error"), status: regRes.num("status"), code: regRes.text("code") }
+    }
+    var allRegions: string[] = []
+    for r in regRes.rows("regions") { allRegions.push(r.asText()) }
+    var targetRegions: string[] = []
+    if regionHint != "" && includes(allRegions, regionHint) {
+        targetRegions.push(regionHint)
+    } else {
+        targetRegions = allRegions
+    }
+    tenancy := apiCfg.text("tenancyOcid")
+    var out: Json[] = []
+    var hasCompartments = false
+    var compartmentIds: string[] = []
+    for region in targetRegions {
+        sIdx := invSearchIndex(apiCfg, inv, http, region)
+        if sIdx.flag("available") {
+            idxObj := sIdx.get("index")
+            var found: string[] = []
+            for e in idxObj.rows(searchType) {
+                cid := e.asText()
+                if cid != "" && !includes(found, cid) { found.push(cid) }
+            }
+            if !includes(found, tenancy) { found.push(tenancy) }
+            for cid in found {
+                out.push(Json { region, compartmentId: cid })
+            }
+        } else {
+            if !hasCompartments {
+                cRes := invCompartments(apiCfg, inv, http)
+                if !cRes.flag("ok") {
+                    return Json {
+                        ok: false,
+                        scopes: [],
+                        error: cRes.text("error"),
+                        status: cRes.num("status"),
+                        code: cRes.text("code"),
+                        incompleteList: cRes.flag("incompleteList")
+                    }
+                }
+                for c in cRes.rows("compartments") {
+                    cid := c.text("id")
+                    if cid != "" { compartmentIds.push(cid) }
+                }
+                hasCompartments = true
+            }
+            for cid in compartmentIds {
+                out.push(Json { region, compartmentId: cid })
+            }
+        }
+    }
+    return Json { ok: true, scopes: out }
+}

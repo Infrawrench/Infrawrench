@@ -1,0 +1,76 @@
+import { uuid } from "std/crypto"
+import { encodeUrlComponent } from "std/url"
+import { pushPath } from "std/router"
+import { readJson } from "std/json"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+import { CostsPanel } from "../components/panels/CostsPanel"
+import { resolveReportChoices } from "../components/costs/reportLibrary"
+import { changeRoute } from "../components/changes/model"
+import { openIssue, openPullRequest } from "../state/actions"
+import { Workspace } from "../state/Workspace"
+
+export func CostsRoute(app: Workspace) {
+    dialogScope := app.dialog.scope
+    return (
+        <CostsPanel
+            org={app.session.orgId} token={app.session.token} scope={"" + app.costs.revision}
+            costs={app.costs}
+            refresh={() => { app.costs.loaded = "" }}
+            trackers={app.issues.trackers}
+            costAction={(request: Json) => {
+                if app.dialog.scope != dialogScope { return }
+                if request.text("action") == "saved-cost-report-options" {
+                    if app.dialog.kind == "saved-cost-report" && app.session.orgId != "" && app.session.orgId == request.text("org") {
+                        app.dialog.payload = resolveReportChoices(readJson(app.dialog.payload),request).encode()
+                    }
+                    return
+                }
+                if app.dialog.kind != "" { return }
+                if request.text("action") == "saved-cost-report" && app.session.orgId != "" {
+                    app.dialog.payload = request.encode()
+                    app.dialog.instance = uuid()
+                    app.dialog.kind = "saved-cost-report"
+                } else if request.text("action") == "finding" && app.session.orgId != "" {
+                    app.dialog.payload = request.encode()
+                    app.dialog.instance = uuid()
+                    app.dialog.kind = "savings-finding"
+                } else if request.text("action") == "resource" {
+                    target := changeRoute(request.encode())
+                    app.nav.route = pushPath(target)
+                    app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,target,request.text("name"))
+                } else if request.text("action") == "report" && request.text("id") != "" {
+                    target := "/cost-reports?report=" + encodeUrlComponent(request.text("id"))
+                    app.nav.route = pushPath(target)
+                    app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,target,request.text("name"))
+                } else if request.text("action") == "issue" { openIssue(app,request.get("finding"))
+                } else if request.text("action") == "pull-request" { openPullRequest(app,request.get("finding")) }
+            }}
+            budgetAction={(request: Json) => {
+                if app.dialog.scope != dialogScope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = request.encode()
+                app.dialog.kind = "budget-action"
+            }}
+            openDashboard={(id: string, name: string) => {
+                target := "/dashboard/" + encodeUrlComponent(id)
+                app.nav.route = pushPath(target)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,target,name)
+            }}
+            onSection={(label: string) => { app.costs.section = label }}
+            onNewBudget={() => { app.costs.requestBudget = true }}
+            onAnnotate={(date: string, annotation: string) => {
+                app.widgets.annotationDate = date
+                app.widgets.annotationRecord = annotation
+                app.widgets.annotationSession = uuid()
+                app.widgets.editModalKind = "annotation"
+            }}
+            onEditBudget={(bc: DashboardCardItem) => {
+                app.costs.budgetRecord = bc.detail
+                app.costs.budgetSession = uuid()
+                app.widgets.editModalDashId = ""
+                app.widgets.editModalKind = "budget"
+            }}
+        />
+    )
+}

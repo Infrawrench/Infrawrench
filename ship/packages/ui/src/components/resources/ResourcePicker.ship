@@ -1,0 +1,69 @@
+import { jsonField, jsonQuote, jsonArrayItems, jsonFieldKind } from "std/json"
+import { trim, containsText, toLower } from "std/str"
+import { settingsApiPost } from "@infrawrench/ship-ui-core/settings-api"
+
+func pickedValue(option: string, live: bool) string {
+    value := jsonField(option,"outputValue")
+    if !live { return value }
+    prefix := jsonField("{\"prefix\":\"\\u0000outref:\"}","prefix")
+    return prefix + "{\"pluginId\":" + jsonQuote(jsonField(option,"pluginId")) + ",\"resourceTypeId\":" + jsonQuote(jsonField(option,"resourceTypeId")) + ",\"resourceId\":" + jsonQuote(jsonField(option,"id")) + ",\"accountId\":" + jsonQuote(jsonField(option,"accountId")) + ",\"outputKey\":" + jsonQuote(jsonField(option,"outputKey")) + ",\"value\":" + jsonQuote(value) + "}"
+}
+
+func pickerMatches(options: string[], filter: string) string[] {
+    var results: string[] = []
+    for row in options {
+        if containsText(toLower(jsonField(row,"label")),toLower(filter)) { results.push(row) }
+    }
+    return results
+}
+
+export func ResourcePicker(instance: string, org: string, token: string, account: string, field: string, region: string, value: string, locked: bool, pick: (next: string) => void) {
+    var current = ""
+    var response = ""
+    var filter = ""
+    var retry = 0
+    live := jsonField(field,"referenceMode") == "true"
+    sources := jsonFieldKind(field,"associationSources") == "array" ? jsonField(field,"associationSources") : "[]"
+    body := "{\"accountId\":" + jsonQuote(account) + ",\"sources\":" + sources + (region == "" ? "" : ",\"regionHint\":" + jsonQuote(region)) + (live ? ",\"crossAccount\":true" : "") + "}"
+    key := jsonField(field,"key")
+    scope := instance + "/" + key + "/" + body + "/" + retry
+    if current != scope {
+        current = scope
+        response = ""
+        filter = ""
+        spawn (() => {
+            result := settingsApiPost(org,token,"/resources/picker-resources",body)
+            if current == scope {
+                response = result == "" ? "{\"error\":\"No response\"}" : result
+            }
+        })()
+    }
+    options := jsonArrayItems(response)
+    results := pickerMatches(options,filter)
+    return (
+        <div class="flex flex-col gap-2">
+            {response == "" ? (<span class="text-xs text-on-surface-muted">Loading resources…</span>) : options.length == 0 && trim(response) != "[]" ? (
+                <div class="flex items-center gap-2">
+                    <span role="alert" class="text-xs text-danger flex-1 whitespace-normal">{"Couldn't load options: " + jsonField(response,"error")}</span>
+                    <button class="px-2 py-1 text-xs bg-surface-overlay rounded-md" onClick={() => { retry = retry + 1 }}>Retry</button>
+                </div>
+            ) : options.length == 0 ? (
+                <span class="text-xs text-on-surface-muted">No compatible resources found.</span>
+            ) : (
+                <div class="flex flex-col gap-1">
+                    <input id={"resource-field-" + key} ariaLabel={jsonField(field,"label")} placeholder="Search resources…" value={filter} disabled={locked} class="w-full rounded-lg border border-border-strong bg-surface-overlay px-3 py-2 text-sm" onInput={(next: string) => { filter = next }} />
+                    <div class="flex flex-col gap-1 max-h-48 overflow-y-auto">
+                        {results.map((option) => (
+                            <button ariaPressed={value == pickedValue(option,live)} disabled={locked}
+                                class={value == pickedValue(option,live) ? "flex items-center rounded-lg border border-accent bg-accent-muted px-3 py-2 text-sm text-accent-on-muted" : "flex items-center rounded-lg border border-border px-3 py-2 text-sm hover:border-border-strong text-on-surface-secondary"}
+                                onClick={() => { pick(pickedValue(option,live)) }}>
+                                {jsonField(option,"label")}
+                            </button>
+                        ))}
+                        {results.length == 0 ? (<span class="text-xs text-on-surface-muted">No matches</span>) : null}
+                    </div>
+                </div>
+            )}
+        </div>
+    )
+}

@@ -1,0 +1,349 @@
+import { jsonValue } from "std/json"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import {
+    camelToTitle,
+    joinSubtitle,
+    pathEncode,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { ttlText } from "./mappers"
+
+export func editPolicyCommand() string { return "edit-policy" }
+
+func fieldsNode(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var labelMap = Json {}
+    for rt in resourceTypes {
+        if rt.text("id") == rtId {
+            for fDef in rt.rows("fields") {
+                k := fDef.text("key")
+                if k != "" && fDef.text("label") != "" {
+                    labelMap = labelMap.set(k, jsonValue(fDef.text("label")))
+                }
+            }
+            break
+        }
+    }
+
+    fields := r.get("fields")
+    var items: Json[] = []
+    for k in fields.keys() {
+        val := fields.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        var text = val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+        if includes(["defaultLeaseTtl", "maxLeaseTtl"], k) && val.kind() == "number" {
+            t := ttlText(val.asNum())
+            if t != "" { text = t }
+        }
+        if k == "autoRotatePeriod" && val.kind() == "number" {
+            if val.asNum() == 0 {
+                text = "Off"
+            } else {
+                t := ttlText(val.asNum())
+                if t != "" { text = t }
+            }
+        }
+        lbl := labelMap.text(k) != "" ? labelMap.text(k) : camelToTitle(k)
+        items.push(Json { key: lbl, value: text })
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func pluginAction(label: string, actionId: string, successMsg: string, confirmMsg: string, destructive: bool, variant: string) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json { kind: "action", label, action: Json { "type": "open-url", url } }
+}
+
+func clusterStatus(f: Json) Json {
+    if f.get("initialized").kind() == "boolean" && !f.flag("initialized") {
+        return Json { status: "error", label: "Not initialized" }
+    }
+    if f.flag("sealed") {
+        return Json { status: "error", label: "Sealed" }
+    }
+    if f.flag("standby") {
+        return Json { status: "info", label: "Standby" }
+    }
+    return Json { status: "healthy", label: "Active" }
+}
+
+export func expiryStatus(iso: string, soonDays: number) string {
+    if iso == "" { return "" }
+    t := isoMillis(iso)
+    if !finite(t) { return "" }
+    nowMs := now()
+    if t < nowMs { return "error" }
+    if t - nowMs < soonDays * 86400000 { return "degraded" }
+    return "healthy"
+}
+
+export func renderVaultDetail(r: Json, address: string, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    rtId := r.text("resourceTypeId")
+    ui := address + "/ui/vault"
+
+    if rtId == "vault-cluster" {
+        cs := clusterStatus(f)
+        ver := f.text("version") != "" ? "v" + f.text("version") : ""
+        ns := f.text("namespace") != "" ? "namespace " + f.text("namespace") : ""
+        schema := Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Vault", ver, ns]),
+            status: Json { kind: "status-dot", status: cs.text("status"), label: cs.text("label") },
+            sections: [makeSection("Cluster", [fieldsNode(r, resourceTypes)])],
+            headerActions: [
+                openUrlAction("Open Vault UI", address + "/ui/"),
+                pluginAction(
+                    "Step down",
+                    "step-down",
+                    "Leader stepped down",
+                    "Make the active node step down? Another node takes over; requests pause briefly during the election.",
+                    false,
+                    ""
+                ),
+                pluginAction(
+                    "Seal",
+                    "seal",
+                    "Vault sealed",
+                    "Seal Vault? Every request fails until it is unsealed again with the key shares or the auto-unseal key. Only do this in an emergency.",
+                    true,
+                    "danger"
+                )
+            ]
+        }
+        return withDetailMetricsCapability(schema, resourceTypes, rtId, 0)
+    }
+
+    if rtId == "vault-mount" {
+        p := f.text("path")
+        return Json {
+            title: p + "/",
+            subtitle: joinSubtitle(["Secrets engine", f.text("type")]),
+            sections: [makeSection("Engine", [fieldsNode(r, resourceTypes)])],
+            headerActions: [openUrlAction("Open in Vault UI", ui + "/secrets/" + pathEncode(p))]
+        }
+    }
+
+    if rtId == "vault-kv-secret" {
+        p := f.text("path")
+        deleted := f.flag("currentDeleted")
+        return Json {
+            title: p != "" ? p : r.text("displayName"),
+            subtitle: joinSubtitle(["KV secret", f.text("mount") + "/"]),
+            status: Json {
+                kind: "status-dot",
+                status: deleted ? "degraded" : "healthy",
+                label: deleted ? "Current version deleted" : "Version " + f.text("currentVersion")
+            },
+            sections: [makeSection("Secret", [fieldsNode(r, resourceTypes)])],
+            secretVersions: Json {
+                supportsFileUpload: true,
+                helpText: "Values are JSON objects ({\"key\": \"value\"}) or KEY=value lines. Disable soft-deletes a version (restorable); Destroy removes its data for good."
+            }
+        }
+    }
+
+    if rtId == "vault-auth-method" {
+        p := f.text("path")
+        return Json {
+            title: p + "/",
+            subtitle: joinSubtitle(["Auth method", f.text("type")]),
+            sections: [makeSection("Auth method", [fieldsNode(r, resourceTypes)])],
+            headerActions: [openUrlAction("Open in Vault UI", ui + "/access/" + pathEncode(p))]
+        }
+    }
+
+    if rtId == "vault-policy" {
+        hasHcl := outs.get("policy").kind() == "string"
+        hcl := outs.text("policy")
+        builtIn := f.flag("builtIn")
+        var sections: Json[] = [makeSection("Policy", [fieldsNode(r, resourceTypes)])]
+        if hasHcl {
+            sections.push(makeSection("HCL", [
+                Json { kind: "text", variant: "mono", content: hcl, copyable: true }
+            ]))
+        }
+        var acts: Json[] = []
+        if hasHcl && f.text("name") != "root" {
+            editDesc := builtIn ? "This is the built-in default policy every token gets. Change it carefully." : "Saving replaces the policy. Tokens that carry it pick up the change on their next request."
+            acts.push(Json {
+                kind: "action",
+                label: "Edit policy",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: editPolicyCommand(),
+                    title: "Edit " + r.text("displayName"),
+                    description: editDesc,
+                    submitLabel: "Save policy",
+                    fields: [
+                        Json {
+                            key: "policy",
+                            label: "Policy (HCL)",
+                            kind: "code",
+                            codeLanguage: "hcl",
+                            required: true,
+                            defaultValue: hcl
+                        }
+                    ]
+                }
+            })
+        }
+        return Json {
+            title: r.text("displayName"),
+            subtitle: "ACL policy",
+            sections,
+            headerActions: acts
+        }
+    }
+
+    if rtId == "vault-pki-role" {
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["PKI role", f.text("mount") + "/"]),
+            sections: [makeSection("Role", [fieldsNode(r, resourceTypes)])]
+        }
+    }
+
+    if rtId == "vault-pki-cert" {
+        revoked := f.flag("revoked")
+        expSt := expiryStatus(f.text("expires"), 14)
+        st := revoked ? "info" : (expSt != "" ? expSt : "unknown")
+        var lbl = "Valid"
+        if revoked {
+            lbl = "Revoked"
+        } else if st == "error" {
+            lbl = "Expired"
+        } else if st == "degraded" {
+            lbl = "Expires soon"
+        }
+        var sections: Json[] = [makeSection("Certificate", [fieldsNode(r, resourceTypes)])]
+        certPem := outs.text("certificate")
+        if certPem != "" {
+            sections.push(makeSection("PEM", [
+                Json { kind: "text", variant: "mono", content: certPem, copyable: true }
+            ]))
+        }
+        var acts: Json[] = []
+        if !revoked {
+            acts.push(pluginAction(
+                "Revoke",
+                "revoke",
+                "Certificate revoked",
+                "Revoke this certificate? It is added to the CRL and clients that check revocation reject it.",
+                true,
+                "danger"
+            ))
+        }
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Certificate", f.text("issuer")]),
+            status: Json { kind: "status-dot", status: st, label: lbl },
+            sections,
+            headerActions: acts
+        }
+    }
+
+    if rtId == "vault-transit-key" {
+        var acts: Json[] = []
+        if f.get("type").present() && f.text("type") != "managed_key" {
+            acts.push(pluginAction(
+                "Rotate",
+                "rotate",
+                "Key rotated",
+                "Add a new version of this key? New requests use it; older versions keep decrypting and verifying until the minimum decryption version is raised.",
+                false,
+                ""
+            ))
+        }
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Transit key", f.text("mount") + "/", f.text("keyAlgorithm")]),
+            sections: [makeSection("Key", [fieldsNode(r, resourceTypes)])],
+            headerActions: acts
+        }
+    }
+
+    if rtId == "vault-lease" {
+        expIso := f.text("expireTime")
+        expSt := expiryStatus(expIso, 1)
+        var acts: Json[] = []
+        if f.flag("renewable") {
+            acts.push(pluginAction("Renew", "renew", "Lease renewed", "", false, ""))
+        }
+        return Json {
+            title: r.text("displayName"),
+            subtitle: "Lease",
+            status: Json {
+                kind: "status-dot",
+                status: expSt != "" ? expSt : "unknown",
+                label: expIso != "" ? expIso : "No expiry"
+            },
+            sections: [makeSection("Lease", [fieldsNode(r, resourceTypes)])],
+            headerActions: acts
+        }
+    }
+
+    if rtId == "vault-token" {
+        isRoot := f.flag("root")
+        expSt := expiryStatus(f.text("expireTime"), 1)
+        st := isRoot ? "degraded" : (expSt != "" ? expSt : "healthy")
+        lbl := isRoot ? "Root token" : (f.flag("neverExpires") ? "Never expires" : "Valid")
+        var acts: Json[] = []
+        if f.flag("renewable") {
+            acts.push(pluginAction("Renew", "renew", "Token renewed", "", false, ""))
+        }
+        return Json {
+            title: r.text("displayName"),
+            subtitle: joinSubtitle(["Token", f.text("path")]),
+            status: Json { kind: "status-dot", status: st, label: lbl },
+            sections: [makeSection("Token", [fieldsNode(r, resourceTypes)])],
+            headerActions: acts
+        }
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Audit device", f.text("type")]),
+        sections: [makeSection("Audit device", [fieldsNode(r, resourceTypes)])]
+    }
+}
+
+export func renderVaultSidebar(r: Json) Json {
+    rtId := r.text("resourceTypeId")
+    f := r.get("fields")
+    var st = ""
+    if rtId == "vault-pki-cert" {
+        st = f.flag("revoked") ? "info" : expiryStatus(f.text("expires"), 14)
+    }
+    if rtId == "vault-token" && f.flag("root") {
+        st = "degraded"
+    }
+    var lbl = r.text("id")
+    if r.text("externalId") != "" { lbl = r.text("externalId") }
+    if r.text("displayName") != "" { lbl = r.text("displayName") }
+    var item = Json { id: r.text("id"), label: lbl }
+    if st != "" {
+        item = item.set("status", Json { kind: "status-dot", status: st })
+    }
+    return item
+}

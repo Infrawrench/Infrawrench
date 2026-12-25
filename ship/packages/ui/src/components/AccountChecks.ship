@@ -1,0 +1,231 @@
+import { readJson, jsonField } from "std/json"
+import { copyText, openExternalUrl } from "std/app"
+import { startsWith } from "std/str"
+import { sleep } from "std/time"
+import { accountCredentialsRequest } from "./accounts/credentials"
+import { inspectAccount, generatePolicy } from "@infrawrench/ship-ui-core/account-capabilities"
+import { hasChoice, chosenIds } from "./AccountProducts"
+import { CapabilityRow, checkRows } from "./accounts/preflight"
+
+func checkedIds(rows: CapabilityRow[], excluded: string[]) string[] {
+    var ids: string[] = []
+    for row in rows { if !hasChoice(excluded,row.id) { ids.push(row.id) } }
+    return ids
+}
+
+func changeExclusion(excluded: string[], id: string) string[] {
+    var ids: string[] = []
+    for x in excluded { if x != id { ids.push(x) } }
+    if !hasChoice(excluded,id) { ids.push(id) }
+    return ids
+}
+
+func capabilityLabels(rows: CapabilityRow[]) string {
+    var labels = ""
+    for row in rows { labels = labels + (labels == "" ? "" : ", ") + row.label }
+    return labels
+}
+
+func checkCaption(report: string, rows: CapabilityRow[]) string {
+    if report == "" { return "Verify what these credentials can do before saving." }
+    var count = 0
+    for row in rows { if row.status == "ok" { count = count + 1 } }
+    identity := jsonField(report,"identity")
+    return "" + count + " of " + rows.length + " capabilities ready" + (identity == "" ? "" : " · " + identity)
+}
+
+func checkLabel(status: string) string {
+    if status == "ok" { return "Ready" }
+    if status == "missing" { return "Missing permissions" }
+    if status == "unknown" { return "Couldn't verify" }
+    return "Not checked yet"
+}
+
+func AccountHelp(link: string) {
+    url := jsonField(link,"url")
+    label := jsonField(link,"label")
+    return (
+        <button role="link" ariaLabel={label} class="inline-flex items-center gap-1 text-xs text-info hover:text-info-strong" onClick={() => {
+            if startsWith(url,"https://") { openExternalUrl(url) }
+        }}>
+            <span>{label}</span>
+            <icon name="external-link" class="size-3" />
+        </button>
+    )
+}
+
+func CapabilityLine(row: CapabilityRow) {
+    return (
+        <div class="flex items-start gap-2 text-xs shrink-0">
+            <span ariaHidden class={row.status == "ok" ? "text-success" : row.status == "missing" ? "text-danger" : "text-on-surface-faint"}>
+                {row.status == "ok" ? "✓" : row.status == "missing" ? "✗" : "?"}
+            </span>
+            <div class="flex flex-col min-w-0 flex-1">
+                <div role="group" ariaLabel={row.label + ": " + checkLabel(row.status)} class="flex flex-wrap">
+                    <span class="text-on-surface-secondary font-medium">{row.label}</span>
+                    <span class="text-on-surface-faint">{": " + checkLabel(row.status)}</span>
+                </div>
+                {row.description != "" ? <span class="text-on-surface-faint mt-0.5 whitespace-normal">{row.description}</span> : <div class="hidden" />}
+                {row.details != "" ? <span class="text-on-surface-tertiary mt-0.5 whitespace-normal">{row.details}</span> : <div class="hidden" />}
+                {row.missing.map((p) => (
+                    <div class="flex items-start gap-1 mt-1">
+                        <span class="font-mono text-[11px] bg-surface-overlay rounded px-1 py-0.5 whitespace-normal">{p.text("id")}</span>
+                        <span class="text-on-surface-faint whitespace-normal">{p.text("label")}</span>
+                    </div>
+                ))}
+                {row.helpLink != "" ? <div class="mt-1"><AccountHelp link={row.helpLink} /></div> : <div class="hidden" />}
+            </div>
+        </div>
+    )
+}
+
+export func AccountChecks(
+    scope: string, editRevision: number, desktop: bool, org: string, token: string, plugin: string,
+    accountId: string, declaration: string, byProduct: bool, chosen: string[], credentials: string, canCheck: bool,
+) {
+    var lastScope = ""
+    var lastRevision = -1
+    var checking = false
+    var checkIssue = ""
+    var report = ""
+    var open = false
+    var generating = false
+    var excluded: string[] = []
+    var template = ""
+    var loadKey = ""
+    var copied = false
+    var generatorIssue = ""
+    var generation = 0
+    if lastScope != scope {
+        lastScope = scope
+        open = false
+        excluded = []
+        loadKey = ""
+        template = ""
+        generatorIssue = ""
+        copied = false
+        generating = false
+        generation = generation + 1
+        lastRevision = -1
+    }
+    if lastRevision != editRevision {
+        lastRevision = editRevision
+        report = ""
+        checking = false
+        checkIssue = ""
+    }
+    catalog := readJson(declaration)
+    derived := byProduct && catalog.rows("products").length > 1
+    format := catalog.text("template")
+    rows := checkRows(catalog,chosen,derived,readJson(report))
+    ids := checkedIds(rows,excluded)
+    // Keep a completed policy across hide/show. Changing the selection
+    // invalidates the document even while the generator is collapsed.
+    key := chosenIds(ids)
+    if loadKey != key && (open || loadKey != "") {
+        loadKey = open ? key : ""
+        generation = generation + 1
+        copied = false
+        template = ""
+        generating = open && ids.length > 0
+        generatorIssue = ""
+        if generating {
+            request := generation
+            spawn (() => {
+                result := generatePolicy(desktop,org,token,plugin,ids)
+                if request == generation && lastScope == scope {
+                    generating = false
+                    if jsonField(result,"document") == "" {
+                        generatorIssue = "Could not generate a policy template."
+                    } else { template = result }
+                }
+            })()
+        }
+    }
+    return (
+        <div class="rounded-lg border border-border-strong bg-surface-overlay/50 p-3 flex flex-col gap-3 shrink-0">
+            <div class="flex items-center justify-between gap-2">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <span class="text-xs font-medium text-on-surface-secondary">Credential check</span>
+                    <span class="text-xs text-on-surface-faint whitespace-normal">{checkCaption(report,rows)}</span>
+                </div>
+                {canCheck ? (
+                    <button class="shrink-0 px-3 py-1.5 text-xs font-medium border border-border-strong rounded-lg text-on-surface-secondary hover:bg-surface-overlay disabled:opacity-50"
+                        disabled={checking}
+                        onClick={() => {
+                            if checking || !canCheck { return }
+                            checking = true
+                            checkIssue = ""
+                            spawn (() => {
+                                result := accountId == "" ? inspectAccount(desktop,org,token,plugin,"",credentials) : accountCredentialsRequest("preflight",org,token,accountId,plugin,"","")
+                                if lastScope == scope && lastRevision == editRevision {
+                                    checking = false
+                                    if jsonField(result,"pluginId") == plugin && jsonField(result,"checks") != "" {
+                                        report = result
+                                    } else { checkIssue = "Could not verify credentials. Check the provider settings and try again." }
+                                }
+                            })()
+                        }}
+                    >{checking ? "Checking…" : report != "" ? "Re-check" : "Check credentials"}</button>
+                ) : <div class="hidden" />}
+            </div>
+            {checkIssue != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{checkIssue}</span> : <div class="hidden" />}
+            <div class="flex flex-col gap-2 shrink-0">
+                {rows.map((row) => (<CapabilityLine row={row} />))}
+            </div>
+            {format != "" ? (
+                <div class="flex flex-col pt-1 border-t border-border shrink-0">
+                    <button ariaExpanded={open} ariaControls={scope + "-template"} class="flex self-start items-center h-4 mt-1.5 mb-0.5 text-xs text-info hover:text-info-strong"
+                        onClick={() => {
+                            if !open && generatorIssue != "" { loadKey = "" }
+                            open = !open
+                        }}>
+                        {open ? "Hide least-privilege template" : "Generate least-privilege " + format}
+                    </button>
+                    {open ? (
+                        <div id={scope + "-template"} class="mt-2 flex flex-col gap-2 shrink-0">
+                            {derived ? (
+                                <span class="text-xs text-on-surface-faint whitespace-normal">{"Covers what the chosen apps need: " + capabilityLabels(rows)}</span>
+                            ) : (
+                                <div class="flex flex-col gap-1">
+                                    <span class="text-xs text-on-surface-faint">Scope the credential to:</span>
+                                    <div class="flex flex-wrap gap-x-4 gap-y-1">
+                                        {rows.map((row) => (
+                                            <button role="checkbox" ariaLabel={row.label} ariaChecked={!hasChoice(excluded,row.id)} class="flex items-center gap-1.5 text-xs text-on-surface-secondary"
+                                                onClick={() => { excluded = changeExclusion(excluded,row.id) }}>
+                                                <icon name={hasChoice(excluded,row.id) ? "square" : "square-check"} class="size-3.5" />
+                                                <span>{row.label}</span>
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+                            {generatorIssue != "" ? <span role="alert" class="text-xs text-danger">{generatorIssue}</span> : <div class="hidden" />}
+                            {generating ? <span class="text-xs text-on-surface-faint">Generating…</span> : <div class="hidden" />}
+                            {template != "" ? (
+                                <div class="flex flex-col gap-2">
+                                    {jsonField(template,"instructions") != "" ? (
+                                        <span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(template,"instructions")}</span>
+                                    ) : <div class="hidden" />}
+                                    <div class="relative flex flex-col min-w-0">
+                                        <pre ariaLabel={format} tabIndex={0} class="m-0 max-h-56 overflow-auto rounded-lg bg-surface-overlay border border-border-strong p-2 text-[11px] leading-[16.5px] font-mono text-on-surface-secondary whitespace-pre-wrap break-all select-text">
+                                            {jsonField(template,"document")}
+                                        </pre>
+                                        <button class="absolute top-2 right-2 px-2 py-1 text-[11px] leading-[16.5px] font-medium border border-border-strong rounded bg-surface-raised text-on-surface-secondary hover:bg-surface-overlay"
+                                            onClick={() => {
+                                                copied = copyText(jsonField(template,"document"))
+                                                rev := generation
+                                                spawn (() => { sleep(2000); if rev == generation { copied = false } })()
+                                            }}
+                                        >{copied ? "Copied" : "Copy"}</button>
+                                    </div>
+                                    {jsonField(template,"helpLink") != "" ? <div class="h-6 pt-1 flex items-center"><AccountHelp link={jsonField(template,"helpLink")} /></div> : <div class="hidden" />}
+                                </div>
+                            ) : <div class="hidden" />}
+                        </div>
+                    ) : <div class="hidden" />}
+                </div>
+            ) : <div class="hidden" />}
+        </div>
+    )
+}

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { T, Var, useGT } from "gt-react";
 import {
+  FANOUT_MAX_TARGETS,
   groupFanoutResults,
   diffLines,
   compactDiff,
@@ -122,12 +123,31 @@ export function SshFanoutView({
   }, [targets, search, pluginFilter, typeFilter, tagFilter]);
 
   const selectedTargets = useMemo(
-    () => targets.filter((t) => selected.has(`${t.kind}:${t.id}`)),
+    () => targets.filter((t) => t.running && selected.has(`${t.kind}:${t.id}`)),
     [targets, selected],
   );
   const needsKey = selectedTargets.some((t) => t.needsKey);
   const canRun =
-    command.trim().length > 0 && selectedTargets.length > 0 && (!needsKey || sshKeyId !== "");
+    command.trim().length > 0 &&
+    selectedTargets.length > 0 &&
+    selectedTargets.length <= FANOUT_MAX_TARGETS &&
+    (!needsKey || sshKeyId !== "");
+  const draft: SshFanoutRunRequest = {
+    command: command.trim(),
+    targets: selectedTargets,
+    sshKeyId: needsKey ? sshKeyId : undefined,
+    username: username.trim() || undefined,
+  };
+  // A freeze applies only to the exact reviewed request. This also handles
+  // changes to a host or its status supplied by the parent during review.
+  const [reviewed, setReviewed] = useState<SshFanoutRunRequest | null>(null);
+  const unchanged = reviewed !== null && JSON.stringify(reviewed) === JSON.stringify(draft);
+  if (phase === "confirm" && !unchanged) {
+    setPhase("compose");
+    setReviewed(null);
+    setFreezeMessage(null);
+    setRunError(null);
+  }
 
   function toggle(t: SshFanoutTargetInfo) {
     const key = `${t.kind}:${t.id}`;
@@ -153,16 +173,18 @@ export function SshFanoutView({
   }
 
   async function execute(overrideFreeze: boolean) {
+    if (
+      phase !== "confirm" ||
+      !reviewed ||
+      !unchanged ||
+      !canRun ||
+      (overrideFreeze && !freezeMessage)
+    )
+      return;
     setPhase("running");
     setRunError(null);
     try {
-      const outcome = await onRun({
-        command: command.trim(),
-        targets: selectedTargets,
-        sshKeyId: needsKey ? sshKeyId : undefined,
-        username: username.trim() || undefined,
-        overrideFreeze,
-      });
+      const outcome = await onRun({ ...reviewed, overrideFreeze });
       if (outcome.kind === "freeze") {
         setFreezeMessage(outcome.message);
         setPhase("confirm");
@@ -172,6 +194,7 @@ export function SshFanoutView({
       setPhase("results");
     } catch (e) {
       setRunError(formatErrorMessage(e));
+      setFreezeMessage(null);
       setPhase("confirm");
     }
   }
@@ -191,7 +214,7 @@ export function SshFanoutView({
     return (
       <FanoutResults
         results={results}
-        command={command}
+        command={reviewed?.command ?? command}
         onBack={() => {
           setPhase("compose");
           setFreezeMessage(null);
@@ -265,7 +288,12 @@ export function SshFanoutView({
             ))}
           </select>
         )}
-        <button type="button" onClick={selectAllFiltered} className={BTN_SECONDARY}>
+        <button
+          type="button"
+          disabled={phase === "running"}
+          onClick={selectAllFiltered}
+          className={BTN_SECONDARY}
+        >
           {gt("Toggle all shown")}
         </button>
         <span className="text-xs text-on-surface-muted">
@@ -302,7 +330,7 @@ export function SshFanoutView({
               <input
                 type="checkbox"
                 checked={selected.has(key)}
-                disabled={!t.running}
+                disabled={!t.running || phase === "running"}
                 onChange={() => toggle(t)}
               />
               <span className="text-on-surface truncate">{t.label}</span>
@@ -335,6 +363,7 @@ export function SshFanoutView({
                 const s = snippets.find((sn) => sn.id === e.target.value);
                 if (s) setCommand(s.command);
               }}
+              disabled={phase === "running"}
               aria-label={gt("Insert saved snippet")}
               className={INPUT_CLASSES}
             >
@@ -402,6 +431,8 @@ export function SshFanoutView({
         )}
         <textarea
           id="fanout-command"
+          disabled={phase === "running"}
+          maxLength={4000}
           value={command}
           onChange={(e) => setCommand(e.target.value)}
           // i18n-ignore: example shell command
@@ -419,6 +450,7 @@ export function SshFanoutView({
           </label>
           <select
             id="fanout-key"
+            disabled={phase === "running"}
             value={sshKeyId}
             onChange={(e) => setSshKeyId(e.target.value)}
             className={INPUT_CLASSES}
@@ -433,6 +465,8 @@ export function SshFanoutView({
           <input
             type="text"
             value={username}
+            disabled={phase === "running"}
+            maxLength={64}
             onChange={(e) => setUsername(e.target.value)}
             placeholder={gt("Username override (optional)")}
             aria-label={gt("Username override")}
@@ -446,6 +480,11 @@ export function SshFanoutView({
         </div>
       )}
 
+      {selectedTargets.length > FANOUT_MAX_TARGETS && (
+        <div className="text-sm text-danger">
+          {gt("Select at most {count} hosts.", { count: FANOUT_MAX_TARGETS })}
+        </div>
+      )}
       {runError && <div className="text-sm text-danger">{runError}</div>}
 
       {/* Confirm step */}
@@ -516,7 +555,12 @@ export function SshFanoutView({
         <div>
           <button
             type="button"
-            onClick={() => setPhase("confirm")}
+            onClick={() => {
+              setReviewed(draft);
+              setRunError(null);
+              setFreezeMessage(null);
+              setPhase("confirm");
+            }}
             disabled={!canRun}
             className={BTN_PRIMARY}
           >
@@ -630,13 +674,15 @@ function FanoutGroup({
             {gt("exit {code}", { code: group.exitCode ?? 0 })}
           </span>
         )}
-        <button
-          type="button"
-          onClick={() => setShowRaw((v) => !v)}
-          className="ml-auto text-xs text-on-surface-muted hover:text-on-surface"
-        >
-          {showRaw ? gt("Hide output") : gt("Show output")}
-        </button>
+        {!group.isFailure && (
+          <button
+            type="button"
+            onClick={() => setShowRaw((v) => !v)}
+            className="ml-auto text-xs text-on-surface-muted hover:text-on-surface"
+          >
+            {showRaw ? gt("Hide output") : gt("Show output")}
+          </button>
+        )}
       </div>
 
       <div className="px-3 pb-2 flex flex-wrap gap-1">

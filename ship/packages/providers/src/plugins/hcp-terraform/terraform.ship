@@ -1,0 +1,238 @@
+import { jsonValue } from "std/json"
+import { toLower, replace } from "std/str"
+import {
+    fieldString,
+    fieldBool,
+    sanitizeTerraformName,
+    tfStr,
+    tfBool,
+    tfRef,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+import { teamAccessFlags, camelKey } from "./mappers"
+
+func setOptStr(attrs: Json, key: string, val: string) Json {
+    if val != "" { return attrs.set(key, tfStr(val)) }
+    return attrs
+}
+
+func setOptBools(fields: Json, attrs: Json, pairs: string[][]) Json {
+    var out = attrs
+    for pair in pairs {
+        if fields.get(pair[0]).present() && fields.get(pair[0]).kind() != "null" {
+            out = out.set(pair[1], tfBool(fieldBool(fields, pair[0])))
+        }
+    }
+    return out
+}
+
+func orgTfVal(fields: Json) Json {
+    o := fieldString(fields, "organization")
+    return o != "" ? tfStr(o) : tfRef("var.tfe_organization")
+}
+
+func mapTfVariable(r: Json, ownerAttr: string, ownerId: string, importId: string) Json {
+    fields := r.get("fields")
+    key := fieldString(fields, "key")
+    if key == "" || ownerId == "" { return jsonValue(null) }
+    cat := fieldString(fields, "category")
+    var attrs = Json {
+        key: tfStr(key),
+        category: tfStr(cat != "" ? cat : "terraform")
+    }
+    attrs = attrs.set(ownerAttr, tfStr(ownerId))
+
+    sensitive := fieldBool(fields, "sensitive")
+    var variables: Json[] = []
+    if sensitive {
+        vName := "tfe_var_" + toLower(sanitizeTerraformName(r.text("displayName") + "_" + key))
+        attrs = attrs.set("value", tfRef("var." + vName))
+        attrs = attrs.set("sensitive", tfBool(true))
+        variables.push(Json {
+            name: vName,
+            description: "Value of the sensitive variable " + key,
+            sensitive: true
+        })
+    } else {
+        attrs = attrs.set("value", tfStr(fieldString(fields, "value")))
+    }
+    attrs = setOptBools(fields, attrs, [["hcl", "hcl"]])
+    attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+
+    var resObj = Json {
+        "type": "tfe_variable",
+        name: key,
+        attributes: attrs
+    }
+    if importId != "" { resObj = resObj.set("importId", jsonValue(importId)) }
+    var out = Json { resource: resObj }
+    if variables.length > 0 { out = out.set("variables", jsonValue(variables)) }
+    return out
+}
+
+export func mapTfeTerraformResource(r: Json) Json {
+    fields := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : r.text("displayName")
+    o := fieldString(fields, "organization")
+    ext := r.text("externalId")
+
+    if rtId == "workspace" {
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name), organization: orgTfVal(fields) }
+        attrs = setOptStr(attrs, "project_id", fieldString(fields, "projectId"))
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        attrs = setOptStr(attrs, "terraform_version", fieldString(fields, "terraformVersion"))
+        attrs = setOptStr(attrs, "working_directory", fieldString(fields, "workingDirectory"))
+        attrs = setOptStr(attrs, "auto_destroy_activity_duration", fieldString(fields, "autoDestroyActivityDuration"))
+        attrs = setOptBools(fields, attrs, [
+            ["autoApply", "auto_apply"],
+            ["autoApplyRunTrigger", "auto_apply_run_trigger"],
+            ["assessmentsEnabled", "assessments_enabled"],
+            ["allowDestroyPlan", "allow_destroy_plan"],
+            ["speculativeEnabled", "speculative_enabled"],
+            ["fileTriggersEnabled", "file_triggers_enabled"],
+            ["queueAllRuns", "queue_all_runs"]
+        ])
+        wsId := fieldString(fields, "workspaceId")
+        var resObj = Json {
+            "type": "tfe_workspace",
+            name,
+            attributes: attrs,
+            importId: wsId != "" ? wsId : ext
+        }
+        if fieldString(fields, "vcsRepo") != "" {
+            resObj = resObj.set("comments", jsonValue([
+                "The VCS connection (vcs_repo) needs an OAuth token id: add it by hand."
+            ]))
+        }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "project" {
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name), organization: orgTfVal(fields) }
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        attrs = setOptStr(attrs, "auto_destroy_activity_duration", fieldString(fields, "autoDestroyActivityDuration"))
+        return Json {
+            resource: Json { "type": "tfe_project", name, attributes: attrs, importId: ext }
+        }
+    }
+
+    if rtId == "variable" {
+        ws := fieldString(fields, "workspaceId")
+        wsName := fieldString(fields, "workspaceName")
+        vid := fieldString(fields, "variableId")
+        imp := o != "" && wsName != "" && vid != "" ? o + "/" + wsName + "/" + vid : ""
+        return mapTfVariable(r, "workspace_id", ws, imp)
+    }
+
+    if rtId == "varset-variable" {
+        vs := fieldString(fields, "varsetId")
+        vid := fieldString(fields, "variableId")
+        imp := o != "" && vs != "" && vid != "" ? o + "/" + vs + "/" + vid : ""
+        return mapTfVariable(r, "variable_set_id", vs, imp)
+    }
+
+    if rtId == "variable-set" {
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name), organization: orgTfVal(fields) }
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        attrs = setOptBools(fields, attrs, [["global", "global"], ["priority", "priority"]])
+        return Json {
+            resource: Json { "type": "tfe_variable_set", name, attributes: attrs, importId: ext }
+        }
+    }
+
+    if rtId == "agent-pool" {
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name), organization: orgTfVal(fields) }
+        attrs = setOptBools(fields, attrs, [["organizationScoped", "organization_scoped"]])
+        return Json {
+            resource: Json { "type": "tfe_agent_pool", name, attributes: attrs, importId: ext }
+        }
+    }
+
+    if rtId == "team" {
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name), organization: orgTfVal(fields) }
+        attrs = setOptStr(attrs, "visibility", fieldString(fields, "visibility"))
+        attrs = setOptStr(attrs, "sso_team_id", fieldString(fields, "ssoTeamId"))
+        attrs = setOptBools(fields, attrs, [["allowMemberTokenManagement", "allow_member_token_management"]])
+        var access = Json {}
+        for k in teamAccessFlags() {
+            fk := camelKey(k)
+            if fields.get(fk).present() && fields.get(fk).kind() != "null" {
+                access = access.set(replace(k, "-", "_"), tfBool(fieldBool(fields, fk)))
+            }
+        }
+        if access.keys().length > 0 {
+            attrs = attrs.set("organization_access", tfBlock(access))
+        }
+        var resObj = Json { "type": "tfe_team", name, attributes: attrs }
+        if o != "" && ext != "" {
+            resObj = resObj.set("importId", jsonValue(o + "/" + ext))
+        }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "run-task" {
+        url := fieldString(fields, "url")
+        if name == "" || url == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            organization: orgTfVal(fields),
+            url: tfStr(url),
+            category: tfStr("task")
+        }
+        attrs = setOptStr(attrs, "description", fieldString(fields, "description"))
+        attrs = setOptBools(fields, attrs, [["enabled", "enabled"]])
+        var resObj = Json {
+            "type": "tfe_organization_run_task",
+            name,
+            attributes: attrs,
+            comments: ["The API never returns the HMAC key: set hmac_key yourself if the task uses one."]
+        }
+        if o != "" {
+            resObj = resObj.set("importId", jsonValue(o + "/" + name))
+        }
+        return Json { resource: resObj }
+    }
+
+    return jsonValue(null)
+}
+
+export func tfeTerraformExport() Json {
+    return Json {
+        provider: Json { name: "tfe", source: "hashicorp/tfe", version: "~> 0.81" },
+        providerConfig: Json {
+            hostname: tfRef("var.tfe_hostname"),
+            token: tfRef("var.tfe_token")
+        },
+        variables: [
+            Json {
+                name: "tfe_hostname",
+                description: "HCP Terraform or Terraform Enterprise hostname, e.g. app.terraform.io"
+            },
+            Json {
+                name: "tfe_token",
+                description: "API token with access to the organization",
+                sensitive: true
+            },
+            Json {
+                name: "tfe_organization",
+                description: "Organization name, used where a resource did not record it"
+            }
+        ],
+        supportedResourceTypeIds: [
+            "workspace",
+            "project",
+            "variable",
+            "variable-set",
+            "varset-variable",
+            "agent-pool",
+            "team",
+            "run-task"
+        ]
+    }
+}

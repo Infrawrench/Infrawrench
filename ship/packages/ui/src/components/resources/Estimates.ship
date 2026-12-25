@@ -1,0 +1,55 @@
+import { jsonField, jsonSubArray } from "std/json"
+
+export func Estimates(data: string) {
+    var popup = ""
+    price := jsonField(data,"price")
+    emissions := jsonField(data,"emissions")
+    items := jsonSubArray(price,"items")
+    partial := jsonField(price,"partial") == "true"
+    return (
+        <div class="relative flex flex-wrap gap-2 min-w-0" onClickOutside={() => { popup = "" }}>
+            {emissions != "" ? (
+                <button ariaLabel="Estimated carbon" ariaExpanded={popup == "carbon"} ariaControls="emissions" class="flex flex-col items-end px-3 py-1.5 rounded-lg border border-border bg-surface-overlay/50 hover:bg-surface-overlay"
+                    onKeyDown={(key: string) => { if key == "escape" { popup = "" } }}
+                    onClick={() => { popup = popup == "carbon" ? "" : "carbon" }}>
+                    <span class="text-[10px] tracking-wide text-on-surface-faint">ESTIMATED CARBON</span>
+                    <span class="text-sm font-semibold text-on-surface-secondary">{jsonField(emissions,"label")}</span>
+                </button>
+            ) : null}
+            {price != "" ? (
+                <button ariaLabel="Estimated cost" ariaExpanded={popup == "cost"} ariaControls="price" disabled={items.length == 0}
+                    class="flex flex-col items-end px-3 py-1.5 rounded-lg border border-success/30 bg-success/10 hover:bg-success/20"
+                    onKeyDown={(key: string) => { if key == "escape" { popup = "" } }}
+                    onClick={() => { popup = popup == "cost" ? "" : "cost" }}>
+                    <span class="text-[10px] tracking-wide text-success">ESTIMATED COST</span>
+                    <span class="text-sm font-semibold text-success">{(partial ? "at least " : "") + jsonField(price,"label")}</span>
+                </button>
+            ) : null}
+            {popup == "cost" && items.length > 0 ? (
+                <div id="price" class="absolute right-0 top-13 z-20 w-80 flex flex-col gap-2 rounded-lg border border-border-strong bg-surface-raised p-3 text-xs shadow-2xl">
+                    {items.map((item) => (
+                        <div class="flex gap-4 items-start">
+                            <div class="flex-1 min-w-0 flex flex-col">
+                                <span class="text-on-surface-secondary truncate">{jsonField(item,"label")}</span>
+                                {jsonField(item,"detail") != "" ? (<span class="text-on-surface-faint whitespace-normal">{jsonField(item,"detail")}</span>) : null}
+                            </div>
+                            <span>{jsonField(item,"price")}</span>
+                        </div>
+                    ))}
+                    <div class="flex justify-between gap-4 border-t border-border pt-2 font-medium">
+                        <span class="text-on-surface-secondary">{partial ? "At least" : "Total"}</span>
+                        <span>{jsonField(price,"label")}</span>
+                    </div>
+                    {jsonSubArray(price,"notes").map((note) => (<span class="text-on-surface-faint whitespace-normal">{jsonField("{\"text\":" + note + "}","text")}</span>))}
+                </div>
+            ) : popup == "carbon" && emissions != "" ? (
+                <div id="emissions" class="absolute right-0 top-13 z-20 w-80 flex flex-col gap-1 rounded-lg border border-border-strong bg-surface-raised p-3 text-xs shadow-2xl text-on-surface-tertiary">
+                    <span class="text-on-surface">{jsonField(emissions,"resource")}</span>
+                    <span class="whitespace-normal">{jsonField(emissions,"factors")}</span>
+                    {jsonField(emissions,"aggregate") == "true" ? (<span>Nodes are counted on their own, not here.</span>) : null}
+                    <span class="text-on-surface-faint">Processors only. Not measured.</span>
+                </div>
+            ) : null}
+        </div>
+    )
+}

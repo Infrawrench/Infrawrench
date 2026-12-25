@@ -1,0 +1,20 @@
+import { map } from "std/collections"
+import { openExternalUrl } from "std/app"
+import { incidentSummary, moreIncidents, relevantIncidents } from "./incidents"
+
+export func IncidentBanner(incidents: Json[], dismissed: string[], dismiss: (ids: string[]) => void) {
+    shown := relevantIncidents(incidents, dismissed)
+    if shown.length == 0 { return <div class="hidden" /> }
+    top := shown[0]
+    return (
+        <div role="status" class={"shrink-0 flex items-center gap-2 px-4 py-1.5 text-sm border-b " + (top.text("impact") == "critical" ? "bg-red-500/15 text-danger border-red-500/30" : "bg-amber-500/15 text-warning border-amber-500/30")}>
+            <span ariaHidden>⚠</span>
+            <div class="min-w-0 flex-1 flex flex-wrap">
+                <span class="font-medium">{incidentSummary(top)}</span>
+                <span class="whitespace-normal">{": " + top.text("title") + moreIncidents(shown.length - 1)}</span>
+            </div>
+            {top.text("url") != "" ? <button class="shrink-0 underline" onClick={() => { _opened := openExternalUrl(top.text("url")) }}>Provider status</button> : null}
+            <button ariaLabel="Dismiss provider incident banner" class="shrink-0 p-1 rounded hover:bg-surface-overlay" onClick={() => { dismiss(map(shown, (one: Json) => one.text("id"))) }}><icon name="close" class="size-3.5" /></button>
+        </div>
+    )
+}

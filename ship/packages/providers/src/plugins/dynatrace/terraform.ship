@@ -1,0 +1,136 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    fieldString, fieldNumber, tfStr, tfNum, tfBool, tfRef, tfList, tfMap, tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+export func mapDynatraceTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if rtId == "alerting-profile" {
+        fName := fieldString(fields, "name")
+        name := fName != "" ? fName : resource.text("displayName")
+        if name == "" { return jsonValue(null) }
+        rulesRaw := fieldString(fields, "rulesJson")
+        parsedRules := rulesRaw != "" ? readJson(rulesRaw) : readJson("[]")
+        rules := parsedRules.kind() == "array" ? parsedRules.list() : []
+
+        var attributes = Json { name: tfStr(name) }
+        zone := fieldString(fields, "managementZone")
+        if zone != "" { attributes = attributes.set("management_zone", tfStr(zone)) }
+
+        if rules.length > 0 {
+            var ruleMaps: Json[] = []
+            for r in rules {
+                sev := r.text("severityLevel") != "" ? r.text("severityLevel") : "AVAILABILITY"
+                delay := r.get("delayInMinutes").kind() == "number" ? r.num("delayInMinutes") : 0
+                incMode := r.text("tagFilterIncludeMode") != "" ? r.text("tagFilterIncludeMode") : "NONE"
+                var tagItems: Json[] = []
+                for t in r.rows("tagFilter") {
+                    tagItems.push(tfStr(t.asText()))
+                }
+                ruleMaps.push(tfMap(Json {
+                    severity_level: tfStr(sev),
+                    delay_in_minutes: tfNum(delay),
+                    include_mode: tfStr(incMode),
+                    tags: tfList(tagItems)
+                }))
+            }
+            dynBlock := tfBlock(Json {
+                for_each: tfList(ruleMaps),
+                content: tfBlock(Json {
+                    severity_level: tfRef("rule.value.severity_level"),
+                    delay_in_minutes: tfRef("rule.value.delay_in_minutes"),
+                    include_mode: tfRef("rule.value.include_mode"),
+                    tags: tfRef("rule.value.tags")
+                })
+            })
+            attributes = attributes.set("rules", tfBlock(Json { "dynamic \"rule\"": dynBlock }))
+        }
+
+        efCount := fieldNumber(fields, "eventFilterCount")
+        var comments: string[] = []
+        if efCount.kind() == "number" && efCount.asNum() > 0 {
+            comments.push("This profile has event filters, which are not exported. Add them before applying.")
+        }
+
+        return Json {
+            resource: Json {
+                "type": "dynatrace_alerting",
+                name,
+                attributes,
+                importId: resource.text("externalId"),
+                comments
+            }
+        }
+    }
+
+    if rtId == "slo" {
+        fName := fieldString(fields, "name")
+        name := fName != "" ? fName : resource.text("displayName")
+        expression := fieldString(fields, "metricExpression")
+        target := fieldNumber(fields, "target")
+        warning := fieldNumber(fields, "warning")
+        if name == "" || expression == "" || target.kind() != "number" || warning.kind() != "number" {
+            return jsonValue(null)
+        }
+        enabledVal := fields.get("enabled")
+        isEnabled := !(enabledVal.kind() == "boolean" && !enabledVal.asBool())
+        evalType := fieldString(fields, "evaluationType") != "" ? fieldString(fields, "evaluationType") : "AGGREGATE"
+        timeframe := fieldString(fields, "timeframe") != "" ? fieldString(fields, "timeframe") : "-1w"
+        var attributes = Json {
+            name: tfStr(name),
+            enabled: tfBool(isEnabled),
+            evaluation_type: tfStr(evalType),
+            evaluation_window: tfStr(timeframe),
+            filter: tfStr(fieldString(fields, "filter")),
+            metric_expression: tfStr(expression),
+            target_success: tfNum(target.asNum()),
+            target_warning: tfNum(warning.asNum()),
+            error_budget_burn_rate: tfBlock(Json {
+                burn_rate_visualization_enabled: tfBool(false)
+            })
+        }
+        description := fieldString(fields, "description")
+        if description != "" { attributes = attributes.set("custom_description", tfStr(description)) }
+        metricName := fieldString(fields, "metricName")
+        if metricName != "" { attributes = attributes.set("metric_name", tfStr(metricName)) }
+
+        return Json {
+            resource: Json {
+                "type": "dynatrace_slo_v2",
+                name,
+                attributes,
+                importId: resource.text("externalId")
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func dynatraceTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "dynatrace",
+            source: "dynatrace-oss/dynatrace",
+            version: "~> 1.0"
+        },
+        providerConfig: Json {
+            dt_env_url: tfRef("var.dynatrace_env_url"),
+            dt_api_token: tfRef("var.dynatrace_api_token")
+        },
+        variables: [
+            Json {
+                name: "dynatrace_env_url",
+                description: "Dynatrace environment URL"
+            },
+            Json {
+                name: "dynatrace_api_token",
+                description: "Dynatrace access token with settings.read/write and slo.read/write",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: ["alerting-profile", "slo"]
+    }
+}

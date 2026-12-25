@@ -1,0 +1,181 @@
+import { jsonField, jsonSet, jsonQuote, jsonStrings, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { InteractivePlot } from "../dashboard/GraphPlot"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+import { costReportsModel, costsPath, reportLinkStyle } from "./model"
+
+func projection(org: string, token: string, id: string, horizon: string, level: string) string {
+    path := costsPath(id)
+    forecasts := orgRequest(org,token,"GET",path + "/forecasts","")
+    if jsonField(forecasts,"error") != "" { return forecasts }
+    endpoint := path + "/forecasted-costs"
+    var result = orgRequest(org,token,"POST",endpoint,"{\"all\":true,\"confidenceLevel\":" + level + "}")
+    if jsonField(result,"error") != "" { return result }
+    day := jsonField(result,"lastObservedDay")
+    if horizon != "90" && day != "" && day != "null" {
+        next := costReportsModel("horizon","{\"horizon\":" + horizon + ",\"confidenceLevel\":" + level + ",\"day\":" + jsonQuote(day) + "}")
+        if jsonField(next,"error") != "" { return next }
+        result = orgRequest(org,token,"POST",endpoint,jsonField(next,"request"))
+        if jsonField(result,"error") != "" { return result }
+    }
+    return jsonSet(forecasts,"result",result)
+}
+
+export func changeForecast(org: string, token: string, id: string, target: string, draft: string, action: string) string {
+    path := costsPath(id) + "/forecasts" + (target == "" ? "" : "/" + encodeUrlComponent(target))
+    if action == "delete" { return orgRequest(org,token,"DELETE",path,"") }
+    plan := costReportsModel("forecast-save","{\"input\":" + draft + ",\"toggle\":" + (action == "toggle" ? "true" : "false") + "}")
+    if jsonField(plan,"error") != "" { return plan }
+    return orgRequest(org,token,target == "" ? "POST" : "PUT",path,jsonField(plan,"body"))
+}
+
+func ForecastTable(view: string, busy: bool, choose: (what: string, value: string) => void) {
+    editable := jsonField(view,"empty") != "true"
+    numberClass := editable ? "w-28 text-xs text-on-surface-secondary text-right pr-2" : "flex-1 text-xs text-on-surface-secondary text-right pr-2"
+    link := reportLinkStyle()
+    return (
+        <div class="flex flex-col shrink-0">
+            <div class="flex items-center py-1">
+                <span class="flex-1 text-xs font-medium text-on-surface-faint pr-2">Forecast</span>
+                <span class={numberClass + " font-medium text-on-surface-faint"}>Expected</span>
+                <span class={numberClass + " font-medium text-on-surface-faint"}>{jsonField(view,"level") + "% range"}</span>
+                <span class={numberClass + " font-medium text-on-surface-faint"}>vs automatic</span>
+                {editable ? (<div class="w-48" />) : null}
+            </div>
+            {jsonSubArray(view,"rows").map((item) => (
+                <div class="flex items-start border-t border-border py-1.5">
+                    <div class="flex flex-col flex-1 pr-2 min-w-0">
+                        <div class="flex items-center gap-2">
+                            <button class="flex items-center gap-1.5 min-w-0" ariaPressed={jsonField(item,"selected") == "true"} onClick={() => { choose("select",jsonField(item,"key")) }}>
+                                <div class="size-2 rounded-full shrink-0" backgroundColor={jsonField(item,"color")} />
+                                <span class={jsonField(item,"selected") == "true" ? "text-xs font-semibold text-on-surface truncate" : "text-xs text-on-surface-secondary hover:text-on-surface truncate"}>{jsonField(item,"name")}</span>
+                            </button>
+                            {jsonField(item,"default") == "true" ? (<span class="text-[11px] text-on-surface-faint">Default</span>) : null}
+                        </div>
+                        {jsonField(item,"driver") != "" ? (<span class="text-[11px] text-on-surface-faint whitespace-normal">{jsonField(item,"driver")}</span>) : null}
+                        {jsonField(item,"scenarios") != "" ? (<span class="text-[11px] text-on-surface-faint whitespace-normal">{jsonField(item,"scenarios")}</span>) : null}
+                        {jsonStrings(jsonField(item,"warnings")).map((warning) => (<span class="text-[11px] text-warning whitespace-normal">{warning}</span>))}
+                    </div>
+                    <span class={numberClass + " text-on-surface"}>{jsonField(item,"expected")}</span>
+                    <span class={numberClass}>{jsonField(item,"range")}</span>
+                    <span class={numberClass}>{jsonField(item,"delta")}</span>
+                    {editable ? (
+                        <div class="flex w-48 justify-end gap-2 shrink-0">
+                            {jsonField(item,"stored") != "" ? (
+                                <div class="flex gap-2">
+                                    <button class={link} disabled={busy} onClick={() => { choose("toggle",jsonField(item,"stored")) }}>{jsonField(item,"default") == "true" ? "Unset default" : "Make default"}</button>
+                                    <button class={link} disabled={busy} onClick={() => { choose("forecast",jsonField(item,"stored")) }}>Edit</button>
+                                    <button class={link + " hover:text-danger"} disabled={busy} onClick={() => { choose("delete-forecast",jsonField(item,"stored")) }}>Delete</button>
+                                </div>
+                            ) : null}
+                        </div>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func ReportForecasts(org: string, token: string, scope: string, row: string, act: (action: string, item: string) => void) {
+    var owner = ""
+    var loaded = ""
+    var source = ""
+    var selected = ""
+    var view = ""
+    var rendered = ""
+    var horizon = "90"
+    var level = "80"
+    var revision = 0
+    var busy = false
+    var issue = ""
+    id := jsonField(row,"id")
+    page := org + "/" + id
+    if owner != page {
+        owner = page
+        view = ""
+        horizon = "90"
+        level = "80"
+        selected = ""
+        busy = false
+    }
+    key := scope + "/" + revision + "/" + horizon + "/" + level
+    if loaded != key {
+        ticket := key
+        days := horizon
+        confidence := level
+        loaded = ticket
+        source = ""
+        issue = ""
+        spawn (() => {
+            response := projection(org,token,id,days,confidence)
+            if loaded != ticket { return }
+            issue = jsonField(response,"error")
+            if issue == "" { source = response }
+        })()
+    }
+    drawing := source + "/" + selected
+    if source != "" && rendered != drawing {
+        version := drawing
+        rendered = version
+        params := setText(source,"selected",selected)
+        spawn (() => {
+            next := costReportsModel("comparison",params)
+            if rendered != version || drawing != version { return }
+            issue = jsonField(next,"error")
+            if issue == "" { view = next }
+        })()
+    }
+    field := "rounded-lg border border-border bg-surface-sunken px-2 py-1 text-xs text-on-surface"
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <div class="flex flex-wrap items-center gap-2">
+                <span role="heading" class="flex-1 text-xs font-semibold tracking-wide text-on-surface-faint">FORECASTS</span>
+                <label class="flex items-center gap-1 text-xs text-on-surface-faint">Horizon
+                    <select id="forecast-horizon" ariaLabel="Horizon" value={horizon} class={field + " w-[90px]"} onChange={(v: string) => { horizon = v }}>
+                        <option value="30">30 days</option><option value="90">90 days</option><option value="180">180 days</option><option value="365">365 days</option>
+                    </select>
+                </label>
+                <label class="flex items-center gap-1 text-xs text-on-surface-faint">Range
+                    <select id="forecast-level" ariaLabel="Range" value={level} class={field + " w-[108px]"} onChange={(v: string) => { level = v }}>
+                        <option value="80">80% interval</option><option value="90">90% interval</option><option value="95">95% interval</option>
+                    </select>
+                </label>
+                <button class={reportLinkStyle()} onClick={() => { act("forecast",row) }}>New forecast</button>
+            </div>
+            {issue != "" ? (
+                <div class="flex gap-3 items-center">
+                    <span role="alert" class="text-xs text-danger whitespace-normal">{issue}</span>
+                    <button class={reportLinkStyle()} onClick={() => { revision = revision + 1 }}>Retry</button>
+                </div>
+            ) : view == "" ? (<span role="status" class="text-xs text-on-surface-faint">Loading forecasts…</span>) : null}
+            {view != "" ? (
+                <div class="flex flex-col gap-2">
+                    <span class="text-[11px] text-on-surface-faint whitespace-normal">{jsonField(view,"summary")}</span>
+                    {jsonField(view,"plot") != "" ? (
+                        <div class="h-64 flex flex-col shrink-0">
+                            <InteractivePlot result={jsonField(view,"plot")} title="Forecasts" action={(kind: string, index: number) => {}} />
+                        </div>
+                    ) : null}
+                    <ForecastTable view={view} busy={busy} choose={(what: string, value: string) => {
+                        if what == "select" { selected = value; return }
+                        if what == "toggle" {
+                            if busy { return }
+                            busy = true
+                            spawn (() => {
+                                result := changeForecast(org,token,id,jsonField(value,"id"),value,"toggle")
+                                if owner != page { return }
+                                busy = false
+                                issue = jsonField(result,"error")
+                                if issue == "" { selected = ""; revision = revision + 1 }
+                            })()
+                        } else { act(what,jsonSet(row,"forecast",value)) }
+                    }} />
+                    {jsonField(view,"empty") == "true" ? (
+                        <span class="text-[11px] text-on-surface-faint whitespace-normal">{"Only the automatic forecast so far. Add a named forecast to compare a plan against it: stack scenario models, or drive it from a business metric's planned values."}</span>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}

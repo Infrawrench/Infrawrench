@@ -1,0 +1,206 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { jsonValue, readJson } from "std/json"
+import { substring, toLower, trim } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func epochIso() string {
+    return "1970-01-01T00:00:00.000Z"
+}
+
+func statusPageUrl() string {
+    return "https://neonstatus.com"
+}
+
+// "AWS us-east-1" -> "aws-us-east-1"; "Azure eastus2" -> "azure-eastus2".
+func containerToRegion(name: string) string {
+    matches := findMatches("^(AWS|Azure)\\s+([a-z0-9-]+)$", "i", name).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    if parts.length < 3 { return "" }
+    cloud := parts[1].asText()
+    region := parts[2].asText()
+    if cloud == "" || region == "" { return "" }
+    return toLower(cloud) + "-" + toLower(region)
+}
+
+func impactFromStatusCode(code: number) string {
+    if code >= 500 { return "critical" }
+    if code >= 400 { return "major" }
+    if code >= 300 { return "minor" }
+    return "maintenance"
+}
+
+// Parse a timestamp candidate to ISO, or "" when missing/invalid.
+export func toIsoTimestamp(value: string) string {
+    if value == "" { return "" }
+    ms := isoMillis(value)
+    if !finite(ms) { return "" }
+    return isoFromMillis(ms)
+}
+
+// First valid ISO among candidates, else epoch.
+export func firstValidIso(candidates: string[]) string {
+    for c in candidates {
+        iso := toIsoTimestamp(c)
+        if iso != "" { return iso }
+    }
+    return epochIso()
+}
+
+// Newest message with a parseable datetime; null when none are valid.
+export func pickLatestMessage(messages: Json[]) Json {
+    var best = jsonValue(null)
+    var bestMs = 0
+    var hasBest = false
+    for m in messages {
+        if m.kind() != "object" { continue }
+        dt := m.text("datetime")
+        if dt == "" { continue }
+        mMs := isoMillis(dt)
+        if !finite(mMs) { continue }
+        if !hasBest || mMs >= bestMs {
+            best = m
+            bestMs = mMs
+            hasBest = true
+        }
+    }
+    return best
+}
+
+export func parseStatusFeedResult(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() != "object" {
+        return Json { ok: false, error: "Neon status feed: invalid JSON response" }
+    }
+    result := parsed.get("result")
+    if result.kind() != "object" || result.get("status").kind() != "array" {
+        return Json { ok: false, error: "Neon status feed: missing result.status containers" }
+    }
+
+    var out: Json[] = []
+
+    // Explicit incidents, parsed defensively.
+    for raw in result.rows("incidents") {
+        if raw.kind() != "object" { continue }
+        var extId = raw.text("id")
+        if extId == "" { extId = raw.text("_id") }
+        if extId == "" { extId = raw.text("name") }
+        if extId == "" { continue }
+
+        var affected: string[] = []
+        for c in raw.rows("containers_affected") {
+            if c.kind() == "object" && c.get("name").kind() == "string" && c.text("name") != "" {
+                affected.push(c.text("name"))
+            }
+        }
+        for c in raw.rows("components_affected") {
+            if c.kind() == "object" && c.get("name").kind() == "string" && c.text("name") != "" {
+                affected.push(c.text("name"))
+            }
+        }
+
+        var regions: string[] = []
+        var services: string[] = []
+        for name in affected {
+            reg := containerToRegion(name)
+            if reg != "" {
+                regions.push(reg)
+            } else {
+                services.push(name)
+            }
+        }
+
+        latest := pickLatestMessage(raw.rows("messages"))
+        lastUpdateAt := latest.kind() == "object" ? toIsoTimestamp(latest.text("datetime")) : ""
+        rawName := raw.text("name")
+        title := rawName != "" ? substring(stripStatusHtml(rawName), 0, 300) : "Neon incident"
+
+        var item = Json {
+            externalId: extId,
+            title,
+            state: "identified",
+            impact: "major",
+            url: statusPageUrl(),
+            startedAt: firstValidIso([raw.text("datetime_open"), raw.text("datetime_opened")]),
+            regions,
+            services
+        }
+        if latest.kind() == "object" && latest.text("details") != "" {
+            item = item.set("lastUpdateText", jsonValue(substring(stripStatusHtml(latest.text("details")), 0, 500)))
+        }
+        if lastUpdateAt != "" {
+            item = item.set("lastUpdateAt", jsonValue(lastUpdateAt))
+        }
+        if affected.length == 0 {
+            item = item.set("providerWide", jsonValue(true))
+        }
+        out.push(item)
+    }
+
+    // Synthesized incidents from degraded containers, deduped against explicit incidents.
+    var hasProviderWide = false
+    var coveredRegions: string[] = []
+    var coveredNames: string[] = []
+    for inc in out {
+        if inc.flag("providerWide") { hasProviderWide = true }
+        for r in inc.rows("regions") {
+            rv := r.asText()
+            if rv != "" && !includes(coveredRegions, rv) { coveredRegions.push(rv) }
+        }
+        for s in inc.rows("services") {
+            sv := toLower(s.asText())
+            if sv != "" && !includes(coveredNames, sv) { coveredNames.push(sv) }
+        }
+    }
+
+    if !hasProviderWide {
+        for group in result.rows("status") {
+            if group.kind() != "object" { continue }
+            groupName := group.text("name")
+            for child in group.rows("containers") {
+                if child.kind() != "object" { continue }
+                code := child.get("status_code").kind() == "number" ? child.num("status_code") : 100
+                name := trim(child.text("name"))
+                if name == "" || code < 300 { continue }
+                region := containerToRegion(name)
+                if region != "" && includes(coveredRegions, region) { continue }
+                if includes(coveredNames, toLower(name)) { continue }
+
+                var childId = child.text("id")
+                if childId == "" { childId = child.text("_id") }
+                if childId == "" { childId = name }
+
+                titleGroup := groupName != "" ? groupName : "Neon"
+                childStatus := child.text("status") != "" ? child.text("status") : "degraded"
+                svcName := groupName != "" ? groupName : name
+
+                var syn = Json {
+                    externalId: "container:" + childId,
+                    title: titleGroup + " " + childStatus + ": " + name,
+                    state: "investigating",
+                    impact: impactFromStatusCode(code),
+                    url: statusPageUrl(),
+                    startedAt: firstValidIso([child.text("updated")]),
+                    regions: region != "" ? [region] : [],
+                    services: [svcName]
+                }
+                if region == "" {
+                    syn = syn.set("providerWide", jsonValue(true))
+                }
+                out.push(syn)
+            }
+        }
+    }
+
+    return Json { ok: true, items: out }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    res := parseStatusFeedResult(body)
+    if !res.flag("ok") { return feedRows(res) }
+    return res.rows("items")
+}

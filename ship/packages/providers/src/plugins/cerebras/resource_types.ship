@@ -1,0 +1,151 @@
+import { f, o, rt } from "@infrawrench/ship-plugin-base"
+
+export func cerebrasModelType() Json {
+    return rt(Json {
+        name: "Model",
+        id: "cerebras-model",
+        description: "A model served by Cerebras Inference, with price per million tokens, context and capabilities",
+        fields: [
+            f("modelId", "Model ID", Json {}),
+            f("name", "Name", Json { required: false }),
+            f("ownedBy", "Owned By", Json { required: false }),
+            f("description", "Description", Json { required: false }),
+            f("huggingFaceId", "Hugging Face ID", Json { required: false }),
+            f("inputPricePerMillion", "Input (USD / 1M tokens)", Json { kind: "number", required: false }),
+            f("outputPricePerMillion", "Output (USD / 1M tokens)", Json { kind: "number", required: false }),
+            f("contextLength", "Context Length", Json { kind: "number", required: false }),
+            f("maxCompletionTokens", "Max Completion Tokens", Json { kind: "number", required: false }),
+            f("capabilities", "Capabilities", Json { required: false }),
+            f("quantization", "Quantization", Json { required: false }),
+            f("preview", "Preview", Json { kind: "boolean", required: false }),
+            f("deprecated", "Deprecated", Json { kind: "boolean", required: false }),
+            f("created", "Created", Json { showcase: true, required: false })
+        ],
+        outputs: [
+            o("modelId", "Model ID", Json {}),
+            o("baseUrl", "OpenAI-Compatible Base URL", Json {})
+        ],
+        iconKey: "cpu"
+    })
+}
+
+export func cerebrasBatchType() Json {
+    return rt(Json {
+        name: "Batch",
+        id: "cerebras-batch",
+        apiDocsUrl: "https://inference-docs.cerebras.ai/api-reference/batch/create-batch",
+        plural: "Batches",
+        description: "An asynchronous batch of chat completions processed within 24 hours (Private Preview)",
+        fields: [
+            f("batchId", "Batch ID", Json {}),
+            f("status", "Status", Json { showcase: true, required: false }),
+            f("endpoint", "Endpoint", Json { required: false }),
+            f("completionWindow", "Completion Window", Json { required: false }),
+            f("inputFileId", "Input File", Json { required: false }),
+            f("outputFileId", "Output File", Json { required: false }),
+            f("errorFileId", "Error File", Json { required: false }),
+            f("totalRequests", "Total Requests", Json { kind: "number", required: false }),
+            f("completedRequests", "Completed Requests", Json { kind: "number", required: false }),
+            f("failedRequests", "Failed Requests", Json { kind: "number", required: false }),
+            f("errors", "Errors", Json { required: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false }),
+            f("completedAt", "Completed", Json { required: false })
+        ],
+        outputs: [
+            o("batchId", "Batch ID", Json {}),
+            o("outputFileId", "Output File ID", Json {})
+        ],
+        dependsOn: [
+            Json { fieldKey: "inputFileId", targetTypeId: "cerebras-file", label: "reads" },
+            Json { fieldKey: "outputFileId", targetTypeId: "cerebras-file", label: "writes" },
+            Json { fieldKey: "errorFileId", targetTypeId: "cerebras-file", label: "errors to" }
+        ],
+        supportsCreate: true,
+        iconKey: "layers"
+    })
+}
+
+export func cerebrasFileType() Json {
+    return rt(Json {
+        name: "File",
+        id: "cerebras-file",
+        description: "A file uploaded for batch processing; files expire automatically (Private Preview)",
+        fields: [
+            f("fileId", "File ID", Json {}),
+            f("filename", "Filename", Json { required: false }),
+            f("purpose", "Purpose", Json { required: false }),
+            f("bytes", "Size (bytes)", Json { showcase: true, kind: "number", required: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false }),
+            f("expiresAt", "Expires", Json { showcase: true, required: false })
+        ],
+        outputs: [
+            o("fileId", "File ID", Json {})
+        ],
+        supportsDelete: true,
+        iconKey: "file"
+    })
+}
+
+export func cerebrasEndpointType() Json {
+    return rt(Json {
+        name: "Dedicated Endpoint",
+        id: "cerebras-endpoint",
+        description: "A stable Dedicated Inference target on capacity reserved for your organization, serving a deployed model version",
+        fields: [
+            f("endpointId", "Endpoint ID", Json {}),
+            f("modelArchitecture", "Architecture", Json { required: false }),
+            f("deployedModel", "Deployed Version", Json { required: false }),
+            f("deployedAlias", "Version Alias", Json { required: false }),
+            f("deployedVersionKey", "Version Key", Json { required: false }),
+            f("deploymentState", "Deployment State", Json { required: false }),
+            f("orgName", "Organization", Json { required: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false }),
+            f("updatedAt", "Updated", Json { showcase: true, required: false })
+        ],
+        outputs: [
+            o("endpointId", "Endpoint ID", Json { description: "Pass as `model` on chat completions." }),
+            o("baseUrl", "OpenAI-Compatible Base URL", Json {})
+        ],
+        dependsOn: [
+            Json { fieldKey: "deployedVersionKey", targetTypeId: "cerebras-model-version", label: "serves" }
+        ],
+        supportsMetrics: true,
+        iconKey: "deployment"
+    })
+}
+
+export func cerebrasModelVersionType() Json {
+    return rt(Json {
+        name: "Model Version",
+        id: "cerebras-model-version",
+        description: "An immutable snapshot of custom weights for a Dedicated Inference architecture (Private Preview)",
+        fields: [
+            f("modelArchitecture", "Architecture", Json { editable: false }),
+            f("versionId", "Version", Json { editable: false }),
+            f("aliases", "Aliases", Json {
+                required: false,
+                description: "Comma-separated, e.g. production, v1-stable."
+            }),
+            f("weightUri", "Weights (S3)", Json { required: false, editable: false }),
+            f("syncStatus", "Sync Status", Json { required: false, editable: false }),
+            f("resourceName", "Resource Name", Json { required: false, editable: false })
+        ],
+        outputs: [
+            o("resourceName", "Resource Name", Json {})
+        ],
+        supportsCreate: true,
+        supportsUpdate: true,
+        supportsDelete: true,
+        iconKey: "package"
+    })
+}
+
+export func cerebrasResourceTypes() Json[] {
+    return [
+        cerebrasModelType(),
+        cerebrasEndpointType(),
+        cerebrasModelVersionType(),
+        cerebrasBatchType(),
+        cerebrasFileType()
+    ]
+}

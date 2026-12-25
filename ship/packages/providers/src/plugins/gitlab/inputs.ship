@@ -1,0 +1,160 @@
+import { jsonValue } from "std/json"
+import {
+    trim, toLower, split, join, startsWith, endsWith, indexOf, substring, len, replace, words
+} from "std/str"
+import { floor, finite, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { isoMillis } from "std/time"
+import { includes, dict } from "std/collections"
+import { hookEventNames, isGroupOnlyHookEvent } from "./mappers"
+
+export func truthy(v: string) bool {
+    s := toLower(trim(v))
+    return s == "true" || s == "1" || s == "yes" || s == "on"
+}
+
+export func commaList(raw: string) string[] {
+    normalized := replace(replace(raw, "\r\n", "\n"), "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func parseVariableLines(raw: string) Json {
+    var out: Json[] = []
+    normalized := replace(raw, "\r\n", "\n")
+    for line in split(normalized, "\n") {
+        trimmed := trim(line)
+        if trimmed == "" || startsWith(trimmed, "#") { continue }
+        eq := indexOf(trimmed, "=")
+        if eq <= 0 {
+            return Json {
+                ok: false,
+                error: "GitLab plugin: pipeline variables are KEY=value, one per line (got \"" + trimmed + "\")"
+            }
+        }
+        key := trim(substring(trimmed, 0, eq))
+        if !testPattern("^[A-Za-z0-9_]+$", "", key) {
+            return Json {
+                ok: false,
+                error: "GitLab plugin: \"" + key + "\" is not a valid variable name (letters, digits and _ only)"
+            }
+        }
+        val := substring(trimmed, eq + 1, len(trimmed))
+        out.push(Json { key, value: val, variable_type: "env_var" })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func validateVariableKey(key: string) Json {
+    k := trim(key)
+    if !testPattern("^[A-Za-z0-9_]{1,255}$", "", k) {
+        return Json {
+            ok: false,
+            error: "GitLab plugin: a variable key may only contain letters, digits and underscores (at most 255)"
+        }
+    }
+    return Json { ok: true, key: k }
+}
+
+func normalizeEventName(raw: string) string {
+    var s = toLower(trim(raw))
+    if endsWith(s, "_events") {
+        s = substring(s, 0, len(s) - 7)
+    }
+    // Collapse whitespace and hyphens to underscores.
+    var out = ""
+    var prevSep = false
+    n := len(s)
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        isSep := ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "-"
+        if isSep {
+            if !prevSep {
+                out = out + "_"
+                prevSep = true
+            }
+        } else {
+            out = out + ch
+            prevSep = false
+        }
+        i = i + 1
+    }
+    return out
+}
+
+export func hookEventFlags(raw: string, kind: string) Json {
+    wanted := dict<bool>()
+    var wantedList: string[] = []
+    for item in commaList(raw) {
+        norm := normalizeEventName(item)
+        if norm != "" && !wanted.has(norm) {
+            wanted.put(norm, true)
+            wantedList.push(norm)
+        }
+    }
+    var allowed: string[] = []
+    for e in hookEventNames() {
+        if kind == "group" || !isGroupOnlyHookEvent(e) {
+            allowed.push(e)
+        }
+    }
+    for w in wantedList {
+        if !includes(allowed, w) {
+            return Json {
+                ok: false,
+                error: "GitLab plugin: \"" + w + "\" is not a " + kind + " webhook event. Use: " + join(allowed, ", ")
+            }
+        }
+    }
+    var out = Json {}
+    for e in allowed {
+        out = out.set(e + "_events", jsonValue(wanted.has(e)))
+    }
+    return Json { ok: true, flags: out }
+}
+
+export func optionalDate(raw: string, label: string) Json {
+    v := trim(raw)
+    if v == "" {
+        return Json { ok: true, value: "" }
+    }
+    ms := isoMillis(v)
+    if !finite(ms) {
+        return Json {
+            ok: false,
+            error: "GitLab plugin: \"" + label + "\" must be a date like 2027-03-31"
+        }
+    }
+    return Json { ok: true, value: v }
+}
+
+export func validateCron(raw: string) Json {
+    v := trim(raw)
+    if words(v).length != 5 {
+        return Json {
+            ok: false,
+            error: "GitLab plugin: the cron schedule needs five fields, e.g. \"0 3 * * 1-5\""
+        }
+    }
+    return Json { ok: true, value: v }
+}
+
+export func optionalInt(raw: string, label: string, minVal: number) Json {
+    v := trim(raw)
+    if v == "" {
+        return Json { ok: true, hasValue: false, value: 0 }
+    }
+    n := parseNumber(v)
+    if !finite(n) || floor(n) != n || n < minVal {
+        return Json {
+            ok: false,
+            error: "GitLab plugin: \"" + label + "\" must be a whole number of at least " + minVal
+        }
+    }
+    return Json { ok: true, hasValue: true, value: n }
+}

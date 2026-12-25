@@ -1,0 +1,53 @@
+import { jsonValue } from "std/json"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis } from "./auth"
+import { findRows } from "./found"
+import { Stripe, stripe, stripeId, stripePrice } from "./stripe"
+
+// The plan's checkout: opening it, and what a finished one writes. For the
+// billing page, and for a workspace bought from the Git forge.
+
+const TRIAL_DAYS = 30
+
+// Opens Stripe's page for the plan. `fields` are added to the usual ones.
+export func openProCheckout(services: ApiServices, customer: string, orgId: string, trial: bool, successUrl: string, cancelUrl: string, fields: string[][], onceKey: string) Stripe {
+    price := stripePrice("")
+    if price == "" { return Stripe { done: false, value: Json {}, status: 0, message: "STRIPE_PRICE_ID environment variable is required", code: "" } }
+    var asked = [
+        ["customer", customer], ["mode", "subscription"], ["line_items[0][price]", price], ["line_items[0][quantity]", "1"],
+        ["line_items[0][adjustable_quantity][enabled]", "true"], ["line_items[0][adjustable_quantity][minimum]", "1"],
+        ["metadata[organizationId]", orgId], ["success_url", successUrl], ["cancel_url", cancelUrl]
+    ]
+    // Those billed by use have no quantity.
+    var at = 1
+    for name in ["CHAT", "CI_VCPU", "CI_MEMORY", "CI_STORAGE", "GIT_STORAGE"] {
+        metered := stripePrice(name)
+        if metered == "" { continue }
+        asked.push(["line_items[" + at + "][price]", metered])
+        at = at + 1
+    }
+    if trial { asked.push(["subscription_data[trial_period_days]", "" + TRIAL_DAYS]) }
+    for field in fields { asked.push(field) }
+    return stripe(services, "POST", "checkout/sessions", asked, onceKey)
+}
+
+export func timeOf(seconds: Json) Json { return seconds.kind() == "number" ? jsonValue(isoFromMillis(seconds.asNum() * 1000)) : jsonValue(null) }
+
+export func seatsIn(sub: Json) number {
+    for item in sub.get("items").rows("data") { if item.get("quantity").present() { return item.num("quantity") } }
+    return 1
+}
+
+// The subscription a finished checkout began. "" or why it was not kept.
+export func applyCheckout(services: ApiServices, session: Json) string {
+    customer := stripeId(session.get("customer"))
+    id := stripeId(session.get("subscription"))
+    if customer == "" || id == "" { return "" }
+    sub := stripe(services, "GET", "subscriptions/" + id, [], "")
+    if !sub.done { return sub.message }
+    return findRows(
+        services.db, "UPDATE subscriptions SET stripe_subscription_id = $1, status = $2, seat_count = $3, current_period_start = $4, current_period_end = $5, updated_at = $6 WHERE stripe_customer_id = $7 RETURNING id",
+        [jsonValue(id), sub.value.get("status"), jsonValue(seatsIn(sub.value)), timeOf(sub.value.get("current_period_start")), timeOf(sub.value.get("current_period_end")), jsonValue(isoFromMillis(currentMillis(services))), jsonValue(customer)]
+    ).problem
+}

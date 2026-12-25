@@ -1,0 +1,151 @@
+import { toUpper } from "std/str"
+import { field } from "./Labels"
+import { windows, granularities, reportGroups, reportMetrics } from "./reports"
+import { reportRange } from "./reportLibrary"
+
+export func reportHeading() string {
+    return "text-[11px] font-semibold tracking-wider text-on-surface-faint"
+}
+
+export func ReportTitle(title: string, network: bool, draft: Json, change: (next: Json) => void, cancel: () => void) {
+    if network {
+        return (
+            <div class="flex flex-col gap-4 shrink-0 pb-1.5">
+                <h2 class="text-lg font-semibold">{title}</h2>
+                <div class="flex flex-col gap-1">
+                    <span class="text-xs font-medium text-on-surface-secondary">Name</span>
+                    <input id="saved-report-name" autoFocus ariaLabel="Name" placeholder="e.g. Cross-zone traffic by flow pair"
+                        value={draft.text("name")} maxLength={120} class={field()} onInput={(next) => { change(draft.set("name",next)) }} />
+                </div>
+                <div class="flex flex-col gap-1">
+                    <span class="text-xs font-medium text-on-surface-secondary">Description</span>
+                    <textarea ariaLabel="Description" value={draft.text("description")} maxLength={2000} class={field()} rows={2}
+                        onInput={(next) => { change(draft.set("description",next)) }} />
+                </div>
+            </div>
+        )
+    }
+    return (
+        <div class="flex gap-3 items-start px-6 pt-5 pb-4 shrink-0">
+            <div class={"flex flex-col flex-1 min-w-0"+(draft.get("description").present() ? " pb-1.5" : "")}>
+                <h2 class={reportHeading()}>{toUpper(title)}</h2>
+                <input id="saved-report-name" autoFocus ariaLabel="Name" placeholder="Report name" maxLength={120} value={draft.text("name")}
+                    class="mt-1.5 w-full bg-transparent text-xl font-semibold text-on-surface" onInput={(value) => { change(draft.set("name",value)) }} />
+                {draft.get("description").present() ? (
+                    <textarea ariaLabel="Description" placeholder="Description" rows={1} maxLength={2000} value={draft.text("description")}
+                        class="mt-1 w-full bg-transparent text-sm text-on-surface-secondary" onInput={(value) => { change(draft.set("description",value)) }} />
+                ) : (
+                    <button class="mt-1 self-start text-sm text-on-surface-faint hover:text-on-surface-secondary" onClick={() => { change(draft.set("description","")) }}>Add a description</button>
+                )}
+            </div>
+            <button ariaLabel="Close" class="-mr-2 p-1.5 rounded-lg text-on-surface-tertiary hover:bg-surface-overlay" onClick={cancel}>
+                <icon name="x" class="size-[18px]" />
+            </button>
+        </div>
+    )
+}
+
+func Choice(network: bool, label: string, options: Json, value: string, change: (next: string) => void) {
+    return (
+        <div class={"flex flex-col min-w-0 flex-1 "+(network ? "gap-1" : "gap-1.5")}>
+            <span class={network ? "text-xs font-medium text-on-surface-secondary" : "text-xs text-on-surface-tertiary"}>{label}</span>
+            <select ariaLabel={label} value={value} class={field()+(network ? "" : " h-9")} onChange={change}>
+                {options.keys().map((id) => (<option value={id}>{options.text(id)}</option>))}
+            </select>
+        </div>
+    )
+}
+
+export func DestinationFolder(network: bool, folders: Json, draft: Json, change: (id: string) => void) {
+    return (
+        <div class={network ? "flex flex-col gap-1" : "flex items-center gap-3 flex-1 min-w-0"}>
+            <span class={network ? "text-xs font-medium text-on-surface-secondary" : "text-sm text-on-surface-tertiary"}>Folder</span>
+            <select ariaLabel="Folder" value={draft.text("folderId")} class={field()+(network ? "" : " h-9 max-w-56")} onChange={change}>
+                <option value="">Top level</option>
+                {folders.keys().map((id) => (<option value={id}>{folders.text(id)}</option>))}
+            </select>
+            {network ? <p class="text-[11px] text-on-surface-faint">The same folders as cost reports. Create and rename folders under Reports.</p> : null}
+        </div>
+    )
+}
+
+export func ReportPeriod(network: bool, config: Json, change: (next: Json) => void) {
+    dates := config.get("dateRange")
+    custom := dates.text("kind") == "absolute"
+    preset := custom ? "custom" : dates.text("preset")
+    presets := windows()
+    bins := granularities(network)
+    setRange := (id: string) => { change(config.set("dateRange",reportRange(network,id))) }
+    setBin := (id: string) => { change(config.set("granularity",id)) }
+    return (
+        <div class={network ? "flex flex-col gap-4" : "flex flex-col gap-3"}>
+            {network ? (
+                <div class="flex gap-3">
+                    <div class="flex flex-col flex-1 min-w-0 gap-1">
+                        <Choice network={network} label="Date range" options={presets} value={preset} change={setRange} />
+                        <span class="text-[11px] text-on-surface-faint">Flows are kept for 90 days.</span>
+                    </div>
+                    <div class="flex flex-col flex-1 min-w-0 gap-1">
+                        <Choice network={network} label="Granularity" value={config.text("granularity")} options={bins} change={setBin} />
+                        <span class="text-[11px] text-on-surface-faint">No hourly option. Flows are stored one row per day.</span>
+                    </div>
+                </div>
+            ) : (
+                <div class="flex flex-col gap-3">
+                    <h3 class={reportHeading()}>PERIOD</h3>
+                    <div class="flex items-center gap-3 flex-wrap">
+                        <select ariaLabel="Date range" class={field()+" w-44 h-9"} value={preset} onChange={setRange}>
+                            {presets.keys().map((id) => (<option value={id}>{presets.text(id)}</option>))}
+                        </select>
+                        <div class="flex rounded-lg bg-surface-sunken p-0.5" role="radiogroup" ariaLabel="Granularity">
+                            {bins.keys().map((id) => (
+                                <button class={"rounded-md px-3 py-1.5 text-sm "+(config.text("granularity") == id ?
+                                    "bg-surface-raised text-on-surface" : "text-on-surface-secondary hover:text-on-surface")}
+                                    role="radio" ariaChecked={config.text("granularity") == id} onClick={() => { setBin(id) }}>{bins.text(id)}</button>
+                            ))}
+                        </div>
+                    </div>
+                </div>
+            )}
+            {custom ? (
+                <div class="flex gap-3 items-center">
+                    <div class={network ? "flex flex-col flex-1 gap-1" : "flex flex-col"}>
+                        {network ? <span class="text-xs font-medium text-on-surface-secondary">From</span> : null}
+                        <input type="date" ariaLabel="From" class={field()+(network ? " w-full" : " w-32 h-9")} value={dates.text("from")} onInput={(value) => {
+                            change(config.set("dateRange",dates.set("from",value)))
+                        }} />
+                    </div>
+                    {!network ? <span class="text-xs text-on-surface-tertiary">to</span> : null}
+                    <div class={network ? "flex flex-col flex-1 gap-1" : "flex flex-col"}>
+                        {network ? <span class="text-xs font-medium text-on-surface-secondary">To</span> : null}
+                        <input type="date" ariaLabel="To" class={field()+(network ? " w-full" : " w-32 h-9")} value={dates.text("to")} onInput={(value) => {
+                            change(config.set("dateRange",dates.set("to",value)))
+                        }} />
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func ReportDisplay(network: bool, config: Json, limit: string, change: (next: Json) => void, top: (next: string) => void) {
+    return (
+        <div class="flex flex-col gap-3">
+            {!network ? <h3 class={reportHeading()}>DISPLAY</h3> : null}
+            <div class="flex items-start gap-3">
+                {!network ? <Choice network={network} label="Chart metric" options={reportMetrics(false)} value={config.text("metric")}
+                    change={(value: string) => { change(config.set("metric",value)) }} /> : null}
+                <Choice network={network} label="Group by" options={reportGroups(network)} value={config.text("groupBy")}
+                    change={(value: string) => { change(config.set("groupBy",value)) }} />
+                {network ? <Choice network={network} label="Show" options={reportMetrics(true)} value={config.text("metric")}
+                    change={(value: string) => { change(config.set("metric",value)) }} /> : null}
+                {network ? (
+                    <div class="flex flex-col gap-1 flex-1 min-w-0">
+                        <span class="text-xs font-medium text-on-surface-secondary">Rows listed</span>
+                        <input type="number" min={1} max={200} ariaLabel="Rows listed" class={field()} value={limit} onInput={top} />
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,431 @@
+import { Bytes, fromBase64, utf8 } from "std/bytes"
+import { includes, map, sorted } from "std/collections"
+import { buildAad, digestBytes, encrypt, hmacBytes, randomBytes, timingSafeEqual, uuid } from "std/crypto"
+import { get as envGet } from "std/env"
+import { HttpReply, httpJson, httpRedirect } from "std/http"
+import { compareLabels } from "std/intl"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { join, len, replace, split, startsWith, stripPrefix, substring, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { isoFromMillis } from "std/time"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { authenticatePerson, currentMillis, recordAuditEvent } from "./auth"
+import { Alert, appUrl, slackBlocks } from "./deliver"
+import { findRow, findRows, openSecret } from "./found"
+import { orNull } from "./inventory"
+import { accepted, requestOwn } from "./outbound"
+
+// Slack, as the Infrawrench app installed in a customer's workspace: connecting
+// one, and choosing the channels alerts can go to.
+
+const SCOPES = ["chat:write", "chat:write.public", "channels:read", "groups:read", "commands", "files:write"]
+const STATE_MS = 1800000
+const COOKIE = "iw_slack_oauth"
+const COOKIE_PATH = "/api/slack/oauth"
+
+func clientId() string { return trim(envGet("SLACK_CLIENT_ID")) }
+
+func clientSecret() string { return trim(envGet("SLACK_CLIENT_SECRET")) }
+
+export func slackConfigured() bool { return clientId() != "" && clientSecret() != "" }
+
+// What we hand out and get back unchanged --------------------------------------
+
+func unpadded(b: Bytes) string { return replace(replace(replace(b.base64(), "+", "-"), "/", "_"), "=", "") }
+
+func macOf(secret: string, payload: string) string { return unpadded(hmacBytes("sha256", digestBytes("sha256", utf8(secret)), utf8(payload))) }
+
+export func signedValue(secret: string, payload: Json) string {
+    said := payload.encode()
+    return unpadded(utf8(said)) + "." + macOf(secret, said)
+}
+
+// An empty value for one that is forged, altered or past its `e`.
+export func readSigned(secret: string, given: string, now: number) Json {
+    parts := split(given, ".")
+    if secret == "" || parts.length != 2 || parts[0] == "" || parts[1] == "" { return Json {} }
+    plain := replace(replace(parts[0], "-", "+"), "_", "/")
+    raw := fromBase64(plain + substring("====", 0, (4 - len(plain) % 4) % 4))
+    if !raw.present() || !raw.validUtf8() || !timingSafeEqual(parts[1], macOf(secret, raw.text())) { return Json {} }
+    v := readJson(raw.text())
+    return v.get("e").kind() == "number" && v.num("e") > now ? v : Json {}
+}
+
+func readState(services: ApiServices, given: string) Json {
+    v := readSigned(clientSecret(), given, currentMillis(services))
+    return v.text("o") != "" && v.text("u") != "" && v.text("n") != "" ? v : Json {}
+}
+
+// Workspaces -------------------------------------------------------------------
+
+struct Workspace {
+    id: string
+    teamId: string
+    teamName: string
+    token: string
+}
+
+struct Workspaces {
+    all: Workspace[]
+    problem: string
+}
+
+func workspacesOf(services: ApiServices, orgId: string) Workspaces {
+    found := findRows(services.db, "SELECT id, team_id, team_name, encrypted_bot_token, bot_token_iv FROM slack_installations WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY created_at, id", [jsonValue(orgId)])
+    var all: Workspace[] = []
+    for row in found.rows {
+        opened := openSecret(row.text("encrypted_bot_token"), row.text("bot_token_iv"), services.encryptionKey, buildAad("slack", orgId, "botToken"))
+        if opened.problem != "" { eprintln("[slack] the token of workspace " + row.text("id") + " could not be read: " + opened.problem) }
+        all.push(Workspace { id: row.text("id"), teamId: row.text("team_id"), teamName: row.text("team_name"), token: opened.problem == "" ? opened.text : "" })
+    }
+    return Workspaces { all, problem: found.problem }
+}
+
+export func slackWorkspaceName(services: ApiServices, orgId: string, teamId: string) string {
+    return findRow(services.db, "SELECT team_name FROM slack_installations WHERE organization_id = $1 AND team_id = $2 AND deleted_at IS NULL", [jsonValue(orgId), jsonValue(teamId)]).row.text("team_name")
+}
+
+struct Said {
+    value: Json
+    problem: string
+}
+
+func said(services: ApiServices, method: string, authorization: string, form: bool, body: string) Said {
+    failed := (problem: string) => Said { value: Json {}, problem }
+    kind := form ? "application/x-www-form-urlencoded; charset=utf-8" : "application/json; charset=utf-8"
+    reply := requestOwn(services, "POST", "https://slack.com/api/" + method, Json { Authorization: authorization, "Content-Type": kind }, body)
+    if reply.num("status") == 0 { return failed("Slack did not answer") }
+    if !accepted(reply) { return failed("Slack " + method + " HTTP " + reply.num("status")) }
+    value := readJson(reply.text("body"))
+    if !value.flag("ok") { return failed("Slack " + method + " failed: " + (value.text("error") != "" ? value.text("error") : "unknown_error")) }
+    return Said { value, problem: "" }
+}
+
+func channelsIn(services: ApiServices, token: string) Said {
+    var out: Json[] = []
+    var cursor = ""
+    for page := 0; page < 10; page++ {
+        got := said(services, "conversations.list", "Bearer " + token, true, "types=public_channel%2Cprivate_channel&exclude_archived=true&limit=200" + (cursor != "" ? "&cursor=" + encodeUrlComponent(cursor) : ""))
+        if got.problem != "" { return got }
+        for ch in got.value.rows("channels") {
+            if ch.text("id") == "" || ch.text("name") == "" || ch.flag("is_archived") { continue }
+            out.push(Json { id: ch.get("id"), name: ch.get("name"), isPrivate: ch.flag("is_private") })
+        }
+        cursor = got.value.get("response_metadata").text("next_cursor")
+        if cursor == "" { break }
+    }
+    return Said { value: jsonValue(sorted(out, (a: Json, b: Json) => compareLabels(a.text("name"), b.text("name")))), problem: "" }
+}
+
+// Connecting one ---------------------------------------------------------------
+
+func redirectUri(services: ApiServices) string { return appUrl(services, "/api/slack/oauth/callback") }
+
+func turnedAway(ctx: RouteContext) HttpReply { return httpRedirect(302, appUrl(ctx.services, "/?slack=error"), Json {}) }
+
+func started(ctx: RouteContext) HttpReply {
+    given := ctx.req.queryParam("state")
+    asked := readState(ctx.services, given)
+    if asked.text("o") == "" { return turnedAway(ctx) }
+    if ctx.req.cookie("wos-session") == "" {
+        here := "/api/slack/oauth/start?state=" + encodeUrlComponent(given)
+        return httpRedirect(302, "/api/auth/sign-in?return_to=" + encodeUrlComponent(len(here) <= 512 ? here : "/"), Json {})
+    }
+    return match authenticatePerson(ctx.req, ctx.services) {
+        Refused(status, message) => jsonError(status, message),
+        Allowed(person) => person.userId == asked.text("u") ? sentToSlack(ctx, given, asked.text("n")) : refusedFor(ctx, asked.text("o"), "install link opened by a different user"),
+    }
+}
+
+func refusedFor(ctx: RouteContext, orgId: string, why: string) HttpReply {
+    eprintln("[slack] " + why + ", for organization " + orgId)
+    return turnedAway(ctx)
+}
+
+// The nonce stays in this browser, so nobody else can finish what it started.
+func sentToSlack(ctx: RouteContext, state: string, nonce: string) HttpReply {
+    address := "https://slack.com/oauth/v2/authorize?client_id=" + encodeUrlComponent(clientId()) + "&scope=" + encodeUrlComponent(join(SCOPES, ",")) + "&state=" + encodeUrlComponent(state) + "&redirect_uri=" + encodeUrlComponent(redirectUri(ctx.services))
+    secure := startsWith(ctx.services.baseUrl, "https://") ? "; Secure" : ""
+    return httpRedirect(302, address, Json {}).withCookie(COOKIE + "=" + nonce + "; Max-Age=" + STATE_MS / 1000 + "; Path=" + COOKIE_PATH + "; HttpOnly" + secure + "; SameSite=Lax")
+}
+
+func finished(ctx: RouteContext) HttpReply {
+    forget := COOKIE + "=; Max-Age=0; Path=" + COOKIE_PATH
+    asked := readState(ctx.services, ctx.req.queryParam("state"))
+    orgId := asked.text("o")
+    if orgId == "" { return turnedAway(ctx).withCookie(forget) }
+    held := ctx.req.cookie(COOKIE)
+    if held == "" || !timingSafeEqual(held, asked.text("n")) { return refusedFor(ctx, orgId, "install callback without the starting browser's nonce").withCookie(forget) }
+    back := (result: string) => httpRedirect(302, appUrl(ctx.services, "/org/" + orgId + "/settings/paging?slack=" + result), Json {}).withCookie(forget)
+    code := ctx.req.queryParam("code")
+    if ctx.req.queryParam("error") != "" || code == "" { return back("cancelled") }
+    problem := installed(ctx.services, orgId, asked.text("u"), code)
+    if problem != "" { eprintln("[slack] install failed: " + problem) }
+    return back(problem == "" ? "connected" : "error")
+}
+
+struct Kept {
+    text: string
+    iv: string
+}
+
+func installed(services: ApiServices, orgId: string, userId: string, code: string) string {
+    got := said(services, "oauth.v2.access", "Basic " + utf8(clientId() + ":" + clientSecret()).base64(), true, "code=" + encodeUrlComponent(code) + "&redirect_uri=" + encodeUrlComponent(redirectUri(services)))
+    if got.problem != "" { return got.problem }
+    team := got.value.get("team")
+    if got.value.text("access_token") == "" || team.text("id") == "" { return "Slack returned no bot token" }
+    kept := match encrypt(got.value.text("access_token"), services.encryptionKey, buildAad("slack", orgId, "botToken")) {
+        ok(v) => Kept { text: v.ciphertext, iv: v.iv },
+        err(_) => Kept { text: "", iv: "" },
+    }
+    if kept.text == "" { return "the token could not be encrypted" }
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    return findRow(
+        services.db,
+        "INSERT INTO slack_installations (id, organization_id, team_id, team_name, bot_user_id, scopes, encrypted_bot_token, bot_token_iv, installed_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (organization_id, team_id) DO UPDATE SET team_name = excluded.team_name, bot_user_id = excluded.bot_user_id, scopes = excluded.scopes, encrypted_bot_token = excluded.encrypted_bot_token, bot_token_iv = excluded.bot_token_iv, installed_by_user_id = excluded.installed_by_user_id, deleted_at = NULL, updated_at = excluded.updated_at RETURNING id",
+        [jsonValue(uuid()), jsonValue(orgId), team.get("id"), orNull(team.text("name")), orNull(got.value.text("bot_user_id")), orNull(got.value.text("scope")), jsonValue(kept.text), jsonValue(kept.iv), jsonValue(userId), now, now]
+    ).problem
+}
+
+// Routes -----------------------------------------------------------------------
+
+const CHANNEL = "id, installation_id, channel_id, channel_name, is_private"
+
+func channelJson(row: Json) Json {
+    return Json { id: row.get("id"), installationId: row.get("installation_id"), channelId: row.get("channel_id"), channelName: row.get("channel_name"), isPrivate: row.flag("is_private") || row.num("is_private") == 1 }
+}
+
+func answer(value: Json) HttpReply { return httpJson(200, value, Json {}) }
+
+func broken(problem: string) HttpReply {
+    eprintln("[slack] " + problem)
+    return jsonError(500, "Internal server error")
+}
+
+func org(method: string, path: string, handler: async (ctx: RouteContext, orgId: string) => HttpReply) Route {
+    return Route { method, pattern: "/api/org/:orgId/slack" + path, auth: "org", permission: "org:settings:write", handler: (ctx: RouteContext) => handler(ctx, paramOf(ctx, "orgId")) }
+}
+
+func status(ctx: RouteContext, orgId: string) HttpReply {
+    there := workspacesOf(ctx.services, orgId)
+    channels := findRows(ctx.db, "SELECT " + CHANNEL + " FROM slack_channels WHERE organization_id = $1 ORDER BY channel_name", [jsonValue(orgId)])
+    if there.problem != "" || channels.problem != "" { return broken(there.problem + channels.problem) }
+    live := map(there.all, (w: Workspace) => w.id)
+    var shown: Json[] = []
+    for row in channels.rows { if includes(live, row.text("installation_id")) { shown.push(channelJson(row)) } }
+    return answer(Json { configured: slackConfigured(), installations: jsonValue(map(there.all, (w: Workspace) => Json { id: w.id, teamId: w.teamId, teamName: orNull(w.teamName) })), channels: jsonValue(shown) })
+}
+
+func available(ctx: RouteContext, orgId: string) HttpReply {
+    there := workspacesOf(ctx.services, orgId)
+    if there.problem != "" { return broken(there.problem) }
+    for w in there.all {
+        if w.id != paramOf(ctx, "installationId") || w.token == "" { continue }
+        got := channelsIn(ctx.services, w.token)
+        return got.problem != "" ? jsonError(400, got.problem) : answer(Json { channels: got.value })
+    }
+    return jsonError(400, "Slack workspace is not connected")
+}
+
+func disconnect(ctx: RouteContext, orgId: string) HttpReply {
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    gone := findRow(ctx.db, "UPDATE slack_installations SET deleted_at = $3, updated_at = $4 WHERE id = $1 AND organization_id = $2 RETURNING id, team_id", [jsonValue(paramOf(ctx, "installationId")), jsonValue(orgId), now, now])
+    if gone.problem != "" { return broken(gone.problem) }
+    if !gone.row.present() { return jsonError(404, "Slack workspace not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "slack.installation.delete", "slack_installation", gone.row.text("id"), Json { teamId: gone.row.get("team_id") })
+    return answer(Json { "ok": true })
+}
+
+func named(value: Json) string { return value.kind() == "string" ? stripPrefix(trim(value.asText()), "#") : "" }
+
+func addChannel(ctx: RouteContext, orgId: string) HttpReply {
+    body := ctx.bodyJson
+    installation := body.get("installationId")
+    channelId := body.get("channelId").kind() == "string" ? trim(body.text("channelId")) : ""
+    name := named(body.get("channelName"))
+    hidden := body.get("isPrivate")
+    if !installation.present() || installation.asText() == "" { return jsonError(400, "installationId is required") }
+    if channelId == "" { return jsonError(400, "channelId is required") }
+    if name == "" { return jsonError(400, "channelName is required") }
+    if hidden.present() && hidden.kind() != "boolean" { return jsonError(400, "isPrivate must be a boolean") }
+    there := findRow(ctx.db, "SELECT id FROM slack_installations WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(installation.asText()), jsonValue(orgId)])
+    if there.problem != "" { return broken(there.problem) }
+    if !there.row.present() { return jsonError(404, "Slack workspace not found") }
+    now := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    kept := findRow(
+        ctx.db,
+        "INSERT INTO slack_channels (id, organization_id, installation_id, channel_id, channel_name, is_private, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (installation_id, channel_id) DO UPDATE SET channel_name = excluded.channel_name, " + (hidden.present() ? "is_private = excluded.is_private, " : "") + "updated_at = excluded.updated_at RETURNING " + CHANNEL,
+        [jsonValue(uuid()), jsonValue(orgId), there.row.get("id"), jsonValue(channelId), jsonValue(name), jsonValue(hidden.present() && hidden.asBool()), now, now]
+    )
+    if kept.problem != "" { return broken(kept.problem) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "slack.channel.upsert", "slack_channel", kept.row.text("id"), Json { installationId: there.row.get("id"), channelId, channelName: name })
+    return answer(channelJson(kept.row))
+}
+
+func renameChannel(ctx: RouteContext, orgId: string) HttpReply {
+    given := ctx.bodyJson.get("channelName")
+    if given.kind() != "string" { return jsonError(400, "channelName must be a string") }
+    name := named(given)
+    if name == "" { return jsonError(400, "channelName is required") }
+    kept := findRow(ctx.db, "UPDATE slack_channels SET channel_name = $3, updated_at = $4 WHERE id = $1 AND organization_id = $2 RETURNING " + CHANNEL, [jsonValue(paramOf(ctx, "id")), jsonValue(orgId), jsonValue(name), jsonValue(isoFromMillis(currentMillis(ctx.services)))])
+    if kept.problem != "" { return broken(kept.problem) }
+    if !kept.row.present() { return jsonError(404, "Channel not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "slack.channel.rename", "slack_channel", kept.row.text("id"), Json { channelName: name })
+    return answer(channelJson(kept.row))
+}
+
+func removeChannel(ctx: RouteContext, orgId: string) HttpReply {
+    gone := findRow(ctx.db, "DELETE FROM slack_channels WHERE id = $1 AND organization_id = $2 RETURNING id", [jsonValue(paramOf(ctx, "id")), jsonValue(orgId)])
+    if gone.problem != "" { return broken(gone.problem) }
+    if !gone.row.present() { return jsonError(404, "Channel not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "slack.channel.delete", "slack_channel", gone.row.text("id"), Json {})
+    return answer(Json { "ok": true })
+}
+
+func tryOut(ctx: RouteContext, orgId: string) HttpReply {
+    if !slackConfigured() { return jsonError(400, "Slack is not configured on this server") }
+    there := workspacesOf(ctx.services, orgId)
+    channels := findRows(ctx.db, "SELECT " + CHANNEL + " FROM slack_channels WHERE organization_id = $1 ORDER BY channel_name", [jsonValue(orgId)])
+    if there.problem != "" || channels.problem != "" { return broken(there.problem + channels.problem) }
+    if there.all.length == 0 { return jsonError(400, "No Slack workspace is connected") }
+    if channels.rows.length == 0 { return jsonError(400, "No Slack channels configured") }
+    message := slackBlocks(Alert { orgId, trigger: "", severity: "info", title: "Test alert", body: "Your Infrawrench Slack connection is working. Real alerts will arrive here.", context: "", url: "", pushData: Json {}, facts: Json {} }, [])
+    var arrived = 0
+    var first = ""
+    for row in channels.rows {
+        var token = ""
+        for w in there.all { if w.id == row.text("installation_id") { token = w.token } }
+        problem := token == "" ? "workspace is not connected" : said(ctx.services, "chat.postMessage", "Bearer " + token, false, message.merge(Json { channel: row.get("channel_id"), unfurl_links: false }).encode()).problem
+        if problem == "" { arrived = arrived + 1 } else if first == "" { first = "#" + row.text("channel_name") + ": " + problem }
+    }
+    if arrived == 0 { return jsonError(400, first) }
+    return answer(Json { "ok": true, channelCount: channels.rows.length, attempted: channels.rows.length, succeeded: arrived })
+}
+
+export func slackRoutes() Route[] {
+    return [
+        org("GET", "/status", status),
+        org("GET", "/install-url", (ctx: RouteContext, orgId: string) => {
+            if !slackConfigured() { return jsonError(400, "Slack is not configured on this server.") }
+            if ctx.principal.userId == "" { return jsonError(400, "A Slack install must be started by a signed-in user.") }
+            state := signedValue(clientSecret(), Json { o: orgId, u: ctx.principal.userId, n: unpadded(randomBytes(32)), e: currentMillis(ctx.services) + STATE_MS })
+            return answer(Json { url: appUrl(ctx.services, "/api/slack/oauth/start?state=" + encodeUrlComponent(state)) })
+        }),
+        org("GET", "/installations/:installationId/available-channels", available),
+        org("DELETE", "/installations/:installationId", disconnect),
+        org("POST", "/channels", addChannel),
+        org("PATCH", "/channels/:id", renameChannel),
+        org("DELETE", "/channels/:id", removeChannel),
+        org("POST", "/test", tryOut),
+        Route { method: "GET", pattern: "/api/slack/oauth/start", auth: "public", permission: "", handler: started },
+        Route { method: "GET", pattern: "/api/slack/oauth/callback", auth: "public", permission: "", handler: finished }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { generateKey, jwtSignHs256 } from "std/crypto"
+    import { set as envSet } from "std/env"
+    import { makeHttpRequest } from "std/http"
+    import { openSql } from "std/sql"
+    import { queryParam } from "std/router"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { ApiRouter, makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+    import { Domain } from "./types"
+
+    const START = 1766656800
+
+    struct World {
+        services: ApiServices
+        router: ApiRouter
+        says: Dict<Json>
+        asked: Json[]
+    }
+
+    func world() World {
+        envSet("SLACK_CLIENT_ID", "id")
+        envSet("SLACK_CLIENT_SECRET", "secret")
+        db := openSql(":memory:", Json {})
+        assert(initCoreSchema(db))
+        says := dict<Json>()
+        var asked: Json[] = []
+        services := ApiServices {
+            db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: generateKey(), nowSec: () => START,
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                asked.push(req)
+                return Json { status: 200, body: says.getOr(stripPrefix(req.text("url"), "https://slack.com/api/"), Json { "ok": false, "error": "unexpected" }).encode() }
+            } } }
+        }
+        for id in ["u", "v"] { addUser(services, id, id + "@app.test", id) }
+        addOrganization(services, "o", "o", 0)
+        for id in ["u", "v"] { addMember(services, "o", id, "owner") }
+        return World { services, router: makeApiRouter([Domain { name: "slack", routes: slackRoutes() }], services), says, asked }
+    }
+
+    func bearer(userId: string) string {
+        return "Bearer " + jwtSignHs256(Json { sub: userId, email: userId + "@app.test", exp: START + 9000 }, "s", Json {})
+    }
+
+    func call(w: World, method: string, path: string, body: Json) HttpReply {
+        return w.router.handle(makeHttpRequest(method, "https://app.test" + path, Json { authorization: bearer("u"), "content-type": "application/json" }, body.kind() == "object" ? body.encode() : ""))
+    }
+
+    func location(reply: HttpReply) string { return reply.header("location") }
+
+    [test]
+    func a_workspace_is_connected_by_the_browser_that_asked() {
+        w := world()
+        address := readJson(call(w, "GET", "/api/org/o/slack/install-url", jsonValue(null)).bodyText()).text("url")
+        state := queryParam(stripPrefix(address, "https://app.test"), "state")
+        at := "/api/slack/oauth/callback?code=c&state=" + encodeUrlComponent(state)
+        // Nobody signed in, then somebody else.
+        assertContains(location(call(w, "GET", "/api/slack/oauth/start?state=" + encodeUrlComponent(state), jsonValue(null))), "/api/auth/sign-in?return_to=")
+        assertEq(location(call(w, "GET", "/api/slack/oauth/start?state=forged." + split(state, ".")[1], jsonValue(null))), "https://app.test/?slack=error")
+        other := w.router.handle(makeHttpRequest("GET", "https://app.test/api/slack/oauth/start?state=" + encodeUrlComponent(state), Json { cookie: "wos-session=" + stripPrefix(bearer("v"), "Bearer ") }, ""))
+        assertEq(location(other), "https://app.test/?slack=error")
+        begun := w.router.handle(makeHttpRequest("GET", "https://app.test/api/slack/oauth/start?state=" + encodeUrlComponent(state), Json { cookie: "wos-session=" + stripPrefix(bearer("u"), "Bearer ") }, ""))
+        assertContains(location(begun), "https://slack.com/oauth/v2/authorize?client_id=id&scope=chat%3Awrite%2C")
+        nonce := readState(w.services, state).text("n")
+        assertContains(begun.cookies()[0], "iw_slack_oauth=" + nonce + ";")
+        // Without that cookie the code is never even tried.
+        assertEq(location(call(w, "GET", at, jsonValue(null))), "https://app.test/?slack=error")
+        assertEq(w.asked.length, 0)
+        back := (path: string) => location(w.router.handle(makeHttpRequest("GET", "https://app.test" + path, Json { cookie: "iw_slack_oauth=" + nonce }, "")))
+        assertEq(back("/api/slack/oauth/callback?error=access_denied&state=" + encodeUrlComponent(state)), "https://app.test/org/o/settings/paging?slack=cancelled")
+        assertEq(back(at), "https://app.test/org/o/settings/paging?slack=error")
+        w.says.put("oauth.v2.access", Json { "ok": true, access_token: "xoxb", bot_user_id: "B", scope: "chat:write", team: Json { id: "T", name: "Team" } })
+        assertEq(back(at), "https://app.test/org/o/settings/paging?slack=connected")
+        assertEq(workspacesOf(w.services, "o").all[0].token, "xoxb")
+
+        there := readJson(call(w, "GET", "/api/org/o/slack/status", jsonValue(null)).bodyText()).rows("installations")
+        assertEq(there.length, 1)
+        assertEq(there[0].text("teamName"), "Team")
+        id := there[0].text("id")
+        w.says.put("conversations.list", Json { "ok": true, channels: [Json { id: "C2", name: "ops", is_private: true }, Json { id: "C1", name: "alerts" }, Json { id: "C0", name: "old", is_archived: true }] })
+        assertEq(call(w, "GET", "/api/org/o/slack/installations/" + id + "/available-channels", jsonValue(null)).bodyText(), "{\"channels\":[{\"id\":\"C1\",\"name\":\"alerts\",\"isPrivate\":false},{\"id\":\"C2\",\"name\":\"ops\",\"isPrivate\":true}]}")
+
+        assertEq(call(w, "POST", "/api/org/o/slack/test", Json {}).status(), 400)
+        kept := readJson(call(w, "POST", "/api/org/o/slack/channels", Json { installationId: id, channelId: "C2", channelName: "#ops", isPrivate: true }).bodyText())
+        again := readJson(call(w, "POST", "/api/org/o/slack/channels", Json { installationId: id, channelId: "C2", channelName: "ops-2" }).bodyText())
+        assertEq(again.text("id"), kept.text("id"))
+        assertEq(again.text("channelName"), "ops-2")
+        assert(again.flag("isPrivate"))
+        w.says.put("chat.postMessage", Json { "ok": false, "error": "not_in_channel" })
+        assertContains(call(w, "POST", "/api/org/o/slack/test", Json {}).bodyText(), "#ops-2: Slack chat.postMessage failed: not_in_channel")
+        w.says.put("chat.postMessage", Json { "ok": true })
+        assertContains(call(w, "POST", "/api/org/o/slack/test", Json {}).bodyText(), "\"succeeded\":1")
+
+        // Connecting it again after it was removed brings its channels back.
+        assertEq(call(w, "DELETE", "/api/org/o/slack/installations/" + id, jsonValue(null)).status(), 200)
+        assertContains(call(w, "GET", "/api/org/o/slack/status", jsonValue(null)).bodyText(), "\"installations\":[],\"channels\":[]")
+        assertEq(back(at), "https://app.test/org/o/settings/paging?slack=connected")
+        assertContains(call(w, "GET", "/api/org/o/slack/status", jsonValue(null)).bodyText(), "ops-2")
+        assertEq(call(w, "DELETE", "/api/org/o/slack/channels/" + kept.text("id"), jsonValue(null)).status(), 200)
+        assertEq(call(w, "DELETE", "/api/org/o/slack/channels/" + kept.text("id"), jsonValue(null)).status(), 404)
+    }
+}

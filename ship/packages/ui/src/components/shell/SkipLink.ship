@@ -1,0 +1,11 @@
+import { focusControl } from "std/app"
+
+// The first tab stop: without it a keyboard user walks the whole tab strip and
+// sidebar again after each page. It only shows while it has the focus.
+export func SkipLink(target: string) {
+    var reached = false
+    return (
+        <button class={reached ? "absolute top-2 left-2 z-50 px-3 py-1.5 rounded bg-surface-overlay text-on-surface text-sm border border-border-strong shadow-lg" : "sr-only"}
+            onFocus={() => { reached = true }} onBlur={() => { reached = false }} onClick={() => { focusControl(target) }}>Skip to content</button>
+    )
+}

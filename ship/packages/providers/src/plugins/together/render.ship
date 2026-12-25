@@ -1,0 +1,1111 @@
+import { jsonValue, readJson } from "std/json"
+import { fixed } from "std/math"
+import { toLower, stripPrefix } from "std/str"
+import { includes, sorted, compareText, slice } from "std/collections"
+import {
+    formatBytes, joinSubtitle, withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { apiBase } from "./api"
+import {
+    defaultTtsModel, defaultTtsVoice, fallbackVoices, isSpeechModel,
+    isTtsModel, maxAudioBytes, sttModel, ttsModels, weightFieldPrefix,
+    deploymentFormFields, decimalVal, formatMs, formatNumber, formatPercent,
+    gpuTypeLabel, mapBatchStatus, mapClusterStatus, mapEndpointState,
+    mapEvaluationStatus, mapFineTuneStatus, mapVolumeStatus, splitPascal, titleCase
+} from "./helpers"
+
+func parseStashArray(raw: string) Json[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+}
+
+func buildSpeechPanel(modelId: string, voices: Json[]) Json {
+    activeTtsModel := isTtsModel(modelId) ? modelId : defaultTtsModel()
+    var scoped: Json[] = []
+    for v in voices {
+        vm := v.text("model")
+        if vm == "" || vm == activeTtsModel {
+            scoped.push(v)
+        }
+    }
+    pool := scoped.length > 0 ? scoped : (voices.length > 0 ? voices : fallbackVoices())
+
+    var voiceOptions: Json[] = []
+    var defaultVoice = ""
+    for v in pool {
+        vid := v.text("value")
+        var opt = Json { id: vid, label: v.text("label") }
+        vm := v.text("model")
+        if vm != "" && vm != activeTtsModel {
+            opt = opt.set("description", jsonValue(vm))
+        }
+        if vid == defaultTtsVoice() && defaultVoice == "" {
+            defaultVoice = vid
+        }
+        voiceOptions.push(opt)
+    }
+    if defaultVoice == "" && voiceOptions.length > 0 {
+        defaultVoice = voiceOptions[0].text("id")
+    }
+
+    var modelOptions: Json[] = []
+    for m in ttsModels() {
+        modelOptions.push(Json {
+            id: m.text("id"),
+            label: m.text("label"),
+            description: m.text("description")
+        })
+    }
+    modelOptions.push(Json {
+        id: sttModel(),
+        label: "Whisper Large v3",
+        description: "Speech-to-text · the only model Together's transcription route accepts"
+    })
+
+    var panel = Json {
+        modes: ["tts", "stt"],
+        subtitle: "Together text-to-speech and Whisper transcription · " + activeTtsModel,
+        helpText: "Both halves bill your Together account at published rates. Transcription always runs on openai/whisper-large-v3 with speaker labels, regardless of the model picker.",
+        voiceLabel: "Voice",
+        defaultText: "The quick brown fox jumps over the lazy dog.",
+        synthesizeLabel: "Synthesize",
+        models: modelOptions,
+        defaultModel: activeTtsModel,
+        modelLabel: "Model",
+        languages: [
+            Json { id: "auto", label: "Auto-detect" },
+            Json { id: "en", label: "English" },
+            Json { id: "es", label: "Spanish" },
+            Json { id: "fr", label: "French" },
+            Json { id: "de", label: "German" },
+            Json { id: "it", label: "Italian" },
+            Json { id: "pt", label: "Portuguese" },
+            Json { id: "nl", label: "Dutch" },
+            Json { id: "pl", label: "Polish" },
+            Json { id: "hi", label: "Hindi" },
+            Json { id: "ja", label: "Japanese" },
+            Json { id: "ko", label: "Korean" },
+            Json { id: "zh", label: "Chinese" },
+            Json { id: "ar", label: "Arabic" }
+        ],
+        defaultLanguage: "auto",
+        languageLabel: "Transcription language",
+        acceptedAudioTypes: [
+            "audio/wav",
+            "audio/mpeg",
+            "audio/mp4",
+            "audio/webm",
+            "audio/flac",
+            "audio/ogg",
+            "audio/aac",
+            ".wav",
+            ".mp3",
+            ".m4a",
+            ".webm",
+            ".flac",
+            ".ogg",
+            ".opus",
+            ".aac"
+        ],
+        maxAudioBytes: maxAudioBytes(),
+        transcribeLabel: "Transcribe"
+    }
+    if voiceOptions.length > 0 { panel = panel.set("voices", jsonValue(voiceOptions)) }
+    if defaultVoice != "" { panel = panel.set("defaultVoice", jsonValue(defaultVoice)) }
+    return panel
+}
+
+func renderModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    modelId := fields.text("modelId") != "" ? fields.text("modelId") : resource.text("externalId")
+    var modelItems: Json[] = [
+        Json { key: "Model ID", value: modelId, copyable: true },
+        Json { key: "Name", value: fields.text("name") != "" ? fields.text("name") : resource.text("displayName") }
+    ]
+    if fields.text("type") != "" {
+        modelItems.push(Json { key: "Type", value: titleCase(fields.text("type")) })
+    }
+    if fields.text("organization") != "" {
+        modelItems.push(Json { key: "Organization", value: fields.text("organization") })
+    }
+    if fields.get("contextLength").present() {
+        modelItems.push(Json { key: "Context Length", value: formatNumber(fields.num("contextLength")) + " tokens" })
+    }
+    if fields.text("license") != "" {
+        modelItems.push(Json { key: "License", value: fields.text("license") })
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Model",
+            children: [Json { kind: "key-value-list", items: modelItems }]
+        }
+    ]
+
+    var priceItems: Json[] = []
+    if fields.get("inputPrice").present() { priceItems.push(Json { key: "Input (per 1M tokens)", value: "$" + fields.get("inputPrice").asText() }) }
+    if fields.get("outputPrice").present() { priceItems.push(Json { key: "Output (per 1M tokens)", value: "$" + fields.get("outputPrice").asText() }) }
+    if fields.get("hourlyPrice").present() { priceItems.push(Json { key: "Dedicated (per hour)", value: "$" + fields.get("hourlyPrice").asText() }) }
+    if fields.get("finetunePrice").present() { priceItems.push(Json { key: "Fine-tuning", value: "$" + fields.get("finetunePrice").asText() }) }
+    if priceItems.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "List Pricing",
+            children: [
+                Json { kind: "key-value-list", items: priceItems },
+                Json {
+                    kind: "text",
+                    content: "These are Together's published rates, not your spend. Actual charges come from Together's billing usage API and appear in Costs once it is enabled for your organization.",
+                    variant: "muted"
+                }
+            ]
+        })
+    }
+
+    if fields.text("link") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Links",
+            children: [Json { kind: "link", label: "Model card", url: fields.text("link") }]
+        })
+    }
+
+    var out = Json {
+        title: resource.text("displayName"),
+        subtitle: "Together model · " + modelId,
+        status: Json { kind: "status-dot", status: "info", label: "Available" },
+        sections,
+        headerActions: [refreshAction()]
+    }
+    if isSpeechModel(modelId) {
+        voices := parseStashArray(resource.get("resolvedOutputs").text("__voices__"))
+        out = out.set("speechPanel", buildSpeechPanel(modelId, voices))
+    }
+    return out
+}
+
+func renderEndpointDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    state := fields.text("state")
+    mapped := mapEndpointState(state)
+    endpointName := fields.text("name") != "" ? fields.text("name") : resource.get("resolvedOutputs").text("endpointName")
+    running := state == "STARTED"
+
+    var sections: Json[] = []
+    if state == "STOPPED" {
+        sections.push(Json {
+            kind: "section",
+            title: "Stopped for good",
+            children: [
+                Json {
+                    kind: "text",
+                    content: "Together no longer restarts v1 endpoints, so this one can't be started again. Create a managed endpoint to serve the model.",
+                    variant: "muted"
+                }
+            ]
+        })
+    }
+
+    var epItems: Json[] = [
+        Json { key: "Endpoint ID", value: fields.text("endpointId"), copyable: true }
+    ]
+    if endpointName != "" { epItems.push(Json { key: "Endpoint Name", value: endpointName, copyable: true }) }
+    epItems.push(Json { key: "Model", value: fields.text("model") })
+    if fields.text("hardware") != "" { epItems.push(Json { key: "Hardware", value: fields.text("hardware") }) }
+    epItems.push(Json { key: "State", value: mapped.text("label") })
+    if fields.text("type") != "" { epItems.push(Json { key: "Type", value: titleCase(fields.text("type")) }) }
+    if fields.text("owner") != "" { epItems.push(Json { key: "Owner", value: fields.text("owner") }) }
+    if fields.text("createdAt") != "" { epItems.push(Json { key: "Created", value: fields.text("createdAt") }) }
+
+    sections.push(Json {
+        kind: "section",
+        title: "Endpoint",
+        children: [Json { kind: "key-value-list", items: epItems }]
+    })
+    minStr := fields.get("minReplicas").present() ? fields.get("minReplicas").asText() : "—"
+    maxStr := fields.get("maxReplicas").present() ? fields.get("maxReplicas").asText() : "—"
+    sections.push(Json {
+        kind: "section",
+        title: "Autoscaling",
+        children: [Json {
+            kind: "key-value-list",
+            items: [
+                Json { key: "Min Replicas", value: minStr },
+                Json { key: "Max Replicas", value: maxStr }
+            ]
+        }]
+    })
+    targetModel := endpointName != "" ? endpointName : fields.text("model")
+    sections.push(Json {
+        kind: "section",
+        title: "Calling this endpoint",
+        children: [Json {
+            kind: "text",
+            content: "POST " + apiBase() + "/chat/completions  {\"model\": \"" + targetModel + "\"}",
+            variant: "mono",
+            copyable: true
+        }]
+    })
+
+    var headerActions: Json[] = []
+    if running {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Stop",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "stop",
+                confirmMessage: "Stop this endpoint? In-flight requests fail, and Together no longer restarts v1 endpoints, so it cannot be started again. Move its traffic to a managed endpoint first.",
+                successMessage: "Stopping endpoint."
+            }
+        })
+    }
+    headerActions.push(refreshAction())
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Dedicated endpoint", fields.text("model")]),
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections,
+        headerActions
+    }
+}
+
+func renderDeploymentSections(resource: Json) Json[] {
+    outputs := resource.get("resolvedOutputs")
+    raw := outputs.text("__deployments__")
+    if raw == "" { return [] }
+    parsedDeps := readJson(raw)
+    if parsedDeps.kind() != "array" { return [] }
+    deployments := parsedDeps.list()
+    profiles := parseStashArray(outputs.text("__profiles__"))
+
+    var routed = false
+    for dep in deployments {
+        if dep.num("weight") > 0 {
+            routed = true
+            break
+        }
+    }
+
+    var children: Json[] = []
+    if deployments.length > 0 && !routed {
+        children.push(Json {
+            kind: "text",
+            content: "No deployment is in the traffic split, so this endpoint's name isn't routed to anything. Set the traffic split to serve requests.",
+            variant: "muted"
+        })
+    }
+
+    var tableRows: Json[] = []
+    for dep in deployments {
+        depId := dep.text("id")
+        depName := dep.text("name")
+        var maxConcField = Json {
+            key: "maxConcurrentRequestsPerReplica",
+            label: "Max Concurrent Requests per Replica",
+            kind: "number",
+            required: false,
+            description: "Blank keeps the current limit. Together lowers a value above what the configuration allows.",
+            minValue: 0,
+            stepValue: 1
+        }
+        if dep.text("maxConcurrent") != "" {
+            maxConcField = maxConcField.set("defaultValue", jsonValue(dep.text("maxConcurrent")))
+        }
+        editAction := Json {
+            kind: "action",
+            label: "Edit",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "updateDeployment",
+                title: "Edit " + depName,
+                description: "Applies without a restart. Set both replica bounds to 0 to stop it and end its billing, and raise both to 1 or more to restart it once it has stopped.",
+                submitLabel: "Save",
+                fields: [
+                    Json { key: "deploymentId", label: "Deployment", kind: "text", required: true, hidden: true, defaultValue: depId },
+                    Json { key: "minReplicas", label: "Minimum Replicas", kind: "number", required: true, defaultValue: "" + dep.num("minReplicas"), minValue: 0, stepValue: 1 },
+                    Json { key: "maxReplicas", label: "Maximum Replicas", kind: "number", required: true, defaultValue: "" + dep.num("maxReplicas"), minValue: 0, stepValue: 1 },
+                    Json {
+                        key: "inactiveTimeout",
+                        label: "Idle Timeout (minutes)",
+                        kind: "number",
+                        required: false,
+                        description: "Stop it after this long with no traffic: 30 to 1440, or 0 for never.",
+                        defaultValue: "" + dep.num("inactiveTimeout"),
+                        minValue: 0,
+                        maxValue: 1440,
+                        stepValue: 1
+                    },
+                    maxConcField
+                ]
+            }
+        }
+        deleteAction := Json {
+            kind: "action",
+            label: "Delete",
+            variant: "danger",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "deleteDeployment",
+                title: "Delete " + depName,
+                description: "Takes it out of the traffic split and deletes it. One still running is scaled to zero first; if it has not stopped yet, delete it again once it has.",
+                descriptionVariant: "error",
+                submitLabel: "Delete",
+                danger: true,
+                fields: [
+                    Json { key: "deploymentId", label: "Deployment", kind: "text", required: true, hidden: true, defaultValue: depId }
+                ]
+            }
+        }
+        depState := titleCase(toLower(stripPrefix(dep.text("state"), "DEPLOYMENT_STATE_")))
+        replicasText := "" + dep.num("readyReplicas") + " ready, " + dep.num("minReplicas") + " to " + dep.num("maxReplicas")
+        tableRows.push(Json {
+            cells: Json {
+                name: depName,
+                model: dep.text("model"),
+                hardware: dep.text("hardware"),
+                state: depState,
+                replicas: replicasText,
+                weight: "" + dep.num("weight"),
+                edit: editAction,
+                "delete": deleteAction
+            }
+        })
+    }
+
+    children.push(Json {
+        kind: "table",
+        columns: [
+            Json { key: "name", label: "Name", mono: true },
+            Json { key: "model", label: "Model" },
+            Json { key: "hardware", label: "Hardware", mono: true },
+            Json { key: "state", label: "State" },
+            Json { key: "replicas", label: "Replicas" },
+            Json { key: "weight", label: "Traffic Weight", width: "narrow" },
+            Json { key: "edit", label: "", width: "narrow" },
+            Json { key: "delete", label: "", width: "narrow" }
+        ],
+        rows: tableRows
+    })
+
+    if deployments.length > 0 {
+        var splitFields: Json[] = []
+        for dep in deployments {
+            splitFields.push(Json {
+                key: weightFieldPrefix() + dep.text("id"),
+                label: dep.text("name"),
+                kind: "number",
+                required: false,
+                defaultValue: "" + dep.num("weight"),
+                minValue: 0
+            })
+        }
+        children.push(Json {
+            kind: "action",
+            label: "Set traffic split",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "setTrafficSplit",
+                title: "Set traffic split",
+                description: "A deployment's share is its weight times its ready replicas, against the others. 0 takes it out of the split and leaves it running.",
+                submitLabel: "Save",
+                fields: splitFields
+            }
+        })
+    }
+
+    if profiles.length > 0 {
+        var addFields: Json[] = [
+            Json {
+                key: "deployment_name",
+                label: "Deployment Name",
+                kind: "text",
+                required: true,
+                placeholder: "canary"
+            }
+        ]
+        for df in deploymentFormFields(profiles) { addFields.push(df) }
+        addFields.push(Json {
+            key: "weight",
+            label: "Traffic Weight",
+            kind: "number",
+            required: false,
+            description: "Blank or 0 adds it with no traffic.",
+            minValue: 0
+        })
+        children.push(Json {
+            kind: "action",
+            label: "Add deployment",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "addDeployment",
+                title: "Add a deployment",
+                description: "Runs alongside the others. It takes no traffic until it has a weight, and it is billed from when it starts.",
+                submitLabel: "Add",
+                fields: addFields
+            }
+        })
+    }
+
+    return [Json { kind: "section", title: "Deployments", children }]
+}
+
+func countText(val: Json) string {
+    d := decimalVal(val)
+    return d.kind() == "number" ? formatNumber(d.asNum()) : ""
+}
+
+func rateText(val: Json) string {
+    return val.kind() == "number" ? fixed(val.asNum(), 2) : ""
+}
+
+func percentileText(p50: Json, p90: Json, p99: Json) string {
+    if p50.kind() != "number" && p90.kind() != "number" && p99.kind() != "number" { return "" }
+    s50 := formatMs(p50)
+    s90 := formatMs(p90)
+    s99 := formatMs(p99)
+    return (s50 != "" ? s50 : "n/a") + " / " + (s90 != "" ? s90 : "n/a") + " / " + (s99 != "" ? s99 : "n/a")
+}
+
+func filterKv(pairs: Json[]) Json[] {
+    var out: Json[] = []
+    for p in pairs {
+        if p.text("value") != "" { out.push(p) }
+    }
+    return out
+}
+
+func renderAnalyticsSections(resource: Json) Json[] {
+    raw := resource.get("resolvedOutputs").text("__analytics__")
+    if raw == "" { return [] }
+    metrics := readJson(raw)
+    if metrics.kind() != "object" { return [] }
+
+    requests := metrics.get("requestMetrics")
+    latency := metrics.get("latencyMetrics")
+    throughput := metrics.get("throughputMetrics")
+    utilization := metrics.get("resourceUtilization")
+    tokens := metrics.get("tokenMetrics")
+    rpsVal := requests.get("requestsPerSecond").present() ? requests.get("requestsPerSecond") : throughput.get("requestsPerSecond")
+    netVal := utilization.get("networkBandwidthMbps")
+
+    trafficItems := filterKv([
+        Json { key: "Requests", value: countText(requests.get("totalRequests")) },
+        Json { key: "Successful", value: countText(requests.get("successfulRequests")) },
+        Json { key: "Failed", value: countText(requests.get("failedRequests")) },
+        Json { key: "Error Rate", value: formatPercent(metrics.get("errorMetrics").get("errorRate")) },
+        Json { key: "Requests / s", value: rateText(rpsVal) },
+        Json { key: "Tokens / s", value: rateText(throughput.get("tokensPerSecond")) },
+        Json { key: "Average Batch Size", value: rateText(throughput.get("avgBatchSize")) }
+    ])
+    latencyItems := filterKv([
+        Json { key: "Time to First Token", value: percentileText(latency.get("ttftP50Ms"), latency.get("ttftP90Ms"), latency.get("ttftP99Ms")) },
+        Json { key: "End to End", value: percentileText(latency.get("latencyP50Ms"), latency.get("latencyP90Ms"), latency.get("latencyP99Ms")) },
+        Json { key: "Inter-token", value: percentileText(latency.get("itlP50Ms"), latency.get("itlP90Ms"), latency.get("itlP99Ms")) }
+    ])
+    utilItems := filterKv([
+        Json { key: "GPU", value: formatPercent(utilization.get("gpuUtilization")) },
+        Json { key: "GPU Memory", value: formatPercent(utilization.get("gpuMemoryUtilization")) },
+        Json { key: "CPU", value: formatPercent(utilization.get("cpuUtilization")) },
+        Json { key: "Memory", value: formatPercent(utilization.get("memoryUtilization")) },
+        Json { key: "Network", value: netVal.kind() == "number" ? fixed(netVal.asNum(), 1) + " Mbps" : "" }
+    ])
+    tokenItems := filterKv([
+        Json { key: "Input", value: countText(tokens.get("totalInputTokens")) },
+        Json { key: "Output", value: countText(tokens.get("totalOutputTokens")) },
+        Json { key: "Average Input / Request", value: rateText(tokens.get("avgInputTokens")) },
+        Json { key: "Average Output / Request", value: rateText(tokens.get("avgOutputTokens")) }
+    ])
+
+    var out: Json[] = []
+    if trafficItems.length > 0 {
+        out.push(Json { kind: "section", title: "Traffic (last 24 hours)", children: [Json { kind: "key-value-list", items: trafficItems }] })
+    }
+    if latencyItems.length > 0 {
+        out.push(Json { kind: "section", title: "Latency (p50 / p90 / p99)", children: [Json { kind: "key-value-list", items: latencyItems }] })
+    }
+    if utilItems.length > 0 {
+        out.push(Json { kind: "section", title: "Utilization", children: [Json { kind: "key-value-list", items: utilItems }] })
+    }
+    if tokenItems.length > 0 {
+        out.push(Json { kind: "section", title: "Tokens", children: [Json { kind: "key-value-list", items: tokenItems }] })
+    }
+    return out
+}
+
+func renderManagedEndpointDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    deployments := fields.num("deploymentCount")
+    var epItems: Json[] = [
+        Json { key: "Name", value: fields.text("name"), copyable: true },
+        Json { key: "Endpoint ID", value: fields.text("endpointId"), copyable: true }
+    ]
+    if fields.text("projectId") != "" { epItems.push(Json { key: "Project ID", value: fields.text("projectId"), copyable: true }) }
+    if fields.text("endpointType") != "" { epItems.push(Json { key: "Type", value: titleCase(fields.text("endpointType")) }) }
+    if fields.text("visibility") != "" { epItems.push(Json { key: "Visibility", value: titleCase(fields.text("visibility")) }) }
+    epItems.push(Json { key: "Deployments", value: "" + deployments })
+    if fields.text("etag") != "" { epItems.push(Json { key: "ETag", value: fields.text("etag") }) }
+    if fields.text("createdAt") != "" { epItems.push(Json { key: "Created", value: fields.text("createdAt") }) }
+    if fields.text("updatedAt") != "" { epItems.push(Json { key: "Updated", value: fields.text("updatedAt") }) }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Endpoint",
+            children: [Json { kind: "key-value-list", items: epItems }]
+        }
+    ]
+    for s in renderDeploymentSections(resource) { sections.push(s) }
+    for s in renderAnalyticsSections(resource) { sections.push(s) }
+    sections.push(Json {
+        kind: "section",
+        title: "Deleting this endpoint",
+        children: [Json {
+            kind: "text",
+            content: "Deleting takes the endpoint's deployments out of its traffic split and removes them, then the endpoint. A deployment still running is scaled to zero first; if it has not stopped yet, delete the endpoint again once it has.",
+            variant: "muted"
+        }]
+    })
+
+    return Json {
+        logs: Json { defaultTailLines: 500 },
+        title: resource.text("displayName"),
+        subtitle: "Dedicated Managed Inference endpoint (v2)",
+        status: Json {
+            kind: "status-dot",
+            status: deployments > 0 ? "healthy" : "info",
+            label: "" + deployments + " deployment" + (deployments == 1 ? "" : "s")
+        },
+        sections,
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderClusterDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    mapped := mapClusterStatus(fields.text("status"))
+    fText := (k: string) => fields.get(k).present() ? fields.get(k).asText() : ""
+
+    clusterItems := filterKv([
+        Json { key: "Cluster ID", value: fText("clusterId"), copyable: true },
+        Json { key: "Name", value: fText("clusterName") },
+        Json { key: "Status", value: mapped.text("label") },
+        Json { key: "Type", value: fText("clusterType") != "" ? titleCase(fText("clusterType")) : "" },
+        Json { key: "Region", value: fText("region") },
+        Json { key: "Billing", value: fText("billingType") != "" ? titleCase(fText("billingType")) : "" },
+        Json { key: "Created", value: fText("createdAt") }
+    ])
+    capItems := filterKv([
+        Json { key: "GPU Type", value: fText("gpuType") != "" ? gpuTypeLabel(fText("gpuType")) : "" },
+        Json { key: "GPUs", value: fText("numGpus") },
+        Json { key: "Reserved GPUs", value: fText("numReservedGpus") },
+        Json { key: "Preemptible GPUs (requested)", value: fText("desiredPreemptibleGpus") },
+        Json { key: "Preemptible GPUs (allocated)", value: fText("allocatedPreemptibleGpus") },
+        Json { key: "GPU Worker Nodes", value: fText("gpuWorkerCount") },
+        Json { key: "CPU Worker Nodes", value: fText("numCpuWorkers") },
+        Json { key: "Control Plane Nodes", value: fText("controlPlaneCount") }
+    ])
+    swItems := filterKv([
+        Json { key: "NVIDIA Driver", value: fText("nvidiaDriverVersion") },
+        Json { key: "CUDA", value: fText("cudaVersion") }
+    ])
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Cluster", children: [Json { kind: "key-value-list", items: clusterItems }] },
+        Json { kind: "section", title: "Capacity", children: [Json { kind: "key-value-list", items: capItems }] },
+        Json { kind: "section", title: "Software", children: [Json { kind: "key-value-list", items: swItems }] }
+    ]
+
+    if fText("reservationStartTime") != "" || fText("reservationEndTime") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Reservation",
+            children: [Json {
+                kind: "key-value-list",
+                items: filterKv([
+                    Json { key: "Starts", value: fText("reservationStartTime") },
+                    Json { key: "Ends", value: fText("reservationEndTime") }
+                ])
+            }]
+        })
+    }
+
+    workers := parseStashArray(resource.get("resolvedOutputs").text("__workers__"))
+    if workers.length > 0 {
+        var wRows: Json[] = []
+        for node in workers {
+            wRows.push(Json {
+                cells: Json {
+                    host: node.text("host"),
+                    status: node.text("status") != "" ? splitPascal(node.text("status")) : "",
+                    gpus: node.get("gpus").present() ? node.get("gpus").asText() : "",
+                    cpus: node.get("cpus").present() ? node.get("cpus").asText() : "",
+                    memory: node.get("memoryGib").present() ? node.get("memoryGib").asText() + " GiB" : ""
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "GPU Worker Nodes",
+            children: [Json {
+                kind: "table",
+                emphasizeFirstColumn: true,
+                columns: [
+                    Json { key: "host", label: "Host", mono: true },
+                    Json { key: "status", label: "Status" },
+                    Json { key: "gpus", label: "GPUs", width: "narrow" },
+                    Json { key: "cpus", label: "CPU Cores", width: "narrow" },
+                    Json { key: "memory", label: "Memory", width: "narrow" }
+                ],
+                rows: wRows
+            }]
+        })
+    }
+
+    volumes := parseStashArray(resource.get("resolvedOutputs").text("__volumes__"))
+    if volumes.length > 0 {
+        var vRows: Json[] = []
+        for vol in volumes {
+            vRows.push(Json {
+                cells: Json {
+                    name: vol.text("name"),
+                    id: vol.text("id"),
+                    size: vol.get("sizeTib").present() ? vol.get("sizeTib").asText() + " TiB" : "",
+                    status: vol.text("status") != "" ? titleCase(vol.text("status")) : ""
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Shared Volumes",
+            children: [Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Name" },
+                    Json { key: "id", label: "Volume ID", mono: true },
+                    Json { key: "size", label: "Size", width: "narrow" },
+                    Json { key: "status", label: "Status" }
+                ],
+                rows: vRows
+            }]
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["GPU cluster", fields.text("region")]),
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections,
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderVolumeDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    mapped := mapVolumeStatus(fields.text("status"))
+    var items: Json[] = [
+        Json { key: "Volume ID", value: fields.text("volumeId"), copyable: true },
+        Json { key: "Name", value: fields.text("volumeName") != "" ? fields.text("volumeName") : resource.text("displayName") }
+    ]
+    if fields.get("sizeTib").present() { items.push(Json { key: "Size", value: fields.get("sizeTib").asText() + " TiB" }) }
+    items.push(Json { key: "Status", value: mapped.text("label") })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Shared volume",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Volume",
+                children: [
+                    Json { kind: "key-value-list", items },
+                    Json {
+                        kind: "text",
+                        content: "Together refuses to delete a volume that is still attached to a cluster, so delete the cluster using it first.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderFineTuneDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    mapped := mapFineTuneStatus(status)
+    cancellable := includes(["pending", "queued", "running", "compressing", "uploading"], status)
+
+    var jobItems: Json[] = [
+        Json { key: "Job ID", value: fields.text("jobId"), copyable: true },
+        Json { key: "Status", value: mapped.text("label") }
+    ]
+    if fields.text("baseModel") != "" { jobItems.push(Json { key: "Base Model", value: fields.text("baseModel") }) }
+    if fields.text("outputName") != "" { jobItems.push(Json { key: "Output Model", value: fields.text("outputName"), copyable: true }) }
+    if fields.text("trainingFile") != "" { jobItems.push(Json { key: "Training File", value: fields.text("trainingFile"), copyable: true }) }
+    if fields.text("validationFile") != "" { jobItems.push(Json { key: "Validation File", value: fields.text("validationFile") }) }
+
+    var hpItems: Json[] = []
+    if fields.text("trainingType") != "" { hpItems.push(Json { key: "Training Type", value: titleCase(fields.text("trainingType")) }) }
+    if fields.get("loraRank").present() { hpItems.push(Json { key: "LoRA Rank", value: fields.get("loraRank").asText() }) }
+    if fields.get("epochs").present() { hpItems.push(Json { key: "Epochs", value: fields.get("epochs").asText() }) }
+    if fields.get("batchSize").present() { hpItems.push(Json { key: "Batch Size", value: fields.get("batchSize").asText() }) }
+    if fields.get("learningRate").present() { hpItems.push(Json { key: "Learning Rate", value: fields.get("learningRate").asText() }) }
+
+    var billItems: Json[] = []
+    if fields.get("tokenCount").present() { billItems.push(Json { key: "Tokens Processed", value: formatNumber(fields.num("tokenCount")) }) }
+    if fields.get("totalPrice").present() { billItems.push(Json { key: "Job Price", value: "$" + fixed(fields.num("totalPrice"), 2) }) }
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Job", children: [Json { kind: "key-value-list", items: jobItems }] },
+        Json { kind: "section", title: "Hyperparameters", children: [Json { kind: "key-value-list", items: hpItems }] },
+        Json {
+            kind: "section",
+            title: "Billing",
+            children: [
+                Json { kind: "key-value-list", items: billItems },
+                Json {
+                    kind: "text",
+                    content: "This is the price of this single job, reported by the fine-tuning API. Account-wide spend, fine-tuning included, is in Costs.",
+                    variant: "muted"
+                }
+            ]
+        }
+    ]
+
+    checkpoints := parseStashArray(resource.get("resolvedOutputs").text("__checkpoints__"))
+    if checkpoints.length > 0 {
+        var cpRows: Json[] = []
+        for cp in checkpoints {
+            cpRows.push(Json {
+                cells: Json {
+                    step: cp.get("step").present() ? cp.get("step").asText() : "",
+                    "type": cp.text("checkpoint_type"),
+                    name: cp.text("object_name") != "" ? cp.text("object_name") : cp.text("path"),
+                    created: cp.text("created_at")
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Checkpoints",
+            children: [Json {
+                kind: "table",
+                columns: [
+                    Json { key: "step", label: "Step", width: "narrow" },
+                    Json { key: "type", label: "Checkpoint" },
+                    Json { key: "name", label: "Model Name", mono: true, width: "wide" },
+                    Json { key: "created", label: "Created" }
+                ],
+                rows: cpRows
+            }]
+        })
+    }
+
+    rawEvents := parseStashArray(resource.get("resolvedOutputs").text("__events__"))
+    if rawEvents.length > 0 {
+        sortedEvents := sorted(rawEvents, (a: Json, b: Json) => compareText(b.text("created_at"), a.text("created_at")))
+        capped := sortedEvents.length > 50 ? slice(sortedEvents, 0, 50) : sortedEvents
+        var evRows: Json[] = []
+        for ev in capped {
+            lvl := stripPrefix(stripPrefix(ev.text("level"), "legacy_i"), "legacy_")
+            evRows.push(Json {
+                cells: Json {
+                    time: ev.text("created_at"),
+                    level: lvl != "" ? titleCase(lvl) : "",
+                    "type": ev.text("type") != "" ? titleCase(ev.text("type")) : "",
+                    message: ev.text("message")
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Events",
+            children: [Json {
+                kind: "table",
+                columns: [
+                    Json { key: "time", label: "Time" },
+                    Json { key: "level", label: "Level", width: "narrow" },
+                    Json { key: "type", label: "Event" },
+                    Json { key: "message", label: "Message", width: "wide" }
+                ],
+                rows: evRows
+            }]
+        })
+    }
+
+    var headerActions: Json[] = []
+    if cancellable {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Cancel",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel this fine-tuning job? Progress is lost and you are billed for the tokens already processed.",
+                successMessage: "Cancellation requested."
+            }
+        })
+    }
+    headerActions.push(refreshAction())
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Fine-tuning job",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections,
+        headerActions
+    }
+}
+
+func renderFileDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var items: Json[] = [
+        Json { key: "File ID", value: fields.text("fileId"), copyable: true },
+        Json { key: "Filename", value: fields.text("filename") != "" ? fields.text("filename") : resource.text("displayName") }
+    ]
+    if fields.text("purpose") != "" { items.push(Json { key: "Purpose", value: fields.text("purpose") }) }
+    if fields.text("fileType") != "" { items.push(Json { key: "Format", value: fields.text("fileType") }) }
+    if fields.get("bytes").present() { items.push(Json { key: "Size", value: formatBytes(fields.num("bytes")) }) }
+    if fields.get("lineCount").present() { items.push(Json { key: "Lines", value: formatNumber(fields.num("lineCount")) }) }
+    if fields.text("processingStatus") != "" { items.push(Json { key: "Processing Status", value: titleCase(fields.text("processingStatus")) }) }
+    if fields.text("createdAt") != "" { items.push(Json { key: "Uploaded", value: fields.text("createdAt") }) }
+
+    var children: Json[] = [Json { kind: "key-value-list", items }]
+    if fields.text("validationError") != "" {
+        children.push(Json { kind: "text", content: fields.text("validationError"), variant: "mono" })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Uploaded dataset",
+        status: Json {
+            kind: "status-dot",
+            status: fields.text("validationError") != "" ? "error" : "info",
+            label: formatBytes(fields.num("bytes"))
+        },
+        sections: [Json { kind: "section", title: "File", children }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderBatchDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    mapped := mapBatchStatus(status)
+    cancellable := status == "VALIDATING" || status == "IN_PROGRESS"
+
+    var batchItems: Json[] = [
+        Json { key: "Batch ID", value: fields.text("batchId"), copyable: true },
+        Json { key: "Status", value: mapped.text("label") }
+    ]
+    if fields.text("endpoint") != "" { batchItems.push(Json { key: "Endpoint", value: fields.text("endpoint") }) }
+    if fields.text("model") != "" { batchItems.push(Json { key: "Model", value: fields.text("model") }) }
+    if fields.get("progress").present() { batchItems.push(Json { key: "Progress", value: fixed(fields.num("progress"), 0) + "%" }) }
+    if fields.text("jobDeadline") != "" { batchItems.push(Json { key: "Deadline", value: fields.text("jobDeadline") }) }
+    if fields.text("createdAt") != "" { batchItems.push(Json { key: "Created", value: fields.text("createdAt") }) }
+    if fields.text("completedAt") != "" { batchItems.push(Json { key: "Completed", value: fields.text("completedAt") }) }
+
+    var fileItems: Json[] = []
+    if fields.text("inputFileId") != "" { fileItems.push(Json { key: "Input File", value: fields.text("inputFileId"), copyable: true }) }
+    if fields.text("outputFileId") != "" { fileItems.push(Json { key: "Output File", value: fields.text("outputFileId"), copyable: true }) }
+    if fields.text("errorFileId") != "" { fileItems.push(Json { key: "Error File", value: fields.text("errorFileId"), copyable: true }) }
+    if fields.get("fileSizeBytes").present() { fileItems.push(Json { key: "Input Size", value: formatBytes(fields.num("fileSizeBytes")) }) }
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Batch", children: [Json { kind: "key-value-list", items: batchItems }] },
+        Json { kind: "section", title: "Files", children: [Json { kind: "key-value-list", items: fileItems }] }
+    ]
+    if fields.text("error") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Error",
+            children: [Json { kind: "text", content: fields.text("error"), variant: "mono" }]
+        })
+    }
+
+    var headerActions: Json[] = []
+    if cancellable {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Cancel",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel this batch job? Completed rows are still billed.",
+                successMessage: "Cancellation requested."
+            }
+        })
+    }
+    headerActions.push(refreshAction())
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Batch job",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections,
+        headerActions
+    }
+}
+
+func renderEvaluationDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    mapped := mapEvaluationStatus(fields.text("status"))
+    var items: Json[] = [
+        Json { key: "Workflow ID", value: fields.text("workflowId"), copyable: true },
+        Json { key: "Status", value: mapped.text("label") }
+    ]
+    if fields.text("type") != "" { items.push(Json { key: "Type", value: titleCase(fields.text("type")) }) }
+    if fields.text("model") != "" { items.push(Json { key: "Model", value: fields.text("model") }) }
+    if fields.text("judgeModel") != "" { items.push(Json { key: "Judge Model", value: fields.text("judgeModel") }) }
+    if fields.text("ownerId") != "" { items.push(Json { key: "Owner", value: fields.text("ownerId") }) }
+    if fields.text("createdAt") != "" { items.push(Json { key: "Created", value: fields.text("createdAt") }) }
+    if fields.text("updatedAt") != "" { items.push(Json { key: "Updated", value: fields.text("updatedAt") }) }
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Evaluation", children: [Json { kind: "key-value-list", items }] }
+    ]
+    if fields.text("parameters") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Parameters",
+            children: [Json { kind: "text", content: fields.text("parameters"), variant: "mono", copyable: true }]
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Evaluation job",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections,
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderHardwareDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    cents := fields.get("centsPerMinute")
+    availability := fields.text("availability")
+    var items: Json[] = [
+        Json { key: "Hardware ID", value: fields.text("hardwareId"), copyable: true }
+    ]
+    if fields.text("gpuType") != "" { items.push(Json { key: "GPU Type", value: fields.text("gpuType") }) }
+    if fields.get("gpuCount").present() { items.push(Json { key: "GPU Count", value: fields.get("gpuCount").asText() }) }
+    if fields.get("gpuMemoryGb").present() { items.push(Json { key: "GPU Memory", value: fields.get("gpuMemoryGb").asText() + " GB" }) }
+    if fields.text("gpuLink") != "" { items.push(Json { key: "Interconnect", value: fields.text("gpuLink") }) }
+    if cents.present() {
+        hourly := fixed((cents.asNum() / 100) * 60, 2)
+        items.push(Json { key: "Price", value: cents.asText() + "¢/minute (≈ $" + hourly + "/hour)" })
+    }
+    if availability != "" { items.push(Json { key: "Availability", value: titleCase(availability) }) }
+    if fields.text("updatedAt") != "" { items.push(Json { key: "Updated", value: fields.text("updatedAt") }) }
+
+    var children: Json[] = [Json { kind: "key-value-list", items }]
+    if availability == "" {
+        children.push(Json {
+            kind: "text",
+            content: "Availability is only reported when the hardware list is queried for a specific model, so it is blank here. Together shows live availability on the create-endpoint form.",
+            variant: "muted"
+        })
+    }
+
+    var st = Json { kind: "status-dot", status: availability == "available" ? "healthy" : "info" }
+    if availability != "" { st = st.set("label", jsonValue(titleCase(availability))) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "GPU configuration",
+        status: st,
+        sections: [Json { kind: "section", title: "Hardware", children }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderGenericDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var items: Json[] = []
+    for k in fields.keys() {
+        items.push(Json { key: k, value: fields.get(k).asText() })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.text("resourceTypeId"),
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [Json { kind: "section", title: "Details", children: [Json { kind: "key-value-list", items }] }],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderTogetherDetail(resource: Json, resourceTypes: Json[]) Json {
+    rtId := resource.text("resourceTypeId")
+    var body = Json {}
+    if rtId == "model" { body = renderModelDetail(resource) }
+    else if rtId == "endpoint" { body = renderEndpointDetail(resource) }
+    else if rtId == "managed-endpoint" { body = renderManagedEndpointDetail(resource) }
+    else if rtId == "fine-tune" { body = renderFineTuneDetail(resource) }
+    else if rtId == "file" { body = renderFileDetail(resource) }
+    else if rtId == "batch" { body = renderBatchDetail(resource) }
+    else if rtId == "evaluation" { body = renderEvaluationDetail(resource) }
+    else if rtId == "hardware" { body = renderHardwareDetail(resource) }
+    else if rtId == "gpu-cluster" { body = renderClusterDetail(resource) }
+    else if rtId == "shared-volume" { body = renderVolumeDetail(resource) }
+    else { body = renderGenericDetail(resource) }
+    return withDetailMetricsCapability(body, resourceTypes, rtId, 0)
+}
+
+export func renderTogetherSidebar(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    id := resource.text("id")
+    label := resource.text("displayName")
+
+    if rtId == "endpoint" {
+        mapped := mapEndpointState(fields.text("state"))
+        return Json { id, label, status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") } }
+    }
+    if rtId == "fine-tune" {
+        mapped := mapFineTuneStatus(fields.text("status"))
+        return Json { id, label, status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") } }
+    }
+    if rtId == "batch" {
+        mapped := mapBatchStatus(fields.text("status"))
+        return Json { id, label, status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") } }
+    }
+    if rtId == "evaluation" {
+        mapped := mapEvaluationStatus(fields.text("status"))
+        return Json { id, label, status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") } }
+    }
+    if rtId == "model" {
+        mType := fields.text("type")
+        var st = Json { kind: "status-dot", status: "info" }
+        if mType != "" { st = st.set("label", jsonValue(titleCase(mType))) }
+        return Json { id, label, status: st }
+    }
+    if rtId == "hardware" {
+        avail := fields.text("availability")
+        var st = Json { kind: "status-dot", status: avail == "available" ? "healthy" : "info" }
+        if avail != "" { st = st.set("label", jsonValue(titleCase(avail))) }
+        return Json { id, label, status: st }
+    }
+    if rtId == "file" {
+        return Json { id, label, status: Json { kind: "status-dot", status: "info", label: formatBytes(fields.num("bytes")) } }
+    }
+    if rtId == "gpu-cluster" {
+        mapped := mapClusterStatus(fields.text("status"))
+        return Json { id, label, status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") } }
+    }
+    if rtId == "shared-volume" {
+        mapped := mapVolumeStatus(fields.text("status"))
+        return Json { id, label, status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") } }
+    }
+    return Json { id, label, status: Json { kind: "status-dot", status: "info" } }
+}

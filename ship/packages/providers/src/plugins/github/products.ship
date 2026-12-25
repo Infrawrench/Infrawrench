@@ -1,0 +1,266 @@
+import {
+    trim, toLower, toUpper, startsWith, contains, split, join,
+    substring, len, trimEndChars
+} from "std/str"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+
+export func normalizeId(raw: string) string {
+    s := toLower(trim(raw))
+    if s == "" { return "" }
+    var out = ""
+    var prevUnderscore = false
+    n := len(s)
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyz0123456789", ch) {
+            out = out + ch
+            prevUnderscore = false
+        } else if !prevUnderscore && len(out) > 0 {
+            out = out + "_"
+            prevUnderscore = true
+        }
+        i = i + 1
+    }
+    return trimEndChars(out, "_")
+}
+
+export func products() Json[] {
+    return [
+        Json { id: "actions", label: "Actions" },
+        Json { id: "packages", label: "Packages" },
+        Json { id: "codespaces", label: "Codespaces" },
+        Json { id: "copilot", label: "Copilot" },
+        Json { id: "ghas", label: "Advanced Security" },
+        Json { id: "ghec", label: "Enterprise Cloud" },
+        Json { id: "sandbox", label: "Copilot Sandboxes" }
+    ]
+}
+
+export func skus() string[] {
+    return [
+        "actions_cache_storage",
+        "actions_custom_image_storage",
+        "actions_linux",
+        "actions_linux_16_core",
+        "actions_linux_16_core_arm",
+        "actions_linux_2_core_advanced",
+        "actions_linux_2_core_arm",
+        "actions_linux_32_core",
+        "actions_linux_32_core_arm",
+        "actions_linux_4_core",
+        "actions_linux_4_core_arm",
+        "actions_linux_4_core_gpu",
+        "actions_linux_64_core",
+        "actions_linux_64_core_arm",
+        "actions_linux_8_core",
+        "actions_linux_8_core_arm",
+        "actions_linux_96_core",
+        "actions_linux_arm",
+        "actions_linux_slim",
+        "actions_macos",
+        "actions_macos_l",
+        "actions_macos_xl",
+        "actions_storage",
+        "actions_windows",
+        "actions_windows_16_core",
+        "actions_windows_16_core_arm",
+        "actions_windows_2_core",
+        "actions_windows_2_core_advanced",
+        "actions_windows_2_core_arm",
+        "actions_windows_32_core",
+        "actions_windows_32_core_arm",
+        "actions_windows_4_core",
+        "actions_windows_4_core_arm",
+        "actions_windows_4_core_gpu",
+        "actions_windows_64_core",
+        "actions_windows_64_core_arm",
+        "actions_windows_8_core",
+        "actions_windows_8_core_arm",
+        "actions_windows_96_core",
+        "actions_windows_arm",
+        "codespaces_compute_d2",
+        "codespaces_compute_d4",
+        "codespaces_compute_d8",
+        "codespaces_compute_d16",
+        "codespaces_compute_d32",
+        "codespaces_prebuild_storage",
+        "codespaces_storage",
+        "copilot_for_business",
+        "copilot_enterprise",
+        "copilot_standalone",
+        "copilot_ai_credit",
+        "coding_agent_ai_credit",
+        "premium_requests",
+        "ghas_licenses",
+        "ghas_code_security_licenses",
+        "ghas_secret_protection_licenses",
+        "code_quality_licenses",
+        "code_quality_ai_credit",
+        "sandbox_linux",
+        "sandbox_memory",
+        "sandbox_snapshot",
+        "ghec_licenses",
+        "git_lfs_bandwidth",
+        "git_lfs_storage",
+        "models_inference",
+        "packages_bandwidth",
+        "packages_storage",
+        "spark_ai_credits"
+    ]
+}
+
+func knownProductLabel(id: string) string {
+    if id == "actions" { return "Actions" }
+    if id == "packages" { return "Packages" }
+    if id == "codespaces" { return "Codespaces" }
+    if id == "copilot" { return "Copilot" }
+    if id == "ghas" { return "Advanced Security" }
+    if id == "ghec" { return "Enterprise Cloud" }
+    if id == "sandbox" { return "Copilot Sandboxes" }
+    if id == "git_lfs" || id == "lfs" { return "Git LFS" }
+    if id == "github_advanced_security" || id == "advanced_security" { return "Advanced Security" }
+    if id == "copilot_ai_credits" || id == "ai_credits" { return "Copilot" }
+    if id == "code_quality" { return "Code Quality" }
+    if id == "models" { return "Models" }
+    if id == "spark" { return "Spark" }
+    return ""
+}
+
+export func productLabel(rawProduct: string, rawSku: string) string {
+    product := normalizeId(rawProduct)
+    sku := normalizeId(rawSku)
+    if startsWith(sku, "git_lfs") { return "Git LFS" }
+    known := knownProductLabel(product)
+    if known != "" { return known }
+    if startsWith(sku, "actions_") { return "Actions" }
+    if startsWith(sku, "codespaces_") { return "Codespaces" }
+    if startsWith(sku, "packages_") { return "Packages" }
+    if startsWith(sku, "ghas_") { return "Advanced Security" }
+    if startsWith(sku, "copilot") || contains(sku, "premium_request") { return "Copilot" }
+    trimmed := trim(rawProduct)
+    return trimmed != "" ? trimmed : "Other"
+}
+
+func wordLabel(word: string) string {
+    if word == "macos" { return "macOS" }
+    if word == "arm" { return "Arm" }
+    if word == "gpu" { return "GPU" }
+    if word == "ghas" { return "Advanced Security" }
+    if word == "ghec" { return "Enterprise Cloud" }
+    if word == "lfs" { return "LFS" }
+    if word == "ai" { return "AI" }
+    if word == "l" { return "L" }
+    if word == "xl" { return "XL" }
+    if len(word) == 0 { return "" }
+    return toUpper(substring(word, 0, 1)) + substring(word, 1, len(word))
+}
+
+export func skuLabel(rawSku: string) string {
+    sku := normalizeId(rawSku)
+    if sku == "" { return "" }
+    if sku == "copilot_for_business" { return "Copilot Business" }
+    if sku == "copilot_enterprise" { return "Copilot Enterprise" }
+    parts := split(sku, "_")
+    var out: string[] = []
+    var i = 0
+    for i < parts.length {
+        p := parts[i]
+        if testPattern("^\\d+$", "", p) && i + 1 < parts.length && parts[i + 1] == "core" {
+            out.push(p + "-core")
+            i = i + 2
+            continue
+        }
+        if testPattern("^d\\d+$", "", p) {
+            out.push(substring(p, 1, len(p)) + "-core")
+            i = i + 1
+            continue
+        }
+        out.push(wordLabel(p))
+        i = i + 1
+    }
+    return join(out, " ")
+}
+
+export func runnerOs(rawSku: string) string {
+    sku := normalizeId(rawSku)
+    if !startsWith(sku, "actions_") || contains(sku, "storage") { return "" }
+    if contains(sku, "linux") { return "Linux" }
+    if contains(sku, "windows") { return "Windows" }
+    if contains(sku, "macos") { return "macOS" }
+    return ""
+}
+
+export func hostedRunnerSku(platform: string, cores: number) string {
+    p := toLower(platform)
+    var os = ""
+    if startsWith(p, "linux") {
+        os = "linux"
+    } else if startsWith(p, "win") {
+        os = "windows"
+    }
+    if os == "" || cores <= 0 { return "" }
+    arm := contains(p, "arm")
+    if cores == 2 {
+        if arm { return "actions_" + os + "_2_core_arm" }
+        return os == "linux" ? "actions_linux" : "actions_windows_2_core"
+    }
+    sku := "actions_" + os + "_" + cores + "_core" + (arm ? "_arm" : "")
+    return includes(skus(), sku) ? sku : ""
+}
+
+export func budgetProductOptions() Json[] {
+    var out: Json[] = [
+        Json { id: "bundle:ai_credits", label: "All AI credits", description: "Every AI-credit SKU" }
+    ]
+    for p in products() {
+        out.push(Json {
+            id: "product:" + p.text("id"),
+            label: p.text("label") + " (all SKUs)",
+            description: "Product"
+        })
+    }
+    for s in skus() {
+        out.push(Json {
+            id: "sku:" + s,
+            label: skuLabel(s),
+            description: s
+        })
+    }
+    return out
+}
+
+export func parseBudgetProduct(value: string) Json {
+    parts := split(value, ":")
+    kind := parts.length > 0 ? parts[0] : ""
+    var restParts: string[] = []
+    var i = 1
+    for i < parts.length {
+        restParts.push(parts[i])
+        i = i + 1
+    }
+    sku := join(restParts, ":")
+    if kind == "bundle" {
+        return Json { type: "BundlePricing", sku: sku != "" ? sku : "ai_credits" }
+    }
+    if kind == "product" {
+        return Json { type: "ProductPricing", sku }
+    }
+    if kind == "sku" {
+        return Json { type: "SkuPricing", sku }
+    }
+    for p in products() {
+        if p.text("id") == value {
+            return Json { type: "ProductPricing", sku: value }
+        }
+    }
+    return Json { type: "SkuPricing", sku: value }
+}
+
+export func budgetProductLabel(typeVal: string, sku: string) string {
+    if typeVal == "BundlePricing" { return "AI credits" }
+    if typeVal == "ProductPricing" { return productLabel(sku, "") }
+    label := skuLabel(sku)
+    return label != "" ? label : sku
+}

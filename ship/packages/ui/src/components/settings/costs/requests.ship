@@ -1,0 +1,103 @@
+import { readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { orgRequest } from "../../organization"
+import { textOr } from "../../records"
+import { centreRows } from "./centres"
+import { exportRunResult } from "./exportModel"
+
+export func readList(org: string, token: string, path: string, label: string) Json {
+    data := readJson(loadSettingsRawJson(org,token,path))
+    if data.kind() == "array" { return data }
+    return Json { error: textOr(data.text("error"),"Failed to load " + label) }
+}
+
+export func dimensionValues(org: string, token: string, name: string, tag: string, exclude: string) Json {
+    path := "/costs/dimensions?dimension=" + encodeUrlComponent(name) + (tag == "" ? "" : "&tagKey=" + encodeUrlComponent(tag))
+    raw := readJson(loadSettingsRawJson(org,token,path))
+    if raw.get("values").kind() != "array" { return Json { error: "Couldn’t load values." } }
+    var values: Json[] = []
+    for entry in raw.rows("values") {
+        value := textOr(entry.text("value"),entry.asText())
+        if value == "" || (name == "virtual-tag-keys" && exclude == value) { continue }
+        values.push(Json { value, label: textOr(entry.text("label"),value) })
+    }
+    return Json { values }
+}
+
+export func pageData(org: string, token: string, section: string) Json {
+    rows := readList(org,token,"/" + section,Json {
+        "cost-centres": "cost centres", "billing-rules": "billing rules", "cost-exports": "cost exports",
+        "virtual-tags": "virtual tags", "custom-cost-sources": "custom cost sources"
+    }.text(section))
+    if rows.text("error") != "" { return rows }
+    if section == "cost-centres" {
+        rules := readList(org,token,"/cost-centres/rules","allocation rules")
+        if rules.text("error") != "" { return rules }
+        return Json { items: centreRows(rows.list(),rules.list()), loaded: true }
+    }
+    if section == "billing-rules" {
+        centres := readList(org,token,"/cost-centres","cost centres")
+        if centres.text("error") != "" { return centres }
+        return Json { items: rows, centres: centreRows(centres.list(),[]), loaded: true }
+    }
+    return Json { items: rows, loaded: true }
+}
+
+// Picker failures should not hide the saved definitions.
+export func pageChoices(org: string, token: string, section: string, write: bool, invoices: bool) Json {
+    if section == "virtual-tags" {
+        return Json { metrics: readList(org,token,"/business-metrics","business metrics").list() }
+    }
+    if section == "cost-exports" && write {
+        return Json { sinks: readJson(loadSettingsRawJson(org,token,"/cost-exports/warehouse-sinks")).rows("sinks") }
+    }
+    if section == "billing-rules" {
+        var options = Json {}
+        for dim in ["account","provider","service","tag-keys"] {
+            options = options.set(dim,dimensionValues(org,token,dim,"","").rows("values"))
+        }
+        if invoices {
+            rows := readList(org,token,"/managed-accounts","customers")
+            if rows.kind() == "array" { options = options.set("customers",rows) }
+        }
+        return options
+    }
+    return Json {}
+}
+
+export func validObjectId(id: string) bool { return id != "" && id != "." && id != ".." }
+
+export func saveDefinition(org: string, token: string, section: string, id: string, data: Json) Json {
+    if id != "" && !validObjectId(id) { return Json { error: "Invalid record." } }
+    path := "/" + section + (id == "" ? "" : "/" + encodeUrlComponent(id))
+    return readJson(orgRequest(org,token,id == "" ? "POST" : "PUT",path,data.encode()))
+}
+
+export func removeDefinition(org: string, token: string, section: string, row: Json, upload: string) Json {
+    if !validObjectId(row.text("id")) { return Json { error: "Invalid record." } }
+    var path = "/" + section + "/" + encodeUrlComponent(row.text("id"))
+    if upload != "" {
+        if section != "custom-cost-sources" || !validObjectId(upload) { return Json { error: "Invalid upload." } }
+        path = path + "/uploads/" + encodeUrlComponent(upload)
+    }
+    return readJson(orgRequest(org,token,"DELETE",path,""))
+}
+
+export func runAction(org: string, token: string, section: string, job: Json) Json {
+    action := job.text("action")
+    if action == "reorder" && section == "billing-rules" {
+        response := readJson(orgRequest(org,token,"POST","/billing-rules/reorder",job.get("body").encode()))
+        if response.kind() == "array" { return Json { items: response } }
+        return Json { error: textOr(response.text("error"),"Failed to reorder rules") }
+    }
+    if action == "run" || action == "reprocess" {
+        row := job.get("row")
+        if !validObjectId(row.text("id")) { return Json { error: "Invalid record." } }
+        path := "/" + section + "/" + encodeUrlComponent(row.text("id")) + "/" + action
+        result := readJson(orgRequest(org,token,"POST",path,""))
+        return action == "reprocess" ? result : exportRunResult(row,result)
+    }
+    if !job.get("body").present() || (job.text("id") == "" && action != "add") { return Json { error: "Invalid settings action." } }
+    return saveDefinition(org,token,section,job.text("id"),job.get("body"))
+}

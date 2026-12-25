@@ -1,0 +1,349 @@
+{
+  "id": "coreweave",
+  "egressHosts": ["*.coreweave.com", "cwobject.com", "*.cwobject.com"],
+  "displayName": "CoreWeave",
+  "description": "GPU cloud. GPU-hours and estimated spend by cluster, instance type and capacity plan, CKS clusters, Node Pools, VPCs, AI Object Storage buckets, GPU utilization, and per-namespace GPU cost.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"28 -2 145 145\"><path fill=\"#0541E9\" d=\"M80.37,94.96h-20.66c-1.26,0-2.52-.79-3.28-2.1l-9.57-17.83c-.5-1.31-.5-2.62,0-3.67l9.57-17.83c.76-1.31,2.02-2.1,3.28-2.1h11.84c1.26,0,2.52-.79,3.28-2.1l8.57-16c.76-1.31-.25-2.88-1.51-2.88h-31.75c-2.77,0-5.04,1.57-6.55,3.93l-18.9,35.14c-1.26,2.36-1.26,5.24,0,7.6l18.9,34.88c1.26,2.36,3.78,3.93,6.55,3.93h40.57c1.51,0,2.27-1.57,1.51-2.88l-8.82-16.26c-.25-1.31-1.51-1.84-3.02-1.84Z\"/><path fill=\"currentColor\" d=\"M136.31,45.92l-8.06-14.16c-.76-1.31-2.52-1.31-3.28,0l-34.02,62.93c-.5,1.31-.5,2.62,0,3.67l8.82,16.52c.76,1.31,2.52,1.31,3.28,0l33.26-61.36c1.26-2.36,1.26-5.24,0-7.6Z\"/><path fill=\"#0541E9\" d=\"M95.24,74.77l10.08-18.62c.5-1.05.5-2.62,0-3.93l-11.59-20.72c-.76-1.31-2.52-1.31-3.28,0l-9.83,18.09c-.5,1.05-.5,2.62,0,3.67l11.34,21.24c.76,1.57,2.77,1.57,3.28.26Z\"/><path fill=\"currentColor\" d=\"M166.04,45.92l-8.06-14.16c-.76-1.31-2.52-1.31-3.28,0l-34.02,62.93c-.5,1.31-.5,2.62,0,3.67l9.07,16.52c.76,1.31,2.52,1.31,3.28,0l33.26-61.36c1.26-2.36,1.26-5.24-.25-7.6Z\"/></svg>",
+  "credentialFields": [
+    {
+      "key": "apiToken",
+      "label": "API Access Token",
+      "description": "A CoreWeave API access token from the Tokens page of the Cloud Console (it starts with CW-SECRET-). The same token reaches the Cloud API, each cluster's Kubernetes API and the metrics API, with its owner's IAM roles.",
+      "sensitive": true,
+      "placeholder": "CW-SECRET-…",
+      "helpLink": {
+        "label": "Create an API access token",
+        "url": "https://console.coreweave.com/tokens"
+      }
+    },
+    {
+      "key": "negotiatedRates",
+      "label": "Negotiated Rates (optional)",
+      "description": "Your contract prices, used instead of the published on-demand prices: instance type=USD per instance-hour, optionally per capacity plan (reserved/, spot/, flex/, on-demand/), plus storage= and objectStorage= (USD per GB-month) and ip= (USD per IP per month). Leave empty to use list prices.",
+      "sensitive": false,
+      "optional": true,
+      "multiline": true,
+      "placeholder": "gd-8xh100ib-i128=35.50, reserved/gb200-4x=30, storage=0.06"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "region", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 3,
+    "estimated": true
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "clusters",
+        "label": "CKS clusters and VPCs",
+        "description": "List clusters and VPCs (CKS Viewer); create, edit and delete them and manage Node Pools (CKS Admin).",
+        "requiredPermissions": [
+          {
+            "id": "CKS Viewer",
+            "label": "CKS Viewer"
+          },
+          {
+            "id": "CKS Admin",
+            "label": "CKS Admin"
+          }
+        ]
+      },
+      {
+        "id": "usage",
+        "product": "costs",
+        "label": "Usage and estimated cost",
+        "description": "Hourly billable usage from the FOCUS usage export, priced at your negotiated rates or the published list prices.",
+        "requiredPermissions": [
+          {
+            "id": "Billing Viewer",
+            "label": "Billing Viewer"
+          }
+        ]
+      },
+      {
+        "id": "object-storage",
+        "label": "AI Object Storage",
+        "description": "List buckets with their size, change bucket settings, create and delete buckets, browse objects and list access keys.",
+        "requiredPermissions": [
+          {
+            "id": "Object Storage Admin",
+            "label": "Object Storage Admin"
+          }
+        ]
+      },
+      {
+        "id": "metrics",
+        "label": "GPU metrics",
+        "description": "GPU utilization, tensor activity, memory and power charts.",
+        "requiredPermissions": [
+          {
+            "id": "Observability Viewer",
+            "label": "Observability Viewer"
+          }
+        ]
+      }
+    ],
+    "templateFormat": {
+      "label": "IAM roles",
+      "language": "text"
+    }
+  },
+  "statusFeed": {
+    "url": "https://status.coreweave.com/pages/5e126e998f2f032e1f8f0f4b/rss",
+    "format": "rss",
+    "statusPageUrl": "https://status.coreweave.com"
+  },
+  "priceCatalog": {
+    "requiresCredentials": false,
+    "source": {
+      "name": "CoreWeave pricing page",
+      "url": "https://www.coreweave.com/pricing"
+    },
+    "refreshHours": 168,
+    "regionScoped": false,
+    "services": [
+      {
+        "id": "gpu-instances",
+        "label": "GPU instances",
+        "family": "gpu"
+      },
+      {
+        "id": "cpu-instances",
+        "label": "CPU instances",
+        "family": "compute"
+      }
+    ],
+    "regions": [
+      {
+        "id": "US-EAST-04A",
+        "label": "US-EAST-04A",
+        "area": "north-america"
+      },
+      {
+        "id": "CA-EAST-01A",
+        "label": "CA-EAST-01A",
+        "area": "north-america"
+      },
+      {
+        "id": "RNO2A",
+        "label": "RNO2A (Reno, NV)",
+        "area": "north-america"
+      },
+      {
+        "id": "US-CENTRAL-01A",
+        "label": "US-CENTRAL-01A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-CENTRAL-02A",
+        "label": "US-CENTRAL-02A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-CENTRAL-03A",
+        "label": "US-CENTRAL-03A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-CENTRAL-04A",
+        "label": "US-CENTRAL-04A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-CENTRAL-05A",
+        "label": "US-CENTRAL-05A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-CENTRAL-06A",
+        "label": "US-CENTRAL-06A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-CENTRAL-07A",
+        "label": "US-CENTRAL-07A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-CENTRAL-08A",
+        "label": "US-CENTRAL-08A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-CENTRAL-08B",
+        "label": "US-CENTRAL-08B",
+        "area": "north-america"
+      },
+      {
+        "id": "US-CENTRAL-09A",
+        "label": "US-CENTRAL-09A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-CENTRAL-10A",
+        "label": "US-CENTRAL-10A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-CENTRAL-11A",
+        "label": "US-CENTRAL-11A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-01A",
+        "label": "US-EAST-01A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-02A",
+        "label": "US-EAST-02A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-02B",
+        "label": "US-EAST-02B",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-03A",
+        "label": "US-EAST-03A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-04B",
+        "label": "US-EAST-04B",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-05A",
+        "label": "US-EAST-05A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-06A",
+        "label": "US-EAST-06A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-07A",
+        "label": "US-EAST-07A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-08A",
+        "label": "US-EAST-08A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-09A",
+        "label": "US-EAST-09A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-10A",
+        "label": "US-EAST-10A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-11A",
+        "label": "US-EAST-11A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-12A",
+        "label": "US-EAST-12A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-13A",
+        "label": "US-EAST-13A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-14A",
+        "label": "US-EAST-14A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-15A",
+        "label": "US-EAST-15A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-EAST-17A",
+        "label": "US-EAST-17A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-WEST-01A",
+        "label": "US-WEST-01A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-WEST-02A",
+        "label": "US-WEST-02A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-WEST-02B",
+        "label": "US-WEST-02B",
+        "area": "north-america"
+      },
+      {
+        "id": "US-WEST-03A",
+        "label": "US-WEST-03A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-WEST-04A",
+        "label": "US-WEST-04A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-WEST-05A",
+        "label": "US-WEST-05A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-WEST-06A",
+        "label": "US-WEST-06A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-WEST-07A",
+        "label": "US-WEST-07A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-WEST-08A",
+        "label": "US-WEST-08A",
+        "area": "north-america"
+      },
+      {
+        "id": "US-WEST-09B",
+        "label": "US-WEST-09B",
+        "area": "north-america"
+      },
+      {
+        "id": "US-WEST-10A",
+        "label": "US-WEST-10A",
+        "area": "north-america"
+      }
+    ]
+  },
+  "rateLimit": {
+    "capacity": 10,
+    "refillPerSecond": 2
+  }
+}

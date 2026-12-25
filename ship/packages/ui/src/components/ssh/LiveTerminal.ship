@@ -1,0 +1,95 @@
+import { concat, slice } from "std/collections"
+import { consoleSession } from "@infrawrench/ship-providers/live/console"
+import { localKubeSession } from "@infrawrench/ship-providers/live/local"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { readJson, jsonField } from "std/json"
+import { session } from "std/session"
+import { externalSource } from "std/signal"
+import { openExternalUrl } from "std/app"
+import { terminalRead, terminalWrite } from "std/terminal"
+import { uuid } from "std/crypto"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+
+// Whether this side has something to tell the session. A queued message goes
+// before anything typed.
+export struct Line {
+    say: (message: string) => void
+    write: (packet: string) => void
+}
+
+export func liveTicket(org: string, token: string) string { return orgRequest(org, token, "POST", "/ws-token", "") }
+
+// One terminal that is not an SSH tab: a pod, k9s, or a shared console.
+// `grid` fixes its size, as {"cols":80,"rows":24}, or is "".
+export func LiveTerminal(org: string, token: string, instance: string, config: string, grid: string, active: bool, begin: (line: Line) => void, event: (line: string) => void) {
+    channel := externalSource()
+    var owner = ""
+    var sid = ""
+    var options = ""
+    var status = ""
+    var problem = ""
+    var queue: string[] = []
+    if owner != instance && instance != "" {
+        owner = instance
+        mine := uuid()
+        sid = mine
+        options = ""
+        status = ""
+        problem = ""
+        queue = []
+        oid := org
+        tok := token
+        input := config
+        fixed := grid
+        begin(Line {
+            say: (message: string) => { if sid == mine { queue = concat(queue, [message]) } },
+            write: (packet: string) => { if sid == mine { _drawn := terminalWrite(mine, packet) } }
+        })
+        spawn (() => {
+            onLine := (line: string) => {
+                if !channel.active() || sid != mine { return false }
+                if line == "" { return true }
+                kind := jsonField(line, "type")
+                if kind == "output" { return terminalWrite(mine, line) }
+                if kind == "options" { options = fixed == "" ? jsonField(line, "options") : readJson(jsonField(line, "options")).merge(readJson(fixed)).encode() } else if kind == "status" || kind == "closed" {
+                    status = jsonField(line, "status")
+                    event(line)
+                    return kind != "closed"
+                } else if kind == "renewal" {
+                    id := jsonField(jsonField(line, "question"), "id")
+                    spawn (() => {
+                        grant := liveTicket(oid, tok)
+                        if sid == mine { queue = concat(queue, [setText(setText("{\"type\":\"trust\"}", "id", id), "ticket", jsonField(grant, "token"))]) }
+                    })()
+                } else if kind == "link" { _opened := openExternalUrl(jsonField(line, "url")) } else { event(line) }
+                return true
+            }
+            onReply := () => {
+                if !channel.active() || sid != mine { return "" }
+                if queue.length > 0 {
+                    next := queue[0]
+                    queue = slice(queue, 1, queue.length)
+                    return next
+                }
+                return terminalRead(mine)
+            }
+            var outcome = ""
+            if oid == "" { outcome = localKubeSession(readJson(input), session(onLine, onReply)) } else {
+                grant := liveTicket(oid, tok)
+                if sid != mine { return }
+                if jsonField(grant, "token") == "" { problem = jsonField(grant, "error") == "" ? "Could not authorize this session." : jsonField(grant, "error"); return }
+                full := setText(setText(input, "origin", cloudBaseUrl()), "ticket", jsonField(grant, "token"))
+                outcome = consoleSession(readJson(full), session(onLine, onReply))
+            }
+            if channel.active() && sid == mine && outcome != "" && outcome != "Stopped." { problem = outcome }
+        })()
+    }
+    return (
+        <div class="relative flex flex-1 min-h-0 min-w-0 bg-[#0d0d0d] overflow-hidden" role="application" ariaLabel={jsonField(options, "label")}>
+            <span class="absolute w-px h-px overflow-hidden opacity-0" role="status">{status}</span>
+            {problem != "" ? <span role="alert" class="p-6 text-sm text-danger whitespace-normal">{problem}</span> : null}
+            {options != "" && problem == "" ? <terminal id={sid} options={options} class="absolute top-2 left-2 right-2 bottom-2" active={active} /> : null}
+        </div>
+    )
+}

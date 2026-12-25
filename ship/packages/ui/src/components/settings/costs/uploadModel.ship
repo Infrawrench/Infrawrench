@@ -1,0 +1,135 @@
+import { filter, includes, compareText, slice } from "std/collections"
+import { len } from "std/str"
+import { min } from "std/math"
+import { isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+
+export func overlaps(history: Json, result: Json) Json[] {
+    start := result.text("fromDate")
+    to := result.text("toDate")
+    if start == "" || to == "" { return [] }
+    return filter(history.list(),(row: Json) => row.text("status") != "replaced" && row.num("rowCount") > 0 &&
+        compareText(row.text("fromDate"),to) <= 0 && compareText(row.text("toDate"),start) >= 0)
+}
+
+export func uploadInput(id: string, fileName: string, format: string, result: Json, history: Json, mode: string, desktop: bool) Json {
+    if id == "" || id == "." || id == ".." { return Json { error: "Invalid cost source." } }
+    if history.kind() != "array" { return Json { error: "Load upload history before uploading." } }
+    if fileName == "" || len(fileName) > 255 { return Json { error: "A file name must be between 1 and 255 characters." } }
+    if !includes(["csv","focus"],format) { return Json { error: "Expected a CSV or FOCUS file." } }
+    count := result.rows("rows").length
+    if count == 0 { return Json { error: "Nothing to upload: no valid rows." } }
+    if count > 1000000 { return Json { error: "An upload holds at most 1000000 daily rows (this file aggregates to " + count + "). Split it by date range." } }
+    fromDate := result.text("fromDate")
+    toDate := result.text("toDate")
+    if isoMillis(toDate)-isoMillis(fromDate) >= 1098*86400000 { return Json { error: "One upload covers at most 1098 days. Split the file by date." } }
+    overlap := overlaps(history,result).length > 0
+    if overlap && !includes(["replace","append"],mode) { return Json { error: "Choose how to handle overlapping spend." } }
+    path := "/custom-cost-sources/" + encodeUrlComponent(id) + "/uploads"
+    return Json { path, body: Json { fileName, format, fromDate, toDate, via: desktop ? "desktop" : "web", mode: overlap ? mode : "append" } }
+}
+
+// Complete only after every chunk was accepted. The server applies replacement
+// at completion, so a failed request leaves the earlier spend untouched.
+export func sendRows(input: Json, rows: Json[], post: (path: string, body: Json) => Json, progress: (sent: number) => void) Json {
+    if input.text("error") != "" { return input }
+    if rows.length == 0 || !input.get("body").present() || input.text("path") == "" { return Json { error: "Missing upload data." } }
+    path := input.text("path")
+    upload := post(path,input.get("body"))
+    if upload.text("error") != "" { return upload }
+    id := upload.text("id")
+    if id == "" || id == "." || id == ".." { return Json { error: "Could not start upload." } }
+    base := path + "/" + encodeUrlComponent(id)
+    var sent = 0
+    for sent < rows.length {
+        end := min(sent+5000,rows.length)
+        result := post(base + "/rows",Json { rows: slice(rows,sent,end) })
+        if result.text("error") != "" { return result }
+        sent = end
+        progress(sent)
+    }
+    return post(base + "/complete",Json {})
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { endsWith } from "std/str"
+    import { assertEq, assertContains } from "std/testing"
+
+    [test]
+    func date_overlap_requires_explicit_intent_and_only_considers_live_uploads_with_rows() {
+        first := Json { fromDate: "2025-01-01", toDate: "2025-02-01", rowCount: 3, status: "complete" }
+        result := Json { fromDate: "2025-02-01", toDate: "2025-02-28", rows: [Json { amount: 1 }] }
+        history := jsonValue([
+            first,
+            first.set("status", "replaced"),
+            first.set("rowCount", 0),
+            first.set("toDate", "2025-01-31"),
+        ])
+        var emptyHist: Json[] = []
+
+        assertEq(overlaps(history, result).length, 1)
+        assertContains(uploadInput("east/west", "charges.csv", "csv", result, history, "", true).text("error"), "overlapping")
+
+        replaced := uploadInput("east/west", "charges.csv", "csv", result, history, "replace", true)
+        assertEq(replaced.text("path"), "/custom-cost-sources/east%2Fwest/uploads")
+        assertEq(replaced.get("body").text("mode"), "replace")
+        assertEq(replaced.get("body").text("via"), "desktop")
+        assertEq(replaced.get("body").text("format"), "csv")
+        assertEq(replaced.get("body").text("fileName"), "charges.csv")
+
+        appended := uploadInput("east/west", "charges.csv", "csv", result, history, "append", true)
+        assertEq(appended.get("body").text("mode"), "append")
+
+        noOverlap := uploadInput("east/west", "charges.csv", "csv", result, jsonValue(emptyHist), "replace", true)
+        assertEq(noOverlap.get("body").text("mode"), "append")
+
+        offline := uploadInput("east/west", "charges.csv", "csv", result, Json { error: "offline" }, "append", true)
+        assertContains(offline.text("error"), "history")
+    }
+
+    [test]
+    func incomplete_chunk_never_triggers_replacement_and_success_completes_once() {
+        var rows: Json[] = []
+        var i = 0
+        for i < 10001 {
+            rows.push(Json { amount: i })
+            i = i + 1
+        }
+        input := Json { path: "/custom-cost-sources/demo/uploads", body: Json { mode: "replace" } }
+
+        for shouldFail in [true, false] {
+            var sizes: number[] = []
+            var progress: number[] = []
+            var paths: string[] = []
+            response := sendRows(
+                input,
+                rows,
+                (path: string, body: Json) => {
+                    paths.push(path)
+                    if endsWith(path, "/uploads") { return Json { id: "upload/a" } }
+                    if endsWith(path, "/rows") {
+                        sizes.push(body.rows("rows").length)
+                        if shouldFail && sizes.length == 2 { return Json { error: "failed chunk" } }
+                    }
+                    return Json { done: true }
+                },
+                (n: number) => { progress.push(n) },
+            )
+            assertEq(sizes, shouldFail ? [5000, 5000] : [5000, 5000, 1])
+            assertEq(progress, shouldFail ? [5000] : [5000, 10000, 10001])
+            assertEq(paths[1], "/custom-cost-sources/demo/uploads/upload%2Fa/rows")
+            var completeCount = 0
+            for p in paths {
+                if endsWith(p, "/complete") { completeCount = completeCount + 1 }
+            }
+            assertEq(completeCount, shouldFail ? 0 : 1)
+            if shouldFail {
+                assertEq(response.text("error"), "failed chunk")
+            } else {
+                assertEq(response.flag("done"), true)
+            }
+        }
+    }
+}

@@ -1,0 +1,1468 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, contains, replace, toLower, toUpper } from "std/str"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { finite, round, max, min, parseNumber } from "std/math"
+import { findMatches, testPattern } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    xataGet,
+    xataPost,
+    xataPut,
+    xataPatch,
+    xataDelete,
+    gatewayPost,
+    xataListOf,
+    getInvoicePages,
+    getInvitationPages,
+    idPart,
+    encPart,
+    orgPath,
+    projectPath,
+    branchPath
+} from "./api"
+import { getXataCreateConfig } from "./create_config"
+import { fetchXataCostData } from "./cost_data"
+import { verifyXataCredentials } from "./preflight"
+import { renderXataDetail, renderXataSidebar } from "./render"
+
+export func diskHighestLabel() string {
+    return "Disk Used (highest)"
+}
+
+export func defaultMetricsWindowMs() number {
+    return 3 * 3600000
+}
+
+func logPageSize() number { return 200 }
+func maxLogLines() number { return 1000 }
+func maxLogPages() number { return 10 }
+
+func metricIds() string[] {
+    return [
+        "cpu",
+        "memory",
+        "disk",
+        "connections_active",
+        "connections_idle",
+        "network_ingress",
+        "network_egress",
+        "iops_read",
+        "iops_write",
+        "latency_read",
+        "latency_write",
+        "throughput_read",
+        "throughput_write",
+        "replication_lag_time"
+    ]
+}
+
+func metricLabel(metricId: string) string {
+    if metricId == "cpu" { return "CPU" }
+    if metricId == "memory" { return "Memory" }
+    if metricId == "disk" { return "Disk" }
+    if metricId == "connections_active" { return "Active connections" }
+    if metricId == "connections_idle" { return "Idle connections" }
+    if metricId == "network_ingress" { return "Network ingress" }
+    if metricId == "network_egress" { return "Network egress" }
+    if metricId == "iops_read" { return "Read IOPS" }
+    if metricId == "iops_write" { return "Write IOPS" }
+    if metricId == "latency_read" { return "Read latency" }
+    if metricId == "latency_write" { return "Write latency" }
+    if metricId == "throughput_read" { return "Read throughput" }
+    if metricId == "throughput_write" { return "Write throughput" }
+    if metricId == "replication_lag_time" { return "Replication lag" }
+    return metricId
+}
+
+func cleanFields(raw: Json) Json {
+    var out = Json {}
+    if raw.kind() != "object" { return out }
+    for k in raw.keys() {
+        val := raw.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        out = out.set(k, val)
+    }
+    return out
+}
+
+func makeInstance(accountId: string, typeId: string, extId: string, displayName: string, fields: Json, parentTypeId: string, parentExtId: string, createdAt: string) Json {
+    nowIso := isoFromMillis(now())
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + extId,
+        pluginId: "xata",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields: cleanFields(fields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: extId,
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+    if parentTypeId != "" && parentExtId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExtId))
+    }
+    return inst
+}
+
+func optBool(fields: Json, key: string) Json {
+    if !fields.get(key).exists() { return jsonValue(null) }
+    raw := fields.get(key)
+    if raw.kind() == "boolean" { return raw }
+    s := raw.asText()
+    if s == "" { return jsonValue(null) }
+    return jsonValue(s == "true")
+}
+
+func optNum(fields: Json, key: string) Json {
+    if !fields.get(key).exists() { return Json { ok: true, present: false, value: 0 } }
+    raw := fields.get(key)
+    if raw.kind() == "number" {
+        if !finite(raw.asNum()) {
+            return Json { ok: false, error: "Xata plugin: \"" + raw.asText() + "\" is not a number." }
+        }
+        return Json { ok: true, present: true, value: raw.asNum() }
+    }
+    s := trim(raw.asText())
+    if s == "" { return Json { ok: true, present: false, value: 0 } }
+    n := parseNumber(s)
+    if !finite(n) {
+        return Json { ok: false, error: "Xata plugin: \"" + raw.asText() + "\" is not a number." }
+    }
+    return Json { ok: true, present: true, value: n }
+}
+
+func requiredField(fields: Json, key: string, what: string) Json {
+    s := trim(fields.text(key))
+    if s == "" {
+        return Json { ok: false, value: "", error: "Xata plugin: " + what + " is required." }
+    }
+    return Json { ok: true, value: s }
+}
+
+export func listValue(v: string) string[] {
+    t := trim(v)
+    if t == "" { return [] }
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    normalized := replace(t, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+export func hostOf(connectionString: string) string {
+    if connectionString == "" { return "" }
+    matches := findMatches("@([^/:?]+)", "", connectionString).list()
+    if matches.length > 0 && matches[0].list().length >= 2 {
+        return matches[0].list()[1].asText()
+    }
+    return ""
+}
+
+export func withSsl(connectionString: string) string {
+    if testPattern("[?&]sslmode=", "", connectionString) {
+        return connectionString
+    }
+    return connectionString + (contains(connectionString, "?") ? "&" : "?") + "sslmode=require"
+}
+
+export func creditFields(details: Json) Json {
+    if details.kind() != "object" { return Json {} }
+    credits := details.rows("active_credits")
+    var granted = 0
+    var remaining = 0
+    for c in credits {
+        balVal := c.get("balance")
+        maxVal := c.get("maximum_initial_balance")
+        if balVal.kind() != "number" || maxVal.kind() != "number" { return Json {} }
+        bal := balVal.asNum()
+        maxBal := maxVal.asNum()
+        if !finite(bal) || !finite(maxBal) { return Json {} }
+        granted = granted + maxBal
+        remaining = remaining + bal
+    }
+    if !(granted > 0) { return Json {} }
+    var out = Json {
+        creditsGranted: round(granted * 100) / 100,
+        creditsUsed: round(max(0, granted - remaining) * 100) / 100
+    }
+    if details.text("last_active_credit_expiry") != "" {
+        out = out.set("creditsExpireAt", jsonValue(details.text("last_active_credit_expiry")))
+    }
+    return out
+}
+
+export func orgResource(o: Json, accountId: string, memberCount: Json, credits: Json) Json {
+    statusObj := o.get("status")
+    var fields = Json {
+        name: o.text("name"),
+        organizationId: o.text("id"),
+        status: statusObj.text("status"),
+        billingStatus: statusObj.text("billing_status"),
+        billingReason: statusObj.text("billing_reason"),
+        usageTier: statusObj.text("usage_tier"),
+        marketplace: o.text("marketplace"),
+        createdAt: statusObj.text("created_at")
+    }
+    if memberCount.kind() == "number" {
+        fields = fields.set("memberCount", memberCount)
+    }
+    if credits.kind() == "object" {
+        for k in credits.keys() {
+            fields = fields.set(k, credits.get(k))
+        }
+    }
+    return makeInstance(accountId, "xata-organization", o.text("id"), o.text("name"), fields, "", "", statusObj.text("created_at"))
+}
+
+export func projectResource(org: string, p: Json, accountId: string, branchCount: Json) Json {
+    cfg := p.get("configuration")
+    s2z := cfg.get("scaleToZero")
+    baseS2z := s2z.get("baseBranches")
+    childS2z := s2z.get("childBranches")
+    ip := cfg.get("ipFiltering")
+    var cidrs: string[] = []
+    for c in ip.rows("cidr") {
+        cidrs.push(c.text("cidr"))
+    }
+    var fields = Json {
+        name: p.text("name"),
+        projectId: p.text("id"),
+        organizationId: org,
+        ipFilteringEnabled: ip.get("enabled").kind() == "boolean" ? ip.flag("enabled") : false,
+        allowedCidrs: join(cidrs, ", "),
+        createdAt: p.text("createdAt")
+    }
+    if baseS2z.get("enabled").kind() == "boolean" { fields = fields.set("baseScaleToZero", baseS2z.get("enabled")) }
+    if baseS2z.get("inactivityPeriodMinutes").kind() == "number" { fields = fields.set("baseInactivityMinutes", baseS2z.get("inactivityPeriodMinutes")) }
+    if childS2z.get("enabled").kind() == "boolean" { fields = fields.set("childScaleToZero", childS2z.get("enabled")) }
+    if childS2z.get("inactivityPeriodMinutes").kind() == "number" { fields = fields.set("childInactivityMinutes", childS2z.get("inactivityPeriodMinutes")) }
+    if branchCount.kind() == "number" { fields = fields.set("branchCount", branchCount) }
+    return makeInstance(
+        accountId, "xata-project", org + "/" + p.text("id"), p.text("name"),
+        fields, "xata-organization", org, p.text("createdAt")
+    )
+}
+
+export func projectPatch(current: Json, fields: Json) Json {
+    var body = Json {}
+    if fields.text("name") != "" {
+        body = body.set("name", jsonValue(fields.text("name")))
+    }
+    cfg := current.get("configuration")
+    s2z := cfg.get("scaleToZero")
+    var configuration = Json {}
+
+    touchesS2z := fields.get("baseScaleToZero").exists() ||
+        fields.get("baseInactivityMinutes").exists() ||
+        fields.get("childScaleToZero").exists() ||
+        fields.get("childInactivityMinutes").exists()
+    if touchesS2z {
+        bEn := optBool(fields, "baseScaleToZero")
+        bMinRes := optNum(fields, "baseInactivityMinutes")
+        if !bMinRes.flag("ok") { return bMinRes }
+        cEn := optBool(fields, "childScaleToZero")
+        cMinRes := optNum(fields, "childInactivityMinutes")
+        if !cMinRes.flag("ok") { return cMinRes }
+        baseCur := s2z.get("baseBranches")
+        childCur := s2z.get("childBranches")
+        configuration = configuration.set("scaleToZero", Json {
+            baseBranches: Json {
+                enabled: bEn.kind() == "boolean" ? bEn.asBool() : baseCur.flag("enabled"),
+                inactivityPeriodMinutes: bMinRes.flag("present") ? bMinRes.num("value") : baseCur.num("inactivityPeriodMinutes")
+            },
+            childBranches: Json {
+                enabled: cEn.kind() == "boolean" ? cEn.asBool() : childCur.flag("enabled"),
+                inactivityPeriodMinutes: cMinRes.flag("present") ? cMinRes.num("value") : childCur.num("inactivityPeriodMinutes")
+            }
+        })
+    }
+
+    touchesIp := fields.get("ipFilteringEnabled").exists() || fields.get("allowedCidrs").exists()
+    if touchesIp {
+        ipCur := cfg.get("ipFiltering")
+        ipEn := optBool(fields, "ipFilteringEnabled")
+        var cidrVal = ipCur.get("cidr").kind() == "array" ? ipCur.get("cidr") : jsonValue([])
+        if fields.get("allowedCidrs").exists() {
+            var cidrObjs: Json[] = []
+            for c in listValue(fields.text("allowedCidrs")) {
+                cidrObjs.push(Json { cidr: c })
+            }
+            cidrVal = jsonValue(cidrObjs)
+        }
+        configuration = configuration.set("ipFiltering", Json {
+            enabled: ipEn.kind() == "boolean" ? ipEn.asBool() : ipCur.flag("enabled"),
+            cidr: cidrVal
+        })
+    }
+
+    if configuration.keys().length > 0 {
+        body = body.set("configuration", configuration)
+    }
+    return Json { ok: true, body }
+}
+
+export func branchResource(org: string, project: string, b: Json, accountId: string, host: string) Json {
+    st := b.get("status")
+    cfg := b.get("configuration")
+    s2z := b.get("scaleToZero")
+    bkCfg := b.get("backupConfiguration")
+    var fields = Json {
+        name: b.text("name"),
+        description: b.text("description"),
+        branchId: b.text("id"),
+        projectId: project,
+        organizationId: org,
+        parentId: b.text("parentID"),
+        region: b.text("region"),
+        statusMessage: st.text("message"),
+        host,
+        createdAt: b.text("createdAt")
+    }
+    if st.get("statusType").kind() == "string" { fields = fields.set("statusType", st.get("statusType")) }
+    if st.get("status").kind() == "string" { fields = fields.set("status", st.get("status")) }
+    if cfg.get("instanceType").kind() == "string" { fields = fields.set("instanceType", cfg.get("instanceType")) }
+    if cfg.get("image").kind() == "string" { fields = fields.set("image", cfg.get("image")) }
+    if cfg.get("replicas").kind() == "number" { fields = fields.set("replicas", cfg.get("replicas")) }
+    if cfg.get("storage").kind() == "number" { fields = fields.set("storageGb", cfg.get("storage")) }
+    if st.get("instanceCount").kind() == "number" { fields = fields.set("instanceCount", st.get("instanceCount")) }
+    if st.get("instanceReadyCount").kind() == "number" { fields = fields.set("instanceReadyCount", st.get("instanceReadyCount")) }
+    if s2z.get("enabled").kind() == "boolean" { fields = fields.set("scaleToZero", s2z.get("enabled")) }
+    if s2z.get("inactivityPeriodMinutes").kind() == "number" { fields = fields.set("inactivityMinutes", s2z.get("inactivityPeriodMinutes")) }
+    if b.get("backupsEnabled").kind() == "boolean" { fields = fields.set("backupsEnabled", b.get("backupsEnabled")) }
+    if bkCfg.get("retentionPeriod").kind() == "number" { fields = fields.set("backupRetentionDays", bkCfg.get("retentionPeriod")) }
+    if b.get("publicAccess").kind() == "boolean" { fields = fields.set("publicAccess", b.get("publicAccess")) }
+    return makeInstance(
+        accountId, "xata-branch", org + "/" + project + "/" + b.text("id"), b.text("name"),
+        fields, "xata-project", org + "/" + project, b.text("createdAt")
+    )
+}
+
+func backupResource(org: string, project: string, b: Json, accountId: string) Json {
+    disp := b.text("description") != "" ? b.text("description") : b.text("id")
+    fields := Json {
+        description: b.text("description"),
+        branchId: b.text("branchID"),
+        projectId: project,
+        organizationId: org,
+        earliestRestore: b.text("earliestRestore"),
+        latestRestore: b.text("latestRestore")
+    }
+    return makeInstance(
+        accountId, "xata-backup", org + "/" + project + "/" + b.text("id"), disp,
+        fields, "xata-project", org + "/" + project, ""
+    )
+}
+
+export func apiKeyResource(org: string, k: Json, accountId: string) Json {
+    var scopes: string[] = []
+    for s in k.rows("scopes") { scopes.push(s.asText()) }
+    var projects: string[] = []
+    for p in k.rows("projects") { projects.push(p.asText()) }
+    var branches: string[] = []
+    for b in k.rows("branches") { branches.push(b.asText()) }
+    fields := Json {
+        name: k.text("name"),
+        organizationId: org,
+        preview: k.text("preview"),
+        scopes: join(scopes, ", "),
+        projects: join(projects, ", "),
+        branches: join(branches, ", "),
+        fullAccess: scopes.length == 0 && projects.length == 0,
+        createdAt: k.text("created_at"),
+        expiresAt: k.text("expiry"),
+        lastUsedAt: k.text("last_used")
+    }
+    return makeInstance(
+        accountId, "xata-api-key", org + "/" + k.text("id"), k.text("name"),
+        fields, "xata-organization", org, k.text("created_at")
+    )
+}
+
+export func pgDescriptor(p: Json) Json {
+    name := p.text("name")
+    desc := p.text("description") + (p.flag("restartRequired") ? " (restarts Postgres)" : "") + " Default: " + p.text("defaultValue") + "."
+    group := p.text("section")
+    pType := p.text("type")
+    cur := p.text("currentValue")
+    if pType == "boolean" {
+        return Json {
+            id: name,
+            label: name,
+            description: desc,
+            group,
+            control: "toggle",
+            value: (cur == "on" || cur == "true") ? "on" : "off"
+        }
+    }
+    enumVals := p.get("acceptableRange").rows("enumValues")
+    if pType == "enum" && enumVals.length > 0 {
+        var opts: Json[] = []
+        for v in enumVals {
+            vs := v.asText()
+            opts.push(Json { value: vs, label: vs })
+        }
+        return Json {
+            id: name,
+            label: name,
+            description: desc,
+            group,
+            control: "select",
+            value: cur,
+            options: opts
+        }
+    }
+    if pType == "int" || pType == "float" {
+        return Json { id: name, label: name, description: desc, group, control: "number", value: cur }
+    }
+    return Json { id: name, label: name, description: desc, group, control: "text", value: cur }
+}
+
+func fetchOrgs(ctx: Json, http: HttpHostServices) Json {
+    res := xataGet(ctx, http, "/organizations", Json {})
+    if !res.flag("ok") { return res }
+    return xataListOf(res.get("body"), "/organizations", "organizations")
+}
+
+func fetchProjects(ctx: Json, http: HttpHostServices, org: string) Json {
+    op := orgPath(org)
+    if !op.flag("ok") { return op }
+    path := op.text("path") + "/projects"
+    res := xataGet(ctx, http, path, Json {})
+    if !res.flag("ok") { return res }
+    return xataListOf(res.get("body"), path, "projects")
+}
+
+func fetchBranchSummaries(ctx: Json, http: HttpHostServices, org: string, project: string) Json {
+    pp := projectPath(org, project)
+    if !pp.flag("ok") { return pp }
+    path := pp.text("path") + "/branches"
+    res := xataGet(ctx, http, path, Json {})
+    if !res.flag("ok") { return res }
+    return xataListOf(res.get("body"), path, "branches")
+}
+
+func fetchMembers(ctx: Json, http: HttpHostServices, org: string) Json {
+    op := orgPath(org)
+    if !op.flag("ok") { return op }
+    path := op.text("path") + "/members"
+    res := xataGet(ctx, http, path, Json {})
+    if !res.flag("ok") { return res }
+    return xataListOf(res.get("body"), path, "members")
+}
+
+func fetchAllProjects(ctx: Json, http: HttpHostServices) Json {
+    orgsRes := fetchOrgs(ctx, http)
+    if !orgsRes.flag("ok") { return orgsRes }
+    var out: Json[] = []
+    for o in orgsRes.rows("items") {
+        oid := o.text("id")
+        projsRes := fetchProjects(ctx, http, oid)
+        if !projsRes.flag("ok") { return projsRes }
+        for proj in projsRes.rows("items") {
+            out.push(Json { org: oid, project: proj })
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+func fetchCredentials(ctx: Json, http: HttpHostServices, org: string, project: string, branch: string) Json {
+    bp := branchPath(org, project, branch)
+    if !bp.flag("ok") { return bp }
+    return xataGet(ctx, http, bp.text("path") + "/credentials", Json {})
+}
+
+func fetchBranchInstance(ctx: Json, http: HttpHostServices, org: string, project: string, branch: string, accountId: string) Json {
+    bp := branchPath(org, project, branch)
+    if !bp.flag("ok") { return bp }
+    bRes := xataGet(ctx, http, bp.text("path"), Json {})
+    if !bRes.flag("ok") { return bRes }
+    b := bRes.get("body")
+    cRes := fetchCredentials(ctx, http, org, project, branch)
+    credHost := cRes.flag("ok") ? cRes.get("body").text("hostname") : ""
+    host := credHost != "" ? credHost : hostOf(b.text("connectionString"))
+    return Json { ok: true, resource: branchResource(org, project, b, accountId, host) }
+}
+
+func listResourcesInternal(ctx: Json, http: HttpHostServices, typeId: string, accountId: string) Json {
+    if typeId == "xata-organization" {
+        orgsRes := fetchOrgs(ctx, http)
+        if !orgsRes.flag("ok") { return orgsRes }
+        var out: Json[] = []
+        for o in orgsRes.rows("items") {
+            oid := o.text("id")
+            op := orgPath(oid)
+            var merged = o
+            var memberCount = jsonValue(null)
+            var credits = Json {}
+            if op.flag("ok") {
+                base := op.text("path")
+                detRes := xataGet(ctx, http, base, Json {})
+                if detRes.flag("ok") && detRes.get("body").kind() == "object" {
+                    merged = o.merge(detRes.get("body"))
+                }
+                memRes := xataGet(ctx, http, base + "/members", Json {})
+                if memRes.flag("ok") && memRes.get("body").get("members").kind() == "array" {
+                    memberCount = jsonValue(memRes.get("body").rows("members").length)
+                }
+                custRes := xataGet(ctx, http, base + "/billing/customer", Json {})
+                if custRes.flag("ok") {
+                    credits = creditFields(custRes.get("body").get("credit_details"))
+                }
+            }
+            out.push(orgResource(merged, accountId, memberCount, credits))
+        }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "xata-project" {
+        allRes := fetchAllProjects(ctx, http)
+        if !allRes.flag("ok") { return allRes }
+        var out: Json[] = []
+        for entry in allRes.rows("items") {
+            oid := entry.text("org")
+            proj := entry.get("project")
+            brRes := fetchBranchSummaries(ctx, http, oid, proj.text("id"))
+            if !brRes.flag("ok") { return brRes }
+            out.push(projectResource(oid, proj, accountId, jsonValue(brRes.rows("items").length)))
+        }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "xata-branch" {
+        allRes := fetchAllProjects(ctx, http)
+        if !allRes.flag("ok") { return allRes }
+        var out: Json[] = []
+        for entry in allRes.rows("items") {
+            oid := entry.text("org")
+            pid := entry.get("project").text("id")
+            sumRes := fetchBranchSummaries(ctx, http, oid, pid)
+            if !sumRes.flag("ok") { return sumRes }
+            for s in sumRes.rows("items") {
+                instRes := fetchBranchInstance(ctx, http, oid, pid, s.text("id"), accountId)
+                if instRes.flag("ok") {
+                    out.push(instRes.get("resource"))
+                } else if instRes.num("status") == 404 {
+                    out.push(branchResource(oid, pid, s, accountId, ""))
+                } else {
+                    return instRes
+                }
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "xata-backup" {
+        allRes := fetchAllProjects(ctx, http)
+        if !allRes.flag("ok") { return allRes }
+        var out: Json[] = []
+        for entry in allRes.rows("items") {
+            oid := entry.text("org")
+            pid := entry.get("project").text("id")
+            pp := projectPath(oid, pid)
+            if !pp.flag("ok") { return pp }
+            path := pp.text("path") + "/backups"
+            res := xataGet(ctx, http, path, Json {})
+            if !res.flag("ok") { return res }
+            checked := xataListOf(res.get("body"), path, "backups")
+            if !checked.flag("ok") { return checked }
+            for b in checked.rows("items") {
+                out.push(backupResource(oid, pid, b, accountId))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "xata-api-key" {
+        orgsRes := fetchOrgs(ctx, http)
+        if !orgsRes.flag("ok") { return orgsRes }
+        var out: Json[] = []
+        for o in orgsRes.rows("items") {
+            oid := o.text("id")
+            op := orgPath(oid)
+            if !op.flag("ok") { return op }
+            path := op.text("path") + "/api-keys"
+            res := xataGet(ctx, http, path, Json {})
+            if !res.flag("ok") { return res }
+            checked := xataListOf(res.get("body"), path, "keys")
+            if !checked.flag("ok") { return checked }
+            for k in checked.rows("items") {
+                out.push(apiKeyResource(oid, k, accountId))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "xata-member" {
+        orgsRes := fetchOrgs(ctx, http)
+        if !orgsRes.flag("ok") { return orgsRes }
+        var out: Json[] = []
+        for o in orgsRes.rows("items") {
+            oid := o.text("id")
+            memRes := fetchMembers(ctx, http, oid)
+            if !memRes.flag("ok") { return memRes }
+            for m in memRes.rows("items") {
+                disp := m.text("name") != "" ? m.text("name") : m.text("email")
+                out.push(makeInstance(
+                    accountId, typeId, oid + "/" + m.text("id"), disp,
+                    Json { email: m.text("email"), name: m.text("name"), organizationId: oid, role: m.text("role") },
+                    "xata-organization", oid, ""
+                ))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "xata-invitation" {
+        orgsRes := fetchOrgs(ctx, http)
+        if !orgsRes.flag("ok") { return orgsRes }
+        var out: Json[] = []
+        for o in orgsRes.rows("items") {
+            oid := o.text("id")
+            op := orgPath(oid)
+            if !op.flag("ok") { return op }
+            invRes := getInvitationPages(ctx, http, op.text("path") + "/invitations", Json {})
+            if !invRes.flag("ok") { return invRes }
+            for inv in invRes.rows("items") {
+                out.push(makeInstance(
+                    accountId, typeId, oid + "/" + inv.text("id"), inv.text("email"),
+                    Json {
+                        email: inv.text("email"),
+                        organizationId: oid,
+                        role: inv.text("role"),
+                        status: inv.text("status"),
+                        expiresAt: inv.text("expires_at"),
+                        createdAt: inv.text("created_at")
+                    },
+                    "xata-organization", oid, inv.text("created_at")
+                ))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+    return Json { ok: false, error: "Xata plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func getResourceInternal(ctx: Json, http: HttpHostServices, typeId: string, resId: string, accountId: string) Json {
+    ext := externalIdOf(resId)
+    p := split(ext, "/")
+    if typeId == "xata-branch" {
+        org := p.length > 0 ? p[0] : ""
+        project := p.length > 1 ? p[1] : ""
+        branch := p.length > 2 ? p[2] : ""
+        return fetchBranchInstance(ctx, http, org, project, branch, accountId)
+    }
+    if typeId == "xata-project" {
+        org := p.length > 0 ? p[0] : ""
+        project := p.length > 1 ? p[1] : ""
+        pp := projectPath(org, project)
+        if !pp.flag("ok") { return pp }
+        projRes := xataGet(ctx, http, pp.text("path"), Json {})
+        if !projRes.flag("ok") { return projRes }
+        brRes := fetchBranchSummaries(ctx, http, org, project)
+        if !brRes.flag("ok") { return brRes }
+        return Json {
+            ok: true,
+            resource: projectResource(org, projRes.get("body"), accountId, jsonValue(brRes.rows("items").length))
+        }
+    }
+    listRes := listResourcesInternal(ctx, http, typeId, accountId)
+    if !listRes.flag("ok") { return listRes }
+    for item in listRes.rows("items") {
+        if item.text("id") == resId {
+            return Json { ok: true, resource: item }
+        }
+    }
+    return Json { ok: false, status: 404, error: "Xata plugin: " + typeId + "/" + ext + " not found" }
+}
+
+func rotateBranch(ctx: Json, http: HttpHostServices, resId: string) Json {
+    p := split(externalIdOf(resId), "/")
+    org := p.length > 0 ? p[0] : ""
+    project := p.length > 1 ? p[1] : ""
+    branch := p.length > 2 ? p[2] : ""
+    bp := branchPath(org, project, branch)
+    if !bp.flag("ok") { return bp }
+    credRes := fetchCredentials(ctx, http, org, project, branch)
+    username := credRes.flag("ok") && credRes.get("body").text("username") != "" ? credRes.get("body").text("username") : "xata"
+    return xataPost(ctx, http, bp.text("path") + "/credentials/rotate", Json {}, Json { username })
+}
+
+func executeQueryInternal(ctx: Json, http: HttpHostServices, resId: string, sql: string) Json {
+    p := split(externalIdOf(resId), "/")
+    org := p.length > 0 ? p[0] : ""
+    project := p.length > 1 ? p[1] : ""
+    branch := p.length > 2 ? p[2] : ""
+    credRes := fetchCredentials(ctx, http, org, project, branch)
+    if !credRes.flag("ok") { return credRes }
+    creds := credRes.get("body")
+    connStr := creds.text("connectionString")
+    host := creds.text("hostname") != "" ? creds.text("hostname") : hostOf(connStr)
+    start := now()
+    gwRes := gatewayPost(ctx, http, host, connStr, "/sql", Json { query: sql })
+    if !gwRes.flag("ok") { return gwRes }
+    rows := gwRes.get("body").get("rows").kind() == "array" ? gwRes.get("body").get("rows") : jsonValue([])
+    return Json {
+        ok: true,
+        result: Json {
+            rows,
+            durationMs: now() - start
+        }
+    }
+}
+
+export func createXataClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    token := trim(credentials.text("apiKey"))
+    if token == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    ctx := Json { token, caCert }
+    http := httpOf(services)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("rerollOutput", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resId := args.length > 1 ? args[1].asText() : ""
+        outputKey := args.length > 2 ? args[2].asText() : ""
+        if typeId == "xata-branch" && outputKey == "connectionString" {
+            res := rotateBranch(ctx, http, resId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Xata plugin: \"" + outputKey + "\" cannot be reissued.", 0)
+    })
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resId := args.length > 0 ? args[0].asText() : ""
+        p := split(externalIdOf(resId), "/")
+        bp := branchPath(p.length > 0 ? p[0] : "", p.length > 1 ? p[1] : "", p.length > 2 ? p[2] : "")
+        if !bp.flag("ok") { return ClientReply.Err(bp.text("error"), 0) }
+        res := xataGet(ctx, http, bp.text("path") + "/postgres-config", Json {})
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        var settings: Json[] = []
+        for param in res.get("body").rows("parameters") {
+            settings.push(pgDescriptor(param))
+        }
+        return ClientReply.Ok(jsonValue(Json { settings }.encode()))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resId := args.length > 0 ? args[0].asText() : ""
+        manifestStr := args.length > 2 ? args[2].asText() : ""
+        p := split(externalIdOf(resId), "/")
+        bp := branchPath(p.length > 0 ? p[0] : "", p.length > 1 ? p[1] : "", p.length > 2 ? p[2] : "")
+        if !bp.flag("ok") { return ClientReply.Err(bp.text("error"), 0) }
+        changes := readJson(manifestStr)
+        if changes.kind() != "array" {
+            return ClientReply.Err("Settings must be a list of {id, value} pairs.", 0)
+        }
+        curRes := xataGet(ctx, http, bp.text("path"), Json {})
+        if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+        existingParams := curRes.get("body").get("configuration").get("postgresConfigurationParameters")
+        var params = existingParams.kind() == "object" ? existingParams : Json {}
+        for c in changes.list() {
+            cid := c.text("id")
+            val := c.text("value")
+            if val == "" {
+                params = params.dropKey(cid)
+            } else {
+                params = params.set(cid, jsonValue(val))
+            }
+        }
+        patchRes := xataPatch(ctx, http, bp.text("path"), Json {}, Json { postgresConfigurationParameters: params })
+        if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("executeQuery", (args: Json[]) => {
+        resId := args.length > 0 ? args[0].asText() : ""
+        sql := args.length > 2 ? args[2].asText() : ""
+        res := executeQueryInternal(ctx, http, resId, sql)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("introspectResource", (args: Json[]) => {
+        resId := args.length > 0 ? args[0].asText() : ""
+        sql := "select table_schema, table_name, column_name, data_type from information_schema.columns where table_schema not in ('pg_catalog', 'information_schema') order by table_schema, table_name, ordinal_position limit 5000"
+        res := executeQueryInternal(ctx, http, resId, sql)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        tables := dict<Json[]>()
+        var order: string[] = []
+        for row in res.get("result").rows("rows") {
+            schema := row.text("table_schema")
+            tName := row.text("table_name")
+            fullName := schema == "public" ? tName : schema + "." + tName
+            if !tables.has(fullName) {
+                order.push(fullName)
+                tables.put(fullName, [])
+            }
+            tables.append(fullName, Json { name: row.text("column_name"), type: row.text("data_type") })
+        }
+        var out: Json[] = []
+        for name in order {
+            out.push(Json { name, columns: tables.getOr(name, []) })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    })
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        if typeId != "xata-branch" {
+            return ClientReply.Err("Xata plugin: unknown command \"" + command + "\".", 0)
+        }
+        p := split(externalIdOf(resId), "/")
+        bp := branchPath(p.length > 0 ? p[0] : "", p.length > 1 ? p[1] : "", p.length > 2 ? p[2] : "")
+        if !bp.flag("ok") { return ClientReply.Err(bp.text("error"), 0) }
+        rawArg := cmdArgs.kind() == "array" && cmdArgs.list().length > 0 ? cmdArgs.at(0).asText() : "{}"
+        parsed := readJson(rawArg)
+        values := parsed.kind() == "object" ? parsed : Json {}
+        if command == "set-instance-type" {
+            rInst := requiredField(values, "instanceType", "an instance type")
+            if !rInst.flag("ok") { return ClientReply.Err(rInst.text("error"), 0) }
+            res := xataPatch(ctx, http, bp.text("path"), Json {}, Json { instanceType: rInst.text("value") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        if command == "set-image" {
+            rImg := requiredField(values, "image", "an image")
+            if !rImg.flag("ok") { return ClientReply.Err(rImg.text("error"), 0) }
+            res := xataPatch(ctx, http, bp.text("path"), Json {}, Json { image: rImg.text("value") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json { ok: true })
+        }
+        return ClientReply.Err("Xata plugin: unknown command \"" + command + "\".", 0)
+    })
+
+    return PluginClient {
+        verifyCredentials: () => ClientReply.Ok(verifyXataCredentials(ctx, http)),
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(ctx, http, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resId: string, accountId: string) => {
+            res := getResourceInternal(ctx, http, typeId, resId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resId: string, outputKey: string, _accountId: string) => {
+            p := split(externalIdOf(resId), "/")
+            if typeId == "xata-organization" && outputKey == "organizationId" {
+                return ClientReply.Ok(jsonValue(p.length > 0 ? p[0] : ""))
+            }
+            if typeId == "xata-project" && outputKey == "projectId" {
+                return ClientReply.Ok(jsonValue(p.length > 1 ? p[1] : ""))
+            }
+            if typeId == "xata-branch" {
+                org := p.length > 0 ? p[0] : ""
+                project := p.length > 1 ? p[1] : ""
+                branch := p.length > 2 ? p[2] : ""
+                credRes := fetchCredentials(ctx, http, org, project, branch)
+                if !credRes.flag("ok") { return ClientReply.Err(credRes.text("error"), credRes.num("status")) }
+                creds := credRes.get("body")
+                if outputKey == "connectionString" { return ClientReply.Ok(jsonValue(withSsl(creds.text("connectionString")))) }
+                if outputKey == "host" { return ClientReply.Ok(jsonValue(creds.text("hostname"))) }
+                if outputKey == "username" { return ClientReply.Ok(jsonValue(creds.text("username"))) }
+            }
+            if typeId == "xata-api-key" && outputKey == "token" {
+                return ClientReply.Err("Xata shows an API key's token only when it is created. Create a new key to get one.", 0)
+            }
+            return ClientReply.Err("Xata plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        enrichDetail: (resource: Json) => {
+            var fields = resource.get("fields")
+            p := split(resource.text("externalId"), "/")
+            typeId := resource.text("resourceTypeId")
+            if typeId == "xata-branch" {
+                org := p.length > 0 ? p[0] : ""
+                project := p.length > 1 ? p[1] : ""
+                region := fields.text("region")
+                op := orgPath(org)
+                pp := projectPath(org, project)
+                if op.flag("ok") {
+                    tRes := xataGet(ctx, http, op.text("path") + "/instanceTypes", Json { region })
+                    if tRes.flag("ok") && tRes.get("body").get("instanceTypes").kind() == "array" {
+                        fields = fields.set("_instanceTypes", jsonValue(tRes.get("body").get("instanceTypes").encode()))
+                    }
+                    iRes := xataGet(ctx, http, op.text("path") + "/images", Json { region })
+                    if iRes.flag("ok") && iRes.get("body").get("images").kind() == "array" {
+                        fields = fields.set("_images", jsonValue(iRes.get("body").get("images").encode()))
+                    }
+                }
+                if pp.flag("ok") {
+                    lRes := xataGet(ctx, http, pp.text("path") + "/limits", Json {})
+                    if lRes.flag("ok") && lRes.get("body").present() {
+                        fields = fields.set("_limits", jsonValue(lRes.get("body").encode()))
+                    }
+                }
+            }
+            if typeId == "xata-organization" {
+                org := p.length > 0 ? p[0] : ""
+                op := orgPath(org)
+                if op.flag("ok") {
+                    uRes := xataGet(ctx, http, op.text("path") + "/billing/invoices/upcoming", Json {})
+                    if uRes.flag("ok") && uRes.get("body").present() {
+                        fields = fields.set("_upcoming", jsonValue(uRes.get("body").encode()))
+                    }
+                    lRes := xataGet(ctx, http, op.text("path") + "/limits", Json {})
+                    if lRes.flag("ok") && lRes.get("body").present() {
+                        fields = fields.set("_limits", jsonValue(lRes.get("body").encode()))
+                    }
+                }
+            }
+            return ClientReply.Ok(resource.set("fields", fields))
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderXataDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderXataSidebar(resource),
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            if typeId != "xata-branch" { return ClientReply.Ok(jsonValue([])) }
+            got := getResourceInternal(ctx, http, typeId, resId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            f := got.get("resource").get("fields")
+            st := f.text("statusType")
+            variant := st == "STATUS_TYPE_HEALTHY"
+                ? "status-healthy"
+                : st == "STATUS_TYPE_FAULT"
+                    ? "status-error"
+                    : "status-degraded"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Region", value: f.text("region") },
+                Json { label: "Instance", value: f.text("instanceType") },
+                Json { label: "Status", value: toLower(replace(st, "STATUS_TYPE_", "")), variant }
+            ]))
+        },
+        getCreateConfig: (typeId: string, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            res := getXataCreateConfig(ctx, http, typeId, parentId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("config"))
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+            parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+            parent := parentId != "" ? split(externalIdOf(parentId), "/") : []
+
+            if typeId == "xata-project" {
+                var org = parent.length > 0 ? parent[0] : ""
+                if org == "" {
+                    rOrg := requiredField(fields, "organizationId", "an organization")
+                    if !rOrg.flag("ok") { return ClientReply.Err(rOrg.text("error"), 0) }
+                    org = rOrg.text("value")
+                }
+                rName := requiredField(fields, "name", "a project name")
+                if !rName.flag("ok") { return ClientReply.Err(rName.text("error"), 0) }
+                op := orgPath(org)
+                if !op.flag("ok") { return ClientReply.Err(op.text("error"), 0) }
+                res := xataPost(ctx, http, op.text("path") + "/projects", Json {}, Json { name: rName.text("value") })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(projectResource(org, res.get("body"), accountId, jsonValue(0)))
+            }
+            if typeId == "xata-branch" {
+                var ref = ""
+                if parent.length >= 2 {
+                    ref = parent[0] + "/" + parent[1]
+                } else {
+                    rRef := requiredField(fields, "projectRef", "a project")
+                    if !rRef.flag("ok") { return ClientReply.Err(rRef.text("error"), 0) }
+                    ref = rRef.text("value")
+                }
+                refParts := split(ref, "/")
+                org := refParts.length > 0 ? refParts[0] : ""
+                project := refParts.length > 1 ? refParts[1] : ""
+                mode := fields.text("mode") != "" ? fields.text("mode") : "custom"
+                rName := requiredField(fields, "name", "a branch name")
+                if !rName.flag("ok") { return ClientReply.Err(rName.text("error"), 0) }
+                var common = Json { name: rName.text("value") }
+                if fields.text("description") != "" {
+                    common = common.set("description", jsonValue(fields.text("description")))
+                }
+                s2zVal := optBool(fields, "scaleToZero")
+                if s2zVal.kind() == "boolean" {
+                    inactRes := optNum(fields, "inactivityMinutes")
+                    if !inactRes.flag("ok") { return ClientReply.Err(inactRes.text("error"), 0) }
+                    common = common.set("scaleToZero", Json {
+                        enabled: s2zVal.asBool(),
+                        inactivityPeriodMinutes: inactRes.flag("present") ? inactRes.num("value") : 30
+                    })
+                }
+                var created = Json {}
+                if mode == "inherit" {
+                    rParent := requiredField(fields, "parentId", "a parent branch")
+                    if !rParent.flag("ok") { return ClientReply.Err(rParent.text("error"), 0) }
+                    pp := projectPath(org, project)
+                    if !pp.flag("ok") { return ClientReply.Err(pp.text("error"), 0) }
+                    body := common.set("mode", jsonValue("inherit")).set("parentID", jsonValue(rParent.text("value")))
+                    res := xataPost(ctx, http, pp.text("path") + "/branches", Json {}, body)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    created = res.get("body")
+                } else if mode == "restore" {
+                    rSrc := requiredField(fields, "parentId", "a branch to restore")
+                    if !rSrc.flag("ok") { return ClientReply.Err(rSrc.text("error"), 0) }
+                    bp := branchPath(org, project, rSrc.text("value"))
+                    if !bp.flag("ok") { return ClientReply.Err(bp.text("error"), 0) }
+                    srcRes := xataGet(ctx, http, bp.text("path"), Json {})
+                    if !srcRes.flag("ok") { return ClientReply.Err(srcRes.text("error"), srcRes.num("status")) }
+                    srcCfg := srcRes.get("body").get("configuration").set("replicas", jsonValue(0))
+                    body := common.set("configuration", srcCfg)
+                    res := xataPost(ctx, http, bp.text("path") + "/restore", Json {}, body)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    created = res.get("body")
+                } else {
+                    rReg := requiredField(fields, "region", "a region")
+                    if !rReg.flag("ok") { return ClientReply.Err(rReg.text("error"), 0) }
+                    rInst := requiredField(fields, "instanceType", "an instance type")
+                    if !rInst.flag("ok") { return ClientReply.Err(rInst.text("error"), 0) }
+                    rImg := requiredField(fields, "image", "a Postgres image")
+                    if !rImg.flag("ok") { return ClientReply.Err(rImg.text("error"), 0) }
+                    repRes := optNum(fields, "replicas")
+                    if !repRes.flag("ok") { return ClientReply.Err(repRes.text("error"), 0) }
+                    storRes := optNum(fields, "storageGb")
+                    if !storRes.flag("ok") { return ClientReply.Err(storRes.text("error"), 0) }
+                    var cfg = Json {
+                        region: rReg.text("value"),
+                        instanceType: rInst.text("value"),
+                        image: rImg.text("value"),
+                        replicas: repRes.flag("present") ? repRes.num("value") : 0
+                    }
+                    if storRes.flag("present") {
+                        cfg = cfg.set("storage", jsonValue(storRes.num("value")))
+                    }
+                    pp := projectPath(org, project)
+                    if !pp.flag("ok") { return ClientReply.Err(pp.text("error"), 0) }
+                    body := common.set("mode", jsonValue("custom")).set("configuration", cfg)
+                    res := xataPost(ctx, http, pp.text("path") + "/branches", Json {}, body)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    created = res.get("body")
+                }
+                fullRes := getResourceInternal(ctx, http, typeId, accountId + ":" + typeId + ":" + org + "/" + project + "/" + created.text("id"), accountId)
+                if fullRes.flag("ok") {
+                    return ClientReply.Ok(fullRes.get("resource"))
+                }
+                return ClientReply.Ok(branchResource(org, project, created, accountId, ""))
+            }
+            if typeId == "xata-api-key" {
+                var org = parent.length > 0 ? parent[0] : ""
+                if org == "" {
+                    rOrg := requiredField(fields, "organizationId", "an organization")
+                    if !rOrg.flag("ok") { return ClientReply.Err(rOrg.text("error"), 0) }
+                    org = rOrg.text("value")
+                }
+                rName := requiredField(fields, "name", "a name")
+                if !rName.flag("ok") { return ClientReply.Err(rName.text("error"), 0) }
+                scopes := listValue(fields.text("scopes"))
+                projects := listValue(fields.text("projects"))
+                var body = Json { name: rName.text("value") }
+                if fields.text("expiresAt") != "" { body = body.set("expiry", jsonValue(fields.text("expiresAt"))) }
+                if scopes.length > 0 { body = body.set("scopes", jsonValue(scopes)) }
+                if projects.length > 0 { body = body.set("projects", jsonValue(projects)) }
+                op := orgPath(org)
+                if !op.flag("ok") { return ClientReply.Err(op.text("error"), 0) }
+                res := xataPost(ctx, http, op.text("path") + "/api-keys", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                keyObj := res.get("body").get("key")
+                var r = apiKeyResource(org, keyObj, accountId)
+                if keyObj.text("token") != "" {
+                    r = r.set("resolvedOutputs", r.get("resolvedOutputs").set("token", jsonValue(keyObj.text("token"))))
+                }
+                return ClientReply.Ok(r)
+            }
+            if typeId == "xata-invitation" {
+                var org = parent.length > 0 ? parent[0] : ""
+                if org == "" {
+                    rOrg := requiredField(fields, "organizationId", "an organization")
+                    if !rOrg.flag("ok") { return ClientReply.Err(rOrg.text("error"), 0) }
+                    org = rOrg.text("value")
+                }
+                rEmail := requiredField(fields, "email", "an email")
+                if !rEmail.flag("ok") { return ClientReply.Err(rEmail.text("error"), 0) }
+                email := rEmail.text("value")
+                role := fields.text("role") == "admin" ? "admin" : "editor"
+                op := orgPath(org)
+                if !op.flag("ok") { return ClientReply.Err(op.text("error"), 0) }
+                postRes := xataPost(ctx, http, op.text("path") + "/invitations", Json {}, Json { email, role })
+                if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+                getRes := xataGet(ctx, http, op.text("path") + "/invitations", Json { email })
+                inv := getRes.flag("ok") && getRes.get("body").rows("invitations").length > 0
+                    ? getRes.get("body").rows("invitations")[0]
+                    : Json {}
+                invId := inv.text("id") != "" ? inv.text("id") : email
+                invRole := inv.text("role") != "" ? inv.text("role") : role
+                invStatus := inv.text("status") != "" ? inv.text("status") : "pending"
+                return ClientReply.Ok(makeInstance(
+                    accountId, typeId, org + "/" + invId, email,
+                    Json { email, organizationId: org, role: invRole, status: invStatus },
+                    "xata-organization", org, ""
+                ))
+            }
+            return ClientReply.Err("Xata plugin: cannot create \"" + typeId + "\".", 0)
+        },
+        updateResource: (typeId: string, resId: string, accountId: string, fields: Json) => {
+            p := split(externalIdOf(resId), "/")
+            if typeId == "xata-organization" {
+                if fields.text("name") != "" {
+                    op := orgPath(p.length > 0 ? p[0] : "")
+                    if !op.flag("ok") { return ClientReply.Err(op.text("error"), 0) }
+                    res := xataPut(ctx, http, op.text("path"), Json {}, Json { name: fields.text("name") })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+            } else if typeId == "xata-project" {
+                pp := projectPath(p.length > 0 ? p[0] : "", p.length > 1 ? p[1] : "")
+                if !pp.flag("ok") { return ClientReply.Err(pp.text("error"), 0) }
+                curRes := xataGet(ctx, http, pp.text("path"), Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                patchRes := projectPatch(curRes.get("body"), fields)
+                if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), 0) }
+                res := xataPatch(ctx, http, pp.text("path"), Json {}, patchRes.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "xata-branch" {
+                bp := branchPath(p.length > 0 ? p[0] : "", p.length > 1 ? p[1] : "", p.length > 2 ? p[2] : "")
+                if !bp.flag("ok") { return ClientReply.Err(bp.text("error"), 0) }
+                var body = Json {}
+                if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+                if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+                repRes := optNum(fields, "replicas")
+                if !repRes.flag("ok") { return ClientReply.Err(repRes.text("error"), 0) }
+                if repRes.flag("present") { body = body.set("replicas", jsonValue(repRes.num("value"))) }
+                storRes := optNum(fields, "storageGb")
+                if !storRes.flag("ok") { return ClientReply.Err(storRes.text("error"), 0) }
+                if storRes.flag("present") { body = body.set("storage", jsonValue(storRes.num("value"))) }
+                retRes := optNum(fields, "backupRetentionDays")
+                if !retRes.flag("ok") { return ClientReply.Err(retRes.text("error"), 0) }
+                if retRes.flag("present") {
+                    body = body.set("backupConfiguration", Json { retentionPeriod: retRes.num("value") })
+                }
+                if fields.get("scaleToZero").exists() || fields.get("inactivityMinutes").exists() {
+                    curRes := xataGet(ctx, http, bp.text("path"), Json {})
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    curS2z := curRes.get("body").get("scaleToZero")
+                    s2zEn := optBool(fields, "scaleToZero")
+                    inactRes := optNum(fields, "inactivityMinutes")
+                    if !inactRes.flag("ok") { return ClientReply.Err(inactRes.text("error"), 0) }
+                    body = body.set("scaleToZero", Json {
+                        enabled: s2zEn.kind() == "boolean" ? s2zEn.asBool() : curS2z.flag("enabled"),
+                        inactivityPeriodMinutes: inactRes.flag("present") ? inactRes.num("value") : curS2z.num("inactivityPeriodMinutes")
+                    })
+                }
+                res := xataPatch(ctx, http, bp.text("path"), Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else if typeId == "xata-member" {
+                if fields.text("role") != "" {
+                    op := orgPath(p.length > 0 ? p[0] : "")
+                    if !op.flag("ok") { return ClientReply.Err(op.text("error"), 0) }
+                    em := encPart(p.length > 1 ? p[1] : "")
+                    if !em.flag("ok") { return ClientReply.Err(em.text("error"), 0) }
+                    res := xataPut(ctx, http, op.text("path") + "/members/" + em.text("value") + "/role", Json {}, Json { role: fields.text("role") })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+            } else {
+                return ClientReply.Err("Xata plugin: cannot update \"" + typeId + "\".", 0)
+            }
+            got := getResourceInternal(ctx, http, typeId, resId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("resource"))
+        },
+        deleteResource: (typeId: string, resId: string, _accountId: string) => {
+            p := split(externalIdOf(resId), "/")
+            org := p.length > 0 ? p[0] : ""
+            second := p.length > 1 ? p[1] : ""
+            third := p.length > 2 ? p[2] : ""
+            if typeId == "xata-project" {
+                pp := projectPath(org, second)
+                if !pp.flag("ok") { return ClientReply.Err(pp.text("error"), 0) }
+                res := xataDelete(ctx, http, pp.text("path"), Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "xata-branch" {
+                bp := branchPath(org, second, third)
+                if !bp.flag("ok") { return ClientReply.Err(bp.text("error"), 0) }
+                res := xataDelete(ctx, http, bp.text("path"), Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "xata-api-key" {
+                op := orgPath(org)
+                if !op.flag("ok") { return ClientReply.Err(op.text("error"), 0) }
+                kid := idPart(second)
+                if !kid.flag("ok") { return ClientReply.Err(kid.text("error"), 0) }
+                res := xataDelete(ctx, http, op.text("path") + "/api-keys", Json {}, Json { ids: [kid.text("value")] })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "xata-member" {
+                op := orgPath(org)
+                if !op.flag("ok") { return ClientReply.Err(op.text("error"), 0) }
+                em := encPart(second)
+                if !em.flag("ok") { return ClientReply.Err(em.text("error"), 0) }
+                res := xataDelete(ctx, http, op.text("path") + "/members/" + em.text("value"), Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "xata-invitation" {
+                op := orgPath(org)
+                if !op.flag("ok") { return ClientReply.Err(op.text("error"), 0) }
+                ei := encPart(second)
+                if !ei.flag("ok") { return ClientReply.Err(ei.text("error"), 0) }
+                res := xataDelete(ctx, http, op.text("path") + "/invitations/" + ei.text("value"), Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Xata plugin: \"" + typeId + "\" cannot be deleted.", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resId)
+            p := split(ext, "/")
+            if typeId == "xata-branch" {
+                bp := branchPath(p.length > 0 ? p[0] : "", p.length > 1 ? p[1] : "", p.length > 2 ? p[2] : "")
+                if !bp.flag("ok") { return ClientReply.Err(bp.text("error"), 0) }
+                if actionId == "hibernate" || actionId == "wake" {
+                    res := xataPatch(ctx, http, bp.text("path"), Json {}, Json { hibernate: actionId == "hibernate" })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "rotate-credentials" {
+                    res := rotateBranch(ctx, http, resId != "" ? resId : ext)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+            if typeId == "xata-invitation" && actionId == "resend" {
+                op := orgPath(p.length > 0 ? p[0] : "")
+                if !op.flag("ok") { return ClientReply.Err(op.text("error"), 0) }
+                ei := encPart(p.length > 1 ? p[1] : "")
+                if !ei.flag("ok") { return ClientReply.Err(ei.text("error"), 0) }
+                res := xataPost(ctx, http, op.text("path") + "/invitations/" + ei.text("value") + "/resend", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Xata plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\".", 0)
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if typeId != "xata-branch" { return ClientReply.Ok(jsonValue([])) }
+            p := split(externalIdOf(resId), "/")
+            bp := branchPath(p.length > 0 ? p[0] : "", p.length > 1 ? p[1] : "", p.length > 2 ? p[2] : "")
+            if !bp.flag("ok") { return ClientReply.Err(bp.text("error"), 0) }
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - defaultMetricsWindowMs()
+            res := xataPost(ctx, http, bp.text("path") + "/metrics", Json {}, Json {
+                start: isoFromMillis(startMs),
+                end: isoFromMillis(endMs),
+                metrics: metricIds(),
+                aggregations: ["avg"]
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for result in res.get("body").rows("results") {
+                seriesList := result.rows("series")
+                several := seriesList.length > 1
+                metricName := result.text("metric")
+                unit := result.text("unit")
+                highest := dict<number>()
+                var tsList: number[] = []
+                for s in seriesList {
+                    var points: Json[] = []
+                    for v in s.rows("values") {
+                        tMs := isoMillis(v.text("timestamp"))
+                        valVal := v.get("value")
+                        numVal := valVal.kind() == "number" ? valVal.asNum() : parseNumber(valVal.asText())
+                        if !finite(tMs) || !finite(numVal) { continue }
+                        points.push(Json { timestamp: tMs, value: numVal })
+                        tKey := "" + tMs
+                        if highest.has(tKey) {
+                            highest.put(tKey, max(highest.getOr(tKey, numVal), numVal))
+                        } else {
+                            tsList.push(tMs)
+                            highest.put(tKey, numVal)
+                        }
+                    }
+                    if points.length == 0 { continue }
+                    base := metricLabel(metricName)
+                    lbl := several ? base + " (" + s.text("instanceID") + ")" : base
+                    out.push(Json { label: lbl, unit, points })
+                }
+                if metricName == "disk" && unit == "bytes" && tsList.length > 0 {
+                    orderedTs := sorted(tsList, (a: number, b: number) => a - b)
+                    var hiPoints: Json[] = []
+                    for tMs in orderedTs {
+                        hiPoints.push(Json { timestamp: tMs, value: highest.getOr("" + tMs, 0) })
+                    }
+                    out.push(Json { label: diskHighestLabel(), unit: "bytes", points: hiPoints })
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        getLogs: (typeId: string, resId: string, _accountId: string, params: Json) => {
+            if typeId != "xata-branch" {
+                return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+            }
+            p := split(externalIdOf(resId), "/")
+            bp := branchPath(p.length > 0 ? p[0] : "", p.length > 1 ? p[1] : "", p.length > 2 ? p[2] : "")
+            if !bp.flag("ok") { return ClientReply.Err(bp.text("error"), 0) }
+            containers := ["all", "warnings and errors"]
+            reqContainer := params.text("container")
+            active := includes(containers, reqContainer) ? reqContainer : "all"
+            endMs := now()
+            startMs := endMs - 24 * 3600000
+            rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+            want := min(max(rawTail, 1), maxLogLines())
+            var logs: Json[] = []
+            var cursor = ""
+            var page = 0
+            for page < maxLogPages() && logs.length < want {
+                var body = Json {
+                    start: isoFromMillis(startMs),
+                    end: isoFromMillis(endMs),
+                    limit: min(want - logs.length, logPageSize())
+                }
+                if active == "warnings and errors" {
+                    body = body.set("filters", jsonValue([Json { field: "level", op: "in", values: ["warning", "error"] }]))
+                }
+                if cursor != "" {
+                    body = body.set("cursor", jsonValue(cursor))
+                }
+                res := xataPost(ctx, http, bp.text("path") + "/logs", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                for entry in res.get("body").rows("logs") {
+                    logs.push(entry)
+                }
+                cursor = res.get("body").text("nextCursor")
+                if cursor == "" { break }
+                page = page + 1
+            }
+            ordered := sorted(logs, (a: Json, b: Json) => compareText(a.text("timestamp"), b.text("timestamp")))
+            var lines: string[] = []
+            for l in ordered {
+                proc := l.text("process") != "" ? l.text("process") + ": " : ""
+                lines.push(l.text("timestamp") + " [" + l.text("instanceID") + "] " + toUpper(l.text("level")) + " " + proc + l.text("message") + "\n")
+            }
+            return ClientReply.Ok(Json {
+                text: join(lines, ""),
+                containers,
+                activeContainer: active
+            })
+        },
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            orgsRes := fetchOrgs(ctx, http)
+            if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+            var out: Json[] = []
+            for o in orgsRes.rows("items") {
+                op := orgPath(o.text("id"))
+                if !op.flag("ok") { return ClientReply.Err(op.text("error"), 0) }
+                invRes := getInvoicePages(ctx, http, op.text("path") + "/billing/invoices")
+                if !invRes.flag("ok") { return ClientReply.Err(invRes.text("error"), invRes.num("status")) }
+                upRes := xataGet(ctx, http, op.text("path") + "/billing/invoices/upcoming", Json {})
+                var upcoming = jsonValue(null)
+                if upRes.flag("ok") {
+                    upcoming = upRes.get("body")
+                } else {
+                    st := upRes.num("status")
+                    if st != 402 && st != 403 && st != 404 {
+                        return ClientReply.Err(upRes.text("error"), st)
+                    }
+                }
+                rows := fetchXataCostData(o, invRes.rows("items"), upcoming, costRange)
+                for row in rows { out.push(row) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        fetchQuotas: (_opts: Json) => {
+            orgsRes := fetchOrgs(ctx, http)
+            if !orgsRes.flag("ok") { return ClientReply.Err(orgsRes.text("error"), orgsRes.num("status")) }
+            var out: Json[] = []
+            for o in orgsRes.rows("items") {
+                oid := o.text("id")
+                oName := o.text("name")
+                op := orgPath(oid)
+                if !op.flag("ok") { return ClientReply.Err(op.text("error"), 0) }
+                base := op.text("path")
+                limRes := xataGet(ctx, http, base + "/limits", Json {})
+                if !limRes.flag("ok") { return ClientReply.Err(limRes.text("error"), limRes.num("status")) }
+                memLimRes := xataGet(ctx, http, base + "/membership-limits", Json {})
+                if !memLimRes.flag("ok") { return ClientReply.Err(memLimRes.text("error"), memLimRes.num("status")) }
+                projsRes := fetchProjects(ctx, http, oid)
+                if !projsRes.flag("ok") { return ClientReply.Err(projsRes.text("error"), projsRes.num("status")) }
+                memsRes := fetchMembers(ctx, http, oid)
+                if !memsRes.flag("ok") { return ClientReply.Err(memsRes.text("error"), memsRes.num("status")) }
+                invRes := getInvitationPages(ctx, http, base + "/invitations", Json { status: "pending" })
+                if !invRes.flag("ok") { return ClientReply.Err(invRes.text("error"), invRes.num("status")) }
+
+                limits := limRes.get("body")
+                membership := memLimRes.get("body")
+                projects := projsRes.rows("items")
+                members := memsRes.rows("items")
+                invites := invRes.rows("items")
+
+                var totalBranches = 0
+                var perProjectQuotas: Json[] = []
+                for proj in projects {
+                    pid := proj.text("id")
+                    brRes := fetchBranchSummaries(ctx, http, oid, pid)
+                    if !brRes.flag("ok") { return ClientReply.Err(brRes.text("error"), brRes.num("status")) }
+                    pp := projectPath(oid, pid)
+                    if !pp.flag("ok") { return ClientReply.Err(pp.text("error"), 0) }
+                    pLimRes := xataGet(ctx, http, pp.text("path") + "/limits", Json {})
+                    if !pLimRes.flag("ok") { return ClientReply.Err(pLimRes.text("error"), pLimRes.num("status")) }
+                    bCount := brRes.rows("items").length
+                    totalBranches = totalBranches + bCount
+                    maxBp := pLimRes.get("body").get("maxBranchesPerProject")
+                    if maxBp.kind() == "number" && maxBp.asNum() > 0 {
+                        perProjectQuotas.push(Json {
+                            id: oid + "/branches/" + pid,
+                            service: "organization",
+                            name: "Branches in " + proj.text("name"),
+                            used: bCount,
+                            limit: maxBp.asNum(),
+                            adjustable: true
+                        })
+                    }
+                }
+
+                maxProj := limits.get("maxProjects")
+                if maxProj.kind() == "number" && maxProj.asNum() > 0 {
+                    out.push(Json { id: oid + "/projects", service: "organization", name: "Projects (" + oName + ")", used: projects.length, limit: maxProj.asNum(), adjustable: true })
+                }
+                maxBrOrg := limits.get("maxBranchesPerOrg")
+                if maxBrOrg.kind() == "number" && maxBrOrg.asNum() > 0 {
+                    out.push(Json { id: oid + "/branches", service: "organization", name: "Active branches (" + oName + ")", used: totalBranches, limit: maxBrOrg.asNum(), adjustable: true })
+                }
+                maxMem := membership.get("maxMembers")
+                if maxMem.kind() == "number" && maxMem.asNum() > 0 {
+                    out.push(Json { id: oid + "/members", service: "organization", name: "Members (" + oName + ")", used: members.length, limit: maxMem.asNum(), adjustable: true })
+                }
+                maxInv := membership.get("maxInvites")
+                if maxInv.kind() == "number" && maxInv.asNum() > 0 {
+                    out.push(Json { id: oid + "/invites", service: "organization", name: "Pending invitations (" + oName + ")", used: invites.length, limit: maxInv.asNum(), adjustable: true })
+                }
+                for pq in perProjectQuotas { out.push(pq) }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        },
+        capabilities
+    }
+}

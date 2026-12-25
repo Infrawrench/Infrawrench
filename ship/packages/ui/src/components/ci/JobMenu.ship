@@ -1,0 +1,65 @@
+import { jsonField, jsonSubArray, jsonSet } from "std/json"
+import { itemBy } from "../services/form"
+import { StatusIcon } from "./Nodes"
+
+func active(value: bool) string {
+    return value ? "bg-accent-muted text-accent-on-muted" : "text-on-surface hover:bg-surface-sunken"
+}
+
+func JobButton(job: string, indent: bool, selected: string, pick: (uid: string) => void) {
+    isSelected := selected == jsonField(job,"uid")
+    return (
+        <button class={"flex w-full items-center gap-2 rounded px-2 py-1 text-left text-xs " + active(isSelected) + (indent ? " pl-7" : "")}
+            ariaPressed={isSelected} onClick={() => { pick(jsonField(job,"uid")) }}>
+            <StatusIcon status={jsonField(job,"status")} size={14} />
+            <span class="min-w-0 flex-1 truncate">{jsonField(job,"name")}</span>
+            <span class="shrink-0 text-on-surface-faint">{jsonField(job,"time")}</span>
+        </button>
+    )
+}
+
+func JobGroup(group: string, selected: string, pick: (uid: string) => void, choices: string, expand: (id: string, value: bool) => void) {
+    id := jsonField(group,"uid")
+    jobs := jsonSubArray(group,"jobs")
+    if jobs.length == 1 { return <JobButton job={jobs[0]} indent={false} selected={selected} pick={pick} /> }
+    override := jsonField(choices,id)
+    show := override != "" ? override == "true" : jsonField(group,"open") == "true" || itemBy(jobs,"uid",selected) != ""
+    return (
+        <div class="flex flex-col">
+            <button class="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-xs text-on-surface hover:bg-surface-sunken"
+                ariaExpanded={show} onClick={() => { expand(id,!show) }}>
+                <StatusIcon status={jsonField(group,"status")} size={14} />
+                <span class="min-w-0 flex-1 truncate font-mono">{jsonField(group,"key")}</span>
+                <span class="shrink-0 text-on-surface-faint">{"" + jobs.length + " jobs"}</span>
+                <icon class="size-3 text-on-surface-faint" name={show ? "chevron-up" : "chevron-down"} />
+            </button>
+            {show ? (
+                <div class="flex flex-col">
+                    {jobs.map((job) => (<JobButton job={job} indent={true} selected={selected} pick={pick} />))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func JobMenu(context: string, pipelines: string[], narrow: bool, selected: string, pick: (uid: string) => void) {
+    var choices = "{}"
+    var current = ""
+    if current != context { current = context; choices = "{}" }
+    return (
+        <div ariaLabel="Jobs" role="navigation" class={narrow ? "w-full flex flex-col shrink-0" : "w-72 flex flex-col shrink-0 max-h-[736px] overflow-y-auto"}>
+            <button class={"w-full rounded px-2 py-1.5 text-left text-sm font-medium " + active(selected == "")}
+                ariaPressed={selected == ""} onClick={() => { pick("") }}>Summary</button>
+            <p class="mt-3 mb-1 px-2 text-[11px] font-medium text-on-surface-faint">ALL JOBS</p>
+            {pipelines.map((pipeline) => (
+                <div class="flex flex-col shrink-0 mb-2">
+                    {pipelines.length > 1 ? <p class="px-2 py-1 text-xs font-semibold text-on-surface-secondary">{jsonField(pipeline,"name")}</p> : null}
+                    {jsonSubArray(pipeline,"menu").map((group) => (
+                        <JobGroup group={group} selected={selected} pick={pick} choices={choices}
+                            expand={(id: string, value: bool) => { choices = jsonSet(choices,id,value ? "true" : "false") }} />
+                    ))}
+                </div>
+            ))}
+        </div>
+    )
+}

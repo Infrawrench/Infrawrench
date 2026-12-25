@@ -1,0 +1,131 @@
+import { sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { join, replace } from "std/str"
+import { numberText } from "std/intl"
+import { abs } from "std/math"
+import { isoFromMillis } from "std/time"
+import { eprintln } from "std/io"
+import { ApiServices } from "./types"
+import { currentMillis, timeOrNull } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { isTrue } from "./team"
+
+// Messages that sum up a list of findings, at most one for an organization in
+// each window. `last_notified_at` is the last look, not the last message: a
+// look that found nothing uses the window up, and one whose message reached
+// nobody gives it back, so the next tick tries again.
+
+export struct Radar {
+    // For the log.
+    name: string
+    table: string
+    seconds: number
+    // The settings of an organization that never saved any, by column.
+    defaults: Json
+}
+
+// Looks, tells, and answers whether the window is used up.
+export type Look = async (orgId: string, settings: Json, now: number) => bool
+
+struct Claim { used: bool }
+
+func giveBack(services: ApiServices, radar: Radar, orgId: string, stamp: Json, prior: Json, claim: Claim) {
+    if claim.used { return }
+    // Only while the claim is still ours.
+    match sqlExec(services.db, "UPDATE " + radar.table + " SET last_notified_at = $3 WHERE organization_id = $1 AND last_notified_at = $2", [jsonValue(orgId), stamp, prior]) {
+        ok(_) => {},
+        err(e) => { eprintln("[" + radar.name + "] " + e.message) },
+    }
+}
+
+func lookOnce(services: ApiServices, radar: Radar, orgId: string, now: number, look: Look) {
+    found := findRow(services.db, "SELECT * FROM " + radar.table + " WHERE organization_id = $1", [jsonValue(orgId)])
+    if found.problem != "" {
+        eprintln("[" + radar.name + "] " + found.problem)
+        return
+    }
+    fresh := !found.row.present()
+    settings := fresh ? radar.defaults : found.row
+    if !isTrue(settings, "enabled") { return }
+    stamp := jsonValue(isoFromMillis(now))
+    args := [jsonValue(orgId), stamp, jsonValue(isoFromMillis(now - radar.seconds * 1000))]
+    var columns: string[] = []
+    var places: string[] = []
+    for column in radar.defaults.keys() {
+        args.push(settings.get(column))
+        columns.push(column)
+        places.push("$" + args.length)
+    }
+    // One statement, so that of several servers one gets the window.
+    won := rowsOrLog(
+        services.db, "[" + radar.name + "] claim",
+        "INSERT INTO " + radar.table + " (organization_id, last_notified_at, " + join(columns, ", ") + ") VALUES ($1, $2, " + join(places, ", ") + ") ON CONFLICT (organization_id) DO UPDATE SET last_notified_at = excluded.last_notified_at, updated_at = excluded.last_notified_at WHERE " + radar.table + ".last_notified_at IS NULL OR " + radar.table + ".last_notified_at <= $3 RETURNING organization_id",
+        args
+    )
+    if won.length == 0 { return }
+    claim := Claim { used: false }
+    defer giveBack(services, radar, orgId, stamp, fresh ? jsonValue(null) : timeOrNull(found.row, "last_notified_at"), claim)
+    claim.used = look(orgId, settings, now)
+}
+
+export func lookWhereDue(services: ApiServices, radar: Radar, limit: number, look: Look) void {
+    now := currentMillis(services)
+    due := "SELECT DISTINCT a.organization_id FROM accounts a LEFT JOIN " + radar.table + " s ON s.organization_id = a.organization_id WHERE a.deleted_at IS NULL AND (s.organization_id IS NULL OR (s.enabled = TRUE AND (s.last_notified_at IS NULL OR s.last_notified_at <= $1))) ORDER BY a.organization_id LIMIT " + limit
+    for row in rowsOrLog(services.db, "[" + radar.name + "]", due, [jsonValue(isoFromMillis(now - radar.seconds * 1000))]) { lookOnce(services, radar, row.text("organization_id"), now, look) }
+}
+
+// Cents only while they matter.
+export func shortMoney(amount: number, currency: string) string {
+    shown := numberText(amount, "en-US", currency, -1, abs(amount) >= 100 ? 0 : 2)
+    return shown != "" ? shown : numberText(amount, "en-US", "", 2, 2) + " " + currency
+}
+
+export func counted(n: number, one: string) string { return n + " " + one + (n == 1 ? "" : "s") }
+
+// A name somebody else chose, kept from being read as Slack markup.
+export func quoted(text: string) string { return "`" + replace(text, "`", "′") + "`" }
+
+export func paragraphs(lines: string[]) string {
+    var out: string[] = []
+    for line in lines { if line != "" { out.push(line) } }
+    return join(out, "\n\n")
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func one_look_in_each_window_unless_nobody_heard() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        clock := [1766656800]
+        services := ApiServices { db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, nowSec: () => clock[0] }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('a', 'A'), ('b', 'B'), ('c', 'C')",
+            "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv, deleted_at) VALUES ('1', 'a', 'aws', 'x', '', '', NULL), ('2', 'b', 'aws', 'x', '', '', NULL), ('3', 'c', 'aws', 'x', '', '', '2025-01-01T00:00:00.000Z')",
+            "INSERT INTO org_expiry_settings (organization_id, enabled, lead_days) VALUES ('b', FALSE, 30)"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        radar := Radar { name: "test", table: "org_expiry_settings", seconds: 3600, defaults: Json { enabled: true, lead_days: 60 } }
+        var seen: string[] = []
+        heard := [false]
+        look := (orgId: string, settings: Json, _now: number) => {
+            seen.push(orgId + settings.num("lead_days"))
+            return heard[0]
+        }
+        lookWhereDue(services, radar, 4, look)
+        assertEq(join(seen, " "), "a60")
+        assert(!findRow(db, "SELECT last_notified_at FROM org_expiry_settings WHERE organization_id = 'a'", []).row.get("last_notified_at").present(), "nobody heard, so it is still due")
+        heard[0] = true
+        lookWhereDue(services, radar, 4, look)
+        clock[0] = clock[0] + 3599
+        lookWhereDue(services, radar, 4, look)
+        assertEq(seen.length, 2)
+        clock[0] = clock[0] + 1
+        lookWhereDue(services, radar, 4, look)
+        assertEq(seen.length, 3)
+    }
+}

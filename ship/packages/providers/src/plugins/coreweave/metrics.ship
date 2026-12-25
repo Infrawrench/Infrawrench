@@ -1,0 +1,177 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { ceil, floor, max, round, finite, parseNumber } from "std/math"
+import { now, isoMillis } from "std/time"
+import { dict, Dict, sorted, compareText } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { observeBase, bearerFetch, promLabel, promRegexLiteral } from "./api"
+import { dayOf, fetchFocusRows, toApiTime } from "./focus"
+import { gpuHoursOf } from "./cost_data"
+
+export func defaultMetricsWindowMs() number { return 86400000 }
+export func usageMetricsWindowMs() number { return 2592000000 }
+
+export func rangeOrDefault(range: Json, windowMs: number) Json {
+    if range.present() && range.kind() == "object" {
+        startMs := range.num("startMs")
+        endMs := range.num("endMs")
+        if endMs > startMs {
+            return Json { startMs, endMs }
+        }
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+export func stepFor(range: Json) number {
+    spanSec := (range.num("endMs") - range.num("startMs")) / 1000
+    return max(60, ceil(spanSec / 240 / 60) * 60)
+}
+
+func promRange(ctx: Json, query: string, range: Json, httpService: HttpHostServices) Json[] {
+    res := bearerFetch(ctx, observeBase() + "/api/v1/query_range", Json {
+        query: Json {
+            query,
+            start: floor(range.num("startMs") / 1000),
+            end: floor(range.num("endMs") / 1000),
+            step: stepFor(range)
+        }
+    }, httpService)
+    if !res.flag("ok") { return [] }
+    results := res.get("body").get("data").rows("result")
+    if results.length == 0 { return [] }
+    var pts: Json[] = []
+    for pair in results[0].rows("values") {
+        tsRaw := pair.at(0)
+        valRaw := pair.at(1)
+        tsSec := tsRaw.kind() == "number" ? tsRaw.asNum() : parseNumber(tsRaw.asText())
+        v := valRaw.kind() == "number" ? valRaw.asNum() : parseNumber(valRaw.asText())
+        if finite(tsSec) && finite(v) {
+            pts.push(Json { timestamp: round(tsSec * 1000), value: v })
+        }
+    }
+    return pts
+}
+
+export func gpuSeriesSpecs(selector: string) Json[] {
+    workload := selector + ", namespace!~\"cw-hpc-verification\""
+    return [
+        Json {
+            label: "GPU utilization",
+            unit: "%",
+            query: "avg(DCGM_FI_DEV_GPU_UTIL{" + workload + "})"
+        },
+        Json {
+            label: "Tensor core activity",
+            unit: "%",
+            query: "avg(DCGM_FI_PROF_PIPE_TENSOR_ACTIVE{" + workload + "}) * 100"
+        },
+        Json {
+            label: "GPUs reporting",
+            unit: "GPUs",
+            query: "count(DCGM_FI_DEV_GPU_UTIL{" + selector + "})"
+        },
+        Json {
+            label: "Idle GPUs",
+            unit: "GPUs",
+            query: "count(DCGM_FI_DEV_GPU_UTIL{" + selector + "} == 0) or vector(0)"
+        },
+        Json {
+            label: "GPU memory used",
+            unit: "GiB",
+            query: "sum(DCGM_FI_DEV_FB_USED{" + selector + "}) / 1024"
+        },
+        Json {
+            label: "GPU power draw",
+            unit: "W",
+            query: "sum(DCGM_FI_DEV_POWER_USAGE{" + selector + "})"
+        }
+    ]
+}
+
+export func clusterSelector(clusterName: string) string {
+    return "cluster=\"" + promLabel(clusterName) + "\""
+}
+
+export func nodesSelector(clusterName: string, nodes: string[]) string {
+    var alts: string[] = []
+    for n in nodes {
+        alts.push(promRegexLiteral(n))
+    }
+    return "cluster=\"" + promLabel(clusterName) + "\", node=~\"" + join(alts, "|") + "\""
+}
+
+export func gpuSeries(ctx: Json, selector: string, range: Json, httpService: HttpHostServices) Json[] {
+    var out: Json[] = []
+    for spec in gpuSeriesSpecs(selector) {
+        pts := promRange(ctx, spec.text("query"), range, httpService)
+        if pts.length > 0 {
+            out.push(Json {
+                label: spec.text("label"),
+                unit: spec.text("unit"),
+                points: pts
+            })
+        }
+    }
+    return out
+}
+
+func dailyPoints(byDay: Dict<number>) Json[] {
+    days := sorted(byDay.keys(), (a: string, b: string) => compareText(a, b))
+    var out: Json[] = []
+    for day in days {
+        val := byDay.getOr(day, 0)
+        out.push(Json {
+            timestamp: isoMillis(day + "T00:00:00Z"),
+            value: round(val * 100) / 100
+        })
+    }
+    return out
+}
+
+export func gpuHourSeriesFromRows(rows: Json[]) Json[] {
+    byDay := dict<number>()
+    for r in rows {
+        day := dayOf(r)
+        h := gpuHoursOf(r)
+        if day == "" || h == 0 { continue }
+        byDay.put(day, byDay.getOr(day, 0) + h)
+    }
+    if byDay.keys().length == 0 { return [] }
+    return [Json {
+        label: "Billable GPU-hours per day",
+        unit: "GPU-h",
+        points: dailyPoints(byDay)
+    }]
+}
+
+export func gpuHourSeries(ctx: Json, range: Json, clusterId: string, httpService: HttpHostServices) Json[] {
+    var q = Json {
+        startTime: toApiTime(floor(range.num("startMs") / 86400000) * 86400000),
+        endTime: toApiTime(floor(range.num("endMs") / 3600000) * 3600000),
+        groupBy: "location",
+        partial: true,
+        productFamily: "GPU Compute"
+    }
+    if clusterId != "" {
+        q = q.set("cluster", jsonValue(clusterId))
+    }
+    res := fetchFocusRows(ctx, q, httpService)
+    if !res.flag("ok") { return [] }
+    return gpuHourSeriesFromRows(res.rows("rows"))
+}
+
+export func spendSeries(rows: Json[]) Json[] {
+    byDay := dict<number>()
+    for r in rows {
+        d := r.text("date")
+        if d == "" { continue }
+        byDay.put(d, byDay.getOr(d, 0) + r.num("amount"))
+    }
+    if byDay.keys().length == 0 { return [] }
+    return [Json {
+        label: "Estimated spend per day",
+        unit: "USD",
+        points: dailyPoints(byDay)
+    }]
+}

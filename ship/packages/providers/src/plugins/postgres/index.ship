@@ -1,0 +1,88 @@
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { ClientReply, HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createPostgresClient } from "./client"
+import { serverPostgresConnectionStringError } from "./uri_policy"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func plugin() Plugin {
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: resourceTypes(),
+        createClient: (creds: Json, services: HostServices) => createPostgresClient(creds, services),
+        testCredentials: testCredentials(),
+        validateServerCredentials: (creds: Json, _services: HostServices) => {
+            cs := creds.text("connectionString")
+            if cs == "" { return ClientReply.Void }
+            problem := serverPostgresConnectionStringError(cs)
+            return problem != "" ? ClientReply.Ok(jsonValue(problem)) : ClientReply.Void
+        }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { SqlHostServices, PluginClient, validateTypedPluginContract, replyOk, replyJson } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "postgres")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        check := validateManifest(p.manifest)
+        assert(check.flag("success"), "manifest validation should succeed")
+        assertEq(check.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        services := HostServices {
+            http: mock.services.http,
+            sql: SqlHostServices {
+                query: (_sql: string, _params: Json[]) => ClientReply.Ok(jsonValue([
+                    Json { datname: "app_db" }
+                ]))
+            }
+        }
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed")
+                assertEq(replyJson(listReply).list().length, 1)
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":app_db",
+                    externalId: "app_db",
+                    resourceTypeId: firstTypeId,
+                    displayName: "app_db",
+                    status: "active",
+                    fields: Json { host: "localhost", database: "app_db" },
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+    }
+}

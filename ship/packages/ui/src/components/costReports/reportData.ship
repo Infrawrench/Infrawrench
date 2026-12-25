@@ -1,0 +1,495 @@
+import { readJson } from "std/json"
+import { annotationSubtitle } from "../dashboard/annotations"
+import { libraryList } from "./selection"
+import { deletion, moveTargets } from "./moves"
+import { reportAction } from "./actions"
+import { reportAlert, alertChoices, alertSave } from "./alertData"
+import { forecastComparison, forecastOptions, forecastSave, horizonRequest } from "./comparison"
+import { exportSettings, exportSubmission, exportJob, focusExport } from "./exportModel"
+
+// Reports saved before these options were introduced may omit them or store null.
+func normalizedLibrary(data: Json) Json {
+    defaults := Json { filters: [], topN: 5, comparePreviousPeriod: false, showForecast: false }
+    var reports: Json[] = []
+    for row in data.rows("reports") {
+        var config = row.get("config")
+        for key in defaults.keys() {
+            if !config.get(key).present() { config = config.set(key,defaults.get(key)) }
+        }
+        reports.push(row.merge(Json { config, placements: row.rows("placements") }))
+    }
+    return data.set("reports",reports)
+}
+
+func notes(annotations: Json[]) Json {
+    var items: Json[] = []
+    for i, note := range annotations {
+        var summary = annotationSubtitle(note)
+        if note.text("costAnomalyId") != "" { summary = summary + " · Explains a detected anomaly" }
+        if note.get("budgetAlert").present() { summary = summary + " · Explains a budget alert" }
+        items.push(note.merge(Json { first: i == 0, summary }))
+    }
+    return Json { items }
+}
+
+func model(kind: string, input: Json, locale: string) Json {
+    if kind == "export-settings" { return exportSettings(input.get("row").get("config")) }
+    if kind == "export-request" { return exportSubmission(input) }
+    if kind == "export-job" { return exportJob(input.get("job"),locale) }
+    if kind == "export-list" {
+        var jobs: Json[] = []
+        for job in input.rows("jobs") { jobs.push(exportJob(job,locale)) }
+        return Json { jobs }
+    }
+    if kind == "alert" { return reportAlert(input,locale) }
+    if kind == "alert-choices" { return alertChoices(input) }
+    if kind == "alert-save" { return alertSave(input) }
+    if kind == "horizon" { return horizonRequest(input) }
+    if kind == "comparison" { return forecastComparison(input,locale) }
+    if kind == "forecast-options" { return forecastOptions(input) }
+    if kind == "forecast-save" { return forecastSave(input) }
+    if kind == "notes" { return notes(input.rows("annotations")) }
+    if kind == "focus" { return focusExport(input.get("row")) }
+    args := input.set("data",normalizedLibrary(input.get("data")))
+    if kind == "list" { return libraryList(args) }
+    if kind == "delete" { return deletion(args) }
+    if kind == "targets" { return moveTargets(args) }
+    if kind == "action" { return reportAction(args) }
+    return Json { error: "Unknown report command." }
+}
+
+export func reportModel(kind: string, raw: string, locale: string) string {
+    input := readJson(raw)
+    if input.kind() != "object" { return Json { error: "Could not load the reports." }.encode() }
+    return model(kind,input,locale).encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { compareText, includes, sorted } from "std/collections"
+    import { jsonValue, readJson } from "std/json"
+    import { join, toUpper } from "std/str"
+    import { assert, assertContains, assertEq } from "std/testing"
+
+    func sampleConfig(chartType: string) Json {
+        return Json {
+            version: 1,
+            chartType,
+            binning: "daily",
+            dateRange: Json { kind: "absolute", to: "2026-12-07", from: "2026-12-01" },
+            groupBy: "provider",
+            filters: [],
+            topN: 5,
+            comparePreviousPeriod: true,
+            showForecast: false
+        }
+    }
+
+    func sampleLibraryData() Json {
+        return Json {
+            reports: [
+                Json {
+                    id: "monthly",
+                    name: "Production costs",
+                    config: sampleConfig("stacked_bar"),
+                    description: jsonValue(null),
+                    folderId: jsonValue(null),
+                    createdAt: "2026-12-15T10:00:00Z",
+                    updatedAt: "2026-12-15T10:00:00Z",
+                    createdByUserId: jsonValue(null),
+                    placements: []
+                },
+                Json {
+                    id: "compute",
+                    name: "Compute trend",
+                    config: sampleConfig("line"),
+                    description: jsonValue(null),
+                    folderId: jsonValue(null),
+                    createdAt: "2026-12-15T10:00:00Z",
+                    updatedAt: "2026-12-15T10:00:00Z",
+                    createdByUserId: jsonValue(null),
+                    placements: []
+                },
+                Json {
+                    id: "storage",
+                    name: "Storage detail",
+                    config: sampleConfig("table"),
+                    description: jsonValue(null),
+                    folderId: "prod",
+                    createdAt: "2026-12-15T10:00:00Z",
+                    updatedAt: "2026-12-15T10:00:00Z",
+                    createdByUserId: jsonValue(null),
+                    placements: []
+                }
+            ],
+            folders: [
+                Json {
+                    id: "eng",
+                    name: "Engineering",
+                    parentFolderId: jsonValue(null),
+                    createdAt: "2026-12-15T10:00:00Z",
+                    updatedAt: "2026-12-15T10:00:00Z"
+                },
+                Json {
+                    id: "prod",
+                    name: "Platform",
+                    parentFolderId: "eng",
+                    createdAt: "2026-12-15T10:00:00Z",
+                    updatedAt: "2026-12-15T10:00:00Z"
+                }
+            ]
+        }
+    }
+
+    func sampleForecastBase() Json {
+        emptySeries := Json {
+            forecastId: jsonValue(null),
+            name: "",
+            isDefault: false,
+            points: [],
+            total: Json { expected: 0, low: jsonValue(null), high: jsonValue(null) },
+            deltaFromBaseline: 0,
+            scenarios: [],
+            driver: jsonValue(null),
+            warnings: []
+        }
+        return Json {
+            reportId: "monthly",
+            reportName: "Production costs",
+            from: "2026-12-01",
+            to: "2026-12-01",
+            lastObservedDay: jsonValue(null),
+            currency: jsonValue(null),
+            confidenceLevel: 80,
+            baseline: emptySeries,
+            forecast: emptySeries
+        }
+    }
+
+    func sampleAlertCatalog() Json {
+        return Json {
+            slackChannels: [],
+            msTeamsWebhooks: [],
+            onCallSchedules: [],
+            members: [],
+            emailAvailable: false,
+            emailSettings: Json { externalPolicy: "member-domains", allowedDomains: [] },
+            memberDomains: []
+        }
+    }
+
+    func execModel(input: Json) Json {
+        locale := input.text("locale") == "" ? "en-GB" : input.text("locale")
+        payload := Json { data: sampleLibraryData() }.merge(input)
+        return readJson(reportModel(input.text("kind"), payload.encode(), locale))
+    }
+
+    func defaultSelection() Json {
+        return Json { keys: ["report/monthly", "folder/eng"], anchor: "report/monthly" }
+    }
+
+    func act(action: string, key: string, target: string, extra: Json) Json {
+        var evt = Json { action }
+        if key != "" { evt = evt.set("key", key) }
+        if target != "__omit__" { evt = evt.set("target", target) }
+        return execModel(Json { kind: "action", selection: defaultSelection(), event: evt }.merge(extra))
+    }
+
+    [test]
+    func shift_ranges_go_through_nested_folders_and_follow_anchor_state() {
+        anchor := "report/monthly"
+        toggleAnchor := Json { action: "toggle", key: anchor }
+        reverse := Json { action: "toggle", key: "report/storage", range: true }
+        assertEq(execModel(Json { kind: "list", events: [toggleAnchor, reverse] }).num("count"), 5)
+        assertEq(
+            execModel(Json { kind: "list", events: [toggleAnchor, reverse, toggleAnchor, reverse] }).num("count"),
+            0
+        )
+        contents := execModel(Json { kind: "list", events: [Json { action: "contents", key: "prod" }] })
+        assert(contents.get("selection").get("keys").equivalent(jsonValue(["report/storage"])))
+        assertEq(contents.rows("sections")[1].flag("all"), true)
+        cleared := execModel(Json {
+            kind: "list",
+            selection: contents.get("selection"),
+            event: Json { action: "clear" }
+        })
+        assertEq(cleared.num("count"), 0)
+    }
+
+    [test]
+    func dragging_selection_moves_together_while_dragging_another_row_preserves_it() {
+        anchor := "report/monthly"
+        assertEq(act("drop", anchor, "", Json {}).text("error"), "Already here")
+        group := act("drop", anchor, "eng", Json {
+            selection: Json { keys: [anchor, "report/storage"] }
+        })
+        assertEq(group.text("method"), "POST")
+        assertEq(group.text("path"), "/cost-reports/bulk")
+        assertEq(group.flag("clear"), true)
+        assert(group.get("body").equivalent(Json {
+            action: "move",
+            targetFolderId: "eng",
+            reportIds: ["monthly", "storage"],
+            folderIds: []
+        }))
+        alone := act("drop", "report/storage", "", Json {})
+        assertEq(alone.flag("clear"), false)
+        assert(alone.get("body").equivalent(Json {
+            action: "move",
+            targetFolderId: jsonValue(null),
+            folderIds: [],
+            reportIds: ["storage"]
+        }))
+        assert(act("drop", "folder/eng", "prod", Json {}).text("error") != "")
+        assert(act("drop", "other/abc", "prod", Json {}).text("error") != "")
+    }
+
+    [test]
+    func folder_moves_reject_cycles_and_missing_parents_renames_keep_parent() {
+        for bad in ["eng", "prod", "missing"] {
+            assert(act("move", "folder/eng", bad, Json {}).text("error") != "")
+        }
+        renamed := act("rename", "folder/prod", "__omit__", Json { name: "  Workloads " })
+        assertEq(renamed.text("method"), "PUT")
+        assertEq(renamed.text("path"), "/cost-report-folders/prod")
+        assert(renamed.get("body").equivalent(Json { name: "Workloads", parentFolderId: "eng" }))
+        created := act("new-folder", "folder/prod", "__omit__", Json { name: "Dev" })
+        assertEq(created.text("method"), "POST")
+        assertEq(created.text("path"), "/cost-report-folders")
+        assert(created.get("body").equivalent(Json { name: "Dev", parentFolderId: "prod" }))
+    }
+
+    [test]
+    func editing_moving_copying_and_drilling_preserve_original_graph_or_filters() {
+        cfg := sampleLibraryData().rows("reports")[2].get("config")
+        assert(act("save", "report/storage", "__omit__", Json { name: " " }).text("error") != "")
+        moved := act("move", "report/storage", "eng", Json {})
+        assertEq(moved.text("path"), "/cost-reports/storage")
+        assertEq(moved.get("body").text("folderId"), "eng")
+        assert(moved.get("body").get("config").equivalent(cfg))
+
+        duplicated := act("duplicate", "report/storage", "__omit__", Json {})
+        assertEq(duplicated.text("method"), "POST")
+        assertEq(duplicated.text("path"), "/cost-reports")
+        assertEq(duplicated.flag("open"), true)
+        assertEq(duplicated.get("body").text("folderId"), "prod")
+        assertEq(duplicated.get("body").text("name"), "Copy of Storage detail")
+        assert(duplicated.get("body").get("config").equivalent(cfg))
+
+        drilledCfg := cfg.set("groupBy", "region")
+        drilled := act("drill", "report/storage", "__omit__", Json { name: "My drill", config: drilledCfg })
+        assertEq(drilled.get("body").text("folderId"), "prod")
+        assertEq(drilled.get("body").text("name"), "My drill")
+        assert(drilled.get("body").get("config").equivalent(drilledCfg))
+    }
+
+    [test]
+    func deletion_previews_actual_affected_reports_before_bulk_request() {
+        preview := execModel(Json { kind: "delete", selection: defaultSelection() })
+        assert(preview.get("names").equivalent(jsonValue(["Production costs", "Engineering"])))
+        var consequences: string[] = []
+        for item in preview.rows("consequences") { consequences.push(item.asText()) }
+        assertContains(join(consequences, " "), "1 subfolders")
+
+        bulk := act("delete", "", "__omit__", Json {})
+        assertEq(bulk.text("path"), "/cost-reports/bulk")
+        assert(bulk.get("body").equivalent(Json {
+            action: "delete",
+            folderIds: ["eng"],
+            reportIds: ["monthly"]
+        }))
+        assert(act("delete", "report/missing", "__omit__", Json {}).text("error") != "")
+    }
+
+    [test]
+    func horizon_anchors_projections_to_observed_spend_skipping_redundant_reads() {
+        r30 := execModel(Json { kind: "horizon", day: "2026-11-29", horizon: 30, confidenceLevel: 95 })
+        assert(r30.equivalent(Json {
+            request: Json { all: true, confidenceLevel: 95, to: "2026-12-29" }
+        }))
+        assert(execModel(Json { kind: "horizon", day: "2026-11-29", horizon: 90, confidenceLevel: 95 }).equivalent(Json {}))
+        assert(execModel(Json { kind: "horizon", day: "", horizon: 365, confidenceLevel: 95 }).equivalent(Json {}))
+        assert(execModel(Json { kind: "horizon", day: "2026-11-29", horizon: 999, confidenceLevel: 95 }).text("error") != "")
+    }
+
+    [test]
+    func selected_forecast_controls_band_and_units_while_preserving_gaps() {
+        raw := sampleForecastBase()
+        baseline := raw.get("baseline").set("points", [
+            Json { day: "2026-12-01", expected: 4, low: 3, high: 5 },
+            Json { day: "2026-12-02", expected: 9, low: 7, high: 11 }
+        ])
+        named := raw.get("forecast").merge(Json {
+            forecastId: "custom",
+            name: "Plan",
+            points: [Json { day: "2026-12-02", expected: 15, low: 13, high: 17 }]
+        })
+        cmpInput := Json {
+            kind: "comparison",
+            forecasts: [Json { id: "custom" }],
+            result: raw.merge(Json { baseline, forecast: named, forecasts: [named] })
+        }
+        selected := execModel(cmpInput).get("plot")
+        assert(selected.get("cost").get("band").equivalent(readJson("[null,[13,17]]")))
+        assertEq(selected.rows("series")[1].rows("points")[0].get("y").kind(), "null")
+
+        basePlot := execModel(cmpInput.set("selected", "__baseline__")).get("plot")
+        assert(basePlot.get("cost").get("band").equivalent(readJson("[[3,5],[7,11]]")))
+    }
+
+    [test]
+    func scenario_order_duplicate_validation_default_toggle_and_metric_baselines() {
+        var emptyIds: string[] = []
+        assert(execModel(Json {
+            kind: "forecast-save",
+            input: Json { name: "Plan", description: "  ", scenarioModelIds: emptyIds, driverMetricId: "" },
+            toggle: false
+        }).text("error") != "")
+
+        assert(execModel(Json {
+            kind: "forecast-save",
+            input: Json { name: "Plan", description: "  ", scenarioModelIds: ["a", "a"], driverMetricId: "" },
+            toggle: false
+        }).text("error") != "")
+
+        saved := execModel(Json {
+            kind: "forecast-save",
+            input: Json { name: "Plan", description: "  ", scenarioModelIds: ["z", "a"], driverMetricId: "" },
+            toggle: true
+        }).get("body")
+        assert(saved.get("scenarioModelIds").equivalent(jsonValue(["z", "a"])))
+        assertEq(saved.get("description").kind(), "null")
+        assertEq(saved.get("driverMetricId").kind(), "null")
+        assertEq(saved.flag("isDefault"), true)
+
+        driven := execModel(Json {
+            kind: "forecast-save",
+            input: Json { name: "Plan", description: "  ", scenarioModelIds: emptyIds, driverMetricId: "requests" },
+            toggle: false
+        }).get("body")
+        assertEq(driven.text("driverMetricId"), "requests")
+    }
+
+    [test]
+    func alert_routing_keeps_unavailable_targets_and_validates_contract() {
+        catalog := sampleAlertCatalog()
+        destinations := [
+            Json { kind: "slack", channelId: "gone" },
+            Json { kind: "email-member", userId: "m1" },
+            Json { kind: "email-address", address: "owner@example.test" }
+        ]
+        options := execModel(Json { kind: "alert-choices", catalog, destinations })
+        assert(options.get("selected").equivalent(jsonValue(["slack:gone"])))
+        var keys: string[] = []
+        for choice in options.rows("choices") { keys.push(choice.text("key")) }
+        assert(includes(keys, "push"))
+
+        plan := options.merge(Json { kind: "alert-save", sigmas: "2.5", floor: "13.82", enabled: true })
+        assert(execModel(plan).get("body").equivalent(Json {
+            sigmas: 2.5,
+            minDeltaCents: 1382,
+            enabled: true,
+            destinations
+        }))
+        var emptyList: string[] = []
+        assertContains(
+            execModel(plan.set("selected", emptyList).set("recipients", emptyList)).text("problem"),
+            "Pick at least one"
+        )
+        assertEq(
+            execModel(plan.set("selected", emptyList).set("recipients", emptyList).set("enabled", false))
+                .get("body")
+                .flag("enabled"),
+            false
+        )
+        assert(execModel(plan.set("sigmas", "not a number")).text("problem") != "")
+    }
+
+    [test]
+    func exports_model_focus_versions_ndjson_csv_and_date_boundaries() {
+        first := sampleLibraryData().rows("reports")[0]
+        initial := execModel(Json { kind: "export-settings", row: first })
+        fromDay := initial.text("from")
+        toDay := initial.text("to")
+
+        for fmt in ["csv", "ndjson"] {
+            req := execModel(Json { kind: "export-request", id: "monthly", format: fmt, from: fromDay, to: toDay })
+            assert(req.equivalent(Json { reportId: "monthly", format: fmt, from: "2026-12-01", to: "2026-12-07" }))
+        }
+        for ver in ["1.3", "1.4"] {
+            req := execModel(Json { kind: "export-request", id: "monthly", format: "focus-" + ver, from: fromDay, to: toDay })
+            assertEq(req.text("format"), "focus")
+            assertEq(req.text("focusVersion"), ver)
+        }
+        assert(execModel(Json { kind: "export-request", id: "monthly", format: "csv", from: "2026-02-29", to: toDay }).text("error") != "")
+        assert(execModel(Json { kind: "export-request", id: "monthly", format: "csv", from: "2026-12-12", to: toDay }).text("error") != "")
+        assertContains(
+            execModel(Json { kind: "export-request", id: "monthly", format: "csv", from: "2020-01-01", to: toDay }).text("error"),
+            "731"
+        )
+
+        job := Json {
+            id: "j",
+            format: "ndjson",
+            source: Json { reportName: "Production costs" },
+            progress: 0.67,
+            status: "running",
+            from: fromDay,
+            to: toDay
+        }
+        running := execModel(Json { kind: "export-job", job })
+        assertEq(running.flag("active"), true)
+        assertEq(running.num("progress"), 67)
+        assertEq(running.text("label"), "Writing… 67%")
+
+        failed := execModel(Json { kind: "export-job", job: job.set("status", "failed").set("error", "No data") })
+        assertEq(failed.flag("active"), false)
+        assertEq(failed.text("label"), "Failed")
+        assertEq(failed.text("detail"), "No data")
+    }
+
+    [test]
+    func invalid_folder_links_remain_reachable_once_and_historical_reports_receive_defaults() {
+        library := Json {
+            folders: [
+                Json { id: "one", parentFolderId: "two", name: "one" },
+                Json { id: "two", parentFolderId: "one", name: "two" },
+                Json { id: "three", parentFolderId: "gone", name: "three" },
+                Json { id: "self", parentFolderId: "self", name: "self" }
+            ],
+            reports: [
+                Json { id: "old", name: "Archive", config: Json { topN: jsonValue(null) }, folderId: "missing" }
+            ]
+        }
+        result := execModel(Json { kind: "list", data: library, id: "old", event: Json { action: "all" } })
+        assert(result.get("report").get("config").equivalent(Json {
+            filters: [],
+            topN: 5,
+            comparePreviousPeriod: false,
+            showForecast: false
+        }))
+        var rowIds: string[] = []
+        for row in result.rows("rows") { rowIds.push(row.text("id")) }
+        assertEq(rowIds, ["old"])
+        assertEq(result.num("count"), 5)
+        var sectionIds: string[] = []
+        for sec in result.rows("sections") { sectionIds.push(sec.text("id")) }
+        assertEq(sorted(sectionIds, compareText), ["one", "self", "three", "two"])
+    }
+
+    [test]
+    func duplicate_keeps_edited_config_and_avoids_case_insensitive_title_collision() {
+        base := sampleLibraryData()
+        first := base.rows("reports")[0]
+        copyRow := first.set("id", "copy").set("name", " COPY OF " + toUpper(first.text("name")) + " ")
+        result := execModel(Json {
+            kind: "action",
+            data: base.set("reports", [first, copyRow]),
+            event: Json { action: "duplicate", key: "report/" + first.text("id") },
+            config: Json { filters: [] }
+        })
+        assertEq(result.get("body").text("name"), "Copy of " + first.text("name") + " (2)")
+        assert(result.get("body").get("config").equivalent(Json { filters: [] }))
+        assertEq(result.flag("open"), true)
+    }
+}

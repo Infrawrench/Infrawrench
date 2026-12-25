@@ -1,0 +1,63 @@
+import { formatNumericDateTime } from "std/time"
+import { jsonField, jsonSubArray } from "std/json"
+import { ScoreBadge } from "./Common"
+import { MetricChart } from "../resources/MetricChart"
+
+func statusClass(status: string) string {
+    if status == "pass" { return "w-12 shrink-0 text-xs font-medium text-success" }
+    if status == "fail" { return "w-12 shrink-0 text-xs font-medium text-danger" }
+    if status == "error" { return "w-12 shrink-0 text-xs font-medium text-warning" }
+    return "w-12 shrink-0 text-xs font-medium text-on-surface-faint"
+}
+
+func checkLabel(status: string) string {
+    if status == "pass" { return "Pass" }
+    if status == "fail" { return "Fail" }
+    if status == "error" { return "Error" }
+    return "N/A"
+}
+
+func CheckResult(item: string) {
+    rows := jsonSubArray(item,"checks")
+    return (
+        <section class="flex flex-col gap-3 shrink-0 rounded-xl border border-border bg-surface-raised shadow-card px-4 py-3">
+            <div class="flex items-center gap-2 flex-wrap">
+                <span class="text-sm font-semibold text-on-surface">{jsonField(item,"scorecardName")}</span>
+                <ScoreBadge item={item} />
+                <span class="ml-auto text-xs text-on-surface-faint">{"Evaluated " + formatNumericDateTime(jsonField(item,"evaluatedAt"))}</span>
+            </div>
+            <div class="flex flex-col">
+                {rows.map((row) => (
+                    <div class={row == rows[0] ? "py-1.5 flex items-start gap-3 text-sm" : "py-1.5 flex items-start gap-3 text-sm border-t border-border"}>
+                        <span class={statusClass(jsonField(row,"status"))}>{checkLabel(jsonField(row,"status"))}</span>
+                        <div class="flex flex-col flex-1 min-w-0">
+                            <span class="text-on-surface">{jsonField(row,"name")}</span>
+                            {jsonField(row,"detail") != "" ? (<span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(row,"detail")}</span>) : null}
+                        </div>
+                        <span class="text-xs text-on-surface-faint shrink-0">{"weight " + jsonField(row,"weight")}</span>
+                    </div>
+                ))}
+            </div>
+            {jsonField(item,"chart") != "" ? (
+                <MetricChart node={jsonField(item,"chart")} />
+            ) : (<span class="text-xs text-on-surface-faint">No score history yet.</span>)}
+        </section>
+    )
+}
+
+export func Checks(view: string) {
+    rows := jsonSubArray(view,"results")
+    return (
+        <section class="flex flex-col gap-3 shrink-0">
+            <span class="text-sm font-semibold text-on-surface">Scorecards</span>
+            {view == "" ? (
+                <span role="status" class="text-sm text-on-surface-faint">Loading scorecards…</span>
+            ) : jsonField(view,"error") != "" ? (
+                <span role="alert" class="text-sm text-warning">{jsonField(view,"error")}</span>
+            ) : rows.length == 0 ? (
+                <span class="text-sm text-on-surface-faint">No scorecard applies to this service yet.</span>
+            ) : null}
+            {rows.map((result) => (<CheckResult item={result} />))}
+        </section>
+    )
+}

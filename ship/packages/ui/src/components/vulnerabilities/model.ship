@@ -1,0 +1,104 @@
+import { readJson, jsonField, jsonSubArray } from "std/json"
+import { filter } from "std/collections"
+import { dateLabel } from "../records"
+import { collection } from "./feed"
+import { encodeUrlComponent } from "std/url"
+import { measureText } from "std/app"
+import { min, max } from "std/math"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+
+export func finishedAction(pending: string[], key: string) string[] {
+    return filter(pending,(id: string) => id != key)
+}
+
+export func display(data: string, filter: string, limit: number) string {
+    return collection(data,filter,limit)
+}
+
+export func preferences(org: string, token: string, patch: string) string {
+    settings := orgRequest(org,token,patch == "" ? "GET" : "PUT","/vulnerabilities/settings",patch)
+    if jsonField(settings,"error") != "" { return settings }
+    if jsonField(settings,"minSeverity") == "" { return "{\"error\":\"Invalid vulnerability alert settings.\"}" }
+    value := readJson(settings)
+    return value.set("last",dateLabel(value.text("lastNotifiedAt"),"instant")).encode()
+}
+
+export func changeFinding(org: string, token: string, row: string, restore: bool, global: bool, note: string) string {
+    path := "/vulnerabilities/dismissals"
+    id := jsonField(row,restore ? "savedAdvisory" : "advisory")
+    key := global && !restore ? "*" : jsonField(row,"artifactKey")
+    if id == "" || key == "" { return "{\"error\":\"Choose an advisory and artifact.\"}" }
+    if restore {
+        return orgRequest(org,token,"DELETE",path + "?advisoryId=" + encodeUrlComponent(id) + "&artifactKey=" + encodeUrlComponent(key),"")
+    }
+    body := setText(setText(setText("{}","advisoryId",id),"artifactKey",key),"reason",note)
+    return orgRequest(org,token,"POST",path,body)
+}
+
+export struct Columns {
+    minWidth: number
+    advisory: number
+    severity: number
+    score: number
+    packageWidth: number
+    artifact: number
+    running: number
+    service: number
+    actions: number
+}
+
+func mono(value: string) number {
+    return value.length * 7.22
+}
+
+export func widths(rows: string[], services: bool) Columns {
+    var advisory = 88
+    var severity = 76
+    var packageWidth = 76
+    var artifact = 77
+    var running = 77
+    var service = services ? 72 : 0
+    score := 55
+    actions := 24 + measureText("Dismiss",12,400)
+    for row in rows {
+        marker := jsonField(row,"kev") == "" ? 0 : (jsonField(row,"ransomware") == "true" ? 108 : 38)
+        title := min(288,measureText(jsonField(row,"title"),12,400))
+        advisory = max(advisory,32 + max(title,mono(jsonField(row,"advisory")) + marker))
+        severity = max(severity,40 + measureText(jsonField(row,"label"),11,500))
+        version := measureText(jsonField(row,"version") + " → " + jsonField(row,"fix"),12,400)
+        packageWidth = max(packageWidth,24 + max(mono(jsonField(row,"name")),version))
+        source := measureText(jsonField(row,"scanner") + " · " + jsonField(row,"account"),12,400)
+        artifact = max(artifact,24 + min(288,max(source,max(mono(jsonField(row,"artifact")),mono(jsonField(row,"tags"))))))
+        deployed := jsonSubArray(row,"running").length > 0
+        running = max(running,24 + (deployed ? 14 : 0) + measureText(jsonField(row,"summary"),12,deployed ? 500 : 400))
+        if services {
+            for item in jsonSubArray(row,"services") {
+                service = max(service,24 + min(160,14 + measureText(jsonField(item,"name"),11,400)))
+            }
+        }
+    }
+    total := advisory + severity + score + packageWidth + artifact + running + service + actions
+    unit := 100 / total
+    return Columns {
+        minWidth: total, advisory: advisory * unit, severity: severity * unit, score: score * unit,
+        packageWidth: packageWidth * unit, artifact: artifact * unit, running: running * unit, service: service * unit, actions: actions * unit
+    }
+}
+
+export func minOptionWidth(options: string[], label: string, field: string) number {
+    var width = measureText(label,12,400)
+    for item in options { width = max(width,measureText(jsonField(item,field),12,400)) }
+    return width + 33
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func finished_action_removes_only_matching_pending_key() {
+        assertEq(finishedAction(["first", "second"], "first"), ["second"])
+        assertEq(finishedAction(["first", "second"], "not-pending"), ["first", "second"])
+    }
+}

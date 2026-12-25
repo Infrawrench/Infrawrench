@@ -1,0 +1,350 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, startsWith, contains, toBase64, stripPrefix
+} from "std/str"
+import { floor, finite } from "std/math"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import {
+    requireListPage,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+
+export func upcloudApiBase() string {
+    return "https://api.upcloud.com/1.3"
+}
+
+export func upcloudVendor() string {
+    return "UpCloud"
+}
+
+export func authHeader(creds: Json) Json {
+    token := trim(creds.text("apiToken"))
+    if token != "" {
+        return Json { ok: true, value: "Bearer " + token }
+    }
+    user := trim(creds.text("username"))
+    pass := creds.text("password")
+    if user != "" && pass != "" {
+        return Json { ok: true, value: "Basic " + toBase64(user + ":" + pass) }
+    }
+    return Json {
+        ok: false,
+        error: "UpCloud plugin: enter an API token, or an API username and password"
+    }
+}
+
+export func createUpCloudConfig(creds: Json) Json {
+    auth := authHeader(creds)
+    if !auth.flag("ok") { return auth }
+    base := trim(creds.text("baseUrl"))
+    baseUrl := base != "" ? base : upcloudApiBase()
+    var headers = Json {
+        Accept: "application/json",
+        Authorization: auth.text("value")
+    }
+    return Json {
+        ok: true,
+        vendor: upcloudVendor(),
+        baseUrl,
+        headers,
+        caCert: creds.text("caCert")
+    }
+}
+
+func parseErrorBody(rawBody: string) Json {
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        errObj := parsed.get("error")
+        if errObj.kind() == "object" && errObj.text("error_message") != "" {
+            return Json {
+                message: errObj.text("error_message"),
+                code: errObj.text("error_code")
+            }
+        }
+        title := parsed.text("title")
+        if title != "" {
+            var paramParts: string[] = []
+            for item in parsed.rows("invalid_params") {
+                paramParts.push(item.text("name") + ": " + item.text("reason"))
+            }
+            typeUrl := parsed.text("type")
+            var code = typeUrl
+            if contains(typeUrl, "#") {
+                segs := split(typeUrl, "#")
+                last := segs[segs.length - 1]
+                code = stripPrefix(last, "ERROR_")
+            }
+            msg := paramParts.length > 0 ? title + " (" + join(paramParts, "; ") + ")" : title
+            return Json { message: msg, code }
+        }
+    }
+    clipped := len(rawBody) > 500 ? substring(rawBody, 0, 500) : rawBody
+    return Json { message: clipped, code: "" }
+}
+
+func pathWithoutQuery(path: string) string {
+    q := indexOf(path, "?")
+    return q < 0 ? path : substring(path, 0, q)
+}
+
+export func upcloudRequest(cfg: Json, http: HttpHostServices, method: string, path: string, body: Json) Json {
+    cleanPath := pathWithoutQuery(path)
+    hasBody := body.present() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: upcloudVendor(),
+        url: cfg.text("baseUrl") + path,
+        errorPath: cleanPath,
+        method,
+        headers: cfg.get("headers"),
+        body: encodedBody,
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, http)
+    if !res.flag("ok") {
+        status := res.num("status")
+        prefix := upcloudVendor() + " API error " + status + " for " + cleanPath + ": "
+        errStr := res.text("error")
+        rawBody := startsWith(errStr, prefix) ? substring(errStr, len(prefix), len(errStr)) : errStr
+        parsedErr := parseErrorBody(rawBody)
+        msg := status > 0 ? prefix + parsedErr.text("message") : errStr
+        return Json {
+            ok: false,
+            status,
+            code: parsedErr.text("code"),
+            error: msg
+        }
+    }
+    resBody := res.get("body")
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        body: resBody.present() ? resBody : Json {}
+    }
+}
+
+export func upcloudGet(cfg: Json, http: HttpHostServices, path: string) Json {
+    return upcloudRequest(cfg, http, "GET", path, jsonValue(null))
+}
+
+export func upcloudSend(cfg: Json, http: HttpHostServices, method: string, path: string, body: Json) Json {
+    return upcloudRequest(cfg, http, method, path, body)
+}
+
+export func upcloudPaged(cfg: Json, http: HttpHostServices, path: string) Json {
+    cleanPath := pathWithoutQuery(path)
+    pageSize := 100
+    maxPages := 100
+    var out: Json[] = []
+    var page = 0
+    for page < maxPages {
+        sep := contains(path, "?") ? "&" : "?"
+        offset := page * pageSize
+        res := upcloudGet(cfg, http, path + sep + "limit=" + pageSize + "&offset=" + offset)
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("body"), upcloudVendor(), cleanPath, "")
+        if !checked.flag("ok") {
+            return Json { ok: false, error: checked.text("error"), incompleteList: true }
+        }
+        rows := checked.rows("items")
+        if page == 0 && rows.length > pageSize {
+            return Json { ok: true, items: rows }
+        }
+        for row in rows { out.push(row) }
+        if rows.length < pageSize {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError(upcloudVendor(), cleanPath, out.length, maxPages, 0)
+    return Json { ok: false, error: truncErr.errorMessage(), incompleteList: true }
+}
+
+export func unwrap(value: Json, outer: string, inner: string) Json[] {
+    if value.kind() != "object" { return [] }
+    o := value.get(outer)
+    if o.kind() != "object" { return [] }
+    i := o.get(inner)
+    return i.kind() == "array" ? i.list() : []
+}
+
+export func unwrapList(value: Json, outer: string, inner: string, path: string) Json {
+    envelope := value.kind() == "object" ? value.get(outer) : jsonValue(null)
+    if envelope.kind() != "object" {
+        e := listPageError(upcloudVendor(), path, outer, envelope, value)
+        return Json { ok: false, error: e.errorMessage(), incompleteList: true }
+    }
+    if !envelope.get(inner).exists() && envelope.keys().length == 0 {
+        return Json { ok: true, items: [] }
+    }
+    rows := envelope.get(inner)
+    if rows.kind() == "null" {
+        return Json { ok: true, items: [] }
+    }
+    if rows.kind() != "array" {
+        e := listPageError(upcloudVendor(), path, outer + "." + inner, rows, value)
+        return Json { ok: false, error: e.errorMessage(), incompleteList: true }
+    }
+    return Json { ok: true, items: rows }
+}
+
+export func bareList(value: Json, path: string) Json {
+    checked := requireListPage(value, upcloudVendor(), path, "")
+    if !checked.flag("ok") {
+        return Json { ok: false, error: checked.text("error"), incompleteList: true }
+    }
+    return checked
+}
+
+export func trailingId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return resourceId }
+    var rest: string[] = []
+    var i = 2
+    for i < parts.length {
+        rest.push(parts[i])
+        i = i + 1
+    }
+    return join(rest, ":")
+}
+
+export func splitPair(id: string) string[] {
+    i := indexOf(id, "/")
+    if i < 0 { return [id, ""] }
+    return [substring(id, 0, i), substring(id, i + 1, len(id))]
+}
+
+export func listValue(raw: string) string[] {
+    t := trim(raw)
+    if t == "" { return [] }
+    var out: string[] = []
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" && !includes(out, s) { out.push(s) }
+            }
+            return out
+        }
+    }
+    matches := findMatches("[^\\n,]+", "", t).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length == 0 { continue }
+        s := trim(parts[0].asText())
+        if s != "" && !includes(out, s) { out.push(s) }
+    }
+    return out
+}
+
+export func parseNumberText(raw: string) Json {
+    var t = trim(raw)
+    if t == "" { return jsonValue(null) }
+    if startsWith(t, "+") { t = substring(t, 1, len(t)) }
+    if startsWith(t, ".") { t = "0" + t }
+    if startsWith(t, "-.") { t = "-0" + substring(t, 1, len(t)) }
+    // Strip leading zeros on integer part (JSON rejects leading zeros like "05")
+    var neg = false
+    if startsWith(t, "-") {
+        neg = true
+        t = substring(t, 1, len(t))
+    }
+    dot := indexOf(t, ".")
+    intPart := dot < 0 ? t : substring(t, 0, dot)
+    fracPart := dot < 0 ? "" : substring(t, dot, len(t))
+    var i = 0
+    for i < len(intPart) - 1 && substring(intPart, i, i + 1) == "0" {
+        i = i + 1
+    }
+    norm := (neg ? "-" : "") + substring(intPart, i, len(intPart)) + fracPart
+    parsed := readJson(norm)
+    if parsed.kind() == "number" && finite(parsed.asNum()) {
+        return jsonValue(parsed.asNum())
+    }
+    return jsonValue(null)
+}
+
+export func intOr(raw: string, fallback: number) number {
+    parsed := parseNumberText(raw)
+    if parsed.kind() == "number" {
+        return floor(parsed.asNum())
+    }
+    return fallback
+}
+
+export func intOpt(raw: string) Json {
+    parsed := parseNumberText(raw)
+    if parsed.kind() == "number" {
+        return jsonValue(floor(parsed.asNum()))
+    }
+    return jsonValue(null)
+}
+
+export func strVal(v: Json) string {
+    if !v.present() { return "" }
+    k := v.kind()
+    if k == "string" || k == "number" || k == "boolean" { return v.asText() }
+    return ""
+}
+
+export func numVal(v: Json) number {
+    if v.kind() == "number" {
+        return finite(v.asNum()) ? v.asNum() : 0
+    }
+    if v.kind() == "string" {
+        parsed := parseNumberText(v.asText())
+        if parsed.kind() == "number" { return parsed.asNum() }
+    }
+    return 0
+}
+
+export func yesVal(v: Json) bool {
+    if v.kind() == "boolean" { return v.asBool() }
+    if v.kind() == "string" {
+        s := v.asText()
+        return s == "yes" || s == "on" || s == "true"
+    }
+    return false
+}
+
+export func labelsText(labels: Json) string {
+    var items: Json[] = []
+    if labels.kind() == "array" {
+        items = labels.list()
+    } else if labels.kind() == "object" && labels.get("label").kind() == "array" {
+        items = labels.rows("label")
+    }
+    var parts: string[] = []
+    for item in items {
+        k := strVal(item.get("key"))
+        v := strVal(item.get("value"))
+        if v != "" {
+            parts.push(k + "=" + v)
+        } else if k != "" {
+            parts.push(k)
+        }
+    }
+    return join(parts, ", ")
+}
+
+export func labelsFromText(raw: string) Json[] {
+    var out: Json[] = []
+    for pair in listValue(raw) {
+        i := indexOf(pair, "=")
+        if i < 0 {
+            out.push(Json { key: pair, value: "" })
+        } else {
+            out.push(Json {
+                key: trim(substring(pair, 0, i)),
+                value: trim(substring(pair, i + 1, len(pair)))
+            })
+        }
+    }
+    return out
+}

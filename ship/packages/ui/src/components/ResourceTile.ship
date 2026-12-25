@@ -1,0 +1,59 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { resourceDrag } from "./tabTargets"
+
+func dot(tone: string) string {
+    if tone == "success" { return "bg-success" }
+    if tone == "warning" { return "bg-warning" }
+    if tone == "danger" { return "bg-danger" }
+    return "bg-on-surface-faint"
+}
+
+func resourceLabel(title: string, status: string, stats: string[]) string {
+    var label = title
+    if status != "" { label = label + " " + status }
+    for stat in stats {
+        label = label + " " + jsonField(stat,"label") + " " + jsonField(stat,"value")
+    }
+    return label
+}
+
+export func ResourceTile(
+    item: string, section: string, icon: string, org: string, pinned: bool, saving: bool,
+    open: () => void, toggle: () => void,
+) {
+    stats := jsonSubArray(item,"stats")
+    status := jsonField(item,"status")
+    title := jsonField(item,"name")
+    return (
+        <div class="group relative size-36 shrink-0 rounded-xl border border-border overflow-hidden bg-surface-raised shadow-tile hover:border-border-strong">
+            <icon svg={icon} class="absolute -bottom-14 -right-14 size-28" />
+            <button ariaLabel={resourceLabel(title,jsonField(status,"value"),stats)} class="absolute inset-0 rounded-xl flex flex-col items-stretch p-3 text-left" onClick={open}
+                dragLabel={title}
+                dragId={resourceDrag(org,jsonField(item,"id"),title,jsonField(section,"accountId"),jsonField(section,"pluginId"),jsonField(section,"resourceTypeId"))}>
+                <span class={stats.length > 0 ? "text-sm font-medium leading-snug text-on-surface pr-5 whitespace-normal break-words line-clamp-2" : "text-sm font-medium leading-snug text-on-surface pr-5 whitespace-normal break-words line-clamp-3"}>{title}</span>
+                {jsonField(status,"value") != "" ? (
+                    <div class="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-on-surface-muted">
+                        <span class={"size-1.5 shrink-0 rounded-full " + dot(jsonField(status,"tone"))} />
+                        <span class="min-w-0 truncate">{jsonField(status,"value")}</span>
+                    </div>
+                ) : null}
+                {stats.length > 0 ? (
+                    <div class="flex flex-col mt-auto gap-px pt-1.5">
+                        {stats.map((stat) => (
+                            <div class="flex items-baseline justify-between gap-2 text-[11px] leading-4">
+                                <span class="min-w-0 truncate text-on-surface-muted">{jsonField(stat,"label")}</span>
+                                <span class="max-w-[70%] shrink-0 truncate font-medium text-on-surface-secondary">{jsonField(stat,"value")}</span>
+                            </div>
+                        ))}
+                    </div>
+                ) : null}
+            </button>
+            <button class={pinned
+                ? "absolute right-1.5 top-1.5 flex size-6 items-center justify-center rounded-md text-on-surface hover:bg-surface-overlay"
+                : "absolute right-1.5 top-1.5 flex size-6 items-center justify-center rounded-md text-on-surface-muted hover:bg-surface-overlay hover:text-on-surface opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"}
+                ariaLabel={pinned ? "Unpin" : "Pin to dashboard"} ariaPressed={pinned} disabled={saving} onClick={toggle}>
+                <icon name="pin" class="size-3.5" />
+            </button>
+        </div>
+    )
+}

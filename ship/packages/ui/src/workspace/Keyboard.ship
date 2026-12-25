@@ -1,0 +1,162 @@
+import { matchPath, queryParam } from "std/router"
+import { jsonField, jsonQuote, jsonSet } from "std/json"
+import { containsText, splitOrEmpty } from "std/str"
+import { uuid } from "std/crypto"
+import { findSettingsSection } from "@infrawrench/ship-ui-core/settings"
+import { toggleWorkflowMark } from "@infrawrench/ship-ui-core/workflows/history"
+import { workflowQuestionActive } from "../dialogs/Workflow"
+import { Workspace } from "../state/Workspace"
+
+export func handleWorkspaceKey(app: Workspace, k: string) {
+    settingsSection := findSettingsSection(queryParam(app.nav.route, "section")).key
+    settingsKey := matchPath("/settings", app.nav.route) && app.session.orgId != "" ? app.session.orgId + ":" + settingsSection + (settingsSection == "paging" ? ":" + app.settings.notificationView : "") : ""
+    if app.dialog.kind != "" {
+        if k == "escape" && !app.dialog.busy {
+            if app.dialog.kind == "ci" && jsonField(app.dialog.payload,"kind") == "connections" {
+                app.dialog.payload = jsonSet(app.dialog.payload,"close",jsonQuote(uuid()))
+                return
+            }
+            app.tools.fileSecret = ""
+            app.dialog.kind = ""
+            app.tools.resourceSource = ""
+            app.dialog.instance = ""
+            app.dialog.payload = ""
+        }
+        return
+    }
+    if workflowQuestionActive(app) && !app.palette.open && !app.account.manage && !app.account.add && !app.session.orgMenuOpen {
+        if k == "escape" { app.workflow.answer = "null" }
+        return
+    }
+    if matchPath("/workflows",app.nav.route) && (!app.workflow.busy || (app.workflow.pausedLine != "" && app.workflow.selectedId == app.workflow.running)) && containsText(k,"gutter:") {
+        parts := splitOrEmpty(k,":")
+        if parts.length == 2 { app.workflow.breakpoints = toggleWorkflowMark(app.workflow.breakpoints,parts[1]) }
+    }
+    if k == "cmd+k" {
+        app.palette.open = !app.palette.open
+        app.palette.query = ""
+        app.palette.index = 0
+    }
+    if k == "escape" {
+        if settingsKey != "" && settingsSection == "" { app.profile.securityIntent = Json { kind: "close" } }
+        if app.profile.emailDialog {
+            app.profile.emailDialog = false
+            app.profile.busy = false
+            app.profile.revision = app.profile.revision + 1
+        }
+        if !app.team.roleSaving { app.team.roleMode = "" }
+        if app.dashboard.deliveryDetail != "" {
+            app.dashboard.deliveryDetail = ""
+        } else {
+            app.dashboard.dialog = ""
+            app.dashboard.dialogId = ""
+        }
+        app.palette.open = false
+        app.account.add = false
+        app.account.manage = false
+        app.session.orgMenuOpen = false
+        app.dashboard.addingDashboard = false
+        app.dashboard.newDashName = ""
+        app.widgets.editModalKind = ""
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { createLogin } from "@infrawrench/ship-ui-core/auth/desktop"
+    import { contains } from "std/str"
+    import { assert, assertEq, renderHtml, controlInput, controlClick } from "std/testing"
+    import { WorkflowInput } from "../components/WorkflowPrompt"
+    import { WorkflowQuestion, answerWorkflowQuestion } from "../dialogs/Workflow"
+    import { AccountState } from "../state/AccountState"
+    import { DashboardState } from "../state/DashboardState"
+    import { NavState } from "../state/NavState"
+    import { SessionState } from "../state/SessionState"
+    import { WorkflowState } from "../state/WorkflowState"
+
+    func pendingWorkflowApp() Workspace {
+        return Workspace {
+            desktop: true,
+            initialOrg: "",
+            resources: [],
+            pings: [],
+            session: SessionState {
+                entry: "",
+                entryOrg: "",
+                login: createLogin(),
+                orgId: "",
+                orgName: "Local",
+                token: "",
+                locale: "en-US",
+                shellInstalled: true,
+                restoreBrowser: false,
+            },
+            nav: NavState {
+                route: "/workflows?workflow=one",
+                tabs: [],
+                expandedApps: [],
+                recentScope: "",
+                recentTabs: [],
+            },
+            dashboard: DashboardState { rows: [] },
+            account: AccountState { rows: [], scope: "" },
+            workflow: WorkflowState {
+                scope: "workflow:",
+                question: Json { id: "first", kind: "number", message: "How many?" }.encode(),
+                selectedId: "one",
+                running: "one",
+                breakpoints: "4,7",
+                status: "running",
+            },
+        }
+    }
+
+    [test]
+    func workflow_prompt_belongs_only_to_selected_local_run_and_escape_answers_once() {
+        app := pendingWorkflowApp()
+        assert(contains(renderHtml(<WorkflowQuestion app={app} />), "role=\"dialog\""))
+
+        app.nav.route = "/workflows?workflow=two"
+        assert(!contains(renderHtml(<WorkflowQuestion app={app} />), "role=\"dialog\""))
+
+        app.nav.route = "/settings"
+        assert(!contains(renderHtml(<WorkflowQuestion app={app} />), "role=\"dialog\""))
+
+        app.nav.route = "/workflows?workflow=one"
+        app.session.orgId = "another"
+        assert(!contains(renderHtml(<WorkflowQuestion app={app} />), "role=\"dialog\""))
+
+        app.session.orgId = ""
+        assertEq(app.workflow.answer, "")
+        handleWorkspaceKey(app, "escape")
+        assertEq(app.workflow.answer, "null")
+        assert(!contains(renderHtml(<WorkflowQuestion app={app} />), "role=\"dialog\""))
+
+        app.workflow.answer = ""
+        app.workflow.question = Json { id: "review", kind: "provider-review" }.encode()
+        assert(!contains(renderHtml(<WorkflowQuestion app={app} />), "role=\"dialog\""))
+    }
+
+    [test]
+    func escape_and_queued_submit_events_cannot_answer_prompt_in_another_tab() {
+        app := pendingWorkflowApp()
+        app.dashboard.deliveryDetail = "unrelated"
+
+        asked := app.workflow.question
+        mounted := WorkflowInput(asked, workflowQuestionActive(app), (req: string, reply: string) => {
+            answerWorkflowQuestion(app, req, reply)
+        })
+        controlInput(mounted, "workflow-answer", "3")
+
+        app.nav.route = "/dashboard/unrelated"
+        handleWorkspaceKey(app, "escape")
+        controlClick(mounted, "Submit")
+        assertEq(app.dashboard.deliveryDetail, "")
+        assertEq(app.workflow.answer, "")
+
+        app.nav.route = "/workflows?workflow=one"
+        assertEq(workflowQuestionActive(app), true)
+        controlClick(mounted, "Submit")
+        assertEq(app.workflow.answer, "\"3\"")
+    }
+}

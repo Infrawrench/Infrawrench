@@ -1,0 +1,130 @@
+import { jsonField, jsonFieldKind, jsonSubArray, jsonStrings, jsonQuote, jsonSet } from "std/json"
+import { trim, splitOrEmpty } from "std/str"
+import { itemBy, addItem } from "../services/form"
+import { inputStyle, labelStyle } from "../settings/styles"
+import { Limits, chosen, changeList, limitIssue } from "./Scope"
+
+func regionsList(raw: string) string {
+    var list = "[]"
+    for piece in splitOrEmpty(raw,",") {
+        name := trim(piece)
+        if name != "" { list = addItem(list,jsonQuote(name)) }
+    }
+    return list
+}
+
+func regionLabel(kinds: string[], peer: string) string {
+    for row in kinds {
+        if chosen(peer,"jobKinds",jsonField(row,"kind")) { return jsonField(row,"regionLabel") }
+    }
+    return ""
+}
+
+export func peerIssue(peer: string, options: string[]) string {
+    if peer == "" { return "" }
+    selected := itemBy(options,"pluginId",jsonField(peer,"pluginId"))
+    if selected == "" { return "This connection is no longer available." }
+    if jsonField(selected,"unavailable") != "" { return jsonField(selected,"unavailable") }
+    if jsonField(peer,"lend") == "true" && jsonFieldKind(selected,"credential") != "object" { return "This connection cannot be lent to jobs." }
+    kinds := jsonStrings(jsonField(peer,"jobKinds"))
+    if kinds.length > 0 {
+        for id in kinds {
+            if itemBy(jsonSubArray(jsonField(selected,"executor"),"kinds"),"kind",id) == "" { return "This kind of job is no longer available." }
+        }
+        return limitIssue(peer)
+    }
+    return ""
+}
+
+func Description(title: string, value: string) {
+    return (
+        <div class="flex gap-3 text-xs">
+            <span class="text-on-surface-faint w-16 shrink-0">{title}</span>
+            <span class="text-on-surface flex-1 whitespace-normal">{value}</span>
+        </div>
+    )
+}
+
+export func Peer(options: string[], name: string, data: string, regions: string, disabled: bool,
+    change: (next: string) => void, regionChange: (text: string) => void) {
+    plugin := jsonField(data,"pluginId")
+    provider := itemBy(options,"pluginId",plugin)
+    kinds := jsonSubArray(jsonField(provider,"executor"),"kinds")
+    jobs := jsonStrings(jsonField(data,"jobKinds"))
+    label := regionLabel(kinds,data)
+    ciName := name == "" ? "<name>" : name
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            <div class="flex flex-col">
+                <label htmlFor="ci-peer" class={labelStyle()}>Use it in CI as a connection</label>
+                <select id="ci-peer" ariaLabel="Use it in CI as a connection" class={inputStyle()} value={plugin} disabled={disabled}
+                    onChange={(v: string) => {
+                        if disabled || v == plugin { return }
+                        target := jsonField(itemBy(options,"pluginId",v),"initial")
+                        regionChange("")
+                        if target == "" { change("null"); return }
+                        if data != "" {
+                            carried := jsonSet(target,"maxConcurrentJobs",jsonField(data,"maxConcurrentJobs"))
+                            change(jsonSet(carried,"maxJobMinutes",jsonField(data,"maxJobMinutes")))
+                        } else { change(target) }
+                    }}>
+                    <option value="">Not used as a connection</option>
+                    {plugin != "" && provider == "" ? <option value={plugin}>{plugin}</option> : null}
+                    {options.map((row) => (
+                        <option value={jsonField(row,"pluginId")} disabled={jsonField(row,"unavailable") != ""}>{"As a " + jsonField(row,"pluginName") + " connection"}</option>
+                    ))}
+                </select>
+                {options.map((row) => (jsonField(row,"unavailable") != "" ? <p class="mt-1 text-[11px] text-warning">{jsonField(row,"unavailable")}</p> : null))}
+            </div>
+            {provider != "" ? (
+                <div class="flex flex-col gap-3 rounded-lg border border-border p-3">
+                    <div class="flex flex-col gap-1.5" ariaLabel="What it lends">
+                        <Description title="Credential" value={jsonField(provider,"lends")} />
+                        <Description title="Reach" value={jsonField(provider,"reach")} />
+                        <Description title="Lifetime" value={jsonField(provider,"lifetime")} />
+                    </div>
+                    {jsonField(provider,"unreachable") != "" ? <p class="text-xs text-warning">{jsonField(provider,"unreachable")}</p> : null}
+                    {jsonFieldKind(provider,"credential") == "object" ? (
+                        <label class="flex items-start gap-2 text-xs">
+                            <input id="ci-peer-lend" type="checkbox" class="mt-0.5" ariaLabel="Lend it to jobs" checked={jsonField(data,"lend") == "true"} disabled={disabled}
+                                onChange={(v: bool) => { change(jsonSet(data,"lend",v ? "true" : "false")) }} />
+                            <div class="flex flex-col min-w-0">
+                                <span>Lend it to jobs</span>
+                                <span class="font-mono text-[11px] text-on-surface-faint">{"connections: [" + ciName + "]"}</span>
+                            </div>
+                        </label>
+                    ) : null}
+                    {kinds.length > 0 ? (
+                        <div class="flex flex-col">
+                            <span class={labelStyle()}>Run cloud jobs on it</span>
+                            <div class="flex flex-wrap gap-x-4 gap-y-1.5">
+                                {kinds.map((row) => (
+                                    <label class="flex items-center gap-2 text-xs">
+                                        <input type="checkbox" id={"ci-peer-" + jsonField(row,"kind")} ariaLabel={jsonField(row,"label")} disabled={disabled}
+                                            checked={chosen(data,"jobKinds",jsonField(row,"kind"))}
+                                            onChange={(v: bool) => { change(changeList(data,"jobKinds",jsonField(row,"kind"))) }} />
+                                        <span>{jsonField(row,"label")}</span>
+                                        <span class="rounded bg-surface-sunken px-1.5 py-px font-mono text-[10px] text-on-surface-muted">{jsonField(row,"kind")}</span>
+                                    </label>
+                                ))}
+                            </div>
+                            {jobs.length > 0 ? <p class="mt-1 text-[11px] text-on-surface-faint">Running jobs on it lends them nothing. Each kind is checked when you save.</p> : null}
+                        </div>
+                    ) : null}
+                    {jobs.length > 0 ? (
+                        <div class="flex flex-col gap-3">
+                            <Limits prefix="ci-peer" data={data} disabled={disabled} change={change} />
+                            <div class="flex flex-col">
+                                <label class={labelStyle()} htmlFor="ci-peer-regions">{"Other places jobs may run" + (label == "" ? "" : " (" + label + ")")}</label>
+                                <input id="ci-peer-regions" ariaLabel="Other places jobs may run" class={inputStyle() + " font-mono"} value={regions} disabled={disabled}
+                                    onInput={(v: string) => { regionChange(v); change(jsonSet(data,"jobRegions",regionsList(v))) }} />
+                                <p class="mt-1 text-[11px] text-on-surface-faint whitespace-normal">Separated by commas. Leave empty for only where each kind was checked{";"} jobs that name anywhere else are refused.</p>
+                            </div>
+                            <p class="font-mono text-[11px] text-on-surface-faint">{"cloud: { provider: " + plugin + ", kind: " + jobs[0] + ", connection: " + ciName + " }"}</p>
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}

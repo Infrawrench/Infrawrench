@@ -1,0 +1,46 @@
+// Workflows that run when a branch on GitHub moves. GitHub is asked, as an
+// installation may not send this server anything.
+
+import { jsonValue } from "std/json"
+import { eprintln } from "std/io"
+import { split } from "std/str"
+import { dict } from "std/collections"
+import { ApiServices } from "./types"
+import { jsonColumn, currentUnixSec, isoAt } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { githubBranchSha, githubConfigured } from "./github"
+import { nobodyWatching, runWorkflow } from "./workflow_run"
+
+func checkOne(services: ApiServices, row: Json, trigger: Json) void {
+    id := row.text("id")
+    head := githubBranchSha(services, trigger.num("installationId"), trigger.text("repo"), trigger.text("branch"))
+    if !head.done { return eprintln("[github] check failed for workflow " + id + ": " + head.message) }
+    sha := head.value.asText()
+    seen := row.text("git_last_sha")
+    if sha == "" || sha == seen { return }
+    // Whoever moves it on runs it, so two servers don't both.
+    claimed := findRow(
+        services.db,
+        "UPDATE workflows SET git_last_sha = $1, updated_at = $2 WHERE id = $3 AND " + (seen == "" ? "(git_last_sha IS NULL OR git_last_sha = $4)" : "git_last_sha = $4") + " RETURNING id",
+        [jsonValue(sha), jsonValue(isoAt(currentUnixSec(services))), jsonValue(id), jsonValue(seen)]
+    )
+    if claimed.problem != "" { return eprintln("[github] check failed for workflow " + id + ": " + claimed.problem) }
+    // The first look only learns where the branch is.
+    if !claimed.row.present() || seen == "" { return }
+    ran := runWorkflow(services, row.text("organization_id"), id, "git", "", jsonValue(null), nobodyWatching())
+    if ran.problem != "" { eprintln("[github] workflow " + id + " could not run: " + ran.problem) }
+}
+
+export func watchBranches(services: ApiServices) void {
+    if !githubConfigured() { return }
+    owned := dict<bool>()
+    for row in rowsOrLog(services.db, "github", "SELECT organization_id, CAST(installation_id AS double precision) AS installation FROM github_installations WHERE deleted_at IS NULL", []) {
+        owned.put(row.text("organization_id") + ":" + row.num("installation"), true)
+    }
+    for row in rowsOrLog(services.db, "github", "SELECT id, organization_id, \"trigger\", git_last_sha FROM workflows WHERE enabled = $1 AND deleted_at IS NULL", [jsonValue(true)]) {
+        trigger := jsonColumn(row, "trigger")
+        if trigger.text("kind") != "git" || trigger.text("branch") == "" || split(trigger.text("repo"), "/").length < 2 { continue }
+        if !owned.has(row.text("organization_id") + ":" + trigger.num("installationId")) { continue }
+        checkOne(services, row, trigger)
+    }
+}

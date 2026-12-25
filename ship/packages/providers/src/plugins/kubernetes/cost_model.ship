@@ -1,0 +1,982 @@
+import { join } from "std/str"
+import { max, min, abs, round, finite, fixed } from "std/math"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { jsonValue } from "std/json"
+import { zeroPair, addPairs } from "./quantity"
+import {
+    gpuEquivalents,
+    splitGpuNodeRate,
+    suggestMigProfile,
+    migProfilesFor,
+    computeSlicesFor
+} from "./gpu"
+
+export func defaultCpuCostShare() number { return 0.65 }
+export func hoursPerDay() number { return 24 }
+export func hoursPerMonth() number { return 730 }
+export func gpuShareThreshold() number { return 0.3 }
+export func gpuMinHistoryHours() number { return 24 }
+
+export func workloadKey(namespace: string, kind: string, name: string) string {
+    return namespace + "/" + kind + "/" + name
+}
+
+func isNum(j: Json) bool {
+    return j.kind() == "number" && finite(j.asNum())
+}
+
+func ratioJson(used: number, requested: number) Json {
+    if !(requested > 0) { return jsonValue(null) }
+    return jsonValue(used / requested)
+}
+
+func efficiencyOf(usage: Json, requests: Json) Json {
+    if usage.kind() != "object" {
+        return Json { cpu: null, memory: null }
+    }
+    return Json {
+        cpu: ratioJson(usage.num("cpuCores"), requests.num("cpuCores")),
+        memory: ratioJson(usage.num("memoryBytes"), requests.num("memoryBytes"))
+    }
+}
+
+func sumCosts(values: Json[]) Json {
+    var total = 0
+    var saw = false
+    for v in values {
+        if !isNum(v) { continue }
+        total = total + v.asNum()
+        saw = true
+    }
+    return saw ? jsonValue(total) : jsonValue(null)
+}
+
+func scaleToDay(hourly: Json) Json {
+    if !isNum(hourly) { return jsonValue(null) }
+    return jsonValue(hourly.asNum() * hoursPerDay())
+}
+
+func clampShare(val: Json) number {
+    if !isNum(val) { return defaultCpuCostShare() }
+    return min(1, max(0, val.asNum()))
+}
+
+func weightedUtilization(entries: Json[]) Json {
+    var weight = 0
+    var total = 0
+    for entry in entries {
+        util := entry.get("gpuUtilization")
+        gpus := entry.num("gpus")
+        if !isNum(util) || !(gpus > 0) { continue }
+        weight = weight + gpus
+        total = total + util.asNum() * gpus
+    }
+    return weight > 0 ? jsonValue(total / weight) : jsonValue(null)
+}
+
+func dedupeTargets(targets: Json[]) Json[] {
+    seen := dict<Json>()
+    for t in targets {
+        k := t.text("workloadKind") + "/" + t.text("workload")
+        seen.put(k, t)
+    }
+    var out: Json[] = []
+    for k in seen.keys() {
+        out.push(seen.getOr(k, Json {}))
+    }
+    return out
+}
+
+func allocateStorage(volumes: Json[]) Json {
+    var allocations: Json[] = []
+    var unpricedClasses: string[] = []
+
+    for volume in volumes {
+        phase := volume.text("phase")
+        unbound := phase != "Bound"
+        mounters := dedupeTargets(volume.rows("mountedBy"))
+        unattached := !unbound && mounters.length == 0
+        shared := mounters.length > 1
+        single := mounters.length == 1 ? mounters[0] : jsonValue(null)
+        gib := volume.num("gib")
+        storageClass := volume.text("storageClass")
+        rateVal := volume.get("gibMonthRate")
+        hasRate := isNum(rateVal)
+
+        hourlyCost := (unbound || !hasRate) ? jsonValue(null) : jsonValue((gib * rateVal.asNum()) / hoursPerMonth())
+        if !unbound && !hasRate {
+            clsLabel := storageClass != "" ? storageClass : "(default class)"
+            if !includes(unpricedClasses, clsLabel) { unpricedClasses.push(clsLabel) }
+        }
+
+        allocations.push(Json {
+            name: volume.text("name"),
+            namespace: volume.text("namespace"),
+            storageClass,
+            phase,
+            gib,
+            capacityBasis: volume.text("capacityBasis"),
+            workload: single.present() ? jsonValue(single.text("workload")) : jsonValue(null),
+            workloadKind: single.present() ? jsonValue(single.text("workloadKind")) : jsonValue(null),
+            shared,
+            unattached,
+            unbound,
+            hourlyCost,
+            dailyCost: scaleToDay(hourlyCost)
+        })
+    }
+
+    ordered := sorted(allocations, (a: Json, b: Json) => {
+        da := isNum(a.get("dailyCost")) ? a.num("dailyCost") : -1
+        db := isNum(b.get("dailyCost")) ? b.num("dailyCost") : -1
+        if db != da { return db - da }
+        if b.num("gib") != a.num("gib") { return b.num("gib") - a.num("gib") }
+        return compareText(a.text("namespace") + "/" + a.text("name"), b.text("namespace") + "/" + b.text("name"))
+    })
+
+    var gibTotal = 0
+    var unattachedCount = 0
+    var unattachedGib = 0
+    var unboundCount = 0
+    var unboundGib = 0
+    var attachedCosts: Json[] = []
+    var unattachedCosts: Json[] = []
+
+    for v in ordered {
+        if v.flag("unbound") {
+            unboundCount = unboundCount + 1
+            unboundGib = unboundGib + v.num("gib")
+        } else {
+            gibTotal = gibTotal + v.num("gib")
+            if v.flag("unattached") {
+                unattachedCount = unattachedCount + 1
+                unattachedGib = unattachedGib + v.num("gib")
+                unattachedCosts.push(v.get("hourlyCost"))
+            } else {
+                attachedCosts.push(v.get("hourlyCost"))
+            }
+        }
+    }
+
+    hourlyAttributedCost := sumCosts(attachedCosts)
+    hourlyUnattachedCost := sumCosts(unattachedCosts)
+    return Json {
+        volumes: ordered,
+        count: ordered.length,
+        gib: gibTotal,
+        unattachedCount,
+        unattachedGib,
+        unboundCount,
+        unboundGib,
+        hourlyAttributedCost,
+        dailyAttributedCost: scaleToDay(hourlyAttributedCost),
+        hourlyUnattachedCost,
+        dailyUnattachedCost: scaleToDay(hourlyUnattachedCost),
+        unpricedClasses: sorted(unpricedClasses, (a: string, b: string) => compareText(a, b))
+    }
+}
+
+func allocateLoadBalancers(inputLbs: Json[]) Json {
+    var allocations: Json[] = []
+    for lb in inputLbs {
+        addr := lb.text("address")
+        pending := addr == ""
+        rateVal := lb.get("hourlyRate")
+        hasRate := isNum(rateVal) && rateVal.asNum() >= 0
+        hourlyCost := (pending || !hasRate) ? jsonValue(null) : jsonValue(rateVal.asNum())
+        target := lb.get("target")
+        allocations.push(Json {
+            name: lb.text("name"),
+            namespace: lb.text("namespace"),
+            address: addr,
+            loadBalancerClass: lb.text("loadBalancerClass"),
+            workload: target.kind() == "object" ? jsonValue(target.text("workload")) : jsonValue(null),
+            workloadKind: target.kind() == "object" ? jsonValue(target.text("workloadKind")) : jsonValue(null),
+            pending,
+            hourlyCost,
+            dailyCost: scaleToDay(hourlyCost)
+        })
+    }
+
+    ordered := sorted(allocations, (a: Json, b: Json) => {
+        da := isNum(a.get("dailyCost")) ? a.num("dailyCost") : -1
+        db := isNum(b.get("dailyCost")) ? b.num("dailyCost") : -1
+        if db != da { return db - da }
+        return compareText(a.text("namespace") + "/" + a.text("name"), b.text("namespace") + "/" + b.text("name"))
+    })
+
+    var provisionedCount = 0
+    var provCosts: Json[] = []
+    var anyUnpriced = false
+    for lb in ordered {
+        if !lb.flag("pending") {
+            provisionedCount = provisionedCount + 1
+            provCosts.push(lb.get("hourlyCost"))
+            if !isNum(lb.get("hourlyCost")) { anyUnpriced = true }
+        }
+    }
+    hourlyCost := sumCosts(provCosts)
+    return Json {
+        loadBalancers: ordered,
+        count: ordered.length,
+        provisionedCount,
+        hourlyCost,
+        dailyCost: scaleToDay(hourlyCost),
+        anyUnpriced
+    }
+}
+
+func newRollUp() Json {
+    return Json {
+        podCount: 0,
+        requests: zeroPair(),
+        usage: null,
+        charged: zeroPair(),
+        wasted: null,
+        gpus: 0,
+        storageGib: 0,
+        loadBalancerCount: 0,
+        computeHourly: [],
+        gpuHourly: [],
+        gpuWastedHourly: [],
+        gpuMeasured: [],
+        wastedHourly: [],
+        storageHourly: [],
+        loadBalancerHourly: []
+    }
+}
+
+func appendJson(arr: Json[], item: Json) Json[] {
+    var next = arr
+    next.push(item)
+    return next
+}
+
+func addPodToRollUp(entry: Json, pod: Json) Json {
+    var e = entry
+    e = e.set("podCount", jsonValue(e.num("podCount") + 1))
+    e = e.set("requests", addPairs(e.get("requests"), pod.get("requests")))
+    e = e.set("charged", addPairs(e.get("charged"), pod.get("charged")))
+    if pod.get("usage").kind() == "object" {
+        prevU := e.get("usage").kind() == "object" ? e.get("usage") : zeroPair()
+        e = e.set("usage", addPairs(prevU, pod.get("usage")))
+    }
+    if pod.get("wasted").kind() == "object" {
+        prevW := e.get("wasted").kind() == "object" ? e.get("wasted") : zeroPair()
+        e = e.set("wasted", addPairs(prevW, pod.get("wasted")))
+    }
+    podHourly := pod.get("hourlyCost")
+    podGpuHourly := pod.get("gpuHourlyCost")
+    compVal := isNum(podHourly) ? jsonValue(podHourly.asNum() - (isNum(podGpuHourly) ? podGpuHourly.asNum() : 0)) : jsonValue(null)
+    e = e.set("computeHourly", jsonValue(appendJson(e.rows("computeHourly"), compVal)))
+    e = e.set("wastedHourly", jsonValue(appendJson(e.rows("wastedHourly"), pod.get("wastedHourlyCost"))))
+    if pod.num("gpus") > 0 {
+        e = e.set("gpus", jsonValue(e.num("gpus") + pod.num("gpus")))
+        e = e.set("gpuHourly", jsonValue(appendJson(e.rows("gpuHourly"), podGpuHourly)))
+        e = e.set("gpuWastedHourly", jsonValue(appendJson(e.rows("gpuWastedHourly"), pod.get("gpuWastedHourlyCost"))))
+        e = e.set("gpuMeasured", jsonValue(appendJson(e.rows("gpuMeasured"), Json {
+            gpus: pod.num("gpus"),
+            gpuUtilization: pod.get("gpuUtilization")
+        })))
+    }
+    return e
+}
+
+func addVolumeToRollUp(entry: Json, volume: Json) Json {
+    var e = entry
+    e = e.set("storageGib", jsonValue(e.num("storageGib") + volume.num("gib")))
+    e = e.set("storageHourly", jsonValue(appendJson(e.rows("storageHourly"), volume.get("hourlyCost"))))
+    return e
+}
+
+func addLbToRollUp(entry: Json, lb: Json) Json {
+    var e = entry
+    e = e.set("loadBalancerCount", jsonValue(e.num("loadBalancerCount") + 1))
+    e = e.set("loadBalancerHourly", jsonValue(appendJson(e.rows("loadBalancerHourly"), lb.get("hourlyCost"))))
+    return e
+}
+
+func finishRollUp(entry: Json) Json {
+    computeHourlyCost := sumCosts(entry.rows("computeHourly"))
+    gpuHourlyCost := sumCosts(entry.rows("gpuHourly"))
+    gpuWastedHourlyCost := sumCosts(entry.rows("gpuWastedHourly"))
+    gpuUtilization := weightedUtilization(entry.rows("gpuMeasured"))
+    storageHourlyCost := sumCosts(entry.rows("storageHourly"))
+    loadBalancerHourlyCost := sumCosts(entry.rows("loadBalancerHourly"))
+    wastedHourlyCost := sumCosts(entry.rows("wastedHourly"))
+    hourlyCost := sumCosts([computeHourlyCost, gpuHourlyCost, storageHourlyCost, loadBalancerHourlyCost])
+    podCount := entry.num("podCount")
+    gpus := entry.num("gpus")
+
+    return Json {
+        podCount,
+        requests: entry.get("requests"),
+        usage: entry.get("usage"),
+        charged: entry.get("charged"),
+        computeHourlyCost,
+        computeDailyCost: scaleToDay(computeHourlyCost),
+        gpuHourlyCost,
+        gpuDailyCost: scaleToDay(gpuHourlyCost),
+        gpus,
+        storageHourlyCost,
+        storageDailyCost: scaleToDay(storageHourlyCost),
+        loadBalancerHourlyCost,
+        loadBalancerDailyCost: scaleToDay(loadBalancerHourlyCost),
+        storageGib: entry.num("storageGib"),
+        loadBalancerCount: entry.num("loadBalancerCount"),
+        hourlyCost,
+        dailyCost: scaleToDay(hourlyCost),
+        efficiency: efficiencyOf(entry.get("usage"), entry.get("requests")),
+        wasted: entry.get("wasted"),
+        wastedHourlyCost,
+        wastedDailyCost: scaleToDay(wastedHourlyCost),
+        usageUnknown: podCount > 0 && entry.get("usage").kind() != "object",
+        gpuUtilization,
+        gpuWastedHourlyCost,
+        gpuWastedDailyCost: scaleToDay(gpuWastedHourlyCost),
+        gpuUsageUnknown: gpus > 0 && !isNum(gpuUtilization)
+    }
+}
+
+func rollUpWorkloads(pods: Json[], volumes: Json[], loadBalancers: Json[]) Json[] {
+    wMap := dict<Json>()
+    for pod in pods {
+        ns := pod.text("namespace")
+        kind := pod.text("workloadKind")
+        wName := pod.text("workload")
+        key := workloadKey(ns, kind, wName)
+        var cur = wMap.has(key) ? wMap.getOr(key, Json {}) : newRollUp().merge(Json { key, namespace: ns, workload: wName, workloadKind: kind })
+        wMap.put(key, addPodToRollUp(cur, pod))
+    }
+    for volume in volumes {
+        if volume.flag("unbound") || volume.flag("unattached") || volume.flag("shared") { continue }
+        wName := volume.text("workload")
+        kind := volume.text("workloadKind")
+        if wName == "" || kind == "" { continue }
+        ns := volume.text("namespace")
+        key := workloadKey(ns, kind, wName)
+        var cur = wMap.has(key) ? wMap.getOr(key, Json {}) : newRollUp().merge(Json { key, namespace: ns, workload: wName, workloadKind: kind })
+        wMap.put(key, addVolumeToRollUp(cur, volume))
+    }
+    for lb in loadBalancers {
+        wName := lb.text("workload")
+        kind := lb.text("workloadKind")
+        if wName == "" || kind == "" { continue }
+        ns := lb.text("namespace")
+        key := workloadKey(ns, kind, wName)
+        var cur = wMap.has(key) ? wMap.getOr(key, Json {}) : newRollUp().merge(Json { key, namespace: ns, workload: wName, workloadKind: kind })
+        wMap.put(key, addLbToRollUp(cur, lb))
+    }
+
+    var out: Json[] = []
+    for key in wMap.keys() {
+        entry := wMap.getOr(key, Json {})
+        finished := finishRollUp(entry)
+        out.push(finished.merge(Json {
+            key: entry.text("key"),
+            namespace: entry.text("namespace"),
+            workload: entry.text("workload"),
+            workloadKind: entry.text("workloadKind")
+        }))
+    }
+    return sorted(out, (a: Json, b: Json) => {
+        da := isNum(a.get("dailyCost")) ? a.num("dailyCost") : -1
+        db := isNum(b.get("dailyCost")) ? b.num("dailyCost") : -1
+        if db != da { return db - da }
+        return compareText(a.text("key"), b.text("key"))
+    })
+}
+
+func rollUpNamespaces(pods: Json[], volumes: Json[], loadBalancers: Json[]) Json[] {
+    nMap := dict<Json>()
+    for pod in pods {
+        ns := pod.text("namespace")
+        var cur = nMap.has(ns) ? nMap.getOr(ns, Json {}) : newRollUp().merge(Json { namespace: ns })
+        nMap.put(ns, addPodToRollUp(cur, pod))
+    }
+    for volume in volumes {
+        if volume.flag("unbound") || volume.flag("unattached") { continue }
+        ns := volume.text("namespace")
+        var cur = nMap.has(ns) ? nMap.getOr(ns, Json {}) : newRollUp().merge(Json { namespace: ns })
+        nMap.put(ns, addVolumeToRollUp(cur, volume))
+    }
+    for lb in loadBalancers {
+        ns := lb.text("namespace")
+        var cur = nMap.has(ns) ? nMap.getOr(ns, Json {}) : newRollUp().merge(Json { namespace: ns })
+        nMap.put(ns, addLbToRollUp(cur, lb))
+    }
+
+    var out: Json[] = []
+    for ns in nMap.keys() {
+        entry := nMap.getOr(ns, Json {})
+        finished := finishRollUp(entry)
+        out.push(finished.merge(Json { namespace: entry.text("namespace") }))
+    }
+    return sorted(out, (a: Json, b: Json) => {
+        da := isNum(a.get("dailyCost")) ? a.num("dailyCost") : -1
+        db := isNum(b.get("dailyCost")) ? b.num("dailyCost") : -1
+        if db != da { return db - da }
+        return compareText(a.text("namespace"), b.text("namespace"))
+    })
+}
+
+func gpuRightsizing(pods: Json[], workloads: Json[]) Json[] {
+    byWorkload := dict<Json[]>()
+    for pod in pods {
+        if !(pod.num("gpus") > 0) || pod.flag("unplaced") { continue }
+        key := workloadKey(pod.text("namespace"), pod.text("workloadKind"), pod.text("workload"))
+        var list = byWorkload.getOr(key, [])
+        list.push(pod)
+        byWorkload.put(key, list)
+    }
+    wByKey := dict<Json>()
+    for w in workloads {
+        wByKey.put(w.text("key"), w)
+    }
+
+    var findings: Json[] = []
+    for key in byWorkload.keys() {
+        list := byWorkload.getOr(key, [])
+        if list.length == 0 { continue }
+        var qualifies = true
+        for p in list {
+            gu := p.get("gpuUsage")
+            ageH := isNum(p.get("ageHours")) ? p.num("ageHours") : 0
+            if !(p.num("wholeGpus") >= 1) || !(p.num("gpus") >= p.num("wholeGpus")) ||
+                gu.kind() != "object" || !isNum(gu.get("p95Utilization")) ||
+                !isNum(gu.get("peakMemoryMiB")) || ageH < gpuMinHistoryHours() {
+                qualifies = false
+                break
+            }
+        }
+        if !qualifies { continue }
+        firstPod := list[0]
+        model := firstPod.text("gpuModel")
+        if model == "" { continue }
+        var sameModel = true
+        for p in list {
+            if p.text("gpuModel") != model {
+                sameModel = false
+                break
+            }
+        }
+        if !sameModel { continue }
+
+        var p95 = 0
+        var peak = 0
+        var gpusPerPod = 0
+        var dailyCosts: Json[] = []
+        for p in list {
+            p95 = max(p95, p.get("gpuUsage").num("p95Utilization"))
+            peak = max(peak, p.get("gpuUsage").num("peakMemoryMiB"))
+            gpusPerPod = max(gpusPerPod, p.num("wholeGpus"))
+            dailyCosts.push(p.get("gpuDailyCost"))
+        }
+        current := sumCosts(dailyCosts)
+
+        var profile = jsonValue(null)
+        var suggestion = ""
+        if migProfilesFor(model).length > 0 {
+            profile = suggestMigProfile(model, p95, peak)
+            if profile.present() { suggestion = "mig" }
+        } else if p95 < gpuShareThreshold() {
+            suggestion = "share"
+        }
+        if suggestion == "" { continue }
+
+        slices := computeSlicesFor(model)
+        projected := (profile.present() && isNum(current)) ? jsonValue(current.asNum() * (profile.num("computeSlices") / slices)) : jsonValue(null)
+        saving := (isNum(projected) && isNum(current)) ? jsonValue(current.asNum() - projected.asNum()) : jsonValue(null)
+        wEntry := wByKey.getOr(key, Json {})
+        podCount := wEntry.present() ? wEntry.num("podCount") : list.length
+
+        findings.push(Json {
+            key,
+            namespace: firstPod.text("namespace"),
+            workload: firstPod.text("workload"),
+            workloadKind: firstPod.text("workloadKind"),
+            model,
+            podCount,
+            gpusPerPod,
+            p95Utilization: p95,
+            peakMemoryMiB: peak,
+            profile,
+            suggestion,
+            currentDailyCost: current,
+            projectedDailyCost: projected,
+            savingDailyCost: saving
+        })
+    }
+
+    return sorted(findings, (a: Json, b: Json) => {
+        sa := isNum(a.get("savingDailyCost")) ? a.num("savingDailyCost") : -1
+        sb := isNum(b.get("savingDailyCost")) ? b.num("savingDailyCost") : -1
+        if sb != sa { return sb - sa }
+        return compareText(a.text("key"), b.text("key"))
+    })
+}
+
+func totalGpus(nodes: Json[], pods: Json[], workloads: Json[]) Json {
+    var gpuNodes: Json[] = []
+    for n in nodes {
+        if n.get("gpu").kind() == "object" { gpuNodes.push(n) }
+    }
+    var poolCosts: Json[] = []
+    var allocCosts: Json[] = []
+    var idleCosts: Json[] = []
+    var physical = 0
+    var allocatable = 0
+    var allocated = 0
+    var idle = 0
+    var bases: string[] = []
+    var unpricedNodes: string[] = []
+
+    for n in gpuNodes {
+        g := n.get("gpu")
+        poolCosts.push(g.get("hourlyPool"))
+        allocCosts.push(g.get("hourlyAllocatedCost"))
+        idleCosts.push(g.get("hourlyIdleCost"))
+        physical = physical + g.get("inventory").num("physicalCount")
+        allocatable = allocatable + g.get("inventory").num("allocatable")
+        allocated = allocated + g.num("allocated")
+        idle = idle + g.num("idle")
+        pb := g.text("priceBasis")
+        if pb != "" && !includes(bases, pb) { bases.push(pb) }
+        if !isNum(n.get("hourlyRate")) { unpricedNodes.push(n.text("name")) }
+    }
+
+    var gpuPods: Json[] = []
+    var wastedCosts: Json[] = []
+    var unmeasured = 0
+    for p in pods {
+        if p.num("gpus") > 0 {
+            gpuPods.push(p)
+            wastedCosts.push(p.get("gpuWastedHourlyCost"))
+            if !isNum(p.get("gpuUtilization")) {
+                unmeasured = unmeasured + p.num("gpus")
+            }
+        }
+    }
+
+    hourlyCost := sumCosts(poolCosts)
+    hourlyAllocatedCost := sumCosts(allocCosts)
+    hourlyIdleCost := sumCosts(idleCosts)
+    wastedHourlyCost := sumCosts(wastedCosts)
+
+    return Json {
+        nodeCount: gpuNodes.length,
+        physical,
+        allocatable,
+        allocated,
+        idle,
+        hourlyCost,
+        dailyCost: scaleToDay(hourlyCost),
+        hourlyAllocatedCost,
+        dailyAllocatedCost: scaleToDay(hourlyAllocatedCost),
+        hourlyIdleCost,
+        dailyIdleCost: scaleToDay(hourlyIdleCost),
+        wastedHourlyCost,
+        wastedDailyCost: scaleToDay(wastedHourlyCost),
+        utilization: weightedUtilization(gpuPods),
+        unmeasured,
+        priceBases: sorted(bases, (a: string, b: string) => compareText(a, b)),
+        unpricedNodes,
+        rightsizing: gpuRightsizing(pods, workloads)
+    }
+}
+
+export func allocateClusterCost(input: Json) Json {
+    cur := input.text("currency")
+    currency := cur != "" ? cur : "USD"
+    cpuCostShare := clampShare(input.get("cpuCostShare"))
+    memCostShare := 1 - cpuCostShare
+
+    inputNodes := input.rows("nodes")
+    inputPods := input.rows("pods")
+
+    nodesByName := dict<Json>()
+    for n in inputNodes {
+        nodesByName.put(n.text("name"), n)
+    }
+
+    podsByNode := dict<Json[]>()
+    var unplacedPods: Json[] = []
+    var anyUsage = false
+    for n in inputNodes {
+        if n.get("usage").kind() == "object" { anyUsage = true }
+    }
+    for pod in inputPods {
+        if pod.get("usage").kind() == "object" { anyUsage = true }
+        nodeName := pod.text("nodeName")
+        if nodeName == "" || !nodesByName.has(nodeName) {
+            unplacedPods.push(pod)
+        } else {
+            var list = podsByNode.getOr(nodeName, [])
+            list.push(pod)
+            podsByNode.put(nodeName, list)
+        }
+    }
+
+    basis := anyUsage ? "usage-or-requests" : "requests"
+    var podAllocations: Json[] = []
+    var nodeAllocations: Json[] = []
+
+    for node in inputNodes {
+        nodeName := node.text("name")
+        pods := podsByNode.getOr(nodeName, [])
+        rateVal := node.get("hourlyRate")
+        hasRate := isNum(rateVal) && rateVal.asNum() >= 0
+        rate := hasRate ? rateVal.asNum() : 0
+        gpus := node.get("gpus")
+        hasGpus := gpus.kind() == "object"
+
+        cap := node.get("capacity")
+        alloc := node.get("allocatable")
+        capCpu := cap.num("cpuCores")
+        capMem := cap.num("memoryBytes")
+
+        var hasGpuPool = false
+        var gpuPoolVal = 0
+        var gpuBasis = ""
+        if hasRate && hasGpus {
+            perGpuVal := node.get("perGpuHourlyRate")
+            sp := splitGpuNodeRate(
+                rate,
+                gpus,
+                capCpu,
+                capMem / 1073741824,
+                isNum(perGpuVal),
+                isNum(perGpuVal) ? perGpuVal.asNum() : 0
+            )
+            hasGpuPool = true
+            gpuPoolVal = sp.num("gpuPool")
+            gpuBasis = sp.text("basis")
+        }
+
+        cpuMemRate := hasRate ? rate - (hasGpuPool ? gpuPoolVal : 0) : 0
+        cpuPool := cpuMemRate * cpuCostShare
+        memPool := cpuMemRate * memCostShare
+
+        var gpuRequested: number[] = []
+        var gpuTotal = 0
+        for pod in pods {
+            eq := gpuEquivalents(pod.get("acceleratorRequests"), gpus)
+            gpuRequested.push(eq)
+            gpuTotal = gpuTotal + eq
+        }
+        gpuPhysical := hasGpus ? gpus.num("physicalCount") : 0
+        gpuScale := (gpuPhysical > 0 && gpuTotal > gpuPhysical) ? gpuPhysical / gpuTotal : 1
+        gpuSharing := hasGpus ? gpus.text("sharing") : ""
+        sharedGpu := gpuSharing == "time-slicing" || gpuSharing == "mps"
+        var gpuAllocated = 0
+
+        var chargedList: Json[] = []
+        var rawTotalCpu = 0
+        var rawTotalMem = 0
+        for pod in pods {
+            reqs := pod.get("requests")
+            usage := pod.get("usage")
+            uCpu := usage.kind() == "object" ? usage.num("cpuCores") : 0
+            uMem := usage.kind() == "object" ? usage.num("memoryBytes") : 0
+            chCpu := max(reqs.num("cpuCores"), uCpu)
+            chMem := max(reqs.num("memoryBytes"), uMem)
+            chargedList.push(Json { cpuCores: chCpu, memoryBytes: chMem })
+            rawTotalCpu = rawTotalCpu + chCpu
+            rawTotalMem = rawTotalMem + chMem
+        }
+
+        cpuScale := (capCpu > 0 && rawTotalCpu > capCpu) ? capCpu / rawTotalCpu : 1
+        memScale := (capMem > 0 && rawTotalMem > capMem) ? capMem / rawTotalMem : 1
+
+        var allocCpu = 0
+        var allocMem = 0
+        var idx = 0
+        for idx < pods.length {
+            pod := pods[idx]
+            ch := chargedList[idx]
+            scaledCpu := ch.num("cpuCores") * cpuScale
+            scaledMem := ch.num("memoryBytes") * memScale
+            allocCpu = allocCpu + scaledCpu
+            allocMem = allocMem + scaledMem
+
+            cpuShare := capCpu > 0 ? scaledCpu / capCpu : 0
+            memoryShare := capMem > 0 ? scaledMem / capMem : 0
+            podGpus := gpuRequested[idx] * gpuScale
+            gpuAllocated = gpuAllocated + podGpus
+
+            gpuHourlyVal := (hasGpuPool && gpuPhysical > 0) ? jsonValue((gpuPoolVal * podGpus) / gpuPhysical) : jsonValue(null)
+            cpuHourly := hasRate ? jsonValue(cpuPool * cpuShare) : jsonValue(null)
+            memoryHourly := hasRate ? jsonValue(memPool * memoryShare) : jsonValue(null)
+            hourlyCost := hasRate ? jsonValue(cpuPool * cpuShare + memPool * memoryShare + (isNum(gpuHourlyVal) ? gpuHourlyVal.asNum() : 0)) : jsonValue(null)
+
+            podGpuUsage := (podGpus > 0 && pod.get("gpuUsage").kind() == "object") ? pod.get("gpuUsage") : jsonValue(null)
+            gpuUtilization := (!sharedGpu && podGpuUsage.present() && isNum(podGpuUsage.get("utilization"))) ? podGpuUsage.get("utilization") : jsonValue(null)
+            gpuWastedHourly := (isNum(gpuHourlyVal) && isNum(gpuUtilization)) ? jsonValue(gpuHourlyVal.asNum() * max(0, 1 - gpuUtilization.asNum())) : jsonValue(null)
+            wholeGpus := (hasGpus && gpuSharing != "mig-single" && !sharedGpu) ? pod.get("acceleratorRequests").num("nvidia.com/gpu") : 0
+
+            usage := pod.get("usage").kind() == "object" ? pod.get("usage") : jsonValue(null)
+            hasPodUsage := usage.present()
+            wastedCpu := hasPodUsage ? max(0, ch.num("cpuCores") - usage.num("cpuCores")) : 0
+            wastedMem := hasPodUsage ? max(0, ch.num("memoryBytes") - usage.num("memoryBytes")) : 0
+            wasted := hasPodUsage ? Json { cpuCores: wastedCpu, memoryBytes: wastedMem } : jsonValue(null)
+
+            cpuWastedHourly := (hasPodUsage && hasRate) ? jsonValue(cpuPool * (capCpu > 0 ? (wastedCpu * cpuScale) / capCpu : 0)) : jsonValue(null)
+            memoryWastedHourly := (hasPodUsage && hasRate) ? jsonValue(memPool * (capMem > 0 ? (wastedMem * memScale) / capMem : 0)) : jsonValue(null)
+            wastedHourlyCost := (isNum(cpuWastedHourly) && isNum(memoryWastedHourly)) ? jsonValue(cpuWastedHourly.asNum() + memoryWastedHourly.asNum()) : jsonValue(null)
+
+            podAllocations.push(Json {
+                name: pod.text("name"),
+                namespace: pod.text("namespace"),
+                nodeName,
+                workload: pod.text("workload"),
+                workloadKind: pod.text("workloadKind"),
+                requests: pod.get("requests"),
+                limits: pod.get("limits"),
+                usage,
+                charged: ch,
+                cpuShare,
+                memoryShare,
+                hourlyCost,
+                dailyCost: scaleToDay(hourlyCost),
+                efficiency: efficiencyOf(usage, pod.get("requests")),
+                wasted,
+                wastedHourlyCost,
+                wastedDailyCost: scaleToDay(wastedHourlyCost),
+                cpuHourlyCost: cpuHourly,
+                memoryHourlyCost: memoryHourly,
+                cpuWastedHourlyCost: cpuWastedHourly,
+                memoryWastedHourlyCost: memoryWastedHourly,
+                gpus: podGpus,
+                gpuHourlyCost: podGpus > 0 ? gpuHourlyVal : jsonValue(null),
+                gpuDailyCost: podGpus > 0 ? scaleToDay(gpuHourlyVal) : jsonValue(null),
+                gpuUtilization,
+                gpuWastedHourlyCost: podGpus > 0 ? gpuWastedHourly : jsonValue(null),
+                gpuWastedDailyCost: podGpus > 0 ? scaleToDay(gpuWastedHourly) : jsonValue(null),
+                gpuUsage: podGpuUsage,
+                gpuModel: hasGpus ? gpus.text("model") : "",
+                gpuSharing: hasGpus ? jsonValue(gpuSharing) : jsonValue(null),
+                wholeGpus,
+                ageHours: isNum(pod.get("ageHours")) ? pod.get("ageHours") : jsonValue(null),
+                unplaced: false
+            })
+            idx = idx + 1
+        }
+
+        allocatedPair := Json { cpuCores: allocCpu, memoryBytes: allocMem }
+        idleCpu := max(0, alloc.num("cpuCores") - allocCpu)
+        idleMem := max(0, alloc.num("memoryBytes") - allocMem)
+        idlePair := Json { cpuCores: idleCpu, memoryBytes: idleMem }
+        sysCpu := max(0, capCpu - allocCpu - idleCpu)
+        sysMem := max(0, capMem - allocMem - idleMem)
+        sysPair := Json { cpuCores: sysCpu, memoryBytes: sysMem }
+
+        idleCpuCost := hasRate ? jsonValue(capCpu > 0 ? (idleCpu / capCpu) * cpuPool : 0) : jsonValue(null)
+        idleMemCost := hasRate ? jsonValue(capMem > 0 ? (idleMem / capMem) * memPool : 0) : jsonValue(null)
+        idleCost := hasRate ? jsonValue(idleCpuCost.asNum() + idleMemCost.asNum()) : jsonValue(null)
+        sysCpuCost := hasRate ? jsonValue(capCpu > 0 ? (sysCpu / capCpu) * cpuPool : 0) : jsonValue(null)
+        sysMemCost := hasRate ? jsonValue(capMem > 0 ? (sysMem / capMem) * memPool : 0) : jsonValue(null)
+        sysCost := hasRate ? jsonValue(sysCpuCost.asNum() + sysMemCost.asNum()) : jsonValue(null)
+        allocCpuMemCost := hasRate ? jsonValue((capCpu > 0 ? (allocCpu / capCpu) * cpuPool : 0) + (capMem > 0 ? (allocMem / capMem) * memPool : 0)) : jsonValue(null)
+
+        gpuIdle := max(0, gpuPhysical - gpuAllocated)
+        gpuAllocCost := (hasGpuPool && gpuPhysical > 0) ? jsonValue((gpuPoolVal * gpuAllocated) / gpuPhysical) : jsonValue(null)
+        gpuIdleCost := (hasGpuPool && gpuPhysical > 0) ? jsonValue((gpuPoolVal * gpuIdle) / gpuPhysical) : jsonValue(null)
+        gpuAllocation := hasGpus ? Json {
+            inventory: gpus,
+            allocated: gpuAllocated,
+            idle: gpuIdle,
+            hourlyPool: hasGpuPool ? jsonValue(gpuPoolVal) : jsonValue(null),
+            hourlyAllocatedCost: gpuAllocCost,
+            hourlyIdleCost: gpuIdleCost,
+            priceBasis: gpuBasis != "" ? jsonValue(gpuBasis) : jsonValue(null)
+        } : jsonValue(null)
+
+        nodeAllocations.push(Json {
+            name: nodeName,
+            instanceType: node.text("instanceType"),
+            zone: node.text("zone"),
+            region: node.text("region"),
+            capacity: cap,
+            allocatable: alloc,
+            allocated: allocatedPair,
+            idle: idlePair,
+            systemReserved: sysPair,
+            hourlyRate: hasRate ? jsonValue(rate) : jsonValue(null),
+            hourlyAllocatedCost: hasRate ? jsonValue(allocCpuMemCost.asNum() + (isNum(gpuAllocCost) ? gpuAllocCost.asNum() : 0)) : jsonValue(null),
+            hourlyIdleCost: idleCost,
+            hourlySystemReservedCost: sysCost,
+            hourlyIdleCpuCost: idleCpuCost,
+            hourlyIdleMemoryCost: idleMemCost,
+            hourlySystemReservedCpuCost: sysCpuCost,
+            hourlySystemReservedMemoryCost: sysMemCost,
+            podCount: pods.length,
+            utilization: node.get("usage").kind() == "object" ? node.get("usage") : jsonValue(null),
+            gpu: gpuAllocation
+        })
+    }
+
+    for pod in unplacedPods {
+        reqs := pod.get("requests")
+        usage := pod.get("usage").kind() == "object" ? pod.get("usage") : jsonValue(null)
+        hasU := usage.present()
+        ch := Json {
+            cpuCores: max(reqs.num("cpuCores"), hasU ? usage.num("cpuCores") : 0),
+            memoryBytes: max(reqs.num("memoryBytes"), hasU ? usage.num("memoryBytes") : 0)
+        }
+        wasted := hasU ? Json {
+            cpuCores: max(0, reqs.num("cpuCores") - usage.num("cpuCores")),
+            memoryBytes: max(0, reqs.num("memoryBytes") - usage.num("memoryBytes"))
+        } : jsonValue(null)
+        podAllocations.push(Json {
+            name: pod.text("name"),
+            namespace: pod.text("namespace"),
+            nodeName: pod.text("nodeName"),
+            workload: pod.text("workload"),
+            workloadKind: pod.text("workloadKind"),
+            requests: reqs,
+            limits: pod.get("limits"),
+            usage,
+            charged: ch,
+            cpuShare: 0,
+            memoryShare: 0,
+            hourlyCost: null,
+            dailyCost: null,
+            efficiency: efficiencyOf(usage, reqs),
+            wasted,
+            wastedHourlyCost: null,
+            wastedDailyCost: null,
+            cpuHourlyCost: null,
+            memoryHourlyCost: null,
+            cpuWastedHourlyCost: null,
+            memoryWastedHourlyCost: null,
+            gpus: 0,
+            gpuHourlyCost: null,
+            gpuDailyCost: null,
+            gpuUtilization: null,
+            gpuWastedHourlyCost: null,
+            gpuWastedDailyCost: null,
+            gpuUsage: null,
+            gpuModel: "",
+            gpuSharing: null,
+            wholeGpus: 0,
+            ageHours: isNum(pod.get("ageHours")) ? pod.get("ageHours") : jsonValue(null),
+            unplaced: true
+        })
+    }
+
+    storage := allocateStorage(input.rows("volumes"))
+    loadBalancers := allocateLoadBalancers(input.rows("loadBalancers"))
+    workloads := rollUpWorkloads(podAllocations, storage.rows("volumes"), loadBalancers.rows("loadBalancers"))
+    namespaces := rollUpNamespaces(podAllocations, storage.rows("volumes"), loadBalancers.rows("loadBalancers"))
+
+    var allocList: Json[] = []
+    var idleList: Json[] = []
+    var sysList: Json[] = []
+    var rateList: Json[] = []
+    var unpricedNodes: string[] = []
+    for n in nodeAllocations {
+        allocList.push(n.get("hourlyAllocatedCost"))
+        idleList.push(n.get("hourlyIdleCost"))
+        sysList.push(n.get("hourlySystemReservedCost"))
+        rateList.push(n.get("hourlyRate"))
+        if !isNum(n.get("hourlyRate")) { unpricedNodes.push(n.text("name")) }
+    }
+    hourlyAllocatedCost := sumCosts(allocList)
+    hourlyIdleCost := sumCosts(idleList)
+    hourlySystemReservedCost := sumCosts(sysList)
+    hourlyNodeCost := sumCosts(rateList)
+
+    cpRateVal := input.get("controlPlaneHourlyRate")
+    hourlyControlPlaneCost := (isNum(cpRateVal) && cpRateVal.asNum() >= 0) ? jsonValue(cpRateVal.asNum()) : jsonValue(null)
+
+    hourlyTotalCost := sumCosts([
+        hourlyNodeCost,
+        hourlyControlPlaneCost,
+        storage.get("hourlyAttributedCost"),
+        storage.get("hourlyUnattachedCost"),
+        loadBalancers.get("hourlyCost")
+    ])
+
+    var clusterReq = zeroPair()
+    var clusterU = zeroPair()
+    var clusterW = zeroPair()
+    var podWasteCosts: Json[] = []
+    for p in podAllocations {
+        clusterReq = addPairs(clusterReq, p.get("requests"))
+        if p.get("usage").kind() == "object" { clusterU = addPairs(clusterU, p.get("usage")) }
+        if p.get("wasted").kind() == "object" { clusterW = addPairs(clusterW, p.get("wasted")) }
+        podWasteCosts.push(p.get("wastedHourlyCost"))
+    }
+    clusterUsage := anyUsage ? clusterU : jsonValue(null)
+    clusterWasted := anyUsage ? clusterW : jsonValue(null)
+    wastedHourlyCost := sumCosts(podWasteCosts)
+    gpu := totalGpus(nodeAllocations, podAllocations, workloads)
+
+    return Json {
+        currency,
+        cpuCostShare,
+        basis,
+        fullyPriced: nodeAllocations.length > 0 && unpricedNodes.length == 0,
+        pricedNodeCount: nodeAllocations.length - unpricedNodes.length,
+        nodeCount: nodeAllocations.length,
+        unpricedNodes,
+        hourlyNodeCost,
+        dailyNodeCost: scaleToDay(hourlyNodeCost),
+        hourlyTotalCost,
+        dailyTotalCost: scaleToDay(hourlyTotalCost),
+        hourlyIdleCost,
+        dailyIdleCost: scaleToDay(hourlyIdleCost),
+        hourlySystemReservedCost,
+        dailySystemReservedCost: scaleToDay(hourlySystemReservedCost),
+        hourlyAllocatedCost,
+        dailyAllocatedCost: scaleToDay(hourlyAllocatedCost),
+        hourlyControlPlaneCost,
+        dailyControlPlaneCost: scaleToDay(hourlyControlPlaneCost),
+        wasted: clusterWasted,
+        wastedHourlyCost,
+        wastedDailyCost: scaleToDay(wastedHourlyCost),
+        efficiency: efficiencyOf(clusterUsage, clusterReq),
+        storage,
+        loadBalancers,
+        gpu,
+        nodes: nodeAllocations,
+        pods: podAllocations,
+        workloads,
+        namespaces
+    }
+}
+
+export func isOverRequested(efficiency: Json, threshold: number) bool {
+    cpu := efficiency.get("cpu")
+    mem := efficiency.get("memory")
+    hasCpu := isNum(cpu)
+    hasMem := isNum(mem)
+    if !hasCpu && !hasMem { return false }
+    if hasCpu && hasMem { return max(cpu.asNum(), mem.asNum()) < threshold }
+    if hasCpu { return cpu.asNum() < threshold }
+    return mem.asNum() < threshold
+}
+
+export func formatMoney(amount: number, currency: string) string {
+    symbol := currency == "USD" ? "$" : (currency == "EUR" ? "€" : "")
+    suffix := symbol != "" ? "" : " " + currency
+    a := abs(amount)
+    digits := a >= 100 ? 0 : (a >= 1 ? 2 : (a >= 0.01 ? 3 : 4))
+    return symbol + fixed(amount, digits) + suffix
+}
+
+export func formatDailyCost(daily: Json, currency: string) string {
+    if !isNum(daily) { return "" }
+    return "~" + formatMoney(daily.asNum(), currency) + "/day"
+}
+
+export func formatEfficiency(efficiency: Json) string {
+    var parts: string[] = []
+    if isNum(efficiency.get("cpu")) {
+        parts.push("" + round(efficiency.num("cpu") * 100) + "% CPU")
+    }
+    if isNum(efficiency.get("memory")) {
+        parts.push("" + round(efficiency.num("memory") * 100) + "% mem")
+    }
+    return join(parts, " · ")
+}

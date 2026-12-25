@@ -1,0 +1,222 @@
+import { jsonValue, readJson } from "std/json"
+import { startsWith } from "std/str"
+import { round, finite } from "std/math"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    fieldNumber,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { streamName } from "./mappers"
+import { usageMetricLabel } from "./constants"
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func pluginAction(label: string, actionId: string, confirm: string, destructive: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirm != "" { act = act.set("confirmMessage", jsonValue(confirm)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    return Json { kind: "action", label, action: act }
+}
+
+func linkAction(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json { "type": "open-url", url },
+        variant: "ghost"
+    }
+}
+
+func typeName(resourceTypes: Json[], id: string) string {
+    for t in resourceTypes {
+        if t.text("id") == id && t.text("displayName") != "" {
+            return t.text("displayName")
+        }
+    }
+    return id
+}
+
+func fieldStr(r: Json, key: string) string {
+    v := r.get("fields").get(key)
+    return v.present() ? v.asText() : ""
+}
+
+func detailsSection(r: Json, resourceTypes: Json[]) Json {
+    fields := r.get("fields")
+    var visible = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            if !startsWith(k, "_") {
+                visible = visible.set(k, fields.get(k))
+            }
+        }
+    }
+    rawItems := labeledFieldItems(visible, resourceTypes, r.text("resourceTypeId"))
+    var items: Json[] = []
+    for item in rawItems {
+        if includes(["Deployment URL", "HTTP Actions URL", "Domain"], item.text("key")) {
+            items.push(item.set("copyable", jsonValue(true)))
+        } else {
+            items.push(item)
+        }
+    }
+    return Json {
+        kind: "section",
+        title: "Details",
+        children: [Json { kind: "key-value-list", items }]
+    }
+}
+
+func round3(n: number) number {
+    return round(n * 1000) / 1000
+}
+
+export func renderConvexDetail(r: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    var subtitle = typeName(resourceTypes, typeId)
+    var status = Json { kind: "status-dot", status: "info" }
+    var sections: Json[] = [detailsSection(r, resourceTypes)]
+    var headerActions: Json[] = [refreshAction()]
+
+    if typeId == "convex-team" {
+        subtitle = "Convex team"
+        slug := fieldStr(r, "slug")
+        if slug != "" {
+            headerActions.push(linkAction("Open in Convex", "https://dashboard.convex.dev/t/" + slug))
+        }
+    } else if typeId == "convex-project" {
+        teamSlug := fieldStr(r, "teamSlug")
+        slug := fieldStr(r, "slug")
+        subtitle = joinSubtitle(["Project", teamSlug])
+        if teamSlug != "" {
+            headerActions.push(linkAction("Open in Convex", "https://dashboard.convex.dev/t/" + teamSlug + "/" + slug))
+        }
+    } else if typeId == "convex-deployment" {
+        depName := fieldStr(r, "name")
+        depType := fieldStr(r, "deploymentType")
+        region := fieldStr(r, "region")
+        subtitle = joinSubtitle(["Deployment", depType, region])
+        status = Json { kind: "status-dot", status: "healthy", label: depType }
+        headerActions.push(linkAction("Open in Convex", "https://dashboard.convex.dev/d/" + depName))
+        headerActions.push(pluginAction(
+            "Pause",
+            "pause",
+            "Pause this deployment? Function calls fail and cron jobs are skipped until it is unpaused; storage is still billed.",
+            false
+        ))
+        headerActions.push(pluginAction("Unpause", "unpause", "", false))
+
+        rawUsage := r.get("fields").get("_usage")
+        if rawUsage.kind() == "string" {
+            usage := readJson(rawUsage.asText())
+            if usage.kind() == "object" && usage.get("metrics").kind() == "object" {
+                metricsObj := usage.get("metrics")
+                var rows: Json[] = []
+                for metricKey in metricsObj.keys() {
+                    m := metricsObj.get(metricKey)
+                    u := m.get("usage")
+                    rows.push(Json {
+                        cells: Json {
+                            metric: usageMetricLabel(metricKey),
+                            day: "" + round3(u.num("current_day")),
+                            month: "" + round3(u.num("current_month")),
+                            unit: m.text("unit")
+                        }
+                    })
+                }
+                var children: Json[] = [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "metric", label: "Metric" },
+                            Json { key: "day", label: "Today" },
+                            Json { key: "month", label: "This month" },
+                            Json { key: "unit", label: "Unit", width: "narrow" }
+                        ],
+                        rows,
+                        emphasizeFirstColumn: true
+                    }
+                ]
+                if usage.text("seedStatus") != "complete" {
+                    children.push(Json {
+                        kind: "text",
+                        content: "Convex is still backfilling usage history, so these figures may be low.",
+                        variant: "muted"
+                    })
+                }
+                sections.push(Json { kind: "section", title: "Usage", children })
+            }
+        }
+    } else if typeId == "convex-log-stream" {
+        st := fieldStr(r, "status")
+        sType := fieldStr(r, "streamType")
+        subtitle = joinSubtitle(["Log stream", streamName(sType)])
+        dotStatus := st == "active" ? "healthy" : st == "failed" ? "error" : "provisioning"
+        status = Json { kind: "status-dot", status: dotStatus, label: st }
+        if sType == "webhook" {
+            headerActions.push(pluginAction(
+                "Rotate signing secret",
+                "rotate-secret",
+                "Rotate the webhook signing secret? Update your receiver with the new secret.",
+                false
+            ))
+        }
+    } else if typeId == "convex-custom-domain" {
+        verified := r.get("fields").flag("verified")
+        status = Json {
+            kind: "status-dot",
+            status: verified ? "healthy" : "provisioning",
+            label: verified ? "Verified" : "Awaiting DNS"
+        }
+    } else if typeId == "convex-usage-limit" {
+        fields := r.get("fields")
+        usedVal := fieldNumber(fields, "currentUsage")
+        limitVal := fieldNumber(fields, "limit")
+        used := usedVal.kind() == "number" ? usedVal.asNum() : 0
+        limit := limitVal.kind() == "number" ? limitVal.asNum() : 0
+        ratio := finite(used) && limit > 0 ? used / limit : 0
+        enabled := fields.flag("enabled")
+        dotStatus := !enabled ? "info" : ratio >= 1 ? "error" : ratio >= 0.8 ? "degraded" : "healthy"
+        status = Json {
+            kind: "status-dot",
+            status: dotStatus,
+            label: enabled ? "" + round(ratio * 100) + "% used" : "Disabled"
+        }
+    } else if typeId == "convex-invite" {
+        headerActions.push(pluginAction("Resend invitation", "resend", "", false))
+    }
+
+    base := Json {
+        title: r.text("displayName"),
+        subtitle,
+        status,
+        sections,
+        headerActions
+    }
+    return withDetailMetricsCapability(base, resourceTypes, typeId, 0)
+}
+
+export func renderConvexSidebar(r: Json) Json {
+    if r.text("resourceTypeId") == "convex-deployment" {
+        depType := fieldStr(r, "deploymentType")
+        label := r.text("displayName") + (depType != "" ? " (" + depType + ")" : "")
+        return Json {
+            id: r.text("id"),
+            label,
+            status: Json { kind: "status-dot", status: "healthy" }
+        }
+    }
+    return Json {
+        id: r.text("id"),
+        label: r.text("displayName"),
+        status: Json { kind: "status-dot", status: "info" }
+    }
+}

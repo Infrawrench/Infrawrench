@@ -1,0 +1,70 @@
+import { primaryKey, table } from "std/orm"
+import { MemoryDb, schema, sql } from "std/sqlite"
+import { agentTables } from "@infrawrench/ship-storage/agentSchema"
+import { listLocalAccounts } from "@infrawrench/ship-storage"
+
+[table("resources")]
+export struct AgentResource {
+    [primaryKey] id: string
+    pluginId?: string
+    resourceTypeId?: string
+    accountId?: string
+    displayName?: string
+    externalId?: string
+    fieldsJson?: string
+    outputsJson?: string
+    parentResourceId?: string
+    updatedAt?: string
+    deletedAt?: string
+}
+
+[table("agent_operations")]
+export struct Operation {
+    [primaryKey] sessionId: string
+    owner: string
+    expires: number
+}
+
+func upgrade(store: MemoryDb, version: number) bool {
+    if version == 0 {
+        return store.apply(agentTables()) && store.apply(schema<AgentResource>())
+    }
+    // Older desktop images may contain any completed prefix of the migrations.
+    if version < 2 && !store.apply([
+        sql`ALTER TABLE agent_sessions ADD COLUMN setup_env_json TEXT NOT NULL DEFAULT '{}'`,
+        sql`ALTER TABLE agent_sessions ADD COLUMN created_resources_json TEXT NOT NULL DEFAULT '[]'`
+    ]) { return false }
+    if version < 3 && !store.apply([
+        sql`ALTER TABLE agent_sessions ADD COLUMN surface TEXT NOT NULL DEFAULT 'terminal'`,
+        sql`ALTER TABLE agent_settings ADD COLUMN surface TEXT NOT NULL DEFAULT 'terminal'`
+    ]) { return false }
+    if version < 4 && !store.apply([
+        sql`ALTER TABLE agent_sessions ADD COLUMN service_account_ids_json TEXT NOT NULL DEFAULT '[]'`,
+        sql`ALTER TABLE agent_sessions ADD COLUMN t3_access TEXT NOT NULL DEFAULT 't3-connect'`,
+        sql`ALTER TABLE agent_sessions ADD COLUMN service_installs_json TEXT NOT NULL DEFAULT '[]'`,
+        sql`ALTER TABLE agent_settings ADD COLUMN service_account_ids_json TEXT NOT NULL DEFAULT '[]'`,
+        sql`ALTER TABLE agent_settings ADD COLUMN t3_access TEXT NOT NULL DEFAULT 't3-connect'`
+    ]) { return false }
+    if version < 5 && !store.apply([
+        sql`ALTER TABLE agent_sessions ADD COLUMN t3_policy_json TEXT`,
+        sql`ALTER TABLE agent_settings ADD COLUMN t3_policy_json TEXT`
+    ]) { return false }
+    return version >= 6 || store.apply([
+        sql`ALTER TABLE agent_sessions ADD COLUMN t3_policy_restart_pending INTEGER NOT NULL DEFAULT 0`
+    ])
+}
+
+export func prepare(store: MemoryDb, path: string) bool {
+    version := store.version()
+    if version < 0 || version > 6 { return false }
+    if version < 6 && (!upgrade(store, version) || !store.setVersion(6)) { return false }
+
+    // Rebuild from live accounts. This TEMP table is never serialized.
+    var steps = schema<Operation>()
+    steps.push(sql`CREATE TEMP TABLE accounts(id TEXT PRIMARY KEY, plugin_id TEXT, display_name TEXT, deleted_at TEXT)`)
+    for item in listLocalAccounts(path) {
+        steps.push(sql`INSERT INTO accounts(id, plugin_id, display_name)
+            VALUES (${item.text("id")}, ${item.text("pluginId")}, ${item.text("displayName")})`)
+    }
+    return store.apply(steps)
+}

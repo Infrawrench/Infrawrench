@@ -1,0 +1,230 @@
+import { memberChoices } from "./controls"
+import { jsonField, jsonSubArray } from "std/json"
+import { measureText } from "std/app"
+import { queryParam } from "std/router"
+import { max } from "std/math"
+import { itemBy } from "../services/form"
+import { orgRequest } from "../organization"
+import { resolvePeriod, status, download, saveDecision, target } from "./model"
+import { Table } from "./Table"
+import { Schedules } from "./Schedules"
+
+func selectedFramework(frameworks: string[], route: string) string {
+    if frameworks.length == 0 { return "" }
+    row := itemBy(frameworks,"id",queryParam(route,"framework"))
+    return row == "" ? frameworks[0] : row
+}
+
+func Range(frameworks: string[], framework: string, preset: string, fromDate: string, toDate: string, period: string,
+    navigate: (id: string) => void, choose: (value: string) => void, start: (value: string) => void, end: (value: string) => void) {
+    input := "rounded-lg border border-border bg-surface-raised px-2 py-1.5 text-sm text-on-surface"
+    var width = 0
+    for f in frameworks { width = max(width,measureText(jsonField(f,"name"),14,400)) }
+    return (
+        <div class="mb-4 flex flex-wrap items-end gap-3 shrink-0">
+            <div class="flex flex-col gap-1">
+                <label class="text-xs text-on-surface-tertiary" htmlFor="compliance-framework">Framework</label>
+                <select id="compliance-framework" class={input} value={framework} ariaLabel="Framework" pixelWidth={width + 34} onChange={navigate}>
+                    {frameworks.map((f) => (<option value={jsonField(f,"id")}>{jsonField(f,"name")}</option>))}
+                </select>
+            </div>
+            <div class="flex flex-col gap-1">
+                <label class="text-xs text-on-surface-tertiary" htmlFor="compliance-period">Period</label>
+                <select id="compliance-period" class={input + " w-[145px]"} ariaLabel="Period" value={preset} onChange={choose}>
+                    <option value="last-30">Last 30 days</option>
+                    <option value="last-90">Last 90 days</option>
+                    <option value="previous-month">Previous month</option>
+                    <option value="previous-quarter">Previous quarter</option>
+                    <option value="custom">Custom range</option>
+                </select>
+            </div>
+            {preset == "custom" ? (
+                <div class="flex gap-3">
+                    <div class="flex flex-col gap-1">
+                        <label class="text-xs text-on-surface-tertiary" htmlFor="compliance-from">From</label>
+                        <input type="date" id="compliance-from" class={input + " w-[125px]"} ariaLabel="From" value={fromDate} onInput={start} />
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <label class="text-xs text-on-surface-tertiary" htmlFor="compliance-to">To</label>
+                        <input type="date" id="compliance-to" class={input + " w-[141px]"} ariaLabel="To" value={toDate} onInput={end} />
+                    </div>
+                </div>
+            ) : null}
+            {jsonField(period,"label") != "" ? (<span class="pb-2 text-xs text-on-surface-faint">{jsonField(period,"label")}</span>) : null}
+        </div>
+    )
+}
+
+func Failed(message: string, retry: () => void) {
+    return (
+        <div role="alert" class="flex flex-wrap gap-1 text-sm text-danger">
+            <span class="whitespace-normal">{message}</span>
+            <button class="underline" onClick={retry}>Retry</button>
+        </div>
+    )
+}
+
+export func CompliancePanel(org: string, token: string, workspace: number, revision: number, route: string,
+    navigate: (id: string) => void, modal: (payload: string) => void) {
+    var scope = ""
+    var frameworks = ""
+    var frameworkIssue = ""
+    var members = ""
+    var preset = "last-90"
+    var fromDate = ""
+    var toDate = ""
+    var period = ""
+    var requested = ""
+    var active = ""
+    var modified = ""
+    var generation = 0
+    var refresh = 0
+    var view = ""
+    var issue = ""
+    var filter = "all"
+    var expanded = ""
+    var draft = ""
+    var saving = false
+    var saveIssue = ""
+    var downloading = false
+    var downloadIssue = false
+    if org == "" {
+        return (
+            <div class="flex-1 min-h-0 overflow-y-auto p-6 flex flex-col">
+                <h1 class="mb-1 text-xl font-semibold">Compliance</h1>
+                <p class="text-sm text-on-surface-muted whitespace-normal">{"Compliance is a cloud feature: its evidence is your organization's audit log, access decisions, scanner findings and restore drills, and a local workspace has none of them. Sign in to an organization to map that evidence to SOC 2 and ISO 27001 controls and export an evidence pack."}</p>
+            </div>
+        )
+    }
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        frameworks = ""
+        frameworkIssue = ""
+        members = ""
+        preset = "last-90"
+        active = ""
+        spawn (() => {
+            result := orgRequest(org,token,"GET","/compliance/frameworks","")
+            if scope != context { return }
+            frameworkIssue = jsonField(result,"error")
+            if frameworkIssue == "" { frameworks = result }
+        })()
+        spawn (() => {
+            result := memberChoices(orgRequest(org,token,"GET","/ownership/members",""))
+            if scope == context { members = jsonField(result,"error") == "" ? result : "{}" }
+        })()
+    }
+    options := jsonSubArray(frameworks,"frameworks")
+    selected := selectedFramework(options,route)
+    framework := jsonField(selected,"id")
+    panel := context + "/" + framework
+    if active != panel {
+        active = panel
+        view = ""
+        period = ""
+        requested = ""
+        issue = ""
+        filter = "all"
+        expanded = ""
+        draft = ""
+        saving = false
+        saveIssue = ""
+        downloading = false
+        downloadIssue = false
+    }
+    key := panel + "/" + revision + "/" + refresh + "/" + preset + "/" + fromDate + "/" + toDate
+    if framework != "" && requested != key {
+        requested = key
+        generation = generation + 1
+        ticket := generation
+        issue = ""
+        period = ""
+        spawn (() => {
+            interval := resolvePeriod(framework,preset,fromDate,toDate)
+            if active != panel || generation != ticket { return }
+            period = interval
+            issue = jsonField(interval,"error")
+            if jsonField(interval,"query") == "" { return }
+            result := status(org,token,framework,interval)
+            if active != panel || generation != ticket { return }
+            issue = jsonField(result,"error")
+            if issue == "" {
+                view = result
+                if expanded != "" {
+                    updated := itemBy(jsonSubArray(result,"controls"),"id",expanded)
+                    if modified != jsonField(updated,"modified") {
+                        modified = jsonField(updated,"modified")
+                        draft = jsonField(updated,"draft")
+                    }
+                }
+            }
+        })()
+    }
+    return (
+        <div class="flex-1 min-h-0 min-w-0 overflow-y-auto p-6 flex flex-col">
+            <div class="mb-1 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                <h1 class="text-xl font-semibold">Compliance</h1>
+                <button disabled={downloading || jsonField(period,"query") == ""} class="rounded-lg border border-border-strong bg-surface-raised px-3 py-1.5 text-sm font-medium text-on-surface disabled:opacity-50"
+                    onClick={() => {
+                        if downloading || jsonField(period,"query") == "" { return }
+                        downloading = true
+                        downloadIssue = false
+                        spawn (() => {
+                            success := download(org,token,period)
+                            if active == panel { downloading = false; downloadIssue = !success }
+                        })()
+                    }}>{downloading ? "Building the pack…" : "Download evidence pack"}</button>
+            </div>
+            <p class="mb-4 text-sm text-on-surface-muted whitespace-normal shrink-0">{"Evidence Infrawrench already collects, mapped to framework controls. A control with no evidence is a gap, never a pass; mark controls that do not apply, with a justification."}</p>
+            {downloadIssue ? (<p role="alert" class="mb-3 text-xs text-danger">{"Couldn't build the evidence pack: download failed."}</p>) : null}
+            {frameworkIssue != "" ? (<Failed message={"Couldn't load the frameworks: " + frameworkIssue} retry={() => { scope = "" }} />) : null}
+            {frameworks == "" && frameworkIssue == "" ? (<p role="status" class="text-sm text-on-surface-faint">Loading compliance…</p>) : null}
+            {framework != "" ? (
+                <div class="flex flex-col shrink-0">
+                    <Range frameworks={options} framework={framework} preset={preset} fromDate={fromDate} toDate={toDate} period={period} navigate={navigate}
+                        choose={(value: string) => {
+                            if value == "custom" && jsonField(period,"query") != "" {
+                                fromDate = jsonField(period,"from")
+                                toDate = jsonField(period,"to")
+                            }
+                            preset = value
+                        }} start={(value: string) => { fromDate = value }} end={(value: string) => { toDate = value }} />
+                    {jsonField(period,"invalid") == "true" ? (<p role="alert" class="mb-3 text-xs text-danger">Pick a start date on or before the end date.</p>) : null}
+                    <div class="mb-4 flex flex-col text-xs text-on-surface-tertiary">
+                        <p class="whitespace-normal">{jsonField(selected,"description")}</p>
+                        {jsonField(selected,"scopeNote") != "" ? (<p class="mt-1 text-on-surface-faint whitespace-normal">{jsonField(selected,"scopeNote")}</p>) : null}
+                    </div>
+                    {issue != "" && view == "" ? (<Failed message={"Couldn't load the compliance status: " + issue} retry={() => { refresh = refresh + 1 }} />) : null}
+                    {issue != "" && view != "" ? (<p role="alert" class="mb-3 text-xs text-danger">{"Couldn't refresh; showing the last loaded status. " + issue}</p>) : null}
+                    {view == "" && issue == "" && jsonField(period,"invalid") != "true" ? (<p role="status" class="text-sm text-on-surface-faint">Collecting evidence…</p>) : null}
+                    {view != "" ? (
+                        <Table view={view} filter={filter} expanded={expanded} draft={draft} members={members} busy={saving} issue={saveIssue}
+                            choose={(value: string) => { filter = filter == value ? "all" : value }}
+                            toggle={(row: string) => {
+                                if saving { return }
+                                expanded = expanded == jsonField(row,"id") ? "" : jsonField(row,"id")
+                                modified = jsonField(row,"modified")
+                                draft = jsonField(row,"draft")
+                                saveIssue = ""
+                            }} change={(value: string) => { draft = value; saveIssue = "" }}
+                            save={() => {
+                                if saving || expanded == "" { return }
+                                saving = true
+                                saveIssue = ""
+                                spawn (() => {
+                                    result := saveDecision(org,token,framework,expanded,draft)
+                                    if active != panel { return }
+                                    saving = false
+                                    saveIssue = jsonField(result,"error")
+                                    if saveIssue == "" { refresh = refresh + 1 }
+                                })()
+                            }}
+                            reset={() => { if !saving && expanded != "" { modal(target("reset",framework,expanded)) } }} />
+                    ) : null}
+                    <Schedules org={org} token={token} context={panel} frameworks={frameworks} framework={framework} revision={revision} modal={modal} />
+                </div>
+            ) : null}
+        </div>
+    )
+}

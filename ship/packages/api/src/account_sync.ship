@@ -1,0 +1,451 @@
+import { SqlDb, sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
+import { join, startsWith } from "std/str"
+import { min } from "std/math"
+import { now } from "std/time"
+import { uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { setIncompleteListHook, setUnreadListPartHook } from "@infrawrench/ship-plugin-base/list_errors"
+import { savingsFromSync } from "./savings_capture"
+import { ApiServices } from "./types"
+import { currentMillis, currentUnixSec, isoAt, jsonColumn } from "./auth"
+import { recordCapacity } from "./capacity"
+import { findRow, findRows } from "./found"
+import { withAccount } from "./provider_call"
+import { refreshReferences } from "./references"
+import { recordDeploys } from "./deploy_events"
+
+// Reading what is running in a connected account into the inventory.
+//
+// A resource is only marked deleted when its list was read in full without it.
+// Anything less, such as an error, a page that was not a list or a part the
+// credentials may not see, leaves what we have.
+
+export struct SyncResult {
+    // Why nothing could be read at all, with an HTTP status.
+    problem: string
+    status: number
+    resources: Json[]
+    // {typeId, message, status, incomplete}
+    failed: Json[]
+    read: string[]
+    skipped: string[]
+    // Which kinds of change were found: created, updated, deleted.
+    changes: string[]
+}
+
+const AT_ONCE = 6
+const BATCH = 200
+
+// Providers report the parts of a list they could not read while they read it.
+// Another account may be read at the same time, so a report counts against every
+// list being read just then. That can only keep a row for longer.
+var reading: number = 0
+var unread: Json[] = []
+var broken: Json[] = []
+// Providers that have reported unread parts. Their lists are read one by one,
+// so that a report is only about the list it came from.
+var oneByOne: string[] = []
+
+func listen() void {
+    if reading == 0 {
+        unread = []
+        broken = []
+    }
+    reading = reading + 1
+    setUnreadListPartHook((part: Json) => {
+        if reading == 0 { return false }
+        unread.push(part)
+        return true
+    })
+    setIncompleteListHook((info: Json) => {
+        if reading > 0 { broken.push(info) }
+    })
+}
+
+// Run something that reads lists, and fail when part of one was wrong, even if
+// the provider's code went on without it.
+export func readWhole(run: async () => ClientReply) ClientReply {
+    listen()
+    start := broken.length
+    reply := run()
+    reading = reading - 1
+    return replyOk(reply) && broken.length > start ? ClientReply.Err(broken[start].text("message"), 502) : reply
+}
+
+struct Listing {
+    typeId: string
+    reply: ClientReply
+    unread: Json[]
+    broken: Json[]
+}
+
+func since(items: Json[], start: number) Json[] {
+    var out: Json[] = []
+    for i, item := range items { if i >= start { out.push(item) } }
+    return out
+}
+
+func list(client: PluginClient, accountId: string, typeId: string) Listing {
+    firstUnread := unread.length
+    firstBroken := broken.length
+    reply := client.listResources(typeId, accountId)
+    return Listing { typeId, reply, unread: since(unread, firstUnread), broken: since(broken, firstBroken) }
+}
+
+func bag(row: Json, column: string) Json {
+    value := jsonColumn(row, column)
+    return value.kind() == "object" ? value : Json {}
+}
+
+func stable(value: Json) string {
+    if value.kind() == "array" {
+        holder := Json { value }
+        var parts: string[] = []
+        for item in holder.rows("value") { parts.push(stable(item)) }
+        return "[" + join(parts, ",") + "]"
+    }
+    if value.kind() != "object" { return value.encode() }
+    var parts: string[] = []
+    for key in sorted(value.keys(), (a: string, b: string) => compareText(a, b)) { parts.push(jsonValue(key).encode() + ":" + stable(value.get(key))) }
+    return "{" + join(parts, ",") + "}"
+}
+
+func differences(before: Json, after: Json, prefix: string) Json[] {
+    var out: Json[] = []
+    for key in after.keys() {
+        old := before.get(key)
+        if old.exists() && stable(old) == stable(after.get(key)) { continue }
+        out.push(Json { field: prefix + key, "from": old.exists() ? old : jsonValue(null), to: after.get(key) })
+    }
+    return out
+}
+
+func objectOf(item: Json, name: string) Json { return item.get(name).kind() == "object" ? item.get(name) : Json {} }
+
+// What the provider returned, in one shape. A row without an id cannot be kept.
+func cleaned(pluginId: string, typeId: string, item: Json) Json {
+    id := item.text("id")
+    name := item.text("displayName") != "" ? item.text("displayName") : (item.text("name") != "" ? item.text("name") : id)
+    return Json {
+        id, pluginId, resourceTypeId: typeId, displayName: name,
+        externalId: item.text("externalId") != "" ? item.get("externalId") : jsonValue(null),
+        fieldsJson: objectOf(item, "fields"),
+        outputsJson: objectOf(item, "resolvedOutputs"),
+        parentResourceId: item.text("parentResourceId") != "" ? item.get("parentResourceId") : jsonValue(null)
+    }
+}
+
+func write(db: SqlDb, sql: string, args: Json[]) string { return match sqlExec(db, sql, args) { ok(_) => "", err(e) => e.message } }
+
+func values(rows: Json[][]) string {
+    var groups: string[] = []
+    var n = 0
+    for row in rows {
+        var marks: string[] = []
+        for _value in row {
+            n = n + 1
+            marks.push("$" + n)
+        }
+        groups.push("(" + join(marks, ", ") + ")")
+    }
+    return join(groups, ", ")
+}
+
+func inBatches(rows: Json[][], run: async (batch: Json[][]) => string) string {
+    var batch: Json[][] = []
+    for row in rows {
+        batch.push(row)
+        if batch.length == BATCH {
+            problem := run(batch)
+            if problem != "" { return problem }
+            batch = []
+        }
+    }
+    return batch.length > 0 ? run(batch) : ""
+}
+
+func flat(rows: Json[][]) Json[] {
+    var out: Json[] = []
+    for row in rows { for value in row { out.push(value) } }
+    return out
+}
+
+func nextVersion(db: SqlDb, orgId: string) Json {
+    return jsonValue(findRow(db, "SELECT COALESCE(MAX(sync_version), 0) + 1 AS n FROM resources WHERE organization_id = $1", [jsonValue(orgId)]).row.num("n"))
+}
+
+func save(db: SqlDb, orgId: string, accountId: string, items: Json[], prior: Dict<Json>, stamp: string) string {
+    var rows: Json[][] = []
+    version := nextVersion(db, orgId)
+    for item in items {
+        old := prior.getOr(item.text("id"), Json {})
+        rows.push([
+            item.get("id"), jsonValue(orgId), jsonValue(accountId), item.get("pluginId"), item.get("resourceTypeId"), item.get("displayName"), item.get("externalId"),
+            // A list may say less than the page of one resource did.
+            jsonValue(bag(old, "fields_json").merge(item.get("fieldsJson")).encode()),
+            jsonValue(bag(old, "outputs_json").merge(item.get("outputsJson")).encode()),
+            item.get("parentResourceId"), jsonValue(stamp), jsonValue(stamp), version
+        ])
+    }
+    return inBatches(rows, (batch: Json[][]) => write(
+        db,
+        "INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, display_name, external_id, fields_json, outputs_json, parent_resource_id, last_synced_at, updated_at, sync_version) VALUES " + values(batch) + " ON CONFLICT (id) DO UPDATE SET display_name = excluded.display_name, external_id = COALESCE(excluded.external_id, resources.external_id), fields_json = excluded.fields_json, outputs_json = excluded.outputs_json, parent_resource_id = excluded.parent_resource_id, last_synced_at = excluded.last_synced_at, updated_at = excluded.updated_at, sync_version = excluded.sync_version, incarnation = CASE WHEN resources.deleted_at IS NULL THEN resources.incarnation ELSE resources.incarnation + 1 END, deleted_at = NULL WHERE resources.organization_id = excluded.organization_id AND resources.account_id = excluded.account_id",
+        flat(batch)
+    ))
+}
+
+func remove(db: SqlDb, orgId: string, ids: string[], stamp: string) string {
+    if ids.length == 0 { return "" }
+    version := nextVersion(db, orgId)
+    var rows: Json[][] = []
+    for id in ids { rows.push([jsonValue(id)]) }
+    return inBatches(rows, (batch: Json[][]) => {
+        args := [jsonValue(orgId), jsonValue(stamp), version]
+        var marks: string[] = []
+        for id in flat(batch) {
+            args.push(id)
+            marks.push("$" + args.length)
+        }
+        return write(db, "UPDATE resources SET deleted_at = $2, updated_at = $2, sync_version = $3 WHERE organization_id = $1 AND deleted_at IS NULL AND id IN (" + join(marks, ", ") + ")", args)
+    })
+}
+
+// Rows under a part of the list that could not be read.
+func hidden(row: Json, byId: Dict<Json>, parts: Json[]) bool {
+    for part in parts {
+        for prefix in part.rows("idPrefixes") { if startsWith(row.text("id"), prefix.asText()) { return true } }
+        var parents: string[] = []
+        for id in part.rows("parentResourceIds") { parents.push(id.asText()) }
+        var at = row
+        for depth := 0; depth < 8 && at.text("parent_resource_id") != ""; depth++ {
+            if includes(parents, at.text("parent_resource_id")) { return true }
+            at = byId.getOr(at.text("parent_resource_id"), Json {})
+        }
+    }
+    return false
+}
+
+func change(row: Json, kind: string, diff: Json[]) Json { return Json { resourceId: row.text("id"), pluginId: row.text("pluginId"), typeId: row.text("resourceTypeId"), name: row.text("displayName"), kind, diff } }
+
+func recordChanges(db: SqlDb, orgId: string, accountId: string, changes: Json[], stamp: string) string {
+    var rows: Json[][] = []
+    for c in changes {
+        rows.push([jsonValue(uuid()), jsonValue(orgId), jsonValue(accountId), c.get("resourceId"), c.get("pluginId"), c.get("typeId"), c.get("name"), c.get("kind"), jsonValue(c.get("diff").encode()), jsonValue(stamp)])
+    }
+    return inBatches(rows, (batch: Json[][]) => write(db, "INSERT INTO resource_changes (id, organization_id, account_id, resource_id, plugin_id, resource_type_id, display_name, change_kind, diff, created_at) VALUES " + values(batch), flat(batch)))
+}
+
+func nothing(problem: string, status: number) SyncResult { return SyncResult { problem, status, resources: [], failed: [], read: [], skipped: [], changes: [] } }
+
+func readAll(client: PluginClient, pluginId: string, accountId: string, typeIds: string[]) Listing[] {
+    var out: Listing[] = []
+    step := includes(oneByOne, pluginId) ? 1 : AT_ONCE
+    listen()
+    for start := 0; start < typeIds.length; start = start + step {
+        var pending: Task<Listing>[] = []
+        for i := start; i < min(typeIds.length, start + step); i++ {
+            typeId := typeIds[i]
+            work := spawn list(client, accountId, typeId)
+            pending.push(work)
+        }
+        for work in pending { out.push(work.result()) }
+    }
+    reading = reading - 1
+    for l in out { if l.unread.length > 0 && !includes(oneByOne, pluginId) { oneByOne.push(pluginId) } }
+    return out
+}
+
+func syncWith(services: ApiServices, orgId: string, accountId: string, plugin: Plugin, client: PluginClient, wanted: string[], mayList: (typeId: string) => bool) SyncResult {
+    db := services.db
+    pluginId := plugin.manifest.text("id")
+    started := now()
+    var typeIds: string[] = []
+    var skipped: string[] = []
+    for t in plugin.resourceTypes {
+        id := t.text("id")
+        if id == "" || (wanted.length > 0 && !includes(wanted, id)) { continue }
+        if mayList(id) { typeIds.push(id) } else { skipped.push(id) }
+    }
+    listings := readAll(client, pluginId, accountId, typeIds)
+
+    var failed: Json[] = []
+    var readTypes: string[] = []
+    var whole: string[] = []
+    var items: Json[] = []
+    places := dict<number>()
+    for l in listings {
+        if !replyOk(l.reply) {
+            message := replyError(l.reply)
+            var incomplete = false
+            for b in l.broken { if b.text("message") == message { incomplete = true } }
+            status := match l.reply { ClientReply.Err(_message, code) => code, _ => 0, }
+            failed.push(Json { typeId: l.typeId, message, status, incomplete })
+            continue
+        }
+        data := replyJson(l.reply)
+        if data.kind() != "array" {
+            failed.push(Json { typeId: l.typeId, message: plugin.manifest.text("displayName") + " did not answer with a list", status: 0, incomplete: true })
+            continue
+        }
+        // It answered, but said on the way that part of a list was wrong.
+        if l.broken.length > 0 { failed.push(Json { typeId: l.typeId, message: l.broken[0].text("message"), status: 0, incomplete: true }) }
+        else { whole.push(l.typeId) }
+        readTypes.push(l.typeId)
+        for raw in data.list() {
+            item := cleaned(pluginId, l.typeId, raw)
+            id := item.text("id")
+            if id == "" { continue }
+            if places.has(id) { items[places.getOr(id, 0)] = item } else {
+                places.put(id, items.length)
+                items.push(item)
+            }
+        }
+    }
+
+    loaded := findRows(db, "SELECT id, plugin_id, resource_type_id, display_name, fields_json, outputs_json, parent_resource_id, deleted_at FROM resources WHERE organization_id = $1 AND account_id = $2", [jsonValue(orgId), jsonValue(accountId)])
+    if loaded.problem != "" { return nothing(loaded.problem, 500) }
+    prior := dict<Json>()
+    for row in loaded.rows { prior.put(row.text("id"), row) }
+
+    var changes: Json[] = []
+    for item in items {
+        old := prior.getOr(item.text("id"), Json {})
+        if old.text("id") == "" || old.get("deleted_at").present() {
+            changes.push(change(item, "created", []))
+            continue
+        }
+        var diff: Json[] = []
+        if old.text("display_name") != item.text("displayName") { diff.push(Json { field: "displayName", "from": old.get("display_name"), to: item.get("displayName") }) }
+        for d in differences(bag(old, "fields_json"), item.get("fieldsJson"), "") { diff.push(d) }
+        for d in differences(bag(old, "outputs_json"), item.get("outputsJson"), "outputs.") { diff.push(d) }
+        if diff.length > 0 { changes.push(change(item, "updated", diff)) }
+    }
+    var gone: string[] = []
+    for l in listings {
+        if !includes(whole, l.typeId) { continue }
+        for row in loaded.rows {
+            if row.text("resource_type_id") != l.typeId || row.get("deleted_at").present() || places.has(row.text("id")) || hidden(row, prior, l.unread) { continue }
+            gone.push(row.text("id"))
+            changes.push(change(Json { id: row.text("id"), pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"), displayName: row.text("display_name") }, "deleted", []))
+        }
+    }
+
+    stamp := isoAt(currentUnixSec(services))
+    var problem = save(db, orgId, accountId, items, prior, stamp)
+    if problem == "" { problem = remove(db, orgId, gone, stamp) }
+    if problem != "" { return nothing("The inventory could not be saved: " + problem, 500) }
+    recordCapacity(db, orgId, accountId, items, currentMillis(services))
+    unrecorded := recordChanges(db, orgId, accountId, changes, stamp)
+    if unrecorded != "" { eprintln("[sync] the changes of account " + accountId + " were not recorded: " + unrecorded) }
+    recordDeploys(services, orgId, accountId, plugin, items)
+    savingsFromSync(services, orgId, accountId, plugin, prior, items, changes)
+
+    var kinds: string[] = []
+    for c in changes { if !includes(kinds, c.text("kind")) { kinds.push(c.text("kind")) } }
+    if wanted.length == 0 {
+        refreshReferences(services, orgId, accountId)
+        unkept := write(
+            db,
+            "INSERT INTO poll_outcomes (organization_id, account_id, plugin_id, ts, duration_ms, resource_count, succeeded_type_count, failed_type_count, skipped_type_count, first_error) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            [
+                jsonValue(orgId), jsonValue(accountId), jsonValue(pluginId), jsonValue(stamp), jsonValue(now() - started), jsonValue(items.length),
+                jsonValue(readTypes.length), jsonValue(typeIds.length - readTypes.length), jsonValue(skipped.length), jsonValue(failed.length > 0 ? failed[0].text("message") : "")
+            ]
+        )
+        if unkept != "" { eprintln("[sync] " + unkept) }
+    }
+    return SyncResult { problem: "", status: 200, resources: items, failed, read: readTypes, skipped, changes: kinds }
+}
+
+// `wanted` names the resource types to read; none means all of them.
+export func syncResources(services: ApiServices, orgId: string, accountId: string, wanted: string[], mayList: (typeId: string) => bool) SyncResult {
+    var result = nothing("The account could not be read", 500)
+    reply := withAccount(services, orgId, accountId, (plugin: Plugin, client: PluginClient) => {
+        result = syncWith(services, orgId, accountId, plugin, client, wanted, mayList)
+        return ClientReply.Void
+    })
+    return match reply {
+        ClientReply.Err(message, status) => nothing(message, status),
+        _ => result,
+    }
+}
+
+export func everyType(_typeId: string) bool { return true }
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { reportUnreadListPart } from "@infrawrench/ship-plugin-base/list_errors"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func only_a_whole_list_removes_anything() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        assertEq(write(db, "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')", []), "")
+        match encrypt("{}", key, buildAad("account", "a", "credentials")) {
+            ok(sealed) => assertEq(write(db, "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'fake', 'Fake', $1, $2)", [jsonValue(sealed.ciphertext), jsonValue(sealed.iv)]), ""),
+            err(e) => assertEq(e.message, ""),
+        }
+        disk := (id: string, size: number, parent: string) => Json { id, displayName: id, fields: Json { size }, resolvedOutputs: Json {}, parentResourceId: parent }
+        var answers = Json { disk: [disk("d1", 1, ""), disk("d2", 1, "box"), disk("d3", 1, "")], box: [disk("box", 1, "")] }
+        var mode = ""
+        plugins := dict<Plugin>()
+        plugins.put("fake", Plugin {
+            manifest: Json { id: "fake", displayName: "Fake" },
+            resourceTypes: [Json { id: "box" }, Json { id: "disk" }],
+            createClient: (_c: Json, _s: HostServices) => PluginClient {
+                listResources: (typeId: string, _a: string) => {
+                    if typeId == "disk" && mode == "error" { return ClientReply.Err("no", 500) }
+                    if typeId == "disk" && mode == "part" { _kept := reportUnreadListPart(Json { parentResourceIds: ["box"] }) }
+                    return ClientReply.Ok(answers.get(typeId))
+                },
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Void,
+                renderDetail: (_r: Json) => ClientReply.Void
+            }
+        })
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => 1767654000 }
+        live := () => {
+            var ids: string[] = []
+            for row in findRows(db, "SELECT id FROM resources WHERE deleted_at IS NULL ORDER BY id", []).rows { ids.push(row.text("id")) }
+            return join(ids, " ")
+        }
+        first := syncResources(services, "o", "a", [], everyType)
+        assertEq(first.problem, "")
+        assertEq(first.resources.length, 4)
+        assertEq(live(), "box d1 d2 d3")
+
+        answers = answers.set("disk", jsonValue([disk("d1", 5, "")]))
+        mode = "error"
+        broke := syncResources(services, "o", "a", [], everyType)
+        assertEq(broke.failed.length, 1)
+        assertEq(live(), "box d1 d2 d3")
+
+        // d2 is in the part that could not be read, and d3 is not.
+        mode = "part"
+        partly := syncResources(services, "o", "a", [], everyType)
+        assertEq(partly.problem, "")
+        assertEq(live(), "box d1 d2")
+        changed := findRow(db, "SELECT diff FROM resource_changes WHERE resource_id = 'd1' AND change_kind = 'updated'", []).row
+        assertEq(jsonColumn(changed, "diff").encode(), "[{\"field\":\"size\",\"from\":1,\"to\":5}]")
+
+        mode = ""
+        full := syncResources(services, "o", "a", ["disk"], everyType)
+        assertEq(join(full.changes, " "), "deleted")
+        assertEq(live(), "box d1")
+
+        // Back again, it is a new life of the same id.
+        answers = answers.set("disk", jsonValue([disk("d1", 5, ""), disk("d3", 1, "")]))
+        _again := syncResources(services, "o", "a", [], everyType)
+        assertEq(findRow(db, "SELECT incarnation FROM resources WHERE id = 'd3'", []).row.num("incarnation"), 1)
+        assertEq(findRow(db, "SELECT COUNT(*) AS n FROM poll_outcomes", []).row.num("n"), 4)
+        assertEq(syncResources(services, "other", "a", [], everyType).status, 404)
+    }
+}

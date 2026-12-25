@@ -1,0 +1,138 @@
+import { indexBy } from "std/json"
+import { includes, slice, filter, groupBy } from "std/collections"
+import { min, max } from "std/math"
+import { substring, startsWith, len } from "std/str"
+import { strings } from "../records"
+import { folderTree, folderProblem } from "./folders"
+
+export func bulk(keys: string[]) Json {
+    var reportIds: string[] = []
+    var folderIds: string[] = []
+    for key in keys {
+        if startsWith(key,"report/") { reportIds.push(substring(key,7,len(key))) }
+        if startsWith(key,"folder/") { folderIds.push(substring(key,7,len(key))) }
+    }
+    return Json { reportIds, folderIds }
+}
+
+func selectedRows(order: string[], reports: Json[], before: Json, event: Json) Json {
+    action := event.text("action")
+    key := event.text("key")
+    if action == "clear" { return Json { keys: [] } }
+    if action == "all" { return Json { keys: order, anchor: before.get("anchor") } }
+    var selected = Json {}
+    for prior in strings(before.rows("keys")) {
+        if includes(order,prior) { selected = selected.set(prior,true) }
+    }
+    var anchor = before.get("anchor")
+    if action == "contents" {
+        var entries: string[] = []
+        var checked = true
+        for report in reports {
+            if report.text("folderId") != key { continue }
+            row := "report/" + report.text("id")
+            if !selected.flag(row) { checked = false }
+            entries.push(row)
+        }
+        for id in entries { selected = checked ? selected.dropKey(id) : selected.set(id,true) }
+    }
+    if action == "toggle" && includes(order,key) {
+        if event.flag("range") && includes(order,anchor.asText()) {
+            // A shift toggle extends the current anchor's checked or unchecked state.
+            var a = 0
+            var b = 0
+            for i, row := range order {
+                if row == anchor.asText() { a = i }
+                if row == key { b = i }
+            }
+            on := selected.flag(anchor.asText())
+            for row in slice(order,min(a,b),max(a,b)+1) {
+                selected = on ? selected.set(row,true) : selected.dropKey(row)
+            }
+        } else {
+            selected = selected.flag(key) ? selected.dropKey(key) : selected.set(key,true)
+            anchor = event.get("key")
+        }
+    }
+    return Json { keys: selected.keys(), anchor }
+}
+
+func placement(report: Json) string {
+    items := report.rows("placements")
+    if items.length > 1 { return "On " + items.length + " dashboards" }
+    if items.length == 0 { return "On no dashboard" }
+    return "On " + items[0].text("dashboardName")
+}
+
+func groups(reports: Json[]) Json {
+    var result = Json {}
+    for group in groupBy(reports,(report: Json) => report.text("folderId")) {
+        result = result.set(group[0].text("folderId"),group)
+    }
+    return result
+}
+
+func inRoot(row: Json, paths: Json) bool {
+    return row.text("folderId") == "" || !paths.get(row.text("folderId")).exists()
+}
+
+export func libraryList(input: Json) Json {
+    data := input.get("data")
+    folders := data.rows("folders")
+    reports := data.rows("reports")
+    tree := folderTree(folders)
+    var paths = Json {}
+    for item in tree { paths = paths.set(item.get("node").text("id"),item.text("path")) }
+    grouped := groups(reports)
+    var order: string[] = []
+    for row in reports {
+        if inRoot(row,paths) { order.push("report/" + row.text("id")) }
+    }
+    for item in tree {
+        id := item.get("node").text("id")
+        order.push("folder/" + id)
+        for row in grouped.rows(id) { order.push("report/" + row.text("id")) }
+    }
+    var selection = input.get("selection")
+    if !selection.present() { selection = Json { keys: [] } }
+    if input.get("events").present() {
+        for event in input.rows("events") { selection = selectedRows(order,reports,selection,event) }
+    } else {
+        selection = selectedRows(order,reports,selection,input.get("event"))
+    }
+    keys := strings(selection.rows("keys"))
+    var names: string[] = []
+    var items: Json[] = []
+    var root: Json[] = []
+    for report in reports {
+        key := "report/" + report.text("id")
+        checked := includes(keys,key)
+        if checked { names.push(report.text("name")) }
+        folder := report.text("folderId")
+        var item = report.merge(Json { key, checked, placement: placement(report) })
+        item = folder == "" ? item.set("path","") : item.set("path",paths.get(folder))
+        items.push(item)
+        if inRoot(report,paths) { root.push(item) }
+    }
+    byParent := groups(items)
+    var sections: Json[] = []
+    for i, entry := range tree {
+        folder := entry.get("node")
+        name := folder.text("name")
+        id := folder.text("id")
+        key := "folder/" + id
+        checked := includes(keys,key)
+        if checked { names.push(name) }
+        rows := byParent.rows(id)
+        all := rows.length > 0 && filter(rows,(row: Json) => !row.flag("checked")).length == 0
+        count := rows.length == 0 ? "empty" : "" + rows.length + (rows.length == 1 ? " report" : " reports")
+        sections.push(Json {
+            folder, id, name, depth: entry.num("depth"), index: i+3, key, checked,
+            create: folderProblem(folders,"",id) == "", count, all, rows
+        })
+    }
+    return Json {
+        report: indexBy(items,"id").get(input.text("id")), rows: root, sections, count: keys.length,
+        selection, all: keys.length == order.length, empty: reports.length == 0 && folders.length == 0, names
+    }.merge(bulk(keys))
+}

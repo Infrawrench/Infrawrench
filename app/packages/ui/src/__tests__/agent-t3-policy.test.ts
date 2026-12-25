@@ -202,6 +202,16 @@ describe("policy helpers", () => {
     ).toEqual({ schemaVersion: 1, organization: "X" });
   });
 
+  it("keeps an empty provider allowlist invalid across form and JSON edits", () => {
+    const policy = compactT3CodePolicy({
+      schemaVersion: 1,
+      organization: "X",
+      limits: { providers: { allowedDrivers: [] } },
+    });
+    expect(codes(policy)).toContain("empty-list");
+    expect(codes(JSON.parse(serializeT3CodePolicy(policy)))).toContain("empty-list");
+  });
+
   it("reads stored policies leniently", () => {
     expect(t3CodePolicyOrNull(null)).toBeNull();
     expect(t3CodePolicyOrNull("")).toBeNull();

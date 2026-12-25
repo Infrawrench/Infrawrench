@@ -1,0 +1,380 @@
+import { jsonValue } from "std/json"
+import { split, toUpper } from "std/str"
+import { round } from "std/math"
+import { dict } from "std/collections"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { xataGet, xataListOf, orgPath, projectPath } from "./api"
+
+func hoursPerMonth() number {
+    return 730
+}
+
+export func apiKeyScopes() string[] {
+    return [
+        "org:read",
+        "org:write",
+        "org:delete",
+        "role:read",
+        "role:write",
+        "keys:read",
+        "keys:write",
+        "project:read",
+        "project:write",
+        "branch:read",
+        "branch:write",
+        "metrics:read",
+        "logs:read",
+        "credentials:read",
+        "credentials:write"
+    ]
+}
+
+func fetchOrgs(ctx: Json, http: HttpHostServices) Json {
+    res := xataGet(ctx, http, "/organizations", Json {})
+    if !res.flag("ok") { return res }
+    return xataListOf(res.get("body"), "/organizations", "organizations")
+}
+
+func fetchProjects(ctx: Json, http: HttpHostServices, org: string) Json {
+    op := orgPath(org)
+    if !op.flag("ok") { return op }
+    path := op.text("path") + "/projects"
+    res := xataGet(ctx, http, path, Json {})
+    if !res.flag("ok") { return res }
+    return xataListOf(res.get("body"), path, "projects")
+}
+
+func fetchBranchSummaries(ctx: Json, http: HttpHostServices, org: string, project: string) Json {
+    pp := projectPath(org, project)
+    if !pp.flag("ok") { return pp }
+    path := pp.text("path") + "/branches"
+    res := xataGet(ctx, http, path, Json {})
+    if !res.flag("ok") { return res }
+    return xataListOf(res.get("body"), path, "branches")
+}
+
+func orgPickerFields(ctx: Json, http: HttpHostServices, parent: string[]) Json {
+    if parent.length > 0 { return Json { ok: true, fields: [] } }
+    orgsRes := fetchOrgs(ctx, http)
+    if !orgsRes.flag("ok") { return orgsRes }
+    var options: Json[] = []
+    for o in orgsRes.rows("items") {
+        options.push(Json { id: o.text("id"), label: o.text("name"), description: o.text("id") })
+    }
+    var field = Json {
+        key: "organizationId",
+        label: "Organization",
+        kind: "select",
+        required: true,
+        options
+    }
+    if options.length > 0 {
+        field = field.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return Json { ok: true, fields: [field] }
+}
+
+export func getXataCreateConfig(ctx: Json, http: HttpHostServices, typeId: string, parentResourceId: string) Json {
+    parent := parentResourceId != "" ? split(externalIdOf(parentResourceId), "/") : []
+    if typeId == "xata-project" {
+        opRes := orgPickerFields(ctx, http, parent)
+        if !opRes.flag("ok") { return opRes }
+        var fields: Json[] = []
+        for f in opRes.rows("fields") { fields.push(f) }
+        fields.push(Json { key: "name", label: "Project Name", kind: "text", required: true })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "xata-branch" {
+        orgsRes := fetchOrgs(ctx, http)
+        if !orgsRes.flag("ok") { return orgsRes }
+        orgs := orgsRes.rows("items")
+        org := parent.length > 0 ? parent[0] : (orgs.length > 0 ? orgs[0].text("id") : "")
+        var projectFields: Json[] = []
+        var branchOptions: Json[] = []
+        if parent.length >= 2 {
+            brRes := fetchBranchSummaries(ctx, http, parent[0], parent[1])
+            if !brRes.flag("ok") { return brRes }
+            for b in brRes.rows("items") {
+                branchOptions.push(Json { id: b.text("id"), label: b.text("name"), description: b.text("region") })
+            }
+        } else {
+            var projectOptions: Json[] = []
+            for o in orgs {
+                oid := o.text("id")
+                projsRes := fetchProjects(ctx, http, oid)
+                if !projsRes.flag("ok") { return projsRes }
+                for p in projsRes.rows("items") {
+                    pid := p.text("id")
+                    projectOptions.push(Json { id: oid + "/" + pid, label: o.text("name") + " / " + p.text("name") })
+                    brRes := fetchBranchSummaries(ctx, http, oid, pid)
+                    if !brRes.flag("ok") { return brRes }
+                    for b in brRes.rows("items") {
+                        branchOptions.push(Json {
+                            id: b.text("id"),
+                            label: p.text("name") + " / " + b.text("name"),
+                            description: b.text("region")
+                        })
+                    }
+                }
+            }
+            var pf = Json {
+                key: "projectRef",
+                label: "Project",
+                kind: "select",
+                required: true,
+                options: projectOptions
+            }
+            if projectOptions.length > 0 {
+                pf = pf.set("defaultValue", jsonValue(projectOptions[0].text("id")))
+            }
+            projectFields.push(pf)
+        }
+
+        var regionOptions: Json[] = []
+        var rawRegions: Json[] = []
+        if org != "" {
+            op := orgPath(org)
+            if !op.flag("ok") { return op }
+            regRes := xataGet(ctx, http, op.text("path") + "/regions", Json {})
+            if !regRes.flag("ok") { return regRes }
+            rawRegions = regRes.get("body").rows("regions")
+            for r in rawRegions {
+                loc := toUpper(r.text("provider")) + (r.flag("backupsEnabled") ? "" : " (no backups)") + (r.flag("publicAccess") ? "" : " (private)")
+                regionOptions.push(Json {
+                    id: r.text("id"),
+                    label: r.text("id"),
+                    location: loc
+                })
+            }
+        }
+
+        firstRegion := regionOptions.length > 0 ? regionOptions[0].text("id") : ""
+        var sizes: Json[] = []
+        var images: Json[] = []
+        if org != "" && firstRegion != "" {
+            op := orgPath(org)
+            if op.flag("ok") {
+                baseOrgPath := op.text("path")
+                byName := dict<Json>()
+                var sizeOrder: string[] = []
+                for r in rawRegions {
+                    regId := r.text("id")
+                    tRes := xataGet(ctx, http, baseOrgPath + "/instanceTypes", Json { region: regId })
+                    if tRes.flag("ok") {
+                        for t in tRes.get("body").rows("instanceTypes") {
+                            tName := t.text("name")
+                            if byName.has(tName) {
+                                existing := byName.getOr(tName, Json {})
+                                var avail: string[] = []
+                                for a in existing.rows("availableFor") { avail.push(a.asText()) }
+                                avail.push(regId)
+                                byName.put(tName, existing.set("availableFor", jsonValue(avail)))
+                            } else {
+                                sizeOrder.push(tName)
+                                byName.put(tName, Json {
+                                    id: tName,
+                                    label: tName,
+                                    vcpus: t.num("vcpus"),
+                                    memoryMb: t.num("ram") * 1024,
+                                    priceMonthly: round(t.num("hourlyRate") * hoursPerMonth() * 100) / 100,
+                                    availableFor: [regId]
+                                })
+                            }
+                        }
+                    }
+                }
+                for name in sizeOrder {
+                    sizes.push(byName.getOr(name, Json {}))
+                }
+                imgRes := xataGet(ctx, http, baseOrgPath + "/images", Json {})
+                if imgRes.flag("ok") {
+                    for img in imgRes.get("body").rows("images") {
+                        images.push(Json {
+                            id: img.text("name"),
+                            label: "Postgres " + img.text("fullVersion") + " (" + img.text("name") + ")"
+                        })
+                    }
+                }
+            }
+        }
+
+        custom := Json { fieldKey: "mode", fieldValue: "custom" }
+        var fields: Json[] = []
+        for pf in projectFields { fields.push(pf) }
+        fields.push(Json { key: "name", label: "Branch Name", kind: "text", required: true })
+        fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+        fields.push(Json {
+            key: "mode",
+            label: "Start From",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "custom", label: "A new, empty database" },
+                Json { id: "inherit", label: "A copy of another branch (copy-on-write)" },
+                Json { id: "restore", label: "The latest backup of another branch" }
+            ],
+            defaultValue: branchOptions.length > 0 ? "inherit" : "custom"
+        })
+        var parentField = Json {
+            key: "parentId",
+            label: "Source Branch",
+            kind: "select",
+            required: false,
+            options: branchOptions,
+            showWhen: Json { fieldKey: "mode", fieldValues: ["inherit", "restore"] }
+        }
+        if branchOptions.length > 0 {
+            parentField = parentField.set("defaultValue", jsonValue(branchOptions[0].text("id")))
+        }
+        fields.push(parentField)
+
+        var regField = Json {
+            key: "region",
+            label: "Region",
+            kind: "region-picker",
+            required: false,
+            regions: regionOptions,
+            showWhen: custom
+        }
+        if firstRegion != "" {
+            regField = regField.set("defaultValue", jsonValue(firstRegion))
+        }
+        fields.push(regField)
+
+        var sizeField = Json {
+            key: "instanceType",
+            label: "Instance Type",
+            kind: "size-picker",
+            required: false,
+            sizes,
+            filterByFieldKey: "region",
+            showWhen: custom
+        }
+        if sizes.length > 0 {
+            sizeField = sizeField.set("defaultValue", jsonValue(sizes[0].text("id")))
+        }
+        fields.push(sizeField)
+
+        var imgField = Json {
+            key: "image",
+            label: "Postgres Version",
+            kind: "select",
+            required: false,
+            options: images,
+            showWhen: custom
+        }
+        if images.length > 0 {
+            imgField = imgField.set("defaultValue", jsonValue(images[0].text("id")))
+        }
+        fields.push(imgField)
+
+        fields.push(Json {
+            key: "replicas",
+            label: "Replicas",
+            kind: "number",
+            required: false,
+            minValue: 0,
+            maxValue: 4,
+            defaultValue: "0",
+            showWhen: custom
+        })
+        fields.push(Json {
+            key: "storageGb",
+            label: "Storage (GiB)",
+            kind: "number",
+            required: false,
+            minValue: 1,
+            maxValue: 250,
+            showWhen: custom
+        })
+        fields.push(Json {
+            key: "scaleToZero",
+            label: "Scale to Zero",
+            kind: "select",
+            required: false,
+            options: [
+                Json { id: "", label: "Project default" },
+                Json { id: "true", label: "Hibernate when idle" },
+                Json { id: "false", label: "Always on" }
+            ],
+            defaultValue: ""
+        })
+        fields.push(Json {
+            key: "inactivityMinutes",
+            label: "Idle Minutes Before Hibernating",
+            kind: "number",
+            required: false,
+            defaultValue: "30",
+            showWhen: Json { fieldKey: "scaleToZero", fieldValue: "true" }
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "xata-api-key" {
+        var org = parent.length > 0 ? parent[0] : ""
+        if org == "" {
+            orgsRes := fetchOrgs(ctx, http)
+            if !orgsRes.flag("ok") { return orgsRes }
+            orgs := orgsRes.rows("items")
+            if orgs.length > 0 { org = orgs[0].text("id") }
+        }
+        var projects: Json[] = []
+        if org != "" {
+            pRes := fetchProjects(ctx, http, org)
+            if !pRes.flag("ok") { return pRes }
+            projects = pRes.rows("items")
+        }
+        opRes := orgPickerFields(ctx, http, parent)
+        if !opRes.flag("ok") { return opRes }
+        var scopePolicies: Json[] = []
+        for s in apiKeyScopes() {
+            sp := split(s, ":")
+            scopePolicies.push(Json { id: s, label: s, category: sp.length > 0 ? sp[0] : "" })
+        }
+        var projPolicies: Json[] = []
+        for p in projects {
+            projPolicies.push(Json { id: p.text("id"), label: p.text("name") })
+        }
+        var fields: Json[] = []
+        for f in opRes.rows("fields") { fields.push(f) }
+        fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+        fields.push(Json {
+            key: "scopes",
+            label: "Scopes",
+            kind: "policy-picker",
+            required: false,
+            description: "Leave empty for no restriction.",
+            policies: scopePolicies
+        })
+        fields.push(Json {
+            key: "projects",
+            label: "Limit to Projects",
+            kind: "policy-picker",
+            required: false,
+            description: "Leave empty for every project.",
+            policies: projPolicies
+        })
+        fields.push(Json { key: "expiresAt", label: "Expires At", kind: "datetime", required: false })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "xata-invitation" {
+        opRes := orgPickerFields(ctx, http, parent)
+        if !opRes.flag("ok") { return opRes }
+        var fields: Json[] = []
+        for f in opRes.rows("fields") { fields.push(f) }
+        fields.push(Json { key: "email", label: "Email", kind: "text", required: true })
+        fields.push(Json {
+            key: "role",
+            label: "Role",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "editor", label: "Editor" },
+                Json { id: "admin", label: "Admin" }
+            ],
+            defaultValue: "editor"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+    return Json { ok: false, error: "Xata plugin: no create form for \"" + typeId + "\"." }
+}

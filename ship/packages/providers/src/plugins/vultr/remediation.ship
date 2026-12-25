@@ -1,0 +1,99 @@
+import { trim } from "std/str"
+import { remediationDateStamp, shellQuote } from "@infrawrench/ship-plugin-base"
+
+func cmd(command: string, description: string, destructive: bool) Json {
+    return Json { tool: "vultr-cli", command, description, destructive }
+}
+
+export func vultrRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind != "orphan" && kind != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    id := trim(resource.text("externalId"))
+    if id == "" { return [] }
+    q := shellQuote(id)
+    rtId := resource.text("resourceTypeId")
+
+    if kind == "sleep-schedule" {
+        if rtId == "instance" {
+            return [
+                cmd(
+                    "vultr-cli instance stop " + q,
+                    "Stop the instance (Vultr keeps billing a stopped instance; only deleting it stops charges).",
+                    false
+                ),
+                cmd("vultr-cli instance start " + q, "Start the instance again.", false)
+            ]
+        }
+        if rtId == "bare-metal" {
+            return [
+                cmd(
+                    "vultr-cli bare-metal halt " + q,
+                    "Halt the server (Vultr keeps billing a halted bare metal server; only deleting it stops charges).",
+                    false
+                ),
+                cmd("vultr-cli bare-metal start " + q, "Start the server again.", false)
+            ]
+        }
+        return []
+    }
+
+    if rtId == "instance" {
+        desc := "infrawrench-" + id + "-" + remediationDateStamp()
+        return [
+            cmd(
+                "vultr-cli snapshot create --id " + q + " --description " + shellQuote(desc),
+                "Snapshot the instance first so it can be redeployed later; snapshots bill per GB.",
+                false
+            ),
+            cmd(
+                "vultr-cli instance delete " + q,
+                "Delete the stopped instance and its disk; billing stops.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "block-storage" {
+        return [
+            cmd(
+                "vultr-cli block-storage delete " + q,
+                "Delete the detached volume and all of its data; Vultr block storage has no snapshots, so copy anything you need first.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "load-balancer" {
+        return [
+            cmd(
+                "vultr-cli load-balancer delete " + q,
+                "Delete the load balancer with no backends; its IP addresses are released.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "firewall-group" {
+        return [
+            cmd(
+                "vultr-cli firewall group delete " + q,
+                "Delete the unused firewall group and its rules.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "reserved-ip" {
+        return [
+            cmd(
+                "vultr-cli reserved-ip delete " + q,
+                "Release the unattached reserved IP; the address cannot be got back.",
+                true
+            )
+        ]
+    }
+
+    return []
+}

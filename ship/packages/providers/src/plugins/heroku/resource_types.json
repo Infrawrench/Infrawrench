@@ -1,0 +1,1329 @@
+[
+  {
+    "id": "team",
+    "description": "A Heroku team (or enterprise team) the API key belongs to",
+    "supportsUpdate": true,
+    "iconKey": "team",
+    "displayName": "Team",
+    "pluralDisplayName": "Teams",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "role",
+        "label": "Your Role",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "default",
+        "label": "Default Team",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "enterpriseAccount",
+        "label": "Enterprise Account",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "app",
+    "description": "A Heroku app: code, config, dynos and add-ons deployed together",
+    "dependsOn": [
+      {
+        "fieldKey": "teamId",
+        "targetTypeId": "team",
+        "label": "owned by"
+      },
+      {
+        "fieldKey": "spaceId",
+        "targetTypeId": "space",
+        "label": "in space"
+      }
+    ],
+    "dnsServiceHosts": [
+      {
+        "id": "herokuapp",
+        "label": "Heroku app hostname",
+        "hostPattern": "([a-z][a-z0-9-]*?)(?:-[0-9a-f]{12})?\\.herokuapp\\.com",
+        "reason": "A deleted app's name is free for anyone to take, and a CNAME still pointing at its herokuapp.com hostname would then serve their app."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "app",
+    "secretExportTemplates": [
+      {
+        "id": "app-url",
+        "displayName": "App URL",
+        "description": "The app's web URL",
+        "entries": [
+          {
+            "envKey": "APP_URL",
+            "outputKey": "webUrl"
+          }
+        ]
+      }
+    ],
+    "displayName": "App",
+    "pluralDisplayName": "Apps",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Also the <name>.herokuapp.com hostname, renamed with it."
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "stack",
+        "label": "Stack",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "buildStack",
+        "label": "Next Build Stack",
+        "kind": "string",
+        "required": false,
+        "description": "Stack the next build uses (heroku-24, heroku-22, …)."
+      },
+      {
+        "key": "generation",
+        "label": "Generation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maintenance",
+        "label": "Maintenance Mode",
+        "kind": "boolean",
+        "required": false,
+        "description": "Serve a maintenance page instead of the app."
+      },
+      {
+        "key": "acm",
+        "label": "Automated Certificates",
+        "kind": "boolean",
+        "required": false,
+        "description": "Let Heroku issue and renew TLS certificates for custom domains."
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "space",
+        "label": "Private Space",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "spaceId",
+        "label": "Space ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "internalRouting",
+        "label": "Internal Routing",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "webUrl",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "gitUrl",
+        "label": "Git URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "buildpack",
+        "label": "Buildpack",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "slugSizeMb",
+        "label": "Slug Size (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "constant": 1000
+          },
+          "unit": "MB",
+          "label": "Slug Size"
+        }
+      },
+      {
+        "key": "repoSizeMb",
+        "label": "Repo Size (MB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "releasedAt",
+        "label": "Last Release",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "appName",
+        "label": "App Name",
+        "sensitive": false
+      },
+      {
+        "key": "appId",
+        "label": "App ID",
+        "sensitive": false
+      },
+      {
+        "key": "webUrl",
+        "label": "URL",
+        "sensitive": false
+      },
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "formation",
+    "description": "A process type in an app's formation (web, worker, …) with its dyno size and count",
+    "parentTypeId": "app",
+    "equivalence": "container-app",
+    "dependsOn": [
+      {
+        "fieldKey": "appId",
+        "targetTypeId": "app",
+        "label": "in app"
+      }
+    ],
+    "supportsUpdate": true,
+    "iconKey": "server",
+    "lifecycle": {
+      "startActionId": "start",
+      "stopActionId": "stop",
+      "statusFieldKey": "running",
+      "runningValues": ["true"],
+      "stoppedValues": ["false"]
+    },
+    "displayName": "Process Type",
+    "pluralDisplayName": "Process Types",
+    "fields": [
+      {
+        "key": "type",
+        "label": "Process Type",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "quantity",
+        "label": "Dynos",
+        "kind": "number",
+        "required": true,
+        "sizing": "node-count",
+        "description": "How many dynos to run. 0 stops the process type."
+      },
+      {
+        "key": "size",
+        "label": "Dyno Size",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "sizing": "instance-type",
+        "description": "Eco, Basic, Standard-1X, Standard-2X, Performance-M, Performance-L, …"
+      },
+      {
+        "key": "command",
+        "label": "Command",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "running",
+        "label": "Running",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appId",
+        "label": "App",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appName",
+        "label": "App Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dyno",
+    "description": "A running Heroku dyno",
+    "parentTypeId": "app",
+    "dependsOn": [
+      {
+        "fieldKey": "appId",
+        "targetTypeId": "app",
+        "label": "in app"
+      }
+    ],
+    "iconKey": "server",
+    "displayName": "Dyno",
+    "pluralDisplayName": "Dynos",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["crashed", "down", "idle", "starting", "up"]
+      },
+      {
+        "key": "type",
+        "label": "Process Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "size",
+        "label": "Size",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "command",
+        "label": "Command",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "releaseVersion",
+        "label": "Release",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "appId",
+        "label": "App",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "appName",
+        "label": "App Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "release",
+    "description": "A Heroku release: a build plus config at a version",
+    "parentTypeId": "app",
+    "dependsOn": [
+      {
+        "fieldKey": "appId",
+        "targetTypeId": "app",
+        "label": "in app"
+      }
+    ],
+    "iconKey": "deployment",
+    "displayName": "Release",
+    "pluralDisplayName": "Releases",
+    "fields": [
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "number",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["failed", "pending", "succeeded", "expired"]
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "current",
+        "label": "Current",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "eligibleForRollback",
+        "label": "Can Roll Back",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "user",
+        "label": "By",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "addonPlans",
+        "label": "Add-on Plans",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "appId",
+        "label": "App",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "appName",
+        "label": "App Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "releaseId",
+        "label": "Release ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "config-var",
+    "description": "An app config var, exposed to its dynos as an environment variable",
+    "parentTypeId": "app",
+    "dependsOn": [
+      {
+        "fieldKey": "appId",
+        "targetTypeId": "app",
+        "label": "in app"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "secret",
+    "displayName": "Config Var",
+    "pluralDisplayName": "Config Vars",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "New value. Leave blank to keep the current one. Saving restarts the app's dynos."
+      },
+      {
+        "key": "fromAddon",
+        "label": "Set by Add-on",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appId",
+        "label": "App",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appName",
+        "label": "App Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "Key",
+        "sensitive": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "add-on",
+    "description": "A Heroku add-on (Postgres, Key-Value Store, Kafka, partner services) attached to an app",
+    "dependsOn": [
+      {
+        "fieldKey": "appId",
+        "targetTypeId": "app",
+        "label": "attached to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "database",
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "appId",
+          "when": "empty"
+        }
+      ],
+      "reason": "Not attached to any app, but still billed every month."
+    },
+    "displayName": "Add-on",
+    "pluralDisplayName": "Add-ons",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "service",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["provisioning", "provisioned", "deprovisioned"],
+        "editable": false
+      },
+      {
+        "key": "priceMonthly",
+        "label": "Price (USD / month)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "contract",
+        "label": "Contract Pricing",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billedTo",
+        "label": "Billed To",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "configVars",
+        "label": "Config Vars",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appId",
+        "label": "App",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appName",
+        "label": "App Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "webUrl",
+        "label": "Dashboard",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "addonId",
+        "label": "Add-on ID",
+        "sensitive": false
+      },
+      {
+        "key": "configVarNames",
+        "label": "Config Var Names",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "domain",
+    "description": "A hostname routed to a Heroku app",
+    "parentTypeId": "app",
+    "dependsOn": [
+      {
+        "fieldKey": "appId",
+        "targetTypeId": "app",
+        "label": "in app"
+      },
+      {
+        "fieldKey": "sniEndpointId",
+        "targetTypeId": "sni-endpoint",
+        "matchTemplate": "{appId}/{sniEndpointId}",
+        "label": "served by"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "globe",
+    "displayName": "Domain",
+    "pluralDisplayName": "Domains",
+    "fields": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["heroku", "custom"],
+        "editable": false
+      },
+      {
+        "key": "cname",
+        "label": "DNS Target",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "description": "Point a CNAME (or ALIAS for an apex) for the hostname at this."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "acmStatus",
+        "label": "Certificate",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "acmStatusReason",
+        "label": "Certificate Detail",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sniEndpointId",
+        "label": "SNI Endpoint",
+        "kind": "string",
+        "required": false,
+        "description": "Uploaded certificate serving this hostname. Blank uses Automated Certificate Management."
+      },
+      {
+        "key": "appId",
+        "label": "App",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appName",
+        "label": "App Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "cname",
+        "label": "DNS Target",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "sni-endpoint",
+    "description": "An uploaded TLS certificate (SNI endpoint) on a Heroku app",
+    "parentTypeId": "app",
+    "dependsOn": [
+      {
+        "fieldKey": "appId",
+        "targetTypeId": "app",
+        "label": "in app"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate expires"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "lock",
+    "displayName": "SSL Certificate",
+    "pluralDisplayName": "SSL Certificates",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "subject",
+        "label": "Subject",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "issuer",
+        "label": "Issuer",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certDomains",
+        "label": "Covers",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "domains",
+        "label": "Serving Domains",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "startsAt",
+        "label": "Valid From",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "selfSigned",
+        "label": "Self-Signed",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certificateChain",
+        "label": "Certificate Chain",
+        "kind": "password",
+        "required": false,
+        "description": "PEM chain to replace the certificate with (with the private key below)."
+      },
+      {
+        "key": "privateKey",
+        "label": "Private Key",
+        "kind": "password",
+        "required": false,
+        "description": "PEM private key for the new chain."
+      },
+      {
+        "key": "appId",
+        "label": "App",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appName",
+        "label": "App Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "log-drain",
+    "apiDocsUrl": "https://devcenter.heroku.com/articles/platform-api-reference#log-drain-create",
+    "description": "A syslog or HTTPS endpoint receiving an app's logs",
+    "parentTypeId": "app",
+    "dependsOn": [
+      {
+        "fieldKey": "appId",
+        "targetTypeId": "app",
+        "label": "in app"
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "log",
+    "displayName": "Log Drain",
+    "pluralDisplayName": "Log Drains",
+    "fields": [
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "token",
+        "label": "Drain Token",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "addon",
+        "label": "Provided by Add-on",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "appId",
+        "label": "App",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "appName",
+        "label": "App Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pipeline",
+    "description": "A Heroku pipeline promoting releases from review to staging to production",
+    "dependsOn": [
+      {
+        "fieldKey": "ownerId",
+        "targetTypeId": "team",
+        "label": "owned by"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "workflow",
+    "displayName": "Pipeline",
+    "pluralDisplayName": "Pipelines",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "ownerType",
+        "label": "Owner Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "ownerId",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "appCount",
+        "label": "Apps",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "reviewApps",
+        "label": "Automatic Review Apps",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "generation",
+        "label": "Generation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "pipelineId",
+        "label": "Pipeline ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "pipeline-coupling",
+    "description": "An app's place (stage) in a Heroku pipeline",
+    "parentTypeId": "pipeline",
+    "dependsOn": [
+      {
+        "fieldKey": "appId",
+        "targetTypeId": "app",
+        "label": "app"
+      },
+      {
+        "fieldKey": "pipelineId",
+        "targetTypeId": "pipeline",
+        "label": "in pipeline"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "link",
+    "displayName": "Pipeline App",
+    "pluralDisplayName": "Pipeline Apps",
+    "fields": [
+      {
+        "key": "appName",
+        "label": "App",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "stage",
+        "label": "Stage",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["review", "development", "staging", "production"]
+      },
+      {
+        "key": "appId",
+        "label": "App ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pipelineId",
+        "label": "Pipeline",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pipelineName",
+        "label": "Pipeline Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Added",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "review-app",
+    "description": "A temporary app built for a pull request in a Heroku pipeline",
+    "parentTypeId": "pipeline",
+    "dependsOn": [
+      {
+        "fieldKey": "appId",
+        "targetTypeId": "app",
+        "label": "app"
+      },
+      {
+        "fieldKey": "pipelineId",
+        "targetTypeId": "pipeline",
+        "label": "in pipeline"
+      }
+    ],
+    "iconKey": "branch",
+    "displayName": "Review App",
+    "pluralDisplayName": "Review Apps",
+    "fields": [
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "prNumber",
+        "label": "Pull Request",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["pending", "creating", "created", "deleting", "deleted", "errored"]
+      },
+      {
+        "key": "error",
+        "label": "Error",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "appId",
+        "label": "App",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "pipelineId",
+        "label": "Pipeline",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "space",
+    "description": "A Heroku Private Space: an isolated network for a team's apps",
+    "dependsOn": [
+      {
+        "fieldKey": "teamId",
+        "targetTypeId": "team",
+        "label": "owned by"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "network",
+    "displayName": "Private Space",
+    "pluralDisplayName": "Private Spaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "team",
+        "label": "Team",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "teamId",
+        "label": "Team ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "shield",
+        "label": "Shield",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["allocating", "allocated", "deleting"],
+        "editable": false
+      },
+      {
+        "key": "cidr",
+        "label": "CIDR",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "dataCidr",
+        "label": "Data CIDR",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "generation",
+        "label": "Generation",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "spaceId",
+        "label": "Space ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

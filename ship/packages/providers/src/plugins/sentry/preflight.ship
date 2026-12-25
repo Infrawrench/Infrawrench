@@ -1,0 +1,172 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { startsWith, join } from "std/str"
+import { includes, sorted, compareText } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { sentryGet } from "./api"
+
+func scopesHelp() Json {
+    return Json {
+        label: "Sentry token scopes",
+        url: "https://docs.sentry.io/api/permissions/"
+    }
+}
+
+func makeScope(id: string) Json {
+    return Json { id, label: id }
+}
+
+func sentryProbes() Json[] {
+    return [
+        Json {
+            id: "costs",
+            requiredPermissions: [makeScope("org:read")]
+        },
+        Json {
+            id: "projects",
+            requiredPermissions: [makeScope("org:read"), makeScope("project:read"), makeScope("project:write")]
+        },
+        Json {
+            id: "teams",
+            requiredPermissions: [makeScope("team:read"), makeScope("team:write")]
+        },
+        Json {
+            id: "issues",
+            requiredPermissions: [makeScope("event:read"), makeScope("event:write")]
+        },
+        Json {
+            id: "releases",
+            requiredPermissions: [makeScope("project:releases")]
+        },
+        Json {
+            id: "alerts",
+            requiredPermissions: [makeScope("alerts:read"), makeScope("alerts:write")]
+        },
+        Json {
+            id: "crons",
+            requiredPermissions: [makeScope("alerts:read"), makeScope("alerts:write"), makeScope("project:write")]
+        }
+    ]
+}
+
+export func tokenKind(token: string) string {
+    if startsWith(token, "sntryi_") { return "Internal integration token" }
+    if startsWith(token, "sntryu_") { return "Personal token" }
+    if startsWith(token, "sntrya_") { return "User app token" }
+    if startsWith(token, "sntrys_") { return "Organization token" }
+    return ""
+}
+
+func runProbe(ctx: Json, httpService: HttpHostServices, slug: string, probeId: string) Json {
+    if probeId == "costs" {
+        return sentryGet(ctx, httpService, "/organizations/" + slug + "/stats_v2/", Json {
+            field: "sum(quantity)",
+            groupBy: ["category"],
+            statsPeriod: "1d",
+            interval: "1d"
+        })
+    }
+    if probeId == "projects" {
+        return sentryGet(ctx, httpService, "/organizations/" + slug + "/projects/", Json { per_page: 1 })
+    }
+    if probeId == "teams" {
+        return sentryGet(ctx, httpService, "/organizations/" + slug + "/teams/", Json { per_page: 1 })
+    }
+    if probeId == "issues" {
+        return sentryGet(ctx, httpService, "/organizations/" + slug + "/issues/", Json {
+            query: "is:unresolved",
+            limit: 1,
+            statsPeriod: "24h"
+        })
+    }
+    if probeId == "releases" {
+        return sentryGet(ctx, httpService, "/organizations/" + slug + "/releases/", Json { per_page: 1 })
+    }
+    if probeId == "alerts" {
+        return sentryGet(ctx, httpService, "/organizations/" + slug + "/workflows/", Json { per_page: 1 })
+    }
+    return sentryGet(ctx, httpService, "/organizations/" + slug + "/monitors/", Json { per_page: 1 })
+}
+
+export func verifySentryCredentials(ctx: Json, httpService: HttpHostServices, org: string) Json {
+    slug := pathEncode(org)
+    probes := sentryProbes()
+    detailRes := sentryGet(ctx, httpService, "/organizations/" + slug + "/", Json {})
+    if !detailRes.flag("ok") {
+        st := detailRes.num("status")
+        var msg = ""
+        if st == 401 {
+            msg = "Sentry rejected the token. Check it, and that it has not been revoked."
+        } else if st == 403 || st == 404 {
+            msg = "The token cannot read the organization \"" + org + "\". Check the organization and region, and that the token has the org:read scope."
+        } else {
+            msg = "Could not reach Sentry (" + ctx.get("instance").text("label") + "): " + detailRes.text("error")
+        }
+        var failedChecks: Json[] = []
+        for p in probes {
+            failedChecks.push(Json {
+                capabilityId: p.text("id"),
+                status: "unknown",
+                message: msg
+            })
+        }
+        return Json { checks: failedChecks }
+    }
+
+    detail := detailRes.get("body")
+    orgLabel := detail.text("name") != "" ? detail.text("name") : (detail.text("slug") != "" ? detail.text("slug") : org)
+    kind := tokenKind(ctx.text("token"))
+    identity := kind != "" ? kind + " for " + orgLabel : orgLabel
+
+    var checks: Json[] = []
+    for p in probes {
+        pId := p.text("id")
+        pRes := runProbe(ctx, httpService, slug, pId)
+        if pRes.flag("ok") {
+            checks.push(Json { capabilityId: pId, status: "ok" })
+        } else if pRes.num("status") == 403 {
+            checks.push(Json {
+                capabilityId: pId,
+                status: "missing",
+                missingPermissions: p.get("requiredPermissions"),
+                message: "The token lacks the scopes this needs.",
+                helpLink: scopesHelp()
+            })
+        } else {
+            checks.push(Json {
+                capabilityId: pId,
+                status: "unknown",
+                message: pRes.text("error")
+            })
+        }
+    }
+
+    var out = Json { checks }
+    if identity != "" {
+        out = out.set("identity", jsonValue(identity))
+    }
+    return out
+}
+
+export func sentryPolicyTemplate(capabilityIds: string[]) Json {
+    var scopes: string[] = []
+    for p in sentryProbes() {
+        if capabilityIds.length > 0 && !includes(capabilityIds, p.text("id")) {
+            continue
+        }
+        for perm in p.rows("requiredPermissions") {
+            sid := perm.text("id")
+            if sid != "" && !includes(scopes, sid) {
+                scopes.push(sid)
+            }
+        }
+    }
+    sortedScopes := sorted(scopes, compareText)
+    return Json {
+        formatLabel: "Token scopes",
+        language: "text",
+        document: join(sortedScopes, "\n"),
+        instructions: "In Sentry, open Settings, then Developer Settings, create a New Internal Integration and grant it these permissions (Read for the :read scopes, Read & Write for :write), then copy its token. A personal token (User Settings, Personal Tokens) with the same scopes also works. Leave out the :write scopes for a read-only connection.",
+        helpLink: scopesHelp()
+    }
+}

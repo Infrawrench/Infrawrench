@@ -1,0 +1,85 @@
+import { jsonValue, readJson } from "std/json"
+import { map } from "std/collections"
+import { abs, max, round } from "std/math"
+import { textOr } from "../records"
+import { charts } from "./trends"
+
+func oneDecimal(value: number) string {
+    return "" + (round(value*10)/10)
+}
+
+func frequency(value: Json) string {
+    n := value.asNum()
+    if n <= 0 { return "none" }
+    if n >= 1 { return oneDecimal(n) + "/day" }
+    if n*7 >= 1 { return oneDecimal(n*7) + "/week" }
+    return oneDecimal(n*30) + "/month"
+}
+
+export func duration(value: Json) string {
+    if value.kind() != "number" { return "n/a" }
+    hours := value.asNum()
+    if hours < 1 { return "" + max(1,round(hours*60)) + "m" }
+    if hours < 48 { return oneDecimal(hours) + "h" }
+    return oneDecimal(hours/24) + "d"
+}
+
+func rate(value: Json) string {
+    return value.kind() == "number" ? oneDecimal(value.asNum()*100) + "%" : "n/a"
+}
+
+func change(current: Json, previous: Json, higher: bool) Json {
+    if !current.present() || !previous.present() { return jsonValue(null) }
+    diff := current.asNum()-previous.asNum()
+    if abs(diff) < 0.000000001 { return jsonValue("flat") }
+    return jsonValue((diff > 0) == higher ? "better" : "worse")
+}
+
+func tile(key: string, title: string, value: string, detail: string, row: Json, previous: Json) Json {
+    bands := Json { elite: "Elite", high: "High", medium: "Medium", low: "Low" }
+    band := row.get("band")
+    label := textOr(bands.text(band.asText()),"Not enough data")
+    delta := change(row.get("value"),previous.get(key).get("value"),key == "deploymentFrequency")
+    messages := Json {
+        flat: "Same as the previous period", better: "Better than the previous period", worse: "Worse than the previous period"
+    }
+    return Json { title, value, detail, band, label, delta, comparison: messages.text(delta.asText()) }
+}
+
+func metrics(summary: Json, previous: Json) Json[] {
+    df := summary.get("deploymentFrequency")
+    lt := summary.get("leadTime")
+    failed := summary.get("changeFailureRate")
+    restored := summary.get("timeToRestore")
+    deployments := df.num("deploys") > 0 ? frequency(df.get("value")) : "None"
+    lead := lt.num("sample") > 0 ? "Median of " + lt.text("sample") + " deploys with a known commit time; p90 " + duration(lt.get("p90Hours")) : "No deploy named a commit whose time is known"
+    fail := failed.text("failures") + " of " + failed.text("changes") + " changes failed"
+    restore := "Median of " + restored.text("restores") + " recoveries"
+    return [
+        tile("deploymentFrequency","Deployment frequency",deployments,df.text("deploys") + " production deploys",df,previous),
+        tile("leadTime","Lead time for changes",duration(lt.get("value")),lead,lt,previous),
+        tile("changeFailureRate","Change failure rate",rate(failed.get("value")),fail,failed,previous),
+        tile("timeToRestore","Time to restore",duration(restored.get("value")),restore,restored,previous)
+    ]
+}
+
+func group(row: Json) Json {
+    s := row.get("summary")
+    deploy := s.get("deploymentFrequency")
+    return Json {
+        key: row.text("key"), label: row.get("key").present() ? row.text("label") : "Not known", deploys: deploy.get("deploys"),
+        frequency: frequency(deploy.get("value")), lead: duration(s.get("leadTime").get("value")),
+        rate: rate(s.get("changeFailureRate").get("value")), restore: duration(s.get("timeToRestore").get("value"))
+    }
+}
+
+export func reportView(raw: string) string {
+    data := readJson(raw)
+    s := data.get("summary")
+    return Json {
+        dimensions: data.get("dimensions"), scopeValues: data.get("scopeValues"),
+        empty: data.num("eventCount") == 0 && s.get("changeFailureRate").num("changes") == 0,
+        charts: charts(data), tiles: metrics(s,data.get("previous")),
+        breakdown: map(data.rows("breakdown"),(row: Json) => group(row))
+    }.encode()
+}

@@ -1,0 +1,76 @@
+import { substring } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, utcMillis } from "std/time"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { sbGet, supabaseList } from "./api"
+
+export func addonService(addonType: string) string {
+    if addonType == "compute_instance" { return "Compute" }
+    if addonType == "pitr" { return "Point-in-Time Recovery" }
+    if addonType == "ipv4" { return "Dedicated IPv4" }
+    if addonType == "custom_domain" { return "Custom Domain" }
+    if addonType == "auth_mfa_phone" { return "Auth MFA (Phone)" }
+    if addonType == "auth_mfa_web_authn" { return "Auth MFA (WebAuthn)" }
+    if addonType == "log_drain" { return "Log Drains" }
+    if addonType == "etl_pipeline" { return "ETL Pipelines" }
+    return addonType
+}
+
+export func fetchSupabaseCostData(
+    ctx: Json,
+    httpService: HttpHostServices,
+    projects: Json[],
+    costRange: Json,
+    nowMs: number
+) Json {
+    effectiveNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    iso := isoFromMillis(effectiveNow)
+    today := substring(iso, 0, 10)
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    if (fromDate != "" && today < fromDate) || (toDate != "" && today > toDate) {
+        return Json { ok: true, rows: [] }
+    }
+
+    year := parseNumber(substring(today, 0, 4))
+    month := parseNumber(substring(today, 5, 7))
+    daysInMonth := round((utcMillis(year, month + 1, 1) - utcMillis(year, month, 1)) / 86400000)
+
+    var rows: Json[] = []
+    for project in projects {
+        if project.text("status") == "INACTIVE" { continue }
+        ref := project.text("ref")
+        path := "/v1/projects/" + pathEncode(ref) + "/billing/addons"
+        res := sbGet(ctx, httpService, path, Json {})
+        if !res.flag("ok") { return res }
+        listRes := supabaseList(res.get("body"), path, "selected_addons")
+        if !listRes.flag("ok") { return listRes }
+
+        for addon in listRes.rows("items") {
+            variant := addon.get("variant")
+            price := variant.get("price")
+            if price.kind() != "object" || price.text("type") != "fixed" { continue }
+            if price.get("amount").kind() != "number" { continue }
+            rawAmount := price.num("amount")
+            if !finite(rawAmount) { continue }
+            amount := price.text("interval") == "hourly" ? rawAmount * 24 : rawAmount / daysInMonth
+            if amount <= 0 { continue }
+            rounded := round(amount * 1000000) / 1000000
+            rows.push(Json {
+                date: today,
+                service: addonService(addon.text("type")),
+                region: project.text("region"),
+                resourceId: ref,
+                tags: Json {
+                    project: project.text("name"),
+                    organization: project.text("organization_slug"),
+                    variant: variant.text("name")
+                },
+                currency: "USD",
+                amount: rounded
+            })
+        }
+    }
+    return Json { ok: true, rows }
+}

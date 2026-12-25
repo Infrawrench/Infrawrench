@@ -1,0 +1,243 @@
+import { indexBy } from "std/json"
+import { trim } from "std/str"
+import { Plugin, ClientReply } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugin } from "./registry"
+import { preflight } from "./preflight"
+import { publicResult } from "./redaction"
+
+func policy(plugin: Plugin, manifest: Json, ids: Json[]) Json {
+    invalid := Json { "error": "Invalid permission selection." }
+    if ids.length == 0 || plugin.policyTemplate == null { return invalid }
+    caps := indexBy(manifest.get("preflight").rows("capabilities"),"id")
+    for id in ids {
+        if id.kind() != "string" || !caps.get(id.asText()).present() { return invalid }
+    }
+    return match plugin.policyTemplate(ids) {
+        ClientReply.Ok(val) => val.present() ? Json { template: val } : invalid,
+        ClientReply.Void => invalid,
+        ClientReply.Err(_, _) => invalid,
+    }
+}
+
+func choices(plugin: Plugin, field: Json, credentials: Json, secrets: string[]) Json {
+    missing := Json { "error": "Missing prerequisites." }
+    provider := field.get("providerOptions")
+    if !provider.present() || plugin.listCredentialOptions == null { return missing }
+    for key in provider.rows("dependsOn") {
+        if trim(credentials.text(key.asText())) == "" { return missing }
+    }
+    return match plugin.listCredentialOptions(field.text("key"), credentials) {
+        ClientReply.Ok(val) => val.present() ? publicResult(Json { options: val },secrets) : Json { "error": "Provider request failed." },
+        ClientReply.Void => Json { "error": "Provider request failed." },
+        ClientReply.Err(_, _) => Json { "error": "Provider request failed." },
+    }
+}
+
+export func inspect(pluginArg: Plugin | null, request: Json) Json {
+    return match pluginArg {
+        plugin: Plugin => {
+            manifest := plugin.manifest
+            if manifest.text("id") != request.text("pluginId") { return Json { "error": "Provider unavailable." } }
+            action := request.text("action")
+            if action == "template" { return policy(plugin,manifest,request.rows("capabilityIds")) }
+            credentials := request.get("credentials")
+            invalid := Json { "error": "Invalid credentials." }
+            if credentials.kind() != "object" { return invalid }
+            for key in credentials.keys() {
+                if credentials.get(key).kind() != "string" { return invalid }
+            }
+            var secrets: string[] = []
+            fields := manifest.rows("credentialFields")
+            for field in fields {
+                value := credentials.text(field.text("key"))
+                if field.flag("sensitive") && value != "" { secrets.push(value) }
+            }
+            if action == "choices" {
+                field := indexBy(fields,"key").get(request.text("fieldKey"))
+                return choices(plugin,field,credentials,secrets)
+            }
+            if action == "preflight" && manifest.get("preflight").present() {
+                return preflight(plugin,manifest,credentials,secrets)
+            }
+            return Json { "error": "Unsupported request." }
+        },
+        null => Json { "error": "Provider unavailable." },
+    }
+}
+
+[host]
+export func inspectProvider(request: Json) Json {
+    return inspect(installedPlugin(request.text("pluginId")),request)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { contains } from "std/str"
+    import { jsonValue } from "std/json"
+    import { HostServices, PluginClient } from "@infrawrench/ship-plugin-base/types"
+
+    [test]
+    func bundled_aws_policy_template_scopes_permissions_without_credentials() {
+        result := inspectProvider(Json {
+            pluginId: "aws",
+            action: "template",
+            capabilityIds: ["resources"]
+        })
+        assertEq(result.text("error"), "")
+        tpl := result.get("template")
+        assert(tpl.present(), "expected policy template")
+        doc := tpl.text("document")
+        assertContains(doc, "ec2:Describe")
+        assert(!contains(doc, "ce:GetCost"))
+
+        emptyRes := inspectProvider(Json {
+            pluginId: "aws",
+            action: "template",
+            capabilityIds: []
+        })
+        assertEq(emptyRes.text("error"), "Invalid permission selection.")
+
+        unknownRes := inspectProvider(Json {
+            pluginId: "aws",
+            action: "template",
+            capabilityIds: ["unknown"]
+        })
+        assertEq(unknownRes.text("error"), "Invalid permission selection.")
+    }
+
+    [test]
+    func choices_rejects_missing_prerequisites_and_redacts_secrets() {
+        awsMissing := inspectProvider(Json {
+            pluginId: "aws",
+            action: "choices",
+            fieldKey: "secretAccessKey",
+            credentials: Json {}
+        })
+        assertContains(awsMissing.text("error"), "Missing prerequisites")
+
+        var invoked = 0
+        samplePlugin := Plugin {
+            manifest: Json {
+                id: "picker",
+                credentialFields: [
+                    Json { key: "token", sensitive: true },
+                    Json {
+                        key: "project",
+                        sensitive: false,
+                        providerOptions: Json { dependsOn: ["token"] }
+                    }
+                ]
+            },
+            resourceTypes: [],
+            createClient: (_creds: Json, _services: HostServices) => null,
+            listCredentialOptions: (_fieldKey: string, creds: Json) => {
+                invoked = invoked + 1
+                return ClientReply.Ok(jsonValue([
+                    Json { value: "proj-1", label: "Project for " + creds.text("token") }
+                ]))
+            }
+        }
+
+        blankDep := inspect(samplePlugin, Json {
+            pluginId: "picker",
+            action: "choices",
+            fieldKey: "project",
+            credentials: Json { token: "   " }
+        })
+        assertContains(blankDep.text("error"), "Missing prerequisites")
+        assertEq(invoked, 0)
+
+        loaded := inspect(samplePlugin, Json {
+            pluginId: "picker",
+            action: "choices",
+            fieldKey: "project",
+            credentials: Json { token: "top-secret-tok" }
+        })
+        assertEq(invoked, 1)
+        assertEq(loaded.text("error"), "")
+        options := loaded.rows("options")
+        assertEq(options.length, 1)
+        assertEq(options[0].text("label"), "Project for [REDACTED]")
+        assert(!contains(loaded.encode(), "top-secret-tok"))
+    }
+
+    [test]
+    func inspect_validates_plugin_credentials_and_routes_preflight() {
+        noPlugin := inspect(null, Json { pluginId: "fake", action: "preflight", credentials: Json {} })
+        assertEq(noPlugin.text("error"), "Provider unavailable.")
+
+        manifest := Json {
+            id: "fake",
+            credentialFields: [Json { key: "token", sensitive: true }],
+            preflight: Json {
+                capabilities: [
+                    Json { id: "resources" },
+                    Json { id: "inventory" },
+                    Json { id: "costs" }
+                ]
+            }
+        }
+        goodPlugin := Plugin {
+            manifest,
+            resourceTypes: [],
+            createClient: (_creds: Json, _services: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([])),
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                renderDetail: (_r: Json) => ClientReply.Ok(Json {}),
+                verifyCredentials: () => ClientReply.Ok(Json {
+                    identity: " user abc-private ",
+                    checks: [
+                        Json { capabilityId: "costs", status: "ok" },
+                        Json { capabilityId: "resources", status: "missing", message: "Check abc-private" }
+                    ]
+                })
+            }
+        }
+
+        wrongId := inspect(goodPlugin, Json { pluginId: "other", action: "preflight", credentials: Json {} })
+        assertEq(wrongId.text("error"), "Provider unavailable.")
+
+        nonObjCreds := inspect(goodPlugin, Json { pluginId: "fake", action: "preflight", credentials: "bad" })
+        assertEq(nonObjCreds.text("error"), "Invalid credentials.")
+
+        nonStrVal := inspect(goodPlugin, Json { pluginId: "fake", action: "preflight", credentials: Json { token: 123 } })
+        assertEq(nonStrVal.text("error"), "Invalid credentials.")
+
+        unsupported := inspect(goodPlugin, Json { pluginId: "fake", action: "unknown", credentials: Json {} })
+        assertEq(unsupported.text("error"), "Unsupported request.")
+
+        report := inspect(goodPlugin, Json {
+            pluginId: "fake",
+            action: "preflight",
+            credentials: Json { token: "abc-private" }
+        })
+        assertEq(report.text("identity"), "user [REDACTED]")
+        assert(!contains(report.encode(), "abc-private"))
+        checks := report.rows("checks")
+        assertEq(checks.length, 3)
+        assertEq(checks[0].text("status"), "missing")
+        assertEq(checks[1].text("status"), "unknown")
+        assertEq(checks[2].text("status"), "ok")
+
+        deniedPlugin := Plugin {
+            manifest,
+            resourceTypes: [],
+            createClient: (_creds: Json, _services: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Ok(jsonValue([])),
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                renderDetail: (_r: Json) => ClientReply.Ok(Json {}),
+                verifyCredentials: () => ClientReply.Err("abc-private", 401)
+            }
+        }
+        denied := inspect(deniedPlugin, Json {
+            pluginId: "fake",
+            action: "preflight",
+            credentials: Json { token: "abc-private" }
+        })
+        assert(!contains(denied.encode(), "abc-private"))
+        for row in denied.rows("checks") {
+            assertEq(row.text("status"), "unknown")
+        }
+    }
+}

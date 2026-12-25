@@ -1,0 +1,912 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    split, trim, toUpper, toLower, replace, substring, len
+} from "std/str"
+import { round, fixed, finite, pow } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import {
+    tAccount, tRedis, tVector, tSearch, tQStash, tSchedule, tQueue, tUrlGroup, tTeam,
+    redisRegions, redisPlans, qstashPlans
+} from "./constants"
+
+export func enrichBackups() string { return "__backups" }
+export func enrichTeams() string { return "__teams" }
+export func enrichStats() string { return "__stats" }
+export func enrichMembers() string { return "__members" }
+export func enrichDlq() string { return "__dlq" }
+export func enrichCounts() string { return "__counts" }
+
+export func consoleUrl() string { return "https://console.upstash.com" }
+export func metricsWindowMs() number { return 3600000 }
+
+func enriched(resource: Json, key: string) Json {
+    raw := resource.get("resolvedOutputs").get(key)
+    if raw.kind() != "string" || raw.asText() == "" { return jsonValue(null) }
+    parsed := readJson(raw.asText())
+    return parsed.exists() ? parsed : jsonValue(null)
+}
+
+func fieldStr(resource: Json, key: string) string {
+    v := resource.get("fields").get(key)
+    if !v.present() || v.kind() == "null" { return "" }
+    return v.asText()
+}
+
+func fieldFlag(resource: Json, key: string) Json {
+    v := resource.get("fields").get(key)
+    if !v.present() || v.kind() == "null" { return jsonValue(null) }
+    if v.kind() == "string" && v.asText() == "" { return jsonValue(null) }
+    if v.kind() == "boolean" { return v }
+    return jsonValue(v.asText() == "true")
+}
+
+export func upStatus(raw: string) string {
+    s := toLower(raw)
+    if s == "" { return "unknown" }
+    if includes(["active", "running", "completed"], s) { return "healthy" }
+    if includes(["paused", "passive"], s) { return "info" }
+    if testPattern("suspend|fail|error|inactive", "", s) { return "error" }
+    if testPattern("pending|creat|modif|upgrad|migrat", "", s) { return "provisioning" }
+    return "info"
+}
+
+func kvEntry(key: string, value: Json) Json {
+    return Json { key, value }
+}
+
+func kvNode(entries: Json[]) Json {
+    var out: Json[] = []
+    for e in entries {
+        v := e.get("value")
+        if !v.present() || v.kind() == "null" { continue }
+        var text = ""
+        if v.kind() == "boolean" {
+            text = v.asBool() ? "Yes" : "No"
+        } else {
+            text = v.asText()
+        }
+        if text == "" { continue }
+        out.push(Json { key: e.text("key"), value: text })
+    }
+    return Json { kind: "key-value-list", items: out }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func actionNode(label: string, act: Json, variant: string) Json {
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func pluginAction(label: string, actionId: string, confirm: string, success: string, destructive: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirm != "" { act = act.set("confirmMessage", jsonValue(confirm)) }
+    if success != "" { act = act.set("successMessage", jsonValue(success)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    return actionNode(label, act, destructive ? "danger" : "")
+}
+
+func promptAction(
+    label: string,
+    command: string,
+    title: string,
+    description: string,
+    fields: Json[],
+    submitLabel: string,
+    danger: bool,
+    blocked: bool
+) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        description,
+        fields,
+        submitLabel
+    }
+    if danger { act = act.set("danger", jsonValue(true)) }
+    if blocked {
+        act = act.set("blocked", jsonValue(true))
+        act = act.set("descriptionVariant", jsonValue("error"))
+    }
+    return actionNode(label, act, danger ? "danger" : "")
+}
+
+func refreshAction() Json {
+    return actionNode("Refresh", Json { "type": "refresh-resource" }, "")
+}
+
+func openAction(path: string) Json {
+    return actionNode("Open in Upstash", Json { "type": "open-url", url: consoleUrl() + path }, "")
+}
+
+func dateStr(raw: string) string {
+    if raw == "" { return "" }
+    ms := isoMillis(raw)
+    if !finite(ms) { return raw }
+    iso := replace(isoFromMillis(ms), "T", " ")
+    return len(iso) >= 16 ? substring(iso, 0, 16) : iso
+}
+
+func bytesStr(val: Json) string {
+    if val.kind() != "number" { return "" }
+    n := val.asNum()
+    if !finite(n) { return "" }
+    gb := pow(1024, 3)
+    mb := pow(1024, 2)
+    if n >= gb { return "" + (round((n / gb) * 100) / 100) + " GB" }
+    if n >= mb { return "" + (round((n / mb) * 10) / 10) + " MB" }
+    return "" + round(n / 1024) + " KB"
+}
+
+func usdStr(val: Json) string {
+    if val.kind() != "number" { return "" }
+    n := val.asNum()
+    if !finite(n) { return "" }
+    return "$" + fixed(n, 2)
+}
+
+func teamAction(resource: Json, what: string) Json {
+    teamsVal := enriched(resource, enrichTeams())
+    teams := teamsVal.list()
+    desc := teams.length > 0 ?
+        "Moves this " + what + " to a team. Moving back to a personal account is not supported." :
+        "You are not a member of any team."
+    return promptAction(
+        "Move to team",
+        "move-to-team",
+        "Move to a team",
+        desc,
+        [Json { key: "teamId", label: "Team", kind: "select", required: true, options: teams }],
+        "Move",
+        false,
+        teams.length == 0
+    )
+}
+
+func tokenSection() Json {
+    return sectionNode("Credentials", [
+        Json {
+            kind: "text",
+            variant: "muted",
+            content: "Tokens and passwords are outputs: copy them from the Outputs panel or export them to a secret."
+        }
+    ])
+}
+
+func renderAccount(resource: Json) Json {
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Upstash account",
+        sections: [
+            sectionNode("Account", [
+                kvNode([
+                    kvEntry("Email", jsonValue(fieldStr(resource, "email"))),
+                    kvEntry("Redis databases", jsonValue(fieldStr(resource, "redisCount"))),
+                    kvEntry("Vector indexes", jsonValue(fieldStr(resource, "vectorCount"))),
+                    kvEntry("Search indexes", jsonValue(fieldStr(resource, "searchCount"))),
+                    kvEntry("Teams", jsonValue(fieldStr(resource, "teamCount")))
+                ])
+            ])
+        ],
+        headerActions: [refreshAction(), openAction("/account/api")],
+        logs: Json { defaultTailLines: 100 }
+    }
+}
+
+func renderRedis(resource: Json) Json {
+    stats := enriched(resource, enrichStats())
+    backupsVal := enriched(resource, enrichBackups())
+    backups := backupsVal.list()
+    platform := fieldStr(resource, "platform") != "" ? fieldStr(resource, "platform") : "aws"
+    primary := fieldStr(resource, "region")
+    var currentReads: string[] = []
+    for part in split(fieldStr(resource, "readRegions"), ",") {
+        s := trim(part)
+        if s != "" { currentReads.push(s) }
+    }
+    budgetStr := fieldStr(resource, "budget") != "" ? "$" + fieldStr(resource, "budget") : ""
+    diskStr := fieldStr(resource, "diskLimitGb") != "" ? fieldStr(resource, "diskLimitGb") + " GB" : ""
+    readRegionsDisplay := fieldStr(resource, "readRegions") != "" ? fieldStr(resource, "readRegions") : "None"
+
+    var sections: Json[] = [
+        sectionNode("Database", [
+            kvNode([
+                kvEntry("State", jsonValue(fieldStr(resource, "state"))),
+                kvEntry("Cloud", jsonValue(toUpper(platform))),
+                kvEntry("Primary region", jsonValue(primary)),
+                kvEntry("Read regions", jsonValue(readRegionsDisplay)),
+                kvEntry("Plan", jsonValue(fieldStr(resource, "plan"))),
+                kvEntry("Monthly budget", jsonValue(budgetStr)),
+                kvEntry("Eviction", fieldFlag(resource, "eviction")),
+                kvEntry("Auto upgrade", fieldFlag(resource, "autoUpgrade")),
+                kvEntry("Daily backup", fieldFlag(resource, "dailyBackup")),
+                kvEntry("TLS", fieldFlag(resource, "tls")),
+                kvEntry("Production pack", fieldFlag(resource, "prodPack")),
+                kvEntry("Created", jsonValue(dateStr(fieldStr(resource, "createdAt"))))
+            ])
+        ]),
+        sectionNode("Connection", [
+            kvNode([
+                kvEntry("Endpoint", jsonValue(fieldStr(resource, "endpoint"))),
+                kvEntry("Port", jsonValue(fieldStr(resource, "port")))
+            ])
+        ]),
+        sectionNode("Limits", [
+            kvNode([
+                kvEntry("Storage limit", jsonValue(diskStr)),
+                kvEntry("Commands per second", jsonValue(fieldStr(resource, "maxCommandsPerSecond"))),
+                kvEntry("Connections", jsonValue(fieldStr(resource, "maxClients")))
+            ])
+        ])
+    ]
+
+    if stats.kind() == "object" {
+        sections.push(sectionNode("This month", [
+            kvNode([
+                kvEntry("Storage used", jsonValue(bytesStr(stats.get("storage")))),
+                kvEntry("Commands today", stats.get("todayCommands")),
+                kvEntry("Requests", stats.get("monthlyRequests")),
+                kvEntry("Bandwidth", jsonValue(bytesStr(stats.get("monthlyBandwidth")))),
+                kvEntry("Cost so far", jsonValue(usdStr(stats.get("monthlyCost"))))
+            ])
+        ]))
+    }
+
+    if backups.length > 0 {
+        var bRows: Json[] = []
+        for b in backups {
+            bRows.push(Json {
+                cells: Json {
+                    name: b.text("name"),
+                    state: b.text("state"),
+                    created: b.text("created"),
+                    size: b.text("size")
+                }
+            })
+        }
+        sections.push(sectionNode("Backups", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Backup" },
+                    Json { key: "state", label: "State" },
+                    Json { key: "created", label: "Created" },
+                    Json { key: "size", label: "Size" }
+                ],
+                rows: bRows
+            }
+        ]))
+    }
+    sections.push(tokenSection())
+
+    var backupOptions: Json[] = []
+    for b in backups {
+        if b.text("state") == "completed" {
+            backupOptions.push(Json { id: b.text("id"), label: b.text("name"), description: b.text("created") })
+        }
+    }
+    var readOptions: Json[] = []
+    for r in redisRegions() {
+        if r.text("platform") == platform && r.text("id") != primary {
+            readOptions.push(Json { id: r.text("id"), label: r.text("id"), description: r.text("label") })
+        }
+    }
+    var planOptions: Json[] = []
+    for p in redisPlans() {
+        lbl := replace(replace(p, "fixed_", "Fixed "), "payg", "Pay as you go")
+        planOptions.push(Json { id: p, label: lbl })
+    }
+
+    todayStr := substring(isoFromMillis(now()), 0, 10)
+    planCur := fieldStr(resource, "plan") != "" ? fieldStr(resource, "plan") : "unknown"
+    var headerActions: Json[] = [
+        refreshAction(),
+        promptAction(
+            "Change plan",
+            "change-plan",
+            "Change plan",
+            "Currently " + planCur + ". Fixed plans bill a flat monthly price; pay as you go bills per request.",
+            [Json { key: "plan", label: "Plan", kind: "select", required: true, options: planOptions }],
+            "Change plan",
+            false,
+            false
+        ),
+        Json {
+            kind: "action",
+            label: "Read regions",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "update-regions",
+                title: "Read regions",
+                description: "Replicas in these regions serve reads close to your users. Each one adds to the bill.",
+                fields: [
+                    Json {
+                        key: "readRegions",
+                        label: "Read regions",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: readOptions,
+                        defaultValue: jsonValue(currentReads).encode()
+                    }
+                ],
+                submitLabel: "Save regions"
+            }
+        },
+        promptAction(
+            "Back up now",
+            "backup",
+            "Back up now",
+            "Takes a backup you can restore from later.",
+            [Json { key: "name", label: "Name", kind: "text", required: true, defaultValue: "backup-" + todayStr }],
+            "Back up",
+            false,
+            false
+        ),
+        promptAction(
+            "Restore backup",
+            "restore",
+            "Restore a backup",
+            backupOptions.length > 0 ?
+                "Replaces every key in the database with the contents of the backup." :
+                "There is no completed backup to restore.",
+            [Json { key: "backupId", label: "Backup", kind: "select", required: true, options: backupOptions }],
+            "Restore",
+            true,
+            backupOptions.length == 0
+        ),
+        promptAction(
+            "Delete backup",
+            "delete-backup",
+            "Delete a backup",
+            backupOptions.length > 0 ? "Deletes the backup permanently." : "There is no backup to delete.",
+            [Json { key: "backupId", label: "Backup", kind: "select", required: true, options: backupOptions }],
+            "Delete",
+            true,
+            backupOptions.length == 0
+        ),
+        pluginAction(
+            "Reset password",
+            "reset-password",
+            "Issue a new password and REST tokens? Every client using the old ones loses access.",
+            "Password reset. Refresh outputs to see the new one.",
+            false
+        )
+    ]
+
+    tlsFlag := fieldFlag(resource, "tls")
+    if tlsFlag.kind() == "boolean" && !tlsFlag.asBool() {
+        headerActions.push(pluginAction(
+            "Enable TLS",
+            "enable-tls",
+            "Enable TLS? It cannot be turned off again, and clients must connect with rediss://.",
+            "",
+            false
+        ))
+    }
+    headerActions.push(teamAction(resource, "database"))
+    headerActions.push(openAction("/redis/" + resource.text("externalId")))
+
+    stateStr := fieldStr(resource, "state")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Redis", primary, fieldStr(resource, "plan")]),
+        status: Json {
+            kind: "status-dot",
+            status: upStatus(stateStr),
+            label: stateStr
+        },
+        sections,
+        headerActions
+    }
+}
+
+func indexStatsSection(resource: Json, noun: string) Json {
+    s := enriched(resource, enrichStats())
+    if s.kind() != "object" { return jsonValue(null) }
+    return sectionNode("Usage", [
+        kvNode([
+            kvEntry(noun, s.get("count")),
+            kvEntry("Pending", s.get("pending")),
+            kvEntry("Queries today", s.get("dailyQueries")),
+            kvEntry("Queries this month", s.get("monthlyQueries")),
+            kvEntry("Updates this month", s.get("monthlyUpdates")),
+            kvEntry("Bandwidth this month", jsonValue(bytesStr(s.get("bandwidth")))),
+            kvEntry("Storage", jsonValue(bytesStr(s.get("storage")))),
+            kvEntry("Cost this month", jsonValue(usdStr(s.get("monthlyCost"))))
+        ])
+    ])
+}
+
+func renderVector(resource: Json) Json {
+    var sections: Json[] = [
+        sectionNode("Index", [
+            kvNode([
+                kvEntry("Region", jsonValue(fieldStr(resource, "region"))),
+                kvEntry("Plan", jsonValue(fieldStr(resource, "plan"))),
+                kvEntry("Type", jsonValue(fieldStr(resource, "indexType"))),
+                kvEntry("Similarity", jsonValue(fieldStr(resource, "similarity"))),
+                kvEntry("Dimensions", jsonValue(fieldStr(resource, "dimensions"))),
+                kvEntry("Embedding model", jsonValue(fieldStr(resource, "embeddingModel"))),
+                kvEntry("Sparse embedding model", jsonValue(fieldStr(resource, "sparseEmbeddingModel"))),
+                kvEntry("Endpoint", jsonValue(fieldStr(resource, "endpoint"))),
+                kvEntry("Max vectors", jsonValue(fieldStr(resource, "maxVectors"))),
+                kvEntry("Max daily queries", jsonValue(fieldStr(resource, "maxDailyQueries"))),
+                kvEntry("Created", jsonValue(dateStr(fieldStr(resource, "createdAt"))))
+            ])
+        ])
+    ]
+    stats := indexStatsSection(resource, "Vectors")
+    if stats.present() { sections.push(stats) }
+    sections.push(tokenSection())
+    planCur := fieldStr(resource, "plan") != "" ? fieldStr(resource, "plan") : "unknown"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Vector index", fieldStr(resource, "region"), fieldStr(resource, "plan")]),
+        sections,
+        headerActions: [
+            refreshAction(),
+            promptAction(
+                "Change plan",
+                "set-plan",
+                "Change plan",
+                "Currently " + planCur + ".",
+                [
+                    Json {
+                        key: "plan",
+                        label: "Plan",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "free", label: "Free" },
+                            Json { id: "payg", label: "Pay as you go" },
+                            Json { id: "fixed", label: "Fixed" }
+                        ]
+                    }
+                ],
+                "Change plan",
+                false,
+                false
+            ),
+            pluginAction(
+                "Reset tokens",
+                "reset-password",
+                "Issue new read-write and read-only tokens? Clients using the old ones lose access.",
+                "",
+                false
+            ),
+            teamAction(resource, "index"),
+            openAction("/vector/" + resource.text("externalId"))
+        ]
+    }
+}
+
+func renderSearch(resource: Json) Json {
+    var sections: Json[] = [
+        sectionNode("Index", [
+            kvNode([
+                kvEntry("Region", jsonValue(fieldStr(resource, "region"))),
+                kvEntry("Plan", jsonValue(fieldStr(resource, "plan"))),
+                kvEntry("Endpoint", jsonValue(fieldStr(resource, "endpoint"))),
+                kvEntry("Max documents", jsonValue(fieldStr(resource, "maxDocuments"))),
+                kvEntry("Max daily queries", jsonValue(fieldStr(resource, "maxDailyQueries"))),
+                kvEntry("Input enrichment", fieldFlag(resource, "inputEnrichment")),
+                kvEntry("Created", jsonValue(dateStr(fieldStr(resource, "createdAt"))))
+            ])
+        ])
+    ]
+    stats := indexStatsSection(resource, "Documents")
+    if stats.present() { sections.push(stats) }
+    sections.push(tokenSection())
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Search index", fieldStr(resource, "region")]),
+        sections,
+        headerActions: [
+            refreshAction(),
+            pluginAction(
+                "Reset tokens",
+                "reset-password",
+                "Issue new read-write and read-only tokens? Clients using the old ones lose access.",
+                "",
+                false
+            ),
+            teamAction(resource, "index"),
+            openAction("/search/" + resource.text("externalId"))
+        ]
+    }
+}
+
+func publishPanel(subtitle: string, withDestination: bool) Json {
+    var extraFields: Json[] = []
+    if withDestination {
+        extraFields.push(Json {
+            key: "destination",
+            label: "Destination URL",
+            kind: "text",
+            placeholder: "https://example.com/api/webhook"
+        })
+    }
+    extraFields.push(Json {
+        key: "delay",
+        label: "Delay",
+        kind: "text",
+        placeholder: "10s, 5m, 1h",
+        optional: true,
+        helpText: "Deliver later instead of right away."
+    })
+    extraFields.push(Json {
+        key: "retries",
+        label: "Retries",
+        kind: "number",
+        optional: true,
+        placeholder: "3"
+    })
+    extraFields.push(Json {
+        key: "headers",
+        label: "Forwarded headers",
+        kind: "key-value-list",
+        optional: true
+    })
+    return Json {
+        subtitle,
+        bodyFormat: "json",
+        defaultBody: "{\n  \"hello\": \"world\"\n}",
+        extraFields,
+        submitLabel: "Publish"
+    }
+}
+
+func renderQStash(resource: Json) Json {
+    dlq := enriched(resource, enrichDlq())
+    counts := enriched(resource, enrichCounts())
+    stats := enriched(resource, enrichStats())
+    prodVal := fieldFlag(resource, "prodPack")
+    prod := prodVal.kind() == "boolean" && prodVal.asBool()
+    planLabel := fieldStr(resource, "reservedPlan") != "" ? fieldStr(resource, "reservedPlan") : fieldStr(resource, "plan")
+    rawBudget := fieldStr(resource, "budget")
+    budgetDisplay := rawBudget == "0" ? "No limit" : (rawBudget != "" ? "$" + rawBudget : "")
+
+    schedStr := counts.kind() == "object" && counts.get("schedules").kind() == "number" ?
+        "" + counts.num("schedules") + " of " + fieldStr(resource, "maxSchedules") :
+        fieldStr(resource, "maxSchedules")
+    queueStr := counts.kind() == "object" && counts.get("queues").kind() == "number" ?
+        "" + counts.num("queues") + " of " + fieldStr(resource, "maxQueues") :
+        fieldStr(resource, "maxQueues")
+    groupStr := counts.kind() == "object" && counts.get("groups").kind() == "number" ?
+        "" + counts.num("groups") + " of " + fieldStr(resource, "maxTopics") :
+        fieldStr(resource, "maxTopics")
+
+    var sections: Json[] = [
+        sectionNode("QStash", [
+            kvNode([
+                kvEntry("Region", jsonValue(fieldStr(resource, "region"))),
+                kvEntry("State", jsonValue(fieldStr(resource, "state"))),
+                kvEntry("Plan", jsonValue(planLabel)),
+                kvEntry("Monthly budget", jsonValue(budgetDisplay)),
+                kvEntry("Production pack", fieldFlag(resource, "prodPack")),
+                kvEntry("Created", jsonValue(dateStr(fieldStr(resource, "createdAt"))))
+            ])
+        ]),
+        sectionNode("Limits", [
+            kvNode([
+                kvEntry("Messages per day", jsonValue(fieldStr(resource, "maxRequestsPerDay"))),
+                kvEntry("Messages per second", jsonValue(fieldStr(resource, "maxRequestsPerSecond"))),
+                kvEntry("Schedules", jsonValue(schedStr)),
+                kvEntry("Queues", jsonValue(queueStr)),
+                kvEntry("URL groups", jsonValue(groupStr)),
+                kvEntry("Retries", jsonValue(fieldStr(resource, "maxRetries")))
+            ])
+        ])
+    ]
+
+    if stats.kind() == "object" {
+        sections.push(sectionNode("Usage", [
+            kvNode([kvEntry("Cost this period", jsonValue(usdStr(stats.get("monthlyCost"))))])
+        ]))
+    }
+
+    if dlq.kind() == "array" {
+        dlqItems := dlq.list()
+        if dlqItems.length > 0 {
+            var dRows: Json[] = []
+            for m in dlqItems {
+                dRows.push(Json {
+                    cells: Json {
+                        created: m.text("created"),
+                        url: m.text("url"),
+                        source: m.text("source"),
+                        status: m.text("status"),
+                        retry: pluginAction("Retry", "dlq-retry:" + m.text("id"), "", "Retried.", false),
+                        remove: pluginAction("Delete", "dlq-delete:" + m.text("id"), "Delete this message from the dead letter queue?", "", true)
+                    }
+                })
+            }
+            sections.push(sectionNode("Dead letter queue", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "created", label: "Failed" },
+                        Json { key: "url", label: "Destination" },
+                        Json { key: "source", label: "From" },
+                        Json { key: "status", label: "Status" },
+                        Json { key: "retry", label: "" },
+                        Json { key: "remove", label: "" }
+                    ],
+                    rows: dRows
+                }
+            ]))
+        } else {
+            sections.push(sectionNode("Dead letter queue", [
+                Json { kind: "text", variant: "muted", content: "No failed messages." }
+            ]))
+        }
+    }
+    sections.push(tokenSection())
+
+    var planOpts: Json[] = []
+    for p in qstashPlans() {
+        lbl := p == "paid" ? "Pay as you go" : "Fixed " + toUpper(replace(p, "qstash_fixed_", "")) + " messages"
+        planOpts.push(Json { id: p, label: lbl })
+    }
+
+    prodAction := prod ?
+        pluginAction("Disable production pack", "disable-prodpack", "Disable the production pack?", "", false) :
+        pluginAction("Enable production pack", "enable-prodpack", "Enable the production pack (uptime SLA, SOC 2, monitoring)? It adds a monthly fee.", "", false)
+
+    stateStr := fieldStr(resource, "state")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["QStash", fieldStr(resource, "region")]),
+        status: Json {
+            kind: "status-dot",
+            status: upStatus(stateStr),
+            label: stateStr
+        },
+        sections,
+        headerActions: [
+            refreshAction(),
+            promptAction(
+                "Change plan",
+                "set-plan",
+                "Change plan",
+                "Pay as you go bills per message; fixed plans include a monthly message allowance.",
+                [Json { key: "plan", label: "Plan", kind: "select", required: true, options: planOpts }],
+                "Change plan",
+                false,
+                false
+            ),
+            prodAction,
+            pluginAction("Retry all failed", "dlq-retry-all", "Retry every message in the dead letter queue?", "Retrying.", false),
+            pluginAction("Purge dead letter queue", "dlq-purge", "Delete every message in the dead letter queue?", "", true),
+            pluginAction("Rotate signing keys", "rotate-keys", "Rotate signing keys? The next key becomes current; receivers must know both while they roll over.", "", false),
+            pluginAction("Reset token", "reset-token", "Issue a new QStash token? Every publisher using the old one stops working.", "", true),
+            teamAction(resource, "QStash account"),
+            openAction("/qstash")
+        ],
+        logs: Json { defaultTailLines: 100 },
+        publishPanel: publishPanel("Publish a message to any URL through this QStash account.", true)
+    }
+}
+
+func renderSchedule(resource: Json) Json {
+    pausedVal := fieldFlag(resource, "paused")
+    paused := pausedVal.kind() == "boolean" && pausedVal.asBool()
+    delayStr := fieldStr(resource, "delay") != "" ? fieldStr(resource, "delay") + " s" : ""
+    toggleAct := paused ?
+        pluginAction("Resume", "resume", "", "Resumed.", false) :
+        pluginAction("Pause", "pause", "Stop publishing on this schedule until resumed?", "", false)
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Schedule", fieldStr(resource, "cron")]),
+        status: Json {
+            kind: "status-dot",
+            status: paused ? "info" : "healthy",
+            label: paused ? "paused" : "active"
+        },
+        sections: [
+            sectionNode("Schedule", [
+                kvNode([
+                    kvEntry("Cron", jsonValue(fieldStr(resource, "cron"))),
+                    kvEntry("Destination", jsonValue(fieldStr(resource, "destination"))),
+                    kvEntry("Method", jsonValue(fieldStr(resource, "method"))),
+                    kvEntry("Retries", jsonValue(fieldStr(resource, "retries"))),
+                    kvEntry("Delay", jsonValue(delayStr)),
+                    kvEntry("Callback", jsonValue(fieldStr(resource, "callback"))),
+                    kvEntry("Labels", jsonValue(fieldStr(resource, "labels"))),
+                    kvEntry("Last run", jsonValue(dateStr(fieldStr(resource, "lastRun")))),
+                    kvEntry("Next run", jsonValue(dateStr(fieldStr(resource, "nextRun")))),
+                    kvEntry("Created", jsonValue(dateStr(fieldStr(resource, "createdAt"))))
+                ])
+            ])
+        ],
+        headerActions: [refreshAction(), toggleAct, openAction("/qstash?tab=schedules")]
+    }
+}
+
+func renderQueue(resource: Json) Json {
+    pausedVal := fieldFlag(resource, "paused")
+    paused := pausedVal.kind() == "boolean" && pausedVal.asBool()
+    toggleAct := paused ?
+        pluginAction("Resume", "resume", "", "Resumed.", false) :
+        pluginAction("Pause", "pause", "Stop delivering from this queue? Messages keep queueing.", "", false)
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "QStash queue",
+        status: Json {
+            kind: "status-dot",
+            status: paused ? "info" : "healthy",
+            label: paused ? "paused" : "active"
+        },
+        sections: [
+            sectionNode("Queue", [
+                kvNode([
+                    kvEntry("Parallelism", jsonValue(fieldStr(resource, "parallelism"))),
+                    kvEntry("Waiting messages", jsonValue(fieldStr(resource, "lag"))),
+                    kvEntry("Paused", jsonValue(paused)),
+                    kvEntry("Created", jsonValue(dateStr(fieldStr(resource, "createdAt"))))
+                ])
+            ])
+        ],
+        headerActions: [refreshAction(), toggleAct, openAction("/qstash?tab=queues")],
+        publishPanel: publishPanel("Enqueue a message for delivery to a URL.", true)
+    }
+}
+
+func renderUrlGroup(resource: Json) Json {
+    var endpoints: string[] = []
+    for part in split(fieldStr(resource, "endpoints"), ",") {
+        s := trim(part)
+        if s != "" { endpoints.push(s) }
+    }
+    var epChild = Json { kind: "text", variant: "muted", content: "No endpoints yet. Add them with Edit." }
+    if endpoints.length > 0 {
+        var rows: Json[] = []
+        for u in endpoints { rows.push(Json { cells: Json { url: u } }) }
+        epChild = Json {
+            kind: "table",
+            columns: [Json { key: "url", label: "URL" }],
+            rows
+        }
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "QStash URL group",
+        sections: [sectionNode("Endpoints", [epChild])],
+        headerActions: [refreshAction(), openAction("/qstash?tab=url-groups")],
+        publishPanel: publishPanel("Publish a message to every endpoint in this group.", false)
+    }
+}
+
+func renderTeam(resource: Json) Json {
+    membersVal := enriched(resource, enrichMembers())
+    members := membersVal.list()
+    var sections: Json[] = [
+        sectionNode("Team", [
+            kvNode([
+                kvEntry("Members", jsonValue(fieldStr(resource, "members"))),
+                kvEntry("Your role", jsonValue(fieldStr(resource, "role")))
+            ])
+        ])
+    ]
+    if members.length > 0 {
+        var rows: Json[] = []
+        for m in members {
+            role := m.text("role")
+            email := m.text("email")
+            remCell := role == "owner" ?
+                jsonValue("") :
+                pluginAction("Remove", "remove-member:" + email, "Remove " + email + " from the team?", "", true)
+            rows.push(Json {
+                cells: Json {
+                    email,
+                    role,
+                    remove: remCell
+                }
+            })
+        }
+        sections.push(sectionNode("Members", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "email", label: "Email" },
+                    Json { key: "role", label: "Role" },
+                    Json { key: "remove", label: "" }
+                ],
+                rows
+            }
+        ]))
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Team",
+        sections,
+        headerActions: [
+            refreshAction(),
+            promptAction(
+                "Add member",
+                "add-member",
+                "Add a team member",
+                "Invites an existing Upstash user to the team.",
+                [
+                    Json { key: "email", label: "Email", kind: "text", required: true, placeholder: "teammate@example.com" },
+                    Json {
+                        key: "role",
+                        label: "Role",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "dev",
+                        options: [
+                            Json { id: "admin", label: "Admin" },
+                            Json { id: "dev", label: "Developer" },
+                            Json { id: "finance", label: "Finance" }
+                        ]
+                    }
+                ],
+                "Add",
+                false,
+                false
+            ),
+            openAction("/teams")
+        ]
+    }
+}
+
+export func renderUpstashDetail(resource: Json, resourceTypes: Json[]) Json {
+    typeId := resource.text("resourceTypeId")
+    var schema = Json {}
+    if typeId == tAccount() {
+        schema = renderAccount(resource)
+    } else if typeId == tRedis() {
+        schema = renderRedis(resource)
+    } else if typeId == tVector() {
+        schema = renderVector(resource)
+    } else if typeId == tSearch() {
+        schema = renderSearch(resource)
+    } else if typeId == tQStash() {
+        schema = renderQStash(resource)
+    } else if typeId == tSchedule() {
+        schema = renderSchedule(resource)
+    } else if typeId == tQueue() {
+        schema = renderQueue(resource)
+    } else if typeId == tUrlGroup() {
+        schema = renderUrlGroup(resource)
+    } else if typeId == tTeam() {
+        schema = renderTeam(resource)
+    } else {
+        schema = Json {
+            title: resource.text("displayName"),
+            sections: [sectionNode("Resource", [kvNode([kvEntry("ID", resource.get("externalId"))])])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, metricsWindowMs())
+}
+
+export func renderUpstashSidebar(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    var raw = ""
+    if typeId == tRedis() || typeId == tQStash() {
+        raw = fieldStr(resource, "state")
+    } else if typeId == tSchedule() || typeId == tQueue() {
+        p := fieldFlag(resource, "paused")
+        raw = p.kind() == "boolean" && p.asBool() ? "paused" : "active"
+    }
+    var item = Json {
+        id: resource.text("id"),
+        label: resource.text("displayName")
+    }
+    if raw != "" {
+        item = item.set("status", Json {
+            kind: "status-dot",
+            status: upStatus(raw),
+            label: raw
+        })
+    }
+    return item
+}

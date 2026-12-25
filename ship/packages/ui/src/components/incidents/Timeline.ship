@@ -1,0 +1,76 @@
+import { jsonField, jsonSubArray, jsonStrings } from "std/json"
+import { openExternalUrl } from "std/app"
+import { trim } from "std/str"
+
+func entryStyle(row: string) string {
+    source := jsonField(row,"source")
+    return "rounded-lg border px-3 py-2 flex items-start gap-2 " + (jsonField(row,"failed") == "true" ? "border-red-500/40 bg-red-500/5" : source == "note" ? "border-accent/30 bg-accent/5" : source == "incident" ? "border-border bg-surface-sunken" : "border-border")
+}
+
+func Entry(row: string) {
+    severity := jsonField(row,"severity")
+    url := jsonField(row,"url")
+    return (
+        <div class={entryStyle(row)}>
+            <div class="mt-0.5 w-3 shrink-0">
+                {severity == "critical" || severity == "warning" ? (
+                    <icon name="triangle-alert" class={severity == "critical" ? "size-3 text-danger" : "size-3 text-warning"} />
+                ) : null}
+            </div>
+            <div class="min-w-0 flex-1 flex flex-col">
+                <div class="flex flex-wrap items-center gap-2 text-on-surface-faint">
+                    <span class="text-xs">{jsonField(row,"when")}</span>
+                    <span class="text-[11px] tracking-wide">{jsonField(row,"label")}</span>
+                    {jsonField(row,"author") != "" ? (<span class="text-[11px]">{jsonField(row,"author")}</span>) : null}
+                </div>
+                <span class="text-sm text-on-surface whitespace-normal">{jsonField(row,"title")}</span>
+                {jsonField(row,"detail") != "" ? (<span class="text-xs text-on-surface-secondary whitespace-normal">{jsonField(row,"detail")}</span>) : null}
+                {jsonField(row,"resource") != "" ? (<span class="text-[11px] text-on-surface-faint">{jsonField(row,"resource")}</span>) : null}
+                {url != "" ? (<button class="self-start text-[11px] text-info hover:underline" onClick={() => { openExternalUrl(url) }}>Open provider status page</button>) : null}
+            </div>
+        </div>
+    )
+}
+
+export func Timeline(data: string, write: bool, note: string, busy: bool, edit: (value: string) => void, post: () => void, reload: () => void) {
+    feeds := jsonStrings(jsonField(data,"feeds"))
+    entries := jsonSubArray(data,"rows")
+    failure := jsonField(data,"error")
+    blocked := busy || trim(note) == ""
+    return (
+        <div class="flex flex-col gap-2">
+            <h3 class="text-sm font-semibold text-on-surface">Timeline</h3>
+            {write ? (
+                <div class="flex gap-2">
+                    <input class="flex-1 rounded-lg border border-border bg-surface-sunken px-3 py-2 text-sm text-on-surface"
+                        ariaLabel="Add a note" id="incident-note" value={note} readOnly={busy} maxLength={4000}
+                        placeholder="Add a note, e.g. failed over to the replica…" onInput={edit} onSubmit={() => { if !blocked { post() } }} />
+                    <button class="px-3 py-1.5 rounded-lg text-sm bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent"
+                        disabled={blocked} onClick={post}>Add</button>
+                </div>
+            ) : null}
+            {data == "" ? (<span class="text-sm text-on-surface-faint">Assembling the timeline…</span>) : failure != "" ? (
+                <div role="alert" class="flex gap-1 text-sm text-danger">
+                    <span class="whitespace-normal">{failure}</span>
+                    <button class="underline" onClick={reload} disabled={busy}>Retry</button>
+                </div>
+            ) : (
+                <div class="flex flex-col gap-2">
+                    {feeds.length > 0 ? (
+                        <div class="flex flex-wrap gap-1.5">
+                            {feeds.map((feed) => (<span class="px-2 py-0.5 rounded-md text-[11px] bg-surface-sunken text-on-surface-faint">{feed}</span>))}
+                        </div>
+                    ) : null}
+                    {entries.length == 0 ? (
+                        <span class="text-sm text-on-surface-faint">Nothing else was recorded in this window: no changes or alerts.</span>
+                    ) : (
+                        <div class="flex flex-col gap-1.5">
+                            {entries.map((entry) => (<Entry row={entry} />))}
+                        </div>
+                    )}
+                    {jsonField(data,"truncated") == "true" ? (<span class="text-xs text-on-surface-faint whitespace-normal">The timeline was truncated: this window has more events than one view can show.</span>) : null}
+                </div>
+            )}
+        </div>
+    )
+}

@@ -1,0 +1,49 @@
+import { trim, toLower, contains } from "std/str"
+import { resolveUrl } from "std/url"
+
+export func usRegion() Json {
+    return Json {
+        id: "us1",
+        label: "US",
+        apiUrl: "https://api.honeycomb.io",
+        uiUrl: "https://ui.honeycomb.io"
+    }
+}
+
+export func euRegion() Json {
+    return Json {
+        id: "eu1",
+        label: "EU",
+        apiUrl: "https://api.eu1.honeycomb.io",
+        uiUrl: "https://ui.eu1.honeycomb.io"
+    }
+}
+
+export func honeycombRegions() Json[] {
+    return [usRegion(), euRegion()]
+}
+
+export func defaultRegionId() string {
+    return "us1"
+}
+
+export func resolveRegion(raw: string) Json {
+    val := toLower(trim(raw))
+    if val == "" {
+        return Json { ok: true, region: usRegion() }
+    }
+    for reg in honeycombRegions() {
+        apiHost := resolveUrl(reg.text("apiUrl"), "").text("host")
+        uiHost := resolveUrl(reg.text("uiUrl"), "").text("host")
+        if val == reg.text("id") ||
+            val == toLower(reg.text("label")) ||
+            (apiHost != "" && contains(val, apiHost)) ||
+            (uiHost != "" && contains(val, uiHost)) {
+            return Json { ok: true, region: reg }
+        }
+    }
+    if val == "eu" || contains(val, "eu1") {
+        return Json { ok: true, region: euRegion() }
+    }
+    return Json { ok: false, error: "Honeycomb plugin: unknown region \"" + raw + "\"" }
+}

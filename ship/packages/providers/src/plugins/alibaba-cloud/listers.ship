@@ -1,0 +1,1783 @@
+import { jsonValue, readJson } from "std/json"
+import { isoFromMillis, isoMillis } from "std/time"
+import {
+    trim, split, join, len, substring, indexOf,
+    contains, toLower, toUpper, stripPrefix
+} from "std/str"
+import { round, finite } from "std/math"
+import { findMatches } from "std/regex"
+import { Dict, includes } from "std/collections"
+import {
+    listPageError,
+    listTruncatedError,
+    reportUnreadListPart,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    aliRpc,
+    aliRoa,
+    aliOss,
+    isPermissionGapResult,
+    isNoDetailResult
+} from "./api"
+import {
+    vendorName,
+    inventoryCaller,
+    inventoryRegions,
+    keepRowsWhenRefused,
+    perRegion,
+    pageNumbers,
+    nextTokens
+} from "./inventory"
+import { isOssRegion, ossEndpoint } from "./regions"
+
+export func pluginId() string { return "alibaba-cloud" }
+
+func joinNonEmpty(items: Json[]) string {
+    var out: string[] = []
+    for item in items {
+        t := item.asText()
+        if t != "" { out.push(t) }
+    }
+    return join(out, ", ")
+}
+
+func joinStrings(items: string[]) string {
+    var out: string[] = []
+    for s in items {
+        if s != "" { out.push(s) }
+    }
+    return join(out, ", ")
+}
+
+func parseIsoOrEpoch(raw: string) string {
+    if raw == "" { return "1970-01-01T00:00:00.000Z" }
+    ms := isoMillis(raw)
+    if finite(ms) {
+        return isoFromMillis(ms)
+    }
+    return "1970-01-01T00:00:00.000Z"
+}
+
+func numFromJson(v: Json) Json {
+    if v.kind() == "number" && finite(v.asNum()) { return v }
+    if v.kind() == "string" && trim(v.asText()) != "" {
+        parsed := readJson(trim(v.asText()))
+        if parsed.kind() == "number" && finite(parsed.asNum()) { return parsed }
+    }
+    return jsonValue(null)
+}
+
+export func makeResource(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    resolvedOutputs: Json,
+    createdAtRaw: string,
+    parentTypeId: string,
+    parentExternalId: string
+) Json {
+    created := parseIsoOrEpoch(createdAtRaw)
+    var cleanFields = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if v.exists() && v.kind() != "null" {
+                cleanFields = cleanFields.set(k, v)
+            }
+        }
+    }
+    var outputs = Json {}
+    if resolvedOutputs.kind() == "object" {
+        for k in resolvedOutputs.keys() {
+            v := resolvedOutputs.text(k)
+            if v != "" {
+                outputs = outputs.set(k, jsonValue(v))
+            }
+        }
+    }
+    var res = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId,
+        createdAt: created,
+        updatedAt: created
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        res = res.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return res
+}
+
+export func splitRegional(externalId: string) Json {
+    idx := indexOf(externalId, "/")
+    if idx < 0 {
+        return Json { ok: false, error: "Alibaba Cloud plugin: malformed resource id \"" + externalId + "\"" }
+    }
+    return Json {
+        ok: true,
+        region: substring(externalId, 0, idx),
+        id: substring(externalId, idx + 1, len(externalId))
+    }
+}
+
+export func notFoundResult(typeId: string, id: string) Json {
+    return Json { ok: false, status: 404, error: "Alibaba Cloud plugin: " + typeId + " " + id + " not found" }
+}
+
+// ---------------------------------------------------------------------------
+// Account
+
+export func listAccount(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string
+) Json {
+    callerRes := inventoryCaller(apiCfg, httpService, homeRegion, cache)
+    if !callerRes.flag("ok") { return callerRes }
+    regRes := inventoryRegions(apiCfg, httpService, homeRegion, configuredRegions, cache)
+    if !regRes.flag("ok") { return regRes }
+    caller := callerRes.get("caller")
+    acctId := caller.text("AccountId")
+    var regStrings: string[] = []
+    for r in regRes.rows("regions") { regStrings.push(r.asText()) }
+    res := makeResource(
+        accountId,
+        "account",
+        acctId,
+        "Alibaba Cloud " + acctId,
+        Json {
+            accountId: acctId,
+            identity: caller.text("Arn"),
+            identityType: caller.text("IdentityType"),
+            homeRegion,
+            regions: join(regStrings, ", ")
+        },
+        Json { accountId: acctId },
+        "",
+        "",
+        ""
+    )
+    return Json { ok: true, items: [res] }
+}
+
+// ---------------------------------------------------------------------------
+// ECS
+
+export func mapInstance(accountId: string, inst: Json) Json {
+    pubIps := inst.get("PublicIpAddress").kind() == "object" ? inst.get("PublicIpAddress").rows("IpAddress") : []
+    var publicIp = pubIps.length > 0 ? pubIps[0].asText() : ""
+    if publicIp == "" && inst.get("EipAddress").kind() == "object" {
+        publicIp = inst.get("EipAddress").text("IpAddress")
+    }
+    vpcAttrs := inst.get("VpcAttributes")
+    vpcPrivs := vpcAttrs.kind() == "object" && vpcAttrs.get("PrivateIpAddress").kind() == "object" ?
+        vpcAttrs.get("PrivateIpAddress").rows("IpAddress") : []
+    innerIps := inst.get("InnerIpAddress").kind() == "object" ? inst.get("InnerIpAddress").rows("IpAddress") : []
+    var privateIp = vpcPrivs.length > 0 ? vpcPrivs[0].asText() : ""
+    if privateIp == "" && innerIps.length > 0 { privateIp = innerIps[0].asText() }
+
+    chargeType := inst.text("InstanceChargeType")
+    expired := chargeType == "PrePaid" ? inst.text("ExpiredTime") : ""
+    status := inst.text("Status")
+    stoppedMode := status == "Stopped" ? inst.text("StoppedMode") : ""
+    osName := inst.text("OSNameEn") != "" ? inst.text("OSNameEn") : inst.text("OSName")
+    sgIds := inst.get("SecurityGroupIds").kind() == "object" ?
+        joinNonEmpty(inst.get("SecurityGroupIds").rows("SecurityGroupId")) : ""
+    loginNonRoot := inst.get("ImageOptions").kind() == "object" && inst.get("ImageOptions").flag("LoginAsNonRoot")
+
+    var fields = Json {
+        name: inst.text("InstanceName"),
+        description: inst.text("Description"),
+        region: inst.text("RegionId"),
+        zoneId: inst.text("ZoneId"),
+        instanceType: inst.text("InstanceType"),
+        instanceTypeFamily: inst.text("InstanceTypeFamily"),
+        status,
+        stoppedMode,
+        osName,
+        imageId: inst.text("ImageId"),
+        vpcId: vpcAttrs.kind() == "object" ? vpcAttrs.text("VpcId") : "",
+        vswitchId: vpcAttrs.kind() == "object" ? vpcAttrs.text("VSwitchId") : "",
+        securityGroupIds: sgIds,
+        keyPairName: inst.text("KeyPairName"),
+        chargeType,
+        expiredTime: expired,
+        sshUsername: loginNonRoot ? "ecs-user" : "root",
+        createdAt: inst.text("CreationTime")
+    }
+    if inst.get("Cpu").kind() == "number" {
+        fields = fields.set("vcpus", inst.get("Cpu"))
+    }
+    if inst.get("Memory").kind() == "number" {
+        memGb := round((inst.num("Memory") / 1024) * 100) / 100
+        fields = fields.set("memoryGb", jsonValue(memGb))
+    }
+    if inst.get("GPUAmount").kind() == "number" && inst.num("GPUAmount") > 0 {
+        fields = fields.set("gpus", inst.get("GPUAmount"))
+    }
+    if inst.get("InternetMaxBandwidthOut").kind() == "number" {
+        fields = fields.set("internetMaxBandwidthOut", inst.get("InternetMaxBandwidthOut"))
+    }
+
+    instId := inst.text("InstanceId")
+    instName := inst.text("InstanceName")
+    return makeResource(
+        accountId,
+        "ecs-instance",
+        inst.text("RegionId") + "/" + instId,
+        instName != "" ? instName : instId,
+        fields,
+        Json { publicIp, privateIp, id: instId },
+        inst.text("CreationTime"),
+        "",
+        ""
+    )
+}
+
+export func describeInstances(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    region: string,
+    extra: Json
+) Json {
+    return nextTokens("DescribeInstances", "Instances.Instance", 100, false, (token: string) => {
+        var params = Json { RegionId: region, MaxResults: 100 }
+        if token != "" { params = params.set("NextToken", jsonValue(token)) }
+        if extra.kind() == "object" {
+            for k in extra.keys() { params = params.set(k, extra.get(k)) }
+        }
+        res := aliRpc(apiCfg, httpService, "ecs", region, "DescribeInstances", params, false)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        return Json {
+            ok: true,
+            container: data.get("Instances"),
+            listKey: "Instance",
+            next: data.text("NextToken"),
+            total: 0
+        }
+    })
+}
+
+export func listInstances(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "ecs", regionHint, (r: string) => {
+        return describeInstances(apiCfg, httpService, r, Json {})
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for inst in res.rows("items") {
+        out.push(mapInstance(accountId, inst))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func getInstance(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    region: string,
+    id: string
+) Json {
+    res := describeInstances(apiCfg, httpService, region, Json {
+        InstanceIds: jsonValue([id]).encode()
+    })
+    if !res.flag("ok") { return res }
+    items := res.rows("items")
+    if items.length == 0 { return notFoundResult("ecs-instance", region + "/" + id) }
+    return Json { ok: true, resource: mapInstance(accountId, items[0]) }
+}
+
+export func listDisks(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "ecs", regionHint, (region: string) => {
+        return nextTokens("DescribeDisks", "Disks.Disk", 500, false, (token: string) => {
+            var params = Json { RegionId: region, MaxResults: 500 }
+            if token != "" { params = params.set("NextToken", jsonValue(token)) }
+            r := aliRpc(apiCfg, httpService, "ecs", region, "DescribeDisks", params, false)
+            if !r.flag("ok") { return r }
+            data := r.get("data")
+            return Json {
+                ok: true,
+                container: data.get("Disks"),
+                listKey: "Disk",
+                next: data.text("NextToken"),
+                total: 0
+            }
+        })
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for d in res.rows("items") {
+        dId := d.text("DiskId")
+        dName := d.text("DiskName")
+        var fields = Json {
+            name: dName,
+            description: d.text("Description"),
+            region: d.text("RegionId"),
+            zoneId: d.text("ZoneId"),
+            category: d.text("Category"),
+            performanceLevel: d.text("PerformanceLevel"),
+            diskType: d.text("Type"),
+            status: d.text("Status"),
+            instanceId: d.text("InstanceId"),
+            chargeType: d.text("DiskChargeType"),
+            createdAt: d.text("CreationTime")
+        }
+        if d.get("Size").kind() == "number" { fields = fields.set("sizeGb", d.get("Size")) }
+        if d.get("DeleteWithInstance").kind() == "boolean" { fields = fields.set("deleteWithInstance", d.get("DeleteWithInstance")) }
+        if d.get("Encrypted").kind() == "boolean" { fields = fields.set("encrypted", d.get("Encrypted")) }
+        out.push(makeResource(
+            accountId,
+            "disk",
+            d.text("RegionId") + "/" + dId,
+            dName != "" ? dName : dId,
+            fields,
+            Json { id: dId },
+            d.text("CreationTime"),
+            "",
+            ""
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listSnapshots(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "ecs", regionHint, (region: string) => {
+        pageRes := nextTokens("DescribeSnapshots", "Snapshots.Snapshot", 100, false, (token: string) => {
+            var params = Json { RegionId: region, MaxResults: 100 }
+            if token != "" { params = params.set("NextToken", jsonValue(token)) }
+            r := aliRpc(apiCfg, httpService, "ecs", region, "DescribeSnapshots", params, false)
+            if !r.flag("ok") { return r }
+            data := r.get("data")
+            return Json {
+                ok: true,
+                container: data.get("Snapshots"),
+                listKey: "Snapshot",
+                next: data.text("NextToken"),
+                total: 0
+            }
+        })
+        if !pageRes.flag("ok") { return pageRes }
+        var tagged: Json[] = []
+        for s in pageRes.rows("items") {
+            rId := s.text("RegionId") != "" ? s.text("RegionId") : region
+            tagged.push(s.set("RegionId", jsonValue(rId)))
+        }
+        return Json { ok: true, items: tagged }
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.rows("items") {
+        sId := s.text("SnapshotId")
+        sName := s.text("SnapshotName")
+        var fields = Json {
+            name: sName,
+            description: s.text("Description"),
+            region: s.text("RegionId"),
+            sourceDiskId: s.text("SourceDiskId"),
+            status: s.text("Status"),
+            progress: s.text("Progress"),
+            snapshotType: s.text("SnapshotType"),
+            createdAt: s.text("CreationTime")
+        }
+        sz := numFromJson(s.get("SourceDiskSize"))
+        if sz.kind() == "number" { fields = fields.set("sizeGb", sz) }
+        ret := numFromJson(s.get("RetentionDays"))
+        if ret.kind() == "number" && ret.asNum() > 0 { fields = fields.set("retentionDays", ret) }
+        out.push(makeResource(
+            accountId,
+            "snapshot",
+            s.text("RegionId") + "/" + sId,
+            sName != "" ? sName : sId,
+            fields,
+            Json { id: sId },
+            s.text("CreationTime"),
+            "",
+            ""
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+// Summarise ingress rules: ports open to the internet and whether SSH/RDP is among them.
+export func analyseRules(perms: Json[]) Json {
+    var ingress: Json[] = []
+    for p in perms {
+        dir := p.text("Direction") != "" ? toLower(p.text("Direction")) : "ingress"
+        if dir == "ingress" { ingress.push(p) }
+    }
+    var open: string[] = []
+    var adminOpen = false
+    for p in ingress {
+        pol := p.text("Policy") != "" ? toLower(p.text("Policy")) : "accept"
+        if pol != "accept" { continue }
+        world := p.text("SourceCidrIp") == "0.0.0.0/0" || p.text("Ipv6SourceCidrIp") == "::/0"
+        if !world { continue }
+        proto := toUpper(p.text("IpProtocol"))
+        if proto != "TCP" && proto != "ALL" { continue }
+        pr := p.text("PortRange") != "" ? p.text("PortRange") : "-1/-1"
+        parts := split(pr, "/")
+        fromParsed := parts.length > 0 ? readJson(trim(parts[0])) : jsonValue(null)
+        toParsed := parts.length > 1 ? readJson(trim(parts[1])) : jsonValue(null)
+        fromNum := fromParsed.kind() == "number" ? fromParsed.asNum() : -1
+        toNum := toParsed.kind() == "number" ? toParsed.asNum() : -1
+        if proto == "ALL" || fromNum == -1 || (fromNum <= 1 && toNum >= 65535) {
+            if !includes(open, "all") { open.push("all") }
+            adminOpen = true
+            continue
+        }
+        label := fromNum == toNum ? "" + fromNum : "" + fromNum + "-" + toNum
+        if !includes(open, label) { open.push(label) }
+        if (fromNum <= 22 && toNum >= 22) || (fromNum <= 3389 && toNum >= 3389) {
+            adminOpen = true
+        }
+    }
+    var descParts: string[] = []
+    for p in ingress {
+        pol := p.text("Policy") != "" ? p.text("Policy") : "Accept"
+        src := p.text("SourceCidrIp")
+        if src == "" { src = p.text("Ipv6SourceCidrIp") }
+        if src == "" { src = "group" }
+        descParts.push(pol + " " + p.text("IpProtocol") + " " + p.text("PortRange") + " from " + src)
+    }
+    return Json {
+        ingress: join(descParts, "; "),
+        openPorts: join(open, ", "),
+        adminOpen
+    }
+}
+
+export func listSecurityGroups(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "ecs", regionHint, (region: string) => {
+        gRes := nextTokens("DescribeSecurityGroups", "SecurityGroups.SecurityGroup", 100, false, (token: string) => {
+            var params = Json { RegionId: region, MaxResults: 100 }
+            if token != "" { params = params.set("NextToken", jsonValue(token)) }
+            r := aliRpc(apiCfg, httpService, "ecs", region, "DescribeSecurityGroups", params, false)
+            if !r.flag("ok") { return r }
+            data := r.get("data")
+            return Json {
+                ok: true,
+                container: data.get("SecurityGroups"),
+                listKey: "SecurityGroup",
+                next: data.text("NextToken"),
+                total: 0
+            }
+        })
+        if !gRes.flag("ok") { return gRes }
+        var enriched: Json[] = []
+        for g in gRes.rows("items") {
+            attrRes := aliRpc(apiCfg, httpService, "ecs", region, "DescribeSecurityGroupAttribute", Json {
+                RegionId: region,
+                SecurityGroupId: g.text("SecurityGroupId"),
+                Direction: "ingress"
+            }, false)
+            var hasRules = false
+            var rules: Json[] = []
+            if attrRes.flag("ok") {
+                hasRules = true
+                permsObj := attrRes.get("data").get("Permissions")
+                if permsObj.kind() == "object" {
+                    rules = permsObj.rows("Permission")
+                }
+            } else if !isNoDetailResult(attrRes) {
+                return attrRes
+            }
+            enriched.push(Json { g, region, hasRules, rules })
+        }
+        return Json { ok: true, items: enriched }
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for entry in res.rows("items") {
+        g := entry.get("g")
+        region := entry.text("region")
+        gId := g.text("SecurityGroupId")
+        gName := g.text("SecurityGroupName")
+        var fields = Json {
+            name: gName,
+            description: g.text("Description"),
+            region,
+            vpcId: g.text("VpcId"),
+            groupType: g.text("SecurityGroupType"),
+            createdAt: g.text("CreationTime")
+        }
+        if g.get("RuleCount").kind() == "number" { fields = fields.set("ruleCount", g.get("RuleCount")) }
+        if g.get("EcsCount").kind() == "number" { fields = fields.set("instanceCount", g.get("EcsCount")) }
+        if entry.flag("hasRules") {
+            analysis := analyseRules(entry.rows("rules"))
+            fields = fields.set("ingressRules", jsonValue(analysis.text("ingress")))
+            fields = fields.set("internetOpenPorts", jsonValue(analysis.text("openPorts")))
+            fields = fields.set("adminPortsOpen", jsonValue(analysis.flag("adminOpen")))
+        }
+        out.push(makeResource(
+            accountId,
+            "security-group",
+            region + "/" + gId,
+            gName != "" ? gName : gId,
+            fields,
+            Json { id: gId },
+            g.text("CreationTime"),
+            "",
+            ""
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// VPC
+
+export func listVpcs(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "vpc", regionHint, (region: string) => {
+        pRes := pageNumbers("DescribeVpcs", "Vpcs.Vpc", 50, (page: number) => {
+            r := aliRpc(apiCfg, httpService, "vpc", region, "DescribeVpcs", Json {
+                RegionId: region,
+                PageNumber: page,
+                PageSize: 50
+            }, false)
+            if !r.flag("ok") { return r }
+            data := r.get("data")
+            return Json {
+                ok: true,
+                container: data.get("Vpcs"),
+                listKey: "Vpc",
+                hasTotal: data.get("TotalCount").kind() == "number",
+                total: data.num("TotalCount")
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var tagged: Json[] = []
+        for v in pRes.rows("items") {
+            rId := v.text("RegionId") != "" ? v.text("RegionId") : region
+            tagged.push(v.set("RegionId", jsonValue(rId)))
+        }
+        return Json { ok: true, items: tagged }
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for v in res.rows("items") {
+        vId := v.text("VpcId")
+        vName := v.text("VpcName")
+        var fields = Json {
+            name: vName,
+            description: v.text("Description"),
+            region: v.text("RegionId"),
+            cidrBlock: v.text("CidrBlock"),
+            status: v.text("Status"),
+            createdAt: v.text("CreationTime")
+        }
+        if v.get("IsDefault").kind() == "boolean" { fields = fields.set("isDefault", v.get("IsDefault")) }
+        vswObj := v.get("VSwitchIds")
+        if vswObj.kind() == "object" && vswObj.get("VSwitchId").kind() == "array" {
+            fields = fields.set("vswitchCount", jsonValue(vswObj.rows("VSwitchId").length))
+        }
+        out.push(makeResource(
+            accountId,
+            "vpc",
+            v.text("RegionId") + "/" + vId,
+            vName != "" ? vName : vId,
+            fields,
+            Json { id: vId },
+            v.text("CreationTime"),
+            "",
+            ""
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listVSwitches(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "vpc", regionHint, (region: string) => {
+        pRes := pageNumbers("DescribeVSwitches", "VSwitches.VSwitch", 50, (page: number) => {
+            r := aliRpc(apiCfg, httpService, "vpc", region, "DescribeVSwitches", Json {
+                RegionId: region,
+                PageNumber: page,
+                PageSize: 50
+            }, false)
+            if !r.flag("ok") { return r }
+            data := r.get("data")
+            return Json {
+                ok: true,
+                container: data.get("VSwitches"),
+                listKey: "VSwitch",
+                hasTotal: data.get("TotalCount").kind() == "number",
+                total: data.num("TotalCount")
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var wrapped: Json[] = []
+        for s in pRes.rows("items") { wrapped.push(Json { s, region }) }
+        return Json { ok: true, items: wrapped }
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for entry in res.rows("items") {
+        s := entry.get("s")
+        region := entry.text("region")
+        sId := s.text("VSwitchId")
+        sName := s.text("VSwitchName")
+        var fields = Json {
+            name: sName,
+            description: s.text("Description"),
+            region,
+            zoneId: s.text("ZoneId"),
+            vpcId: s.text("VpcId"),
+            cidrBlock: s.text("CidrBlock"),
+            status: s.text("Status"),
+            createdAt: s.text("CreationTime")
+        }
+        if s.get("AvailableIpAddressCount").kind() == "number" {
+            fields = fields.set("availableIps", s.get("AvailableIpAddressCount"))
+        }
+        out.push(makeResource(
+            accountId,
+            "vswitch",
+            region + "/" + sId,
+            sName != "" ? sName : sId,
+            fields,
+            Json { id: sId },
+            s.text("CreationTime"),
+            "",
+            ""
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listEips(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "vpc", regionHint, (region: string) => {
+        pRes := pageNumbers("DescribeEipAddresses", "EipAddresses.EipAddress", 100, (page: number) => {
+            r := aliRpc(apiCfg, httpService, "vpc", region, "DescribeEipAddresses", Json {
+                RegionId: region,
+                PageNumber: page,
+                PageSize: 100
+            }, false)
+            if !r.flag("ok") { return r }
+            data := r.get("data")
+            return Json {
+                ok: true,
+                container: data.get("EipAddresses"),
+                listKey: "EipAddress",
+                hasTotal: data.get("TotalCount").kind() == "number",
+                total: data.num("TotalCount")
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var wrapped: Json[] = []
+        for e in pRes.rows("items") { wrapped.push(Json { e, region }) }
+        return Json { ok: true, items: wrapped }
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for entry in res.rows("items") {
+        e := entry.get("e")
+        region := entry.text("region")
+        eId := e.text("AllocationId")
+        eName := e.text("Name")
+        ipAddr := e.text("IpAddress")
+        disp := eName != "" ? eName : (ipAddr != "" ? ipAddr : eId)
+        var fields = Json {
+            name: eName,
+            region,
+            ipAddress: ipAddr,
+            status: e.text("Status"),
+            instanceId: e.text("InstanceId"),
+            instanceType: e.text("InstanceType"),
+            internetChargeType: e.text("InternetChargeType"),
+            chargeType: e.text("ChargeType"),
+            createdAt: e.text("AllocationTime")
+        }
+        bw := numFromJson(e.get("Bandwidth"))
+        if bw.kind() == "number" { fields = fields.set("bandwidthMbps", bw) }
+        out.push(makeResource(
+            accountId,
+            "eip",
+            region + "/" + eId,
+            disp,
+            fields,
+            Json { ipAddress: ipAddr, id: eId },
+            e.text("AllocationTime"),
+            "",
+            ""
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Load balancers
+
+export func listSlbs(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "slb", regionHint, (region: string) => {
+        pRes := pageNumbers("DescribeLoadBalancers", "LoadBalancers.LoadBalancer", 100, (page: number) => {
+            r := aliRpc(apiCfg, httpService, "slb", region, "DescribeLoadBalancers", Json {
+                RegionId: region,
+                PageNumber: page,
+                PageSize: 100
+            }, false)
+            if !r.flag("ok") { return r }
+            data := r.get("data")
+            return Json {
+                ok: true,
+                container: data.get("LoadBalancers"),
+                listKey: "LoadBalancer",
+                hasTotal: data.get("TotalCount").kind() == "number",
+                total: data.num("TotalCount")
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var wrapped: Json[] = []
+        for l in pRes.rows("items") { wrapped.push(Json { l, region }) }
+        return Json { ok: true, items: wrapped }
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for entry in res.rows("items") {
+        l := entry.get("l")
+        region := entry.text("region")
+        lId := l.text("LoadBalancerId")
+        lName := l.text("LoadBalancerName")
+        var fields = Json {
+            name: lName,
+            region,
+            address: l.text("Address"),
+            addressType: l.text("AddressType"),
+            spec: l.text("LoadBalancerSpec"),
+            status: l.text("LoadBalancerStatus"),
+            vpcId: l.text("VpcId"),
+            vswitchId: l.text("VSwitchId"),
+            internetChargeType: l.text("InternetChargeType"),
+            chargeType: l.text("PayType"),
+            masterZoneId: l.text("MasterZoneId"),
+            createdAt: l.text("CreateTime")
+        }
+        if l.get("Bandwidth").kind() == "number" {
+            fields = fields.set("bandwidthMbps", l.get("Bandwidth"))
+        }
+        out.push(makeResource(
+            accountId,
+            "slb",
+            region + "/" + lId,
+            lName != "" ? lName : lId,
+            fields,
+            Json { address: l.text("Address"), id: lId },
+            l.text("CreateTime"),
+            "",
+            ""
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listAlbs(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "alb", regionHint, (region: string) => {
+        pRes := nextTokens("ListLoadBalancers", "LoadBalancers", 100, true, (token: string) => {
+            var params = Json { MaxResults: 100 }
+            if token != "" { params = params.set("NextToken", jsonValue(token)) }
+            r := aliRpc(apiCfg, httpService, "alb", region, "ListLoadBalancers", params, false)
+            if !r.flag("ok") { return r }
+            data := r.get("data")
+            return Json {
+                ok: true,
+                container: data,
+                listKey: "LoadBalancers",
+                next: data.text("NextToken"),
+                total: data.num("TotalCount")
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var wrapped: Json[] = []
+        for l in pRes.rows("items") { wrapped.push(Json { l, region }) }
+        return Json { ok: true, items: wrapped }
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for entry in res.rows("items") {
+        l := entry.get("l")
+        region := entry.text("region")
+        lId := l.text("LoadBalancerId")
+        lName := l.text("LoadBalancerName")
+        billingCfg := l.get("LoadBalancerBillingConfig")
+        out.push(makeResource(
+            accountId,
+            "alb",
+            region + "/" + lId,
+            lName != "" ? lName : lId,
+            Json {
+                name: lName,
+                region,
+                dnsName: l.text("DNSName"),
+                addressType: l.text("AddressType"),
+                edition: l.text("LoadBalancerEdition"),
+                status: l.text("LoadBalancerStatus"),
+                businessStatus: l.text("LoadBalancerBussinessStatus"),
+                vpcId: l.text("VpcId"),
+                payType: billingCfg.kind() == "object" ? billingCfg.text("PayType") : "",
+                createdAt: l.text("CreateTime")
+            },
+            Json { dnsName: l.text("DNSName"), id: lId },
+            l.text("CreateTime"),
+            "",
+            ""
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// Databases
+
+export func mapRds(accountId: string, region: string, d: Json) Json {
+    created := d.text("CreationTime") != "" ? d.text("CreationTime") : d.text("CreateTime")
+    dbId := d.text("DBInstanceId")
+    desc := d.text("DBInstanceDescription")
+    payType := d.text("PayType")
+    var fields = Json {
+        name: desc,
+        region,
+        zoneId: d.text("ZoneId"),
+        engine: d.text("Engine"),
+        engineVersion: d.text("EngineVersion"),
+        instanceClass: d.text("DBInstanceClass"),
+        storageType: d.text("DBInstanceStorageType"),
+        category: d.text("Category"),
+        status: d.text("DBInstanceStatus"),
+        payType,
+        vpcId: d.text("VpcId"),
+        vswitchId: d.text("VSwitchId"),
+        expireTime: payType == "Prepaid" ? d.text("ExpireTime") : "",
+        createdAt: created
+    }
+    if d.get("DBInstanceStorage").kind() == "number" {
+        fields = fields.set("storageGb", d.get("DBInstanceStorage"))
+    }
+    vcpus := numFromJson(d.get("DBInstanceCPU"))
+    if vcpus.kind() == "number" { fields = fields.set("vcpus", vcpus) }
+    if d.get("DBInstanceMemory").kind() == "number" {
+        fields = fields.set("memoryMb", d.get("DBInstanceMemory"))
+    }
+    return makeResource(
+        accountId,
+        "rds-instance",
+        region + "/" + dbId,
+        desc != "" ? desc : dbId,
+        fields,
+        Json { host: d.text("ConnectionString"), port: d.text("Port"), id: dbId },
+        created,
+        "",
+        ""
+    )
+}
+
+export func rdsAttribute(apiCfg: Json, httpService: HttpHostServices, region: string, id: string) Json {
+    res := aliRpc(apiCfg, httpService, "rds", region, "DescribeDBInstanceAttribute", Json {
+        DBInstanceId: id
+    }, false)
+    if !res.flag("ok") { return res }
+    itemsObj := res.get("data").get("Items")
+    attrs := itemsObj.kind() == "object" ? itemsObj.rows("DBInstanceAttribute") : []
+    return Json { ok: true, attr: attrs.length > 0 ? attrs[0] : jsonValue(null) }
+}
+
+export func listRds(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "rds", regionHint, (region: string) => {
+        pRes := pageNumbers("DescribeDBInstances", "Items.DBInstance", 100, (page: number) => {
+            r := aliRpc(apiCfg, httpService, "rds", region, "DescribeDBInstances", Json {
+                RegionId: region,
+                PageNumber: page,
+                PageSize: 100
+            }, false)
+            if !r.flag("ok") { return r }
+            data := r.get("data")
+            return Json {
+                ok: true,
+                container: data.get("Items"),
+                listKey: "DBInstance",
+                hasTotal: data.get("TotalRecordCount").kind() == "number",
+                total: data.num("TotalRecordCount")
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var enriched: Json[] = []
+        for d in pRes.rows("items") {
+            attrRes := rdsAttribute(apiCfg, httpService, region, d.text("DBInstanceId"))
+            var merged = d
+            if attrRes.flag("ok") {
+                attr := attrRes.get("attr")
+                if attr.kind() == "object" {
+                    merged = d.merge(attr)
+                }
+            } else if !isNoDetailResult(attrRes) {
+                return attrRes
+            }
+            enriched.push(Json { region, d: merged })
+        }
+        return Json { ok: true, items: enriched }
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for entry in res.rows("items") {
+        out.push(mapRds(accountId, entry.text("region"), entry.get("d")))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapRedis(accountId: string, region: string, r: Json) Json {
+    rId := r.text("InstanceId")
+    rName := r.text("InstanceName")
+    var fields = Json {
+        name: rName,
+        region,
+        zoneId: r.text("ZoneId"),
+        instanceClass: r.text("InstanceClass"),
+        engineVersion: r.text("EngineVersion"),
+        architecture: r.text("ArchitectureType"),
+        instanceType: r.text("InstanceType"),
+        status: r.text("InstanceStatus"),
+        chargeType: r.text("ChargeType"),
+        vpcId: r.text("VpcId"),
+        vswitchId: r.text("VSwitchId"),
+        createdAt: r.text("CreateTime")
+    }
+    if r.get("Capacity").kind() == "number" {
+        fields = fields.set("capacityMb", r.get("Capacity"))
+    }
+    var outputs = Json { host: r.text("ConnectionDomain"), id: rId }
+    if r.get("Port").exists() && r.get("Port").kind() != "null" {
+        outputs = outputs.set("port", jsonValue(r.get("Port").asText()))
+    }
+    return makeResource(
+        accountId,
+        "redis-instance",
+        region + "/" + rId,
+        rName != "" ? rName : rId,
+        fields,
+        outputs,
+        r.text("CreateTime"),
+        "",
+        ""
+    )
+}
+
+export func listRedis(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "redis", regionHint, (region: string) => {
+        pRes := pageNumbers("DescribeInstances", "Instances.KVStoreInstance", 50, (page: number) => {
+            r := aliRpc(apiCfg, httpService, "redis", region, "DescribeInstances", Json {
+                RegionId: region,
+                PageNumber: page,
+                PageSize: 50
+            }, false)
+            if !r.flag("ok") { return r }
+            data := r.get("data")
+            return Json {
+                ok: true,
+                container: data.get("Instances"),
+                listKey: "KVStoreInstance",
+                hasTotal: data.get("TotalCount").kind() == "number",
+                total: data.num("TotalCount")
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var wrapped: Json[] = []
+        for r in pRes.rows("items") { wrapped.push(Json { r, region }) }
+        return Json { ok: true, items: wrapped }
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for entry in res.rows("items") {
+        out.push(mapRedis(accountId, entry.text("region"), entry.get("r")))
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// OSS
+
+export func xmlValues(xml: string, tag: string) string[] {
+    matches := findMatches("<" + tag + ">([\\s\\S]*?)</" + tag + ">", "", xml).list()
+    var out: string[] = []
+    for m in matches {
+        parts := m.list()
+        if parts.length > 1 { out.push(parts[1].asText()) }
+    }
+    return out
+}
+
+export func xmlValue(xml: string, tag: string) string {
+    vals := xmlValues(xml, tag)
+    return vals.length > 0 ? vals[0] : ""
+}
+
+export func parseListBuckets(xml: string) Json {
+    var buckets: Json[] = []
+    for b in xmlValues(xml, "Bucket") {
+        var region = xmlValue(b, "Region")
+        if region == "" {
+            region = stripPrefix(xmlValue(b, "Location"), "oss-")
+        }
+        buckets.push(Json {
+            name: xmlValue(b, "Name"),
+            region,
+            storageClass: xmlValue(b, "StorageClass"),
+            createdAt: xmlValue(b, "CreationDate")
+        })
+    }
+    return Json {
+        buckets,
+        nextMarker: xmlValue(xml, "NextMarker"),
+        truncated: xmlValue(xml, "IsTruncated") == "true"
+    }
+}
+
+const MAX_BUCKET_PAGES = 50
+
+export func listBucketSummaries(apiCfg: Json, httpService: HttpHostServices, homeRegion: string) Json {
+    region := isOssRegion(homeRegion) ? homeRegion : "ap-southeast-1"
+    var out: Json[] = []
+    var marker = ""
+    var i = 0
+    for i < MAX_BUCKET_PAGES {
+        var query = Json { "max-keys": "1000" }
+        if marker != "" { query = query.set("marker", jsonValue(marker)) }
+        res := aliOss(apiCfg, httpService, Json { method: "GET", region, query })
+        if !res.flag("ok") { return res }
+        body := res.text("body")
+        if !contains(body, "<ListAllMyBucketsResult") {
+            pErr := listPageError(vendorName(), "OSS ListBuckets", "ListAllMyBucketsResult", jsonValue(null), jsonValue(body))
+            return Json { ok: false, error: pErr.errorMessage() }
+        }
+        page := parseListBuckets(body)
+        for b in page.rows("buckets") { out.push(b) }
+        if !page.flag("truncated") {
+            return Json { ok: true, items: out }
+        }
+        nextMarker := page.text("nextMarker")
+        if nextMarker == "" {
+            pErr := listPageError(vendorName(), "OSS ListBuckets", "ListAllMyBucketsResult", jsonValue(null), jsonValue(null))
+            return Json { ok: false, error: pErr.errorMessage() }
+        }
+        marker = nextMarker
+        i = i + 1
+    }
+    tErr := listTruncatedError(vendorName(), "OSS ListBuckets", out.length, MAX_BUCKET_PAGES, 0)
+    return Json { ok: false, error: tErr.errorMessage() }
+}
+
+export func bucketInfo(apiCfg: Json, httpService: HttpHostServices, region: string, bucket: string) Json {
+    res := aliOss(apiCfg, httpService, Json {
+        method: "GET",
+        region,
+        bucket,
+        query: Json { bucketInfo: "" }
+    })
+    if !res.flag("ok") { return res }
+    body := res.text("body")
+    ver := xmlValue(body, "Versioning")
+    return Json {
+        ok: true,
+        info: Json {
+            acl: xmlValue(body, "Grant"),
+            versioning: ver != "" ? ver : "Disabled",
+            redundancy: xmlValue(body, "DataRedundancyType"),
+            storageClass: xmlValue(body, "StorageClass")
+        }
+    }
+}
+
+export func mapBucket(accountId: string, b: Json, info: Json) Json {
+    bName := b.text("name")
+    bRegion := b.text("region")
+    var fields = Json {
+        name: bName,
+        region: bRegion,
+        storageClass: b.text("storageClass"),
+        createdAt: b.text("createdAt")
+    }
+    if info.kind() == "object" {
+        fields = fields.set("acl", jsonValue(info.text("acl")))
+        fields = fields.set("versioning", jsonValue(info.text("versioning")))
+        fields = fields.set("redundancyType", jsonValue(info.text("redundancy")))
+    }
+    return makeResource(
+        accountId,
+        "oss-bucket",
+        bRegion + "/" + bName,
+        bName,
+        fields,
+        Json { name: bName, endpoint: bName + "." + ossEndpoint(bRegion) },
+        b.text("createdAt"),
+        "",
+        ""
+    )
+}
+
+export func listBuckets(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    accountId: string,
+    regionHint: string
+) Json {
+    sumRes := listBucketSummaries(apiCfg, httpService, homeRegion)
+    if !sumRes.flag("ok") {
+        kept := keepRowsWhenRefused(sumRes)
+        if !kept.flag("ok") { return kept }
+        return kept
+    }
+    var out: Json[] = []
+    for b in sumRes.rows("items") {
+        if regionHint != "" && b.text("region") != regionHint { continue }
+        infoRes := bucketInfo(apiCfg, httpService, b.text("region"), b.text("name"))
+        var info = jsonValue(null)
+        if infoRes.flag("ok") {
+            info = infoRes.get("info")
+        } else if !isNoDetailResult(infoRes) {
+            return infoRes
+        }
+        out.push(mapBucket(accountId, b, info))
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// ACK
+
+export func apiEndpointOf(masterUrl: string) string {
+    if masterUrl == "" { return "" }
+    parsed := readJson(masterUrl)
+    if parsed.kind() != "object" { return "" }
+    ep := parsed.text("api_server_endpoint")
+    if ep != "" { return ep }
+    return parsed.text("intranet_api_server_endpoint")
+}
+
+export func mapCluster(accountId: string, region: string, c: Json) Json {
+    cId := c.text("cluster_id")
+    cName := c.text("name")
+    var fields = Json {
+        name: cName,
+        region,
+        clusterType: c.text("cluster_type"),
+        clusterSpec: c.text("cluster_spec"),
+        kubernetesVersion: c.text("current_version"),
+        nextVersion: c.text("next_version"),
+        status: c.text("state"),
+        vpcId: c.text("vpc_id"),
+        createdAt: c.text("created")
+    }
+    if c.get("size").kind() == "number" { fields = fields.set("nodeCount", c.get("size")) }
+    if c.get("deletion_protection").kind() == "boolean" {
+        fields = fields.set("deletionProtection", c.get("deletion_protection"))
+    }
+    return makeResource(
+        accountId,
+        "ack-cluster",
+        region + "/" + cId,
+        cName != "" ? cName : cId,
+        fields,
+        Json { apiEndpoint: apiEndpointOf(c.text("master_url")), id: cId },
+        c.text("created"),
+        "",
+        ""
+    )
+}
+
+func clustersIn(apiCfg: Json, httpService: HttpHostServices, region: string) Json {
+    return pageNumbers("DescribeClustersV1", "clusters", 100, (page: number) => {
+        r := aliRoa(apiCfg, httpService, Json {
+            product: "cs",
+            region,
+            action: "DescribeClustersV1",
+            method: "GET",
+            path: "/api/v1/clusters",
+            query: Json { region_id: region, page_size: 100, page_number: page }
+        })
+        if !r.flag("ok") { return r }
+        data := r.get("data")
+        pageInfo := data.get("page_info")
+        hasTotal := pageInfo.kind() == "object" && pageInfo.get("total_count").kind() == "number"
+        total := hasTotal ? pageInfo.num("total_count") : 0
+        return Json {
+            ok: true,
+            container: data,
+            listKey: "clusters",
+            hasTotal,
+            total
+        }
+    })
+}
+
+export func listClusters(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "cs", regionHint, (region: string) => {
+        cRes := clustersIn(apiCfg, httpService, region)
+        if !cRes.flag("ok") { return cRes }
+        var wrapped: Json[] = []
+        for c in cRes.rows("items") { wrapped.push(Json { c, region }) }
+        return Json { ok: true, items: wrapped }
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for entry in res.rows("items") {
+        out.push(mapCluster(accountId, entry.text("region"), entry.get("c")))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func nodePoolsOf(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    region: string,
+    clusterId: string
+) Json {
+    res := aliRoa(apiCfg, httpService, Json {
+        product: "cs",
+        region,
+        action: "DescribeClusterNodePools",
+        method: "GET",
+        path: "/clusters/" + clusterId + "/nodepools"
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for p in res.get("data").rows("nodepools") {
+        info := p.get("nodepool_info")
+        if info.kind() != "object" { continue }
+        poolId := info.text("nodepool_id")
+        if poolId == "" { continue }
+        pName := info.text("name")
+        st := p.get("status")
+        asg := p.get("auto_scaling")
+        sg := p.get("scaling_group")
+        var fields = Json {
+            name: pName,
+            region,
+            clusterId,
+            instanceTypes: sg.kind() == "object" ? joinNonEmpty(sg.rows("instance_types")) : "",
+            status: st.kind() == "object" ? st.text("state") : ""
+        }
+        if sg.kind() == "object" && sg.get("desired_size").kind() == "number" {
+            fields = fields.set("desiredSize", sg.get("desired_size"))
+        }
+        if st.kind() == "object" && st.get("total_nodes").kind() == "number" {
+            fields = fields.set("totalNodes", st.get("total_nodes"))
+        }
+        if st.kind() == "object" && st.get("healthy_nodes").kind() == "number" {
+            fields = fields.set("healthyNodes", st.get("healthy_nodes"))
+        }
+        if asg.kind() == "object" && asg.get("enable").kind() == "boolean" {
+            fields = fields.set("autoScaling", asg.get("enable"))
+        }
+        out.push(makeResource(
+            accountId,
+            "ack-node-pool",
+            region + "/" + clusterId + "/" + poolId,
+            pName != "" ? pName : poolId,
+            fields,
+            Json { id: poolId },
+            info.text("created"),
+            "ack-cluster",
+            region + "/" + clusterId
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listNodePools(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    var untracked = jsonValue(null)
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "cs", regionHint, (region: string) => {
+        cRes := clustersIn(apiCfg, httpService, region)
+        if !cRes.flag("ok") { return cRes }
+        var out: Json[] = []
+        for c in cRes.rows("items") {
+            cid := c.text("cluster_id")
+            pRes := nodePoolsOf(apiCfg, httpService, accountId, region, cid)
+            if pRes.flag("ok") {
+                for item in pRes.rows("items") { out.push(item) }
+                continue
+            }
+            if !isPermissionGapResult(pRes) { return pRes }
+            tracked := reportUnreadListPart(Json {
+                parentResourceIds: [accountId + ":ack-cluster:" + region + "/" + cid]
+            })
+            if !tracked && !untracked.present() {
+                untracked = pRes
+            }
+        }
+        return Json { ok: true, items: out }
+    })
+    if !res.flag("ok") { return res }
+    if untracked.kind() == "object" { return untracked }
+    return res
+}
+
+// ---------------------------------------------------------------------------
+// Function Compute 3.0
+
+export func mapFunction(accountId: string, region: string, fn: Json) Json {
+    fnName := fn.text("functionName")
+    var fields = Json {
+        name: fnName,
+        description: fn.text("description"),
+        region,
+        runtime: fn.text("runtime"),
+        handler: fn.text("handler"),
+        state: fn.text("state"),
+        lastModified: fn.text("lastModifiedTime"),
+        createdAt: fn.text("createdTime")
+    }
+    if fn.get("memorySize").kind() == "number" { fields = fields.set("memoryMb", fn.get("memorySize")) }
+    if fn.get("cpu").kind() == "number" { fields = fields.set("cpu", fn.get("cpu")) }
+    if fn.get("timeout").kind() == "number" { fields = fields.set("timeoutSeconds", fn.get("timeout")) }
+    return makeResource(
+        accountId,
+        "fc-function",
+        region + "/" + fnName,
+        fnName,
+        fields,
+        Json { arn: fn.text("functionArn") },
+        fn.text("createdTime"),
+        "",
+        ""
+    )
+}
+
+export func listFunctions(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    accountId: string,
+    regionHint: string
+) Json {
+    res := perRegion(apiCfg, httpService, homeRegion, configuredRegions, cache, "fc", regionHint, (region: string) => {
+        pRes := nextTokens("ListFunctions", "functions", 100, true, (token: string) => {
+            var query = Json { limit: 100 }
+            if token != "" { query = query.set("nextToken", jsonValue(token)) }
+            r := aliRoa(apiCfg, httpService, Json {
+                product: "fc",
+                region,
+                action: "ListFunctions",
+                method: "GET",
+                path: "/2023-03-30/functions",
+                query
+            })
+            if !r.flag("ok") { return r }
+            data := r.get("data")
+            return Json {
+                ok: true,
+                container: data,
+                listKey: "functions",
+                next: data.text("nextToken"),
+                total: 0
+            }
+        })
+        if !pRes.flag("ok") { return pRes }
+        var wrapped: Json[] = []
+        for fn in pRes.rows("items") { wrapped.push(Json { fn, region }) }
+        return Json { ok: true, items: wrapped }
+    })
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for entry in res.rows("items") {
+        out.push(mapFunction(accountId, entry.text("region"), entry.get("fn")))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func functionHttpUrl(apiCfg: Json, httpService: HttpHostServices, region: string, name: string) Json {
+    res := aliRoa(apiCfg, httpService, Json {
+        product: "fc",
+        region,
+        action: "ListTriggers",
+        method: "GET",
+        path: "/2023-03-30/functions/" + name + "/triggers",
+        query: Json { limit: 100 }
+    })
+    if !res.flag("ok") { return res }
+    for t in res.get("data").rows("triggers") {
+        ht := t.get("httpTrigger")
+        if ht.kind() == "object" && ht.text("urlInternet") != "" {
+            return Json { ok: true, url: ht.text("urlInternet") }
+        }
+    }
+    return Json { ok: true, url: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Alidns
+
+export func describeDomains(apiCfg: Json, httpService: HttpHostServices) Json {
+    return pageNumbers("DescribeDomains", "Domains.Domain", 100, (page: number) => {
+        r := aliRpc(apiCfg, httpService, "alidns", "", "DescribeDomains", Json {
+            PageNumber: page,
+            PageSize: 100,
+            Lang: "en"
+        }, false)
+        if !r.flag("ok") { return r }
+        data := r.get("data")
+        return Json {
+            ok: true,
+            container: data.get("Domains"),
+            listKey: "Domain",
+            hasTotal: data.get("TotalCount").kind() == "number",
+            total: data.num("TotalCount")
+        }
+    })
+}
+
+export func listDomains(apiCfg: Json, httpService: HttpHostServices, accountId: string) Json {
+    dRes := describeDomains(apiCfg, httpService)
+    if !dRes.flag("ok") {
+        return keepRowsWhenRefused(dRes)
+    }
+    var out: Json[] = []
+    for d in dRes.rows("items") {
+        dName := d.text("DomainName")
+        ns := d.get("DnsServers").kind() == "object" ? joinNonEmpty(d.get("DnsServers").rows("DnsServer")) : ""
+        var fields = Json {
+            name: dName,
+            nameservers: ns,
+            edition: d.text("VersionName"),
+            remark: d.text("Remark"),
+            createdAt: d.text("CreateTime")
+        }
+        if d.get("RecordCount").kind() == "number" {
+            fields = fields.set("recordCount", d.get("RecordCount"))
+        }
+        out.push(makeResource(
+            accountId,
+            "dns-domain",
+            dName,
+            dName,
+            fields,
+            Json { nameservers: ns, id: d.text("DomainId") },
+            d.text("CreateTime"),
+            "",
+            ""
+        ))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func mapRecord(accountId: string, domain: string, r: Json) Json {
+    rr := r.text("RR") != "" ? r.text("RR") : "@"
+    recType := r.text("Type")
+    recId := r.text("RecordId")
+    var fields = Json {
+        name: rr,
+        "type": recType,
+        content: r.text("Value"),
+        line: r.text("Line"),
+        status: r.text("Status"),
+        domain
+    }
+    if r.get("TTL").kind() == "number" { fields = fields.set("ttl", r.get("TTL")) }
+    if recType == "MX" && r.get("Priority").kind() == "number" {
+        fields = fields.set("priority", r.get("Priority"))
+    }
+    return makeResource(
+        accountId,
+        "dns-record",
+        domain + "/" + recId,
+        trim(rr + " " + recType),
+        fields,
+        Json {},
+        "",
+        "dns-domain",
+        domain
+    )
+}
+
+export func recordsOf(apiCfg: Json, httpService: HttpHostServices, accountId: string, domain: string) Json {
+    pRes := pageNumbers("DescribeDomainRecords", "DomainRecords.Record", 500, (page: number) => {
+        r := aliRpc(apiCfg, httpService, "alidns", "", "DescribeDomainRecords", Json {
+            DomainName: domain,
+            PageNumber: page,
+            PageSize: 500,
+            Lang: "en"
+        }, false)
+        if !r.flag("ok") { return r }
+        data := r.get("data")
+        return Json {
+            ok: true,
+            container: data.get("DomainRecords"),
+            listKey: "Record",
+            hasTotal: data.get("TotalCount").kind() == "number",
+            total: data.num("TotalCount")
+        }
+    })
+    if !pRes.flag("ok") { return pRes }
+    var out: Json[] = []
+    for r in pRes.rows("items") {
+        out.push(mapRecord(accountId, domain, r))
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listRecords(apiCfg: Json, httpService: HttpHostServices, accountId: string) Json {
+    dRes := describeDomains(apiCfg, httpService)
+    if !dRes.flag("ok") {
+        return keepRowsWhenRefused(dRes)
+    }
+    var out: Json[] = []
+    for d in dRes.rows("items") {
+        rRes := recordsOf(apiCfg, httpService, accountId, d.text("DomainName"))
+        if !rRes.flag("ok") {
+            return keepRowsWhenRefused(rRes)
+        }
+        for rec in rRes.rows("items") { out.push(rec) }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ---------------------------------------------------------------------------
+// RAM
+
+export func ramUserResource(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    accountId: string,
+    u: Json,
+    strictDetail: bool
+) Json {
+    userName := u.text("UserName")
+    keysRes := aliRpc(apiCfg, httpService, "ram", "", "ListAccessKeys", Json { UserName: userName }, false)
+    var hasKeys = false
+    var keys: Json[] = []
+    if keysRes.flag("ok") {
+        hasKeys = true
+        akObj := keysRes.get("data").get("AccessKeys")
+        if akObj.kind() == "object" { keys = akObj.rows("AccessKey") }
+    } else if strictDetail && !isNoDetailResult(keysRes) {
+        return keysRes
+    }
+
+    polRes := aliRpc(apiCfg, httpService, "ram", "", "ListPoliciesForUser", Json { UserName: userName }, false)
+    var hasPolicies = false
+    var policies: string[] = []
+    if polRes.flag("ok") {
+        hasPolicies = true
+        pObj := polRes.get("data").get("Policies")
+        if pObj.kind() == "object" {
+            for p in pObj.rows("Policy") {
+                if p.text("PolicyName") != "" { policies.push(p.text("PolicyName")) }
+            }
+        }
+    } else if strictDetail && !isNoDetailResult(polRes) {
+        return polRes
+    }
+
+    fullRes := aliRpc(apiCfg, httpService, "ram", "", "GetUser", Json { UserName: userName }, false)
+    var user = u
+    if fullRes.flag("ok") {
+        fullUser := fullRes.get("data").get("User")
+        if fullUser.kind() == "object" {
+            user = u.merge(fullUser)
+        }
+    } else if strictDetail && !isNoDetailResult(fullRes) {
+        return fullRes
+    }
+
+    dispName := user.text("DisplayName")
+    var fields = Json {
+        name: user.text("UserName"),
+        displayName: dispName,
+        email: user.text("Email"),
+        comments: user.text("Comments"),
+        userId: user.text("UserId"),
+        lastLoginAt: user.text("LastLoginDate"),
+        createdAt: user.text("CreateDate")
+    }
+    if hasKeys {
+        var keyLabels: string[] = []
+        var activeCount = 0
+        for k in keys {
+            st := k.text("Status") != "" ? k.text("Status") : "?"
+            keyLabels.push(k.text("AccessKeyId") + " (" + st + ")")
+            if k.text("Status") == "Active" { activeCount = activeCount + 1 }
+        }
+        fields = fields.set("accessKeys", jsonValue(join(keyLabels, ", ")))
+        fields = fields.set("activeKeyCount", jsonValue(activeCount))
+    }
+    if hasPolicies {
+        fields = fields.set("policies", jsonValue(join(policies, ", ")))
+        fields = fields.set("isAdmin", jsonValue(includes(policies, "AdministratorAccess")))
+    }
+
+    return Json {
+        ok: true,
+        resource: makeResource(
+            accountId,
+            "ram-user",
+            user.text("UserName"),
+            dispName != "" ? dispName : user.text("UserName"),
+            fields,
+            Json { userId: user.text("UserId") },
+            user.text("CreateDate"),
+            "",
+            ""
+        )
+    }
+}
+
+const MAX_RAM_USER_PAGES = 50
+
+func listRawRamUsers(apiCfg: Json, httpService: HttpHostServices) Json {
+    var users: Json[] = []
+    var marker = ""
+    var i = 0
+    for i < MAX_RAM_USER_PAGES {
+        var params = Json { MaxItems: 1000 }
+        if marker != "" { params = params.set("Marker", jsonValue(marker)) }
+        res := aliRpc(apiCfg, httpService, "ram", "", "ListUsers", params, false)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        checked := requireListPage(data.get("Users").kind() == "object" ? data.get("Users") : Json {}, vendorName(), "ListUsers", "User")
+        if !checked.flag("ok") {
+            return Json { ok: false, error: checked.text("error") }
+        }
+        for u in checked.rows("items") { users.push(u) }
+        if !data.flag("IsTruncated") {
+            return Json { ok: true, items: users }
+        }
+        marker = data.text("Marker")
+        if marker == "" {
+            pErr := listPageError(vendorName(), "ListUsers", "Users.User", jsonValue(null), jsonValue(null))
+            return Json { ok: false, error: pErr.errorMessage() }
+        }
+        i = i + 1
+    }
+    tErr := listTruncatedError(vendorName(), "ListUsers", users.length, MAX_RAM_USER_PAGES, 0)
+    return Json { ok: false, error: tErr.errorMessage() }
+}
+
+export func listRamUsers(apiCfg: Json, httpService: HttpHostServices, accountId: string) Json {
+    rawRes := listRawRamUsers(apiCfg, httpService)
+    if !rawRes.flag("ok") {
+        return keepRowsWhenRefused(rawRes)
+    }
+    var out: Json[] = []
+    for u in rawRes.rows("items") {
+        rRes := ramUserResource(apiCfg, httpService, accountId, u, true)
+        if !rRes.flag("ok") { return rRes }
+        out.push(rRes.get("resource"))
+    }
+    return Json { ok: true, items: out }
+}

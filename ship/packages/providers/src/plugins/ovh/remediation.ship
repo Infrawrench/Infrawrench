@@ -1,0 +1,77 @@
+import {
+    remediationDateStamp,
+    remediationField,
+    remediationId,
+    shellQuote
+} from "@infrawrench/ship-plugin-base"
+
+func projectPlaceholder() Json {
+    return Json {
+        name: "OVH_CLOUD_PROJECT",
+        description: "OVHcloud Public Cloud project ID (service name) for this account"
+    }
+}
+
+func projectFlag() string {
+    return "--cloud-project \"$OVH_CLOUD_PROJECT\""
+}
+
+func extractId(resource: Json) string {
+    extId := resource.text("externalId")
+    if extId != "" { return extId }
+    return remediationId("", resource.text("id"))
+}
+
+export func ovhRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind == "idle-commitment" || kind == "oversized" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    id := extractId(resource)
+    if id == "" { return [] }
+    rtId := resource.text("resourceTypeId")
+    proj := projectPlaceholder()
+    flag := projectFlag()
+
+    if kind == "sleep-schedule" {
+        if rtId != "instance" { return [] }
+        return [
+            Json {
+                tool: "ovhcloud",
+                command: "ovhcloud cloud instance stop " + shellQuote(id) + " " + flag,
+                description: "Stop the instance (OVHcloud keeps billing a stopped instance at the full rate; only shelving stops the compute charge).",
+                destructive: false,
+                placeholders: [proj]
+            },
+            Json {
+                tool: "ovhcloud",
+                command: "ovhcloud cloud instance start " + shellQuote(id) + " " + flag,
+                description: "Start the instance again.",
+                destructive: false,
+                placeholders: [proj]
+            }
+        ]
+    }
+
+    if rtId != "volume" { return [] }
+    fields := resource.get("fields")
+    fName := remediationField(fields, "name")
+    base := fName != "" ? fName : (resource.text("displayName") != "" ? resource.text("displayName") : id)
+    snapshot := base + "-pre-delete-" + remediationDateStamp()
+    return [
+        Json {
+            tool: "ovhcloud",
+            command: "ovhcloud cloud storage block snapshot create " + shellQuote(id) + " --name " + shellQuote(snapshot) + " --wait " + flag,
+            description: "Snapshot the volume so its data can be restored later.",
+            destructive: false,
+            placeholders: [proj]
+        },
+        Json {
+            tool: "ovhcloud",
+            command: "ovhcloud cloud storage block volume delete " + shellQuote(id) + " " + flag,
+            description: "Delete the unattached volume and all of its data.",
+            destructive: true,
+            placeholders: [proj]
+        }
+    ]
+}

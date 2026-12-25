@@ -1,0 +1,70 @@
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { dateLabel, textOr } from "../records"
+import { Assets } from "./Assets"
+import { ReadinessHost } from "./model"
+
+func repositoryLines(row: Json) string[] {
+    last := row.get("lastScan")
+    current := row.get("runningScan")
+    var lines: string[] = []
+    if !row.flag("enabled") { lines.push("Scanning is off") }
+    if current.present() { lines.push("Scanning " + substring(current.text("commitSha"),0,7) + "…") }
+    else if row.text("scanRequestedAt") != "" { lines.push("Waiting to scan…") }
+    if last.present() {
+        when := dateLabel(textOr(last.text("finishedAt"),last.text("startedAt")),"instant")
+        lines.push("Scanned " + substring(last.text("commitSha"),0,7) + " on " + when)
+    } else if !current.present() && row.text("scanRequestedAt") == "" { lines.push("Not scanned yet") }
+    return lines
+}
+
+export func RepositoryRow(host: ReadinessHost, row: Json, expanded: bool, busy: string, revision: number, open: (location: string) => void, expand: (id: string) => void, refresh: () => void, commit: (action: string, id: string, body: string) => void) {
+    id := row.text("id")
+    statuses := row.get("counts").get("byStatus")
+    leaks := row.num("leakedPrivateKeys")
+    active := row.get("runningScan").present() || row.text("scanRequestedAt") != ""
+    var confirm = ""
+    action := "text-xs text-on-surface-tertiary hover:text-on-surface disabled:opacity-50"
+    return (
+        <div class="flex flex-col border-b border-border shrink-0">
+            <div class="flex flex-wrap gap-6 items-start px-3 py-2.5">
+                <div class="flex flex-col flex-1 min-w-48">
+                    <button class="text-left text-sm font-medium text-on-surface hover:underline" ariaExpanded={expanded} onClick={() => { expand(expanded ? "" : id) }}>{row.text("repo")}</button>
+                    {row.text("defaultBranch") != "" ? (<span class="font-mono text-xs text-on-surface-tertiary">{row.text("defaultBranch")}</span>) : null}
+                    {leaks > 0 ? (<span class="text-xs text-danger">{leaks == 1 ? "1 private key committed" : "" + leaks + " private keys committed"}</span>) : null}
+                </div>
+                <div class="flex flex-col min-w-48">
+                    {repositoryLines(row).map((line) => (<span class="text-xs text-on-surface-secondary">{line}</span>))}
+                    {row.get("lastScan").rows("capsHit").length > 0 ? (<span class="text-xs text-warning">Partial scan</span>) : null}
+                    {row.text("lastError") != "" ? (<p class="text-xs text-danger break-words">{row.text("lastError")}</p>) : null}
+                </div>
+                <div class="flex items-center gap-1 text-xs">
+                    <span ariaLabel={"" + statuses.num("vulnerable") + " vulnerable"} class="px-2 py-0.5 bg-red-500/10 text-danger rounded-md">{"" + statuses.num("vulnerable")}</span>
+                    <span ariaLabel={"" + statuses.num("unknown") + " unknown"} class="px-2 py-0.5 bg-amber-500/10 text-warning rounded-md">{"" + statuses.num("unknown")}</span>
+                    <span ariaLabel={"" + row.num("dismissedCount") + " dismissed"} class="px-2 py-0.5 text-on-surface-tertiary border border-border rounded-md">{"" + row.num("dismissedCount")}</span>
+                </div>
+                <div class="flex items-center gap-3">
+                    {host.write ? (
+                        <button class={action} disabled={active || !row.flag("enabled") || busy != ""} onClick={() => { commit("refresh",id,"") }}>
+                            {busy == "refresh/" + id ? "Asking…" : "Scan now"}
+                        </button>
+                    ) : null}
+                    {host.configure ? (
+                        <div class="flex items-center gap-3">
+                            <button disabled={busy != ""} class={action} onClick={() => { commit("enable",id,Json { enabled: !row.flag("enabled") }.encode()) }}>{row.flag("enabled") ? "Turn off" : "Turn on"}</button>
+                            <button disabled={busy != ""} class="text-xs text-danger" onClick={() => { confirm = id }}>Remove</button>
+                        </div>
+                    ) : null}
+                </div>
+            </div>
+            {host.configure && confirm != "" && id == confirm ? (
+                <div class="flex items-center gap-3 px-3 pb-3 text-xs">
+                    <span>{"Remove " + row.text("repo") + " from the inventory?"}</span>
+                    <button disabled={busy != ""} class="text-danger" onClick={() => { confirm = ""; commit("delete",id,"") }}>Confirm</button>
+                    <button onClick={() => { confirm = "" }}>Cancel</button>
+                </div>
+            ) : null}
+            {expanded ? (<Assets host={host} revision={revision} held={false} repository={id} local={jsonValue(null)} open={open} changed={refresh} />) : null}
+        </div>
+    )
+}

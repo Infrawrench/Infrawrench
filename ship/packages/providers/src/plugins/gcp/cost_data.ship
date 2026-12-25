@@ -1,0 +1,377 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { trim, contains } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { dict, Dict } from "std/collections"
+import { fetchAccessToken, gcpRawHttp } from "./api"
+
+const BQ_BASE = "https://bigquery.googleapis.com/bigquery/v2"
+const BILLING_EXPORT_SETUP_URL = "https://cloud.google.com/billing/docs/how-to/export-data-bigquery"
+
+export func classifyGcpAiService(service: string) Json {
+    if service == "" { return jsonValue(null) }
+    if testPattern("vertex ai", "i", service) { return Json { provider: "vertex" } }
+    if testPattern("gemini api|generative language", "i", service) { return Json { provider: "gemini" } }
+    return jsonValue(null)
+}
+
+func allocateProportionally(total: number, weights: number[]) Json {
+    if !finite(total) { return jsonValue(null) }
+    var sumW = 0
+    var last = -1
+    var i = 0
+    for i < weights.length {
+        w := weights[i]
+        if !finite(w) || w < 0 { return jsonValue(null) }
+        sumW = sumW + w
+        if w > 0 { last = i }
+        i = i + 1
+    }
+    if last < 0 || sumW <= 0 { return jsonValue(null) }
+    var shares: number[] = []
+    var j = 0
+    for j < weights.length {
+        shares.push(0)
+        j = j + 1
+    }
+    var assigned = 0
+    var k = 0
+    for k < weights.length {
+        if k != last {
+            share := (weights[k] / sumW) * total
+            shares[k] = share
+            assigned = assigned + share
+        }
+        k = k + 1
+    }
+    shares[last] = total - assigned
+    return jsonValue(shares)
+}
+
+func cellVal(row: Json, idx: number) string {
+    if idx < 0 { return "" }
+    fArr := row.rows("f")
+    if idx >= fArr.length { return "" }
+    v := fArr[idx].get("v")
+    if !v.present() || v.kind() == "null" { return "" }
+    return v.asText()
+}
+
+func numVal(raw: string) number {
+    if raw == "" { return 0 }
+    n := parseNumber(raw)
+    return finite(n) ? n : 0
+}
+
+func colIndex(cols: string[], name: string) number {
+    var i = 0
+    for c in cols {
+        if c == name { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+func collectRows(page: Json, columns: string[], out: Json[]) void {
+    dayIdx := colIndex(columns, "day")
+    serviceIdx := colIndex(columns, "service")
+    regionIdx := colIndex(columns, "region")
+    projectIdx := colIndex(columns, "project_id")
+    currencyIdx := colIndex(columns, "currency")
+    costIdx := colIndex(columns, "net_cost")
+    listIdx := colIndex(columns, "list_cost")
+    listMissingIdx := colIndex(columns, "list_missing")
+    resourceCudIdx := colIndex(columns, "cud_resource")
+    spendCudIdx := colIndex(columns, "cud_spend")
+    resourceWeightIdx := colIndex(columns, "weight_resource")
+    spendWeightIdx := colIndex(columns, "weight_spend")
+
+    for r in page.rows("rows") {
+        date := cellVal(r, dayIdx)
+        amtRaw := cellVal(r, costIdx)
+        amount := amtRaw == "" ? 0 : parseNumber(amtRaw)
+        if date == "" || !finite(amount) { continue }
+
+        resourceCud := resourceCudIdx < 0 ? 0 : numVal(cellVal(r, resourceCudIdx))
+        spendCud := spendCudIdx < 0 ? 0 : numVal(cellVal(r, spendCudIdx))
+        resourceWeight := resourceWeightIdx < 0 ? 0 : numVal(cellVal(r, resourceWeightIdx))
+        spendWeight := spendWeightIdx < 0 ? 0 : numVal(cellVal(r, spendWeightIdx))
+
+        if amount == 0 && resourceCud == 0 && spendCud == 0 && resourceWeight == 0 && spendWeight == 0 {
+            continue
+        }
+
+        projectId := cellVal(r, projectIdx)
+        cur := cellVal(r, currencyIdx)
+        var row = Json {
+            date,
+            service: cellVal(r, serviceIdx),
+            region: cellVal(r, regionIdx),
+            currency: cur != "" ? cur : "USD",
+            amount
+        }
+        if projectId != "" {
+            row = row.set("resourceId", jsonValue(projectId))
+            row = row.set("tags", Json { project: projectId })
+        }
+        if listIdx >= 0 && listMissingIdx >= 0 {
+            lmRaw := cellVal(r, listMissingIdx)
+            lm := lmRaw == "" ? 1 : parseNumber(lmRaw)
+            if lm == 0 {
+                lv := parseNumber(cellVal(r, listIdx))
+                if finite(lv) {
+                    row = row.set("listAmount", jsonValue(lv))
+                }
+            }
+        }
+        out.push(Json {
+            row,
+            resourceCud,
+            spendCud,
+            resourceWeight,
+            spendWeight
+        })
+    }
+}
+
+func blendPoolPass(lines: Json[], mode: string) Dict<number> {
+    var pools: Dict<number[]> = dict<number[]>()
+    var i = 0
+    for l in lines {
+        cud := mode == "resource" ? l.num("resourceCud") : l.num("spendCud")
+        wt := mode == "resource" ? l.num("resourceWeight") : l.num("spendWeight")
+        if cud != 0 || wt != 0 {
+            row := l.get("row")
+            key := mode == "resource"
+                ? row.text("date") + "\u0000" + row.text("currency") + "\u0000" + row.text("region")
+                : row.text("date") + "\u0000" + row.text("currency")
+            var list = pools.getOr(key, [])
+            list.push(i)
+            pools.put(key, list)
+        }
+        i = i + 1
+    }
+
+    var into: Dict<number> = dict<number>()
+    for key in pools.keys() {
+        indices := pools.getOr(key, [])
+        var total = 0
+        var weights: number[] = []
+        for idx in indices {
+            l := lines[idx]
+            total = total + (mode == "resource" ? l.num("resourceCud") : l.num("spendCud"))
+            weights.push(mode == "resource" ? l.num("resourceWeight") : l.num("spendWeight"))
+        }
+        if total == 0 { continue }
+        sharesVal := allocateProportionally(total, weights)
+        if sharesVal.kind() != "array" { continue }
+        shares := sharesVal.list()
+        var j = 0
+        for idx in indices {
+            into.put("" + idx, shares[j].asNum())
+            j = j + 1
+        }
+    }
+    return into
+}
+
+export func blendGcpLines(lines: Json[]) Json[] {
+    resourceShare := blendPoolPass(lines, "resource")
+    spendShare := blendPoolPass(lines, "spend")
+    var out: Json[] = []
+    var i = 0
+    for l in lines {
+        k := "" + i
+        hasR := resourceShare.has(k)
+        hasS := spendShare.has(k)
+        row := l.get("row")
+        amt := row.num("amount")
+        if !hasR && !hasS {
+            if amt != 0 { out.push(row) }
+        } else {
+            rDelta := hasR ? l.num("resourceCud") - resourceShare.getOr(k, 0) : 0
+            sDelta := hasS ? l.num("spendCud") - spendShare.getOr(k, 0) : 0
+            blended := amt - rDelta - sDelta
+            if amt != 0 || blended != 0 {
+                out.push(row.set("blendedAmount", jsonValue(blended)))
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+func buildCostQuery(table: string, blended: bool, withList: bool) string {
+    if !blended {
+        listPart := withList ? ", SUM(cost_at_list) AS list_cost, COUNTIF(cost_at_list IS NULL) AS list_missing " : " "
+        return "SELECT DATE(usage_start_time) AS day, " +
+            "IFNULL(service.description, \"\") AS service, " +
+            "IFNULL(location.region, \"\") AS region, " +
+            "IFNULL(project.id, \"\") AS project_id, " +
+            "currency, " +
+            "SUM(cost) + SUM(IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0)) AS net_cost" +
+            listPart +
+            "FROM `" + table + "` " +
+            "WHERE DATE(usage_start_time) BETWEEN @from_date AND @to_date " +
+            "GROUP BY day, service, region, project_id, currency " +
+            "ORDER BY day"
+    }
+    l1 := withList ? "cost_at_list, " : ""
+    l2 := withList ? "SUM(l.cost_at_list) AS list_cost, COUNTIF(l.cost_at_list IS NULL) AS list_missing, " : ""
+    return "WITH lines AS (SELECT DATE(usage_start_time) AS day, " +
+        "IFNULL(service.description, \"\") AS service, " +
+        "IFNULL(location.region, \"\") AS region, " +
+        "IFNULL(project.id, \"\") AS project_id, " +
+        "currency, IFNULL(sku.id, \"\") AS sku_id, cost, " + l1 +
+        "IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c), 0) AS credits, " +
+        "IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c WHERE c.type = 'COMMITTED_USAGE_DISCOUNT'), 0) AS cud_resource, " +
+        "IFNULL((SELECT SUM(c.amount) FROM UNNEST(credits) c WHERE c.type = 'COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE'), 0) AS cud_spend " +
+        "FROM `" + table + "` " +
+        "WHERE DATE(usage_start_time) BETWEEN @from_date AND @to_date), " +
+        "resource_skus AS (SELECT DISTINCT day, region, currency, sku_id FROM lines WHERE cud_resource != 0), " +
+        "spend_skus AS (SELECT DISTINCT day, currency, sku_id FROM lines WHERE cud_spend != 0) " +
+        "SELECT l.day AS day, l.service AS service, l.region AS region, " +
+        "l.project_id AS project_id, l.currency AS currency, " +
+        "SUM(l.cost) + SUM(l.credits) AS net_cost, " + l2 +
+        "SUM(l.cud_resource) AS cud_resource, SUM(l.cud_spend) AS cud_spend, " +
+        "SUM(IF(r.sku_id IS NULL, 0, l.cost)) AS weight_resource, " +
+        "SUM(IF(s.sku_id IS NULL, 0, l.cost)) AS weight_spend " +
+        "FROM lines l " +
+        "LEFT JOIN resource_skus r ON r.day = l.day AND r.region = l.region AND r.currency = l.currency AND r.sku_id = l.sku_id " +
+        "LEFT JOIN spend_skus s ON s.day = l.day AND s.currency = l.currency AND s.sku_id = l.sku_id " +
+        "GROUP BY day, service, region, project_id, currency " +
+        "ORDER BY day"
+}
+
+func runCostQuery(
+    ctx: Json,
+    httpService: HttpHostServices,
+    query: string,
+    fromDate: string,
+    toDate: string,
+    rejectable: bool
+) Json {
+    tokRes := fetchAccessToken(ctx.get("key"), httpService)
+    if !tokRes.flag("ok") { return tokRes }
+    tok := tokRes.text("token")
+    project := ctx.text("project")
+    hdrs := Json { Authorization: "Bearer " + tok, "Content-Type": "application/json" }
+
+    body := Json {
+        query,
+        useLegacySql: false,
+        parameterMode: "NAMED",
+        queryParameters: [
+            Json { name: "from_date", parameterType: Json { "type": "DATE" }, parameterValue: Json { value: fromDate } },
+            Json { name: "to_date", parameterType: Json { "type": "DATE" }, parameterValue: Json { value: toDate } }
+        ],
+        maxResults: 10000,
+        timeoutMs: 30000
+    }
+
+    res := gcpRawHttp(httpService, "POST", BQ_BASE + "/projects/" + project + "/queries", hdrs, body.encode(), true)
+    if !res.flag("ok") {
+        if rejectable && res.num("status") == 400 {
+            return Json { ok: false, rejected: true, error: res.text("rawBody") }
+        }
+        return Json { ok: false, rejected: false, error: "GCP cost query failed " + res.num("status") + ": " + res.text("rawBody") }
+    }
+    var page = readJson(res.text("rawBody"))
+    jobRef := page.get("jobReference")
+    jobId := jobRef.text("jobId")
+    jobLoc := jobRef.text("location")
+
+    for !page.flag("jobComplete") {
+        if jobId == "" {
+            return Json { ok: false, rejected: false, error: "GCP cost query: BigQuery response is missing a job reference" }
+        }
+        var pollUrl = BQ_BASE + "/projects/" + project + "/queries/" + jobId + "?maxResults=10000&timeoutMs=10000"
+        if jobLoc != "" { pollUrl = pollUrl + "&location=" + encodeUrlComponent(jobLoc) }
+        pRes := gcpRawHttp(httpService, "GET", pollUrl, hdrs, "", false)
+        if !pRes.flag("ok") {
+            return Json { ok: false, rejected: false, error: "GCP cost query poll failed " + pRes.num("status") + ": " + pRes.text("rawBody") }
+        }
+        page = readJson(pRes.text("rawBody"))
+    }
+
+    var columns: string[] = []
+    for fld in page.get("schema").rows("fields") {
+        columns.push(fld.text("name"))
+    }
+    var lines: Json[] = []
+    collectRows(page, columns, lines)
+
+    var pageToken = page.text("pageToken")
+    for pageToken != "" {
+        if jobId == "" {
+            return Json { ok: false, rejected: false, error: "GCP cost query: BigQuery response is missing a job reference" }
+        }
+        var nextUrl = BQ_BASE + "/projects/" + project + "/queries/" + jobId + "?maxResults=10000&timeoutMs=10000"
+        if jobLoc != "" { nextUrl = nextUrl + "&location=" + encodeUrlComponent(jobLoc) }
+        nextUrl = nextUrl + "&pageToken=" + encodeUrlComponent(pageToken)
+        nRes := gcpRawHttp(httpService, "GET", nextUrl, hdrs, "", false)
+        if !nRes.flag("ok") {
+            return Json { ok: false, rejected: false, error: "GCP cost query page failed " + nRes.num("status") + ": " + nRes.text("rawBody") }
+        }
+        nextPage := readJson(nRes.text("rawBody"))
+        collectRows(nextPage, columns, lines)
+        pageToken = nextPage.text("pageToken")
+    }
+
+    return Json { ok: true, lines }
+}
+
+export func fetchGcpCostData(ctx: Json, httpService: HttpHostServices, billingExportTable: string, dateRange: Json) Json {
+    table := trim(billingExportTable)
+    project := ctx.text("project")
+    if table == "" {
+        return Json {
+            ok: false,
+            error: "GCP has no spend API. Costs come from the Cloud Billing \"standard usage cost\" export to BigQuery. Turn the export on, then paste its project.dataset.table into the account's \"Billing export table\" field."
+        }
+    }
+    if !testPattern("^[\\w.-]+\\.[\\w$]+\\.[\\w$]+$", "", table) {
+        return Json {
+            ok: false,
+            error: "The billing export table \"" + table + "\" is not a valid project.dataset.table identifier. Copy it from the export's BigQuery dataset and edit the account. (" + BILLING_EXPORT_SETUP_URL + ")"
+        }
+    }
+    fromDate := dateRange.text("fromDate")
+    toDate := dateRange.text("toDate")
+    if !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", fromDate) || !testPattern("^\\d{4}-\\d{2}-\\d{2}$", "", toDate) {
+        return Json { ok: false, error: "GCP cost collection: invalid date range " + fromDate + ".." + toDate }
+    }
+
+    var blended = true
+    var withList = true
+    for true {
+        isLast := !blended && !withList
+        res := runCostQuery(ctx, httpService, buildCostQuery(table, blended, withList), fromDate, toDate, !isLast)
+        if res.flag("ok") {
+            rows := blendGcpLines(res.rows("lines"))
+            var tagged: Json[] = []
+            for row in rows {
+                ai := classifyGcpAiService(row.text("service"))
+                if ai.kind() == "object" {
+                    var tags = row.get("tags").kind() == "object" ? row.get("tags") : Json {}
+                    tags = tags.set("ai.provider", jsonValue(ai.text("provider")))
+                    tagged.push(row.set("tags", tags))
+                } else {
+                    tagged.push(row)
+                }
+            }
+            return Json { ok: true, rows: tagged }
+        }
+        if !res.flag("rejected") {
+            return res
+        }
+        if withList && (contains(res.text("error"), "cost_at_list") || !blended) {
+            withList = false
+        } else {
+            blended = false
+        }
+    }
+    return Json { ok: true, rows: [] }
+}

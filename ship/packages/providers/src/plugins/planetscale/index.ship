@@ -1,0 +1,110 @@
+import { embed } from "std/embed"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, HttpHostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createPlanetScaleClient } from "./client"
+import { parseStatusFeed as parsePlanetScaleStatusFeed } from "./status_feed"
+import { planetscaleTerraformExport, mapPlanetScaleTerraformResource } from "./terraform"
+import { completePlanetScaleOAuth } from "./oauth"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parsePlanetScaleStatusFeed(body)
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(planetscaleTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapPlanetScaleTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createPlanetScaleClient(creds, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parsePlanetScaleStatusFeed(body),
+        completeOAuthConnection: (tokens: Json, http: HttpHostServices) => completePlanetScaleOAuth(tokens, http),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract, replyOk, replyJson } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "planetscale")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "planetscale should declare resourceTypes")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            headers: Json { "content-type": "application/json" },
+            body: Json { data: [] }.encode()
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "empty credentials should return null")
+
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed with mock HTTP")
+                assertEq(replyJson(listReply).list().length, 0)
+
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":app-db",
+                    pluginId: "planetscale",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    displayName: "app-db",
+                    externalId: "app-db",
+                    fields: Json { name: "app-db", state: "ready" },
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "planetscale should expose parseStatusFeed")
+        if parseFeed != null {
+            emptyItems := parseFeed(Json { incidents: [] }.encode())
+            assertEq(emptyItems.length, 0)
+        }
+    }
+}

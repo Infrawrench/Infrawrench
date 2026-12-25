@@ -1,0 +1,84 @@
+import { jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+func statusPageUrl() string {
+    return "https://status.digitalocean.com"
+}
+
+func cityRegions(name: string) string[] {
+    if name == "Amsterdam" { return ["ams3"] }
+    if name == "Atlanta" { return ["atl1"] }
+    if name == "Bangalore" { return ["blr1"] }
+    if name == "Frankfurt" { return ["fra1"] }
+    if name == "London" { return ["lon1"] }
+    if name == "New York" { return ["nyc1", "nyc2", "nyc3"] }
+    if name == "San Francisco" { return ["sfo2", "sfo3"] }
+    if name == "Singapore" { return ["sgp1"] }
+    if name == "Sydney" { return ["syd1"] }
+    if name == "Toronto" { return ["tor1"] }
+    return []
+}
+
+func genAiTypes() string[] {
+    return [
+        "gen-ai-agent",
+        "gen-ai-knowledge-base",
+        "gen-ai-model-router",
+        "dedicated-inference",
+        "inference-batch"
+    ]
+}
+
+func productTypes(name: string) string[] {
+    if name == "Droplets" { return ["droplet", "autoscale-pool"] }
+    if name == "GPU Droplets" { return ["droplet"] }
+    if name == "Kubernetes" { return ["doks-cluster"] }
+    if name == "Managed Databases" { return ["managed-database"] }
+    if name == "Container Registry" { return ["container-registry"] }
+    if name == "Spaces" { return ["spaces-bucket"] }
+    if name == "Spaces CDN" { return ["cdn-endpoint"] }
+    if name == "Volumes" { return ["volume"] }
+    if name == "Network File Storage" { return ["nfs-share"] }
+    if name == "Load Balancers" { return ["load-balancer"] }
+    if name == "App Platform" { return ["app"] }
+    if name == "Monitoring" { return ["uptime-check"] }
+    if name == "VPC" { return ["vpc", "vpc-nat-gateway", "vpc-peering"] }
+    if name == "Networking" {
+        return ["vpc", "reserved-ip", "domain", "dns-record", "firewall", "certificate"]
+    }
+    if name == "DNS" { return ["domain", "dns-record"] }
+    if name == "GenAI Platform" || name == "Agentic Inference Cloud" {
+        return genAiTypes()
+    }
+    return []
+}
+
+func mapComponent(name: string) Json {
+    if testPattern("^[A-Z]{3}\\d$", "", name) {
+        return Json { regions: [toLower(name)] }
+    }
+    city := cityRegions(name)
+    if city.length > 0 {
+        return Json { regions: city }
+    }
+    types := productTypes(name)
+    if types.length > 0 {
+        return Json { services: [name], resourceTypes: types }
+    }
+    if name == "API" || name == "Cloud Control Panel" {
+        return Json { services: [name], providerWide: true }
+    }
+    if name == "Global" {
+        return Json { services: [] }
+    }
+    if name == "Billing" || name == "Support Center" || name == "Community" {
+        return jsonValue(null)
+    }
+    return Json { services: [name] }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, statusPageUrl(), (name: string) => mapComponent(name))
+}

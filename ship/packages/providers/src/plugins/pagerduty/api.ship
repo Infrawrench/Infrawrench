@@ -1,0 +1,214 @@
+import { jsonValue, readJson } from "std/json"
+import { join, startsWith, stripPrefix } from "std/str"
+import {
+    appendQuery,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func vendorName() string {
+    return "PagerDuty"
+}
+
+export func pageLimit() number {
+    return 100
+}
+
+export func maxPages() number {
+    return 100
+}
+
+export func restBase(region: string) string {
+    return region == "eu" ? "https://api.eu.pagerduty.com" : "https://api.pagerduty.com"
+}
+
+export func eventsBase(region: string) string {
+    return region == "eu" ? "https://events.eu.pagerduty.com/v2" : "https://events.pagerduty.com/v2"
+}
+
+export func webBase(subdomain: string) string {
+    return subdomain != "" ? "https://" + subdomain + ".pagerduty.com" : "https://app.pagerduty.com"
+}
+
+export func createPagerDutyContext(apiKey: string, bearer: bool, region: string, caCert: string) Json {
+    normRegion := region == "eu" ? "eu" : "us"
+    authHeader := bearer ? "Bearer " + apiKey : "Token token=" + apiKey
+    return Json {
+        apiKey,
+        bearer,
+        region: normRegion,
+        caCert,
+        headers: Json {
+            Accept: "application/vnd.pagerduty+json;version=2",
+            Authorization: authHeader
+        }
+    }
+}
+
+export func describeError(status: number, rawText: string, path: string) string {
+    var msg = rawText
+    parsed := readJson(rawText)
+    if parsed.kind() == "object" {
+        errObj := parsed.get("error")
+        if errObj.kind() == "object" {
+            var parts: string[] = []
+            if errObj.text("message") != "" { parts.push(errObj.text("message")) }
+            for e in errObj.rows("errors") {
+                if e.asText() != "" { parts.push(e.asText()) }
+            }
+            if parts.length > 0 { msg = join(parts, ": ") }
+        } else if parsed.text("message") != "" {
+            var parts: string[] = [parsed.text("message")]
+            for e in parsed.rows("errors") {
+                if e.asText() != "" { parts.push(e.asText()) }
+            }
+            msg = join(parts, ": ")
+        }
+    }
+    var hint = ""
+    if status == 401 {
+        hint = " Check the API key (Integrations, API Access Keys in PagerDuty), or reconnect the account if it was connected with PagerDuty."
+    } else if status == 403 {
+        hint = " The key cannot do this: a read-only key cannot change anything, and some objects need an admin's key."
+    } else if status == 429 {
+        hint = " PagerDuty is rate limiting this key; try again shortly."
+    }
+    bodyMsg := msg != "" ? msg : "(empty)"
+    return "PagerDuty API error " + status + " for " + path + ": " + bodyMsg + "." + hint
+}
+
+func extractRawErrorBody(res: Json, errorPath: string) string {
+    errMsg := res.text("error")
+    prefix := vendorName() + " API error " + res.num("status") + " for " + errorPath + ": "
+    if startsWith(errMsg, prefix) {
+        return stripPrefix(errMsg, prefix)
+    }
+    return errMsg
+}
+
+func pdRequest(
+    ctx: Json,
+    http: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    extraHeaders: Json
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: vendorName(),
+        url: restBase(ctx.text("region")) + fullPath,
+        errorPath: path,
+        method,
+        headers: ctx.get("headers"),
+        extraHeaders,
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, http)
+    if !res.flag("ok") {
+        st := res.num("status")
+        if st > 0 {
+            rawBody := extractRawErrorBody(res, path)
+            return Json {
+                ok: false,
+                status: st,
+                headers: res.get("headers"),
+                body: null,
+                error: describeError(st, rawBody, path)
+            }
+        }
+    }
+    return res
+}
+
+export func pdGet(ctx: Json, http: HttpHostServices, path: string, query: Json, extraHeaders: Json) Json {
+    return pdRequest(ctx, http, "GET", path, query, jsonValue(null), extraHeaders)
+}
+
+export func pdPost(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json, extraHeaders: Json) Json {
+    return pdRequest(ctx, http, "POST", path, query, body, extraHeaders)
+}
+
+export func pdPut(ctx: Json, http: HttpHostServices, path: string, query: Json, body: Json, extraHeaders: Json) Json {
+    return pdRequest(ctx, http, "PUT", path, query, body, extraHeaders)
+}
+
+export func pdDelete(ctx: Json, http: HttpHostServices, path: string, query: Json, extraHeaders: Json) Json {
+    return pdRequest(ctx, http, "DELETE", path, query, jsonValue(null), extraHeaders)
+}
+
+export func pdGetAll(
+    ctx: Json,
+    http: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    maxPagesLimit: number,
+    partial: bool
+) Json {
+    limitPages := maxPagesLimit > 0 ? maxPagesLimit : maxPages()
+    var all: Json[] = []
+    var offset = 0
+    var page = 0
+    for page < limitPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("limit", jsonValue(pageLimit())).set("offset", jsonValue(offset))
+        res := pdGet(ctx, http, path, q, Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, vendorName(), path, listKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, incomplete: true, error: checked.text("error"), items: [] }
+        }
+        for row in checked.rows("items") { all.push(row) }
+        hasMore := body.kind() == "object" && body.get("more").kind() == "boolean" && body.flag("more")
+        if !hasMore {
+            return Json { ok: true, items: all }
+        }
+        echoedLimit := body.get("limit").kind() == "number" && body.num("limit") > 0 ? body.num("limit") : pageLimit()
+        offset = offset + echoedLimit
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    trunc := listTruncatedError(vendorName(), path, all.length, limitPages, 0)
+    return Json { ok: false, status: 0, incomplete: true, error: trunc.errorMessage(), items: [] }
+}
+
+export func pdSendEvent(ctx: Json, http: HttpHostServices, body: Json) Json {
+    errorPath := "/v2/enqueue"
+    res := typedRestRequest(Json {
+        vendor: vendorName(),
+        url: eventsBase(ctx.text("region")) + "/enqueue",
+        errorPath,
+        method: "POST",
+        headers: Json { Accept: "application/json" },
+        body: body.encode(),
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "text"
+    }, http)
+    if !res.flag("ok") {
+        st := res.num("status")
+        if st > 0 {
+            rawBody := extractRawErrorBody(res, errorPath)
+            return Json { ok: false, status: st, error: describeError(st, rawBody, errorPath) }
+        }
+        return Json { ok: false, status: 0, error: res.text("error") }
+    }
+    raw := res.text("body")
+    parsed := raw != "" ? readJson(raw) : jsonValue(null)
+    if parsed.kind() == "object" && parsed.text("dedup_key") != "" {
+        return Json { ok: true, dedupKey: parsed.text("dedup_key") }
+    }
+    return Json { ok: true, dedupKey: body.text("dedup_key") }
+}

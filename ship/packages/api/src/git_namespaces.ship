@@ -1,0 +1,200 @@
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { contains, endsWith, len, toLower } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, timeOrNull } from "./auth"
+import { Outcome, alreadyThere, broken, done, findRow, findRows, refused } from "./found"
+import { gitForgeBase } from "./git_forge"
+import { orNull } from "./inventory"
+import { isTrue, planOf } from "./team"
+
+// An organization's place on the Git forge: its namespace, what a repository
+// there starts as, and what it holds. The forge is a site of its own that
+// reads and writes the same tables.
+
+const GIB = 1073741824
+const LONGEST_NAME = 39
+const SHORT_NAME = 6
+const MOST_REPOSITORIES = 500
+
+const RESERVED = [
+    "about", "account", "admin", "api", "app", "apps", "assets", "auth", "auth.md", "blog", "changes", "ci", "claim", "dashboard", "docs", "explore", "favicon.ico", "git", "help", "home", "infrawrench",
+    "issues", "login", "logout", "mcp", "mentions", "new", "notifications", "oauth", "onboarding", "organizations", "orgs", "pricing", "pulls", "raw", "repos", "reviews", "robots.txt", "search", "security",
+    "settings", "sign-in", "sign-out", "signup", "static", "status", "support", "terraform", "user", "users", "well-known", ".well-known"
+]
+const BOTS = ["claude", "cursor"]
+
+const SHORT_NAME_NEEDS_PLAN = "Short organisation names of 6 characters or fewer need a paid plan. Pick a name of 7 characters or more, or upgrade under Settings > Billing in the Infrawrench app, where an open source project can also verify for a free plan"
+
+// Bytes of private repositories the plan has in its price.
+export func includedGitBytes(paid: bool) number { return (paid ? 10 : 2) * GIB }
+
+func limitsFor(paid: bool) Json {
+    return Json { privateRepositories: paid ? jsonValue(null) : jsonValue(10), privateStorageBytes: (paid ? 100 : 2) * GIB, includedStorageBytes: includedGitBytes(paid) }
+}
+
+// Why nobody can have this name, or "". A platform admin may take a reserved one.
+func nameProblem(slug: string, mayReserve: bool) string {
+    lower := toLower(slug)
+    if !testPattern("^[A-Za-z0-9_][A-Za-z0-9._-]*$", "", slug) { return "Names use letters, digits, dots, dashes and underscores, and start with a letter, digit or underscore" }
+    if endsWith(lower, ".git") || endsWith(lower, ".wiki") { return "Names cannot end in .git or .wiki" }
+    if endsWith(slug, ".") || contains(slug, "..") { return "Names cannot end in a dot or contain two dots in a row" }
+    if includes(BOTS, lower) { return "That name belongs to a bot account" }
+    return includes(RESERVED, lower) && !mayReserve ? "That name is reserved" : ""
+}
+
+func pageOf(slug: string, repository: string) string {
+    return gitForgeBase() + "/" + encodeUrlComponent(slug) + (repository != "" ? "/" + encodeUrlComponent(repository) : "")
+}
+
+func namespaceJson(row: Json) Json {
+    return Json { slug: row.text("slug"), url: pageOf(row.text("slug"), ""), defaultVisibility: row.text("default_visibility"), createdAt: timeOrNull(row, "created_at"), renamedAt: timeOrNull(row, "renamed_at") }
+}
+
+const OF_ORG = "SELECT * FROM git_namespaces WHERE organization_id = $1"
+
+export func gitOverview(services: ApiServices, orgId: string, mayReserve: bool) Outcome {
+    namespace := findRow(services.db, OF_ORG, [jsonValue(orgId)])
+    if namespace.problem != "" { return broken("git", namespace.problem) }
+    used := findRow(
+        services.db,
+        "SELECT CAST(COUNT(*) AS double precision) AS repositories, CAST(COUNT(CASE WHEN r.visibility = 'private' THEN 1 END) AS double precision) AS private_repositories, CAST(COALESCE(SUM(r.size_bytes), 0) AS double precision) AS bytes, CAST(COALESCE(SUM(CASE WHEN r.visibility = 'private' THEN r.size_bytes END), 0) AS double precision) AS private_bytes FROM git_repositories r JOIN git_namespaces n ON n.id = r.namespace_id WHERE n.kind = 'org' AND n.organization_id = $1",
+        [jsonValue(orgId)]
+    )
+    if used.problem != "" { return broken("git", used.problem) }
+    paid := planOf(services, orgId).paid
+    return done(Json {
+        forgeUrl: gitForgeBase(),
+        namespace: namespace.row.present() ? namespaceJson(namespace.row) : jsonValue(null),
+        plan: paid ? "paid" : "free",
+        limits: limitsFor(paid),
+        usage: Json {
+            repositories: used.row.num("repositories"),
+            publicRepositories: used.row.num("repositories") - used.row.num("private_repositories"),
+            privateRepositories: used.row.num("private_repositories"),
+            storageBytes: used.row.num("bytes"),
+            privateStorageBytes: used.row.num("private_bytes")
+        },
+        reservedNamesAllowed: mayReserve
+    })
+}
+
+// Gives an organization its namespace, or renames the one it has, which moves
+// nothing: repositories go by id. `more` in the answer is { change, from }:
+// "claimed", "renamed" or "none". `byUserId` is "" for a key.
+export func setNamespace(services: ApiServices, orgId: string, slug: string, byUserId: string, mayReserve: bool) Outcome {
+    if len(slug) < 1 || len(slug) > LONGEST_NAME { return refused(400, "Invalid namespace") }
+    problem := nameProblem(slug, mayReserve)
+    if problem != "" { return refused(400, problem) }
+    lower := toLower(slug)
+    found := findRow(services.db, OF_ORG, [jsonValue(orgId)])
+    if found.problem != "" { return broken("git", found.problem) }
+    before := found.row.text("slug")
+    if before == slug { return changed(found.row, "none", "") }
+    // A change of case only is no new name.
+    if !mayReserve && len(slug) <= SHORT_NAME && toLower(before) != lower && !planOf(services, orgId).paid { return refused(400, SHORT_NAME_NEEDS_PLAN) }
+
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    // Someone is paying for it, or it is being kept for them.
+    held := findRow(services.db, "SELECT slug_lower FROM git_username_holds WHERE slug_lower = $1 AND expires_at > $2 UNION ALL SELECT slug_lower FROM git_username_reservations WHERE slug_lower = $3 AND applied_at IS NULL LIMIT 1", [jsonValue(lower), now, jsonValue(lower)])
+    if held.problem != "" { return broken("git", held.problem) }
+    if held.row.present() { return refused(409, "That name is taken") }
+
+    // Whether anybody has it is the unique index's answer.
+    if !found.row.present() {
+        added := findRow(
+            services.db,
+            "INSERT INTO git_namespaces (id, slug, slug_lower, kind, organization_id, display_name, claimed_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, 'org', $4, (SELECT display_name FROM organizations WHERE id = $5), $6, $7, $8) ON CONFLICT DO NOTHING RETURNING *",
+            [jsonValue(uuid()), jsonValue(slug), jsonValue(lower), jsonValue(orgId), jsonValue(orgId), orNull(byUserId), now, now]
+        )
+        if added.problem != "" { return broken("git", added.problem) }
+        if added.row.present() { return changed(added.row, "claimed", "") }
+        other := findRow(services.db, OF_ORG, [jsonValue(orgId)])
+        if other.problem != "" { return broken("git", other.problem) }
+        // Someone else here claimed one at the same moment, so this is a rename.
+        return other.row.present() ? setNamespace(services, orgId, slug, byUserId, mayReserve) : refused(409, "That name is taken")
+    }
+    renamed := findRow(services.db, "UPDATE git_namespaces SET slug = $1, slug_lower = $2, renamed_at = $3, updated_at = $4 WHERE id = $5 RETURNING *", [jsonValue(slug), jsonValue(lower), now, now, found.row.get("id")])
+    if alreadyThere(renamed.problem) { return refused(409, "That name is taken") }
+    if renamed.problem != "" { return broken("git", renamed.problem) }
+    return renamed.row.present() ? changed(renamed.row, "renamed", before) : refused(400, "The namespace is gone")
+}
+
+func changed(row: Json, change: string, before: string) Outcome {
+    return Outcome { value: namespaceJson(row), status: 200, problem: "", more: Json { change, "from": orNull(before) } }
+}
+
+export func setDefaultVisibility(services: ApiServices, orgId: string, visibility: string) Outcome {
+    if visibility != "public" && visibility != "private" { return refused(400, "Invalid Git settings") }
+    set := findRow(services.db, "UPDATE git_namespaces SET default_visibility = $1, updated_at = $2 WHERE organization_id = $3 RETURNING *", [jsonValue(visibility), jsonValue(isoFromMillis(currentMillis(services))), jsonValue(orgId)])
+    if set.problem != "" { return broken("git", set.problem) }
+    return set.row.present() ? done(namespaceJson(set.row)) : refused(404, "Claim a namespace first")
+}
+
+// The last push first, each with the newest run of its default branch. A
+// skipped run had nothing to do and says nothing about the branch.
+export func gitRepositories(services: ApiServices, orgId: string) Outcome {
+    found := findRows(
+        services.db,
+        "SELECT r.id, r.name, n.slug, r.description, r.visibility, r.archived, r.is_fork, r.default_branch, r.pushed_at, r.open_pull_requests_count, r.open_issues_count, CAST(r.size_bytes AS double precision) AS size_bytes, c.id AS run_id, c.status AS run_status, c.sha AS run_sha FROM git_repositories r JOIN git_namespaces n ON n.id = r.namespace_id LEFT JOIN ci_runs c ON c.id = (SELECT x.id FROM ci_runs x WHERE x.organization_id = $1 AND x.git_repository_id = r.id AND x.branch = r.default_branch AND x.status <> 'skipped' ORDER BY x.created_at DESC LIMIT 1) WHERE n.organization_id = $2 ORDER BY CASE WHEN r.pushed_at IS NULL THEN 1 ELSE 0 END, r.pushed_at DESC, r.name_lower LIMIT " + MOST_REPOSITORIES,
+        [jsonValue(orgId), jsonValue(orgId)]
+    )
+    if found.problem != "" { return broken("git", found.problem) }
+    var repositories: Json[] = []
+    for row in found.rows {
+        repositories.push(Json {
+            id: row.text("id"),
+            name: row.text("name"),
+            fullName: row.text("slug") + "/" + row.text("name"),
+            url: pageOf(row.text("slug"), row.text("name")),
+            description: row.get("description").present() ? row.get("description") : jsonValue(null),
+            visibility: row.text("visibility"),
+            archived: isTrue(row, "archived"),
+            isFork: isTrue(row, "is_fork"),
+            defaultBranch: row.text("default_branch"),
+            pushedAt: timeOrNull(row, "pushed_at"),
+            openBranches: row.num("open_pull_requests_count"),
+            openIssues: row.num("open_issues_count"),
+            sizeBytes: row.num("size_bytes"),
+            ci: row.text("run_id") != "" ? Json { status: row.text("run_status"), runId: row.text("run_id"), sha: row.text("run_sha") } : jsonValue(null)
+        })
+    }
+    return done(Json { repositories })
+}
+
+[cfg(test)]
+mod tests {
+    import { openSql, sqlClose } from "std/sql"
+    import { assert, assertEq } from "std/testing"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addOrganization } from "./identity"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func a_name_has_one_owner_and_short_ones_need_a_plan() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        services := ApiServices { db, baseUrl: "", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "", hostServices: HostServices {}, nowSec: () => 1766656800 }
+        for id in ["a", "b"] { addOrganization(services, id, "Org " + id, 0) }
+        said := (orgId: string, slug: string) => {
+            set := setNamespace(services, orgId, slug, "", false)
+            return set.problem != "" ? set.status + " " + set.problem : set.more.text("change")
+        }
+        assertEq(said("a", "acme"), "400 " + SHORT_NAME_NEEDS_PLAN)
+        assertEq(said("a", "Acme-Inc"), "claimed")
+        assertEq(said("a", "Acme-Inc"), "none")
+        assertEq(said("a", "acme-inc"), "renamed")
+        assertEq(said("b", "ACME-INC"), "409 That name is taken")
+        assertEq(said("b", "infrawrench"), "400 That name is reserved")
+        assertEq(setNamespace(services, "b", "infrawrench", "", true).more.text("change"), "claimed")
+        assertEq(said("b", "acme-inc"), "409 That name is taken")
+        assertEq(findRow(db, "INSERT INTO git_username_reservations (id, slug, slug_lower) VALUES ('r', 'Kept-One', 'kept-one') RETURNING id", []).problem, "")
+        assertEq(said("a", "kept-one"), "409 That name is taken")
+        assertEq(gitOverview(services, "a", false).value.get("namespace").text("slug"), "acme-inc")
+    }
+}

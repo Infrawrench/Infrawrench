@@ -1,0 +1,839 @@
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { fromBase64 } from "std/bytes"
+import { join, contains, substring, len, indexOf, startsWith } from "std/str"
+import { nowIso } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { includes, unique } from "std/collections"
+import { testPattern } from "std/regex"
+import { effectivePodResources } from "./pod_resources"
+import { formatCores, formatMemory } from "./quantity"
+import {
+    certificateIssuerLabel,
+    certificateReadiness,
+    certificateRequestedKeyAlgorithm
+} from "./cert_manager"
+import { certManagerApi, isApiNotServed, k8sFetch } from "./shared"
+import { certificateKeyAlgorithm } from "./x509"
+
+export func isSystemNamespace(ns: string) bool {
+    return includes([
+        "kube-system",
+        "kube-public",
+        "kube-node-lease",
+        "gke-managed-system",
+        "gke-gmp-system",
+        "gmp-system",
+        "gke-managed-cim",
+        "config-management-system",
+        "config-management-monitoring",
+        "asm-system",
+        "istio-system",
+        "knative-serving",
+        "gke-managed-filestorecsi"
+    ], ns)
+}
+
+func skipNamespace(namespace: string, includeSystem: bool) bool {
+    if includeSystem { return false }
+    return isSystemNamespace(namespace)
+}
+
+func qualify(namespace: string, name: string) string {
+    ns := namespace != "" ? namespace : "default"
+    return ns + "/" + name
+}
+
+func podReferences(spec: Json, namespace: string) Json {
+    var configMaps: string[] = []
+    var secrets: string[] = []
+
+    for volume in spec.rows("volumes") {
+        cmName := volume.get("configMap").text("name")
+        if cmName != "" { configMaps.push(qualify(namespace, cmName)) }
+        secName := volume.get("secret").text("secretName")
+        if secName != "" { secrets.push(qualify(namespace, secName)) }
+        for source in volume.get("projected").rows("sources") {
+            sCm := source.get("configMap").text("name")
+            if sCm != "" { configMaps.push(qualify(namespace, sCm)) }
+            sSec := source.get("secret").text("name")
+            if sSec != "" { secrets.push(qualify(namespace, sSec)) }
+        }
+    }
+
+    var allContainers: Json[] = []
+    for c in spec.rows("initContainers") { allContainers.push(c) }
+    for c in spec.rows("containers") { allContainers.push(c) }
+    for container in allContainers {
+        for ef in container.rows("envFrom") {
+            efCm := ef.get("configMapRef").text("name")
+            if efCm != "" { configMaps.push(qualify(namespace, efCm)) }
+            efSec := ef.get("secretRef").text("name")
+            if efSec != "" { secrets.push(qualify(namespace, efSec)) }
+        }
+        for entry in container.rows("env") {
+            vf := entry.get("valueFrom")
+            eCm := vf.get("configMapKeyRef").text("name")
+            if eCm != "" { configMaps.push(qualify(namespace, eCm)) }
+            eSec := vf.get("secretKeyRef").text("name")
+            if eSec != "" { secrets.push(qualify(namespace, eSec)) }
+        }
+    }
+
+    for pullSecret in spec.rows("imagePullSecrets") {
+        psName := pullSecret.text("name")
+        if psName != "" { secrets.push(qualify(namespace, psName)) }
+    }
+
+    return Json {
+        configMaps: join(unique(configMaps), ", "),
+        secrets: join(unique(secrets), ", ")
+    }
+}
+
+func resourceFields(spec: Json) Json {
+    eff := effectivePodResources(spec)
+    reqs := eff.get("requests")
+    lims := eff.get("limits")
+    return Json {
+        requestCpu: formatCores(reqs.num("cpuCores")),
+        requestMemory: formatMemory(reqs.num("memoryBytes")),
+        limitCpu: formatCores(lims.num("cpuCores")),
+        limitMemory: formatMemory(lims.num("memoryBytes"))
+    }
+}
+
+export func podSpecImages(spec: Json) string {
+    if !spec.present() || spec.kind() != "object" { return "" }
+    var images: string[] = []
+    for c in spec.rows("initContainers") {
+        img := c.text("image")
+        if img != "" { images.push(img) }
+    }
+    for c in spec.rows("containers") {
+        img := c.text("image")
+        if img != "" { images.push(img) }
+    }
+    return join(unique(images), ", ")
+}
+
+func stripSchemePrefix(raw: string) string {
+    idx := indexOf(raw, "://")
+    if idx <= 0 { return raw }
+    scheme := substring(raw, 0, idx)
+    if testPattern("^[a-z-]+$", "", scheme) {
+        return substring(raw, idx + 3, len(raw))
+    }
+    return raw
+}
+
+export func podImageDigests(statusObj: Json) string {
+    if !statusObj.present() || statusObj.kind() != "object" { return "" }
+    var digests: string[] = []
+    for c in statusObj.rows("initContainerStatuses") {
+        cleaned := stripSchemePrefix(c.text("imageID"))
+        if contains(cleaned, "sha256:") { digests.push(cleaned) }
+    }
+    for c in statusObj.rows("containerStatuses") {
+        cleaned := stripSchemePrefix(c.text("imageID"))
+        if contains(cleaned, "sha256:") { digests.push(cleaned) }
+    }
+    return join(unique(digests), ", ")
+}
+
+export func listClusters(parsed: Json, services: HostServices, accountId: string) Json {
+    nowStr := nowIso()
+    var name = "cluster"
+    verRes := k8sFetch(parsed, services, "/version", Json {})
+    if verRes.flag("ok") {
+        gitVer := verRes.get("data").text("gitVersion")
+        if gitVer != "" {
+            name = "cluster (" + gitVer + ")"
+        }
+    }
+    item := Json {
+        id: accountId + ":k8s-cluster:default",
+        pluginId: "kubernetes",
+        resourceTypeId: "k8s-cluster",
+        accountId,
+        displayName: name,
+        fields: Json { name },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+    return Json { ok: true, items: [item] }
+}
+
+export func listNamespaces(parsed: Json, services: HostServices, accountId: string) Json {
+    nowStr := nowIso()
+    res := k8sFetch(parsed, services, "/api/v1/namespaces", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for ns in res.get("data").rows("items") {
+        meta := ns.get("metadata")
+        nsName := meta.text("name")
+        phase := ns.get("status").text("phase")
+        out.push(Json {
+            id: accountId + ":k8s-namespace:" + nsName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-namespace",
+            accountId,
+            displayName: nsName,
+            fields: Json {
+                name: nsName,
+                phase,
+                system: isSystemNamespace(nsName) ? "true" : "false"
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-cluster:default",
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listNodes(parsed: Json, services: HostServices, accountId: string) Json {
+    nowStr := nowIso()
+    res := k8sFetch(parsed, services, "/api/v1/nodes", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for n in res.get("data").rows("items") {
+        meta := n.get("metadata")
+        nodeName := meta.text("name")
+        labels := meta.get("labels")
+        statusObj := n.get("status")
+        var readyStr = "false"
+        for cond in statusObj.rows("conditions") {
+            if cond.text("type") == "Ready" {
+                readyStr = cond.text("status") == "True" ? "true" : "false"
+                break
+            }
+        }
+        unsched := n.get("spec").flag("unschedulable") ? "true" : "false"
+        instType := labels.text("node.kubernetes.io/instance-type")
+        if instType == "" { instType = labels.text("beta.kubernetes.io/instance-type") }
+        zone := labels.text("topology.kubernetes.io/zone")
+        if zone == "" { zone = labels.text("failure-domain.beta.kubernetes.io/zone") }
+        region := labels.text("topology.kubernetes.io/region")
+        if region == "" { region = labels.text("failure-domain.beta.kubernetes.io/region") }
+        cap := statusObj.get("capacity")
+        alloc := statusObj.get("allocatable")
+        out.push(Json {
+            id: accountId + ":k8s-node:" + nodeName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-node",
+            accountId,
+            displayName: nodeName,
+            fields: Json {
+                name: nodeName,
+                ready: readyStr,
+                unschedulable: unsched,
+                instanceType: instType,
+                zone,
+                region,
+                version: statusObj.get("nodeInfo").text("kubeletVersion"),
+                capacityCpu: cap.text("cpu"),
+                capacityMemory: cap.text("memory"),
+                allocatableCpu: alloc.text("cpu"),
+                allocatableMemory: alloc.text("memory")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-cluster:default",
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listPods(parsed: Json, services: HostServices, accountId: string, includeSystem: bool) Json {
+    nowStr := nowIso()
+    res := k8sFetch(parsed, services, "/api/v1/pods", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for pod in res.get("data").rows("items") {
+        meta := pod.get("metadata")
+        rawNs := meta.text("namespace")
+        if skipNamespace(rawNs, includeSystem) { continue }
+        podName := meta.text("name")
+        ns := rawNs != "" ? rawNs : "default"
+        labels := meta.get("labels")
+        isEphemeral := labels.text("infrawrench.io/ephemeral") == "true"
+        statusObj := pod.get("status")
+        phase := statusObj.text("phase")
+
+        if isEphemeral && (phase == "Failed" || phase == "Succeeded") {
+            k8sFetch(
+                parsed,
+                services,
+                "/api/v1/namespaces/" + encodeUrlComponent(ns) + "/pods/" + encodeUrlComponent(podName),
+                Json { method: "DELETE" }
+            )
+            continue
+        }
+
+        spec := pod.get("spec")
+        containers := spec.rows("containers")
+        firstContainer := containers.length > 0 ? containers[0] : Json {}
+        cStatuses := statusObj.rows("containerStatuses")
+        firstStatus := cStatuses.length > 0 ? cStatuses[0] : Json {}
+        restarts := firstStatus.num("restartCount")
+
+        var scheduledCond = jsonValue(null)
+        for cond in statusObj.rows("conditions") {
+            if cond.text("type") == "PodScheduled" {
+                scheduledCond = cond
+                break
+            }
+        }
+        waiting := firstStatus.get("state").get("waiting")
+        var statusReason = ""
+        if phase == "Pending" && scheduledCond.present() && scheduledCond.text("status") == "False" {
+            sReason := scheduledCond.text("reason")
+            sMsg := scheduledCond.text("message")
+            statusReason = sReason + (sMsg != "" ? ": " + sMsg : "")
+        } else if waiting.kind() == "object" && waiting.text("reason") != "" {
+            wReason := waiting.text("reason")
+            wMsg := waiting.text("message")
+            statusReason = wReason + (wMsg != "" ? ": " + wMsg : "")
+        }
+        if len(statusReason) > 1500 {
+            statusReason = substring(statusReason, 0, 1500)
+        }
+
+        annotations := meta.get("annotations")
+        expiresAt := isEphemeral ? annotations.text("infrawrench.io/expires-at") : ""
+        ttlSeconds := isEphemeral ? annotations.text("infrawrench.io/ttl-seconds") : ""
+        refs := podReferences(spec, rawNs)
+        resFields := resourceFields(spec)
+
+        var fields = Json {
+            name: podName,
+            namespace: ns,
+            image: firstContainer.text("image"),
+            images: podSpecImages(spec),
+            imageDigests: podImageDigests(statusObj),
+            status: phase,
+            statusReason,
+            containerName: firstContainer.text("name") != "" ? firstContainer.text("name") : podName,
+            restarts,
+            nodeName: spec.text("nodeName"),
+            requestCpu: resFields.text("requestCpu"),
+            requestMemory: resFields.text("requestMemory"),
+            limitCpu: resFields.text("limitCpu"),
+            limitMemory: resFields.text("limitMemory"),
+            configMaps: refs.text("configMaps"),
+            secrets: refs.text("secrets")
+        }
+        if isEphemeral {
+            fields = fields.set("ephemeral", jsonValue("true"))
+            fields = fields.set("expiresAt", jsonValue(expiresAt))
+            fields = fields.set("ttlSeconds", jsonValue(ttlSeconds))
+        }
+
+        out.push(Json {
+            id: accountId + ":k8s-pod:" + rawNs + ":" + podName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-pod",
+            accountId,
+            displayName: podName,
+            fields,
+            resolvedOutputs: Json {},
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-namespace:" + ns,
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listDeployments(parsed: Json, services: HostServices, accountId: string, includeSystem: bool) Json {
+    nowStr := nowIso()
+    res := k8sFetch(parsed, services, "/apis/apps/v1/deployments", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for d in res.get("data").rows("items") {
+        meta := d.get("metadata")
+        rawNs := meta.text("namespace")
+        if skipNamespace(rawNs, includeSystem) { continue }
+        dName := meta.text("name")
+        ns := rawNs != "" ? rawNs : "default"
+        spec := d.get("spec")
+        tmplSpec := spec.get("template").get("spec")
+        containers := tmplSpec.rows("containers")
+        firstContainer := containers.length > 0 ? containers[0] : Json {}
+        resFields := resourceFields(tmplSpec)
+        out.push(Json {
+            id: accountId + ":k8s-deployment:" + rawNs + ":" + dName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-deployment",
+            accountId,
+            displayName: dName,
+            fields: Json {
+                name: dName,
+                namespace: ns,
+                replicas: spec.num("replicas"),
+                readyReplicas: d.get("status").num("readyReplicas"),
+                image: firstContainer.text("image"),
+                images: podSpecImages(tmplSpec),
+                serviceAccountName: tmplSpec.text("serviceAccountName"),
+                requestCpu: resFields.text("requestCpu"),
+                requestMemory: resFields.text("requestMemory"),
+                limitCpu: resFields.text("limitCpu"),
+                limitMemory: resFields.text("limitMemory")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-namespace:" + ns,
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listServices(parsed: Json, services: HostServices, accountId: string, namespaceHint: string) Json {
+    nowStr := nowIso()
+    path := namespaceHint != "" ? "/api/v1/namespaces/" + encodeUrlComponent(namespaceHint) + "/services" : "/api/v1/services"
+    res := k8sFetch(parsed, services, path, Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.get("data").rows("items") {
+        meta := s.get("metadata")
+        rawNs := meta.text("namespace")
+        if isSystemNamespace(rawNs) { continue }
+        sName := meta.text("name")
+        ns := rawNs != "" ? rawNs : "default"
+        spec := s.get("spec")
+        var portStrs: string[] = []
+        for p in spec.rows("ports") {
+            portStrs.push("" + p.num("port") + "/" + p.text("protocol"))
+        }
+        sel := spec.get("selector")
+        hasSelector := sel.kind() == "object" && sel.keys().length > 0
+        var lbAddrs: string[] = []
+        for lb in s.get("status").get("loadBalancer").rows("ingress") {
+            addr := lb.text("ip") != "" ? lb.text("ip") : lb.text("hostname")
+            if addr != "" { lbAddrs.push(addr) }
+        }
+        out.push(Json {
+            id: accountId + ":k8s-service:" + rawNs + ":" + sName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-service",
+            accountId,
+            displayName: sName,
+            fields: Json {
+                name: sName,
+                namespace: ns,
+                qualifiedName: qualify(rawNs, sName),
+                type: spec.text("type"),
+                clusterIP: spec.text("clusterIP"),
+                externalIP: join(lbAddrs, ", "),
+                ports: join(portStrs, ", "),
+                hasSelector: hasSelector ? "true" : "false"
+            },
+            resolvedOutputs: Json { serviceName: sName },
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-namespace:" + ns,
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listStatefulSets(parsed: Json, services: HostServices, accountId: string, includeSystem: bool) Json {
+    nowStr := nowIso()
+    res := k8sFetch(parsed, services, "/apis/apps/v1/statefulsets", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.get("data").rows("items") {
+        meta := s.get("metadata")
+        rawNs := meta.text("namespace")
+        if skipNamespace(rawNs, includeSystem) { continue }
+        sName := meta.text("name")
+        ns := rawNs != "" ? rawNs : "default"
+        spec := s.get("spec")
+        tmplSpec := spec.get("template").get("spec")
+        containers := tmplSpec.rows("containers")
+        firstContainer := containers.length > 0 ? containers[0] : Json {}
+        resFields := resourceFields(tmplSpec)
+        out.push(Json {
+            id: accountId + ":k8s-statefulset:" + rawNs + ":" + sName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-statefulset",
+            accountId,
+            displayName: sName,
+            fields: Json {
+                name: sName,
+                namespace: ns,
+                replicas: spec.num("replicas"),
+                readyReplicas: s.get("status").num("readyReplicas"),
+                image: firstContainer.text("image"),
+                images: podSpecImages(tmplSpec),
+                serviceAccountName: tmplSpec.text("serviceAccountName"),
+                requestCpu: resFields.text("requestCpu"),
+                requestMemory: resFields.text("requestMemory"),
+                limitCpu: resFields.text("limitCpu"),
+                limitMemory: resFields.text("limitMemory")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-namespace:" + ns,
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listDaemonSets(parsed: Json, services: HostServices, accountId: string, includeSystem: bool) Json {
+    nowStr := nowIso()
+    res := k8sFetch(parsed, services, "/apis/apps/v1/daemonsets", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for d in res.get("data").rows("items") {
+        meta := d.get("metadata")
+        rawNs := meta.text("namespace")
+        if skipNamespace(rawNs, includeSystem) { continue }
+        dName := meta.text("name")
+        ns := rawNs != "" ? rawNs : "default"
+        tmplSpec := d.get("spec").get("template").get("spec")
+        containers := tmplSpec.rows("containers")
+        firstContainer := containers.length > 0 ? containers[0] : Json {}
+        resFields := resourceFields(tmplSpec)
+        statusObj := d.get("status")
+        out.push(Json {
+            id: accountId + ":k8s-daemonset:" + rawNs + ":" + dName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-daemonset",
+            accountId,
+            displayName: dName,
+            fields: Json {
+                name: dName,
+                namespace: ns,
+                desiredNumberScheduled: statusObj.num("desiredNumberScheduled"),
+                numberReady: statusObj.num("numberReady"),
+                image: firstContainer.text("image"),
+                images: podSpecImages(tmplSpec),
+                requestCpu: resFields.text("requestCpu"),
+                requestMemory: resFields.text("requestMemory"),
+                limitCpu: resFields.text("limitCpu"),
+                limitMemory: resFields.text("limitMemory")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-namespace:" + ns,
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listJobs(parsed: Json, services: HostServices, accountId: string) Json {
+    nowStr := nowIso()
+    res := k8sFetch(parsed, services, "/apis/batch/v1/jobs", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for j in res.get("data").rows("items") {
+        meta := j.get("metadata")
+        rawNs := meta.text("namespace")
+        if isSystemNamespace(rawNs) { continue }
+        jName := meta.text("name")
+        ns := rawNs != "" ? rawNs : "default"
+        spec := j.get("spec")
+        tmplSpec := spec.get("template").get("spec")
+        containers := tmplSpec.rows("containers")
+        firstContainer := containers.length > 0 ? containers[0] : Json {}
+        statusObj := j.get("status")
+        succeeded := statusObj.num("succeeded")
+        failed := statusObj.num("failed")
+        active := statusObj.num("active")
+        completions := spec.get("completions").kind() == "number" ? spec.num("completions") : 1
+        var jobStatus = "Pending"
+        if succeeded >= completions {
+            jobStatus = "Complete"
+        } else if failed > 0 {
+            jobStatus = "Failed"
+        } else if active > 0 {
+            jobStatus = "Running"
+        }
+        var cronJob = ""
+        for ref in meta.rows("ownerReferences") {
+            if ref.text("kind") == "CronJob" {
+                cronJob = ref.text("name")
+                break
+            }
+        }
+        out.push(Json {
+            id: accountId + ":k8s-job:" + rawNs + ":" + jName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-job",
+            accountId,
+            displayName: jName,
+            fields: Json {
+                name: jName,
+                namespace: ns,
+                completions: "" + succeeded + "/" + completions,
+                status: jobStatus,
+                image: firstContainer.text("image"),
+                images: podSpecImages(tmplSpec),
+                cronJob
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-namespace:" + ns,
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listCronJobs(parsed: Json, services: HostServices, accountId: string) Json {
+    nowStr := nowIso()
+    res := k8sFetch(parsed, services, "/apis/batch/v1/cronjobs", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for c in res.get("data").rows("items") {
+        meta := c.get("metadata")
+        rawNs := meta.text("namespace")
+        if isSystemNamespace(rawNs) { continue }
+        cName := meta.text("name")
+        ns := rawNs != "" ? rawNs : "default"
+        spec := c.get("spec")
+        out.push(Json {
+            id: accountId + ":k8s-cronjob:" + rawNs + ":" + cName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-cronjob",
+            accountId,
+            displayName: cName,
+            fields: Json {
+                name: cName,
+                namespace: ns,
+                qualifiedName: qualify(rawNs, cName),
+                schedule: spec.text("schedule"),
+                timeZone: spec.text("timeZone"),
+                suspended: spec.flag("suspend") ? "true" : "false",
+                lastSchedule: c.get("status").text("lastScheduleTime")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-namespace:" + ns,
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listIngresses(parsed: Json, services: HostServices, accountId: string) Json {
+    nowStr := nowIso()
+    res := k8sFetch(parsed, services, "/apis/networking.k8s.io/v1/ingresses", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for ing in res.get("data").rows("items") {
+        meta := ing.get("metadata")
+        rawNs := meta.text("namespace")
+        if isSystemNamespace(rawNs) { continue }
+        iName := meta.text("name")
+        ns := rawNs != "" ? rawNs : "default"
+        spec := ing.get("spec")
+        var hostStrs: string[] = []
+        var backends: string[] = []
+        defSvc := spec.get("defaultBackend").get("service").text("name")
+        if defSvc != "" { backends.push(qualify(rawNs, defSvc)) }
+        for rule in spec.rows("rules") {
+            h := rule.text("host")
+            hostStrs.push(h != "" ? h : "*")
+            for p in rule.get("http").rows("paths") {
+                svcName := p.get("backend").get("service").text("name")
+                if svcName != "" { backends.push(qualify(rawNs, svcName)) }
+            }
+        }
+        var addrs: string[] = []
+        for lb in ing.get("status").get("loadBalancer").rows("ingress") {
+            addr := lb.text("ip") != "" ? lb.text("ip") : lb.text("hostname")
+            if addr != "" { addrs.push(addr) }
+        }
+        out.push(Json {
+            id: accountId + ":k8s-ingress:" + rawNs + ":" + iName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-ingress",
+            accountId,
+            displayName: iName,
+            fields: Json {
+                name: iName,
+                namespace: ns,
+                ingressClassName: spec.text("ingressClassName"),
+                hosts: join(hostStrs, ", "),
+                address: join(addrs, ", "),
+                services: join(unique(backends), ", ")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-namespace:" + ns,
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listConfigMaps(parsed: Json, services: HostServices, accountId: string) Json {
+    nowStr := nowIso()
+    res := k8sFetch(parsed, services, "/api/v1/configmaps", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for cm in res.get("data").rows("items") {
+        meta := cm.get("metadata")
+        rawNs := meta.text("namespace")
+        if isSystemNamespace(rawNs) { continue }
+        cmName := meta.text("name")
+        ns := rawNs != "" ? rawNs : "default"
+        dataObj := cm.get("data")
+        keys := dataObj.kind() == "object" ? dataObj.keys() : []
+        out.push(Json {
+            id: accountId + ":k8s-configmap:" + rawNs + ":" + cmName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-configmap",
+            accountId,
+            displayName: cmName,
+            fields: Json {
+                name: cmName,
+                namespace: ns,
+                qualifiedName: qualify(rawNs, cmName),
+                keys: join(keys, ", "),
+                dataCount: keys.length
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-namespace:" + ns,
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+func tlsSecretKeyAlgorithm(secret: Json) string {
+    dataObj := secret.get("data")
+    if dataObj.kind() != "object" { return "" }
+    encoded := dataObj.text("tls.crt")
+    if encoded == "" { return "" }
+    decoded := fromBase64(encoded)
+    if !decoded.present() { return "" }
+    return certificateKeyAlgorithm(decoded.text())
+}
+
+export func listSecrets(parsed: Json, services: HostServices, accountId: string) Json {
+    nowStr := nowIso()
+    res := k8sFetch(parsed, services, "/api/v1/secrets", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for s in res.get("data").rows("items") {
+        meta := s.get("metadata")
+        rawNs := meta.text("namespace")
+        if isSystemNamespace(rawNs) { continue }
+        secType := s.text("type")
+        if secType == "kubernetes.io/service-account-token" { continue }
+        sName := meta.text("name")
+        ns := rawNs != "" ? rawNs : "default"
+        dataObj := s.get("data")
+        keys := dataObj.kind() == "object" ? dataObj.keys() : []
+        var fields = Json {
+            name: sName,
+            namespace: ns,
+            qualifiedName: qualify(rawNs, sName),
+            type: secType != "" ? secType : "Opaque",
+            keys: join(keys, ", "),
+            dataCount: keys.length
+        }
+        if secType == "kubernetes.io/tls" {
+            fields = fields.set("certificateKeyAlgorithm", jsonValue(tlsSecretKeyAlgorithm(s)))
+        }
+        out.push(Json {
+            id: accountId + ":k8s-secret:" + rawNs + ":" + sName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-secret",
+            accountId,
+            displayName: sName,
+            fields,
+            resolvedOutputs: Json {},
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-namespace:" + ns,
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listCertificates(parsed: Json, services: HostServices, accountId: string) Json {
+    nowStr := nowIso()
+    res := k8sFetch(parsed, services, certManagerApi() + "/certificates", Json {})
+    if !res.flag("ok") {
+        if isApiNotServed(res.text("error")) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+    var out: Json[] = []
+    for c in res.get("data").rows("items") {
+        meta := c.get("metadata")
+        rawNs := meta.text("namespace")
+        if isSystemNamespace(rawNs) { continue }
+        cName := meta.text("name")
+        ns := rawNs != "" ? rawNs : "default"
+        spec := c.get("spec")
+        readiness := certificateReadiness(c)
+        var dnsList: string[] = []
+        for d in spec.rows("dnsNames") {
+            dnsList.push(d.asText())
+        }
+        privKey := spec.get("privateKey")
+        secretName := spec.text("secretName")
+        statusObj := c.get("status")
+        var fields = Json {
+            name: cName,
+            namespace: ns,
+            ready: readiness.text("ready"),
+            readyMessage: readiness.text("message"),
+            commonName: spec.text("commonName"),
+            dnsNames: join(dnsList, ", "),
+            issuer: certificateIssuerLabel(spec.get("issuerRef")),
+            secret: secretName != "" ? qualify(ns, secretName) : "",
+            keyAlgorithm: certificateRequestedKeyAlgorithm(privKey),
+            privateKeyAlgorithm: privKey.text("algorithm"),
+            rotationPolicy: privKey.text("rotationPolicy"),
+            duration: spec.text("duration"),
+            renewBefore: spec.text("renewBefore"),
+            notAfter: statusObj.text("notAfter"),
+            renewalTime: statusObj.text("renewalTime")
+        }
+        if privKey.get("size").kind() == "number" {
+            fields = fields.set("privateKeySize", privKey.get("size"))
+        }
+        out.push(Json {
+            id: accountId + ":k8s-certificate:" + ns + ":" + cName,
+            pluginId: "kubernetes",
+            resourceTypeId: "k8s-certificate",
+            accountId,
+            displayName: cName,
+            fields,
+            resolvedOutputs: Json {},
+            secretStates: [],
+            parentResourceId: accountId + ":k8s-namespace:" + ns,
+            createdAt: meta.text("creationTimestamp"),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out }
+}

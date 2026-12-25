@@ -1,0 +1,39 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { trim } from "std/str"
+import { itemBy, serviceLimit } from "../services/form"
+import { logButton, logField } from "./model"
+
+export func SavedLogs(catalog: string, saved: string, active: string, name: string, alert: bool, write: bool, saving: bool, issue: string, ready: bool, search: string,
+    choose: (query: string) => void, rename: (v: string) => void, toggle: (v: bool) => void, submit: (remove: bool) => void) {
+    queries := jsonSubArray(saved,"queries")
+    selected := itemBy(queries,"id",active)
+    status := jsonField(selected,"status")
+    return (
+        <div class="flex flex-wrap items-center gap-2 px-3 py-1.5 border-b border-border bg-surface shrink-0">
+            <span class="text-xs font-semibold text-on-surface-muted tracking-wide">LOG WORKSPACE</span>
+            <select ariaLabel="Saved queries" id="logs-query" title="Saved queries" class={logField()} disabled={saving}
+                value={active} onChange={(v: string) => { choose(itemBy(queries,"id",v)) }}>
+                <option value="">New workspace…</option>
+                {queries.map((q) => (<option value={jsonField(q,"id")}>{jsonField(q,"name") + (jsonField(q,"alert") == "true" ? " (alert)" : "")}</option>))}
+            </select>
+            {write ? (
+                <div class="flex flex-wrap items-center gap-2">
+                    <input id="logs-name" ariaLabel="Query name" placeholder="Query name" maxLength={serviceLimit(catalog,"maxNameLength")}
+                        class={logField() + " w-40"} disabled={saving} value={name} onInput={rename} />
+                    <label class="flex items-center gap-1 text-xs text-on-surface-tertiary" title="Evaluate this query server-side every few minutes and notify when a line matches (requires a non-empty search)">
+                        <input type="checkbox" id="logs-alert" ariaLabel="Alert on match" class="size-[13px]" checked={alert} disabled={saving || (trim(search) == "" && !alert)} onChange={toggle} />
+                        <span>Alert on match</span>
+                    </label>
+                    <button class={logButton()} disabled={saving || !ready || trim(name) == ""} onClick={() => { submit(false) }}>{active == "" ? "Save query" : "Save"}</button>
+                    {active != "" ? (
+                        <div class="flex items-center gap-2">
+                            <button class={logButton()} disabled={saving} title="Keep the streams but save under a new name" onClick={() => { choose("") }}>Save as new…</button>
+                            <button class="px-3 py-1 text-xs text-danger hover:text-danger-strong border border-border-strong rounded-md" disabled={saving} onClick={() => { submit(true) }}>Delete</button>
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+            {issue != "" ? (<span role="alert" class="text-xs text-danger">{issue}</span>) : status != "" ? (<span class="text-xs text-on-surface-faint">{status}</span>) : null}
+        </div>
+    )
+}

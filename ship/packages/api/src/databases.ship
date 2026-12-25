@@ -1,0 +1,283 @@
+import { jsonValue } from "std/json"
+import { finite, max, parseNumber } from "std/math"
+import { trim } from "std/str"
+import { now } from "std/time"
+import { ClientReply, Plugin, PluginClient, SqlHostServices, dockerOf, kvOf, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, jsonColumn } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { Alert, nobodyElse, routeAlert } from "./deliver"
+import { accountSql, hostFor, sqlHost } from "./hosts"
+import { accountPlugin, peerReachable, peerShown, withCredentials, withLinkedCredentials, withResourceCredentials } from "./provider_call"
+
+// Running SQL on what an organization has connected: a database account, a
+// database one of its resources is, or one a resource leads to.
+
+export struct Where {
+    orgId: string
+    accountId: string
+    typeId: string
+    resourceId: string
+    // Set for a database another resource leads to.
+    pluginId?: string
+    parentId?: string
+}
+
+func reach(services: ApiServices, where: Where, run: async (plugin: Plugin, client: PluginClient, credentials: Json) => ClientReply) ClientReply {
+    pluginId := where.pluginId ?? ""
+    if pluginId == "" { return withCredentials(services, where.orgId, where.accountId, run) }
+    return withResourceCredentials(services, where.orgId, where.accountId, pluginId, where.parentId ?? "", (plugin: Plugin, client: PluginClient, credentials: Json) => {
+        return plugin.manifest.text("id") == pluginId ? run(plugin, client, credentials) : ClientReply.Err("The parent resource does not lead to " + pluginId + ".", 404)
+    })
+}
+
+func typeOf(plugin: Plugin, id: string) Json {
+    for t in plugin.resourceTypes { if t.text("id") == id { return t } }
+    return Json {}
+}
+
+func none(message: string) ClientReply { return ClientReply.Err(message, 400) }
+
+// Providers with their own way to run a query answer with {rows, durationMs}.
+func ownQuery(client: PluginClient, where: Where, sql: string) ClientReply | null {
+    if where.resourceId == "" || client.capabilities == null { return null }
+    table := client.capabilities
+    if !table.has("executeQuery") { return null }
+    call := table.getOr("executeQuery", (_args: Json[]) => ClientReply.Void)
+    return call([jsonValue(where.resourceId), jsonValue(where.accountId), jsonValue(sql)])
+}
+
+// The database a resource itself is, or its account's.
+func directSql(services: ApiServices, plugin: Plugin, client: PluginClient, where: Where, credentials: Json, run: async (sql: SqlHostServices) => ClientReply) ClientReply {
+    driver := typeOf(plugin, where.typeId).get("resourceSqlDriver")
+    if where.resourceId != "" && driver.text("driver") != "" {
+        if client.resolveOutput == null { return none("No SQL driver available") }
+        resolve := client.resolveOutput
+        reply := resolve(where.typeId, where.resourceId, driver.text("connectionStringOutputKey"), where.accountId)
+        if !replyOk(reply) { return reply }
+        value := replyJson(reply)
+        return run(sqlHost(services, where.accountId, driver.text("driver"), value.kind() == "object" ? value.text("value") : value.asText(), ""))
+    }
+    if plugin.manifest.get("sqlDriver").text("driver") == "" && services.hostServices.sql == null { return none("No SQL driver available") }
+    return match accountSql(services, where.accountId, plugin.manifest, credentials) { sql: SqlHostServices => run(sql), _ => none("No SQL driver available"), }
+}
+
+func timed(started: number, reply: ClientReply) ClientReply {
+    if !replyOk(reply) { return reply }
+    value := replyJson(reply)
+    if value.get("rows").kind() == "array" { return reply }
+    return ClientReply.Ok(Json { rows: value.kind() == "array" ? value : jsonValue([]), durationMs: max(0, now() - started) })
+}
+
+const MOST_ROWS = 500
+
+func firstRows(reply: ClientReply) ClientReply {
+    if !replyOk(reply) { return reply }
+    all := replyJson(reply).rows("rows")
+    var rows: Json[] = []
+    for row in all { if rows.length < MOST_ROWS { rows.push(row) } }
+    return ClientReply.Ok(Json { rows, truncated: all.length > MOST_ROWS })
+}
+
+func rowsFrom(host: SqlHostServices, sql: string, readOnly: bool) ClientReply {
+    started := now()
+    if readOnly && host.queryReadOnly != null {
+        call := host.queryReadOnly
+        return timed(started, call(sql, []))
+    }
+    // Nothing that only reads may fall back to a call that can write.
+    if readOnly { return none("This database cannot be queried read-only.") }
+    if host.query == null { return none("No SQL driver available") }
+    call := host.query
+    return timed(started, call(sql, []))
+}
+
+// {rows, durationMs}
+export func runQuery(services: ApiServices, where: Where, sql: string) ClientReply {
+    return reach(services, where, (plugin: Plugin, client: PluginClient, credentials: Json) => match ownQuery(client, where, sql) {
+        reply: ClientReply => reply,
+        _ => directSql(services, plugin, client, where, credentials, (host: SqlHostServices) => rowsFrom(host, sql, false)),
+    })
+}
+
+// The same, read-only wherever the database can promise that.
+export func runReading(services: ApiServices, where: Where, sql: string) ClientReply {
+    return reach(services, where, (plugin: Plugin, client: PluginClient, credentials: Json) => match ownQuery(client, where, sql) {
+        reply: ClientReply => reply,
+        _ => directSql(services, plugin, client, where, credentials, (host: SqlHostServices) => firstRows(rowsFrom(host, sql, host.queryReadOnly != null))),
+    })
+}
+
+// Whether `runReading` could change something.
+export func readingMayWrite(services: ApiServices, where: Where) bool {
+    var may = false
+    _reply := reach(services, where, (plugin: Plugin, client: PluginClient, credentials: Json) => {
+        if where.resourceId != "" && client.capabilities != null {
+            table := client.capabilities
+            if table.has("executeQuery") { may = true }
+        }
+        if may { return ClientReply.Void }
+        return directSql(services, plugin, client, where, credentials, (host: SqlHostServices) => {
+            may = host.queryReadOnly == null
+            return ClientReply.Void
+        })
+    })
+    return may
+}
+
+// How many rows it changed.
+export func runStatement(services: ApiServices, where: Where, sql: string, params: Json[]) ClientReply {
+    return reach(services, where, (plugin: Plugin, client: PluginClient, credentials: Json) => directSql(services, plugin, client, where, credentials, (host: SqlHostServices) => {
+        if host.execute == null { return none("No SQL driver available") }
+        call := host.execute
+        return call(sql, params)
+    }))
+}
+
+// One command of a key-value store: an account's own, or that of the one a
+// resource leads to. The first of `args` is the command.
+export func runKv(services: ApiServices, orgId: string, accountId: string, pluginId: string, parentId: string, args: Json[]) ClientReply {
+    return withResourceCredentials(services, orgId, accountId, pluginId, pluginId != "" ? parentId : "", (plugin: Plugin, _client: PluginClient, credentials: Json) => {
+        if plugin.manifest.get("kvDriver").text("driver") == "" { return none("No KV driver available") }
+        host := kvOf(hostFor(services, accountId, plugin.manifest, credentials))
+        if host.command == null { return none("No KV driver available") }
+        command := host.command
+        return command(args)
+    })
+}
+
+export func runDocker(services: ApiServices, orgId: string, accountId: string, op: string, params: Json) ClientReply {
+    return withCredentials(services, orgId, accountId, (plugin: Plugin, _client: PluginClient, credentials: Json) => {
+        if plugin.manifest.get("dockerDriver").text("driver") == "" { return none("No Docker driver available") }
+        host := dockerOf(hostFor(services, accountId, plugin.manifest, credentials))
+        if host.command == null { return none("No Docker driver available") }
+        command := host.command
+        return command(op, params)
+    })
+}
+
+// Monitors -----------------------------------------------------------------
+
+// Which of a resource's links leads to a database that can be queried.
+func databaseLink(services: ApiServices, kind: Json, fields: Json) Json {
+    for link in kind.rows("peerIntegrations") {
+        if !peerShown(link, fields) { continue }
+        key := match accountPlugin(services, link.text("pluginId")) { peer: Plugin => peer.manifest.get("sqlDriver").text("credentialKey"), _ => "", }
+        for m in link.rows("credentialMappings") { if key != "" && m.text("credentialKey") == key { return link } }
+    }
+    return Json {}
+}
+
+export func hasDatabase(services: ApiServices, kind: Json, fields: Json) bool {
+    if kind.get("resourceSqlDriver").present() || kind.flag("supportsRestQuery") { return true }
+    link := databaseLink(services, kind, fields)
+    return link.text("pluginId") != "" && peerReachable(link, fields)
+}
+
+export func runMonitored(services: ApiServices, where: Where, sql: string) ClientReply {
+    return withCredentials(services, where.orgId, where.accountId, (plugin: Plugin, client: PluginClient, credentials: Json) => {
+        // A provider that runs queries itself needs no connection.
+        return match ownQuery(client, where, sql) { reply: ClientReply => reply, _ => throughDriver(services, where, sql, plugin, client, credentials), }
+    })
+}
+
+func throughDriver(services: ApiServices, where: Where, sql: string, plugin: Plugin, client: PluginClient, credentials: Json) ClientReply {
+    read := (host: SqlHostServices) => rowsFrom(host, sql, true)
+    if where.resourceId == "" && plugin.manifest.get("sqlDriver").text("driver") == "" && services.hostServices.sql == null { return none("That account has no SQL driver.") }
+    kind := typeOf(plugin, where.typeId)
+    if where.resourceId == "" || kind.get("resourceSqlDriver").present() { return directSql(services, plugin, client, where, credentials, read) }
+    fields := jsonColumn(findRow(services.db, "SELECT fields_json FROM resources WHERE id = $1 AND organization_id = $2", [jsonValue(where.resourceId), jsonValue(where.orgId)]).row, "fields_json")
+    link := databaseLink(services, kind, fields)
+    if link.text("pluginId") == "" { return none(kind.rows("peerIntegrations").length > 0 ? "That resource has no SQL surface." : "That resource type has no SQL driver.") }
+    if !peerReachable(link, fields) { return none(link.get("unreachableWhen").text("title")) }
+    return withLinkedCredentials(services, client, where.accountId, where.typeId, where.resourceId, link, (peer: Plugin, _client: PluginClient, inner: Json) => match accountSql(services, where.accountId, peer.manifest, inner) { host: SqlHostServices => read(host), _ => none("That resource has no SQL surface."), })
+}
+
+// The number a monitor compares: the first column of the first row, or how
+// many rows there were.
+export func measured(rows: Json[], mode: string) Json {
+    if mode == "rowCount" { return jsonValue(rows.length) }
+    if rows.length == 0 || rows[0].kind() != "object" || rows[0].keys().length == 0 { return jsonValue(null) }
+    first := rows[0].get(rows[0].keys()[0])
+    if first.kind() == "number" { return first }
+    if first.kind() != "string" || trim(first.asText()) == "" { return jsonValue(null) }
+    parsed := parseNumber(trim(first.asText()))
+    return finite(parsed) ? jsonValue(parsed) : jsonValue(null)
+}
+
+export func holds(value: number, operator: string, limit: number) bool {
+    if operator == "gt" { return value > limit }
+    if operator == "gte" { return value >= limit }
+    if operator == "lt" { return value < limit }
+    if operator == "lte" { return value <= limit }
+    return operator == "eq" ? value == limit : (operator == "neq" && value != limit)
+}
+
+export struct Result {
+    // ok, breaching, or unknown when there is nothing to compare.
+    state: string
+    value: Json
+    problem: string
+    rows: Json[]
+    durationMs: number
+}
+
+export func checkMonitor(services: ApiServices, where: Where, sql: string, refusal: string, mode: string, operator: string, limit: number) Result {
+    bad := (problem: string, spent: number) => Result { state: "unknown", value: jsonValue(null), problem, rows: [], durationMs: spent }
+    if refusal != "" { return bad(refusal, 0) }
+    started := now()
+    reply := runMonitored(services, where, sql)
+    spent := max(0, now() - started)
+    if !replyOk(reply) { return bad(replyError(reply), spent) }
+    rows := replyJson(reply).rows("rows")
+    value := measured(rows, mode)
+    if value.kind() != "number" { return Result { state: "unknown", value, problem: "The query returned no comparable number.", rows, durationMs: spent } }
+    return Result { state: holds(value.asNum(), operator, limit) ? "breaching" : "ok", value, problem: "", rows, durationMs: spent }
+}
+
+func watchOne(services: ApiServices, row: Json, refusal: (sql: string) => string) {
+    sql := row.text("sql")
+    limit := row.num("threshold")
+    where := Where { orgId: row.text("organization_id"), accountId: row.text("account_id"), typeId: row.text("resource_type_id"), resourceId: row.text("resource_id") }
+    got := checkMonitor(services, where, sql, refusal(sql), row.text("mode"), row.text("operator"), limit)
+    // A run that says nothing neither adds to a streak nor ends it.
+    streak := got.state == "breaching" ? row.num("breach_streak") + 1 : (got.state == "ok" ? 0 : row.num("breach_streak"))
+    alert := got.state == "breaching" && streak == row.num("consecutive_breaches")
+    stamp := jsonValue(isoAt(currentUnixSec(services)))
+    _kept := rowsOrLog(services.db, "[query-monitors]", "UPDATE query_monitors SET state = $2, last_value = $3, last_error = $4, breach_streak = $5, last_run_at = $6" + (alert ? ", last_alerted_at = $6" : "") + " WHERE id = $1 RETURNING id", [row.get("id"), jsonValue(got.state), got.value, got.problem != "" ? jsonValue(got.problem) : jsonValue(null), jsonValue(streak), stamp])
+    if !alert { return }
+    signs := Json { gt: ">", gte: "≥", lt: "<", lte: "≤", eq: "=", neq: "≠" }
+    name := row.text("name")
+    _told := routeAlert(services, Alert {
+        orgId: where.orgId, trigger: "metricAlerts", severity: "warning", title: "Query monitor: " + name,
+        body: name + " is breaching: " + (row.text("mode") == "rowCount" ? "row count " : "value ") + signs.text(row.text("operator")) + " " + limit + ", and the last run returned " + got.value.asNum() + ".",
+        context: "Breached " + streak + " consecutive runs.", url: "", pushData: jsonValue(null), facts: Json {}
+    }, nobodyElse(), "", false)
+}
+
+// `refusal` says why a statement may not run unattended, or nothing.
+export func watchQueries(services: ApiServices, refusal: (sql: string) => string) void {
+    at := currentUnixSec(services)
+    due := "enabled = TRUE AND next_run_at <= $1"
+    var work: Task<void>[] = []
+    for d in rowsOrLog(services.db, "[query-monitors]", "SELECT id, interval_minutes FROM query_monitors WHERE " + due + " ORDER BY next_run_at LIMIT 5", [jsonValue(isoAt(at))]) {
+        for row in rowsOrLog(services.db, "[query-monitors]", "UPDATE query_monitors SET next_run_at = $2 WHERE id = $3 AND " + due + " RETURNING *", [jsonValue(isoAt(at)), jsonValue(isoAt(at + d.num("interval_minutes") * 60)), d.get("id")]) { work.push(spawn watchOne(services, row, refusal)) }
+    }
+    for w in work { w.result() }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_monitor_compares_the_first_column() {
+        assertEq(measured([Json { n: "12.5", other: 3 }], "scalar").asNum(), 12.5)
+        assertEq(measured([Json { n: "x" }], "rowCount").asNum(), 1)
+        assert(!measured([], "scalar").present())
+        assert(!measured([Json { n: "lots" }], "scalar").present())
+        assert(!measured([Json { n: "" }], "scalar").present())
+        assert(holds(5, "gte", 5))
+        assert(!holds(5, "neq", 5))
+        assert(!holds(5, "like", 5))
+    }
+}

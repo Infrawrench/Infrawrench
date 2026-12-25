@@ -1,0 +1,123 @@
+import { readJson } from "std/json"
+import { toLower } from "std/str"
+import { map } from "std/collections"
+import { round } from "std/math"
+import { invalid } from "../records"
+
+export func ttl(value: Json) string {
+    if !value.present() { return "—" }
+    seconds := value.asNum()
+    if seconds <= 0 { return "Default" }
+    if seconds == 1 { return "Auto" }
+    if seconds < 60 { return "" + seconds + "s" }
+    if seconds < 3600 { return "" + round(seconds/60) + "m" }
+    if seconds < 86400 { return "" + round(seconds/3600) + "h" }
+    return "" + round(seconds/86400) + "d"
+}
+
+func zoneRow(zone: Json) Json {
+    count := zone.num("recordCount")
+    provider := zone.get("providerRecordCount")
+    synced := "" + count + (count == 1 ? " record synced" : " records synced")
+    reported := provider.present() && provider.asNum() != count ? " · " + provider.asText() + " reported by the provider" : ""
+    warning := zone.num("danglingCount") > 0 ? zone.text("danglingCount") + " dangling" : ""
+    return zone.merge(Json { displayName: zone.text("domain"), synced, reported, warning })
+}
+
+func endpoint(target: Json) Json {
+    s := target.get("service")
+    r := target.get("resource")
+    service := s.present() ? s.text("label") + ": nothing synced claims “" + s.text("claimLabel") + "”. " + s.text("reason") : ""
+    resource := r.present() ? r.text("resourceTypeName") + " · " + r.text("displayName") : ""
+    return Json { value: target.get("value"), service, resource }
+}
+
+func recordRow(record: Json, labels: Json) Json {
+    targets := map(record.rows("targets"),(target: Json) => endpoint(target))
+    return record.merge(Json { displayName: record.get("name"), label: labels.get(record.text("status")), duration: ttl(record.get("ttl")), targets })
+}
+
+export func dnsTable(raw: string) string {
+    data := readJson(raw)
+    if data.get("error").present() { return raw }
+    if data.get("records").kind() != "array" || data.get("zones").kind() != "array" || data.get("counts").kind() != "object" {
+        return invalid("Invalid DNS inventory.")
+    }
+    counts := data.get("counts")
+    labels := Json { dangling: "Dangling", owned: "Resolves here", external: "External", "not-analysed": "Not analysed" }
+    var filters: Json[] = [Json { key: "all", label: "All", empty: "No records synced. Some providers list zones without records; those show above with the provider's record count." }]
+    var badges: Json[] = [
+        Json { label: "zones", count: counts.num("zones"), status: "external" },
+        Json { label: "records", count: counts.num("records"), status: "external" }
+    ]
+    for key in labels.keys() {
+        label := labels.text(key)
+        empty := "No " + (key == "owned" ? "resolves to a synced resource" : toLower(label)) + " records."
+        filters.push(Json { key, label, empty })
+        if key != "not-analysed" { badges.push(Json { status: key, count: counts.num(key), label }) }
+    }
+    zones := map(data.rows("zones"),(zone: Json) => zoneRow(zone))
+    records := map(data.rows("records"),(record: Json) => recordRow(record,labels))
+    return Json { filters, badges, zones, records, skippedNamespaces: data.get("skippedNamespaces") }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assertEq } from "std/testing"
+
+    [test]
+    func dns_table_formats_zone_names_record_durations_and_ttl_boundaries() {
+        dns := Json {
+            zones: [
+                Json {
+                    resourceId: "example",
+                    domain: "example.org",
+                    recordCount: 1,
+                    danglingCount: 0,
+                    providerRecordCount: null
+                }
+            ],
+            records: [
+                Json {
+                    resourceId: "app",
+                    name: "app.example.org",
+                    "type": "A",
+                    ttl: 300,
+                    status: "external",
+                    targets: [Json { value: "192.0.2.10", classification: "external", resource: null, service: null }]
+                }
+            ],
+            counts: Json { zones: 1, records: 1, owned: 0, dangling: 0, external: 1, notAnalysed: 0 },
+            skippedNamespaces: []
+        }
+
+        model := readJson(dnsTable(dns.encode()))
+        assertEq(model.rows("zones")[0].text("displayName"), "example.org")
+        appRow := model.rows("records")[0]
+        assertEq(appRow.text("resourceId"), "app")
+        assertEq(appRow.text("displayName"), "app.example.org")
+        assertEq(appRow.text("duration"), "5m")
+
+        ttlSamples := [
+            jsonValue(null),
+            jsonValue(-1),
+            jsonValue(0),
+            jsonValue(1),
+            jsonValue(59),
+            jsonValue(60),
+            jsonValue(3600),
+            jsonValue(86400)
+        ]
+        var ttlRecords: Json[] = []
+        for sample in ttlSamples {
+            ttlRecords.push(Json { ttl: sample, targets: [] })
+        }
+        table := readJson(dnsTable(dns.set("records", ttlRecords).encode()))
+        var durations: string[] = []
+        for row in table.rows("records") {
+            durations.push(row.text("duration"))
+        }
+        assertEq(durations, ["—", "Default", "Default", "Auto", "59s", "1m", "1h", "1d"])
+    }
+}

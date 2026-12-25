@@ -1,0 +1,88 @@
+import { jsonValue } from "std/json"
+import { findMatches } from "std/regex"
+import { finite, parseNumber } from "std/math"
+import {
+    appendQuery,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func deepgramBaseUrl() string {
+    return "https://api.deepgram.com"
+}
+
+export func deepgramAgentHost() string {
+    return "https://agent.deepgram.com"
+}
+
+export func dgRequest(
+    baseUrl: string,
+    apiKey: string,
+    caCert: string,
+    http: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: "Deepgram",
+        url: baseUrl + fullPath,
+        errorPath: path,
+        method,
+        headers: Json {
+            Authorization: "Token " + apiKey,
+            Accept: "application/json"
+        },
+        body: encodedBody,
+        contentType: "with-body",
+        caCert
+    }, http)
+}
+
+export func dgGet(apiKey: string, caCert: string, http: HttpHostServices, path: string, query: Json) Json {
+    return dgRequest(deepgramBaseUrl(), apiKey, caCert, http, "GET", path, query, jsonValue(null))
+}
+
+export func dgPost(apiKey: string, caCert: string, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return dgRequest(deepgramBaseUrl(), apiKey, caCert, http, "POST", path, query, body)
+}
+
+export func dgPut(apiKey: string, caCert: string, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return dgRequest(deepgramBaseUrl(), apiKey, caCert, http, "PUT", path, query, body)
+}
+
+export func dgPatch(apiKey: string, caCert: string, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return dgRequest(deepgramBaseUrl(), apiKey, caCert, http, "PATCH", path, query, body)
+}
+
+export func dgDelete(apiKey: string, caCert: string, http: HttpHostServices, path: string, query: Json) Json {
+    return dgRequest(deepgramBaseUrl(), apiKey, caCert, http, "DELETE", path, query, jsonValue(null))
+}
+
+export func httpStatusOfError(message: string) number {
+    matches := findMatches("^Deepgram API error (\\d{3}) ", "", message).list()
+    if matches.length == 0 { return 0 }
+    caps := matches[0].list()
+    if caps.length < 2 { return 0 }
+    n := parseNumber(caps[1].asText())
+    return finite(n) ? n : 0
+}
+
+// Whether a read of one project's child list means "none here": 401/403 is a key
+// without the scope, 404 a surface this project does not have.
+export func meansNoneForThisProject(status: number) bool {
+    return status == 401 || status == 403 || status == 404
+}
+
+// The list an answer names. `{}` is an empty list Deepgram allows; anything else
+// without the key is a wrapped error or renamed field and raises a list page error.
+export func listIn(page: Json, key: string, path: string) Json {
+    if page.kind() == "object" && page.keys().length == 0 {
+        return Json { ok: true, items: [] }
+    }
+    return requireListPage(page, "Deepgram", path, key)
+}

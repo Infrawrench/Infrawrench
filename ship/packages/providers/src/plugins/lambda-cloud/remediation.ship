@@ -1,0 +1,33 @@
+import { trim, replace } from "std/str"
+import { testPattern } from "std/regex"
+import { encodeUrlComponent } from "std/url"
+
+func shellQuote(value: string) string {
+    if value != "" && testPattern("^[A-Za-z0-9_\\-.,/:=@+%]+$", "", value) {
+        return value
+    }
+    return "'" + replace(value, "'", "'\"'\"'") + "'"
+}
+
+export func lambdaCloudRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    if resource.text("resourceTypeId") != "filesystem" { return [] }
+    id := trim(resource.text("externalId"))
+    if id == "" { return [] }
+    url := "https://cloud.lambda.com/api/v1/filesystems/" + encodeUrlComponent(id)
+    return [
+        Json {
+            tool: "curl",
+            command: "curl -sS -X DELETE " + shellQuote(url) + " -H \"Authorization: Bearer $LAMBDA_API_KEY\"",
+            description: "Delete the unmounted filesystem and everything on it. Lambda keeps no backup, so copy off anything you need first.",
+            destructive: true,
+            placeholders: [
+                Json {
+                    name: "LAMBDA_API_KEY",
+                    description: "A Lambda Cloud API key for this account"
+                }
+            ]
+        }
+    ]
+}

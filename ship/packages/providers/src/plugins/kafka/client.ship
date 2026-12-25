@@ -1,0 +1,656 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, startsWith, substring, len, indexOf, replace } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl, decodeUrlComponent } from "std/url"
+import { dict, sorted, compareText } from "std/collections"
+import { ClientReply, HostServices, KvHostServices, PluginClient, kvOf } from "@infrawrench/ship-plugin-base/types"
+
+func clusterId(accountId: string) string {
+    return accountId + ":kafka-cluster:cluster"
+}
+
+func topicId(accountId: string, name: string) string {
+    return accountId + ":kafka-topic:" + name
+}
+
+func groupResourceId(accountId: string, groupId: string) string {
+    return accountId + ":kafka-consumer-group:" + groupId
+}
+
+func extractTailId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return "" }
+    var tail: string[] = []
+    var i = 2
+    for i < parts.length {
+        tail.push(parts[i])
+        i = i + 1
+    }
+    return join(tail, ":")
+}
+
+func stripLeadingSlashes(s: string) string {
+    n := len(s)
+    var i = 0
+    for i < n && substring(s, i, i + 1) == "/" {
+        i = i + 1
+    }
+    return substring(s, i, n)
+}
+
+func queryParam(query: string, target: string) string {
+    if query == "" { return "" }
+    for part in split(query, "&") {
+        if part == "" { continue }
+        eq := indexOf(part, "=")
+        rawKey := eq < 0 ? part : substring(part, 0, eq)
+        rawVal := eq < 0 ? "" : substring(part, eq + 1, len(part))
+        k := decodeUrlComponent(replace(rawKey, "+", " "))
+        if k == target {
+            return decodeUrlComponent(replace(rawVal, "+", " "))
+        }
+    }
+    return ""
+}
+
+export func parseBootstrapServers(connectionString: string) string {
+    parsed := resolveUrl(connectionString, "")
+    if parsed.kind() != "object" { return connectionString }
+    fromQuery := queryParam(parsed.text("query"), "brokers")
+    if fromQuery != "" { return fromQuery }
+    hostname := parsed.text("hostname")
+    port := parsed.text("port")
+    host := port != "" ? hostname + ":" + port : hostname
+    if host != "" { return host }
+    return stripLeadingSlashes(parsed.text("path"))
+}
+
+func replyOutcome(reply: ClientReply) Json {
+    return match reply {
+        ClientReply.Ok(val) => Json { ok: true, value: val, error: "", status: 0 },
+        ClientReply.Void => Json { ok: true, value: null, error: "", status: 0 },
+        ClientReply.Err(msg, status) => Json { ok: false, value: null, error: msg, status },
+    }
+}
+
+func runKvCommand(kv: KvHostServices, args: Json[]) Json {
+    if kv.command == null {
+        return Json { ok: false, value: null, error: "Kafka KV service not available", status: 0 }
+    }
+    fn := kv.command
+    return replyOutcome(fn(args))
+}
+
+func findSecretState(resource: Json, fieldKey: string) Json {
+    for st in resource.rows("secretStates") {
+        if st.text("fieldKey") == fieldKey { return st }
+    }
+    return jsonValue(null)
+}
+
+func listClusters(connectionString: string, kv: KvHostServices, accountId: string) Json[] {
+    timestamp := isoFromMillis(now())
+    bootstrap := parseBootstrapServers(connectionString)
+    var fields = Json { bootstrapServers: bootstrap }
+    var resolvedOutputs = Json { bootstrapServers: bootstrap }
+    var extId = ""
+
+    if kv.command != null {
+        outcome := runKvCommand(kv, [jsonValue("describeCluster")])
+        if outcome.flag("ok") {
+            cluster := outcome.get("value")
+            cid := cluster.text("clusterId")
+            if cid != "" {
+                fields = fields.set("clusterId", jsonValue(cid))
+                resolvedOutputs = resolvedOutputs.set("clusterId", jsonValue(cid))
+                extId = cid
+            }
+            ctrl := cluster.get("controller")
+            if ctrl.kind() == "number" {
+                fields = fields.set("controllerId", ctrl)
+            }
+            brokers := cluster.get("brokers")
+            if brokers.kind() == "array" {
+                fields = fields.set("brokerCount", jsonValue(brokers.list().length))
+            }
+        }
+    }
+
+    var item = Json {
+        id: clusterId(accountId),
+        pluginId: "kafka",
+        resourceTypeId: "kafka-cluster",
+        accountId,
+        displayName: bootstrap != "" ? bootstrap : "Kafka",
+        fields,
+        resolvedOutputs,
+        secretStates: [],
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+    if extId != "" {
+        item = item.set("externalId", jsonValue(extId))
+    }
+    return [item]
+}
+
+func listTopics(kv: KvHostServices, accountId: string) Json {
+    if kv.command == null { return Json { ok: true, items: [] } }
+    timestamp := isoFromMillis(now())
+    namesRes := runKvCommand(kv, [jsonValue("listTopics")])
+    if !namesRes.flag("ok") { return Json { ok: false, error: namesRes.text("error") } }
+
+    var filtered: string[] = []
+    for rawName in namesRes.get("value").list() {
+        name := rawName.asText()
+        if !startsWith(name, "__") { filtered.push(name) }
+    }
+    topicNames := sorted(filtered, compareText)
+    parent := clusterId(accountId)
+
+    var items: Json[] = []
+    for name in topicNames {
+        var fields = Json { name }
+        metaRes := runKvCommand(kv, [jsonValue("describeTopic"), jsonValue(name)])
+        if metaRes.flag("ok") {
+            meta := metaRes.get("value")
+            partsNode := meta.get("partitions")
+            if partsNode.kind() == "array" {
+                parts := partsNode.list()
+                if parts.length > 0 {
+                    fields = fields.set("partitions", jsonValue(parts.length))
+                    replicas := parts[0].get("replicas")
+                    if replicas.kind() == "array" {
+                        fields = fields.set("replicationFactor", jsonValue(replicas.list().length))
+                    }
+                }
+            }
+        }
+        items.push(Json {
+            id: topicId(accountId, name),
+            pluginId: "kafka",
+            resourceTypeId: "kafka-topic",
+            accountId,
+            displayName: name,
+            fields,
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            parentResourceId: parent,
+            createdAt: timestamp,
+            updatedAt: timestamp
+        })
+    }
+    return Json { ok: true, items }
+}
+
+func listConsumerGroups(kv: KvHostServices, accountId: string) Json {
+    if kv.command == null { return Json { ok: true, items: [] } }
+    timestamp := isoFromMillis(now())
+    res := runKvCommand(kv, [jsonValue("listGroups")])
+    if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+
+    parent := clusterId(accountId)
+    var items: Json[] = []
+    for g in res.get("value").list() {
+        gid := g.text("groupId")
+        proto := g.text("protocolType")
+        items.push(Json {
+            id: groupResourceId(accountId, gid),
+            pluginId: "kafka",
+            resourceTypeId: "kafka-consumer-group",
+            accountId,
+            displayName: gid,
+            fields: Json { groupId: gid, protocol: proto },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: gid,
+            parentResourceId: parent,
+            createdAt: timestamp,
+            updatedAt: timestamp
+        })
+    }
+    return Json { ok: true, items }
+}
+
+func renderClusterDetail(connectionString: string, resource: Json) Json {
+    cs := findSecretState(resource, "connectionString")
+    fields := resource.get("fields")
+    bootstrap := fields.text("bootstrapServers")
+    clusterIdVal := fields.text("clusterId")
+    controllerNode := fields.get("controllerId")
+    brokerNode := fields.get("brokerCount")
+
+    connValue := cs.present() && cs.kind() == "object"
+        ? Json {
+            kind: "secret-placeholder",
+            fieldKey: "connectionString",
+            resolution: cs.get("resolution")
+        }
+        : jsonValue(connectionString)
+
+    var kvItems: Json[] = [
+        Json { key: "Bootstrap Servers", value: bootstrap != "" ? bootstrap : "—" },
+        Json { key: "Connection URL", value: connValue, sensitive: true }
+    ]
+    if clusterIdVal != "" {
+        kvItems.push(Json { key: "Cluster ID", value: clusterIdVal })
+    }
+    if controllerNode.present() && controllerNode.kind() != "null" {
+        kvItems.push(Json { key: "Controller", value: controllerNode.asText() })
+    }
+    if brokerNode.present() && brokerNode.kind() != "null" {
+        kvItems.push(Json { key: "Brokers", value: brokerNode.asText() })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: clusterIdVal != "" ? "Cluster " + clusterIdVal : bootstrap,
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Connection",
+                children: [Json { kind: "key-value-list", items: kvItems }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }],
+        metricsCapability: Json {}
+    }
+}
+
+func renderTopicDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    name := fields.text("name")
+    if name == "" { name = resource.text("displayName") }
+    partNode := fields.get("partitions")
+    rfNode := fields.get("replicationFactor")
+
+    var kvItems: Json[] = [Json { key: "Name", value: name }]
+    if partNode.present() && partNode.kind() != "null" {
+        kvItems.push(Json { key: "Partitions", value: partNode.asText() })
+    }
+    if rfNode.present() && rfNode.kind() != "null" {
+        kvItems.push(Json { key: "Replication factor", value: rfNode.asText() })
+    }
+
+    return Json {
+        title: name,
+        subtitle: "Topic",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Topic",
+                children: [Json { kind: "key-value-list", items: kvItems }]
+            }
+        ],
+        publishPanel: Json {
+            tabLabel: "Produce",
+            subtitle: "Produce a record to " + name,
+            bodyFormat: "text",
+            defaultBody: "{\"hello\":\"world\"}",
+            helpText: "Sent through kafkajs producer.send. Body is the record value; headers are sent as Kafka record headers.",
+            submitLabel: "Produce",
+            extraFields: [
+                Json {
+                    key: "key",
+                    label: "Key",
+                    kind: "text",
+                    optional: true,
+                    helpText: "Optional message key. Determines the partition."
+                },
+                Json {
+                    key: "headers",
+                    label: "Headers",
+                    kind: "key-value-list",
+                    helpText: "Sent as Kafka record headers."
+                },
+                Json {
+                    key: "partition",
+                    label: "Partition",
+                    kind: "number",
+                    optional: true,
+                    helpText: "Optional zero-based partition number."
+                }
+            ]
+        },
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderConsumerGroupDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    gid := fields.text("groupId")
+    if gid == "" { gid = resource.text("displayName") }
+    state := fields.text("state")
+    protocol := fields.text("protocol")
+    membersNode := fields.get("members")
+
+    var kvItems: Json[] = [Json { key: "Group ID", value: gid }]
+    if state != "" { kvItems.push(Json { key: "State", value: state }) }
+    if protocol != "" { kvItems.push(Json { key: "Protocol", value: protocol }) }
+    if membersNode.present() && membersNode.kind() != "null" {
+        kvItems.push(Json { key: "Members", value: membersNode.asText() })
+    }
+
+    return Json {
+        title: gid,
+        subtitle: "Consumer group",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Group",
+                children: [Json { kind: "key-value-list", items: kvItems }]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func toPeerItems(instances: Json[]) Json[] {
+    var out: Json[] = []
+    for inst in instances {
+        out.push(Json {
+            id: inst.text("id"),
+            pluginId: inst.text("pluginId"),
+            resourceTypeId: inst.text("resourceTypeId"),
+            displayName: inst.text("displayName"),
+            subtitle: "",
+            status: "healthy",
+            fields: inst.get("fields")
+        })
+    }
+    return out
+}
+
+export func createKafkaClient(credentials: Json, services: HostServices) PluginClient | null {
+    connectionString := credentials.text("connectionString")
+    if connectionString == "" {
+        return null
+    }
+    kv := kvOf(services)
+
+    listByType := (typeId: string, accountId: string) => {
+        if typeId == "kafka-cluster" {
+            return Json { ok: true, items: listClusters(connectionString, kv, accountId) }
+        }
+        if typeId == "kafka-topic" {
+            return listTopics(kv, accountId)
+        }
+        if typeId == "kafka-consumer-group" {
+            return listConsumerGroups(kv, accountId)
+        }
+        return Json { ok: false, error: "Kafka plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("renderPeerPane", (args: Json[]) => {
+        context := args.length > 0 ? args[0] : Json {}
+        accountId := context.text("accountId")
+        topicsRes := listTopics(kv, accountId)
+        if !topicsRes.flag("ok") { return ClientReply.Err(topicsRes.text("error"), 0) }
+        topics := topicsRes.rows("items")
+        groupsRes := listConsumerGroups(kv, accountId)
+        groups := groupsRes.flag("ok") ? groupsRes.rows("items") : []
+        return ClientReply.Ok(Json {
+            resourceGroups: [
+                Json {
+                    title: "Topics (" + topics.length + ")",
+                    resourceTypeId: "kafka-topic",
+                    pluginId: "kafka",
+                    items: toPeerItems(topics),
+                    supportsCreate: true
+                },
+                Json {
+                    title: "Consumer Groups (" + groups.length + ")",
+                    resourceTypeId: "kafka-consumer-group",
+                    pluginId: "kafka",
+                    items: toPeerItems(groups)
+                }
+            ]
+        })
+    })
+
+    capabilities.put("publishMessage", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : Json {}
+        if typeId != "kafka-topic" {
+            return ClientReply.Err("Kafka plugin: publishMessage not supported for type \"" + typeId + "\"", 0)
+        }
+        if kv.command == null {
+            return ClientReply.Err("Kafka plugin: KV host services unavailable.", 0)
+        }
+        topic := extractTailId(resourceId)
+        body := payload.text("body")
+        extras := payload.get("extras")
+        keyNode := extras.get("key")
+        key := keyNode.kind() == "string" ? keyNode.asText() : ""
+        partNode := extras.get("partition")
+        partition := partNode.kind() == "string" ? trim(partNode.asText()) : ""
+        headersNode := extras.get("headers")
+        var cleanHeaders = Json {}
+        var headerCount = 0
+        if headersNode.kind() == "object" {
+            for k in headersNode.keys() {
+                if trim(k) != "" {
+                    cleanHeaders = cleanHeaders.set(k, headersNode.get(k))
+                    headerCount = headerCount + 1
+                }
+            }
+        }
+        headersJson := headerCount > 0 ? cleanHeaders.encode() : ""
+
+        outcome := runKvCommand(kv, [
+            jsonValue("produce"),
+            jsonValue(topic),
+            jsonValue(body),
+            jsonValue(key),
+            jsonValue(headersJson),
+            jsonValue(partition)
+        ])
+        if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("status")) }
+        res := outcome.get("value")
+        pNode := res.get("partition")
+        oNode := res.get("offset")
+        hasId := pNode.present() && pNode.kind() != "null" && oNode.present() && oNode.kind() != "null"
+        if hasId {
+            id := "partition " + pNode.asText() + " offset " + oNode.asText()
+            return ClientReply.Ok(Json { id, summary: "Produced " + id })
+        }
+        return ClientReply.Ok(Json { summary: "Record produced." })
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listByType(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := listByType(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            for item in res.rows("items") {
+                if item.text("id") == resourceId { return ClientReply.Ok(item) }
+            }
+            return ClientReply.Err("Kafka plugin: resource " + typeId + "/" + resourceId + " not found", 0)
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, _accountId: string) => {
+            if typeId == "kafka-cluster" {
+                if outputKey == "connectionString" { return ClientReply.Ok(jsonValue(connectionString)) }
+                if outputKey == "bootstrapServers" { return ClientReply.Ok(jsonValue(parseBootstrapServers(connectionString))) }
+                if outputKey == "clusterId" {
+                    if kv.command == null { return ClientReply.Ok(jsonValue("")) }
+                    outcome := runKvCommand(kv, [jsonValue("describeCluster")])
+                    if !outcome.flag("ok") { return ClientReply.Ok(jsonValue("")) }
+                    return ClientReply.Ok(jsonValue(outcome.get("value").text("clusterId")))
+                }
+            }
+            if typeId == "kafka-topic" {
+                name := extractTailId(resourceId)
+                if outputKey == "name" { return ClientReply.Ok(jsonValue(name)) }
+                if outputKey == "partitionCount" {
+                    if kv.command == null { return ClientReply.Ok(jsonValue("")) }
+                    outcome := runKvCommand(kv, [jsonValue("describeTopic"), jsonValue(name)])
+                    if !outcome.flag("ok") { return ClientReply.Ok(jsonValue("")) }
+                    parts := outcome.get("value").get("partitions")
+                    count := parts.kind() == "array" ? parts.list().length : 0
+                    return ClientReply.Ok(jsonValue("" + count))
+                }
+            }
+            if typeId == "kafka-consumer-group" {
+                if outputKey == "groupId" { return ClientReply.Ok(jsonValue(extractTailId(resourceId))) }
+            }
+            return ClientReply.Err("Kafka plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId != "kafka-topic" {
+                return ClientReply.Err("Kafka plugin: createResource not supported for type \"" + typeId + "\"", 0)
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Topic Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "events",
+                        description: "Letters, digits, `.`, `_`, and `-`. Must be unique within the cluster."
+                    },
+                    Json {
+                        key: "partitions",
+                        label: "Partitions",
+                        kind: "number",
+                        required: true,
+                        defaultValue: "3",
+                        minValue: 1,
+                        stepValue: 1,
+                        description: "More partitions allow more parallel consumers; can't be reduced later."
+                    },
+                    Json {
+                        key: "replicationFactor",
+                        label: "Replication Factor",
+                        kind: "number",
+                        required: true,
+                        defaultValue: "1",
+                        minValue: 1,
+                        stepValue: 1,
+                        description: "Copies of each partition. Must be ≤ the number of brokers in the cluster."
+                    }
+                ]
+            })
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId != "kafka-topic" {
+                return ClientReply.Err("Kafka plugin: createResource not supported for type \"" + typeId + "\"", 0)
+            }
+            if kv.command == null { return ClientReply.Err("Kafka KV service not available", 0) }
+            name := trim(fields.text("name"))
+            if name == "" { return ClientReply.Err("Topic name is required", 0) }
+            partsStr := fields.text("partitions")
+            rfStr := fields.text("replicationFactor")
+            partitions := partsStr != "" && finite(parseNumber(partsStr)) ? parseNumber(partsStr) : 1
+            replicationFactor := rfStr != "" && finite(parseNumber(rfStr)) ? parseNumber(rfStr) : 1
+
+            outcome := runKvCommand(kv, [
+                jsonValue("createTopic"),
+                jsonValue(name),
+                jsonValue(partitions),
+                jsonValue(replicationFactor)
+            ])
+            if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("status")) }
+
+            timestamp := isoFromMillis(now())
+            return ClientReply.Ok(Json {
+                id: topicId(accountId, name),
+                pluginId: "kafka",
+                resourceTypeId: "kafka-topic",
+                accountId,
+                displayName: name,
+                fields: Json { name, partitions, replicationFactor },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: name,
+                createdAt: timestamp,
+                updatedAt: timestamp
+            })
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            if kv.command == null { return ClientReply.Err("Kafka KV service not available", 0) }
+            if typeId == "kafka-topic" {
+                outcome := runKvCommand(kv, [jsonValue("deleteTopic"), jsonValue(extractTailId(resourceId))])
+                if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "kafka-consumer-group" {
+                outcome := runKvCommand(kv, [jsonValue("deleteGroup"), jsonValue(extractTailId(resourceId))])
+                if !outcome.flag("ok") { return ClientReply.Err(outcome.text("error"), outcome.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Kafka plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            if typeId == "kafka-cluster" { return ClientReply.Ok(renderClusterDetail(connectionString, resource)) }
+            if typeId == "kafka-topic" { return ClientReply.Ok(renderTopicDetail(resource)) }
+            if typeId == "kafka-consumer-group" { return ClientReply.Ok(renderConsumerGroupDetail(resource)) }
+            return ClientReply.Err("Kafka plugin: unknown resource type \"" + typeId + "\"", 0)
+        },
+        renderSidebarItem: (resource: Json) => Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "info" }
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            accountId := opts.text("accountId")
+            fallback := jsonValue([
+                Json { label: "Brokers", value: "" },
+                Json { label: "Topics", value: "" },
+                Json { label: "Groups", value: "" }
+            ])
+            if kv.command == null || typeId != "kafka-cluster" {
+                return ClientReply.Ok(fallback)
+            }
+            clusterRes := runKvCommand(kv, [jsonValue("describeCluster")])
+            if !clusterRes.flag("ok") { return ClientReply.Ok(fallback) }
+            brokers := clusterRes.get("value").get("brokers")
+            brokerCount := brokers.kind() == "array" ? brokers.list().length : 0
+            topicsRes := listTopics(kv, accountId)
+            topicCount := topicsRes.flag("ok") ? topicsRes.rows("items").length : 0
+            groupsRes := listConsumerGroups(kv, accountId)
+            groupCount := groupsRes.flag("ok") ? groupsRes.rows("items").length : 0
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Brokers", value: "" + brokerCount },
+                Json { label: "Topics", value: "" + topicCount },
+                Json { label: "Groups", value: "" + groupCount }
+            ]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            accountId := opts.text("accountId")
+            if typeId != "kafka-cluster" || kv.command == null {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            timestamp := now()
+            clusterRes := runKvCommand(kv, [jsonValue("describeCluster")])
+            if !clusterRes.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            brokers := clusterRes.get("value").get("brokers")
+            brokerCount := brokers.kind() == "array" ? brokers.list().length : 0
+            topicsRes := listTopics(kv, accountId)
+            topicCount := topicsRes.flag("ok") ? topicsRes.rows("items").length : 0
+            groupsRes := listConsumerGroups(kv, accountId)
+            groupCount := groupsRes.flag("ok") ? groupsRes.rows("items").length : 0
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Brokers", points: [Json { timestamp, value: brokerCount }] },
+                Json { label: "Topics", points: [Json { timestamp, value: topicCount }] },
+                Json { label: "Consumer groups", points: [Json { timestamp, value: groupCount }] }
+            ]))
+        },
+        capabilities
+    }
+}

@@ -1,0 +1,62 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { includes } from "std/collections"
+import { deployTime, deployStatusFrom } from "@infrawrench/ship-plugin-base"
+
+func deployFieldText(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return trim(val.asText())
+}
+
+func koyebDeployStatus(raw: string) string {
+    s := toLower(trim(raw))
+    if includes(["healthy", "stopped", "stopping", "sleeping", "degraded"], s) {
+        return "success"
+    }
+    if includes(["error", "erroring", "unhealthy"], s) {
+        return "failure"
+    }
+    if includes(["canceled", "canceling", "stashed"], s) {
+        return "canceled"
+    }
+    return deployStatusFrom(raw)
+}
+
+export func toKoyebDeployEvent(resource: Json, target: Json) Json {
+    fields := resource.get("fields")
+    var at = deployTime(fields.get("succeededAt"))
+    if at == "" {
+        at = deployTime(fields.get("createdAt"))
+    }
+    if at == "" {
+        return jsonValue(null)
+    }
+    targetName := target.kind() == "object" ? target.text("displayName") : ""
+    name := targetName != "" ? targetName : resource.text("displayName")
+    repo := target.kind() == "object" ? deployFieldText(target, "repository") : ""
+    sha := deployFieldText(resource, "sha")
+    status := koyebDeployStatus(deployFieldText(resource, "status"))
+    isRollback := deployFieldText(resource, "trigger") == "rollback"
+    return Json {
+        kind: "deployment",
+        name,
+        environment: "production",
+        repository: repo != "" ? jsonValue(repo) : jsonValue(null),
+        commitSha: sha != "" ? jsonValue(sha) : jsonValue(null),
+        commitAt: null,
+        deployedAt: at,
+        status,
+        isRollback,
+        url: null
+    }
+}
+
+export func koyebDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["deployment"]
+    }
+}

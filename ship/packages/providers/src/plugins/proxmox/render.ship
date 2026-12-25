@@ -1,0 +1,955 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    split, substring, len, startsWith, replace
+} from "std/str"
+import { min, fixed } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import {
+    rtCluster,
+    rtNode,
+    rtVm,
+    rtCt,
+    rtStorage,
+    rtBackup,
+    rtBackupJob,
+    rtPool,
+    rtHaResource,
+    rtHaRule,
+    rtFwRule,
+    rtSecurityGroup,
+    rtIpset
+} from "./constants"
+
+export func enrichKey() string { return "__proxmox" }
+
+func readEnrichment(resource: Json) Json {
+    raw := resource.get("resolvedOutputs").text(enrichKey())
+    if raw == "" { return Json {} }
+    parsed := readJson(raw)
+    return parsed.kind() == "object" ? parsed : Json {}
+}
+
+func actionNode(label: string, actionId: string, confirm: string, success: string, danger: bool, destructive: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirm != "" { act = act.set("confirmMessage", jsonValue(confirm)) }
+    if success != "" { act = act.set("successMessage", jsonValue(success)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func promptNode(label: string, command: string, title: string, fields: Json[], description: string, submitLabel: string, danger: bool) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        fields
+    }
+    if description != "" { act = act.set("description", jsonValue(description)) }
+    if submitLabel != "" { act = act.set("submitLabel", jsonValue(submitLabel)) }
+    if danger { act = act.set("danger", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func pickField(
+    key: string,
+    label: string,
+    options: string[],
+    hasOptions: bool,
+    required: bool,
+    hasDefault: bool,
+    defaultValue: string,
+    description: string,
+    emptyLabel: string
+) Json {
+    var field = Json { key, label, required }
+    if description != "" { field = field.set("description", jsonValue(description)) }
+    if hasOptions && options.length > 0 {
+        var opts: Json[] = []
+        if emptyLabel != "" { opts.push(Json { id: "", label: emptyLabel }) }
+        for o in options { opts.push(Json { id: o, label: o }) }
+        field = field.set("kind", jsonValue("select")).set("options", jsonValue(opts))
+        if hasDefault {
+            field = field.set("defaultValue", jsonValue(defaultValue))
+        } else {
+            field = field.set("defaultValue", jsonValue(options[0]))
+        }
+        return field
+    }
+    field = field.set("kind", jsonValue("text"))
+    if defaultValue != "" { field = field.set("defaultValue", jsonValue(defaultValue)) }
+    return field
+}
+
+func stringArray(arr: Json) string[] {
+    var out: string[] = []
+    if arr.kind() != "array" { return out }
+    for item in arr.list() { out.push(item.asText()) }
+    return out
+}
+
+export func firewallRuleFields() Json[] {
+    return [
+        Json {
+            key: "type",
+            label: "Direction",
+            kind: "select",
+            required: true,
+            defaultValue: "in",
+            options: [
+                Json { id: "in", label: "In" },
+                Json { id: "out", label: "Out" }
+            ]
+        },
+        Json {
+            key: "action",
+            label: "Action",
+            kind: "select",
+            required: true,
+            defaultValue: "ACCEPT",
+            options: [
+                Json { id: "ACCEPT", label: "ACCEPT" },
+                Json { id: "DROP", label: "DROP" },
+                Json { id: "REJECT", label: "REJECT" }
+            ]
+        },
+        Json {
+            key: "macro",
+            label: "Macro",
+            kind: "text",
+            required: false,
+            placeholder: "SSH",
+            description: "A predefined service, or leave empty and set protocol and port"
+        },
+        Json { key: "proto", label: "Protocol", kind: "text", required: false, placeholder: "tcp" },
+        Json { key: "dport", label: "Destination Port", kind: "text", required: false, placeholder: "443" },
+        Json {
+            key: "source",
+            label: "Source",
+            kind: "text",
+            required: false,
+            placeholder: "10.0.0.0/8, +ipset or alias. Empty is any"
+        },
+        Json { key: "comment", label: "Comment", kind: "text", required: false }
+    ]
+}
+
+func guestStatus(status: string, isTemplate: bool) string {
+    if isTemplate { return "info" }
+    if status == "running" { return "healthy" }
+    if status == "paused" { return "degraded" }
+    return "unknown"
+}
+
+export func statusOf(resource: Json) string {
+    f := resource.get("fields")
+    t := resource.text("resourceTypeId")
+    if t == rtVm() || t == rtCt() {
+        return guestStatus(f.text("status"), f.flag("template"))
+    }
+    if t == rtNode() {
+        st := f.text("status")
+        if st == "online" { return "healthy" }
+        if st == "offline" { return "error" }
+        return "unknown"
+    }
+    if t == rtCluster() {
+        return f.get("quorate").kind() == "boolean" && !f.flag("quorate") ? "error" : "healthy"
+    }
+    if t == rtStorage() {
+        return f.get("enabled").kind() == "boolean" && !f.flag("enabled") ? "unknown" : "healthy"
+    }
+    if t == rtBackupJob() || t == rtFwRule() {
+        key := t == rtFwRule() ? "enable" : "enabled"
+        return f.get(key).kind() == "boolean" && !f.flag(key) ? "unknown" : "healthy"
+    }
+    if t == rtHaResource() {
+        s := f.text("currentState")
+        if s == "error" || s == "fence" { return "error" }
+        if s == "started" { return "healthy" }
+        return "info"
+    }
+    if t == rtHaRule() {
+        return f.flag("disable") ? "unknown" : "healthy"
+    }
+    return "info"
+}
+
+export func renderProxmoxSidebar(resource: Json) Json {
+    label := resource.text("displayName")
+    if label == "" { label = resource.text("externalId") }
+    if label == "" { label = resource.text("id") }
+    return Json {
+        id: resource.text("id"),
+        label,
+        status: Json { kind: "status-dot", status: statusOf(resource) }
+    }
+}
+
+func detailsSection(resource: Json, resourceTypes: Json[]) Json {
+    return Json {
+        kind: "section",
+        title: "Details",
+        children: [
+            Json {
+                kind: "key-value-list",
+                items: labeledFieldItems(resource.get("fields"), resourceTypes, resource.text("resourceTypeId"))
+            }
+        ]
+    }
+}
+
+func outputsItems(resource: Json) Json[] {
+    outs := resource.get("resolvedOutputs")
+    if outs.kind() != "object" { return [] }
+    var items: Json[] = []
+    for k in outs.keys() {
+        if startsWith(k, "__") { continue }
+        v := outs.text(k)
+        if v == "" { continue }
+        label := k == "ipv4" ? "IPv4" : (k == "ipv6" ? "IPv6" : (k == "vmid" ? "VMID" : (k == "node" ? "Node" : k)))
+        items.push(Json { key: label, value: v, copyable: true })
+    }
+    return items
+}
+
+func tableSection(title: string, columns: Json[], rows: Json[]) Json {
+    return Json {
+        kind: "section",
+        title,
+        children: [Json { kind: "table", columns, rows }]
+    }
+}
+
+func firewallTable(title: string, rules: Json[], deletePrefix: string) Json {
+    var rows: Json[] = []
+    for r in rules {
+        pos := r.text("pos")
+        macroVal := r.text("macro")
+        proto := r.text("proto")
+        dport := r.text("dport")
+        var matchTxt = macroVal
+        if matchTxt == "" {
+            if proto != "" && dport != "" { matchTxt = proto + "/" + dport }
+            else if proto != "" { matchTxt = proto }
+            else if dport != "" { matchTxt = dport }
+            else { matchTxt = "any" }
+        }
+        src := r.text("source") != "" ? r.text("source") : "any"
+        enabledVal := r.get("enable")
+        isOn := (enabledVal.kind() == "boolean" && enabledVal.asBool()) || (enabledVal.kind() == "number" && enabledVal.asNum() != 0)
+        rows.push(Json {
+            id: pos,
+            cells: Json {
+                pos,
+                dir: r.text("type"),
+                action: r.text("action"),
+                "match": matchTxt,
+                source: src,
+                enabled: isOn ? "yes" : "no",
+                comment: r.text("comment"),
+                remove: actionNode("Delete", deletePrefix + ":" + pos, "Delete firewall rule #" + pos + "?", "Rule deleted.", true, true)
+            }
+        })
+    }
+    return tableSection(title, [
+        Json { key: "pos", label: "#", width: "narrow" },
+        Json { key: "dir", label: "Direction", width: "narrow" },
+        Json { key: "action", label: "Action" },
+        Json { key: "match", label: "Match" },
+        Json { key: "source", label: "Source" },
+        Json { key: "enabled", label: "On", width: "narrow" },
+        Json { key: "comment", label: "Comment" },
+        Json { key: "remove", label: "", width: "narrow" }
+    ], rows)
+}
+
+func guestActions(resource: Json, data: Json, uiUrl: string) Json[] {
+    f := resource.get("fields")
+    isVm := resource.text("resourceTypeId") == rtVm()
+    what := isVm ? "VM" : "container"
+    status := f.text("status")
+    isTemplate := f.flag("template")
+    vmid := f.text("vmid") != "" ? f.text("vmid") : resource.text("externalId")
+    node := f.text("node")
+    var actions: Json[] = []
+
+    nodes := stringArray(data.get("nodes"))
+    hasNodes := data.get("nodes").kind() == "array"
+    pools := stringArray(data.get("pools"))
+    hasPools := data.get("pools").kind() == "array"
+    storages := stringArray(data.get("storages"))
+    hasStorages := data.get("storages").kind() == "array"
+    backupStorages := stringArray(data.get("backupStorages"))
+    hasBackupStorages := data.get("backupStorages").kind() == "array"
+    disks := stringArray(data.get("disks"))
+    hasDisks := data.get("disks").kind() == "array"
+
+    if !isTemplate {
+        if status == "stopped" {
+            actions.push(actionNode("Start", "start", "", "Start requested.", false, false))
+        }
+        if status == "running" {
+            actions.push(actionNode("Shut down", "shutdown", "Send a clean shutdown to this " + what + "?", "Shutdown requested.", false, false))
+            actions.push(actionNode("Reboot", "reboot", "Reboot this " + what + "?", "Reboot requested.", false, false))
+            actions.push(actionNode("Stop", "stop", "Stop this " + what + " immediately? This is like pulling the power plug; unsaved data is lost.", "Stop requested.", true, false))
+            if isVm {
+                actions.push(actionNode("Reset", "reset", "Hard reset this VM? Like pressing the reset button.", "Reset requested.", true, false))
+                actions.push(actionNode("Suspend", "suspend", "", "Suspend requested.", false, false))
+            }
+        }
+        if status == "paused" {
+            actions.push(actionNode("Resume", "resume", "", "Resume requested.", false, false))
+        }
+        if uiUrl != "" && node != "" {
+            consoleUrl := uiUrl + "/?console=" + (isVm ? "kvm" : "lxc") + "&" + (isVm ? "novnc=1&" : "xtermjs=1&") + "vmid=" + encodeUrlComponent(vmid) + "&node=" + encodeUrlComponent(node) + "&resize=scale"
+            actions.push(Json {
+                kind: "action",
+                label: "Open console",
+                action: Json { "type": "open-url", url: consoleUrl }
+            })
+        }
+        dateStamp := replace(substring(isoFromMillis(now()), 0, 10), "-", "")
+        var snapFields: Json[] = [
+            Json {
+                key: "snapname",
+                label: "Name",
+                kind: "text",
+                required: true,
+                defaultValue: "snap-" + dateStamp,
+                description: "Letters, digits, - and _; must start with a letter"
+            },
+            Json { key: "description", label: "Description", kind: "text", required: false }
+        ]
+        if isVm {
+            snapFields.push(Json {
+                key: "vmstate",
+                label: "Include RAM",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [Json { id: "false", label: "No" }, Json { id: "true", label: "Yes" }],
+                description: "Saves the running memory state too (VM must be running)"
+            })
+        }
+        actions.push(promptNode("Take snapshot…", "snapshot", "Take snapshot", snapFields, "", "Snapshot", false))
+
+        actions.push(promptNode("Back up now…", "backup", "Back up now", [
+            pickField("storage", "Storage", backupStorages, hasBackupStorages, true, false, "", "Backup-capable storage", ""),
+            Json {
+                key: "mode",
+                label: "Mode",
+                kind: "select",
+                required: true,
+                defaultValue: "snapshot",
+                options: [
+                    Json { id: "snapshot", label: "Snapshot", description: "No downtime" },
+                    Json { id: "suspend", label: "Suspend", description: "Short pause" },
+                    Json { id: "stop", label: "Stop", description: "Most consistent, guest stops" }
+                ]
+            },
+            Json {
+                key: "compress",
+                label: "Compression",
+                kind: "select",
+                required: true,
+                defaultValue: "zstd",
+                options: [
+                    Json { id: "zstd", label: "ZSTD" },
+                    Json { id: "lzo", label: "LZO" },
+                    Json { id: "gzip", label: "GZIP" },
+                    Json { id: "0", label: "None" }
+                ]
+            },
+            Json { key: "notes", label: "Notes", kind: "text", required: false, defaultValue: "{{guestname}}" },
+            Json {
+                key: "protected",
+                label: "Protected",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [Json { id: "false", label: "No" }, Json { id: "true", label: "Yes" }]
+            }
+        ], "Runs a vzdump backup task on the guest's node. It appears under Backups when it finishes.", "Back up", false))
+    }
+
+    var cloneModeOpts: Json[] = [
+        Json { id: "true", label: "Full clone", description: "Independent copy of every disk" }
+    ]
+    if isTemplate {
+        cloneModeOpts.push(Json { id: "false", label: "Linked clone", description: "Fast, shares the template's disks" })
+    }
+    actions.push(promptNode(
+        isTemplate ? "Deploy from template…" : "Clone…",
+        "clone",
+        isTemplate ? "Deploy from template" : "Clone " + what,
+        [
+            Json { key: "name", label: isVm ? "Name" : "Hostname", kind: "text", required: true, defaultValue: f.text("name") + "-clone" },
+            Json { key: "newid", label: "New VMID", kind: "number", required: false, description: "Leave empty for the next free VMID" },
+            pickField("target", "Target Node", nodes, hasNodes, false, true, "", "Other nodes need shared storage", "Same node"),
+            Json {
+                key: "full",
+                label: "Clone Mode",
+                kind: "select",
+                required: true,
+                defaultValue: isTemplate ? "false" : "true",
+                options: cloneModeOpts
+            },
+            pickField("storage", "Target Storage", storages, hasStorages, false, true, "", "Full clones only", "Same as source"),
+            pickField("pool", "Pool", pools, hasPools, false, true, "", "", "None")
+        ],
+        "",
+        "Clone",
+        false
+    ))
+
+    if !isTemplate && status == "stopped" {
+        actions.push(actionNode(
+            "Convert to template",
+            "template",
+            "Convert this " + what + " to a template? Templates cannot be started; this cannot be undone.",
+            "Converted to template.",
+            true,
+            false
+        ))
+    }
+
+    if !hasNodes || nodes.length > 1 {
+        var otherNodes: string[] = []
+        for n in nodes {
+            if n != node { otherNodes.push(n) }
+        }
+        var migFields: Json[] = [
+            pickField("target", "Target Node", otherNodes, hasNodes, true, false, "", "", "")
+        ]
+        if isVm {
+            migFields.push(Json {
+                key: "online",
+                label: "Live migration",
+                kind: "select",
+                required: true,
+                defaultValue: status == "running" ? "true" : "false",
+                options: [Json { id: "true", label: "Online (live)" }, Json { id: "false", label: "Offline" }]
+            })
+            migFields.push(Json {
+                key: "withLocalDisks",
+                label: "Migrate local disks",
+                kind: "select",
+                required: true,
+                defaultValue: "false",
+                options: [Json { id: "false", label: "No" }, Json { id: "true", label: "Yes" }]
+            })
+        } else {
+            migFields.push(Json {
+                key: "restart",
+                label: "Restart mode",
+                kind: "select",
+                required: true,
+                defaultValue: status == "running" ? "true" : "false",
+                options: [
+                    Json { id: "true", label: "Restart migration (short downtime)" },
+                    Json { id: "false", label: "Offline" }
+                ]
+            })
+        }
+        actions.push(promptNode("Migrate…", "migrate", "Migrate " + what, migFields, "", "Migrate", false))
+    }
+
+    defaultDisk := disks.length > 0 ? disks[0] : (isVm ? "scsi0" : "rootfs")
+    actions.push(promptNode("Resize disk…", "resize", "Grow a disk", [
+        pickField("disk", "Disk", disks, hasDisks, true, true, defaultDisk, "", ""),
+        Json {
+            key: "size",
+            label: "Grow by (GiB)",
+            kind: "number",
+            required: true,
+            defaultValue: "10",
+            minValue: 1,
+            description: "Disks can only grow. Extend the filesystem inside the guest afterwards."
+        }
+    ], "", "Resize", false))
+
+    actions.push(promptNode("Move to pool…", "pool", "Move to pool", [
+        pickField("pool", "Pool", pools, hasPools, false, true, f.text("pool"), "", "No pool")
+    ], "", "Move", false))
+
+    actions.push(promptNode(
+        "Add firewall rule…",
+        "firewall-add",
+        "Add guest firewall rule",
+        firewallRuleFields(),
+        "Rules apply when the guest firewall and the NIC's firewall flag are on.",
+        "Add rule",
+        false
+    ))
+
+    if f.text("haState") == "" && !isTemplate {
+        actions.push(promptNode("Manage with HA…", "ha-add", "Add to high availability", [
+            Json {
+                key: "state",
+                label: "Requested State",
+                kind: "select",
+                required: true,
+                defaultValue: "started",
+                options: [
+                    Json { id: "started", label: "Started" },
+                    Json { id: "stopped", label: "Stopped" },
+                    Json { id: "disabled", label: "Disabled" },
+                    Json { id: "ignored", label: "Ignored" }
+                ]
+            },
+            Json { key: "comment", label: "Comment", kind: "text", required: false }
+        ], "", "Add", false))
+    }
+
+    protectedNow := f.flag("protection")
+    actions.push(actionNode(
+        protectedNow ? "Disable protection" : "Enable protection",
+        protectedNow ? "unprotect" : "protect",
+        protectedNow ? "Allow this " + what + " and its disks to be removed?" : "",
+        protectedNow ? "Protection disabled." : "Protection enabled.",
+        false,
+        false
+    ))
+    return actions
+}
+
+func guestSections(resource: Json, resourceTypes: Json[], data: Json) Json[] {
+    var sections: Json[] = [detailsSection(resource, resourceTypes)]
+    outs := outputsItems(resource)
+    if outs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Connection",
+            children: [Json { kind: "key-value-list", items: outs }]
+        })
+    }
+    if data.get("snapshots").kind() == "array" {
+        var rows: Json[] = []
+        for s in data.rows("snapshots") {
+            sname := s.text("name")
+            tStr := s.text("time")
+            shortTime := replace(substring(tStr, 0, min(len(tStr), 16)), "T", " ")
+            rows.push(Json {
+                id: sname,
+                cells: Json {
+                    name: sname,
+                    time: shortTime,
+                    ram: s.flag("vmstate") ? "yes" : "no",
+                    description: s.text("description"),
+                    rollback: actionNode("Roll back", "snapshot-rollback:" + sname, "Roll back to snapshot \"" + sname + "\"? Everything since it was taken is lost.", "Rollback requested.", true, true),
+                    remove: actionNode("Delete", "snapshot-delete:" + sname, "Delete snapshot \"" + sname + "\"?", "Snapshot deletion requested.", true, true)
+                }
+            })
+        }
+        sections.push(tableSection("Snapshots", [
+            Json { key: "name", label: "Name", mono: true },
+            Json { key: "time", label: "Taken" },
+            Json { key: "ram", label: "RAM", width: "narrow" },
+            Json { key: "description", label: "Description" },
+            Json { key: "rollback", label: "", width: "narrow" },
+            Json { key: "remove", label: "", width: "narrow" }
+        ], rows))
+    }
+    if data.get("firewallRules").kind() == "array" {
+        sections.push(firewallTable("Guest firewall rules", data.rows("firewallRules"), "firewall-delete"))
+    }
+    return sections
+}
+
+func renderInner(resource: Json, resourceTypes: Json[], uiUrl: string) Json {
+    f := resource.get("fields")
+    t := resource.text("resourceTypeId")
+    data := readEnrichment(resource)
+    typeName := resourceTypeDisplayName(resourceTypes, t)
+    title := resource.text("displayName") != "" ? resource.text("displayName") : typeName
+    statusDot := Json { kind: "status-dot", status: statusOf(resource) }
+    refresh := Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+
+    if t == rtVm() || t == rtCt() {
+        var hdr = guestActions(resource, data, uiUrl)
+        hdr.push(refresh)
+        return Json {
+            title,
+            subtitle: joinSubtitle([
+                f.flag("template") ? typeName + " template" : typeName,
+                "VMID " + f.text("vmid"),
+                f.text("node")
+            ]),
+            status: statusDot,
+            sections: guestSections(resource, resourceTypes, data),
+            headerActions: hdr,
+            logs: Json { defaultTailLines: 200 },
+            describe: Json { language: "text" }
+        }
+    }
+
+    if t == rtNode() {
+        name := f.text("name") != "" ? f.text("name") : resource.text("externalId")
+        online := f.text("status") == "online"
+        var hdr: Json[] = []
+        if uiUrl != "" && online {
+            hdr.push(Json {
+                kind: "action",
+                label: "Open shell",
+                action: Json {
+                    "type": "open-url",
+                    url: uiUrl + "/?console=shell&xtermjs=1&vmid=0&node=" + encodeUrlComponent(name)
+                }
+            })
+        }
+        if online {
+            hdr.push(actionNode("Start all guests", "startall", "Start every VM and container on this node that has Start at Boot set?", "Start-all requested.", false, false))
+            hdr.push(actionNode("Stop all guests", "stopall", "Stop every VM and container on this node?", "Stop-all requested.", true, false))
+            hdr.push(actionNode("Refresh package index", "apt-update", "", "apt update started.", false, false))
+            hdr.push(actionNode("Reboot node", "node-reboot", "Reboot this Proxmox VE node? Guests without HA stop with it.", "Reboot requested.", true, false))
+            hdr.push(actionNode("Shut down node", "node-shutdown", "Shut this Proxmox VE node down? It must be powered on again by hand or IPMI.", "Shutdown requested.", true, true))
+        }
+        hdr.push(refresh)
+        return Json {
+            title,
+            subtitle: joinSubtitle([typeName, f.text("pveVersion")]),
+            status: statusDot,
+            sections: [detailsSection(resource, resourceTypes)],
+            headerActions: hdr,
+            logs: Json { defaultTailLines: 200 }
+        }
+    }
+
+    if t == rtCluster() {
+        var sections: Json[] = [detailsSection(resource, resourceTypes)]
+        haRows := data.rows("haStatus")
+        if haRows.length > 0 {
+            var rows: Json[] = []
+            for h in haRows {
+                rows.push(Json {
+                    id: h.text("id"),
+                    cells: Json { id: h.text("id"), node: h.text("node"), status: h.text("status") }
+                })
+            }
+            sections.push(tableSection("High availability", [
+                Json { key: "id", label: "Entry", mono: true },
+                Json { key: "node", label: "Node" },
+                Json { key: "status", label: "Status" }
+            ], rows))
+        }
+        if data.get("notBackedUp").kind() == "array" {
+            var rows: Json[] = []
+            for g in data.rows("notBackedUp") {
+                rows.push(Json {
+                    id: g.text("vmid"),
+                    cells: Json { vmid: g.text("vmid"), name: g.text("name"), "type": g.text("type") }
+                })
+            }
+            sections.push(tableSection("Guests without a backup job", [
+                Json { key: "vmid", label: "VMID", width: "narrow" },
+                Json { key: "name", label: "Name" },
+                Json { key: "type", label: "Type", width: "narrow" }
+            ], rows))
+        }
+        logRows := data.rows("clusterLog")
+        if logRows.length > 0 {
+            var rows: Json[] = []
+            var idx = 0
+            for l in logRows {
+                lt := l.text("time")
+                rows.push(Json {
+                    id: "" + idx,
+                    cells: Json {
+                        time: replace(substring(lt, 0, min(len(lt), 19)), "T", " "),
+                        node: l.text("node"),
+                        user: l.text("user"),
+                        msg: l.text("msg")
+                    }
+                })
+                idx = idx + 1
+            }
+            sections.push(tableSection("Cluster log", [
+                Json { key: "time", label: "Time" },
+                Json { key: "node", label: "Node" },
+                Json { key: "user", label: "User" },
+                Json { key: "msg", label: "Message" }
+            ], rows))
+        }
+        var hdr: Json[] = []
+        if uiUrl != "" {
+            hdr.push(Json {
+                kind: "action",
+                label: "Open web UI",
+                action: Json { "type": "open-url", url: uiUrl }
+            })
+        }
+        hdr.push(refresh)
+        return Json {
+            title,
+            subtitle: joinSubtitle([typeName, f.text("pveVersion")]),
+            status: statusDot,
+            sections,
+            headerActions: hdr
+        }
+    }
+
+    if t == rtStorage() {
+        var sections: Json[] = []
+        if data.get("storageStatus").kind() == "object" {
+            s := data.get("storageStatus")
+            tot := s.num("totalGb")
+            used := s.num("usedGb")
+            pct := tot > 0 ? fixed((used / tot) * 100, 1) + "%" : "-"
+            sections.push(Json {
+                kind: "section",
+                title: "Usage",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Used", value: "" + used + " GiB" },
+                            Json { key: "Available", value: "" + s.num("availGb") + " GiB" },
+                            Json { key: "Total", value: "" + tot + " GiB" },
+                            Json { key: "Usage", value: pct }
+                        ]
+                    }
+                ]
+            })
+        }
+        sections.push(detailsSection(resource, resourceTypes))
+        if data.get("content").kind() == "array" {
+            var rows: Json[] = []
+            for c in data.rows("content") {
+                ct := c.text("content")
+                volid := c.text("volid")
+                removable := ct == "iso" || ct == "vztmpl" || ct == "snippets" || ct == "import"
+                var cells = Json {
+                    volid,
+                    content: ct,
+                    format: c.text("format"),
+                    size: "" + c.num("sizeGb") + " GiB",
+                    vmid: c.text("vmid"),
+                    remove: ""
+                }
+                if removable {
+                    cells = cells.set("remove", actionNode("Delete", "volume-delete:" + volid, "Delete " + volid + " from this storage?", "Deleted.", true, true))
+                }
+                rows.push(Json { id: volid, cells })
+            }
+            sections.push(tableSection("Content", [
+                Json { key: "volid", label: "Volume", mono: true, width: "wide" },
+                Json { key: "content", label: "Type", width: "narrow" },
+                Json { key: "format", label: "Format", width: "narrow" },
+                Json { key: "size", label: "Size" },
+                Json { key: "vmid", label: "VMID", width: "narrow" },
+                Json { key: "remove", label: "", width: "narrow" }
+            ], rows))
+        }
+        contents := split(f.text("content"), ",")
+        var downloadable: string[] = []
+        for cand in ["iso", "vztmpl", "import"] {
+            if includes(contents, cand) { downloadable.push(cand) }
+        }
+        var hdr: Json[] = []
+        if downloadable.length > 0 {
+            var dlOpts: Json[] = []
+            for c in downloadable {
+                lbl := c == "iso" ? "ISO image" : (c == "vztmpl" ? "Container template" : "Disk image to import")
+                dlOpts.push(Json { id: c, label: lbl })
+            }
+            var algOpts: Json[] = []
+            for a in ["sha256", "sha512", "sha1", "md5"] {
+                algOpts.push(Json { id: a, label: a })
+            }
+            hdr.push(promptNode("Download from URL…", "download-url", "Download to storage", [
+                Json {
+                    key: "url",
+                    label: "URL",
+                    kind: "text",
+                    required: true,
+                    placeholder: "https://releases.ubuntu.com/24.04/ubuntu-24.04.3-live-server-amd64.iso"
+                },
+                Json {
+                    key: "content",
+                    label: "Content Type",
+                    kind: "select",
+                    required: true,
+                    defaultValue: downloadable[0],
+                    options: dlOpts
+                },
+                Json { key: "filename", label: "File Name", kind: "text", required: true, placeholder: "ubuntu-24.04.iso" },
+                Json { key: "checksum", label: "Checksum", kind: "text", required: false, description: "Optional; verified after download" },
+                Json {
+                    key: "checksumAlgorithm",
+                    label: "Checksum Algorithm",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "sha256",
+                    options: algOpts
+                }
+            ], "The node fetches the file itself; this needs the node to reach the URL.", "Download", false))
+        }
+        hdr.push(refresh)
+        return Json {
+            title,
+            subtitle: joinSubtitle([typeName, f.text("node")]),
+            status: statusDot,
+            sections,
+            headerActions: hdr
+        }
+    }
+
+    if t == rtBackup() {
+        isLxc := f.text("guestType") == "lxc"
+        nodes := stringArray(data.get("nodes"))
+        hasNodes := data.get("nodes").kind() == "array"
+        storages := stringArray(data.get("storages"))
+        hasStorages := data.get("storages").kind() == "array"
+        vmidPart := f.text("vmid") != "" ? "VMID " + f.text("vmid") : ""
+        return Json {
+            title,
+            subtitle: joinSubtitle([typeName, f.text("storage"), vmidPart]),
+            status: statusDot,
+            sections: [detailsSection(resource, resourceTypes)],
+            headerActions: [
+                promptNode("Restore…", "restore", "Restore backup", [
+                    Json {
+                        key: "vmid",
+                        label: "VMID",
+                        kind: "number",
+                        required: false,
+                        description: "Leave empty for the next free VMID. Using the original VMID overwrites that guest (it must be stopped)."
+                    },
+                    pickField("node", "Node", nodes, hasNodes, true, true, f.text("node"), "", ""),
+                    pickField("storage", "Target Storage", storages, hasStorages, false, true, "", "", "Original storage"),
+                    Json {
+                        key: "start",
+                        label: "Start after restore",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [Json { id: "false", label: "No" }, Json { id: "true", label: "Yes" }]
+                    }
+                ], isLxc ? "Restores the container archive." : "Restores the VM archive.", "Restore", false),
+                refresh
+            ]
+        }
+    }
+
+    if t == rtSecurityGroup() {
+        var sections: Json[] = [detailsSection(resource, resourceTypes)]
+        if data.get("firewallRules").kind() == "array" {
+            sections.push(firewallTable("Rules", data.rows("firewallRules"), "group-rule-delete"))
+        }
+        return Json {
+            title,
+            subtitle: joinSubtitle([typeName, f.text("node")]),
+            status: statusDot,
+            sections,
+            headerActions: [
+                promptNode("Add rule…", "group-rule-add", "Add rule to security group", firewallRuleFields(), "", "Add rule", false),
+                refresh
+            ]
+        }
+    }
+
+    if t == rtIpset() {
+        var sections: Json[] = [detailsSection(resource, resourceTypes)]
+        if data.get("ipsetEntries").kind() == "array" {
+            var rows: Json[] = []
+            for e in data.rows("ipsetEntries") {
+                cidr := e.text("cidr")
+                rows.push(Json {
+                    id: cidr,
+                    cells: Json {
+                        cidr,
+                        nomatch: e.flag("nomatch") ? "yes" : "no",
+                        comment: e.text("comment"),
+                        remove: actionNode("Remove", "ipset-remove:" + cidr, "Remove " + cidr + " from this IP set?", "Removed.", true, false)
+                    }
+                })
+            }
+            sections.push(tableSection("Entries", [
+                Json { key: "cidr", label: "Address / CIDR", mono: true },
+                Json { key: "nomatch", label: "Exclude", width: "narrow" },
+                Json { key: "comment", label: "Comment" },
+                Json { key: "remove", label: "", width: "narrow" }
+            ], rows))
+        }
+        return Json {
+            title,
+            subtitle: joinSubtitle([typeName, f.text("node")]),
+            status: statusDot,
+            sections,
+            headerActions: [
+                promptNode("Add entry…", "ipset-add", "Add to IP set", [
+                    Json { key: "cidr", label: "Address / CIDR", kind: "text", required: true, placeholder: "192.0.2.0/24" },
+                    Json {
+                        key: "nomatch",
+                        label: "Exclude (nomatch)",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [Json { id: "false", label: "No" }, Json { id: "true", label: "Yes" }]
+                    },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ], "", "Add", false),
+                refresh
+            ]
+        }
+    }
+
+    if t == rtHaResource() {
+        nodes := stringArray(data.get("nodes"))
+        hasNodes := data.get("nodes").kind() == "array"
+        return Json {
+            title,
+            subtitle: joinSubtitle([typeName, f.text("node")]),
+            status: statusDot,
+            sections: [detailsSection(resource, resourceTypes)],
+            headerActions: [
+                promptNode("Migrate…", "ha-migrate", "Migrate HA resource", [
+                    pickField("node", "Target Node", nodes, hasNodes, true, false, "", "", "")
+                ], "Live-migrates the guest when possible.", "Migrate", false),
+                promptNode("Relocate…", "ha-relocate", "Relocate HA resource", [
+                    pickField("node", "Target Node", nodes, hasNodes, true, false, "", "", "")
+                ], "Stops the guest, moves it and starts it on the target node.", "Relocate", false),
+                refresh
+            ]
+        }
+    }
+
+    if t == rtBackupJob() || t == rtPool() || t == rtHaRule() || t == rtFwRule() {
+        return Json {
+            title,
+            subtitle: typeName,
+            status: statusDot,
+            sections: [detailsSection(resource, resourceTypes)],
+            headerActions: [refresh]
+        }
+    }
+
+    return Json {
+        title,
+        subtitle: typeName,
+        status: statusDot,
+        sections: [detailsSection(resource, resourceTypes)],
+        headerActions: [refresh]
+    }
+}
+
+export func renderProxmoxDetail(resource: Json, resourceTypes: Json[], uiUrl: string) Json {
+    schema := renderInner(resource, resourceTypes, uiUrl)
+    return withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), 3600000)
+}

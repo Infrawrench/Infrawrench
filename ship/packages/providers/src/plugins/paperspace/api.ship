@@ -1,0 +1,157 @@
+import { jsonValue, readJson } from "std/json"
+import { substring, len, startsWith, stripPrefix } from "std/str"
+import {
+    appendQuery,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+func truncatedListMessage(path: string, items: number, pages: number, maxItems: number) string {
+    read := "" + items + (items == 1 ? " item" : " items")
+    var capStr = read
+    if pages > 0 {
+        capStr = "" + pages + (pages == 1 ? " page" : " pages") + " (" + read + ")"
+    } else if maxItems > 0 {
+        capStr = "" + maxItems + " items"
+    }
+    return "Paperspace: " + path + " has more than Infrawrench reads. It stopped at " + capStr + ", and a partial list would read the rest as deleted, so this one was not used."
+}
+
+export func apiBase() string {
+    return "https://api.paperspace.com/v1"
+}
+
+export func pageSize() number {
+    return 120
+}
+
+// 50,000 rows at 120 per page -> ceil(50000 / 120) = 417
+export func maxPages() number {
+    return 417
+}
+
+export func parsePaperspaceError(status: number, path: string, rawBody: string) Json {
+    var code = ""
+    var msg = len(rawBody) > 500 ? substring(rawBody, 0, 500) : rawBody
+    if msg == "" { msg = "(empty response)" }
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        if parsed.text("message") != "" {
+            msg = parsed.text("message")
+        }
+        code = parsed.text("code")
+    }
+    return Json {
+        status,
+        code,
+        body: rawBody,
+        error: "Paperspace API error " + status + " for " + path + ": " + msg
+    }
+}
+
+export func makePaperspaceRequest(
+    apiKey: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    headers := Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + apiKey
+    }
+    var reqOpts = Json {
+        vendor: "Paperspace",
+        url: apiBase() + fullPath,
+        errorPath: path,
+        method,
+        headers,
+        contentType: "with-body",
+        responseAs: "json"
+    }
+    if encodedBody != "" {
+        reqOpts = reqOpts.set("body", jsonValue(encodedBody))
+    }
+    if caCert != "" {
+        reqOpts = reqOpts.set("caCert", jsonValue(caCert))
+    }
+    res := typedRestRequest(reqOpts, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        if status == 0 {
+            return Json { ok: false, status: 0, code: "", error: rawErr }
+        }
+        prefix := "Paperspace API error " + status + " for " + path + ": "
+        rawBody := startsWith(rawErr, prefix) ? stripPrefix(rawErr, prefix) : rawErr
+        errInfo := parsePaperspaceError(status, path, rawBody)
+        return Json {
+            ok: false,
+            status,
+            code: errInfo.text("code"),
+            error: errInfo.text("error")
+        }
+    }
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        body: res.get("body")
+    }
+}
+
+export func listAll(
+    apiKey: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    path: string,
+    query: Json,
+    partial: bool
+) Json {
+    var all: Json[] = []
+    var after = ""
+    var page = 0
+    limitPages := maxPages()
+    for page < limitPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("limit", jsonValue(pageSize()))
+        if after != "" {
+            q = q.set("after", jsonValue(after))
+        }
+        res := makePaperspaceRequest(apiKey, caCert, httpService, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") {
+            return res
+        }
+        body := res.get("body")
+        pageCheck := requireListPage(body, "Paperspace", path, "items")
+        if !pageCheck.flag("ok") {
+            return Json { ok: false, status: 0, code: "", error: pageCheck.text("error") }
+        }
+        for row in pageCheck.rows("items") {
+            all.push(row)
+        }
+        hasMoreVal := body.get("hasMore")
+        nextVal := body.get("nextPage")
+        next := nextVal.present() && nextVal.kind() != "null" ? nextVal.asText() : ""
+        shouldContinue := hasMoreVal.kind() == "boolean" ? hasMoreVal.asBool() : next != ""
+        if !shouldContinue {
+            return Json { ok: true, items: all }
+        }
+        if next == "" {
+            if partial {
+                return Json { ok: true, items: all }
+            }
+            return Json { ok: false, status: 0, code: "", error: truncatedListMessage(path, all.length, 0, all.length) }
+        }
+        after = next
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    return Json { ok: false, status: 0, code: "", error: truncatedListMessage(path, all.length, limitPages, 0) }
+}

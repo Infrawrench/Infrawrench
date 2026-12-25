@@ -1,0 +1,210 @@
+import { jsonValue } from "std/json"
+import { trim, len, substring, indexOf, lastIndexOf, contains } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import {
+    remediationDateStamp,
+    remediationField,
+    shellQuote
+} from "@infrawrench/ship-plugin-base"
+
+func hubOrigin() string { return "https://hub.docker.com" }
+
+func credentialPlaceholders() Json[] {
+    return [
+        Json {
+            name: "DOCKERHUB_USERNAME",
+            description: "Your Docker ID, or the organization name for an organization access token"
+        },
+        Json {
+            name: "DOCKERHUB_TOKEN",
+            description: "A personal access token with Read, Write & Delete access, or an organization access token that may delete repositories and tags"
+        }
+    ]
+}
+
+func jwtPlaceholder() Json {
+    return Json {
+        name: "DOCKERHUB_JWT",
+        description: "The bearer token the first command sets (it lasts ten minutes)"
+    }
+}
+
+func tokenCommand() Json {
+    cmd := "DOCKERHUB_JWT=$(jq -n --arg identifier \"$DOCKERHUB_USERNAME\" --arg secret \"$DOCKERHUB_TOKEN\" " +
+        "'{identifier: $identifier, secret: $secret}' " +
+        "| curl -sSf -X POST " + hubOrigin() + "/v2/auth/token -H 'Content-Type: application/json' --data-binary @- " +
+        "| jq -r .access_token)"
+    return Json {
+        tool: "curl",
+        command: cmd,
+        description: "Exchange your access token for a short-lived Docker Hub bearer token (documented: Create access token). Needs jq.",
+        destructive: false,
+        placeholders: credentialPlaceholders()
+    }
+}
+
+func curlGet(path: string) string {
+    return "curl -sS --fail-with-body " + shellQuote(hubOrigin() + path) + " -H \"Authorization: Bearer $DOCKERHUB_JWT\""
+}
+
+func curlDelete(path: string) string {
+    return "curl -sS --fail-with-body -X DELETE " + shellQuote(hubOrigin() + path) + " -H \"Authorization: Bearer $DOCKERHUB_JWT\""
+}
+
+func sanitizeFilenamePrefix(raw: string) string {
+    allowed := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-"
+    var out = ""
+    var i = 0
+    n := len(raw)
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        out = out + (contains(allowed, ch) ? ch : "_")
+        i = i + 1
+    }
+    return out
+}
+
+func splitRepo(id: string) Json {
+    i := indexOf(id, "/")
+    if i <= 0 || i == len(id) - 1 { return jsonValue(null) }
+    return Json {
+        ns: substring(id, 0, i),
+        repo: substring(id, i + 1, len(id))
+    }
+}
+
+func repositoryRef(resource: Json) Json {
+    fields := resource.get("fields")
+    ns := remediationField(fields, "namespace")
+    repo := remediationField(fields, "name")
+    if ns != "" && repo != "" {
+        return Json { ns, repo }
+    }
+    return splitRepo(trim(resource.text("externalId")))
+}
+
+func tagRef(resource: Json) Json {
+    fields := resource.get("fields")
+    fromFields := splitRepo(remediationField(fields, "repository"))
+    fieldTag := remediationField(fields, "tag")
+    if fromFields.kind() == "object" && fieldTag != "" {
+        return Json {
+            ns: fromFields.text("ns"),
+            repo: fromFields.text("repo"),
+            tag: fieldTag
+        }
+    }
+    id := trim(resource.text("externalId"))
+    i := lastIndexOf(id, ":")
+    if i <= 0 { return jsonValue(null) }
+    repo := splitRepo(substring(id, 0, i))
+    tag := substring(id, i + 1, len(id))
+    if repo.kind() == "object" && tag != "" && !contains(tag, "/") {
+        return Json {
+            ns: repo.text("ns"),
+            repo: repo.text("repo"),
+            tag
+        }
+    }
+    return jsonValue(null)
+}
+
+export func dockerHubRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    typeId := resource.text("resourceTypeId")
+
+    if typeId == "dockerhub-repository" {
+        ref := repositoryRef(resource)
+        if ref.kind() != "object" { return [] }
+        ns := ref.text("ns")
+        repo := ref.text("repo")
+        base := "/v2/namespaces/" + encodeUrlComponent(ns) + "/repositories/" + encodeUrlComponent(repo)
+        prefix := sanitizeFilenamePrefix(ns + "_" + repo)
+        stamp := remediationDateStamp()
+        repoFile := prefix + "-repository-" + stamp + ".json"
+        tagsFile := prefix + "-tags-" + stamp + ".json"
+        return [
+            tokenCommand(),
+            Json {
+                tool: "curl",
+                command: curlGet(base) + " > " + shellQuote(repoFile),
+                description: "Save the repository's settings (description, overview, visibility) so it can be recreated.",
+                destructive: false,
+                placeholders: [jwtPlaceholder()]
+            },
+            Json {
+                tool: "curl",
+                command: curlGet(base + "/tags?page_size=100") + " > " + shellQuote(tagsFile),
+                description: "Save the first 100 tags with their digests, the images the delete removes.",
+                destructive: false,
+                placeholders: [jwtPlaceholder()]
+            },
+            Json {
+                tool: "curl",
+                command: curlDelete("/v2/repositories/" + encodeUrlComponent(ns) + "/" + encodeUrlComponent(repo) + "/"),
+                description: "Delete the repository and every image in it. This route is not in Docker's published Hub API reference; Docker's own Terraform provider and hub-tool call it.",
+                destructive: true,
+                placeholders: [jwtPlaceholder()]
+            }
+        ]
+    }
+
+    if typeId == "dockerhub-tag" {
+        ref := tagRef(resource)
+        if ref.kind() != "object" { return [] }
+        ns := ref.text("ns")
+        repo := ref.text("repo")
+        tag := ref.text("tag")
+        return [
+            tokenCommand(),
+            Json {
+                tool: "docker",
+                command: "docker pull " + shellQuote("docker.io/" + ns + "/" + repo + ":" + tag),
+                description: "Pull the tag to keep a local copy of the image.",
+                destructive: false
+            },
+            Json {
+                tool: "curl",
+                command: curlDelete("/v2/repositories/" + encodeUrlComponent(ns) + "/" + encodeUrlComponent(repo) + "/tags/" + encodeUrlComponent(tag) + "/"),
+                description: "Delete the tag. This route is not in Docker's published Hub API reference; Docker's archived hub-tool CLI calls it.",
+                destructive: true,
+                placeholders: [jwtPlaceholder()]
+            }
+        ]
+    }
+
+    return []
+}
+
+export func dockerHubSeatRemediationCommands(finding: Json) Json[] {
+    if finding.text("reason") == "downgrade" { return [] }
+    seat := finding.get("seat")
+    memberId := seat.text("memberId")
+    i := indexOf(memberId, "/")
+    ctxOrg := trim(seat.get("context").text("org"))
+    org := ctxOrg != "" ? ctxOrg : (i > 0 ? substring(memberId, 0, i) : "")
+    login := trim(seat.text("login"))
+    username := login != "" ? login : (i > 0 ? substring(memberId, i + 1, len(memberId)) : "")
+    if org == "" || username == "" { return [] }
+
+    members := "/v2/orgs/" + encodeUrlComponent(org) + "/members"
+    filter := ".results[] | select(.username == " + jsonValue(username).encode() + ")"
+    return [
+        tokenCommand(),
+        Json {
+            tool: "curl",
+            command: curlGet(members + "?page_size=100&search=" + encodeUrlComponent(username)) + " | jq " + shellQuote(filter),
+            description: "Show " + username + "'s role, teams and last sign-in in " + org + " before removing them.",
+            destructive: false,
+            placeholders: [jwtPlaceholder()]
+        },
+        Json {
+            tool: "curl",
+            command: curlDelete(members + "/" + encodeUrlComponent(username)),
+            description: "Remove the member from the organization and all its teams, freeing the seat; they can be invited again later. Then reduce the seat count in Billing, or Docker keeps charging for the empty seat.",
+            destructive: false,
+            placeholders: [jwtPlaceholder()]
+        }
+    ]
+}

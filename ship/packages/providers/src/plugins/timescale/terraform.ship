@@ -1,0 +1,133 @@
+import { jsonValue } from "std/json"
+import { split } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import {
+    fieldString, fieldNumber, tfStr, tfNum, tfBool, tfRef
+} from "@infrawrench/ship-plugin-base"
+import { tService, tVpc, tPeering } from "./catalog"
+
+export func mapTimescaleTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if rtId == tService() {
+        serviceId := fieldString(fields, "serviceId")
+        if serviceId == "" { return jsonValue(null) }
+        svcName := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+        var attributes = Json { name: tfStr(svcName) }
+        region := fieldString(fields, "region")
+        if region != "" { attributes = attributes.set("region_code", tfStr(region)) }
+        cpu := fieldNumber(fields, "cpuMillis")
+        mem := fieldNumber(fields, "memoryGb")
+        if cpu.kind() == "number" { attributes = attributes.set("milli_cpu", tfNum(cpu.asNum())) }
+        if mem.kind() == "number" { attributes = attributes.set("memory_gb", tfNum(mem.asNum())) }
+        haStr := fieldString(fields, "haReplicas")
+        if haStr != "" {
+            ha := parseNumber(haStr)
+            if finite(ha) { attributes = attributes.set("ha_replicas", tfNum(ha)) }
+        }
+        syncStr := fieldString(fields, "syncReplicas")
+        if syncStr != "" {
+            syncVal := parseNumber(syncStr)
+            if finite(syncVal) && syncVal > 0 { attributes = attributes.set("sync_replicas", tfNum(syncVal)) }
+        }
+        env := fieldString(fields, "environment")
+        if env != "" { attributes = attributes.set("environment_tag", tfStr(env)) }
+        if fields.get("poolerEnabled").kind() == "boolean" {
+            attributes = attributes.set("connection_pooler_enabled", tfBool(fields.flag("poolerEnabled")))
+        }
+        if fields.flag("dataTiering") {
+            attributes = attributes.set("data_tiering_enabled", tfBool(true))
+        }
+        vpc := fieldString(fields, "vpcId")
+        if vpc != "" && testPattern("^\\d+$", "", vpc) {
+            attributes = attributes.set("vpc_id", tfNum(parseNumber(vpc)))
+        }
+        if fields.text("status") == "PAUSED" {
+            attributes = attributes.set("paused", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "timescale_service",
+                name: resource.text("displayName"),
+                attributes,
+                importId: serviceId,
+                comments: [
+                    "The password is not exported; set password_wo from a variable if Terraform should own it."
+                ]
+            }
+        }
+    }
+
+    if rtId == tVpc() {
+        vName := fieldString(fields, "name")
+        cidr := fieldString(fields, "cidr")
+        region := fieldString(fields, "region")
+        if vName == "" || cidr == "" || region == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "timescale_vpcs",
+                name: vName,
+                attributes: Json {
+                    name: tfStr(vName),
+                    cidr: tfStr(cidr),
+                    region_code: tfStr(region)
+                },
+                importId: vName
+            }
+        }
+    }
+
+    if rtId == tPeering() {
+        vpcId := fieldString(fields, "vpcId")
+        acct := fieldString(fields, "peerAccountId")
+        peerVpc := fieldString(fields, "peerVpcId")
+        region := fieldString(fields, "peerRegion")
+        extParts := split(resource.text("externalId"), "/")
+        peeringId := extParts.length > 2 ? extParts[2] : ""
+        if vpcId == "" || acct == "" || peerVpc == "" || region == "" || peeringId == "" {
+            return jsonValue(null)
+        }
+        return Json {
+            resource: Json {
+                "type": "timescale_peering_connection",
+                name: peerVpc + "_" + vpcId,
+                attributes: Json {
+                    timescale_vpc_id: tfNum(parseNumber(vpcId)),
+                    peer_account_id: tfStr(acct),
+                    peer_region_code: tfStr(region),
+                    peer_vpc_id: tfStr(peerVpc)
+                },
+                importId: peeringId + "," + vpcId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func timescaleTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "timescale",
+            source: "timescale/timescale",
+            version: "~> 2.14"
+        },
+        providerConfig: Json {
+            access_key: tfRef("var.timescale_access_key"),
+            secret_key: tfRef("var.timescale_secret_key"),
+            project_id: tfRef("var.timescale_project_id")
+        },
+        variables: [
+            Json { name: "timescale_access_key", description: "Tiger Cloud client credential public key" },
+            Json {
+                name: "timescale_secret_key",
+                description: "Tiger Cloud client credential secret key",
+                sensitive: true
+            },
+            Json { name: "timescale_project_id", description: "Tiger Cloud project id" }
+        ],
+        supportedResourceTypeIds: [tService(), tVpc(), tPeering()]
+    }
+}

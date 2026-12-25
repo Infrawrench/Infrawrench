@@ -1,0 +1,197 @@
+import { jsonValue, readJson } from "std/json"
+import { indexOf, substring, len, join, contains } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import {
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func postmarkApiBase() string {
+    return "https://api.postmarkapp.com"
+}
+
+export func postmarkMaxPage() number {
+    return 500
+}
+
+export func postmarkMaxListItems() number {
+    return 10000
+}
+
+export func isAccessDeniedStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+func buildPostmarkQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        var s = ""
+        if val.kind() == "number" {
+            s = "" + val.asNum()
+        } else if val.kind() == "boolean" {
+            s = val.asBool() ? "true" : "false"
+        } else {
+            s = val.asText()
+        }
+        if s == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+    }
+    return join(parts, "&")
+}
+
+func withPostmarkQuery(url: string, query: Json) string {
+    qs := buildPostmarkQuery(query)
+    if qs == "" { return url }
+    sep := contains(url, "?") ? "&" : "?"
+    return url + sep + qs
+}
+
+export func describePostmarkError(status: number, body: string, path: string) Json {
+    var message = body
+    var hasCode = false
+    var code = 0
+    parsed := readJson(body)
+    if parsed.exists() && parsed.kind() == "object" {
+        if parsed.get("Message").kind() == "string" && parsed.text("Message") != "" {
+            message = parsed.text("Message")
+        }
+        if parsed.get("ErrorCode").kind() == "number" {
+            hasCode = true
+            code = parsed.num("ErrorCode")
+        }
+    }
+    var hint = ""
+    if status == 401 {
+        hint = " Check the token: account-level calls need the account API token, server-level calls a server API token."
+    } else if status == 429 {
+        hint = " Postmark is rate limiting this token; try again shortly."
+    }
+    codePart := hasCode ? " (code " + code + ")" : ""
+    errMsg := "Postmark API error " + status + " for " + path + ": " + (message != "" ? message : "(empty)") + codePart + "." + hint
+    var out = Json { error: errMsg }
+    if hasCode { out = out.set("code", jsonValue(code)) }
+    return out
+}
+
+export func postmarkFetch(
+    transport: Json,
+    http: HttpHostServices,
+    tokenKind: string,
+    token: string,
+    path: string,
+    method: string,
+    query: Json,
+    body: Json
+) Json {
+    hasBody := body.present() && body.kind() != "null"
+    actualMethod := method != "" ? method : (hasBody ? "POST" : "GET")
+    encodedBody := hasBody ? body.encode() : ""
+    tokenHeader := tokenKind == "account" ? "X-Postmark-Account-Token" : "X-Postmark-Server-Token"
+    var headers = Json { Accept: "application/json" }
+    headers = headers.set(tokenHeader, jsonValue(token))
+
+    res := typedRestRequest(Json {
+        vendor: "Postmark",
+        url: withPostmarkQuery(postmarkApiBase() + path, query),
+        errorPath: path,
+        method: actualMethod,
+        headers,
+        body: encodedBody,
+        caCert: transport.text("caCert"),
+        contentType: "with-body",
+        responseAs: "text"
+    }, http)
+
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        sep := indexOf(rawErr, ": ")
+        rawBody := sep >= 0 ? substring(rawErr, sep + 2, len(rawErr)) : rawErr
+        desc := describePostmarkError(status, rawBody, path)
+        var fail = Json {
+            ok: false,
+            status,
+            error: desc.text("error")
+        }
+        if desc.get("code").kind() == "number" {
+            fail = fail.set("code", desc.get("code"))
+        }
+        return fail
+    }
+
+    status := res.num("status")
+    rawText := res.text("body")
+    if status == 204 || rawText == "" {
+        return Json { ok: true, status, body: null }
+    }
+    parsed := readJson(rawText)
+    if !parsed.exists() {
+        return Json {
+            ok: false,
+            status,
+            error: "Postmark API error " + status + " for " + path + ": invalid JSON response."
+        }
+    }
+    return Json { ok: true, status, body: parsed }
+}
+
+export func listPaged(
+    transport: Json,
+    http: HttpHostServices,
+    tokenKind: string,
+    token: string,
+    path: string,
+    listKey: string,
+    query: Json,
+    maxItems: number
+) Json {
+    cap := maxItems > 0 ? maxItems : postmarkMaxListItems()
+    pageSize := postmarkMaxPage()
+    var out: Json[] = []
+    var offset = 0
+    for offset < cap {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("count", jsonValue(pageSize)).set("offset", jsonValue(offset))
+        res := postmarkFetch(transport, http, tokenKind, token, path, "GET", q, jsonValue(null))
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                items: [],
+                error: res.text("error")
+            }
+        }
+        body := res.get("body")
+        check := requireListPage(body, "Postmark", path, listKey)
+        if !check.flag("ok") {
+            return Json {
+                ok: false,
+                status: 0,
+                items: [],
+                incomplete: true,
+                error: check.text("error")
+            }
+        }
+        items := check.rows("items")
+        for row in items { out.push(row) }
+        hasTotal := body.kind() == "object" && body.get("TotalCount").kind() == "number"
+        total := hasTotal ? body.num("TotalCount") : 0
+        if items.length < pageSize || (hasTotal && out.length >= total) {
+            return Json { ok: true, items: out }
+        }
+        offset = offset + pageSize
+    }
+    truncErr := listTruncatedError("Postmark", path, out.length, 0, cap)
+    return Json {
+        ok: false,
+        status: 0,
+        items: [],
+        incomplete: true,
+        error: truncErr.errorMessage()
+    }
+}

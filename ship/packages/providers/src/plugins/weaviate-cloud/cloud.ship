@@ -1,0 +1,276 @@
+import { fetchOnce } from "std/host"
+import { fromBase64, utf8 } from "std/bytes"
+import { bytesToHex, uuid } from "std/crypto"
+import { jsonValue, readJson } from "std/json"
+import { trim, startsWith, len, substring, indexOf, toLower } from "std/str"
+import { floor } from "std/math"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices, SecretHostServices } from "@infrawrench/ship-plugin-base/types"
+import { keepIfAble, readKept } from "@infrawrench/ship-plugin-base/secrets"
+
+export func cloudApiBase() string {
+    return "https://api-cloud.weaviate.cloud"
+}
+
+export func cloudAuthBase() string {
+    return "https://auth.weaviate.cloud"
+}
+
+export func wcloudClientId() string {
+    return "UGV1YzEyeTAyVUEwZUFFRDFkcVNqRTVIdEdVcnBCc3g6VFBBM0VkOEVPZ2tJa2NqUjJLak1WUEVWR00zOE4y"
+}
+
+export func sessionField() string {
+    return "wcloudSession"
+}
+
+export func sessionResourceId(accountId: string) string {
+    return accountId + ":organization:session"
+}
+
+export func parseRefreshToken(raw: string) string {
+    t := trim(raw)
+    if !startsWith(t, "{") { return t }
+    parsed := readJson(t)
+    if parsed.kind() != "object" { return "" }
+    val := parsed.get("refresh_token")
+    if val.kind() != "string" { return "" }
+    return trim(val.asText())
+}
+
+func xor8(a: number, b: number) number {
+    var x = a
+    var y = b
+    var out = 0
+    var bit = 1
+    var i = 0
+    for i < 8 {
+        if (x % 2) != (y % 2) {
+            out = out + bit
+        }
+        x = floor(x / 2)
+        y = floor(y / 2)
+        bit = bit * 2
+        i = i + 1
+    }
+    return out
+}
+
+func u32ToHex(n: number) string {
+    if n == 0 { return "0" }
+    digits := "0123456789abcdef"
+    var cur = n
+    var out = ""
+    for cur > 0 {
+        rem := cur % 16
+        out = substring(digits, rem, rem + 1) + out
+        cur = floor(cur / 16)
+    }
+    return out
+}
+
+// 32-bit FNV-1a hash matching JS Math.imul(h ^ b, 0x01000193) >>> 0.
+export func fingerprint(s: string) string {
+    hex := toLower(bytesToHex(utf8(s)))
+    hexDigits := "0123456789abcdef"
+    var h = 2166136261
+    var i = 0
+    total := len(hex)
+    for i + 1 < total {
+        hi := indexOf(hexDigits, substring(hex, i, i + 1))
+        lo := indexOf(hexDigits, substring(hex, i + 1, i + 2))
+        byteVal := hi * 16 + lo
+        h = floor(h / 256) * 256 + xor8(h % 256, byteVal)
+        // 0x01000193 = 16777216 (2^24) + 403
+        partHi := (h % 256) * 16777216
+        partLo := (h * 403) % 4294967296
+        h = (partHi + partLo) % 4294967296
+        i = i + 2
+    }
+    return u32ToHex(h)
+}
+
+export func explainCloudError(status: number, code: string, message: string) string {
+    if code == "quota_exceeded" {
+        return "Weaviate Cloud allows one free cluster per user across all of their organizations, and this sign-in already has one (possibly in another organization). Delete it in the console first."
+    }
+    if code == "auth_required" {
+        return "The Weaviate Cloud sign-in has expired or was revoked. Run `wcloud auth login` again and paste the new refresh token into the account."
+    }
+    if code == "permission_denied" || code == "access_restricted" {
+        return "Weaviate Cloud refused this for the signed-in user: " + message
+    }
+    if code == "rate_limited" {
+        return "Weaviate Cloud is rate limiting this sign-in. Try again in a minute."
+    }
+    codePart := code != "" ? " (" + code + ")" : ""
+    return "Weaviate Cloud API error " + status + codePart + ": " + message
+}
+
+func sendCloudHttp(httpService: HttpHostServices, url: string, method: string, headers: Json, body: string, hasBody: bool) Json {
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(body)) }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, body: "", error: "Weaviate Cloud network error" }
+        }
+        return Json { ok: true, status: res.num("status"), body: res.text("body"), error: "" }
+    }
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(body).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, body: "", error: "Weaviate Cloud network error" }
+    }
+    decoded := fromBase64(res.text("bodyBase64"))
+    rawBody := decoded.present() ? decoded.text() : ""
+    return Json { ok: true, status: res.num("status"), body: rawBody, error: "" }
+}
+
+func currentRefreshToken(seed: string, accountId: string, secrets: SecretHostServices) string {
+    // One that cannot be read is as good as none: the pasted one is tried.
+    stored := readKept(secrets, sessionResourceId(accountId), sessionField()).text("value")
+    if stored != "" {
+        parsed := readJson(stored)
+        if parsed.kind() == "object" && parsed.text("seed") == fingerprint(seed) && parsed.text("token") != "" {
+            return parsed.text("token")
+        }
+    }
+    return seed
+}
+
+export func exchangeCloudToken(state: Json, accountId: string, httpService: HttpHostServices, secrets: SecretHostServices) Json {
+    seed := state.text("seed")
+    refreshToken := currentRefreshToken(seed, accountId, secrets)
+    form := "grant_type=refresh_token&client_id=" + encodeUrlComponent(wcloudClientId()) + "&refresh_token=" + encodeUrlComponent(refreshToken)
+    headers := Json {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json"
+    }
+    res := sendCloudHttp(httpService, cloudAuthBase() + "/oauth2/v1/apps/token", "POST", headers, form, true)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), code: "service_unavailable", error: res.text("error"), state }
+    }
+    status := res.num("status")
+    rawBody := res.text("body")
+    if status >= 400 {
+        if status >= 500 || status == 429 {
+            snippet := len(rawBody) > 300 ? substring(rawBody, 0, 300) : rawBody
+            return Json { ok: false, status, code: "service_unavailable", error: snippet, state }
+        }
+        return Json { ok: false, status, code: "auth_required", error: explainCloudError(401, "auth_required", ""), state }
+    }
+    parsed := readJson(rawBody)
+    if parsed.kind() != "object" {
+        return Json { ok: false, status, code: "internal_error", error: "Unreadable token response", state }
+    }
+    accessToken := parsed.text("access_token")
+    if accessToken == "" {
+        return Json { ok: false, status: 401, code: "auth_required", error: explainCloudError(401, "auth_required", ""), state }
+    }
+    newRefresh := parsed.text("refresh_token")
+    if newRefresh != "" && newRefresh != refreshToken {
+        payload := Json { seed: fingerprint(seed), token: newRefresh }.encode()
+        _kept := keepIfAble(secrets, sessionResourceId(accountId), sessionField(), payload)
+    }
+    expiresIn := parsed.get("expires_in").kind() == "number" && parsed.num("expires_in") > 0 ? parsed.num("expires_in") : 300
+    expiresAt := now() + expiresIn * 1000 - 60000
+    nextState := state.set("accessToken", jsonValue(accessToken)).set("expiresAt", jsonValue(expiresAt))
+    return Json { ok: true, token: accessToken, state: nextState, error: "" }
+}
+
+export func cloudEnvelope(state: Json, accountId: string, path: string, method: string, body: Json, extraHeaders: Json, httpService: HttpHostServices, secrets: SecretHostServices) Json {
+    var nextState = state
+    var token = ""
+    if state.text("accessToken") != "" && now() < state.num("expiresAt") {
+        token = state.text("accessToken")
+    } else {
+        ex := exchangeCloudToken(state, accountId, httpService, secrets)
+        if !ex.flag("ok") {
+            return Json { ok: false, status: ex.num("status"), code: ex.text("code"), error: ex.text("error"), state: ex.get("state") }
+        }
+        token = ex.text("token")
+        nextState = ex.get("state")
+    }
+
+    reqMethod := method != "" ? method : "GET"
+    hasBody := body.exists() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+    var headers = Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + token
+    }
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+    if extraHeaders.kind() == "object" {
+        for k in extraHeaders.keys() {
+            headers = headers.set(k, jsonValue(extraHeaders.text(k)))
+        }
+    }
+
+    res := sendCloudHttp(httpService, cloudApiBase() + "/v1" + path, reqMethod, headers, encodedBody, hasBody)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), code: "", error: res.text("error"), state: nextState }
+    }
+    status := res.num("status")
+    rawBody := res.text("body")
+    if status >= 400 {
+        var code = ""
+        var message = len(rawBody) > 300 ? substring(rawBody, 0, 300) : rawBody
+        parsedErr := readJson(rawBody)
+        if parsedErr.kind() == "object" && parsedErr.get("error").kind() == "object" {
+            errObj := parsedErr.get("error")
+            if errObj.text("code") != "" { code = errObj.text("code") }
+            if errObj.text("message") != "" { message = errObj.text("message") }
+        }
+        if status == 401 {
+            nextState = nextState.set("accessToken", jsonValue("")).set("expiresAt", jsonValue(0))
+        }
+        return Json { ok: false, status, code, error: explainCloudError(status, code, message), state: nextState }
+    }
+    if rawBody == "" {
+        return Json { ok: true, status, body: null, hasBody: false, state: nextState, error: "" }
+    }
+    return Json { ok: true, status, body: readJson(rawBody), hasBody: true, state: nextState, error: "" }
+}
+
+export func cloudRequest(state: Json, accountId: string, path: string, method: string, body: Json, extraHeaders: Json, httpService: HttpHostServices, secrets: SecretHostServices) Json {
+    res := cloudEnvelope(state, accountId, path, method, body, extraHeaders, httpService, secrets)
+    if !res.flag("ok") { return res }
+    if !res.flag("hasBody") {
+        return Json { ok: true, data: null, state: res.get("state"), error: "" }
+    }
+    return Json { ok: true, data: res.get("body").get("data"), state: res.get("state"), error: "" }
+}
+
+export func cloudList(state: Json, accountId: string, path: string, httpService: HttpHostServices, secrets: SecretHostServices) Json {
+    res := cloudEnvelope(state, accountId, path, "GET", jsonValue(null), Json {}, httpService, secrets)
+    if !res.flag("ok") { return res }
+    env := res.flag("hasBody") ? res.get("body") : jsonValue(null)
+    if env.kind() == "array" {
+        return Json { ok: true, items: env, state: res.get("state"), error: "" }
+    }
+    if env.kind() == "object" {
+        data := env.get("data")
+        if data.kind() == "null" {
+            return Json { ok: true, items: [], state: res.get("state"), error: "" }
+        }
+        if data.kind() == "array" {
+            return Json { ok: true, items: data, state: res.get("state"), error: "" }
+        }
+        page := requireListPage(env, "Weaviate Cloud", path, "data")
+        return Json { ok: false, items: [], state: res.get("state"), error: page.text("error") }
+    }
+    page := requireListPage(env, "Weaviate Cloud", path, "data")
+    return Json { ok: false, items: [], state: res.get("state"), error: page.text("error") }
+}
+
+export func cloudCreateCluster(state: Json, accountId: string, body: Json, httpService: HttpHostServices, secrets: SecretHostServices) Json {
+    return cloudRequest(state, accountId, "/clusters", "POST", body, Json { "Idempotency-Key": uuid() }, httpService, secrets)
+}

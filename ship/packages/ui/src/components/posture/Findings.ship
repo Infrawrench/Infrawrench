@@ -1,0 +1,84 @@
+import { readJson, jsonField, jsonArrayItems, jsonSubArray } from "std/json"
+import { IssueButton } from "../issues/Button"
+import { postureIssue } from "../issues/draft"
+import { hasChoice } from "../services/form"
+import { tone, tableWidths } from "../inventory/Table"
+
+func Reason(row: string, note: string, busy: bool, update: (value: string) => void, confirm: () => void, cancel: () => void) {
+    label := "Reason for dismissing " + jsonField(row,"title") + " on " + jsonField(row,"displayName")
+    return (
+        <div class="mt-2 flex flex-wrap items-center gap-2">
+            <input id="posture-reason" ariaLabel={label} autoFocus={true} maxLength={500} value={note} readOnly={busy}
+                placeholder="Why is this acceptable? (optional)" onInput={update}
+                class="min-w-56 flex-1 rounded-lg border border-border bg-surface-raised px-2 py-1 text-xs text-on-surface" />
+            <button onClick={confirm} disabled={busy} class="rounded-lg border border-border px-2 py-1 text-xs text-on-surface hover:bg-surface-overlay disabled:opacity-50">
+                {busy ? "Dismissing…" : "Confirm"}
+            </button>
+            <button onClick={cancel} class="text-xs text-on-surface-tertiary hover:text-on-surface-secondary">Cancel</button>
+        </div>
+    )
+}
+
+func FindingText(row: string, accepted: bool, editing: bool, note: string, busy: bool,
+    update: (value: string) => void, confirm: () => void, cancel: () => void) {
+    return (
+        <div class="flex flex-col px-3 min-w-48 flex-1">
+            <span class={"text-sm font-medium whitespace-normal " + (accepted ? "text-on-surface-tertiary" : "text-on-surface")}>{jsonField(row,"title")}</span>
+            <span class={"text-xs whitespace-normal " + (accepted ? "text-on-surface-faint" : "text-on-surface-tertiary")}>{jsonField(row,"note")}</span>
+            {editing ? (<Reason row={row} note={note} busy={busy} update={update} confirm={confirm} cancel={cancel} />) : null}
+        </div>
+    )
+}
+
+func FindingActions(row: string, width: number, accepted: bool, busy: bool, action: () => void) {
+    style := accepted ? "border border-border text-on-surface-tertiary" : tone(jsonField(row,"severity"))
+    return (
+        <div class="flex shrink-0 items-start">
+            <div class="px-4 flex justify-end" pixelWidth={width}>
+                <span class={"rounded-md px-2 py-0.5 text-[11px] leading-4 font-medium " + style}>{jsonField(row,"label")}</span>
+            </div>
+            <div class="px-3 pt-0.5">
+                <button class="text-xs text-on-surface-tertiary hover:text-on-surface-secondary disabled:opacity-50" disabled={busy} onClick={action}>
+                    {accepted ? (busy ? "Restoring…" : "Restore") : "Dismiss"}
+                </button>
+            </div>
+        </div>
+    )
+}
+
+export func Findings(label: string, trackers: Json, file: (finding: Json) => void, rows: string[], accepted: bool, open: (row: string) => void, editing: string, note: string, pending: string,
+    toggle: (key: string) => void, update: (value: string) => void, submit: (row: string, restore: bool) => void) {
+    w := tableWidths(rows,accepted)
+    active := jsonArrayItems(pending)
+    return (
+        <div class="flex flex-col border border-border rounded-xl overflow-x-auto shrink-0" role="table" ariaLabel={label}>
+            {rows.map((row,i) => (
+                <div role="row" ariaLabel={jsonField(row,"title") + " on " + jsonField(row,"displayName")}
+                    class={"flex items-start py-2.5 hover:bg-surface-raised shrink-0 " + (i == rows.length - 1 ? "" : "border-b border-border")}>
+                    <div class="flex px-4 shrink-0" pixelWidth={w.name}>
+                        <button class={"text-sm text-left font-medium hover:underline " + (accepted ? "text-on-surface-secondary" : "text-on-surface")}
+                            onClick={() => { open(row) }}>{jsonField(row,"displayName")}</button>
+                    </div>
+                    {!accepted ? (
+                        <div class="flex px-3 shrink-0" pixelWidth={w.kind}>
+                            <span class="rounded-md border border-border px-2 py-0.5 text-xs text-on-surface-tertiary">{jsonField(row,"resourceTypeName")}</span>
+                        </div>
+                    ) : null}
+                    <div class="flex items-baseline shrink-0 px-3 text-xs" pixelWidth={w.account}>
+                        <span class="text-on-surface-tertiary">{jsonField(row,"pluginName")}</span>
+                        <span class="text-on-surface-faint">{"\u00a0· " + jsonField(row,"accountName")}</span>
+                    </div>
+                    <FindingText row={row} accepted={accepted} note={note} editing={!accepted && editing == jsonField(row,"key")}
+                        busy={hasChoice(active,jsonField(row,"key"))} update={update} confirm={() => { submit(row,false) }} cancel={() => { toggle("") }} />
+                    <FindingActions row={row} width={w.severity} accepted={accepted} busy={hasChoice(active,jsonField(row,"key"))}
+                        action={() => { if accepted { submit(row,true) } else { toggle(jsonField(row,"key")) } }} />
+                    {!accepted ? (
+                        <div class="flex shrink-0 px-3 pt-0.5 justify-end">
+                            <IssueButton state={trackers} finding={postureIssue(readJson(row))} open={file} />
+                        </div>
+                    ) : null}
+                </div>
+            ))}
+        </div>
+    )
+}

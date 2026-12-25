@@ -1,0 +1,160 @@
+import { dict, includes, sorted } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { round } from "std/math"
+import { toLower } from "std/str"
+import { ClientReply, Plugin, PluginClient, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { RouteContext } from "./types"
+import { currentMillis } from "./auth"
+import { seesWhole, viewOf } from "./cost_rows"
+import { inventory } from "./inventory"
+import { withAccount } from "./provider_call"
+import { dayOf } from "./ranges"
+import { supportFindings, supportSummary } from "./support_ends"
+
+// What extended support was really billed, laid over the list prices.
+
+const DAY = 86400000
+const WINDOW = 30
+const KEEP = 600000
+
+struct Kept {
+    until: number
+    feed: Json
+}
+
+// Asking a provider for its bill is slow and can cost money.
+const kept = dict<Kept>()
+
+func cents(amount: number) number { return round(amount * 100) / 100 }
+
+func billable(f: Json) bool { return f.flag("charged") && includes(["surcharged", "end-of-life"], f.text("status")) }
+
+func sameWhenSaid(said: string, own: string) bool { return said == "" || toLower(said) == toLower(own) }
+
+func matches(f: Json, accountId: string, charge: Json) bool {
+    if f.text("accountId") != accountId || !billable(f) { return false }
+    if charge.text("resourceTypeId") == "" || f.text("resourceTypeId") != charge.text("resourceTypeId") { return false }
+    if charge.text("releaseId") != "" && f.text("releaseId") != charge.text("releaseId") { return false }
+    return sameWhenSaid(charge.text("region"), f.text("region")) && sameWhenSaid(charge.text("engine"), f.text("engine"))
+}
+
+// `bills` holds {accountId, accountName, charges|null, error} by account. A bill
+// rarely names the resource, so a charge several could have caused is shared out
+// by list price, and one nothing explains is reported rather than dropped.
+export func withBills(feed: Json, bills: Json[], windowDays: number) Json {
+    var findings = feed.rows("findings")
+    amounts := dict<number>()
+    basis := dict<string>()
+    var unattributed: Json[] = []
+    var accounts: Json[] = []
+    for bill in bills {
+        read := bill.get("charges").present()
+        about := Json { accountId: bill.get("accountId"), accountName: bill.get("accountName"), status: read ? "read" : "failed" }
+        accounts.push(bill.text("error") != "" ? about.set("error", bill.get("error")) : about)
+        for charge in bill.rows("charges") {
+            if !(charge.num("amount") > 0) { continue }
+            monthly := charge.num("amount") * 730 / 24 / windowDays
+            var could: number[] = []
+            var priced = true
+            var total = 0
+            for i := 0; i < findings.length; i++ {
+                if !matches(findings[i], bill.text("accountId"), charge) { continue }
+                could.push(i)
+                total = total + findings[i].num("listMonthlySurcharge")
+                if findings[i].num("listMonthlySurcharge") <= 0 { priced = false }
+            }
+            if could.length == 0 {
+                unattributed.push(charge.merge(Json { accountId: bill.get("accountId"), accountName: bill.get("accountName"), monthlyAmount: cents(monthly) }))
+                continue
+            }
+            for i in could {
+                f := findings[i]
+                share := priced ? monthly * f.num("listMonthlySurcharge") / total : monthly / could.length
+                amounts.put("" + i, amounts.getOr("" + i, 0) + share)
+                // Shared once is shared, whatever else is only its own.
+                basis.put("" + i, could.length == 1 && basis.getOr("" + i, "") != "billed-share" ? "billed" : "billed-share")
+                var lines: string[] = []
+                for line in f.rows("billedLineItems") { lines.push(line.asText()) }
+                if !includes(lines, charge.text("lineItem")) { lines.push(charge.text("lineItem")) }
+                findings[i] = f.set("billedLineItems", jsonValue(lines)).set("currency", f.get("currency").present() ? f.get("currency") : charge.get("currency"))
+            }
+        }
+    }
+    for i := 0; i < findings.length; i++ {
+        if amounts.has("" + i) { findings[i] = findings[i].set("monthlySurcharge", jsonValue(cents(amounts.getOr("" + i, 0)))).set("costBasis", jsonValue(basis.getOr("" + i, "billed"))) }
+    }
+    return supportSummary(findings, feed.num("leadDays"), feed.text("generatedAt")).set("billing", Json {
+        windowDays, accounts, unattributed: sorted(unattributed, (a: Json, b: Json) => b.num("monthlyAmount") - a.num("monthlyAmount"))
+    })
+}
+
+func compute(ctx: RouteContext, orgId: string, leadDays: number) Json {
+    now := currentMillis(ctx.services)
+    feed := supportFindings(inventory(ctx.services, orgId), now, leadDays)
+    names := dict<string>()
+    for f in feed.rows("findings") { if billable(f) { names.put(f.text("accountId"), f.text("accountName")) } }
+    // Bills lag, so the window ends yesterday.
+    days := Json { start: dayOf(now - (WINDOW + 1) * DAY), end: dayOf(now - DAY) }
+    var bills: Json[] = []
+    for accountId in names.keys() {
+        reply := withAccount(ctx.services, orgId, accountId, (_plugin: Plugin, client: PluginClient) => {
+            if client.capabilities == null { return ClientReply.Ok(jsonValue(null)) }
+            capabilities := client.capabilities
+            if !capabilities.has("fetchExtendedSupportCharges") { return ClientReply.Ok(jsonValue(null)) }
+            call := capabilities.getOr("fetchExtendedSupportCharges", (_args: Json[]) => ClientReply.Ok(jsonValue(null)))
+            return call([jsonValue(accountId), days])
+        })
+        about := Json { accountId, accountName: names.getOr(accountId, "") }
+        if replyOk(reply) {
+            // Nothing at all is a provider that cannot say.
+            if replyJson(reply).kind() == "array" { bills.push(about.set("charges", replyJson(reply))) }
+            continue
+        }
+        said := match reply {
+            ClientReply.Err(message, _) => message,
+            _ => "Could not read the bill.",
+        }
+        eprintln("[extended-support] billing read failed for account " + accountId + ": " + said)
+        bills.push(about.merge(Json { charges: jsonValue(null), error: said }))
+    }
+    return bills.length > 0 ? withBills(feed, bills, WINDOW) : feed
+}
+
+export func supportWithBills(ctx: RouteContext, orgId: string, leadDays: number, refresh: bool) Json {
+    now := currentMillis(ctx.services)
+    var held = kept.getOr(orgId, Kept { until: 0, feed: Json {} })
+    if refresh || held.until <= now {
+        held = Kept { until: now + KEEP, feed: compute(ctx, orgId, leadDays) }
+        kept.put(orgId, held)
+    }
+    // Kept for everybody; someone who sees part of the costs gets the accounts
+    // they see all of.
+    view := viewOf(ctx, orgId)
+    var seen: Json[] = []
+    for f in held.feed.rows("findings") { if seesWhole(view, f.text("accountId")) { seen.push(f) } }
+    if seen.length == held.feed.rows("findings").length { return held.feed }
+    narrowed := supportSummary(seen, held.feed.num("leadDays"), held.feed.text("generatedAt"))
+    return held.feed.get("billing").present() ? narrowed.set("billing", held.feed.get("billing")) : narrowed
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func finding(id: string, price: number) Json {
+        return Json { resourceId: id, displayName: id, accountId: "a", resourceTypeId: "db", releaseId: "r", region: "eu", charged: true, status: "surcharged", currency: "USD", monthlySurcharge: price, listMonthlySurcharge: price, billedLineItems: [] }
+    }
+
+    [test]
+    func a_charge_is_shared_by_list_price() {
+        feed := Json { findings: [finding("one", 30), finding("two", 10)], leadDays: 90, generatedAt: "x" }
+        bill := Json { accountId: "a", accountName: "A", charges: [Json { lineItem: "L", amount: 48, currency: "USD", resourceTypeId: "db", region: "EU" }, Json { lineItem: "M", amount: 24, currency: "USD", resourceTypeId: "cache" }] }
+        out := withBills(feed, [bill], 730)
+        assertEq(out.rows("findings")[0].num("monthlySurcharge"), 1.5)
+        assertEq(out.rows("findings")[0].text("costBasis"), "billed-share")
+        assertEq(out.rows("findings")[1].num("monthlySurcharge"), 0.5)
+        assertEq(out.get("billing").rows("unattributed")[0].num("monthlyAmount"), 1)
+        assertEq(out.get("billing").rows("accounts")[0].text("status"), "read")
+    }
+}

@@ -1,0 +1,9 @@
+
+export struct DialogState {
+    kind: string = ""
+    payload: string = ""
+    keyReveal: string = ""
+    instance: string = ""
+    busy: bool = false
+    scope: string = ""
+}

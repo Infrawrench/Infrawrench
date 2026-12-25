@@ -11,16 +11,11 @@ import {
   type QueryMonitorMode,
   type QueryMonitorOperator,
   type QueryMonitorState,
+  type QueryMonitorTestResult,
   type QueryMonitorTargetAccount,
 } from "@infrawrench/client-core";
 
-export interface QueryMonitorTestResult {
-  value: number | null;
-  state: QueryMonitorState;
-  error: string | null;
-  durationMs: number;
-  rows: Record<string, unknown>[];
-}
+export type { QueryMonitorTestResult } from "@infrawrench/client-core";
 
 export interface QueryMonitorsSectionProps {
   monitors: QueryMonitor[] | null;

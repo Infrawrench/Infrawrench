@@ -1,0 +1,58 @@
+import { Bytes, noBytes } from "std/bytes"
+import { u16, u32 } from "./wire"
+import { unzstd } from "./zstd"
+
+// u8 codec | u8 channels | u16 flags | u32 sequence | u32 sample rate | data
+// The data is 16-bit PCM with the channels interleaved.
+
+const HEADER = 12
+const LARGEST = 4194304
+
+export struct Sound {
+    zipped: bool
+    channels: number
+    // The stream started over: drop what is still to be played.
+    reset: bool
+    seq: number
+    sampleRate: number
+    data: Bytes
+    problem: string
+}
+
+export func decodeSound(payload: Bytes) Sound {
+    bad := (problem: string) => Sound { zipped: false, channels: 0, reset: false, seq: 0, sampleRate: 0, data: noBytes(), problem }
+    if payload.size() < HEADER { return bad("truncated audio chunk: " + payload.size() + " bytes") }
+    codec := payload.at(0)
+    if codec > 1 { return bad("unknown audio codec " + codec) }
+    return Sound { zipped: codec == 1, channels: payload.at(1), reset: u16(payload, 2) % 2 == 1, seq: u32(payload, 4), sampleRate: u32(payload, 8), data: payload.slice(HEADER, payload.size()), problem: "" }
+}
+
+export struct Samples {
+    // Still interleaved, from -32768 to 32767.
+    values: number[]
+    problem: string
+}
+
+export func samplesOf(sound: Sound) Samples {
+    var values: number[] = []
+    if !sound.zipped {
+        if sound.data.size() % 2 != 0 { return Samples { values, problem: "odd audio payload length " + sound.data.size() } }
+        var i = 0
+        for i < sound.data.size() {
+            values.push(signed(u16(sound.data, i)))
+            i = i + 2
+        }
+        return Samples { values, problem: "" }
+    }
+    plain := unzstd(sound.data, LARGEST)
+    if plain.problem != "" { return Samples { values, problem: plain.problem } }
+    if plain.data.length % 2 != 0 { return Samples { values, problem: "odd audio payload length " + plain.data.length } }
+    var i = 0
+    for i < plain.data.length {
+        values.push(signed(plain.data[i] + plain.data[i + 1] * 256))
+        i = i + 2
+    }
+    return Samples { values, problem: "" }
+}
+
+func signed(value: number) number { return value >= 32768 ? value - 65536 : value }

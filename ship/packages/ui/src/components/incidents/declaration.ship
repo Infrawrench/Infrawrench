@@ -1,0 +1,89 @@
+import { readJson } from "std/json"
+import { trim, len } from "std/str"
+import { invalid, nullable } from "../records"
+
+func severities() Json[] {
+    return [
+        Json { id: "sev1", label: "SEV1", description: "Complete outage or data loss. All hands." },
+        Json { id: "sev2", label: "SEV2", description: "Major functionality broken for many users." },
+        Json { id: "sev3", label: "SEV3", description: "Partial or degraded service, with a workaround." },
+        Json { id: "sev4", label: "SEV4", description: "Minor or cosmetic. Tracked, not paged." }
+    ]
+}
+
+export func incidentDraft(source: string) string {
+    seed := readJson(source)
+    fields := Json {
+        title: seed.text("title"), summary: seed.text("summary"),
+        severity: seed.get("severity").exists() ? seed.text("severity") : "sev2",
+        openFreeze: false, pinMoment: true, postSlack: true, page: "", components: []
+    }
+    return Json { fields, severities: severities() }.encode()
+}
+
+export func declaration(source: string, raw: string) string {
+    seed := readJson(source)
+    fields := readJson(raw)
+    title := trim(fields.text("title"))
+    if title == "" { return invalid("An incident needs a title.") }
+    if len(title) > 200 || len(fields.text("summary")) > 4000 { return invalid("The title or summary is too long.") }
+    severity := fields.text("severity")
+    var valid = false
+    for option in severities() {
+        if severity == option.text("id") { valid = true }
+    }
+    if !valid { return invalid("Select a severity.") }
+
+    page := fields.text("page")
+    var actions = Json {
+        openFreeze: fields.flag("openFreeze"), pinMoment: fields.flag("pinMoment"),
+        postSlack: fields.flag("postSlack"), statusPageId: nullable(page)
+    }
+    if page != "" && fields.rows("components").length > 0 {
+        actions = actions.set("statusPageComponentIds",fields.get("components"))
+    }
+    var body = Json { title, severity, summary: nullable(fields.text("summary")), actions }
+    if seed.text("startedAt") != "" { body = body.set("startedAt",seed.get("startedAt")) }
+    if seed.rows("resourceIds").length > 0 { body = body.set("affectedResourceIds",seed.get("resourceIds")) }
+    return Json { body }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func declaration_carries_the_source_and_never_publishes_without_a_page() {
+        seed := Json {
+            title: " Payment failure ",
+            resourceIds: ["invoice"],
+            startedAt: "2026-12-01T01:00:00Z"
+        }
+        fields := readJson(incidentDraft(seed.encode())).get("fields")
+
+        withoutPage := readJson(declaration(seed.encode(), fields.set("components", ["old"]).encode()))
+        expected := Json {
+            title: "Payment failure",
+            summary: jsonValue(null),
+            severity: "sev2",
+            startedAt: "2026-12-01T01:00:00Z",
+            affectedResourceIds: ["invoice"],
+            actions: Json {
+                openFreeze: false,
+                pinMoment: true,
+                postSlack: true,
+                statusPageId: jsonValue(null)
+            }
+        }
+        assert(withoutPage.get("body").equivalent(expected))
+
+        assert(readJson(declaration(seed.encode(), fields.set("title", " ").encode())).text("error") != "")
+        assert(readJson(declaration(seed.encode(), fields.set("severity", "invalid").encode())).text("error") != "")
+
+        withPage := readJson(declaration(seed.encode(), fields.set("page", "main").set("components", ["edge"]).encode()))
+        actions := withPage.get("body").get("actions")
+        assertEq(actions.text("statusPageId"), "main")
+        assert(actions.get("statusPageComponentIds").equivalent(jsonValue(["edge"])))
+    }
+}

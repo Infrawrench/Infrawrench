@@ -1,0 +1,127 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { finite, parseNumber } from "std/math"
+import { now, isoMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { makePaperspaceRequest } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 12 * 3600000
+}
+
+export func metricDefs() Json[] {
+    return [
+        Json { metric: "requests_per_second", label: "Requests per Second", unit: "req/s", combine: "sum" },
+        Json { metric: "requests_duration_seconds_1m", label: "Request Duration (1m avg)", unit: "s", combine: "avg" },
+        Json { metric: "cpu", label: "CPU", unit: "cores", combine: "avg" },
+        Json { metric: "memory", label: "Memory", unit: "bytes", combine: "avg" },
+        Json { metric: "gpu", label: "GPU Utilization", unit: "%", combine: "avg" }
+    ]
+}
+
+export func timeframeFor(spanMs: number) string {
+    if spanMs <= 3600000 { return "hour" }
+    if spanMs <= 12 * 3600000 { return "12_hours" }
+    if spanMs <= 24 * 3600000 { return "day" }
+    if spanMs <= 7 * 24 * 3600000 { return "1_week" }
+    return "2_weeks"
+}
+
+func pointValue(rawVal: Json) number {
+    if rawVal.kind() == "number" { return rawVal.asNum() }
+    if rawVal.kind() == "string" { return parseNumber(rawVal.asText()) }
+    return parseNumber("")
+}
+
+export func toSeries(res: Json, def: Json, startMs: number, endMs: number) Json {
+    if !res.present() || res.kind() == "null" { return jsonValue(null) }
+    var flatPoints: Json[] = []
+    if res.kind() == "array" {
+        rows := res.list()
+        if rows.length > 0 && rows[0].kind() == "object" && rows[0].get("values").exists() {
+            for r in rows {
+                for p in r.rows("values") {
+                    flatPoints.push(p)
+                }
+            }
+        } else {
+            for p in rows {
+                flatPoints.push(p)
+            }
+        }
+    } else if res.kind() == "object" {
+        flatPoints.push(res)
+    }
+
+    byTime := dict<number[]>()
+    var timestamps: number[] = []
+    for p in flatPoints {
+        if p.kind() != "object" { continue }
+        t := isoMillis(p.text("timestamp"))
+        v := pointValue(p.get("value"))
+        if !finite(t) || !finite(v) || t < startMs || t > endMs { continue }
+        key := "" + t
+        if !byTime.has(key) {
+            timestamps.push(t)
+            byTime.put(key, [v])
+        } else {
+            var existing = byTime.getOr(key, [])
+            existing.push(v)
+            byTime.put(key, existing)
+        }
+    }
+
+    if timestamps.length == 0 { return jsonValue(null) }
+    orderedTimes := sorted(timestamps, (a: number, b: number) => a - b)
+    combine := def.text("combine")
+    var points: Json[] = []
+    for t in orderedTimes {
+        vals := byTime.getOr("" + t, [])
+        if vals.length == 0 { continue }
+        var total = 0
+        for v in vals { total = total + v }
+        val := combine == "sum" ? total : total / vals.length
+        points.push(Json { timestamp: t, value: val })
+    }
+    if points.length == 0 { return jsonValue(null) }
+    return Json {
+        label: def.text("label"),
+        unit: def.text("unit"),
+        points
+    }
+}
+
+export func fetchDeploymentMetrics(
+    apiKey: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    deploymentId: string,
+    timeRange: Json
+) Json[] {
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number"
+        ? timeRange.num("endMs")
+        : now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number"
+        ? timeRange.num("startMs")
+        : endMs - defaultMetricsWindowMs()
+    timeframe := timeframeFor(endMs - startMs)
+    var out: Json[] = []
+    for def in metricDefs() {
+        res := makePaperspaceRequest(
+            apiKey,
+            caCert,
+            httpService,
+            "GET",
+            "/deployments/" + pathEncode(deploymentId) + "/metrics",
+            Json { metric: def.text("metric"), timeframe },
+            jsonValue(null)
+        )
+        if !res.flag("ok") { continue }
+        series := toSeries(res.get("body"), def, startMs, endMs)
+        if series.present() && series.kind() == "object" {
+            out.push(series)
+        }
+    }
+    return out
+}

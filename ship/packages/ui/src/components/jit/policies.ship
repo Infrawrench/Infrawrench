@@ -1,0 +1,63 @@
+import { jsonField, jsonSet, jsonArrayItems, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { trim, toLower, containsText } from "std/str"
+import { orgRequest } from "../organization"
+import { setText, addItem } from "../services/form"
+import { policyTable, preparePolicy } from "./policyRows"
+import { api } from "./model"
+
+func choices(org: string, token: string, path: string, field: string) string {
+    response := orgRequest(org,token,"GET",path,"")
+    if jsonField(response,"error") != "" { return "[]" }
+    return field == "" ? response : jsonField(response,field)
+}
+
+export func loadPolicies(org: string, token: string, write: bool) string {
+    rows := api(org,token,"GET","policies","")
+    if jsonField(rows,"error") != "" { return rows }
+    accounts := api(org,token,"GET","accounts","")
+    if jsonField(accounts,"error") != "" { return accounts }
+    members := write ? choices(org,token,"/team/members","") : "[]"
+    roles := write ? choices(org,token,"/team/roles","") : "[]"
+    schedules := write ? choices(org,token,"/on-call/schedules","schedules") : "[]"
+    return policyTable(rows,accounts,members,roles,schedules)
+}
+
+export func savePolicy(org: string, token: string, id: string, fields: string) string {
+    body := preparePolicy(fields)
+    if jsonField(body,"error") != "" { return body }
+    return api(org,token,id == "" ? "POST" : "PUT",id == "" ? "policies" : "policies/" + encodeUrlComponent(id),body)
+}
+
+export func providerOptions(org: string, token: string, account: string, scope: string) string {
+    path := "accounts/" + encodeUrlComponent(account) + (scope == "" ? "/scopes" : "/roles?scopeId=" + encodeUrlComponent(scope))
+    return api(org,token,"GET",path,"")
+}
+
+export func matchingRoles(options: string[], search: string) string[] {
+    needle := toLower(trim(search))
+    if needle == "" { return options }
+    var matches: string[] = []
+    for item in options {
+        source := jsonField(item,"name") + " " + jsonField(item,"description")
+        if containsText(toLower(source),needle) { matches.push(item) }
+    }
+    return matches
+}
+
+export func addTarget(draft: string, scope: string, role: string) string {
+    scopeId := jsonField(scope,"id")
+    roleId := jsonField(role,"id")
+    if scopeId == "" || roleId == "" { return draft }
+    for item in jsonSubArray(draft,"targets") {
+        if jsonField(item,"scopeId") == scopeId && jsonField(item,"roleId") == roleId { return draft }
+    }
+    first := setText(setText("{}","scopeId",scopeId),"scopeName",jsonField(scope,"name"))
+    target := setText(setText(first,"roleId",roleId),"roleName",jsonField(role,"name"))
+    return jsonSet(draft,"targets",addItem(jsonField(draft,"targets"),target))
+}
+
+export func validPolicy(draft: string) bool {
+    if trim(jsonField(draft,"name")) == "" || jsonField(draft,"accountId") == "" || jsonSubArray(draft,"targets").length == 0 { return false }
+    return jsonArrayItems(jsonField(draft,"approverUserIds")).length > 0 || jsonArrayItems(jsonField(draft,"approverRoleIds")).length > 0 || jsonArrayItems(jsonField(draft,"approverOnCallScheduleIds")).length > 0
+}

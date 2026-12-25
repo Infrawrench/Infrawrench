@@ -1,0 +1,835 @@
+import { fetchOnce } from "std/host"
+import { Bytes, fromBase64, utf8 } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { join, split } from "std/str"
+import { floor } from "std/math"
+import { now } from "std/time"
+import { Dict, dict, includes } from "std/collections"
+import {
+    listPageError,
+    listTruncatedError,
+    pathEncode,
+    reportUnreadListPart,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export struct BudgetWaiter {
+    ch: chan<bool>
+}
+
+export struct SharedEntry {
+    waiters: chan<Json>[]
+}
+
+export func makeBudgetWaiters() Dict<BudgetWaiter> {
+    return dict<BudgetWaiter>()
+}
+
+export func makeSharedReads() Dict<SharedEntry> {
+    return dict<SharedEntry>()
+}
+
+export func neonBaseUrl() string {
+    return "https://console.neon.tech/api/v2"
+}
+
+// Mirrors @neondatabase/api-client paramsSerializer: arrays are comma-joined.
+export func buildNeonQuery(params: Json) string {
+    if params.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in params.keys() {
+        val := params.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "array" {
+            var elems: string[] = []
+            for item in val.list() {
+                if item.kind() == "number" {
+                    elems.push("" + item.asNum())
+                } else if item.kind() == "boolean" {
+                    elems.push(item.asBool() ? "true" : "false")
+                } else {
+                    elems.push(item.asText())
+                }
+            }
+            parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(join(elems, ",")))
+        } else {
+            var s = ""
+            if val.kind() == "number" {
+                s = "" + val.asNum()
+            } else if val.kind() == "boolean" {
+                s = val.asBool() ? "true" : "false"
+            } else {
+                s = val.asText()
+            }
+            parts.push(encodeUrlComponent(key) + "=" + encodeUrlComponent(s))
+        }
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+export func neonRawRequest(
+    apiKey: string,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    qs := buildNeonQuery(query)
+    fullUrl := neonBaseUrl() + path + qs
+    hasBody := body.present() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+
+    var headers = Json {
+        Authorization: "Bearer " + apiKey,
+        Accept: "application/json"
+    }
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+
+    if httpService.request != null {
+        var req = Json { url: fullUrl, method, headers }
+        if hasBody {
+            req = req.set("body", jsonValue(encodedBody))
+        }
+        resJson := httpService.request(req)
+        if !resJson.present() {
+            return Json {
+                ok: false,
+                status: 0,
+                error: "Neon network error for " + path,
+                body: null
+            }
+        }
+        status := resJson.num("status")
+        rawBody := resJson.text("body")
+        if status < 200 || status >= 300 {
+            parsedErr := rawBody != "" ? readJson(rawBody) : jsonValue(null)
+            return Json {
+                ok: false,
+                status,
+                error: "Request failed with status code " + status,
+                rawBody,
+                body: parsedErr
+            }
+        }
+        if status == 204 || rawBody == "" {
+            return Json { ok: true, status, body: null }
+        }
+        return Json { ok: true, status, body: readJson(rawBody) }
+    }
+
+    var reqInput = Json { url: fullUrl, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(encodedBody).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, error: "Neon network error for " + path, body: null }
+    }
+    status := res.num("status")
+    decoded := fromBase64(res.text("bodyBase64"))
+    rawBody := decoded.present() ? decoded.text() : ""
+    if status < 200 || status >= 300 {
+        parsedErr := rawBody != "" ? readJson(rawBody) : jsonValue(null)
+        return Json {
+            ok: false,
+            status,
+            error: "Request failed with status code " + status,
+            rawBody,
+            body: parsedErr
+        }
+    }
+    if status == 204 || rawBody == "" {
+        return Json { ok: true, status, body: null }
+    }
+    return Json { ok: true, status, body: readJson(rawBody) }
+}
+
+export func uploadPresignedBytes(
+    httpService: HttpHostServices,
+    url: string,
+    method: string,
+    headers: Json,
+    bodyBytes: Bytes,
+    key: string
+) Json {
+    var hdrs = Json {}
+    if headers.kind() == "object" {
+        for hk in headers.keys() {
+            hdrs = hdrs.set(hk, jsonValue(headers.text(hk)))
+        }
+    }
+    if httpService.requestBytes != null || httpService.request != null {
+        var req = Json { url, method, headers: hdrs }
+        var resJson = Json {}
+        if httpService.requestBytes != null {
+            resJson = httpService.requestBytes(req, bodyBytes.present() ? bodyBytes : utf8(""))
+        } else if httpService.request != null {
+            if bodyBytes.present() {
+                req = req.set("bodyBase64", jsonValue(bodyBytes.base64()))
+            }
+            resJson = httpService.request(req)
+        }
+        if !resJson.present() {
+            return Json {
+                ok: false,
+                status: 0,
+                error: "Neon plugin: upload of \"" + key + "\" failed"
+            }
+        }
+        status := resJson.num("status")
+        if status < 200 || status >= 300 {
+            return Json {
+                ok: false,
+                status,
+                error: "Neon plugin: upload of \"" + key + "\" failed (" + status + ")"
+            }
+        }
+        return Json { ok: true, status }
+    }
+
+    var reqInput = Json { url, method, headers: hdrs, maxBytes: 16777216, timeoutMs: 60000 }
+    b64 := bodyBytes.base64()
+    if b64 != "" {
+        reqInput = reqInput.set("bodyBase64", jsonValue(b64))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, error: "Neon plugin: upload of \"" + key + "\" failed" }
+    }
+    status := res.num("status")
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            error: "Neon plugin: upload of \"" + key + "\" failed (" + status + ")"
+        }
+    }
+    return Json { ok: true, status }
+}
+
+// --- HTTP status classification ---------------------------------------------
+
+export func isPermissionRefused(res: Json) bool {
+    return res.num("status") == 403
+}
+
+export func isNotFound(res: Json) bool {
+    return res.num("status") == 404
+}
+
+export func isNotEnabled(res: Json) bool {
+    s := res.num("status")
+    return s == 404 || s == 501
+}
+
+export func isServiceUnavailable(res: Json) bool {
+    s := res.num("status")
+    return s == 403 || s == 404 || s == 501
+}
+
+export func isSettledRefusal(res: Json) bool {
+    s := res.num("status")
+    return s >= 400 && s < 500 && s != 408 && s != 423 && s != 425 && s != 429
+}
+
+// --- Row validation & common resource ID helpers ----------------------------
+
+export func hasStringFields(value: Json, keys: string[]) bool {
+    if value.kind() != "object" { return false }
+    for key in keys {
+        if value.get(key).kind() != "string" { return false }
+    }
+    return true
+}
+
+export func requireValidRows(body: Json, path: string, key: string, requiredKeys: string[]) Json {
+    checked := requireListPage(body, "Neon", path, key)
+    if !checked.flag("ok") { return checked }
+    for row in checked.rows("items") {
+        if !hasStringFields(row, requiredKeys) {
+            errVal := listPageError("Neon", path, key, row, body)
+            return Json { ok: false, status: 0, error: errVal.errorMessage() }
+        }
+    }
+    return checked
+}
+
+export func resourceId(accountId: string, typeId: string, extId: string) string {
+    return accountId + ":" + typeId + ":" + extId
+}
+
+export func parseBranchExternalId(extId: string) Json {
+    parts := split(extId, "/")
+    projectId := parts.length > 0 ? parts[0] : ""
+    branchId := parts.length > 1 ? parts[1] : ""
+    return Json { projectId, branchId }
+}
+
+export func isDefaultBranch(branch: Json) bool {
+    return branch.flag("default") || branch.flag("primary")
+}
+
+export func branchUnread(accountId: string, projectId: string, branchId: string) Json {
+    return Json {
+        parentResourceIds: [resourceId(accountId, "neon-branch", projectId + "/" + branchId)]
+    }
+}
+
+export func projectUnread(accountId: string, projectId: string) Json {
+    return Json {
+        parentResourceIds: [resourceId(accountId, "neon-project", projectId)]
+    }
+}
+
+// --- PollBudget & concurrency control ---------------------------------------
+
+export func makePollBudgetNums() Dict<number> {
+    d := dict<number>()
+    d.put("spent", 0)
+    d.put("startedAt", 0)
+    d.put("inFlight", 0)
+    d.put("waitHead", 0)
+    d.put("waitTail", 0)
+    d.put("bounded", 1)
+    d.put("slots", 2)
+    d.put("reportsUnread", 1)
+    d.put("maxEnumeratedProjects", 250)
+    return d
+}
+
+export func makeUnboundedBudgetNums() Dict<number> {
+    d := dict<number>()
+    d.put("spent", 0)
+    d.put("startedAt", 0)
+    d.put("inFlight", 0)
+    d.put("waitHead", 0)
+    d.put("waitTail", 0)
+    d.put("bounded", 0)
+    d.put("slots", 8)
+    d.put("reportsUnread", 1)
+    d.put("maxEnumeratedProjects", 1000000000)
+    return d
+}
+
+export func makeLookupBudgetNums() Dict<number> {
+    d := dict<number>()
+    d.put("spent", 0)
+    d.put("startedAt", 0)
+    d.put("inFlight", 0)
+    d.put("waitHead", 0)
+    d.put("waitTail", 0)
+    d.put("bounded", 0)
+    d.put("slots", 8)
+    d.put("reportsUnread", 0)
+    d.put("maxEnumeratedProjects", 1000000000)
+    return d
+}
+
+func budgetRenew(nums: Dict<number>) void {
+    spent := nums.getOr("spent", 0)
+    startedAt := nums.getOr("startedAt", 0)
+    if spent > 0 && (now() - startedAt) >= 300000 {
+        nums.put("spent", 0)
+    }
+}
+
+export func budgetHasRoom(nums: Dict<number>, late: bool) bool {
+    if nums.getOr("bounded", 0) == 0 { return true }
+    budgetRenew(nums)
+    held := late ? 0 : 60
+    spent := nums.getOr("spent", 0)
+    if spent + held + 8 >= 1000 { return false }
+    if spent == 0 { return true }
+    return (now() - nums.getOr("startedAt", 0)) < 200000
+}
+
+export func budgetRequest(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    budgetRenew(nums)
+    spent := nums.getOr("spent", 0)
+    if spent == 0 {
+        nums.put("startedAt", now())
+    }
+    nums.put("spent", spent + 1)
+
+    inFlight := nums.getOr("inFlight", 0)
+    slots := nums.getOr("slots", 2)
+    if inFlight < slots {
+        nums.put("inFlight", inFlight + 1)
+    } else {
+        waiter := chan<bool>(1)
+        tail := nums.getOr("waitTail", 0)
+        waiters.put("" + tail, BudgetWaiter { ch: waiter })
+        nums.put("waitTail", tail + 1)
+        woke := <-waiter
+        if !woke {
+            nums.put("inFlight", nums.getOr("inFlight", 1))
+        }
+    }
+
+    res := neonRawRequest(apiKey, httpService, method, path, query, body)
+
+    head := nums.getOr("waitHead", 0)
+    tail := nums.getOr("waitTail", 0)
+    if head < tail {
+        wKey := "" + head
+        if waiters.has(wKey) {
+            nextEntry := waiters.getOr(wKey, BudgetWaiter { ch: chan<bool>(1) })
+            waiters.remove(wKey)
+            nums.put("waitHead", head + 1)
+            nextCh := nextEntry.ch
+            nextCh <- true
+        } else {
+            nums.put("waitHead", head + 1)
+            cur := nums.getOr("inFlight", 1)
+            nums.put("inFlight", cur > 0 ? cur - 1 : 0)
+        }
+    } else {
+        cur := nums.getOr("inFlight", 1)
+        nums.put("inFlight", cur > 0 ? cur - 1 : 0)
+    }
+
+    return res
+}
+
+export func rotationStart(length: number) number {
+    if length <= 0 { return 0 }
+    minute := floor(now() / 60000)
+    prod := minute * 0.61803398875
+    frac := prod - floor(prod)
+    return floor(frac * length)
+}
+
+export func reportUnreadParts(unreadParts: Json[], refusal: Json, nums: Dict<number>) Json {
+    if nums.getOr("reportsUnread", 1) == 0 {
+        return Json { ok: true }
+    }
+    for part in unreadParts {
+        if !reportUnreadListPart(part) {
+            return Json { ok: false, unkept: true, refusal }
+        }
+    }
+    return Json { ok: true }
+}
+
+// --- SharedRead helpers (in-flight dedupe without async callback params) ----
+
+export func sharedBegin(shared: Dict<SharedEntry>, key: string) Json {
+    if shared.has(key) {
+        entry := shared.getOr(key, SharedEntry { waiters: [] })
+        w := chan<Json>(1)
+        var list = entry.waiters
+        list.push(w)
+        shared.put(key, SharedEntry { waiters: list })
+        data := <-w
+        return Json { hit: true, data }
+    }
+    shared.put(key, SharedEntry { waiters: [] })
+    return Json { hit: false }
+}
+
+export func sharedFinish(shared: Dict<SharedEntry>, key: string, res: Json) void {
+    entry := shared.getOr(key, SharedEntry { waiters: [] })
+    shared.remove(key)
+    for w in entry.waiters {
+        w <- res
+    }
+}
+
+export func sharedSettled(shared: Dict<SharedEntry>, key: string) void {
+    if shared.has(key) {
+        entry := shared.getOr(key, SharedEntry { waiters: [] })
+        w := chan<Json>(1)
+        var list = entry.waiters
+        list.push(w)
+        shared.put(key, SharedEntry { waiters: list })
+        settled := <-w
+        if !settled.present() {
+            return
+        }
+    }
+}
+
+// --- Paginated project & branch readers -------------------------------------
+
+func listOrganizationIds(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>
+) Json {
+    path := "/users/me/organizations"
+    res := budgetRequest(apiKey, httpService, nums, waiters, "GET", path, Json {}, jsonValue(null))
+    if !res.flag("ok") {
+        if isSettledRefusal(res) { return Json { ok: true, ids: [] } }
+        return res
+    }
+    checked := requireListPage(res.get("body"), "Neon", path, "organizations")
+    if !checked.flag("ok") { return checked }
+    var ids: string[] = []
+    for org in checked.rows("items") {
+        if org.get("id").kind() != "string" || org.text("id") == "" {
+            errVal := listPageError("Neon", path, "organizations", org, res.get("body"))
+            return Json { ok: false, status: 0, error: errVal.errorMessage() }
+        }
+        oid := org.text("id")
+        if !includes(ids, oid) { ids.push(oid) }
+    }
+    return Json { ok: true, ids }
+}
+
+func listProjectsPages(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    orgId: string
+) Json {
+    path := orgId == "" ? "/projects" : "/projects?org_id=" + orgId
+    var results: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < 250 {
+        var q = Json { limit: 400 }
+        if orgId != "" { q = q.set("org_id", jsonValue(orgId)) }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", "/projects", q, jsonValue(null))
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, "Neon", path, "projects")
+        if !checked.flag("ok") { return checked }
+        unavail := body.rows("unavailable_project_ids").length
+        if unavail > 0 {
+            noun := unavail == 1 ? "project" : "projects"
+            return Json {
+                ok: false,
+                status: 0,
+                error: "Neon could not read " + unavail + " " + noun + " in time. Try again shortly."
+            }
+        }
+        rows := checked.rows("items")
+        for row in rows { results.push(row) }
+        nextCursor := body.get("pagination").text("cursor")
+        if nextCursor == "" || rows.length == 0 {
+            return Json { ok: true, items: results }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+    errVal := listTruncatedError("Neon", path, results.length, 250, 0)
+    return Json { ok: false, status: 0, error: errVal.errorMessage() }
+}
+
+func readEveryOrganization(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    hasKnownOrgs: bool,
+    knownOrgIds: string[],
+    seed: Json[]
+) Json {
+    var orgIds: string[] = []
+    if hasKnownOrgs {
+        orgIds = knownOrgIds
+    } else {
+        orgRes := listOrganizationIds(apiKey, httpService, nums, waiters)
+        if !orgRes.flag("ok") { return orgRes }
+        for oid in orgRes.rows("ids") {
+            orgIds.push(oid.asText())
+        }
+    }
+
+    var seenIds: string[] = []
+    var rows: Json[] = []
+    for p in seed {
+        pid := p.text("id")
+        if !includes(seenIds, pid) {
+            seenIds.push(pid)
+            rows.push(p)
+        }
+    }
+
+    var everyOrgRead = true
+    for oid in orgIds {
+        res := listProjectsPages(apiKey, httpService, nums, waiters, oid)
+        if !res.flag("ok") {
+            if !isSettledRefusal(res) { return res }
+            everyOrgRead = false
+            continue
+        }
+        for p in res.rows("items") {
+            pid := p.text("id")
+            if !includes(seenIds, pid) {
+                seenIds.push(pid)
+                rows.push(p)
+            }
+        }
+    }
+    return Json { ok: true, items: rows, orgCount: orgIds.length, everyOrgRead }
+}
+
+export func listAllProjects(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    hasKnownOrgs: bool,
+    knownOrgIds: string[]
+) Json {
+    unscopedRes := listProjectsPages(apiKey, httpService, nums, waiters, "")
+    if !unscopedRes.flag("ok") {
+        if !isSettledRefusal(unscopedRes) { return unscopedRes }
+        byOrg := readEveryOrganization(apiKey, httpService, nums, waiters, hasKnownOrgs, knownOrgIds, [])
+        if !byOrg.flag("ok") || byOrg.num("orgCount") == 0 || !byOrg.flag("everyOrgRead") {
+            return unscopedRes
+        }
+        return Json { ok: true, items: byOrg.rows("items") }
+    }
+    byOrg := readEveryOrganization(
+        apiKey,
+        httpService,
+        nums,
+        waiters,
+        hasKnownOrgs,
+        knownOrgIds,
+        unscopedRes.rows("items")
+    )
+    if !byOrg.flag("ok") { return byOrg }
+    return Json { ok: true, items: byOrg.rows("items") }
+}
+
+export func listBranchesOfProject(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    projectId: string
+) Json {
+    path := "/projects/" + pathEncode(projectId) + "/branches"
+    logPath := "/projects/" + projectId + "/branches"
+    var results: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < 100 {
+        var q = Json { limit: 10000 }
+        if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        checked := requireListPage(body, "Neon", logPath, "branches")
+        if !checked.flag("ok") { return checked }
+        rows := checked.rows("items")
+        for row in rows { results.push(row) }
+        nextCursor := body.get("pagination").text("next")
+        if nextCursor == "" || rows.length == 0 {
+            return Json { ok: true, items: results }
+        }
+        cursor = nextCursor
+        page = page + 1
+    }
+    errVal := listTruncatedError("Neon", logPath, results.length, 100, 0)
+    return Json { ok: false, status: 0, error: errVal.errorMessage() }
+}
+
+// --- ListRun shared operations ----------------------------------------------
+
+export func runProjectList(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>
+) Json {
+    hit := sharedBegin(shared, "projects")
+    if hit.flag("hit") { return hit.get("data") }
+    res := listAllProjects(apiKey, httpService, nums, waiters, false, [])
+    sharedFinish(shared, "projects", res)
+    return res
+}
+
+export func runProjects(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json
+) Json {
+    onlyProject := runCfg.text("onlyProject")
+    if onlyProject != "" {
+        return Json { ok: true, items: [Json { id: onlyProject }] }
+    }
+    return runProjectList(apiKey, httpService, nums, waiters, shared)
+}
+
+export func runProjectsToReadChildrenOf(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json
+) Json {
+    res := runProjects(apiKey, httpService, nums, waiters, shared, runCfg)
+    if !res.flag("ok") { return res }
+    sharedSettled(shared, "branches")
+    return res
+}
+
+export func runProjectDetails(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    projects: Json[]
+) Dict<Json> {
+    detailOf := runCfg.text("detailOf")
+    var wanted: Json[] = []
+    for p in projects {
+        if detailOf == "" || p.text("id") == detailOf {
+            wanted.push(p)
+        }
+    }
+    sharedSettled(shared, "branches")
+
+    details := dict<Json>()
+    maxProj := nums.getOr("maxEnumeratedProjects", 250)
+    start := rotationStart(wanted.length)
+    var started = 0
+    var k = 0
+    for k < wanted.length {
+        idx := (start + k) % wanted.length
+        p := wanted[idx]
+        if started >= maxProj || !budgetHasRoom(nums, false) {
+            k = k + 1
+            continue
+        }
+        started = started + 1
+        pid := p.text("id")
+        res := budgetRequest(apiKey, httpService, nums, waiters, "GET", "/projects/" + pathEncode(pid), Json {}, jsonValue(null))
+        if res.flag("ok") {
+            proj := res.get("body").get("project")
+            if proj.kind() == "object" {
+                details.put(pid, proj)
+            }
+        }
+        k = k + 1
+    }
+    return details
+}
+
+export func runReadBranches(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    hit := sharedBegin(shared, "branches")
+    if hit.flag("hit") { return hit.get("data") }
+
+    projRes := runProjects(apiKey, httpService, nums, waiters, shared, runCfg)
+    if !projRes.flag("ok") {
+        sharedFinish(shared, "branches", projRes)
+        return projRes
+    }
+    projects := projRes.rows("items")
+    maxProj := nums.getOr("maxEnumeratedProjects", 250)
+    start := rotationStart(projects.length)
+
+    var slotsOut: Json[][] = []
+    var initIdx = 0
+    for initIdx < projects.length {
+        slotsOut.push([])
+        initIdx = initIdx + 1
+    }
+
+    var unreadParts: Json[] = []
+    var started = 0
+    var refused = 0
+    var refusal = jsonValue(null)
+    var k = 0
+    for k < projects.length {
+        idx := (start + k) % projects.length
+        p := projects[idx]
+        pid := p.text("id")
+        if started >= maxProj || !budgetHasRoom(nums, false) {
+            unreadParts.push(projectUnread(accountId, pid))
+            k = k + 1
+            continue
+        }
+        started = started + 1
+        bRes := listBranchesOfProject(apiKey, httpService, nums, waiters, pid)
+        if bRes.flag("ok") {
+            limitNode := p.get("branch_logical_size_limit_bytes")
+            hasLimit := limitNode.kind() == "number" && limitNode.asNum() > 0
+            var mapped: Json[] = []
+            for br in bRes.rows("items") {
+                var entry = Json {
+                    projectId: pid,
+                    branchId: br.text("id"),
+                    branch: br
+                }
+                if hasLimit {
+                    entry = entry.set("logicalSizeLimitBytes", jsonValue(limitNode.asNum()))
+                }
+                mapped.push(entry)
+            }
+            slotsOut[idx] = mapped
+        } else if isPermissionRefused(bRes) {
+            refused = refused + 1
+            if refusal.kind() == "null" { refusal = bRes }
+            unreadParts.push(projectUnread(accountId, pid))
+        } else if !isNotFound(bRes) {
+            sharedFinish(shared, "branches", bRes)
+            return bRes
+        }
+        k = k + 1
+    }
+
+    if projects.length > 0 && refused == projects.length {
+        unreadParts.push(Json { idPrefixes: [""] })
+    }
+
+    var allRows: Json[] = []
+    for bucket in slotsOut {
+        for item in bucket { allRows.push(item) }
+    }
+    out := Json { ok: true, rows: allRows, unread: unreadParts, refusal }
+    sharedFinish(shared, "branches", out)
+    return out
+}
+
+export func runBranches(
+    apiKey: string,
+    httpService: HttpHostServices,
+    nums: Dict<number>,
+    waiters: Dict<BudgetWaiter>,
+    shared: Dict<SharedEntry>,
+    runCfg: Json,
+    accountId: string
+) Json {
+    readRes := runReadBranches(apiKey, httpService, nums, waiters, shared, runCfg, accountId)
+    if !readRes.flag("ok") { return readRes }
+    rep := reportUnreadParts(readRes.rows("unread"), readRes.get("refusal"), nums)
+    if !rep.flag("ok") { return rep }
+    return Json { ok: true, rows: readRes.rows("rows") }
+}

@@ -1,0 +1,96 @@
+{
+  "id": "convex",
+  "egressHosts": ["api.convex.dev", "*.convex.cloud"],
+  "displayName": "Convex",
+  "description": "Convex projects and deployments: environment variables, deploy keys, custom domains, log streams, usage limits and team access.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#141414\"/>\n  <g transform=\"translate(20,20) scale(2.5)\">\n    <path fill=\"#F3B01C\" d=\"M15.09 18.916c3.488-.387 6.776-2.246 8.586-5.348-.857 7.673-9.247 12.522-16.095 9.545a3.47 3.47 0 0 1-1.547-1.314c-1.539-2.417-2.044-5.492-1.318-8.282 2.077 3.584 6.3 5.78 10.374 5.399\"/>\n    <path fill=\"#8D2676\" d=\"M4.589 11.266c-1.414 3.266-1.475 7.092.258 10.24-6.1-4.59-6.033-14.41-.074-18.953a3.44 3.44 0 0 1 1.893-.707c2.825-.15 5.695.942 7.708 2.977-4.09.04-8.073 2.66-9.785 6.442\"/>\n    <path fill=\"#EE342F\" d=\"M16.346 5.828C14.283 2.951 11.053.992 7.515.933c6.84-3.105 15.253 1.929 16.17 9.37a3.6 3.6 0 0 1-.334 2.02c-1.278 2.594-3.647 4.607-6.416 5.352 2.029-3.763 1.778-8.36-.589-11.847\"/>\n  </g>\n</svg>",
+  "credentialFields": [
+    {
+      "key": "accessToken",
+      "label": "Team Access Token",
+      "description": "Create one in the Convex dashboard under Team Settings > Access Tokens. It acts with your role on the team, so an admin token can manage everything; a developer token can manage deployments but not members or production settings an admin controls.",
+      "sensitive": true,
+      "placeholder": "Paste the token Convex shows once",
+      "helpLink": {
+        "label": "Create a team access token",
+        "url": "https://dashboard.convex.dev/team/settings/access-tokens"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "quotas": {
+    "label": "Usage limits",
+    "partial": true,
+    "increaseUrl": "https://dashboard.convex.dev"
+  },
+  "statusFeed": {
+    "url": "https://status.convex.dev/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.convex.dev"
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "inventory",
+        "label": "List projects and deployments",
+        "description": "Projects, deployments, deploy keys and custom domains.",
+        "requiredPermissions": [
+          {
+            "id": "team-token",
+            "label": "A team access token (not a deploy or project key)"
+          },
+          {
+            "id": "project:view",
+            "label": "project:view / deployment:view"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "deployment",
+        "label": "Deployment settings",
+        "description": "Environment variables, log streams, usage limits, usage, pause and unpause.",
+        "requiredPermissions": [
+          {
+            "id": "deployment:env:view",
+            "label": "deployment:env:view"
+          }
+        ]
+      },
+      {
+        "id": "team",
+        "label": "Team members",
+        "description": "Members, invitations, custom roles and access tokens.",
+        "requiredPermissions": [
+          {
+            "id": "member:view",
+            "label": "member:view"
+          }
+        ]
+      }
+    ]
+  },
+  "oauth": {
+    "authorizeUrl": "https://dashboard.convex.dev/oauth/authorize/team",
+    "tokenUrl": "https://api.convex.dev/oauth/token",
+    "scopes": [],
+    "tokenField": "accessToken",
+    "clients": {
+      "server": {
+        "pkce": true
+      }
+    },
+    "access": "full",
+    "refresh": "none",
+    "docsUrl": "https://docs.convex.dev/platform-apis/oauth-applications"
+  }
+}

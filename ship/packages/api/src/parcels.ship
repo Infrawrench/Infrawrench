@@ -1,0 +1,340 @@
+import { sqlExec, sqlQuery } from "std/sql"
+import { jsonValue } from "std/json"
+import { abs, floor, max, min, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis, wallMillis } from "std/time"
+import { numberText } from "std/intl"
+import { eprintln } from "std/io"
+import { join, len, startsWith, substring } from "std/str"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, jsonColumn, stringsOf } from "./auth"
+import { findRow } from "./found"
+import { wallInstant } from "./oncall"
+import { Alert, Delivery, Email, Enclosure, Outcome, Routed, emailConfigured, nothingRouted, escapeHtml, outcomeOf, postSlackFile, postTeams, sendEmailWith, slackBlocks, teamsCard } from "./deliver"
+
+// Reports, dashboards, canvases and compliance packs that go out on a schedule,
+// or when somebody presses "Send now".
+
+const DAY_MS = 86400000
+const MAX_ATTEMPTS = 3
+const PER_TICK = 4
+const LEASE_SEC = 600
+const NOWHERE = "This schedule has no live destinations. Pick a Slack channel or Teams webhook, or add an email recipient."
+
+export struct Parcel {
+    // What it is, for the footer: "cost report", "dashboard"…
+    noun: string
+    title: string
+    lines: string[]
+    url: string
+    // Attached where the destination can take a file. Teams can't.
+    files: Enclosure[]
+    // The thing itself no longer exists, so there is nothing left to send.
+    gone: bool
+    problem: string
+    // Said after the lines, where a place takes files its own way. Without
+    // these an email names what is attached.
+    notes?: ParcelNotes
+}
+
+export struct ParcelNotes {
+    email: string
+    slack: string
+    teams: string
+}
+
+export func brokenParcel(problem: string, gone: bool) Parcel {
+    var lines: string[] = []
+    var files: Enclosure[] = []
+    return Parcel { noun: "", title: "", lines, url: "", files, gone, problem }
+}
+
+// ---------------------------------------------------------------------------
+// When
+// ---------------------------------------------------------------------------
+
+func monthDays(day: string) number {
+    year := parseNumber(substring(day, 0, 4))
+    month := parseNumber(substring(day, 5, 7))
+    if month == 2 { return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) ? 29 : 28 }
+    return month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31
+}
+
+func firesOn(cadence: string, sendDay: number, dayOfMonth: number, dayNumber: number) bool {
+    if cadence == "daily" { return true }
+    // 1 January 1970 was a Thursday, and Monday is 1.
+    if cadence == "weekly" { return (dayNumber + 3) % 7 + 1 == min(7, max(1, sendDay)) }
+    day := isoFromMillis(dayNumber * DAY_MS)
+    if cadence == "quarterly" && (parseNumber(substring(day, 5, 7)) - 1) % 3 != 0 { return false }
+    return parseNumber(substring(day, 8, 10)) == min(min(31, max(1, dayOfMonth)), monthDays(day))
+}
+
+// The next time after `now` that the wall clock there says this hour on a day
+// the schedule names. Walking days keeps the hour right when clocks change.
+export func nextSend(cadence: string, sendDay: number, dayOfMonth: number, hour: number, zone: string, now: number) number {
+    wall := wallMillis(now * 1000, zone)
+    place := wall > 0 ? zone : "UTC"
+    first := floor((wall > 0 ? wall : now * 1000) / DAY_MS)
+    var ahead = 0
+    for ahead <= 124 {
+        if firesOn(cadence, sendDay, dayOfMonth, first + ahead) {
+            at := floor(wallInstant((first + ahead) * DAY_MS + min(23, max(0, hour)) * 3600000, place) / 1000)
+            if at > now { return at }
+        }
+        ahead = ahead + 1
+    }
+    return now + 86400
+}
+
+export func nextSendIso(schedule: Json, now: number) string {
+    if !schedule.flag("enabled") { return "" }
+    zone := schedule.text("timezone") != "" ? schedule.text("timezone") : "UTC"
+    return isoAt(nextSend(schedule.text("cadence"), schedule.num("sendDay"), schedule.num("sendDayOfMonth"), schedule.num("hour"), zone, now))
+}
+
+// ---------------------------------------------------------------------------
+// Wording
+// ---------------------------------------------------------------------------
+
+export func moneyText(amount: number, currency: string) string {
+    places := abs(amount) >= 1000 ? 0 : 2
+    shown := numberText(amount, "en-US", currency, places, places)
+    return shown != "" ? shown : numberText(amount, "en-US", "", 2, 2) + " " + currency
+}
+
+export func monthDay(day: string) string {
+    names := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    month := parseNumber(substring(day, 5, 7))
+    return month >= 1 && month <= 12 ? names[month - 1] + " " + parseNumber(substring(day, 8, 10)) : day
+}
+
+export func linesHtml(title: string, lines: string[], url: string) string {
+    var out: string[] = []
+    for line in lines { out.push(escapeHtml(line)) }
+    return pageHtml(title, out, url)
+}
+
+// The same for lines that are already HTML.
+export func pageHtml(title: string, lines: string[], url: string) string {
+    var html = "<div style=\"font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5;color:#1f2937;max-width:640px;\"><h1 style=\"font-size:18px;margin:0 0 16px;\">" + escapeHtml(title) + "</h1>"
+    for line in lines {
+        if line != "" { html = html + "<p style=\"margin:0 0 8px;" + (startsWith(line, "•") ? "padding-left:12px;" : "") + "\">" + line + "</p>" }
+    }
+    if url != "" { html = html + "<p style=\"margin:24px 0 0;\"><a href=\"" + escapeHtml(url) + "\" style=\"display:inline-block;padding:10px 16px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;\">View in Infrawrench</a></p>" }
+    return html + "</div>"
+}
+
+// ---------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------
+
+export struct Sent {
+    outcome: Outcome
+    slackFiles: number
+}
+
+export func deliverParcel(services: ApiServices, orgId: string, parcel: Parcel, slackIds: string[], teamsIds: string[], emails: string[], traceKey: string) Sent {
+    none := () => Delivery { attempted: 0, succeeded: 0 }
+    var routed = nothingRouted()
+    if parcel.problem != "" { return Sent { outcome: Outcome { status: "failed", error: parcel.problem, routed }, slackFiles: 0 } }
+    org := findRow(services.db, "SELECT display_name FROM organizations WHERE id = $1", [jsonValue(orgId)]).row.text("display_name")
+    notes := match parcel.notes {
+        said: ParcelNotes => said,
+        _ => ParcelNotes { email: "", slack: "", teams: "" },
+    }
+    message := Alert {
+        orgId, trigger: "", severity: "info", title: parcel.title, body: join(parcel.lines, "\n") + (notes.slack != "" ? "\n\n" + notes.slack : ""),
+        context: org != "" ? org + " · Infrawrench " + parcel.noun : "", url: parcel.url, pushData: jsonValue(null), facts: Json { teamsBody: join(parcel.lines, "\n\n") + (notes.teams != "" ? "\n\n\n\n" + notes.teams : "") }
+    }
+    var files = 0
+    for id in slackIds {
+        posted := postSlackFile(services, orgId, id, slackBlocks(message, []), parcel.files)
+        if posted.problem != "" { eprintln("[" + traceKey + "] Slack: " + posted.problem) }
+        routed.slack.attempted = routed.slack.attempted + 1
+        if posted.taken { routed.slack.succeeded = routed.slack.succeeded + 1 }
+        files = files + posted.files
+    }
+    for id in teamsIds {
+        problem := postTeams(services, orgId, id, teamsCard(message))
+        if problem != "" { eprintln("[" + traceKey + "] Teams: " + problem) }
+        routed.msTeams.attempted = routed.msTeams.attempted + 1
+        if problem == "" { routed.msTeams.succeeded = routed.msTeams.succeeded + 1 }
+    }
+    var told: string[] = []
+    for line in parcel.lines { told.push(line) }
+    for file in parcel.files {
+        told.push("")
+        told.push(notes.email != "" ? notes.email : "Attached: " + file.name + ".")
+    }
+    text := parcel.title + "\n\n" + join(told, "\n") + (parcel.url != "" ? "\n\nView in Infrawrench: " + parcel.url : "")
+    html := linesHtml(parcel.title, told, parcel.url)
+    for address in emails {
+        problem := sendEmailWith(services, Email { to: address, subject: parcel.title, text, html, traceKey: traceKey + ":" + address, unsubscribe: "" }, parcel.files)
+        if problem != "" { eprintln("[" + traceKey + "] Email: " + problem) }
+        routed.email.attempted = routed.email.attempted + 1
+        if problem == "" { routed.email.succeeded = routed.email.succeeded + 1 }
+    }
+    routed.attempted = routed.slack.attempted + routed.msTeams.attempted + routed.email.attempted
+    routed.succeeded = routed.slack.succeeded + routed.msTeams.succeeded + routed.email.succeeded
+    return Sent { outcome: outcomeOf(routed, NOWHERE, "report"), slackFiles: files }
+}
+
+func recordSent(services: ApiServices, row: Json, outcome: Outcome, manual: bool, gone: bool) {
+    now := currentUnixSec(services)
+    attempt := manual ? 0 : row.num("attempt_count") + 1
+    again := !manual && !gone && outcome.status == "failed" && attempt < MAX_ATTEMPTS
+    landed := outcome.status == "succeeded" || outcome.status == "partial"
+    var next = jsonValue(null)
+    if again {
+        next = jsonValue(isoAt(now + (attempt <= 1 ? 900 : 3600)))
+    } else if !gone {
+        next = jsonValue(isoAt(nextSend(row.text("cadence"), row.num("send_day"), row.num("send_day_of_month"), row.num("hour"), row.text("timezone"), now)))
+    }
+    // Pressing "Send now" does not move the schedule.
+    match sqlExec(
+        services.db,
+        "UPDATE report_notifications SET last_status = $2, last_error = $3, last_attempt_at = $4, updated_at = $4, attempt_count = $5" +
+            (landed ? ", last_sent_at = $4" : "") + (gone ? ", enabled = FALSE" : "") + (manual ? "" : ", next_send_at = CASE WHEN enabled THEN $6 ELSE NULLIF(next_send_at, next_send_at) END") + " WHERE id = $1",
+        manual
+            ? [row.get("id"), jsonValue(outcome.status), outcome.error != "" ? jsonValue(outcome.error) : jsonValue(null), jsonValue(isoAt(now)), jsonValue(0)]
+            : [row.get("id"), jsonValue(outcome.status), outcome.error != "" ? jsonValue(outcome.error) : jsonValue(null), jsonValue(isoAt(now)), jsonValue(again ? attempt : 0), next]
+    ) {
+        ok(_) => {},
+        err(e) => { eprintln("Schedule " + row.text("id") + ": " + e.message) },
+    }
+}
+
+// Send one schedule's parcel and write down how it went.
+export func sendScheduled(services: ApiServices, orgId: string, scheduleId: string, parcel: Parcel, manual: bool) Sent {
+    found := findRow(services.db, "SELECT * FROM report_notifications WHERE id = $1 AND organization_id = $2", [jsonValue(scheduleId), jsonValue(orgId)])
+    row := found.row
+    if !row.present() { return deliverParcel(services, orgId, brokenParcel(found.problem != "" ? found.problem : "Schedule not found", false), [], [], [], "") }
+    sent := deliverParcel(
+        services, orgId, parcel,
+        stringsOf(jsonColumn(row, "slack_channel_ids")), stringsOf(jsonColumn(row, "teams_webhook_ids")), stringsOf(jsonColumn(row, "email_recipients")),
+        "schedule:" + scheduleId + ":" + isoAt(currentUnixSec(services))
+    )
+    // Nowhere to send it to is an answer to the person asking, not an attempt.
+    if !(manual && sent.outcome.routed.attempted == 0) { recordSent(services, row, sent.outcome, manual, parcel.gone) }
+    return sent
+}
+
+// What "Send now" answers when nothing arrived, or "".
+export func sendProblem(sent: Sent) string {
+    if sent.outcome.routed.succeeded > 0 { return "" }
+    if sent.outcome.routed.attempted == 0 { return sent.outcome.error }
+    if sent.outcome.routed.attempted == sent.outcome.routed.email.attempted && !emailConfigured() {
+        return "This schedule only has email recipients and this deployment has no mail provider configured (MAILGUN_API_KEY, MAILGUN_DOMAIN, EMAIL_FROM)."
+    }
+    return "The report could not be delivered to any of its " + sent.outcome.routed.attempted + " destination(s). Check the Slack, Teams and email settings."
+}
+
+export func sentWire(sent: Sent) Json {
+    routed := sent.outcome.routed
+    return Json {
+        attempted: routed.attempted,
+        succeeded: routed.succeeded,
+        slack: Json { attempted: routed.slack.attempted, succeeded: routed.slack.succeeded },
+        teams: Json { attempted: routed.msTeams.attempted, succeeded: routed.msTeams.succeeded },
+        email: Json { attempted: routed.email.attempted, succeeded: routed.email.succeeded }
+    }
+}
+
+export func sendDueParcels(services: ApiServices, pack: async (row: Json) => Parcel) void {
+    now := currentUnixSec(services)
+    // Taking a row moves it ahead, so no other server sends it too. If this one
+    // dies, it comes due again when that time is up.
+    match sqlQuery(
+        services.db,
+        "UPDATE report_notifications SET next_send_at = $2, updated_at = $1 WHERE id IN (SELECT id FROM report_notifications WHERE enabled = TRUE AND next_send_at <= $1 ORDER BY next_send_at, id LIMIT " + PER_TICK + ") AND next_send_at <= $1 RETURNING *",
+        [jsonValue(isoAt(now)), jsonValue(isoAt(now + LEASE_SEC))]
+    ) {
+        err(e) => { eprintln("Schedules: " + e.message) },
+        ok(rows) => {
+            for row in rows { _sent := sendScheduled(services, row.text("organization_id"), row.text("id"), pack(row), false) }
+        },
+    }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { dict } from "std/collections"
+    import { contains } from "std/str"
+    import { utf8 } from "std/bytes"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    // Monday 5 January 2026, 08:00 UTC
+    const MONDAY = 1767600000
+
+    [test]
+    func schedules_keep_to_the_day_and_hour_people_chose() {
+        at := (cadence: string, day: number, date: number, hour: number, zone: string) => isoAt(nextSend(cadence, day, date, hour, zone, MONDAY))
+        assertEq(at("daily", 1, 1, 9, "UTC"), "2026-01-05T09:00:00.000Z")
+        assertEq(at("daily", 1, 1, 8, "UTC"), "2026-01-06T08:00:00.000Z")
+        assertEq(at("weekly", 3, 1, 9, "America/New_York"), "2026-01-07T14:00:00.000Z")
+        assertEq(at("monthly", 1, 31, 0, "UTC"), "2026-01-31T00:00:00.000Z")
+        assertEq(at("quarterly", 1, 1, 0, "UTC"), "2026-04-01T00:00:00.000Z")
+        // February has no 31st, and the clocks change in March.
+        assertEq(isoAt(nextSend("monthly", 1, 31, 9, "UTC", 1769940000)), "2026-02-28T09:00:00.000Z")
+        assertEq(isoAt(nextSend("daily", 1, 1, 9, "Europe/London", 1774774800)), "2026-03-30T08:00:00.000Z")
+        // The clocks skip 01:00 that night, so it goes out an hour later.
+        assertEq(isoAt(nextSend("daily", 1, 1, 1, "Europe/London", 1774699200)), "2026-03-29T01:00:00.000Z")
+    }
+
+    [test]
+    func a_schedule_sends_files_retries_and_stops_when_its_report_is_gone() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        clock := dict<number>()
+        clock.put("now", MONDAY)
+        up := dict<bool>()
+        var asked: string[] = []
+        services := ApiServices {
+            db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "https://app.test",
+            hostServices: HostServices { http: HttpHostServices {
+                request: (req: Json) => {
+                    if !up.getOr("up", false) { return Json { status: 0, body: "" } }
+                    url := req.text("url")
+                    asked.push(url)
+                    if contains(url, "chat.postMessage") { return Json { status: 200, body: "{\"ok\":true,\"channel\":\"C1\",\"ts\":\"1.2\"}" } }
+                    if contains(url, "getUploadURL") { return Json { status: 200, body: "{\"ok\":true,\"upload_url\":\"https://files.test/up\",\"file_id\":\"F\"}" } }
+                    return Json { status: 200, body: "{\"ok\":true}" }
+                }
+            } },
+            nowSec: () => clock.getOr("now", 0)
+        }
+        token := match encrypt("xoxb", key, buildAad("slack", "o", "botToken")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO slack_installations (id, organization_id, team_id, team_name, bot_user_id, scopes, encrypted_bot_token, bot_token_iv) VALUES ('i', 'o', 'T', 'Team', 'B', '', '" + token.ciphertext + "', '" + token.iv + "')",
+            "INSERT INTO slack_channels (id, organization_id, installation_id, channel_id, channel_name) VALUES ('c', 'o', 'i', 'C1', 'ops')",
+            "INSERT INTO report_notifications (id, organization_id, cost_report_id, cadence, hour, slack_channel_ids, next_send_at) VALUES ('n', 'o', 'r', 'daily', 8, '[\"c\"]', '2026-01-05T08:00:00.000Z')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        good := (_row: Json) => Parcel {
+            noun: "cost report", title: "Costs", lines: ["Total: $5"], url: "", gone: false, problem: "",
+            files: [Enclosure { name: "costs.pdf", contentType: "application/pdf", content: utf8("%PDF") }]
+        }
+        state := () => findRow(db, "SELECT last_status, attempt_count, next_send_at, enabled FROM report_notifications", []).row
+
+        sendDueParcels(services, good)
+        assertEq(state().text("last_status"), "failed")
+        assertEq(isoAt(floor(isoMillis(state().text("next_send_at")) / 1000)), "2026-01-05T08:15:00.000Z")
+        up.put("up", true)
+        clock.put("now", MONDAY + 900)
+        sendDueParcels(services, good)
+        assertEq(state().text("last_status"), "succeeded")
+        assertEq(state().num("attempt_count"), 0)
+        assertEq(isoAt(floor(isoMillis(state().text("next_send_at")) / 1000)), "2026-01-06T08:00:00.000Z")
+        assertEq(asked.length, 4)
+        sendDueParcels(services, good)
+        assertEq(asked.length, 4)
+        clock.put("now", MONDAY + 86400)
+        sendDueParcels(services, (_row: Json) => brokenParcel("The report this schedule delivers was deleted.", true))
+        assert(!state().flag("enabled"))
+        assertEq(len(state().text("next_send_at")), 0)
+    }
+}

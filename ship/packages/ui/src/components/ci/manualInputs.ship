@@ -1,0 +1,133 @@
+import { readJson } from "std/json"
+import { join, trim, contains, utf8Length } from "std/str"
+import { includes } from "std/collections"
+import { finite, parseNumber } from "std/math"
+import { strings, invalid } from "../records"
+
+func problem(input: Json, value: string, changed: bool) string {
+    kind := input.text("type")
+    if !changed || (value == "" && (kind != "string" || input.flag("required"))) {
+        return input.flag("required") && !input.get("default").exists() ? "Required" : ""
+    }
+    if utf8Length(value) > 16384 { return "At most 16 KiB" }
+    if contains(value,"\0") { return "Contains a NUL character" }
+    if kind == "number" && !finite(parseNumber(value)) { return "A number" }
+    if kind == "boolean" && value != "true" && value != "false" { return "True or false" }
+    if kind == "choice" {
+        options := strings(input.rows("options"))
+        if !includes(options,value) { return "One of " + join(options,", ") }
+    }
+    return ""
+}
+
+// Only a declared input that differs from its default is submitted.
+export func prepareRun(repository: string, definition: string, refName: string, raw: string) string {
+    repo := readJson(repository)
+    pipeline := readJson(definition)
+    values := readJson(raw)
+    if pipeline.get("inputs").kind() != "array" { return invalid("Could not read the CI response.") }
+    var inputs = Json {}
+    var issues = Json {}
+    for input in pipeline.rows("inputs") {
+        name := input.text("name")
+        boolean := input.text("type") == "boolean"
+        initial := input.get("default").present() ? input.text("default") : boolean ? "false" : ""
+        value := values.get(name).exists() ? values.text(name) : initial
+        issue := problem(input,value,value != initial)
+        if issue != "" {
+            issues = issues.set(name,issue)
+        } else if value != initial {
+            inputs = boolean ? inputs.set(name,value == "true") : inputs.set(name,value)
+        }
+    }
+    branch := trim(refName)
+    if issues.keys().length > 0 || branch == "" { return Json { issues, body: null }.encode() }
+    body := Json {
+        installationId: repo.get("installationId"), repoFullName: repo.text("repoFullName"),
+        pipelineFile: pipeline.text("file"), branch, inputs
+    }
+    return Json { issues, body }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func manual_ci_run_sends_only_changed_inputs_and_rejects_missing_or_invalid_values() {
+        pipeline := Json {
+            file: ".infrawrench/ci/deploy.yml",
+            name: "Deploy",
+            inputs: [
+                Json {
+                    name: "environment",
+                    "type": "choice",
+                    required: true,
+                    options: ["testing", "production"],
+                    description: "Deployment target"
+                },
+                Json {
+                    name: "dryRun",
+                    "type": "boolean",
+                    required: false,
+                    "default": "true"
+                },
+                Json {
+                    name: "replicas",
+                    "type": "number",
+                    required: false,
+                    "default": "2"
+                },
+                Json {
+                    name: "tag",
+                    "type": "string",
+                    required: false
+                }
+            ]
+        }
+        repo := Json {
+            installationId: 17,
+            repoFullName: "example/checkout",
+            defaultBranch: "main",
+            sha: "4502ac94502ac94502ac94502ac94502ac9b8ed6",
+            pipelines: [pipeline],
+            refreshedAt: "2026-12-15T10:00:00Z"
+        }
+        repoRaw := repo.encode()
+        pipeRaw := pipeline.encode()
+
+        validRun := readJson(prepareRun(
+            repoRaw,
+            pipeRaw,
+            "  release ",
+            Json { environment: "testing", dryRun: "false", replicas: "2" }.encode()
+        ))
+        body := validRun.get("body")
+        assertEq(body.text("branch"), "release")
+        assertEq(body.text("repoFullName"), "example/checkout")
+        assertEq(body.num("installationId"), 17)
+        assertEq(body.text("pipelineFile"), ".infrawrench/ci/deploy.yml")
+        inputs := body.get("inputs")
+        assertEq(inputs.keys().length, 2)
+        assertEq(inputs.text("environment"), "testing")
+        assertEq(inputs.get("dryRun").kind(), "boolean")
+        assertEq(inputs.flag("dryRun"), false)
+
+        missing := readJson(prepareRun(repoRaw, pipeRaw, "  release ", Json {}.encode()))
+        assertEq(missing.get("issues").text("environment"), "Required")
+
+        outside := readJson(prepareRun(repoRaw, pipeRaw, "  release ", Json { environment: "outside" }.encode()))
+        assert(!outside.get("body").present())
+
+        blankBranch := readJson(prepareRun(repoRaw, pipeRaw, "   ", Json { environment: "testing" }.encode()))
+        assert(!blankBranch.get("body").present())
+
+        badNumber := readJson(prepareRun(
+            repoRaw,
+            pipeRaw,
+            "  release ",
+            Json { environment: "production", replicas: "abc" }.encode()
+        ))
+        assertEq(badNumber.get("issues").text("replicas"), "A number")
+    }
+}

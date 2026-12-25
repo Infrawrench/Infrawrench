@@ -1,0 +1,1462 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, replace, toUpper, startsWith, substring
+} from "std/str"
+import { min, max, round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, includes, sorted, reversed, compareText } from "std/collections"
+import { testPattern } from "std/regex"
+import {
+    externalIdOf,
+    pathEncode,
+    reportUnreadListPart
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    makeBetterStackCtx,
+    bsFetch,
+    bsPaged,
+    tokenWorksBeyond
+} from "./api"
+import { fetchBetterStackCost } from "./cost"
+import {
+    invitationPrefix,
+    mapAlert,
+    mapDashboard,
+    mapGroup,
+    mapHeartbeat,
+    mapIncident,
+    mapMember,
+    mapMonitor,
+    mapOnCall,
+    mapPageResource,
+    mapPolicy,
+    mapReport,
+    mapSection,
+    mapSimple,
+    mapSource,
+    mapStatusPage,
+    parseMemberExternalId,
+    resourceIdFor
+} from "./mappers"
+import { verifyBetterStackCredentials } from "./preflight"
+import {
+    defaultMetricsWindowMs,
+    eventsKey,
+    sqlConnectedKey,
+    renderBetterStackDetail,
+    renderBetterStackSidebar
+} from "./render"
+import {
+    eventsSql,
+    logLine,
+    logsSql,
+    runSql,
+    sqlHost,
+    tablePrefix
+} from "./sql"
+
+func sqlSecretField() string { return "sqlConnection" }
+func incidentDays() number { return 30 }
+
+func opt(id: string, label: string) Json {
+    return Json { id, label: label != "" ? label : id }
+}
+
+func trimmed(fields: Json, key: string) string {
+    return trim(fields.text(key))
+}
+
+func parseOptNum(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return jsonValue(null) }
+    n := parseNumber(t)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+func parseBool(raw: string) bool {
+    return raw == "true" || raw == "yes" || raw == "1"
+}
+
+func pickList(raw: string) string[] {
+    t := trim(raw)
+    if t == "" { return [] }
+    parsed := readJson(t)
+    if parsed.kind() == "array" {
+        var out: string[] = []
+        for item in parsed.list() {
+            s := item.asText()
+            if s != "" { out.push(s) }
+        }
+        return out
+    }
+    var out: string[] = []
+    for part in split(t, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+func needsTeamName(status: number, errMsg: string) bool {
+    return status == 422 && testPattern("multiple teams|team_name", "i", errMsg)
+}
+
+func collectionSpec(typeId: string) Json {
+    if typeId == "monitor" { return Json { ok: true, host: "uptime", path: "/api/v2/monitors", perPage: 0 } }
+    if typeId == "monitor-group" { return Json { ok: true, host: "uptime", path: "/api/v2/monitor-groups", perPage: 0 } }
+    if typeId == "heartbeat" { return Json { ok: true, host: "uptime", path: "/api/v2/heartbeats", perPage: 0 } }
+    if typeId == "heartbeat-group" { return Json { ok: true, host: "uptime", path: "/api/v2/heartbeat-groups", perPage: 0 } }
+    if typeId == "status-page" { return Json { ok: true, host: "uptime", path: "/api/v2/status-pages", perPage: 0 } }
+    if typeId == "on-call-calendar" { return Json { ok: true, host: "uptime", path: "/api/v2/on-calls", perPage: 0 } }
+    if typeId == "incident" { return Json { ok: true, host: "uptime", path: "/api/v3/incidents", perPage: 50 } }
+    if typeId == "escalation-policy" { return Json { ok: true, host: "uptime", path: "/api/v3/policies", perPage: 0 } }
+    if typeId == "source" { return Json { ok: true, host: "telemetry", path: "/api/v2/sources", perPage: 0 } }
+    if typeId == "source-group" { return Json { ok: true, host: "telemetry", path: "/api/v1/source-groups", perPage: 0 } }
+    if typeId == "dashboard" { return Json { ok: true, host: "telemetry", path: "/api/v2/dashboards", perPage: 0 } }
+    if typeId == "telemetry-alert" { return Json { ok: true, host: "telemetry", path: "/api/v2/alerts", perPage: 0 } }
+    if typeId == "team-member" { return Json { ok: true, host: "main", path: "/api/v2/team-members", perPage: 0 } }
+    return Json { ok: false, host: "", path: "", perPage: 0 }
+}
+
+func statusPageChildSub(typeId: string) string {
+    if typeId == "status-page-section" { return "sections" }
+    if typeId == "status-page-resource" { return "resources" }
+    if typeId == "status-report" { return "status-reports" }
+    return ""
+}
+
+export func sourcePlatforms() string[] {
+    return [
+        "apache2",
+        "aws",
+        "aws_cloudwatch",
+        "aws_ecs",
+        "aws_elb",
+        "aws_fargate",
+        "azure",
+        "azure_logs",
+        "cloudflare_logpush",
+        "cloudflare_prometheus_exporter",
+        "cloudflare_worker",
+        "datadog_agent",
+        "digitalocean",
+        "docker",
+        "dokku",
+        "dotnet",
+        "elasticsearch",
+        "erlang",
+        "fastly",
+        "filebeat",
+        "flights",
+        "fluentbit",
+        "fluentd",
+        "fly_io",
+        "go",
+        "gcp",
+        "google_cloud_pubsub",
+        "haproxy",
+        "heroku",
+        "http",
+        "java",
+        "javascript",
+        "kubernetes",
+        "logstash",
+        "minio",
+        "mongodb",
+        "mysql",
+        "nginx",
+        "open_telemetry",
+        "php",
+        "postgresql",
+        "prometheus",
+        "prometheus_scrape",
+        "python",
+        "rabbitmq",
+        "redis",
+        "render",
+        "rsyslog",
+        "ruby",
+        "traefik",
+        "ubuntu",
+        "vector",
+        "vercel_integration",
+        "winlogbeat"
+    ]
+}
+
+export func createBetterStackClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    token := trim(credentials.text("apiToken"))
+    if token == "" {
+        return null
+    }
+    telemetryToken := trim(credentials.text("telemetryToken"))
+    caCert := credentials.text("caCert")
+    ctx := makeBetterStackCtx(token, telemetryToken, caCert)
+    http := httpOf(services)
+    secrets := secretsOf(services)
+
+    pickerPaging := Json { maxPages: 50, partial: true }
+
+    refusedForThisProductOnly := (host: string, status: number) => {
+        if status == 403 { return true }
+        if status != 401 { return false }
+        if host == "telemetry" && telemetryToken != "" { return false }
+        return tokenWorksBeyond(ctx, http, host)
+    }
+
+    fetchCollection := (typeId: string, query: Json, paging: Json) => {
+        spec := collectionSpec(typeId)
+        if !spec.flag("ok") {
+            return Json { ok: false, status: 0, error: "Better Stack plugin: unknown resource type \"" + typeId + "\"", data: [], included: [] }
+        }
+        var pOpts = paging.kind() == "object" ? paging : Json {}
+        if spec.num("perPage") > 0 && pOpts.num("perPage") == 0 {
+            pOpts = pOpts.set("perPage", jsonValue(spec.num("perPage")))
+        }
+        return bsPaged(ctx, http, spec.text("host"), spec.text("path"), query, pOpts)
+    }
+
+    listTeams := () => {
+        var names: string[] = []
+        for tId in ["monitor", "heartbeat", "on-call-calendar", "source"] {
+            res := fetchCollection(tId, Json {}, pickerPaging)
+            if !res.flag("ok") { continue }
+            for x in res.rows("data") {
+                t := x.get("attributes").text("team_name")
+                if t != "" && !includes(names, t) {
+                    names.push(t)
+                }
+            }
+        }
+        return sorted(names, compareText)
+    }
+
+    fetchPageChildren := (typeId: string, accountId: string, pageId: string) => {
+        sub := statusPageChildSub(typeId)
+        res := bsPaged(ctx, http, "uptime", "/api/v2/status-pages/" + pathEncode(pageId) + "/" + sub, Json {}, Json {})
+        if !res.flag("ok") {
+            if res.num("status") == 404 {
+                return Json { ok: true, items: [] }
+            }
+            return Json { ok: false, status: res.num("status"), error: res.text("error"), items: [] }
+        }
+        var out: Json[] = []
+        for x in res.rows("data") {
+            if typeId == "status-page-section" {
+                out.push(mapSection(accountId, pageId, x))
+            } else if typeId == "status-page-resource" {
+                out.push(mapPageResource(accountId, pageId, x))
+            } else {
+                out.push(mapReport(accountId, pageId, x))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    fetchInvitation := (accountId: string, externalId: string) => {
+        parsed := parseMemberExternalId(externalId)
+        team := parsed.flag("hasTeam") ? parsed.text("team") : ""
+        q := parsed.flag("hasTeam") ? Json { team_name: team } : Json {}
+        res := fetchCollection("team-member", q, Json {})
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: res.text("error") }
+        }
+        for x in res.rows("data") {
+            mapped := mapMember(accountId, x, team)
+            if mapped.text("externalId") == externalId {
+                return Json { ok: true, item: mapped }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Better Stack plugin: invitation " + externalId + " not found" }
+    }
+
+    fetchOne := (typeId: string, id: string, query: Json) => {
+        spec := collectionSpec(typeId)
+        if !spec.flag("ok") {
+            return Json { ok: false, status: 0, error: "Better Stack plugin: unknown resource type \"" + typeId + "\"" }
+        }
+        res := bsFetch(ctx, http, spec.text("host"), spec.text("path") + "/" + pathEncode(id), "GET", query, "")
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        item := body.kind() == "object" && body.get("data").kind() == "object" ? body.get("data") : body
+        inc := body.kind() == "object" && body.get("included").kind() == "array" ? body.get("included") : jsonValue([])
+        return Json { ok: true, item, included: inc }
+    }
+
+    mapOne := (typeId: string, accountId: string, item: Json, included: Json[]) => {
+        if typeId == "monitor" { return mapMonitor(accountId, item) }
+        if typeId == "monitor-group" || typeId == "heartbeat-group" { return mapGroup(accountId, typeId, item) }
+        if typeId == "heartbeat" { return mapHeartbeat(accountId, item) }
+        if typeId == "status-page" { return mapStatusPage(accountId, item) }
+        if typeId == "on-call-calendar" { return mapOnCall(accountId, item, included) }
+        if typeId == "incident" { return mapIncident(accountId, item) }
+        if typeId == "escalation-policy" { return mapPolicy(accountId, item) }
+        if typeId == "source" { return mapSource(accountId, item) }
+        if typeId == "source-group" { return mapSimple(accountId, typeId, item) }
+        if typeId == "dashboard" { return mapDashboard(accountId, item) }
+        if typeId == "telemetry-alert" { return mapAlert(accountId, item) }
+        if typeId == "team-member" { return mapMember(accountId, item, "") }
+        return jsonValue(null)
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if statusPageChildSub(typeId) != "" {
+            parts := split(id, "/")
+            pageId := parts.length > 0 ? parts[0] : ""
+            if pageId != "" {
+                cRes := fetchPageChildren(typeId, accountId, pageId)
+                if !cRes.flag("ok") { return cRes }
+                for r in cRes.rows("items") {
+                    if r.text("externalId") == id {
+                        return Json { ok: true, item: r }
+                    }
+                }
+            }
+            return Json { ok: false, status: 404, error: "Better Stack plugin: resource " + typeId + "/" + id + " not found" }
+        }
+        if typeId == "team-member" {
+            parsed := parseMemberExternalId(id)
+            uId := parsed.text("userId")
+            if startsWith(uId, invitationPrefix()) {
+                return fetchInvitation(accountId, id)
+            }
+            if parsed.flag("hasTeam") {
+                team := parsed.text("team")
+                oneRes := fetchOne(typeId, uId, Json { team_name: team })
+                if !oneRes.flag("ok") { return oneRes }
+                return Json { ok: true, item: mapMember(accountId, oneRes.get("item"), team) }
+            }
+        }
+        oneRes := fetchOne(typeId, id, Json {})
+        if !oneRes.flag("ok") { return oneRes }
+        mapped := mapOne(typeId, accountId, oneRes.get("item"), oneRes.rows("included"))
+        if !mapped.present() {
+            return Json { ok: false, status: 0, error: "Better Stack plugin: unknown resource type \"" + typeId + "\"" }
+        }
+        return Json { ok: true, item: mapped }
+    }
+
+    sqlSecretId := (accountId: string, teamId: string) => {
+        return resourceIdFor(accountId, "source", "__sql__/" + teamId)
+    }
+
+    getSqlConnection := (accountId: string, teamId: string) => {
+        if teamId == "" {
+            return jsonValue(null)
+        }
+        kept := readKept(secrets, sqlSecretId(accountId, teamId), sqlSecretField())
+        if !kept.flag("ok") { return Json { problem: kept.text("error") } }
+        raw := kept.text("value")
+        if raw == "" { return jsonValue(null) }
+        parsed := readJson(raw)
+        if parsed.kind() == "object" && parsed.text("username") != "" && parsed.text("password") != "" {
+            return parsed
+        }
+        return jsonValue(null)
+    }
+
+    getSqlTarget := (resourceId: string, accountId: string) => {
+        srcRes := getResourceInternal("source", resourceId, accountId)
+        if !srcRes.flag("ok") { return srcRes }
+        source := srcRes.get("item")
+        f := source.get("fields")
+        teamId := f.text("teamId")
+        tbl := f.text("tableName")
+        conn := getSqlConnection(accountId, teamId)
+        if conn.text("problem") != "" { return Json { ok: false, error: conn.text("problem") } }
+        if conn.kind() != "object" {
+            return Json { ok: true, source, hasConn: false, conn: null, host: "", prefix: "" }
+        }
+        hRes := sqlHost(f.text("dataRegion"), conn.text("host"))
+        if !hRes.flag("ok") { return hRes }
+        return Json {
+            ok: true,
+            source,
+            hasConn: true,
+            conn,
+            host: hRes.text("host"),
+            prefix: tablePrefix(teamId, tbl)
+        }
+    }
+
+    enrichInternal := (resource: Json) => {
+        extId := resource.text("externalId")
+        rtId := resource.text("resourceTypeId")
+        nowMs := now()
+        fromDate := substring(isoFromMillis(nowMs - 30 * 86400000), 0, 10)
+        toDate := substring(isoFromMillis(nowMs), 0, 10)
+
+        if rtId == "monitor" || rtId == "heartbeat" {
+            var path = "/api/v2/heartbeats/" + pathEncode(extId) + "/availability"
+            if rtId == "monitor" {
+                path = "/api/v2/monitors/" + pathEncode(extId) + "/sla"
+            }
+            res := bsFetch(ctx, http, "uptime", path, "GET", Json { "from": fromDate, to: toDate }, "")
+            if !res.flag("ok") { return res }
+            avail := res.get("body").get("data").get("attributes").get("availability")
+            if avail.kind() == "number" {
+                nextFields := resource.get("fields").set("availability", avail)
+                return Json { ok: true, item: resource.set("fields", nextFields) }
+            }
+            return Json { ok: true, item: resource }
+        }
+
+        if rtId == "on-call-calendar" {
+            startsIso := isoFromMillis(nowMs)
+            endsIso := isoFromMillis(nowMs + 14 * 86400000)
+            res := bsFetch(
+                ctx,
+                http,
+                "uptime",
+                "/api/v2/on-calls/" + pathEncode(extId) + "/events",
+                "GET",
+                Json { starts_at: startsIso, ends_at: endsIso },
+                ""
+            )
+            if !res.flag("ok") { return res }
+            eventsVal := res.get("body").get("events")
+            encoded := eventsVal.kind() == "array" ? eventsVal.encode() : "[]"
+            nextOuts := resource.get("resolvedOutputs").set(eventsKey(), jsonValue(encoded))
+            return Json { ok: true, item: resource.set("resolvedOutputs", nextOuts) }
+        }
+
+        if rtId == "source" {
+            conn := getSqlConnection(resource.text("accountId"), resource.get("fields").text("teamId"))
+            nextOuts := resource.get("resolvedOutputs").set(sqlConnectedKey(), jsonValue(conn.text("username") != "" ? "true" : "false"))
+            return Json { ok: true, item: resource.set("resolvedOutputs", nextOuts) }
+        }
+
+        return Json { ok: true, item: resource }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        isChild := statusPageChildSub(typeId) != ""
+        spec := collectionSpec(typeId)
+        host := isChild ? "uptime" : (spec.flag("ok") ? spec.text("host") : "uptime")
+
+        handleScopedErr := (status: number, errMsg: string) => {
+            if !refusedForThisProductOnly(host, status) {
+                return ClientReply.Err(errMsg, status)
+            }
+            if !reportUnreadListPart(Json { idPrefixes: [""] }) {
+                return ClientReply.Err(errMsg, status)
+            }
+            return ClientReply.Ok(jsonValue([]))
+        }
+
+        if isChild {
+            pagesRes := fetchCollection("status-page", Json {}, Json {})
+            if !pagesRes.flag("ok") {
+                return handleScopedErr(pagesRes.num("status"), pagesRes.text("error"))
+            }
+            var all: Json[] = []
+            for p in pagesRes.rows("data") {
+                cRes := fetchPageChildren(typeId, accountId, p.text("id"))
+                if !cRes.flag("ok") {
+                    return handleScopedErr(cRes.num("status"), cRes.text("error"))
+                }
+                for item in cRes.rows("items") { all.push(item) }
+            }
+            return ClientReply.Ok(jsonValue(all))
+        }
+
+        if !spec.flag("ok") {
+            return ClientReply.Err("Better Stack plugin: unknown resource type \"" + typeId + "\"", 0)
+        }
+
+        if typeId == "team-member" {
+            mRes := fetchCollection("team-member", Json {}, Json {})
+            if mRes.flag("ok") {
+                var out: Json[] = []
+                for x in mRes.rows("data") { out.push(mapMember(accountId, x, "")) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if needsTeamName(mRes.num("status"), mRes.text("error")) {
+                teams := listTeams()
+                if teams.length == 0 || !reportUnreadListPart(Json { idPrefixes: [""] }) {
+                    return handleScopedErr(mRes.num("status"), mRes.text("error"))
+                }
+                var allMembers: Json[] = []
+                for team in teams {
+                    tRes := fetchCollection("team-member", Json { team_name: team }, Json {})
+                    if !tRes.flag("ok") {
+                        st := tRes.num("status")
+                        if st == 403 || st == 404 || st == 422 { continue }
+                        return handleScopedErr(st, tRes.text("error"))
+                    }
+                    for x in tRes.rows("data") {
+                        allMembers.push(mapMember(accountId, x, team))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(allMembers))
+            }
+            return handleScopedErr(mRes.num("status"), mRes.text("error"))
+        }
+
+        var query = Json {}
+        if typeId == "incident" {
+            nowMs := now()
+            fromStr := substring(isoFromMillis(nowMs - incidentDays() * 86400000), 0, 10)
+            toStr := substring(isoFromMillis(nowMs), 0, 10)
+            query = Json { "from": fromStr, to: toStr }
+        }
+
+        res := fetchCollection(typeId, query, Json {})
+        if !res.flag("ok") {
+            return handleScopedErr(res.num("status"), res.text("error"))
+        }
+        included := res.rows("included")
+        var out: Json[] = []
+        for item in res.rows("data") {
+            mapped := mapOne(typeId, accountId, item, included)
+            if mapped.present() { out.push(mapped) }
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "source" && outputKey == "sourceToken" {
+            oneRes := fetchOne("source", externalIdOf(resourceId), Json {})
+            if !oneRes.flag("ok") { return ClientReply.Err(oneRes.text("error"), oneRes.num("status")) }
+            tok := oneRes.get("item").get("attributes").text("token")
+            if tok != "" { return ClientReply.Ok(jsonValue(tok)) }
+            return ClientReply.Err("Better Stack did not return this source's token.", 0)
+        }
+
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("item")
+        outs := r.get("resolvedOutputs")
+        if outs.get(outputKey).present() {
+            return ClientReply.Ok(jsonValue(outs.text(outputKey)))
+        }
+        f := r.get("fields")
+        if f.get(outputKey).present() {
+            return ClientReply.Ok(jsonValue(f.text(outputKey)))
+        }
+        return ClientReply.Err("Better Stack plugin: cannot resolve output \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        res := enrichInternal(resource)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeQuery", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        accountId := args.length > 1 ? args[1].asText() : ""
+        sql := args.length > 2 ? args[2].asText() : ""
+        tRes := getSqlTarget(resourceId, accountId)
+        if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+        if !tRes.flag("hasConn") {
+            return ClientReply.Err("Connect SQL access on this source first (the Connect SQL access button on its page).", 0)
+        }
+        started := now()
+        qRes := runSql(ctx, http, tRes.text("host"), tRes.get("conn"), sql)
+        if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), qRes.num("status")) }
+        return ClientReply.Ok(Json {
+            rows: qRes.get("rows"),
+            durationMs: now() - started
+        })
+    })
+
+    capabilities.put("introspectResource", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        accountId := args.length > 1 ? args[1].asText() : ""
+        tRes := getSqlTarget(resourceId, accountId)
+        if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+        prefix := tRes.text("prefix")
+        if prefix == "" { return ClientReply.Ok(jsonValue([])) }
+        return ClientReply.Ok(jsonValue([
+            Json {
+                name: "remote(" + prefix + "_logs)",
+                columns: [
+                    Json { name: "dt", "type": "DateTime" },
+                    Json { name: "raw", "type": "String" }
+                ]
+            },
+            Json {
+                name: "remote(" + prefix + "_metrics)",
+                columns: [
+                    Json { name: "dt", "type": "DateTime" }
+                ]
+            }
+        ]))
+    })
+
+    getLogsFn := (typeId: string, resourceId: string, accountId: string, params: Json) => {
+        if typeId != "source" {
+            return ClientReply.Ok(Json { text: "", containers: [], activeContainer: "" })
+        }
+        tRes := getSqlTarget(resourceId, accountId)
+        if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+        if !tRes.flag("hasConn") {
+            return ClientReply.Ok(Json {
+                text: "SQL access is not connected for this source's team. Use Connect SQL access on the source to read its logs here.\n",
+                containers: [],
+                activeContainer: ""
+            })
+        }
+        tailNum := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+        limit := min(max(tailNum, 1), 2000)
+        qRes := runSql(ctx, http, tRes.text("host"), tRes.get("conn"), logsSql(tRes.text("prefix"), limit))
+        if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), qRes.num("status")) }
+        revRows := reversed(qRes.rows("rows"))
+        var lines: string[] = []
+        for row in revRows { lines.push(logLine(row)) }
+        var outText = "No logs yet.\n"
+        if lines.length > 0 {
+            var buf = ""
+            for line in lines { buf = buf + line + "\n" }
+            outText = buf
+        }
+        return ClientReply.Ok(Json { text: outText, containers: [], activeContainer: "" })
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+
+        extId := externalIdOf(resourceId)
+        endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+        startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - defaultMetricsWindowMs()
+
+        if typeId == "monitor" {
+            res := bsFetch(ctx, http, "uptime", "/api/v2/monitors/" + pathEncode(extId) + "/response-times", "GET", Json {}, "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            regions := res.get("body").get("data").get("attributes").rows("regions")
+            var out: Json[] = []
+            for r in regions {
+                var points: Json[] = []
+                for p in r.rows("response_times") {
+                    tMs := isoMillis(p.text("at"))
+                    rtVal := p.get("response_time")
+                    if finite(tMs) && rtVal.kind() == "number" && finite(rtVal.asNum()) && tMs >= startMs && tMs <= endMs {
+                        points.push(Json { timestamp: tMs, value: rtVal.asNum() * 1000 })
+                    }
+                }
+                if points.length > 0 {
+                    out.push(Json {
+                        label: "Response time (" + toUpper(r.text("region")) + ")",
+                        unit: "ms",
+                        points
+                    })
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+
+        if typeId == "source" {
+            tRes := getSqlTarget(resourceId, accountId)
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            if !tRes.flag("hasConn") { return ClientReply.Ok(jsonValue([])) }
+            bucket := max(60, round((endMs - startMs) / 1000 / 120 / 60) * 60)
+            qRes := runSql(
+                ctx,
+                http,
+                tRes.text("host"),
+                tRes.get("conn"),
+                eventsSql(tRes.text("prefix"), isoFromMillis(startMs), isoFromMillis(endMs), bucket)
+            )
+            if !qRes.flag("ok") { return ClientReply.Err(qRes.text("error"), qRes.num("status")) }
+            var points: Json[] = []
+            for row in qRes.rows("rows") {
+                tMs := isoMillis(replace(row.text("time"), " ", "T") + "Z")
+                evVal := row.get("events")
+                var evNum = 0
+                var hasNum = false
+                if evVal.kind() == "number" {
+                    evNum = evVal.asNum()
+                    hasNum = finite(evNum)
+                } else if evVal.kind() == "string" {
+                    parsed := parseNumber(evVal.asText())
+                    if finite(parsed) {
+                        evNum = parsed
+                        hasNum = true
+                    }
+                }
+                if finite(tMs) && hasNum {
+                    points.push(Json { timestamp: tMs, value: evNum })
+                }
+            }
+            if points.length == 0 { return ClientReply.Ok(jsonValue([])) }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Events", unit: "events", points }
+            ]))
+        }
+
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+
+        baseRes := getResourceInternal(typeId, resourceId, accountId)
+        if !baseRes.flag("ok") { return ClientReply.Err(baseRes.text("error"), baseRes.num("status")) }
+        enrRes := enrichInternal(baseRes.get("item"))
+        r := enrRes.flag("ok") ? enrRes.get("item") : baseRes.get("item")
+        f := r.get("fields")
+
+        if typeId == "monitor" || typeId == "heartbeat" {
+            status := f.text("status")
+            variant := status == "up" ? "status-healthy" : (status == "down" ? "status-error" : "default")
+            availVal := f.get("availability")
+            availText := availVal.kind() == "number" ? "" + availVal.asNum() + "%" : "—"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: status != "" ? status : "—", variant },
+                Json { label: "Availability (30d)", value: availText }
+            ]))
+        }
+        if typeId == "status-page" {
+            st := f.text("aggregateState")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "State", value: st != "" ? st : "—" }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        rangeVal := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        res := fetchBetterStackCost(ctx, http, rangeVal)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    verifyCredentialsFn := () => {
+        return ClientReply.Ok(verifyBetterStackCredentials(ctx, http))
+    }
+
+    teamField := () => {
+        var out: Json[] = []
+        teams := listTeams()
+        if teams.length <= 1 { return out }
+        var opts: Json[] = [opt("", "The token's team")]
+        for t in teams { opts.push(opt(t, t)) }
+        out.push(Json {
+            key: "team",
+            label: "Team",
+            kind: "select",
+            required: false,
+            defaultValue: "",
+            options: opts,
+            description: "Needed with a global API token: the team that owns the new resource."
+        })
+        return out
+    }
+
+    optionsOf := (tId: string, attrKey: string, fallbackAttr: string) => {
+        var opts: Json[] = []
+        res := fetchCollection(tId, Json {}, pickerPaging)
+        if !res.flag("ok") { return opts }
+        for x in res.rows("data") {
+            xId := x.text("id")
+            a := x.get("attributes")
+            var lbl = a.text(attrKey)
+            if lbl == "" && fallbackAttr != "" { lbl = a.text(fallbackAttr) }
+            if lbl == "" { lbl = xId }
+            opts.push(opt(xId, lbl))
+        }
+        return opts
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() != "null" ? parentResourceIdJson.asText() : ""
+
+        if typeId == "monitor" {
+            var fields: Json[] = []
+            for tf in teamField() { fields.push(tf) }
+            var policyOpts: Json[] = [opt("", "Team defaults")]
+            for o in optionsOf("escalation-policy", "name", "") { policyOpts.push(o) }
+            var grpOpts: Json[] = [opt("", "None")]
+            for o in optionsOf("monitor-group", "name", "") { grpOpts.push(o) }
+
+            fields.push(Json {
+                key: "monitorType",
+                label: "Check",
+                kind: "select",
+                required: true,
+                defaultValue: "status",
+                options: [
+                    opt("status", "HTTP: page returns 2xx"),
+                    opt("keyword", "HTTP: page contains a keyword"),
+                    opt("keyword_absence", "HTTP: page does not contain a keyword"),
+                    opt("expected_status_code", "HTTP: page returns an expected status code"),
+                    opt("ping", "Ping"),
+                    opt("tcp", "TCP port"),
+                    opt("udp", "UDP port"),
+                    opt("dns", "DNS"),
+                    opt("smtp", "SMTP"),
+                    opt("pop", "POP3"),
+                    opt("imap", "IMAP")
+                ]
+            })
+            fields.push(Json { key: "url", label: "URL or host", kind: "text", required: true, placeholder: "https://example.com" })
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: false, description: "How Better Stack refers to it when it calls you." })
+            fields.push(Json {
+                key: "requiredKeyword",
+                label: "Keyword",
+                kind: "text",
+                required: false,
+                showWhen: Json { fieldKey: "monitorType", fieldValues: ["keyword", "keyword_absence", "udp"] }
+            })
+            fields.push(Json {
+                key: "expectedStatusCodes",
+                label: "Expected status codes",
+                kind: "text",
+                required: false,
+                placeholder: "200, 301",
+                showWhen: Json { fieldKey: "monitorType", fieldValue: "expected_status_code" }
+            })
+            fields.push(Json {
+                key: "port",
+                label: "Port",
+                kind: "number",
+                required: false,
+                showWhen: Json { fieldKey: "monitorType", fieldValues: ["tcp", "udp", "smtp", "pop", "imap"] }
+            })
+            fields.push(Json {
+                key: "checkFrequency",
+                label: "Check every",
+                kind: "select",
+                required: true,
+                defaultValue: "180",
+                options: [
+                    opt("30", "30 seconds"),
+                    opt("60", "1 minute"),
+                    opt("180", "3 minutes"),
+                    opt("300", "5 minutes"),
+                    opt("600", "10 minutes"),
+                    opt("1800", "30 minutes")
+                ]
+            })
+            fields.push(Json {
+                key: "regions",
+                label: "Regions",
+                kind: "policy-picker",
+                required: false,
+                description: "Leave empty for all four.",
+                policies: [
+                    Json { id: "us", label: "United States", category: "Regions" },
+                    Json { id: "eu", label: "Europe", category: "Regions" },
+                    Json { id: "as", label: "Asia", category: "Regions" },
+                    Json { id: "au", label: "Australia", category: "Regions" }
+                ]
+            })
+            fields.push(Json { key: "policyId", label: "Escalation policy", kind: "select", required: false, defaultValue: "", options: policyOpts })
+            fields.push(Json { key: "monitorGroupId", label: "Group", kind: "select", required: false, defaultValue: "", options: grpOpts })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "monitor-group" || typeId == "heartbeat-group" || typeId == "source-group" || typeId == "on-call-calendar" || typeId == "dashboard" {
+            var fields: Json[] = []
+            for tf in teamField() { fields.push(tf) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "heartbeat" {
+            var fields: Json[] = []
+            for tf in teamField() { fields.push(tf) }
+            var grpOpts: Json[] = [opt("", "None")]
+            for o in optionsOf("heartbeat-group", "name", "") { grpOpts.push(o) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Nightly backup" })
+            fields.push(Json { key: "period", label: "Expected every (seconds)", kind: "number", required: true, defaultValue: "3600", minValue: 30 })
+            fields.push(Json { key: "grace", label: "Grace (seconds)", kind: "number", required: true, defaultValue: "720", minValue: 0, description: "About 20% of the period is a good start." })
+            fields.push(Json { key: "heartbeatGroupId", label: "Group", kind: "select", required: false, defaultValue: "", options: grpOpts })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "status-page" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "companyName", label: "Company name", kind: "text", required: true },
+                    Json { key: "subdomain", label: "Subdomain", kind: "text", required: true, description: "Your page will be at <subdomain>.betteruptime.com; it must be unique." },
+                    Json { key: "companyUrl", label: "Company URL", kind: "text", required: false },
+                    Json { key: "timezone", label: "Time zone", kind: "text", required: false, defaultValue: "UTC", description: "A Rails time zone name, for example London." }
+                ]
+            })
+        }
+
+        if typeId == "status-page-section" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "position", label: "Position", kind: "number", required: false }
+                ]
+            })
+        }
+
+        if typeId == "status-page-resource" {
+            monitors := optionsOf("monitor", "pronounceable_name", "url")
+            heartbeats := optionsOf("heartbeat", "name", "")
+            var sections: Json[] = []
+            if parentResourceId != "" {
+                secRes := bsPaged(ctx, http, "uptime", "/api/v2/status-pages/" + pathEncode(externalIdOf(parentResourceId)) + "/sections", Json {}, pickerPaging)
+                if secRes.flag("ok") {
+                    for s in secRes.rows("data") {
+                        sId := s.text("id")
+                        sName := s.get("attributes").text("name")
+                        sections.push(opt(sId, sName != "" ? sName : sId))
+                    }
+                }
+            }
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                fields.push(Json {
+                    key: "statusPage",
+                    label: "Status page",
+                    kind: "select",
+                    required: true,
+                    options: optionsOf("status-page", "company_name", "")
+                })
+            }
+            var itemOpts: Json[] = []
+            for m in monitors { itemOpts.push(opt("Monitor:" + m.text("id"), "Monitor: " + m.text("label"))) }
+            for h in heartbeats { itemOpts.push(opt("Heartbeat:" + h.text("id"), "Heartbeat: " + h.text("label"))) }
+            fields.push(Json { key: "item", label: "Show", kind: "select", required: true, options: itemOpts })
+            fields.push(Json { key: "publicName", label: "Public name", kind: "text", required: true })
+            if sections.length > 0 {
+                fields.push(Json { key: "sectionId", label: "Section", kind: "select", required: false, options: sections })
+            }
+            fields.push(Json {
+                key: "widgetType",
+                label: "Widget",
+                kind: "select",
+                required: false,
+                defaultValue: "history",
+                options: [
+                    opt("plain", "Status only"),
+                    opt("history", "History"),
+                    opt("response_times", "Response times (monitors)")
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "incident" {
+            var fields: Json[] = []
+            for tf in teamField() { fields.push(tf) }
+            var policyOpts: Json[] = [opt("", "Team defaults")]
+            for o in optionsOf("escalation-policy", "name", "") { policyOpts.push(o) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            fields.push(Json { key: "summary", label: "Summary", kind: "text", required: false })
+            fields.push(Json { key: "description", label: "Description", kind: "text", multiline: true, required: false })
+            fields.push(Json { key: "requesterEmail", label: "Your email", kind: "text", required: true, description: "Better Stack records who opened the incident." })
+            fields.push(Json { key: "policyId", label: "Escalation policy", kind: "select", required: false, defaultValue: "", options: policyOpts })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "escalation-policy" {
+            var fields: Json[] = []
+            for tf in teamField() { fields.push(tf) }
+            urgRes := bsPaged(ctx, http, "uptime", "/api/v2/urgencies", Json {}, pickerPaging)
+            var urgOpts: Json[] = []
+            if urgRes.flag("ok") {
+                for u in urgRes.rows("data") {
+                    uId := u.text("id")
+                    uName := u.get("attributes").text("name")
+                    urgOpts.push(opt(uId, uName != "" ? uName : uId))
+                }
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            fields.push(Json { key: "urgencyId", label: "Severity", kind: "select", required: true, options: urgOpts, description: "How the person on call is alerted." })
+            fields.push(Json { key: "repeatCount", label: "Repeat", kind: "number", required: false, defaultValue: "3" })
+            fields.push(Json { key: "repeatDelay", label: "Repeat delay (seconds)", kind: "number", required: false, defaultValue: "300" })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "source" {
+            var fields: Json[] = []
+            for tf in teamField() { fields.push(tf) }
+            var platOpts: Json[] = []
+            for p in sourcePlatforms() { platOpts.push(opt(p, replace(p, "_", " "))) }
+            var grpOpts: Json[] = [opt("", "None")]
+            for o in optionsOf("source-group", "name", "") { grpOpts.push(o) }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            fields.push(Json { key: "platform", label: "Platform", kind: "select", required: true, defaultValue: "http", options: platOpts })
+            fields.push(Json {
+                key: "dataRegion",
+                label: "Data region",
+                kind: "select",
+                required: false,
+                defaultValue: "",
+                options: [
+                    opt("", "Team default"),
+                    opt("us_west", "US West"),
+                    opt("germany", "Germany"),
+                    opt("singapore", "Singapore")
+                ]
+            })
+            fields.push(Json { key: "logsRetention", label: "Log retention (days)", kind: "number", required: false })
+            fields.push(Json { key: "sourceGroupId", label: "Group", kind: "select", required: false, defaultValue: "", options: grpOpts })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        return ClientReply.Err("Better Stack plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    postItem := (host: string, path: string, body: Json) => {
+        res := bsFetch(ctx, http, host, path, "POST", Json {}, body.encode())
+        if !res.flag("ok") { return res }
+        b := res.get("body")
+        item := b.kind() == "object" && b.get("data").kind() == "object" ? b.get("data") : b
+        return Json { ok: true, item }
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() != "null" ? parentResourceIdJson.asText() : ""
+
+        team := trimmed(fields, "team")
+        withTeamBody := (body: Json) => {
+            return team != "" ? body.set("team_name", jsonValue(team)) : body
+        }
+
+        if typeId == "monitor" {
+            regions := pickList(fields.text("regions"))
+            rawCodes := pickList(fields.text("expectedStatusCodes"))
+            var codes: number[] = []
+            for c in rawCodes {
+                n := parseNumber(c)
+                if finite(n) { codes.push(n) }
+            }
+            freq := parseOptNum(fields.text("checkFrequency"))
+            port := parseOptNum(fields.text("port"))
+            mType := trimmed(fields, "monitorType")
+            var body = withTeamBody(Json {
+                monitor_type: mType != "" ? mType : "status",
+                url: trimmed(fields, "url"),
+                check_frequency: freq.kind() == "number" ? freq.asNum() : 180
+            })
+            if trimmed(fields, "name") != "" { body = body.set("pronounceable_name", jsonValue(trimmed(fields, "name"))) }
+            if regions.length > 0 { body = body.set("regions", jsonValue(regions)) }
+            if trimmed(fields, "requiredKeyword") != "" { body = body.set("required_keyword", jsonValue(trimmed(fields, "requiredKeyword"))) }
+            if codes.length > 0 { body = body.set("expected_status_codes", jsonValue(codes)) }
+            if port.kind() == "number" { body = body.set("port", jsonValue("" + port.asNum())) }
+            if trimmed(fields, "policyId") != "" { body = body.set("policy_id", jsonValue(trimmed(fields, "policyId"))) }
+            if trimmed(fields, "monitorGroupId") != "" { body = body.set("monitor_group_id", jsonValue(trimmed(fields, "monitorGroupId"))) }
+
+            res := postItem("uptime", "/api/v2/monitors", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapMonitor(accountId, res.get("item")))
+        }
+
+        if typeId == "monitor-group" {
+            res := postItem("uptime", "/api/v2/monitor-groups", withTeamBody(Json { name: trimmed(fields, "name") }))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapGroup(accountId, typeId, res.get("item")))
+        }
+
+        if typeId == "heartbeat-group" {
+            res := postItem("uptime", "/api/v2/heartbeat-groups", withTeamBody(Json { name: trimmed(fields, "name") }))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapGroup(accountId, typeId, res.get("item")))
+        }
+
+        if typeId == "heartbeat" {
+            period := parseOptNum(fields.text("period"))
+            grace := parseOptNum(fields.text("grace"))
+            var body = withTeamBody(Json {
+                name: trimmed(fields, "name"),
+                period: period.kind() == "number" ? period.asNum() : 3600,
+                grace: grace.kind() == "number" ? grace.asNum() : 0
+            })
+            if trimmed(fields, "heartbeatGroupId") != "" {
+                body = body.set("heartbeat_group_id", jsonValue(trimmed(fields, "heartbeatGroupId")))
+            }
+            res := postItem("uptime", "/api/v2/heartbeats", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapHeartbeat(accountId, res.get("item")))
+        }
+
+        if typeId == "status-page" {
+            tz := trimmed(fields, "timezone")
+            var body = Json {
+                company_name: trimmed(fields, "companyName"),
+                subdomain: trimmed(fields, "subdomain"),
+                timezone: tz != "" ? tz : "UTC"
+            }
+            if trimmed(fields, "companyUrl") != "" {
+                body = body.set("company_url", jsonValue(trimmed(fields, "companyUrl")))
+            }
+            res := postItem("uptime", "/api/v2/status-pages", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapStatusPage(accountId, res.get("item")))
+        }
+
+        if typeId == "status-page-section" {
+            pageId := parentResourceId != "" ? externalIdOf(parentResourceId) : trimmed(fields, "statusPage")
+            pos := parseOptNum(fields.text("position"))
+            var body = Json { name: trimmed(fields, "name") }
+            if pos.kind() == "number" { body = body.set("position", pos) }
+            res := postItem("uptime", "/api/v2/status-pages/" + pathEncode(pageId) + "/sections", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapSection(accountId, pageId, res.get("item")))
+        }
+
+        if typeId == "status-page-resource" {
+            pageId := parentResourceId != "" ? externalIdOf(parentResourceId) : trimmed(fields, "statusPage")
+            itemParts := split(trimmed(fields, "item"), ":")
+            resType := itemParts.length > 0 ? itemParts[0] : ""
+            resId := itemParts.length > 1 ? itemParts[1] : ""
+            wType := trimmed(fields, "widgetType")
+            var body = Json {
+                resource_type: resType,
+                resource_id: resId,
+                public_name: trimmed(fields, "publicName"),
+                widget_type: wType != "" ? wType : "history"
+            }
+            if trimmed(fields, "sectionId") != "" {
+                body = body.set("status_page_section_id", jsonValue(trimmed(fields, "sectionId")))
+            }
+            res := postItem("uptime", "/api/v2/status-pages/" + pathEncode(pageId) + "/resources", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapPageResource(accountId, pageId, res.get("item")))
+        }
+
+        if typeId == "on-call-calendar" {
+            res := postItem("uptime", "/api/v2/on-calls", withTeamBody(Json { name: trimmed(fields, "name") }))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapOnCall(accountId, res.get("item"), []))
+        }
+
+        if typeId == "incident" {
+            var body = withTeamBody(Json {
+                name: trimmed(fields, "name"),
+                requester_email: trimmed(fields, "requesterEmail")
+            })
+            if trimmed(fields, "summary") != "" { body = body.set("summary", jsonValue(trimmed(fields, "summary"))) }
+            if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+            if trimmed(fields, "policyId") != "" { body = body.set("policy_id", jsonValue(trimmed(fields, "policyId"))) }
+            res := postItem("uptime", "/api/v3/incidents", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapIncident(accountId, res.get("item")))
+        }
+
+        if typeId == "escalation-policy" {
+            repCount := parseOptNum(fields.text("repeatCount"))
+            repDelay := parseOptNum(fields.text("repeatDelay"))
+            urgNum := parseNumber(trimmed(fields, "urgencyId"))
+            body := withTeamBody(Json {
+                name: trimmed(fields, "name"),
+                repeat_count: repCount.kind() == "number" ? repCount.asNum() : 3,
+                repeat_delay: repDelay.kind() == "number" ? repDelay.asNum() : 300,
+                steps: [
+                    Json {
+                        "type": "escalation",
+                        wait_before: 0,
+                        urgency_id: finite(urgNum) ? urgNum : 0,
+                        step_members: [Json { "type": "current_on_call" }]
+                    }
+                ]
+            })
+            res := postItem("uptime", "/api/v3/policies", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapPolicy(accountId, res.get("item")))
+        }
+
+        if typeId == "source" {
+            retention := parseOptNum(fields.text("logsRetention"))
+            plat := trimmed(fields, "platform")
+            var body = withTeamBody(Json {
+                name: trimmed(fields, "name"),
+                platform: plat != "" ? plat : "http"
+            })
+            if trimmed(fields, "dataRegion") != "" { body = body.set("data_region", jsonValue(trimmed(fields, "dataRegion"))) }
+            if retention.kind() == "number" { body = body.set("logs_retention", retention) }
+            if trimmed(fields, "sourceGroupId") != "" {
+                sgNum := parseNumber(trimmed(fields, "sourceGroupId"))
+                if finite(sgNum) { body = body.set("source_group_id", jsonValue(sgNum)) }
+            }
+            res := postItem("telemetry", "/api/v2/sources", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapSource(accountId, res.get("item")))
+        }
+
+        if typeId == "source-group" {
+            res := postItem("telemetry", "/api/v1/source-groups", withTeamBody(Json { name: trimmed(fields, "name") }))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapSimple(accountId, typeId, res.get("item")))
+        }
+
+        if typeId == "dashboard" {
+            res := postItem("telemetry", "/api/v2/dashboards", withTeamBody(Json { name: trimmed(fields, "name") }))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapDashboard(accountId, res.get("item")))
+        }
+
+        return ClientReply.Err("Better Stack plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+        pickBody := (specs: Json[]) => {
+            var body = Json {}
+            for sp in specs {
+                fKey := sp.text("field")
+                if !fields.get(fKey).exists() { continue }
+                raw := fields.text(fKey)
+                attr := sp.text("attr")
+                kind := sp.text("kind")
+                if kind == "n" {
+                    body = body.set(attr, parseOptNum(raw))
+                } else if kind == "b" {
+                    body = body.set(attr, jsonValue(parseBool(raw)))
+                } else {
+                    body = body.set(attr, jsonValue(raw))
+                }
+            }
+            return body
+        }
+
+        var patchRes = Json { ok: false, error: "Better Stack plugin: \"" + typeId + "\" cannot be edited from Infrawrench" }
+
+        if typeId == "monitor" {
+            body := pickBody([
+                Json { field: "name", attr: "pronounceable_name", kind: "s" },
+                Json { field: "url", attr: "url", kind: "s" },
+                Json { field: "monitorType", attr: "monitor_type", kind: "s" },
+                Json { field: "checkFrequency", attr: "check_frequency", kind: "n" },
+                Json { field: "requestTimeout", attr: "request_timeout", kind: "n" },
+                Json { field: "requiredKeyword", attr: "required_keyword", kind: "s" },
+                Json { field: "verifySsl", attr: "verify_ssl", kind: "b" },
+                Json { field: "confirmationPeriod", attr: "confirmation_period", kind: "n" },
+                Json { field: "recoveryPeriod", attr: "recovery_period", kind: "n" }
+            ])
+            patchRes = bsFetch(ctx, http, "uptime", "/api/v2/monitors/" + pathEncode(id), "PATCH", Json {}, body.encode())
+        } else if typeId == "monitor-group" || typeId == "heartbeat-group" {
+            seg := typeId == "monitor-group" ? "monitor-groups" : "heartbeat-groups"
+            body := pickBody([Json { field: "name", attr: "name", kind: "s" }])
+            patchRes = bsFetch(ctx, http, "uptime", "/api/v2/" + seg + "/" + pathEncode(id), "PATCH", Json {}, body.encode())
+        } else if typeId == "heartbeat" {
+            body := pickBody([
+                Json { field: "name", attr: "name", kind: "s" },
+                Json { field: "period", attr: "period", kind: "n" },
+                Json { field: "grace", attr: "grace", kind: "n" }
+            ])
+            patchRes = bsFetch(ctx, http, "uptime", "/api/v2/heartbeats/" + pathEncode(id), "PATCH", Json {}, body.encode())
+        } else if typeId == "status-page" {
+            body := pickBody([
+                Json { field: "companyName", attr: "company_name", kind: "s" },
+                Json { field: "subdomain", attr: "subdomain", kind: "s" },
+                Json { field: "customDomain", attr: "custom_domain", kind: "s" },
+                Json { field: "companyUrl", attr: "company_url", kind: "s" },
+                Json { field: "timezone", attr: "timezone", kind: "s" },
+                Json { field: "history", attr: "history", kind: "n" },
+                Json { field: "published", attr: "published", kind: "b" }
+            ])
+            patchRes = bsFetch(ctx, http, "uptime", "/api/v2/status-pages/" + pathEncode(id), "PATCH", Json {}, body.encode())
+        } else if typeId == "status-page-section" {
+            parts := split(id, "/")
+            pageId := parts.length > 0 ? parts[0] : ""
+            secId := parts.length > 1 ? parts[1] : ""
+            body := pickBody([
+                Json { field: "name", attr: "name", kind: "s" },
+                Json { field: "position", attr: "position", kind: "n" }
+            ])
+            patchRes = bsFetch(ctx, http, "uptime", "/api/v2/status-pages/" + pathEncode(pageId) + "/sections/" + pathEncode(secId), "PATCH", Json {}, body.encode())
+        } else if typeId == "status-page-resource" {
+            parts := split(id, "/")
+            pageId := parts.length > 0 ? parts[0] : ""
+            itemId := parts.length > 1 ? parts[1] : ""
+            body := pickBody([
+                Json { field: "publicName", attr: "public_name", kind: "s" },
+                Json { field: "explanation", attr: "explanation", kind: "s" },
+                Json { field: "widgetType", attr: "widget_type", kind: "s" }
+            ])
+            patchRes = bsFetch(ctx, http, "uptime", "/api/v2/status-pages/" + pathEncode(pageId) + "/resources/" + pathEncode(itemId), "PATCH", Json {}, body.encode())
+        } else if typeId == "on-call-calendar" {
+            patchRes = bsFetch(ctx, http, "uptime", "/api/v2/on-calls/" + pathEncode(id), "PATCH", Json {}, Json { name: trimmed(fields, "name") }.encode())
+        } else if typeId == "escalation-policy" {
+            body := pickBody([
+                Json { field: "name", attr: "name", kind: "s" },
+                Json { field: "repeatCount", attr: "repeat_count", kind: "n" },
+                Json { field: "repeatDelay", attr: "repeat_delay", kind: "n" }
+            ])
+            patchRes = bsFetch(ctx, http, "uptime", "/api/v3/policies/" + pathEncode(id), "PATCH", Json {}, body.encode())
+        } else if typeId == "source" {
+            body := pickBody([
+                Json { field: "name", attr: "name", kind: "s" },
+                Json { field: "logsRetention", attr: "logs_retention", kind: "n" },
+                Json { field: "metricsRetention", attr: "metrics_retention", kind: "n" }
+            ])
+            patchRes = bsFetch(ctx, http, "telemetry", "/api/v2/sources/" + pathEncode(id), "PATCH", Json {}, body.encode())
+        } else if typeId == "source-group" {
+            body := pickBody([Json { field: "name", attr: "name", kind: "s" }])
+            patchRes = bsFetch(ctx, http, "telemetry", "/api/v1/source-groups/" + pathEncode(id), "PATCH", Json {}, body.encode())
+        } else if typeId == "dashboard" {
+            body := pickBody([
+                Json { field: "name", attr: "name", kind: "s" },
+                Json { field: "refreshInterval", attr: "refresh_interval", kind: "n" },
+                Json { field: "dateRangeFrom", attr: "date_range_from", kind: "s" },
+                Json { field: "dateRangeTo", attr: "date_range_to", kind: "s" }
+            ])
+            patchRes = bsFetch(ctx, http, "telemetry", "/api/v2/dashboards/" + pathEncode(id), "PATCH", Json {}, body.encode())
+        } else if typeId == "telemetry-alert" {
+            body := pickBody([
+                Json { field: "name", attr: "name", kind: "s" },
+                Json { field: "operator", attr: "operator", kind: "s" },
+                Json { field: "value", attr: "value", kind: "n" },
+                Json { field: "checkPeriod", attr: "check_period", kind: "n" }
+            ])
+            patchRes = bsFetch(ctx, http, "telemetry", "/api/v2/alerts/" + pathEncode(id), "PATCH", Json {}, body.encode())
+        }
+
+        if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+        refetched := getResourceInternal(typeId, resourceId, accountId)
+        if !refetched.flag("ok") { return ClientReply.Err(refetched.text("error"), refetched.num("status")) }
+        return ClientReply.Ok(refetched.get("item"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "status-page-section" || typeId == "status-page-resource" {
+            parts := split(id, "/")
+            pageId := parts.length > 0 ? parts[0] : ""
+            childId := parts.length > 1 ? parts[1] : ""
+            sub := typeId == "status-page-section" ? "sections" : "resources"
+            res := bsFetch(ctx, http, "uptime", "/api/v2/status-pages/" + pathEncode(pageId) + "/" + sub + "/" + pathEncode(childId), "DELETE", Json {}, "")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        spec := collectionSpec(typeId)
+        if !spec.flag("ok") {
+            return ClientReply.Err("Better Stack plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        }
+
+        if typeId == "team-member" {
+            parsed := parseMemberExternalId(id)
+            uId := parsed.text("userId")
+            hasTeam := parsed.flag("hasTeam")
+            team := parsed.text("team")
+            if startsWith(uId, invitationPrefix()) {
+                invRes := fetchInvitation(accountId, id)
+                if !invRes.flag("ok") { return ClientReply.Err(invRes.text("error"), invRes.num("status")) }
+                email := invRes.get("item").get("fields").text("email")
+                if email == "" { return ClientReply.Err("Better Stack did not say who this invitation is for.", 0) }
+                var q = Json { email }
+                if hasTeam { q = q.set("team_name", jsonValue(team)) }
+                delRes := bsFetch(ctx, http, spec.text("host"), spec.text("path"), "DELETE", q, "")
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                return ClientReply.Void
+            }
+            if hasTeam {
+                delRes := bsFetch(ctx, http, spec.text("host"), spec.text("path") + "/" + pathEncode(uId), "DELETE", Json { team_name: team }, "")
+                if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                return ClientReply.Void
+            }
+        }
+
+        delRes := bsFetch(ctx, http, spec.text("host"), spec.text("path") + "/" + pathEncode(id), "DELETE", Json {}, "")
+        if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        accountId := resource.text("accountId")
+        extId := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+        enc := pathEncode(extId)
+
+        if actionId == "pause" || actionId == "resume" {
+            paused := actionId == "pause"
+            if typeId == "monitor" {
+                res := bsFetch(ctx, http, "uptime", "/api/v2/monitors/" + enc, "PATCH", Json {}, Json { paused }.encode())
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "heartbeat" {
+                res := bsFetch(ctx, http, "uptime", "/api/v2/heartbeats/" + enc, "PATCH", Json {}, Json { paused }.encode())
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "monitor-group" {
+                res := bsFetch(ctx, http, "uptime", "/api/v2/monitor-groups/" + enc, "PATCH", Json {}, Json { paused }.encode())
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "heartbeat-group" {
+                res := bsFetch(ctx, http, "uptime", "/api/v2/heartbeat-groups/" + enc, "PATCH", Json {}, Json { paused }.encode())
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "source" {
+                res := bsFetch(ctx, http, "telemetry", "/api/v2/sources/" + enc, "PATCH", Json {}, Json { ingesting_paused: paused }.encode())
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+        }
+
+        if typeId == "incident" && (actionId == "acknowledge" || actionId == "resolve") {
+            res := bsFetch(ctx, http, "uptime", "/api/v3/incidents/" + enc + "/" + actionId, "POST", Json {}, "{}")
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+        }
+
+        if typeId == "source" && actionId == "connect-sql" {
+            srcRes := getResourceInternal("source", resourceId, accountId)
+            if !srcRes.flag("ok") { return ClientReply.Err(srcRes.text("error"), srcRes.num("status")) }
+            teamId := srcRes.get("item").get("fields").text("teamId")
+            if teamId == "" {
+                return ClientReply.Err("Better Stack did not say which team this source belongs to.", 0)
+            }
+            if !canKeep(secrets) { return ClientReply.Err("This Infrawrench host cannot store the connection. Update the app and try again.", 0) }
+            teamNum := parseNumber(teamId)
+            connBody := Json {
+                client_type: "clickhouse",
+                team_ids: [finite(teamNum) ? teamNum : 0],
+                note: "Infrawrench (read-only SQL access)"
+            }
+            res := bsFetch(ctx, http, "telemetry", "/api/v1/connections", "POST", Json {}, connBody.encode())
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            a := res.get("body").get("data").get("attributes")
+            username := a.text("username")
+            password := a.text("password")
+            if username == "" || password == "" {
+                return ClientReply.Err("Better Stack did not return the connection's credentials.", 0)
+            }
+            var stored = Json { username, password }
+            if a.text("host") != "" { stored = stored.set("host", jsonValue(a.text("host"))) }
+            kept := keepValue(secrets, sqlSecretId(accountId, teamId), sqlSecretField(), stored.encode())
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("Better Stack plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderBetterStackDetail(resource, resourceTypes)),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        verifyCredentials: () => verifyCredentialsFn(),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderSidebarItem: (resource: Json) => renderBetterStackSidebar(resource),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        capabilities
+    }
+}

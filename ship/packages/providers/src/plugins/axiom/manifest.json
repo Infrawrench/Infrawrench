@@ -1,0 +1,141 @@
+{
+  "id": "axiom",
+  "egressHosts": ["api.axiom.co", "*.edge.axiom.co"],
+  "displayName": "Axiom",
+  "description": "Event, log, trace and metrics storage queried with APL. Manage Axiom datasets, fields, virtual fields, monitors, notifiers, dashboards, views, saved queries, annotations, API tokens and users, query datasets with APL, tail their events, and chart ingest, query compute and plan limits.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#000000\"/><path transform=\"translate(16.2,21.4) scale(5.2)\" fill=\"#FFFFFF\" d=\"m12.12 7.27-2.48-4.3a.8.8 0 0 0-.62-.37H7.48c-.36 0-.5-.25-.33-.56L8 .57A.38.38 0 0 0 7.67 0H5.52a.8.8 0 0 0-.62.36L.7 7.6a.8.8 0 0 0 0 .72l1.08 1.86c.18.31.47.32.65 0l.84-1.44c.18-.31.48-.31.66 0l.76 1.32c.11.2.4.36.62.36h4.98a.8.8 0 0 0 .62-.36l1.2-2.07a.8.8 0 0 0 0-.72m-3.34-.2c.18.3.03.56-.33.56H4.58c-.36 0-.5-.26-.33-.57L6.2 3.71c.18-.31.47-.31.65 0z\"/></svg>",
+  "credentialFields": [
+    {
+      "key": "token",
+      "label": "API Token",
+      "description": "An advanced API token from Axiom under Settings, API tokens. Give it read (and, to manage them, create, update and delete) on Datasets, Monitors, Notifiers, Dashboards, Views, Annotations, API tokens and Users, plus Query on the datasets you want to query or chart. A personal access token (Settings, Profile) also works and sees everything you can, but needs the organization below and cannot query edge deployments directly.",
+      "sensitive": true,
+      "placeholder": "xaat-… or xapt-…",
+      "helpLink": {
+        "label": "Create an API token",
+        "url": "https://app.axiom.co/settings/api-tokens"
+      }
+    },
+    {
+      "key": "orgId",
+      "label": "Organization",
+      "description": "Only needed with a personal access token: the organization to manage. Picked from the organizations the token can see.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "axiom-abcd",
+      "providerOptions": {
+        "dependsOn": ["token"],
+        "emptyLabel": "The token's organization"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "resources",
+        "label": "Datasets",
+        "description": "List datasets, their fields and virtual fields, and edit them.",
+        "requiredPermissions": [
+          {
+            "id": "datasets|read",
+            "label": "Datasets: read"
+          },
+          {
+            "id": "datasets|update",
+            "label": "Datasets: update"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "monitors",
+        "label": "Monitors",
+        "requiredPermissions": [
+          {
+            "id": "monitors|read",
+            "label": "Monitors: read"
+          },
+          {
+            "id": "monitors|update",
+            "label": "Monitors: update"
+          }
+        ]
+      },
+      {
+        "id": "notifiers",
+        "label": "Notifiers",
+        "requiredPermissions": [
+          {
+            "id": "notifiers|read",
+            "label": "Notifiers: read"
+          }
+        ]
+      },
+      {
+        "id": "dashboards",
+        "label": "Dashboards",
+        "requiredPermissions": [
+          {
+            "id": "dashboards|read",
+            "label": "Dashboards: read"
+          }
+        ]
+      },
+      {
+        "id": "api-tokens",
+        "label": "API tokens",
+        "requiredPermissions": [
+          {
+            "id": "apiTokens|read",
+            "label": "API tokens: read"
+          }
+        ]
+      },
+      {
+        "id": "users",
+        "label": "Users",
+        "requiredPermissions": [
+          {
+            "id": "users|read",
+            "label": "Users: read"
+          }
+        ]
+      },
+      {
+        "id": "metrics",
+        "label": "Queries, logs and metrics",
+        "description": "The APL editor, the Logs tab and the Metrics tab run queries. Organization usage charts read the axiom-audit dataset, which needs the Owner role or query access to it.",
+        "requiredPermissions": [
+          {
+            "id": "query|read",
+            "label": "Datasets: query"
+          }
+        ]
+      }
+    ]
+  },
+  "statusFeed": {
+    "url": "https://status.axiom.co/api/v2/incidents.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.axiom.co"
+  },
+  "quotas": {
+    "label": "Plan limits",
+    "increaseUrl": "https://app.axiom.co/settings/plan",
+    "partial": true
+  },
+  "rateLimit": {
+    "capacity": 10,
+    "refillPerSecond": 2
+  }
+}

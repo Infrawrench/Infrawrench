@@ -1,0 +1,27 @@
+import { jsonField } from "std/json"
+import { splitOrEmpty } from "std/str"
+import { parseDisabledProducts } from "./products"
+import { loadSettingsRawJson } from "./settings-api"
+
+export func loadDisabledProducts(activeOrgId: string, bearerToken: string) string[] {
+    return parseDisabledProducts(loadSettingsRawJson(activeOrgId, bearerToken, "/products"))
+}
+
+export func hasOrgPermission(grants: string[], required: string) bool {
+    if required == "" { return true }
+    parts := splitOrEmpty(required, ":")
+    for grant in grants {
+        if grant == "\"*\"" { return true }
+        tokens := splitOrEmpty(jsonField("{\"grant\":" + grant + "}", "grant"), ":")
+        if tokens.length == parts.length {
+            var matches = true
+            var i = 0
+            for token in tokens {
+                if token != "*" && token != parts[i] { matches = false }
+                i = i + 1
+            }
+            if matches { return true }
+        }
+    }
+    return false
+}

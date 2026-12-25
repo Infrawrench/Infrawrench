@@ -1,0 +1,138 @@
+[
+  {
+    "id": "kafka-cluster",
+    "description": "An Apache Kafka cluster. Browse topics and consumer groups.",
+    "supportsMetrics": true,
+    "iconKey": "cluster",
+    "displayName": "Kafka Cluster",
+    "pluralDisplayName": "Kafka Clusters",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection URL",
+        "kind": "secret",
+        "required": true,
+        "allowLiteral": true,
+        "description": "kafka:// URL with bootstrap brokers and optional SASL/SSL params (see plugin docs).",
+        "resolvableOutputKeys": ["connectionString"]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection URL",
+        "sensitive": true
+      },
+      {
+        "key": "bootstrapServers",
+        "label": "Bootstrap Servers",
+        "sensitive": false
+      },
+      {
+        "key": "clusterId",
+        "label": "Cluster ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "kafka-topic",
+    "description": "A Kafka topic",
+    "parentTypeId": "kafka-cluster",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "topic",
+    "displayName": "Topic",
+    "pluralDisplayName": "Topics",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Topic Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "partitions",
+        "label": "Partitions",
+        "kind": "number",
+        "required": false,
+        "description": "Number of partitions for the topic."
+      },
+      {
+        "key": "replicationFactor",
+        "label": "Replication Factor",
+        "kind": "number",
+        "required": false,
+        "description": "Replication factor. Must not exceed the number of brokers."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "name",
+        "label": "Topic Name",
+        "sensitive": false
+      },
+      {
+        "key": "partitionCount",
+        "label": "Partition Count",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "kafka-consumer-group",
+    "description": "A Kafka consumer group",
+    "parentTypeId": "kafka-cluster",
+    "showInSidebar": true,
+    "supportsDelete": true,
+    "iconKey": "group",
+    "displayName": "Consumer Group",
+    "pluralDisplayName": "Consumer Groups",
+    "fields": [
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "protocol",
+        "label": "Protocol",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "members",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

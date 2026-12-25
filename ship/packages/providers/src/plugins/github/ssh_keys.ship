@@ -1,0 +1,255 @@
+import { jsonValue } from "std/json"
+import { trim, words, join, lastIndexOf, substring, len, contains } from "std/str"
+import { testPattern } from "std/regex"
+import { listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ghGraphql, ghPaged, isRateLimited, repoGet, statusOf } from "./api"
+import { buildInstance } from "./mappers"
+
+const MAX_GRAPH_PAGES = 100
+const KEYS_PER_MEMBER = 100
+
+export func sshKeyType(key: string) string {
+    w := words(trim(key))
+    return w.length > 0 ? w[0] : ""
+}
+
+func organizationPage(
+    ctx: Json,
+    httpService: HttpHostServices,
+    connection: string,
+    selection: string,
+    afterCursor: string,
+    first: number
+) Json {
+    afterPart := afterCursor != "" ? ", after: " + jsonValue(afterCursor).encode() : ""
+    args := "first: " + first + afterPart
+    slugLit := jsonValue(ctx.get("owner").text("slug")).encode()
+    query := "query { organization(login: " + slugLit + ") { " + connection + "(" + args + ") { pageInfo { hasNextPage endCursor } nodes { " + selection + " } } } }"
+    res := ghGraphql(ctx, httpService, query)
+    if !res.flag("ok") { return res }
+    body := res.get("body")
+    page := body.get("data").get("organization").get(connection)
+    if page.kind() == "object" {
+        return Json { ok: true, page }
+    }
+    errors := body.rows("errors")
+    var msgs: string[] = []
+    var rateLimited = false
+    for e in errors {
+        m := e.text("message")
+        if m != "" { msgs.push(m) }
+        if e.text("type") == "RATE_LIMITED" || testPattern("rate limit", "i", m) {
+            rateLimited = true
+        }
+    }
+    detail := msgs.length > 0 ? join(msgs, "; ") : "no data"
+    if rateLimited {
+        return Json {
+            ok: false,
+            status: 429,
+            error: "GitHub API error 429 for /graphql: " + detail
+        }
+    }
+    return Json {
+        ok: false,
+        status: 403,
+        error: "GitHub API error 403 for /graphql: " + detail
+    }
+}
+
+func organizationNodes(ctx: Json, httpService: HttpHostServices, connection: string, selection: string) Json {
+    var out: Json[] = []
+    var afterCursor = ""
+    var pageIdx = 0
+    for pageIdx < MAX_GRAPH_PAGES {
+        res := organizationPage(ctx, httpService, connection, selection, afterCursor, 100)
+        if !res.flag("ok") { return res }
+        page := res.get("page")
+        for node in page.rows("nodes") {
+            if node.kind() == "object" {
+                out.push(node)
+            }
+        }
+        pageInfo := page.get("pageInfo")
+        hasNext := pageInfo.kind() == "object" && pageInfo.flag("hasNextPage")
+        endCursor := pageInfo.kind() == "object" ? pageInfo.text("endCursor") : ""
+        if !hasNext || endCursor == "" {
+            return Json { ok: true, items: out }
+        }
+        afterCursor = endCursor
+        pageIdx = pageIdx + 1
+    }
+    truncErr := listTruncatedError("GitHub", "/graphql organization." + connection, out.length, MAX_GRAPH_PAGES, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        incompleteList: true,
+        error: truncErr.errorMessage()
+    }
+}
+
+export func probeDeployKeys(ctx: Json, httpService: HttpHostServices) Json {
+    res := organizationPage(ctx, httpService, "repositories", "nameWithOwner deployKeys(first: 1) { totalCount }", "", 1)
+    if !res.flag("ok") { return res }
+    nodes := res.get("page").rows("nodes")
+    if nodes.length > 0 {
+        var allNull = true
+        for n in nodes {
+            if n.kind() == "object" {
+                allNull = false
+                break
+            }
+        }
+        if allNull {
+            return Json {
+                ok: false,
+                status: 403,
+                error: "GitHub API error 403 for /graphql: the token cannot read deploy keys on the organization's repositories"
+            }
+        }
+    }
+    return res
+}
+
+export func probeMemberKeys(ctx: Json, httpService: HttpHostServices) Json {
+    return organizationPage(ctx, httpService, "membersWithRole", "login publicKeys(first: 1) { nodes { fingerprint } }", "", 1)
+}
+
+export func fetchDeployKeys(ctx: Json, httpService: HttpHostServices) Json {
+    reposRes := organizationNodes(ctx, httpService, "repositories", "nameWithOwner deployKeys(first: 1) { totalCount }")
+    if !reposRes.flag("ok") { return reposRes }
+
+    var repos: string[] = []
+    for r in reposRes.rows("items") {
+        name := r.text("nameWithOwner")
+        dk := r.get("deployKeys")
+        count := dk.kind() == "object" && dk.get("totalCount").kind() == "number" ? dk.num("totalCount") : 0
+        if name != "" && count > 0 {
+            repos.push(name)
+        }
+    }
+
+    var out: Json[] = []
+    for repo in repos {
+        kRes := ghPaged(
+            (query: Json) => repoGet(ctx, httpService, repo, "/keys", query),
+            "/repos/" + repo + "/keys",
+            "",
+            0,
+            false,
+            "",
+            ""
+        )
+        if !kRes.flag("ok") {
+            st := statusOf(kRes)
+            if !isRateLimited(kRes) && (st == 403 || st == 404) {
+                continue
+            }
+            return kRes
+        }
+        for key in kRes.rows("items") {
+            out.push(Json { repository: repo, key })
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func fetchMemberKeys(ctx: Json, httpService: HttpHostServices) Json {
+    mRes := organizationNodes(
+        ctx,
+        httpService,
+        "membersWithRole",
+        "login publicKeys(first: " + KEYS_PER_MEMBER + ") { nodes { key fingerprint } }"
+    )
+    if !mRes.flag("ok") { return mRes }
+    var out: Json[] = []
+    for m in mRes.rows("items") {
+        login := m.text("login")
+        if login == "" { continue }
+        pk := m.get("publicKeys")
+        if pk.kind() != "object" { continue }
+        for k in pk.rows("nodes") {
+            if k.kind() != "object" { continue }
+            var row = Json { login }
+            if k.text("key") != "" { row = row.set("key", jsonValue(k.text("key"))) }
+            if k.text("fingerprint") != "" { row = row.set("fingerprint", jsonValue(k.text("fingerprint"))) }
+            out.push(row)
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func deployKeyExternalId(repository: string, keyId: string) string {
+    return repository + "/" + keyId
+}
+
+export func splitDeployKeyId(id: string) Json {
+    at := lastIndexOf(id, "/")
+    if at <= 0 || at == len(id) - 1 {
+        return Json {
+            ok: false,
+            error: "GitHub plugin: \"" + id + "\" is not a deploy key id (owner/repo/key id)."
+        }
+    }
+    repo := substring(id, 0, at)
+    if !contains(repo, "/") {
+        return Json {
+            ok: false,
+            error: "GitHub plugin: \"" + id + "\" is not a deploy key id (owner/repo/key id)."
+        }
+    }
+    return Json {
+        ok: true,
+        repository: repo,
+        keyId: substring(id, at + 1, len(id))
+    }
+}
+
+export func mapDeployKey(accountId: string, repository: string, k: Json) Json {
+    idVal := k.get("id")
+    idStr := idVal.present() && idVal.kind() != "null" ? idVal.asText() : ""
+    title := k.text("title") != "" ? k.text("title") : trim("Key " + idStr)
+    var fields = Json {
+        title,
+        repository,
+        keyType: sshKeyType(k.text("key")),
+        addedBy: k.text("added_by"),
+        lastUsed: k.text("last_used"),
+        createdAt: k.text("created_at")
+    }
+    if k.get("read_only").kind() == "boolean" {
+        fields = fields.set("writeAccess", jsonValue(!k.flag("read_only")))
+    }
+    if k.get("verified").kind() == "boolean" {
+        fields = fields.set("verified", k.get("verified"))
+    }
+    if k.get("enabled").kind() == "boolean" {
+        fields = fields.set("enabled", k.get("enabled"))
+    }
+    return buildInstance(
+        accountId,
+        "deploy-key",
+        deployKeyExternalId(repository, idStr),
+        title + " (" + repository + ")",
+        fields,
+        Json { keyId: idStr }
+    )
+}
+
+export func mapMemberKey(accountId: string, k: Json) Json {
+    login := k.text("login")
+    fingerprint := k.text("fingerprint")
+    keyType := sshKeyType(k.text("key"))
+    fpShort := len(fingerprint) > 16 ? substring(fingerprint, 0, 16) : fingerprint
+    typeDisplay := keyType != "" ? keyType : "SSH key"
+    inner := fpShort != "" ? typeDisplay + " " + fpShort : typeDisplay
+    return buildInstance(
+        accountId,
+        "member-ssh-key",
+        login + "/" + fingerprint,
+        login + " (" + inner + ")",
+        Json { login, keyType, fingerprint },
+        Json { fingerprint }
+    )
+}

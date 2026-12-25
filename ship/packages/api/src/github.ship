@@ -1,0 +1,696 @@
+import { gunzipEnd, gunzipPart, gunzipStream } from "std/archive"
+import { Bytes, fromBase64, noBytes, utf8 } from "std/bytes"
+import { dict, slice } from "std/collections"
+import { digestBytes, hmacBytes, randomBytes, signRs256, timingSafeEqual, uuid } from "std/crypto"
+import { get as envGet } from "std/env"
+import { fetchStream } from "std/host"
+import { HttpReply, httpJson } from "std/http"
+import { jsonValue, readJson } from "std/json"
+import { finite, floor, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { contains, join, len, replace, split, startsWith, substring, toLower, trim } from "std/str"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { isoMillis } from "std/time"
+import { ApiServices, jsonError } from "./types"
+import { requestOwn } from "./outbound"
+import { currentMillis, currentUnixSec, isoAt } from "./auth"
+import { findRow, findRows } from "./found"
+
+// GitHub, as the Infrawrench app installed in a customer's account. Everything
+// here is what GitHub answered; nothing is assumed to have worked.
+
+// Another address serves GitHub Enterprise.
+func api() string {
+    given := trim(envGet("GITHUB_APP_API_URL"))
+    return given != "" ? given : "https://api.github.com"
+}
+
+const tokens = dict<Json>()
+
+export struct Gh {
+    done: bool
+    value: Json
+    // GitHub's status, or 0 when it could not be reached.
+    status: number
+    message: string
+    // The permission the installation lacks, when that is why.
+    missing: string
+    installationId: number
+}
+
+func failed(installationId: number, status: number, message: string, missing: string) Gh { return Gh { done: false, value: Json {}, status, message, missing, installationId } }
+
+export func githubConfigured() bool { return trim(envGet("GITHUB_APP_ID")) != "" && trim(envGet("GITHUB_APP_PRIVATE_KEY")) != "" }
+
+func urlText(text: string) string { return replace(replace(replace(utf8(text).base64(), "+", "-"), "/", "_"), "=", "") }
+
+func appToken(now: number) string {
+    id := trim(envGet("GITHUB_APP_ID"))
+    // A key kept on one line has its line breaks written out.
+    key := replace(envGet("GITHUB_APP_PRIVATE_KEY"), "\\n", "\n")
+    said := urlText("{\"alg\":\"RS256\",\"typ\":\"JWT\"}") + "." + urlText(Json { iat: now - 30, exp: now + 540, iss: id }.encode())
+    signed := signRs256(key, said)
+    return signed != "" ? said + "." + signed : ""
+}
+
+func ask(services: ApiServices, token: string, method: string, path: string, body: Json) Json {
+    var headers = Json { accept: "application/vnd.github+json", authorization: "Bearer " + token, "x-github-api-version": "2022-11-28", "user-agent": "infrawrench" }
+    given := body.kind() == "object"
+    if given { headers = headers.set("content-type", "application/json") }
+    return requestOwn(services, method, api() + path, headers, given ? body.encode() : "")
+}
+
+func went(reply: Json) bool { return reply.num("status") >= 200 && reply.num("status") < 300 }
+
+// As the app itself, rather than one installation of it.
+export func githubApp(services: ApiServices, method: string, path: string, body: Json) Json {
+    token := appToken(currentUnixSec(services))
+    return token != "" ? ask(services, token, method, path, body) : Json { status: 0, error: "The GitHub App's private key could not be used" }
+}
+
+struct Token {
+    token: string
+    problem: string
+}
+
+func tokenFor(services: ApiServices, installationId: number) Token {
+    key := "" + installationId
+    now := currentUnixSec(services)
+    held := tokens.getOr(key, Json {})
+    if held.text("token") != "" && held.num("until") - now > 60 { return Token { token: held.text("token"), problem: "" } }
+    reply := githubApp(services, "POST", "/app/installations/" + installationId + "/access_tokens", jsonValue(null))
+    if !went(reply) { return Token { token: "", problem: reply.num("status") > 0 ? "GitHub installation token failed (" + reply.num("status") + ")" : reply.text("error") } }
+    answer := readJson(reply.text("body"))
+    if answer.text("token") == "" { return Token { token: "", problem: "GitHub answered without a token" } }
+    tokens.put(key, Json { token: answer.text("token"), until: floor(isoMillis(answer.text("expires_at")) / 1000) })
+    return Token { token: answer.text("token"), problem: "" }
+}
+
+// A token for one repository with only the permissions named: {token,
+// expiresAt} or {error}. Never kept.
+export func githubJobToken(services: ApiServices, installationId: number, repository: string, permissions: Json) Json {
+    reply := githubApp(services, "POST", "/app/installations/" + installationId + "/access_tokens", Json { repositories: [repository], permissions })
+    if reply.num("status") == 0 { return Json { error: reply.text("error") } }
+    answer := readJson(reply.text("body"))
+    if !went(reply) { return Json { error: "GitHub answered " + reply.num("status") + (answer.text("message") != "" ? ": " + answer.text("message").slice(0, 300) : "") } }
+    return answer.text("token") != "" && answer.text("expires_at") != "" ? Json { token: answer.text("token"), expiresAt: answer.text("expires_at") } : Json { error: "GitHub answered without a token" }
+}
+
+// What an installation may do, or null when GitHub does not say.
+export func githubPermissions(services: ApiServices, installationId: number) Json {
+    reply := githubApp(services, "GET", "/app/installations/" + installationId, jsonValue(null))
+    return went(reply) ? readJson(reply.text("body")).get("permissions") : jsonValue(null)
+}
+
+export func githubTokenOr(services: ApiServices, installationId: number) Json {
+    given := tokenFor(services, installationId)
+    return Json { token: given.token, problem: given.problem }
+}
+
+// One call as an installation, whatever GitHub answers: {status, body, error}.
+export func githubRaw(services: ApiServices, installationId: number, method: string, path: string, body: Json) Json {
+    token := tokenFor(services, installationId)
+    if token.problem != "" { return Json { status: 0, error: token.problem } }
+    return ask(services, token.token, method, path, body)
+}
+
+// For what must hand the token itself on, such as a clone on another machine.
+// Empty when GitHub gives none.
+export func githubToken(services: ApiServices, installationId: number) string { return tokenFor(services, installationId).token }
+
+func reasonIn(body: string) string {
+    said := readJson(body)
+    if said.kind() != "object" { return substring(body, 0, 200) }
+    var parts: string[] = []
+    if said.text("message") != "" { parts.push(said.text("message")) }
+    for e in said.rows("errors") { if e.text("message") != "" { parts.push(e.text("message")) } }
+    return join(parts, "; ")
+}
+
+// `what` finishes the sentence "GitHub refused to …".
+func call(services: ApiServices, id: number, what: string, permission: string, method: string, path: string, body: Json) Gh {
+    token := tokenFor(services, id)
+    if token.problem != "" { return failed(id, 0, "Could not reach GitHub to " + what + ": " + token.problem, "") }
+    reply := ask(services, token.token, method, path, body)
+    status := reply.num("status")
+    if status == 0 { return failed(id, 0, "Could not reach GitHub to " + what + ": " + reply.text("error"), "") }
+    if went(reply) { return Gh { done: true, value: reply.text("body") != "" ? readJson(reply.text("body")) : Json {}, status, message: "", missing: "", installationId: id } }
+    reason := reasonIn(reply.text("body"))
+    if status == 401 || status == 403 { tokens.put("" + id, Json {}) }
+    if status == 403 && contains(toLower(reason), "not accessible by integration") {
+        return failed(id, 403, "The GitHub App installation has not been granted \"" + permission + "\" write access, so it cannot " + what + ". An owner of the GitHub account needs to approve the app's updated permissions.", permission)
+    }
+    if status == 404 { return failed(id, 404, "GitHub could not find that (or the app cannot see it) while trying to " + what + ".", "") }
+    if status == 410 { return failed(id, 410, "Issues are disabled on that repository, so GitHub refused to " + what + ".", "") }
+    return failed(id, status, "GitHub refused to " + what + " (HTTP " + status + ")" + (reason != "" ? ": " + reason : ""), "")
+}
+
+func answered(g: Gh, value: Json) Gh { return Gh { done: true, value, status: g.status, message: "", missing: "", installationId: g.installationId } }
+
+// GitHub's whole answer, for what only its headers or its status say.
+export func githubAnswer(services: ApiServices, id: number, path: string) Json {
+    token := tokenFor(services, id)
+    return token.problem != "" ? Json { status: 0, error: token.problem } : ask(services, token.token, "GET", path, jsonValue(null))
+}
+
+// The answer to a request that GitHub did not carry out.
+export func githubRefusal(services: ApiServices, g: Gh) HttpReply {
+    if g.missing != "" {
+        reply := githubApp(services, "GET", "/app/installations/" + g.installationId, jsonValue(null))
+        there := went(reply) ? readJson(reply.text("body")) : Json {}
+        orNull := (text: string) => text != "" ? jsonValue(text) : jsonValue(null)
+        return httpJson(409, Json { error: g.message, code: "github_permission_required", permissions: [g.missing], installationId: g.installationId, accountLogin: orNull(there.get("account").text("login")), manageUrl: orNull(there.text("html_url")) }, Json {})
+    }
+    for s in [400, 404, 409, 410, 422] { if g.status == s { return jsonError(400, g.message) } }
+    return jsonError(502, g.message)
+}
+
+// The installations an organization has connected and not removed since.
+export func connectedTo(services: ApiServices, orgId: string) Json[] {
+    return findRows(services.db, "SELECT DISTINCT installation_id AS id, account_login FROM github_installations WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY installation_id", [jsonValue(orgId)]).rows
+}
+
+export func isConnected(services: ApiServices, orgId: string, installationId: number) bool {
+    for row in connectedTo(services, orgId) { if row.num("id") == installationId { return true } }
+    return false
+}
+
+// Repositories ---------------------------------------------------------------
+
+export func repoNameFits(name: string) bool {
+    if !testPattern("^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$", "", name) { return false }
+    for part in split(name, "/") { if part == "." || part == ".." { return false } }
+    return true
+}
+
+// Relative, and without a way out of the repository.
+export func repoPathFits(path: string) bool {
+    if path == "" || contains(path, "\\") { return false }
+    for part in split(path, "/") { if part == "" || part == "." || part == ".." { return false } }
+    return true
+}
+
+func inUrl(path: string) string {
+    var out: string[] = []
+    for part in split(path, "/") { out.push(encodeUrlComponent(part)) }
+    return join(out, "/")
+}
+
+func home(repo: string) string { return "/repos/" + inUrl(repo) }
+
+func paged(services: ApiServices, id: number, what: string, permission: string, path: string, most: number, key: string) Gh {
+    var out: Json[] = []
+    var page = 1
+    for page <= most {
+        g := call(services, id, what, permission, "GET", path + (contains(path, "?") ? "&" : "?") + "per_page=100&page=" + page, jsonValue(null))
+        if !g.done { return g }
+        items := key != "" ? g.value.rows(key) : g.value.list()
+        for item in items { out.push(item) }
+        if items.length < 100 { break }
+        page = page + 1
+    }
+    return Gh { done: true, value: jsonValue(out), status: 200, message: "", missing: "", installationId: id }
+}
+
+// { id, fullName, defaultBranch, private }
+export func githubRepos(services: ApiServices, id: number) Gh {
+    g := paged(services, id, "list repositories", "metadata", "/installation/repositories", 10, "repositories")
+    if !g.done { return g }
+    var out: Json[] = []
+    for r in g.value.list() { out.push(Json { id: r.num("id"), fullName: r.text("full_name"), defaultBranch: r.text("default_branch"), private: r.flag("private") }) }
+    return answered(g, jsonValue(out))
+}
+
+export func githubDefaultBranch(services: ApiServices, id: number, repo: string) Gh {
+    g := call(services, id, "read the repository", "contents", "GET", home(repo), jsonValue(null))
+    return g.done ? answered(g, jsonValue(g.value.text("default_branch") != "" ? g.value.text("default_branch") : "main")) : g
+}
+
+export func githubBranches(services: ApiServices, id: number, repo: string) Gh {
+    g := paged(services, id, "list branches", "contents", home(repo) + "/branches", 5, "")
+    if !g.done { return g }
+    var out: string[] = []
+    for b in g.value.list() { if b.text("name") != "" { out.push(b.text("name")) } }
+    return answered(g, jsonValue(out))
+}
+
+export func githubBranchSha(services: ApiServices, id: number, repo: string, branch: string) Gh {
+    g := call(services, id, "read branch " + branch, "contents", "GET", home(repo) + "/git/ref/heads/" + inUrl(branch), jsonValue(null))
+    if !g.done { return g }
+    sha := g.value.get("object").text("sha")
+    return sha != "" ? answered(g, jsonValue(sha)) : failed(id, 0, "Branch " + branch + " has no head commit", "")
+}
+
+// The paths of the files, and whether GitHub left some out.
+export func githubTree(services: ApiServices, id: number, repo: string, sha: string) Gh {
+    g := call(services, id, "read the repository tree", "contents", "GET", home(repo) + "/git/trees/" + encodeUrlComponent(sha) + "?recursive=1", jsonValue(null))
+    if !g.done { return g }
+    var paths: string[] = []
+    for e in g.value.rows("tree") { if e.text("type") == "blob" { paths.push(e.text("path")) } }
+    return answered(g, Json { paths, truncated: g.value.flag("truncated") })
+}
+
+// Every file of a commit, as [{path, sha, size}], and whether GitHub left some
+// out. Links are not files here.
+export func githubBlobs(services: ApiServices, id: number, repo: string, sha: string) Gh {
+    g := call(services, id, "read the repository tree", "contents", "GET", home(repo) + "/git/trees/" + encodeUrlComponent(sha) + "?recursive=1", jsonValue(null))
+    if !g.done { return g }
+    var files: Json[] = []
+    for e in g.value.rows("tree") {
+        if e.text("type") != "blob" || e.text("mode") == "120000" || e.text("path") == "" || e.text("sha") == "" { continue }
+        files.push(Json { path: e.text("path"), sha: e.text("sha"), size: e.num("size") })
+    }
+    return answered(g, Json { files, truncated: g.value.flag("truncated") })
+}
+
+export struct Blob {
+    // Absent when GitHub no longer has it.
+    content: Bytes
+    problem: string
+}
+
+export func githubBlob(services: ApiServices, id: number, repo: string, sha: string) Blob {
+    g := call(services, id, "read a file", "contents", "GET", home(repo) + "/git/blobs/" + encodeUrlComponent(sha), jsonValue(null))
+    if !g.done { return Blob { content: noBytes(), problem: g.status == 404 ? "" : g.message } }
+    if g.value.get("content").kind() != "string" { return Blob { content: noBytes(), problem: "" } }
+    given := g.value.text("content")
+    if g.value.text("encoding") != "base64" { return Blob { content: utf8(given), problem: "" } }
+    packed := replace(given, "\n", "")
+    return Blob { content: packed == "" ? utf8("") : fromBase64(packed), problem: "" }
+}
+
+func originOf(url: string) string { return join(slice(split(url, "/"), 0, 3), "/") }
+
+// A commit as a tar, unpacked and handed over as it arrives: one request where
+// reading file by file would spend the installation's hourly budget. `onPart`
+// answers false to stop. "" when it came whole or was stopped.
+export func githubArchive(services: ApiServices, id: number, repo: string, sha: string, timeoutMs: number, onPart: async (part: Bytes) => bool) string {
+    token := tokenFor(services, id)
+    if token.problem != "" { return "Could not reach GitHub to download the repository: " + token.problem }
+    first := api() + home(repo) + "/tarball/" + encodeUrlComponent(sha)
+    var url = first
+    var hops = 0
+    for hops < 5 {
+        hops = hops + 1
+        var headers = Json { accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "infrawrench" }
+        // The download itself is on another host, which the token is not for.
+        if originOf(url) == originOf(first) { headers = headers.set("authorization", "Bearer " + token.token) }
+        unpack := gunzipStream()
+        var broken = false
+        var stopped = false
+        got := fetchStream(Json { method: "GET", url, headers, timeoutMs, okOnly: true }, (part: Bytes) => {
+            plain := gunzipPart(unpack, part)
+            if !plain.present() {
+                broken = true
+                return false
+            }
+            if !onPart(plain) {
+                stopped = true
+                return false
+            }
+            return true
+        })
+        status := got.num("status")
+        if stopped { return "" }
+        if broken { return "The repository's archive could not be unpacked" }
+        if status >= 300 && status < 400 && got.get("headers").text("location") != "" {
+            url = resolveUrl(got.get("headers").text("location"), url)
+            continue
+        }
+        if status != 0 && (status < 200 || status >= 300) {
+            if status == 401 || status == 403 { tokens.put("" + id, Json {}) }
+            return "GitHub refused to download the repository (HTTP " + status + ")"
+        }
+        if got.text("problem") != "" { return "Could not reach GitHub to download the repository: " + got.text("problem") }
+        rest := gunzipEnd(unpack)
+        if !rest.present() { return "The repository's archive ended early" }
+        _last := onPart(rest)
+        return ""
+    }
+    return "GitHub refused to download the repository (too many redirects)"
+}
+
+// GitHub's own short-lived link to a commit's source: {url} or {problem}.
+export func githubArchiveLink(services: ApiServices, id: number, repo: string, sha: string) Json {
+    reply := githubAnswer(services, id, "/repos/" + repo + "/tarball/" + encodeUrlComponent(sha))
+    link := reply.get("headers").text("location")
+    if reply.num("status") == 0 { return Json { problem: reply.text("error") } }
+    return reply.num("status") == 302 && link != "" ? Json { url: link } : Json { problem: "GitHub answered " + reply.num("status") + " for the commit's source archive" }
+}
+
+// { content, sha }, or null when there is no such file.
+export func githubFile(services: ApiServices, id: number, repo: string, path: string, branch: string) Gh {
+    g := call(services, id, "read " + path, "contents", "GET", home(repo) + "/contents/" + inUrl(path) + "?ref=" + encodeUrlComponent(branch), jsonValue(null))
+    if !g.done { return g.status == 404 ? answered(g, jsonValue(null)) : g }
+    if g.value.text("type") != "file" || g.value.text("sha") == "" { return answered(g, jsonValue(null)) }
+    // Past a megabyte GitHub names a file without its contents.
+    if g.value.text("encoding") == "none" { return failed(id, 422, path + " is too large to read", "") }
+    packed := replace(g.value.text("content"), "\n", "")
+    body := packed == "" ? utf8("") : fromBase64(packed)
+    return body.validUtf8() ? answered(g, Json { content: body.text(), sha: g.value.text("sha") }) : failed(id, 422, path + " is not a text file", "")
+}
+
+export func githubCreateBranch(services: ApiServices, id: number, repo: string, branch: string, sha: string) Gh {
+    return call(services, id, "create a branch", "contents", "POST", home(repo) + "/git/refs", Json { ref: "refs/heads/" + branch, sha })
+}
+
+// { commitSha, commitUrl }. `sha` is of the file being replaced, "" for a new one.
+export func githubPutFile(services: ApiServices, id: number, repo: string, path: string, branch: string, content: string, sha: string, message: string) Gh {
+    body := Json { message, content: utf8(content).base64(), branch }
+    g := call(services, id, "commit " + path, "contents", "PUT", home(repo) + "/contents/" + inUrl(path), sha != "" ? body.set("sha", sha) : body)
+    if !g.done { return g }
+    commit := g.value.get("commit")
+    return answered(g, Json { commitSha: commit.text("sha"), commitUrl: commit.text("html_url") })
+}
+
+// { number, url }. Left for a person to merge.
+export func githubPullRequest(services: ApiServices, id: number, repo: string, title: string, head: string, base: string, body: string) Gh {
+    g := call(services, id, "open the pull request", "pull_requests", "POST", home(repo) + "/pulls", Json { title: substring(title, 0, 256), head, base, body })
+    if !g.done { return g }
+    if g.value.num("number") <= 0 || g.value.text("html_url") == "" { return failed(id, 0, "GitHub accepted the pull request but returned no number", "") }
+    return answered(g, Json { number: g.value.num("number"), url: g.value.text("html_url") })
+}
+
+// Issues ---------------------------------------------------------------------
+
+func issueOf(v: Json) Json { return Json { number: v.num("number"), url: v.text("html_url"), state: v.text("state") == "closed" ? "closed" : "open" } }
+
+export func githubCreateIssue(services: ApiServices, id: number, repo: string, title: string, body: string, labels: string[], assignees: string[]) Gh {
+    var given = Json { title: substring(title, 0, 256), body }
+    if labels.length > 0 { given = given.set("labels", labels) }
+    if assignees.length > 0 { given = given.set("assignees", assignees) }
+    g := call(services, id, "create the issue", "issues", "POST", home(repo) + "/issues", given)
+    if !g.done { return g }
+    return g.value.num("number") > 0 && g.value.text("html_url") != "" ? answered(g, issueOf(g.value)) : failed(id, 0, "GitHub accepted the issue but returned no number", "")
+}
+
+// The issue as GitHub describes it, or null once it is gone.
+export func githubIssue(services: ApiServices, id: number, repo: string, number: number) Gh {
+    g := call(services, id, "read the issue's status", "issues", "GET", home(repo) + "/issues/" + number, jsonValue(null))
+    return !g.done && g.status == 404 ? answered(g, jsonValue(null)) : g
+}
+
+export func githubComment(services: ApiServices, id: number, repo: string, number: number, body: string) Gh {
+    return call(services, id, "comment on the issue", "issues", "POST", home(repo) + "/issues/" + number + "/comments", Json { body })
+}
+
+export func githubCloseIssue(services: ApiServices, id: number, repo: string, number: number) Gh {
+    return call(services, id, "close the issue", "issues", "PATCH", home(repo) + "/issues/" + number, Json { state: "closed", state_reason: "completed" })
+}
+
+// An open issue that carries our mark, or null. A search that fails finds
+// nothing, unless the app may not search at all.
+export func githubFindIssue(services: ApiServices, id: number, repo: string, marker: string) Gh {
+    q := "repo:" + repo + " is:issue is:open in:body \"" + replace(marker, "\"", "") + "\""
+    g := call(services, id, "search issues", "issues", "GET", "/search/issues?q=" + encodeUrlComponent(q) + "&per_page=5", jsonValue(null))
+    if !g.done { return g.missing != "" ? g : answered(g, jsonValue(null)) }
+    for item in g.value.rows("items") { if item.text("state") == "open" && item.num("number") > 0 && item.text("html_url") != "" { return answered(g, issueOf(item)) } }
+    return answered(g, jsonValue(null))
+}
+
+export func githubLabels(services: ApiServices, id: number, repo: string) Gh {
+    g := paged(services, id, "list labels", "issues", home(repo) + "/labels", 5, "")
+    if !g.done { return g }
+    var out: Json[] = []
+    for l in g.value.list() { if l.text("name") != "" { out.push(Json { name: l.text("name"), color: l.text("color"), description: l.text("description") != "" ? l.get("description") : jsonValue(null) }) } }
+    return answered(g, jsonValue(out))
+}
+
+export func githubAssignees(services: ApiServices, id: number, repo: string) Gh {
+    g := paged(services, id, "list assignees", "issues", home(repo) + "/assignees", 5, "")
+    if !g.done { return g }
+    var out: Json[] = []
+    for a in g.value.list() { if a.text("login") != "" { out.push(Json { login: a.text("login"), avatarUrl: a.text("avatar_url") != "" ? a.get("avatar_url") : jsonValue(null) }) } }
+    return answered(g, jsonValue(out))
+}
+
+export func githubDeleteFile(services: ApiServices, id: number, repo: string, path: string, branch: string, sha: string, message: string) Gh {
+    return call(services, id, "delete " + path, "contents", "DELETE", home(repo) + "/contents/" + inUrl(path), Json { message, sha, branch })
+}
+
+// Connecting an installation -------------------------------------------------
+
+const STATE_MS = 3600000
+
+func web() string {
+    given := trim(envGet("GITHUB_APP_WEB_URL"))
+    return given != "" ? given : "https://github.com"
+}
+
+export func githubSignInConfigured() bool { return trim(envGet("GITHUB_APP_CLIENT_ID")) != "" && trim(envGet("GITHUB_APP_CLIENT_SECRET")) != "" }
+
+func stateMac(payload: string) Bytes {
+    key := digestBytes("sha256", utf8(replace(envGet("GITHUB_APP_PRIVATE_KEY"), "\\n", "\n")))
+    return hmacBytes("sha256", key, utf8(payload))
+}
+
+func unpadded(b: Bytes) string { return replace(replace(replace(b.base64(), "+", "-"), "/", "_"), "=", "") }
+
+func fromUrlText(text: string) Bytes {
+    plain := replace(replace(text, "-", "+"), "_", "/")
+    return fromBase64(plain + substring("====", 0, (4 - len(plain) % 4) % 4))
+}
+
+// What GitHub hands back to us unchanged: who asked, for which organization.
+// "" when the app has no key to sign with.
+export func installState(services: ApiServices, orgId: string, userId: string, returnTo: string, installationId: number) string {
+    if !githubConfigured() { return "" }
+    var payload = Json { o: orgId, u: userId, n: unpadded(randomBytes(16)), e: currentMillis(services) + STATE_MS }
+    if returnTo != "" { payload = payload.set("r", returnTo) }
+    if installationId > 0 { payload = payload.set("i", installationId) }
+    said := payload.encode()
+    return urlText(said) + "." + unpadded(stateMac(said))
+}
+
+// { o, u, r, i } or an empty value for one that is forged, altered or old.
+export func readInstallState(services: ApiServices, state: string) Json {
+    parts := split(state, ".")
+    if !githubConfigured() || parts.length != 2 || parts[0] == "" || parts[1] == "" { return Json {} }
+    raw := fromUrlText(parts[0])
+    if !raw.present() || !raw.validUtf8() { return Json {} }
+    if !timingSafeEqual(parts[1], unpadded(stateMac(raw.text()))) { return Json {} }
+    v := readJson(raw.text())
+    fresh := v.get("e").kind() == "number" && v.num("e") > currentMillis(services)
+    return fresh && v.text("o") != "" && v.text("u") != "" && v.text("n") != "" ? v : Json {}
+}
+
+export func githubAuthorizeUrl(back: string, state: string) string {
+    return web() + "/login/oauth/authorize?client_id=" + encodeUrlComponent(trim(envGet("GITHUB_APP_CLIENT_ID"))) + "&redirect_uri=" + encodeUrlComponent(back) + "&state=" + encodeUrlComponent(state)
+}
+
+// Whether the person GitHub sent back with this code can use the installation.
+// Its number alone proves nothing: anyone can type one. "" when they can.
+export func githubOwnership(services: ApiServices, code: string, back: string, id: number) string {
+    reply := requestOwn(services, "POST", web() + "/login/oauth/access_token", Json { accept: "application/json", "content-type": "application/json", "user-agent": "infrawrench" }, Json {
+        client_id: trim(envGet("GITHUB_APP_CLIENT_ID")),
+        client_secret: trim(envGet("GITHUB_APP_CLIENT_SECRET")),
+        code,
+        redirect_uri: back
+    }.encode())
+    token := went(reply) ? readJson(reply.text("body")).text("access_token") : ""
+    if token == "" { return "GitHub did not accept the sign-in (" + reply.num("status") + ")" }
+    var page = 1
+    for page <= 10 {
+        listed := ask(services, token, "GET", "/user/installations?per_page=100&page=" + page, jsonValue(null))
+        if !went(listed) { return "GitHub user installations failed (" + listed.num("status") + ")" }
+        items := readJson(listed.text("body")).rows("installations")
+        for item in items { if item.num("id") == id { return "" } }
+        if items.length < 100 { break }
+        page = page + 1
+    }
+    return "installation " + id + " is not accessible to the authorizing GitHub user"
+}
+
+// Records the installation. One that is live in another organization is never
+// taken from it. Returns why not, or "".
+export func linkInstallation(services: ApiServices, orgId: string, userId: string, id: number) string {
+    reply := githubApp(services, "GET", "/app/installations/" + id, jsonValue(null))
+    account := went(reply) ? readJson(reply.text("body")).get("account") : Json {}
+    orNull := (text: string) => text != "" ? jsonValue(text) : jsonValue(null)
+    login := orNull(account.text("login"))
+    kind := orNull(account.text("type"))
+    now := jsonValue(isoAt(currentUnixSec(services)))
+    held := findRow(services.db, "SELECT id, organization_id, created_by_user_id, CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END AS live FROM github_installations WHERE installation_id = $1", [jsonValue(id)])
+    if held.problem != "" { return held.problem }
+    if held.row.text("id") == "" {
+        made := findRow(services.db, "INSERT INTO github_installations (id, organization_id, installation_id, account_login, account_type, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id", [jsonValue(uuid()), jsonValue(orgId), jsonValue(id), login, kind, jsonValue(userId), now, now])
+        return made.problem
+    }
+    ours := held.row.text("organization_id") == orgId
+    taken := "installation " + id + " is connected to another organization"
+    if !ours && held.row.num("live") == 1 { return taken }
+    // Conditional on what was read, so another organization cannot slip in.
+    saved := findRow(services.db, "UPDATE github_installations SET organization_id = $1, account_login = $2, account_type = $3, created_by_user_id = $4, deleted_at = NULL, updated_at = $5 WHERE id = $6 AND organization_id = $7" + (ours ? "" : " AND deleted_at IS NOT NULL") + " RETURNING id", [jsonValue(orgId), login, kind, ours ? orNull(held.row.text("created_by_user_id")) : jsonValue(userId), now, held.row.get("id"), held.row.get("organization_id")])
+    if saved.problem != "" { return saved.problem }
+    return saved.row.text("id") != "" ? "" : taken
+}
+
+// Pull requests ------------------------------------------------------------
+
+// How the app is installed: { account, permissions, suspended_at, html_url }, or null.
+export func githubInstallation(services: ApiServices, id: number) Json {
+    reply := githubApp(services, "GET", "/app/installations/" + id, jsonValue(null))
+    return went(reply) ? readJson(reply.text("body")) : jsonValue(null)
+}
+
+// { number, title, url, headSha, baseSha }, or null.
+func pullOf(p: Json) Json {
+    if p.num("number") == 0 || p.get("head").text("sha") == "" || p.get("base").text("sha") == "" { return jsonValue(null) }
+    return Json { number: p.num("number"), title: p.text("title"), url: p.text("html_url"), headSha: p.get("head").text("sha"), baseSha: p.get("base").text("sha") }
+}
+
+// The open ones, the last updated first.
+export func githubOpenPulls(services: ApiServices, id: number, repo: string, most: number) Gh {
+    g := call(services, id, "list pull requests", "pull_requests", "GET", home(repo) + "/pulls?state=open&sort=updated&direction=desc&per_page=" + most, jsonValue(null))
+    if !g.done { return g }
+    var out: Json[] = []
+    for p in g.value.list() { if pullOf(p).present() { out.push(pullOf(p)) } }
+    return answered(g, jsonValue(out))
+}
+
+export func githubPull(services: ApiServices, id: number, repo: string, number: number) Gh {
+    g := call(services, id, "read the pull request", "pull_requests", "GET", home(repo) + "/pulls/" + number, jsonValue(null))
+    if !g.done { return g.status == 404 ? answered(g, jsonValue(null)) : g }
+    return answered(g, pullOf(g.value))
+}
+
+// The commit a pull request's list of files is relative to, or "".
+export func githubMergeBase(services: ApiServices, id: number, repo: string, base: string, head: string) string {
+    g := call(services, id, "compare the pull request's commits", "contents", "GET", home(repo) + "/compare/" + encodeUrlComponent(base) + "..." + encodeUrlComponent(head) + "?per_page=1", jsonValue(null))
+    return g.done ? g.value.get("merge_base_commit").text("sha") : ""
+}
+
+// { files: [{ path, status, previous }], truncated }
+export func githubPullFiles(services: ApiServices, id: number, repo: string, number: number) Gh {
+    g := paged(services, id, "list the pull request's files", "pull_requests", home(repo) + "/pulls/" + number + "/files", 3, "")
+    if !g.done { return g }
+    var files: Json[] = []
+    for f in g.value.list() {
+        if f.text("filename") != "" { files.push(Json { path: f.text("filename"), status: f.text("status") != "" ? f.text("status") : "modified", previous: f.text("previous_filename") }) }
+    }
+    return answered(g, Json { files, truncated: g.value.list().length >= 300 })
+}
+
+// { id, url }
+func madeOf(g: Gh, what: string) Gh {
+    if !g.done { return g }
+    if g.value.num("id") == 0 { return failed(g.installationId, g.status, "GitHub returned no " + what + " id.", "") }
+    return answered(g, Json { id: g.value.num("id"), url: g.value.text("html_url") })
+}
+
+export func githubStartCheck(services: ApiServices, id: number, repo: string, name: string, headSha: string, ours: string, detailsUrl: string) Gh {
+    body := Json { name, head_sha: headSha, status: "in_progress", external_id: ours, started_at: isoAt(currentUnixSec(services)) }
+    return madeOf(call(services, id, "create the check run", "checks", "POST", home(repo) + "/check-runs", detailsUrl != "" ? body.set("details_url", jsonValue(detailsUrl)) : body), "check run")
+}
+
+// `output`: { title, summary, annotations? }
+export func githubEndCheck(services: ApiServices, id: number, repo: string, check: number, conclusion: string, output: Json, detailsUrl: string) Gh {
+    body := Json { status: "completed", conclusion, completed_at: isoAt(currentUnixSec(services)), output }
+    return call(services, id, "update the check run", "checks", "PATCH", home(repo) + "/check-runs/" + check, detailsUrl != "" ? body.set("details_url", jsonValue(detailsUrl)) : body)
+}
+
+// Puts our one comment on a pull request, or brings it up to date. `known` is
+// its id when we have posted it before, otherwise 0.
+export func githubPullComment(services: ApiServices, id: number, repo: string, number: number, known: number, marker: string, body: string) Gh {
+    comments := home(repo) + "/issues/" + number + "/comments"
+    var ours = known
+    if ours == 0 {
+        there := paged(services, id, "read the pull request comments", "pull_requests", comments, 3, "")
+        if !there.done { return there }
+        for c in there.value.list() { if ours == 0 && contains(c.text("body"), marker) { ours = c.num("id") } }
+    }
+    if ours != 0 {
+        g := call(services, id, "update the pull request comment", "pull_requests", "PATCH", home(repo) + "/issues/comments/" + ours, Json { body })
+        if g.done || g.status != 404 { return madeOf(g, "comment") }
+    }
+    return madeOf(call(services, id, "comment on the pull request", "pull_requests", "POST", comments, Json { body }), "comment")
+}
+
+// Deployments --------------------------------------------------------------
+
+// The repositories that are still in use, as GitHub describes them. A page that
+// fails after the first leaves the ones before it.
+export func githubActiveRepos(services: ApiServices, id: number) Gh {
+    var out: Json[] = []
+    var page = 1
+    for page <= 5 {
+        g := call(services, id, "list repositories", "metadata", "GET", "/installation/repositories?per_page=100&page=" + page, jsonValue(null))
+        if !g.done && page == 1 { return g }
+        items := g.value.rows("repositories")
+        for r in items { if !r.flag("archived") && r.text("pushed_at") != "" && r.text("full_name") != "" { out.push(r) } }
+        if items.length < 100 { break }
+        page = page + 1
+    }
+    return Gh { done: true, value: jsonValue(out), status: 200, message: "", missing: "", installationId: id }
+}
+
+// When a commit was written, or "" when it does not say.
+export func githubCommitTime(services: ApiServices, id: number, repo: string, sha: string) Gh {
+    g := call(services, id, "read a commit", "contents", "GET", home(repo) + "/commits/" + encodeUrlComponent(sha), jsonValue(null))
+    if !g.done { return g }
+    commit := g.value.get("commit")
+    return answered(g, jsonValue(commit.get("author").text("date") != "" ? commit.get("author").text("date") : commit.get("committer").text("date")))
+}
+
+// The newest deployments, as GitHub describes them.
+export func githubDeployments(services: ApiServices, id: number, repo: string, most: number) Gh {
+    return call(services, id, "list deployments", "deployments", "GET", home(repo) + "/deployments?per_page=" + most, jsonValue(null))
+}
+
+// How a deployment stands now: its latest status, or an empty value.
+export func githubDeploymentStatus(services: ApiServices, id: number, repo: string, deployment: number) Gh {
+    g := call(services, id, "read a deployment's status", "deployments", "GET", home(repo) + "/deployments/" + deployment + "/statuses?per_page=1", jsonValue(null))
+    if !g.done { return g }
+    return answered(g, g.value.list().length > 0 ? g.value.at(0) : Json {})
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { set as envSet } from "std/env"
+    import { contains } from "std/str"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func only_the_owner_of_an_installation_can_connect_it() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        for org in ["o", "p"] { assertEq(match sqlExec(db, "INSERT INTO organizations (id, display_name) VALUES ($1, $1)", [jsonValue(org)]) { ok(_) => "", err(e) => e.message }, "") }
+        envSet("GITHUB_APP_ID", "1")
+        envSet("GITHUB_APP_PRIVATE_KEY", "not a real key")
+        envSet("GITHUB_APP_CLIENT_ID", "id")
+        envSet("GITHUB_APP_CLIENT_SECRET", "secret")
+        clock := [1766656800]
+        services := ApiServices {
+            db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "https://app.test",
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                if contains(req.text("url"), "access_token") { return Json { status: 200, body: contains(req.text("body"), "good") ? "{\"access_token\":\"t\"}" : "{\"error\":\"bad\"}" } }
+                return Json { status: 200, body: "{\"installations\":[{\"id\":7}]}" }
+            } } },
+            nowSec: () => clock[0]
+        }
+        state := installState(services, "o", "u", "agents", 7)
+        read := readInstallState(services, state)
+        assertEq(read.text("o") + read.text("u") + read.text("r") + read.num("i"), "ouagents7")
+        parts := split(state, ".")
+        assertEq(readInstallState(services, urlText("{\"o\":\"p\",\"u\":\"u\",\"n\":\"n\",\"e\":99999999999999}") + "." + parts[1]).text("o"), "")
+        assertEq(readInstallState(services, parts[0]).text("o"), "")
+        clock[0] = clock[0] + 3601
+        assertEq(readInstallState(services, state).text("o"), "")
+
+        assertEq(githubOwnership(services, "good", "https://app.test/x", 7), "")
+        assert(contains(githubOwnership(services, "good", "https://app.test/x", 8), "not accessible"))
+        assert(contains(githubOwnership(services, "stolen", "https://app.test/x", 7), "did not accept"))
+
+        assertEq(linkInstallation(services, "o", "u", 7), "")
+        assertEq(linkInstallation(services, "o", "u", 7), "")
+        assert(contains(linkInstallation(services, "p", "v", 7), "another organization"))
+        assert(isConnected(services, "o", 7) && !isConnected(services, "p", 7))
+        assertEq(match sqlExec(db, "UPDATE github_installations SET deleted_at = '2025-01-01T00:00:00.000Z'", []) { ok(_) => "", err(e) => e.message }, "")
+        assertEq(linkInstallation(services, "p", "v", 7), "")
+        assert(isConnected(services, "p", 7) && !isConnected(services, "o", 7))
+    }
+}

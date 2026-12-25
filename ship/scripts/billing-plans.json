@@ -1,0 +1,45 @@
+{
+  "billing-prepaid": {
+    "subscription": null,
+    "capacity": { "seats": 4, "purchasable": true, "slots": [], "termMonths": 24, "priceUsd": 100 }
+  },
+  "billing-monthly": {
+    "subscription": {
+      "status": "active",
+      "seatCount": 3,
+      "currentPeriodEnd": "2027-01-01T12:00:00Z"
+    },
+    "capacity": {
+      "seats": 2,
+      "purchasable": false,
+      "termMonths": 12,
+      "priceUsd": 50,
+      "slots": [
+        {
+          "id": "future",
+          "quantity": 2,
+          "status": "active",
+          "startsAt": "2026-01-01T12:00:00Z",
+          "expiresAt": "2099-01-01T12:00:00Z",
+          "amountPaidCents": 10000
+        },
+        {
+          "id": "past",
+          "quantity": 1,
+          "status": "active",
+          "startsAt": "2024-01-01T12:00:00Z",
+          "expiresAt": "2025-01-01T12:00:00Z",
+          "amountPaidCents": 5025
+        },
+        {
+          "id": "returned",
+          "quantity": 1,
+          "status": "refunded",
+          "startsAt": "2025-01-01T12:00:00Z",
+          "expiresAt": "2099-01-01T12:00:00Z",
+          "amountPaidCents": null
+        }
+      ]
+    }
+  }
+}

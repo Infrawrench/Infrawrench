@@ -1,0 +1,119 @@
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { SettingsHost } from "./operations"
+import { inviteRole, loadTeamDirectory, runTeamAction, teamAction } from "./team/model"
+import { Members, Invitations } from "./team/Tables"
+
+export func TeamSection(host: SettingsHost, directory: Json,
+    upgrade: () => void, openChecklist: (id: string) => void) {
+    scope := host.scope
+    canInvite := hasOrgPermission(host.grants,"team:invite")
+    canChange := hasOrgPermission(host.grants,"team:role:write")
+    canRemove := hasOrgPermission(host.grants,"team:remove")
+    var current = ""
+    var data = Json {}
+    var email = ""
+    var selected = ""
+    var removing = ""
+    var busy = ""
+    var feedback = Json {}
+    if current != scope {
+        current = scope
+        data = directory
+        email = ""; selected = ""; removing = ""; busy = ""; feedback = Json {}
+    }
+    chosen := inviteRole(data,selected)
+    question := feedback.text("question")
+    locked := busy != "" || question != ""
+    // Keep unsent invitation fields mounted across a directory retry.
+    refresh := () => {
+        spawn (() => {
+            refreshed := loadTeamDirectory(host.org,host.token)
+            if current == scope { data = refreshed; busy = "" }
+        })()
+    }
+    retry := () => {
+        if current != scope || locked { return }
+        busy = "reload"
+        removing = ""
+        refresh()
+    }
+    run := (kind: string, id: string, roleId: string) => {
+        if current != scope || busy != "" || (kind == "buy") != (question != "") { return }
+        if kind == "remove" && removing != id { return }
+        request := teamAction(data,host.grants,kind,id,roleId,email)
+        if request.text("path") == "" { return }
+        busy = kind
+        removing = ""
+        feedback = Json {}
+        spawn (() => {
+            result := runTeamAction(host,request)
+            if current != scope { return }
+            if result.text("error") != "" || result.text("question") != "" {
+                feedback = result
+                busy = ""
+                return
+            }
+            if result.text("checklist") != "" {
+                busy = ""
+                openChecklist(result.text("checklist"))
+                return
+            }
+            if kind == "invite" || kind == "buy" { email = "" }
+            refresh()
+        })()
+    }
+    choices := data.rows("assignable")
+    pending := data.rows("pending")
+    return (
+        <div class="flex flex-col gap-6 shrink-0">
+            {canInvite ? (
+                <div class="border border-border rounded-xl p-4 flex flex-col">
+                    <h2 class="text-sm font-medium text-on-surface-secondary mb-3">Invite a member</h2>
+                    <div class="flex items-center gap-3">
+                        <input id="team-invite-email" type="email" ariaLabel="Invite email address" disabled={locked}
+                            value={email} placeholder="email@example.com" onInput={(v) => { email = v }}
+                            onSubmit={() => { run("invite","",chosen) }}
+                            class="flex-1 min-w-0 rounded-lg border border-border-strong bg-surface-overlay px-3 py-2 text-sm text-on-surface-secondary placeholder:text-on-surface-faint" />
+                        <select id="team-invite-role" ariaLabel="Invite role" value={chosen} disabled={locked || choices.length == 0}
+                            class="w-[105px] h-[38px] rounded-lg border border-border-strong bg-surface-overlay px-3 text-sm text-on-surface-secondary"
+                            onChange={(v: string) => { selected = v }}>
+                            {chosen == "" ? <option value="">Select role</option> : null}
+                            {choices.map((r) => (<option value={r.text("id")}>{r.text("name")}</option>))}
+                        </select>
+                        <button class="h-[38px] px-4 py-2 rounded-lg bg-accent text-on-accent text-sm font-medium hover:bg-accent-hover disabled:opacity-50"
+                            disabled={locked || chosen == ""} onClick={() => { run("invite","",chosen) }}>
+                            {busy == "invite" || busy == "buy" ? "Inviting..." : "Invite"}
+                        </button>
+                    </div>
+                    {feedback.text("error") != "" ? (
+                        <div class="flex flex-wrap items-center gap-1 mt-2 text-xs" role="alert">
+                            <p class="text-danger whitespace-normal">{feedback.text("error")}</p>
+                            {feedback.flag("upgrade") ? <button class="text-info hover:text-info-strong underline" onClick={upgrade}>Upgrade to Pro</button> : null}
+                        </div>
+                    ) : null}
+                    {question != "" ? (
+                        <div role="alert" class="flex flex-col gap-2 mt-3 rounded-lg border border-border p-3">
+                            <p class="text-sm whitespace-normal">{question}</p>
+                            <div class="flex items-center justify-end gap-2">
+                                <button class="px-3 py-1.5 text-sm border border-border rounded-lg" onClick={() => { feedback = Json {} }}>Cancel</button>
+                                <button class="px-3 py-1.5 text-sm bg-accent text-on-accent rounded-lg" onClick={() => { run("buy","",chosen) }}>Add seat and invite</button>
+                            </div>
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+            {data.text("issue") != "" ? (
+                <div class="flex items-center gap-3 text-sm">
+                    <p role="alert" class="text-danger whitespace-normal">{data.text("issue")}</p>
+                    <button class="text-info hover:text-info-strong underline shrink-0" disabled={locked} onClick={retry}>{busy == "reload" ? "Retrying…" : "Retry"}</button>
+                </div>
+            ) : null}
+            {!canInvite && feedback.text("error") != "" ? <p role="alert" class="text-danger text-xs whitespace-normal">{feedback.text("error")}</p> : null}
+            <Members data={data} canChangeRoles={canChange} canRemove={canRemove} busy={locked} removing={removing}
+                confirm={(id: string) => { removing = id }} run={run} />
+            {pending.length > 0 ? (
+                <Invitations rows={pending} canInvite={canInvite} busy={locked} revoke={(id: string) => { run("revoke",id,"") }} />
+            ) : null}
+        </div>
+    )
+}

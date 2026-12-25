@@ -1,0 +1,64 @@
+import { jsonValue } from "std/json"
+import { finite } from "std/math"
+import {
+    hoursPerMonth,
+    findLinodeType,
+    regionalPrice,
+    simpleType
+} from "./pricing"
+
+func hourlyOf(p: Json) Json {
+    h := p.get("hourly")
+    if h.kind() == "number" && finite(h.asNum()) {
+        return jsonValue(h.asNum())
+    }
+    m := p.get("monthly")
+    if m.kind() == "number" && finite(m.asNum()) {
+        return jsonValue(m.asNum() / hoursPerMonth())
+    }
+    return jsonValue(null)
+}
+
+func controlPlaneType(cluster: Json) string {
+    if cluster.text("tier") == "enterprise" { return "lke-e" }
+    cp := cluster.get("control_plane")
+    if cp.kind() == "object" && cp.flag("high_availability") { return "lke-ha" }
+    return "lke-sa"
+}
+
+export func buildLkeNodeRates(cluster: Json, pools: Json[], catalog: Json) string {
+    region := cluster.text("region")
+    var byInstanceType = Json {}
+    var count = 0
+    for p in pools {
+        pType := p.text("type")
+        if pType == "" { continue }
+        hourly := regionalPrice(findLinodeType(catalog, pType), region).get("hourly")
+        if hourly.kind() == "number" && finite(hourly.asNum()) {
+            byInstanceType = byInstanceType.set(pType, jsonValue(hourly.asNum()))
+            count = count + 1
+        }
+    }
+    if count == 0 { return "" }
+
+    cpHourly := hourlyOf(regionalPrice(simpleType(catalog.rows("lkeTypes"), controlPlaneType(cluster)), region))
+    lbHourly := hourlyOf(regionalPrice(simpleType(catalog.rows("nodeBalancerTypes"), "nodebalancer"), region))
+    volMonthly := regionalPrice(simpleType(catalog.rows("volumeTypes"), "volume"), region).get("monthly")
+
+    var payload = Json {
+        currency: "USD",
+        source: "billed",
+        byInstanceType,
+        byNodeName: Json {}
+    }
+    if cpHourly.kind() == "number" {
+        payload = payload.set("controlPlaneHourly", jsonValue(cpHourly.asNum()))
+    }
+    if lbHourly.kind() == "number" {
+        payload = payload.set("loadBalancerHourly", jsonValue(lbHourly.asNum()))
+    }
+    if volMonthly.kind() == "number" && finite(volMonthly.asNum()) {
+        payload = payload.set("storageGiBMonth", Json { "*": volMonthly.asNum() })
+    }
+    return payload.encode()
+}

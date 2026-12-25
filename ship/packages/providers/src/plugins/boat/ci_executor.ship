@@ -1,0 +1,255 @@
+import { jsonValue } from "std/json"
+import { trim, join } from "std/str"
+import { ceil, max, min } from "std/math"
+import { includes } from "std/collections"
+import { ciComputeKey, ciJobTag, pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { boatGet, boatPost, boatDelete, listSandboxesPaged } from "./api"
+import { sandboxSizes } from "./sizes"
+
+export func ciDefaultMachine() string { return "default" }
+export func bootstrapPath() string { return "/tmp/iwci-bootstrap.sh" }
+func maxTtlSeconds() number { return 2592000 }
+
+func permRead() Json {
+    return Json { permission: "sandbox.read", label: "Follow the job's sandbox and find leftovers" }
+}
+
+func permDelete() Json {
+    return Json { permission: "sandbox.delete-own", label: "Delete the job's sandbox when it ends (or sandbox.delete)" }
+}
+
+export func machineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+func sizeIds() string[] {
+    var out: string[] = []
+    for s in sandboxSizes() { out.push(s.text("id")) }
+    return out
+}
+
+export func setupScript(maxSeconds: number) string {
+    seconds := max(60, ceil(maxSeconds))
+    return join([
+        "#!/bin/bash",
+        "# Infrawrench CI: run the job as root, stopped at its deadline.",
+        "exec sudo -n timeout -k 15 " + seconds + " bash " + bootstrapPath(),
+        ""
+    ], "\n")
+}
+
+export func createCiBody(spec: Json) Json {
+    machine := spec.text("machine") != "" ? trim(spec.text("machine")) : ciDefaultMachine()
+    valid := sizeIds()
+    if !includes(valid, machine) {
+        return Json {
+            ok: false,
+            body: Json {},
+            error: "`cloud.machine` for a boat sandbox is one of " + join(valid, ", ") + ", not " + machine + "."
+        }
+    }
+    maxSec := spec.get("maxSeconds").kind() == "number" ? spec.num("maxSeconds") : 3600
+    ttl := min(maxTtlSeconds(), max(60, ceil(maxSec)))
+    labels := spec.get("tags").kind() == "object" ? spec.get("tags") : Json {}
+    var body = Json {
+        name: machineName(spec),
+        "type": machine,
+        ttlSeconds: ttl,
+        labels,
+        noEnv: true,
+        snapshots: false,
+        monitoring: false,
+        visibility: "private",
+        files: [Json { path: bootstrapPath(), content: spec.text("bootstrap"), encoding: "utf8" }],
+        setupScript: setupScript(maxSec)
+    }
+    image := spec.text("image")
+    if image != "" {
+        body = body.set("from", jsonValue(image))
+    }
+    return Json { ok: true, body, error: "" }
+}
+
+func handleOf(sandbox: Json) Json {
+    id := sandbox.text("id")
+    return Json { id, label: "boat sandbox " + id }
+}
+
+export func boatCiPreflight(cfg: Json, httpService: HttpHostServices, kind: string) Json {
+    if kind != "vm" {
+        return Json { ok: false, error: "boat runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    var missing: Json[] = []
+    var problems: string[] = []
+
+    readRes := boatGet(cfg, httpService, "/sandboxes", Json { limit: 1, namePrefix: "iwci-" })
+    if !readRes.flag("ok") {
+        if readRes.num("status") == 403 {
+            missing.push(permRead())
+        } else {
+            problems.push("boat refused a read: " + readRes.text("error"))
+        }
+    }
+
+    delRes := boatDelete(cfg, httpService, "/sandboxes/" + pathEncode("bx_22222222"), Json {
+        "X-Ascii-Confirm-Delete": "bx_22222222"
+    })
+    if !delRes.flag("ok") && delRes.text("code") == "api_key_action_forbidden" {
+        missing.push(permDelete())
+    }
+
+    limitsRes := boatGet(cfg, httpService, "/limits", Json {})
+    if limitsRes.flag("ok") {
+        limits := limitsRes.get("body")
+        if limits.kind() == "object" && limits.get("canStart").kind() == "boolean" && !limits.flag("canStart") {
+            reason := limits.text("startBlockedReason")
+            suffix := reason != "" ? ": " + reason : ""
+            problems.push("boat will not start sandboxes on this account now" + suffix + ". Check the plan and wallet in the boat dashboard.")
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems
+        },
+        error: ""
+    }
+}
+
+func findSandbox(cfg: Json, httpService: HttpHostServices, spec: Json) Json {
+    tags := spec.get("tags")
+    job := tags.kind() == "object" ? tags.text(ciJobTag()) : ""
+    var q = Json { name: machineName(spec) }
+    if job != "" {
+        q = q.set("label", jsonValue([ciJobTag() + "=" + job]))
+    }
+    res := boatGet(cfg, httpService, "/sandboxes", q)
+    if !res.flag("ok") {
+        return Json { ok: false, found: null, error: res.text("error") }
+    }
+    for s in res.get("body").rows("sandboxes") {
+        if s.text("state") != "cancelled" {
+            return Json { ok: true, found: s, error: "" }
+        }
+    }
+    return Json { ok: true, found: null, error: "" }
+}
+
+export func boatCiStart(cfg: Json, httpService: HttpHostServices, spec: Json) Json {
+    kind := spec.text("kind")
+    if kind != "vm" {
+        return Json { ok: false, handle: null, error: "boat runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    if spec.text("gpu") != "" {
+        return Json { ok: false, handle: null, error: "boat sandboxes have no GPUs; leave `cloud.gpu` out." }
+    }
+    bodyRes := createCiBody(spec)
+    if !bodyRes.flag("ok") {
+        return Json { ok: false, handle: null, error: bodyRes.text("error") }
+    }
+    foundRes := findSandbox(cfg, httpService, spec)
+    if !foundRes.flag("ok") {
+        return Json { ok: false, handle: null, error: foundRes.text("error") }
+    }
+    if foundRes.get("found").present() {
+        return Json { ok: true, handle: handleOf(foundRes.get("found")), error: "" }
+    }
+    postRes := boatPost(cfg, httpService, "/sandboxes", bodyRes.get("body"), Json {
+        "Idempotency-Key": "iwci-" + ciComputeKey(spec)
+    })
+    if !postRes.flag("ok") {
+        if postRes.num("status") == 409 {
+            racedRes := findSandbox(cfg, httpService, spec)
+            if racedRes.flag("ok") && racedRes.get("found").present() {
+                return Json { ok: true, handle: handleOf(racedRes.get("found")), error: "" }
+            }
+        }
+        return Json { ok: false, handle: null, error: postRes.text("error") }
+    }
+    sandbox := postRes.get("body").get("sandbox")
+    if sandbox.kind() != "object" || sandbox.text("id") == "" {
+        return Json { ok: false, handle: null, error: "boat started no sandbox" }
+    }
+    return Json { ok: true, handle: handleOf(sandbox), error: "" }
+}
+
+func isStartingState(state: string) bool {
+    return includes(["init", "provisioning", "provisioned", "cloning"], state)
+}
+
+func isRunningState(state: string) bool {
+    return includes(["ready", "idle", "running"], state)
+}
+
+export func boatCiStatus(cfg: Json, httpService: HttpHostServices, handle: Json) Json {
+    id := handle.text("id")
+    res := boatGet(cfg, httpService, "/sandboxes/" + pathEncode(id), Json {})
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" }, error: "" }
+        }
+        return Json { ok: false, status: null, error: res.text("error") }
+    }
+    sandbox := res.get("body").get("sandbox")
+    if sandbox.kind() != "object" {
+        return Json { ok: true, status: Json { state: "gone" }, error: "" }
+    }
+    rawState := sandbox.text("state")
+    state := isStartingState(rawState)
+        ? "starting"
+        : isRunningState(rawState)
+            ? "running"
+            : rawState == "cancelled"
+                ? "gone"
+                : "stopped"
+    var detailParts: string[] = []
+    if rawState != "" { detailParts.push(rawState) }
+    errMsg := sandbox.text("error")
+    if errMsg != "" { detailParts.push(errMsg) }
+    detail := join(detailParts, ": ")
+    var out = Json { state }
+    if detail != "" {
+        out = out.set("detail", jsonValue(detail))
+    }
+    return Json { ok: true, status: out, error: "" }
+}
+
+export func boatCiTeardown(cfg: Json, httpService: HttpHostServices, handle: Json) Json {
+    id := handle.text("id")
+    res := boatDelete(cfg, httpService, "/sandboxes/" + pathEncode(id), Json {
+        "X-Ascii-Confirm-Delete": id
+    })
+    if !res.flag("ok") && res.num("status") != 404 {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: true, error: "" }
+}
+
+export func boatCiListTagged(cfg: Json, httpService: HttpHostServices, tagKey: string) Json {
+    sbRes := listSandboxesPaged(cfg, httpService, Json { namePrefix: "iwci-" })
+    if !sbRes.flag("ok") {
+        return Json { ok: false, items: [], error: sbRes.text("error") }
+    }
+    var out: Json[] = []
+    for s in sbRes.rows("items") {
+        state := s.text("state")
+        if state == "cancelled" { continue }
+        labels := s.get("labels")
+        if labels.kind() != "object" || !labels.get(tagKey).exists() { continue }
+        var item = Json {
+            handle: handleOf(s),
+            tags: labels,
+            live: isStartingState(state) || isRunningState(state)
+        }
+        createdAt := s.text("createdAt")
+        if createdAt != "" {
+            item = item.set("createdAt", jsonValue(createdAt))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, items: out, error: "" }
+}

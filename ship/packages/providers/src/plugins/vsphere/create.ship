@@ -1,0 +1,618 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, toLower } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import {
+    datacenterType,
+    gibBytes,
+    libraryType,
+    resourcePoolType,
+    tagCategoryType,
+    tagType,
+    toGib,
+    vmType
+} from "./resources"
+
+func opt(id: string, label: string, description: string) Json {
+    var out = Json { id, label: label != "" ? label : id }
+    if description != "" { out = out.set("description", jsonValue(description)) }
+    return out
+}
+
+func numOr(raw: string, fallback: number) number {
+    if trim(raw) == "" { return fallback }
+    n := parseNumber(trim(raw))
+    return finite(n) ? n : fallback
+}
+
+export func guestOsOptions() Json[] {
+    return [
+        opt("UBUNTU_64", "Ubuntu Linux (64-bit)", ""),
+        opt("DEBIAN_13_64", "Debian 13 (64-bit)", ""),
+        opt("DEBIAN_12_64", "Debian 12 (64-bit)", ""),
+        opt("RHEL_9_64", "Red Hat Enterprise Linux 9", ""),
+        opt("RHEL_8_64", "Red Hat Enterprise Linux 8", ""),
+        opt("ROCKYLINUX_64", "Rocky Linux", ""),
+        opt("ALMALINUX_64", "AlmaLinux", ""),
+        opt("ORACLE_LINUX_9_64", "Oracle Linux 9", ""),
+        opt("SLES_16_64", "SUSE Linux Enterprise 16", ""),
+        opt("SLES_15_64", "SUSE Linux Enterprise 15", ""),
+        opt("FEDORA_64", "Fedora (64-bit)", ""),
+        opt("VMWARE_PHOTON_64", "VMware Photon OS", ""),
+        opt("OTHER_6X_LINUX_64", "Other 6.x Linux (64-bit)", ""),
+        opt("WINDOWS_SERVER_2025", "Windows Server 2025", ""),
+        opt("WINDOWS_SERVER_2021", "Windows Server 2022", ""),
+        opt("WINDOWS_SERVER_2019", "Windows Server 2019", ""),
+        opt("WINDOWS_11_64", "Windows 11", ""),
+        opt("FREEBSD_14_64", "FreeBSD 14 (64-bit)", ""),
+        opt("OTHER_64", "Other (64-bit)", "")
+    ]
+}
+
+func associableTypesList() string[] {
+    return [
+        "VirtualMachine",
+        "HostSystem",
+        "ClusterComputeResource",
+        "Datastore",
+        "Network",
+        "DistributedVirtualPortgroup",
+        "ResourcePool",
+        "Folder",
+        "Datacenter",
+        "com.vmware.content.Library",
+        "com.vmware.content.library.Item"
+    ]
+}
+
+export func networkBackingType(networks: Json[], id: string) string {
+    for n in networks {
+        if n.text("network") == id && n.text("type") != "" {
+            return n.text("type")
+        }
+    }
+    return "STANDARD_PORTGROUP"
+}
+
+export func placementOf(v: Json) Json {
+    var out = Json {}
+    if v.text("folder") != "" { out = out.set("folder", jsonValue(v.text("folder"))) }
+    if v.text("resourcePool") != "" { out = out.set("resource_pool", jsonValue(v.text("resourcePool"))) }
+    if v.text("host") != "" { out = out.set("host", jsonValue(v.text("host"))) }
+    if v.text("cluster") != "" { out = out.set("cluster", jsonValue(v.text("cluster"))) }
+    if v.text("datastore") != "" { out = out.set("datastore", jsonValue(v.text("datastore"))) }
+    return out
+}
+
+export func deployLibraryItem(
+    req: (method: string, path: string, query: Json, body: Json, hasBody: bool) => Json,
+    itemId: string,
+    itemType: string,
+    v: Json
+) Json {
+    name := v.text("name")
+    if name == "" { return Json { ok: false, id: "", error: "A VM name is required." } }
+
+    if toLower(itemType) == "ovf" {
+        var pool = v.text("resourcePool")
+        if pool == "" && v.text("cluster") != "" {
+            cRes := req("GET", "/vcenter/cluster/" + encodeUrlComponent(v.text("cluster")), Json {}, jsonValue(null), false)
+            if !cRes.flag("ok") { return Json { ok: false, id: "", error: cRes.text("error") } }
+            pool = cRes.get("body").text("resource_pool")
+        }
+        if pool == "" {
+            return Json { ok: false, id: "", error: "Pick a cluster or resource pool to deploy into." }
+        }
+        var target = Json { resource_pool_id: pool }
+        if v.text("host") != "" { target = target.set("host_id", jsonValue(v.text("host"))) }
+        if v.text("folder") != "" { target = target.set("folder_id", jsonValue(v.text("folder"))) }
+
+        var spec = Json { name, accept_all_eula: true }
+        if v.text("datastore") != "" { spec = spec.set("default_datastore_id", jsonValue(v.text("datastore"))) }
+
+        res := req(
+            "POST",
+            "/vcenter/ovf/library-item/" + encodeUrlComponent(itemId),
+            Json { action: "deploy" },
+            Json { target, deployment_spec: spec },
+            true
+        )
+        if !res.flag("ok") { return Json { ok: false, id: "", error: res.text("error") } }
+        body := res.get("body")
+        if !body.flag("succeeded") {
+            var errs: string[] = []
+            errObj := body.get("error")
+            if errObj.kind() == "object" {
+                for e in errObj.rows("errors") {
+                    msg := e.get("message").text("default_message")
+                    if msg != "" { errs.push(msg) }
+                }
+            }
+            detail := join(errs, "; ")
+            return Json { ok: false, id: "", error: "OVF deployment failed" + (detail != "" ? ": " + detail : "") }
+        }
+        return Json { ok: true, id: body.get("resource_id").text("id"), error: "" }
+    }
+
+    var placement = placementOf(v)
+    placement = placement.dropKey("datastore")
+    var deployBody = Json {
+        name,
+        powered_on: v.text("powerOn") == "true"
+    }
+    if placement.keys().length > 0 {
+        deployBody = deployBody.set("placement", placement)
+    }
+    if v.text("datastore") != "" {
+        dsObj := Json { datastore: v.text("datastore") }
+        deployBody = deployBody.set("vm_home_storage", dsObj).set("disk_storage", dsObj)
+    }
+    if v.text("spec") != "" {
+        deployBody = deployBody.set("guest_customization", Json { name: v.text("spec") })
+    }
+    cpuRaw := v.text("cpuCount")
+    memRaw := v.text("memoryMb")
+    if cpuRaw != "" || memRaw != "" {
+        var hw = Json {}
+        if cpuRaw != "" {
+            cNum := parseNumber(cpuRaw)
+            if finite(cNum) && cNum > 0 {
+                hw = hw.set("cpu_update", Json { num_cpus: cNum })
+            }
+        }
+        if memRaw != "" {
+            mNum := parseNumber(memRaw)
+            if finite(mNum) && mNum > 0 {
+                hw = hw.set("memory_update", Json { memory: mNum })
+            }
+        }
+        if hw.keys().length > 0 {
+            deployBody = deployBody.set("hardware_customization", hw)
+        }
+    }
+    res := req(
+        "POST",
+        "/vcenter/vm-template/library-items/" + encodeUrlComponent(itemId),
+        Json { action: "deploy" },
+        deployBody,
+        true
+    )
+    if !res.flag("ok") { return Json { ok: false, id: "", error: res.text("error") } }
+    return Json { ok: true, id: res.get("body").asText(), error: "" }
+}
+
+func optionalSelect(key: string, label: string, opts: Json[], showWhen: Json, emptyLabel: string) Json {
+    var allOpts: Json[] = [opt("", emptyLabel != "" ? emptyLabel : "Let vCenter choose", "")]
+    for o in opts { allOpts.push(o) }
+    var field = Json {
+        key,
+        label,
+        kind: "select",
+        required: false,
+        defaultValue: "",
+        options: allOpts
+    }
+    if showWhen.kind() == "object" {
+        field = field.set("showWhen", showWhen)
+    }
+    return field
+}
+
+export func buildVmCreateConfig(
+    clusters: Json[],
+    hosts: Json[],
+    pools: Json[],
+    datastores: Json[],
+    networks: Json[],
+    folders: Json[],
+    allItems: Json[],
+    vms: Json[],
+    specs: Json[]
+) Json {
+    var templates: Json[] = []
+    var ovfs: Json[] = []
+    var isos: Json[] = []
+    for item in allItems {
+        t := toLower(item.text("type"))
+        iid := item.text("id")
+        iname := item.text("name") != "" ? item.text("name") : iid
+        if t == "vm-template" { templates.push(opt(iid, iname, "")) }
+        if t == "ovf" { ovfs.push(opt(iid, iname, "")) }
+        if t == "iso" { isos.push(opt(iid, iname, "")) }
+    }
+
+    var dsOpts: Json[] = []
+    for d in datastores {
+        capVal := d.get("capacity")
+        desc := capVal.kind() == "number" && capVal.asNum() > 0 ?
+            "" + toGib(d.get("free_space")) + " GiB free of " + toGib(capVal) :
+            d.text("type")
+        dsOpts.push(opt(d.text("datastore"), d.text("name"), desc))
+    }
+
+    var clusterOpts: Json[] = []
+    for c in clusters { clusterOpts.push(opt(c.text("cluster"), c.text("name"), "")) }
+
+    var hostOpts: Json[] = []
+    for h in hosts { hostOpts.push(opt(h.text("host"), h.text("name"), h.text("connection_state"))) }
+
+    var poolOpts: Json[] = []
+    for p in pools { poolOpts.push(opt(p.text("resource_pool"), p.text("name"), "")) }
+
+    var folderOpts: Json[] = []
+    for fo in folders { folderOpts.push(opt(fo.text("folder"), fo.text("name"), "")) }
+
+    var vmOpts: Json[] = []
+    for v in vms { vmOpts.push(opt(v.text("vm"), v.text("name"), v.text("power_state"))) }
+
+    var netOpts: Json[] = []
+    for n in networks { netOpts.push(opt(n.text("network"), n.text("name"), n.text("type"))) }
+
+    var specOpts: Json[] = []
+    for s in specs {
+        sn := s.text("name")
+        if sn != "" { specOpts.push(opt(sn, sn, "")) }
+    }
+
+    var netField = Json {
+        key: "network",
+        label: "Network",
+        kind: "select",
+        required: false,
+        options: netOpts,
+        showWhen: Json { fieldKey: "source", fieldValue: "blank" }
+    }
+    if networks.length > 0 && networks[0].text("network") != "" {
+        netField = netField.set("defaultValue", jsonValue(networks[0].text("network")))
+    }
+
+    notBlank := Json { fieldKey: "source", fieldValuesNot: ["blank"] }
+
+    return Json {
+        fields: [
+            Json {
+                key: "source",
+                label: "Create from",
+                kind: "select",
+                required: true,
+                defaultValue: templates.length > 0 ? "template" : "blank",
+                options: [
+                    opt("template", "Content library VM template", ""),
+                    opt("ovf", "Content library OVF package", ""),
+                    opt("clone", "Clone an existing VM", ""),
+                    opt("blank", "New blank VM", "")
+                ]
+            },
+            Json {
+                key: "template",
+                label: "VM Template",
+                kind: "select",
+                required: true,
+                options: templates,
+                showWhen: Json { fieldKey: "source", fieldValue: "template" }
+            },
+            Json {
+                key: "ovf",
+                label: "OVF Package",
+                kind: "select",
+                required: true,
+                options: ovfs,
+                showWhen: Json { fieldKey: "source", fieldValue: "ovf" }
+            },
+            Json {
+                key: "sourceVm",
+                label: "Source VM",
+                kind: "select",
+                required: true,
+                options: vmOpts,
+                showWhen: Json { fieldKey: "source", fieldValue: "clone" }
+            },
+            Json { key: "name", label: "VM Name", kind: "text", required: true, placeholder: "web01" },
+            optionalSelect("cluster", "Cluster", clusterOpts, jsonValue(null), "Let vCenter choose"),
+            optionalSelect("host", "Host", hostOpts, jsonValue(null), "Let vCenter choose"),
+            optionalSelect("resourcePool", "Resource Pool", poolOpts, jsonValue(null), "Let vCenter choose"),
+            optionalSelect("datastore", "Datastore", dsOpts, jsonValue(null), "Let vCenter choose"),
+            optionalSelect("folder", "Folder", folderOpts, jsonValue(null), "Let vCenter choose"),
+            Json {
+                key: "guestOs",
+                label: "Guest OS",
+                kind: "select",
+                required: true,
+                defaultValue: "UBUNTU_64",
+                options: guestOsOptions(),
+                showWhen: Json { fieldKey: "source", fieldValue: "blank" }
+            },
+            Json {
+                key: "cpuCount",
+                label: "vCPUs",
+                kind: "number",
+                required: false,
+                defaultValue: "2",
+                minValue: 1,
+                showWhen: Json { fieldKey: "source", fieldValues: ["blank", "template"] }
+            },
+            Json {
+                key: "memoryMb",
+                label: "Memory (MiB)",
+                kind: "number",
+                required: false,
+                defaultValue: "4096",
+                minValue: 4,
+                stepValue: 512,
+                showWhen: Json { fieldKey: "source", fieldValues: ["blank", "template"] }
+            },
+            Json {
+                key: "diskGb",
+                label: "Disk",
+                kind: "disk-slider",
+                required: true,
+                minGb: 1,
+                maxGb: 4096,
+                defaultGb: 40,
+                stepGb: 1,
+                showWhen: Json { fieldKey: "source", fieldValue: "blank" }
+            },
+            netField,
+            optionalSelect("iso", "Installation ISO", isos, Json { fieldKey: "source", fieldValue: "blank" }, "None"),
+            optionalSelect("spec", "Guest Customization", specOpts, notBlank, "None"),
+            Json {
+                key: "powerOn",
+                label: "Power on",
+                kind: "select",
+                required: false,
+                defaultValue: "true",
+                options: [opt("true", "Yes", ""), opt("false", "No", "")]
+            }
+        ]
+    }
+}
+
+export func buildResourcePoolCreateConfig(pools: Json[], clusters: Json[]) Json {
+    shares := [opt("NORMAL", "Normal", ""), opt("HIGH", "High", ""), opt("LOW", "Low", "")]
+    var poolOpts: Json[] = []
+    for p in pools {
+        pname := p.text("name")
+        var isClusterRoot = false
+        for c in clusters {
+            if c.text("name") == pname {
+                isClusterRoot = true
+                break
+            }
+        }
+        poolOpts.push(opt(p.text("resource_pool"), pname, isClusterRoot ? "cluster root" : p.text("resource_pool")))
+    }
+    return Json {
+        fields: [
+            Json { key: "name", label: "Name", kind: "text", required: true },
+            Json {
+                key: "parent",
+                label: "Parent",
+                kind: "select",
+                required: true,
+                options: poolOpts,
+                description: "A cluster's root pool is usually named Resources"
+            },
+            Json { key: "cpuReservationMhz", label: "CPU Reservation (MHz)", kind: "number", required: false, defaultValue: "0", minValue: 0 },
+            Json { key: "cpuLimitMhz", label: "CPU Limit (MHz)", kind: "number", required: false, defaultValue: "-1", description: "-1 is unlimited" },
+            Json { key: "cpuShares", label: "CPU Shares", kind: "select", required: false, defaultValue: "NORMAL", options: shares },
+            Json { key: "memoryReservationMb", label: "Memory Reservation (MB)", kind: "number", required: false, defaultValue: "0", minValue: 0 },
+            Json { key: "memoryLimitMb", label: "Memory Limit (MB)", kind: "number", required: false, defaultValue: "-1" },
+            Json { key: "memoryShares", label: "Memory Shares", kind: "select", required: false, defaultValue: "NORMAL", options: shares }
+        ]
+    }
+}
+
+export func buildDatacenterCreateConfig(folders: Json[]) Json {
+    var folderOpts: Json[] = []
+    for fo in folders { folderOpts.push(opt(fo.text("folder"), fo.text("name"), "")) }
+    var folderField = Json {
+        key: "folder",
+        label: "Folder",
+        kind: "select",
+        required: true,
+        options: folderOpts
+    }
+    if folders.length > 0 && folders[0].text("folder") != "" {
+        folderField = folderField.set("defaultValue", jsonValue(folders[0].text("folder")))
+    }
+    return Json {
+        fields: [
+            Json { key: "name", label: "Name", kind: "text", required: true },
+            folderField
+        ]
+    }
+}
+
+export func buildLibraryCreateConfig(datastores: Json[]) Json {
+    var dsOpts: Json[] = []
+    for d in datastores { dsOpts.push(opt(d.text("datastore"), d.text("name"), d.text("type"))) }
+    return Json {
+        fields: [
+            Json { key: "name", label: "Name", kind: "text", required: true },
+            Json { key: "description", label: "Description", kind: "text", required: false },
+            Json { key: "datastore", label: "Datastore", kind: "select", required: true, options: dsOpts },
+            Json {
+                key: "subscriptionUrl",
+                label: "Subscribe to URL",
+                kind: "text",
+                required: false,
+                placeholder: "https://other-vcenter/cls/vcsp/lib/<id>/lib.json",
+                description: "Leave empty for a local library; set to subscribe to a published library"
+            }
+        ]
+    }
+}
+
+export func buildTagCategoryCreateConfig() Json {
+    return Json {
+        fields: [
+            Json { key: "name", label: "Name", kind: "text", required: true },
+            Json { key: "description", label: "Description", kind: "text", required: false },
+            Json {
+                key: "cardinality",
+                label: "Tags per object",
+                kind: "select",
+                required: true,
+                defaultValue: "SINGLE",
+                options: [opt("SINGLE", "One tag", ""), opt("MULTIPLE", "Many tags", "")]
+            },
+            Json {
+                key: "associableTypes",
+                label: "Applies to",
+                kind: "string-list",
+                required: false,
+                description: "Object types, empty for all: " + join(associableTypesList(), ", ")
+            }
+        ]
+    }
+}
+
+export func buildTagCreateConfig(cats: Json[]) Json {
+    var catOpts: Json[] = []
+    for c in cats { catOpts.push(opt(c.text("id"), c.text("name"), "")) }
+    return Json {
+        fields: [
+            Json { key: "name", label: "Name", kind: "text", required: true },
+            Json { key: "description", label: "Description", kind: "text", required: false },
+            Json { key: "categoryId", label: "Category", kind: "select", required: true, options: catOpts }
+        ]
+    }
+}
+
+export func createNonVmResource(
+    req: (method: string, path: string, query: Json, body: Json, hasBody: bool) => Json,
+    typeId: string,
+    fields: Json
+) Json {
+    if typeId == resourcePoolType() {
+        if fields.text("name") == "" || fields.text("parent") == "" {
+            return Json { ok: false, id: "", error: "A name and a parent pool are required." }
+        }
+        cpuShares := fields.text("cpuShares") != "" ? fields.text("cpuShares") : "NORMAL"
+        memShares := fields.text("memoryShares") != "" ? fields.text("memoryShares") : "NORMAL"
+        body := Json {
+            name: fields.text("name"),
+            parent: fields.text("parent"),
+            cpu_allocation: Json {
+                reservation: numOr(fields.text("cpuReservationMhz"), 0),
+                limit: numOr(fields.text("cpuLimitMhz"), -1),
+                expandable_reservation: true,
+                shares: Json { level: cpuShares }
+            },
+            memory_allocation: Json {
+                reservation: numOr(fields.text("memoryReservationMb"), 0),
+                limit: numOr(fields.text("memoryLimitMb"), -1),
+                expandable_reservation: true,
+                shares: Json { level: memShares }
+            }
+        }
+        res := req("POST", "/vcenter/resource-pool", Json {}, body, true)
+        if !res.flag("ok") { return Json { ok: false, id: "", error: res.text("error") } }
+        return Json { ok: true, id: res.get("body").asText(), error: "" }
+    }
+
+    if typeId == datacenterType() {
+        if fields.text("name") == "" {
+            return Json { ok: false, id: "", error: "A name is required." }
+        }
+        var body = Json { name: fields.text("name") }
+        if fields.text("folder") != "" { body = body.set("folder", jsonValue(fields.text("folder"))) }
+        res := req("POST", "/vcenter/datacenter", Json {}, body, true)
+        if !res.flag("ok") { return Json { ok: false, id: "", error: res.text("error") } }
+        return Json { ok: true, id: res.get("body").asText(), error: "" }
+    }
+
+    if typeId == libraryType() {
+        if fields.text("name") == "" || fields.text("datastore") == "" {
+            return Json { ok: false, id: "", error: "A name and a datastore are required." }
+        }
+        subUrl := fields.text("subscriptionUrl")
+        subscribed := subUrl != ""
+        var body = Json {
+            name: fields.text("name"),
+            storage_backings: [Json { "type": "DATASTORE", datastore_id: fields.text("datastore") }],
+            "type": subscribed ? "SUBSCRIBED" : "LOCAL"
+        }
+        if fields.text("description") != "" {
+            body = body.set("description", jsonValue(fields.text("description")))
+        }
+        if subscribed {
+            body = body.set("subscription_info", Json {
+                subscription_url: subUrl,
+                automatic_sync_enabled: true,
+                on_demand: true,
+                authentication_method: "NONE"
+            })
+        }
+        path := subscribed ? "/content/subscribed-library" : "/content/local-library"
+        res := req("POST", path, Json {}, body, true)
+        if !res.flag("ok") { return Json { ok: false, id: "", error: res.text("error") } }
+        return Json { ok: true, id: res.get("body").asText(), error: "" }
+    }
+
+    if typeId == tagCategoryType() {
+        if fields.text("name") == "" {
+            return Json { ok: false, id: "", error: "A name is required." }
+        }
+        var assocTypes: string[] = []
+        rawAssoc := fields.text("associableTypes")
+        if rawAssoc != "" {
+            for part in split(rawAssoc, ",") {
+                t := trim(part)
+                if t != "" { assocTypes.push(t) }
+            }
+        }
+        card := fields.text("cardinality") != "" ? fields.text("cardinality") : "SINGLE"
+        res := req("POST", "/cis/tagging/category", Json {}, Json {
+            name: fields.text("name"),
+            description: fields.text("description"),
+            cardinality: card,
+            associable_types: assocTypes
+        }, true)
+        if !res.flag("ok") { return Json { ok: false, id: "", error: res.text("error") } }
+        return Json { ok: true, id: res.get("body").asText(), error: "" }
+    }
+
+    if typeId == tagType() {
+        if fields.text("name") == "" || fields.text("categoryId") == "" {
+            return Json { ok: false, id: "", error: "A name and a category are required." }
+        }
+        res := req("POST", "/cis/tagging/tag", Json {}, Json {
+            name: fields.text("name"),
+            description: fields.text("description"),
+            category_id: fields.text("categoryId")
+        }, true)
+        if !res.flag("ok") { return Json { ok: false, id: "", error: res.text("error") } }
+        return Json { ok: true, id: res.get("body").asText(), error: "" }
+    }
+
+    return Json { ok: false, id: "", error: "vSphere plugin: " + typeId + " cannot be created" }
+}
+
+export func createBlankVmBody(fields: Json, placement: Json, networks: Json[]) Json {
+    guestOs := fields.text("guestOs") != "" ? fields.text("guestOs") : "OTHER_64"
+    cpuCount := numOr(fields.text("cpuCount"), 2)
+    memMb := numOr(fields.text("memoryMb"), 4096)
+    diskGb := numOr(fields.text("diskGb"), 40)
+    var body = Json {
+        name: fields.text("name"),
+        guest_OS: guestOs,
+        placement,
+        cpu: Json { count: cpuCount },
+        memory: Json { size_MiB: memMb },
+        disks: [Json { new_vmdk: Json { capacity: round(diskGb * gibBytes()) } }]
+    }
+    netId := fields.text("network")
+    if netId != "" {
+        body = body.set("nics", jsonValue([
+            Json {
+                start_connected: true,
+                backing: Json {
+                    "type": networkBackingType(networks, netId),
+                    network: netId
+                }
+            }
+        ]))
+    }
+    return body
+}

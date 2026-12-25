@@ -1,0 +1,61 @@
+import { trim, indexOf, substring, len } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { shellQuote } from "@infrawrench/ship-plugin-base"
+import { tService, tExporter } from "./catalog"
+
+func apiBase() string {
+    return "https://console.cloud.tigerdata.com/public/api/v1"
+}
+
+export func timescaleRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind != "orphan" && kind != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    externalId := trim(resource.text("externalId"))
+    slash := indexOf(externalId, "/")
+    if slash <= 0 || slash == len(externalId) - 1 { return [] }
+    project := substring(externalId, 0, slash)
+    id := substring(externalId, slash + 1, len(externalId))
+    rtId := resource.text("resourceTypeId")
+
+    if kind == "sleep-schedule" && rtId == tService() {
+        return [
+            Json {
+                tool: "tiger",
+                command: "tiger service stop " + shellQuote(id),
+                description: "Stop the service; compute stops billing while storage is kept.",
+                destructive: false
+            },
+            Json {
+                tool: "tiger",
+                command: "tiger service start " + shellQuote(id),
+                description: "Start the service again.",
+                destructive: false
+            }
+        ]
+    }
+
+    if kind == "orphan" && rtId == tExporter() {
+        url := apiBase() + "/projects/" + encodeUrlComponent(project) + "/exporters/" + encodeUrlComponent(id)
+        return [
+            Json {
+                tool: "curl",
+                command: "curl -sS -X DELETE " + shellQuote(url) + " -u \"$TIGER_PUBLIC_KEY:$TIGER_SECRET_KEY\"",
+                description: "Delete the exporter, which no service sends metrics or logs through.",
+                destructive: true,
+                placeholders: [
+                    Json {
+                        name: "TIGER_PUBLIC_KEY",
+                        description: "Public key of a Tiger Cloud client credential for this project"
+                    },
+                    Json {
+                        name: "TIGER_SECRET_KEY",
+                        description: "Secret key of that client credential"
+                    }
+                ]
+            }
+        ]
+    }
+
+    return []
+}

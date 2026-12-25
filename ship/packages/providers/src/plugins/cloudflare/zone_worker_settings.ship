@@ -1,0 +1,549 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring, startsWith, toLower, toUpper } from "std/str"
+import { finite } from "std/math"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { testPattern } from "std/regex"
+
+// ── Zone Settings Metadata ──────────────────────────────────────────────────
+
+func zoneSettingMeta(id: string) Json {
+    if id == "ssl" {
+        return Json {
+            label: "SSL/TLS encryption mode",
+            control: "select",
+            group: "SSL/TLS",
+            options: [
+                Json { value: "off", label: "Off" },
+                Json { value: "flexible", label: "Flexible" },
+                Json { value: "full", label: "Full" },
+                Json { value: "strict", label: "Full (strict)" }
+            ]
+        }
+    }
+    if id == "min_tls_version" {
+        return Json {
+            label: "Minimum TLS version",
+            control: "select",
+            group: "SSL/TLS",
+            options: [
+                Json { value: "1.0", label: "TLS 1.0" },
+                Json { value: "1.1", label: "TLS 1.1" },
+                Json { value: "1.2", label: "TLS 1.2" },
+                Json { value: "1.3", label: "TLS 1.3" }
+            ]
+        }
+    }
+    if id == "always_use_https" { return Json { label: "Always Use HTTPS", control: "toggle", group: "SSL/TLS" } }
+    if id == "automatic_https_rewrites" { return Json { label: "Automatic HTTPS Rewrites", control: "toggle", group: "SSL/TLS" } }
+    if id == "opportunistic_encryption" { return Json { label: "Opportunistic Encryption", control: "toggle", group: "SSL/TLS" } }
+    if id == "tls_1_3" { return Json { label: "TLS 1.3", control: "toggle", group: "SSL/TLS" } }
+    if id == "security_level" {
+        return Json {
+            label: "Security level",
+            control: "select",
+            group: "Security",
+            options: [
+                Json { value: "off", label: "Off" },
+                Json { value: "essentially_off", label: "Essentially Off" },
+                Json { value: "low", label: "Low" },
+                Json { value: "medium", label: "Medium" },
+                Json { value: "high", label: "High" },
+                Json { value: "under_attack", label: "I'm Under Attack" }
+            ]
+        }
+    }
+    if id == "challenge_ttl" { return Json { label: "Challenge passage (seconds)", control: "number", group: "Security" } }
+    if id == "browser_check" { return Json { label: "Browser Integrity Check", control: "toggle", group: "Security" } }
+    if id == "email_obfuscation" { return Json { label: "Email Address Obfuscation", control: "toggle", group: "Security" } }
+    if id == "hotlink_protection" { return Json { label: "Hotlink Protection", control: "toggle", group: "Security" } }
+    if id == "brotli" { return Json { label: "Brotli compression", control: "toggle", group: "Performance" } }
+    if id == "http2" { return Json { label: "HTTP/2", control: "toggle", group: "Performance" } }
+    if id == "http3" { return Json { label: "HTTP/3 (QUIC)", control: "toggle", group: "Performance" } }
+    if id == "0rtt" { return Json { label: "0-RTT Connection Resumption", control: "toggle", group: "Performance" } }
+    if id == "early_hints" { return Json { label: "Early Hints", control: "toggle", group: "Performance" } }
+    if id == "rocket_loader" { return Json { label: "Rocket Loader", control: "toggle", group: "Performance" } }
+    if id == "cache_level" {
+        return Json {
+            label: "Caching level",
+            control: "select",
+            group: "Caching",
+            options: [
+                Json { value: "bypass", label: "No query string" },
+                Json { value: "basic", label: "Standard" },
+                Json { value: "aggressive", label: "Ignore query string" }
+            ]
+        }
+    }
+    if id == "browser_cache_ttl" { return Json { label: "Browser Cache TTL (seconds)", control: "number", group: "Caching" } }
+    if id == "development_mode" { return Json { label: "Development Mode", control: "toggle", group: "Caching" } }
+    if id == "always_online" { return Json { label: "Always Online", control: "toggle", group: "Caching" } }
+    if id == "ipv6" { return Json { label: "IPv6 Compatibility", control: "toggle", group: "Network" } }
+    if id == "websockets" { return Json { label: "WebSockets", control: "toggle", group: "Network" } }
+    if id == "ip_geolocation" { return Json { label: "IP Geolocation", control: "toggle", group: "Network" } }
+    return jsonValue(null)
+}
+
+func humanizeSettingId(id: string) string {
+    if id == "0rtt" { return "0-RTT Connection Resumption" }
+    acronyms := ["https", "http", "ssl", "tls", "ip", "ipv6", "ttl", "ddos", "waf", "hsts", "nel", "rtt", "url", "cname", "dns"]
+    var words: string[] = []
+    for part in split(id, "_") {
+        for w in split(part, " ") {
+            if w == "" { continue }
+            if includes(acronyms, toLower(w)) {
+                words.push(toUpper(w))
+            } else {
+                words.push(toUpper(substring(w, 0, 1)) + substring(w, 1, len(w)))
+            }
+        }
+    }
+    return join(words, " ")
+}
+
+func inferSettingControl(val: Json) string {
+    if val.kind() == "string" && (val.asText() == "on" || val.asText() == "off") { return "toggle" }
+    if val.kind() == "number" { return "number" }
+    return "text"
+}
+
+func groupRank(group: string) number {
+    if group == "SSL/TLS" { return 0 }
+    if group == "Security" { return 1 }
+    if group == "Performance" { return 2 }
+    if group == "Caching" { return 3 }
+    if group == "Network" { return 4 }
+    if group == "" { return 5 }
+    return 6
+}
+
+export func buildZoneSettingDescriptors(rawList: Json[]) Json[] {
+    var descriptors: Json[] = []
+    for s in rawList {
+        if s.kind() != "object" || s.get("id").kind() != "string" { continue }
+        id := s.text("id")
+        editable := !(s.get("editable").kind() == "boolean" && !s.flag("editable"))
+        val := s.get("value")
+        var valueStr = ""
+        if val.present() && val.kind() != "null" {
+            if val.kind() == "object" || val.kind() == "array" {
+                valueStr = val.encode()
+            } else if val.kind() == "number" {
+                valueStr = "" + val.asNum()
+            } else if val.kind() == "boolean" {
+                valueStr = val.asBool() ? "true" : "false"
+            } else {
+                valueStr = val.asText()
+            }
+        }
+        meta := zoneSettingMeta(id)
+        var control = "text"
+        if !editable {
+            control = "readonly"
+        } else if meta.kind() == "object" {
+            control = meta.text("control")
+        } else {
+            control = inferSettingControl(val)
+        }
+        label := meta.kind() == "object" ? meta.text("label") : humanizeSettingId(id)
+        var desc = Json { id, label, control, value: valueStr }
+        if control == "select" && meta.kind() == "object" && meta.get("options").kind() == "array" {
+            desc = desc.set("options", meta.get("options"))
+        }
+        if meta.kind() == "object" && meta.text("group") != "" {
+            desc = desc.set("group", jsonValue(meta.text("group")))
+        }
+        if meta.kind() == "object" && meta.text("description") != "" {
+            desc = desc.set("description", jsonValue(meta.text("description")))
+        }
+        descriptors.push(desc)
+    }
+
+    return sorted(descriptors, (a: Json, b: Json) => {
+        ra := groupRank(a.text("group"))
+        rb := groupRank(b.text("group"))
+        if ra != rb { return ra - rb }
+        return compareText(a.text("label"), b.text("label"))
+    })
+}
+
+export func coerceZoneSettingValue(id: string, value: string) Json {
+    meta := zoneSettingMeta(id)
+    if meta.kind() == "object" && meta.text("control") == "number" {
+        p := readJson(trim(value))
+        if p.kind() == "number" && finite(p.asNum()) { return p }
+        return jsonValue(value)
+    }
+    if value == "on" || value == "off" { return jsonValue(value) }
+    trimmed := trim(value)
+    if testPattern("^-?\\d+$", "", trimmed) {
+        p := readJson(trimmed)
+        if p.kind() == "number" { return p }
+    }
+    if startsWith(trimmed, "{") || startsWith(trimmed, "[") {
+        p := readJson(trimmed)
+        if p.kind() == "object" || p.kind() == "array" { return p }
+    }
+    return jsonValue(value)
+}
+
+// ── Worker Settings Metadata ────────────────────────────────────────────────
+
+func onOffStr(b: bool) string {
+    return b ? "on" : "off"
+}
+
+func dashStr(s: string) string {
+    return len(s) > 0 ? s : "—"
+}
+
+func rateStr(val: Json) string {
+    if val.kind() == "number" && finite(val.asNum()) { return "" + val.asNum() }
+    return ""
+}
+
+func parseRateJson(value: string) Json {
+    t := trim(value)
+    if t == "" { return jsonValue(null) }
+    p := readJson(t)
+    if p.kind() == "number" && finite(p.asNum()) { return p }
+    return jsonValue(null)
+}
+
+func splitCommaTrim(value: string) string[] {
+    var out: string[] = []
+    for part in split(value, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func buildWorkerSettingDescriptors(settings: Json, subdomainEnabled: bool, crons: string[]) Json[] {
+    obs := settings.get("observability")
+    obsEnabled := obs.kind() == "object" && obs.flag("enabled")
+    logs := obs.kind() == "object" ? obs.get("logs") : jsonValue(null)
+    hasLogs := logs.kind() == "object"
+    traces := obs.kind() == "object" ? obs.get("traces") : jsonValue(null)
+    hasTraces := traces.kind() == "object"
+
+    var tagList: string[] = []
+    for t in settings.rows("tags") { tagList.push(t.asText()) }
+
+    var dests: string[] = []
+    if hasLogs {
+        for d in logs.rows("destinations") {
+            s := d.asText()
+            if s != "" && !includes(dests, s) { dests.push(s) }
+        }
+    }
+    if hasTraces {
+        for d in traces.rows("destinations") {
+            s := d.asText()
+            if s != "" && !includes(dests, s) { dests.push(s) }
+        }
+    }
+
+    var compatFlags: string[] = []
+    for f in settings.rows("compatibility_flags") { compatFlags.push(f.asText()) }
+
+    var tailServices: string[] = []
+    for tc in settings.rows("tail_consumers") {
+        svc := tc.text("service")
+        if svc != "" { tailServices.push(svc) }
+    }
+
+    placement := settings.get("placement")
+    placementStr := placement.kind() == "object" && placement.text("mode") == "smart" ? "Smart" : "Off"
+
+    limits := settings.get("limits")
+    cpuVal := limits.kind() == "object" ? limits.get("cpu_ms") : jsonValue(null)
+    cpuStr := cpuVal.kind() == "number" ? "" + cpuVal.asNum() : "—"
+
+    bindingsCount := settings.rows("bindings").length
+
+    logsEnabled := hasLogs ? logs.flag("enabled") : obsEnabled
+    invLogs := hasLogs ? logs.flag("invocation_logs") : obsEnabled
+    logsPersist := hasLogs ? !(logs.get("persist").kind() == "boolean" && !logs.flag("persist")) : obsEnabled
+    tracesEnabled := hasTraces && traces.flag("enabled")
+    tracesPersist := hasTraces ? !(traces.get("persist").kind() == "boolean" && !traces.flag("persist")) : false
+
+    return [
+        Json {
+            id: "subdomain_enabled",
+            label: "workers.dev subdomain",
+            control: "toggle",
+            value: onOffStr(subdomainEnabled),
+            group: "General",
+            description: "Expose this Worker on its <name>.<subdomain>.workers.dev route."
+        },
+        Json {
+            id: "logpush",
+            label: "Logpush",
+            control: "toggle",
+            value: onOffStr(settings.flag("logpush")),
+            group: "General",
+            description: "Send request logs to a configured Logpush destination."
+        },
+        Json {
+            id: "tags",
+            label: "Tags",
+            control: "text",
+            value: join(tagList, ", "),
+            group: "General",
+            description: "Comma-separated tags to help you organize Workers."
+        },
+        Json {
+            id: "observability_enabled",
+            label: "Observability",
+            control: "toggle",
+            value: onOffStr(obsEnabled),
+            group: "Observability",
+            description: "Master switch for Workers Logs and Traces. Logs show up in this Worker's Logs tab."
+        },
+        Json {
+            id: "observability_head_sampling_rate",
+            label: "Head sampling rate",
+            control: "number",
+            value: obs.kind() == "object" ? rateStr(obs.get("head_sampling_rate")) : "",
+            group: "Observability",
+            description: "Fraction of requests to log, 0–1 (1 = 100%). Blank uses the default of 1."
+        },
+        Json {
+            id: "observability_logs_enabled",
+            label: "Logs",
+            control: "toggle",
+            value: onOffStr(logsEnabled),
+            group: "Observability",
+            description: "Store console output and errors in Workers Logs (the Logs tab)."
+        },
+        Json {
+            id: "observability_logs_invocation_logs",
+            label: "Invocation logs",
+            control: "toggle",
+            value: onOffStr(invLogs),
+            group: "Observability",
+            description: "Add one log per invocation with its trigger, outcome, status, CPU and wall time."
+        },
+        Json {
+            id: "observability_logs_head_sampling_rate",
+            label: "Logs sampling rate",
+            control: "number",
+            value: hasLogs ? rateStr(logs.get("head_sampling_rate")) : "",
+            group: "Observability",
+            description: "Fraction of requests whose logs are kept, 0–1. Blank uses the default of 1."
+        },
+        Json {
+            id: "observability_logs_persist",
+            label: "Persist logs",
+            control: "toggle",
+            value: onOffStr(logsPersist),
+            group: "Observability",
+            description: "Keep logs in Cloudflare for querying. Turn off to only export them to destinations."
+        },
+        Json {
+            id: "observability_traces_enabled",
+            label: "Traces",
+            control: "toggle",
+            value: onOffStr(tracesEnabled),
+            group: "Observability",
+            description: "Record automatic traces of handlers, fetch calls and binding calls (KV, R2, Durable Objects)."
+        },
+        Json {
+            id: "observability_traces_head_sampling_rate",
+            label: "Traces sampling rate",
+            control: "number",
+            value: hasTraces ? rateStr(traces.get("head_sampling_rate")) : "",
+            group: "Observability",
+            description: "Fraction of requests to trace, 0–1. Blank uses the default of 1."
+        },
+        Json {
+            id: "observability_traces_persist",
+            label: "Persist traces",
+            control: "toggle",
+            value: onOffStr(tracesPersist),
+            group: "Observability",
+            description: "Keep traces in Cloudflare for querying. Turn off to only export them to destinations."
+        },
+        Json {
+            id: "observability_destinations",
+            label: "Export destinations",
+            control: "readonly",
+            value: dashStr(join(dests, ", ")),
+            group: "Observability",
+            description: "OpenTelemetry export destinations, managed in the Cloudflare dashboard."
+        },
+        Json {
+            id: "cron_triggers",
+            label: "Cron triggers",
+            control: "text",
+            value: join(crons, ", "),
+            group: "Triggers",
+            description: "Comma-separated cron expressions (e.g. every-5-minutes or daily schedules)."
+        },
+        Json {
+            id: "usage_model",
+            label: "Usage model",
+            control: "readonly",
+            value: dashStr(settings.text("usage_model")),
+            group: "Deployment"
+        },
+        Json {
+            id: "compatibility_date",
+            label: "Compatibility date",
+            control: "readonly",
+            value: dashStr(settings.text("compatibility_date")),
+            group: "Deployment",
+            description: "Runtime compatibility date. Redeploy the Worker to change it."
+        },
+        Json {
+            id: "compatibility_flags",
+            label: "Compatibility flags",
+            control: "readonly",
+            value: dashStr(join(compatFlags, ", ")),
+            group: "Deployment"
+        },
+        Json {
+            id: "placement_mode",
+            label: "Smart Placement",
+            control: "readonly",
+            value: placementStr,
+            group: "Deployment"
+        },
+        Json {
+            id: "limits_cpu_ms",
+            label: "CPU limit (ms)",
+            control: "readonly",
+            value: cpuStr,
+            group: "Deployment"
+        },
+        Json {
+            id: "tail_consumers",
+            label: "Tail consumers",
+            control: "readonly",
+            value: dashStr(join(tailServices, ", ")),
+            group: "Triggers"
+        },
+        Json {
+            id: "bindings",
+            label: "Bindings",
+            control: "readonly",
+            value: "" + bindingsCount + " binding(s)",
+            group: "Bindings"
+        }
+    ]
+}
+
+export func applyWorkerSettingChanges(current: Json, changed: Json[]) Json {
+    scriptIds := [
+        "logpush",
+        "tags",
+        "observability_enabled",
+        "observability_head_sampling_rate",
+        "observability_logs_enabled",
+        "observability_logs_invocation_logs",
+        "observability_logs_head_sampling_rate",
+        "observability_logs_persist",
+        "observability_traces_enabled",
+        "observability_traces_head_sampling_rate",
+        "observability_traces_persist"
+    ]
+    byId := dict<string>()
+    var touchesScript = false
+    for row in changed {
+        id := row.text("id")
+        val := row.text("value")
+        byId.put(id, val)
+        if includes(scriptIds, id) { touchesScript = true }
+    }
+
+    var out = Json { settings: null }
+    if byId.has("subdomain_enabled") {
+        out = out.set("subdomainEnabled", jsonValue(byId.getOr("subdomain_enabled", "") == "on"))
+    }
+    if byId.has("cron_triggers") {
+        out = out.set("crons", jsonValue(splitCommaTrim(byId.getOr("cron_triggers", ""))))
+    }
+    if !touchesScript { return out }
+
+    var logpushVal = current.flag("logpush")
+    var tagsList: string[] = []
+    for t in current.rows("tags") { tagsList.push(t.asText()) }
+
+    curObs := current.get("observability")
+    var obsEnabled = curObs.kind() == "object" && curObs.flag("enabled")
+    var headRate = curObs.kind() == "object" && curObs.get("head_sampling_rate").kind() == "number" ? curObs.get("head_sampling_rate") : jsonValue(null)
+    var hasLogs = curObs.kind() == "object" && curObs.get("logs").kind() == "object"
+    var logsObj = hasLogs ? curObs.get("logs") : Json {}
+    var hasTraces = curObs.kind() == "object" && curObs.get("traces").kind() == "object"
+    var tracesObj = hasTraces ? curObs.get("traces") : Json {}
+
+    for row in changed {
+        id := row.text("id")
+        val := row.text("value")
+        if id == "logpush" {
+            logpushVal = val == "on"
+        } else if id == "tags" {
+            tagsList = splitCommaTrim(val)
+        } else if id == "observability_enabled" {
+            obsEnabled = val == "on"
+        } else if id == "observability_head_sampling_rate" {
+            headRate = parseRateJson(val)
+        } else if id == "observability_logs_enabled" {
+            if !hasLogs {
+                hasLogs = true
+                logsObj = Json { enabled: obsEnabled, invocation_logs: obsEnabled }
+            }
+            logsObj = logsObj.set("enabled", jsonValue(val == "on"))
+        } else if id == "observability_logs_invocation_logs" {
+            if !hasLogs {
+                hasLogs = true
+                logsObj = Json { enabled: obsEnabled, invocation_logs: obsEnabled }
+            }
+            logsObj = logsObj.set("invocation_logs", jsonValue(val == "on"))
+        } else if id == "observability_logs_head_sampling_rate" {
+            if !hasLogs {
+                hasLogs = true
+                logsObj = Json { enabled: obsEnabled, invocation_logs: obsEnabled }
+            }
+            logsObj = logsObj.set("head_sampling_rate", parseRateJson(val))
+        } else if id == "observability_logs_persist" {
+            if !hasLogs {
+                hasLogs = true
+                logsObj = Json { enabled: obsEnabled, invocation_logs: obsEnabled }
+            }
+            logsObj = logsObj.set("persist", jsonValue(val == "on"))
+        } else if id == "observability_traces_enabled" {
+            if !hasTraces {
+                hasTraces = true
+                tracesObj = Json { enabled: false }
+            }
+            tracesObj = tracesObj.set("enabled", jsonValue(val == "on"))
+        } else if id == "observability_traces_head_sampling_rate" {
+            if !hasTraces {
+                hasTraces = true
+                tracesObj = Json { enabled: false }
+            }
+            tracesObj = tracesObj.set("head_sampling_rate", parseRateJson(val))
+        } else if id == "observability_traces_persist" {
+            if !hasTraces {
+                hasTraces = true
+                tracesObj = Json { enabled: false }
+            }
+            tracesObj = tracesObj.set("persist", jsonValue(val == "on"))
+        }
+    }
+
+    var obsPatch = Json {
+        enabled: obsEnabled,
+        head_sampling_rate: headRate
+    }
+    if hasLogs { obsPatch = obsPatch.set("logs", logsObj) }
+    if hasTraces { obsPatch = obsPatch.set("traces", tracesObj) }
+
+    out = out.set("settings", Json {
+        logpush: logpushVal,
+        tags: tagsList,
+        observability: obsPatch
+    })
+    return out
+}

@@ -1,0 +1,289 @@
+import { map, slice, includes } from "std/collections"
+import { PatternValues } from "./PatternValues"
+import { readJson, jsonValue, jsonField } from "std/json"
+import { strings } from "../records"
+import { keyed, dimensions, dimensionLabel } from "./query/dimensions"
+import { Choice, dimensionOptions, labelFor } from "../settings/AllocationRules"
+import { sleep } from "std/time"
+import { toLower, containsText, trim } from "std/str"
+import { uuid } from "std/crypto"
+import { fieldClass } from "./BudgetPicker"
+
+export struct CostDraft {
+    id: string
+    dimension: string
+    tag: string
+    op: string
+    values: string[]
+}
+
+export func costDrafts(raw: string) CostDraft[] {
+    var rows: CostDraft[] = []
+    for item in readJson(raw).list() {
+        rows.push(CostDraft {
+            id: uuid(), dimension: item.text("dimension"), tag: item.text("tagKey"),
+            op: item.text("op"), values: strings(item.rows("values"))
+        })
+    }
+    return rows
+}
+
+func presence(op: string) bool {
+    return op == "is_set" || op == "is_not_set"
+}
+
+export func costFilterJson(rows: CostDraft[]) string {
+    var filters: Json[] = []
+    for item in rows {
+        if item.values.length == 0 && !presence(item.op) { continue }
+        var row = Json { dimension: item.dimension, op: item.op, values: item.values }
+        if keyed(item.dimension) { row = row.set("tagKey",item.tag) }
+        filters.push(row)
+    }
+    return jsonValue(filters).encode()
+}
+
+func opLabel(op: string) string {
+    if op == "in" { return "is" }
+    if op == "not_in" { return "is not" }
+    if op == "flexible_match" { return "is like" }
+    if op == "contains" { return "contains" }
+    if op == "not_contains" { return "does not contain" }
+    if op == "starts_with" { return "starts with" }
+    if op == "is_set" { return "is set" }
+    return "is not set"
+}
+
+func operators() string[] {
+    return ["in","not_in","flexible_match","contains","not_contains","starts_with","is_set","is_not_set"]
+}
+
+export func editCostFilters(rows: CostDraft[], id: string, field: string, next: string) CostDraft[] {
+    var result: CostDraft[] = []
+    for item in rows {
+        if item.id != id {
+            result.push(item)
+        } else if field != "remove" {
+            var dimension = item.dimension
+            var tag = item.tag
+            var op = item.op
+            var values: string[] = []
+            if field == "dimension" {
+                for key in dimensions() { if key == next { dimension = key } }
+                tag = ""
+                if !keyed(dimension) && presence(op) { op = "in" }
+            } else {
+                if field == "tag" { tag = next }
+                if field == "operator" {
+                    for key in operators() { if key == next { op = key } }
+                }
+                if field != "clear" && !presence(op) && !(field == "tag" && dimension == "virtual_tag") {
+                    var exists = false
+                    for value in item.values {
+                        if value == next { exists = true }
+                        if field != "drop" || value != next { values.push(value) }
+                    }
+                    if field == "append" && next != "" && !exists { values.push(next) }
+                }
+            }
+            result.push(CostDraft { id: id, dimension: dimension, tag: tag, op: op, values: values })
+        }
+    }
+    if field == "new" {
+        var empty: string[] = []
+        result.push(CostDraft { id: uuid(), dimension: "provider", tag: "", op: "in", values: empty })
+    }
+    return result
+}
+
+func filterChoices(options: Choice[], values: string[]) Choice[] {
+    var available: Choice[] = []
+    var known: string[] = []
+    for option in options { available.push(option); known.push(option.value) }
+    for value in values {
+        if !includes(known,value) { available.push(Choice { value: value, label: value }) }
+    }
+    return available
+}
+
+func matchingChoices(available: Choice[], draft: string) Choice[] {
+    var visible: Choice[] = []
+    search := toLower(trim(draft))
+    for option in available {
+        if search == "" || containsText(toLower(option.label),search) { visible.push(option) }
+    }
+    return visible
+}
+
+func FilterValues(item: CostDraft, load: (dimension: string, tag: string) => string, change: (id: string, field: string, next: string) => void) {
+    var editing = false
+    var active = 0
+    var draft = ""
+    var loading = false
+    var request = ""
+    var options: Choice[] = []
+    var failed = false
+    lookup := item.id + ":" + item.dimension + ":" + item.tag
+    if request != lookup {
+        if request != "" { editing = false }
+        request = lookup
+        draft = ""
+        failed = false
+        options = []
+        loading = !keyed(item.dimension) || item.tag != ""
+        if loading {
+            spawn (() => {
+                if keyed(item.dimension) { sleep(150) }
+                if request == lookup {
+                    data := load(item.dimension,item.tag)
+                    if request == lookup {
+                        options = dimensionOptions(data,"values")
+                        failed = jsonField(data,"values") == ""
+                        loading = false
+                    }
+                }
+            })()
+        }
+    }
+    if item.op != "in" && item.op != "not_in" {
+        return <PatternValues id={item.id} op={item.op} options={options} values={item.values} change={change} />
+    }
+    available := filterChoices(options,item.values)
+    visible := matchingChoices(available,draft)
+    count := visible.length
+    if active >= count && active != 0 { active = 0 }
+    highlight := count == 0 ? "" : visible[active < count ? active : 0].value
+    listId := "filter-options-" + item.id
+    chips := slice(item.values,0,4)
+    overflow := item.values.length - chips.length
+    return (
+        <div class="flex flex-col flex-1 min-w-0 gap-1" onClickOutside={() => { editing = false; draft = "" }}>
+            <div class="flex flex-wrap items-center gap-1 px-2 py-1.5 rounded-lg bg-surface-sunken border border-border text-sm">
+                {chips.map((value) => (
+                    <div class="flex items-center gap-1 max-w-full rounded border border-border bg-surface-raised px-1.5 py-0.5 text-xs">
+                        <span class="truncate">{labelFor(options,value)}</span>
+                        <button ariaLabel={"Remove " + labelFor(options,value)} class="text-on-surface-faint hover:text-on-surface"
+                            onClick={() => { change(item.id,"drop",value) }}><icon name="x" class="size-3" /></button>
+                    </div>
+                ))}
+                {overflow > 0 ? <span class="text-xs text-on-surface-secondary">{"+" + overflow + " more"}</span> : null}
+                <button ariaLabel="Filter values" ariaExpanded={editing} ariaHasPopup="listbox" ariaControls={listId}
+                    class="min-w-12 flex-1 flex justify-between items-center text-sm h-5 text-on-surface-faint" onClick={() => {
+                        if !editing && failed { request = "" }
+                        editing = !editing
+                        draft = ""
+                        active = 0
+                    }}>
+                    <span>{item.values.length == 0 ? "Any value" : ""}</span><icon name="chevron-down" class="size-3" />
+                </button>
+            </div>
+            {editing ? (
+                <div class="flex flex-col gap-1 p-1.5 rounded-lg border border-border bg-surface-raised">
+                    <input autoFocus listNavigation id={"find-" + item.id} role="combobox" ariaLabel="Filter values" ariaControls={listId} ariaExpanded ariaAutocomplete="list"
+                        ariaActivedescendant={count == 0 ? "" : listId + "-" + active} placeholder="Type to filter…" value={draft}
+                        class="w-full text-sm px-2 py-1 rounded border border-border bg-surface-sunken"
+                        onInput={(v) => { draft = v; active = 0 }}
+                        onKeyDown={(key: string) => {
+                            if key == "escape" { editing = false; draft = ""; return }
+                            if key == "backspace" && draft == "" && item.values.length > 0 {
+                                change(item.id,"drop",item.values[item.values.length - 1])
+                            }
+                            if count > 0 {
+                                if key == "down" { active = (active + 1) % count }
+                                if key == "up" { active = (active + count - 1) % count }
+                                if key == "home" { active = 0 }
+                                if key == "end" { active = count - 1 }
+                            }
+                        }}
+                        onSubmit={() => {
+                            if highlight != "" { change(item.id,includes(item.values,highlight) ? "drop" : "append",highlight) }
+                        }} />
+                    <div class="flex items-center justify-between px-1 text-[11px] text-on-surface-faint">
+                        <span>{item.values.length > 0 ? "" + item.values.length + " selected" : "" + available.length + " available"}</span>
+                        {item.values.length > 0 ? <button class="text-info" onClick={() => { change(item.id,"clear","") }}>Clear</button> : <div class="hidden" />}
+                    </div>
+                    <div id={listId} role="listbox" scrollIndex={count == 0 ? -1 : active} ariaLabel="Filter values" ariaMultiselectable class="flex flex-col max-h-48 overflow-y-auto">
+                        {visible.map((option,i) => (
+                            <button id={listId + "-" + i} role="option" tabIndex={-1} ariaLabel={option.label} ariaSelected={includes(item.values,option.value)} class={highlight == option.value ? "flex items-center gap-2 text-sm px-2 py-1 bg-surface-overlay rounded" : "flex items-center gap-2 text-sm px-2 py-1 hover:bg-surface rounded"} onClick={() => {
+                                change(item.id,includes(item.values,option.value) ? "drop" : "append",option.value)
+                            }}>
+                                {includes(item.values,option.value) ? <div class="size-3.5 rounded-sm bg-accent"><icon name="check" class="size-3.5 text-on-accent" /></div> : <div class="size-3.5 rounded-sm border border-border-strong" />}
+                                <span class="truncate">{option.label}</span>
+                            </button>
+                        ))}
+                        {visible.length == 0 ? (
+                            <div role="status" class="flex gap-1 px-2 py-1 text-sm text-on-surface-faint">
+                                <span>{available.length > 0 ? "No matches for “" + draft + "”" : loading ? "Loading values…" : failed ? "Couldn’t load values." : "No values in cost data yet"}</span>
+                                {failed && available.length == 0 ? <button class="text-info" onClick={() => { request = "" }}>Retry</button> : null}
+                            </div>
+                        ) : null}
+                    </div>
+                </div>
+            ) : <div class="hidden" />}
+        </div>
+    )
+}
+
+func TagKey(item: CostDraft, load: (dimension: string, tag: string) => string, change: (id: string, field: string, next: string) => void) {
+    var keys: Choice[] = []
+    var request = ""
+    var pending = false
+    dimension := item.dimension
+    if request != dimension {
+        request = dimension
+        keys = []
+        pending = true
+        spawn (() => {
+            data := load(dimension == "tag" ? "tag-keys" : "virtual-tag-keys","")
+            if request == dimension {
+                keys = dimensionOptions(data,"values")
+                pending = false
+            }
+        })()
+    }
+    if dimension == "tag" {
+        return (
+            <input id={"key-" + item.id} ariaLabel="Tag key" placeholder="tag key" value={item.tag}
+                suggestions={map(keys,(choice: Choice) => choice.value)} class={fieldClass() + " w-24 shrink-0"}
+                onInput={(v) => { change(item.id,"tag",v) }} />
+        )
+    }
+    // A retired key still needs to round-trip until the user replaces it.
+    options := item.tag == "" ? keys : filterChoices(keys,[item.tag])
+    return (
+        <select id={"key-" + item.id} ariaLabel="Virtual tag" value={item.tag}
+            class={fieldClass() + " w-32 shrink-0"} onChange={(key: string) => { change(item.id,"tag",key) }}>
+            <option value="">{pending ? "Loading…" : "Choose a virtual tag"}</option>
+            {options.map((option) => (<option value={option.value}>{option.label}</option>))}
+        </select>
+    )
+}
+
+func FilterRow(item: CostDraft, load: (dimension: string, tag: string) => string, change: (id: string, field: string, next: string) => void) {
+    var ops: string[] = []
+    for key in operators() { if keyed(item.dimension) || !presence(key) { ops.push(key) } }
+    return (
+        <div class="flex gap-2 items-start">
+            <select id={"filter-dimension-" + item.id} value={item.dimension} ariaLabel="Filter dimension" class={fieldClass() + " w-28 shrink-0"}
+                onChange={(key: string) => { change(item.id,"dimension",key) }}>
+                {dimensions().map((key) => (<option value={key}>{dimensionLabel(key)}</option>))}
+            </select>
+            {keyed(item.dimension) ? <TagKey item={item} load={load} change={change} /> : <div class="hidden" />}
+            <select id={"filter-operator-" + item.id} value={item.op} ariaLabel="Filter operator" class={fieldClass() + " w-32 shrink-0"}
+                onChange={(key: string) => { change(item.id,"operator",key) }}>
+                {ops.map((key) => (<option value={key}>{opLabel(key)}</option>))}
+            </select>
+            {presence(item.op) ? <div class="flex-1" /> : <FilterValues item={item} load={load} change={change} />}
+            <button ariaLabel="Remove filter" class="text-xs text-on-surface-faint mt-1.5" onClick={() => { change(item.id,"remove","") }}><icon name="x" class="size-3" /></button>
+        </div>
+    )
+}
+
+export func FilterRows(items: CostDraft[], load: (dimension: string, tag: string) => string, change: (id: string, field: string, next: string) => void) {
+    return (
+        <div class="flex flex-col gap-2">
+            {items.map((item) => (<FilterRow item={item} load={load} change={change} />))}
+            <button class="self-start mt-1.5 mb-0.5 text-xs text-info hover:text-info-strong" onClick={() => { change("","new","") }}>+ Add filter</button>
+        </div>
+    )
+}

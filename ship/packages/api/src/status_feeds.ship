@@ -1,0 +1,502 @@
+import { Bytes, bytesOf, fromBase64 } from "std/bytes"
+import { Dict, compareText, dict, includes, slice, sorted } from "std/collections"
+import { get as envGet } from "std/env"
+import { eprintln } from "std/io"
+import { jsonValue, parse, readJson } from "std/json"
+import { finite, floor, min } from "std/math"
+import { join, len, startsWith, stripPrefix, substring, toLower, trim } from "std/str"
+import { resolveUrl } from "std/url"
+import { uuid } from "std/crypto"
+import { isoFromMillis, isoMillis } from "std/time"
+import { feedProblem } from "@infrawrench/ship-plugin-base"
+import { Plugin, emptyPlugin } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, stringsOf, timeOrNull } from "./auth"
+import { Alert, nobodyElse, reached, routeAlert } from "./deliver"
+import { Outcome, broken, done, findRow, findRows, rowsOrLog } from "./found"
+import { ask } from "./outbound"
+import { isTrue } from "./team"
+import { fetchFor } from "./workflow_ai"
+
+// Is it me or is it them? The providers' public status pages, read every few
+// minutes, and which of an organization's resources each incident touches.
+
+const EVERY = 180000
+const LEASE = 300000
+const LONGEST_WAIT = 1800000
+const PER_ROUND = 6
+const FEED_TIMEOUT_MS = 20000
+const FEED_BYTES = 5242880
+const MOST_HOPS = 20
+const DAY = 86400000
+const RECENTLY = 86400000
+const MOST_INCIDENTS = 50
+const SAMPLES = 5
+
+func pluginsOf(services: ApiServices) Dict<Plugin> { return services.plugins ?? installedPlugins() }
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+// ---------------------------------------------------------------------------
+// Reading a feed
+// ---------------------------------------------------------------------------
+
+struct Page {
+    body: string
+    problem: string
+}
+
+func noPage(problem: string) Page { return Page { body: "", problem } }
+
+// UTF-8, or UTF-16 when it starts with a mark that says so, as Amazon's does.
+export func feedCharacters(body: Bytes) string {
+    if body.at(0) == 239 && body.at(1) == 187 && body.at(2) == 191 { return body.slice(3, body.size()).text() }
+    big := body.at(0) == 254 && body.at(1) == 255
+    if !big && !(body.at(0) == 255 && body.at(1) == 254) { return body.text() }
+    var out: number[] = []
+    var i = 2
+    for i + 1 < body.size() {
+        var code = big ? body.at(i) * 256 + body.at(i + 1) : body.at(i + 1) * 256 + body.at(i)
+        i = i + 2
+        if code >= 55296 && code < 56320 && i + 1 < body.size() {
+            low := big ? body.at(i) * 256 + body.at(i + 1) : body.at(i + 1) * 256 + body.at(i)
+            if low >= 56320 && low < 57344 {
+                code = 65536 + (code - 55296) * 1024 + low - 56320
+                i = i + 2
+            }
+        }
+        if code < 128 {
+            out.push(code)
+        } else if code < 2048 {
+            out.push(192 + floor(code / 64))
+            out.push(128 + code % 64)
+        } else if code < 65536 {
+            out.push(224 + floor(code / 4096))
+            out.push(128 + floor(code / 64) % 64)
+            out.push(128 + code % 64)
+        } else {
+            out.push(240 + floor(code / 262144))
+            out.push(128 + floor(code / 4096) % 64)
+            out.push(128 + floor(code / 64) % 64)
+            out.push(128 + code % 64)
+        }
+    }
+    return bytesOf(out).text()
+}
+
+func pageOf(status: number, bodyBase64: string) Page {
+    if status < 200 || status >= 300 { return noPage("status feed responded HTTP " + status) }
+    // A 2xx with nothing in it is a bot check, never a feed.
+    if bodyBase64 == "" { return noPage("status feed responded HTTP " + status + " with an empty body") }
+    return Page { body: feedCharacters(fromBase64(bodyBase64)), problem: "" }
+}
+
+// `direct` is for pages that turn the outgoing proxy's network away.
+func readPage(services: ApiServices, url: string, direct: bool) Page {
+    // Some pages answer a request that doesn't say who is asking with a bot check.
+    headers := Json {
+        accept: "application/json, application/rss+xml, application/atom+xml, text/xml, application/xml;q=0.9, */*;q=0.8",
+        "user-agent": "Infrawrench-StatusFeeds/1.0 (+https://infrawrench.com)"
+    }
+    if !direct && trim(envGet("WORKFLOW_FETCH_PROXY_URL")) != "" && trim(envGet("WORKFLOW_FETCH_PROXY_TOKEN")) != "" {
+        got := fetchFor(services, Json { url, method: "GET", headers, timeoutMs: FEED_TIMEOUT_MS, maxBytes: FEED_BYTES, redirect: "follow" })
+        return got.problem != "" ? noPage(got.problem) : pageOf(got.value.num("status"), got.value.text("bodyBase64"))
+    }
+    var place = url
+    var hops = 0
+    for hops <= MOST_HOPS {
+        reply := ask(services, Json { method: "GET", url: place, headers, timeoutMs: FEED_TIMEOUT_MS, maxBytes: FEED_BYTES, raw: true })
+        status := reply.num("status")
+        if status == 0 { return noPage("No answer from " + place) }
+        next := status >= 300 && status < 400 ? reply.get("headers").text("location") : ""
+        if next == "" { return pageOf(status, reply.text("bodyBase64")) }
+        place = resolveUrl(next, place).text("href")
+        hops = hops + 1
+    }
+    return noPage("status feed redirected too many times")
+}
+
+struct Reading {
+    incidents: Json[]
+    problem: string
+}
+
+// A page that is not a feed is a problem. Read as "no incidents", it would end
+// every incident under way.
+func incidentsOf(plugin: Plugin, body: string) Reading {
+    var none: Json[] = []
+    format := plugin.manifest.get("statusFeed").text("format")
+    if format != "rss" && format != "atom" {
+        broken := match parse(body) {
+            ok(_) => "",
+            err(e) => stripPrefix(e.message, "SyntaxError: "),
+        }
+        if broken != "" { return Reading { incidents: none, problem: broken } }
+    }
+    read := plugin.parseStatusFeed
+    if read == null { return Reading { incidents: none, problem: "This provider has no status feed" } }
+    incidents := read(body)
+    if feedProblem(incidents) != "" { return Reading { incidents: none, problem: feedProblem(incidents) } }
+    if format == "statuspage-v2" && readJson(body).get("incidents").kind() != "array" {
+        return Reading { incidents: none, problem: "statuspage feed: missing incidents array" }
+    }
+    return Reading { incidents, problem: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Keeping what it said
+// ---------------------------------------------------------------------------
+
+func timeIn(text: string, otherwise: string) string {
+    at := isoMillis(text)
+    return text != "" && finite(at) ? isoFromMillis(at) : otherwise
+}
+
+func oneOf(value: string, known: string[], otherwise: string) string { return includes(known, value) ? value : otherwise }
+
+const KEEP_INCIDENT = "INSERT INTO provider_status_incidents (id, plugin_id, external_id, title, state, impact, url, started_at, resolved_at, last_update_at, last_update_text, regions, services, resource_type_ids, provider_wide, last_seen_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) ON CONFLICT (plugin_id, external_id) DO UPDATE SET title = excluded.title, state = excluded.state, impact = excluded.impact, url = excluded.url, started_at = excluded.started_at, resolved_at = excluded.resolved_at, last_update_at = excluded.last_update_at, last_update_text = excluded.last_update_text, regions = excluded.regions, services = excluded.services, resource_type_ids = excluded.resource_type_ids, provider_wide = excluded.provider_wide, last_seen_at = excluded.last_seen_at, updated_at = excluded.updated_at"
+
+// Returns what went wrong, or nothing.
+func keepIncidents(services: ApiServices, pluginId: string, incidents: Json[], seenMs: number) string {
+    seen := isoFromMillis(seenMs)
+    for item in incidents {
+        over := item.text("resolvedAt") != "" ? timeIn(item.text("resolvedAt"), seen) : ""
+        // Some feeds carry their whole history.
+        if over != "" && isoMillis(over) < seenMs - 30 * DAY { continue }
+        updated := jsonValue(isoFromMillis(currentMillis(services)))
+        said := item.text("lastUpdateText")
+        problem := findRow(services.db, KEEP_INCIDENT + " RETURNING id", [
+            jsonValue(uuid()), jsonValue(pluginId), jsonValue(item.text("externalId")), jsonValue(substring(item.text("title"), 0, min(len(item.text("title")), 500))),
+            jsonValue(oneOf(item.text("state"), ["investigating", "identified", "monitoring", "resolved"], "investigating")),
+            jsonValue(oneOf(item.text("impact"), ["maintenance", "minor", "major", "critical"], "major")),
+            item.get("url").present() ? item.get("url") : jsonValue(null),
+            jsonValue(timeIn(item.text("startedAt"), seen)), orNull(over),
+            item.text("lastUpdateAt") != "" ? jsonValue(timeIn(item.text("lastUpdateAt"), seen)) : jsonValue(null),
+            orNull(substring(said, 0, min(len(said), 2000))),
+            jsonValue(jsonValue(item.rows("regions")).encode()), jsonValue(jsonValue(item.rows("services")).encode()), jsonValue(jsonValue(item.rows("resourceTypes")).encode()),
+            jsonValue(item.flag("providerWide")), jsonValue(seen), updated, updated
+        ]).problem
+        if problem != "" { return problem }
+    }
+    // Many feeds drop an incident once it is over.
+    return findRows(
+        services.db, "UPDATE provider_status_incidents SET resolved_at = $1, state = 'resolved', updated_at = $2 WHERE plugin_id = $3 AND resolved_at IS NULL AND last_seen_at < $4 RETURNING id",
+        [jsonValue(seen), jsonValue(isoFromMillis(currentMillis(services))), jsonValue(pluginId), jsonValue(seen)]
+    ).problem
+}
+
+func readFeed(services: ApiServices, plugin: Plugin, failures: number) void {
+    id := plugin.manifest.text("id")
+    feed := plugin.manifest.get("statusFeed")
+    startMs := currentMillis(services)
+    page := readPage(services, feed.text("url"), notFromEdge(plugin))
+    var problem = page.problem
+    if problem == "" {
+        read := incidentsOf(plugin, page.body)
+        problem = read.problem != "" ? read.problem : keepIncidents(services, id, read.incidents, startMs)
+    }
+    nowMs := currentMillis(services)
+    if problem != "" {
+        eprintln("[status] the feed of " + id + " (" + feed.text("url") + ") failed: " + problem)
+        // Twice as long after each failure, up to half an hour.
+        var wait = EVERY
+        for i := 0; i < min(failures, 5); i++ { wait = wait * 2 }
+        _failed := rowsOrLog(
+            services.db, "[status] " + id,
+            "UPDATE provider_status_feeds SET last_fetched_at = $1, last_status = 'error', last_error = $2, failure_count = failure_count + 1, next_fetch_at = $3, updated_at = $4 WHERE plugin_id = $5 RETURNING plugin_id",
+            [jsonValue(isoFromMillis(startMs)), jsonValue(substring(problem, 0, min(len(problem), 500))), jsonValue(isoFromMillis(nowMs + min(wait, LONGEST_WAIT))), jsonValue(isoFromMillis(nowMs)), jsonValue(id)]
+        )
+        return
+    }
+    _read := rowsOrLog(
+        services.db, "[status] " + id,
+        "UPDATE provider_status_feeds SET last_fetched_at = $1, last_status = 'ok', last_error = NULL, failure_count = 0, next_fetch_at = $2, updated_at = $3 WHERE plugin_id = $4 RETURNING plugin_id",
+        [jsonValue(isoFromMillis(startMs)), jsonValue(isoFromMillis(nowMs + EVERY)), jsonValue(isoFromMillis(nowMs)), jsonValue(id)]
+    )
+    tellEverybody(services, plugin)
+}
+
+// Pages that only answer a server of ours, and not the outgoing proxy.
+func notFromEdge(plugin: Plugin) bool {
+    reachable := plugin.manifest.get("statusFeed").get("reachableFromEdge")
+    return reachable.kind() == "boolean" && !reachable.asBool()
+}
+
+func places(first: number, count: number) string {
+    var out: string[] = []
+    for i := 0; i < count; i++ { out.push("$" + (first + i)) }
+    return join(out, ", ")
+}
+
+func readDue(services: ApiServices, direct: bool) void {
+    db := services.db
+    known := dict<Plugin>()
+    var ids: Json[] = []
+    for plugin in pluginsOf(services).values() {
+        if plugin.manifest.get("statusFeed").kind() == "object" && plugin.parseStatusFeed != null && notFromEdge(plugin) == direct {
+            known.put(plugin.manifest.text("id"), plugin)
+            ids.push(plugin.manifest.get("id"))
+        }
+    }
+    if ids.length == 0 { return }
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    kept := dict<bool>()
+    for row in rowsOrLog(db, "[status] feeds", "SELECT plugin_id FROM provider_status_feeds", []) { kept.put(row.text("plugin_id"), true) }
+    for id in ids {
+        if !kept.has(id.asText()) { _new := rowsOrLog(db, "[status] feeds", "INSERT INTO provider_status_feeds (plugin_id, created_at, updated_at) VALUES ($1, $2, $2) ON CONFLICT (plugin_id) DO NOTHING RETURNING plugin_id", [id, now]) }
+    }
+    var args: Json[] = [now]
+    for id in ids { args.push(id) }
+    due := rowsOrLog(
+        db, "[status] due feeds",
+        "SELECT plugin_id FROM provider_status_feeds WHERE (next_fetch_at IS NULL OR next_fetch_at <= $1) AND plugin_id IN (" + places(2, ids.length) + ") ORDER BY CASE WHEN last_fetched_at IS NULL THEN 0 ELSE 1 END, last_fetched_at ASC, plugin_id ASC LIMIT " + PER_ROUND,
+        args
+    )
+    for row in due {
+        id := row.text("plugin_id")
+        at := currentMillis(services)
+        claimed := rowsOrLog(
+            db, "[status] claim",
+            "UPDATE provider_status_feeds SET next_fetch_at = $1, updated_at = $2 WHERE plugin_id = $3 AND (next_fetch_at IS NULL OR next_fetch_at <= $4) RETURNING failure_count",
+            [jsonValue(isoFromMillis(at + LEASE)), jsonValue(isoFromMillis(at)), jsonValue(id), jsonValue(isoFromMillis(at))]
+        )
+        if claimed.length > 0 { readFeed(services, known.getOr(id, emptyPlugin()), claimed[0].num("failure_count")) }
+    }
+}
+
+// Read the feeds that are due.
+export func readStatusFeeds(services: ApiServices) void {
+    readDue(services, false)
+    readDue(services, true)
+}
+
+// ---------------------------------------------------------------------------
+// Whom it touches
+// ---------------------------------------------------------------------------
+
+struct Touched {
+    count: number
+    regions: string[]
+    samples: Json[]
+}
+
+// The region of the incident this place is in: `us-central1-a` is in
+// `us-central1`.
+func regionHit(regions: string[], place: string) string {
+    lower := toLower(place)
+    for region in regions { if lower == toLower(region) || startsWith(lower, toLower(region) + "-") { return region } }
+    return ""
+}
+
+// By incident id. The incidents are rows of provider_status_incidents.
+func touchedBy(services: ApiServices, orgId: string, incidents: Json[]) Matches {
+    found := dict<Touched>()
+    if incidents.length == 0 { return Matches { found, problem: "" } }
+    var args: Json[] = [jsonValue(orgId)]
+    asked := dict<bool>()
+    for incident in incidents {
+        if asked.has(incident.text("plugin_id")) { continue }
+        asked.put(incident.text("plugin_id"), true)
+        args.push(incident.get("plugin_id"))
+    }
+    read := findRows(
+        services.db,
+        "SELECT id, plugin_id, resource_type_id, display_name, COALESCE(NULLIF(TRIM(fields_json->>'region'), ''), NULLIF(TRIM(fields_json->>'location'), ''), NULLIF(TRIM(fields_json->>'zone'), '')) AS region FROM resources WHERE organization_id = $1 AND plugin_id IN (" + places(2, args.length - 1) + ") AND deleted_at IS NULL",
+        args
+    )
+    for incident in incidents {
+        regions := stringsOf(jsonColumn(incident, "regions"))
+        types := stringsOf(jsonColumn(incident, "resource_type_ids"))
+        everything := isTrue(incident, "provider_wide")
+        var hits: string[] = []
+        var samples: Json[] = []
+        var count = 0
+        for row in read.rows {
+            if row.text("plugin_id") != incident.text("plugin_id") { continue }
+            hit := row.text("region") != "" ? regionHit(regions, row.text("region")) : ""
+            if !everything && hit == "" && !includes(types, row.text("resource_type_id")) { continue }
+            count = count + 1
+            if hit != "" && !includes(hits, hit) { hits.push(hit) }
+            if samples.length < SAMPLES { samples.push(Json { id: row.get("id"), displayName: row.get("display_name"), resourceTypeId: row.get("resource_type_id"), region: orNull(row.text("region")) }) }
+        }
+        found.put(incident.text("id"), Touched { count, regions: hits, samples })
+    }
+    return Matches { found, problem: read.problem }
+}
+
+struct Matches {
+    found: Dict<Touched>
+    problem: string
+}
+
+func untouched() Touched { return Touched { count: 0, regions: [], samples: [] } }
+
+func impactRank(impact: string) number { return impact == "critical" ? 0 : (impact == "major" ? 1 : (impact == "minor" ? 2 : (impact == "maintenance" ? 3 : 4))) }
+
+// Under way first, then the worst, then the newest.
+func byUrgency(a: Json, b: Json) number {
+    doneA := a.text("resolvedAt") != "" ? 1 : 0
+    doneB := b.text("resolvedAt") != "" ? 1 : 0
+    if doneA != doneB { return doneA - doneB }
+    worse := impactRank(a.text("impact")) - impactRank(b.text("impact"))
+    return worse != 0 ? worse : compareText(b.text("startedAt"), a.text("startedAt"))
+}
+
+// Incidents under way, or over within the last day, at the providers this
+// organization has accounts with.
+export func orgStatusIncidents(services: ApiServices, orgId: string) Outcome {
+    nowMs := currentMillis(services)
+    read := findRows(
+        services.db,
+        "SELECT * FROM provider_status_incidents WHERE plugin_id IN (SELECT plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL) AND (resolved_at IS NULL OR resolved_at >= $2) ORDER BY CASE WHEN resolved_at IS NULL THEN 0 ELSE 1 END, started_at DESC LIMIT " + MOST_INCIDENTS,
+        [jsonValue(orgId), jsonValue(isoFromMillis(nowMs - RECENTLY))]
+    )
+    if read.problem != "" { return broken("[status] incidents", read.problem) }
+    matches := touchedBy(services, orgId, read.rows)
+    if matches.problem != "" { return broken("[status] resources", matches.problem) }
+    plugins := pluginsOf(services)
+    var out: Json[] = []
+    for row in read.rows {
+        pluginId := row.text("plugin_id")
+        name := plugins.getOr(pluginId, emptyPlugin()).manifest.text("displayName")
+        touched := matches.found.getOr(row.text("id"), untouched())
+        started := timeOrNull(row, "started_at")
+        resolved := timeOrNull(row, "resolved_at")
+        changes := findRow(
+            services.db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM resource_changes WHERE organization_id = $1 AND plugin_id = $2 AND created_at >= $3 AND created_at <= $4",
+            [jsonValue(orgId), jsonValue(pluginId), started, resolved.present() ? resolved : jsonValue(isoFromMillis(nowMs))]
+        )
+        if changes.problem != "" { return broken("[status] changes", changes.problem) }
+        out.push(Json {
+            id: row.get("id"), pluginId, pluginName: name != "" ? name : pluginId, title: row.get("title"), state: row.get("state"), impact: row.get("impact"), url: row.get("url"),
+            startedAt: started, resolvedAt: resolved, lastUpdateAt: timeOrNull(row, "last_update_at"), lastUpdateText: row.get("last_update_text"),
+            regions: jsonColumn(row, "regions"), services: jsonColumn(row, "services"), providerWide: isTrue(row, "provider_wide"),
+            affectedResourceCount: touched.count, affectedRegions: touched.regions, sampleResources: touched.samples, overlappingChangeCount: changes.row.num("n")
+        })
+    }
+    return done(Json { incidents: sorted(out, byUrgency) })
+}
+
+// ---------------------------------------------------------------------------
+// Telling them
+// ---------------------------------------------------------------------------
+
+func alertOn(orgId: string, provider: string, incident: Json, touched: Touched) Alert {
+    said := stringsOf(jsonColumn(incident, "services"))
+    var place = ""
+    if touched.regions.length > 0 {
+        place = " in " + join(touched.regions, ", ")
+    } else if !isTrue(incident, "provider_wide") && said.length > 0 {
+        place = " on " + join(slice(said, 0, min(said.length, 3)), ", ")
+    }
+    impact := incident.text("impact")
+    label := impact == "critical" ? "critical incident" : (impact == "minor" ? "minor incident" : "incident")
+    update := incident.text("last_update_text")
+    return Alert {
+        orgId, trigger: "providerIncidents", severity: "warning",
+        title: provider + ": " + label + " upstream",
+        body: incident.text("title") + ": " + touched.count + " of your " + (touched.count == 1 ? "resource" : "resources") + place + " may be affected.",
+        context: "Provider status: " + incident.text("state") + (update != "" ? ": " + substring(update, 0, min(len(update), 200)) : ""),
+        url: incident.text("url"),
+        pushData: Json { orgId, pluginId: incident.get("plugin_id"), incidentId: incident.get("id"), affectedResourceCount: touched.count }.set("type", jsonValue("provider_incident")),
+        facts: Json { pluginId: incident.get("plugin_id"), key: provider }
+    }
+}
+
+// Every organization that holds something an incident touches hears of it once.
+// Planned maintenance is shown and never sent.
+func tellEverybody(services: ApiServices, plugin: Plugin) void {
+    db := services.db
+    pluginId := plugin.manifest.get("id")
+    under := rowsOrLog(db, "[status] incidents", "SELECT * FROM provider_status_incidents WHERE plugin_id = $1 AND resolved_at IS NULL AND impact <> 'maintenance'", [pluginId])
+    if under.length == 0 { return }
+    for org in rowsOrLog(db, "[status] organizations", "SELECT DISTINCT organization_id FROM accounts WHERE plugin_id = $1 AND deleted_at IS NULL", [pluginId]) {
+        orgId := org.text("organization_id")
+        matches := touchedBy(services, orgId, under)
+        if matches.problem != "" {
+            eprintln("[status] resources of " + orgId + ": " + matches.problem)
+            continue
+        }
+        for incident in under {
+            touched := matches.found.getOr(incident.text("id"), untouched())
+            if touched.count == 0 { continue }
+            id := uuid()
+            // The row is the claim: whoever adds it sends the message.
+            claimed := rowsOrLog(
+                db, "[status] claim", "INSERT INTO provider_status_notifications (id, incident_id, organization_id, affected_resource_count, notified_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (incident_id, organization_id) DO NOTHING RETURNING id",
+                [jsonValue(id), incident.get("id"), jsonValue(orgId), jsonValue(touched.count), jsonValue(isoFromMillis(currentMillis(services)))]
+            )
+            if claimed.length == 0 { continue }
+            routed := routeAlert(services, alertOn(orgId, plugin.manifest.text("displayName"), incident, touched), nobodyElse(), "", false)
+            // Nobody got it, so a later round tries again.
+            if !reached(routed) { _undone := rowsOrLog(db, "[status] unclaim", "DELETE FROM provider_status_notifications WHERE id = $1 RETURNING id", [jsonValue(id)]) }
+        }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { utf8 } from "std/bytes"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func an_incident_is_told_once_survives_a_broken_page_and_ends_when_it_is_gone() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        hook := match encrypt("https://hook.webhook.office.com/a", key, buildAad("msteams", "o", "webhookUrl")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        clock := [1766656800]
+        page := ["{\"list\":[{\"externalId\":\"1\",\"title\":\"Disks\",\"state\":\"identified\",\"impact\":\"major\",\"startedAt\":\"2025-12-25T09:00:00Z\",\"regions\":[\"eu-1\"]},{\"externalId\":\"2\",\"title\":\"Works\",\"state\":\"identified\",\"impact\":\"maintenance\",\"startedAt\":\"2025-12-25T09:00:00Z\",\"providerWide\":true}]}"]
+        var told: string[] = []
+        plugins := dict<Plugin>()
+        plugins.put("cloud", Plugin {
+            manifest: Json { id: "cloud", displayName: "Cloud", statusFeed: Json { url: "https://status.test/feed", format: "json" } }, resourceTypes: [], createClient: (_c: Json, _s: HostServices) => null,
+            parseStatusFeed: (body: string) => readJson(body).rows("list")
+        })
+        services := ApiServices {
+            db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "https://app.test", plugins,
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                if req.text("url") != "https://status.test/feed" {
+                    told.push(req.text("body"))
+                    return Json { status: 200, body: "1" }
+                }
+                return Json { status: 200, body: page[0], bodyBase64: utf8(page[0]).base64() }
+            } } },
+            nowSec: () => clock[0]
+        }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'cloud', 'A', '', '')",
+            "INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, display_name, fields_json) VALUES ('r', 'o', 'a', 'cloud', 'vm', 'Web', '{\"zone\":\"EU-1-b\"}')",
+            "INSERT INTO msteams_webhooks (id, organization_id, label, encrypted_url, url_iv, url_digest, url_host, url_hint) VALUES ('w', 'o', 'Ops', '" + hook.ciphertext + "', '" + hook.iv + "', 'd', 'h', 'x')",
+            "INSERT INTO alert_rules (id, organization_id, name, position, conditions, destinations) VALUES ('ar', 'o', 'All', 0, '[]', '[{\"kind\":\"msteams\",\"webhookId\":\"w\"}]')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        under := () => findRows(db, "SELECT id FROM provider_status_incidents WHERE resolved_at IS NULL", []).rows.length
+        feed := () => findRow(db, "SELECT last_status, failure_count FROM provider_status_feeds", []).row
+
+        readStatusFeeds(services)
+        assertEq(told.length, 1)
+        assertEq(under(), 2)
+        clock[0] = clock[0] + 3600
+        readStatusFeeds(services)
+        assertEq(told.length, 1)
+
+        clock[0] = clock[0] + 3600
+        page[0] = "<html>Checking your browser</html>"
+        readStatusFeeds(services)
+        assertEq(under(), 2)
+        assertEq(feed().text("last_status") + feed().num("failure_count"), "error1")
+
+        clock[0] = clock[0] + 3600
+        page[0] = "{\"list\":[]}"
+        readStatusFeeds(services)
+        assertEq(under(), 0)
+        assertEq(feed().text("last_status") + feed().num("failure_count"), "ok0")
+    }
+}

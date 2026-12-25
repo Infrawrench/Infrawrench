@@ -1,0 +1,104 @@
+import { readJson } from "std/json"
+import { floor, finite, parseNumber } from "std/math"
+import { includes } from "std/collections"
+import { trim, toLower, join, split, len } from "std/str"
+import { invalid, nullable } from "../records"
+
+export func limits() Json {
+    return Json {
+        maxPerOrg: 100, maxNameLength: 120, maxDescriptionLength: 1000, maxSqlLength: 8000, minIntervalMinutes: 5,
+        maxIntervalMinutes: 10080, minConsecutiveBreaches: 1, maxConsecutiveBreaches: 10, timeoutSeconds: 30
+    }
+}
+
+// Provide early feedback while typing. Server-side validation still applies to
+// both preview and save. Ignore comment markers and semicolons inside strings.
+export func sqlProblem(sql: string) string {
+    chars := split(sql,"")
+    var word: string[] = []
+    var started = false
+    var complete = false
+    var ended = false
+    var quote = ""
+    var i = 0
+    for i < chars.length {
+        c := chars[i]
+        i = i+1
+        next := i < chars.length ? chars[i] : ""
+        if quote != "" {
+            if c == "\\" || (c == quote && next == quote) { i = i+1 }
+            else if c == quote { quote = "" }
+            continue
+        }
+        if c == "-" && next == "-" {
+            if started { complete = true }
+            for i < chars.length && chars[i] != "\n" { i = i+1 }
+            continue
+        }
+        if c == "/" && next == "*" {
+            if started { complete = true }
+            i = i+1
+            for i+1 < chars.length && (chars[i] != "*" || chars[i+1] != "/") { i = i+1 }
+            i = i+2
+            continue
+        }
+        if trim(c) == "" {
+            if started { complete = true }
+            continue
+        }
+        if ended { return "A monitor runs one statement. Remove the extra statements." }
+        started = true
+        if c == ";" {
+            ended = true
+            continue
+        }
+        if c == "'" || c == "\"" { quote = c }
+        if c == "(" { complete = true }
+        if !complete { word.push(c) }
+    }
+    if !started { return "The query is empty." }
+    allowed := ["select","with","show","explain"]
+    if !includes(allowed,toLower(join(word,""))) {
+        return "A monitor may only run " + join(allowed,", ") + " statements; it runs unattended, on a schedule, with your account's credentials."
+    }
+    return ""
+}
+
+func within(n: number, low: number, high: number) bool {
+    return finite(n) && n == floor(n) && n >= low && n <= high
+}
+
+export func queryInput(raw: string, preview: bool) string {
+    f := readJson(raw)
+    l := limits()
+    name := trim(f.text("name"))
+    description := nullable(f.text("description"))
+    target := f.get("target")
+    sql := f.text("sql")
+    if !preview && name == "" { return invalid("A name is required.") }
+    if len(name) > l.num("maxNameLength") { return invalid("Name must be 120 characters or fewer.") }
+    if len(description.asText()) > l.num("maxDescriptionLength") { return invalid("Description must be 1000 characters or fewer.") }
+    if target.text("accountId") == "" { return invalid("Choose an account to run the query against.") }
+    if len(sql) > l.num("maxSqlLength") { return invalid("The query must be 8000 characters or fewer.") }
+    warning := sqlProblem(sql)
+    if warning != "" { return invalid(warning) }
+    threshold := parseNumber(f.text("threshold"))
+    intervalMinutes := parseNumber(f.text("intervalMinutes"))
+    consecutiveBreaches := parseNumber(f.text("consecutiveBreaches"))
+    if trim(f.text("threshold")) == "" || !finite(threshold) { return invalid("The threshold must be a number.") }
+    if !within(intervalMinutes,l.num("minIntervalMinutes"),l.num("maxIntervalMinutes")) {
+        return invalid("The interval must be between 5 minutes and a week.")
+    }
+    if !within(consecutiveBreaches,l.num("minConsecutiveBreaches"),l.num("maxConsecutiveBreaches")) {
+        return invalid("Consecutive breaches must be between 1 and 10.")
+    }
+    if (target.text("resourceId") == "") != (target.text("resourceTypeId") == "") {
+        return invalid("A monitor scoped to a resource needs both the resource and its type.")
+    }
+    var body = Json {
+        description, accountId: target.get("accountId"), resourceId: target.get("resourceId"), resourceTypeId: target.get("resourceTypeId"),
+        sql, mode: f.get("mode"), operator: f.get("operator"), threshold, intervalMinutes, consecutiveBreaches, enabled: f.get("enabled")
+    }
+    if name != "" { body = body.set("name",name) }
+    return Json { body }.encode()
+}

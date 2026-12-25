@@ -1,0 +1,192 @@
+import { indexBy } from "std/json"
+import { range } from "std/collections"
+import { trim } from "std/str"
+import { parseNumber } from "std/math"
+import { hourLabel, zoneChoices } from "../../dates"
+import { textOr } from "../../records"
+import { inputStyle, labelStyle, primary, secondary } from "../styles"
+import { cadenceLabel, layoutLabel, newDestination, editWindow } from "./exportModel"
+import { Check, Field } from "./EditorFields"
+import { Warehouse } from "./Warehouse"
+import { ExportColumns } from "./ExportColumns"
+
+func FileDestination(draft: Json, existing: Json, change: (next: Json) => void) {
+    dest := draft.get("destination")
+    stored := existing.flag("hasCredentials")
+    hint := "Stored: " + textOr(existing.text("credentialHint"),"…")
+    update := (next: Json) => { change(draft.set("destination",next)) }
+    if dest.text("kind") == "http" {
+        return (
+            <div class="flex flex-col gap-3">
+                <p class="text-xs text-on-surface-muted whitespace-normal">Each object is sent as the request body, with the object key in the <code>X-Infrawrench-Object-Key</code> header. The URL is treated as a credential: encrypted and never shown again.</p>
+                <div class="flex gap-3">
+                    <div class="flex flex-1 flex-col">
+                        <span class={labelStyle()}>Method</span>
+                        <select class={inputStyle()} id="cost-export-method" ariaLabel="Method" value={dest.text("method")} onChange={(v: string) => { update(dest.set("method",v)) }}>
+                            <option value="POST">POST</option>
+                            <option value="PUT">PUT</option>
+                        </select>
+                    </div>
+                    <Field label="URL" id="cost-export-url" kind="password" value={draft.text("url")} hint={stored ? hint : "https://…"} change={(v: string) => { change(draft.set("url",v)) }} />
+                </div>
+            </div>
+        )
+    }
+    return (
+        <div class="flex flex-col gap-3">
+            <p class="text-xs text-on-surface-muted whitespace-normal">Works with AWS S3, Cloudflare R2, DigitalOcean Spaces, Scaleway, Backblaze B2 and MinIO. Leave the endpoint blank for AWS. Otherwise paste the provider’s S3 API origin.</p>
+            <div class="flex gap-3">
+                <Field label="Bucket" id="cost-export-bucket" kind="text" value={dest.text("bucket")} hint="" change={(v: string) => { update(dest.set("bucket",v)) }} />
+                <Field label="Key prefix" id="cost-export-prefix" kind="text" value={dest.text("prefix")} hint="infrawrench" change={(v: string) => { update(dest.set("prefix",v)) }} />
+            </div>
+            <div class="flex gap-3">
+                <Field label="Region" id="cost-export-region" kind="text" value={dest.text("region")} hint="us-east-1 (R2: auto)" change={(v: string) => { update(dest.set("region",v)) }} />
+                <Field label="Endpoint (blank = AWS S3)" id="cost-export-endpoint" kind="text" value={dest.text("endpoint")} hint={"https://<account>.r2.cloudflarestorage.com"} change={(v: string) => { update(dest.set("endpoint",v)) }} />
+            </div>
+            <Check label="Path-style addressing (needed by MinIO and most self-hosted gateways)" checked={dest.flag("forcePathStyle")} change={(next: bool) => { update(dest.set("forcePathStyle",next)) }} />
+            <div class="flex gap-3">
+                <Field label="Access key id" id="cost-export-key" kind="text" value={draft.text("accessKeyId")} hint={stored ? hint : "AKIA…"} change={(v: string) => { change(draft.set("accessKeyId",v)) }} />
+                <Field label="Secret access key" id="cost-export-secret" kind="password" value={draft.text("secretAccessKey")} hint={stored ? "Leave blank to keep the stored key" : "Secret"} change={(v: string) => { change(draft.set("secretAccessKey",v)) }} />
+            </div>
+        </div>
+    )
+}
+
+export func ExportEditor(org: string, token: string, instance: string, draft: Json, existing: Json, options: Json, pending: string,
+    failure: string, change: (value: Json) => void, submit: (action: string) => void) {
+    dest := draft.get("destination")
+    kind := dest.text("kind")
+    warehouse := kind == "warehouse"
+    sinks := options.rows("sinks")
+    return (
+        <div class="flex flex-col gap-5 shrink-0">
+            {failure != "" ? <p role="alert" class="px-3 py-2 text-sm text-danger border border-red-900/50 bg-red-950/20 rounded-lg whitespace-normal">{failure}</p> : null}
+            <div class="flex flex-col gap-3">
+                <Field label="Name" id="cost-export-name" kind="text" value={draft.text("name")} hint="Finance warehouse (daily)" change={(v: string) => { change(draft.set("name",v)) }} />
+                {!warehouse ? (
+                    <div class="flex gap-3">
+                        <div class="flex flex-1 min-w-0 flex-col">
+                            <span class={labelStyle()}>Format</span>
+                            <select class={inputStyle()} ariaLabel="Format" value={draft.text("format")} onChange={(v: string) => { change(draft.set("format",v)) }}>
+                                <option value="csv">CSV</option>
+                                <option value="ndjson">NDJSON (one JSON object per line)</option>
+                            </select>
+                        </div>
+                        <div class="flex flex-1 min-w-0 flex-col">
+                            <span class={labelStyle()}>Column layout</span>
+                            <select class={inputStyle()} ariaLabel="Column layout" id="cost-export-layout" value={draft.text("schema")} onChange={(v: string) => { change(draft.set("schema",v)) }}>
+                                {["native","focus-1.4","focus-1.3"].map((key) => <option value={key}>{layoutLabel(key)}</option>)}
+                            </select>
+                        </div>
+                    </div>
+                ) : null}
+                <div class="flex gap-3">
+                    <div class="flex flex-1 min-w-0 flex-col">
+                        <span class={labelStyle()}>Cadence (also the period per object)</span>
+                        <select class={inputStyle()} ariaLabel="Cadence (also the period per object)" value={draft.text("cadence")} onChange={(v: string) => { change(draft.set("cadence",v)) }}>
+                            {["daily","weekly","monthly"].map((key) => <option value={key}>{cadenceLabel(key)}</option>)}
+                        </select>
+                    </div>
+                    <div class="flex flex-1 min-w-0 flex-col">
+                        <span class={labelStyle()}>Hour (local)</span>
+                        <select class={inputStyle()} ariaLabel="Hour (local)" value={draft.text("hour")} onChange={(v: string) => { change(draft.set("hour",parseNumber(v))) }}>
+                            {range(0,24).map((hour) => <option value={"" + hour}>{hourLabel(hour)}</option>)}
+                        </select>
+                    </div>
+                </div>
+                <div class="flex flex-col w-[309px]">
+                    <span class={labelStyle()}>Timezone</span>
+                    <input class={inputStyle()} ariaLabel="Timezone" suggestions={zoneChoices(draft.text("timezone"))} placeholder="Europe/Berlin"
+                        value={draft.text("timezone")} onInput={(v) => { change(draft.set("timezone",v)) }} />
+                </div>
+            </div>
+            <div class="flex flex-col gap-2">
+                <h3 class="text-sm font-semibold">Restatement window</h3>
+                <p class="text-xs text-on-surface-muted whitespace-normal">Days of history each run rebuilds. Overlapping periods are re-exported in full in place, never duplicated. Seven days covers normal provider revisions.</p>
+                <div class="flex flex-col w-48">
+                    <span class={labelStyle()}>Days</span>
+                    <input class={inputStyle()} ariaLabel="Days" id="cost-export-window" type="number" min={0} max={90} value={draft.text("restatementDays")}
+                        onInput={(v) => { change(editWindow(draft,v)) }} />
+                </div>
+            </div>
+            <ExportColumns instance={instance} layout={warehouse ? "native" : draft.text("schema")} options={options} query={draft.get("query")} change={(next: Json) => { change(draft.set("query",next)) }} />
+            <div class="flex flex-col gap-3">
+                <h3 class="text-sm font-semibold">Destination</h3>
+                <div class="flex flex-wrap gap-2">
+                    {["s3","http"].map((destinationType) => (
+                        <button class={kind == destinationType ? primary() : secondary()} onClick={() => { change(draft.set("destination",newDestination(destinationType,Json {}))) }}>{destinationType == "s3" ? "S3-compatible" : "HTTPS endpoint"}</button>
+                    ))}
+                    {sinks.map((sink) => (
+                        <button class={dest.text("pluginId") == sink.text("pluginId") ? primary() : secondary()} onClick={() => { change(draft.set("destination",newDestination("warehouse",sink))) }}>{sink.text("label")}</button>
+                    ))}
+                </div>
+                {warehouse ? (
+                    <Warehouse org={org} token={token} instance={instance} sink={indexBy(sinks,"pluginId").get(dest.text("pluginId"))} destination={dest} change={(next: Json) => { change(draft.set("destination",next)) }} />
+                ) : <FileDestination draft={draft} existing={existing} change={change} />}
+            </div>
+            <Check label="Run on schedule (uncheck to pause without deleting)" checked={draft.flag("enabled")} change={(next: bool) => { change(draft.set("enabled",next)) }} />
+            <div class="flex items-center justify-end gap-2 pt-1">
+                <button class={secondary()} disabled={pending != ""} onClick={() => { submit("cancel") }}>Cancel</button>
+                <button class={primary()} disabled={pending != "" || trim(draft.text("name")) == ""} onClick={() => { submit("save") }}>
+                    {pending != "" ? "Saving…" : existing.text("id") == "" ? "Create export" : "Save changes"}
+                </button>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { includes } from "std/collections"
+    import { assert, assertEq, assertContains, renderHtml, controlHtml, controlClick, controlInput, controlChange } from "std/testing"
+    import { strings } from "../../records"
+    import { exportDraft, exportInput } from "./exportModel"
+
+    [test]
+    func changing_export_layout_and_destination_keeps_columns_and_submits_active_credential() {
+        existing := Json {}
+        var draft = exportDraft(existing, "UTC")
+        var submissions: Json[] = []
+        editor := () => ExportEditor(
+            "",
+            "",
+            "example",
+            draft,
+            existing,
+            existing,
+            "",
+            "",
+            (v: Json) => { draft = v },
+            (action: string) => {
+                if action == "save" { submissions.push(exportInput(draft).get("body")) }
+            },
+        )
+
+        assertContains(controlHtml(editor(), "Create export"), " disabled")
+        controlInput(editor(), "Name", "Charges")
+        controlInput(editor(), "Bucket", "reports")
+        controlInput(editor(), "Secret access key", "only-for-s3")
+        controlClick(editor(), "Resource")
+        controlChange(editor(), "Column layout", "focus-1.4")
+        assertContains(renderHtml(editor()), "Objects follow FOCUS 1.4")
+
+        controlClick(editor(), "HTTPS endpoint")
+        controlChange(editor(), "Method", "PUT")
+        controlInput(editor(), "URL", "https://example.invalid/receive")
+        controlClick(editor(), "Create export")
+
+        assertEq(submissions.length, 1)
+        body := submissions[0]
+        assertEq(body.text("name"), "Charges")
+        assertEq(body.text("schema"), "focus-1.4")
+        assertEq(body.get("destination").text("kind"), "http")
+        assertEq(body.get("destination").text("method"), "PUT")
+        assertEq(body.text("url"), "https://example.invalid/receive")
+        assert(!body.get("secretAccessKey").exists())
+
+        controlChange(editor(), "Column layout", "native")
+        assert(includes(strings(draft.get("query").rows("dimensions")), "resource"))
+        assert(!contains(renderHtml(editor()), "only-for-s3"))
+    }
+}

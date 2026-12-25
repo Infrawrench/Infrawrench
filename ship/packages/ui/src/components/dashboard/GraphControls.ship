@@ -1,0 +1,119 @@
+import { jsonField, jsonFieldKind, jsonSubArray, jsonSet, jsonQuote } from "std/json"
+import { min, max } from "std/math"
+
+export func graphValues(controls: string[]) string {
+    var state = "{}"
+    for control in controls {
+        id := jsonField(control,"id")
+        kind := jsonField(control,"kind")
+        value := jsonField(control,"value")
+        if kind == "text" || kind == "select" { state = jsonSet(state,id,jsonQuote(value)) }
+        if kind == "number" || kind == "checkbox" {
+            typed := jsonSet(state,id,value)
+            if typed != "" { state = typed }
+        }
+    }
+    return state
+}
+
+func nextValue(control: string, draft: string) string {
+    if jsonField(control,"value") == draft { return "" }
+    if jsonField(control,"kind") != "number" { return jsonQuote(draft) }
+    numeric := draft == "" ? "0" : draft
+    if jsonFieldKind(jsonSet("{}","v",numeric),"v") != "number" { return "" }
+    return numeric
+}
+
+func choiceWidth(control: string) number {
+    var width = 64
+    for option in jsonSubArray(control,"options") {
+        width = max(width,40 + jsonField(option,"label").length * 6.35)
+    }
+    return min(width,260)
+}
+
+func Control(prefix: string, control: string, disabled: bool, revision: number, change: (id: string, value: string) => void,
+    press: (button: string) => void) {
+    var draft = ""
+    var field = ""
+    var submitted = false
+    name := jsonField(control,"id")
+    label := jsonField(control,"label")
+    id := prefix + "-" + name
+    kind := jsonField(control,"kind")
+    value := jsonField(control,"value")
+    key := id + "/" + revision + "/" + value
+    if field != key {
+        field = key
+        draft = value
+        submitted = false
+    }
+    inputClass := "bg-surface-sunken border border-border rounded-md px-2 py-1 text-xs text-on-surface focus:border-border-strong"
+    danger := jsonField(control,"danger") == "true"
+    return (
+        <div class="flex items-center gap-1.5 text-xs text-on-surface-faint">
+            {kind == "button" ? (
+                <button id={id} ariaLabel={label} disabled={disabled} onClick={() => { press(control) }}
+                    class={danger ? "rounded-md border px-2.5 py-1 text-xs border-red-500/40 text-danger hover:bg-red-500/10" : "rounded-md border px-2.5 py-1 text-xs border-border text-on-surface-secondary hover:bg-surface-sunken"}>{label}</button>
+            ) : kind == "checkbox" ? (
+                <div class="flex items-center gap-1.5">
+                    <input id={id} ariaLabel={label} type="checkbox" checked={value == "true"} disabled={disabled}
+                        onChange={(checked: bool) => { change(name,checked ? "true" : "false") }} />
+                    <label htmlFor={id}>{label}</label>
+                </div>
+            ) : kind == "select" ? (
+                <div class="flex items-center gap-1.5">
+                    <label htmlFor={id}>{label}</label>
+                    <select id={id} ariaLabel={label} disabled={disabled} value={value} class={inputClass} pixelWidth={choiceWidth(control)}
+                        onChange={(selected: string) => { change(name,jsonQuote(selected)) }}>
+                        {jsonSubArray(control,"options").map((option) => (<option value={jsonField(option,"value")}>{jsonField(option,"label")}</option>))}
+                    </select>
+                </div>
+            ) : (
+                <div class="flex items-center gap-1.5">
+                    <label htmlFor={id}>{label}</label>
+                    <input id={id} ariaLabel={label} disabled={disabled} value={draft} placeholder={jsonField(control,"placeholder")}
+                        type={kind == "number" ? "number" : "text"} min={jsonField(control,"min")} max={jsonField(control,"max")} step={jsonField(control,"step")}
+                        class={inputClass + (kind == "number" ? " w-20" : " w-28")}
+                        onInput={(v: string) => { draft = v; submitted = false }}
+                        onSubmit={() => {
+                            next := nextValue(control,draft)
+                            if !disabled && !submitted && next != "" { submitted = true; change(name,next) }
+                        }}
+                        onBlur={() => {
+                            next := nextValue(control,draft)
+                            if !disabled && !submitted && next != "" { submitted = true; change(name,next) }
+                        }} />
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func GraphControls(prefix: string, controls: string[], busy: bool, revision: number,
+    change: (id: string, value: string) => void, press: (button: string) => void) {
+    return (
+        <div class={busy ? "flex flex-wrap items-center gap-x-3 gap-y-1.5 px-5 pb-2 opacity-50" : "flex flex-wrap items-center gap-x-3 gap-y-1.5 px-5 pb-2"}>
+            {controls.map((control) => (
+                <Control prefix={prefix} control={control} disabled={busy} revision={revision} change={change} press={press} />
+            ))}
+        </div>
+    )
+}
+
+export func ConfirmGraphButton(button: string, answer: (confirmed: bool) => void) {
+    label := jsonField(button,"label")
+    return (
+        <div role="dialog" ariaModal ariaLabel={label + "?"} class="absolute inset-0 bg-black/60 z-50 flex justify-center items-center p-4"
+            onKeyDown={(key: string) => { if key == "escape" { answer(false) } }}>
+            <div class="absolute inset-0" onClick={() => { answer(false) }} />
+            <div class="relative flex flex-col gap-4 rounded-xl border border-border-strong bg-surface-raised shadow-2xl p-5">
+                <span class="text-sm font-medium text-on-surface">{label + "?"}</span>
+                <div class="flex gap-2 justify-end">
+                    <button class="text-xs border border-border rounded-md px-3 py-1.5 text-on-surface" onClick={() => { answer(false) }}>Cancel</button>
+                    <button class="text-xs border border-red-500/40 rounded-md px-3 py-1.5 text-danger hover:bg-red-500/10" onClick={() => { answer(true) }}>{label}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

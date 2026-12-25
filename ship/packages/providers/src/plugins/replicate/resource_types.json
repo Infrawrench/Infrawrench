@@ -1,0 +1,714 @@
+[
+  {
+    "id": "prediction",
+    "description": "A single run of a model on Replicate, with its input, output and timing metrics",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "label": "runs"
+      }
+    ],
+    "supportsDelete": false,
+    "iconKey": "function",
+    "displayName": "Prediction",
+    "pluralDisplayName": "Predictions",
+    "fields": [
+      {
+        "key": "predictionId",
+        "label": "Prediction ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "deployment",
+        "label": "Deployment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "error",
+        "label": "Error",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "predictTime",
+        "label": "Predict Time (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "totalTime",
+        "label": "Total Time (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "metrics",
+        "label": "Metrics",
+        "kind": "string",
+        "required": false,
+        "description": "Model-specific counters Replicate reports beyond the two timings, such as token counts or image counts"
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "startedAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "completedAt",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "deadline",
+        "label": "Deadline",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dataRemoved",
+        "label": "Data Removed",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "webUrl",
+        "label": "Web URL",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "predictionId",
+        "label": "Prediction ID",
+        "sensitive": false
+      },
+      {
+        "key": "outputUrl",
+        "label": "Output URL",
+        "sensitive": false,
+        "description": "First output URL, when the model returned files. replicate.delivery URLs for API-created predictions expire one hour after the prediction completes."
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "sensitive": false
+      },
+      {
+        "key": "webUrl",
+        "label": "Web URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "deployment",
+    "description": "A private, always-addressable endpoint for one model version with its own hardware and instance window",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "label": "serves"
+      },
+      {
+        "fieldKey": "hardware",
+        "targetTypeId": "hardware",
+        "label": "runs on"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "deployment",
+    "displayName": "Deployment",
+    "pluralDisplayName": "Deployments",
+    "fields": [
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "version",
+        "label": "Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "hardware",
+        "label": "Hardware",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "minInstances",
+        "label": "Min Instances",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxInstances",
+        "label": "Max Instances",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "releaseNumber",
+        "label": "Release",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "createdBy",
+        "label": "Created By",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "deploymentRef",
+        "label": "Deployment Reference",
+        "sensitive": false,
+        "description": "`owner/name`"
+      },
+      {
+        "key": "predictionsUrl",
+        "label": "Predictions URL",
+        "sensitive": false
+      },
+      {
+        "key": "version",
+        "label": "Deployed Version ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "model",
+    "description": "A model this account runs: owned, deployed, trained into, or invoked by a recent prediction",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "model",
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "visibility",
+        "label": "Visibility",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "isOfficial",
+        "label": "Official",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runCount",
+        "label": "Run Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "latestVersion",
+        "label": "Latest Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cogVersion",
+        "label": "Cog Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "githubUrl",
+        "label": "GitHub",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "paperUrl",
+        "label": "Paper",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "licenseUrl",
+        "label": "License",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "weightsUrl",
+        "label": "Weights",
+        "kind": "string",
+        "required": false,
+        "description": "Where the model's weights are published. Write-only: Replicate accepts it but does not return it on the model object."
+      },
+      {
+        "key": "coverImageUrl",
+        "label": "Cover Image",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "modelUrl",
+        "label": "Model URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelRef",
+        "label": "Model Reference",
+        "sensitive": false,
+        "description": "`owner/name`, what you pass as `model`"
+      },
+      {
+        "key": "latestVersion",
+        "label": "Latest Version ID",
+        "sensitive": false
+      },
+      {
+        "key": "modelUrl",
+        "label": "Model URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "model-version",
+    "description": "One pushed version of a model this account owns, with the Cog version it was built with",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "label": "version of"
+      }
+    ],
+    "parentTypeId": "model",
+    "showInSidebar": true,
+    "supportsDelete": true,
+    "iconKey": "model",
+    "displayName": "Model Version",
+    "pluralDisplayName": "Model Versions",
+    "fields": [
+      {
+        "key": "versionId",
+        "label": "Version ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "model",
+        "label": "Model",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "cogVersion",
+        "label": "Cog Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "isLatest",
+        "label": "Latest",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "versionId",
+        "label": "Version ID",
+        "sensitive": false,
+        "description": "What you pass as `version` to a deployment"
+      },
+      {
+        "key": "versionRef",
+        "label": "Version Reference",
+        "sensitive": false,
+        "description": "`owner/name:version`"
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "training",
+    "description": "A fine-tuning run on Replicate that produces a new model version",
+    "dependsOn": [
+      {
+        "fieldKey": "model",
+        "targetTypeId": "model",
+        "label": "trains with"
+      },
+      {
+        "fieldKey": "destination",
+        "targetTypeId": "model",
+        "label": "writes to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": false,
+    "iconKey": "pipeline",
+    "displayName": "Training",
+    "pluralDisplayName": "Trainings",
+    "fields": [
+      {
+        "key": "trainingId",
+        "label": "Training ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "model",
+        "label": "Trainer Model",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "version",
+        "label": "Trainer Version",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "destination",
+        "label": "Destination Model",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "error",
+        "label": "Error",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "predictTime",
+        "label": "Train Time (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "startedAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "completedAt",
+        "label": "Completed",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "trainingId",
+        "label": "Training ID",
+        "sensitive": false
+      },
+      {
+        "key": "destinationVersion",
+        "label": "Trained Version ID",
+        "sensitive": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "file",
+    "description": "A file uploaded to Replicate for use as prediction input",
+    "iconKey": "storage",
+    "displayName": "File",
+    "pluralDisplayName": "Files",
+    "fields": [
+      {
+        "key": "fileId",
+        "label": "File ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "contentType",
+        "label": "Content Type",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "size",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "sha256",
+        "label": "SHA-256",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fileId",
+        "label": "File ID",
+        "sensitive": false
+      },
+      {
+        "key": "fileUrl",
+        "label": "File URL",
+        "sensitive": false,
+        "description": "Signed download URL. Uploaded input files expire at the object's `expires_at`."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "collection",
+    "description": "A curated group of Replicate models, e.g. text-to-image or speech recognition",
+    "dependsOn": [
+      {
+        "fieldKey": "models",
+        "targetTypeId": "model",
+        "label": "contains"
+      }
+    ],
+    "supportsDelete": false,
+    "iconKey": "folder",
+    "displayName": "Collection",
+    "pluralDisplayName": "Collections",
+    "fields": [
+      {
+        "key": "slug",
+        "label": "Slug",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "modelCount",
+        "label": "Models",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "models",
+        "label": "Model List",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slug",
+        "label": "Collection Slug",
+        "sensitive": false
+      },
+      {
+        "key": "collectionUrl",
+        "label": "Collection URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "hardware",
+    "description": "A hardware SKU a Replicate model or deployment can run on",
+    "supportsDelete": false,
+    "iconKey": "compute",
+    "displayName": "Hardware",
+    "pluralDisplayName": "Hardware",
+    "fields": [
+      {
+        "key": "sku",
+        "label": "SKU",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "sku",
+        "label": "Hardware SKU",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  }
+]

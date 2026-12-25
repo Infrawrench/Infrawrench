@@ -1,0 +1,302 @@
+import { jsonValue } from "std/json"
+import { join, replace } from "std/str"
+import { finite, fixed, min, round } from "std/math"
+import { isoFromMillis, now, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedApiPost } from "@infrawrench/ship-plugin-base/typed_api_client"
+
+func nsPerMs() number { return 1000000 }
+export func observabilityWindowMs() number { return 24 * 60 * 60 * 1000 }
+export func observabilityLogLines() number { return 100 }
+func logLookbackMs() number { return 30 * 24 * 60 * 60 * 1000 }
+func maxPageSize() number { return 100 }
+
+func modelSeriesSpecs() Json[] {
+    invNs := 1 / nsPerMs()
+    return [
+        Json { label: "Calls", unit: "requests", measure: "span_id", aggregation: "count" },
+        Json { label: "Errored calls", unit: "requests", measure: "span_id", aggregation: "count", where: "status_code = 'Error'" },
+        Json { label: "Latency p50", unit: "ms", measure: "duration_ns", aggregation: "p50", scale: invNs },
+        Json { label: "Latency p95", unit: "ms", measure: "duration_ns", aggregation: "p95", scale: invNs },
+        Json { label: "Input tokens", unit: "tokens", measure: "usage_input_tokens", aggregation: "sum" },
+        Json { label: "Output tokens", unit: "tokens", measure: "usage_output_tokens", aggregation: "sum" },
+        Json { label: "Cached input tokens", unit: "tokens", measure: "usage_cache_read_input_tokens", aggregation: "sum" }
+    ]
+}
+
+func agentSeriesSpecs() Json[] {
+    invNs := 1 / nsPerMs()
+    return [
+        Json { label: "Runs", unit: "requests", measure: "trace_id", aggregation: "count" },
+        Json { label: "Errored runs", unit: "requests", measure: "trace_id", aggregation: "count", where: "status_code = 'Error'" },
+        Json { label: "Run duration p50", unit: "ms", measure: "duration_ns", aggregation: "p50", scale: invNs },
+        Json { label: "Run duration p95", unit: "ms", measure: "duration_ns", aggregation: "p95", scale: invNs },
+        Json { label: "Input tokens", unit: "tokens", measure: "input_tokens", aggregation: "sum" },
+        Json { label: "Output tokens", unit: "tokens", measure: "output_tokens", aggregation: "sum" },
+        Json { label: "LLM calls", unit: "count", measure: "llm_call_count", aggregation: "sum" },
+        Json { label: "Tool calls", unit: "count", measure: "tool_call_count", aggregation: "sum" }
+    ]
+}
+
+func literal(value: string) string {
+    return "'" + replace(value, "'", "") + "'"
+}
+
+func modelFilter(modelId: string) string {
+    return "(request_model = " + literal(modelId) + " OR response_model = " + literal(modelId) + ")"
+}
+
+func agentFilter(agentId: string) string {
+    return "agent_id = " + literal(agentId)
+}
+
+func windowQuery(startMs: number, endMs: number) Json {
+    return Json {
+        from: isoFromMillis(startMs),
+        to: isoFromMillis(endMs)
+    }
+}
+
+func sortPointsByTimestamp(points: Json[]) Json[] {
+    var ordered: Json[] = []
+    for pt in points {
+        var inserted = false
+        var next: Json[] = []
+        ptTime := pt.num("timestamp")
+        for existing in ordered {
+            if !inserted && ptTime < existing.num("timestamp") {
+                next.push(pt)
+                inserted = true
+            }
+            next.push(existing)
+        }
+        if !inserted { next.push(pt) }
+        ordered = next
+    }
+    return ordered
+}
+
+export func fetchObservabilitySeries(
+    dataCfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    externalId: string,
+    timeRange: Json
+) Json[] {
+    if externalId == "" { return [] }
+    hasEnd := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number"
+    hasStart := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number"
+    endMs := hasEnd ? timeRange.num("endMs") : now()
+    startMs := hasStart ? timeRange.num("startMs") : endMs - observabilityWindowMs()
+
+    var aggPath = ""
+    var specs: Json[] = []
+    var filter = ""
+    if typeId == "mistral-model" {
+        aggPath = "/observability/spans/aggregate"
+        specs = modelSeriesSpecs()
+        filter = modelFilter(externalId)
+    } else if typeId == "mistral-agent" {
+        aggPath = "/observability/traces/aggregate"
+        specs = agentSeriesSpecs()
+        filter = agentFilter(externalId)
+    } else {
+        return []
+    }
+
+    query := windowQuery(startMs, endMs)
+    var out: Json[] = []
+    for spec in specs {
+        whereClause := spec.text("where")
+        searchExpr := whereClause != "" ? filter + " AND " + whereClause : filter
+        reqBody := Json {
+            metric: Json {
+                measure: spec.text("measure"),
+                aggregation: spec.text("aggregation")
+            },
+            time_dimension: Json { granularity: "auto" },
+            search_expression: searchExpr
+        }
+        res := typedApiPost(dataCfg, http, aggPath, query, reqBody)
+        if !res.flag("ok") { continue }
+        body := res.get("body")
+        scale := spec.get("scale").kind() == "number" ? spec.num("scale") : 1
+        var points: Json[] = []
+        for row in body.rows("data") {
+            bucketStr := row.text("time_bucket")
+            valNode := row.get("metric_value")
+            if bucketStr == "" || valNode.kind() != "number" { continue }
+            timestamp := isoMillis(bucketStr)
+            if !finite(timestamp) { continue }
+            points.push(Json { timestamp, value: valNode.asNum() * scale })
+        }
+        if points.length == 0 { continue }
+        out.push(Json {
+            label: spec.text("label"),
+            unit: spec.text("unit"),
+            points: sortPointsByTimestamp(points)
+        })
+    }
+    return out
+}
+
+func formatDuration(nsVal: Json) string {
+    if nsVal.kind() != "number" || !finite(nsVal.asNum()) { return "-" }
+    ms := nsVal.asNum() / nsPerMs()
+    if ms >= 1000 { return fixed(ms / 1000, 2) + "s" }
+    return "" + round(ms) + "ms"
+}
+
+func statusWord(status: string) string {
+    return status == "Error" ? "ERROR" : "OK"
+}
+
+func sortByStartTime(rows: Json[]) Json[] {
+    var ordered: Json[] = []
+    for row in rows {
+        rawStart := row.text("start_time")
+        rowMs := rawStart != "" ? isoMillis(rawStart) : 0
+        normRowMs := finite(rowMs) ? rowMs : 0
+        var inserted = false
+        var next: Json[] = []
+        for existing in ordered {
+            exStart := existing.text("start_time")
+            exMs := exStart != "" ? isoMillis(exStart) : 0
+            normExMs := finite(exMs) ? exMs : 0
+            if !inserted && normRowMs < normExMs {
+                next.push(row)
+                inserted = true
+            }
+            next.push(existing)
+        }
+        if !inserted { next.push(row) }
+        ordered = next
+    }
+    return ordered
+}
+
+func traceLine(trace: Json) string {
+    rootName := trace.text("root_span_name")
+    var parts: string[] = [
+        trace.text("start_time"),
+        statusWord(trace.text("status_code")),
+        rootName != "" ? rootName : "trace",
+        formatDuration(trace.get("duration_ns")),
+        "in=" + trace.num("input_tokens"),
+        "out=" + trace.num("output_tokens"),
+        "llm=" + trace.num("llm_call_count"),
+        "tools=" + trace.num("tool_call_count")
+    ]
+    modelsUsed := trace.rows("models_used")
+    if modelsUsed.length > 0 {
+        var modelNames: string[] = []
+        for m in modelsUsed { modelNames.push(m.asText()) }
+        parts.push("models=" + join(modelNames, ","))
+    }
+    parts.push("trace=" + trace.text("trace_id"))
+    return join(parts, "  ")
+}
+
+func spanLine(span: Json) string {
+    finishVal := span.get("response_finish_reasons")
+    var finish = ""
+    if finishVal.kind() == "array" {
+        var reasons: string[] = []
+        for r in finishVal.list() { reasons.push(r.asText()) }
+        finish = join(reasons, ",")
+    } else if finishVal.present() {
+        finish = finishVal.asText()
+    }
+
+    spanName := span.text("span_name")
+    if spanName == "" { spanName = span.text("operation_name") }
+    if spanName == "" { spanName = "call" }
+
+    var parts: string[] = [
+        span.text("start_time"),
+        statusWord(span.text("status_code")),
+        spanName,
+        formatDuration(span.get("duration_ns")),
+        "in=" + span.num("usage_input_tokens"),
+        "out=" + span.num("usage_output_tokens")
+    ]
+    if finish != "" { parts.push("finish=" + finish) }
+    agentName := span.text("agent_name")
+    if agentName != "" { parts.push("agent=" + agentName) }
+    if span.text("status_code") == "Error" && span.text("status_message") != "" {
+        parts.push("error=" + span.text("status_message"))
+    }
+    parts.push("trace=" + span.text("trace_id"))
+    return join(parts, "  ")
+}
+
+export func fetchObservabilityLogs(
+    dataCfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    externalId: string,
+    params: Json
+) Json {
+    isAgent := typeId == "mistral-agent"
+    container := isAgent ? "runs" : "calls"
+    if typeId != "mistral-agent" && typeId != "mistral-model" {
+        return Json { ok: false, error: "Mistral plugin: logs are not available on \"" + typeId + "\"" }
+    }
+    tailParam := params.kind() == "object" && params.get("tailLines").kind() == "number" ? params.num("tailLines") : 0
+    tail := tailParam > 0 ? tailParam : maxPageSize()
+    endMs := now()
+    query := windowQuery(endMs - logLookbackMs(), endMs).set("page_size", jsonValue(min(tail, maxPageSize())))
+
+    path := isAgent ? "/observability/traces/search" : "/observability/spans/search"
+    searchExpr := isAgent ? agentFilter(externalId) : modelFilter(externalId)
+    res := typedApiPost(dataCfg, http, path, query, Json { search_expression: searchExpr })
+
+    if !res.flag("ok") {
+        errMsg := res.text("error")
+        if testPattern("API error (401|403|404)\\b", "", errMsg) {
+            return Json {
+                ok: true,
+                result: Json {
+                    text: "Mistral Observability is not available to this API key. It is in Private Preview for Enterprise organizations, and reading traces needs the Org Admin, Workspace Admin or Observability Viewer role.\n",
+                    containers: [container],
+                    activeContainer: container
+                }
+            }
+        }
+        return Json { ok: false, error: errMsg }
+    }
+
+    body := res.get("body")
+    var lines: string[] = []
+    if isAgent {
+        sorted := sortByStartTime(body.get("traces").rows("results"))
+        for row in sorted { lines.push(traceLine(row)) }
+    } else {
+        sorted := sortByStartTime(body.get("spans").rows("results"))
+        for row in sorted { lines.push(spanLine(row)) }
+    }
+
+    if lines.length == 0 {
+        lines.push(isAgent
+            ? "No traces for this agent in the last 30 days. Traces arrive once the application is instrumented (Mistral SDK telemetry, Workflows or OpenTelemetry)."
+            : "No traced calls to this model in the last 30 days. Traces arrive once the application is instrumented (Mistral SDK telemetry, Workflows or OpenTelemetry).")
+    }
+
+    var kept: string[] = []
+    startIdx := lines.length > tail ? lines.length - tail : 0
+    var i = startIdx
+    for i < lines.length {
+        kept.push(lines[i])
+        i = i + 1
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            text: join(kept, "\n") + "\n",
+            containers: [container],
+            activeContainer: container
+        }
+    }
+}

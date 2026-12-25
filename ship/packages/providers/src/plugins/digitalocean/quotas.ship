@@ -1,0 +1,69 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { finite } from "std/math"
+import { doGet } from "./api"
+
+const DOCS_URL = "https://docs.digitalocean.com/support/why-am-i-receiving-a-limit-error/"
+
+export func countDoObjects(cfg: Json, http: HttpHostServices, path: string) Json {
+    res := doGet(cfg, http, path, Json { per_page: 1 })
+    if !res.flag("ok") { return res }
+    meta := res.get("body").get("meta")
+    totalVal := meta.kind() == "object" ? meta.get("total") : jsonValue(null)
+    if totalVal.kind() == "number" && finite(totalVal.asNum()) {
+        return Json { ok: true, hasCount: true, count: totalVal.asNum() }
+    }
+    return Json { ok: true, hasCount: false, count: 0 }
+}
+
+export func fetchDoQuotas(cfg: Json, http: HttpHostServices) Json {
+    res := doGet(cfg, http, "/account", Json {})
+    if !res.flag("ok") { return res }
+    account := res.get("body").get("account")
+    if account.kind() != "object" {
+        return Json {
+            ok: false,
+            error: "DigitalOcean's /v2/account returned no account object, so the droplet and reserved-IP limits cannot be read. This token is missing the `account:read` scope."
+        }
+    }
+
+    var readings: Json[] = []
+
+    dropletLimitVal := account.get("droplet_limit")
+    if dropletLimitVal.kind() == "number" && dropletLimitVal.asNum() > 0 {
+        cnt := countDoObjects(cfg, http, "/droplets")
+        if !cnt.flag("ok") { return cnt }
+        if cnt.flag("hasCount") {
+            readings.push(Json {
+                id: "account/droplet_limit",
+                service: "account",
+                name: "Droplets",
+                limit: dropletLimitVal.asNum(),
+                used: cnt.num("count"),
+                unit: "droplets",
+                adjustable: true,
+                docsUrl: DOCS_URL
+            })
+        }
+    }
+
+    fipLimitVal := account.get("floating_ip_limit")
+    if fipLimitVal.kind() == "number" && fipLimitVal.asNum() > 0 {
+        cnt := countDoObjects(cfg, http, "/reserved_ips")
+        if !cnt.flag("ok") { return cnt }
+        if cnt.flag("hasCount") {
+            readings.push(Json {
+                id: "account/floating_ip_limit",
+                service: "account",
+                name: "Reserved IPs",
+                limit: fipLimitVal.asNum(),
+                used: cnt.num("count"),
+                unit: "addresses",
+                adjustable: true,
+                docsUrl: DOCS_URL
+            })
+        }
+    }
+
+    return Json { ok: true, quotas: readings }
+}

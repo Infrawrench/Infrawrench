@@ -1,0 +1,778 @@
+import { decodeUrlComponent } from "std/url"
+import { jsonValue } from "std/json"
+import { trim, split, join, stripPrefix, substring, toLower, contains } from "std/str"
+import { fixed, finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { dict } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, dockerOf, replyOk, replyJson, replyError } from "@infrawrench/ship-plugin-base/types"
+import { DockerCommandHost, runCiPreflight, runCiStart, runCiStatus, runCiTeardown, runCiListTagged } from "./ci_executor"
+
+func replyStatus(reply: ClientReply) number {
+    return match reply {
+        ClientReply.Ok(_) => 0,
+        ClientReply.Void => 0,
+        ClientReply.Err(_, st) => st,
+    }
+}
+
+func dockerHostOf(services: HostServices) DockerCommandHost {
+    docker := dockerOf(services)
+    cmdFn := docker.command
+    return DockerCommandHost {
+        available: cmdFn != null,
+        command: (op: string, params: Json) => {
+            if cmdFn == null {
+                return ClientReply.Err("Docker service not available", 0)
+            }
+            return cmdFn(op, params.present() ? params : jsonValue(null))
+        }
+    }
+}
+
+func isKnownResourceType(typeId: string) bool {
+    return typeId == "docker-container" || typeId == "docker-image" || typeId == "docker-volume" || typeId == "docker-network"
+}
+
+func decodeUrlPart(raw: string) string {
+    return decodeUrlComponent(raw)
+}
+
+func resourceId(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + pathEncode(externalId)
+}
+
+func parseExternalId(resourceIdValue: string) Json {
+    parts := split(resourceIdValue, ":")
+    raw := parts.length > 0 ? parts[parts.length - 1] : ""
+    if raw == "" {
+        return Json { ok: false, error: "Cannot parse Docker resource ID" }
+    }
+    return Json { ok: true, id: decodeUrlPart(raw) }
+}
+
+func formatPorts(ports: Json[]) string {
+    if ports.length == 0 { return "" }
+    var out: string[] = []
+    for p in ports {
+        pubVal := p.get("PublicPort")
+        if pubVal.kind() == "number" && pubVal.asNum() != 0 {
+            out.push("" + pubVal.asNum() + "->" + p.num("PrivatePort") + "/" + p.text("Type"))
+        }
+    }
+    return join(out, ", ")
+}
+
+func formatNetworks(container: Json) string {
+    nets := container.get("NetworkSettings").get("Networks")
+    if nets.kind() != "object" { return "" }
+    return join(nets.keys(), ", ")
+}
+
+func formatMountedVolumes(container: Json) string {
+    seen := dict<bool>()
+    var names: string[] = []
+    for mount in container.rows("Mounts") {
+        if mount.text("Type") == "volume" {
+            mName := mount.text("Name")
+            if mName != "" && !seen.has(mName) {
+                seen.put(mName, true)
+                names.push(mName)
+            }
+        }
+    }
+    return join(names, ", ")
+}
+
+func containerStatus(state: string) string {
+    s := toLower(state)
+    if s == "running" { return "healthy" }
+    if s == "paused" { return "degraded" }
+    if s == "exited" { return "error" }
+    if s == "created" { return "provisioning" }
+    return "info"
+}
+
+func formatDockerBytes(bytesVal: Json) string {
+    if bytesVal.kind() != "number" { return "" }
+    bytes := bytesVal.asNum()
+    if !finite(bytes) || bytes <= 0 { return "" }
+    units := ["B", "KB", "MB", "GB", "TB"]
+    var value = bytes
+    var unitIndex = 0
+    for value >= 1024 && unitIndex < units.length - 1 {
+        value = value / 1024
+        unitIndex = unitIndex + 1
+    }
+    digits := value >= 10 || unitIndex == 0 ? 0 : 1
+    return fixed(value, digits) + " " + units[unitIndex]
+}
+
+func listResourcesImpl(host: DockerCommandHost, typeId: string, accountId: string) Json {
+    if !isKnownResourceType(typeId) {
+        return Json { ok: false, status: 0, error: "Docker plugin: unknown resource type \"" + typeId + "\"" }
+    }
+    if !host.available {
+        return Json { ok: true, items: [] }
+    }
+
+    nowIso := isoFromMillis(now())
+
+    if typeId == "docker-container" {
+        res := host.command("listContainers", jsonValue(null))
+        if !replyOk(res) {
+            rawErr := replyError(res)
+            errMsg := rawErr != "" ? rawErr : "Docker listContainers failed"
+            return Json { ok: false, status: replyStatus(res), error: errMsg }
+        }
+        var items: Json[] = []
+        for c in replyJson(res).list() {
+            id := c.text("Id")
+            shortId := substring(id, 0, 12)
+            names := c.rows("Names")
+            name := names.length > 0 ? stripPrefix(names[0].asText(), "/") : ""
+            ports := formatPorts(c.rows("Ports"))
+            createdAt := isoFromMillis(c.num("Created") * 1000)
+            items.push(Json {
+                id: accountId + ":docker-container:" + shortId,
+                pluginId: "docker",
+                resourceTypeId: "docker-container",
+                accountId,
+                displayName: name != "" ? name : shortId,
+                fields: Json {
+                    name,
+                    image: c.text("Image"),
+                    status: c.text("Status"),
+                    ports,
+                    networks: formatNetworks(c),
+                    volumes: formatMountedVolumes(c)
+                },
+                resolvedOutputs: Json {
+                    containerId: id,
+                    status: c.text("State")
+                },
+                secretStates: [],
+                externalId: id,
+                createdAt,
+                updatedAt: nowIso
+            })
+        }
+        return Json { ok: true, items }
+    }
+
+    if typeId == "docker-image" {
+        res := host.command("listImages", jsonValue(null))
+        if !replyOk(res) {
+            rawErr := replyError(res)
+            errMsg := rawErr != "" ? rawErr : "Docker listImages failed"
+            return Json { ok: false, status: replyStatus(res), error: errMsg }
+        }
+        var items: Json[] = []
+        for image in replyJson(res).list() {
+            id := image.text("Id")
+            var tags: string[] = []
+            for t in image.rows("RepoTags") {
+                tagStr := t.asText()
+                if tagStr != "" && tagStr != "<none>:<none>" {
+                    tags.push(tagStr)
+                }
+            }
+            displayName := tags.length > 0 ? tags[0] : substring(stripPrefix(id, "sha256:"), 0, 12)
+            containers := image.get("Containers").kind() == "number" ? image.num("Containers") : 0
+            items.push(Json {
+                id: resourceId(accountId, "docker-image", id),
+                pluginId: "docker",
+                resourceTypeId: "docker-image",
+                accountId,
+                displayName,
+                fields: Json {
+                    tags: join(tags, ", "),
+                    size: formatDockerBytes(image.get("Size")),
+                    containers
+                },
+                resolvedOutputs: Json { imageId: id },
+                secretStates: [],
+                externalId: id,
+                createdAt: isoFromMillis(image.num("Created") * 1000),
+                updatedAt: nowIso
+            })
+        }
+        return Json { ok: true, items }
+    }
+
+    if typeId == "docker-volume" {
+        res := host.command("listVolumes", jsonValue(null))
+        if !replyOk(res) {
+            rawErr := replyError(res)
+            errMsg := rawErr != "" ? rawErr : "Docker listVolumes failed"
+            return Json { ok: false, status: replyStatus(res), error: errMsg }
+        }
+        var items: Json[] = []
+        for volume in replyJson(res).list() {
+            vName := volume.text("Name")
+            createdAt := volume.text("CreatedAt") != "" ? volume.text("CreatedAt") : nowIso
+            items.push(Json {
+                id: resourceId(accountId, "docker-volume", vName),
+                pluginId: "docker",
+                resourceTypeId: "docker-volume",
+                accountId,
+                displayName: vName,
+                fields: Json {
+                    name: vName,
+                    driver: volume.text("Driver"),
+                    mountpoint: volume.text("Mountpoint"),
+                    scope: volume.text("Scope")
+                },
+                resolvedOutputs: Json { volumeName: vName },
+                secretStates: [],
+                externalId: vName,
+                createdAt,
+                updatedAt: nowIso
+            })
+        }
+        return Json { ok: true, items }
+    }
+
+    if typeId == "docker-network" {
+        res := host.command("listNetworks", jsonValue(null))
+        if !replyOk(res) {
+            rawErr := replyError(res)
+            errMsg := rawErr != "" ? rawErr : "Docker listNetworks failed"
+            return Json { ok: false, status: replyStatus(res), error: errMsg }
+        }
+        var items: Json[] = []
+        for network in replyJson(res).list() {
+            nId := network.text("Id")
+            nName := network.text("Name")
+            var subnet = ""
+            for cfg in network.get("IPAM").rows("Config") {
+                s := cfg.text("Subnet")
+                if s != "" {
+                    subnet = s
+                    break
+                }
+            }
+            createdAt := network.text("Created") != "" ? network.text("Created") : nowIso
+            items.push(Json {
+                id: resourceId(accountId, "docker-network", nId),
+                pluginId: "docker",
+                resourceTypeId: "docker-network",
+                accountId,
+                displayName: nName,
+                fields: Json {
+                    name: nName,
+                    driver: network.text("Driver"),
+                    scope: network.text("Scope"),
+                    subnet,
+                    internal: network.flag("Internal")
+                },
+                resolvedOutputs: Json { networkId: nId },
+                secretStates: [],
+                externalId: nId,
+                createdAt,
+                updatedAt: nowIso
+            })
+        }
+        return Json { ok: true, items }
+    }
+
+    return Json { ok: false, status: 0, error: "Docker plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func renderDetailImpl(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    extId := resource.text("externalId")
+    refreshAction := Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+
+    if rtId == "docker-image" {
+        tags := fields.text("tags")
+        size := fields.text("size")
+        containersVal := fields.get("containers")
+        containersStr := containersVal.present() ? containersVal.asText() : "—"
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: tags,
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Image",
+                    children: [
+                        Json {
+                            kind: "key-value-list",
+                            items: [
+                                Json { key: "ID", value: substring(extId, 0, 19) },
+                                Json { key: "Tags", value: tags != "" ? tags : "—" },
+                                Json { key: "Size", value: size != "" ? size : "—" },
+                                Json { key: "Containers", value: containersStr }
+                            ]
+                        }
+                    ]
+                }
+            ],
+            headerActions: [refreshAction]
+        }
+    }
+
+    if rtId == "docker-volume" {
+        vName := fields.text("name")
+        driver := fields.text("driver")
+        mountpoint := fields.text("mountpoint")
+        scope := fields.text("scope")
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: driver,
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Volume",
+                    children: [
+                        Json {
+                            kind: "key-value-list",
+                            items: [
+                                Json { key: "Name", value: vName != "" ? vName : "—" },
+                                Json { key: "Driver", value: driver != "" ? driver : "—" },
+                                Json { key: "Mountpoint", value: mountpoint != "" ? mountpoint : "—" },
+                                Json { key: "Scope", value: scope != "" ? scope : "—" }
+                            ]
+                        }
+                    ]
+                }
+            ],
+            headerActions: [refreshAction]
+        }
+    }
+
+    if rtId == "docker-network" {
+        driver := fields.text("driver")
+        scope := fields.text("scope")
+        subnet := fields.text("subnet")
+        internalStr := fields.flag("internal") ? "true" : "false"
+        return Json {
+            title: resource.text("displayName"),
+            subtitle: driver,
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Network",
+                    children: [
+                        Json {
+                            kind: "key-value-list",
+                            items: [
+                                Json { key: "ID", value: substring(extId, 0, 12) },
+                                Json { key: "Driver", value: driver != "" ? driver : "—" },
+                                Json { key: "Scope", value: scope != "" ? scope : "—" },
+                                Json { key: "Subnet", value: subnet != "" ? subnet : "—" },
+                                Json { key: "Internal", value: internalStr }
+                            ]
+                        }
+                    ]
+                }
+            ],
+            headerActions: [refreshAction]
+        }
+    }
+
+    nameVal := fields.get("name")
+    name := nameVal.present() ? nameVal.asText() : resource.text("displayName")
+    image := fields.text("image")
+    status := fields.text("status")
+    ports := fields.text("ports")
+    containerIdVal := outputs.get("containerId")
+    containerId := containerIdVal.present() ? containerIdVal.asText() : extId
+    stateVal := outputs.get("status")
+    state := stateVal.present() ? stateVal.asText() : "unknown"
+    statusLabel := status != "" ? status : state
+    statusValue := status != "" ? status : (state != "" ? state : "—")
+
+    return Json {
+        title: name,
+        subtitle: image,
+        status: Json { kind: "status-dot", status: containerStatus(state), label: statusLabel },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Container",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "ID", value: substring(containerId, 0, 12) },
+                            Json { key: "Image", value: image != "" ? image : "—" },
+                            Json { key: "Status", value: statusValue },
+                            Json { key: "Ports", value: ports != "" ? ports : "—" }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction]
+    }
+}
+
+func renderSidebarItemImpl(resource: Json) Json {
+    if resource.text("resourceTypeId") != "docker-container" {
+        return Json { id: resource.text("id"), label: resource.text("displayName") }
+    }
+    stateVal := resource.get("resolvedOutputs").get("status")
+    state := stateVal.present() ? stateVal.asText() : "unknown"
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: containerStatus(state) }
+    }
+}
+
+export func createDockerClient(_credentials: Json, services: HostServices) PluginClient | null {
+    dockerHost := dockerHostOf(services)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        return runCiPreflight(dockerHost, kind)
+    })
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        return runCiStart(dockerHost, spec)
+    })
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        return runCiStatus(dockerHost, handle)
+    })
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        return runCiTeardown(dockerHost, handle)
+    })
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        return runCiListTagged(dockerHost, tagKey)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesImpl(dockerHost, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resId: string, accountId: string) => {
+            res := listResourcesImpl(dockerHost, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            for item in res.rows("items") {
+                if item.text("id") == resId { return ClientReply.Ok(item) }
+            }
+            return ClientReply.Err("Docker plugin: resource " + typeId + "/" + resId + " not found", 404)
+        },
+        resolveOutput: (_typeId: string, _resId: string, _outputKey: string, _accountId: string) =>
+            ClientReply.Err("Docker plugin: resolveOutput not supported", 0),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderDetailImpl(resource)),
+        renderSidebarItem: (resource: Json) => renderSidebarItemImpl(resource),
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "docker-container" {
+                var imageOptions: Json[] = []
+                if dockerHost.available {
+                    res := dockerHost.command("listImages", jsonValue(null))
+                    if replyOk(res) {
+                        for img in replyJson(res).list() {
+                            for t in img.rows("RepoTags") {
+                                tagStr := t.asText()
+                                if tagStr != "" && tagStr != "<none>:<none>" {
+                                    imageOptions.push(Json { id: tagStr, label: tagStr })
+                                }
+                            }
+                        }
+                    }
+                }
+                var imageField = Json {
+                    key: "image",
+                    label: "Image",
+                    kind: imageOptions.length > 0 ? "select" : "text",
+                    required: true,
+                    description: "Docker image to run"
+                }
+                if imageOptions.length > 0 {
+                    imageField = imageField.set("options", jsonValue(imageOptions))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Container Name", kind: "text", required: false },
+                        imageField,
+                        Json { key: "ports", label: "Port Mapping", kind: "text", required: false, description: "host:container (e.g. 8080:80)" },
+                        Json {
+                            key: "start",
+                            label: "Start Immediately",
+                            kind: "select",
+                            required: false,
+                            options: [
+                                Json { id: "true", label: "Yes" },
+                                Json { id: "false", label: "No" }
+                            ],
+                            defaultValue: "true"
+                        }
+                    ]
+                })
+            }
+            if typeId == "docker-volume" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Volume Name", kind: "text", required: true },
+                        Json { key: "driver", label: "Driver", kind: "text", required: false, defaultValue: "local" }
+                    ]
+                })
+            }
+            if typeId == "docker-network" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Network Name", kind: "text", required: true },
+                        Json { key: "driver", label: "Driver", kind: "text", required: false, defaultValue: "bridge" },
+                        Json {
+                            key: "internal",
+                            label: "Internal",
+                            kind: "select",
+                            required: false,
+                            options: [
+                                Json { id: "false", label: "No" },
+                                Json { id: "true", label: "Yes" }
+                            ],
+                            defaultValue: "false"
+                        }
+                    ]
+                })
+            }
+            return ClientReply.Err("Docker plugin: getCreateConfig not supported for type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "docker-container" {
+                if !dockerHost.available {
+                    return ClientReply.Err("Docker service not available", 0)
+                }
+                image := fields.text("image")
+                name := fields.text("name")
+                portsStr := fields.text("ports")
+                start := fields.text("start") != "false"
+
+                var exposedPorts = Json {}
+                var portBindings = Json {}
+                if portsStr != "" {
+                    for mapping in split(portsStr, ",") {
+                        pair := split(trim(mapping), ":")
+                        hostPort := pair.length > 0 ? pair[0] : ""
+                        containerPort := pair.length > 1 ? pair[1] : ""
+                        if hostPort != "" && containerPort != "" {
+                            portKey := containerPort + "/tcp"
+                            exposedPorts = exposedPorts.set(portKey, Json {})
+                            portBindings = portBindings.set(portKey, jsonValue([Json { HostPort: hostPort }]))
+                        }
+                    }
+                }
+
+                var params = Json { image, start }
+                if name != "" { params = params.set("name", jsonValue(name)) }
+                if exposedPorts.keys().length > 0 { params = params.set("exposedPorts", exposedPorts) }
+                if portBindings.keys().length > 0 { params = params.set("hostConfig", Json { PortBindings: portBindings }) }
+
+                res := dockerHost.command("createContainer", params)
+                if !replyOk(res) {
+                    rawErr := replyError(res)
+                    errMsg := rawErr != "" ? rawErr : "Docker createContainer failed"
+                    return ClientReply.Err(errMsg, replyStatus(res))
+                }
+                result := replyJson(res)
+                containerId := result.text("Id")
+                rawName := result.text("Name") != "" ? result.text("Name") : name
+                containerName := stripPrefix(rawName, "/")
+                nowIso := isoFromMillis(now())
+                createdAt := result.text("Created") != "" ? result.text("Created") : nowIso
+                shortId := substring(containerId, 0, 12)
+                return ClientReply.Ok(Json {
+                    id: accountId + ":docker-container:" + shortId,
+                    pluginId: "docker",
+                    resourceTypeId: "docker-container",
+                    accountId,
+                    displayName: containerName != "" ? containerName : shortId,
+                    fields: Json {
+                        name: containerName,
+                        image,
+                        status: start ? "Up" : "Created",
+                        ports: portsStr
+                    },
+                    resolvedOutputs: Json {
+                        containerId,
+                        status: start ? "running" : "created"
+                    },
+                    secretStates: [],
+                    externalId: containerId,
+                    createdAt,
+                    updatedAt: nowIso
+                })
+            }
+
+            if typeId == "docker-volume" {
+                if !dockerHost.available {
+                    return ClientReply.Err("Docker service not available", 0)
+                }
+                name := fields.text("name")
+                driver := fields.text("driver") != "" ? fields.text("driver") : "local"
+                res := dockerHost.command("createVolume", Json { name, driver })
+                if !replyOk(res) {
+                    rawErr := replyError(res)
+                    errMsg := rawErr != "" ? rawErr : "Docker createVolume failed"
+                    return ClientReply.Err(errMsg, replyStatus(res))
+                }
+                result := replyJson(res)
+                vName := result.text("Name")
+                nowIso := isoFromMillis(now())
+                createdAt := result.text("CreatedAt") != "" ? result.text("CreatedAt") : nowIso
+                return ClientReply.Ok(Json {
+                    id: resourceId(accountId, "docker-volume", vName),
+                    pluginId: "docker",
+                    resourceTypeId: "docker-volume",
+                    accountId,
+                    displayName: vName,
+                    fields: Json {
+                        name: vName,
+                        driver: result.text("Driver"),
+                        mountpoint: result.text("Mountpoint"),
+                        scope: result.text("Scope")
+                    },
+                    resolvedOutputs: Json { volumeName: vName },
+                    secretStates: [],
+                    externalId: vName,
+                    createdAt,
+                    updatedAt: nowIso
+                })
+            }
+
+            if typeId == "docker-network" {
+                if !dockerHost.available {
+                    return ClientReply.Err("Docker service not available", 0)
+                }
+                name := fields.text("name")
+                driver := fields.text("driver") != "" ? fields.text("driver") : "bridge"
+                internal := fields.text("internal") == "true"
+                res := dockerHost.command("createNetwork", Json { name, driver, internal })
+                if !replyOk(res) {
+                    rawErr := replyError(res)
+                    errMsg := rawErr != "" ? rawErr : "Docker createNetwork failed"
+                    return ClientReply.Err(errMsg, replyStatus(res))
+                }
+                result := replyJson(res)
+                nId := result.text("Id")
+                nowIso := isoFromMillis(now())
+                return ClientReply.Ok(Json {
+                    id: resourceId(accountId, "docker-network", nId),
+                    pluginId: "docker",
+                    resourceTypeId: "docker-network",
+                    accountId,
+                    displayName: name != "" ? name : substring(nId, 0, 12),
+                    fields: Json { name, driver, scope: "", subnet: "", internal },
+                    resolvedOutputs: Json { networkId: nId },
+                    secretStates: [],
+                    externalId: nId,
+                    createdAt: nowIso,
+                    updatedAt: nowIso
+                })
+            }
+
+            return ClientReply.Err("Docker plugin: createResource not supported for type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resId: string, _accountId: string) => {
+            if !isKnownResourceType(typeId) {
+                return ClientReply.Err("Docker plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+            }
+            if !dockerHost.available {
+                return ClientReply.Err("Docker service not available", 0)
+            }
+            parsed := parseExternalId(resId)
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            id := parsed.text("id")
+
+            if typeId == "docker-container" {
+                res := dockerHost.command("removeContainer", Json { id })
+                if !replyOk(res) {
+                    rawErr := replyError(res)
+                    return ClientReply.Err(rawErr != "" ? rawErr : "Docker removeContainer failed", replyStatus(res))
+                }
+                return ClientReply.Void
+            }
+            if typeId == "docker-image" {
+                res := dockerHost.command("removeImage", Json { id })
+                if !replyOk(res) {
+                    rawErr := replyError(res)
+                    return ClientReply.Err(rawErr != "" ? rawErr : "Docker removeImage failed", replyStatus(res))
+                }
+                return ClientReply.Void
+            }
+            if typeId == "docker-volume" {
+                res := dockerHost.command("removeVolume", Json { name: id })
+                if !replyOk(res) {
+                    rawErr := replyError(res)
+                    return ClientReply.Err(rawErr != "" ? rawErr : "Docker removeVolume failed", replyStatus(res))
+                }
+                return ClientReply.Void
+            }
+            if typeId == "docker-network" {
+                res := dockerHost.command("removeNetwork", Json { id })
+                if !replyOk(res) {
+                    rawErr := replyError(res)
+                    return ClientReply.Err(rawErr != "" ? rawErr : "Docker removeNetwork failed", replyStatus(res))
+                }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Docker plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resObj := opts.get("resource")
+            var rtId = opts.text("resourceTypeId")
+            if rtId == "" { rtId = opts.text("typeId") }
+            if rtId == "" { rtId = resObj.text("resourceTypeId") }
+            var resId = opts.text("resourceId")
+            if resId == "" { resId = opts.text("id") }
+            if resId == "" { resId = resObj.text("id") }
+            var accountId = opts.text("accountId")
+            if accountId == "" { accountId = resObj.text("accountId") }
+
+            if rtId == "docker-container" {
+                res := listResourcesImpl(dockerHost, rtId, accountId)
+                if !res.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+                for item in res.rows("items") {
+                    if item.text("id") == resId {
+                        fields := item.get("fields")
+                        statusVal := fields.get("status")
+                        state := statusVal.present() ? statusVal.asText() : "unknown"
+                        s := toLower(state)
+                        variant := contains(s, "up")
+                            ? "status-healthy"
+                            : ((contains(s, "exited") || contains(s, "dead")) ? "status-error" : "status-degraded")
+                        var stats: Json[] = [
+                            Json { label: "Status", value: state, variant }
+                        ]
+                        img := fields.text("image")
+                        if img != "" { stats.push(Json { label: "Image", value: img }) }
+                        ports := fields.text("ports")
+                        if ports != "" { stats.push(Json { label: "Ports", value: ports }) }
+                        return ClientReply.Ok(jsonValue(stats))
+                    }
+                }
+                return ClientReply.Ok(jsonValue([]))
+            }
+
+            if !dockerHost.available {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            verRes := dockerHost.command("version", jsonValue(null))
+            if !replyOk(verRes) { return ClientReply.Ok(jsonValue([])) }
+            listRes := dockerHost.command("listContainers", jsonValue(null))
+            if !replyOk(listRes) { return ClientReply.Ok(jsonValue([])) }
+            var runningCount = 0
+            for c in replyJson(listRes).list() {
+                if c.text("State") == "running" { runningCount = runningCount + 1 }
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Version", value: replyJson(verRes).text("Version") },
+                Json { label: "Running", value: "" + runningCount }
+            ]))
+        },
+        capabilities
+    }
+}

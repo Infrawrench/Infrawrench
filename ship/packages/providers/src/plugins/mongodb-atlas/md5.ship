@@ -1,0 +1,159 @@
+import { utf8 } from "std/bytes"
+import { len, substring, indexOf } from "std/str"
+import { abs, floor, pow, sin } from "std/math"
+
+const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const HEX_CHARS = "0123456789abcdef"
+
+func toU32(v: number) number {
+    r := v % 4294967296
+    return r < 0 ? r + 4294967296 : r
+}
+
+func not32(x: number) number {
+    return 4294967295 - toU32(x)
+}
+
+func rotl32(x: number, s: number) number {
+    u := toU32(x)
+    lo := toU32(u << s)
+    hi := floor(u / pow(2, 32 - s))
+    return lo + hi
+}
+
+func base64ToByteNums(b64: string) number[] {
+    var out: number[] = []
+    n := len(b64)
+    var i = 0
+    for i + 3 < n {
+        c0 := substring(b64, i, i + 1)
+        c1 := substring(b64, i + 1, i + 2)
+        c2 := substring(b64, i + 2, i + 3)
+        c3 := substring(b64, i + 3, i + 4)
+        v0 := indexOf(B64_CHARS, c0)
+        v1 := indexOf(B64_CHARS, c1)
+        v2 := c2 == "=" ? 0 : indexOf(B64_CHARS, c2)
+        v3 := c3 == "=" ? 0 : indexOf(B64_CHARS, c3)
+        if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 { break }
+        out.push(v0 * 4 + floor(v1 / 16))
+        if c2 != "=" {
+            out.push((v1 % 16) * 16 + floor(v2 / 4))
+        }
+        if c3 != "=" {
+            out.push((v2 % 4) * 64 + v3)
+        }
+        i = i + 4
+    }
+    return out
+}
+
+func byteNumsToHex(vals: number[]) string {
+    var out = ""
+    for b in vals {
+        hi := floor(b / 16)
+        lo := b % 16
+        out = out + substring(HEX_CHARS, hi, hi + 1) + substring(HEX_CHARS, lo, lo + 1)
+    }
+    return out
+}
+
+func md5Shifts() number[] {
+    return [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+    ]
+}
+
+func md5Constants() number[] {
+    var out: number[] = []
+    var i = 0
+    for i < 64 {
+        out.push(toU32(floor(abs(sin(i + 1)) * 4294967296)))
+        i = i + 1
+    }
+    return out
+}
+
+export func md5Hex(input: string) string {
+    data := base64ToByteNums(utf8(input).base64())
+    shifts := md5Shifts()
+    consts := md5Constants()
+    origLen := data.length
+    var padded: number[] = []
+    for b in data { padded.push(b) }
+    padded.push(128)
+    for (padded.length % 64) != 56 {
+        padded.push(0)
+    }
+    loBits := toU32(origLen * 8)
+    hiBits := toU32(floor(origLen / 536870912))
+    padded.push(loBits % 256)
+    padded.push(floor(loBits / 256) % 256)
+    padded.push(floor(loBits / 65536) % 256)
+    padded.push(floor(loBits / 16777216) % 256)
+    padded.push(hiBits % 256)
+    padded.push(floor(hiBits / 256) % 256)
+    padded.push(floor(hiBits / 65536) % 256)
+    padded.push(floor(hiBits / 16777216) % 256)
+
+    var a0 = 1732584193
+    var b0 = 4023233417
+    var c0 = 2562383102
+    var d0 = 271733878
+
+    var off = 0
+    for off < padded.length {
+        var words: number[] = []
+        var j = 0
+        for j < 16 {
+            idx := off + j * 4
+            w := padded[idx] + padded[idx + 1] * 256 + padded[idx + 2] * 65536 + padded[idx + 3] * 16777216
+            words.push(w)
+            j = j + 1
+        }
+        var a = a0
+        var b = b0
+        var c = c0
+        var d = d0
+        var i = 0
+        for i < 64 {
+            var f = 0
+            var g = 0
+            if i < 16 {
+                f = toU32((b & c) | (not32(b) & d))
+                g = i
+            } else if i < 32 {
+                f = toU32((d & b) | (not32(d) & c))
+                g = (5 * i + 1) % 16
+            } else if i < 48 {
+                f = toU32(b ^ c ^ d)
+                g = (3 * i + 5) % 16
+            } else {
+                f = toU32(c ^ (b | not32(d)))
+                g = (7 * i) % 16
+            }
+            tmp := d
+            d = c
+            c = b
+            x := toU32(a + f + consts[i] + words[g])
+            b = toU32(b + rotl32(x, shifts[i]))
+            a = tmp
+            i = i + 1
+        }
+        a0 = toU32(a0 + a)
+        b0 = toU32(b0 + b)
+        c0 = toU32(c0 + c)
+        d0 = toU32(d0 + d)
+        off = off + 64
+    }
+
+    digest := [
+        a0 % 256, floor(a0 / 256) % 256, floor(a0 / 65536) % 256, floor(a0 / 16777216) % 256,
+        b0 % 256, floor(b0 / 256) % 256, floor(b0 / 65536) % 256, floor(b0 / 16777216) % 256,
+        c0 % 256, floor(c0 / 256) % 256, floor(c0 / 65536) % 256, floor(c0 / 16777216) % 256,
+        d0 % 256, floor(d0 / 256) % 256, floor(d0 / 65536) % 256, floor(d0 / 16777216) % 256
+    ]
+    return byteNumsToHex(digest)
+}

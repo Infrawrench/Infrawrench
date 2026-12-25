@@ -1,0 +1,156 @@
+
+export struct ProductInfo {
+    id: string
+    name: string
+    tagline: string
+    tintClass: string
+    seriesIndex: number
+}
+
+export struct ToolInfo {
+    key: string
+    productId: string
+    label: string
+    description: string
+    cloudOnly: bool
+}
+
+export struct WorkspaceTab {
+    id: string
+    path: string
+    title: string
+}
+
+export struct DashboardRow {
+    id: string
+    name: string
+    isDefault: bool
+}
+
+export struct AccountRow {
+    id: string
+    pluginId: string
+    displayName: string
+    createdAt: string
+    resourceCount: string
+    products: string
+    oauthStatus: string
+}
+
+export struct ResourceRow {
+    id: string
+    pluginId: string
+    resourceTypeId: string
+    accountId: string
+    displayName: string
+    externalId: string
+    fieldsJson: string
+    outputsJson: string
+    lastSyncedAt: string
+}
+
+export struct AssociationRow {
+    id: string
+    consumerResourceId: string
+    consumerFieldKey: string
+    providerResourceId: string
+    providerOutputKey: string
+}
+
+export struct WorkflowRow {
+    id: string
+    name: string
+    description: string
+    source: string
+    enabled: bool
+    lastRunAt: string
+    triggerKind: string
+    hasWebhookSecret: bool
+    trigger: string
+    metricDefs: string
+    nextRunAt: string
+    metrics: string
+}
+
+export struct WorkflowRunRow {
+    triggerSource: string
+    id: string
+    workflowId: string
+    status: string
+    output: string
+    error: string
+    startedAt: string
+    logs: string
+    duration: string
+}
+
+export struct MetricPingRow {
+    id: string
+    resourceDisplayName: string
+    pluginId: string
+    metricLabel: string
+    lastAlertState: string
+    createdAt: string
+}
+
+export struct CloudOrgRow {
+    id: string
+    displayName: string
+    role: string
+}
+
+export struct DashboardCardItem {
+    id: string
+    kind: string
+    title: string
+    subtitle: string
+    detail: string
+    accountId: string
+    resourceId: string
+    gridX: number
+    gridW: number
+    gridH: number
+    config: string
+    pluginId: string
+    graphId: string
+}
+
+export struct UserProfileInfo {
+    id: string
+    firstName: string
+    lastName: string
+    email: string
+    emailVerified: bool
+    profilePictureUrl: string
+    providerLabel: string
+    createdAt: string
+    lastSignInAt: string
+}
+
+export struct RoleSettingsData {
+    roles: string
+    permissions: string
+    dashboards: string
+    defaults: string
+}
+
+export struct SettingsSectionInfo {
+    key: string
+    group: string
+    label: string
+    apiPath: string
+}
+
+export struct SettingsItemRow {
+    id: string
+    title: string
+    subtitle: string
+    badge: string
+}
+
+export struct ChatConversationRow {
+    id: string
+    title: string
+    model: string
+    updatedAt: string
+}

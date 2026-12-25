@@ -1,0 +1,1619 @@
+import { jsonValue } from "std/json"
+import {
+    trim, toLower, split, join, startsWith, endsWith, contains,
+    indexOf, substring, len, replace
+} from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { numberText, compareLabels } from "std/intl"
+import { testPattern } from "std/regex"
+import { dict, includes, sorted } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    billingBase,
+    dotcomDelete,
+    dotcomGet,
+    dotcomPatch,
+    dotcomPost,
+    ghecDelete,
+    ghecGet,
+    ghecPatch,
+    ghecPost,
+    ghPaged,
+    isRateLimited,
+    maxListPages,
+    ownerBase,
+    ownerSegment,
+    parseOwner,
+    repoDelete,
+    repoGet,
+    resolveHost,
+    statusOf
+} from "./api"
+import { fetchGitHubCostData } from "./cost_data"
+import {
+    costCenterMembers,
+    mapActionsCache,
+    mapBillingAccount,
+    mapBudget,
+    mapCodespace,
+    mapCopilotSeat,
+    mapCostCenter,
+    mapHostedRunner,
+    mapRunner
+} from "./mappers"
+import { billingAccountSeries, metricsWindowMs, rangeOrDefault } from "./metrics"
+import { verifyGitHubCredentials } from "./preflight"
+import {
+    budgetProductOptions,
+    normalizeId,
+    parseBudgetProduct,
+    productLabel,
+    products
+} from "./products"
+import {
+    aiCreditKey,
+    cachesKey,
+    premiumKey,
+    renderGitHubDetail,
+    renderGitHubSidebar,
+    seatBreakdownKey,
+    summaryKey
+} from "./render"
+import { fetchCopilotSeatObjects, mapCopilotSeatRecords, pagedCopilotSeats } from "./seats"
+import { listSecretScanningAlerts, resolveSecretScanningAlert } from "./secret_scanning"
+import {
+    fetchDeployKeys,
+    fetchMemberKeys,
+    mapDeployKey,
+    mapMemberKey,
+    splitDeployKeyId
+} from "./ssh_keys"
+import {
+    addCostCenterMembers,
+    billedCostCenters,
+    costCenterEnterprise,
+    createCostCenter,
+    currentYearMonth,
+    deleteCostCenter,
+    fetchCostCenters,
+    fetchModelUsage,
+    fetchMonthItems,
+    fetchUsageSummary,
+    getCostCenter,
+    removeCostCenterMembers,
+    sumItems,
+    updateCostCenter
+} from "./usage"
+import { fetchDependabotFindings } from "./vulnerabilities"
+
+const MEMO_TTL_MS = 60000
+const PICKER_MAX_PAGES = 100
+
+func isOrgOnly(typeId: string) bool {
+    return includes(["runner", "actions-cache", "codespace", "deploy-key", "member-ssh-key"], typeId)
+}
+
+func isEnterpriseOnly(typeId: string) bool {
+    return typeId == "cost-center"
+}
+
+func parseList(raw: string) string[] {
+    normalized := replace(raw, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func isYes(raw: string) bool {
+    return testPattern("^(true|yes|1|on)$", "i", trim(raw))
+}
+
+func toNumber(raw: string, fallback: number) number {
+    t := trim(raw)
+    if t == "" { return fallback }
+    n := parseNumber(t)
+    return finite(n) ? n : fallback
+}
+
+func requireExternalId(resourceId: string) Json {
+    id := externalIdOf(resourceId)
+    if id == "" {
+        return Json { ok: false, error: "GitHub plugin: " + resourceId + " has no id to act on" }
+    }
+    return Json { ok: true, id }
+}
+
+func splitCodespaceId(id: string) Json {
+    slash := indexOf(id, "/")
+    if slash <= 0 {
+        return Json { ok: false, error: "GitHub plugin: malformed codespace id \"" + id + "\"" }
+    }
+    return Json {
+        ok: true,
+        user: substring(id, 0, slash),
+        name: substring(id, slash + 1, len(id))
+    }
+}
+
+func costCenterFields() Json[] {
+    return [
+        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Platform team" },
+        Json {
+            key: "users",
+            label: "Users",
+            kind: "string-list",
+            required: false,
+            placeholder: "octocat",
+            description: "GitHub usernames whose seat and usage costs go to this cost centre."
+        },
+        Json {
+            key: "organizations",
+            label: "Organizations",
+            kind: "string-list",
+            required: false,
+            placeholder: "octo-org"
+        },
+        Json {
+            key: "repositories",
+            label: "Repositories",
+            kind: "string-list",
+            required: false,
+            placeholder: "octo-org/app"
+        },
+        Json {
+            key: "enterpriseTeams",
+            label: "Enterprise teams",
+            kind: "string-list",
+            required: false,
+            placeholder: "platform"
+        },
+        Json {
+            key: "aiCreditPoolEnabled",
+            label: "Draw from the AI credit pool",
+            kind: "select",
+            required: false,
+            defaultValue: "false",
+            options: [
+                Json { id: "false", label: "No", description: "Draws from the shared enterprise pool" },
+                Json { id: "true", label: "Yes", description: "Capped at its members' entitlements; users and teams only" }
+            ]
+        }
+    ]
+}
+
+func memberBody(fields: Json) Json {
+    var body = Json {}
+    var hasAny = false
+    u := parseList(fields.text("users"))
+    if u.length > 0 {
+        body = body.set("users", jsonValue(u))
+        hasAny = true
+    }
+    o := parseList(fields.text("organizations"))
+    if o.length > 0 {
+        body = body.set("organizations", jsonValue(o))
+        hasAny = true
+    }
+    r := parseList(fields.text("repositories"))
+    if r.length > 0 {
+        body = body.set("repositories", jsonValue(r))
+        hasAny = true
+    }
+    t := parseList(fields.text("enterpriseTeams"))
+    if t.length > 0 {
+        body = body.set("enterprise_teams", jsonValue(t))
+        hasAny = true
+    }
+    return hasAny ? body : jsonValue(null)
+}
+
+func membersToResources(fields: Json) Json[] {
+    var out: Json[] = []
+    for name in parseList(fields.text("users")) { out.push(Json { type: "User", name }) }
+    for name in parseList(fields.text("organizations")) { out.push(Json { type: "Org", name }) }
+    for name in parseList(fields.text("repositories")) { out.push(Json { type: "Repo", name }) }
+    for name in parseList(fields.text("enterpriseTeams")) { out.push(Json { type: "Team", name }) }
+    return out
+}
+
+export func buildBudgetBody(fields: Json) Json {
+    parsed := parseBudgetProduct(fields.text("product"))
+    bType := parsed.text("type")
+    sku := parsed.text("sku")
+    scopeRaw := trim(fields.text("scope"))
+    scope := scopeRaw != "" ? scopeRaw : "organization"
+
+    var entity = ""
+    if scope == "repository" {
+        entity = trim(fields.text("repository"))
+    } else if scope == "organization" {
+        entity = trim(fields.text("organization"))
+    } else if scope == "cost_center" {
+        entity = trim(fields.text("costCenter"))
+    }
+    user := scope == "user" ? trim(fields.text("user")) : ""
+    perUser := scope == "user" || scope == "multi_user_customer"
+    if perUser && sku != "ai_credits" && sku != "premium_requests" {
+        return Json {
+            ok: false,
+            error: "Per-user budgets can only cover AI credits or premium requests."
+        }
+    }
+
+    var body = Json {
+        budget_type: bType,
+        budget_product_sku: sku,
+        budget_scope: scope,
+        budget_amount: round(toNumber(fields.text("budgetAmount"), 0)),
+        prevent_further_usage: perUser ? true : isYes(fields.text("preventFurtherUsage"))
+    }
+    if entity != "" { body = body.set("budget_entity_name", jsonValue(entity)) }
+    if user != "" { body = body.set("user", jsonValue(user)) }
+    if scope != "user" {
+        willAlert := !fields.get("willAlert").exists() ? true : isYes(fields.text("willAlert"))
+        body = body.set("budget_alerting", Json {
+            will_alert: willAlert,
+            alert_recipients: parseList(fields.text("alertRecipients"))
+        })
+    }
+    if scope == "user" && fields.text("expiresAt") != "" {
+        exp := fields.text("expiresAt")
+        body = body.set("expires_at", jsonValue(len(exp) >= 10 ? substring(exp, 0, 10) : exp))
+    }
+    return Json { ok: true, body }
+}
+
+export func budgetSpend(b: Json, items: Json[], centers: Json[]) Json {
+    scope := b.text("budget_scope")
+    if scope == "user" || startsWith(scope, "multi_user") {
+        return jsonValue(null)
+    }
+    target := normalizeId(b.text("budget_product_sku"))
+    bType := b.text("budget_type")
+    entity := toLower(b.text("budget_entity_name"))
+
+    var productTargetLabel = ""
+    if bType == "ProductPricing" {
+        for p in products() {
+            if p.text("id") == target {
+                productTargetLabel = p.text("label")
+                break
+            }
+        }
+    }
+
+    var matchedCenterId = ""
+    if scope == "cost_center" {
+        for c in centers {
+            if toLower(c.text("name")) == entity || toLower(c.text("id")) == entity {
+                matchedCenterId = c.text("id")
+                break
+            }
+        }
+    }
+
+    var total = 0
+    for i in items {
+        sku := normalizeId(i.text("sku"))
+        var productMatch = false
+        if bType == "BundlePricing" {
+            productMatch = contains(sku, "ai_credit") || contains(normalizeId(i.text("unitType")), "credit")
+        } else if bType == "ProductPricing" {
+            productMatch = normalizeId(i.text("product")) == target ||
+                (productTargetLabel != "" && productLabel(i.text("product"), i.text("sku")) == productTargetLabel)
+        } else if target == "premium_requests" {
+            productMatch = contains(sku, "premium_request")
+        } else {
+            productMatch = sku == target
+        }
+        if !productMatch { continue }
+
+        var scopeMatch = true
+        if scope == "repository" {
+            repo := toLower(i.text("repositoryName"))
+            scopeMatch = repo != "" && (repo == entity || endsWith(repo, "/" + entity))
+        } else if scope == "organization" && entity != "" {
+            scopeMatch = toLower(i.text("organizationName")) == entity
+        } else if scope == "cost_center" {
+            scopeMatch = matchedCenterId != "" && i.text("costCenterId") == matchedCenterId
+        }
+        if scopeMatch && i.get("netAmount").kind() == "number" {
+            total = total + i.num("netAmount")
+        }
+    }
+    return jsonValue(total)
+}
+
+func formatWholeUsd(val: Json) string {
+    if val.kind() != "number" { return "—" }
+    return "$" + numberText(val.asNum(), "en-US", "", 0, 0)
+}
+
+func fieldOrDash(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "—" }
+    s := val.asText()
+    return s != "" ? s : "—"
+}
+
+export func createGitHubClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    token := trim(credentials.text("token"))
+    if token == "" {
+        return null
+    }
+    owner := parseOwner(credentials.text("owner"))
+    if !owner.flag("ok") {
+        return null
+    }
+    host := resolveHost(credentials.text("host"))
+    if !host.flag("ok") {
+        return null
+    }
+    ctx := Json {
+        token,
+        host,
+        owner,
+        caCert: credentials.text("caCert")
+    }
+    httpService := httpOf(services)
+    isOrg := owner.text("kind") == "org"
+    slug := ownerSegment(owner)
+
+    // Simple TTL memo cache for listing passes.
+    memo := dict<Json>()
+    invalidate := () => {
+        for k in memo.keys() { memo.remove(k) }
+    }
+
+    getMemo := (key: string) => {
+        if !memo.has(key) { return jsonValue(null) }
+        entry := memo.getOr(key, Json {})
+        if now() - entry.num("at") >= MEMO_TTL_MS {
+            memo.remove(key)
+            return jsonValue(null)
+        }
+        return entry.get("value")
+    }
+
+    setMemo := (key: string, value: Json) => {
+        memo.put(key, Json { at: now(), value })
+    }
+
+    monthSummary := () => {
+        hit := getMemo("summary")
+        if hit.kind() == "object" { return hit }
+        res := fetchUsageSummary(ctx, httpService, currentYearMonth(), Json {})
+        if res.flag("ok") { setMemo("summary", res) }
+        return res
+    }
+
+    loadCostCenters := () => {
+        hit := getMemo("costCenters")
+        if hit.kind() == "object" { return hit }
+        res := fetchCostCenters(ctx, httpService)
+        if res.flag("ok") { setMemo("costCenters", res) }
+        return res
+    }
+
+    monthItems := () => {
+        hit := getMemo("items")
+        if hit.kind() == "object" { return hit }
+        cRes := billedCostCenters(loadCostCenters())
+        if !cRes.flag("ok") { return cRes }
+        res := fetchMonthItems(ctx, httpService, currentYearMonth(), cRes.get("items"), jsonValue(null))
+        if res.flag("ok") { setMemo("items", res) }
+        return res
+    }
+
+    scopedList := (res: Json) => {
+        if res.flag("ok") { return res }
+        st := statusOf(res)
+        if !isRateLimited(res) && (st == 403 || st == 404 || st == 422) {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+
+    seatPrices := () => {
+        sumRes := monthSummary()
+        items := sumRes.flag("ok") ? sumRes.rows("items") : []
+        var prices = Json {}
+        for i in items {
+            sku := normalizeId(i.text("sku"))
+            if i.get("pricePerUnit").kind() == "number" && i.num("pricePerUnit") > 0 {
+                if sku == "copilot_for_business" && !prices.get("business").exists() {
+                    prices = prices.set("business", i.get("pricePerUnit"))
+                }
+                if sku == "copilot_enterprise" && !prices.get("enterprise").exists() {
+                    prices = prices.set("enterprise", i.get("pricePerUnit"))
+                }
+            }
+        }
+        return prices
+    }
+
+    skuSpendMap := () => {
+        sumRes := monthSummary()
+        items := sumRes.flag("ok") ? sumRes.rows("items") : []
+        var out = Json {}
+        for i in items {
+            sku := normalizeId(i.text("sku"))
+            if sku == "" { continue }
+            cur := out.get(sku).kind() == "object" ? out.get(sku) : Json { net: 0 }
+            netVal := cur.num("net") + (i.get("netAmount").kind() == "number" ? i.num("netAmount") : 0)
+            var updated = cur.set("net", jsonValue(netVal))
+            if i.get("pricePerUnit").kind() == "number" && i.num("pricePerUnit") > 0 {
+                updated = updated.set("pricePerUnit", i.get("pricePerUnit"))
+            }
+            out = out.set(sku, updated)
+        }
+        return out
+    }
+
+    billingAccountResource := (accountId: string) => {
+        sumRes := monthSummary()
+        orgRes := isOrg ? dotcomGet(ctx, httpService, "/orgs/" + slug, jsonValue(null)) : Json { ok: false }
+        seatsRes := isOrg
+            ? dotcomGet(ctx, httpService, "/orgs/" + slug + "/copilot/billing/seats", Json { per_page: 1 })
+            : ghecGet(ctx, httpService, "/enterprises/" + slug + "/copilot/billing/seats", Json { per_page: 1 })
+        cacheRes := isOrg
+            ? dotcomGet(ctx, httpService, "/orgs/" + slug + "/actions/cache/usage", jsonValue(null))
+            : ghecGet(ctx, httpService, "/enterprises/" + slug + "/actions/cache/usage", jsonValue(null))
+
+        orgBody := orgRes.flag("ok") ? orgRes.get("body") : Json {}
+        orgName := orgBody.text("name") != "" ? orgBody.text("name") : owner.text("slug")
+        var row = Json {
+            slug: owner.text("slug"),
+            name: orgName,
+            kind: owner.text("kind")
+        }
+        if orgBody.get("plan").kind() == "object" && orgBody.get("plan").text("name") != "" {
+            row = row.set("plan", jsonValue(orgBody.get("plan").text("name")))
+        }
+        if sumRes.flag("ok") {
+            totals := sumItems(sumRes.rows("items"))
+            row = row
+                .set("monthToDate", totals.get("net"))
+                .set("grossToDate", totals.get("gross"))
+                .set("discountToDate", totals.get("discount"))
+        }
+        if seatsRes.flag("ok") && seatsRes.get("body").get("total_seats").kind() == "number" {
+            row = row.set("copilotSeats", seatsRes.get("body").get("total_seats"))
+        }
+        if cacheRes.flag("ok") && cacheRes.get("body").get("total_active_caches_size_in_bytes").kind() == "number" {
+            row = row.set("cacheSizeBytes", cacheRes.get("body").get("total_active_caches_size_in_bytes"))
+        }
+        return mapBillingAccount(accountId, row)
+    }
+
+    listSeatsInternal := (accountId: string) => {
+        sRes := pagedCopilotSeats(ctx, httpService)
+        if !sRes.flag("ok") { return sRes }
+        prices := seatPrices()
+        nowMs := now()
+        var out: Json[] = []
+        for s in sRes.rows("items") {
+            login := s.get("assignee").kind() == "object" ? s.get("assignee").text("login") : ""
+            if login == "" { continue }
+            pKey := toLower(s.text("plan_type"))
+            mp := prices.get(pKey).kind() == "number" ? prices.get(pKey) : jsonValue(null)
+            out.push(mapCopilotSeat(accountId, s, mp, nowMs))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listHostedRunnersInternal := (accountId: string) => {
+        rRes := ghPaged(
+            (query: Json) => isOrg
+                ? dotcomGet(ctx, httpService, "/orgs/" + slug + "/actions/hosted-runners", query)
+                : ghecGet(ctx, httpService, "/enterprises/" + slug + "/actions/hosted-runners", query),
+            ownerBase(owner) + "/actions/hosted-runners",
+            "runners",
+            0,
+            false,
+            "",
+            ""
+        )
+        if !rRes.flag("ok") { return rRes }
+        spend := skuSpendMap()
+        var out: Json[] = []
+        for r in rRes.rows("items") {
+            out.push(mapHostedRunner(accountId, r, spend))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listBudgetsInternal := (accountId: string) => {
+        bRes := ghPaged(
+            (query: Json) => isOrg
+                ? dotcomGet(ctx, httpService, "/organizations/" + slug + "/settings/billing/budgets", query)
+                : ghecGet(ctx, httpService, "/enterprises/" + slug + "/settings/billing/budgets", query),
+            billingBase(owner) + "/budgets",
+            "budgets",
+            0,
+            false,
+            "has_next_page",
+            ""
+        )
+        if !bRes.flag("ok") { return bRes }
+
+        mRes := monthItems()
+        if !mRes.flag("ok") && mRes.flag("incompleteList") { return mRes }
+        hasItems := mRes.flag("ok")
+        items := hasItems ? mRes.rows("items") : []
+
+        cRes := loadCostCenters()
+        if !cRes.flag("ok") && cRes.flag("incompleteList") { return cRes }
+        centers := cRes.flag("ok") ? cRes.rows("items") : []
+
+        var out: Json[] = []
+        for b in bRes.rows("items") {
+            if b.text("id") == "" { continue }
+            spent := hasItems ? budgetSpend(b, items, centers) : jsonValue(null)
+            out.push(mapBudget(accountId, b, spent, centers))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listCostCentersInternal := (accountId: string) => {
+        cRes := loadCostCenters()
+        if !cRes.flag("ok") { return cRes }
+        mRes := monthItems()
+        if !mRes.flag("ok") && mRes.flag("incompleteList") { return mRes }
+        hasItems := mRes.flag("ok")
+        items := hasItems ? mRes.rows("items") : []
+        var out: Json[] = []
+        for c in cRes.rows("items") {
+            cId := c.text("id")
+            var spend = jsonValue(null)
+            if hasItems {
+                var total = 0
+                for i in items {
+                    if i.text("costCenterId") == cId && i.get("netAmount").kind() == "number" {
+                        total = total + i.num("netAmount")
+                    }
+                }
+                spend = jsonValue(total)
+            }
+            out.push(mapCostCenter(accountId, c, spend))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if isOrgOnly(typeId) && !isOrg { return Json { ok: true, items: [] } }
+        if isEnterpriseOnly(typeId) && isOrg { return Json { ok: true, items: [] } }
+
+        if typeId == "billing-account" {
+            return Json { ok: true, items: [billingAccountResource(accountId)] }
+        }
+        if typeId == "copilot-seat" {
+            return scopedList(listSeatsInternal(accountId))
+        }
+        if typeId == "hosted-runner" {
+            return scopedList(listHostedRunnersInternal(accountId))
+        }
+        if typeId == "runner" {
+            rRes := ghPaged(
+                (query: Json) => dotcomGet(ctx, httpService, "/orgs/" + slug + "/actions/runners", query),
+                ownerBase(owner) + "/actions/runners",
+                "runners",
+                0,
+                false,
+                "",
+                ""
+            )
+            if !rRes.flag("ok") { return scopedList(rRes) }
+            var out: Json[] = []
+            for r in rRes.rows("items") { out.push(mapRunner(accountId, r)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "actions-cache" {
+            rRes := ghPaged(
+                (query: Json) => dotcomGet(ctx, httpService, "/orgs/" + slug + "/actions/cache/usage-by-repository", query),
+                ownerBase(owner) + "/actions/cache/usage-by-repository",
+                "repository_cache_usages",
+                0,
+                false,
+                "",
+                ""
+            )
+            if !rRes.flag("ok") { return scopedList(rRes) }
+            var out: Json[] = []
+            for u in rRes.rows("items") {
+                if u.text("full_name") != "" { out.push(mapActionsCache(accountId, u)) }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "codespace" {
+            rRes := ghPaged(
+                (query: Json) => dotcomGet(ctx, httpService, "/orgs/" + slug + "/codespaces", query),
+                ownerBase(owner) + "/codespaces",
+                "codespaces",
+                0,
+                false,
+                "",
+                ""
+            )
+            if !rRes.flag("ok") { return scopedList(rRes) }
+            nowMs := now()
+            var out: Json[] = []
+            for c in rRes.rows("items") { out.push(mapCodespace(accountId, c, nowMs)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "budget" {
+            return scopedList(listBudgetsInternal(accountId))
+        }
+        if typeId == "cost-center" {
+            return scopedList(listCostCentersInternal(accountId))
+        }
+        if typeId == "deploy-key" {
+            rRes := fetchDeployKeys(ctx, httpService)
+            if !rRes.flag("ok") { return scopedList(rRes) }
+            var out: Json[] = []
+            for entry in rRes.rows("items") {
+                out.push(mapDeployKey(accountId, entry.text("repository"), entry.get("key")))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "member-ssh-key" {
+            rRes := fetchMemberKeys(ctx, httpService)
+            if !rRes.flag("ok") { return scopedList(rRes) }
+            var out: Json[] = []
+            for k in rRes.rows("items") { out.push(mapMemberKey(accountId, k)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "GitHub plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "billing-account" {
+            base := billingAccountResource(accountId)
+            ym := currentYearMonth()
+            sumRes := monthSummary()
+            premRes := fetchModelUsage(ctx, httpService, "premium_request", ym)
+            credRes := fetchModelUsage(ctx, httpService, "ai_credit", ym)
+            seatRes := isOrg ? dotcomGet(ctx, httpService, "/orgs/" + slug + "/copilot/billing", jsonValue(null)) : Json { ok: false }
+
+            var outs = base.get("resolvedOutputs")
+            if sumRes.flag("ok") {
+                outs = outs.set(summaryKey(), jsonValue(sumRes.get("items").encode()))
+            }
+            if premRes.flag("ok") && premRes.rows("items").length > 0 {
+                outs = outs.set(premiumKey(), jsonValue(premRes.get("items").encode()))
+            }
+            if credRes.flag("ok") && credRes.rows("items").length > 0 {
+                outs = outs.set(aiCreditKey(), jsonValue(credRes.get("items").encode()))
+            }
+            if seatRes.flag("ok") && seatRes.get("body").get("seat_breakdown").kind() == "object" {
+                outs = outs.set(seatBreakdownKey(), jsonValue(seatRes.get("body").get("seat_breakdown").encode()))
+            }
+            return Json { ok: true, resource: base.set("resolvedOutputs", outs) }
+        }
+        if typeId == "actions-cache" {
+            uRes := repoGet(ctx, httpService, id, "/actions/cache/usage", jsonValue(null))
+            if !uRes.flag("ok") { return uRes }
+            usageBody := uRes.get("body").kind() == "object" ? uRes.get("body") : Json {}
+            if usageBody.text("full_name") == "" {
+                usageBody = usageBody.set("full_name", jsonValue(id))
+            }
+            r := mapActionsCache(accountId, usageBody)
+            cRes := repoGet(ctx, httpService, id, "/actions/caches", Json { per_page: 50, sort: "size_in_bytes", direction: "desc" })
+            if cRes.flag("ok") && cRes.get("body").get("actions_caches").kind() == "array" {
+                outs := r.get("resolvedOutputs").set(cachesKey(), jsonValue(cRes.get("body").get("actions_caches").encode()))
+                return Json { ok: true, resource: r.set("resolvedOutputs", outs) }
+            }
+            return Json { ok: true, resource: r }
+        }
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, error: "GitHub plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    cancelCopilotSeat := (login: string) => {
+        body := Json { selected_usernames: [login] }
+        res := isOrg
+            ? dotcomDelete(ctx, httpService, "/orgs/" + slug + "/copilot/billing/selected_users", body)
+            : ghecDelete(ctx, httpService, "/enterprises/" + slug + "/copilot/billing/selected_users", body)
+        if !res.flag("ok") {
+            if statusOf(res) == 422 {
+                return Json {
+                    ok: false,
+                    error: "GitHub refused to cancel the seat for " + login + ": it comes from a team, or Copilot is enabled for every member. Remove " + login + " from the team, or change who gets Copilot, in GitHub."
+                }
+            }
+            return res
+        }
+        ans := res.get("body")
+        if ans.kind() == "object" && ans.get("seats_cancelled").kind() == "number" && ans.num("seats_cancelled") == 0 {
+            return Json {
+                ok: false,
+                error: "GitHub cancelled no seat for " + login + ". The seat probably comes from a team: remove " + login + " from that team, or the team from Copilot, in GitHub."
+            }
+        }
+        return Json { ok: true }
+    }
+
+    codespaceOrg := () => {
+        if !isOrg {
+            return Json {
+                ok: false,
+                error: "Codespaces are only managed on organization accounts. Connect the organization that owns this one to manage it."
+            }
+        }
+        return Json { ok: true, org: slug }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("fetchSeats", (_args: Json[]) => {
+        res := fetchCopilotSeatObjects(ctx, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        prices := seatPrices()
+        return ClientReply.Ok(jsonValue(mapCopilotSeatRecords(res.rows("items"), owner, prices)))
+    })
+
+    capabilities.put("removeSeat", (args: Json[]) => {
+        seat := args.length > 1 ? args[1] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        login := trim(seat.text("login"))
+        if login == "" {
+            return ClientReply.Err("GitHub plugin: this seat has no GitHub login to cancel.", 0)
+        }
+        seatCtx := seat.get("context")
+        team := seatCtx.kind() == "object" ? seatCtx.text("team") : ""
+        if team != "" {
+            return ClientReply.Err("The Copilot seat for " + login + " comes from the " + team + " team. Remove " + login + " from that team, or the team from Copilot, in GitHub.", 0)
+        }
+        org := seatCtx.kind() == "object" ? seatCtx.text("organization") : ""
+        if !isOrg && org != "" {
+            return ClientReply.Err("The Copilot seat for " + login + " is granted by the " + org + " organization; cancel it in that organization's Copilot settings.", 0)
+        }
+        invalidate()
+        cRes := cancelCopilotSeat(login)
+        if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+        return ClientReply.Ok(Json {
+            effective: "end-of-cycle",
+            message: "The seat for " + login + " is pending cancellation: they keep Copilot, and it stays billed, until the end of the billing cycle."
+        })
+    })
+
+    capabilities.put("listLeakedSecrets", (args: Json[]) => {
+        query := args.length > 0 ? args[0] : Json {}
+        res := listSecretScanningAlerts(ctx, httpService, query)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(Json {
+            findings: res.get("findings"),
+            truncated: res.flag("truncated")
+        })
+    })
+
+    capabilities.put("resolveLeakedSecret", (args: Json[]) => {
+        ref := args.length > 0 ? args[0].asText() : ""
+        resolution := args.length > 1 ? args[1] : Json {}
+        res := resolveSecretScanningAlert(ctx, httpService, ref, resolution)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("listVulnerabilityFindings", (_args: Json[]) => {
+        res := fetchDependabotFindings(ctx, httpService)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("findings"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            r := res.get("resource")
+            outVal := r.get("resolvedOutputs").get(outputKey)
+            if outVal.exists() && outVal.kind() != "null" {
+                return ClientReply.Ok(jsonValue(outVal.asText()))
+            }
+            fVal := r.get("fields").get(outputKey)
+            if fVal.exists() && fVal.kind() != "null" {
+                return ClientReply.Ok(jsonValue(fVal.asText()))
+            }
+            return ClientReply.Err("GitHub plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            f := res.get("resource").get("fields")
+            if typeId == "billing-account" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Net This Month", value: formatWholeUsd(f.get("monthToDate")) },
+                    Json { label: "Discounts", value: formatWholeUsd(f.get("discountToDate")) },
+                    Json { label: "Copilot Seats", value: fieldOrDash(f.get("copilotSeats")) }
+                ]))
+            }
+            if typeId == "copilot-seat" {
+                idle := f.get("idle").kind() == "boolean" && f.flag("idle")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: idle ? "Idle" : "Active", variant: idle ? "status-degraded" : "status-healthy" },
+                    Json { label: "Days Since Activity", value: fieldOrDash(f.get("idleDays")) }
+                ]))
+            }
+            if typeId == "budget" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Spent", value: formatWholeUsd(f.get("spentThisMonth")) },
+                    Json { label: "Budget", value: formatWholeUsd(f.get("budgetAmount")) }
+                ]))
+            }
+            if typeId == "actions-cache" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Size", value: fieldOrDash(f.get("size")) },
+                    Json { label: "Caches", value: fieldOrDash(f.get("cacheCount")) }
+                ]))
+            }
+            if typeId == "codespace" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "State", value: fieldOrDash(f.get("state")) },
+                    Json { label: "Days Since Use", value: fieldOrDash(f.get("idleDays")) }
+                ]))
+            }
+            if typeId == "hosted-runner" {
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: fieldOrDash(f.get("status")) },
+                    Json { label: "SKU This Month", value: formatWholeUsd(f.get("skuMonthToDate")) }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            if typeId != "billing-account" { return ClientReply.Ok(jsonValue([])) }
+            rawRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            tr := rangeOrDefault(rawRange, metricsWindowMs())
+            return ClientReply.Ok(jsonValue(billingAccountSeries(ctx, httpService, tr)))
+        },
+        fetchCostData: (opts: Json) => {
+            timeRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+            res := fetchGitHubCostData(ctx, httpService, timeRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("rows"))
+        },
+        verifyCredentials: () => ClientReply.Ok(verifyGitHubCredentials(ctx, httpService)),
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "copilot-seat" {
+                if !isOrg {
+                    return ClientReply.Ok(Json {
+                        fields: [Json {
+                            key: "login",
+                            label: "User",
+                            kind: "text",
+                            required: true,
+                            placeholder: "octocat",
+                            description: "The GitHub username of the enterprise member to give a Copilot seat."
+                        }]
+                    })
+                }
+                mRes := ghPaged(
+                    (query: Json) => dotcomGet(ctx, httpService, "/orgs/" + slug + "/members", query),
+                    ownerBase(owner) + "/members",
+                    "",
+                    PICKER_MAX_PAGES,
+                    true,
+                    "",
+                    ""
+                )
+                sRes := pagedCopilotSeats(ctx, httpService)
+                seated := dict<bool>()
+                if sRes.flag("ok") {
+                    for s in sRes.rows("items") {
+                        l := s.get("assignee").kind() == "object" ? toLower(s.get("assignee").text("login")) : ""
+                        if l != "" { seated.put(l, true) }
+                    }
+                }
+                var logins: string[] = []
+                if mRes.flag("ok") {
+                    for m in mRes.rows("items") {
+                        l := m.text("login")
+                        if l != "" && !seated.has(toLower(l)) { logins.push(l) }
+                    }
+                }
+                ordered := sorted(logins, compareLabels)
+                var options: Json[] = []
+                for l in ordered { options.push(Json { id: l, label: l }) }
+                return ClientReply.Ok(Json {
+                    fields: [Json {
+                        key: "login",
+                        label: "Member",
+                        kind: "select",
+                        required: true,
+                        description: "Organization members without a seat. The seat is billed from today, prorated for the rest of the cycle. Seats can only be assigned this way when the organization assigns Copilot to selected members.",
+                        options
+                    }]
+                })
+            }
+            if typeId == "hosted-runner" {
+                ghImgs := isOrg
+                    ? dotcomGet(ctx, httpService, "/orgs/" + slug + "/actions/hosted-runners/images/github-owned", jsonValue(null))
+                    : ghecGet(ctx, httpService, "/enterprises/" + slug + "/actions/hosted-runners/images/github-owned", jsonValue(null))
+                partImgs := isOrg
+                    ? dotcomGet(ctx, httpService, "/orgs/" + slug + "/actions/hosted-runners/images/partner", jsonValue(null))
+                    : ghecGet(ctx, httpService, "/enterprises/" + slug + "/actions/hosted-runners/images/partner", jsonValue(null))
+                sizesRes := isOrg
+                    ? dotcomGet(ctx, httpService, "/orgs/" + slug + "/actions/hosted-runners/machine-sizes", jsonValue(null))
+                    : ghecGet(ctx, httpService, "/enterprises/" + slug + "/actions/hosted-runners/machine-sizes", jsonValue(null))
+                groupsRes := isOrg
+                    ? dotcomGet(ctx, httpService, "/orgs/" + slug + "/actions/runner-groups", Json { per_page: 100 })
+                    : ghecGet(ctx, httpService, "/enterprises/" + slug + "/actions/runner-groups", Json { per_page: 100 })
+
+                var imageOpts: Json[] = []
+                if ghImgs.flag("ok") {
+                    for img in ghImgs.get("body").rows("images") {
+                        iId := img.text("id")
+                        if iId == "" { continue }
+                        lbl := img.text("display_name") != "" ? img.text("display_name") : iId
+                        imageOpts.push(Json { id: "github:" + iId, label: lbl, description: img.text("platform") })
+                    }
+                }
+                if partImgs.flag("ok") {
+                    for img in partImgs.get("body").rows("images") {
+                        iId := img.text("id")
+                        if iId == "" { continue }
+                        lbl := img.text("display_name") != "" ? img.text("display_name") : iId
+                        plat := img.text("platform")
+                        desc := plat != "" ? plat + ", partner image" : "partner image"
+                        imageOpts.push(Json { id: "partner:" + iId, label: lbl, description: desc })
+                    }
+                }
+
+                var rawSpecs: Json[] = []
+                if sizesRes.flag("ok") {
+                    for s in sizesRes.get("body").rows("machine_specs") {
+                        if s.text("id") != "" { rawSpecs.push(s) }
+                    }
+                }
+                sortedSpecs := sorted(rawSpecs, (a: Json, b: Json) => a.num("cpu_cores") - b.num("cpu_cores"))
+                var sizeOpts: Json[] = []
+                for s in sortedSpecs {
+                    coresStr := s.get("cpu_cores").kind() == "number" ? "" + s.num("cpu_cores") : "?"
+                    memStr := s.get("memory_gb").kind() == "number" ? "" + s.num("memory_gb") : "?"
+                    stoStr := s.get("storage_gb").kind() == "number" ? "" + s.num("storage_gb") : "?"
+                    sizeOpts.push(Json {
+                        id: s.text("id"),
+                        label: coresStr + " cores",
+                        description: memStr + " GB RAM, " + stoStr + " GB SSD"
+                    })
+                }
+
+                var groupOpts: Json[] = []
+                var defaultGroupId = ""
+                if groupsRes.flag("ok") {
+                    groups := groupsRes.get("body").rows("runner_groups")
+                    for g in groups {
+                        idVal := g.get("id")
+                        if !idVal.present() || idVal.kind() == "null" { continue }
+                        gId := idVal.asText()
+                        if defaultGroupId == "" { defaultGroupId = gId }
+                        if g.flag("default") { defaultGroupId = gId }
+                        gName := g.text("name") != "" ? g.text("name") : gId
+                        groupOpts.push(Json { id: gId, label: gName })
+                    }
+                }
+
+                var rgField = Json {
+                    key: "runnerGroupId",
+                    label: "Runner group",
+                    kind: "select",
+                    required: true,
+                    options: groupOpts
+                }
+                if defaultGroupId != "" {
+                    rgField = rgField.set("defaultValue", jsonValue(defaultGroupId))
+                }
+
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Name",
+                            kind: "text",
+                            required: true,
+                            placeholder: "ubuntu-8-core",
+                            description: "Workflows target the runner by this name in runs-on."
+                        },
+                        Json {
+                            key: "image",
+                            label: "Image",
+                            kind: "select",
+                            required: true,
+                            options: imageOpts
+                        },
+                        Json {
+                            key: "size",
+                            label: "Machine size",
+                            kind: "select",
+                            required: true,
+                            options: sizeOpts,
+                            description: "Billed per minute of job time at this size's rate. Larger sizes cost more per minute."
+                        },
+                        rgField,
+                        Json {
+                            key: "maximumRunners",
+                            label: "Maximum concurrent jobs",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "10",
+                            minValue: 1,
+                            description: "Caps how many jobs run on this runner at once, and so the most it can cost per minute."
+                        },
+                        Json {
+                            key: "enableStaticIp",
+                            label: "Static public IP",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "No" },
+                                Json { id: "true", label: "Yes", description: "A fixed IP range for allowlisting" }
+                            ]
+                        }
+                    ]
+                })
+            }
+            if typeId == "budget" {
+                centersRes := isOrg ? Json { ok: true, items: [] } : loadCostCenters()
+                centers := centersRes.flag("ok") ? centersRes.rows("items") : []
+                var repos: Json[] = []
+                if isOrg {
+                    rRes := ghPaged(
+                        (query: Json) => dotcomGet(ctx, httpService, "/orgs/" + slug + "/repos", query.set("sort", jsonValue("full_name"))),
+                        ownerBase(owner) + "/repos",
+                        "",
+                        PICKER_MAX_PAGES,
+                        true,
+                        "",
+                        ""
+                    )
+                    if rRes.flag("ok") { repos = rRes.rows("items") }
+                }
+
+                scopes := isOrg ? [
+                    Json { id: "organization", label: "The whole organization" },
+                    Json { id: "repository", label: "One repository" },
+                    Json { id: "multi_user_customer", label: "Every user, each", description: "AI credits and premium requests only" },
+                    Json { id: "user", label: "One user", description: "AI credits and premium requests only" }
+                ] : [
+                    Json { id: "enterprise", label: "The whole enterprise" },
+                    Json { id: "organization", label: "One organization" },
+                    Json { id: "repository", label: "One repository" },
+                    Json { id: "cost_center", label: "One cost centre" },
+                    Json { id: "multi_user_customer", label: "Every user, each", description: "AI credits and premium requests only" },
+                    Json { id: "user", label: "One user", description: "AI credits and premium requests only" }
+                ]
+
+                var fields: Json[] = [
+                    Json {
+                        key: "product",
+                        label: "Product or SKU",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "product:actions",
+                        options: budgetProductOptions(),
+                        description: "What the budget covers: a whole product, one SKU, or all AI credits."
+                    },
+                    Json {
+                        key: "scope",
+                        label: "Applies to",
+                        kind: "select",
+                        required: true,
+                        defaultValue: isOrg ? "organization" : "enterprise",
+                        options: scopes
+                    }
+                ]
+                if repos.length > 0 {
+                    var repoOpts: Json[] = []
+                    for r in repos {
+                        fn := r.text("full_name")
+                        if fn != "" { repoOpts.push(Json { id: fn, label: fn }) }
+                    }
+                    fields.push(Json {
+                        key: "repository",
+                        label: "Repository",
+                        kind: "select",
+                        required: true,
+                        showWhen: Json { fieldKey: "scope", fieldValue: "repository" },
+                        options: repoOpts
+                    })
+                } else {
+                    fields.push(Json {
+                        key: "repository",
+                        label: "Repository",
+                        kind: "text",
+                        required: true,
+                        placeholder: "owner/name",
+                        showWhen: Json { fieldKey: "scope", fieldValue: "repository" }
+                    })
+                }
+                if !isOrg {
+                    var ccOpts: Json[] = []
+                    for c in centers {
+                        cId := c.text("id")
+                        ccOpts.push(Json { id: cId, label: c.text("name") != "" ? c.text("name") : cId })
+                    }
+                    fields.push(Json {
+                        key: "organization",
+                        label: "Organization",
+                        kind: "text",
+                        required: true,
+                        placeholder: "octo-org",
+                        showWhen: Json { fieldKey: "scope", fieldValue: "organization" }
+                    })
+                    fields.push(Json {
+                        key: "costCenter",
+                        label: "Cost centre",
+                        kind: "select",
+                        required: true,
+                        showWhen: Json { fieldKey: "scope", fieldValue: "cost_center" },
+                        options: ccOpts
+                    })
+                }
+                fields.push(Json {
+                    key: "user",
+                    label: "User",
+                    kind: "text",
+                    required: true,
+                    placeholder: "octocat",
+                    showWhen: Json { fieldKey: "scope", fieldValue: "user" }
+                })
+                fields.push(Json {
+                    key: "budgetAmount",
+                    label: "Amount (USD)",
+                    kind: "number",
+                    required: true,
+                    minValue: 0,
+                    stepValue: 1,
+                    description: "Whole dollars per month. For licence-based products, the number of licences."
+                })
+                fields.push(Json {
+                    key: "preventFurtherUsage",
+                    label: "When exceeded",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "false",
+                    options: [
+                        Json { id: "false", label: "Alert only", description: "Usage continues and is billed" },
+                        Json { id: "true", label: "Stop usage", description: "Required for per-user budgets" }
+                    ]
+                })
+                fields.push(Json {
+                    key: "willAlert",
+                    label: "Send alerts",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "true",
+                    options: [
+                        Json { id: "true", label: "Yes", description: "At 75%, 90% and 100% of the budget" },
+                        Json { id: "false", label: "No" }
+                    ],
+                    showWhen: Json { fieldKey: "scope", fieldValuesNot: ["user"] }
+                })
+                fields.push(Json {
+                    key: "alertRecipients",
+                    label: "Alert recipients",
+                    kind: "string-list",
+                    required: false,
+                    placeholder: "octocat",
+                    description: "GitHub usernames of billing managers or owners to notify.",
+                    showWhen: Json { fieldKey: "scope", fieldValuesNot: ["user"] }
+                })
+                fields.push(Json {
+                    key: "expiresAt",
+                    label: "Expires",
+                    kind: "datetime",
+                    datetimeMode: "date",
+                    required: false,
+                    description: "Optional. Only user budgets can expire.",
+                    showWhen: Json { fieldKey: "scope", fieldValue: "user" }
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == "cost-center" {
+                ent := costCenterEnterprise(ctx)
+                if !ent.flag("ok") { return ClientReply.Err(ent.text("error"), 0) }
+                return ClientReply.Ok(Json { fields: costCenterFields() })
+            }
+            return ClientReply.Err("GitHub plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            invalidate()
+
+            if typeId == "copilot-seat" {
+                login := trim(fields.text("login"))
+                if login == "" { return ClientReply.Err("Choose a member to give a Copilot seat.", 0) }
+                body := Json { selected_usernames: [login] }
+                res := isOrg
+                    ? dotcomPost(ctx, httpService, "/orgs/" + slug + "/copilot/billing/selected_users", body)
+                    : ghecPost(ctx, httpService, "/enterprises/" + slug + "/copilot/billing/selected_users", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                sRes := listSeatsInternal(accountId)
+                if sRes.flag("ok") {
+                    lc := toLower(login)
+                    for s in sRes.rows("items") {
+                        if toLower(s.text("externalId")) == lc {
+                            return ClientReply.Ok(s)
+                        }
+                    }
+                }
+                return ClientReply.Ok(mapCopilotSeat(accountId, Json {
+                    assignee: Json { login },
+                    created_at: isoFromMillis(now())
+                }, jsonValue(null), now()))
+            }
+            if typeId == "hosted-runner" {
+                imgParts := split(fields.text("image"), ":")
+                source := imgParts.length > 0 && imgParts[0] != "" ? imgParts[0] : "github"
+                var restParts: string[] = []
+                var idx = 1
+                for idx < imgParts.length {
+                    restParts.push(imgParts[idx])
+                    idx = idx + 1
+                }
+                var body = Json {
+                    name: trim(fields.text("name")),
+                    image: Json { id: join(restParts, ":"), source },
+                    size: fields.text("size"),
+                    runner_group_id: toNumber(fields.text("runnerGroupId"), 0),
+                    enable_static_ip: isYes(fields.text("enableStaticIp"))
+                }
+                if fields.text("maximumRunners") != "" {
+                    body = body.set("maximum_runners", jsonValue(toNumber(fields.text("maximumRunners"), 1)))
+                }
+                res := isOrg
+                    ? dotcomPost(ctx, httpService, "/orgs/" + slug + "/actions/hosted-runners", body)
+                    : ghecPost(ctx, httpService, "/enterprises/" + slug + "/actions/hosted-runners", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapHostedRunner(accountId, res.get("body"), skuSpendMap()))
+            }
+            if typeId == "budget" {
+                built := buildBudgetBody(fields)
+                if !built.flag("ok") { return ClientReply.Err(built.text("error"), 0) }
+                res := isOrg
+                    ? dotcomPost(ctx, httpService, "/organizations/" + slug + "/settings/billing/budgets", built.get("body"))
+                    : ghecPost(ctx, httpService, "/enterprises/" + slug + "/settings/billing/budgets", built.get("body"))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                createdBody := res.get("body")
+                budget := createdBody.get("budget").kind() == "object" ? createdBody.get("budget") : createdBody
+                centersRes := isOrg ? Json { ok: true, items: [] } : loadCostCenters()
+                centers := centersRes.flag("ok") ? centersRes.rows("items") : []
+                return ClientReply.Ok(mapBudget(accountId, budget, jsonValue(null), centers))
+            }
+            if typeId == "cost-center" {
+                var body = Json { name: trim(fields.text("name")) }
+                if fields.text("aiCreditPoolEnabled") != "" {
+                    body = body.set("ai_credit_pool_enabled", jsonValue(isYes(fields.text("aiCreditPoolEnabled"))))
+                }
+                cRes := createCostCenter(ctx, httpService, body)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                created := cRes.get("body")
+                add := memberBody(fields)
+                if created.text("id") != "" && add.kind() == "object" {
+                    addRes := addCostCenterMembers(ctx, httpService, created.text("id"), add)
+                    if !addRes.flag("ok") { return ClientReply.Err(addRes.text("error"), addRes.num("status")) }
+                }
+                return ClientReply.Ok(mapCostCenter(accountId, created.set("resources", jsonValue(membersToResources(fields))), jsonValue(null)))
+            }
+            return ClientReply.Err("GitHub plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            idRes := requireExternalId(resourceId)
+            if !idRes.flag("ok") { return ClientReply.Err(idRes.text("error"), 0) }
+            id := idRes.text("id")
+            invalidate()
+
+            if typeId == "hosted-runner" {
+                var body = Json {}
+                if fields.get("name").exists() { body = body.set("name", jsonValue(trim(fields.text("name")))) }
+                if fields.get("maximumRunners").exists() && fields.text("maximumRunners") != "" {
+                    body = body.set("maximum_runners", jsonValue(toNumber(fields.text("maximumRunners"), 1)))
+                }
+                if fields.get("enableStaticIp").exists() {
+                    body = body.set("enable_static_ip", jsonValue(isYes(fields.text("enableStaticIp"))))
+                }
+                runner := pathEncode(id)
+                res := isOrg
+                    ? dotcomPatch(ctx, httpService, "/orgs/" + slug + "/actions/hosted-runners/" + runner, body)
+                    : ghecPatch(ctx, httpService, "/enterprises/" + slug + "/actions/hosted-runners/" + runner, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapHostedRunner(accountId, res.get("body"), skuSpendMap()))
+            }
+            if typeId == "budget" {
+                budgetId := pathEncode(id)
+                hasWillAlert := fields.get("willAlert").exists()
+                hasRecipients := fields.get("alertRecipients").exists()
+                clearsExpiry := fields.get("expiresAt").exists() && fields.text("expiresAt") == ""
+                var current = Json {}
+                if (hasWillAlert != hasRecipients) || clearsExpiry {
+                    curRes := isOrg
+                        ? dotcomGet(ctx, httpService, "/organizations/" + slug + "/settings/billing/budgets/" + budgetId, jsonValue(null))
+                        : ghecGet(ctx, httpService, "/enterprises/" + slug + "/settings/billing/budgets/" + budgetId, jsonValue(null))
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    current = curRes.get("body")
+                }
+                var body = Json {}
+                if fields.get("budgetAmount").exists() {
+                    body = body.set("budget_amount", jsonValue(round(toNumber(fields.text("budgetAmount"), 0))))
+                }
+                if fields.get("preventFurtherUsage").exists() {
+                    body = body.set("prevent_further_usage", jsonValue(isYes(fields.text("preventFurtherUsage"))))
+                }
+                if hasWillAlert || hasRecipients {
+                    curAlert := current.get("budget_alerting")
+                    willAlert := hasWillAlert
+                        ? isYes(fields.text("willAlert"))
+                        : (curAlert.kind() == "object" && curAlert.flag("will_alert"))
+                    var recs: string[] = []
+                    if hasRecipients {
+                        recs = parseList(fields.text("alertRecipients"))
+                    } else if curAlert.kind() == "object" {
+                        for r in curAlert.rows("alert_recipients") {
+                            recs.push(r.asText())
+                        }
+                    }
+                    body = body.set("budget_alerting", Json { will_alert: willAlert, alert_recipients: recs })
+                }
+                if fields.get("expiresAt").exists() && fields.text("expiresAt") != "" {
+                    exp := fields.text("expiresAt")
+                    body = body.set("expires_at", jsonValue(len(exp) >= 10 ? substring(exp, 0, 10) : exp))
+                } else if clearsExpiry && current.text("expires_at") != "" {
+                    body = body.set("expires_at", jsonValue(null))
+                }
+                pRes := isOrg
+                    ? dotcomPatch(ctx, httpService, "/organizations/" + slug + "/settings/billing/budgets/" + budgetId, body)
+                    : ghecPatch(ctx, httpService, "/enterprises/" + slug + "/settings/billing/budgets/" + budgetId, body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                gRes := getResourceInternal("budget", resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+            if typeId == "cost-center" {
+                var patch = Json {}
+                var hasPatch = false
+                if fields.get("name").exists() {
+                    patch = patch.set("name", jsonValue(trim(fields.text("name"))))
+                    hasPatch = true
+                }
+                if fields.get("aiCreditPoolEnabled").exists() {
+                    patch = patch.set("ai_credit_pool_enabled", jsonValue(isYes(fields.text("aiCreditPoolEnabled"))))
+                    hasPatch = true
+                }
+                if hasPatch {
+                    uRes := updateCostCenter(ctx, httpService, id, patch)
+                    if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                }
+
+                memberSpecs := [
+                    Json { field: "users", wire: "users" },
+                    Json { field: "organizations", wire: "organizations" },
+                    Json { field: "repositories", wire: "repositories" },
+                    Json { field: "enterpriseTeams", wire: "enterprise_teams" }
+                ]
+                var touchesMembers = false
+                for spec in memberSpecs {
+                    if fields.get(spec.text("field")).exists() {
+                        touchesMembers = true
+                        break
+                    }
+                }
+                if touchesMembers {
+                    curRes := getCostCenter(ctx, httpService, id)
+                    if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                    curMembers := costCenterMembers(curRes.get("body").rows("resources"))
+                    var addBody = Json {}
+                    var removeBody = Json {}
+                    var hasAdd = false
+                    var hasRemove = false
+                    for spec in memberSpecs {
+                        fk := spec.text("field")
+                        wk := spec.text("wire")
+                        if !fields.get(fk).exists() { continue }
+                        wantList := parseList(fields.text(fk))
+                        wantSet := dict<bool>()
+                        for s in wantList { wantSet.put(toLower(s), true) }
+
+                        haveMap := dict<string>()
+                        var haveOrder: string[] = []
+                        for h in curMembers.rows(fk) {
+                            orig := h.asText()
+                            lc := toLower(orig)
+                            if !haveMap.has(lc) {
+                                haveOrder.push(lc)
+                                haveMap.put(lc, orig)
+                            }
+                        }
+
+                        var toAdd: string[] = []
+                        for s in wantList {
+                            if !haveMap.has(toLower(s)) { toAdd.push(s) }
+                        }
+                        var toRemove: string[] = []
+                        for lc in haveOrder {
+                            if !wantSet.has(lc) { toRemove.push(haveMap.getOr(lc, "")) }
+                        }
+                        if toAdd.length > 0 {
+                            addBody = addBody.set(wk, jsonValue(toAdd))
+                            hasAdd = true
+                        }
+                        if toRemove.length > 0 {
+                            removeBody = removeBody.set(wk, jsonValue(toRemove))
+                            hasRemove = true
+                        }
+                    }
+                    if hasRemove {
+                        rmRes := removeCostCenterMembers(ctx, httpService, id, removeBody)
+                        if !rmRes.flag("ok") { return ClientReply.Err(rmRes.text("error"), rmRes.num("status")) }
+                    }
+                    if hasAdd {
+                        adRes := addCostCenterMembers(ctx, httpService, id, addBody)
+                        if !adRes.flag("ok") { return ClientReply.Err(adRes.text("error"), adRes.num("status")) }
+                    }
+                }
+                gRes := getResourceInternal("cost-center", resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+            return ClientReply.Err("GitHub plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            idRes := requireExternalId(resourceId)
+            if !idRes.flag("ok") { return ClientReply.Err(idRes.text("error"), 0) }
+            id := idRes.text("id")
+            segment := pathEncode(id)
+            invalidate()
+
+            if typeId == "copilot-seat" {
+                res := cancelCopilotSeat(id)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "hosted-runner" {
+                res := isOrg
+                    ? dotcomDelete(ctx, httpService, "/orgs/" + slug + "/actions/hosted-runners/" + segment, jsonValue(null))
+                    : ghecDelete(ctx, httpService, "/enterprises/" + slug + "/actions/hosted-runners/" + segment, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "runner" {
+                res := isOrg
+                    ? dotcomDelete(ctx, httpService, "/orgs/" + slug + "/actions/runners/" + segment, jsonValue(null))
+                    : ghecDelete(ctx, httpService, "/enterprises/" + slug + "/actions/runners/" + segment, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "codespace" {
+                orgRes := codespaceOrg()
+                if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), 0) }
+                csRes := splitCodespaceId(id)
+                if !csRes.flag("ok") { return ClientReply.Err(csRes.text("error"), 0) }
+                member := pathEncode(csRes.text("user"))
+                csName := pathEncode(csRes.text("name"))
+                res := dotcomDelete(ctx, httpService, "/orgs/" + orgRes.text("org") + "/members/" + member + "/codespaces/" + csName, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "budget" {
+                res := isOrg
+                    ? dotcomDelete(ctx, httpService, "/organizations/" + slug + "/settings/billing/budgets/" + segment, jsonValue(null))
+                    : ghecDelete(ctx, httpService, "/enterprises/" + slug + "/settings/billing/budgets/" + segment, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "cost-center" {
+                res := deleteCostCenter(ctx, httpService, id)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "deploy-key" {
+                dkRes := splitDeployKeyId(id)
+                if !dkRes.flag("ok") { return ClientReply.Err(dkRes.text("error"), 0) }
+                keyId := dkRes.text("keyId")
+                if !testPattern("^\\d+$", "", keyId) {
+                    return ClientReply.Err("GitHub plugin: \"" + keyId + "\" is not a deploy key id.", 0)
+                }
+                res := repoDelete(ctx, httpService, dkRes.text("repository"), "/keys/" + keyId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("GitHub plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            idRes := requireExternalId(resourceId)
+            if !idRes.flag("ok") { return ClientReply.Err(idRes.text("error"), 0) }
+            id := idRes.text("id")
+            invalidate()
+
+            if typeId == "copilot-seat" && actionId == "remove-seat" {
+                res := cancelCopilotSeat(id)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "actions-cache" {
+                if startsWith(actionId, "delete-cache:") {
+                    cacheId := substring(actionId, 13, len(actionId))
+                    res := repoDelete(ctx, httpService, id, "/actions/caches/" + pathEncode(cacheId))
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "delete-all-caches" {
+                    var deleted = 0
+                    var roundIdx = 0
+                    maxRounds := maxListPages()
+                    for roundIdx < maxRounds {
+                        res := repoGet(ctx, httpService, id, "/actions/caches", Json { per_page: 100 })
+                        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                        checked := requireListPage(res.get("body"), "GitHub", "/repos/" + id + "/actions/caches", "actions_caches")
+                        if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+                        page := checked.rows("items")
+                        if page.length == 0 { return ClientReply.Void }
+                        var batchIds: string[] = []
+                        for c in page {
+                            cIdVal := c.get("id")
+                            if cIdVal.present() && cIdVal.kind() != "null" && cIdVal.asText() != "" {
+                                batchIds.push(cIdVal.asText())
+                            }
+                        }
+                        if batchIds.length == 0 {
+                            return ClientReply.Err("GitHub listed caches for " + id + " with no id to delete them by.", 0)
+                        }
+                        for cId in batchIds {
+                            dRes := repoDelete(ctx, httpService, id, "/actions/caches/" + cId)
+                            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                            deleted = deleted + 1
+                        }
+                        roundIdx = roundIdx + 1
+                    }
+                    return ClientReply.Err("GitHub plugin: deleted " + deleted + " caches from " + id + " and more remain. Run this again to delete the rest.", 0)
+                }
+            }
+            if typeId == "codespace" && actionId == "stop" {
+                orgRes := codespaceOrg()
+                if !orgRes.flag("ok") { return ClientReply.Err(orgRes.text("error"), 0) }
+                csRes := splitCodespaceId(id)
+                if !csRes.flag("ok") { return ClientReply.Err(csRes.text("error"), 0) }
+                member := pathEncode(csRes.text("user"))
+                csName := pathEncode(csRes.text("name"))
+                res := dotcomPost(ctx, httpService, "/orgs/" + orgRes.text("org") + "/members/" + member + "/codespaces/" + csName + "/stop", jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("GitHub plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderGitHubDetail(resource, host, owner, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderGitHubSidebar(resource),
+        capabilities
+    }
+}

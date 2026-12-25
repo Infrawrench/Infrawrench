@@ -1,0 +1,915 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { join, len, replace, startsWith, stripPrefix, substring, toLower, toUpper, trim } from "std/str"
+import { finite, fixed, max, min, round, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { findMatches, testPattern } from "std/regex"
+import { dict, includes } from "std/collections"
+import {
+    listPageError,
+    listTruncatedError,
+    normalizeVulnerabilityFindings,
+    normalizeVulnerabilitySeverity,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { armBase, azureRequest, isArmRefusal, listAllPages } from "./http"
+import { normalizeAzureCommitmentId } from "./cost_data"
+import { fetchRetailPrices, hoursPerMonth } from "./pricing"
+
+// ─── Commitments (commitments.ts) ───────────────────────────────────────────
+
+const RESERVATIONS_URL = "https://management.azure.com/providers/Microsoft.Capacity/reservations?api-version=2022-11-01"
+const SAVINGS_PLANS_URL = "https://management.azure.com/providers/Microsoft.BillingBenefits/savingsPlans?api-version=2022-11-01"
+
+export func normalizeAzureProvisioningState(raw: string) string {
+    if raw == "Succeeded" { return "active" }
+    if includes(["Creating", "Created", "PendingResourceHold", "ConfirmedResourceHold", "PendingBilling", "ConfirmedBilling"], raw) {
+        return "queued"
+    }
+    return "expired"
+}
+
+func termToDays(term: string) number {
+    if term == "P1Y" { return 365 }
+    if term == "P3Y" { return 1095 }
+    if term == "P5Y" { return 1825 }
+    return 0
+}
+
+func mapUtilization(utilObj: Json) Json[] {
+    if utilObj.kind() != "object" { return [] }
+    var out: Json[] = []
+    for agg in utilObj.rows("aggregates") {
+        if agg.text("grainUnit") != "days" || agg.text("valueUnit") != "percentage" { continue }
+        grain := agg.get("grain")
+        val := agg.get("value")
+        if grain.kind() != "number" || val.kind() != "number" { continue }
+        if !finite(grain.asNum()) || !finite(val.asNum()) { continue }
+        out.push(Json { grainDays: grain.asNum(), percentage: val.asNum() })
+    }
+    return out
+}
+
+export func mapAzureReservation(reservation: Json) Json {
+    id := normalizeAzureCommitmentId(reservation.text("id"))
+    if id == "" { return jsonValue(null) }
+    rawProps := reservation.get("properties")
+    props := rawProps.kind() == "object" ? rawProps : Json {}
+    sku := reservation.get("sku")
+    skuName := sku.kind() == "object" ? sku.text("name") : ""
+    qtyVal := props.get("quantity")
+    qty := qtyVal.kind() == "number" ? qtyVal.asNum() : 0
+    disp := props.text("displayName") != "" ? props.text("displayName") : "Azure reservation"
+    var parts: string[] = [disp]
+    if qty > 0 && skuName != "" {
+        parts.push("" + qty + "× " + skuName)
+    } else if skuName != "" {
+        parts.push(skuName)
+    }
+    if props.text("reservedResourceType") != "" {
+        parts.push(props.text("reservedResourceType"))
+    }
+    startDate := props.text("benefitStartTime") != "" ? props.text("benefitStartTime") : props.text("effectiveDateTime")
+    endDate := props.text("expiryDateTime") != "" ? props.text("expiryDateTime") : props.text("expiryDate")
+    termDays := termToDays(props.text("term"))
+    aggs := mapUtilization(props.get("utilization"))
+
+    var rec = Json {
+        id,
+        kind: "reservation",
+        description: join(parts, ": "),
+        startDate,
+        state: normalizeAzureProvisioningState(props.text("provisioningState"))
+    }
+    if props.text("appliedScopeType") != "" { rec = rec.set("scope", jsonValue(props.text("appliedScopeType"))) }
+    if reservation.text("location") != "" { rec = rec.set("region", jsonValue(reservation.text("location"))) }
+    if endDate != "" { rec = rec.set("endDate", jsonValue(endDate)) }
+    if termDays > 0 { rec = rec.set("termDays", jsonValue(termDays)) }
+    bp := props.text("billingPlan")
+    if bp == "Monthly" {
+        rec = rec.set("paymentOption", jsonValue("monthly"))
+    } else if bp == "Upfront" {
+        rec = rec.set("paymentOption", jsonValue("all_upfront"))
+    }
+    if aggs.length > 0 { rec = rec.set("providerUtilization", jsonValue(aggs)) }
+    return rec
+}
+
+export func mapAzureSavingsPlan(plan: Json) Json {
+    id := normalizeAzureCommitmentId(plan.text("id"))
+    if id == "" { return jsonValue(null) }
+    rawProps := plan.get("properties")
+    props := rawProps.kind() == "object" ? rawProps : Json {}
+    sku := plan.get("sku")
+    skuName := sku.kind() == "object" ? replace(sku.text("name"), "_", " ") : ""
+    disp := props.text("displayName") != "" ? props.text("displayName") : "Azure savings plan"
+    desc := skuName != "" ? disp + " · " + skuName : disp
+    startDate := props.text("benefitStartTime") != "" ? props.text("benefitStartTime") : (
+        props.text("effectiveDateTime") != "" ? props.text("effectiveDateTime") : props.text("purchaseDateTime")
+    )
+    termDays := termToDays(props.text("term"))
+    comm := props.get("commitment")
+    aggs := mapUtilization(props.get("utilization"))
+
+    var rec = Json {
+        id,
+        kind: "savings_plan",
+        description: desc,
+        startDate,
+        state: normalizeAzureProvisioningState(props.text("provisioningState"))
+    }
+    if props.text("appliedScopeType") != "" { rec = rec.set("scope", jsonValue(props.text("appliedScopeType"))) }
+    if props.text("expiryDateTime") != "" { rec = rec.set("endDate", jsonValue(props.text("expiryDateTime"))) }
+    if termDays > 0 { rec = rec.set("termDays", jsonValue(termDays)) }
+    if props.text("billingPlan") == "P1M" { rec = rec.set("paymentOption", jsonValue("monthly")) }
+    if comm.kind() == "object" && comm.text("grain") == "Hourly" && comm.get("amount").kind() == "number" && comm.text("currencyCode") != "" {
+        rec = rec.set("currency", jsonValue(comm.text("currencyCode")))
+        rec = rec.set("hourlyCommitmentAmount", comm.get("amount"))
+    }
+    if aggs.length > 0 { rec = rec.set("providerUtilization", jsonValue(aggs)) }
+    return rec
+}
+
+export func fetchAzureCommitments(armGetFn: (url: string) => Json) Json {
+    resList := listAllPages(armGetFn, RESERVATIONS_URL)
+    if !resList.flag("ok") { return resList }
+    var out: Json[] = []
+    for item in resList.rows("items") {
+        mapped := mapAzureReservation(item)
+        if mapped.present() { out.push(mapped) }
+    }
+    spList := listAllPages(armGetFn, SAVINGS_PLANS_URL)
+    if !spList.flag("ok") {
+        if !isArmRefusal(spList) { return spList }
+        return Json { ok: true, items: out }
+    }
+    for item in spList.rows("items") {
+        mapped := mapAzureSavingsPlan(item)
+        if mapped.present() { out.push(mapped) }
+    }
+    return Json { ok: true, items: out }
+}
+
+// ─── Vulnerabilities (vulnerabilities.ts) ───────────────────────────────────
+
+const RESOURCE_GRAPH_URL = "https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2024-04-01"
+const RESOURCE_GRAPH_PAGE_SIZE = 1000
+const MAX_ASSESSMENT_PAGES = 50
+const CVE_DETAILS_BATCH = 300
+const MAX_CVE_DETAILS_BATCHES = 10
+const PRICINGS_API_VERSION = "2024-01-01"
+
+func assessmentsQuery() string {
+    return join([
+        "securityresources",
+        "| where type == \"microsoft.security/assessments\"",
+        "| where properties.metadata.recommendationCategory == \"SoftwareUpdate\"",
+        "| where properties.resourceDetails.ResourceType =~ \".containerimage\"",
+        "| where properties.resourceDetails.Source =~ \"Azure\"",
+        "| where properties.status.code =~ \"Unhealthy\"",
+        "| project id, name, properties"
+    ], "\n")
+}
+
+func registriesQuery() string {
+    return join([
+        "resources",
+        "| where type =~ \"microsoft.containerregistry/registries\"",
+        "| project id, name, loginServer = tostring(properties.loginServer)"
+    ], "\n")
+}
+
+func parseMaybeJson(val: Json) Json {
+    if val.kind() != "string" { return val }
+    trimmed := trim(val.asText())
+    if !startsWith(trimmed, "{") && !startsWith(trimmed, "[") { return val }
+    parsed := readJson(trimmed)
+    return parsed.exists() ? parsed : jsonValue(null)
+}
+
+func bagOf(val: Json) Json {
+    p := parseMaybeJson(val)
+    return p.kind() == "object" ? p : Json {}
+}
+
+func arrayOf(val: Json) Json[] {
+    p := parseMaybeJson(val)
+    return p.kind() == "array" ? p.list() : []
+}
+
+func firstNonEmpty(vals: string[]) string {
+    for v in vals {
+        t := trim(v)
+        if t != "" { return t }
+    }
+    return ""
+}
+
+func numVal(v: Json) Json {
+    if v.kind() == "number" && finite(v.asNum()) { return v }
+    if v.kind() == "string" {
+        n := parseNumber(v.asText())
+        if finite(n) { return jsonValue(n) }
+    }
+    return jsonValue(null)
+}
+
+func boolOpt(v: Json) Json {
+    if v.kind() == "boolean" { return v }
+    if v.kind() == "string" {
+        if toLower(trim(v.asText())) == "true" { return jsonValue(true) }
+        if toLower(trim(v.asText())) == "false" { return jsonValue(false) }
+    }
+    return jsonValue(null)
+}
+
+func queryResourceGraph(
+    armRawReq: (method: string, url: string, body: Json, hasBody: bool) => Json,
+    subscriptionId: string,
+    query: string,
+    scope: string,
+    maxPages: number,
+    refuseAtCap: bool
+) Json {
+    path := resolveUrl(RESOURCE_GRAPH_URL, "").text("path")
+    var rows: Json[] = []
+    var skipToken = ""
+    var page = 0
+    for page < maxPages {
+        var opts = Json {
+            "$top": RESOURCE_GRAPH_PAGE_SIZE,
+            resultFormat: "objectArray"
+        }
+        if skipToken != "" { opts = opts.set("$skipToken", jsonValue(skipToken)) }
+        var body = Json { query, options: opts }
+        if scope == "subscription" {
+            body = body.set("subscriptions", jsonValue([subscriptionId]))
+        }
+        res := armRawReq("POST", RESOURCE_GRAPH_URL, body, true)
+        status := res.num("status")
+        if status == 401 || status == 403 {
+            return Json {
+                ok: false,
+                error: "Azure Resource Graph refused the query (" + status + "). The service principal needs Reader (or Security Reader) on the subscription."
+            }
+        }
+        if !res.flag("ok") {
+            return Json { ok: false, error: "Azure Resource Graph " + status + ": " + res.text("rawBody") }
+        }
+        data := res.get("body")
+        pageRes := requireListPage(data, "Azure Resource Graph", path, "data")
+        if !pageRes.flag("ok") { return pageRes }
+        for r in pageRes.rows("items") { rows.push(r) }
+        skipToken = data.text("$skipToken")
+        if skipToken == "" {
+            if refuseAtCap && data.text("resultTruncated") == "true" {
+                errObj := listPageError("Azure Resource Graph", path, "data", data.get("data"), data)
+                return Json { ok: false, error: errObj.errorMessage() }
+            }
+            return Json { ok: true, rows }
+        }
+        page = page + 1
+    }
+    if refuseAtCap {
+        errObj := listTruncatedError("Azure Resource Graph", path, rows.length, maxPages, 0)
+        return Json { ok: false, error: errObj.errorMessage() }
+    }
+    return Json { ok: true, rows }
+}
+
+func checkDefenderPlan(
+    armRawReq: (method: string, url: string, body: Json, hasBody: bool) => Json,
+    subscriptionId: string,
+    plan: string
+) Json {
+    url := armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Security/pricings/" + plan + "?api-version=" + PRICINGS_API_VERSION
+    res := armRawReq("GET", url, Json {}, false)
+    status := res.num("status")
+    if status == 401 || status == 403 {
+        return Json {
+            ok: false,
+            error: "Reading the Defender for Cloud plan status was refused (" + status + "). The service principal needs Reader (or Security Reader) on the subscription."
+        }
+    }
+    if status == 404 { return Json { ok: true, enabled: false, hasRegScan: false, regScan: false } }
+    if !res.flag("ok") {
+        return Json { ok: false, error: "Defender for Cloud pricings " + status + ": " + res.text("rawBody") }
+    }
+    props := bagOf(res.get("body").get("properties"))
+    enabled := toLower(props.text("pricingTier")) == "standard"
+    var hasRegScan = false
+    var regScan = false
+    for ext in arrayOf(props.get("extensions")) {
+        if ext.kind() == "object" && ext.text("name") == "ContainerRegistriesVulnerabilityAssessments" {
+            b := boolOpt(ext.get("isEnabled"))
+            if b.kind() == "boolean" {
+                hasRegScan = true
+                regScan = b.asBool()
+            }
+            break
+        }
+    }
+    return Json { ok: true, enabled, hasRegScan, regScan }
+}
+
+func registryNameFromId(id: string) string {
+    matches := findMatches("/providers/microsoft\\.containerregistry/registries/([^/]+)", "i", id).list()
+    if matches.length > 0 && matches[0].list().length >= 2 {
+        return toLower(matches[0].list()[1].asText())
+    }
+    return ""
+}
+
+func exploitFrom(block: Json) Json {
+    if block.kind() != "object" || block.keys().length == 0 { return jsonValue(null) }
+    var anySignal = false
+    var anyTrue = false
+    for k in ["IsInExploitKit", "ExploitStepsVerified", "IsVerified", "ExploitStepsPublished"] {
+        b := boolOpt(block.get(k))
+        if b.kind() == "boolean" {
+            anySignal = true
+            if b.asBool() { anyTrue = true }
+        }
+    }
+    return anySignal ? jsonValue(anyTrue) : jsonValue(null)
+}
+
+func inlineCvss(val: Json) Json {
+    var hasBest = false
+    var bestVer = -1
+    var bestScore = 0
+    var bestVec = ""
+    for entry in arrayOf(val) {
+        if entry.kind() != "object" { continue }
+        inner := entry.get("Value").present() ? bagOf(entry.get("Value")) : entry
+        sc := numVal(inner.get("Base").present() ? inner.get("Base") : inner.get("base"))
+        if sc.kind() != "number" { continue }
+        verVal := numVal(entry.get("Version").present() ? entry.get("Version") : entry.get("version"))
+        ver := verVal.kind() == "number" ? verVal.asNum() : 0
+        if !hasBest || ver > bestVer {
+            hasBest = true
+            bestVer = ver
+            bestScore = sc.asNum()
+            bestVec = firstNonEmpty([inner.text("Vector"), inner.text("vector"), entry.text("Vector")])
+        }
+    }
+    if !hasBest { return Json {} }
+    var out = Json { score: bestScore }
+    if bestVec != "" { out = out.set("vector", jsonValue(bestVec)) }
+    return out
+}
+
+func versionedCvss(val: Json) Json {
+    cvss := bagOf(val)
+    if cvss.keys().length == 0 { return Json {} }
+    var bestVer = -1
+    var hasBest = false
+    var bestScore = 0
+    var bestVec = ""
+    for vKey in cvss.keys() {
+        entry := bagOf(cvss.get(vKey))
+        sc := numVal(entry.get("base").present() ? entry.get("base") : entry.get("Base"))
+        if sc.kind() != "number" { continue }
+        vNum := parseNumber(vKey)
+        vOrder := finite(vNum) ? vNum : 0
+        if !hasBest || vOrder > bestVer {
+            hasBest = true
+            bestVer = vOrder
+            bestScore = sc.asNum()
+            bestVec = firstNonEmpty([entry.text("vector"), entry.text("Vector")])
+        }
+    }
+    if !hasBest { return Json {} }
+    var out = Json { score: bestScore }
+    if bestVec != "" { out = out.set("vector", jsonValue(bestVec)) }
+    return out
+}
+
+func fixFromStatus(status: string) Json {
+    if status == "" { return jsonValue(null) }
+    s := toLower(replace(replace(replace(status, " ", ""), "_", ""), "-", ""))
+    if s == "fixavailable" || s == "fixed" { return jsonValue(true) }
+    if s == "nofixavailable" || s == "nofix" || s == "wontfix" || s == "willnotfix" { return jsonValue(false) }
+    return jsonValue(null)
+}
+
+func portalUrlOf(links: Json) string {
+    uri := firstNonEmpty([links.text("azurePortalUri"), links.text("azurePortal")])
+    if uri == "" { return "" }
+    if testPattern("^https?://", "i", uri) { return uri }
+    var cleaned = uri
+    for startsWith(cleaned, "/") { cleaned = stripPrefix(cleaned, "/") }
+    return "https://portal.azure.com/" + cleaned
+}
+
+func severityFromCvssScore(score: number) string {
+    if !finite(score) || score <= 0 { return "unknown" }
+    if score >= 9 { return "critical" }
+    if score >= 7 { return "high" }
+    if score >= 4 { return "medium" }
+    return "low"
+}
+
+export func fetchAzureVulnerabilityFindings(
+    armRawReq: (method: string, url: string, body: Json, hasBody: bool) => Json,
+    subscriptionId: string
+) Json {
+    p1 := checkDefenderPlan(armRawReq, subscriptionId, "Containers")
+    if !p1.flag("ok") { return p1 }
+    p2 := checkDefenderPlan(armRawReq, subscriptionId, "CloudPosture")
+    if !p2.flag("ok") { return p2 }
+    scanning := (p1.flag("enabled") && (!p1.flag("hasRegScan") || p1.flag("regScan"))) ||
+        (p2.flag("enabled") && (!p2.flag("hasRegScan") || p2.flag("regScan")))
+    if !scanning {
+        anyEnabled := p1.flag("enabled") || p2.flag("enabled")
+        return Json {
+            ok: false,
+            error: anyEnabled ?
+                "Defender for Cloud is enabled on this subscription but its registry access (container registry vulnerability assessment) extension is off." :
+                "Container image vulnerability assessment needs the Defender for Containers or Defender CSPM plan on this subscription; both are on the free tier."
+        }
+    }
+
+    assessRes := queryResourceGraph(armRawReq, subscriptionId, assessmentsQuery(), "subscription", MAX_ASSESSMENT_PAGES, true)
+    if !assessRes.flag("ok") { return assessRes }
+    assessments := assessRes.rows("rows")
+    if assessments.length == 0 { return Json { ok: true, items: [] } }
+
+    regRes := queryResourceGraph(armRawReq, subscriptionId, registriesQuery(), "subscription", 5, false)
+    if !regRes.flag("ok") { return regRes }
+    loginServers := dict<string>()
+    for r in regRes.rows("rows") {
+        n := toLower(trim(r.text("name")))
+        s := toLower(trim(r.text("loginServer")))
+        if n != "" && s != "" { loginServers.put(n, s) }
+    }
+
+    var pending: Json[] = []
+    for row in assessments {
+        assessId := trim(row.text("id"))
+        props := bagOf(row.get("properties"))
+        if assessId == "" || props.keys().length == 0 { continue }
+        statusObj := bagOf(props.get("status"))
+        if toLower(trim(statusObj.text("code"))) != "unhealthy" { continue }
+
+        details := bagOf(props.get("resourceDetails"))
+        image := bagOf(props.get("resourceAdditionalData"))
+        repoDetails := bagOf(image.get("RepositoryDetails"))
+        repository := firstNonEmpty([repoDetails.text("RepositoryName"), image.text("RepositoryName")])
+        if repository == "" { continue }
+
+        regName := registryNameFromId(firstNonEmpty([details.text("Id"), details.text("id"), details.text("ResourceId")]))
+        host := toLower(firstNonEmpty([
+            regName != "" ? loginServers.getOr(regName, "") : "",
+            image.text("RegistryHost"),
+            repoDetails.text("RegistryHost"),
+            regName != "" ? regName + ".azurecr.io" : ""
+        ]))
+        imageName := host != "" ? host + "/" + repository : repository
+        digest := firstNonEmpty([image.text("Digest"), image.text("ImageDigest")])
+        rawTags := image.get("Tags").present() ? arrayOf(image.get("Tags")) : arrayOf(repoDetails.get("Tags"))
+        var tags: string[] = []
+        for t in rawTags {
+            if t.kind() == "string" && t.asText() != "" { tags.push(t.asText()) }
+        }
+
+        additional := bagOf(props.get("additionalData"))
+        metadata := bagOf(props.get("metadata"))
+        packageName := firstNonEmpty([additional.text("SoftwareName"), additional.text("softwareName")])
+        detected := parseMaybeJson(additional.get("DetectedSoftwareVersions"))
+        var installedVersion = ""
+        if detected.kind() == "array" {
+            var dList: string[] = []
+            for d in detected.list() {
+                if d.kind() == "string" && d.asText() != "" { dList.push(d.asText()) }
+            }
+            installedVersion = join(dList, ", ")
+        } else {
+            installedVersion = trim(detected.asText())
+        }
+        pkgFixed := trim(additional.text("FixedVersion"))
+        ecosystem := firstNonEmpty([additional.text("PackageType"), additional.text("Language")])
+        title := trim(props.text("displayName"))
+        url := portalUrlOf(bagOf(props.get("links")))
+        firstSeenAt := trim(statusObj.text("firstEvaluationDate"))
+        lastSeenAt := trim(statusObj.text("statusChangeDate"))
+        recSeverity := trim(metadata.text("severity"))
+
+        for rawCve in arrayOf(additional.get("CvesDetails")) {
+            cve := bagOf(rawCve)
+            cveId := toUpper(firstNonEmpty([cve.text("CveId"), cve.text("cveId")]))
+            if cve.keys().length == 0 || cveId == "" { continue }
+            cvss := inlineCvss(cve.get("Cvss").present() ? cve.get("Cvss") : cve.get("cvss"))
+            fixedVer := firstNonEmpty([cve.text("FixedVersion"), pkgFixed])
+            fixFromSt := fixFromStatus(firstNonEmpty([cve.text("FixStatus"), additional.text("FixStatus")]))
+            fixAvail := fixFromSt.kind() == "boolean" ? fixFromSt : (fixedVer != "" ? jsonValue(true) : jsonValue(null))
+            exploitAvail := exploitFrom(bagOf(cve.get("ExploitabilityDetails")))
+            inlineSev := firstNonEmpty([cve.text("Severity"), cve.text("severity")])
+
+            var artifact = Json { kind: "image", name: imageName }
+            if digest != "" { artifact = artifact.set("digest", jsonValue(digest)) }
+            if tags.length > 0 { artifact = artifact.set("tags", jsonValue(tags)) }
+
+            var finding = Json {
+                id: assessId + "#" + cveId,
+                advisoryId: cveId,
+                severity: "unknown",
+                artifact
+            }
+            if title != "" { finding = finding.set("title", jsonValue(title)) }
+            if cvss.get("score").kind() == "number" { finding = finding.set("cvssScore", cvss.get("score")) }
+            if cvss.text("vector") != "" { finding = finding.set("cvssVector", cvss.get("vector")) }
+            if packageName != "" { finding = finding.set("packageName", jsonValue(packageName)) }
+            if ecosystem != "" { finding = finding.set("packageEcosystem", jsonValue(toLower(ecosystem))) }
+            if installedVersion != "" { finding = finding.set("installedVersion", jsonValue(installedVersion)) }
+            if fixedVer != "" { finding = finding.set("fixedVersion", jsonValue(fixedVer)) }
+            if fixAvail.kind() == "boolean" { finding = finding.set("fixAvailable", fixAvail) }
+            if exploitAvail.kind() == "boolean" { finding = finding.set("exploitAvailable", exploitAvail) }
+            if firstSeenAt != "" { finding = finding.set("firstSeenAt", jsonValue(firstSeenAt)) }
+            if lastSeenAt != "" { finding = finding.set("lastSeenAt", jsonValue(lastSeenAt)) }
+            if url != "" { finding = finding.set("url", jsonValue(url)) }
+
+            pending.push(Json {
+                finding,
+                recommendationSeverity: recSeverity,
+                inlineSeverity: inlineSev
+            })
+        }
+    }
+
+    // Best-effort tenant-level cvedetails enrichment
+    needIdsSeen := dict<bool>()
+    var needIds: string[] = []
+    for p in pending {
+        f := p.get("finding")
+        advId := toUpper(f.text("advisoryId"))
+        if (!f.get("cvssScore").exists() || p.text("inlineSeverity") == "" || !f.get("exploitAvailable").exists()) &&
+            testPattern("^CVE-\\d{4}-\\d{4,}$", "", advId) && !needIdsSeen.has(advId) {
+            needIdsSeen.put(advId, true)
+            needIds.push(advId)
+        }
+    }
+    cveDetails := dict<Json>()
+    var idx = 0
+    var batch = 0
+    for idx < needIds.length && batch < MAX_CVE_DETAILS_BATCHES {
+        var quoted: string[] = []
+        var j = idx
+        for j < needIds.length && j < idx + CVE_DETAILS_BATCH {
+            quoted.push("\"" + needIds[j] + "\"")
+            j = j + 1
+        }
+        q := join([
+            "securityresources",
+            "| where type =~ \"microsoft.security/cvedetails\"",
+            "| extend cveIdJoin = toupper(coalesce(tostring(properties.cveId), tostring(name)))",
+            "| where cveIdJoin in (" + join(quoted, ", ") + ")",
+            "| project id, cveIdJoin, properties"
+        ], "\n")
+        dRes := queryResourceGraph(armRawReq, subscriptionId, q, "tenant", 2, false)
+        if !dRes.flag("ok") { break }
+        for r in dRes.rows("rows") {
+            cid := toUpper(trim(r.text("cveIdJoin")))
+            pObj := bagOf(r.get("properties"))
+            if cid == "" || pObj.keys().length == 0 { continue }
+            vc := versionedCvss(pObj.get("cvss"))
+            exp := exploitFrom(bagOf(pObj.get("exploitabilityDetails")))
+            var det = Json {}
+            if trim(pObj.text("severity")) != "" { det = det.set("severity", jsonValue(trim(pObj.text("severity")))) }
+            if vc.get("score").kind() == "number" { det = det.set("cvssScore", vc.get("score")) }
+            if vc.text("vector") != "" { det = det.set("cvssVector", vc.get("vector")) }
+            if exp.kind() == "boolean" { det = det.set("exploitAvailable", exp) }
+            cveDetails.put(cid, det)
+        }
+        idx = idx + CVE_DETAILS_BATCH
+        batch = batch + 1
+    }
+
+    var finalItems: Json[] = []
+    for p in pending {
+        var f = p.get("finding")
+        det := cveDetails.getOr(f.text("advisoryId"), Json {})
+        if !f.get("cvssScore").exists() && det.get("cvssScore").kind() == "number" {
+            f = f.set("cvssScore", det.get("cvssScore"))
+        }
+        if !f.get("cvssVector").exists() && det.text("cvssVector") != "" {
+            f = f.set("cvssVector", det.get("cvssVector"))
+        }
+        if !f.get("exploitAvailable").exists() && det.get("exploitAvailable").kind() == "boolean" {
+            f = f.set("exploitAvailable", det.get("exploitAvailable"))
+        }
+        cveSev := p.text("inlineSeverity") != "" ? p.text("inlineSeverity") : det.text("severity")
+        var sev = normalizeVulnerabilitySeverity(cveSev)
+        if sev == "unknown" && f.get("cvssScore").kind() == "number" {
+            sev = severityFromCvssScore(f.num("cvssScore"))
+        }
+        if sev == "unknown" {
+            sev = normalizeVulnerabilitySeverity(p.text("recommendationSeverity"))
+        }
+        f = f.set("severity", jsonValue(sev))
+        finalItems.push(f)
+    }
+    return Json { ok: true, items: normalizeVulnerabilityFindings(finalItems) }
+}
+
+// ─── Idle Findings (idle-findings.ts) ───────────────────────────────────────
+
+const DAY_MS = 86400000
+const MB = 1000000
+
+func requiredCoverage(lookbackDays: number) number {
+    return max(1, lookbackDays - 2)
+}
+
+func idleArmResourceId(subscriptionId: string, provider: string, resource: Json) string {
+    outId := resource.get("resolvedOutputs").text("resourceId")
+    if startsWith(outId, "/subscriptions/") { return outId }
+    fields := resource.get("fields")
+    rg := fields.text("resourceGroup")
+    name := fields.text("name")
+    if rg == "" || name == "" || subscriptionId == "" { return "" }
+    return "/subscriptions/" + subscriptionId + "/resourceGroups/" + encodeUrlComponent(rg) + "/providers/" + provider + "/" + encodeUrlComponent(name)
+}
+
+func readDailyMetric(
+    armGetFn: (url: string) => Json,
+    resourceId: string,
+    metric: string,
+    aggregation: string,
+    startIso: string,
+    endIso: string
+) Json {
+    url := armBase() + resourceId + "/providers/Microsoft.Insights/metrics?api-version=2018-01-01" +
+        "&metricnames=" + encodeUrlComponent(metric) +
+        "&timespan=" + encodeUrlComponent(startIso + "/" + endIso) +
+        "&interval=P1D&aggregation=" + aggregation
+    res := armGetFn(url)
+    if !res.flag("ok") {
+        msg := res.text("error")
+        if res.num("status") == 403 || testPattern("\\b403\\b|AuthorizationFailed", "", msg) {
+            return Json {
+                ok: false,
+                error: "Azure Monitor denied the metrics read: grant Microsoft.Insights/metrics/read (the Monitoring Reader role)."
+            }
+        }
+        return res
+    }
+    aggKey := toLower(aggregation)
+    byDay := dict<number>()
+    valRows := res.get("body").rows("value")
+    if valRows.length > 0 {
+        for series in valRows[0].rows("timeseries") {
+            for pt in series.rows("data") {
+                v := pt.get(aggKey)
+                if v.kind() != "number" || !finite(v.asNum()) { continue }
+                day := substring(pt.text("timeStamp"), 0, 10)
+                if byDay.has(day) {
+                    prev := byDay.getOr(day, 0)
+                    byDay.put(day, aggregation == "Total" ? prev + v.asNum() : max(prev, v.asNum()))
+                } else {
+                    byDay.put(day, v.asNum())
+                }
+            }
+        }
+    }
+    var vals: number[] = []
+    for k in byDay.keys() { vals.push(byDay.getOr(k, 0)) }
+    return Json { ok: true, values: vals }
+}
+
+func sumNums(arr: Json[]) number {
+    var s = 0
+    for v in arr { s = s + v.asNum() }
+    return s
+}
+
+func maxNums(arr: Json[]) number {
+    var m = arr[0].asNum()
+    for v in arr {
+        if v.asNum() > m { m = v.asNum() }
+    }
+    return m
+}
+
+func fmtIdleBytes(n: number) string {
+    if n < 1000 { return "" + round(n) + " B" }
+    if n < MB { return fixed(n / 1000, 1) + " KB" }
+    return fixed(n / MB, 1) + " MB"
+}
+
+func mkEvidence(metric: string, label: string, statistic: string, value: Json, unit: string, hasThreshold: bool, threshold: number) Json {
+    var ev = Json { metric, label, statistic, value, unit }
+    if hasThreshold {
+        ev = ev.set("threshold", jsonValue(threshold)).set("comparison", jsonValue("atMost"))
+    }
+    return ev
+}
+
+func minHourlyRetail(items: Json[], meterName: string) Json {
+    var hasMin = false
+    var best = 0
+    for item in items {
+        if item.text("type") != "Consumption" || !testPattern("hour", "i", item.text("unitOfMeasure")) { continue }
+        if item.text("meterName") != meterName { continue }
+        p := item.num("retailPrice")
+        if finite(p) && p > 0 {
+            if !hasMin || p < best {
+                hasMin = true
+                best = p
+            }
+        }
+    }
+    return hasMin ? jsonValue(best) : jsonValue(null)
+}
+
+func idleEstimateFor(ruleId: string, resource: Json, http: HttpHostServices) Json {
+    f := resource.get("fields")
+    var amountVal = jsonValue(null)
+    var note = ""
+    if ruleId == "load-balancer" {
+        res := fetchRetailPrices("serviceName eq 'Load Balancer' and armRegionName eq 'Global' and skuName eq 'Standard'", http, 2)
+        if res.flag("ok") {
+            items := res.rows("items")
+            inc := minHourlyRetail(items, "Standard Included LB Rules and Outbound Rules")
+            if inc.kind() == "number" {
+                ov := minHourlyRetail(items, "Standard Overage LB Rules and Outbound Rules")
+                ovRate := ov.kind() == "number" ? ov.asNum() : 0
+                ruleCount := f.num("ruleCount")
+                amountVal = jsonValue((inc.asNum() + max(0, ruleCount - 5) * ovRate) * hoursPerMonth())
+            }
+        }
+        note = "Rule hours; data processed is near zero when idle."
+    } else if ruleId == "nat-gateway" {
+        skuRaw := f.text("sku")
+        skuName := skuRaw != "" ? skuRaw : "Standard"
+        res := fetchRetailPrices("productName eq 'NAT Gateway' and skuName eq '" + replace(skuName, "'", "") + "'", http, 2)
+        if res.flag("ok") {
+            rate := minHourlyRetail(res.rows("items"), skuName + " Gateway")
+            if rate.kind() == "number" {
+                amountVal = jsonValue(rate.asNum() * hoursPerMonth())
+            }
+        }
+        note = "Gateway hours; its public IP addresses bill separately until they are deleted."
+    } else {
+        tier := toLower(f.text("tier"))
+        region := f.text("location")
+        var prod = ""
+        var meter = ""
+        if tier == "standard_v2" {
+            prod = "Application Gateway Standard v2"
+            meter = "Standard Fixed Cost"
+        } else if tier == "waf_v2" {
+            prod = "Application Gateway WAF v2"
+            meter = "Standard Fixed Cost"
+        } else if tier == "basic" {
+            prod = "Application Gateway Basic v2"
+            meter = "Basic Fixed Cost"
+        }
+        if prod != "" && region != "" {
+            res := fetchRetailPrices("productName eq '" + prod + "' and armRegionName eq '" + replace(region, "'", "") + "'", http, 2)
+            if res.flag("ok") {
+                rate := minHourlyRetail(res.rows("items"), meter)
+                if rate.kind() == "number" {
+                    amountVal = jsonValue(rate.asNum() * hoursPerMonth())
+                }
+            }
+        }
+        note = "The fixed hourly cost; reserved capacity units bill on top."
+    }
+    if amountVal.kind() != "number" { return jsonValue(null) }
+    return Json {
+        monthlyAmount: round(amountVal.asNum() * 100) / 100,
+        currency: "USD",
+        basis: "list-price",
+        note
+    }
+}
+
+export func fetchAzureIdleFindings(
+    armGetFn: (url: string) => Json,
+    http: HttpHostServices,
+    subscriptionId: string,
+    request: Json
+) Json {
+    endRaw := request.text("windowEnd")
+    endMsRaw := isoMillis(endRaw)
+    if !finite(endMsRaw) { return Json { ok: true, items: [] } }
+    // Floor to UTC midnight
+    endDayIso := substring(isoFromMillis(endMsRaw), 0, 10) + "T00:00:00.000Z"
+    endMs := isoMillis(endDayIso)
+    lookbackDays := request.num("lookbackDays")
+    startIso := isoFromMillis(endMs - lookbackDays * DAY_MS)
+    endIso := endDayIso
+    rules := request.get("rules")
+    var findings: Json[] = []
+
+    for resource in request.rows("resources") {
+        rtId := resource.text("resourceTypeId")
+        var ruleId = ""
+        if rtId == "azure-load-balancer" { ruleId = "load-balancer" }
+        else if rtId == "azure-nat-gateway" { ruleId = "nat-gateway" }
+        else if rtId == "azure-app-gateway" { ruleId = "app-gateway" }
+        if ruleId == "" { continue }
+        rule := rules.get(ruleId)
+        if rule.kind() != "object" { continue }
+        thresholds := rule.get("thresholds")
+        f := resource.get("fields")
+        var verdict = jsonValue(null)
+
+        if ruleId == "load-balancer" {
+            if toLower(f.text("sku")) != "standard" || f.num("ruleCount") <= 0 { continue }
+            armId := idleArmResourceId(subscriptionId, "Microsoft.Network/loadBalancers", resource)
+            if armId == "" { continue }
+            availRes := readDailyMetric(armGetFn, armId, "VipAvailability", "Average", startIso, endIso)
+            if !availRes.flag("ok") { return availRes }
+            bytesRes := readDailyMetric(armGetFn, armId, "ByteCount", "Total", startIso, endIso)
+            if !bytesRes.flag("ok") { return bytesRes }
+            avail := availRes.rows("values")
+            if avail.length < requiredCoverage(lookbackDays) { continue }
+            total := sumNums(bytesRes.rows("values"))
+            maxBytes := thresholds.get("maxBytes").kind() == "number" ? thresholds.num("maxBytes") : MB
+            if total > maxBytes { continue }
+            avgAvail := readJson(fixed(sumNums(avail) / avail.length, 1)).asNum()
+            verdict = Json {
+                reason: "Moved " + fmtIdleBytes(total) + " over " + lookbackDays + " days across " + f.num("ruleCount") + " rule(s)",
+                evidence: [
+                    mkEvidence("ByteCount", "Bytes transmitted", "sum", jsonValue(total), "bytes", true, maxBytes),
+                    mkEvidence("VipAvailability", "Data path availability", "average", jsonValue(avgAvail), "percent", false, 0)
+                ]
+            }
+        } else if ruleId == "nat-gateway" {
+            subCount := f.get("subnetCount").kind() == "number" ? f.num("subnetCount") : 1
+            if subCount == 0 {
+                verdict = Json {
+                    reason: "Attached to no subnet, so nothing can route through it",
+                    evidence: [
+                        mkEvidence("subnets", "Subnets attached", "count", jsonValue(0), "count", true, 0)
+                    ]
+                }
+            } else {
+                armId := idleArmResourceId(subscriptionId, "Microsoft.Network/natGateways", resource)
+                if armId == "" { continue }
+                availRes := readDailyMetric(armGetFn, armId, "DatapathAvailability", "Average", startIso, endIso)
+                if !availRes.flag("ok") { return availRes }
+                bytesRes := readDailyMetric(armGetFn, armId, "ByteCount", "Total", startIso, endIso)
+                if !bytesRes.flag("ok") { return bytesRes }
+                connRes := readDailyMetric(armGetFn, armId, "TotalConnectionCount", "Total", startIso, endIso)
+                if !connRes.flag("ok") { return connRes }
+                if availRes.rows("values").length < requiredCoverage(lookbackDays) { continue }
+                total := sumNums(bytesRes.rows("values"))
+                maxBytes := thresholds.get("maxBytes").kind() == "number" ? thresholds.num("maxBytes") : MB
+                if total > maxBytes { continue }
+                verdict = Json {
+                    reason: "Moved " + fmtIdleBytes(total) + " over " + lookbackDays + " days",
+                    evidence: [
+                        mkEvidence("ByteCount", "Bytes transmitted", "sum", jsonValue(total), "bytes", true, maxBytes),
+                        mkEvidence("TotalConnectionCount", "Connections", "sum", jsonValue(sumNums(connRes.rows("values"))), "count", false, 0)
+                    ]
+                }
+            }
+        } else if ruleId == "app-gateway" {
+            opState := f.text("operationalState") != "" ? f.text("operationalState") : "Running"
+            if opState != "Running" { continue }
+            armId := idleArmResourceId(subscriptionId, "Microsoft.Network/applicationGateways", resource)
+            if armId == "" { continue }
+            capRes := readDailyMetric(armGetFn, armId, "CapacityUnits", "Average", startIso, endIso)
+            if !capRes.flag("ok") { return capRes }
+            reqRes := readDailyMetric(armGetFn, armId, "TotalRequests", "Total", startIso, endIso)
+            if !reqRes.flag("ok") { return reqRes }
+            hRes := readDailyMetric(armGetFn, armId, "HealthyHostCount", "Average", startIso, endIso)
+            if !hRes.flag("ok") { return hRes }
+            if capRes.rows("values").length < requiredCoverage(lookbackDays) { continue }
+            total := sumNums(reqRes.rows("values"))
+            hVals := hRes.rows("values")
+            healthyPeak := hVals.length > 0 ? jsonValue(maxNums(hVals)) : jsonValue(null)
+            noHealthy := hVals.length >= requiredCoverage(lookbackDays) && healthyPeak.kind() == "number" && healthyPeak.asNum() == 0
+            maxReqs := thresholds.get("maxRequests").kind() == "number" ? thresholds.num("maxRequests") : 100
+            if total > maxReqs && !noHealthy { continue }
+            reason := noHealthy ?
+                "No healthy backend in " + lookbackDays + " days (" + round(total) + " requests)" :
+                "" + round(total) + " requests over " + lookbackDays + " days"
+            verdict = Json {
+                reason,
+                evidence: [
+                    mkEvidence("TotalRequests", "Requests", "sum", jsonValue(total), "count", true, maxReqs),
+                    mkEvidence("HealthyHostCount", "Peak healthy backends", "max", healthyPeak, "count", false, 0)
+                ]
+            }
+        }
+
+        if !verdict.present() { continue }
+        subj := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+        findings.push(Json {
+            ruleId,
+            subjectKey: subj,
+            resourceId: resource.text("id"),
+            resourceTypeId: rtId,
+            displayName: resource.text("displayName"),
+            reason: verdict.text("reason"),
+            evidence: verdict.get("evidence"),
+            estimate: idleEstimateFor(ruleId, resource, http)
+        })
+    }
+    return Json { ok: true, items: findings }
+}

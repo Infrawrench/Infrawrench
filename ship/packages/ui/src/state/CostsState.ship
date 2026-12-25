@@ -1,0 +1,21 @@
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+
+import { FindingState } from "./FindingState"
+
+export struct CostsState {
+    readonly findings: FindingState = FindingState {}
+    reportChange: Json = Json {}
+    requestBudget: bool = false
+    loading: bool = false
+    groupBy: string = "provider"
+    section: string = "Overview"
+    loaded: string = ""
+    revision: number = 0
+    budgetSavedFilters: string[] = []
+    budgetSession: string = ""
+    budgetRecord: string = ""
+    budgetCapabilities: string[] = []
+    parentBudgets: string[] = []
+    budgets: DashboardCardItem[] = []
+    budgetError: string = ""
+}

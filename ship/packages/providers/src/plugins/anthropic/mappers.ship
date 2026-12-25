@@ -1,0 +1,580 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, endsWith, replace
+} from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { numberText } from "std/intl"
+import { includes } from "std/collections"
+
+export func assignableRoles() Json[] {
+    return [
+        Json { id: "user", label: "User (Workbench only)" },
+        Json { id: "claude_code_user", label: "Claude Code User (Workbench + Claude Code)" },
+        Json { id: "developer", label: "Developer (Workbench + manage API keys)" },
+        Json { id: "billing", label: "Billing (Workbench + manage billing)" },
+        Json { id: "managed", label: "Managed (Claude Enterprise only)" }
+    ]
+}
+
+export func workspaceRoles() Json[] {
+    return [
+        Json { id: "workspace_user", label: "Workspace User", description: "Workbench only" },
+        Json {
+            id: "workspace_restricted_developer",
+            label: "Restricted Developer",
+            description: "Use the API with existing keys; cannot manage keys"
+        },
+        Json { id: "workspace_developer", label: "Developer", description: "Use the API and manage keys" },
+        Json { id: "workspace_admin", label: "Workspace Admin", description: "Full control of the workspace" }
+    ]
+}
+
+export func inferenceGeos() string[] {
+    return ["global", "us"]
+}
+
+export func allowedGeoOptions() Json[] {
+    return [
+        Json { id: "unrestricted", label: "Unrestricted (every geo, including future ones)" },
+        Json { id: "global, us", label: "global and us" },
+        Json { id: "global", label: "global only" },
+        Json { id: "us", label: "us only" }
+    ]
+}
+
+export func workspaceRoleLabel(role: string) string {
+    if role == "workspace_billing" { return "Workspace Billing" }
+    for r in workspaceRoles() {
+        if r.text("id") == role { return r.text("label") }
+    }
+    return role
+}
+
+export func rateLimitGroupLabel(groupType: string) string {
+    if groupType == "batch" { return "Message Batches API" }
+    if groupType == "files" { return "Files API" }
+    if groupType == "skills" { return "Skills API" }
+    if groupType == "token_count" { return "Token Counting API" }
+    if groupType == "web_search" { return "Web search tool" }
+    return ""
+}
+
+export func limiterLabel(limType: string) string {
+    var out = limType
+    if endsWith(out, "_per_minute") {
+        out = substring(out, 0, len(out) - 11) + " / min"
+    } else if endsWith(out, "_per_day") {
+        out = substring(out, 0, len(out) - 8) + " / day"
+    }
+    return replace(out, "_", " ")
+}
+
+export func toNum(val: Json) number {
+    if val.kind() == "number" && finite(val.asNum()) { return val.asNum() }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        if finite(n) { return n }
+    }
+    return 0
+}
+
+func capSupported(cap: Json) bool {
+    return cap.kind() == "object" && cap.flag("supported")
+}
+
+// "a=b, c=d" -> Json { ok: true, tags: { a: "b", c: "d" } }
+export func parseTags(raw: string) Json {
+    var tags = Json {}
+    for pair in split(raw, ",") {
+        trimmedPair := trim(pair)
+        if trimmedPair == "" { continue }
+        eq := indexOf(trimmedPair, "=")
+        if eq <= 0 {
+            return Json {
+                ok: false,
+                tags: Json {},
+                error: "Anthropic plugin: tag \"" + trimmedPair + "\" must look like key=value"
+            }
+        }
+        k := trim(substring(trimmedPair, 0, eq))
+        v := trim(substring(trimmedPair, eq + 1, len(trimmedPair)))
+        tags = tags.set(k, jsonValue(v))
+    }
+    return Json { ok: true, tags }
+}
+
+// Form value for `allowed_inference_geos` -> "unrestricted" or string[]
+export func parseAllowedGeos(raw: string) Json {
+    value := trim(raw)
+    if value == "" || value == "unrestricted" {
+        return jsonValue("unrestricted")
+    }
+    var out: string[] = []
+    for g in split(value, ",") {
+        t := trim(g)
+        if t != "" { out.push(t) }
+    }
+    return jsonValue(out)
+}
+
+// Build `data_residency` for workspace create/update.
+// Returns Json { ok, present, residency, error }
+export func residencyBody(fields: Json) Json {
+    hasAllowed := fields.kind() == "object" && fields.get("allowedInferenceGeos").exists()
+    defaultGeo := fields.kind() == "object" ? trim(fields.text("defaultInferenceGeo")) : ""
+    if !hasAllowed && defaultGeo == "" {
+        return Json { ok: true, present: false, residency: Json {} }
+    }
+    var residency = Json {}
+    if hasAllowed {
+        allowed := parseAllowedGeos(fields.text("allowedInferenceGeos"))
+        if defaultGeo != "" && allowed.kind() == "array" {
+            var allowedList: string[] = []
+            for item in allowed.list() { allowedList.push(item.asText()) }
+            if !includes(allowedList, defaultGeo) {
+                return Json {
+                    ok: false,
+                    present: false,
+                    residency: Json {},
+                    error: "Anthropic plugin: the default inference geo \"" + defaultGeo + "\" must be one of the allowed geos (" + join(allowedList, ", ") + ")."
+                }
+            }
+        }
+        residency = residency.set("allowed_inference_geos", allowed)
+    }
+    if defaultGeo != "" {
+        residency = residency.set("default_inference_geo", jsonValue(defaultGeo))
+    }
+    return Json { ok: true, present: true, residency }
+}
+
+// Workspace member ids are `{workspaceId}/{userId}`.
+// Returns Json { ok, workspaceId, userId, error }
+export func splitMemberId(externalId: string) Json {
+    idx := indexOf(externalId, "/")
+    if idx <= 0 {
+        return Json {
+            ok: false,
+            workspaceId: "",
+            userId: "",
+            error: "Anthropic plugin: malformed workspace member id \"" + externalId + "\""
+        }
+    }
+    return Json {
+        ok: true,
+        workspaceId: substring(externalId, 0, idx),
+        userId: substring(externalId, idx + 1, len(externalId))
+    }
+}
+
+export func formatActivity(activity: Json) string {
+    if activity.kind() != "object" { return "" }
+    skip := ["id", "organization_id", "organization_uuid"]
+    var parts: string[] = []
+    createdAt := activity.text("created_at")
+    actType := activity.text("type")
+    actor := activity.get("actor")
+    ip := actor.kind() == "object" ? actor.text("ip_address") : ""
+    if createdAt != "" { parts.push(createdAt) }
+    if actType != "" { parts.push(actType) }
+    if ip != "" { parts.push("from " + ip) }
+    for key in activity.keys() {
+        if endsWith(key, "_id") && !includes(skip, key) && activity.get(key).kind() == "string" {
+            parts.push(key + "=" + activity.text(key))
+        }
+    }
+    return join(parts, " ")
+}
+
+export func mapModel(accountId: string, model: Json) Json {
+    id := model.text("id")
+    display := model.text("display_name") != "" ? model.text("display_name") : id
+    caps := model.get("capabilities").kind() == "object" ? model.get("capabilities") : Json {}
+    effortObj := caps.get("effort").kind() == "object" ? caps.get("effort") : Json {}
+    var effortLevels: string[] = []
+    for level in ["low", "medium", "high", "max", "xhigh"] {
+        if capSupported(effortObj.get(level)) { effortLevels.push(level) }
+    }
+    thinkingObj := caps.get("thinking").kind() == "object" ? caps.get("thinking") : Json {}
+    thinkingTypesObj := thinkingObj.get("types").kind() == "object" ? thinkingObj.get("types") : Json {}
+    var thinkingTypes: string[] = []
+    for t in ["adaptive", "enabled"] {
+        if capSupported(thinkingTypesObj.get(t)) { thinkingTypes.push(t) }
+    }
+    createdAt := model.text("created_at") != "" ? model.text("created_at") : isoFromMillis(now())
+    maxIn := toNum(model.get("max_input_tokens"))
+    maxOut := toNum(model.get("max_tokens"))
+
+    return Json {
+        id: accountId + ":model:" + id,
+        pluginId: "anthropic",
+        resourceTypeId: "model",
+        accountId,
+        displayName: display,
+        externalId: id,
+        fields: Json {
+            modelId: id,
+            displayName: display,
+            releasedAt: model.text("created_at"),
+            maxInputTokens: maxIn,
+            maxTokens: maxOut,
+            vision: capSupported(caps.get("image_input")),
+            pdfInput: capSupported(caps.get("pdf_input")),
+            batch: capSupported(caps.get("batch")),
+            citations: capSupported(caps.get("citations")),
+            codeExecution: capSupported(caps.get("code_execution")),
+            structuredOutputs: capSupported(caps.get("structured_outputs")),
+            thinking: capSupported(thinkingObj),
+            contextManagement: capSupported(caps.get("context_management")),
+            thinkingTypes: join(thinkingTypes, ", "),
+            effortLevels: join(effortLevels, ", ")
+        },
+        resolvedOutputs: Json {
+            modelId: id,
+            displayName: display,
+            maxInputTokens: "" + maxIn
+        },
+        secretStates: [],
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func mapBatch(accountId: string, batch: Json) Json {
+    id := batch.text("id")
+    counts := batch.get("request_counts").kind() == "object" ? batch.get("request_counts") : Json {}
+    processing := toNum(counts.get("processing"))
+    succeeded := toNum(counts.get("succeeded"))
+    errored := toNum(counts.get("errored"))
+    canceled := toNum(counts.get("canceled"))
+    expired := toNum(counts.get("expired"))
+    total := processing + succeeded + errored + canceled + expired
+    createdAt := batch.text("created_at") != "" ? batch.text("created_at") : isoFromMillis(now())
+    endedAt := batch.text("ended_at")
+    procStatus := batch.text("processing_status")
+
+    return Json {
+        id: accountId + ":message-batch:" + id,
+        pluginId: "anthropic",
+        resourceTypeId: "message-batch",
+        accountId,
+        displayName: id,
+        externalId: id,
+        fields: Json {
+            processingStatus: procStatus != "" ? procStatus : "in_progress",
+            processing,
+            succeeded,
+            errored,
+            canceled,
+            expired,
+            totalRequests: total,
+            createdAt: batch.text("created_at"),
+            endedAt,
+            expiresAt: batch.text("expires_at"),
+            archivedAt: batch.text("archived_at"),
+            cancelInitiatedAt: batch.text("cancel_initiated_at"),
+            resultsUrl: batch.text("results_url")
+        },
+        resolvedOutputs: Json {
+            batchId: id,
+            resultsUrl: batch.text("results_url"),
+            processingStatus: procStatus
+        },
+        secretStates: [],
+        createdAt,
+        updatedAt: endedAt != "" ? endedAt : createdAt
+    }
+}
+
+export func mapFile(accountId: string, file: Json) Json {
+    id := file.text("id")
+    filename := file.text("filename")
+    createdAt := file.text("created_at") != "" ? file.text("created_at") : isoFromMillis(now())
+    return Json {
+        id: accountId + ":file:" + id,
+        pluginId: "anthropic",
+        resourceTypeId: "file",
+        accountId,
+        displayName: filename != "" ? filename : id,
+        externalId: id,
+        fields: Json {
+            filename,
+            mimeType: file.text("mime_type"),
+            sizeBytes: toNum(file.get("size_bytes")),
+            createdAt: file.text("created_at"),
+            expiresAt: file.text("expires_at"),
+            downloadable: file.flag("downloadable")
+        },
+        resolvedOutputs: Json { fileId: id, filename },
+        secretStates: [],
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func mapWorkspace(accountId: string, workspace: Json) Json {
+    id := workspace.text("id")
+    name := workspace.text("name")
+    residency := workspace.get("data_residency").kind() == "object" ? workspace.get("data_residency") : Json {}
+    allowedVal := residency.get("allowed_inference_geos")
+    var allowedStr = ""
+    if allowedVal.kind() == "array" {
+        var geos: string[] = []
+        for g in allowedVal.list() { geos.push(g.asText()) }
+        allowedStr = join(geos, ", ")
+    } else {
+        allowedStr = allowedVal.asText()
+    }
+    tagsObj := workspace.get("tags").kind() == "object" ? workspace.get("tags") : Json {}
+    var tagPairs: string[] = []
+    for k in tagsObj.keys() {
+        tagPairs.push(k + "=" + tagsObj.text(k))
+    }
+    createdAt := workspace.text("created_at") != "" ? workspace.text("created_at") : isoFromMillis(now())
+    archivedAt := workspace.text("archived_at")
+
+    return Json {
+        id: accountId + ":workspace:" + id,
+        pluginId: "anthropic",
+        resourceTypeId: "workspace",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            name,
+            displayColor: workspace.text("display_color"),
+            createdAt: workspace.text("created_at"),
+            archivedAt,
+            workspaceGeo: residency.text("workspace_geo"),
+            defaultInferenceGeo: residency.text("default_inference_geo"),
+            allowedInferenceGeos: allowedStr,
+            externalKeyId: workspace.text("external_key_id"),
+            tags: join(tagPairs, ", ")
+        },
+        resolvedOutputs: Json {
+            workspaceId: id,
+            workspaceName: name != "" ? name : id
+        },
+        secretStates: [],
+        createdAt,
+        updatedAt: archivedAt != "" ? archivedAt : createdAt
+    }
+}
+
+export func mapUser(accountId: string, user: Json) Json {
+    id := user.text("id")
+    email := user.text("email")
+    name := user.text("name")
+    display := name != "" ? name : (email != "" ? email : id)
+    createdAt := user.text("added_at") != "" ? user.text("added_at") : isoFromMillis(now())
+    return Json {
+        id: accountId + ":organization-user:" + id,
+        pluginId: "anthropic",
+        resourceTypeId: "organization-user",
+        accountId,
+        displayName: display,
+        externalId: id,
+        fields: Json {
+            email,
+            name,
+            role: user.text("role"),
+            addedAt: user.text("added_at")
+        },
+        resolvedOutputs: Json { userId: id, email },
+        secretStates: [],
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func mapInvite(accountId: string, invite: Json) Json {
+    id := invite.text("id")
+    email := invite.text("email")
+    createdAt := invite.text("invited_at") != "" ? invite.text("invited_at") : isoFromMillis(now())
+    acceptedAt := invite.text("accepted_at")
+    return Json {
+        id: accountId + ":invite:" + id,
+        pluginId: "anthropic",
+        resourceTypeId: "invite",
+        accountId,
+        displayName: email != "" ? email : id,
+        externalId: id,
+        fields: Json {
+            email,
+            role: invite.text("role"),
+            status: invite.text("status"),
+            invitedAt: invite.text("invited_at"),
+            expiresAt: invite.text("expires_at"),
+            acceptedAt
+        },
+        resolvedOutputs: Json { inviteId: id, email },
+        secretStates: [],
+        createdAt,
+        updatedAt: acceptedAt != "" ? acceptedAt : createdAt
+    }
+}
+
+export func mapApiKey(accountId: string, key: Json) Json {
+    id := key.text("id")
+    name := key.text("name")
+    status := key.text("status")
+    createdAt := key.text("created_at") != "" ? key.text("created_at") : isoFromMillis(now())
+    scopeObj := key.get("scope").kind() == "object" ? key.get("scope") : Json {}
+    scopeType := scopeObj.text("type") != "" ? scopeObj.text("type") : (key.text("workspace_id") != "" ? "workspace" : "")
+    workspaceId := scopeObj.text("workspace_id") != "" ? scopeObj.text("workspace_id") : key.text("workspace_id")
+    createdBy := key.get("created_by").kind() == "object" ? key.get("created_by") : Json {}
+    principal := key.get("principal").kind() == "object" ? key.get("principal") : Json {}
+    principalType := principal.text("type")
+    principalId := principal.text("user_id") != "" ? principal.text("user_id") : principal.text("service_account_id")
+
+    var inst = Json {
+        id: accountId + ":api-key:" + id,
+        pluginId: "anthropic",
+        resourceTypeId: "api-key",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            name,
+            status,
+            partialKeyHint: key.text("partial_key_hint"),
+            workspaceId: workspaceId != "" ? workspaceId : (scopeType == "organization" ? "" : "Default Workspace"),
+            scopeType,
+            createdAt: key.text("created_at"),
+            expiresAt: key.text("expires_at"),
+            createdById: createdBy.text("id"),
+            createdByType: createdBy.text("type"),
+            principalType,
+            principalId
+        },
+        resolvedOutputs: Json {
+            apiKeyId: id,
+            keyName: name,
+            status
+        },
+        secretStates: [],
+        createdAt,
+        updatedAt: createdAt
+    }
+    if workspaceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":workspace:" + workspaceId))
+    }
+    return inst
+}
+
+export func mapWorkspaceMember(accountId: string, member: Json, user: Json, workspace: Json) Json {
+    wsId := member.text("workspace_id")
+    userId := member.text("user_id")
+    externalId := wsId + "/" + userId
+    nowIso := isoFromMillis(now())
+    hasUser := user.kind() == "object"
+    hasWs := workspace.kind() == "object"
+    email := hasUser ? user.text("email") : ""
+    userName := hasUser ? user.text("name") : ""
+    addedAt := hasUser && user.text("added_at") != "" ? user.text("added_at") : nowIso
+    display := userName != "" ? userName : (email != "" ? email : userId)
+    return Json {
+        id: accountId + ":workspace-member:" + externalId,
+        pluginId: "anthropic",
+        resourceTypeId: "workspace-member",
+        accountId,
+        displayName: display,
+        externalId,
+        parentResourceId: accountId + ":workspace:" + wsId,
+        fields: Json {
+            email,
+            name: userName,
+            userId,
+            workspaceId: wsId,
+            workspaceName: hasWs ? workspace.text("name") : "",
+            workspaceRole: member.text("workspace_role")
+        },
+        resolvedOutputs: Json { userId, workspaceId: wsId, email },
+        secretStates: [],
+        createdAt: addedAt,
+        updatedAt: addedAt
+    }
+}
+
+export func mapRateLimit(accountId: string, entry: Json) Json {
+    groupObj := entry.get("group").kind() == "object" ? entry.get("group") : Json {}
+    groupType := groupObj.text("type") != "" ? groupObj.text("type") : entry.text("group_type")
+    groupId := groupObj.text("id")
+    externalId := entry.text("id") != "" ? entry.text("id") : (groupId != "" ? groupId : groupType)
+    fallbackLabel := rateLimitGroupLabel(groupType)
+    groupName := groupObj.text("display_name") != ""
+        ? groupObj.text("display_name")
+        : (fallbackLabel != "" ? fallbackLabel : groupType)
+
+    limits := entry.rows("limits")
+    var reqPm = 0
+    var inPm = 0
+    var outPm = 0
+    var limitStrings: string[] = []
+    for l in limits {
+        lt := l.text("type")
+        val := toNum(l.get("value"))
+        if lt == "requests_per_minute" && reqPm == 0 { reqPm = val }
+        if lt == "input_tokens_per_minute" && inPm == 0 { inPm = val }
+        if lt == "output_tokens_per_minute" && outPm == 0 { outPm = val }
+        limitStrings.push(limiterLabel(lt) + ": " + numberText(val, "en-US", "", -1, -1))
+    }
+
+    var modelsList: string[] = []
+    for m in entry.rows("models") { modelsList.push(m.asText()) }
+    nowIso := isoFromMillis(now())
+
+    return Json {
+        id: accountId + ":rate-limit:" + externalId,
+        pluginId: "anthropic",
+        resourceTypeId: "rate-limit",
+        accountId,
+        displayName: groupName,
+        externalId,
+        fields: Json {
+            groupName,
+            groupType,
+            groupId,
+            models: join(modelsList, ", "),
+            requestsPerMinute: reqPm,
+            inputTokensPerMinute: inPm,
+            outputTokensPerMinute: outPm,
+            limits: join(limitStrings, "; ")
+        },
+        resolvedOutputs: Json { groupId, groupName },
+        secretStates: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapSkill(accountId: string, skill: Json) Json {
+    id := skill.text("id")
+    display := skill.text("display_name") != "" ? skill.text("display_name") : id
+    sourceObj := skill.get("source").kind() == "object" ? skill.get("source") : Json {}
+    createdAt := skill.text("created_at") != "" ? skill.text("created_at") : isoFromMillis(now())
+    updatedAt := skill.text("updated_at")
+    return Json {
+        id: accountId + ":skill:" + id,
+        pluginId: "anthropic",
+        resourceTypeId: "skill",
+        accountId,
+        displayName: display,
+        externalId: id,
+        fields: Json {
+            displayName: display,
+            source: sourceObj.text("type"),
+            latestVersionId: skill.text("latest_version_id"),
+            createdAt: skill.text("created_at"),
+            updatedAt
+        },
+        resolvedOutputs: Json {
+            skillId: id,
+            latestVersionId: skill.text("latest_version_id")
+        },
+        secretStates: [],
+        createdAt,
+        updatedAt: updatedAt != "" ? updatedAt : createdAt
+    }
+}

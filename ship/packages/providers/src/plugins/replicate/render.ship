@@ -1,0 +1,629 @@
+import { jsonValue } from "std/json"
+import { split, join, replace, indexOf, substring, len, toUpper } from "std/str"
+import { fixed } from "std/math"
+import { numberText } from "std/intl"
+import {
+    joinSubtitle,
+    formatBytes,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { apiBase } from "./api"
+
+func metricsWindowMs() number { return 86400000 }
+
+export func formatNumber(value: number) string {
+    return numberText(value, "en-US", "", -1, -1)
+}
+
+export func titleCase(value: string) string {
+    normalized := replace(replace(replace(value, "_", " "), "-", " "), "\t", " ")
+    var out: string[] = []
+    for word in split(normalized, " ") {
+        if word == "" { continue }
+        out.push(toUpper(substring(word, 0, 1)) + substring(word, 1, len(word)))
+    }
+    return join(out, " ")
+}
+
+export func mapRunStatus(status: string) Json {
+    if status == "succeeded" { return Json { status: "healthy", label: "Succeeded" } }
+    if status == "processing" { return Json { status: "provisioning", label: "Processing" } }
+    if status == "starting" { return Json { status: "provisioning", label: "Starting" } }
+    if status == "failed" { return Json { status: "error", label: "Failed" } }
+    if status == "canceled" { return Json { status: "unknown", label: "Canceled" } }
+    if status == "aborted" { return Json { status: "degraded", label: "Aborted before start" } }
+    return Json { status: "info", label: status != "" ? titleCase(status) : "Unknown" }
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+}
+
+func renderPredictionDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    mapped := mapRunStatus(fields.text("status"))
+    outputUrl := resource.get("resolvedOutputs").text("outputUrl")
+    dataRemoved := fields.flag("dataRemoved")
+
+    var predItems: Json[] = [
+        Json { key: "Prediction ID", value: fields.text("predictionId"), copyable: true },
+        Json { key: "Status", value: mapped.text("label") }
+    ]
+    if fields.text("model") != "" {
+        predItems.push(Json { key: "Model", value: fields.text("model") })
+    }
+    if fields.text("version") != "" {
+        ver := fields.text("version")
+        isHidden := ver == "hidden"
+        predItems.push(Json {
+            key: "Version",
+            value: isHidden ? "hidden (official model)" : ver,
+            copyable: !isHidden
+        })
+    }
+    if fields.text("source") != "" {
+        predItems.push(Json { key: "Created Via", value: titleCase(fields.text("source")) })
+    }
+    if fields.text("deployment") != "" {
+        predItems.push(Json { key: "Deployment", value: fields.text("deployment") })
+    }
+    if fields.text("deadline") != "" {
+        predItems.push(Json { key: "Deadline", value: fields.text("deadline") })
+    }
+
+    var timingItems: Json[] = [
+        Json { key: "Created", value: fields.text("createdAt") }
+    ]
+    if fields.text("startedAt") != "" {
+        timingItems.push(Json { key: "Started", value: fields.text("startedAt") })
+    }
+    if fields.text("completedAt") != "" {
+        timingItems.push(Json { key: "Completed", value: fields.text("completedAt") })
+    }
+    if fields.get("predictTime").kind() == "number" {
+        timingItems.push(Json { key: "Predict Time", value: fixed(fields.num("predictTime"), 2) + "s" })
+    }
+    if fields.get("totalTime").kind() == "number" {
+        timingItems.push(Json { key: "Total Time", value: fixed(fields.num("totalTime"), 2) + "s" })
+    }
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Prediction", children: [Json { kind: "key-value-list", items: predItems }] },
+        Json { kind: "section", title: "Timing", children: [Json { kind: "key-value-list", items: timingItems }] }
+    ]
+
+    if fields.text("metrics") != "" {
+        var metricItems: Json[] = []
+        for pair in split(fields.text("metrics"), " · ") {
+            eq := indexOf(pair, "=")
+            if eq >= 0 {
+                metricItems.push(Json {
+                    key: substring(pair, 0, eq),
+                    value: substring(pair, eq + 1, len(pair))
+                })
+            }
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Metrics",
+            children: [Json { kind: "key-value-list", items: metricItems }]
+        })
+    }
+
+    if fields.text("error") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Error",
+            children: [Json { kind: "text", content: fields.text("error"), variant: "mono" }]
+        })
+    }
+
+    var outputChildren: Json[] = []
+    if outputUrl != "" {
+        outputChildren.push(Json { kind: "link", label: "Open output file", url: outputUrl })
+    }
+    outputChildren.push(Json {
+        kind: "text",
+        content: dataRemoved
+            ? "Input, output and logs have already been removed. Replicate deletes them one hour after an API-created prediction completes; the record itself stays."
+            : "Output files delivered on replicate.delivery expire one hour after an API-created prediction completes. Predictions made from the Replicate website keep their files indefinitely. Download anything you need to keep.",
+        variant: "muted"
+    })
+    sections.push(Json { kind: "section", title: "Output", children: outputChildren })
+
+    var headerActions: Json[] = []
+    if mapped.text("status") == "provisioning" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Cancel",
+            variant: "danger",
+            action: Json {
+                type: "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel this prediction? You are still billed for time already spent.",
+                successMessage: "Cancellation requested."
+            }
+        })
+    }
+    if fields.text("webUrl") != "" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Open on Replicate",
+            action: Json { type: "open-url", url: fields.text("webUrl") }
+        })
+    }
+    headerActions.push(refreshAction())
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Prediction", fields.text("model")]),
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections,
+        logs: Json { defaultTailLines: 500 },
+        headerActions
+    }
+}
+
+func renderTrainingDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    mapped := mapRunStatus(fields.text("status"))
+    trainedVersion := resource.get("resolvedOutputs").text("destinationVersion")
+
+    var trainItems: Json[] = [
+        Json { key: "Training ID", value: fields.text("trainingId"), copyable: true },
+        Json { key: "Status", value: mapped.text("label") }
+    ]
+    if fields.text("model") != "" {
+        trainItems.push(Json { key: "Trainer Model", value: fields.text("model") })
+    }
+    if fields.text("version") != "" {
+        trainItems.push(Json { key: "Trainer Version", value: fields.text("version"), copyable: true })
+    }
+    if fields.text("destination") != "" {
+        trainItems.push(Json { key: "Destination Model", value: fields.text("destination") })
+    }
+    if trainedVersion != "" {
+        trainItems.push(Json { key: "Trained Version", value: trainedVersion, copyable: true })
+    }
+
+    var timingItems: Json[] = [
+        Json { key: "Created", value: fields.text("createdAt") }
+    ]
+    if fields.text("startedAt") != "" {
+        timingItems.push(Json { key: "Started", value: fields.text("startedAt") })
+    }
+    if fields.text("completedAt") != "" {
+        timingItems.push(Json { key: "Completed", value: fields.text("completedAt") })
+    }
+    if fields.get("predictTime").kind() == "number" {
+        timingItems.push(Json { key: "Train Time", value: fixed(fields.num("predictTime"), 2) + "s" })
+    }
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Training", children: [Json { kind: "key-value-list", items: trainItems }] },
+        Json { kind: "section", title: "Timing", children: [Json { kind: "key-value-list", items: timingItems }] }
+    ]
+    if fields.text("error") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Error",
+            children: [Json { kind: "text", content: fields.text("error"), variant: "mono" }]
+        })
+    }
+
+    var headerActions: Json[] = []
+    if mapped.text("status") == "provisioning" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Cancel",
+            variant: "danger",
+            action: Json {
+                type: "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel this training run? Progress is lost and you are billed for time already spent.",
+                successMessage: "Cancellation requested."
+            }
+        })
+    }
+    headerActions.push(refreshAction())
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Training",
+        status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") },
+        sections,
+        logs: Json { defaultTailLines: 500 },
+        headerActions
+    }
+}
+
+func renderDeploymentDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    minInst := fields.get("minInstances").kind() == "number" ? fields.num("minInstances") : 0
+    maxInst := fields.get("maxInstances").kind() == "number" ? fields.num("maxInstances") : 0
+    ref := resource.get("resolvedOutputs").text("deploymentRef") != ""
+        ? resource.get("resolvedOutputs").text("deploymentRef")
+        : resource.text("displayName")
+
+    var releaseItems: Json[] = [
+        Json { key: "Reference", value: ref, copyable: true }
+    ]
+    if fields.get("releaseNumber").kind() == "number" {
+        releaseItems.push(Json { key: "Release", value: "#" + fields.num("releaseNumber") })
+    }
+    if fields.text("model") != "" {
+        releaseItems.push(Json { key: "Model", value: fields.text("model") })
+    }
+    if fields.text("version") != "" {
+        releaseItems.push(Json { key: "Version", value: fields.text("version"), copyable: true })
+    }
+    if fields.text("hardware") != "" {
+        releaseItems.push(Json { key: "Hardware", value: fields.text("hardware") })
+    }
+    releaseItems.push(Json { key: "Min Instances", value: "" + minInst })
+    releaseItems.push(Json { key: "Max Instances", value: "" + maxInst })
+    if fields.text("createdBy") != "" {
+        releaseItems.push(Json { key: "Created By", value: fields.text("createdBy") })
+    }
+    if fields.text("createdAt") != "" {
+        releaseItems.push(Json { key: "Created", value: fields.text("createdAt") })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Deployment", fields.text("model")]),
+        status: Json {
+            kind: "status-dot",
+            status: minInst > 0 ? "healthy" : "info",
+            label: minInst > 0 ? "" + minInst + "–" + maxInst + " instances" : "Scales to zero (max " + maxInst + ")"
+        },
+        sections: [
+            Json { kind: "section", title: "Current Release", children: [Json { kind: "key-value-list", items: releaseItems }] },
+            Json {
+                kind: "section",
+                title: "Calling this deployment",
+                children: [
+                    Json { kind: "text", content: "POST " + apiBase() + "/deployments/" + ref + "/predictions", variant: "mono", copyable: true },
+                    Json {
+                        kind: "text",
+                        content: "Add `Prefer: wait` (or `Prefer: wait=N`, where N is 1–60 seconds) to block until the prediction finishes instead of polling.",
+                        variant: "muted"
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Cost",
+                children: [
+                    Json {
+                        kind: "text",
+                        content: "Replicate has no billing or usage API. Instance-seconds for this deployment are in the Replicate dashboard.",
+                        variant: "muted"
+                    },
+                    Json { kind: "link", label: "Open Replicate billing", url: "https://replicate.com/account/billing" }
+                ]
+            }
+        ],
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Open on Replicate",
+                action: Json { type: "open-url", url: "https://replicate.com/deployments/" + ref }
+            },
+            refreshAction()
+        ]
+    }
+}
+
+func renderModelDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var links: Json[] = []
+    if fields.text("modelUrl") != "" { links.push(Json { kind: "link", label: "Open on Replicate", url: fields.text("modelUrl") }) }
+    if fields.text("githubUrl") != "" { links.push(Json { kind: "link", label: "Source code", url: fields.text("githubUrl") }) }
+    if fields.text("paperUrl") != "" { links.push(Json { kind: "link", label: "Paper", url: fields.text("paperUrl") }) }
+    if fields.text("licenseUrl") != "" { links.push(Json { kind: "link", label: "License", url: fields.text("licenseUrl") }) }
+
+    var items: Json[] = [
+        Json { key: "Reference", value: resource.text("displayName"), copyable: true }
+    ]
+    if fields.text("description") != "" {
+        items.push(Json { key: "Description", value: fields.text("description") })
+    }
+    if fields.text("visibility") != "" {
+        items.push(Json { key: "Visibility", value: titleCase(fields.text("visibility")) })
+    }
+    if fields.get("isOfficial").kind() == "boolean" {
+        items.push(Json { key: "Official Model", value: fields.flag("isOfficial") ? "Yes" : "No" })
+    }
+    if fields.get("runCount").kind() == "number" {
+        items.push(Json { key: "Runs", value: formatNumber(fields.num("runCount")) })
+    }
+    if fields.text("latestVersion") != "" {
+        items.push(Json { key: "Latest Version", value: fields.text("latestVersion"), copyable: true })
+    }
+    if fields.text("cogVersion") != "" {
+        items.push(Json { key: "Cog Version", value: fields.text("cogVersion") })
+    }
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Model", children: [Json { kind: "key-value-list", items }] }
+    ]
+    if links.length > 0 {
+        sections.push(Json { kind: "section", title: "Links", children: links })
+    }
+    if fields.text("visibility") == "private" {
+        sections.push(Json {
+            kind: "section",
+            title: "Deleting",
+            children: [
+                Json {
+                    kind: "text",
+                    content: "Replicate only deletes a private model once every version is gone. Delete its versions first; a version still used by a deployment, a training or someone else's prediction cannot be deleted.",
+                    variant: "muted"
+                }
+            ]
+        })
+    }
+
+    var headerActions: Json[] = []
+    if fields.text("modelUrl") != "" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Open on Replicate",
+            action: Json { type: "open-url", url: fields.text("modelUrl") }
+        })
+    }
+    headerActions.push(refreshAction())
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Model",
+        status: Json { kind: "status-dot", status: "info", label: "Available" },
+        sections,
+        describe: Json { language: "text" },
+        headerActions
+    }
+}
+
+func renderCollectionDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var models: string[] = []
+    for part in split(fields.text("models"), ", ") {
+        if part != "" { models.push(part) }
+    }
+    var items: Json[] = [
+        Json { key: "Slug", value: fields.text("slug"), copyable: true }
+    ]
+    if fields.text("description") != "" {
+        items.push(Json { key: "Description", value: fields.text("description") })
+    }
+    if fields.get("modelCount").kind() == "number" {
+        items.push(Json { key: "Models", value: "" + fields.num("modelCount") })
+    }
+    var sections: Json[] = [
+        Json { kind: "section", title: "Collection", children: [Json { kind: "key-value-list", items }] }
+    ]
+    if models.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Models",
+            children: [Json { kind: "text", content: join(models, "\n"), variant: "mono", copyable: true }]
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Model collection",
+        status: Json { kind: "status-dot", status: "info" },
+        sections,
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Open on Replicate",
+                action: Json { type: "open-url", url: "https://replicate.com/collections/" + fields.text("slug") }
+            },
+            refreshAction()
+        ]
+    }
+}
+
+func renderFileDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    size := fields.get("size").kind() == "number" ? fields.num("size") : 0
+    fileUrl := resource.get("resolvedOutputs").text("fileUrl")
+    var items: Json[] = [
+        Json { key: "File ID", value: fields.text("fileId"), copyable: true }
+    ]
+    if fields.text("name") != "" { items.push(Json { key: "Name", value: fields.text("name") }) }
+    if fields.text("contentType") != "" { items.push(Json { key: "Content Type", value: fields.text("contentType") }) }
+    items.push(Json { key: "Size", value: formatBytes(size) })
+    if fields.text("sha256") != "" { items.push(Json { key: "SHA-256", value: fields.text("sha256"), copyable: true }) }
+    if fields.text("createdAt") != "" { items.push(Json { key: "Created", value: fields.text("createdAt") }) }
+    if fields.text("expiresAt") != "" { items.push(Json { key: "Expires", value: fields.text("expiresAt") }) }
+
+    var children: Json[] = [
+        Json { kind: "key-value-list", items },
+        Json {
+            kind: "text",
+            content: "Uploaded input files expire on their own schedule, separate from the one-hour window on prediction output files. Trust the Expires timestamp above rather than a fixed rule of thumb.",
+            variant: "muted"
+        }
+    ]
+    if fileUrl != "" {
+        children.push(Json { kind: "link", label: "Download", url: fileUrl })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Uploaded file",
+        status: Json { kind: "status-dot", status: "info", label: formatBytes(size) },
+        sections: [Json { kind: "section", title: "File", children }],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderHardwareDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    name := fields.text("name") != "" ? fields.text("name") : resource.text("displayName")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Hardware SKU",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Hardware",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Name", value: name },
+                            Json { key: "SKU", value: fields.text("sku"), copyable: true }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        content: "Pass the SKU as `hardware` when creating a deployment. Per-second pricing is on the Replicate pricing page.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderModelVersionDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    model := fields.text("model")
+    versionId := fields.text("versionId")
+    isLatest := fields.flag("isLatest")
+    var items: Json[] = [
+        Json { key: "Version ID", value: versionId, copyable: true },
+        Json { key: "Model", value: model }
+    ]
+    if fields.text("cogVersion") != "" { items.push(Json { key: "Cog Version", value: fields.text("cogVersion") }) }
+    if fields.text("createdAt") != "" { items.push(Json { key: "Created", value: fields.text("createdAt") }) }
+
+    var dot = Json { kind: "status-dot", status: isLatest ? "healthy" : "info" }
+    if isLatest { dot = dot.set("label", jsonValue("Latest")) }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Model version", model]),
+        status: dot,
+        sections: [
+            Json {
+                kind: "section",
+                title: "Version",
+                children: [
+                    Json { kind: "key-value-list", items },
+                    Json {
+                        kind: "text",
+                        content: "Deleting a version also deletes every prediction made with it, output files included. Replicate processes the deletion in the background, and refuses it outright while a deployment, a training or another account's prediction uses the version.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json {
+                kind: "action",
+                label: "Open on Replicate",
+                action: Json { type: "open-url", url: "https://replicate.com/" + model + "/versions/" + versionId }
+            },
+            refreshAction()
+        ]
+    }
+}
+
+func renderGenericDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var items: Json[] = []
+    for k in fields.keys() {
+        items.push(Json { key: k, value: fields.text(k) })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.text("resourceTypeId"),
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json { kind: "section", title: "Details", children: [Json { kind: "key-value-list", items }] }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderReplicateDetail(resource: Json, types: Json[]) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "prediction" { return renderPredictionDetail(resource) }
+    if typeId == "training" { return renderTrainingDetail(resource) }
+    if typeId == "deployment" {
+        return withDetailMetricsCapability(renderDeploymentDetail(resource), types, "deployment", metricsWindowMs())
+    }
+    if typeId == "model" {
+        return withDetailMetricsCapability(renderModelDetail(resource), types, "model", metricsWindowMs())
+    }
+    if typeId == "collection" { return renderCollectionDetail(resource) }
+    if typeId == "file" { return renderFileDetail(resource) }
+    if typeId == "hardware" { return renderHardwareDetail(resource) }
+    if typeId == "model-version" { return renderModelVersionDetail(resource) }
+    return renderGenericDetail(resource)
+}
+
+export func renderReplicateSidebar(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    if typeId == "prediction" || typeId == "training" {
+        mapped := mapRunStatus(fields.text("status"))
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: mapped.text("status"), label: mapped.text("label") }
+        }
+    }
+    if typeId == "deployment" {
+        minInst := fields.get("minInstances").kind() == "number" ? fields.num("minInstances") : 0
+        maxInst := fields.get("maxInstances").kind() == "number" ? fields.num("maxInstances") : 0
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json {
+                kind: "status-dot",
+                status: minInst > 0 ? "healthy" : "info",
+                label: minInst > 0 ? "" + minInst + "–" + maxInst + " warm" : "Scales to zero (max " + maxInst + ")"
+            }
+        }
+    }
+    if typeId == "model" {
+        vis := fields.text("visibility")
+        var dot = Json { kind: "status-dot", status: "info" }
+        if vis != "" { dot = dot.set("label", jsonValue(titleCase(vis))) }
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: dot
+        }
+    }
+    if typeId == "model-version" {
+        isLatest := fields.flag("isLatest")
+        var dot = Json { kind: "status-dot", status: isLatest ? "healthy" : "info" }
+        if isLatest { dot = dot.set("label", jsonValue("Latest")) }
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: dot
+        }
+    }
+    if typeId == "file" {
+        size := fields.get("size").kind() == "number" ? fields.num("size") : 0
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: "info", label: formatBytes(size) }
+        }
+    }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: "info" }
+    }
+}

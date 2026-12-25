@@ -1,0 +1,160 @@
+import { gzip } from "std/archive"
+import { Bytes, noBytes } from "std/bytes"
+import { dict } from "std/collections"
+import { sha256Bytes } from "std/crypto"
+import { jsonValue } from "std/json"
+import { fileInfo, readBytes, readDir } from "std/fs"
+import { HttpReply, HttpRequest, httpBytes, httpText } from "std/http"
+import { contains, endsWith, lastIndexOf, len, replace, startsWith, substring, toLower } from "std/str"
+import { decodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { buildSecurityHeaders, hashedAssetCacheControl } from "./security_headers"
+
+// The web app's own files, beside the API that serves it. They are read once,
+// when the server starts: a new build comes with a new server.
+
+const MOST_BYTES = 134217728
+
+struct Held {
+    kind: string
+    data: Bytes
+    // The same, compressed. Not `present` when that is no smaller.
+    packed: Bytes
+    tag: string
+}
+
+export struct WebFiles {
+    // By the path they are asked for. Nothing else can be reached.
+    held: Dict<Held>
+    production: bool
+}
+
+func hold(files: WebFiles, path: string, data: Bytes) void {
+    kind := typeOf(path)
+    packed := testPattern("^(text/|application/(json|javascript|wasm)|image/svg)", "", kind) ? gzip(data) : noBytes()
+    files.held.put(path, Held { kind, data, packed: packed.size() < data.size() ? packed : noBytes(), tag: "\"" + substring(sha256Bytes(data), 0, 32) + "\"" })
+}
+
+func gather(files: WebFiles, folder: string, at: string) void {
+    match readDir(folder) {
+        err(_) => {},
+        ok(names) => {
+            for name in names {
+                kind := fileInfo(folder + "/" + name).kind
+                if kind == "directory" { gather(files, folder + "/" + name, at + "/" + name) }
+                if kind == "file" && name != "_headers" {
+                    data := readBytes(folder + "/" + name, MOST_BYTES)
+                    if data.present() { hold(files, at + "/" + name, data) }
+                }
+            }
+        },
+    }
+}
+
+// The files under `root`; none when it is "".
+export func webFiles(root: string, production: bool) WebFiles {
+    files := WebFiles { held: dict<Held>(), production }
+    if root != "" { gather(files, root, "") }
+    return files
+}
+
+export func servesWeb(files: WebFiles) bool { return files.held.has("/index.html") }
+
+func typeOf(path: string) string {
+    dot := lastIndexOf(path, ".")
+    return match dot >= 0 ? toLower(substring(path, dot + 1, len(path))) : "" {
+        "aac" => "audio/aac",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "css" => "text/css; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "eot" => "application/vnd.ms-fontobject",
+        "gif" => "image/gif",
+        "gz" => "application/gzip",
+        "htm" => "text/html; charset=utf-8",
+        "html" => "text/html; charset=utf-8",
+        "ico" => "image/x-icon",
+        "ics" => "text/calendar; charset=utf-8",
+        "jpeg" => "image/jpeg",
+        "jpg" => "image/jpeg",
+        "js" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "jsonld" => "application/ld+json",
+        "map" => "application/json",
+        "mjs" => "text/javascript; charset=utf-8",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "otf" => "font/otf",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "svg" => "image/svg+xml; charset=utf-8",
+        "ttf" => "font/ttf",
+        "txt" => "text/plain; charset=utf-8",
+        "wasm" => "application/wasm",
+        "webm" => "video/webm",
+        "webmanifest" => "application/manifest+json",
+        "webp" => "image/webp",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "xml" => "application/xml; charset=utf-8",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+// Built under a name that changes whenever the file does.
+func lasting(path: string) bool { return path == "/assets" || startsWith(path, "/assets/") || testPattern("^/ship-worker-[0-9]+[.]js$", "", path) }
+
+export func webReply(files: WebFiles, req: HttpRequest) HttpReply {
+    asked := decodeUrlComponent(req.path())
+    var path = files.held.has(asked) ? asked : (endsWith(asked, "/") && files.held.has(asked + "index.html") ? asked + "index.html" : "")
+    var common = buildSecurityHeaders(files.production)
+    if path == "" && lasting(asked) { return httpText(404, "Not found", Json { "cache-control": "no-store" }).withHeaders(common) }
+    // Any other address is a page of the app, which finds its own way.
+    if path == "" { path = "/index.html" }
+    // The app draws its terminals in a frame of this one. No other site may.
+    if path == "/ship-terminal.html" {
+        common = common.merge(Json { "content-security-policy": replace(common.text("content-security-policy"), "frame-ancestors 'none'", "frame-ancestors 'self'"), "x-frame-options": "SAMEORIGIN" })
+    }
+    file := files.held.getOr(path, Held { kind: "", data: noBytes(), packed: noBytes(), tag: "" })
+    if file.kind == "" { return httpText(404, "404 Not Found", Json {}).withHeaders(common) }
+    headers := common.merge(Json { "content-type": file.kind, etag: file.tag, vary: "Accept-Encoding", "cache-control": lasting(path) ? hashedAssetCacheControl() : "no-cache" })
+    if contains(req.header("if-none-match"), file.tag) { return httpBytes(304, headers, noBytes()) }
+    small := file.packed.present() && contains(toLower(req.header("accept-encoding")), "gzip")
+    reply := httpBytes(200, small ? headers.set("content-encoding", jsonValue("gzip")) : headers, small ? file.packed : file.data)
+    return req.method() == "HEAD" || req.method() == "OPTIONS" ? reply.withoutBody() : reply
+}
+
+[cfg(test)]
+mod tests {
+    import { gunzip } from "std/archive"
+    import { utf8 } from "std/bytes"
+    import { makeHttpRequest } from "std/http"
+    import { assert, assertContains, assertEq } from "std/testing"
+
+    [test]
+    func files_are_served_and_everything_else_is_the_app() {
+        files := WebFiles { held: dict<Held>(), production: true }
+        ask := (path: string, headers: Json) => webReply(files, makeHttpRequest("GET", "https://app.test" + path, headers, ""))
+        assertEq(ask("/", Json {}).status(), 404)
+        page := "<p>app</p><p>app</p><p>app</p><p>app</p><p>app</p><p>app</p><p>app</p><p>app</p>"
+        hold(files, "/index.html", utf8(page))
+        hold(files, "/ship-worker-1.js", utf8("go()"))
+        assert(servesWeb(files))
+        assertEq(ask("/org/a", Json {}).bodyText(), page)
+        assertEq(ask("/%2e%2e/etc/passwd", Json {}).bodyText(), page)
+        assertEq(ask("/org/a", Json {}).header("x-frame-options"), "DENY")
+        hold(files, "/ship-terminal.html", utf8("t"))
+        terminal := ask("/ship-terminal.html", Json {})
+        assertEq(terminal.header("x-frame-options"), "SAMEORIGIN")
+        assertContains(terminal.header("content-security-policy"), "frame-ancestors 'self'; img-src")
+        packed := ask("/", Json { "accept-encoding": "br, gzip" })
+        assertEq(packed.header("content-encoding"), "gzip")
+        assertEq(gunzip(packed.bodyBytes(), 10000).text(), page)
+        assertEq(ask("/", Json { "if-none-match": packed.header("etag") }).status(), 304)
+        assertEq(ask("/ship-worker-1.js", Json {}).header("cache-control"), hashedAssetCacheControl())
+        gone := ask("/ship-worker-2.js", Json {})
+        assertEq(gone.status(), 404)
+        assertEq(gone.header("cache-control"), "no-store")
+    }
+}

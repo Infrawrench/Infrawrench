@@ -1,0 +1,89 @@
+import { readJson, jsonValue } from "std/json"
+import { len, substring, startsWith } from "std/str"
+import { isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+const STATUS_PAGE_URL = "https://status.cloud.google.com"
+
+func impactOf(incident: Json) string {
+    stImpact := incident.text("status_impact")
+    sev := incident.text("severity")
+    if stImpact == "SERVICE_OUTAGE" || sev == "high" { return "critical" }
+    if stImpact == "SERVICE_DISRUPTION" || sev == "medium" { return "major" }
+    return "minor"
+}
+
+export func parseStatusFeedResult(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() != "array" {
+        return Json { ok: false, error: "GCP status feed: expected a JSON array of incidents" }
+    }
+    var out: Json[] = []
+    for raw in parsed.list() {
+        if raw.kind() != "object" { continue }
+        id := raw.text("id")
+        if id == "" { continue }
+        if raw.get("end").present() && raw.text("end") != "" { continue }
+
+        var locations: string[] = []
+        for loc in raw.rows("currently_affected_locations") {
+            locId := loc.text("id")
+            if locId != "" { locations.push(locId) }
+        }
+        providerWide := locations.length == 0 || includes(locations, "global")
+        var regions: string[] = []
+        for locId in locations {
+            if locId != "global" { regions.push(locId) }
+        }
+
+        var services: string[] = []
+        for prod in raw.rows("affected_products") {
+            t := prod.text("title")
+            if t != "" { services.push(t) }
+        }
+
+        desc := raw.text("external_desc")
+        var title = "Google Cloud incident"
+        if desc != "" {
+            cleaned := stripStatusHtml(desc)
+            title = len(cleaned) > 300 ? substring(cleaned, 0, 300) : cleaned
+        }
+
+        uri := raw.text("uri")
+        var url = STATUS_PAGE_URL
+        if uri != "" {
+            url = STATUS_PAGE_URL + (startsWith(uri, "/") ? "" : "/") + uri
+        }
+
+        startedAt := raw.text("begin") != "" ? raw.text("begin") : isoFromMillis(0)
+        var item = Json {
+            externalId: id,
+            title,
+            state: "identified",
+            impact: impactOf(raw),
+            url,
+            startedAt,
+            regions,
+            services
+        }
+
+        update := raw.get("most_recent_update")
+        if update.kind() == "object" {
+            lastUpdateAt := update.text("modified") != "" ? update.text("modified") : update.text("when")
+            if lastUpdateAt != "" {
+                item = item.set("lastUpdateAt", jsonValue(lastUpdateAt))
+            }
+            uText := update.text("text")
+            if uText != "" {
+                cleanedU := stripStatusHtml(uText)
+                item = item.set("lastUpdateText", jsonValue(len(cleanedU) > 500 ? substring(cleanedU, 0, 500) : cleanedU))
+            }
+        }
+        if providerWide {
+            item = item.set("providerWide", jsonValue(true))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, incidents: out }
+}

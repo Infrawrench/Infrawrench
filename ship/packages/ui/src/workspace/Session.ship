@@ -1,0 +1,165 @@
+import { replacePath } from "std/router"
+import { watch } from "std/signal"
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonSubArray } from "std/json"
+import { loadDisabledProducts } from "@infrawrench/ship-ui-core/access"
+import { loadAccounts, loadLocalAccounts } from "@infrawrench/ship-ui-core/accounts"
+import { loadDashboards, loadLocalDashboards } from "@infrawrench/ship-ui-core/dashboards"
+import { accountTabTitles, findTab, loadRecentTabs, renameDashboardTabs } from "@infrawrench/ship-ui-core/navigation"
+import { loadSavedOrgId, saveSelectedOrg } from "@infrawrench/ship-ui-core/profile"
+import { awaitCloudSignIn, loadCloudOrgs } from "@infrawrench/ship-ui-core/session"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { isTerminal, withoutTerminals } from "../components/terminal/model"
+import { signOut } from "./SignOut"
+import { Workspace } from "../state/Workspace"
+
+export func watchSession(app: Workspace) {
+    watch(() => {
+        if app.session.login.expired && !app.session.signingOut {
+            signOut(app,"Sign-in expired, please sign in again")
+        }
+    })
+    watch(() => {
+        // A single login can be requested from the sidebar, home, a tool or the
+        // organization menu. Restore the web cookie only after /me confirms it.
+        if (app.session.signInRequested || app.session.restoreBrowser) && !app.session.signingIn && !app.session.signingOut {
+            interactive := app.session.signInRequested
+            app.session.signingIn = true
+            app.session.signInRequested = false
+            app.session.restoreBrowser = false
+            loginRevision := app.session.authRevision
+            if interactive { app.nav.toast = "Signing in in browser…" }
+            spawn (() => {
+                loginToken := awaitCloudSignIn(app.session.login,app.desktop,interactive,app.session.entry == "/home" ? "" : app.session.entry)
+                if app.session.authRevision == loginRevision {
+                    if loginToken != "" {
+                        orgs := loadCloudOrgs(loginToken)
+                        if app.session.authRevision == loginRevision {
+                            app.session.token = loginToken
+                            app.session.organizations = orgs
+                            if orgs.length > 0 {
+                                // A link names its organization; otherwise use the last one.
+                                linked := app.session.entryOrg
+                                remembered := linked != "" ? linked : loadSavedOrgId()
+                                app.session.entryOrg = ""
+                                var selected = orgs[0]
+                                for org in orgs {
+                                    if remembered == org.id { selected = org }
+                                }
+                                if linked != "" && selected.id != linked { app.nav.toast = "You don't have access to the organization in that link." }
+                                app.session.orgId = selected.id
+                                app.session.orgName = selected.displayName
+                                saveSelectedOrg(selected.id, selected.displayName)
+                            }
+                            if app.nav.toast == "Signing in in browser…" { app.nav.toast = "" }
+                        }
+                    } else if interactive { app.nav.toast = "Sign-in did not complete." }
+                }
+                app.session.signingIn = false
+            })()
+        }
+    })
+    watch(() => {
+        // Don't publish the previous organization's data when a request outlives
+        // navigation. The revision also distinguishes A → B → A while loading.
+        if app.session.loadedOrg != app.session.orgId || app.session.loadedToken != app.session.token {
+            if app.session.revision > 0 || app.session.loadedOrg != "" || app.session.orgId != app.initialOrg {
+                app.tools.agentLaunch = ""
+                app.nav.tabs = withoutTerminals(app.nav.tabs)
+                if isTerminal(app.nav.route) {
+                    fallback := findTab(app.nav.tabs,app.nav.activeTab)
+                    app.nav.activeTab = fallback.id
+                    app.nav.route = replacePath(fallback.path)
+                }
+            }
+            app.session.loadedOrg = app.session.orgId
+            app.session.loadedToken = app.session.token
+            app.session.revision = app.session.revision + 1
+            app.widgets.editModalKind = ""
+            app.costs.budgetSession = ""
+            app.widgets.annotationSession = ""
+            app.nav.recentScope = app.session.orgId == "" ? "local" : ""
+            app.nav.recentTabs = loadRecentTabs(app.nav.recentScope)
+            app.nav.lastRecent = ""
+            orgRev := app.session.revision
+            initOrg := app.session.orgId
+            initToken := app.session.token
+            app.session.policyRevision = app.session.policyRevision + 1
+            appRev := app.session.policyRevision
+            app.settings.forgeRevision = app.settings.forgeRevision + 1
+            forgeLookup := app.settings.forgeRevision
+            app.settings.forgeUrl = ""
+            app.settings.forgeVisible = initOrg != "" && initToken != ""
+            if app.settings.forgeVisible {
+                spawn (() => {
+                    overview := loadSettingsRawJson(initOrg,initToken,"/git")
+                    if app.settings.forgeRevision != forgeLookup || app.session.revision != orgRev { return }
+                    app.settings.forgeVisible = jsonField(overview,"forgeUrl") != ""
+                    app.settings.forgeUrl = jsonField(jsonField(overview,"namespace"),"url")
+                })()
+            }
+            app.session.disabledProducts = []
+            app.session.grants = []
+            app.session.savingApps = false
+            app.nav.homeQuery = ""
+            app.dashboard.rows = []
+            app.account.rows = []
+            app.account.listRequest = app.account.listRequest + 1
+            initialAccountRequest := app.account.listRequest
+            app.dashboard.defaultId = ""
+            app.stars.items = []
+            app.stars.ready = false
+            app.stars.saving = false
+            app.stars.request = ""
+            app.palette.open = false
+            app.tools.create = ""
+            app.costs.requestBudget = false
+            app.dashboard.defaultSaving = false
+            app.dashboard.download = ""
+            app.dashboard.newDashName = ""
+            app.dashboard.addingDashboard = false
+            app.dashboard.removeDashboard = ""
+            app.dashboard.deletingDashboard = ""
+            app.dashboard.creatingDashboard = false
+            spawn (() => {
+                if initToken != "" && app.session.organizations.length == 0 {
+                    orgs := loadCloudOrgs(initToken)
+                    if app.session.token == initToken { app.session.organizations = orgs }
+                }
+                if initOrg != "" && initToken != "" {
+                    initialPolicy := loadDisabledProducts(initOrg, initToken)
+                    if app.session.revision == orgRev && app.session.policyRevision == appRev { app.session.disabledProducts = initialPolicy }
+                    membership := loadSettingsRawJson(initOrg,initToken,"/team/me")
+                    if app.session.revision == orgRev {
+                        app.session.grants = jsonSubArray(membership,"permissions")
+                        viewer := jsonField(membership,"userId")
+                        app.nav.recentScope = viewer == "" ? "" : encodeUrlComponent(viewer) + "/" + encodeUrlComponent(initOrg)
+                        app.nav.recentTabs = loadRecentTabs(app.nav.recentScope)
+                        app.nav.lastRecent = ""
+                    }
+                }
+                initialDashboards := initOrg == "" ? loadLocalDashboards() : loadDashboards(initOrg, initToken)
+                if app.session.revision == orgRev {
+                    app.dashboard.rows = initialDashboards
+                    for dash in initialDashboards {
+                        app.nav.tabs = renameDashboardTabs(app.nav.tabs,dash.id,dash.name)
+                    }
+                }
+                initialAccounts := initOrg == "" ? loadLocalAccounts() : loadAccounts(initOrg, initToken)
+                if app.session.revision == orgRev && app.account.listRequest == initialAccountRequest {
+                    app.account.rows = initialAccounts
+                    app.nav.tabs = accountTabTitles(app.nav.tabs,initialAccounts)
+                }
+                if initOrg != "" && initToken != "" && app.session.revision == orgRev {
+                    resolved := loadSettingsRawJson(initOrg,initToken,"/dashboards/default")
+                    if app.session.revision == orgRev && jsonField(resolved,"dashboardId") != "" { app.dashboard.defaultId = resolved }
+                    saved := loadSettingsRawJson(initOrg,initToken,"/starred")
+                    if app.session.revision == orgRev && jsonField(saved,"items") != "" {
+                        app.stars.items = jsonSubArray(saved,"items")
+                        app.stars.ready = true
+                    }
+                }
+            })()
+        }
+    })
+}

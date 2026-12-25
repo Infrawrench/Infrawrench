@@ -1,0 +1,242 @@
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonSubArray, jsonQuote, jsonSet, jsonRemove } from "std/json"
+import { trim } from "std/str"
+import { min, max, round, parseNumber } from "std/math"
+import { loadSettingsRawJson, settingsApiPost } from "@infrawrench/ship-ui-core/settings-api"
+import { graphEditor } from "./graph/editor"
+import { saveGraph } from "./graph/save"
+import { saveWidget } from "./WidgetApi"
+import { ChartRows, ChartSelect, ChartToggle } from "./CostGraphFields"
+import { CostScopeEditor } from "./CostScopeEditor"
+
+func list(org: string, token: string, path: string, key: string) string {
+    raw := loadSettingsRawJson(org,token,path)
+    if raw == "" || jsonField(raw,"error") != "" { return "[]" }
+    if key == "" { return raw }
+    value := jsonField(raw,key)
+    return value == "" || value == "null" ? "[]" : value
+}
+
+func references(org: string, token: string) string {
+    var data = jsonSet("{}","accounts",list(org,token,"/costs/status","accounts"))
+    data = jsonSet(data,"metrics",list(org,token,"/business-metrics","metrics"))
+    data = jsonSet(data,"saved",list(org,token,"/saved-cost-filters",""))
+    return jsonSet(data,"scenarios",list(org,token,"/cost-scenarios","models"))
+}
+
+func selectData(org: string, token: string, refs: string, config: string) string {
+    var data = refs
+    x := jsonField(config,"xAxis")
+    group := jsonField(config,"groupBy")
+    if (x == "tag" || group == "tag") && jsonField(refs,"tags") == "" {
+        data = jsonSet(data,"tags",list(org,token,"/costs/dimensions?dimension=tag-keys","values"))
+    }
+    if (x == "virtual_tag" || group == "virtual_tag") && jsonField(refs,"virtualTags") == "" {
+        data = jsonSet(data,"virtualTags",list(org,token,"/costs/dimensions?dimension=virtual-tag-keys","values"))
+    }
+    if jsonField(config,"measure") == "usage" && jsonField(refs,"usageUnits") == "" {
+        data = jsonSet(data,"usageUnits",list(org,token,"/costs/dimensions?dimension=usage-units","values"))
+    }
+    if jsonField(config,"unitCostMode") == "usage_unit_cost" && jsonField(refs,"units") == "" {
+        data = jsonSet(data,"units",list(org,token,"/business-metrics/usage-units","units"))
+    }
+    metric := jsonField(config,"unitCostMetricId")
+    if jsonField(refs,"labelsFor") != metric {
+        data = jsonSet(data,"labelsFor",jsonQuote(metric))
+        data = jsonSet(data,"labels",metric == "" ? "[]" : list(org,token,"/business-metrics/" + encodeUrlComponent(metric) + "/labels","labels"))
+    }
+    return data
+}
+
+func optionChange(key: string, value: string) string {
+    return "{\"key\":" + jsonQuote(key) + ",\"value\":" + jsonQuote(value) + "}"
+}
+
+func graphConfig(config: string, top: string, first: string, last: string, rows: string, savedId: string) string {
+    var next = jsonSet(config,"filters",rows == "" ? "[]" : rows)
+    next = savedId == "" ? jsonRemove(next,"savedFilterId") : jsonSet(next,"savedFilterId",jsonQuote(savedId))
+    if jsonField(jsonField(config,"dateRange"),"kind") == "absolute" {
+        next = jsonSet(next,"dateRange","{\"kind\":\"absolute\",\"from\":" + jsonQuote(first) + ",\"to\":" + jsonQuote(last) + "}")
+    }
+    n := parseNumber(top)
+    return jsonSet(next,"topN","" + (n == 0 ? 5 : round(max(1,min(n,15)))))
+}
+
+export func CostGraphConfigModal(org: string, token: string, instance: string, dashboard: string, widget: string, initialTitle: string, initial: string,
+    close: () => void, saved: () => void) {
+    return (
+        <CostGraphForm org={org} token={token} instance={instance} initialTitle={initialTitle} initial={initial}
+            close={close} changeBusy={(value: bool) => {}}
+            commit={(original: string, name: string, config: string) => jsonSet("{}","error",jsonQuote(saveWidget(org,token,dashboard,widget,"cost_graph",name,config)))}
+            saved={(result: string) => { saved() }} />
+    )
+}
+
+export func CostGraphForm(org: string, token: string, instance: string, initialTitle: string, initial: string,
+    close: () => void, changeBusy: (value: bool) => void, commit: (original: string, title: string, config: string) => string, saved: (result: string) => void) {
+    var loaded = ""
+    var title = ""
+    var data = ""
+    var view = ""
+    var pending = ""
+    var issue = ""
+    var busy = false
+    var saving = false
+    var top = ""
+    var first = ""
+    var last = ""
+    var rows = "[]"
+    var selectedId = ""
+    var blocked = false
+    if loaded != instance {
+        loaded = instance
+        view = ""
+        title = initialTitle
+        data = ""
+        pending = ""
+        issue = ""
+        saving = false
+        blocked = false
+        busy = true
+        spawn (() => {
+            refs := selectData(org,token,references(org,token),initial)
+            result := graphEditor(initial,refs,"")
+            if instance != loaded { return }
+            data = refs
+            view = result
+            config := jsonField(result,"config")
+            top = jsonField(config,"topN")
+            rows = jsonField(config,"filters")
+            selectedId = jsonField(config,"savedFilterId")
+            first = jsonField(jsonField(config,"dateRange"),"from")
+            last = jsonField(jsonField(config,"dateRange"),"to")
+            issue = jsonField(result,"error")
+            busy = false
+        })()
+    }
+    config := jsonField(view,"config")
+    if pending != "" && !busy && !saving {
+        change := pending
+        pending = ""
+        busy = true
+        before := data
+        spawn (() => {
+            var result = graphEditor(config,before,change)
+            nextConfig := jsonField(result,"config")
+            nextData := selectData(org,token,before,nextConfig)
+            if before != nextData { result = graphEditor(nextConfig,nextData,"") }
+            if instance != loaded { return }
+            issue = jsonField(result,"error")
+            if issue == "" {
+                data = nextData
+                view = result
+                if jsonField(change,"key") == "dateRange" {
+                    first = jsonField(jsonField(nextConfig,"dateRange"),"from")
+                    last = jsonField(jsonField(nextConfig,"dateRange"),"to")
+                }
+            }
+            busy = false
+        })()
+    }
+    disabled := busy || saving
+    calc := jsonSubArray(view,"calculations")
+    vals := jsonSubArray(view,"labelValues")
+    showDates := jsonField(jsonField(config,"dateRange"),"kind") == "absolute"
+    field := "w-full rounded-lg border border-border bg-surface-overlay px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+    return (
+        <div role="dialog" ariaModal ariaLabel="Cost graph" class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { if !saving { close() } }} />
+            <div class="relative w-full max-w-lg max-h-174 overflow-y-auto bg-surface-raised shadow-card rounded-2xl border border-border">
+                <div class="flex flex-col gap-4 shrink-0 w-full p-5">
+                    <span role="heading" class="text-lg font-semibold text-on-surface">Cost graph</span>
+                    <div class="flex flex-col gap-1">
+                        <span class="text-xs font-medium text-on-surface-secondary">Title</span>
+                        <input id="chart-title" ariaLabel="Title" value={title} placeholder="e.g. Cloud spend by provider" class={field} onInput={(v) => { title = v }} />
+                    </div>
+                    {config == "" ? (<span class="text-sm text-on-surface-faint">{busy ? "Loading…" : ""}</span>) : (
+                        <div class="flex flex-col gap-4">
+                            <ChartRows rows={jsonSubArray(view,"grid")} busy={disabled} change={(key: string, value: string) => { pending = optionChange(key,value) }} />
+                            {jsonField(view,"measureHint") != "" ? (<span class="-mt-2 text-[11px] text-on-surface-faint whitespace-normal">{jsonField(view,"measureHint")}</span>) : null}
+                            {jsonField(view,"axisHint") != "" ? (<span class="-mt-2 text-[11px] text-on-surface-faint whitespace-normal">{jsonField(view,"axisHint")}</span>) : null}
+                            {jsonField(view,"axisKey") != "" ? (
+                                <ChartSelect item={jsonField(view,"axisKey")} busy={disabled} change={(key: string, value: string) => { pending = optionChange(key,value) }} />
+                            ) : null}
+                            {calc.length > 0 ? (
+                                <div class="flex flex-col gap-3 rounded-lg border border-border p-3">
+                                    <ChartRows rows={calc} busy={disabled} change={(key: string, value: string) => { pending = optionChange(key,value) }} />
+                                    {vals.length > 0 ? (
+                                        <div role="group" ariaLabel="Label values" class="flex flex-col gap-1 max-h-28 overflow-y-auto rounded border border-border p-2">
+                                            {vals.map((option) => (
+                                                <label class="flex gap-2 items-center text-xs text-on-surface">
+                                                    <input type="checkbox" id={"chart-label-" + jsonField(option,"value")} disabled={disabled} checked={jsonField(option,"checked") == "true"} ariaLabel={jsonField(option,"value")}
+                                                        onChange={(checked: bool) => { pending = optionChange("labelValue",jsonField(option,"value")) }} />
+                                                    <span>{jsonField(option,"value")}</span>
+                                                </label>
+                                            ))}
+                                        </div>
+                                    ) : null}
+                                    {jsonField(view,"calcHint") != "" ? (<span class="text-[11px] text-on-surface-faint whitespace-normal">{jsonField(view,"calcHint")}</span>) : null}
+                                </div>
+                            ) : null}
+                            {showDates ? (
+                                <div class="flex gap-3">
+                                    <div class="flex flex-col flex-1 gap-1">
+                                        <span class="text-xs font-medium text-on-surface-secondary">From</span>
+                                        <input id="chart-from" type="date" ariaLabel="From" value={first} class={field} onInput={(v) => { first = v }} />
+                                    </div>
+                                    <div class="flex flex-col flex-1 gap-1">
+                                        <span class="text-xs font-medium text-on-surface-secondary">To</span>
+                                        <input id="chart-to" type="date" ariaLabel="To" value={last} class={field} onInput={(v) => { last = v }} />
+                                    </div>
+                                </div>
+                            ) : null}
+                            {jsonField(view,"groupKey") != "" ? (
+                                <ChartSelect item={jsonField(view,"groupKey")} busy={disabled} change={(key: string, value: string) => { pending = optionChange(key,value) }} />
+                            ) : null}
+                            <CostScopeEditor instance={instance} prefix="chart" label="Filters" rows={jsonField(config,"filters")} selected={jsonField(view,"saved")} saved={jsonSubArray(data,"saved")}
+                                load={(dimension: string, tag: string) => loadSettingsRawJson(org,token,"/costs/dimensions?dimension=" + encodeUrlComponent(dimension) + (tag == "" ? "" : "&tagKey=" + encodeUrlComponent(tag)))}
+                                createFilter={(payload: string) => settingsApiPost(org,token,"/saved-cost-filters",payload)}
+                                change={(body: string, id: string, invalid: bool) => { rows = body; selectedId = id; blocked = invalid }} />
+                            <div class="flex items-center gap-5">
+                                <div class="flex items-center gap-2">
+                                    <span class="text-xs text-on-surface-secondary whitespace-normal">Top groups</span>
+                                    <input id="chart-top" type="number" ariaLabel="Top groups" min="1" max="15" value={top} class="w-16 rounded-lg bg-surface-overlay px-3 py-1.5 text-sm" onInput={(v) => { top = v }} />
+                                </div>
+                                <ChartToggle field="comparePreviousPeriod" label="Compare previous period" disabled={disabled} config={config} change={(key: string, value: string) => { pending = optionChange(key,value) }} />
+                                <ChartToggle field="showForecast" label="Forecast" disabled={disabled || jsonField(view,"disabledForecast") == "true"} config={config} change={(key: string, value: string) => { pending = optionChange(key,value) }} />
+                                <ChartToggle field="cumulative" label="Cumulative" disabled={disabled || jsonField(view,"disabledCumulative") == "true"} config={config} change={(key: string, value: string) => { pending = optionChange(key,value) }} />
+                            </div>
+                            {jsonSubArray(view,"extra").map((item) => (
+                                <ChartSelect item={item} busy={disabled} change={(key: string, value: string) => { pending = optionChange(key,value) }} />
+                            ))}
+                        </div>
+                    )}
+                    {issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{issue}</span>) : null}
+                    <div class="flex justify-end gap-2 pt-2">
+                        <button class="rounded-lg text-sm text-on-surface-secondary hover:bg-surface-sunken px-3 py-1.5" disabled={saving} onClick={close}>Cancel</button>
+                        <button class="rounded-lg text-sm bg-accent text-on-accent hover:bg-accent-hover disabled:opacity-50 px-3 py-1.5" disabled={disabled || blocked || config == "" || pending != ""}
+                            onClick={() => {
+                                if disabled || blocked || pending != "" { return }
+                                saving = true
+                                original := trim(title)
+                                changeBusy(true)
+                                issue = ""
+                                body := graphConfig(config,top,first,last,rows,selectedId)
+                                spawn (() => {
+                                    clean := saveGraph(body,original)
+                                    if loaded != instance { return }
+                                    var result = clean
+                                    if jsonField(result,"error") == "" { result = commit(original,jsonField(clean,"title"),jsonField(clean,"config")) }
+                                    if loaded != instance { return }
+                                    saving = false
+                                    changeBusy(false)
+                                    issue = jsonField(result,"error")
+                                    if issue == "" { saved(result) }
+                                })()
+                            }}>{saving ? "Saving…" : "Save"}</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}

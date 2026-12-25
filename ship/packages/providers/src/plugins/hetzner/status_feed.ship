@@ -1,0 +1,84 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { finite } from "std/math"
+import { toLower, len, substring } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatusFeedXml, stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func statusPageUrl() string {
+    return "https://status.hetzner.com"
+}
+
+func activeWindowMs() number {
+    return 7 * 24 * 60 * 60 * 1000
+}
+
+export func extractLocations(text: string) string[] {
+    var found: string[] = []
+    for m in findMatches("\\b(fsn1|nbg1|hel1)\\b", "i", text).list() {
+        parts := m.list()
+        if parts.length > 1 {
+            code := toLower(parts[1].asText())
+            if code != "" && !includes(found, code) { found.push(code) }
+        }
+    }
+    ctxPattern := "(?:\\b(?:dc|location|standort|datacenter|data\\s*center)\\b[\\s:#-]*)\\b(ash|hil|sin)\\b|\\((ash|hil|sin)\\)"
+    for m in findMatches(ctxPattern, "i", text).list() {
+        parts := m.list()
+        var code = ""
+        if parts.length > 1 && parts[1].asText() != "" {
+            code = toLower(parts[1].asText())
+        } else if parts.length > 2 && parts[2].asText() != "" {
+            code = toLower(parts[2].asText())
+        }
+        if code != "" && !includes(found, code) { found.push(code) }
+    }
+    for m in findMatches("\\b(ASH|HIL|SIN)\\b", "", text).list() {
+        parts := m.list()
+        if parts.length > 1 {
+            code := toLower(parts[1].asText())
+            if code != "" && !includes(found, code) { found.push(code) }
+        }
+    }
+    return found
+}
+
+export func parseStatusFeed(body: string) Json {
+    if !testPattern("<feed[\\s>]", "i", body) {
+        return Json { ok: false, error: "Hetzner status feed: not an Atom document", incidents: [] }
+    }
+    items := parseStatusFeedXml(body)
+    nowMs := now()
+    var out: Json[] = []
+    for item in items {
+        pubRaw := item.text("publishedAt")
+        pubMs := pubRaw != "" ? isoMillis(pubRaw) : 0
+        if pubRaw == "" || !finite(pubMs) || nowMs - pubMs > activeWindowMs() { continue }
+        descRaw := item.text("description")
+        text := item.text("title") + " " + descRaw
+        if testPattern("resolved|completed|abgeschlossen|beendet", "i", text) { continue }
+        regions := extractLocations(text)
+        url := item.text("link") != "" ? item.text("link") : statusPageUrl()
+        var inc = Json {
+            externalId: item.text("guid"),
+            title: item.text("title"),
+            state: "investigating",
+            impact: "major",
+            url,
+            startedAt: isoFromMillis(pubMs),
+            regions,
+            services: []
+        }
+        if descRaw != "" {
+            cleaned := stripStatusHtml(descRaw)
+            clipped := len(cleaned) > 500 ? substring(cleaned, 0, 500) : cleaned
+            if clipped != "" { inc = inc.set("lastUpdateText", jsonValue(clipped)) }
+        }
+        if regions.length == 0 {
+            inc = inc.set("providerWide", jsonValue(true))
+        }
+        out.push(inc)
+    }
+    return Json { ok: true, incidents: out }
+}

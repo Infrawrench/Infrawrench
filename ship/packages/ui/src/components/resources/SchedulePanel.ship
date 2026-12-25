@@ -1,0 +1,93 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { scheduleList, scheduleTarget, changeSchedule } from "./schedule"
+
+export func ScheduleButtons(row: string, busy: bool, act: (action: string) => void) {
+    normal := "rounded-lg border border-border bg-surface-raised px-2.5 py-1 text-xs text-on-surface hover:border-border-strong disabled:opacity-50"
+    return (
+        <div class="flex gap-2">
+            <button disabled={busy} class={normal} onClick={() => { act("pause") }}>{jsonField(row,"paused") == "true" ? "Resume" : "Pause"}</button>
+            <button disabled={busy} class={normal} onClick={() => { act("edit") }}>Edit</button>
+            <button disabled={busy} class="rounded-lg border border-border bg-surface-raised px-2.5 py-1 text-xs text-danger hover:border-danger/50 disabled:opacity-50" onClick={() => { act("delete") }}>Delete</button>
+        </div>
+    )
+}
+
+export func SchedulePanel(org: string, token: string, scope: string, view: string, write: bool, modal: (kind: string, data: string) => void) {
+    var current = ""
+    var load = false
+    var busy = false
+    var loaded = false
+    var row = ""
+    var issue = ""
+    if current != scope {
+        current = scope
+        load = true
+        busy = false
+        loaded = false
+        row = ""
+    }
+    if load {
+        load = false
+        issue = ""
+        busy = true
+        spawn (() => {
+            response := scheduleList(org,token,jsonField(view,"resourceId"),jsonField(view,"accountId"))
+            if current != scope { return }
+            busy = false
+            loaded = true
+            issue = jsonField(response,"error")
+            entries := jsonSubArray(response,"rows")
+            row = entries.length > 0 ? entries[0] : ""
+        })()
+    }
+    saving := jsonField(row,"saving")
+    failure := jsonField(row,"failed")
+    return (
+        <div class="flex flex-col gap-3 p-4">
+            <div class="flex flex-col gap-1">
+                <h2 class="text-sm font-semibold text-on-surface">Sleep schedule</h2>
+                <span class="text-xs text-on-surface-secondary whitespace-normal">Stop this resource outside working hours and start it again automatically. Respects change freezes.</span>
+            </div>
+            {issue != "" ? (
+                <div role="alert" class="flex gap-1 text-sm text-danger">
+                    <span class="whitespace-normal">{issue}</span>
+                    <button class="underline" onClick={() => { load = true }}>Retry</button>
+                </div>
+            ) : null}
+            {!loaded ? (<span role="status" class="text-sm text-on-surface-faint">Loading…</span>) : null}
+            {loaded && row == "" && issue == "" ? (
+                <button disabled={!write || busy} class="self-start rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50"
+                    onClick={() => { modal("sleep-schedule",scheduleTarget("",view,"edit")) }}>Add sleep schedule…</button>
+            ) : null}
+            {row != "" ? (
+                <div class="rounded-xl border border-border bg-surface-sunken px-4 py-3 text-sm text-on-surface flex flex-col">
+                    <div class="flex flex-wrap items-center gap-2">
+                        <span class="font-medium">{jsonField(row,"label")}</span>
+                        <span class="text-xs text-on-surface-faint">{jsonField(row,"timezone")}</span>
+                        {jsonField(row,"paused") == "true" ? (<span class="rounded-md border border-border px-2 py-0.5 text-xs text-on-surface-tertiary">Paused</span>) : null}
+                    </div>
+                    <div class="mt-1 mb-2 flex flex-wrap text-xs text-on-surface-secondary gap-1">
+                        {saving != "" ? (<span>{"Projected saving " + saving + "/mo ·"}</span>) : null}
+                        {failure != "" ? (<span class="text-danger whitespace-normal">{failure + " ·"}</span>) : null}
+                        {jsonField(row,"skipped") == "true" ? (<span class="text-warning">Last transition skipped (change freeze) ·</span>) : null}
+                        <span>{jsonField(row,"next")}</span>
+                    </div>
+                    <ScheduleButtons row={row} busy={busy || !write} act={(action: string) => {
+                        if busy || !write { return }
+                        target := scheduleTarget(row,view,action)
+                        if action != "pause" { modal("sleep-schedule",target); return }
+                        busy = true
+                        issue = ""
+                        spawn (() => {
+                            response := changeSchedule(org,token,target,"")
+                            if scope != current { return }
+                            busy = false
+                            issue = jsonField(response,"error")
+                            if issue == "" { load = true }
+                        })()
+                    }} />
+                </div>
+            ) : null}
+        </div>
+    )
+}

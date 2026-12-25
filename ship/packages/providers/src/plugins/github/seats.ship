@@ -1,0 +1,243 @@
+import { jsonValue } from "std/json"
+import { toLower, split, join } from "std/str"
+import { finite } from "std/math"
+import { isoMillis } from "std/time"
+import { dict, includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { dotcomGet, ghecGet, ghPaged, ownerBase, ownerSegment, statusOf } from "./api"
+
+export func copilotProduct() string {
+    return "GitHub Copilot"
+}
+
+const LIST_PRICE_NOTE = "docs.github.com/en/copilot/concepts/billing/organizations-and-enterprises, 2026-10"
+
+func listPriceFor(plan: string) Json {
+    if plan == "business" { return jsonValue(19) }
+    if plan == "enterprise" { return jsonValue(39) }
+    return jsonValue(null)
+}
+
+func seatTypeFor(plan: string) string {
+    if plan == "business" { return "Copilot Business" }
+    if plan == "enterprise" { return "Copilot Enterprise" }
+    return "Copilot"
+}
+
+export func pagedCopilotSeats(ctx: Json, httpService: HttpHostServices) Json {
+    owner := ctx.get("owner")
+    slug := ownerSegment(owner)
+    isOrg := owner.text("kind") == "org"
+    return ghPaged(
+        (query: Json) => isOrg
+            ? dotcomGet(ctx, httpService, "/orgs/" + slug + "/copilot/billing/seats", query)
+            : ghecGet(ctx, httpService, "/enterprises/" + slug + "/copilot/billing/seats", query),
+        ownerBase(owner) + "/copilot/billing/seats",
+        "seats",
+        0,
+        false,
+        "",
+        "total_seats"
+    )
+}
+
+export func fetchCopilotSeatObjects(ctx: Json, httpService: HttpHostServices) Json {
+    res := pagedCopilotSeats(ctx, httpService)
+    if !res.flag("ok") {
+        if statusOf(res) == 404 {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+    return res
+}
+
+func latestIso(values: string[]) string {
+    var best = ""
+    var bestAt = 0
+    var hasBest = false
+    for v in values {
+        if v == "" { continue }
+        at := isoMillis(v)
+        if !finite(at) { continue }
+        if !hasBest || at > bestAt {
+            best = v
+            bestAt = at
+            hasBest = true
+        }
+    }
+    return best
+}
+
+func earliestIso(values: string[]) string {
+    var best = ""
+    var bestAt = 0
+    var hasBest = false
+    for v in values {
+        if v == "" { continue }
+        at := isoMillis(v)
+        if !finite(at) { continue }
+        if !hasBest || at < bestAt {
+            best = v
+            bestAt = at
+            hasBest = true
+        }
+    }
+    return best
+}
+
+func teamOf(s: Json) string {
+    team := s.get("assigning_team")
+    if team.kind() != "object" { return "" }
+    if team.text("slug") != "" { return team.text("slug") }
+    return team.text("name")
+}
+
+export func mapCopilotSeatRecords(objects: Json[], owner: Json, billedPrices: Json) Json[] {
+    byUser := dict<Json[]>()
+    var order: string[] = []
+    for s in objects {
+        assignee := s.get("assignee")
+        if assignee.kind() != "object" { continue }
+        login := assignee.text("login")
+        if login == "" { continue }
+        idVal := assignee.get("id")
+        key := idVal.present() && idVal.kind() != "null" ? idVal.asText() : login
+        if !byUser.has(key) {
+            order.push(key)
+            byUser.put(key, [s])
+        } else {
+            arr := byUser.getOr(key, [])
+            arr.push(s)
+            byUser.put(key, arr)
+        }
+    }
+
+    var out: Json[] = []
+    for memberId in order {
+        grants := byUser.getOr(memberId, [])
+        if grants.length == 0 { continue }
+        first := grants[0]
+        firstAssignee := first.get("assignee")
+        login := firstAssignee.text("login")
+
+        var hasEnt = false
+        var hasBiz = false
+        var actValues: string[] = []
+        var authValues: string[] = []
+        var cancelValues: string[] = []
+        var createdValues: string[] = []
+        var allPending = true
+        var teams: string[] = []
+        var orgs: string[] = []
+        var email = ""
+
+        for g in grants {
+            p := toLower(g.text("plan_type"))
+            if p == "enterprise" { hasEnt = true }
+            if p == "business" { hasBiz = true }
+            actValues.push(g.text("last_activity_at"))
+            authValues.push(g.text("last_authenticated_at"))
+            cancelDate := g.text("pending_cancellation_date")
+            if cancelDate == "" { allPending = false }
+            cancelValues.push(cancelDate)
+            createdValues.push(g.text("created_at"))
+            t := teamOf(g)
+            if t != "" && !includes(teams, t) { teams.push(t) }
+            o := g.get("organization").kind() == "object" ? g.get("organization").text("login") : ""
+            if o != "" && !includes(orgs, o) { orgs.push(o) }
+            if email == "" && g.get("assignee").kind() == "object" && g.get("assignee").text("email") != "" {
+                email = toLower(g.get("assignee").text("email"))
+            }
+        }
+
+        plan := hasEnt ? "enterprise" : (hasBiz ? "business" : "unknown")
+        var price = jsonValue(null)
+        billedVal := plan != "unknown" && billedPrices.kind() == "object" ? billedPrices.get(plan) : jsonValue(null)
+        if billedVal.kind() == "number" {
+            price = Json { monthly: billedVal.asNum(), currency: "USD", source: "billing" }
+        } else {
+            lp := listPriceFor(plan)
+            if lp.kind() == "number" {
+                price = Json {
+                    monthly: lp.asNum(),
+                    currency: "USD",
+                    source: "list-price",
+                    note: LIST_PRICE_NOTE
+                }
+            }
+        }
+
+        lastActivity := latestIso(actValues)
+        lastAuth := latestIso(authValues)
+        var activity = Json {
+            basis: "last-activity",
+            lastActiveAt: null,
+            source: "Copilot last activity"
+        }
+        if lastActivity != "" {
+            var activeEditor = ""
+            for g in grants {
+                if g.text("last_activity_at") == lastActivity {
+                    activeEditor = g.text("last_activity_editor")
+                    break
+                }
+            }
+            editorPrefix := activeEditor != "" ? split(activeEditor, "/")[0] : ""
+            source := editorPrefix != "" ? "Copilot last activity (" + editorPrefix + ")" : "Copilot last activity"
+            activity = Json {
+                basis: "last-activity",
+                lastActiveAt: lastActivity,
+                source
+            }
+        } else if lastAuth != "" {
+            activity = Json {
+                basis: "last-login",
+                lastActiveAt: lastAuth,
+                source: "Copilot last authentication"
+            }
+        }
+
+        pendingRemovalOn := allPending ? latestIso(cancelValues) : ""
+        assignedAt := earliestIso(createdValues)
+
+        var removable = true
+        var removalNote = "Billed until the end of the billing cycle."
+        if teams.length > 0 {
+            removable = false
+            removalNote = "Granted through the " + join(teams, ", ") + " team; remove the user from the team, or the team from Copilot, in GitHub."
+        } else if owner.text("kind") == "enterprise" && orgs.length > 0 {
+            removable = false
+            removalNote = "Granted by the " + join(orgs, ", ") + " organization; cancel it in that organization's Copilot settings."
+        }
+
+        var context = Json {
+            ownerKind: owner.text("kind"),
+            owner: owner.text("slug")
+        }
+        grantingOrg := owner.text("kind") == "org" ? owner.text("slug") : (orgs.length == 1 ? orgs[0] : "")
+        if grantingOrg != "" { context = context.set("organization", jsonValue(grantingOrg)) }
+        if teams.length > 0 { context = context.set("team", jsonValue(join(teams, ", "))) }
+
+        firstName := firstAssignee.text("name")
+        out.push(Json {
+            memberId,
+            name: firstName != "" ? jsonValue(firstName) : jsonValue(null),
+            email: email != "" ? jsonValue(email) : jsonValue(null),
+            login,
+            product: copilotProduct(),
+            category: "ai-coding",
+            seatType: seatTypeFor(plan),
+            price,
+            activity,
+            assignedAt: assignedAt != "" ? jsonValue(assignedAt) : jsonValue(null),
+            pendingRemovalOn: pendingRemovalOn != "" ? jsonValue(pendingRemovalOn) : jsonValue(null),
+            removable,
+            removalNote,
+            downgrade: null,
+            context,
+            resource: Json { resourceTypeId: "copilot-seat", externalId: login }
+        })
+    }
+    return out
+}

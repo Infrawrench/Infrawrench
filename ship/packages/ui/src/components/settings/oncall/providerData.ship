@@ -1,0 +1,63 @@
+import { encodeUrlComponent } from "std/url"
+import { trim } from "std/str"
+import { textOr } from "../../records"
+import { pagingTime } from "./people"
+
+export func providerPath(id: string) string {
+    return "/paging-providers/" + encodeUrlComponent(id)
+}
+
+export func settingsPayload(action: string, secret: string) string {
+    if action == "enable" || action == "disable" { return Json { inboundEnabled: action == "enable" }.encode() }
+    if action == "forget" { return Json { inboundEnabled: true, webhookSecret: null }.encode() }
+    if action == "save" && trim(secret) != "" { return Json { inboundEnabled: true, webhookSecret: secret }.encode() }
+    return ""
+}
+
+export func personSummary(person: Json) string {
+    label := textOr(person.text("name"),textOr(person.text("email"),"Unknown"))
+    level := person.num("level") > 1 ? " (level " + person.text("level") + ")" : ""
+    until := person.text("until") == "" ? "" : " until " + pagingTime(person.text("until"))
+    return label + level + until + (person.text("memberUserId") == "" ? " · not an Infrawrench member, so no push" : "")
+}
+
+export func eventSummary(row: Json, accounts: Json) string {
+    id := row.text("accountId")
+    name := textOr(accounts.get(id).text("displayName"),id)
+    var state = row.text("state")
+    if row.text("pendingAction") != "" {
+        state = row.num("attempts") > 0 ? "retrying (" + row.text("attempts") + " failed attempts)" : "queued"
+    }
+    return name + " · " + state + " · " + pagingTime(row.text("updatedAt"))
+}
+
+export func providerInput() string {
+    return "rounded-md border border-border bg-surface px-2 py-1 text-sm text-on-surface-secondary"
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson } from "std/json"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func paging_settings_send_signing_secret_only_on_explicit_save() {
+        assertEq(providerPath("provider/1"), "/paging-providers/provider%2F1")
+        assert(readJson(settingsPayload("enable", "must not leak")).equivalent(Json { inboundEnabled: true }))
+        assert(readJson(settingsPayload("disable", "must not leak")).equivalent(Json { inboundEnabled: false }))
+        assert(readJson(settingsPayload("forget", "must not leak")).equivalent(Json { inboundEnabled: true, webhookSecret: null }))
+        assert(readJson(settingsPayload("save", "fixture-only")).equivalent(Json { inboundEnabled: true, webhookSecret: "fixture-only" }))
+        assertEq(settingsPayload("save", "  "), "")
+        assertEq(settingsPayload("sync", "must not leak"), "")
+
+        assertEq(
+            personSummary(Json { name: "Taylor", level: 2 }),
+            "Taylor (level 2) · not an Infrawrench member, so no push"
+        )
+        summary := eventSummary(
+            Json { accountId: "ops", pendingAction: "trigger", attempts: 2 },
+            Json { ops: Json { displayName: "Demo" } }
+        )
+        assertContains(summary, "Demo · retrying (2 failed attempts)")
+    }
+}

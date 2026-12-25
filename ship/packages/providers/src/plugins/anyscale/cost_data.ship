@@ -1,0 +1,284 @@
+import { jsonValue } from "std/json"
+import { substring, len, toLower, join } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { anyscaleGet, isPermissionStatus, listClouds, listPages } from "./api"
+
+export func creditUnit() string {
+    return "Anyscale credits"
+}
+
+func costPermissionError() string {
+    return "Anyscale only shows usage and cost to organization owners. Use an API key belonging to an organization owner, or a service account with the Owner role."
+}
+
+func toNum(v: Json) number {
+    if v.kind() == "number" { return finite(v.asNum()) ? v.asNum() : 0 }
+    if v.kind() == "string" && v.asText() != "" {
+        n := parseNumber(v.asText())
+        if finite(n) { return n }
+    }
+    return 0
+}
+
+export func clusterTypeOf(row: Json) string {
+    if row.text("workspace_id") != "" { return "Workspace" }
+    if row.text("service_id") != "" { return "Service" }
+    if row.text("job_id") != "" { return "Job" }
+    return "Cluster"
+}
+
+export func cloudDirectory(cfg: Json, httpService: HttpHostServices) Json {
+    res := listClouds(cfg, httpService, false)
+    if !res.flag("ok") {
+        if isPermissionStatus(res.num("status")) {
+            return Json { ok: true, map: Json {} }
+        }
+        return Json {
+            ok: false,
+            incompleteList: res.flag("incompleteList"),
+            map: Json {},
+            error: res.text("error")
+        }
+    }
+    var out = Json {}
+    for c in res.rows("items") {
+        id := c.text("id")
+        if id == "" { continue }
+        cName := c.text("name")
+        hosting := c.flag("is_aioa") ? "anyscale-hosted" : "customer-cloud"
+        out = out.set(id, Json {
+            name: cName != "" ? cName : id,
+            region: c.text("region"),
+            hosting
+        })
+    }
+    return Json { ok: true, map: out }
+}
+
+export func usageRowToCost(row: Json, clouds: Json) Json {
+    rawDate := row.text("date")
+    date := len(rawDate) >= 10 ? substring(rawDate, 0, 10) : rawDate
+    if date == "" { return jsonValue(null) }
+    amount := toNum(row.get("dollar_value"))
+    credits := toNum(row.get("anyscale_credits"))
+    if amount == 0 && credits == 0 { return jsonValue(null) }
+
+    kind := clusterTypeOf(row)
+    cloudId := row.text("cloud_id")
+    cloud := cloudId != "" ? clouds.get(cloudId) : jsonValue(null)
+
+    var workloadId = row.text("workspace_id")
+    if workloadId == "" { workloadId = row.text("service_id") }
+    if workloadId == "" { workloadId = row.text("job_id") }
+    if workloadId == "" { workloadId = row.text("cluster_id") }
+
+    var workloadName = row.text("workspace_name")
+    if workloadName == "" { workloadName = row.text("service_name") }
+    if workloadName == "" { workloadName = row.text("job_name") }
+
+    var tags = Json { clusterType: toLower(kind) }
+    if row.text("project_name") != "" { tags = tags.set("project", jsonValue(row.text("project_name"))) }
+    cloudName := row.text("cloud_name") != "" ? row.text("cloud_name") : (cloud.kind() == "object" ? cloud.text("name") : "")
+    if cloudName != "" { tags = tags.set("cloud", jsonValue(cloudName)) }
+    userVal := row.text("user_email") != "" ? row.text("user_email") : row.text("user_name")
+    if userVal != "" { tags = tags.set("user", jsonValue(userVal)) }
+    if workloadName != "" { tags = tags.set("workload", jsonValue(workloadName)) }
+    if row.text("job_queue_name") != "" { tags = tags.set("jobQueue", jsonValue(row.text("job_queue_name"))) }
+    if cloud.kind() == "object" && cloud.text("hosting") != "" {
+        tags = tags.set("hosting", jsonValue(cloud.text("hosting")))
+    }
+
+    var costRow = Json {
+        date,
+        service: kind,
+        tags,
+        currency: "USD",
+        amount: finite(amount) ? amount : 0
+    }
+    if cloud.kind() == "object" && cloud.text("region") != "" {
+        costRow = costRow.set("region", jsonValue(cloud.text("region")))
+    }
+    if workloadId != "" {
+        costRow = costRow.set("resourceId", jsonValue(workloadId))
+    }
+    if credits != 0 {
+        costRow = costRow.set("usageAmount", jsonValue(credits))
+        costRow = costRow.set("usageUnit", jsonValue(creditUnit()))
+    }
+    return costRow
+}
+
+export func aggregateCostRows(rows: Json[]) Json[] {
+    var byKey = Json {}
+    var order: string[] = []
+    for r in rows {
+        key := Json {
+            d: r.text("date"),
+            s: r.text("service"),
+            rg: r.text("region"),
+            rid: r.text("resourceId"),
+            t: r.get("tags")
+        }.encode()
+        prev := byKey.get(key)
+        if prev.kind() != "object" {
+            byKey = byKey.set(key, r)
+            order.push(key)
+            continue
+        }
+        var updated = prev.set("amount", jsonValue(prev.num("amount") + r.num("amount")))
+        if r.get("usageAmount").kind() == "number" {
+            prevUsage := prev.get("usageAmount").kind() == "number" ? prev.num("usageAmount") : 0
+            updated = updated.set("usageAmount", jsonValue(prevUsage + r.num("usageAmount")))
+            updated = updated.set("usageUnit", jsonValue(creditUnit()))
+        }
+        byKey = byKey.set(key, updated)
+    }
+    var out: Json[] = []
+    for k in order {
+        out.push(byKey.get(k))
+    }
+    return out
+}
+
+export func fetchAnyscaleCostData(cfg: Json, httpService: HttpHostServices, rangeObj: Json) Json {
+    fromDate := rangeObj.text("fromDate")
+    toDate := rangeObj.text("toDate")
+    uRes := listPages(
+        cfg,
+        httpService,
+        "POST",
+        "/api/v2/aggregated_instance_usage/cluster",
+        1000,
+        200,
+        false,
+        Json {},
+        Json {
+            start_date: fromDate,
+            end_date: toDate,
+            group_by_date: true,
+            asc: true
+        }
+    )
+    if !uRes.flag("ok") {
+        if isPermissionStatus(uRes.num("status")) {
+            return Json { ok: false, rows: [], error: costPermissionError() }
+        }
+        return Json { ok: false, rows: [], error: uRes.text("error") }
+    }
+    dirRes := cloudDirectory(cfg, httpService)
+    if !dirRes.flag("ok") {
+        return Json { ok: false, rows: [], error: dirRes.text("error") }
+    }
+    clouds := dirRes.get("map")
+    var rows: Json[] = []
+    for u in uRes.rows("items") {
+        row := usageRowToCost(u, clouds)
+        if row.kind() != "object" { continue }
+        d := row.text("date")
+        if (fromDate == "" || d >= fromDate) && (toDate == "" || d <= toDate) {
+            rows.push(row)
+        }
+    }
+    return Json { ok: true, rows: aggregateCostRows(rows) }
+}
+
+export func fetchUsageBreakdown(cfg: Json, httpService: HttpHostServices, group: string, fromDate: string, toDate: string) Json {
+    path := "/api/v2/aggregated_instance_usage/" + group
+    res := listPages(
+        cfg,
+        httpService,
+        "POST",
+        path,
+        1000,
+        10,
+        false,
+        Json {},
+        Json {
+            start_date: fromDate,
+            end_date: toDate,
+            group_by_date: false
+        }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, lines: [], error: res.text("error") }
+    }
+    var totals = Json {}
+    var keys: string[] = []
+    for r in res.rows("items") {
+        var label = ""
+        if group == "cluster_type" {
+            ct := r.text("cluster_type")
+            label = ct != "" ? ct : "Other"
+        } else if group == "project" {
+            var parts: string[] = []
+            if r.text("project_name") != "" { parts.push(r.text("project_name")) }
+            if r.text("cloud_name") != "" { parts.push(r.text("cloud_name")) }
+            label = parts.length > 0 ? join(parts, " / ") : "Unknown project"
+        } else {
+            u := r.text("user_email") != "" ? r.text("user_email") : r.text("user_name")
+            label = u != "" ? u : "Unknown user"
+        }
+        prev := totals.get(label)
+        if prev.kind() != "object" {
+            totals = totals.set(label, Json {
+                label,
+                dollars: toNum(r.get("dollar_value")),
+                credits: toNum(r.get("anyscale_credits"))
+            })
+            keys.push(label)
+        } else {
+            totals = totals.set(label, Json {
+                label,
+                dollars: prev.num("dollars") + toNum(r.get("dollar_value")),
+                credits: prev.num("credits") + toNum(r.get("anyscale_credits"))
+            })
+        }
+    }
+    var lines: Json[] = []
+    for k in keys {
+        lines.push(totals.get(k))
+    }
+    ordered := sorted(lines, (a: Json, b: Json) => b.num("dollars") - a.num("dollars"))
+    return Json { ok: true, lines: ordered }
+}
+
+export func fetchTotalUsage(cfg: Json, httpService: HttpHostServices, fromDate: string, toDate: string) Json {
+    res := anyscaleGet(cfg, httpService, "/api/v2/aggregated_instance_usage/", Json {
+        start_date: fromDate,
+        end_date: toDate
+    })
+    if !res.flag("ok") {
+        return Json { ok: false, dollars: 0, credits: 0, error: res.text("error") }
+    }
+    result := res.get("body").get("result")
+    return Json {
+        ok: true,
+        dollars: toNum(result.get("dollar_value")),
+        credits: toNum(result.get("anyscale_credits"))
+    }
+}
+
+export func fetchWorkloadSpend(cfg: Json, httpService: HttpHostServices, nameContains: string, fromDate: string, toDate: string) Json {
+    var body = Json {
+        start_date: fromDate,
+        end_date: toDate,
+        group_by_date: true,
+        asc: true
+    }
+    if nameContains != "" {
+        body = body.set("name_contains", jsonValue(nameContains))
+    }
+    return listPages(
+        cfg,
+        httpService,
+        "POST",
+        "/api/v2/aggregated_instance_usage/cluster",
+        1000,
+        10,
+        false,
+        Json {},
+        body
+    )
+}

@@ -1,0 +1,391 @@
+import { jsonValue, readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import {
+    startsWith, toLower, lastIndexOf, substring, len
+} from "std/str"
+import { fixed, pow } from "std/math"
+import { numberText } from "std/intl"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    labeledOutputItems,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { defaultMetricWindowMs } from "./metrics"
+
+const PRIVATE_PREFIX = "_"
+
+export func statusOf(value: string) string {
+    s := toLower(value)
+    if s == "" { return "unknown" }
+    if includes([
+        "running", "available", "active", "normal", "inuse",
+        "in_use", "enable", "ok", "accomplished"
+    ], s) {
+        return "healthy"
+    }
+    if includes(["stopped", "inactive", "disable", "deleted", "released"], s) {
+        return "unknown"
+    }
+    if includes(["failed", "error", "locked", "unavailable", "abnormal", "flowing_failed"], s) {
+        return "error"
+    }
+    if includes(["expired", "overdue", "warning"], s) {
+        return "degraded"
+    }
+    if testPattern("ing$", "", s) || includes(["pending", "initial", "upgrading"], s) {
+        return "provisioning"
+    }
+    return "info"
+}
+
+func statusLabel(status: string, raw: string) string {
+    if status == "error" || status == "degraded" {
+        return "Alibaba Cloud reports this resource as " + raw
+    }
+    return ""
+}
+
+func actionNode(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMsg))
+    }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger {
+        node = node.set("variant", jsonValue("danger"))
+    }
+    return node
+}
+
+func bareId(resource: Json) string {
+    ext := resource.text("externalId")
+    slash := lastIndexOf(ext, "/")
+    return slash >= 0 ? substring(ext, slash + 1, len(ext)) : ext
+}
+
+export func consoleLink(resource: Json) string {
+    fields := resource.get("fields")
+    region := encodeUrlComponent(fields.text("region"))
+    id := encodeUrlComponent(bareId(resource))
+    rtId := resource.text("resourceTypeId")
+    if rtId == "ecs-instance" {
+        return "https://ecs.console.alibabacloud.com/server/" + id + "/detail?regionId=" + region
+    }
+    if rtId == "oss-bucket" {
+        return "https://oss.console.alibabacloud.com/bucket/oss-" + region + "/" + id + "/object"
+    }
+    if rtId == "dns-domain" {
+        return "https://dns.console.alibabacloud.com/#/dns/setting/" + encodeUrlComponent(resource.text("externalId"))
+    }
+    if rtId == "account" {
+        return "https://usercenter2-intl.aliyun.com/billing"
+    }
+    return ""
+}
+
+func actionsFor(resource: Json) Json[] {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "ecs-instance" {
+        if status == "Stopped" {
+            return [actionNode("Start", "start", "", "Start requested.", false)]
+        }
+        if status != "Running" { return [] }
+        payg := fields.text("chargeType") == "PostPaid"
+        note := payg ?
+            "Pay-as-you-go compute stops billing while stopped (economical mode); disks and public IPs keep billing." :
+            "Subscription instances keep billing while stopped."
+        return [
+            actionNode("Stop", "stop", "Shut this instance down? " + note, "Stop requested.", false),
+            actionNode("Reboot", "reboot", "Reboot this instance?", "Reboot requested.", false),
+            actionNode("Force stop", "stop-force", "Power this instance off without shutting the OS down? " + note, "Stop requested.", true)
+        ]
+    }
+    if rtId == "disk" {
+        var out: Json[] = [
+            actionNode("Snapshot", "snapshot", "Take a snapshot of this disk now?", "Snapshot requested.", false)
+        ]
+        if status == "In_use" && fields.text("diskType") == "data" {
+            out.push(actionNode("Detach", "detach", "Detach this disk from its instance? Unmount it in the OS first.", "Detach requested.", true))
+        }
+        return out
+    }
+    if rtId == "eip" {
+        if status == "InUse" {
+            return [actionNode("Unassociate", "unassociate", "Remove this address from the resource it is associated with?", "Unassociate requested.", true)]
+        }
+        return []
+    }
+    if rtId == "slb" {
+        if status == "active" {
+            return [actionNode("Stop", "deactivate", "Stop this load balancer? It stops forwarding traffic.", "Load balancer stopped.", true)]
+        }
+        if status == "inactive" {
+            return [actionNode("Start", "activate", "", "Load balancer started.", false)]
+        }
+        return []
+    }
+    if rtId == "rds-instance" || rtId == "redis-instance" {
+        return [actionNode("Restart", "restart", "Restart this instance? Connections drop for a short while.", "Restart requested.", false)]
+    }
+    if rtId == "fc-function" {
+        return [
+            actionNode("Disable invocations", "disable-invocation", "Reject every new invocation of this function until it is enabled again?", "Invocations disabled.", true),
+            actionNode("Enable invocations", "enable-invocation", "", "Invocations enabled.", false)
+        ]
+    }
+    if rtId == "dns-record" {
+        if status == "DISABLE" {
+            return [actionNode("Enable", "enable", "", "Record enabled.", false)]
+        }
+        return [actionNode("Disable", "disable", "Stop resolving this record?", "Record disabled.", false)]
+    }
+    return []
+}
+
+func parseEmbeddedJson(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if !parsed.exists() { return jsonValue(null) }
+    return parsed
+}
+
+func formatMoney(amount: number, currency: string) string {
+    formatted := numberText(amount, "en-US", currency, -1, -1)
+    if formatted != "" { return formatted }
+    return fixed(amount, 2) + " " + currency
+}
+
+func extraSections(resource: Json) Json[] {
+    var sections: Json[] = []
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "account" {
+        mtd := parseEmbeddedJson(fields.text("_mtd"))
+        balance := parseEmbeddedJson(fields.text("_balance"))
+        var items: Json[] = []
+        if mtd.kind() == "object" {
+            spent := mtd.num("spent")
+            gross := mtd.num("gross")
+            curr := mtd.text("currency")
+            items.push(Json { key: "Billed this month", value: formatMoney(spent, curr) })
+            if gross > spent {
+                items.push(Json { key: "Before discounts", value: formatMoney(gross, curr) })
+            }
+        }
+        if balance.kind() == "object" {
+            items.push(Json {
+                key: "Account balance",
+                value: formatMoney(balance.num("remaining"), balance.text("currency"))
+            })
+        }
+        if items.length > 0 {
+            sections.push(Json {
+                kind: "section",
+                title: "Billing",
+                children: [Json { kind: "key-value-list", items }]
+            })
+        }
+    }
+
+    if rtId == "slb" {
+        listeners := parseEmbeddedJson(fields.text("_listeners"))
+        backends := parseEmbeddedJson(fields.text("_backends"))
+        if listeners.kind() == "array" && listeners.list().length > 0 {
+            var rows: Json[] = []
+            for l in listeners.list() {
+                rows.push(Json {
+                    cells: Json {
+                        port: l.get("port").asText(),
+                        protocol: l.text("protocol")
+                    }
+                })
+            }
+            sections.push(Json {
+                kind: "section",
+                title: "Listeners",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "port", label: "Port" },
+                            Json { key: "protocol", label: "Protocol" }
+                        ],
+                        rows
+                    }
+                ]
+            })
+        }
+        if backends.kind() == "array" && backends.list().length > 0 {
+            var rows: Json[] = []
+            for b in backends.list() {
+                rows.push(Json {
+                    cells: Json {
+                        id: b.text("id"),
+                        "type": b.text("type"),
+                        weight: b.get("weight").asText()
+                    }
+                })
+            }
+            sections.push(Json {
+                kind: "section",
+                title: "Backend servers",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "id", label: "Server" },
+                            Json { key: "type", label: "Type" },
+                            Json { key: "weight", label: "Weight" }
+                        ],
+                        rows
+                    }
+                ]
+            })
+        }
+    }
+
+    if rtId == "oss-bucket" {
+        stat := parseEmbeddedJson(fields.text("_stat"))
+        if stat.kind() == "object" {
+            objCount := stat.num("objects")
+            objText := numberText(objCount, "en-US", "", 0, 0)
+            if objText == "" { objText = "" + objCount }
+            gb := stat.num("bytes") / pow(1024, 3)
+            sections.push(Json {
+                kind: "section",
+                title: "Usage",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Objects", value: objText },
+                            Json { key: "Stored", value: fixed(gb, 2) + " GB" }
+                        ]
+                    }
+                ]
+            })
+        }
+    }
+
+    return sections
+}
+
+export func renderDetail(resource: Json, resourceTypes: Json[]) Json {
+    rawFields := resource.get("fields")
+    var fields = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            if !startsWith(k, PRIVATE_PREFIX) {
+                fields = fields.set(k, rawFields.get(k))
+            }
+        }
+    }
+    rawStatus := fields.text("status") != "" ? fields.text("status") : fields.text("state")
+    status := statusOf(rawStatus)
+    label := statusLabel(status, rawStatus)
+    rtId := resource.text("resourceTypeId")
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labeledFieldItems(fields, resourceTypes, rtId)
+                }
+            ]
+        }
+    ]
+
+    rawOutputs := resource.get("resolvedOutputs")
+    var outputs = Json {}
+    if rawOutputs.kind() == "object" {
+        for k in rawOutputs.keys() {
+            v := rawOutputs.text(k)
+            if v != "" {
+                outputs = outputs.set(k, jsonValue(v))
+            }
+        }
+    }
+    if outputs.keys().length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Outputs",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labeledOutputItems(outputs, resourceTypes, rtId)
+                }
+            ]
+        })
+    }
+
+    for s in extraSections(resource) {
+        sections.push(s)
+    }
+
+    var statusNode = Json { kind: "status-dot", status }
+    if label != "" { statusNode = statusNode.set("label", jsonValue(label)) }
+
+    var headerActions = actionsFor(resource)
+    link := consoleLink(resource)
+    if link != "" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Open in Alibaba Cloud console",
+            action: Json { "type": "open-url", url: link }
+        })
+    }
+    headerActions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([
+            resourceTypeDisplayName(resourceTypes, rtId),
+            fields.text("region"),
+            fields.text("zoneId")
+        ]),
+        status: statusNode,
+        sections,
+        headerActions
+    }
+    if rtId == "oss-bucket" && resource.text("externalId") != "" {
+        schema = schema.set("storageBrowser", Json { bucketName: resource.text("externalId") })
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, defaultMetricWindowMs())
+}
+
+export func renderSidebarItem(resource: Json) Json {
+    fields := resource.get("fields")
+    rawStatus := fields.text("status") != "" ? fields.text("status") : fields.text("state")
+    status := statusOf(rawStatus)
+    label := statusLabel(status, rawStatus)
+    var statusNode = Json { kind: "status-dot", status }
+    if label != "" { statusNode = statusNode.set("label", jsonValue(label)) }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: statusNode
+    }
+}

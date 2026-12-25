@@ -790,9 +790,8 @@ export function compactT3CodePolicy(policy: T3CodePolicy): T3CodePolicy {
     const next: T3CodePolicyLimits = { ...limits };
     if (next.providers) {
       const providers = { ...next.providers };
-      if (providers.allowedDrivers && providers.allowedDrivers.length === 0) {
-        delete providers.allowedDrivers;
-      }
+      // An empty allowlist must reach validation. Omitting the key would
+      // turn a restriction into permission to use every provider.
       if (providers.instances && Object.keys(providers.instances).length === 0) {
         delete providers.instances;
       }

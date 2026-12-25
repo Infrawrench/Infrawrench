@@ -1,0 +1,156 @@
+import { testPattern } from "std/regex"
+import { validWorkspace } from "@infrawrench/ship-agents/project"
+import { quote } from "./shared"
+
+export func validBranch(branch: string) bool {
+    return testPattern("^infrawrench/agent-[0-9a-f]{8}$","",branch)
+}
+
+func prefix(workspace: string, branch: string) string {
+    return `set -eu
+umask 077
+workspace="$HOME"/${quote(workspace)}
+branch=${quote(branch)}
+marker="$workspace/.git/infrawrench-import"
+if [ -L "$workspace" ]; then exit 41; fi
+`
+}
+
+// The bootstrap can have created an empty workspace. A completed import
+// belongs to its branch. On retry leave it and any subsequent edits alone.
+export func inspect(workspace: string, branch: string) string {
+    if !validWorkspace(workspace) || !validBranch(branch) { return "exit 41" }
+    return prefix(workspace,branch) + `if [ -f "$marker" ] && [ "$(cat "$marker")" = "$branch" ]; then echo imported; exit 0; fi
+if [ -e "$workspace" ] && { [ ! -d "$workspace" ] || [ -n "$(find "$workspace" -mindepth 1 -maxdepth 1 -print -quit)" ]; }; then exit 41; fi
+echo empty
+`
+}
+
+export func publish(workspace: string, branch: string, token: string, history: bool) string {
+    if !validWorkspace(workspace) || !validBranch(branch) || !testPattern("^[a-f0-9-]{36}$","",token) { return "exit 41" }
+    return prefix(workspace,branch) + `archive="$HOME/.infrawrench-${token}.tar.gz"
+history="$HOME/.infrawrench-${token}.bundle"
+stage=""
+cleanup() {
+  rm -f -- "$archive" "$history"
+  if [ -n "$stage" ]; then rm -rf -- "$stage"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+stage=$(mktemp -d "$HOME/.infrawrench-stage.XXXXXXXX")
+git init -q "$stage"
+git -C "$stage" symbolic-ref HEAD "refs/heads/$branch"
+if [ ${history ? "1" : "0"} = 1 ]; then
+  git -C "$stage" fetch -q --no-tags "$history" HEAD
+  git -C "$stage" reset -q --mixed FETCH_HEAD
+fi
+tar -xzf "$archive" -C "$stage"
+printf '%s\\n' "$branch" > "$stage/.git/infrawrench-import"
+if [ -e "$workspace" ]; then rmdir -- "$workspace" || exit 41; fi
+mv "$stage" "$workspace"
+stage=""
+[ "$(cat "$marker")" = "$branch" ]
+`
+}
+
+export func exportBranch(workspace: string, branch: string, file: string) string {
+    if !validWorkspace(workspace) || !validBranch(branch) { return "exit 41" }
+    return prefix(workspace,branch) + `cd "$workspace"
+ref="refs/heads/$branch"
+git rev-parse --verify "$ref" >/dev/null || exit 42
+git bundle create ${quote(file)} "$ref"
+`
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { tempFolder, realPath, createFile, readBytes, fileInfo } from "std/fs"
+    import { utf8 } from "std/bytes"
+    import { execFile } from "std/process"
+    import { uuid } from "std/crypto"
+    import { trim } from "std/str"
+    import { folder } from "../paths"
+    import { snapshot } from "../snapshot"
+    import { makeAgentFixture, runGit, runCmd, testProcOptions } from "../test_fixture"
+
+    [test]
+    func import_publishes_dirty_checkout_once_and_keeps_newer_vm_edits() {
+        f := makeAgentFixture()
+        defer f.close()
+        temp := tempFolder("iw-agent-publish-")
+        defer temp.close()
+
+        root := realPath(temp.path())
+        repo := root + "/demo"
+        vm := root + "/vm project"
+        branch := "infrawrench/agent-12345678"
+        nonce := uuid()
+
+        runGit(root, ["init", "-q", repo])
+        assert(createFile(repo + "/tracked", utf8("first"), false))
+        assert(createFile(repo + "/gone", utf8("old"), false))
+        runGit(root, ["-C", repo, "add", "."])
+        runGit(root, ["-C", repo, "commit", "-qm", "first"])
+
+        assert(runCmd(root, "/bin/rm", ["-f", repo + "/tracked", repo + "/gone"]).present())
+        assert(createFile(repo + "/tracked", utf8("dirty"), false))
+
+        ctx := f.context(true)
+        assertEq(folder(ctx, repo, "").text("root"), repo)
+        output := snapshot(ctx, repo)
+        assertEq(output.error, "")
+        assert(output.bundle.present())
+        assert(output.files.present())
+
+        bundleStage := root + "/.infrawrench-" + nonce + ".bundle"
+        tarStage := root + "/.infrawrench-" + nonce + ".tar.gz"
+        stage := () => {
+            assert(runCmd(root, "/bin/rm", ["-f", bundleStage, tarStage]).present())
+            assert(createFile(bundleStage, output.bundle, false))
+            assert(createFile(tarStage, output.files, false))
+        }
+        shExec := (script: string) => execFile("/bin/sh", ["-c", script], utf8(""), testProcOptions(root))
+
+        checkScript := inspect("vm project", branch)
+        transferScript := publish("vm project", branch, nonce, true)
+
+        assert(runCmd(root, "/bin/mkdir", [vm]).present())
+        initialCheck := shExec(checkScript)
+        assert(initialCheck.present())
+        assertEq(trim(initialCheck.text()), "empty")
+
+        stage()
+        assert(shExec(transferScript).present())
+
+        afterCheck := shExec(checkScript)
+        assert(afterCheck.present())
+        assertEq(trim(afterCheck.text()), "imported")
+        assertEq(runGit(root, ["-C", vm, "branch", "--show-current"]), branch)
+        assertEq(
+            runGit(root, ["-C", vm, "rev-parse", "HEAD"]),
+            runGit(root, ["-C", repo, "rev-parse", "HEAD"])
+        )
+        assertEq(runGit(root, ["-C", vm, "remote"]), "")
+        assertEq(readBytes(vm + "/tracked", 1024).text(), "dirty")
+        assertEq(fileInfo(vm + "/gone").kind, "missing")
+
+        assert(runCmd(root, "/bin/rm", ["-f", vm + "/tracked"]).present())
+        assert(createFile(vm + "/tracked", utf8("vm edits"), false))
+        stage()
+        assert(!shExec(transferScript).present())
+        assertEq(fileInfo(bundleStage).kind, "missing")
+        assertEq(readBytes(vm + "/tracked", 1024).text(), "vm edits")
+
+        assert(!shExec(inspect("vm project", "infrawrench/agent-56781234")).present())
+        assert(!shExec(inspect("../outside", branch)).present())
+        assert(!shExec(inspect("vm project", "other-branch")).present())
+
+        exported := root + "/work.bundle"
+        assert(shExec(exportBranch("vm project", branch, exported)).present())
+        assertEq(
+            runGit(root, ["bundle", "list-heads", exported]),
+            runGit(root, ["-C", repo, "rev-parse", "HEAD"]) + " refs/heads/" + branch
+        )
+    }
+}

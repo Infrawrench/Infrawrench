@@ -1,0 +1,210 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, indexOf, len, substring, contains } from "std/str"
+import { round } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+
+export func pluginId() string { return "railway" }
+
+export func defaultRegions() Json[] {
+    return [
+        Json { id: "us-west2", label: "US West", location: "California, USA", flag: "🇺🇸" },
+        Json { id: "us-east4-eqdc4a", label: "US East", location: "Virginia, USA", flag: "🇺🇸" },
+        Json { id: "europe-west4-drams3a", label: "EU West", location: "Amsterdam, Netherlands", flag: "🇳🇱" },
+        Json { id: "asia-southeast1-eqsg3a", label: "Southeast Asia", location: "Singapore", flag: "🇸🇬" }
+    ]
+}
+
+export func strVal(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return trim(v.asText())
+}
+
+export func round2(n: number) number {
+    return round(n * 100) / 100
+}
+
+export func externalOf(resourceId: string) string {
+    if !contains(resourceId, ":") { return resourceId }
+    parts := split(resourceId, ":")
+    if parts.length < 3 { return resourceId }
+    var tail: string[] = []
+    var i = 2
+    for i < parts.length {
+        tail.push(parts[i])
+        i = i + 1
+    }
+    return join(tail, ":")
+}
+
+export func splitId(external: string, n: number) Json {
+    parts := split(external, "/")
+    if parts.length < n {
+        return Json { ok: false, status: 400, error: "Railway plugin: cannot parse resource id \"" + external + "\"", parts: [] }
+    }
+    var i = 0
+    for i < n {
+        if parts[i] == "" {
+            return Json { ok: false, status: 400, error: "Railway plugin: cannot parse resource id \"" + external + "\"", parts: [] }
+        }
+        i = i + 1
+    }
+    var out: string[] = []
+    var j = 0
+    for j < n - 1 {
+        out.push(parts[j])
+        j = j + 1
+    }
+    var rest: string[] = []
+    var k = n - 1
+    for k < parts.length {
+        rest.push(parts[k])
+        k = k + 1
+    }
+    out.push(join(rest, "/"))
+    return Json { ok: true, parts: out }
+}
+
+export func parseScopedId(resourceIdOrExternal: string) Json {
+    ext := externalOf(resourceIdOrExternal)
+    slash := indexOf(ext, "/")
+    if slash <= 0 || slash == len(ext) - 1 {
+        return Json { ok: false, error: "Railway plugin: cannot parse resource id \"" + resourceIdOrExternal + "\"" }
+    }
+    return Json {
+        ok: true,
+        scope: substring(ext, 0, slash),
+        id: substring(ext, slash + 1, len(ext))
+    }
+}
+
+export func parseFormArg(raw: Json) Json {
+    if raw.kind() == "object" {
+        var out = Json {}
+        for k in raw.keys() {
+            v := raw.get(k)
+            out = out.set(k, jsonValue(v.present() && v.kind() != "null" ? v.asText() : ""))
+        }
+        return out
+    }
+    if raw.kind() != "string" { return Json {} }
+    parsed := readJson(raw.asText())
+    if parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in parsed.keys() {
+        v := parsed.get(k)
+        out = out.set(k, jsonValue(v.present() && v.kind() != "null" ? v.asText() : ""))
+    }
+    return out
+}
+
+export func parseJsonOr(v: Json, fallback: Json) Json {
+    if v.kind() != "string" || v.asText() == "" { return fallback }
+    parsed := readJson(v.asText())
+    if !parsed.present() { return fallback }
+    return parsed
+}
+
+export func makeInstance(opts: Json) Json {
+    nowIso := isoFromMillis(now())
+    accountId := opts.text("accountId")
+    typeId := opts.text("typeId")
+    externalId := opts.text("externalId")
+    displayName := opts.text("displayName") != "" ? opts.text("displayName") : externalId
+
+    rawFields := opts.get("fields")
+    var fields = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            v := rawFields.get(k)
+            if v.present() && v.kind() != "null" {
+                fields = fields.set(k, v)
+            }
+        }
+    }
+
+    outputs := opts.get("outputs").kind() == "object" ? opts.get("outputs") : Json {}
+    createdAt := opts.text("createdAt") != "" ? opts.text("createdAt") : nowIso
+    updatedAt := opts.text("updatedAt") != "" ? opts.text("updatedAt") : createdAt
+
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId,
+        createdAt,
+        updatedAt,
+        lastSyncedAt: nowIso
+    }
+    parentTypeId := opts.text("parentTypeId")
+    parentExternalId := opts.text("parentExternalId")
+    if parentTypeId != "" && parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return inst
+}
+
+export func pluginAction(
+    label: string,
+    actionId: string,
+    confirmMsg: string,
+    successMsg: string,
+    danger: bool,
+    destructive: bool
+) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+export func fieldItems(resource: Json, resourceTypes: Json[], skip: string[]) Json[] {
+    rtId := resource.text("resourceTypeId")
+    var typeDef = jsonValue(null)
+    for rt in resourceTypes {
+        if rt.kind() == "object" && rt.text("id") == rtId {
+            typeDef = rt
+            break
+        }
+    }
+    if typeDef.kind() != "object" { return [] }
+    fields := resource.get("fields")
+    var items: Json[] = []
+    for def in typeDef.rows("fields") {
+        key := def.text("key")
+        if def.text("kind") == "password" || includes(skip, key) { continue }
+        v := fields.get(key)
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        valStr := v.kind() == "boolean" ? (v.asBool() ? "Yes" : "No") : v.asText()
+        var item = Json { key: def.text("label"), value: valStr }
+        if testPattern("id$|url$|command$|path$", "i", key) {
+            item = item.set("copyable", jsonValue(true))
+        }
+        items.push(item)
+    }
+    return items
+}
+
+export func isStatus(res: Json, statuses: number[]) bool {
+    if res.kind() != "object" { return false }
+    stVal := res.get("status")
+    if stVal.kind() != "number" { return false }
+    return includes(statuses, stVal.asNum())
+}

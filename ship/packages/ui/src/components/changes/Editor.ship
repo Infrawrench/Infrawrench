@@ -1,0 +1,92 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { revertRequest } from "./model"
+import { Values } from "./Parts"
+
+func RevertField(item: string) {
+    status := jsonField(item,"status")
+    shade := status == "revertible" ? "bg-green-500/10 text-success" : status == "conflict" ? "bg-amber-500/10 text-warning" : status == "already-reverted" ? "bg-surface-overlay text-on-surface-tertiary" : "bg-surface-overlay text-on-surface-faint"
+    return (
+        <div class="flex flex-col border border-border rounded-lg px-3 py-2 gap-1 shrink-0">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="font-mono text-xs text-on-surface-secondary break-all">{jsonField(item,"field")}</span>
+                <span class={"rounded-md px-2 py-0.5 text-[11px] font-medium " + shade}>{jsonField(item,"label")}</span>
+            </div>
+            <Values field={item} showName={false} />
+            {status == "conflict" ? (
+                <div class="flex gap-1 items-center text-xs text-warning">
+                    <span>Now holds</span><span class="font-mono break-all">{jsonField(item,"current")}</span>
+                </div>
+            ) : null}
+            <span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(item,"reason")}</span>
+        </div>
+    )
+}
+
+export func RevertDialog(org: string, token: string, instance: string, target: string, write: bool, updated: () => void, changeBusy: (busy: bool) => void, finish: (refresh: bool) => void) {
+    var current = ""
+    var preview = ""
+    var applying = false
+    var issue = ""
+    var done = ""
+    if instance != current {
+        current = instance
+        preview = ""
+        applying = false
+        done = ""
+        issue = ""
+        spawn (() => {
+            data := revertRequest(org,token,target,false)
+            if instance != current { return }
+            issue = jsonField(data,"error")
+            if issue == "" { preview = data }
+        })()
+    }
+    title := jsonField(target,"displayName")
+    allowed := !applying && done == "" && write && jsonField(preview,"allowed") == "true"
+    rows := jsonSubArray(preview,"rows")
+    return (
+        <div role="dialog" ariaLabel={"Revert change to " + title} ariaModal class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !applying { finish(false) } }} />
+            <div class="flex flex-col bg-surface-raised border border-border rounded-xl w-[672px] max-w-90/100 max-h-80/100 overflow-y-auto p-5">
+                <h2 class="text-lg font-semibold text-on-surface">Revert this change</h2>
+                <span class="mt-1 text-sm text-on-surface-muted whitespace-normal">{title + ", recorded " + jsonField(target,"when") + ". The plan below is based on the resource's current state."}</span>
+                {issue != "" ? (<span role="alert" class="mt-4 text-sm text-danger whitespace-normal">{issue}</span>) : null}
+                {done != "" ? (
+                    <div class="mt-4 flex flex-col text-sm text-on-surface-secondary">
+                        <span class="whitespace-normal">{done}</span>
+                        <span class="mt-1 text-xs text-on-surface-faint">The next poll will pick this up and record it as its own change event.</span>
+                    </div>
+                ) : preview == "" && issue == "" ? (
+                    <span role="status" class="mt-4 text-sm text-on-surface-faint">{"Reading the resource's current state…"}</span>
+                ) : (
+                    <div class="flex flex-col">
+                        {jsonField(preview,"blocked") != "" ? (<span class="mt-4 text-sm text-on-surface-tertiary whitespace-normal">{jsonField(preview,"blocked")}</span>) : null}
+                        {rows.length > 0 ? (<div class="mt-4 flex flex-col gap-2">{rows.map((item) => (<RevertField item={item} />))}</div>) : null}
+                    </div>
+                )}
+                <div class="mt-5 flex justify-end gap-2">
+                    <button class="px-3 py-1.5 text-sm border border-border-strong rounded-lg text-on-surface-tertiary hover:text-on-surface-secondary"
+                        disabled={applying} onClick={() => { finish(false) }}>{done == "" ? "Cancel" : "Close"}</button>
+                    {done == "" ? (
+                        <button class="px-3 py-1.5 text-sm rounded-lg bg-accent text-on-accent disabled:opacity-40 hover:bg-accent-hover"
+                            disabled={!allowed} onClick={() => {
+                                if !allowed || applying { return }
+                                applying = true
+                                issue = ""
+                                changeBusy(true)
+                                spawn (() => {
+                                    result := revertRequest(org,token,target,true)
+                                    if instance != current { return }
+                                    applying = false
+                                    changeBusy(false)
+                                    issue = jsonField(result,"error")
+                                    done = jsonField(result,"done")
+                                    if done != "" { updated() }
+                                })()
+                            }}>{applying ? "Reverting…" : preview == "" ? "Revert" : jsonField(preview,"action")}</button>
+                    ) : null}
+                </div>
+            </div>
+        </div>
+    )
+}

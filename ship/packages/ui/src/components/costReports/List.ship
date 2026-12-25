@@ -1,0 +1,77 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { SavedRows, FolderRows } from "./Rows"
+import { reportButtonStyle } from "./model"
+
+func ReportSelection(view: string, act: (action: string, row: string) => void) {
+    count := parseNumber(jsonField(view,"count"))
+    if count == 0 {
+        return (
+            <div class="px-3 py-1.5 shrink-0">
+                <span class="text-xs text-on-surface-faint whitespace-normal">Tick reports or folders to act on several. Shift-click selects a range; Ctrl+A selects all, M moves, Delete deletes, Esc clears.</span>
+            </div>
+        )
+    }
+    return (
+        <div role="toolbar" ariaLabel="Selection" class="flex flex-wrap items-center gap-3 rounded-lg px-3 py-1.5 border border-accent/40 bg-accent/5 text-xs text-on-surface shrink-0">
+            <span role="status" class="text-xs font-medium">{"" + count + " selected"}</span>
+            <button class="text-xs underline" onClick={() => { act("move","") }}>Move to folder…</button>
+            <button class="text-xs underline hover:text-danger" onClick={() => { act("delete","") }}>Delete…</button>
+            {jsonField(view,"all") != "true" ? (<button class="text-xs underline" onClick={() => { act("all","") }}>Select all</button>) : null}
+            <button class="text-xs underline" onClick={() => { act("clear","") }}>Clear</button>
+        </div>
+    )
+}
+
+func FolderRail(view: string, jump: (index: number) => void, drop: (item: string, target: string) => void) {
+    return (
+        <div role="navigation" ariaLabel="Report folders" class="flex flex-col w-48 shrink-0 overflow-y-auto gap-0.5 py-6">
+            <span class="px-2 pt-1 pb-1 text-[11px] font-semibold tracking-wide text-on-surface-faint">FOLDERS</span>
+            <button class="w-full truncate rounded-lg px-2 py-1 text-left text-xs text-on-surface-secondary hover:bg-surface-sunken"
+                onClick={() => { jump(2) }} onDrop={(item: string) => { drop(item,"") }}>Top level</button>
+            {jsonSubArray(view,"sections").map((section) => (
+                <button class="flex items-center w-full rounded-lg px-2 py-1 text-left text-xs text-on-surface-secondary hover:bg-surface-sunken"
+                    onClick={() => { jump(parseNumber(jsonField(section,"index"))) }} onDrop={(item: string) => { drop(item,jsonField(section,"id")) }}>
+                    <div pixelWidth={12 * parseNumber(jsonField(section,"depth"))} class="shrink-0" />
+                    <span class="truncate text-xs">{jsonField(section,"name")}</span>
+                </button>
+            ))}
+            <span class="px-2 pt-2 text-[11px] text-on-surface-faint whitespace-normal">Drag reports or folders here to file them.</span>
+        </div>
+    )
+}
+
+export func CostReportList(scope: string, view: string, act: (action: string, row: string) => void, drop: (item: string, target: string) => void) {
+    var jump = -1
+    var owner = ""
+    if owner != scope { owner = scope; jump = -1 }
+    return (
+        <div class="w-full max-w-5xl mx-auto px-6 flex flex-1 min-h-0 gap-6">
+            {jsonSubArray(view,"sections").length > 0 ? (
+                <FolderRail view={view} jump={(index: number) => { jump = index }} drop={drop} />
+            ) : null}
+            <div id={"cost-reports-list-" + scope} tabIndex={0} listNavigation onKeyDown={(key: string) => { act("key",key) }} scrollStartIndex={jump}
+                class="flex flex-col min-w-0 flex-1 overflow-y-auto gap-3 py-6">
+                <ReportSelection view={view} act={act} />
+                <div class="flex items-center gap-3 shrink-0">
+                    <div class="flex flex-col flex-1 min-w-0 gap-0.5">
+                        <span role="heading" class="text-sm font-semibold text-on-surface">Cost reports</span>
+                        <span class="text-xs text-on-surface-faint whitespace-normal">Saved cost graphs you can put on any dashboard. Editing a report updates every copy.</span>
+                    </div>
+                    <div class="flex gap-2 shrink-0">
+                        <button class={reportButtonStyle()} onClick={() => { act("new-folder","") }}>New folder</button>
+                        <button class={reportButtonStyle()} onClick={() => { act("save","") }}>New report</button>
+                    </div>
+                </div>
+                {jsonField(view,"empty") == "true" ? (
+                    <span class="text-sm text-on-surface-faint whitespace-normal">No reports yet. Save a chart as a report to keep, name and share it.</span>
+                ) : (
+                    <SavedRows group={view} act={act} />
+                )}
+                {jsonSubArray(view,"sections").map((section) => (
+                    <FolderRows section={section} act={act} drop={drop} />
+                ))}
+            </div>
+        </div>
+    )
+}

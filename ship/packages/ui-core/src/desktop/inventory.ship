@@ -1,0 +1,223 @@
+import { Account, Resource, SecretFieldState, Association } from "@infrawrench/ship-storage/schema/resources"
+import { PostureDismissal } from "@infrawrench/ship-storage/schema/monitoring"
+import { sql, transact, writeRows } from "std/sqlite"
+import { indexBy, readJson, jsonValue } from "std/json"
+import { uuid } from "std/crypto"
+import { now, isoFromMillis } from "std/time"
+import { trim, len } from "std/str"
+
+// The local views share one read-only snapshot. Read display metadata only,
+// without joining credentials, secret field states or provider outputs.
+export func readInventory(path: string, declarations: Json, withDismissals: bool) Json {
+    var steps = [
+        sql`SELECT id, plugin_id AS pluginId, resource_type_id AS resourceTypeId,
+            account_id AS accountId, display_name AS displayName, external_id AS externalId,
+            parent_resource_id AS parentResourceId, fields_json AS fields
+            FROM ${Resource} WHERE deleted_at IS NULL`,
+        sql`SELECT id, display_name AS displayName, plugin_id AS pluginId FROM ${Account} WHERE deleted_at IS NULL`
+    ]
+    if withDismissals {
+        steps.push(sql`SELECT resource_id AS resourceId, rule_id AS ruleId, reason,
+            NULL AS dismissedBy, updated_at AS dismissedAt FROM ${PostureDismissal}`)
+    }
+    response := transact(path, "read", steps)
+    if response.text("error") != "" { return Json { "error": "Could not read the local inventory." } }
+    results := response.get("results")
+    accounts := results.at(1).rows("rows")
+    names := indexBy(accounts,"id")
+    var resources: Json[] = []
+    for row in results.at(0).rows("rows") {
+        account := names.get(row.text("accountId"))
+        if !account.present() || account.text("pluginId") != row.text("pluginId") { continue }
+        fields := readJson(row.text("fields"))
+        resources.push(row.set("fields",fields))
+    }
+    return Json { plugins: declarations, accounts, resources, dismissals: results.at(2).rows("rows") }
+}
+
+export func changeDismissal(path: string, request: Json) Json {
+    id := request.text("resourceId")
+    rule := request.text("ruleId")
+    if id == "" || rule == "" { return Json { "error": "Choose a finding." } }
+    var command = sql`DELETE FROM ${PostureDismissal} WHERE resource_id = ${id} AND rule_id = ${rule}`
+    if request.text("action") == "dismiss" {
+        note := trim(request.text("reason"))
+        if len(note) > 500 { return Json { "error": "Use at most 500 characters." } }
+        stamp := isoFromMillis(now())
+        reason := note == "" ? jsonValue(null) : jsonValue(note)
+        command = sql`INSERT INTO ${PostureDismissal}(id, resource_id, rule_id, reason, created_at, updated_at)
+            VALUES (${uuid()}, ${id}, ${rule}, ${reason}, ${stamp}, ${stamp})
+            ON CONFLICT(resource_id, rule_id) DO UPDATE SET reason = excluded.reason, updated_at = excluded.updated_at`
+    } else if request.text("action") != "restore" {
+        return Json { "error": "Unknown posture action." }
+    }
+    if writeRows(path, command).text("error") != "" { return Json { "error": "Could not save this decision." } }
+    return Json { ok: true }
+}
+
+export func graphSnapshot(path: string) Json {
+    return transact(path, "read", [
+        sql`SELECT id,plugin_id,resource_type_id,account_id,display_name,external_id,
+            parent_resource_id,fields_json,outputs_json FROM ${Resource} WHERE deleted_at IS NULL`,
+        sql`SELECT consumer_resource_id,consumer_field_key,provider_resource_id,provider_output_key
+            FROM ${Association} WHERE deleted_at IS NULL`,
+        sql`SELECT resource_id AS consumer_resource_id,field_key AS consumer_field_key,
+            source_resource_id AS provider_resource_id,source_output_key AS provider_output_key
+            FROM ${SecretFieldState} WHERE resolution_kind='output-ref'`,
+        sql`SELECT id,display_name FROM ${Account} WHERE deleted_at IS NULL`
+    ])
+}
+
+[cfg(test)]
+mod tests {
+    import { tempFolder } from "std/fs"
+    import { readRows } from "std/sqlite"
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func seedLocalScanDb(path: string) {
+        setup := transact(path, "create", [
+            sql`CREATE TABLE accounts(id,display_name,plugin_id,deleted_at,credentials)`,
+            sql`CREATE TABLE resources(id,plugin_id,resource_type_id,account_id,display_name,external_id,parent_resource_id,fields_json,deleted_at)`,
+            sql`CREATE TABLE posture_dismissals(id,resource_id,rule_id,reason,created_at,updated_at,UNIQUE(resource_id,rule_id))`,
+            sql`INSERT INTO accounts VALUES ('a','Production','demo',null,'private account data'),('b','Deleted','demo',1,null)`,
+            sql`INSERT INTO resources VALUES ('example','demo','zone','a','example',null,null,'{"name":"example.org"}',null)`,
+            sql`INSERT INTO resources VALUES ('app','demo','record','a','app',null,'example','{"type":"A","name":"app","content":"192.0.2.10","ttl":300}',null)`,
+            sql`INSERT INTO resources VALUES ('lost','demo','record','a','lost',null,'example','{"type":"A","name":"lost","content":"192.0.2.1"}',1)`,
+            sql`INSERT INTO resources VALUES ('bad','demo','record','a','bad',null,'example','{',null)`,
+            sql`INSERT INTO resources VALUES ('a/b?c','demo','bucket','a','a/b?c',null,null,'{"public":true}',null)`
+        ])
+        assertEq(setup.text("error"), "")
+    }
+
+    func scanCatalog() Json {
+        return jsonValue([
+            Json {
+                id: "demo",
+                displayName: "Demo",
+                resourceTypes: [
+                    Json { id: "zone", displayName: "Zone", dnsRole: Json { role: "zone", domainKey: "name" } },
+                    Json { id: "record", displayName: "Record", dnsRole: Json { role: "record" } },
+                    Json {
+                        id: "bucket",
+                        displayName: "Bucket",
+                        postureChecks: [
+                            Json {
+                                id: "public",
+                                title: "Public bucket",
+                                category: "public-exposure",
+                                severity: "critical",
+                                reason: "Anyone can read.",
+                                conditions: [Json { fieldKey: "public", when: "truthy" }]
+                            }
+                        ]
+                    }
+                ]
+            }
+        ])
+    }
+
+    [test]
+    func read_inventory_reads_only_synced_metadata_and_skips_soft_deletes() {
+        folder := tempFolder("ship-local-inv-")
+        path := folder.path() + "/test.sqlite"
+        seedLocalScanDb(path)
+
+        rows := readInventory(path, scanCatalog(), true)
+        assertEq(rows.text("error"), "")
+        var accountIds: string[] = []
+        for acct in rows.rows("accounts") {
+            accountIds.push(acct.text("id"))
+        }
+        assertEq(accountIds, ["a"])
+        assert(!contains(rows.encode(), "private account data"))
+
+        var foundBad = false
+        var foundLost = false
+        for res in rows.rows("resources") {
+            if res.text("id") == "bad" {
+                foundBad = true
+                assert(!res.get("fields").present())
+            }
+            if res.text("id") == "lost" {
+                foundLost = true
+            }
+        }
+        assert(foundBad)
+        assert(!foundLost)
+
+        folder.close()
+    }
+
+    [test]
+    func change_dismissal_is_reversible_validates_reason_length_and_scopes_to_resource_and_rule() {
+        folder := tempFolder("ship-dismissal-")
+        path := folder.path() + "/test.sqlite"
+        seedLocalScanDb(path)
+
+        unrelated := changeDismissal(path, Json {
+            resourceId: "a/b?c",
+            ruleId: "unrelated",
+            action: "dismiss"
+        })
+        assertEq(unrelated.text("error"), "")
+
+        blankReason := changeDismissal(path, Json {
+            resourceId: "a/b?c",
+            ruleId: "public",
+            action: "dismiss",
+            reason: "  "
+        })
+        assertEq(blankReason.text("error"), "")
+        afterBlank := readInventory(path, scanCatalog(), true)
+        var blankFound = false
+        for d in afterBlank.rows("dismissals") {
+            if d.text("ruleId") == "public" {
+                blankFound = true
+                assert(!d.get("reason").present())
+            }
+        }
+        assert(blankFound)
+
+        trimmed := changeDismissal(path, Json {
+            resourceId: "a/b?c",
+            ruleId: "public",
+            action: "dismiss",
+            reason: "  Website's files. "
+        })
+        assertEq(trimmed.text("error"), "")
+        afterTrimmed := readInventory(path, scanCatalog(), true)
+        var trimmedReason = ""
+        for d in afterTrimmed.rows("dismissals") {
+            if d.text("ruleId") == "public" {
+                trimmedReason = d.text("reason")
+            }
+        }
+        assertEq(trimmedReason, "Website's files.")
+
+        var longReason = ""
+        for i := 0; i < 501; i++ {
+            longReason = longReason + "x"
+        }
+        tooLong := changeDismissal(path, Json {
+            resourceId: "a/b?c",
+            ruleId: "public",
+            action: "dismiss",
+            reason: longReason
+        })
+        assertContains(tooLong.text("error"), "500")
+
+        restored := changeDismissal(path, Json {
+            resourceId: "a/b?c",
+            ruleId: "public",
+            action: "restore"
+        })
+        assertEq(restored.text("error"), "")
+
+        remaining := readRows(path, sql`SELECT rule_id FROM posture_dismissals`).rows("rows")
+        assertEq(remaining.length, 1)
+        assertEq(remaining[0].text("rule_id"), "unrelated")
+
+        folder.close()
+    }
+}

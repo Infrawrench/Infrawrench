@@ -1,0 +1,287 @@
+import { jsonValue, readJson } from "std/json"
+import { contains, startsWith, len, substring, trim } from "std/str"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import {
+    appendQuery,
+    pathEncode,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func doBaseUrl() string {
+    return "https://api.digitalocean.com/v2"
+}
+
+export func doApiConfig(token: string) Json {
+    return Json {
+        vendor: "DO",
+        baseUrl: doBaseUrl(),
+        token,
+        headers: Json {
+            Authorization: "Bearer " + token
+        }
+    }
+}
+
+export func pickerOpts() Json {
+    return Json { maxPages: 5, partial: true }
+}
+
+export func idSegment(id: string) Json {
+    if id == "" {
+        return Json {
+            ok: false,
+            value: "",
+            error: "DigitalOcean plugin: this needs a resource id, and it is blank."
+        }
+    }
+    return Json { ok: true, value: pathEncode(id) }
+}
+
+export func withScopeHint(errMsg: string, path: string) string {
+    if !contains(errMsg, "403") { return errMsg }
+    if !startsWith(path, "/gen-ai/") && !startsWith(path, "/dedicated-inferences") {
+        return errMsg
+    }
+    product := startsWith(path, "/dedicated-inferences") ? "Dedicated Inference" : "Gradient AI"
+    return errMsg + "\n\n" +
+        "Hint: this is almost always the API token's scope. DigitalOcean " +
+        product + " endpoints need the `genai:create` / `genai:read` / " +
+        "`genai:update` / `genai:delete` scopes (and " +
+        "`dedicated_inference:*` for Dedicated Inference), which older " +
+        "personal access tokens don't include. Mint a new token at " +
+        "https://cloud.digitalocean.com/account/api/tokens with the GenAI " +
+        "(or \"Full Access\") scope and update this account's credentials."
+}
+
+export func failedWithStatus(res: Json, statuses: number[]) bool {
+    st := res.num("status")
+    if st > 0 && includes(statuses, st) { return true }
+    msg := res.text("error")
+    matches := findMatches("\\bAPI error (\\d{3})\\b", "", msg).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        parsed := readJson(matches[0].list()[1].asText())
+        if parsed.kind() == "number" && includes(statuses, parsed.asNum()) {
+            return true
+        }
+    }
+    return false
+}
+
+func reportedTotal(page: Json) Json {
+    if page.kind() != "object" { return jsonValue(null) }
+    meta := page.get("meta")
+    if meta.kind() != "object" { return jsonValue(null) }
+    total := meta.get("total")
+    return total.kind() == "number" ? total : jsonValue(null)
+}
+
+export func rowsOf(page: Json, key: string, path: string) Json {
+    found := page.kind() == "object" ? page.get(key) : jsonValue(null)
+    if found.kind() == "array" {
+        return Json { ok: true, items: found }
+    }
+    if !found.present() && page.kind() == "object" && !reportedTotal(page).present() {
+        var allAllowed = true
+        for name in page.keys() {
+            if name != key && name != "links" && name != "meta" {
+                allAllowed = false
+                break
+            }
+        }
+        if allAllowed {
+            return Json { ok: true, items: [] }
+        }
+    }
+    errJs := listPageError("DO", path, key, found, page)
+    return Json { ok: false, items: [], error: errJs.errorMessage() }
+}
+
+func applyHint(res: Json, path: string) Json {
+    if res.flag("ok") { return res }
+    return res.set("error", jsonValue(withScopeHint(res.text("error"), path)))
+}
+
+export func doRequest(
+    cfg: Json,
+    http: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    extraHeaders: Json,
+    responseAs: string
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    var opts = Json {
+        vendor: "DO",
+        url: cfg.text("baseUrl") + fullPath,
+        errorPath: path,
+        method,
+        headers: cfg.get("headers"),
+        contentType: "with-body",
+        responseAs: responseAs != "" ? responseAs : "json"
+    }
+    if encodedBody != "" {
+        opts = opts.set("body", jsonValue(encodedBody))
+    }
+    if extraHeaders.kind() == "object" && extraHeaders.keys().length > 0 {
+        opts = opts.set("extraHeaders", extraHeaders)
+    }
+    res := typedRestRequest(opts, http)
+    return applyHint(res, path)
+}
+
+export func doRequestRawBody(
+    cfg: Json,
+    http: HttpHostServices,
+    method: string,
+    path: string,
+    rawBody: string,
+    extraHeaders: Json,
+    responseAs: string
+) Json {
+    var opts = Json {
+        vendor: "DO",
+        url: cfg.text("baseUrl") + path,
+        errorPath: path,
+        method,
+        headers: cfg.get("headers"),
+        contentType: "with-body",
+        responseAs: responseAs != "" ? responseAs : "json"
+    }
+    if rawBody != "" {
+        opts = opts.set("body", jsonValue(rawBody))
+    }
+    if extraHeaders.kind() == "object" && extraHeaders.keys().length > 0 {
+        opts = opts.set("extraHeaders", extraHeaders)
+    }
+    res := typedRestRequest(opts, http)
+    return applyHint(res, path)
+}
+
+export func doGet(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return doRequest(cfg, http, "GET", path, query, jsonValue(null), Json {}, "json")
+}
+
+export func doPost(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return doRequest(cfg, http, "POST", path, query, body, Json {}, "json")
+}
+
+export func doPut(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return doRequest(cfg, http, "PUT", path, query, body, Json {}, "json")
+}
+
+export func doPatch(cfg: Json, http: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return doRequest(cfg, http, "PATCH", path, query, body, Json {}, "json")
+}
+
+export func doDelete(cfg: Json, http: HttpHostServices, path: string, query: Json) Json {
+    return doRequest(cfg, http, "DELETE", path, query, jsonValue(null), Json {}, "json")
+}
+
+export func doDeleteBody(cfg: Json, http: HttpHostServices, path: string, body: Json, extraHeaders: Json) Json {
+    return doRequest(cfg, http, "DELETE", path, Json {}, body, extraHeaders, "json")
+}
+
+export func doExternalRequest(
+    http: HttpHostServices,
+    method: string,
+    url: string,
+    errorPath: string,
+    headers: Json,
+    body: string,
+    responseAs: string
+) Json {
+    var opts = Json {
+        vendor: "DO",
+        url,
+        errorPath: errorPath != "" ? errorPath : url,
+        method,
+        headers,
+        contentType: "with-body",
+        responseAs: responseAs != "" ? responseAs : "text"
+    }
+    if body != "" {
+        opts = opts.set("body", jsonValue(body))
+    }
+    return typedRestRequest(opts, http)
+}
+
+export func doGetAll(cfg: Json, http: HttpHostServices, path: string, key: string, opts: Json) Json {
+    pageSize := opts.num("pageSize") > 0 ? opts.num("pageSize") : 200
+    maxPages := opts.num("maxPages") > 0 ? opts.num("maxPages") : 250
+    partial := opts.flag("partial")
+    baseQuery := opts.get("query").kind() == "object" ? opts.get("query") : Json {}
+    extraHeaders := opts.get("headers").kind() == "object" ? opts.get("headers") : Json {}
+
+    var all: Json[] = []
+    var page = 1
+    for page <= maxPages {
+        var q = baseQuery.set("per_page", jsonValue(pageSize))
+        if page > 1 {
+            q = q.set("page", jsonValue(page))
+        }
+        res := doRequest(cfg, http, "GET", path, q, jsonValue(null), extraHeaders, "json")
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], status: res.num("status"), error: res.text("error") }
+        }
+        body := res.get("body")
+        rowsRes := rowsOf(body, key, path)
+        if !rowsRes.flag("ok") {
+            return Json { ok: false, items: [], status: res.num("status"), error: rowsRes.text("error") }
+        }
+        rows := rowsRes.rows("items")
+        for r in rows { all.push(r) }
+        if rows.length == 0 {
+            return Json { ok: true, items: all }
+        }
+        totalVal := reportedTotal(body)
+        var hasMore = false
+        if totalVal.present() {
+            hasMore = all.length < totalVal.asNum()
+        } else {
+            links := body.get("links")
+            pages := links.kind() == "object" ? links.get("pages") : jsonValue(null)
+            nextLink := pages.kind() == "object" ? pages.text("next") : ""
+            hasMore = nextLink != "" || rows.length >= pageSize
+        }
+        if !hasMore {
+            return Json { ok: true, items: all }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: all }
+    }
+    errJs := listTruncatedError("DO", path, all.length, maxPages, 0)
+    return Json { ok: false, items: [], error: errJs.errorMessage() }
+}
+
+export func orEmptyWhenAbsent(res: Json) Json {
+    if res.flag("ok") { return res }
+    if failedWithStatus(res, [403, 404]) {
+        return Json { ok: true, items: [] }
+    }
+    return res
+}
+
+export func tailExternalId(resourceId: string) string {
+    var colons = 0
+    var i = 0
+    n := len(resourceId)
+    for i < n {
+        if substring(resourceId, i, i + 1) == ":" {
+            colons = colons + 1
+            if colons == 2 {
+                return substring(resourceId, i + 1, n)
+            }
+        }
+        i = i + 1
+    }
+    return trim(resourceId)
+}

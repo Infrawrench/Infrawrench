@@ -1,0 +1,188 @@
+import { jsonField, jsonSet, jsonSubArray, jsonStrings } from "std/json"
+import { toUpper } from "std/str"
+import { setText, indexed, hasChoice } from "../services/form"
+import { editTarget } from "./Footer"
+import { resourcePath } from "./model"
+
+func childTarget(view: string, group: string, row: string) string {
+    var target = setText("{}","typeName",jsonField(group,"typeName"))
+    for key in ["accountId","pluginId"] {
+        value := jsonField(row,key)
+        target = setText(target,key,value == "" ? jsonField(view,key) : value)
+    }
+    target = setText(target,"resourceTypeId",jsonField(group,"id"))
+    if jsonField(group,"topLevel") != "true" { target = setText(target,"parentResourceId",jsonField(view,"resourceId")) }
+    target = setText(target,"child","true")
+    if row != "" {
+        target = setText(target,"displayName",jsonField(row,"displayName"))
+        target = setText(target,"name",jsonField(row,"displayName"))
+        target = setText(target,"id",jsonField(row,"id"))
+        target = setText(target,"resourceId",jsonField(row,"id"))
+    }
+    return target
+}
+
+func width(col: string) string {
+    size := jsonField(col,"width")
+    if size == "wide" { return "flex-1 min-w-36" }
+    return size == "narrow" ? "w-[104px] shrink-0" : size == "auto" ? "w-[200px] shrink-0" : "w-40 shrink-0"
+}
+
+func badge(tone: string) string {
+    if tone == "green" { return "bg-green-900 text-success-strong border-green-700" }
+    if tone == "yellow" { return "bg-yellow-900 text-warning-strong border-yellow-700" }
+    if tone == "red" { return "bg-red-900 text-danger-strong border-red-700" }
+    if tone == "blue" { return "bg-accent-muted text-accent-on-muted border-accent-muted-border" }
+    return "bg-surface-overlay text-on-surface-tertiary border-border-strong"
+}
+
+func ChildCell(cell: string) {
+    format := jsonField(cell,"format")
+    value := jsonField(cell,"value")
+    if format == "badge" {
+        return <span class={"px-2 py-0.5 rounded border text-[11px] font-semibold " + badge(jsonField(cell,"tone"))}>{value}</span>
+    }
+    if format == "proxy-status" {
+        return (
+            <div class="flex items-center gap-1.5 text-xs">
+                <icon name="cloud" class={jsonField(cell,"enabled") == "true" ? "size-3.5 text-warning" : "size-3.5 text-on-surface-faint"} />
+                <span>{value}</span>
+            </div>
+        )
+    }
+    return <span class={format == "mono" ? "truncate font-mono text-xs text-on-surface-secondary" : format == "ttl" ? "text-on-surface-tertiary" : "truncate"} title={value}>{value}</span>
+}
+
+func ChildRow(view: string, group: string, row: string, last: bool, modal: (kind: string, data: string) => void, open: (path: string, title: string) => void) {
+    action := jsonField(row,"action")
+    name := jsonField(row,"displayName")
+    target := childTarget(view,group,row)
+    canEdit := action == "edit"
+    return (
+        <div class={last ? "flex items-center text-sm" : "flex items-center text-sm border-b border-border"}>
+            {indexed(jsonSubArray(row,"cells")).map((cell) => (
+                <button disabled={action == ""} ariaLabel={cell.index == 0 && action != "" ? (canEdit ? "Edit " : "Open ") + name : jsonField(cell.data,"value")}
+                    class={width(cell.data) + " flex items-center text-left px-3 py-2 min-w-0 hover:bg-surface-overlay/50"}
+                    onClick={() => {
+                        if canEdit { modal("resource-edit",editTarget(target,jsonSubArray(group,"fields"),jsonField(row,"fields"))) }
+                        if action == "open" { open(resourcePath(target),name) }
+                    }}>
+                    <ChildCell cell={cell.data} />
+                </button>
+            ))}
+            {jsonField(row,"canDelete") != "false" ? (
+                <button title="Delete" ariaLabel={"Delete " + name} class="w-[84px] text-xs px-3 py-2 text-right text-on-surface-faint hover:text-danger shrink-0"
+                    onClick={() => { modal("resource-delete",target) }}>Delete</button>
+            ) : null}
+        </div>
+    )
+}
+
+func ChildTable(view: string, group: string, rows: string[], modal: (kind: string, data: string) => void, open: (path: string, title: string) => void) {
+    return (
+        <div class="border border-border rounded-lg overflow-x-auto flex flex-col">
+            <div class="flex items-center bg-surface-overlay/50 border-b border-border">
+                {jsonSubArray(group,"columns").map((column) => (
+                    <span class={width(column) + " text-left font-medium text-on-surface-muted text-xs px-3 py-2"}>{jsonField(column,"label")}</span>
+                ))}
+                <div class="w-[84px] shrink-0" />
+            </div>
+            {indexed(rows).map((entry) => (<ChildRow view={view} row={entry.data} group={group} last={entry.index == rows.length - 1} modal={modal} open={open} />))}
+        </div>
+    )
+}
+
+export func ChildTile(child: string, icon: string, subtitle: string, click: () => void) {
+    state := jsonField(jsonField(child,"status"),"status")
+    return (
+        <button disabled={jsonField(child,"nonInteractive") == "true"} class="relative flex flex-col items-start overflow-hidden w-36 h-36 rounded-xl bg-surface-raised border border-border hover:border-border-strong p-3 text-left gap-1"
+            onClick={click}>
+            <icon name={icon == "" ? "box" : icon} class="absolute -bottom-4 -right-4 size-16 opacity-10" />
+            <span class="text-sm font-medium text-on-surface whitespace-normal">{jsonField(child,"displayName")}</span>
+            {subtitle != "" ? (<span class="text-xs text-on-surface-muted whitespace-normal">{subtitle}</span>) : null}
+            {jsonStrings(jsonField(child,"showcase")).map((label) => (<span class="text-xs text-on-surface-muted truncate">{label}</span>))}
+            {state == "error" || state == "degraded" || state == "warning" ? (
+                <icon name="triangle-alert" class={state == "error" ? "size-4 text-danger" : "size-4 text-warning"} />
+            ) : null}
+        </button>
+    )
+}
+
+func ResourceGroup(view: string, group: string, open: (path: string, title: string) => void, modal: (kind: string, data: string) => void) {
+    rows := jsonSubArray(group,"rows")
+    create := jsonField(group,"create")
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex items-center justify-between">
+                <h3 class="text-xs font-semibold tracking-wide text-on-surface-muted">{toUpper(jsonField(group,"title"))}</h3>
+                {create != "" ? (
+                    <button class="text-xs text-on-surface-faint hover:text-accent" onClick={() => { modal("create-resource",childTarget(view,group,"")) }}>{create}</button>
+                ) : null}
+            </div>
+            {rows.length == 0 ? (<span class="text-xs text-on-surface-faint">{jsonField(group,"empty")}</span>) : jsonSubArray(group,"columns").length > 0 ? (
+                <ChildTable group={group} view={view} rows={rows} modal={modal} open={open} />
+            ) : (
+                <div class="flex flex-wrap gap-3">
+                    {rows.map((row) => (
+                        <ChildTile child={row} icon={jsonField(group,"icon")} subtitle="" click={() => { open(resourcePath(childTarget(view,group,row)),jsonField(row,"displayName")) }} />
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+func schemaAction(action: string, label: string) string {
+    return setText(jsonSet("{\"kind\":\"action\"}","action",action),"label",label)
+}
+
+func pillAction(row: string) string {
+    action := jsonField(row,"onClickAction")
+    return schemaAction(action != "" ? action : setText(row,"type","navigate-to-resource"),jsonField(row,"displayName"))
+}
+
+func firstBadge(row: string) string {
+    badges := jsonSubArray(row,"badges")
+    return badges.length > 0 ? jsonField(badges[0],"label") : ""
+}
+
+func SchemaGroup(group: string, dispatch: (action: string) => void) {
+    children := jsonSubArray(group,"items")
+    create := jsonField(group,"createAction")
+    label := jsonField(group,"createLabel") == "" ? "+ Create" : jsonField(group,"createLabel")
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex items-center justify-between">
+                <span class="text-xs font-semibold tracking-wide text-on-surface-muted">{toUpper(jsonField(group,"title"))}</span>
+                {create != "" ? (<button class="text-xs text-on-surface-faint hover:text-accent" onClick={() => { dispatch(schemaAction(create,label)) }}>{label}</button>) : null}
+            </div>
+            {children.length == 0 ? (<span class="text-xs text-on-surface-faint">{jsonField(group,"emptyText") == "" ? "No items yet." : jsonField(group,"emptyText")}</span>) : (
+                <div class="flex flex-wrap gap-3">
+                    {children.map((row) => (
+                        <ChildTile child={row} icon={jsonField(row,"iconKey")} subtitle={firstBadge(row)} click={() => { dispatch(pillAction(row)) }} />
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func visibleGroups(layout: string, tab: string) string[] {
+    var groups: string[] = []
+    for group in jsonSubArray(layout,"groups") {
+        if hasChoice(jsonSubArray(group,"tabs"),tab) { groups.push(group) }
+    }
+    return groups
+}
+
+export func ChildArea(view: string, schema: string, groups: string[], open: (path: string, title: string) => void, modal: (kind: string, data: string) => void, dispatch: (action: string) => void) {
+    return (
+        <div class="flex flex-col gap-6">
+            {jsonSubArray(schema,"children").length > 0 ? (
+                <SchemaGroup group={jsonSet("{\"title\":\"Children\"}","items",jsonField(schema,"children"))} dispatch={dispatch} />
+            ) : null}
+            {jsonSubArray(schema,"childGroups").map((group) => (<SchemaGroup group={group} dispatch={dispatch} />))}
+            {groups.map((group) => (<ResourceGroup view={view} group={group} open={open} modal={modal} />))}
+        </div>
+    )
+}

@@ -1,0 +1,28 @@
+import { jsonValue } from "std/json"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusFeedDeclaration() Json {
+    return Json {
+        url: "https://status.perplexity.com/api/v2/incidents.json",
+        format: "statuspage-v2",
+        statusPageUrl: "https://status.perplexity.com"
+    }
+}
+
+func mapComponent(name: string) Json {
+    if name == "API" {
+        return Json { services: [name], providerWide: true }
+    }
+    return jsonValue(null)
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    parsed := parseStatuspageIncidents(body, "https://status.perplexity.com", mapComponent)
+    var active: Json[] = []
+    for incident in parsed {
+        if incident.text("state") != "resolved" && incident.text("resolvedAt") == "" {
+            active.push(incident)
+        }
+    }
+    return active
+}

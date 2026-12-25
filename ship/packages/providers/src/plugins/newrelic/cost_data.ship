@@ -1,0 +1,625 @@
+import { jsonValue } from "std/json"
+import { split, join, padStart, substring, len } from "std/str"
+import { round, min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, sorted, compareText } from "std/collections"
+import { numberText } from "std/intl"
+import { listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { isPermissionError, runNrql } from "./api"
+import {
+    productDataIngest,
+    productFullPlatformUsers,
+    productCoreUsers,
+    productCoreCompute,
+    productAdvancedCompute,
+    productSyntheticChecks
+} from "./rates"
+
+func dayMs() number { return 86400000 }
+func maxNrqlFacets() number { return 5000 }
+
+func round6(n: number) number {
+    return round(n * 1000000) / 1000000
+}
+
+export func monthsCovering(fromDate: string, toDate: string) Json[] {
+    fParts := split(fromDate, "-")
+    tParts := split(toDate, "-")
+    if fParts.length < 2 || tParts.length < 2 { return [] }
+    fy := parseNumber(fParts[0])
+    fm := parseNumber(fParts[1])
+    ty := parseNumber(tParts[0])
+    tm := parseNumber(tParts[1])
+    if !finite(fy) || !finite(fm) || !finite(ty) || !finite(tm) { return [] }
+    var out: Json[] = []
+    var y = fy
+    var m = fm
+    for y < ty || (y == ty && m <= tm) {
+        ny := m == 12 ? y + 1 : y
+        nm := m == 12 ? 1 : m + 1
+        out.push(Json {
+            start: "" + y + "-" + padStart("" + m, 2, "0") + "-01",
+            end: "" + ny + "-" + padStart("" + nm, 2, "0") + "-01"
+        })
+        y = ny
+        m = nm
+    }
+    return out
+}
+
+export func monthClause(month: Json, nowMs: number) string {
+    endStr := month.text("end")
+    endMs := isoMillis(endStr + "T00:00:00Z")
+    untilPart := endMs > nowMs ? "now" : "'" + endStr + " 00:00:00'"
+    return "SINCE '" + month.text("start") + " 00:00:00' UNTIL " + untilPart + " WITH TIMEZONE 'UTC'"
+}
+
+func dateOfRow(row: Json) string {
+    if row.get("beginTimeSeconds").kind() != "number" { return "" }
+    iso := isoFromMillis(row.num("beginTimeSeconds") * 1000)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+}
+
+func numOf(val: Json) number {
+    if val.kind() == "number" && finite(val.asNum()) { return val.asNum() }
+    return 0
+}
+
+export func facetValue(row: Json, name: string, idx: number) string {
+    direct := row.get(name)
+    if direct.present() && direct.kind() != "null" {
+        return direct.asText()
+    }
+    facet := row.get("facet")
+    if facet.kind() == "array" {
+        item := facet.at(idx)
+        return item.present() && item.kind() != "null" ? item.asText() : ""
+    }
+    if idx == 0 && (facet.kind() == "string" || facet.kind() == "number") {
+        return facet.asText()
+    }
+    return ""
+}
+
+func requireAllFacets(results: Json[], facets: string[]) Json {
+    seen := dict<bool>()
+    for row in results {
+        var parts: string[] = []
+        var i = 0
+        for i < facets.length {
+            parts.push(facetValue(row, facets[i], i))
+            i = i + 1
+        }
+        seen.put(join(parts, "\u0000"), true)
+    }
+    if seen.size() < maxNrqlFacets() {
+        return Json { ok: true }
+    }
+    truncErr := listTruncatedError("New Relic", "NrConsumption", seen.size(), 0, maxNrqlFacets())
+    return Json { ok: false, error: truncErr.errorMessage() }
+}
+
+func inRange(dateStr: string, dateRange: Json) bool {
+    return dateStr >= dateRange.text("fromDate") && dateStr <= dateRange.text("toDate")
+}
+
+func daysOf(month: Json, nowMs: number) string[] {
+    var out: string[] = []
+    startMs := isoMillis(month.text("start") + "T00:00:00Z")
+    endMs := min(isoMillis(month.text("end") + "T00:00:00Z"), nowMs + dayMs())
+    var t = startMs
+    for t < endMs {
+        iso := isoFromMillis(t)
+        if len(iso) >= 10 { out.push(substring(iso, 0, 10)) }
+        t = t + dayMs()
+    }
+    return out
+}
+
+export func dailyIncrements(days: string[], mtdByDay: Json) Json {
+    var out = Json {}
+    var previous = 0
+    var carried = 0
+    for day in days {
+        reported := mtdByDay.get(day)
+        if reported.kind() == "number" {
+            carried = max(carried, reported.asNum())
+        }
+        out = out.set(day, jsonValue(max(0, carried - previous)))
+        previous = carried
+    }
+    return out
+}
+
+func ingestRows(
+    ctx: Json,
+    httpService: HttpHostServices,
+    usageAccountId: number,
+    rates: Json,
+    month: Json,
+    dateRange: Json,
+    nowMs: number
+) Json {
+    nrql := "SELECT sum(GigabytesIngested) AS 'gb' FROM NrConsumption WHERE productLine = 'DataPlatform' FACET consumingAccountId, consumingAccountName, usageMetric " + monthClause(month, nowMs) + " TIMESERIES 1 day LIMIT MAX"
+    res := runNrql(ctx, httpService, usageAccountId, nrql, 120)
+    if !res.flag("ok") { return res }
+    results := res.rows("rows")
+    fCheck := requireAllFacets(results, ["consumingAccountId", "consumingAccountName", "usageMetric"])
+    if !fCheck.flag("ok") { return fCheck }
+
+    var cells: Json[] = []
+    var totals = Json {}
+    for row in results {
+        dateStr := dateOfRow(row)
+        gb := numOf(row.get("gb"))
+        if dateStr == "" || gb <= 0 { continue }
+        cells.push(Json {
+            date: dateStr,
+            accountId: facetValue(row, "consumingAccountId", 0),
+            accountName: facetValue(row, "consumingAccountName", 1),
+            source: facetValue(row, "usageMetric", 2),
+            gb
+        })
+        prevTotal := totals.get(dateStr).kind() == "number" ? totals.num(dateStr) : 0
+        totals = totals.set(dateStr, jsonValue(prevTotal + gb))
+    }
+
+    freeGb := rates.num("freeGbPerMonth")
+    dataRate := rates.num("dataPerGb")
+    var billableByDay = Json {}
+    var cumulative = 0
+    for day in daysOf(month, nowMs) {
+        before := max(0, cumulative - freeGb)
+        dayTotal := totals.get(day).kind() == "number" ? totals.num(day) : 0
+        cumulative = cumulative + dayTotal
+        after := max(0, cumulative - freeGb)
+        billableByDay = billableByDay.set(day, jsonValue(after - before))
+    }
+
+    regionId := ctx.get("region").text("id")
+    var rows: Json[] = []
+    for c in cells {
+        dateStr := c.text("date")
+        if !inRange(dateStr, dateRange) { continue }
+        total := totals.get(dateStr).kind() == "number" ? totals.num(dateStr) : 0
+        dayBillable := billableByDay.get(dateStr).kind() == "number" ? billableByDay.num(dateStr) : 0
+        gb := c.num("gb")
+        billable := total > 0 ? (dayBillable * gb) / total : 0
+        var tags = Json {}
+        accId := c.text("accountId")
+        if accId != "" {
+            accName := c.text("accountName")
+            tags = tags.set("account", jsonValue(accName != "" ? accName : accId))
+            tags = tags.set("accountId", jsonValue(accId))
+        }
+        src := c.text("source")
+        if src != "" { tags = tags.set("source", jsonValue(src)) }
+        rows.push(Json {
+            date: dateStr,
+            service: productDataIngest(),
+            region: regionId,
+            tags,
+            currency: "USD",
+            amount: round6(billable * dataRate),
+            usageAmount: round6(gb),
+            usageUnit: "GB"
+        })
+    }
+    return Json { ok: true, rows }
+}
+
+func computeRows(
+    ctx: Json,
+    httpService: HttpHostServices,
+    usageAccountId: number,
+    rates: Json,
+    month: Json,
+    dateRange: Json,
+    nowMs: number
+) Json {
+    var metrics: string[] = []
+    hasCore := rates.get("coreCcu").kind() == "number"
+    hasAdv := rates.get("advancedCcu").kind() == "number"
+    if hasCore { metrics.push("'CoreCCU'") }
+    if hasAdv { metrics.push("'AdvancedCCU'") }
+    if metrics.length == 0 { return Json { ok: true, rows: [] } }
+
+    nrql := "SELECT sum(consumption) AS 'ccu' FROM NrConsumption WHERE metric IN (" + join(metrics, ", ") + ") FACET metric, dimension_productCapability, consumingAccountId, consumingAccountName " + monthClause(month, nowMs) + " TIMESERIES 1 day LIMIT MAX"
+    res := runNrql(ctx, httpService, usageAccountId, nrql, 120)
+    if !res.flag("ok") { return res }
+    results := res.rows("rows")
+    fCheck := requireAllFacets(results, ["metric", "dimension_productCapability", "consumingAccountId", "consumingAccountName"])
+    if !fCheck.flag("ok") { return fCheck }
+
+    regionId := ctx.get("region").text("id")
+    var rows: Json[] = []
+    for row in results {
+        dateStr := dateOfRow(row)
+        ccu := numOf(row.get("ccu"))
+        if dateStr == "" || ccu <= 0 || !inRange(dateStr, dateRange) { continue }
+        metric := facetValue(row, "metric", 0)
+        advanced := metric == "AdvancedCCU"
+        if advanced && !hasAdv { continue }
+        if !advanced && !hasCore { continue }
+        rate := advanced ? rates.num("advancedCcu") : rates.num("coreCcu")
+        capability := facetValue(row, "dimension_productCapability", 1)
+        accId := facetValue(row, "consumingAccountId", 2)
+        accName := facetValue(row, "consumingAccountName", 3)
+        var tags = Json {}
+        if accId != "" {
+            tags = tags.set("account", jsonValue(accName != "" ? accName : accId))
+            tags = tags.set("accountId", jsonValue(accId))
+        }
+        if capability != "" { tags = tags.set("capability", jsonValue(capability)) }
+        rows.push(Json {
+            date: dateStr,
+            service: advanced ? productAdvancedCompute() : productCoreCompute(),
+            region: regionId,
+            tags,
+            currency: "USD",
+            amount: round6(ccu * rate),
+            usageAmount: round6(ccu),
+            usageUnit: "CCU"
+        })
+    }
+    return Json { ok: true, rows }
+}
+
+func mtdRows(
+    ctx: Json,
+    httpService: HttpHostServices,
+    usageAccountId: number,
+    rates: Json,
+    month: Json,
+    dateRange: Json,
+    nowMs: number
+) Json {
+    clause := monthClause(month, nowMs)
+    uRes := runNrql(
+        ctx,
+        httpService,
+        usageAccountId,
+        "SELECT latest(FullPlatformUsersBillable) AS 'full', latest(FullUsersBillable) AS 'legacyFull', latest(CoreUsersBillable) AS 'core' FROM NrMTDConsumption " + clause + " TIMESERIES 1 day",
+        60
+    )
+    if !uRes.flag("ok") { return uRes }
+    sRes := runNrql(
+        ctx,
+        httpService,
+        usageAccountId,
+        "SELECT latest(billableConsumption) AS 'billable' FROM NrMTDConsumption WHERE metric = 'SyntheticChecks' " + clause + " TIMESERIES 1 day",
+        60
+    )
+    if !sRes.flag("ok") { return sRes }
+
+    var fullMap = Json {}
+    var coreMap = Json {}
+    for r in uRes.rows("rows") {
+        dateStr := dateOfRow(r)
+        if dateStr == "" { continue }
+        fVal := r.get("full").kind() == "number" && finite(r.num("full"))
+            ? r.get("full")
+            : (r.get("legacyFull").kind() == "number" && finite(r.num("legacyFull")) ? r.get("legacyFull") : jsonValue(null))
+        if fVal.kind() == "number" { fullMap = fullMap.set(dateStr, fVal) }
+        cVal := r.get("core")
+        if cVal.kind() == "number" && finite(cVal.asNum()) { coreMap = coreMap.set(dateStr, cVal) }
+    }
+    var checkMap = Json {}
+    for r in sRes.rows("rows") {
+        dateStr := dateOfRow(r)
+        if dateStr == "" { continue }
+        bVal := r.get("billable")
+        if bVal.kind() == "number" && finite(bVal.asNum()) { checkMap = checkMap.set(dateStr, bVal) }
+    }
+
+    days := daysOf(month, nowMs)
+    regionId := ctx.get("region").text("id")
+    var out: Json[] = []
+
+    specs := [
+        Json { inc: dailyIncrements(days, fullMap), service: productFullPlatformUsers(), rate: rates.num("fullPlatformUser"), unit: "Users" },
+        Json { inc: dailyIncrements(days, coreMap), service: productCoreUsers(), rate: rates.num("coreUser"), unit: "Users" },
+        Json { inc: dailyIncrements(days, checkMap), service: productSyntheticChecks(), rate: rates.num("syntheticCheck"), unit: "Checks" }
+    ]
+    for sp in specs {
+        inc := sp.get("inc")
+        service := sp.text("service")
+        rate := sp.num("rate")
+        unit := sp.text("unit")
+        for day in days {
+            qty := inc.num(day)
+            if qty <= 0 || !inRange(day, dateRange) { continue }
+            out.push(Json {
+                date: day,
+                service,
+                region: regionId,
+                currency: "USD",
+                amount: round6(qty * rate),
+                usageAmount: round6(qty),
+                usageUnit: unit
+            })
+        }
+    }
+    return Json { ok: true, rows: out }
+}
+
+func rowAggKey(r: Json) string {
+    tags := r.get("tags")
+    var normTags = Json {}
+    if tags.kind() == "object" {
+        for k in sorted(tags.keys(), (a: string, b: string) => compareText(a, b)) {
+            normTags = normTags.set(k, tags.get(k))
+        }
+    }
+    return Json {
+        date: r.text("date"),
+        service: r.text("service"),
+        region: r.text("region"),
+        tags: normTags,
+        usageUnit: r.text("usageUnit")
+    }.encode()
+}
+
+func aggregateRows(rows: Json[]) Json[] {
+    var keys: string[] = []
+    byKey := dict<Json>()
+    for r in rows {
+        k := rowAggKey(r)
+        if byKey.has(k) {
+            existing := byKey.getOr(k, r)
+            nextAmt := round6(existing.num("amount") + r.num("amount"))
+            nextUsage := round6(existing.num("usageAmount") + r.num("usageAmount"))
+            updated := existing.set("amount", jsonValue(nextAmt)).set("usageAmount", jsonValue(nextUsage))
+            byKey.put(k, updated)
+        } else {
+            keys.push(k)
+            byKey.put(k, r)
+        }
+    }
+    var out: Json[] = []
+    for k in keys {
+        out.push(byKey.getOr(k, Json {}))
+    }
+    return out
+}
+
+func usageDeniedMessage(usageAccountId: number) string {
+    return "The New Relic user key cannot query usage in account " + usageAccountId + ". Pick the organization's parent (or reporting) account as the usage account, and use a key whose user can query data in it."
+}
+
+export func fetchNewRelicCostData(
+    ctx: Json,
+    httpService: HttpHostServices,
+    usageAccountId: number,
+    rates: Json,
+    dateRange: Json,
+    nowMs: number
+) Json {
+    effNow := nowMs > 0 ? nowMs : now()
+    var rows: Json[] = []
+    for month in monthsCovering(dateRange.text("fromDate"), dateRange.text("toDate")) {
+        if isoMillis(month.text("start") + "T00:00:00Z") > effNow { break }
+        inRes := ingestRows(ctx, httpService, usageAccountId, rates, month, dateRange, effNow)
+        if !inRes.flag("ok") {
+            if isPermissionError(inRes) {
+                return Json { ok: false, isSetupError: true, rows: [], error: usageDeniedMessage(usageAccountId) }
+            }
+            return Json { ok: false, rows: [], error: inRes.text("error") }
+        }
+        for r in inRes.rows("rows") { rows.push(r) }
+
+        compRes := computeRows(ctx, httpService, usageAccountId, rates, month, dateRange, effNow)
+        if !compRes.flag("ok") {
+            if isPermissionError(compRes) {
+                return Json { ok: false, isSetupError: true, rows: [], error: usageDeniedMessage(usageAccountId) }
+            }
+            return Json { ok: false, rows: [], error: compRes.text("error") }
+        }
+        for r in compRes.rows("rows") { rows.push(r) }
+
+        mRes := mtdRows(ctx, httpService, usageAccountId, rates, month, dateRange, effNow)
+        if !mRes.flag("ok") {
+            if isPermissionError(mRes) {
+                return Json { ok: false, isSetupError: true, rows: [], error: usageDeniedMessage(usageAccountId) }
+            }
+            return Json { ok: false, rows: [], error: mRes.text("error") }
+        }
+        for r in mRes.rows("rows") { rows.push(r) }
+    }
+    return Json { ok: true, rows: aggregateRows(rows) }
+}
+
+func fmtUsageNum(n: number, digits: number) string {
+    return numberText(n, "en-US", "", 0, digits)
+}
+
+export func fetchUsageSummary(ctx: Json, httpService: HttpHostServices, usageAccountId: number, rates: Json, nowMs: number) Json {
+    effNow := nowMs > 0 ? nowMs : now()
+    iso := isoFromMillis(effNow)
+    month := len(iso) >= 7 ? substring(iso, 0, 7) : ""
+    since := "SINCE this month WITH TIMEZONE 'UTC'"
+
+    mtdRes := runNrql(
+        ctx,
+        httpService,
+        usageAccountId,
+        "SELECT latest(GigabytesIngested) AS 'gb', latest(GigabytesIngestedBillable) AS 'billableGb', latest(FullPlatformUsersBillable) AS 'full', latest(FullUsersBillable) AS 'legacyFull', latest(CoreUsersBillable) AS 'core', latest(BasicUsersBillable) AS 'basic' FROM NrMTDConsumption " + since,
+        60
+    )
+    if !mtdRes.flag("ok") {
+        return Json { ok: false, summary: null, error: mtdRes.text("error") }
+    }
+    compRes := runNrql(
+        ctx,
+        httpService,
+        usageAccountId,
+        "SELECT latest(consumption) AS 'ccu' FROM NrMTDConsumption WHERE metric IN ('CoreCCU', 'AdvancedCCU') FACET metric " + since,
+        60
+    )
+    synthRes := runNrql(
+        ctx,
+        httpService,
+        usageAccountId,
+        "SELECT latest(freeConsumption) AS 'free', latest(billableConsumption) AS 'billable' FROM NrMTDConsumption WHERE metric = 'SyntheticChecks' " + since,
+        60
+    )
+    accRes := runNrql(
+        ctx,
+        httpService,
+        usageAccountId,
+        "SELECT sum(GigabytesIngested) AS 'gb' FROM NrConsumption WHERE productLine = 'DataPlatform' FACET consumingAccountName " + since + " LIMIT 25",
+        60
+    )
+    srcRes := runNrql(
+        ctx,
+        httpService,
+        usageAccountId,
+        "SELECT sum(GigabytesIngested) AS 'gb' FROM NrConsumption WHERE productLine = 'DataPlatform' FACET usageMetric " + since + " LIMIT 25",
+        60
+    )
+
+    mtdRowsList := mtdRes.rows("rows")
+    m := mtdRowsList.length > 0 ? mtdRowsList[0] : Json {}
+    var summary = Json { month, costs: [], totalCost: 0, byAccount: [], bySource: [] }
+
+    hasGb := m.get("gb").kind() == "number" && finite(m.num("gb"))
+    gb := hasGb ? m.num("gb") : 0
+    hasBillableGb := m.get("billableGb").kind() == "number" && finite(m.num("billableGb"))
+    billableGb := hasBillableGb ? m.num("billableGb") : (hasGb ? max(0, gb - rates.num("freeGbPerMonth")) : 0)
+
+    hasFull := (m.get("full").kind() == "number" && finite(m.num("full"))) ||
+        (m.get("legacyFull").kind() == "number" && finite(m.num("legacyFull")))
+    full := m.get("full").kind() == "number" && finite(m.num("full"))
+        ? m.num("full")
+        : (m.get("legacyFull").kind() == "number" ? m.num("legacyFull") : 0)
+    hasCore := m.get("core").kind() == "number" && finite(m.num("core"))
+    core := hasCore ? m.num("core") : 0
+    hasBasic := m.get("basic").kind() == "number" && finite(m.num("basic"))
+
+    if hasGb {
+        summary = summary.set("gigabytesIngested", jsonValue(gb))
+        summary = summary.set("billableGigabytes", jsonValue(billableGb))
+    } else if hasBillableGb {
+        summary = summary.set("billableGigabytes", jsonValue(billableGb))
+    }
+    if hasFull { summary = summary.set("fullPlatformUsers", jsonValue(full)) }
+    if hasCore { summary = summary.set("coreUsers", jsonValue(core)) }
+    if hasBasic { summary = summary.set("basicUsers", jsonValue(m.num("basic"))) }
+
+    var hasCoreCcu = false
+    var coreCcu = 0
+    var hasAdvCcu = false
+    var advCcu = 0
+    if compRes.flag("ok") {
+        for row in compRes.rows("rows") {
+            metric := facetValue(row, "metric", 0)
+            if row.get("ccu").kind() != "number" || !finite(row.num("ccu")) { continue }
+            ccu := row.num("ccu")
+            if metric == "CoreCCU" {
+                hasCoreCcu = true
+                coreCcu = ccu
+                summary = summary.set("coreCcu", jsonValue(ccu))
+            }
+            if metric == "AdvancedCCU" {
+                hasAdvCcu = true
+                advCcu = ccu
+                summary = summary.set("advancedCcu", jsonValue(ccu))
+            }
+        }
+    }
+
+    var synthRows: Json[] = []
+    if synthRes.flag("ok") { synthRows = synthRes.rows("rows") }
+    s := synthRows.length > 0 ? synthRows[0] : Json {}
+    hasIncluded := s.get("free").kind() == "number" && finite(s.num("free"))
+    included := hasIncluded ? s.num("free") : 0
+    hasBillableChecks := s.get("billable").kind() == "number" && finite(s.num("billable"))
+    billableChecks := hasBillableChecks ? s.num("billable") : 0
+    if hasIncluded { summary = summary.set("syntheticChecksIncluded", jsonValue(included)) }
+    if hasBillableChecks { summary = summary.set("syntheticChecksBillable", jsonValue(billableChecks)) }
+
+    var costs: Json[] = []
+    var totalCost = 0
+    if hasGb {
+        amt := billableGb * rates.num("dataPerGb")
+        totalCost = totalCost + amt
+        costs.push(Json {
+            product: productDataIngest(),
+            usage: fmtUsageNum(gb, 2) + " GB (" + fmtUsageNum(billableGb, 2) + " GB billable)",
+            amount: amt
+        })
+    }
+    if hasFull {
+        amt := full * rates.num("fullPlatformUser")
+        totalCost = totalCost + amt
+        costs.push(Json {
+            product: productFullPlatformUsers(),
+            usage: fmtUsageNum(full, 0),
+            amount: amt
+        })
+    }
+    if hasCore {
+        amt := core * rates.num("coreUser")
+        totalCost = totalCost + amt
+        costs.push(Json {
+            product: productCoreUsers(),
+            usage: fmtUsageNum(core, 0),
+            amount: amt
+        })
+    }
+    if hasCoreCcu {
+        var row = Json { product: productCoreCompute(), usage: fmtUsageNum(coreCcu, 2) + " CCU" }
+        if rates.get("coreCcu").kind() == "number" {
+            amt := coreCcu * rates.num("coreCcu")
+            totalCost = totalCost + amt
+            row = row.set("amount", jsonValue(amt))
+        }
+        costs.push(row)
+    }
+    if hasAdvCcu {
+        var row = Json { product: productAdvancedCompute(), usage: fmtUsageNum(advCcu, 2) + " CCU" }
+        if rates.get("advancedCcu").kind() == "number" {
+            amt := advCcu * rates.num("advancedCcu")
+            totalCost = totalCost + amt
+            row = row.set("amount", jsonValue(amt))
+        }
+        costs.push(row)
+    }
+    if hasBillableChecks {
+        amt := billableChecks * rates.num("syntheticCheck")
+        totalCost = totalCost + amt
+        costs.push(Json {
+            product: productSyntheticChecks(),
+            usage: fmtUsageNum(billableChecks, 0) + " billable (" + fmtUsageNum(included, 0) + " included)",
+            amount: amt
+        })
+    }
+
+    var byAccount: Json[] = []
+    if accRes.flag("ok") {
+        for r in accRes.rows("rows") {
+            accName := facetValue(r, "consumingAccountName", 0)
+            g := numOf(r.get("gb"))
+            if accName != "" && g > 0 {
+                byAccount.push(Json { account: accName, gigabytes: g })
+            }
+        }
+    }
+    var bySource: Json[] = []
+    if srcRes.flag("ok") {
+        for r in srcRes.rows("rows") {
+            srcName := facetValue(r, "usageMetric", 0)
+            g := numOf(r.get("gb"))
+            if srcName != "" && g > 0 {
+                bySource.push(Json { source: srcName, gigabytes: g })
+            }
+        }
+    }
+
+    summary = summary.set("costs", jsonValue(costs))
+    summary = summary.set("totalCost", jsonValue(round6(totalCost)))
+    summary = summary.set("byAccount", jsonValue(byAccount))
+    summary = summary.set("bySource", jsonValue(bySource))
+    return Json { ok: true, summary }
+}

@@ -1,0 +1,312 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { finite, parseNumber } from "std/math"
+import { join, trim } from "std/str"
+
+export func pluginId() string {
+    return "twilio"
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json
+) Json {
+    nowStr := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            clean = clean.set(k, v)
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.get(k)
+            if !v.present() || v.kind() == "null" { continue }
+            t := v.asText()
+            if t != "" {
+                resolved = resolved.set(k, jsonValue(t))
+            }
+        }
+    }
+    label := displayName != "" ? displayName : externalId
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: label,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+}
+
+export func isoDate(raw: string) string {
+    if raw == "" { return "" }
+    ms := isoMillis(raw)
+    return finite(ms) ? isoFromMillis(ms) : ""
+}
+
+export func parseNumVal(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if val.kind() == "string" {
+        t := trim(val.asText())
+        if t == "" { return jsonValue(null) }
+        n := parseNumber(t)
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+export func capabilityList(caps: Json) string {
+    if caps.kind() != "object" { return "" }
+    var out: string[] = []
+    if caps.flag("voice") { out.push("Voice") }
+    if caps.flag("sms") { out.push("SMS") }
+    if caps.flag("mms") { out.push("MMS") }
+    if caps.flag("fax") { out.push("Fax") }
+    return join(out, ", ")
+}
+
+export func mapAccount(accountId: string, a: Json, summary: Json, authMode: string) Json {
+    sid := a.text("sid")
+    friendlyName := a.text("friendly_name")
+    var fields = Json {
+        friendlyName,
+        accountSid: sid,
+        "type": a.text("type"),
+        status: a.text("status"),
+        authMode: authMode == "api-key" ? "API key" : "Auth token",
+        createdAt: isoDate(a.text("date_created"))
+    }
+    if summary.kind() == "object" {
+        if summary.get("balance").kind() == "number" {
+            fields = fields.set("balance", summary.get("balance"))
+        }
+        if summary.text("currency") != "" {
+            fields = fields.set("currency", jsonValue(summary.text("currency")))
+        }
+        if summary.get("monthToDate").kind() == "number" {
+            fields = fields.set("monthToDate", summary.get("monthToDate"))
+        }
+        if summary.get("lastMonth").kind() == "number" {
+            fields = fields.set("lastMonth", summary.get("lastMonth"))
+        }
+        if summary.text("priceUnit") != "" {
+            fields = fields.set("priceUnit", jsonValue(summary.text("priceUnit")))
+        }
+        if summary.get("subaccountCount").kind() == "number" {
+            fields = fields.set("subaccountCount", summary.get("subaccountCount"))
+        }
+    }
+    return makeInstance(accountId, "account", sid, friendlyName != "" ? friendlyName : sid, fields, Json { accountSid: sid })
+}
+
+export func mapSubaccount(accountId: string, a: Json) Json {
+    sid := a.text("sid")
+    friendlyName := a.text("friendly_name")
+    fields := Json {
+        friendlyName,
+        status: a.text("status"),
+        accountSid: sid,
+        "type": a.text("type"),
+        ownerAccountSid: a.text("owner_account_sid"),
+        createdAt: isoDate(a.text("date_created")),
+        updatedAt: isoDate(a.text("date_updated"))
+    }
+    return makeInstance(accountId, "subaccount", sid, friendlyName != "" ? friendlyName : sid, fields, Json { accountSid: sid })
+}
+
+func messagingServiceUnread(found: bool, owner: string, ctx: Json) string {
+    if found { return "" }
+    mainSid := ctx.text("mainAccountSid")
+    if owner != "" && owner != mainSid {
+        return "The subaccount's messaging services are not read"
+    }
+    return ctx.flag("membershipComplete") ? "" : "This credential may not read messaging services"
+}
+
+export func mapPhoneNumber(accountId: string, p: Json, ctx: Json) Json {
+    sid := p.text("sid")
+    owner := p.text("account_sid")
+    mainSid := ctx.text("mainAccountSid")
+    serviceMap := ctx.get("messagingServiceOf")
+    service := serviceMap.kind() == "object" ? serviceMap.get(sid) : jsonValue(null)
+    hasService := service.kind() == "object"
+    phoneNum := p.text("phone_number")
+    friendlyName := p.text("friendly_name")
+    display := (friendlyName != "" && friendlyName != phoneNum) ? (phoneNum != "" ? phoneNum : sid) + " (" + friendlyName + ")" : (phoneNum != "" ? phoneNum : sid)
+
+    caps := p.get("capabilities")
+    subNames := ctx.get("subaccountNames")
+    subName := (owner != "" && owner != mainSid && subNames.kind() == "object") ? subNames.text(owner) : ""
+
+    var fields = Json {
+        phoneNumber: phoneNum,
+        friendlyName,
+        "type": p.text("type"),
+        capabilities: capabilityList(caps),
+        isoCountry: ctx.text("isoCountry"),
+        voiceUrl: p.text("voice_url"),
+        voiceMethod: p.text("voice_method"),
+        voiceFallbackUrl: p.text("voice_fallback_url"),
+        smsUrl: p.text("sms_url"),
+        smsMethod: p.text("sms_method"),
+        smsFallbackUrl: p.text("sms_fallback_url"),
+        statusCallback: p.text("status_callback"),
+        voiceApplicationSid: p.text("voice_application_sid"),
+        smsApplicationSid: p.text("sms_application_sid"),
+        trunkSid: p.text("trunk_sid"),
+        messagingServiceSid: hasService ? service.text("sid") : "",
+        messagingServiceName: hasService ? service.text("name") : "",
+        messagingServiceUnread: messagingServiceUnread(hasService, owner, ctx),
+        ownerAccountSid: owner,
+        subaccountSid: (owner != "" && owner != mainSid) ? owner : "",
+        subaccountName: subName,
+        origin: p.text("origin"),
+        status: p.text("status"),
+        emergencyStatus: p.text("emergency_status"),
+        addressRequirements: p.text("address_requirements"),
+        createdAt: isoDate(p.text("date_created"))
+    }
+    if caps.kind() == "object" {
+        if caps.get("voice").kind() == "boolean" { fields = fields.set("voice", caps.get("voice")) }
+        if caps.get("sms").kind() == "boolean" { fields = fields.set("sms", caps.get("sms")) }
+        if caps.get("mms").kind() == "boolean" { fields = fields.set("mms", caps.get("mms")) }
+    }
+    if ctx.get("monthlyPrice").kind() == "number" {
+        fields = fields.set("monthlyPrice", ctx.get("monthlyPrice"))
+        if ctx.text("priceUnit") != "" {
+            fields = fields.set("priceUnit", jsonValue(ctx.text("priceUnit")))
+        }
+    }
+    var outputs = Json { phoneNumberSid: sid }
+    if phoneNum != "" {
+        outputs = outputs.set("phoneNumber", jsonValue(phoneNum))
+    }
+    return makeInstance(accountId, "phone-number", sid, display, fields, outputs)
+}
+
+export func mapMessagingService(accountId: string, s: Json, senderCount: Json) Json {
+    sid := s.text("sid")
+    friendlyName := s.text("friendly_name")
+    var fields = Json {
+        friendlyName,
+        serviceSid: sid,
+        usecase: s.text("usecase"),
+        inboundRequestUrl: s.text("inbound_request_url"),
+        fallbackUrl: s.text("fallback_url"),
+        statusCallback: s.text("status_callback"),
+        createdAt: isoDate(s.text("date_created")),
+        updatedAt: isoDate(s.text("date_updated"))
+    }
+    if senderCount.kind() == "number" {
+        fields = fields.set("senderCount", senderCount)
+    }
+    if s.get("sticky_sender").kind() == "boolean" { fields = fields.set("stickySender", s.get("sticky_sender")) }
+    if s.get("smart_encoding").kind() == "boolean" { fields = fields.set("smartEncoding", s.get("smart_encoding")) }
+    if s.get("mms_converter").kind() == "boolean" { fields = fields.set("mmsConverter", s.get("mms_converter")) }
+    if s.get("fallback_to_long_code").kind() == "boolean" { fields = fields.set("fallbackToLongCode", s.get("fallback_to_long_code")) }
+    if s.get("area_code_geomatch").kind() == "boolean" { fields = fields.set("areaCodeGeomatch", s.get("area_code_geomatch")) }
+    if s.get("validity_period").kind() == "number" { fields = fields.set("validityPeriod", s.get("validity_period")) }
+    if s.get("use_inbound_webhook_on_number").kind() == "boolean" { fields = fields.set("useInboundWebhookOnNumber", s.get("use_inbound_webhook_on_number")) }
+    if s.get("us_app_to_person_registered").kind() == "boolean" { fields = fields.set("usA2pRegistered", s.get("us_app_to_person_registered")) }
+    return makeInstance(accountId, "messaging-service", sid, friendlyName != "" ? friendlyName : sid, fields, Json { messagingServiceSid: sid })
+}
+
+export func mapVerifyService(accountId: string, s: Json) Json {
+    sid := s.text("sid")
+    friendlyName := s.text("friendly_name")
+    var fields = Json {
+        friendlyName,
+        serviceSid: sid,
+        defaultTemplateSid: s.text("default_template_sid"),
+        createdAt: isoDate(s.text("date_created")),
+        updatedAt: isoDate(s.text("date_updated"))
+    }
+    if s.get("code_length").kind() == "number" { fields = fields.set("codeLength", s.get("code_length")) }
+    if s.get("lookup_enabled").kind() == "boolean" { fields = fields.set("lookupEnabled", s.get("lookup_enabled")) }
+    if s.get("skip_sms_to_landlines").kind() == "boolean" { fields = fields.set("skipSmsToLandlines", s.get("skip_sms_to_landlines")) }
+    if s.get("dtmf_input_required").kind() == "boolean" { fields = fields.set("dtmfInputRequired", s.get("dtmf_input_required")) }
+    if s.get("do_not_share_warning_enabled").kind() == "boolean" { fields = fields.set("doNotShareWarningEnabled", s.get("do_not_share_warning_enabled")) }
+    if s.get("custom_code_enabled").kind() == "boolean" { fields = fields.set("customCodeEnabled", s.get("custom_code_enabled")) }
+    if s.get("psd2_enabled").kind() == "boolean" { fields = fields.set("psd2Enabled", s.get("psd2_enabled")) }
+    return makeInstance(accountId, "verify-service", sid, friendlyName != "" ? friendlyName : sid, fields, Json { verifyServiceSid: sid })
+}
+
+export func mapApplication(accountId: string, a: Json) Json {
+    sid := a.text("sid")
+    friendlyName := a.text("friendly_name")
+    fields := Json {
+        friendlyName,
+        appSid: sid,
+        voiceUrl: a.text("voice_url"),
+        voiceMethod: a.text("voice_method"),
+        voiceFallbackUrl: a.text("voice_fallback_url"),
+        smsUrl: a.text("sms_url"),
+        smsMethod: a.text("sms_method"),
+        smsFallbackUrl: a.text("sms_fallback_url"),
+        statusCallback: a.text("status_callback"),
+        smsStatusCallback: a.text("sms_status_callback"),
+        createdAt: isoDate(a.text("date_created"))
+    }
+    return makeInstance(accountId, "twiml-app", sid, friendlyName != "" ? friendlyName : sid, fields, Json { applicationSid: sid })
+}
+
+export func mapUsageTrigger(accountId: string, t: Json) Json {
+    sid := t.text("sid")
+    friendlyName := t.text("friendly_name")
+    cat := t.text("usage_category") != "" ? t.text("usage_category") : "usage"
+    fallbackName := trim(cat + " " + t.text("trigger_by") + " " + t.text("trigger_value"))
+    display := friendlyName != "" ? friendlyName : fallbackName
+    recurring := t.text("recurring") != "" ? t.text("recurring") : "none"
+    var fields = Json {
+        friendlyName,
+        usageCategory: t.text("usage_category"),
+        triggerBy: t.text("trigger_by"),
+        recurring,
+        callbackUrl: t.text("callback_url"),
+        callbackMethod: t.text("callback_method"),
+        dateFired: isoDate(t.text("date_fired")),
+        triggerSid: sid,
+        createdAt: isoDate(t.text("date_created")),
+        updatedAt: isoDate(t.text("date_updated"))
+    }
+    tv := parseNumVal(t.get("trigger_value"))
+    if tv.kind() == "number" { fields = fields.set("triggerValue", tv) }
+    cv := parseNumVal(t.get("current_value"))
+    if cv.kind() == "number" { fields = fields.set("currentValue", cv) }
+    return makeInstance(accountId, "usage-trigger", sid, display, fields, Json { triggerSid: sid })
+}
+
+export func mapKey(accountId: string, k: Json, inUseSid: string) Json {
+    sid := k.text("sid")
+    friendlyName := k.text("friendly_name")
+    fields := Json {
+        friendlyName,
+        keySid: sid,
+        inUse: sid == inUseSid,
+        createdAt: isoDate(k.text("date_created")),
+        updatedAt: isoDate(k.text("date_updated"))
+    }
+    var outputs = Json { keySid: sid }
+    if k.text("secret") != "" {
+        outputs = outputs.set("secret", jsonValue(k.text("secret")))
+    }
+    return makeInstance(accountId, "api-key", sid, friendlyName != "" ? friendlyName : sid, fields, outputs)
+}

@@ -1,0 +1,116 @@
+import { jsonField, jsonSet } from "std/json"
+import { parseNumber } from "std/math"
+import { sleep } from "std/time"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+import { catalog, lookupPrices, priceSort, compareWith } from "./model"
+import { Filters, CompareInputs } from "./Filters"
+import { Results, Comparisons } from "./Results"
+
+func tab(active: bool) string {
+    return "rounded-lg px-3 py-1.5 text-sm " + (active ? "bg-surface-overlay text-on-surface font-medium" : "text-on-surface-muted hover:text-on-surface")
+}
+
+export func PriceCatalogPanel(org: string, token: string, workspace: number, estimate: (target: string) => void) {
+    scope := "" + workspace + "/" + org
+    var owner = ""
+    var options = ""
+    var accounts = "[]"
+    var draft = ""
+    var results = ""
+    var comparisons = ""
+    var generation = 0
+    var applied = ""
+    var refresh = 0
+    var failure = ""
+    var loading = false
+    var start = false
+    if org == "" {
+        return <div class="flex-1 p-6 text-sm text-on-surface-faint">The price catalog requires cloud mode: sign in to sync.</div>
+    }
+    if owner != scope {
+        owner = scope
+        start = true
+        options = ""
+        draft = ""
+        accounts = "[]"
+        results = ""
+        comparisons = ""
+        applied = ""
+        generation = generation + 1
+    }
+    if start {
+        start = false
+        loading = true
+        failure = ""
+        ticket := generation
+        spawn (() => {
+            choices := catalog("init","{}")
+            if generation != ticket { return }
+            if jsonField(choices,"error") != "" {
+                failure = jsonField(choices,"error")
+                loading = false
+                return
+            }
+            connected := orgRequest(org,token,"GET","/accounts","")
+            if generation != ticket { return }
+            accounts = jsonField(connected,"error") == "" ? connected : "[]"
+            options = choices
+            draft = jsonField(choices,"draft")
+        })()
+    }
+    mode := jsonField(draft,"mode")
+    search := mode != "compare"
+    key := "" + refresh + "/" + draft
+    if draft != "" && applied != key {
+        immediate := applied == "" || (search && results == "") || (!search && comparisons == "")
+        applied = key
+        generation = generation + 1
+        ticket := generation
+        sample := draft
+        current := accounts
+        loading = true
+        failure = ""
+        spawn (() => {
+            if !immediate { sleep(300) }
+            if generation != ticket { return }
+            response := lookupPrices(org,token,sample,current)
+            if generation != ticket { return }
+            loading = false
+            failure = jsonField(response,"error")
+            if failure == "" {
+                if jsonField(sample,"mode") == "compare" { comparisons = response } else { results = response }
+            }
+        })()
+    }
+    return (
+        <div class="flex-1 min-h-0 min-w-0 overflow-y-auto p-6 flex flex-col text-on-surface">
+            <h1 class="text-xl font-semibold mb-1">Price catalog</h1>
+            <span class="text-sm text-on-surface-muted mb-4 whitespace-normal">{"Search and compare providers' published list prices. Your discounts, credits and negotiated rates are not applied."}</span>
+            <div class="mb-4 flex items-center gap-1" role="tablist" ariaLabel="Price catalog views">
+                <button role="tab" ariaSelected={search} disabled={draft == ""} class={tab(search)} onClick={() => { draft = setText(draft,"mode","search") }}>Search</button>
+                <button role="tab" ariaSelected={!search} disabled={draft == ""} class={tab(!search)} onClick={() => { draft = setText(draft,"mode","compare") }}>Compare providers</button>
+                <div class="flex-1" />
+                <button class="text-xs text-on-surface-muted hover:text-on-surface underline" onClick={() => {
+                    if draft == "" { if !loading { start = true } } else { refresh = refresh + 1 }
+                }}>Refresh</button>
+            </div>
+            {draft != "" ? (
+                <div class="mb-4 flex flex-col gap-4">
+                    <Filters draft={draft} view={results} options={options} change={(v: string) => { draft = v }} />
+                    {!search ? (<CompareInputs draft={draft} change={(v: string) => { draft = v }} />) : null}
+                </div>
+            ) : null}
+            {failure != "" ? (
+                <span role="alert" class="mb-3 text-sm text-danger whitespace-normal">{(search ? "Couldn't load the price catalog: " : "Couldn't compare: ") + failure}</span>
+            ) : null}
+            {search && results != "" ? (
+                <Results draft={draft} data={results} loading={loading} estimate={estimate}
+                    sort={(key: string) => { draft = priceSort(draft,key) }} compare={(row: string) => { draft = compareWith(draft,row) }}
+                    more={() => { draft = jsonSet(draft,"limit","" + (parseNumber(jsonField(draft,"limit")) + parseNumber(jsonField(options,"page")))) }} />
+            ) : !search && comparisons != "" ? (
+                <Comparisons data={comparisons} loading={loading} estimate={estimate} />
+            ) : loading ? (<span role="status" class="text-sm text-on-surface-faint">Fetching price lists…</span>) : null}
+        </div>
+    )
+}

@@ -1,0 +1,182 @@
+import { jsonValue } from "std/json"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    labeledOutputItems,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { defaultMetricsWindowMs } from "./metrics"
+
+export func resourceStatus(resource: Json) string {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "machine" {
+        st := f.text("state")
+        if st == "ready" { return "healthy" }
+        if st == "serviceready" { return "degraded" }
+        if st == "starting" || st == "stopping" || st == "restarting" || st == "upgrading" || st == "provisioning" {
+            return "provisioning"
+        }
+        if st == "off" { return "info" }
+        return "unknown"
+    }
+    if typeId == "deployment" {
+        enabledVal := f.get("enabled")
+        if enabledVal.kind() == "boolean" && !enabledVal.asBool() { return "info" }
+        return "healthy"
+    }
+    if typeId == "public-ip" {
+        return f.text("machineId") != "" ? "healthy" : "info"
+    }
+    return "info"
+}
+
+func actionNode(label: string, actionId: string, confirmMessage: string, successMessage: string, danger: bool) Json {
+    var act = Json {
+        type: "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMessage != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMessage))
+    }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger {
+        node = node.set("variant", jsonValue("danger"))
+    }
+    return node
+}
+
+func headerActions(resource: Json) Json[] {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    var actions: Json[] = []
+    if typeId == "machine" {
+        st := f.text("state")
+        if st == "ready" || st == "serviceready" {
+            actions.push(actionNode(
+                "Stop",
+                "stop",
+                "Stop this machine? Compute billing stops; its disk keeps billing.",
+                "Stop requested.",
+                true
+            ))
+            actions.push(actionNode(
+                "Restart",
+                "restart",
+                "Restart this machine? Unsaved work in running sessions is lost.",
+                "Restart requested.",
+                false
+            ))
+        } else if st == "off" {
+            actions.push(actionNode("Start", "start", "", "Start requested.", false))
+        }
+        actions.push(actionNode(
+            "Take Snapshot",
+            "snapshot",
+            "Snapshot this machine's disk? Snapshots are billed for their size.",
+            "Snapshot requested. It appears under Snapshots when Paperspace finishes it.",
+            false
+        ))
+    } else if typeId == "snapshot" {
+        actions.push(actionNode(
+            "Restore",
+            "restore",
+            "Restore the machine to this snapshot? Its current disk is replaced; a safety snapshot of it is taken first.",
+            "Restore requested.",
+            true
+        ))
+    } else if typeId == "startup-script" {
+        if f.text("machineIds") != "" {
+            actions.push(actionNode(
+                "Unassign From All Machines",
+                "unassign-all",
+                "Stop running this script on every machine it is assigned to?",
+                "Script unassigned.",
+                false
+            ))
+        }
+    } else if typeId == "container-registry" {
+        actions.push(actionNode(
+            "Test Connection",
+            "test-connection",
+            "",
+            "Paperspace reached the registry.",
+            false
+        ))
+    }
+    actions.push(Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } })
+    return actions
+}
+
+export func renderPaperspaceDetail(resource: Json, resourceTypes: Json[]) Json {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    allFieldItems := labeledFieldItems(f, resourceTypes, typeId)
+    var fieldItems: Json[] = []
+    for item in allFieldItems {
+        k := item.text("key")
+        if k != "Password" && k != "Script" {
+            fieldItems.push(item)
+        }
+    }
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: fieldItems
+                }
+            ]
+        }
+    ]
+    allOutputs := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, typeId)
+    var outputs: Json[] = []
+    for item in allOutputs {
+        if item.text("value") != "" {
+            outputs.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if outputs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Connect",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: outputs
+                }
+            ]
+        })
+    }
+    var subtitleParts: string[] = [resourceTypeDisplayName(resourceTypes, typeId)]
+    if typeId == "machine" && f.text("machineType") != "" {
+        subtitleParts.push(f.text("machineType"))
+    }
+    if f.text("region") != "" {
+        subtitleParts.push(f.text("region"))
+    }
+    schema := Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(subtitleParts),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) },
+        sections,
+        headerActions: headerActions(resource)
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, defaultMetricsWindowMs())
+}
+
+export func renderPaperspaceSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) }
+    }
+}

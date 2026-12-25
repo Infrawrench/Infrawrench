@@ -1,0 +1,161 @@
+{
+  "id": "gitlab",
+  "egressHosts": ["gitlab.com"],
+  "displayName": "GitLab",
+  "description": "GitLab.com or self-managed GitLab. Manage groups, projects, CI/CD pipelines with job logs, runners, environments and deployments, protected branches, CI/CD variables, pipeline schedules, container and package registries, deploy keys and tokens, webhooks, releases and members, with pipeline, job and compute-minute metrics.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#171321\"/><g transform=\"translate(16,16) scale(2.8333)\" fill=\"#FC6D26\"><path d=\"m23.6004 9.5927-.0337-.0862L20.3.9814a.851.851 0 0 0-.3362-.405.8748.8748 0 0 0-.9997.0539.8748.8748 0 0 0-.29.4399l-2.2055 6.748H7.5375l-2.2057-6.748a.8573.8573 0 0 0-.29-.4412.8748.8748 0 0 0-.9997-.0537.8585.8585 0 0 0-.3362.4049L.4332 9.5015l-.0325.0862a6.0657 6.0657 0 0 0 2.0119 7.0105l.0113.0087.03.0213 4.976 3.7264 2.462 1.8633 1.4995 1.1321a1.0085 1.0085 0 0 0 1.2197 0l1.4995-1.1321 2.4619-1.8633 5.006-3.7489.0125-.01a6.0682 6.0682 0 0 0 2.0094-7.003z\"/></g></svg>",
+  "credentialFields": [
+    {
+      "key": "url",
+      "providerHost": true,
+      "tunnel": "address",
+      "label": "GitLab URL",
+      "description": "https://gitlab.com, or the address of your self-managed or Dedicated instance, such as https://gitlab.example.com.",
+      "sensitive": false,
+      "defaultValue": "https://gitlab.com",
+      "placeholder": "https://gitlab.com"
+    },
+    {
+      "key": "token",
+      "label": "Access Token",
+      "description": "A personal access token (avatar menu, Edit profile, Access tokens), or a group access token (the group's Settings, Access tokens). Give it the api scope to manage things, or read_api to only look; add create_runner to register runners. The user or token role decides what you see: variables, webhooks and deploy keys need Maintainer, runners and group settings need Owner.",
+      "sensitive": true,
+      "placeholder": "glpat-…",
+      "helpLink": {
+        "label": "Create a personal access token",
+        "url": "https://gitlab.com/-/user_settings/personal_access_tokens?name=Infrawrench&scopes=api,create_runner"
+      }
+    },
+    {
+      "key": "group",
+      "label": "Group",
+      "description": "Limit the account to one group and its subgroups, picked from the groups the token can see. Leave it on All projects to see every project you are a member of.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "Group ID or full path",
+      "providerOptions": {
+        "dependsOn": ["url", "token"],
+        "emptyLabel": "All projects you are a member of"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "quotas": {
+    "label": "Usage Quotas",
+    "increaseUrl": "https://customers.gitlab.com/",
+    "partial": true
+  },
+  "vulnerabilities": {
+    "label": "GitLab Vulnerability Report",
+    "consoleUrl": "https://docs.gitlab.com/user/application_security/vulnerability_report/",
+    "requiresElevatedCredential": true
+  },
+  "seats": {
+    "products": ["GitLab"],
+    "removal": true
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "inventory",
+        "label": "Projects, pipelines and settings",
+        "description": "List groups, projects, pipelines, job logs, environments, variables, registries and runners.",
+        "essential": true,
+        "requiredPermissions": [
+          {
+            "id": "read_api",
+            "label": "Read the API (api also works)"
+          }
+        ]
+      },
+      {
+        "id": "manage",
+        "label": "Changes and actions",
+        "description": "Run, retry and cancel pipelines, and create, edit or delete everything else.",
+        "requiredPermissions": [
+          {
+            "id": "api",
+            "label": "Read and write the API"
+          }
+        ]
+      },
+      {
+        "id": "runners",
+        "label": "Create runners",
+        "description": "Register a new runner from Infrawrench.",
+        "requiredPermissions": [
+          {
+            "id": "create_runner",
+            "label": "Create runners"
+          }
+        ]
+      },
+      {
+        "id": "secret-detection",
+        "product": "security",
+        "label": "Secret detection findings",
+        "description": "Read secret detection vulnerabilities so leaked credentials are matched to what Infrawrench holds (read_api, Developer role), and resolve or dismiss them after a rotation (api, Maintainer role). The vulnerability report needs GitLab Ultimate.",
+        "requiredPermissions": [
+          {
+            "id": "api",
+            "label": "Read and write the API (read_api to only read)"
+          }
+        ]
+      },
+      {
+        "id": "seats",
+        "label": "Subscription seats",
+        "description": "List the billable members of paid GitLab.com top-level groups and when each was last active, and remove them. Removing needs the api scope.",
+        "requiredPermissions": [
+          {
+            "id": "read_api",
+            "label": "Read the API (api also works)"
+          },
+          {
+            "id": "owner",
+            "label": "Owner role on the top-level group"
+          }
+        ]
+      }
+    ]
+  },
+  "statusFeed": {
+    "url": "https://api.status.io/1.0/status/5b36dc6502d06804c08349f7",
+    "format": "custom-json",
+    "statusPageUrl": "https://status.gitlab.com"
+  },
+  "secretScanning": {
+    "label": "Secret detection",
+    "description": "Reads secret detection findings from the vulnerability report (GitLab Ultimate) of the account's active projects every 30 minutes. GitLab never returns the secret itself, so findings are matched by token type.",
+    "canResolve": true,
+    "returnsSecretValue": false
+  },
+  "tokenFormats": [
+    {
+      "id": "access-token",
+      "label": "GitLab access token",
+      "scannerTypes": [
+        "gitlab_personal_access_token",
+        "gitlab_personal_access_token_routable",
+        "gitlab_personal_access_token_routable_versioned",
+        "gitlab_access_token"
+      ],
+      "prefixes": ["glpat-"],
+      "credentialFields": ["token"],
+      "manageUrl": "https://gitlab.com/-/user_settings/personal_access_tokens"
+    }
+  ],
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 10
+  }
+}

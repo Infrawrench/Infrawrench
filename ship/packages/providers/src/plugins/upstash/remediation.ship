@@ -1,0 +1,54 @@
+import { trim, indexOf, substring, len } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { shellQuote } from "@infrawrench/ship-plugin-base"
+import { tSchedule, tQueue } from "./constants"
+
+func qstashPlaceholders() Json[] {
+    return [
+        Json {
+            name: "QSTASH_URL",
+            description: "The QStash API URL for this account's region, e.g. https://qstash-eu-central-1.upstash.io"
+        },
+        Json {
+            name: "QSTASH_TOKEN",
+            description: "The QStash token for that account"
+        }
+    ]
+}
+
+func makeCurlCommand(path: string, description: string) Json {
+    return Json {
+        tool: "curl",
+        command: "curl -sS -X POST \"$QSTASH_URL\"" + shellQuote(path) + " -H \"Authorization: Bearer $QSTASH_TOKEN\"",
+        description,
+        destructive: false,
+        placeholders: qstashPlaceholders()
+    }
+}
+
+export func upstashRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    typeId := resource.text("resourceTypeId")
+    var seg = ""
+    if typeId == tSchedule() {
+        seg = "schedules"
+    } else if typeId == tQueue() {
+        seg = "queues"
+    }
+    if seg == "" { return [] }
+    ext := trim(resource.text("externalId"))
+    slash := indexOf(ext, "/")
+    if slash <= 0 { return [] }
+    key := substring(ext, slash + 1, len(ext))
+    if key == "" { return [] }
+    what := seg == "schedules" ? "schedule" : "queue"
+    path := "/v2/" + seg + "/" + encodeUrlComponent(key)
+    pauseDesc := seg == "schedules" ?
+        "Pause the schedule; its cron triggers are skipped until it is resumed." :
+        "Pause the queue; messages wait in it instead of being delivered."
+    return [
+        makeCurlCommand(path + "/pause", pauseDesc),
+        makeCurlCommand(path + "/resume", "Resume the " + what + ".")
+    ]
+}

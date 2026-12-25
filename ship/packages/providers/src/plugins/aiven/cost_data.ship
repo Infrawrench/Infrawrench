@@ -1,0 +1,164 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { floor, min, max, round, finite, parseNumber } from "std/math"
+import { substring } from "std/str"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { listBillingGroups, listInvoices, listInvoiceLines } from "./organization_routes"
+
+func DAY_MS() number { return 86400000 }
+
+export func chargeTypeOf(lineType: string) string {
+    if lineType == "credit_consumption" { return "credit" }
+    if lineType == "commitment_fee" { return "commitment_fee" }
+    if lineType == "support_charge" { return "support" }
+    if lineType == "rounding" || lineType == "multiplier" { return "adjustment" }
+    if lineType == "extra_charge" || lineType == "other_event" { return "other" }
+    return "usage"
+}
+
+export func serviceLabel(svcType: string) string {
+    if svcType == "pg" { return "PostgreSQL" }
+    if svcType == "mysql" { return "MySQL" }
+    if svcType == "kafka" { return "Kafka" }
+    if svcType == "kafka_connect" { return "Kafka Connect" }
+    if svcType == "kafka_mirrormaker" { return "Kafka MirrorMaker" }
+    if svcType == "opensearch" { return "OpenSearch" }
+    if svcType == "elasticsearch" { return "Elasticsearch" }
+    if svcType == "clickhouse" { return "ClickHouse" }
+    if svcType == "valkey" { return "Valkey" }
+    if svcType == "redis" { return "Redis" }
+    if svcType == "dragonfly" { return "Dragonfly" }
+    if svcType == "grafana" { return "Grafana" }
+    if svcType == "flink" { return "Flink" }
+    if svcType == "thanos" { return "Thanos" }
+    if svcType == "cassandra" { return "Cassandra" }
+    if svcType == "m3db" { return "M3DB" }
+    return svcType
+}
+
+func dayString(ms: number) string {
+    iso := isoFromMillis(ms)
+    return substring(iso, 0, 10)
+}
+
+func parseNumValue(val: Json) number {
+    if val.kind() == "number" { return val.asNum() }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        if finite(n) { return n }
+    }
+    return 0
+}
+
+export func spreadLine(line: Json, invoice: Json, rangeObj: Json, nowMs: number) Json[] {
+    total := parseNumValue(line.get("line_total_usd"))
+    if !finite(total) || total == 0 {
+        return []
+    }
+    effectiveNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    beginStr := line.text("timestamp_begin") != "" ? line.text("timestamp_begin") : invoice.text("period_begin")
+    endStr := line.text("timestamp_end") != "" ? line.text("timestamp_end") : invoice.text("period_end")
+    var begin = isoMillis(beginStr)
+    var end = isoMillis(endStr)
+    if !finite(begin) { return [] }
+    if !finite(end) || end <= begin { end = begin + 1 }
+    end = min(end, max(effectiveNow, begin + 1))
+    begin = floor(begin / DAY_MS()) * DAY_MS()
+
+    var days: string[] = []
+    var t = begin
+    for t < end {
+        days.push(dayString(t))
+        t = t + DAY_MS()
+    }
+    if days.length == 0 {
+        days.push(dayString(begin))
+    }
+
+    per := total / days.length
+    svcType := line.text("service_type")
+    desc := line.text("description")
+    service := svcType != "" ? serviceLabel(svcType) : (desc != "" ? desc : "Aiven")
+    projName := line.text("project_name")
+    svcName := line.text("service_name")
+    resourceId := projName != "" && svcName != "" ? projName + "/" + svcName : ""
+    cloudName := line.text("cloud_name")
+    svcPlan := line.text("service_plan")
+
+    var tags = Json {}
+    rawTags := line.get("tags")
+    if rawTags.kind() == "object" {
+        for k in rawTags.keys() {
+            tags = tags.set(k, jsonValue(rawTags.text(k)))
+        }
+    }
+    if projName != "" { tags = tags.set("project", jsonValue(projName)) }
+    if svcPlan != "" { tags = tags.set("plan", jsonValue(svcPlan)) }
+    hasTags := tags.keys().length > 0
+
+    fromDate := rangeObj.text("fromDate")
+    toDate := rangeObj.text("toDate")
+    amount := round(per * 1000000) / 1000000
+    ct := chargeTypeOf(line.text("line_type"))
+
+    var out: Json[] = []
+    for d in days {
+        if d < fromDate || d > toDate { continue }
+        var row = Json {
+            date: d,
+            service,
+            currency: "USD",
+            amount,
+            chargeType: ct
+        }
+        if cloudName != "" { row = row.set("region", jsonValue(cloudName)) }
+        if resourceId != "" { row = row.set("resourceId", jsonValue(resourceId)) }
+        if hasTags { row = row.set("tags", tags) }
+        out.push(row)
+    }
+    return out
+}
+
+export func fetchAivenCostData(cfg: Json, httpService: HttpHostServices, rangeObj: Json) Json {
+    groupsRes := listBillingGroups(cfg, httpService)
+    if !groupsRes.flag("ok") { return groupsRes }
+    var rows: Json[] = []
+    var degraded = false
+    fromMs := isoMillis(rangeObj.text("fromDate") + "T00:00:00Z")
+    toMs := isoMillis(rangeObj.text("toDate") + "T23:59:59Z")
+    nowMs := now()
+
+    for g in groupsRes.rows("items") {
+        bgId := g.text("billing_group_id")
+        if bgId == "" { continue }
+        invRes := listInvoices(cfg, httpService, g)
+        if !invRes.flag("ok") {
+            if invRes.flag("incompleteList") { return invRes }
+            degraded = true
+            continue
+        }
+        for inv in invRes.rows("items") {
+            invNum := inv.text("invoice_number")
+            if invNum == "" { continue }
+            pb := isoMillis(inv.text("period_begin"))
+            pe := isoMillis(inv.text("period_end"))
+            if finite(pb) && finite(toMs) && pb > toMs { continue }
+            if finite(pe) && finite(fromMs) && pe < fromMs { continue }
+            linesRes := listInvoiceLines(cfg, httpService, g, inv)
+            if !linesRes.flag("ok") {
+                if linesRes.flag("incompleteList") { return linesRes }
+                degraded = true
+                continue
+            }
+            for line in linesRes.rows("items") {
+                for row in spreadLine(line, inv, rangeObj, nowMs) {
+                    rows.push(row)
+                }
+            }
+        }
+    }
+    if degraded {
+        return Json { ok: true, result: Json { rows, degraded: true } }
+    }
+    return Json { ok: true, result: rows }
+}

@@ -1,0 +1,492 @@
+import { jsonValue } from "std/json"
+import { trim, join, len, substring } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { includes, sorted, compareText } from "std/collections"
+
+export func defaultHookEvents() string[] {
+    return [
+        "deploy_building",
+        "deploy_created",
+        "deploy_failed",
+        "deploy_locked",
+        "deploy_unlocked",
+        "deploy_request_pending",
+        "deploy_request_accepted",
+        "deploy_request_rejected",
+        "submission_created"
+    ]
+}
+
+export func hookEventLabel(ev: string) string {
+    if ev == "deploy_building" { return "Deploy started" }
+    if ev == "deploy_created" { return "Deploy succeeded" }
+    if ev == "deploy_failed" { return "Deploy failed" }
+    if ev == "deploy_locked" { return "Deploy locked" }
+    if ev == "deploy_unlocked" { return "Deploy unlocked" }
+    if ev == "deploy_request_pending" { return "Deploy request pending" }
+    if ev == "deploy_request_accepted" { return "Deploy request accepted" }
+    if ev == "deploy_request_rejected" { return "Deploy request rejected" }
+    if ev == "submission_created" { return "Form submission" }
+    return ev
+}
+
+export func mapDeployState(state: string) string {
+    if state == "ready" { return "healthy" }
+    if includes([
+        "new", "accepted", "building", "enqueued", "retrying",
+        "uploading", "uploaded", "preparing", "prepared",
+        "processing", "processed"
+    ], state) {
+        return "provisioning"
+    }
+    if state == "error" || state == "rejected" { return "error" }
+    if state == "skipped" { return "degraded" }
+    return "info"
+}
+
+export func mapSiteState(state: string) string {
+    return state == "current" ? "healthy" : mapDeployState(state)
+}
+
+export func mapDbState(state: string) string {
+    if state == "ready" { return "healthy" }
+    if state == "init" || state == "creating" || state == "resetting" { return "provisioning" }
+    if state == "archived" { return "degraded" }
+    return "info"
+}
+
+func joinStringArray(arr: Json) string {
+    if arr.kind() != "array" { return "" }
+    var out: string[] = []
+    for item in arr.list() {
+        out.push(item.asText())
+    }
+    return join(out, ", ")
+}
+
+func currentIso() string {
+    return isoFromMillis(now())
+}
+
+export func mapSite(s: Json, accountId: string) Json {
+    siteId := s.text("id")
+    siteName := s.text("name")
+    pubDeploy := s.get("published_deploy")
+    buildSettings := s.get("build_settings")
+    framework := pubDeploy.kind() == "object" ? pubDeploy.text("framework") : ""
+    var state = pubDeploy.kind() == "object" ? pubDeploy.text("state") : ""
+    if state == "" { state = s.text("state") }
+    createdAt := s.text("created_at")
+    updatedAt := s.text("updated_at")
+
+    return Json {
+        id: accountId + ":netlify-site:" + siteId,
+        pluginId: "netlify",
+        resourceTypeId: "netlify-site",
+        accountId,
+        displayName: siteName != "" ? siteName : siteId,
+        fields: Json {
+            name: siteName,
+            url: s.text("url"),
+            sslUrl: s.text("ssl_url"),
+            customDomain: s.text("custom_domain"),
+            domainAliases: joinStringArray(s.get("domain_aliases")),
+            state,
+            plan: s.text("plan"),
+            repoUrl: buildSettings.kind() == "object" ? buildSettings.text("repo_url") : "",
+            repoBranch: buildSettings.kind() == "object" ? buildSettings.text("repo_branch") : "",
+            buildCommand: buildSettings.kind() == "object" ? buildSettings.text("cmd") : "",
+            publishDir: buildSettings.kind() == "object" ? buildSettings.text("dir") : "",
+            functionsDir: buildSettings.kind() == "object" ? buildSettings.text("functions_dir") : "",
+            stopBuilds: buildSettings.kind() == "object" ? buildSettings.flag("stop_builds") : false,
+            framework,
+            functionsRegion: s.text("functions_region"),
+            ssl: s.flag("ssl"),
+            forceSsl: s.flag("force_ssl"),
+            managedDns: s.flag("managed_dns"),
+            accountName: s.text("account_name"),
+            createdAt,
+            updatedAt
+        },
+        resolvedOutputs: Json {
+            siteId,
+            siteName,
+            url: s.text("url"),
+            sslUrl: s.text("ssl_url")
+        },
+        secretStates: [],
+        externalId: siteId,
+        createdAt,
+        updatedAt
+    }
+}
+
+export func mapDeploy(d: Json, accountId: string, siteId: string) Json {
+    deployId := d.text("id")
+    commitRef := d.text("commit_ref")
+    shortRef := len(commitRef) > 8 ? substring(commitRef, 0, 8) : commitRef
+    title := d.text("title")
+    idShort := len(deployId) > 8 ? substring(deployId, 0, 8) : deployId
+    var label = title
+    if label == "" { label = shortRef }
+    if label == "" { label = idShort }
+
+    var deployUrl = d.text("deploy_ssl_url")
+    if deployUrl == "" { deployUrl = d.text("deploy_url") }
+    var fullUrl = deployUrl
+    if fullUrl == "" { fullUrl = d.text("url") }
+    createdAt := d.text("created_at")
+    updatedAt := d.text("updated_at")
+
+    return Json {
+        id: accountId + ":netlify-deploy:" + deployId,
+        pluginId: "netlify",
+        resourceTypeId: "netlify-deploy",
+        accountId,
+        displayName: label,
+        fields: Json {
+            state: d.text("state"),
+            context: d.text("context"),
+            branch: d.text("branch"),
+            commitRef,
+            commitUrl: d.text("commit_url"),
+            title,
+            url: fullUrl,
+            sslUrl: d.text("ssl_url"),
+            errorMessage: d.text("error_message"),
+            framework: d.text("framework"),
+            draft: d.flag("draft"),
+            locked: d.flag("locked"),
+            skipped: d.flag("skipped"),
+            createdAt,
+            publishedAt: d.text("published_at"),
+            siteId
+        },
+        resolvedOutputs: Json {
+            deployId,
+            deployUrl
+        },
+        secretStates: [],
+        externalId: deployId,
+        parentResourceId: accountId + ":netlify-site:" + siteId,
+        createdAt,
+        updatedAt
+    }
+}
+
+export func mapForm(fObj: Json, accountId: string, siteId: string) Json {
+    formId := fObj.text("id")
+    formName := fObj.text("name")
+    createdAt := fObj.text("created_at")
+    subCount := fObj.get("submission_count").kind() == "number" ? fObj.num("submission_count") : 0
+
+    return Json {
+        id: accountId + ":netlify-form:" + siteId + "/" + formId,
+        pluginId: "netlify",
+        resourceTypeId: "netlify-form",
+        accountId,
+        displayName: formName != "" ? formName : formId,
+        fields: Json {
+            name: formName,
+            submissionCount: subCount,
+            paths: joinStringArray(fObj.get("paths")),
+            createdAt,
+            siteId
+        },
+        resolvedOutputs: Json {
+            formId,
+            formName
+        },
+        secretStates: [],
+        externalId: formId,
+        parentResourceId: accountId + ":netlify-site:" + siteId,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+export func mapDnsZone(z: Json, accountId: string) Json {
+    zoneId := z.text("id")
+    name := z.text("name")
+    domain := z.text("domain")
+    var displayName = name
+    if displayName == "" { displayName = domain }
+    if displayName == "" { displayName = zoneId }
+    createdAt := z.text("created_at")
+    updatedAt := z.text("updated_at")
+
+    return Json {
+        id: accountId + ":netlify-dns-zone:" + zoneId,
+        pluginId: "netlify",
+        resourceTypeId: "netlify-dns-zone",
+        accountId,
+        displayName,
+        fields: Json {
+            name,
+            domain,
+            dnsServers: joinStringArray(z.get("dns_servers")),
+            supportedRecordTypes: joinStringArray(z.get("supported_record_types")),
+            ipv6Enabled: z.flag("ipv6_enabled"),
+            dedicated: z.flag("dedicated"),
+            accountName: z.text("account_name"),
+            siteId: z.text("site_id"),
+            createdAt,
+            updatedAt
+        },
+        resolvedOutputs: Json {
+            zoneId,
+            domain: domain != "" ? domain : name
+        },
+        secretStates: [],
+        externalId: zoneId,
+        createdAt,
+        updatedAt
+    }
+}
+
+export func mapDnsRecord(r: Json, accountId: string, zoneId: string) Json {
+    recId := r.text("id")
+    recType := r.text("type")
+    hostname := r.text("hostname")
+    label := trim(recType + " " + hostname)
+    nowIso := currentIso()
+    ttl := r.get("ttl").kind() == "number" ? r.num("ttl") : 0
+    priority := r.get("priority").kind() == "number" ? r.num("priority") : 0
+    flagNum := r.get("flag").kind() == "number" ? r.num("flag") : 0
+
+    return Json {
+        id: accountId + ":netlify-dns-record:" + zoneId + "/" + recId,
+        pluginId: "netlify",
+        resourceTypeId: "netlify-dns-record",
+        accountId,
+        displayName: label != "" ? label : recId,
+        fields: Json {
+            name: hostname,
+            "type": recType,
+            content: r.text("value"),
+            ttl,
+            priority,
+            managed: r.flag("managed"),
+            tag: r.text("tag"),
+            flag: flagNum,
+            zoneId
+        },
+        resolvedOutputs: Json {
+            recordId: recId,
+            hostname
+        },
+        secretStates: [],
+        externalId: recId,
+        parentResourceId: accountId + ":netlify-dns-zone:" + zoneId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapBuildHook(h: Json, accountId: string, siteId: string) Json {
+    hookId := h.text("id")
+    title := h.text("title")
+    createdAt := h.text("created_at")
+    stamp := createdAt != "" ? createdAt : currentIso()
+
+    return Json {
+        id: accountId + ":netlify-build-hook:" + siteId + "/" + hookId,
+        pluginId: "netlify",
+        resourceTypeId: "netlify-build-hook",
+        accountId,
+        displayName: title != "" ? title : hookId,
+        fields: Json {
+            title,
+            branch: h.text("branch"),
+            url: h.text("url"),
+            createdAt,
+            siteId
+        },
+        resolvedOutputs: Json {
+            hookId,
+            hookUrl: h.text("url")
+        },
+        secretStates: [],
+        externalId: hookId,
+        parentResourceId: accountId + ":netlify-site:" + siteId,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+}
+
+export func mapEnvVar(ev: Json, accountId: string, siteId: string) Json {
+    envKey := ev.text("key")
+    var uniqueContexts: string[] = []
+    if ev.get("values").kind() == "array" {
+        for v in ev.rows("values") {
+            ctx := v.text("context")
+            if !includes(uniqueContexts, ctx) {
+                uniqueContexts.push(ctx)
+            }
+        }
+    }
+    updatedAt := ev.text("updated_at")
+    stamp := updatedAt != "" ? updatedAt : currentIso()
+
+    return Json {
+        id: accountId + ":netlify-env-var:" + siteId + "/" + envKey,
+        pluginId: "netlify",
+        resourceTypeId: "netlify-env-var",
+        accountId,
+        displayName: envKey,
+        fields: Json {
+            key: envKey,
+            scopes: joinStringArray(ev.get("scopes")),
+            contexts: join(uniqueContexts, ", "),
+            isSecret: ev.flag("is_secret"),
+            updatedAt,
+            siteId
+        },
+        resolvedOutputs: Json {
+            envKey
+        },
+        secretStates: [],
+        externalId: envKey,
+        parentResourceId: accountId + ":netlify-site:" + siteId,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+}
+
+export func mapHook(h: Json, accountId: string, siteId: string) Json {
+    hookId := h.text("id")
+    data := h.get("data")
+    var target = ""
+    if data.kind() == "object" {
+        target = data.text("email")
+        if target == "" { target = data.text("url") }
+    }
+    hookType := h.text("type")
+    ev := h.text("event")
+    created := h.text("created_at")
+    if created == "" { created = currentIso() }
+    updated := h.text("updated_at")
+    if updated == "" { updated = created }
+    var targetLabel = target
+    if targetLabel == "" { targetLabel = hookType }
+    if targetLabel == "" { targetLabel = "hook" }
+
+    return Json {
+        id: accountId + ":netlify-notification-hook:" + siteId + "/" + hookId,
+        pluginId: "netlify",
+        resourceTypeId: "netlify-notification-hook",
+        accountId,
+        displayName: hookEventLabel(ev) + " → " + targetLabel,
+        fields: Json {
+            "type": hookType,
+            event: ev,
+            target,
+            disabled: h.flag("disabled"),
+            siteId,
+            createdAt: created,
+            updatedAt: updated
+        },
+        resolvedOutputs: Json { hookId },
+        secretStates: [],
+        externalId: siteId + "/" + hookId,
+        parentResourceId: accountId + ":netlify-site:" + siteId,
+        createdAt: created,
+        updatedAt: updated
+    }
+}
+
+export func mapSnippet(sn: Json, accountId: string, siteId: string) Json {
+    snId := sn.text("id")
+    title := sn.text("title")
+    pos := sn.text("general_position")
+    nowIso := currentIso()
+
+    return Json {
+        id: accountId + ":netlify-snippet:" + siteId + "/" + snId,
+        pluginId: "netlify",
+        resourceTypeId: "netlify-snippet",
+        accountId,
+        displayName: title != "" ? title : "Snippet " + snId,
+        fields: Json {
+            title,
+            position: pos != "" ? pos : "head",
+            code: sn.text("general"),
+            siteId
+        },
+        resolvedOutputs: Json { snippetId: snId },
+        secretStates: [],
+        externalId: siteId + "/" + snId,
+        parentResourceId: accountId + ":netlify-site:" + siteId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+export func mapDatabase(site: Json, branches: Json[], accountId: string) Json {
+    siteId := site.text("id")
+    siteName := site.text("name")
+    ordered := sorted(branches, (a: Json, b: Json) => compareText(a.text("created_at"), b.text("created_at")))
+    var prod = jsonValue(null)
+    for b in branches {
+        if b.text("name") == "production" {
+            prod = b
+            break
+        }
+    }
+    if !prod.present() && ordered.length > 0 {
+        prod = ordered[0]
+    }
+    var fields = Json {
+        siteName,
+        siteId,
+        branchCount: branches.length
+    }
+    if prod.kind() == "object" {
+        if prod.text("state") != "" {
+            fields = fields.set("state", jsonValue(prod.text("state")))
+        }
+        if prod.get("logical_size_bytes").present() && prod.get("logical_size_bytes").kind() != "null" {
+            fields = fields.set("sizeBytes", prod.get("logical_size_bytes"))
+        }
+        compute := prod.get("compute")
+        if compute.kind() == "object" {
+            if compute.text("current_state") != "" {
+                fields = fields.set("computeState", jsonValue(compute.text("current_state")))
+            }
+            if compute.get("autoscaling_limit_min_cu").present() && compute.get("autoscaling_limit_min_cu").kind() != "null" {
+                fields = fields.set("minCu", compute.get("autoscaling_limit_min_cu"))
+            }
+            if compute.get("autoscaling_limit_max_cu").present() && compute.get("autoscaling_limit_max_cu").kind() != "null" {
+                fields = fields.set("maxCu", compute.get("autoscaling_limit_max_cu"))
+            }
+            if compute.get("suspend_timeout_seconds").present() && compute.get("suspend_timeout_seconds").kind() != "null" {
+                fields = fields.set("suspendTimeoutSeconds", compute.get("suspend_timeout_seconds"))
+            }
+        }
+        if prod.text("last_active_at") != "" {
+            fields = fields.set("lastActiveAt", jsonValue(prod.text("last_active_at")))
+        }
+        if prod.text("created_at") != "" {
+            fields = fields.set("createdAt", jsonValue(prod.text("created_at")))
+        }
+    }
+    var created = prod.kind() == "object" ? prod.text("created_at") : ""
+    if created == "" { created = site.text("created_at") }
+    var updated = prod.kind() == "object" ? prod.text("updated_at") : ""
+    if updated == "" { updated = created }
+
+    return Json {
+        id: accountId + ":netlify-database:" + siteId,
+        pluginId: "netlify",
+        resourceTypeId: "netlify-database",
+        accountId,
+        displayName: siteName + " database",
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: siteId,
+        parentResourceId: accountId + ":netlify-site:" + siteId,
+        createdAt: created,
+        updatedAt: updated
+    }
+}

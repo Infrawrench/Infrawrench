@@ -1,0 +1,493 @@
+import { Session, session } from "std/session"
+import { fileExists } from "std/fs"
+import { findMatches } from "std/regex"
+import { jsonValue } from "std/json"
+import { directory } from "../metadata"
+import { accountPlugins } from "../registry"
+import { AgentContext, agentContext, exclusive } from "./context"
+import { installAccounts, machines } from "./catalog"
+import { settings, saveSettings } from "./settings"
+import { sessions, sessionRow } from "./sessions"
+import { create } from "./create"
+import { openSession } from "./open"
+import { reconcile } from "./reconcile"
+import { deleteSession } from "./cleanup"
+import { rollout } from "./rollout"
+
+func act(ctx: AgentContext, id: string, action: string) Json {
+    row := sessionRow(ctx,id)
+    if action == "" {
+        if !row.present() { return Json { ok: true } }
+        return deleteSession(ctx,row)
+    }
+    if !row.present() { return Json { error: "Agent session not found." } }
+    if action == "open" { return openSession(ctx,row) }
+    return reconcile(ctx,row)
+}
+
+export func dispatch(ctx: AgentContext, request: Json) Json {
+    method := request.text("method")
+    path := request.text("path")
+    body := request.get("body")
+    if method == "GET" {
+        if path == "/sessions" { return sessions(ctx) }
+        if path == "/settings" { return settings(ctx) }
+        if path == "" {
+            stored := settings(ctx)
+            if stored.text("error") != "" { return stored }
+            items := sessions(ctx)
+            if items.text("error") != "" { return items }
+            return Json { accounts: machines(ctx.catalog),services: installAccounts(ctx.catalog),
+                settings: stored,sessions: items,scopes: null }
+        }
+    }
+    if method == "PUT" && path == "/settings" { return saveSettings(ctx,body) }
+    if !ctx.interactive { return Json { error: "Open Agents to review this operation." } }
+    if method == "POST" {
+        if path == "/t3-policy/apply" { return rollout(ctx,body) }
+        if path == "/sessions" { return create(ctx,body) }
+    }
+    parts := findMatches("^/sessions/([a-zA-Z0-9_-]+)(?:/(open|reconcile))?$","",path).at(0)
+    id := parts.at(1).asText()
+    action := parts.at(2).asText()
+    if id != "" && ((action == "" && method == "DELETE") || (action != "" && method == "POST")) {
+        return exclusive(ctx,id,() => act(ctx,id,action))
+    }
+    return Json { error: "Invalid local session request." }
+}
+
+func handle(input: Json, port: Session, interactive: bool) Json {
+    path := input.text("database")
+    if !fileExists(path) {
+        if input.text("method") == "GET" {
+            if input.text("path") == "" { return Json { accounts: [],services: [],settings: null,sessions: [],scopes: null } }
+            if input.text("path") == "/sessions" { return jsonValue([]) }
+            if input.text("path") == "/settings" { return jsonValue(null) }
+        }
+        return Json { error: "Add a local account before launching an agent." }
+    }
+    catalog := directory(path,accountPlugins(path))
+    return dispatch(agentContext(catalog,port,interactive),input)
+}
+
+// Polling cannot prompt, provision, run setup or delete a VM.
+[host]
+export func localAgent(input: Json) Json {
+    return handle(input,session((line: string) => false,() => ""),false)
+}
+
+[channel]
+export func agentOperation(input: Json, port: Session) string {
+    return handle(input,port,true).encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, assertJsonEq } from "std/testing"
+    import { readBytes, tempFolder } from "std/fs"
+    import { utf8, utf8Decoder } from "std/bytes"
+    import { contains, join, startsWith } from "std/str"
+    import { includes } from "std/collections"
+    import { testPattern } from "std/regex"
+    import { Command } from "../ssh/exec"
+    import { HostReview, verifyHost } from "../ssh/trust"
+    import { terminalEndpoint } from "../ssh/local"
+    import { setTestExecHook, clearTestExecHook } from "./transport"
+    import { AgentTestFixture, makeAgentFixture } from "./test_fixture"
+
+    struct LocalTestFixture {
+        source: AgentTestFixture
+        commands: string[]
+        request: async (method: string, path: string, body: Json, interactive: bool) => Json
+        allowHost: (value: bool) => void
+        setExitCode: (code: number) => void
+        close: () => void
+    }
+
+    func makeLocalFixture() LocalTestFixture {
+        source := makeAgentFixture()
+        source.setSkipConfig(true)
+        var commands: string[] = []
+        var exitCode = 0
+        hostKey := utf8("test host key").base64()
+
+        setTestExecHook((dbPath: string, config: Json, review: HostReview, req: Command) => {
+            assertEq(config.text("host"), "example.invalid")
+            assertEq(config.text("username"), "ops")
+            commands.push(req.command)
+            issue := verifyHost(dbPath, config, hostKey, review, () => false)
+            if issue != "" { return Json { error: issue } }
+            if req.progress != null {
+                cb := req.progress
+                assert(cb("hello\nINFRAWRENCH_AGENT_"))
+                assert(cb("STEP:Bootstrap complete.\nINFRAWRENCH_AGENT_STEP:secret password\n"))
+            }
+            return Json {
+                code: req.command == "true" ? 0 : exitCode,
+                stdout: "secret token",
+                stderr: "secret password"
+            }
+        })
+
+        return LocalTestFixture {
+            source,
+            commands,
+            request: (method: string, reqPath: string, body: Json, interactive: bool) => {
+                ctx := source.context(interactive)
+                return dispatch(ctx, Json { method, path: reqPath, body })
+            },
+            allowHost: (value: bool) => { source.accept(value) },
+            setExitCode: (code: number) => { exitCode = code },
+            close: () => {
+                clearTestExecHook()
+                source.close()
+            }
+        }
+    }
+
+    [test]
+    func local_agent_setup_launch_and_deletion_use_managed_key_and_live_session() {
+        lf := makeLocalFixture()
+        defer lf.close()
+        src := lf.source
+        noBody := jsonValue(null)
+
+        initial := lf.request("GET", "", noBody, true)
+        assertEq(initial.get("settings").kind(), "null")
+        assertEq(initial.rows("accounts").length, 1)
+        assertEq(initial.rows("accounts")[0].text("accountId"), src.accountId)
+        assertEq(initial.rows("accounts")[0].text("pluginId"), "test")
+        assertEq(initial.rows("accounts")[0].text("resourceTypeId"), "vm")
+        assertEq(initial.rows("sessions").length, 0)
+        assertEq(initial.rows("services").length, 0)
+
+        savedSettings := lf.request("PUT", "/settings", src.defaults, false)
+        assertEq(savedSettings.text("error"), "")
+        loadedSettings := lf.request("GET", "/settings", noBody, true)
+        assertEq(loadedSettings.get("fields").text("region"), "test")
+
+        row := lf.request("POST", "/sessions", src.sessionBody, true)
+        assertEq(row.text("projectName"), "Demo")
+        assertEq(row.text("vmResourceId"), src.resourceId)
+        assertEq(row.text("status"), "up")
+        assertEq(src.created.length, 1)
+        assert(startsWith(src.created[0].text("publicKey"), "ssh-ed25519 "))
+
+        rowLogs := row.rows("logs")
+        assertEq(rowLogs[rowLogs.length - 1].asText(), "Agent VM setup complete.")
+        var logStrings: string[] = []
+        for entry in rowLogs { logStrings.push(entry.asText()) }
+        assert(includes(logStrings, "Bootstrap complete."))
+
+        var questionKinds: string[] = []
+        for ev in src.events {
+            if ev.get("question").present() {
+                k := ev.get("question").text("kind")
+                questionKinds.push(k == "" ? "trust" : k)
+            }
+        }
+        assertEq(questionKinds, ["trust", "config"])
+
+        cmdCount := lf.commands.length
+        opened := lf.request("POST", "/sessions/" + row.text("id") + "/open", noBody, true)
+        assertContains(opened.text("command"), "codex")
+        assertEq(opened.text("cwd"), "~/project")
+        assertEq(lf.commands.length, cmdCount)
+
+        connectInput := Json {
+            agent: true,
+            agentSession: row.text("id"),
+            sshKeyId: opened.text("sshKeyId"),
+            sshUsername: "ops",
+            sshHost: "example.invalid",
+            accountId: src.accountId,
+            resourceId: src.resourceId,
+            command: opened.text("command")
+        }
+        assertContains(terminalEndpoint(src.catalog, connectInput).text("privateKey"), "PRIVATE KEY")
+
+        sessList := lf.request("GET", "/sessions", noBody, true)
+        visibleDump := Json { launch: opened, sessions: sessList, events: src.events }.encode()
+        assert(!testPattern("PRIVATE KEY|secret token|secret password|secret private key", "", visibleDump))
+
+        rawDb := readBytes(src.path, 10000000)
+        dec := utf8Decoder()
+        rawText := dec.decode(rawDb) + dec.finish()
+        assert(!contains(rawText, "secret password"))
+
+        assertJsonEq(lf.request("DELETE", "/sessions/" + row.text("id"), noBody, true), Json { ok: true })
+        assertEq(src.deleted, [src.resourceId])
+        assertEq(lf.request("GET", "/sessions", noBody, true).list().length, 0)
+        assertContains(terminalEndpoint(src.catalog, connectInput).text("error"), "target changed")
+    }
+
+    [test]
+    func rejected_host_and_failed_setup_are_retryable_without_extra_vms_or_background_setup() {
+        lf := makeLocalFixture()
+        defer lf.close()
+        src := lf.source
+        noBody := jsonValue(null)
+
+        lf.allowHost(false)
+        row := lf.request("POST", "/sessions", src.sessionBody, true)
+        assertEq(row.text("status"), "setting-up")
+        rowLogs := row.rows("logs")
+        assertContains(rowLogs[rowLogs.length - 1].asText(), "Setup failed:")
+
+        before := lf.commands.length
+        assertEq(lf.request("GET", "/sessions", noBody, false).list().length, 1)
+        openPath := "/sessions/" + row.text("id") + "/open"
+        assert(lf.request("POST", openPath, noBody, false).text("error") != "")
+        assertEq(lf.commands.length, before)
+
+        lf.allowHost(true)
+        lf.setExitCode(124)
+        assertContains(lf.request("POST", openPath, noBody, true).text("error"), "timed out")
+
+        lf.setExitCode(0)
+        assertContains(lf.request("POST", openPath, noBody, true).text("command"), "codex")
+        assertEq(src.created.length, 1)
+
+        afterList := lf.request("GET", "/sessions", noBody, true).list()
+        assertEq(afterList.length, 1)
+        assertEq(afterList[0].text("id"), row.text("id"))
+        assertEq(afterList[0].text("status"), "up")
+    }
+
+    [test]
+    func invalid_settings_workspace_and_noninteractive_mutations_fail_before_provisioning() {
+        lf := makeLocalFixture()
+        defer lf.close()
+        src := lf.source
+        noBody := jsonValue(null)
+
+        badPayloads := [
+            src.sessionBody.set("workspaceName", ".."),
+            src.sessionBody.set("repo", "https://test:password@example.invalid/project"),
+            src.sessionBody.set("settings", src.defaults.set("pluginId", "unknown")),
+            src.sessionBody.set("settings", src.defaults.set("fields", Json { unknown: "extra" }))
+        ]
+        for payload in badPayloads {
+            assert(lf.request("POST", "/sessions", payload, true).text("error") != "")
+        }
+        assert(lf.request("POST", "/sessions", src.sessionBody, false).text("error") != "")
+        assert(lf.request("POST", "/sessions/invalid/delete", noBody, true).text("error") != "")
+        assertEq(lf.request("GET", "/sessions", noBody, true).list().length, 0)
+        assertEq(src.created.length, 0)
+        assertEq(lf.commands.length, 0)
+    }
+
+    [test]
+    func t3_policy_changes_are_acknowledged_by_server_before_recording_install_or_restart() {
+        lf := makeLocalFixture()
+        defer lf.close()
+        src := lf.source
+        noBody := jsonValue(null)
+
+        t3 := src.defaults.set("surface", "t3-code")
+        policy := Json { schemaVersion: 1, organization: "Example" }
+
+        savePolicy := (val: Json) => {
+            resp := lf.request("PUT", "/settings", t3.set("t3Policy", val), true)
+            assert(resp.get("t3Policy").equivalent(val))
+        }
+        savePolicy(jsonValue(null))
+
+        created := lf.request(
+            "POST",
+            "/sessions",
+            Json { projectName: "T3", settings: t3.set("t3Policy", policy) },
+            true
+        )
+        assertEq(created.text("surface"), "t3-code")
+        assertEq(created.text("workspaceName"), "projects")
+        assertEq(created.text("repo"), "")
+        assertEq(created.text("status"), "up")
+        assertEq(created.get("t3Policy").kind(), "null")
+
+        sessionPath := "/sessions/" + created.text("id")
+        currentServer := () => lf.request("GET", "/sessions", noBody, true).at(0)
+        applyRollout := (restart: bool) =>
+            lf.request("POST", "/t3-policy/apply", Json { restart, sessionId: created.text("id") }, true).rows("servers")[0]
+
+        savePolicy(policy)
+        lf.setExitCode(4)
+        assertContains(lf.request("POST", sessionPath + "/open", noBody, true).text("error"), "rejected")
+        assertEq(currentServer().get("t3Policy").kind(), "null")
+
+        lf.setExitCode(0)
+        assertEq(applyRollout(false).text("outcome"), "installed")
+        srv1 := currentServer()
+        assert(srv1.get("t3Policy").equivalent(policy))
+        assert(srv1.flag("t3PolicyRestartPending"))
+
+        beforeUnchanged := lf.commands.length
+        assertEq(applyRollout(false).text("outcome"), "unchanged")
+        assertEq(lf.commands.length, beforeUnchanged)
+
+        lf.setExitCode(5)
+        failedRestart := applyRollout(true)
+        assertEq(failedRestart.text("outcome"), "failed")
+        assertContains(failedRestart.text("message"), "restarted")
+        assert(currentServer().flag("t3PolicyRestartPending"))
+
+        lf.setExitCode(0)
+        opened := lf.request("POST", sessionPath + "/open", noBody, true)
+        assertContains(opened.text("command"), "t3 policy show")
+        assert(!contains(opened.text("command"), "install_t3_policy"))
+        assert(!currentServer().flag("t3PolicyRestartPending"))
+        assertEq(applyRollout(true).text("outcome"), "unchanged")
+
+        savePolicy(jsonValue(null))
+        lf.setExitCode(6)
+        assertEq(applyRollout(true).text("outcome"), "failed")
+        assert(currentServer().get("t3Policy").equivalent(policy))
+
+        lf.setExitCode(0)
+        assertEq(applyRollout(true).text("outcome"), "applied")
+        assertEq(currentServer().get("t3Policy").kind(), "null")
+
+        assertContains(lf.request("POST", sessionPath + "/reconcile", noBody, true).text("message"), "T3 Code")
+        assertJsonEq(lf.request("DELETE", sessionPath, noBody, true), Json { ok: true })
+        assertContains(lf.commands[lf.commands.length - 1], "t3 connect logout")
+    }
+
+    [test]
+    func nibblets_starts_unlinked_server_and_opens_signin_without_cloning_repo() {
+        lf := makeLocalFixture()
+        defer lf.close()
+        src := lf.source
+        noBody := jsonValue(null)
+
+        row := lf.request(
+            "POST",
+            "/sessions",
+            src.sessionBody.set("settings", src.defaults.set("surface", "nibblets")),
+            true
+        )
+        assertEq(row.text("surface"), "nibblets")
+        assertEq(row.text("repo"), "")
+        assertEq(row.text("workspaceName"), "nibblets")
+        assertEq(row.text("status"), "up")
+
+        allCmds := join(lf.commands, "\n")
+        assertContains(allCmds, "NIBBLETS_CONNECT=0")
+        assert(!contains(allCmds, src.sessionBody.text("repo")))
+
+        sessionPath := "/sessions/" + row.text("id")
+        assertContains(lf.request("POST", sessionPath + "/open", noBody, true).text("command"), "--sign-in")
+        assertContains(lf.request("POST", sessionPath + "/reconcile", noBody, true).text("message"), "Nibblets")
+        assertJsonEq(lf.request("DELETE", sessionPath, noBody, true), Json { ok: true })
+        assertEq(src.deleted, [src.resourceId])
+    }
+
+    [test]
+    func failed_vm_deletion_remains_retryable_until_confirmed_or_typed_404() {
+        lf := makeLocalFixture()
+        defer lf.close()
+        src := lf.source
+        noBody := jsonValue(null)
+
+        row := lf.request("POST", "/sessions", src.sessionBody, true)
+        sessionPath := "/sessions/" + row.text("id")
+
+        retryCases := [
+            Json { message: "timeout after 404ms", status: 0 },
+            Json { message: "not found", status: 403 },
+            Json { message: "not found", status: 500 }
+        ]
+        for errCase in retryCases {
+            src.setDeleteError(true, errCase.text("message"), errCase.num("status"))
+            assertContains(lf.request("DELETE", sessionPath, noBody, true).text("error"), "confirm deletion")
+            remaining := lf.request("GET", "/sessions", noBody, true).list()
+            assertEq(remaining.length, 1)
+            assertEq(remaining[0].text("id"), row.text("id"))
+        }
+
+        src.setDeleteError(true, "not found", 404)
+        assertJsonEq(lf.request("DELETE", sessionPath, noBody, true), Json { ok: true })
+        assertEq(lf.request("GET", "/sessions", noBody, true).list().length, 0)
+        assertJsonEq(lf.request("DELETE", sessionPath, noBody, true), Json { ok: true })
+        assertEq(src.deleted.length, 4)
+    }
+
+    [test]
+    func local_agent_comparison_contract_isolates_state_and_removes_only_visible_row() {
+        missingDir := tempFolder("ship-local-missing-")
+        defer missingDir.close()
+        missingDb := missingDir.path() + "/nonexistent.db"
+
+        assert(localAgent(Json { database: missingDb, method: "GET", path: "" }).equivalent(Json {
+            accounts: [],
+            services: [],
+            settings: null,
+            sessions: [],
+            scopes: null
+        }))
+        assertEq(localAgent(Json { database: missingDb, method: "GET", path: "/sessions" }).list().length, 0)
+        assertEq(localAgent(Json { database: missingDb, method: "GET", path: "/settings" }).kind(), "null")
+        assertContains(
+            localAgent(Json { database: missingDb, method: "POST", path: "/sessions" }).text("error"),
+            "Add a local account"
+        )
+
+        lf := makeLocalFixture()
+        defer lf.close()
+        src := lf.source
+        noBody := jsonValue(null)
+
+        overview := lf.request("GET", "", noBody, true)
+        assertEq(overview.rows("sessions").length, 0)
+        account := overview.rows("accounts")[0]
+        assertEq(account.text("accountName"), "Local test")
+        assertEq(account.text("pluginId"), "test")
+        assertEq(account.text("resourceTypeId"), "vm")
+        assertEq(account.text("defaultUsername"), "ops")
+        assert(account.get("defaultFields").equivalent(Json { region: "test" }))
+
+        reqBody := Json {
+            projectName: "Local review",
+            workspaceName: "demo",
+            repo: "https://example.invalid/demo.git",
+            settings: Json {
+                accountId: account.text("accountId"),
+                pluginId: account.text("pluginId"),
+                resourceTypeId: account.text("resourceTypeId"),
+                tool: "codex",
+                fields: account.get("defaultFields")
+            }
+        }
+        assert(lf.request("POST", "/sessions", reqBody.set("projectName", ""), true).text("error") != "")
+        assert(lf.request("POST", "/sessions", reqBody.set("repo", "https://user:pass@another.invalid/demo.git"), true).text("error") != "")
+        assertEq(lf.request("GET", "/sessions", noBody, true).list().length, 0)
+
+        row := lf.request("POST", "/sessions", reqBody, true)
+        assertEq(row.text("status"), "up")
+        assertEq(row.text("vmResourceId"), src.resourceId)
+        assert(startsWith(row.text("branchName"), "infrawrench/agent-"))
+
+        var logs: string[] = []
+        for entry in row.rows("logs") { logs.push(entry.asText()) }
+        for expectedLine in [
+            "Agent session created.",
+            "Setup policy: conservative detection.",
+            "Setup plan: workspace ~/demo.",
+            "Setup plan: initial workspace pull from Git remote.",
+            "Setup plan: runtimes node latest (latest).",
+            "Setup plan warning: Git URL sessions are cloned on the VM, so project runtime detection is deferred until the repository is available remotely."
+        ] {
+            assert(includes(logs, expectedLine), "missing expected plan log: " + expectedLine)
+        }
+
+        // Deleting an unknown session leaves the visible row untouched.
+        assertJsonEq(lf.request("DELETE", "/sessions/other", noBody, true), Json { ok: true })
+        afterOther := lf.request("GET", "/sessions", noBody, true).list()
+        assertEq(afterOther.length, 1)
+        assertEq(afterOther[0].text("id"), row.text("id"))
+
+        // Deleting the visible row removes it cleanly.
+        assertJsonEq(lf.request("DELETE", "/sessions/" + row.text("id"), noBody, true), Json { ok: true })
+        assertEq(lf.request("GET", "/sessions", noBody, true).list().length, 0)
+        assertEq(src.deleted, [src.resourceId])
+    }
+}

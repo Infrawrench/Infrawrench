@@ -1,0 +1,84 @@
+import { jsonValue } from "std/json"
+import { now, isoMillis } from "std/time"
+import { finite } from "std/math"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { exoPost, parseNumberText } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 24 * 60 * 60 * 1000
+}
+
+export func periodFor(startMs: number, endMs: number) string {
+    span := endMs - startMs
+    if span <= 2 * 3600000 { return "hour" }
+    if span <= 2 * 86400000 { return "day" }
+    if span <= 10 * 86400000 { return "week" }
+    if span <= 40 * 86400000 { return "month" }
+    return "year"
+}
+
+func chartDefs() Json[] {
+    return [
+        Json { key: "cpu_usage", label: "CPU Utilization", unit: "%" },
+        Json { key: "mem_usage", label: "Memory Used", unit: "%" },
+        Json { key: "disk_usage", label: "Disk Used", unit: "%" },
+        Json { key: "load_average", label: "Load Average", unit: "" },
+        Json { key: "diskio_read", label: "Disk Reads", unit: "IOPS" },
+        Json { key: "diskio_writes", label: "Disk Writes", unit: "IOPS" },
+        Json { key: "net_receive", label: "Network In", unit: "bytes/s" },
+        Json { key: "net_send", label: "Network Out", unit: "bytes/s" }
+    ]
+}
+
+export func chartSeries(metrics: Json) Json[] {
+    if metrics.kind() != "object" { return [] }
+    var out: Json[] = []
+    for def in chartDefs() {
+        key := def.text("key")
+        label := def.text("label")
+        unit := def.text("unit")
+        chart := metrics.get(key)
+        if chart.kind() != "object" { continue }
+        data := chart.get("data")
+        if data.kind() != "object" { continue }
+        rows := data.rows("rows")
+        if rows.length == 0 { continue }
+
+        var points: Json[] = []
+        for row in rows {
+            cells := row.list()
+            if cells.length < 2 { continue }
+            valCell := cells[1]
+            if !valCell.present() || valCell.kind() == "null" { continue }
+            tMs := isoMillis(cells[0].asText())
+            if !finite(tMs) { continue }
+            var numCell = jsonValue(null)
+            if valCell.kind() == "number" {
+                numCell = valCell
+            } else if valCell.kind() == "string" {
+                numCell = parseNumberText(valCell.asText())
+            }
+            if numCell.kind() != "number" || !finite(numCell.asNum()) { continue }
+            points.push(Json { timestamp: tMs, value: numCell.asNum() })
+        }
+        if points.length > 0 {
+            var series = Json { label, points }
+            if unit != "" { series = series.set("unit", jsonValue(unit)) }
+            out.push(series)
+        }
+    }
+    return out
+}
+
+export func fetchDbaasMetrics(cfg: Json, http: HttpHostServices, zone: string, name: string, timeRange: Json) Json[] {
+    nowMs := now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ?
+        timeRange.num("startMs") : nowMs - defaultMetricsWindowMs()
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ?
+        timeRange.num("endMs") : nowMs
+    res := exoPost(cfg, http, zone, "/dbaas-service-metrics/" + name, Json {
+        period: periodFor(startMs, endMs)
+    })
+    if !res.flag("ok") { return [] }
+    return chartSeries(res.get("body").get("metrics"))
+}

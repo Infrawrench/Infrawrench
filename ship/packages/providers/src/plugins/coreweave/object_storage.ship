@@ -1,0 +1,216 @@
+import { jsonValue } from "std/json"
+import { startsWith, contains } from "std/str"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches, testPattern } from "std/regex"
+import { dict, Dict } from "std/collections"
+import { listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedSignedS3Fetch } from "@infrawrench/ship-plugin-base/typed_sigv4"
+import { cloudList, cwFetch } from "./api"
+
+const S3_HOST = "cwobject.com"
+const PAGE_SIZE = 1000
+const MAX_PAGES = 50
+const REFRESH_MARGIN_MS = 300000
+
+export func s3Host() string { return S3_HOST }
+export func s3Endpoint() string { return "https://" + S3_HOST }
+
+func listAllInfo(ctx: Json, path: string, httpService: HttpHostServices) Json {
+    var out: Json[] = []
+    var page = 0
+    for page < MAX_PAGES {
+        res := cwFetch(ctx, path, Json {
+            query: Json { offset: page * PAGE_SIZE, limit: PAGE_SIZE }
+        }, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        checked := cloudList(res.get("body"), "info", path, [])
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: checked.text("error") }
+        }
+        batch := checked.rows("items")
+        for item in batch {
+            out.push(item)
+        }
+        if batch.length < PAGE_SIZE {
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        page = page + 1
+    }
+    errRes := listTruncatedError("CoreWeave", path, out.length, MAX_PAGES, 0)
+    return Json { ok: false, status: 0, items: [], error: errRes.errorMessage() }
+}
+
+export func listBuckets(ctx: Json, httpService: HttpHostServices) Json {
+    return listAllInfo(ctx, "/v1/cwobject/bucket-info", httpService)
+}
+
+export func getBucket(ctx: Json, name: string, httpService: HttpHostServices) Json {
+    res := cwFetch(ctx, "/v1/cwobject/bucket-info/" + encodeUrlComponent(name), Json {}, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), bucket: null, error: res.text("error") }
+    }
+    info := res.get("body").get("info")
+    if !info.present() || info.kind() != "object" {
+        return Json { ok: false, status: 404, bucket: null, error: "CoreWeave plugin: bucket \"" + name + "\" not found" }
+    }
+    return Json { ok: true, status: 200, bucket: info, error: "" }
+}
+
+export func setBucketSettings(ctx: Json, bucketName: string, settings: Json, httpService: HttpHostServices) Json {
+    return cwFetch(ctx, "/v1/cwobject/bucket/settings", Json {
+        method: "PUT",
+        body: Json { bucketName, settings }
+    }, httpService)
+}
+
+export func listAccessKeys(ctx: Json, httpService: HttpHostServices) Json {
+    return listAllInfo(ctx, "/v1/cwobject/access-key", httpService)
+}
+
+export func setPrincipalKeyStatus(ctx: Json, principalName: string, status: string, httpService: HttpHostServices) Json {
+    return cwFetch(ctx, "/v1/cwobject/access-key-status", Json {
+        method: "PUT",
+        body: Json { principalName, status }
+    }, httpService)
+}
+
+export func getTempS3Credentials(ctx: Json, cache: Dict<Json>, httpService: HttpHostServices) Json {
+    if cache.has("creds") {
+        cached := cache.getOr("creds", Json {})
+        if cached.num("expiresAt") - REFRESH_MARGIN_MS > now() {
+            return Json { ok: true, creds: cached, error: "" }
+        }
+    }
+    res := cwFetch(ctx, "/v1/cwobject/temporary-credentials/api-token", Json {}, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, creds: null, error: res.text("error") }
+    }
+    body := res.get("body")
+    accessKey := body.text("AccessKeyId")
+    secretKey := body.text("SecretAccessKey")
+    if accessKey == "" || secretKey == "" {
+        return Json {
+            ok: false,
+            creds: null,
+            error: "CoreWeave plugin: the token exchange returned no Object Storage credentials. The token needs the Object Storage Admin role or an organization access policy that grants cwobject:CreateAccessKey."
+        }
+    }
+    expRaw := body.text("Expiration")
+    expMs := expRaw != "" ? isoMillis(expRaw) : -1
+    expiresAt := expRaw != "" && finite(expMs) ? expMs : now() + 900000
+    creds := Json {
+        accessKey,
+        secretKey,
+        sessionToken: body.text("Token"),
+        expiresAt
+    }
+    cache.put("creds", creds)
+    return Json { ok: true, creds, error: "" }
+}
+
+export func s3ConfigFor(ctx: Json, cache: Dict<Json>, zone: string, httpService: HttpHostServices) Json {
+    cRes := getTempS3Credentials(ctx, cache, httpService)
+    if !cRes.flag("ok") {
+        return Json { ok: false, cfg: null, error: cRes.text("error") }
+    }
+    c := cRes.get("creds")
+    var cfg = Json {
+        endpoint: S3_HOST,
+        style: "virtual-hosted",
+        region: zone,
+        accessKey: c.text("accessKey"),
+        secretKey: c.text("secretKey")
+    }
+    if c.text("sessionToken") != "" {
+        cfg = cfg.set("sessionToken", jsonValue(c.text("sessionToken")))
+    }
+    if ctx.text("caCert") != "" {
+        cfg = cfg.set("caCert", jsonValue(ctx.text("caCert")))
+    }
+    return Json { ok: true, cfg, error: "" }
+}
+
+func extractXmlTag(text: string, tag: string) string {
+    matches := findMatches("<" + tag + ">([^<]+)</" + tag + ">", "", text).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    return parts.length > 1 ? parts[1].asText() : ""
+}
+
+func signedBucketRequest(
+    ctx: Json,
+    cache: Dict<Json>,
+    zone: string,
+    method: string,
+    bucket: string,
+    body: string,
+    httpService: HttpHostServices
+) Json {
+    cRes := getTempS3Credentials(ctx, cache, httpService)
+    if !cRes.flag("ok") {
+        return Json { ok: false, error: cRes.text("error") }
+    }
+    c := cRes.get("creds")
+    var headers = Json {}
+    if c.text("sessionToken") != "" {
+        headers = headers.set("x-amz-security-token", jsonValue(c.text("sessionToken")))
+    }
+    if body != "" {
+        headers = headers.set("content-type", jsonValue("application/xml"))
+    }
+    var opts = Json {
+        accessKey: c.text("accessKey"),
+        secretKey: c.text("secretKey"),
+        region: zone,
+        method,
+        url: "https://" + bucket + "." + S3_HOST + "/",
+        headers
+    }
+    if body != "" {
+        opts = opts.set("body", jsonValue(body))
+    }
+    if ctx.text("caCert") != "" {
+        opts = opts.set("caCert", jsonValue(ctx.text("caCert")))
+    }
+    res := typedSignedS3Fetch(opts, httpService)
+    if !res.flag("ok") {
+        text := res.text("bodyText")
+        code := extractXmlTag(text, "Code")
+        msg := extractXmlTag(text, "Message")
+        opName := method == "PUT" ? "CreateBucket" : "DeleteBucket"
+        codePart := code != "" ? " " + code : ""
+        msgPart := msg != "" ? ": " + msg : ""
+        return Json {
+            ok: false,
+            error: "CoreWeave Object Storage " + opName + " failed (" + res.num("status") + codePart + ")" + msgPart
+        }
+    }
+    return Json { ok: true, error: "" }
+}
+
+export func validateBucketName(name: string) string {
+    if !testPattern("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", "", name) {
+        return "Bucket names are 3 to 63 characters of lowercase letters, numbers, dots and hyphens, starting and ending with a letter or number."
+    }
+    if startsWith(name, "cw-") || startsWith(name, "vip-") {
+        return "Bucket names starting with cw- or vip- are reserved by CoreWeave."
+    }
+    if contains(name, "..") {
+        return "Bucket names cannot contain two dots in a row."
+    }
+    return ""
+}
+
+export func createBucket(ctx: Json, cache: Dict<Json>, name: string, zone: string, httpService: HttpHostServices) Json {
+    body := "<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>" + zone + "</LocationConstraint></CreateBucketConfiguration>"
+    return signedBucketRequest(ctx, cache, zone, "PUT", name, body, httpService)
+}
+
+export func deleteBucket(ctx: Json, cache: Dict<Json>, name: string, zone: string, httpService: HttpHostServices) Json {
+    return signedBucketRequest(ctx, cache, zone, "DELETE", name, "", httpService)
+}

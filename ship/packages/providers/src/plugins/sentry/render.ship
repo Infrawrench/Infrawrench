@@ -1,0 +1,654 @@
+import { jsonValue, readJson } from "std/json"
+import { replace, toLower } from "std/str"
+import { finite } from "std/math"
+import { numberText } from "std/intl"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { defaultMetricsWindowMs, usageMetricsWindowMs } from "./metrics"
+
+export func usageSummaryKey() string { return "__usageSummary__" }
+export func topIssuesKey() string { return "__topIssues__" }
+
+func usd(val: Json, digits: number) string {
+    if !val.present() || val.kind() != "number" { return "" }
+    n := val.asNum()
+    if !finite(n) { return "" }
+    return "$" + numberText(n, "en-US", "", digits, digits)
+}
+
+func fmtNum(val: Json, digits: number) string {
+    if !val.present() || val.kind() != "number" { return "" }
+    n := val.asNum()
+    if !finite(n) { return "" }
+    return numberText(n, "en-US", "", 0, digits)
+}
+
+func kvNode(pairs: Json[]) Json {
+    var items: Json[] = []
+    for p in pairs {
+        val := p.get("value")
+        if !val.present() { continue }
+        text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+        if text == "" { continue }
+        var item = Json { key: p.text("key"), value: text }
+        if p.flag("copyable") { item = item.set("copyable", jsonValue(true)) }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvItem(key: string, val: Json, copyable: bool) Json {
+    return Json { key, value: val, copyable }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func openInSentry(url: string) Json[] {
+    if url == "" { return [] }
+    return [Json { kind: "action", label: "Open in Sentry", action: Json { "type": "open-url", url } }]
+}
+
+func makeAction(label: string, actionId: string, successMessage: string, confirmMessage: string) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMessage != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMessage))
+    }
+    return Json { kind: "action", label, action: act }
+}
+
+func humanise(raw: string) string {
+    return toLower(replace(raw, "_", " "))
+}
+
+func renderOrganization(r: Json, rates: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    rawSummary := outs.get(usageSummaryKey())
+    summary := rawSummary.kind() == "string" && rawSummary.asText() != "" ? readJson(rawSummary.asText()) : jsonValue(null)
+
+    var sections: Json[] = [
+        makeSection("Organization", [
+            kvNode([
+                kvItem("Name", f.get("name"), false),
+                kvItem("Slug", f.get("slug"), true),
+                kvItem("Region", f.get("region"), false),
+                kvItem("Status", f.get("status"), false),
+                kvItem("Created", f.get("dateCreated"), false)
+            ])
+        ])
+    ]
+
+    if summary.kind() == "object" {
+        var catRows: Json[] = []
+        for c in summary.rows("categories") {
+            costStr := c.get("cost").kind() == "number" ? usd(c.get("cost"), 2) : "Enter a rate to estimate"
+            catRows.push(Json {
+                cells: Json {
+                    category: c.text("label"),
+                    accepted: fmtNum(c.get("accepted"), 2) + " " + c.text("unit"),
+                    filtered: fmtNum(c.get("filtered"), 2),
+                    rateLimited: fmtNum(c.get("rateLimited"), 2),
+                    billable: fmtNum(c.get("billable"), 2),
+                    cost: costStr
+                }
+            })
+        }
+        planFee := rates.num("planFee")
+        sections.push(makeSection("Usage this month (" + summary.text("month") + ")", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "category", label: "Category", width: "wide" },
+                    Json { key: "accepted", label: "Accepted" },
+                    Json { key: "filtered", label: "Filtered" },
+                    Json { key: "rateLimited", label: "Rate limited" },
+                    Json { key: "billable", label: "Billable" },
+                    Json { key: "cost", label: "Estimated cost" }
+                ],
+                rows: catRows
+            },
+            kvNode([
+                kvItem("Plan fee", planFee > 0 ? jsonValue(usd(jsonValue(planFee), 2)) : jsonValue(""), false),
+                kvItem("Estimated total", jsonValue(usd(summary.get("totalCost"), 2)), false)
+            ]),
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "Estimated: Sentry's API reports usage but not prices. Volume beyond each category's included amount is priced at the rates in this connection's credentials (pay-as-you-go list prices by default), plus the plan fee. Set your plan's rates under Edit credentials."
+            }
+        ]))
+
+        byProj := summary.rows("byProject")
+        if byProj.length > 0 {
+            var pRows: Json[] = []
+            for p in byProj {
+                pRows.push(Json {
+                    cells: Json {
+                        project: p.text("project"),
+                        errors: fmtNum(p.get("errors"), 0),
+                        spans: fmtNum(p.get("spans"), 0),
+                        replays: fmtNum(p.get("replays"), 0)
+                    }
+                })
+            }
+            sections.push(makeSection("Accepted errors by project this month", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "project", label: "Project", width: "wide" },
+                        Json { key: "errors", label: "Errors" },
+                        Json { key: "spans", label: "Spans" },
+                        Json { key: "replays", label: "Replays" }
+                    ],
+                    rows: pRows
+                }
+            ]))
+        }
+    } else if !rawSummary.exists() {
+        sections.push(makeSection("Usage", [
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "Month-to-date usage and estimated cost load when this page is opened. If nothing appears, the token may lack the org:read scope needed for usage stats."
+            }
+        ]))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Organization", f.text("region")]),
+        status: Json { kind: "status-dot", status: "healthy", label: "Organization" },
+        sections,
+        headerActions: openInSentry(outs.text("url"))
+    }
+}
+
+func renderProject(r: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    rawIssues := outs.text(topIssuesKey())
+    parsedIssues := rawIssues != "" ? readJson(rawIssues) : jsonValue([])
+    issues := parsedIssues.kind() == "array" ? parsedIssues.list() : []
+    unresVal := f.get("unresolvedIssues")
+    hasUnres := unresVal.kind() == "number"
+    unres := hasUnres ? unresVal.asNum() : 0
+
+    var sections: Json[] = [
+        makeSection("Last 24 hours", [
+            kvNode([
+                kvItem("Events accepted", f.get("events24h"), false),
+                kvItem("Events dropped (filtered or rate limited)", f.get("dropped24h"), false),
+                kvItem("Unresolved issues", hasUnres ? unresVal : jsonValue(null), false)
+            ])
+        ]),
+        makeSection("Project", [
+            kvNode([
+                kvItem("Platform", f.get("platform"), false),
+                kvItem("Slug", f.get("slug"), true),
+                kvItem("Teams", f.get("teams"), false),
+                kvItem("Status", f.get("status"), false),
+                kvItem("First event", f.get("firstEvent"), false),
+                kvItem("Created", f.get("dateCreated"), false),
+                kvItem("Project ID", f.get("projectId"), true)
+            ])
+        ])
+    ]
+
+    if issues.length > 0 {
+        var rows: Json[] = []
+        for iss in issues {
+            issId := iss.text("id")
+            rows.push(Json {
+                cells: Json {
+                    issue: iss.text("shortId") + " " + iss.text("title"),
+                    level: iss.text("level"),
+                    events: fmtNum(iss.get("count"), 0),
+                    users: fmtNum(iss.get("userCount"), 0),
+                    lastSeen: iss.text("lastSeen"),
+                    resolve: makeAction("Resolve", "resolve-issue:" + issId, "Issue resolved.", ""),
+                    archive: makeAction("Archive", "archive-issue:" + issId, "Issue archived until it escalates.", "")
+                }
+            })
+        }
+        sections.push(makeSection("Top unresolved issues (14 days)", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "issue", label: "Issue", width: "wide" },
+                    Json { key: "level", label: "Level" },
+                    Json { key: "events", label: "Events" },
+                    Json { key: "users", label: "Users" },
+                    Json { key: "lastSeen", label: "Last seen" },
+                    Json { key: "resolve", label: "" },
+                    Json { key: "archive", label: "" }
+                ],
+                rows
+            }
+        ]))
+    } else if hasUnres && unres == 0 {
+        sections.push(makeSection("Issues", [
+            Json { kind: "text", variant: "muted", content: "No unresolved issues." }
+        ]))
+    }
+
+    stLabel := hasUnres ? (unres == 0 ? "No unresolved issues" : fmtNum(unresVal, 0) + " unresolved") : "Project"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Project", f.text("platform")]),
+        status: Json {
+            kind: "status-dot",
+            status: hasUnres && unres > 0 ? "degraded" : "healthy",
+            label: stLabel
+        },
+        sections,
+        headerActions: openInSentry(outs.text("url"))
+    }
+}
+
+func renderTeam(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Team",
+        status: Json { kind: "status-dot", status: "info", label: "Team" },
+        sections: [
+            makeSection("Team", [
+                kvNode([
+                    kvItem("Slug", f.get("slug"), true),
+                    kvItem("Members", f.get("memberCount"), false),
+                    kvItem("Projects", f.get("projects"), false),
+                    kvItem("Created", f.get("dateCreated"), false),
+                    kvItem("Team ID", f.get("teamId"), true)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderRelease(r: Json) Json {
+    f := r.get("fields")
+    released := f.text("dateReleased") != ""
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Release", f.text("projects")]),
+        status: Json {
+            kind: "status-dot",
+            status: released ? "healthy" : "info",
+            label: released ? "Released" : "Created"
+        },
+        sections: [
+            makeSection("Release", [
+                kvNode([
+                    kvItem("Version", f.get("version"), true),
+                    kvItem("Projects", f.get("projects"), false),
+                    kvItem("Created", f.get("dateCreated"), false),
+                    kvItem("Released", f.get("dateReleased"), false),
+                    kvItem("New issues", f.get("newGroups"), false),
+                    kvItem("Commits", f.get("commitCount"), false),
+                    kvItem("Deploys", f.get("deployCount"), false),
+                    kvItem("Last deploy", jsonValue(joinSubtitle([f.text("lastDeployEnvironment"), f.text("lastDeployAt")])), false),
+                    kvItem("Ref", f.get("ref"), true),
+                    kvItem("URL", f.get("url"), true)
+                ])
+            ])
+        ]
+    }
+}
+
+export func levelStatus(level: string) string {
+    if level == "fatal" || level == "error" { return "error" }
+    if level == "warning" { return "degraded" }
+    return "info"
+}
+
+func renderIssue(r: Json) Json {
+    f := r.get("fields")
+    st := f.text("status")
+    var actions: Json[] = []
+    if st == "unresolved" || st == "" {
+        actions.push(makeAction("Resolve", "resolve", "Issue resolved.", ""))
+        actions.push(makeAction("Archive until escalating", "archive", "Issue archived until it escalates.", ""))
+        actions.push(makeAction(
+            "Archive forever",
+            "archive-forever",
+            "Issue archived.",
+            "Archive this issue for good? Sentry will not alert on it again even if it escalates."
+        ))
+    } else {
+        actions.push(makeAction("Reopen", "unresolve", "Issue reopened.", ""))
+    }
+    for act in openInSentry(r.get("resolvedOutputs").text("url")) {
+        actions.push(act)
+    }
+
+    dotStatus := st == "resolved" ? "healthy" : (st == "ignored" ? "unknown" : levelStatus(f.text("level")))
+    dotLabel := st == "ignored" ? "archived" : (st != "" ? st : (f.text("level") != "" ? f.text("level") : "Issue"))
+    statusText := joinSubtitle([st == "ignored" ? "archived" : st, humanise(f.text("substatus"))])
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Issue", f.text("shortId"), f.text("projectSlug")]),
+        status: Json { kind: "status-dot", status: dotStatus, label: dotLabel },
+        sections: [
+            makeSection("Issue", [
+                kvNode([
+                    kvItem("Short ID", f.get("shortId"), true),
+                    kvItem("Culprit", f.get("culprit"), false),
+                    kvItem("Level", f.get("level"), false),
+                    kvItem("Status", jsonValue(statusText), false),
+                    kvItem("Priority", f.get("priority"), false),
+                    kvItem("Type", jsonValue(humanise(f.text("issueType"))), false),
+                    kvItem("Events", f.get("count"), false),
+                    kvItem("Users affected", f.get("userCount"), false),
+                    kvItem("First seen", f.get("firstSeen"), false),
+                    kvItem("Last seen", f.get("lastSeen"), false),
+                    kvItem("Assignee", f.get("assignedTo"), false),
+                    kvItem("Project", f.get("projectSlug"), false)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderClientKey(r: Json) Json {
+    f := r.get("fields")
+    active := !(f.get("isActive").kind() == "boolean" && !f.flag("isActive"))
+    cnt := f.get("rateLimitCount")
+    win := f.get("rateLimitWindow")
+    rateLimitStr := cnt.present() && win.present() ? cnt.asText() + " events per " + win.asText() + " seconds" : "None"
+    toggleAct := active ? makeAction(
+        "Disable",
+        "disable",
+        "Key disabled.",
+        "Disable this key? SDKs using its DSN will have their events rejected until you enable it again."
+    ) : makeAction("Enable", "enable", "Key enabled.", "")
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Client key", f.text("projectSlug")]),
+        status: Json { kind: "status-dot", status: active ? "healthy" : "unknown", label: active ? "Enabled" : "Disabled" },
+        sections: [
+            makeSection("Key", [
+                kvNode([
+                    kvItem("DSN", f.get("dsn"), true),
+                    kvItem("Public key", f.get("publicKey"), true),
+                    kvItem("Rate limit", jsonValue(rateLimitStr), false),
+                    kvItem("Project", f.get("projectSlug"), false),
+                    kvItem("Created", f.get("dateCreated"), false),
+                    kvItem("Key ID", f.get("keyId"), true)
+                ])
+            ])
+        ],
+        headerActions: [toggleAct]
+    }
+}
+
+func enableToggle(enabled: bool, noun: string, disableConfirm: string) Json {
+    if enabled {
+        return makeAction("Disable", "disable", noun + " disabled.", disableConfirm)
+    }
+    return makeAction("Enable", "enable", noun + " enabled.", "")
+}
+
+func renderAlert(r: Json, alertsUrl: string) Json {
+    f := r.get("fields")
+    enabled := !(f.get("enabled").kind() == "boolean" && !f.flag("enabled"))
+    freqStr := f.get("frequency").present() ? f.get("frequency").asText() + " minutes" : ""
+    lastTrig := f.text("lastTriggered") != "" ? f.text("lastTriggered") : "Never"
+    var actions: Json[] = [
+        enableToggle(enabled, "Alert", "Disable this alert? Its actions stop running until you enable it again.")
+    ]
+    for a in openInSentry(alertsUrl) { actions.push(a) }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Alert", f.text("environment")]),
+        status: Json { kind: "status-dot", status: enabled ? "healthy" : "unknown", label: enabled ? "Enabled" : "Disabled" },
+        sections: [
+            makeSection("Alert", [
+                kvNode([
+                    kvItem("Triggers", f.get("triggers"), false),
+                    kvItem("Filters", f.get("filters"), false),
+                    kvItem("Actions", f.get("actions"), false),
+                    kvItem("Action interval", jsonValue(freqStr), false),
+                    kvItem("Environment", f.get("environment"), false),
+                    kvItem("Connected monitors", f.get("monitorCount"), false),
+                    kvItem("Last triggered", jsonValue(lastTrig), false),
+                    kvItem("Owner", f.get("owner"), false),
+                    kvItem("Created", f.get("dateCreated"), false),
+                    kvItem("Alert ID", f.get("alertId"), true)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderMonitor(r: Json, monitorsUrl: string) Json {
+    f := r.get("fields")
+    enabled := !(f.get("enabled").kind() == "boolean" && !f.flag("enabled"))
+    twStr := f.get("timeWindow").present() ? f.get("timeWindow").asText() + " minutes" : ""
+    var sections: Json[] = [
+        makeSection("Monitor", [
+            kvNode([
+                kvItem("Type", f.get("monitorType"), false),
+                kvItem("Aggregate", f.get("aggregate"), true),
+                kvItem("Filter", f.get("query"), true),
+                kvItem("Time window", jsonValue(twStr), false),
+                kvItem("Thresholds", f.get("thresholds"), false),
+                kvItem("Environment", f.get("environment"), false),
+                kvItem("Connected alerts", f.get("alertCount"), false),
+                kvItem("Latest issue", f.get("latestIssue"), false),
+                kvItem("Owner", f.get("owner"), false),
+                kvItem("Project", f.get("projectSlug"), false),
+                kvItem("Created", f.get("dateCreated"), false),
+                kvItem("Monitor ID", f.get("monitorId"), true)
+            ])
+        ])
+    ]
+    if f.text("description") != "" {
+        sections.push(makeSection("Description", [Json { kind: "text", content: f.text("description") }]))
+    }
+    var actions: Json[] = [
+        enableToggle(enabled, "Monitor", "Disable this monitor? It stops opening issues until you enable it again.")
+    ]
+    for a in openInSentry(monitorsUrl) { actions.push(a) }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Monitor", f.text("monitorType"), f.text("projectSlug")]),
+        status: Json { kind: "status-dot", status: enabled ? "healthy" : "unknown", label: enabled ? "Enabled" : "Disabled" },
+        sections,
+        headerActions: actions
+    }
+}
+
+export func cronStatus(f: Json) Json {
+    if f.text("status") == "disabled" {
+        return Json { status: "unknown", label: "Paused" }
+    }
+    h := f.text("health")
+    if h == "ok" {
+        return Json { status: "healthy", label: f.flag("isMuted") ? "OK (muted)" : "OK" }
+    }
+    if h == "error" {
+        return Json { status: "error", label: "Failing" }
+    }
+    return Json { status: "info", label: "Waiting for check-ins" }
+}
+
+func renderCronMonitor(r: Json) Json {
+    f := r.get("fields")
+    paused := f.text("status") == "disabled"
+    muted := f.flag("isMuted")
+    marginStr := f.get("checkinMargin").present() ? f.get("checkinMargin").asText() + " minutes" : ""
+    maxRunStr := f.get("maxRuntime").present() ? f.get("maxRuntime").asText() + " minutes" : ""
+    st := cronStatus(f)
+
+    pauseAct := paused ? makeAction("Resume", "resume", "Monitor resumed.", "") : makeAction(
+        "Pause",
+        "pause",
+        "Monitor paused.",
+        "Pause this monitor? Sentry stops tracking its check-ins and raising missed or failed check-ins until you resume it."
+    )
+    muteAct := muted ? makeAction("Unmute", "unmute", "Alerts unmuted.", "") : makeAction("Mute", "mute", "Alerts muted.", "")
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Cron monitor", f.text("schedule")]),
+        status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") },
+        sections: [
+            makeSection("Monitor", [
+                kvNode([
+                    kvItem("Schedule", f.get("schedule"), true),
+                    kvItem("Timezone", f.get("timezone"), false),
+                    kvItem("Check-in margin", jsonValue(marginStr), false),
+                    kvItem("Max runtime", jsonValue(maxRunStr), false),
+                    kvItem("Environments", f.get("environments"), false),
+                    kvItem("Last check-in", f.get("lastCheckIn"), false),
+                    kvItem("Next check-in", f.get("nextCheckIn"), false),
+                    kvItem("Muted", jsonValue(muted), false),
+                    kvItem("Project", f.get("projectSlug"), false),
+                    kvItem("Slug", f.get("slug"), true)
+                ])
+            ])
+        ],
+        headerActions: [pauseAct, muteAct]
+    }
+}
+
+export func uptimeStatus(f: Json) Json {
+    if f.text("status") == "disabled" {
+        return Json { status: "unknown", label: "Paused" }
+    }
+    up := f.text("uptimeStatus")
+    if up == "up" { return Json { status: "healthy", label: "Up" } }
+    if up == "down" { return Json { status: "error", label: "Down" } }
+    return Json { status: "info", label: up != "" ? up : "Active" }
+}
+
+func renderUptimeMonitor(r: Json) Json {
+    f := r.get("fields")
+    paused := f.text("status") == "disabled"
+    ivStr := f.get("intervalSeconds").present() ? f.get("intervalSeconds").asText() + " seconds" : ""
+    toStr := f.get("timeoutMs").present() ? f.get("timeoutMs").asText() + " ms" : ""
+    st := uptimeStatus(f)
+
+    pauseAct := paused ? makeAction("Resume", "resume", "Monitor resumed.", "") : makeAction(
+        "Pause",
+        "pause",
+        "Monitor paused.",
+        "Pause this monitor? Sentry stops checking the URL until you resume it."
+    )
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Uptime monitor", f.text("checkUrl")]),
+        status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") },
+        sections: [
+            makeSection("Monitor", [
+                kvNode([
+                    kvItem("URL", f.get("checkUrl"), true),
+                    kvItem("Method", f.get("method"), false),
+                    kvItem("Interval", jsonValue(ivStr), false),
+                    kvItem("Timeout", jsonValue(toStr), false),
+                    kvItem("Environment", f.get("environment"), false),
+                    kvItem("Owner", f.get("owner"), false),
+                    kvItem("Project", f.get("projectSlug"), false),
+                    kvItem("Monitor ID", f.get("monitorId"), true)
+                ])
+            ])
+        ],
+        headerActions: [pauseAct]
+    }
+}
+
+export func renderSentryDetail(r: Json, rates: Json, links: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var schema = Json {}
+    var windowMs = defaultMetricsWindowMs()
+
+    if rtId == "organization" {
+        schema = renderOrganization(r, rates)
+        windowMs = usageMetricsWindowMs()
+    } else if rtId == "project" {
+        schema = renderProject(r)
+    } else if rtId == "team" {
+        schema = renderTeam(r)
+    } else if rtId == "release" {
+        schema = renderRelease(r)
+    } else if rtId == "issue" {
+        schema = renderIssue(r)
+    } else if rtId == "client-key" {
+        schema = renderClientKey(r)
+    } else if rtId == "alert" {
+        schema = renderAlert(r, links.text("alerts"))
+    } else if rtId == "monitor" {
+        schema = renderMonitor(r, links.text("monitors"))
+    } else if rtId == "cron-monitor" {
+        schema = renderCronMonitor(r)
+    } else if rtId == "uptime-monitor" {
+        schema = renderUptimeMonitor(r)
+    } else {
+        fields := r.get("fields")
+        var pairs: Json[] = []
+        for k in fields.keys() {
+            pairs.push(kvItem(k, fields.get(k), false))
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [makeSection("Details", [kvNode(pairs)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, windowMs)
+}
+
+export func renderSentrySidebar(r: Json) Json {
+    rtId := r.text("resourceTypeId")
+    f := r.get("fields")
+    makeItem := (st: string, lbl: string) => Json {
+        id: r.text("id"),
+        label: r.text("displayName") != "" ? r.text("displayName") : r.text("id"),
+        status: Json { kind: "status-dot", status: st, label: lbl }
+    }
+
+    if rtId == "project" {
+        nVal := f.get("unresolvedIssues")
+        if nVal.kind() != "number" { return makeItem("info", "Project") }
+        return nVal.asNum() > 0 ? makeItem("degraded", fmtNum(nVal, 0) + " unresolved") : makeItem("healthy", "No issues")
+    }
+    if rtId == "issue" {
+        lvl := f.text("level")
+        return makeItem(levelStatus(lvl), lvl != "" ? lvl : "Issue")
+    }
+    if rtId == "client-key" {
+        isOff := f.get("isActive").kind() == "boolean" && !f.flag("isActive")
+        return isOff ? makeItem("unknown", "Disabled") : makeItem("healthy", "Enabled")
+    }
+    if rtId == "alert" || rtId == "monitor" {
+        isOff := f.get("enabled").kind() == "boolean" && !f.flag("enabled")
+        return isOff ? makeItem("unknown", "Disabled") : makeItem("healthy", "Enabled")
+    }
+    if rtId == "cron-monitor" {
+        st := cronStatus(f)
+        return makeItem(st.text("status"), st.text("label"))
+    }
+    if rtId == "uptime-monitor" {
+        st := uptimeStatus(f)
+        return makeItem(st.text("status"), st.text("label"))
+    }
+    if rtId == "release" {
+        rel := f.text("dateReleased") != ""
+        return makeItem(rel ? "healthy" : "info", rel ? "Released" : "Created")
+    }
+    if rtId == "organization" {
+        return makeItem("healthy", "Organization")
+    }
+    return makeItem("info", "Team")
+}

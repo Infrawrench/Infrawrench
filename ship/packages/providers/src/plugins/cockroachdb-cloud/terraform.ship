@@ -1,0 +1,264 @@
+import { jsonValue } from "std/json"
+import { split, trim, substring, len, contains } from "std/str"
+import { parseNumber } from "std/math"
+import {
+    fieldBool,
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+
+func sanitizeVarSegment(raw: string) string {
+    var out = ""
+    n := len(raw)
+    var i = 0
+    for i < n {
+        ch := substring(raw, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ch) {
+            out = out + ch
+        } else {
+            out = out + "_"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+export func mapCockroachTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    rawName := fieldString(fields, "name")
+    name := rawName != "" ? rawName : resource.text("displayName")
+    ext := resource.text("externalId")
+
+    if rtId == "crdb-cluster" {
+        plan := fieldString(fields, "plan")
+        var regions: string[] = []
+        for seg in split(fieldString(fields, "regions"), ",") {
+            t := trim(seg)
+            if t != "" { regions.push(t) }
+        }
+        if regions.length == 0 { return jsonValue(null) }
+        advanced := plan == "ADVANCED"
+        nodeCountVal := fieldNumber(fields, "nodeCount")
+        var regionMaps: Json[] = []
+        var idx = 0
+        for r in regions {
+            var entry = Json { name: tfStr(r) }
+            if advanced && nodeCountVal.kind() == "number" {
+                entry = entry.set("node_count", tfNum(nodeCountVal.asNum()))
+            }
+            if !advanced && regions.length > 1 && idx == 0 {
+                entry = entry.set("primary", tfBool(true))
+            }
+            regionMaps.push(tfMap(entry))
+            idx = idx + 1
+        }
+
+        var attributes = Json {
+            name: tfStr(name),
+            cloud_provider: tfStr(fieldString(fields, "cloudProvider")),
+            regions: tfList(regionMaps)
+        }
+        if plan != "" {
+            attributes = attributes.set("plan", tfStr(plan))
+        }
+        if advanced {
+            var dedicated = Json {}
+            vcpusVal := fieldNumber(fields, "vcpus")
+            storageVal := fieldNumber(fields, "storageGib")
+            if vcpusVal.kind() == "number" {
+                dedicated = dedicated.set("num_virtual_cpus", tfNum(vcpusVal.asNum()))
+            }
+            if storageVal.kind() == "number" {
+                dedicated = dedicated.set("storage_gib", tfNum(storageVal.asNum()))
+            }
+            attributes = attributes.set("dedicated", tfMap(dedicated))
+        } else {
+            var limits = Json {}
+            pv := fieldNumber(fields, "provisionedVcpus")
+            ru := fieldNumber(fields, "requestUnitLimit")
+            st := fieldNumber(fields, "storageMibLimit")
+            if pv.kind() == "number" {
+                limits = limits.set("provisioned_virtual_cpus", tfNum(pv.asNum()))
+            }
+            if ru.kind() == "number" {
+                limits = limits.set("request_unit_limit", tfNum(ru.asNum()))
+            }
+            if st.kind() == "number" {
+                limits = limits.set("storage_mib_limit", tfNum(st.asNum()))
+            }
+            serverless := limits.keys().length > 0 ? Json { usage_limits: tfMap(limits) } : Json {}
+            attributes = attributes.set("serverless", tfMap(serverless))
+        }
+        if fields.get("deleteProtection").exists() {
+            attributes = attributes.set("delete_protection", tfBool(fieldBool(fields, "deleteProtection")))
+        }
+        folder := fieldString(fields, "folderId")
+        if folder != "" {
+            attributes = attributes.set("parent_id", tfStr(folder))
+        }
+        if fields.get("backupsEnabled").exists() {
+            var backup = Json { enabled: tfBool(fieldBool(fields, "backupsEnabled")) }
+            freq := fieldNumber(fields, "backupFrequencyMinutes")
+            ret := fieldNumber(fields, "backupRetentionDays")
+            if freq.kind() == "number" {
+                backup = backup.set("frequency_minutes", tfNum(freq.asNum()))
+            }
+            if ret.kind() == "number" {
+                backup = backup.set("retention_days", tfNum(ret.asNum()))
+            }
+            attributes = attributes.set("backup_config", tfMap(backup))
+        }
+        return Json {
+            resource: Json {
+                "type": "cockroach_cluster",
+                name,
+                attributes,
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == "crdb-database" {
+        cluster := fieldString(fields, "clusterId")
+        if cluster == "" { return jsonValue(null) }
+        prefix := len(cluster) >= 8 ? substring(cluster, 0, 8) : cluster
+        return Json {
+            resource: Json {
+                "type": "cockroach_database",
+                name: prefix + "_" + name,
+                attributes: Json {
+                    cluster_id: tfStr(cluster),
+                    name: tfStr(name)
+                },
+                importId: cluster + ":" + name
+            }
+        }
+    }
+
+    if rtId == "crdb-sql-user" {
+        cluster := fieldString(fields, "clusterId")
+        if cluster == "" { return jsonValue(null) }
+        prefix := len(cluster) >= 8 ? substring(cluster, 0, 8) : cluster
+        varName := "cockroach_sql_password_" + sanitizeVarSegment(name)
+        return Json {
+            resource: Json {
+                "type": "cockroach_sql_user",
+                name: prefix + "_" + name,
+                attributes: Json {
+                    cluster_id: tfStr(cluster),
+                    name: tfStr(name),
+                    password_wo: tfRef("var." + varName),
+                    password_wo_version: tfNum(1)
+                },
+                importId: cluster + ":" + name,
+                comments: ["password_wo needs Terraform 1.11+; bump password_wo_version to rotate."]
+            },
+            variables: [
+                Json {
+                    name: varName,
+                    description: "Password for SQL user " + name,
+                    sensitive: true
+                }
+            ]
+        }
+    }
+
+    if rtId == "crdb-allowlist-entry" {
+        cluster := fieldString(fields, "clusterId")
+        cidr := fieldString(fields, "cidr")
+        parts := split(cidr, "/")
+        if cluster == "" || parts.length < 2 || parts[0] == "" {
+            return jsonValue(null)
+        }
+        ip := parts[0]
+        mask := parseNumber(parts[1])
+        var attributes = Json {
+            cluster_id: tfStr(cluster),
+            cidr_ip: tfStr(ip),
+            cidr_mask: tfNum(mask),
+            sql: tfBool(fieldBool(fields, "sql")),
+            ui: tfBool(fieldBool(fields, "ui"))
+        }
+        label := fieldString(fields, "name")
+        if label != "" {
+            attributes = attributes.set("name", tfStr(label))
+        }
+        return Json {
+            resource: Json {
+                "type": "cockroach_allow_list",
+                name: label != "" ? label : cidr,
+                attributes,
+                importId: cluster + ":" + cidr
+            }
+        }
+    }
+
+    if rtId == "crdb-folder" {
+        parentId := fieldString(fields, "parentId")
+        return Json {
+            resource: Json {
+                "type": "cockroach_folder",
+                name,
+                attributes: Json {
+                    name: tfStr(name),
+                    parent_id: tfStr(parentId != "" ? parentId : "root")
+                },
+                importId: ext
+            }
+        }
+    }
+
+    if rtId == "crdb-service-account" {
+        var attributes = Json { name: tfStr(name) }
+        desc := fieldString(fields, "description")
+        if desc != "" {
+            attributes = attributes.set("description", tfStr(desc))
+        }
+        return Json {
+            resource: Json {
+                "type": "cockroach_service_account",
+                name,
+                attributes,
+                importId: ext,
+                comments: ["Roles are managed with cockroach_user_role_grant resources."]
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func cockroachTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "cockroach",
+            source: "cockroachdb/cockroach",
+            version: "~> 1.23"
+        },
+        providerConfig: Json {
+            apikey: tfRef("var.cockroach_api_key")
+        },
+        variables: [
+            Json {
+                name: "cockroach_api_key",
+                description: "CockroachDB Cloud service account API key",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "crdb-cluster",
+            "crdb-database",
+            "crdb-sql-user",
+            "crdb-allowlist-entry",
+            "crdb-folder",
+            "crdb-service-account"
+        ]
+    }
+}

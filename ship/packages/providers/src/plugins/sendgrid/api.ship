@@ -1,0 +1,324 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    indexOf, substring, len, join, contains, split, startsWith, trim, toLower, replace
+} from "std/str"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import {
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func sendgridApiBase(region: string) string {
+    return toLower(trim(region)) == "eu" ? "https://api.eu.sendgrid.com" : "https://api.sendgrid.com"
+}
+
+export func sendgridPageSize() number {
+    return 100
+}
+
+export func isSendGridAccessDenied(status: number) bool {
+    return status == 401 || status == 403
+}
+
+export func isSendGridUnavailable(status: number) bool {
+    return status == 403 || status == 404
+}
+
+func buildSendGridQuery(query: Json) string {
+    if query.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        var s = ""
+        if val.kind() == "number" {
+            s = "" + val.asNum()
+        } else if val.kind() == "boolean" {
+            s = val.asBool() ? "true" : "false"
+        } else {
+            s = val.asText()
+        }
+        if s == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(s))
+    }
+    return join(parts, "&")
+}
+
+func withSendGridQuery(url: string, query: Json) string {
+    qs := buildSendGridQuery(query)
+    if qs == "" { return url }
+    sep := contains(url, "?") ? "&" : "?"
+    return url + sep + qs
+}
+
+export func describeSendGridError(status: number, body: string, path: string) string {
+    var message = body
+    parsed := readJson(body)
+    if parsed.exists() && parsed.kind() == "object" && parsed.get("errors").kind() == "array" {
+        var msgs: string[] = []
+        for entry in parsed.rows("errors") {
+            if entry.kind() != "object" { continue }
+            fieldVal := entry.text("field")
+            msgVal := entry.text("message")
+            if fieldVal != "" {
+                msgs.push(fieldVal + ": " + msgVal)
+            } else if msgVal != "" {
+                msgs.push(msgVal)
+            }
+        }
+        if msgs.length > 0 {
+            message = join(msgs, "; ")
+        }
+    }
+    var hint = ""
+    if status == 401 {
+        hint = " Check the API key and that the region matches the account."
+    } else if status == 403 {
+        hint = " The API key is missing a scope this needs, or the plan does not include the feature."
+    } else if status == 429 {
+        hint = " SendGrid is rate limiting this key; try again shortly."
+    }
+    detail := message != "" ? message : "(empty)"
+    return "SendGrid API error " + status + " for " + path + ": " + detail + "." + hint
+}
+
+export func sendgridFetch(
+    ctx: Json,
+    http: HttpHostServices,
+    useParent: bool,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    hasBody := body.present() && body.kind() != "null"
+    actualMethod := method != "" ? method : (hasBody ? "POST" : "GET")
+    encodedBody := hasBody ? body.encode() : ""
+    var headers = Json {
+        Authorization: "Bearer " + ctx.text("apiKey"),
+        Accept: "application/json"
+    }
+    if !useParent && ctx.text("onBehalfOf") != "" {
+        headers = headers.set("on-behalf-of", jsonValue(ctx.text("onBehalfOf")))
+    }
+
+    url := withSendGridQuery(sendgridApiBase(ctx.text("region")) + path, query)
+    res := typedRestRequest(Json {
+        vendor: "SendGrid",
+        url,
+        errorPath: path,
+        method: actualMethod,
+        headers,
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "text"
+    }, http)
+
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        sep := indexOf(rawErr, ": ")
+        rawBody := sep >= 0 ? substring(rawErr, sep + 2, len(rawErr)) : rawErr
+        return Json {
+            ok: false,
+            status,
+            error: describeSendGridError(status, rawBody, path)
+        }
+    }
+
+    status := res.num("status")
+    rawText := res.text("body")
+    if status == 204 || rawText == "" {
+        return Json { ok: true, status, body: null }
+    }
+    parsed := readJson(rawText)
+    if !parsed.exists() {
+        return Json { ok: true, status, body: null }
+    }
+    return Json { ok: true, status, body: parsed }
+}
+
+export func sendgridGetAllOffset(
+    ctx: Json,
+    http: HttpHostServices,
+    useParent: bool,
+    path: string,
+    query: Json,
+    maxPages: number,
+    partial: bool
+) Json {
+    pageSize := sendgridPageSize()
+    limitPages := maxPages > 0 ? maxPages : 500
+    var out: Json[] = []
+    var page = 0
+    for page < limitPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("limit", jsonValue(pageSize)).set("offset", jsonValue(page * pageSize))
+        res := sendgridFetch(ctx, http, useParent, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                items: [],
+                error: res.text("error")
+            }
+        }
+        check := requireListPage(res.get("body"), "SendGrid", path, "")
+        if !check.flag("ok") {
+            return Json {
+                ok: false,
+                status: 0,
+                items: [],
+                incomplete: true,
+                error: check.text("error")
+            }
+        }
+        items := check.rows("items")
+        for item in items { out.push(item) }
+        if items.length < pageSize {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, items: out }
+    }
+    truncErr := listTruncatedError("SendGrid", path, out.length, limitPages, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        items: [],
+        incomplete: true,
+        error: truncErr.errorMessage()
+    }
+}
+
+func hexVal(ch: string) number {
+    idx := indexOf("0123456789abcdef", toLower(ch))
+    return idx
+}
+
+func decodeQueryValue(raw: string) string {
+    plusSpaced := replace(raw, "+", " ")
+    if !contains(plusSpaced, "%") { return plusSpaced }
+    // Handle ASCII percent escapes cleanly for tokens
+    var out = ""
+    n := len(plusSpaced)
+    var i = 0
+    for i < n {
+        ch := substring(plusSpaced, i, i + 1)
+        if ch == "%" && i + 2 < n {
+            h1 := hexVal(substring(plusSpaced, i + 1, i + 2))
+            h2 := hexVal(substring(plusSpaced, i + 2, i + 3))
+            if h1 >= 0 && h2 >= 0 {
+                code := h1 * 16 + h2
+                if code == 37 {
+                    out = out + "%"
+                } else if code == 43 {
+                    out = out + "+"
+                } else if code == 47 {
+                    out = out + "/"
+                } else if code == 61 {
+                    out = out + "="
+                } else if code == 32 {
+                    out = out + " "
+                } else {
+                    out = out + substring(plusSpaced, i, i + 3)
+                }
+                i = i + 3
+                continue
+            }
+        }
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+export func pageTokenOf(nextUrl: string) string {
+    parsed := resolveUrl(nextUrl, "")
+    if parsed.kind() != "object" { return "" }
+    qs := parsed.text("query")
+    if qs == "" { return "" }
+    for pair in split(qs, "&") {
+        if startsWith(pair, "page_token=") {
+            return decodeQueryValue(substring(pair, 11, len(pair)))
+        }
+    }
+    return ""
+}
+
+export func listTemplates(ctx: Json, http: HttpHostServices) Json {
+    path := "/v3/templates"
+    pageSize := 200
+    maxPages := 250
+    var out: Json[] = []
+    var token = ""
+    var hasToken = false
+    var page = 0
+    for page < maxPages {
+        var q = Json {
+            generations: "legacy,dynamic",
+            page_size: pageSize
+        }
+        if hasToken {
+            q = q.set("page_token", jsonValue(token))
+        }
+        res := sendgridFetch(ctx, http, false, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                items: [],
+                error: res.text("error")
+            }
+        }
+        body := res.get("body")
+        check := requireListPage(body, "SendGrid", path, "result")
+        if !check.flag("ok") {
+            return Json {
+                ok: false,
+                status: 0,
+                items: [],
+                incomplete: true,
+                error: check.text("error")
+            }
+        }
+        for row in check.rows("items") { out.push(row) }
+        meta := body.kind() == "object" ? body.get("_metadata") : jsonValue(null)
+        nextLink := meta.kind() == "object" ? meta.text("next") : ""
+        if nextLink == "" {
+            return Json { ok: true, items: out }
+        }
+        nextToken := pageTokenOf(nextLink)
+        if nextToken == "" || (hasToken && nextToken == token) {
+            if meta.kind() == "object" && meta.get("count").kind() == "number" {
+                if out.length >= meta.num("count") {
+                    return Json { ok: true, items: out }
+                }
+            }
+            truncErr := listTruncatedError("SendGrid", path, out.length, page + 1, 0)
+            return Json {
+                ok: false,
+                status: 0,
+                items: [],
+                incomplete: true,
+                error: truncErr.errorMessage()
+            }
+        }
+        token = nextToken
+        hasToken = true
+        page = page + 1
+    }
+    truncErr := listTruncatedError("SendGrid", path, out.length, maxPages, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        items: [],
+        incomplete: true,
+        error: truncErr.errorMessage()
+    }
+}

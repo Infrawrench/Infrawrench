@@ -1,0 +1,140 @@
+import { sql } from "std/sqlite"
+import { AgentSession } from "@infrawrench/ship-storage/agentSchema"
+import { withTimeout } from "std/time"
+import { jsonValue, readJson } from "std/json"
+import { substring } from "std/str"
+import { slice, filter } from "std/collections"
+import { ClientReply, PluginClient, replyJson } from "@infrawrench/ship-plugin-base/types"
+import { AgentContext, save, unavailable, approve } from "./context"
+import { remember, logStep } from "./sessions"
+import { envTemplate, envFile } from "./projectConfig"
+import { openClient, ownedBy } from "../clients"
+import { resourceTypes } from "../metadata"
+
+export func provision(ctx: AgentContext, target: Json, fields: Json) Json {
+    account := target.text("accountId")
+    plugin := target.text("pluginId")
+    kind := target.text("resourceTypeId")
+    if ctx.catalog.accounts.getOr(account,Json {}).text("pluginId") != plugin ||
+        !resourceTypes(ctx.catalog,plugin).get(kind).flag("supportsCreate") { return jsonValue(null) }
+    return match openClient(ctx.catalog,account) {
+        client: PluginClient => {
+            if client.createResource == null { return jsonValue(null) }
+            response := replyJson(client.createResource(kind, account, fields, Json {}.get("missing")))
+            created := response.get("resource").present() ? response.get("resource") : response
+            if !ownedBy(account,plugin,kind,created) { return jsonValue(null) }
+            return created
+        },
+        null => jsonValue(null),
+    }
+}
+
+// Resolve every account before allocating anything. Bind this choice to the
+// plan so renaming an account cannot redirect a later retry to another one.
+export func resourcePlan(ctx: AgentContext, plan: Json) Json {
+    var targets: Json[] = []
+    for spec in plan.get("repoConfig").rows("resources") {
+        pluginId := spec.text("pluginId")
+        resourceTypeId := spec.text("resourceTypeId")
+        name := spec.text("account")
+        matching := filter(ctx.catalog.accounts.values(),(item: Json) => item.text("pluginId") == pluginId && (name == "" || name == item.text("displayName")))
+        if matching.length == 0 { return Json { error: "No matching account for " + pluginId + " in agent.json." } }
+        if matching.length > 1 { return Json { error: "Multiple " + pluginId + " accounts match. Set a unique account name in agent.json." } }
+        accountId := matching[0].text("id")
+        kind := resourceTypes(ctx.catalog,pluginId).get(resourceTypeId)
+        canUse := match openClient(ctx.catalog,accountId) {
+            client: PluginClient => kind.flag("supportsCreate") && client.createResource != null && client.deleteResource != null,
+            null => false,
+        }
+        if !canUse {
+            return Json { error: "Cannot create and clean up " + pluginId + "/" + resourceTypeId + " from agent.json." }
+        }
+        targets.push(Json { accountId,pluginId,resourceTypeId })
+    }
+    return plan.set("resourceTargets",targets)
+}
+
+func checkpoint(ctx: AgentContext, id: string, refs: Json[], env: Json) bool {
+    return save(ctx,sql`UPDATE ${AgentSession} SET created_resources_json=${jsonValue(refs).encode()},
+        setup_env_json=${env.encode()}, updated_at=datetime('now') WHERE id=${id}`)
+}
+
+func recover(ctx: AgentContext, ref: Json) Json {
+    account := ref.text("accountId")
+    kind := ref.text("resourceTypeId")
+    plugin := ref.text("pluginId")
+    if !ownedBy(account,plugin,kind,ref) || ctx.catalog.accounts.getOr(account,Json {}).text("pluginId") != plugin {
+        return jsonValue(null)
+    }
+    return match openClient(ctx.catalog,account) {
+        client: PluginClient => {
+            reply: ClientReply = withTimeout(
+                30000,
+                () => client.getResource(kind, ref.text("id"), account),
+                ClientReply.Err("Timed out", 0)
+            )
+            item := replyJson(reply)
+            if item.text("id") != ref.text("id") || !ownedBy(account,plugin,kind,item) { return jsonValue(null) }
+            return item
+        },
+        null => jsonValue(null),
+    }
+}
+
+export func projectResources(ctx: AgentContext, row: Json, plan: Json) Json {
+    id := row.text("id")
+    detail := plan.get("repoConfig")
+    specs := detail.rows("resources")
+    targets := plan.rows("resourceTargets")
+    var refs = readJson(row.text("created_resources_json")).list()
+    var env = Json {}.merge(detail.get("env")).merge(readJson(row.text("setup_env_json")))
+    invalid := Json { error: "Check the session’s resource assignments before retrying setup." }
+    if specs.length != targets.length || refs.length > specs.length { return invalid }
+    for index,spec := range specs {
+        target := targets[index]
+        label := target.text("pluginId") + "/" + target.text("resourceTypeId")
+        if target.text("pluginId") != spec.text("pluginId") || target.text("resourceTypeId") != spec.text("resourceTypeId") { return invalid }
+        var item = jsonValue(null)
+        if index < refs.length {
+            ref := refs[index]
+            if ref.flag("pending") {
+                if !ref.dropKey("pending").equivalent(target) || index+1 != refs.length { return invalid }
+                confirmed := approve(ctx,"resources","Retry resource creation?",
+                    "The provider did not confirm creation of " + label + ". Check that the resource does not already exist before retrying. A duplicate may incur charges.","Retry creation","Cancel")
+                if confirmed != "allow" { return invalid }
+                refs = slice(refs,0,index)
+            } else {
+                if !ownedBy(target.text("accountId"),target.text("pluginId"),target.text("resourceTypeId"),ref) { return invalid }
+                if ref.flag("configured") { continue }
+                item = recover(ctx,ref)
+                if !item.present() { return Json { error: "Could not refresh the existing " + label + ". No replacement was created." } }
+            }
+        }
+        if !item.present() {
+            name := (spec.text("name") == "" ? "agent" : spec.text("name")) + "-" + substring(id,0,8)
+            logStep(ctx,id,"Creating " + label + " from .infrawrench/agent.json.","setting-up")
+            refs.push(target.set("pending",true))
+            if !checkpoint(ctx,id,refs,env) { return unavailable() }
+            item = provision(ctx,target,Json { name }.merge(spec.get("fields")))
+            if !item.present() { return Json { error: "Could not confirm creation of " + label + ". Check the provider before retrying." } }
+            if item.text("id") == row.text("vm_resource_id") { return invalid }
+            for existing in refs {
+                if existing.text("id") == item.text("id") { return invalid }
+            }
+            // Save the cleanup reference before resolving any templates.
+            refs[index] = target.set("id",item.text("id"))
+            if !checkpoint(ctx,id,refs,env) { return unavailable() }
+            remember(ctx,item)
+        }
+        for key in spec.get("env").keys() {
+            resolved := envTemplate(spec.get("env").text(key),item)
+            if resolved.text("error") != "" { return resolved }
+            env = env.set(key,resolved.text("value"))
+        }
+        refs[index] = refs[index].set("configured",true)
+        if !checkpoint(ctx,id,refs,env) { return unavailable() }
+        logStep(ctx,id,"Created " + label + ".","")
+    }
+    if env.keys().length > 0 && envFile(env) == "" { return Json { error: "Invalid environment in agent.json." } }
+    return Json { env }
+}

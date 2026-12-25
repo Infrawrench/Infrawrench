@@ -1,0 +1,1732 @@
+import { jsonValue, readJson } from "std/json"
+import { fromBase64 } from "std/bytes"
+import { trim, split, join, replace, startsWith, stripSuffix, indexOf, substring, len } from "std/str"
+import { floor, round, max, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { dict, sorted, slice } from "std/collections"
+import { compareLabels, numberText } from "std/intl"
+import { externalIdOf, pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf, SecretHostServices } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    vendorName,
+    normaliseApiUrl,
+    consoleUrl,
+    isSecretValue,
+    stackPath,
+    environmentPath,
+    puContext,
+    puGet,
+    puGetText,
+    puPost,
+    puPut,
+    puPatch,
+    puDelete,
+    puPatchEnvironmentYaml,
+    puGetAllCursor
+} from "./api"
+import {
+    flattenUpdate,
+    mapDeployment,
+    mapEnvironment,
+    mapOrganization,
+    mapOutput,
+    mapPolicyGroup,
+    mapPolicyPack,
+    mapProject,
+    mapStack,
+    mapTeam,
+    mapToken,
+    mapWebhook,
+    outputText,
+    parts,
+    repoUrlOf,
+    unixIso
+} from "./mappers"
+import { defaultMetricsWindowMs, rangeOrDefault, updateSeries } from "./metrics"
+import { detailKeys, operations, renderPulumiDetail, renderPulumiSidebar } from "./render"
+import { fetchSummary, fetchUsageCost, ratesFor, usageSeries } from "./usage"
+
+func deploymentLimit() number { return 100 }
+func maxStackPages() number { return 100 }
+func maxLogPages() number { return 40 }
+func referrerPageSize() number { return 500 }
+func maxReferrerPages() number { return 20 }
+
+func parseBoolText(v: string) bool {
+    return v == "true" || v == "1"
+}
+
+func stashOutputs(r: Json, data: Json) Json {
+    if data.kind() != "object" { return r }
+    var extra = r.get("resolvedOutputs")
+    if extra.kind() != "object" { extra = Json {} }
+    for k in data.keys() {
+        val := data.get(k)
+        if val.exists() && val.kind() != "missing" {
+            extra = extra.set(k, jsonValue(val.encode()))
+        }
+    }
+    return r.set("resolvedOutputs", extra)
+}
+
+func parseFormArg(rawJson: Json) Json {
+    if !rawJson.present() || rawJson.kind() == "null" { return Json {} }
+    if rawJson.kind() == "string" {
+        parsed := readJson(rawJson.asText())
+        if parsed.kind() != "object" { return Json {} }
+        var out = Json {}
+        for k in parsed.keys() {
+            v := parsed.get(k)
+            out = out.set(k, jsonValue(v.present() && v.kind() != "null" ? v.asText() : ""))
+        }
+        return out
+    }
+    if rawJson.kind() == "object" {
+        var out = Json {}
+        for k in rawJson.keys() {
+            v := rawJson.get(k)
+            out = out.set(k, jsonValue(v.present() && v.kind() != "null" ? v.asText() : ""))
+        }
+        return out
+    }
+    return Json {}
+}
+
+func splitListText(raw: string) string[] {
+    normalized := replace(replace(raw, "\r\n", "\n"), ",", "\n")
+    var out: string[] = []
+    for item in split(normalized, "\n") {
+        t := trim(item)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func tailLines(text: string, n: number) string {
+    var lines = split(text, "\n")
+    for lines.length > 0 && lines[lines.length - 1] == "" {
+        lines = slice(lines, 0, lines.length - 1)
+    }
+    if lines.length == 0 { return "" }
+    start := lines.length > n ? lines.length - n : 0
+    return join(slice(lines, start, lines.length), "\n") + "\n"
+}
+
+export func unwrapEscValue(v: Json) Json {
+    if v.kind() == "array" {
+        var out: Json[] = []
+        for item in v.list() {
+            out.push(unwrapEscValue(item))
+        }
+        return jsonValue(out)
+    }
+    if v.kind() != "object" { return v }
+    keys := v.keys()
+    if v.get("value").exists() && (
+        v.get("trace").exists() ||
+        v.get("secret").exists() ||
+        v.get("unknown").exists() ||
+        keys.length == 1
+    ) {
+        return unwrapEscValue(v.get("value"))
+    }
+    var outObj = Json {}
+    for k in keys {
+        outObj = outObj.set(k, unwrapEscValue(v.get(k)))
+    }
+    return outObj
+}
+
+func decodePlaintextJson(plain: string) Json {
+    parsed := readJson(plain)
+    if parsed.exists() && parsed.kind() != "missing" {
+        return parsed
+    }
+    return jsonValue(plain)
+}
+
+export func decodePlaintext(b64: string) Json {
+    decoded := fromBase64(b64)
+    text := decoded.present() ? decoded.text() : b64
+    return decodePlaintextJson(text)
+}
+
+func stripAnsi(text: string) string {
+    matches := findMatches("\u001b\\[[0-9;?]*[A-Za-z]", "", text).list()
+    var out = text
+    for m in matches {
+        grp := m.list()
+        if grp.length > 0 && grp[0].asText() != "" {
+            out = replace(out, grp[0].asText(), "")
+        }
+    }
+    return out
+}
+
+func fmtCount(val: Json) string {
+    if val.kind() != "number" || !finite(val.asNum()) { return "—" }
+    return numberText(val.asNum(), "en-US", "", -1, -1)
+}
+
+export func createPulumiCloudClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    return createPulumiCloudClientWithSecrets(credentials, resourceTypes, services, secretsOf(services))
+}
+
+export func createPulumiCloudClientWithSecrets(
+    credentials: Json,
+    resourceTypes: Json[],
+    services: HostServices,
+    secretsService: SecretHostServices
+) PluginClient | null {
+    token := trim(credentials.text("accessToken"))
+    if token == "" {
+        return null
+    }
+    org := trim(credentials.text("organization"))
+    if org == "" {
+        return null
+    }
+    urlCheck := normaliseApiUrl(credentials.text("apiUrl"))
+    if !urlCheck.flag("ok") {
+        return null
+    }
+    ratesCheck := ratesFor(credentials.text("plan"), credentials.text("rateOverrides"))
+    if !ratesCheck.flag("ok") {
+        return null
+    }
+
+    apiUrl := urlCheck.text("url")
+    caCert := trim(credentials.text("caCert"))
+    rates := ratesCheck.get("rates")
+    ctx := puContext(token, apiUrl, caCert)
+    orgSegment := pathEncode(org)
+    httpService := httpOf(services)
+    dKeys := detailKeys()
+
+    var stacksCached: Json[] = []
+    var hasStacksCache = false
+
+    orgConsoleUrl := (suffix: string) => {
+        return consoleUrl(apiUrl) + "/" + encodeUrlComponent(org) + suffix
+    }
+
+    stackUrl := (project: string, stack: string) => {
+        return orgConsoleUrl("/" + encodeUrlComponent(project) + "/" + encodeUrlComponent(stack))
+    }
+
+    deploymentUrl := (d: Json) => {
+        verText := d.get("version").present() ? d.text("version") : ""
+        return stackUrl(d.text("projectName"), d.text("stackName")) + "/deployments/" + verText
+    }
+
+    envUrl := (project: string, name: string) => {
+        return consoleUrl(apiUrl) + "/" + encodeUrlComponent(org) + "/esc/" + encodeUrlComponent(project) + "/" + encodeUrlComponent(name)
+    }
+
+    fetchStacks := () => {
+        if hasStacksCache {
+            return Json { ok: true, items: stacksCached }
+        }
+        res := puGetAllCursor(
+            ctx,
+            httpService,
+            "/api/user/stacks",
+            "stacks",
+            Json { organization: org, maxResults: 500 },
+            "continuationToken",
+            maxStackPages()
+        )
+        if !res.flag("ok") {
+            hasStacksCache = false
+            return res
+        }
+        stacksCached = res.rows("items")
+        hasStacksCache = true
+        return res
+    }
+
+    fetchEnvList := () => {
+        return puGetAllCursor(
+            ctx,
+            httpService,
+            "/api/esc/environments/" + orgSegment,
+            "environments",
+            Json {},
+            "nextToken",
+            0
+        )
+    }
+
+    fetchEnvironmentReferrers := (project: string, name: string) => {
+        stacksSeen := dict<bool>()
+        envsSeen := dict<bool>()
+        var stackCount = 0
+        var envCount = 0
+        var tokenVal = ""
+        var page = 0
+        for page < maxReferrerPages() {
+            var q = Json {
+                count: referrerPageSize(),
+                allRevisions: true,
+                latestStackVersionOnly: true
+            }
+            if tokenVal != "" { q = q.set("continuationToken", jsonValue(tokenVal)) }
+            res := puGet(ctx, httpService, environmentPath(org, project, name) + "/referrers", q)
+            if !res.flag("ok") { return jsonValue(null) }
+            body := res.get("body")
+            refs := body.kind() == "object" ? body.get("referrers") : jsonValue(null)
+            if refs.kind() != "object" { return jsonValue(null) }
+            for rk in refs.keys() {
+                for refRow in refs.rows(rk) {
+                    st := refRow.get("stack")
+                    if st.kind() == "object" {
+                        sk := st.text("project") + "/" + st.text("stack")
+                        if !stacksSeen.has(sk) {
+                            stacksSeen.put(sk, true)
+                            stackCount = stackCount + 1
+                        }
+                    }
+                    ev := refRow.get("environment")
+                    if ev.kind() == "object" {
+                        ek := ev.text("project") + "/" + ev.text("name")
+                        if !envsSeen.has(ek) {
+                            envsSeen.put(ek, true)
+                            envCount = envCount + 1
+                        }
+                    }
+                }
+            }
+            nextTok := body.text("continuationToken")
+            if nextTok == "" {
+                return Json { stacks: stackCount, environments: envCount }
+            }
+            tokenVal = nextTok
+            page = page + 1
+        }
+        return jsonValue(null)
+    }
+
+    buildOrganizationResource := (accountId: string, detail: bool) => {
+        sinceMs := now() - 30 * 86400000
+        userRes := puGet(ctx, httpService, "/api/user", Json {})
+        user := userRes.flag("ok") ? userRes.get("body") : jsonValue(null)
+
+        stacksRes := fetchStacks()
+        if !stacksRes.flag("ok") && stacksRes.flag("incompleteList") {
+            return Json { ok: false, error: stacksRes.text("error") }
+        }
+        hasStacks := stacksRes.flag("ok")
+        stacks := hasStacks ? stacksRes.rows("items") : []
+
+        membersRes := puGetAllCursor(ctx, httpService, "/api/orgs/" + orgSegment + "/members", "members", Json {}, "continuationToken", 0)
+        if !membersRes.flag("ok") && membersRes.flag("incompleteList") {
+            return Json { ok: false, error: membersRes.text("error") }
+        }
+        hasMembers := membersRes.flag("ok")
+        members := hasMembers ? membersRes.rows("items") : []
+
+        envsRes := fetchEnvList()
+        if !envsRes.flag("ok") && envsRes.flag("incompleteList") {
+            return Json { ok: false, error: envsRes.text("error") }
+        }
+        hasEnvs := envsRes.flag("ok")
+        envs := hasEnvs ? envsRes.rows("items") : []
+
+        resSummary := fetchSummary(ctx, httpService, org, "resources", sinceMs)
+        if !resSummary.flag("ok") && resSummary.flag("incompleteList") {
+            return Json { ok: false, error: resSummary.text("error") }
+        }
+        depSummary := fetchSummary(ctx, httpService, org, "deployments", sinceMs)
+        if !depSummary.flag("ok") && depSummary.flag("incompleteList") {
+            return Json { ok: false, error: depSummary.text("error") }
+        }
+        secSummary := fetchSummary(ctx, httpService, org, "secrets", sinceMs)
+        if !secSummary.flag("ok") && secSummary.flag("incompleteList") {
+            return Json { ok: false, error: secSummary.text("error") }
+        }
+
+        var role = ""
+        if user.kind() == "object" {
+            for o in user.rows("organizations") {
+                if o.text("githubLogin") == org {
+                    role = o.text("role")
+                    break
+                }
+            }
+        }
+
+        var stats = Json {}
+        if role != "" { stats = stats.set("role", jsonValue(role)) }
+        if hasMembers { stats = stats.set("memberCount", jsonValue(members.length)) }
+        if hasStacks {
+            stats = stats.set("stackCount", jsonValue(stacks.length))
+            projSeen := dict<bool>()
+            var projCount = 0
+            for s in stacks {
+                pn := s.text("projectName")
+                if !projSeen.has(pn) {
+                    projSeen.put(pn, true)
+                    projCount = projCount + 1
+                }
+            }
+            stats = stats.set("projectCount", jsonValue(projCount))
+        }
+        if hasEnvs {
+            var activeEnvs = 0
+            for e in envs {
+                if !e.get("deletedAt").present() || e.text("deletedAt") == "" {
+                    activeEnvs = activeEnvs + 1
+                }
+            }
+            stats = stats.set("environmentCount", jsonValue(activeEnvs))
+        }
+
+        var hasLatestRum = false
+        var latestRum = 0
+        if resSummary.flag("ok") {
+            var resSum = 0
+            for d in resSummary.rows("days") {
+                resSum = resSum + d.num("value")
+                if d.get("resources").kind() == "number" {
+                    hasLatestRum = true
+                    latestRum = d.num("resources")
+                }
+            }
+            stats = stats.set("resourceHours30d", jsonValue(resSum))
+        }
+        if hasLatestRum {
+            stats = stats.set("rum", jsonValue(round(latestRum)))
+        } else if hasStacks {
+            var stackResTotal = 0
+            for s in stacks {
+                if s.get("resourceCount").kind() == "number" {
+                    stackResTotal = stackResTotal + s.num("resourceCount")
+                }
+            }
+            stats = stats.set("rum", jsonValue(stackResTotal))
+        }
+        if depSummary.flag("ok") {
+            var depSum = 0
+            for d in depSummary.rows("days") { depSum = depSum + d.num("value") }
+            stats = stats.set("deploymentMinutes30d", jsonValue(depSum))
+        }
+        if secSummary.flag("ok") {
+            var secSum = 0
+            for d in secSummary.rows("days") { secSum = secSum + d.num("value") }
+            stats = stats.set("secretHours30d", jsonValue(secSum))
+        }
+
+        orgRes := mapOrganization(accountId, org, consoleUrl(apiUrl) + "/" + encodeUrlComponent(org), stats)
+        if !detail {
+            return Json { ok: true, item: orgRes }
+        }
+
+        searchRes := puGet(ctx, httpService, "/api/orgs/" + orgSegment + "/search/resourcesv2", Json { size: 1, top: 15 })
+        var aggs = Json {}
+        if searchRes.flag("ok") {
+            searchBody := searchRes.get("body")
+            rawAggs := searchBody.kind() == "object" ? searchBody.get("aggregations") : jsonValue(null)
+            if rawAggs.kind() == "object" {
+                for key in ["type", "package", "project", "stack"] {
+                    facetObj := rawAggs.get(key)
+                    if facetObj.kind() == "object" {
+                        buckets := facetObj.rows("results")
+                        if buckets.length > 0 {
+                            var mapped: Json[] = []
+                            for b in buckets {
+                                mapped.push(Json { name: b.text("name"), count: b.num("count") })
+                            }
+                            aggs = aggs.set(key, jsonValue(mapped))
+                        }
+                    }
+                }
+            }
+        }
+        var extra = Json {}
+        extra = extra.set(dKeys.text("aggregations"), aggs)
+        return Json { ok: true, item: stashOutputs(orgRes, extra) }
+    }
+
+    buildStackDetail := (accountId: string, project: string, stack: string) => {
+        path := stackPath(org, project, stack)
+        sRes := puGet(ctx, httpService, path, Json {})
+        if !sRes.flag("ok") { return Json { ok: false, error: sRes.text("error") } }
+        s := sRes.get("body")
+        countRes := puGet(ctx, httpService, path + "/resources/count", Json {})
+        driftRes := puGet(ctx, httpService, path + "/drift/status", Json {})
+        outputsRes := puGet(ctx, httpService, path + "/outputs", Json {})
+        historyRes := puGet(ctx, httpService, path + "/updates", Json { page: 1, pageSize: 15, "output-type": "service" })
+        schedulesRes := puGet(ctx, httpService, path + "/deployments/schedules", Json {})
+        settingsRes := puGet(ctx, httpService, path + "/deployments/settings", Json {})
+
+        var updateRows: Json[] = []
+        if historyRes.flag("ok") && historyRes.get("body").kind() == "object" {
+            for rawU in historyRes.get("body").rows("updates") {
+                updateRows.push(flattenUpdate(rawU))
+            }
+        }
+
+        var updates: Json[] = []
+        for u in updateRows {
+            ch := u.get("resourceChanges")
+            var chParts: string[] = []
+            if ch.kind() == "object" {
+                for k in ["create", "update", "delete", "replace"] {
+                    v := ch.get(k)
+                    if v.kind() == "number" && v.asNum() != 0 {
+                        chParts.push("" + v.asNum() + " " + k)
+                    }
+                }
+            }
+            var row = Json { start: unixIso(u.get("startTime")) }
+            if u.get("version").kind() == "number" { row = row.set("version", u.get("version")) }
+            if u.text("kind") != "" { row = row.set("kind", jsonValue(u.text("kind"))) }
+            if u.text("result") != "" { row = row.set("result", jsonValue(u.text("result"))) }
+            sTime := u.get("startTime").kind() == "number" ? u.num("startTime") : 0
+            eTime := u.get("endTime").kind() == "number" ? u.num("endTime") : 0
+            if sTime != 0 && eTime != 0 {
+                row = row.set("durationSecs", jsonValue(eTime - sTime))
+            }
+            if u.text("message") != "" { row = row.set("message", jsonValue(u.text("message"))) }
+            if chParts.length > 0 { row = row.set("changes", jsonValue(join(chParts, ", "))) }
+            updates.push(row)
+        }
+
+        var scheduleRows: Json[] = []
+        if schedulesRes.flag("ok") && schedulesRes.get("body").kind() == "object" {
+            for x in schedulesRes.get("body").rows("schedules") {
+                op := x.get("definition").get("request").text("operation")
+                var sRow = Json {
+                    id: x.text("id"),
+                    paused: x.get("paused").kind() == "boolean" && x.flag("paused")
+                }
+                if x.text("scheduleCron") != "" { sRow = sRow.set("cron", jsonValue(x.text("scheduleCron"))) }
+                if x.text("scheduleOnce") != "" { sRow = sRow.set("once", jsonValue(x.text("scheduleOnce"))) }
+                if op != "" { sRow = sRow.set("operation", jsonValue(op)) }
+                if x.text("nextExecution") != "" { sRow = sRow.set("next", jsonValue(x.text("nextExecution"))) }
+                if x.text("lastExecuted") != "" { sRow = sRow.set("last", jsonValue(x.text("lastExecuted"))) }
+                scheduleRows.push(sRow)
+            }
+        }
+
+        hasSettings := settingsRes.flag("ok") && settingsRes.get("body").kind() == "object"
+        settingsBody := hasSettings ? settingsRes.get("body") : Json {}
+        sc := hasSettings ? settingsBody.get("sourceContext") : Json {}
+        gitObj := sc.kind() == "object" ? sc.get("git") : Json {}
+        repo := repoUrlOf(gitObj)
+        opCtx := hasSettings ? settingsBody.get("operationContext") : Json {}
+        opVal := opCtx.kind() == "object" ? opCtx.text("operation") : ""
+
+        latest := updateRows.length > 0 ? updateRows[0] : Json {}
+        var mergedStack = s.kind() == "object" ? s : Json { orgName: org, projectName: project, stackName: stack }
+        if countRes.flag("ok") && countRes.get("body").get("resourceCount").kind() == "number" {
+            mergedStack = mergedStack.set("resourceCount", countRes.get("body").get("resourceCount"))
+        } else if latest.get("resourceCount").kind() == "number" {
+            mergedStack = mergedStack.set("resourceCount", latest.get("resourceCount"))
+        }
+        latestEnd := latest.get("endTime").kind() == "number" ? latest.num("endTime") : 0
+        latestStart := latest.get("startTime").kind() == "number" ? latest.num("startTime") : 0
+        lastUpd := latestEnd != 0 ? latestEnd : latestStart
+        if lastUpd != 0 {
+            mergedStack = mergedStack.set("lastUpdate", jsonValue(lastUpd))
+        }
+
+        var extraMeta = Json {}
+        if driftRes.flag("ok") && driftRes.get("body").get("driftDetected").kind() == "boolean" {
+            extraMeta = extraMeta.set("driftDetected", driftRes.get("body").get("driftDetected"))
+        }
+        if outputsRes.flag("ok") && outputsRes.get("body").get("outputs").kind() == "object" {
+            extraMeta = extraMeta.set("outputCount", jsonValue(outputsRes.get("body").get("outputs").keys().length))
+        }
+        if repo != "" {
+            extraMeta = extraMeta.set("repo", jsonValue(repo))
+        }
+
+        mapped := mapStack(accountId, mergedStack, stackUrl(project, stack), extraMeta)
+        var stashObj = Json {}
+        stashObj = stashObj.set(dKeys.text("updates"), jsonValue(updates))
+        stashObj = stashObj.set(dKeys.text("schedules"), jsonValue(scheduleRows))
+        if hasSettings {
+            var stSummary = Json {}
+            if repo != "" { stSummary = stSummary.set("repo", jsonValue(repo)) }
+            if gitObj.text("branch") != "" { stSummary = stSummary.set("branch", jsonValue(gitObj.text("branch"))) }
+            if gitObj.text("repoDir") != "" { stSummary = stSummary.set("dir", jsonValue(gitObj.text("repoDir"))) }
+            if opVal != "" { stSummary = stSummary.set("operation", jsonValue(opVal)) }
+            stashObj = stashObj.set(dKeys.text("settings"), stSummary)
+        }
+        return Json { ok: true, item: stashOutputs(mapped, stashObj) }
+    }
+
+    loadOneResource := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        segs := parts(id)
+        a := segs.length > 0 ? segs[0] : ""
+        b := segs.length > 1 ? segs[1] : ""
+        c := segs.length > 2 ? segs[2] : ""
+
+        if typeId == "organization" {
+            return buildOrganizationResource(accountId, true)
+        }
+        if typeId == "project" {
+            sRes := fetchStacks()
+            if !sRes.flag("ok") { return Json { ok: false, error: sRes.text("error") } }
+            var matched: Json[] = []
+            for s in sRes.rows("items") {
+                if s.text("projectName") == id { matched.push(s) }
+            }
+            return Json { ok: true, item: mapProject(accountId, org, id, matched, orgConsoleUrl("/" + encodeUrlComponent(id))) }
+        }
+        if typeId == "stack" {
+            return buildStackDetail(accountId, a, b)
+        }
+        if typeId == "stack-output" {
+            res := puGet(ctx, httpService, stackPath(org, a, b) + "/outputs", Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            outputs := res.get("body").get("outputs")
+            val := outputs.kind() == "object" ? outputs.get(c) : jsonValue(null)
+            if !val.exists() || val.kind() == "missing" {
+                return Json { ok: false, error: "Pulumi Cloud plugin: output \"" + c + "\" is not in the stack's latest update" }
+            }
+            secret := isSecretValue(val)
+            return Json { ok: true, item: mapOutput(accountId, a, b, c, secret ? jsonValue(null) : val, secret) }
+        }
+        if typeId == "deployment" {
+            res := puGet(ctx, httpService, stackPath(org, a, b) + "/deployments/" + pathEncode(c), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            d := res.get("body").merge(Json { projectName: a, stackName: b })
+            return Json { ok: true, item: mapDeployment(accountId, d, deploymentUrl(d)) }
+        }
+        if typeId == "environment" {
+            envsRes := fetchEnvList()
+            if !envsRes.flag("ok") { return Json { ok: false, error: envsRes.text("error") } }
+            var found = jsonValue(null)
+            for x in envsRes.rows("items") {
+                p := x.text("project") != "" ? x.text("project") : "default"
+                if p == a && x.text("name") == b {
+                    found = x
+                    break
+                }
+            }
+            if found.kind() != "object" {
+                return Json { ok: false, error: "Pulumi Cloud plugin: environment " + id + " not found" }
+            }
+            revsRes := puGet(ctx, httpService, environmentPath(org, a, b) + "/versions", Json { count: 20 })
+            referrers := fetchEnvironmentReferrers(a, b)
+            var revRows: Json[] = []
+            if revsRes.flag("ok") && revsRes.get("body").kind() == "array" {
+                for v in revsRes.get("body").list() {
+                    var row = Json {
+                        number: v.num("number"),
+                        created: v.text("created")
+                    }
+                    by := v.text("creatorName") != "" ? v.text("creatorName") : v.text("creatorLogin")
+                    if by != "" { row = row.set("by", jsonValue(by)) }
+                    if v.get("tags").kind() == "array" { row = row.set("tags", v.get("tags")) }
+                    if v.flag("retracted") { row = row.set("retracted", jsonValue(true)) }
+                    revRows.push(row)
+                }
+            }
+            mapped := mapEnvironment(accountId, org, found, envUrl(a, b), referrers)
+            var extra = Json {}
+            extra = extra.set(dKeys.text("revisions"), jsonValue(revRows))
+            return Json { ok: true, item: stashOutputs(mapped, extra) }
+        }
+        if typeId == "access-token" {
+            res := puGetAllCursor(ctx, httpService, "/api/orgs/" + orgSegment + "/tokens", "tokens", Json {}, "continuationToken", 0)
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            for x in res.rows("items") {
+                if x.text("id") == id {
+                    return Json { ok: true, item: mapToken(accountId, org, x) }
+                }
+            }
+            return Json { ok: false, error: "Pulumi Cloud plugin: token " + id + " not found" }
+        }
+        if typeId == "team" {
+            res := puGet(ctx, httpService, "/api/orgs/" + orgSegment + "/teams/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            return Json { ok: true, item: mapTeam(accountId, org, res.get("body")) }
+        }
+        if typeId == "webhook" {
+            res := puGet(ctx, httpService, "/api/orgs/" + orgSegment + "/hooks/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            w := res.get("body")
+            if w.text("name") == "" { w = w.set("name", jsonValue(id)) }
+            return Json { ok: true, item: mapWebhook(accountId, org, w) }
+        }
+        if typeId == "policy-pack" {
+            res := puGet(ctx, httpService, "/api/orgs/" + orgSegment + "/policypacks", Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            for x in res.get("body").rows("policyPacks") {
+                if x.text("name") == id {
+                    return Json { ok: true, item: mapPolicyPack(accountId, org, x) }
+                }
+            }
+            return Json { ok: false, error: "Pulumi Cloud plugin: policy pack " + id + " not found" }
+        }
+        if typeId == "policy-group" {
+            res := puGet(ctx, httpService, "/api/orgs/" + orgSegment + "/policygroups", Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            var found = jsonValue(null)
+            for x in res.get("body").rows("policyGroups") {
+                if x.text("name") == id {
+                    found = x
+                    break
+                }
+            }
+            if found.kind() != "object" {
+                return Json { ok: false, error: "Pulumi Cloud plugin: policy group " + id + " not found" }
+            }
+            sRes := fetchStacks()
+            var stackChoices: Json[] = []
+            if sRes.flag("ok") {
+                for s in sRes.rows("items") {
+                    key := s.text("projectName") + "/" + s.text("stackName")
+                    stackChoices.push(Json { id: key, name: key })
+                }
+            }
+            mapped := mapPolicyGroup(accountId, org, found)
+            var extra = Json {}
+            extra = extra.set(dKeys.text("stacks"), jsonValue(stackChoices))
+            return Json { ok: true, item: stashOutputs(mapped, extra) }
+        }
+        return Json { ok: false, error: "Pulumi Cloud plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    stackOptions := () => {
+        sRes := fetchStacks()
+        var opts: Json[] = []
+        if sRes.flag("ok") {
+            for s in sRes.rows("items") {
+                key := s.text("projectName") + "/" + s.text("stackName")
+                opts.push(Json { id: key, label: key })
+            }
+        }
+        return sorted(opts, (a: Json, b: Json) => compareLabels(a.text("label"), b.text("label")))
+    }
+
+    isOptionalStatus := (status: number) => {
+        return status == 403 || status == 404 || status == 402
+    }
+
+    // -------------------------------------------------------------------------
+    // PluginClient methods
+    // -------------------------------------------------------------------------
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        if typeId == "organization" {
+            res := buildOrganizationResource(accountId, false)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(jsonValue([res.get("item")]))
+        }
+        if typeId == "project" {
+            hasStacksCache = false
+            sRes := fetchStacks()
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            byProj := dict<Json[]>()
+            var projNames: string[] = []
+            for s in sRes.rows("items") {
+                pn := s.text("projectName")
+                if !byProj.has(pn) {
+                    projNames.push(pn)
+                }
+                byProj.append(pn, s)
+            }
+            var out: Json[] = []
+            for p in projNames {
+                out.push(mapProject(accountId, org, p, byProj.getOr(p, []), orgConsoleUrl("/" + encodeUrlComponent(p))))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "stack" {
+            hasStacksCache = false
+            sRes := fetchStacks()
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            var out: Json[] = []
+            for s in sRes.rows("items") {
+                out.push(mapStack(accountId, s, stackUrl(s.text("projectName"), s.text("stackName")), Json {}))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "stack-output" {
+            sRes := fetchStacks()
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            var out: Json[] = []
+            for s in sRes.rows("items") {
+                if s.get("resourceCount").kind() != "number" || s.num("resourceCount") == 0 { continue }
+                pName := s.text("projectName")
+                sName := s.text("stackName")
+                oRes := puGet(ctx, httpService, stackPath(org, pName, sName) + "/outputs", Json {})
+                if !oRes.flag("ok") {
+                    st := oRes.num("status")
+                    if st == 404 || st == 403 { continue }
+                    return ClientReply.Err(oRes.text("error"), st)
+                }
+                outputs := oRes.get("body").get("outputs")
+                if outputs.kind() == "object" {
+                    for name in outputs.keys() {
+                        val := outputs.get(name)
+                        secret := isSecretValue(val)
+                        out.push(mapOutput(accountId, pName, sName, name, secret ? jsonValue(null) : val, secret))
+                    }
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "deployment" {
+            path := "/api/orgs/" + orgSegment + "/deployments"
+            res := puGet(ctx, httpService, path, Json { pageSize: deploymentLimit(), page: 1 })
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 404 || st == 403 { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(res.text("error"), st)
+            }
+            checked := requireListPage(res.get("body"), vendorName(), path, "deployments")
+            if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+            var out: Json[] = []
+            for d in checked.rows("items") {
+                out.push(mapDeployment(accountId, d, deploymentUrl(d)))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "environment" {
+            res := fetchEnvList()
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for e in res.rows("items") {
+                if e.get("deletedAt").present() && e.text("deletedAt") != "" { continue }
+                p := e.text("project") != "" ? e.text("project") : "default"
+                out.push(mapEnvironment(accountId, org, e, envUrl(p, e.text("name")), jsonValue(null)))
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "access-token" {
+            res := puGetAllCursor(ctx, httpService, "/api/orgs/" + orgSegment + "/tokens", "tokens", Json {}, "continuationToken", 0)
+            if !res.flag("ok") {
+                if !res.flag("incompleteList") && isOptionalStatus(res.num("status")) { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            var out: Json[] = []
+            for t in res.rows("items") { out.push(mapToken(accountId, org, t)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "team" {
+            path := "/api/orgs/" + orgSegment + "/teams"
+            res := puGet(ctx, httpService, path, Json {})
+            if !res.flag("ok") {
+                if isOptionalStatus(res.num("status")) { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            checked := requireListPage(res.get("body"), vendorName(), path, "teams")
+            if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+            var out: Json[] = []
+            for t in checked.rows("items") { out.push(mapTeam(accountId, org, t)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "webhook" {
+            path := "/api/orgs/" + orgSegment + "/hooks"
+            res := puGet(ctx, httpService, path, Json {})
+            if !res.flag("ok") {
+                if isOptionalStatus(res.num("status")) { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            checked := requireListPage(res.get("body"), vendorName(), path, "")
+            if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+            var out: Json[] = []
+            for w in checked.rows("items") { out.push(mapWebhook(accountId, org, w)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "policy-pack" {
+            path := "/api/orgs/" + orgSegment + "/policypacks"
+            res := puGet(ctx, httpService, path, Json {})
+            if !res.flag("ok") {
+                if isOptionalStatus(res.num("status")) { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            checked := requireListPage(res.get("body"), vendorName(), path, "policyPacks")
+            if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+            var out: Json[] = []
+            for p in checked.rows("items") { out.push(mapPolicyPack(accountId, org, p)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "policy-group" {
+            path := "/api/orgs/" + orgSegment + "/policygroups"
+            res := puGet(ctx, httpService, path, Json {})
+            if !res.flag("ok") {
+                if isOptionalStatus(res.num("status")) { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            checked := requireListPage(res.get("body"), vendorName(), path, "policyGroups")
+            if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+            var out: Json[] = []
+            for g in checked.rows("items") { out.push(mapPolicyGroup(accountId, org, g)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        return ClientReply.Err("Pulumi Cloud plugin: unknown resource type \"" + typeId + "\"", 0)
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := loadOneResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        segs := parts(id)
+        a := segs.length > 0 ? segs[0] : ""
+        b := segs.length > 1 ? segs[1] : ""
+        c := segs.length > 2 ? segs[2] : ""
+
+        if typeId == "stack-output" && outputKey == "value" {
+            path := stackPath(org, a, b)
+            res := puGet(ctx, httpService, path + "/outputs", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            outputs := body.get("outputs")
+            val := outputs.kind() == "object" ? outputs.get(c) : jsonValue(null)
+            if !val.exists() || val.kind() == "missing" {
+                return ClientReply.Err("Pulumi Cloud plugin: output \"" + c + "\" is not in the stack's latest update", 0)
+            }
+            if !isSecretValue(val) {
+                return ClientReply.Ok(jsonValue(outputText(val)))
+            }
+            if val.get("plaintext").kind() == "string" {
+                return ClientReply.Ok(jsonValue(outputText(decodePlaintextJson(val.text("plaintext")))))
+            }
+            provider := body.get("secretsProviders").text("type")
+            if provider != "" && provider != "service" {
+                return ClientReply.Err("This secret is encrypted with the stack's \"" + provider + "\" secrets provider, which Pulumi Cloud cannot decrypt. Only stacks using Pulumi Cloud's own secrets provider can be read here.", 0)
+            }
+            decRes := puPost(ctx, httpService, path + "/decrypt", Json {}, Json { ciphertext: val.text("ciphertext") })
+            if !decRes.flag("ok") { return ClientReply.Err(decRes.text("error"), decRes.num("status")) }
+            plainVal := decRes.get("body").get("plaintext")
+            plainStr := plainVal.kind() == "array" ? (plainVal.list().length > 0 && plainVal.list()[0].kind() == "string" ? plainVal.list()[0].asText() : "") :
+                (plainVal.kind() == "string" ? plainVal.asText() : "")
+            if plainStr == "" && !(plainVal.kind() == "string" || (plainVal.kind() == "array" && plainVal.list().length > 0 && plainVal.list()[0].kind() == "string")) {
+                return ClientReply.Err("Pulumi Cloud did not return the decrypted value", 0)
+            }
+            return ClientReply.Ok(jsonValue(outputText(decodePlaintext(plainStr))))
+        }
+
+        if typeId == "environment" && (outputKey == "values" || outputKey == "environmentVariables") {
+            base := environmentPath(org, a, b)
+            openRes := puPost(ctx, httpService, base + "/open", Json { duration: "5m" }, jsonValue(null))
+            if !openRes.flag("ok") { return ClientReply.Err(openRes.text("error"), openRes.num("status")) }
+            openId := openRes.get("body").text("id")
+            if openId == "" { return ClientReply.Err("Pulumi Cloud did not open the environment", 0) }
+            envRes := puGet(ctx, httpService, base + "/open/" + pathEncode(openId), Json {})
+            if !envRes.flag("ok") { return ClientReply.Err(envRes.text("error"), envRes.num("status")) }
+            envBody := envRes.get("body")
+            rawProps := envBody.get("properties").exists() ? envBody.get("properties") : envBody
+            values := unwrapEscValue(rawProps)
+            if outputKey == "values" {
+                return ClientReply.Ok(jsonValue(values.encode()))
+            }
+            vars := values.kind() == "object" ? values.get("environmentVariables") : jsonValue(null)
+            var lines: string[] = []
+            if vars.kind() == "object" {
+                for k in vars.keys() {
+                    lines.push(k + "=" + outputText(vars.get(k)))
+                }
+            }
+            return ClientReply.Ok(jsonValue(join(lines, "\n")))
+        }
+
+        if typeId == "access-token" && outputKey == "token" {
+            kept := readKept(secretsService, resourceId, "token")
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            if kept.text("value") != "" { return ClientReply.Ok(kept.get("value")) }
+            return ClientReply.Err("Pulumi only shows a token when it is created. This one was not created from Infrawrench; create a new one.", 0)
+        }
+
+        one := loadOneResource(typeId, resourceId, accountId)
+        if !one.flag("ok") { return ClientReply.Err(one.text("error"), 0) }
+        item := one.get("item")
+        outVal := item.get("resolvedOutputs").get(outputKey)
+        if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+        fieldVal := item.get("fields").get(outputKey)
+        if fieldVal.present() { return ClientReply.Ok(jsonValue(fieldVal.asText())) }
+        return ClientReply.Err("Pulumi Cloud plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        if resourceTypeId != "stack" && resourceTypeId != "organization" {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        one := loadOneResource(resourceTypeId, resourceId, accountId)
+        if !one.flag("ok") { return ClientReply.Err(one.text("error"), 0) }
+        fields := one.get("item").get("fields")
+        if resourceTypeId == "organization" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Stacks", value: fmtCount(fields.get("stackCount")) },
+                Json { label: "RUM", value: fmtCount(fields.get("resourcesUnderManagement")) }
+            ]))
+        }
+        driftVal := fields.get("driftDetected")
+        driftLabel := driftVal.kind() == "boolean" ? (driftVal.asBool() ? "Detected" : "None") : "—"
+        driftVariant := driftVal.kind() == "boolean" && driftVal.asBool() ? "status-degraded" : "default"
+        return ClientReply.Ok(jsonValue([
+            Json { label: "Resources", value: fmtCount(fields.get("resourceCount")) },
+            Json { label: "Drift", value: driftLabel, variant: driftVariant }
+        ]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        window := rangeOrDefault(timeRange, defaultMetricsWindowMs())
+        startMs := window.num("startMs")
+        endMs := window.num("endMs")
+
+        if resourceTypeId == "organization" {
+            return ClientReply.Ok(jsonValue(usageSeries(ctx, httpService, org, startMs, endMs)))
+        }
+        if resourceTypeId == "stack" {
+            segs := parts(externalIdOf(resourceId))
+            p := segs.length > 0 ? segs[0] : ""
+            s := segs.length > 1 ? segs[1] : ""
+            var updates: Json[] = []
+            var page = 1
+            for page <= 5 {
+                res := puGet(ctx, httpService, stackPath(org, p, s) + "/updates", Json { page, pageSize: 100 })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                rawList := res.get("body").rows("updates")
+                var olderFound = false
+                for rawU in rawList {
+                    flat := flattenUpdate(rawU)
+                    updates.push(flat)
+                    stSec := flat.get("startTime").kind() == "number" ? flat.num("startTime") : 0
+                    if stSec * 1000 < startMs { olderFound = true }
+                }
+                if rawList.length < 100 || olderFound { break }
+                page = page + 1
+            }
+            return ClientReply.Ok(jsonValue(updateSeries(updates, startMs, endMs)))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, options: Json) => {
+        params := options.kind() == "object" ? options : Json {}
+        if typeId != "deployment" {
+            return ClientReply.Err("Pulumi Cloud plugin: no logs for \"" + typeId + "\"", 0)
+        }
+        segs := parts(externalIdOf(resourceId))
+        p := segs.length > 0 ? segs[0] : ""
+        s := segs.length > 1 ? segs[1] : ""
+        id := segs.length > 2 ? segs[2] : ""
+        var lines: string[] = []
+        var tokenVal = ""
+        var i = 0
+        for i < maxLogPages() {
+            q := tokenVal != "" ? Json { continuationToken: tokenVal } : Json {}
+            res := puGet(ctx, httpService, stackPath(org, p, s) + "/deployments/" + pathEncode(id) + "/logs", q)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            for l in body.rows("lines") {
+                if l.text("header") != "" {
+                    lines.push("== " + l.text("header"))
+                }
+                if l.get("line").kind() == "string" {
+                    lines.push(stripSuffix(stripAnsi(l.text("line")), "\n"))
+                }
+            }
+            nextTok := body.text("nextToken")
+            if nextTok == "" || nextTok == tokenVal { break }
+            tokenVal = nextTok
+            i = i + 1
+        }
+        tailN := params.get("tailLines").kind() == "number" ? max(1, params.num("tailLines")) : 500
+        return ClientReply.Ok(Json {
+            text: tailLines(join(lines, "\n"), tailN),
+            containers: [],
+            activeContainer: ""
+        })
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        res := fetchUsageCost(ctx, httpService, org, rates, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        idParts := split(resourceId, ":")
+        typeId := idParts.length > 1 ? idParts[1] : ""
+        segs := parts(externalIdOf(resourceId))
+        a := segs.length > 0 ? segs[0] : ""
+        b := segs.length > 1 ? segs[1] : ""
+
+        if typeId == "environment" {
+            res := puGetText(ctx, httpService, environmentPath(org, a, b), Json { Accept: "application/x-yaml" })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.text("body")))
+        }
+        if typeId == "stack" {
+            res := puGet(ctx, httpService, stackPath(org, a, b) + "/deployments/settings", Json {})
+            if res.flag("ok") {
+                return ClientReply.Ok(jsonValue(res.get("body").pretty() + "\n"))
+            }
+            if res.num("status") != 404 {
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            tmpl := Json {
+                sourceContext: Json {
+                    git: Json {
+                        repoUrl: "https://github.com/acme/infra.git",
+                        branch: "refs/heads/main",
+                        repoDir: "."
+                    }
+                },
+                operationContext: Json {
+                    operation: "update",
+                    preRunCommands: [],
+                    environmentVariables: Json {}
+                }
+            }
+            return ClientReply.Ok(jsonValue(tmpl.pretty() + "\n"))
+        }
+        return ClientReply.Err("Pulumi Cloud plugin: nothing to edit for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifest := args.length > 2 ? args[2].asText() : ""
+        idParts := split(resourceId, ":")
+        typeId := idParts.length > 1 ? idParts[1] : ""
+        segs := parts(externalIdOf(resourceId))
+        a := segs.length > 0 ? segs[0] : ""
+        b := segs.length > 1 ? segs[1] : ""
+
+        if typeId == "environment" {
+            res := puPatchEnvironmentYaml(ctx, httpService, environmentPath(org, a, b), manifest)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            diags := res.get("body").rows("diagnostics")
+            if diags.length > 0 {
+                var diagParts: string[] = []
+                for d in diags {
+                    prefix := d.text("path") != "" ? d.text("path") + ": " : ""
+                    diagParts.push(prefix + d.text("summary"))
+                }
+                return ClientReply.Err("ESC rejected the definition: " + join(diagParts, "; "), 0)
+            }
+            return ClientReply.Void
+        }
+        if typeId == "stack" {
+            parsed := readJson(manifest)
+            if parsed.kind() != "object" {
+                return ClientReply.Err("Pulumi Cloud plugin: deployment settings must be JSON", 0)
+            }
+            body := parsed.dropKey("version").dropKey("source")
+            res := puPut(ctx, httpService, stackPath(org, a, b) + "/deployments/settings", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Pulumi Cloud plugin: nothing to edit for \"" + typeId + "\"", 0)
+    })
+
+    getCreateConfigFn := (typeId: string, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() == "string" ? parentResourceIdVal.asText() : ""
+
+        if typeId == "stack" {
+            sRes := fetchStacks()
+            projSeen := dict<bool>()
+            var projects: string[] = []
+            if sRes.flag("ok") {
+                for s in sRes.rows("items") {
+                    pn := s.text("projectName")
+                    if !projSeen.has(pn) {
+                        projSeen.put(pn, true)
+                        projects.push(pn)
+                    }
+                }
+            }
+            sortedProjects := sorted(projects, (a: string, b: string) => compareLabels(a, b))
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                var pField = Json {
+                    key: "project",
+                    label: "Project",
+                    kind: "text",
+                    required: true,
+                    description: sortedProjects.length > 0 ?
+                        "Existing projects: " + join(sortedProjects, ", ") :
+                        "The Pulumi project name from Pulumi.yaml."
+                }
+                if sortedProjects.length > 0 {
+                    pField = pField.set("defaultValue", jsonValue(sortedProjects[0]))
+                }
+                fields.push(pField)
+            }
+            fields.push(Json {
+                key: "stackName",
+                label: "Stack name",
+                kind: "text",
+                required: true,
+                placeholder: "staging"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "deployment" {
+            var fields: Json[] = []
+            if parentResourceId == "" {
+                stacks := stackOptions()
+                var sField = Json {
+                    key: "stack",
+                    label: "Stack",
+                    kind: "select",
+                    required: true,
+                    options: stacks
+                }
+                if stacks.length > 0 {
+                    sField = sField.set("defaultValue", jsonValue(stacks[0].text("id")))
+                }
+                fields.push(sField)
+            }
+            fields.push(Json {
+                key: "operation",
+                label: "Operation",
+                kind: "select",
+                required: true,
+                defaultValue: "update",
+                options: operations()
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "environment" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "project", label: "Project", kind: "text", required: true, defaultValue: "default" },
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "aws-prod" }
+                ]
+            })
+        }
+        if typeId == "access-token" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "ci" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "admin",
+                        label: "Access",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "Member" },
+                            Json { id: "true", label: "Admin", description: "Can manage the organization." }
+                        ]
+                    },
+                    Json {
+                        key: "expiresDays",
+                        label: "Expires after (days)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "90",
+                        minValue: 0,
+                        maxValue: 730,
+                        description: "0 for a token that never expires."
+                    }
+                ]
+            })
+        }
+        if typeId == "team" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "platform" },
+                    Json { key: "displayName", label: "Display name", kind: "text", required: true, placeholder: "Platform" },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            })
+        }
+        if typeId == "webhook" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "displayName", label: "Name", kind: "text", required: true, placeholder: "Deploys to Slack" },
+                    Json { key: "payloadUrl", label: "Payload URL", kind: "text", required: true, placeholder: "https://hooks.slack.com/services/..." },
+                    Json {
+                        key: "format",
+                        label: "Format",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "raw",
+                        options: [
+                            Json { id: "raw", label: "JSON" },
+                            Json { id: "slack", label: "Slack" },
+                            Json { id: "ms_teams", label: "Microsoft Teams" }
+                        ]
+                    },
+                    Json {
+                        key: "groups",
+                        label: "Event groups",
+                        kind: "text",
+                        required: false,
+                        placeholder: "stacks, deployments",
+                        description: "Comma-separated. Empty sends every event."
+                    },
+                    Json { key: "secret", label: "Signing secret", kind: "password", required: false }
+                ]
+            })
+        }
+        if typeId == "policy-group" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "production" },
+                    Json {
+                        key: "mode",
+                        label: "Mode",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "preventative",
+                        options: [
+                            Json { id: "preventative", label: "Preventative", description: "Mandatory policies block updates." },
+                            Json { id: "audit", label: "Audit", description: "Violations are reported only." }
+                        ]
+                    }
+                ]
+            })
+        }
+        return ClientReply.Err("Pulumi Cloud plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() == "string" ? parentResourceIdVal.asText() : ""
+        parent := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+
+        opt := (key: string) => trim(fields.text(key))
+
+        if typeId == "stack" {
+            project := opt("project") != "" ? opt("project") : parent
+            if project == "" { return ClientReply.Err("Pulumi Cloud plugin: \"Project\" is required", 0) }
+            stackName := opt("stackName")
+            if stackName == "" { return ClientReply.Err("Pulumi Cloud plugin: \"Stack name\" is required", 0) }
+            res := puPost(ctx, httpService, "/api/stacks/" + orgSegment + "/" + pathEncode(project), Json {}, Json { stackName })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasStacksCache = false
+            return ClientReply.Ok(mapStack(
+                accountId,
+                Json { orgName: org, projectName: project, stackName, resourceCount: 0 },
+                stackUrl(project, stackName),
+                Json {}
+            ))
+        }
+        if typeId == "deployment" {
+            target := opt("stack") != "" ? opt("stack") : parent
+            if target == "" { return ClientReply.Err("Pulumi Cloud plugin: \"Stack\" is required", 0) }
+            segs := parts(target)
+            project := segs.length > 0 ? segs[0] : ""
+            stack := segs.length > 1 ? segs[1] : ""
+            op := opt("operation") != "" ? opt("operation") : "update"
+            res := puPost(ctx, httpService, stackPath(org, project, stack) + "/deployments", Json {}, Json { operation: op, inheritSettings: true })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            depId := body.text("id")
+            if depId == "" { return ClientReply.Err("Pulumi Cloud did not start a deployment", 0) }
+            var depObj = Json {
+                id: depId,
+                status: "not-started",
+                pulumiOperation: op,
+                projectName: project,
+                stackName: stack,
+                created: isoFromMillis(now())
+            }
+            if body.get("version").kind() == "number" {
+                depObj = depObj.set("version", body.get("version"))
+            }
+            return ClientReply.Ok(mapDeployment(accountId, depObj, stackUrl(project, stack)))
+        }
+        if typeId == "environment" {
+            project := opt("project")
+            if project == "" { return ClientReply.Err("Pulumi Cloud plugin: \"Project\" is required", 0) }
+            name := opt("name")
+            if name == "" { return ClientReply.Err("Pulumi Cloud plugin: \"Name\" is required", 0) }
+            res := puPost(ctx, httpService, "/api/esc/environments/" + orgSegment, Json {}, Json { project, name })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapEnvironment(accountId, org, Json { name, project }, envUrl(project, name), jsonValue(null)))
+        }
+        if typeId == "access-token" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("Pulumi Cloud plugin: \"Name\" is required", 0) }
+            rawDays := opt("expiresDays") != "" ? opt("expiresDays") : "0"
+            daysVal := readJson(rawDays)
+            if daysVal.kind() != "number" || !finite(daysVal.asNum()) || daysVal.asNum() < 0 {
+                return ClientReply.Err("Pulumi Cloud plugin: expiry must be a number of days", 0)
+            }
+            days := daysVal.asNum()
+            expSec := days > 0 ? floor(now() / 1000) + round(days * 86400) : 0
+            desc := opt("description")
+            isAdmin := parseBoolText(fields.text("admin"))
+            res := puPost(ctx, httpService, "/api/orgs/" + orgSegment + "/tokens", Json {}, Json {
+                name,
+                description: desc,
+                admin: isAdmin,
+                expires: expSec
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            tid := body.text("id")
+            if tid == "" { return ClientReply.Err("Pulumi Cloud did not create the token", 0) }
+            var tokObj = Json {
+                id: tid,
+                name,
+                description: desc,
+                admin: isAdmin,
+                created: isoFromMillis(now()),
+                "type": "organization"
+            }
+            if days > 0 { tokObj = tokObj.set("expires", jsonValue(expSec)) }
+            resource := mapToken(accountId, org, tokObj)
+            var warnings: Json[] = []
+            tokVal := body.text("tokenValue")
+            if tokVal != "" && canKeep(secretsService) {
+                kept := keepValue(secretsService, resource.text("id"), "token", tokVal)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            } else {
+                warnings.push(Json {
+                    code: "token-not-kept",
+                    message: "The token was created, but its value could not be kept: Pulumi shows it only once. Revoke it and create another."
+                })
+            }
+            return ClientReply.Ok(Json { resource, warnings })
+        }
+        if typeId == "team" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("Pulumi Cloud plugin: \"Name\" is required", 0) }
+            displayName := opt("displayName")
+            if displayName == "" { return ClientReply.Err("Pulumi Cloud plugin: \"Display name\" is required", 0) }
+            res := puPost(ctx, httpService, "/api/orgs/" + orgSegment + "/teams/pulumi", Json {}, Json {
+                name,
+                displayName,
+                description: opt("description")
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            return ClientReply.Ok(mapTeam(accountId, org, body.kind() == "object" ? body : Json { name, displayName }))
+        }
+        if typeId == "webhook" {
+            displayName := opt("displayName")
+            if displayName == "" { return ClientReply.Err("Pulumi Cloud plugin: \"Name\" is required", 0) }
+            payloadUrl := opt("payloadUrl")
+            if payloadUrl == "" { return ClientReply.Err("Pulumi Cloud plugin: \"Payload URL\" is required", 0) }
+            var reqBody = Json {
+                organizationName: org,
+                displayName,
+                payloadUrl,
+                active: true,
+                format: opt("format") != "" ? opt("format") : "raw",
+                groups: splitListText(fields.text("groups"))
+            }
+            if fields.text("secret") != "" {
+                reqBody = reqBody.set("secret", jsonValue(fields.text("secret")))
+            }
+            res := puPost(ctx, httpService, "/api/orgs/" + orgSegment + "/hooks", Json {}, reqBody)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.get("body")
+            return ClientReply.Ok(mapWebhook(accountId, org, body.kind() == "object" ? body : Json { displayName, payloadUrl, active: true }))
+        }
+        if typeId == "policy-group" {
+            name := opt("name")
+            if name == "" { return ClientReply.Err("Pulumi Cloud plugin: \"Name\" is required", 0) }
+            mode := opt("mode") != "" ? opt("mode") : "preventative"
+            res := puPost(ctx, httpService, "/api/orgs/" + orgSegment + "/policygroups", Json {}, Json {
+                name,
+                entityType: "stacks",
+                mode
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapPolicyGroup(accountId, org, Json { name, entityType: "stacks", mode }))
+        }
+        return ClientReply.Err("Pulumi Cloud plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "team" {
+            var body = Json {}
+            if fields.get("displayName").exists() {
+                body = body.set("newDisplayName", jsonValue(trim(fields.text("displayName"))))
+            }
+            if fields.get("description").exists() {
+                body = body.set("newDescription", jsonValue(trim(fields.text("description"))))
+            }
+            if body.keys().length > 0 {
+                res := puPatch(ctx, httpService, "/api/orgs/" + orgSegment + "/teams/" + pathEncode(id), body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            one := loadOneResource(typeId, resourceId, accountId)
+            if !one.flag("ok") { return ClientReply.Err(one.text("error"), 0) }
+            return ClientReply.Ok(one.get("item"))
+        }
+        if typeId == "webhook" {
+            hook := "/api/orgs/" + orgSegment + "/hooks/" + pathEncode(id)
+            curRes := puGet(ctx, httpService, hook, Json {})
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            current := curRes.get("body")
+            var body = Json {
+                organizationName: org,
+                name: id,
+                displayName: fields.get("displayName").exists() ? trim(fields.text("displayName")) : current.text("displayName"),
+                payloadUrl: fields.get("payloadUrl").exists() ? trim(fields.text("payloadUrl")) : current.text("payloadUrl"),
+                active: fields.get("active").exists() ? parseBoolText(fields.text("active")) : current.flag("active"),
+                format: fields.get("format").exists() ? (fields.text("format") != "" ? fields.text("format") : "raw") : (current.text("format") != "" ? current.text("format") : "raw"),
+                groups: fields.get("groups").exists() ? jsonValue(splitListText(fields.text("groups"))) : (current.get("groups").kind() == "array" ? current.get("groups") : jsonValue([])),
+                filters: fields.get("filters").exists() ? jsonValue(splitListText(fields.text("filters"))) : (current.get("filters").kind() == "array" ? current.get("filters") : jsonValue([]))
+            }
+            if fields.text("secret") != "" {
+                body = body.set("secret", jsonValue(fields.text("secret")))
+            }
+            res := puPatch(ctx, httpService, hook, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            one := loadOneResource(typeId, resourceId, accountId)
+            if !one.flag("ok") { return ClientReply.Err(one.text("error"), 0) }
+            return ClientReply.Ok(one.get("item"))
+        }
+        if typeId == "policy-group" {
+            newName := trim(fields.text("name"))
+            if newName != "" && newName != id {
+                res := puPatch(ctx, httpService, "/api/orgs/" + orgSegment + "/policygroups/" + pathEncode(id), Json { newName })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                one := loadOneResource(typeId, accountId + ":policy-group:" + newName, accountId)
+                if !one.flag("ok") { return ClientReply.Err(one.text("error"), 0) }
+                return ClientReply.Ok(one.get("item"))
+            }
+            one := loadOneResource(typeId, resourceId, accountId)
+            if !one.flag("ok") { return ClientReply.Err(one.text("error"), 0) }
+            return ClientReply.Ok(one.get("item"))
+        }
+        return ClientReply.Err("Pulumi Cloud plugin: cannot edit \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalIdOf(resourceId)
+        segs := parts(id)
+        a := segs.length > 0 ? segs[0] : ""
+        b := segs.length > 1 ? segs[1] : ""
+
+        if typeId == "stack" {
+            res := puDelete(ctx, httpService, stackPath(org, a, b))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasStacksCache = false
+            return ClientReply.Void
+        }
+        if typeId == "environment" {
+            res := puDelete(ctx, httpService, environmentPath(org, a, b))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "access-token" {
+            res := puDelete(ctx, httpService, "/api/orgs/" + orgSegment + "/tokens/" + pathEncode(id))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "team" {
+            res := puDelete(ctx, httpService, "/api/orgs/" + orgSegment + "/teams/" + pathEncode(id))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "webhook" {
+            res := puDelete(ctx, httpService, "/api/orgs/" + orgSegment + "/hooks/" + pathEncode(id))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "policy-pack" {
+            res := puDelete(ctx, httpService, "/api/orgs/" + orgSegment + "/policypacks/" + pathEncode(id))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "policy-group" {
+            res := puDelete(ctx, httpService, "/api/orgs/" + orgSegment + "/policygroups/" + pathEncode(id))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Pulumi Cloud plugin: cannot delete \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        id := externalIdOf(resourceId)
+        segs := parts(id)
+        a := segs.length > 0 ? segs[0] : ""
+        b := segs.length > 1 ? segs[1] : ""
+        c := segs.length > 2 ? segs[2] : ""
+
+        if typeId == "deployment" && actionId == "cancel" {
+            res := puPost(ctx, httpService, stackPath(org, a, b) + "/deployments/" + pathEncode(c) + "/cancel", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "stack" {
+            colon := indexOf(actionId, ":")
+            verb := colon >= 0 ? substring(actionId, 0, colon) : actionId
+            scheduleId := colon >= 0 ? substring(actionId, colon + 1, len(actionId)) : ""
+            base := stackPath(org, a, b) + "/deployments/schedules/" + pathEncode(scheduleId)
+            if verb == "schedule-pause" {
+                res := puPost(ctx, httpService, base + "/pause", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if verb == "schedule-resume" {
+                res := puPost(ctx, httpService, base + "/resume", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if verb == "schedule-delete" {
+                res := puDelete(ctx, httpService, base)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "environment" && startsWith(actionId, "rollback:") {
+            version := substring(actionId, 9, len(actionId))
+            env := environmentPath(org, a, b)
+            yamlRes := puGetText(ctx, httpService, env + "/versions/" + pathEncode(version), Json { Accept: "application/x-yaml" })
+            if !yamlRes.flag("ok") { return ClientReply.Err(yamlRes.text("error"), yamlRes.num("status")) }
+            patchRes := puPatchEnvironmentYaml(ctx, httpService, env, yamlRes.text("body"))
+            if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "webhook" {
+            if actionId == "ping" {
+                res := puPost(ctx, httpService, "/api/orgs/" + orgSegment + "/hooks/" + pathEncode(id) + "/ping", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "enable" || actionId == "disable" {
+                hook := "/api/orgs/" + orgSegment + "/hooks/" + pathEncode(id)
+                curRes := puGet(ctx, httpService, hook, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                current := curRes.get("body")
+                patchRes := puPatch(ctx, httpService, hook, Json {
+                    organizationName: org,
+                    name: id,
+                    displayName: current.text("displayName"),
+                    payloadUrl: current.text("payloadUrl"),
+                    format: current.text("format") != "" ? current.text("format") : "raw",
+                    groups: current.get("groups").kind() == "array" ? current.get("groups") : jsonValue([]),
+                    filters: current.get("filters").kind() == "array" ? current.get("filters") : jsonValue([]),
+                    active: actionId == "enable"
+                })
+                if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        return ClientReply.Err("Pulumi Cloud plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawCmdArgs := args.length > 4 ? args[4] : jsonValue(null)
+        firstArg := rawCmdArgs.kind() == "array"
+            ? (rawCmdArgs.list().length > 0 ? rawCmdArgs.list()[0] : jsonValue(null))
+            : rawCmdArgs
+        vals := parseFormArg(firstArg)
+        id := externalIdOf(resourceId)
+        segs := parts(id)
+        a := segs.length > 0 ? segs[0] : ""
+        b := segs.length > 1 ? segs[1] : ""
+
+        if command == "deploy" && typeId == "stack" {
+            op := vals.text("operation") != "" ? vals.text("operation") : "update"
+            res := puPost(ctx, httpService, stackPath(org, a, b) + "/deployments", Json {}, Json { operation: op, inheritSettings: true })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if command == "schedule" && typeId == "stack" {
+            cron := trim(vals.text("cron"))
+            once := trim(vals.text("once"))
+            if cron == "" && once == "" {
+                return ClientReply.Err("Pulumi Cloud plugin: give a cron schedule or a time", 0)
+            }
+            op := vals.text("operation") != "" ? vals.text("operation") : "detect-drift"
+            var body = Json {
+                request: Json { operation: op, inheritSettings: true }
+            }
+            if cron != "" {
+                body = body.set("scheduleCron", jsonValue(cron))
+            } else {
+                onceMs := isoMillis(once)
+                if !finite(onceMs) {
+                    return ClientReply.Err("Pulumi Cloud plugin: invalid schedule time \"" + once + "\"", 0)
+                }
+                body = body.set("scheduleOnce", jsonValue(isoFromMillis(onceMs)))
+            }
+            res := puPost(ctx, httpService, stackPath(org, a, b) + "/deployments/schedules", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if command == "rename" && typeId == "stack" {
+            newName := trim(vals.text("newName"))
+            newProject := trim(vals.text("newProject")) != "" ? trim(vals.text("newProject")) : a
+            if newName == "" { return ClientReply.Err("Pulumi Cloud plugin: give the new stack name", 0) }
+            res := puPost(ctx, httpService, stackPath(org, a, b) + "/rename", Json {}, Json { newName, newProject })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasStacksCache = false
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if command == "tagRevision" && typeId == "environment" {
+            tag := trim(vals.text("tag"))
+            revJson := readJson(trim(vals.text("revision")))
+            if tag == "" || revJson.kind() != "number" || !finite(revJson.asNum()) || floor(revJson.asNum()) != revJson.asNum() {
+                return ClientReply.Err("Pulumi Cloud plugin: give a tag and a revision", 0)
+            }
+            revision := revJson.asNum()
+            base := environmentPath(org, a, b) + "/versions/tags"
+            res := puPost(ctx, httpService, base, Json {}, Json { name: tag, revision })
+            if !res.flag("ok") {
+                if res.num("status") != 409 { return ClientReply.Err(res.text("error"), res.num("status")) }
+                patchRes := puPatch(ctx, httpService, base + "/" + pathEncode(tag), Json { revision })
+                if !patchRes.flag("ok") { return ClientReply.Err(patchRes.text("error"), patchRes.num("status")) }
+            }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if command == "groupStack" && typeId == "policy-group" {
+            stackSegs := parts(vals.text("stack"))
+            project := stackSegs.length > 0 ? stackSegs[0] : ""
+            stack := stackSegs.length > 1 ? stackSegs[1] : ""
+            if project == "" || stack == "" {
+                return ClientReply.Err("Pulumi Cloud plugin: choose a stack", 0)
+            }
+            refObj := Json { name: stack, routingProject: project }
+            body := vals.text("op") == "remove" ? Json { removeStack: refObj } : Json { addStack: refObj }
+            res := puPatch(ctx, httpService, "/api/orgs/" + orgSegment + "/policygroups/" + pathEncode(id), body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        return ClientReply.Err("Pulumi Cloud plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderPulumiDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderPulumiSidebar(resource),
+        capabilities
+    }
+}

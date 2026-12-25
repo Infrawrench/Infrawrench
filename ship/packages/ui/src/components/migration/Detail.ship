@@ -1,0 +1,142 @@
+import { resultView } from "./estimates"
+import { jsonField, jsonSubArray } from "std/json"
+import { orgRequest } from "../organization"
+import { itemBy } from "../services/form"
+import { EstimateLabel, EstimateError, secondary, inputClass } from "./Common"
+import { estimateTargets, estimatePath, estimateChange, estimateDialog, saveEstimate } from "./model"
+import { EstimateResult } from "./Results"
+
+func ProviderFields(saved: string, choices: string, busy: bool, update: (change: string) => void) {
+    providers := jsonSubArray(choices,"providers")
+    active := jsonField(saved,"targetPluginId")
+    target := itemBy(providers,"pluginId",active)
+    regions := jsonSubArray(target,"regions")
+    source := jsonField(saved,"sourceName")
+    return (
+        <div class="mb-4 flex flex-wrap items-end gap-3 shrink-0">
+            <div class="flex flex-col">
+                <EstimateLabel id="migration-estimate-target" text="Target provider" />
+                <select id="migration-estimate-target" ariaLabel="Target provider" class={inputClass()} value={active} disabled={busy}
+                    onChange={(v: string) => { if v != active { update(estimateChange("targetPluginId",v,"")) } }}>
+                    {target == "" ? (<option value={active}>{active}</option>) : null}
+                    {providers.map((row) => (<option value={jsonField(row,"pluginId")}>{jsonField(row,"pluginName")}</option>))}
+                </select>
+            </div>
+            {regions.length > 0 ? (
+                <div class="flex flex-col">
+                    <EstimateLabel id="migration-estimate-region" text="Region" />
+                    <select id="migration-estimate-region" ariaLabel="Region" class={inputClass()} value={jsonField(saved,"targetRegion")} disabled={busy}
+                        onChange={(v: string) => { update(estimateChange("targetRegion",v,"")) }}>
+                        <option value="">Nearest to the resources</option>
+                        {regions.map((row) => (<option value={jsonField(row,"id")}>{jsonField(row,"display")}</option>))}
+                    </select>
+                </div>
+            ) : null}
+            {source != "" && jsonField(jsonField(saved,"source"),"kind") == "service" ? (<span class="pb-1.5 text-sm text-on-surface-secondary">{"Service: " + source}</span>) : null}
+        </div>
+    )
+}
+
+func EstimateActions(name: string, saved: string, result: string, busy: bool, back: () => void, refresh: () => void, show: (mode: string) => void) {
+    return (
+        <div class="mb-3 flex flex-wrap items-center gap-2 shrink-0">
+            <button class={secondary()} onClick={back}>Back to estimates</button>
+            <span role="heading" class="min-w-0 flex-1 truncate text-lg font-semibold text-on-surface">{name}</span>
+            <button class={secondary()} disabled={busy} onClick={refresh}>{busy ? "Pricing…" : "Refresh"}</button>
+            {jsonField(result,"terraform") == "true" ? (<button class={secondary()} disabled={busy} onClick={() => { show("terraform") }}>Terraform</button>) : null}
+            {jsonField(result,"scenario") != "" ? (<button class={secondary()} disabled={busy} onClick={() => { show("scenario") }}>Create scenario</button>) : null}
+            {saved != "" ? (
+                <div class="flex gap-2">
+                    <button class={secondary()} disabled={busy} onClick={() => { show("rename") }}>Rename</button>
+                    <button class={secondary()} disabled={busy} onClick={() => { show("delete") }}>Delete</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func EstimateDetail(org: string, token: string, id: string, scope: string,
+    open: (path: string, title: string) => void, modal: (kind: string, data: string) => void) {
+    var loaded = ""
+    var saved = ""
+    var choices = ""
+    var result = ""
+    var issue = ""
+    var loadFailure = ""
+    var busy = false
+    var pending = ""
+    path := estimatePath(id)
+    if loaded != scope {
+        loaded = scope
+        saved = ""
+        choices = ""
+        result = ""
+        issue = ""
+        loadFailure = ""
+        busy = false
+        pending = "refresh"
+        oid := org
+        tok := token
+        current := scope
+        spawn (() => {
+            entry := orgRequest(oid,tok,"GET",path,"")
+            if loaded != current { return }
+            loadFailure = jsonField(entry,"error")
+            if loadFailure == "" && jsonField(entry,"id") != id { loadFailure = "Estimate not found." }
+            if loadFailure == "" { saved = entry }
+        })()
+        spawn (() => {
+            providers := estimateTargets(oid,tok)
+            if loaded == current { choices = providers }
+        })()
+    }
+    if !busy && pending != "" {
+        request := pending
+        pending = ""
+        busy = true
+        issue = ""
+        oid := org
+        tok := token
+        current := scope
+        prior := saved
+        spawn (() => {
+            if request != "refresh" {
+                next := saveEstimate(oid,tok,prior,request)
+                if loaded != current { return }
+                issue = jsonField(next,"error")
+                if issue != "" {
+                    busy = false
+                    return
+                }
+                saved = next
+                result = ""
+            }
+            price := resultView(orgRequest(oid,tok,"GET",path + "/result",""))
+            if loaded != current { return }
+            issue = jsonField(price,"error")
+            if issue == "" { result = price }
+            busy = false
+        })()
+    }
+    if loadFailure != "" {
+        return (
+            <div class="flex flex-col gap-4 items-start">
+                <button class={secondary()} onClick={() => { open("/migration-estimates","Migration estimates") }}>Back to estimates</button>
+                <EstimateError text={loadFailure} />
+            </div>
+        )
+    }
+    return (
+        <div class="flex flex-col shrink-0">
+            <EstimateActions name={jsonField(saved == "" ? result : saved,"name")} saved={saved} result={result} busy={busy || saved == ""}
+                back={() => { open("/migration-estimates","Migration estimates") }} refresh={() => { if !busy { pending = "refresh" } }}
+                show={(mode: string) => { if !busy && saved != "" { modal("estimate-" + mode,estimateDialog(mode,saved,result)) } }} />
+            {saved != "" ? (<ProviderFields saved={saved} choices={choices} busy={busy} update={(change: string) => { if !busy { pending = change } }} />) : null}
+            {issue != "" ? (<EstimateError text={issue} />) : null}
+            {result != "" ? (
+                <EstimateResult view={result} busy={busy || saved == ""} open={open}
+                    update={(change: string) => { if !busy && saved != "" { pending = change } }} />
+            ) : issue == "" ? (<span class="rounded-xl border border-border p-6 text-sm text-on-surface-faint">Pricing…</span>) : null}
+        </div>
+    )
+}

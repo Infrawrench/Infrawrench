@@ -1,0 +1,38 @@
+import { readJson } from "std/json"
+import { trim } from "std/str"
+import { orgRequest } from "../components/organization"
+import { RoleDialog } from "../components/settings/RolesSection"
+import { roleTarget } from "../components/settings/team/roles"
+import { Workspace } from "../state/Workspace"
+
+export func RoleEditor(app: Workspace) {
+    return (
+        <RoleDialog mode={app.team.roleMode} role={app.team.roleDraft} permissionData={app.team.roles.permissions}
+            issue={app.team.roleIssue} saving={app.team.roleSaving}
+            onClose={() => { if !app.team.roleSaving { app.team.roleMode = "" } }}
+            onSave={(body: string) => {
+                if app.team.roleSaving { return }
+                mode := app.team.roleMode
+                target := roleTarget(app.session.grants,mode,app.team.roleDraft,app.team.roles.roles)
+                if target.text("path") == "" { app.team.roleIssue = "This role cannot be changed."; return }
+                if mode != "delete" && trim(readJson(body).text("name")) == "" { app.team.roleIssue = "Name is required"; return }
+                app.team.roleIssue = ""
+                app.team.roleSaving = true
+                request := app.settings.revision
+                oid := app.session.orgId
+                tok := app.session.token
+                payload := body
+                spawn (() => {
+                    result := readJson(orgRequest(oid,tok,target.text("method"),target.text("path"),payload))
+                    if request != app.settings.revision || oid != app.session.orgId || tok != app.session.token { return }
+                    app.team.roleSaving = false
+                    if result.text("error") != "" {
+                        app.team.roleIssue = result.text("error")
+                    } else if result.text("id") != "" || result.flag("ok") {
+                        app.team.roleMode = ""
+                        app.settings.loaded = ""
+                    } else { app.team.roleIssue = "Couldn’t save role changes." }
+                })()
+            }} />
+    )
+}

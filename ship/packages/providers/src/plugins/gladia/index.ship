@@ -1,0 +1,93 @@
+import { caCertCredentialField } from "@infrawrench/ship-plugin-base"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { gladiaResourceTypes } from "./resource_types"
+import { createGladiaClient } from "./client"
+
+func logoSvg() string {
+    return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"16.7\" fill=\"#0C0C0C\"/>\n    <g transform=\"scale(0.0925926)\">\n      <path fill=\"#fff\" transform=\"translate(140,140) scale(0.74)\" d=\"M557.83,699.88c68.85,0,134.89,27.36,183.59,76.07l188.67,219.28h-109.92c-28.48,0-55.6-12.27-74.42-33.69l-156.27-177.97v296.43h-104.71v-290.03l-150.63,171.53c-18.78,21.38-45.9,33.67-74.42,33.67h-110l188.8-219.28c48.71-48.7,114.75-76.07,183.59-76.07h35.71v.05ZM304.08,338.61c48.7,48.7,76.07,114.74,76.07,183.58v35.7c0,68.84-27.36,134.88-76.07,183.58l-219.31,188.66v-109.91l-.04-.04c0-28.48,12.3-55.6,33.72-74.42l177.99-156.26H0v-104.71h290.05l-171.55-150.61c-21.42-18.78-33.72-45.89-33.72-74.41v-110l219.31,188.83ZM995.18,259.68c0,28.48-12.26,55.6-33.69,74.42l-177.99,156.26h296.5v104.71h-290.05l171.54,150.6c21.38,18.78,33.69,45.9,33.69,74.42v110l-219.3-188.79c-48.71-48.7-76.08-114.74-76.08-183.58v-35.7c0-68.84,27.37-134.88,76.08-183.58l219.3-188.66v109.91ZM595.1,289.94l150.62-171.53c18.78-21.38,45.9-33.67,74.42-33.67h110l-188.79,219.29c-48.71,48.7-114.76,76.06-183.61,76.06h-35.7l-.04.04c-68.85,0-134.89-27.36-183.59-76.07L149.73,84.77h109.92c28.48,0,55.6,12.3,74.42,33.72l156.31,177.92V0h104.72v289.94Z\"/>\n    </g>\n  </svg>"
+}
+
+export func manifest() Json {
+    return Json {
+        id: "gladia",
+        egressHosts: ["api.gladia.io"],
+        displayName: "Gladia",
+        logoSvg: logoSvg(),
+        credentialFields: [
+            Json {
+                key: "apiKey",
+                label: "API Key",
+                description: "Your Gladia API key, from app.gladia.io under Account → API Keys. One key covers uploads, transcription, live sessions and job history.",
+                sensitive: true,
+                placeholder: "0123abcd-4567-89ef-0123-456789abcdef",
+                helpLink: Json { label: "Open the Gladia dashboard", url: "https://app.gladia.io/" }
+            },
+            caCertCredentialField()
+        ]
+    }
+}
+
+export func plugin() Plugin {
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: gladiaResourceTypes(),
+        createClient: (creds: Json, services: HostServices) => createGladiaClient(creds, services),
+        testCredentials: Json { apiKey: "test-gladia-key" }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "gladia")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"items\":[]}"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "empty credentials should return null")
+
+        firstTypeId := p.resourceTypes[0].text("id")
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources should succeed with mock response")
+                assertEq(replyJson(listReply).kind(), "array")
+                assertEq(replyJson(listReply).list().length, 1)
+
+                detailReply := client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":ws-1",
+                    pluginId: "gladia",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    displayName: "Gladia Workspace",
+                    status: "healthy",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                })
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+            },
+            _ => {
+                fail("expected PluginClient")
+            },
+        }
+    }
+}

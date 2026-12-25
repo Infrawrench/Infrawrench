@@ -1,0 +1,190 @@
+import { jsonValue } from "std/json"
+import { split, join, trim } from "std/str"
+import {
+    fieldBool,
+    fieldString,
+    tfStr,
+    tfBool,
+    tfRef,
+    tfList
+} from "@infrawrench/ship-plugin-base"
+
+func splitComma(raw: string) string[] {
+    var out: string[] = []
+    if raw == "" { return out }
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func branchScopedImportId(organization: string, database: string, branch: string, externalId: string) string {
+    if organization == "" || externalId == "" { return "" }
+    parts := split(externalId, "/")
+    if parts.length < 3 { return "" }
+    var rest: string[] = []
+    var i = 2
+    for i < parts.length {
+        rest.push(parts[i])
+        i = i + 1
+    }
+    id := join(rest, "/")
+    if id == "" { return "" }
+    return (Json { branch, database, id, organization }).encode()
+}
+
+export func mapPlanetScaleTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    organization := tfRef("var.planetscale_organization")
+    org := fieldString(fields, "organization")
+
+    if rtId == "ps-branch" {
+        var name = fieldString(fields, "name")
+        if name == "" { name = resource.text("displayName") }
+        database := fieldString(fields, "databaseName")
+        if name == "" || database == "" { return jsonValue(null) }
+        postgres := fieldString(fields, "kind") == "postgresql"
+        var attributes = Json {
+            organization,
+            database: tfStr(database),
+            name: tfStr(name)
+        }
+        parentBranch := fieldString(fields, "parentBranch")
+        if parentBranch != "" {
+            attributes = attributes.set("parent_branch", tfStr(parentBranch))
+        }
+        region := fieldString(fields, "region")
+        if region != "" {
+            attributes = attributes.set("region", tfStr(region))
+        }
+        if fieldBool(fields, "deletionProtected") {
+            attributes = attributes.set("deletion_protected", tfBool(true))
+        }
+        if !postgres && fieldBool(fields, "safeMigrations") {
+            attributes = attributes.set("safe_migrations", tfBool(true))
+        }
+        id := fieldString(fields, "id")
+        var resObj = Json {
+            "type": postgres ? "planetscale_postgres_branch" : "planetscale_vitess_branch",
+            name: database + "/" + name,
+            attributes
+        }
+        if id != "" && org != "" {
+            resObj = resObj.set("importId", jsonValue((Json { database, id, organization: org }).encode()))
+        }
+        if fieldBool(fields, "production") {
+            resObj = resObj.set("comments", jsonValue([
+                "Production status is not a Terraform attribute: promote the branch",
+                "in PlanetScale (or from Infrawrench) after creating it."
+            ]))
+        }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "ps-password" {
+        var name = fieldString(fields, "name")
+        if name == "" { name = resource.text("displayName") }
+        database := fieldString(fields, "databaseName")
+        branch := fieldString(fields, "branchName")
+        if database == "" || branch == "" { return jsonValue(null) }
+        role := fieldString(fields, "role") != "" ? fieldString(fields, "role") : "reader"
+        var attributes = Json {
+            organization,
+            database: tfStr(database),
+            branch: tfStr(branch),
+            role: tfStr(role)
+        }
+        if name != "" { attributes = attributes.set("name", tfStr(name)) }
+        if fieldBool(fields, "replica") {
+            attributes = attributes.set("replica", tfBool(true))
+        }
+        cidrs := splitComma(fieldString(fields, "cidrs"))
+        if cidrs.length > 0 {
+            var cidrVals: Json[] = []
+            for c in cidrs { cidrVals.push(tfStr(c)) }
+            attributes = attributes.set("cidrs", tfList(cidrVals))
+        }
+        var resObj = Json {
+            "type": "planetscale_vitess_branch_password",
+            name: name != "" ? name : (branch + " password"),
+            attributes,
+            comments: [
+                "Password plaintext is only available at create time in Terraform;",
+                "import existing credentials and rotate if the secret is unknown."
+            ]
+        }
+        impId := branchScopedImportId(org, database, branch, resource.text("externalId"))
+        if impId != "" {
+            resObj = resObj.set("importId", jsonValue(impId))
+        }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "ps-role" {
+        database := fieldString(fields, "databaseName")
+        branch := fieldString(fields, "branchName")
+        if database == "" || branch == "" { return jsonValue(null) }
+        name := fieldString(fields, "name")
+        var attributes = Json {
+            organization,
+            database: tfStr(database),
+            branch: tfStr(branch)
+        }
+        if name != "" { attributes = attributes.set("name", tfStr(name)) }
+        inherited := splitComma(fieldString(fields, "inheritedRoles"))
+        if inherited.length > 0 {
+            var roleVals: Json[] = []
+            for r in inherited { roleVals.push(tfStr(r)) }
+            attributes = attributes.set("inherited_roles", tfList(roleVals))
+        }
+        resName := name != "" ? name : (resource.text("displayName") != "" ? resource.text("displayName") : (branch + " role"))
+        var resObj = Json {
+            "type": "planetscale_postgres_branch_role",
+            name: resName,
+            attributes,
+            comments: [
+                "The role's password is only available at create time in Terraform:",
+                "import existing roles and reset the password if the secret is unknown."
+            ]
+        }
+        impId := branchScopedImportId(org, database, branch, resource.text("externalId"))
+        if impId != "" {
+            resObj = resObj.set("importId", jsonValue(impId))
+        }
+        return Json { resource: resObj }
+    }
+
+    return jsonValue(null)
+}
+
+export func planetscaleTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "planetscale",
+            source: "planetscale/planetscale",
+            version: "~> 1.8"
+        },
+        providerConfig: Json {
+            service_token_id: tfRef("var.planetscale_service_token_id"),
+            service_token: tfRef("var.planetscale_service_token_secret")
+        },
+        variables: [
+            Json {
+                name: "planetscale_service_token_id",
+                description: "PlanetScale service token ID (psc_…)"
+            },
+            Json {
+                name: "planetscale_service_token_secret",
+                description: "PlanetScale service token secret",
+                sensitive: true
+            },
+            Json {
+                name: "planetscale_organization",
+                description: "PlanetScale organization slug"
+            }
+        ],
+        supportedResourceTypeIds: ["ps-branch", "ps-password", "ps-role"]
+    }
+}

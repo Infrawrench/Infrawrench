@@ -1,0 +1,272 @@
+import { CollectionNotice } from "./costs/CollectionNotice"
+import { needsCostStatus } from "./costs/collection"
+import { GridCard } from "./dashboard/GridCard"
+import { dashboardColumns, sortKey } from "./dashboard/reorder"
+import { round } from "std/math"
+import { jsonField } from "std/json"
+import { DashboardDefaultMenu, defaultDashboardStatus } from "./dashboard/DashboardDefaultMenu"
+import { pluginLogoSvg } from "@infrawrench/ship-plugins"
+import { DashboardCardItem, ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { DashboardAddMenu } from "./dashboard/DashboardAddMenu"
+
+export func DashboardView(
+    trackers: Json, onFile: (finding: Json) => void,
+    dashboardId: string,
+    title: string,
+    isDefault: bool,
+    hasCloudOrg: bool,
+    loading: bool,
+    cards: DashboardCardItem[],
+    localResources: ResourceRow[],
+    starred: bool,
+    starDisabled: bool,
+    defaultResolution: string,
+    defaultSaving: bool,
+    onToggleStar: () => void,
+    onRenameDashboard: (id: string, newName: string) => void,
+    onDeleteDashboard: (id: string) => void,
+    onSetDefaultDashboard: (id: string, clear: bool) => void,
+    onOpenPalette: () => void,
+    onOpenWorkflow: (id: string) => void,
+    runningPin: string,
+    onRunWorkflow: (dashboardId: string, id: string) => void,
+    onOpenResource: (accountId: string, resourceId: string, title: string) => void,
+    onEditCard: (card: DashboardCardItem) => void,
+    onAnnotate: (date: string, annotation: string) => void,
+    onDuplicateCard: (dashboardId: string, widgetId: string) => void,
+    onRemoveCard: (dashboardId: string, cardKind: string, resourceOrWidgetId: string) => void,
+    onAddWidgetKind: (dashboardId: string, kind: string) => void,
+    onReorderCards: (dashboardId: string, draggedId: string, targetId: string) => void,
+    onPinResource: (dashboardId: string, resourceId: string) => void,
+    org: string, token: string, scope: string,
+    onShare: () => void,
+    onSchedule: () => void,
+    onExport: () => void,
+    downloading: bool,
+    onStatusToast: (msg: string) => void,
+) {
+    var editingTitle = false
+    var titleDraft = ""
+    var boardWidth = 976
+    var addMenuOpen = false
+    var defaultMenuOpen = false
+    var dashboardScope = ""
+    var displayedDefault = ""
+    if dashboardScope != org + "/" + dashboardId {
+        dashboardScope = org + "/" + dashboardId
+        editingTitle = false
+        defaultMenuOpen = false
+        addMenuOpen = false
+    }
+    if defaultResolution != displayedDefault {
+        displayedDefault = defaultResolution
+        defaultMenuOpen = false
+    }
+
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-hidden relative">
+            <div class="px-8 pt-8 pb-4 border-b border-border/50 flex items-center justify-between shrink-0">
+                <div class="flex items-center gap-2 min-w-0">
+                    {editingTitle ? (
+                        <input
+                            autoFocus id="dash-rename-input" ariaLabel="Dashboard name"
+                            class="text-2xl font-semibold bg-transparent border-b border-accent text-on-surface w-65"
+                            value={titleDraft}
+                            onInput={(v) => { titleDraft = v }}
+                            onKeyDown={(key: string) => { if key == "escape" { editingTitle = false } }}
+                            onSubmit={() => {
+                                if !editingTitle { return }
+                                editingTitle = false
+                                onRenameDashboard(dashboardId, titleDraft)
+                            }}
+                            onBlur={() => {
+                                if !editingTitle { return }
+                                editingTitle = false
+                                onRenameDashboard(dashboardId, titleDraft)
+                            }}
+                        />
+                    ) : (
+                        <div class="flex items-center gap-2 min-w-0">
+                            <button title="Double-click to rename"
+                                class="text-2xl font-semibold text-on-surface truncate"
+                                onDoubleClick={() => {
+                                    titleDraft = title
+                                    editingTitle = true
+                                }}
+                            >
+                                {title}
+                            </button>
+                            {hasCloudOrg ? (
+                                <button disabled={starDisabled} ariaPressed={starred}
+                                    ariaLabel={starred ? "Unstar " + title : "Star " + title}
+                                    title={starred ? "Starred: listed first in ⌘K" : "Star to list it first in ⌘K"}
+                                    class={starred
+                                        ? "size-7 flex items-center justify-center rounded-md text-base text-warning hover:bg-surface-overlay"
+                                        : "size-7 flex items-center justify-center rounded-md text-base text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-overlay"}
+                                    onClick={() => { onToggleStar() }}>
+                                    <span>{starred ? "★" : "☆"}</span>
+                                </button>
+                            ) : <div class="hidden" />}
+                        </div>
+                    )}
+                </div>
+
+                <div class="flex items-center gap-1 shrink-0">
+                    {hasCloudOrg ? (
+                        <div class="flex items-center gap-1">
+                            {defaultResolution != "" ? (
+                                <button disabled={defaultSaving} ariaExpanded={defaultMenuOpen}
+                                    title={defaultDashboardStatus(defaultResolution,dashboardId)}
+                                    class="text-xs text-on-surface-faint px-2 py-1 rounded hover:bg-surface-overlay hover:text-on-surface-muted"
+                                    onClick={() => {
+                                        addMenuOpen = false
+                                        defaultMenuOpen = !defaultMenuOpen
+                                    }}>
+                                    {jsonField(defaultResolution,"dashboardId") == dashboardId ? "★ Default" : "Default"}
+                                </button>
+                            ) : <div class="hidden" />}
+                            <button
+                                class="text-xs text-on-surface-faint px-2 py-1 rounded hover:bg-surface-overlay hover:text-on-surface-muted"
+                                disabled={downloading} ariaBusy={downloading} onClick={() => { onExport() }}
+                            >
+                                {downloading ? "Preparing PDF…" : "Download PDF"}
+                            </button>
+                            <button
+                                class="text-xs text-on-surface-faint px-2 py-1 rounded hover:bg-surface-overlay hover:text-on-surface-muted"
+                                onClick={() => { onSchedule() }}
+                            >
+                                Schedule delivery
+                            </button>
+                            <button
+                                class="text-xs text-on-surface-faint px-2 py-1 rounded hover:bg-surface-overlay hover:text-on-surface-muted"
+                                title="Share dashboard" onClick={() => { onShare() }}
+                            >
+                                Share
+                            </button>
+                        </div>
+                    ) : <div />}
+                    {!isDefault ? (
+                        <button
+                            class="text-xs text-on-surface-faint hover:text-danger px-2 py-1 rounded hover:bg-red-500/10"
+                            title="Delete dashboard" onClick={() => { onDeleteDashboard(dashboardId) }}
+                        >
+                            Delete
+                        </button>
+                    ) : <div />}
+                </div>
+            </div>
+
+            <div class="flex-1 min-h-0 overflow-y-auto flex flex-col">
+                <div class="flex flex-col w-full px-8 py-6 shrink-0">
+                    {hasCloudOrg && needsCostStatus(cards) ? <CollectionNotice org={org} token={token} scope={scope} /> : null}
+                    {loading ? (
+                        <div class="flex flex-1 items-center justify-center py-12 text-on-surface-faint text-sm">Loading…</div>
+                    ) : cards.length == 0 ? (
+                        <div class="relative flex flex-col gap-6">
+                            <button
+                                class="w-full flex flex-col items-center justify-center h-64 rounded-2xl border-2 border-dashed border-border text-on-surface-faint hover:border-border-strong hover:text-on-surface-muted"
+                                onClick={() => {
+                                    if hasCloudOrg {
+                                        addMenuOpen = !addMenuOpen
+                                    } else {
+                                        onOpenPalette()
+                                    }
+                                }}
+                            >
+                                <span class="text-3xl mb-3">⊞</span>
+                                <span class="text-sm">{hasCloudOrg ? "Click to add to this dashboard" : "Click to add a resource"}</span>
+                                <span class="text-xs mt-1 opacity-60">or drag a resource or workflow here</span>
+                            </button>
+                            {addMenuOpen ? (
+                                <DashboardAddMenu
+                                    onSelect={(kind: string) => {
+                                        addMenuOpen = false
+                                        if kind == "pin" {
+                                            onOpenPalette()
+                                        } else {
+                                            onAddWidgetKind(dashboardId, kind)
+                                        }
+                                    }}
+                                    onClose={() => { addMenuOpen = false }}
+                                />
+                            ) : null}
+                            {!hasCloudOrg && localResources.length > 0 ? (
+                                <div class="flex flex-col gap-2">
+                                    <span class="text-xs font-medium uppercase tracking-wide text-on-surface-muted">Local resources</span>
+                                    <div class="grid grid-cols-3 gap-2 w-full">
+                                        {localResources.map((res) => (
+                                            <div class="rounded-lg border border-border bg-surface-raised shadow-tile p-3 flex items-center justify-between gap-2">
+                                                <div class="flex items-center gap-2 min-w-0">
+                                                    <icon svg={pluginLogoSvg(res.pluginId)} class="size-4 shrink-0" />
+                                                    <div class="flex flex-col min-w-0">
+                                                        <span class="text-sm text-on-surface truncate">{res.displayName}</span>
+                                                        <span class="text-xs text-on-surface-muted truncate">{res.resourceTypeId}</span>
+                                                    </div>
+                                                </div>
+                                                <button
+                                                    class="px-2.5 py-1 rounded bg-surface-overlay text-xs text-on-surface hover:bg-surface-sunken shrink-0"
+                                                    onClick={() => { onPinResource(dashboardId, res.id) }}
+                                                >
+                                                    Pin
+                                                </button>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            ) : <div />}
+                        </div>
+                    ) : (
+                        <div class="grid gap-4 w-full" gridColumns={dashboardColumns(boardWidth)} onResize={(w: number, h: number) => { if w > 0 && boardWidth != round(w) { boardWidth = round(w) } }}>
+                            {cards.map((card) => (
+                                <GridCard card={card} trackers={trackers} onFile={onFile}
+                                    org={org} token={token} scope={scope} boardWidth={boardWidth} dashboardId={dashboardId}
+                                    onOpenWorkflow={onOpenWorkflow} runningPin={runningPin} onRunWorkflow={onRunWorkflow}
+                                    onOpenResource={onOpenResource} onEditCard={onEditCard} onAnnotate={onAnnotate} onDuplicateCard={onDuplicateCard} onRemoveCard={onRemoveCard}
+                                    navigate={(state: Json, key: string) => sortKey(cards,boardWidth,state,card.id,key)}
+                                    onReorderCards={onReorderCards} onStatusToast={onStatusToast} />
+                            ))}
+
+                            <div class="relative col-span-1 flex flex-col min-h-37.5">
+                                <button
+                                    class="w-full h-full min-h-37.5 rounded-2xl border-2 border-dashed border-border flex flex-col items-center justify-center gap-1.5 text-on-surface-faint hover:border-border-strong hover:text-on-surface-muted"
+                                    onClick={() => {
+                                        if hasCloudOrg {
+                                            defaultMenuOpen = false
+                                            addMenuOpen = !addMenuOpen
+                                        } else {
+                                            onOpenPalette()
+                                        }
+                                    }}
+                                >
+                                    <span class="text-2xl">+</span>
+                                    <span class="text-xs">{hasCloudOrg ? "Add" : "Add resource"}</span>
+                                </button>
+                            {addMenuOpen ? (
+                                <DashboardAddMenu
+                                    onSelect={(kind: string) => {
+                                        addMenuOpen = false
+                                        if kind == "pin" {
+                                            onOpenPalette()
+                                        } else {
+                                            onAddWidgetKind(dashboardId, kind)
+                                        }
+                                    }}
+                                    onClose={() => { addMenuOpen = false }}
+                                />
+                            ) : null}
+                            </div>
+                        </div>
+                    )}
+                </div>
+            </div>
+
+            {defaultMenuOpen ? (
+                <DashboardDefaultMenu resolution={defaultResolution} dashboardId={dashboardId} busy={defaultSaving}
+                    onApply={onSetDefaultDashboard} onClose={() => { defaultMenuOpen = false }} />
+            ) : <div class="hidden" />}
+
+
+
+        </div>
+    )
+}

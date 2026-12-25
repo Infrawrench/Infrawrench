@@ -1,0 +1,809 @@
+import { jsonValue, readJson } from "std/json"
+import { split, join, len, substring, startsWith, contains, replace } from "std/str"
+import { fixed } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { includes, slice } from "std/collections"
+import {
+    formatBytes,
+    joinSubtitle,
+    labeledFieldItems,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { projectHealth, statusLabel } from "./mappers"
+import { defaultMetricsWindowMs } from "./observability"
+
+export func enrichKeyHealth() string { return "_health" }
+export func enrichKeyAdvisors() string { return "_advisors" }
+export func enrichKeyDisk() string { return "_disk" }
+export func enrichKeyDiskUtil() string { return "_diskUtil" }
+export func enrichKeyAutoscale() string { return "_autoscale" }
+export func enrichKeyAddons() string { return "_addons" }
+export func enrichKeyUpgrade() string { return "_upgrade" }
+export func enrichKeyCustomHostname() string { return "_customHostname" }
+export func enrichKeyVanity() string { return "_vanity" }
+export func enrichKeyReadonly() string { return "_readonly" }
+export func enrichKeyMembers() string { return "_members" }
+
+func readEnrichedJson(resource: Json, key: string) Json {
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return jsonValue(null) }
+    raw := fields.get(key)
+    if raw.kind() != "string" || raw.asText() == "" { return jsonValue(null) }
+    parsed := readJson(raw.asText())
+    return parsed.exists() ? parsed : jsonValue(null)
+}
+
+func fieldStr(resource: Json, key: string) string {
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() { return "" }
+    return val.asText()
+}
+
+func yesNo(val: Json) string {
+    if val.kind() == "boolean" {
+        return val.asBool() ? "Yes" : "No"
+    }
+    if val.kind() == "string" {
+        if val.asText() == "true" { return "Yes" }
+        if val.asText() == "false" { return "No" }
+    }
+    return ""
+}
+
+func kvItems(pairs: Json[], copyable: string[]) Json[] {
+    var out: Json[] = []
+    for p in pairs {
+        k := p.text("key")
+        v := p.text("value")
+        if v == "" { continue }
+        var item = Json { key: k, value: v }
+        if includes(copyable, k) {
+            item = item.set("copyable", jsonValue(true))
+        }
+        out.push(item)
+    }
+    return out
+}
+
+func pair(key: string, value: string) Json {
+    return Json { key, value }
+}
+
+func pushSection(sections: Json[], title: string, items: Json[]) void {
+    if items.length == 0 { return }
+    sections.push(Json {
+        kind: "section",
+        title,
+        children: [Json { kind: "key-value-list", items }]
+    })
+}
+
+func pluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string, destructive: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    return Json {
+        kind: "action",
+        label,
+        action: act
+    }
+}
+
+func linkAction(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json { "type": "open-url", url },
+        variant: "ghost"
+    }
+}
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func dashboardUrl(ref: string, path: string) string {
+    return "https://supabase.com/dashboard/project/" + ref + path
+}
+
+func formatMoney(amount: number, interval: string) string {
+    digits := amount < 1 ? 4 : 2
+    unit := interval == "hourly" ? "hour" : "month"
+    return "$" + fixed(amount, digits) + " / " + unit
+}
+
+func stripLeadingDigitPrefix(st: string) string {
+    if len(st) >= 2 && contains("0123456789", substring(st, 0, 1)) && substring(st, 1, 2) == "_" {
+        return substring(st, 2, len(st))
+    }
+    return st
+}
+
+func renderGeneric(resource: Json, resourceTypes: Json[]) Json {
+    rawFields := resource.get("fields")
+    var visible = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            if !startsWith(k, "_") {
+                visible = visible.set(k, rawFields.get(k))
+            }
+        }
+    }
+    typeId := resource.text("resourceTypeId")
+    items := labeledFieldItems(visible, resourceTypes, typeId)
+    ref := fieldStr(resource, "projectRef")
+    var sections: Json[] = []
+    pushSection(sections, "Details", items)
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([resourceTypeDisplayName(resourceTypes, typeId), ref]),
+        status: Json { kind: "status-dot", status: "info" },
+        sections,
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderOrganization(resource: Json) Json {
+    slug := fieldStr(resource, "slug")
+    membersVal := readEnrichedJson(resource, enrichKeyMembers())
+    members := membersVal.kind() == "array" ? membersVal.list() : []
+    var sections: Json[] = []
+    pushSection(sections, "Organization", kvItems([
+        pair("Slug", slug),
+        pair("Plan", fieldStr(resource, "plan")),
+        pair("Projects", fieldStr(resource, "projectCount")),
+        pair("Members", fieldStr(resource, "memberCount")),
+        pair("Members without MFA", fieldStr(resource, "membersWithoutMfa"))
+    ], ["Slug"]))
+
+    if members.length > 0 {
+        var rows: Json[] = []
+        for m in members {
+            rows.push(Json {
+                cells: Json {
+                    name: m.text("user_name"),
+                    email: m.text("email"),
+                    role: m.text("role_name"),
+                    mfa: m.flag("mfa_enabled") ? "Yes" : "No"
+                }
+            })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Members",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: "Member" },
+                        Json { key: "email", label: "Email" },
+                        Json { key: "role", label: "Role" },
+                        Json { key: "mfa", label: "MFA", width: "narrow" }
+                    ],
+                    rows,
+                    emphasizeFirstColumn: true
+                }
+            ]
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Organization", fieldStr(resource, "plan")]),
+        status: Json { kind: "status-dot", status: "info" },
+        sections,
+        headerActions: [
+            refreshAction(),
+            linkAction("Open in Supabase", "https://supabase.com/dashboard/org/" + slug),
+            linkAction("Billing & usage", "https://supabase.com/dashboard/org/" + slug + "/usage")
+        ]
+    }
+}
+
+func lintTable(lints: Json[]) Json {
+    var ordered: Json[] = []
+    for lvl in ["ERROR", "WARN", "INFO"] {
+        for l in lints {
+            if l.text("level") == lvl { ordered.push(l) }
+        }
+    }
+    for l in lints {
+        lvl := l.text("level")
+        if lvl != "ERROR" && lvl != "WARN" && lvl != "INFO" {
+            ordered.push(l)
+        }
+    }
+    var rows: Json[] = []
+    for l in ordered {
+        meta := l.get("metadata")
+        entity := meta.kind() == "object" && meta.text("entity") != "" ? meta.text("entity") : (meta.kind() == "object" ? meta.text("name") : "")
+        rem := l.text("remediation")
+        fixCell := rem != "" ? Json {
+            kind: "action",
+            label: "Fix guide",
+            action: Json { "type": "open-url", url: rem },
+            variant: "ghost"
+        } : jsonValue("")
+        rows.push(Json {
+            cells: Json {
+                level: l.text("level"),
+                title: l.text("title"),
+                entity,
+                detail: l.text("detail"),
+                fix: fixCell
+            }
+        })
+    }
+    return Json {
+        kind: "table",
+        columns: [
+            Json { key: "level", label: "Level", width: "narrow" },
+            Json { key: "title", label: "Finding" },
+            Json { key: "entity", label: "Object", mono: true },
+            Json { key: "detail", label: "Detail", width: "wide" },
+            Json { key: "fix", label: "", width: "narrow" }
+        ],
+        rows
+    }
+}
+
+func renderProject(resource: Json) Json {
+    fields := resource.get("fields")
+    ref := fieldStr(resource, "ref") != "" ? fieldStr(resource, "ref") : resource.text("externalId")
+    status := fieldStr(resource, "status")
+    paused := status == "INACTIVE"
+    healthVal := readEnrichedJson(resource, enrichKeyHealth())
+    health := healthVal.kind() == "array" ? healthVal.list() : []
+    advisors := readEnrichedJson(resource, enrichKeyAdvisors())
+    disk := readEnrichedJson(resource, enrichKeyDisk())
+    util := readEnrichedJson(resource, enrichKeyDiskUtil())
+    autoscale := readEnrichedJson(resource, enrichKeyAutoscale())
+    addons := readEnrichedJson(resource, enrichKeyAddons())
+    upgrade := readEnrichedJson(resource, enrichKeyUpgrade())
+    hostname := readEnrichedJson(resource, enrichKeyCustomHostname())
+    vanity := readEnrichedJson(resource, enrichKeyVanity())
+    roStatus := readEnrichedJson(resource, enrichKeyReadonly())
+
+    var usedPct = ""
+    if util.kind() == "object" {
+        m := util.get("metrics")
+        if m.kind() == "object" && m.num("fs_size_bytes") > 0 {
+            pct := (m.num("fs_used_bytes") / m.num("fs_size_bytes")) * 100
+            usedPct = fixed(pct, 1) + "% (" + formatBytes(m.num("fs_used_bytes")) + " of " + formatBytes(m.num("fs_size_bytes")) + ")"
+        }
+    }
+
+    var sections: Json[] = []
+    pushSection(sections, "Overview", kvItems([
+        pair("Project ref", ref),
+        pair("Organization", fieldStr(resource, "organizationSlug")),
+        pair("Region", fieldStr(resource, "region")),
+        pair("Status", statusLabel(status)),
+        pair("Postgres", joinSubtitle([fieldStr(resource, "postgresVersion"), fieldStr(resource, "releaseChannel")])),
+        pair("Compute", fieldStr(resource, "computeSize")),
+        pair("Read replicas", fieldStr(resource, "readReplicaCount")),
+        pair("Created", fieldStr(resource, "createdAt"))
+    ], ["Project ref"]))
+
+    pushSection(sections, "Connect", kvItems([
+        pair("API URL", fieldStr(resource, "apiUrl")),
+        pair("Database host", fieldStr(resource, "dbHost")),
+        pair("Pooler mode", fieldStr(resource, "poolMode")),
+        pair("Pooler pool size", fieldStr(resource, "poolSize")),
+        pair("Dedicated IPv4", yesNo(fields.get("ipv4")))
+    ], ["API URL", "Database host"]))
+
+    var readonlyText = ""
+    if roStatus.kind() == "object" {
+        if roStatus.flag("enabled") {
+            readonlyText = roStatus.flag("override_enabled") ? "On (overridden until " + roStatus.text("override_active_until") + ")" : "On (disk nearly full)"
+        } else {
+            readonlyText = "Off"
+        }
+    }
+    allowedV4 := fieldStr(resource, "allowedCidrs") != "" ? fieldStr(resource, "allowedCidrs") : (fields.flag("networkOpen") ? "All addresses" : "")
+    pushSection(sections, "Security", kvItems([
+        pair("SSL enforced", yesNo(fields.get("sslEnforced"))),
+        pair("Allowed IPv4", allowedV4),
+        pair("Allowed IPv6", fieldStr(resource, "allowedCidrsV6")),
+        pair("Legacy anon/service_role keys", yesNo(fields.get("legacyApiKeysEnabled"))),
+        pair("Read-only mode", readonlyText)
+    ], []))
+
+    pitrText := fields.flag("pitrEnabled") ? (fieldStr(resource, "pitrDays") != "" ? fieldStr(resource, "pitrDays") : "?") + " days" : yesNo(fields.get("pitrEnabled"))
+    pushSection(sections, "Backups", kvItems([
+        pair("Daily backups", yesNo(fields.get("automatedBackups"))),
+        pair("Point-in-time recovery", pitrText)
+    ], []))
+
+    diskAttrs := disk.kind() == "object" ? disk.get("attributes") : jsonValue(null)
+    diskSizeStr := diskAttrs.kind() == "object" && diskAttrs.get("size_gb").present() ? diskAttrs.text("size_gb") + " GB" : (fieldStr(resource, "diskSizeGb") != "" ? fieldStr(resource, "diskSizeGb") + " GB" : "")
+    diskTypeStr := diskAttrs.kind() == "object" && diskAttrs.text("type") != "" ? diskAttrs.text("type") : fieldStr(resource, "diskType")
+    diskIopsStr := diskAttrs.kind() == "object" && diskAttrs.get("iops").present() ? diskAttrs.text("iops") : ""
+    diskThruStr := diskAttrs.kind() == "object" && diskAttrs.get("throughput_mibps").present() && diskAttrs.num("throughput_mibps") != 0 ? diskAttrs.text("throughput_mibps") + " MiB/s" : ""
+    autoscaleStr := autoscale.kind() == "object" ? autoscale.text("max_size_gb") + " GB (+" + autoscale.text("growth_percent") + "%, min " + autoscale.text("min_increment_gb") + " GB)" : ""
+    pushSection(sections, "Disk", kvItems([
+        pair("Size", diskSizeStr),
+        pair("Type", diskTypeStr),
+        pair("IOPS", diskIopsStr),
+        pair("Throughput", diskThruStr),
+        pair("Used", usedPct),
+        pair("Autoscale limit", autoscaleStr)
+    ], []))
+
+    if upgrade.kind() == "object" {
+        var targets: string[] = []
+        for t in upgrade.rows("target_upgrade_versions") {
+            targets.push(t.text("postgres_version") + " (" + t.text("app_version") + ")")
+        }
+        estHrs := upgrade.num("duration_estimate_hours")
+        pushSection(sections, "Postgres upgrade", kvItems([
+            pair("Eligible", yesNo(upgrade.get("eligible"))),
+            pair("Current", upgrade.text("current_app_version")),
+            pair("Latest", upgrade.text("latest_app_version")),
+            pair("Targets", join(targets, ", ")),
+            pair("Estimated downtime", estHrs != 0 ? "" + estHrs + " h" : "")
+        ], []))
+    }
+
+    var customDomStr = ""
+    var verifyTxtStr = ""
+    if hostname.kind() == "object" && hostname.text("custom_hostname") != "" {
+        cleanSt := replace(stripLeadingDigitPrefix(hostname.text("status")), "_", " ")
+        customDomStr = hostname.text("custom_hostname") + " (" + cleanSt + ")"
+        ver := hostname.get("data").get("result").get("ownership_verification")
+        if ver.kind() == "object" && ver.text("name") != "" {
+            verifyTxtStr = ver.text("name") + " = " + ver.text("value")
+        }
+    }
+    vanityStr := vanity.kind() == "object" && vanity.text("status") == "active" ? vanity.text("custom_domain") : ""
+    pushSection(sections, "Domains", kvItems([
+        pair("Custom domain", customDomStr),
+        pair("Verification TXT", verifyTxtStr),
+        pair("Vanity subdomain", vanityStr)
+    ], []))
+
+    if addons.kind() == "object" {
+        selected := addons.rows("selected_addons")
+        if selected.length > 0 {
+            var addonRows: Json[] = []
+            for a in selected {
+                variant := a.get("variant")
+                price := variant.get("price")
+                priceStr := price.kind() == "object" ? formatMoney(price.num("amount"), price.text("interval")) : ""
+                addonRows.push(Json {
+                    cells: Json {
+                        "type": replace(a.text("type"), "_", " "),
+                        variant: variant.text("name"),
+                        price: priceStr
+                    }
+                })
+            }
+            sections.push(Json {
+                kind: "section",
+                title: "Add-ons",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "type", label: "Add-on" },
+                            Json { key: "variant", label: "Selection" },
+                            Json { key: "price", label: "List price" }
+                        ],
+                        rows: addonRows,
+                        emphasizeFirstColumn: true
+                    }
+                ]
+            })
+        }
+    }
+
+    var tabs: Json[] = []
+    if advisors.kind() == "object" {
+        secLints := advisors.rows("security")
+        perfLints := advisors.rows("performance")
+        totalLints := secLints.length + perfLints.length
+        tabs.push(Json {
+            id: "advisors",
+            label: "Advisors" + (totalLints > 0 ? " (" + totalLints + ")" : ""),
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Security",
+                    children: secLints.length > 0 ? [lintTable(secLints)] : [Json { kind: "text", content: "No security findings.", variant: "muted" }]
+                },
+                Json {
+                    kind: "section",
+                    title: "Performance",
+                    children: perfLints.length > 0 ? [lintTable(perfLints)] : [Json { kind: "text", content: "No performance findings.", variant: "muted" }]
+                }
+            ]
+        })
+    }
+
+    if health.length > 0 {
+        var hRows: Json[] = []
+        for h in health {
+            info := h.get("info")
+            hRows.push(Json {
+                cells: Json {
+                    service: h.text("name"),
+                    status: statusLabel(h.text("status")),
+                    version: info.kind() == "object" ? info.text("version") : "",
+                    error: h.text("error")
+                }
+            })
+        }
+        tabs.push(Json {
+            id: "health",
+            label: "Services",
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Service health",
+                    children: [
+                        Json {
+                            kind: "table",
+                            columns: [
+                                Json { key: "service", label: "Service" },
+                                Json { key: "status", label: "Status" },
+                                Json { key: "version", label: "Version" },
+                                Json { key: "error", label: "Error", width: "wide" }
+                            ],
+                            rows: hRows,
+                            emphasizeFirstColumn: true
+                        }
+                    ]
+                }
+            ]
+        })
+    }
+
+    tabs.push(Json {
+        id: "auth-and-keys",
+        label: "Auth & Keys",
+        childResourceTypeIds: [
+            "supabase-auth",
+            "supabase-api-key",
+            "supabase-signing-key",
+            "supabase-sso-provider",
+            "supabase-third-party-auth"
+        ]
+    })
+    tabs.push(Json {
+        id: "functions",
+        label: "Edge Functions",
+        childResourceTypeIds: ["supabase-function", "supabase-secret"]
+    })
+
+    var headerActions: Json[] = [
+        refreshAction(),
+        linkAction("Open in Supabase", dashboardUrl(ref, ""))
+    ]
+    if paused {
+        headerActions.push(pluginAction("Restore", "restore", "", "Restoring the project. This takes a few minutes.", false))
+    } else {
+        headerActions.push(pluginAction("Restart", "restart", "Restart every service of this project? Connections drop for a minute or two.", "Restarting.", false))
+        headerActions.push(pluginAction("Pause", "pause", "Pause this project? Its API and database stop answering until it is restored. Pausing is available on the Free plan only.", "Pausing.", false))
+        headerActions.push(pluginAction("Reset database password", "reset-db-password", "Set a new random password for the postgres role? Anything using the old password stops connecting.", "Password reset; connection strings now use the new one.", false))
+    }
+    if upgrade.kind() == "object" && upgrade.flag("eligible") {
+        targetVersions := upgrade.rows("target_upgrade_versions")
+        if targetVersions.length > 0 {
+            target := targetVersions[targetVersions.length - 1]
+            estHrs := upgrade.num("duration_estimate_hours") != 0 ? upgrade.num("duration_estimate_hours") : 1
+            headerActions.push(pluginAction(
+                "Upgrade to Postgres " + target.text("postgres_version"),
+                "upgrade-postgres",
+                "Upgrade Postgres in place to " + target.text("postgres_version") + "? The project is offline for roughly " + estHrs + " hour(s).",
+                "Upgrade started.",
+                false
+            ))
+        }
+    }
+    if roStatus.kind() == "object" && roStatus.flag("enabled") && !roStatus.flag("override_enabled") {
+        headerActions.push(pluginAction(
+            "Allow writes for 15 minutes",
+            "disable-readonly",
+            "Turn read-only mode off for 15 minutes so you can free disk space?",
+            "",
+            false
+        ))
+    }
+    if hostname.kind() == "object" && hostname.text("custom_hostname") != "" && hostname.text("status") != "5_services_reconfigured" {
+        headerActions.push(pluginAction("Re-verify custom domain", "reverify-custom-hostname", "", "", false))
+        headerActions.push(pluginAction(
+            "Activate custom domain",
+            "activate-custom-hostname",
+            "Switch the project's API to the custom domain? Clients using the supabase.co URL keep working.",
+            "",
+            false
+        ))
+    }
+    headerActions.push(pluginAction(
+        "Unban all IPs",
+        "unban-all",
+        "Lift every network ban Supabase's brute-force protection has placed on this database?",
+        "Bans removed.",
+        false
+    ))
+
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Project", fieldStr(resource, "region"), statusLabel(status)]),
+        status: Json { kind: "status-dot", status: projectHealth(status), label: statusLabel(status) },
+        sections,
+        customTabs: tabs,
+        headerActions
+    }
+    if !paused {
+        schema = schema.set("settingsEditor", Json {
+            tabLabel: "Configuration",
+            description: "Postgres, connection pooler, Data API, Storage and Realtime settings. Postgres changes may restart the database."
+        })
+        schema = schema.set("sqlEditor", Json {
+            connectionStringOutputKey: "__supabase__",
+            defaultQuery: "select table_schema, table_name from information_schema.tables where table_schema = 'public' limit 50;"
+        })
+        schema = schema.set("logs", Json { defaultTailLines: 200 })
+    }
+    return schema
+}
+
+func renderBranch(resource: Json) Json {
+    fields := resource.get("fields")
+    branchRef := fieldStr(resource, "branchRef")
+    isDefault := fields.flag("isDefault")
+    status := fieldStr(resource, "projectStatus") != "" ? fieldStr(resource, "projectStatus") : fieldStr(resource, "status")
+    var headerActions: Json[] = [
+        refreshAction(),
+        linkAction("Open in Supabase", dashboardUrl(branchRef, ""))
+    ]
+    if !isDefault {
+        headerActions.push(pluginAction("Push migrations", "push", "", "Pushing the branch's migrations.", false))
+        headerActions.push(pluginAction("Merge into production", "merge", "Merge this branch's migrations and functions into the production branch?", "Merge started.", false))
+        headerActions.push(pluginAction("Reset", "reset", "Reset this branch to the production branch's schema? Data on the branch is lost.", "", true))
+        if fieldStr(resource, "deletionScheduledAt") != "" {
+            headerActions.push(pluginAction("Cancel scheduled deletion", "restore-branch", "", "", false))
+        }
+    }
+    var sections: Json[] = []
+    pushSection(sections, "Branch", kvItems([
+        pair("Branch ref", branchRef),
+        pair("Parent project", fieldStr(resource, "parentRef")),
+        pair("Git branch", fieldStr(resource, "gitBranch")),
+        pair("Pull request", fieldStr(resource, "prNumber")),
+        pair("Persistent", yesNo(fields.get("persistent"))),
+        pair("Seeded with data", yesNo(fields.get("withData"))),
+        pair("Workflow status", statusLabel(fieldStr(resource, "status"))),
+        pair("Project status", fieldStr(resource, "projectStatus") != "" ? statusLabel(fieldStr(resource, "projectStatus")) : ""),
+        pair("Deletion scheduled", fieldStr(resource, "deletionScheduledAt")),
+        pair("Created", fieldStr(resource, "createdAt"))
+    ], ["Branch ref"]))
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([isDefault ? "Production branch" : "Branch", fieldStr(resource, "gitBranch")]),
+        status: Json { kind: "status-dot", status: projectHealth(status), label: statusLabel(status) },
+        sections,
+        headerActions
+    }
+}
+
+func renderFunction(resource: Json) Json {
+    fields := resource.get("fields")
+    ref := fieldStr(resource, "projectRef")
+    slug := fieldStr(resource, "slug")
+    status := fieldStr(resource, "status")
+    dotStatus := status == "ACTIVE" ? "healthy" : status == "THROTTLED" ? "degraded" : "info"
+    var sections: Json[] = []
+    pushSection(sections, "Function", kvItems([
+        pair("URL", fieldStr(resource, "url")),
+        pair("Slug", slug),
+        pair("Version", fieldStr(resource, "version")),
+        pair("Verify JWT", yesNo(fields.get("verifyJwt"))),
+        pair("Entrypoint", fieldStr(resource, "entrypointPath")),
+        pair("Updated", fieldStr(resource, "updatedAt"))
+    ], ["URL"]))
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Edge Function", "v" + fieldStr(resource, "version")]),
+        status: Json { kind: "status-dot", status: dotStatus, label: status },
+        sections,
+        headerActions: [
+            refreshAction(),
+            linkAction("Open in Supabase", dashboardUrl(ref, "/functions/" + slug))
+        ],
+        logs: Json { defaultTailLines: 200 }
+    }
+}
+
+func renderBucket(resource: Json) Json {
+    fields := resource.get("fields")
+    ref := fieldStr(resource, "projectRef")
+    name := fieldStr(resource, "name")
+    isPublic := fields.flag("public")
+    sizeLimit := fields.get("fileSizeLimit").kind() == "number" ? formatBytes(fields.num("fileSizeLimit")) : "Project default"
+    mimes := fieldStr(resource, "allowedMimeTypes") != "" ? fieldStr(resource, "allowedMimeTypes") : "Any"
+    var sections: Json[] = []
+    pushSection(sections, "Bucket", kvItems([
+        pair("Access", isPublic ? "Public" : "Private"),
+        pair("File size limit", sizeLimit),
+        pair("Allowed MIME types", mimes),
+        pair("Created", fieldStr(resource, "createdAt"))
+    ], []))
+
+    extParts := split(resource.text("externalId"), "/")
+    bucketSuffix := extParts.length > 1 ? join(slice(extParts, 1, extParts.length), "/") : ""
+    bucketHandle := ref + "/" + (bucketSuffix != "" ? bucketSuffix : name)
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Storage Bucket", isPublic ? "Public" : "Private"]),
+        status: Json { kind: "status-dot", status: isPublic ? "degraded" : "healthy", label: isPublic ? "Public" : "Private" },
+        sections,
+        headerActions: [
+            refreshAction(),
+            linkAction("Open in Supabase", dashboardUrl(ref, "/storage/buckets/" + encodeUrlComponent(name))),
+            pluginAction("Empty bucket", "empty", "Delete every object in \"" + name + "\"? This cannot be undone.", "Bucket emptied.", true)
+        ],
+        storageBrowser: Json { bucketName: bucketHandle }
+    }
+}
+
+func renderAuth(resource: Json) Json {
+    fields := resource.get("fields")
+    ref := fieldStr(resource, "projectRef")
+    jwtExp := fieldStr(resource, "jwtExpirySeconds")
+    var sections: Json[] = []
+    pushSection(sections, "Auth", kvItems([
+        pair("Site URL", fieldStr(resource, "siteUrl")),
+        pair("Sign-ups", fields.flag("disableSignup") ? "Disabled" : "Open"),
+        pair("Providers", fieldStr(resource, "enabledProviders")),
+        pair("Minimum password length", fieldStr(resource, "passwordMinLength")),
+        pair("Leaked password protection", yesNo(fields.get("leakedPasswordProtection"))),
+        pair("TOTP MFA", yesNo(fields.get("mfaTotp"))),
+        pair("Custom SMTP", yesNo(fields.get("customSmtp"))),
+        pair("Access token lifetime", jwtExp != "" ? jwtExp + " s" : "")
+    ], []))
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Supabase Auth",
+        status: Json { kind: "status-dot", status: "info" },
+        sections,
+        headerActions: [
+            refreshAction(),
+            linkAction("Open in Supabase", dashboardUrl(ref, "/auth/providers"))
+        ],
+        settingsEditor: Json {
+            tabLabel: "Auth Settings",
+            description: "Sign-in providers, sessions, passwords, MFA, email and rate limits. Provider client secrets and the SMTP password are write-only, so set those in the Supabase dashboard."
+        }
+    }
+}
+
+func renderSigningKey(resource: Json) Json {
+    status := fieldStr(resource, "status")
+    var actions: Json[] = [refreshAction()]
+    if status == "standby" {
+        actions.push(pluginAction(
+            "Start signing with this key",
+            "rotate-in",
+            "Make this the key that signs new access tokens? The current key moves to previously used and keeps verifying existing tokens.",
+            "",
+            false
+        ))
+    }
+    if status == "previously_used" {
+        actions.push(pluginAction(
+            "Revoke",
+            "revoke",
+            "Revoke this key? Tokens it signed stop verifying immediately.",
+            "",
+            true
+        ))
+    }
+    dotStatus := status == "in_use" ? "healthy" : status == "revoked" ? "error" : "info"
+    var sections: Json[] = []
+    pushSection(sections, "Key", kvItems([
+        pair("Algorithm", fieldStr(resource, "algorithm")),
+        pair("Status", replace(status, "_", " ")),
+        pair("Public JWK", fieldStr(resource, "publicJwk")),
+        pair("Created", fieldStr(resource, "createdAt"))
+    ], ["Public JWK"]))
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["JWT Signing Key", fieldStr(resource, "algorithm")]),
+        status: Json { kind: "status-dot", status: dotStatus, label: replace(status, "_", " ") },
+        sections,
+        headerActions: actions
+    }
+}
+
+export func renderDetail(resource: Json, resourceTypes: Json[]) Json {
+    typeId := resource.text("resourceTypeId")
+    var schema = Json {}
+    if typeId == "supabase-organization" {
+        schema = renderOrganization(resource)
+    } else if typeId == "supabase-project" {
+        schema = renderProject(resource)
+    } else if typeId == "supabase-branch" {
+        schema = renderBranch(resource)
+    } else if typeId == "supabase-function" {
+        schema = renderFunction(resource)
+    } else if typeId == "supabase-bucket" {
+        schema = renderBucket(resource)
+    } else if typeId == "supabase-auth" {
+        schema = renderAuth(resource)
+    } else if typeId == "supabase-signing-key" {
+        schema = renderSigningKey(resource)
+    } else {
+        schema = renderGeneric(resource, resourceTypes)
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, defaultMetricsWindowMs())
+}
+
+export func renderSidebarItem(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    id := resource.text("id")
+    label := resource.text("displayName")
+    fields := resource.get("fields")
+
+    if typeId == "supabase-project" {
+        status := fieldStr(resource, "status")
+        return Json {
+            id,
+            label,
+            status: Json { kind: "status-dot", status: projectHealth(status), label: statusLabel(status) }
+        }
+    }
+    if typeId == "supabase-branch" {
+        status := fieldStr(resource, "projectStatus") != "" ? fieldStr(resource, "projectStatus") : fieldStr(resource, "status")
+        return Json {
+            id,
+            label: label + (fields.flag("isDefault") ? " (production)" : ""),
+            status: Json { kind: "status-dot", status: projectHealth(status) }
+        }
+    }
+    if typeId == "supabase-function" {
+        return Json {
+            id,
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: fieldStr(resource, "status") == "ACTIVE" ? "healthy" : "degraded"
+            }
+        }
+    }
+    if typeId == "supabase-bucket" {
+        isPublic := fields.flag("public")
+        return Json {
+            id,
+            label,
+            status: Json {
+                kind: "status-dot",
+                status: isPublic ? "degraded" : "healthy",
+                label: isPublic ? "Public" : "Private"
+            }
+        }
+    }
+    return Json {
+        id,
+        label,
+        status: Json { kind: "status-dot", status: "info" }
+    }
+}

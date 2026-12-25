@@ -1,0 +1,810 @@
+import { jsonValue, readJson } from "std/json"
+import { split, trim, toLower, toUpper, substring, len } from "std/str"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import {
+    formatBytes,
+    joinSubtitle,
+    fieldString,
+    fieldNumber,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import {
+    rtProject,
+    rtCluster,
+    rtAppService,
+    rtBucket,
+    rtScope,
+    rtCollection,
+    rtCredential,
+    rtCidr,
+    rtBackup,
+    rtReplication,
+    rtNetworkPeer,
+    rtPrivateEndpoint,
+    rtUser,
+    rtApiKey,
+    onOffTimezones,
+    orgRoles,
+    projectRoles,
+    resetPasswordAction
+} from "./catalog"
+
+export func enrichScheduleKey() string { return "__schedule" }
+export func enrichAuditLogKey() string { return "__auditLog" }
+export func enrichClustersKey() string { return "__clusters" }
+export func enrichProjectsKey() string { return "__projects" }
+export func enrichBackupScheduleKey() string { return "__backupSchedule" }
+export func consoleUrl() string { return "https://cloud.couchbase.com" }
+
+func enriched(resource: Json, key: string) Json {
+    outputs := resource.get("resolvedOutputs")
+    raw := outputs.kind() == "object" ? outputs.text(key) : ""
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.present() ? parsed : jsonValue(null)
+}
+
+func boolField(fields: Json, key: string) Json {
+    if fields.kind() != "object" { return jsonValue(null) }
+    v := fields.get(key)
+    if !v.present() { return jsonValue(null) }
+    if v.kind() == "boolean" { return v }
+    if v.kind() == "string" && v.asText() != "" {
+        return jsonValue(v.asText() == "true")
+    }
+    return jsonValue(null)
+}
+
+export func capellaStatusOf(raw: string) string {
+    s := toLower(raw)
+    if s == "" { return "unknown" }
+    if includes(["healthy", "active", "ready", "running", "verified", "linked"], s) { return "healthy" }
+    if testPattern("failed|offline|rejected|unrecognized", "", s) { return "error" }
+    if testPattern("deploying|scaling|upgrading|rebalancing|peering|turningon|pending|draft", "", s) {
+        return "provisioning"
+    }
+    if testPattern("degraded|turnedoff|turningoff|destroying|paused|pausing|expired", "", s) {
+        return "degraded"
+    }
+    return "info"
+}
+
+func kvEntry(key: string, val: Json) Json {
+    if !val.present() { return jsonValue(null) }
+    if val.kind() == "string" && val.asText() == "" { return jsonValue(null) }
+    text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+    if text == "" { return jsonValue(null) }
+    return Json { key, value: text }
+}
+
+func kvList(entries: Json[]) Json {
+    var items: Json[] = []
+    for e in entries {
+        if e.present() { items.push(e) }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func actionNode(label: string, actionObj: Json, variant: string) Json {
+    var out = Json { kind: "action", label, action: actionObj }
+    if variant != "" { out = out.set("variant", jsonValue(variant)) }
+    return out
+}
+
+func promptAction(
+    label: string,
+    command: string,
+    description: string,
+    fields: Json[],
+    submitLabel: string,
+    danger: bool,
+    blockedReason: string
+) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title: label,
+        fields
+    }
+    if blockedReason != "" {
+        act = act.set("description", jsonValue(blockedReason))
+        act = act.set("descriptionVariant", jsonValue("error"))
+        act = act.set("blocked", jsonValue(true))
+    } else if description != "" {
+        act = act.set("description", jsonValue(description))
+    }
+    if submitLabel != "" { act = act.set("submitLabel", jsonValue(submitLabel)) }
+    if danger { act = act.set("danger", jsonValue(true)) }
+    return actionNode(label, act, danger ? "danger" : "")
+}
+
+func refreshAction() Json {
+    return actionNode("Refresh", Json { "type": "refresh-resource" }, "")
+}
+
+func consoleLinkAction() Json {
+    return actionNode("Open Capella", Json { "type": "open-url", url: consoleUrl() }, "")
+}
+
+func statusDot(fields: Json, key: string) Json {
+    s := fieldString(fields, key)
+    var out = Json { kind: "status-dot", status: capellaStatusOf(s) }
+    if s != "" { out = out.set("label", jsonValue(s)) }
+    return out
+}
+
+func onOffAction(fields: Json, what: string) Json {
+    s := fieldString(fields, "state")
+    if s == "turnedOff" || s == "turningOff" || s == "turningOffFailed" {
+        return actionNode("Turn on", Json {
+            "type": "plugin-action",
+            actionId: "turn-on",
+            successMessage: what + " is turning on."
+        }, "")
+    }
+    return actionNode("Turn off", Json {
+        "type": "plugin-action",
+        actionId: "turn-off",
+        confirmMessage: "Turn this " + toLower(what) + " off? It stops serving requests; compute stops billing while storage still bills.",
+        successMessage: what + " is turning off."
+    }, "")
+}
+
+func scheduleAction(resource: Json) Json {
+    daysList := ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    current := enriched(resource, enrichScheduleKey())
+    var onDays: string[] = []
+    var fromHour = 8
+    var toHour = 20
+    var tz = "US/Eastern"
+    if current.present() {
+        if current.text("timezone") != "" { tz = current.text("timezone") }
+        var foundCustom = false
+        for d in current.rows("days") {
+            if d.text("state") != "off" && d.text("day") != "" {
+                onDays.push(d.text("day"))
+            }
+            if !foundCustom && d.text("state") == "custom" {
+                foundCustom = true
+                fromObj := d.get("from")
+                toObj := d.get("to")
+                if fromObj.kind() == "object" && fromObj.get("hour").kind() == "number" {
+                    fromHour = fromObj.num("hour")
+                }
+                if toObj.kind() == "object" && toObj.get("hour").kind() == "number" {
+                    toHour = toObj.num("hour")
+                }
+            }
+        }
+    }
+    defaultDays := onDays.length > 0 ? onDays : ["monday", "tuesday", "wednesday", "thursday", "friday"]
+
+    var tzOpts: Json[] = []
+    for t in onOffTimezones() { tzOpts.push(Json { id: t, label: t }) }
+    var dayPolicies: Json[] = []
+    for d in daysList {
+        cap := toUpper(substring(d, 0, 1)) + substring(d, 1, len(d))
+        dayPolicies.push(Json { id: d, label: cap })
+    }
+
+    return promptAction(
+        "On/off schedule",
+        "set-schedule",
+        "Turns the cluster (and its App Service) on and off on a weekly schedule. Days not picked stay off all day. Capella needs the cluster on a paid plan.",
+        [
+            Json {
+                key: "timezone",
+                label: "Timezone",
+                kind: "select",
+                required: true,
+                options: tzOpts,
+                defaultValue: tz
+            },
+            Json {
+                key: "days",
+                label: "Days the cluster runs",
+                kind: "policy-picker",
+                required: true,
+                policies: dayPolicies,
+                defaultValue: jsonValue(defaultDays).encode()
+            },
+            Json {
+                key: "fromHour",
+                label: "On from (hour)",
+                kind: "number",
+                required: true,
+                minValue: 0,
+                maxValue: 23,
+                defaultValue: "" + fromHour
+            },
+            Json {
+                key: "toHour",
+                label: "Off at (hour, 24 for midnight)",
+                kind: "number",
+                required: true,
+                minValue: 1,
+                maxValue: 24,
+                defaultValue: "" + toHour
+            }
+        ],
+        "Save schedule",
+        false,
+        ""
+    )
+}
+
+func renderCluster(resource: Json) Json {
+    fields := resource.get("fields")
+    ft := boolField(fields, "freeTier")
+    free := ft.kind() == "boolean" && ft.asBool()
+
+    var headerActions: Json[] = [refreshAction(), onOffAction(fields, "Cluster")]
+    if !free {
+        headerActions.push(scheduleAction(resource))
+        if enriched(resource, enrichScheduleKey()).present() {
+            headerActions.push(actionNode("Remove schedule", Json {
+                "type": "plugin-action",
+                actionId: "remove-schedule",
+                confirmMessage: "Remove the on/off schedule? The cluster stays in its current state.",
+                successMessage: "Schedule removed."
+            }, ""))
+        }
+        audit := enriched(resource, enrichAuditLogKey())
+        auditOn := audit.present() && audit.flag("auditEnabled")
+        headerActions.push(promptAction(
+            "Audit logging",
+            "set-audit",
+            "Turns Couchbase Server audit logging on or off for this cluster.",
+            [
+                Json {
+                    key: "enabled",
+                    label: "Audit logging",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "true", label: "On" },
+                        Json { id: "false", label: "Off" }
+                    ],
+                    defaultValue: auditOn ? "true" : "false"
+                }
+            ],
+            "Save",
+            false,
+            ""
+        ))
+    }
+    headerActions.push(promptAction(
+        "Load sample data",
+        "load-sample",
+        "Creates a bucket filled with one of Couchbase's sample datasets.",
+        [
+            Json {
+                key: "name",
+                label: "Sample",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "travel-sample", label: "travel-sample" },
+                    Json { id: "gamesim-sample", label: "gamesim-sample" },
+                    Json { id: "beer-sample", label: "beer-sample" }
+                ],
+                defaultValue: "travel-sample"
+            }
+        ],
+        "Load",
+        false,
+        ""
+    ))
+    headerActions.push(consoleLinkAction())
+
+    used := fieldNumber(fields, "memoryUsedMb")
+    total := fieldNumber(fields, "memoryTotalMb")
+    var memAlloc = jsonValue(null)
+    if used.kind() == "number" && total.kind() == "number" {
+        memAlloc = jsonValue(formatBytes(used.asNum() * 1048576) + " of " + formatBytes(total.asNum() * 1048576) + " allocated")
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([
+            free ? "Free tier cluster" : "Operational cluster",
+            toUpper(fieldString(fields, "cloud")),
+            fieldString(fields, "region")
+        ]),
+        status: statusDot(fields, "state"),
+        sections: [
+            sectionNode("Cluster", [
+                kvList([
+                    kvEntry("Cluster ID", jsonValue(fieldString(fields, "clusterId"))),
+                    kvEntry("State", jsonValue(fieldString(fields, "state"))),
+                    kvEntry("Couchbase Server", jsonValue(fieldString(fields, "version"))),
+                    kvEntry("Configuration", jsonValue(fieldString(fields, "configurationType"))),
+                    kvEntry("Availability", jsonValue(fieldString(fields, "availability"))),
+                    kvEntry("Support plan", jsonValue(fieldString(fields, "supportPlan"))),
+                    kvEntry("Deletion protection", boolField(fields, "deletionProtection")),
+                    kvEntry("Description", jsonValue(fieldString(fields, "description"))),
+                    kvEntry("Created", jsonValue(fieldString(fields, "createdAt")))
+                ])
+            ]),
+            sectionNode("Capacity", [
+                kvList([
+                    kvEntry("Service groups", jsonValue(fieldString(fields, "serviceGroups"))),
+                    kvEntry("Total nodes", fieldNumber(fields, "totalNodes")),
+                    kvEntry("Bucket memory", memAlloc)
+                ])
+            ]),
+            sectionNode("Connectivity", [
+                kvList([
+                    kvEntry("Connection string", jsonValue(fieldString(fields, "connectionString"))),
+                    kvEntry("Cloud", jsonValue(fieldString(fields, "cloud"))),
+                    kvEntry("Region", jsonValue(fieldString(fields, "region"))),
+                    kvEntry("CIDR", jsonValue(fieldString(fields, "cidr"))),
+                    kvEntry("App Service", jsonValue(fieldString(fields, "appServiceId")))
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderBucket(resource: Json) Json {
+    fields := resource.get("fields")
+    schedule := enriched(resource, enrichBackupScheduleKey())
+    w := schedule.present() && schedule.get("weeklySchedule").kind() == "object"
+        ? schedule.get("weeklySchedule")
+        : jsonValue(null)
+
+    var dayOpts: Json[] = []
+    for d in ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"] {
+        dayOpts.push(Json { id: d, label: d })
+    }
+    var incOpts: Json[] = []
+    for h in ["1", "2", "4", "6", "8", "12", "24"] {
+        incOpts.push(Json { id: h, label: h })
+    }
+    var retOpts: Json[] = []
+    for r in ["30days", "60days", "90days", "180days", "1year", "2years", "3years", "4years", "5years"] {
+        retOpts.push(Json { id: r, label: r })
+    }
+
+    wDay := w.present() && w.text("dayOfWeek") != "" ? w.text("dayOfWeek") : "sunday"
+    wStart := w.present() && w.get("startAt").kind() == "number" ? "" + w.num("startAt") : "2"
+    wInc := w.present() && w.get("incrementalEvery").kind() == "number" ? "" + w.num("incrementalEvery") : "24"
+    wRet := w.present() && w.text("retentionTime") != "" ? w.text("retentionTime") : "30days"
+
+    var headerActions: Json[] = [
+        refreshAction(),
+        actionNode("Back up now", Json {
+            "type": "plugin-action",
+            actionId: "backup",
+            successMessage: "Backup started."
+        }, ""),
+        promptAction(
+            "Backup schedule",
+            "set-backup-schedule",
+            "A weekly full backup with incrementals in between, kept for the retention you pick.",
+            [
+                Json { key: "dayOfWeek", label: "Full backup on", kind: "select", required: true, options: dayOpts, defaultValue: wDay },
+                Json { key: "startAt", label: "Start hour (UTC)", kind: "number", required: true, minValue: 0, maxValue: 23, defaultValue: wStart },
+                Json { key: "incrementalEvery", label: "Incremental every (hours)", kind: "select", required: true, options: incOpts, defaultValue: wInc },
+                Json { key: "retentionTime", label: "Retention", kind: "select", required: true, options: retOpts, defaultValue: wRet },
+                Json {
+                    key: "costOptimizedRetention",
+                    label: "Cost-optimized retention",
+                    kind: "select",
+                    required: true,
+                    options: [Json { id: "false", label: "No" }, Json { id: "true", label: "Yes" }],
+                    defaultValue: "false"
+                }
+            ],
+            "Save",
+            false,
+            ""
+        )
+    ]
+
+    flushVal := boolField(fields, "flushEnabled")
+    if flushVal.kind() == "boolean" && flushVal.asBool() {
+        headerActions.push(actionNode(
+            "Flush",
+            Json {
+                "type": "plugin-action",
+                actionId: "flush",
+                confirmMessage: "Delete every document in this bucket? This cannot be undone.",
+                successMessage: "Flush requested.",
+                destructive: true
+            },
+            "danger"
+        ))
+    }
+
+    memAlloc := fieldNumber(fields, "memoryAllocationInMb")
+    ttl := fieldNumber(fields, "timeToLiveInSeconds")
+    diskUsed := fieldNumber(fields, "diskUsedMib")
+    memUsed := fieldNumber(fields, "memoryUsedMib")
+    var schedText = jsonValue(null)
+    if w.present() {
+        schedText = jsonValue("Full on " + w.text("dayOfWeek") + " at " + w.text("startAt") + ":00 UTC, incremental every " + w.text("incrementalEvery") + " h, kept " + w.text("retentionTime"))
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Bucket", fieldString(fields, "type"), fieldString(fields, "storageBackend")]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            sectionNode("Bucket", [
+                kvList([
+                    kvEntry("Memory quota", memAlloc.kind() == "number" ? jsonValue("" + memAlloc.asNum() + " MB") : jsonValue(null)),
+                    kvEntry("Replicas", jsonValue(fieldString(fields, "replicas"))),
+                    kvEntry("Minimum durability", jsonValue(fieldString(fields, "durabilityLevel"))),
+                    kvEntry("Max TTL", ttl.kind() == "number" && ttl.asNum() != 0 ? jsonValue("" + ttl.asNum() + " s") : jsonValue("None")),
+                    kvEntry("Eviction", jsonValue(fieldString(fields, "evictionPolicy"))),
+                    kvEntry("Conflict resolution", jsonValue(fieldString(fields, "conflictResolution"))),
+                    kvEntry("Flush enabled", flushVal)
+                ])
+            ]),
+            sectionNode("Usage", [
+                kvList([
+                    kvEntry("Items", fieldNumber(fields, "itemCount")),
+                    kvEntry("Ops/sec", fieldNumber(fields, "opsPerSecond")),
+                    kvEntry("Disk used", diskUsed.kind() == "number" ? jsonValue(formatBytes(diskUsed.asNum() * 1048576)) : jsonValue(null)),
+                    kvEntry("Memory used", memUsed.kind() == "number" ? jsonValue(formatBytes(memUsed.asNum() * 1048576)) : jsonValue(null)),
+                    kvEntry("Backup schedule", schedText)
+                ])
+            ])
+        ],
+        headerActions
+    }
+}
+
+func renderBackup(resource: Json) Json {
+    fields := resource.get("fields")
+    clustersVal := enriched(resource, enrichClustersKey())
+    clusters := clustersVal.kind() == "array" ? clustersVal.list() : []
+    sizeGb := fieldNumber(fields, "sizeGb")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Backup", fieldString(fields, "method")]),
+        status: statusDot(fields, "status"),
+        sections: [
+            sectionNode("Backup", [
+                kvList([
+                    kvEntry("Bucket", jsonValue(fieldString(fields, "bucketName"))),
+                    kvEntry("Status", jsonValue(fieldString(fields, "status"))),
+                    kvEntry("Method", jsonValue(fieldString(fields, "method"))),
+                    kvEntry("Source", jsonValue(fieldString(fields, "source"))),
+                    kvEntry("Taken", jsonValue(fieldString(fields, "createdAt"))),
+                    kvEntry("Restorable until", jsonValue(fieldString(fields, "restoreBefore"))),
+                    kvEntry("Size", sizeGb.kind() == "number" ? jsonValue("" + sizeGb.asNum() + " GB") : jsonValue(null)),
+                    kvEntry("Items", fieldNumber(fields, "items"))
+                ])
+            ])
+        ],
+        headerActions: [
+            refreshAction(),
+            promptAction(
+                "Restore",
+                "restore",
+                "Restores this backup's bucket into a cluster. Documents with the same keys are overwritten when forced.",
+                [
+                    Json { key: "targetClusterId", label: "Target cluster", kind: "select", required: true, options: clusters },
+                    Json {
+                        key: "services",
+                        label: "Restore",
+                        kind: "policy-picker",
+                        required: true,
+                        policies: [
+                            Json { id: "data", label: "Data" },
+                            Json { id: "query", label: "Query (index definitions)" }
+                        ],
+                        defaultValue: jsonValue(["data"]).encode()
+                    },
+                    Json {
+                        key: "forceUpdates",
+                        label: "Overwrite existing documents",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "false", label: "No" },
+                            Json { id: "true", label: "Yes" }
+                        ],
+                        defaultValue: "false"
+                    }
+                ],
+                "Restore",
+                true,
+                clusters.length == 0 ? "No cluster to restore into." : ""
+            )
+        ]
+    }
+}
+
+func rolesPrompt(resource: Json) Json {
+    fields := resource.get("fields")
+    projectsVal := enriched(resource, enrichProjectsKey())
+    projects := projectsVal.kind() == "array" ? projectsVal.list() : []
+    var currentRoles: string[] = []
+    for part in split(fieldString(fields, "organizationRoles"), ",") {
+        t := trim(part)
+        if t != "" { currentRoles.push(t) }
+    }
+    var orgPolicies: Json[] = []
+    for r in orgRoles() { orgPolicies.push(Json { id: r, label: r }) }
+    var projPolicies: Json[] = []
+    for r in projectRoles() { projPolicies.push(Json { id: r, label: r }) }
+    var projOpts: Json[] = [Json { id: "", label: "No project change" }]
+    for p in projects { projOpts.push(p) }
+
+    return promptAction(
+        "Change roles",
+        "set-roles",
+        "Sets the organization roles and adds or changes a role on one project.",
+        [
+            Json {
+                key: "organizationRoles",
+                label: "Organization roles",
+                kind: "policy-picker",
+                required: true,
+                policies: orgPolicies,
+                defaultValue: jsonValue(currentRoles).encode()
+            },
+            Json {
+                key: "projectId",
+                label: "Project (optional)",
+                kind: "select",
+                required: false,
+                options: projOpts,
+                defaultValue: ""
+            },
+            Json {
+                key: "projectRoles",
+                label: "Project roles",
+                kind: "policy-picker",
+                required: false,
+                policies: projPolicies,
+                description: "Leave empty to remove the user from that project."
+            }
+        ],
+        "Save",
+        false,
+        ""
+    )
+}
+
+func revokeAction(what: string) Json {
+    return actionNode(
+        what == "user" ? "Remove from organization" : "Revoke",
+        Json {
+            "type": "plugin-action",
+            actionId: "revoke",
+            confirmMessage: what == "user" ? "Remove this user from the organization?" : "Revoke this API key? Anything using it stops working.",
+            successMessage: "Done.",
+            destructive: true
+        },
+        "danger"
+    )
+}
+
+func simpleDetail(
+    resource: Json,
+    subtitle: string,
+    pairs: Json[],
+    statusKey: string,
+    extraActions: Json[]
+) Json {
+    fields := resource.get("fields")
+    var entries: Json[] = []
+    for p in pairs {
+        entries.push(kvEntry(p.text("label"), jsonValue(fieldString(fields, p.text("key")))))
+    }
+    var actions: Json[] = [refreshAction()]
+    for a in extraActions { actions.push(a) }
+    st := statusKey != "" ? statusDot(fields, statusKey) : Json { kind: "status-dot", status: "healthy" }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle,
+        status: st,
+        sections: [sectionNode(subtitle, [kvList(entries)])],
+        headerActions: actions
+    }
+}
+
+export func renderCapellaDetail(resource: Json, resourceTypes: Json[]) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    var schema = Json {}
+
+    if typeId == rtProject() {
+        schema = simpleDetail(
+            resource,
+            "Project",
+            [
+                Json { label: "Project ID", key: "projectId" },
+                Json { label: "Description", key: "description" },
+                Json { label: "Created", key: "createdAt" }
+            ],
+            "",
+            [consoleLinkAction()]
+        )
+    } else if typeId == rtCluster() {
+        schema = renderCluster(resource)
+    } else if typeId == rtAppService() {
+        schema = simpleDetail(
+            resource,
+            "App Service",
+            [
+                Json { label: "State", key: "state" },
+                Json { label: "Cluster", key: "clusterId" },
+                Json { label: "Version", key: "version" },
+                Json { label: "Plan", key: "plan" },
+                Json { label: "Nodes", key: "nodes" },
+                Json { label: "Node size", key: "compute" },
+                Json { label: "Created", key: "createdAt" }
+            ],
+            "state",
+            [onOffAction(fields, "App Service"), consoleLinkAction()]
+        )
+    } else if typeId == rtBucket() {
+        schema = renderBucket(resource)
+    } else if typeId == rtScope() {
+        schema = simpleDetail(
+            resource,
+            "Scope",
+            [
+                Json { label: "Bucket", key: "bucketName" },
+                Json { label: "Collections", key: "collections" }
+            ],
+            "",
+            []
+        )
+    } else if typeId == rtCollection() {
+        schema = simpleDetail(
+            resource,
+            "Collection",
+            [
+                Json { label: "Scope", key: "scope" },
+                Json { label: "Bucket", key: "bucketName" },
+                Json { label: "Max TTL", key: "maxTTL" }
+            ],
+            "",
+            []
+        )
+    } else if typeId == rtCredential() {
+        rp := resetPasswordAction()
+        schema = simpleDetail(
+            resource,
+            "Database credential",
+            [
+                Json { label: "Username", key: "name" },
+                Json { label: "Access", key: "access" },
+                Json { label: "User roles", key: "userRoles" },
+                Json { label: "Created", key: "createdAt" }
+            ],
+            "",
+            [promptAction(rp.text("label"), rp.text("command"), rp.text("description"), rp.rows("fields"), "Reset", false, "")]
+        )
+    } else if typeId == rtCidr() {
+        schema = simpleDetail(
+            resource,
+            "Allowed CIDR",
+            [
+                Json { label: "CIDR", key: "cidr" },
+                Json { label: "Comment", key: "comment" },
+                Json { label: "Status", key: "status" },
+                Json { label: "Type", key: "type" },
+                Json { label: "Expires", key: "expiresAt" }
+            ],
+            "status",
+            []
+        )
+    } else if typeId == rtBackup() {
+        schema = renderBackup(resource)
+    } else if typeId == rtReplication() {
+        s := fieldString(fields, "status")
+        toggle := s == "paused"
+            ? actionNode("Resume", Json { "type": "plugin-action", actionId: "resume", successMessage: "Replication resumed." }, "")
+            : actionNode("Pause", Json { "type": "plugin-action", actionId: "pause", successMessage: "Replication paused." }, "")
+        schema = simpleDetail(
+            resource,
+            "XDCR replication",
+            [
+                Json { label: "Source", key: "sourceCluster" },
+                Json { label: "Target", key: "targetCluster" },
+                Json { label: "Status", key: "status" },
+                Json { label: "Direction", key: "direction" },
+                Json { label: "Created", key: "createdAt" }
+            ],
+            "status",
+            [toggle]
+        )
+    } else if typeId == rtNetworkPeer() {
+        schema = simpleDetail(
+            resource,
+            "Network peer",
+            [
+                Json { label: "State", key: "state" },
+                Json { label: "Reason", key: "reasoning" },
+                Json { label: "Peer", key: "peerDetails" },
+                Json { label: "Created", key: "createdAt" }
+            ],
+            "state",
+            []
+        )
+    } else if typeId == rtPrivateEndpoint() {
+        schema = simpleDetail(
+            resource,
+            "Private endpoint",
+            [
+                Json { label: "Endpoint", key: "endpointId" },
+                Json { label: "Service", key: "serviceName" },
+                Json { label: "Status", key: "status" },
+                Json { label: "Private DNS", key: "dns" }
+            ],
+            "status",
+            []
+        )
+    } else if typeId == rtUser() {
+        schema = simpleDetail(
+            resource,
+            "Organization user",
+            [
+                Json { label: "Email", key: "email" },
+                Json { label: "Status", key: "status" },
+                Json { label: "Organization roles", key: "organizationRoles" },
+                Json { label: "Project roles", key: "projectRoles" },
+                Json { label: "Last login", key: "lastLogin" }
+            ],
+            "status",
+            [rolesPrompt(resource), revokeAction("user")]
+        )
+    } else if typeId == rtApiKey() {
+        schema = simpleDetail(
+            resource,
+            "API key",
+            [
+                Json { label: "Key ID", key: "keyId" },
+                Json { label: "Organization roles", key: "organizationRoles" },
+                Json { label: "Project roles", key: "projectRoles" },
+                Json { label: "Allowed CIDRs", key: "allowedCidrs" },
+                Json { label: "Expires", key: "expiresAt" },
+                Json { label: "Created", key: "createdAt" }
+            ],
+            "",
+            [
+                actionNode("Rotate", Json {
+                    "type": "prompt-nosql-command",
+                    command: "rotate",
+                    title: "Rotate API key",
+                    description: "Issues a new secret for this key; the old one stops working. The new token is shown once.",
+                    fields: [],
+                    submitLabel: "Rotate"
+                }, ""),
+                revokeAction("key")
+            ]
+        )
+    } else {
+        schema = Json {
+            title: resource.text("displayName"),
+            sections: [sectionNode("Details", [kvList([])])]
+        }
+    }
+
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, 0)
+}
+
+export func renderCapellaSidebar(resource: Json) Json {
+    fields := resource.get("fields")
+    s := fieldString(fields, "state")
+    if s == "" { s = fieldString(fields, "status") }
+    label := resource.text("displayName") != "" ? resource.text("displayName") : resource.text("id")
+    return Json {
+        id: resource.text("id"),
+        label,
+        status: Json { kind: "status-dot", status: s != "" ? capellaStatusOf(s) : "healthy" }
+    }
+}

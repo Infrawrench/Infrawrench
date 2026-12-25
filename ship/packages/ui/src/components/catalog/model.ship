@@ -1,0 +1,47 @@
+import { jsonSet, jsonField, jsonSubArray } from "std/json"
+import { orgRequest } from "../organization"
+import { catalogData } from "./data"
+import { setText } from "../services/form"
+
+export func catalog(kind: string, data: string) string {
+    return catalogData(kind,data)
+}
+
+export func lookupPrices(org: string, token: string, draft: string, accounts: string) string {
+    request := catalog("query",jsonSet("{}","draft",draft))
+    if jsonField(request,"error") != "" { return request }
+    response := orgRequest(org,token,"GET",jsonField(request,"path"),"")
+    if jsonField(response,"error") != "" { return response }
+    data := jsonSet(jsonSet("{}","result",response),"accounts",accounts)
+    return catalog(jsonField(draft,"mode"),data)
+}
+
+export func priceField() string {
+    return "rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+}
+
+export func priceLabel() string {
+    return "text-xs font-medium text-on-surface-secondary mb-1"
+}
+
+export func priceLink() string {
+    return "text-xs text-accent underline whitespace-nowrap"
+}
+
+export func priceSort(draft: string, column: string) string {
+    previous := jsonField(draft,"sort")
+    asc := previous == column ? jsonField(draft,"order") == "desc" : column == "price" || column == "name"
+    return setText(setText(draft,"sort",column),"order",asc ? "asc" : "desc")
+}
+
+export func compareWith(draft: string, row: string) string {
+    var reference = setText(setText("{}","sku",jsonField(row,"sku")),"pluginId",jsonField(row,"pluginId"))
+    reference = setText(setText(reference,"name",jsonField(row,"name")),"specs",jsonField(row,"specs"))
+    return jsonSet(setText(draft,"mode","compare"),"reference",reference)
+}
+
+export func estimateTarget(row: string, account: string) string {
+    estimate := jsonField(row,"estimate")
+    var target = setText(setText(estimate,"accountId",account),"pluginId",jsonField(row,"pluginId"))
+    return setText(target,"label",jsonField(row,"name") + " · " + jsonField(row,"region"))
+}

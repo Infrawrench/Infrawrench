@@ -1,0 +1,2181 @@
+import {
+    ClientReply,
+    HostServices,
+    HttpHostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { trim, split, join, startsWith, toUpper, replace, contains, substring, len } from "std/str"
+import { round, fixed, finite } from "std/math"
+import { dict, includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    pathEncode,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import {
+    cloudConfig,
+    storageBoxConfig,
+    hetznerGet,
+    hetznerGetAll,
+    hetznerPost,
+    hetznerPut,
+    hetznerDelete,
+    trailingId,
+    parseNum,
+    parseIntOr
+} from "./api"
+import { fetchRateCard } from "./pricing"
+import { fetchHetznerCostData } from "./cost_data"
+import { fetchHetznerPriceCatalog } from "./price_catalog"
+import {
+    listCertificates,
+    certificateCreateConfig,
+    createCertificate,
+    retryCertificate
+} from "./certificates"
+import {
+    listZones,
+    listRrsets,
+    zoneCreateConfig,
+    recordCreateConfig,
+    createZone,
+    createRrset,
+    deleteZone,
+    deleteRrset,
+    updateZone,
+    updateRrset
+} from "./dns"
+import {
+    listStorageBoxes,
+    storageBoxCreateConfig,
+    createStorageBox,
+    updateStorageBox,
+    deleteStorageBox,
+    isStorageBoxAction,
+    invokeStorageBoxAction
+} from "./storage_boxes"
+import {
+    hetznerCiPreflight,
+    hetznerCiStart,
+    hetznerCiStatus,
+    hetznerCiTeardown,
+    hetznerCiListTagged
+} from "./ci_executor"
+
+func locationInfo(name: string) Json {
+    if name == "fsn1" { return Json { location: "Falkenstein, Germany", flag: "🇩🇪" } }
+    if name == "nbg1" { return Json { location: "Nuremberg, Germany", flag: "🇩🇪" } }
+    if name == "hel1" { return Json { location: "Helsinki, Finland", flag: "🇫🇮" } }
+    if name == "ash" { return Json { location: "Ashburn, USA", flag: "🇺🇸" } }
+    if name == "hil" { return Json { location: "Hillsboro, USA", flag: "🇺🇸" } }
+    if name == "sin" { return Json { location: "Singapore", flag: "🇸🇬" } }
+    return jsonValue(null)
+}
+
+func formatIntCommas(n: number) string {
+    s := "" + round(n)
+    var out = ""
+    total := len(s)
+    var i = 0
+    for i < total {
+        rem := total - i
+        if i > 0 && rem % 3 == 0 { out = out + "," }
+        out = out + substring(s, i, i + 1)
+        i = i + 1
+    }
+    return out
+}
+
+func isDeprecated(entity: Json) bool {
+    if entity.get("deprecation").present() { return true }
+    dep := entity.get("deprecated")
+    if dep.kind() == "boolean" { return dep.asBool() }
+    if dep.kind() == "string" { return dep.asText() != "" }
+    return false
+}
+
+func isServerTypeOrderable(st: Json) bool {
+    locs := st.rows("locations")
+    if locs.length > 0 {
+        for l in locs {
+            avail := l.get("available")
+            isAvail := !(avail.kind() == "boolean" && !avail.asBool())
+            if !l.get("deprecation").present() && isAvail { return true }
+        }
+        return false
+    }
+    return !isDeprecated(st)
+}
+
+func categorizeServerType(st: Json) string {
+    archRaw := st.text("architecture")
+    arch := archRaw == "arm" ? "Arm64" : (archRaw == "x86" ? "x86" : "")
+    cat := st.text("category")
+    if cat != "" {
+        return arch != "" ? cat + " (" + arch + ")" : cat
+    }
+    name := st.text("name")
+    if startsWith(name, "cax") { return "Shared vCPU (Arm64)" }
+    if startsWith(name, "cx") || startsWith(name, "cpx") { return "Shared vCPU (x86)" }
+    if startsWith(name, "ccx") { return "Dedicated vCPU (x86)" }
+    return "Other"
+}
+
+func volumeServerId(v: Json) string {
+    assignee := v.get("assignee")
+    if assignee.kind() == "object" && assignee.get("id").present() {
+        return assignee.text("id")
+    }
+    if v.get("server").present() { return v.text("server") }
+    return ""
+}
+
+func targetHealth(lb: Json) string {
+    var reports: Json[] = []
+    for target in lb.rows("targets") {
+        for hs in target.rows("health_status") { reports.push(hs) }
+        for resolved in target.rows("targets") {
+            for hs in resolved.rows("health_status") { reports.push(hs) }
+        }
+    }
+    if reports.length == 0 { return "unknown" }
+    var unhealthy = 0
+    var allHealthy = true
+    for r in reports {
+        st := r.text("status")
+        if st == "unhealthy" { unhealthy = unhealthy + 1 }
+        if st != "healthy" { allHealthy = false }
+    }
+    if unhealthy == reports.length { return "unhealthy" }
+    if unhealthy > 0 { return "degraded" }
+    return allHealthy ? "healthy" : "unknown"
+}
+
+func serverStatusToDot(status: string) string {
+    if status == "running" { return "healthy" }
+    if status == "initializing" || status == "starting" || status == "rebuilding" { return "provisioning" }
+    if status == "stopping" || status == "migrating" { return "degraded" }
+    if status == "off" || status == "deleting" { return "error" }
+    return "info"
+}
+
+func targetHealthToDot(health: string) string {
+    if health == "healthy" { return "healthy" }
+    if health == "degraded" { return "degraded" }
+    if health == "unhealthy" { return "error" }
+    return "info"
+}
+
+func resourceDot(resource: Json) string {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    if rtId == "server" {
+        st := fields.text("status")
+        return serverStatusToDot(st != "" ? st : "unknown")
+    }
+    if rtId == "load-balancer" {
+        h := fields.text("targetHealth")
+        return targetHealthToDot(h != "" ? h : "unknown")
+    }
+    return "info"
+}
+
+func applyTrafficFields(fields: Json, r: Json) Json {
+    var out = fields
+    if r.get("outgoing_traffic").kind() == "number" {
+        out = out.set("outgoingTrafficBytes", r.get("outgoing_traffic"))
+    }
+    if r.get("included_traffic").kind() == "number" {
+        out = out.set("includedTrafficBytes", r.get("included_traffic"))
+    }
+    return out
+}
+
+func mapServer(s: Json, accountId: string) Json {
+    pubNet := s.get("public_net")
+    ipv4Obj := pubNet.kind() == "object" ? pubNet.get("ipv4") : jsonValue(null)
+    ipv6Obj := pubNet.kind() == "object" ? pubNet.get("ipv6") : jsonValue(null)
+    publicIpv4 := ipv4Obj.kind() == "object" ? ipv4Obj.text("ip") : ""
+    publicIpv6 := ipv6Obj.kind() == "object" ? ipv6Obj.text("ip") : ""
+
+    privNets := s.rows("private_net")
+    privateIp := privNets.length > 0 ? privNets[0].text("ip") : ""
+    var netIds: string[] = []
+    for n in privNets {
+        if n.get("network").present() { netIds.push(n.text("network")) }
+    }
+    var fwIds: string[] = []
+    if pubNet.kind() == "object" {
+        for fw in pubNet.rows("firewalls") {
+            if fw.get("id").present() { fwIds.push(fw.text("id")) }
+        }
+    }
+
+    stObj := s.get("server_type")
+    locObj := s.get("location")
+    dcObj := s.get("datacenter")
+    dcLoc := dcObj.kind() == "object" ? dcObj.get("location") : jsonValue(null)
+    loc := locObj.kind() == "object" && locObj.text("name") != "" ? locObj.text("name") :
+        (dcLoc.kind() == "object" ? dcLoc.text("name") : "")
+    imgObj := s.get("image")
+    img := imgObj.kind() == "object" ? (imgObj.text("name") != "" ? imgObj.text("name") : imgObj.text("description")) : ""
+    pgObj := s.get("placement_group")
+    pgId := pgObj.kind() == "object" && pgObj.get("id").present() ? pgObj.text("id") : ""
+    prot := s.get("protection")
+    diskGb := s.get("primary_disk_size").kind() == "number" ? s.num("primary_disk_size") :
+        (stObj.kind() == "object" ? stObj.num("disk") : 0)
+
+    created := s.text("created") != "" ? s.text("created") : isoFromMillis(now())
+    id := s.text("id")
+    fields := applyTrafficFields(Json {
+        name: s.text("name"),
+        status: s.text("status"),
+        serverType: stObj.kind() == "object" ? stObj.text("name") : "",
+        location: loc,
+        image: img,
+        placementGroupId: pgId,
+        firewallIds: join(fwIds, ", "),
+        networkIds: join(netIds, ", "),
+        primaryDiskGb: diskGb,
+        backupWindow: s.text("backup_window"),
+        deleteProtection: prot.kind() == "object" ? prot.flag("delete") : false,
+        rescueEnabled: s.flag("rescue_enabled")
+    }, s)
+
+    return Json {
+        id: accountId + ":server:" + id,
+        pluginId: "hetzner",
+        resourceTypeId: "server",
+        accountId,
+        displayName: s.text("name"),
+        fields,
+        resolvedOutputs: Json {
+            ipv4: publicIpv4,
+            ipv6: publicIpv6,
+            ipv4Private: privateIp
+        },
+        secretStates: [],
+        externalId: id,
+        createdAt: created,
+        updatedAt: created
+    }
+}
+
+func mapNetwork(n: Json, accountId: string) Json {
+    var srvIds: string[] = []
+    for sid in n.rows("servers") { srvIds.push(sid.asText()) }
+    var lbIds: string[] = []
+    for lid in n.rows("load_balancers") { lbIds.push(lid.asText()) }
+    exposeVal := n.get("expose_routes_to_vswitch").present() ? n.flag("expose_routes_to_vswitch") : n.flag("exposes_routes_to_vswitch")
+    created := n.text("created") != "" ? n.text("created") : isoFromMillis(now())
+    id := n.text("id")
+    return Json {
+        id: accountId + ":network:" + id,
+        pluginId: "hetzner",
+        resourceTypeId: "network",
+        accountId,
+        displayName: n.text("name"),
+        fields: Json {
+            name: n.text("name"),
+            ipRange: n.text("ip_range"),
+            subnetCount: n.rows("subnets").length,
+            routeCount: n.rows("routes").length,
+            serverCount: n.rows("servers").length,
+            serverIds: join(srvIds, ", "),
+            loadBalancerIds: join(lbIds, ", "),
+            exposesRoutesToVswitch: exposeVal
+        },
+        resolvedOutputs: Json { networkId: id },
+        secretStates: [],
+        externalId: id,
+        createdAt: created,
+        updatedAt: created
+    }
+}
+
+func mapLoadBalancer(lb: Json, accountId: string) Json {
+    var targetSrvIds: string[] = []
+    for t in lb.rows("targets") {
+        sObj := t.get("server")
+        if sObj.kind() == "object" && sObj.get("id").present() {
+            sid := sObj.text("id")
+            if !includes(targetSrvIds, sid) { targetSrvIds.push(sid) }
+        }
+        for res in t.rows("targets") {
+            rsObj := res.get("server")
+            if rsObj.kind() == "object" && rsObj.get("id").present() {
+                sid := rsObj.text("id")
+                if !includes(targetSrvIds, sid) { targetSrvIds.push(sid) }
+            }
+        }
+    }
+    var netIds: string[] = []
+    for n in lb.rows("private_net") {
+        if n.get("network").present() { netIds.push(n.text("network")) }
+    }
+    lbt := lb.get("load_balancer_type")
+    loc := lb.get("location")
+    pubNet := lb.get("public_net")
+    ipv4Obj := pubNet.kind() == "object" ? pubNet.get("ipv4") : jsonValue(null)
+    ipv6Obj := pubNet.kind() == "object" ? pubNet.get("ipv6") : jsonValue(null)
+    ipv4 := ipv4Obj.kind() == "object" ? ipv4Obj.text("ip") : ""
+    ipv6 := ipv6Obj.kind() == "object" ? ipv6Obj.text("ip") : ""
+
+    var fields = Json {
+        name: lb.text("name"),
+        targetHealth: targetHealth(lb),
+        "type": lbt.kind() == "object" ? lbt.text("name") : "",
+        location: loc.kind() == "object" ? loc.text("name") : "",
+        ipv4,
+        ipv6,
+        targetCount: lb.rows("targets").length,
+        serviceCount: lb.rows("services").length,
+        targetServerIds: join(targetSrvIds, ", "),
+        networkIds: join(netIds, ", ")
+    }
+    if lbt.kind() == "object" && lbt.get("max_targets").present() {
+        fields = fields.set("maxTargets", lbt.get("max_targets"))
+    }
+    if lbt.kind() == "object" && lbt.get("max_services").present() {
+        fields = fields.set("maxServices", lbt.get("max_services"))
+    }
+    fields = applyTrafficFields(fields, lb)
+    created := lb.text("created") != "" ? lb.text("created") : isoFromMillis(now())
+    id := lb.text("id")
+    return Json {
+        id: accountId + ":load-balancer:" + id,
+        pluginId: "hetzner",
+        resourceTypeId: "load-balancer",
+        accountId,
+        displayName: lb.text("name"),
+        fields,
+        resolvedOutputs: Json { loadBalancerId: id, ipv4, ipv6 },
+        secretStates: [],
+        externalId: id,
+        createdAt: created,
+        updatedAt: created
+    }
+}
+
+func mapPrimaryIp(ip: Json, accountId: string) Json {
+    locObj := ip.get("location")
+    dcObj := ip.get("datacenter")
+    dcLoc := dcObj.kind() == "object" ? dcObj.get("location") : jsonValue(null)
+    loc := locObj.kind() == "object" && locObj.text("name") != "" ? locObj.text("name") :
+        (dcLoc.kind() == "object" ? dcLoc.text("name") : "")
+    name := ip.text("name")
+    addr := ip.text("ip")
+    created := ip.text("created") != "" ? ip.text("created") : isoFromMillis(now())
+    id := ip.text("id")
+    return Json {
+        id: accountId + ":primary-ip:" + id,
+        pluginId: "hetzner",
+        resourceTypeId: "primary-ip",
+        accountId,
+        displayName: name != "" ? name : addr,
+        fields: Json {
+            name,
+            ip: addr,
+            "type": ip.text("type"),
+            location: loc,
+            assigneeId: ip.get("assignee_id").present() ? ip.text("assignee_id") : "",
+            assigneeType: ip.text("assignee_type"),
+            blocked: ip.flag("blocked"),
+            autoDelete: ip.flag("auto_delete")
+        },
+        resolvedOutputs: Json { primaryIpId: id, ip: addr },
+        secretStates: [],
+        externalId: id,
+        createdAt: created,
+        updatedAt: created
+    }
+}
+
+func renameableCollection(typeId: string) string {
+    if typeId == "certificate" { return "certificates" }
+    if typeId == "floating-ip" { return "floating_ips" }
+    if typeId == "primary-ip" { return "primary_ips" }
+    if typeId == "firewall" { return "firewalls" }
+    if typeId == "network" { return "networks" }
+    if typeId == "load-balancer" { return "load_balancers" }
+    if typeId == "placement-group" { return "placement_groups" }
+    if typeId == "ssh-key" { return "ssh_keys" }
+    return ""
+}
+
+func isServerAction(actionId: string) bool {
+    return includes([
+        "poweron", "poweroff", "shutdown", "reboot", "reset",
+        "create_snapshot", "enable_backup", "disable_backup",
+        "enable_protection", "disable_protection"
+    ], actionId)
+}
+
+func locationRegions(cloudCfg: Json, http: HttpHostServices) Json {
+    res := hetznerGetAll(cloudCfg, http, "/locations", "locations", Json {})
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for loc in res.rows("items") {
+        lName := loc.text("name")
+        var item = Json { id: lName, label: loc.text("city") }
+        info := locationInfo(lName)
+        if info.kind() == "object" {
+            item = item.set("location", jsonValue(info.text("location")))
+            item = item.set("flag", jsonValue(info.text("flag")))
+        }
+        if loc.text("network_zone") != "" {
+            item = item.set("networkZone", jsonValue(loc.text("network_zone")))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, regions: out }
+}
+
+func toMetricSeries(timeSeries: Json, key: string, label: string, unit: string) Json {
+    if timeSeries.kind() != "object" { return jsonValue(null) }
+    entry := timeSeries.get(key)
+    if entry.kind() != "object" { return jsonValue(null) }
+    vals := entry.rows("values")
+    if vals.length == 0 { return jsonValue(null) }
+    var points: Json[] = []
+    for pair in vals {
+        items := pair.list()
+        if items.length < 2 { continue }
+        tSec := items[0].kind() == "number" ? items[0].asNum() : 0
+        vVal := items[1].kind() == "number" ? items[1].asNum() :
+            (parseNum(items[1].asText()).kind() == "number" ? parseNum(items[1].asText()).asNum() : 0)
+        points.push(Json { timestamp: round(tSec * 1000), value: vVal })
+    }
+    return Json { label, unit, points }
+}
+
+export func createHetznerClient(creds: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    token := creds.text("apiToken")
+    if token == "" {
+        return null
+    }
+    caCert := creds.text("caCert")
+    http := httpOf(services)
+    cloudCfg := cloudConfig(token, caCert)
+    sbCfg := storageBoxConfig(token, caCert)
+
+    var cardCached = false
+    var cardData = Json {}
+
+    loadRateCard := () => {
+        if cardCached {
+            return Json { ok: true, card: cardData }
+        }
+        res := fetchRateCard(cloudCfg, http)
+        if !res.flag("ok") { return res }
+        cardData = res.get("card")
+        cardCached = true
+        return res
+    }
+
+    listByType := (typeId: string, accountId: string) => {
+        if typeId == "server" {
+            res := hetznerGetAll(cloudCfg, http, "/servers", "servers", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapServer(s, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "volume" {
+            res := hetznerGetAll(cloudCfg, http, "/volumes", "volumes", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for v in res.rows("items") {
+                loc := v.get("location")
+                created := v.text("created") != "" ? v.text("created") : isoFromMillis(now())
+                id := v.text("id")
+                out.push(Json {
+                    id: accountId + ":volume:" + id,
+                    pluginId: "hetzner",
+                    resourceTypeId: "volume",
+                    accountId,
+                    displayName: v.text("name"),
+                    fields: Json {
+                        name: v.text("name"),
+                        sizeGb: v.num("size"),
+                        location: loc.kind() == "object" ? loc.text("name") : "",
+                        format: v.text("format"),
+                        serverId: volumeServerId(v),
+                        linuxDevice: v.text("linux_device")
+                    },
+                    resolvedOutputs: Json {},
+                    secretStates: [],
+                    externalId: id,
+                    createdAt: created,
+                    updatedAt: created
+                })
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "floating-ip" {
+            res := hetznerGetAll(cloudCfg, http, "/floating_ips", "floating_ips", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for fip in res.rows("items") {
+                hLoc := fip.get("home_location")
+                created := fip.text("created") != "" ? fip.text("created") : isoFromMillis(now())
+                id := fip.text("id")
+                fName := fip.text("name")
+                addr := fip.text("ip")
+                out.push(Json {
+                    id: accountId + ":floating-ip:" + id,
+                    pluginId: "hetzner",
+                    resourceTypeId: "floating-ip",
+                    accountId,
+                    displayName: fName != "" ? fName : addr,
+                    fields: Json {
+                        name: fName,
+                        description: fip.text("description"),
+                        ip: addr,
+                        "type": fip.text("type"),
+                        location: hLoc.kind() == "object" ? hLoc.text("name") : "",
+                        serverId: fip.get("server").present() ? fip.text("server") : "",
+                        blocked: fip.flag("blocked")
+                    },
+                    resolvedOutputs: Json { ip: addr },
+                    secretStates: [],
+                    externalId: id,
+                    createdAt: created,
+                    updatedAt: created
+                })
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "firewall" {
+            res := hetznerGetAll(cloudCfg, http, "/firewalls", "firewalls", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for fw in res.rows("items") {
+                appliedTo := fw.rows("applied_to")
+                var srvIds: string[] = []
+                var selectors: string[] = []
+                for entry in appliedTo {
+                    sObj := entry.get("server")
+                    if sObj.kind() == "object" && sObj.get("id").present() {
+                        sid := sObj.text("id")
+                        if !includes(srvIds, sid) { srvIds.push(sid) }
+                    }
+                    for r in entry.rows("applied_to_resources") {
+                        rsObj := r.get("server")
+                        if rsObj.kind() == "object" && rsObj.get("id").present() {
+                            sid := rsObj.text("id")
+                            if !includes(srvIds, sid) { srvIds.push(sid) }
+                        }
+                    }
+                    lsObj := entry.get("label_selector")
+                    if lsObj.kind() == "object" && lsObj.text("selector") != "" {
+                        selectors.push(lsObj.text("selector"))
+                    }
+                }
+                created := fw.text("created") != "" ? fw.text("created") : isoFromMillis(now())
+                id := fw.text("id")
+                out.push(Json {
+                    id: accountId + ":firewall:" + id,
+                    pluginId: "hetzner",
+                    resourceTypeId: "firewall",
+                    accountId,
+                    displayName: fw.text("name"),
+                    fields: Json {
+                        name: fw.text("name"),
+                        rulesCount: fw.rows("rules").length,
+                        appliedToCount: appliedTo.length,
+                        appliedToServerIds: join(srvIds, ", "),
+                        appliedToLabelSelectors: join(selectors, ", ")
+                    },
+                    resolvedOutputs: Json {},
+                    secretStates: [],
+                    externalId: id,
+                    createdAt: created,
+                    updatedAt: created
+                })
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "network" {
+            res := hetznerGetAll(cloudCfg, http, "/networks", "networks", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for n in res.rows("items") { out.push(mapNetwork(n, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "load-balancer" {
+            res := hetznerGetAll(cloudCfg, http, "/load_balancers", "load_balancers", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for lb in res.rows("items") { out.push(mapLoadBalancer(lb, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "primary-ip" {
+            res := hetznerGetAll(cloudCfg, http, "/primary_ips", "primary_ips", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for ip in res.rows("items") { out.push(mapPrimaryIp(ip, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "ssh-key" {
+            res := hetznerGetAll(cloudCfg, http, "/ssh_keys", "ssh_keys", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for k in res.rows("items") {
+                created := k.text("created") != "" ? k.text("created") : isoFromMillis(now())
+                id := k.text("id")
+                pubKey := k.text("public_key")
+                out.push(Json {
+                    id: accountId + ":ssh-key:" + id,
+                    pluginId: "hetzner",
+                    resourceTypeId: "ssh-key",
+                    accountId,
+                    displayName: k.text("name"),
+                    fields: Json {
+                        name: k.text("name"),
+                        fingerprint: k.text("fingerprint"),
+                        publicKey: pubKey
+                    },
+                    resolvedOutputs: Json { sshKeyId: id, publicKey: pubKey },
+                    secretStates: [],
+                    externalId: id,
+                    createdAt: created,
+                    updatedAt: created
+                })
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "image" {
+            res := hetznerGetAll(cloudCfg, http, "/images", "images", Json { sort: ["name"] })
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for img in res.rows("items") {
+                created := img.text("created") != "" ? img.text("created") : isoFromMillis(now())
+                id := img.text("id")
+                disp := img.text("description") != "" ? img.text("description") : (img.text("name") != "" ? img.text("name") : id)
+                out.push(Json {
+                    id: accountId + ":image:" + id,
+                    pluginId: "hetzner",
+                    resourceTypeId: "image",
+                    accountId,
+                    displayName: disp,
+                    fields: Json {
+                        name: img.text("name"),
+                        description: img.text("description"),
+                        "type": img.text("type"),
+                        status: img.text("status"),
+                        osFlavor: img.text("os_flavor"),
+                        osVersion: img.text("os_version"),
+                        imageSizeGb: img.num("image_size"),
+                        diskSizeGb: img.num("disk_size"),
+                        boundTo: img.get("bound_to").present() ? img.text("bound_to") : ""
+                    },
+                    resolvedOutputs: Json { imageId: id },
+                    secretStates: [],
+                    externalId: id,
+                    createdAt: created,
+                    updatedAt: created
+                })
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "placement-group" {
+            res := hetznerGetAll(cloudCfg, http, "/placement_groups", "placement_groups", Json {})
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for g in res.rows("items") {
+                created := g.text("created") != "" ? g.text("created") : isoFromMillis(now())
+                id := g.text("id")
+                out.push(Json {
+                    id: accountId + ":placement-group:" + id,
+                    pluginId: "hetzner",
+                    resourceTypeId: "placement-group",
+                    accountId,
+                    displayName: g.text("name"),
+                    fields: Json {
+                        name: g.text("name"),
+                        "type": g.text("type"),
+                        serverCount: g.rows("servers").length
+                    },
+                    resolvedOutputs: Json { placementGroupId: id },
+                    secretStates: [],
+                    externalId: id,
+                    createdAt: created,
+                    updatedAt: created
+                })
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "certificate" { return listCertificates(cloudCfg, http, accountId) }
+        if typeId == "dns-zone" { return listZones(cloudCfg, http, accountId) }
+        if typeId == "dns-record" { return listRrsets(cloudCfg, http, accountId) }
+        if typeId == "storage-box" { return listStorageBoxes(sbCfg, http, accountId) }
+        return Json { ok: false, error: "Hetzner plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getSingleResource := (typeId: string, resourceId: string, accountId: string) => {
+        if typeId == "server" {
+            extId := trailingId(resourceId)
+            if extId == "" { return Json { ok: false, error: "Cannot parse server ID" } }
+            res := hetznerGet(cloudCfg, http, "/servers/" + pathEncode(extId), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapServer(res.get("body").get("server"), accountId) }
+        }
+        allRes := listByType(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, error: "Hetzner plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listByType(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getSingleResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        extId := trailingId(resourceId)
+
+        if typeId == "server" {
+            if extId == "" { return ClientReply.Err("Cannot parse server ID", 0) }
+            res := hetznerGet(cloudCfg, http, "/servers/" + pathEncode(extId), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            s := res.get("body").get("server")
+            pubNet := s.get("public_net")
+            if outputKey == "ipv4" {
+                v4 := pubNet.kind() == "object" ? pubNet.get("ipv4") : jsonValue(null)
+                return ClientReply.Ok(jsonValue(v4.kind() == "object" ? v4.text("ip") : ""))
+            }
+            if outputKey == "ipv6" {
+                v6 := pubNet.kind() == "object" ? pubNet.get("ipv6") : jsonValue(null)
+                return ClientReply.Ok(jsonValue(v6.kind() == "object" ? v6.text("ip") : ""))
+            }
+            if outputKey == "ipv4Private" {
+                priv := s.rows("private_net")
+                return ClientReply.Ok(jsonValue(priv.length > 0 ? priv[0].text("ip") : ""))
+            }
+            return ClientReply.Err("Hetzner plugin: unknown output \"" + outputKey + "\" for server", 0)
+        }
+
+        if typeId == "floating-ip" {
+            if extId == "" { return ClientReply.Err("Cannot parse floating IP ID", 0) }
+            res := hetznerGet(cloudCfg, http, "/floating_ips/" + pathEncode(extId), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            if outputKey == "ip" { return ClientReply.Ok(jsonValue(res.get("body").get("floating_ip").text("ip"))) }
+            return ClientReply.Err("Hetzner plugin: unknown output \"" + outputKey + "\" for floating-ip", 0)
+        }
+
+        if typeId == "firewall" && outputKey == "id" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "network" && outputKey == "networkId" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "image" && outputKey == "imageId" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "placement-group" && outputKey == "placementGroupId" { return ClientReply.Ok(jsonValue(extId)) }
+        if typeId == "certificate" && outputKey == "certificateId" { return ClientReply.Ok(jsonValue(extId)) }
+
+        if includes(["load-balancer", "primary-ip", "ssh-key", "dns-zone", "storage-box"], typeId) {
+            gRes := getSingleResource(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            r := gRes.get("resource")
+            outputs := r.get("resolvedOutputs")
+            if typeId == "load-balancer" {
+                if outputKey == "loadBalancerId" { return ClientReply.Ok(jsonValue(r.text("externalId"))) }
+                if outputKey == "ipv4" || outputKey == "ipv6" { return ClientReply.Ok(jsonValue(outputs.text(outputKey))) }
+            } else if typeId == "primary-ip" {
+                if outputKey == "primaryIpId" { return ClientReply.Ok(jsonValue(r.text("externalId"))) }
+                if outputKey == "ip" { return ClientReply.Ok(jsonValue(outputs.text("ip"))) }
+            } else if typeId == "ssh-key" {
+                if outputKey == "sshKeyId" { return ClientReply.Ok(jsonValue(r.text("externalId"))) }
+                if outputKey == "publicKey" { return ClientReply.Ok(jsonValue(outputs.text("publicKey"))) }
+            } else if outputs.kind() == "object" && outputs.get(outputKey).exists() {
+                return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+            }
+        }
+
+        return ClientReply.Err("Hetzner plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+
+        if typeId == "certificate" { return ClientReply.Ok(certificateCreateConfig()) }
+        if typeId == "dns-zone" { return ClientReply.Ok(zoneCreateConfig()) }
+        if typeId == "dns-record" {
+            res := recordCreateConfig(cloudCfg, http, parentId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("config"))
+        }
+        if typeId == "storage-box" {
+            res := storageBoxCreateConfig(sbCfg, http)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("config"))
+        }
+        if typeId == "network" {
+            rRes := locationRegions(cloudCfg, http)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            var zones: string[] = []
+            for r in rRes.rows("regions") {
+                z := r.text("networkZone")
+                if z != "" && !includes(zones, z) { zones.push(z) }
+            }
+            var zOpts: Json[] = []
+            for z in zones { zOpts.push(Json { id: z, label: z }) }
+            var zField = Json {
+                key: "networkZone",
+                label: "Network Zone",
+                kind: "select",
+                required: false,
+                options: zOpts,
+                description: "Servers in locations of this zone can join the subnet"
+            }
+            if zones.length > 0 { zField = zField.set("defaultValue", jsonValue(zones[0])) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "ipRange",
+                        label: "IP Range",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "10.0.0.0/16",
+                        description: "Private RFC 1918 range for the whole network, /24 or larger"
+                    },
+                    Json {
+                        key: "subnetRange",
+                        label: "First Subnet",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "10.0.0.0/24",
+                        description: "Cloud subnet inside the IP range. Leave empty to add subnets later"
+                    },
+                    zField
+                ]
+            })
+        }
+        if typeId == "primary-ip" {
+            rRes := locationRegions(cloudCfg, http)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            regions := rRes.rows("regions")
+            var locField = Json { key: "location", label: "Location", kind: "region-picker", required: true, regions }
+            if regions.length > 0 { locField = locField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "ipv4",
+                        options: [
+                            Json { id: "ipv4", label: "IPv4" },
+                            Json { id: "ipv6", label: "IPv6 (/64)" }
+                        ]
+                    },
+                    locField,
+                    Json {
+                        key: "autoDelete",
+                        label: "Auto Delete",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "Keep when the server is deleted" },
+                            Json { id: "true", label: "Delete with the server" }
+                        ]
+                    }
+                ]
+            })
+        }
+        if typeId == "load-balancer" {
+            rRes := locationRegions(cloudCfg, http)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            tRes := hetznerGetAll(cloudCfg, http, "/load_balancer_types", "load_balancer_types", Json {})
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            regions := rRes.rows("regions")
+            var opts: Json[] = []
+            for t in tRes.rows("items") {
+                if isDeprecated(t) { continue }
+                var parts: string[] = [toUpper(t.text("name"))]
+                if t.num("max_targets") > 0 { parts.push("" + t.num("max_targets") + " targets") }
+                if t.num("max_connections") > 0 { parts.push(formatIntCommas(t.num("max_connections")) + " connections") }
+                prices := t.rows("prices")
+                if prices.length > 0 {
+                    pm := prices[0].get("price_monthly")
+                    gNum := pm.kind() == "object" ? parseNum(pm.text("gross")) : jsonValue(null)
+                    if gNum.kind() == "number" { parts.push(fixed(gNum.asNum(), 2) + "/mo gross") }
+                }
+                opts.push(Json { id: t.text("name"), label: join(parts, " · ") })
+            }
+            var locField = Json { key: "location", label: "Location", kind: "region-picker", required: true, regions }
+            if regions.length > 0 { locField = locField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+            var typeField = Json { key: "type", label: "Type", kind: "select", required: true, options: opts }
+            if opts.length > 0 { typeField = typeField.set("defaultValue", jsonValue(opts[0].text("id"))) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    locField,
+                    typeField,
+                    Json {
+                        key: "algorithm",
+                        label: "Algorithm",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "round_robin",
+                        options: [
+                            Json { id: "round_robin", label: "Round robin" },
+                            Json { id: "least_connections", label: "Least connections" }
+                        ]
+                    }
+                ]
+            })
+        }
+        if typeId == "server" {
+            rRes := locationRegions(cloudCfg, http)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            stRes := hetznerGetAll(cloudCfg, http, "/server_types", "server_types", Json {})
+            if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+            imgRes := hetznerGetAll(cloudCfg, http, "/images", "images", Json { "type": ["system"], status: ["available"] })
+            if !imgRes.flag("ok") { return ClientReply.Err(imgRes.text("error"), imgRes.num("status")) }
+
+            regions := rRes.rows("regions")
+            var catOrder: string[] = []
+            sizesByCat := dict<Json[]>()
+            for st in stRes.rows("items") {
+                if !isServerTypeOrderable(st) { continue }
+                cat := categorizeServerType(st)
+                if !sizesByCat.has(cat) {
+                    catOrder.push(cat)
+                    var emptySizes: Json[] = []
+                    sizesByCat.put(cat, emptySizes)
+                }
+                prices := st.rows("prices")
+                var opt = Json {
+                    id: st.text("name"),
+                    label: st.text("name"),
+                    vcpus: st.num("cores"),
+                    memoryMb: st.num("memory") * 1024,
+                    diskGb: st.num("disk"),
+                    category: cat
+                }
+                if prices.length > 0 {
+                    pm := prices[0].get("price_monthly")
+                    gNum := pm.kind() == "object" ? parseNum(pm.text("gross")) : jsonValue(null)
+                    if gNum.kind() == "number" { opt = opt.set("priceMonthly", gNum) }
+                }
+                var emptyGet: Json[] = []
+                var cur = sizesByCat.getOr(cat, emptyGet)
+                cur.push(opt)
+                sizesByCat.put(cat, cur)
+            }
+            var sizes: Json[] = []
+            for cat in catOrder {
+                var emptyGet2: Json[] = []
+                for s in sizesByCat.getOr(cat, emptyGet2) { sizes.push(s) }
+            }
+
+            var imgCatOrder: string[] = []
+            imgsByCat := dict<Json[]>()
+            seenImg := dict<bool>()
+            for img in imgRes.rows("items") {
+                if img.text("status") != "available" || isDeprecated(img) { continue }
+                imgId := img.text("name") != "" ? img.text("name") : img.text("id")
+                if seenImg.has(imgId) { continue }
+                seenImg.put(imgId, true)
+                cat := img.text("os_flavor") != "" ? img.text("os_flavor") :
+                    (img.text("os_version") != "" ? img.text("os_version") : "Other")
+                if !imgsByCat.has(cat) {
+                    imgCatOrder.push(cat)
+                    var emptyImgs: Json[] = []
+                    imgsByCat.put(cat, emptyImgs)
+                }
+                label := img.text("description") != "" ? img.text("description") : imgId
+                var emptyImgGet: Json[] = []
+                var cur = imgsByCat.getOr(cat, emptyImgGet)
+                cur.push(Json { id: imgId, label, category: cat })
+                imgsByCat.put(cat, cur)
+            }
+            var images: Json[] = []
+            for cat in imgCatOrder {
+                var emptyImgGet2: Json[] = []
+                for i in imgsByCat.getOr(cat, emptyImgGet2) { images.push(i) }
+            }
+            var defImg = images.length > 0 ? images[0].text("id") : ""
+            for i in images {
+                if i.text("category") == "ubuntu" {
+                    defImg = i.text("id")
+                    break
+                }
+            }
+
+            var locField = Json { key: "location", label: "Location", kind: "region-picker", required: true, regions }
+            if regions.length > 0 { locField = locField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+            var sizeField = Json { key: "serverType", label: "Server Type", kind: "size-picker", required: true, sizes }
+            if sizes.length > 0 { sizeField = sizeField.set("defaultValue", jsonValue(sizes[0].text("id"))) }
+            var imgField = Json { key: "image", label: "Image", kind: "image-picker", required: true, images }
+            if defImg != "" { imgField = imgField.set("defaultValue", jsonValue(defImg)) }
+
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    locField,
+                    sizeField,
+                    imgField,
+                    Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false },
+                    Json {
+                        key: "firewall",
+                        label: "Firewall",
+                        kind: "resource-picker",
+                        required: false,
+                        description: "Apply an existing firewall to the server",
+                        associationSources: [Json { pluginId: "hetzner", resourceTypeId: "firewall", outputKey: "id" }]
+                    },
+                    Json {
+                        key: "addExtraDisk",
+                        label: "Extra Volume",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "None" },
+                            Json { id: "true", label: "Create and attach a volume" }
+                        ]
+                    },
+                    Json {
+                        key: "extraDiskSizeGb",
+                        label: "Volume Size",
+                        kind: "disk-slider",
+                        required: false,
+                        minGb: 10,
+                        maxGb: 10240,
+                        defaultGb: 40,
+                        stepGb: 10,
+                        showWhen: Json { fieldKey: "addExtraDisk", fieldValue: "true" }
+                    },
+                    Json {
+                        key: "extraDiskFormat",
+                        label: "Filesystem",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "ext4",
+                        options: [Json { id: "ext4", label: "ext4" }, Json { id: "xfs", label: "xfs" }],
+                        showWhen: Json { fieldKey: "addExtraDisk", fieldValue: "true" }
+                    }
+                ]
+            })
+        }
+        if typeId == "volume" {
+            rRes := locationRegions(cloudCfg, http)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            regions := rRes.rows("regions")
+            var locField = Json { key: "location", label: "Location", kind: "region-picker", required: true, regions }
+            if regions.length > 0 { locField = locField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "sizeGb", label: "Size (GB)", kind: "number", required: true, minValue: 10, maxValue: 10240, defaultValue: "10" },
+                    locField,
+                    Json {
+                        key: "format",
+                        label: "Filesystem",
+                        kind: "select",
+                        required: false,
+                        options: [Json { id: "ext4", label: "ext4" }, Json { id: "xfs", label: "xfs" }],
+                        defaultValue: "ext4"
+                    }
+                ]
+            })
+        }
+        if typeId == "floating-ip" {
+            rRes := locationRegions(cloudCfg, http)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            regions := rRes.rows("regions")
+            var locField = Json { key: "homeLocation", label: "Location", kind: "region-picker", required: true, regions }
+            if regions.length > 0 { locField = locField.set("defaultValue", jsonValue(regions[0].text("id"))) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: false },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        options: [Json { id: "ipv4", label: "IPv4" }, Json { id: "ipv6", label: "IPv6" }],
+                        defaultValue: "ipv4"
+                    },
+                    locField
+                ]
+            })
+        }
+        if typeId == "firewall" {
+            return ClientReply.Ok(Json { fields: [Json { key: "name", label: "Name", kind: "text", required: true }] })
+        }
+        if typeId == "placement-group" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "spread",
+                        options: [Json { id: "spread", label: "Spread" }]
+                    }
+                ]
+            })
+        }
+        return ClientReply.Err("No create config for type \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentId := parentResourceId.present() ? parentResourceId.asText() : ""
+
+        if typeId == "certificate" {
+            res := createCertificate(cloudCfg, http, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+        if typeId == "dns-zone" {
+            res := createZone(cloudCfg, http, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+        if typeId == "dns-record" {
+            res := createRrset(cloudCfg, http, accountId, fields, parentId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+        if typeId == "storage-box" {
+            res := createStorageBox(sbCfg, http, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+        if typeId == "network" {
+            subRange := trim(fields.text("subnetRange"))
+            var body = Json { name: fields.text("name"), ip_range: fields.text("ipRange") }
+            if subRange != "" && fields.text("networkZone") != "" {
+                body = body.set("subnets", jsonValue([
+                    Json { "type": "cloud", ip_range: subRange, network_zone: fields.text("networkZone") }
+                ]))
+            }
+            res := hetznerPost(cloudCfg, http, "/networks", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapNetwork(res.get("body").get("network"), accountId))
+        }
+        if typeId == "primary-ip" {
+            ipType := fields.text("type") != "" ? fields.text("type") : "ipv4"
+            res := hetznerPost(cloudCfg, http, "/primary_ips", Json {}, Json {
+                name: fields.text("name"),
+                "type": ipType,
+                location: fields.text("location"),
+                auto_delete: fields.text("autoDelete") == "true"
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapPrimaryIp(res.get("body").get("primary_ip"), accountId))
+        }
+        if typeId == "load-balancer" {
+            algo := fields.text("algorithm") != "" ? fields.text("algorithm") : "round_robin"
+            res := hetznerPost(cloudCfg, http, "/load_balancers", Json {}, Json {
+                name: fields.text("name"),
+                load_balancer_type: fields.text("type"),
+                location: fields.text("location"),
+                algorithm: Json { "type": algo }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapLoadBalancer(res.get("body").get("load_balancer"), accountId))
+        }
+        if typeId == "server" {
+            var sshKeyIds: number[] = []
+            sshPub := trim(fields.text("sshPublicKey"))
+            if sshPub != "" {
+                parts := split(sshPub, " ")
+                comment := parts.length > 2 && parts[2] != "" ? parts[2] : "infrawrench"
+                kRes := hetznerPost(cloudCfg, http, "/ssh_keys", Json {}, Json { name: comment, public_key: sshPub })
+                if kRes.flag("ok") {
+                    kid := kRes.get("body").get("ssh_key").num("id")
+                    if kid > 0 { sshKeyIds.push(kid) }
+                } else if kRes.num("status") == 409 || contains(kRes.text("error"), "uniqueness_error") {
+                    exRes := hetznerGetAll(cloudCfg, http, "/ssh_keys", "ssh_keys", Json {})
+                    if exRes.flag("ok") {
+                        for k in exRes.rows("items") {
+                            if trim(k.text("public_key")) == sshPub {
+                                sshKeyIds.push(k.num("id"))
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            var body = Json {
+                name: fields.text("name"),
+                server_type: fields.text("serverType"),
+                image: fields.text("image"),
+                location: fields.text("location")
+            }
+            if sshKeyIds.length > 0 { body = body.set("ssh_keys", jsonValue(sshKeyIds)) }
+            fwId := parseIntOr(fields.text("firewall"), 0)
+            if fwId > 0 { body = body.set("firewalls", jsonValue([Json { firewall: fwId }])) }
+            res := hetznerPost(cloudCfg, http, "/servers", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            srv := res.get("body").get("server")
+            if fields.text("addExtraDisk") == "true" {
+                volRes := hetznerPost(cloudCfg, http, "/volumes", Json {}, Json {
+                    name: fields.text("name") + "-data",
+                    size: parseIntOr(fields.text("extraDiskSizeGb"), 40),
+                    assignee: Json { "type": "server", id: srv.num("id") },
+                    automount: true,
+                    format: fields.text("extraDiskFormat") != "" ? fields.text("extraDiskFormat") : "ext4"
+                })
+                if !volRes.flag("ok") { return ClientReply.Err(volRes.text("error"), volRes.num("status")) }
+            }
+            return ClientReply.Ok(mapServer(srv, accountId))
+        }
+        if typeId == "volume" {
+            var body = Json {
+                name: fields.text("name"),
+                size: parseIntOr(fields.text("sizeGb"), 10),
+                location: fields.text("location"),
+                automount: false
+            }
+            if fields.text("format") != "" { body = body.set("format", jsonValue(fields.text("format"))) }
+            res := hetznerPost(cloudCfg, http, "/volumes", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            v := res.get("body").get("volume")
+            loc := v.get("location")
+            created := v.text("created") != "" ? v.text("created") : isoFromMillis(now())
+            id := v.text("id")
+            return ClientReply.Ok(Json {
+                id: accountId + ":volume:" + id,
+                pluginId: "hetzner",
+                resourceTypeId: "volume",
+                accountId,
+                displayName: v.text("name"),
+                fields: Json {
+                    name: v.text("name"),
+                    sizeGb: v.num("size"),
+                    location: loc.kind() == "object" ? loc.text("name") : "",
+                    format: v.text("format"),
+                    serverId: "",
+                    linuxDevice: v.text("linux_device")
+                },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: id,
+                createdAt: created,
+                updatedAt: created
+            })
+        }
+        if typeId == "floating-ip" {
+            var body = Json {
+                "type": fields.text("type") != "" ? fields.text("type") : "ipv4",
+                home_location: fields.text("homeLocation")
+            }
+            if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+            res := hetznerPost(cloudCfg, http, "/floating_ips", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            fip := res.get("body").get("floating_ip")
+            hLoc := fip.get("home_location")
+            created := fip.text("created") != "" ? fip.text("created") : isoFromMillis(now())
+            id := fip.text("id")
+            fName := fip.text("name")
+            addr := fip.text("ip")
+            return ClientReply.Ok(Json {
+                id: accountId + ":floating-ip:" + id,
+                pluginId: "hetzner",
+                resourceTypeId: "floating-ip",
+                accountId,
+                displayName: fName != "" ? fName : addr,
+                fields: Json {
+                    name: fName,
+                    ip: addr,
+                    "type": fip.text("type"),
+                    location: hLoc.kind() == "object" ? hLoc.text("name") : "",
+                    serverId: "",
+                    blocked: false
+                },
+                resolvedOutputs: Json { ip: addr },
+                secretStates: [],
+                externalId: id,
+                createdAt: created,
+                updatedAt: created
+            })
+        }
+        if typeId == "firewall" {
+            res := hetznerPost(cloudCfg, http, "/firewalls", Json {}, Json { name: fields.text("name"), rules: [] })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            fw := res.get("body").get("firewall")
+            created := fw.text("created") != "" ? fw.text("created") : isoFromMillis(now())
+            id := fw.text("id")
+            return ClientReply.Ok(Json {
+                id: accountId + ":firewall:" + id,
+                pluginId: "hetzner",
+                resourceTypeId: "firewall",
+                accountId,
+                displayName: fw.text("name"),
+                fields: Json { name: fw.text("name"), rulesCount: 0, appliedToCount: 0 },
+                resolvedOutputs: Json {},
+                secretStates: [],
+                externalId: id,
+                createdAt: created,
+                updatedAt: created
+            })
+        }
+        if typeId == "placement-group" {
+            pgType := fields.text("type") != "" ? fields.text("type") : "spread"
+            res := hetznerPost(cloudCfg, http, "/placement_groups", Json {}, Json { name: fields.text("name"), "type": pgType })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            g := res.get("body").get("placement_group")
+            created := g.text("created") != "" ? g.text("created") : isoFromMillis(now())
+            id := g.text("id")
+            return ClientReply.Ok(Json {
+                id: accountId + ":placement-group:" + id,
+                pluginId: "hetzner",
+                resourceTypeId: "placement-group",
+                accountId,
+                displayName: g.text("name"),
+                fields: Json { name: g.text("name"), "type": g.text("type"), serverCount: g.rows("servers").length },
+                resolvedOutputs: Json { placementGroupId: id },
+                secretStates: [],
+                externalId: id,
+                createdAt: created,
+                updatedAt: created
+            })
+        }
+        return ClientReply.Err("Hetzner plugin: createResource not supported for type \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        if typeId == "dns-zone" {
+            res := deleteZone(cloudCfg, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "dns-record" {
+            res := deleteRrset(cloudCfg, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "storage-box" {
+            res := deleteStorageBox(sbCfg, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        extId := trailingId(resourceId)
+        if extId == "" { return ClientReply.Err("Cannot parse resource ID", 0) }
+        id := pathEncode(extId)
+        var path = ""
+        if typeId == "server" { path = "/servers/" + id }
+        else if typeId == "volume" { path = "/volumes/" + id }
+        else if typeId == "floating-ip" { path = "/floating_ips/" + id }
+        else if typeId == "firewall" { path = "/firewalls/" + id }
+        else if typeId == "placement-group" { path = "/placement_groups/" + id }
+        else if typeId == "network" { path = "/networks/" + id }
+        else if typeId == "load-balancer" { path = "/load_balancers/" + id }
+        else if typeId == "primary-ip" { path = "/primary_ips/" + id }
+        else if typeId == "ssh-key" { path = "/ssh_keys/" + id }
+        else if typeId == "image" { path = "/images/" + id }
+        else if typeId == "certificate" { path = "/certificates/" + id }
+        else { return ClientReply.Err("Hetzner plugin: deleteResource not supported for type \"" + typeId + "\"", 0) }
+
+        res := hetznerDelete(cloudCfg, http, path, Json {})
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        if typeId == "dns-zone" {
+            res := updateZone(cloudCfg, http, resourceId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+        if typeId == "dns-record" {
+            res := updateRrset(cloudCfg, http, resourceId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+        if typeId == "storage-box" {
+            res := updateStorageBox(sbCfg, http, resourceId, accountId, fields)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        }
+        if typeId == "volume" {
+            extId := trailingId(resourceId)
+            if extId == "" { return ClientReply.Err("Cannot parse volume ID", 0) }
+            id := pathEncode(extId)
+            curRes := getSingleResource("volume", resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            current := curRes.get("resource")
+            var failures: string[] = []
+            vName := fields.text("name")
+            if vName != "" {
+                rRes := hetznerPut(cloudCfg, http, "/volumes/" + id, Json {}, Json { name: vName })
+                if !rRes.flag("ok") { failures.push("rename failed: " + rRes.text("error")) }
+            }
+            var newSize = jsonValue(null)
+            if fields.get("sizeGb").exists() && fields.text("sizeGb") != "" {
+                parsedSz := parseNum(fields.text("sizeGb"))
+                curSize := current.get("fields").num("sizeGb")
+                if parsedSz.kind() != "number" || !finite(parsedSz.asNum()) || parsedSz.asNum() < curSize {
+                    failures.push("resize failed: Hetzner volumes can only grow (current size " + curSize + " GB)")
+                } else {
+                    newSize = parsedSz
+                    if parsedSz.asNum() > curSize {
+                        zRes := hetznerPost(cloudCfg, http, "/volumes/" + id + "/actions/resize", Json {}, Json { size: parsedSz.asNum() })
+                        if !zRes.flag("ok") { failures.push("resize failed: " + zRes.text("error")) }
+                    }
+                }
+            }
+            if failures.length > 0 { return ClientReply.Err("Hetzner volume update: " + join(failures, "; "), 0) }
+            var outFields = current.get("fields")
+            var out = current
+            if vName != "" {
+                out = out.set("displayName", jsonValue(vName))
+                outFields = outFields.set("name", jsonValue(vName))
+            }
+            if newSize.kind() == "number" {
+                outFields = outFields.set("sizeGb", newSize)
+            }
+            return ClientReply.Ok(out.set("fields", outFields).set("updatedAt", jsonValue(isoFromMillis(now()))))
+        }
+
+        collection := renameableCollection(typeId)
+        if collection != "" {
+            extId := trailingId(resourceId)
+            if extId == "" { return ClientReply.Err("Cannot parse " + typeId + " ID", 0) }
+            var body = Json {}
+            if fields.text("name") != "" { body = body.set("name", jsonValue(fields.text("name"))) }
+            if typeId == "floating-ip" && fields.get("description").exists() {
+                body = body.set("description", jsonValue(fields.text("description")))
+            }
+            if typeId == "primary-ip" && fields.get("autoDelete").exists() {
+                body = body.set("auto_delete", jsonValue(fields.text("autoDelete") == "true"))
+            }
+            if body.keys().length > 0 {
+                uRes := hetznerPut(cloudCfg, http, "/" + collection + "/" + pathEncode(extId), Json {}, body)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            }
+            gRes := getSingleResource(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+
+        if typeId != "server" {
+            return ClientReply.Err("Hetzner plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+        }
+        extId := trailingId(resourceId)
+        if extId == "" { return ClientReply.Err("Cannot parse server ID", 0) }
+        id := pathEncode(extId)
+        var failures: string[] = []
+        sName := fields.text("name")
+        if sName != "" {
+            rRes := hetznerPut(cloudCfg, http, "/servers/" + id, Json {}, Json { name: sName })
+            if !rRes.flag("ok") { failures.push("rename failed: " + rRes.text("error")) }
+        }
+        sType := fields.text("serverType")
+        if sType != "" {
+            cRes := hetznerPost(cloudCfg, http, "/servers/" + id + "/actions/change_type", Json {}, Json {
+                server_type: sType,
+                upgrade_disk: false
+            })
+            if !cRes.flag("ok") { failures.push("change type failed: " + cRes.text("error")) }
+        }
+        if failures.length > 0 { return ClientReply.Err("Hetzner server update: " + join(failures, "; "), 0) }
+        gRes := getSingleResource(typeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        var refreshed = gRes.get("resource")
+        var outFields = refreshed.get("fields")
+        if sName != "" {
+            outFields = outFields.set("name", jsonValue(sName))
+            refreshed = refreshed.set("displayName", jsonValue(sName))
+        }
+        if sType != "" {
+            outFields = outFields.set("serverType", jsonValue(sType))
+        }
+        return ClientReply.Ok(refreshed.set("fields", outFields).set("updatedAt", jsonValue(isoFromMillis(now()))))
+    }
+
+    getCreateSizePricingFn := (typeId: string, request: Json) => {
+        if typeId != "server" { return ClientReply.Ok(Json {}) }
+        stRes := hetznerGetAll(cloudCfg, http, "/server_types", "server_types", Json {})
+        if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+        var wanted: string[] = []
+        for s in request.rows("sizes") { wanted.push(s.text("id")) }
+        regionId := request.text("regionId")
+        var out = Json {}
+        for st in stRes.rows("items") {
+            sName := st.text("name")
+            if !includes(wanted, sName) { continue }
+            prices := st.rows("prices")
+            var chosen = prices.length > 0 ? prices[0] : Json {}
+            if regionId != "" {
+                for p in prices {
+                    if p.text("location") == regionId {
+                        chosen = p
+                        break
+                    }
+                }
+            }
+            pm := chosen.get("price_monthly")
+            gNum := pm.kind() == "object" ? parseNum(pm.text("gross")) : jsonValue(null)
+            if gNum.kind() == "number" { out = out.set(sName, gNum) }
+        }
+        return ClientReply.Ok(out)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+
+        if typeId == "server" && isServerAction(actionId) {
+            extId := trailingId(resourceId)
+            if extId == "" { return ClientReply.Err("Cannot parse server ID", 0) }
+            id := pathEncode(extId)
+            var res = Json {}
+            if actionId == "create_snapshot" {
+                stamp := replace(substring(isoFromMillis(now()), 0, 19), ":", "-")
+                res = hetznerPost(cloudCfg, http, "/servers/" + id + "/actions/create_image", Json {}, Json {
+                    "type": "snapshot",
+                    description: "infrawrench-" + stamp
+                })
+            } else if actionId == "enable_protection" || actionId == "disable_protection" {
+                on := actionId == "enable_protection"
+                res = hetznerPost(cloudCfg, http, "/servers/" + id + "/actions/change_protection", Json {}, Json {
+                    delete: on,
+                    rebuild: on
+                })
+            } else {
+                res = hetznerPost(cloudCfg, http, "/servers/" + id + "/actions/" + actionId, Json {}, jsonValue(null))
+            }
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "certificate" && actionId == "retry" {
+            res := retryCertificate(cloudCfg, http, resourceId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "storage-box" && isStorageBoxAction(actionId) {
+            res := invokeStorageBoxAction(sbCfg, http, resourceId, actionId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Hetzner plugin: invokeAction \"" + actionId + "\" not supported for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := getSingleResource(rtId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("resource")
+        f := r.get("fields")
+        outputs := r.get("resolvedOutputs")
+
+        if rtId == "server" {
+            st := f.text("status") != "" ? f.text("status") : "unknown"
+            variant := st == "running" ? "status-healthy" : (st == "off" ? "status-error" : "status-degraded")
+            var out: Json[] = [
+                Json { label: "Status", value: st, variant },
+                Json { label: "Type", value: f.text("serverType") },
+                Json { label: "Location", value: f.text("location") }
+            ]
+            if outputs.text("ipv4") != "" { out.push(Json { label: "IPv4", value: outputs.text("ipv4") }) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if rtId == "volume" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Size", value: f.text("sizeGb") + " GB" },
+                Json { label: "Location", value: f.text("location") }
+            ]))
+        }
+        if rtId == "floating-ip" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "IP", value: f.text("ip") },
+                Json { label: "Type", value: f.text("type") },
+                Json { label: "Location", value: f.text("location") }
+            ]))
+        }
+        if rtId == "firewall" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Rules", value: "" + f.num("rulesCount") },
+                Json { label: "Applied To", value: "" + f.num("appliedToCount") }
+            ]))
+        }
+        if rtId == "network" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "IP Range", value: f.text("ipRange") },
+                Json { label: "Subnets", value: "" + f.num("subnetCount") },
+                Json { label: "Servers", value: "" + f.num("serverCount") }
+            ]))
+        }
+        if rtId == "load-balancer" {
+            h := f.text("targetHealth") != "" ? f.text("targetHealth") : "unknown"
+            variant := h == "healthy" ? "status-healthy" : (h == "unhealthy" ? "status-error" : "status-degraded")
+            var out: Json[] = [
+                Json { label: "Target Health", value: h, variant },
+                Json { label: "Type", value: f.text("type") },
+                Json { label: "Targets", value: "" + f.num("targetCount") }
+            ]
+            if outputs.text("ipv4") != "" { out.push(Json { label: "IPv4", value: outputs.text("ipv4") }) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if rtId == "primary-ip" {
+            assigned := f.text("assigneeId") != "" ? f.text("assigneeId") : "No"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "IP", value: f.text("ip") },
+                Json { label: "Type", value: f.text("type") },
+                Json { label: "Assigned", value: assigned }
+            ]))
+        }
+        if rtId == "placement-group" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Type", value: f.text("type") },
+                Json { label: "Servers", value: "" + f.num("serverCount") }
+            ]))
+        }
+        if rtId == "certificate" {
+            var out: Json[] = [Json { label: "Type", value: f.text("type") }]
+            iss := f.text("issuanceStatus")
+            if iss != "" {
+                variant := iss == "completed" ? "status-healthy" : (iss == "failed" ? "status-error" : "status-degraded")
+                out.push(Json { label: "Issuance", value: iss, variant })
+            }
+            validUntil := f.text("notValidAfter") != "" ? f.text("notValidAfter") : "Pending"
+            out.push(Json { label: "Valid Until", value: validUntil })
+            out.push(Json { label: "Domains", value: f.text("domainNames") })
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if rtId == "dns-zone" {
+            del := f.text("delegationStatus")
+            variant := del == "valid" ? "status-healthy" :
+                (del == "invalid" || del == "lame" ? "status-error" : "status-degraded")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Records", value: "" + f.num("recordCount") },
+                Json { label: "Default TTL", value: f.text("ttl") + "s" },
+                Json { label: "Delegation", value: del != "" ? del : "unknown", variant },
+                Json { label: "Nameservers", value: f.text("nameservers") }
+            ]))
+        }
+        if rtId == "storage-box" {
+            sz := f.num("sizeGb")
+            used := f.num("usedGb")
+            usedStr := sz > 0 ? "" + used + " / " + sz + " GB (" + round((used / sz) * 100) + "%)" : "" + used + " GB"
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: f.text("status") },
+                Json { label: "Type", value: f.text("storageBoxType") },
+                Json { label: "Used", value: usedStr },
+                Json { label: "Snapshots", value: "" + f.num("snapshotsGb") + " GB" },
+                Json { label: "Server", value: f.text("server") }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        rtId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        if rtId != "server" && rtId != "load-balancer" { return ClientReply.Ok(jsonValue([])) }
+        extId := trailingId(resourceId)
+        if extId == "" { return ClientReply.Ok(jsonValue([])) }
+        id := pathEncode(extId)
+        nowMs := now()
+        startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : nowMs - 3600000
+        endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : nowMs
+        startIso := isoFromMillis(startMs)
+        endIso := isoFromMillis(endMs)
+
+        if rtId == "server" {
+            mRes := hetznerGet(cloudCfg, http, "/servers/" + id + "/metrics", Json {
+                "type": ["cpu", "disk", "network"],
+                start: startIso,
+                end: endIso
+            })
+            if !mRes.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            var cores = 0
+            sRes := hetznerGet(cloudCfg, http, "/servers/" + id, Json {})
+            if sRes.flag("ok") {
+                stObj := sRes.get("body").get("server").get("server_type")
+                if stObj.kind() == "object" { cores = stObj.num("cores") }
+            }
+            timeSeries := mRes.get("body").get("metrics").get("time_series")
+            var results: Json[] = []
+            var cpu = toMetricSeries(timeSeries, "cpu", "CPU Utilization", "%")
+            if cpu.present() {
+                if cores > 1 {
+                    var normPts: Json[] = []
+                    for pt in cpu.rows("points") {
+                        normPts.push(Json { timestamp: pt.num("timestamp"), value: pt.num("value") / cores })
+                    }
+                    cpu = cpu.set("points", jsonValue(normPts))
+                }
+                results.push(cpu)
+            }
+            specs := [
+                Json { key: "disk.0.iops.read", label: "Disk IOPS (read)", unit: "iops" },
+                Json { key: "disk.0.iops.write", label: "Disk IOPS (write)", unit: "iops" },
+                Json { key: "disk.0.bandwidth.read", label: "Disk Read", unit: "bytes/s" },
+                Json { key: "disk.0.bandwidth.write", label: "Disk Write", unit: "bytes/s" },
+                Json { key: "network.0.bandwidth.in", label: "Network In", unit: "bytes/s" },
+                Json { key: "network.0.bandwidth.out", label: "Network Out", unit: "bytes/s" },
+                Json { key: "network.0.pps.in", label: "Packets In", unit: "packets/s" },
+                Json { key: "network.0.pps.out", label: "Packets Out", unit: "packets/s" }
+            ]
+            for sp in specs {
+                s := toMetricSeries(timeSeries, sp.text("key"), sp.text("label"), sp.text("unit"))
+                if s.present() { results.push(s) }
+            }
+            return ClientReply.Ok(jsonValue(results))
+        }
+
+        mRes := hetznerGet(cloudCfg, http, "/load_balancers/" + id + "/metrics", Json {
+            "type": ["open_connections", "connections_per_second", "requests_per_second", "bandwidth"],
+            start: startIso,
+            end: endIso
+        })
+        if !mRes.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+        timeSeries := mRes.get("body").get("metrics").get("time_series")
+        var results: Json[] = []
+        lbSpecs := [
+            Json { key: "open_connections", label: "Open Connections", unit: "connections" },
+            Json { key: "connections_per_second", label: "New Connections", unit: "connections/s" },
+            Json { key: "requests_per_second", label: "Requests", unit: "requests/s" },
+            Json { key: "bandwidth.in", label: "Bandwidth In", unit: "bytes/s" },
+            Json { key: "bandwidth.out", label: "Bandwidth Out", unit: "bytes/s" }
+        ]
+        for sp in lbSpecs {
+            s := toMetricSeries(timeSeries, sp.text("key"), sp.text("label"), sp.text("unit"))
+            if s.present() { results.push(s) }
+        }
+        return ClientReply.Ok(jsonValue(results))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        fields := resource.get("fields")
+        status := resourceDot(resource)
+        var lifecycleActions: Json[] = []
+
+        if rtId == "server" {
+            s := fields.text("status")
+            if s == "running" {
+                lifecycleActions.push(Json {
+                    kind: "action",
+                    label: "Power off",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "poweroff",
+                        confirmMessage: "Power off this server? This is a hard poweroff (like pulling the plug); Hetzner keeps billing a powered-off server.",
+                        successMessage: "Power off requested."
+                    },
+                    variant: "danger"
+                })
+            } else if s == "off" {
+                lifecycleActions.push(Json {
+                    kind: "action",
+                    label: "Power on",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "poweron",
+                        successMessage: "Power on requested."
+                    }
+                })
+            }
+            if s == "running" {
+                lifecycleActions.push(Json {
+                    kind: "action",
+                    label: "Shut down",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "shutdown",
+                        confirmMessage: "Send an ACPI shutdown to this server? The guest OS shuts down gracefully; Hetzner keeps billing a powered-off server.",
+                        successMessage: "Shutdown requested."
+                    }
+                })
+                lifecycleActions.push(Json {
+                    kind: "action",
+                    label: "Reboot",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "reboot",
+                        confirmMessage: "Send a soft (ACPI) reboot to this server?",
+                        successMessage: "Reboot requested."
+                    }
+                })
+                lifecycleActions.push(Json {
+                    kind: "action",
+                    label: "Reset",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "reset",
+                        confirmMessage: "Hard reset this server? This is like pressing the reset button; unsaved data in memory is lost.",
+                        successMessage: "Reset requested."
+                    },
+                    variant: "danger"
+                })
+            }
+            lifecycleActions.push(Json {
+                kind: "action",
+                label: "Take snapshot",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "create_snapshot",
+                    confirmMessage: "Create a snapshot of this server's disk? Snapshots are billed per GB-month until deleted.",
+                    successMessage: "Snapshot requested. It appears under Images once Hetzner finishes it."
+                }
+            })
+            if fields.text("backupWindow") != "" {
+                lifecycleActions.push(Json {
+                    kind: "action",
+                    label: "Disable backups",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "disable_backup",
+                        confirmMessage: "Disable automatic backups? Hetzner deletes every existing backup of this server immediately.",
+                        successMessage: "Backups disabled."
+                    },
+                    variant: "danger"
+                })
+            } else {
+                lifecycleActions.push(Json {
+                    kind: "action",
+                    label: "Enable backups",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "enable_backup",
+                        confirmMessage: "Enable daily automatic backups? Hetzner adds 20% of the server's price to its cost.",
+                        successMessage: "Backups enabled."
+                    }
+                })
+            }
+            prot := fields.flag("deleteProtection")
+            var protAct = Json {
+                "type": "plugin-action",
+                actionId: prot ? "disable_protection" : "enable_protection",
+                successMessage: prot ? "Protection disabled." : "Protection enabled."
+            }
+            if prot {
+                protAct = protAct.set("confirmMessage", jsonValue("Remove delete and rebuild protection? The server can then be deleted or rebuilt."))
+            }
+            lifecycleActions.push(Json {
+                kind: "action",
+                label: prot ? "Disable protection" : "Enable protection",
+                action: protAct
+            })
+        }
+
+        if rtId == "certificate" && fields.text("type") == "managed" {
+            if fields.text("issuanceStatus") == "failed" || fields.text("renewalStatus") == "failed" {
+                lifecycleActions.push(Json {
+                    kind: "action",
+                    label: "Retry issuance",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "retry",
+                        successMessage: "Hetzner is retrying the certificate."
+                    }
+                })
+            }
+        }
+
+        if rtId == "storage-box" {
+            prot := fields.flag("deleteProtection")
+            lifecycleActions.push(Json {
+                kind: "action",
+                label: "Take snapshot",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "create_snapshot",
+                    successMessage: "Snapshot requested."
+                }
+            })
+            lifecycleActions.push(Json {
+                kind: "action",
+                label: prot ? "Disable protection" : "Enable protection",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: prot ? "disable_protection" : "enable_protection",
+                    successMessage: prot ? "Protection disabled." : "Protection enabled."
+                }
+            })
+            if fields.text("snapshotPlan") != "" {
+                lifecycleActions.push(Json {
+                    kind: "action",
+                    label: "Disable snapshot plan",
+                    action: Json {
+                        "type": "plugin-action",
+                        actionId: "disable_snapshot_plan",
+                        confirmMessage: "Stop taking automatic snapshots? Existing snapshots are kept.",
+                        successMessage: "Snapshot plan disabled."
+                    }
+                })
+            }
+        }
+
+        var headerActions: Json[] = []
+        for act in lifecycleActions { headerActions.push(act) }
+        headerActions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+
+        subPart := fields.text("location") != "" ? fields.text("location") : fields.text("zoneName")
+        schema := Json {
+            title: resource.text("displayName"),
+            subtitle: joinSubtitle([resourceTypeDisplayName(resourceTypes, rtId), subPart]),
+            status: Json { kind: "status-dot", status },
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Details",
+                    children: [
+                        Json {
+                            kind: "key-value-list",
+                            items: labeledFieldItems(fields, resourceTypes, rtId)
+                        }
+                    ]
+                }
+            ],
+            headerActions
+        }
+        return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, rtId, 3600000))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: resourceDot(resource) }
+        }
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        res := fetchHetznerCostData(cloudCfg, http, loadRateCard, now(), costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("rows")))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        srcType := args.length > 0 ? args[0].asText() : ""
+        srcId := args.length > 1 ? args[1].asText() : ""
+        tgtType := args.length > 2 ? args[2].asText() : ""
+        tgtId := args.length > 3 ? args[3].asText() : ""
+        accountId := args.length > 4 ? args[4].asText() : ""
+
+        if srcType == "volume" && tgtType == "server" {
+            vRes := getSingleResource(srcType, srcId, accountId)
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            sRes := getSingleResource(tgtType, tgtId, accountId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            vol := vRes.get("resource")
+            srv := sRes.get("resource")
+            volId := vol.text("externalId") != "" ? vol.text("externalId") : trailingId(srcId)
+            srvId := srv.text("externalId") != "" ? srv.text("externalId") : trailingId(tgtId)
+            if volId == "" || srvId == "" { return ClientReply.Err("Cannot determine volume or server id for attachment", 0) }
+            vLoc := vol.get("fields").text("location")
+            sLoc := srv.get("fields").text("location")
+            if vLoc != "" && sLoc != "" && vLoc != sLoc {
+                return ClientReply.Err("Volume location " + vLoc + " does not match server location " + sLoc + ". Volumes must be in the same location as the server.", 0)
+            }
+            aRes := hetznerPost(cloudCfg, http, "/volumes/" + pathEncode(volId) + "/actions/attach", Json {}, Json {
+                assignee: Json { "type": "server", id: parseIntOr(srvId, 0) },
+                automount: true
+            })
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            return ClientReply.Void
+        }
+        if srcType == "firewall" && tgtType == "server" {
+            fRes := getSingleResource(srcType, srcId, accountId)
+            if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), fRes.num("status")) }
+            sRes := getSingleResource(tgtType, tgtId, accountId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            fwId := fRes.get("resource").text("externalId") != "" ? fRes.get("resource").text("externalId") : trailingId(srcId)
+            srvId := sRes.get("resource").text("externalId") != "" ? sRes.get("resource").text("externalId") : trailingId(tgtId)
+            if fwId == "" || srvId == "" { return ClientReply.Err("Cannot determine firewall or server id for attachment", 0) }
+            aRes := hetznerPost(cloudCfg, http, "/firewalls/" + pathEncode(fwId) + "/actions/apply_to_resources", Json {}, Json {
+                apply_to: [Json { "type": "server", server: Json { id: parseIntOr(srvId, 0) } }]
+            })
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            return ClientReply.Void
+        }
+        if srcType == "load-balancer" && tgtType == "server" {
+            lRes := getSingleResource(srcType, srcId, accountId)
+            if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+            sRes := getSingleResource(tgtType, tgtId, accountId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            lb := lRes.get("resource")
+            srv := sRes.get("resource")
+            lbId := lb.text("externalId") != "" ? lb.text("externalId") : trailingId(srcId)
+            srvId := srv.text("externalId") != "" ? srv.text("externalId") : trailingId(tgtId)
+            if lbId == "" || srvId == "" { return ClientReply.Err("Cannot determine load balancer or server id for attachment", 0) }
+            lLoc := lb.get("fields").text("location")
+            sLoc := srv.get("fields").text("location")
+            if lLoc != "" && sLoc != "" && lLoc != sLoc {
+                return ClientReply.Err("Load balancer location " + lLoc + " does not match server location " + sLoc + ".", 0)
+            }
+            aRes := hetznerPost(cloudCfg, http, "/load_balancers/" + pathEncode(lbId) + "/actions/add_target", Json {}, Json {
+                "type": "server",
+                server: Json { id: parseIntOr(srvId, 0) }
+            })
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            return ClientReply.Void
+        }
+        if srcType == "network" && tgtType == "server" {
+            nRes := getSingleResource(srcType, srcId, accountId)
+            if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+            sRes := getSingleResource(tgtType, tgtId, accountId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            netId := nRes.get("resource").text("externalId") != "" ? nRes.get("resource").text("externalId") : trailingId(srcId)
+            srvId := sRes.get("resource").text("externalId") != "" ? sRes.get("resource").text("externalId") : trailingId(tgtId)
+            if netId == "" || srvId == "" { return ClientReply.Err("Cannot determine network or server id for attachment", 0) }
+            aRes := hetznerPost(cloudCfg, http, "/servers/" + pathEncode(srvId) + "/actions/attach_to_network", Json {}, Json {
+                network: parseIntOr(netId, 0)
+            })
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            return ClientReply.Void
+        }
+        if srcType == "network" && tgtType == "load-balancer" {
+            nRes := getSingleResource(srcType, srcId, accountId)
+            if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+            lRes := getSingleResource(tgtType, tgtId, accountId)
+            if !lRes.flag("ok") { return ClientReply.Err(lRes.text("error"), lRes.num("status")) }
+            netId := nRes.get("resource").text("externalId") != "" ? nRes.get("resource").text("externalId") : trailingId(srcId)
+            lbId := lRes.get("resource").text("externalId") != "" ? lRes.get("resource").text("externalId") : trailingId(tgtId)
+            if netId == "" || lbId == "" { return ClientReply.Err("Cannot determine network or load balancer id for attachment", 0) }
+            aRes := hetznerPost(cloudCfg, http, "/load_balancers/" + pathEncode(lbId) + "/actions/attach_to_network", Json {}, Json {
+                network: parseIntOr(netId, 0)
+            })
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            return ClientReply.Void
+        }
+        if srcType == "floating-ip" && tgtType == "server" {
+            fRes := getSingleResource(srcType, srcId, accountId)
+            if !fRes.flag("ok") { return ClientReply.Err(fRes.text("error"), fRes.num("status")) }
+            sRes := getSingleResource(tgtType, tgtId, accountId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            fipId := fRes.get("resource").text("externalId") != "" ? fRes.get("resource").text("externalId") : trailingId(srcId)
+            srvId := sRes.get("resource").text("externalId") != "" ? sRes.get("resource").text("externalId") : trailingId(tgtId)
+            if fipId == "" || srvId == "" { return ClientReply.Err("Cannot determine floating IP or server id for assignment", 0) }
+            aRes := hetznerPost(cloudCfg, http, "/floating_ips/" + pathEncode(fipId) + "/actions/assign", Json {}, Json {
+                server: parseIntOr(srvId, 0)
+            })
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            return ClientReply.Void
+        }
+        if srcType == "primary-ip" && tgtType == "server" {
+            pRes := getSingleResource(srcType, srcId, accountId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            sRes := getSingleResource(tgtType, tgtId, accountId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            pipId := pRes.get("resource").text("externalId") != "" ? pRes.get("resource").text("externalId") : trailingId(srcId)
+            srvId := sRes.get("resource").text("externalId") != "" ? sRes.get("resource").text("externalId") : trailingId(tgtId)
+            if pipId == "" || srvId == "" { return ClientReply.Err("Cannot determine primary IP or server id for assignment", 0) }
+            aRes := hetznerPost(cloudCfg, http, "/primary_ips/" + pathEncode(pipId) + "/actions/assign", Json {}, Json {
+                assignee_id: parseIntOr(srvId, 0),
+                assignee_type: "server"
+            })
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            return ClientReply.Void
+        }
+        if srcType == "placement-group" && tgtType == "server" {
+            pRes := getSingleResource(srcType, srcId, accountId)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            sRes := getSingleResource(tgtType, tgtId, accountId)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            pgId := pRes.get("resource").text("externalId") != "" ? pRes.get("resource").text("externalId") : trailingId(srcId)
+            srvId := sRes.get("resource").text("externalId") != "" ? sRes.get("resource").text("externalId") : trailingId(tgtId)
+            if pgId == "" || srvId == "" { return ClientReply.Err("Cannot determine placement group or server id for attachment", 0) }
+            aRes := hetznerPost(cloudCfg, http, "/servers/" + pathEncode(srvId) + "/actions/add_to_placement_group", Json {}, Json {
+                placement_group: parseIntOr(pgId, 0)
+            })
+            if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), aRes.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Hetzner plugin: attachResource not supported for " + srcType + " → " + tgtType, 0)
+    })
+
+    capabilities.put("fetchPriceCatalog", (args: Json[]) => {
+        request := args.length > 0 ? args[0] : Json {}
+        getCurrency := () => {
+            cRes := loadRateCard()
+            if !cRes.flag("ok") { return cRes }
+            return Json { ok: true, currency: cRes.get("card").text("currency") }
+        }
+        res := fetchHetznerPriceCatalog(cloudCfg, http, getCurrency, request)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := hetznerCiPreflight(cloudCfg, http, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := hetznerCiStart(cloudCfg, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := hetznerCiStatus(cloudCfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := hetznerCiTeardown(cloudCfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := hetznerCiListTagged(cloudCfg, http, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        getCreateSizePricing: (typeId: string, request: Json) => getCreateSizePricingFn(typeId, request),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        capabilities
+    }
+}

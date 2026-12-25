@@ -1,0 +1,164 @@
+import { decodeUrlComponent } from "std/url"
+import { jsonValue, readJson } from "std/json"
+import { utf8 } from "std/bytes"
+import { trim, split, join, len, substring, indexOf, trimEndChars } from "std/str"
+import { round } from "std/math"
+import { testPattern, findMatches } from "std/regex"
+import { appendQuery, pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func decodeUrlPart(raw: string) string {
+    return decodeUrlComponent(raw)
+}
+
+// `nats.internal:8222/varz` -> `http://nats.internal:8222`; keeps an `http_base_path` prefix.
+export func normaliseUrl(raw: string) string {
+    var value = trim(raw)
+    if value == "" { return "" }
+    if !testPattern("^https?://", "i", value) {
+        isHttp := testPattern(":8222(/|$)", "", value) || testPattern("^(localhost|127\\.)", "", value)
+        value = (isHttp ? "http://" : "https://") + value
+    }
+    qIdx := indexOf(value, "?")
+    if qIdx >= 0 { value = substring(value, 0, qIdx) }
+    hIdx := indexOf(value, "#")
+    if hIdx >= 0 { value = substring(value, 0, hIdx) }
+    value = trimEndChars(value, "/")
+    suffixMatches := findMatches("/(varz|connz|routez|gatewayz|leafz|subsz|accountz|accstatz|jsz|healthz)$", "i", value).list()
+    if suffixMatches.length > 0 {
+        caps := suffixMatches[0].list()
+        if caps.length > 0 {
+            matched := caps[0].asText()
+            if len(matched) > 0 && len(matched) <= len(value) {
+                value = substring(value, 0, len(value) - len(matched))
+            }
+        }
+    }
+    return trimEndChars(value, "/")
+}
+
+export func buildContext(credentials: Json) Json {
+    baseUrl := normaliseUrl(credentials.text("url"))
+    if baseUrl == "" {
+        return Json { ok: false, error: "NATS plugin: missing the monitoring URL" }
+    }
+    token := trim(credentials.text("token"))
+    username := trim(credentials.text("username"))
+    var headers = Json {}
+    if token != "" {
+        headers = headers.set("Authorization", jsonValue("Bearer " + token))
+    } else if username != "" {
+        b64 := utf8(username + ":" + credentials.text("password")).base64()
+        headers = headers.set("Authorization", jsonValue("Basic " + b64))
+    }
+    caCert := credentials.text("caCert")
+    return Json {
+        ok: true,
+        ctx: Json {
+            baseUrl,
+            headers,
+            caCert: trim(caCert) != "" ? caCert : ""
+        }
+    }
+}
+
+func cleanQuery(query: Json) Json {
+    if query.kind() != "object" { return Json {} }
+    var out = Json {}
+    for key in query.keys() {
+        val := query.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        out = out.set(key, val)
+    }
+    return out
+}
+
+func extractNatsErrorDetail(rawText: string) string {
+    trimmed := trim(rawText)
+    parsed := readJson(trimmed)
+    if parsed.kind() == "object" {
+        errField := parsed.get("error")
+        if errField.kind() == "string" && errField.asText() != "" {
+            return errField.asText()
+        }
+        if errField.kind() == "object" && errField.text("description") != "" {
+            return errField.text("description")
+        }
+    }
+    return len(trimmed) > 500 ? substring(trimmed, 0, 500) : trimmed
+}
+
+export func natsFetch(ctx: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    fullPath := appendQuery(path, cleanQuery(query))
+    url := ctx.text("baseUrl") + fullPath
+    var headers = Json { Accept: "application/json" }
+    ctxHeaders := ctx.get("headers")
+    if ctxHeaders.kind() == "object" {
+        for key in ctxHeaders.keys() {
+            headers = headers.set(key, jsonValue(ctxHeaders.text(key)))
+        }
+    }
+    res := typedRestRequest(Json {
+        vendor: "NATS",
+        url,
+        errorPath: path,
+        method: "GET",
+        headers,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "text"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        marker := ": "
+        idx := indexOf(rawErr, marker)
+        rawBody := idx >= 0 ? substring(rawErr, idx + len(marker), len(rawErr)) : rawErr
+        detail := extractNatsErrorDetail(rawBody)
+        return Json {
+            ok: false,
+            status,
+            error: "NATS monitoring error " + status + " for " + path + ": " + detail
+        }
+    }
+    text := res.text("body")
+    parsed := readJson(text)
+    if !parsed.exists() {
+        return Json {
+            ok: false,
+            status: 502,
+            error: "NATS plugin: " + path + " did not answer JSON; is this the monitoring port (8222), not the client port (4222)?"
+        }
+    }
+    return Json { ok: true, status: res.num("status"), body: parsed }
+}
+
+export func joinId(parts: string[]) string {
+    var encoded: string[] = []
+    for p in parts {
+        encoded.push(pathEncode(p))
+    }
+    return join(encoded, "/")
+}
+
+export func splitId(id: string, count: number) Json {
+    rawParts := split(id, "/")
+    var decoded: string[] = []
+    for p in rawParts {
+        decoded.push(decodeUrlPart(p))
+    }
+    if decoded.length < count {
+        return Json { ok: false, status: 400, error: "NATS plugin: malformed id \"" + id + "\"" }
+    }
+    return Json { ok: true, parts: decoded }
+}
+
+// Go durations arrive as nanoseconds.
+export func nsToSeconds(ns: Json) Json {
+    if ns.kind() == "number" && ns.asNum() > 0 {
+        return jsonValue(round(ns.asNum() / 1000000) / 1000)
+    }
+    return jsonValue(null)
+}

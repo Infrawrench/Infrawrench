@@ -63,7 +63,12 @@ describe("Connect routes", () => {
       mockGetPlugin
         .mockResolvedValueOnce({
           plugin: {
-            resourceTypes: [{ id: "db", secretExportTemplates: [{ id: "t1", entries: [] }] }],
+            resourceTypes: [
+              {
+                id: "db",
+                secretExportTemplates: [{ id: "t1", displayName: "Login", entries: [] }],
+              },
+            ],
           },
         })
         .mockResolvedValueOnce({
@@ -85,7 +90,7 @@ describe("Connect routes", () => {
       });
       expect(res.status).toBe(200);
       const body = await res.json();
-      expect(body.templates).toHaveLength(1);
+      expect(body.templates).toEqual([{ id: "t1", label: "Login", entries: [] }]);
       expect(body.supportsSecretImport).toBe(true);
       expect(body.namespaces).toEqual(["default", "prod"]);
     });
@@ -184,9 +189,9 @@ describe("Connect routes", () => {
       append: false,
     };
 
-    function sourceCtxWithOutput() {
+    function sourceCtxWithOutput(value = "val") {
       mockGetClientForAccount.mockResolvedValue({
-        client: { resolveOutput: vi.fn().mockResolvedValue("val") },
+        client: { resolveOutput: vi.fn().mockResolvedValue(value) },
         plugin: {
           resourceTypes: [
             {
@@ -226,6 +231,35 @@ describe("Connect routes", () => {
       expect(res.status).toBe(404);
     });
 
+    it("rejects non-identifier keys before resolving secrets", async () => {
+      sourceCtxWithOutput();
+      const res = await buildApp().request("/env-deploy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...baseBody, keyOverrides: { url: "not a name" } }),
+      });
+      expect(res.status).toBe(400);
+      expect(mockSshExec).not.toHaveBeenCalled();
+    });
+
+    it("refuses multi-line dotenv values without sending any output", async () => {
+      sourceCtxWithOutput("first\nsecond");
+      mockSelect.mockReturnValue({
+        from: () => ({
+          where: () => ({
+            limit: async () => [{ encryptedPrivateKey: "enc", privateKeyIv: "iv" }],
+          }),
+        }),
+      });
+      const result = await buildApp().request("/env-deploy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(baseBody),
+      });
+      expect(result.status).toBe(400);
+      expect(mockSshExec).not.toHaveBeenCalled();
+    });
+
     it("deploys env vars over SSH", async () => {
       sourceCtxWithOutput();
       const limit = vi.fn().mockResolvedValue([{ encryptedPrivateKey: "enc", privateKeyIv: "iv" }]);
@@ -242,7 +276,9 @@ describe("Connect routes", () => {
       expect(res.status).toBe(200);
       expect(mockSshExec).toHaveBeenCalled();
       const cmd = mockSshExec.mock.calls[0]![2] as string;
-      expect(cmd).toContain("printf");
+      expect(cmd).toContain("umask 077");
+      expect(cmd).not.toContain("DB_URL");
+      expect(mockSshExec.mock.calls[0]![4]).toBe("DB_URL=val\n");
       // `targetSshHost` is request body: vetted, then dialed by address while
       // the config keeps the name for host-key trust.
       expect(mockResolveSafeHost).toHaveBeenCalledWith("host.example.com");

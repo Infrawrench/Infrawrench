@@ -1,0 +1,318 @@
+import { compareText, dict, includes, slice, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs } from "std/math"
+import { join, substring } from "std/str"
+import { isoFromMillis } from "std/time"
+import { CostView } from "./cost_rows"
+import { currencySettings } from "./currency"
+import { drawGraph, graphOf, needsPlan } from "./custom_graphs"
+import { findings } from "./anomaly_answers"
+import { CostQueryOutcome, executeCostReport, runCostQueryEngine } from "./domains/wave3_costs_core"
+import { computeBudgetWithStatus, visibleBudgets } from "./domains/wave3_finops_allocation"
+import { grants } from "./permissions"
+import { Window, dayOf, dayPlus, savedWindow, windowBefore } from "./ranges"
+import { filledText, graphFailure } from "./report_cards"
+import { getDomainRecord, listDomainRecords } from "./store"
+import { ApiServices } from "./types"
+import { unitCostsOf } from "./unit_costs"
+
+// Runs a cost canvas: every block asked afresh, as one person. A block that
+// fails says why in its place, and the rest go on.
+
+const MOST_TABLE_ROWS = 50
+const WITHHELD = "Anomalies are detected over all of the org's spend and are not shown to scoped viewers."
+
+// Whoever is reading.
+export struct Reader {
+    services: ApiServices
+    view: CostView
+    userId: string
+    permissions: string[]
+    // The one currency figures are shown in, or "".
+    shown: string
+    nowSec: number
+}
+
+export func readerFor(services: ApiServices, view: CostView, userId: string, permissions: string[], nowSec: number) Reader {
+    return Reader { services, view, userId, permissions, shown: currencySettings(view.db, view.orgId).text("displayCurrency"), nowSec }
+}
+
+func wrong(problem: string) Json { return Json { error: problem } }
+
+// The settings that carry over to a query as they are.
+func copied(source: Json, keys: string[]) Json {
+    var out = Json {}
+    for key in keys { if source.get(key).present() && source.text(key) != "" { out = out.set(key, source.get(key)) } }
+    return out
+}
+
+func filtersOf(source: Json) Json { return Json { filters: source.rows("filters") } }
+
+func inShown(who: Reader, body: Json) Json { return who.shown != "" ? body.merge(Json { displayCurrency: who.shown }) : body }
+
+func queried(who: Reader, body: Json) CostQueryOutcome { return runCostQueryEngine(who.view, inShown(who, body), who.nowSec) }
+
+func unitCosts(who: Reader, metricId: string, body: Json) Json {
+    var metric = Json {}
+    if metricId != "" {
+        metric = getDomainRecord(who.view.db, "business_metrics", who.view.orgId, metricId)
+        if metric.text("id") == "" { for m in listDomainRecords(who.view.db, "business_metrics", who.view.orgId) { if m.text("key") == metricId { metric = m } } }
+        if metric.text("id") == "" { return wrong("No business metric \"" + metricId + "\" in this organization.") }
+    }
+    done := unitCostsOf(who.view, metric, inShown(who, body))
+    return done.problem != "" ? wrong(done.problem) : done.answer
+}
+
+export func isUnitCost(config: Json) bool { return config.text("unitCostMetricId") != "" || config.text("unitCostMode") == "usage_unit_cost" }
+
+// What a graph's settings ask for: `from`, `to` and either `cost` or
+// `unitCost`, or an `error`.
+export func graphData(who: Reader, config: Json) Json {
+    w := savedWindow(config.get("dateRange"), who.nowSec)
+    span := Json { "from": w.first, to: w.last }
+    if !isUnitCost(config) {
+        out := executeCostReport(who.view, Json { config }, inShown(who, Json {}), who.nowSec)
+        return out.valid ? span.set("cost", out.response.get("result")) : wrong(out.errorMessage)
+    }
+    mode := config.text("unitCostMode")
+    byUsage := mode == "usage_unit_cost"
+    var body = span.merge(filtersOf(config)).merge(copied(config, ["savedFilterId", "costBasis"])).merge(Json { binning: config.text("binning") != "" ? config.text("binning") : "daily" })
+    if mode != "" { body = body.set("mode", jsonValue(mode)) }
+    if config.num("unitCostScale") > 0 && mode != "margin" { body = body.set("scale", config.get("unitCostScale")) }
+    if byUsage { body = body.merge(Json { usageUnit: config.text("unitCostUsageUnit") }) } else {
+        if config.rows("unitCostLabelFilters").length > 0 { body = body.set("labelFilters", config.get("unitCostLabelFilters")) }
+        if config.text("unitCostGroupByLabel") != "" { body = body.set("groupByLabel", config.get("unitCostGroupByLabel")) }
+    }
+    answer := unitCosts(who, byUsage ? "" : config.text("unitCostMetricId"), body)
+    return answer.text("error") != "" ? answer : span.set("unitCost", answer)
+}
+
+// ---------------------------------------------------------------------------
+// Tiles
+// ---------------------------------------------------------------------------
+
+// Two currencies never add up, so one is shown: the one with the most in it.
+func largest(totals: Json, fallback: string) string {
+    var best = ""
+    for code in totals.keys() { if best == "" || abs(totals.num(code)) > abs(totals.num(best)) { best = code } }
+    return best != "" ? best : (fallback != "" ? fallback : "USD")
+}
+
+func compared(tile: Json, before: Json) Json {
+    value := tile.get("value")
+    was := before.asNum()
+    return tile.merge(Json { previous: before, changePercent: value.present() && before.present() && was != 0 ? jsonValue((value.asNum() - was) / abs(was) * 100) : jsonValue(null) })
+}
+
+func spendTile(who: Reader, metric: Json, compare: bool) Json {
+    w := savedWindow(metric.get("dateRange"), who.nowSec)
+    out := queried(who, Json { "from": w.first, to: w.last, binning: "monthly", groupBy: "none", topN: 1, comparePreviousPeriod: compare, adjusted: metric.flag("adjusted") }.merge(filtersOf(metric)).merge(copied(metric, ["savedFilterId", "costBasis"])))
+    if !out.valid { return wrong(out.errorMessage) }
+    totals := out.response.get("totals")
+    currency := largest(totals, who.shown)
+    var others: string[] = []
+    for code in out.response.rows("currencies") { if code.asText() != currency { others.push(code.asText()) } }
+    var tile = Json { value: totals.num(currency), unit: "money", currency, "from": w.first, to: w.last }
+    if compare { tile = compared(tile, jsonValue(out.response.get("previousTotals").num(currency))) }
+    return others.length > 0 ? tile.merge(Json { note: "Also spend in " + join(others, ", ") + ", not included." }) : tile
+}
+
+func unitTile(who: Reader, metric: Json, compare: bool) Json {
+    w := savedWindow(metric.get("dateRange"), who.nowSec)
+    run := (at: Window) => unitCosts(who, metric.text("businessMetricId"), Json { "from": at.first, to: at.last, binning: "monthly" }.merge(filtersOf(metric)).merge(copied(metric, ["savedFilterId", "costBasis"])))
+    now := run(w)
+    if now.text("error") != "" { return now }
+    series := now.rows("series")
+    first := series.length > 0 ? series[0] : Json {}
+    name := now.get("metric").text("name") != "" ? now.get("metric").text("name") : metric.text("businessMetricId")
+    value := first.get("overallValue").present() ? first.get("overallValue") : jsonValue(null)
+    var tile = Json { value, unit: "money_per_unit", perUnit: now.get("metric").text("unit") != "" ? now.get("metric").text("unit") : name, "from": w.first, to: w.last }
+    if series.length > 0 { tile = tile.set("currency", first.get("currency")) }
+    if compare {
+        before := run(windowBefore(w))
+        if before.text("error") != "" { return before }
+        var was = jsonValue(null)
+        for s in before.rows("series") { if s.text("currency") == first.text("currency") && !was.present() && s.get("overallValue").present() { was = s.get("overallValue") } }
+        tile = compared(tile, was)
+    }
+    if !value.present() { tile = tile.merge(Json { note: "No " + name + " values reported for this window." }) }
+    return series.length > 1 ? tile.merge(Json { note: "Spend in " + series.length + " currencies; showing " + first.text("currency") + "." }) : tile
+}
+
+func forecastTile(who: Reader, metric: Json) Json {
+    w := savedWindow(Json { preset: "mtd" }, who.nowSec)
+    monthEnd := dayPlus(substring(dayPlus(w.first, 31), 0, 8) + "01", -1)
+    out := queried(who, Json { "from": w.first, to: w.last, binning: "daily", groupBy: "none", topN: 1, forecast: true }.merge(filtersOf(metric)).merge(copied(metric, ["savedFilterId"])))
+    if !out.valid { return wrong(out.errorMessage) }
+    currency := largest(out.response.get("totals"), who.shown)
+    var value = out.response.get("totals").num(currency)
+    for p in out.response.rows("forecast") { if p.text("bucket") > w.last && p.text("bucket") <= monthEnd { value = value + p.num("amount") } }
+    tile := Json { value, unit: "money", currency, "from": w.first, to: monthEnd }
+    return out.response.rows("currencies").length > 1 ? tile.merge(Json { note: "Projection covers " + currency + " spend only." }) : tile
+}
+
+func refusedTo(who: Reader, permission: string, what: string) string { return grants(who.permissions, permission) ? "" : "Your role cannot see " + what + " (" + permission + ")." }
+
+export func budgetsOf(who: Reader, ids: string[]) Json {
+    refused := refusedTo(who, "budgets:read", "budgets")
+    if refused != "" { return wrong(refused) }
+    all := visibleBudgets(who.view, who.userId)
+    var out: Json[] = []
+    for b in all {
+        if ids.length > 0 && !includes(ids, b.text("id")) { continue }
+        shown := computeBudgetWithStatus(who.view.db, who.view.orgId, b, all, dayOf(who.nowSec * 1000))
+        if shown.text("problem") != "" { return wrong(shown.text("problem")) }
+        out.push(shown.dropKey("problem"))
+    }
+    return Json { budgets: out }
+}
+
+func daysOf(source: Json) number { return source.num("days") > 0 ? source.num("days") : 30 }
+
+func tileFor(who: Reader, block: Json) Json {
+    metric := block.get("metric")
+    kind := metric.text("type")
+    compare := block.flag("comparePreviousPeriod")
+    if kind == "spend" { return spendTile(who, metric, compare) }
+    if kind == "unit_cost" { return unitTile(who, metric, compare) }
+    if kind == "forecast" { return forecastTile(who, metric) }
+    if kind == "budget" {
+        found := budgetsOf(who, [metric.text("budgetId")])
+        if found.text("error") != "" { return found }
+        if found.rows("budgets").length == 0 { return wrong("This budget was deleted or is not visible to you.") }
+        budget := found.rows("budgets")[0]
+        return Json { value: budget.num("amountCents") > 0 ? jsonValue(budget.num("actualCents") / budget.num("amountCents") * 100) : jsonValue(null), unit: "percent", note: budget.text("name") + ", " + budget.text("month") }
+    }
+    if who.view.layers.length > 0 { return Json { value: jsonValue(null), unit: "count", note: WITHHELD } }
+    today := dayOf(who.nowSec * 1000)
+    return Json { value: findings(who.view, daysOf(metric), who.nowSec).length, unit: "count", "from": dayPlus(today, -daysOf(metric)), to: today }
+}
+
+// ---------------------------------------------------------------------------
+// Blocks
+// ---------------------------------------------------------------------------
+
+// A row for each group and a column for each bin, in the currency with the
+// most in it.
+func tableOf(answer: Json, binning: string, w: Window) Json {
+    totals := answer.get("totals")
+    currency := totals.keys().length > 0 ? largest(totals, "") : ""
+    var others: string[] = []
+    for code in totals.keys() { if code != currency { others.push(code) } }
+    whole := binning == "none"
+    columns := dict<bool>()
+    var mine: Json[] = []
+    for s in answer.rows("series") {
+        if s.text("currency") != currency { continue }
+        mine.push(s)
+        for p in s.rows("points") { columns.put(p.text("bucket"), true) }
+    }
+    names := whole ? ["total"] : sorted(columns.keys(), (a: string, b: string) => compareText(a, b))
+    var rows: Json[] = []
+    var rest: Json[] = []
+    for s in mine {
+        at := dict<number>()
+        for p in s.rows("points") {
+            place := whole ? "total" : p.text("bucket")
+            at.put(place, at.getOr(place, 0) + p.num("amount"))
+        }
+        var values: number[] = []
+        var total = 0
+        for name in names {
+            values.push(at.getOr(name, 0))
+            total = total + at.getOr(name, 0)
+        }
+        row := Json { key: s.text("key"), label: s.text("label") != "" ? s.text("label") : (s.text("key") != "" ? s.text("key") : "Total"), values, total }
+        if s.text("key") == "__other__" { rest.push(row) } else { rows.push(row) }
+    }
+    ranked := sorted(rows, (a: Json, b: Json) => b.num("total") - a.num("total"))
+    for row in rest { ranked.push(row) }
+    return Json { columns: names, rows: slice(ranked, 0, MOST_TABLE_ROWS), currency: currency != "" ? jsonValue(currency) : jsonValue(null), otherCurrencies: others, "from": w.first, to: w.last }
+}
+
+func tableFor(who: Reader, query: Json) Json {
+    w := savedWindow(query.get("dateRange"), who.nowSec)
+    binning := query.text("binning") != "" ? query.text("binning") : "none"
+    body := Json { "from": w.first, to: w.last, binning: binning == "none" ? "monthly" : binning, groupBy: query.text("groupBy"), adjusted: query.flag("adjusted") }
+    out := queried(who, body.merge(filtersOf(query)).merge(copied(query, ["groupByTagKey", "savedFilterId", "costBasis", "topN"])))
+    return out.valid ? tableOf(out.response, binning, w) : wrong(out.errorMessage)
+}
+
+func charted(who: Reader, config: Json, withCharts: bool) Json {
+    if withCharts { return graphData(who, config) }
+    w := savedWindow(config.get("dateRange"), who.nowSec)
+    return Json { "from": w.first, to: w.last }
+}
+
+func reportFor(who: Reader, id: string, withCharts: bool) Json {
+    rep := id != "" ? getDomainRecord(who.view.db, "cost_reports", who.view.orgId, id) : Json {}
+    if rep.text("id") == "" || rep.flag("deleted") { return Json { report: jsonValue(null), error: "This saved report was deleted or is not shared with you." } }
+    shown := charted(who, rep.get("config"), withCharts)
+    if shown.text("error") != "" { return Json { report: jsonValue(null), error: shown.text("error") } }
+    return shown.merge(Json { report: Json { id: rep.text("id"), name: rep.text("name"), description: rep.text("description") != "" ? rep.get("description") : jsonValue(null), config: rep.get("config") } })
+}
+
+func graphFor(who: Reader, id: string) Json {
+    nothing := Json { graph: jsonValue(null), spec: jsonValue(null) }
+    refused := refusedTo(who, "dashboards:read", "custom graphs")
+    if refused != "" { return nothing.merge(wrong(refused)) }
+    row := graphOf(who.services, who.view.orgId, id)
+    if !row.present() { return nothing.merge(wrong("This custom graph was deleted.")) }
+    unpaid := needsPlan(who.services, who.view.orgId, "Custom graphs")
+    if unpaid != "" { return nothing.merge(wrong(unpaid)) }
+    drawn := drawGraph(who.services, who.view, who.view.orgId, row, Json { trigger: "manual" })
+    named := Json { graph: Json { id, name: row.get("name") }, spec: drawn.flag("ok") ? drawn.get("spec") : jsonValue(null) }
+    return drawn.flag("ok") ? named : named.merge(wrong(graphFailure(drawn)))
+}
+
+func answerFor(who: Reader, block: Json, withCharts: bool) Json {
+    kind := block.text("kind")
+    if kind == "chart" {
+        out := charted(who, block.get("config"), withCharts)
+        return out.text("error") != "" ? out.merge(Json { "from": "", to: "" }) : out
+    }
+    if kind == "table" {
+        out := tableFor(who, block.get("query"))
+        return out.text("error") != "" ? out.merge(Json { table: jsonValue(null) }) : Json { table: out }
+    }
+    if kind == "cost_report" { return reportFor(who, block.text("reportId"), withCharts) }
+    if kind == "custom_graph" { return graphFor(who, block.text("graphId")) }
+    var empty: Json[] = []
+    if kind == "budgets" {
+        var wanted: string[] = []
+        for id in block.rows("budgetIds") { wanted.push(id.asText()) }
+        out := budgetsOf(who, wanted)
+        if out.text("error") != "" { return out.merge(Json { budgets: empty, missing: empty }) }
+        var missing: string[] = []
+        for id in wanted {
+            var found = false
+            for b in out.rows("budgets") { if b.text("id") == id { found = true } }
+            if !found { missing.push(id) }
+        }
+        return out.merge(Json { missing })
+    }
+    withheld := who.view.layers.length > 0
+    return Json { anomalies: withheld ? empty : slice(findings(who.view, daysOf(block), who.nowSec), 0, block.num("limit") > 0 ? block.num("limit") : 10), withheld }
+}
+
+export func runCanvas(who: Reader, canvasId: string, name: string, spec: Json, withCharts: bool) Json {
+    kpis := dict<Json>()
+    var answers: Json[] = []
+    for block in spec.rows("blocks") {
+        base := Json { id: block.text("id"), kind: block.text("kind") }
+        if block.text("kind") == "text" {
+            answers.push(base)
+        } else if block.text("kind") == "kpi" {
+            tile := tileFor(who, block)
+            failed := tile.text("error") != ""
+            if !failed { kpis.put(block.text("id"), tile) }
+            answers.push(base.merge(failed ? Json { kpi: jsonValue(null), error: tile.text("error") } : Json { kpi: tile }))
+        } else {
+            answers.push(base.merge(answerFor(who, block, withCharts)))
+        }
+    }
+    // Text can quote a tile that comes after it.
+    var blocks: Json[] = []
+    for i, block := range spec.rows("blocks") { blocks.push(block.text("kind") == "text" ? answers[i].merge(Json { text: filledText(block.text("text"), kpis) }) : answers[i]) }
+    return Json { canvasId: canvasId != "" ? jsonValue(canvasId) : jsonValue(null), name, ranAt: isoFromMillis(who.nowSec * 1000), displayCurrency: who.shown != "" ? jsonValue(who.shown) : jsonValue(null), blocks }
+}

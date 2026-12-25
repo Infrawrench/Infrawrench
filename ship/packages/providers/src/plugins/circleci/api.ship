@@ -1,0 +1,353 @@
+import { jsonValue, readJson } from "std/json"
+import { split, join, len, substring, indexOf } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { Bytes, utf8, fromBase64 } from "std/bytes"
+import { gunzip } from "std/archive"
+import { fetchOnce } from "std/host"
+import {
+    appendQuery,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func apiBase() string {
+    return "https://circleci.com/api/v2"
+}
+
+export func apiV3Base() string {
+    return "https://circleci.com/api/v3"
+}
+
+export func runnerApiBase() string {
+    return "https://runner.circleci.com/api/v3"
+}
+
+export func appBase() string {
+    return "https://app.circleci.com"
+}
+
+export func isPermissionStatus(status: number) bool {
+    return status == 401 || status == 403
+}
+
+export func isRefusalStatus(status: number) bool {
+    return status == 400 || status == 401 || status == 403 || status == 404
+}
+
+export func slugSegment(slug: string) Json {
+    segments := split(slug, "/")
+    var encoded: string[] = []
+    for seg in segments {
+        if seg == "" || seg == "." || seg == ".." {
+            return Json {
+                ok: false,
+                error: "CircleCI plugin: \"" + slug + "\" is not a CircleCI slug"
+            }
+        }
+        encoded.push(encodeUrlComponent(seg))
+    }
+    return Json { ok: true, value: join(encoded, "/") }
+}
+
+func errorDetail(rawBody: string) string {
+    parsed := readJson(rawBody)
+    if parsed.kind() == "object" {
+        msgVal := parsed.get("message")
+        if msgVal.kind() == "string" {
+            return msgVal.asText()
+        }
+        errObj := parsed.get("error")
+        if errObj.kind() == "object" {
+            detailVal := errObj.get("detail")
+            if detailVal.kind() == "string" {
+                return detailVal.asText()
+            }
+            titleVal := errObj.get("title")
+            if titleVal.kind() == "string" {
+                return titleVal.asText()
+            }
+        }
+    }
+    return len(rawBody) > 500 ? substring(rawBody, 0, 500) : rawBody
+}
+
+func formatCircleError(status: number, path: string, rawErr: string) string {
+    marker := " for " + path + ": "
+    idx := indexOf(rawErr, marker)
+    if idx >= 0 {
+        rawBody := substring(rawErr, idx + len(marker), len(rawErr))
+        return "CircleCI API error " + status + " for " + path + ": " + errorDetail(rawBody)
+    }
+    return rawErr
+}
+
+func circleRequest(
+    baseUrl: string,
+    headers: Json,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "CircleCI",
+        url: baseUrl + fullPath,
+        errorPath: path,
+        method,
+        headers,
+        body: encodedBody,
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        return Json {
+            ok: false,
+            status,
+            error: formatCircleError(status, path, res.text("error"))
+        }
+    }
+    return res
+}
+
+export func circleV2(
+    token: string,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    return circleRequest(
+        apiBase(),
+        Json { Accept: "application/json", "Circle-Token": token },
+        httpService,
+        method,
+        path,
+        query,
+        body
+    )
+}
+
+export func circleV3(
+    token: string,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json
+) Json {
+    return circleRequest(
+        apiV3Base(),
+        Json { Accept: "application/json", Authorization: "Bearer " + token },
+        httpService,
+        method,
+        path,
+        query,
+        body
+    )
+}
+
+export func circleRunnerGet(
+    token: string,
+    httpService: HttpHostServices,
+    path: string,
+    query: Json
+) Json {
+    return circleRequest(
+        runnerApiBase(),
+        Json { Accept: "application/json", "Circle-Token": token },
+        httpService,
+        "GET",
+        path,
+        query,
+        jsonValue(null)
+    )
+}
+
+func readDotPath(obj: Json, dotPath: string) Json {
+    if dotPath == "" { return obj }
+    var current = obj
+    for part in split(dotPath, ".") {
+        if current.kind() != "object" { return jsonValue(null) }
+        current = current.get(part)
+    }
+    return current
+}
+
+func circleCursorPaged(
+    baseUrl: string,
+    headers: Json,
+    httpService: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    cursorParam: string,
+    nextPath: string,
+    maxPages: number,
+    partial: bool
+) Json {
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    limit := maxPages > 0 ? maxPages : 200
+    for pages < limit {
+        var q = query.kind() == "object" ? query : Json {}
+        if cursor != "" {
+            q = q.set(cursorParam, jsonValue(cursor))
+        }
+        res := circleRequest(baseUrl, headers, httpService, "GET", path, q, jsonValue(null))
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                error: res.text("error"),
+                incomplete: false,
+                items: []
+            }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, "CircleCI", path, listKey)
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                status: 0,
+                error: checked.text("error"),
+                incomplete: true,
+                items: []
+            }
+        }
+        for row in checked.rows("items") {
+            all.push(row)
+        }
+        nextVal := readDotPath(body, nextPath)
+        nextCursor := nextVal.present() && nextVal.kind() == "string" ? nextVal.asText() : ""
+        if nextCursor == "" || nextCursor == cursor {
+            return Json { ok: true, items: all }
+        }
+        cursor = nextCursor
+        pages = pages + 1
+    }
+    if partial {
+        return Json { ok: true, items: all, truncated: true }
+    }
+    truncErr := listTruncatedError("CircleCI", path, all.length, limit, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        error: truncErr.errorMessage(),
+        incomplete: true,
+        items: []
+    }
+}
+
+export func circleV2Paged(
+    token: string,
+    httpService: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    maxPages: number,
+    partial: bool
+) Json {
+    limit := maxPages > 0 ? maxPages : 1000
+    return circleCursorPaged(
+        apiBase(),
+        Json { Accept: "application/json", "Circle-Token": token },
+        httpService,
+        path,
+        listKey,
+        query,
+        "page-token",
+        "next_page_token",
+        limit,
+        partial
+    )
+}
+
+export func circleV3Paged(
+    token: string,
+    httpService: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    maxPages: number,
+    partial: bool
+) Json {
+    limit := maxPages > 0 ? maxPages : 200
+    return circleCursorPaged(
+        apiV3Base(),
+        Json { Accept: "application/json", Authorization: "Bearer " + token },
+        httpService,
+        path,
+        listKey,
+        query,
+        "page[cursor]",
+        "page.next",
+        limit,
+        partial
+    )
+}
+
+// Decode bytes as UTF-8, gunzipping first when carrying gzip magic bytes (0x1f 0x8b -> base64 "H4s=").
+export func gunzipIfNeeded(data: Bytes) string {
+    if !data.present() || data.size() == 0 { return "" }
+    if data.size() >= 2 && data.slice(0, 2).base64() == "H4s=" {
+        unzipped := gunzip(data, 134217728)
+        if unzipped.present() {
+            return unzipped.text()
+        }
+    }
+    return data.text()
+}
+
+export func downloadExport(httpService: HttpHostServices, url: string) Json {
+    if httpService.request != null {
+        res := httpService.request(Json {
+            url,
+            method: "GET",
+            headers: Json {},
+            responseEncoding: "binary"
+        })
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "CircleCI usage export download failed" }
+        }
+        status := res.num("status")
+        if status < 200 || status >= 300 {
+            return Json {
+                ok: false,
+                status,
+                error: "CircleCI usage export download failed (" + status + ")"
+            }
+        }
+        b64 := res.text("bodyBase64")
+        rawBytes := b64 != "" ? fromBase64(b64) : utf8(res.text("body"))
+        return Json { ok: true, status, body: gunzipIfNeeded(rawBytes) }
+    }
+
+    res := fetchOnce(Json {
+        url,
+        method: "GET",
+        headers: Json {},
+        maxBytes: 67108864,
+        timeoutMs: 60000
+    })
+    if !res.present() {
+        return Json { ok: false, status: 0, error: "CircleCI usage export download failed" }
+    }
+    status := res.num("status")
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            error: "CircleCI usage export download failed (" + status + ")"
+        }
+    }
+    data := fromBase64(res.text("bodyBase64"))
+    return Json { ok: true, status, body: gunzipIfNeeded(data) }
+}

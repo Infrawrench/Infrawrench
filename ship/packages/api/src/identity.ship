@@ -1,0 +1,122 @@
+import { jsonValue } from "std/json"
+import { randomToken, uuid } from "std/crypto"
+import { substring, trim } from "std/str"
+import { sqlExec, sqlQueryOne } from "std/sql"
+import { ApiServices } from "./types"
+import { signInWithCode } from "./session"
+import { currentUnixSec, isoAt, keyedHash } from "./auth"
+import { isSystemRole } from "./permissions"
+
+func run(services: ApiServices, sql: string, params: Json[]) bool {
+    return match sqlExec(services.db, sql, params) {
+        ok(_) => true,
+        err(_) => false,
+    }
+}
+
+func roleId(services: ApiServices, orgId: string, key: string) string {
+    return match sqlQueryOne(services.db, "SELECT id FROM roles WHERE organization_id = $1 AND system_key = $2 AND is_system", [jsonValue(orgId), jsonValue(key)]) {
+        ok(row) => row.text("id"),
+        err(_) => "",
+    }
+}
+
+// The system role's id, adding the organization's three roles if it has none.
+export func systemRoleId(services: ApiServices, orgId: string, key: string) string {
+    found := roleId(services, orgId, key)
+    if found != "" || !isSystemRole(key) { return found }
+    roles := [
+        ["owner", "Owner", "Full access to everything in the organization, including billing and deletion."],
+        ["admin", "Admin", "Manage accounts, resources, team members, and API keys. Cannot manage billing or delete the organization."],
+        ["member", "Member", "View and connect to resources. Cannot create or delete accounts and resources, manage team, or change billing."]
+    ]
+    for role in roles {
+        if roleId(services, orgId, role[0]) != "" { continue }
+        _added := run(
+            services,
+            "INSERT INTO roles (id, organization_id, name, description, is_system, system_key, permissions) VALUES ($1, $2, $3, $4, $5, $6, '[]') ON CONFLICT DO NOTHING",
+            [jsonValue(uuid()), jsonValue(orgId), jsonValue(role[1]), jsonValue(role[2]), jsonValue(true), jsonValue(role[0])]
+        )
+    }
+    return roleId(services, orgId, key)
+}
+
+export func addMember(services: ApiServices, orgId: string, userId: string, role: string) bool {
+    id := systemRoleId(services, orgId, role)
+    return run(
+        services,
+        "INSERT INTO organization_members (id, user_id, organization_id, role, role_id, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+        [jsonValue(uuid()), jsonValue(userId), jsonValue(orgId), jsonValue(role), id != "" ? jsonValue(id) : jsonValue(null), jsonValue(isoAt(currentUnixSec(services)))]
+    )
+}
+
+// A trial ends at `trialEnds`, in Unix seconds. 0 is no trial. The Home
+// dashboard comes with it, so an organization never exists without one.
+export func addOrganization(services: ApiServices, id: string, displayName: string, trialEnds: number) bool {
+    now := isoAt(currentUnixSec(services))
+    return run(
+        services,
+        "INSERT INTO organizations (id, display_name, created_at, updated_at, trial_expires_at) VALUES ($1, $2, $3, $4, $5)",
+        [jsonValue(id), jsonValue(displayName), jsonValue(now), jsonValue(now), trialEnds > 0 ? jsonValue(isoAt(trialEnds)) : jsonValue(null)]
+    ) && run(
+        services,
+        "INSERT INTO dashboards (id, organization_id, name, is_default, created_at, updated_at) VALUES ($1, $2, 'Home', $3, $4, $5)",
+        [jsonValue(uuid()), jsonValue(id), jsonValue(true), jsonValue(now), jsonValue(now)]
+    )
+}
+
+export func addUser(services: ApiServices, id: string, email: string, displayName: string) bool {
+    return run(
+        services,
+        "INSERT INTO users (id, email, display_name) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        [jsonValue(id), jsonValue(email), displayName != "" ? jsonValue(displayName) : jsonValue(null)]
+    )
+}
+
+// An agent acts as a user of its own, so what it does is recorded against it.
+export func addAgentUser(services: ApiServices, registrationId: string) bool {
+    return addUser(services, "agent_" + registrationId, registrationId + "@agent.invalid", "")
+}
+
+export struct IssuedKey {
+    // Empty when the key could not be saved.
+    id: string
+    token: string
+    prefix: string
+}
+
+// The token is shown once: only its digest is stored. `expiresAt` of 0 never expires.
+export func issueApiKey(services: ApiServices, orgId: string, userId: string, name: string, scopes: string[], expiresAt: number) IssuedKey {
+    token := randomToken("iwk_", 32)
+    prefix := substring(token, 0, 12)
+    hash := keyedHash(token, "api-key", services)
+    id := uuid()
+    saved := hash != "" && run(
+        services,
+        "INSERT INTO api_keys (id, organization_id, user_id, name, hashed_key, prefix, scopes, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        [
+            jsonValue(id),
+            jsonValue(orgId),
+            jsonValue(userId),
+            jsonValue(name),
+            jsonValue(hash),
+            jsonValue(prefix),
+            jsonValue(jsonValue(scopes).encode()),
+            expiresAt > 0 ? jsonValue(isoAt(expiresAt)) : jsonValue(null),
+            jsonValue(isoAt(currentUnixSec(services)))
+        ]
+    )
+    return IssuedKey { id: saved ? id : "", token, prefix }
+}
+
+// Ask the identity provider who a sign-in code belongs to. The answer has a
+// `userId`, `email` and `cookie`, or an `error`: a code is never trusted on its own.
+export func exchangeSignInCode(services: ApiServices, code: string) Json {
+    signedIn := signInWithCode(services, code)
+    if signedIn.problem != "" { return Json { error: signedIn.problem } }
+    user := signedIn.user
+    if !addUser(services, user.text("id"), user.text("email"), trim(user.text("firstName") + " " + user.text("lastName"))) {
+        return Json { error: "The account could not be saved" }
+    }
+    return Json { userId: user.text("id"), email: user.text("email"), cookie: signedIn.cookie }
+}

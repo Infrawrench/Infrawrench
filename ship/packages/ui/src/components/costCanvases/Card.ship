@@ -1,0 +1,51 @@
+import { jsonField } from "std/json"
+import { CanvasBlocks } from "./Blocks"
+import { readCanvas, drawCanvas, runCanvas, canvasLink } from "./model"
+
+export func CanvasCard(trackers: Json, onFile: (finding: Json) => void, org: string, token: string, scope: string, id: string, open: () => void, remove: () => void,
+    annotate: (date: string, note: string) => void) {
+    var loaded = ""
+    var hovered = false
+    var view = ""
+    var name = ""
+    var issue = ""
+    key := org + "/" + id + "/" + scope
+    if loaded != key {
+        loaded = key
+        view = ""
+        issue = ""
+        name = ""
+        spawn (() => {
+            canvas := readCanvas(org,token,id)
+            if loaded != key { return }
+            issue = jsonField(canvas,"error")
+            if issue != "" { return }
+            response := runCanvas(org,token,id,"")
+            if loaded != key { return }
+            issue = jsonField(response,"error")
+            if issue != "" { return }
+            next := drawCanvas(canvas,response,"")
+            if loaded != key { return }
+            name = jsonField(canvas,"name")
+            issue = jsonField(next,"error")
+            view = next
+        })()
+    }
+    return (
+        <div class="relative flex-1 rounded-2xl border border-border bg-surface-raised shadow-card p-3 flex flex-col gap-3 min-h-72" onHover={(state: bool) => { hovered = state }}>
+            <div class="flex items-center justify-between gap-2 px-1">
+                <span class="flex-1 truncate text-sm font-semibold text-on-surface">{name == "" ? "Canvas" : name}</span>
+                <button class={canvasLink()} onClick={open}>Open</button>
+                <button title="Remove from dashboard" ariaLabel="Remove from dashboard" onClick={remove}
+                    class={"size-5 flex items-center justify-center rounded-full text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-sunken" + (hovered ? "" : " opacity-0 focus-visible:opacity-100")}>
+                    <icon name="close" class="size-3" />
+                </button>
+            </div>
+            {issue != "" ? (
+                <div role="alert" class="flex-1 flex items-center justify-center px-6 text-center text-sm text-on-surface-faint whitespace-normal">{"This canvas is unavailable: " + issue}</div>
+            ) : view != "" ? (
+                <CanvasBlocks trackers={trackers} onFile={onFile} view={view} org={org} token={token} scope={key} compact={true} editing={false} busy={false} annotate={annotate} edit={(action: string, block: string) => {}} />
+            ) : (<span class="text-sm text-on-surface-faint px-1">Loading…</span>)}
+        </div>
+    )
+}

@@ -1,0 +1,427 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { join, replace } from "std/str"
+import { round, finite } from "std/math"
+import { dict, Dict } from "std/collections"
+
+export func PLUGIN_ID() string { return "datadog" }
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json
+) Json {
+    nowStr := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() { continue }
+            kind := v.kind()
+            if kind == "string" && v.asText() == "" { continue }
+            if kind == "number" && !finite(v.asNum()) { continue }
+            if kind == "string" || kind == "number" || kind == "boolean" {
+                clean = clean.set(k, v)
+            }
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.text(k)
+            if v != "" { resolved = resolved.set(k, jsonValue(v)) }
+        }
+    }
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: PLUGIN_ID(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+}
+
+func joinList(arr: Json) string {
+    var items: string[] = []
+    for item in arr.list() {
+        s := item.asText()
+        if s != "" { items.push(s) }
+    }
+    return join(items, ", ")
+}
+
+func epochToIso(secNode: Json) string {
+    if secNode.kind() == "number" && secNode.asNum() > 0 {
+        return isoFromMillis(secNode.asNum() * 1000)
+    }
+    return ""
+}
+
+export func describeThresholds(t: Json) string {
+    if t.kind() != "object" { return "" }
+    order := ["critical", "critical_recovery", "warning", "warning_recovery", "ok", "unknown"]
+    var parts: string[] = []
+    for k in order {
+        v := t.get(k)
+        if v.kind() == "number" && finite(v.asNum()) {
+            parts.push(replace(k, "_", " ") + " " + v.asNum())
+        }
+    }
+    return join(parts, " · ")
+}
+
+export func mapMonitor(accountId: string, site: Json, m: Json) Json {
+    id := m.get("id").present() ? m.get("id").asText() : ""
+    opts := m.get("options")
+    silenced := opts.get("silenced")
+    muted := (silenced.kind() == "object" && silenced.keys().length > 0) || m.rows("matching_downtimes").length > 0
+    creator := m.get("creator")
+    creatorStr := creator.text("email") != "" ? creator.text("email") : creator.text("name")
+    prioNode := m.get("priority")
+    prioStr := prioNode.kind() == "number" ? "" + prioNode.asNum() : ""
+    thresholds := opts.get("thresholds")
+    thresholdsJson := thresholds.kind() == "object" ? thresholds.encode() : ""
+    name := m.text("name")
+
+    return makeInstance(
+        accountId,
+        "monitor",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            message: m.text("message"),
+            priority: prioStr,
+            tags: joinList(m.get("tags")),
+            "type": m.text("type"),
+            query: m.text("query"),
+            overallState: m.text("overall_state"),
+            muted,
+            thresholds: describeThresholds(thresholds),
+            creator: creatorStr,
+            createdAt: m.text("created"),
+            modifiedAt: m.text("modified"),
+            monitorId: id,
+            thresholdsJson
+        },
+        Json {
+            monitorId: id,
+            url: site.text("appUrl") + "/monitors/" + encodeUrlComponent(id)
+        }
+    )
+}
+
+export func mapDowntime(accountId: string, d: Json, monitorNames: Dict<string>) Json {
+    id := d.text("id")
+    a := d.get("attributes")
+    ident := a.get("monitor_identifier")
+    sched := a.get("schedule")
+    relMonId := d.get("relationships").get("monitor").get("data").get("id")
+    monitorId := ident.get("monitor_id").present()
+        ? ident.get("monitor_id").asText()
+        : (relMonId.present() ? relMonId.asText() : "")
+    monitorTags := joinList(ident.get("monitor_tags"))
+    monitorName := monitorId != ""
+        ? monitorNames.getOr(monitorId, "Monitor " + monitorId)
+        : (monitorTags != "" ? "Monitors tagged " + monitorTags : "")
+    curDt := sched.get("current_downtime")
+    start := curDt.text("start") != "" ? curDt.text("start") : sched.text("start")
+    end := curDt.text("end") != "" ? curDt.text("end") : sched.text("end")
+    scope := a.text("scope") != "" ? a.text("scope") : "*"
+    var labelParts: string[] = [monitorName != "" ? monitorName : "All monitors"]
+    if scope != "" && scope != "*" { labelParts.push(scope) }
+
+    return makeInstance(
+        accountId,
+        "downtime",
+        id,
+        join(labelParts, " · "),
+        Json {
+            scope,
+            message: a.text("message"),
+            monitorName,
+            monitorId,
+            status: a.text("status"),
+            start,
+            end,
+            createdAt: a.text("created")
+        },
+        Json { downtimeId: id }
+    )
+}
+
+export func mapDashboard(accountId: string, site: Json, d: Json) Json {
+    id := d.text("id")
+    relUrl := d.text("url")
+    url := relUrl != "" ? site.text("appUrl") + relUrl : site.text("appUrl") + "/dashboard/" + id
+    title := d.text("title")
+    return makeInstance(
+        accountId,
+        "dashboard",
+        id,
+        title != "" ? title : id,
+        Json {
+            title,
+            description: d.text("description"),
+            layoutType: d.text("layout_type"),
+            author: d.text("author_handle"),
+            readOnly: d.get("is_read_only"),
+            url,
+            createdAt: d.text("created_at"),
+            modifiedAt: d.text("modified_at")
+        },
+        Json { dashboardId: id, url }
+    )
+}
+
+export func mapSlo(accountId: string, site: Json, s: Json) Json {
+    id := s.text("id")
+    thresholds := s.rows("thresholds")
+    primary := thresholds.length > 0 ? thresholds[0] : Json {}
+    target := s.get("target_threshold").present() ? s.get("target_threshold") : primary.get("target")
+    warning := s.get("warning_threshold").present() ? s.get("warning_threshold") : primary.get("warning")
+    tf := s.text("timeframe") != "" ? s.text("timeframe") : primary.text("timeframe")
+    creator := s.get("creator")
+    creatorStr := creator.text("email") != "" ? creator.text("email") : creator.text("name")
+    name := s.text("name")
+
+    return makeInstance(
+        accountId,
+        "slo",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            description: s.text("description"),
+            "type": s.text("type"),
+            target,
+            warning,
+            timeframe: tf,
+            tags: joinList(s.get("tags")),
+            monitorIds: joinList(s.get("monitor_ids")),
+            creator: creatorStr,
+            createdAt: epochToIso(s.get("created_at"))
+        },
+        Json {
+            sloId: id,
+            url: site.text("appUrl") + "/slo?slo_id=" + encodeUrlComponent(id)
+        }
+    )
+}
+
+export func mapSyntheticsTest(accountId: string, site: Json, t: Json) Json {
+    id := t.text("public_id")
+    req := t.get("config").get("request")
+    host := req.text("host")
+    port := req.get("port").present() ? req.get("port").asText() : ""
+    target := req.text("url") != "" ? req.text("url") : (host != "" ? host + (port != "" ? ":" + port : "") : "")
+    creator := t.get("creator")
+    creatorStr := creator.text("email") != "" ? creator.text("email") : creator.text("name")
+    monId := t.get("monitor_id").present() ? t.get("monitor_id").asText() : ""
+    name := t.text("name")
+
+    return makeInstance(
+        accountId,
+        "synthetics-test",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            "type": t.text("type"),
+            subtype: t.text("subtype"),
+            status: t.text("status"),
+            target,
+            locations: joinList(t.get("locations")),
+            tags: joinList(t.get("tags")),
+            monitorId: monId,
+            creator: creatorStr
+        },
+        Json {
+            publicId: id,
+            url: site.text("appUrl") + "/synthetics/details/" + encodeUrlComponent(id)
+        }
+    )
+}
+
+func round2(val: Json) Json {
+    if val.kind() == "number" && finite(val.asNum()) {
+        return jsonValue(round(val.asNum() * 100) / 100)
+    }
+    return jsonValue(null)
+}
+
+export func mapHost(accountId: string, h: Json) Json {
+    name := h.text("host_name") != ""
+        ? h.text("host_name")
+        : (h.text("name") != "" ? h.text("name") : h.get("id").asText())
+    meta := h.get("meta")
+    metrics := h.get("metrics")
+    return makeInstance(
+        accountId,
+        "host",
+        name,
+        name,
+        Json {
+            hostName: name,
+            up: h.get("up"),
+            muted: h.get("is_muted"),
+            agentVersion: meta.text("agent_version"),
+            platform: meta.text("platform"),
+            cpuCores: meta.get("cpuCores"),
+            cpu: round2(metrics.get("cpu")),
+            iowait: round2(metrics.get("iowait")),
+            load: round2(metrics.get("load")),
+            apps: joinList(h.get("apps")),
+            sources: joinList(h.get("sources")),
+            aliases: joinList(h.get("aliases")),
+            lastReportedAt: epochToIso(h.get("last_reported_time"))
+        },
+        Json { hostName: name }
+    )
+}
+
+export func mapUser(accountId: string, u: Json, roleNames: Dict<string>) Json {
+    id := u.text("id")
+    a := u.get("attributes")
+    var roles: string[] = []
+    for r in u.get("relationships").get("roles").rows("data") {
+        rid := r.text("id")
+        if rid != "" { roles.push(roleNames.getOr(rid, rid)) }
+    }
+    disp := a.text("name") != ""
+        ? a.text("name")
+        : (a.text("email") != "" ? a.text("email") : (a.text("handle") != "" ? a.text("handle") : id))
+    return makeInstance(
+        accountId,
+        "user",
+        id,
+        disp,
+        Json {
+            name: a.text("name"),
+            email: a.text("email"),
+            handle: a.text("handle"),
+            status: a.text("status"),
+            roles: join(roles, ", "),
+            title: a.text("title"),
+            mfaEnabled: a.get("mfa_enabled"),
+            serviceAccount: a.get("service_account"),
+            disabled: a.get("disabled"),
+            lastLoginAt: a.text("last_login_time"),
+            createdAt: a.text("created_at")
+        },
+        Json { userId: id, email: a.text("email") }
+    )
+}
+
+export func includedUsers(included: Json[]) Dict<string> {
+    out := dict<string>()
+    for raw in included {
+        if raw.text("type") != "users" || !raw.get("id").present() { continue }
+        id := raw.get("id").asText()
+        a := raw.get("attributes")
+        label := a.text("email") != ""
+            ? a.text("email")
+            : (a.text("name") != "" ? a.text("name") : (a.text("handle") != "" ? a.text("handle") : id))
+        out.put(id, label)
+    }
+    return out
+}
+
+export func includedRoles(included: Json[]) Dict<string> {
+    out := dict<string>()
+    for raw in included {
+        if raw.text("type") != "roles" || !raw.get("id").present() { continue }
+        id := raw.get("id").asText()
+        name := raw.get("attributes").text("name")
+        out.put(id, name != "" ? name : id)
+    }
+    return out
+}
+
+export func mapApiKey(accountId: string, k: Json, users: Dict<string>) Json {
+    id := k.text("id")
+    a := k.get("attributes")
+    creatorId := k.get("relationships").get("created_by").get("data").text("id")
+    name := a.text("name")
+    last4 := a.text("last4")
+    disp := name != "" ? name : "…" + (last4 != "" ? last4 : id)
+    return makeInstance(
+        accountId,
+        "api-key",
+        id,
+        disp,
+        Json {
+            name,
+            last4,
+            category: a.text("category"),
+            remoteConfig: a.get("remote_config_read_enabled"),
+            createdBy: creatorId != "" ? users.getOr(creatorId, creatorId) : "",
+            createdAt: a.text("created_at"),
+            lastUsedAt: a.text("date_last_used")
+        },
+        Json { keyId: id }
+    )
+}
+
+export func mapApplicationKey(accountId: string, k: Json, users: Dict<string>) Json {
+    id := k.text("id")
+    a := k.get("attributes")
+    ownerId := k.get("relationships").get("owned_by").get("data").text("id")
+    name := a.text("name")
+    last4 := a.text("last4")
+    disp := name != "" ? name : "…" + (last4 != "" ? last4 : id)
+    scopesArr := a.rows("scopes")
+    var scopeStrs: string[] = []
+    for s in scopesArr {
+        txt := s.asText()
+        if txt != "" { scopeStrs.push(txt) }
+    }
+    scopes := scopeStrs.length > 0 ? join(scopeStrs, ", ") : "All (unscoped)"
+    return makeInstance(
+        accountId,
+        "application-key",
+        id,
+        disp,
+        Json {
+            name,
+            last4,
+            owner: ownerId != "" ? users.getOr(ownerId, ownerId) : "",
+            scopes,
+            createdAt: a.text("created_at"),
+            lastUsedAt: a.text("last_used_at")
+        },
+        Json { keyId: id }
+    )
+}
+
+export func mapOrganization(accountId: string, org: Json) Json {
+    pubId := org.text("publicId")
+    name := org.text("name")
+    id := pubId != "" ? pubId : name
+    return makeInstance(
+        accountId,
+        "organization",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            publicId: pubId,
+            region: org.text("region"),
+            monthToDate: org.get("monthToDate"),
+            projectedCost: org.get("projected"),
+            plan: org.text("plan"),
+            createdAt: org.text("createdAt")
+        },
+        Json { publicId: pubId }
+    )
+}

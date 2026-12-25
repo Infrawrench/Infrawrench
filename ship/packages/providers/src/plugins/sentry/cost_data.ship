@@ -1,0 +1,515 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { substring, padStart, split, toLower } from "std/str"
+import { round, max, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { Dict, dict, sorted, includes } from "std/collections"
+import { pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { isPermissionError, sentryGet } from "./api"
+import {
+    servicePlan,
+    serviceCronMonitors,
+    serviceUptimeMonitors,
+    usageCategories,
+    usageCategoryOf
+} from "./rates"
+
+const DAY_MS = 86400000
+const MAX_STATS_DAYS = 90
+const STATS_PATH = "/organizations/{org}/stats_v2/"
+const QTY_KEY = "sum(quantity)"
+
+export func maxStatsDays() number { return MAX_STATS_DAYS }
+
+export func dayStart(date: string) string { return date + "T00:00:00Z" }
+export func dayEnd(date: string) string { return date + "T23:59:59Z" }
+
+func isoDate(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func round6(n: number) number {
+    return round(n * 1000000) / 1000000
+}
+
+export func fetchStats(ctx: Json, httpService: HttpHostServices, org: string, q: Json) Json {
+    var query = Json {
+        field: QTY_KEY,
+        groupBy: q.get("groupBy"),
+        start: q.text("start"),
+        end: q.text("end"),
+        interval: q.text("interval") != "" ? q.text("interval") : "1d",
+        project: q.get("project").kind() == "array" ? q.get("project") : jsonValue(["-1"])
+    }
+    if q.get("outcome").kind() == "array" {
+        query = query.set("outcome", q.get("outcome"))
+    }
+    if q.get("category").kind() == "array" {
+        query = query.set("category", q.get("category"))
+    }
+    res := sentryGet(ctx, httpService, "/organizations/" + pathEncode(org) + "/stats_v2/", query)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), body: null, error: res.text("error") }
+    }
+    body := res.get("body")
+    checked := requireListPage(body, "Sentry", STATS_PATH, "groups")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, body: null, error: checked.text("error"), incompleteList: true }
+    }
+    return Json { ok: true, status: res.num("status"), body, error: "" }
+}
+
+export func monthsCovering(fromDate: string, toDate: string) Json[] {
+    fParts := split(fromDate, "-")
+    tParts := split(toDate, "-")
+    if fParts.length < 2 || tParts.length < 2 { return [] }
+    var y = parseNumber(fParts[0])
+    var m = parseNumber(fParts[1])
+    ty := parseNumber(tParts[0])
+    tm := parseNumber(tParts[1])
+    var out: Json[] = []
+    var guard = 0
+    for (y < ty || (y == ty && m <= tm)) && guard < 1200 {
+        ny := m == 12 ? y + 1 : y
+        nm := m == 12 ? 1 : m + 1
+        out.push(Json {
+            start: "" + y + "-" + padStart("" + m, 2, "0") + "-01",
+            end: "" + ny + "-" + padStart("" + nm, 2, "0") + "-01"
+        })
+        y = ny
+        m = nm
+        guard = guard + 1
+    }
+    return out
+}
+
+export func daysBetween(fromDate: string, toDate: string) string[] {
+    var out: string[] = []
+    startMs := isoMillis(dayStart(fromDate))
+    endMs := isoMillis(dayStart(toDate))
+    var t = startMs
+    var guard = 0
+    for t <= endMs && guard < 5000 {
+        out.push(isoDate(t))
+        t = t + DAY_MS
+        guard = guard + 1
+    }
+    return out
+}
+
+// Returns Json { ok, daily: { [date]: { [catKey]: number } }, error }
+export func dailyByCategory(resBody: Json) Json {
+    groups := resBody.rows("groups")
+    var intervals: Json[] = []
+    if groups.length > 0 {
+        checked := requireListPage(resBody, "Sentry", STATS_PATH, "intervals")
+        if !checked.flag("ok") {
+            return Json { ok: false, daily: Json {}, error: checked.text("error"), incompleteList: true }
+        }
+        intervals = checked.rows("items")
+    }
+    var daily = Json {}
+    for g in groups {
+        byObj := g.get("by")
+        cat := usageCategoryOf(byObj.text("category"))
+        if !cat.present() { continue }
+        catKey := cat.text("key")
+        divisor := cat.num("divisor")
+        series := g.get("series").rows(QTY_KEY)
+        var i = 0
+        for val in series {
+            if i >= intervals.length { break }
+            at := intervals[i].asText()
+            qty := val.asNum()
+            if at != "" && qty != 0 {
+                d := substring(at, 0, 10)
+                dayObj := daily.get(d).kind() == "object" ? daily.get(d) : Json {}
+                prev := dayObj.get(catKey).kind() == "number" ? dayObj.num(catKey) : 0
+                dayObj = dayObj.set(catKey, jsonValue(prev + qty / divisor))
+                daily = daily.set(d, dayObj)
+            }
+            i = i + 1
+        }
+    }
+    return Json { ok: true, daily, error: "" }
+}
+
+// Returns Json { [day]: billableNumber }
+export func billableByDay(days: string[], daily: Json, catKey: string, included: number) Json {
+    var out = Json {}
+    var cumulative = 0
+    for d in days {
+        before := max(0, cumulative - included)
+        dayObj := daily.get(d)
+        add := dayObj.kind() == "object" && dayObj.get(catKey).kind() == "number" ? dayObj.num(catKey) : 0
+        cumulative = cumulative + add
+        out = out.set(d, jsonValue(max(0, cumulative - included) - before))
+    }
+    return out
+}
+
+// Returns Json { [catKey]: { [projectId]: number } }
+export func projectTotals(resBody: Json) Json {
+    var out = Json {}
+    for g in resBody.rows("groups") {
+        byObj := g.get("by")
+        cat := usageCategoryOf(byObj.text("category"))
+        if !cat.present() { continue }
+        catKey := cat.text("key")
+        divisor := cat.num("divisor")
+        projectId := byObj.get("project").asText()
+        qty := g.get("totals").num(QTY_KEY) / divisor
+        if qty == 0 { continue }
+        byCat := out.get(catKey).kind() == "object" ? out.get(catKey) : Json {}
+        prev := byCat.get(projectId).kind() == "number" ? byCat.num(projectId) : 0
+        byCat = byCat.set(projectId, jsonValue(prev + qty))
+        out = out.set(catKey, byCat)
+    }
+    return out
+}
+
+func categoryRows(
+    ctx: Json,
+    rates: Json,
+    projectSlugs: Dict<string>,
+    cat: Json,
+    date: string,
+    billable: number,
+    byProject: Json
+) Json[] {
+    catRate := rates.get(cat.text("key"))
+    priceVal := catRate.get("price")
+    if priceVal.kind() != "number" || byProject.kind() != "object" { return [] }
+    price := priceVal.asNum()
+    var total = 0
+    for pid in byProject.keys() {
+        total = total + byProject.num(pid)
+    }
+    region := ctx.get("instance").text("id")
+    var rows: Json[] = []
+    for pid in byProject.keys() {
+        qty := byProject.num(pid)
+        if qty <= 0 { continue }
+        share := total > 0 ? qty / total : 0
+        projSlug := projectSlugs.getOr(pid, pid)
+        rows.push(Json {
+            date,
+            service: cat.text("service"),
+            region,
+            tags: Json { project: projSlug, projectId: pid },
+            currency: "USD",
+            amount: round6(billable * share * price),
+            usageAmount: round6(qty),
+            usageUnit: cat.text("unit")
+        })
+    }
+    return rows
+}
+
+func wrapStatsError(res: Json, org: string) Json {
+    if isPermissionError(res.num("status")) {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            isSetupError: true,
+            rows: [],
+            error: "The Sentry token cannot read usage stats for \"" + org + "\". Use an internal integration or personal token with the org:read scope."
+        }
+    }
+    return Json {
+        ok: false,
+        status: res.num("status"),
+        rows: [],
+        error: res.text("error"),
+        incompleteList: res.flag("incompleteList")
+    }
+}
+
+export func fetchSentryCostData(
+    ctx: Json,
+    httpService: HttpHostServices,
+    org: string,
+    rates: Json,
+    projectSlugs: Dict<string>,
+    costRange: Json,
+    nowMs: number,
+    fetchMonitorCounts: () => Json
+) Json {
+    effectiveNow := nowMs > 0 ? nowMs : now()
+    today := isoDate(effectiveNow)
+    earliest := isoDate(effectiveNow - (MAX_STATS_DAYS - 1) * DAY_MS)
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    inRange := (d: string) => d >= fromDate && d <= toDate
+
+    var rows: Json[] = []
+    cats := usageCategories()
+    region := ctx.get("instance").text("id")
+
+    for month in monthsCovering(fromDate, toDate) {
+        mStart := month.text("start")
+        mEnd := month.text("end")
+        if mStart > today { break }
+        monthLast := isoDate(isoMillis(dayStart(mEnd)) - DAY_MS)
+        last := monthLast < today ? monthLast : today
+        first := mStart < earliest ? earliest : mStart
+        if first > last { continue }
+        days := daysBetween(first, last)
+
+        planFee := rates.num("planFee")
+        if planFee > 0 && inRange(mStart) {
+            rows.push(Json {
+                date: mStart,
+                service: servicePlan(),
+                region,
+                currency: "USD",
+                amount: planFee
+            })
+        }
+
+        seriesRes := fetchStats(ctx, httpService, org, Json {
+            groupBy: ["category"],
+            outcome: ["accepted"],
+            start: dayStart(first),
+            end: dayEnd(last)
+        })
+        if !seriesRes.flag("ok") { return wrapStatsError(seriesRes, org) }
+
+        dailyRes := dailyByCategory(seriesRes.get("body"))
+        if !dailyRes.flag("ok") { return wrapStatsError(dailyRes, org) }
+        daily := dailyRes.get("daily")
+
+        var billableMap = Json {}
+        for cat in cats {
+            cKey := cat.text("key")
+            inc := rates.get(cKey).num("included")
+            billableMap = billableMap.set(cKey, billableByDay(days, daily, cKey, inc))
+        }
+
+        for d in days {
+            dayObj := daily.get(d)
+            if !inRange(d) || dayObj.kind() != "object" || dayObj.keys().length == 0 {
+                continue
+            }
+            pRes := fetchStats(ctx, httpService, org, Json {
+                groupBy: ["category", "project"],
+                outcome: ["accepted"],
+                start: dayStart(d),
+                end: dayEnd(d)
+            })
+            if !pRes.flag("ok") { return wrapStatsError(pRes, org) }
+            byCat := projectTotals(pRes.get("body"))
+            for cat in cats {
+                cKey := cat.text("key")
+                bDay := billableMap.get(cKey).num(d)
+                cRows := categoryRows(ctx, rates, projectSlugs, cat, d, bDay, byCat.get(cKey))
+                for cr in cRows { rows.push(cr) }
+            }
+        }
+
+        if mStart <= today && today < mEnd && inRange(mStart) {
+            mcRes := fetchMonitorCounts()
+            if !mcRes.flag("ok") {
+                st := mcRes.num("status")
+                if !isPermissionError(st) && st != 404 {
+                    return wrapStatsError(mcRes, org)
+                }
+            } else {
+                cronCount := mcRes.num("cron")
+                cronRate := rates.get("cronMonitors")
+                if cronCount > 0 && cronRate.get("price").kind() == "number" {
+                    rows.push(Json {
+                        date: mStart,
+                        service: serviceCronMonitors(),
+                        region,
+                        currency: "USD",
+                        amount: round6(max(0, cronCount - cronRate.num("included")) * cronRate.num("price")),
+                        usageAmount: cronCount,
+                        usageUnit: "Monitors"
+                    })
+                }
+                upCount := mcRes.num("uptime")
+                upRate := rates.get("uptimeMonitors")
+                if upCount > 0 && upRate.get("price").kind() == "number" {
+                    rows.push(Json {
+                        date: mStart,
+                        service: serviceUptimeMonitors(),
+                        region,
+                        currency: "USD",
+                        amount: round6(max(0, upCount - upRate.num("included")) * upRate.num("price")),
+                        usageAmount: upCount,
+                        usageUnit: "Monitors"
+                    })
+                }
+            }
+        }
+    }
+
+    return Json { ok: true, rows, error: "" }
+}
+
+export func fetchUsageSummary(
+    ctx: Json,
+    httpService: HttpHostServices,
+    org: string,
+    rates: Json,
+    projectSlugs: Dict<string>,
+    nowMs: number,
+    fetchMonitorCounts: () => Json
+) Json {
+    effectiveNow := nowMs > 0 ? nowMs : now()
+    today := isoDate(effectiveNow)
+    month := substring(today, 0, 7)
+    startIso := dayStart(month + "-01")
+    endIso := dayEnd(today)
+
+    byOutcomeRes := fetchStats(ctx, httpService, org, Json {
+        groupBy: ["category", "outcome"],
+        start: startIso,
+        end: endIso
+    })
+    if !byOutcomeRes.flag("ok") { return byOutcomeRes }
+
+    byProjRes := fetchStats(ctx, httpService, org, Json {
+        groupBy: ["category", "project"],
+        outcome: ["accepted"],
+        start: startIso,
+        end: endIso
+    })
+    byProjBody := byProjRes.flag("ok") ? byProjRes.get("body") : Json { groups: [] }
+
+    mcRes := fetchMonitorCounts()
+    hasMonitors := mcRes.flag("ok")
+
+    var totals = dict<Json>()
+    for g in byOutcomeRes.get("body").rows("groups") {
+        byObj := g.get("by")
+        cat := usageCategoryOf(byObj.text("category"))
+        if !cat.present() { continue }
+        cKey := cat.text("key")
+        qty := g.get("totals").num(QTY_KEY) / cat.num("divisor")
+        cur := totals.getOr(cKey, Json { accepted: 0, filtered: 0, rateLimited: 0 })
+        outcome := byObj.text("outcome")
+        if outcome == "accepted" {
+            cur = cur.set("accepted", jsonValue(cur.num("accepted") + qty))
+        } else if outcome == "filtered" {
+            cur = cur.set("filtered", jsonValue(cur.num("filtered") + qty))
+        } else if outcome == "rate_limited" {
+            cur = cur.set("rateLimited", jsonValue(cur.num("rateLimited") + qty))
+        }
+        totals.put(cKey, cur)
+    }
+
+    var categories: Json[] = []
+    var totalCost = rates.num("planFee")
+    for cat in usageCategories() {
+        cKey := cat.text("key")
+        if !totals.has(cKey) { continue }
+        t := totals.getOr(cKey, Json {})
+        if t.num("accepted") + t.num("filtered") + t.num("rateLimited") == 0 { continue }
+        r := rates.get(cKey)
+        billable := max(0, t.num("accepted") - r.num("included"))
+        var entry = Json {
+            key: cKey,
+            label: cat.text("service"),
+            unit: toLower(cat.text("unit")),
+            accepted: t.num("accepted"),
+            filtered: t.num("filtered"),
+            rateLimited: t.num("rateLimited"),
+            billable
+        }
+        if r.get("price").kind() == "number" {
+            c := round6(billable * r.num("price"))
+            totalCost = totalCost + c
+            entry = entry.set("cost", jsonValue(c))
+        }
+        categories.push(entry)
+    }
+
+    var summary = Json {
+        month,
+        categories,
+        totalCost: 0,
+        byProject: []
+    }
+
+    if hasMonitors {
+        cronCount := mcRes.num("cron")
+        upCount := mcRes.num("uptime")
+        summary = summary.set("monitors", Json { cron: cronCount, uptime: upCount })
+        if cronCount > 0 {
+            r := rates.get("cronMonitors")
+            billable := max(0, cronCount - r.num("included"))
+            var entry = Json {
+                key: "cronMonitors",
+                label: serviceCronMonitors(),
+                unit: "monitors",
+                accepted: cronCount,
+                filtered: 0,
+                rateLimited: 0,
+                billable
+            }
+            if r.get("price").kind() == "number" {
+                c := round6(billable * r.num("price"))
+                totalCost = totalCost + c
+                entry = entry.set("cost", jsonValue(c))
+            }
+            categories.push(entry)
+        }
+        if upCount > 0 {
+            r := rates.get("uptimeMonitors")
+            billable := max(0, upCount - r.num("included"))
+            var entry = Json {
+                key: "uptimeMonitors",
+                label: serviceUptimeMonitors(),
+                unit: "monitors",
+                accepted: upCount,
+                filtered: 0,
+                rateLimited: 0,
+                billable
+            }
+            if r.get("price").kind() == "number" {
+                c := round6(billable * r.num("price"))
+                totalCost = totalCost + c
+                entry = entry.set("cost", jsonValue(c))
+            }
+            categories.push(entry)
+        }
+        summary = summary.set("categories", jsonValue(categories))
+    }
+
+    summary = summary.set("totalCost", jsonValue(round6(totalCost)))
+
+    perProject := projectTotals(byProjBody)
+    var projIds: string[] = []
+    for cKey in perProject.keys() {
+        pMap := perProject.get(cKey)
+        if pMap.kind() != "object" { continue }
+        for pid in pMap.keys() {
+            if !includes(projIds, pid) { projIds.push(pid) }
+        }
+    }
+    var byProjRows: Json[] = []
+    for pid in projIds {
+        byProjRows.push(Json {
+            project: projectSlugs.getOr(pid, pid),
+            errors: perProject.get("errors").num(pid),
+            spans: perProject.get("spans").num(pid),
+            replays: perProject.get("replays").num(pid)
+        })
+    }
+    sortedProj := sorted(byProjRows, (a: Json, b: Json) => {
+        diffE := b.num("errors") - a.num("errors")
+        if diffE != 0 { return diffE }
+        return b.num("spans") - a.num("spans")
+    })
+    var top25: Json[] = []
+    var i = 0
+    for i < sortedProj.length && i < 25 {
+        top25.push(sortedProj[i])
+        i = i + 1
+    }
+    summary = summary.set("byProject", jsonValue(top25))
+
+    return Json { ok: true, summary, error: "" }
+}

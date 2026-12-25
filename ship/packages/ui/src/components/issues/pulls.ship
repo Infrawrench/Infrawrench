@@ -1,0 +1,75 @@
+import { readJson } from "std/json"
+import { orgRequest } from "../organization"
+import { externalLink } from "../records"
+
+// A finding whose fix is one Terraform edit: a smaller size, or the block's removal.
+export func pullChange(item: Json, kind: string) Json {
+    if kind == "oversized" {
+        size := item.get("recommendedSize").text("id")
+        return size == "" ? Json {} : Json { kind: "resize", recommendedSizeId: size }
+    }
+    idle := item.get("idle")
+    // An idle table wants a billing change, and a custom metric has no Terraform block.
+    removable := !idle.present() || (idle.flag("hasResource") && idle.text("action") == "remove")
+    return kind == "orphan" && removable ? Json { kind: "remove" } : Json {}
+}
+
+export func pullOptions(state: Json, finding: Json) Json {
+    github := state.get("github")
+    if !github.flag("allowPullRequests") || finding.get("change").text("kind") == "" || finding.text("sourceId") == "" { return Json {} }
+    link := github.get("links").get(finding.text("sourceKind") + ":" + finding.text("sourceId"))
+    if link.text("pullUrl") != "" { return Json { label: "PR #" + link.text("pullNumber"), url: link.text("pullUrl") } }
+    return Json { label: "Open PR" }
+}
+
+export func pullBody(finding: Json) Json {
+    return Json { sourceKind: finding.text("sourceKind"), sourceId: finding.text("sourceId"),
+        resourceId: finding.text("sourceId"), change: finding.get("change") }
+}
+
+export func previewPull(org: string, token: string, finding: Json) Json {
+    return readJson(orgRequest(org,token,"POST","/github-issues/pull-requests/preview",pullBody(finding).encode()))
+}
+
+export func openPull(org: string, token: string, finding: Json) Json {
+    result := readJson(orgRequest(org,token,"POST","/github-issues/pull-requests",pullBody(finding).encode()))
+    if result.text("error") != "" { return result }
+    pull := result.get("pullRequest")
+    if pull.num("number") <= 0 || externalLink(pull.text("url")) == "" { return Json { "error": "GitHub did not return the pull request." } }
+    return result
+}
+
+export func needsPermission(result: Json) bool {
+    return result.text("code") == "github_permission_required" && result.rows("permissions").length > 0
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { trackerState } from "./links"
+
+    [test]
+    func only_a_mechanical_fix_offers_a_pull_request() {
+        assertEq(pullChange(Json { recommendedSize: Json { id: "small" } },"oversized").text("recommendedSizeId"), "small")
+        assertEq(pullChange(Json {},"orphan").text("kind"), "remove")
+        assertEq(pullChange(Json { idle: Json { hasResource: true, action: "remove" } },"orphan").text("kind"), "remove")
+        assert(pullChange(Json { idle: Json { hasResource: true, action: "billing_mode" } },"orphan").text("kind") == "")
+        assert(pullChange(Json { idle: Json { hasResource: false, action: "remove" } },"orphan").text("kind") == "")
+        assert(pullChange(Json {},"extended_support").text("kind") == "")
+    }
+
+    [test]
+    func the_button_needs_the_setting_and_becomes_a_link_once_opened() {
+        finding := Json { sourceKind: "orphan", sourceId: "disk", change: Json { kind: "remove" } }
+        config := Json { settings: Json { enabled: true, pullRequestsEnabled: true } }
+        var none: Json[] = []
+        assertEq(pullOptions(Json { github: trackerState("github",true,config,none) },finding).text("label"), "Open PR")
+        assertEq(pullOptions(Json { github: trackerState("github",false,config,none) },finding).text("label"), "")
+        off := Json { settings: Json { enabled: true, pullRequestsEnabled: false } }
+        assertEq(pullOptions(Json { github: trackerState("github",true,off,none) },finding).text("label"), "")
+        link := Json { sourceKind: "orphan", sourceId: "disk", issueNumber: 4, repo: "acme/infra", state: "open",
+            pullRequestNumber: 9, pullRequestUrl: "https://github.com/acme/infra/pull/9" }
+        opened := pullOptions(Json { github: trackerState("github",true,config,[link]) },finding)
+        assertEq(opened.text("label") + " " + opened.text("url"), "PR #9 https://github.com/acme/infra/pull/9")
+    }
+}

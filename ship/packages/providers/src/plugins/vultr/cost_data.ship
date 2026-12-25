@@ -1,0 +1,153 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { trim, toLower, substring } from "std/str"
+import { min, round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, Dict } from "std/collections"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { vultrGet, vultrAll } from "./api"
+
+func dayMs() number { return 86400000 }
+
+func utcDay(ms: number) string {
+    iso := isoFromMillis(ms)
+    return iso != "" ? substring(iso, 0, 10) : ""
+}
+
+func dayStart(iso: string) Json {
+    if iso == "" { return jsonValue(null) }
+    t := isoMillis(iso)
+    if !finite(t) { return jsonValue(null) }
+    day := utcDay(t)
+    if day == "" { return jsonValue(null) }
+    start := isoMillis(day + "T00:00:00Z")
+    return finite(start) ? jsonValue(start) : jsonValue(null)
+}
+
+export func itemDays(item: Json, capMs: Json) string[] {
+    startVal := dayStart(item.text("start_date"))
+    if startVal.kind() != "number" { return [] }
+    start := startVal.asNum()
+    endDateStr := item.text("end_date")
+    endVal := dayStart(endDateStr)
+    var end = endVal.kind() == "number" ? endVal.asNum() : start
+    if endDateStr != "" && testPattern("T00:00:00", "", endDateStr) && end > start {
+        end = end - dayMs()
+    }
+    if capMs.kind() == "number" && finite(capMs.asNum()) {
+        end = min(end, capMs.asNum())
+    }
+    if end < start { end = start }
+    var days: string[] = []
+    var t = start
+    for t <= end && days.length < 400 {
+        days.push(utcDay(t))
+        t = t + dayMs()
+    }
+    return days
+}
+
+func itemTotal(item: Json) number {
+    val := item.get("total")
+    if val.kind() == "number" { return finite(val.asNum()) ? val.asNum() : 0 }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+export func chargeTypeOf(item: Json) string {
+    combined := toLower(item.text("product") + " " + item.text("description"))
+    if testPattern("\\btax\\b|\\bvat\\b|\\bgst\\b", "", combined) { return "tax" }
+    if itemTotal(item) < 0 { return "credit" }
+    return "usage"
+}
+
+export func serviceOf(item: Json) string {
+    prod := item.text("product")
+    if trim(prod) != "" { return trim(prod) }
+    desc := item.text("description")
+    if trim(desc) != "" { return trim(desc) }
+    return "Other"
+}
+
+func addCostItem(rowsMap: Dict<Json>, rowOrder: string[], costRange: Json, item: Json, capMs: Json) void {
+    total := itemTotal(item)
+    if !finite(total) || total == 0 { return }
+    days := itemDays(item, capMs)
+    if days.length == 0 { return }
+    perDay := total / days.length
+    service := serviceOf(item)
+    chargeType := chargeTypeOf(item)
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    for date in days {
+        if date < fromDate || date > toDate { continue }
+        key := date + "|" + service + "|" + chargeType
+        if rowsMap.has(key) {
+            existing := rowsMap.getOr(key, Json {})
+            rowsMap.put(key, existing.set("amount", jsonValue(existing.num("amount") + perDay)))
+        } else {
+            var row = Json {
+                date,
+                service,
+                currency: "USD",
+                amount: perDay
+            }
+            if chargeType != "usage" {
+                row = row.set("chargeType", jsonValue(chargeType))
+            }
+            rowsMap.put(key, row)
+            rowOrder.push(key)
+        }
+    }
+}
+
+export func fetchVultrCostData(cfg: Json, http: HttpHostServices, costRange: Json, nowMs: number) Json {
+    currentNow := nowMs > 0 ? nowMs : now()
+    rowsMap := dict<Json>()
+    var rowOrder: string[] = []
+    fromMs := isoMillis(costRange.text("fromDate") + "T00:00:00Z")
+    toMs := isoMillis(costRange.text("toDate") + "T00:00:00Z")
+
+    invRes := vultrAll(cfg, http, "/billing/invoices", "billing_invoices", Json {})
+    if !invRes.flag("ok") { return invRes }
+
+    for inv in invRes.rows("items") {
+        t := isoMillis(inv.text("date"))
+        if !finite(t) || t < fromMs - 7 * dayMs() || t > toMs + 45 * dayMs() {
+            continue
+        }
+        invId := inv.get("id").asText()
+        itemsRes := vultrAll(cfg, http, "/billing/invoices/" + invId + "/items", "invoice_items", Json {})
+        if !itemsRes.flag("ok") { return itemsRes }
+        for item in itemsRes.rows("items") {
+            addCostItem(rowsMap, rowOrder, costRange, item, jsonValue(null))
+        }
+    }
+
+    todayStart := dayStart(isoFromMillis(currentNow))
+    today := todayStart.kind() == "number" ? todayStart.asNum() : currentNow
+    if today >= fromMs {
+        pendingPath := "/billing/pending-charges"
+        pendingRes := vultrGet(cfg, http, pendingPath, Json {})
+        if !pendingRes.flag("ok") { return pendingRes }
+        checked := requireListPage(pendingRes.get("body"), "Vultr", pendingPath, "pending_charges")
+        if !checked.flag("ok") {
+            return Json { ok: false, incompleteList: true, status: 0, error: checked.text("error") }
+        }
+        for item in checked.rows("items") {
+            addCostItem(rowsMap, rowOrder, costRange, item, jsonValue(today))
+        }
+    }
+
+    var built: Json[] = []
+    for k in rowOrder {
+        r := rowsMap.getOr(k, Json {})
+        rounded := round(r.num("amount") * 1000000) / 1000000
+        built.push(r.set("amount", jsonValue(rounded)))
+    }
+    return Json { ok: true, rows: built }
+}

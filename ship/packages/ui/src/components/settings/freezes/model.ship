@@ -1,0 +1,127 @@
+import { contains, trim, replace } from "std/str"
+import { isoMillis, localDateTimeIso } from "std/time"
+import { dateLabel } from "../../records"
+
+export func freezeStatus(row: Json, time: number) string {
+    if !row.flag("active") { return "Ended" }
+    if isoMillis(row.text("startsAt")) > time { return "Scheduled" }
+    end := row.text("endsAt")
+    return end == "" || isoMillis(end) > time ? "In effect" : "Ended"
+}
+
+export func freezeDate(iso: string) string {
+    if iso == "" { return "—" }
+    // AppKit supplies a literal "at" and a padded 24-hour clock in some locales.
+    text := replace(dateLabel(iso,"short-instant")," at ",", ")
+    return contains(text,", 00") ? text : replace(text,", 0",", ")
+}
+
+export func freezePayload(draft: Json) Json {
+    name := trim(draft.text("name"))
+    if name == "" { return Json { error: "Name is required" } }
+    var payload = Json { name }
+    reason := trim(draft.text("reason"))
+    if reason != "" { payload = payload.set("reason",reason) }
+    // Empty times are intentionally omitted. The server supplies "now" and
+    // leaves an open-ended window running until it is explicitly ended.
+    for key in ["startsAt","endsAt"] {
+        value := draft.text(key)
+        if value != "" {
+            stamp := localDateTimeIso(value)
+            if stamp == "" { return Json { error: "Invalid time value" } }
+            payload = payload.set(key,stamp)
+        }
+    }
+    return payload
+}
+
+export func freezeLoadIssue(result: Json) string {
+    if result.text("error") != "" { return result.text("error") }
+    if result.kind() != "array" { return "Failed to load freeze windows" }
+    for row in result.list() {
+        if row.text("id") == "" || row.text("name") == "" || row.get("active").kind() != "boolean" { return "Failed to load freeze windows" }
+    }
+    return ""
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson, jsonValue } from "std/json"
+    import { localDateTimeValue } from "std/time"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func sampleFreeze() Json {
+        return Json {
+            id: "window",
+            name: "Deployment",
+            active: true,
+            startsAt: "2030-01-02T12:00:00.000Z",
+            endsAt: "2030-01-04T12:00:00.000Z"
+        }
+    }
+
+    [test]
+    func omits_optional_blanks_and_round_trips_local_date_and_time_in_each_season() {
+        assert(freezePayload(Json { name: "   " }).equivalent(Json { error: "Name is required" }))
+        assert(freezePayload(Json { name: "  Launch ", reason: " ", startsAt: "", endsAt: "" }).equivalent(Json {
+            name: "Launch"
+        }))
+
+        start := "2030-01-02T09:30"
+        finish := "2030-07-31T17:00"
+        payload := freezePayload(Json {
+            name: "  Launch ",
+            reason: "  \"QA\" & packaging ",
+            startsAt: start,
+            endsAt: finish
+        })
+        assert(payload.equivalent(Json {
+            name: "Launch",
+            reason: "\"QA\" & packaging",
+            startsAt: localDateTimeIso(start),
+            endsAt: localDateTimeIso(finish)
+        }))
+        assertEq(localDateTimeValue(isoMillis(payload.text("startsAt"))), start)
+        assertEq(localDateTimeValue(isoMillis(payload.text("endsAt"))), finish)
+
+        for key in ["startsAt", "endsAt"] {
+            assert(freezePayload(Json { name: "Launch" }.set(key, "invalid")).equivalent(Json {
+                error: "Invalid time value"
+            }))
+        }
+    }
+
+    [test]
+    func distinguishes_future_active_expired_ended_and_open_ended_windows() {
+        item := sampleFreeze()
+        start := isoMillis(item.text("startsAt"))
+        end := isoMillis(item.text("endsAt"))
+        assertEq(freezeStatus(item, start - 1), "Scheduled")
+        assertEq(freezeStatus(item, start), "In effect")
+        assertEq(freezeStatus(item, end - 1), "In effect")
+        assertEq(freezeStatus(item, end), "Ended")
+        assertEq(freezeStatus(item.set("endsAt", jsonValue(null)), end), "In effect")
+        assertEq(freezeStatus(item.set("active", false), start - 1), "Ended")
+        assertEq(freezeDate(""), "—")
+        assertContains(freezeDate(item.text("startsAt")), "2030")
+    }
+
+    [test]
+    func separates_empty_result_from_incomplete_or_failed_response() {
+        item := sampleFreeze()
+        assertEq(freezeLoadIssue(readJson("[]")), "")
+        assertEq(freezeLoadIssue(jsonValue([item])), "")
+        assertEq(freezeLoadIssue(Json { error: "Schedule unavailable" }), "Schedule unavailable")
+
+        badValues := [
+            jsonValue(null),
+            Json {},
+            jsonValue([Json {}]),
+            jsonValue([item.set("id", "")]),
+            jsonValue([item.set("active", "false")])
+        ]
+        for bad in badValues {
+            assertEq(freezeLoadIssue(bad), "Failed to load freeze windows")
+        }
+    }
+}

@@ -1,0 +1,190 @@
+import { jsonValue } from "std/json"
+import { round, finite, min } from "std/math"
+import { dict, sorted, slice } from "std/collections"
+import { compareLabels, numberText } from "std/intl"
+import { listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ddGet, ddRequireListPage } from "./api"
+
+export func CUSTOM_METRIC_MONTHLY_USD() number { return 0.05 }
+export func MAX_UNUSED_METRIC_FINDINGS() number { return 100 }
+func PAGE_SIZE() number { return 10000 }
+func MAX_PAGES() number { return 20 }
+func METRICS_PATH() string { return "/api/v2/metrics" }
+
+export func listMetrics(cfg: Json, httpService: HttpHostServices, filters: Json) Json {
+    out := dict<Json>()
+    var order: string[] = []
+    var cursor = ""
+    var page = 0
+    for page < MAX_PAGES() {
+        var query = filters.kind() == "object" ? filters : Json {}
+        query = query.set("include", jsonValue("metric_volumes"))
+        query = query.set("page[size]", jsonValue(PAGE_SIZE()))
+        if cursor != "" {
+            query = query.set("page[cursor]", jsonValue(cursor))
+        }
+        res := ddGet(cfg, httpService, METRICS_PATH(), query)
+        if !res.flag("ok") {
+            if res.num("status") == 403 {
+                return Json {
+                    ok: false,
+                    status: 403,
+                    idleFindingAccessError: true,
+                    error: "Datadog refused the metrics list: the application key needs the metrics_read scope."
+                }
+            }
+            return res
+        }
+        body := res.get("body")
+        volumes := dict<Json>()
+        for inc in body.rows("included") {
+            if inc.text("type") == "metric_volumes" && inc.text("id") != "" {
+                volumes.put(inc.text("id"), inc.get("attributes"))
+            }
+        }
+        pageRes := ddRequireListPage(body, METRICS_PATH(), "data")
+        if !pageRes.flag("ok") { return pageRes }
+        for item in pageRes.rows("items") {
+            id := item.text("id")
+            if id == "" { continue }
+            v := volumes.getOr(id, Json {})
+            idxNode := v.get("indexed_volume")
+            ingNode := v.get("ingested_volume")
+            indexedVal := idxNode.kind() == "number" && finite(idxNode.asNum()) ? idxNode : jsonValue(null)
+            ingestedVal := ingNode.kind() == "number" && finite(ingNode.asNum()) ? ingNode : jsonValue(null)
+            if !out.has(id) { order.push(id) }
+            out.put(id, Json { name: id, indexed: indexedVal, ingested: ingestedVal })
+        }
+        cursor = body.get("meta").get("pagination").text("next_cursor")
+        if cursor == "" {
+            var items: Json[] = []
+            for k in order { items.push(out.getOr(k, Json {})) }
+            return Json { ok: true, items }
+        }
+        page = page + 1
+    }
+    errVal := listTruncatedError("Datadog", METRICS_PATH(), order.length, MAX_PAGES(), 0)
+    return Json {
+        ok: false,
+        incompleteList: true,
+        status: 0,
+        error: errVal.errorMessage()
+    }
+}
+
+export func fetchDatadogIdleFindings(cfg: Json, httpService: HttpHostServices, apiUrl: string, request: Json) Json {
+    rule := request.get("rules").get("unused-custom-metric")
+    if rule.kind() != "object" {
+        return Json { ok: true, findings: [] }
+    }
+    thresholds := rule.get("thresholds")
+    daysNode := thresholds.get("notQueriedDays")
+    days := round(daysNode.kind() == "number" ? daysNode.asNum() : 30)
+    minNode := thresholds.get("minIndexedSeries")
+    minSeries := minNode.kind() == "number" ? minNode.asNum() : 1
+
+    base := Json {
+        "filter[queried]": false,
+        "filter[queried][window][seconds]": days * 86400,
+        "filter[is_configurable]": true,
+        "window[seconds]": 86400
+    }
+    unqueriedRes := listMetrics(cfg, httpService, base)
+    if !unqueriedRes.flag("ok") { return unqueriedRes }
+    unqueried := unqueriedRes.rows("items")
+    if unqueried.length == 0 {
+        return Json { ok: true, findings: [] }
+    }
+
+    usedRes := listMetrics(cfg, httpService, base.set("filter[related_assets]", jsonValue(true)))
+    if !usedRes.flag("ok") { return usedRes }
+    usedSet := dict<bool>()
+    for u in usedRes.rows("items") {
+        usedSet.put(u.text("name"), true)
+    }
+
+    var filtered: Json[] = []
+    for m in unqueried {
+        name := m.text("name")
+        if usedSet.has(name) { continue }
+        idxNode := m.get("indexed")
+        idxNum := idxNode.kind() == "number" ? idxNode.asNum() : 0
+        if idxNum < minSeries { continue }
+        filtered.push(m)
+    }
+
+    ordered := sorted(filtered, (a: Json, b: Json) => {
+        ai := a.get("indexed").kind() == "number" ? a.num("indexed") : 0
+        bi := b.get("indexed").kind() == "number" ? b.num("indexed") : 0
+        if bi != ai { return bi - ai }
+        return compareLabels(a.text("name"), b.text("name"))
+    })
+    top := slice(ordered, 0, min(MAX_UNUSED_METRIC_FINDINGS(), ordered.length))
+
+    var findings: Json[] = []
+    for m in top {
+        name := m.text("name")
+        idxNode := m.get("indexed")
+        hasIndexed := idxNode.kind() == "number"
+        idxVal := hasIndexed ? idxNode.asNum() : 0
+        reasonSuffix := hasIndexed
+            ? ", while indexing " + numberText(round(idxVal), "en-US", "", 0, 0) + " series"
+            : ""
+        estimate := hasIndexed && idxVal > 0
+            ? Json {
+                monthlyAmount: round(idxVal * CUSTOM_METRIC_MONTHLY_USD() * 100) / 100,
+                currency: "USD",
+                basis: "list-price",
+                note: "At $5 per 100 custom metrics a month. Metrics inside your plan's included allotment save nothing."
+            }
+            : jsonValue(null)
+
+        findings.push(Json {
+            ruleId: "unused-custom-metric",
+            subjectKey: name,
+            resourceId: null,
+            resourceTypeId: null,
+            displayName: name,
+            subjectLabel: "Custom metric",
+            reason: "Not queried in " + days + " days and used by no dashboard, monitor, notebook or SLO" + reasonSuffix,
+            evidence: [
+                Json {
+                    metric: "filter[queried]",
+                    label: "Queried in the last " + days + " days",
+                    statistic: "count",
+                    value: 0,
+                    unit: "count",
+                    threshold: 0,
+                    comparison: "atMost"
+                },
+                Json {
+                    metric: "filter[related_assets]",
+                    label: "Dashboards, monitors, notebooks and SLOs using it",
+                    statistic: "count",
+                    value: 0,
+                    unit: "count"
+                },
+                Json {
+                    metric: "indexed_volume",
+                    label: "Indexed series (hourly average)",
+                    statistic: "average",
+                    value: m.get("indexed"),
+                    unit: "count",
+                    threshold: minSeries,
+                    comparison: "atLeast"
+                },
+                Json {
+                    metric: "ingested_volume",
+                    label: "Ingested series (hourly average)",
+                    statistic: "average",
+                    value: m.get("ingested"),
+                    unit: "count"
+                }
+            ],
+            estimate,
+            fields: Json { apiUrl }
+        })
+    }
+    return Json { ok: true, findings }
+}

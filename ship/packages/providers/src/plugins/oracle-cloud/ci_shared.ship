@@ -1,0 +1,426 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, toLower, substring, len, contains, stripPrefix, stripSuffix
+} from "std/str"
+import { now, sleep, isoFromMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { Dict, dict, includes } from "std/collections"
+import { ciComputeKey } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ociGet, ociRequest, ociListAll, isAuthorizationGap } from "./api"
+import { invHomeRegion, invAvailabilityDomains } from "./inventory"
+
+export func networkName() string {
+    return "infrawrench-ci"
+}
+
+export func networkTag() string {
+    return "infrawrench-ci-network"
+}
+
+func vcnCidr() string {
+    return "10.231.0.0/16"
+}
+
+func subnetCidr() string {
+    return "10.231.0.0/20"
+}
+
+export func ciCompartment(apiCfg: Json) string {
+    return apiCfg.text("tenancyOcid")
+}
+
+func sanitizeTagKey(raw: string) string {
+    var out = ""
+    n := len(raw)
+    var i = 0
+    for i < n && i < 100 {
+        ch := substring(raw, i, i + 1)
+        if ch == "." || ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
+            out = out + "-"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+export func freeformTags(tags: Json) Json {
+    var out = Json {}
+    if tags.kind() != "object" { return out }
+    var count = 0
+    for k in tags.keys() {
+        if count >= 10 { break }
+        v := tags.text(k)
+        trimmedVal := len(v) > 256 ? substring(v, 0, 256) : v
+        out = out.set(sanitizeTagKey(k), jsonValue(trimmedVal))
+        count = count + 1
+    }
+    return out
+}
+
+export func retryToken(parts: string[]) string {
+    return "iwci-" + ciComputeKey(Json { tags: Json {}, name: join(parts, "\u0000") })
+}
+
+func waitAvailable(
+    apiCfg: Json,
+    http: HttpHostServices,
+    region: string,
+    path: string,
+    first: Json,
+    what: string
+) Json {
+    var current = first
+    var i = 0
+    for current.text("lifecycleState") == "PROVISIONING" && i < 30 {
+        sleep(2000)
+        r := ociGet(apiCfg, http, "iaas", region, path, Json {})
+        if !r.flag("ok") { return Json { ok: false, data: null, error: r.text("error") } }
+        current = r.get("data")
+        i = i + 1
+    }
+    st := current.text("lifecycleState")
+    if st != "" && st != "AVAILABLE" {
+        return Json {
+            ok: false,
+            data: null,
+            error: "The CI network's " + what + " is " + st + ", not AVAILABLE."
+        }
+    }
+    return Json { ok: true, data: current, error: "" }
+}
+
+export func findNetwork(apiCfg: Json, http: HttpHostServices, region: string) Json {
+    compartmentId := ciCompartment(apiCfg)
+    vRes := ociListAll(apiCfg, http, Json {
+        service: "iaas",
+        region,
+        path: "/20160918/vcns",
+        query: Json { compartmentId, displayName: networkName(), lifecycleState: "AVAILABLE", limit: 50 }
+    }, 100)
+    if !vRes.flag("ok") {
+        return Json { ok: false, vcn: null, subnetId: "", status: vRes.num("status"), code: vRes.text("code"), error: vRes.text("error") }
+    }
+    vcns := vRes.rows("items")
+    if vcns.length == 0 {
+        return Json { ok: true, vcn: null, subnetId: "", error: "" }
+    }
+    vcn := vcns[0]
+    sRes := ociListAll(apiCfg, http, Json {
+        service: "iaas",
+        region,
+        path: "/20160918/subnets",
+        query: Json { compartmentId, vcnId: vcn.text("id"), displayName: networkName(), limit: 50 }
+    }, 100)
+    if !sRes.flag("ok") {
+        return Json { ok: false, vcn: null, subnetId: "", status: sRes.num("status"), code: sRes.text("code"), error: sRes.text("error") }
+    }
+    for s in sRes.rows("items") {
+        if s.text("lifecycleState") == "AVAILABLE" {
+            return Json { ok: true, vcn, subnetId: s.text("id"), error: "" }
+        }
+    }
+    return Json { ok: true, vcn, subnetId: "", error: "" }
+}
+
+export func ensureNetwork(apiCfg: Json, http: HttpHostServices, region: string) Json {
+    found := findNetwork(apiCfg, http, region)
+    if !found.flag("ok") { return Json { ok: false, subnetId: "", error: found.text("error") } }
+    if found.text("subnetId") != "" {
+        return Json { ok: true, subnetId: found.text("subnetId"), error: "" }
+    }
+    compartmentId := ciCompartment(apiCfg)
+    var tags = Json {}
+    tags = tags.set(networkTag(), jsonValue("true"))
+
+    var vcn = found.get("vcn")
+    if vcn.kind() != "object" {
+        day := substring(isoFromMillis(now()), 0, 10)
+        madeRes := ociRequest(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            method: "POST",
+            path: "/20160918/vcns",
+            body: Json {
+                compartmentId,
+                displayName: networkName(),
+                cidrBlocks: [vcnCidr()],
+                freeformTags: tags
+            },
+            headers: Json { "opc-retry-token": retryToken(["vcn", compartmentId, region, day]) }
+        })
+        if !madeRes.flag("ok") { return Json { ok: false, subnetId: "", error: madeRes.text("error") } }
+        made := madeRes.get("data")
+        waitRes := waitAvailable(apiCfg, http, region, "/20160918/vcns/" + made.text("id"), made, "VCN")
+        if !waitRes.flag("ok") { return Json { ok: false, subnetId: "", error: waitRes.text("error") } }
+        vcn = waitRes.get("data")
+    }
+    if vcn.text("defaultRouteTableId") == "" || vcn.text("defaultSecurityListId") == "" {
+        r := ociGet(apiCfg, http, "iaas", region, "/20160918/vcns/" + vcn.text("id"), Json {})
+        if !r.flag("ok") { return Json { ok: false, subnetId: "", error: r.text("error") } }
+        vcn = r.get("data")
+    }
+    routeTableId := vcn.text("defaultRouteTableId")
+    securityListId := vcn.text("defaultSecurityListId")
+    if routeTableId == "" || securityListId == "" {
+        return Json {
+            ok: false,
+            subnetId: "",
+            error: "OCI gave the CI network's VCN no default route table or security list."
+        }
+    }
+
+    gwRes := ociListAll(apiCfg, http, Json {
+        service: "iaas",
+        region,
+        path: "/20160918/internetGateways",
+        query: Json { compartmentId, vcnId: vcn.text("id"), limit: 50 }
+    }, 100)
+    if !gwRes.flag("ok") { return Json { ok: false, subnetId: "", error: gwRes.text("error") } }
+    var gatewayId = ""
+    for g in gwRes.rows("items") {
+        st := g.text("lifecycleState")
+        if st == "AVAILABLE" || st == "PROVISIONING" {
+            gatewayId = g.text("id")
+            break
+        }
+    }
+    if gatewayId == "" {
+        mkGw := ociRequest(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            method: "POST",
+            path: "/20160918/internetGateways",
+            body: Json {
+                compartmentId,
+                vcnId: vcn.text("id"),
+                displayName: networkName(),
+                isEnabled: true,
+                freeformTags: tags
+            },
+            headers: Json { "opc-retry-token": retryToken(["igw", vcn.text("id")]) }
+        })
+        if !mkGw.flag("ok") { return Json { ok: false, subnetId: "", error: mkGw.text("error") } }
+        gatewayId = mkGw.get("data").text("id")
+    }
+
+    slRes := ociRequest(apiCfg, http, Json {
+        service: "iaas",
+        region,
+        method: "PUT",
+        path: "/20160918/securityLists/" + securityListId,
+        body: Json {
+            ingressSecurityRules: [],
+            egressSecurityRules: [
+                Json {
+                    destination: "0.0.0.0/0",
+                    destinationType: "CIDR_BLOCK",
+                    protocol: "all",
+                    isStateless: false
+                }
+            ]
+        }
+    })
+    if !slRes.flag("ok") { return Json { ok: false, subnetId: "", error: slRes.text("error") } }
+
+    rtRes := ociRequest(apiCfg, http, Json {
+        service: "iaas",
+        region,
+        method: "PUT",
+        path: "/20160918/routeTables/" + routeTableId,
+        body: Json {
+            routeRules: [
+                Json {
+                    destination: "0.0.0.0/0",
+                    destinationType: "CIDR_BLOCK",
+                    networkEntityId: gatewayId
+                }
+            ]
+        }
+    })
+    if !rtRes.flag("ok") { return Json { ok: false, subnetId: "", error: rtRes.text("error") } }
+
+    subRes := ociRequest(apiCfg, http, Json {
+        service: "iaas",
+        region,
+        method: "POST",
+        path: "/20160918/subnets",
+        body: Json {
+            compartmentId,
+            vcnId: vcn.text("id"),
+            displayName: networkName(),
+            cidrBlock: subnetCidr(),
+            prohibitPublicIpOnVnic: false,
+            routeTableId,
+            securityListIds: [securityListId],
+            freeformTags: tags
+        },
+        headers: Json { "opc-retry-token": retryToken(["subnet", vcn.text("id")]) }
+    })
+    if !subRes.flag("ok") { return Json { ok: false, subnetId: "", error: subRes.text("error") } }
+    sub := subRes.get("data")
+    ready := waitAvailable(apiCfg, http, region, "/20160918/subnets/" + sub.text("id"), sub, "subnet")
+    if !ready.flag("ok") { return Json { ok: false, subnetId: "", error: ready.text("error") } }
+    return Json { ok: true, subnetId: ready.get("data").text("id"), error: "" }
+}
+
+export func availabilityDomains(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, region: string) Json {
+    adRes := invAvailabilityDomains(apiCfg, inv, http, region)
+    if !adRes.flag("ok") { return Json { ok: false, ads: [], error: adRes.text("error") } }
+    ads := adRes.rows("ads")
+    if ads.length == 0 {
+        return Json { ok: false, ads: [], error: "OCI lists no availability domains in " + region + "." }
+    }
+    return Json { ok: true, ads, error: "" }
+}
+
+// ---------------------------------------------------------------------------
+// Permissions
+
+func verbRank(verb: string) number {
+    v := toLower(verb)
+    if v == "inspect" { return 0 }
+    if v == "read" { return 1 }
+    if v == "use" { return 2 }
+    if v == "manage" { return 3 }
+    return -1
+}
+
+export func grantStatement(grant: Json) string {
+    return "Allow group <group> to " + grant.text("verb") + " " + grant.text("resource") + " in tenancy"
+}
+
+export func missingOf(grant: Json) Json {
+    return Json { permission: grantStatement(grant), label: grant.text("label") }
+}
+
+export func parseStatement(text: string) Json {
+    matches := findMatches(
+        "^\\s*allow\\s+(.+?)\\s+to\\s+(inspect|read|use|manage)\\s+([a-z0-9-]+)\\s+in\\s+(tenancy|compartment\\b.*?)(?:\\s+where\\b.*)?\\s*$",
+        "is",
+        text
+    ).list()
+    if matches.length == 0 { return jsonValue(null) }
+    parts := matches[0].list()
+    if parts.length < 5 { return jsonValue(null) }
+    subject := trim(parts[1].asText())
+    verbText := toLower(parts[2].asText())
+    resText := toLower(parts[3].asText())
+    scopeText := toLower(trim(parts[4].asText()))
+
+    var groupNames: string[] = []
+    var groupIds: string[] = []
+    var anyUser = testPattern("^any-user$", "i", subject)
+    if !anyUser {
+        for rawPart in split(subject, ",") {
+            p := trim(rawPart)
+            byId := findMatches("^group\\s+id\\s+(\\S+)$", "i", p).list()
+            if byId.length > 0 && byId[0].list().length > 1 {
+                groupIds.push(byId[0].list()[1].asText())
+                continue
+            }
+            byName := findMatches("^group\\s+(.+)$", "i", p).list()
+            if byName.length > 0 && byName[0].list().length > 1 {
+                segs := split(byName[0].list()[1].asText(), "/")
+                lastSeg := trim(segs[segs.length - 1])
+                unquoted := stripSuffix(stripPrefix(lastSeg, "'"), "'")
+                groupNames.push(toLower(unquoted))
+            } else if testPattern("^any-user$", "i", p) {
+                anyUser = true
+            }
+        }
+    }
+    return Json {
+        subjects: Json { anyUser, groupNames, groupIds },
+        verb: verbRank(verbText),
+        resource: resText,
+        tenancy: scopeText == "tenancy"
+    }
+}
+
+export func statementGrants(statement: Json, grant: Json, groups: Dict<string>) bool {
+    if !statement.flag("tenancy") { return false }
+    if statement.num("verb") < verbRank(grant.text("verb")) { return false }
+    res := statement.text("resource")
+    if res != "all-resources" && res != grant.text("resource") { return false }
+    subs := statement.get("subjects")
+    if subs.flag("anyUser") { return true }
+    for gid in subs.rows("groupIds") {
+        if groups.has(gid.asText()) { return true }
+    }
+    names := groups.values()
+    for gname in subs.rows("groupNames") {
+        if includes(names, gname.asText()) { return true }
+    }
+    return false
+}
+
+// Returns Json { ok: bool, readable: bool, missing: Json[], error: string }.
+export func missingPolicies(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, needed: Json[]) Json {
+    home := invHomeRegion(inv)
+    tenancy := apiCfg.text("tenancyOcid")
+    memRes := ociListAll(apiCfg, http, Json {
+        service: "identity",
+        region: home,
+        path: "/20160918/userGroupMemberships",
+        query: Json { compartmentId: tenancy, userId: apiCfg.text("userOcid"), limit: 1000 }
+    }, 100)
+    if !memRes.flag("ok") {
+        if isAuthorizationGap(memRes) { return Json { ok: true, readable: false, missing: [], error: "" } }
+        return Json { ok: false, readable: false, missing: [], error: memRes.text("error") }
+    }
+    grpRes := ociListAll(apiCfg, http, Json {
+        service: "identity",
+        region: home,
+        path: "/20160918/groups",
+        query: Json { compartmentId: tenancy, limit: 1000 }
+    }, 100)
+    if !grpRes.flag("ok") {
+        if isAuthorizationGap(grpRes) { return Json { ok: true, readable: false, missing: [], error: "" } }
+        return Json { ok: false, readable: false, missing: [], error: grpRes.text("error") }
+    }
+    polRes := ociListAll(apiCfg, http, Json {
+        service: "identity",
+        region: home,
+        path: "/20160918/policies",
+        query: Json { compartmentId: tenancy, limit: 1000 }
+    }, 100)
+    if !polRes.flag("ok") {
+        if isAuthorizationGap(polRes) { return Json { ok: true, readable: false, missing: [], error: "" } }
+        return Json { ok: false, readable: false, missing: [], error: polRes.text("error") }
+    }
+    nameOf := dict<string>()
+    for g in grpRes.rows("items") {
+        nameOf.put(g.text("id"), toLower(g.text("name")))
+    }
+    mine := dict<string>()
+    for m in memRes.rows("items") {
+        st := m.text("lifecycleState")
+        if st != "" && st != "ACTIVE" { continue }
+        gid := m.text("groupId")
+        mine.put(gid, nameOf.getOr(gid, ""))
+    }
+    var statements: Json[] = []
+    for p in polRes.rows("items") {
+        st := p.text("lifecycleState")
+        if st != "" && st != "ACTIVE" { continue }
+        for sText in p.rows("statements") {
+            parsed := parseStatement(sText.asText())
+            if parsed.kind() == "object" { statements.push(parsed) }
+        }
+    }
+    var missing: Json[] = []
+    for grant in needed {
+        var granted = false
+        for s in statements {
+            if statementGrants(s, grant, mine) {
+                granted = true
+                break
+            }
+        }
+        if !granted { missing.push(grant) }
+    }
+    return Json { ok: true, readable: true, missing, error: "" }
+}

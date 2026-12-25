@@ -1,0 +1,146 @@
+import { now } from "std/time"
+import { jsonField, jsonArrayItems, jsonSubArray } from "std/json"
+import { uuid } from "std/crypto"
+import { toggleChoice } from "../services/form"
+import { kindButton, calendarRange, monthLayout, loadMonth, subscriptions } from "./model"
+import { Agenda, CalendarGrid } from "./Grid"
+import { FeedList } from "./Feeds"
+
+func Filter(kind: string, toggle: () => void) {
+    shown := jsonField(kind,"shown") == "true"
+    return (
+        <button class={kindButton(shown) + " flex gap-1 items-center"} ariaPressed={shown} onClick={toggle}>
+            <span>{jsonField(kind,"label")}</span>
+            {shown && jsonField(kind,"empty") == "true" ? (<span class="text-on-surface-faint">(none)</span>) : null}
+        </button>
+    )
+}
+
+func tabStyle(selected: bool) string {
+    return "px-3 py-1.5 text-xs " + (selected ? "bg-surface-overlay text-on-surface" : "text-on-surface-tertiary hover:text-on-surface-secondary")
+}
+
+export func CalendarPanel(org: string, token: string, workspace: number, write: bool) {
+    var scope = ""
+    var tab = "Month"
+    var stamp = 0
+    var offset = 0
+    var hidden = "[]"
+    var selection = ""
+    var requested = ""
+    var request = 0
+    var view = ""
+    var issue = ""
+    var ready = false
+    var feedInstance = ""
+    var feeds = ""
+    var fetching = false
+    var refresh = false
+    context := org + "/" + workspace
+    local := org == "" || token == ""
+    if scope != context {
+        scope = context
+        stamp = now()
+        offset = 0
+        hidden = "[]"
+        selection = ""
+        tab = "Month"
+        view = ""
+        requested = ""
+        issue = ""
+        ready = false
+        feedInstance = uuid()
+        feeds = ""
+        fetching = false
+        refresh = true
+    }
+    windowData := calendarRange(stamp,offset,hidden)
+    if !local && requested != windowData {
+        requested = windowData
+        request = request + 1
+        ticket := request
+        issue = ""
+        spawn (() => {
+            result := loadMonth(org,token,windowData)
+            if ticket != request || context != scope { return }
+            issue = jsonField(result,"error")
+            if issue == "" {
+                ready = true
+                view = result
+            } else if view == "" {
+                empty := monthLayout(windowData,"")
+                if ticket == request && context == scope { view = empty }
+            }
+        })()
+    }
+    if !local && refresh && !fetching {
+        fetching = true
+        refresh = false
+        spawn (() => {
+            data := subscriptions(org,token)
+            if context != scope { return }
+            feeds = data
+            fetching = false
+        })()
+    }
+    failed := jsonField(view,"failed")
+    arrow := "rounded-lg border border-border px-2 py-1 text-xs text-on-surface-tertiary hover:text-on-surface"
+    return (
+        <div class="flex-1 min-w-0 min-h-0 flex flex-col overflow-y-auto p-6">
+            <h1 class="text-xl font-semibold mb-1 text-on-surface">Calendar</h1>
+            <span class="text-sm text-on-surface-muted mb-6 whitespace-normal">{local ? "The operations calendar is a cloud feature. Sign in to an organization to use it." : "Everything dated, on one axis: change freezes, sleep windows, expiring certificates and leases, commitment ends, scheduled runs and incidents. Subscribe from a calendar app to take it with you."}</span>
+            {!local && !ready && issue == "" ? (<span role="status" class="text-sm text-on-surface-faint">Gathering dated records…</span>) : null}
+            {issue != "" ? (
+                <div role="alert" class="flex flex-wrap items-center gap-2 text-sm text-danger">
+                    <span>{(ready ? "Couldn't refresh; showing the last calendar. " : "Couldn't load the calendar: ") + issue}</span>
+                    <button class="underline" onClick={() => { requested = "" }}>Retry</button>
+                </div>
+            ) : null}
+            {failed != "" ? (<span role="alert" class="mb-4 text-xs text-warning whitespace-normal">{"Some sources could not be read, so this view is incomplete: " + failed + ". Everything else is current."}</span>) : null}
+            {view != "" ? (
+                <div class="flex flex-col shrink-0">
+                    <div class="mb-4 flex">
+                        <div role="tablist" ariaLabel="Calendar views" class="flex rounded-lg border border-border overflow-hidden text-xs">
+                            {["Month","Agenda","Subscriptions"].map((label) => (
+                                <button role="tab" ariaSelected={tab == label} class={tabStyle(tab == label)}
+                                    onClick={() => {
+                                        if tab != label { feedInstance = uuid(); tab = label }
+                                    }}>{label}</button>
+                            ))}
+                        </div>
+                    </div>
+                    {tab == "Subscriptions" ? (
+                        <FeedList org={org} token={token} options={jsonSubArray(view,"kinds")} feeds={feeds} instance={feedInstance}
+                            write={write} reload={() => { if context == scope { refresh = true } }} />
+                    ) : (
+                        <div class="flex flex-col">
+                            <div class="mb-4 flex flex-wrap items-center gap-2">
+                                <div class="flex items-center gap-1">
+                                    <button ariaLabel="Previous month" class={arrow} onClick={() => { offset = offset - 1; selection = "" }}>
+                                        <icon name="chevron-left" class="size-3.5" />
+                                    </button>
+                                    <button class="rounded-lg border border-border px-2.5 py-1 text-xs text-on-surface-tertiary hover:text-on-surface"
+                                        onClick={() => { stamp = now(); offset = 0; selection = "" }}>Today</button>
+                                    <button ariaLabel="Next month" class={arrow} onClick={() => { offset = offset + 1; selection = "" }}>
+                                        <icon name="chevron-right" class="size-3.5" />
+                                    </button>
+                                </div>
+                                <h2 class="text-sm font-medium text-on-surface">{jsonField(view,"title")}</h2>
+                                <span class="text-xs text-on-surface-faint">{jsonField(view,"zone")}</span>
+                            </div>
+                            <div class="mb-4 flex flex-wrap items-center gap-1.5 text-xs">
+                                <span class="text-on-surface-faint mr-1">Show</span>
+                                {jsonSubArray(view,"kinds").map((kind) => (
+                                    <Filter kind={kind} toggle={() => { hidden = toggleChoice(jsonArrayItems(hidden),jsonField(kind,"id")) }} />
+                                ))}
+                            </div>
+                            {tab == "Month" ? (
+                                <CalendarGrid view={view} selection={selection} pick={(cell: string) => { selection = cell }} />
+                            ) : (<Agenda view={view} />)}
+                        </div>
+                    )}
+                </div>
+            ) : null}
+        </div>
+    )
+}

@@ -1,0 +1,465 @@
+import { readJson, jsonValue } from "std/json"
+import { split, join, toUpper, substring } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict } from "std/collections"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    formatCreditAmount,
+    listCustomers,
+    getCustomer,
+    listBillableMetrics,
+    getBillableMetric,
+    listRecentInvoices
+} from "./api"
+import {
+    listBusinessMetricSourceOptions as listSourceOptions,
+    runBusinessMetricSource as runSource
+} from "./business_metric"
+
+func pluginId() string { return "metronome" }
+
+func extractExternalId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return resourceId }
+    var tail: string[] = []
+    var i = 2
+    for i < parts.length {
+        tail.push(parts[i])
+        i = i + 1
+    }
+    return join(tail, ":")
+}
+
+func formatDate(iso: string) string {
+    if iso == "" { return "" }
+    ms := isoMillis(iso)
+    if !finite(ms) { return iso }
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func refreshAction() Json {
+    return Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }
+}
+
+func mapCustomer(accountId: string, c: Json) Json {
+    timestamp := isoFromMillis(now())
+    id := c.text("id")
+    name := c.text("name")
+    var aliases: string[] = []
+    for a in c.rows("ingest_aliases") {
+        txt := a.asText()
+        if txt != "" { aliases.push(txt) }
+    }
+    customObj := c.get("custom_fields")
+    var customPairs: string[] = []
+    if customObj.kind() == "object" {
+        for k in customObj.keys() {
+            customPairs.push(k + "=" + customObj.text(k))
+        }
+    }
+    customJson := customObj.kind() == "object" ? customObj.encode() : "{}"
+    createdAt := c.text("created_at")
+    updatedAt := c.text("updated_at")
+    displayName := name != "" ? name : (aliases.length > 0 ? aliases[0] : id)
+    var outputs = Json { customerId: id }
+    if aliases.length > 0 {
+        outputs = outputs.set("ingestAlias", jsonValue(aliases[0]))
+    }
+    return Json {
+        id: accountId + ":customer:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "customer",
+        accountId,
+        displayName,
+        externalId: id,
+        fields: Json {
+            customerId: id,
+            name,
+            ingestAliases: join(aliases, ", "),
+            salesforceAccountId: c.get("customer_config").text("salesforce_account_id"),
+            billableStatus: c.get("current_billable_status").text("value"),
+            customFields: join(customPairs, ", "),
+            customFieldsJson: customJson,
+            createdAt,
+            updatedAt
+        },
+        resolvedOutputs: outputs,
+        secretStates: [],
+        createdAt: createdAt != "" ? createdAt : timestamp,
+        updatedAt: updatedAt != "" ? updatedAt : timestamp
+    }
+}
+
+func mapMetric(accountId: string, m: Json) Json {
+    timestamp := isoFromMillis(now())
+    id := m.text("id")
+    name := m.text("name")
+    eventFilter := m.get("event_type_filter")
+    var inEvents: string[] = []
+    for e in eventFilter.rows("in_values") { inEvents.push(e.asText()) }
+    var outEvents: string[] = []
+    for e in eventFilter.rows("not_in_values") { outEvents.push(e.asText()) }
+    var groupLabels: string[] = []
+    for grp in m.rows("group_keys") {
+        var grpParts: string[] = []
+        for k in grp.list() { grpParts.push(k.asText()) }
+        groupLabels.push(join(grpParts, " + "))
+    }
+    propFilters := m.get("property_filters")
+    propFiltersJson := propFilters.kind() == "array" ? propFilters.encode() : "[]"
+    archived := m.text("archived_at") != ""
+    return Json {
+        id: accountId + ":billable-metric:" + id,
+        pluginId: pluginId(),
+        resourceTypeId: "billable-metric",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            metricId: id,
+            name,
+            aggregationType: toUpper(m.text("aggregation_type")),
+            aggregationKey: m.text("aggregation_key"),
+            eventTypes: join(inEvents, ", "),
+            excludedEventTypes: join(outEvents, ", "),
+            groupKeys: join(groupLabels, ", "),
+            sql: m.text("sql"),
+            propertyFilters: propFiltersJson,
+            archived
+        },
+        resolvedOutputs: Json { metricId: id },
+        secretStates: [],
+        createdAt: timestamp,
+        updatedAt: timestamp
+    }
+}
+
+func renderCustomerDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("billableStatus")
+    nameVal := fields.text("name")
+    if nameVal == "" { nameVal = resource.text("displayName") }
+    var kvItems: Json[] = [
+        Json { key: "Name", value: nameVal },
+        Json { key: "Customer ID", value: fields.text("customerId"), copyable: true }
+    ]
+    aliasesStr := fields.text("ingestAliases")
+    if aliasesStr != "" {
+        kvItems.push(Json { key: "Ingest Aliases", value: aliasesStr, copyable: true })
+    }
+    sfId := fields.text("salesforceAccountId")
+    if sfId != "" {
+        kvItems.push(Json { key: "Salesforce Account", value: sfId })
+    }
+    if status != "" {
+        kvItems.push(Json { key: "Billable Status", value: status })
+    }
+    createdFmt := formatDate(fields.text("createdAt"))
+    updatedFmt := formatDate(fields.text("updatedAt"))
+    kvItems.push(Json { key: "Created", value: createdFmt != "" ? createdFmt : "unknown" })
+    kvItems.push(Json { key: "Updated", value: updatedFmt != "" ? updatedFmt : "unknown" })
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Customer",
+            children: [Json { kind: "key-value-list", items: kvItems }]
+        }
+    ]
+
+    customRaw := fields.text("customFieldsJson")
+    if customRaw != "" {
+        parsedCustom := readJson(customRaw)
+        if parsedCustom.kind() == "object" {
+            keys := parsedCustom.keys()
+            if keys.length > 0 {
+                var rows: Json[] = []
+                for k in keys {
+                    rows.push(Json { cells: Json { key: k, value: parsedCustom.text(k) } })
+                }
+                sections.push(Json {
+                    kind: "section",
+                    title: "Custom Fields",
+                    children: [Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "key", label: "Field" },
+                            Json { key: "value", label: "Value", mono: true }
+                        ],
+                        rows
+                    }]
+                })
+            }
+        }
+    }
+
+    invoicesRaw := fields.text("recentInvoices")
+    if invoicesRaw != "" {
+        parsedInvoices := readJson(invoicesRaw)
+        if parsedInvoices.kind() == "array" {
+            invList := parsedInvoices.list()
+            if invList.length > 0 {
+                var invRows: Json[] = []
+                for inv in invList {
+                    startDate := formatDate(inv.text("start_timestamp"))
+                    endDate := formatDate(inv.text("end_timestamp"))
+                    var periodParts: string[] = []
+                    if startDate != "" { periodParts.push(startDate) }
+                    if endDate != "" { periodParts.push(endDate) }
+                    invRows.push(Json {
+                        cells: Json {
+                            period: join(periodParts, " to "),
+                            type: inv.text("type"),
+                            status: inv.text("status"),
+                            total: formatCreditAmount(inv.get("total"), inv.get("credit_type").text("name"))
+                        }
+                    })
+                }
+                sections.push(Json {
+                    kind: "section",
+                    title: "Recent Invoices",
+                    children: [Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "period", label: "Period" },
+                            Json { key: "type", label: "Type" },
+                            Json { key: "status", label: "Status" },
+                            Json { key: "total", label: "Total" }
+                        ],
+                        rows: invRows
+                    }]
+                })
+            } else {
+                sections.push(Json {
+                    kind: "section",
+                    title: "Recent Invoices",
+                    children: [Json { kind: "text", variant: "muted", content: "This customer has no invoices yet." }]
+                })
+            }
+        }
+    }
+
+    firstAlias := aliasesStr != "" ? split(aliasesStr, ", ")[0] : ""
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Metronome customer", firstAlias]),
+        status: Json {
+            kind: "status-dot",
+            status: status == "unbillable" ? "unknown" : "healthy",
+            label: status != "" ? status : "Active"
+        },
+        sections,
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderMetricDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    sql := fields.text("sql")
+    aggregation := fields.text("aggregationType")
+    nameVal := fields.text("name")
+    if nameVal == "" { nameVal = resource.text("displayName") }
+    var kvItems: Json[] = [
+        Json { key: "Name", value: nameVal },
+        Json { key: "Metric ID", value: fields.text("metricId"), copyable: true }
+    ]
+    if aggregation != "" { kvItems.push(Json { key: "Aggregation", value: aggregation }) }
+    if fields.text("aggregationKey") != "" { kvItems.push(Json { key: "Aggregation Key", value: fields.text("aggregationKey") }) }
+    if fields.text("eventTypes") != "" { kvItems.push(Json { key: "Event Types", value: fields.text("eventTypes") }) }
+    if fields.text("excludedEventTypes") != "" { kvItems.push(Json { key: "Excluded Event Types", value: fields.text("excludedEventTypes") }) }
+    if fields.text("groupKeys") != "" { kvItems.push(Json { key: "Group Keys", value: fields.text("groupKeys") }) }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Billable Metric",
+            children: [Json { kind: "key-value-list", items: kvItems }]
+        }
+    ]
+
+    filtersRaw := fields.text("propertyFilters")
+    if filtersRaw != "" {
+        parsedFilters := readJson(filtersRaw)
+        if parsedFilters.kind() == "array" {
+            filterList := parsedFilters.list()
+            if filterList.length > 0 {
+                var filterRows: Json[] = []
+                for p in filterList {
+                    exNode := p.get("exists")
+                    existsLabel := exNode.kind() != "boolean" ? "optional" : (exNode.asBool() ? "yes" : "no")
+                    var inVals: string[] = []
+                    for v in p.rows("in_values") { inVals.push(v.asText()) }
+                    var notInVals: string[] = []
+                    for v in p.rows("not_in_values") { notInVals.push(v.asText()) }
+                    filterRows.push(Json {
+                        cells: Json {
+                            name: p.text("name"),
+                            exists: existsLabel,
+                            in: join(inVals, ", "),
+                            notIn: join(notInVals, ", ")
+                        }
+                    })
+                }
+                sections.push(Json {
+                    kind: "section",
+                    title: "Property Filters",
+                    children: [Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "name", label: "Property", mono: true },
+                            Json { key: "exists", label: "Must Exist" },
+                            Json { key: "in", label: "Allowed Values" },
+                            Json { key: "notIn", label: "Excluded Values" }
+                        ],
+                        rows: filterRows
+                    }]
+                })
+            }
+        }
+    }
+
+    if sql != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "SQL",
+            children: [Json { kind: "text", variant: "mono", content: sql, copyable: true }]
+        })
+    }
+
+    archived := fields.flag("archived")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Metronome billable metric", sql != "" ? "SQL" : aggregation]),
+        status: Json {
+            kind: "status-dot",
+            status: archived ? "unknown" : "healthy",
+            label: archived ? "Archived" : "Active"
+        },
+        sections,
+        headerActions: [refreshAction()]
+    }
+}
+
+export func createMetronomeClient(credentials: Json, services: HostServices) PluginClient | null {
+    token := credentials.text("apiToken")
+    if token == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+
+    getResourceData := (typeId: string, resourceId: string, accountId: string) => {
+        id := extractExternalId(resourceId)
+        if typeId == "customer" {
+            res := getCustomer(token, caCert, http, id, 0, 0, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapCustomer(accountId, res.get("data")) }
+        }
+        if typeId == "billable-metric" {
+            res := getBillableMetric(token, caCert, http, id, 0, 0, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapMetric(accountId, res.get("data")) }
+        }
+        return Json { ok: false, status: 0, error: "Metronome plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+    capabilities.put("listBusinessMetricSourceOptions", (args: Json[]) => {
+        fieldKey := args.length > 1 ? args[1].asText() : ""
+        params := args.length > 2 ? args[2] : Json {}
+        res := listSourceOptions(token, caCert, http, fieldKey, params)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("options"))
+    })
+    capabilities.put("runBusinessMetricSource", (args: Json[]) => {
+        params := args.length > 1 ? args[1] : Json {}
+        windowRange := args.length > 2 ? args[2] : Json {}
+        signal := windowRange.present() ? windowRange.get("signal") : jsonValue(null)
+        res := runSource(token, caCert, http, params, windowRange, signal)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "customer" {
+                res := listCustomers(token, caCert, http, false, 0, 0, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var items: Json[] = []
+                for c in res.rows("rows") { items.push(mapCustomer(accountId, c)) }
+                return ClientReply.Ok(jsonValue(items))
+            }
+            if typeId == "billable-metric" {
+                res := listBillableMetrics(token, caCert, http, false, 0, 0, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var items: Json[] = []
+                for m in res.rows("rows") { items.push(mapMetric(accountId, m)) }
+                return ClientReply.Ok(jsonValue(items))
+            }
+            return ClientReply.Err("Metronome plugin: unknown resource type \"" + typeId + "\"", 0)
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceData(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            if (typeId == "customer" && outputKey == "customerId") || (typeId == "billable-metric" && outputKey == "metricId") {
+                return ClientReply.Ok(jsonValue(extractExternalId(resourceId)))
+            }
+            res := getResourceData(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            outputs := res.get("resource").get("resolvedOutputs")
+            val := outputs.get(outputKey)
+            if val.present() && val.kind() != "null" {
+                return ClientReply.Ok(jsonValue(val.asText()))
+            }
+            return ClientReply.Err("Metronome plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        enrichDetail: (resource: Json) => {
+            if resource.text("resourceTypeId") != "customer" {
+                return ClientReply.Ok(resource)
+            }
+            res := listRecentInvoices(token, caCert, http, resource.text("externalId"), 10)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            updatedFields := resource.get("fields").set("recentInvoices", jsonValue(res.get("rows").encode()))
+            return ClientReply.Ok(resource.set("fields", updatedFields))
+        },
+        renderSidebarItem: (resource: Json) => {
+            fields := resource.get("fields")
+            if resource.text("resourceTypeId") == "billable-metric" {
+                sql := fields.text("sql")
+                agg := fields.text("aggregationType")
+                label := sql != "" ? "SQL" : (agg != "" ? agg : "metric")
+                return Json {
+                    id: resource.text("id"),
+                    label: resource.text("displayName"),
+                    status: Json {
+                        kind: "status-dot",
+                        status: fields.flag("archived") ? "unknown" : "healthy",
+                        label
+                    }
+                }
+            }
+            status := fields.text("billableStatus")
+            return Json {
+                id: resource.text("id"),
+                label: resource.text("displayName"),
+                status: Json {
+                    kind: "status-dot",
+                    status: status == "unbillable" ? "unknown" : "healthy",
+                    label: status != "" ? status : "customer"
+                }
+            }
+        },
+        renderDetail: (resource: Json) => {
+            if resource.text("resourceTypeId") == "billable-metric" {
+                return ClientReply.Ok(renderMetricDetail(resource))
+            }
+            return ClientReply.Ok(renderCustomerDetail(resource))
+        },
+        capabilities
+    }
+}

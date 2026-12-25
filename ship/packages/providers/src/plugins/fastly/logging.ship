@@ -1,0 +1,90 @@
+import { contains, join, trim } from "std/str"
+import { includes } from "std/collections"
+
+export func loggingTypes() Json[] {
+    return [
+        Json { id: "azureblob", label: "Azure Blob Storage" },
+        Json { id: "bigquery", label: "BigQuery" },
+        Json { id: "cloudfiles", label: "Rackspace Cloud Files" },
+        Json { id: "datadog", label: "Datadog" },
+        Json { id: "digitalocean", label: "DigitalOcean Spaces" },
+        Json { id: "elasticsearch", label: "Elasticsearch" },
+        Json { id: "ftp", label: "FTP" },
+        Json { id: "gcs", label: "Google Cloud Storage" },
+        Json { id: "grafanacloudlogs", label: "Grafana Cloud Logs" },
+        Json { id: "heroku", label: "Heroku" },
+        Json { id: "honeycomb", label: "Honeycomb" },
+        Json { id: "https", label: "HTTPS" },
+        Json { id: "kafka", label: "Kafka" },
+        Json { id: "kinesis", label: "Amazon Kinesis" },
+        Json { id: "logentries", label: "Logentries" },
+        Json { id: "loggly", label: "Loggly" },
+        Json { id: "logshuttle", label: "Log Shuttle" },
+        Json { id: "newrelic", label: "New Relic Logs" },
+        Json { id: "newrelicotlp", label: "New Relic OTLP" },
+        Json { id: "openstack", label: "OpenStack" },
+        Json { id: "papertrail", label: "Papertrail" },
+        Json { id: "pubsub", label: "Google Cloud Pub/Sub" },
+        Json { id: "s3", label: "Amazon S3" },
+        Json { id: "scalyr", label: "Scalyr" },
+        Json { id: "sftp", label: "SFTP" },
+        Json { id: "splunk", label: "Splunk" },
+        Json { id: "sumologic", label: "Sumo Logic" },
+        Json { id: "syslog", label: "Syslog" }
+    ]
+}
+
+export func loggingTypeLabel(id: string) string {
+    for t in loggingTypes() {
+        if t.text("id") == id { return t.text("label") }
+    }
+    return id
+}
+
+func fieldTrim(e: Json, key: string) string {
+    val := e.get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return trim(val.asText())
+}
+
+func joinNonEmpty(parts: string[], sep: string) string {
+    var kept: string[] = []
+    for p in parts {
+        if p != "" { kept.push(p) }
+    }
+    return join(kept, sep)
+}
+
+export func destinationOf(logType: string, e: Json) string {
+    if includes(["s3", "gcs", "digitalocean", "cloudfiles", "openstack"], logType) {
+        joined := joinNonEmpty([fieldTrim(e, "bucket_name"), fieldTrim(e, "path")], "")
+        return joined != "" ? joined : fieldTrim(e, "domain")
+    }
+    if logType == "azureblob" {
+        return joinNonEmpty([fieldTrim(e, "container"), fieldTrim(e, "path")], "")
+    }
+    if logType == "bigquery" {
+        return joinNonEmpty([fieldTrim(e, "project_id"), fieldTrim(e, "dataset"), fieldTrim(e, "table")], ".")
+    }
+    if logType == "pubsub" {
+        return joinNonEmpty([fieldTrim(e, "project_id"), fieldTrim(e, "topic")], "/")
+    }
+    if logType == "kafka" {
+        return joinNonEmpty([fieldTrim(e, "brokers"), fieldTrim(e, "topic")], " / ")
+    }
+    if logType == "kinesis" {
+        return joinNonEmpty([fieldTrim(e, "topic"), fieldTrim(e, "region")], " in ")
+    }
+    if logType == "elasticsearch" {
+        return joinNonEmpty([fieldTrim(e, "url"), fieldTrim(e, "index")], " / ")
+    }
+    var host = fieldTrim(e, "url")
+    if host == "" { host = fieldTrim(e, "address") }
+    if host == "" { host = fieldTrim(e, "hostname") }
+    if host == "" { host = fieldTrim(e, "host") }
+    port := fieldTrim(e, "port")
+    if host != "" && port != "" && !contains(host, "://") {
+        return host + ":" + port
+    }
+    return host != "" ? host : fieldTrim(e, "region")
+}

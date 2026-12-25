@@ -1,0 +1,25 @@
+import { trim } from "std/str"
+import { shellQuote, remediationField } from "@infrawrench/ship-plugin-base"
+
+export func pineconeRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    if resource.text("resourceTypeId") != "backup" { return [] }
+    var id = remediationField(resource.get("fields"), "backupId")
+    if id == "" { id = trim(resource.text("externalId")) }
+    if id == "" { return [] }
+    return [
+        Json {
+            tool: "pc",
+            command: "pc index backup delete --id " + shellQuote(id) + " --skip-confirmation",
+            description: "Delete the backup of the deleted index; its records are gone for good unless you restore it into a new index first.",
+            destructive: true,
+            placeholders: [
+                Json {
+                    name: "PINECONE_API_KEY",
+                    description: "A Pinecone API key for this project (or run pc login first)"
+                }
+            ]
+        }
+    ]
+}

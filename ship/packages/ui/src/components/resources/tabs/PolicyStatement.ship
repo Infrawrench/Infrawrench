@@ -1,0 +1,169 @@
+import { concat, includes, slice } from "std/collections"
+import { join, replace, trim } from "std/str"
+import { ConditionRow, conditionOps, conditionRows, fromTexts, principalKind, principalOf, statementWords, suggestedActions, texts, withCondition } from "./policy"
+
+const INPUT = "bg-surface border border-border-strong rounded px-2 py-1 text-xs font-mono text-on-surface-secondary disabled:opacity-60"
+const LABEL = "w-28 shrink-0 text-xs text-on-surface-tertiary pt-1.5"
+const ICON = "text-on-surface-faint hover:text-on-surface disabled:opacity-30 px-1"
+
+// One statement of a policy: a line, and a form when it is open.
+export func PolicyStatement(statement: Json, at: number, total: number, scope: string, bucket: string, arn: string, open: bool, locked: bool, toggle: () => void, change: (next: Json) => void, move: (by: number) => void, remove: () => void) {
+    var current = ""
+    // As typed: a line or a condition may be unfinished.
+    var kind = "*"
+    var lines = ""
+    var conditions: ConditionRow[] = []
+    var typed = ""
+    if open && current != scope {
+        current = scope
+        kind = principalKind(statement.get("Principal"))
+        lines = join(texts(statement.get("Principal").get(kind)), "\n")
+        conditions = conditionRows(statement.get("Condition"))
+        typed = ""
+    }
+    if !open && current != "" { current = "" }
+    actions := texts(statement.get("Action"))
+    resources := texts(statement.get("Resource"))
+    setPrincipal := (next: string, values: string) => {
+        kind = next
+        lines = values
+        change(statement.set("Principal", principalOf(next, values)))
+    }
+    setConditions := (rows: ConditionRow[]) => {
+        conditions = rows
+        change(withCondition(statement, rows))
+    }
+    swap := (index: number, row: ConditionRow) => {
+        var rows: ConditionRow[] = []
+        for i, held := range conditions { rows.push(i == index ? row : held) }
+        setConditions(rows)
+    }
+    setList := (name: string, values: string[]) => { change(statement.set(name, fromTexts(values))) }
+    addAction := (name: string) => {
+        typed = ""
+        if trim(name) != "" && !includes(actions, trim(name)) { setList("Action", concat(actions, [trim(name)])) }
+    }
+    without := (values: string[], index: number) => concat(slice(values, 0, index), slice(values, index + 1, values.length))
+    deny := statement.text("Effect") == "Deny"
+    return (
+        <div class="border border-border rounded-lg bg-surface flex flex-col shrink-0">
+            <div class="flex items-center gap-2 px-3 py-2">
+                <button class="flex flex-1 min-w-0 items-center gap-2 text-left" ariaExpanded={open} ariaLabel={(open ? "Collapse statement " : "Expand statement ") + (at + 1)} onClick={() => { toggle() }}>
+                    <icon name={open ? "chevron-down" : "chevron-right"} class="size-3 text-on-surface-faint shrink-0" />
+                    <span class="text-on-surface-faint text-xs font-mono shrink-0">{"#" + (at + 1)}</span>
+                    <span class={deny ? "px-1.5 py-0.5 rounded text-xs font-semibold text-danger bg-red-500/10 shrink-0" : "px-1.5 py-0.5 rounded text-xs font-semibold text-success bg-green-500/10 shrink-0"}>{statement.text("Effect")}</span>
+                    {statement.text("Sid") != "" ? <span class="text-on-surface-secondary text-xs font-mono shrink-0">{statement.text("Sid")}</span> : null}
+                    <span class="text-on-surface-tertiary text-xs truncate flex-1 min-w-0">{statementWords(statement, bucket)}</span>
+                </button>
+                {!locked ? (
+                    <div class="flex items-center shrink-0">
+                        <button class={ICON} title="Move up" ariaLabel={"Move statement " + (at + 1) + " up"} disabled={at == 0} onClick={() => { move(0 - 1) }}><icon name="arrow-up" class="size-3" /></button>
+                        <button class={ICON} title="Move down" ariaLabel={"Move statement " + (at + 1) + " down"} disabled={at == total - 1} onClick={() => { move(1) }}><icon name="arrow-down" class="size-3" /></button>
+                        <button class={ICON} title="Delete" ariaLabel={"Delete statement " + (at + 1)} onClick={() => { remove() }}><icon name="x" class="size-3" /></button>
+                    </div>
+                ) : null}
+            </div>
+            {open ? (
+                <div class="border-t border-border bg-surface-overlay/30 p-3 flex flex-col gap-3">
+                    <div class="flex gap-3">
+                        <span class={LABEL}>Sid (optional)</span>
+                        <input ariaLabel="Statement ID (Sid)" placeholder="MyStatement" disabled={locked} class={INPUT + " flex-1 min-w-0"} value={statement.text("Sid")} onInput={(v: string) => { change(v == "" ? statement.dropKey("Sid") : statement.set("Sid", v)) }} />
+                    </div>
+                    <div class="flex gap-3">
+                        <span class={LABEL}>Effect</span>
+                        <div class="flex rounded border border-border-strong text-xs overflow-hidden">
+                            <button ariaPressed={!deny} disabled={locked} class={!deny ? "px-2 py-1 bg-green-500/20 text-success" : "px-2 py-1 text-on-surface-tertiary"} onClick={() => { change(statement.set("Effect", "Allow")) }}>Allow</button>
+                            <button ariaPressed={deny} disabled={locked} class={deny ? "px-2 py-1 bg-red-500/20 text-danger" : "px-2 py-1 text-on-surface-tertiary"} onClick={() => { change(statement.set("Effect", "Deny")) }}>Deny</button>
+                        </div>
+                    </div>
+                    <div class="flex gap-3">
+                        <span class={LABEL}>Principal</span>
+                        <div class="flex flex-col gap-1.5 flex-1 min-w-0 items-start">
+                            <select ariaLabel="Principal type" disabled={locked} class={INPUT} value={kind} onChange={(v: string) => { setPrincipal(v, lines) }}>
+                                <option value="*">Everyone (*)</option>
+                                <option value="AWS">Specific AWS principal(s)</option>
+                                <option value="Service">AWS service principal(s)</option>
+                                <option value="Federated">Federated identity provider(s)</option>
+                                <option value="CanonicalUser">Canonical user ID(s)</option>
+                            </select>
+                            {kind != "*" ? <textarea id={"policy-principal-" + at} ariaLabel="Principal ARNs" readOnly={locked} rows={3} spellCheck="false" placeholder={kind == "AWS" ? "arn:aws:iam::123456789012:root" : "one ARN per line"} value={lines} class={INPUT + " w-full h-20 resize-y"} onInput={(v: string) => { setPrincipal(kind, v) }} /> : null}
+                        </div>
+                    </div>
+                    <div class="flex gap-3">
+                        <span class={LABEL}>Action</span>
+                        <div class="flex flex-col gap-1.5 flex-1 min-w-0">
+                            {actions.length > 0 ? (
+                                <div class="flex flex-wrap gap-1">
+                                    {actions.map((name, i) => (
+                                        <div class="flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-overlay border border-border-strong text-xs font-mono text-on-surface-secondary">
+                                            <span>{name}</span>
+                                            {!locked ? <button title="Remove" ariaLabel={"Remove action " + name} class="text-on-surface-faint hover:text-danger" onClick={() => { setList("Action", without(actions, i)) }}><icon name="x" class="size-3" /></button> : null}
+                                        </div>
+                                    ))}
+                                </div>
+                            ) : null}
+                            {!locked ? (
+                                <div class="flex flex-col gap-1.5">
+                                    <input ariaLabel="Add an action" placeholder="s3:GetObject…" class={INPUT + " w-full"} value={typed} onInput={(v: string) => { typed = v }} onSubmit={() => { addAction(typed) }} />
+                                    {typed != "" ? (
+                                        <div role="listbox" ariaLabel="Actions" class="flex flex-col border border-border-strong rounded bg-surface max-h-56 overflow-y-auto">
+                                            {suggestedActions(typed).map((one) => (
+                                                <button role="option" ariaSelected={includes(actions, one.text("id"))} class="flex items-center justify-between gap-2 px-2 py-1 text-xs hover:bg-surface-overlay" onClick={() => { addAction(one.text("id")) }}><span class="font-mono text-on-surface-secondary">{one.text("id")}</span><span class="text-on-surface-faint">{one.text("description")}</span></button>
+                                            ))}
+                                        </div>
+                                    ) : null}
+                                </div>
+                            ) : null}
+                        </div>
+                    </div>
+                    <div class="flex gap-3">
+                        <span class={LABEL}>Resource</span>
+                        <div class="flex flex-col gap-1.5 flex-1 min-w-0 items-start">
+                            <div class="flex flex-wrap gap-1.5">
+                                {[arn, arn + "/*"].map((one, i) => (
+                                    <button ariaPressed={includes(resources, one)} disabled={locked} class={includes(resources, one) ? "text-xs px-2 py-0.5 rounded border bg-accent/20 border-accent text-info" : "text-xs px-2 py-0.5 rounded border border-border-strong text-on-surface-tertiary hover:text-on-surface"}
+                                        onClick={() => {
+                                            var next: string[] = []
+                                            for held in resources { if held != one { next.push(held) } }
+                                            if next.length == resources.length { next.push(one) }
+                                            setList("Resource", next)
+                                        }}>{i == 0 ? "Bucket (" + replace(arn, "arn:aws:s3:::", "") + ")" : "All objects (/*)"}</button>
+                                ))}
+                            </div>
+                            {resources.map((one, i) => (
+                                <div class="flex items-center gap-1.5 w-full">
+                                    <input ariaLabel="Resource ARN" placeholder={arn + "/some/prefix/*"} disabled={locked} class={INPUT + " flex-1 min-w-0"} value={one} onInput={(v: string) => {
+                                        var next: string[] = []
+                                        for j, held := range resources { next.push(j == i ? v : held) }
+                                        // An empty one stays a list, or it would vanish while it is typed.
+                                        change(statement.set("Resource", Json { next }.get("next")))
+                                    }} />
+                                    {!locked ? <button class={ICON} title="Remove" ariaLabel={"Remove resource " + one} onClick={() => { setList("Resource", without(resources, i)) }}><icon name="x" class="size-3" /></button> : null}
+                                </div>
+                            ))}
+                            {!locked ? <button class="text-xs text-on-surface-faint hover:text-accent" onClick={() => { change(statement.set("Resource", Json { next: concat(resources, [""]) }.get("next"))) }}>+ Add resource ARN</button> : null}
+                        </div>
+                    </div>
+                    <div class="flex gap-3">
+                        <span class={LABEL}>Condition</span>
+                        <div class="flex flex-col gap-1.5 flex-1 min-w-0 items-start">
+                            {conditions.length == 0 ? <span class="text-on-surface-faint text-xs pt-1.5">No conditions.</span> : null}
+                            {conditions.map((row, i) => (
+                                <div class="flex items-center gap-1 w-full">
+                                    <select ariaLabel="Condition operator" disabled={locked} class={INPUT + " w-40"} value={row.op} onChange={(v: string) => { swap(i, ConditionRow { op: v, key: row.key, value: row.value }) }}>
+                                        {!includes(conditionOps(), row.op) ? <option value={row.op}>{row.op}</option> : null}
+                                        {conditionOps().map((op) => (<option value={op}>{op}</option>))}
+                                    </select>
+                                    <input ariaLabel="Condition key" placeholder="aws:SecureTransport" disabled={locked} class={INPUT + " flex-1 min-w-0"} value={row.key} onInput={(v: string) => { swap(i, ConditionRow { op: row.op, key: v, value: row.value }) }} />
+                                    <input ariaLabel="Condition value" placeholder="false  (comma-separated for multiple values)" disabled={locked} class={INPUT + " flex-1 min-w-0"} value={row.value} onInput={(v: string) => { swap(i, ConditionRow { op: row.op, key: row.key, value: v }) }} />
+                                    {!locked ? <button class={ICON} title="Remove" ariaLabel={"Remove condition " + (i + 1)} onClick={() => { setConditions(concat(slice(conditions, 0, i), slice(conditions, i + 1, conditions.length))) }}><icon name="x" class="size-3" /></button> : null}
+                                </div>
+                            ))}
+                            {!locked ? <button class="text-xs text-on-surface-faint hover:text-accent" onClick={() => { setConditions(concat(conditions, [ConditionRow { op: "StringEquals", key: "", value: "" }])) }}>+ Add condition</button> : null}
+                        </div>
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

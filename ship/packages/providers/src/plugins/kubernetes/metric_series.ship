@@ -1,0 +1,122 @@
+import { finite } from "std/math"
+import { now } from "std/time"
+import { jsonValue } from "std/json"
+import { podEntry, workloadEntry } from "./cost_surface"
+
+func isNum(j: Json) bool {
+    return j.kind() == "number" && finite(j.asNum())
+}
+
+func pushFlat(out: Json[], label: string, val: Json, unit: string, startMs: number, endMs: number) void {
+    if !isNum(val) { return }
+    v := val.asNum()
+    out.push(Json {
+        label,
+        unit,
+        points: [
+            Json { timestamp: startMs, value: v },
+            Json { timestamp: endMs, value: v }
+        ]
+    })
+}
+
+func pushEfficiency(out: Json[], efficiency: Json, startMs: number, endMs: number) void {
+    if efficiency.kind() != "object" { return }
+    cpu := efficiency.get("cpu")
+    mem := efficiency.get("memory")
+    if isNum(cpu) { pushFlat(out, "CPU efficiency", jsonValue(cpu.asNum() * 100), "%", startMs, endMs) }
+    if isNum(mem) { pushFlat(out, "Memory efficiency", jsonValue(mem.asNum() * 100), "%", startMs, endMs) }
+}
+
+func pushGpuUtil(out: Json[], util: Json, startMs: number, endMs: number) void {
+    if isNum(util) { pushFlat(out, "GPU utilization", jsonValue(util.asNum() * 100), "%", startMs, endMs) }
+}
+
+export func buildCostMetricSeries(
+    resourceTypeId: string,
+    fields: Json,
+    displayName: string,
+    costs: Json,
+    timeRange: Json
+) Json[] {
+    if !costs.present() || costs.kind() != "object" { return [] }
+    endMs := (timeRange.kind() == "object" && isNum(timeRange.get("endMs"))) ? timeRange.num("endMs") : now()
+    startMs := (timeRange.kind() == "object" && isNum(timeRange.get("startMs"))) ? timeRange.num("startMs") : endMs - 86400000
+    currency := costs.text("currency")
+    money := currency + "/day"
+    ns := fields.text("namespace") != "" ? fields.text("namespace") : "default"
+    name := fields.text("name") != "" ? fields.text("name") : displayName
+
+    var out: Json[] = []
+    if resourceTypeId == "k8s-cluster" {
+        cluster := costs.get("cluster")
+        storage := cluster.get("storage")
+        lbs := cluster.get("loadBalancers")
+        gpu := cluster.get("gpu")
+        pushFlat(out, "Cluster cost", cluster.get("dailyTotalCost"), money, startMs, endMs)
+        pushFlat(out, "Node compute", cluster.get("dailyNodeCost"), money, startMs, endMs)
+        pushFlat(out, "Allocated to workloads", cluster.get("dailyAllocatedCost"), money, startMs, endMs)
+        pushFlat(out, "Idle capacity", cluster.get("dailyIdleCost"), money, startMs, endMs)
+        pushFlat(out, "System reserved", cluster.get("dailySystemReservedCost"), money, startMs, endMs)
+        pushFlat(out, "Control plane", cluster.get("dailyControlPlaneCost"), money, startMs, endMs)
+        pushFlat(out, "Persistent volumes", storage.get("dailyAttributedCost"), money, startMs, endMs)
+        pushFlat(out, "Unattached volumes", storage.get("dailyUnattachedCost"), money, startMs, endMs)
+        pushFlat(out, "Load balancers", lbs.get("dailyCost"), money, startMs, endMs)
+        if gpu.num("nodeCount") > 0 {
+            pushFlat(out, "GPU cost", gpu.get("dailyCost"), money, startMs, endMs)
+            pushFlat(out, "Idle GPUs (unrequested)", gpu.get("dailyIdleCost"), money, startMs, endMs)
+            pushFlat(out, "Requested GPU idle", gpu.get("wastedDailyCost"), money, startMs, endMs)
+            pushGpuUtil(out, gpu.get("utilization"), startMs, endMs)
+        }
+        pushFlat(out, "Over-requested (wasted)", cluster.get("wastedDailyCost"), money, startMs, endMs)
+        pushEfficiency(out, cluster.get("efficiency"), startMs, endMs)
+        return out
+    }
+
+    if resourceTypeId == "k8s-namespace" {
+        entry := costs.get("namespaces").get(name)
+        if entry.kind() != "object" { return [] }
+        pushFlat(out, "Namespace cost", entry.get("dailyCost"), money, startMs, endMs)
+        pushFlat(out, "Compute", entry.get("computeDailyCost"), money, startMs, endMs)
+        if entry.num("gpus") > 0 {
+            pushFlat(out, "GPU", entry.get("gpuDailyCost"), money, startMs, endMs)
+            pushGpuUtil(out, entry.get("gpuUtilization"), startMs, endMs)
+        }
+        pushFlat(out, "Persistent volumes", entry.get("storageDailyCost"), money, startMs, endMs)
+        pushFlat(out, "Load balancers", entry.get("loadBalancerDailyCost"), money, startMs, endMs)
+        pushFlat(out, "Over-requested (wasted)", entry.get("wastedDailyCost"), money, startMs, endMs)
+        pushEfficiency(out, entry.get("efficiency"), startMs, endMs)
+        return out
+    }
+
+    if resourceTypeId == "k8s-pod" {
+        entry := podEntry(costs, ns, name)
+        if !entry.present() || entry.kind() != "object" { return [] }
+        pushFlat(out, "Pod cost", entry.get("dailyCost"), money, startMs, endMs)
+        if entry.num("gpus") > 0 {
+            pushFlat(out, "GPU", entry.get("gpuDailyCost"), money, startMs, endMs)
+            pushGpuUtil(out, entry.get("gpuUtilization"), startMs, endMs)
+        }
+        pushEfficiency(out, entry.get("efficiency"), startMs, endMs)
+        return out
+    }
+
+    if resourceTypeId == "k8s-deployment" || resourceTypeId == "k8s-statefulset" || resourceTypeId == "k8s-daemonset" {
+        kind := resourceTypeId == "k8s-deployment" ? "Deployment" : (resourceTypeId == "k8s-statefulset" ? "StatefulSet" : "DaemonSet")
+        entry := workloadEntry(costs, ns, kind, name)
+        if !entry.present() || entry.kind() != "object" { return [] }
+        pushFlat(out, kind + " cost", entry.get("dailyCost"), money, startMs, endMs)
+        if entry.num("gpus") > 0 {
+            pushFlat(out, "GPU", entry.get("gpuDailyCost"), money, startMs, endMs)
+            pushGpuUtil(out, entry.get("gpuUtilization"), startMs, endMs)
+            pushFlat(out, "Requested GPU idle", entry.get("gpuWastedDailyCost"), money, startMs, endMs)
+        }
+        pushFlat(out, "Persistent volumes", entry.get("storageDailyCost"), money, startMs, endMs)
+        pushFlat(out, "Load balancers", entry.get("loadBalancerDailyCost"), money, startMs, endMs)
+        pushFlat(out, "Over-requested (wasted)", entry.get("wastedDailyCost"), money, startMs, endMs)
+        pushEfficiency(out, entry.get("efficiency"), startMs, endMs)
+        return out
+    }
+
+    return []
+}

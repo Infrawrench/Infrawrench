@@ -1,0 +1,349 @@
+import { Bytes, utf8, utf8Decoder } from "std/bytes"
+import { Dict, dict } from "std/collections"
+import { get as envGet } from "std/env"
+import { fetchStream } from "std/host"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { ceil, max, min, round, parseNumber } from "std/math"
+import { contains, indexOf, join, len, startsWith, stripPrefix, substring, trim, trimEndChars } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { sleep } from "std/time"
+import { ApiServices } from "./types"
+import { Spend, aiSpend } from "./ai_spend"
+import { currentUnixSec, isoAt } from "./auth"
+import { findRow } from "./found"
+import { accepted, ask } from "./outbound"
+import { isTrue } from "./team"
+
+// Claude, reached through the deployment's own AI gateway, and what it costs.
+
+export const HOLD_SEC = 600
+const QUIET_MS = 600000
+const TRIES = 3
+
+func gatewayUrl() string {
+    base := trimEndChars(trim(envGet("AI_GATEWAY_BASE_URL")), "/")
+    return (base != "" ? base : "https://gateway.ai.cloudflare.com") + "/v1/" + encodeUrlComponent(trim(envGet("CLOUDFLARE_ACCOUNT_ID"))) + "/" + encodeUrlComponent(trim(envGet("AI_GATEWAY_ID"))) + "/anthropic/v1/messages"
+}
+
+export func aiConfigured() bool {
+    for name in ["CLOUDFLARE_ACCOUNT_ID", "AI_GATEWAY_ID", "AI_GATEWAY_TOKEN"] { if trim(envGet(name)) == "" { return false } }
+    return true
+}
+
+export func notConfigured() string { return "Claude is not configured for this deployment (set CLOUDFLARE_ACCOUNT_ID, AI_GATEWAY_ID and AI_GATEWAY_TOKEN)." }
+
+func gatewayHeaders() Json {
+    return Json { "content-type": "application/json", accept: "application/json", "anthropic-version": "2023-06-01", "cf-aig-authorization": "Bearer " + trim(envGet("AI_GATEWAY_TOKEN")) }
+}
+
+// Dollars for a million tokens: in, out, written to and read from cache.
+struct Price {
+    input: number
+    output: number
+    write: number
+    read: number
+}
+
+func priceOf(model: string, promptTokens: number) Price {
+    if model == "claude-sonnet-5-5" { return Price { input: 2, output: 10, write: 2.5, read: 0.1 } }
+    if model == "claude-haiku-5-5" {
+        return promptTokens > 100000 ? Price { input: 0.5, output: 2.5, write: 0.625, read: 0.05 } : Price { input: 0.1, output: 0.5, write: 0.125, read: 0.01 }
+    }
+    return Price { input: 4, output: 20, write: 5, read: 0.2 }
+}
+
+const MARKUP = 1.5
+
+// In micro-dollars.
+export func costOf(model: string, input: number, output: number, read: number, write: number) number {
+    p := priceOf(model, input + read + write)
+    dollars := ((input / 1000000) * p.input + (output / 1000000) * p.output + (read / 1000000) * p.read + (write / 1000000) * p.write) * MARKUP
+    return max(0, round(dollars * 1000000))
+}
+
+export func searchCostOf(queries: number) number { return queries > 0 ? round(0.01 * queries * MARKUP * 1000000) : 0 }
+
+export func tokensIn(chars: number) number { return max(1, ceil(chars / 4)) }
+
+export struct Hold {
+    id: string
+    spend: Spend
+    blocked: bool
+    problem: string
+}
+
+// Held first and counted after, so that two calls at once cannot both fit into
+// room for one.
+export func holdSpend(services: ApiServices, orgId: string, micros: number) Hold {
+    now := currentUnixSec(services)
+    id := uuid()
+    _old := findRow(services.db, "DELETE FROM ai_spend_reservations WHERE organization_id = $1 AND expires_at < $2 RETURNING id", [jsonValue(orgId), jsonValue(isoAt(now))])
+    saved := findRow(services.db, "INSERT INTO ai_spend_reservations (id, organization_id, estimated_cost_micros, expires_at, created_at) VALUES ($1, $2, $3, $4, $5) RETURNING id", [jsonValue(id), jsonValue(orgId), jsonValue(max(0, micros)), jsonValue(isoAt(now + HOLD_SEC)), jsonValue(isoAt(now))])
+    spend := aiSpend(services, orgId)
+    held := saved.problem == "" && saved.row.present()
+    if !held || spend.problem != "" || spend.exceeded {
+        if held { releaseSpend(services, id) }
+        return Hold { id: "", spend, blocked: held && spend.problem == "", problem: held && spend.problem == "" ? "" : "This organization's AI spend could not be checked." }
+    }
+    return Hold { id, spend, blocked: false, problem: "" }
+}
+
+export func releaseSpend(services: ApiServices, id: string) void {
+    gone := findRow(services.db, "DELETE FROM ai_spend_reservations WHERE id = $1 RETURNING id", [jsonValue(id)])
+    if gone.problem != "" { eprintln("[ai] a spend hold could not be released: " + gone.problem) }
+}
+
+export func keepSpend(services: ApiServices, id: string) void {
+    kept := findRow(services.db, "UPDATE ai_spend_reservations SET expires_at = $1 WHERE id = $2 RETURNING id", [jsonValue(isoAt(currentUnixSec(services) + HOLD_SEC)), jsonValue(id)])
+    if kept.problem != "" { eprintln("[ai] a spend hold could not be extended: " + kept.problem) }
+}
+
+// Bill a usage row, which is in `chat_usage` or `workflow_ai_usage`.
+export func billUsage(services: ApiServices, table: string, orgId: string, usageId: string, micros: number) void {
+    event := trim(envGet("INFRAWRENCH_STRIPE_CHAT_METER_EVENT"))
+    key := trim(envGet("STRIPE_SECRET_KEY"))
+    if event == "" || key == "" { return }
+    found := findRow(services.db, "SELECT o.complimentary, s.stripe_customer_id FROM organizations o JOIN subscriptions s ON s.organization_id = o.id WHERE o.id = $1", [jsonValue(orgId)])
+    if isTrue(found.row, "complimentary") || found.row.text("stripe_customer_id") == "" { return }
+    body := "event_name=" + encodeUrlComponent(event) + "&identifier=" + encodeUrlComponent(usageId) + "&payload%5Bstripe_customer_id%5D=" + encodeUrlComponent(found.row.text("stripe_customer_id")) + "&payload%5Bvalue%5D=" + micros
+    said := ask(services, Json { method: "POST", url: "https://api.stripe.com/v1/billing/meter_events", headers: Json { Authorization: "Bearer " + key, "Content-Type": "application/x-www-form-urlencoded" }, body })
+    if !accepted(said) {
+        eprintln("[ai] Stripe did not take a usage event: HTTP " + said.num("status"))
+        return
+    }
+    noted := findRow(services.db, table == "chat_usage" ? "UPDATE chat_usage SET stripe_usage_record_id = id WHERE id = $1 RETURNING id" : "UPDATE workflow_ai_usage SET stripe_usage_record_id = id WHERE id = $1 RETURNING id", [jsonValue(usageId)])
+    if noted.problem != "" { eprintln("[ai] a billed usage row could not be marked: " + noted.problem) }
+}
+
+func worthRetrying(status: number) bool { return status == 0 || status == 408 || status == 409 || status == 429 || status >= 500 }
+
+func pauseBefore(attempt: number, retryAfter: string) void {
+    asked := retryAfter != "" ? parseNumber(retryAfter) : 0
+    sleep(asked > 0 && asked <= 60 ? asked * 1000 : min(8000, 500 * attempt * attempt))
+}
+
+// What went wrong, worded as Anthropic's own client does.
+func failure(status: number, body: string, problem: string) string {
+    if status == 0 { return problem == "No answer in time" ? "Request timed out." : "Connection error." }
+    sent := readJson(body)
+    return status + " " + (sent.present() ? sent.encode() : (body != "" ? body : "status code (no body)"))
+}
+
+export struct Reply {
+    message: Json
+    problem: string
+}
+
+// One request, one whole answer.
+export func askOnce(services: ApiServices, body: Json, timeoutMs: number, tries: number) Reply {
+    var attempt = 1
+    for true {
+        said := ask(services, Json { method: "POST", url: gatewayUrl(), headers: gatewayHeaders(), body: body.encode(), timeoutMs, own: true })
+        if accepted(said) {
+            message := readJson(said.text("body"))
+            return message.kind() == "object" ? Reply { message, problem: "" } : Reply { message: Json {}, problem: "Claude's answer could not be read." }
+        }
+        if attempt >= tries || !worthRetrying(said.num("status")) {
+            why := readJson(said.text("body")).get("error").text("message")
+            return Reply { message: Json {}, problem: why != "" ? why : failure(said.num("status"), said.text("body"), said.text("error")) }
+        }
+        pauseBefore(attempt, said.get("headers").text("retry-after"))
+        attempt = attempt + 1
+    }
+    return Reply { message: Json {}, problem: "Connection error." }
+}
+
+struct Piece {
+    kind: string
+    start: Json
+    text: string
+    signature: string
+}
+
+export struct Turn {
+    pieces: Piece[]
+    open: Dict<Piece>
+    // What has arrived of the next event, and the start of the answer as it came.
+    waiting: string
+    raw: string
+    begun: bool
+    ended: bool
+    stop: string
+    input: number
+    output: number
+    read: number
+    write: number
+    problem: string
+}
+
+func newTurn() Turn {
+    var pieces: Piece[] = []
+    return Turn { pieces, open: dict<Piece>(), waiting: "", raw: "", begun: false, ended: false, stop: "", input: 0, output: 0, read: 0, write: 0, problem: "" }
+}
+
+// The finished blocks, as they are kept and later sent back.
+export func blocksOf(turn: Turn) Json[] {
+    var out: Json[] = []
+    for piece in turn.pieces {
+        if piece.kind == "text" { out.push(Json { type: "text", text: piece.text }) }
+        if piece.kind == "thinking" { out.push(Json { type: "thinking", thinking: piece.text, signature: piece.signature, provider: "anthropic" }) }
+        if piece.kind == "tool_use" {
+            given := piece.text != "" ? readJson(piece.text) : Json {}
+            out.push(Json { type: "tool_use", id: piece.start.get("id"), name: piece.start.get("name"), input: given.kind() == "object" ? given : Json { __parse_error: piece.text } })
+        }
+        if piece.kind == "server_tool_use" {
+            given := piece.text != "" ? readJson(piece.text) : Json {}
+            out.push(piece.start.set("input", given.present() ? given : Json {}))
+        }
+        if piece.kind == "tool_search_tool_result" { out.push(piece.start) }
+    }
+    return out
+}
+
+func takeEvent(turn: Turn, event: Json, emit: async (Json) => void) void {
+    kind := event.text("type")
+    index := "" + event.num("index")
+    if kind == "message_start" {
+        turn.begun = true
+        usage := event.get("message").get("usage")
+        turn.input = usage.num("input_tokens")
+        turn.output = usage.num("output_tokens")
+        turn.read = usage.num("cache_read_input_tokens")
+        turn.write = usage.num("cache_creation_input_tokens")
+    }
+    if kind == "content_block_start" {
+        block := event.get("content_block")
+        piece := Piece { kind: block.text("type"), start: block, text: "", signature: "" }
+        turn.pieces.push(piece)
+        turn.open.put(index, piece)
+        if piece.kind == "tool_use" { emit(Json { type: "tool_use_start", toolUseId: block.get("id"), name: block.get("name") }) }
+    }
+    if kind == "content_block_delta" && turn.open.has(index) {
+        piece := turn.open.getOr(index, Piece { kind: "", start: Json {}, text: "", signature: "" })
+        delta := event.get("delta")
+        how := delta.text("type")
+        if how == "text_delta" {
+            piece.text = piece.text + delta.text("text")
+            emit(Json { type: "text_delta", delta: delta.text("text") })
+        }
+        if how == "thinking_delta" { piece.text = piece.text + delta.text("thinking") }
+        if how == "signature_delta" { piece.signature = delta.text("signature") }
+        if how == "input_json_delta" {
+            piece.text = piece.text + delta.text("partial_json")
+            if piece.kind == "tool_use" { emit(Json { type: "tool_use_input", toolUseId: piece.start.get("id"), partialJson: delta.text("partial_json") }) }
+        }
+    }
+    if kind == "message_delta" {
+        if event.get("delta").text("stop_reason") != "" { turn.stop = event.get("delta").text("stop_reason") }
+        if event.get("usage").get("output_tokens").present() { turn.output = event.get("usage").num("output_tokens") }
+    }
+    if kind == "message_stop" { turn.ended = true }
+    if kind == "error" { turn.problem = event.encode() }
+}
+
+func takeText(turn: Turn, text: string, emit: async (Json) => void) void {
+    if len(turn.raw) < 65536 { turn.raw = turn.raw + text }
+    turn.waiting = turn.waiting + text
+    for true {
+        at := indexOf(turn.waiting, "\n")
+        if at < 0 { break }
+        line := trimEndChars(substring(turn.waiting, 0, at), "\r")
+        turn.waiting = substring(turn.waiting, at + 1, len(turn.waiting))
+        // Anthropic puts each event's data on one line.
+        if startsWith(line, "data:") { takeEvent(turn, readJson(trim(stripPrefix(line, "data:"))), emit) }
+    }
+}
+
+func withoutThinking(messages: Json[]) Json[] {
+    var out: Json[] = []
+    for m in messages {
+        var kept: Json[] = []
+        for block in m.rows("content") { if block.text("type") != "thinking" { kept.push(block) } }
+        out.push(m.set("content", jsonValue(kept)))
+    }
+    return out
+}
+
+// One answer, handed over as it is written. `emit` gets the text and the tool
+// calls, `heard` is called whenever anything arrives.
+export func streamTurn(request: Json, emit: async (Json) => void, heard: async () => void) Turn {
+    var body = request.set("stream", jsonValue(true))
+    var attempt = 1
+    for true {
+        turn := newTurn()
+        decoder := utf8Decoder()
+        ended := fetchStream(
+            Json { method: "POST", url: gatewayUrl(), headers: gatewayHeaders(), bodyBase64: utf8(body.encode()).base64(), timeoutMs: QUIET_MS },
+            (part: Bytes) => {
+                heard()
+                takeText(turn, decoder.decode(part), emit)
+            }
+        )
+        status := ended.num("status")
+        if status == 200 && turn.problem == "" && !turn.ended { turn.problem = "Connection error." }
+        if status != 200 { turn.problem = failure(status, turn.raw, ended.text("problem")) }
+        if turn.problem == "" || turn.begun { return turn }
+        // Thinking only counts in the conversation it was written in.
+        if status == 400 && contains(turn.raw, "bound to a different conversation") && attempt < 100 {
+            body = body.set("messages", jsonValue(withoutThinking(body.rows("messages"))))
+            attempt = 100
+            continue
+        }
+        if attempt >= TRIES || !worthRetrying(status) { return turn }
+        pauseBefore(attempt, ended.get("headers").text("retry-after"))
+        attempt = attempt + 1
+    }
+    return newTurn()
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_streamed_answer_becomes_the_blocks_that_are_sent_back() {
+        turn := newTurn()
+        var seen: string[] = []
+        emit := (event: Json) => { seen.push(event.text("type")) }
+        events := [
+            Json { type: "message_start", message: Json { usage: Json { input_tokens: 7, output_tokens: 1, cache_read_input_tokens: 3 } } },
+            Json { type: "content_block_start", index: 0, content_block: Json { type: "thinking", thinking: "" } },
+            Json { type: "content_block_delta", index: 0, delta: Json { type: "signature_delta", signature: "sig" } },
+            Json { type: "content_block_start", index: 1, content_block: Json { type: "text", text: "" } },
+            Json { type: "content_block_delta", index: 1, delta: Json { type: "text_delta", text: "Hé" } },
+            Json { type: "content_block_start", index: 2, content_block: Json { type: "server_tool_use", id: "s1", name: "tool_search_tool_bm25", input: Json {} } },
+            Json { type: "content_block_delta", index: 2, delta: Json { type: "input_json_delta", partial_json: "{\"query\":\"x\"}" } },
+            Json { type: "content_block_start", index: 3, content_block: Json { type: "tool_search_tool_result", tool_use_id: "s1", content: Json { a: 1 } } },
+            Json { type: "content_block_start", index: 4, content_block: Json { type: "tool_use", id: "t1", name: "list_accounts", input: Json {} } },
+            Json { type: "content_block_start", index: 5, content_block: Json { type: "tool_use", id: "t2", name: "get_resource", input: Json {} } },
+            Json { type: "content_block_delta", index: 5, delta: Json { type: "input_json_delta", partial_json: "{\"a\":" } },
+            Json { type: "message_delta", delta: Json { stop_reason: "tool_use" }, usage: Json { output_tokens: 9 } },
+            Json { type: "message_stop" }
+        ]
+        var sent = ""
+        for event in events { sent = sent + "event: x\r\ndata: " + event.encode() + "\r\n\r\n" }
+        // Cut anywhere, it reads the same.
+        half := 611
+        takeText(turn, substring(sent, 0, half), emit)
+        takeText(turn, substring(sent, half, len(sent)), emit)
+        blocks := blocksOf(turn)
+        assertEq(blocks.length, 6)
+        assertEq(blocks[0].text("signature"), "sig")
+        assertEq(blocks[1].text("text"), "Hé")
+        assertEq(blocks[2].get("input").text("query"), "x")
+        assertEq(blocks[3].get("content").num("a"), 1)
+        assertEq(blocks[4].get("input").encode(), "{}")
+        assertEq(blocks[5].get("input").text("__parse_error"), "{\"a\":")
+        assertEq(join(seen, " "), "text_delta tool_use_start tool_use_start tool_use_input")
+        assert(turn.ended)
+        assertEq(turn.stop + turn.input + "/" + turn.output + "/" + turn.read, "tool_use7/9/3")
+    }
+
+    [test]
+    func prices_carry_the_markup() {
+        assertEq(costOf("claude-sonnet-5-5", 1000, 100, 0, 0), 4500)
+        assertEq(costOf("claude-haiku-5-5", 200000, 0, 0, 0), 150000)
+        assertEq(searchCostOf(2), 30000)
+    }
+}

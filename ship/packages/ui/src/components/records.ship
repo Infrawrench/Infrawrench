@@ -1,0 +1,72 @@
+import { fixed, round, finite } from "std/math"
+import { dateText, numberText, systemLocale } from "std/intl"
+import { jsonValue } from "std/json"
+import { map } from "std/collections"
+import { startsWith, trim, substring, len } from "std/str"
+import { isoMillis } from "std/time"
+import { validExternalUrl } from "std/url"
+
+export func dateLabel(iso: string, style: string) string {
+    if iso == "" { return "" }
+    formatted := dateText(isoMillis(iso),style,systemLocale(),"")
+    return formatted == "" ? iso : formatted
+}
+
+export func amount(value: number, currency: string) string {
+    return numberText(value,systemLocale(),currency,-1,2)
+}
+
+export func countLabel(value: number) string {
+    return numberText(value,systemLocale(),"",0,3)
+}
+
+export func textOr(value: string, fallback: string) string {
+    return value == "" ? fallback : value
+}
+
+export func invalid(message: string) string {
+    return Json { error: message }.encode()
+}
+
+export func dismissedNote(dismissal: Json) string {
+    when := dateLabel(dismissal.text("dismissedAt"),"short")
+    who := dismissal.text("dismissedBy")
+    reason := dismissal.text("reason")
+    return "Dismissed " + when + (who == "" ? "" : " by " + who) + (reason == "" ? "" : ": " + reason)
+}
+
+export func externalLink(url: string) string {
+    return startsWith(url,"https://") && validExternalUrl(url) ? url : ""
+}
+
+export func nullable(value: string) Json {
+    text := trim(value)
+    return text == "" ? jsonValue(null) : jsonValue(text)
+}
+
+export func strings(values: Json[]) string[] {
+    return map(values,(value: Json) => value.asText())
+}
+
+export func ellipsize(text: string, size: number) string {
+    return len(text) > size ? substring(text,0,size-1) + "…" : text
+}
+
+export func estimate(value: number, currency: string) string {
+    digits := value % 1 == 0 ? 0 : 2
+    price := numberText(value,"en-US",textOr(currency,"USD"),digits,digits)
+    return price == "" ? numberText(value,"en-US","USD",digits,digits) : price
+}
+
+export func helpLink(raw: string) Json {
+    url := externalLink(raw)
+    return url == "" ? jsonValue(null) : jsonValue(url)
+}
+
+export func carbon(kg: number) string {
+    if !finite(kg) { return "n/a" }
+    if kg >= 1000 { return fixed(kg/1000,1) + " t" }
+    if kg >= 10 { return "" + round(kg) + " kg" }
+    if kg >= 1 { return fixed(kg,1) + " kg" }
+    return kg > 0 ? "" + round(kg*1000) + " g" : "0 kg"
+}

@@ -1,0 +1,98 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, contains } from "std/str"
+import {
+    fieldBool, fieldNumber, fieldString, tfStr, tfNum, tfBool, tfRef
+} from "@infrawrench/ship-plugin-base"
+
+func clickhouseCloudProvider(raw: string) string {
+    lower := toLower(trim(raw))
+    if lower == "aws" || contains(lower, "amazon") { return "aws" }
+    if lower == "gcp" || contains(lower, "google") { return "gcp" }
+    if lower == "azure" || contains(lower, "microsoft") { return "azure" }
+    return ""
+}
+
+export func mapClickHouseTerraformResource(resource: Json) Json {
+    if resource.text("resourceTypeId") != "ch-service" {
+        return jsonValue(null)
+    }
+    fields := resource.get("fields")
+    fName := fieldString(fields, "name")
+    name := fName != "" ? fName : resource.text("displayName")
+    region := fieldString(fields, "region")
+    providerRaw := fieldString(fields, "provider")
+    cloudProvider := providerRaw != "" ? clickhouseCloudProvider(providerRaw) : ""
+    if name == "" || region == "" || cloudProvider == "" {
+        return jsonValue(null)
+    }
+    var attributes = Json {
+        name: tfStr(name),
+        cloud_provider: tfStr(cloudProvider),
+        region: tfStr(region),
+        password_hash: tfRef("var.clickhouse_service_password_hash")
+    }
+    if fieldBool(fields, "idleScaling") {
+        attributes = attributes.set("idle_scaling", tfBool(true))
+    }
+    idleTimeout := fieldNumber(fields, "idleTimeoutMinutes")
+    if idleTimeout.kind() == "number" {
+        attributes = attributes.set("idle_timeout_minutes", tfNum(idleTimeout.asNum()))
+    }
+    minMem := fieldNumber(fields, "minReplicaMemoryGb")
+    if minMem.kind() == "number" {
+        attributes = attributes.set("min_replica_memory_gb", tfNum(minMem.asNum()))
+    }
+    maxMem := fieldNumber(fields, "maxReplicaMemoryGb")
+    if maxMem.kind() == "number" {
+        attributes = attributes.set("max_replica_memory_gb", tfNum(maxMem.asNum()))
+    }
+    numReplicas := fieldNumber(fields, "numReplicas")
+    if numReplicas.kind() == "number" {
+        attributes = attributes.set("num_replicas", tfNum(numReplicas.asNum()))
+    }
+    if fieldBool(fields, "isReadonly") {
+        attributes = attributes.set("readonly", tfBool(true))
+    }
+    svcId := fieldString(fields, "serviceId")
+    importId := svcId != "" ? svcId : resource.text("externalId")
+    return Json {
+        resource: Json {
+            "type": "clickhouse_service",
+            name,
+            attributes,
+            importId,
+            comments: [
+                "Set var.clickhouse_service_password_hash (sha256 of the default user password).",
+                "Infrawrench never exports SQL passwords inline."
+            ]
+        },
+        variables: [
+            Json {
+                name: "clickhouse_service_password_hash",
+                description: "SHA-256 hash of the ClickHouse default user password",
+                sensitive: true
+            }
+        ]
+    }
+}
+
+export func clickhouseTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "clickhouse",
+            source: "ClickHouse/clickhouse",
+            version: "~> 3.0"
+        },
+        providerConfig: Json {
+            organization_id: tfRef("var.clickhouse_organization_id"),
+            token_key: tfRef("var.clickhouse_api_key_id"),
+            token_secret: tfRef("var.clickhouse_api_key_secret")
+        },
+        variables: [
+            Json { name: "clickhouse_organization_id", description: "ClickHouse Cloud organization ID" },
+            Json { name: "clickhouse_api_key_id", description: "ClickHouse Cloud API key ID" },
+            Json { name: "clickhouse_api_key_secret", description: "ClickHouse Cloud API key secret", sensitive: true }
+        ],
+        supportedResourceTypeIds: ["ch-service"]
+    }
+}

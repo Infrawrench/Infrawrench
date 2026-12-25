@@ -1,0 +1,53 @@
+import { concat, slice } from "std/collections"
+import { readJson, jsonField } from "std/json"
+import { session } from "std/session"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { localPort } from "@infrawrench/ship-providers/live/local"
+import { orgRequest } from "../organization"
+
+// A port on this computer that leads to a cluster or a host. Only the desktop
+// app can open one.
+
+export struct PortEvents {
+    alive: () => bool
+    opened: (port: number) => void
+    // A host key somebody has to accept: answer with {"type":"trust",id,ticket}.
+    question: (review: string) => void
+    // One connection failed; the port stays open.
+    problem: (text: string) => void
+    ended: (text: string) => void
+}
+
+// Returns what to call with an answer, or with {type:"stop"}.
+export func openPort(org: string, token: string, input: Json, events: PortEvents) (reply: Json) => void {
+    var replies: string[] = []
+    var say: (reply: Json) => void = (reply: Json) => { replies = concat(replies, [reply.encode()]) }
+    onLine := (line: string) => {
+        if !events.alive() { return false }
+        event := readJson(line)
+        kind := event.text("type")
+        if kind == "ready" { events.opened(event.num("localPort")) }
+        if kind == "review" { events.question(event.get("question").encode()) }
+        if kind == "problem" { events.problem(event.text("problem")) }
+        if kind == "ended" { say(Json { type: "stop" }); events.ended(event.text("problem")) }
+        if kind == "ticket" {
+            wanted := event.text("id")
+            spawn (() => { say(Json { type: "ticket", id: wanted, ticket: jsonField(orgRequest(org, token, "POST", "/ws-token", ""), "token") }) })()
+        }
+        return true
+    }
+    onReply := () => {
+        if !events.alive() { return "{\"type\":\"stop\"}" }
+        if replies.length == 0 { return "" }
+        next := replies[0]
+        replies = slice(replies, 1, replies.length)
+        return next
+    }
+    full := input.merge(org == "" ? Json { path: localAccountDbPath() } : Json { path: localAccountDbPath(), origin: cloudBaseUrl() })
+    spawn (() => {
+        failed := localPort(full, session(onLine, onReply))
+        if events.alive() { events.ended(failed) }
+    })()
+    return say
+}

@@ -1,0 +1,391 @@
+import { jsonValue } from "std/json"
+import { indexOf, len, substring, join, trim, toUpper } from "std/str"
+import { finite, round } from "std/math"
+import { nowIso } from "std/time"
+import { includes } from "std/collections"
+import {
+    tDatabase,
+    tRegion,
+    tKeyspace,
+    tCollection,
+    tPcuGroup,
+    tTenant,
+    tRole,
+    tUser
+} from "./constants"
+
+func builtInRoleNames() string[] {
+    return [
+        "Organization Administrator",
+        "Administrator Service Account",
+        "Administrator User",
+        "Billing Administrator",
+        "Database Administrator",
+        "R/W User",
+        "Read Only User",
+        "API Administrator Service Account",
+        "API Read/Write Service Account",
+        "API Read Only Service Account",
+        "UI View Only",
+        "User Admin API",
+        "CQL Read Only",
+        "CQL Read/Write"
+    ]
+}
+
+export func isCustomRole(role: Json) bool {
+    return !includes(builtInRoleNames(), role.text("name"))
+}
+
+export func isAdminRoleName(name: string) bool {
+    return includes([
+        "Organization Administrator",
+        "Administrator Service Account",
+        "Administrator User",
+        "API Administrator Service Account"
+    ], name)
+}
+
+export func compact(fields: Json) Json {
+    var out = Json {}
+    if fields.kind() != "object" { return out }
+    for key in fields.keys() {
+        val := fields.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        if val.kind() == "string" && val.asText() == "" { continue }
+        if val.kind() == "number" && !finite(val.asNum()) { continue }
+        out = out.set(key, val)
+    }
+    return out
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    extId: string,
+    displayName: string,
+    fields: Json,
+    parentTypeId: string,
+    parentExtId: string
+) Json {
+    stamp := nowIso()
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + extId,
+        pluginId: "datastax-astra",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : extId,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: extId,
+        createdAt: stamp,
+        updatedAt: stamp
+    }
+    if parentTypeId != "" && parentExtId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExtId))
+    }
+    return inst
+}
+
+export func splitFirst(extId: string) Json {
+    idx := indexOf(extId, "/")
+    if idx <= 0 || idx == len(extId) - 1 {
+        return Json { ok: false, error: "Astra plugin: malformed id \"" + extId + "\"" }
+    }
+    return Json {
+        ok: true,
+        first: substring(extId, 0, idx),
+        rest: substring(extId, idx + 1, len(extId))
+    }
+}
+
+export func keyspacesOf(db: Json) string[] {
+    info := db.get("info")
+    var out: string[] = []
+    defKs := info.text("keyspace")
+    if defKs != "" && !includes(out, defKs) { out.push(defKs) }
+    for ks in info.rows("keyspaces") {
+        s := ks.asText()
+        if s != "" && !includes(out, s) { out.push(s) }
+    }
+    for ks in info.rows("additionalKeyspaces") {
+        s := ks.asText()
+        if s != "" && !includes(out, s) { out.push(s) }
+    }
+    return out
+}
+
+func storageGb(val: Json) Json {
+    if val.kind() != "number" || !finite(val.asNum()) {
+        return jsonValue(null)
+    }
+    n := val.asNum()
+    if n > 1000000 {
+        return jsonValue(round((n / 1073741824) * 100) / 100)
+    }
+    return jsonValue(n)
+}
+
+export func apiEndpointOf(db: Json, dc: Json) string {
+    if dc.kind() == "object" && dc.text("dataEndpointUrl") != "" {
+        return dc.text("dataEndpointUrl")
+    }
+    if db.text("dataEndpointUrl") != "" {
+        return db.text("dataEndpointUrl")
+    }
+    region := dc.kind() == "object" && dc.text("region") != "" ? dc.text("region") : db.get("info").text("region")
+    dbId := db.text("id")
+    if region != "" && dbId != "" {
+        return "https://" + dbId + "-" + region + ".apps.astra.datastax.com"
+    }
+    return ""
+}
+
+export func mapDatabase(accountId: string, db: Json, access: Json) Json {
+    info := db.get("info")
+    storage := db.get("storage")
+    dcs := info.rows("datacenters")
+    keyspaces := keyspacesOf(db)
+
+    var pcus: string[] = []
+    var regionList: string[] = []
+    for dc in dcs {
+        p := dc.text("pcuGroupUUID")
+        if p != "" && !includes(pcus, p) { pcus.push(p) }
+        r := dc.text("region")
+        if r != "" { regionList.push(r) }
+    }
+    if dcs.length == 0 && info.text("region") != "" {
+        regionList.push(info.text("region"))
+    }
+
+    dbId := db.text("id")
+    dbName := info.text("name") != "" ? info.text("name") : dbId
+    rawDbType := info.text("dbType") != "" ? info.text("dbType") : db.text("dbType")
+    cloudRaw := info.text("cloudProvider") != "" ? info.text("cloudProvider") : (dcs.length > 0 ? dcs[0].text("cloudProvider") : "")
+    primaryRegion := info.text("region") != "" ? info.text("region") : (dcs.length > 0 ? dcs[0].text("region") : "")
+    defaultKs := info.text("keyspace") != "" ? info.text("keyspace") : (keyspaces.length > 0 ? keyspaces[0] : "")
+
+    var rawFields = Json {
+        name: dbName,
+        databaseId: dbId,
+        status: db.text("status"),
+        dbType: rawDbType == "vector" ? "vector" : "non-vector",
+        cloud: toUpper(cloudRaw),
+        region: primaryRegion,
+        regions: join(regionList, ", "),
+        tier: info.text("tier"),
+        keyspace: defaultKs,
+        keyspaces: join(keyspaces, ", "),
+        nodeCount: storage.get("nodeCount"),
+        replicationFactor: storage.get("replicationFactor"),
+        totalStorageGb: storageGb(storage.get("totalStorage")),
+        usedStorageGb: storageGb(storage.get("usedStorage")),
+        pcuGroupIds: join(pcus, ", "),
+        dataEndpointUrl: apiEndpointOf(db, jsonValue(null)),
+        cqlshUrl: db.text("cqlshUrl"),
+        grafanaUrl: db.text("grafanaUrl"),
+        ownerId: db.text("ownerId"),
+        orgId: db.text("orgId"),
+        message: db.text("message"),
+        createdAt: db.text("creationTime")
+    }
+    if access.kind() == "object" {
+        if access.get("enabled").kind() == "boolean" {
+            rawFields = rawFields.set("accessListEnabled", access.get("enabled"))
+        }
+        if access.get("entries").kind() == "number" {
+            rawFields = rawFields.set("accessListEntries", access.get("entries"))
+        }
+    }
+    return makeInstance(accountId, tDatabase(), dbId, dbName, compact(rawFields), "", "")
+}
+
+export func mapRegion(accountId: string, db: Json, dc: Json, privateLink: Json) Json {
+    dbId := db.text("id")
+    dcId := dc.text("id") != "" ? dc.text("id") : dbId + "-1"
+    dbName := db.get("info").text("name") != "" ? db.get("info").text("name") : dbId
+    regionName := dc.text("region") != "" ? dc.text("region") : dcId
+
+    var principals: string[] = []
+    if privateLink.kind() == "object" {
+        for p in privateLink.rows("allowedPrincipals") {
+            s := p.asText()
+            if s != "" { principals.push(s) }
+        }
+    }
+    rawFields := Json {
+        region: dc.text("region"),
+        cloud: toUpper(dc.text("cloudProvider")),
+        databaseId: dbId,
+        datacenterId: dcId,
+        status: dc.text("status"),
+        tier: dc.text("tier"),
+        classification: dc.text("regionClassification"),
+        zone: dc.text("regionZone"),
+        pcuGroupId: dc.text("pcuGroupUUID"),
+        dataEndpointUrl: apiEndpointOf(db, dc),
+        privateLinkService: privateLink.kind() == "object" ? privateLink.text("serviceName") : "",
+        allowedPrincipals: join(principals, ", ")
+    }
+    return makeInstance(
+        accountId,
+        tRegion(),
+        dbId + "/" + dcId,
+        dbName + " · " + regionName,
+        compact(rawFields),
+        tDatabase(),
+        dbId
+    )
+}
+
+export func mapKeyspace(accountId: string, db: Json, name: string) Json {
+    dbId := db.text("id")
+    isDefault := name == db.get("info").text("keyspace")
+    return makeInstance(
+        accountId,
+        tKeyspace(),
+        dbId + "/" + name,
+        name,
+        compact(Json { name, databaseId: dbId, isDefault }),
+        tDatabase(),
+        dbId
+    )
+}
+
+export func mapCollection(accountId: string, dbId: string, keyspace: string, coll: Json) Json {
+    name := coll.text("name")
+    opts := coll.get("options")
+    vec := opts.get("vector")
+    vecSvc := vec.get("service")
+    rerank := opts.get("rerank")
+    rerankSvc := rerank.get("service")
+    lexical := opts.get("lexical")
+
+    vectorize := vecSvc.kind() == "object" ? trim(vecSvc.text("provider") + " " + vecSvc.text("modelName")) : ""
+    var rerankVal = ""
+    if rerank.kind() == "object" {
+        if rerank.flag("enabled") {
+            rText := rerankSvc.kind() == "object" ? trim(rerankSvc.text("provider") + " " + rerankSvc.text("modelName")) : ""
+            rerankVal = rText != "" ? rText : "on"
+        } else {
+            rerankVal = "off"
+        }
+    }
+
+    var rawFields = Json {
+        name,
+        databaseId: dbId,
+        keyspace,
+        vectorDimension: vec.get("dimension"),
+        vectorMetric: vec.text("metric"),
+        vectorize,
+        rerank: rerankVal,
+        defaultIdType: opts.get("defaultId").text("type")
+    }
+    if lexical.kind() == "object" && lexical.get("enabled").kind() == "boolean" {
+        rawFields = rawFields.set("lexical", lexical.get("enabled"))
+    }
+    return makeInstance(
+        accountId,
+        tCollection(),
+        dbId + "/" + keyspace + "/" + name,
+        name,
+        compact(rawFields),
+        tKeyspace(),
+        dbId + "/" + keyspace
+    )
+}
+
+export func mapPcuGroup(accountId: string, grp: Json, datacenters: string[]) Json {
+    uuid := grp.text("uuid")
+    title := grp.text("title")
+    rawFields := Json {
+        title,
+        pcuGroupId: uuid,
+        status: grp.text("status"),
+        cloud: toUpper(grp.text("cloudProvider")),
+        region: grp.text("region"),
+        instanceType: grp.text("instanceType"),
+        provisionType: grp.text("provisionType"),
+        reserved: grp.get("reserved"),
+        min: grp.get("min"),
+        max: grp.get("max"),
+        description: grp.text("description"),
+        datacenters: join(datacenters, ", "),
+        createdAt: grp.text("createdAt")
+    }
+    return makeInstance(accountId, tPcuGroup(), uuid, title != "" ? title : uuid, compact(rawFields), "", "")
+}
+
+export func mapTenant(accountId: string, tenant: Json) Json {
+    name := tenant.text("tenantName")
+    cluster := tenant.text("clusterName")
+    cloudRaw := tenant.text("cloudProvider") != "" ? tenant.text("cloudProvider") : tenant.text("cloudProviderCode")
+    rawFields := Json {
+        tenantName: name,
+        clusterName: cluster,
+        cloud: toUpper(cloudRaw),
+        region: tenant.text("cloudRegion"),
+        plan: tenant.text("plan"),
+        status: tenant.text("status"),
+        pulsarVersion: tenant.text("pulsarVersion"),
+        brokerServiceUrl: tenant.text("brokerServiceUrl"),
+        webServiceUrl: tenant.text("webServiceUrl"),
+        websocketUrl: tenant.text("websocketUrl"),
+        userMetricsUrl: tenant.text("userMetricsUrl")
+    }
+    return makeInstance(accountId, tTenant(), cluster + "/" + name, name, compact(rawFields), "", "")
+}
+
+export func mapRole(accountId: string, role: Json) Json {
+    id := role.text("id") != "" ? role.text("id") : role.text("name")
+    name := role.text("name") != "" ? role.text("name") : id
+    policy := role.get("policy")
+    var actions: string[] = []
+    for a in policy.rows("actions") {
+        s := a.asText()
+        if s != "" { actions.push(s) }
+    }
+    var resources: string[] = []
+    for r in policy.rows("resources") {
+        s := r.asText()
+        if s != "" { resources.push(s) }
+    }
+    rawFields := Json {
+        name: role.text("name"),
+        roleId: id,
+        description: policy.text("description"),
+        permissions: join(actions, ", "),
+        resources: join(resources, ", "),
+        custom: isCustomRole(role),
+        updatedAt: role.text("last_update_datetime")
+    }
+    return makeInstance(accountId, tRole(), id, name, compact(rawFields), "", "")
+}
+
+export func mapUser(accountId: string, user: Json) Json {
+    uid := user.text("userID")
+    email := user.text("email")
+    roles := user.rows("roles")
+    var roleNames: string[] = []
+    var roleIds: string[] = []
+    var isAdmin = false
+    for r in roles {
+        rName := r.text("name")
+        rId := r.text("id")
+        roleNames.push(rName != "" ? rName : rId)
+        if rId != "" { roleIds.push(rId) }
+        if isAdminRoleName(rName) { isAdmin = true }
+    }
+    rawFields := Json {
+        email,
+        userId: uid,
+        status: user.text("status"),
+        roles: join(roleNames, ", "),
+        roleIds: join(roleIds, ", "),
+        isAdmin
+    }
+    return makeInstance(accountId, tUser(), uid, email != "" ? email : uid, compact(rawFields), "", "")
+}

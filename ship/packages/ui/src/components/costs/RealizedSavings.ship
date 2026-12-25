@@ -1,0 +1,82 @@
+import { Attribution, SavingsSettings } from "./SavingsOptions"
+import { savingsPeriod } from "./realizedModel"
+import { dateDaysAgo } from "std/time"
+import { parseNumber } from "std/math"
+import { toUpper } from "std/str"
+import { textOr } from "../records"
+import { field, primary, secondary, Empty } from "./Labels"
+import { savingsInput } from "./savingsModel"
+import { SavingsEvents } from "./SavingsEvents"
+
+func SavingEditor(org: string, token: string, original: Json, save: (job: Json) => void, cancel: () => void) {
+    var initialized = false
+    var item = Json {}
+    if !initialized {
+        initialized = true
+        item = original.text("id") == "" ? Json { occurredOn: dateDaysAgo(0), currency: "USD" } : original
+    }
+    annotate := item.text("editable") == "annotate"
+    return (
+        <div class="flex flex-col gap-3 border border-border rounded-xl p-4">
+            <h3 class="text-base font-semibold">{item.text("id") == "" ? "Log a saving" : "Edit saving"}</h3>
+            {!annotate ? (
+                <div class="flex flex-col gap-2">
+                    <input autoFocus ariaLabel="Title" placeholder="Title" class={field()} value={item.text("title")} onInput={(v) => { item = item.set("title",v) }} />
+                    <div class="flex gap-2">
+                        <input type="date" ariaLabel="Date" class={field()} value={item.text("occurredOn")} onInput={(v) => { item = item.set("occurredOn",v) }} />
+                        <input type="number" min={0} step="0.01" ariaLabel="Projected monthly saving" placeholder="Projected monthly saving" class={field()+" flex-1"}
+                            value={item.text("projectedMonthlyAmount")} onInput={(v) => { item = item.set("projectedMonthlyAmount",v) }} />
+                        <input ariaLabel="Currency" maxLength={3} class={field()+" w-24"} value={item.text("currency")} onInput={(v) => { item = item.set("currency",toUpper(v)) }} />
+                    </div>
+                </div>
+            ) : null}
+            <div class="flex gap-2 items-center text-xs">
+                <span>End date (optional)</span>
+                <input type="date" ariaLabel="End date" class={field()} value={item.text("endedOn")} onInput={(v) => { item = item.set("endedOn",v) }} />
+            </div>
+            <Attribution org={org} token={token} item={item} change={(next: Json) => { item = next }} />
+            <textarea rows={3} maxLength={2000} ariaLabel="Note" class={field()} value={item.text("note")} placeholder="Note" onInput={(v) => { item = item.set("note",v) }} />
+            <div class="flex gap-2 justify-end">
+                <button class={secondary()} onClick={cancel}>Cancel</button>
+                <button class={primary()} onClick={() => { save(savingsInput(item)) }}>Save</button>
+            </div>
+        </div>
+    )
+}
+
+export func RealizedSavings(org: string, token: string, data: Json, save: (job: Json) => void, reload: (path: string) => void) {
+    var editing = false
+    var selected = Json {}
+    var tuning = false
+    if editing { return <SavingEditor org={org} token={token} original={selected} save={save} cancel={() => { editing = false }} /> }
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex flex-col gap-1">
+                <h2 class="text-sm font-semibold text-on-surface">Realized savings</h2>
+                <p class="text-xs text-on-surface-muted whitespace-normal">What resizes, cleanups, sleep schedules, commitments and logged actions actually saved, against each resource's prior spend.</p>
+            </div>
+            <div class="flex flex-wrap gap-2 items-center">
+                <select id="realized-period" ariaLabel="Period" class={field() + " w-36"} value={textOr(data.text("months"),"12")} onChange={(v: string) => {
+                    reload(savingsPeriod(parseNumber(v),dateDaysAgo(0)))
+                }}>
+                    {["3","6","12","24"].map((months) => (<option value={months}>{"Last " + months + " months"}</option>))}
+                </select>
+                <div class="flex gap-2">
+                    <button class={secondary()} ariaExpanded={tuning} onClick={() => { tuning = !tuning }}>{tuning ? "Hide settings" : "Settings"}</button>
+                    <button class={secondary()} onClick={() => { selected = Json {}; editing = true }}>Log a saving</button>
+                </div>
+            </div>
+            {data.text("error") != "" ? (
+                <p role="alert" class="text-sm text-danger whitespace-normal">{"Couldn't load realized savings: " + data.text("error") + " "}<button class="underline" onClick={() => {
+                    reload(savingsPeriod(parseNumber(textOr(data.text("months"),"12")),dateDaysAgo(0)))
+                }}>Retry</button></p>
+            ) : null}
+            {tuning && data.text("error") == "" ? <SavingsSettings settings={data.get("settings")} save={save} close={() => { tuning = false }} /> : null}
+            {data.text("error") == "" && data.rows("events").length == 0 ? (
+                <Empty text="No savings recorded yet. Resizes, orphan cleanups and sleep schedules are recorded automatically. Log anything else by hand." />
+            ) : data.rows("events").length > 0 ? (
+                <SavingsEvents data={data} save={save} edit={(event: Json) => { selected = event; editing = true }} />
+            ) : null}
+        </div>
+    )
+}

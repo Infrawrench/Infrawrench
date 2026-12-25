@@ -1,0 +1,218 @@
+import { concat } from "std/collections"
+import { abs } from "std/math"
+import { jsonField } from "std/json"
+import { trim } from "std/str"
+import { CostDraft, FilterRows, costDrafts, costFilterJson, editCostFilters } from "../../dashboard/CostFilters"
+import { formatCostQuery } from "../../dashboard/query/format"
+import { parseCostQuery } from "../../dashboard/query/parse"
+import { inputStyle, labelStyle } from "../styles"
+import { replaceRow, removeRow } from "./form"
+import { chooseKind, percentTotal } from "./tagModel"
+import { dimensionValues } from "./requests"
+import { Field } from "./EditorFields"
+
+func Sources(rule: Json, keys: string[], change: (rule: Json) => void) {
+    rows := rule.rows("sources")
+    return (
+        <div class="flex flex-col gap-2">
+            <span class={labelStyle()}>Tag keys, first present wins</span>
+            {rows.map((source,i) => (
+                <div class="flex items-center gap-2">
+                    <input class={inputStyle() + " flex-1 min-w-0"} ariaLabel="Tag key" placeholder="Tag key" suggestions={keys}
+                        value={source.text("tagKey")} onInput={(v) => { change(rule.set("sources",replaceRow(rows,i,source.set("tagKey",v)))) }} />
+                    <input class={inputStyle() + " w-32"} ariaLabel="Value prefix" placeholder="Prefix" value={source.text("valuePrefix")}
+                        onInput={(v) => { change(rule.set("sources",replaceRow(rows,i,source.set("valuePrefix",v)))) }} />
+                    <input class={inputStyle() + " flex-1 min-w-0"} ariaLabel="Only where (cost query)" placeholder="Only where, e.g. provider = 'azure'"
+                        value={source.text("query")} onInput={(v) => { change(rule.set("sources",replaceRow(rows,i,source.set("query",v)))) }} />
+                    <button class="text-xs text-danger" onClick={() => { change(rule.set("sources",removeRow(rows,i))) }}>Remove</button>
+                </div>
+            ))}
+            <div class="flex items-center gap-3">
+                <button class="text-xs text-info" onClick={() => { change(rule.set("sources",concat(rows,[Json { tagKey: "" }]))) }}>+ Add tag key</button>
+                <span class="text-xs text-on-surface-muted">Case</span>
+                <select ariaLabel="Case" class={inputStyle() + " w-44"} value={rule.text("valueTransform")}
+                    onChange={(v: string) => { change(rule.set("valueTransform",v)) }}>
+                    <option value="none">Keep as written</option>
+                    <option value="lower">lowercase</option>
+                    <option value="upper">UPPERCASE</option>
+                </select>
+            </div>
+        </div>
+    )
+}
+
+func Shares(rule: Json, metrics: Json[], change: (rule: Json) => void) {
+    rows := rule.rows("allocations")
+    fixed := rule.text("kind") == "split"
+    total := percentTotal(rows)
+    return (
+        <div class="flex flex-col gap-2">
+            <span class={labelStyle()}>{fixed ? "Shares (percent)" : "Shares (weighted by metric)"}</span>
+            {rows.map((share,i) => (
+                <div class="flex items-center gap-2">
+                    <input class={inputStyle() + " flex-1 min-w-0"} ariaLabel="Value" placeholder="Value" value={share.text("value")}
+                        onInput={(v) => { change(rule.set("allocations",replaceRow(rows,i,share.set("value",v)))) }} />
+                    {fixed ? (
+                        <input class={inputStyle() + " w-48"} type="number" min={0} max={100} step="any" ariaLabel="Percent" value={share.text("percent")}
+                            onInput={(v) => { change(rule.set("allocations",replaceRow(rows,i,share.set("percent",v)))) }} />
+                    ) : (
+                        <select class={inputStyle() + " w-48"} ariaLabel="Business metric" value={share.text("metricId")}
+                            onChange={(v: string) => { change(rule.set("allocations",replaceRow(rows,i,share.set("metricId",v)))) }}>
+                            <option value="">Choose a metric…</option>
+                            {metrics.map((metric) => <option value={metric.text("id")}>{metric.text("name")}</option>)}
+                        </select>
+                    )}
+                    <button class="text-xs text-danger" onClick={() => { change(rule.set("allocations",removeRow(rows,i))) }}>Remove</button>
+                </div>
+            ))}
+            <div class="flex items-center gap-3 text-xs">
+                <button class="text-info" onClick={() => {
+                    change(rule.set("allocations",concat(rows,[Json { value: "", percent: fixed ? "0" : "" }])))
+                }}>+ Add share</button>
+                {fixed ? <span class={abs(total-100) <= 0.01 ? "text-on-surface-muted" : "text-warning"}>{"Total: " + total + "%"}</span>
+                    : metrics.length == 0 ? <span class="text-warning">No business metrics yet: add one on the Costs panel first.</span> : null}
+            </div>
+        </div>
+    )
+}
+
+func kindDescription(kind: string) string {
+    if kind == "value" { return "Every matching row gets the same value." }
+    if kind == "tag" { return "Read the value from provider tag keys, first present key wins. Use it to merge spellings like env, Environment and ENV into one key, optionally prefixing or case-folding the value." }
+    if kind == "split" { return "Divide each matching row across several values by fixed percentages that add up to 100. Totals never change. Each value receives a share." }
+    return "Divide each matching row across several values in proportion to business metrics, day by day: for example a shared database split by each team's request count."
+}
+
+export func RuleEditor(org: string, token: string, rule: Json, index: number, count: number, tag: string, keys: string[], metrics: Json[], change: (next: Json) => void, move: (delta: number) => void, remove: () => void) {
+    var owner = ""
+    var filters: CostDraft[] = []
+    if owner != rule.text("uid") {
+        owner = rule.text("uid")
+        filters = costDrafts(jsonField(parseCostQuery(rule.text("query")),"filters"))
+    }
+    kind := rule.text("kind")
+    query := rule.get("queryText").exists()
+    failure := rule.text("filterError")
+    tab := "rounded-md px-2 py-0.5 text-xs "
+    active := tab + "bg-surface-sunken text-on-surface"
+    idle := tab + "text-on-surface-faint hover:text-on-surface-secondary"
+    toText := () => {
+        if query { return }
+        result := formatCostQuery(costFilterJson(filters))
+        problem := jsonField(result,"error")
+        if problem == "" { change(rule.set("filterError","").set("queryText",jsonField(result,"text"))) }
+        else { change(rule.set("filterError",problem)) }
+    }
+    edit := (text: string) => {
+        parsed := parseCostQuery(text)
+        problem := jsonField(parsed,"error")
+        updated := rule.set("queryText",text).set("filterError",problem)
+        // Keep the last valid rows while the query is incomplete. The draft
+        // carries the user's text across rule moves, and blocks preview/save.
+        if problem != "" { change(updated); return }
+        rows := jsonField(parsed,"filters")
+        filters = costDrafts(rows)
+        change(updated.set("query",jsonField(formatCostQuery(rows),"text")))
+    }
+    return (
+        <div class="flex flex-col border border-border rounded-lg p-3 gap-3 shrink-0">
+            <div class="flex items-center gap-2">
+                <span class="text-xs font-semibold text-on-surface-muted w-[38px] shrink-0">{"Rule " + (index+1)}</span>
+                <select class={inputStyle() + " flex-1 min-w-0"} ariaLabel="Rule kind" value={kind} onChange={(v: string) => { change(chooseKind(rule,v)) }}>
+                    <option value="value">Fixed value</option>
+                    <option value="tag">Copy from tag keys</option>
+                    <option value="split">Split by percentage</option>
+                    <option value="metric_split">Split by business metric</option>
+                </select>
+                <button class="text-xs text-on-surface-secondary disabled:opacity-40" ariaLabel="Move rule up" disabled={index == 0} onClick={() => { move(-1) }}>↑</button>
+                <button class="text-xs text-on-surface-secondary disabled:opacity-40" ariaLabel="Move rule down" disabled={index+1 == count} onClick={() => { move(1) }}>↓</button>
+                <button class="text-xs text-danger" onClick={remove}>Remove</button>
+            </div>
+            <p class="text-xs text-on-surface-muted whitespace-normal">{kindDescription(kind)}</p>
+            <div class="flex flex-col">
+                <span class={labelStyle()}>Applies to (empty matches all spend)</span>
+                <div class="flex flex-col gap-2">
+                    <div class="flex gap-1">
+                        <button class={!query ? active : idle + " disabled:opacity-40"} ariaPressed={!query} disabled={query && failure != ""}
+                            title={query && failure != "" ? "Fix the query first. Switching now would discard it." : ""}
+                            onClick={() => { if query && failure == "" { change(rule.dropKey("queryText")) } }}>Rows</button>
+                        <button class={query ? active : idle} ariaPressed={query} onClick={toText}>Query</button>
+                    </div>
+                    {query ? (
+                        <div class="flex flex-col gap-1">
+                            <textarea id={"vtag-query-" + index} ariaLabel="Cost filter query" ariaInvalid={failure != ""} rows={2} spellCheck={false}
+                                maxLength={4000} value={rule.text("queryText")} onInput={edit} placeholder="provider = 'aws' AND tag['env'] != 'dev'"
+                                class="w-full text-sm font-mono px-2.5 py-1.5 rounded-lg bg-surface-sunken border border-border text-on-surface" />
+                            <p class="text-xs text-on-surface-faint whitespace-normal">
+                                {"Terms joined by AND: = 'value', != 'value', IN ('a', 'b'), NOT IN ('a', 'b'), tag['owner'] = 'platform'. Text matches ignore letter case: ~= 'prod-env' (also ignores spaces, _ and -), CONTAINS 'x', NOT CONTAINS 'x', STARTS WITH 'x'. For tags: tag['owner'] IS SET, IS NOT SET."}
+                            </p>
+                        </div>
+                    ) : (
+                        <FilterRows items={filters} load={(dimension: string, key: string) => dimensionValues(org,token,dimension,key,trim(tag)).encode()}
+                            change={(id: string, field: string, value: string) => {
+                                filters = editCostFilters(filters,id,field,value)
+                                result := formatCostQuery(costFilterJson(filters))
+                                problem := jsonField(result,"error")
+                                change(rule.set("filterError",problem).set("query",problem == "" ? jsonField(result,"text") : rule.text("query")))
+                            }} />
+                    )}
+                    {failure != "" ? <span role="alert" class="text-xs text-danger font-mono whitespace-pre-wrap">{failure}</span> : null}
+                </div>
+            </div>
+            <div class="flex gap-3">
+                <Field label="From (optional)" id={"vtag-start-" + index} kind="date" value={rule.text("startsOn")} hint="" change={(v: string) => { change(rule.set("startsOn",v)) }} />
+                <Field label="Until (optional)" id={"vtag-end-" + index} kind="date" value={rule.text("endsOn")} hint="" change={(v: string) => { change(rule.set("endsOn",v)) }} />
+            </div>
+            {kind == "value" ? (
+                <Field label="Value" id={"vtag-value-" + index} kind="text" value={rule.text("value")} hint="payments" change={(v: string) => { change(rule.set("value",v)) }} />
+            ) : kind == "tag" ? <Sources rule={rule} keys={keys} change={change} /> : <Shares rule={rule} metrics={metrics} change={change} />}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains, controlHtml, controlClick, controlInput } from "std/testing"
+    import { tagInput } from "./tagModel"
+
+    [test]
+    func switching_between_query_and_rows_never_loses_valid_filter_during_parse_error() {
+        var rule = Json { uid: "one", kind: "value", value: "Ops", query: "provider = 'aws'" }
+        var emptyKeys: string[] = []
+        var emptyMetrics: Json[] = []
+        view := () => RuleEditor(
+            "",
+            "",
+            rule,
+            0,
+            1,
+            "team",
+            emptyKeys,
+            emptyMetrics,
+            (next: Json) => { rule = next },
+            (_delta: number) => {},
+            () => {},
+        )
+        submit := () => tagInput(Json { name: "Team", key: "team", rules: [rule] })
+
+        controlClick(view(), "Query")
+        assertEq(rule.text("queryText"), "provider = 'aws'")
+
+        controlInput(view(), "Cost filter query", "provider =")
+        assertContains(controlHtml(view(), "Rows"), " disabled")
+        assertEq(rule.text("query"), "provider = 'aws'")
+        assertContains(submit().text("error"), "quoted value")
+
+        controlInput(view(), "Cost filter query", "provider = 'gcp'")
+        rowsHtml := controlHtml(view(), "Rows")
+        assert(!contains(rowsHtml, " disabled>") && !contains(rowsHtml, " disabled "))
+        controlClick(view(), "Rows")
+        assert(!rule.get("queryText").exists())
+
+        stored := submit().get("body").rows("rules")[0]
+        assertEq(stored.text("query"), "provider = 'gcp'")
+        assert(!stored.get("queryText").exists())
+        assert(!stored.get("filterError").exists())
+    }
+}

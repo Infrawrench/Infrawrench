@@ -1,0 +1,69 @@
+import { amount, textOr, dateLabel } from "../records"
+import { IssueButton } from "../issues/Button"
+import { ResourceName } from "./SavingResources"
+import { anomalyDelta, anomalyDriver, anomalyIssue, contributorName, contributorResource, contributorShare, driverHints } from "./anomalyModel"
+import { reasons } from "./alertSettings"
+import { ExplanationEditor, FeedbackEditor } from "./FeedbackEditor"
+import { AnomalyBreakdown } from "./AnomalyBreakdown"
+
+func FeedbackSummary(feedback: Json) {
+    verdict := feedback.text("verdict") == "expected" ? "Expected" : "Unexpected"
+    by := feedback.text("byName")
+    reason := reasons().text(feedback.text("reason"))
+    note := feedback.text("note")
+    return (
+        <p class="text-xs text-on-surface-secondary whitespace-normal">
+            {verdict + (by != "" ? " by " + by : "") + (feedback.text("at") == "" ? "" : " on " + dateLabel(feedback.text("at"),"short")) +
+                (reason == "" ? "" : " · " + reason) + (note == "" ? "" : " · " + note) +
+                (feedback.text("suppressionId") == "" ? "" : " · future alerts suppressed")}
+        </p>
+    )
+}
+
+export func Anomaly(org: string, token: string, trackers: Json, item: Json, save: (job: Json) => void) {
+    var mode = ""
+    var owner = ""
+    if owner != item.text("id") { owner = item.text("id"); mode = "" }
+    currency := item.text("currency")
+    known := item.get("acknowledgement").text("explanation")
+    verdict := item.get("feedback").text("verdict")
+    driver := anomalyDriver(item)
+    summary := driverHints(item,driver)
+    delta := anomalyDelta(item)
+    fresh := item.text("kind") == "new_source"
+    return (
+        <div class="rounded-xl border border-border p-3 flex flex-col gap-2">
+            <div class="flex items-baseline justify-between gap-2 text-sm">
+                <span class="font-medium truncate">{item.text("dimensionKey")}</span>
+                <span class="text-xs text-on-surface-faint">{(item.text("dimension") == "provider" ? "Provider" : "Service") + " · " + item.text("day")}</span>
+                {fresh ? <span class="text-xs text-warning">New source</span> : null}
+                {known != "" ? <span class="text-xs text-success">Explained</span> : null}
+                {item.text("suppressionId") != "" ? <span class="text-xs text-on-surface-faint">Suppressed</span> : null}
+                <span class="ml-auto">{amount(item.num("actualCents")/100,currency) + " vs " + (fresh ? "no baseline" : amount(item.num("baselineCents")/100,currency) + "/day")}</span>
+                <span class="text-warning">{textOr(delta,"—")}</span>
+            </div>
+            {driver.text("facet") != "" ? (
+                <div class="flex flex-wrap gap-1 items-baseline text-xs text-on-surface-faint">
+                    <span>Driven by</span>
+                    <ResourceName item={contributorResource(driver)} save={save} />
+                    {contributorName(driver) != driver.text("key") ? <span>{driver.text("key")}</span> : null}
+                    <span>{"· +" + amount(driver.num("deltaCents")/100,currency) + ", " + contributorShare(driver) + " of the rise" +
+                        (summary.text("event") == "" ? "" : " · " + summary.text("event"))}</span>
+                </div>
+            ) : null}
+            {verdict != "" ? <FeedbackSummary feedback={item.get("feedback")} /> : null}
+            {summary.rows("hints").map((hint) => (<span class="text-xs text-on-surface-faint whitespace-normal">{hint.asText()}</span>))}
+            {known != "" ? <p class="text-sm whitespace-normal">{known}</p> : null}
+            <div class="flex flex-wrap gap-3 items-center text-xs">
+                {item.rows("contributors").length > 0 ? <button class="underline" ariaExpanded={mode == "breakdown"} onClick={() => { mode = "breakdown" }}>Breakdown</button> : null}
+                <button class="underline" ariaPressed={verdict == "expected"} onClick={() => { mode = "expected" }}>Expected</button>
+                <button class="underline" ariaPressed={verdict == "unexpected"} onClick={() => { mode = "unexpected" }}>Unexpected</button>
+                <button class="underline" ariaExpanded={mode == "explain"} onClick={() => { mode = "explain" }}>{known == "" ? "Explain" : "Edit explanation"}</button>
+                <IssueButton state={trackers} finding={anomalyIssue(item)} open={(finding: Json) => { save(Json { action: "issue", finding }) }} />
+            </div>
+            {mode == "breakdown" ? <AnomalyBreakdown org={org} token={token} item={item} save={save} close={() => { mode = "" }} /> :
+                mode == "explain" ? <ExplanationEditor item={item} save={save} close={() => { mode = "" }} /> :
+                mode != "" ? <FeedbackEditor org={org} token={token} trackers={trackers} item={item} verdict={mode} save={save} close={() => { mode = "" }} /> : null}
+        </div>
+    )
+}

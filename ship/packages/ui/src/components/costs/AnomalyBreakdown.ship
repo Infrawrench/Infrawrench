@@ -1,0 +1,119 @@
+import { dateDaysAgo } from "std/time"
+import { systemLocale } from "std/intl"
+import { readJson } from "std/json"
+import { orgRequest } from "../organization"
+import { amount, textOr } from "../records"
+import { costChart } from "../dashboard/costChart"
+import { InteractivePlot } from "../dashboard/GraphPlot"
+import { anomalyReport, contributorName, contributorConfig, contributorResource, contributorShare, facets, initialContributor } from "./anomalyModel"
+import { ResourceName } from "./SavingResources"
+import { resourceJob } from "./savingsActions"
+import { Empty, primary, secondary } from "./Labels"
+
+func ContributorChart(org: string, token: string, job: Json) {
+    var owner = ""
+    var loading = false
+    var result = Json {}
+    var selectedDate = ""
+    var version = 0
+    config := job.get("body").get("config").encode()
+    title := job.get("body").text("name")
+    key := org + "/" + config + "/" + title
+    if owner != key {
+        owner = key
+        selectedDate = ""
+        result = Json {}
+        loading = org != ""
+        version = version+1
+        ticket := version
+        if loading {
+            spawn (() => {
+                plan := readJson(costChart(config,"[]","","",systemLocale()))
+                if owner != key || version != ticket { return }
+                if plan.text("error") != "" { result = plan; loading = false; return }
+                response := orgRequest(org,token,"POST","/costs/query",plan.get("request").encode())
+                if owner != key || version != ticket { return }
+                annotation := Json { items: [job.get("annotation")] }
+                data := readJson(response)
+                result = data.text("error") != "" ? data : readJson(costChart(config,"[]",response,annotation.get("items").encode(),systemLocale()))
+                loading = false
+            })()
+        }
+    }
+    if loading { return <Empty text="Loading spend…" /> }
+    if result.text("error") != "" {
+        return (
+            <div role="alert" class="flex items-center gap-2 text-sm text-danger">
+                <span class="whitespace-normal">{result.text("error")}</span>
+                <button class="underline" onClick={() => { owner = "" }}>Retry</button>
+            </div>
+        )
+    }
+    if result.flag("empty") || !result.get("plot").present() { return <Empty text="No cost data for this period yet" /> }
+    return (
+        <div class="flex flex-col gap-1 h-64 shrink-0">
+            <InteractivePlot result={result.get("plot").encode()} title={title} action={(kind: string, index: number) => {
+                if kind == "date" { selectedDate = result.get("dates").at(index).asText() }
+            }} />
+            <span class="text-xs text-on-surface-faint">{selectedDate == "" ? job.get("annotation").text("startDate") + " · " + job.get("annotation").text("text") : selectedDate}</span>
+        </div>
+    )
+}
+
+export func AnomalyBreakdown(org: string, token: string, item: Json, save: (job: Json) => void, close: () => void) {
+    var owner = ""
+    var selected = Json {}
+    today := dateDaysAgo(0)
+    if owner != item.text("id") { owner = item.text("id"); selected = initialContributor(item,today) }
+    job := anomalyReport(item,selected,today)
+    target := resourceJob(contributorResource(selected))
+    labels := facets()
+    currency := item.text("currency")
+    return (
+        <div class="flex flex-col gap-3 rounded-xl border border-border p-4 text-sm">
+            <div class="flex items-center justify-between gap-2">
+                <h3 class="font-semibold">{"What moved · " + item.text("dimensionKey") + " · " + item.text("day")}</h3>
+                <button class={secondary()} onClick={close}>Close</button>
+            </div>
+            {job.text("error") != "" ? <Empty text={job.text("error")} /> : (
+                <div class="flex flex-col gap-2">
+                    <ContributorChart org={org} token={token} job={job} />
+                    <div class="flex gap-3 items-center">
+                        <span class="flex-1 truncate">{labels.text(selected.text("facet")) + " · " + contributorName(selected)}</span>
+                        {target.text("action") != "" ? <button class="underline text-xs" onClick={() => { save(target) }}>Open resource</button> : null}
+                        <button class={primary()} onClick={() => { save(job) }}>Save as cost report</button>
+                    </div>
+                </div>
+            )}
+            <div class="flex flex-col rounded-xl border border-border text-xs">
+                <div class="flex gap-2 text-on-surface-faint px-3 py-2 font-medium">
+                    <span class="flex-1">Contributor</span>
+                    <span class="w-24 text-right">Baseline / day</span>
+                    <span class="w-20 text-right">Spend</span>
+                    <span class="w-20 text-right">Change</span>
+                    <span class="w-16 text-right">Share</span>
+                    <div class="w-12" />
+                </div>
+                {item.rows("contributors").map((entry) => (
+                    <div class={"flex gap-2 items-center px-3 py-2 border-t border-border " + (entry.encode() == selected.encode() ? "bg-surface-sunken" : "")}>
+                        <div class="flex flex-1 min-w-0 flex-col">
+                            <ResourceName item={contributorResource(entry)} save={save} />
+                            <span class="truncate text-on-surface-faint">{labels.text(entry.text("facet")) +
+                                (entry.text("facet") == "resource" && !entry.flag("other") && entry.text("key") != contributorName(entry) ? " · " + entry.text("key") : "")}</span>
+                        </div>
+                        <span class="w-24 text-right">{amount(entry.num("baselineCents")/100,currency)}</span>
+                        <span class="w-20 text-right">{amount(entry.num("actualCents")/100,currency)}</span>
+                        <span class="w-20 text-right">{(entry.num("deltaCents") >= 0 ? "+" : "") + amount(entry.num("deltaCents")/100,currency)}</span>
+                        <span class="w-16 text-right">{textOr(contributorShare(entry),"n/a")}</span>
+                        <div class="w-12 flex justify-end">
+                            {contributorConfig(item,entry,today).num("version") == 1 ? (
+                                <button class="underline text-info" ariaPressed={entry.encode() == selected.encode()}
+                                    ariaLabel={"Chart " + contributorName(entry)} onClick={() => { selected = entry }}>Chart</button>
+                            ) : null}
+                        </div>
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}

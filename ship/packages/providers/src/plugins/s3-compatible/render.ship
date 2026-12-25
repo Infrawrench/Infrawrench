@@ -1,0 +1,330 @@
+import { jsonValue, readJson } from "std/json"
+import { toLower } from "std/str"
+import { floor } from "std/math"
+import { formatBytes, joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+
+export func defaultMetricsWindowMs() number { return 86400000 }
+
+func kvItem(key: string, val: Json, copyable: bool) Json {
+    var text = ""
+    if val.kind() == "boolean" {
+        text = val.asBool() ? "Yes" : "No"
+    } else {
+        text = val.asText()
+    }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func pushKv(items: Json[], key: string, val: Json, copyable: bool) void {
+    if !val.present() { return }
+    if val.kind() == "string" && val.asText() == "" { return }
+    items.push(kvItem(key, val, copyable))
+}
+
+func pushTextKv(items: Json[], key: string, value: string, copyable: bool) void {
+    if value == "" { return }
+    var item = Json { key, value }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    items.push(item)
+}
+
+func bytesStr(f: Json, key: string) string {
+    val := f.get(key)
+    return val.kind() == "number" ? formatBytes(val.asNum()) : ""
+}
+
+func uptimeStr(f: Json, key: string) string {
+    val := f.get(key)
+    if val.kind() != "number" { return "" }
+    seconds := val.asNum()
+    if seconds <= 0 { return "" }
+    d := floor(seconds / 86400)
+    h := floor((seconds % 86400) / 3600)
+    if d > 0 { return "" + d + "d " + h + "h" }
+    m := floor((seconds % 3600) / 60)
+    return "" + h + "h " + m + "m"
+}
+
+func renderEndpoint(r: Json) Json {
+    f := r.get("fields")
+    minio := f.text("server") == "MinIO"
+    degraded := f.get("serversOnline").kind() == "number" &&
+        f.get("serversTotal").kind() == "number" &&
+        f.num("serversOnline") < f.num("serversTotal")
+
+    var epItems: Json[] = []
+    pushKv(epItems, "URL", f.get("endpoint"), true)
+    pushKv(epItems, "Region", f.get("region"), true)
+    pushKv(epItems, "Addressing", f.get("addressing"), false)
+    pushKv(epItems, "Server", f.get("server"), false)
+    pushKv(epItems, "Buckets", f.get("bucketCount"), false)
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Endpoint",
+            children: [Json { kind: "key-value-list", items: epItems }]
+        }
+    ]
+
+    if minio {
+        var clusterItems: Json[] = []
+        pushKv(clusterItems, "Mode", f.get("minioMode"), false)
+        pushKv(clusterItems, "Version", f.get("minioVersion"), false)
+        pushKv(clusterItems, "Deployment ID", f.get("deploymentId"), true)
+        pushKv(clusterItems, "Objects", f.get("objects"), false)
+        pushTextKv(clusterItems, "Used", bytesStr(f, "usedBytes"), false)
+        pushTextKv(clusterItems, "Capacity", bytesStr(f, "capacityBytes"), false)
+        pushTextKv(clusterItems, "Free", bytesStr(f, "freeBytes"), false)
+        if f.get("serversTotal").present() {
+            pushTextKv(clusterItems, "Servers online", f.text("serversOnline") + " of " + f.text("serversTotal"), false)
+        }
+        if f.get("drivesTotal").present() {
+            pushTextKv(clusterItems, "Drives online", f.text("drivesOnline") + " of " + f.text("drivesTotal"), false)
+        }
+        pushKv(clusterItems, "Admin API", f.get("adminApi"), false)
+
+        sections.push(Json {
+            kind: "section",
+            title: "MinIO cluster",
+            children: [Json { kind: "key-value-list", items: clusterItems }]
+        })
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["S3-compatible endpoint", f.text("server")]),
+        status: Json { kind: "status-dot", status: degraded ? "degraded" : "healthy" },
+        sections
+    }
+}
+
+func renderServer(r: Json) Json {
+    f := r.get("fields")
+    var rows: Json[] = []
+    rawDrives := f.text("drives")
+    if rawDrives != "" {
+        parsed := readJson(rawDrives)
+        if parsed.kind() == "array" {
+            for d in parsed.list() {
+                usedText := d.get("usedspace").kind() == "number" ? formatBytes(d.num("usedspace")) : ""
+                totalText := d.get("totalspace").kind() == "number" ? formatBytes(d.num("totalspace")) : ""
+                stateText := d.text("state") + (d.flag("healing") ? " (healing)" : "")
+                rows.push(Json {
+                    cells: Json {
+                        path: d.text("path"),
+                        state: stateText,
+                        used: usedText,
+                        total: totalText
+                    }
+                })
+            }
+        }
+    }
+
+    online := toLower(f.text("state")) == "online"
+    var serverItems: Json[] = []
+    pushKv(serverItems, "Endpoint", f.get("endpoint"), true)
+    pushKv(serverItems, "State", f.get("state"), false)
+    pushKv(serverItems, "Version", f.get("version"), false)
+    pushKv(serverItems, "Edition", f.get("edition"), false)
+    pushTextKv(serverItems, "Uptime", uptimeStr(f, "uptimeSeconds"), false)
+    pushKv(serverItems, "Pool", f.get("pool"), false)
+    if f.get("drivesTotal").present() {
+        pushTextKv(serverItems, "Drives online", f.text("drivesOnline") + " of " + f.text("drivesTotal"), false)
+    }
+    pushKv(serverItems, "Drives healing", f.get("drivesHealing"), false)
+    pushTextKv(serverItems, "Used", bytesStr(f, "usedBytes"), false)
+    pushTextKv(serverItems, "Total", bytesStr(f, "totalBytes"), false)
+
+    drivesChildren := rows.length > 0
+        ? [Json {
+            kind: "table",
+            columns: [
+                Json { key: "path", label: "Path", width: "wide", mono: true },
+                Json { key: "state", label: "State" },
+                Json { key: "used", label: "Used" },
+                Json { key: "total", label: "Total" }
+            ],
+            rows
+        }]
+        : [Json { kind: "text", content: "The admin API reported no drives for this server.", variant: "muted" }]
+
+    stateLabel := f.text("state") != "" ? f.text("state") : "unknown"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["MinIO server", f.text("version")]),
+        status: Json {
+            kind: "status-dot",
+            status: online ? "healthy" : "error",
+            label: stateLabel
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Server",
+                children: [Json { kind: "key-value-list", items: serverItems }]
+            },
+            Json {
+                kind: "section",
+                title: "Drives",
+                children: drivesChildren
+            }
+        ]
+    }
+}
+
+func renderBucket(r: Json) Json {
+    f := r.get("fields")
+    name := f.text("name") != "" ? f.text("name") : r.text("displayName")
+    var bucketItems: Json[] = []
+    pushKv(bucketItems, "Region", f.get("region"), false)
+    pushKv(bucketItems, "Created", f.get("createdAt"), false)
+    pushKv(bucketItems, "Versioning", f.get("versioning"), false)
+    pushKv(bucketItems, "Object Lock", f.get("objectLock"), false)
+    if f.get("objectLock").kind() == "boolean" && f.flag("objectLock") {
+        retMode := f.text("retentionMode")
+        retText := retMode != "" && retMode != "none"
+            ? retMode + ", " + f.text("retentionDays") + " days"
+            : "None"
+        pushTextKv(bucketItems, "Default retention", retText, false)
+    }
+    pushKv(bucketItems, "Tags", f.get("tags"), false)
+    pushKv(bucketItems, "Bucket policy", f.get("hasPolicy"), false)
+    pushTextKv(bucketItems, "Size", bytesStr(f, "sizeBytes"), false)
+    pushKv(bucketItems, "Objects", f.get("objects"), false)
+
+    return Json {
+        title: name,
+        subtitle: joinSubtitle(["Bucket", f.text("region")]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Bucket",
+                children: [Json { kind: "key-value-list", items: bucketItems }]
+            }
+        ],
+        customTabs: [
+            Json { id: "rules", label: "Rules", childResourceTypeIds: ["lifecycle-rule", "cors-rule"] }
+        ],
+        childTables: [
+            Json {
+                title: "Lifecycle rules",
+                typeId: "lifecycle-rule",
+                onRowClick: "edit",
+                columns: [
+                    Json { key: "id", label: "Rule", source: Json { kind: "field", fieldKey: "ruleId" } },
+                    Json { key: "prefix", label: "Prefix", source: Json { kind: "field", fieldKey: "prefix" }, format: "mono" },
+                    Json { key: "exp", label: "Expire after (days)", source: Json { kind: "field", fieldKey: "expirationDays" } },
+                    Json { key: "nc", label: "Previous versions (days)", source: Json { kind: "field", fieldKey: "noncurrentDays" } },
+                    Json { key: "on", label: "Enabled", source: Json { kind: "field", fieldKey: "enabled" }, format: "boolean-yesno" }
+                ]
+            },
+            Json {
+                title: "CORS rules",
+                typeId: "cors-rule",
+                onRowClick: "edit",
+                columns: [
+                    Json { key: "id", label: "Rule", source: Json { kind: "field", fieldKey: "ruleId" } },
+                    Json { key: "origins", label: "Origins", source: Json { kind: "field", fieldKey: "allowedOrigins" } },
+                    Json { key: "methods", label: "Methods", source: Json { kind: "field", fieldKey: "allowedMethods" } }
+                ]
+            }
+        ],
+        storageBrowser: Json { bucketName: name },
+        bucketPolicyEditor: Json {
+            bucketArn: "arn:aws:s3:::" + name,
+            bucketName: name,
+            vendor: "aws-s3"
+        }
+    }
+}
+
+func renderRule(r: Json, kind: string) Json {
+    f := r.get("fields")
+    var items: Json[] = []
+    if kind == "lifecycle" {
+        pushKv(items, "Bucket", f.get("bucket"), false)
+        prefix := f.text("prefix")
+        pushTextKv(items, "Applies to", prefix != "" ? "Objects starting with " + prefix : "Every object", false)
+        pushKv(items, "Enabled", f.get("enabled"), false)
+        expText := f.get("expirationDays").present() ? f.text("expirationDays") + " days" : "Never"
+        pushTextKv(items, "Expire current versions after", expText, false)
+        ncText := f.get("noncurrentDays").present() ? f.text("noncurrentDays") + " days" : "Never"
+        pushTextKv(items, "Expire previous versions after", ncText, false)
+        abortText := f.get("abortMultipartDays").present() ? f.text("abortMultipartDays") + " days" : "Never"
+        pushTextKv(items, "Abort incomplete uploads after", abortText, false)
+    } else {
+        pushKv(items, "Bucket", f.get("bucket"), false)
+        pushKv(items, "Allowed origins", f.get("allowedOrigins"), false)
+        pushKv(items, "Allowed methods", f.get("allowedMethods"), false)
+        pushKv(items, "Allowed headers", f.get("allowedHeaders"), false)
+        pushKv(items, "Exposed headers", f.get("exposeHeaders"), false)
+        if f.get("maxAgeSeconds").present() {
+            pushTextKv(items, "Max age", f.text("maxAgeSeconds") + " s", false)
+        }
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([kind == "lifecycle" ? "Lifecycle rule" : "CORS rule", f.text("bucket")]),
+        sections: [
+            Json {
+                kind: "section",
+                title: "Rule",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ]
+    }
+}
+
+export func renderS3Detail(resource: Json, resourceTypes: Json[]) Json {
+    typeId := resource.text("resourceTypeId")
+    var schema = Json {}
+    if typeId == "endpoint" {
+        schema = renderEndpoint(resource)
+    } else if typeId == "minio-server" {
+        schema = renderServer(resource)
+    } else if typeId == "bucket" {
+        schema = renderBucket(resource)
+    } else if typeId == "lifecycle-rule" {
+        schema = renderRule(resource, "lifecycle")
+    } else if typeId == "cors-rule" {
+        schema = renderRule(resource, "cors")
+    } else {
+        var items: Json[] = []
+        fields := resource.get("fields")
+        for k in fields.keys() {
+            pushKv(items, k, fields.get(k), false)
+        }
+        schema = Json {
+            title: resource.text("displayName"),
+            sections: [
+                Json {
+                    kind: "section",
+                    title: "Details",
+                    children: [Json { kind: "key-value-list", items }]
+                }
+            ]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, defaultMetricsWindowMs())
+}
+
+export func renderS3Sidebar(resource: Json) Json {
+    id := resource.text("id")
+    displayName := resource.text("displayName")
+    if resource.text("resourceTypeId") == "minio-server" {
+        online := toLower(resource.get("fields").text("state")) == "online"
+        return Json {
+            id,
+            label: displayName != "" ? displayName : id,
+            status: Json { kind: "status-dot", status: online ? "healthy" : "error" }
+        }
+    }
+    ext := resource.text("externalId")
+    label := displayName != "" ? displayName : (ext != "" ? ext : id)
+    return Json { id, label }
+}

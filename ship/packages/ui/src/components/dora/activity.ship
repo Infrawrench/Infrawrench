@@ -1,0 +1,66 @@
+import { readJson } from "std/json"
+import { map } from "std/collections"
+import { substring } from "std/str"
+import { externalLink, dateLabel } from "../records"
+import { duration } from "./metrics"
+
+func failure(row: Json) string {
+    kind := row.text("kind")
+    if kind == "incident" { return "Incident: " + row.text("title") }
+    if kind == "rollback" { return "Rolled back by " + row.text("title") }
+    if kind == "failed_deploy" { return "The deploy failed" }
+    if kind == "reverted" { return "Reverted from the change timeline" }
+    return ""
+}
+
+func deployment(c: Json) Json {
+    leadTime := c.get("leadTimeHours")
+    var row = Json {
+        name: c.get("name"), environment: c.get("environment"), rollback: c.get("isRollback"),
+        resource: c.text("type") == "resource_change", time: dateLabel(c.text("at"),"instant"),
+        lead: leadTime.present() ? "Lead time " + duration(leadTime) : "",
+        failure: failure(c.get("failure")), url: externalLink(c.text("url"))
+    }
+    if c.get("commitSha").present() { row = row.set("commit",substring(c.text("commitSha"),0,7)) }
+    return row
+}
+
+export func changes(raw: string) string {
+    data := readJson(raw)
+    rows := map(data.rows("changes"),(c: Json) => deployment(c))
+    return Json { truncated: data.get("truncated"), rows }.encode()
+}
+
+export func recoveries(raw: string) string {
+    var rows: Json[] = []
+    for r in readJson(raw).rows("restores") {
+        rows.push(Json {
+            name: r.get("title"), status: r.text("kind") == "incident" ? "Incident resolved" : "Rolled back",
+            duration: "Restored in " + duration(r.get("hours")), time: dateLabel(r.text("restoredAt"),"instant")
+        })
+    }
+    return Json { rows }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func delivery_activity_drops_unsafe_file_urls() {
+        payload := Json {
+            changes: [
+                Json {
+                    name: "Deploy",
+                    at: "2026-12-15T10:00:00Z",
+                    url: "file:///etc/hosts",
+                    leadTimeHours: null
+                }
+            ],
+            truncated: false
+        }
+        rows := readJson(changes(payload.encode())).rows("rows")
+        assertEq(rows.length, 1)
+        assertEq(rows[0].text("url"), "")
+    }
+}

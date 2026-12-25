@@ -1,0 +1,31 @@
+import { contains, replace, startsWith, join, toLower } from "std/str"
+import { findMatches } from "std/regex"
+import { map } from "std/collections"
+
+export func quotedCell(text: string) string {
+    if contains(text,",") || contains(text,"\"") || contains(text,"\n") || contains(text,"\r") {
+        return "\"" + replace(text,"\"","\"\"") + "\""
+    }
+    return text
+}
+
+// Text supplied by a customer must not turn into a spreadsheet formula.
+// Preserve real negative numbers as numbers.
+export func csvCell(value: Json) string {
+    if !value.present() { return "" }
+    text := value.asText()
+    if value.kind() != "string" { return text }
+    formula := startsWith(text,"=") || startsWith(text,"+") || startsWith(text,"-") || startsWith(text,"@") ||
+        startsWith(text,"\t") || startsWith(text,"\r") || startsWith(text,"\n")
+    return quotedCell((formula ? "'" : "") + text)
+}
+
+export func csvRow(row: Json, columns: string[]) string {
+    return join(map(columns,(name: string) => csvCell(row.get(name))),",")
+}
+
+export func filenameSlug(name: string) string {
+    var tokens: string[] = []
+    for token in findMatches("[a-z0-9]+","",toLower(name)).list() { tokens.push(token.at(0).asText()) }
+    return join(tokens,"-")
+}

@@ -1,0 +1,61 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { max, finite, parseNumber } from "std/math"
+import { vultrGet } from "./api"
+
+func numOrZero(val: Json) number {
+    if val.kind() == "number" {
+        return finite(val.asNum()) ? val.asNum() : 0
+    }
+    if val.kind() == "string" {
+        n := parseNumber(val.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+export func creditsFromAccount(account: Json) Json[] {
+    balVal := account.get("balance")
+    var balance = 0
+    if balVal.present() && balVal.kind() != "null" {
+        if balVal.kind() == "number" {
+            if !finite(balVal.asNum()) { return [] }
+            balance = balVal.asNum()
+        } else {
+            parsed := parseNumber(balVal.asText())
+            if !finite(parsed) { return [] }
+            balance = parsed
+        }
+    }
+    pending := max(0, numOrZero(account.get("pending_charges")))
+    remaining := balance >= 0 ? 0 : max(0, -balance - pending)
+    return [
+        Json {
+            key: "account-credit",
+            label: "Account credit",
+            remaining,
+            currency: "USD"
+        }
+    ]
+}
+
+export func fetchCredits(cfg: Json, http: HttpHostServices) Json {
+    res := vultrGet(cfg, http, "/account", Json {})
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 401 || status == 403 {
+            return Json {
+                ok: false,
+                status,
+                accessError: true,
+                error: "This API key cannot read the account balance. Use the account owner's key or give the key's user the Billing permission."
+            }
+        }
+        return res
+    }
+    body := res.get("body")
+    acct := body.get("account")
+    return Json {
+        ok: true,
+        credits: creditsFromAccount(acct.kind() == "object" ? acct : Json {})
+    }
+}

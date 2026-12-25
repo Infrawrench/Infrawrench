@@ -1,0 +1,148 @@
+import { jsonValue } from "std/json"
+import {
+    appendQuery,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func workosBaseUrl() string { return "https://api.workos.com" }
+export func workosPageSize() number { return 100 }
+export func workosMaxListPages() number { return 500 }
+export func pickerReadOpts() Json { return Json { maxPages: 20, partial: true } }
+
+export func isOutOfReachStatus(status: number) bool {
+    return status == 403 || status == 404
+}
+
+export func cursorOf(page: Json) string {
+    meta := page.get("list_metadata")
+    if meta.kind() != "object" { return "" }
+    afterVal := meta.get("after")
+    if afterVal.kind() == "string" { return afterVal.asText() }
+    return ""
+}
+
+export func workosRequest(
+    apiKey: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    bodiless: bool
+) Json {
+    if httpService.request == null && caCert != "" {
+        return Json {
+            ok: false,
+            status: 0,
+            error: "WorkOS plugin: cannot apply the configured CA certificate for " + path + " without the host HTTP service"
+        }
+    }
+    fullPath := query.kind() == "object" ? appendQuery(path, query) : path
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    headers := Json {
+        Authorization: "Bearer " + apiKey,
+        Accept: "application/json"
+    }
+    res := typedRestRequest(Json {
+        vendor: "WorkOS",
+        url: workosBaseUrl() + fullPath,
+        errorPath: path,
+        method,
+        headers,
+        body: encodedBody,
+        caCert,
+        contentType: "with-body",
+        responseAs: bodiless ? "text" : "json"
+    }, httpService)
+    if !res.flag("ok") {
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: res.text("error")
+        }
+    }
+    return res
+}
+
+export func workosGet(apiKey: string, caCert: string, httpService: HttpHostServices, path: string, query: Json) Json {
+    return workosRequest(apiKey, caCert, httpService, "GET", path, query, jsonValue(null), false)
+}
+
+export func workosPost(apiKey: string, caCert: string, httpService: HttpHostServices, path: string, body: Json) Json {
+    return workosRequest(apiKey, caCert, httpService, "POST", path, Json {}, body, false)
+}
+
+export func workosPut(apiKey: string, caCert: string, httpService: HttpHostServices, path: string, body: Json) Json {
+    return workosRequest(apiKey, caCert, httpService, "PUT", path, Json {}, body, false)
+}
+
+export func workosPatch(apiKey: string, caCert: string, httpService: HttpHostServices, path: string, body: Json) Json {
+    return workosRequest(apiKey, caCert, httpService, "PATCH", path, Json {}, body, false)
+}
+
+export func workosBodiless(apiKey: string, caCert: string, httpService: HttpHostServices, method: string, path: string) Json {
+    return workosRequest(apiKey, caCert, httpService, method, path, Json {}, jsonValue(null), true)
+}
+
+export func workosGetAll(
+    apiKey: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    path: string,
+    listKey: string,
+    query: Json,
+    readOpts: Json
+) Json {
+    maxPages := readOpts.get("maxPages").kind() == "number" && readOpts.num("maxPages") > 0 ? readOpts.num("maxPages") : workosMaxListPages()
+    isPartial := readOpts.flag("partial")
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    for pages < maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("limit", jsonValue(workosPageSize()))
+        if cursor != "" { q = q.set("after", jsonValue(cursor)) }
+        res := workosGet(apiKey, caCert, httpService, path, q)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                error: res.text("error"),
+                incompleteList: false
+            }
+        }
+        body := res.get("body")
+        pageRes := requireListPage(body, "WorkOS", path, listKey)
+        if !pageRes.flag("ok") {
+            return Json {
+                ok: false,
+                status: 0,
+                error: pageRes.text("error"),
+                incompleteList: true
+            }
+        }
+        for row in pageRes.rows("items") {
+            all.push(row)
+        }
+        nextCursor := cursorOf(body)
+        if nextCursor == "" || nextCursor == cursor {
+            return Json { ok: true, items: all }
+        }
+        cursor = nextCursor
+        pages = pages + 1
+    }
+    if isPartial {
+        return Json { ok: true, items: all }
+    }
+    trunc := listTruncatedError("WorkOS", path, all.length, maxPages, 0)
+    return Json {
+        ok: false,
+        status: 0,
+        error: trunc.errorMessage(),
+        incompleteList: true
+    }
+}

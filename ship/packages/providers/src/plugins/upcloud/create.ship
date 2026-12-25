@@ -1,0 +1,1046 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { round } from "std/math"
+import {
+    trim, split, join, len, substring, startsWith, toLower, replace
+} from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { includes } from "std/collections"
+import {
+    upcloudGet,
+    upcloudSend,
+    upcloudPaged,
+    unwrap,
+    intOr,
+    intOpt,
+    labelsFromText,
+    listValue,
+    splitPair,
+    trailingId,
+    strVal,
+    numVal
+} from "./api"
+import {
+    mapBackup,
+    mapBucket,
+    mapCluster,
+    mapDatabase,
+    mapDatabaseUser,
+    mapFloatingIp,
+    mapLoadBalancer,
+    mapLogicalDb,
+    mapNetwork,
+    mapNodeGroup,
+    mapObjectStorage,
+    mapOsUser,
+    mapRouter,
+    mapServer,
+    mapStorage,
+    mapTemplate
+} from "./listers"
+import { simpleBackupValue } from "./update"
+
+export func hoursPerMonth() number {
+    return 672
+}
+
+func flagForPrefix(prefix: string) string {
+    if prefix == "fi" { return "🇫🇮" }
+    if prefix == "de" { return "🇩🇪" }
+    if prefix == "nl" { return "🇳🇱" }
+    if prefix == "uk" { return "🇬🇧" }
+    if prefix == "us" { return "🇺🇸" }
+    if prefix == "sg" { return "🇸🇬" }
+    if prefix == "au" { return "🇦🇺" }
+    if prefix == "es" { return "🇪🇸" }
+    if prefix == "pl" { return "🇵🇱" }
+    if prefix == "se" { return "🇸🇪" }
+    if prefix == "dk" { return "🇩🇰" }
+    if prefix == "no" { return "🇳🇴" }
+    return ""
+}
+
+func weekDays() string[] {
+    return ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+}
+
+export func loadCatalog(cfg: Json, http: HttpHostServices) Json {
+    zRes := upcloudGet(cfg, http, "/zone")
+    rawZones := zRes.flag("ok") ? unwrap(zRes.get("body"), "zones", "zone") : []
+    pRes := upcloudGet(cfg, http, "/plan")
+    rawPlans := pRes.flag("ok") ? unwrap(pRes.get("body"), "plans", "plan") : []
+    prRes := upcloudGet(cfg, http, "/price")
+    rawPrices := prRes.flag("ok") ? unwrap(prRes.get("body"), "prices", "zone") : []
+
+    var byZone = Json {}
+    for z in rawPrices {
+        zName := strVal(z.get("name"))
+        if zName != "" { byZone = byZone.set(zName, z) }
+    }
+    var zones: Json[] = []
+    for z in rawZones {
+        if strVal(z.get("public")) != "no" {
+            zones.push(Json { id: strVal(z.get("id")), description: strVal(z.get("description")) })
+        }
+    }
+    return Json { zones, plans: rawPlans, prices: byZone }
+}
+
+export func zoneOptions(catalog: Json, allowed: string[]) Json[] {
+    var out: Json[] = []
+    for z in catalog.rows("zones") {
+        id := z.text("id")
+        if allowed.length > 0 && !includes(allowed, id) { continue }
+        desc := z.text("description")
+        parts := split(id, "-")
+        flag := parts.length > 0 ? flagForPrefix(parts[0]) : ""
+        var opt = Json { id, label: desc != "" ? desc : id, location: id }
+        if flag != "" { opt = opt.set("flag", jsonValue(flag)) }
+        out.push(opt)
+    }
+    return out
+}
+
+export func planMonthly(catalog: Json, plan: string, zone: string) Json {
+    prices := catalog.get("prices")
+    if prices.kind() != "object" { return jsonValue(null) }
+    zones := zone != "" ? [zone] : prices.keys()
+    key := "server_plan_" + plan
+    for z in zones {
+        zObj := prices.get(z)
+        if zObj.kind() != "object" { continue }
+        item := zObj.get(key)
+        if item.kind() == "object" && item.get("price").kind() == "number" {
+            p := item.num("price")
+            return jsonValue(round((p / 100) * hoursPerMonth() * 100) / 100)
+        }
+    }
+    return jsonValue(null)
+}
+
+func planFamily(name: string) string {
+    if startsWith(name, "DEV-") { return "Developer" }
+    if startsWith(name, "HICPU-") { return "High CPU" }
+    if startsWith(name, "HIMEM-") { return "High Memory" }
+    if startsWith(name, "GPU-") { return "GPU" }
+    if startsWith(name, "CLOUDNATIVE-") { return "Cloud Native" }
+    return "General Purpose"
+}
+
+export func planSizeOptions(catalog: Json, zone: string) Json[] {
+    var out: Json[] = []
+    for p in catalog.rows("plans") {
+        name := strVal(p.get("name"))
+        price := planMonthly(catalog, name, zone)
+        var opt = Json {
+            id: name,
+            label: name,
+            vcpus: numVal(p.get("core_number")),
+            memoryMb: numVal(p.get("memory_amount")),
+            diskGb: numVal(p.get("storage_size")),
+            category: planFamily(name)
+        }
+        if price.kind() == "number" {
+            opt = opt.set("priceMonthly", price)
+        }
+        out.push(opt)
+    }
+    return out
+}
+
+export func templateOptions(cfg: Json, http: HttpHostServices) Json[] {
+    res := upcloudGet(cfg, http, "/storage/template")
+    list := res.flag("ok") ? unwrap(res.get("body"), "storages", "storage") : []
+    var out: Json[] = []
+    for t in list {
+        if strVal(t.get("type")) != "template" || strVal(t.get("state")) == "error" { continue }
+        title := strVal(t.get("title"))
+        owned := strVal(t.get("access")) != "public"
+        words := split(title, " ")
+        firstWord := words.length > 0 ? words[0] : ""
+        var opt = Json {
+            id: strVal(t.get("uuid")),
+            label: title,
+            family: toLower(firstWord),
+            category: owned ? "My Templates" : (firstWord != "" ? firstWord : "Other")
+        }
+        if owned { opt = opt.set("isOwned", jsonValue(true)) }
+        if strVal(t.get("template_type")) == "cloud-init" {
+            opt = opt.set("description", jsonValue("cloud-init"))
+        }
+        out.push(opt)
+    }
+    return out
+}
+
+func yesNoField(key: string, label: string, defVal: string, description: string) Json {
+    var field = Json {
+        key,
+        label,
+        kind: "select",
+        required: false,
+        defaultValue: defVal,
+        options: [
+            Json { id: "true", label: "Yes" },
+            Json { id: "false", label: "No" }
+        ]
+    }
+    if description != "" { field = field.set("description", jsonValue(description)) }
+    return field
+}
+
+func pickerField(key: string, label: string, typeId: string, outputKey: string, required: bool, description: string) Json {
+    var field = Json {
+        key,
+        label,
+        kind: "resource-picker",
+        required,
+        associationSources: [Json { pluginId: "upcloud", resourceTypeId: typeId, outputKey }],
+        scopeFromFieldKey: "zone"
+    }
+    if description != "" { field = field.set("description", jsonValue(description)) }
+    return field
+}
+
+export func serverIpOptions(cfg: Json, http: HttpHostServices) Json[] {
+    res := upcloudGet(cfg, http, "/ip_address")
+    ips := res.flag("ok") ? unwrap(res.get("body"), "ip_addresses", "ip_address") : []
+    var out: Json[] = []
+    for ip in ips {
+        srv := strVal(ip.get("server"))
+        if strVal(ip.get("family")) != "IPv4" || srv == "" { continue }
+        shortSrv := len(srv) > 8 ? substring(srv, 0, 8) : srv
+        out.push(Json {
+            id: strVal(ip.get("address")),
+            label: strVal(ip.get("address")),
+            description: strVal(ip.get("access")) + " · server " + shortSrv,
+            category: strVal(ip.get("zone"))
+        })
+    }
+    return out
+}
+
+func findOptionId(items: Json[], targetId: string) string {
+    for it in items {
+        if it.text("id") == targetId { return targetId }
+    }
+    return items.length > 0 ? items[0].text("id") : ""
+}
+
+export func getCreateConfig(
+    cfg: Json,
+    http: HttpHostServices,
+    getCatalog: () => Json,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    if typeId == "server" {
+        cat := getCatalog()
+        templates := templateOptions(cfg, http)
+        zones := zoneOptions(cat, [])
+        sizes := planSizeOptions(cat, "")
+        var defTpl = templates.length > 0 ? templates[0].text("id") : ""
+        for t in templates {
+            if testPattern("Ubuntu Server 24\\.04", "i", t.text("label")) {
+                defTpl = t.text("id")
+                break
+            }
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "hostname", label: "Hostname", kind: "text", required: true },
+                    Json { key: "title", label: "Title", kind: "text", required: false, description: "Defaults to the hostname" },
+                    Json { key: "zone", label: "Zone", kind: "region-picker", required: true, regions: zones, defaultValue: findOptionId(zones, "fi-hel1") },
+                    Json { key: "plan", label: "Plan", kind: "size-picker", required: true, sizes, defaultValue: findOptionId(sizes, "1xCPU-2GB") },
+                    Json { key: "template", label: "Operating System", kind: "image-picker", required: true, images: templates, defaultValue: defTpl },
+                    Json { key: "diskSizeGb", label: "Disk Size", kind: "disk-slider", required: false, minGb: 10, maxGb: 4096, defaultGb: 50, stepGb: 10, description: "Defaults to the plan's included storage" },
+                    Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false },
+                    Json { key: "userData", label: "Cloud-init User Data", kind: "code", codeLanguage: "yaml", required: false },
+                    pickerField("networkId", "Private Network", "network", "networkId", false, "Add an interface on one of your private networks"),
+                    yesNoField("ipv6", "Public IPv6", "true", ""),
+                    Json {
+                        key: "simpleBackup",
+                        label: "Simple Backup",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "no",
+                        options: [
+                            Json { id: "no", label: "Off" },
+                            Json { id: "dailies", label: "Daily (kept a week)" },
+                            Json { id: "weeklies", label: "Weekly (daily plus 4 weekly)" },
+                            Json { id: "monthlies", label: "Monthly (daily, weekly and monthly)" }
+                        ]
+                    },
+                    Json { key: "labels", label: "Labels", kind: "string-list", required: false, addLabel: "Add key=value" }
+                ]
+            }
+        }
+    }
+
+    if typeId == "storage" {
+        cat := getCatalog()
+        zones := zoneOptions(cat, [])
+        var backupOpts: Json[] = [
+            Json { id: "", label: "Off" },
+            Json { id: "daily", label: "Daily" }
+        ]
+        for d in weekDays() {
+            backupOpts.push(Json { id: substring(d, 0, 3), label: "Weekly on " + d })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "title", label: "Title", kind: "text", required: true },
+                    Json { key: "zone", label: "Zone", kind: "region-picker", required: true, regions: zones, defaultValue: zones.length > 0 ? zones[0].text("id") : "" },
+                    Json { key: "sizeGb", label: "Size", kind: "disk-slider", required: true, minGb: 1, maxGb: 4096, defaultGb: 50, stepGb: 1 },
+                    Json {
+                        key: "tier",
+                        label: "Tier",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "maxiops",
+                        options: [
+                            Json { id: "maxiops", label: "MaxIOPS" },
+                            Json { id: "standard", label: "Standard" },
+                            Json { id: "hdd", label: "HDD (archive)" }
+                        ]
+                    },
+                    yesNoField("encrypted", "Encrypt at rest", "true", ""),
+                    Json { key: "backupInterval", label: "Automatic Backups", kind: "select", required: false, defaultValue: "", options: backupOpts },
+                    Json { key: "backupRetention", label: "Keep Backups (days)", kind: "number", required: false, defaultValue: "7", minValue: 1, maxValue: 1095 },
+                    pickerField("serverId", "Attach to Server", "server", "serverId", false, "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "backup" {
+        today := substring(isoFromMillis(now()), 0, 10)
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    pickerField("storageId", "Storage", "storage", "storageId", true, ""),
+                    Json { key: "title", label: "Title", kind: "text", required: true, defaultValue: "backup-" + today }
+                ]
+            }
+        }
+    }
+
+    if typeId == "template" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    pickerField("storageId", "Storage", "storage", "storageId", true, "The storage must be detached or its server stopped"),
+                    Json { key: "title", label: "Title", kind: "text", required: true }
+                ]
+            }
+        }
+    }
+
+    if typeId == "network" {
+        zones := zoneOptions(getCatalog(), [])
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "zone", label: "Zone", kind: "region-picker", required: true, regions: zones, defaultValue: zones.length > 0 ? zones[0].text("id") : "" },
+                    Json { key: "cidr", label: "IPv4 Range", kind: "text", required: true, defaultValue: "10.0.10.0/24" },
+                    yesNoField("dhcp", "DHCP", "true", ""),
+                    yesNoField("dhcpDefaultRoute", "DHCP default route", "false", "Send the default route over this network"),
+                    pickerField("routerId", "Router", "router", "routerId", false, "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "router" {
+        return Json {
+            ok: true,
+            config: Json { fields: [Json { key: "name", label: "Name", kind: "text", required: true }] }
+        }
+    }
+
+    if typeId == "floating-ip" {
+        zones := zoneOptions(getCatalog(), [])
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "zone", label: "Zone", kind: "region-picker", required: true, regions: zones, defaultValue: zones.length > 0 ? zones[0].text("id") : "" },
+                    pickerField("serverId", "Assign to Server", "server", "serverId", false, "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "kubernetes-cluster" {
+        cat := getCatalog()
+        vRes := upcloudGet(cfg, http, "/kubernetes/versions")
+        versions := vRes.flag("ok") && vRes.get("body").kind() == "array" ? vRes.get("body").list() : []
+        pRes := upcloudGet(cfg, http, "/kubernetes/plans")
+        plans := pRes.flag("ok") && pRes.get("body").kind() == "array" ? pRes.get("body").list() : []
+        zones := zoneOptions(cat, [])
+        sizes := planSizeOptions(cat, "")
+
+        var vOpts: Json[] = []
+        for v in versions {
+            id := strVal(v.get("id"))
+            ver := strVal(v.get("version"))
+            vOpts.push(Json { id, label: ver != "" ? ver : id })
+        }
+        var pOpts: Json[] = []
+        for p in plans {
+            if p.flag("deprecated") { continue }
+            pName := strVal(p.get("name"))
+            var opt = Json { id: pName, label: pName }
+            maxNodes := numVal(p.get("max_nodes"))
+            if maxNodes > 0 { opt = opt.set("description", jsonValue("Up to " + maxNodes + " nodes")) }
+            pOpts.push(opt)
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "zone", label: "Zone", kind: "region-picker", required: true, regions: zones, defaultValue: findOptionId(zones, "de-fra1") },
+                    Json { key: "version", label: "Kubernetes Version", kind: "select", required: true, options: vOpts, defaultValue: vOpts.length > 0 ? vOpts[0].text("id") : "" },
+                    Json { key: "plan", label: "Control Plane", kind: "select", required: true, options: pOpts, defaultValue: findOptionId(pOpts, "development") },
+                    pickerField("network", "Private Network", "network", "networkId", true, "A private network with DHCP in the same zone"),
+                    Json { key: "controlPlaneIpFilter", label: "API Allowed IPs", kind: "string-list", required: false, addLabel: "Add CIDR", defaultValue: "0.0.0.0/0" },
+                    yesNoField("privateNodeGroups", "Private node groups", "false", "Nodes get no public IP; needs a NAT gateway"),
+                    Json { key: "groupName", label: "Node Group Name", kind: "text", required: true, defaultValue: "default" },
+                    Json { key: "nodePlan", label: "Node Plan", kind: "size-picker", required: true, sizes, defaultValue: findOptionId(sizes, "2xCPU-4GB") },
+                    Json { key: "nodeCount", label: "Nodes", kind: "number", required: true, minValue: 1, maxValue: 100, defaultValue: "2" }
+                ]
+            }
+        }
+    }
+
+    if typeId == "node-group" {
+        sizes := planSizeOptions(getCatalog(), "")
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            fields.push(pickerField("clusterId", "Cluster", "kubernetes-cluster", "clusterId", true, ""))
+        }
+        fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+        fields.push(Json { key: "plan", label: "Node Plan", kind: "size-picker", required: true, sizes, defaultValue: findOptionId(sizes, "2xCPU-4GB") })
+        fields.push(Json { key: "count", label: "Nodes", kind: "number", required: true, minValue: 0, maxValue: 100, defaultValue: "2" })
+        fields.push(yesNoField("antiAffinity", "Spread nodes across hosts", "false", ""))
+        fields.push(Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "database" {
+        cat := getCatalog()
+        tRes := upcloudGet(cfg, http, "/database/service-types")
+        types := tRes.flag("ok") && tRes.get("body").kind() == "object" ? tRes.get("body") : Json {}
+        zones := zoneOptions(cat, [])
+        allowedEngines := ["pg", "mysql", "valkey", "opensearch"]
+        var engineIds: string[] = []
+        for k in types.keys() {
+            if includes(allowedEngines, k) { engineIds.push(k) }
+        }
+        var sizes: Json[] = []
+        var engineOpts: Json[] = []
+        for engine in engineIds {
+            engObj := types.get(engine)
+            for p in engObj.rows("service_plans") {
+                nc := numVal(p.get("node_count"))
+                nodeCnt := nc > 0 ? nc : 1
+                sizes.push(Json {
+                    id: engine + ":" + strVal(p.get("plan")),
+                    label: strVal(p.get("plan")),
+                    vcpus: numVal(p.get("core_number")),
+                    memoryMb: numVal(p.get("memory_amount")),
+                    diskGb: round(numVal(p.get("storage_size")) / 1024),
+                    category: "" + nodeCnt + " node" + (nodeCnt == 1 ? "" : "s"),
+                    availableFor: [engine]
+                })
+            }
+            engLabel := engine == "pg" ? "PostgreSQL" :
+                (engine == "mysql" ? "MySQL" :
+                (engine == "valkey" ? "Valkey" :
+                (engine == "opensearch" ? "OpenSearch" : engine)))
+            engineOpts.push(Json {
+                id: engine,
+                label: engLabel,
+                description: "Latest " + strVal(engObj.get("latest_available_version"))
+            })
+        }
+        var dayOpts: Json[] = []
+        for d in weekDays() { dayOpts.push(Json { id: d, label: d }) }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "title", label: "Title", kind: "text", required: true },
+                    Json { key: "type", label: "Engine", kind: "select", required: true, options: engineOpts, defaultValue: includes(engineIds, "pg") ? "pg" : (engineIds.length > 0 ? engineIds[0] : "") },
+                    Json { key: "zone", label: "Zone", kind: "region-picker", required: true, regions: zones, defaultValue: zones.length > 0 ? zones[0].text("id") : "" },
+                    Json { key: "plan", label: "Plan", kind: "size-picker", required: true, sizes, filterByFieldKey: "type", defaultValue: sizes.length > 0 ? sizes[0].text("id") : "" },
+                    Json { key: "ipFilter", label: "Allowed IPs", kind: "string-list", required: false, addLabel: "Add CIDR", description: "Addresses allowed to connect; leave empty to allow none until you add some" },
+                    yesNoField("publicAccess", "Public access", "true", "Reachable from the internet (still filtered by the allowed IPs)"),
+                    Json { key: "maintenanceDow", label: "Maintenance Day", kind: "select", required: false, defaultValue: "sunday", options: dayOpts },
+                    Json { key: "maintenanceTime", label: "Maintenance Time (UTC)", kind: "text", required: false, defaultValue: "03:00:00" },
+                    yesNoField("terminationProtection", "Termination protection", "true", "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "database-user" || typeId == "database-db" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            dbsRes := upcloudPaged(cfg, http, "/database")
+            dbs := dbsRes.flag("ok") ? dbsRes.rows("items") : []
+            var opts: Json[] = []
+            for d in dbs {
+                dbType := strVal(d.get("type"))
+                if typeId != "database-user" && dbType != "pg" && dbType != "mysql" { continue }
+                title := strVal(d.get("title"))
+                name := strVal(d.get("name"))
+                opts.push(Json {
+                    id: strVal(d.get("uuid")),
+                    label: title != "" ? title : name,
+                    description: dbType + " · " + strVal(d.get("zone"))
+                })
+            }
+            fields.push(Json { key: "databaseId", label: "Database", kind: "select", required: true, options: opts })
+        }
+        if typeId == "database-user" {
+            fields.push(Json { key: "username", label: "Username", kind: "text", required: true })
+            fields.push(Json { key: "password", label: "Password", kind: "password", required: false, description: "Leave empty and UpCloud generates one" })
+        } else {
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+        }
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "load-balancer" {
+        cat := getCatalog()
+        pRes := upcloudGet(cfg, http, "/load-balancer/plans?limit=100&offset=0")
+        plans := pRes.flag("ok") && pRes.get("body").kind() == "array" ? pRes.get("body").list() : []
+        ips := serverIpOptions(cfg, http)
+        zones := zoneOptions(cat, [])
+        var pOpts: Json[] = []
+        for p in plans {
+            srvNum := numVal(p.get("server_number"))
+            cnt := srvNum > 0 ? srvNum : 1
+            pOpts.push(Json {
+                id: strVal(p.get("name")),
+                label: strVal(p.get("name")),
+                description: "" + cnt + " node(s), " + strVal(p.get("per_server_max_sessions")) + " sessions each"
+            })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "zone", label: "Zone", kind: "region-picker", required: true, regions: zones, defaultValue: zones.length > 0 ? zones[0].text("id") : "" },
+                    Json { key: "plan", label: "Plan", kind: "select", required: true, options: pOpts, defaultValue: pOpts.length > 0 ? pOpts[0].text("id") : "development" },
+                    pickerField("network", "Private Network", "network", "networkId", true, "Backends are reached over this network"),
+                    Json {
+                        key: "mode",
+                        label: "Mode",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "http",
+                        options: [
+                            Json { id: "http", label: "HTTP" },
+                            Json { id: "tcp", label: "TCP" }
+                        ]
+                    },
+                    Json { key: "port", label: "Listen Port", kind: "number", required: true, defaultValue: "80", minValue: 1, maxValue: 65535 },
+                    Json { key: "backendPort", label: "Backend Port", kind: "number", required: true, defaultValue: "80", minValue: 1, maxValue: 65535 },
+                    Json { key: "members", label: "Backend Servers", kind: "policy-picker", required: false, policies: ips, description: "Pick the servers' private (utility or SDN) addresses" }
+                ]
+            }
+        }
+    }
+
+    if typeId == "object-storage" {
+        rRes := upcloudGet(cfg, http, "/object-storage-2/regions")
+        regions := rRes.flag("ok") && rRes.get("body").kind() == "array" ? rRes.get("body").list() : []
+        var rOpts: Json[] = []
+        for r in regions {
+            rName := strVal(r.get("name"))
+            var opt = Json { id: rName, label: rName }
+            pz := strVal(r.get("primary_zone"))
+            if pz != "" { opt = opt.set("description", jsonValue("Primary zone " + pz)) }
+            rOpts.push(opt)
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "region", label: "Region", kind: "select", required: true, options: rOpts, defaultValue: rOpts.length > 0 ? rOpts[0].text("id") : "" }
+                ]
+            }
+        }
+    }
+
+    if typeId == "bucket" || typeId == "object-storage-user" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            listRes := upcloudPaged(cfg, http, "/object-storage-2")
+            list := listRes.flag("ok") ? listRes.rows("items") : []
+            var opts: Json[] = []
+            for s in list {
+                opts.push(Json {
+                    id: strVal(s.get("uuid")),
+                    label: strVal(s.get("name")),
+                    description: strVal(s.get("region"))
+                })
+            }
+            fields.push(Json { key: "serviceId", label: "Object Storage", kind: "select", required: true, options: opts })
+        }
+        if typeId == "bucket" {
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+        } else {
+            fields.push(Json { key: "username", label: "Username", kind: "text", required: true })
+            fields.push(yesNoField("fullAccess", "Grant full S3 access (ECSS3FullAccess)", "true", ""))
+        }
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    return Json { ok: false, error: "UpCloud plugin: no create form for \"" + typeId + "\"" }
+}
+
+func makeIface(ifaceType: string, family: string, network: string) Json {
+    var obj = Json {
+        ip_addresses: Json { ip_address: [Json { family }] },
+        "type": ifaceType
+    }
+    if network != "" { obj = obj.set("network", jsonValue(network)) }
+    return obj
+}
+
+export func serverInterfaces(fields: Json) Json {
+    var list: Json[] = [
+        makeIface("public", "IPv4", ""),
+        makeIface("utility", "IPv4", "")
+    ]
+    if fields.text("ipv6") != "false" {
+        list.push(makeIface("public", "IPv6", ""))
+    }
+    if fields.text("networkId") != "" {
+        list.push(makeIface("private", "IPv4", fields.text("networkId")))
+    }
+    return Json { interfaces: Json { "interface": list } }
+}
+
+export func splitPlan(rawValue: string, fallbackType: string) string[] {
+    pair := splitPair(replace(rawValue, ":", "/"))
+    if pair[1] != "" { return [pair[0], pair[1]] }
+    fb := fallbackType != "" ? fallbackType : "pg"
+    return [fb, pair[0]]
+}
+
+export func slug(s: string) string {
+    matches := findMatches("[a-z0-9]+", "", toLower(s)).list()
+    var parts: string[] = []
+    for m in matches {
+        items := m.list()
+        if items.length > 0 && items[0].asText() != "" {
+            parts.push(items[0].asText())
+        }
+    }
+    joined := join(parts, "-")
+    clipped := len(joined) > 30 ? substring(joined, 0, 30) : joined
+    return clipped != "" ? clipped : "db"
+}
+
+export func publicMac(cfg: Json, http: HttpHostServices, serverId: string) Json {
+    res := upcloudGet(cfg, http, "/server/" + serverId)
+    if !res.flag("ok") { return res }
+    srv := res.get("body").get("server")
+    networking := srv.kind() == "object" ? srv.get("networking") : Json {}
+    ifaces := unwrap(networking, "interfaces", "interface")
+    for iface in ifaces {
+        if strVal(iface.get("type")) != "public" { continue }
+        addrs := unwrap(iface, "ip_addresses", "ip_address")
+        var hasV4 = false
+        for a in addrs {
+            if strVal(a.get("family")) == "IPv4" {
+                hasV4 = true
+                break
+            }
+        }
+        mac := strVal(iface.get("mac"))
+        if hasV4 && mac != "" {
+            return Json { ok: true, mac }
+        }
+    }
+    return Json { ok: false, error: "That server has no public IPv4 interface to attach the address to." }
+}
+
+export func createResource(
+    cfg: Json,
+    http: HttpHostServices,
+    getCatalog: () => Json,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    parentId := parentResourceId != "" ? trailingId(parentResourceId) : ""
+
+    if typeId == "server" {
+        cat := getCatalog()
+        var planStorage = 25
+        for p in cat.rows("plans") {
+            if strVal(p.get("name")) == fields.text("plan") {
+                sz := numVal(p.get("storage_size"))
+                if sz > 0 { planStorage = sz }
+                break
+            }
+        }
+        diskOpt := intOpt(fields.text("diskSizeGb"))
+        size := diskOpt.kind() == "number" ? diskOpt.asNum() : planStorage
+        sshPub := trim(fields.text("sshPublicKey"))
+        labels := labelsFromText(fields.text("labels"))
+        hostname := fields.text("hostname")
+        title := fields.text("title") != "" ? fields.text("title") : hostname
+
+        var srvBody = Json {
+            zone: fields.text("zone"),
+            title,
+            hostname,
+            plan: fields.text("plan"),
+            metadata: "yes",
+            password_delivery: "none",
+            simple_backup: simpleBackupValue(fields.text("simpleBackup")),
+            storage_devices: Json {
+                storage_device: [
+                    Json {
+                        action: "clone",
+                        storage: fields.text("template"),
+                        title: hostname + "-disk",
+                        size,
+                        tier: "maxiops"
+                    }
+                ]
+            },
+            networking: serverInterfaces(fields)
+        }
+        if sshPub != "" {
+            srvBody = srvBody.set("login_user", Json { username: "root", ssh_keys: Json { ssh_key: [sshPub] } })
+        }
+        if fields.text("userData") != "" {
+            srvBody = srvBody.set("user_data", jsonValue(fields.text("userData")))
+        }
+        if labels.length > 0 {
+            srvBody = srvBody.set("labels", Json { label: labels })
+        }
+        res := upcloudSend(cfg, http, "POST", "/server", Json { server: srvBody })
+        if !res.flag("ok") { return res }
+        srv := res.get("body").get("server")
+        if srv.kind() != "object" {
+            return Json { ok: false, error: "UpCloud accepted the request but returned no server." }
+        }
+        return Json { ok: true, resource: mapServer(srv, accountId) }
+    }
+
+    if typeId == "storage" {
+        interval := fields.text("backupInterval")
+        tier := fields.text("tier") != "" ? fields.text("tier") : "maxiops"
+        var stBody = Json {
+            size: "" + intOr(fields.text("sizeGb"), 50),
+            tier,
+            title: fields.text("title"),
+            zone: fields.text("zone")
+        }
+        if fields.text("encrypted") != "false" {
+            stBody = stBody.set("encrypted", jsonValue("yes"))
+        }
+        if interval != "" {
+            stBody = stBody.set("backup_rule", Json {
+                interval,
+                time: "0430",
+                retention: "" + intOr(fields.text("backupRetention"), 7)
+            })
+        }
+        res := upcloudSend(cfg, http, "POST", "/storage", Json { storage: stBody })
+        if !res.flag("ok") { return res }
+        st := res.get("body").get("storage")
+        if st.kind() != "object" {
+            return Json { ok: false, error: "UpCloud accepted the request but returned no storage." }
+        }
+        if fields.text("serverId") != "" {
+            attRes := upcloudSend(cfg, http, "POST", "/server/" + fields.text("serverId") + "/storage/attach", Json {
+                storage_device: Json { "type": "disk", storage: strVal(st.get("uuid")) }
+            })
+            if !attRes.flag("ok") { return attRes }
+        }
+        return Json { ok: true, resource: mapStorage(st, accountId) }
+    }
+
+    if typeId == "backup" {
+        if fields.text("storageId") == "" {
+            return Json { ok: false, error: "Pick the storage to back up." }
+        }
+        res := upcloudSend(cfg, http, "POST", "/storage/" + fields.text("storageId") + "/backup", Json {
+            storage: Json { title: fields.text("title") }
+        })
+        if !res.flag("ok") { return res }
+        st := res.get("body").get("storage")
+        obj := st.kind() == "object" ? st : Json { uuid: "", title: fields.text("title") }
+        return Json { ok: true, resource: mapBackup(obj, accountId) }
+    }
+
+    if typeId == "template" {
+        if fields.text("storageId") == "" {
+            return Json { ok: false, error: "Pick the storage to turn into a template." }
+        }
+        res := upcloudSend(cfg, http, "POST", "/storage/" + fields.text("storageId") + "/templatize", Json {
+            storage: Json { title: fields.text("title") }
+        })
+        if !res.flag("ok") { return res }
+        st := res.get("body").get("storage")
+        obj := st.kind() == "object" ? st : Json { uuid: "", title: fields.text("title") }
+        return Json { ok: true, resource: mapTemplate(obj, accountId) }
+    }
+
+    if typeId == "network" {
+        var netBody = Json {
+            name: fields.text("name"),
+            zone: fields.text("zone"),
+            ip_networks: Json {
+                ip_network: [
+                    Json {
+                        address: fields.text("cidr"),
+                        dhcp: fields.text("dhcp") == "false" ? "no" : "yes",
+                        dhcp_default_route: fields.text("dhcpDefaultRoute") == "true" ? "yes" : "no",
+                        family: "IPv4"
+                    }
+                ]
+            }
+        }
+        if fields.text("routerId") != "" {
+            netBody = netBody.set("router", jsonValue(fields.text("routerId")))
+        }
+        res := upcloudSend(cfg, http, "POST", "/network", Json { network: netBody })
+        if !res.flag("ok") { return res }
+        net := res.get("body").get("network")
+        if net.kind() != "object" {
+            return Json { ok: false, error: "UpCloud accepted the request but returned no network." }
+        }
+        return Json { ok: true, resource: mapNetwork(net, accountId) }
+    }
+
+    if typeId == "router" {
+        res := upcloudSend(cfg, http, "POST", "/router", Json { router: Json { name: fields.text("name") } })
+        if !res.flag("ok") { return res }
+        rtr := res.get("body").get("router")
+        if rtr.kind() != "object" {
+            return Json { ok: false, error: "UpCloud accepted the request but returned no router." }
+        }
+        return Json { ok: true, resource: mapRouter(rtr, accountId) }
+    }
+
+    if typeId == "floating-ip" {
+        var mac = ""
+        if fields.text("serverId") != "" {
+            macRes := publicMac(cfg, http, fields.text("serverId"))
+            if !macRes.flag("ok") { return macRes }
+            mac = macRes.text("mac")
+        }
+        var ipBody = Json { family: "IPv4", floating: "yes" }
+        if mac != "" {
+            ipBody = ipBody.set("mac", jsonValue(mac))
+        } else {
+            ipBody = ipBody.set("zone", jsonValue(fields.text("zone")))
+        }
+        res := upcloudSend(cfg, http, "POST", "/ip_address", Json { ip_address: ipBody })
+        if !res.flag("ok") { return res }
+        ipObj := res.get("body").get("ip_address")
+        if ipObj.kind() != "object" {
+            return Json { ok: false, error: "UpCloud accepted the request but returned no address." }
+        }
+        return Json { ok: true, resource: mapFloatingIp(ipObj, accountId) }
+    }
+
+    if typeId == "kubernetes-cluster" {
+        filter := listValue(fields.text("controlPlaneIpFilter"))
+        cpFilter := filter.length > 0 ? filter : ["0.0.0.0/0"]
+        groupName := fields.text("groupName") != "" ? fields.text("groupName") : "default"
+        res := upcloudSend(cfg, http, "POST", "/kubernetes", Json {
+            name: fields.text("name"),
+            zone: fields.text("zone"),
+            version: fields.text("version"),
+            plan: fields.text("plan"),
+            network: fields.text("network"),
+            control_plane_ip_filter: cpFilter,
+            private_node_groups: fields.text("privateNodeGroups") == "true",
+            node_groups: [
+                Json {
+                    name: groupName,
+                    plan: fields.text("nodePlan"),
+                    count: intOr(fields.text("nodeCount"), 2)
+                }
+            ]
+        })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapCluster(res.get("body"), accountId) }
+    }
+
+    if typeId == "node-group" {
+        clusterId := fields.text("clusterId") != "" ? fields.text("clusterId") : parentId
+        if clusterId == "" { return Json { ok: false, error: "Pick the cluster." } }
+        var ngBody = Json {
+            name: fields.text("name"),
+            plan: fields.text("plan"),
+            count: intOr(fields.text("count"), 2),
+            anti_affinity: fields.text("antiAffinity") == "true"
+        }
+        sshPub := trim(fields.text("sshPublicKey"))
+        if sshPub != "" { ngBody = ngBody.set("ssh_keys", jsonValue([sshPub])) }
+        res := upcloudSend(cfg, http, "POST", "/kubernetes/" + clusterId + "/node-groups", ngBody)
+        if !res.flag("ok") { return res }
+        cRes := upcloudGet(cfg, http, "/kubernetes/" + clusterId)
+        cluster := cRes.flag("ok") && cRes.get("body").kind() == "object" ? cRes.get("body") : Json { uuid: clusterId }
+        return Json { ok: true, resource: mapNodeGroup(res.get("body"), cluster, accountId) }
+    }
+
+    if typeId == "database" {
+        planPair := splitPlan(fields.text("plan"), fields.text("type"))
+        title := fields.text("title")
+        dow := fields.text("maintenanceDow") != "" ? fields.text("maintenanceDow") : "sunday"
+        mTime := fields.text("maintenanceTime") != "" ? fields.text("maintenanceTime") : "03:00:00"
+        res := upcloudSend(cfg, http, "POST", "/database", Json {
+            hostname_prefix: slug(title != "" ? title : "db"),
+            title,
+            "type": planPair[0],
+            plan: planPair[1],
+            zone: fields.text("zone"),
+            termination_protection: fields.text("terminationProtection") != "false",
+            properties: Json {
+                ip_filter: listValue(fields.text("ipFilter")),
+                public_access: fields.text("publicAccess") != "false"
+            },
+            maintenance: Json { dow, time: mTime }
+        })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapDatabase(res.get("body"), accountId) }
+    }
+
+    if typeId == "database-user" {
+        databaseId := fields.text("databaseId") != "" ? fields.text("databaseId") : parentId
+        if databaseId == "" { return Json { ok: false, error: "Pick the database." } }
+        var uBody = Json { username: fields.text("username") }
+        if fields.text("password") != "" { uBody = uBody.set("password", jsonValue(fields.text("password"))) }
+        res := upcloudSend(cfg, http, "POST", "/database/" + databaseId + "/users", uBody)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        var out = mapDatabaseUser(body, databaseId, accountId)
+        pw := strVal(body.get("password"))
+        if pw != "" {
+            out = out.set("secretStates", jsonValue([
+                Json { fieldKey: "password", resolution: Json { kind: "plaintext", value: pw } }
+            ]))
+        }
+        return Json { ok: true, resource: out }
+    }
+
+    if typeId == "database-db" {
+        databaseId := fields.text("databaseId") != "" ? fields.text("databaseId") : parentId
+        if databaseId == "" { return Json { ok: false, error: "Pick the database." } }
+        res := upcloudSend(cfg, http, "POST", "/database/" + databaseId + "/databases", Json { name: fields.text("name") })
+        if !res.flag("ok") { return res }
+        resName := strVal(res.get("body").get("name"))
+        finalName := resName != "" ? resName : fields.text("name")
+        return Json { ok: true, resource: mapLogicalDb(Json { name: finalName }, databaseId, accountId) }
+    }
+
+    if typeId == "load-balancer" {
+        var members: Json[] = []
+        var idx = 1
+        for ip in listValue(fields.text("members")) {
+            members.push(Json {
+                name: "member-" + idx,
+                ip,
+                port: intOr(fields.text("backendPort"), 80),
+                weight: 100,
+                max_sessions: 1000,
+                "type": "static",
+                enabled: true
+            })
+            idx = idx + 1
+        }
+        plan := fields.text("plan") != "" ? fields.text("plan") : "development"
+        mode := fields.text("mode") != "" ? fields.text("mode") : "http"
+        res := upcloudSend(cfg, http, "POST", "/load-balancer", Json {
+            name: fields.text("name"),
+            plan,
+            zone: fields.text("zone"),
+            network_uuid: fields.text("network"),
+            configured_status: "started",
+            frontends: [
+                Json {
+                    name: "default",
+                    mode,
+                    port: intOr(fields.text("port"), 80),
+                    default_backend: "default"
+                }
+            ],
+            backends: [Json { name: "default", members }],
+            resolvers: []
+        })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapLoadBalancer(res.get("body"), accountId) }
+    }
+
+    if typeId == "object-storage" {
+        res := upcloudSend(cfg, http, "POST", "/object-storage-2", Json {
+            name: fields.text("name"),
+            region: fields.text("region"),
+            configured_status: "started",
+            networks: [Json { name: "public", family: "IPv4", "type": "public" }]
+        })
+        if !res.flag("ok") { return res }
+        return Json { ok: true, resource: mapObjectStorage(res.get("body"), accountId, jsonValue(null)) }
+    }
+
+    if typeId == "bucket" {
+        serviceId := fields.text("serviceId") != "" ? fields.text("serviceId") : parentId
+        if serviceId == "" { return Json { ok: false, error: "Pick the Object Storage service." } }
+        res := upcloudSend(cfg, http, "POST", "/object-storage-2/" + serviceId + "/buckets", Json { name: fields.text("name") })
+        if !res.flag("ok") { return res }
+        resName := strVal(res.get("body").get("name"))
+        finalName := resName != "" ? resName : fields.text("name")
+        return Json { ok: true, resource: mapBucket(Json { name: finalName }, serviceId, accountId) }
+    }
+
+    if typeId == "object-storage-user" {
+        serviceId := fields.text("serviceId") != "" ? fields.text("serviceId") : parentId
+        if serviceId == "" { return Json { ok: false, error: "Pick the Object Storage service." } }
+        username := fields.text("username")
+        res := upcloudSend(cfg, http, "POST", "/object-storage-2/" + serviceId + "/users", Json { username })
+        if !res.flag("ok") { return res }
+        if fields.text("fullAccess") != "false" {
+            pRes := upcloudSend(
+                cfg,
+                http,
+                "POST",
+                "/object-storage-2/" + serviceId + "/users/" + encodeUrlComponent(username) + "/policies",
+                Json { name: "ECSS3FullAccess" }
+            )
+            if !pRes.flag("ok") { return pRes }
+        }
+        body := res.get("body")
+        resUser := strVal(body.get("username"))
+        merged := body.kind() == "object" ? body.set("username", jsonValue(resUser != "" ? resUser : username)) : Json { username }
+        return Json { ok: true, resource: mapOsUser(merged, serviceId, accountId) }
+    }
+
+    return Json { ok: false, error: "UpCloud plugin: cannot create \"" + typeId + "\"" }
+}

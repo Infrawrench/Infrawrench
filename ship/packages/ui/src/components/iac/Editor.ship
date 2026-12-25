@@ -1,0 +1,93 @@
+import { copyText } from "std/app"
+import { downloadText } from "std/dialog"
+import { jsonField, jsonFieldKind, jsonSubArray, jsonArrayItems } from "std/json"
+import { stripSuffix } from "std/str"
+import { sleep } from "std/time"
+import { importPlan } from "./model"
+
+export func ImportPlan(org: string, token: string, instance: string, target: string, finish: () => void) {
+    var current = ""
+    var result = ""
+    var issue = ""
+    var copied = false
+    var copyId = 0
+    if instance != current {
+        current = instance
+        result = ""
+        issue = ""
+        copied = false
+        spawn (() => {
+            data := importPlan(org,token,target)
+            if current != instance { return }
+            issue = jsonField(data,"error")
+            if issue != "" { return }
+            if jsonFieldKind(data,"hcl") != "string" { issue = "The server did not return an import plan."; return }
+            result = data
+        })()
+    }
+    requested := jsonArrayItems(target).length
+    unsupported := jsonSubArray(result,"unsupported")
+    count := jsonSubArray(result,"exported").length
+    hcl := jsonField(result,"hcl")
+    secondary := "flex-1 px-4 py-2 text-sm text-on-surface-tertiary hover:text-on-surface-secondary bg-surface-overlay hover:bg-surface-sunken disabled:opacity-50 rounded-lg"
+    return (
+        <div role="dialog" ariaLabel="Terraform import blocks" ariaModal class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { finish() }} />
+            <div class="bg-surface-raised border border-border-strong rounded-xl shadow-2xl w-[860px] max-w-92/100 max-h-85/100 flex flex-col">
+                <div class="flex items-center justify-between px-6 py-4 border-b border-border shrink-0">
+                    <div class="flex flex-col">
+                        <h2 class="text-base font-semibold text-on-surface">Adopt into Terraform</h2>
+                        <span class="text-xs text-on-surface-faint mt-0.5">{"" + requested + (requested == 1 ? " unmanaged resource" : " unmanaged resources")}</span>
+                    </div>
+                    <button class="text-on-surface-faint hover:text-on-surface-secondary" ariaLabel="Close" onClick={() => { finish() }}><icon name="x" class="size-[18px]" /></button>
+                </div>
+                <div class="flex flex-col min-h-0 overflow-y-auto px-6 py-5 gap-4">
+                    {issue != "" ? (<p role="alert" class="rounded-lg bg-red-900/20 border border-red-500/30 px-3 py-2 text-xs text-danger whitespace-normal">{issue}</p>) :
+                     result == "" ? (<p role="status" class="text-xs text-on-surface-faint">Generating…</p>) : null}
+                    {unsupported.length > 0 ? (
+                        <div class="flex flex-col rounded-lg bg-amber-500/10 border border-amber-500/40 px-3 py-2.5">
+                            <p class="text-xs font-medium text-warning-strong">{unsupported.length == 1 ? "1 resource could not be adopted and was left out:" : "" + unsupported.length + " resources could not be adopted and were left out:"}</p>
+                            <div class="mt-1.5 flex flex-col gap-0.5">
+                                {unsupported.map((item) => (
+                                    <div class="flex items-baseline gap-1 text-[11px]">
+                                        <span class="font-mono text-warning/90">{jsonField(item,"displayName")}</span>
+                                        <span class="text-warning/70 whitespace-normal">{"(" + jsonField(item,"reason") + ")"}</span>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    ) : null}
+                    {hcl != "" ? (
+                        <div class="flex flex-col gap-4">
+                            <p class="text-xs text-on-surface-faint whitespace-normal">
+                                {"" + count + (count == 1 ? " resource." : " resources.") + " Add this to your Terraform configuration and run "}
+                                <code>terraform plan</code>{"; the "}<code>import</code>
+                                {" blocks adopt " + (count == 1 ? "it" : "them") + " on the next apply. Secrets stay in "}<code>var.*</code>{" input variables."}
+                            </p>
+                            <div class="max-h-[369px] overflow-auto flex flex-col bg-surface-sunken border border-border-strong rounded-lg p-3">
+                                <span class="text-[11px] font-mono text-on-surface-secondary whitespace-pre">{stripSuffix(hcl,"\n")}</span>
+                            </div>
+                        </div>
+                    ) : result != "" ? (<p class="text-xs text-on-surface-faint">Nothing to adopt: none of the selected resources can be imported. See the reasons above.</p>) : null}
+                </div>
+                <div class="px-6 py-4 border-t border-border flex gap-3 shrink-0">
+                    <button class={secondary} onClick={() => { finish() }}>Close</button>
+                    <button disabled={hcl == ""} class={secondary} onClick={() => {
+                        copied = copyText(hcl)
+                        issue = copied ? "" : "Couldn’t copy the import blocks."
+                        copyId = copyId + 1
+                        ticket := copyId
+                        if copied {
+                            spawn (() => {
+                                sleep(1500)
+                                if current == instance && copyId == ticket { copied = false }
+                            })()
+                        }
+                    }}>{copied ? "Copied" : "Copy HCL"}</button>
+                    <button disabled={hcl == ""} class="flex-1 px-4 py-2 text-sm font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-50 rounded-lg"
+                        onClick={() => { issue = downloadText("imports.tf",hcl) ? "" : "Couldn’t save the file." }}>Download imports.tf</button>
+                </div>
+            </div>
+        </div>
+    )
+}

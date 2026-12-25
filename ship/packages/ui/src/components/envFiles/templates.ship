@@ -1,0 +1,107 @@
+import { trim, join, indexOf, endsWith, substring, stripSuffix } from "std/str"
+import { includes, map } from "std/collections"
+import { indexBy } from "std/json"
+import { strings } from "../records"
+import { suffix, kindName } from "./syntax"
+
+// Text inside a substitution is never expanded recursively. A doubled dollar
+// quotes a substitution, including when it came from a resource picker.
+func substitute(input: string, vars: Json, escape: bool) Json {
+    var rest = input
+    var parts: string[] = []
+    var missing: string[] = []
+    var templated = false
+    for {
+        start := indexOf(rest,"${")
+        if start < 0 { break }
+        tail := suffix(rest,start+2)
+        end := indexOf(tail,"}")
+        if end < 0 { break }
+        before := substring(rest,0,start)
+        inner := substring(tail,0,end)
+        key := trim(inner)
+        token := "${" + inner + "}"
+        if escape {
+            parts.push(before + "$" + token)
+        } else if endsWith(before,"$") {
+            parts.push(stripSuffix(before,"$") + token)
+        } else {
+            templated = true
+            if !vars.get(key).exists() && !includes(missing,key) { missing.push(key) }
+            parts.push(before + vars.text(key))
+        }
+        rest = suffix(tail,end+1)
+    }
+    parts.push(rest)
+    return Json { text: join(parts,""), missing, templated }
+}
+
+export func escapedName(name: string) string {
+    return substitute(name,Json {},true).text("text")
+}
+
+export func variables(doc: Json, scope: string) Json {
+    var vars = Json {}
+    for row in doc.rows("vars") { vars = vars.set(row.text("key"),row.text("value")) }
+    if scope != "" {
+        vars = vars.set("environment",scope)
+        env := indexBy(doc.rows("environments"),"name").get(scope)
+        for row in env.rows("vars") { vars = vars.set(row.text("key"),row.text("value")) }
+    }
+    return vars
+}
+
+func expansion(value: Json, vars: Json) Json {
+    kind := value.text("kind")
+    var result = value
+    var missing: string[] = []
+    var templated = false
+    for field in ["resourceId","pluginId","resourceTypeId","name","account","output"] {
+        nested := kind == "named-resource" && field != "output"
+        text := (nested ? result.get("match") : result).get(field)
+        if !text.present() { continue }
+        expanded := substitute(text.asText(),vars,false)
+        if expanded.flag("templated") { templated = true }
+        for key in strings(expanded.rows("missing")) {
+            if !includes(missing,key) { missing.push(key) }
+        }
+        if nested {
+            result = result.set("match",result.get("match").set(field,expanded.text("text")))
+        } else {
+            result = result.set(field,expanded.text("text"))
+        }
+    }
+    return Json { value: missing.length == 0 ? result : value, missing, templated }
+}
+
+func referenceKey(value: Json) string {
+    output := "\0" + value.text("output")
+    if value.text("kind") == "resource" { return "id:" + value.text("resourceId") + output }
+    target := value.get("match")
+    return "name:" + kindName(target) + "\0" + target.text("name") + output
+}
+
+func warning(hit: Json, secret: bool, name: string) string {
+    if !hit.present() { return "" }
+    if secret {
+        if !hit.flag("found") { return "No organization secret named " + name }
+        return hit.flag("hasValue") ? "" : "The secret has no value set"
+    }
+    if hit.num("matches") > 1 { return "Matches " + hit.text("matches") + " resources: add an account" }
+    if !hit.flag("found") { return "The resource is not in this organization" }
+    return hit.flag("outputKnown") ? "" : "The resource's type has no such output"
+}
+
+export func describe(value: Json, vars: Json, described: Json) Json {
+    if value.text("kind") == "literal" { return Json { value } }
+    expanded := expansion(value,vars)
+    shown := expanded.get("value")
+    missing := strings(expanded.rows("missing"))
+    if missing.length > 0 {
+        names := map(missing,(key: string) => "${" + key + "}")
+        return expanded.set("warning","No value for " + join(names,", ") + " here")
+    }
+    secret := shown.text("kind") == "secret"
+    hit := secret ? indexBy(described.rows("secrets"),"name").get(shown.text("name")) : indexBy(described.rows("resources"),"ref").get(referenceKey(shown))
+    return expanded.merge(Json { hit, warning: warning(hit,secret,shown.text("name")) })
+}

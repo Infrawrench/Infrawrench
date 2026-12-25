@@ -60,6 +60,23 @@ describe("column ids", () => {
 });
 
 describe("resourceReportConfigError", () => {
+  it("rejects impossible calendar days in filters and absolute cost ranges", () => {
+    const filters = DEFAULT_RESOURCE_REPORT_CONFIG.filters;
+    for (const value of ["2025-02-29", "2026-04-31", "2026-13-01"]) {
+      expect(
+        resourceReportConfigError(config({ filters: { ...filters, createdFrom: value } })),
+      ).toMatch(/not a date/);
+      expect(
+        resourceReportConfigError(config({ filters: { ...filters, createdTo: value } })),
+      ).toMatch(/not a date/);
+      const costRange = { kind: "absolute" as const, from: value, to: "2026-12-31" };
+      expect(resourceReportConfigError(config({ costRange }))).toMatch(/valid dates/);
+    }
+    expect(
+      resourceReportConfigError(config({ filters: { ...filters, createdFrom: "2024-02-29" } })),
+    ).toBeNull();
+  });
+
   it("accepts the default config", () => {
     expect(resourceReportConfigError(DEFAULT_RESOURCE_REPORT_CONFIG)).toBeNull();
   });

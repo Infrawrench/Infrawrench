@@ -1,0 +1,128 @@
+import { downloadOptions } from "./inputs"
+import { jsonField, jsonQuote } from "std/json"
+import { trim } from "std/str"
+import { orgRequest } from "../organization"
+import { saveEstimate, estimateChange, estimatePath } from "./model"
+import { EstimateLabel, primary, secondary, inputClass } from "./Common"
+import { Terraform } from "./Terraform"
+
+func dialogTitle(mode: string) string {
+    if mode == "estimate-scenario" { return "Create scenario" }
+    if mode == "estimate-rename" { return "Rename estimate" }
+    if mode == "estimate-delete" { return "Delete estimate" }
+    return "Terraform for the target provider"
+}
+
+func applyAction(org: string, token: string, mode: string, saved: string, name: string, day: string) string {
+    path := estimatePath(jsonField(saved,"id"))
+    if mode == "estimate-rename" {
+        return saveEstimate(org,token,saved,estimateChange("name",name,""))
+    }
+    if mode == "estimate-delete" { return orgRequest(org,token,"DELETE",path,"") }
+    if mode == "estimate-scenario" {
+        body := "{\"startDate\":" + jsonQuote(day) + (name != "" ? ",\"name\":" + jsonQuote(name) : "") + "}"
+        return orgRequest(org,token,"POST",path + "/scenario",body)
+    }
+    return "{\"error\":\"Unknown estimate action.\"}"
+}
+
+export func EstimateDialog(org: string, token: string, instance: string, mode: string, payload: string,
+    changeBusy: (v: bool) => void, finish: (saved: bool) => void) {
+    var loaded = ""
+    var name = ""
+    var day = ""
+    var busy = false
+    var submit = false
+    var issue = ""
+    var created = ""
+    saved := jsonField(payload,"saved")
+    original := jsonField(saved,"name")
+    title := dialogTitle(mode)
+    scenario := mode == "estimate-scenario"
+    rename := mode == "estimate-rename"
+    deleting := mode == "estimate-delete"
+    if loaded != instance {
+        loaded = instance
+        busy = false
+        submit = false
+        issue = ""
+        created = ""
+        name = rename ? original : ""
+        day = ""
+        if scenario {
+            current := instance
+            spawn (() => {
+                meta := downloadOptions(saved)
+                if loaded == current && day == "" {
+                    issue = jsonField(meta,"error")
+                    day = jsonField(meta,"startDate")
+                }
+            })()
+        }
+    }
+    ready := !busy && created == "" && (deleting || (scenario && day != "") || (rename && trim(name) != ""))
+    if submit {
+        submit = false
+        if ready {
+            busy = true
+            changeBusy(true)
+            issue = ""
+            oid := org
+            tok := token
+            current := instance
+            draft := trim(name)
+            startDate := day
+            spawn (() => {
+                answer := applyAction(oid,tok,mode,saved,draft,startDate)
+                if loaded != current { return }
+                changeBusy(false)
+                busy = false
+                issue = jsonField(answer,"error")
+                if issue == "" {
+                    if scenario {
+                        created = jsonField(answer,"name")
+                        if created == "" { issue = "Could not read the saved scenario." }
+                    } else { finish(true) }
+                }
+            })()
+        }
+    }
+    return (
+        <div role="dialog" ariaLabel={title} ariaModal class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !busy { finish(false) } }} />
+            {mode == "estimate-terraform" ? (
+                <Terraform org={org} token={token} saved={saved} instance={instance} close={() => { finish(false) }} />
+            ) : (
+                <div class={scenario ? "relative flex flex-col bg-surface-raised border border-border-strong rounded-xl shadow-2xl w-19/20 max-w-[440px] p-6" : "relative flex flex-col bg-surface-raised border border-border-strong rounded-xl shadow-2xl w-19/20 max-w-[420px] p-6"}>
+                    <span class={rename ? "mb-3 text-base font-semibold text-on-surface" : "mb-2 text-base font-semibold text-on-surface"}>{title}</span>
+                    {created != "" ? (
+                        <span role="status" class="text-sm text-on-surface-secondary whitespace-normal">{"Created the scenario model " + created + ". Apply it to a cost graph or budget from the Costs page."}</span>
+                    ) : scenario ? (
+                        <div class="flex flex-col">
+                            <span class="mb-3 text-sm text-on-surface-secondary whitespace-normal">{jsonField(payload,"scenario")}</span>
+                            <EstimateLabel id="migration-scenario-date" text="Migration date" />
+                            <input id="migration-scenario-date" ariaLabel="Migration date" type="date" class={inputClass() + " w-full"} readOnly={busy} value={day}
+                                onInput={(v: string) => { day = v }} />
+                            <label class="mt-3 text-xs font-medium text-on-surface-secondary mb-1" htmlFor="migration-scenario-name">Scenario name</label>
+                            <input id="migration-scenario-name" ariaLabel="Scenario name" class={inputClass() + " w-full"} maxLength={120} value={name}
+                                placeholder={jsonField(payload,"hint")} readOnly={busy} onInput={(v: string) => { name = v }} />
+                        </div>
+                    ) : rename ? (
+                        <input id="estimate-rename" ariaLabel="Name" class={inputClass() + " w-full"} autoFocus maxLength={120} value={name} readOnly={busy}
+                            onInput={(v: string) => { name = v }} onSubmit={() => { if ready { submit = true } }} />
+                    ) : (
+                        <span class="text-sm text-on-surface-secondary whitespace-normal">{"Delete " + original + "? The resources are not touched."}</span>
+                    )}
+                    {issue != "" ? (<span class="mt-3 text-sm text-danger whitespace-normal" role="alert">{issue}</span>) : null}
+                    <div class="mt-5 flex justify-end gap-2">
+                        <button class={secondary()} disabled={busy} onClick={() => { finish(false) }}>{created != "" ? "Close" : "Cancel"}</button>
+                        {created == "" ? (
+                            <button class={deleting ? "rounded-lg bg-red-600 px-3 py-1 text-sm font-medium text-white hover:bg-red-500 disabled:opacity-50" : primary()}
+                                disabled={!ready} onClick={() => { submit = true }}>{deleting ? "Delete" : (scenario ? "Create" : "Save")}</button>
+                        ) : null}
+                    </div>
+                </div>
+            )}
+        </div>
+    )
+}

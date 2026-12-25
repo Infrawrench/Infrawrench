@@ -1,0 +1,763 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    toUpper, contains, endsWith, len, substring, replace, join
+} from "std/str"
+import { fixed } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+import { regionLabel } from "./regions"
+
+export func parseStash(resource: Json, key: string) Json {
+    outputs := resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { return jsonValue(null) }
+    raw := outputs.text("__" + key + "__")
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.exists() ? parsed : jsonValue(null)
+}
+
+export func statusFor(r: Json) string {
+    fields := r.get("fields")
+    rawSt := fields.text("status") != "" ? fields.text("status") : fields.text("state")
+    st := toUpper(rawSt)
+    rtId := r.text("resourceTypeId")
+
+    if rtId == "instance" {
+        if st == "ACTIVE" { return "healthy" }
+        if st == "SHUTOFF" || st == "STOPPED" { return "error" }
+        if contains(st, "BUILD") || contains(st, "PENDING") || contains(st, "REBOOT") || contains(st, "STARTING") {
+            return "provisioning"
+        }
+        return st != "" ? "degraded" : "unknown"
+    }
+    if rtId == "kubernetes-cluster" || rtId == "database" || rtId == "object-store" || rtId == "load-balancer" {
+        if includes(["ACTIVE", "READY", "RUNNING", "AVAILABLE"], st) { return "healthy" }
+        if contains(st, "BUILD") || contains(st, "PENDING") || contains(st, "CREAT") || contains(st, "SCALING") || contains(st, "UPGRAD") {
+            return "provisioning"
+        }
+        if contains(st, "FAIL") || contains(st, "ERROR") { return "error" }
+        return st != "" ? "degraded" : "unknown"
+    }
+    if rtId == "volume" {
+        return fields.text("instanceId") != "" || fields.text("clusterId") != "" ? "healthy" : "info"
+    }
+    if rtId == "reserved-ip" {
+        return fields.text("assignedToId") != "" ? "healthy" : "info"
+    }
+    if rtId == "firewall" {
+        return fields.text("openToWorld") != "" ? "degraded" : "healthy"
+    }
+    return "info"
+}
+
+func hiddenKeysFor(rtId: string) string[] {
+    if rtId == "ssh-key" { return ["publicKey"] }
+    if rtId == "volume-snapshot" || rtId == "instance-snapshot" || rtId == "database-backup" {
+        return ["sourceRef"]
+    }
+    return []
+}
+
+func detailItems(r: Json, types: Json[]) Json[] {
+    rtId := r.text("resourceTypeId")
+    hidden := hiddenKeysFor(rtId)
+    rawFields := r.get("fields")
+    var filtered = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            if !includes(hidden, k) {
+                filtered = filtered.set(k, rawFields.get(k))
+            }
+        }
+    }
+    var out: Json[] = []
+    for item in labeledFieldItems(filtered, types, rtId) {
+        if item.text("key") == "Region" && item.text("value") != "" {
+            val := item.text("value")
+            out.push(item.set("value", jsonValue(regionLabel(val) + " (" + val + ")")))
+        } else {
+            out.push(item)
+        }
+    }
+    return out
+}
+
+func actionNode(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func stripTrailingEllipsis(label: string) string {
+    if endsWith(label, "…") {
+        return substring(label, 0, len(label) - len("…"))
+    }
+    return label
+}
+
+func promptNode(
+    label: string,
+    command: string,
+    fields: Json[],
+    description: string,
+    submitLabel: string,
+    danger: bool,
+    blocked: bool
+) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title: stripTrailingEllipsis(label),
+        fields
+    }
+    if description != "" { act = act.set("description", jsonValue(description)) }
+    if submitLabel != "" { act = act.set("submitLabel", jsonValue(submitLabel)) }
+    if danger { act = act.set("danger", jsonValue(true)) }
+    if blocked {
+        act = act.set("blocked", jsonValue(true)).set("descriptionVariant", jsonValue("error"))
+    }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func hiddenField(key: string, val: string) Json {
+    return Json {
+        key,
+        label: key,
+        kind: "text",
+        required: true,
+        defaultValue: val,
+        hidden: true
+    }
+}
+
+func civoPickerField(key: string, label: string, typeId: string, outputKey: string) Json {
+    return Json {
+        key,
+        label,
+        kind: "resource-picker",
+        required: true,
+        associationSources: [Json { pluginId: "civo", resourceTypeId: typeId, outputKey }]
+    }
+}
+
+func tableNode(columns: Json[], rows: Json[]) Json {
+    var wrappedRows: Json[] = []
+    for cells in rows {
+        wrappedRows.push(Json { cells })
+    }
+    return Json {
+        kind: "table",
+        columns,
+        rows: wrappedRows
+    }
+}
+
+func col(key: string, label: string) Json {
+    return Json { key, label }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func instanceParts(r: Json) Json {
+    fields := r.get("fields")
+    st := toUpper(fields.text("status"))
+    var actions: Json[] = []
+    if st == "SHUTOFF" {
+        actions.push(actionNode("Start", "start", "", "Start requested.", false))
+    }
+    if st == "ACTIVE" {
+        actions.push(actionNode(
+            "Stop",
+            "stop",
+            "Shut this instance down? Civo keeps billing a shut-off instance; only deleting it stops the charges.",
+            "Stop requested.",
+            false
+        ))
+        actions.push(actionNode("Reboot", "reboot", "Reboot this instance?", "Reboot requested.", false))
+        actions.push(actionNode("Hard reboot", "hard-reboot", "Power-cycle this instance? Unsaved data is lost.", "Hard reboot requested.", true))
+    }
+    sizesStash := parseStash(r, "sizes")
+    sizes := sizesStash.kind() == "array" ? sizesStash.list() : []
+    if sizes.length > 0 {
+        actions.push(promptNode(
+            "Resize…",
+            "resize",
+            [Json {
+                key: "size",
+                label: "New Size",
+                kind: "size-picker",
+                required: true,
+                sizes,
+                defaultValue: sizes[0].text("id")
+            }],
+            "Current size: " + fields.text("size") + ". Civo restarts the instance; it cannot be resized down.",
+            "Resize",
+            false,
+            false
+        ))
+    } else {
+        actions.push(promptNode("Resize…", "resize", [], "There is no larger size to move to.", "", false, true))
+    }
+    actions.push(promptNode("Firewall…", "set-firewall", [civoPickerField("firewallId", "Firewall", "firewall", "firewallId")], "", "Apply", false, false))
+    dateStr := substring(isoFromMillis(now()), 0, 10)
+    actions.push(promptNode(
+        "Take snapshot…",
+        "snapshot",
+        [
+            Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: true,
+                defaultValue: fields.text("hostname") + "-" + dateStr
+            },
+            Json { key: "description", label: "Description", kind: "text", required: false }
+        ],
+        "",
+        "Take snapshot",
+        false,
+        false
+    ))
+    actions.push(actionNode("Recovery mode", "enable-recovery", "Boot the instance into Civo's recovery environment? It restarts.", "Recovery mode requested.", false))
+    actions.push(actionNode("Leave recovery mode", "disable-recovery", "Boot the instance normally again?", "Requested.", false))
+
+    outputs := r.get("resolvedOutputs")
+    var net: Json[] = []
+    if outputs.text("ipv4") != "" { net.push(Json { key: "Public IPv4", value: outputs.text("ipv4"), copyable: true }) }
+    if outputs.text("ipv4Private") != "" { net.push(Json { key: "Private IPv4", value: outputs.text("ipv4Private"), copyable: true }) }
+    if outputs.text("ipv6") != "" { net.push(Json { key: "IPv6", value: outputs.text("ipv6"), copyable: true }) }
+
+    var sections: Json[] = []
+    if net.length > 0 {
+        sections.push(sectionNode("Networking", [Json { kind: "key-value-list", items: net }]))
+    }
+    return Json { actions, sections }
+}
+
+func firewallParts(r: Json) Json {
+    rulesStash := parseStash(r, "rules")
+    rules := rulesStash.kind() == "array" ? rulesStash.list() : []
+    actions := [
+        promptNode(
+            "+ Rule",
+            "add-rule",
+            [
+                Json {
+                    key: "direction",
+                    label: "Direction",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "ingress",
+                    options: [
+                        Json { id: "ingress", label: "Inbound" },
+                        Json { id: "egress", label: "Outbound" }
+                    ]
+                },
+                Json {
+                    key: "action",
+                    label: "Action",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "allow",
+                    options: [
+                        Json { id: "allow", label: "Allow" },
+                        Json { id: "deny", label: "Deny" }
+                    ]
+                },
+                Json {
+                    key: "protocol",
+                    label: "Protocol",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "tcp",
+                    options: [
+                        Json { id: "tcp", label: "TCP" },
+                        Json { id: "udp", label: "UDP" },
+                        Json { id: "icmp", label: "ICMP" }
+                    ]
+                },
+                Json {
+                    key: "ports",
+                    label: "Port or Range",
+                    kind: "text",
+                    required: false,
+                    placeholder: "22 or 8000-9000",
+                    showWhen: Json { fieldKey: "protocol", fieldValues: ["tcp", "udp"] }
+                },
+                Json {
+                    key: "cidr",
+                    label: "Addresses",
+                    kind: "string-list",
+                    required: false,
+                    addLabel: "Add CIDR",
+                    description: "Leave empty for 0.0.0.0/0"
+                },
+                Json { key: "label", label: "Label", kind: "text", required: false }
+            ],
+            "",
+            "Add rule",
+            false,
+            false
+        )
+    ]
+    var rows: Json[] = []
+    for ru in rules {
+        var ports = ru.text("ports")
+        if ports == "" {
+            sp := ru.text("start_port")
+            ep := ru.text("end_port")
+            if sp != "" {
+                ports = (ep != "" && ep != sp) ? (sp + "-" + ep) : sp
+            } else {
+                ports = "all"
+            }
+        }
+        var cidrs: string[] = []
+        for c in ru.rows("cidr") {
+            if c.asText() != "" { cidrs.push(c.asText()) }
+        }
+        rows.push(Json {
+            dir: ru.text("direction"),
+            action: ru.text("action"),
+            proto: toUpper(ru.text("protocol")),
+            ports,
+            cidr: join(cidrs, ", "),
+            label: ru.text("label"),
+            remove: promptNode("Remove", "remove-rule", [hiddenField("ruleId", ru.text("id"))], "Remove this rule?", "Remove", true, false)
+        })
+    }
+    sections := [
+        sectionNode("Rules", [
+            tableNode([
+                col("dir", "Direction"),
+                col("action", "Action"),
+                col("proto", "Protocol"),
+                col("ports", "Ports"),
+                col("cidr", "Addresses"),
+                col("label", "Label"),
+                col("remove", "")
+            ], rows)
+        ])
+    ]
+    return Json { actions, sections }
+}
+
+func clusterParts(r: Json) Json {
+    nodesStash := parseStash(r, "nodes")
+    nodes := nodesStash.kind() == "array" ? nodesStash.list() : []
+    appsStash := parseStash(r, "apps")
+    apps := appsStash.kind() == "array" ? appsStash.list() : []
+    upgrade := r.get("fields").text("upgradeAvailableTo")
+    var actions: Json[] = []
+    if upgrade != "" {
+        actions.push(actionNode(
+            "Upgrade to " + upgrade,
+            "upgrade",
+            "Upgrade the cluster to Kubernetes " + upgrade + "? Nodes are replaced in turn.",
+            "Upgrade started.",
+            false
+        ))
+    }
+    if apps.length > 0 {
+        actions.push(promptNode(
+            "Install applications…",
+            "install-apps",
+            [Json {
+                key: "applications",
+                label: "Applications",
+                kind: "policy-picker",
+                required: true,
+                policies: apps
+            }],
+            "",
+            "Install",
+            false,
+            false
+        ))
+    } else {
+        actions.push(promptNode(
+            "Install applications…",
+            "install-apps",
+            [Json {
+                key: "applications",
+                label: "Applications",
+                kind: "policy-picker",
+                required: true,
+                policies: []
+            }],
+            "Every marketplace application is already installed.",
+            "",
+            false,
+            true
+        ))
+    }
+    actions.push(promptNode("Firewall…", "set-firewall", [civoPickerField("firewallId", "Firewall", "firewall", "firewallId")], "", "Apply", false, false))
+
+    var sections: Json[] = []
+    if nodes.length > 0 {
+        var rows: Json[] = []
+        for n in nodes {
+            hn := n.text("hostname")
+            rows.push(Json {
+                hostname: hn,
+                pool: n.text("pool"),
+                status: n.text("status"),
+                ip: n.text("ip"),
+                recycle: promptNode("Recycle", "recycle-node", [hiddenField("hostname", hn)], "Delete " + hn + " and replace it with a fresh node?", "Recycle", false, false)
+            })
+        }
+        sections.push(sectionNode("Nodes", [
+            tableNode([
+                col("hostname", "Node"),
+                col("pool", "Pool"),
+                col("status", "Status"),
+                col("ip", "Public IP"),
+                col("recycle", "")
+            ], rows)
+        ]))
+    }
+    return Json { actions, sections }
+}
+
+func poolParts(r: Json) Json {
+    nodesStash := parseStash(r, "nodes")
+    nodes := nodesStash.kind() == "array" ? nodesStash.list() : []
+    var sections: Json[] = []
+    if nodes.length > 0 {
+        var rows: Json[] = []
+        for n in nodes {
+            hn := n.text("hostname")
+            rows.push(Json {
+                hostname: hn,
+                status: n.text("status"),
+                size: n.text("size"),
+                remove: promptNode("Remove", "delete-node", [hiddenField("nodeId", n.text("id"))], "Remove " + hn + " from the pool? The pool shrinks by one node.", "Remove", true, false)
+            })
+        }
+        sections.push(sectionNode("Nodes", [
+            tableNode([
+                col("hostname", "Node"),
+                col("status", "Status"),
+                col("size", "Size"),
+                col("remove", "")
+            ], rows)
+        ]))
+    }
+    return Json { actions: [], sections }
+}
+
+func databaseParts(r: Json) Json {
+    backupsStash := parseStash(r, "backups")
+    backups := backupsStash.kind() == "array" ? backupsStash.list() : []
+    var usable: Json[] = []
+    for b in backups {
+        if !b.flag("is_scheduled") || b.text("name") != "" { usable.push(b) }
+    }
+    var opts: Json[] = []
+    for b in usable {
+        bn := b.text("name")
+        tsStr := replace(substring(b.text("created_at"), 0, 16), "T", " ")
+        opts.push(Json { id: bn, label: bn + " (" + tsStr + ")" })
+    }
+    restoreFields := [
+        Json {
+            key: "backup",
+            label: "Backup",
+            kind: "select",
+            required: true,
+            options: opts
+        },
+        Json { key: "name", label: "Restore Name", kind: "text", required: false }
+    ]
+    restoreAction := usable.length > 0 ?
+        promptNode("Restore…", "restore", restoreFields, "DESTRUCTIVE: the database is restored in place from the backup.", "Restore", true, false) :
+        promptNode("Restore…", "restore", restoreFields, "This database has no backups yet.", "", false, true)
+    return Json {
+        actions: [
+            restoreAction,
+            promptNode("Firewall…", "set-firewall", [civoPickerField("firewallId", "Firewall", "firewall", "firewallId")], "", "Apply", false, false)
+        ],
+        sections: []
+    }
+}
+
+func loadBalancerParts(r: Json) Json {
+    lb := parseStash(r, "lb")
+    instStash := parseStash(r, "instanceOptions")
+    instances := instStash.kind() == "array" ? instStash.list() : []
+    backends := lb.kind() == "object" ? lb.rows("backends") : []
+    var ips: string[] = []
+    for b in backends {
+        if b.text("ip") != "" { ips.push(b.text("ip")) }
+    }
+    defSp := backends.length > 0 && backends[0].get("source_port").present() ? backends[0].text("source_port") : "80"
+    defTp := backends.length > 0 && backends[0].get("target_port").present() ? backends[0].text("target_port") : "80"
+    actions := [
+        promptNode(
+            "Backends…",
+            "set-backends",
+            [
+                Json {
+                    key: "backends",
+                    label: "Backend Instances",
+                    kind: "policy-picker",
+                    required: false,
+                    policies: instances,
+                    defaultValue: jsonValue(ips).encode()
+                },
+                Json { key: "sourcePort", label: "Listen Port", kind: "number", required: false, defaultValue: defSp },
+                Json { key: "targetPort", label: "Backend Port", kind: "number", required: false, defaultValue: defTp }
+            ],
+            "Pick every instance that should receive traffic.",
+            "Save",
+            false,
+            false
+        ),
+        promptNode("Firewall…", "set-firewall", [civoPickerField("firewallId", "Firewall", "firewall", "firewallId")], "", "Apply", false, false)
+    ]
+    var sections: Json[] = []
+    if backends.length > 0 {
+        var rows: Json[] = []
+        for b in backends {
+            proto := b.text("protocol") != "" ? b.text("protocol") : "TCP"
+            rows.push(Json {
+                ip: b.text("ip"),
+                proto,
+                ports: b.text("source_port") + " → " + b.text("target_port")
+            })
+        }
+        sections.push(sectionNode("Backends", [
+            tableNode([
+                col("ip", "Address"),
+                col("proto", "Protocol"),
+                col("ports", "Ports")
+            ], rows)
+        ]))
+    }
+    return Json { actions, sections }
+}
+
+func simpleActions(r: Json) Json[] {
+    rtId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    if rtId == "volume" {
+        if fields.text("instanceId") != "" {
+            return [actionNode("Detach", "detach", "Detach this volume? Unmount it first.", "Detach requested.", true)]
+        }
+        return [
+            promptNode(
+                "Attach…",
+                "attach",
+                [
+                    civoPickerField("instanceId", "Instance", "instance", "instanceId"),
+                    Json {
+                        key: "attachAtBoot",
+                        label: "Attach at next boot only",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "No, attach now" },
+                            Json { id: "true", label: "Yes" }
+                        ]
+                    }
+                ],
+                "The instance must be in the same region.",
+                "Attach",
+                false,
+                false
+            )
+        ]
+    }
+    if rtId == "reserved-ip" {
+        if fields.text("assignedToId") != "" {
+            return [actionNode("Unassign", "unassign", "Unassign this IP? The resource loses the address.", "Unassigned.", true)]
+        }
+        return [
+            promptNode("Assign…", "assign", [civoPickerField("instanceId", "Instance", "instance", "instanceId")], "", "Assign", false, false)
+        ]
+    }
+    if rtId == "instance-snapshot" {
+        return [
+            promptNode(
+                "Restore…",
+                "restore",
+                [
+                    Json {
+                        key: "hostname",
+                        label: "New Hostname",
+                        kind: "text",
+                        required: false,
+                        description: "Leave empty to restore over the original instance"
+                    },
+                    Json {
+                        key: "overwrite",
+                        label: "Overwrite the original instance",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "No, create a new instance" },
+                            Json { id: "true", label: "Yes" }
+                        ]
+                    }
+                ],
+                "",
+                "Restore",
+                true,
+                false
+            )
+        ]
+    }
+    return []
+}
+
+export func renderDetail(resource: Json, types: Json[]) Json {
+    rtId := resource.text("resourceTypeId")
+    var parts = Json { actions: simpleActions(resource), sections: [] }
+
+    if rtId == "instance" {
+        parts = instanceParts(resource)
+    } else if rtId == "firewall" {
+        parts = firewallParts(resource)
+    } else if rtId == "kubernetes-cluster" {
+        parts = clusterParts(resource)
+    } else if rtId == "node-pool" {
+        parts = poolParts(resource)
+    } else if rtId == "database" {
+        parts = databaseParts(resource)
+    } else if rtId == "load-balancer" {
+        parts = loadBalancerParts(resource)
+    } else if rtId == "object-store" {
+        stats := parseStash(resource, "stats")
+        if stats.kind() == "object" {
+            usedGb := stats.num("size_kb_utilised") / 1024 / 1024
+            maxGb := stats.num("max_size_kb") / 1024 / 1024
+            parts = parts.set("sections", jsonValue([
+                sectionNode("Usage", [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Objects", value: "" + stats.num("num_objects") },
+                            Json { key: "Used", value: fixed(usedGb, 2) + " GB of " + fixed(maxGb, 0) + " GB" }
+                        ]
+                    }
+                ])
+            ]))
+        }
+    } else if rtId == "account" {
+        charges := parseStash(resource, "charges")
+        if charges.kind() == "array" {
+            var rows: Json[] = []
+            for c in charges.list() {
+                sizeVal := c.get("size_gb")
+                sizeStr := sizeVal.present() && sizeVal.kind() != "null" ? sizeVal.asText() : ""
+                rows.push(Json {
+                    label: c.text("label"),
+                    code: c.text("code"),
+                    region: c.text("region"),
+                    hours: "" + c.num("num_hours"),
+                    size: sizeStr
+                })
+            }
+            parts = parts.set("sections", jsonValue([
+                sectionNode("Usage This Month", [
+                    tableNode([
+                        col("label", "Resource"),
+                        col("code", "Product"),
+                        col("region", "Region"),
+                        col("hours", "Hours"),
+                        col("size", "Size (GB)")
+                    ], rows)
+                ])
+            ]))
+        }
+    } else if rtId == "ssh-key" {
+        key := resource.get("fields").text("publicKey")
+        if key != "" {
+            parts = parts.set("sections", jsonValue([
+                sectionNode("Public Key", [Json { kind: "text", content: key, variant: "mono", copyable: true }])
+            ]))
+        }
+    }
+
+    var allSections: Json[] = [
+        sectionNode("Details", [Json { kind: "key-value-list", items: detailItems(resource, types) }])
+    ]
+    for sec in parts.rows("sections") { allSections.push(sec) }
+
+    var headerActions: Json[] = []
+    for act in parts.rows("actions") { headerActions.push(act) }
+    headerActions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+
+    fields := resource.get("fields")
+    subSecond := fields.text("region") != "" ? regionLabel(fields.text("region")) : fields.text("domainName")
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([resourceTypeDisplayName(types, rtId), subSecond]),
+        status: Json { kind: "status-dot", status: statusFor(resource) },
+        sections: allSections,
+        headerActions
+    }
+    if rtId == "object-store" && resource.text("externalId") != "" {
+        schema = schema.set("storageBrowser", Json { bucketName: resource.text("externalId") })
+    }
+    return schema
+}
+
+export func renderSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: statusFor(resource) }
+    }
+}
+
+export func dashboardStats(resource: Json) Json[] {
+    f := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    st := statusFor(resource)
+    variant := st == "healthy" ? "status-healthy" : (st == "error" ? "status-error" : (st == "degraded" ? "status-degraded" : "default"))
+
+    if rtId == "instance" {
+        var out: Json[] = [
+            Json { label: "Status", value: f.text("status"), variant },
+            Json { label: "Size", value: f.text("size") }
+        ]
+        ipv4 := resource.get("resolvedOutputs").text("ipv4")
+        if ipv4 != "" {
+            out.push(Json { label: "IPv4", value: ipv4 })
+        }
+        return out
+    }
+    if rtId == "kubernetes-cluster" {
+        return [
+            Json { label: "Version", value: f.text("version") },
+            Json { label: "Nodes", value: f.text("nodeCount") },
+            Json { label: "Status", value: f.text("status"), variant }
+        ]
+    }
+    if rtId == "database" {
+        return [
+            Json { label: "Status", value: f.text("status"), variant },
+            Json { label: "Engine", value: f.text("engine") + " " + f.text("version") },
+            Json { label: "Nodes", value: f.text("nodes") }
+        ]
+    }
+    if rtId == "volume" {
+        return [Json { label: "Size", value: f.text("sizeGb") + " GB" }]
+    }
+    return []
+}

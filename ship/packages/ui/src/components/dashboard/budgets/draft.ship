@@ -1,0 +1,311 @@
+import { readJson } from "std/json"
+import { len, trim, toUpper, toLower } from "std/str"
+import { finite, clamp, floor, round, parseNumber } from "std/math"
+import { map, filter } from "std/collections"
+import { budgetError } from "./input"
+
+// Keep stable native input IDs while editing a date, amount or threshold.
+export func row(id: string, a: string, b: string, c: string) string {
+    return Json { id, a, b, c }.encode()
+}
+
+export func update(rows: string[], id: string, field: string, value: string) string[] {
+    var result: string[] = []
+    for item in rows {
+        entry := readJson(item)
+        if entry.text("id") != id {
+            result.push(item)
+        } else if field != "remove" && field != "add" {
+            // Editing the amount replaces the other measure's old amount.
+            draft := field == "c" ? entry.dropKey("previous") : entry
+            result.push(draft.set(field,value).encode())
+        }
+    }
+    if field == "add" { result.push(value) }
+    return result
+}
+
+// A period's spend is not its usage quantity. Keep the original amount if the
+// user switches back without entering a replacement under the other measure.
+export func swapMeasure(rows: string[]) string[] {
+    return map(rows,(item: string) => {
+        entry := readJson(item)
+        return entry.set("c",entry.text("previous")).set("previous",entry.text("c")).encode()
+    })
+}
+
+export func thresholdPercent(value: string) string {
+    n := parseNumber(value)
+    return finite(n) ? "" + clamp(n,1,1000) : "1"
+}
+
+func recipients(rows: Json[]) Json {
+    var userIds: string[] = []
+    var addresses: string[] = []
+    for entry in rows {
+        if entry.text("kind") == "member" { userIds.push(entry.text("id")) }
+        else { addresses.push(entry.text("id")) }
+    }
+    return Json { userIds, addresses }
+}
+
+func complete(term: Json) bool {
+    return term.rows("values").length > 0 || term.text("op") == "is_set" || term.text("op") == "is_not_set"
+}
+
+func withinLimit(value: number, usage: bool) bool {
+    return finite(value) && (usage ? value <= 1e15 : value*100 <= 9007199254740991)
+}
+
+export func budgetSubmission(draft: Json) Json {
+    name := trim(draft.text("name"))
+    currency := toUpper(trim(draft.text("currency")))
+    usage := draft.flag("usage")
+    explicit := draft.text("mode") == "Explicit periods"
+    amount := parseNumber(draft.text(usage ? "quantity" : "amount"))
+    if !explicit && (!finite(amount) || amount <= 0) {
+        return Json { error: usage ? "Enter a usage amount greater than zero" : "Enter a budget amount greater than zero" }
+    }
+    if !explicit && !withinLimit(amount,usage) { return Json { error: "The amount is too large." } }
+    if name == "" || len(name) > 120 { return Json { error: "Enter a budget name of up to 120 characters." } }
+    if len(currency) != 3 { return Json { error: "Enter a three-letter currency code." } }
+    var thresholds: Json[] = []
+    for entry in draft.rows("thresholds") {
+        percent := parseNumber(entry.text("b"))
+        if !finite(percent) || floor(percent) != percent || percent < 1 || percent > 1000 {
+            return Json { error: "Thresholds must be whole percentages between 1 and 1000." }
+        }
+        thresholds.push(Json { type: entry.text("a"), percent })
+    }
+    if thresholds.length == 0 || thresholds.length > 10 { return Json { error: "Choose between 1 and 10 alert thresholds." } }
+    var body = Json { name, currency, amountCents: usage || explicit ? 0 : round(amount*100),
+        filters: filter(draft.rows("filters"),(term: Json) => complete(term)), thresholds }
+    if explicit {
+        var periods: Json[] = []
+        for entry in draft.rows("periods") {
+            limit := parseNumber(entry.text("c"))
+            var period = Json { start: entry.text("a"), end: entry.text("b") }
+            if finite(limit) {
+                if !withinLimit(limit,usage) { return Json { error: "The amount is too large." } }
+                period = period.set(usage ? "usageAmount" : "amountCents",usage ? limit : round(limit*100))
+            }
+            periods.push(period)
+        }
+        if periods.length == 0 || periods.length > 60 { return Json { error: "Choose between 1 and 60 periods." } }
+        body = body.set("period",Json { kind: "explicit", periods })
+    } else if draft.text("mode") == "Custom cadence" {
+        interval := parseNumber(draft.text("interval"))
+        if !finite(interval) || floor(interval) != interval || interval < 1 || interval > 365 { return Json { error: "Choose an interval from 1 to 365." } }
+        body = body.set("period",Json { kind: "recurring", interval, unit: draft.text("unit"), startDate: draft.text("start") })
+    }
+    // The API may carry a cost basis even while usage is selected.
+    if !usage || draft.flag("hadBasis") { body = body.set("costBasis",toLower(draft.text("basis"))) }
+    if usage {
+        unit := trim(draft.text("usageUnit"))
+        if len(unit) > 64 { return Json { error: "Use a usage unit of up to 64 characters." } }
+        body = body.set("measure","usage").set("usageUnit",unit)
+        if !explicit { body = body.set("usageAmount",amount) }
+    } else {
+        if draft.flag("adjusted") { body = body.set("useAdjustedSpend",true) }
+        if draft.text("scenario") != "" { body = body.set("scenarioModelId",draft.text("scenario")) }
+    }
+    if draft.text("filterId") != "" { body = body.set("savedFilterId",draft.text("filterId")) }
+    if draft.text("parentId") != "" { body = body.set("parentBudgetId",draft.text("parentId")) }
+    // An omitted list leaves stored recipients unchanged on PUT. Send both
+    // empty arrays when the editor has removed the last recipient.
+    if draft.flag("hadRecipients") || draft.rows("recipients").length > 0 {
+        body = body.set("emailRecipients",recipients(draft.rows("recipients")))
+    }
+    problem := budgetError(body.encode())
+    return problem == "" ? body : Json { error: problem }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { jsonValue } from "std/json"
+
+    func baseDraft() Json {
+        return Json {
+            name: "logs",
+            currency: "USD",
+            amount: "12.34",
+            basis: "Cash",
+            mode: "Calendar month",
+            thresholds: [
+                Json { a: "forecast", b: "80" },
+                Json { a: "actual", b: "100" },
+            ],
+            filters: [],
+        }
+    }
+
+    func submitDraft(overrides: Json) Json {
+        return budgetSubmission(baseDraft().merge(overrides))
+    }
+
+    func repeatText(ch: string, count: number) string {
+        var out = ""
+        var i = 0
+        for i < count {
+            out = out + ch
+            i = i + 1
+        }
+        return out
+    }
+
+    [test]
+    func saving_cleans_incomplete_rows_and_keeps_valueless_predicates_and_references() {
+        keptFilters := [
+            Json { dimension: "service", op: "in", values: ["a,b", "storage"] },
+            Json { dimension: "virtual_tag", tagKey: "team", op: "is_not_set", values: [] },
+        ]
+        allFilters := [
+            keptFilters[0],
+            keptFilters[1],
+            Json { dimension: "account", op: "in", values: [] },
+        ]
+        quotedName := "Logs \"QA\""
+        saved := submitDraft(Json {
+            name: quotedName,
+            filters: allFilters,
+            filterId: "saved-test",
+            parentId: "infra",
+            scenario: "growth",
+            adjusted: true,
+        })
+        assert(saved.equivalent(Json {
+            name: quotedName,
+            amountCents: 1234,
+            currency: "USD",
+            costBasis: "cash",
+            filters: keptFilters,
+            thresholds: [
+                Json { "type": "forecast", percent: 80 },
+                Json { "type": "actual", percent: 100 },
+            ],
+            savedFilterId: "saved-test",
+            parentBudgetId: "infra",
+            scenarioModelId: "growth",
+            useAdjustedSpend: true,
+        }))
+        assertEq(submitDraft(Json { amount: "001.236" }).num("amountCents"), 124)
+        assertEq(submitDraft(Json { amount: "1e3" }).num("amountCents"), 100000)
+    }
+
+    [test]
+    func removing_final_recipient_explicitly_clears_both_lists_on_replace() {
+        assert(!submitDraft(Json {}).get("emailRecipients").exists())
+        cleared := submitDraft(Json { hadRecipients: true, recipients: [] })
+        assert(cleared.get("emailRecipients").equivalent(Json { userIds: [], addresses: [] }))
+        populated := submitDraft(Json {
+            recipients: [
+                Json { kind: "member", id: "ada" },
+                Json { kind: "address", id: "external@example.test" },
+            ],
+        })
+        assert(populated.get("emailRecipients").equivalent(Json {
+            userIds: ["ada"],
+            addresses: ["external@example.test"],
+        }))
+    }
+
+    [test]
+    func usage_saves_only_selected_measure_and_cadence_without_stale_spend_options() {
+        usage := submitDraft(Json {
+            usage: true,
+            usageUnit: " GB ",
+            quantity: ".25",
+            adjusted: true,
+            scenario: "growth",
+            mode: "Custom cadence",
+            interval: "2",
+            unit: "week",
+            start: "2026-12-01",
+        })
+        assertEq(usage.num("amountCents"), 0)
+        assertEq(usage.text("measure"), "usage")
+        assertEq(usage.text("usageUnit"), "GB")
+        assertEq(usage.num("usageAmount"), 0.25)
+        assert(usage.get("period").equivalent(Json {
+            kind: "recurring",
+            unit: "week",
+            interval: 2,
+            startDate: "2026-12-01",
+        }))
+        for prop in ["scenarioModelId", "useAdjustedSpend", "costBasis"] {
+            assert(!usage.get(prop).exists())
+        }
+        assert(submitDraft(Json { usage: true, usageUnit: "GB", quantity: "1e16" }).text("error") != "")
+        assertContains(
+            submitDraft(Json { usage: true, usageUnit: "", quantity: "1" }).text("error"),
+            "usage unit",
+        )
+    }
+
+    [test]
+    func switching_measures_cannot_reinterpret_explicit_period_limits_and_dates_validate() {
+        original := [row("first", "2024-02-01", "2024-02-29", "15.75")]
+        switched := swapMeasure(original)
+        assertEq(readJson(switched[0]).text("c"), "")
+        assertEq(readJson(swapMeasure(switched)[0]).text("c"), "15.75")
+        changed := update(switched, "first", "c", "20.25")
+        assertEq(readJson(swapMeasure(changed)[0]).text("c"), "")
+
+        mode := "Explicit periods"
+        spend := submitDraft(Json { mode, periods: [readJson(original[0])] })
+        assertEq(spend.num("amountCents"), 0)
+        assert(spend.get("period").get("periods").equivalent(
+            jsonValue([Json { start: "2024-02-01", end: "2024-02-29", amountCents: 1575 }]),
+        ))
+
+        usage := submitDraft(Json {
+            mode,
+            usage: true,
+            usageUnit: "GB",
+            periods: [readJson(changed[0])],
+        })
+        assert(usage.get("period").get("periods").equivalent(
+            jsonValue([Json { start: "2024-02-01", end: "2024-02-29", usageAmount: 20.25 }]),
+        ))
+        assert(!usage.get("usageAmount").exists())
+
+        overlap := submitDraft(Json {
+            mode,
+            periods: [readJson(original[0]), Json { a: "2024-02-29", b: "2024-03-29", c: "2" }],
+        })
+        assertContains(overlap.text("error"), "overlap")
+
+        badDate := submitDraft(Json {
+            mode,
+            periods: [Json { a: "2024-02-30", b: "2024-03-29", c: "2" }],
+        })
+        assertContains(badDate.text("error"), "valid start")
+    }
+
+    [test]
+    func invalid_drafts_do_not_produce_save_requests_and_threshold_clamps_to_range() {
+        assertEq(
+            map(["", "0", "5.2", "1000", "1100"], (v: string) => thresholdPercent(v)),
+            ["1", "1", "5.2", "1000", "1000"],
+        )
+        invalidCases := [
+            Json { name: "" },
+            Json { name: repeatText("a", 121) },
+            Json { amount: "0" },
+            Json { amount: "-2" },
+            Json { amount: "NaN" },
+            Json { amount: "1e999" },
+            Json { currency: "GB" },
+            Json { thresholds: [] },
+            Json { thresholds: [Json { a: "actual", b: "5.2" }] },
+            Json { mode: "Custom cadence", interval: "366" },
+            Json { mode: "Explicit periods", periods: [] },
+        ]
+        for fields in invalidCases {
+            submitted := submitDraft(fields)
+            assert(submitted.text("error") != "")
+            assert(!submitted.get("amountCents").exists())
+        }
+    }
+}

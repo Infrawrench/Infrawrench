@@ -1,0 +1,397 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { len, replace, substring, toUpper, trim } from "std/str"
+import { finite, floor } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, sorted } from "std/collections"
+import { doGet, idSegment, tailExternalId } from "./api"
+
+export func filesystemUsedLabel() string {
+    return "Filesystem Used"
+}
+
+func parseNum(val: Json) Json {
+    if val.kind() == "number" {
+        return finite(val.asNum()) ? val : jsonValue(null)
+    }
+    if val.kind() == "string" {
+        t := trim(val.asText())
+        if t == "" { return jsonValue(null) }
+        parsed := readJson(t)
+        if parsed.kind() == "number" && finite(parsed.asNum()) {
+            return parsed
+        }
+    }
+    return jsonValue(null)
+}
+
+func usageLabel(usageType: string) string {
+    words := trim(replace(usageType, "_", " "))
+    label := len(words) > 0 ? toUpper(substring(words, 0, 1)) + substring(words, 1, len(words)) : ""
+    return testPattern("tokens?$", "i", label) ? label : label + " tokens"
+}
+
+func measuredSeries(windowObj: Json, prefix: string) Json[] {
+    if windowObj.kind() != "object" { return [] }
+    totals := dict<number>()
+    var order: string[] = []
+    for m in windowObj.rows("measurements") {
+        uType := m.text("usage_type")
+        cntVal := parseNum(m.get("tokens"))
+        if uType == "" || !cntVal.present() { continue }
+        if !totals.has(uType) { order.push(uType) }
+        totals.put(uType, totals.getOr(uType, 0) + cntVal.asNum())
+    }
+    stopStr := windowObj.text("stop")
+    stopMs := stopStr != "" ? isoMillis(stopStr) : 0
+    timestamp := stopStr != "" && finite(stopMs) ? stopMs : now()
+    var out: Json[] = []
+    for uType in order {
+        out.push(Json {
+            label: prefix + usageLabel(uType),
+            unit: "tokens",
+            points: [Json { timestamp, value: totals.getOr(uType, 0) }]
+        })
+    }
+    return out
+}
+
+func rootFilesystem(resp: Json) Json {
+    if resp.kind() != "object" { return jsonValue(null) }
+    data := resp.get("data")
+    if data.kind() != "object" { return jsonValue(null) }
+    results := data.rows("result")
+    if results.length == 0 { return jsonValue(null) }
+    var root = results[0]
+    for r in results {
+        metric := r.get("metric")
+        if metric.kind() == "object" && metric.text("mountpoint") == "/" {
+            root = r
+            break
+        }
+    }
+    values := root.rows("values")
+    if values.length == 0 { return jsonValue(null) }
+    var pts = Json {}
+    var count = 0
+    for pair in values {
+        if pair.kind() != "array" { continue }
+        tsNum := parseNum(pair.at(0))
+        valNum := parseNum(pair.at(1))
+        if tsNum.present() && valNum.present() {
+            pts = pts.set("" + (tsNum.asNum() * 1000), valNum)
+            count = count + 1
+        }
+    }
+    return count > 0 ? pts : jsonValue(null)
+}
+
+func sortedPointsFromObj(obj: Json) Json[] {
+    var pairs: Json[] = []
+    for k in obj.keys() {
+        tsVal := readJson(k)
+        if tsVal.kind() == "number" {
+            pairs.push(Json { timestamp: tsVal.asNum(), value: obj.num(k) })
+        }
+    }
+    return sorted(pairs, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+}
+
+func fetchFilesystemSeries(cfg: Json, http: HttpHostServices, hostId: string, start: string, end: string) Json[] {
+    sizeRes := doGet(cfg, http, "/monitoring/metrics/droplet/filesystem_size", Json { host_id: hostId, start, end })
+    freeRes := doGet(cfg, http, "/monitoring/metrics/droplet/filesystem_free", Json { host_id: hostId, start, end })
+    sizePts := sizeRes.flag("ok") ? rootFilesystem(sizeRes.get("body")) : jsonValue(null)
+    freePts := freeRes.flag("ok") ? rootFilesystem(freeRes.get("body")) : jsonValue(null)
+    var out: Json[] = []
+    if sizePts.present() {
+        out.push(Json { label: "Filesystem Size", unit: "bytes", points: sortedPointsFromObj(sizePts) })
+    }
+    if freePts.present() {
+        out.push(Json { label: "Filesystem Free", unit: "bytes", points: sortedPointsFromObj(freePts) })
+    }
+    if sizePts.present() && freePts.present() {
+        var usedObj = Json {}
+        var usedCount = 0
+        for k in sizePts.keys() {
+            total := sizePts.num(k)
+            leftVal := freePts.get(k)
+            if !leftVal.present() || total <= 0 { continue }
+            usedObj = usedObj.set(k, jsonValue(((total - leftVal.asNum()) / total) * 100))
+            usedCount = usedCount + 1
+        }
+        if usedCount > 0 {
+            out.push(Json { label: filesystemUsedLabel(), unit: "%", points: sortedPointsFromObj(usedObj) })
+        }
+    }
+    return out
+}
+
+func fetchPromMetric(cfg: Json, http: HttpHostServices, path: string, query: Json, label: string, unit: string) Json {
+    res := doGet(cfg, http, path, query)
+    if !res.flag("ok") { return jsonValue(null) }
+    data := res.get("body").get("data")
+    if data.kind() != "object" { return jsonValue(null) }
+    results := data.rows("result")
+    if results.length == 0 { return jsonValue(null) }
+    values := results[0].rows("values")
+    if values.length == 0 { return jsonValue(null) }
+    var points: Json[] = []
+    for pair in values {
+        if pair.kind() != "array" { continue }
+        tsVal := parseNum(pair.at(0))
+        vVal := parseNum(pair.at(1))
+        if tsVal.present() && vVal.present() {
+            points.push(Json { timestamp: tsVal.asNum() * 1000, value: vVal.asNum() })
+        }
+    }
+    if points.length == 0 { return jsonValue(null) }
+    return Json { label, unit, points }
+}
+
+func dbEngineSlug(engine: string) string {
+    if engine == "pg" { return "postgresql" }
+    if engine == "mysql" { return "mysql" }
+    if engine == "redis" { return "redis" }
+    if engine == "valkey" { return "valkey" }
+    if engine == "mongodb" { return "mongodb" }
+    if engine == "kafka" { return "kafka" }
+    if engine == "opensearch" { return "opensearch" }
+    return ""
+}
+
+export func fetchDoMetricSeries(
+    cfg: Json,
+    http: HttpHostServices,
+    resourceTypeId: string,
+    resourceId: string,
+    resource: Json,
+    timeRange: Json
+) Json[] {
+    nowMs := now()
+    startMs := timeRange.kind() == "object" && timeRange.num("startMs") > 0 ? timeRange.num("startMs") : nowMs - 3600000
+    endMs := timeRange.kind() == "object" && timeRange.num("endMs") > 0 ? timeRange.num("endMs") : nowMs
+    start := "" + floor(startMs / 1000)
+    end := "" + floor(endMs / 1000)
+
+    if resourceTypeId == "droplet" {
+        dropletId := resource.text("externalId") != "" ? resource.text("externalId") : tailExternalId(resourceId)
+        if dropletId == "" { return [] }
+        plain := [
+            Json { name: "cpu", label: "CPU Utilization", unit: "%" },
+            Json { name: "load_1", label: "Load (1m)", unit: "" },
+            Json { name: "load_5", label: "Load (5m)", unit: "" },
+            Json { name: "load_15", label: "Load (15m)", unit: "" },
+            Json { name: "memory_total", label: "Memory Total", unit: "bytes" },
+            Json { name: "memory_available", label: "Memory Available", unit: "bytes" },
+            Json { name: "memory_free", label: "Memory Free", unit: "bytes" },
+            Json { name: "memory_cached", label: "Memory Cached", unit: "bytes" },
+            Json { name: "disk_read", label: "Disk Read", unit: "bytes/s" },
+            Json { name: "disk_write", label: "Disk Write", unit: "bytes/s" }
+        ]
+        bandwidth := [
+            Json { label: "Public In", iface: "public", direction: "inbound" },
+            Json { label: "Public Out", iface: "public", direction: "outbound" },
+            Json { label: "Private In", iface: "private", direction: "inbound" },
+            Json { label: "Private Out", iface: "private", direction: "outbound" }
+        ]
+        var out: Json[] = []
+        for m in plain {
+            s := fetchPromMetric(
+                cfg,
+                http,
+                "/monitoring/metrics/droplet/" + m.text("name"),
+                Json { host_id: dropletId, start, end },
+                m.text("label"),
+                m.text("unit")
+            )
+            if s.present() { out.push(s) }
+        }
+        for b in bandwidth {
+            s := fetchPromMetric(
+                cfg,
+                http,
+                "/monitoring/metrics/droplet/bandwidth",
+                Json { host_id: dropletId, start, end, "interface": b.text("iface"), direction: b.text("direction") },
+                b.text("label"),
+                "bytes/s"
+            )
+            if s.present() { out.push(s) }
+        }
+        for fs in fetchFilesystemSeries(cfg, http, dropletId, start, end) {
+            out.push(fs)
+        }
+        return out
+    }
+
+    if resourceTypeId == "doks-cluster" {
+        clusterId := tailExternalId(resourceId)
+        seg := idSegment(clusterId)
+        if !seg.flag("ok") { return [] }
+        cRes := doGet(cfg, http, "/kubernetes/clusters/" + seg.text("value"), Json {})
+        if !cRes.flag("ok") { return [] }
+        cluster := cRes.get("body").get("kubernetes_cluster")
+        var dropletIds: string[] = []
+        for pool in cluster.rows("node_pools") {
+            for node in pool.rows("nodes") {
+                did := node.text("droplet_id")
+                if did != "" { dropletIds.push(did) }
+            }
+        }
+        if dropletIds.length == 0 { return [] }
+
+        metricDefs := [
+            Json { label: "CPU Utilization (avg)", unit: "%", combine: "avg", path: "/monitoring/metrics/droplet/cpu", extra: Json {} },
+            Json { label: "Free Memory (sum)", unit: "bytes", combine: "sum", path: "/monitoring/metrics/droplet/memory_free", extra: Json {} },
+            Json { label: "Network In (sum)", unit: "bytes/s", combine: "sum", path: "/monitoring/metrics/droplet/bandwidth", extra: Json { "interface": "public", direction: "inbound" } }
+        ]
+        var out: Json[] = []
+        for def in metricDefs {
+            bucketsSum := dict<number>()
+            bucketsCnt := dict<number>()
+            var tsKeys: string[] = []
+            for did in dropletIds {
+                var q = Json { host_id: did, start, end }
+                extra := def.get("extra")
+                if extra.kind() == "object" { q = q.merge(extra) }
+                s := fetchPromMetric(cfg, http, def.text("path"), q, def.text("label"), def.text("unit"))
+                if !s.present() { continue }
+                for p in s.rows("points") {
+                    tk := "" + p.num("timestamp")
+                    if !bucketsCnt.has(tk) { tsKeys.push(tk) }
+                    bucketsSum.put(tk, bucketsSum.getOr(tk, 0) + p.num("value"))
+                    bucketsCnt.put(tk, bucketsCnt.getOr(tk, 0) + 1)
+                }
+            }
+            if tsKeys.length == 0 { continue }
+            var merged: Json[] = []
+            for tk in tsKeys {
+                tsNum := readJson(tk).asNum()
+                sumVal := bucketsSum.getOr(tk, 0)
+                cntVal := bucketsCnt.getOr(tk, 1)
+                val := def.text("combine") == "avg" ? sumVal / cntVal : sumVal
+                merged.push(Json { timestamp: tsNum, value: val })
+            }
+            ordered := sorted(merged, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+            out.push(Json { label: def.text("label"), unit: def.text("unit"), points: ordered })
+        }
+        return out
+    }
+
+    if resourceTypeId == "managed-database" {
+        dbId := resource.text("externalId") != "" ? resource.text("externalId") : tailExternalId(resourceId)
+        if dbId == "" { return [] }
+        engineSlug := dbEngineSlug(resource.get("fields").text("engine"))
+        if engineSlug == "" { return [] }
+        engSeg := idSegment(engineSlug)
+        if !engSeg.flag("ok") { return [] }
+        eng := engSeg.text("value")
+        metricQ := Json { db_id: dbId, aggregate: "avg", start, end }
+        spanQ := Json { db_id: dbId, start, end }
+
+        var out: Json[] = []
+        baseDefs := [
+            Json { path: "/monitoring/metrics/database/" + eng + "/cpu_usage", query: metricQ, label: "CPU Utilization", unit: "%" },
+            Json { path: "/monitoring/metrics/database/" + eng + "/memory_usage", query: metricQ, label: "Memory Used", unit: "%" },
+            Json { path: "/monitoring/metrics/database/" + eng + "/disk_usage", query: metricQ, label: "Disk Used", unit: "%" },
+            Json { path: "/monitoring/metrics/database/" + eng + "/load", query: metricQ.set("metric", jsonValue("load1")), label: "Load (1m)", unit: "" },
+            Json { path: "/monitoring/metrics/database/" + eng + "/load", query: metricQ.set("metric", jsonValue("load5")), label: "Load (5m)", unit: "" },
+            Json { path: "/monitoring/metrics/database/" + eng + "/load", query: metricQ.set("metric", jsonValue("load15")), label: "Load (15m)", unit: "" }
+        ]
+        for def in baseDefs {
+            s := fetchPromMetric(cfg, http, def.text("path"), def.get("query"), def.text("label"), def.text("unit"))
+            if s.present() { out.push(s) }
+        }
+        if engineSlug == "mysql" {
+            mysqlDefs := [
+                Json { path: "/monitoring/metrics/database/mysql/index_vs_sequential_reads", query: spanQ, label: "Reads Using an Index", unit: "%" },
+                Json { path: "/monitoring/metrics/database/mysql/op_rates", query: spanQ.set("metric", jsonValue("select")), label: "Selects/s", unit: "ops/s" },
+                Json { path: "/monitoring/metrics/database/mysql/op_rates", query: spanQ.set("metric", jsonValue("insert")), label: "Inserts/s", unit: "ops/s" },
+                Json { path: "/monitoring/metrics/database/mysql/op_rates", query: spanQ.set("metric", jsonValue("update")), label: "Updates/s", unit: "ops/s" },
+                Json { path: "/monitoring/metrics/database/mysql/op_rates", query: spanQ.set("metric", jsonValue("delete")), label: "Deletes/s", unit: "ops/s" },
+                Json { path: "/monitoring/metrics/database/mysql/threads_connected", query: spanQ, label: "Threads Connected", unit: "" },
+                Json { path: "/monitoring/metrics/database/mysql/threads_active", query: spanQ, label: "Threads Active", unit: "" },
+                Json { path: "/monitoring/metrics/database/mysql/threads_created_rate", query: spanQ, label: "Threads Created", unit: "threads/s" }
+            ]
+            for def in mysqlDefs {
+                s := fetchPromMetric(cfg, http, def.text("path"), def.get("query"), def.text("label"), def.text("unit"))
+                if s.present() { out.push(s) }
+            }
+        }
+        return out
+    }
+
+    if resourceTypeId == "gen-ai-agent" {
+        agentUuid := tailExternalId(resourceId)
+        seg := idSegment(agentUuid)
+        if !seg.flag("ok") { return [] }
+        res := doGet(cfg, http, "/gen-ai/agents/" + seg.text("value") + "/usage", Json {
+            start: isoFromMillis(startMs),
+            stop: isoFromMillis(endMs)
+        })
+        if !res.flag("ok") { return [] }
+        body := res.get("body")
+        usage := body.get("usage").kind() == "object" ? body.get("usage") : Json {}
+        var out: Json[] = []
+        for ms in measuredSeries(body.get("usage"), "") { out.push(ms) }
+        for ms in measuredSeries(body.get("log_insights_usage"), "Log insights: ") { out.push(ms) }
+        buckets := usage.rows("usage")
+
+        if buckets.length == 0 {
+            totalDefs := [
+                Json { label: "Total input tokens", unit: "tokens", key: "total_input_tokens" },
+                Json { label: "Total output tokens", unit: "tokens", key: "total_output_tokens" },
+                Json { label: "Total tokens", unit: "tokens", key: "total_tokens" }
+            ]
+            for td in totalDefs {
+                v := parseNum(usage.get(td.text("key")))
+                if v.present() {
+                    out.push(Json {
+                        label: td.text("label"),
+                        unit: td.text("unit"),
+                        points: [Json { timestamp: nowMs, value: v.asNum() }]
+                    })
+                }
+            }
+        } else {
+            bucketDefs := [
+                Json { label: "Input tokens", unit: "tokens", key: "input_tokens" },
+                Json { label: "Output tokens", unit: "tokens", key: "output_tokens" },
+                Json { label: "Total tokens", unit: "tokens", key: "tokens" }
+            ]
+            for bd in bucketDefs {
+                var pts: Json[] = []
+                for b in buckets {
+                    tStr := b.text("start") != "" ? b.text("start") : b.text("end")
+                    tMs := tStr != "" ? isoMillis(tStr) : 0
+                    v := parseNum(b.get(bd.text("key")))
+                    if tStr != "" && finite(tMs) && v.present() {
+                        pts.push(Json { timestamp: tMs, value: v.asNum() })
+                    }
+                }
+                if pts.length > 0 {
+                    out.push(Json { label: bd.text("label"), unit: bd.text("unit"), points: pts })
+                }
+            }
+        }
+
+        flatDefs := [
+            Json { label: "Throughput", unit: "tokens/s", key: "throughput_tokens_per_second" },
+            Json { label: "Latency (avg)", unit: "s", key: "latency_seconds" },
+            Json { label: "Time to first token (avg)", unit: "s", key: "time_to_first_token_seconds" }
+        ]
+        for fd in flatDefs {
+            v := parseNum(usage.get(fd.text("key")))
+            if v.present() {
+                out.push(Json {
+                    label: fd.text("label"),
+                    unit: fd.text("unit"),
+                    points: [Json { timestamp: nowMs, value: v.asNum() }]
+                })
+            }
+        }
+        return out
+    }
+
+    return []
+}

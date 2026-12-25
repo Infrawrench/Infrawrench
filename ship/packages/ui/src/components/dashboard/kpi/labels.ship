@@ -1,0 +1,33 @@
+import { toLower } from "std/str"
+import { map } from "std/collections"
+
+export func sourceLabels() Json {
+    return Json { cost_report: "Saved report", budget: "Budget", commitments: "Commitments", realized_savings: "Realized savings" }
+}
+
+export func actionLabels() Json {
+    return Json { rightsizing: "Right-sizing", orphan_deletion: "Orphan cleanup", sleep_schedule: "Sleep schedule",
+        commitment: "Commitments", saas_seat: "SaaS seats", manual: "Logged manually" }
+}
+
+export func measures(kind: string) Json {
+    if kind == "budget" { return Json { actual: "Spent this period", forecast: "Projected at period end", remaining: "Remaining", percent_used: "Percent used" } }
+    if kind == "commitments" { return Json { coverage: "Coverage", utilization: "Utilization", savings: "Savings" } }
+    return Json { cost: "Spend", usage: "Usage", count: "Distinct count", unit_cost: "Unit cost", business_metric: "Business metric" }
+}
+
+export func options(labels: Json) Json[] {
+    return map(labels.keys(),(value: string) => Json { value, label: labels.text(value) })
+}
+
+export func summary(source: Json) string {
+    kind := source.text("kind")
+    label := measures(kind).text(source.text("measure"))
+    if kind == "cost_report" { return label + (source.text("aggregation") == "daily_average" ? ", daily average" : "") }
+    if kind == "commitments" { return "Commitment " + toLower(label) }
+    if kind == "realized_savings" {
+        event := source.text("eventKind")
+        return "Realized savings" + (event == "" ? "" : ": " + actionLabels().text(event))
+    }
+    return label
+}

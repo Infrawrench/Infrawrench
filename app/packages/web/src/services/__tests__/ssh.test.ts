@@ -30,6 +30,7 @@ class FakeSshClient extends EventEmitter {
 
 class FakeExecStream extends EventEmitter {
   stderr = new EventEmitter();
+  end = vi.fn();
 }
 
 // The source default-imports ssh2 (CJS interop), so mirror the module there.
@@ -202,4 +203,17 @@ describe("dialAddress", () => {
     await expect(sshExec("org-1", NAMED, "uptime")).rejects.toThrow("blocked address range");
     expect(sshClients.at(-1)!.connectConfig).toBeNull();
   });
+});
+
+it("writes confidential input on stdin and suppresses echoed command output", async () => {
+  const job = sshExec("org-1", CONFIG, "cat", undefined, "test value");
+  const client = sshClients.at(-1)!;
+  client.emit("ready");
+  const stream = new FakeExecStream();
+  client.execCb!(undefined, stream);
+  expect(stream.end).toHaveBeenCalledWith("test value");
+  stream.stderr.emit("data", Buffer.from("test value"));
+  stream.emit("close", 1);
+  await expect(job).rejects.not.toThrow("test value");
+  expect(client.ended).toBe(true);
 });

@@ -1,0 +1,94 @@
+import { split, len, join } from "std/str"
+import { min, max, floor, abs } from "std/math"
+import { concat, range, includes } from "std/collections"
+import { problem, describe } from "./tokens"
+
+export func aliases() string[] {
+    return ["k8s_node_label","k8s_pvc_label","k8s_pod_label"]
+}
+
+export func keyed(name: string) bool {
+    return name == "tag" || name == "virtual_tag"
+}
+
+export func dimensions() string[] {
+    return ["provider","account","service","region","resource","tag","charge_type","commitment","virtual_tag"]
+}
+
+export func dimensionLabel(d: string) string {
+    if d == "provider" { return "Provider" }
+    if d == "account" { return "Account" }
+    if d == "service" { return "Service" }
+    if d == "region" { return "Region" }
+    if d == "resource" { return "Resource" }
+    if d == "tag" { return "Tag" }
+    if d == "charge_type" { return "Charge type" }
+    if d == "commitment" { return "Commitment" }
+    return "Virtual tag"
+}
+
+func queryDimensions() string[] {
+    return concat(dimensions(),aliases())
+}
+
+func distance(name: string, choice: string) number {
+    a := split(name,"")
+    b := split(choice,"")
+    var previous = range(0,b.length + 1)
+    for i, letter := range a {
+        var row: number[] = []
+        row.push(i + 1)
+        for j, other := range b {
+            cost := letter == other ? 0 : 1
+            row.push(min(previous[j + 1] + 1,row[j] + 1,previous[j] + cost))
+        }
+        previous = row
+    }
+    return previous[b.length]
+}
+
+func suggestion(name: string) string {
+    var best = max(2,floor(len(name)/2)) + 1
+    var hint = ""
+    for option in queryDimensions() {
+        if abs(len(name) - len(option)) >= best { continue }
+        score := distance(name,option)
+        if score < best {
+            best = score
+            hint = " Did you mean \"" + option + "\"?"
+        }
+    }
+    return hint
+}
+
+export func dimension(tokens: Json, start: number) Json {
+    term := tokens.at(start)
+    if term.text("kind") != "ident" { return problem("Expected a dimension name, found " + describe(term) + ".",term) }
+    name := term.text("word")
+    alias := includes(aliases(),name)
+    if !keyed(name) && !alias {
+        if !includes(queryDimensions(),name) {
+            return problem("Unknown dimension \"" + term.text("text") + "\"." + suggestion(name) + " Valid dimensions are " + join(queryDimensions(),", ") + ".",term)
+        }
+        return Json { dimension: name, next: start + 1 }
+    }
+    label := alias ? "label" : name == "tag" ? "tag" : "virtual tag"
+    example := name == "tag" ? "tag['owner'] = 'platform'" : name + "['team'] = 'payments'"
+    bracket := tokens.at(start + 1)
+    if bracket.text("text") != "[" {
+        message := alias ? name + " needs a label key: write " : "The " + label + " dimension needs a key: write "
+        return problem(message + example + ".",bracket.text("kind") == "eof" ? term : bracket)
+    }
+    key := tokens.at(start + 2)
+    if key.text("kind") != "string" {
+        return problem("Expected a quoted " + label + " key, found " + describe(key) + ". Write " + example + ".",key)
+    }
+    if key.text("value") == "" { return problem("A " + label + " key cannot be empty.",key) }
+    close := tokens.at(start + 3)
+    if close.text("text") != "]" { return problem("Expected \"]\" after the " + label + " key, found " + describe(close) + ".",close) }
+    return Json {
+        dimension: alias ? "tag" : name,
+        tagKey: (alias ? name + ":" : "") + key.text("value"),
+        next: start + 4
+    }
+}

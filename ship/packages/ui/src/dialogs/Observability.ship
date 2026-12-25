@@ -1,0 +1,97 @@
+import { pushPath } from "std/router"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { DeclareIncidentModal } from "../components/incidents/Declare"
+import { incidentRoute } from "../components/incidents/model"
+import { MetricRuleEditor } from "../components/metricAlerts/Editor"
+import { MonitorEditor } from "../components/monitors/Editor"
+import { SloEditor } from "../components/slos/Editor"
+import { sloRoute } from "../components/slos/model"
+import { StatusPageEditor } from "../components/statusPages/Editor"
+import { Workspace } from "../state/Workspace"
+
+export func ObservabilityDialogHost(app: Workspace, kind: string, dialogId: string) {
+    if (kind == "heartbeat" || kind == "probe") && app.session.orgId != "" {
+        return (
+            <MonitorEditor probes={app.dialog.kind == "probe"} org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload} write={hasOrgPermission(app.session.grants,"resources:write")}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(refresh: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.panelRevision = app.tools.panelRevision + 1 }
+                }} />
+        )
+    }
+    if kind == "declare-incident" && app.session.orgId != "" {
+        return (
+            <DeclareIncidentModal org={app.session.orgId} token={app.session.token} instance={dialogId} seed={app.dialog.payload}
+                write={hasOrgPermission(app.session.grants,"incidents:write")} changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(incident: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if incident != "" {
+                        app.tools.panelRevision = app.tools.panelRevision + 1
+                        dest := incidentRoute(incident)
+                        app.nav.route = pushPath(dest)
+                        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Incidents")
+                    }
+                }} />
+        )
+    }
+    if kind == "status-pages" && app.session.orgId != "" {
+        return (
+            <StatusPageEditor org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                write={hasOrgPermission(app.session.grants,"resources:write")} changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(refresh: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.panelRevision = app.tools.panelRevision + 1 }
+                }} />
+        )
+    }
+    if kind == "metric-alerts" && app.session.orgId != "" {
+        return (
+            <MetricRuleEditor org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                write={hasOrgPermission(app.session.grants,"metric-alerts:write")} changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(refresh: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.panelRevision = app.tools.panelRevision + 1 }
+                }} />
+        )
+    }
+    if kind == "slos" && app.session.orgId != "" {
+        return (
+            <SloEditor org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                write={hasOrgPermission(app.session.grants,"resources:write")} freeze={hasOrgPermission(app.session.grants,"freezes:write")} changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(refresh: bool, id: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh {
+                        app.tools.panelRevision = app.tools.panelRevision + 1
+                        dest := sloRoute(id)
+                        if dest != app.nav.route {
+                            app.nav.route = pushPath(dest)
+                            app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"SLOs")
+                        }
+                    }
+                }} />
+        )
+    }
+    return <div class="hidden" />
+}

@@ -1,0 +1,279 @@
+import { jsonValue } from "std/json"
+import { trim, split, toLower, contains, len, substring, indexOf } from "std/str"
+import {
+    fieldBool,
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+func csvTfList(raw: string) Json {
+    var items: Json[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" {
+            items.push(tfStr(t))
+        }
+    }
+    return tfList(items)
+}
+
+func slug(raw: string) string {
+    lower := toLower(raw)
+    var out = ""
+    var pendingSep = false
+    n := len(lower)
+    var i = 0
+    for i < n {
+        ch := substring(lower, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyz0123456789", ch) {
+            if pendingSep && out != "" {
+                out = out + "_"
+            }
+            out = out + ch
+            pendingSep = false
+        } else {
+            pendingSep = true
+        }
+        i = i + 1
+    }
+    return out == "" ? "auth0" : out
+}
+
+export func mapAuth0TerraformResource(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    importId := resource.text("externalId")
+
+    if typeId == "tenant" {
+        var attributes = Json {}
+        pairs := [
+            ["friendlyName", "friendly_name"],
+            ["supportEmail", "support_email"],
+            ["supportUrl", "support_url"],
+            ["pictureUrl", "picture_url"],
+            ["defaultAudience", "default_audience"],
+            ["defaultDirectory", "default_directory"]
+        ]
+        for pair in pairs {
+            v := fieldString(fields, pair[0])
+            if v != "" {
+                attributes = attributes.set(pair[1], tfStr(v))
+            }
+        }
+        session := fieldNumber(fields, "sessionLifetime")
+        if session.kind() == "number" {
+            attributes = attributes.set("session_lifetime", tfNum(session.asNum()))
+        }
+        idle := fieldNumber(fields, "idleSessionLifetime")
+        if idle.kind() == "number" {
+            attributes = attributes.set("idle_session_lifetime", tfNum(idle.asNum()))
+        }
+        locales := fieldString(fields, "enabledLocales")
+        if locales != "" {
+            attributes = attributes.set("enabled_locales", csvTfList(locales))
+        }
+        return Json {
+            resource: Json {
+                "type": "auth0_tenant",
+                name: "tenant",
+                attributes,
+                comments: [
+                    "auth0_tenant is a singleton: import it with any UUID, e.g. `terraform import auth0_tenant.tenant 82f4f21b-017a-319d-92e7-2291c1ca36c4`."
+                ]
+            }
+        }
+    }
+
+    if typeId == "application" {
+        name := fieldString(fields, "name")
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        appType := fieldString(fields, "appType")
+        if appType != "" { attributes = attributes.set("app_type", tfStr(appType)) }
+        description := fieldString(fields, "description")
+        if description != "" { attributes = attributes.set("description", tfStr(description)) }
+        listPairs := [
+            ["callbacks", "callbacks"],
+            ["allowedLogoutUrls", "allowed_logout_urls"],
+            ["webOrigins", "web_origins"],
+            ["allowedOrigins", "allowed_origins"]
+        ]
+        for pair in listPairs {
+            v := fieldString(fields, pair[0])
+            if v != "" {
+                attributes = attributes.set(pair[1], csvTfList(v))
+            }
+        }
+        return Json {
+            resource: Json {
+                "type": "auth0_client",
+                name: slug(name),
+                attributes,
+                importId
+            }
+        }
+    }
+
+    if typeId == "api" {
+        if fieldBool(fields, "isSystem") { return jsonValue(null) }
+        identifier := fieldString(fields, "identifier")
+        if identifier == "" { return jsonValue(null) }
+        var attributes = Json { identifier: tfStr(identifier) }
+        name := fieldString(fields, "name")
+        if name != "" { attributes = attributes.set("name", tfStr(name)) }
+        alg := fieldString(fields, "signingAlg")
+        if alg != "" { attributes = attributes.set("signing_alg", tfStr(alg)) }
+        lifetime := fieldNumber(fields, "tokenLifetime")
+        if lifetime.kind() == "number" {
+            attributes = attributes.set("token_lifetime", tfNum(lifetime.asNum()))
+        }
+        attributes = attributes.set("allow_offline_access", tfBool(fieldBool(fields, "allowOfflineAccess")))
+        attributes = attributes.set(
+            "skip_consent_for_verifiable_first_party_clients",
+            tfBool(fieldBool(fields, "skipConsent"))
+        )
+        attributes = attributes.set("enforce_policies", tfBool(fieldBool(fields, "enforcePolicies")))
+        return Json {
+            resource: Json {
+                "type": "auth0_resource_server",
+                name: slug(name != "" ? name : identifier),
+                attributes,
+                importId
+            }
+        }
+    }
+
+    if typeId == "role" {
+        name := fieldString(fields, "name")
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        description := fieldString(fields, "description")
+        if description != "" { attributes = attributes.set("description", tfStr(description)) }
+        return Json {
+            resource: Json {
+                "type": "auth0_role",
+                name: slug(name),
+                attributes,
+                importId
+            }
+        }
+    }
+
+    if typeId == "organization" {
+        name := fieldString(fields, "name")
+        if name == "" { return jsonValue(null) }
+        var attributes = Json { name: tfStr(name) }
+        display := fieldString(fields, "displayName")
+        if display != "" { attributes = attributes.set("display_name", tfStr(display)) }
+        return Json {
+            resource: Json {
+                "type": "auth0_organization",
+                name: slug(name),
+                attributes,
+                importId
+            }
+        }
+    }
+
+    if typeId == "action" {
+        name := fieldString(fields, "name")
+        trigger := fieldString(fields, "trigger")
+        if name == "" || trigger == "" { return jsonValue(null) }
+        atIdx := indexOf(trigger, "@")
+        trigId := atIdx < 0 ? trigger : substring(trigger, 0, atIdx)
+        trigVer := atIdx < 0 ? "" : substring(trigger, atIdx + 1, len(trigger))
+        variable := "auth0_action_" + slug(name) + "_code"
+        var attributes = Json {
+            name: tfStr(name),
+            code: tfRef("var." + variable),
+            supported_triggers: tfBlock(Json {
+                id: tfStr(trigId),
+                version: tfStr(trigVer)
+            })
+        }
+        runtime := fieldString(fields, "runtime")
+        if runtime != "" { attributes = attributes.set("runtime", tfStr(runtime)) }
+        return Json {
+            resource: Json {
+                "type": "auth0_action",
+                name: slug(name),
+                attributes,
+                importId,
+                comments: [
+                    "Set var." + variable + " to the action's source (copy it from the action's detail page)."
+                ]
+            },
+            variables: [
+                Json {
+                    name: variable,
+                    description: "Source code of Auth0 action " + name
+                }
+            ]
+        }
+    }
+
+    if typeId == "custom-domain" {
+        domain := fieldString(fields, "domain")
+        if domain == "" { return jsonValue(null) }
+        certType := fieldString(fields, "type")
+        return Json {
+            resource: Json {
+                "type": "auth0_custom_domain",
+                name: slug(domain),
+                attributes: Json {
+                    domain: tfStr(domain),
+                    "type": tfStr(certType != "" ? certType : "auth0_managed_certs")
+                },
+                importId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func auth0TerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "auth0",
+            source: "auth0/auth0",
+            version: "~> 1.0"
+        },
+        providerConfig: Json {
+            domain: tfRef("var.auth0_domain"),
+            client_id: tfRef("var.auth0_client_id"),
+            client_secret: tfRef("var.auth0_client_secret")
+        },
+        variables: [
+            Json {
+                name: "auth0_domain",
+                description: "Auth0 tenant domain, e.g. acme.us.auth0.com"
+            },
+            Json {
+                name: "auth0_client_id",
+                description: "Management API M2M client ID",
+                sensitive: true
+            },
+            Json {
+                name: "auth0_client_secret",
+                description: "Management API M2M client secret",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "tenant",
+            "application",
+            "api",
+            "role",
+            "organization",
+            "action",
+            "custom-domain"
+        ]
+    }
+}

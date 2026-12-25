@@ -1,0 +1,266 @@
+import { jsonField, jsonFieldKind, jsonSubArray } from "std/json"
+import { jsonValue } from "std/json"
+import { sleep } from "std/time"
+import { trim, asciiSlug } from "std/str"
+import { TrustPrompt } from "../fanout/Hosts"
+import { keysOf, portNumber } from "../ssh/HostForm"
+import { Asking } from "../ssh/onHost"
+import { connectionTemplates, templateKeys, changeOutputKey, OutputKey, templateLabel, templateSpaces, connectionBody, submitConnection } from "./connectionModel"
+
+export func Connection(org: string, token: string, instance: string, source: string, target: string, changeBusy: (value: bool) => void, close: (refresh: bool) => void) {
+    var current = ""
+    var revision = 0
+    var model = ""
+    var selected = ""
+    var mode = ""
+    var issue = ""
+    var failure = ""
+    var keys: OutputKey[] = []
+    var namespace = "default"
+    var name = ""
+    var user = ""
+    var keyId = ""
+    var port = "22"
+    var question = jsonValue(null)
+    var decision = ""
+    var sshKeys: string[] = []
+    var loadingKeys = false
+    var path = ".env"
+    var append = true
+    var format = "dotenv"
+    var submitting = false
+    sourceName := jsonField(source,"displayName")
+    host := jsonField(target,"sshHost")
+    if current != instance {
+        current = instance
+        revision = revision + 1
+        version := revision
+        model = ""
+        selected = ""
+        mode = ""
+        issue = ""
+        failure = ""
+        keys = []
+        submitting = false
+        append = true
+        format = "dotenv"
+        namespace = "default"
+        slug := asciiSlug(sourceName,63)
+        name = slug == "" ? "imported-secret" : slug
+        username := jsonField(target,"defaultSshUsername")
+        user = username == "" ? "root" : username
+        sshKeys = []
+        keyId = ""
+        loadingKeys = false
+        question = jsonValue(null)
+        port = "22"
+        path = org == "" ? "~/.env" : ".env"
+        spawn (() => {
+            data := connectionTemplates(org,token,source,target)
+            if version != revision { return }
+            templates := jsonSubArray(data,"templates")
+            if jsonField(data,"error") != "" {
+                failure = jsonField(data,"error")
+            } else if jsonFieldKind(data,"templates") != "array" {
+                failure = "Couldn’t load connection templates."
+            } else if templates.length == 0 {
+                failure = "This resource type doesn't have any exportable credentials."
+            } else {
+                selected = jsonField(templates[0],"id")
+                keys = templateKeys(data,selected)
+                spaces := templateSpaces(data)
+                var defaultAvailable = false
+                for space in spaces { if space == "default" { defaultAvailable = true } }
+                if spaces.length > 0 && !defaultAvailable { namespace = spaces[0] }
+                if jsonField(data,"supportsSecretImport") == "true" { mode = "secret" } else if host != "" { mode = "env" } else {
+                    failure = "Can't connect: the target resource doesn't support secret import or SSH."
+                }
+            }
+            model = data
+        })()
+    }
+    var keyRequest = ""
+    if mode == "env" && keyRequest != instance {
+        keyRequest = instance
+        version := revision
+        loadingKeys = true
+        spawn (() => {
+            var items: string[] = []
+            for key in keysOf(org,token).rows("keys") { items.push(key.encode()) }
+            if version != revision { return }
+            sshKeys = items
+            if items.length > 0 { keyId = jsonField(items[0],"id") }
+            loadingKeys = false
+        })()
+    }
+    trusted := (asked: Json) => {
+        mine := instance
+        decision = ""
+        question = asked
+        for decision == "" && current == mine { sleep(100) }
+        question = jsonValue(null)
+        return current == mine && decision == asked.text("id")
+    }
+    secret := mode == "secret"
+    title := secret ? "Create Kubernetes Secret" : "Deploy Credentials via SSH"
+    templates := jsonSubArray(model,"templates")
+    spaces := templateSpaces(model)
+    blocked := submitting || failure != "" || selected == "" || keys.length == 0 || (secret ? (trim(namespace) == "" || trim(name) == "") : (keyId == "" || trim(path) == "" || trim(user) == ""))
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { if !submitting { close(false) } }} />
+            <div class="relative w-full max-w-130 max-h-164 rounded-2xl border border-border-strong bg-surface-raised shadow-2xl overflow-hidden flex flex-col">
+                <div class="flex items-center justify-between border-b border-border px-5 py-4 shrink-0">
+                    <h2 class="text-base font-semibold text-on-surface">{mode == "" ? "Connect resource" : title}</h2>
+                    <button disabled={submitting} ariaLabel="Close" class="text-on-surface-muted hover:text-on-surface-secondary text-lg" onClick={() => { close(false) }}>×</button>
+                </div>
+                <div class="px-5 py-4 gap-5 flex flex-col overflow-y-auto min-h-0">
+                    {failure != "" ? (
+                        <span role="alert" class="text-sm text-danger whitespace-normal">{failure}</span>
+                    ) : model == "" ? (
+                        <span role="status" class="text-sm text-on-surface-muted">Loading…</span>
+                    ) : (
+                        <div class="flex flex-col gap-5">
+                            <span class="text-sm text-on-surface-tertiary whitespace-normal">{"Connecting " + sourceName + " to " + jsonField(target,"name") + (secret ? "" : " (" + host + ")")}</span>
+                            {jsonField(model,"supportsSecretImport") == "true" && host != "" ? (
+                                <div class="flex gap-2">
+                                    <button disabled={submitting} ariaPressed={secret} class={secret ? "flex-1 px-3 py-2 text-xs rounded-lg bg-surface-overlay text-on-surface" : "flex-1 px-3 py-2 text-xs rounded-lg border border-border text-on-surface-muted"}
+                                        onClick={() => { mode = "secret"; issue = "" }}>K8s Secret</button>
+                                    <button disabled={submitting} ariaPressed={!secret} class={!secret ? "flex-1 px-3 py-2 text-xs rounded-lg bg-surface-overlay text-on-surface" : "flex-1 px-3 py-2 text-xs rounded-lg border border-border text-on-surface-muted"}
+                                        onClick={() => { mode = "env"; issue = "" }}>SSH Env Deploy</button>
+                                </div>
+                            ) : null}
+                            {templates.length > 1 ? (
+                                <div class="flex flex-col gap-2">
+                                    <span class="text-xs font-medium text-on-surface-tertiary">TEMPLATE</span>
+                                    {templates.map((item) => (
+                                        <button role="radio" ariaChecked={selected == jsonField(item,"id")} disabled={submitting}
+                                            class={selected == jsonField(item,"id") ? "flex items-center gap-3 p-3 rounded-lg border border-accent text-sm bg-accent-muted" : "flex items-center gap-3 p-3 rounded-lg border border-border text-sm hover:bg-surface-overlay"}
+                                            onClick={() => { selected = jsonField(item,"id"); keys = templateKeys(model,jsonField(item,"id")); issue = "" }}>
+                                            <span>{selected == jsonField(item,"id") ? "◉" : "○"}</span>
+                                            <div class="flex flex-col gap-1 flex-1 min-w-0">
+                                                <span class="font-medium">{templateLabel(item)}</span>
+                                                {jsonField(item,"description") != "" ? (<span class="text-xs text-on-surface-muted whitespace-normal">{jsonField(item,"description")}</span>) : null}
+                                            </div>
+                                        </button>
+                                    ))}
+                                </div>
+                            ) : null}
+                            <div class="flex flex-col gap-2">
+                                <span class="text-xs font-medium text-on-surface-tertiary">{"KEYS (" + keys.length + ")"}</span>
+                                <div class="flex flex-col rounded-lg border border-border-strong overflow-hidden">
+                                    {keys.map((entry) => (
+                                        <div class="flex items-center gap-3 px-3 py-2 border-b border-border">
+                                            <input id={"connection-key-" + entry.output} ariaLabel={"Environment variable key for " + entry.output} value={entry.key} disabled={submitting} class="flex-1 min-w-0 bg-transparent text-sm font-mono text-on-surface"
+                                                onInput={(value: string) => { keys = changeOutputKey(keys,entry.output,value); issue = "" }} />
+                                            <span class="text-xs text-on-surface-faint">from</span>
+                                            <span class="text-xs text-on-surface-muted font-mono">{entry.output}</span>
+                                        </div>
+                                    ))}
+                                </div>
+                            </div>
+                            {secret ? (
+                                <div class="flex flex-col gap-3">
+                                    <div class="flex flex-col gap-1.5">
+                                        <span class="text-xs font-medium text-on-surface-tertiary">Namespace</span>
+                                        {spaces.length > 0 ? (
+                                            <select id="connection-namespace" ariaLabel="Namespace" disabled={submitting} value={namespace} class="rounded-lg border border-border-strong bg-surface px-3 py-2 text-sm"
+                                                onChange={(value: string) => { namespace = value; issue = "" }}>
+                                                {spaces.map((space) => (<option value={space}>{space}</option>))}
+                                            </select>
+                                        ) : (
+                                            <input id="connection-namespace" ariaLabel="Namespace" disabled={submitting} value={namespace} class="rounded-lg border border-border-strong bg-surface px-3 py-2 text-sm"
+                                                onInput={(value: string) => { namespace = value; issue = "" }} />
+                                        )}
+                                    </div>
+                                    <div class="flex flex-col gap-1.5">
+                                        <span class="text-xs font-medium text-on-surface-tertiary">Secret Name</span>
+                                        <input id="connection-name" ariaLabel="Secret Name" disabled={submitting} value={name} class="rounded-lg border border-border-strong bg-surface px-3 py-2 text-sm"
+                                            onInput={(value: string) => { name = value; issue = "" }} />
+                                    </div>
+                                </div>
+                            ) : (
+                                <div class="flex flex-col gap-3">
+                                    <div class="flex flex-col gap-1.5">
+                                        <span class="text-xs font-medium text-on-surface-tertiary">SSH Key</span>
+                                        {loadingKeys ? (<span role="status" class="text-sm text-on-surface-muted">Loading…</span>) : sshKeys.length == 0 ? (
+                                            <span class="text-sm text-on-surface-muted">{org == "" ? "No SSH keys are stored on this computer." : "No SSH keys found. Go to Settings to add one."}</span>
+                                        ) : (
+                                            <div role="radiogroup" ariaLabel="SSH Key" class="flex flex-col gap-1">
+                                                {sshKeys.map((key) => (
+                                                    <button disabled={submitting} role="radio" ariaChecked={keyId == jsonField(key,"id")} class="flex gap-2 items-center px-3 py-2 border border-border rounded-lg text-sm" onClick={() => { keyId = jsonField(key,"id"); issue = "" }}>
+                                                        <span>{keyId == jsonField(key,"id") ? "◉" : "○"}</span>
+                                                        <span>{jsonField(key,"name")}</span>
+                                                        <span class="text-xs text-on-surface-faint">{jsonField(key,"ownerName")}</span>
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                    <div class="flex flex-col gap-1.5">
+                                        <span class="text-xs font-medium text-on-surface-tertiary">SSH Username</span>
+                                        <input id="connection-user" ariaLabel="SSH Username" disabled={submitting} value={user} class="rounded-lg border border-border-strong bg-surface px-3 py-2 text-sm"
+                                            onInput={(value: string) => { user = value; issue = "" }} />
+                                    </div>
+                                    {org == "" ? (
+                                        <div class="flex flex-col gap-1.5">
+                                            <span class="text-xs font-medium text-on-surface-tertiary">SSH Port</span>
+                                            <input id="connection-port" type="number" ariaLabel="SSH Port" disabled={submitting} value={port} class="w-28 rounded-lg border border-border-strong bg-surface px-3 py-2 text-sm"
+                                                onInput={(value: string) => { port = value; issue = "" }} />
+                                        </div>
+                                    ) : null}
+                                    <div class="flex flex-col gap-1.5">
+                                        <span class="text-xs font-medium text-on-surface-tertiary">Format</span>
+                                        <select id="connection-format" ariaLabel="Format" disabled={submitting} value={format} class="rounded-lg border border-border-strong bg-surface px-3 py-2 text-sm"
+                                            onChange={(value: string) => {
+                                                format = value
+                                                issue = ""
+                                                if org == "" && value == "profile" && path == "~/.env" { path = "~/.profile" }
+                                                if org == "" && value == "dotenv" && path == "~/.profile" { path = "~/.env" }
+                                            }}>
+                                            <option value="dotenv">.env (KEY=value)</option>
+                                            <option value="profile">Shell (export KEY=value)</option>
+                                        </select>
+                                    </div>
+                                    <div class="flex flex-col gap-1.5">
+                                        <span class="text-xs font-medium text-on-surface-tertiary">File Path</span>
+                                        <input id="connection-path" ariaLabel="File Path" disabled={submitting} value={path} class="rounded-lg border border-border-strong bg-surface px-3 py-2 text-sm"
+                                            onInput={(value: string) => { path = value; issue = "" }} />
+                                    </div>
+                                    <label class="flex items-center gap-2 text-sm">
+                                        <input type="checkbox" id="connection-append" ariaLabel="Append" checked={append} disabled={submitting} onChange={(value: bool) => { append = value }} />
+                                        <span>Append</span>
+                                    </label>
+                                </div>
+                            )}
+                            {question.present() ? (<TrustPrompt question={question.encode()} answer={(value: string) => { decision = value }} />) : null}
+                            {issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{issue}</span>) : null}
+                        </div>
+                    )}
+                </div>
+                <div class="flex justify-end items-center gap-2 px-5 py-4 border-t border-border shrink-0">
+                    <button disabled={submitting} class="px-4 py-2 rounded-lg text-sm text-on-surface-secondary hover:bg-surface-overlay" onClick={() => { if !submitting { close(false) } }}>Cancel</button>
+                    {failure == "" && model != "" ? (
+                        <button disabled={blocked} class="px-4 py-2 rounded-lg bg-accent hover:bg-accent-hover disabled:bg-surface-sunken disabled:text-on-surface-muted text-sm font-medium text-on-accent"
+                            onClick={() => {
+                                if blocked { return }
+                                version := revision
+                                data := connectionBody(source,target,selected,jsonField(model,"effectiveResourceTypeId"),keys,mode,namespace,name,user,keyId,portNumber(port),path,append,format)
+                                submitting = true
+                                changeBusy(true)
+                                issue = ""
+                                spawn (() => {
+                                    problem := submitConnection(org,token,data,Asking { ask: (asked: Json) => trusted(asked), alive: () => version == revision && current == instance })
+                                    if version != revision { return }
+                                    submitting = false
+                                    changeBusy(false)
+                                    issue = problem
+                                    if problem == "" { close(true) }
+                                })()
+                            }}>{submitting ? "Connecting..." : secret ? "Create Secret" : "Deploy"}</button>
+                    ) : null}
+                </div>
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,124 @@
+import { amount, dateLabel, textOr } from "../records"
+import { RemediateToggle, Remediation } from "./Remediation"
+
+// The detector that fired determines which details explain its suggestion.
+func eventDetail(row: Json) string {
+    detail := row.get("detail")
+    kind := row.text("kind")
+    currency := textOr(row.text("currency"),"USD")
+    price := row.get("amount").present() ? amount(row.num("amount"),currency) : ""
+    if kind == "commitment_expiry" {
+        days := detail.text("horizonDays")
+        end := detail.text("termEndDay")
+        notice := days == "0" ? "expired " + end : "ends " + end + " (" + days + "-day notice)"
+        return notice + (price == "" ? "" : " · at least " + price + "/month reverts to on-demand")
+    }
+    if kind == "commitment_idle" {
+        return textOr(detail.text("utilizationPercent"),"?") + "% used over " + detail.text("windowFrom") + "–" +
+            detail.text("windowTo") + " · " + (price == "" ? "" : price + " ") + "unused"
+    }
+    if kind == "unit_cost_regression" {
+        move := detail.get("previousUnitCost").kind() == "number" && detail.get("currentUnitCost").kind() == "number" ?
+            " (" + amount(detail.num("previousUnitCost"),currency) + " → " + amount(detail.num("currentUnitCost"),currency) + ")" : ""
+        return "cost per " + textOr(detail.text("unit"),"unit") + " up " + textOr(detail.text("changePercent"),"?") + "%" + move
+    }
+    if kind == "unit_cost_threshold" {
+        label := detail.text("labelKey") != "" && detail.get("labelValue").kind() == "string" ?
+            " · " + detail.text("labelKey") + "=" + textOr(detail.text("labelValue"),"(no label)") : ""
+        return textOr(detail.text("observedDisplay"),"?") + (detail.text("direction") == "below" ? ", below" : ", above") +
+            " the " + textOr(detail.text("thresholdDisplay"),"?") + " limit" + label
+    }
+    return ""
+}
+
+export func EfficiencyEvent(row: Json, last: bool) {
+    var showing = ""
+    info := row.get("remediation")
+    target := row.text("id") + ":" + info.encode()
+    open := showing == target
+    kind := row.text("kind")
+    names := Json { commitment_expiry: "Commitment expiry", commitment_idle: "Idle commitment", unit_cost_regression: "Unit-cost regression", unit_cost_threshold: "Unit-cost threshold" }
+    tone := kind == "commitment_idle" ? "text-info" : kind == "unit_cost_regression" ? "text-danger" : "text-warning"
+    return (
+        <div class={"flex flex-col gap-0.5 px-4 py-3 " + (last ? "" : "border-b border-border")}>
+            <div class="flex items-center gap-2 text-[11px]">
+                <span class={"font-medium " + tone}>{textOr(names.text(kind),kind)}</span>
+                <span class="truncate text-sm text-on-surface">{row.text("subject")}</span>
+                {row.text("accountName") != "" ? <span class="shrink-0 text-on-surface-faint">{row.text("accountName")}</span> : null}
+                <span class="ml-auto shrink-0 text-on-surface-faint">{dateLabel(row.text("firedAt"),"month-day")}</span>
+            </div>
+            <p class="text-xs whitespace-normal text-on-surface-secondary">{eventDetail(row)}</p>
+            {!row.get("notifiedAt").present() ? <p class="text-[11px] whitespace-normal text-on-surface-faint">Not delivered: no routing rule matched, or quiet hours are holding it.</p> : null}
+            <div class="flex"><RemediateToggle info={info} open={open} toggle={() => { showing = open ? "" : target }} /></div>
+            {open ? <Remediation info={info} oneClickLabel="" /> : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assertContains, renderHtml, controlClick } from "std/testing"
+
+    [test]
+    func efficiency_events_explain_detector_before_offering_commands() {
+        supplied := Json {
+            iac: Json {
+                address: "example_machine.small",
+                commands: [
+                    Json {
+                        tool: "terraform",
+                        command: "fixture:review",
+                        description: "Review state",
+                        destructive: false
+                    }
+                ],
+                attributeChanges: []
+            },
+            placeholders: [],
+            commands: []
+        }
+        kinds := [
+            "commitment_expiry",
+            "commitment_idle",
+            "unit_cost_regression",
+            "unit_cost_threshold"
+        ]
+        details := [
+            Json { horizonDays: 0, termEndDay: "2026-12-22" },
+            Json { utilizationPercent: 0, windowFrom: "Mon", windowTo: "Fri" },
+            Json { changePercent: 14, unit: "job" },
+            Json {
+                direction: "below",
+                thresholdDisplay: "20",
+                observedDisplay: "15",
+                labelKey: "env",
+                labelValue: ""
+            }
+        ]
+        expectedTexts := [
+            "expired 2026-12-22",
+            "0% used over Mon–Fri",
+            "cost per job up 14%",
+            "15, below the 20 limit · env=(no label)"
+        ]
+        var i = 0
+        for i < kinds.length {
+            event := Json {
+                id: "first",
+                accountName: "Fixture",
+                kind: kinds[i],
+                detail: details[i],
+                remediation: supplied,
+                notifiedAt: jsonValue(null)
+            }
+            row := EfficiencyEvent(event, true)
+            initialHtml := renderHtml(row)
+            assertContains(initialHtml, expectedTexts[i])
+            assertContains(initialHtml, "Not delivered")
+            controlClick(row, "Remediate")
+            assertContains(renderHtml(row), "fixture:review")
+            i = i + 1
+        }
+    }
+}

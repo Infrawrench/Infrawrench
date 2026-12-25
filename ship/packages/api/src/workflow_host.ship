@@ -1,0 +1,463 @@
+import { Bytes } from "std/bytes"
+import { buildAad, decrypt, uuid } from "std/crypto"
+import { finite } from "std/math"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { startsWith, trim, len, toUpper } from "std/str"
+import { isoMillis } from "std/time"
+import { includes } from "std/collections"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { currentUnixSec, isoAt, jsonColumn } from "./auth"
+import { orgCarbon, resourceCarbon, resourceCost } from "./carbon"
+import { writeCosts } from "./cost_rows"
+import { findRow, rowsOrLog } from "./found"
+import { keepValues, metricNamed, realDay } from "./metric_values"
+import { grants } from "./permissions"
+import { withAccount, withResource } from "./provider_call"
+import { Answer, Stopper, answered, refusedAnswer } from "./sandbox"
+import { ApiServices } from "./types"
+import { askClaude, fetchFor } from "./workflow_ai"
+import { clearPage, sendPage, waitForApproval } from "./workflow_pages"
+import { Streams, sshAnswer } from "./workflow_ssh"
+import { fieldsToCreate, orgPlugins } from "./workflow_types"
+
+// What workflow code may ask this server for. The sandbox checks permissions
+// too, but it runs customers' code, so every request is checked again here.
+
+const MOST_FETCHES = 250
+const MOST_AI = 20
+const MOST_ROWS = 50000
+const ROWS_AT_ONCE = 1000
+
+export struct Run {
+    services: ApiServices
+    orgId: string
+    workflowId: string
+    runId: string
+    name: string
+    source: string
+    permissions: string[]
+    stopper: Stopper
+    streams: Streams
+    fetches: number
+    asks: number
+    costRows: number
+    metricValues: number
+    // Somebody is watching: what they answer, and where the code has got to.
+    interactive: bool
+    prompt: async (spec: Json) => Answer
+    line: async (line: number) => void
+}
+
+struct Rule {
+    operation: string
+    method: string
+    permission: string
+}
+
+func rule(operation: string, method: string, permission: string) Rule { return Rule { operation, method, permission } }
+
+// Without a permission, any run may.
+func rules() Rule[] {
+    return [
+        rule("accounts.list", "listPlugins", "accounts:read"),
+        rule("resource.list", "listResources", "resources:read"),
+        rule("resource.get", "getResource", "resources:read"),
+        rule("resource.regions", "getRegions", "resources:read"),
+        rule("resource.resolveOutput", "resolveOutput", "secrets:read"),
+        rule("resource.describe", "describe", "resources:read"),
+        rule("resource.logs", "getLogs", "resources:read"),
+        rule("resource.metrics", "metricSeries", "resources:read"),
+        rule("resource.getManifest", "getManifest", "resources:read"),
+        rule("secrets.load", "", "secrets:read"),
+        rule("resource.create", "createResource", "resources:write"),
+        rule("resource.update", "updateResource", "resources:write"),
+        rule("resource.delete", "deleteResource", "resources:delete"),
+        rule("resource.applyManifest", "applyManifest", "resources:write"),
+        rule("resource.publish", "publish", "resources:write"),
+        rule("account.importYaml", "importYaml", "resources:write"),
+        rule("resource.query", "query", "resources:execute"),
+        rule("resource.nosql", "nosql", "resources:execute"),
+        rule("kv.list", "kvList", "resources:execute"),
+        rule("kv.get", "kvGet", "resources:execute"),
+        rule("kv.put", "kvPut", "resources:execute"),
+        rule("kv.delete", "kvDelete", "resources:execute"),
+        rule("ssh.exec", "sshExec", "resources:execute"),
+        rule("ssh.streamStart", "sshStreamStart", "resources:execute"),
+        rule("ssh.streamRead", "sshStreamRead", "resources:execute"),
+        rule("ssh.streamClose", "sshStreamClose", "resources:execute"),
+        rule("ssh.probe", "sshProbe", "resources:execute"),
+        rule("storage.list", "listStorageObjects", "storage:read"),
+        rule("storage.get", "readStorageObject", "storage:read"),
+        rule("sftp.list", "sftpList", "storage:read"),
+        rule("sftp.get", "sftpGet", "storage:read"),
+        rule("sftp.put", "sftpPut", "storage:write"),
+        rule("sftp.mkdir", "sftpMkdir", "storage:write"),
+        rule("sftp.delete", "sftpDelete", "storage:write"),
+        rule("costs.write", "writeCosts", "costs:write"),
+        rule("businessMetrics.write", "writeBusinessMetricValues", "costs:write"),
+        rule("carbon.estimate", "carbonEstimate", "costs:read"),
+        rule("carbon.resource", "resourceFootprint", "costs:read"),
+        rule("fetch", "fetch", ""),
+        rule("ai", "ai", ""),
+        rule("prompt", "prompt", ""),
+        rule("line", "line", ""),
+        rule("log", "", ""),
+        rule("output", "", ""),
+        rule("metric.get", "getMetric", ""),
+        rule("metric.get", "listMetrics", ""),
+        rule("metric.set", "setMetric", ""),
+        rule("page", "page", ""),
+        rule("page.clear", "clearPage", ""),
+        rule("approval.wait", "waitForApproval", "")
+    ]
+}
+
+export func whyNot(permissions: string[], operation: string, permission: string) string {
+    if permission == "" || grants(permissions, permission) { return "" }
+    return "Not permitted: " + operation + " requires the \"" + permission + "\" permission. This run acts with the permissions of the user it runs on behalf of (whoever triggered it, or whoever last edited the workflow's code, trigger or secrets for scheduled and event-driven runs), and they do not hold it."
+}
+
+// Every operation, with why it is refused or "".
+export func refusals(permissions: string[]) Json {
+    var out = Json {}
+    for one in rules() { out = out.set(one.operation, jsonValue(whyNot(permissions, one.operation, one.permission))) }
+    return out
+}
+
+func lite(one: Json) Json {
+    out := Json {
+        id: one.get("id"),
+        pluginId: one.get("pluginId"),
+        resourceTypeId: one.get("resourceTypeId"),
+        accountId: one.get("accountId"),
+        displayName: one.get("displayName"),
+        fields: one.get("fields").kind() == "object" ? one.get("fields") : Json {},
+        resolvedOutputs: one.get("resolvedOutputs").kind() == "object" ? one.get("resolvedOutputs") : Json {}
+    }
+    return one.get("externalId").exists() ? out.set("externalId", one.get("externalId")) : out
+}
+
+func arg(args: Json[], i: number) Json { return i < args.length ? args[i] : jsonValue(null) }
+
+func toAnswer(reply: ClientReply) Answer { return replyOk(reply) ? answered(replyJson(reply)) : refusedAnswer(replyError(reply)) }
+
+// The account's own client, or the one that reaches inside one of its resources.
+func onClient(run: Run, accountId: string, beside: Json, use: async (plugin: Plugin, client: PluginClient) => ClientReply) Answer {
+    var reachedIt = false
+    call := (plugin: Plugin, client: PluginClient) => {
+        reachedIt = true
+        return use(plugin, client)
+    }
+    if beside.kind() == "object" {
+        reply := withResource(run.services, run.orgId, accountId, beside.text("pluginId"), beside.text("parentResourceId"), call)
+        if !reachedIt && !replyOk(reply) { return refusedAnswer("Could not reach the " + beside.text("pluginId") + " sidecar of " + beside.text("parentResourceId") + ": is that resource still around, and does it expose " + beside.text("pluginId") + "?") }
+        return toAnswer(reply)
+    }
+    reply := withAccount(run.services, run.orgId, accountId, call)
+    if !reachedIt && startsWith(replyError(reply), "The account this belongs to") { return refusedAnswer("Account " + accountId + " not found in this organization.") }
+    return toAnswer(reply)
+}
+
+func cannot(message: string) ClientReply { return ClientReply.Err(message, 400) }
+
+func feature(run: Run, accountId: string, beside: Json, name: string, args: Json[], missing: string) Answer {
+    return onClient(run, accountId, beside, (_plugin: Plugin, client: PluginClient) => {
+        if client.capabilities == null { return cannot(missing) }
+        all := client.capabilities
+        if !all.has(name) { return cannot(missing) }
+        call := all.getOr(name, (_args: Json[]) => cannot(missing))
+        return call(args)
+    })
+}
+
+func publicKeyNamed(run: Run, named: string) string {
+    row := findRow(run.services.db, "SELECT id, encrypted_public_key AS sealed, public_key_iv AS iv FROM ssh_keys WHERE organization_id = $1 AND (id = $2 OR name = $3) LIMIT 1", [jsonValue(run.orgId), jsonValue(named), jsonValue(named)]).row
+    if !row.present() { return "" }
+    return match decrypt(row.text("sealed"), row.text("iv"), run.services.encryptionKey, buildAad("sshKey", row.text("id"), "publicKey")) { ok(text) => trim(text), err(_) => "" }
+}
+
+// A form that wants a public key is given the name of one of ours.
+struct Filled {
+    fields: Json
+    keyRef: string
+}
+
+func withKeys(run: Run, plugin: Plugin, client: PluginClient, typeId: string, fields: Json) Filled {
+    var out = Filled { fields, keyRef: "" }
+    for field in fieldsToCreate(run.services, client, plugin.manifest.text("id"), typeId) {
+        named := trim(fields.text(field.text("key")))
+        if field.text("kind") != "ssh-key-picker" || named == "" || testPattern("^(ssh-|ecdsa-|sk-ssh-|sk-ecdsa-)", "", named) { continue }
+        key := publicKeyNamed(run, named)
+        if key == "" { continue }
+        out.fields = out.fields.set(field.text("key"), jsonValue(key))
+        if out.keyRef == "" { out.keyRef = named }
+    }
+    return out
+}
+
+func regionsOf(config: Json) Json {
+    for field in config.rows("fields") {
+        if field.rows("regions").length == 0 { continue }
+        var out: Json[] = []
+        for one in field.rows("regions") {
+            var region = Json { id: one.get("id"), label: one.text("label") != "" ? one.get("label") : one.get("id") }
+            for name in ["location", "flag"] { if one.text(name) != "" { region = region.set(name, one.get(name)) } }
+            out.push(region)
+        }
+        return jsonValue(out)
+    }
+    var none: Json[] = []
+    return jsonValue(none)
+}
+
+func resources(run: Run, method: string, a: Json[]) Answer {
+    accountId := arg(a, 0).asText()
+    typeId := arg(a, 1).asText()
+    if method == "listResources" {
+        return onClient(run, accountId, arg(a, 2), (_plugin: Plugin, client: PluginClient) => {
+            reply := client.listResources(typeId, accountId)
+            if !replyOk(reply) { return reply }
+            var out: Json[] = []
+            for one in replyJson(reply).list() { out.push(lite(one)) }
+            return ClientReply.Ok(jsonValue(out))
+        })
+    }
+    if method == "getResource" {
+        return onClient(run, accountId, arg(a, 3), (_plugin: Plugin, client: PluginClient) => {
+            reply := client.getResource(typeId, accountId + ":" + typeId + ":" + arg(a, 2).asText(), accountId)
+            return replyOk(reply) ? ClientReply.Ok(lite(replyJson(reply))) : reply
+        })
+    }
+    if method == "resolveOutput" {
+        return onClient(run, accountId, arg(a, 4), (_plugin: Plugin, client: PluginClient) => {
+            if client.resolveOutput == null { return cannot("This resource has no outputs to resolve.") }
+            resolve := client.resolveOutput
+            return resolve(typeId, arg(a, 2).asText(), arg(a, 3).asText(), accountId)
+        })
+    }
+    if method == "getRegions" {
+        return onClient(run, accountId, jsonValue(null), (_plugin: Plugin, client: PluginClient) => {
+            if client.getCreateConfig == null { return ClientReply.Ok(regionsOf(Json {})) }
+            config := client.getCreateConfig
+            reply := config(typeId, jsonValue(null))
+            return replyOk(reply) ? ClientReply.Ok(regionsOf(replyJson(reply))) : reply
+        })
+    }
+    if method == "createResource" {
+        return onClient(run, accountId, arg(a, 4), (plugin: Plugin, client: PluginClient) => {
+            if client.createResource == null { return cannot("Plugin for account " + accountId + " cannot create " + typeId + ".") }
+            create := client.createResource
+            filled := withKeys(run, plugin, client, typeId, arg(a, 2))
+            reply := create(typeId, accountId, filled.fields, arg(a, 3))
+            if !replyOk(reply) { return reply }
+            made := replyJson(reply)
+            one := lite(made.get("resource").kind() == "object" ? made.get("resource") : made)
+            return ClientReply.Ok(filled.keyRef != "" ? one.set("sshKeyRef", jsonValue(filled.keyRef)) : one)
+        })
+    }
+    if method == "updateResource" {
+        return onClient(run, accountId, arg(a, 4), (plugin: Plugin, client: PluginClient) => {
+            if client.updateResource == null { return cannot("Plugin for account " + accountId + " cannot update " + typeId + ".") }
+            update := client.updateResource
+            reply := update(typeId, arg(a, 2).asText(), accountId, withKeys(run, plugin, client, typeId, arg(a, 3)).fields)
+            return replyOk(reply) ? ClientReply.Ok(lite(replyJson(reply))) : reply
+        })
+    }
+    return onClient(run, accountId, arg(a, 3), (_plugin: Plugin, client: PluginClient) => {
+        if client.deleteResource == null { return cannot("Plugin for account " + accountId + " cannot delete " + typeId + ".") }
+        remove := client.deleteResource
+        return remove(typeId, arg(a, 2).asText(), accountId)
+    })
+}
+
+func data(run: Run, method: string, a: Json[]) Answer {
+    account := arg(a, 0)
+    accountId := account.asText()
+    kv := "This resource does not support a key-value browser."
+    if method == "query" { return feature(run, accountId, arg(a, 3), "executeQuery", [arg(a, 1), account, arg(a, 2)], "This resource does not support query() (no REST query engine).") }
+    if method == "nosql" { return feature(run, accountId, arg(a, 5), "executeNoSqlCommand", [arg(a, 1), arg(a, 2), account, arg(a, 3), arg(a, 4)], "This resource does not support NoSQL commands.") }
+    if method == "kvGet" { return feature(run, accountId, arg(a, 4), "getKvValue", [arg(a, 1), arg(a, 2), account, arg(a, 3)], kv) }
+    if method == "kvPut" { return feature(run, accountId, arg(a, 5), "putKvValue", [arg(a, 1), arg(a, 2), account, arg(a, 3), arg(a, 4)], "This resource does not support key-value writes.") }
+    if method == "kvDelete" { return feature(run, accountId, arg(a, 4), "deleteKvKey", [arg(a, 1), arg(a, 2), account, arg(a, 3)], "This resource does not support key-value deletes.") }
+    if method == "kvList" {
+        listed := feature(run, accountId, arg(a, 4), "listKvKeys", [arg(a, 1), arg(a, 2), account, arg(a, 3)], kv)
+        if listed.problem != "" { return listed }
+        var items: Json[] = []
+        for one in listed.value.rows("items") { items.push(Json { key: one.get("name") }) }
+        out := Json { items }
+        return answered(listed.value.text("nextCursor") != "" ? out.set("nextCursor", listed.value.get("nextCursor")) : out)
+    }
+    if method == "describe" { return feature(run, accountId, arg(a, 3), "describeResource", [arg(a, 1), arg(a, 2), account], "This resource does not support describe().") }
+    if method == "getManifest" { return feature(run, accountId, arg(a, 2), "getManifest", [arg(a, 1), account], "This resource does not expose a manifest.") }
+    if method == "applyManifest" { return feature(run, accountId, arg(a, 3), "applyManifest", [arg(a, 1), account, arg(a, 2)], "This resource does not support applyManifest().") }
+    if method == "importYaml" {
+        beside := arg(a, 2)
+        return feature(run, accountId, beside, "importYaml", [account, arg(a, 1)], beside.present() ? "The " + beside.text("pluginId") + " plugin does not support importYaml()." : "This account does not support importYaml().")
+    }
+    if method == "publish" {
+        payload := arg(a, 3)
+        return feature(run, accountId, arg(a, 4), "publishMessage", [arg(a, 1), arg(a, 2), account, Json { body: payload.get("body"), extras: payload.get("extras").kind() == "object" ? payload.get("extras") : Json {} }], "This resource is not a pub/sub target.")
+    }
+    if method == "getLogs" {
+        return onClient(run, accountId, arg(a, 4), (_plugin: Plugin, client: PluginClient) => {
+            if client.getLogs == null { return cannot("This resource does not expose logs.") }
+            logs := client.getLogs
+            return logs(arg(a, 1).asText(), arg(a, 2).asText(), accountId, arg(a, 3).present() ? arg(a, 3) : Json {})
+        })
+    }
+    if method == "metricSeries" {
+        return onClient(run, accountId, arg(a, 4), (_plugin: Plugin, client: PluginClient) => {
+            if client.fetchMetricSeries == null { return cannot("This resource does not expose metrics.") }
+            series := client.fetchMetricSeries
+            span := arg(a, 3)
+            return series(Json { resourceTypeId: arg(a, 1), resourceId: arg(a, 2), accountId }.merge(span.kind() == "object" ? span : Json {}))
+        })
+    }
+    return onClient(run, accountId, jsonValue(null), (_plugin: Plugin, client: PluginClient) => {
+        if client.listStorageObjects == null { return cannot("Plugin for account " + accountId + " has no storage browser.") }
+        list := client.listStorageObjects
+        reply := list(arg(a, 1).asText(), arg(a, 2))
+        if !replyOk(reply) { return reply }
+        var out: Json[] = []
+        for one in replyJson(reply).list() { out.push(Json { key: one.get("key"), name: one.get("name"), size: one.get("size"), lastModified: one.get("lastModified"), isDirectory: one.get("isDirectory") }) }
+        return ClientReply.Ok(jsonValue(out))
+    })
+}
+
+func kept(run: Run, method: string, a: Json[]) Answer {
+    if method == "listMetrics" {
+        var out = Json {}
+        for row in rowsOrLog(run.services.db, "[workflows] metrics", "SELECT key, CAST(value AS TEXT) AS value FROM workflow_metrics WHERE workflow_id = $1 AND deleted_at IS NULL", [jsonValue(run.workflowId)]) { out = out.set(row.text("key"), row.get("value").present() ? jsonColumn(row, "value") : jsonValue(null)) }
+        return answered(out)
+    }
+    if method == "getMetric" {
+        row := findRow(run.services.db, "SELECT CAST(value AS TEXT) AS value FROM workflow_metrics WHERE workflow_id = $1 AND key = $2", [jsonValue(run.workflowId), arg(a, 0)]).row
+        return answered(row.get("value").present() ? jsonColumn(row, "value") : jsonValue(null))
+    }
+    value := arg(a, 1)
+    kind := value.kind() == "number" || value.kind() == "boolean" ? value.kind() : "string"
+    saved := findRow(
+        run.services.db,
+        "INSERT INTO workflow_metrics (id, organization_id, workflow_id, key, label, type, value, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (workflow_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at RETURNING id",
+        [jsonValue(uuid()), jsonValue(run.orgId), jsonValue(run.workflowId), arg(a, 0), arg(a, 0), jsonValue(kind), jsonValue(value.encode()), jsonValue(isoAt(currentUnixSec(run.services)))]
+    )
+    return saved.problem != "" ? refusedAnswer("The metric could not be saved.") : answered(jsonValue(null))
+}
+
+func rowProblem(row: Json) string {
+    if row.kind() != "object" { return "is not an object." }
+    if !realDay(row.text("date")) { return "has an invalid date \"" + (row.get("date").exists() ? row.text("date") : "undefined") + "\" (expected YYYY-MM-DD)." }
+    if !testPattern("^[A-Za-z]{3}$", "", row.text("currency")) { return "has an invalid currency \"" + (row.get("currency").exists() ? row.text("currency") : "undefined") + "\" (expected a 3-letter ISO code)." }
+    if row.get("amount").kind() != "number" || !finite(row.num("amount")) { return "has a non-finite amount." }
+    if row.get("usageAmount").exists() && row.get("usageAmount").kind() != "number" { return "has a non-finite usageAmount." }
+    tags := row.get("tags")
+    if tags.present() {
+        if tags.kind() != "object" { return "has non-object tags." }
+        if tags.keys().length > 32 { return "has more than 32 tags." }
+        for key in tags.keys() {
+            if startsWith(key, "infrawrench:") { return "uses the reserved tag key \"" + key + "\" (the \"infrawrench:\" prefix is ours)." }
+            if len(key) > 256 { return "has a tag key longer than 256 characters." }
+            if tags.get(key).present() && tags.get(key).kind() != "string" { return "has a non-string tag \"" + key + "\"." }
+            if len(tags.text(key)) > 256 { return "has a tag \"" + key + "\" longer than 256 characters." }
+        }
+    }
+    for name in ["service", "region", "resourceId", "usageUnit"] {
+        if row.get(name).present() && row.get(name).kind() != "string" { return "has a non-string " + name + "." }
+        if len(row.text(name)) > 256 { return "has a " + name + " longer than 256 characters." }
+    }
+    return ""
+}
+
+func costs(run: Run, list: Json) Answer {
+    if list.kind() != "array" { return refusedAnswer("infra.costs.write expects an array.") }
+    rows := list.list()
+    if run.costRows + rows.length > MOST_ROWS { return refusedAnswer("infra.costs.write is limited to " + MOST_ROWS + " rows per run; this call would exceed it.") }
+    if rows.length > ROWS_AT_ONCE { return refusedAnswer("infra.costs.write accepts at most " + ROWS_AT_ONCE + " rows per call (got " + rows.length + ").") }
+    var known: string[] = []
+    for row in rowsOrLog(run.services.db, "[workflows] accounts", "SELECT id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(run.orgId)]) { known.push(row.text("id")) }
+    for row in rows { if row.text("accountId") != "" && !includes(known, row.text("accountId")) { return refusedAnswer("infra.costs.write: accountId \"" + row.text("accountId") + "\" is not an account in this organization.") } }
+    var out: Json[] = []
+    for i, row := range rows {
+        wrong := rowProblem(row)
+        if wrong != "" { return refusedAnswer("infra.costs.write: row " + i + " " + wrong) }
+        var tags = Json {}
+        for key in row.get("tags").keys() { tags = tags.set(key, jsonValue(row.get("tags").text(key))) }
+        out.push(Json {
+            accountId: row.text("accountId") != "" ? row.text("accountId") : "workflow:" + run.workflowId,
+            pluginId: "workflow",
+            date: row.get("date"),
+            service: row.text("service"),
+            region: row.text("region"),
+            resourceId: row.text("resourceId"),
+            tags: tags.set("infrawrench:workflow", jsonValue(run.workflowId)),
+            currency: toUpper(row.text("currency")),
+            amount: row.get("amount"),
+            usageAmount: row.num("usageAmount"),
+            usageUnit: row.text("usageUnit"),
+            chargeType: "usage"
+        })
+    }
+    problem := out.length > 0 ? writeCosts(run.services.db, run.orgId, out) : ""
+    if problem != "" { return refusedAnswer("infra.costs.write: the rows could not be saved.") }
+    run.costRows = run.costRows + out.length
+    return answered(Json { written: out.length })
+}
+
+func metricValues(run: Run, named: string, values: Json) Answer {
+    if values.kind() == "array" && run.metricValues + values.list().length > MOST_ROWS { return refusedAnswer("infra.businessMetrics.write is limited to " + MOST_ROWS + " values per run; this call would exceed it.") }
+    key := trim(named)
+    if key == "" { return refusedAnswer("infra.businessMetrics.write needs a metric key as its first argument, e.g. infra.businessMetrics.write(\"active-customers\", [...]).") }
+    metric := metricNamed(run.services.db, run.orgId, key)
+    if !metric.present() { return refusedAnswer("infra.businessMetrics.write: no business metric \"" + key + "\" in this organization. Create it on the Costs panel first; the key is the slug shown next to its name.") }
+    saved := keepValues(run.services, run.services.db, run.orgId, metric.text("id"), values, "infra.businessMetrics.write", "workflow", "", ROWS_AT_ONCE)
+    if saved.problem != "" { return refusedAnswer(saved.problem) }
+    run.metricValues = run.metricValues + saved.written
+    return answered(Json { written: saved.written })
+}
+
+func footprint(run: Run, id: string, fields: Json) Answer {
+    row := findRow(run.services.db, "SELECT account_id, resource_type_id FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(id), jsonValue(run.orgId)]).row
+    if !row.present() { return refusedAnswer("infra.carbon.resource: resource " + id + " not found.") }
+    changed := fields.kind() == "object" ? fields : Json {}
+    cost := resourceCost(run.services, run.orgId, row.text("account_id"), row.text("resource_type_id"), id, changed)
+    return answered(Json { resourceId: id, cost, carbon: resourceCarbon(run.services, run.orgId, row.text("account_id"), row.text("resource_type_id"), id, changed) })
+}
+
+export func answerRun(run: Run, method: string, a: Json[]) Answer {
+    if run.stopper.stopped { return refusedAnswer("Workflow stopped") }
+    var known = false
+    for one in rules() {
+        if one.method != method || method == "" { continue }
+        known = true
+        no := whyNot(run.permissions, one.operation, one.permission)
+        if no != "" { return refusedAnswer(no) }
+    }
+    if !known { return refusedAnswer("Not permitted: the operation \"" + method + "\" is unknown to this server.") }
+    if method == "listPlugins" { return answered(jsonValue(orgPlugins(run.services, run.orgId))) }
+    if includes(["listResources", "getResource", "resolveOutput", "getRegions", "createResource", "updateResource", "deleteResource"], method) { return resources(run, method, a) }
+    if includes(["listMetrics", "getMetric", "setMetric"], method) { return kept(run, method, a) }
+    if startsWith(method, "ssh") || startsWith(method, "sftp") { return sshAnswer(run.services, run.orgId, method, a, run.streams, run.stopper) }
+    if method == "writeCosts" { return costs(run, arg(a, 0)) }
+    if method == "writeBusinessMetricValues" { return metricValues(run, arg(a, 0).asText(), arg(a, 1)) }
+    if method == "readStorageObject" { return refusedAnswer("Storage object reads from workflows are not available in this run context.") }
+    if method == "carbonEstimate" { return answered(orgCarbon(run.services, run.orgId, arg(a, 0).asNum())) }
+    if method == "resourceFootprint" { return footprint(run, arg(a, 0).asText(), arg(a, 1)) }
+    if method == "prompt" { return run.interactive ? run.prompt(arg(a, 0)) : refusedAnswer("This run is not interactive; infra.prompt() is unavailable.") }
+    if method == "line" {
+        run.line(arg(a, 0).asNum())
+        return answered(jsonValue(null))
+    }
+    if method == "fetch" {
+        run.fetches = run.fetches + 1
+        return run.fetches > MOST_FETCHES ? refusedAnswer("This run has made its maximum of " + MOST_FETCHES + " fetch() calls.") : fetchFor(run.services, arg(a, 0))
+    }
+    if method == "ai" {
+        run.asks = run.asks + 1
+        return run.asks > MOST_AI ? refusedAnswer("This run has made its maximum of " + MOST_AI + " infra.ai() calls.") : askClaude(run.services, run.orgId, run.workflowId, run.runId, arg(a, 0), run.stopper)
+    }
+    if method == "page" { return sendPage(run.services, run.orgId, run.workflowId, run.name, run.runId, arg(a, 0)) }
+    if method == "clearPage" { return clearPage(run.services, run.orgId, run.workflowId, arg(a, 0).asText()) }
+    if method == "waitForApproval" { return waitForApproval(run.services, run.orgId, run.workflowId, run.name, run.runId, run.source, arg(a, 0), run.stopper) }
+    return data(run, method, a)
+}

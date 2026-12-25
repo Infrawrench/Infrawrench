@@ -1,0 +1,66 @@
+import { dateLabel } from "../../records"
+
+export func digestStatus(status: string) string {
+    if status == "succeeded" { return "Last digest delivered to every destination." }
+    if status == "partial" { return "Last digest only partly delivered." }
+    if status == "failed" { return "Last digest failed to send." }
+    if status == "no_targets" { return "The digest has nowhere to go." }
+    if status == "pending" { return "A digest is being sent…" }
+    return ""
+}
+
+export func digestHistory(raw: Json) string {
+    week := raw.text("lastSentWeekStart")
+    if digestStatus(raw.text("lastStatus")) == "" {
+        last := raw.text("lastSentAt")
+        if last == "" { return "" }
+        return "Last sent " + dateLabel(last,"instant") + (week == "" ? "" : " (week of " + week + ")") + "."
+    }
+    attempt := raw.text("lastAttemptAt")
+    retry := raw.text("nextAttemptAt")
+    var text = attempt == "" ? "No attempt yet" : "Last attempt " + dateLabel(attempt,"instant") + " (attempt " + raw.text("attemptCount") + ")"
+    if week != "" { text = text + " · week of " + week }
+    if retry != "" { text = text + " · retrying " + dateLabel(retry,"instant") }
+    return text + "."
+}
+
+[cfg(test)]
+mod tests {
+    import { dateText, systemLocale } from "std/intl"
+    import { isoMillis } from "std/time"
+    import { assertEq, assertNe } from "std/testing"
+
+    func localStamp(iso: string) string {
+        return dateText(isoMillis(iso), "instant", systemLocale(), "")
+    }
+
+    [test]
+    func digest_attempts_include_week_count_and_next_retry_in_local_time() {
+        earlier := "2026-12-21T08:30:00.000Z"
+        later := "2027-06-01T23:30:00.000Z"
+        earlierStamp := localStamp(earlier)
+        laterStamp := localStamp(later)
+        assertNe(earlierStamp, "")
+        assertNe(laterStamp, "")
+
+        status := Json {
+            lastStatus: "partial",
+            lastAttemptAt: earlier,
+            attemptCount: 2,
+            lastSentWeekStart: "2026-12-21",
+            nextAttemptAt: later,
+        }
+        assertEq(digestStatus("partial"), "Last digest only partly delivered.")
+        assertEq(
+            digestHistory(status),
+            "Last attempt " + earlierStamp + " (attempt 2) · week of 2026-12-21 · retrying " + laterStamp + ".",
+        )
+        assertEq(digestHistory(Json { lastStatus: "pending" }), "No attempt yet.")
+        assertEq(
+            digestHistory(Json { lastSentAt: earlier, lastSentWeekStart: "2026-12-21" }),
+            "Last sent " + earlierStamp + " (week of 2026-12-21).",
+        )
+        assertEq(digestHistory(Json { lastSentAt: later }), "Last sent " + laterStamp + ".")
+        assertEq(digestHistory(Json {}), "")
+    }
+}

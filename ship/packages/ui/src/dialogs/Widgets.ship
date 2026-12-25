@@ -1,0 +1,52 @@
+import { matchPath, routeParam } from "std/router"
+import { BudgetDialog } from "../components/dashboard/BudgetDialog"
+import { CardSettings } from "../components/dashboard/CardSettings"
+import { CostAnnotationModal } from "../components/dashboard/CostAnnotationModal"
+import { CostGraphConfigModal } from "../components/dashboard/CostGraphConfigModal"
+import { ReportPicker } from "../components/dashboard/ReportPicker"
+import { Workspace } from "../state/Workspace"
+
+export func WidgetDialogs(app: Workspace) {
+    dashboardRoute := matchPath("/dashboard/:dashboardId",app.nav.route) ? routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") : ""
+    return (
+        app.widgets.editModalKind == "annotation" && app.session.orgId != "" ? (
+                        <CostAnnotationModal org={app.session.orgId} token={app.session.token} session={app.widgets.annotationSession}
+                            annotation={app.widgets.annotationRecord} date={app.widgets.annotationDate} reportId="" reportName=""
+                            close={() => { app.widgets.annotationSession = ""; app.widgets.editModalKind = "" }}
+                            saved={() => {
+                                app.widgets.annotationSession = ""
+                                app.widgets.editModalKind = ""
+                                if dashboardRoute != "" { app.dashboard.graphRefresh = app.dashboard.graphRefresh + 1 } else if matchPath("/cost-canvases", app.nav.route) { app.tools.reload = app.tools.reload + 1 } else { app.costs.loaded = "" }
+                            }} />
+                    ) : (app.widgets.editModalKind == "budget" && (app.session.orgId != "" || matchPath("/costs",app.nav.route))) || (app.widgets.editModalKind == "budget-picker" && app.session.orgId != "") ? (
+                        <BudgetDialog org={app.session.orgId} token={app.session.token} session={app.costs.budgetSession} dashboard={app.widgets.editModalDashId}
+                            current={app.costs.budgetRecord} picker={app.widgets.editModalKind == "budget-picker"} cards={app.dashboard.cards}
+                            close={() => { app.widgets.editModalKind = ""; app.costs.budgetSession = "" }}
+                            saved={() => {
+                                if app.widgets.editModalDashId != "" && dashboardRoute == app.widgets.editModalDashId { app.dashboard.refresh = app.dashboard.refresh + 1 }
+                                if app.widgets.editModalDashId == "" { app.nav.toast = app.costs.budgetRecord == "" ? "Created budget" : "Updated budget" }
+                                app.widgets.editModalKind = ""
+                                app.costs.budgetSession = ""
+                                app.costs.loaded = ""
+                            }} />
+                    ) : app.widgets.editModalKind == "cost_report" && dashboardRoute == app.widgets.editModalDashId && app.session.orgId != "" ? (
+                        <ReportPicker org={app.session.orgId} token={app.session.token} dashboard={app.widgets.editModalDashId} instance={app.widgets.widgetSession} cards={app.dashboard.cards}
+                            close={() => { app.widgets.editModalKind = ""; app.widgets.widgetSession = "" }}
+                            saved={() => { app.widgets.editModalKind = ""; app.widgets.widgetSession = ""; app.dashboard.refresh = app.dashboard.refresh + 1 }} />
+                    ) : (app.widgets.editModalKind == "text" || app.widgets.editModalKind == "kpi" || app.widgets.editModalKind == "realized_savings") && dashboardRoute == app.widgets.editModalDashId && app.session.orgId != "" ? (
+                        <CardSettings org={app.session.orgId} token={app.session.token} dashboard={app.widgets.editModalDashId} instance={app.widgets.widgetSession}
+                            widget={app.widgets.editModalTargetId} kind={app.widgets.editModalKind} initialTitle={app.widgets.editModalTitle} initial={app.widgets.widgetConfig}
+                            close={() => { app.widgets.editModalKind = ""; app.widgets.widgetSession = "" }}
+                            saved={() => { app.widgets.editModalKind = ""; app.widgets.widgetSession = ""; app.dashboard.refresh = app.dashboard.refresh + 1 }} />
+                    ) : app.widgets.editModalKind == "cost_graph" && dashboardRoute == app.widgets.editModalDashId && app.session.orgId != "" ? (
+                        <CostGraphConfigModal org={app.session.orgId} token={app.session.token} dashboard={app.widgets.editModalDashId}
+                            instance={app.widgets.widgetSession} widget={app.widgets.editModalTargetId} initialTitle={app.widgets.editModalTitle} initial={app.widgets.widgetConfig}
+                            close={() => { app.widgets.editModalKind = ""; app.widgets.widgetSession = "" }}
+                            saved={() => {
+                                app.widgets.editModalKind = ""
+                                app.widgets.widgetSession = ""
+                                app.dashboard.refresh = app.dashboard.refresh + 1
+                            }} />
+                    ) : <div />
+    )
+}

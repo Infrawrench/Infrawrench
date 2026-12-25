@@ -1,0 +1,116 @@
+import { pushPath } from "std/router"
+import { uuid } from "std/crypto"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { PriceCatalogPanel } from "../components/catalog/Panel"
+import { CostCanvasesPanel } from "../components/costCanvases/Panel"
+import { CostReportsPanel } from "../components/costReports/Panel"
+import { InvoicesPanel } from "../components/invoices/Panel"
+import { invoiceRoute } from "../components/invoices/model"
+import { KubernetesPanel } from "../components/kubernetes/Panel"
+import { Workspace } from "../state/Workspace"
+import { openIssue } from "../state/actions"
+
+export func PriceCatalogRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <PriceCatalogPanel org={app.session.orgId} token={app.session.token} workspace={app.session.revision}
+            estimate={(data: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = data
+                app.dialog.kind = "create-resource"
+            }} />
+    )
+}
+
+export func InvoicesRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <InvoicesPanel org={app.session.orgId} token={app.session.token} route={app.nav.route} workspace={app.session.revision} revision={app.tools.reload}
+            write={hasOrgPermission(app.session.grants,"invoices:write")} issue={hasOrgPermission(app.session.grants,"invoices:issue")}
+            open={(id: string) => {
+                dest := invoiceRoute(id)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Invoices")
+            }}
+            modal={(data: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = data
+                app.dialog.kind = "invoice-modal"
+            }} />
+    )
+}
+
+export func EfficiencyRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <KubernetesPanel org={app.session.orgId} token={app.session.token} route={app.nav.route} workspace={app.session.revision} revision={app.tools.reload}
+            open={(dest: string) => {
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Kubernetes efficiency")
+            }}
+            modal={(data: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = data
+                app.dialog.kind = "efficiency-modal"
+            }} />
+    )
+}
+
+export func CostCanvasesRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <CostCanvasesPanel trackers={app.issues.trackers} onFile={(finding: Json) => {
+                if app.dialog.scope == dialogScopeKey { openIssue(app,finding) }
+            }}
+            org={app.session.orgId} token={app.session.token} route={app.nav.route} workspace={app.session.revision} revision={app.tools.reload}
+            stars={app.stars.items} starDisabled={!app.stars.ready || app.stars.saving} refreshChats={() => { app.chat.refresh = true }}
+            annotate={(date: string, annotation: string) => {
+                app.widgets.annotationDate = date
+                app.widgets.annotationRecord = annotation
+                app.widgets.annotationSession = uuid()
+                app.widgets.editModalKind = "annotation"
+            }}
+            star={(id: string, name: string) => {
+                if !app.stars.saving && app.stars.ready {
+                    app.stars.kind = "cost_canvas"
+                    app.stars.name = name
+                    app.stars.request = id
+                }
+            }}
+            open={(dest: string, title: string) => {
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,title)
+            }}
+            modal={(kind: string, data: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = data
+                app.dialog.kind = kind
+            }} />
+    )
+}
+
+export func CostReportsRoute(app: Workspace, dialogScopeKey: string) {
+    return (
+        <CostReportsPanel tracked={app.tools.reportExport} track={(previous: string, job: string) => {
+                if dialogScopeKey == app.dialog.scope && previous == app.tools.reportExport { app.tools.reportExport = job }
+            }} createRequest={app.tools.createTarget == "cost-reports" ? app.tools.create : ""} reset={app.tools.reportUpdate} starDisabled={!app.stars.ready || app.stars.saving} org={app.session.orgId} token={app.session.token} workspace={app.session.revision} revision={app.tools.reload} route={app.nav.route} stars={app.stars.items}
+            star={(id: string, name: string) => {
+                if !app.stars.saving && app.stars.ready {
+                    app.stars.kind = "cost_report"
+                    app.stars.name = name
+                    app.stars.request = id
+                }
+            }}
+            open={(dest: string, title: string) => {
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,title)
+            }}
+            modal={(kind: string, data: string) => {
+                if dialogScopeKey != app.dialog.scope || app.dialog.kind != "" { return }
+                app.dialog.instance = uuid()
+                app.dialog.payload = data
+                app.dialog.kind = kind
+            }} />
+    )
+}

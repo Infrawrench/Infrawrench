@@ -1,0 +1,57 @@
+import { includes } from "std/collections"
+import { contains, toLower, trim } from "std/str"
+
+export struct SettingGroup {
+    name: string
+    rows: Json[]
+}
+
+// The settings that match, under their groups in the order the provider gave.
+export func settingGroups(settings: Json[], search: string) SettingGroup[] {
+    wanted := toLower(trim(search))
+    var names: string[] = []
+    var shown: Json[] = []
+    for row in settings {
+        if wanted != "" && !contains(toLower(row.text("label") + "\n" + row.text("id") + "\n" + row.text("group")), wanted) { continue }
+        shown.push(row)
+        if !includes(names, row.text("group")) { names.push(row.text("group")) }
+    }
+    var groups: SettingGroup[] = []
+    for name in names {
+        var rows: Json[] = []
+        for row in shown { if row.text("group") == name { rows.push(row) } }
+        groups.push(SettingGroup { name, rows })
+    }
+    return groups
+}
+
+// The settings somebody changed, as the provider takes them.
+export func changedSettings(settings: Json[], values: Json) Json[] {
+    var changed: Json[] = []
+    for row in settings {
+        value := values.get(row.text("id"))
+        if row.text("control") != "readonly" && value.kind() == "string" && value.asText() != row.text("value") { changed.push(Json { id: row.text("id"), value }) }
+    }
+    return changed
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func only_changed_settings_are_sent() {
+        settings := [Json { id: "a", value: "on", control: "toggle" }, Json { id: "b", value: "1", control: "number" }, Json { id: "c", value: "x", control: "readonly" }]
+        changed := changedSettings(settings, Json { a: "on", b: "", c: "y" })
+        assertEq(changed.length, 1)
+        assertEq(changed[0].encode(), "{\"id\":\"b\",\"value\":\"\"}")
+    }
+
+    [test]
+    func settings_are_found_by_group() {
+        settings := [Json { id: "a", label: "TLS", group: "Security" }, Json { id: "b", label: "Name" }, Json { id: "c", label: "Bots", group: "Security" }]
+        assertEq(settingGroups(settings, "").length, 2)
+        assertEq(settingGroups(settings, "secur")[0].rows.length, 2)
+        assertEq(settingGroups(settings, "none").length, 0)
+    }
+}

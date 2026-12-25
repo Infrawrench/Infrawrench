@@ -1,0 +1,857 @@
+import { jsonValue, readJson } from "std/json"
+import { join, split, trim } from "std/str"
+import { finite, fixed, floor, round, parseNumber } from "std/math"
+import { now, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { numberText } from "std/intl"
+import { includes } from "std/collections"
+import {
+    formatBytes,
+    joinSubtitle,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { defaultMetricsWindowMs } from "./metrics"
+import { serviceProducts } from "./products"
+
+export func billingKey() string { return "__billing__" }
+export func totalsKey() string { return "__totals24h__" }
+export func realtimeKey() string { return "__realtime__" }
+export func versionsKey() string { return "__versions__" }
+export func storeServicesKey() string { return "__storeServices__" }
+
+func manageBase() string { return "https://manage.fastly.com" }
+
+func formatMoney(val: Json, currency: string) string {
+    ccy := currency != "" ? currency : "USD"
+    var n = 0
+    if val.kind() == "number" {
+        n = val.asNum()
+    } else if val.kind() == "string" {
+        n = parseNumber(val.asText())
+    } else {
+        return ""
+    }
+    if !finite(n) { return "" }
+    formatted := numberText(n, "en-US", ccy, -1, -1)
+    return formatted != "" ? formatted : fixed(n, 2) + " " + ccy
+}
+
+func formatCount(n: number) string {
+    if !finite(n) { return "0" }
+    formatted := numberText(round(n), "en-US", "", 0, 0)
+    return formatted != "" ? formatted : "" + round(n)
+}
+
+func kvNode(pairs: Json[]) Json {
+    var items: Json[] = []
+    for pair in pairs {
+        val := pair.get("value")
+        if !val.present() || val.kind() == "null" { continue }
+        text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+        if text == "" { continue }
+        var item = Json { key: pair.text("key"), value: text }
+        if pair.flag("copyable") { item = item.set("copyable", jsonValue(true)) }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvPair(key: string, value: Json) Json {
+    return Json { key, value }
+}
+
+func kvCopy(key: string, value: Json) Json {
+    return Json { key, value, copyable: true }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        variant: "ghost",
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func parseJsonStr(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.present() ? parsed : jsonValue(null)
+}
+
+func softPurgeField() Json {
+    return Json {
+        key: "soft",
+        label: "Purge type",
+        kind: "select",
+        required: true,
+        defaultValue: "hard",
+        options: [
+            Json { id: "hard", label: "Instant purge (remove from cache)" },
+            Json { id: "soft", label: "Soft purge (mark stale, serve while revalidating)" }
+        ]
+    }
+}
+
+export func purgeUrlAction(defaultHost: string) Json {
+    placeholder := defaultHost != "" ? "https://" + defaultHost + "/path/to/object" : "https://www.example.com/path"
+    return Json {
+        kind: "action",
+        label: "Purge URL…",
+        action: Json {
+            "type": "prompt-nosql-command",
+            command: "purge-url",
+            title: "Purge a URL",
+            description: "Removes one URL from Fastly's cache on every POP, whichever service cached it. The next request fetches it from your origin again.",
+            fields: [
+                Json {
+                    key: "url",
+                    label: "URL",
+                    kind: "text",
+                    required: true,
+                    placeholder
+                },
+                softPurgeField()
+            ],
+            submitLabel: "Purge"
+        }
+    }
+}
+
+func serviceActions(r: Json, versions: Json[]) Json[] {
+    fields := r.get("fields")
+    domainsParts := split(fields.text("domains"), ",")
+    firstDomain := domainsParts.length > 0 ? trim(domainsParts[0]) : ""
+    active := fields.num("activeVersion")
+    var enabledList: string[] = []
+    for p in split(fields.text("products"), ",") {
+        t := trim(p)
+        if t != "" && !includes(enabledList, t) { enabledList.push(t) }
+    }
+    svcType := fields.text("type")
+    var products: Json[] = []
+    for p in serviceProducts() {
+        stVal := p.get("serviceTypes")
+        if stVal.kind() == "array" {
+            var allowed = false
+            for s in stVal.list() {
+                if s.asText() == svcType { allowed = true }
+            }
+            if !allowed { continue }
+        }
+        products.push(p)
+    }
+
+    var actions: Json[] = [
+        purgeUrlAction(firstDomain),
+        Json {
+            kind: "action",
+            label: "Purge surrogate keys…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "purge-keys",
+                title: "Purge by surrogate key",
+                description: "Removes every object tagged with any of these surrogate keys from this service's cache.",
+                fields: [
+                    Json {
+                        key: "keys",
+                        label: "Surrogate keys",
+                        kind: "string-list",
+                        required: true,
+                        description: "One key per row, exactly as your origin sends them in Surrogate-Key."
+                    },
+                    softPurgeField()
+                ],
+                submitLabel: "Purge"
+            }
+        },
+        Json {
+            kind: "action",
+            label: "Purge everything",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "purge-all",
+                destructive: true,
+                confirmMessage: "Purge everything from " + r.text("displayName") + "? Every cached object is removed at once, so all traffic goes to your origin until the cache refills.",
+                successMessage: "Everything was purged from this service's cache."
+            }
+        }
+    ]
+
+    if versions.length > 0 {
+        var defVer = "" + versions[0].asNum()
+        for v in versions {
+            if v.asNum() != active {
+                defVer = "" + v.asNum()
+                break
+            }
+        }
+        var verOpts: Json[] = []
+        for v in versions {
+            vn := v.asNum()
+            verOpts.push(Json {
+                id: "" + vn,
+                label: vn == active ? "Version " + vn + " (active)" : "Version " + vn
+            })
+        }
+        actions.push(Json {
+            kind: "action",
+            label: "Activate version…",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "activate-version",
+                title: "Activate a version",
+                description: "The version you pick starts serving traffic within seconds and the current active version is deactivated.",
+                fields: [
+                    Json {
+                        key: "version",
+                        label: "Version",
+                        kind: "select",
+                        required: true,
+                        defaultValue: defVer,
+                        options: verOpts
+                    }
+                ],
+                submitLabel: "Activate"
+            }
+        })
+    }
+
+    if active > 0 {
+        actions.push(Json {
+            kind: "action",
+            label: "Clone active version",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "clone-active",
+                successMessage: "A new draft version was created from the active version."
+            }
+        })
+    }
+
+    var prodOpts: Json[] = []
+    for p in products {
+        lbl := p.text("label")
+        prodOpts.push(Json {
+            id: p.text("id"),
+            label: includes(enabledList, lbl) ? lbl + " (enabled)" : lbl
+        })
+    }
+    enabledText := enabledList.length > 0 ? join(enabledList, ", ") : "none"
+    actions.push(Json {
+        kind: "action",
+        label: "Products…",
+        action: Json {
+            "type": "prompt-nosql-command",
+            command: "set-product",
+            title: "Turn a product on or off",
+            description: "Products are billed separately once enabled. Enabled now: " + enabledText + ".",
+            fields: [
+                Json {
+                    key: "product",
+                    label: "Product",
+                    kind: "select",
+                    required: true,
+                    defaultValue: products.length > 0 ? products[0].text("id") : "",
+                    options: prodOpts
+                },
+                Json {
+                    key: "state",
+                    label: "Change",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "enable",
+                    options: [
+                        Json { id: "enable", label: "Enable" },
+                        Json { id: "disable", label: "Disable" }
+                    ]
+                }
+            ],
+            submitLabel: "Apply"
+        }
+    })
+
+    if active > 0 {
+        actions.push(Json {
+            kind: "action",
+            label: "Deactivate",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "deactivate",
+                destructive: true,
+                confirmMessage: "Deactivate version " + active + " of " + r.text("displayName") + "? The service stops serving traffic for its domains until a version is activated again.",
+                successMessage: "The active version was deactivated."
+            }
+        })
+    }
+
+    actions.push(openUrlAction("Open in Fastly", manageBase() + "/configure/services/" + encodeUrlComponent(r.text("externalId"))))
+    return actions
+}
+
+func trafficSection(title: string, totals: Json) Json {
+    if totals.kind() != "object" { return jsonValue(null) }
+    hrVal := totals.get("hitRatio")
+    hrText := hrVal.kind() == "number" ? fixed(hrVal.asNum(), 1) + "%" : ""
+    return sectionNode(title, [
+        kvNode([
+            kvPair("Requests", jsonValue(formatCount(totals.num("requests")))),
+            kvPair("Bandwidth", jsonValue(formatBytes(totals.num("bandwidth")))),
+            kvPair("Cache hit ratio", jsonValue(hrText)),
+            kvPair("4xx responses", jsonValue(formatCount(totals.num("status4xx")))),
+            kvPair("5xx responses", jsonValue(formatCount(totals.num("status5xx")))),
+            kvPair("Errors", jsonValue(formatCount(totals.num("errors"))))
+        ])
+    ])
+}
+
+func renderService(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    versionsVal := parseJsonStr(outputs.text(versionsKey()))
+    var versions: Json[] = []
+    if versionsVal.kind() == "array" { versions = versionsVal.list() }
+    totals := parseJsonStr(outputs.text(totalsKey()))
+    live := parseJsonStr(outputs.text(realtimeKey()))
+    isCompute := fields.text("type") == "wasm"
+    hasActive := fields.num("activeVersion") > 0
+    paused := fields.flag("paused")
+
+    var sections: Json[] = [
+        sectionNode("Service", [
+            kvNode([
+                kvPair("Name", fields.get("name")),
+                kvPair("Type", jsonValue(isCompute ? "Compute" : "Delivery (VCL)")),
+                kvCopy("Service ID", fields.get("serviceId")),
+                kvPair("Active version", hasActive ? fields.get("activeVersion") : jsonValue("None")),
+                kvPair("Latest version", fields.get("latestVersion")),
+                kvPair("Domains", fields.get("domains")),
+                kvPair("Backends", fields.get("backendCount")),
+                kvPair("Products", fields.get("products")),
+                kvPair("Paused", paused ? jsonValue(true) : jsonValue("")),
+                kvPair("Comment", fields.get("comment")),
+                kvPair("Created", fields.get("createdAt")),
+                kvPair("Updated", fields.get("updatedAt"))
+            ])
+        ])
+    ]
+
+    if live.kind() == "object" {
+        hrVal := live.get("hitRatio")
+        hrText := hrVal.kind() == "number" ? fixed(hrVal.asNum(), 1) + "%" : ""
+        sections.push(sectionNode("Live (last " + live.num("seconds") + " seconds)", [
+            kvNode([
+                kvPair("Requests per second", jsonValue(fixed(live.num("requestsPerSecond"), 1))),
+                kvPair("Delivered per second", jsonValue(formatBytes(live.num("bytesPerSecond")))),
+                kvPair("Cache hit ratio", jsonValue(hrText)),
+                kvPair("5xx per second", jsonValue(fixed(live.num("status5xxPerSecond"), 2))),
+                kvPair("Errors per second", jsonValue(fixed(live.num("errorsPerSecond"), 2)))
+            ])
+        ]))
+    }
+
+    traffic := trafficSection("Last 24 hours", totals)
+    if traffic.present() { sections.push(traffic) }
+
+    if paused {
+        sections.push(sectionNode("Paused", [
+            mutedNode("Fastly paused this service after a long period without traffic. It resumes when you activate a version.")
+        ]))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([
+            isCompute ? "Compute service" : "Delivery service",
+            hasActive ? "v" + fields.num("activeVersion") : "inactive"
+        ]),
+        status: Json {
+            kind: "status-dot",
+            status: hasActive ? (paused ? "degraded" : "healthy") : "unknown",
+            label: hasActive ? (paused ? "Paused" : "Active") : "No active version"
+        },
+        sections,
+        headerActions: serviceActions(r, versions)
+    }
+}
+
+func renderAccount(r: Json) Json {
+    fields := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    billing := parseJsonStr(outputs.text(billingKey()))
+    totals := parseJsonStr(outputs.text(totalsKey()))
+    var ccy = billing.kind() == "object" ? billing.text("currency") : ""
+    if ccy == "" { ccy = fields.text("currency") }
+    if ccy == "" { ccy = "USD" }
+
+    var sections: Json[] = [
+        sectionNode("Account", [
+            kvNode([
+                kvPair("Name", fields.get("name")),
+                kvCopy("Customer ID", fields.get("customerId")),
+                kvPair("Pricing plan", fields.get("pricingPlan")),
+                kvPair("Services", fields.get("serviceCount")),
+                kvPair("Token owner", fields.get("userLogin")),
+                kvPair("Owner role", fields.get("userRole")),
+                kvPair("Token scope", fields.get("tokenScope"))
+            ])
+        ])
+    ]
+
+    if billing.kind() == "object" {
+        mtdByProd := billing.rows("monthToDateByProduct")
+        var mtdChildren: Json[] = [
+            kvNode([kvPair("Month to date", jsonValue(formatMoney(billing.get("monthToDate"), ccy)))])
+        ]
+        if mtdByProd.length > 0 {
+            var prodRows: Json[] = []
+            for p in mtdByProd {
+                prodRows.push(Json {
+                    cells: Json {
+                        product: p.text("product"),
+                        line: p.text("productLine"),
+                        amount: formatMoney(p.get("amount"), ccy)
+                    }
+                })
+            }
+            mtdChildren.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "product", label: "Product", width: "wide" },
+                    Json { key: "line", label: "Product line" },
+                    Json { key: "amount", label: "Amount" }
+                ],
+                rows: prodRows
+            })
+        } else {
+            mtdChildren.push(mutedNode("No charges yet this month."))
+        }
+        sections.push(sectionNode("This month's bill so far", mtdChildren))
+
+        usage := billing.rows("usage")
+        if usage.length > 0 {
+            var uRows: Json[] = []
+            var ui = 0
+            for ui < usage.length && ui < 100 {
+                u := usage[ui]
+                qtyText := numberText(u.num("quantity"), "en-US", "", -1, 3)
+                if qtyText == "" { qtyText = "" + u.num("quantity") }
+                unitSuffix := u.text("unit") != "" ? " " + u.text("unit") : ""
+                uRows.push(Json {
+                    cells: Json {
+                        product: u.text("productId"),
+                        name: u.text("name"),
+                        quantity: qtyText + unitSuffix
+                    }
+                })
+                ui = ui + 1
+            }
+            sections.push(sectionNode("Billable usage this month", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "product", label: "Product", width: "narrow" },
+                        Json { key: "name", label: "Usage", width: "wide" },
+                        Json { key: "quantity", label: "Quantity" }
+                    ],
+                    rows: uRows
+                }
+            ]))
+        }
+
+        invoices := billing.rows("invoices")
+        if invoices.length > 0 {
+            var invRows: Json[] = []
+            for inv in invoices {
+                stmt := inv.text("statementNumber") != "" ? inv.text("statementNumber") : inv.text("invoiceId")
+                invRows.push(Json {
+                    cells: Json {
+                        month: inv.text("month"),
+                        total: formatMoney(inv.get("total"), inv.text("currency")),
+                        posted: inv.text("postedOn"),
+                        statement: stmt
+                    }
+                })
+            }
+            sections.push(sectionNode("Invoices", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "month", label: "Month" },
+                        Json { key: "total", label: "Total" },
+                        Json { key: "posted", label: "Posted" },
+                        Json { key: "statement", label: "Statement", mono: true }
+                    ],
+                    rows: invRows
+                }
+            ]))
+        } else {
+            sections.push(sectionNode("Invoices", [mutedNode("No posted invoices in the last 12 months.")]))
+        }
+    } else {
+        sections.push(sectionNode("Billing", [
+            mutedNode("Billing is not readable with this token. Invoices and the month-to-date bill need a token whose owner has the Billing or Superuser role.")
+        ]))
+    }
+
+    traffic := trafficSection("Traffic, last 24 hours (all services)", totals)
+    if traffic.present() { sections.push(traffic) }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Fastly account", fields.text("pricingPlan")]),
+        status: Json { kind: "status-dot", status: "healthy", label: "Connected" },
+        sections,
+        headerActions: [
+            purgeUrlAction(""),
+            openUrlAction("Billing in Fastly", manageBase() + "/account/billing")
+        ]
+    }
+}
+
+func renderVersion(r: Json) Json {
+    fields := r.get("fields")
+    active := fields.flag("active")
+    locked := fields.flag("locked")
+    var actions: Json[] = []
+    if !active {
+        actions.push(Json {
+            kind: "action",
+            label: "Activate",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "activate",
+                confirmMessage: "Activate version " + fields.num("number") + "? It starts serving traffic within seconds and replaces the current active version.",
+                successMessage: "Version activated."
+            }
+        })
+    }
+    actions.push(Json {
+        kind: "action",
+        label: "Clone",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "clone",
+            successMessage: "A new draft version was created from this one."
+        }
+    })
+    actions.push(Json {
+        kind: "action",
+        label: "Validate",
+        action: Json {
+            "type": "plugin-action",
+            actionId: "validate",
+            successMessage: "Fastly found no errors in this version."
+        }
+    })
+    if !locked {
+        actions.push(Json {
+            kind: "action",
+            label: "Lock",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "lock",
+                confirmMessage: "Lock this version? A locked version can no longer be edited; clone it to make changes.",
+                successMessage: "Version locked."
+            }
+        })
+    }
+    if active {
+        actions.push(Json {
+            kind: "action",
+            label: "Deactivate",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "deactivate",
+                destructive: true,
+                confirmMessage: "Deactivate this version? The service stops serving traffic until a version is activated.",
+                successMessage: "Version deactivated."
+            }
+        })
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Service version", fields.text("serviceName")]),
+        status: Json {
+            kind: "status-dot",
+            status: active ? "healthy" : "info",
+            label: active ? "Active" : (locked ? "Locked" : "Draft")
+        },
+        sections: [
+            sectionNode("Version", [
+                kvNode([
+                    kvPair("Service", fields.get("serviceName")),
+                    kvPair("Number", fields.get("number")),
+                    kvPair("Active", jsonValue(active)),
+                    kvPair("Locked", jsonValue(locked)),
+                    kvPair("Comment", fields.get("comment")),
+                    kvPair("Created", fields.get("createdAt")),
+                    kvPair("Updated", fields.get("updatedAt"))
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func expiryStatus(iso: string) Json {
+    if iso == "" {
+        return Json { status: "unknown", label: "No expiry reported" }
+    }
+    ms := isoMillis(iso)
+    if !finite(ms) {
+        return Json { status: "unknown", label: "No expiry reported" }
+    }
+    days := floor((ms - now()) / 86400000)
+    if days < 0 { return Json { status: "error", label: "Expired" } }
+    if days <= 14 { return Json { status: "degraded", label: "Expires in " + days + " days" } }
+    return Json { status: "healthy", label: "Expires in " + days + " days" }
+}
+
+func simpleView(r: Json, subtitle: string, rows: Json[]) Json {
+    return Json {
+        title: r.text("displayName"),
+        subtitle,
+        sections: [sectionNode(subtitle, [kvNode(rows)])]
+    }
+}
+
+export func renderFastlyDetail(r: Json, resourceTypes: Json[]) Json {
+    fields := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    var schema = Json {}
+
+    if typeId == "account" {
+        schema = renderAccount(r)
+    } else if typeId == "service" {
+        schema = renderService(r)
+    } else if typeId == "service-version" {
+        schema = renderVersion(r)
+    } else if typeId == "domain" {
+        schema = simpleView(r, "Domain", [
+            kvCopy("Domain", fields.get("name")),
+            kvPair("Service", fields.get("serviceName")),
+            kvPair("Version", fields.get("version")),
+            kvPair("Comment", fields.get("comment"))
+        ])
+        schema = schema.set("headerActions", jsonValue([openUrlAction("Open", "https://" + fields.text("name"))]))
+    } else if typeId == "backend" {
+        useSsl := fields.flag("useSsl")
+        schema = simpleView(r, "Backend", [
+            kvCopy("Address", fields.get("address")),
+            kvPair("Port", fields.get("port")),
+            kvPair("TLS to origin", fields.get("useSsl")),
+            kvPair("Verify certificate", fields.get("sslCheckCert")),
+            kvPair("Certificate hostname", fields.get("sslCertHostname")),
+            kvPair("SNI hostname", fields.get("sslSniHostname")),
+            kvPair("Override host", fields.get("overrideHost")),
+            kvPair("Shield POP", fields.get("shield")),
+            kvPair("Health check", fields.get("healthcheck")),
+            kvPair("Minimum TLS", fields.get("minTlsVersion")),
+            kvPair("Connect timeout (ms)", fields.get("connectTimeout")),
+            kvPair("First byte timeout (ms)", fields.get("firstByteTimeout")),
+            kvPair("Between bytes timeout (ms)", fields.get("betweenBytesTimeout")),
+            kvPair("Max connections", fields.get("maxConn")),
+            kvPair("Weight", fields.get("weight")),
+            kvPair("Auto load balance", fields.get("autoLoadbalance")),
+            kvPair("Service", fields.get("serviceName")),
+            kvPair("Version", fields.get("version"))
+        ])
+        schema = schema.set("status", Json {
+            kind: "status-dot",
+            status: useSsl ? "healthy" : "degraded",
+            label: useSsl ? "TLS to origin" : "Plain HTTP to origin"
+        })
+    } else if typeId == "logging-endpoint" {
+        schema = simpleView(r, "Logging endpoint", [
+            kvPair("Destination type", fields.get("kind")),
+            kvCopy("Destination", fields.get("destination")),
+            kvPair("Placement", fields.get("placement")),
+            kvPair("Condition", fields.get("responseCondition")),
+            kvPair("Format version", fields.get("formatVersion")),
+            kvPair("Service", fields.get("serviceName")),
+            kvPair("Version", fields.get("version"))
+        ])
+        fmtText := fields.text("format")
+        if fmtText != "" {
+            var secs = schema.rows("sections")
+            secs.push(sectionNode("Log format", [
+                Json { kind: "text", variant: "mono", content: fmtText, copyable: true }
+            ]))
+            schema = schema.set("sections", jsonValue(secs))
+        }
+    } else if typeId == "dictionary" {
+        writeOnly := fields.flag("writeOnly")
+        schema = simpleView(r, "Edge dictionary", [
+            kvPair("Name", fields.get("name")),
+            kvPair("Items", fields.get("itemCount")),
+            kvPair("Write-only", fields.get("writeOnly")),
+            kvPair("Service", fields.get("serviceName")),
+            kvCopy("Dictionary ID", fields.get("dictionaryId")),
+            kvPair("Updated", fields.get("updatedAt"))
+        ])
+        dictHelp := writeOnly ? "This dictionary is write-only: you can add, change and remove items, but Fastly never returns their values." : "Changes apply to the dictionary immediately, without activating a new service version."
+        schema = schema.set("kvBrowser", Json {
+            namespaceLabel: fields.text("name"),
+            defaultPageSize: 100,
+            helpText: dictHelp
+        })
+    } else if typeId == "kv-store" {
+        schema = simpleView(r, "KV store", [
+            kvPair("Name", fields.get("name")),
+            kvCopy("Store ID", fields.get("storeId")),
+            kvPair("Created", fields.get("createdAt")),
+            kvPair("Updated", fields.get("updatedAt"))
+        ])
+        schema = schema.set("kvBrowser", Json {
+            namespaceLabel: fields.text("name"),
+            defaultPageSize: 100,
+            helpText: "Writes are visible to Compute services within seconds, on every POP."
+        })
+    } else if typeId == "config-store" {
+        svcArr := parseJsonStr(r.get("resolvedOutputs").text(storeServicesKey()))
+        var linkedVal = fields.get("services")
+        if svcArr.kind() == "array" {
+            var svcNames: string[] = []
+            for item in svcArr.list() {
+                if item.asText() != "" { svcNames.push(item.asText()) }
+            }
+            linkedVal = jsonValue(svcNames.length > 0 ? join(svcNames, ", ") : "None")
+        }
+        schema = simpleView(r, "Config store", [
+            kvPair("Name", fields.get("name")),
+            kvCopy("Store ID", fields.get("storeId")),
+            kvPair("Items", fields.get("itemCount")),
+            kvPair("Linked services", linkedVal),
+            kvPair("Created", fields.get("createdAt")),
+            kvPair("Updated", fields.get("updatedAt"))
+        ])
+        schema = schema.set("kvBrowser", Json {
+            namespaceLabel: fields.text("name"),
+            defaultPageSize: 100,
+            helpText: "Items apply to linked services immediately."
+        })
+    } else if typeId == "secret-store" {
+        schema = simpleView(r, "Secret store", [
+            kvPair("Name", fields.get("name")),
+            kvCopy("Store ID", fields.get("storeId")),
+            kvPair("Created", fields.get("createdAt"))
+        ])
+        var secs = schema.rows("sections")
+        secs.push(sectionNode("Secrets", [
+            mutedNode("Fastly never returns secret values, so they are not listed here. Manage them with the Fastly CLI or console.")
+        ]))
+        schema = schema.set("sections", jsonValue(secs))
+    } else if typeId == "tls-certificate" {
+        st := expiryStatus(fields.text("notAfter"))
+        schema = simpleView(r, "TLS certificate", [
+            kvPair("Issued to", fields.get("issuedTo")),
+            kvPair("Issuer", fields.get("issuer")),
+            kvPair("Domains", fields.get("domains")),
+            kvPair("Valid from", fields.get("notBefore")),
+            kvPair("Expires", fields.get("notAfter")),
+            kvCopy("Serial number", fields.get("serialNumber")),
+            kvPair("Signature algorithm", fields.get("signatureAlgorithm")),
+            kvPair("Rotation recommended", fields.get("replace")),
+            kvPair("Uploaded", fields.get("createdAt"))
+        ])
+        schema = schema.set("status", Json {
+            kind: "status-dot",
+            status: st.text("status"),
+            label: st.text("label")
+        })
+    } else if typeId == "tls-subscription" {
+        st := expiryStatus(fields.text("notAfter"))
+        state := fields.text("state")
+        schema = simpleView(r, "TLS subscription", [
+            kvPair("Common name", fields.get("commonName")),
+            kvPair("Domains", fields.get("domains")),
+            kvPair("Certificate authority", fields.get("certificateAuthority")),
+            kvPair("State", jsonValue(state)),
+            kvPair("Order in progress", fields.get("hasActiveOrder")),
+            kvPair("Certificate expires", fields.get("notAfter")),
+            kvPair("Created", fields.get("createdAt")),
+            kvPair("Updated", fields.get("updatedAt"))
+        ])
+        var statusDot = Json {
+            kind: "status-dot",
+            status: st.text("status"),
+            label: st.text("label")
+        }
+        if state == "failed" {
+            statusDot = Json { kind: "status-dot", status: "error", label: "Failed" }
+        } else if state == "pending" || state == "processing" {
+            statusDot = Json { kind: "status-dot", status: "provisioning", label: state }
+        }
+        schema = schema.set("status", statusDot)
+    } else if typeId == "api-token" {
+        current := fields.flag("current")
+        servicesLabel := fields.text("services") != "" ? fields.text("services") : "All services"
+        expiresLabel := fields.text("expiresAt") != "" ? fields.text("expiresAt") : "Never"
+        schema = simpleView(r, "API token", [
+            kvPair("Name", fields.get("name")),
+            kvPair("Scope", fields.get("scope")),
+            kvPair("Limited to services", jsonValue(servicesLabel)),
+            kvPair("Created", fields.get("createdAt")),
+            kvPair("Last used", fields.get("lastUsedAt")),
+            kvPair("Last used from", fields.get("lastIp")),
+            kvPair("Expires", jsonValue(expiresLabel)),
+            kvPair("Used by this account", jsonValue(current))
+        ])
+        var actions: Json[] = []
+        if !current {
+            actions.push(Json {
+                kind: "action",
+                label: "Revoke",
+                variant: "danger",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "revoke",
+                    destructive: true,
+                    confirmMessage: "Revoke the token \"" + r.text("displayName") + "\"? Anything using it stops working immediately.",
+                    successMessage: "Token revoked."
+                }
+            })
+        }
+        schema = schema.set("headerActions", jsonValue(actions))
+    } else {
+        var pairs: Json[] = []
+        for k in fields.keys() {
+            pairs.push(kvPair(k, fields.get(k)))
+        }
+        schema = simpleView(r, typeId, pairs)
+    }
+
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, defaultMetricsWindowMs())
+}
+
+export func renderFastlySidebar(r: Json) Json {
+    fields := r.get("fields")
+    typeId := r.text("resourceTypeId")
+    var status = ""
+    if typeId == "service" {
+        status = fields.num("activeVersion") > 0 ? "healthy" : "unknown"
+    } else if typeId == "tls-certificate" || typeId == "tls-subscription" {
+        status = expiryStatus(fields.text("notAfter")).text("status")
+    }
+    var label = r.text("displayName")
+    if label == "" { label = r.text("externalId") }
+    if label == "" { label = r.text("id") }
+    var out = Json { id: r.text("id"), label }
+    if status != "" {
+        out = out.set("status", Json { kind: "status-dot", status })
+    }
+    return out
+}

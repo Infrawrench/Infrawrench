@@ -1,0 +1,50 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { pinnedResourceIds } from "@infrawrench/ship-ui-core/desktop/dashboard"
+import { resourceDeclarations } from "@infrawrench/ship-plugins/catalog"
+import { infrawrenchDbPath } from "@infrawrench/ship-ui-core"
+import { changeDashboardPin, createDashboardSmart } from "@infrawrench/ship-ui-core/dashboards"
+import { AccountRow, DashboardRow, ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { inventorySections } from "./categories"
+import { itemBy, setText } from "../services/form"
+
+export func inventory(account: AccountRow, resources: ResourceRow[], query: string, local: bool) string {
+    types := resourceDeclarations(account.pluginId)
+    if types == "" { return "{\"error\":\"This plugin isn’t installed.\"}" }
+    return inventorySections(types,account,resources,query,local).encode()
+}
+
+export func activeCategory(result: string, id: string) string {
+    sections := jsonSubArray(result,"sections")
+    selected := itemBy(sections,"id",id)
+    if selected != "" { return selected }
+    return itemBy(sections,"id",jsonField(result,"initial"))
+}
+
+export func createPayload(account: AccountRow, section: string) string {
+    var payload = setText("{}","accountId",account.id)
+    payload = setText(payload,"pluginId",account.pluginId)
+    payload = setText(payload,"resourceTypeId",jsonField(section,"id"))
+    return setText(payload,"typeName",jsonField(section,"name"))
+}
+
+export func localPins() string[] {
+    return pinnedResourceIds(infrawrenchDbPath())
+}
+
+export func changePin(org: string, token: string, dashboards: DashboardRow[], rid: string, add: bool) string {
+    if !add {
+        var problem = ""
+        for dashboard in dashboards {
+            status := changeDashboardPin(org,token,dashboard.id,"resource",rid,false)
+            if status != "ok" { problem = status }
+        }
+        return problem == "" ? "ok" : problem
+    }
+    var home = ""
+    for dashboard in dashboards {
+        if dashboard.isDefault { home = dashboard.id }
+    }
+    if home == "" { home = createDashboardSmart(org,token,"Home").id }
+    if home == "" { return "Could not create the Home dashboard." }
+    return changeDashboardPin(org,token,home,"resource",rid,true)
+}

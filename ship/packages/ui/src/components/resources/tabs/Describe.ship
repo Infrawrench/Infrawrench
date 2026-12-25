@@ -1,0 +1,49 @@
+import { copyText } from "std/app"
+import { toUpper } from "std/str"
+import { Target } from "../../consoles/model"
+import { askResource } from "./ask"
+import { Failed, Waiting, bar, heading, quiet } from "./look"
+
+// What the provider's own tool would say about the resource.
+export func Describe(target: Target, scope: string, language: string) {
+    var current = ""
+    var text = ""
+    var loading = false
+    var problem = ""
+    var copied = false
+    load := () => {
+        loading = true
+        problem = ""
+        copied = false
+        mine := scope
+        spawn (() => {
+            answer := askResource(target, "describe", Json {})
+            if current != mine { return }
+            loading = false
+            problem = answer.problem
+            text = answer.value.text("text")
+        })()
+    }
+    if current != scope {
+        current = scope
+        text = ""
+        load()
+    }
+    if loading { return <Waiting text="Loading describe…" /> }
+    if problem != "" { return <Failed text={problem} retry={() => { load() }} /> }
+    return (
+        <div class="flex flex-col flex-1 min-h-0 overflow-hidden">
+            <div class={bar()}>
+                <span class={heading()}>{toUpper("Describe")}</span>
+                <span class="text-xs text-on-surface-faint bg-surface-overlay rounded px-1.5 py-0.5">{language == "" ? "text" : language}</span>
+                <div class="ml-auto flex items-center gap-2">
+                    <button class={quiet()} onClick={() => { copied = copyText(text) }}>{copied ? "Copied" : "Copy"}</button>
+                    <button class={quiet()} onClick={() => { load() }}>Reload</button>
+                </div>
+            </div>
+            <div class="flex-1 min-h-0 overflow-auto bg-surface-sunken p-4" tabIndex={0} ariaLabel="Describe">
+                <pre class="font-mono select-text text-xs leading-[19.5px] text-on-surface whitespace-pre">{text}</pre>
+            </div>
+        </div>
+    )
+}

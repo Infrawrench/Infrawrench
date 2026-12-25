@@ -1,0 +1,482 @@
+import { jsonValue, readJson } from "std/json"
+import { stripPrefix } from "std/str"
+import {
+    camelToTitle,
+    joinSubtitle,
+    pathEncode,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+export func cmdScale() string { return "scale" }
+export func cmdDispatch() string { return "dispatch" }
+export func cmdRevert() string { return "revert" }
+export func cmdDrain() string { return "drain" }
+export func cmdEditRules() string { return "edit-rules" }
+export func cmdSignal() string { return "signal" }
+
+func fieldsNode(r: Json, types: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var labelMap = Json {}
+    for t in types {
+        if t.text("id") == rtId {
+            for fd in t.rows("fields") {
+                labelMap = labelMap.set(fd.text("key"), jsonValue(fd.text("label")))
+            }
+            break
+        }
+    }
+    fields := r.get("fields")
+    var items: Json[] = []
+    if fields.kind() == "object" {
+        for key in fields.keys() {
+            val := fields.get(key)
+            if !val.present() { continue }
+            if val.kind() == "string" && val.asText() == "" { continue }
+            label := labelMap.get(key).kind() == "string" ? labelMap.text(key) : camelToTitle(key)
+            valText := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+            items.push(Json { key: label, value: valText })
+        }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func makeAct(label: string, actionId: string, successMessage: string, confirmMsg: string, variant: string) Json {
+    var actionObj = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMsg != "" {
+        actionObj = actionObj.set("confirmMessage", jsonValue(confirmMsg))
+    }
+    var node = Json {
+        kind: "action",
+        label,
+        action: actionObj
+    }
+    if variant != "" {
+        node = node.set("variant", jsonValue(variant))
+    }
+    return node
+}
+
+func stashedArray(r: Json, key: string) Json[] {
+    raw := r.get("resolvedOutputs").text(key)
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func makeTable(rows: Json[], colKeys: string[], colLabels: string[]) Json {
+    var columns: Json[] = []
+    var i = 0
+    for i < colKeys.length {
+        columns.push(Json { key: colKeys[i], label: colLabels[i] })
+        i = i + 1
+    }
+    var tableRows: Json[] = []
+    for row in rows {
+        var cells = Json {}
+        var j = 0
+        for j < colKeys.length {
+            k := colKeys[j]
+            cells = cells.set(k, jsonValue(row.text(k)))
+            j = j + 1
+        }
+        tableRows.push(Json { cells })
+    }
+    return Json { kind: "table", columns, rows: tableRows }
+}
+
+func jobStatus(f: Json) Json {
+    if f.flag("stopped") { return Json { status: "info", label: "Stopped" } }
+    s := f.text("status")
+    if f.num("failed") > 0 && s != "dead" {
+        return Json { status: "degraded", label: f.text("failed") + " failed" }
+    }
+    if s == "running" { return Json { status: "healthy", label: "Running" } }
+    if s == "pending" { return Json { status: "provisioning", label: "Pending" } }
+    return Json { status: s == "dead" ? "info" : "unknown", label: s != "" ? s : "unknown" }
+}
+
+func allocStatus(s: string) string {
+    if s == "running" || s == "complete" { return "healthy" }
+    if s == "pending" { return "provisioning" }
+    if s == "failed" || s == "lost" { return "error" }
+    return "unknown"
+}
+
+func nodeStatus(f: Json) Json {
+    st := f.text("status")
+    if st == "down" { return Json { status: "error", label: "Down" } }
+    if f.flag("drain") { return Json { status: "degraded", label: "Draining" } }
+    if f.text("eligibility") == "ineligible" { return Json { status: "info", label: "Ineligible" } }
+    if st == "ready" { return Json { status: "healthy", label: "Ready" } }
+    return Json { status: "unknown", label: st }
+}
+
+export func renderNomadDetail(r: Json, types: Json[], address: string) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    ui := address + "/ui"
+    title := r.text("displayName") != "" ? r.text("displayName") : "Nomad"
+    detailsSec := makeSection("Details", [fieldsNode(r, types)])
+
+    var schema = Json {
+        title,
+        subtitle: camelToTitle(stripPrefix(rtId, "nomad-")),
+        sections: [detailsSec]
+    }
+
+    if rtId == "nomad-cluster" {
+        ver := f.text("version") != "" ? "v" + f.text("version") : ""
+        hasLeader := f.text("leader") != ""
+        schema = schema.merge(Json {
+            subtitle: joinSubtitle(["Nomad", ver, f.text("region")]),
+            status: Json {
+                kind: "status-dot",
+                status: hasLeader ? "healthy" : "error",
+                label: hasLeader ? "Leader elected" : "No leader"
+            },
+            headerActions: [openUrlAction("Open Nomad UI", ui + "/")]
+        })
+    } else if rtId == "nomad-job" {
+        ns := f.text("namespace")
+        jobIdVal := f.text("id")
+        groups := stashedArray(r, "__groups__")
+        versions := stashedArray(r, "__versions__")
+        stopped := f.flag("stopped")
+        jobType := f.text("type")
+
+        var actions: Json[] = [
+            openUrlAction("Open in Nomad UI", ui + "/jobs/" + pathEncode(jobIdVal + "@" + ns))
+        ]
+        if stopped {
+            actions.push(makeAct("Start", "start", "Job started", "", ""))
+        } else {
+            actions.push(makeAct(
+                "Stop",
+                "stop",
+                "Job stopped",
+                "Stop " + jobIdVal + "? Its allocations are shut down; the job stays registered and can be started again.",
+                "danger"
+            ))
+        }
+        if groups.length > 0 && !stopped && jobType != "system" && jobType != "sysbatch" {
+            var groupOpts: Json[] = []
+            for g in groups {
+                gName := g.text("name")
+                groupOpts.push(Json { id: gName, label: gName + " (now " + g.num("count") + ")" })
+            }
+            actions.push(Json {
+                kind: "action",
+                label: "Scale",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: cmdScale(),
+                    title: "Scale " + jobIdVal,
+                    submitLabel: "Scale",
+                    fields: [
+                        Json {
+                            key: "group",
+                            label: "Task group",
+                            kind: "select",
+                            required: true,
+                            defaultValue: groups[0].text("name"),
+                            options: groupOpts
+                        },
+                        Json {
+                            key: "count",
+                            label: "Count",
+                            kind: "number",
+                            required: true,
+                            minValue: 0,
+                            defaultValue: "" + groups[0].num("count")
+                        },
+                        Json { key: "message", label: "Reason", kind: "text", required: false }
+                    ]
+                }
+            })
+        }
+        if f.flag("parameterized") {
+            actions.push(Json {
+                kind: "action",
+                label: "Dispatch",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: cmdDispatch(),
+                    title: "Dispatch " + jobIdVal,
+                    description: "Starts a new child job from this parameterized job.",
+                    submitLabel: "Dispatch",
+                    fields: [
+                        Json { key: "payload", label: "Payload", kind: "text", multiline: true, required: false },
+                        Json { key: "meta", label: "Metadata", kind: "text", required: false, placeholder: "key=value, other=value" }
+                    ]
+                }
+            })
+        }
+        if f.flag("periodic") {
+            actions.push(makeAct("Run now", "force-periodic", "Periodic run launched", "", ""))
+        }
+        if versions.length > 1 {
+            curVer := f.num("version")
+            var verOpts: Json[] = []
+            for v in versions {
+                vn := v.num("version")
+                if vn == curVer { continue }
+                verOpts.push(Json {
+                    id: "" + vn,
+                    label: "v" + vn + (v.flag("stable") ? " (stable)" : "")
+                })
+            }
+            actions.push(Json {
+                kind: "action",
+                label: "Revert",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: cmdRevert(),
+                    title: "Revert " + jobIdVal,
+                    description: "Registers an earlier version again as a new version.",
+                    submitLabel: "Revert",
+                    fields: [
+                        Json {
+                            key: "version",
+                            label: "Version",
+                            kind: "select",
+                            required: true,
+                            options: verOpts
+                        }
+                    ]
+                }
+            })
+        }
+        if !stopped {
+            actions.push(makeAct("Reschedule failed", "evaluate", "Evaluation created", "", ""))
+        }
+
+        js := jobStatus(f)
+        verLabel := f.get("version").present() ? "v" + f.text("version") : ""
+        schema = schema.merge(Json {
+            subtitle: joinSubtitle([jobType + " job", ns, verLabel]),
+            status: Json { kind: "status-dot", status: js.text("status"), label: js.text("label") },
+            manifestEditor: Json { language: "json", resourceKind: "Specification" },
+            describe: Json { language: "text" },
+            headerActions: actions
+        })
+    } else if rtId == "nomad-allocation" {
+        cs := f.text("clientStatus")
+        var sigOpts: Json[] = []
+        for s in ["SIGHUP", "SIGUSR1", "SIGUSR2", "SIGINT", "SIGTERM", "SIGKILL"] {
+            sigOpts.push(Json { id: s, label: s })
+        }
+        schema = schema.merge(Json {
+            subtitle: joinSubtitle(["Allocation", f.text("taskGroup"), f.text("node")]),
+            status: Json {
+                kind: "status-dot",
+                status: allocStatus(cs),
+                label: cs != "" ? cs : "unknown"
+            },
+            logs: Json { defaultTailLines: 200 },
+            describe: Json { language: "text" },
+            headerActions: [
+                openUrlAction("Open in Nomad UI", ui + "/allocations/" + pathEncode(f.text("id"))),
+                makeAct("Restart", "restart", "Tasks restarting", "Restart every task in this allocation in place?", ""),
+                Json {
+                    kind: "action",
+                    label: "Send signal",
+                    action: Json {
+                        "type": "prompt-nosql-command",
+                        command: cmdSignal(),
+                        title: "Send a signal",
+                        submitLabel: "Send",
+                        fields: [
+                            Json { key: "signal", label: "Signal", kind: "select", required: true, defaultValue: "SIGHUP", options: sigOpts },
+                            Json { key: "task", label: "Task", kind: "text", required: false, placeholder: "Empty: every task" }
+                        ]
+                    }
+                },
+                makeAct("Stop", "stop", "Allocation stopped; the scheduler places a replacement", "Stop this allocation? The scheduler replaces it, possibly on another node.", "danger")
+            ]
+        })
+    } else if rtId == "nomad-deployment" {
+        s := f.text("status")
+        live := s == "running" || s == "paused" || s == "pending" || s == "blocked"
+        depStatus := s == "successful" ? "healthy" : (s == "failed" ? "error" : (s == "cancelled" ? "info" : "provisioning"))
+        var actions: Json[] = []
+        if live {
+            if f.num("canariesPending") > 0 {
+                actions.push(makeAct("Promote", "promote", "Canaries promoted", "", ""))
+            }
+            if s == "paused" {
+                actions.push(makeAct("Resume", "resume", "Deployment resumed", "", ""))
+            } else {
+                actions.push(makeAct("Pause", "pause", "Deployment paused", "", ""))
+            }
+            actions.push(makeAct(
+                "Fail",
+                "fail",
+                "Deployment failed",
+                "Mark this deployment failed? With auto-revert the job rolls back to the last stable version.",
+                "danger"
+            ))
+        }
+        schema = schema.merge(Json {
+            subtitle: joinSubtitle(["Deployment", f.text("jobId")]),
+            status: Json { kind: "status-dot", status: depStatus, label: s != "" ? s : "unknown" },
+            headerActions: actions
+        })
+    } else if rtId == "nomad-node" {
+        nsObj := nodeStatus(f)
+        var actions: Json[] = [
+            openUrlAction("Open in Nomad UI", ui + "/clients/" + pathEncode(r.text("externalId")))
+        ]
+        if f.flag("drain") {
+            actions.push(makeAct("Cancel drain", "cancel-drain", "Drain cancelled", "", ""))
+        } else {
+            actions.push(Json {
+                kind: "action",
+                label: "Drain",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: cmdDrain(),
+                    title: "Drain " + r.text("displayName"),
+                    description: "Migrates allocations off the node and stops new ones being placed on it.",
+                    submitLabel: "Drain",
+                    fields: [
+                        Json {
+                            key: "deadline",
+                            label: "Deadline",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "1h",
+                            options: [
+                                Json { id: "10m", label: "10 minutes" },
+                                Json { id: "1h", label: "1 hour" },
+                                Json { id: "4h", label: "4 hours" },
+                                Json { id: "force", label: "Force now (no waiting)" }
+                            ]
+                        },
+                        Json {
+                            key: "ignoreSystemJobs",
+                            label: "Leave system jobs running",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "false",
+                            options: [
+                                Json { id: "false", label: "No" },
+                                Json { id: "true", label: "Yes" }
+                            ]
+                        },
+                        Json { key: "message", label: "Reason", kind: "text", required: false }
+                    ]
+                }
+            })
+        }
+        if f.text("eligibility") == "ineligible" {
+            actions.push(makeAct("Mark eligible", "eligible", "Node is eligible for placements", "", ""))
+        } else {
+            actions.push(makeAct("Mark ineligible", "ineligible", "No new placements on this node", "", ""))
+        }
+        schema = schema.merge(Json {
+            subtitle: joinSubtitle(["Client node", f.text("datacenter"), f.text("nodePool")]),
+            status: Json { kind: "status-dot", status: nsObj.text("status"), label: nsObj.text("label") },
+            headerActions: actions
+        })
+    } else if rtId == "nomad-variable" {
+        schema = schema.merge(Json {
+            subtitle: joinSubtitle(["Variable", f.text("namespace")]),
+            manifestEditor: Json { language: "json", resourceKind: "Items" },
+            headerActions: [
+                openUrlAction("Open in Nomad UI", ui + "/variables/var/" + f.text("path") + "@" + pathEncode(f.text("namespace")))
+            ]
+        })
+    } else if rtId == "nomad-acl-policy" {
+        rules := r.get("resolvedOutputs").text("rules")
+        var sections: Json[] = [detailsSec]
+        if rules != "" {
+            sections.push(makeSection("Rules", [
+                Json { kind: "text", content: rules, variant: "mono", copyable: true }
+            ]))
+        }
+        schema = schema.merge(Json {
+            subtitle: "ACL policy",
+            sections,
+            headerActions: [
+                Json {
+                    kind: "action",
+                    label: "Edit rules",
+                    action: Json {
+                        "type": "prompt-nosql-command",
+                        command: cmdEditRules(),
+                        title: "Edit " + r.text("displayName"),
+                        description: "Saving replaces the rules. Tokens carrying the policy pick up the change immediately.",
+                        submitLabel: "Save rules",
+                        fields: [
+                            Json {
+                                key: "rules",
+                                label: "Rules (HCL)",
+                                kind: "code",
+                                codeLanguage: "hcl",
+                                required: true,
+                                defaultValue: rules
+                            }
+                        ]
+                    }
+                }
+            ]
+        })
+    } else if rtId == "nomad-service" {
+        regs := stashedArray(r, "__registrations__")
+        var sections: Json[] = [detailsSec]
+        if regs.length > 0 {
+            sections.push(makeSection("Instances", [
+                makeTable(regs, ["address", "job", "alloc", "node", "dc"], ["Address", "Job", "Allocation", "Node", "Datacenter"])
+            ]))
+        }
+        schema = schema.merge(Json {
+            subtitle: joinSubtitle(["Service", f.text("namespace")]),
+            sections
+        })
+    } else if rtId == "nomad-volume" {
+        volLabel := f.text("type") == "host" ? "Host volume" : "CSI volume"
+        notSched := f.get("schedulable").kind() == "boolean" && !f.flag("schedulable")
+        stLabel := notSched ? "Not schedulable" : (f.text("state") != "" ? f.text("state") : "Schedulable")
+        schema = schema.merge(Json {
+            subtitle: joinSubtitle([volLabel, f.text("namespace")]),
+            status: Json {
+                kind: "status-dot",
+                status: notSched ? "degraded" : "healthy",
+                label: stLabel
+            }
+        })
+    }
+
+    return withDetailMetricsCapability(schema, types, rtId, 0)
+}
+
+export func renderNomadSidebar(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    var status = ""
+    if rtId == "nomad-job" { status = jobStatus(f).text("status") }
+    if rtId == "nomad-allocation" { status = allocStatus(f.text("clientStatus")) }
+    if rtId == "nomad-node" { status = nodeStatus(f).text("status") }
+    label := r.text("displayName") != "" ? r.text("displayName") : (r.text("externalId") != "" ? r.text("externalId") : r.text("id"))
+    var item = Json { id: r.text("id"), label }
+    if status != "" {
+        item = item.set("status", Json { kind: "status-dot", status })
+    }
+    return item
+}

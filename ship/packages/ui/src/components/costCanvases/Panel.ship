@@ -1,0 +1,33 @@
+import { jsonField } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { queryParam } from "std/router"
+import { isStarred } from "@infrawrench/ship-ui-core/stars"
+import { CanvasList } from "./List"
+import { CanvasDetail } from "./Detail"
+import { canvasRoute } from "./model"
+
+export func CostCanvasesPanel(trackers: Json, onFile: (finding: Json) => void, org: string, token: string, route: string, workspace: number, revision: number, stars: string[], starDisabled: bool,
+    star: (id: string, name: string) => void, open: (path: string, title: string) => void, modal: (kind: string, data: string) => void,
+    annotate: (date: string, note: string) => void, refreshChats: () => void) {
+    id := queryParam(route,"canvas")
+    page := "" + workspace + "/" + org + "/" + route
+    if org == "" {
+        return (
+            <div class="flex flex-1 items-center justify-center px-8 text-center text-sm text-on-surface-faint whitespace-normal">
+                Canvases live in Infrawrench Cloud. Sign in and pick an organization to see them.
+            </div>
+        )
+    }
+    if id == "" {
+        return <CanvasList org={org} token={token} scope={page + "/" + revision} open={(next: string) => {
+            refreshChats()
+            open(canvasRoute(next),"Canvases")
+        }} />
+    }
+    return (
+        <CanvasDetail trackers={trackers} onFile={onFile} org={org} token={token} id={id} scope={page} revision={revision} starred={isStarred(stars,"cost_canvas",id)} starDisabled={starDisabled}
+            back={() => { open(canvasRoute(""),"Canvases") }} star={(name: string) => { star(id,name) }}
+            dashboard={(board: string) => { open("/dashboard/" + encodeUrlComponent(jsonField(board,"dashboardId")),jsonField(board,"dashboardName")) }}
+            modal={(data: string) => { modal("canvas-modal",data) }} annotate={annotate} refreshChats={refreshChats} />
+    )
+}

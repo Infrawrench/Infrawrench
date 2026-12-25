@@ -1,0 +1,168 @@
+import { floor, max, min, sqrt } from "std/math"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+import { dashboardSlot } from "@infrawrench/ship-ui-core/dashboards"
+
+export func dashboardColumns(width: number) number {
+    return max(1,floor((width + 16) / 236))
+}
+
+export func gridSpan(value: number, columns: number) number {
+    return min(max(1,value),min(12,max(1,columns)))
+}
+
+struct Position {
+    x: number
+    y: number
+    right: number
+    bottom: number
+}
+
+// Match the dashboard's sparse, row-first CSS grid. A slot can span multiple
+// tracks, so adding the column count to the current index skips valid targets.
+func positions(cards: DashboardCardItem[], width: number) Position[] {
+    columns := dashboardColumns(width)
+    step := (width + 16)/columns
+    var occupied: number[] = []
+    for occupied.length < columns { occupied.push(0) }
+    var result: Position[] = []
+    var x = 0
+    var y = 0
+    for card in cards {
+        w := gridSpan(card.gridW,columns)
+        h := gridSpan(card.gridH,12)
+        var ready = false
+        for !ready {
+            if x + w > columns { x = 0; y = y + 1 }
+            ready = true
+            var i = x
+            for i < x + w {
+                if occupied[i] > y { ready = false; x = i + 1; break }
+                i = i + 1
+            }
+        }
+        result.push(Position { x: x*step, y: y*166, right: (x+w)*step, bottom: (y+h)*166 })
+        var i = x
+        for i < x + w { occupied[i] = y+h; i = i+1 }
+        x = x+w
+    }
+    return result
+}
+
+func distance(dx: number, dy: number) number {
+    return sqrt(dx*dx + dy*dy)
+}
+
+// A directional key first restricts candidates by their leading edge, then
+// chooses the nearest corresponding corners, as in the desktop sorter.
+export func nextDashboardSlot(cards: DashboardCardItem[], width: number, index: number, key: string) number {
+    if index < 0 || index >= cards.length { return index }
+    slots := positions(cards,width)
+    here := slots[index]
+    var best = index
+    var closest = 0
+    var i = 0
+    for item in slots {
+        if (key == "left" && item.x < here.x) || (key == "right" && item.x > here.x) ||
+            (key == "up" && item.y < here.y) || (key == "down" && item.y > here.y) {
+            left := item.x-here.x
+            right := item.right-here.right
+            top := item.y-here.y
+            bottom := item.bottom-here.bottom
+            score := distance(left,top) + distance(right,top) + distance(left,bottom) + distance(right,bottom)
+            if best == index || score < closest { best = i; closest = score }
+        }
+        i = i+1
+    }
+    return best
+}
+
+export func sortKey(cards: DashboardCardItem[], width: number, state: Json, id: string, key: string) Json {
+    if key == "escape" || cards.length < 2 || dashboardSlot(cards,id) < 0 { return Json {} }
+    active := state.text("active") == id
+    var index = dashboardSlot(cards,active ? state.text("over") : id)
+    if index < 0 { return Json {} }
+    if key == "space" || key == "enter" {
+        if active {
+            return cards[index].id == id ? Json {} : Json { drop: true, active: id, over: cards[index].id }
+        }
+    } else {
+        if !active { return state }
+        index = nextDashboardSlot(cards,width,index,key)
+    }
+    return Json { active: id, over: cards[index].id, title: cards[index].title, position: index+1, count: cards.length }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func makeCard(id: string, kind: string, gridX: number, gridW: number, gridH: number) DashboardCardItem {
+        prefix := kind == "resource" ? "pin-" : kind == "workflow" ? "wf-" : "wg-"
+        return DashboardCardItem {
+            id: prefix + id,
+            kind,
+            title: "Card " + id,
+            subtitle: kind,
+            detail: "Details for " + id,
+            accountId: "demo",
+            resourceId: id,
+            gridX,
+            gridW,
+            gridH,
+            config: "{}",
+            pluginId: "sample",
+            graphId: "",
+        }
+    }
+
+    [test]
+    func arrow_keys_account_for_card_spans_occupied_rows_edges_and_narrow_layout() {
+        items := [
+            makeCard("one", "budget", 0, 1, 2),
+            makeCard("two", "cost_graph", 1, 2, 1),
+            makeCard("three", "budget", 2, 1, 1),
+            makeCard("four", "budget", 3, 3, 1),
+        ]
+        assertEq(dashboardColumns(692), 3)
+        assertEq(dashboardColumns(455), 1)
+        assertEq(dashboardColumns(456), 2)
+        assertEq(nextDashboardSlot(items, 692, 0, "right"), 2)
+        assertEq(nextDashboardSlot(items, 692, 2, "up"), 1)
+        assertEq(nextDashboardSlot(items, 692, 1, "right"), 1)
+        assertEq(nextDashboardSlot(items, 692, 1, "down"), 2)
+        assertEq(nextDashboardSlot(items, 692, 2, "down"), 3)
+        assertEq(nextDashboardSlot(items, 455, 1, "right"), 1)
+        assertEq(nextDashboardSlot(items, 455, 1, "up"), 0)
+        assertEq(nextDashboardSlot(items, 455, 1, "down"), 2)
+    }
+
+    [test]
+    func only_dropping_picked_up_card_at_new_position_commits_order() {
+        cards := [
+            makeCard("one", "resource", 0, 1, 1),
+            makeCard("two", "workflow", 1, 1, 1),
+            makeCard("three", "cost_graph", 2, 2, 1),
+            makeCard("four", "budget", 3, 1, 1),
+        ]
+        id := cards[0].id
+        assert(sortKey(cards, 976, Json {}, id, "right").equivalent(Json {}))
+
+        picked := sortKey(cards, 976, Json {}, id, "space")
+        assertEq(picked.text("active"), id)
+        assertEq(picked.num("position"), 1)
+        assertEq(picked.num("count"), 4)
+
+        assert(sortKey(cards, 976, picked, id, "enter").equivalent(Json {}))
+
+        advanced := sortKey(cards, 976, picked, id, "right")
+        assertEq(advanced.text("over"), cards[1].id)
+        assertEq(advanced.num("position"), 2)
+
+        assert(sortKey(cards, 976, advanced, id, "escape").equivalent(Json {}))
+        assert(sortKey([cards[1], cards[2], cards[3]], 976, advanced, id, "enter").equivalent(Json {}))
+        assert(sortKey([cards[0], cards[2]], 976, advanced, id, "enter").equivalent(Json {}))
+        assert(sortKey(cards, 976, advanced, id, "space").equivalent(
+            Json { drop: true, active: id, over: cards[1].id },
+        ))
+    }
+}

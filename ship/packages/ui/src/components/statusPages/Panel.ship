@@ -1,0 +1,135 @@
+import { copyText, openExternalUrl } from "std/app"
+import { jsonField, jsonSubArray } from "std/json"
+import { sleep } from "std/time"
+import { pageButton, statusPages, pageTarget, updatePage } from "./model"
+
+func PageCard(row: string, write: bool, busy: bool, act: (action: string) => void) {
+    var copied = false
+    var version = 0
+    var current = ""
+    link := jsonField(row,"link")
+    live := jsonField(row,"published") == "true"
+    if current != link {
+        current = link
+        copied = false
+        version = version + 1
+    }
+    return (
+        <div class="flex flex-col gap-2 rounded-xl border border-border p-4">
+            <div class="flex items-start justify-between gap-3">
+                <div class="min-w-0 flex-1 flex flex-col">
+                    <div class="flex items-center gap-2">
+                        <h3 class="text-sm font-medium text-on-surface">{jsonField(row,"title")}</h3>
+                        {live ? (<span class="rounded-md bg-emerald-500/10 px-2 py-0.5 text-xs text-success">Live</span>) : (
+                            <span class="rounded-md border border-border px-2 py-0.5 text-xs text-on-surface-faint">Draft</span>
+                        )}
+                    </div>
+                    <div class="mt-1 flex flex-wrap gap-2 text-xs text-on-surface-tertiary">
+                        <span>{jsonField(row,"count")}</span>
+                        {jsonField(row,"paused") == "true" ? (<span class="text-warning">Some probes are paused and show as “No data”.</span>) : null}
+                    </div>
+                </div>
+                {write ? (<button disabled={busy} class={pageButton()} onClick={() => { act(live ? "unpublish" : "publish") }}>{live ? "Unpublish" : "Publish"}</button>) : null}
+            </div>
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+                <span class="truncate rounded-lg border border-border bg-surface-raised px-2 py-1 font-mono text-on-surface-secondary">{link}</span>
+                <button class="text-on-surface-tertiary underline hover:text-on-surface" onClick={() => {
+                    if !copyText(link) { act("copy-failed"); return }
+                    version = version + 1
+                    generation := version
+                    copied = true
+                    spawn (() => {
+                        sleep(1500)
+                        if generation == version { copied = false }
+                    })()
+                }}>{copied ? "Copied" : "Copy"}</button>
+                {live ? (<button class="text-on-surface-tertiary underline hover:text-on-surface" onClick={() => { openExternalUrl(link) }}>Open</button>) : null}
+            </div>
+            <span class="text-xs text-on-surface-faint whitespace-normal">The link is the only thing protecting this page. Anyone who has it can read it.</span>
+            {write ? (
+                <div class="flex flex-wrap items-center gap-2">
+                    <button class={pageButton()} disabled={busy} onClick={() => { act("edit") }}>Edit</button>
+                    <button class="rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary hover:text-on-surface disabled:opacity-50" disabled={busy} onClick={() => { act("rotate") }}>New link</button>
+                    <div class="flex-1" />
+                    <button class="rounded-lg px-3 py-1.5 text-sm text-on-surface-tertiary hover:text-danger disabled:opacity-50" disabled={busy} onClick={() => { act("delete") }}>Delete</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func StatusPagesPanel(org: string, token: string, workspace: number, revision: number, write: bool, modal: (data: string) => void, probes: () => void) {
+    var scope = ""
+    var loaded = -1
+    var view = ""
+    var busy = false
+    var issue = ""
+    var request = 0
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        view = ""
+        loaded = -1
+    }
+    if org == "" || token == "" { return <div class="flex-1 p-6 text-sm text-on-surface-faint">Status pages require cloud mode: sign in to sync.</div> }
+    if loaded != revision {
+        loaded = revision
+        request = request + 1
+        ticket := request
+        issue = ""
+        busy = true
+        spawn (() => {
+            data := statusPages(org,token)
+            if scope != context || request != ticket { return }
+            busy = false
+            issue = jsonField(data,"error")
+            if issue == "" { view = data }
+        })()
+    }
+    pages := jsonSubArray(view,"pages")
+    count := jsonSubArray(view,"probes").length
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col items-center">
+            <div class="w-full max-w-[896px] p-6 flex flex-col gap-3">
+                <div class="flex items-start justify-between gap-3">
+                    <div class="flex flex-col flex-1 min-w-0">
+                        <h2 class="text-sm font-semibold text-on-surface">Status pages</h2>
+                        <span class="mt-1 text-xs text-on-surface-secondary whitespace-normal">Publish the probes above at a public link for your users. Nothing is public until you publish it.</span>
+                    </div>
+                    {write ? (<button class={pageButton()} disabled={busy || view == ""} onClick={() => { modal(pageTarget("new","",view)) }}>New page</button>) : null}
+                </div>
+                {issue != "" ? (
+                    <div class="flex gap-1 text-sm text-danger" role="alert">
+                        <span class="whitespace-normal">{issue}</span>
+                        <button class="underline" disabled={busy} onClick={() => { loaded = -1 }}>Retry</button>
+                    </div>
+                ) : null}
+                {view == "" && issue == "" ? (<span role="status" class="text-sm text-on-surface-faint">Loading status pages…</span>) : null}
+                {view != "" && pages.length == 0 ? (
+                    <div class="flex flex-wrap gap-1 text-sm text-on-surface-faint">
+                        <span>{count == 0 ? "No status pages yet. Create a probe first; a status page needs at least one to show." : "No status pages yet. A page picks from your " + count + " probes and gives them public names."}</span>
+                        {count == 0 ? (<button class="underline" onClick={probes}>Add a probe</button>) : null}
+                    </div>
+                ) : null}
+                {pages.map((row) => (
+                    <PageCard row={row} write={write} busy={busy} act={(action: string) => {
+                        if action == "copy-failed" { issue = "Could not copy. Select the link and copy it manually."; return }
+                        if !write || busy { return }
+                        target := pageTarget(action,row,view)
+                        if action != "unpublish" { modal(target); return }
+                        busy = true
+                        issue = ""
+                        generation := request
+                        spawn (() => {
+                            result := updatePage(org,token,target,"")
+                            if generation != request || scope != context { return }
+                            busy = false
+                            issue = jsonField(result,"error")
+                            if issue == "" { loaded = -1 }
+                        })()
+                    }} />
+                ))}
+            </div>
+        </div>
+    )
+}

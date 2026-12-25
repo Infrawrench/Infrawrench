@@ -1,0 +1,137 @@
+import { jsonValue } from "std/json"
+import { contains, trim } from "std/str"
+import { SshClient, sshExec } from "std/ssh"
+import { awaitOneshotTimeout, oneshot } from "std/sync"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { refreshInstaller, scriptHost } from "./agent_setup"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+import { findRow } from "./found"
+import { withAccount, withCredentials } from "./provider_call"
+import { Ran, Target, connectHost } from "./remote"
+import { reachResource } from "./ssh_hosts"
+import { jumpHosts } from "./terminal"
+import { ApiServices } from "./types"
+
+// Installing a service, such as a tailnet client, on a machine somebody chose
+// from the ones their accounts list. Nobody can name a host or a command.
+
+const SCRIPT_MS = 300000
+const OUTPUT_LIMIT = 1048576
+
+export struct Installed {
+    result: Json
+    problem: string
+    // The host's key, when somebody has to accept it first.
+    trust: Json
+}
+
+func stopped(problem: string) Installed { return Installed { result: Json {}, problem, trust: jsonValue(null) } }
+
+func ranBadly(problem: string) Ran { return Ran { problem, code: -1, stdout: "", stderr: "", trust: jsonValue(null) } }
+
+struct Machine {
+    target: Target
+    through: string
+    problem: string
+}
+
+func machineOf(services: ApiServices, orgId: string, wanted: Json) Machine {
+    chosen := wanted.get("target")
+    var found = Machine { target: Target { host: "", port: 22, user: "", privateKey: "" }, through: "", problem: "SSH installer unavailable." }
+    reply := withCredentials(services, orgId, chosen.text("accountId"), (plugin: Plugin, client: PluginClient, credentials: Json) => {
+        if plugin.manifest.get("sshInstall").present() {
+            found.problem = "This resource cannot be a target of an SSH service installer."
+            return ClientReply.Void
+        }
+        typeId := chosen.text("resourceTypeId")
+        var kind = Json {}
+        for item in plugin.resourceTypes { if item.text("id") == typeId { kind = item } }
+        if !kind.get("sshEndpoint").present() && !(kind.flag("supportsTerminal") && client.getSshConfig != null) {
+            found.problem = "This resource does not expose SSH."
+            return ClientReply.Void
+        }
+        reach := reachResource(services, orgId, plugin, client, typeId, chosen.text("resourceId"), chosen.text("accountId"), wanted)
+        found.target = reach.target
+        found.problem = reach.problem == "Start this server first." ? "Start this server before installing a service." : reach.problem
+        found.through = trim(credentials.text("connectThroughAccountId"))
+        return ClientReply.Void
+    })
+    if !replyOk(reply) { found.problem = replyError(reply) }
+    return found
+}
+
+// Scripts go in on standard input: they may hold short-lived secrets, and a
+// machine's other users can read a command's arguments.
+func runScript(client: SshClient, script: string) Ran {
+    done := oneshot()
+    work := () => { done.resolve(sshExec(client, "sh -s", script, true, OUTPUT_LIMIT, (_text: string) => true)) }
+    _running := spawn work()
+    result := awaitOneshotTimeout(done, SCRIPT_MS)
+    if !result.present() { return ranBadly("SSH installation timed out.") }
+    if result.text("error") != "" { return ranBadly(client.failure() != "" ? client.failure() : result.text("error")) }
+    if result.num("code") < 0 { return ranBadly("SSH connection closed during installation.") }
+    return Ran { problem: "", code: result.num("code"), stdout: result.text("stdout"), stderr: result.text("stderr"), trust: jsonValue(null) }
+}
+
+func hangUp(clients: SshClient[]) void {
+    var i = clients.length - 1
+    for i >= 0 {
+        clients[i].end()
+        i = i - 1
+    }
+}
+
+export func installOnResource(services: ApiServices, orgId: string, wanted: Json) Installed {
+    installerId := wanted.text("installerAccountId")
+    chosen := wanted.get("target")
+    // Whether the account can install anything is settled before the machine is looked at.
+    var able = false
+    looked := withAccount(services, orgId, installerId, (plugin: Plugin, _client: PluginClient) => {
+        able = plugin.manifest.get("sshInstall").present()
+        return ClientReply.Void
+    })
+    if !able { return stopped("Installer account not found.") }
+    if !replyOk(looked) { return stopped(replyError(looked)) }
+    known := findRow(services.db, "SELECT r.id FROM resources r JOIN accounts a ON a.id = r.account_id WHERE r.organization_id = $1 AND r.id = $2 AND r.account_id = $3 AND r.resource_type_id = $4 AND r.deleted_at IS NULL AND a.deleted_at IS NULL AND a.organization_id = r.organization_id LIMIT 1", [jsonValue(orgId), jsonValue(chosen.text("resourceId")), jsonValue(chosen.text("accountId")), jsonValue(chosen.text("resourceTypeId"))])
+    if known.problem != "" { return stopped("The SSH target could not be read.") }
+    if !known.row.present() { return stopped("SSH target not found.") }
+
+    machine := machineOf(services, orgId, wanted)
+    if machine.problem != "" { return stopped(machine.problem) }
+    var hops: Target[] = []
+    if machine.through != "" {
+        before := jumpHosts(services, orgId, machine.through)
+        if before.problem != "" { return stopped(contains(before.problem, "cycle") || contains(before.problem, "maximum") ? before.problem : "SSH jump account not found.") }
+        for hop in before.hops { hops.push(hop) }
+    }
+    hops.push(machine.target)
+    // Only the first is dialled from here; the rest are looked up by the hop before.
+    first := dialAddress("SSH host", hops[0].host)
+    if first.problem != "" { return stopped(first.problem) }
+
+    var clients: SshClient[] = []
+    for hop in hops {
+        connected := connectHost(services, orgId, "ask", clients, clients.length == 0 ? first.address : hop.host, hop, Json {}, () => {})
+        if connected.problem != "" {
+            hangUp(clients)
+            return Installed { result: Json {}, problem: connected.problem, trust: connected.trust }
+        }
+        clients.push(connected.client)
+    }
+    host := clients[clients.length - 1]
+    var out = stopped("SSH installer unavailable.")
+    reply := withAccount(services, orgId, installerId, (_plugin: Plugin, client: PluginClient) => {
+        if client.installOnSsh == null { return ClientReply.Void }
+        install := client.installOnSsh
+        done := install(scriptHost((script: string) => runScript(host, script)))
+        if replyOk(done) {
+            out.result = replyJson(done)
+            out.problem = ""
+        }
+        return done
+    })
+    hangUp(clients)
+    if !replyOk(reply) { out.problem = replyError(reply) != "" ? replyError(reply) : "SSH installation failed" }
+    if out.problem == "" { refreshInstaller(services, orgId, installerId) }
+    return out
+}

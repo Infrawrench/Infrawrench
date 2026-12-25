@@ -1,0 +1,297 @@
+import { jsonValue } from "std/json"
+import { floor, ceil, round, max, finite } from "std/math"
+import { now } from "std/time"
+import { toLower, join } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { Dict, dict, sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { billingReport, getFunctionTimeRangeStats } from "./api"
+
+export func costMetricsWindowMs() number { return 30 * 86400000 }
+export func functionMetricsWindowMs() number { return 86400000 }
+
+func hourMs() number { return 3600000 }
+func dayMs() number { return 86400000 }
+func maxResourceSeries() number { return 6 }
+func functionBuckets() number { return 24 }
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+func normalizeKey(s: string) string {
+    matches := findMatches("[a-z0-9]+", "", toLower(s)).list()
+    var parts: string[] = []
+    for m in matches {
+        items := m.list()
+        if items.length > 0 { parts.push(items[0].asText()) }
+    }
+    return join(parts, "")
+}
+
+export func gpuHourlyRate(resource: string, rates: Json) Json {
+    if rates.kind() != "object" || !testPattern("gpu", "i", resource) {
+        return jsonValue(null)
+    }
+    target := normalizeKey(resource)
+    rateMap := rates.get("rates")
+    if rateMap.kind() != "object" { return jsonValue(null) }
+    for key in rateMap.keys() {
+        r := rateMap.num(key)
+        if r > 0 && normalizeKey(key) == target {
+            return jsonValue(r)
+        }
+    }
+    return jsonValue(null)
+}
+
+func dictToSortedPoints(entries: Dict<Json>) Json[] {
+    var rows: Json[] = []
+    for k in entries.keys() {
+        rows.push(entries.getOr(k, Json {}))
+    }
+    ordered := sorted(rows, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    var points: Json[] = []
+    for item in ordered {
+        points.push(Json {
+            timestamp: item.num("timestamp"),
+            value: round(item.num("value") * 10000) / 10000
+        })
+    }
+    return points
+}
+
+func addPoint(entries: Dict<Json>, timestamp: number, delta: number) void {
+    k := "" + timestamp
+    if entries.has(k) {
+        prev := entries.getOr(k, Json { timestamp, value: 0 })
+        entries.put(k, Json { timestamp, value: prev.num("value") + delta })
+    } else {
+        entries.put(k, Json { timestamp, value: delta })
+    }
+}
+
+export func costSeries(
+    ctx: Json,
+    httpService: HttpHostServices,
+    timeRange: Json,
+    filterObj: Json,
+    rates: Json
+) Json {
+    startRaw := timeRange.num("startMs")
+    endRaw := timeRange.num("endMs")
+    hourly := endRaw - startRaw <= 3 * dayMs()
+    step := hourly ? hourMs() : dayMs()
+    startMs := floor(startRaw / step) * step
+
+    var opts = Json {
+        startMs,
+        endMs: endRaw,
+        resolution: hourly ? "h" : "d"
+    }
+    if filterObj.get("environmentIds").kind() == "array" {
+        opts = opts.set("environmentIds", filterObj.get("environmentIds"))
+    }
+    if filterObj.get("appIds").kind() == "array" {
+        opts = opts.set("appIds", filterObj.get("appIds"))
+    }
+
+    repRes := billingReport(ctx, httpService, opts)
+    if !repRes.flag("ok") { return repRes }
+
+    totalMap := dict<Json>()
+    byResource := dict<Dict<Json> >()
+    resourceTotals := dict<number>()
+
+    for item in repRes.rows("value") {
+        t := item.num("intervalStartMs")
+        addPoint(totalMap, t, item.num("cost"))
+        cbr := item.get("costByResource")
+        if cbr.kind() == "object" {
+            for resName in cbr.keys() {
+                amt := cbr.num(resName)
+                var seriesMap = byResource.has(resName) ? byResource.getOr(resName, dict<Json>()) : dict<Json>()
+                addPoint(seriesMap, t, amt)
+                byResource.put(resName, seriesMap)
+                resourceTotals.put(resName, resourceTotals.getOr(resName, 0) + amt)
+            }
+        }
+    }
+
+    var out: Json[] = []
+    if totalMap.keys().length > 0 {
+        out.push(Json { label: "Cost", unit: "USD", points: dictToSortedPoints(totalMap) })
+    }
+
+    var positiveResources: Json[] = []
+    for resName in resourceTotals.keys() {
+        tot := resourceTotals.getOr(resName, 0)
+        if tot > 0 {
+            positiveResources.push(Json { name: resName, total: tot })
+        }
+    }
+    ranked := sorted(positiveResources, (a: Json, b: Json) => b.num("total") - a.num("total"))
+
+    var idx = 0
+    for idx < ranked.length && idx < maxResourceSeries() {
+        resName := ranked[idx].text("name")
+        seriesMap := byResource.getOr(resName, dict<Json>())
+        out.push(Json {
+            label: "Cost: " + resName,
+            unit: "USD",
+            points: dictToSortedPoints(seriesMap)
+        })
+        idx = idx + 1
+    }
+
+    gpuCostMap := dict<Json>()
+    gpuHoursMap := dict<Json>()
+    for item in ranked {
+        resName := item.text("name")
+        if !testPattern("gpu", "i", resName) { continue }
+        rateVal := gpuHourlyRate(resName, rates)
+        hasRate := rateVal.kind() == "number" && rateVal.asNum() > 0
+        rate := hasRate ? rateVal.asNum() : 0
+        seriesMap := byResource.getOr(resName, dict<Json>())
+        for k in seriesMap.keys() {
+            pt := seriesMap.getOr(k, Json {})
+            t := pt.num("timestamp")
+            v := pt.num("value")
+            addPoint(gpuCostMap, t, v)
+            if hasRate {
+                addPoint(gpuHoursMap, t, v / rate)
+            }
+        }
+    }
+
+    if gpuCostMap.keys().length > 0 {
+        out.push(Json { label: "GPU cost", unit: "USD", points: dictToSortedPoints(gpuCostMap) })
+    }
+    if gpuHoursMap.keys().length > 0 {
+        out.push(Json { label: "GPU hours", unit: "h", points: dictToSortedPoints(gpuHoursMap) })
+    }
+
+    return Json { ok: true, value: out }
+}
+
+func unitLabel(unit: string) string {
+    if unit == "seconds" { return "s" }
+    if unit == "fraction" { return "%" }
+    if unit == "gibibytes" { return "GiB" }
+    if unit == "cores" { return "cores" }
+    return unit
+}
+
+func appendPercentileSeries(
+    out: Json[],
+    okRows: Json[],
+    bucketField: string,
+    metricDefs: Json[]
+) void {
+    pctDefs := [
+        Json { bp: "5000", name: "p50" },
+        Json { bp: "9500", name: "p95" },
+        Json { bp: "9900", name: "p99" }
+    ]
+    for mDef in metricDefs {
+        mKey := mDef.text("key")
+        mLabel := mDef.text("label")
+        for pDef in pctDefs {
+            bp := pDef.text("bp")
+            pName := pDef.text("name")
+            var points: Json[] = []
+            var unit = ""
+            for row in okRows {
+                t := row.num("startMs")
+                stats := row.get("stats")
+                pctMap := stats.get(bucketField)
+                dist := pctMap.kind() == "object" ? pctMap.get(mKey) : jsonValue(null)
+                if dist.kind() != "object" { continue }
+                vals := dist.get("values")
+                vJson := vals.kind() == "object" ? vals.get(bp) : jsonValue(null)
+                if vJson.kind() == "number" && finite(vJson.asNum()) {
+                    unit = dist.text("unit")
+                    v := vJson.asNum()
+                    scaled := unit == "fraction" ? round(v * 10000) / 100 : v
+                    points.push(Json { timestamp: t, value: scaled })
+                }
+            }
+            if points.length == 0 { continue }
+            u := unitLabel(unit)
+            var series = Json { label: mLabel + " " + pName, points }
+            if u != "" { series = series.set("unit", jsonValue(u)) }
+            out.push(series)
+        }
+    }
+}
+
+export func functionSeries(
+    ctx: Json,
+    httpService: HttpHostServices,
+    functionId: string,
+    timeRange: Json
+) Json {
+    startMs := timeRange.num("startMs")
+    endMs := timeRange.num("endMs")
+    span := max(60000, endMs - startMs)
+    step := ceil(span / functionBuckets())
+
+    var okRows: Json[] = []
+    var firstErr = jsonValue(null)
+    var s = startMs
+    for s < endMs {
+        bEnd := s + step < endMs ? s + step : endMs
+        res := getFunctionTimeRangeStats(ctx, httpService, functionId, s, bEnd)
+        if res.flag("ok") {
+            okRows.push(Json { startMs: s, stats: res.get("value") })
+        } else if !firstErr.present() {
+            firstErr = res
+        }
+        s = s + step
+    }
+
+    if okRows.length == 0 {
+        if firstErr.present() { return firstErr }
+        return Json { ok: true, value: [] }
+    }
+
+    counterDefs := [
+        Json { label: "Successful inputs", key: "succeeded" },
+        Json { label: "Failed inputs", key: "failed" },
+        Json { label: "Timed-out inputs", key: "timedOut" },
+        Json { label: "Cold starts", key: "containersStarted" },
+        Json { label: "Container errors", key: "containerErrors" }
+    ]
+    var out: Json[] = []
+    for cDef in counterDefs {
+        cKey := cDef.text("key")
+        var pts: Json[] = []
+        for row in okRows {
+            pts.push(Json {
+                timestamp: row.num("startMs"),
+                value: row.get("stats").num(cKey)
+            })
+        }
+        out.push(Json { label: cDef.text("label"), points: pts })
+    }
+
+    inputMetrics := [
+        Json { key: "execution_time", label: "Execution time" },
+        Json { key: "end_to_end_latency", label: "End-to-end latency" }
+    ]
+    containerMetrics := [
+        Json { key: "cpu_usage", label: "CPU usage" },
+        Json { key: "memory_usage", label: "Memory usage" },
+        Json { key: "gpu_utilization", label: "GPU utilization" }
+    ]
+    appendPercentileSeries(out, okRows, "inputPercentiles", inputMetrics)
+    appendPercentileSeries(out, okRows, "containerPercentiles", containerMetrics)
+
+    return Json { ok: true, value: out }
+}

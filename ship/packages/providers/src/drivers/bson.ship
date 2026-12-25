@@ -1,0 +1,383 @@
+import { Bytes, bytesOf, concatBytes, float64Bytes, fromBase64, utf8 } from "std/bytes"
+import { bytesToHex } from "std/crypto"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite, floor, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { containsOnly, contains, indexOf, join, len, padStart, replace, split, startsWith, stripPrefix, substring, toLower } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+
+// MongoDB's documents. What JSON has no word for is written as MongoDB's own
+// extended JSON, so that a document can be read and saved again. As in that
+// format, a whole number that fits is saved in the smaller of the two sizes.
+
+export struct Encoded {
+    body: Bytes
+    problem: string
+}
+
+func bad(problem: string) Encoded { return Encoded { body: utf8(""), problem } }
+
+// Whole numbers of any size, lowest byte first ------------------------------
+
+export func little(value: number, size: number) number[] {
+    var out: number[] = []
+    var left = value < 0 ? -(value + 1) : value
+    for out.length < size {
+        out.push(value < 0 ? 255 - left % 256 : left % 256)
+        left = floor(left / 256)
+    }
+    return out
+}
+
+func unsigned(b: Bytes, at: number, size: number) number {
+    var out = 0
+    var i = size - 1
+    for i >= 0 {
+        out = out * 256 + b.at(at + i)
+        i = i - 1
+    }
+    return out
+}
+
+export func int32(b: Bytes, at: number) number {
+    value := unsigned(b, at, 4)
+    return value >= 2147483648 ? value - 4294967296 : value
+}
+
+// The digits of a number too large to do sums with.
+func digitsOf(bytes: number[]) string {
+    var left: number[] = []
+    for b in bytes { left.push(b) }
+    var out = ""
+    var some = true
+    for some {
+        some = false
+        var rest = 0
+        var i = left.length - 1
+        for i >= 0 {
+            value := rest * 256 + left[i]
+            left[i] = floor(value / 10)
+            rest = value % 10
+            if left[i] > 0 { some = true }
+            i = i - 1
+        }
+        out = "" + rest + out
+    }
+    return out
+}
+
+// And back, or nothing when they do not fit.
+func bytesOfDigits(digits: string, size: number) number[] {
+    var out: number[] = []
+    for out.length < size { out.push(0) }
+    var at = 0
+    for at < len(digits) {
+        var carry = parseNumber(substring(digits, at, at + 1))
+        var i = 0
+        for i < size {
+            value := out[i] * 10 + carry
+            out[i] = value % 256
+            carry = floor(value / 256)
+            i = i + 1
+        }
+        if carry > 0 { return [] }
+        at = at + 1
+    }
+    return out
+}
+
+func negated(bytes: number[]) number[] {
+    var out: number[] = []
+    var carry = 1
+    for b in bytes {
+        value := 255 - b + carry
+        out.push(value % 256)
+        carry = floor(value / 256)
+    }
+    return out
+}
+
+export func int64Text(b: Bytes, at: number) string {
+    var bytes: number[] = []
+    for bytes.length < 8 { bytes.push(b.at(at + bytes.length)) }
+    return bytes[7] >= 128 ? "-" + digitsOf(negated(bytes)) : digitsOf(bytes)
+}
+
+func int64Of(text: string) Encoded {
+    digits := stripPrefix(text, "-")
+    if digits == "" || !containsOnly(digits, "0123456789") { return bad("\"" + text + "\" is not a whole number") }
+    bytes := bytesOfDigits(digits, 8)
+    minus := startsWith(text, "-")
+    if bytes.length == 0 || bytes[7] >= 128 && !(minus && digits == "9223372036854775808") { return bad(text + " does not fit in 64 bits") }
+    return Encoded { body: bytesOf(minus ? negated(bytes) : bytes), problem: "" }
+}
+
+// Decimals of 34 digits -----------------------------------------------------
+
+export func decimalText(b: Bytes, at: number) string {
+    top := b.at(at + 15)
+    sign := top >= 128 ? "-" : ""
+    if (top >> 2 & 31) == 31 { return "NaN" }
+    if (top >> 2 & 31) == 30 { return sign + "Infinity" }
+    var bytes: number[] = []
+    var exponent = (top & 127) * 128 + (b.at(at + 14) >> 1) - 6176
+    if (top >> 5 & 3) == 3 {
+        // Written with more digits than there are: counts as zero.
+        exponent = ((top & 31) * 512 + b.at(at + 14) * 2 + (b.at(at + 13) >> 7)) - 6176
+        bytes.push(0)
+    } else {
+        for bytes.length < 14 { bytes.push(b.at(at + bytes.length)) }
+        bytes.push(b.at(at + 14) & 1)
+    }
+    digits := digitsOf(bytes)
+    adjusted := exponent + len(digits) - 1
+    if exponent > 0 || adjusted < -6 {
+        mantissa := len(digits) > 1 ? substring(digits, 0, 1) + "." + substring(digits, 1, len(digits)) : digits
+        return sign + mantissa + "E" + (adjusted >= 0 ? "+" : "") + adjusted
+    }
+    if exponent == 0 { return sign + digits }
+    padded := padStart(digits, 1 - exponent, "0")
+    return sign + substring(padded, 0, len(padded) + exponent) + "." + substring(padded, len(padded) + exponent, len(padded))
+}
+
+func decimalOf(text: string) Encoded {
+    raw := toLower(text)
+    sign := startsWith(raw, "-") ? 128 : 0
+    body := stripPrefix(stripPrefix(raw, "-"), "+")
+    zeros := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    special := body == "nan" ? 124 : (body == "infinity" || body == "inf" ? 120 : 0)
+    if special > 0 { return Encoded { body: concatBytes([bytesOf(zeros), bytesOf([special + (body == "nan" ? 0 : sign)])]), problem: "" } }
+    if !testPattern("^([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(e[+-]?[0-9]+)?$", "", body) { return bad("\"" + text + "\" is not a decimal") }
+    parts := split(body, "e")
+    whole := split(parts[0], ".")
+    fraction := whole.length > 1 ? whole[1] : ""
+    var digits = whole[0] + fraction
+    for len(digits) > 1 && startsWith(digits, "0") { digits = substring(digits, 1, len(digits)) }
+    exponent := (parts.length > 1 ? parseNumber(stripPrefix(parts[1], "+")) : 0) - len(fraction) + 6176
+    if len(digits) > 34 { return bad(text + " has more than 34 digits") }
+    if exponent < 0 || exponent > 12287 { return bad(text + " is out of range") }
+    var out = bytesOfDigits(digits, 15)
+    out[14] = out[14] + exponent % 128 * 2
+    out.push(sign + floor(exponent / 128))
+    return Encoded { body: bytesOf(out), problem: "" }
+}
+
+// Writing -------------------------------------------------------------------
+
+struct Value {
+    kind: number
+    body: Bytes
+    problem: string
+}
+
+func value(kind: number, body: Bytes) Value { return Value { kind, body, problem: "" } }
+func made(kind: number, e: Encoded) Value { return Value { kind, body: e.body, problem: e.problem } }
+func text(s: string) Bytes {
+    body := utf8(s)
+    return concatBytes([bytesOf(little(body.size() + 1, 4)), body, bytesOf([0])])
+}
+
+export func hexBytes(hex: string) Bytes {
+    if len(hex) % 2 != 0 || !containsOnly(toLower(hex), "0123456789abcdef") { return bytesOf([256]) }
+    var out: number[] = []
+    var i = 0
+    for i < len(hex) {
+        out.push(indexOf("0123456789abcdef", toLower(substring(hex, i, i + 1))) * 16 + indexOf("0123456789abcdef", toLower(substring(hex, i + 1, i + 2))))
+        i = i + 2
+    }
+    return bytesOf(out)
+}
+
+func refuse(problem: string) Value { return Value { kind: 0, body: utf8(""), problem } }
+
+const WORDS = ["$oid", "$date", "$numberLong", "$numberInt", "$numberDouble", "$numberDecimal", "$binary", "$timestamp", "$regularExpression", "$minKey", "$maxKey", "$code", "$symbol"]
+
+func special(word: string, v: Json) Value {
+    said := v.kind() == "string" ? v.asText() : v.encode()
+    if word == "$oid" {
+        id := hexBytes(said)
+        return id.size() == 12 ? value(7, id) : refuse("\"" + said + "\" is not an object id")
+    }
+    if word == "$date" {
+        millis := v.kind() == "object" ? parseNumber(v.text("$numberLong")) : (v.kind() == "number" ? v.asNum() : isoMillis(said))
+        return finite(millis) ? value(9, bytesOf(little(floor(millis), 8))) : refuse("\"" + said + "\" is not a date")
+    }
+    if word == "$numberLong" { return made(18, int64Of(said)) }
+    if word == "$numberInt" { return value(16, bytesOf(little(parseNumber(said), 4))) }
+    if word == "$numberDouble" { return value(1, said == "NaN" ? bytesOf([0, 0, 0, 0, 0, 0, 248, 127]) : (contains(said, "Infinity") ? bytesOf([0, 0, 0, 0, 0, 0, 240, startsWith(said, "-") ? 255 : 127]) : float64Bytes(parseNumber(said)))) }
+    if word == "$numberDecimal" { return made(19, decimalOf(said)) }
+    if word == "$timestamp" { return value(17, concatBytes([bytesOf(little(v.num("i"), 4)), bytesOf(little(v.num("t"), 4))])) }
+    if word == "$regularExpression" { return value(11, concatBytes([utf8(v.text("pattern")), bytesOf([0]), utf8(v.text("options")), bytesOf([0])])) }
+    if word == "$minKey" { return value(255, utf8("")) }
+    if word == "$maxKey" { return value(127, utf8("")) }
+    if word == "$code" { return value(13, text(said)) }
+    if word == "$symbol" { return value(14, text(said)) }
+    data := fromBase64(v.kind() == "object" ? v.text("base64") : said)
+    kind := v.kind() == "object" ? hexBytes(padStart(v.text("subType") != "" ? v.text("subType") : "00", 2, "0")) : bytesOf([0])
+    if !data.present() || kind.size() != 1 { return refuse("Binary data must be base64") }
+    return value(5, concatBytes([bytesOf(little(data.size(), 4)), kind, data]))
+}
+
+func valueOf(v: Json) Value {
+    kind := v.kind()
+    if kind == "string" { return value(2, text(v.asText())) }
+    if kind == "boolean" { return value(8, bytesOf([v.asBool() ? 1 : 0])) }
+    if kind == "number" {
+        n := v.asNum()
+        return floor(n) == n && n >= -2147483648 && n <= 2147483647 ? value(16, bytesOf(little(n, 4))) : value(1, float64Bytes(n))
+    }
+    if kind == "array" {
+        var list = Json {}
+        var parts: Bytes[] = []
+        for i, item := range v.list() {
+            one := field("" + i, item)
+            if one.problem != "" { return refuse(one.problem) }
+            parts.push(one.body)
+        }
+        return value(4, wrap(parts))
+    }
+    if kind != "object" { return value(10, utf8("")) }
+    keys := v.keys()
+    if keys.length == 1 && includes(WORDS, keys[0]) { return special(keys[0], v.get(keys[0])) }
+    return made(3, encodeDocument(v))
+}
+
+func field(name: string, v: Json) Encoded {
+    if contains(name, "\0") { return bad("A field's name cannot contain a zero") }
+    built := valueOf(v)
+    return built.problem != "" ? bad(built.problem) : Encoded { body: concatBytes([bytesOf([built.kind]), utf8(name), bytesOf([0]), built.body]), problem: "" }
+}
+
+func wrap(parts: Bytes[]) Bytes {
+    body := concatBytes(parts)
+    return concatBytes([bytesOf(little(body.size() + 5, 4)), body, bytesOf([0])])
+}
+
+export func encodeDocument(doc: Json) Encoded {
+    var parts: Bytes[] = []
+    for key in doc.keys() {
+        one := field(key, doc.get(key))
+        if one.problem != "" { return one }
+        parts.push(one.body)
+    }
+    return Encoded { body: wrap(parts), problem: "" }
+}
+
+// Reading -------------------------------------------------------------------
+
+struct Cursor {
+    body: Bytes
+    at: number
+}
+
+func name(c: Cursor) string {
+    start := c.at
+    for c.body.at(c.at) > 0 { c.at = c.at + 1 }
+    c.at = c.at + 1
+    return c.body.slice(start, c.at - 1).text()
+}
+
+func skip(c: Cursor, size: number) number {
+    at := c.at
+    c.at = c.at + size
+    return at
+}
+
+func string(c: Cursor) string {
+    size := int32(c.body, skip(c, 4))
+    at := skip(c, size)
+    return c.body.slice(at, at + size - 1).text()
+}
+
+func read(c: Cursor, kind: number) Json {
+    b := c.body
+    none := jsonValue(null)
+    if kind == 1 {
+        n := b.float64(skip(c, 8))
+        return finite(n) ? jsonValue(n) : Json { "$numberDouble": n > 0 ? "Infinity" : (n < 0 ? "-Infinity" : "NaN") }
+    }
+    if kind == 2 { return jsonValue(string(c)) }
+    if kind == 3 || kind == 4 {
+        c.at = c.at + 4
+        return fields(c, kind == 4)
+    }
+    if kind == 5 {
+        size := int32(b, skip(c, 4))
+        sub := b.slice(c.at, c.at + 1)
+        at := skip(c, size + 1) + 1
+        return Json { "$binary": Json { base64: b.slice(at, at + size).base64(), subType: bytesToHex(sub) } }
+    }
+    if kind == 7 {
+        at := skip(c, 12)
+        return Json { "$oid": bytesToHex(b.slice(at, at + 12)) }
+    }
+    if kind == 8 { return jsonValue(b.at(skip(c, 1)) == 1) }
+    if kind == 9 {
+        said := int64Text(b, skip(c, 8))
+        millis := parseNumber(said)
+        return millis >= -62135596800000 && millis <= 253402300799999 ? Json { "$date": isoFromMillis(millis) } : Json { "$date": Json { "$numberLong": said } }
+    }
+    if kind == 11 {
+        pattern := name(c)
+        return Json { "$regularExpression": Json { pattern, options: name(c) } }
+    }
+    if kind == 13 { return Json { "$code": string(c) } }
+    if kind == 14 { return Json { "$symbol": string(c) } }
+    if kind == 16 { return jsonValue(int32(b, skip(c, 4))) }
+    if kind == 17 {
+        at := skip(c, 8)
+        return Json { "$timestamp": Json { t: unsigned(b, at + 4, 4), i: unsigned(b, at, 4) } }
+    }
+    if kind == 18 {
+        said := int64Text(b, skip(c, 8))
+        n := parseNumber(said)
+        return n >= -9007199254740991 && n <= 9007199254740991 ? jsonValue(n) : Json { "$numberLong": said }
+    }
+    if kind == 19 { return Json { "$numberDecimal": decimalText(b, skip(c, 16)) } }
+    if kind == 255 { return Json { "$minKey": 1 } }
+    if kind == 127 { return Json { "$maxKey": 1 } }
+    if kind != 6 && kind != 10 { c.at = b.size() }
+    return none
+}
+
+func fields(c: Cursor, list: bool) Json {
+    var out = Json {}
+    var items: Json[] = []
+    for c.at < c.body.size() {
+        kind := c.body.at(skip(c, 1))
+        if kind == 0 { break }
+        key := name(c)
+        v := read(c, kind)
+        if list { items.push(v) } else { out = out.set(key, v) }
+    }
+    return list ? jsonValue(items) : out
+}
+
+export func decodeDocument(body: Bytes) Json { return fields(Cursor { body, at: 4 }, false) }
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { readJson } from "std/json"
+
+    func kept(text: string) {
+        made := encodeDocument(readJson(text))
+        assertEq(made.problem, "")
+        assertEq(decodeDocument(made.body).encode(), text)
+    }
+
+    [test]
+    func a_document_is_saved_as_it_was_read() {
+        kept("{\"a\":1,\"b\":-2,\"c\":1.5,\"d\":\"é😀\",\"e\":null,\"f\":true,\"g\":[1,[],{}],\"h\":{\"i\":{}},\"j\":4000000000,\"k\":-2147483648}")
+        kept("{\"id\":{\"$oid\":\"64b7f0c2a1b2c3d4e5f60718\"},\"at\":{\"$date\":\"2024-02-29T10:20:30.123Z\"},\"old\":{\"$date\":\"1901-01-01T00:00:00.000Z\"}}")
+        kept("{\"n\":{\"$numberLong\":\"9223372036854775807\"},\"m\":{\"$numberLong\":\"-9223372036854775808\"},\"bin\":{\"$binary\":{\"base64\":\"AP8=\",\"subType\":\"04\"}}}")
+        kept("{\"ts\":{\"$timestamp\":{\"t\":4000000000,\"i\":7}},\"re\":{\"$regularExpression\":{\"pattern\":\"^a\",\"options\":\"i\"}},\"x\":{\"$numberDouble\":\"NaN\"},\"y\":{\"$numberDouble\":\"-Infinity\"},\"z\":{\"$minKey\":1}}")
+        for d in ["0", "12.50", "-0.001", "1E+3", "1.234567890123456789012345678901234E+6144", "9999999999999999999999999999999999", "1E-6176", "0E-10", "NaN", "-Infinity", "0.000001", "1.0E-7"] { kept(Json { d: Json { "$numberDecimal": d } }.encode()) }
+    }
+
+    [test]
+    func what_cannot_be_kept_is_refused() {
+        for text in ["{\"a\":{\"$oid\":\"xyz\"}}", "{\"a\":{\"$numberLong\":\"9223372036854775808\"}}", "{\"a\":{\"$numberDecimal\":\"1.2345678901234567890123456789012345\"}}", "{\"a\":[{\"$date\":\"soon\"}]}", "{\"a\\u0000b\":1}"] { assert(encodeDocument(readJson(text)).problem != "") }
+        assertEq(encodeDocument(readJson("{\"a\":{\"$gt\":5}}")).problem, "")
+    }
+}

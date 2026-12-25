@@ -1,0 +1,240 @@
+// What would notice if a resource went away.
+import { Dict, dict, includes, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { jsonValue } from "std/json"
+import { SqlDb } from "std/sql"
+import { contains, join, len, replace, substring, toUpper } from "std/str"
+import { currentMillis, jsonColumn, timeOrNull } from "./auth"
+import { FoundRows, findRow, findRows } from "./found"
+import { orNull } from "./inventory"
+import { ApiServices } from "./types"
+import { dayOf } from "./ranges"
+import { isTrue } from "./team"
+
+struct Report {
+    gaps: Json[]
+    references: Json[]
+    peers: Json[]
+    flowsRead: bool
+    failed: number
+}
+
+func gap(report: Report, kind: string, reason: string) { report.gaps.push(Json { kind, reason }) }
+
+func ref(kind: string, id: string, name: string, detail: string, seen: bool) Json {
+    made := Json { kind, id, name, detail }
+    return seen ? made.set("userFacing", jsonValue(true)) : made
+}
+
+func looked(report: Report, found: FoundRows, each: (row: Json) => Json) {
+    if found.problem != "" {
+        report.failed = report.failed + 1
+        return
+    }
+    for row in found.rows { report.references.push(each(row)) }
+}
+
+func probesAndPages(db: SqlDb, args: Json[], report: Report) {
+    probes := findRows(db, "SELECT id, name, url, enabled FROM synthetic_probes WHERE organization_id = $1 AND resource_id = $2", args)
+    pages := findRows(db, "SELECT c.probe_id, p.id, p.title, p.published FROM status_page_components c JOIN status_pages p ON p.id = c.status_page_id JOIN synthetic_probes s ON s.id = c.probe_id WHERE p.organization_id = $1 AND s.organization_id = $1 AND s.resource_id = $2", args)
+    if probes.problem != "" || pages.problem != "" {
+        report.failed = report.failed + 1
+        return
+    }
+    seenOutside := dict<bool>()
+    for p in pages.rows { if isTrue(p, "published") { seenOutside.put(p.text("probe_id"), true) } }
+    for p in probes.rows { report.references.push(ref("probe", p.text("id"), p.text("name"), isTrue(p, "enabled") ? p.text("url") : p.text("url") + " (paused)", seenOutside.has(p.text("id")))) }
+    shown := dict<bool>()
+    for p in pages.rows {
+        if shown.has(p.text("id")) { continue }
+        shown.put(p.text("id"), true)
+        report.references.push(ref("status-page", p.text("id"), p.text("title"), isTrue(p, "published") ? "published" : "draft", isTrue(p, "published")))
+    }
+}
+
+func savedQueries(db: SqlDb, orgId: string, resourceId: string, report: Report) {
+    found := findRows(db, "SELECT id, name, alert_enabled, CAST(resources AS TEXT) AS resources FROM log_workspace_queries WHERE organization_id = $1", [jsonValue(orgId)])
+    if found.problem != "" {
+        report.failed = report.failed + 1
+        return
+    }
+    for q in found.rows {
+        for r in jsonColumn(q, "resources").list() {
+            if r.text("resourceId") != resourceId { continue }
+            report.references.push(ref("log-query", q.text("id"), q.text("name"), isTrue(q, "alert_enabled") ? "alerts on matching lines" : "saved query", false))
+            break
+        }
+    }
+}
+
+func sources(db: SqlDb, orgId: string, resourceId: string, report: Report) {
+    escaped := replace(replace(replace(resourceId, "\\", "\\\\"), "%", "\\%"), "_", "\\_")
+    args := [jsonValue(orgId), jsonValue("%" + escaped + "%")]
+    flows := findRows(db, "SELECT id, name, enabled FROM workflows WHERE organization_id = $1 AND deleted_at IS NULL AND LOWER(source) LIKE LOWER($2) ESCAPE '\\'", args)
+    graphs := findRows(db, "SELECT id, name FROM custom_graphs WHERE organization_id = $1 AND deleted_at IS NULL AND (LOWER(source) LIKE LOWER($2) ESCAPE '\\' OR LOWER(description) LIKE LOWER($2) ESCAPE '\\')", args)
+    if flows.problem != "" || graphs.problem != "" {
+        report.failed = report.failed + 1
+        return
+    }
+    for w in flows.rows { report.references.push(ref("workflow", w.text("id"), w.text("name"), isTrue(w, "enabled") ? "names this resource in its source" : "disabled", false)) }
+    for g in graphs.rows { report.references.push(ref("custom-graph", g.text("id"), g.text("name"), "names this resource in its source", false)) }
+}
+
+func owner(db: SqlDb, args: Json[], report: Report) {
+    found := findRow(db, "SELECT o.id, o.owner_label, o.purpose, u.id AS user_id, u.display_name, u.email FROM resource_ownership o LEFT JOIN users u ON u.id = o.owner_user_id WHERE o.organization_id = $1 AND o.resource_id = $2", args)
+    if found.problem != "" { report.failed = report.failed + 1 }
+    row := found.row
+    name := row.text("display_name") != "" ? row.text("display_name") : row.text("email") != "" ? row.text("email") : row.text("owner_label")
+    if name == "" { return }
+    made := Json { kind: "owner", id: row.text("user_id") != "" ? row.text("user_id") : row.text("id"), name }
+    report.references.push(row.text("purpose") != "" ? made.set("detail", row.get("purpose")) : made)
+}
+
+func collect(db: SqlDb, orgId: string, resourceId: string, report: Report) {
+    args := [jsonValue(orgId), jsonValue(resourceId)]
+    looked(report, findRows(db, "SELECT d.id, d.name FROM dashboard_pins p JOIN dashboards d ON d.id = p.dashboard_id WHERE d.organization_id = $1 AND p.resource_id = $2 AND p.deleted_at IS NULL AND d.deleted_at IS NULL", args), (r: Json) => ref("dashboard", r.text("id"), r.text("name"), "pinned card", false))
+    probesAndPages(db, args, report)
+    looked(report, findRows(db, "SELECT id, rule_name FROM metric_alert_events WHERE organization_id = $1 AND resource_id = $2 AND status = 'firing'", args), (r: Json) => ref("metric-alert", r.text("id"), r.text("rule_name"), "firing now", false))
+    looked(report, findRows(db, "SELECT id, expires_at, auto_delete FROM resource_leases WHERE organization_id = $1 AND resource_id = $2 AND status = 'active'", args), (r: Json) => ref("lease", r.text("id"), "Expires " + substring(timeOrNull(r, "expires_at").asText(), 0, 10), isTrue(r, "auto_delete") ? "auto-deletes at expiry" : "reminder only", false))
+    looked(report, findRows(db, "SELECT id, start_time, stop_time, timezone, paused FROM resource_schedules WHERE organization_id = $1 AND resource_id = $2", args), (r: Json) => ref("schedule", r.text("id"), r.text("start_time") + "–" + r.text("stop_time") + " " + r.text("timezone"), isTrue(r, "paused") ? "paused" : "starts and stops this resource", false))
+    savedQueries(db, orgId, resourceId, report)
+    owner(db, args, report)
+    sources(db, orgId, resourceId, report)
+    if report.failed > 0 { gap(report, "references", report.failed + " of 8 reference checks failed, so this list may be incomplete.") }
+    gap(report, "workflow-source", "Workflows and custom graphs are matched by searching their source for this resource's id verbatim; a script that builds the id at runtime or looks the resource up by name will not appear here.")
+    gap(report, "references", "Metric alert rules select resources by plugin, type and tag rather than by id, so only alerts currently firing against this resource can be listed.")
+}
+
+func traffic(services: ApiServices, orgId: string, resourceId: string, report: Report) {
+    row := findRow(services.db, "SELECT account_id, external_id, plugin_id FROM resources WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL", [jsonValue(orgId), jsonValue(resourceId)]).row
+    self := row.text("external_id")
+    if self == "" {
+        gap(report, "network-flows", "This resource has no provider id recorded, and network flows are matched on the provider's id; its traffic could not be looked up.")
+        return
+    }
+    setting := findRow(services.db, "SELECT enabled FROM org_network_flow_settings WHERE organization_id = $1", [jsonValue(orgId)])
+    if setting.problem != "" {
+        gap(report, "network-flows", "The network flow collection setting could not be read, so traffic was skipped.")
+        return
+    }
+    if !isTrue(setting.row, "enabled") {
+        gap(report, "network-flows", "Network flow collection is off for this organization, so nothing is known about what talks to this resource.")
+        return
+    }
+    today := currentMillis(services)
+    found := findRows(
+        services.db,
+        "SELECT MAX(src_ref) AS src_ref, MAX(src_label) AS src_label, MAX(dst_ref) AS dst_ref, MAX(dst_label) AS dst_label, scope, SUM(bytes) AS bytes, SUM(estimated_cost) AS cost, MAX(currency) AS currency, COUNT(DISTINCT day) AS days FROM network_flow_daily WHERE organization_id = $1 AND account_id = $2 AND day >= $3 AND day <= $4 AND (src_ref = $5 OR dst_ref = $5) AND attribution <> 'truncated' GROUP BY scope, direction, pair_hash ORDER BY SUM(estimated_cost) DESC, SUM(bytes) DESC LIMIT 10",
+        [jsonValue(orgId), row.get("account_id"), jsonValue(dayOf(today - 13 * 86400000)), jsonValue(dayOf(today)), jsonValue(self)]
+    )
+    if found.problem != "" {
+        gap(report, "network-flows", "The network flow query failed, so this resource's traffic could not be read.")
+        return
+    }
+    report.flowsRead = true
+    var unclear: string[] = []
+    for pair in found.rows {
+        outward := pair.text("src_ref") == self
+        peer := outward ? pair.text("dst_ref") : pair.text("src_ref")
+        label := outward ? pair.text("dst_label") : pair.text("src_label")
+        same := findRows(services.db, "SELECT id FROM resources WHERE organization_id = $1 AND deleted_at IS NULL AND plugin_id = $2 AND external_id = $3", [jsonValue(orgId), row.get("plugin_id"), jsonValue(peer)]).rows
+        if same.length > 1 && !includes(unclear, peer) { unclear.push(peer) }
+        report.peers.push(Json {
+            ref: peer, label: label != "" ? label : peer, direction: outward ? "egress" : "ingress", scope: pair.text("scope"), bytes: pair.num("bytes"), estimatedCost: pair.num("cost"),
+            currency: pair.text("currency") != "" ? pair.text("currency") : "USD", days: pair.num("days"), resourceId: same.length == 1 ? same[0].get("id") : jsonValue(null)
+        })
+    }
+    if unclear.length > 0 {
+        one := unclear.length == 1
+        gap(report, "network-flows", unclear.length + (one ? " network peer" : " network peers") + " could not be identified: the provider id" + (one ? " " : "s ") + join(sorted(unclear, compareLabels), ", ") + (one ? " is" : " are") + " used by more than one resource, and a flow record does not say which one it meant, so the traffic is listed without a link rather than attributed to a guess.")
+    }
+}
+
+struct Impact {
+    direct: number
+    further: number
+    dependants: Json[]
+}
+
+func dependantsOf(graph: Json, resourceId: string) Impact {
+    nodes := dict<Json>()
+    for n in graph.rows("nodes") { nodes.put(n.text("id"), n) }
+    inward := dict<Json[]>()
+    for e in graph.rows("edges") {
+        to := e.text("providerResourceId")
+        if !nodes.has(to) || !nodes.has(e.text("consumerResourceId")) { continue }
+        var none: Json[] = []
+        held := inward.getOr(to, none)
+        held.push(e)
+        inward.put(to, held)
+    }
+    seen := dict<bool>()
+    seen.put(resourceId, true)
+    var layer = [resourceId]
+    var depth = 0
+    var out: Json[] = []
+    var direct = 0
+    for layer.length > 0 {
+        depth = depth + 1
+        var next: string[] = []
+        for id in layer {
+            var none: Json[] = []
+            for e in inward.getOr(id, none) {
+                from_ := e.text("consumerResourceId")
+                if seen.has(from_) { continue }
+                seen.put(from_, true)
+                next.push(from_)
+                found := Json { node: nodes.getOr(from_, Json {}), depth }
+                via := Json { fieldKey: e.get("consumerFieldKey"), outputKey: e.get("providerOutputKey"), kind: e.get("kind") }
+                out.push(depth == 1 ? found.set("via", e.text("label") != "" ? via.set("label", e.get("label")) : via) : found)
+                if depth == 1 { direct = direct + 1 }
+            }
+        }
+        layer = next
+    }
+    return Impact { direct, further: out.length - direct, dependants: sorted(out, (a: Json, b: Json) => a.num("depth") != b.num("depth") ? a.num("depth") - b.num("depth") : compareLabels(a.get("node").text("displayName"), b.get("node").text("displayName"))) }
+}
+
+func counted(n: number, noun: string) string { return n + " " + noun + (n == 1 ? "" : "s") }
+
+func headline(impact: Impact, references: number, partial: bool) string {
+    var parts: string[] = []
+    if impact.direct > 0 { parts.push(counted(impact.direct, "resource") + " depend directly on this") }
+    if impact.further > 0 { parts.push(impact.further + " more further down the chain") }
+    if references > 0 { parts.push(counted(references, "other reference") + " to it") }
+    if parts.length == 0 { return partial ? "Nothing found that depends on this, but the check was incomplete." : "Nothing in Infrawrench depends on this resource." }
+    var text = parts[0]
+    for i, part := range parts { if i > 0 { text = text + (i == parts.length - 1 ? " and " : ", ") + part } }
+    return toUpper(substring(text, 0, 1)) + substring(text, 1, len(text)) + "." + (partial ? " The check was also incomplete." : "")
+}
+
+export func blastRadius(services: ApiServices, orgId: string, resourceId: string, graph: Json) Json {
+    report := Report { gaps: [], references: [], peers: [], flowsRead: false, failed: 0 }
+    if graph.flag("truncated") { gap(report, "dependency-graph", "The dependency graph hit its edge cap for this organization, so some dependants may be missing from this list.") }
+    collect(services.db, orgId, resourceId, report)
+    traffic(services, orgId, resourceId, report)
+    impact := dependantsOf(graph, resourceId)
+    references := sorted(report.references, (a: Json, b: Json) => {
+        if a.flag("userFacing") != b.flag("userFacing") { return a.flag("userFacing") ? -1 : 1 }
+        kind := compareLabels(a.text("kind"), b.text("kind"))
+        return kind != 0 ? kind : compareLabels(a.text("name"), b.text("name"))
+    })
+    peers := sorted(report.peers, (a: Json, b: Json) => b.num("bytes") - a.num("bytes"))
+    var bytes = 0
+    var cost = 0
+    for p in peers {
+        bytes = bytes + p.num("bytes")
+        cost = cost + p.num("estimatedCost")
+    }
+    var seenOutside = false
+    for r in references { if r.flag("userFacing") { seenOutside = true } }
+    var self = jsonValue(null)
+    for n in graph.rows("nodes") { if n.text("id") == resourceId { self = n } }
+    partial := report.gaps.length > 0
+    severity := seenOutside || impact.direct >= 5 ? "high" : impact.direct > 0 ? "medium" : impact.further > 0 || references.length > 0 ? "low" : partial ? "unknown" : "none"
+    return Json {
+        resourceId, resource: self, dependants: jsonValue(impact.dependants), directCount: impact.direct, transitiveCount: impact.further, references: jsonValue(references), flowPeers: jsonValue(peers),
+        flowTotals: report.flowsRead ? Json { bytes, estimatedCost: cost, currency: peers.length > 0 ? peers[0].text("currency") : "USD" } : jsonValue(null),
+        unchecked: jsonValue(report.gaps), severity, headline: headline(impact, references.length, partial)
+    }
+}

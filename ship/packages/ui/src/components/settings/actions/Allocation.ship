@@ -1,0 +1,57 @@
+import { readJson, jsonArrayItems, jsonField } from "std/json"
+import { orgRequest } from "../../organization"
+import { validReport } from "../tags/model"
+import { scopeConfirmed, scopePath } from "../ScopeIds"
+import { loadSettingsRawJson, loadVisibilityOptions } from "@infrawrench/ship-ui-core/settings-api"
+import { Workspace } from "../../../state/Workspace"
+import { SettingsRequest, currentRequest } from "./Request"
+
+export func finishTagPolicy(app: Workspace, job: SettingsRequest, response: string) {
+    failure := jsonField(response,"error")
+    if job.section == "tag-policy" && job.method == "GET" {
+        if job.lookup == app.allocation.virtualRequest { app.settings.editor = response }
+    } else if job.section == "tag-policy" && job.path != "/tag-policy" {
+        if failure != "" { app.nav.toast = failure } else if job.path == "/cost-centres/rules/swap" {
+            if jsonArrayItems(response).length > 0 { app.allocation.rules = response } else { app.nav.toast = "Couldn’t confirm the rule order." }
+        } else if (job.method == "DELETE" && jsonField(response,"ok") == "true") || (job.method == "POST" && jsonField(response,"id") != "") {
+            if job.method == "POST" { app.allocation.added = jsonField(response,"id") }
+            updated := loadSettingsRawJson(job.orgId,job.token,"/cost-centres/rules")
+            if currentRequest(app,job) {
+                if updated == "" || jsonField(updated,"error") != "" { app.nav.toast = "Couldn’t refresh allocation rules." } else { app.allocation.rules = updated }
+            }
+        } else { app.nav.toast = "Couldn’t confirm the allocation change." }
+        if currentRequest(app,job) { app.allocation.busy = false }
+    } else if job.section == "tag-policy" {
+        saved := readJson(response)
+        if failure != "" || saved.get("requiredTags").kind() != "array" {
+            app.allocation.policyError = failure == "" ? "Couldn’t save tag policy." : failure
+        } else {
+            refreshed := orgRequest(job.orgId,job.token,"GET","/tag-policy/compliance","")
+            if currentRequest(app,job) {
+                if !validReport(readJson(refreshed)) {
+                    app.allocation.policyError = "Policy saved. Couldn’t refresh compliance."
+                    previous := readJson(app.allocation.policyReport).rows("accounts")
+                    app.allocation.policyReport = Json { policy: saved, accounts: previous }.encode()
+                } else { app.allocation.policyReport = refreshed }
+                app.allocation.policyVersion = app.allocation.policyVersion + 1
+            }
+        }
+        if currentRequest(app,job) { app.allocation.policySaving = false }
+    }
+}
+
+export func finishVisibility(app: Workspace, job: SettingsRequest, response: string) {
+    saved := readJson(response)
+    failure := saved.text("error")
+    confirmed := job.method == "PUT" ? scopeConfirmed(readJson(job.body),saved) : saved.flag("ok")
+    if failure != "" { app.allocation.scopeFailure = failure } else if !confirmed {
+        app.allocation.scopeFailure = "Couldn’t confirm the scope change."
+    } else {
+        if job.method == "PUT" || scopePath(readJson(app.settings.editor)) == job.path { app.settings.editor = "" }
+        refreshed := loadVisibilityOptions(job.orgId,job.token)
+        if currentRequest(app,job) {
+            if refreshed == "" { app.allocation.scopeFailure = "Couldn’t refresh cost visibility." } else { app.settings.rawJson = refreshed }
+        }
+    }
+    if currentRequest(app,job) { app.allocation.scopeSaving = false }
+}

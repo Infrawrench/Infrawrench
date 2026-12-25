@@ -1,0 +1,121 @@
+{
+  "id": "clickhouse",
+  "egressHosts": ["*.clickhouse.cloud"],
+  "displayName": "ClickHouse",
+  "description": "Manage ClickHouse Cloud: services, ClickPipes, backups, Managed Postgres, API keys and members. Create, scale, and query your ClickHouse databases.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#FADB14\"/>\n    <g transform=\"translate(14,10)\">\n      <rect x=\"0\" y=\"0\" width=\"10\" height=\"80\" rx=\"2\" fill=\"#151515\"/>\n      <rect x=\"15\" y=\"0\" width=\"10\" height=\"80\" rx=\"2\" fill=\"#151515\"/>\n      <rect x=\"30\" y=\"0\" width=\"10\" height=\"80\" rx=\"2\" fill=\"#151515\"/>\n      <rect x=\"45\" y=\"24\" width=\"10\" height=\"32\" rx=\"2\" fill=\"#151515\"/>\n      <rect x=\"60\" y=\"0\" width=\"10\" height=\"80\" rx=\"2\" fill=\"#151515\"/>\n    </g>\n  </svg>",
+  "credentialFields": [
+    {
+      "key": "apiKeyId",
+      "label": "Cloud API Key ID",
+      "description": "Your ClickHouse Cloud API key ID for managing services.",
+      "sensitive": false,
+      "placeholder": "abc123..."
+    },
+    {
+      "key": "apiKeySecret",
+      "label": "Cloud API Key Secret",
+      "description": "Your ClickHouse Cloud API key secret.",
+      "sensitive": true,
+      "placeholder": "secret..."
+    },
+    {
+      "key": "organizationId",
+      "label": "Organization ID",
+      "description": "Your ClickHouse Cloud organization ID (UUID).",
+      "sensitive": false,
+      "placeholder": "12345678-1234-1234-1234-123456789abc"
+    },
+    {
+      "key": "chHost",
+      "providerHost": true,
+      "tunnel": "address",
+      "label": "Service Hostname (for SQL)",
+      "description": "HTTPS endpoint of a ClickHouse service for running SQL queries (e.g. abc123.us-east-1.aws.clickhouse.cloud). Leave blank to skip SQL.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "abc123.us-east-1.aws.clickhouse.cloud"
+    },
+    {
+      "key": "chPort",
+      "label": "SQL HTTPS Port",
+      "description": "HTTPS interface port for SQL queries. ClickHouse Cloud uses 8443 by default.",
+      "sensitive": false,
+      "placeholder": "8443",
+      "defaultValue": "8443",
+      "optional": true
+    },
+    {
+      "key": "chUser",
+      "label": "SQL Username",
+      "description": "ClickHouse database user for SQL queries.",
+      "sensitive": false,
+      "placeholder": "default",
+      "defaultValue": "default"
+    },
+    {
+      "key": "chPassword",
+      "label": "SQL Password",
+      "description": "Password for the SQL user. Leave blank if you skipped the SQL hostname.",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "password"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "focus": {
+      "default": {
+        "category": "Databases",
+        "subcategory": "Data Warehouses"
+      }
+    },
+    "dimensions": ["service", "resource"],
+    "restatementDays": 3
+  },
+  "credits": {
+    "label": "ClickHouse Credits",
+    "topUpUrl": "https://console.clickhouse.cloud/billing"
+  },
+  "quotas": {
+    "label": "Quotas",
+    "partial": true
+  },
+  "businessMetricSource": {
+    "label": "ClickHouse SQL",
+    "description": "Run a ClickHouse SQL query on a schedule against the service this account connects to for SQL. It must return one row per day with a `day` and a `value` column, plus an optional `label` column for a breakdown.",
+    "kind": "sql",
+    "sqlDialect": "ClickHouse SQL",
+    "readOnly": "enforced",
+    "fields": [
+      {
+        "key": "database",
+        "label": "Database",
+        "type": "select",
+        "description": "Optional default database: unqualified table names resolve here. The query runs on the service set as the account's SQL hostname."
+      },
+      {
+        "key": "sql",
+        "label": "Query",
+        "type": "sql",
+        "required": true,
+        "description": "A single SELECT returning `day`, `value` and optionally `label`. {{from}}, {{to}}, {{to_exclusive}} and {{timezone}} are replaced with quoted values for the import window. The session timezone is the importer's timezone, so toDate() on a DateTime gives local days. Runs with readonly=1.",
+        "placeholder": "SELECT toDate(created_at) AS day, uniqExact(customer_id) AS value\nFROM orders\nWHERE toDate(created_at) BETWEEN {{from}} AND {{to}}\nGROUP BY day\nORDER BY day"
+      }
+    ]
+  },
+  "statusFeed": {
+    "url": "https://status.clickhouse.com/api/v2/incidents.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.clickhouse.com"
+  }
+}

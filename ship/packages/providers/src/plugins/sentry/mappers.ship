@@ -1,0 +1,553 @@
+import { jsonValue } from "std/json"
+import { join, len, substring, indexOf, replace, startsWith } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { Dict, includes, sorted, compareText } from "std/collections"
+
+const PLUGIN_ID = "sentry"
+
+export func isDedicatedDetectorType(detectorType: string) bool {
+    return detectorType == "uptime_domain_failure" || detectorType == "monitor_check_in_failure"
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentExternalId: string
+) Json {
+    nowIso := isoFromMillis(now())
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            v := fields.get(k)
+            if !v.present() { continue }
+            if v.kind() == "string" && v.asText() == "" { continue }
+            clean = clean.set(k, v)
+        }
+    }
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for k in outputs.keys() {
+            v := outputs.get(k)
+            if v.present() && v.asText() != "" {
+                resolved = resolved.set(k, jsonValue(v.asText()))
+            }
+        }
+    }
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: PLUGIN_ID,
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if parentExternalId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":project:" + parentExternalId))
+    }
+    return inst
+}
+
+export func orgUrl(inst: Json, org: string, path: string) string {
+    var suffix = path
+    for startsWith(suffix, "/") {
+        suffix = substring(suffix, 1, len(suffix))
+    }
+    if inst.flag("selfHosted") {
+        return inst.text("appUrl") + "/organizations/" + org + "/" + suffix
+    }
+    return "https://" + org + ".sentry.io/" + suffix
+}
+
+export func scopedId(projectSlug: string, id: string) string {
+    return projectSlug + "/" + id
+}
+
+export func parseScopedId(externalId: string) Json {
+    at := indexOf(externalId, "/")
+    if at <= 0 || at == len(externalId) - 1 {
+        return Json {
+            ok: false,
+            projectSlug: "",
+            id: "",
+            error: "Sentry plugin: malformed id \"" + externalId + "\""
+        }
+    }
+    return Json {
+        ok: true,
+        projectSlug: substring(externalId, 0, at),
+        id: substring(externalId, at + 1, len(externalId)),
+        error: ""
+    }
+}
+
+func namesOf(items: Json[]) string {
+    var out: string[] = []
+    for item in items {
+        lbl := item.text("slug") != "" ? item.text("slug") : item.text("name")
+        if lbl != "" { out.push(lbl) }
+    }
+    return join(out, ", ")
+}
+
+export func mapOrganization(accountId: string, inst: Json, org: Json, monthToDate: Json) Json {
+    slug := org.text("slug")
+    name := org.text("name") != "" ? org.text("name") : slug
+    stObj := org.get("status")
+    statusVal := stObj.kind() == "object" ? (stObj.text("name") != "" ? stObj.text("name") : stObj.text("id")) : ""
+    return makeInstance(
+        accountId,
+        "organization",
+        slug,
+        name,
+        Json {
+            name,
+            slug,
+            region: inst.text("label"),
+            status: statusVal,
+            dateCreated: org.get("dateCreated"),
+            monthToDate
+        },
+        Json { slug, url: orgUrl(inst, slug, "") },
+        ""
+    )
+}
+
+export func mapProject(accountId: string, inst: Json, org: string, p: Json, stats: Json) Json {
+    slug := p.text("slug")
+    name := p.text("name") != "" ? p.text("name") : slug
+    teamsList := p.rows("teams")
+    var teamItems: Json[] = teamsList
+    if teamItems.length == 0 && p.get("team").kind() == "object" {
+        teamItems = [p.get("team")]
+    }
+    pid := p.get("id").asText()
+    st := stats.kind() == "object" ? stats : Json {}
+    return makeInstance(
+        accountId,
+        "project",
+        slug,
+        name,
+        Json {
+            name,
+            platform: p.get("platform"),
+            slug,
+            teams: namesOf(teamItems),
+            status: p.get("status"),
+            events24h: st.get("accepted24h"),
+            dropped24h: st.get("dropped24h"),
+            unresolvedIssues: st.get("unresolved"),
+            firstEvent: p.get("firstEvent"),
+            dateCreated: p.get("dateCreated"),
+            projectId: pid,
+            organization: org
+        },
+        Json {
+            slug,
+            projectId: pid,
+            url: orgUrl(inst, org, "projects/" + slug + "/")
+        },
+        ""
+    )
+}
+
+export func mapTeam(accountId: string, org: string, t: Json) Json {
+    slug := t.text("slug")
+    name := t.text("name") != "" ? t.text("name") : slug
+    return makeInstance(
+        accountId,
+        "team",
+        slug,
+        name,
+        Json {
+            name,
+            slug,
+            memberCount: t.get("memberCount"),
+            projects: namesOf(t.rows("projects")),
+            dateCreated: t.get("dateCreated"),
+            teamId: t.get("id").asText(),
+            organization: org
+        },
+        Json { slug },
+        ""
+    )
+}
+
+export func mapRelease(accountId: string, r: Json) Json {
+    version := r.text("version")
+    shortVer := r.text("shortVersion")
+    lastDep := r.get("lastDeploy")
+    return makeInstance(
+        accountId,
+        "release",
+        version,
+        shortVer != "" ? shortVer : version,
+        Json {
+            version,
+            shortVersion: shortVer,
+            projects: namesOf(r.rows("projects")),
+            dateCreated: r.get("dateCreated"),
+            dateReleased: r.get("dateReleased"),
+            newGroups: r.get("newGroups"),
+            commitCount: r.get("commitCount"),
+            deployCount: r.get("deployCount"),
+            lastDeployEnvironment: lastDep.kind() == "object" ? lastDep.get("environment") : jsonValue(null),
+            lastDeployAt: lastDep.kind() == "object" ? lastDep.get("dateFinished") : jsonValue(null),
+            ref: r.get("ref"),
+            url: r.get("url")
+        },
+        Json { version },
+        ""
+    )
+}
+
+export func mapIssue(accountId: string, i: Json) Json {
+    id := i.get("id").asText()
+    proj := i.get("project")
+    projectSlug := proj.kind() == "object" ? proj.text("slug") : ""
+    projectId := proj.kind() == "object" ? proj.get("id").asText() : ""
+
+    countRaw := i.get("count")
+    var countVal = jsonValue(null)
+    if countRaw.kind() == "number" {
+        if finite(countRaw.asNum()) { countVal = countRaw }
+    } else if countRaw.kind() == "string" && countRaw.asText() != "" {
+        parsed := parseNumber(countRaw.asText())
+        if finite(parsed) { countVal = jsonValue(parsed) }
+    }
+
+    assigned := i.get("assignedTo")
+    assignedStr := assigned.kind() == "object" ? (assigned.text("name") != "" ? assigned.text("name") : assigned.text("email")) : ""
+    issueType := i.text("issueCategory") != "" ? i.text("issueCategory") : i.text("issueType")
+    disp := i.text("title") != "" ? i.text("title") : (i.text("shortId") != "" ? i.text("shortId") : id)
+
+    return makeInstance(
+        accountId,
+        "issue",
+        id,
+        disp,
+        Json {
+            title: i.get("title"),
+            shortId: i.get("shortId"),
+            culprit: i.get("culprit"),
+            level: i.get("level"),
+            status: i.get("status"),
+            substatus: i.get("substatus"),
+            priority: i.get("priority"),
+            count: countVal,
+            userCount: i.get("userCount"),
+            firstSeen: i.get("firstSeen"),
+            lastSeen: i.get("lastSeen"),
+            assignedTo: assignedStr,
+            issueType,
+            projectSlug,
+            projectId
+        },
+        Json { shortId: i.get("shortId"), url: i.get("permalink") },
+        projectSlug
+    )
+}
+
+export func mapClientKey(accountId: string, org: string, projectSlug: string, k: Json) Json {
+    keyId := k.get("id").asText()
+    name := k.text("label") != "" ? k.text("label") : (k.text("name") != "" ? k.text("name") : keyId)
+    rl := k.get("rateLimit")
+    dsnObj := k.get("dsn")
+    dsnPub := dsnObj.kind() == "object" ? dsnObj.get("public") : jsonValue(null)
+    pidVal := k.get("projectId").present() ? jsonValue(k.get("projectId").asText()) : jsonValue(null)
+
+    return makeInstance(
+        accountId,
+        "client-key",
+        scopedId(projectSlug, keyId),
+        name,
+        Json {
+            name,
+            rateLimitCount: rl.kind() == "object" ? rl.get("count") : jsonValue(null),
+            rateLimitWindow: rl.kind() == "object" ? rl.get("window") : jsonValue(null),
+            isActive: k.get("isActive"),
+            dsn: dsnPub,
+            publicKey: k.get("public"),
+            dateCreated: k.get("dateCreated"),
+            keyId,
+            organization: org,
+            projectSlug,
+            projectId: pidVal
+        },
+        Json { dsn: dsnPub, publicKey: k.get("public") },
+        projectSlug
+    )
+}
+
+func humanType(t: string) string {
+    return replace(t, "_", " ")
+}
+
+func conditionText(c: Json) string {
+    cType := humanType(c.text("type"))
+    cmp := c.get("comparison")
+    if !cmp.present() || (cmp.kind() == "boolean" && cmp.asBool()) {
+        return cType
+    }
+    if cmp.kind() == "object" {
+        val := cmp.get("value")
+        if val.present() {
+            interval := cmp.text("interval")
+            return cType + " " + val.asText() + (interval != "" ? " in " + interval : "")
+        }
+        return cType
+    }
+    return cType + " " + cmp.asText()
+}
+
+func actionText(a: Json) string {
+    cfg := a.get("config")
+    target := cfg.kind() == "object" ? (cfg.text("targetDisplay") != "" ? cfg.text("targetDisplay") : cfg.text("targetType")) : ""
+    aType := humanType(a.text("type"))
+    tLabel := humanType(target)
+    if aType != "" && tLabel != "" { return aType + " to " + tLabel }
+    if aType != "" { return aType }
+    return tLabel
+}
+
+export func mapWorkflow(accountId: string, w: Json) Json {
+    wid := w.get("id").asText()
+    var filterTexts: string[] = []
+    var actionTexts: string[] = []
+    for af in w.rows("actionFilters") {
+        for cond in af.rows("conditions") {
+            txt := conditionText(cond)
+            if txt != "" { filterTexts.push(txt) }
+        }
+        for act in af.rows("actions") {
+            txt := actionText(act)
+            if txt != "" { actionTexts.push(txt) }
+        }
+    }
+    var triggerTexts: string[] = []
+    trigs := w.get("triggers")
+    if trigs.kind() == "object" {
+        for cond in trigs.rows("conditions") {
+            txt := conditionText(cond)
+            if txt != "" { triggerTexts.push(txt) }
+        }
+    }
+    cfg := w.get("config")
+    return makeInstance(
+        accountId,
+        "alert",
+        wid,
+        w.text("name") != "" ? w.text("name") : wid,
+        Json {
+            name: w.get("name"),
+            frequency: cfg.kind() == "object" ? cfg.get("frequency") : jsonValue(null),
+            enabled: w.get("enabled"),
+            environment: w.get("environment"),
+            triggers: join(triggerTexts, "; "),
+            filters: join(filterTexts, "; "),
+            actions: join(actionTexts, "; "),
+            monitorCount: w.rows("detectorIds").length,
+            lastTriggered: w.get("lastTriggered"),
+            owner: w.get("owner"),
+            dateCreated: w.get("dateCreated"),
+            alertId: wid
+        },
+        Json { alertId: wid },
+        ""
+    )
+}
+
+func detectorTypeLabel(raw: string) string {
+    if raw == "error" { return "Error" }
+    if raw == "metric_issue" { return "Metric" }
+    if raw == "issue_stream" { return "Issue stream" }
+    if raw == "uptime_domain_failure" { return "Uptime" }
+    if raw == "monitor_check_in_failure" { return "Cron" }
+    return humanType(raw)
+}
+
+export func mapDetector(accountId: string, d: Json, projectSlugById: Dict<string>) Json {
+    did := d.get("id").asText()
+    var snuba = Json {}
+    for ds in d.rows("dataSources") {
+        qObj := ds.get("queryObj")
+        if qObj.kind() == "object" && qObj.get("snubaQuery").kind() == "object" {
+            snuba = qObj.get("snubaQuery")
+            break
+        }
+    }
+    var threshList: string[] = []
+    cg := d.get("conditionGroup")
+    if cg.kind() == "object" {
+        for cond in cg.rows("conditions") {
+            cr := cond.get("conditionResult")
+            if cr.kind() == "number" && cr.asNum() == 0 { continue }
+            if cr.kind() == "boolean" && !cr.asBool() { continue }
+            txt := conditionText(cond)
+            if txt != "" { threshList.push(txt) }
+        }
+    }
+    pid := d.get("projectId").asText()
+    projectSlug := pid != "" ? projectSlugById.getOr(pid, "") : ""
+    twVal := snuba.get("timeWindow")
+    twMinutes := twVal.kind() == "number" ? jsonValue(round(twVal.asNum() / 60)) : jsonValue(null)
+
+    lg := d.get("latestGroup")
+    var latestIssueStr = ""
+    if lg.kind() == "object" {
+        var lgParts: string[] = []
+        if lg.text("shortId") != "" { lgParts.push(lg.text("shortId")) }
+        if lg.text("title") != "" { lgParts.push(lg.text("title")) }
+        latestIssueStr = join(lgParts, " ")
+    }
+    ownerObj := d.get("owner")
+    ownerStr := ownerObj.kind() == "object" ? (ownerObj.text("name") != "" ? ownerObj.text("name") : ownerObj.text("email")) : ""
+
+    return makeInstance(
+        accountId,
+        "monitor",
+        did,
+        d.text("name") != "" ? d.text("name") : did,
+        Json {
+            name: d.get("name"),
+            monitorType: detectorTypeLabel(d.text("type")),
+            enabled: d.get("enabled"),
+            aggregate: snuba.get("aggregate"),
+            query: snuba.get("query"),
+            timeWindow: twMinutes,
+            thresholds: join(threshList, "; "),
+            environment: snuba.get("environment"),
+            alertCount: d.rows("workflowIds").length,
+            latestIssue: latestIssueStr,
+            owner: ownerStr,
+            description: d.get("description"),
+            dateCreated: d.get("dateCreated"),
+            monitorId: did,
+            projectSlug,
+            projectId: pid
+        },
+        Json { monitorId: did },
+        ""
+    )
+}
+
+export func scheduleText(config: Json) string {
+    if config.kind() != "object" { return "" }
+    s := config.get("schedule")
+    if s.kind() == "array" && s.list().length >= 2 {
+        return s.at(0).asText() + " " + s.at(1).asText()
+    }
+    return s.asText()
+}
+
+export func cronHealth(m: Json) string {
+    var statuses: string[] = []
+    for env in m.rows("environments") {
+        statuses.push(env.text("status"))
+    }
+    for candidate in ["error", "ok", "active", "disabled"] {
+        if includes(statuses, candidate) { return candidate }
+    }
+    return statuses.length > 0 ? statuses[0] : ""
+}
+
+func pickDate(values: string[], pickMax: bool) string {
+    var nonEmpty: string[] = []
+    for v in values {
+        if v != "" { nonEmpty.push(v) }
+    }
+    if nonEmpty.length == 0 { return "" }
+    ordered := sorted(nonEmpty, compareText)
+    return pickMax ? ordered[ordered.length - 1] : ordered[0]
+}
+
+export func mapCronMonitor(accountId: string, m: Json) Json {
+    slug := m.text("slug")
+    name := m.text("name") != "" ? m.text("name") : slug
+    cfg := m.get("config")
+    envs := m.rows("environments")
+    var envLabels: string[] = []
+    var lastDates: string[] = []
+    var nextDates: string[] = []
+    for env in envs {
+        eName := env.text("name") != "" ? env.text("name") : "?"
+        eStat := env.text("status") != "" ? env.text("status") : "?"
+        envLabels.push(eName + ": " + eStat)
+        lastDates.push(env.text("lastCheckIn"))
+        nextDates.push(env.text("nextCheckIn"))
+    }
+    proj := m.get("project")
+    return makeInstance(
+        accountId,
+        "cron-monitor",
+        slug,
+        name,
+        Json {
+            name,
+            schedule: scheduleText(cfg),
+            timezone: cfg.kind() == "object" ? cfg.get("timezone") : jsonValue(null),
+            checkinMargin: cfg.kind() == "object" ? cfg.get("checkin_margin") : jsonValue(null),
+            maxRuntime: cfg.kind() == "object" ? cfg.get("max_runtime") : jsonValue(null),
+            status: m.get("status"),
+            health: cronHealth(m),
+            isMuted: m.get("isMuted"),
+            environments: join(envLabels, ", "),
+            lastCheckIn: pickDate(lastDates, true),
+            nextCheckIn: pickDate(nextDates, false),
+            slug,
+            monitorId: m.get("id").asText(),
+            projectSlug: proj.kind() == "object" ? proj.get("slug") : jsonValue(null),
+            projectId: proj.kind() == "object" ? proj.get("id").asText() : ""
+        },
+        Json { slug },
+        ""
+    )
+}
+
+export func uptimeStatusText(v: Json) string {
+    if !v.present() { return "" }
+    s := v.asText()
+    if s == "1" || s == "ok" { return "up" }
+    if s == "2" || s == "failed" { return "down" }
+    return s
+}
+
+export func mapUptimeMonitor(accountId: string, m: Json) Json {
+    mid := m.get("id").asText()
+    projectSlug := m.text("projectSlug")
+    extId := projectSlug != "" ? scopedId(projectSlug, mid) : mid
+    disp := m.text("name") != "" ? m.text("name") : (m.text("url") != "" ? m.text("url") : mid)
+    ivVal := m.get("intervalSeconds")
+    ownerObj := m.get("owner")
+
+    return makeInstance(
+        accountId,
+        "uptime-monitor",
+        extId,
+        disp,
+        Json {
+            name: m.get("name"),
+            checkUrl: m.get("url"),
+            intervalSeconds: ivVal.present() ? jsonValue(ivVal.asText()) : jsonValue(null),
+            timeoutMs: m.get("timeoutMs"),
+            method: m.get("method"),
+            status: m.get("status"),
+            uptimeStatus: uptimeStatusText(m.get("uptimeStatus")),
+            environment: m.get("environment"),
+            owner: ownerObj.kind() == "object" ? ownerObj.get("name") : jsonValue(null),
+            monitorId: mid,
+            projectSlug
+        },
+        Json { checkUrl: m.get("url") },
+        ""
+    )
+}

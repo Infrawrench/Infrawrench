@@ -1,0 +1,194 @@
+import { gzip } from "std/archive"
+import { fromBase64, utf8, utf8Decoder } from "std/bytes"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { max, round, trunc } from "std/math"
+import { join, substring, utf8Length } from "std/str"
+import { uuid } from "std/crypto"
+import { isoFromMillis, sleep } from "std/time"
+import { currentMillis } from "./auth"
+import { isTrue } from "./team"
+
+import { findRow, rowsOrLog } from "./found"
+import { ApiServices } from "./types"
+
+// Terminal sessions kept as asciicast v2, in compressed parts. A recording that
+// fails stops recording; it never disturbs the session.
+
+const PART_BYTES = 65536
+const PART_AGE_MS = 5000
+const HEARTBEAT_MS = 60000
+const OUTPUT_LIMIT = 33554432
+
+export struct Recorder {
+    // Empty when the session is not recorded.
+    id: string
+    output: (base64: string) => void
+    input: (base64: string) => void
+    resized: (cols: number, rows: number) => void
+    mark: (label: string) => void
+    people: (shareId: string, participants: Json[]) => void
+    finish: () => void
+}
+
+export func noRecorder() Recorder {
+    return Recorder {
+        id: "",
+        output: (_data: string) => {},
+        input: (_data: string) => {},
+        resized: (_cols: number, _rows: number) => {},
+        mark: (_label: string) => {},
+        people: (_share: string, _participants: Json[]) => {},
+        finish: () => {}
+    }
+}
+
+export struct Recorded {
+    orgId: string
+    userId: string
+    accountId: string
+    resourceId: string
+    host: string
+    port: number
+    username: string
+    hops: number
+    cols: number
+    rows: number
+}
+
+struct Tape {
+    lines: string[]
+    bytes: number
+    since: number
+    part: number
+    output: number
+    events: number
+    typed: bool
+    cut: bool
+    over: bool
+    shareId: string
+    participants: Json[]
+    newPeople: bool
+}
+
+func orNull(value: string) Json { return value != "" ? jsonValue(value) : jsonValue(null) }
+
+export func nameOf(services: ApiServices, userId: string) string {
+    if userId == "" { return "" }
+    row := findRow(services.db, "SELECT email, display_name FROM users WHERE id = $1", [jsonValue(userId)]).row
+    return row.get("display_name").present() ? row.text("display_name") : row.text("email")
+}
+
+func whole(value: number, fallback: number) number { return value > 0 ? trunc(value) : fallback }
+
+export func startRecording(services: ApiServices, about: Recorded) Recorder {
+    db := services.db
+    settings := findRow(db, "SELECT enabled, capture_input FROM org_session_recording_settings WHERE organization_id = $1", [jsonValue(about.orgId)])
+    if settings.problem != "" { eprintln("[ssh-recording] settings could not be read: " + settings.problem) }
+    if !isTrue(settings.row, "enabled") { return noRecorder() }
+    typing := isTrue(settings.row, "capture_input")
+    id := uuid()
+    began := currentMillis(services)
+    cols := whole(about.cols, 80)
+    rows := whole(about.rows, 24)
+    saved := findRow(
+        db,
+        "INSERT INTO ssh_session_recordings (id, organization_id, user_id, user_name, account_id, resource_id, host, port, username, hop_count, cols, rows, has_input, status, started_at, last_activity_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'recording', $14, $15) RETURNING id",
+        [jsonValue(id), jsonValue(about.orgId), orNull(about.userId), orNull(nameOf(services, about.userId)), orNull(about.accountId), orNull(about.resourceId), jsonValue(about.host), jsonValue(whole(about.port, 22)), jsonValue(about.username), jsonValue(whole(about.hops, 1)), jsonValue(cols), jsonValue(rows), jsonValue(false), jsonValue(isoFromMillis(began)), jsonValue(isoFromMillis(began))]
+    )
+    if saved.problem != "" || !saved.row.present() {
+        eprintln("[ssh-recording] a recording could not be opened: " + saved.problem)
+        return noRecorder()
+    }
+    header := Json { version: 2, width: cols, height: rows, timestamp: trunc(began / 1000), title: about.username + "@" + about.host, env: Json { TERM: "xterm-256color" } }.encode()
+    var none: Json[] = []
+    tape := Tape { lines: [header], bytes: utf8Length(header) + 1, since: began, part: 0, output: 0, events: 0, typed: false, cut: false, over: false, shareId: "", participants: none, newPeople: false }
+
+    add := (code: string, text: string, counts: bool) => {
+        if tape.over || text == "" { return }
+        if counts {
+            if tape.output >= OUTPUT_LIMIT {
+                tape.cut = true
+                return
+            }
+            tape.output = tape.output + utf8Length(text)
+        } else if tape.cut { return }
+        at := max(0, round(currentMillis(services) - began) / 1000)
+        line := jsonValue([jsonValue(at), jsonValue(code), jsonValue(text)]).encode()
+        if tape.lines.length == 0 { tape.since = currentMillis(services) }
+        tape.lines.push(line)
+        tape.bytes = tape.bytes + utf8Length(line) + 1
+        tape.events = tape.events + 1
+    }
+    // A character can arrive in two halves.
+    shown := utf8Decoder()
+    typedText := utf8Decoder()
+    _writer := spawn keepWriting(services, about.orgId, id, began, tape)
+    return Recorder {
+        id,
+        output: (data: string) => { add("o", shown.decode(fromBase64(data)), true) },
+        input: (data: string) => {
+            if !typing { return }
+            tape.typed = true
+            add("i", typedText.decode(fromBase64(data)), false)
+        },
+        resized: (c: number, r: number) => { add("r", max(1, trunc(c)) + "x" + max(1, trunc(r)), false) },
+        mark: (label: string) => { add("m", substring(label, 0, 200), false) },
+        people: (shareId: string, participants: Json[]) => {
+            if tape.over { return }
+            tape.shareId = shareId
+            tape.participants = participants
+            tape.newPeople = true
+        },
+        finish: () => { tape.over = true }
+    }
+}
+
+// One writer for each recording, so its parts are stored in order.
+func keepWriting(services: ApiServices, orgId: string, id: string, began: number, tape: Tape) void {
+    db := services.db
+    who := [jsonValue(id), jsonValue(orgId)]
+    var beat = began
+    for true {
+        sleep(250)
+        last := tape.over
+        stamp := currentMillis(services)
+        if tape.newPeople {
+            tape.newPeople = false
+            _named := rowsOrLog(db, "[ssh-recording] participants", "UPDATE ssh_session_recordings SET shared_console_id = $3, participants = $4 WHERE id = $1 AND organization_id = $2 RETURNING id", [jsonValue(id), jsonValue(orgId), jsonValue(tape.shareId), jsonValue(jsonValue(tape.participants).encode())])
+        }
+        if tape.lines.length > 0 && (last || tape.bytes >= PART_BYTES || stamp - tape.since >= PART_AGE_MS) {
+            lines := tape.lines
+            size := tape.bytes
+            part := tape.part
+            var empty: string[] = []
+            tape.lines = empty
+            tape.bytes = 0
+            tape.part = part + 1
+            stored := findRow(
+                db,
+                "INSERT INTO ssh_session_recording_chunks (id, recording_id, organization_id, seq, payload, event_count, byte_length) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+                [jsonValue(uuid()), jsonValue(id), jsonValue(orgId), jsonValue(part), jsonValue(gzip(utf8(join(lines, "\n") + "\n")).base64()), jsonValue(lines.length), jsonValue(size)]
+            )
+            if stored.problem != "" {
+                // The row is settled as abandoned later, since it did not end well.
+                eprintln("[ssh-recording] " + id + " stopped: part " + part + " could not be written: " + stored.problem)
+                tape.over = true
+                return
+            }
+            beat = 0
+        }
+        if last { break }
+        if stamp - beat >= HEARTBEAT_MS {
+            beat = stamp
+            _alive := rowsOrLog(db, "[ssh-recording] activity", "UPDATE ssh_session_recordings SET last_activity_at = $3 WHERE id = $1 AND organization_id = $2 AND status = 'recording' RETURNING id", [jsonValue(id), jsonValue(orgId), jsonValue(isoFromMillis(stamp))])
+        }
+    }
+    ended := currentMillis(services)
+    _closed := rowsOrLog(
+        db,
+        "[ssh-recording] closing",
+        "UPDATE ssh_session_recordings SET status = $3, ended_at = $4, last_activity_at = $5, duration_ms = $6, output_bytes = $7, event_count = $8, chunk_count = $9, has_input = $10 WHERE id = $1 AND organization_id = $2 RETURNING id",
+        [who[0], who[1], jsonValue(tape.cut ? "truncated" : "complete"), jsonValue(isoFromMillis(ended)), jsonValue(isoFromMillis(ended)), jsonValue(max(0, ended - began)), jsonValue(tape.output), jsonValue(tape.events), jsonValue(tape.part), jsonValue(tape.typed)]
+    )
+}

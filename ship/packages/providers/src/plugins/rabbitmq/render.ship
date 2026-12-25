@@ -1,0 +1,491 @@
+import { jsonValue, readJson } from "std/json"
+import { floor } from "std/math"
+import { contains } from "std/str"
+import { includes } from "std/collections"
+import {
+    camelToTitle,
+    formatBytes,
+    joinSubtitle,
+    pathEncode,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+export func cmdEditDefinition() string { return "edit-definition" }
+export func cmdSetPassword() string { return "set-password" }
+export func cmdCloseConnection() string { return "close-connection" }
+
+func byteFields() string[] {
+    return ["memUsed", "memLimit", "diskFree", "diskFreeLimit", "memory", "messageBytes"]
+}
+
+func hiddenFields() string[] {
+    return ["sourceRef", "destinationQueueRef", "destinationExchangeRef", "isSelf"]
+}
+
+export func duration(seconds: number) string {
+    d := floor(seconds / 86400)
+    h := floor((seconds % 86400) / 3600)
+    m := floor((seconds % 3600) / 60)
+    if d > 0 { return "" + d + "d " + h + "h" }
+    if h > 0 { return "" + h + "h " + m + "m" }
+    return "" + m + "m"
+}
+
+func findTypeDef(resourceTypes: Json[], typeId: string) Json {
+    for t in resourceTypes {
+        if t.text("id") == typeId { return t }
+    }
+    return Json {}
+}
+
+func fieldsNode(r: Json, resourceTypes: Json[], skip: string[]) Json {
+    typeDef := findTypeDef(resourceTypes, r.text("resourceTypeId"))
+    var labelMap = Json {}
+    for fd in typeDef.rows("fields") {
+        fk := fd.text("key")
+        if fk != "" && fd.text("label") != "" {
+            labelMap = labelMap.set(fk, jsonValue(fd.text("label")))
+        }
+    }
+    fields := r.get("fields")
+    var items: Json[] = []
+    for k in fields.keys() {
+        if includes(skip, k) || includes(hiddenFields(), k) { continue }
+        v := fields.get(k)
+        if !v.present() { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        var text = v.kind() == "boolean" ? (v.asBool() ? "Yes" : "No") : v.asText()
+        if includes(byteFields(), k) && v.kind() == "number" {
+            text = formatBytes(v.asNum())
+        }
+        if k == "uptimeSeconds" && v.kind() == "number" {
+            text = duration(v.asNum())
+        }
+        lbl := labelMap.text(k) != "" ? labelMap.text(k) : camelToTitle(k)
+        items.push(Json { key: lbl, value: text })
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func pluginAction(label: string, actionId: string, successMessage: string, confirmMsg: string, destructive: bool, variant: string) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func stashedTable(r: Json, stashKey: string, columns: string[][]) Json {
+    raw := r.get("resolvedOutputs").text(stashKey)
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    if parsed.kind() != "array" { return jsonValue(null) }
+    rows := parsed.list()
+    if rows.length == 0 { return jsonValue(null) }
+
+    var cols: Json[] = []
+    for pair in columns {
+        cols.push(Json { key: pair[0], label: pair[1] })
+    }
+    var outRows: Json[] = []
+    for row in rows {
+        var cells = Json {}
+        for pair in columns {
+            k := pair[0]
+            cells = cells.set(k, jsonValue(row.text(k)))
+        }
+        outRows.push(Json { cells })
+    }
+    return Json { kind: "table", columns: cols, rows: outRows }
+}
+
+func publishPanel(r: Json, viaDefault: bool) Json {
+    fields := r.get("fields")
+    name := fields.text("name")
+    exType := fields.text("type")
+    subtitle := viaDefault ? "Publishes through the default exchange with routing key \"" + name + "\"." : "Publishes to the " + exType + " exchange \"" + name + "\"."
+    var extraFields: Json[] = []
+    if !viaDefault {
+        extraFields.push(Json {
+            key: "routingKey",
+            label: "Routing key",
+            kind: "text",
+            placeholder: "orders.created",
+            optional: true
+        })
+    }
+    extraFields.push(Json {
+        key: "contentType",
+        label: "Content type",
+        kind: "text",
+        defaultValue: "application/json",
+        optional: true
+    })
+    extraFields.push(Json {
+        key: "deliveryMode",
+        label: "Delivery mode",
+        kind: "select",
+        defaultValue: "2",
+        options: [
+            Json { value: "2", label: "Persistent" },
+            Json { value: "1", label: "Transient" }
+        ]
+    })
+    extraFields.push(Json { key: "messageId", label: "Message ID", kind: "text", optional: true })
+    extraFields.push(Json { key: "correlationId", label: "Correlation ID", kind: "text", optional: true })
+    extraFields.push(Json { key: "headers", label: "Headers", kind: "key-value-list", optional: true })
+
+    return Json {
+        subtitle,
+        bodyFormat: "text",
+        defaultBody: "{\n  \"hello\": \"world\"\n}",
+        helpText: "The body is sent as-is (UTF-8). The management API publishes with publisher confirms; use a client library for throughput.",
+        submitLabel: "Publish",
+        extraFields
+    }
+}
+
+func queueStatus(fields: Json) Json {
+    state := fields.text("state")
+    if state != "" && !includes(["running", "idle", "live"], state) {
+        return Json { status: "error", label: state }
+    }
+    ready := fields.get("messagesReady").kind() == "number" ? fields.num("messagesReady") : 0
+    consumers := fields.get("consumers").kind() == "number" ? fields.num("consumers") : 0
+    if ready > 0 && consumers == 0 {
+        return Json { status: "degraded", label: "No consumers" }
+    }
+    return Json { status: "healthy", label: state != "" ? state : "running" }
+}
+
+func nodeStatus(fields: Json) Json {
+    if fields.get("running").kind() == "boolean" && !fields.flag("running") {
+        return Json { status: "error", label: "Down" }
+    }
+    if fields.flag("memAlarm") {
+        return Json { status: "error", label: "Memory alarm" }
+    }
+    if fields.flag("diskFreeAlarm") {
+        return Json { status: "error", label: "Disk alarm" }
+    }
+    if fields.text("partitions") != "" {
+        return Json { status: "degraded", label: "Partitioned" }
+    }
+    return Json { status: "healthy", label: "Running" }
+}
+
+func buildDetail(r: Json, resourceTypes: Json[], subtitle: string, extra: Json) Json {
+    fields := r.get("fields")
+    title := r.text("displayName") != "" ? r.text("displayName") : (fields.text("name") != "" ? fields.text("name") : "RabbitMQ")
+    var schema = Json {
+        title,
+        subtitle,
+        sections: [makeSection("Details", [fieldsNode(r, resourceTypes, [])])]
+    }
+    if extra.kind() == "object" {
+        schema = schema.merge(extra)
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, r.text("resourceTypeId"), 0)
+}
+
+export func renderRabbitDetail(r: Json, baseUrl: string, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    ui := baseUrl + "/#"
+    vh := pathEncode(fields.text("vhost") != "" ? fields.text("vhost") : "/")
+    nm := pathEncode(fields.text("name"))
+
+    if rtId == "rabbitmq-cluster" {
+        alarms := fields.text("alarms")
+        hasAlarm := alarms != "" && alarms != "none"
+        ver := fields.text("rabbitmqVersion")
+        sub := joinSubtitle(["RabbitMQ", ver != "" ? "v" + ver : "", fields.text("node")])
+        return buildDetail(r, resourceTypes, sub, Json {
+            status: Json {
+                kind: "status-dot",
+                status: hasAlarm ? "error" : "healthy",
+                label: hasAlarm ? "Alarm" : "Healthy"
+            },
+            manifestEditor: Json { language: "json", resourceKind: "Definitions" },
+            headerActions: [
+                openUrlAction("Open management UI", baseUrl + "/"),
+                pluginAction(
+                    "Rebalance queues",
+                    "rebalance",
+                    "Queue leader rebalance started",
+                    "Move quorum queue and stream leaders so they spread evenly across nodes? Clients may see a brief leader election per queue.",
+                    false,
+                    ""
+                )
+            ]
+        })
+    }
+
+    if rtId == "rabbitmq-node" {
+        st := nodeStatus(fields)
+        return buildDetail(r, resourceTypes, joinSubtitle(["Node", fields.text("type")]), Json {
+            status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") },
+            headerActions: [openUrlAction("Open in management UI", ui + "/nodes/" + nm)]
+        })
+    }
+
+    if rtId == "rabbitmq-vhost" {
+        dqt := fields.text("defaultQueueType")
+        st := fields.text("state")
+        isHealthy := st == "" || st == "running"
+        return buildDetail(r, resourceTypes, joinSubtitle(["Virtual host", dqt != "" ? "default " + dqt : ""]), Json {
+            status: Json {
+                kind: "status-dot",
+                status: isHealthy ? "healthy" : "degraded",
+                label: st != "" ? st : "running"
+            },
+            headerActions: [openUrlAction("Open in management UI", ui + "/vhosts/" + nm)]
+        })
+    }
+
+    if rtId == "rabbitmq-exchange" {
+        var sections: Json[] = [makeSection("Details", [fieldsNode(r, resourceTypes, [])])]
+        bt := stashedTable(r, "__bindings__", [
+            ["destination", "Destination"],
+            ["key", "Routing key"],
+            ["args", "Arguments"]
+        ])
+        if bt.present() { sections.push(makeSection("Bindings from this exchange", [bt])) }
+        return buildDetail(r, resourceTypes, joinSubtitle([fields.text("type") + " exchange", "vhost " + fields.text("vhost")]), Json {
+            sections,
+            publishPanel: publishPanel(r, false),
+            headerActions: [openUrlAction("Open in management UI", ui + "/exchanges/" + vh + "/" + nm)]
+        })
+    }
+
+    if rtId == "rabbitmq-queue" {
+        isStream := fields.text("queueType") == "stream"
+        qType := fields.text("queueType") != "" ? fields.text("queueType") : "classic"
+        st := queueStatus(fields)
+        var sections: Json[] = [makeSection("Details", [fieldsNode(r, resourceTypes, [])])]
+        ct := stashedTable(r, "__consumers__", [
+            ["tag", "Consumer tag"],
+            ["connection", "Connection"],
+            ["user", "User"],
+            ["prefetch", "Prefetch"],
+            ["ack", "Ack"],
+            ["active", "Active"]
+        ])
+        if ct.present() { sections.push(makeSection("Consumers", [ct])) }
+        bt := stashedTable(r, "__bindings__", [
+            ["source", "Exchange"],
+            ["key", "Routing key"],
+            ["args", "Arguments"]
+        ])
+        if bt.present() { sections.push(makeSection("Bindings", [bt])) }
+
+        var actions: Json[] = [openUrlAction("Open in management UI", ui + "/queues/" + vh + "/" + nm)]
+        if !isStream {
+            actions.push(pluginAction(
+                "Purge",
+                "purge",
+                "Queue purged",
+                "Delete every ready message in " + fields.text("name") + "? Unacknowledged messages are kept. This cannot be undone.",
+                true,
+                "danger"
+            ))
+        }
+        return buildDetail(r, resourceTypes, joinSubtitle([qType + " queue", "vhost " + fields.text("vhost")]), Json {
+            status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") },
+            sections,
+            describe: Json { language: "text" },
+            publishPanel: publishPanel(r, true),
+            headerActions: actions
+        })
+    }
+
+    if rtId == "rabbitmq-binding" {
+        return buildDetail(r, resourceTypes, joinSubtitle(["Binding", "vhost " + fields.text("vhost")]), Json {})
+    }
+
+    if rtId == "rabbitmq-policy" || rtId == "rabbitmq-operator-policy" {
+        rawDef := fields.text("definition") != "" ? fields.text("definition") : "{}"
+        parsedDef := readJson(rawDef)
+        pretty := parsedDef.exists() ? parsedDef.pretty() : rawDef
+        lbl := rtId == "rabbitmq-policy" ? "Policy" : "Operator policy"
+        return buildDetail(r, resourceTypes, joinSubtitle([lbl, "vhost " + fields.text("vhost"), fields.text("applyTo")]), Json {
+            sections: [
+                makeSection("Details", [fieldsNode(r, resourceTypes, ["definition"])]),
+                makeSection("Definition", [Json { kind: "text", content: pretty, variant: "mono", copyable: true }])
+            ],
+            headerActions: [
+                Json {
+                    kind: "action",
+                    label: "Edit definition",
+                    action: Json {
+                        "type": "prompt-nosql-command",
+                        command: cmdEditDefinition(),
+                        title: "Edit " + r.text("displayName"),
+                        description: "Saving replaces the definition. Matching queues and exchanges pick it up immediately.",
+                        submitLabel: "Save definition",
+                        fields: [
+                            Json {
+                                key: "definition",
+                                label: "Definition (JSON)",
+                                kind: "code",
+                                codeLanguage: "json",
+                                required: true,
+                                defaultValue: pretty
+                            }
+                        ]
+                    }
+                }
+            ]
+        })
+    }
+
+    if rtId == "rabbitmq-user" {
+        var sections: Json[] = [makeSection("Details", [fieldsNode(r, resourceTypes, [])])]
+        pt := stashedTable(r, "__permissions__", [
+            ["vhost", "Virtual host"],
+            ["configure", "Configure"],
+            ["write", "Write"],
+            ["read", "Read"]
+        ])
+        if pt.present() { sections.push(makeSection("Permissions", [pt])) }
+        return buildDetail(r, resourceTypes, joinSubtitle(["User", fields.text("tags")]), Json {
+            sections,
+            headerActions: [
+                Json {
+                    kind: "action",
+                    label: "Set password",
+                    action: Json {
+                        "type": "prompt-nosql-command",
+                        command: cmdSetPassword(),
+                        title: "Set password for " + r.text("displayName"),
+                        description: "Replaces the user's password. Existing connections stay open.",
+                        submitLabel: "Set password",
+                        fields: [
+                            Json { key: "password", label: "New password", kind: "password", required: true }
+                        ]
+                    }
+                }
+            ]
+        })
+    }
+
+    if rtId == "rabbitmq-permission" {
+        return buildDetail(r, resourceTypes, joinSubtitle(["Permission", "vhost " + fields.text("vhost")]), Json {})
+    }
+
+    if rtId == "rabbitmq-topic-permission" {
+        return buildDetail(r, resourceTypes, joinSubtitle(["Topic permission", "vhost " + fields.text("vhost")]), Json {})
+    }
+
+    if rtId == "rabbitmq-connection" {
+        proto := fields.text("protocol") != "" ? fields.text("protocol") : "Connection"
+        st := fields.text("state")
+        isHealthy := st == "" || st == "running"
+        return buildDetail(r, resourceTypes, joinSubtitle([proto, fields.text("user"), fields.text("peer")]), Json {
+            status: Json {
+                kind: "status-dot",
+                status: isHealthy ? "healthy" : "degraded",
+                label: st != "" ? st : "running"
+            },
+            headerActions: [
+                Json {
+                    kind: "action",
+                    label: "Close connection",
+                    variant: "danger",
+                    action: Json {
+                        "type": "prompt-nosql-command",
+                        command: cmdCloseConnection(),
+                        title: "Close connection",
+                        description: "The client is disconnected and told the reason. Most clients reconnect on their own.",
+                        submitLabel: "Close",
+                        danger: true,
+                        fields: [
+                            Json {
+                                key: "reason",
+                                label: "Reason",
+                                kind: "text",
+                                required: false,
+                                defaultValue: "Closed from Infrawrench"
+                            }
+                        ]
+                    }
+                }
+            ]
+        })
+    }
+
+    if rtId == "rabbitmq-channel" {
+        return buildDetail(r, resourceTypes, joinSubtitle(["Channel", fields.text("user")]), Json {})
+    }
+
+    if rtId == "rabbitmq-shovel" {
+        state := fields.text("state")
+        stColor := state == "running" ? "healthy" : (state == "terminated" ? "error" : "degraded")
+        return buildDetail(r, resourceTypes, joinSubtitle(["Shovel", "vhost " + fields.text("vhost")]), Json {
+            status: Json {
+                kind: "status-dot",
+                status: stColor,
+                label: state != "" ? state : "unknown"
+            },
+            headerActions: [pluginAction("Restart", "restart", "Shovel restarting", "", false, "")]
+        })
+    }
+
+    if rtId == "rabbitmq-federation-upstream" {
+        linkSt := fields.text("linkStatus")
+        stColor := linkSt == "" ? "info" : (linkSt == "running" ? "healthy" : (contains(linkSt, "error") ? "error" : "degraded"))
+        return buildDetail(r, resourceTypes, joinSubtitle(["Federation upstream", "vhost " + fields.text("vhost")]), Json {
+            status: Json {
+                kind: "status-dot",
+                status: stColor,
+                label: linkSt != "" ? linkSt : "no links"
+            }
+        })
+    }
+
+    return buildDetail(r, resourceTypes, "RabbitMQ", Json {})
+}
+
+export func renderRabbitSidebar(r: Json) Json {
+    rtId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    var statusStr = ""
+    if rtId == "rabbitmq-queue" {
+        statusStr = queueStatus(fields).text("status")
+    } else if rtId == "rabbitmq-node" {
+        statusStr = nodeStatus(fields).text("status")
+    } else if rtId == "rabbitmq-shovel" {
+        s := fields.text("state")
+        statusStr = s == "running" ? "healthy" : (s == "terminated" ? "error" : "degraded")
+    }
+    label := r.text("displayName") != "" ? r.text("displayName") : (r.text("externalId") != "" ? r.text("externalId") : r.text("id"))
+    var item = Json {
+        id: r.text("id"),
+        label
+    }
+    if statusStr != "" {
+        item = item.set("status", Json { kind: "status-dot", status: statusStr })
+    }
+    return item
+}

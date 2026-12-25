@@ -1,0 +1,1014 @@
+import { jsonValue } from "std/json"
+import { trim, startsWith, toUpper, contains } from "std/str"
+import { round, fixed, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, sorted, compareText } from "std/collections"
+import {
+    buildCostEstimate,
+    pathEncode,
+    requireListPage
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    makeVastConfig,
+    vastGet,
+    vastPost,
+    vastPut,
+    vastDelete,
+    vastGetAll,
+    vendorName
+} from "./api"
+import {
+    vastCiPreflight,
+    vastCiStart,
+    vastCiStatus,
+    vastCiTeardown,
+    vastCiListTagged
+} from "./ci_executor"
+import { fetchVastCostData } from "./cost_data"
+import { buildCreateConfig, noneSentinel } from "./create_config"
+import { buildDockerFlags, buildEnvObject } from "./docker_env"
+import {
+    externalOf,
+    mapEndpoint,
+    mapEnvVar,
+    mapInstance,
+    mapSshKey,
+    mapTemplate,
+    mapVolume,
+    mapWorkergroup
+} from "./mappers"
+import { renderVastDetail, renderVastSidebarItem } from "./render"
+
+func hoursPerMonth() number { return 730 }
+func cacheTtlMs() number { return 60000 }
+func defaultOfferFilter() string { return "verified=true rentable=true rented=false" }
+
+func trimmed(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    return trim(v.asText())
+}
+
+func picked(v: Json) string {
+    s := trimmed(v)
+    return s == noneSentinel() ? "" : s
+}
+
+func parseOptNum(v: Json) Json {
+    if !v.present() || v.kind() == "null" { return jsonValue(null) }
+    if v.kind() == "number" {
+        return finite(v.asNum()) ? v : jsonValue(null)
+    }
+    s := trim(v.asText())
+    if s == "" { return jsonValue(null) }
+    n := parseNumber(s)
+    return finite(n) ? jsonValue(n) : jsonValue(null)
+}
+
+func numOrDefault(v: Json, fallback: number) number {
+    parsed := parseOptNum(v)
+    return parsed.kind() == "number" ? parsed.asNum() : fallback
+}
+
+func targetOf(resourceId: string) Json {
+    id := trim(externalOf(resourceId))
+    if id == "" {
+        return Json { ok: false, id: "", error: "Vast.ai plugin: \"" + resourceId + "\" has no id to act on" }
+    }
+    return Json { ok: true, id, error: "" }
+}
+
+func numericTargetOf(resourceId: string) Json {
+    t := targetOf(resourceId)
+    if !t.flag("ok") { return Json { ok: false, num: 0, id: "", error: t.text("error") } }
+    id := t.text("id")
+    if !testPattern("^\\d+$", "", id) {
+        return Json { ok: false, num: 0, id: "", error: "Vast.ai plugin: \"" + resourceId + "\" has no id to act on" }
+    }
+    return Json { ok: true, num: parseNumber(id), id, error: "" }
+}
+
+func defaultOfferQuery() Json {
+    return Json {
+        verified: Json { eq: true },
+        rentable: Json { eq: true },
+        rented: Json { eq: false },
+        external: Json { eq: false },
+        "type": "ondemand",
+        order: [["score", "desc"]],
+        limit: 120
+    }
+}
+
+func templateVersionFields() string[] {
+    return [
+        "name",
+        "image",
+        "env",
+        "onstart",
+        "runtype",
+        "ssh_direct",
+        "use_ssh",
+        "jup_direct",
+        "jupyter_dir",
+        "use_jupyter_lab",
+        "docker_login_repo",
+        "docker_login_user",
+        "docker_login_pass",
+        "extra_filters",
+        "recommended_disk_space",
+        "desc",
+        "readme",
+        "readme_visible",
+        "args_str",
+        "href",
+        "repo",
+        "private",
+        "volume_info"
+    ]
+}
+
+func templateEditBody(t: Json, idNum: number, hashId: string) Json {
+    var body = Json {}
+    for k in templateVersionFields() {
+        val := t.get(k)
+        if val.present() && val.kind() != "null" {
+            body = body.set(k, val)
+        }
+    }
+    tag := t.text("tag") != "" ? t.text("tag") : t.text("default_tag")
+    if tag != "" { body = body.set("tag", jsonValue(tag)) }
+    body = body.set("id", jsonValue(idNum)).set("hash_id", jsonValue(hashId))
+    return body
+}
+
+func buildInstanceBody(fields: Json, minBidVal: Json) Json {
+    tmpl := picked(fields.get("templateHash"))
+    image := trimmed(fields.get("image"))
+    if tmpl == "" && image == "" {
+        return Json { ok: false, body: Json {}, error: "Vast.ai plugin: choose a template or enter an image" }
+    }
+    envObj := buildEnvObject(fields.text("env"), fields.text("ports"))
+    volume := picked(fields.get("volumeId"))
+    onstart := fields.text("onstart")
+    var body = Json {
+        client_id: "me",
+        disk: numOrDefault(fields.get("disk"), 32)
+    }
+    if image != "" { body = body.set("image", jsonValue(image)) }
+    if tmpl != "" {
+        body = body.set("template_hash_id", jsonValue(tmpl))
+    } else {
+        rt := trimmed(fields.get("runtype"))
+        body = body.set("runtype", jsonValue(rt != "" ? rt : "ssh_direct"))
+    }
+    label := trimmed(fields.get("label"))
+    if label != "" { body = body.set("label", jsonValue(label)) }
+    if envObj.keys().length > 0 { body = body.set("env", envObj) }
+    if trim(onstart) != "" { body = body.set("onstart", jsonValue(onstart)) }
+    if volume != "" {
+        mountPath := trimmed(fields.get("volumeMountPath"))
+        body = body.set("volume_info", Json {
+            create_new: false,
+            volume_id: parseNumber(volume),
+            mount_path: mountPath != "" ? mountPath : "/workspace"
+        })
+    }
+    if trimmed(fields.get("pricing")) == "interruptible" {
+        bid := numOrDefault(fields.get("bidPrice"), 0)
+        var price = 0
+        if bid > 0 {
+            price = bid
+        } else if minBidVal.kind() == "number" && minBidVal.asNum() > 0 {
+            price = minBidVal.asNum()
+        }
+        if !(price > 0) {
+            return Json { ok: false, body: Json {}, error: "Vast.ai plugin: enter a bid price for an interruptible instance" }
+        }
+        body = body.set("price", jsonValue(price))
+    }
+    return Json { ok: true, body, error: "" }
+}
+
+func buildEndpointBody(fields: Json, isCreate: bool) Json {
+    var body = Json {}
+    if fields.get("name").exists() {
+        body = body.set("endpoint_name", jsonValue(trimmed(fields.get("name"))))
+    }
+    specs := [
+        Json { wire: "max_workers", key: "maxWorkers", def: 20 },
+        Json { wire: "cold_workers", key: "coldWorkers", def: 5 },
+        Json { wire: "min_load", key: "minLoad", def: 10 },
+        Json { wire: "target_util", key: "targetUtil", def: 0.9 },
+        Json { wire: "cold_mult", key: "coldMult", def: 2.5 }
+    ]
+    for s in specs {
+        parsed := parseOptNum(fields.get(s.text("key")))
+        if parsed.kind() == "number" {
+            body = body.set(s.text("wire"), parsed)
+        } else if isCreate {
+            body = body.set(s.text("wire"), jsonValue(s.num("def")))
+        }
+    }
+    return body
+}
+
+export func createVastClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    apiKey := trimmed(credentials.get("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    cfg := makeVastConfig(apiKey, caCert)
+
+    var userAt = 0
+    var userCached = jsonValue(null)
+
+    fetchUser := (forceFresh: bool) => {
+        if !forceFresh && userCached.present() && now() - userAt <= cacheTtlMs() {
+            return Json { ok: true, status: 200, user: userCached, error: "" }
+        }
+        res := vastGet(cfg, http, "/api/v0/users/current/", Json {})
+        if !res.flag("ok") {
+            userCached = jsonValue(null)
+            return Json { ok: false, status: res.num("status"), user: null, error: res.text("error") }
+        }
+        userCached = res.get("body")
+        userAt = now()
+        return Json { ok: true, status: 200, user: userCached, error: "" }
+    }
+
+    rawInstances := () => {
+        return vastGetAll(cfg, http, "/api/v1/instances/", "instances", Json {}, 25)
+    }
+
+    rawVolumes := () => {
+        path := "/api/v0/volumes/"
+        res := vastGet(cfg, http, path, Json { owner: "me", "type": "all_volume" })
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        return requireListPage(res.get("body"), vendorName(), path, "volumes")
+    }
+
+    rawSshKeys := () => {
+        path := "/api/v0/ssh/"
+        res := vastGet(cfg, http, path, Json {})
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        body := res.get("body")
+        var list: Json[] = []
+        if body.kind() == "array" {
+            list = body.list()
+        } else {
+            checked := requireListPage(body, vendorName(), path, "ssh_keys")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            list = checked.rows("items")
+        }
+        var kept: Json[] = []
+        for k in list {
+            if !k.get("deleted_at").present() || k.text("deleted_at") == "" {
+                kept.push(k)
+            }
+        }
+        return Json { ok: true, items: kept, error: "" }
+    }
+
+    rawEndpoints := () => {
+        path := "/api/v0/endptjobs/"
+        res := vastGet(cfg, http, path, Json {})
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        return requireListPage(res.get("body"), vendorName(), path, "results")
+    }
+
+    rawWorkergroups := () => {
+        path := "/api/v0/workergroups/"
+        res := vastGet(cfg, http, path, Json {})
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        return requireListPage(res.get("body"), vendorName(), path, "results")
+    }
+
+    rawEnvVarNames := () => {
+        path := "/api/v0/secrets/"
+        res := vastGet(cfg, http, path, Json {})
+        if !res.flag("ok") { return Json { ok: false, names: [], error: res.text("error") } }
+        body := res.get("body")
+        secrets := body.get("secrets")
+        if secrets.kind() == "null" {
+            return Json { ok: true, names: [], error: "" }
+        }
+        if secrets.kind() != "object" {
+            page := requireListPage(body, vendorName(), path, "secrets")
+            if !page.flag("ok") { return Json { ok: false, names: [], error: page.text("error") } }
+            return Json { ok: false, names: [], error: vendorName() + " answered " + path + " with a page that is not a list: its \"secrets\" was an array. Refusing to read that as the end of the list." }
+        }
+        return Json { ok: true, names: sorted(secrets.keys(), (a: string, b: string) => compareText(a, b)), error: "" }
+    }
+
+    ownTemplates := () => {
+        uRes := fetchUser(false)
+        if !uRes.flag("ok") { return Json { ok: false, items: [], error: uRes.text("error") } }
+        me := uRes.get("user")
+        if !me.get("id").present() || me.num("id") == 0 {
+            return Json { ok: false, items: [], error: "Vast.ai plugin: the account details came back with no id" }
+        }
+        path := "/api/v0/template/"
+        res := vastGet(cfg, http, path, Json {
+            select_filters: Json { creator_id: Json { eq: me.num("id") } }.encode(),
+            select_cols: jsonValue(["*"]).encode()
+        })
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        return requireListPage(res.get("body"), vendorName(), path, "templates")
+    }
+
+    templatesForPicker := () => {
+        var own: Json[] = []
+        ownRes := ownTemplates()
+        if ownRes.flag("ok") { own = ownRes.rows("items") }
+
+        var rec: Json[] = []
+        recRes := vastGet(cfg, http, "/api/v0/template/", Json {
+            select_filters: Json { recommended: Json { eq: true } }.encode(),
+            select_cols: jsonValue(["*"]).encode()
+        })
+        if recRes.flag("ok") {
+            for t in recRes.get("body").rows("templates") {
+                rec.push(t.set("recommended", jsonValue(true)))
+            }
+        }
+        seen := dict<bool>()
+        var merged: Json[] = []
+        for t in own {
+            tid := t.text("id")
+            if tid != "" { seen.put(tid, true) }
+            merged.push(t)
+        }
+        for t in rec {
+            tid := t.text("id")
+            if tid == "" || !seen.has(tid) {
+                merged.push(t)
+            }
+        }
+        return merged
+    }
+
+    searchOffers := (extra: Json) => {
+        body := extra.kind() == "object" ? defaultOfferQuery().merge(extra) : defaultOfferQuery()
+        res := vastPost(cfg, http, "/api/v0/bundles/", body)
+        if !res.flag("ok") { return Json { ok: false, offers: [], error: res.text("error") } }
+        offersVal := res.get("body").get("offers")
+        if offersVal.kind() == "array" { return Json { ok: true, offers: offersVal, error: "" } }
+        if offersVal.kind() == "object" { return Json { ok: true, offers: [offersVal], error: "" } }
+        return Json { ok: true, offers: [], error: "" }
+    }
+
+    searchVolumeOffers := () => {
+        res := vastPost(cfg, http, "/api/v0/volumes/search/", Json {
+            verified: Json { eq: true },
+            external: Json { eq: false },
+            disk_space: Json { gte: 1 },
+            order: [["score", "desc"]],
+            limit: 60
+        })
+        if !res.flag("ok") { return Json { ok: false, offers: [], error: res.text("error") } }
+        return Json { ok: true, offers: res.get("body").rows("offers"), error: "" }
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == "instance" {
+            res := rawInstances()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for i in res.rows("items") { out.push(mapInstance(i, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "template" {
+            res := ownTemplates()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for t in res.rows("items") { out.push(mapTemplate(t, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "volume" {
+            res := rawVolumes()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for v in res.rows("items") { out.push(mapVolume(v, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "ssh-key" {
+            res := rawSshKeys()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for k in res.rows("items") { out.push(mapSshKey(k, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "serverless-endpoint" {
+            res := rawEndpoints()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for e in res.rows("items") { out.push(mapEndpoint(e, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "workergroup" {
+            res := rawWorkergroups()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for w in res.rows("items") { out.push(mapWorkergroup(w, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "env-var" {
+            res := rawEnvVarNames()
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            var out: Json[] = []
+            for k in res.rows("names") { out.push(mapEnvVar(k.asText(), accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        return Json { ok: false, items: [], error: "Vast.ai plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalOf(resourceId)
+        if typeId == "instance" {
+            res := vastGet(cfg, http, "/api/v0/instances/" + pathEncode(id) + "/", Json {})
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            inst := res.get("body").get("instances")
+            if inst.kind() != "object" {
+                return Json { ok: false, item: null, error: "Vast.ai plugin: " + typeId + " " + id + " not found" }
+            }
+            return Json { ok: true, item: mapInstance(inst, accountId), error: "" }
+        }
+        listRes := listResourcesImpl(typeId, accountId)
+        if !listRes.flag("ok") { return Json { ok: false, item: null, error: listRes.text("error") } }
+        for r in listRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, item: r, error: "" }
+            }
+        }
+        return Json { ok: false, item: null, error: "Vast.ai plugin: " + typeId + " " + id + " not found" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesImpl(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.get("item").get("resolvedOutputs").text(outputKey)))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() == "string" ? parentResourceIdVal.asText() : ""
+        var offers: Json[] = []
+        var templates: Json[] = []
+        var volumes: Json[] = []
+        var volumeOffers: Json[] = []
+        var endpoints: Json[] = []
+        if typeId == "instance" {
+            oRes := searchOffers(Json {})
+            if oRes.flag("ok") { offers = oRes.rows("offers") }
+            templates = templatesForPicker()
+            vRes := rawVolumes()
+            if vRes.flag("ok") { volumes = vRes.rows("items") }
+        } else if typeId == "volume" {
+            voRes := searchVolumeOffers()
+            if voRes.flag("ok") { volumeOffers = voRes.rows("offers") }
+        } else if typeId == "workergroup" {
+            if !contains(parentResourceId, ":serverless-endpoint:") {
+                eRes := rawEndpoints()
+                if eRes.flag("ok") { endpoints = eRes.rows("items") }
+            }
+            templates = templatesForPicker()
+        }
+        cfgRes := buildCreateConfig(typeId, parentResourceId, offers, templates, volumes, volumeOffers, endpoints)
+        if !cfgRes.flag("ok") { return ClientReply.Err(cfgRes.text("error"), 0) }
+        return ClientReply.Ok(cfgRes.get("config"))
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() == "string" ? parentResourceIdVal.asText() : ""
+
+        if typeId == "instance" {
+            offerId := trimmed(fields.get("offerId"))
+            if !testPattern("^\\d+$", "", offerId) {
+                return ClientReply.Err("Vast.ai plugin: choose a machine offer", 0)
+            }
+            var minBidVal = jsonValue(null)
+            if trimmed(fields.get("pricing")) == "interruptible" && !(numOrDefault(fields.get("bidPrice"), 0) > 0) {
+                oRes := searchOffers(Json {
+                    id: Json { eq: parseNumber(offerId) },
+                    "type": "bid",
+                    limit: 1
+                })
+                if oRes.flag("ok") && oRes.rows("offers").length > 0 {
+                    minBidVal = oRes.rows("offers")[0].get("min_bid")
+                }
+            }
+            bodyRes := buildInstanceBody(fields, minBidVal)
+            if !bodyRes.flag("ok") { return ClientReply.Err(bodyRes.text("error"), 0) }
+            res := vastPut(cfg, http, "/api/v0/asks/" + pathEncode(offerId) + "/", bodyRes.get("body"))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            newId := res.get("body").get("new_contract")
+            if !newId.present() || newId.asText() == "" || newId.asText() == "0" {
+                return ClientReply.Err("Vast.ai plugin: the offer was accepted but no instance id came back", 0)
+            }
+            got := getResourceImpl("instance", newId.asText(), accountId)
+            if got.flag("ok") {
+                return ClientReply.Ok(got.get("item"))
+            }
+            lbl := trimmed(fields.get("label"))
+            return ClientReply.Ok(mapInstance(Json {
+                id: newId,
+                label: lbl != "" ? jsonValue(lbl) : jsonValue(null),
+                actual_status: "loading"
+            }, accountId))
+        }
+
+        if typeId == "template" {
+            rt := trimmed(fields.get("runtype"))
+            if rt == "" { rt = "ssh_direct" }
+            envFlags := buildDockerFlags(fields.text("env"), fields.text("ports"))
+            tag := trimmed(fields.get("tag"))
+            var body = Json {
+                name: trimmed(fields.get("name")),
+                image: trimmed(fields.get("image")),
+                tag: tag != "" ? tag : "latest",
+                desc: trimmed(fields.get("description")),
+                runtype: startsWith(rt, "ssh") ? "ssh" : (startsWith(rt, "jupyter") ? "jupyter" : "args"),
+                use_ssh: startsWith(rt, "ssh"),
+                ssh_direct: rt == "ssh_direct",
+                jup_direct: rt == "jupyter_direct",
+                recommended_disk_space: numOrDefault(fields.get("diskGb"), 32),
+                "private": trimmed(fields.get("private")) != "false"
+            }
+            if envFlags != "" { body = body.set("env", jsonValue(envFlags)) }
+            if trimmed(fields.get("onstart")) != "" { body = body.set("onstart", jsonValue(fields.text("onstart"))) }
+            if trimmed(fields.get("readme")) != "" { body = body.set("readme", jsonValue(fields.text("readme"))) }
+            res := vastPost(cfg, http, "/api/v0/template/", body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            created := res.get("body").get("template")
+            if created.kind() == "object" && created.get("id").present() && created.num("id") != 0 {
+                merged := created.set("image", jsonValue(trimmed(fields.get("image"))))
+                if !created.get("name").present() || created.text("name") == "" {
+                    merged = merged.set("name", jsonValue(trimmed(fields.get("name"))))
+                }
+                return ClientReply.Ok(mapTemplate(merged, accountId))
+            }
+            return ClientReply.Err("Vast.ai plugin: template create returned no template", 0)
+        }
+
+        if typeId == "volume" {
+            offerIdNum := numOrDefault(fields.get("offerId"), 0)
+            if !(offerIdNum > 0) { return ClientReply.Err("Vast.ai plugin: choose a host for the volume", 0) }
+            name := trimmed(fields.get("name"))
+            var body = Json {
+                id: offerIdNum,
+                size: round(numOrDefault(fields.get("size"), 15))
+            }
+            if name != "" { body = body.set("name", jsonValue(name)) }
+            putRes := vastPut(cfg, http, "/api/v0/volumes/", body)
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            volRes := rawVolumes()
+            all := volRes.flag("ok") ? volRes.rows("items") : []
+            var created = jsonValue(null)
+            if name != "" {
+                for v in all {
+                    if v.text("label") == name {
+                        created = v
+                        break
+                    }
+                }
+            }
+            if !created.present() && all.length > 0 {
+                ordered := sorted(all, (a: Json, b: Json) => b.num("start_date") - a.num("start_date"))
+                created = ordered[0]
+            }
+            if !created.present() {
+                return ClientReply.Err("Vast.ai plugin: the volume was rented but could not be found", 0)
+            }
+            return ClientReply.Ok(mapVolume(created, accountId))
+        }
+
+        if typeId == "ssh-key" {
+            key := trimmed(fields.get("publicKey"))
+            if key == "" { return ClientReply.Err("Vast.ai plugin: paste or pick a public key", 0) }
+            res := vastPost(cfg, http, "/api/v0/ssh/", Json { ssh_key: key })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            keyObj := res.get("body").get("key")
+            return ClientReply.Ok(mapSshKey(keyObj.kind() == "object" ? keyObj : Json { id: 0, key }, accountId))
+        }
+
+        if typeId == "serverless-endpoint" {
+            res := vastPost(cfg, http, "/api/v0/endptjobs/", buildEndpointBody(fields, true))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            resId := res.get("body").get("result").kind() == "number" ? res.get("body").num("result") : 0
+            return ClientReply.Ok(mapEndpoint(Json { id: resId, endpoint_name: trimmed(fields.get("name")) }, accountId))
+        }
+
+        if typeId == "workergroup" {
+            epIdStr := contains(parentResourceId, ":serverless-endpoint:")
+                ? externalOf(parentResourceId)
+                : trimmed(fields.get("endpointId"))
+            epIdNum := parseNumber(epIdStr)
+            search := trimmed(fields.get("searchQuery"))
+            tmplHash := trimmed(fields.get("templateHash"))
+            res := vastPost(cfg, http, "/api/v0/workergroups/", Json {
+                endpoint_id: epIdNum,
+                template_hash: tmplHash,
+                search_params: search != "" ? search : defaultOfferFilter(),
+                gpu_ram: numOrDefault(fields.get("gpuRamGb"), 24)
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            wgId := res.get("body").get("id").kind() == "number" ? res.get("body").num("id") : 0
+            return ClientReply.Ok(mapWorkergroup(Json {
+                id: wgId,
+                endpoint_id: epIdNum,
+                template_hash: tmplHash
+            }, accountId))
+        }
+
+        if typeId == "env-var" {
+            key := toUpper(trimmed(fields.get("key")))
+            res := vastPost(cfg, http, "/api/v0/secrets/", Json { key, value: fields.text("value") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapEnvVar(key, accountId))
+        }
+
+        return ClientReply.Err("Vast.ai plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        tRes := targetOf(resourceId)
+        if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+        raw := tRes.text("id")
+        id := pathEncode(raw)
+
+        if typeId == "instance" {
+            if fields.get("label").exists() {
+                res := vastPut(cfg, http, "/api/v0/instances/" + id + "/", Json {
+                    label: trimmed(fields.get("label"))
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            bid := parseOptNum(fields.get("bidPrice"))
+            if bid.kind() == "number" && bid.asNum() > 0 {
+                res := vastPut(cfg, http, "/api/v0/instances/bid_price/" + id + "/", Json {
+                    client_id: "me",
+                    price: bid.asNum()
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "template" {
+            tListRes := ownTemplates()
+            if !tListRes.flag("ok") { return ClientReply.Err(tListRes.text("error"), tListRes.num("status")) }
+            var current = jsonValue(null)
+            for t in tListRes.rows("items") {
+                if t.text("id") == raw {
+                    current = t
+                    break
+                }
+            }
+            if !current.present() || !current.get("id").present() {
+                return ClientReply.Err("Vast.ai plugin: " + typeId + " " + raw + " not found", 404)
+            }
+            hashId := current.text("hash_id")
+            if hashId == "" {
+                return ClientReply.Err("Vast.ai plugin: template " + raw + " has no hash id, so it cannot be edited", 0)
+            }
+            var edited = current
+            if trimmed(fields.get("name")) != "" {
+                edited = edited.set("name", jsonValue(trimmed(fields.get("name"))))
+            }
+            if trimmed(fields.get("image")) != "" {
+                edited = edited.set("image", jsonValue(trimmed(fields.get("image"))))
+            }
+            if fields.get("description").exists() {
+                edited = edited.set("desc", jsonValue(trimmed(fields.get("description"))))
+            }
+            disk := parseOptNum(fields.get("diskGb"))
+            if disk.kind() == "number" {
+                edited = edited.set("recommended_disk_space", disk)
+            }
+            putRes := vastPut(cfg, http, "/api/v1/template/", templateEditBody(edited, current.num("id"), hashId))
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            resTmpl := putRes.get("body").get("template")
+            if resTmpl.kind() == "object" {
+                if resTmpl.get("id").present() { edited = edited.set("id", resTmpl.get("id")) }
+                if resTmpl.text("hash_id") != "" { edited = edited.set("hash_id", resTmpl.get("hash_id")) }
+            }
+            return ClientReply.Ok(mapTemplate(edited, accountId))
+        }
+
+        if typeId == "ssh-key" {
+            if fields.get("publicKey").exists() {
+                res := vastPut(cfg, http, "/api/v0/ssh/" + id + "/", Json {
+                    ssh_key: trimmed(fields.get("publicKey"))
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "serverless-endpoint" {
+            body := buildEndpointBody(fields, false)
+            if body.keys().length > 0 {
+                res := vastPut(cfg, http, "/api/v0/endptjobs/" + id + "/", body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "workergroup" {
+            var body = Json {}
+            if fields.get("searchQuery").exists() {
+                body = body.set("search_params", jsonValue(trimmed(fields.get("searchQuery"))))
+            }
+            if fields.get("gpuRamGb").exists() {
+                gpuRam := parseOptNum(fields.get("gpuRamGb"))
+                if gpuRam.kind() == "number" { body = body.set("gpu_ram", gpuRam) }
+            }
+            if fields.get("launchArgs").exists() {
+                body = body.set("launch_args", jsonValue(trimmed(fields.get("launchArgs"))))
+            }
+            if body.keys().length > 0 {
+                wgRes := rawWorkergroups()
+                if !wgRes.flag("ok") { return ClientReply.Err(wgRes.text("error"), wgRes.num("status")) }
+                var epId = jsonValue(null)
+                for w in wgRes.rows("items") {
+                    if w.text("id") == raw {
+                        epId = w.get("endpoint_id")
+                        break
+                    }
+                }
+                if !epId.present() || epId.asNum() == 0 {
+                    return ClientReply.Err("Vast.ai has no workergroup " + raw, 404)
+                }
+                putRes := vastPut(cfg, http, "/api/v0/workergroups/" + id + "/", body.set("endpoint_id", epId))
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "env-var" {
+            val := fields.text("value")
+            if val != "" {
+                res := vastPut(cfg, http, "/api/v0/secrets/", Json { key: raw, value: val })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            return ClientReply.Ok(mapEnvVar(raw, accountId))
+        }
+
+        return ClientReply.Err("Vast.ai plugin: cannot update \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        tRes := targetOf(resourceId)
+        if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+        raw := tRes.text("id")
+        id := pathEncode(raw)
+
+        if typeId == "instance" {
+            res := vastDelete(cfg, http, "/api/v0/instances/" + id + "/", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "template" {
+            nRes := numericTargetOf(resourceId)
+            if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+            res := vastDelete(cfg, http, "/api/v0/template/", Json {}, Json { template_id: nRes.num("num") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "volume" {
+            nRes := numericTargetOf(resourceId)
+            if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+            res := vastDelete(cfg, http, "/api/v0/volumes/", Json { id: raw }, Json { id: nRes.num("num") })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "ssh-key" {
+            res := vastDelete(cfg, http, "/api/v0/ssh/" + id + "/", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "serverless-endpoint" {
+            res := vastDelete(cfg, http, "/api/v0/endptjobs/" + id + "/", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "workergroup" {
+            res := vastDelete(cfg, http, "/api/v0/workergroups/" + id + "/", Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "env-var" {
+            res := vastDelete(cfg, http, "/api/v0/secrets/", Json {}, Json { key: raw })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Vast.ai plugin: cannot delete \"" + typeId + "\"", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        if resourceId == "" { resourceId = resource.text("externalId") }
+        tRes := targetOf(resourceId)
+        if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), 0) }
+        raw := tRes.text("id")
+        id := pathEncode(raw)
+
+        if typeId == "instance" {
+            if actionId == "start" || actionId == "stop" {
+                res := vastPut(cfg, http, "/api/v0/instances/" + id + "/", Json {
+                    state: actionId == "start" ? "running" : "stopped"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "reboot" {
+                res := vastPut(cfg, http, "/api/v0/instances/reboot/" + id + "/", jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "recycle" {
+                res := vastPut(cfg, http, "/api/v0/instances/recycle/" + id + "/", jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+
+        if typeId == "serverless-endpoint" && (actionId == "start" || actionId == "stop") {
+            depRes := vastGet(cfg, http, "/api/v0/deployments/", Json {})
+            if !depRes.flag("ok") { return ClientReply.Err(depRes.text("error"), depRes.num("status")) }
+            var depId = ""
+            for d in depRes.get("body").rows("deployments") {
+                if d.text("endpoint_id") == raw {
+                    depId = d.text("id")
+                    break
+                }
+            }
+            if depId == "" {
+                return ClientReply.Err("Vast.ai plugin: this endpoint has no deployment, so Vast cannot start or stop it as a whole. Scale it with Max Workers instead.", 0)
+            }
+            actPath := "/api/v0/deployment/" + pathEncode(depId) + "/" + actionId + "/"
+            postRes := vastPost(cfg, http, actPath, jsonValue(null))
+            if !postRes.flag("ok") { return ClientReply.Err(postRes.text("error"), postRes.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("Vast.ai plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+    }
+
+    estimateCostFn := (typeId: string, fields: Json) => {
+        if typeId != "instance" { return ClientReply.Ok(jsonValue(null)) }
+        offerIdNum := numOrDefault(fields.get("offerId"), 0)
+        if !(offerIdNum > 0) { return ClientReply.Ok(jsonValue(null)) }
+        oRes := searchOffers(Json { id: Json { eq: offerIdNum }, limit: 1 })
+        if !oRes.flag("ok") || oRes.rows("offers").length == 0 { return ClientReply.Ok(jsonValue(null)) }
+        offer := oRes.rows("offers")[0]
+        dph := offer.num("dph_total")
+        if !(dph > 0) { return ClientReply.Ok(jsonValue(null)) }
+        bid := numOrDefault(fields.get("bidPrice"), 0)
+        var rate = dph
+        if trimmed(fields.get("pricing")) == "interruptible" {
+            if bid > 0 {
+                rate = bid
+            } else if offer.get("min_bid").kind() == "number" && offer.num("min_bid") > 0 {
+                rate = offer.num("min_bid")
+            }
+        }
+        numGpus := offer.get("num_gpus").kind() == "number" ? offer.num("num_gpus") : 1
+        gpuName := offer.text("gpu_name") != "" ? offer.text("gpu_name") : "GPU"
+        est := buildCostEstimate([
+            Json {
+                label: "" + numGpus + "x " + gpuName,
+                monthlyAmount: rate * hoursPerMonth(),
+                detail: "" + hoursPerMonth() + " h × $" + fixed(rate, 3) + "/h",
+                quantity: 1,
+                unit: "instance"
+            }
+        ], "USD", "")
+        if !est.present() { return ClientReply.Ok(jsonValue(null)) }
+        return ClientReply.Ok(est.set("partial", jsonValue(true)).set("notes", jsonValue([
+            "Host's hourly price while running. Bandwidth is billed per GB on top."
+        ])))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        res := fetchVastCostData(cfg, http, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        uRes := fetchUser(true)
+        if !uRes.flag("ok") {
+            st := uRes.num("status")
+            if st == 401 || st == 403 {
+                return ClientReply.Err("Vast.ai refused the account details for this API key. It needs the user_read permission.", st)
+            }
+            return ClientReply.Err(uRes.text("error"), st)
+        }
+        me := uRes.get("user")
+        var hasBalance = false
+        var balance = 0
+        if me.get("balance").kind() == "number" && finite(me.num("balance")) {
+            hasBalance = true
+            balance = me.num("balance")
+        } else if me.get("credit").kind() == "number" && finite(me.num("credit")) {
+            hasBalance = true
+            balance = me.num("credit")
+        }
+        if !hasBalance {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        return ClientReply.Ok(jsonValue([
+            Json {
+                key: "default",
+                label: "Vast.ai credit",
+                remaining: balance,
+                currency: "USD"
+            }
+        ]))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 ? args[1].asText() : ""
+        res := vastCiPreflight(cfg, http, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := vastCiStart(cfg, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := vastCiStatus(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := vastCiTeardown(cfg, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := vastCiListTagged(cfg, http, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        estimateCost: (typeId: string, fields: Json) => estimateCostFn(typeId, fields),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderVastDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderVastSidebarItem(resource),
+        capabilities
+    }
+}

@@ -1,0 +1,215 @@
+import { jsonValue } from "std/json"
+import { toUpper, toLower, replace, substring, len } from "std/str"
+import { max, floor, ceil, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { sorted } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { anyscaleGet, listPages } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 24 * 3600000
+}
+
+export func spendMetricsWindowMs() number {
+    return 30 * 24 * 3600000
+}
+
+func maxWindowMs() number {
+    return 90 * 24 * 3600000
+}
+
+export func rangeOrDefault(timeRange: Json, defaultMs: number) Json {
+    if timeRange.kind() == "object" {
+        startMs := timeRange.num("startMs")
+        endMs := timeRange.num("endMs")
+        if endMs > startMs {
+            clamped := max(startMs, endMs - maxWindowMs())
+            return Json { startMs: clamped, endMs }
+        }
+    }
+    endMs := now()
+    return Json { startMs: endMs - defaultMs, endMs }
+}
+
+func utilizationMetricNames() string[] {
+    return [
+        "node_count_by_market_type",
+        "cpu_count",
+        "gpu_count",
+        "cpu_utilization",
+        "gpu_utilization",
+        "memory_utilization",
+        "gram_utilization",
+        "spot_preemptions"
+    ]
+}
+
+func knownMetricMeta(name: string) Json {
+    if name == "cpu_count" { return Json { label: "CPUs", unit: "CPUs", percent: false } }
+    if name == "gpu_count" { return Json { label: "GPUs", unit: "GPUs", percent: false } }
+    if name == "cpu_utilization" { return Json { label: "CPU utilization", unit: "%", percent: true } }
+    if name == "gpu_utilization" { return Json { label: "GPU utilization", unit: "%", percent: true } }
+    if name == "memory_utilization" { return Json { label: "Memory utilization", unit: "%", percent: true } }
+    if name == "gram_utilization" { return Json { label: "GPU memory utilization", unit: "%", percent: true } }
+    if name == "spot_preemptions" { return Json { label: "Spot preemptions", unit: "preemptions", percent: false } }
+    return jsonValue(null)
+}
+
+func marketLabel(name: string) string {
+    u := toUpper(name)
+    if u == "ON_DEMAND" { return "Nodes (on-demand)" }
+    if u == "SPOT" { return "Nodes (spot)" }
+    return "Nodes (" + replace(toLower(name), "_", "-") + ")"
+}
+
+export func toUtilizationSeries(res: Json) Json[] {
+    var out: Json[] = []
+    for s in res.get("result").rows("series") {
+        name := s.text("name")
+        var points: Json[] = []
+        var allFraction = true
+        for p in s.rows("points") {
+            tVal := p.get("timestamp")
+            vVal := p.get("value")
+            if tVal.kind() == "number" && vVal.kind() == "number" {
+                v := vVal.asNum()
+                if v > 1 { allFraction = false }
+                points.push(Json { timestamp: tVal.asNum() * 1000, value: v })
+            }
+        }
+        known := knownMetricMeta(name)
+        if known.kind() == "object" {
+            scale := known.flag("percent") && allFraction ? 100 : 1
+            var finalPoints: Json[] = []
+            if scale == 1 {
+                finalPoints = points
+            } else {
+                for pt in points {
+                    finalPoints.push(Json { timestamp: pt.num("timestamp"), value: pt.num("value") * scale })
+                }
+            }
+            var entry = Json { label: known.text("label"), points: finalPoints }
+            if known.text("unit") != "" {
+                entry = entry.set("unit", jsonValue(known.text("unit")))
+            }
+            out.push(entry)
+        } else {
+            out.push(Json {
+                label: marketLabel(name != "" ? name : "unknown"),
+                unit: "nodes",
+                points
+            })
+        }
+    }
+    return out
+}
+
+export func utilizationSeries(cfg: Json, httpService: HttpHostServices, cloudId: string, rangeObj: Json, projectId: string) Json {
+    if cloudId == "" { return Json { ok: true, series: [] } }
+    startMs := rangeObj.num("startMs")
+    endMs := rangeObj.num("endMs")
+    windowS := max(60, floor((endMs - startMs) / 1000))
+    var query = Json {
+        metrics: utilizationMetricNames(),
+        start: floor(startMs / 1000),
+        end: floor(endMs / 1000),
+        step_seconds: max(60, ceil(windowS / 300))
+    }
+    if projectId != "" {
+        query = query.set("project_id", jsonValue(projectId))
+    }
+    res := anyscaleGet(cfg, httpService, "/api/v2/clouds/" + pathEncode(cloudId) + "/cluster-utilization/timeseries", query)
+    if !res.flag("ok") {
+        return Json { ok: false, series: [], error: res.text("error") }
+    }
+    return Json { ok: true, series: toUtilizationSeries(res.get("body")) }
+}
+
+export func nodeHours(series: Json[]) number {
+    var total = 0
+    for s in series {
+        if s.text("unit") != "nodes" { continue }
+        pts := s.rows("points")
+        var i = 1
+        for i < pts.length {
+            a := pts[i - 1]
+            b := pts[i]
+            total = total + ((a.num("value") + b.num("value")) / 2) * ((b.num("timestamp") - a.num("timestamp")) / 3600000)
+            i = i + 1
+        }
+    }
+    return total
+}
+
+func isoDay(ms: number) string {
+    return substring(isoFromMillis(ms), 0, 10)
+}
+
+func toNum(v: Json) number {
+    if v.kind() == "number" { return finite(v.asNum()) ? v.asNum() : 0 }
+    if v.kind() == "string" && v.asText() != "" {
+        n := parseNumber(v.asText())
+        if finite(n) { return n }
+    }
+    return 0
+}
+
+export func dailySpendSeries(cfg: Json, httpService: HttpHostServices, rangeObj: Json) Json {
+    res := listPages(
+        cfg,
+        httpService,
+        "POST",
+        "/api/v2/aggregated_instance_usage/cluster_type",
+        1000,
+        10,
+        true,
+        Json {},
+        Json {
+            start_date: isoDay(rangeObj.num("startMs")),
+            end_date: isoDay(rangeObj.num("endMs")),
+            group_by_date: true,
+            asc: true
+        }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, series: [], error: res.text("error") }
+    }
+    var byType = Json {}
+    var typeOrder: string[] = []
+    for r in res.rows("items") {
+        rawDate := r.text("date")
+        if rawDate == "" { continue }
+        day := len(rawDate) >= 10 ? substring(rawDate, 0, 10) : rawDate
+        tMs := isoMillis(day + "T00:00:00Z")
+        if !finite(tMs) { continue }
+        tKey := "" + tMs
+        cType := r.text("cluster_type") != "" ? r.text("cluster_type") : "Other"
+        var bucket = byType.get(cType)
+        if bucket.kind() != "object" {
+            bucket = Json {}
+            typeOrder.push(cType)
+        }
+        prev := bucket.get(tKey).kind() == "number" ? bucket.num(tKey) : 0
+        bucket = bucket.set(tKey, jsonValue(prev + toNum(r.get("dollar_value"))))
+        byType = byType.set(cType, bucket)
+    }
+    var out: Json[] = []
+    for cType in typeOrder {
+        bucket := byType.get(cType)
+        var pairs: Json[] = []
+        for tKey in bucket.keys() {
+            tMs := parseNumber(tKey)
+            if finite(tMs) {
+                pairs.push(Json { timestamp: tMs, value: bucket.num(tKey) })
+            }
+        }
+        ordered := sorted(pairs, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        out.push(Json {
+            label: "Spend: " + cType,
+            unit: "USD",
+            points: ordered
+        })
+    }
+    return Json { ok: true, series: out }
+}

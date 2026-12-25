@@ -1,0 +1,47 @@
+import { pushPath } from "std/router"
+import { openExternalUrl, redirectBrowser } from "std/app"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { saveSelectedOrg } from "@infrawrench/ship-ui-core/profile"
+import { signOut } from "../workspace/SignOut"
+import { OrgSwitcherPopover } from "../components/OrgSwitcher"
+import { Workspace } from "../state/Workspace"
+
+export func OrgMenu(app: Workspace) {
+    cloudAuthenticated := app.session.token != ""
+    return (
+        <OrgSwitcherPopover
+            activeOrgId={app.session.orgId}
+            cloudOrgs={app.session.organizations}
+            cloudAuthenticated={cloudAuthenticated}
+            onClose={() => { app.session.orgMenuOpen = false }}
+            onSelectLocal={() => {
+                app.session.orgId = ""
+                app.session.orgName = "Local"
+                saveSelectedOrg("", "Local")
+                app.session.orgMenuOpen = false
+                app.nav.route = pushPath("/home")
+                app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, "/home", "Home")
+            }}
+            onSelectOrg={(oid: string, oname: string) => {
+                app.session.orgId = oid
+                app.session.orgName = oname
+                saveSelectedOrg(oid, oname)
+                app.session.orgMenuOpen = false
+                app.nav.route = pushPath("/home")
+                app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, "/home", "Home")
+            }}
+            onSignIn={() => {
+                app.session.orgMenuOpen = false
+                if !app.session.signingIn && !app.session.signingOut { app.session.signInRequested = true }
+            }}
+            onSignOut={() => { signOut(app,"") }}
+            onCreateOrg={() => {
+                app.session.orgMenuOpen = false
+                // The app itself has no page for it, so a browser opens there.
+                page := cloudBaseUrl() + "/onboarding"
+                if !(app.desktop ? openExternalUrl(page) : redirectBrowser(page)) { app.nav.toast = "Could not open " + page }
+            }}
+        />
+    )
+}

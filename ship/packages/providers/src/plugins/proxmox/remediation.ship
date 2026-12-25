@@ -1,0 +1,53 @@
+import { trim } from "std/str"
+import { testPattern } from "std/regex"
+import { remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+import { rtVm, rtCt, rtPool } from "./constants"
+
+export func proxmoxRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    resource := finding.get("resource")
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if kind == "sleep-schedule" {
+        guestKind := rtId == rtVm() ? "qemu" : (rtId == rtCt() ? "lxc" : "")
+        if guestKind == "" { return [] }
+        node := remediationField(fields, "node")
+        var vmid = remediationField(fields, "vmid")
+        if vmid == "" { vmid = trim(resource.text("externalId")) }
+        if node == "" || !testPattern("^\\d+$", "", vmid) { return [] }
+        path := "/nodes/" + node + "/" + guestKind + "/" + vmid + "/status"
+        what := guestKind == "qemu" ? "VM" : "container"
+        acpiNote := guestKind == "qemu" ? " or the guest agent" : ""
+        return [
+            Json {
+                tool: "pvesh",
+                command: "pvesh create " + shellQuote(path + "/shutdown"),
+                description: "Cleanly shut the " + what + " down (ACPI" + acpiNote + "); its CPU and memory return to the node.",
+                destructive: false
+            },
+            Json {
+                tool: "pvesh",
+                command: "pvesh create " + shellQuote(path + "/start"),
+                description: "Start the " + what + " again.",
+                destructive: false
+            }
+        ]
+    }
+
+    if kind == "orphan" && rtId == rtPool() {
+        var poolid = remediationField(fields, "poolid")
+        if poolid == "" { poolid = trim(resource.text("externalId")) }
+        if poolid == "" { return [] }
+        return [
+            Json {
+                tool: "pveum",
+                command: "pveum pool delete " + shellQuote(poolid),
+                description: "Delete the empty pool; any permissions granted on /pool/<id> go with it.",
+                destructive: true
+            }
+        ]
+    }
+
+    return []
+}

@@ -1,0 +1,353 @@
+import { dict, includes, slice, sorted } from "std/collections"
+import { floor, round } from "std/math"
+import { numberText } from "std/intl"
+import { join, replace, substring } from "std/str"
+import { jsonValue } from "std/json"
+import { ApiServices } from "./types"
+import { Alert, appUrl, nobodyElse, reached, routeAlert } from "./deliver"
+import { Event, publishEvent, resourceEnvironments } from "./events"
+import { Radar, counted, lookWhereDue, paragraphs, quoted, shortMoney } from "./alert_windows"
+import { inventory } from "./inventory"
+import { deadlines } from "./expiry"
+import { supportFindings } from "./support_ends"
+import { quotaFeed } from "./quotas"
+import { runwayFeed } from "./capacity"
+import { accessReview } from "./access_review"
+import { dismissalsOf } from "./dismissals"
+import { postureFeed } from "./domains/wave5_security_posture"
+
+// What each list of findings says when it is looked at once a day or once a
+// week: deadlines, versions out of support, quotas and weak settings.
+
+const LISTED = 8
+const LISTED_ACCESS = 6
+const DAY = 86400
+
+struct Wording {
+    title: string
+    // Slack's marks for a heading and for a name somebody else chose.
+    slack: string[]
+    plain: string[]
+    short: string
+}
+
+func bold(text: string, marked: bool) string { return marked ? "*" + text + "*" : text }
+func name(text: string, marked: bool) string { return marked ? quoted(text) : text }
+
+func only(items: Json[], wanted: (item: Json) => bool) Json[] {
+    var out: Json[] = []
+    for item in items { if wanted(item) { out.push(item) } }
+    return out
+}
+
+func countOf(items: Json[], field: string, value: string) number { return only(items, (item: Json) => item.text(field) == value).length }
+
+func tell(services: ApiServices, orgId: string, trigger: string, severity: string, said: Wording, teams: string, context: string, page: string, kind: string) bool {
+    return reached(routeAlert(services, Alert {
+        orgId, trigger, severity, title: said.title, body: join(said.slack, "\n"), context, url: appUrl(services, "/org/" + orgId + "/" + page),
+        pushData: Json { type: kind, orgId }, facts: Json { pushBody: said.short, teamsBody: teams }
+    }, nobodyElse(), "", false))
+}
+
+// ---------------------------------------------------------------------------
+// Versions past standard support
+// ---------------------------------------------------------------------------
+
+func supportLine(f: Json, marked: bool) string {
+    cost := f.get("monthlySurcharge").present() && f.get("currency").present() ? ", " + shortMoney(f.num("monthlySurcharge"), f.text("currency")) + "/mo" + (f.text("costBasis") == "list-price" ? " at list price" : "") : ""
+    return name(f.text("displayName"), marked) + ": " + name(f.text("product"), marked) + " " + name(f.text("currentVersion"), marked) + " → " + name(f.text("targetVersion"), marked) + cost + (f.text("status") == "end-of-life" ? " (past end of support)" : "")
+}
+
+func supportWords(found: Json[]) Wording {
+    sums := dict<number>()
+    for f in found { if f.get("monthlySurcharge").present() && f.get("currency").present() { sums.put(f.text("currency"), sums.getOr(f.text("currency"), 0) + f.num("monthlySurcharge")) } }
+    var money: string[] = []
+    for currency in sorted(sums.keys(), (a: string, b: string) => sums.getOr(b, 0) - sums.getOr(a, 0)) { money.push(shortMoney(round(sums.getOr(currency, 0) * 100) / 100, currency) + "/mo") }
+    paying := countOf(found, "status", "surcharged")
+    ended := countOf(found, "status", "end-of-life")
+    var states: string[] = []
+    if paying > 0 { states.push(paying + " paying extended support") }
+    if ended > 0 { states.push(ended + " past end of support") }
+    lines := (marked: bool) => {
+        var out = [bold(counted(found.length, "resource"), marked) + " on old versions", join(states, " · "), ""]
+        for f in slice(found, 0, LISTED) { out.push("• " + supportLine(f, marked)) }
+        if found.length > LISTED { out.push("…and " + counted(found.length - LISTED, "more resource") + " in Costs → Extended support") }
+        return out
+    }
+    return Wording {
+        title: money.length > 0 ? "Extended support: " + join(money, " + ") + " in surcharges an upgrade would remove" : "Extended support: " + counted(found.length, "resource") + " past standard support",
+        slack: lines(true), plain: lines(false), short: supportLine(found[0], false) + (found.length > 1 ? " (+" + (found.length - 1) + " more)" : "")
+    }
+}
+
+export func watchSupport(services: ApiServices) void {
+    radar := Radar { name: "extended-support", table: "org_extended_support_settings", seconds: 7 * DAY, defaults: Json { enabled: true, lead_days: 90 } }
+    lookWhereDue(services, radar, 4, (orgId: string, settings: Json, now: number) => {
+        found := only(supportFindings(inventory(services, orgId), now, settings.num("lead_days")).rows("findings"), (f: Json) => includes(["surcharged", "end-of-life"], f.text("status")))
+        if found.length == 0 { return true }
+        said := supportWords(found)
+        return tell(services, orgId, "extendedSupportAlerts", "info", said, paragraphs(said.plain), "weekly · provider support calendars over synced versions", "costs", "extended_support_alert")
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Deadlines
+// ---------------------------------------------------------------------------
+
+func deadlineLine(d: Json) string {
+    days := d.num("daysRemaining")
+    return d.text("displayName") + ": " + d.text("label") + (days < 0 ? " " + (0 - days) + "d overdue" : " in " + days + "d")
+}
+
+func deadlineWords(due: Json[], leadDays: number) Wording {
+    passed := countOf(due, "severity", "expired")
+    var parts: string[] = []
+    for s in ["expired", "critical", "warning", "upcoming"] { parts.push(countOf(due, "severity", s) + " " + s) }
+    counts := join(parts, " · ")
+    lines := (marked: bool) => {
+        var out = [bold(counted(due.length, "deadline"), marked) + " within your " + leadDays + "-day lead time", counts, ""]
+        for d in slice(due, 0, LISTED) { out.push("• " + deadlineLine(d)) }
+        if due.length > LISTED { out.push("…and " + counted(due.length - LISTED, "more deadline") + " on the expiry radar") }
+        return out
+    }
+    return Wording {
+        title: "Expiry radar: " + (passed > 0 ? counted(passed, "deadline") + " passed, " + (due.length - passed) + " approaching" : counted(due.length, "deadline") + " within " + leadDays + " days"),
+        slack: lines(true), plain: lines(false), short: deadlineLine(due[0]) + ". " + counts
+    }
+}
+
+export func watchDeadlines(services: ApiServices) void {
+    radar := Radar { name: "expiry", table: "org_expiry_settings", seconds: DAY, defaults: Json { enabled: true, lead_days: 60 } }
+    lookWhereDue(services, radar, 4, (orgId: string, settings: Json, now: number) => {
+        lead := settings.num("lead_days")
+        due := only(deadlines(services, orgId, inventory(services, orgId), now, lead).rows("items"), (d: Json) => d.text("severity") != "ok")
+        if due.length == 0 { return true }
+        said := deadlineWords(due, lead)
+        return tell(services, orgId, "expiryAlerts", "warning", said, join(said.plain, "\n\n"), lead + "-day lead time · deadlines from synced resources", "expiring", "expiry_alert")
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Provider quotas, and what resources run out of
+// ---------------------------------------------------------------------------
+
+func percent(share: number) string {
+    shown := share * 100
+    return shown > 0 && shown < 1 ? "<1%" : round(shown) + "%"
+}
+
+func amount(value: number, unit: string) string { return numberText(floor(value) == value ? value : round(value * 100) / 100, "en-US", "", 0, 3) + (unit != "" ? " " + unit : "") }
+
+func inDays(days: number) string { return days < 1 ? "in under a day" : "in " + counted(round(days), "day") }
+
+func quotaLine(q: Json) string {
+    left := q.get("trend").get("daysToExhaustion")
+    return q.text("accountName") + " · " + q.text("service") + " " + q.text("name") + (q.text("region") != "" ? " (" + q.text("region") + ")" : "") + ": " + amount(q.num("used"), q.text("unit")) + " of " + amount(q.num("limit"), q.text("unit")) + ", " + percent(q.num("utilization")) + (left.present() ? ", full " + inDays(left.asNum()) : "")
+}
+
+const BYTES = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+
+func runwayAmount(value: number, unit: string) string {
+    if unit == "bytes" {
+        var v = value
+        var i = 0
+        for v >= 1024 && i < BYTES.length - 1 {
+            v = v / 1024
+            i = i + 1
+        }
+        places := v >= 100 || i == 0 ? 0 : 1
+        return replace(numberText(v, "en-US", "", places, places), ",", "") + " " + BYTES[i]
+    }
+    shown := numberText(value >= 100 ? round(value) : round(value * 100) / 100, "en-US", "", 0, 3)
+    return unit == "" ? shown : (unit == "%" ? shown + "%" : shown + " " + unit)
+}
+
+// Coarser the further out it is.
+func runwayDays(days: number) string {
+    if days < 14 { return inDays(days) }
+    return days < 60 ? "in " + counted(round(days / 7), "week") : "in " + counted(round(days / 30), "month")
+}
+
+func runwayLine(r: Json) string {
+    unit := r.text("unit")
+    var ending = ""
+    if r.text("status") == "full" { ending = ", at the limit" }
+    else if r.text("kind") == "allowance" {
+        resets := substring(r.get("cycle").text("end"), 0, 10)
+        projected := r.get("cycle").get("projectedUsed")
+        ending = projected.present() ? ", " + runwayAmount(projected.asNum(), unit) + " projected by " + resets : ", resets " + resets
+    } else if r.get("forecast").get("daysLeft").present() { ending = ", full " + runwayDays(r.get("forecast").num("daysLeft")) }
+    return r.text("accountName") + " · " + r.text("resourceName") + " · " + r.text("label") + ": " + runwayAmount(r.num("used"), unit) + " of " + runwayAmount(r.num("limit"), unit) + (r.text("limitSource") == "plan" && r.text("plan") != "" ? " (" + r.text("plan") + " plan)" : "") + ending
+}
+
+func quotaCounts(due: Json[]) string {
+    var parts: string[] = []
+    for pair in [["exhausted", "at the limit"], ["critical", "over threshold"], ["trending", "trending to exhaustion"]] {
+        n := countOf(due, "severity", pair[0])
+        if n > 0 { parts.push(n + " " + pair[1]) }
+    }
+    return join(parts, " · ")
+}
+
+func quotaLines(due: Json[], marked: bool) string[] {
+    var out = [bold(counted(due.length, "quota"), marked) + " at or heading for a provider limit", quotaCounts(due), ""]
+    for q in slice(due, 0, LISTED) { out.push("• " + quotaLine(q)) }
+    if due.length > LISTED { out.push("…and " + counted(due.length - LISTED, "more quota") + " on the radar") }
+    return out
+}
+
+func runwayLines(short: Json[], days: number, marked: bool) string[] {
+    full := countOf(short, "status", "full")
+    allowances := only(short, (r: Json) => r.text("status") != "full" && r.text("kind") == "allowance").length
+    filling := short.length - full - allowances
+    var counts: string[] = []
+    if full > 0 { counts.push(full + " at the limit") }
+    if filling > 0 { counts.push(filling + " within " + days + " days") }
+    if allowances > 0 { counts.push(counted(allowances, "monthly allowance") + " running out") }
+    var out = [bold(counted(short.length, "resource limit"), marked) + " at or heading for capacity", join(counts, " · "), ""]
+    for r in slice(short, 0, LISTED) { out.push("• " + runwayLine(r)) }
+    if short.length > LISTED { out.push("…and " + (short.length - LISTED) + " more on the runway list") }
+    return out
+}
+
+func quotaWords(due: Json[], short: Json[], threshold: number, days: number) Wording {
+    lines := (marked: bool) => {
+        var out: string[] = []
+        if due.length > 0 { out = quotaLines(due, marked) }
+        if short.length > 0 {
+            if out.length > 0 { out.push("") }
+            for line in runwayLines(short, days, marked) { out.push(line) }
+        }
+        return out
+    }
+    spent := countOf(due, "severity", "exhausted")
+    full := countOf(short, "status", "full")
+    var title = "Quota radar: " + (spent > 0 ? counted(spent, "quota") + " at the limit, " + (due.length - spent) + " approaching" : counted(due.length, "quota") + " past " + percent(threshold) + " utilisation")
+    if due.length > 0 && short.length > 0 { title = title + "; " + counted(short.length, "resource limit") + " running out" }
+    if due.length == 0 { title = "Capacity runway: " + (full > 0 ? counted(full, "resource limit") + " reached, " + (short.length - full) + " running out" : counted(short.length, "resource limit") + " running out") }
+    return Wording { title, slack: lines(true), plain: lines(false), short: due.length > 0 ? quotaLine(due[0]) + ". " + quotaCounts(due) : runwayLine(short[0]) }
+}
+
+export func watchQuotas(services: ApiServices) void {
+    radar := Radar { name: "quotas", table: "org_quota_settings", seconds: DAY, defaults: Json { enabled: true, threshold: 0.8, runway_days: 14, allowance_threshold: 0.8 } }
+    lookWhereDue(services, radar, 4, (orgId: string, settings: Json, _now: number) => {
+        threshold := settings.num("threshold")
+        days := settings.num("runway_days")
+        share := settings.num("allowance_threshold")
+        due := only(quotaFeed(services, orgId, threshold).rows("rows"), (q: Json) => q.text("severity") != "ok")
+        short := only(runwayFeed(services, orgId, "", days, share).rows("rows"), (r: Json) => includes(["full", "critical"], r.text("status")))
+        if due.length == 0 && short.length == 0 { return true }
+        said := quotaWords(due, short, threshold, days)
+        var context: string[] = []
+        if due.length > 0 { context.push(percent(threshold) + " threshold · readings from your providers' quota APIs") }
+        if short.length > 0 { context.push("runway alerts within " + days + " days or past " + round(share * 100) + "% of a monthly allowance") }
+        return tell(services, orgId, "quotaAlerts", "warning", said, join(said.plain, "\n\n"), join(context, " · "), "quotas", "quota_alert")
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Weak settings, and access nobody should have
+// ---------------------------------------------------------------------------
+
+func severe(found: Json[]) Json[] { return only(found, (f: Json) => includes(["critical", "high"], f.text("severity"))) }
+
+func severityCounts(found: Json[]) string { return countOf(found, "severity", "critical") + " critical · " + countOf(found, "severity", "high") + " high" }
+
+func postureLine(f: Json, marked: bool) string { return name(f.text("displayName"), marked) + ": " + f.text("title") + " (" + f.text("severity") + ")" }
+
+func accessLine(f: Json, marked: bool) string {
+    who := f.get("principal")
+    return name(who.text("displayName"), marked) + " (" + name(who.text("accountName"), marked) + "): " + f.text("title") + " (" + f.text("severity") + ")"
+}
+
+func block(found: Json[], heading: string, listed: number, place: string, marked: bool, line: (f: Json, marked: bool) => string) string[] {
+    var out = [heading, severityCounts(found), ""]
+    for f in slice(found, 0, listed) { out.push("• " + line(f, marked)) }
+    if found.length > listed { out.push("…and " + counted(found.length - listed, "more finding") + " on the " + place) }
+    return out
+}
+
+func securityWords(weak: Json[], access: Json[]) Wording {
+    parts := (marked: bool) => {
+        var out: string[] = []
+        if weak.length > 0 { out = block(weak, bold(counted(weak.length, "security finding"), marked) + " on synced resources", LISTED, "posture screen", marked, postureLine) }
+        if access.length > 0 {
+            if weak.length > 0 { out.push("") }
+            for line in block(access, bold(counted(access.length, "access finding"), marked) + " on cloud principals", LISTED_ACCESS, "access review", marked, accessLine) { out.push(line) }
+        }
+        return out
+    }
+    one := (what: string, found: Json[]) => what + ": " + (countOf(found, "severity", "critical") > 0 ? counted(countOf(found, "severity", "critical"), "critical finding") + ", " + countOf(found, "severity", "high") + " high" : counted(found.length, "high-severity finding"))
+    both := "Security findings: " + counted(weak.length, "posture finding") + ", " + counted(access.length, "access finding")
+    return Wording {
+        title: weak.length > 0 && access.length > 0 ? both : (weak.length > 0 ? one("Posture checks", weak) : one("Access review", access)),
+        slack: parts(true), plain: parts(false),
+        short: weak.length > 0 ? postureLine(weak[0], false) + ". " + severityCounts(weak) : accessLine(access[0], false) + ". " + severityCounts(access)
+    }
+}
+
+func publishFindings(services: ApiServices, orgId: string, found: Json[]) {
+    var ids: string[] = []
+    for f in found { if !includes(ids, f.text("resourceId")) { ids.push(f.text("resourceId")) } }
+    places := resourceEnvironments(services, orgId, ids)
+    for f in found {
+        critical := f.text("severity") == "critical"
+        _queued := publishEvent(services, orgId, Event {
+            kind: "posture.finding.detected", severity: critical ? "critical" : "warning", title: f.text("title") + ": " + f.text("displayName"),
+            url: appUrl(services, "/org/" + orgId + "/posture"), accountId: f.text("accountId"), environment: places.getOr(f.text("resourceId"), ""),
+            data: Json {
+                resourceId: f.get("resourceId"), resourceName: f.get("displayName"), resourceTypeId: f.get("resourceTypeId"), pluginId: f.get("pluginId"), externalId: f.get("externalId"),
+                ruleId: f.get("ruleId"), title: f.get("title"), findingSeverity: critical ? "critical" : "high", category: f.get("category"), reason: f.get("reason")
+            },
+            key: "posture:" + f.text("resourceId") + ":" + f.text("ruleId")
+        })
+    }
+}
+
+export func watchPosture(services: ApiServices) void {
+    radar := Radar { name: "posture", table: "org_posture_settings", seconds: DAY, defaults: Json { enabled: true } }
+    lookWhereDue(services, radar, 4, (orgId: string, _settings: Json, now: number) => {
+        items := inventory(services, orgId)
+        weak := severe(postureFeed(services, orgId).rows("findings"))
+        access := severe(accessReview(services.db, orgId, items, deadlines(services, orgId, items, now, 0), dismissalsOf(services.db, orgId), now, 90).rows("findings"))
+        if weak.length == 0 && access.length == 0 { return true }
+        publishFindings(services, orgId, weak)
+        said := securityWords(weak, access)
+        return tell(services, orgId, "postureAlerts", "warning", said, paragraphs(said.plain), "critical & high findings · plugin-declared checks over synced resources", "posture", "posture_alert")
+    })
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_deadline_that_passed_leads_the_message() {
+        said := deadlineWords([
+            Json { displayName: "api", label: "Certificate", daysRemaining: -3, severity: "expired" },
+            Json { displayName: "db", label: "Lease", daysRemaining: 12, severity: "warning" }
+        ], 60)
+        assertEq(said.title, "Expiry radar: 1 deadline passed, 1 approaching")
+        assertEq(join(said.slack, "\n"), "*2 deadlines* within your 60-day lead time\n1 expired · 0 critical · 1 warning · 0 upcoming\n\n• api: Certificate 3d overdue\n• db: Lease in 12d")
+        assertEq(said.short, "api: Certificate 3d overdue. 1 expired · 0 critical · 1 warning · 0 upcoming")
+    }
+
+    [test]
+    func a_message_names_eight_and_counts_the_rest() {
+        var found: Json[] = []
+        for i := 0; i < 10; i++ { found.push(Json { displayName: "r`" + i, title: "Open", severity: "high", principal: Json { displayName: "p", accountName: "a" } }) }
+        said := securityWords(found, slice(found, 0, 1))
+        assertEq(said.title, "Security findings: 10 posture findings, 1 access finding")
+        assertEq(said.slack[3], "• `r′0`: Open (high)")
+        assertEq(said.slack[11], "…and 2 more findings on the posture screen")
+        assertEq(said.slack[16], "• `p` (`a`): Open (high)")
+    }
+
+    [test]
+    func amounts_read_as_the_quota_page_writes_them() {
+        assertEq(runwayAmount(1610612736, "bytes"), "1.5 GiB")
+        assertEq(runwayAmount(1234.6, "hours"), "1,235 hours")
+        assertEq(runwayDays(20), "in 3 weeks")
+        assertEq(percent(0.004), "<1%")
+        assertEq(shortMoney(1234.5, "USD"), "$1,235")
+    }
+}

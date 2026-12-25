@@ -1,0 +1,360 @@
+import { jsonValue } from "std/json"
+import { split, substring } from "std/str"
+import { findMatches } from "std/regex"
+import { now, isoFromMillis } from "std/time"
+import { round, abs, max, parseNumber } from "std/math"
+import { Dict, dict } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    billingBase,
+    dotcomGet,
+    ghecDelete,
+    ghecGet,
+    ghecPatch,
+    ghecPost,
+    listOrNothing,
+    ownerSegment,
+    statusOf
+} from "./api"
+import { normalizeId } from "./products"
+
+export func round2(n: number) number {
+    return round(n * 100) / 100
+}
+
+export func monthsBetween(fromDate: string, toDate: string) Json[] {
+    fParts := split(fromDate, "-")
+    tParts := split(toDate, "-")
+    if fParts.length < 2 || tParts.length < 2 { return [] }
+    var y = parseNumber(fParts[0])
+    var m = parseNumber(fParts[1])
+    ty := parseNumber(tParts[0])
+    tm := parseNumber(tParts[1])
+    var out: Json[] = []
+    for y < ty || (y == ty && m <= tm) {
+        out.push(Json { year: y, month: m })
+        m = m + 1
+        if m > 12 {
+            m = 1
+            y = y + 1
+        }
+    }
+    return out
+}
+
+export func currentYearMonth() Json {
+    iso := isoFromMillis(now())
+    return Json {
+        year: parseNumber(substring(iso, 0, 4)),
+        month: parseNumber(substring(iso, 5, 7))
+    }
+}
+
+export func isoDay(raw: string) string {
+    if raw == "" { return "" }
+    matches := findMatches("^(\\d{4}-\\d{2}-\\d{2})", "", raw).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        return matches[0].list()[1].asText()
+    }
+    return ""
+}
+
+export func fetchUsageItems(ctx: Json, httpService: HttpHostServices, ym: Json, costCenterId: string) Json {
+    owner := ctx.get("owner")
+    slug := ownerSegment(owner)
+    var query = Json { year: ym.num("year"), month: ym.num("month") }
+    var res = Json {}
+    if owner.text("kind") == "org" {
+        res = dotcomGet(ctx, httpService, "/organizations/" + slug + "/settings/billing/usage", query)
+    } else {
+        if costCenterId != "" {
+            query = query.set("cost_center_id", jsonValue(costCenterId))
+        }
+        res = ghecGet(ctx, httpService, "/enterprises/" + slug + "/settings/billing/usage", query)
+    }
+    if !res.flag("ok") { return res }
+    path := billingBase(owner) + "/usage"
+    return listOrNothing(res.get("body"), "usageItems", path)
+}
+
+export func fetchUsageSummary(ctx: Json, httpService: HttpHostServices, ym: Json, filter: Json) Json {
+    owner := ctx.get("owner")
+    slug := ownerSegment(owner)
+    var query = Json { year: ym.num("year"), month: ym.num("month") }
+    if filter.kind() == "object" {
+        if filter.text("product") != "" { query = query.set("product", jsonValue(filter.text("product"))) }
+        if filter.text("sku") != "" { query = query.set("sku", jsonValue(filter.text("sku"))) }
+        if filter.text("repository") != "" { query = query.set("repository", jsonValue(filter.text("repository"))) }
+    }
+    var res = Json {}
+    if owner.text("kind") == "org" {
+        res = dotcomGet(ctx, httpService, "/organizations/" + slug + "/settings/billing/usage/summary", query)
+    } else {
+        if filter.kind() == "object" && filter.text("costCenterId") != "" {
+            query = query.set("cost_center_id", jsonValue(filter.text("costCenterId")))
+        }
+        res = ghecGet(ctx, httpService, "/enterprises/" + slug + "/settings/billing/usage/summary", query)
+    }
+    if !res.flag("ok") { return res }
+    return Json { ok: true, items: res.get("body").rows("usageItems") }
+}
+
+export func fetchModelUsage(ctx: Json, httpService: HttpHostServices, kind: string, ym: Json) Json {
+    owner := ctx.get("owner")
+    slug := ownerSegment(owner)
+    query := Json { year: ym.num("year"), month: ym.num("month") }
+    suffix := kind == "premium_request" ? "/settings/billing/premium_request/usage" : "/settings/billing/ai_credit/usage"
+    var res = Json {}
+    if owner.text("kind") == "org" {
+        res = dotcomGet(ctx, httpService, "/organizations/" + slug + suffix, query)
+    } else {
+        res = ghecGet(ctx, httpService, "/enterprises/" + slug + suffix, query)
+    }
+    if !res.flag("ok") { return res }
+    return Json { ok: true, items: res.get("body").rows("usageItems") }
+}
+
+func listCostCenters(ctx: Json, httpService: HttpHostServices, state: string) Json {
+    owner := ctx.get("owner")
+    if owner.text("kind") != "enterprise" {
+        return Json { ok: true, items: [] }
+    }
+    enterprise := pathEncode(owner.text("slug"))
+    path := "/enterprises/" + enterprise + "/settings/billing/cost-centers"
+    res := ghecGet(ctx, httpService, path, Json { state })
+    if !res.flag("ok") { return res }
+    checked := listOrNothing(res.get("body"), "costCenters", path)
+    if !checked.flag("ok") { return checked }
+    other := state == "active" ? "deleted" : "active"
+    var filtered: Json[] = []
+    for c in checked.rows("items") {
+        if c.text("id") != "" && c.text("state") != other {
+            filtered.push(c)
+        }
+    }
+    return Json { ok: true, items: filtered }
+}
+
+export func fetchCostCenters(ctx: Json, httpService: HttpHostServices) Json {
+    return listCostCenters(ctx, httpService, "active")
+}
+
+func isRefused(res: Json) bool {
+    st := statusOf(res)
+    return st == 400 || st == 404 || st == 422
+}
+
+export func fetchDeletedCostCenters(ctx: Json, httpService: HttpHostServices) Json {
+    res := listCostCenters(ctx, httpService, "deleted")
+    if !res.flag("ok") {
+        if isRefused(res) { return Json { ok: true, items: [] } }
+        return res
+    }
+    return res
+}
+
+export func billedCostCenters(res: Json) Json {
+    if !res.flag("ok") {
+        if statusOf(res) == 404 { return Json { ok: true, items: [] } }
+        return res
+    }
+    return res
+}
+
+export func costCenterEnterprise(ctx: Json) Json {
+    owner := ctx.get("owner")
+    if owner.text("kind") != "enterprise" {
+        return Json {
+            ok: false,
+            error: "Cost centres only exist on GitHub enterprises. Connect the enterprise that owns this organization to manage them."
+        }
+    }
+    return Json { ok: true, enterprise: pathEncode(owner.text("slug")) }
+}
+
+export func createCostCenter(ctx: Json, httpService: HttpHostServices, body: Json) Json {
+    ent := costCenterEnterprise(ctx)
+    if !ent.flag("ok") { return ent }
+    return ghecPost(ctx, httpService, "/enterprises/" + ent.text("enterprise") + "/settings/billing/cost-centers", body)
+}
+
+export func getCostCenter(ctx: Json, httpService: HttpHostServices, id: string) Json {
+    ent := costCenterEnterprise(ctx)
+    if !ent.flag("ok") { return ent }
+    return ghecGet(ctx, httpService, "/enterprises/" + ent.text("enterprise") + "/settings/billing/cost-centers/" + pathEncode(id), jsonValue(null))
+}
+
+export func updateCostCenter(ctx: Json, httpService: HttpHostServices, id: string, body: Json) Json {
+    ent := costCenterEnterprise(ctx)
+    if !ent.flag("ok") { return ent }
+    return ghecPatch(ctx, httpService, "/enterprises/" + ent.text("enterprise") + "/settings/billing/cost-centers/" + pathEncode(id), body)
+}
+
+export func deleteCostCenter(ctx: Json, httpService: HttpHostServices, id: string) Json {
+    ent := costCenterEnterprise(ctx)
+    if !ent.flag("ok") { return ent }
+    return ghecDelete(ctx, httpService, "/enterprises/" + ent.text("enterprise") + "/settings/billing/cost-centers/" + pathEncode(id), jsonValue(null))
+}
+
+export func addCostCenterMembers(ctx: Json, httpService: HttpHostServices, id: string, body: Json) Json {
+    ent := costCenterEnterprise(ctx)
+    if !ent.flag("ok") { return ent }
+    return ghecPost(ctx, httpService, "/enterprises/" + ent.text("enterprise") + "/settings/billing/cost-centers/" + pathEncode(id) + "/resource", body)
+}
+
+export func removeCostCenterMembers(ctx: Json, httpService: HttpHostServices, id: string, body: Json) Json {
+    ent := costCenterEnterprise(ctx)
+    if !ent.flag("ok") { return ent }
+    return ghecDelete(ctx, httpService, "/enterprises/" + ent.text("enterprise") + "/settings/billing/cost-centers/" + pathEncode(id) + "/resource", body)
+}
+
+func tagItemsWithCenter(items: Json[], center: Json) Json[] {
+    var out: Json[] = []
+    cName := center.text("name")
+    cId := center.text("id")
+    for item in items {
+        var row = item.set("costCenterId", jsonValue(cId))
+        if cName != "" {
+            row = row.set("costCenter", jsonValue(cName))
+        }
+        out.push(row)
+    }
+    return out
+}
+
+func amountsBySku(items: Json[]) Dict<Json> {
+    out := dict<Json>()
+    for item in items {
+        key := jsonValue([normalizeId(item.text("product")), normalizeId(item.text("sku"))]).encode()
+        cur := out.getOr(key, Json { gross: 0, net: 0 })
+        net := item.get("netAmount").kind() == "number" ? item.num("netAmount") : 0
+        discount := item.get("discountAmount").kind() == "number" ? item.num("discountAmount") : 0
+        gross := item.get("grossAmount").kind() == "number" ? item.num("grossAmount") : net + discount
+        out.put(key, Json {
+            gross: cur.num("gross") + gross,
+            net: cur.num("net") + net
+        })
+    }
+    return out
+}
+
+func roundingRoom(adding: number) number {
+    return max(0.01, adding * 0.001)
+}
+
+func deletedCentreItems(ctx: Json, httpService: HttpHostServices, ym: Json, readItems: Json[], deleted: Json[]) Json {
+    if deleted.length == 0 {
+        return Json { ok: true, items: [] }
+    }
+    sumRes := fetchUsageSummary(ctx, httpService, ym, Json {})
+    if !sumRes.flag("ok") {
+        if isRefused(sumRes) { return Json { ok: true, items: [] } }
+        return sumRes
+    }
+    bill := amountsBySku(sumRes.rows("items"))
+    have := amountsBySku(readItems)
+    var isShort = false
+    for skuKey in bill.keys() {
+        whole := bill.getOr(skuKey, Json { gross: 0, net: 0 })
+        held := have.getOr(skuKey, Json { gross: 0, net: 0 })
+        if whole.num("gross") - held.num("gross") > 0.01 || whole.num("net") - held.num("net") > 0.01 {
+            isShort = true
+            break
+        }
+    }
+    if !isShort {
+        return Json { ok: true, items: [] }
+    }
+
+    var extra: Json[] = []
+    for c in deleted {
+        cRes := fetchUsageItems(ctx, httpService, ym, c.text("id"))
+        if !cRes.flag("ok") {
+            if isRefused(cRes) { continue }
+            return cRes
+        }
+        for taggedItem in tagItemsWithCenter(cRes.rows("items"), c) {
+            extra.push(taggedItem)
+        }
+    }
+
+    extraAmounts := amountsBySku(extra)
+    var proven = false
+    for skuKey in extraAmounts.keys() {
+        adding := extraAmounts.getOr(skuKey, Json { gross: 0, net: 0 })
+        whole := bill.getOr(skuKey, Json { gross: 0, net: 0 })
+        held := have.getOr(skuKey, Json { gross: 0, net: 0 })
+        for part in ["gross", "net"] {
+            addVal := adding.num(part)
+            room := roundingRoom(addVal)
+            if abs(held.num(part) + addVal - whole.num(part)) > room {
+                return Json { ok: true, items: [] }
+            }
+            if addVal > room {
+                proven = true
+            }
+        }
+    }
+    return Json { ok: true, items: proven ? extra : [] }
+}
+
+export func fetchMonthItems(ctx: Json, httpService: HttpHostServices, ym: Json, costCentersOpt: Json, deletedOpt: Json) Json {
+    baseRes := fetchUsageItems(ctx, httpService, ym, "")
+    if !baseRes.flag("ok") { return baseRes }
+    if ctx.get("owner").text("kind") != "enterprise" {
+        return baseRes
+    }
+    var centers: Json[] = []
+    if costCentersOpt.kind() == "array" {
+        centers = costCentersOpt.list()
+    } else {
+        cRes := billedCostCenters(fetchCostCenters(ctx, httpService))
+        if !cRes.flag("ok") { return cRes }
+        centers = cRes.rows("items")
+    }
+
+    var out: Json[] = []
+    for item in baseRes.rows("items") {
+        out.push(item)
+    }
+    for c in centers {
+        cItems := fetchUsageItems(ctx, httpService, ym, c.text("id"))
+        if !cItems.flag("ok") { return cItems }
+        for taggedItem in tagItemsWithCenter(cItems.rows("items"), c) {
+            out.push(taggedItem)
+        }
+    }
+
+    var deleted: Json[] = []
+    if deletedOpt.kind() == "array" {
+        deleted = deletedOpt.list()
+    } else {
+        dRes := fetchDeletedCostCenters(ctx, httpService)
+        if !dRes.flag("ok") { return dRes }
+        deleted = dRes.rows("items")
+    }
+
+    delItemsRes := deletedCentreItems(ctx, httpService, ym, out, deleted)
+    if !delItemsRes.flag("ok") { return delItemsRes }
+    for item in delItemsRes.rows("items") {
+        out.push(item)
+    }
+    return Json { ok: true, items: out }
+}
+
+export func sumItems(items: Json[]) Json {
+    var gross = 0
+    var discount = 0
+    var net = 0
+    for item in items {
+        if item.get("grossAmount").kind() == "number" { gross = gross + item.num("grossAmount") }
+        if item.get("discountAmount").kind() == "number" { discount = discount + item.num("discountAmount") }
+        if item.get("netAmount").kind() == "number" { net = net + item.num("netAmount") }
+    }
+    return Json {
+        gross: round2(gross),
+        discount: round2(discount),
+        net: round2(net)
+    }
+}

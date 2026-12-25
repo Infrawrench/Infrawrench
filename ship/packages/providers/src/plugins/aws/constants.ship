@@ -1,0 +1,305 @@
+import { jsonValue, readJson } from "std/json"
+import { split, join, replace, toUpper, substring, len, trim } from "std/str"
+import { round, finite } from "std/math"
+import { testPattern, findMatches } from "std/regex"
+import { sorted, compareText, includes, unique } from "std/collections"
+import { fetchInstanceCatalog } from "@infrawrench/ship-plugin-base/instance_rates"
+import { InstancePricingHostServices } from "@infrawrench/ship-plugin-base/types"
+
+const EC2_SSH_WORLD_OPEN = "Port 22 open to the world (0.0.0.0/0)."
+
+export func ec2SshWorldOpen() string {
+    return EC2_SSH_WORLD_OPEN
+}
+
+export const LAMBDA_RUNTIME_IDS = [
+    "nodejs24.x",
+    "nodejs22.x",
+    "python3.14",
+    "python3.13",
+    "python3.12",
+    "python3.11",
+    "python3.10",
+    "ruby4.0",
+    "ruby3.4",
+    "ruby3.3",
+    "java25",
+    "java21",
+    "java17",
+    "java11",
+    "java8.al2",
+    "dotnet10",
+    "dotnet8",
+    "provided.al2023"
+]
+
+export const TRANSFER_SECURITY_POLICY_NAMES = [
+    "TransferSecurityPolicy-2025-03",
+    "TransferSecurityPolicy-AS2Restricted-2025-07",
+    "TransferSecurityPolicy-FIPS-2025-03",
+    "TransferSecurityPolicy-SshAuditCompliant-2025-02",
+    "TransferSecurityPolicy-2024-01",
+    "TransferSecurityPolicy-FIPS-2024-01",
+    "TransferSecurityPolicy-FIPS-2024-05",
+    "TransferSecurityPolicy-2023-05",
+    "TransferSecurityPolicy-FIPS-2023-05",
+    "TransferSecurityPolicy-2022-03",
+    "TransferSecurityPolicy-2020-06",
+    "TransferSecurityPolicy-Restricted-2020-06",
+    "TransferSecurityPolicy-FIPS-2020-06",
+    "TransferSecurityPolicy-2018-11",
+    "TransferSecurityPolicy-Restricted-2018-11"
+]
+
+export func awsRegions() Json[] {
+    return [
+        Json { id: "us-east-1", label: "us-east-1", location: "N. Virginia, USA", flag: "🇺🇸" },
+        Json { id: "us-east-2", label: "us-east-2", location: "Ohio, USA", flag: "🇺🇸" },
+        Json { id: "us-west-1", label: "us-west-1", location: "N. California, USA", flag: "🇺🇸" },
+        Json { id: "us-west-2", label: "us-west-2", location: "Oregon, USA", flag: "🇺🇸" },
+        Json { id: "ca-central-1", label: "ca-central-1", location: "Montreal, Canada", flag: "🇨🇦" },
+        Json { id: "ca-west-1", label: "ca-west-1", location: "Calgary, Canada", flag: "🇨🇦" },
+        Json { id: "mx-central-1", label: "mx-central-1", location: "Querétaro, Mexico", flag: "🇲🇽" },
+        Json { id: "eu-west-1", label: "eu-west-1", location: "Ireland", flag: "🇮🇪" },
+        Json { id: "eu-west-2", label: "eu-west-2", location: "London, UK", flag: "🇬🇧" },
+        Json { id: "eu-west-3", label: "eu-west-3", location: "Paris, France", flag: "🇫🇷" },
+        Json { id: "eu-central-1", label: "eu-central-1", location: "Frankfurt, Germany", flag: "🇩🇪" },
+        Json { id: "eu-central-2", label: "eu-central-2", location: "Zurich, Switzerland", flag: "🇨🇭" },
+        Json { id: "eu-north-1", label: "eu-north-1", location: "Stockholm, Sweden", flag: "🇸🇪" },
+        Json { id: "eu-south-1", label: "eu-south-1", location: "Milan, Italy", flag: "🇮🇹" },
+        Json { id: "eu-south-2", label: "eu-south-2", location: "Spain", flag: "🇪🇸" },
+        Json { id: "ap-southeast-1", label: "ap-southeast-1", location: "Singapore", flag: "🇸🇬" },
+        Json { id: "ap-southeast-2", label: "ap-southeast-2", location: "Sydney, Australia", flag: "🇦🇺" },
+        Json { id: "ap-southeast-3", label: "ap-southeast-3", location: "Jakarta, Indonesia", flag: "🇮🇩" },
+        Json { id: "ap-southeast-4", label: "ap-southeast-4", location: "Melbourne, Australia", flag: "🇦🇺" },
+        Json { id: "ap-southeast-5", label: "ap-southeast-5", location: "Malaysia", flag: "🇲🇾" },
+        Json { id: "ap-southeast-6", label: "ap-southeast-6", location: "New Zealand", flag: "🇳🇿" },
+        Json { id: "ap-southeast-7", label: "ap-southeast-7", location: "Thailand", flag: "🇹🇭" },
+        Json { id: "ap-northeast-1", label: "ap-northeast-1", location: "Tokyo, Japan", flag: "🇯🇵" },
+        Json { id: "ap-northeast-2", label: "ap-northeast-2", location: "Seoul, South Korea", flag: "🇰🇷" },
+        Json { id: "ap-northeast-3", label: "ap-northeast-3", location: "Osaka, Japan", flag: "🇯🇵" },
+        Json { id: "ap-south-1", label: "ap-south-1", location: "Mumbai, India", flag: "🇮🇳" },
+        Json { id: "ap-south-2", label: "ap-south-2", location: "Hyderabad, India", flag: "🇮🇳" },
+        Json { id: "ap-east-1", label: "ap-east-1", location: "Hong Kong", flag: "🇭🇰" },
+        Json { id: "ap-east-2", label: "ap-east-2", location: "Taipei, Taiwan", flag: "🇹🇼" },
+        Json { id: "sa-east-1", label: "sa-east-1", location: "São Paulo, Brazil", flag: "🇧🇷" },
+        Json { id: "me-south-1", label: "me-south-1", location: "Bahrain", flag: "🇧🇭" },
+        Json { id: "me-central-1", label: "me-central-1", location: "UAE", flag: "🇦🇪" },
+        Json { id: "af-south-1", label: "af-south-1", location: "Cape Town, South Africa", flag: "🇿🇦" },
+        Json { id: "il-central-1", label: "il-central-1", location: "Tel Aviv, Israel", flag: "🇮🇱" }
+    ]
+}
+
+export func ec2Sizes() Json[] {
+    return [
+        Json { id: "t4g.nano", label: "t4g.nano", vcpus: 2, memoryMb: 512, category: "T4g · Burstable (arm64)" },
+        Json { id: "t4g.micro", label: "t4g.micro", vcpus: 2, memoryMb: 1024, category: "T4g · Burstable (arm64)" },
+        Json { id: "t4g.small", label: "t4g.small", vcpus: 2, memoryMb: 2048, category: "T4g · Burstable (arm64)" },
+        Json { id: "t4g.medium", label: "t4g.medium", vcpus: 2, memoryMb: 4096, category: "T4g · Burstable (arm64)" },
+        Json { id: "t4g.large", label: "t4g.large", vcpus: 2, memoryMb: 8192, category: "T4g · Burstable (arm64)" },
+        Json { id: "t4g.xlarge", label: "t4g.xlarge", vcpus: 4, memoryMb: 16384, category: "T4g · Burstable (arm64)" },
+        Json { id: "t4g.2xlarge", label: "t4g.2xlarge", vcpus: 8, memoryMb: 32768, category: "T4g · Burstable (arm64)" },
+        Json { id: "t3.nano", label: "t3.nano", vcpus: 2, memoryMb: 512, category: "T3 · Burstable (Intel)" },
+        Json { id: "t3.micro", label: "t3.micro", vcpus: 2, memoryMb: 1024, category: "T3 · Burstable (Intel)" },
+        Json { id: "t3.small", label: "t3.small", vcpus: 2, memoryMb: 2048, category: "T3 · Burstable (Intel)" },
+        Json { id: "t3.medium", label: "t3.medium", vcpus: 2, memoryMb: 4096, category: "T3 · Burstable (Intel)" },
+        Json { id: "t3.large", label: "t3.large", vcpus: 2, memoryMb: 8192, category: "T3 · Burstable (Intel)" },
+        Json { id: "t3.xlarge", label: "t3.xlarge", vcpus: 4, memoryMb: 16384, category: "T3 · Burstable (Intel)" },
+        Json { id: "t3.2xlarge", label: "t3.2xlarge", vcpus: 8, memoryMb: 32768, category: "T3 · Burstable (Intel)" },
+        Json { id: "m8g.large", label: "m8g.large", vcpus: 2, memoryMb: 8192, category: "M8g · General purpose (Graviton4)" },
+        Json { id: "m8g.xlarge", label: "m8g.xlarge", vcpus: 4, memoryMb: 16384, category: "M8g · General purpose (Graviton4)" },
+        Json { id: "m8g.2xlarge", label: "m8g.2xlarge", vcpus: 8, memoryMb: 32768, category: "M8g · General purpose (Graviton4)" },
+        Json { id: "m8g.4xlarge", label: "m8g.4xlarge", vcpus: 16, memoryMb: 65536, category: "M8g · General purpose (Graviton4)" },
+        Json { id: "m8g.8xlarge", label: "m8g.8xlarge", vcpus: 32, memoryMb: 131072, category: "M8g · General purpose (Graviton4)" },
+        Json { id: "m8i.large", label: "m8i.large", vcpus: 2, memoryMb: 8192, category: "M8i · General purpose (Intel)" },
+        Json { id: "m8i.xlarge", label: "m8i.xlarge", vcpus: 4, memoryMb: 16384, category: "M8i · General purpose (Intel)" },
+        Json { id: "m8i.2xlarge", label: "m8i.2xlarge", vcpus: 8, memoryMb: 32768, category: "M8i · General purpose (Intel)" },
+        Json { id: "m8i.4xlarge", label: "m8i.4xlarge", vcpus: 16, memoryMb: 65536, category: "M8i · General purpose (Intel)" },
+        Json { id: "m8a.large", label: "m8a.large", vcpus: 2, memoryMb: 8192, category: "M8a · General purpose (AMD)" },
+        Json { id: "m8a.xlarge", label: "m8a.xlarge", vcpus: 4, memoryMb: 16384, category: "M8a · General purpose (AMD)" },
+        Json { id: "m8a.2xlarge", label: "m8a.2xlarge", vcpus: 8, memoryMb: 32768, category: "M8a · General purpose (AMD)" },
+        Json { id: "m8a.4xlarge", label: "m8a.4xlarge", vcpus: 16, memoryMb: 65536, category: "M8a · General purpose (AMD)" },
+        Json { id: "m7g.large", label: "m7g.large", vcpus: 2, memoryMb: 8192, category: "M7g · General purpose (Graviton3)" },
+        Json { id: "m7g.xlarge", label: "m7g.xlarge", vcpus: 4, memoryMb: 16384, category: "M7g · General purpose (Graviton3)" },
+        Json { id: "m7g.2xlarge", label: "m7g.2xlarge", vcpus: 8, memoryMb: 32768, category: "M7g · General purpose (Graviton3)" },
+        Json { id: "m7i.large", label: "m7i.large", vcpus: 2, memoryMb: 8192, category: "M7i · General purpose (Intel)" },
+        Json { id: "m7i.xlarge", label: "m7i.xlarge", vcpus: 4, memoryMb: 16384, category: "M7i · General purpose (Intel)" },
+        Json { id: "m7i.2xlarge", label: "m7i.2xlarge", vcpus: 8, memoryMb: 32768, category: "M7i · General purpose (Intel)" },
+        Json { id: "c8g.large", label: "c8g.large", vcpus: 2, memoryMb: 4096, category: "C8g · Compute-optimized (Graviton4)" },
+        Json { id: "c8g.xlarge", label: "c8g.xlarge", vcpus: 4, memoryMb: 8192, category: "C8g · Compute-optimized (Graviton4)" },
+        Json { id: "c8g.2xlarge", label: "c8g.2xlarge", vcpus: 8, memoryMb: 16384, category: "C8g · Compute-optimized (Graviton4)" },
+        Json { id: "c8g.4xlarge", label: "c8g.4xlarge", vcpus: 16, memoryMb: 32768, category: "C8g · Compute-optimized (Graviton4)" },
+        Json { id: "c8i.large", label: "c8i.large", vcpus: 2, memoryMb: 4096, category: "C8i · Compute-optimized (Intel)" },
+        Json { id: "c8i.xlarge", label: "c8i.xlarge", vcpus: 4, memoryMb: 8192, category: "C8i · Compute-optimized (Intel)" },
+        Json { id: "c8i.2xlarge", label: "c8i.2xlarge", vcpus: 8, memoryMb: 16384, category: "C8i · Compute-optimized (Intel)" },
+        Json { id: "c8i.4xlarge", label: "c8i.4xlarge", vcpus: 16, memoryMb: 32768, category: "C8i · Compute-optimized (Intel)" },
+        Json { id: "c8a.large", label: "c8a.large", vcpus: 2, memoryMb: 4096, category: "C8a · Compute-optimized (AMD)" },
+        Json { id: "c8a.xlarge", label: "c8a.xlarge", vcpus: 4, memoryMb: 8192, category: "C8a · Compute-optimized (AMD)" },
+        Json { id: "c8a.2xlarge", label: "c8a.2xlarge", vcpus: 8, memoryMb: 16384, category: "C8a · Compute-optimized (AMD)" },
+        Json { id: "c7g.large", label: "c7g.large", vcpus: 2, memoryMb: 4096, category: "C7g · Compute-optimized (Graviton3)" },
+        Json { id: "c7g.xlarge", label: "c7g.xlarge", vcpus: 4, memoryMb: 8192, category: "C7g · Compute-optimized (Graviton3)" },
+        Json { id: "c7g.2xlarge", label: "c7g.2xlarge", vcpus: 8, memoryMb: 16384, category: "C7g · Compute-optimized (Graviton3)" },
+        Json { id: "c7i.large", label: "c7i.large", vcpus: 2, memoryMb: 4096, category: "C7i · Compute-optimized (Intel)" },
+        Json { id: "c7i.xlarge", label: "c7i.xlarge", vcpus: 4, memoryMb: 8192, category: "C7i · Compute-optimized (Intel)" },
+        Json { id: "c7i.2xlarge", label: "c7i.2xlarge", vcpus: 8, memoryMb: 16384, category: "C7i · Compute-optimized (Intel)" },
+        Json { id: "r8g.large", label: "r8g.large", vcpus: 2, memoryMb: 16384, category: "R8g · Memory-optimized (Graviton4)" },
+        Json { id: "r8g.xlarge", label: "r8g.xlarge", vcpus: 4, memoryMb: 32768, category: "R8g · Memory-optimized (Graviton4)" },
+        Json { id: "r8g.2xlarge", label: "r8g.2xlarge", vcpus: 8, memoryMb: 65536, category: "R8g · Memory-optimized (Graviton4)" },
+        Json { id: "r8g.4xlarge", label: "r8g.4xlarge", vcpus: 16, memoryMb: 131072, category: "R8g · Memory-optimized (Graviton4)" },
+        Json { id: "r8i.large", label: "r8i.large", vcpus: 2, memoryMb: 16384, category: "R8i · Memory-optimized (Intel)" },
+        Json { id: "r8i.xlarge", label: "r8i.xlarge", vcpus: 4, memoryMb: 32768, category: "R8i · Memory-optimized (Intel)" },
+        Json { id: "r8i.2xlarge", label: "r8i.2xlarge", vcpus: 8, memoryMb: 65536, category: "R8i · Memory-optimized (Intel)" },
+        Json { id: "r8i.4xlarge", label: "r8i.4xlarge", vcpus: 16, memoryMb: 131072, category: "R8i · Memory-optimized (Intel)" },
+        Json { id: "r8a.large", label: "r8a.large", vcpus: 2, memoryMb: 16384, category: "R8a · Memory-optimized (AMD)" },
+        Json { id: "r8a.xlarge", label: "r8a.xlarge", vcpus: 4, memoryMb: 32768, category: "R8a · Memory-optimized (AMD)" },
+        Json { id: "r8a.2xlarge", label: "r8a.2xlarge", vcpus: 8, memoryMb: 65536, category: "R8a · Memory-optimized (AMD)" },
+        Json { id: "r7g.large", label: "r7g.large", vcpus: 2, memoryMb: 16384, category: "R7g · Memory-optimized (Graviton3)" },
+        Json { id: "r7g.xlarge", label: "r7g.xlarge", vcpus: 4, memoryMb: 32768, category: "R7g · Memory-optimized (Graviton3)" },
+        Json { id: "r7g.2xlarge", label: "r7g.2xlarge", vcpus: 8, memoryMb: 65536, category: "R7g · Memory-optimized (Graviton3)" }
+    ]
+}
+
+export func ec2SshUsernameFromImageName(name: string) string {
+    if name == "" { return "" }
+    if testPattern("^(amzn2|al2023|amazon-eks-node)", "i", name) { return "ec2-user" }
+    if testPattern("\\bubuntu\\b", "i", name) { return "ubuntu" }
+    if testPattern("^debian[-_/]", "i", name) { return "admin" }
+    if testPattern("^RHEL[-_]", "i", name) { return "ec2-user" }
+    if testPattern("^suse-sles", "i", name) { return "ec2-user" }
+    if testPattern("^Rocky[-_]", "i", name) { return "rocky" }
+    if testPattern("^AlmaLinux\\b", "i", name) { return "ec2-user" }
+    if testPattern("^Fedora-Cloud", "i", name) { return "fedora" }
+    if testPattern("^CentOS\\s+Stream", "i", name) { return "centos" }
+    return ""
+}
+
+export func ec2SshUsername(imageId: string) string {
+    return ""
+}
+
+export func sizePickerPricing(typeId: string) Json {
+    if typeId == "rds-instance" {
+        return Json {
+            platform: "rds",
+            selection: Json { database_engine: "PostgreSQL", deployment_option: "Single-AZ" }
+        }
+    }
+    if typeId == "elasticache-cluster" {
+        return Json { platform: "elasticache", selection: Json { cache_engine: "Redis" } }
+    }
+    if typeId == "opensearch-domain" {
+        return Json { platform: "opensearch", selection: Json {} }
+    }
+    if typeId == "redshift-cluster" {
+        return Json { platform: "redshift", selection: Json {} }
+    }
+    return jsonValue(null)
+}
+
+func categoryRank(cat: string) number {
+    if cat == "General purpose" { return 0 }
+    if cat == "Standard" { return 1 }
+    if cat == "Compute optimized" { return 2 }
+    if cat == "Memory optimized" { return 3 }
+    return 4
+}
+
+func familyOfEntry(entry: Json) string {
+    fam := entry.text("family")
+    if fam != "" { return fam }
+    parts := split(entry.text("instanceType"), ".")
+    return parts.length > 0 ? parts[0] : ""
+}
+
+func parseFamilyParts(fam: string) Json {
+    matches := findMatches("^([a-z]+)(\\d+)(.*)$", "", fam).list()
+    if matches.length > 0 && matches[0].list().length >= 4 {
+        p := matches[0].list()
+        genParsed := readJson(p[2].asText())
+        gen := genParsed.kind() == "number" ? genParsed.asNum() : 0
+        return Json { series: p[1].asText(), gen, rest: p[3].asText() }
+    }
+    return Json { series: fam, gen: 0, rest: "" }
+}
+
+func compareCatalogEntries(a: Json, b: Json) number {
+    ra := categoryRank(a.text("category"))
+    rb := categoryRank(b.text("category"))
+    if ra != rb { return ra - rb }
+    cCmp := compareText(a.text("category"), b.text("category"))
+    if cCmp != 0 { return cCmp }
+    fa := familyOfEntry(a)
+    fb := familyOfEntry(b)
+    ba := testPattern("^t\\d", "", fa) ? 0 : 1
+    bb := testPattern("^t\\d", "", fb) ? 0 : 1
+    if ba != bb { return ba - bb }
+    pa := parseFamilyParts(fa)
+    pb := parseFamilyParts(fb)
+    sCmp := compareText(pa.text("series"), pb.text("series"))
+    if sCmp != 0 { return sCmp }
+    if pa.num("gen") != pb.num("gen") { return pb.num("gen") - pa.num("gen") }
+    rCmp := compareText(pa.text("rest"), pb.text("rest"))
+    if rCmp != 0 { return rCmp }
+    if a.num("vcpus") != b.num("vcpus") { return a.num("vcpus") - b.num("vcpus") }
+    if a.num("memoryMb") != b.num("memoryMb") { return a.num("memoryMb") - b.num("memoryMb") }
+    return compareText(a.text("instanceType"), b.text("instanceType"))
+}
+
+export func withCurrentInstanceSizes(instancePricing: InstancePricingHostServices, typeId: string, config: Json) Json {
+    var fieldKey = ""
+    var platform = ""
+    var excludeRe = ""
+    if typeId == "ec2-instance" || typeId == "eks-cluster" {
+        fieldKey = "instanceType"
+        platform = "ec2"
+    } else if typeId == "rds-instance" {
+        fieldKey = "instanceClass"
+        platform = "rds"
+    } else if typeId == "elasticache-cluster" {
+        fieldKey = "cacheNodeType"
+        platform = "elasticache"
+    } else if typeId == "opensearch-domain" {
+        fieldKey = "instanceType"
+        platform = "opensearch"
+        excludeRe = "^ultrawarm"
+    } else if typeId == "redshift-cluster" {
+        fieldKey = "nodeType"
+        platform = "redshift"
+        excludeRe = "^dc2\\."
+    } else {
+        return config
+    }
+    catJson := fetchInstanceCatalog(instancePricing, platform)
+    if !catJson.present() || catJson.kind() != "array" { return config }
+    var filtered: Json[] = []
+    for entry in catJson.list() {
+        it := entry.text("instanceType")
+        if excludeRe != "" && testPattern(excludeRe, "", it) { continue }
+        filtered.push(entry)
+    }
+    ordered := sorted(filtered, (a: Json, b: Json) => compareCatalogEntries(a, b))
+    var sizes: Json[] = []
+    for entry in ordered {
+        fam := familyOfEntry(entry)
+        capFam := len(fam) > 0 ? toUpper(substring(fam, 0, 1)) + substring(fam, 1, len(fam)) : ""
+        cat := entry.text("category")
+        arch := entry.text("architecture")
+        catLabel := capFam + (cat != "" ? " · " + cat : "") + (arch != "" ? " (" + arch + ")" : "")
+        sizes.push(Json {
+            id: entry.text("instanceType"),
+            label: entry.text("instanceType"),
+            vcpus: entry.num("vcpus"),
+            memoryMb: entry.num("memoryMb"),
+            category: catLabel
+        })
+    }
+    var nextFields: Json[] = []
+    for field in config.rows("fields") {
+        if field.text("key") == fieldKey {
+            nextFields.push(field.dropKey("options").set("kind", jsonValue("size-picker")).set("sizes", jsonValue(sizes)))
+        } else {
+            nextFields.push(field)
+        }
+    }
+    return config.set("fields", jsonValue(nextFields))
+}

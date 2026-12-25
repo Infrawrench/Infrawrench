@@ -1,0 +1,289 @@
+import { map, slice, sorted, compareText, unique } from "std/collections"
+import { readJson, jsonValue, indexBy } from "std/json"
+import { join, trim } from "std/str"
+import { numberText } from "std/intl"
+import { now } from "std/time"
+import { textOr } from "../records"
+import { unitValue, money } from "../charts/values"
+import { costDates, bucketLabel } from "./periods"
+import { partialPoint } from "./unitFiles"
+
+func unitRequest(config: Json) Json {
+    dates := costDates(config.get("dateRange"),now())
+    mode := config.text("unitCostMode")
+    scale := config.num("unitCostScale")
+    var request = dates.merge(Json { binning: config.get("binning"), filters: config.get("filters") })
+    if mode != "" { request = request.set("mode",mode) }
+    if scale != 0 && scale != 1 && mode != "margin" { request = request.set("scale",scale) }
+    if config.text("savedFilterId") != "" { request = request.set("savedFilterId",config.get("savedFilterId")) }
+    if config.text("costBasis") != "" { request = request.set("costBasis",config.get("costBasis")) }
+    if mode == "usage_unit_cost" {
+        if config.text("unitCostUsageUnit") == "" { return Json { "error": "Choose a usage unit for this card." } }
+        return request.set("usageUnit",config.text("unitCostUsageUnit"))
+    }
+    if config.rows("unitCostLabelFilters").length > 0 { request = request.set("labelFilters",config.get("unitCostLabelFilters")) }
+    if config.text("unitCostGroupByLabel") != "" { request = request.set("groupByLabel",config.text("unitCostGroupByLabel")) }
+    return request
+}
+
+export func scalePrefix(scale: number) string {
+    if scale == 100 { return "100 " }
+    if scale == 1000 { return "1K " }
+    if scale == 1000000 { return "1M " }
+    if scale == 1000000000 { return "1B " }
+    return ""
+}
+
+func unitLabel(data: Json, currency: string) string {
+    mode := data.text("mode")
+    if mode == "margin" { return "%" }
+    unit := mode == "usage_unit_cost" ? data.text("usageUnit") : data.get("metric").text("unit")
+    label := scalePrefix(data.num("scale")) + textOr(unit,"unit")
+    return mode == "raw_metric" ? trim(label) : currency + " per " + label
+}
+
+func lineName(data: Json, line: Json, many: bool) string {
+    label := line.get("label")
+    if label.flag("other") { return "Other" }
+    if label.present() { return label.get("value").present() ? label.text("value") : "(no label)" }
+    return many ? line.text("currency") : unitLabel(data,line.text("currency"))
+}
+
+func caveats(data: Json, series: Json[]) string {
+    gaps := data.num("gapBuckets")
+    partial := data.num("partialBuckets")
+    var parts: string[] = []
+    if gaps > 0 {
+        unit := data.text("mode") == "usage_unit_cost" ? "usage" : "metric value"
+        parts.push("" + gaps + (gaps == 1 ? " period has" : " periods have") + " no " + unit + " (shown as a gap, not zero).")
+    }
+    if partial > 0 {
+        parts.push("" + partial + (partial == 1 ? " period is" : " periods are") + " only partly reported, so the ratio there reads high.")
+    }
+    if unique(map(series,(s: Json) => s.text("currency"))).length > 1 {
+        parts.push("Spend spans currencies with no stated rate, so each currency divides the metric on its own; the series are not comparable to each other.")
+    }
+    if parts.length == 0 { return "" }
+    labels := Json { no_metric_value: "No metric value reported", non_positive_metric_value: "Metric value was zero or negative",
+        unconvertible_currency: "Spend in a currency with no rate to the metric's currency", no_usage: "No usage reported in this unit" }
+    var reasons: string[] = []
+    for s in series {
+        for point in s.rows("points") {
+            if point.text("gap") != "" { reasons.push(labels.text(point.text("gap"))) }
+        }
+    }
+    return join(parts," ") + (reasons.length == 0 ? "" : " (" + join(unique(reasons),"; ") + ")")
+}
+
+func totalLabel(data: Json, series: Json[], locale: string) string {
+    if data.text("groupByLabel") != "" { return "" + series.length + " values of " + data.text("groupByLabel") }
+    mode := data.text("mode")
+    var totals: string[] = []
+    for s in series {
+        if s.get("overallValue").kind() != "number" { continue }
+        value := unitValue(s.num("overallValue"),mode)
+        absolute := mode == "margin" && s.get("overallAbsoluteMargin").present() ? " (" + money(s.num("overallAbsoluteMargin"),s.text("currency"),locale) + ")" : ""
+        totals.push(value+absolute)
+    }
+    return join(totals," · ")
+}
+
+func explanation(point: Json, mode: string, currency: string, locale: string) string {
+    if !point.get("value").present() || mode == "raw_metric" { return "" }
+    if mode == "margin" { return " (" + money(point.num("absoluteMargin"),currency,locale) + ")" }
+    metric := point.get("metricValue").present() ? numberText(point.num("metricValue"),locale,"",0,3) : "—"
+    return " (" + money(point.num("cost"),currency,locale) + " ÷ " + metric + ")"
+}
+
+func alignLines(data: Json, drawn: Json[], dates: string[], binning: string, locale: string) Json {
+    mode := data.text("mode")
+    shared := data.get("costPerLabel").present() && !data.flag("costPerLabel")
+    var lines: Json[] = []
+    var axes: Json[] = []
+    for i, series := range drawn {
+        currency := series.text("currency")
+        lookup := indexBy(series.rows("points"),"bucket")
+        var points: Json[] = []
+        var details: string[] = []
+        var partial: bool[] = []
+        var spend: Json[] = []
+        for x, date := range dates {
+            p := lookup.get(date)
+            points.push(Json { x, y: p.get("value").present() ? p.get("value") : jsonValue(null) })
+            details.push(explanation(p,mode,currency,locale))
+            partial.push(mode != "raw_metric" && partialPoint(p))
+            if mode == "raw_metric" && (!shared || i == 0) {
+                spend.push(p.get("cost").present() ? p.get("cost") : jsonValue(null))
+            }
+        }
+        lines.push(Json { label: lineName(data,series,drawn.length > 1), points })
+        axis := Json { currency, details, partial }
+        axes.push(spend.length > 0 ? axis.set("spend",spend) : axis)
+    }
+    labels := map(dates,(d: string) => bucketLabel(d,binning,locale))
+    unit := Json { mode, series: axes, shared }
+    return Json { type: "line", series: lines, cost: Json { unit, labels, markers: [], drills: [], rowDrills: [] } }
+}
+
+export func unitChart(raw: string, result: string, locale: string) string {
+    config := readJson(raw)
+    request := unitRequest(config)
+    if request.text("error") != "" { return request.set("unit",true).encode() }
+    if result == "" { return Json { unit: true, request }.encode() }
+    response := readJson(result)
+    series := response.rows("series")
+    drawn := slice(series,0,10)
+    var buckets: string[] = []
+    for line in drawn {
+        for p in line.rows("points") { buckets.push(p.text("bucket")) }
+    }
+    dates := sorted(unique(buckets),(a: string,b: string) => compareText(a,b))
+    units := unique(map(series,(s: Json) => unitLabel(response,s.text("currency"))))
+    name := textOr(response.get("metric").text("name"),textOr(response.text("usageUnit"),"usage"))
+    limit := series.length > drawn.length ? " · showing " + drawn.length + " of " + series.length : ""
+    caption := textOr(join(units," · "),"per unit") + " · " + name + limit
+    base := Json { unit: true, request, total: totalLabel(response,series,locale), warning: caveats(response,series), caption, response }
+    if dates.length == 0 {
+        return base.merge(Json { empty: true, emptyText: name + " has no values in this period, so there is nothing to show." }).encode()
+    }
+    return base.set("plot",alignLines(response,drawn,dates,config.text("binning"),locale)).encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { split } from "std/str"
+    import { findMatches } from "std/regex"
+    import { chartLayout } from "../charts/layout"
+    import { unitFile } from "./unitFiles"
+
+    func usageConfigFixture() Json {
+        return readJson(
+            "{\"version\":1,\"chartType\":\"line\",\"binning\":\"daily\",\"dateRange\":{\"kind\":\"absolute\",\"to\":\"2026-12-07\",\"from\":\"2026-12-01\"},\"groupBy\":\"provider\",\"filters\":[],\"comparePreviousPeriod\":false,\"showForecast\":false,\"unitCostMode\":\"usage_unit_cost\",\"unitCostUsageUnit\":\"GB\"}",
+        )
+    }
+
+    func trafficConfigFixture() Json {
+        return readJson(
+            "{\"version\":1,\"chartType\":\"line\",\"binning\":\"daily\",\"dateRange\":{\"kind\":\"absolute\",\"to\":\"2026-12-07\",\"from\":\"2026-12-01\"},\"groupBy\":\"provider\",\"filters\":[],\"comparePreviousPeriod\":false,\"showForecast\":false,\"unitCostMode\":\"raw_metric\",\"unitCostMetricId\":\"requests\"}",
+        )
+    }
+
+    func usageResponseFixture() Json {
+        return readJson(
+            "{\"metric\":null,\"mode\":\"usage_unit_cost\",\"scale\":1,\"binning\":\"daily\",\"gapBuckets\":1,\"partialBuckets\":0," +
+            "\"series\":[{\"currency\":\"USD\",\"points\":[" +
+                "{\"bucket\":\"2026-12-01\",\"metricValue\":12,\"cost\":8,\"value\":0.6666666666666666,\"reportedDays\":1,\"bucketDays\":1}," +
+                "{\"bucket\":\"2026-12-02\",\"metricValue\":18,\"cost\":9,\"value\":0.5,\"reportedDays\":1,\"bucketDays\":1}," +
+                "{\"bucket\":\"2026-12-03\",\"metricValue\":null,\"cost\":0,\"value\":null,\"reportedDays\":0,\"bucketDays\":1,\"gap\":\"no_usage\"}," +
+                "{\"bucket\":\"2026-12-04\",\"metricValue\":21,\"cost\":16,\"value\":0.7619047619047619,\"reportedDays\":1,\"bucketDays\":1}," +
+                "{\"bucket\":\"2026-12-05\",\"metricValue\":28,\"cost\":10,\"value\":0.35714285714285715,\"reportedDays\":1,\"bucketDays\":1}," +
+                "{\"bucket\":\"2026-12-06\",\"metricValue\":40,\"cost\":19,\"value\":0.475,\"reportedDays\":1,\"bucketDays\":1}," +
+                "{\"bucket\":\"2026-12-07\",\"metricValue\":30,\"cost\":15,\"value\":0.5,\"reportedDays\":1,\"bucketDays\":1}" +
+            "],\"overallValue\":0.5167785234899329,\"overallCost\":77,\"overallMetricValue\":149}],\"usageUnit\":\"GB\"}",
+        )
+    }
+
+    func rawMetricResponseFixture() Json {
+        return readJson(
+            "{\"metric\":{\"id\":\"requests\",\"key\":\"requests\",\"kind\":\"count\",\"name\":\"API requests\",\"unit\":\"requests\",\"currency\":null}," +
+            "\"mode\":\"raw_metric\",\"scale\":1,\"binning\":\"daily\",\"gapBuckets\":1,\"partialBuckets\":0," +
+            "\"series\":[{\"currency\":\"USD\",\"points\":[" +
+                "{\"bucket\":\"2026-12-01\",\"metricValue\":12,\"cost\":8,\"value\":12,\"reportedDays\":1,\"bucketDays\":1}," +
+                "{\"bucket\":\"2026-12-02\",\"metricValue\":18,\"cost\":9,\"value\":18,\"reportedDays\":1,\"bucketDays\":1}," +
+                "{\"bucket\":\"2026-12-03\",\"metricValue\":null,\"cost\":0,\"value\":null,\"reportedDays\":0,\"bucketDays\":1,\"gap\":\"no_metric_value\"}," +
+                "{\"bucket\":\"2026-12-04\",\"metricValue\":21,\"cost\":16,\"value\":21,\"reportedDays\":1,\"bucketDays\":1}," +
+                "{\"bucket\":\"2026-12-05\",\"metricValue\":28,\"cost\":10,\"value\":28,\"reportedDays\":1,\"bucketDays\":1}," +
+                "{\"bucket\":\"2026-12-06\",\"metricValue\":40,\"cost\":19,\"value\":40,\"reportedDays\":1,\"bucketDays\":1}," +
+                "{\"bucket\":\"2026-12-07\",\"metricValue\":30,\"cost\":15,\"value\":30,\"reportedDays\":1,\"bucketDays\":1}" +
+            "],\"overallValue\":149,\"overallCost\":77,\"overallMetricValue\":149}]}",
+        )
+    }
+
+    func drawUnitPlot(result: Json) Json {
+        return readJson(chartLayout(result.encode(), 466, 210, "en-GB"))
+    }
+
+    [test]
+    func usage_query_excludes_spend_only_grouping_and_represents_missing_usage() {
+        config := usageConfigFixture()
+        usage := usageResponseFixture()
+        data := readJson(unitChart(config.encode(), usage.encode(), "en-GB"))
+        assertEq(data.get("request").text("usageUnit"), "GB")
+        assert(!data.get("request").get("groupBy").exists())
+        assert(!data.get("request").get("comparePreviousPeriod").exists())
+        assertContains(data.text("warning"), "No usage reported")
+        assertEq(data.text("total"), "0.5168")
+        assertEq(data.get("plot").rows("series")[0].rows("points")[2].get("y").kind(), "null")
+
+        chart := drawUnitPlot(data.get("plot"))
+        assertEq(chart.rows("points")[2].rows("values").length, 0)
+        assertContains(chart.rows("points")[0].rows("values")[0].text("value"), "÷ 12")
+        assertEq(findMatches("stroke-width=\"2\"", "", chart.text("svg")).list().length, 2)
+        assertEq(chart.flag("annotate"), false)
+
+        missingUnit := readJson(unitChart(config.set("unitCostUsageUnit", "").encode(), "", "en-GB"))
+        assert(missingUnit.text("error") != "")
+
+        emptyResp := readJson(unitChart(config.encode(), usage.set("series", []).encode(), "en-GB"))
+        assertContains(emptyResp.text("emptyText"), "GB has no values")
+    }
+
+    [test]
+    func shared_raw_spend_is_single_dashed_series_on_separate_money_axis() {
+        raw := rawMetricResponseFixture()
+        s0 := raw.rows("series")[0]
+        multi := raw
+            .set("series", [s0, s0])
+            .set("costPerLabel", false)
+            .set("groupByLabel", "region")
+        data := readJson(unitChart(trafficConfigFixture().encode(), multi.encode(), "en-GB"))
+        assertEq(data.text("total"), "2 values of region")
+
+        chart := drawUnitPlot(data.get("plot"))
+        assertContains(chart.rows("rightLabels")[0].text("text"), "US$")
+        assertEq(findMatches("stroke-dasharray=\"4 3\"", "", chart.text("svg")).list().length, 1)
+        assertEq(chart.rows("points")[2].rows("values").length, 1)
+        pt0Vals := chart.rows("points")[0].rows("values")
+        assertContains(pt0Vals[pt0Vals.length - 1].text("label"), "spend")
+        assertEq(chart.rows("legend").length, 0)
+    }
+
+    [test]
+    func partial_points_render_hollow_markers_and_exports_include_series_beyond_limit() {
+        config := usageConfigFixture()
+        usage := usageResponseFixture()
+        baseSeries := usage.rows("series")[0]
+        pts := baseSeries.rows("points")
+        var updatedPts: Json[] = [pts[0].set("bucketDays", 2)]
+        var i = 1
+        for i < pts.length {
+            updatedPts.push(pts[i])
+            i = i + 1
+        }
+        partialSeries := baseSeries.set("points", updatedPts)
+        var twelve: Json[] = []
+        var j = 0
+        for j < 12 {
+            twelve.push(partialSeries)
+            j = j + 1
+        }
+        response := usage
+            .set("partialBuckets", 1)
+            .set("series", twelve)
+            .set("groupByLabel", "branch")
+        data := readJson(unitChart(config.encode(), response.encode(), "en-GB"))
+        assertContains(data.text("warning"), "partly reported")
+        assertContains(data.text("caption"), "showing 10 of 12")
+        assertEq(findMatches("<circle ", "", drawUnitPlot(data.get("plot")).text("svg")).list().length, 10)
+
+        payload := Json { response, request: data.get("request") }.encode()
+        ndjson := readJson(unitFile(payload, "ndjson"))
+        assertEq(split(trim(ndjson.text("body")), "\n").length, 84)
+        csv := readJson(unitFile(payload, "csv"))
+        assertEq(csv.text("filename"), "unit-costs-gb-2026-12-01-to-2026-12-07.csv")
+        assertEq(split(trim(csv.text("body")), "\n").length, 85)
+        bad := readJson(unitFile(payload, "bad"))
+        assert(bad.text("error") != "")
+    }
+}

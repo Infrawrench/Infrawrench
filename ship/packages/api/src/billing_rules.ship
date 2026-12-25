@@ -1,0 +1,283 @@
+import { SqlDb } from "std/sql"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs, finite, floor } from "std/math"
+import { join, toUpper, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn, stringsOf, timeOrNull } from "./auth"
+import { Outcome, alreadyThere, broken, done, findRow, findRows, refused } from "./found"
+import { isTrue } from "./team"
+import { compileExpression } from "./pricing_expression"
+import { invoiceOnly } from "./msp_pricing"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+// The rules an organization layers on what its providers charged.
+
+const COLUMNS = "id, name, description, enabled, priority, match, adjustment, managed_account_ids, created_at, updated_at"
+
+func ruleJson(row: Json) Json {
+    return Json {
+        id: row.text("id"), name: row.text("name"), description: row.get("description"), enabled: isTrue(row, "enabled"), priority: row.num("priority"),
+        "match": jsonColumn(row, "match"), adjustment: jsonColumn(row, "adjustment"), managedAccountIds: stringsOf(jsonColumn(row, "managed_account_ids")),
+        createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+export struct Rules {
+    rows: Json[]
+    problem: string
+}
+
+// In the order they apply.
+export func readRules(db: SqlDb, orgId: string) Rules {
+    read := findRows(db, "SELECT " + COLUMNS + " FROM cost_billing_rules WHERE organization_id = $1 ORDER BY priority, created_at, id", [jsonValue(orgId)])
+    var rows: Json[] = []
+    for row in read.rows { rows.push(ruleJson(row)) }
+    return Rules { rows, problem: read.problem }
+}
+
+export func findRule(db: SqlDb, orgId: string, id: string) Outcome {
+    read := findRow(db, "SELECT " + COLUMNS + " FROM cost_billing_rules WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)])
+    if read.problem != "" { return broken("Billing rule", read.problem) }
+    return read.row.text("id") != "" ? done(ruleJson(read.row)) : refused(404, "Not found")
+}
+
+// ---------------------------------------------------------------------------
+// In words
+// ---------------------------------------------------------------------------
+
+func signed(percent: number) string { return (percent > 0 ? "+" : "") + percent + "%" }
+
+func tiersText(adjustment: Json) string {
+    var parts: string[] = []
+    for tier in adjustment.rows("tiers") {
+        parts.push(tier.get("upTo").kind() == "number" ? "to " + tier.num("upTo") + " " + signed(tier.num("percent")) : "above " + signed(tier.num("percent")))
+    }
+    return (adjustment.text("tierMode") == "volume" ? "whole-volume" : "marginal") + " tiers on " + (adjustment.text("tierScope") == "per_service" ? "per-service" : "monthly") + " spend (" + (adjustment.text("currency") != "" ? adjustment.text("currency") : "?") + "): " + join(parts, ", ")
+}
+
+func adjustmentText(adjustment: Json) string {
+    return match adjustment.text("kind") {
+        "percentage" => signed(adjustment.num("percent")),
+        "fixed" => trim(adjustment.num("amount") + " " + adjustment.text("currency") + "/" + (adjustment.text("period") == "daily" ? "day" : "month")),
+        "tiered" => tiersText(adjustment),
+        "expression" => "expression: " + adjustment.text("expression"),
+        _ => "move to " + (adjustment.text("targetKind") == "account" ? "account" : "cost centre") + " " + (adjustment.text("targetId") != "" ? adjustment.text("targetId") : "?"),
+    }
+}
+
+func matchText(rule: Json) string {
+    var parts: string[] = []
+    key := rule.text("tagKey")
+    if key != "" { parts.push(rule.get("tagValue").kind() == "string" ? "tag " + key + "=" + rule.text("tagValue") : "has tag " + key) }
+    if rule.text("accountId") != "" { parts.push("account " + rule.text("accountId")) }
+    if rule.text("pluginId") != "" { parts.push("provider " + rule.text("pluginId")) }
+    if rule.text("service") != "" { parts.push("service " + rule.text("service")) }
+    if rule.text("chargeType") != "" { parts.push("charge type " + rule.text("chargeType")) }
+    return parts.length == 0 ? "all spend" : join(parts, " and ")
+}
+
+// How a rule is named under a figure it changed.
+export func ruleSummary(rule: Json) Json {
+    return Json { id: rule.text("id"), name: rule.text("name"), kind: rule.get("adjustment").text("kind"), summary: adjustmentText(rule.get("adjustment")) + " on " + matchText(rule.get("match")) }
+}
+
+// ---------------------------------------------------------------------------
+// Checking one
+// ---------------------------------------------------------------------------
+
+func textOrNull(value: string) Json { return value != "" ? jsonValue(value) : jsonValue(null) }
+
+func numberOr(value: Json, fallback: number) Json { return value.present() ? value : jsonValue(fallback) }
+
+func tidyRule(given: Json) Json {
+    var claims = Json {}
+    for field in ["tagKey", "tagValue", "accountId", "pluginId", "service", "chargeType"] {
+        value := trim(given.get("match").text(field))
+        if value != "" && !(field == "tagValue" && claims.text("tagKey") == "") { claims = claims.set(field, jsonValue(value)) }
+    }
+    a := given.get("adjustment")
+    kind := a.text("kind")
+    moves := kind == "fixed" || kind == "reallocation"
+    targetId := moves ? trim(a.text("targetId")) : ""
+    targetKind := moves && targetId != "" ? a.text("targetKind") : ""
+    none := jsonValue(null)
+    var tiers: Json[] = []
+    for tier in a.rows("tiers") { tiers.push(Json { upTo: tier.get("upTo").present() ? tier.get("upTo") : none, percent: tier.get("percent") }) }
+    pick := (value: string, fallback: string) => value != "" ? value : fallback
+    var customers: string[] = []
+    for id in stringsOf(given.get("managedAccountIds")) { if trim(id) != "" && !includes(customers, trim(id)) { customers.push(trim(id)) } }
+    return Json {
+        name: trim(given.text("name")), description: textOrNull(trim(given.text("description"))), enabled: given.get("enabled").kind() == "boolean" ? given.flag("enabled") : true, priority: given.get("priority"), "match": claims,
+        adjustment: Json {
+            kind,
+            percent: kind == "percentage" ? numberOr(a.get("percent"), 0) : none,
+            amount: kind == "fixed" ? numberOr(a.get("amount"), 0) : none,
+            currency: kind == "fixed" || kind == "tiered" ? textOrNull(toUpper(trim(a.text("currency")))) : none,
+            period: kind == "fixed" ? jsonValue(pick(a.text("period"), "monthly")) : none,
+            targetKind: textOrNull(targetKind),
+            targetId: targetKind != "" ? jsonValue(targetId) : none,
+            tiers: kind == "tiered" ? jsonValue(tiers) : none,
+            tierMode: kind == "tiered" ? jsonValue(pick(a.text("tierMode"), "marginal")) : none,
+            tierScope: kind == "tiered" ? jsonValue(pick(a.text("tierScope"), "overall")) : none,
+            expression: kind == "expression" ? jsonValue(trim(a.text("expression"))) : none
+        },
+        managedAccountIds: customers
+    }
+}
+
+func isNumber(value: Json) bool { return value.kind() == "number" && finite(value.asNum()) }
+
+func isCode(value: string) bool { return testPattern("^[A-Za-z]{3}$", "", value) }
+
+func tiersProblem(tiers: Json[]) string {
+    if tiers.length == 0 { return "A tiered rule needs at least one tier." }
+    if tiers.length > 20 { return "A tiered rule can have at most 20 tiers." }
+    var previous = 0
+    for i, tier := range tiers {
+        n := i + 1
+        if !isNumber(tier.get("percent")) { return "Tier " + n + " needs a percentage." }
+        if tier.num("percent") < -100 || tier.num("percent") > 1000 { return "Tier " + n + "'s percentage must be between -100% and 1000%." }
+        if n == tiers.length {
+            if tier.get("upTo").present() { return "The last tier must be open-ended (no upper bound)." }
+            continue
+        }
+        if !isNumber(tier.get("upTo")) { return "Tier " + n + " needs an upper bound; only the last tier is open-ended." }
+        if tier.num("upTo") <= previous { return "Tier " + n + "'s upper bound must be greater than " + previous + "." }
+        if tier.num("upTo") > 1000000000 { return "Tier " + n + "'s upper bound must be at most 1000000000." }
+        previous = tier.num("upTo")
+    }
+    return ""
+}
+
+func ruleProblem(rule: Json) string {
+    if rule.text("name") == "" { return "A billing rule needs a name." }
+    if rule.text("name").length > 120 { return "A billing rule's name can be at most 120 characters." }
+    if rule.text("description").length > 2000 { return "A billing rule's description can be at most 2000 characters." }
+    priority := rule.num("priority")
+    if !isNumber(rule.get("priority")) || floor(priority) != priority || priority < 0 || priority > 100000 { return "Priority must be a whole number between 0 and 100000." }
+    a := rule.get("adjustment")
+    kind := a.text("kind")
+    if !includes(["percentage", "fixed", "reallocation", "tiered", "expression"], kind) { return "Unknown adjustment kind \"" + kind + "\"." }
+    if kind == "percentage" {
+        if !isNumber(a.get("percent")) { return "A markup or discount needs a percentage." }
+        if a.num("percent") < -100 || a.num("percent") > 1000 { return "A percentage must be between -100% and 1000%." }
+        if a.num("percent") == 0 { return "A markup or discount of 0% changes nothing. Delete the rule or give it a percentage." }
+    }
+    if kind == "fixed" {
+        if !isNumber(a.get("amount")) || a.num("amount") == 0 { return "A fixed-amount rule needs a non-zero amount." }
+        if abs(a.num("amount")) > 1000000000 { return "A fixed amount must be within ±1000000000." }
+        if !isCode(a.text("currency")) { return "A fixed-amount rule needs a three-letter currency code." }
+        if !includes(["daily", "monthly"], a.text("period")) { return "A fixed-amount rule must recur daily or monthly." }
+    }
+    if kind == "reallocation" && !includes(["cost_centre", "account"], a.text("targetKind")) { return "A reallocation rule must move spend onto a cost centre or an account." }
+    if kind == "tiered" {
+        problem := tiersProblem(a.rows("tiers"))
+        if problem != "" { return problem }
+        if !isCode(a.text("currency")) { return "A tiered rule needs the three-letter currency its thresholds are stated in." }
+        if !includes(["marginal", "volume"], a.text("tierMode")) { return "A tiered rule must be marginal or whole-volume." }
+        if !includes(["overall", "per_service"], a.text("tierScope")) { return "A tiered rule must measure overall spend or each service's spend." }
+    }
+    if kind == "expression" {
+        if a.text("expression") == "" { return "An expression rule needs an expression." }
+        compiled := compileExpression(a.text("expression"))
+        if compiled.problem != "" { return "Expression error at character " + (compiled.position + 1) + ": " + compiled.problem }
+    }
+    customers := rule.rows("managedAccountIds").length
+    if customers > 0 && !invoiceOnly(kind) { return "Only tiered and expression rules can be limited to particular customers; the other kinds apply to the organisation's own figures too." }
+    return customers > 100 ? "A rule can name at most 100 customers." : ""
+}
+
+// Without its key the value would be dropped and the rule would cover everything.
+func halfTag(claims: Json) bool { return trim(claims.text("tagValue")) != "" && trim(claims.text("tagKey")) == "" }
+
+export func prepareRule(given: Json) Outcome {
+    if halfTag(given.get("match")) { return Outcome { value: Json {}, status: 400, problem: "Invalid billing rule", more: Json { issues: [Json { path: ["match", "tagValue"], message: "tagValue requires tagKey" }] } } }
+    rule := tidyRule(given)
+    problem := ruleProblem(rule)
+    return problem != "" ? refused(400, problem) : done(rule)
+}
+
+func checked(db: SqlDb, orgId: string, given: Json) Outcome {
+    rule := prepareRule(given)
+    ids := stringsOf(rule.value.get("managedAccountIds"))
+    if rule.problem != "" || ids.length == 0 { return rule }
+    read := findRows(db, "SELECT id FROM managed_accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+    if read.problem != "" { return broken("Managed accounts", read.problem) }
+    var known: string[] = []
+    for row in read.rows { known.push(row.text("id")) }
+    var missing: string[] = []
+    for id in ids { if !includes(known, id) { missing.push(id) } }
+    return missing.length > 0 ? refused(400, "Unknown managed account(s): " + join(missing, ", ") + ".") : rule
+}
+
+// ---------------------------------------------------------------------------
+// Keeping them
+// ---------------------------------------------------------------------------
+
+func written(name: string, row: Json, problem: string) Outcome {
+    if alreadyThere(problem) { return refused(409, "A billing rule called \"" + name + "\" already exists. Names are how a rule is named in the caption on every adjusted figure, so they have to be unambiguous.") }
+    if problem != "" { return broken("Billing rule", problem) }
+    return row.text("id") != "" ? done(ruleJson(row)) : refused(404, "Not found")
+}
+
+export func createRule(services: ApiServices, orgId: string, given: Json, userId: string) Outcome {
+    rule := checked(services.db, orgId, given)
+    if rule.problem != "" { return rule }
+    r := rule.value
+    existing := readRules(services.db, orgId)
+    if existing.problem != "" { return broken("Billing rules", existing.problem) }
+    if existing.rows.length >= 100 { return refused(400, "An organisation can have at most 100 billing rules.") }
+    at := isoFromMillis(currentMillis(services))
+    made := findRow(services.db,
+        "INSERT INTO cost_billing_rules (id, organization_id, name, description, enabled, priority, match, adjustment, managed_account_ids, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11) RETURNING " + COLUMNS,
+        [jsonValue(uuid()), jsonValue(orgId), r.get("name"), r.get("description"), r.get("enabled"), r.get("priority"), jsonValue(r.get("match").encode()), jsonValue(r.get("adjustment").encode()), jsonValue(r.get("managedAccountIds").encode()), textOrNull(userId), jsonValue(at)])
+    return written(r.text("name"), made.row, made.problem)
+}
+
+export func updateRule(services: ApiServices, orgId: string, id: string, given: Json) Outcome {
+    rule := checked(services.db, orgId, given)
+    if rule.problem != "" { return rule }
+    r := rule.value
+    // Leaving the customers out keeps the ones it had.
+    customers := given.get("managedAccountIds").exists() ? jsonValue(r.get("managedAccountIds").encode()) : jsonValue(null)
+    made := findRow(services.db,
+        "UPDATE cost_billing_rules SET name = $3, description = $4, enabled = $5, priority = $6, match = $7, adjustment = $8, managed_account_ids = COALESCE($9, managed_account_ids), updated_at = $10 WHERE id = $1 AND organization_id = $2 RETURNING " + COLUMNS,
+        [jsonValue(id), jsonValue(orgId), r.get("name"), r.get("description"), r.get("enabled"), r.get("priority"), jsonValue(r.get("match").encode()), jsonValue(r.get("adjustment").encode()), customers, jsonValue(isoFromMillis(currentMillis(services)))])
+    return written(r.text("name"), made.row, made.problem)
+}
+
+export func deleteRule(db: SqlDb, orgId: string, id: string) Outcome {
+    gone := findRow(db, "DELETE FROM cost_billing_rules WHERE id = $1 AND organization_id = $2 RETURNING id", [jsonValue(id), jsonValue(orgId)])
+    if gone.problem != "" { return broken("Billing rule", gone.problem) }
+    return gone.row.text("id") != "" ? done(Json { ok: true }) : refused(404, "Not found")
+}
+
+export func reorderRules(services: ApiServices, orgId: string, ids: string[]) Outcome {
+    var seen: string[] = []
+    for id in ids {
+        if includes(seen, id) { return refused(400, "A rule appears twice in the order.") }
+        seen.push(id)
+    }
+    out := refused(200, "")
+    at := isoFromMillis(currentMillis(services))
+    problem := together(services.db, (batch: Batch) => {
+        // Writing each rule to itself holds it until the end.
+        rows := rowsIn(batch, "UPDATE cost_billing_rules SET priority = priority WHERE organization_id = $1 RETURNING id", [jsonValue(orgId)])
+        var known = 0
+        for row in rows { if includes(ids, row.text("id")) { known = known + 1 } }
+        if batch.problem == "" && (rows.length != ids.length || known != ids.length) {
+            out.problem = "The new order must name every billing rule exactly once; reload the list and try again."
+            out.status = 400
+            batch.problem = out.problem
+        }
+        for i, id := range ids { changeIn(batch, "UPDATE cost_billing_rules SET priority = $3, updated_at = $4 WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId), jsonValue((i + 1) * 10), jsonValue(at)]) }
+    })
+    if out.problem != "" { return out }
+    if problem != "" { return broken("Billing rules", problem) }
+    after := readRules(services.db, orgId)
+    return after.problem != "" ? broken("Billing rules", after.problem) : done(jsonValue(after.rows))
+}

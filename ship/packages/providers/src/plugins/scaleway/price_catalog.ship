@@ -1,0 +1,204 @@
+import { jsonValue } from "std/json"
+import { trim, len, substring, indexOf, startsWith, toLower } from "std/str"
+import { finite } from "std/math"
+import { dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { scwGet, parseNumOr } from "./api"
+import { scwZones } from "./locations"
+
+export func scwPriceCatalogService() string {
+    return "instances"
+}
+
+const CATALOG_PER_PAGE = 100
+const CATALOG_MAX_PAGES = 10
+const GIB = 1073741824
+const GB = 1000000000
+
+func seriesFromSlug(slug: string) string {
+    dash := indexOf(slug, "-")
+    return dash >= 0 ? substring(slug, 0, dash) : slug
+}
+
+func gpuModel(info: Json) string {
+    if info.kind() != "object" { return "" }
+    name := info.text("gpu_name") != "" ? info.text("gpu_name") : info.text("gpuName")
+    if name == "" { return "" }
+    makerRaw := info.text("gpu_manufacturer") != "" ? info.text("gpu_manufacturer") : info.text("gpuManufacturer")
+    maker := trim(makerRaw)
+    if maker == "" || startsWith(toLower(name), toLower(maker)) {
+        return name
+    }
+    return maker + " " + name
+}
+
+func storageSpecs(st: Json) Json {
+    pvc := st.get("per_volume_constraint").kind() == "object" ?
+        st.get("per_volume_constraint") :
+        st.get("perVolumeConstraint")
+    lssd := pvc.kind() == "object" ?
+        (pvc.get("l_ssd").kind() == "object" ? pvc.get("l_ssd") : pvc.get("lSsd")) :
+        jsonValue(null)
+    localSsdMax := lssd.kind() == "object" ?
+        parseNumOr(lssd.get("max_size").exists() ? lssd.get("max_size") : lssd.get("maxSize"), 0) :
+        0
+    vc := st.get("volumes_constraint").kind() == "object" ?
+        st.get("volumes_constraint") :
+        st.get("volumesConstraint")
+    included := vc.kind() == "object" ?
+        parseNumOr(vc.get("max_size").exists() ? vc.get("max_size") : vc.get("maxSize"), 0) :
+        0
+    if localSsdMax > 0 && included > 0 {
+        return Json { storageGb: included / GB, storageType: "local ssd" }
+    }
+    scratch := parseNumOr(
+        st.get("scratch_storage_max_size").exists() ?
+            st.get("scratch_storage_max_size") :
+            st.get("scratchStorageMaxSize"),
+        0
+    )
+    if scratch > 0 {
+        return Json { storageGb: scratch / GB, storageType: "scratch nvme" }
+    }
+    return Json { storageType: "block" }
+}
+
+export func scalewayServerTypeToProduct(slug: string, st: Json, zone: string) Json {
+    if st.kind() != "object" { return jsonValue(null) }
+    if st.flag("end_of_service") || st.flag("endOfService") { return jsonValue(null) }
+    priceVal := st.get("hourly_price").exists() ? st.get("hourly_price") : st.get("hourlyPrice")
+    if priceVal.kind() != "number" || !finite(priceVal.asNum()) {
+        return jsonValue(null)
+    }
+    hourlyPrice := priceVal.asNum()
+    gpuVal := st.get("gpu")
+    gpus := gpuVal.kind() == "number" && gpuVal.asNum() > 0 ? gpuVal.asNum() : 0
+    gpuInfo := st.get("gpu_info").kind() == "object" ? st.get("gpu_info") : st.get("gpuInfo")
+    model := gpus > 0 ? gpuModel(gpuInfo) : ""
+    gpuMemory := gpus > 0 && gpuInfo.kind() == "object" ?
+        parseNumOr(gpuInfo.get("gpu_memory").exists() ? gpuInfo.get("gpu_memory") : gpuInfo.get("gpuMemory"), 0) :
+        0
+    netObj := st.get("network")
+    internet := netObj.kind() == "object" ?
+        parseNumOr(netObj.get("sum_internet_bandwidth").exists() ? netObj.get("sum_internet_bandwidth") : netObj.get("sumInternetBandwidth"), 0) :
+        0
+    archRaw := st.text("arch")
+    arch := archRaw != "" && archRaw != "unknown_arch" ? archRaw : ""
+
+    stor := storageSpecs(st)
+    var specs = Json {
+        vcpus: st.num("ncpus"),
+        memoryGb: st.num("ram") / GIB,
+        storageType: stor.text("storageType")
+    }
+    if stor.get("storageGb").kind() == "number" {
+        specs = specs.set("storageGb", stor.get("storageGb"))
+    }
+    if gpus > 0 { specs = specs.set("gpuCount", jsonValue(gpus)) }
+    if model != "" { specs = specs.set("gpuModel", jsonValue(model)) }
+    if gpuMemory > 0 { specs = specs.set("gpuMemoryGb", jsonValue(gpuMemory / GIB)) }
+    if arch != "" { specs = specs.set("architecture", jsonValue(arch)) }
+    if internet > 0 { specs = specs.set("network", jsonValue("" + (internet / 1000000000) + " Gbps internet")) }
+
+    return Json {
+        sku: slug,
+        name: slug,
+        serviceId: scwPriceCatalogService(),
+        family: gpus > 0 ? "gpu" : "compute",
+        series: seriesFromSlug(slug),
+        specs,
+        prices: [
+            Json {
+                region: zone,
+                rateType: "on-demand",
+                unit: "hour",
+                amount: hourlyPrice,
+                currency: "EUR"
+            }
+        ],
+        estimate: Json {
+            resourceTypeId: "instance",
+            fields: Json { commercialType: slug, zone: "{region}" }
+        }
+    }
+}
+
+func normalizePriceCatalogProducts(products: Json[]) Json[] {
+    var out: Json[] = []
+    seen := dict<bool>()
+    for product in products {
+        if product.kind() != "object" { continue }
+        sku := product.text("sku")
+        if sku == "" || seen.has(sku) { continue }
+        var validPrices: Json[] = []
+        for p in product.rows("prices") {
+            amtVal := p.get("amount")
+            curr := p.text("currency")
+            reg := p.text("region")
+            if amtVal.kind() == "number" && finite(amtVal.asNum()) && amtVal.asNum() >= 0 && len(curr) == 3 && reg != "" {
+                validPrices.push(p)
+            }
+        }
+        if validPrices.length == 0 { continue }
+        seen.put(sku, true)
+        out.push(product.set("prices", jsonValue(validPrices)))
+    }
+    return out
+}
+
+export func fetchScalewayPriceCatalog(secretKey: string, http: HttpHostServices, request: Json) Json {
+    if request.text("serviceId") != scwPriceCatalogService() {
+        return Json { ok: true, result: Json { products: [] } }
+    }
+    zones := scwZones()
+    zone := request.text("region") != "" ? request.text("region") : zones[0]
+
+    var rawProducts: Json[] = []
+    var totalCollected = 0
+    var truncated = true
+    var page = 1
+    for page <= CATALOG_MAX_PAGES {
+        res := scwGet(
+            secretKey,
+            http,
+            "/instance/v1/zones/" + zone + "/products/servers?page=" + page + "&per_page=" + CATALOG_PER_PAGE
+        )
+        if !res.flag("ok") {
+            return Json { ok: false, error: res.text("error") }
+        }
+        data := res.get("body")
+        headers := res.get("headers")
+        servers := data.get("servers")
+        var batchCount = 0
+        if servers.kind() == "object" {
+            keys := servers.keys()
+            batchCount = keys.length
+            for slug in keys {
+                prod := scalewayServerTypeToProduct(slug, servers.get(slug), zone)
+                if prod.present() {
+                    rawProducts.push(prod)
+                }
+            }
+        }
+        totalCollected = totalCollected + batchCount
+        var totalCount = 0
+        if data.get("total_count").exists() {
+            totalCount = parseNumOr(data.get("total_count"), 0)
+        } else if data.get("totalCount").exists() {
+            totalCount = parseNumOr(data.get("totalCount"), 0)
+        } else if headers.text("x-total-count") != "" {
+            totalCount = parseNumOr(headers.get("x-total-count"), 0)
+        }
+        if batchCount < CATALOG_PER_PAGE || (totalCount > 0 && totalCollected >= totalCount) {
+            truncated = false
+            break
+        }
+        page = page + 1
+    }
+
+    var result = Json { products: normalizePriceCatalogProducts(rawProducts) }
+    if truncated {
+        result = result.set("truncated", jsonValue(true))
+    }
+    return Json { ok: true, result }
+}

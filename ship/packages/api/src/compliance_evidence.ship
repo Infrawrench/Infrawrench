@@ -1,0 +1,1092 @@
+import { dict, includes, sorted } from "std/collections"
+import { embed } from "std/embed"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { floor, max, parseNumber, round } from "std/math"
+import { testPattern } from "std/regex"
+import { SqlDb } from "std/sql"
+import { join, replace, substring, toLower } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { cryptoTimeline } from "./crypto_algorithms"
+import { countAssets } from "./crypto_inventory"
+import { lingering } from "./access_review"
+import { jsonColumn, timeOrNull } from "./auth"
+import { formatAccessReviewCsv } from "./domains/wave5_access_iam"
+import { buildCryptoInventory } from "./domains/wave5_security_posture"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { appliesTo } from "./scorecards"
+import { isTrue } from "./team"
+import { Principal, RouteContext, emptyPrincipal } from "./types"
+
+// What each source of compliance evidence says about an organization, from
+// what is already stored: nothing here asks a provider. compliance.json is
+// extracted from production's own definitions.
+
+const DAY_MS = 86400000
+const HOUR_MS = 3600000
+// Most rows any one source puts in a pack.
+const MOST_ROWS = 10000
+const STALE_SCORE_HOURS = 48
+const ROTATION_HOURS = 24
+
+export func definitions() Json { return embed<Json>("./compliance.json") }
+
+export func sourceAbout(sourceId: string) Json {
+    known := definitions().get("sources").get(sourceId)
+    return known.present() ? known : Json { id: sourceId, label: sourceId, kind: "snapshot", permission: "" }
+}
+
+export struct Asked {
+    ctx: RouteContext
+    orgId: string
+    // The days asked about, the end not included.
+    startMs: number
+    endMs: number
+    nowMs: number
+}
+
+export struct Evidence {
+    result: Json
+    // The rows as a file, or "" when the source could not be read.
+    csv: string
+    json: Json
+}
+
+export func unavailable(sourceId: string, why: string) Evidence {
+    about := sourceAbout(sourceId)
+    return Evidence {
+        result: Json { sourceId, label: about.text("label"), kind: about.text("kind"), status: "unavailable", summary: why, metrics: [], gaps: [], itemCount: 0, error: why },
+        csv: "", json: jsonValue(null)
+    }
+}
+
+func unread(sourceId: string, why: string) Evidence {
+    eprintln("[compliance] " + sourceId + ": " + why)
+    return unavailable(sourceId, "This evidence could not be read: " + why)
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+// Every cell is quoted, and one a spreadsheet would run as a formula starts
+// with a tab: names in here come from other people's clouds.
+func csvCell(value: Json) string {
+    text := value.asText()
+    return "\"" + replace(testPattern("^[=+\\-@\\t\\r]", "", text) ? "\t" + text : text, "\"", "\"\"") + "\""
+}
+
+export func toCsv(header: string[], rows: Json[][]) string {
+    var names: string[] = []
+    for name in header { names.push(csvCell(jsonValue(name))) }
+    var out: string[] = [join(names, ",")]
+    for row in rows {
+        var cells: string[] = []
+        for cell in row { cells.push(csvCell(cell)) }
+        out.push(join(cells, ","))
+    }
+    return join(out, "\r\n") + "\r\n"
+}
+
+func cells(row: Json, keys: string[]) Json[] {
+    var out: Json[] = []
+    for key in keys { out.push(row.get(key)) }
+    return out
+}
+
+func yesNo(value: bool) Json { return jsonValue(value ? "yes" : "no") }
+
+// ---------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------
+
+func metric(key: string, label: string, value: Json) Json { return Json { key, label, value: value.present() ? value : jsonValue(null) } }
+
+func counted(key: string, label: string, value: number) Json { return metric(key, label, jsonValue(value)) }
+
+struct Finding {
+    // Why there is nothing to show, or "".
+    nothing: string
+    summary: string
+    metrics: Json[]
+    gaps: string[]
+    itemCount: number
+    csv: string
+    json: Json
+}
+
+func evidence(sourceId: string, found: Finding) Evidence {
+    about := sourceAbout(sourceId)
+    var none: string[] = []
+    status := found.nothing != "" ? "no-data" : (found.gaps.length > 0 ? "gap" : "present")
+    return Evidence {
+        result: Json {
+            sourceId, label: about.text("label"), kind: about.text("kind"), status, summary: found.nothing != "" ? found.nothing : found.summary,
+            metrics: jsonValue(found.metrics), gaps: jsonValue(status == "gap" ? found.gaps : none), itemCount: found.itemCount, error: jsonValue(null)
+        },
+        csv: found.csv, json: found.json
+    }
+}
+
+func countOf(rows: Json[], fits: (row: Json) => bool) number {
+    var n = 0
+    for row in rows { if fits(row) { n = n + 1 } }
+    return n
+}
+
+func hoursOf(ms: number) number { return round(ms / HOUR_MS * 10) / 10 }
+
+func median(values: number[]) Json {
+    if values.length == 0 { return jsonValue(null) }
+    ordered := sorted(values, (a: number, b: number) => a - b)
+    mid := floor(ordered.length / 2)
+    return jsonValue(ordered.length % 2 == 1 ? ordered[mid] : (ordered[mid - 1] + ordered[mid]) / 2)
+}
+
+func roundedMedian(values: number[]) Json {
+    middle := median(values)
+    return middle.present() ? jsonValue(round(middle.asNum() * 10) / 10) : middle
+}
+
+func between(at: Json, later: Json) number { return isoMillis(later.asText()) - isoMillis(at.asText()) }
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+// A table's columns as [key, column, kind]: the ones asked for, in that order,
+// or all of them.
+func columnsFor(name: string, keys: string[]) Json[] {
+    all := definitions().get("tables").get(name).rows("columns")
+    if keys.length == 0 { return all }
+    var out: Json[] = []
+    for key in keys {
+        for column in all { if column.at(0).asText() == key { out.push(column) } }
+    }
+    return out
+}
+
+func columnsOf(name: string, keys: string[]) string {
+    var out: string[] = []
+    for column in columnsFor(name, keys) { out.push("t." + column.at(1).asText()) }
+    return join(out, ", ")
+}
+
+func wire(name: string, keys: string[], row: Json) Json {
+    var out = Json {}
+    for column in columnsFor(name, keys) {
+        at := column.at(1).asText()
+        kind := column.at(2).asText()
+        raw := row.get(at)
+        var value = raw.present() ? raw : jsonValue(null)
+        if kind == "date" { value = timeOrNull(row, at) }
+        else if raw.present() && kind == "json" { value = jsonColumn(row, at) }
+        else if raw.present() && kind == "boolean" { value = jsonValue(isTrue(row, at)) }
+        else if raw.present() && kind == "number" && raw.kind() == "string" { value = jsonValue(parseNumber(raw.asText())) }
+        out = out.set(column.at(0).asText(), value)
+    }
+    return out
+}
+
+struct Log {
+    rows: Json[]
+    problem: string
+}
+
+func readLog(asked: Asked, name: string, keys: string[], filter: string, order: string) Log {
+    found := findRows(
+        asked.ctx.db,
+        "SELECT " + columnsOf(name, keys) + " FROM " + definitions().get("tables").get(name).text("table") + " t WHERE t.organization_id = $1 AND " + filter + " ORDER BY t." + order + " DESC LIMIT " + MOST_ROWS,
+        [jsonValue(asked.orgId), jsonValue(isoFromMillis(asked.startMs)), jsonValue(isoFromMillis(asked.endMs))]
+    )
+    var rows: Json[] = []
+    for row in found.rows { rows.push(wire(name, keys, row)) }
+    return Log { rows, problem: found.problem }
+}
+
+func during(column: string) string { return "t." + column + " >= $2 AND t." + column + " < $3" }
+
+// Begun before the period ended and not over before it began.
+func overlapping(opened: string, closed: string) string { return "t." + opened + " < $3 AND (t." + closed + " IS NULL OR t." + closed + " >= $2)" }
+
+// "$1, $2, …" for a list of ids.
+func places(count: number) string {
+    var out: string[] = []
+    for out.length < count { out.push("$" + (out.length + 1)) }
+    return join(out, ", ")
+}
+
+func idsOf(rows: Json[]) Json[] {
+    var out: Json[] = []
+    for row in rows { out.push(row.get("id")) }
+    return out
+}
+
+struct Feed {
+    body: Json
+    problem: string
+}
+
+// Whoever asked has been checked against the source's own permission, so the
+// feeds are read as the app with that one permission and nothing personal.
+func feedReader(orgId: string) Principal {
+    var who = emptyPrincipal()
+    who.authenticated = true
+    who.kind = "system"
+    who.orgId = orgId
+    who.permissions = ["resources:read"]
+    return who
+}
+
+func readFeed(asked: Asked, path: string, tables: string[]) Feed {
+    if asked.ctx.act == null { return Feed { body: Json {}, problem: "its feed cannot be read here" } }
+    act := asked.ctx.act
+    reply := act(feedReader(asked.orgId), "GET", "/api/org/" + asked.orgId + path, jsonValue(null))
+    body := readJson(reply.bodyText())
+    if reply.status() != 200 || !body.present() { return Feed { body: Json {}, problem: body.text("error") != "" ? body.text("error") : "its feed answered " + reply.status() } }
+    return Feed { body, problem: unreadable(asked.ctx.db, tables) }
+}
+
+// The feeds answer with nothing when the database does not, and nothing must
+// never pass for a clean result.
+func unreadable(db: SqlDb, tables: string[]) string {
+    for table in tables {
+        found := findRow(db, "SELECT 1 AS answered FROM " + table + " LIMIT 1", [])
+        if found.problem != "" { return found.problem }
+    }
+    return ""
+}
+
+// ---------------------------------------------------------------------------
+// The organization as it stands
+// ---------------------------------------------------------------------------
+
+func accessReviewEvidence(asked: Asked) Evidence {
+    id := "access-review"
+    feed := readFeed(asked, "/access-review", ["accounts", "resources", "posture_dismissals"])
+    if feed.problem != "" { return unread(id, feed.problem) }
+    // Without the requests the rest still stands, and says nothing of grants.
+    review := unreadable(asked.ctx.db, ["jit_access_requests"]) == "" ? feed.body : feed.body.dropKey("jitGrantIssues")
+    counts := review.get("counts")
+    severe := counts.num("critical") + counts.num("high")
+    stuck := review.rows("jitGrantIssues").length
+    people := review.rows("principals").length
+    var gaps: string[] = []
+    if severe > 0 { gaps.push(severe + " critical or high access finding(s) are open") }
+    if stuck > 0 { gaps.push(stuck + " just-in-time grant(s) did not end cleanly") }
+    return evidence(id, Finding {
+        nothing: people == 0 ? "No principals are synced from any connected account." : "",
+        summary: people + " principal(s) reviewed; " + review.num("totalCount") + " open finding(s), " + review.num("dismissedCount") + " accepted.",
+        metrics: [
+            counted("principals", "Principals", people), metric("open", "Open findings", review.get("totalCount")), metric("critical", "Critical", counts.get("critical")), metric("high", "High", counts.get("high")),
+            metric("accepted", "Accepted risks", review.get("dismissedCount")), metric("unknownActivity", "Principals with no usage evidence", review.get("unknownActivityCount")), metric("staleDays", "Staleness window (days)", review.get("staleDays"))
+        ],
+        gaps, itemCount: review.rows("findings").length + review.rows("dismissed").length, csv: formatAccessReviewCsv(review), json: review
+    })
+}
+
+func postureEvidence(asked: Asked) Evidence {
+    id := "posture"
+    read := readFeed(asked, "/posture", ["accounts", "resources", "posture_dismissals"])
+    if read.problem != "" { return unread(id, read.problem) }
+    feed := read.body
+    counts := feed.get("counts")
+    severe := counts.num("critical") + counts.num("high")
+    var gaps: string[] = []
+    if severe > 0 { gaps.push(severe + " critical or high posture finding(s) are open") }
+    var rows: Json[][] = []
+    keys := ["severity", "category", "title", "displayName", "resourceTypeName", "accountName", "pluginName", "resourceId"]
+    for decision in ["open", "accepted"] {
+        for f in feed.rows(decision == "open" ? "findings" : "dismissed") {
+            var row: Json[] = [jsonValue(decision)]
+            for cell in cells(f, keys) { row.push(cell) }
+            row.push(decision == "accepted" ? f.get("reason") : jsonValue(null))
+            rows.push(row)
+        }
+    }
+    return evidence(id, Finding {
+        nothing: "", summary: feed.num("totalCount") + " open posture finding(s), " + feed.num("dismissedCount") + " accepted as known risks.",
+        metrics: [
+            metric("open", "Open findings", feed.get("totalCount")), metric("critical", "Critical", counts.get("critical")), metric("high", "High", counts.get("high")), metric("medium", "Medium", counts.get("medium")),
+            metric("low", "Low", counts.get("low")), metric("accepted", "Accepted risks", feed.get("dismissedCount"))
+        ],
+        gaps, itemCount: rows.length, csv: toCsv(["Decision", "Severity", "Category", "Rule", "Resource", "Type", "Account", "Plugin", "Resource id", "Accepted reason"], rows), json: feed
+    })
+}
+
+func assetPlace(at: Json) string {
+    kind := at.text("kind")
+    if kind == "resource" {
+        name := at.get("displayName").present() ? at.text("displayName") : at.text("resourceId")
+        return at.text("pluginId") + " " + at.text("resourceTypeId") + " " + name + (at.text("field") != "" ? " (" + at.text("field") + ")" : "")
+    }
+    if kind == "endpoint" { return at.text("protocol") + "://" + at.text("host") + ":" + at.text("port") }
+    if kind == "held-key" { return at.text("store") + " " + (at.get("label").present() ? at.text("label") : at.text("id")) }
+    return at.text("path") + ":" + at.text("line")
+}
+
+func assetRecord(asset: Json, decision: string) Json {
+    said := asset.get("dismissal")
+    orNull := (key: string) => said.get(key).present() ? said.get(key) : jsonValue(null)
+    return Json {
+        key: asset.get("key"), decision, status: asset.get("status"), priority: asset.get("priority"), source: asset.get("source"), algorithm: asset.get("label"), usage: asset.get("usage"), confidence: asset.get("confidence"),
+        location: assetPlace(asset.get("location")), acceptedAt: orNull("dismissedAt"), acceptedBy: orNull("dismissedBy"), acceptedReason: orNull("reason")
+    }
+}
+
+// SSH keys are left out: they are named only to people who may read them, and
+// at priority 3 they never decide whether there is a gap.
+func cryptoEvidence(asked: Asked) Evidence {
+    id := "crypto-inventory"
+    held := buildCryptoInventory(asked.ctx, asked.orgId, false)
+    problem := unreadable(asked.ctx.db, ["accounts", "resources", "crypto_dismissals", "crypto_endpoints"])
+    if problem != "" { return unread(id, problem) }
+    live := held.rows("assets")
+    accepted := held.rows("dismissed")
+    urgent := (asset: Json) => asset.text("status") == "vulnerable" && asset.num("priority") == 1
+    counts := countAssets(live, ["infrastructure", "endpoint", "held-key"])
+    byStatus := counts.get("byStatus")
+    at := held.get("endpoints")
+    probed := at.get("byStatus")
+    endpoints := Json {
+        total: at.get("total"), hybridOrPq: probed.num("hybrid") + probed.num("pq"), vulnerable: probed.get("vulnerable"), unreachable: probed.get("unreachable"), notProbed: probed.get("not-probed"), discoveredOmitted: at.get("discoveredOmitted")
+    }
+    nist := cryptoTimeline().get("nist")
+    timeline := Json { source: nist.get("source").get("name"), deprecatedAfter: nist.get("deprecatedAfter"), disallowedAfter: nist.get("disallowedAfter") }
+    var records: Json[] = []
+    for asset in live { records.push(assetRecord(asset, "open")) }
+    for asset in accepted { records.push(assetRecord(asset, "accepted")) }
+    open := countOf(live, urgent)
+    var gaps: string[] = []
+    if open > 0 { gaps.push(open + " quantum-vulnerable key exchange or encryption asset(s) are neither migrated nor accepted") }
+    var rows: Json[][] = []
+    for r in records { rows.push(cells(r, ["decision", "status", "priority", "algorithm", "usage", "source", "location", "confidence", "key", "acceptedAt", "acceptedBy", "acceptedReason"])) }
+    return evidence(id, Finding {
+        nothing: records.length == 0 && at.num("total") == 0 ? "No cryptography is inventoried: no synced resource states an algorithm and no endpoint is listed." : "",
+        summary: counts.num("total") + " cryptography asset(s) inventoried, " + byStatus.num("vulnerable") + " quantum-vulnerable; " + open + " of those are key exchange or encryption still open, " + accepted.length + " accepted.",
+        metrics: [
+            metric("assets", "Assets inventoried", counts.get("total")), metric("vulnerable", "Quantum-vulnerable", byStatus.get("vulnerable")), counted("vulnerablePriority1", "Quantum-vulnerable key exchange or encryption, open", open),
+            metric("hybrid", "Hybrid", byStatus.get("hybrid")), metric("pq", "Post-quantum", byStatus.get("pq")), metric("unknown", "Not classified", byStatus.get("unknown")), counted("accepted", "Accepted risks", accepted.length),
+            metric("endpoints", "Endpoints listed", endpoints.get("total")), metric("endpointsHybrid", "Endpoints with hybrid or post-quantum key exchange", endpoints.get("hybridOrPq")),
+            metric("endpointsUnreachable", "Endpoints the last probe did not reach", endpoints.get("unreachable")), metric("probing", "Endpoint probing", jsonValue(held.flag("probingEnabled") ? "on" : "off")),
+            metric("timeline", "Deprecated after / disallowed after (" + timeline.text("source") + ")", jsonValue(timeline.text("deprecatedAfter") + " / " + timeline.text("disallowedAfter")))
+        ],
+        gaps, itemCount: records.length,
+        csv: toCsv(["Decision", "Status", "Priority", "Algorithm", "Usage", "Source", "Location", "Confidence", "Asset key", "Accepted at", "Accepted by", "Accepted reason"], rows),
+        json: Json {
+            counts, vulnerablePriority1: open, unknown: byStatus.get("unknown"), accepted: accepted.length, acceptedVulnerablePriority1: countOf(accepted, urgent), endpoints, probingEnabled: held.flag("probingEnabled"), timeline,
+            assets: jsonValue(records), generatedAt: held.get("generatedAt")
+        }
+    })
+}
+
+func fixTarget(severity: string) number { return severity == "critical" ? 15 : (severity == "high" ? 30 : (severity == "medium" ? 90 : (severity == "low" ? 180 : 0))) }
+
+func seenAt(finding: Json) Json { return finding.get("firstSeenAt").present() ? finding.get("firstSeenAt") : finding.get("collectedAt") }
+
+func vulnerabilityEvidence(asked: Asked) Evidence {
+    id := "vulnerabilities"
+    read := readFeed(asked, "/vulnerabilities", ["accounts", "resources", "account_vulnerability_findings", "vulnerability_dismissals", "account_vulnerability_polls"])
+    if read.problem != "" { return unread(id, read.problem) }
+    logged := findRows(
+        asked.ctx.db,
+        "SELECT advisory_id, severity, account_id, artifact_kind, artifact_name, first_seen_at, resolved_at FROM vulnerability_resolutions WHERE organization_id = $1 AND resolved_at >= $2 AND resolved_at < $3 ORDER BY resolved_at DESC LIMIT " + MOST_ROWS,
+        [jsonValue(asked.orgId), jsonValue(isoFromMillis(asked.startMs)), jsonValue(isoFromMillis(asked.endMs))]
+    )
+    if logged.problem != "" { return unread(id, logged.problem) }
+    var fixed: Json[] = []
+    for r in logged.rows {
+        fixed.push(Json {
+            advisoryId: r.get("advisory_id"), severity: r.get("severity"), accountId: r.get("account_id"), artifactKind: r.get("artifact_kind"), artifactName: r.get("artifact_name"),
+            firstSeenAt: timeOrNull(r, "first_seen_at"), resolvedAt: timeOrNull(r, "resolved_at")
+        })
+    }
+    // Which services an artifact belongs to is for the screen only.
+    var findings: Json[] = []
+    for f in read.body.rows("findings") { findings.push(f.dropKey("services")) }
+    sources := read.body.rows("sources")
+
+    severities := ["critical", "high", "medium", "low", "unknown"]
+    var bySeverity: Json[] = []
+    var gaps: string[] = []
+    for severity in severities {
+        target := fixTarget(severity)
+        limited := (n: number) => target > 0 ? jsonValue(n) : jsonValue(null)
+        var open = 0
+        var openRunning = 0
+        var overdue = 0
+        var overdueRunning = 0
+        for f in findings {
+            if f.text("severity") != severity { continue }
+            running := f.rows("running").length > 0
+            open = open + 1
+            if running { openRunning = openRunning + 1 }
+            if target > 0 && max(0, (asked.nowMs - isoMillis(seenAt(f).asText())) / DAY_MS) > target {
+                overdue = overdue + 1
+                if running { overdueRunning = overdueRunning + 1 }
+            }
+        }
+        var days: number[] = []
+        var late = 0
+        for r in fixed {
+            said := includes(severities, r.text("severity")) ? r.text("severity") : "unknown"
+            if said != severity { continue }
+            took := between(r.get("firstSeenAt"), r.get("resolvedAt")) / DAY_MS
+            days.push(max(0, took))
+            if target > 0 && took > target { late = late + 1 }
+        }
+        bySeverity.push(Json { severity, open, openRunning, overdue: limited(overdue), overdueRunning: limited(overdueRunning), fixed: days.length, medianDaysToFix: roundedMedian(days), fixedLate: limited(late), targetDays: limited(target) })
+        if (severity == "critical" || severity == "high") && overdueRunning > 0 { gaps.push(overdueRunning + " running " + severity + " finding(s) open longer than the " + target + "-day fix target") }
+    }
+    var ages: number[] = []
+    var oldest = 0
+    atRisk := dict<bool>()
+    for f in findings {
+        age := max(0, (asked.nowMs - isoMillis(seenAt(f).asText())) / DAY_MS)
+        if age >= 0 {
+            ages.push(age)
+            oldest = max(oldest, age)
+        }
+        if f.text("severity") == "critical" || f.text("severity") == "high" { for at in f.rows("running") { atRisk.put(at.text("resourceId"), true) } }
+    }
+    running := countOf(findings, (f: Json) => f.rows("running").length > 0)
+    exploited := countOf(findings, (f: Json) => f.rows("running").length > 0 && f.get("kev").present())
+    failing := countOf(sources, (s: Json) => s.get("error").present())
+    if exploited > 0 { gaps.push(exploited + " running finding(s) are on the CISA Known Exploited list") }
+    if failing > 0 { gaps.push(failing + " scanner(s) failed their most recent read") }
+    summary := Json {
+        scannerCount: sources.length, failingScanners: failing, totalOpen: findings.length, totalOpenRunning: running, kevRunning: exploited, runningResourcesAtRisk: atRisk.size(),
+        medianOpenAgeDays: roundedMedian(ages), oldestOpenAgeDays: ages.length > 0 ? jsonValue(round(oldest)) : jsonValue(null), bySeverity: jsonValue(bySeverity)
+    }
+    var metrics = [
+        counted("scanners", "Connected scanners", sources.length), counted("open", "Open findings", findings.length), counted("openRunning", "Open on running artifacts", running),
+        counted("openNotRunning", "Open on artifacts not running", findings.length - running), counted("runningResourcesAtRisk", "Running resources with critical or high", atRisk.size()),
+        counted("kevRunning", "Running and known exploited", exploited), metric("medianOpenAge", "Median age of open findings (days)", summary.get("medianOpenAgeDays"))
+    ]
+    for row in bySeverity {
+        severity := row.text("severity")
+        if severity == "unknown" { continue }
+        metrics.push(metric(severity + "Open", severity + " open (running)", jsonValue(row.num("open") + " (" + row.num("openRunning") + ")")))
+        metrics.push(metric(severity + "Overdue", severity + " past " + row.num("targetDays") + "-day target", row.get("overdue")))
+        metrics.push(metric(severity + "Fixed", severity + " fixed in period", row.get("fixed")))
+        metrics.push(metric(severity + "MedianFix", severity + " median days to fix", row.get("medianDaysToFix")))
+    }
+    none := jsonValue(null)
+    var rows: Json[][] = []
+    for f in findings {
+        at := f.rows("running").length
+        age := floor((asked.nowMs - isoMillis(seenAt(f).asText())) / DAY_MS)
+        rows.push([
+            jsonValue("open"), f.get("advisoryId"), f.get("severity"), yesNo(f.get("kev").present()), yesNo(at > 0), jsonValue(at), f.get("artifact").get("kind"), f.get("artifact").get("name"), f.get("packageName"), f.get("installedVersion"),
+            f.get("fixedVersion"), f.get("accountName"), f.get("scanner"), seenAt(f), jsonValue(age), none
+        ])
+    }
+    for r in fixed {
+        rows.push([
+            jsonValue("fixed"), r.get("advisoryId"), r.get("severity"), none, none, none, r.get("artifactKind"), r.get("artifactName"), none, none, none, r.get("accountId"), none, r.get("firstSeenAt"),
+            jsonValue(floor(between(r.get("firstSeenAt"), r.get("resolvedAt")) / DAY_MS)), r.get("resolvedAt")
+        ])
+    }
+    return evidence(id, Finding {
+        nothing: sources.length == 0 ? "No vulnerability scanner is connected." : "",
+        summary: findings.length + " open finding(s), " + running + " on running artifacts; " + fixed.length + " fixed during the period.",
+        metrics, gaps, itemCount: rows.length,
+        csv: toCsv(["State", "Advisory", "Severity", "Known exploited", "Running", "Running resources", "Artifact kind", "Artifact", "Package", "Installed", "Fixed in", "Account", "Scanner", "First seen", "Age or days to fix", "Fixed at"], rows),
+        json: Json { summary, findings: jsonValue(findings), dismissedCount: read.body.get("dismissedCount"), fixed: jsonValue(fixed) }
+    })
+}
+
+func backupEvidence(asked: Asked) Evidence {
+    id := "backup-coverage"
+    read := readFeed(asked, "/backups", ["accounts", "resources", "backup_policies"])
+    if read.problem != "" { return unread(id, read.problem) }
+    coverage := read.body
+    s := coverage.get("summary")
+    severe := coverage.get("counts").num("critical") + coverage.get("counts").num("high")
+    var gaps: string[] = []
+    if severe > 0 { gaps.push(severe + " critical or high backup finding(s) (unprotected data, recovery point breaches, short retention)") }
+    var rows: Json[][] = []
+    for r in coverage.rows("resources") { rows.push(cells(r, ["displayName", "resourceTypeName", "accountName", "state", "resourceId"])) }
+    return evidence(id, Finding {
+        nothing: s.num("statefulCount") == 0 ? "No stateful resources that declare backup coverage are synced." : "",
+        summary: s.num("protectedCount") + " of " + s.num("statefulCount") + " stateful resource(s) protected; " + s.num("unprotectedCount") + " unprotected, " + s.num("unknownCount") + " could not be assessed.",
+        metrics: [
+            metric("stateful", "Stateful resources", s.get("statefulCount")), metric("protected", "Protected", s.get("protectedCount")), metric("unprotected", "Unprotected", s.get("unprotectedCount")),
+            metric("unknown", "Could not assess", s.get("unknownCount")), metric("backups", "Backups in inventory", s.get("backupCount")), metric("findings", "Open findings", coverage.get("totalCount"))
+        ],
+        gaps, itemCount: rows.length, csv: toCsv(["Resource", "Type", "Account", "State", "Resource id"], rows), json: coverage
+    })
+}
+
+// Read from the tables: the scorecards screen creates a first scorecard when
+// there is none, and looking for evidence must not.
+func scorecardEvidence(asked: Asked) Evidence {
+    id := "scorecards"
+    db := asked.ctx.db
+    org := [jsonValue(asked.orgId)]
+    stored := findRows(db, "SELECT id, name, levels, applicable_tiers, enabled FROM scorecards WHERE organization_id = $1 ORDER BY name", org)
+    if stored.problem != "" { return unread(id, stored.problem) }
+    known := findRows(db, "SELECT id, name, tier, owner_team FROM services WHERE organization_id = $1 ORDER BY name", org)
+    if known.problem != "" { return unread(id, known.problem) }
+    graded := findRows(db, "SELECT scorecard_id, service_id, score, level, check_results, evaluated_at FROM scorecard_results WHERE organization_id = $1", org)
+    if graded.problem != "" { return unread(id, graded.problem) }
+    results := dict<Json>()
+    for r in graded.rows { results.put(r.text("scorecard_id") + ":" + r.text("service_id"), r) }
+
+    var rows: Json[] = []
+    var byCard: Json[] = []
+    var gaps: string[] = []
+    var last = 0
+    for held in stored.rows {
+        if !isTrue(held, "enabled") { continue }
+        card := Json { enabled: true, applicableTiers: jsonColumn(held, "applicable_tiers") }
+        ladder := sorted(jsonColumn(held, "levels").list(), (a: Json, b: Json) => a.num("minScore") - b.num("minScore"))
+        reached := dict<number>()
+        var scores: number[] = []
+        var services = 0
+        var notScored = 0
+        var notEvaluated = 0
+        var below = 0
+        for service in known.rows {
+            tierNow := numberOf(service.get("tier"))
+            tier := tierNow.num("n") >= 1 && tierNow.num("n") <= 4 ? tierNow.get("n") : jsonValue(null)
+            if !appliesTo(card, tier) { continue }
+            services = services + 1
+            result := results.getOr(held.text("id") + ":" + service.text("id"), Json {})
+            evaluated := result.get("service_id").present()
+            var failingChecks: Json[] = []
+            var passed = 0
+            var skipped = 0
+            for check in jsonColumn(result, "check_results").list() {
+                said := check.text("status")
+                if said == "pass" { passed = passed + 1 }
+                else if said == "not_applicable" { skipped = skipped + 1 }
+                else { failingChecks.push(Json { name: check.get("name"), status: check.get("status"), detail: check.get("detail") }) }
+            }
+            at := evaluated ? timeOrNull(result, "evaluated_at") : jsonValue(null)
+            atMs := at.present() ? isoMillis(at.asText()) : 0
+            last = max(last, atMs)
+            score := evaluated && result.get("score").present() ? numberOf(result.get("score")).get("n") : jsonValue(null)
+            level := evaluated && result.get("level").present() ? result.get("level") : jsonValue(null)
+            tooLow := score.present() && ladder.length > 0 && !level.present()
+            if !evaluated { notEvaluated = notEvaluated + 1 }
+            else if !score.present() { notScored = notScored + 1 }
+            else { scores.push(score.asNum()) }
+            if tooLow { below = below + 1 }
+            var levelName = jsonValue(null)
+            for step in ladder {
+                if level.present() && step.text("key") == level.asText() { levelName = step.get("name") }
+            }
+            if level.present() { reached.put(level.asText(), reached.getOr(level.asText(), 0) + 1) }
+            rows.push(Json {
+                scorecardId: held.get("id"), scorecardName: held.get("name"), serviceId: service.get("id"), serviceName: service.get("name"), tier, ownerTeam: service.get("owner_team"), score, level, levelName, belowLowestLevel: tooLow,
+                checksPassed: passed, checksFailed: failingChecks.length, checksNotApplicable: skipped, failingChecks: jsonValue(failingChecks), evaluatedAt: at, stale: at.present() && asked.nowMs - atMs > STALE_SCORE_HOURS * HOUR_MS
+            })
+        }
+        var levels: Json[] = []
+        for step in ladder { levels.push(Json { key: step.get("key"), name: step.get("name"), services: reached.getOr(step.text("key"), 0) }) }
+        byCard.push(Json {
+            scorecardId: held.get("id"), name: held.get("name"), services, scored: scores.length, notScored, notEvaluated, belowLowestLevel: below, levels: jsonValue(levels), medianScore: roundedMedian(scores)
+        })
+        if below > 0 { gaps.push(below + " service(s) are below the " + (levels.length > 0 ? levels[0].text("name") : "lowest") + " level of \"" + held.text("name") + "\"") }
+    }
+    total := (key: string) => {
+        var n = 0
+        for card in byCard { n = n + card.num(key) }
+        return n
+    }
+    stale := countOf(rows, (r: Json) => r.flag("stale"))
+    if stale > 0 { gaps.push(stale + " scorecard result(s) are more than " + STALE_SCORE_HOURS + " hours old") }
+    var failing = 0
+    for r in rows { failing = failing + r.num("checksFailed") }
+    lastAt := last > 0 ? jsonValue(isoFromMillis(last)) : jsonValue(null)
+
+    // What was recorded on each day of the period. Losing it costs these
+    // figures, not the source.
+    var readings: Json[] = []
+    for r in rowsOrLog(
+        db, "[compliance] organization grades", "SELECT day, score, grade, pillars FROM org_scorecard_snapshots WHERE organization_id = $1 AND day >= $2 AND day < $3 ORDER BY day",
+        [org[0], jsonValue(substring(isoFromMillis(asked.startMs), 0, 10)), jsonValue(substring(isoFromMillis(asked.endMs), 0, 10))]
+    ) { readings.push(Json { day: substring(r.text("day"), 0, 10), score: numberOf(r.get("score")).get("n"), grade: r.get("grade"), pillars: jsonColumn(r, "pillars") }) }
+    var lowest = Json {}
+    for r in readings { if !lowest.get("day").present() || r.num("score") < lowest.num("score") { lowest = r } }
+    said := (r: Json) => r.get("day").present() ? jsonValue(r.text("grade") + " " + r.text("score") + " on " + r.text("day")) : jsonValue(null)
+
+    var metrics = [
+        counted("scorecards", "Enabled scorecards", byCard.length), counted("services", "Services", known.rows.length), counted("pairs", "Services graded (per scorecard)", rows.length),
+        counted("belowLowestLevel", "Below the lowest level", total("belowLowestLevel")), counted("notScored", "Not scored (no check applies)", total("notScored")), counted("notEvaluated", "Not evaluated yet", total("notEvaluated")),
+        counted("failingChecks", "Failing checks", failing), counted("stale", "Results older than 48 hours", stale), metric("lastEvaluated", "Last evaluated", lastAt),
+        metric("orgGrade", "Org grade (latest daily reading in period)", said(readings.length > 0 ? readings[readings.length - 1] : Json {})), metric("orgGradeLowest", "Lowest org grade in period", said(lowest)),
+        counted("orgGradeReadings", "Org grade daily readings in period", readings.length)
+    ]
+    for card in byCard {
+        var steps: string[] = []
+        for step in card.rows("levels") { steps.push(step.text("name") + " " + step.num("services")) }
+        metrics.push(metric("scorecard:" + card.text("scorecardId"), card.text("name") + ": " + (steps.length > 0 ? join(steps, ", ") : "no levels"), card.get("medianScore").present() ? jsonValue("median " + card.text("medianScore")) : jsonValue(null)))
+    }
+    var lines: Json[][] = []
+    for r in rows {
+        var failures: string[] = []
+        for c in r.rows("failingChecks") { failures.push(c.text("name") + (c.text("status") == "error" ? " (could not evaluate)" : "") + (c.text("detail") != "" ? ": " + c.text("detail") : "")) }
+        lines.push([
+            r.get("scorecardName"), r.get("serviceName"), r.get("tier"), r.get("ownerTeam"), r.get("score"), r.get("levelName").present() ? r.get("levelName") : r.get("level"), yesNo(r.flag("belowLowestLevel")), r.get("checksPassed"),
+            r.get("checksFailed"), r.get("checksNotApplicable"), jsonValue(join(failures, "; ")), r.get("evaluatedAt"), yesNo(r.flag("stale")), r.get("serviceId")
+        ])
+    }
+    return evidence(id, Finding {
+        nothing: byCard.length == 0 ? "No scorecard is enabled." : (rows.length == 0 ? "No service falls under an enabled scorecard." : ""),
+        summary: rows.length + " service grade(s) across " + byCard.length + " scorecard(s); " + total("belowLowestLevel") + " below the lowest level, " + failing + " failing check(s).",
+        metrics, gaps, itemCount: rows.length,
+        csv: toCsv(["Scorecard", "Service", "Tier", "Owner team", "Score", "Level", "Below lowest level", "Checks passed", "Checks failing", "Checks not applicable", "Failing checks", "Evaluated at", "Stale", "Service id"], lines),
+        json: Json {
+            scorecardCount: byCard.length, serviceCount: known.rows.length, pairs: rows.length, scored: total("scored"), notScored: total("notScored"), notEvaluated: total("notEvaluated"), belowLowestLevel: total("belowLowestLevel"), stale,
+            failingChecks: failing, lastEvaluatedAt: lastAt, byScorecard: jsonValue(byCard), rows: jsonValue(rows), orgGradeReadings: jsonValue(readings)
+        }
+    })
+}
+
+// Numbers arrive as text from some columns.
+func numberOf(value: Json) Json { return Json { n: value.kind() == "string" ? jsonValue(parseNumber(value.asText())) : value } }
+
+// ---------------------------------------------------------------------------
+// What happened in the period
+// ---------------------------------------------------------------------------
+
+func drillEvidence(asked: Asked) Evidence {
+    id := "restore-drills"
+    read := readFeed(asked, "/backups/drills", ["accounts", "resources", "backup_policies", "restore_drills"])
+    if read.problem != "" { return unread(id, read.problem) }
+    log := readLog(asked, "restoreDrills", [], during("performed_at"), "performed_at")
+    if log.problem != "" { return unread(id, log.problem) }
+    standing := read.body
+    s := standing.get("summary")
+    names := dict<Json>()
+    for r in standing.rows("rows") { names.put(r.text("resourceId"), r.get("resourceName")) }
+    var gaps: string[] = []
+    if s.num("failedCount") > 0 { gaps.push(s.num("failedCount") + " resource(s) whose most recent drill failed") }
+    if s.num("neverCount") > 0 { gaps.push(s.num("neverCount") + " protected resource(s) have never been restore-tested") }
+    if s.num("staleCount") > 0 { gaps.push(s.num("staleCount") + " resource(s) last verified more than " + standing.num("validDays") + " days ago") }
+    var rows: Json[][] = []
+    for d in log.rows {
+        rows.push([d.get("performedAt"), names.getOr(d.text("resourceId"), jsonValue(null)), d.get("resourceId"), d.get("outcome"), d.get("rtoMinutes"), d.get("restoredFrom"), d.get("notes")])
+    }
+    return evidence(id, Finding {
+        nothing: s.num("eligibleCount") == 0 && rows.length == 0 ? "No protected resources and no restore drills recorded." : "",
+        summary: rows.length + " drill(s) performed during the period; " + s.num("verifiedCount") + " of " + s.num("eligibleCount") + " protected resource(s) currently verified.",
+        metrics: [
+            counted("drills", "Drills in period", rows.length), metric("eligible", "Protected resources", s.get("eligibleCount")), metric("verified", "Verified", s.get("verifiedCount")), metric("stale", "Verification stale", s.get("staleCount")),
+            metric("failed", "Last drill failed", s.get("failedCount")), metric("never", "Never tested", s.get("neverCount")), metric("medianRto", "Median measured recovery time (min)", s.get("medianRtoMinutes")),
+            metric("worstRto", "Slowest measured recovery time (min)", s.get("worstRtoMinutes"))
+        ],
+        gaps, itemCount: rows.length, csv: toCsv(["Performed at", "Resource", "Resource id", "Outcome", "Recovery time (min)", "Restored from", "Notes"], rows), json: Json { standing, drills: jsonValue(log.rows) }
+    })
+}
+
+func firstOf(row: Json, keys: string[]) Json {
+    for key in keys { if row.get(key).present() { return row.get(key) } }
+    return jsonValue(null)
+}
+
+func jitEvidence(asked: Asked) Evidence {
+    id := "jit-access"
+    log := readLog(asked, "jitAccessRequests", [], during("created_at"), "created_at")
+    if log.problem != "" { return unread(id, log.problem) }
+    held := findRow(asked.ctx.db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM jit_access_policies WHERE organization_id = $1 AND enabled = TRUE", [jsonValue(asked.orgId)])
+    if held.problem != "" { return unread(id, held.problem) }
+    issues := lingering(asked.ctx.db, asked.orgId, asked.nowMs)
+    requests := log.rows
+    policies := held.row.num("n")
+    granted := countOf(requests, (r: Json) => r.get("grantedAt").present() && !r.flag("preexisting"))
+    denied := countOf(requests, (r: Json) => r.text("status") == "denied")
+    var gaps: string[] = []
+    if issues.length > 0 { gaps.push(issues.length + " grant(s) were not removed cleanly at expiry") }
+    var rows: Json[][] = []
+    for r in requests {
+        rows.push([
+            r.get("createdAt"), firstOf(r, ["userName", "userEmail", "userId"]), firstOf(r, ["accountName", "accountId"]), r.get("scopeName"), r.get("roleName"), r.get("principalName"), r.get("reason"), r.get("ticket"),
+            jsonValue(r.num("durationMinutes") + r.num("extendedMinutes")), r.get("status"), r.get("decidedByName"), r.get("decidedAt"), yesNo(r.flag("selfApproved")), r.get("grantedAt"), r.get("grantExpiresAt"), r.get("endedAt"), r.get("endReason")
+        ])
+    }
+    return evidence(id, Finding {
+        nothing: policies == 0 && requests.length == 0 ? "No just-in-time access policies are configured." : "",
+        summary: requests.length + " request(s) during the period: " + granted + " granted, " + denied + " denied.",
+        metrics: [
+            counted("policies", "Enabled policies", policies), counted("requests", "Requests in period", requests.length), counted("granted", "Granted", granted), counted("denied", "Denied", denied),
+            counted("selfApproved", "Self-approved during an incident", countOf(requests, (r: Json) => r.flag("selfApproved"))), counted("grantIssues", "Grants not removed cleanly", issues.length)
+        ],
+        gaps, itemCount: requests.length,
+        csv: toCsv(["Requested at", "Requester", "Account", "Scope", "Role", "Principal", "Reason", "Ticket", "Minutes", "Status", "Decided by", "Decided at", "Self-approved", "Granted at", "Expires at", "Ended at", "End reason"], rows),
+        json: Json { requests: jsonValue(requests), grantIssues: jsonValue(issues), policyCount: policies }
+    })
+}
+
+struct Tally {
+    name: string
+    n: number
+}
+
+func auditEvidence(asked: Asked) Evidence {
+    id := "audit-log"
+    args := [jsonValue(asked.orgId), jsonValue(isoFromMillis(asked.startMs)), jsonValue(isoFromMillis(asked.endMs))]
+    all := findRow(asked.ctx.db, "SELECT CAST(COUNT(*) AS double precision) AS n FROM audit_logs t WHERE t.organization_id = $1 AND " + during("created_at"), args)
+    if all.problem != "" { return unread(id, all.problem) }
+    keys := ["createdAt", "action", "entityType", "entityId", "userId", "apiKeyId", "ipAddress"]
+    log := findRows(
+        asked.ctx.db,
+        "SELECT " + columnsOf("auditLogs", keys) + ", u.display_name AS user_name, u.email AS user_email FROM audit_logs t LEFT JOIN users u ON u.id = t.user_id WHERE t.organization_id = $1 AND " + during("created_at") + " ORDER BY t.created_at DESC LIMIT " + MOST_ROWS,
+        args
+    )
+    if log.problem != "" { return unread(id, log.problem) }
+    actors := dict<bool>()
+    byAction := dict<number>()
+    var entries: Json[] = []
+    var rows: Json[][] = []
+    for row in log.rows {
+        r := wire("auditLogs", keys, row).merge(Json { userName: row.get("user_name"), userEmail: row.get("user_email") })
+        entries.push(r)
+        if r.text("userId") != "" { actors.put(r.text("userId"), true) } else if r.text("apiKeyId") != "" { actors.put("key:" + r.text("apiKeyId"), true) }
+        byAction.put(r.text("action"), byAction.getOr(r.text("action"), 0) + 1)
+        rows.push([r.get("createdAt"), firstOf(r, ["userName", "userId"]), r.get("userEmail"), r.get("apiKeyId"), r.get("action"), r.get("entityType"), r.get("entityId"), r.get("ipAddress")])
+    }
+    var tallies: Tally[] = []
+    for name in byAction.keys() { tallies.push(Tally { name, n: byAction.getOr(name, 0) }) }
+    var top: string[] = []
+    for t in sorted(tallies, (a: Tally, b: Tally) => b.n - a.n) { if top.length < 5 { top.push(t.name + " (" + t.n + ")") } }
+    total := all.row.num("n")
+    return evidence(id, Finding {
+        nothing: total == 0 ? "No audited changes were recorded during the period." : "",
+        summary: total + " audited change(s) by " + actors.size() + " actor(s) during the period.",
+        metrics: [
+            counted("entries", "Entries in period", total), counted("actors", "Distinct actors", actors.size()), counted("included", "Entries included in this pack", rows.length),
+            metric("topActions", "Most frequent actions", top.length > 0 ? jsonValue(join(top, ", ")) : jsonValue(null))
+        ],
+        gaps: [], itemCount: rows.length, csv: toCsv(["Time", "Actor", "Actor email", "API key", "Action", "Entity type", "Entity id", "IP address"], rows), json: Json { totalCount: total, entries: jsonValue(entries) }
+    })
+}
+
+func changeEvidence(asked: Asked) Evidence {
+    id := "change-timeline"
+    kinds := findRows(
+        asked.ctx.db, "SELECT t.change_kind, CAST(COUNT(*) AS double precision) AS n FROM resource_changes t WHERE t.organization_id = $1 AND " + during("created_at") + " GROUP BY t.change_kind",
+        [jsonValue(asked.orgId), jsonValue(isoFromMillis(asked.startMs)), jsonValue(isoFromMillis(asked.endMs))]
+    )
+    if kinds.problem != "" { return unread(id, kinds.problem) }
+    log := readLog(asked, "resourceChanges", ["createdAt", "changeKind", "displayName", "resourceId", "resourceTypeId", "pluginId", "accountId", "diff", "revertedAt"], during("created_at"), "created_at")
+    if log.problem != "" { return unread(id, log.problem) }
+    var counts = Json { created: 0, updated: 0, deleted: 0 }
+    var total = 0
+    for k in kinds.rows {
+        counts = counts.set(k.text("change_kind"), k.num("n"))
+        total = total + k.num("n")
+    }
+    var rows: Json[][] = []
+    for r in log.rows {
+        var fields: string[] = []
+        for d in r.rows("diff") { fields.push(d.text("field")) }
+        rows.push([r.get("createdAt"), r.get("changeKind"), r.get("displayName"), r.get("resourceId"), r.get("resourceTypeId"), r.get("pluginId"), r.get("accountId"), jsonValue(join(fields, ", ")), r.get("revertedAt")])
+    }
+    return evidence(id, Finding {
+        nothing: total == 0 ? "No resource changes were recorded during the period." : "",
+        summary: total + " resource change(s) recorded: " + counts.num("created") + " created, " + counts.num("updated") + " changed, " + counts.num("deleted") + " deleted.",
+        metrics: [
+            counted("total", "Changes in period", total), metric("created", "Created", counts.get("created")), metric("updated", "Changed", counts.get("updated")), metric("deleted", "Deleted", counts.get("deleted")),
+            counted("reverted", "Reverted through Infrawrench", countOf(log.rows, (r: Json) => r.get("revertedAt").present())), counted("retention", "Feed retention (days)", 90)
+        ],
+        gaps: [], itemCount: rows.length, csv: toCsv(["Time", "Kind", "Resource", "Resource id", "Type", "Plugin", "Account id", "Fields changed", "Reverted at"], rows), json: Json { counts, changes: jsonValue(log.rows) }
+    })
+}
+
+func freezeEvidence(asked: Asked) Evidence {
+    id := "change-freezes"
+    keys := ["id", "name", "reason", "startsAt", "endsAt", "active", "createdAt"]
+    found := findRows(
+        asked.ctx.db,
+        "SELECT " + columnsOf("changeFreezes", keys) + ", u.display_name AS opened_by FROM change_freezes t LEFT JOIN users u ON u.id = t.created_by_user_id WHERE t.organization_id = $1 AND " + overlapping("starts_at", "ends_at") + " ORDER BY t.starts_at DESC LIMIT " + MOST_ROWS,
+        [jsonValue(asked.orgId), jsonValue(isoFromMillis(asked.startMs)), jsonValue(isoFromMillis(asked.endMs))]
+    )
+    if found.problem != "" { return unread(id, found.problem) }
+    var freezes: Json[] = []
+    var rows: Json[][] = []
+    for row in found.rows {
+        held := wire("changeFreezes", keys, row)
+        r := held.dropKey("createdAt").merge(Json { createdByName: row.get("opened_by"), createdAt: held.get("createdAt") })
+        freezes.push(r)
+        rows.push([r.get("name"), r.get("reason"), r.get("startsAt"), r.get("endsAt"), yesNo(r.flag("active")), r.get("createdByName")])
+    }
+    return evidence(id, Finding {
+        nothing: rows.length == 0 ? "No change freezes were in effect during the period." : "", summary: rows.length + " change freeze(s) in effect during the period.",
+        metrics: [counted("freezes", "Freezes in period", rows.length), counted("active", "Active now", countOf(freezes, (r: Json) => r.flag("active")))],
+        gaps: [], itemCount: rows.length, csv: toCsv(["Name", "Reason", "Starts", "Ends", "Active", "Opened by"], rows), json: jsonValue(freezes)
+    })
+}
+
+func recordingEvidence(asked: Asked) Evidence {
+    id := "session-recordings"
+    held := findRow(asked.ctx.db, "SELECT enabled, capture_input, retention_days FROM org_session_recording_settings WHERE organization_id = $1", [jsonValue(asked.orgId)])
+    if held.problem != "" { return unread(id, held.problem) }
+    log := readLog(asked, "sshSessionRecordings", ["id", "userName", "host", "username", "resourceId", "status", "hasInput", "startedAt", "endedAt"], during("started_at"), "started_at")
+    if log.problem != "" { return unread(id, log.problem) }
+    on := isTrue(held.row, "enabled")
+    days := held.row.present() ? held.row.num("retention_days") : 90
+    settings := Json { enabled: on, captureInput: isTrue(held.row, "capture_input"), retentionDays: days }
+    var gaps: string[] = []
+    if !on { gaps.push("Session recording is switched off") }
+    else if days < 90 { gaps.push("Recordings are kept for " + days + " day(s), less than a typical 90-day audit window") }
+    var rows: Json[][] = []
+    for r in log.rows { rows.push([r.get("startedAt"), r.get("endedAt"), r.get("userName"), r.get("host"), r.get("username"), r.get("resourceId"), r.get("status"), yesNo(r.flag("hasInput")), r.get("id")]) }
+    return evidence(id, Finding {
+        nothing: "", summary: (on ? "Recording on, kept " + days + " day(s); " : "Recording is off; ") + rows.length + " session(s) recorded during the period.",
+        metrics: [
+            metric("enabled", "Recording enabled", yesNo(on)), metric("captureInput", "Input captured", yesNo(settings.flag("captureInput"))), counted("retentionDays", "Retention (days)", days),
+            counted("sessions", "Sessions in period", rows.length), counted("truncated", "Truncated at the size cap", countOf(log.rows, (r: Json) => r.text("status") == "truncated"))
+        ],
+        gaps, itemCount: rows.length, csv: toCsv(["Started", "Ended", "Member", "Host", "Login", "Resource id", "Status", "Input captured", "Recording id"], rows), json: Json { settings, sessions: jsonValue(log.rows) }
+    })
+}
+
+func incidentEvidence(asked: Asked) Evidence {
+    id := "incidents"
+    log := readLog(asked, "incidents", [], overlapping("started_at", "resolved_at"), "started_at")
+    if log.problem != "" { return unread(id, log.problem) }
+    notes := dict<number>()
+    if log.rows.length > 0 {
+        written := findRows(asked.ctx.db, "SELECT incident_id, CAST(COUNT(*) AS double precision) AS n FROM incident_notes WHERE incident_id IN (" + places(log.rows.length) + ") GROUP BY incident_id", idsOf(log.rows))
+        if written.problem != "" { return unread(id, written.problem) }
+        for n in written.rows { notes.put(n.text("incident_id"), n.num("n")) }
+    }
+    var held: Json[] = []
+    var rows: Json[][] = []
+    var mitigate: number[] = []
+    var resolve: number[] = []
+    var silent = 0
+    for r in log.rows {
+        count := notes.getOr(r.text("id"), 0)
+        over := r.get("resolvedAt").present()
+        took := over ? hoursOf(between(r.get("startedAt"), r.get("resolvedAt"))) : 0
+        if r.get("mitigatedAt").present() { mitigate.push(hoursOf(between(r.get("startedAt"), r.get("mitigatedAt")))) }
+        if over { resolve.push(took) }
+        // Somebody wrote down what happened, here or in a linked issue.
+        if over && r.text("issueUrl") == "" && count == 0 { silent = silent + 1 }
+        held.push(r.merge(Json { noteCount: count }))
+        rows.push([
+            r.get("startedAt"), r.get("title"), r.get("severity"), r.get("status"), r.get("mitigatedAt"), r.get("resolvedAt"), over ? jsonValue(took) : jsonValue(null), jsonValue(count), r.get("issueUrl"), r.get("id")
+        ])
+    }
+    open := countOf(held, (r: Json) => r.text("status") != "resolved")
+    var gaps: string[] = []
+    if silent > 0 { gaps.push(silent + " resolved incident(s) have no notes or linked follow-up issue") }
+    return evidence(id, Finding {
+        nothing: rows.length == 0 ? "No incidents were declared during the period." : "",
+        summary: rows.length + " incident(s) during the period, " + resolve.length + " resolved, " + open + " still open or mitigated.",
+        metrics: [
+            counted("incidents", "Incidents in period", rows.length), counted("sev1", "Sev 1", countOf(held, (r: Json) => r.text("severity") == "sev1")), counted("resolved", "Resolved", resolve.length),
+            counted("open", "Open or mitigated", open), metric("medianMitigate", "Median hours to mitigate", median(mitigate)), metric("medianResolve", "Median hours to resolve", median(resolve)), counted("noFollowUp", "Resolved without a follow-up", silent)
+        ],
+        gaps, itemCount: rows.length, csv: toCsv(["Started", "Title", "Severity", "Status", "Mitigated", "Resolved", "Hours to resolve", "Notes", "Follow-up issue", "Incident id"], rows), json: jsonValue(held)
+    })
+}
+
+const DISMISS_REASONS = "{\"false-positive\":\"False positive\",\"used-in-tests\":\"Used in tests\",\"wont-fix\":\"Won't fix\"}"
+
+// Only what is named here reaches a file. The feed also carries a masked hint
+// of the secret, and packs are handed to people outside the organization.
+func leakRecord(leak: Json) Json {
+    var out = Json { id: leak.get("id"), status: leak.get("status"), severity: leakSeverity(leak) }
+    for key in [
+        "tokenType", "tokenTypeLabel", "ownerPluginName", "scannerAccountName", "repository", "path", "line", "commitSha", "url", "validity", "publiclyLeaked", "detectedAt", "firstSeenAt", "matchKind", "matchConfidence",
+        "matchedAccountName", "matchedResourceName", "rotatedAt", "rotatedBy", "rotationMethod"
+    ] { out = out.set(key, leak.get(key)) }
+    out = out.set("hoursToRotate", leak.text("status") == "rotated" ? hoursToRotate(leak) : jsonValue(null))
+    for key in ["dismissedAt", "dismissedBy", "dismissedReason", "dismissedComment", "upstreamResolution", "upstreamResolvedAt"] { out = out.set(key, leak.get(key)) }
+    return out
+}
+
+func leakSeverity(leak: Json) string { return leak.text("validity") == "inactive" && leak.text("matchKind") == "none" ? "high" : "critical" }
+
+func hoursToRotate(leak: Json) Json { return leak.get("rotatedAt").present() ? jsonValue(hoursOf(max(0, between(leak.get("detectedAt"), leak.get("rotatedAt"))))) : jsonValue(null) }
+
+func leakEvidence(asked: Asked) Evidence {
+    id := "leaked-credentials"
+    first := readFeed(asked, "/leaked-secrets", ["accounts", "leaked_secrets", "leaked_secret_scans"])
+    if first.problem != "" { return unread(id, first.problem) }
+    scanners := first.body.rows("scanners")
+    statuses := ["open", "rotated", "dismissed", "resolved"]
+    var total = 0
+    for status in statuses { total = total + first.body.get("counts").num(status) }
+    var leaks = first.body.rows("leaks")
+    // One answer holds so many leaks; with more, each status is asked for.
+    if leaks.length < total {
+        have := dict<bool>()
+        for leak in leaks { have.put(leak.text("id"), true) }
+        for status in statuses {
+            more := readFeed(asked, "/leaked-secrets?status=" + status, [])
+            if more.problem != "" { return unread(id, more.problem) }
+            for leak in more.body.rows("leaks") {
+                if have.has(leak.text("id")) { continue }
+                have.put(leak.text("id"), true)
+                leaks.push(leak)
+            }
+        }
+    }
+    place := (leak: Json) => leak.text("status") == "open" ? 0 : (leak.text("status") == "rotated" ? 1 : (leak.text("status") == "resolved" ? 2 : 3))
+    leaks = sorted(leaks, (a: Json, b: Json) => place(a) != place(b) ? place(a) - place(b) : isoMillis(b.text("detectedAt")) - isoMillis(a.text("detectedAt")))
+    inside := (at: Json) => at.present() && isoMillis(at.asText()) >= asked.startMs && isoMillis(at.asText()) < asked.endMs
+    failing := countOf(scanners, (s: Json) => s.get("lastError").present())
+    var openNow = 0
+    var openCritical = 0
+    var overdue = 0
+    var openPublic = 0
+    var opened = 0
+    var rotated = 0
+    var dismissed = 0
+    var byReason = Json { "false-positive": 0, "used-in-tests": 0, "wont-fix": 0 }
+    var upstream = 0
+    var closed = 0
+    var took: number[] = []
+    var longest = jsonValue(null)
+    var records: Json[] = []
+    for leak in leaks {
+        status := leak.text("status")
+        detected := inside(leak.get("detectedAt"))
+        rotatedNow := status == "rotated" && inside(leak.get("rotatedAt"))
+        dismissedNow := status == "dismissed" && inside(leak.get("dismissedAt"))
+        closedNow := inside(leak.get("upstreamResolvedAt"))
+        if detected { opened = opened + 1 }
+        if status == "open" {
+            openNow = openNow + 1
+            if leak.flag("publiclyLeaked") { openPublic = openPublic + 1 }
+            if leakSeverity(leak) == "critical" {
+                openCritical = openCritical + 1
+                // From when it was first seen here: a scanner connected today
+                // brings years nobody could have acted on.
+                if asked.nowMs - isoMillis(leak.text("firstSeenAt")) > ROTATION_HOURS * HOUR_MS { overdue = overdue + 1 }
+            }
+        }
+        if rotatedNow {
+            rotated = rotated + 1
+            hours := hoursToRotate(leak).asNum()
+            took.push(hours)
+            longest = jsonValue(max(longest.asNum(), hours))
+        }
+        if dismissedNow {
+            dismissed = dismissed + 1
+            reason := leak.text("dismissedReason")
+            if reason != "" { byReason = byReason.set(reason, byReason.num(reason) + 1) }
+        }
+        // Resolved by somebody else, with no time of its own.
+        if status == "resolved" && detected { upstream = upstream + 1 }
+        if closedNow { closed = closed + 1 }
+        if status == "open" || detected || rotatedNow || dismissedNow || closedNow { records.push(leakRecord(leak)) }
+    }
+    var gaps: string[] = []
+    if overdue > 0 { gaps.push(overdue + " leaked credential(s) open longer than the " + ROTATION_HOURS + "-hour rotation target") }
+    if failing > 0 { gaps.push(failing + " secret scanner(s) failed their most recent read") }
+    labels := readJson(DISMISS_REASONS)
+    middle := roundedMedian(took)
+    var metrics = [counted("scanners", "Connected secret scanners", scanners.length), counted("opened", "Detected in period", opened), counted("rotated", "Rotated in period", rotated), counted("dismissed", "Dismissed in period", dismissed)]
+    for reason in labels.keys() { metrics.push(metric("dismissed:" + reason, "Dismissed as " + toLower(labels.text(reason)), byReason.get(reason))) }
+    for m in [
+        counted("resolvedUpstream", "Resolved on the scanner", upstream), counted("closedUpstream", "Closed on the scanner by Infrawrench", closed), metric("medianRotate", "Median hours from detection to rotation", middle),
+        metric("maxRotate", "Longest hours from detection to rotation", longest), counted("openNow", "Open at generation time", openNow), counted("overdue", "Open longer than the " + ROTATION_HOURS + "-hour target", overdue),
+        counted("openPublic", "Open and found in a public place", openPublic)
+    ] { metrics.push(m) }
+    if leaks.length < total { metrics.push(metric("included", "Leaks read (of total)", jsonValue(leaks.length + " of " + total))) }
+    var rows: Json[][] = []
+    for r in records {
+        rows.push([
+            r.get("status"), r.get("severity"), r.get("tokenTypeLabel"), r.get("ownerPluginName"), r.get("scannerAccountName"), r.get("repository"), r.get("path"), r.get("line"), r.get("commitSha"), r.get("validity"), yesNo(r.flag("publiclyLeaked")),
+            r.get("detectedAt"), r.get("firstSeenAt"), r.get("matchedAccountName"), r.get("matchedResourceName"), r.get("matchConfidence"), r.get("rotatedAt"), r.get("rotatedBy"), r.get("rotationMethod"), r.get("hoursToRotate"), r.get("dismissedAt"),
+            r.get("dismissedBy"), labels.get(r.text("dismissedReason")), r.get("dismissedComment"), r.get("upstreamResolvedAt"), r.get("upstreamResolution"), r.get("url")
+        ])
+    }
+    var read: Json[] = []
+    for s in scanners {
+        read.push(Json { accountName: s.get("accountName"), pluginId: s.get("pluginId"), label: s.get("label"), lastScannedAt: s.get("lastScannedAt"), lastError: s.get("lastError"), lastPartial: s.get("lastPartial").present() ? s.get("lastPartial") : jsonValue(false) })
+    }
+    return evidence(id, Finding {
+        nothing: scanners.length == 0 && records.length == 0 ? "No secret scanner is connected." : "",
+        summary: opened + " leak(s) detected during the period, " + rotated + " rotated and " + dismissed + " dismissed; " + openNow + " open at generation time.",
+        metrics, gaps, itemCount: records.length,
+        csv: toCsv(
+            [
+                "Status", "Severity", "Token type", "Issuer", "Scanner account", "Repository", "Path", "Line", "Commit", "Validity", "Public", "Detected", "First seen", "Matched account", "Matched resource", "Match confidence", "Rotated at",
+                "Rotated by", "Rotation method", "Hours to rotate", "Dismissed at", "Dismissed by", "Dismiss reason", "Dismiss comment", "Closed on scanner at", "Scanner resolution", "Finding URL"
+            ],
+            rows
+        ),
+        json: Json {
+            summary: Json {
+                scannerCount: scanners.length, failingScanners: failing, openNow, openCritical, overdueCritical: overdue, openPublic, opened, rotated, dismissed, dismissedByReason: byReason, resolvedUpstream: upstream,
+                closedUpstreamByInfrawrench: closed, medianHoursToRotate: middle, maxHoursToRotate: longest, targetHours: ROTATION_HOURS
+            },
+            scanners: jsonValue(read), leaks: jsonValue(records), totalLeaks: total
+        }
+    })
+}
+
+// A gap is access still open a week after somebody's offboarding started.
+func offboardingEvidence(asked: Asked) Evidence {
+    id := "offboarding"
+    log := readLog(asked, "offboardings", [], during("created_at"), "created_at")
+    if log.problem != "" { return unread(id, log.problem) }
+    started := log.rows
+    var items: Json[] = []
+    if started.length > 0 {
+        found := findRows(asked.ctx.db, "SELECT " + columnsOf("offboardingItems", []) + " FROM offboarding_items t WHERE t.offboarding_id IN (" + places(started.length) + ") LIMIT " + MOST_ROWS, idsOf(started))
+        if found.problem != "" { return unread(id, found.problem) }
+        for row in found.rows { items.push(wire("offboardingItems", [], row)) }
+    }
+    byId := dict<Json>()
+    for o in started { byId.put(o.text("id"), o) }
+    unfinished := (i: Json) => i.text("status") == "open" || i.text("status") == "failed"
+    var live: Json[] = []
+    stillIn := dict<bool>()
+    var rows: Json[][] = []
+    for i in items {
+        o := byId.getOr(i.text("offboardingId"), Json {})
+        rows.push([
+            o.get("email"), o.get("createdAt"), o.get("status"), i.get("title"), i.get("kind"), i.get("providerName").present() ? i.get("providerName") : jsonValue("Infrawrench"), i.get("accountName"), i.get("confidence"), i.get("matchState"),
+            i.get("status"), i.get("resolution"), i.get("resolvedByName"), i.get("resolvedAt")
+        ])
+        if i.text("matchState") == "rejected" { continue }
+        live.push(i)
+        if unfinished(i) && i.text("matchState") != "unconfirmed" { stillIn.put(i.text("offboardingId"), true) }
+    }
+    late := countOf(started, (o: Json) => o.text("status") == "open" && stillIn.has(o.text("id")) && isoMillis(o.text("createdAt")) < asked.nowMs - 7 * DAY_MS)
+    completed := countOf(started, (o: Json) => o.text("status") == "completed")
+    finished := countOf(live, (i: Json) => i.text("status") == "done")
+    var gaps: string[] = []
+    if late > 0 { gaps.push(late + " offboarding(s) still had access open a week after they started") }
+    return evidence(id, Finding {
+        nothing: started.length == 0 ? "Nobody was offboarded during the period." : "",
+        summary: started.length + " offboarding(s) during the period: " + completed + " completed, " + finished + " item(s) revoked or handed over.",
+        metrics: [
+            counted("offboardings", "Offboardings started", started.length), counted("completed", "Completed", completed), counted("fromDirectory", "Started by the directory", countOf(started, (o: Json) => o.text("source") == "directory")),
+            counted("items", "Items found", live.length), counted("done", "Revoked, removed or handed over", finished), counted("stillOpen", "Still open", countOf(live, unfinished))
+        ],
+        gaps, itemCount: items.length,
+        csv: toCsv(["Person", "Offboarding started", "Offboarding status", "Item", "Kind", "Provider", "Account", "Match", "Confirmation", "Status", "Resolution", "Resolved by", "Resolved at"], rows),
+        json: Json { offboardings: jsonValue(started), items: jsonValue(items) }
+    })
+}
+
+// ---------------------------------------------------------------------------
+
+export func gather(asked: Asked, sourceId: string) Evidence {
+    if sourceId == "access-review" { return accessReviewEvidence(asked) }
+    if sourceId == "jit-access" { return jitEvidence(asked) }
+    if sourceId == "audit-log" { return auditEvidence(asked) }
+    if sourceId == "posture" { return postureEvidence(asked) }
+    if sourceId == "vulnerabilities" { return vulnerabilityEvidence(asked) }
+    if sourceId == "backup-coverage" { return backupEvidence(asked) }
+    if sourceId == "restore-drills" { return drillEvidence(asked) }
+    if sourceId == "change-timeline" { return changeEvidence(asked) }
+    if sourceId == "change-freezes" { return freezeEvidence(asked) }
+    if sourceId == "session-recordings" { return recordingEvidence(asked) }
+    if sourceId == "incidents" { return incidentEvidence(asked) }
+    if sourceId == "scorecards" { return scorecardEvidence(asked) }
+    if sourceId == "leaked-credentials" { return leakEvidence(asked) }
+    if sourceId == "offboarding" { return offboardingEvidence(asked) }
+    if sourceId == "crypto-inventory" { return cryptoEvidence(asked) }
+    return unavailable(sourceId, "No evaluator is registered for this source.")
+}

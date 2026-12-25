@@ -1,0 +1,43 @@
+import { jsonValue } from "std/json"
+import { split, trim } from "std/str"
+import { testPattern } from "std/regex"
+import { fetchInstanceOnDemandRates } from "@infrawrench/ship-plugin-base/instance_rates"
+import { InstancePricingHostServices } from "@infrawrench/ship-plugin-base/types"
+
+// The pricing panel's reading of an ECS instance or an ACK node pool.
+export func alibabaInstancePricing(resource: Json) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    var raw = ""
+    if rtId == "ecs-instance" {
+        raw = fields.text("instanceType")
+    } else if rtId == "ack-node-pool" {
+        raw = fields.text("instanceTypes")
+    } else {
+        return jsonValue(null)
+    }
+    var instanceTypes: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { instanceTypes.push(t) }
+    }
+    if instanceTypes.length == 0 { return jsonValue(null) }
+    osVal := testPattern("windows", "i", fields.text("osName")) ? "Windows" : "Linux"
+    return Json {
+        platform: "alibaba",
+        instanceTypes,
+        region: fields.text("region"),
+        selection: Json {
+            operating_system: osVal,
+            "variant.networkType": "VPC"
+        }
+    }
+}
+
+// { ok, rates } in USD an hour, not `ok` when the warehouse has no answer.
+export func fetchWarehouseHourly(pricing: InstancePricingHostServices, instanceTypes: string[], region: string) Json {
+    var types: Json[] = []
+    for t in instanceTypes { types.push(jsonValue(t)) }
+    rates := fetchInstanceOnDemandRates(pricing, Json { platform: "alibaba", region, instanceTypes: types, selection: Json { operating_system: "Linux", "variant.networkType": "VPC" } })
+    return Json { ok: rates.present(), rates }
+}

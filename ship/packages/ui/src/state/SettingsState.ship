@@ -1,0 +1,27 @@
+import { SettingsItemRow } from "@infrawrench/ship-ui-core/models"
+
+export struct SettingsState {
+    loaded: string = ""
+    revision: number = 0
+    items: SettingsItemRow[] = []
+    editor: string = ""
+    appsIssue: string = ""
+    forgeRevision: number = 0
+    forgeVisible: bool = false
+    forgeUrl: string = ""
+    gitBusy: bool = false
+    gitIssue: string = ""
+    gitRepositories: string = ""
+    configExport: Json = Json {}
+    configBusy: bool = false
+    configIssue: string = ""
+    configPreview: string = ""
+    billingBusy: bool = false
+    rawJson: string = ""
+    notificationView: string = "Slack"
+    notificationChannel: string = "Slack"
+    notificationScope: string = ""
+    notificationDrafts: Json = Json {}
+    notificationFeedback: Json = Json {}
+    loading: bool = false
+}

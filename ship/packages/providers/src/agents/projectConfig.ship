@@ -1,0 +1,115 @@
+import { includes } from "std/collections"
+import { findMatches, testPattern } from "std/regex"
+import { len, join, indexOf, substring, contains, trim } from "std/str"
+import { readJson } from "std/json"
+import { AgentContext, approve } from "./context"
+import { quote } from "./commands/shared"
+import { safeKey } from "../metadata"
+
+func only(value: Json, fields: string[]) bool {
+    if value.kind() != "object" { return false }
+    for key in value.keys() {
+        if !includes(fields,key) { return false }
+    }
+    return true
+}
+
+func identifier(key: string) bool {
+    return safeKey(key) && testPattern("^[A-Za-z_][A-Za-z0-9_]*$","",key) &&
+        !includes(["PATH","HOME","BASH_ENV","ENV","SHELLOPTS","BASHOPTS","LD_PRELOAD","LD_LIBRARY_PATH","PROJECT_DIR","TOOL_EXECUTABLE"],key)
+}
+
+func stringMap(input: Json, environment: bool) bool {
+    if !input.exists() { return true }
+    if input.kind() != "object" { return false }
+    for key in input.keys() {
+        if !safeKey(key) || input.get(key).kind() != "string" || contains(input.text(key),"\u0000") { return false }
+        if environment && !identifier(key) { return false }
+    }
+    return true
+}
+
+export func projectConfig(text: string) Json {
+    config := readJson(text)
+    invalid := Json { warning: ".infrawrench/agent.json is invalid and was ignored. Review the resource fields and environment variable names." }
+    if !only(config,["env","resources"]) || !stringMap(config.get("env"),true) { return invalid }
+    if config.get("resources").exists() && config.get("resources").kind() != "array" { return invalid }
+    for spec in config.rows("resources") {
+        if !only(spec,["pluginId","resourceTypeId","account","name","fields","env"]) || !stringMap(spec.get("fields"),false) || !stringMap(spec.get("env"),true) { return invalid }
+        for key in ["pluginId","resourceTypeId","account","name"] {
+            if (key == "account" || key == "name") && !spec.get(key).exists() { continue }
+            value := spec.text(key)
+            if spec.get(key).kind() != "string" || trim(value) == "" || len(value) > 200 || testPattern("[\\x00-\\x1f\\x7f\\x{202a}-\\x{202e}\\x{2066}-\\x{2069}]","",value) { return invalid }
+        }
+    }
+    return Json { config }
+}
+
+export func reviewConfig(ctx: AgentContext, config: Json) bool {
+    var lines: string[] = []
+    for spec in config.rows("resources") {
+        line := spec.text("pluginId") + " · " + spec.text("resourceTypeId")
+        lines.push(line + (spec.text("account") == "" ? "" : " · " + spec.text("account")))
+        for key in spec.get("env").keys() { lines.push("Environment variable · " + key) }
+    }
+    for key in config.get("env").keys() { lines.push("Environment variable · " + key) }
+    if lines.length == 0 { return true }
+    detail := join(lines,"\n") + "\nThese resources may incur charges. Outputs specified by the project will be sent to the VM."
+    if len(detail) > 6000 { return false }
+    return approve(ctx,"resources","Use .infrawrench/agent.json?",detail,"Approve","Cancel") == "allow"
+}
+
+// Substitute into the original template only. A provider value which
+// happens to contain a placeholder is literal data.
+export func envTemplate(template: string, resource: Json) Json {
+    var text = ""
+    var rest = template
+    for part in findMatches("\\{\\{\\s*(outputs|fields)\\.([A-Za-z0-9_.-]+)\\s*\\}\\}","",template).list() {
+        token := part.at(0).asText()
+        key := part.at(2).asText()
+        kind := part.at(1).asText()
+        value := resource.get(kind == "outputs" ? "resolvedOutputs" : "fields").get(key)
+        if !safeKey(key) || value.asText() == "" || contains(value.asText(),"\u0000") {
+            return Json { error: "agent.json env template references missing " + kind + "." + key }
+        }
+        start := indexOf(rest,token)
+        text = text + substring(rest,0,start) + value.asText()
+        rest = substring(rest,start+len(token),len(rest))
+    }
+    return Json { value: text + rest }
+}
+
+export func envFile(values: Json) string {
+    if !stringMap(values,true) { return "" }
+    lines := ["# Written by Infrawrench from .infrawrench/agent.json. Do not edit."]
+    for key in values.keys() { lines.push(key + "=" + quote(values.text(key))) }
+    return join(lines,"\n") + "\n"
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { jsonValue } from "std/json"
+
+    [test]
+    func project_env_writes_are_quoted_and_placeholders_resolve_once() {
+        row := Json {
+            resolvedOutputs: Json { one: "{{fields.two}}" },
+            fields: Json { two: "value" }
+        }
+        assertEq(envTemplate("{{outputs.one}} / {{ fields.two }}", row).text("value"), "{{fields.two}} / value")
+        assertContains(envTemplate("{{outputs.missing}}", row).text("error"), "missing")
+        assertContains(envFile(Json { A: "don't $expand" }), "A='don'\\''t $expand'")
+
+        invalidEnvs := [
+            Json { PATH: "/tmp" },
+            Json { A: jsonValue(null) },
+            Json { "X-Y": "x" },
+            Json { BASH_ENV: "x" }
+        ]
+        for envMap in invalidEnvs {
+            assertEq(envFile(envMap), "")
+            assert(projectConfig(Json { env: envMap }.encode()).text("warning") != "")
+        }
+    }
+}

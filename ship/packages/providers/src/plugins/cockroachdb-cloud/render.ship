@@ -1,0 +1,323 @@
+import { jsonValue, readJson } from "std/json"
+import { startsWith, contains, substring, len, toLower } from "std/str"
+import { fixed } from "std/math"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func fieldStr(r: Json, key: string) string {
+    val := r.get("fields").get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return val.asText()
+}
+
+func fieldJson(r: Json, key: string) Json {
+    raw := r.get("fields").get(key)
+    if raw.kind() != "string" { return jsonValue(null) }
+    parsed := readJson(raw.asText())
+    return parsed.exists() ? parsed : jsonValue(null)
+}
+
+func pluginAction(label: string, actionId: string, confirm: string, destructive: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId
+    }
+    if confirm != "" { act = act.set("confirmMessage", jsonValue(confirm)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    return Json {
+        kind: "action",
+        label,
+        action: act
+    }
+}
+
+export func clusterHealth(state: string, op: string) string {
+    if state == "CREATION_FAILED" || contains(op, "FAILED") { return "error" }
+    if state == "CREATING" || state == "LOCKED" || contains(op, "RUNNING") { return "provisioning" }
+    if state == "CREATED" { return "healthy" }
+    return "unknown"
+}
+
+export func renderCrdbDetail(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    rawFields := r.get("fields")
+    var visibleFields = Json {}
+    if rawFields.kind() == "object" {
+        for k in rawFields.keys() {
+            if !startsWith(k, "_") {
+                visibleFields = visibleFields.set(k, rawFields.get(k))
+            }
+        }
+    }
+
+    var items: Json[] = []
+    for item in labeledFieldItems(visibleFields, resourceTypes, rtId) {
+        if item.text("key") == "SQL Host" {
+            items.push(item.set("copyable", jsonValue(true)))
+        } else {
+            items.push(item)
+        }
+    }
+
+    var subtitle = resourceTypeDisplayName(resourceTypes, rtId)
+    var status = Json { kind: "status-dot", status: "info" }
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [Json { kind: "key-value-list", items }]
+        }
+    ]
+    var headerActions: Json[] = [refreshAction()]
+    var customTabs: Json[] = []
+
+    if rtId == "crdb-cluster" {
+        id := r.text("externalId")
+        upgrade := fieldStr(r, "upgradeStatus")
+        subtitle = joinSubtitle([fieldStr(r, "plan"), fieldStr(r, "cloudProvider"), fieldStr(r, "regions")])
+        status = Json {
+            kind: "status-dot",
+            status: clusterHealth(fieldStr(r, "state"), fieldStr(r, "operationStatus")),
+            label: fieldStr(r, "state")
+        }
+        headerActions.push(Json {
+            kind: "action",
+            label: "Open in CockroachDB Cloud",
+            action: Json { "type": "open-url", url: "https://cockroachlabs.cloud/cluster/" + id + "/overview" },
+            variant: "ghost"
+        })
+
+        versions := fieldJson(r, "_versions")
+        var targets: string[] = []
+        curVer := fieldStr(r, "version")
+        if versions.kind() == "array" {
+            for v in versions.list() {
+                vName := v.text("version")
+                if vName != "" && startsWith(curVer, vName) {
+                    for t in v.rows("allowed_upgrades") {
+                        targets.push(t.asText())
+                    }
+                    break
+                }
+            }
+        }
+        if upgrade == "UPGRADE_AVAILABLE" && targets.length > 0 {
+            var verOpts: Json[] = []
+            for t in targets { verOpts.push(Json { id: t, label: t }) }
+            headerActions.push(Json {
+                kind: "action",
+                label: "Upgrade CockroachDB",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: "upgrade",
+                    title: "Upgrade the cluster's major version",
+                    description: "Multi-node clusters upgrade with a rolling restart; single-node clusters are briefly unavailable. You can roll back until the upgrade is finalized (automatically after 72 hours).",
+                    submitLabel: "Upgrade",
+                    fields: [
+                        Json {
+                            key: "version",
+                            label: "Version",
+                            kind: "select",
+                            required: true,
+                            options: verOpts,
+                            defaultValue: targets[targets.length - 1]
+                        }
+                    ]
+                }
+            })
+        }
+        if upgrade == "PENDING_FINALIZATION" {
+            headerActions.push(pluginAction(
+                "Finalize upgrade",
+                "finalize-upgrade",
+                "Finalize the upgrade? After this the cluster cannot be rolled back.",
+                false
+            ))
+            headerActions.push(pluginAction(
+                "Roll back upgrade",
+                "rollback-upgrade",
+                "Roll the cluster back to its previous version?",
+                false
+            ))
+        }
+
+        folders := fieldJson(r, "_folders")
+        var folderOpts: Json[] = [Json { id: "", label: "Top level" }]
+        if folders.kind() == "array" {
+            for fo in folders.list() {
+                folderOpts.push(Json { id: fo.text("id"), label: fo.text("name") })
+            }
+        }
+        headerActions.push(Json {
+            kind: "action",
+            label: "Move to folder",
+            action: Json {
+                "type": "prompt-nosql-command",
+                command: "move-to-folder",
+                title: "Move cluster",
+                submitLabel: "Move",
+                fields: [
+                    Json {
+                        key: "folderId",
+                        label: "Folder",
+                        kind: "select",
+                        required: false,
+                        options: folderOpts,
+                        defaultValue: fieldStr(r, "folderId")
+                    }
+                ]
+            }
+        })
+
+        if fieldStr(r, "plan") == "ADVANCED" {
+            headerActions.push(pluginAction("Enable Prometheus endpoint", "enable-prometheus", "", false))
+        }
+
+        nodes := fieldJson(r, "_nodes")
+        if nodes.kind() == "array" && nodes.list().length > 0 {
+            var rows: Json[] = []
+            for n in nodes.list() {
+                rows.push(Json {
+                    cells: Json {
+                        name: n.text("name"),
+                        region: n.text("region_name"),
+                        status: n.text("status")
+                    }
+                })
+            }
+            sections.push(Json {
+                kind: "section",
+                title: "Nodes",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [
+                            Json { key: "name", label: "Node", mono: true },
+                            Json { key: "region", label: "Region" },
+                            Json { key: "status", label: "Status", width: "narrow" }
+                        ],
+                        rows
+                    }
+                ]
+            })
+        }
+
+        customTabs = [
+            Json {
+                id: "access",
+                label: "Access",
+                childResourceTypeIds: ["crdb-sql-user", "crdb-allowlist-entry", "crdb-egress-rule"]
+            },
+            Json {
+                id: "backups",
+                label: "Backups",
+                childResourceTypeIds: ["crdb-backup", "crdb-restore"]
+            },
+            Json {
+                id: "operations",
+                label: "Operations",
+                childResourceTypeIds: ["crdb-log-export", "crdb-metric-export", "crdb-blackout-window"]
+            }
+        ]
+    }
+
+    if rtId == "crdb-backup" {
+        headerActions.push(pluginAction(
+            "Restore cluster to this backup",
+            "restore-cluster",
+            "Restore the whole cluster to this backup? Data written since it was taken is lost.",
+            true
+        ))
+    }
+
+    if rtId == "crdb-organization" {
+        inv := fieldJson(r, "_latestInvoice")
+        if inv.kind() == "object" {
+            ps := inv.text("period_start")
+            periodDate := len(ps) >= 10 ? substring(ps, 0, 10) : ps
+            var invItems: Json[] = [
+                Json {
+                    key: "Period",
+                    value: periodDate + " (" + toLower(inv.text("status")) + ")"
+                }
+            ]
+            for t in inv.rows("totals") {
+                amt := t.get("amount").kind() == "number" ? t.num("amount") : 0
+                invItems.push(Json {
+                    key: "Total (" + t.text("currency") + ")",
+                    value: fixed(amt, 2)
+                })
+            }
+            for b in inv.rows("balances") {
+                amt := b.get("amount").kind() == "number" ? b.num("amount") : 0
+                invItems.push(Json {
+                    key: "Balance (" + b.text("currency") + ")",
+                    value: fixed(amt, 2)
+                })
+            }
+            sections.push(Json {
+                kind: "section",
+                title: "Latest invoice",
+                children: [Json { kind: "key-value-list", items: invItems }]
+            })
+        }
+    }
+
+    if rtId == "crdb-log-export" || rtId == "crdb-metric-export" {
+        s := fieldStr(r, "status")
+        var st = "provisioning"
+        if s == "ENABLED" {
+            st = fieldStr(r, "deliveryStatus") == "DELIVERY_UNHEALTHY" ? "degraded" : "healthy"
+        } else if contains(s, "FAIL") || contains(s, "ERROR") {
+            st = "error"
+        }
+        status = Json { kind: "status-dot", status: st, label: s }
+    }
+
+    if rtId == "crdb-restore" {
+        s := fieldStr(r, "status")
+        st := s == "SUCCESS" ? "healthy" : s == "FAILED" ? "error" : "provisioning"
+        status = Json { kind: "status-dot", status: st, label: s }
+    }
+
+    var schema = Json {
+        title: r.text("displayName"),
+        subtitle,
+        status,
+        sections,
+        headerActions
+    }
+    if customTabs.length > 0 {
+        schema = schema.set("customTabs", jsonValue(customTabs))
+    }
+    return schema
+}
+
+export func renderCrdbSidebarItem(r: Json) Json {
+    if r.text("resourceTypeId") == "crdb-cluster" {
+        return Json {
+            id: r.text("id"),
+            label: r.text("displayName"),
+            status: Json {
+                kind: "status-dot",
+                status: clusterHealth(fieldStr(r, "state"), fieldStr(r, "operationStatus"))
+            }
+        }
+    }
+    return Json {
+        id: r.text("id"),
+        label: r.text("displayName"),
+        status: Json { kind: "status-dot", status: "info" }
+    }
+}

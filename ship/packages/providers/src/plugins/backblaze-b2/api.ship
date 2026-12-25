@@ -1,0 +1,333 @@
+import { jsonValue, readJson } from "std/json"
+import { Bytes, utf8, fromBase64 } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import {
+    len, substring, endsWith, toLower, trimEndChars, join
+} from "std/str"
+import { min } from "std/math"
+import { testPattern, findMatches } from "std/regex"
+import { Dict } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+const AUTHORIZE_URL = "https://api.backblazeb2.com/b2api/v4/b2_authorize_account"
+const API_VERSION_PATH = "/b2api/v4"
+const VENDOR = "Backblaze B2"
+const SESSION_TTL_MS = 20 * 60 * 60 * 1000
+
+export func vendorName() string {
+    return VENDOR
+}
+
+export func allBucketTypes() string[] {
+    return ["all"]
+}
+
+export func isCapabilityRefusal(res: Json) bool {
+    if res.flag("ok") || res.flag("isAuthError") { return false }
+    status := res.num("status")
+    code := res.text("code")
+    if status == 401 { return code == "unauthorized" }
+    return status == 403 && !endsWith(code, "_cap_exceeded")
+}
+
+func lowerHeaders(headers: Json) Json {
+    var out = Json {}
+    if !headers.present() || headers.kind() != "object" { return out }
+    for key in headers.keys() {
+        out = out.set(toLower(key), jsonValue(headers.text(key)))
+    }
+    return out
+}
+
+export func b2Error(status: number, body: string, label: string, isAuthError: bool) Json {
+    var code = ""
+    var message = substring(body, 0, min(len(body), 300))
+    if body != "" {
+        parsed := readJson(body)
+        if parsed.kind() == "object" {
+            code = parsed.text("code")
+            if parsed.text("message") != "" {
+                message = parsed.text("message")
+            }
+        }
+    }
+    codePart := code != "" ? " (" + code + ")" : ""
+    errMsg := "Backblaze B2 API error " + status + codePart + " for " + label + ": " + message
+    return Json {
+        ok: false,
+        status,
+        code,
+        isAuthError,
+        error: errMsg
+    }
+}
+
+export func b2SendText(ctx: Json, url: string, method: string, headers: Json, bodyText: string, hasBody: bool, httpService: HttpHostServices) Json {
+    caCert := ctx.text("caCert")
+    if httpService.request != null {
+        var req = Json { url, method, headers }
+        if hasBody {
+            req = req.set("body", jsonValue(bodyText))
+        }
+        if caCert != "" {
+            req = req.set("caCert", jsonValue(caCert))
+        }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, headers: Json {}, body: "", error: "Backblaze B2 network error for " + url }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            headers: lowerHeaders(res.get("headers")),
+            body: res.text("body")
+        }
+    }
+
+    var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+    if hasBody {
+        reqInput = reqInput.set("bodyBase64", jsonValue(utf8(bodyText).base64()))
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, headers: Json {}, body: "", error: "Backblaze B2 network error for " + url }
+    }
+    decoded := fromBase64(res.text("bodyBase64"))
+    rawBody := decoded.present() ? decoded.text() : ""
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: lowerHeaders(res.get("headers")),
+        body: rawBody
+    }
+}
+
+export func b2SendBytes(ctx: Json, url: string, method: string, headers: Json, bodyBytes: Bytes, httpService: HttpHostServices) Json {
+    caCert := ctx.text("caCert")
+    if httpService.requestBytes != null || httpService.request != null {
+        var req = Json { url, method, headers }
+        if caCert != "" {
+            req = req.set("caCert", jsonValue(caCert))
+        }
+        var res = Json {}
+        if httpService.requestBytes != null {
+            res = httpService.requestBytes(req, bodyBytes.present() ? bodyBytes : utf8(""))
+        } else if httpService.request != null {
+            if bodyBytes.present() {
+                req = req.set("bodyBase64", jsonValue(bodyBytes.base64()))
+            }
+            res = httpService.request(req)
+        }
+        if !res.present() {
+            return Json { ok: false, status: 0, headers: Json {}, body: "", error: "Backblaze B2 network error for " + url }
+        }
+        return Json {
+            ok: true,
+            status: res.num("status"),
+            headers: lowerHeaders(res.get("headers")),
+            body: res.text("body")
+        }
+    }
+
+    reqInput := Json {
+        url,
+        method,
+        headers,
+        bodyBase64: bodyBytes.present() ? bodyBytes.base64() : "",
+        maxBytes: 16777216,
+        timeoutMs: 60000
+    }
+    res := fetchOnce(reqInput)
+    if !res.present() {
+        return Json { ok: false, status: 0, headers: Json {}, body: "", error: "Backblaze B2 network error for " + url }
+    }
+    decoded := fromBase64(res.text("bodyBase64"))
+    rawBody := decoded.present() ? decoded.text() : ""
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        headers: lowerHeaders(res.get("headers")),
+        body: rawBody
+    }
+}
+
+export func sessionFrom(res: Json, nowMs: number) Json {
+    apiInfo := res.get("apiInfo")
+    storage := apiInfo.kind() == "object" ? apiInfo.get("storageApi") : Json {}
+    allowed := storage.kind() == "object" ? storage.get("allowed") : Json {}
+    rawBuckets := allowed.kind() == "object" ? allowed.get("buckets") : jsonValue(null)
+
+    var allowedBuckets = jsonValue(null)
+    if rawBuckets.kind() == "array" && rawBuckets.list().length > 0 {
+        var filtered: Json[] = []
+        for b in rawBuckets.list() {
+            if b.kind() == "object" && b.get("id").kind() == "string" {
+                filtered.push(Json { id: b.text("id"), name: b.text("name") })
+            }
+        }
+        if filtered.length > 0 {
+            allowedBuckets = jsonValue(filtered)
+        }
+    }
+
+    var caps: string[] = []
+    if allowed.kind() == "object" {
+        for c in allowed.rows("capabilities") {
+            caps.push(c.asText())
+        }
+    }
+
+    var session = Json {
+        accountId: res.text("accountId"),
+        token: res.text("authorizationToken"),
+        apiUrl: trimEndChars(storage.text("apiUrl"), "/"),
+        downloadUrl: trimEndChars(storage.text("downloadUrl"), "/"),
+        s3ApiUrl: trimEndChars(storage.text("s3ApiUrl"), "/"),
+        capabilities: caps,
+        allowedBuckets,
+        namePrefix: allowed.text("namePrefix"),
+        obtainedAt: nowMs
+    }
+    expVal := res.get("applicationKeyExpirationTimestamp")
+    if expVal.kind() == "number" && expVal.asNum() > 0 {
+        session = session.set("keyExpiresAt", expVal)
+    }
+    return session
+}
+
+export func s3RegionOf(s3ApiUrl: string) string {
+    matches := findMatches("s3\\.([a-z0-9-]+)\\.backblazeb2\\.com", "i", s3ApiUrl).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    if parts.length < 2 { return "" }
+    return toLower(parts[1].asText())
+}
+
+export func coarseRegionOf(s3Region: string) string {
+    matches := findMatches("^(.*?)-\\d+$", "", s3Region).list()
+    if matches.length == 0 { return s3Region }
+    parts := matches[0].list()
+    return parts.length > 1 ? parts[1].asText() : s3Region
+}
+
+func withQuery(url: string, query: Json) string {
+    if !query.present() || query.kind() != "object" { return url }
+    var parts: string[] = []
+    for k in query.keys() {
+        val := query.get(k)
+        if !val.present() || val.kind() == "null" { continue }
+        text := val.asText()
+        if text == "" { continue }
+        parts.push(encodeUrlComponent(k) + "=" + encodeUrlComponent(text))
+    }
+    return parts.length > 0 ? url + "?" + join(parts, "&") : url
+}
+
+export func b2InvalidateSession(state: Dict<Json>) void {
+    state.remove("session")
+}
+
+export func b2GetSession(state: Dict<Json>, ctx: Json, httpService: HttpHostServices) Json {
+    if state.has("session") {
+        cached := state.getOr("session", Json {})
+        if cached.kind() == "object" && now() - cached.num("obtainedAt") < SESSION_TTL_MS {
+            return Json { ok: true, session: cached }
+        }
+    }
+    basic := utf8(ctx.text("keyId") + ":" + ctx.text("key")).base64()
+    headers := Json {
+        Accept: "application/json",
+        Authorization: "Basic " + basic
+    }
+    res := b2SendText(ctx, AUTHORIZE_URL, "GET", headers, "", false, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), code: "", isAuthError: true, error: res.text("error") }
+    }
+    status := res.num("status")
+    if status < 200 || status >= 300 {
+        return b2Error(status, res.text("body"), "b2_authorize_account", true)
+    }
+    parsed := readJson(res.text("body"))
+    session := sessionFrom(parsed, now())
+    if session.text("apiUrl") == "" {
+        return Json {
+            ok: false,
+            status: 502,
+            code: "no_api_url",
+            isAuthError: false,
+            error: "Backblaze B2 returned no API URL for this key."
+        }
+    }
+    state.put("session", session)
+    return Json { ok: true, session }
+}
+
+export func b2Call(state: Dict<Json>, ctx: Json, op: string, method: string, body: Json, query: Json, httpService: HttpHostServices) Json {
+    reqMethod := method != "" ? method : "POST"
+    var attempt = 0
+    for attempt < 2 {
+        sRes := b2GetSession(state, ctx, httpService)
+        if !sRes.flag("ok") { return sRes }
+        s := sRes.get("session")
+        url := withQuery(s.text("apiUrl") + API_VERSION_PATH + "/" + op, query)
+        var headers = Json {
+            Accept: "application/json",
+            Authorization: s.text("token")
+        }
+        var bodyStr = ""
+        hasBody := reqMethod == "POST"
+        if hasBody {
+            headers = headers.set("Content-Type", jsonValue("application/json"))
+            bodyStr = body.present() ? body.encode() : "{}"
+        }
+        res := b2SendText(ctx, url, reqMethod, headers, bodyStr, hasBody, httpService)
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), code: "", isAuthError: false, error: res.text("error") }
+        }
+        status := res.num("status")
+        rawBody := res.text("body")
+        if status == 401 && attempt == 0 && testPattern("expired_auth_token|bad_auth_token", "", rawBody) {
+            b2InvalidateSession(state)
+            attempt = attempt + 1
+            continue
+        }
+        if status < 200 || status >= 300 {
+            return b2Error(status, rawBody, op, false)
+        }
+        data := rawBody != "" ? readJson(rawBody) : jsonValue(null)
+        return Json { ok: true, status, data }
+    }
+    return Json {
+        ok: false,
+        status: 401,
+        code: "expired_auth_token",
+        isAuthError: false,
+        error: "Backblaze B2: could not re-authorize " + op
+    }
+}
+
+export func b2RawGet(ctx: Json, url: string, headers: Json, label: string, httpService: HttpHostServices) Json {
+    res := b2SendText(ctx, url, "GET", headers, "", false, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), code: "", isAuthError: false, error: res.text("error") }
+    }
+    status := res.num("status")
+    if status < 200 || status >= 300 {
+        return b2Error(status, res.text("body"), label, false)
+    }
+    return res
+}
+
+export func b2RawPostBytes(ctx: Json, url: string, headers: Json, bodyBytes: Bytes, label: string, httpService: HttpHostServices) Json {
+    res := b2SendBytes(ctx, url, "POST", headers, bodyBytes, httpService)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), code: "", isAuthError: false, error: res.text("error") }
+    }
+    status := res.num("status")
+    if status < 200 || status >= 300 {
+        return b2Error(status, res.text("body"), label, false)
+    }
+    return res
+}

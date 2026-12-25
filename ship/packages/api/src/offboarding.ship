@@ -1,0 +1,991 @@
+import { Dict, dict, includes, sorted } from "std/collections"
+import { uuid } from "std/crypto"
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { compareLabels } from "std/intl"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { SqlDb } from "std/sql"
+import { indexOf, join, len, replace, split, startsWith, substring, toLower, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { ClientReply, Plugin, PluginClient, replyError, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentMillis, hasPermission, jsonColumn, recordAuditEvent, stringsOf, timeOrNull } from "./auth"
+import { Outcome, alreadyThere, broken, done, findRow, findRows, refusal, refused, rowsOrLog } from "./found"
+import { freezeRefusal } from "./freezes"
+import { revokeAccess } from "./jit"
+import { mayEndGrant } from "./jit_access"
+import { computeUpcomingShifts } from "./oncall"
+import { setOwnership } from "./owners"
+import { accountPlugin, withAccount } from "./provider_call"
+import { typeOf } from "./savings"
+import { everySeat, freeSeat } from "./seats"
+import { callerIsOwner, isOwner, isTrue, ownersOf, releaseSeat, removeMember } from "./team"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+// Everything somebody who is leaving still holds: what they have here, and
+// what carries their name at the providers. A row only offers to delete
+// something when the whole value is theirs. Anything weaker waits for a person
+// to say it is them.
+
+const SCAN_LIMIT = 2000
+const MOST_IN_ROTA = 60
+const KINDS = ["member", "api-key", "ssh-key", "principal", "seat", "resource", "on-call", "on-call-cover", "lease", "jit-grant"]
+const EMAIL = "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
+
+func none() Json { return jsonValue(null) }
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : none() }
+
+func stampOf(services: ApiServices) string { return isoFromMillis(currentMillis(services)) }
+
+// Who it is -------------------------------------------------------------------
+
+struct Person {
+    email: string
+    aliases: string[]
+    name: string
+}
+
+struct Match {
+    // "exact", "alias", "possible", or "" when it isn't them.
+    confidence: string
+    matched: string
+    basis: string
+    place: string
+}
+
+func isEmail(value: string) bool { return testPattern(EMAIL, "", trim(value)) }
+
+func normal(value: string) string { return toLower(trim(value)) }
+
+func handleOf(value: string) string {
+    held := normal(value)
+    return startsWith(held, "@") ? substring(held, 1, len(held)) : held
+}
+
+func localPart(email: string) string { return substring(email, 0, indexOf(email, "@")) }
+
+func cleanAliases(given: string[], email: string) string[] {
+    var out: string[] = []
+    for raw in given {
+        value := handleOf(raw)
+        if len(value) < 2 || value == email || includes(out, value) { continue }
+        out.push(value)
+    }
+    return out
+}
+
+func noMatch() Match { return Match { confidence: "", matched: "", basis: "", place: "" } }
+
+func rankOf(confidence: string) number {
+    if confidence == "exact" { return 3 }
+    if confidence == "alias" { return 2 }
+    return confidence == "possible" ? 1 : 0
+}
+
+// The first of two that are as good stays.
+func stronger(a: Match, b: Match) Match { return rankOf(b.confidence) > rankOf(a.confidence) ? b : a }
+
+func matchValue(value: string, who: Person, place: string) Match {
+    held := normal(value)
+    if held == "" { return noMatch() }
+    hit := (confidence: string, basis: string) => Match { confidence, matched: trim(value), basis, place }
+    if held == who.email { return hit("exact", "email") }
+    handle := handleOf(value)
+    for alias in who.aliases { if handle == handleOf(alias) { return hit("alias", "alias") } }
+    local := localPart(who.email)
+    if len(local) >= 3 {
+        if handle == local { return hit("possible", "local-part") }
+        if isEmail(held) && localPart(held) == local { return hit("possible", "other-domain") }
+    }
+    name := normal(who.name)
+    return indexOf(name, " ") >= 0 && held == name ? hit("possible", "name") : noMatch()
+}
+
+struct Walk {
+    best: Match
+    left: number
+}
+
+func walkFields(walk: Walk, value: Json, key: string, depth: number, who: Person) void {
+    walk.left = walk.left - 1
+    if walk.left < 0 || depth > 6 || walk.best.confidence == "exact" { return }
+    if value.kind() == "string" {
+        if len(value.asText()) <= 320 { walk.best = stronger(walk.best, matchValue(value.asText(), who, key != "" ? "\"" + key + "\"" : "a field")) }
+        return
+    }
+    if value.kind() == "array" {
+        for item in value.list() { walkFields(walk, item, key, depth + 1, who) }
+        return
+    }
+    if value.kind() == "object" {
+        for part in value.keys() { walkFields(walk, value.get(part), key != "" ? key + "." + part : part, depth + 1, who) }
+    }
+}
+
+func matchFields(fields: Json, who: Person) Match {
+    walk := Walk { best: noMatch(), left: 2000 }
+    walkFields(walk, fields, "", 0, who)
+    return walk.best
+}
+
+func described(m: Match) string {
+    at := " in " + m.place
+    if m.basis == "email" { return "Their email" + at }
+    if m.basis == "alias" { return "Alias \"" + m.matched + "\"" + at }
+    if m.basis == "local-part" { return "\"" + m.matched + "\"" + at + " matches the start of their email" }
+    return m.basis == "other-domain" ? m.matched + at + " has the same name at another domain" : "Their name" + at
+}
+
+// What they hold ----------------------------------------------------------------
+
+struct Sweep {
+    services: ApiServices
+    orgId: string
+    userIds: string[]
+    primary: string
+    name: string
+    found: Dict<Json>
+    truncated: bool
+    // A list that could not be read. What it held must not look gone.
+    problem: string
+}
+
+func read(s: Sweep, sql: string, args: Json[]) Json[] {
+    var nothing: Json[] = []
+    if s.problem != "" { return nothing }
+    got := findRows(s.services.db, sql, args)
+    if got.problem != "" { s.problem = got.problem }
+    return got.rows
+}
+
+// "($2, $3)" for `count` values from number `first`.
+func places(count: number, first: number) string {
+    var out: string[] = []
+    var i = 0
+    for i < count {
+        out.push("$" + (first + i))
+        i = i + 1
+    }
+    return "(" + join(out, ", ") + ")"
+}
+
+func withOrg(orgId: string, values: string[]) Json[] {
+    var out = [jsonValue(orgId)]
+    for value in values { out.push(jsonValue(value)) }
+    return out
+}
+
+func candidate(key: string, kind: string, title: string, detail: Json, confidence: string, reason: string, actions: string[], ref: Json) Json {
+    return Json {
+        key, kind, title, detail, pluginId: null, providerName: null, accountId: null, accountName: null, resourceId: null, resourceTypeId: null,
+        confidence, matchReason: reason, actions, ref
+    }
+}
+
+// Something found twice keeps the better match and offers what either would.
+func add(s: Sweep, item: Json) void {
+    key := item.text("key")
+    if !s.found.has(key) {
+        s.found.put(key, item)
+        return
+    }
+    had := s.found.getOr(key, Json {})
+    better := rankOf(item.text("confidence")) > rankOf(had.text("confidence"))
+    var actions = stringsOf(had.get("actions"))
+    for action in stringsOf(item.get("actions")) { if !includes(actions, action) { actions.push(action) } }
+    first := better ? item.text("matchReason") : had.text("matchReason")
+    second := better ? had.text("matchReason") : item.text("matchReason")
+    s.found.put(key, had.merge(Json {
+        confidence: better ? item.text("confidence") : had.text("confidence"),
+        matchReason: first == second ? first : first + "; " + second,
+        actions,
+        ref: had.get("ref").merge(item.get("ref"))
+    }))
+}
+
+func identify(s: Sweep, who: Person) void {
+    var emails = [who.email]
+    for alias in who.aliases { if isEmail(alias) && !includes(emails, alias) { emails.push(alias) } }
+    var args: Json[] = []
+    for email in emails { args.push(jsonValue(email)) }
+    var fallback = ""
+    for row in read(s, "SELECT id, email, display_name FROM users WHERE LOWER(email) IN " + places(emails.length, 1) + " ORDER BY id", args) {
+        s.userIds.push(row.text("id"))
+        if normal(row.text("email")) == who.email && s.primary == "" {
+            s.primary = row.text("id")
+            s.name = row.text("display_name")
+        }
+        if fallback == "" { fallback = row.text("display_name") }
+    }
+    if s.name == "" { s.name = fallback }
+}
+
+func sureOf(s: Sweep, userId: string) string { return userId == s.primary ? "exact" : "alias" }
+
+func collectOwn(s: Sweep, who: Person) void {
+    db := s.services.db
+    stamp := stampOf(s.services)
+    if s.userIds.length > 0 {
+        theirs := withOrg(s.orgId, s.userIds)
+        people := places(s.userIds.length, 2)
+        for row in read(s, "SELECT user_id FROM organization_members WHERE organization_id = $1 AND user_id IN " + people, theirs) {
+            id := row.text("user_id")
+            add(s, candidate("member:" + id, "member", s.name != "" ? s.name : who.email, none(), sureOf(s, id), id == s.primary ? "Their Infrawrench account" : "An Infrawrench account under an alias", ["remove-member"], Json { userId: id }))
+        }
+        var dated = withOrg(s.orgId, s.userIds)
+        dated.push(jsonValue(stamp))
+        for row in read(s, "SELECT id, user_id, name, prefix FROM api_keys WHERE organization_id = $1 AND user_id IN " + people + " AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $" + dated.length + ")", dated) {
+            add(s, candidate("api-key:" + row.text("id"), "api-key", row.text("name"), jsonValue(row.text("prefix") + "…"), sureOf(s, row.text("user_id")), "Minted by their Infrawrench account", ["revoke-api-key"], Json { apiKeyId: row.text("id") }))
+        }
+        for row in read(s, "SELECT id, user_id, name, fingerprint FROM ssh_keys WHERE organization_id = $1 AND user_id IN " + people, theirs) {
+            add(s, candidate("ssh-key:" + row.text("id"), "ssh-key", row.text("name"), row.get("fingerprint"), sureOf(s, row.text("user_id")), "Held by their Infrawrench account", ["delete-ssh-key"], Json { sshKeyId: row.text("id") }))
+        }
+        collectRotas(s, stamp)
+        for row in read(s, "SELECT * FROM resource_leases WHERE organization_id = $1 AND created_by_user_id IN " + people + " AND status = 'active' ORDER BY expires_at, id", theirs) {
+            ends := substring(timeOrNull(row, "expires_at").asText(), 0, 10)
+            add(s, candidate("lease:" + row.text("id"), "lease", row.text("display_name"), jsonValue((isTrue(row, "auto_delete") ? "Auto-deletes " : "Expires ") + ends), sureOf(s, row.text("created_by_user_id")), "Set the lease", ["cancel-lease"], Json { leaseId: row.text("id") }).merge(Json {
+                pluginId: row.text("plugin_id"), accountId: row.text("account_id"), resourceId: row.text("resource_id"), resourceTypeId: row.text("resource_type_id")
+            }))
+        }
+    }
+    var asked = withOrg(s.orgId, s.userIds)
+    asked.push(jsonValue(who.email))
+    byId := s.userIds.length > 0 ? " OR user_id IN " + places(s.userIds.length, 2) : ""
+    for row in read(s, "SELECT * FROM jit_access_requests WHERE organization_id = $1 AND status IN ('pending', 'granting', 'active', 'revoking', 'revoke_failed') AND (LOWER(user_email) = $" + asked.length + byId + ")", asked) {
+        status := row.text("status")
+        holding := status == "active" || status == "revoke_failed"
+        var offers: string[] = []
+        if holding { offers.push("revoke-jit") }
+        add(s, candidate(
+            "jit:" + row.text("id"), "jit-grant", row.text("role_name") + " on " + row.text("scope_name"), jsonValue(row.text("principal_name") + " · " + replace(status, "_", " ")),
+            includes(s.userIds, row.text("user_id")) ? sureOf(s, row.text("user_id")) : "exact", holding ? "Holding a just-in-time grant" : "Requested a just-in-time grant", offers, Json { requestId: row.text("id") }
+        ).merge(Json { pluginId: row.text("plugin_id"), accountId: row.text("account_id"), accountName: row.get("account_name") }))
+    }
+}
+
+func participantsIn(db: SqlDb, scheduleId: string) Json[] {
+    return rowsOrLog(db, "[offboarding]", "SELECT user_id FROM on_call_participants WHERE schedule_id = $1 ORDER BY position", [jsonValue(scheduleId)])
+}
+
+func collectRotas(s: Sweep, stamp: string) void {
+    org := [jsonValue(s.orgId)]
+    schedules := read(s, "SELECT * FROM on_call_schedules WHERE organization_id = $1 ORDER BY name", org)
+    seats := read(s, "SELECT p.schedule_id, p.user_id FROM on_call_participants p JOIN on_call_schedules o ON o.id = p.schedule_id WHERE o.organization_id = $1 ORDER BY p.position", org)
+    names := dict<string>()
+    for row in schedules {
+        id := row.text("id")
+        names.put(id, row.text("name"))
+        var people: Json[] = []
+        var theirs = ""
+        for seat in seats {
+            if seat.text("schedule_id") != id { continue }
+            people.push(Json { userId: seat.text("user_id") })
+            if theirs == "" && includes(s.userIds, seat.text("user_id")) { theirs = seat.text("user_id") }
+        }
+        if theirs == "" { continue }
+        enabled := isTrue(row, "enabled")
+        rota := Json { enabled, timezone: row.text("timezone"), rotationDays: row.num("rotation_days"), handoffTime: row.text("handoff_time"), startDate: row.text("start_date"), participants: people }
+        var detail = none()
+        for shift in computeUpcomingShifts(rota, currentMillis(s.services), 60) {
+            if shift.text("userId") != theirs { continue }
+            detail = jsonValue(substring(shift.text("startsAt"), 0, 10) + " to " + substring(shift.text("endsAt"), 0, 10))
+            break
+        }
+        add(s, candidate("on-call:" + id, "on-call", row.text("name"), detail, sureOf(s, theirs), enabled ? "In the rotation" : "In the rotation (switched off)", ["reassign-on-call", "remove-from-rotation"], Json { scheduleId: id, userId: theirs }))
+    }
+    minute := (row: Json, column: string) => replace(substring(timeOrNull(row, column).asText(), 0, 16), "T", " ")
+    for row in read(s, "SELECT id, schedule_id, user_id, starts_at, ends_at FROM on_call_overrides WHERE organization_id = $1 AND ends_at >= $2 ORDER BY starts_at", [jsonValue(s.orgId), jsonValue(stamp)]) {
+        if !includes(s.userIds, row.text("user_id")) { continue }
+        add(s, candidate(
+            "on-call-cover:" + row.text("id"), "on-call-cover", names.getOr(row.text("schedule_id"), row.text("schedule_id")), jsonValue(minute(row, "starts_at") + " to " + minute(row, "ends_at")),
+            sureOf(s, row.text("user_id")), "Covering a shift", ["cancel-cover"], Json { overrideId: row.text("id") }
+        ))
+    }
+}
+
+// What the resource's type says about people: whether it is somebody's access,
+// and how that access is taken away.
+struct TypeInfo {
+    provider: string
+    name: string
+    principal: bool
+    offers: string[]
+    revokeAction: string
+}
+
+func infoOf(services: ApiServices, pluginId: string, typeId: string) TypeInfo {
+    var offers: string[] = []
+    return match accountPlugin(services, pluginId) {
+        plugin: Plugin => {
+            kind := typeOf(plugin, typeId)
+            provider := kind.text("id") != "" ? plugin.manifest.text("displayName") : pluginId
+            declared := kind.get("principalRole")
+            revoke := declared.text("revokeActionId")
+            if revoke != "" { offers.push("revoke") }
+            fixed := kind.get("supportsDelete").kind() == "boolean" && !kind.flag("supportsDelete")
+            if declared.flag("offboardByDelete") && !fixed { offers.push("remove") }
+            return TypeInfo { provider, name: kind.text("id") != "" ? kind.text("displayName") : typeId, principal: declared.kind() == "object", offers, revokeAction: revoke }
+        },
+        _ => TypeInfo { provider: pluginId, name: typeId, principal: false, offers, revokeAction: "" },
+    }
+}
+
+func addResource(s: Sweep, accounts: Dict<string>, row: Json, confidence: string, reason: string, owned: bool) void {
+    accountId := row.text("account_id")
+    if !accounts.has(accountId) { return }
+    info := infoOf(s.services, row.text("plugin_id"), row.text("resource_type_id"))
+    var actions: string[] = []
+    for action in info.offers { actions.push(action) }
+    if owned || !info.principal { actions.push("transfer-ownership") }
+    var ref = Json { resourceId: row.text("id"), pluginId: row.text("plugin_id"), resourceTypeId: row.text("resource_type_id"), accountId }
+    if info.revokeAction != "" { ref = ref.set("revokeActionId", jsonValue(info.revokeAction)) }
+    add(s, candidate("resource:" + row.text("id"), info.principal ? "principal" : "resource", row.text("display_name"), jsonValue(info.name), confidence, reason, actions, ref).merge(Json {
+        pluginId: row.text("plugin_id"), providerName: info.provider, accountId, accountName: accounts.getOr(accountId, ""), resourceId: row.text("id"), resourceTypeId: row.text("resource_type_id")
+    }))
+}
+
+func searchTerms(who: Person) string[] {
+    var out = [who.email]
+    for alias in who.aliases { if !includes(out, handleOf(alias)) { out.push(handleOf(alias)) } }
+    local := localPart(who.email)
+    if len(local) >= 3 && !includes(out, local) { out.push(local) }
+    name := normal(who.name)
+    if indexOf(name, " ") >= 0 && !includes(out, name) { out.push(name) }
+    return out
+}
+
+func collectResources(s: Sweep, who: Person) void {
+    accounts := dict<string>()
+    for row in read(s, "SELECT id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(s.orgId)]) { accounts.put(row.text("id"), row.text("display_name")) }
+    // The database narrows it down; whether a value is theirs is decided here.
+    var args = [jsonValue(s.orgId)]
+    var tests: string[] = []
+    for term in searchTerms(who) {
+        args.push(jsonValue("%" + replace(replace(replace(term, "!", "!!"), "%", "!%"), "_", "!_") + "%"))
+        for column in ["display_name", "external_id", "CAST(fields_json AS TEXT)"] { tests.push("LOWER(" + column + ") LIKE $" + args.length + " ESCAPE '!'") }
+    }
+    rows := read(s, "SELECT id, plugin_id, resource_type_id, account_id, display_name, external_id, fields_json FROM resources WHERE organization_id = $1 AND deleted_at IS NULL AND (" + join(tests, " OR ") + ") ORDER BY id LIMIT " + (SCAN_LIMIT + 1), args)
+    s.truncated = rows.length > SCAN_LIMIT
+    for i, row := range rows {
+        if i >= SCAN_LIMIT { break }
+        named := stronger(matchValue(row.text("display_name"), who, "the name"), matchValue(row.text("external_id"), who, "the id"))
+        best := stronger(named, matchFields(jsonColumn(row, "fields_json"), who))
+        if best.confidence != "" { addResource(s, accounts, row, best.confidence, described(best), false) }
+    }
+    if s.userIds.length == 0 { return }
+    for row in read(s, "SELECT resource_id AS id, account_id, plugin_id, resource_type_id, resource_name AS display_name, owner_user_id FROM resource_ownership WHERE organization_id = $1 AND owner_user_id IN " + places(s.userIds.length, 2), withOrg(s.orgId, s.userIds)) {
+        addResource(s, accounts, row, sureOf(s, row.text("owner_user_id")), "Recorded as the owner", true)
+    }
+}
+
+func collectSeats(s: Sweep, who: Person) void {
+    listed := everySeat(s.services, s.orgId)
+    if listed.problem != "" && s.problem == "" { s.problem = listed.problem }
+    for seat in listed.value.rows("seats") {
+        best := stronger(stronger(matchValue(seat.text("email"), who, "the seat's email"), matchValue(seat.text("login"), who, "the seat's login")), matchValue(seat.text("name"), who, "the seat's name"))
+        if best.confidence == "" { continue }
+        going := seat.text("pendingRemovalOn") != ""
+        var offers: string[] = []
+        if seat.flag("removable") && !going { offers.push("remove-seat") }
+        kind := seat.get("resource").text("resourceTypeId")
+        add(s, candidate("seat:" + seat.text("id"), "seat", seat.text("product"), jsonValue(seat.text("seatType") + (going ? " · removal pending" : "")), best.confidence, described(best), offers, Json { seatId: seat.text("id") }).merge(Json {
+            pluginId: seat.text("pluginId"), providerName: seat.text("pluginName"), accountId: seat.text("accountId"), accountName: seat.text("accountName"), resourceTypeId: orNull(kind)
+        }))
+    }
+}
+
+func sweepFor(services: ApiServices, orgId: string, who: Person) Sweep {
+    var ids: string[] = []
+    s := Sweep { services, orgId, userIds: ids, primary: "", name: "", found: dict<Json>(), truncated: false, problem: "" }
+    identify(s, who)
+    known := Person { email: who.email, aliases: who.aliases, name: who.name != "" ? who.name : s.name }
+    collectOwn(s, who)
+    collectResources(s, known)
+    collectSeats(s, known)
+    return s
+}
+
+func candidatesOf(s: Sweep) Json[] {
+    var out: Json[] = []
+    for key in s.found.keys() { out.push(s.found.getOr(key, Json {})) }
+    return out
+}
+
+// The checklist -------------------------------------------------------------------
+
+func itemWire(row: Json) Json {
+    return Json {
+        id: row.text("id"), kind: row.text("kind"), title: row.text("title"), detail: row.get("detail"), pluginId: row.get("plugin_id"), providerName: row.get("provider_name"),
+        accountId: row.get("account_id"), accountName: row.get("account_name"), resourceId: row.get("resource_id"), resourceTypeId: row.get("resource_type_id"),
+        confidence: row.text("confidence"), matchReason: row.text("match_reason"), matchState: row.text("match_state"), actions: stringsOf(jsonColumn(row, "actions")),
+        status: row.text("status"), resolution: row.get("resolution"), lastError: row.get("last_error"), note: row.get("note"), resolvedByName: row.get("resolved_by_name"),
+        resolvedAt: timeOrNull(row, "resolved_at"), firstSeenAt: timeOrNull(row, "first_seen_at"), lastSeenAt: timeOrNull(row, "last_seen_at")
+    }
+}
+
+func progressOf(items: Json[]) Json {
+    var total = 0
+    var resolved = 0
+    var open = 0
+    var failed = 0
+    var unconfirmed = 0
+    for item in items {
+        if item.text("match_state") == "rejected" { continue }
+        status := item.text("status")
+        total = total + 1
+        if status == "done" || status == "skipped" || status == "gone" {
+            resolved = resolved + 1
+        } else if status == "failed" {
+            failed = failed + 1
+        } else {
+            open = open + 1
+        }
+        if item.text("match_state") == "unconfirmed" && status == "open" { unconfirmed = unconfirmed + 1 }
+    }
+    return Json { total, resolved, open, failed, unconfirmed }
+}
+
+func summaryWire(row: Json, items: Json[]) Json {
+    return Json {
+        id: row.text("id"), email: row.text("email"), name: row.get("subject_name"), userId: row.get("subject_user_id"), aliases: stringsOf(jsonColumn(row, "aliases")), status: row.text("status"),
+        source: row.text("source"), sourceDetail: row.get("source_detail"), startedByName: row.get("started_by_name"), note: row.get("note"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at"),
+        completedAt: timeOrNull(row, "completed_at"), lastScannedAt: timeOrNull(row, "last_scanned_at"), scanTruncated: isTrue(row, "scan_truncated"), progress: progressOf(items)
+    }
+}
+
+func placeIn(order: string[], value: string) number {
+    for i, one := range order { if one == value { return i } }
+    return 99
+}
+
+func inOrder(items: Json[]) Json[] {
+    statuses := ["failed", "open", "done", "skipped", "gone"]
+    return sorted(items, (a: Json, b: Json) => {
+        byStatus := placeIn(statuses, a.text("status")) - placeIn(statuses, b.text("status"))
+        if byStatus != 0 { return byStatus }
+        byKind := placeIn(KINDS, a.text("kind")) - placeIn(KINDS, b.text("kind"))
+        return byKind != 0 ? byKind : compareLabels(a.text("title"), b.text("title"))
+    })
+}
+
+func rowOf(db: SqlDb, orgId: string, id: string) Outcome {
+    found := findRow(db, "SELECT * FROM offboardings WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)])
+    if found.problem != "" { return broken("[offboarding]", found.problem) }
+    return found.row.present() ? done(found.row) : refused(404, "Offboarding not found")
+}
+
+func fullOf(db: SqlDb, orgId: string, id: string) Outcome {
+    row := rowOf(db, orgId, id)
+    if row.problem != "" { return row }
+    items := findRows(db, "SELECT * FROM offboarding_items WHERE offboarding_id = $1 ORDER BY id", [jsonValue(id)])
+    if items.problem != "" { return broken("[offboarding]", items.problem) }
+    var shown: Json[] = []
+    for item in items.rows { shown.push(itemWire(item)) }
+    return done(summaryWire(row.value, items.rows).set("items", jsonValue(inOrder(shown))))
+}
+
+const FOUND_COLUMNS = ["kind", "title", "detail", "plugin_id", "provider_name", "account_id", "account_name", "resource_id", "resource_type_id", "confidence", "match_reason", "actions", "ref", "last_seen_at", "updated_at"]
+
+// Bring the rows in line with what is held now. The whole decision is in the
+// statement, so a row somebody resolves meanwhile stays resolved.
+func syncItems(batch: Batch, row: Json, held: Json[], stamp: string) void {
+    var updates: string[] = []
+    for column in FOUND_COLUMNS { updates.push(column + " = excluded." + column) }
+    updates.push("match_state = CASE WHEN offboarding_items.match_state = 'unconfirmed' AND excluded.confidence <> 'possible' THEN 'matched' ELSE offboarding_items.match_state END")
+    updates.push("status = CASE WHEN offboarding_items.status = 'gone' THEN 'open' ELSE offboarding_items.status END")
+    for column in ["resolution", "resolved_at", "resolved_by_name"] { updates.push(column + " = CASE WHEN offboarding_items.status = 'gone' THEN NULL ELSE offboarding_items." + column + " END") }
+    sql := "INSERT INTO offboarding_items (id, offboarding_id, organization_id, item_key, match_state, status, first_seen_at, " + join(FOUND_COLUMNS, ", ") + ") VALUES " + places(7 + FOUND_COLUMNS.length, 1) + " ON CONFLICT (offboarding_id, item_key) DO UPDATE SET " + join(updates, ", ")
+    seen := dict<bool>()
+    for c in held {
+        seen.put(c.text("key"), true)
+        changeIn(batch, sql, [
+            jsonValue(uuid()), row.get("id"), row.get("organization_id"), c.get("key"), jsonValue(c.text("confidence") == "possible" ? "unconfirmed" : "matched"), jsonValue("open"), jsonValue(stamp),
+            c.get("kind"), c.get("title"), c.get("detail"), c.get("pluginId"), c.get("providerName"), c.get("accountId"), c.get("accountName"), c.get("resourceId"), c.get("resourceTypeId"), c.get("confidence"), c.get("matchReason"),
+            jsonValue(c.get("actions").encode()), jsonValue(c.get("ref").encode()), jsonValue(stamp), jsonValue(stamp)
+        ])
+    }
+    for item in rowsIn(batch, "SELECT id, item_key FROM offboarding_items WHERE offboarding_id = $1 AND status IN ('open', 'failed')", [row.get("id")]) {
+        if seen.has(item.text("item_key")) { continue }
+        changeIn(batch, "UPDATE offboarding_items SET status = 'gone', resolution = 'gone', resolved_at = $2, resolved_by_user_id = NULL, resolved_by_name = NULL, updated_at = $2 WHERE id = $1 AND status IN ('open', 'failed')", [item.get("id"), jsonValue(stamp)])
+    }
+}
+
+func rescan(services: ApiServices, orgId: string, id: string) Outcome {
+    found := rowOf(services.db, orgId, id)
+    if found.problem != "" { return found }
+    row := found.value
+    if row.text("status") == "open" {
+        stamp := stampOf(services)
+        s := sweepFor(services, orgId, Person { email: row.text("email"), aliases: stringsOf(jsonColumn(row, "aliases")), name: row.text("subject_name") })
+        if s.problem != "" { return broken("[offboarding]", s.problem) }
+        failed := together(services.db, (batch: Batch) => {
+            syncItems(batch, row, candidatesOf(s), stamp)
+            changeIn(batch, "UPDATE offboardings SET subject_user_id = COALESCE($2, subject_user_id), subject_name = COALESCE($3, subject_name), last_scanned_at = $4, scan_truncated = $5, updated_at = $4 WHERE id = $1", [row.get("id"), orNull(s.primary), orNull(s.name), jsonValue(stamp), jsonValue(s.truncated)])
+        })
+        if failed != "" { return broken("[offboarding]", failed) }
+    }
+    return fullOf(services.db, orgId, id)
+}
+
+func personIn(body: Json) Person {
+    email := normal(body.text("email"))
+    return Person { email, aliases: cleanAliases(stringsOf(body.get("aliases")), email), name: "" }
+}
+
+const NO_EMAIL = "Enter the email address the person signed in with."
+
+func nameOf(ctx: RouteContext) Json {
+    row := findRow(ctx.db, "SELECT display_name, email FROM users WHERE id = $1", [jsonValue(ctx.principal.userId)]).row
+    return row.get("display_name").present() ? row.get("display_name") : orNull(row.text("email"))
+}
+
+struct Started {
+    id: string
+    created: bool
+    problem: string
+}
+
+func openFor(ctx: RouteContext, orgId: string, who: Person, note: Json) Started {
+    had := () => findRow(ctx.db, "SELECT id, aliases FROM offboardings WHERE organization_id = $1 AND email = $2 AND status = 'open'", [jsonValue(orgId), jsonValue(who.email)])
+    stamp := stampOf(ctx.services)
+    var open = had()
+    if open.problem == "" && !open.row.present() {
+        id := uuid()
+        made := findRow(
+            ctx.db,
+            "INSERT INTO offboardings (id, organization_id, email, aliases, status, source, note, started_by_user_id, started_by_name, created_at, updated_at) VALUES ($1, $2, $3, $4, 'open', 'manual', $5, $6, $7, $8, $8) RETURNING id",
+            [jsonValue(id), jsonValue(orgId), jsonValue(who.email), jsonValue(jsonValue(who.aliases).encode()), orNull(trim(note.asText())), orNull(ctx.principal.userId), nameOf(ctx), jsonValue(stamp)]
+        )
+        if made.problem == "" { return Started { id, created: true, problem: "" } }
+        // Somebody else started the same one a moment ago.
+        if !alreadyThere(made.problem) { return Started { id: "", created: false, problem: made.problem } }
+        open = had()
+    }
+    if open.problem != "" || !open.row.present() { return Started { id: "", created: false, problem: open.problem != "" ? open.problem : "It was closed meanwhile" } }
+    known := stringsOf(jsonColumn(open.row, "aliases"))
+    var all: string[] = []
+    for alias in known { all.push(alias) }
+    for alias in who.aliases { all.push(alias) }
+    merged := cleanAliases(all, who.email)
+    if merged.length != known.length {
+        saved := findRow(ctx.db, "UPDATE offboardings SET aliases = $2, updated_at = $3 WHERE id = $1 RETURNING id", [open.row.get("id"), jsonValue(jsonValue(merged).encode()), jsonValue(stamp)])
+        if saved.problem != "" { return Started { id: "", created: false, problem: saved.problem } }
+    }
+    return Started { id: open.row.text("id"), created: false, problem: "" }
+}
+
+// Doing something about a row ---------------------------------------------------------
+
+struct Done {
+    // Set when the request itself is refused, and the row left as it was.
+    status: number
+    problem: string
+    message: Json
+}
+
+func worked(message: string) Done { return Done { status: 0, problem: "", message: orNull(message) } }
+
+func failed(problem: string) Done { return Done { status: 0, problem: problem != "" ? problem : "It could not be done.", message: none() } }
+
+func denied(status: number, problem: string) Done { return Done { status, problem, message: none() } }
+
+func neededFor(action: string) string {
+    needs := Json {
+        revoke: "resources:write", remove: "resources:delete", "remove-seat": "resources:write", "remove-member": "team:remove", "revoke-api-key": "apikeys:write", "delete-ssh-key": "team:role:write",
+        "transfer-ownership": "resources:write", "reassign-on-call": "org:settings:write", "remove-from-rotation": "org:settings:write", "cancel-cover": "team:read", "cancel-lease": "resources:write"
+    }
+    return needs.text(action)
+}
+
+func atProvider(ctx: RouteContext, orgId: string, action: string, ref: Json) Done {
+    accountId := ref.text("accountId")
+    id := ref.text("resourceId")
+    typeId := ref.text("resourceTypeId")
+    if !findRow(ctx.db, "SELECT id FROM accounts WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL", [jsonValue(orgId), jsonValue(accountId)]).row.present() { return failed("The account this belongs to is no longer connected.") }
+    stored := findRow(ctx.db, "SELECT display_name, fields_json FROM resources WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)]).row
+    reply := withAccount(ctx.services, orgId, accountId, (plugin: Plugin, client: PluginClient) => {
+        name := plugin.manifest.text("displayName")
+        if action == "remove" {
+            if client.deleteResource == null { return ClientReply.Err(name + " does not support deletion.", 400) }
+            remove := client.deleteResource
+            return remove(typeId, id, accountId)
+        }
+        if client.invokeAction == null { return ClientReply.Err(name + " does not support actions.", 400) }
+        invoke := client.invokeAction
+        return invoke(ref.text("revokeActionId"), Json { id, accountId, pluginId: ref.text("pluginId"), resourceTypeId: typeId, displayName: stored.text("display_name"), fields: jsonColumn(stored, "fields_json") }, Json {})
+    })
+    return replyOk(reply) ? worked("") : failed(replyError(reply))
+}
+
+func takeOut(ctx: RouteContext, orgId: string, userId: string) Done {
+    if userId == ctx.principal.userId { return denied(409, "You can't remove yourself from here.") }
+    if isOwner(ctx.services, orgId, userId) {
+        if !callerIsOwner(ctx) { return denied(403, "Only an owner can remove another owner.") }
+        if ownersOf(ctx.services, orgId).length <= 1 { return denied(409, "Cannot remove the last owner.") }
+    }
+    keys := removeMember(ctx.services, orgId, userId)
+    left := findRow(ctx.db, "SELECT user_id FROM organization_members WHERE organization_id = $1 AND user_id = $2", [jsonValue(orgId), jsonValue(userId)])
+    if left.problem != "" || left.row.present() { return failed("They could not be removed from the organization.") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "member.remove", "member", userId, Json { revokedApiKeyIds: keys, via: "offboarding" })
+    if !releaseSeat(ctx.services, orgId) { eprintln("[offboarding] no paid seat was released for " + orgId) }
+    return worked(keys.length > 0 ? "Their " + keys.length + " API key(s) were revoked with the membership." : "")
+}
+
+func leaveRota(ctx: RouteContext, orgId: string, ref: Json, target: string) Done {
+    id := ref.text("scheduleId")
+    leaving := ref.text("userId")
+    if !findRow(ctx.db, "SELECT id FROM on_call_schedules WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)]).row.present() { return failed("The rotation no longer exists.") }
+    var current: string[] = []
+    for row in participantsIn(ctx.db, id) { current.push(row.text("user_id")) }
+    if !includes(current, leaving) { return worked("They are no longer in this rotation.") }
+    // Replaced in place, so everyone else keeps their turn.
+    var next: string[] = []
+    for person in current {
+        if person != leaving { next.push(person) } else if target != "" && !includes(current, target) { next.push(target) }
+    }
+    if next.length == 0 { return failed("Add at least one person to the rotation.") }
+    if next.length > MOST_IN_ROTA { return failed("A rotation may have at most " + MOST_IN_ROTA + " people.") }
+    members := findRows(ctx.db, "SELECT user_id FROM organization_members WHERE organization_id = $1 AND user_id IN " + places(next.length, 2), withOrg(orgId, next))
+    if members.problem != "" || members.rows.length != next.length { return failed("Everyone on call must be a member of this organization.") }
+    stamp := jsonValue(stampOf(ctx.services))
+    problem := together(ctx.db, (batch: Batch) => {
+        changeIn(batch, "UPDATE on_call_schedules SET updated_at = $2 WHERE id = $1", [jsonValue(id), stamp])
+        changeIn(batch, "DELETE FROM on_call_participants WHERE schedule_id = $1", [jsonValue(id)])
+        for i, person := range next { changeIn(batch, "INSERT INTO on_call_participants (id, schedule_id, user_id, position, created_at) VALUES ($1, $2, $3, $4, $5)", [jsonValue(uuid()), jsonValue(id), jsonValue(person), jsonValue(i), stamp]) }
+    })
+    return problem != "" ? failed("The rotation could not be saved.") : worked("")
+}
+
+func endGrant(ctx: RouteContext, orgId: string, id: string) Done {
+    row := findRow(ctx.db, "SELECT * FROM jit_access_requests WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)]).row
+    status := row.text("status")
+    if !row.present() { return failed("Not found") }
+    if status == "granting" || status == "revoking" { return failed("A provider call is in flight for this grant; try again shortly.") }
+    if status != "active" && status != "revoke_failed" { return failed("This grant is not active.") }
+    if !mayEndGrant(ctx.services, orgId, row.text("policy_id"), row.text("user_id"), ctx.principal) { return denied(403, "Only the holder, an approver or an admin can revoke this.") }
+    ended := revokeAccess(ctx.services, orgId, id, "revoked", ctx.principal, nameOf(ctx).asText(), false, Json { via: "the offboarding checklist" })
+    if ended.text("status") == "revoked" { return worked("") }
+    return failed(ended.text("lastError") != "" ? ended.text("lastError") : "The provider refused the revoke.")
+}
+
+func quietly(ctx: RouteContext, orgId: string, sql: string, args: Json[], action: string, kind: string, id: string) Done {
+    changed := findRow(ctx.db, sql, args)
+    if changed.problem != "" { return failed("The database did not answer.") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, action, kind, id, Json { via: "offboarding" })
+    return worked("")
+}
+
+func perform(ctx: RouteContext, orgId: string, action: string, ref: Json, target: string) Done {
+    // What the row has to say for this to be possible.
+    names := Json {
+        revoke: ["accountId", "resourceTypeId", "resourceId", "revokeActionId"], remove: ["accountId", "resourceTypeId", "resourceId"], "remove-seat": ["seatId"], "remove-member": ["userId"],
+        "revoke-api-key": ["apiKeyId"], "delete-ssh-key": ["sshKeyId"], "transfer-ownership": ["resourceId"], "reassign-on-call": ["scheduleId", "userId"], "remove-from-rotation": ["scheduleId", "userId"],
+        "cancel-cover": ["overrideId"], "cancel-lease": ["leaseId"], "revoke-jit": ["requestId"]
+    }
+    for name in stringsOf(names.get(action)) { if ref.text(name) == "" { return failed("This row is missing its " + name + "; rescan the offboarding.") } }
+    org := jsonValue(orgId)
+    stamp := jsonValue(stampOf(ctx.services))
+    if action == "revoke" || action == "remove" { return atProvider(ctx, orgId, action, ref) }
+    if action == "remove-seat" {
+        gone := freeSeat(ctx.services, orgId, ref.text("seatId"), ctx.principal.userId)
+        if gone.problem != "" { return failed(gone.problem) }
+        recordAuditEvent(ctx.services, orgId, ctx.principal, "seat.removed", "seat", ref.text("seatId"), Json {
+            accountId: gone.seat.get("accountId"), pluginId: gone.seat.get("pluginId"), product: gone.seat.get("product"), memberId: gone.seat.get("memberId"), effective: gone.effective, via: "offboarding"
+        })
+        return worked(gone.message.present() ? gone.message.asText() : gone.effective == "end-of-cycle" ? "Removed. The provider bills it until the end of the cycle." : "")
+    }
+    if action == "remove-member" { return takeOut(ctx, orgId, ref.text("userId")) }
+    if action == "revoke-api-key" { return quietly(ctx, orgId, "UPDATE api_keys SET revoked_at = $3 WHERE organization_id = $1 AND id = $2 AND revoked_at IS NULL RETURNING id", [org, ref.get("apiKeyId"), stamp], "api_key.revoke", "api_key", ref.text("apiKeyId")) }
+    if action == "delete-ssh-key" { return quietly(ctx, orgId, "DELETE FROM ssh_keys WHERE organization_id = $1 AND id = $2 RETURNING id", [org, ref.get("sshKeyId")], "ssh_key.delete", "ssh_key", ref.text("sshKeyId")) }
+    if action == "transfer-ownership" {
+        moved := setOwnership(ctx, orgId, Json { resourceId: ref.text("resourceId"), ownerUserId: target })
+        return moved.problem != "" ? failed(moved.problem) : worked("")
+    }
+    if action == "reassign-on-call" || action == "remove-from-rotation" { return leaveRota(ctx, orgId, ref, action == "reassign-on-call" ? target : "") }
+    if action == "cancel-cover" {
+        gone := findRow(ctx.db, "DELETE FROM on_call_overrides WHERE organization_id = $1 AND id = $2 RETURNING id", [org, ref.get("overrideId")])
+        return gone.problem != "" ? failed("The database did not answer.") : worked(gone.row.present() ? "" : "The cover had already been removed.")
+    }
+    if action == "cancel-lease" {
+        ended := findRow(ctx.db, "UPDATE resource_leases SET status = 'canceled', next_check_at = NULL, completed_at = $3, updated_at = $3 WHERE organization_id = $1 AND id = $2 AND status = 'active' RETURNING id", [org, ref.get("leaseId"), stamp])
+        if ended.problem != "" { return failed("The database did not answer.") }
+        return ended.row.present() ? worked("") : failed("Only active leases can be canceled")
+    }
+    return endGrant(ctx, orgId, ref.text("requestId"))
+}
+
+// Requests ------------------------------------------------------------------------
+
+func answered(outcome: Outcome) HttpReply { return outcome.problem != "" ? refusal(outcome) : httpJson(200, outcome.value, Json {}) }
+
+func audited(ctx: RouteContext, orgId: string, action: string, id: string, details: Json) void { recordAuditEvent(ctx.services, orgId, ctx.principal, "offboarding." + action, "offboarding", id, details) }
+
+func listAll(ctx: RouteContext) HttpReply {
+    org := [jsonValue(paramOf(ctx, "orgId"))]
+    rows := findRows(ctx.db, "SELECT * FROM offboardings WHERE organization_id = $1 ORDER BY created_at DESC", org)
+    items := findRows(ctx.db, "SELECT offboarding_id, status, match_state FROM offboarding_items WHERE organization_id = $1", org)
+    if rows.problem != "" || items.problem != "" { return refusal(broken("[offboarding]", rows.problem + items.problem)) }
+    grouped := dict<Json[]>()
+    for item in items.rows {
+        var held = grouped.getOr(item.text("offboarding_id"), [])
+        held.push(item)
+        grouped.put(item.text("offboarding_id"), held)
+    }
+    var out: Json[] = []
+    for row in rows.rows { out.push(summaryWire(row, grouped.getOr(row.text("id"), []))) }
+    return httpJson(200, Json { offboardings: out }, Json {})
+}
+
+func start(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    who := personIn(ctx.bodyJson)
+    if !isEmail(who.email) { return jsonError(400, NO_EMAIL) }
+    begun := openFor(ctx, orgId, who, ctx.bodyJson.get("note"))
+    if begun.problem != "" { return refusal(broken("[offboarding]", begun.problem)) }
+    full := rescan(ctx.services, orgId, begun.id)
+    if full.problem != "" { return refusal(full) }
+    audited(ctx, orgId, begun.created ? "started" : "rescanned", begun.id, Json { email: who.email, source: "manual", items: full.value.get("progress").num("total") })
+    return httpJson(200, Json { offboarding: full.value, created: begun.created }, Json {})
+}
+
+func preview(ctx: RouteContext) HttpReply {
+    who := personIn(ctx.bodyJson)
+    if !isEmail(who.email) { return jsonError(400, NO_EMAIL) }
+    s := sweepFor(ctx.services, paramOf(ctx, "orgId"), who)
+    if s.problem != "" { return refusal(broken("[offboarding]", s.problem)) }
+    var shown: Json[] = []
+    for c in candidatesOf(s) { shown.push(c.dropKey("ref")) }
+    return httpJson(200, Json { email: who.email, aliases: who.aliases, candidates: shown, scanTruncated: s.truncated }, Json {})
+}
+
+func members(ctx: RouteContext) HttpReply {
+    found := findRows(ctx.db, "SELECT u.id, u.display_name, u.email FROM organization_members m INNER JOIN users u ON u.id = m.user_id WHERE m.organization_id = $1", [jsonValue(paramOf(ctx, "orgId"))])
+    if found.problem != "" { return refusal(broken("[offboarding]", found.problem)) }
+    shown := (row: Json) => row.get("display_name").present() ? row.text("display_name") : row.text("email")
+    var out: Json[] = []
+    for row in sorted(found.rows, (a: Json, b: Json) => compareLabels(shown(a), shown(b))) { out.push(Json { userId: row.text("id"), name: row.get("display_name"), email: row.text("email") }) }
+    return httpJson(200, Json { members: out }, Json {})
+}
+
+func change(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "id")
+    body := ctx.bodyJson
+    found := rowOf(ctx.db, orgId, id)
+    if found.problem != "" { return refusal(found) }
+    row := found.value
+    var sets = ["updated_at = $2"]
+    var args = [jsonValue(id), jsonValue(stampOf(ctx.services))]
+    var again = false
+    if body.get("aliases").present() {
+        if row.text("status") != "open" { return jsonError(409, "Reopen the offboarding before changing its aliases.") }
+        args.push(jsonValue(jsonValue(cleanAliases(stringsOf(body.get("aliases")), row.text("email"))).encode()))
+        sets.push("aliases = $" + args.length)
+        again = true
+    }
+    if body.get("note").exists() {
+        args.push(orNull(trim(body.text("note"))))
+        sets.push("note = $" + args.length)
+    }
+    status := body.text("status")
+    taken := "Another offboarding for this person is already open."
+    if status != "" && status != row.text("status") {
+        if status == "open" {
+            other := findRow(ctx.db, "SELECT id FROM offboardings WHERE organization_id = $1 AND email = $2 AND status = 'open'", [jsonValue(orgId), row.get("email")])
+            if other.row.present() { return jsonError(409, taken) }
+            sets.push("completed_at = NULL")
+            again = true
+        } else {
+            sets.push("completed_at = $2")
+        }
+        args.push(jsonValue(status))
+        sets.push("status = $" + args.length)
+    }
+    saved := findRow(ctx.db, "UPDATE offboardings SET " + join(sets, ", ") + " WHERE id = $1 RETURNING id", args)
+    if saved.problem != "" { return alreadyThere(saved.problem) ? jsonError(409, taken) : refusal(broken("[offboarding]", saved.problem)) }
+    full := again ? rescan(ctx.services, orgId, id) : fullOf(ctx.db, orgId, id)
+    if full.problem != "" { return refusal(full) }
+    var details = Json { email: full.value.text("email") }
+    if body.get("aliases").present() { details = details.set("aliases", full.value.get("aliases")) }
+    if status != "" { details = details.set("status", jsonValue(status)) }
+    if body.get("note").exists() { details = details.set("noteChanged", jsonValue(true)) }
+    audited(ctx, orgId, "updated", id, details)
+    return httpJson(200, full.value, Json {})
+}
+
+func cell(value: string) string { return "\"" + replace(testPattern("^[=+\\-@\\t\\r]", "", value) ? "\t" + value : value, "\"", "\"\"") + "\"" }
+
+func csvOf(full: Json) string {
+    labels := Json {
+        member: "Infrawrench membership", "api-key": "Infrawrench API key", "ssh-key": "Infrawrench SSH key", principal: "Cloud access", seat: "Paid seat", resource: "Resource",
+        "on-call": "On-call rotation", "on-call-cover": "On-call cover", lease: "Resource lease", "jit-grant": "Just-in-time grant"
+    }
+    line := (cells: string[]) => {
+        var out: string[] = []
+        for one in cells { out.push(cell(one)) }
+        return join(out, ",") + "\r\n"
+    }
+    var out = line(["Person", "Offboarding status", "Started", "Item", "Kind", "Provider", "Account", "Detail", "Match", "Match reason", "Confirmation", "Status", "Resolution", "Resolved by", "Resolved at", "Note", "Last error"])
+    for item in full.rows("items") {
+        out = out + line([
+            full.text("email"), full.text("status"), full.text("createdAt"), item.text("title"), labels.text(item.text("kind")), item.get("providerName").present() ? item.text("providerName") : "Infrawrench", item.text("accountName"),
+            item.text("detail"), item.text("confidence"), item.text("matchReason"), item.text("matchState"), item.text("status"), item.text("resolution"), item.text("resolvedByName"), item.text("resolvedAt"), item.text("note"), item.text("lastError")
+        ])
+    }
+    return out
+}
+
+func exported(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    asked := ctx.req.queryParam("format")
+    format := asked == "" ? "csv" : asked
+    if format != "csv" && format != "json" { return jsonError(400, "format must be \"csv\" or \"json\"") }
+    full := fullOf(ctx.db, orgId, paramOf(ctx, "id"))
+    if full.problem != "" { return refusal(full) }
+    audited(ctx, orgId, "exported", full.value.text("id"), Json { email: full.value.text("email"), format, items: full.value.rows("items").length })
+    var who = ""
+    for c in split(full.value.text("email"), "") { who = who + (testPattern("^[a-z0-9.@_-]$", "i", c) ? c : "_") }
+    return httpReply(200, Json {
+        "content-type": (format == "json" ? "application/json" : "text/csv") + "; charset=utf-8",
+        "content-disposition": "attachment; filename=\"offboarding-" + who + "-" + substring(stampOf(ctx.services), 0, 10) + "." + format + "\""
+    }, format == "json" ? full.value.pretty() : csvOf(full.value))
+}
+
+struct Held {
+    row: Json
+    item: Json
+    problem: Outcome
+}
+
+func itemOf(ctx: RouteContext, closed: string) Held {
+    row := rowOf(ctx.db, paramOf(ctx, "orgId"), paramOf(ctx, "id"))
+    if row.problem != "" { return Held { row: Json {}, item: Json {}, problem: row.status == 404 ? refused(404, "Item not found") : row } }
+    item := findRow(ctx.db, "SELECT * FROM offboarding_items WHERE offboarding_id = $1 AND id = $2", [row.value.get("id"), jsonValue(paramOf(ctx, "itemId"))])
+    if item.problem != "" { return Held { row: Json {}, item: Json {}, problem: broken("[offboarding]", item.problem) } }
+    if !item.row.present() { return Held { row: Json {}, item: Json {}, problem: refused(404, "Item not found") } }
+    return Held { row: row.value, item: item.row, problem: row.value.text("status") != "open" ? refused(409, closed) : done(Json {}) }
+}
+
+func changeItem(ctx: RouteContext) HttpReply {
+    held := itemOf(ctx, "This offboarding is closed; reopen it to change it.")
+    if held.problem.problem != "" { return refusal(held.problem) }
+    body := ctx.bodyJson
+    stamp := jsonValue(stampOf(ctx.services))
+    var sets = ["updated_at = $2"]
+    var args = [held.item.get("id"), stamp]
+    set := (column: string, value: Json) => {
+        args.push(value)
+        sets.push(column + " = $" + args.length)
+    }
+    state := body.text("matchState")
+    if state != "" {
+        if held.item.text("confidence") != "possible" && state != "rejected" { return jsonError(400, "Only a possible match needs confirming.") }
+        set("match_state", jsonValue(state))
+    }
+    status := body.text("status")
+    if status != "" {
+        by := status != "open"
+        set("status", jsonValue(status))
+        set("resolution", by ? jsonValue("manual") : none())
+        set("resolved_at", by ? stamp : none())
+        set("resolved_by_user_id", by ? orNull(ctx.principal.userId) : none())
+        set("resolved_by_name", by ? nameOf(ctx) : none())
+        if by { sets.push("last_error = NULL") }
+    }
+    if body.get("note").exists() { set("note", orNull(trim(body.text("note")))) }
+    saved := findRow(ctx.db, "UPDATE offboarding_items SET " + join(sets, ", ") + " WHERE id = $1 RETURNING *", args)
+    if saved.problem != "" { return refusal(broken("[offboarding]", saved.problem)) }
+    _touched := rowsOrLog(ctx.db, "[offboarding]", "UPDATE offboardings SET updated_at = $2 WHERE id = $1 RETURNING id", [held.row.get("id"), stamp])
+    item := itemWire(saved.row)
+    var details = Json { itemId: item.text("id"), kind: item.text("kind"), title: item.text("title") }
+    if state != "" { details = details.set("matchState", jsonValue(state)) }
+    if status != "" { details = details.set("status", jsonValue(status)) }
+    audited(ctx, paramOf(ctx, "orgId"), "item_updated", held.row.text("id"), details)
+    return httpJson(200, item, Json {})
+}
+
+func act(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    held := itemOf(ctx, "This offboarding is closed; reopen it to act on it.")
+    if held.problem.problem != "" { return refusal(held.problem) }
+    item := held.item
+    id := held.row.text("id")
+    action := ctx.bodyJson.text("action")
+    target := ctx.bodyJson.text("targetUserId")
+    if !includes(stringsOf(jsonColumn(item, "actions")), action) { return jsonError(409, "This row does not offer that action.") }
+    state := item.text("match_state")
+    if state == "unconfirmed" { return jsonError(409, "Confirm this is them before acting on it.") }
+    if state == "rejected" || (item.text("status") != "open" && item.text("status") != "failed") { return jsonError(409, "This row is already resolved.") }
+    needed := neededFor(action)
+    if !hasPermission(ctx.principal, needed) { return jsonError(403, "Missing permission: " + needed) }
+    if (action == "transfer-ownership" || action == "reassign-on-call") && target == "" { return jsonError(400, "Choose who takes it over.") }
+    if includes(["revoke", "remove", "remove-seat", "revoke-jit"], action) {
+        frozen := freezeRefusal(ctx, orgId, "offboarding.action", "offboarding", id, Json { action, itemId: item.text("id"), kind: item.text("kind") })
+        if frozen != null { return frozen }
+    }
+    result := perform(ctx, orgId, action, jsonColumn(item, "ref"), target)
+    if result.status != 0 { return jsonError(result.status, result.problem) }
+    stamp := jsonValue(stampOf(ctx.services))
+    saved := result.problem == ""
+        ? findRow(ctx.db, "UPDATE offboarding_items SET status = 'done', resolution = $2, resolved_at = $3, resolved_by_user_id = $4, resolved_by_name = $5, last_error = NULL, updated_at = $3 WHERE id = $1 RETURNING *", [item.get("id"), jsonValue(action), stamp, orNull(ctx.principal.userId), nameOf(ctx)])
+        : findRow(ctx.db, "UPDATE offboarding_items SET status = 'failed', last_error = $2, updated_at = $3 WHERE id = $1 RETURNING *", [item.get("id"), jsonValue(substring(result.problem, 0, 2000)), stamp])
+    if saved.problem != "" { return refusal(broken("[offboarding]", saved.problem)) }
+    var details = Json { email: held.row.text("email"), itemId: item.text("id"), kind: item.text("kind"), title: item.text("title"), pluginId: item.get("plugin_id"), accountId: item.get("account_id"), action }
+    if target != "" { details = details.set("targetUserId", jsonValue(target)) }
+    details = details.set("outcome", jsonValue(result.problem == "" ? "done" : "failed"))
+    if result.problem != "" { details = details.set("error", jsonValue(result.problem)) }
+    audited(ctx, orgId, "action", id, details)
+    return saved.row.present() ? httpJson(200, Json { item: itemWire(saved.row), message: result.message }, Json {}) : jsonError(404, "Item not found")
+}
+
+export func offboardingRoutes() Route[] {
+    route := (method: string, path: string, handler: async (ctx: RouteContext) => HttpReply) => Route { method, pattern: "/api/org/:orgId/offboardings" + path, auth: "org", permission: "team:remove", handler }
+    return [
+        route("GET", "", listAll),
+        route("POST", "", start),
+        route("GET", "/members", members),
+        route("POST", "/preview", preview),
+        route("GET", "/:id", (ctx: RouteContext) => answered(fullOf(ctx.db, paramOf(ctx, "orgId"), paramOf(ctx, "id")))),
+        route("PATCH", "/:id", change),
+        route("GET", "/:id/export", exported),
+        route("PATCH", "/:id/items/:itemId", changeItem),
+        route("POST", "/:id/items/:itemId/action", act),
+        route("POST", "/:id/rescan", (ctx: RouteContext) => answered(rescan(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "id"))))
+    ]
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func sam() Person { return Person { email: "sam@app.test", aliases: ["s-hill"], name: "Sam Hill" } }
+
+    [test]
+    func only_a_whole_value_is_somebody() {
+        for held in ["samsung-db", "sammy", "was sam@app.test, moved", "", "Hill"] { assertEq(matchValue(held, sam(), "a tag").confidence, "", held) }
+        assertEq(matchValue(" SAM@app.test ", sam(), "a tag").confidence, "exact")
+        assertEq(matchValue("@S-Hill", sam(), "a tag").confidence, "alias")
+        for held in ["sam", "sam@elsewhere.test", "sam hill"] { assertEq(matchValue(held, sam(), "a tag").confidence, "possible", held) }
+        // Too short to mean anything.
+        assertEq(matchValue("al", Person { email: "al@app.test", aliases: [], name: "Al" }, "a tag").confidence, "")
+    }
+
+    [test]
+    func the_best_match_in_the_fields_wins() {
+        found := matchFields(Json { login: "sam", tags: [Json { key: "owner", value: "sam@app.test" }] }, sam())
+        assertEq(found.confidence, "exact")
+        assertEq(described(found), "Their email in \"tags.value\"")
+    }
+
+    [test]
+    func aliases_are_cleaned() {
+        assertEq(cleanAliases(["@S-Hill", "s-hill", "x", " ", "sam@app.test"], "sam@app.test").length, 1)
+    }
+
+    [test]
+    func a_cell_cannot_be_a_formula() {
+        assert(cell("=1+1") != "\"=1+1\"")
+        assertEq(cell("a \"b\""), "\"a \"\"b\"\"\"")
+    }
+}

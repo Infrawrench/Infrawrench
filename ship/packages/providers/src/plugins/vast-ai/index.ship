@@ -1,0 +1,84 @@
+import { embed } from "std/embed"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createVastClient } from "./client"
+import { vastRemediationCommands } from "./remediation"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createVastClient(creds, types, services),
+        testCredentials: testCredentials(),
+        remediationCommands: (finding: Json) => vastRemediationCommands(finding)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "vast-ai")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected vast-ai resource types")
+        check := validateManifest(p.manifest)
+        assert(check.flag("success"), "manifest should be valid")
+        assertEq(check.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"id\":123,\"instances\":[],\"templates\":[],\"volumes\":[]}"
+        })
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                listed := unwrapReply(client.listResources("template", "acc_1"))
+                assertEq(listed.kind(), "array")
+                assertEq(listed.list().length, 0)
+                assert(mock.calls.length > 0, "expected HTTP call during listResources")
+
+                detail := unwrapReply(client.renderDetail(Json {
+                    id: "acc_1:template:tpl_1",
+                    resourceTypeId: "template",
+                    displayName: "Sample Template",
+                    status: "healthy",
+                    fields: Json {}
+                }))
+                assertEq(detail.kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+    }
+
+    [test]
+    func rejects_missing_credentials() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        match p.createClient(Json {}, mock.services) {
+            null => assert(true, "empty credentials rejected"),
+            _ => fail("expected null client for empty credentials"),
+        }
+    }
+}

@@ -1,0 +1,145 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { readJson, jsonValue } from "std/json"
+import { trim } from "std/str"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func groupRegion(groupId: string) string {
+    if groupId == "8ggny1z5y5jl" { return "us-east-1-1" }
+    if groupId == "09ylz7krtf65" { return "eu-central-1-1" }
+    if groupId == "h6vxc920l94g" { return "us-west-2-1" }
+    if groupId == "40sp5lzmz7fn" { return "us-west-2-2" }
+    if groupId == "llp3sllc5hjw" { return "us-central1-1" }
+    if groupId == "zk71dc4www40" { return "westeurope-1" }
+    if groupId == "y7vrcb204xph" { return "eastus-1" }
+    return ""
+}
+
+func dedicatedGroupId() string {
+    return "cpj3f450vs2v"
+}
+
+func cloudTypes() string[] {
+    return [
+        "influx-bucket",
+        "influx-task",
+        "influx-check",
+        "influx-notification-rule",
+        "influx-notification-endpoint",
+        "influx-dashboard",
+        "influx-token",
+        "influx-org",
+        "influx-telegraf"
+    ]
+}
+
+func typesFor(component: string) string[] {
+    if component == "Tasks" {
+        return ["influx-task", "influx-check", "influx-notification-rule"]
+    }
+    if component == "API Writes" || component == "API Queries" || component == "API Reads" || component == "Persistent Storage" {
+        return ["influx-bucket"]
+    }
+    return cloudTypes()
+}
+
+func mapState(s: string) string {
+    if s == "identified" { return "identified" }
+    if s == "monitoring" || s == "verifying" { return "monitoring" }
+    if s == "resolved" || s == "postmortem" || s == "completed" { return "resolved" }
+    return "investigating"
+}
+
+func mapImpact(impact: string, status: string) string {
+    if status == "scheduled" || status == "in_progress" || impact == "maintenance" { return "maintenance" }
+    if impact == "critical" { return "critical" }
+    if impact == "major" { return "major" }
+    return "minor"
+}
+
+export func parseStatusFeedResult(body: string, nowMs: number) Json {
+    parsed := readJson(body)
+    if parsed.kind() != "object" || parsed.get("incidents").kind() != "array" {
+        return Json { ok: false, error: "InfluxData status feed: missing incidents array" }
+    }
+    cutoff := nowMs - 14 * 24 * 60 * 60 * 1000
+    var out: Json[] = []
+    for item in parsed.rows("incidents") {
+        id := item.text("id")
+        if id == "" { continue }
+        resolvedAt := item.text("resolved_at")
+        if resolvedAt != "" {
+            resolvedMs := isoMillis(resolvedAt)
+            if finite(resolvedMs) && resolvedMs < cutoff { continue }
+        }
+        components := item.rows("components")
+        var regions: string[] = []
+        var services: string[] = []
+        var types: string[] = []
+        var providerWide = components.length == 0
+        for comp in components {
+            gid := comp.text("group_id")
+            cname := comp.text("name")
+            region := gid != "" ? groupRegion(gid) : ""
+            if region != "" {
+                if !includes(regions, region) { regions.push(region) }
+                if cname != "" && !includes(services, cname) { services.push(cname) }
+                for t in typesFor(cname) {
+                    if !includes(types, t) { types.push(t) }
+                }
+            } else if gid == dedicatedGroupId() {
+                svc := trim("Cloud Dedicated " + cname)
+                if svc != "" && !includes(services, svc) { services.push(svc) }
+                if !includes(types, "influx-dedicated-database") { types.push("influx-dedicated-database") }
+                if !includes(types, "influx-dedicated-token") { types.push("influx-dedicated-token") }
+            } else {
+                if cname != "" && !includes(services, cname) { services.push(cname) }
+                providerWide = true
+            }
+        }
+        updates := item.rows("incident_updates")
+        hasLatest := updates.length > 0
+        latest := hasLatest ? updates[0] : Json {}
+        title := item.text("name") != "" ? item.text("name") : "InfluxDB Cloud incident"
+        startedAt := item.text("started_at") != "" ? item.text("started_at")
+            : item.text("created_at") != "" ? item.text("created_at")
+            : "1970-01-01T00:00:00.000Z"
+        lastUpdateAt := hasLatest && latest.text("created_at") != "" ? latest.text("created_at") : item.text("updated_at")
+        var incident = Json {
+            externalId: id,
+            title,
+            state: mapState(item.text("status")),
+            impact: mapImpact(item.text("impact"), item.text("status")),
+            startedAt,
+            regions,
+            services
+        }
+        if item.text("shortlink") != "" {
+            incident = incident.set("url", jsonValue(item.text("shortlink")))
+        }
+        if resolvedAt != "" {
+            incident = incident.set("resolvedAt", jsonValue(resolvedAt))
+        }
+        if lastUpdateAt != "" {
+            incident = incident.set("lastUpdateAt", jsonValue(lastUpdateAt))
+        }
+        if hasLatest && latest.text("body") != "" {
+            incident = incident.set("lastUpdateText", jsonValue(stripStatusHtml(latest.text("body"))))
+        }
+        if types.length > 0 && !providerWide {
+            incident = incident.set("resourceTypes", jsonValue(types))
+        }
+        if providerWide {
+            incident = incident.set("providerWide", jsonValue(true))
+        }
+        out.push(incident)
+    }
+    return Json { ok: true, incidents: out }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    res := parseStatusFeedResult(body, now())
+    return feedRows(res)
+}

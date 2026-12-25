@@ -1,0 +1,235 @@
+import { jsonValue } from "std/json"
+import { trim, split, lastIndexOf, substring, len, toLower } from "std/str"
+import { includes } from "std/collections"
+import {
+    fieldBool, fieldNumber, fieldString,
+    tfStr, tfNum, tfBool, tfRef, tfList, tfMap
+} from "@infrawrench/ship-plugin-base"
+
+func splitCsv(raw: string) string[] {
+    var out: string[] = []
+    for part in split(raw, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func namespaceAccesses(raw: string) Json[] {
+    var out: Json[] = []
+    for entry in splitCsv(raw) {
+        idx := lastIndexOf(entry, ":")
+        if idx < 0 { continue }
+        ns := trim(substring(entry, 0, idx))
+        permission := trim(substring(entry, idx + 1, len(entry)))
+        if ns == "" || !includes(["read", "write", "admin"], permission) { continue }
+        out.push(tfMap(Json {
+            namespace_id: tfStr(ns),
+            permission: tfStr(permission)
+        }))
+    }
+    return out
+}
+
+func mapNamespace(r: Json) Json {
+    fields := r.get("fields")
+    name := fieldString(fields, "name")
+    regions := splitCsv(fieldString(fields, "regions"))
+    retention := fieldNumber(fields, "retentionDays")
+    if name == "" || regions.length == 0 || retention.kind() != "number" {
+        return jsonValue(null)
+    }
+    var tfRegions: Json[] = []
+    for reg in regions {
+        tfRegions.push(tfStr(reg))
+    }
+    mtls := fieldBool(fields, "mtlsAuth")
+    var attributes = Json {
+        name: tfStr(name),
+        regions: tfList(tfRegions),
+        retention_days: tfNum(retention.asNum()),
+        api_key_auth: tfBool(fieldBool(fields, "apiKeyAuth")),
+        namespace_lifecycle: tfMap(Json {
+            enable_delete_protection: tfBool(fieldBool(fields, "deleteProtection"))
+        })
+    }
+    desc := fieldString(fields, "description")
+    if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+    codec := fieldString(fields, "codecServerEndpoint")
+    if codec != "" { attributes = attributes.set("codec_server", tfMap(Json { endpoint: tfStr(codec) })) }
+    if mtls {
+        attributes = attributes.set("accepted_client_ca", tfRef("var.temporal_cloud_accepted_client_ca"))
+    }
+    var comments: string[] = []
+    if mtls {
+        comments.push("mTLS namespace: set var.temporal_cloud_accepted_client_ca to the base64 CA bundle.")
+    }
+    comments.push("Custom search attributes are managed with temporalcloud_namespace_search_attribute;")
+    comments.push("import them separately before applying.")
+    return Json {
+        resource: Json {
+            "type": "temporalcloud_namespace",
+            name,
+            attributes,
+            importId: r.text("externalId"),
+            comments
+        }
+    }
+}
+
+func mapNexusEndpoint(r: Json) Json {
+    fields := r.get("fields")
+    name := fieldString(fields, "name")
+    target := fieldString(fields, "targetNamespace")
+    queue := fieldString(fields, "taskQueue")
+    if name == "" || target == "" || queue == "" { return jsonValue(null) }
+    var callers: Json[] = []
+    for c in splitCsv(fieldString(fields, "allowedCallers")) {
+        callers.push(tfStr(c))
+    }
+    var attributes = Json {
+        name: tfStr(name),
+        worker_target: tfMap(Json {
+            namespace_id: tfStr(target),
+            task_queue: tfStr(queue)
+        }),
+        allowed_caller_namespaces: tfList(callers)
+    }
+    desc := fieldString(fields, "description")
+    if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+    return Json {
+        resource: Json {
+            "type": "temporalcloud_nexus_endpoint",
+            name,
+            attributes,
+            importId: r.text("externalId")
+        }
+    }
+}
+
+func mapServiceAccount(r: Json) Json {
+    fields := r.get("fields")
+    name := fieldString(fields, "name")
+    if name == "" { return jsonValue(null) }
+    var attributes = Json { name: tfStr(name) }
+    desc := fieldString(fields, "description")
+    if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+    scoped := fieldString(fields, "scopedNamespace")
+    if scoped != "" {
+        rawAccess := fieldString(fields, "namespaceAccess")
+        parts := split(rawAccess, ":")
+        lastPart := parts.length > 0 ? trim(parts[parts.length - 1]) : ""
+        permission := lastPart != "" ? lastPart : "read"
+        attributes = attributes.set("namespace_scoped_access", tfMap(Json {
+            namespace_id: tfStr(scoped),
+            permission: tfStr(permission)
+        }))
+    } else {
+        role := fieldString(fields, "accountRole")
+        if role != "" { attributes = attributes.set("account_access", tfStr(role)) }
+        accesses := namespaceAccesses(fieldString(fields, "namespaceAccess"))
+        if accesses.length > 0 && role != "admin" {
+            attributes = attributes.set("namespace_accesses", tfList(accesses))
+        }
+    }
+    return Json {
+        resource: Json {
+            "type": "temporalcloud_service_account",
+            name,
+            attributes,
+            importId: r.text("externalId")
+        }
+    }
+}
+
+func mapUser(r: Json) Json {
+    fields := r.get("fields")
+    email := fieldString(fields, "email")
+    role := fieldString(fields, "accountRole")
+    if email == "" || role == "" { return jsonValue(null) }
+    var attributes = Json {
+        email: tfStr(email),
+        account_access: tfStr(role)
+    }
+    accesses := namespaceAccesses(fieldString(fields, "namespaceAccess"))
+    if accesses.length > 0 && role != "admin" && role != "owner" {
+        attributes = attributes.set("namespace_accesses", tfList(accesses))
+    }
+    emailParts := split(email, "@")
+    resName := emailParts.length > 0 && emailParts[0] != "" ? emailParts[0] : email
+    var res = Json {
+        "type": "temporalcloud_user",
+        name: resName,
+        attributes,
+        importId: r.text("externalId")
+    }
+    if role == "owner" {
+        res = res.set("comments", jsonValue(["Owners can only be imported; the provider cannot change them."]))
+    }
+    return Json { resource: res }
+}
+
+func mapConnectivityRule(r: Json) Json {
+    fields := r.get("fields")
+    ruleType := toLower(fieldString(fields, "type"))
+    if ruleType != "public" && ruleType != "private" { return jsonValue(null) }
+    var attributes = Json { connectivity_type: tfStr(ruleType) }
+    if ruleType == "public" {
+        attributes = attributes.set("enable_stable_ips", tfBool(fieldBool(fields, "stableIps")))
+    } else {
+        region := fieldString(fields, "region")
+        if region != "" { attributes = attributes.set("region", tfStr(region)) }
+        endpoint := fieldString(fields, "azurePeResourceId")
+        connection := fieldString(fields, "connectionId")
+        if endpoint != "" {
+            attributes = attributes.set("azure_pe_resource_id", tfStr(endpoint))
+        } else if connection != "" {
+            attributes = attributes.set("connection_id", tfStr(connection))
+        }
+        project := fieldString(fields, "gcpProjectId")
+        if project != "" { attributes = attributes.set("gcp_project_id", tfStr(project)) }
+    }
+    name := r.text("displayName") != "" ? r.text("displayName") : (r.text("externalId") != "" ? r.text("externalId") : "rule")
+    return Json {
+        resource: Json {
+            "type": "temporalcloud_connectivity_rule",
+            name,
+            attributes,
+            importId: r.text("externalId")
+        }
+    }
+}
+
+export func mapTemporalTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "namespace" { return mapNamespace(resource) }
+    if rtId == "nexus-endpoint" { return mapNexusEndpoint(resource) }
+    if rtId == "service-account" { return mapServiceAccount(resource) }
+    if rtId == "user" { return mapUser(resource) }
+    if rtId == "connectivity-rule" { return mapConnectivityRule(resource) }
+    return jsonValue(null)
+}
+
+export func temporalTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "temporalcloud",
+            source: "temporalio/temporalcloud",
+            version: "~> 1.0"
+        },
+        providerConfig: Json {
+            api_key: tfRef("var.temporal_cloud_api_key")
+        },
+        variables: [
+            Json { name: "temporal_cloud_api_key", description: "Temporal Cloud API key", sensitive: true },
+            Json { name: "temporal_cloud_accepted_client_ca", description: "Base64-encoded CA certificate bundle for mTLS namespaces" }
+        ],
+        supportedResourceTypeIds: [
+            "namespace",
+            "nexus-endpoint",
+            "service-account",
+            "user",
+            "connectivity-rule"
+        ]
+    }
+}

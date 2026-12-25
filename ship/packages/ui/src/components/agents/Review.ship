@@ -1,0 +1,25 @@
+import { jsonField } from "std/json"
+import { TrustPrompt } from "../fanout/Hosts"
+
+export func AgentReview(question: string, choose: (allow: bool) => void) {
+    return (
+        <div class="flex flex-col min-h-0 flex-1 items-center justify-center p-4 overflow-auto">
+            <div class="flex flex-col w-full max-w-xl">
+                {jsonField(question,"fingerprint") != "" ? (
+                    <TrustPrompt question={question} answer={(decision: string) => { choose(decision == jsonField(question,"id")) }} />
+                ) : (
+                    <div role="alertdialog" ariaLabel={jsonField(question,"title")} class="bg-surface-raised rounded-xl border border-border-strong flex flex-col gap-4 p-5">
+                        <h2 class="text-sm font-semibold text-on-surface">{jsonField(question,"title")}</h2>
+                        <span class="text-sm text-on-surface-muted whitespace-pre-wrap break-words">{jsonField(question,"detail")}</span>
+                        <div class="flex items-center justify-end gap-2">
+                            <button class="px-3 py-1.5 rounded-lg border border-border text-sm text-on-surface hover:bg-surface-overlay"
+                                onClick={() => { choose(false) }}>{jsonField(question,"decline")}</button>
+                            <button class="px-3 py-1.5 rounded-lg bg-accent text-sm text-on-accent hover:bg-accent-hover"
+                                onClick={() => { choose(true) }}>{jsonField(question,"allow")}</button>
+                        </div>
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

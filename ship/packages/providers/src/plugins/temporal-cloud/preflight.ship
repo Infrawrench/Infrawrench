@@ -1,0 +1,141 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { tcGet, fetchText, metricsApiBase, isPermissionStatus } from "./api"
+
+func rolesHelp() Json {
+    return Json {
+        label: "Account roles",
+        url: "https://docs.temporal.io/cloud/manage-access/roles-and-permissions"
+    }
+}
+
+func capabilityDefs() Json[] {
+    return [
+        Json {
+            id: "resources",
+            requiredPermissions: [
+                Json { id: "Account Admin", label: "Manage namespaces, users and service accounts" }
+            ]
+        },
+        Json {
+            id: "costs",
+            requiredPermissions: [
+                Json { id: "Finance Admin", label: "Read usage and generate billing reports (or Owner)" }
+            ]
+        },
+        Json {
+            id: "metrics",
+            requiredPermissions: [
+                Json { id: "Metrics Read-Only", label: "Read the metrics endpoint" }
+            ]
+        }
+    ]
+}
+
+export func verifyTemporalCredentials(ctx: Json, httpService: HttpHostServices) Json {
+    caps := capabilityDefs()
+    var checks: Json[] = []
+    var identity = ""
+    var role = ""
+
+    meRes := tcGet(ctx, httpService, "/cloud/current-identity", Json {})
+    if !meRes.flag("ok") {
+        if meRes.num("status") == 401 {
+            for c in caps {
+                checks.push(Json {
+                    capabilityId: c.text("id"),
+                    status: "missing",
+                    missingPermissions: c.get("requiredPermissions"),
+                    message: "Temporal Cloud rejected the API key. Check it was copied whole and has not expired."
+                })
+            }
+            return Json { checks }
+        }
+    } else {
+        me := meRes.get("body")
+        userEmail := me.get("user").get("spec").text("email")
+        saName := me.get("serviceAccount").get("spec").text("name")
+        keyId := me.get("principalApiKey").text("id")
+        identity = userEmail != "" ? userEmail : (saName != "" ? saName : keyId)
+        userRole := me.get("user").get("spec").get("access").get("accountAccess").text("role")
+        saRole := me.get("serviceAccount").get("spec").get("access").get("accountAccess").text("role")
+        role = userRole != "" ? userRole : saRole
+    }
+
+    nsRes := tcGet(ctx, httpService, "/cloud/namespaces", Json { pageSize: 1 })
+    if nsRes.flag("ok") {
+        if role == "ROLE_ADMIN" || role == "ROLE_OWNER" {
+            checks.push(Json { capabilityId: "resources", status: "ok" })
+        } else {
+            checks.push(Json {
+                capabilityId: "resources",
+                status: "missing",
+                missingPermissions: caps[0].get("requiredPermissions"),
+                message: "The key can read namespaces but its role cannot manage everything; edits may be refused.",
+                helpLink: rolesHelp()
+            })
+        }
+    } else if isPermissionStatus(nsRes.num("status")) {
+        checks.push(Json {
+            capabilityId: "resources",
+            status: "missing",
+            missingPermissions: caps[0].get("requiredPermissions"),
+            helpLink: rolesHelp()
+        })
+    } else {
+        checks.push(Json {
+            capabilityId: "resources",
+            status: "unknown",
+            message: nsRes.text("error")
+        })
+    }
+
+    if role == "ROLE_OWNER" || role == "ROLE_FINANCE_ADMIN" {
+        checks.push(Json { capabilityId: "costs", status: "ok" })
+    } else if role != "" {
+        checks.push(Json {
+            capabilityId: "costs",
+            status: "missing",
+            missingPermissions: caps[1].get("requiredPermissions"),
+            message: "Without Owner or Finance Admin, the last 90 days are estimated from usage at published rates instead of read from billing reports.",
+            helpLink: rolesHelp()
+        })
+    } else {
+        checks.push(Json {
+            capabilityId: "costs",
+            status: "unknown",
+            message: "The key's role could not be read."
+        })
+    }
+
+    mRes := fetchText(ctx, httpService, metricsApiBase() + "/v1/descriptors?limit=1", Json {
+        Authorization: "Bearer " + ctx.text("metricsApiKey")
+    })
+    if !mRes.flag("ok") {
+        checks.push(Json { capabilityId: "metrics", status: "unknown", message: mRes.text("error") })
+    } else {
+        st := mRes.num("status")
+        if st >= 200 && st < 300 {
+            checks.push(Json { capabilityId: "metrics", status: "ok" })
+        } else if st == 401 || st == 403 {
+            checks.push(Json {
+                capabilityId: "metrics",
+                status: "missing",
+                missingPermissions: caps[2].get("requiredPermissions"),
+                message: "Add a service account key with the Metrics Read-Only role as the Metrics API key.",
+                helpLink: Json {
+                    label: "OpenMetrics setup",
+                    url: "https://docs.temporal.io/cloud/metrics/openmetrics"
+                }
+            })
+        } else {
+            checks.push(Json { capabilityId: "metrics", status: "unknown", message: "HTTP " + st })
+        }
+    }
+
+    var out = Json { checks }
+    if identity != "" {
+        out = out.set("identity", jsonValue(identity))
+    }
+    return out
+}

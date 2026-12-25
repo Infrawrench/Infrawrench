@@ -1,0 +1,108 @@
+import { fromBase64 } from "std/bytes"
+import { split, stripPrefix } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { readJson, jsonValue } from "std/json"
+import { parseNumber } from "std/math"
+import { fetchOnce } from "std/host"
+
+func feed(language: string) Json {
+    if language == "node" { return Json { url: "https://nodejs.org/download/release/index.json",label: "nodejs.org release index" } }
+    if language == "go" { return Json { url: "https://go.dev/dl/?mode=json",label: "go.dev downloads JSON" } }
+    if language == "php" { return Json { url: "https://www.php.net/releases/?json",label: "php.net releases JSON" } }
+    if language == "ruby" { return Json { url: "https://cache.ruby-lang.org/pub/ruby/index.txt",label: "cache.ruby-lang.org release index" } }
+    return jsonValue(null)
+}
+
+func stable(value: string) bool {
+    return testPattern("^[0-9]+(\\.[0-9]+){1,2}$","",value)
+}
+
+func newer(left: string, right: string) bool {
+    if !stable(left) { return false }
+    if right == "" { return true }
+    a := split(left,".")
+    b := split(right,".")
+    for i := 0; i < 3; i++ {
+        x := i < a.length ? parseNumber(a[i]) : 0
+        y := i < b.length ? parseNumber(b[i]) : 0
+        if x != y { return x > y }
+    }
+    return false
+}
+
+export func latest(language: string, text: string) string {
+    var best = ""
+    if language == "ruby" {
+        for found in findMatches("^ruby-([0-9]+\\.[0-9]+\\.[0-9]+)\\t","m",text).list() {
+            v := found.at(1).asText()
+            if newer(v,best) { best = v }
+        }
+        return best
+    }
+    response := readJson(text)
+    if language == "php" {
+        for key in response.keys() {
+            v := response.get(key).text("version")
+            if newer(v,best) { best = v }
+        }
+        return best
+    }
+    for release in response.list() {
+        if language == "node" && release.get("files").kind() == "array" {
+            v := stripPrefix(release.text("version"),"v")
+            if stable(v) { return v }
+        }
+        if language == "go" && release.flag("stable") {
+            v := stripPrefix(release.text("version"),"go")
+            if stable(v) { return v }
+        }
+    }
+    return ""
+}
+
+export func resolveRuntime(item: Json) Json {
+    runtime := item.dropKey("raw")
+    if item.text("version") != "" { return runtime.set("versionSource","project") }
+    language := item.text("language")
+    origin := feed(language)
+    if origin.present() {
+        response := fetchOnce(Json {
+            url: origin.text("url"),method: "GET",headers: { Accept: language == "ruby" ? "text/plain" : "application/json" },
+            timeoutMs: 10000,maxBytes: 4194304
+        })
+        if response.num("status") == 200 {
+            version := latest(language, fromBase64(response.text("bodyBase64")).text())
+            if version != "" {
+                var source = origin.text("label")
+                if item.text("raw") != "" { source = source + "; project constraint " + item.text("source") + "=" + item.text("raw") }
+                return runtime.merge(Json { version,source,versionSource: "latest" })
+            }
+        }
+    }
+    return Json { error: "Could not determine the latest " + language + " version from the official release feed." }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func latest_parses_stable_versions_from_all_four_release_formats() {
+        assertEq(
+            latest("node", "[{\"files\":[],\"version\":\"v25.0.0-rc1\"},{\"files\":[],\"version\":\"v24.2.0\"}]"),
+            "24.2.0"
+        )
+        assertEq(
+            latest("go", "[{\"version\":\"go2.0\"},{\"stable\":true,\"version\":\"go1.24.1\"}]"),
+            "1.24.1"
+        )
+        assertEq(
+            latest("ruby", "ruby-3.2.12\t1\nruby-3.3.0\t2"),
+            "3.3.0"
+        )
+        assertEq(
+            latest("php", "{\"a\":{\"version\":\"8.3.9\"},\"b\":{\"version\":\"8.3.11\"}}"),
+            "8.3.11"
+        )
+    }
+}

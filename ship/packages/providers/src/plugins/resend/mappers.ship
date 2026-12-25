@@ -1,0 +1,382 @@
+import { jsonValue } from "std/json"
+import { trim, join, replace, endsWith, stripSuffix } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+
+export func typeAccount() string { return "resend-account" }
+export func typeDomain() string { return "resend-domain" }
+export func typeDnsRecord() string { return "resend-dns-record" }
+export func typeApiKey() string { return "resend-api-key" }
+export func typeWebhook() string { return "resend-webhook" }
+export func typeEmail() string { return "resend-email" }
+export func typeBroadcast() string { return "resend-broadcast" }
+export func typeTemplate() string { return "resend-template" }
+export func typeSegment() string { return "resend-segment" }
+export func typeTopic() string { return "resend-topic" }
+export func typeContact() string { return "resend-contact" }
+export func typeContactProperty() string { return "resend-contact-property" }
+export func typeSuppression() string { return "resend-suppression" }
+export func typeAutomation() string { return "resend-automation" }
+export func typeOAuthGrant() string { return "resend-oauth-grant" }
+
+export func toIso(value: string) string {
+    if value == "" { return "" }
+    ms := isoMillis(value)
+    if finite(ms) { return isoFromMillis(ms) }
+    var fixedStr = replace(value, " ", "T")
+    if endsWith(fixedStr, "+00") {
+        fixedStr = stripSuffix(fixedStr, "+00") + "Z"
+    }
+    again := isoMillis(fixedStr)
+    return finite(again) ? isoFromMillis(again) : value
+}
+
+func listText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "array" {
+        var parts: string[] = []
+        for item in val.list() { parts.push(item.asText()) }
+        return join(parts, ", ")
+    }
+    return val.asText()
+}
+
+func numOrZero(val: Json) number {
+    return val.kind() == "number" ? val.asNum() : 0
+}
+
+func setReportedNum(fields: Json, key: string, val: Json) Json {
+    if val.kind() == "number" {
+        return fields.set(key, val)
+    }
+    return fields
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    extId: string,
+    displayName: string,
+    fields: Json,
+    createdAtRaw: string,
+    parentResourceId: string
+) Json {
+    nowIso := isoFromMillis(now())
+    createdAt := createdAtRaw != "" ? toIso(createdAtRaw) : nowIso
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + extId,
+        pluginId: "resend",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        externalId: extId,
+        fields,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt,
+        updatedAt: nowIso
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func mapAccount(accountId: string, usage: Json) Json {
+    emails := usage.get("emails")
+    daily := emails.get("daily")
+    monthly := emails.get("monthly")
+    contacts := usage.get("contacts")
+    domains := usage.get("domains")
+    segments := usage.get("segments")
+    broadcasts := usage.get("broadcasts")
+    autoRuns := usage.get("automation_runs")
+    aiCredits := usage.get("ai_credits")
+    rate := usage.get("rate_limit")
+
+    rateLimitStr := rate.num("limit") > 0 ? "" + rate.num("limit") + " per " + (rate.text("duration") != "" ? rate.text("duration") : "second") : ""
+
+    var fields = Json {
+        emailsToday: numOrZero(daily.get("used")),
+        dailyLimit: numOrZero(daily.get("limit")),
+        sentThisPeriod: numOrZero(monthly.get("sent")),
+        receivedThisPeriod: numOrZero(monthly.get("received")),
+        periodResetsAt: toIso(monthly.text("resets_at")),
+        broadcastsSent: numOrZero(broadcasts.get("used")),
+        aiCredits: numOrZero(aiCredits.get("used")),
+        aiCreditsLimit: numOrZero(aiCredits.get("limit")),
+        rateLimit: rateLimitStr
+    }
+    fields = setReportedNum(fields, "emailsThisPeriod", monthly.get("used"))
+    fields = setReportedNum(fields, "monthlyLimit", monthly.get("limit"))
+    fields = setReportedNum(fields, "contacts", contacts.get("used"))
+    fields = setReportedNum(fields, "contactsLimit", contacts.get("limit"))
+    fields = setReportedNum(fields, "domains", domains.get("used"))
+    fields = setReportedNum(fields, "domainsLimit", domains.get("limit"))
+    fields = setReportedNum(fields, "segments", segments.get("used"))
+    fields = setReportedNum(fields, "segmentsLimit", segments.get("limit"))
+    fields = setReportedNum(fields, "automationRuns", autoRuns.get("used"))
+    fields = setReportedNum(fields, "automationRunsLimit", autoRuns.get("limit"))
+    if autoRuns.text("resets_at") != "" {
+        fields = fields.set("automationRunsResetAt", jsonValue(toIso(autoRuns.text("resets_at"))))
+    }
+
+    return makeInstance(accountId, typeAccount(), "account", "Resend", fields, "", "")
+}
+
+export func mapDomain(accountId: string, d: Json) Json {
+    id := d.text("id")
+    records := d.rows("records")
+    var verifiedCount = 0
+    for r in records {
+        if r.text("status") == "verified" { verifiedCount = verifiedCount + 1 }
+    }
+    caps := d.get("capabilities")
+    fields := Json {
+        name: d.text("name"),
+        status: d.text("status"),
+        region: d.text("region"),
+        sending: caps.text("sending"),
+        receiving: caps.text("receiving"),
+        openTracking: d.flag("open_tracking"),
+        clickTracking: d.flag("click_tracking"),
+        trackingSubdomain: d.text("tracking_subdomain"),
+        tls: d.text("tls"),
+        recordsVerified: verifiedCount,
+        recordsTotal: records.length,
+        domainId: id,
+        createdAt: toIso(d.text("created_at"))
+    }
+    dn := d.text("name") != "" ? d.text("name") : id
+    return makeInstance(accountId, typeDomain(), id, dn, fields, d.text("created_at"), "")
+}
+
+export func qualify(name: string, domain: string) string {
+    var n = trim(name)
+    if endsWith(n, ".") { n = stripSuffix(n, ".") }
+    if n == "" || n == "@" { return domain }
+    if n == domain || endsWith(n, "." + domain) { return n }
+    return n + "." + domain
+}
+
+export func mapDnsRecords(accountId: string, d: Json) Json[] {
+    domainId := d.text("id")
+    domain := d.text("name")
+    parent := accountId + ":" + typeDomain() + ":" + domainId
+    var out: Json[] = []
+    for r in d.rows("records") {
+        host := qualify(r.text("name"), domain)
+        recType := r.text("type")
+        ttlRaw := r.text("ttl")
+        ttlNum := ttlRaw != "" ? parseNumber(ttlRaw) : -1
+        var fields = Json {
+            name: host,
+            "type": recType,
+            content: r.text("value"),
+            purpose: r.text("record"),
+            status: r.text("status"),
+            domainName: domain,
+            domainId
+        }
+        if r.get("priority").kind() == "number" {
+            fields = fields.set("priority", r.get("priority"))
+        }
+        if finite(ttlNum) && ttlNum > 0 {
+            fields = fields.set("ttl", jsonValue(ttlNum))
+        } else {
+            fields = fields.set("ttl", jsonValue(ttlRaw))
+        }
+        extId := domainId + "/" + r.text("record") + "/" + recType + "/" + host
+        out.push(makeInstance(accountId, typeDnsRecord(), extId, recType + " " + host, fields, d.text("created_at"), parent))
+    }
+    return out
+}
+
+export func mapApiKey(accountId: string, k: Json) Json {
+    id := k.text("id")
+    name := k.text("name")
+    fields := Json {
+        name,
+        lastUsedAt: toIso(k.text("last_used_at")),
+        apiKeyId: id,
+        createdAt: toIso(k.text("created_at"))
+    }
+    return makeInstance(accountId, typeApiKey(), id, name != "" ? name : id, fields, k.text("created_at"), "")
+}
+
+export func mapWebhook(accountId: string, w: Json) Json {
+    id := w.text("id")
+    endpoint := w.text("endpoint")
+    fields := Json {
+        endpoint,
+        events: listText(w.get("events")),
+        status: w.text("status"),
+        webhookId: id,
+        createdAt: toIso(w.text("created_at"))
+    }
+    return makeInstance(accountId, typeWebhook(), id, endpoint != "" ? endpoint : id, fields, w.text("created_at"), "")
+}
+
+export func mapEmail(accountId: string, e: Json) Json {
+    id := e.text("id")
+    subject := e.text("subject")
+    fields := Json {
+        subject,
+        from: e.text("from"),
+        to: listText(e.get("to")),
+        cc: listText(e.get("cc")),
+        lastEvent: e.text("last_event"),
+        scheduledAt: toIso(e.text("scheduled_at")),
+        messageId: e.text("message_id"),
+        emailId: id,
+        createdAt: toIso(e.text("created_at"))
+    }
+    return makeInstance(accountId, typeEmail(), id, subject != "" ? subject : id, fields, e.text("created_at"), "")
+}
+
+export func mapBroadcast(accountId: string, b: Json) Json {
+    id := b.text("id")
+    name := b.text("name")
+    subject := b.text("subject")
+    segId := b.text("segment_id") != "" ? b.text("segment_id") : b.text("audience_id")
+    dn := name != "" ? name : (subject != "" ? subject : id)
+    fields := Json {
+        name,
+        subject,
+        from: b.text("from"),
+        replyTo: listText(b.get("reply_to")),
+        previewText: b.text("preview_text"),
+        segmentId: segId,
+        topicId: b.text("topic_id"),
+        status: b.text("status"),
+        scheduledAt: toIso(b.text("scheduled_at")),
+        sentAt: toIso(b.text("sent_at")),
+        broadcastId: id,
+        createdAt: toIso(b.text("created_at"))
+    }
+    return makeInstance(accountId, typeBroadcast(), id, dn, fields, b.text("created_at"), "")
+}
+
+export func mapTemplate(accountId: string, t: Json) Json {
+    id := t.text("id")
+    name := t.text("name")
+    alias := t.text("alias")
+    dn := name != "" ? name : (alias != "" ? alias : id)
+    fields := Json {
+        name,
+        alias,
+        from: t.text("from"),
+        subject: t.text("subject"),
+        status: t.text("status"),
+        hasUnpublishedVersions: t.flag("has_unpublished_versions"),
+        publishedAt: toIso(t.text("published_at")),
+        templateId: id,
+        createdAt: toIso(t.text("created_at")),
+        updatedAt: toIso(t.text("updated_at"))
+    }
+    return makeInstance(accountId, typeTemplate(), id, dn, fields, t.text("created_at"), "")
+}
+
+export func mapSegment(accountId: string, s: Json) Json {
+    id := s.text("id")
+    name := s.text("name")
+    fields := Json {
+        name,
+        segmentId: id,
+        createdAt: toIso(s.text("created_at"))
+    }
+    return makeInstance(accountId, typeSegment(), id, name != "" ? name : id, fields, s.text("created_at"), "")
+}
+
+export func mapTopic(accountId: string, t: Json) Json {
+    id := t.text("id")
+    name := t.text("name")
+    fields := Json {
+        name,
+        description: t.text("description"),
+        defaultSubscription: t.text("default_subscription"),
+        visibility: t.text("visibility"),
+        topicId: id,
+        createdAt: toIso(t.text("created_at"))
+    }
+    return makeInstance(accountId, typeTopic(), id, name != "" ? name : id, fields, t.text("created_at"), "")
+}
+
+export func mapContact(accountId: string, c: Json) Json {
+    id := c.text("id")
+    email := c.text("email")
+    firstName := c.text("first_name")
+    lastName := c.text("last_name")
+    var nameParts: string[] = []
+    if firstName != "" { nameParts.push(firstName) }
+    if lastName != "" { nameParts.push(lastName) }
+    fullName := join(nameParts, " ")
+    dn := fullName != "" ? fullName + " <" + email + ">" : (email != "" ? email : id)
+    fields := Json {
+        email,
+        firstName,
+        lastName,
+        unsubscribed: c.flag("unsubscribed"),
+        contactId: id,
+        createdAt: toIso(c.text("created_at"))
+    }
+    return makeInstance(accountId, typeContact(), id, dn, fields, c.text("created_at"), "")
+}
+
+export func mapContactProperty(accountId: string, p: Json) Json {
+    id := p.text("id")
+    key := p.text("key")
+    fbVal := p.get("fallback_value")
+    fbStr := fbVal.present() && fbVal.kind() != "null" ? fbVal.asText() : ""
+    fields := Json {
+        key,
+        "type": p.text("type"),
+        fallbackValue: fbStr,
+        propertyId: id,
+        createdAt: toIso(p.text("created_at"))
+    }
+    return makeInstance(accountId, typeContactProperty(), id, key != "" ? key : id, fields, p.text("created_at"), "")
+}
+
+export func mapSuppression(accountId: string, s: Json) Json {
+    id := s.text("id")
+    email := s.text("email")
+    fields := Json {
+        email,
+        origin: s.text("origin"),
+        sourceId: s.text("source_id"),
+        suppressionId: id,
+        createdAt: toIso(s.text("created_at"))
+    }
+    return makeInstance(accountId, typeSuppression(), id, email != "" ? email : id, fields, s.text("created_at"), "")
+}
+
+export func mapAutomation(accountId: string, a: Json) Json {
+    id := a.text("id")
+    name := a.text("name")
+    fields := Json {
+        name,
+        status: a.text("status"),
+        automationId: id,
+        createdAt: toIso(a.text("created_at")),
+        updatedAt: toIso(a.text("updated_at"))
+    }
+    return makeInstance(accountId, typeAutomation(), id, name != "" ? name : id, fields, a.text("created_at"), "")
+}
+
+export func mapOAuthGrant(accountId: string, g: Json) Json {
+    id := g.text("id")
+    clientName := g.get("client").text("name")
+    clientId := g.text("client_id")
+    dn := clientName != "" ? clientName : (clientId != "" ? clientId : id)
+    fields := Json {
+        clientName,
+        clientId,
+        scopes: listText(g.get("scopes")),
+        revokedAt: toIso(g.text("revoked_at")),
+        revokedReason: g.text("revoked_reason"),
+        grantId: id,
+        createdAt: toIso(g.text("created_at"))
+    }
+    return makeInstance(accountId, typeOAuthGrant(), id, dn, fields, g.text("created_at"), "")
+}

@@ -1,0 +1,120 @@
+import { jsonValue } from "std/json"
+import { toLower, len, substring } from "std/str"
+import { min, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict } from "std/collections"
+import { parseStatusFeedXml } from "@infrawrench/ship-plugin-base"
+
+func statusPageUrl() string {
+    return "https://status.redis.io"
+}
+
+func maxAgeMs() number {
+    return 14 * 24 * 60 * 60 * 1000
+}
+
+func milestoneState(text: string) string {
+    if text == "" { return "" }
+    matches := findMatches("Milestone is now '([a-z_ -]+)'", "i", text).list()
+    if matches.length == 0 { return "" }
+    parts := matches[0].list()
+    if parts.length < 2 { return "" }
+    val := toLower(parts[1].asText())
+    if val == "resolved" || val == "postmortem_started" || val == "postmortem_completed" || val == "postmortem" {
+        return "resolved"
+    }
+    if val == "mitigated" || val == "monitoring" {
+        return "monitoring"
+    }
+    if val == "identified" {
+        return "identified"
+    }
+    return "investigating"
+}
+
+func incidentTitle(itemTitle: string) string {
+    matches := findMatches("incident\\s*[:]?\\s*\"(.+)\"\\s*$", "i", itemTitle).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        return matches[0].list()[1].asText()
+    }
+    return itemTitle
+}
+
+func truncate500(s: string) string {
+    return len(s) > 500 ? substring(s, 0, 500) : s
+}
+
+export func parseRedisCloudStatusFeedAt(body: string, nowMs: number) Json {
+    if !testPattern("<rss[\\s>]", "i", body) && !testPattern("<channel[\\s>]", "i", body) {
+        return Json { ok: false, error: "Redis status feed: not an RSS document" }
+    }
+    byIncident := dict<Json>()
+    var order: string[] = []
+    for item in parseStatusFeedXml(body) {
+        url := item.text("link") != "" ? item.text("link") : statusPageUrl()
+        pub := item.text("publishedAt")
+        if pub == "" { continue }
+        at := isoMillis(pub)
+        if !finite(at) { continue }
+        desc := item.text("description")
+        st := milestoneState(desc)
+        if !byIncident.has(url) {
+            var entry = Json {
+                title: incidentTitle(item.text("title")),
+                url,
+                started: at,
+                last: at
+            }
+            if desc != "" { entry = entry.set("lastText", jsonValue(truncate500(desc))) }
+            if st != "" { entry = entry.set("state", jsonValue(st)) }
+            byIncident.put(url, entry)
+            order.push(url)
+            continue
+        }
+        var existing = byIncident.getOr(url, Json {})
+        started := min(existing.num("started"), at)
+        existing = existing.set("started", jsonValue(started))
+        if at > existing.num("last") {
+            existing = existing.set("last", jsonValue(at))
+            if desc != "" { existing = existing.set("lastText", jsonValue(truncate500(desc))) }
+            if st != "" { existing = existing.set("state", jsonValue(st)) }
+        } else if existing.text("state") == "" && st != "" {
+            existing = existing.set("state", jsonValue(st))
+        }
+        byIncident.put(url, existing)
+    }
+
+    var out: Json[] = []
+    for url in order {
+        e := byIncident.getOr(url, Json {})
+        last := e.num("last")
+        if nowMs - last > maxAgeMs() { continue }
+        state := e.text("state") != "" ? e.text("state") : "investigating"
+        lastIso := isoFromMillis(last)
+        var inc = Json {
+            externalId: url,
+            title: e.text("title"),
+            state,
+            impact: "major",
+            url,
+            startedAt: isoFromMillis(e.num("started")),
+            lastUpdateAt: lastIso,
+            regions: [],
+            services: [],
+            providerWide: true
+        }
+        if state == "resolved" {
+            inc = inc.set("resolvedAt", jsonValue(lastIso))
+        }
+        if e.text("lastText") != "" {
+            inc = inc.set("lastUpdateText", jsonValue(e.text("lastText")))
+        }
+        out.push(inc)
+    }
+    return Json { ok: true, incidents: out }
+}
+
+export func parseRedisCloudStatusFeed(body: string) Json {
+    return parseRedisCloudStatusFeedAt(body, now())
+}

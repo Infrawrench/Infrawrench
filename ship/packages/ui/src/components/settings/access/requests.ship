@@ -1,0 +1,40 @@
+import { encodeUrlComponent } from "std/url"
+import { SettingsHost, writeSettings } from "../operations"
+import { textOr } from "../../records"
+
+export func isAccessSetting(key: string) bool {
+    return key == "audit-log" || key == "bastions" || key == "ssh-host-keys" || key == "session-recordings"
+}
+
+export func accessPath(collection: string, id: string) string {
+    if id == "" || id == "." || id == ".." { return "" }
+    if collection != "ssh-host-keys" && collection != "bastions" && collection != "session-recordings" { return "" }
+    return "/" + collection + "/" + encodeUrlComponent(id)
+}
+
+export func removeAccess(host: SettingsHost, collection: string, id: string) string {
+    path := accessPath(collection,id)
+    if path == "" { return "This item is no longer available." }
+    result := writeSettings(host,"DELETE",path,"")
+    if result.flag("ok") { return "" }
+    return textOr(result.text("error"),"Could not remove the selected item.")
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func removal_and_playback_paths_require_stable_escaped_id() {
+        assertEq(isAccessSetting("audit-log"), true)
+        assertEq(isAccessSetting("ssh-keys"), false)
+        for scope in ["bastions", "ssh-host-keys", "session-recordings"] {
+            assertEq(isAccessSetting(scope), true)
+            assertEq(accessPath(scope, "a/b ?"), "/" + scope + "/a%2Fb%20%3F")
+            for badId in ["", ".", ".."] {
+                assertEq(accessPath(scope, badId), "")
+            }
+        }
+        assertEq(accessPath("anything", "x"), "")
+    }
+}

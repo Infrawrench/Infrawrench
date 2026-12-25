@@ -1,0 +1,521 @@
+import { jsonValue } from "std/json"
+import { join, replace, toLower } from "std/str"
+import { round } from "std/math"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledOutputItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+import { fieldItems, parseJsonOr, pluginAction } from "./kit"
+
+export func enrichLimits() string { return "__limits" }
+export func enrichBackups() string { return "__backups" }
+export func enrichSchedules() string { return "__schedules" }
+export func enrichMembers() string { return "__members" }
+export func enrichEstimatedBill() string { return "__estimatedBill" }
+
+func inProgressStatuses() string[] {
+    return ["building", "deploying", "initializing", "queued", "waiting"]
+}
+
+export func deploymentStatus(s: string) string {
+    if s == "success" { return "healthy" }
+    if includes(inProgressStatuses(), s) || s == "removing" { return "provisioning" }
+    if s == "failed" || s == "crashed" { return "error" }
+    if s == "needs_approval" || s == "sleeping" { return "degraded" }
+    return "info"
+}
+
+export func resourceStatus(resource: Json) string {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    if rtId == "service" {
+        if fields.text("state") == "none" { return "info" }
+        if fields.text("state") == "stopped" { return "degraded" }
+        return deploymentStatus(fields.text("status"))
+    }
+    if rtId == "deployment" {
+        return deploymentStatus(fields.text("status"))
+    }
+    if rtId == "volume" {
+        st := fields.text("state")
+        if st == "ready" { return "healthy" }
+        if st == "error" { return "error" }
+        if st == "deleted" || st == "deleting" { return "degraded" }
+        return st != "" ? "provisioning" : "info"
+    }
+    if rtId == "domain" {
+        if fields.text("kind") == "custom" && fields.get("verified").kind() == "boolean" && !fields.flag("verified") {
+            return "degraded"
+        }
+        if fields.text("certificateStatus") == "issue_failed" { return "error" }
+        ss := fields.text("syncStatus")
+        return ss == "active" || ss == "" ? "healthy" : "provisioning"
+    }
+    if rtId == "tcp-proxy" {
+        ss := fields.text("syncStatus")
+        return ss == "active" || ss == "" ? "healthy" : "provisioning"
+    }
+    if rtId == "workspace" {
+        return fields.flag("isOverLimit") ? "error" : "healthy"
+    }
+    return "info"
+}
+
+func promptAction(
+    label: string,
+    command: string,
+    description: string,
+    fields: Json[],
+    submitLabel: string,
+    danger: bool
+) Json {
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title: label,
+        description,
+        fields,
+        submitLabel
+    }
+    if danger { act = act.set("danger", jsonValue(true)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func serviceActions(fields: Json) Json[] {
+    var actions: Json[] = []
+    if fields.text("repo") != "" {
+        actions.push(pluginAction("Deploy Latest Commit", "deploy-latest", "", "Deploy of the latest commit started.", false, false))
+        actions.push(promptAction(
+            "Deploy a Commit",
+            "deployCommit",
+            "Build and deploy one commit of the connected repository.",
+            [Json { key: "commitSha", label: "Commit SHA", kind: "text", required: true }],
+            "Deploy",
+            false
+        ))
+    }
+    actions.push(pluginAction("Redeploy", "redeploy", "", "Redeploy started from the current source and settings.", false, false))
+    if fields.text("latestDeploymentId") != "" && fields.text("state") == "running" {
+        actions.push(pluginAction("Restart", "restart", "Restart the running deployment's containers?", "Restart requested.", false, false))
+    }
+    replicasDef := fields.get("numReplicas").present() ? fields.get("numReplicas").asText() : "1"
+    vcpuDef := fields.get("vcpuLimit").present() ? fields.get("vcpuLimit").asText() : ""
+    memDef := fields.get("memoryLimitGb").present() ? fields.get("memoryLimitGb").asText() : ""
+    actions.push(promptAction(
+        "Scale",
+        "scale",
+        "Replicas per region, and the most CPU and memory one replica may use. Railway bills what is used, up to these limits.",
+        [
+            Json {
+                key: "numReplicas",
+                label: "Replicas",
+                kind: "number",
+                required: false,
+                minValue: 1,
+                defaultValue: replicasDef
+            },
+            Json {
+                key: "vcpus",
+                label: "vCPU limit per replica",
+                kind: "number",
+                required: false,
+                minValue: 0.5,
+                stepValue: 0.5,
+                defaultValue: vcpuDef
+            },
+            Json {
+                key: "memoryGB",
+                label: "Memory limit per replica (GB)",
+                kind: "number",
+                required: false,
+                minValue: 0.5,
+                stepValue: 0.5,
+                defaultValue: memDef
+            }
+        ],
+        "Save",
+        false
+    ))
+    actions.push(promptAction(
+        "Add TCP Proxy",
+        "addTcpProxy",
+        "Expose a port inside the service on a public host and port. The service is redeployed so the proxy takes effect.",
+        [
+            Json {
+                key: "applicationPort",
+                label: "Service port",
+                kind: "number",
+                required: true,
+                minValue: 1,
+                maxValue: 65535,
+                placeholder: "5432"
+            }
+        ],
+        "Add",
+        false
+    ))
+    if fields.text("latestDeploymentId") != "" && fields.text("state") == "running" {
+        actions.push(pluginAction(
+            "Stop",
+            "stop",
+            "Stop the running deployment? The service serves nothing until you redeploy.",
+            "Deployment stopped.",
+            true,
+            false
+        ))
+    }
+    return actions
+}
+
+func deploymentActions(fields: Json) Json[] {
+    st := fields.text("status")
+    var actions: Json[] = []
+    if st == "needs_approval" {
+        actions.push(pluginAction("Approve", "approve", "", "Deployment approved.", false, false))
+    }
+    if includes(inProgressStatuses(), st) {
+        actions.push(pluginAction("Cancel", "cancel", "Cancel this deployment?", "Deployment canceled.", true, false))
+    }
+    if fields.flag("canRollback") {
+        actions.push(pluginAction(
+            "Roll Back to This",
+            "rollback",
+            "Make this deployment live again, with the variables it was deployed with?",
+            "Rollback started.",
+            false,
+            false
+        ))
+    }
+    actions.push(pluginAction("Redeploy", "redeploy", "", "Redeploy started.", false, false))
+    if st == "success" && !fields.flag("deploymentStopped") {
+        actions.push(pluginAction("Restart", "restart", "", "Restart requested.", false, false))
+        actions.push(pluginAction("Stop", "stop", "Stop this deployment?", "Deployment stopped.", true, false))
+    }
+    return actions
+}
+
+func volumeActions(fields: Json) Json[] {
+    backups := parseJsonOr(fields.get(enrichBackups()), jsonValue([])).list()
+    schedules := parseJsonOr(fields.get(enrichSchedules()), jsonValue([])).list()
+    var schedKinds: string[] = []
+    for s in schedules {
+        if s.text("kind") != "" { schedKinds.push(s.text("kind")) }
+    }
+    var actions: Json[] = [
+        pluginAction("Back Up Now", "backup", "", "Backup started.", false, false),
+        promptAction(
+            "Backup Schedule",
+            "backupSchedule",
+            "Automatic backups to keep. Leave all unticked to turn scheduled backups off.",
+            [
+                Json {
+                    key: "kinds",
+                    label: "Schedules",
+                    kind: "policy-picker",
+                    required: false,
+                    defaultValue: jsonValue(schedKinds).encode(),
+                    policies: [
+                        Json { id: "DAILY", label: "Daily" },
+                        Json { id: "WEEKLY", label: "Weekly" },
+                        Json { id: "MONTHLY", label: "Monthly" }
+                    ]
+                }
+            ],
+            "Save",
+            false
+        )
+    ]
+    if backups.length > 0 {
+        var opts: Json[] = []
+        for b in backups {
+            var labelParts: string[] = []
+            if b.text("name") != "" { labelParts.push(b.text("name")) }
+            if b.text("createdAt") != "" { labelParts.push(b.text("createdAt")) }
+            lbl := labelParts.length > 0 ? join(labelParts, " · ") : b.text("id")
+            opts.push(Json { id: b.text("id"), label: lbl })
+        }
+        actions.push(promptAction(
+            "Restore Backup",
+            "restoreBackup",
+            "Overwrites the volume with the backup. The attached service is redeployed.",
+            [
+                Json {
+                    key: "backupId",
+                    label: "Backup",
+                    kind: "select",
+                    required: true,
+                    defaultValue: backups[0].text("id"),
+                    options: opts
+                }
+            ],
+            "Restore",
+            true
+        ))
+    }
+    return actions
+}
+
+export func consoleUrl(resource: Json) string {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    project := fields.text("projectId") != "" ? fields.text("projectId") : (rtId == "project" ? resource.text("externalId") : "")
+    if project == "" { return "" }
+    env := fields.text("environmentId") != "" ? fields.text("environmentId") : (rtId == "environment" ? resource.text("externalId") : "")
+    base := "https://railway.com/project/" + project
+    service := fields.text("serviceId")
+    if service != "" {
+        return env != "" ? base + "/service/" + service + "?environmentId=" + env : base + "/service/" + service
+    }
+    return env != "" ? base + "?environmentId=" + env : base
+}
+
+func headerActions(resource: Json) Json[] {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    var actions: Json[] = []
+    if rtId == "service" {
+        actions = serviceActions(fields)
+    } else if rtId == "deployment" {
+        actions = deploymentActions(fields)
+    } else if rtId == "volume" {
+        actions = volumeActions(fields)
+    } else if rtId == "domain" && fields.text("kind") == "custom" && fields.text("certificateStatus") != "valid" {
+        actions.push(pluginAction("Retry Certificate", "issue-certificate", "", "Certificate issuance requested.", false, false))
+    }
+    url := consoleUrl(resource)
+    if url != "" {
+        actions.push(Json {
+            kind: "action",
+            label: "Open in Railway",
+            action: Json { "type": "open-url", url }
+        })
+    }
+    live := fields.text("url")
+    if (rtId == "service" || rtId == "deployment") && live != "" {
+        actions.push(Json {
+            kind: "action",
+            label: "Open URL",
+            action: Json { "type": "open-url", url: live }
+        })
+    }
+    actions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+    return actions
+}
+
+func flattenObject(obj: Json, prefix: string, out: Json[]) void {
+    if obj.kind() != "object" { return }
+    for k in obj.keys() {
+        key := prefix != "" ? prefix + "." + k : k
+        v := obj.get(k)
+        if v.kind() == "object" {
+            flattenObject(v, key, out)
+        } else if v.present() && v.kind() != "null" {
+            out.push(Json { key, value: v.asText() })
+        }
+    }
+}
+
+func enrichedSections(resource: Json) Json[] {
+    fields := resource.get("fields")
+    var out: Json[] = []
+
+    backups := parseJsonOr(fields.get(enrichBackups()), jsonValue([])).list()
+    if backups.length > 0 {
+        var rows: Json[] = []
+        for b in backups {
+            sizeStr := b.get("usedMB").kind() == "number" ? "" + b.num("usedMB") + " MB" : ""
+            rows.push(Json {
+                cells: Json {
+                    created: b.text("createdAt"),
+                    name: b.text("name"),
+                    size: sizeStr,
+                    expires: b.text("expiresAt")
+                }
+            })
+        }
+        out.push(Json {
+            kind: "section",
+            title: "Backups",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "created", label: "Created", mono: true },
+                        Json { key: "name", label: "Name" },
+                        Json { key: "size", label: "Size" },
+                        Json { key: "expires", label: "Expires" }
+                    ],
+                    rows
+                }
+            ]
+        })
+    }
+
+    schedules := parseJsonOr(fields.get(enrichSchedules()), jsonValue([])).list()
+    if schedules.length > 0 {
+        var rows: Json[] = []
+        for s in schedules {
+            retVal := s.get("retentionSeconds")
+            retStr := retVal.kind() == "number" && retVal.asNum() > 0 ? "" + round(retVal.asNum() / 86400) + " days" : ""
+            rows.push(Json {
+                cells: Json {
+                    kind: toLower(s.text("kind")),
+                    cron: s.text("cron"),
+                    retention: retStr
+                }
+            })
+        }
+        out.push(Json {
+            kind: "section",
+            title: "Backup Schedules",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "kind", label: "Schedule" },
+                        Json { key: "cron", label: "Cron", mono: true },
+                        Json { key: "retention", label: "Kept For" }
+                    ],
+                    rows
+                }
+            ]
+        })
+    }
+
+    members := parseJsonOr(fields.get(enrichMembers()), jsonValue([])).list()
+    if members.length > 0 {
+        var rows: Json[] = []
+        for m in members {
+            rows.push(Json {
+                cells: Json {
+                    name: m.text("name"),
+                    email: m.text("email"),
+                    role: toLower(m.text("role")),
+                    mfa: m.flag("twoFactorAuthEnabled") ? "On" : "Off"
+                }
+            })
+        }
+        out.push(Json {
+            kind: "section",
+            title: "Members",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: "Name" },
+                        Json { key: "email", label: "Email" },
+                        Json { key: "role", label: "Role" },
+                        Json { key: "mfa", label: "2FA" }
+                    ],
+                    rows
+                }
+            ]
+        })
+    }
+
+    estimated := fields.text(enrichEstimatedBill())
+    if estimated != "" {
+        var billItems: Json[] = [
+            Json { key: "Projected usage at list price (USD)", value: estimated }
+        ]
+        if fields.get("currentUsage").present() && fields.get("currentUsage").kind() != "null" {
+            billItems.push(Json { key: "Usage so far (USD)", value: fields.get("currentUsage").asText() })
+        }
+        out.push(Json {
+            kind: "section",
+            title: "This Billing Period",
+            children: [Json { kind: "key-value-list", items: billItems }]
+        })
+    }
+
+    limits := parseJsonOr(fields.get(enrichLimits()), jsonValue(null))
+    if limits.kind() == "object" {
+        var limitItems: Json[] = []
+        flattenObject(limits, "", limitItems)
+        if limitItems.length > 0 {
+            out.push(Json {
+                kind: "section",
+                title: "Resource Limits",
+                children: [Json { kind: "key-value-list", items: limitItems }]
+            })
+        }
+    }
+
+    return out
+}
+
+export func renderRailwayDetail(resource: Json, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [Json { kind: "key-value-list", items: fieldItems(resource, resourceTypes, []) }]
+        }
+    ]
+    rawOutputs := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, rtId)
+    var outputs: Json[] = []
+    for item in rawOutputs {
+        if item.text("value") != "" {
+            outputs.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if outputs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Endpoints",
+            children: [Json { kind: "key-value-list", items: outputs }]
+        })
+    }
+    for sec in enrichedSections(resource) {
+        sections.push(sec)
+    }
+
+    var statusNode = Json {
+        kind: "status-dot",
+        status: resourceStatus(resource)
+    }
+    rawStatus := fields.text("status")
+    if rawStatus != "" {
+        statusNode = statusNode.set("label", jsonValue(replace(rawStatus, "_", " ")))
+    }
+
+    var detail = Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([
+            resourceTypeDisplayName(resourceTypes, rtId),
+            fields.text("projectName"),
+            fields.text("environmentName"),
+            fields.text("region")
+        ]),
+        status: statusNode,
+        sections,
+        headerActions: headerActions(resource)
+    }
+    if rtId == "service" || rtId == "deployment" {
+        detail = detail.set("logs", Json { defaultTailLines: 200 })
+    }
+    return detail
+}
+
+export func renderRailwaySidebarItem(resource: Json) Json {
+    label := resource.text("displayName") != "" ? resource.text("displayName") : resource.text("id")
+    return Json {
+        id: resource.text("id"),
+        label,
+        status: Json { kind: "status-dot", status: resourceStatus(resource) }
+    }
+}

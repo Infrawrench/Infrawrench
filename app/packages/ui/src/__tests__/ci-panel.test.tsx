@@ -845,6 +845,27 @@ describe("CiPanel", () => {
     expect(c.listSchedules).toHaveBeenCalledTimes(1);
   });
 
+  it("clears drafts before showing a variable or writing to another repository", async () => {
+    const c = client();
+    render(<CiPanel client={c} selectedRunId={null} onSelectRun={() => {}} canWrite canApprove />);
+    await screen.findByText("NPM_TOKEN");
+    const kind = screen.getByLabelText("Kind");
+    const name = screen.getByPlaceholderText("NPM_TOKEN");
+    const change = (element: HTMLElement, value: string) =>
+      fireEvent.change(element, { target: { value } });
+    change(name, "BUILD_KEY");
+    change(screen.getByLabelText("Value"), "draft-secret");
+    change(kind, "variables");
+    expect(screen.queryByDisplayValue("draft-secret")).toBeNull();
+    expect(screen.getByLabelText("Value")).toHaveValue("");
+    change(screen.getByLabelText("Value"), "repo-specific");
+    change(screen.getByLabelText("Scope"), "web");
+    expect(kind).toHaveValue("secrets");
+    expect(screen.getByLabelText("Value")).toHaveValue("");
+    expect(name).toHaveValue("");
+    expect(c.setValue).not.toHaveBeenCalled();
+  });
+
   it("lists scheduled pipelines and labels a scheduled run", async () => {
     const c = client();
     c.listRuns.mockResolvedValue([

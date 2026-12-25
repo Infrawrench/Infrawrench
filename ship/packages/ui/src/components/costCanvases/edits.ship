@@ -1,0 +1,137 @@
+import { len, join, words, trim } from "std/str"
+import { floor } from "std/math"
+import { indexBy, jsonValue } from "std/json"
+
+export func canvasDraft(prompt: string) Json {
+    text := trim(prompt)
+    if text == "" || len(text) > 4000 { return Json { error: "Enter a description of up to 4000 characters." } }
+    return Json { prompt: text }
+}
+
+export func updateCanvas(edit: Json) Json {
+    canvas := edit.get("canvas")
+    spec := canvas.get("spec")
+    action := edit.text("action")
+    var input = Json { name: canvas.text("name"), spec }
+    if canvas.text("description") != "" { input = input.set("description",canvas.text("description")) }
+    if action == "rename" {
+        name := join(words(edit.text("name"))," ")
+        if name == "" || len(name) > 120 { return Json { error: "Enter a name of up to 120 characters." } }
+        return input.set("name",name)
+    }
+    var blocks = spec.rows("blocks")
+    var slot = -1
+    for i, block := range blocks {
+        if block.text("id") == edit.text("block") {
+            slot = i
+            break
+        }
+    }
+    if slot < 0 { return Json { error: "This block is no longer on the canvas." } }
+    target := blocks[slot]
+    if action == "up" || action == "down" {
+        to := action == "up" ? slot-1 : slot+1
+        if to < 0 || to >= blocks.length { return Json { error: "This block cannot move any further." } }
+        blocks[slot] = blocks[to]
+        blocks[to] = target
+    } else if action == "remove" {
+        var kept: Json[] = []
+        for i, block := range blocks {
+            if i != slot { kept.push(block) }
+        }
+        blocks = kept
+    } else if action == "chart" {
+        if target.text("kind") != "chart" || !edit.get("config").present() || trim(edit.text("name")) == "" {
+            return Json { error: "Specify a chart and title." }
+        }
+        blocks[slot] = target.set("title",edit.text("name")).set("config",edit.get("config"))
+    } else {
+        return Json { error: "Unknown canvas change." }
+    }
+    return input.set("spec",spec.set("blocks",blocks))
+}
+
+export func pendingCanvas(id: string, actions: Json[]) Json {
+    for action in actions {
+        input := action.get("toolInput")
+        if action.text("status") != "pending" || action.text("toolName") != "write_cost_canvas" || input.text("canvasId") != id { continue }
+        spec := input.get("spec")
+        if spec.get("blocks").kind() != "array" { break }
+        return Json { pendingId: action.text("id"), name: input.text("name"), spec, summary: action.get("summary") }
+    }
+    return jsonValue(null)
+}
+
+// Object key ordering is not a content change. Array order is significant.
+func equalContent(a: Json, b: Json) bool {
+    if a.kind() != b.kind() { return false }
+    if a.kind() == "array" {
+        items := a.list()
+        if items.length != b.list().length { return false }
+        for i, item := range items {
+            if !equalContent(item,b.at(i)) { return false }
+        }
+        return true
+    }
+    if a.kind() == "object" {
+        keys := a.keys()
+        if keys.length != b.keys().length { return false }
+        for key in keys {
+            if !equalContent(a.get(key),b.get(key)) { return false }
+        }
+        return true
+    }
+    return a.asText() == b.asText()
+}
+
+// Find the longest subsequence whose surviving blocks retain their original
+// order. Insertions and removals alone leave every surviving block in place.
+func stationary(ids: string[], positions: Json) Json {
+    var tails: number[] = []
+    var indices: number[] = []
+    var previous: number[] = []
+    for i, id := range ids {
+        pos := positions.num(id)
+        var lo = 0
+        var hi = tails.length
+        for lo < hi {
+            mid := floor((lo+hi)/2)
+            if tails[mid] < pos { lo = mid+1 } else { hi = mid }
+        }
+        previous.push(lo > 0 ? indices[lo-1] : -1)
+        if lo == tails.length {
+            tails.push(pos)
+            indices.push(i)
+        } else {
+            tails[lo] = pos
+            indices[lo] = i
+        }
+    }
+    var stable = Json {}
+    if indices.length == 0 { return stable }
+    var current = indices[indices.length-1]
+    for current >= 0 {
+        stable = stable.set(ids[current],true)
+        current = previous[current]
+    }
+    return stable
+}
+
+export func changedBlocks(before: Json[], after: Json[]) Json {
+    byId := indexBy(before,"id")
+    var positions = Json {}
+    for i, block := range before { positions = positions.set(block.text("id"),i) }
+    var survivors: string[] = []
+    var changed = Json {}
+    for block in after {
+        id := block.text("id")
+        prior := byId.get(id)
+        if prior.exists() { survivors.push(id) }
+        if !equalContent(prior,block) { changed = changed.set(id,true) }
+    }
+    stable := stationary(survivors,positions)
+    for id in survivors {
+        if !stable.flag(id) { changed = changed.set(id,true) }
+    }
+    return changed
+}

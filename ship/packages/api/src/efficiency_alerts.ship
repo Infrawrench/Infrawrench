@@ -1,0 +1,136 @@
+import { compareText, includes, sorted } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs, fixed, round } from "std/math"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { timeOrNull } from "./auth"
+import { FoundRows, findRows } from "./found"
+import { accountPlugin } from "./provider_call"
+import { fixFor } from "./savings"
+import { ApiServices } from "./types"
+
+// What the watchers of commitments and unit costs have found, as one list.
+// Each keeps its own table; the newest of all of them are shown together.
+
+export func efficiencyAlertKinds() string[] { return ["commitment_expiry", "commitment_idle", "unit_cost_regression", "unit_cost_threshold"] }
+
+func reading(row: Json, column: string) Json { return row.get(column).present() ? jsonValue(row.num(column)) : jsonValue(null) }
+
+func words(row: Json, column: string) Json { return row.text(column) != "" ? row.get(column) : jsonValue(null) }
+
+func eventOf(row: Json, kind: string, subject: string, amount: Json, detail: Json) Json {
+    return Json {
+        id: row.text("id"), kind, subject, accountId: words(row, "account_id"), accountName: words(row, "account_name"), currency: words(row, "currency"), amount, detail,
+        firedAt: timeOrNull(row, "fired_at"), notifiedAt: timeOrNull(row, "notified_at")
+    }
+}
+
+// Small figures keep three digits that mean something.
+export func unitCostText(value: number) string {
+    size := abs(value)
+    if size == 0 { return "0" }
+    if size >= 100 { return fixed(value, 0) }
+    if size >= 1 { return fixed(value, 2) }
+    if size >= 0.01 { return fixed(value, 4) }
+    var digits = 5
+    var least = 0.001
+    for size < least && digits < 20 {
+        least = least / 10
+        digits = digits + 1
+    }
+    return fixed(value, digits)
+}
+
+export func perText(scale: number) string {
+    return match scale {
+        100 => "100 ",
+        1000 => "1K ",
+        1000000 => "1M ",
+        1000000000 => "1B ",
+        _ => "",
+    }
+}
+
+func expiring(row: Json) Json {
+    hourly := reading(row, "hourly_commitment_amount")
+    exposed := reading(row, "on_demand_monthly_amount")
+    // What it would cost without the commitment, or else what the commitment costs.
+    amount := exposed.present() ? exposed : hourly.present() ? jsonValue(hourly.asNum() * 24 * 30.4) : jsonValue(null)
+    return eventOf(row, "commitment_expiry", row.text("description"), amount, Json { termEndDay: row.text("term_end_day"), horizonDays: row.num("horizon_days"), hourlyCommitmentAmount: hourly, onDemandMonthlyAmount: exposed })
+}
+
+func idle(services: ApiServices, row: Json) Json {
+    event := eventOf(row, "commitment_idle", row.text("description"), reading(row, "wasted_amount"), Json {
+        periodKey: row.text("period_key"), windowFrom: row.text("window_from"), windowTo: row.text("window_to"), utilizationPercent: round(row.num("utilization") * 100),
+        obligationAmount: row.num("obligation_amount"), measuredDays: row.num("measured_days"), missingDays: row.num("missing_days")
+    })
+    if row.text("plugin_id") == "" || row.text("commitment_kind") == "" { return event.set("remediation", jsonValue(null)) }
+    finding := Json { kind: "idle-commitment", commitment: Json { id: row.text("commitment_id"), kind: row.text("commitment_kind"), description: row.text("description"), scope: words(row, "commitment_scope"), region: words(row, "commitment_region") } }
+    fix := match accountPlugin(services, row.text("plugin_id")) {
+        p: Plugin => fixFor(p, finding),
+        _ => Json { commands: [], placeholders: [], iac: jsonValue(null) },
+    }
+    return event.set("remediation", fix)
+}
+
+func metricName(row: Json) string { return row.text("metric_name") != "" ? row.text("metric_name") : "(deleted metric)" }
+
+func regressed(row: Json) Json {
+    return eventOf(row, "unit_cost_regression", metricName(row), reading(row, "current_spend"), Json {
+        unit: row.get("metric_unit"), windowFrom: row.text("window_from"), windowTo: row.text("window_to"), previousFrom: row.text("previous_from"), previousTo: row.text("previous_to"),
+        previousUnitCost: row.num("previous_unit_cost"), currentUnitCost: row.num("current_unit_cost"), changePercent: row.num("change_percent")
+    })
+}
+
+func crossed(row: Json) Json {
+    unit := row.text("metric_unit") != "" ? row.text("metric_unit") : "unit"
+    scale := includes([1, 100, 1000, 1000000, 1000000000], row.num("scale")) ? row.num("scale") : 1
+    shown := (value: number) => row.text("mode") == "margin" ? fixed(value, 1) + "%" : unitCostText(value) + " " + row.text("currency") + " per " + perText(scale) + unit
+    return eventOf(row, "unit_cost_threshold", metricName(row), reading(row, "window_spend"), Json {
+        mode: row.text("mode"), direction: row.text("direction"), unit, scale, thresholdValue: row.num("threshold_value"), observedValue: row.num("observed_value"),
+        thresholdDisplay: shown(row.num("threshold_value")), observedDisplay: shown(row.num("observed_value")),
+        labelKey: words(row, "label_key"), labelValue: row.text("label_key") != "" ? row.get("label_value") : jsonValue(null), windowFrom: row.text("window_from"), windowTo: row.text("window_to")
+    })
+}
+
+// The newest `limit` of one kind, or of all when `kind` is "".
+export func efficiencyAlerts(services: ApiServices, orgId: string, kind: string, limit: number) FoundRows {
+    var out: Json[] = []
+    for one in efficiencyAlertKinds() {
+        if kind != "" && kind != one { continue }
+        sql := match one {
+            "commitment_expiry" => "SELECT e.*, a.display_name AS account_name FROM commitment_expiry_events e LEFT JOIN accounts a ON a.id = e.account_id",
+            "commitment_idle" => "SELECT e.*, a.display_name AS account_name, c.plugin_id, c.kind AS commitment_kind, c.scope AS commitment_scope, c.region AS commitment_region FROM commitment_idle_events e LEFT JOIN accounts a ON a.id = e.account_id LEFT JOIN account_commitments c ON c.account_id = e.account_id AND c.commitment_id = e.commitment_id",
+            "unit_cost_regression" => "SELECT e.*, m.name AS metric_name, m.unit AS metric_unit FROM unit_cost_regression_events e LEFT JOIN business_metrics m ON m.id = e.metric_id",
+            _ => "SELECT e.*, m.name AS metric_name, m.unit AS metric_unit FROM unit_cost_threshold_events e LEFT JOIN business_metrics m ON m.id = e.metric_id",
+        }
+        found := findRows(services.db, sql + " WHERE e.organization_id = $1 ORDER BY e.fired_at DESC LIMIT $2", [jsonValue(orgId), jsonValue(limit)])
+        if found.problem != "" { return found }
+        for row in found.rows {
+            out.push(match one {
+                "commitment_expiry" => expiring(row),
+                "commitment_idle" => idle(services, row),
+                "unit_cost_regression" => regressed(row),
+                _ => crossed(row),
+            })
+        }
+    }
+    ordered := sorted(out, (a: Json, b: Json) => a.text("firedAt") != b.text("firedAt") ? compareText(b.text("firedAt"), a.text("firedAt")) : compareText(a.text("id"), b.text("id")))
+    var kept: Json[] = []
+    for event in ordered { if kept.length < limit { kept.push(event) } }
+    return FoundRows { rows: kept, problem: "" }
+}
+
+[cfg(test)]
+mod tests {
+    import { unitCostText } from "./efficiency_alerts"
+    import { assertEq } from "std/testing"
+
+    [test]
+    func small_unit_costs_keep_their_digits() {
+        assertEq(unitCostText(0), "0")
+        assertEq(unitCostText(123.6), "124")
+        assertEq(unitCostText(2.5), "2.50")
+        assertEq(unitCostText(0.0123456), "0.0123")
+        assertEq(unitCostText(0.000123456), "0.000123")
+    }
+}

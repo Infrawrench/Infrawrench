@@ -1,0 +1,491 @@
+import { get as envGet } from "std/env"
+import { discoveryRoutes } from "../discovery"
+import { mcpRoutes } from "../mcp"
+import { calendarRoutes } from "../calendar"
+import { anomalyLinkRoutes } from "../anomaly_link"
+import { bulkPricingRoutes } from "../bulk_pricing"
+import { findRow } from "../found"
+import { accountPlugin } from "../provider_call"
+import { finishConnection } from "../provider_oauth"
+import { jsonColumn } from "../auth"
+import { Ci } from "../ci_base"
+import { cloudJobFinish, cloudJobLog, cloudJobScript, cloudJobSource } from "../ci_cloud"
+import { ciJobTokenHeader } from "../ci_scripts"
+import { nobodyWatching, runWorkflow } from "../workflow_run"
+import { isTrue } from "../team"
+import { HttpReply, httpJson, httpRedirect, httpReply } from "std/http"
+import { eprintln } from "std/io"
+import { sha256, hmacSha256Hex, timingSafeEqual, encrypt, buildAad } from "std/crypto"
+import { Bytes, utf8 } from "std/bytes"
+import { gunzip } from "std/archive"
+import { embed } from "std/embed"
+import { dict, includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { trim, startsWith, endsWith, replace, len, stripPrefix, stripSuffix } from "std/str"
+import { finite, trunc, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import { tryPaging } from "../twilio"
+import { nowUnix, newId, listDomainRecords, getDomainRecord, upsertDomainRecord, deleteDomainRecord, deleteAllDomainRecords } from "../store"
+import { recordAuditEvent } from "../auth"
+
+
+const MAX_WEBHOOK_BYTES = 2000000
+const MAX_CI_LOG_BYTES = 1000000
+const MAX_CI_FINISH_BYTES = 4000000
+
+// ─── Shared Helpers ──────────────────────────────────────────────────────────
+
+func publicBaseUrl(ctx: RouteContext) string {
+    var base = trim(ctx.services.baseUrl)
+    if base == "" {
+        base = trim(envGet("PUBLIC_BASE_URL", ""))
+    }
+    if base == "" {
+        base = trim(envGet("APP_URL", ""))
+    }
+    if base == "" {
+        base = "https://app.infrawrench.com"
+    }
+    if endsWith(base, "/") {
+        base = stripSuffix(base, "/")
+    }
+    return base
+}
+
+func hmacHex(secret: string, payload: string) string {
+    return hmacSha256Hex(utf8(secret), utf8(payload))
+}
+
+func jsonStringArray(val: Json) string[] {
+    var out: string[] = []
+    if val.kind() != "array" { return out }
+    for item in val.list() {
+        if item.kind() == "string" {
+            out.push(item.asText())
+        }
+    }
+    return out
+}
+
+func verifyHubSignature256(secret: string, rawBody: string, headerVal: string) bool {
+    sigHdr := trim(headerVal)
+    if secret == "" || sigHdr == "" { return false }
+    if !startsWith(sigHdr, "sha256=") { return false }
+    provided := stripPrefix(sigHdr, "sha256=")
+    if provided == "" { return false }
+    expected := hmacHex(secret, rawBody)
+    return timingSafeEqual(provided, expected)
+}
+
+func verifyGitWebhookSignature(ctx: RouteContext, rawBody: string, secret: string) bool {
+    gitlabToken := ctx.req.header("x-gitlab-token")
+    if gitlabToken != "" {
+        return timingSafeEqual(gitlabToken, secret)
+    }
+    return verifyHubSignature256(secret, rawBody, ctx.req.header("x-hub-signature-256"))
+}
+
+func extractGitBranch(body: Json) string {
+    refVal := body.text("ref")
+    if refVal != "" {
+        if startsWith(refVal, "refs/heads/") {
+            return stripPrefix(refVal, "refs/heads/")
+        }
+        return refVal
+    }
+    return body.text("branch")
+}
+
+func extractGitEvent(ctx: RouteContext, body: Json) string {
+    gh := ctx.req.header("x-github-event")
+    if gh != "" { return gh }
+    gl := ctx.req.header("x-gitlab-event")
+    if gl != "" { return gl }
+    bb := ctx.req.header("x-event-key")
+    if bb != "" { return bb }
+    return body.text("event")
+}
+
+// The document production publishes: its public operations, with code samples.
+// `getPublicOpenApiDocument` writes it. It is 4 MB, so it is unpacked once.
+const published = dict<string>()
+
+func publicDocument(origin: string) string {
+    if !published.has("text") {
+        published.put("text", gunzip(embed<Bytes>("../openapi.public.json.gz"), 33554432).text())
+    }
+    return replace(published.getOr("text", ""), "\"{origin}\"", jsonValue(origin).encode())
+}
+
+func handleWorkflowGitWebhook(ctx: RouteContext, token: string) HttpReply {
+    rawBody := ctx.req.text()
+    if len(rawBody) > MAX_WEBHOOK_BYTES {
+        return jsonError(413, "Payload too large")
+    }
+    wf := findRow(ctx.db, "SELECT id, organization_id, enabled, trigger, webhook_secret FROM workflows WHERE webhook_token = $1 AND deleted_at IS NULL", [jsonValue(token)]).row
+    trigger := jsonColumn(wf, "trigger")
+    if token == "" || !wf.present() || !isTrue(wf, "enabled") || trigger.text("kind") != "git" { return jsonError(404, "Not found") }
+    if wf.text("webhook_secret") != "" && !verifyGitWebhookSignature(ctx, rawBody, wf.text("webhook_secret")) { return jsonError(401, "Invalid signature") }
+    parsed := trim(rawBody) != "" ? readJson(rawBody) : Json {}
+    body := parsed.kind() == "object" ? parsed : Json {}
+    branch := extractGitBranch(body)
+    happened := extractGitEvent(ctx, body)
+    events := jsonStringArray(trigger.get("events"))
+    if (trigger.text("branch") != "" && branch != "" && branch != trigger.text("branch")) || (events.length > 0 && happened != "" && !includes(events, happened)) {
+        return httpJson(200, Json { ok: true, ignored: true }, Json {})
+    }
+    ran := runWorkflow(ctx.services, wf.text("organization_id"), wf.text("id"), "git", "", Json { kind: "git" }, nobodyWatching())
+    return ran.problem != "" ? jsonError(500, ran.problem) : httpJson(200, Json { ok: true, runId: ran.runId }, Json {})
+}
+
+// What a cloud job's machine is told: 404 or 409 for a refusal, and nothing of
+// what went wrong here.
+func machineRefusal(answer: Ci) HttpReply {
+    if answer.status == 404 || answer.status == 409 { return jsonError(answer.status, answer.problem) }
+    eprintln("[ci-cloud] " + answer.problem)
+    return jsonError(500, "Internal server error")
+}
+
+func jobToken(ctx: RouteContext) string { return ctx.req.header(ciJobTokenHeader()) }
+
+func defaultTwilioSettings() Json {
+    return Json {
+        enabled: false,
+        fromNumber: jsonValue(null),
+        failureThreshold: 3,
+        windowMinutes: 10,
+        cooldownMinutes: 60,
+        credentialsConfigured: false
+    }
+}
+
+func formatTwilioPublicSettings(rec: Json) Json {
+    if rec.text("id") == "" {
+        return defaultTwilioSettings()
+    }
+    fromNum := trim(rec.text("fromNumber"))
+    hasSid := trim(rec.text("encryptedAccountSid")) != ""
+    hasTok := trim(rec.text("encryptedAuthToken")) != ""
+    return Json {
+        enabled: rec.flag("enabled"),
+        fromNumber: fromNum != "" ? jsonValue(fromNum) : jsonValue(null),
+        failureThreshold: rec.num("failureThreshold") > 0 ? rec.num("failureThreshold") : 3,
+        windowMinutes: rec.num("windowMinutes") > 0 ? rec.num("windowMinutes") : 10,
+        cooldownMinutes: rec.num("cooldownMinutes") > 0 ? rec.num("cooldownMinutes") : 60,
+        credentialsConfigured: hasSid && hasTok
+    }
+}
+
+// ─── Exported Wave 6 Domain ──────────────────────────────────────────────────
+
+export func wave6_webhooks_publicDomain() Domain {
+    var routes: Route[] = [
+        // ═══════════════════════════════════════════════════════════════════════
+        // 1. api-docs & discovery
+        // ═══════════════════════════════════════════════════════════════════════
+        Route {
+            method: "GET",
+            pattern: "/openapi.json",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                return httpReply(200, Json { "content-type": "application/json" }, publicDocument(publicBaseUrl(ctx)))
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/docs",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                return httpReply(200, Json { "content-type": "text/html; charset=UTF-8" }, embed<Json>("../api_reference.json").text("page"))
+            }
+        },
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // 2. callback (WorkOS OAuth callback)
+        // ═══════════════════════════════════════════════════════════════════════
+        // ═══════════════════════════════════════════════════════════════════════
+        // 4. workflows-git
+        // ═══════════════════════════════════════════════════════════════════════
+        Route {
+            method: "POST",
+            pattern: "/api/workflows/git/:token",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => handleWorkflowGitWebhook(ctx, paramOf(ctx, "token"))
+        },
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // 6. provider sign-in
+        // ═══════════════════════════════════════════════════════════════════════
+        Route {
+            method: "GET",
+            pattern: "/api/provider-oauth/:pluginId/callback",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => finishConnection(ctx, accountPlugin(ctx.services, paramOf(ctx, "pluginId")))
+        },
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // 8. ci-jobs
+        // ═══════════════════════════════════════════════════════════════════════
+        Route {
+            method: "GET",
+            pattern: "/api/ci-jobs/script",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                script := cloudJobScript(ctx.services, jobToken(ctx))
+                return script.problem != "" ? machineRefusal(script) : httpReply(200, Json { "content-type": "text/x-shellscript", "cache-control": "no-store" }, script.value.asText())
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/ci-jobs/source",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                link := cloudJobSource(ctx.services, jobToken(ctx))
+                return link.problem != "" ? machineRefusal(link) : httpRedirect(302, link.value.asText(), Json { "cache-control": "no-store" })
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/ci-jobs/log",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                text := ctx.req.text()
+                if len(text) > MAX_CI_LOG_BYTES { return jsonError(413, "Too large") }
+                heard := cloudJobLog(ctx.services, jobToken(ctx), ctx.req.queryParam("stream") == "stderr" ? "stderr" : "stdout", text)
+                return heard.problem != "" ? machineRefusal(heard) : httpReply(204, Json {}, "")
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/ci-jobs/finish",
+            auth: "public",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                body := ctx.req.text()
+                if len(body) > MAX_CI_FINISH_BYTES { return jsonError(413, "Too large") }
+                status := ctx.req.queryParam("status")
+                exit := trim(ctx.req.queryParam("exit"))
+                code := exit != "" ? parseNumber(exit) : 0
+                heard := cloudJobFinish(ctx.services, jobToken(ctx), includes(["passed", "failed"], status) ? status : "error", finite(code) && trunc(code) == code ? code : 1, ctx.req.queryParam("timed_out") == "1", body)
+                return heard.problem != "" ? machineRefusal(heard) : httpReply(204, Json {}, "")
+            }
+        },
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // 9. internal-relay
+        // ═══════════════════════════════════════════════════════════════════════
+        // ═══════════════════════════════════════════════════════════════════════
+        // 12. twilio
+        // ═══════════════════════════════════════════════════════════════════════
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/twilio",
+            auth: "org",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                rec := getDomainRecord(ctx.db, "twilio_settings", orgId, "default")
+                return httpJson(200, formatTwilioPublicSettings(rec), Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/twilio",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                if ctx.bodyJson.kind() != "object" {
+                    return jsonError(400, "Expected JSON object")
+                }
+
+                existing := getDomainRecord(ctx.db, "twilio_settings", orgId, "default")
+                var next = existing.text("id") != "" ? existing : defaultTwilioSettings()
+
+                if ctx.bodyJson.get("enabled").present() {
+                    if ctx.bodyJson.get("enabled").kind() != "boolean" {
+                        return jsonError(400, "enabled must be a boolean")
+                    }
+                    next = next.set("enabled", ctx.bodyJson.get("enabled"))
+                }
+                if ctx.bodyJson.get("fromNumber").present() {
+                    rawFrom := trim(ctx.bodyJson.text("fromNumber"))
+                    if rawFrom != "" && !testPattern("^\\+[1-9][0-9]{1,14}$", "", rawFrom) {
+                        return jsonError(400, "fromNumber must be E.164 (e.g. +15551234567)")
+                    }
+                    next = next.set("fromNumber", jsonValue(rawFrom))
+                }
+                if ctx.bodyJson.get("failureThreshold").present() {
+                    ft := ctx.bodyJson.num("failureThreshold")
+                    if !finite(ft) || trunc(ft) != ft || ft < 1 {
+                        return jsonError(400, "failureThreshold must be an integer >= 1")
+                    }
+                    next = next.set("failureThreshold", jsonValue(ft))
+                }
+                if ctx.bodyJson.get("windowMinutes").present() {
+                    wm := ctx.bodyJson.num("windowMinutes")
+                    if !finite(wm) || trunc(wm) != wm || wm < 1 {
+                        return jsonError(400, "windowMinutes must be an integer >= 1")
+                    }
+                    next = next.set("windowMinutes", jsonValue(wm))
+                }
+                if ctx.bodyJson.get("cooldownMinutes").present() {
+                    cm := ctx.bodyJson.num("cooldownMinutes")
+                    if !finite(cm) || trunc(cm) != cm || cm < 1 {
+                        return jsonError(400, "cooldownMinutes must be an integer >= 1")
+                    }
+                    next = next.set("cooldownMinutes", jsonValue(cm))
+                }
+
+                if ctx.bodyJson.get("accountSid").present() {
+                    sid := trim(ctx.bodyJson.text("accountSid"))
+                    if sid == "" || len(sid) > 100 {
+                        return jsonError(400, "accountSid must be 1 to 100 characters")
+                    }
+                    if ctx.services.encryptionKey != "" {
+                        aad := buildAad("twilio", orgId, "accountSid")
+                        var encOk = false
+                        match encrypt(sid, ctx.services.encryptionKey, aad) {
+                            ok(p) => {
+                                next = next.set("encryptedAccountSid", jsonValue(p.ciphertext))
+                                next = next.set("accountSidIv", jsonValue(p.iv))
+                                encOk = true
+                            },
+                            err(_) => {},
+                        }
+                        if !encOk {
+                            return jsonError(500, "Failed to encrypt accountSid")
+                        }
+                    } else {
+                        return jsonError(500, "Failed to encrypt accountSid")
+                    }
+                }
+
+                if ctx.bodyJson.get("authToken").present() {
+                    tok := trim(ctx.bodyJson.text("authToken"))
+                    if tok == "" || len(tok) > 200 {
+                        return jsonError(400, "authToken must be 1 to 200 characters")
+                    }
+                    if ctx.services.encryptionKey != "" {
+                        aad := buildAad("twilio", orgId, "authToken")
+                        var encOk = false
+                        match encrypt(tok, ctx.services.encryptionKey, aad) {
+                            ok(p) => {
+                                next = next.set("encryptedAuthToken", jsonValue(p.ciphertext))
+                                next = next.set("authTokenIv", jsonValue(p.iv))
+                                encOk = true
+                            },
+                            err(_) => {},
+                        }
+                        if !encOk {
+                            return jsonError(500, "Failed to encrypt authToken")
+                        }
+                    } else {
+                        return jsonError(500, "Failed to encrypt authToken")
+                    }
+                }
+
+                stamp := nowUnix(ctx)
+                saved := upsertDomainRecord(ctx.db, "twilio_settings", orgId, "default", next, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "twilio.update", "twilio", "default", Json {})
+                return httpJson(200, Json { ok: true }.merge(formatTwilioPublicSettings(saved)), Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/twilio/test",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                paged := tryPaging(ctx.services, orgId, "infrawrench: test page. Your Twilio paging configuration is working.")
+                if paged.problem != "" { return jsonError(400, paged.problem) }
+                if paged.recipients == 0 { return jsonError(400, "No recipients configured") }
+                if paged.succeeded == 0 { return jsonError(400, "Test page failed: 0/" + paged.attempted + " deliveries succeeded") }
+                return httpJson(200, Json { ok: true, recipientCount: paged.recipients, attempted: paged.attempted, succeeded: paged.succeeded }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/twilio/recipients",
+            auth: "org",
+            permission: "",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                items := listDomainRecords(ctx.db, "twilio_recipients", orgId)
+                return httpJson(200, Json { recipients: items }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/twilio/recipients",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                displayName := trim(ctx.bodyJson.text("displayName"))
+                phoneNumber := trim(ctx.bodyJson.text("phoneNumber"))
+                if displayName == "" {
+                    return jsonError(400, "displayName is required")
+                }
+                if !testPattern("^\\+[1-9][0-9]{1,14}$", "", phoneNumber) {
+                    return jsonError(400, "phoneNumber must be E.164 (e.g. +15551234567)")
+                }
+                sms := ctx.bodyJson.get("sms").present() ? ctx.bodyJson.flag("sms") : true
+                voice := ctx.bodyJson.get("voice").present() ? ctx.bodyJson.flag("voice") : true
+                if !sms && !voice {
+                    return jsonError(400, "Recipient must have SMS, voice, or both enabled")
+                }
+                stamp := nowUnix(ctx)
+                id := newId("twrec")
+                saved := upsertDomainRecord(
+                    ctx.db,
+                    "twilio_recipients",
+                    orgId,
+                    id,
+                    Json { displayName, phoneNumber, sms, voice },
+                    stamp
+                )
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                return httpJson(201, saved, Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/twilio/recipients/:id",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                deleted := deleteDomainRecord(ctx.db, "twilio_recipients", orgId, id)
+                if !deleted { return jsonError(404, "Recipient not found") }
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+
+        // ═══════════════════════════════════════════════════════════════════════
+        // 14. aws-bulk-pricing, cost-ingest, cost-visibility, sharing, starred,
+        //     products, rightsizing, idle-findings, git-username-checkout,
+        //     git-workspace-checkout, org-config
+        // ═══════════════════════════════════════════════════════════════════════
+    ]
+
+    var all: Route[] = []
+    for r in mcpRoutes() { all.push(r) }
+    for r in calendarRoutes() { all.push(r) }
+    for r in anomalyLinkRoutes() { all.push(r) }
+    for r in bulkPricingRoutes() { all.push(r) }
+    for r in discoveryRoutes() { all.push(r) }
+    for r in routes { all.push(r) }
+    return Domain { name: "wave6_webhooks_public", routes: all }
+}

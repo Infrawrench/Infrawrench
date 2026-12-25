@@ -1,0 +1,851 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { trim, split, replace } from "std/str"
+import { now } from "std/time"
+import { dnsContentField } from "@infrawrench/ship-plugin-base"
+import { parseXml, xmlList, xmlEscape } from "./xml"
+import {
+    credsFor, ec2Call, ec2QueryCall, jsonCall, restJsonCall, fetchSigned, hostForService
+} from "./transport"
+import {
+    fieldOr, fieldNonEmpty, parseNumberOr, nowIsoStr, regionField,
+    externalIdAfterSecondColon, configOk, resourceOk, createNotHandled,
+    wrapCallErr, makeCreatedResource
+} from "./create_shared"
+
+// ---------------------------------------------------------------------------
+// networkingGetCreateConfig
+// ---------------------------------------------------------------------------
+
+export func networkingGetCreateConfig(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    defaultRegion := creds.text("region")
+
+    if typeId == "vpc" {
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "cidrBlock",
+                    label: "CIDR Block",
+                    kind: "text",
+                    required: true,
+                    defaultValue: "10.0.0.0/16",
+                    description: "IPv4 CIDR block (e.g. 10.0.0.0/16)"
+                }
+            ]
+        })
+    }
+
+    if typeId == "security-group" {
+        return configOk(Json {
+            fields: [
+                Json { key: "groupName", label: "Group Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json { key: "description", label: "Description", kind: "text", required: true },
+                Json {
+                    key: "vpcId",
+                    label: "VPC ID",
+                    kind: "text",
+                    required: false,
+                    description: "VPC to create in (defaults to default VPC)"
+                }
+            ]
+        })
+    }
+
+    if typeId == "internet-gateway" {
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Name (Tag)", kind: "text", required: false },
+                regionField(defaultRegion, "")
+            ]
+        })
+    }
+
+    if typeId == "subnet" {
+        var cfgFields: Json[] = []
+        if parentResourceId == "" {
+            cfgFields.push(Json { key: "vpcId", label: "VPC ID", kind: "text", required: true })
+            cfgFields.push(regionField(defaultRegion, ""))
+        }
+        cfgFields.push(Json {
+            key: "cidrBlock",
+            label: "CIDR Block",
+            kind: "text",
+            required: true,
+            description: "e.g. 10.0.1.0/24"
+        })
+        cfgFields.push(Json {
+            key: "availabilityZone",
+            label: "Availability Zone",
+            kind: "text",
+            required: true,
+            description: "e.g. us-east-1a"
+        })
+        cfgFields.push(Json { key: "name", label: "Name (Tag)", kind: "text", required: false })
+        return configOk(Json { fields: cfgFields })
+    }
+
+    if typeId == "nat-gateway" {
+        return configOk(Json {
+            fields: [
+                Json { key: "subnetId", label: "Subnet ID", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "allocationId",
+                    label: "Elastic IP Allocation ID",
+                    kind: "text",
+                    required: true,
+                    description: "Allocation ID of an Elastic IP"
+                }
+            ]
+        })
+    }
+
+    if typeId == "target-group" {
+        var cfgFields: Json[] = [
+            Json { key: "name", label: "Name", kind: "text", required: true },
+            Json {
+                key: "protocol",
+                label: "Protocol",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "HTTP", label: "HTTP" },
+                    Json { id: "HTTPS", label: "HTTPS" },
+                    Json { id: "TCP", label: "TCP" },
+                    Json { id: "TLS", label: "TLS" },
+                    Json { id: "UDP", label: "UDP" }
+                ],
+                defaultValue: "HTTP"
+            },
+            Json {
+                key: "port",
+                label: "Port",
+                kind: "number",
+                required: true,
+                defaultValue: "80",
+                minValue: 1,
+                maxValue: 65535
+            }
+        ]
+        if parentResourceId == "" {
+            cfgFields.push(Json { key: "vpcId", label: "VPC ID", kind: "text", required: true })
+            cfgFields.push(regionField(defaultRegion, ""))
+        }
+        cfgFields.push(Json {
+            key: "targetType",
+            label: "Target Type",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "instance", label: "Instance" },
+                Json { id: "ip", label: "IP" },
+                Json { id: "lambda", label: "Lambda" },
+                Json { id: "alb", label: "ALB" }
+            ],
+            defaultValue: "instance"
+        })
+        return configOk(Json { fields: cfgFields })
+    }
+
+    if typeId == "alb" {
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "subnets",
+                    label: "Subnet IDs",
+                    kind: "string-list",
+                    required: true,
+                    placeholder: "subnet-0abc123",
+                    addLabel: "+ Add subnet",
+                    description: "Subnet IDs (at least 2)"
+                },
+                Json {
+                    key: "scheme",
+                    label: "Scheme",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "internet-facing", label: "Internet-facing" },
+                        Json { id: "internal", label: "Internal" }
+                    ],
+                    defaultValue: "internet-facing"
+                }
+            ]
+        })
+    }
+
+    if typeId == "route53-hosted-zone" {
+        return configOk(Json {
+            fields: [
+                Json {
+                    key: "name",
+                    label: "Domain Name",
+                    kind: "text",
+                    required: true,
+                    description: "e.g. example.com"
+                },
+                Json { key: "comment", label: "Comment", kind: "text", required: false }
+            ]
+        })
+    }
+
+    if typeId == "route53-record-set" {
+        var cfgFields: Json[] = []
+        if parentResourceId == "" {
+            cfgFields.push(Json { key: "hostedZoneId", label: "Hosted Zone ID", kind: "text", required: true })
+        }
+        cfgFields.push(Json {
+            key: "name",
+            label: "Record Name",
+            kind: "text",
+            required: true,
+            description: "e.g. www.example.com"
+        })
+        cfgFields.push(Json {
+            key: "type",
+            label: "Record Type",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "A", label: "A" },
+                Json { id: "AAAA", label: "AAAA" },
+                Json { id: "CNAME", label: "CNAME" },
+                Json { id: "MX", label: "MX" },
+                Json { id: "TXT", label: "TXT" },
+                Json { id: "NS", label: "NS" },
+                Json { id: "SRV", label: "SRV" },
+                Json { id: "PTR", label: "PTR" },
+                Json { id: "CAA", label: "CAA" }
+            ],
+            defaultValue: "A"
+        })
+        cfgFields.push(Json {
+            key: "ttl",
+            label: "TTL",
+            kind: "number",
+            required: true,
+            defaultValue: "300",
+            minValue: 0,
+            maxValue: 2147483647
+        })
+        for df in dnsContentField(Json {
+            key: "value",
+            label: "Value",
+            placeholder: "Record value (e.g. IP address)"
+        }) {
+            cfgFields.push(df)
+        }
+        return configOk(Json { fields: cfgFields })
+    }
+
+    if typeId == "acm-certificate" {
+        return configOk(Json {
+            fields: [
+                Json {
+                    key: "domainName",
+                    label: "Domain Name",
+                    kind: "text",
+                    required: true,
+                    description: "e.g. example.com or *.example.com"
+                },
+                regionField(defaultRegion, "For CloudFront-attached certs, choose us-east-1"),
+                Json {
+                    key: "validationMethod",
+                    label: "Validation Method",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "DNS", label: "DNS" },
+                        Json { id: "EMAIL", label: "Email" }
+                    ],
+                    defaultValue: "DNS"
+                }
+            ]
+        })
+    }
+
+    if typeId == "api-gateway" {
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "API Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "protocolType",
+                    label: "Protocol Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "HTTP", label: "HTTP" },
+                        Json { id: "WEBSOCKET", label: "WebSocket" }
+                    ],
+                    defaultValue: "HTTP"
+                },
+                Json { key: "description", label: "Description", kind: "text", required: false }
+            ]
+        })
+    }
+
+    if typeId == "waf-web-acl" {
+        return configOk(Json {
+            fields: [
+                Json { key: "name", label: "Name", kind: "text", required: true },
+                regionField(defaultRegion, "For CLOUDFRONT scope, choose us-east-1"),
+                Json {
+                    key: "scope",
+                    label: "Scope",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "REGIONAL", label: "Regional" },
+                        Json { id: "CLOUDFRONT", label: "CloudFront" }
+                    ],
+                    defaultValue: "REGIONAL"
+                },
+                Json {
+                    key: "defaultAction",
+                    label: "Default Action",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "ALLOW", label: "Allow" },
+                        Json { id: "BLOCK", label: "Block" }
+                    ],
+                    defaultValue: "ALLOW"
+                },
+                Json { key: "description", label: "Description", kind: "text", required: false }
+            ]
+        })
+    }
+
+    return createNotHandled()
+}
+
+// ---------------------------------------------------------------------------
+// networkingCreateResource
+// ---------------------------------------------------------------------------
+
+export func networkingCreateResource(
+    creds: Json,
+    http: HttpHostServices,
+    getResourceFn: (typeId: string, resId: string, accountId: string) => Json,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    if typeId == "vpc" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        cidrBlock := fieldNonEmpty(fields, "cidrBlock", "10.0.0.0/16")
+        res := ec2Call(rCreds, http, "CreateVpc", Json { CidrBlock: cidrBlock })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        data := res.get("data")
+        vpc := data.get("vpc").kind() == "object" ? data.get("vpc") : data
+        vpcId := vpc.text("vpcId")
+        vpcName := fieldOr(fields, "name", "")
+        if vpcName != "" {
+            tagRes := ec2Call(rCreds, http, "CreateTags", Json {
+                "ResourceId.1": vpcId,
+                "Tag.1.Key": "Name",
+                "Tag.1.Value": vpcName
+            })
+            if !tagRes.flag("ok") { return wrapCallErr(tagRes) }
+        }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "vpc",
+            vpcId,
+            vpcName != "" ? vpcName : vpcId,
+            Json {
+                vpcId,
+                region,
+                name: vpcName,
+                cidrBlock,
+                state: "available",
+                isDefault: false,
+                tenancy: "default"
+            },
+            Json {},
+            nowIso
+        ))
+    }
+
+    if typeId == "security-group" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        groupName := fieldOr(fields, "groupName", "")
+        description := fieldOr(fields, "description", "")
+        vpcId := fieldOr(fields, "vpcId", "")
+        var params = Json {
+            GroupName: groupName,
+            GroupDescription: description
+        }
+        if vpcId != "" {
+            params = params.set("VpcId", jsonValue(vpcId))
+        }
+        res := ec2Call(rCreds, http, "CreateSecurityGroup", params)
+        if !res.flag("ok") { return wrapCallErr(res) }
+        groupId := res.get("data").text("groupId")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "security-group",
+            groupId,
+            groupName != "" ? groupName : groupId,
+            Json {
+                groupId,
+                region,
+                groupName,
+                description,
+                vpcId,
+                inboundRuleCount: 0,
+                outboundRuleCount: 1
+            },
+            Json { groupId },
+            nowIso
+        ))
+    }
+
+    if typeId == "internet-gateway" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        res := ec2Call(rCreds, http, "CreateInternetGateway", Json {})
+        if !res.flag("ok") { return wrapCallErr(res) }
+        data := res.get("data")
+        igw := data.get("internetGateway").kind() == "object" ? data.get("internetGateway") : data
+        igwId := igw.text("internetGatewayId")
+        igwName := fieldOr(fields, "name", "")
+        if igwName != "" {
+            tagRes := ec2Call(rCreds, http, "CreateTags", Json {
+                "ResourceId.1": igwId,
+                "Tag.1.Key": "Name",
+                "Tag.1.Value": igwName
+            })
+            if !tagRes.flag("ok") { return wrapCallErr(tagRes) }
+        }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "internet-gateway",
+            igwId,
+            igwId,
+            Json {
+                internetGatewayId: igwId,
+                region,
+                vpcId: "",
+                state: "detached"
+            },
+            Json {},
+            nowIso
+        ))
+    }
+
+    if typeId == "subnet" {
+        parentVpcId := externalIdAfterSecondColon(parentResourceId)
+        vpcId := fieldNonEmpty(fields, "vpcId", parentVpcId)
+        var region = fieldNonEmpty(fields, "region", creds.text("region"))
+        if fieldOr(fields, "region", "") == "" && parentResourceId != "" {
+            parentRes := getResourceFn("vpc", parentResourceId, accountId)
+            if !parentRes.flag("ok") { return wrapCallErr(parentRes) }
+            pRegion := parentRes.get("resource").get("fields").text("region")
+            if pRegion != "" { region = pRegion }
+        }
+        rCreds := credsFor(creds, region)
+        cidrBlock := fieldOr(fields, "cidrBlock", "")
+        availabilityZone := fieldOr(fields, "availabilityZone", "")
+        res := ec2Call(rCreds, http, "CreateSubnet", Json {
+            VpcId: vpcId,
+            CidrBlock: cidrBlock,
+            AvailabilityZone: availabilityZone
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        data := res.get("data")
+        sub := data.get("subnet").kind() == "object" ? data.get("subnet") : data
+        subnetId := sub.text("subnetId")
+        subName := fieldOr(fields, "name", "")
+        if subName != "" {
+            tagRes := ec2Call(rCreds, http, "CreateTags", Json {
+                "ResourceId.1": subnetId,
+                "Tag.1.Key": "Name",
+                "Tag.1.Value": subName
+            })
+            if !tagRes.flag("ok") { return wrapCallErr(tagRes) }
+        }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "subnet",
+            subnetId,
+            subName != "" ? subName : subnetId,
+            Json {
+                subnetId,
+                region,
+                name: subName,
+                vpcId,
+                cidrBlock,
+                availabilityZone,
+                state: "available",
+                availableIps: 0,
+                mapPublicIp: false
+            },
+            Json { subnetArn: sub.text("subnetArn") },
+            nowIso
+        ))
+    }
+
+    if typeId == "nat-gateway" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        subnetId := fieldOr(fields, "subnetId", "")
+        allocationId := fieldOr(fields, "allocationId", "")
+        res := ec2Call(rCreds, http, "CreateNatGateway", Json {
+            SubnetId: subnetId,
+            AllocationId: allocationId
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        data := res.get("data")
+        nat := data.get("natGateway").kind() == "object" ? data.get("natGateway") : data
+        natGatewayId := nat.text("natGatewayId")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "nat-gateway",
+            natGatewayId,
+            natGatewayId,
+            Json {
+                natGatewayId,
+                region,
+                state: "pending",
+                subnetId,
+                vpcId: "",
+                connectivityType: "public",
+                publicIp: "",
+                privateIp: ""
+            },
+            Json { natGatewayId },
+            nowIso
+        ))
+    }
+
+    if typeId == "target-group" {
+        var vpcId = fieldOr(fields, "vpcId", "")
+        var region = fieldNonEmpty(fields, "region", creds.text("region"))
+        if parentResourceId != "" {
+            albRes := getResourceFn("alb", parentResourceId, accountId)
+            if !albRes.flag("ok") { return wrapCallErr(albRes) }
+            albFields := albRes.get("resource").get("fields")
+            if vpcId == "" { vpcId = albFields.text("vpcId") }
+            if fieldOr(fields, "region", "") == "" && albFields.text("region") != "" {
+                region = albFields.text("region")
+            }
+        }
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        protocol := fieldNonEmpty(fields, "protocol", "HTTP")
+        portStr := fieldNonEmpty(fields, "port", "80")
+        targetType := fieldNonEmpty(fields, "targetType", "instance")
+        res := ec2QueryCall(rCreds, http, "elasticloadbalancing", "CreateTargetGroup", "2015-12-01", Json {
+            Name: name,
+            Protocol: protocol,
+            Port: portStr,
+            VpcId: vpcId,
+            TargetType: targetType
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        data := res.get("data")
+        result := data.get("CreateTargetGroupResult").kind() == "object" ? data.get("CreateTargetGroupResult") : data
+        tgs := xmlList(result, "TargetGroups", "member")
+        tg := tgs.length > 0 ? tgs[0] : Json {}
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "target-group",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                protocol,
+                port: parseNumberOr(portStr, 80),
+                targetType,
+                vpcId,
+                healthCheckProtocol: tg.text("HealthCheckProtocol"),
+                healthCheckPath: tg.text("HealthCheckPath"),
+                healthyThreshold: parseNumberOr(tg.text("HealthyThresholdCount"), 0)
+            },
+            Json { targetGroupArn: tg.text("TargetGroupArn") },
+            nowIso
+        ))
+    }
+
+    if typeId == "alb" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        scheme := fieldNonEmpty(fields, "scheme", "internet-facing")
+        var params = Json { Name: name, Scheme: scheme }
+        var subIdx = 1
+        for part in split(fieldOr(fields, "subnets", ""), ",") {
+            s := trim(part)
+            if s != "" {
+                params = params.set("Subnets.member." + subIdx, jsonValue(s))
+                subIdx = subIdx + 1
+            }
+        }
+        res := ec2QueryCall(rCreds, http, "elasticloadbalancing", "CreateLoadBalancer", "2015-12-01", params)
+        if !res.flag("ok") { return wrapCallErr(res) }
+        data := res.get("data")
+        result := data.get("CreateLoadBalancerResult").kind() == "object" ? data.get("CreateLoadBalancerResult") : data
+        lbs := xmlList(result, "LoadBalancers", "member")
+        lb := lbs.length > 0 ? lbs[0] : Json {}
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "alb",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                "type": lb.text("Type") != "" ? lb.text("Type") : "application",
+                state: "provisioning",
+                scheme,
+                vpcId: lb.text("VpcId"),
+                availabilityZones: "",
+                ipAddressType: lb.text("IpAddressType")
+            },
+            Json {
+                dnsName: lb.text("DNSName"),
+                loadBalancerArn: lb.text("LoadBalancerArn"),
+                canonicalHostedZoneId: lb.text("CanonicalHostedZoneId")
+            },
+            nowIso
+        ))
+    }
+
+    if typeId == "route53-hosted-zone" {
+        domainName := fieldOr(fields, "name", "")
+        comment := fieldOr(fields, "comment", "")
+        host := hostForService(creds, "route53")
+        url := "https://" + host + "/2013-04-01/hostedzone"
+        commentXml := comment != "" ? "<HostedZoneConfig><Comment>" + xmlEscape(comment) + "</Comment></HostedZoneConfig>" : ""
+        bodyXml := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+            "<CreateHostedZoneRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\">" +
+            "<Name>" + xmlEscape(domainName) + "</Name>" +
+            "<CallerReference>" + now() + "</CallerReference>" +
+            commentXml +
+            "</CreateHostedZoneRequest>"
+        res := fetchSigned(creds, http, Json {
+            method: "POST",
+            url,
+            headers: Json { Host: host, "Content-Type": "application/xml" },
+            body: bodyXml,
+            service: "route53",
+            region: "us-east-1"
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        parsed := parseXml(res.text("bodyText"))
+        hz := parsed.get("HostedZone")
+        zoneId := replace(hz.text("Id"), "/hostedzone/", "")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "route53-hosted-zone",
+            zoneId,
+            domainName,
+            Json {
+                name: domainName,
+                hostedZoneId: zoneId,
+                recordCount: 0,
+                isPrivate: false,
+                comment
+            },
+            Json {
+                hostedZoneId: zoneId,
+                nameServers: ""
+            },
+            nowIso
+        ))
+    }
+
+    if typeId == "route53-record-set" {
+        parentZoneId := externalIdAfterSecondColon(parentResourceId)
+        hostedZoneId := fieldNonEmpty(fields, "hostedZoneId", parentZoneId)
+        recordName := fieldOr(fields, "name", "")
+        recordType := fieldNonEmpty(fields, "type", "A")
+        ttlStr := fieldNonEmpty(fields, "ttl", "300")
+        recVal := fieldOr(fields, "value", "")
+        host := hostForService(creds, "route53")
+        url := "https://" + host + "/2013-04-01/hostedzone/" + hostedZoneId + "/rrset"
+        bodyXml := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+            "<ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\">" +
+            "<ChangeBatch><Changes><Change>" +
+            "<Action>CREATE</Action>" +
+            "<ResourceRecordSet>" +
+            "<Name>" + xmlEscape(recordName) + "</Name>" +
+            "<Type>" + xmlEscape(recordType) + "</Type>" +
+            "<TTL>" + xmlEscape(ttlStr) + "</TTL>" +
+            "<ResourceRecords><ResourceRecord><Value>" + xmlEscape(recVal) + "</Value></ResourceRecord></ResourceRecords>" +
+            "</ResourceRecordSet>" +
+            "</Change></Changes></ChangeBatch>" +
+            "</ChangeResourceRecordSetsRequest>"
+        res := fetchSigned(creds, http, Json {
+            method: "POST",
+            url,
+            headers: Json { Host: host, "Content-Type": "application/xml" },
+            body: bodyXml,
+            service: "route53",
+            region: "us-east-1"
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        recordId := hostedZoneId + ":" + recordName + ":" + recordType
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "route53-record-set",
+            recordId,
+            recordName + " (" + recordType + ")",
+            Json {
+                name: recordName,
+                "type": recordType,
+                ttl: parseNumberOr(ttlStr, 300),
+                values: recVal,
+                hostedZoneId
+            },
+            Json {},
+            nowIso
+        ))
+    }
+
+    if typeId == "acm-certificate" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        domainName := fieldOr(fields, "domainName", "")
+        validationMethod := fieldNonEmpty(fields, "validationMethod", "DNS")
+        res := jsonCall(rCreds, http, "acm", "CertificateManager.RequestCertificate", Json {
+            DomainName: domainName,
+            ValidationMethod: validationMethod
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        arn := res.get("data").text("CertificateArn")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "acm-certificate",
+            arn,
+            domainName,
+            Json {
+                domainName,
+                region,
+                status: "PENDING_VALIDATION",
+                "type": "AMAZON_ISSUED",
+                issuer: "",
+                notBefore: "",
+                notAfter: "",
+                keyAlgorithm: "RSA_2048",
+                subjectAlternativeNames: domainName,
+                inUseBy: 0
+            },
+            Json { certificateArn: arn },
+            nowIso
+        ))
+    }
+
+    if typeId == "api-gateway" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        protocolType := fieldNonEmpty(fields, "protocolType", "HTTP")
+        description := fieldOr(fields, "description", "")
+        res := restJsonCall(rCreds, http, "apigateway", "/v2/apis", Json {
+            name,
+            protocolType,
+            description
+        }, "POST")
+        if !res.flag("ok") { return wrapCallErr(res) }
+        data := res.get("data")
+        apiId := data.text("apiId")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "api-gateway",
+            apiId,
+            name,
+            Json {
+                name,
+                region,
+                apiId,
+                protocolType,
+                description,
+                routeCount: 0,
+                createdDate: nowIso
+            },
+            Json {
+                apiEndpoint: data.text("apiEndpoint"),
+                apiId
+            },
+            nowIso
+        ))
+    }
+
+    if typeId == "waf-web-acl" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := fieldOr(fields, "name", "")
+        scope := fieldNonEmpty(fields, "scope", "REGIONAL")
+        defaultActionStr := fieldNonEmpty(fields, "defaultAction", "ALLOW")
+        defaultActionObj := defaultActionStr == "BLOCK" ? Json { Block: Json {} } : Json { Allow: Json {} }
+        description := fieldOr(fields, "description", "")
+        var body = Json {
+            Name: name,
+            Scope: scope,
+            DefaultAction: defaultActionObj,
+            VisibilityConfig: Json {
+                SampledRequestsEnabled: true,
+                CloudWatchMetricsEnabled: true,
+                MetricName: name
+            },
+            Rules: []
+        }
+        if description != "" {
+            body = body.set("Description", jsonValue(description))
+        }
+        res := jsonCall(rCreds, http, "wafv2", "AWSWAF_20190729.CreateWebACL", body)
+        if !res.flag("ok") { return wrapCallErr(res) }
+        summary := res.get("data").get("Summary")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "waf-web-acl",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                scope,
+                description,
+                ruleCount: 0,
+                defaultAction: defaultActionStr,
+                capacity: 0
+            },
+            Json {
+                webAclArn: summary.text("ARN"),
+                webAclId: summary.text("Id")
+            },
+            nowIso
+        ))
+    }
+
+    return createNotHandled()
+}

@@ -1,0 +1,296 @@
+import { Dashboard, DashboardPin, DashboardWorkflowPin } from "@infrawrench/ship-storage/schema/dashboards"
+import { Resource } from "@infrawrench/ship-storage/schema/resources"
+import { Workflow, WorkflowRun, WorkflowMetric } from "@infrawrench/ship-storage/schema/workflows"
+import { readJson, jsonValue } from "std/json"
+import { uuid } from "std/crypto"
+import { sql, readRows, transact } from "std/sqlite"
+
+func dashboardCheck(id: string) Json {
+    return sql`SELECT 1 FROM ${Dashboard} WHERE id = ${id} AND deleted_at IS NULL`.set("minRows", 1)
+}
+
+func metricValues(definitions: string, values: Json) Json[] {
+    var out: Json[] = []
+    for def in readJson(definitions).list() {
+        if def.get("key").kind() != "string" { continue }
+        key := def.text("key")
+        raw := values.get(key).get("value")
+        parsed := readJson(raw.asText())
+        value := parsed.exists() ? parsed : (raw.exists() ? raw : jsonValue(null))
+        label := def.text("label") == "" ? key : def.text("label")
+        unit := def.get("unit").exists() ? def.get("unit") : jsonValue(null)
+        out.push(Json { key, label, unit, value })
+    }
+    return out
+}
+
+// Read the cards, latest run status and metrics from one database snapshot.
+export func listDashboard(path: string, id: string) string {
+    result := transact(path, "read", [
+        dashboardCheck(id),
+        sql`SELECT p.id AS pinId,p.grid_x AS gridX,r.id AS resourceId,
+                r.plugin_id AS pluginId,r.resource_type_id AS resourceTypeId,
+                r.display_name AS displayName,r.account_id AS accountId,r.fields_json AS fields
+            FROM ${DashboardPin} p JOIN ${Resource} r ON r.id=p.resource_id
+            WHERE p.dashboard_id = ${id} AND p.deleted_at IS NULL AND r.deleted_at IS NULL
+            ORDER BY p.grid_x,p.rowid`,
+        sql`SELECT p.id AS pinId,p.grid_x AS gridX,w.id AS workflowId,w.name,
+                w.metric_defs,w.last_run_at AS lastRunAt,
+                (SELECT status FROM ${WorkflowRun} WHERE workflow_id=w.id
+                 ORDER BY julianday(created_at) DESC,rowid DESC LIMIT 1) AS lastStatus
+            FROM ${DashboardWorkflowPin} p JOIN ${Workflow} w ON w.id=p.workflow_id
+            WHERE p.dashboard_id = ${id} AND w.deleted_at IS NULL AND p.deleted_at IS NULL
+            ORDER BY p.grid_x,p.rowid`,
+        sql`SELECT m.workflow_id,m.key,m.value FROM ${WorkflowMetric} m
+            JOIN ${DashboardWorkflowPin} p ON p.workflow_id=m.workflow_id
+            WHERE p.dashboard_id = ${id} AND p.deleted_at IS NULL AND m.deleted_at IS NULL`
+    ])
+    if result.text("error") != "" { return "" }
+    rows := result.get("results")
+    var values = Json {}
+    for metric in rows.at(3).rows("rows") {
+        wid := metric.text("workflow_id")
+        values = values.set(wid,values.get(wid).set(metric.text("key"),metric))
+    }
+    var workflowPins: Json[] = []
+    for pin in rows.at(2).rows("rows") {
+        metrics := metricValues(pin.text("metric_defs"),values.get(pin.text("workflowId")))
+        workflowPins.push(pin.dropKey("metric_defs").set("metrics",metrics))
+    }
+    return Json { pins: rows.at(1).rows("rows"), workflowPins }.encode()
+}
+
+export func pinnedResourceIds(path: string) string[] {
+    query := sql`SELECT DISTINCT p.resource_id FROM ${DashboardPin} p
+        JOIN ${Dashboard} d ON p.dashboard_id = d.id WHERE p.deleted_at IS NULL AND d.deleted_at IS NULL`
+    var ids: string[] = []
+    for row in readRows(path, query).rows("rows") { ids.push(row.text("resource_id")) }
+    return ids
+}
+
+export func isPinnedWorkflow(path: string, dashboardId: string, id: string) bool {
+    query := sql`SELECT 1 FROM ${DashboardWorkflowPin} p
+        JOIN ${Dashboard} d ON p.dashboard_id = d.id
+        JOIN ${Workflow} w ON p.workflow_id = w.id
+        WHERE p.dashboard_id = ${dashboardId} AND p.workflow_id = ${id}
+            AND d.deleted_at IS NULL AND w.deleted_at IS NULL AND p.deleted_at IS NULL`
+    return readRows(path, query).rows("rows").length == 1
+}
+
+func isPin(kind: string) bool {
+    return kind == "resource" || kind == "workflow"
+}
+
+export func dashboardPosition(kind: string, id: string) Json {
+    return Json { kind: isPin(kind) ? kind : "widget", id }
+}
+
+export func reorderDashboard(path: string, dashboardId: string, cards: Json[]) string {
+    var steps = [dashboardCheck(dashboardId)]
+    var seen = Json {}
+    for position, card := range cards {
+        kind := card.text("kind")
+        id := card.text("id")
+        key := kind + ":" + id
+        if !isPin(kind) || id == "" || seen.flag(key) { return "Invalid dashboard order." }
+        seen = seen.set(key, true)
+        move := kind == "resource" ?
+            sql`UPDATE ${DashboardPin} SET grid_x = ${position}
+                WHERE dashboard_id = ${dashboardId} AND resource_id = ${id} AND deleted_at IS NULL` :
+            sql`UPDATE ${DashboardWorkflowPin} SET grid_x = ${position}
+                WHERE dashboard_id = ${dashboardId} AND workflow_id = ${id} AND deleted_at IS NULL`
+        steps.push(move.set("minChanges", 1).set("maxChanges", 1))
+    }
+    result := transact(path,"write",steps)
+    return result.text("error") == "" ? "ok" : "Invalid dashboard order."
+}
+
+// Allocate a single grid position across both types in the write transaction.
+// Keep the existing position when the card is already visible.
+func insertPin(kind: string, dashboardId: string, id: string) Json {
+    if kind == "resource" {
+        return sql`INSERT INTO ${DashboardPin}(id, dashboard_id, resource_id, grid_x)
+            VALUES (${uuid()}, ${dashboardId}, ${id}, (
+                SELECT COALESCE(MAX(grid_x), -1) + 1 FROM (
+                    SELECT grid_x FROM ${DashboardPin} WHERE dashboard_id = ${dashboardId} AND deleted_at IS NULL
+                    UNION ALL
+                    SELECT grid_x FROM ${DashboardWorkflowPin} WHERE dashboard_id = ${dashboardId} AND deleted_at IS NULL
+                )
+            ))
+            ON CONFLICT(dashboard_id, resource_id) DO UPDATE
+            SET deleted_at = NULL, grid_x = excluded.grid_x WHERE deleted_at IS NOT NULL`
+    }
+    return sql`INSERT INTO ${DashboardWorkflowPin}(id, dashboard_id, workflow_id, grid_x)
+        VALUES (${uuid()}, ${dashboardId}, ${id}, (
+            SELECT COALESCE(MAX(grid_x), -1) + 1 FROM (
+                SELECT grid_x FROM ${DashboardPin} WHERE dashboard_id = ${dashboardId} AND deleted_at IS NULL
+                UNION ALL
+                SELECT grid_x FROM ${DashboardWorkflowPin} WHERE dashboard_id = ${dashboardId} AND deleted_at IS NULL
+            )
+        ))
+        ON CONFLICT(dashboard_id, workflow_id) DO UPDATE
+        SET deleted_at = NULL, grid_x = excluded.grid_x WHERE deleted_at IS NOT NULL`
+}
+
+export func updateDashboardPin(path: string, dashboardId: string, kind: string, id: string, add: bool) string {
+    if !isPin(kind) || id == "" || dashboardId == "" { return "Invalid dashboard pin." }
+    var steps = [dashboardCheck(dashboardId)]
+    if add {
+        check := kind == "resource" ?
+            sql`SELECT 1 FROM ${Resource} WHERE id = ${id} AND deleted_at IS NULL` :
+            sql`SELECT 1 FROM ${Workflow} WHERE id = ${id} AND deleted_at IS NULL`
+        steps.push(check.set("minRows", 1))
+        steps.push(insertPin(kind, dashboardId, id))
+    } else {
+        steps.push(kind == "resource" ?
+            sql`DELETE FROM ${DashboardPin} WHERE dashboard_id = ${dashboardId} AND resource_id = ${id}` :
+            sql`DELETE FROM ${DashboardWorkflowPin} WHERE dashboard_id = ${dashboardId} AND workflow_id = ${id}`)
+    }
+    result := transact(path,"write",steps)
+    return result.text("error") == "" ? "ok" : "Could not update this dashboard."
+}
+
+[cfg(test)]
+mod tests {
+    import { tempFolder } from "std/fs"
+    import { session } from "std/session"
+    import { writeRows } from "std/sqlite"
+    import { Account } from "@infrawrench/ship-storage/schema/resources"
+    import { launchWorkflow } from "@infrawrench/ship-providers/workflows/run"
+    import { initializeDesktop } from "./schema"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func fresh_desktop_workflow_pin_reorder_run_and_unpin() {
+        folder := tempFolder("ship-dashboard-")
+        path := folder.path() + "/fixture.db"
+        dashboardId := "dashboard-home"
+        assertEq(initializeDesktop(path), true)
+
+        source := "infra.metrics.jobs=0; infra.metrics.ready=false"
+        defs := Json {
+            items: [
+                Json { key: "jobs", label: "Jobs", "type": "number", unit: "queued" },
+                Json { key: "ready", label: "Ready", "type": "boolean" },
+                Json { key: "future", "type": "string" }
+            ]
+        }.get("items").encode()
+        seed := transact(path, "write", [
+            sql`INSERT INTO ${Workflow}(id, name, source, metric_defs) VALUES ('example', 'My workflow', ${source}, ${defs})`,
+            sql`INSERT INTO ${Account}(id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('account', 'plugin', 'Account', '', '')`,
+            sql`INSERT INTO ${Resource}(id, plugin_id, resource_type_id, account_id, display_name) VALUES ('resource', 'plugin', 'kind', 'account', 'Resource')`
+        ])
+        assertEq(seed.text("error"), "")
+        assertEq(initializeDesktop(path), false)
+
+        assertEq(isPinnedWorkflow(path, dashboardId, "example"), false)
+        assertEq(updateDashboardPin(path, dashboardId, "resource", "resource", true), "ok")
+        assertEq(updateDashboardPin(path, dashboardId, "workflow", "example", true), "ok")
+        assertEq(updateDashboardPin(path, dashboardId, "workflow", "example", true), "ok")
+
+        pinnedIds := pinnedResourceIds(path)
+        assertEq(pinnedIds.length, 1)
+        assertEq(pinnedIds[0], "resource")
+
+        before := readJson(listDashboard(path, dashboardId))
+        beforeWfPins := before.rows("workflowPins")
+        assertEq(beforeWfPins.length, 1)
+        assertEq(beforeWfPins[0].num("gridX"), 1)
+        assertEq(beforeWfPins[0].text("name"), "My workflow")
+        assert(!beforeWfPins[0].get("lastStatus").present())
+
+        wfCard := dashboardPosition("workflow", "example")
+        resCard := dashboardPosition("resource", "resource")
+        goneCard := dashboardPosition("resource", "gone")
+        assertEq(reorderDashboard(path, dashboardId, [wfCard, wfCard]), "Invalid dashboard order.")
+        assertEq(reorderDashboard(path, dashboardId, [wfCard, goneCard]), "Invalid dashboard order.")
+        assertEq(readJson(listDashboard(path, dashboardId)).rows("workflowPins")[0].num("gridX"), 1)
+
+        assertEq(reorderDashboard(path, dashboardId, [wfCard, resCard]), "ok")
+        assertEq(isPinnedWorkflow(path, dashboardId, "example"), true)
+
+        var runStatus = ""
+        problem := launchWorkflow(Json { path, id: "example", accountsPath: "" }, session((line: string) => {
+            if line == "" { return true }
+            outcome := readJson(line).text("status")
+            if outcome != "" { runStatus = outcome }
+            return true
+        }, () => ""))
+        assertEq(problem, "")
+        assertEq(runStatus, "success")
+
+        after := readJson(listDashboard(path, dashboardId)).rows("workflowPins")[0]
+        assertEq(after.num("gridX"), 0)
+        assertEq(after.text("lastStatus"), "success")
+        metrics := after.rows("metrics")
+        assertEq(metrics.length, 3)
+
+        assertEq(metrics[0].text("key"), "jobs")
+        assertEq(metrics[0].text("label"), "Jobs")
+        assertEq(metrics[0].text("unit"), "queued")
+        assertEq(metrics[0].num("value"), 0)
+
+        assertEq(metrics[1].text("key"), "ready")
+        assertEq(metrics[1].text("label"), "Ready")
+        assert(!metrics[1].get("unit").present())
+        assertEq(metrics[1].get("value").kind(), "boolean")
+        assertEq(metrics[1].flag("value"), false)
+
+        assertEq(metrics[2].text("key"), "future")
+        assertEq(metrics[2].text("label"), "future")
+        assert(!metrics[2].get("unit").present())
+        assert(!metrics[2].get("value").present())
+
+        assertEq(updateDashboardPin(path, dashboardId, "workflow", "example", false), "ok")
+        assertEq(isPinnedWorkflow(path, dashboardId, "example"), false)
+
+        finalBoard := readJson(listDashboard(path, dashboardId))
+        assertEq(finalBoard.rows("workflowPins").length, 0)
+        assertEq(finalBoard.rows("pins").length, 1)
+
+        wfRow := readRows(path, sql`SELECT source FROM ${Workflow}`).get("rows").at(0)
+        assertEq(wfRow.text("source"), source)
+        runCount := readRows(path, sql`SELECT count(*) AS n FROM ${WorkflowRun}`).get("rows").at(0).num("n")
+        assertEq(runCount, 1)
+        metricCount := readRows(path, sql`SELECT count(*) AS n FROM ${WorkflowMetric}`).get("rows").at(0).num("n")
+        assertEq(metricCount, 2)
+
+        folder.close()
+    }
+
+    [test]
+    func dashboard_position_metric_values_and_pin_guards() {
+        assertEq(dashboardPosition("resource", "r1").text("kind"), "resource")
+        assertEq(dashboardPosition("workflow", "w1").text("kind"), "workflow")
+        assertEq(dashboardPosition("other", "x1").text("kind"), "widget")
+        assertEq(dashboardPosition("other", "x1").text("id"), "x1")
+
+        folder := tempFolder("ship-dash-guard-")
+        path := folder.path() + "/guard.db"
+        assertEq(initializeDesktop(path), true)
+
+        assertEq(updateDashboardPin(path, "dashboard-home", "invalid", "r1", true), "Invalid dashboard pin.")
+        assertEq(updateDashboardPin(path, "dashboard-home", "resource", "", true), "Invalid dashboard pin.")
+        assertEq(updateDashboardPin(path, "", "resource", "r1", true), "Invalid dashboard pin.")
+        assertEq(updateDashboardPin(path, "dashboard-home", "resource", "missing", true), "Could not update this dashboard.")
+        assertEq(listDashboard(path, "missing-dashboard"), "")
+
+        parsed := metricValues("[{\"key\":\"count\",\"label\":\"Count\",\"unit\":\"items\"},{\"key\":123},{\"key\":\"empty\"}]", Json {
+            count: Json { value: "42" }
+        })
+        assertEq(parsed.length, 2)
+        assertEq(parsed[0].text("key"), "count")
+        assertEq(parsed[0].num("value"), 42)
+        assertEq(parsed[0].text("unit"), "items")
+        assertEq(parsed[1].text("key"), "empty")
+        assertEq(parsed[1].text("label"), "empty")
+        assert(!parsed[1].get("value").present())
+
+        // Verify unused writeRows is exercised cleanly via soft-deleted dashboard check.
+        delRes := writeRows(path, sql`UPDATE ${Dashboard} SET deleted_at = datetime('now') WHERE id = 'dashboard-home'`)
+        assertEq(delRes.num("changes"), 1)
+        assertEq(listDashboard(path, "dashboard-home"), "")
+
+        folder.close()
+    }
+}

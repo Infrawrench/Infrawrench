@@ -1,0 +1,131 @@
+import { jsonField, jsonSet } from "std/json"
+import { orgRequest } from "../organization"
+import { costReportsModel, reportButtonStyle } from "./model"
+import { ExportList, downloadJob, exportPath, submitExport, readExportJob } from "./ExportJobs"
+
+export func ExportDialog(org: string, token: string, instance: string, row: string, tracked: string,
+    changeBusy: (busy: bool) => void, finish: (action: string, value: string) => void) {
+    var current = ""
+    var request = ""
+    var refresh = 0
+    var view = ""
+    var recent = ""
+    var first = ""
+    var last = ""
+    var format = "csv"
+    var issue = ""
+    var busy = false
+    if current != instance {
+        current = instance
+        view = ""
+        recent = ""
+        issue = ""
+        first = ""
+        last = ""
+        busy = false
+        format = "csv"
+        spawn (() => {
+            settings := costReportsModel("export-settings",jsonSet("{}","row",row))
+            if current != instance { return }
+            view = settings
+            first = jsonField(view,"from")
+            last = jsonField(view,"to")
+            issue = jsonField(view,"error")
+        })()
+    }
+    key := instance + "/" + refresh
+    if request != key {
+        request = key
+        spawn (() => {
+            data := orgRequest(org,token,"GET",exportPath(""),"")
+            if request != key || jsonField(data,"error") != "" { return }
+            jobs := costReportsModel("export-list",data)
+            if request == key { recent = jobs }
+        })()
+    }
+    field := "px-2.5 py-1.5 text-sm bg-surface border border-border rounded-lg focus:border-border-strong"
+    invalid := first == "" || last == "" || first > last
+    return (
+        <div role="dialog" ariaModal ariaLabel="Export report" class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { if !busy { finish("cancel","") } }} />
+            <div class="relative w-[560px] max-h-174 overflow-y-auto bg-surface-raised border border-border-strong rounded-xl shadow-2xl">
+                <div class="flex flex-col p-6 gap-4 shrink-0">
+                    <div class="flex flex-col gap-1">
+                        <span role="heading" class="text-base font-semibold text-on-surface truncate">{"Export " + jsonField(row,"name")}</span>
+                        <span class="text-xs text-on-surface-muted whitespace-normal">The file is written in the background, so a long range or a full FOCUS export does not have to fit in one download. You can close this window: the report toolbar says when the file is ready, and it is kept for a day.</span>
+                    </div>
+                    <div class="flex flex-wrap items-end gap-3">
+                        <label class="flex flex-col gap-1">
+                            <span class="text-xs text-on-surface-secondary">Format</span>
+                            <select id="export-format" ariaLabel="Format" class={field + " w-[340px]"} value={format} onChange={(v: string) => { format = v }}>
+                                <option value="csv">CSV, report columns</option>
+                                <option value="ndjson">NDJSON, report columns</option>
+                                <option value="focus-1.4">FOCUS 1.4 CSV, one row per resource per day</option>
+                                <option value="focus-1.3">FOCUS 1.3 CSV, one row per resource per day</option>
+                            </select>
+                        </label>
+                        <label class="flex flex-col gap-1">
+                            <span class="text-xs text-on-surface-secondary">From</span>
+                            <input id="export-from" ariaLabel="From" type="date" class={field + " w-32"} value={first} onInput={(v) => { first = v }} />
+                        </label>
+                        <label class="flex flex-col gap-1">
+                            <span class="text-xs text-on-surface-secondary">To</span>
+                            <input id="export-to" ariaLabel="To" type="date" class={field + " w-32"} value={last} onInput={(v) => { last = v }} />
+                        </label>
+                    </div>
+                    <span class="text-xs text-on-surface-faint whitespace-normal">{jsonField(view,format == "csv" || format == "ndjson" ? "columns" : "focus")}</span>
+                    {issue != "" ? (<span role="alert" class="text-xs text-danger whitespace-normal">{issue}</span>) : null}
+                    <div class="flex items-center justify-end gap-2">
+                        <button class={reportButtonStyle()} disabled={busy} onClick={() => { finish("cancel","") }}>Close</button>
+                        <button class="px-3 py-1.5 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg" disabled={busy || invalid}
+                            onClick={() => {
+                                if busy || invalid { return }
+                                busy = true
+                                issue = ""
+                                changeBusy(true)
+                                start := first
+                                end := last
+                                choice := format
+                                spawn (() => {
+                                    job := submitExport(org,token,jsonField(row,"id"),choice,start,end)
+                                    if current != instance { return }
+                                    busy = false
+                                    changeBusy(false)
+                                    issue = jsonField(job,"error")
+                                    if issue == "" {
+                                        finish("track",job)
+                                        refresh = refresh + 1
+                                    }
+                                })()
+                            }}>{busy ? "Starting…" : "Start export"}</button>
+                    </div>
+                    <ExportList recent={recent} tracked={tracked} busy={busy} change={(mode: string, job: string) => {
+                        if busy { return }
+                        busy = true
+                        changeBusy(true)
+                        issue = ""
+                        id := jsonField(job,"id")
+                        active := jsonField(tracked,"id") == id
+                        spawn (() => {
+                            if mode == "download" {
+                                saved := downloadJob(org,token,job)
+                                if current != instance { return }
+                                if !saved { issue = "Couldn’t download the export." } else if active { finish("track","") }
+                            } else {
+                                next := readExportJob(org,token,id,"DELETE","")
+                                if current != instance { return }
+                                issue = jsonField(next,"error")
+                                if issue == "" {
+                                    if active { finish("track",next) }
+                                    refresh = refresh + 1
+                                }
+                            }
+                            busy = false
+                            changeBusy(false)
+                        })()
+                    }} />
+                </div>
+            </div>
+        </div>
+    )
+}

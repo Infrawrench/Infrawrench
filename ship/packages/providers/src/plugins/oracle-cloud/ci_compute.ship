@@ -1,0 +1,297 @@
+import { jsonValue } from "std/json"
+import {
+    trim, join, startsWith, endsWith, contains, toLower, indexOf, substring, len, toBase64
+} from "std/str"
+import { max, ceil } from "std/math"
+import { Dict } from "std/collections"
+import { ciComputeKey } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ociGet, ociRequest, ociListAll, isNotFound, isOutOfCapacity } from "./api"
+import { invHomeRegion } from "./inventory"
+import { resolveImage } from "./create"
+import { parseSizeId } from "./listers"
+import {
+    availabilityDomains, ciCompartment, ensureNetwork, freeformTags, retryToken
+} from "./ci_shared"
+
+export func computeDefaultMachine() string {
+    return "VM.Standard.E5.Flex/1/8"
+}
+
+export func computeDefaultImage() string {
+    return "Ubuntu 24.04"
+}
+
+func ubuntuImageSpec() string {
+    return "Canonical Ubuntu|24.04"
+}
+
+func bootVolumeGb() number {
+    return 50
+}
+
+func metadataMaxBytes() number {
+    return 32000
+}
+
+export func instanceName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+func stripShebang(script: string) string {
+    if !startsWith(script, "#!") { return script }
+    nl := indexOf(script, "\n")
+    if nl < 0 { return script }
+    return substring(script, nl + 1, len(script))
+}
+
+export func userData(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    body := stripShebang(bootstrap)
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+export func shapeOf(machine: string) Json {
+    parsed := parseSizeId(trim(machine))
+    shape := parsed.text("shape")
+    if shape == "" {
+        return Json { ok: false, shape: "", error: "`" + machine + "` is not an OCI shape." }
+    }
+    hasO := parsed.get("ocpus").kind() == "number"
+    hasM := parsed.get("memoryGb").kind() == "number"
+    if !hasO || !hasM {
+        if endsWith(toLower(shape), ".flex") {
+            return Json {
+                ok: false,
+                shape: "",
+                error: "A Flex shape needs its size: `" + shape + "/<OCPUs>/<memory GB>`, e.g. " + shape + "/1/8."
+            }
+        }
+        return Json { ok: true, shape, error: "" }
+    }
+    ocpus := parsed.num("ocpus")
+    memoryGb := parsed.num("memoryGb")
+    if !(ocpus > 0) || !(memoryGb > 0) {
+        return Json {
+            ok: false,
+            shape: "",
+            error: "`" + machine + "` is `<shape>/<OCPUs>/<memory GB>` with numbers above zero, e.g. " + computeDefaultMachine() + "."
+        }
+    }
+    return Json {
+        ok: true,
+        shape,
+        shapeConfig: Json { ocpus, memoryInGBs: memoryGb },
+        error: ""
+    }
+}
+
+export func imageFor(apiCfg: Json, http: HttpHostServices, region: string, shape: string, image: string) Json {
+    wanted := image == "" || image == computeDefaultImage() ? ubuntuImageSpec() : image
+    if !startsWith(wanted, "ocid1.image.") && !contains(wanted, "|") {
+        return Json {
+            ok: false,
+            imageId: "",
+            error: "An OCI image is an image OCID or `<operating system>|<version>` (e.g. `Canonical Ubuntu|24.04`), not `" + image + "`."
+        }
+    }
+    return resolveImage(apiCfg, http, region, wanted, shape)
+}
+
+export func launchBody(
+    spec: Json,
+    compartmentId: string,
+    availabilityDomain: string,
+    subnetId: string,
+    imageId: string
+) Json {
+    machine := spec.text("machine") != "" ? spec.text("machine") : computeDefaultMachine()
+    shRes := shapeOf(machine)
+    if !shRes.flag("ok") { return Json { ok: false, body: Json {}, error: shRes.text("error") } }
+    shape := shRes.text("shape")
+    data := toBase64(userData(spec.text("bootstrap"), spec.num("maxSeconds")))
+    if len(data) > metadataMaxBytes() {
+        return Json {
+            ok: false,
+            body: Json {},
+            error: "The job's start script is " + len(data) + " bytes as user data; OCI takes at most " + metadataMaxBytes() + "."
+        }
+    }
+    if spec.text("gpu") != "" && !contains(toLower(shape), ".gpu") {
+        return Json {
+            ok: false,
+            body: Json {},
+            error: "On OCI a GPU comes with the shape: name a GPU shape in `cloud.machine`, e.g. VM.GPU.A10.1."
+        }
+    }
+    var body = Json {
+        availabilityDomain,
+        compartmentId,
+        displayName: instanceName(spec),
+        shape,
+        sourceDetails: Json {
+            sourceType: "image",
+            imageId,
+            bootVolumeSizeInGBs: bootVolumeGb()
+        },
+        createVnicDetails: Json {
+            subnetId,
+            assignPublicIp: true
+        },
+        metadata: Json { user_data: data },
+        instanceOptions: Json { areLegacyImdsEndpointsDisabled: true },
+        freeformTags: freeformTags(spec.get("tags"))
+    }
+    if shRes.get("shapeConfig").kind() == "object" {
+        body = body.set("shapeConfig", shRes.get("shapeConfig"))
+    }
+    return Json { ok: true, body, error: "" }
+}
+
+export func computeHandle(id: string, region: string) Json {
+    return Json {
+        id,
+        region,
+        label: "oci compute " + id + " (" + region + ")",
+        data: Json { kind: "vm" }
+    }
+}
+
+export func computeStart(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, region: string, spec: Json) Json {
+    name := instanceName(spec)
+    compartmentId := ciCompartment(apiCfg)
+    existRes := ociListAll(apiCfg, http, Json {
+        service: "iaas",
+        region,
+        path: "/20160918/instances",
+        query: Json { compartmentId, displayName: name, limit: 50 }
+    }, 100)
+    if !existRes.flag("ok") { return Json { ok: false, handle: null, error: existRes.text("error") } }
+    for inst in existRes.rows("items") {
+        st := inst.text("lifecycleState")
+        if st != "TERMINATED" && st != "TERMINATING" {
+            return Json { ok: true, handle: computeHandle(inst.text("id"), region), error: "" }
+        }
+    }
+
+    machine := spec.text("machine") != "" ? spec.text("machine") : computeDefaultMachine()
+    shRes := shapeOf(machine)
+    if !shRes.flag("ok") { return Json { ok: false, handle: null, error: shRes.text("error") } }
+    shape := shRes.text("shape")
+
+    netRes := ensureNetwork(apiCfg, http, region)
+    if !netRes.flag("ok") { return Json { ok: false, handle: null, error: netRes.text("error") } }
+    subnetId := netRes.text("subnetId")
+
+    imgRes := imageFor(apiCfg, http, region, shape, spec.text("image"))
+    if !imgRes.flag("ok") { return Json { ok: false, handle: null, error: imgRes.text("error") } }
+    imageId := imgRes.text("imageId")
+
+    adRes := availabilityDomains(apiCfg, inv, http, region)
+    if !adRes.flag("ok") { return Json { ok: false, handle: null, error: adRes.text("error") } }
+
+    key := ciComputeKey(spec)
+    var lastErr = ""
+    for adVal in adRes.rows("ads") {
+        ad := adVal.asText()
+        bodyRes := launchBody(spec, compartmentId, ad, subnetId, imageId)
+        if !bodyRes.flag("ok") { return Json { ok: false, handle: null, error: bodyRes.text("error") } }
+        res := ociRequest(apiCfg, http, Json {
+            service: "iaas",
+            region,
+            method: "POST",
+            path: "/20160918/instances",
+            body: bodyRes.get("body"),
+            headers: Json { "opc-retry-token": retryToken(["instance", key, ad]) }
+        })
+        if res.flag("ok") {
+            return Json { ok: true, handle: computeHandle(res.get("data").text("id"), region), error: "" }
+        }
+        if !isOutOfCapacity(res) {
+            return Json { ok: false, handle: null, error: res.text("error") }
+        }
+        lastErr = res.text("error")
+    }
+    return Json {
+        ok: false,
+        handle: null,
+        error: lastErr != "" ? lastErr : "No capacity for " + shape + " in " + region + "."
+    }
+}
+
+export func computeStatus(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, handle: Json) Json {
+    region := handle.text("region") != "" ? handle.text("region") : invHomeRegion(inv)
+    res := ociGet(apiCfg, http, "iaas", region, "/20160918/instances/" + handle.text("id"), Json {})
+    if !res.flag("ok") {
+        if isNotFound(res) {
+            return Json { ok: true, status: Json { state: "gone" }, error: "" }
+        }
+        return Json { ok: false, status: null, error: res.text("error") }
+    }
+    s := res.get("data").text("lifecycleState")
+    var state = "stopped"
+    if s == "PROVISIONING" || s == "STARTING" || s == "MOVING" {
+        state = "starting"
+    } else if s == "RUNNING" || s == "CREATING_IMAGE" {
+        state = "running"
+    } else if s == "TERMINATED" {
+        state = "gone"
+    }
+    return Json { ok: true, status: Json { state, detail: s }, error: "" }
+}
+
+export func computeTeardown(apiCfg: Json, inv: Dict<Json>, http: HttpHostServices, handle: Json) Json {
+    region := handle.text("region") != "" ? handle.text("region") : invHomeRegion(inv)
+    res := ociRequest(apiCfg, http, Json {
+        service: "iaas",
+        region,
+        method: "DELETE",
+        path: "/20160918/instances/" + handle.text("id"),
+        query: Json { preserveBootVolume: false }
+    })
+    if !res.flag("ok") {
+        if isNotFound(res) || res.num("status") == 409 {
+            return Json { ok: true, error: "" }
+        }
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: true, error: "" }
+}
+
+export func computeListTagged(apiCfg: Json, http: HttpHostServices, tagKey: string, region: string) Json {
+    res := ociListAll(apiCfg, http, Json {
+        service: "iaas",
+        region,
+        path: "/20160918/instances",
+        query: Json { compartmentId: ciCompartment(apiCfg), limit: 1000 }
+    }, 100)
+    if !res.flag("ok") {
+        return Json { ok: false, items: [], status: res.num("status"), code: res.text("code"), error: res.text("error") }
+    }
+    var out: Json[] = []
+    for inst in res.rows("items") {
+        tags := inst.get("freeformTags")
+        if tags.kind() != "object" || !tags.get(tagKey).exists() { continue }
+        s := inst.text("lifecycleState")
+        if s == "TERMINATED" { continue }
+        live := s == "PROVISIONING" || s == "STARTING" || s == "RUNNING" || s == "MOVING"
+        var row = Json {
+            handle: computeHandle(inst.text("id"), region),
+            tags,
+            live
+        }
+        if inst.text("timeCreated") != "" {
+            row = row.set("createdAt", jsonValue(inst.text("timeCreated")))
+        }
+        out.push(row)
+    }
+    return Json { ok: true, items: out, error: "" }
+}

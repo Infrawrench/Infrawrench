@@ -1,0 +1,123 @@
+import { trim, len, substring } from "std/str"
+import { max, pow, round, finite, fixed, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+
+export func bytesPerGib() number {
+    return 1073741824
+}
+
+func binaryMultiplier(suffix: string) number {
+    if suffix == "Ki" { return 1024 }
+    if suffix == "Mi" { return 1048576 }
+    if suffix == "Gi" { return 1073741824 }
+    if suffix == "Ti" { return 1099511627776 }
+    if suffix == "Pi" { return 1125899906842624 }
+    if suffix == "Ei" { return 1152921504606846976 }
+    return 0
+}
+
+func decimalMultiplier(suffix: string) number {
+    if suffix == "n" { return 0.000000001 }
+    if suffix == "u" { return 0.000001 }
+    if suffix == "m" { return 0.001 }
+    if suffix == "" { return 1 }
+    if suffix == "k" { return 1000 }
+    if suffix == "M" { return 1000000 }
+    if suffix == "G" { return 1000000000 }
+    if suffix == "T" { return 1000000000000 }
+    if suffix == "P" { return 1000000000000000 }
+    if suffix == "E" { return 1000000000000000000 }
+    return -1
+}
+
+export func parseQuantityStr(raw: string) Json {
+    text := trim(raw)
+    if text == "" { return Json { ok: false, value: 0 } }
+    pat := "^([+-]?(?:\\d+\\.?\\d*|\\.\\d+))(Ki|Mi|Gi|Ti|Pi|Ei|[eE][+-]?\\d+|[numkMGTPE])?$"
+    matches := findMatches(pat, "", text).list()
+    if matches.length == 0 { return Json { ok: false, value: 0 } }
+    groups := matches[0].list()
+    if groups.length < 2 { return Json { ok: false, value: 0 } }
+    mantissa := parseNumber(groups[1].asText())
+    if !finite(mantissa) { return Json { ok: false, value: 0 } }
+    suffix := groups.length > 2 ? groups[2].asText() : ""
+    if suffix == "" { return Json { ok: true, value: mantissa } }
+
+    binMult := binaryMultiplier(suffix)
+    if binMult > 0 { return Json { ok: true, value: mantissa * binMult } }
+
+    if len(suffix) > 1 {
+        lead := substring(suffix, 0, 1)
+        if lead == "e" || lead == "E" {
+            expVal := parseNumber(substring(suffix, 1, len(suffix)))
+            if !finite(expVal) { return Json { ok: false, value: 0 } }
+            return Json { ok: true, value: mantissa * pow(10, expVal) }
+        }
+    }
+
+    decMult := decimalMultiplier(suffix)
+    if decMult < 0 { return Json { ok: false, value: 0 } }
+    return Json { ok: true, value: mantissa * decMult }
+}
+
+export func parseQuantity(raw: Json) Json {
+    if !raw.present() { return Json { ok: false, value: 0 } }
+    if raw.kind() == "number" {
+        n := raw.asNum()
+        return finite(n) ? Json { ok: true, value: n } : Json { ok: false, value: 0 }
+    }
+    if raw.kind() == "string" {
+        return parseQuantityStr(raw.asText())
+    }
+    return Json { ok: false, value: 0 }
+}
+
+export func parseQuantityOrZero(raw: Json) number {
+    res := parseQuantity(raw)
+    return res.flag("ok") ? res.num("value") : 0
+}
+
+export func zeroPair() Json {
+    return Json { cpuCores: 0, memoryBytes: 0 }
+}
+
+export func addPairs(a: Json, b: Json) Json {
+    return Json {
+        cpuCores: a.num("cpuCores") + b.num("cpuCores"),
+        memoryBytes: a.num("memoryBytes") + b.num("memoryBytes")
+    }
+}
+
+export func maxPairs(a: Json, b: Json) Json {
+    return Json {
+        cpuCores: max(a.num("cpuCores"), b.num("cpuCores")),
+        memoryBytes: max(a.num("memoryBytes"), b.num("memoryBytes"))
+    }
+}
+
+export func parseResourceMap(mapObj: Json) Json {
+    if !mapObj.present() || mapObj.kind() != "object" {
+        return zeroPair()
+    }
+    return Json {
+        cpuCores: parseQuantityOrZero(mapObj.get("cpu")),
+        memoryBytes: parseQuantityOrZero(mapObj.get("memory"))
+    }
+}
+
+export func compactFixed(val: number, digits: number) string {
+    return "" + parseNumber(fixed(val, digits))
+}
+
+export func formatCores(cores: number) string {
+    if cores == 0 { return "0" }
+    if cores < 1 { return "" + round(cores * 1000) + "m" }
+    return compactFixed(cores, 2)
+}
+
+export func formatMemory(bytes: number) string {
+    if bytes == 0 { return "0" }
+    gib := bytes / bytesPerGib()
+    if gib >= 1 { return compactFixed(gib, 2) + "Gi" }
+    return "" + round(bytes / 1048576) + "Mi"
+}

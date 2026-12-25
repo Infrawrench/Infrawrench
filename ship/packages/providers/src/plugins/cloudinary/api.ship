@@ -1,0 +1,96 @@
+import { jsonValue } from "std/json"
+import { join, replace, contains } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func listPagesLimit() number { return 100 }
+export func folderLimit() number { return 2000 }
+export func folderPagesLimit() number { return 20 }
+export func maxAssetsLimit() number { return 50000 }
+
+export func cloudinaryTruncatedMessage(path: string, items: number, maxPages: number, maxItems: number) string {
+    readText := "" + items + (items == 1 ? " item" : " items")
+    capText := maxPages > 0
+        ? ("" + maxPages + (maxPages == 1 ? " page" : " pages") + " (" + readText + ")")
+        : (maxItems > 0 ? ("" + maxItems + " items") : readText)
+    return "Cloudinary: " + path + " has more than Infrawrench reads. It stopped at " + capText + ", and a partial list would read the rest as deleted, so this one was not used."
+}
+
+func encodeParam(s: string, formStyle: bool) string {
+    enc := encodeUrlComponent(s)
+    return formStyle ? replace(enc, "%20", "+") : enc
+}
+
+export func buildCloudinaryQuery(params: Json, formStyle: bool) string {
+    if !params.present() || params.kind() != "object" { return "" }
+    var parts: string[] = []
+    for key in params.keys() {
+        val := params.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        var text = ""
+        if val.kind() == "boolean" {
+            text = val.asBool() ? "true" : "false"
+        } else if val.kind() == "number" {
+            text = "" + val.asNum()
+        } else {
+            text = val.asText()
+        }
+        parts.push(encodeParam(key, formStyle) + "=" + encodeParam(text, formStyle))
+    }
+    return parts.length == 0 ? "" : "?" + join(parts, "&")
+}
+
+export func cloudinaryRequest(
+    baseUrl: string,
+    authHeader: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    method: string,
+    path: string,
+    query: Json,
+    body: Json,
+    formStyle: bool
+) Json {
+    qs := buildCloudinaryQuery(query, formStyle)
+    fullUrl := qs == "" ? baseUrl + path : (contains(path, "?") ? baseUrl + path + "&" + replace(qs, "?", "") : baseUrl + path + qs)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: "Cloudinary",
+        url: fullUrl,
+        errorPath: path,
+        method,
+        headers: Json { Authorization: authHeader },
+        body: encodedBody,
+        caCert,
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+}
+
+export func extractCloudinaryPage(body: Json, path: string, key: string) Json {
+    if key == "presets" {
+        if body.kind() == "array" {
+            return Json { ok: true, items: body, next: "" }
+        }
+        if body.get("upload_presets").exists() {
+            checked := requireListPage(body, "Cloudinary", path, "upload_presets")
+            if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+            return Json { ok: true, items: checked.get("items"), next: body.text("next_cursor") }
+        }
+        checked := requireListPage(body, "Cloudinary", path, "presets")
+        if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+        return Json { ok: true, items: checked.get("items"), next: body.text("next_cursor") }
+    }
+    checked := requireListPage(body, "Cloudinary", path, key)
+    if !checked.flag("ok") { return Json { ok: false, error: checked.text("error") } }
+    return Json { ok: true, items: checked.get("items"), next: body.text("next_cursor") }
+}
+
+export func checkWholeFolderList(rows: Json[], totalVal: Json, path: string) Json {
+    if rows.length >= folderLimit() && totalVal.kind() == "number" && totalVal.asNum() > rows.length {
+        return Json { ok: false, error: cloudinaryTruncatedMessage(path, rows.length, 0, folderLimit()) }
+    }
+    return Json { ok: true, items: jsonValue(rows) }
+}

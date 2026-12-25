@@ -1,0 +1,87 @@
+import { jsonValue } from "std/json"
+import { join, toUpper } from "std/str"
+import { max, min } from "std/math"
+import { includes, reversed } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { neonRawRequest } from "./api"
+
+export func neonLogContainers() string[] {
+    return ["all", "postgres", "storage", "functions"]
+}
+
+func sourceForContainer(container: string) string {
+    if container == "postgres" { return "pg_endpoint" }
+    if container == "storage" { return "storage" }
+    if container == "functions" { return "function" }
+    return ""
+}
+
+func logResult(text: string, activeContainer: string) Json {
+    return Json {
+        ok: true,
+        result: Json {
+            text,
+            containers: neonLogContainers(),
+            activeContainer
+        }
+    }
+}
+
+export func fetchBranchLogs(
+    apiKey: string,
+    httpService: HttpHostServices,
+    projectId: string,
+    branchId: string,
+    params: Json
+) Json {
+    containers := neonLogContainers()
+    reqContainer := params.text("container")
+    container := reqContainer != "" && includes(containers, reqContainer) ? reqContainer : containers[0]
+    source := sourceForContainer(container)
+    rawLimit := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+    limit := min(max(rawLimit, 1), 1000)
+
+    var body = Json {
+        since: "24h",
+        limit,
+        sort_order: "desc"
+    }
+    if source != "" {
+        body = body.set("source", jsonValue(source))
+    }
+
+    path := "/projects/" + pathEncode(projectId) + "/branches/" + pathEncode(branchId) + "/logs/query"
+    res := neonRawRequest(apiKey, httpService, "POST", path, Json {}, body)
+    if !res.flag("ok") {
+        status := res.num("status")
+        if status == 403 || status == 404 {
+            reason := res.get("body").text("reason")
+            if reason == "telemetry_not_enabled" {
+                return logResult("This branch is not collecting telemetry, so it has no logs to show.\n", container)
+            }
+            return logResult("Branch logs are not available for this branch. Neon's logs API is in Private Beta.\n", container)
+        }
+        return res
+    }
+
+    logsNode := res.get("body").get("logs")
+    records := logsNode.kind() == "array" ? logsNode.list() : []
+    if records.length == 0 {
+        return logResult("No log records in the last 24h.\n", container)
+    }
+
+    var lines: string[] = []
+    for rec in reversed(records) {
+        severity := toUpper(rec.text("severity_text"))
+        var origin = rec.text("service_name")
+        if origin == "" { origin = rec.text("source") }
+        var parts: string[] = []
+        if rec.text("timestamp") != "" { parts.push(rec.text("timestamp")) }
+        if severity != "" { parts.push(severity) }
+        if origin != "" { parts.push("[" + origin + "]") }
+        if rec.text("message") != "" { parts.push(rec.text("message")) }
+        lines.push(join(parts, "  "))
+    }
+    return logResult(join(lines, "\n") + "\n", container)
+}

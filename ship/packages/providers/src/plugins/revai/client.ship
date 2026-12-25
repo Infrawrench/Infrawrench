@@ -1,0 +1,1506 @@
+import { jsonValue, readJson } from "std/json"
+import { Bytes, fromBase64, utf8, concatBytes } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { trim, split, join, replace, substring, len, stripSuffix } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { round, floor, pow, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, sleep, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { includes, dict, sorted, compareText, slice } from "std/collections"
+import { appendQuery } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+import {
+    baseUrlForRegion,
+    revaiRegionInfo,
+    revaiDefaultLanguage,
+    revaiDefaultTranscriber,
+    revaiLanguageOptions,
+    revaiPanelTranscriberOptions
+} from "./options"
+import {
+    alignmentLanguages,
+    insightApi,
+    insightStatusDot,
+    isInsightType
+} from "./insights"
+
+func extractExternalId(resourceId: string) string {
+    parts := split(resourceId, ":")
+    if parts.length <= 2 { return "" }
+    return join(slice(parts, 2, parts.length), ":")
+}
+
+func accountResourceId() string { return "self" }
+func transcriptJsonAccept() string { return "application/vnd.rev.transcript.v1.0+json" }
+func insightPageSize() number { return 100 }
+func jobPageSize() number { return 1000 }
+func maxJobPages() number { return 100 }
+func maxInsightJobPages() number { return 100 }
+func maxVocabularies() number { return 1000 }
+func maxMetricsPages() number { return 5 }
+func dayMs() number { return 86400000 }
+func maxResultRows() number { return 200 }
+func pollIntervalMs() number { return 3000 }
+func maxPollWaitMs() number { return 120000 }
+func maxAudioBytes() number { return 26214400 }
+func maxAudioHours() number { return 17 }
+
+func acceptedAudioTypes() string[] {
+    return [
+        "audio/*",
+        "video/*",
+        ".mp3",
+        ".mp4",
+        ".m4a",
+        ".wav",
+        ".flac",
+        ".ogg",
+        ".opus",
+        ".webm",
+        ".mov"
+    ]
+}
+
+func roundTo(value: number, digits: number) number {
+    factor := pow(10, digits)
+    return round(value * factor) / factor
+}
+
+func optNum(v: Json) Json {
+    if v.present() && v.kind() == "number" && finite(v.asNum()) {
+        return v
+    }
+    return jsonValue(null)
+}
+
+func numOr(v: Json, fallback: number) number {
+    n := optNum(v)
+    return n.kind() == "number" ? n.asNum() : fallback
+}
+
+func usd(v: Json) string {
+    n := optNum(v)
+    if n.kind() != "number" { return "—" }
+    return "$" + fixed(n.asNum(), 2)
+}
+
+func jobStatusDot(status: string) string {
+    if status == "transcribed" { return "healthy" }
+    if status == "failed" { return "error" }
+    if status == "in_progress" { return "provisioning" }
+    return "info"
+}
+
+func vocabularyStatusDot(status: string) string {
+    if status == "complete" { return "healthy" }
+    if status == "failed" { return "error" }
+    if status == "in_progress" { return "provisioning" }
+    return "info"
+}
+
+func sanitizeUploadFilename(filename: string) string {
+    var cleaned = replace(filename, "\r", "_")
+    cleaned = replace(cleaned, "\n", "_")
+    cleaned = replace(cleaned, "\"", "_")
+    cleaned = replace(cleaned, "\\", "_")
+    cleaned = trim(cleaned)
+    return cleaned == "" ? "audio" : cleaned
+}
+
+func jsonFieldText(val: Json) string {
+    if !val.present() || val.kind() == "null" { return "" }
+    if val.kind() == "string" { return val.asText() }
+    if val.kind() == "number" { return "" + val.asNum() }
+    if val.kind() == "boolean" { return val.asBool() ? "true" : "false" }
+    return ""
+}
+
+export func assembleTranscript(transcript: Json) string {
+    var parts: string[] = []
+    for monologue in transcript.rows("monologues") {
+        for element in monologue.rows("elements") {
+            v := element.text("value")
+            if v != "" { parts.push(v) }
+        }
+    }
+    return join(parts, "")
+}
+
+func explainRevAiError(rawMessage: string, statusCode: number, path: string) string {
+    var status = statusCode
+    if status == 0 {
+        matches := findMatches("API error (\\d{3})", "", rawMessage).list()
+        if matches.length > 0 && matches[0].list().length > 1 {
+            parsed := parseNumber(matches[0].list()[1].asText())
+            if finite(parsed) { status = parsed }
+        }
+    }
+    if status == 405 {
+        return "Rev AI rejected the job's properties for " + path + " (HTTP 405, which Rev AI uses for \"Invalid Job Properties\", not \"method not allowed\"). Check transcriber, language and diarization options against the job. Original: " + rawMessage
+    }
+    if status == 406 {
+        return "Rev AI refused the requested output format for " + path + " (HTTP 406). The transcript endpoint only accepts \"" + transcriptJsonAccept() + "\" or \"text/plain\"; \"*/*\" is rejected. Original: " + rawMessage
+    }
+    if status == 409 {
+        return "Rev AI job is in the wrong state for " + path + " (HTTP 409). A job can only be fetched or deleted once it is \"transcribed\" or \"failed\". Original: " + rawMessage
+    }
+    if status == 413 {
+        return "Rev AI rejected the upload for " + path + " as too large (HTTP 413). Multipart uploads are capped at 2 GB. Original: " + rawMessage
+    }
+    return rawMessage
+}
+
+func mapJob(accountId: string, job: Json) Json {
+    id := job.text("id")
+    createdRaw := job.text("created_on")
+    createdOn := createdRaw != "" ? createdRaw : isoFromMillis(now())
+    completedOn := job.text("completed_on")
+    name := job.text("name")
+    metadata := job.text("metadata")
+    displayName := name != "" ? name : (metadata != "" ? metadata : (id != "" ? id : "job"))
+
+    return Json {
+        id: accountId + ":job:" + id,
+        pluginId: "revai",
+        resourceTypeId: "job",
+        accountId,
+        displayName,
+        externalId: id,
+        fields: Json {
+            status: job.text("status"),
+            name,
+            durationSeconds: numOr(job.get("duration_seconds"), 0),
+            transcriber: job.text("transcriber"),
+            language: job.text("language"),
+            createdOn,
+            completedOn,
+            failure: job.text("failure"),
+            failureDetail: job.text("failure_detail"),
+            mediaUrl: job.text("media_url"),
+            metadata,
+            deleteAfterSeconds: numOr(job.get("delete_after_seconds"), 0),
+            type: job.text("type")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: createdOn,
+        updatedAt: completedOn != "" ? completedOn : createdOn
+    }
+}
+
+func mapVocabulary(accountId: string, vocabulary: Json) Json {
+    id := vocabulary.text("id")
+    createdRaw := vocabulary.text("created_on")
+    createdOn := createdRaw != "" ? createdRaw : isoFromMillis(now())
+    completedOn := vocabulary.text("completed_on")
+    metadata := vocabulary.text("metadata")
+    displayName := metadata != "" ? metadata : (id != "" ? id : "vocabulary")
+
+    return Json {
+        id: accountId + ":vocabulary:" + id,
+        pluginId: "revai",
+        resourceTypeId: "vocabulary",
+        accountId,
+        displayName,
+        externalId: id,
+        fields: Json {
+            status: vocabulary.text("status"),
+            metadata,
+            createdOn,
+            completedOn,
+            failure: vocabulary.text("failure"),
+            failureDetail: vocabulary.text("failure_detail"),
+            callbackUrl: vocabulary.text("callback_url")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: createdOn,
+        updatedAt: completedOn != "" ? completedOn : createdOn
+    }
+}
+
+func mapInsightJob(accountId: string, api: Json, job: Json) Json {
+    id := job.text("id")
+    typeId := api.text("typeId")
+    createdRaw := job.text("created_on")
+    createdOn := createdRaw != "" ? createdRaw : isoFromMillis(now())
+    completedOn := job.text("completed_on")
+    metadata := job.text("metadata")
+    displayName := metadata != "" ? metadata : (id != "" ? id : typeId)
+
+    var fields = Json {
+        status: job.text("status"),
+        createdOn,
+        completedOn,
+        metadata,
+        failure: job.text("failure"),
+        failureDetail: job.text("failure_detail"),
+        deleteAfterSeconds: numOr(job.get("delete_after_seconds"), 0)
+    }
+    if typeId == "language-id-job" || typeId == "alignment-job" {
+        fields = fields.set("processedDurationSeconds", jsonValue(numOr(job.get("processed_duration_seconds"), 0)))
+        fields = fields.set("mediaUrl", jsonValue(job.text("media_url")))
+    }
+    if typeId != "language-id-job" {
+        fields = fields.set("language", jsonValue(job.text("language")))
+    }
+    if typeId == "sentiment-job" || typeId == "topic-job" {
+        fields = fields.set("wordCount", jsonValue(numOr(job.get("word_count"), 0)))
+    }
+
+    return Json {
+        id: accountId + ":" + typeId + ":" + id,
+        pluginId: "revai",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        externalId: id,
+        fields,
+        resolvedOutputs: Json { jobId: id },
+        secretStates: [],
+        createdAt: createdOn,
+        updatedAt: completedOn != "" ? completedOn : createdOn
+    }
+}
+
+func applyInsightResult(resource: Json, api: Json, raw: Json) Json {
+    typeId := api.text("typeId")
+    var fields = resource.get("fields")
+    var resolved = resource.get("resolvedOutputs")
+    var rows: Json[] = []
+
+    if typeId == "language-id-job" {
+        rawConfs := raw.rows("language_confidences")
+        ordered := sorted(rawConfs, (a: Json, b: Json) => numOr(b.get("confidence"), 0) - numOr(a.get("confidence"), 0))
+        topLang := raw.text("top_language")
+        topConf := ordered.length > 0 ? roundTo(numOr(ordered[0].get("confidence"), 0), 3) : 0
+        fields = fields.set("topLanguage", jsonValue(topLang))
+        fields = fields.set("topConfidence", jsonValue(topConf))
+        resolved = resolved.set("topLanguage", jsonValue(topLang))
+        for c in ordered {
+            rows.push(Json {
+                language: c.text("language"),
+                confidence: "" + roundTo(numOr(c.get("confidence"), 0) * 100, 1) + "%"
+            })
+        }
+    } else if typeId == "sentiment-job" {
+        messages := raw.rows("messages")
+        var pos = 0
+        var neg = 0
+        var neu = 0
+        for m in messages {
+            sent := m.text("sentiment")
+            if sent == "positive" { pos = pos + 1 }
+            if sent == "negative" { neg = neg + 1 }
+            if sent == "neutral" { neu = neu + 1 }
+            startVal := optNum(m.get("ts"))
+            atStr := startVal.kind() == "number" ? "" + roundTo(startVal.asNum(), 1) + " s" : ""
+            rows.push(Json {
+                sentiment: sent,
+                score: "" + roundTo(numOr(m.get("score"), 0), 2),
+                at: atStr,
+                content: m.text("content")
+            })
+        }
+        fields = fields.set("positive", jsonValue(pos))
+        fields = fields.set("negative", jsonValue(neg))
+        fields = fields.set("neutral", jsonValue(neu))
+    } else if typeId == "topic-job" {
+        rawTopics := raw.rows("topics")
+        ordered := sorted(rawTopics, (a: Json, b: Json) => numOr(b.get("score"), 0) - numOr(a.get("score"), 0))
+        fields = fields.set("topicCount", jsonValue(ordered.length))
+        var topNames: string[] = []
+        var idx = 0
+        for t in ordered {
+            name := t.text("topic_name")
+            if idx < 5 && name != "" { topNames.push(name) }
+            informants := t.rows("informants")
+            example := informants.length > 0 ? informants[0].text("content") : ""
+            rows.push(Json {
+                topic: name,
+                score: "" + roundTo(numOr(t.get("score"), 0), 2),
+                informants: "" + informants.length,
+                example
+            })
+            idx = idx + 1
+        }
+        topTopicsStr := join(topNames, ", ")
+        fields = fields.set("topTopics", jsonValue(topTopicsStr))
+        resolved = resolved.set("topTopics", jsonValue(topTopicsStr))
+    } else {
+        resolved = resolved.set("__transcript__", jsonValue(assembleTranscript(raw)))
+        for m in raw.rows("monologues") {
+            for e in m.rows("elements") {
+                if rows.length >= maxResultRows() { break }
+                if e.text("type") != "text" { continue }
+                startVal := optNum(e.get("ts"))
+                endVal := optNum(e.get("end_ts"))
+                rows.push(Json {
+                    word: e.text("value"),
+                    start: startVal.kind() == "number" ? "" + roundTo(startVal.asNum(), 2) + " s" : "",
+                    end: endVal.kind() == "number" ? "" + roundTo(endVal.asNum(), 2) + " s" : ""
+                })
+            }
+            if rows.length >= maxResultRows() { break }
+        }
+    }
+
+    capped := rows.length > maxResultRows() ? slice(rows, 0, maxResultRows()) : rows
+    resolved = resolved.set("__result__", jsonValue(jsonValue(capped).encode()))
+    return resource.set("fields", fields).set("resolvedOutputs", resolved)
+}
+
+func renderAccountDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    region := fields.text("region")
+    if region == "" { region = "us" }
+    regionInfo := revaiRegionInfo(region)
+    regionLoc := regionInfo.kind() == "object" ? regionInfo.text("location") : region
+    regionLabel := regionInfo.kind() == "object" ? regionInfo.text("label") : region
+    regionDisplay := regionInfo.kind() == "object" ? regionInfo.text("flag") + " " + regionLoc : region
+    email := fields.text("email")
+    totalBal := numOr(fields.get("totalBalance"), 0)
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Rev AI · " + regionLoc,
+        status: Json {
+            kind: "status-dot",
+            status: totalBal > 0 ? "healthy" : "degraded"
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Account",
+                children: [Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Email", value: email != "" ? email : "—" },
+                        Json { key: "Deployment", value: regionDisplay },
+                        Json { key: "API Base", value: fields.text("endpoint"), copyable: true },
+                        Json { key: "HIPAA", value: fields.flag("hipaaEnabled") ? "Enabled" : "Disabled" }
+                    ]
+                }]
+            },
+            Json {
+                kind: "section",
+                title: "Balance",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Total", value: usd(fields.get("totalBalance")) },
+                            Json { key: "Free", value: usd(fields.get("freeBalance")) },
+                            Json { key: "Purchased", value: usd(fields.get("purchasedBalance")) },
+                            Json { key: "Invoiced", value: usd(fields.get("invoicedBalance")) }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        content: "Balances are USD. Rev AI's `balance_seconds` field is deprecated and always returns 0, so it is not shown here.",
+                        variant: "muted"
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }],
+        metricsCapability: Json { defaultTimeRangeMs: 30 * dayMs() },
+        speechPanel: Json {
+            modes: ["stt"],
+            tabLabel: "Speech",
+            subtitle: "Transcribe a clip with Rev AI (" + regionLabel + " deployment)",
+            helpText: "Rev AI is asynchronous: the clip is posted to /jobs as multipart, then this panel polls the job for up to " + round(maxPollWaitMs() / 1000) + " seconds and fetches the transcript. Limits are 2 GB and " + maxAudioHours() + " hours per request. Only the automatic transcribers are offered here. Human transcription takes hours and bills at human rates, so order it through Rev AI directly.",
+            languages: revaiLanguageOptions(),
+            defaultLanguage: revaiDefaultLanguage(),
+            languageLabel: "Language",
+            models: revaiPanelTranscriberOptions(),
+            defaultModel: revaiDefaultTranscriber(),
+            modelLabel: "Transcriber",
+            acceptedAudioTypes: acceptedAudioTypes(),
+            maxAudioBytes: maxAudioBytes(),
+            transcribeLabel: "Transcribe"
+        }
+    }
+}
+
+func renderJobDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+    transcript := resource.get("resolvedOutputs").text("__transcript__")
+    delAfter := numOr(fields.get("deleteAfterSeconds"), 0)
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Job",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Status", value: status != "" ? status : "—" },
+                    Json { key: "Transcriber", value: fields.text("transcriber") != "" ? fields.text("transcriber") : "—" },
+                    Json { key: "Language", value: fields.text("language") != "" ? fields.text("language") : "—" },
+                    Json { key: "Type", value: fields.text("type") != "" ? fields.text("type") : "—" },
+                    Json { key: "Created", value: fields.text("createdOn") != "" ? fields.text("createdOn") : "—" },
+                    Json { key: "Completed", value: fields.text("completedOn") != "" ? fields.text("completedOn") : "—" },
+                    Json { key: "Metadata", value: fields.text("metadata") != "" ? fields.text("metadata") : "—" }
+                ]
+            }]
+        },
+        Json {
+            kind: "section",
+            title: "Media",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Name", value: fields.text("name") != "" ? fields.text("name") : "—" },
+                    Json { key: "Duration", value: "" + roundTo(numOr(fields.get("durationSeconds"), 0), 2) + " s" },
+                    Json { key: "Media URL", value: fields.text("mediaUrl") != "" ? fields.text("mediaUrl") : "None (uploaded file)" },
+                    Json { key: "Auto-delete After", value: delAfter != 0 ? "" + delAfter + " s" : "—" }
+                ]
+            }]
+        }
+    ]
+
+    if status == "failed" {
+        sections.push(Json {
+            kind: "section",
+            title: "Failure",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Reason", value: fields.text("failure") != "" ? fields.text("failure") : "—" },
+                    Json { key: "Detail", value: fields.text("failureDetail") != "" ? fields.text("failureDetail") : "—" }
+                ]
+            }]
+        })
+    }
+
+    transcriptNode := transcript != ""
+        ? Json { kind: "text", content: transcript, variant: "body", copyable: true }
+        : Json {
+            kind: "text",
+            content: status == "transcribed"
+                ? "Rev AI returned no transcript text for this job."
+                : "The transcript appears once the job reaches status \"transcribed\".",
+            variant: "muted"
+        }
+    sections.push(Json { kind: "section", title: "Transcript", children: [transcriptNode] })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Rev AI job · " + (status != "" ? status : "unknown"),
+        status: Json { kind: "status-dot", status: jobStatusDot(status) },
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderInsightDetail(resource: Json, api: Json) Json {
+    fields := resource.get("fields")
+    typeId := api.text("typeId")
+    status := fields.text("status")
+    rawResult := resource.get("resolvedOutputs").text("__result__")
+    parsedRows := rawResult != "" ? readJson(rawResult) : jsonValue([])
+    rows := parsedRows.kind() == "array" ? parsedRows.list() : []
+
+    var summary: Json[] = [
+        Json { key: "ID", value: resource.text("externalId"), copyable: true },
+        Json { key: "Status", value: status != "" ? status : "—" }
+    ]
+    if fields.text("topLanguage") != "" {
+        summary.push(Json {
+            key: "Top Language",
+            value: fields.text("topLanguage") + " (" + roundTo(numOr(fields.get("topConfidence"), 0) * 100, 1) + "%)"
+        })
+    }
+    if fields.text("language") != "" {
+        summary.push(Json { key: "Language", value: fields.text("language") })
+    }
+    wordCount := numOr(fields.get("wordCount"), 0)
+    if wordCount != 0 {
+        summary.push(Json { key: "Words", value: "" + wordCount })
+    }
+    procDur := numOr(fields.get("processedDurationSeconds"), 0)
+    if procDur != 0 {
+        summary.push(Json { key: "Processed", value: "" + roundTo(procDur, 2) + " s" })
+    }
+    if fields.text("mediaUrl") != "" {
+        summary.push(Json { key: "Media URL", value: fields.text("mediaUrl") })
+    }
+    summary.push(Json { key: "Metadata", value: fields.text("metadata") != "" ? fields.text("metadata") : "—" })
+    summary.push(Json { key: "Created", value: fields.text("createdOn") != "" ? fields.text("createdOn") : "—" })
+    summary.push(Json { key: "Completed", value: fields.text("completedOn") != "" ? fields.text("completedOn") : "—" })
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Job", children: [Json { kind: "key-value-list", items: summary }] }
+    ]
+
+    if status == "failed" {
+        sections.push(Json {
+            kind: "section",
+            title: "Failure",
+            children: [Json {
+                kind: "key-value-list",
+                items: [
+                    Json { key: "Reason", value: fields.text("failure") != "" ? fields.text("failure") : "—" },
+                    Json { key: "Detail", value: fields.text("failureDetail") != "" ? fields.text("failureDetail") : "—" }
+                ]
+            }]
+        })
+    }
+
+    var columns: Json[] = []
+    if typeId == "language-id-job" {
+        columns = [
+            Json { key: "language", label: "Language" },
+            Json { key: "confidence", label: "Confidence" }
+        ]
+    } else if typeId == "sentiment-job" {
+        columns = [
+            Json { key: "sentiment", label: "Sentiment" },
+            Json { key: "score", label: "Score" },
+            Json { key: "at", label: "At" },
+            Json { key: "content", label: "Statement", width: "wide" }
+        ]
+    } else if typeId == "topic-job" {
+        columns = [
+            Json { key: "topic", label: "Topic" },
+            Json { key: "score", label: "Score" },
+            Json { key: "informants", label: "Statements" },
+            Json { key: "example", label: "Example", width: "wide" }
+        ]
+    } else {
+        columns = [
+            Json { key: "word", label: "Word" },
+            Json { key: "start", label: "Start" },
+            Json { key: "end", label: "End" }
+        ]
+    }
+
+    var resultChildren: Json[] = []
+    if rows.length > 0 {
+        var tableRows: Json[] = []
+        for cells in rows {
+            tableRows.push(Json { cells })
+        }
+        resultChildren.push(Json { kind: "table", columns, rows: tableRows })
+    } else {
+        resultChildren.push(Json {
+            kind: "text",
+            content: status == "completed"
+                ? "Rev AI returned an empty result for this job."
+                : "The result appears once the job reaches status \"completed\".",
+            variant: "muted"
+        })
+    }
+    sections.push(Json { kind: "section", title: "Result", children: resultChildren })
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Rev AI " + api.text("label") + " · " + (status != "" ? status : "unknown"),
+        status: Json { kind: "status-dot", status: insightStatusDot(status) },
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+func renderVocabularyDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    status := fields.text("status")
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Rev AI custom vocabulary · " + (status != "" ? status : "unknown"),
+        status: Json { kind: "status-dot", status: vocabularyStatusDot(status) },
+        sections: [Json {
+            kind: "section",
+            title: "Vocabulary",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "ID", value: resource.text("externalId"), copyable: true },
+                        Json { key: "Status", value: status != "" ? status : "—" },
+                        Json { key: "Metadata", value: fields.text("metadata") != "" ? fields.text("metadata") : "—" },
+                        Json { key: "Created", value: fields.text("createdOn") != "" ? fields.text("createdOn") : "—" },
+                        Json { key: "Completed", value: fields.text("completedOn") != "" ? fields.text("completedOn") : "—" },
+                        Json { key: "Callback URL", value: fields.text("callbackUrl") != "" ? fields.text("callbackUrl") : "—" }
+                    ]
+                },
+                Json {
+                    kind: "text",
+                    content: "Reference this id as `custom_vocabulary_id` when submitting a job. Rev AI does not return the stored phrase list, so it cannot be shown here.",
+                    variant: "muted"
+                }
+            ]
+        }],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+    }
+}
+
+export func createRevAiClient(credentials: Json, services: HostServices) PluginClient | null {
+    accessToken := credentials.text("accessToken")
+    if accessToken == "" {
+        return null
+    }
+    regionRaw := credentials.text("region")
+    region := regionRaw != "" ? regionRaw : "us"
+    baseUrl := baseUrlForRegion(region)
+    hostUrl := stripSuffix(baseUrl, "/speechtotext/v1")
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    supportsVocabularies := region != "eu"
+
+    supportsInsight := (api: Json) => {
+        return !api.flag("usOnly") || region != "eu"
+    }
+
+    insightUnavailableMsg := (api: Json) => {
+        return "Rev AI plugin: the EU deployment does not offer the " + api.text("label") + " API; only asynchronous transcription and language identification run in Frankfurt."
+    }
+
+    fetchFrom := (root: string, path: string, method: string, body: string, accept: string) => {
+        acc := accept != "" ? accept : "application/json"
+        res := typedRestRequest(Json {
+            vendor: "Rev AI",
+            url: root + path,
+            errorPath: path,
+            method,
+            headers: Json { Authorization: "Bearer " + accessToken, Accept: acc },
+            body,
+            contentType: "with-body",
+            caCert
+        }, http)
+        if !res.flag("ok") {
+            return res.set("error", jsonValue(explainRevAiError(res.text("error"), res.num("status"), path)))
+        }
+        return res
+    }
+
+    requestVoid := (root: string, path: string, method: string) => {
+        res := typedRestRequest(Json {
+            vendor: "Rev AI",
+            url: root + path,
+            errorPath: path,
+            method,
+            headers: Json { Authorization: "Bearer " + accessToken, Accept: "application/json" },
+            contentType: "with-body",
+            responseAs: "text",
+            caCert
+        }, http)
+        if !res.flag("ok") {
+            return res.set("error", jsonValue(explainRevAiError(res.text("error"), res.num("status"), path)))
+        }
+        return res
+    }
+
+    readJobPages := (root: string, path: string, pageSize: number, maxPages: number, partial: bool) => {
+        var out: Json[] = []
+        var cursor = ""
+        var page = 0
+        for page < maxPages {
+            var q = Json { limit: pageSize }
+            if cursor != "" { q = q.set("starting_after", jsonValue(cursor)) }
+            res := fetchFrom(root, appendQuery(path, q), "GET", "", "application/json")
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") } }
+            body := res.get("body")
+            if body.kind() != "array" {
+                return Json { ok: false, status: 0, items: [], error: "Rev AI returned a non-list response for " + path }
+            }
+            jobs := body.list()
+            for j in jobs { out.push(j) }
+            if jobs.length < pageSize {
+                return Json { ok: true, items: out }
+            }
+            lastId := jobs[jobs.length - 1].text("id")
+            if lastId == "" || lastId == cursor {
+                return Json { ok: false, status: 0, items: [], error: "Rev AI pagination for " + path + " returned a full page with no usable cursor" }
+            }
+            cursor = lastId
+            page = page + 1
+        }
+        if partial { return Json { ok: true, items: out } }
+        return Json { ok: false, status: 0, items: [], error: "Rev AI list for " + path + " exceeded " + maxPages + " pages (" + out.length + " items)" }
+    }
+
+    fetchAccount := () => {
+        return fetchFrom(baseUrl, "/account", "GET", "", "application/json")
+    }
+
+    fetchJob := (jobId: string) => {
+        return fetchFrom(baseUrl, "/jobs/" + encodeUrlComponent(jobId), "GET", "", "application/json")
+    }
+
+    fetchTranscript := (jobId: string) => {
+        return fetchFrom(baseUrl, "/jobs/" + encodeUrlComponent(jobId) + "/transcript", "GET", "", transcriptJsonAccept())
+    }
+
+    buildAccount := (accountId: string) => {
+        res := fetchAccount()
+        account := res.flag("ok") && res.get("body").kind() == "object" ? res.get("body") : Json {}
+        timestamp := isoFromMillis(now())
+        email := account.text("email")
+        return Json {
+            id: accountId + ":account:" + accountResourceId(),
+            pluginId: "revai",
+            resourceTypeId: "account",
+            accountId,
+            displayName: email != "" ? email : "Rev AI",
+            externalId: accountResourceId(),
+            fields: Json {
+                email,
+                region,
+                endpoint: baseUrl,
+                freeBalance: numOr(account.get("free_balance"), 0),
+                purchasedBalance: numOr(account.get("purchased_balance"), 0),
+                totalBalance: numOr(account.get("total_balance"), 0),
+                invoicedBalance: numOr(account.get("invoiced_balance"), 0),
+                hipaaEnabled: account.flag("hipaa_enabled")
+            },
+            resolvedOutputs: Json { endpoint: baseUrl, email },
+            secretStates: [],
+            createdAt: timestamp,
+            updatedAt: timestamp
+        }
+    }
+
+    submitJob := (audioBytes: Bytes, filename: string, mimeType: string, options: Json) => {
+        boundary := "----InfrawrenchRevAi" + replace(uuid(), "-", "")
+        ct := mimeType != "" ? mimeType : "application/octet-stream"
+        fileHeader := "--" + boundary + "\r\nContent-Disposition: form-data; name=\"media\"; filename=\"" + sanitizeUploadFilename(filename) + "\"\r\nContent-Type: " + ct + "\r\n\r\n"
+        optionsPart := "\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"options\"\r\n\r\n" + options.encode() + "\r\n--" + boundary + "--\r\n"
+        bodyBytes := concatBytes([utf8(fileHeader), audioBytes, utf8(optionsPart)])
+        reqHeaders := Json {
+            Authorization: "Bearer " + accessToken,
+            Accept: "application/json",
+            "Content-Type": "multipart/form-data; boundary=" + boundary
+        }
+        url := baseUrl + "/jobs"
+        if http.requestBytes != null || http.request != null {
+            var req = Json {
+                url,
+                method: "POST",
+                headers: reqHeaders
+            }
+            if caCert != "" { req = req.set("caCert", jsonValue(caCert)) }
+            var resVal = Json {}
+            if http.requestBytes != null {
+                resVal = http.requestBytes(req, bodyBytes)
+            } else if http.request != null {
+                req = req.set("bodyBase64", jsonValue(bodyBytes.base64()))
+                resVal = http.request(req)
+            }
+            if !resVal.present() { return Json { ok: false, status: 0, error: "Rev AI network error for /jobs" } }
+            status := resVal.num("status")
+            rawBody := resVal.text("body")
+            if rawBody == "" && resVal.text("bodyBase64") != "" {
+                decodedBody := fromBase64(resVal.text("bodyBase64"))
+                rawBody = decodedBody.present() ? decodedBody.text() : ""
+            }
+            if status < 200 || status >= 300 {
+                msg := "Rev AI API error " + status + " for /jobs: " + rawBody
+                return Json { ok: false, status, error: explainRevAiError(msg, status, "/jobs") }
+            }
+            return Json { ok: true, status, body: readJson(rawBody) }
+        }
+        res := fetchOnce(Json {
+            url,
+            method: "POST",
+            headers: reqHeaders,
+            bodyBase64: bodyBytes.base64(),
+            maxBytes: 16777216,
+            timeoutMs: 60000
+        })
+        if !res.present() { return Json { ok: false, status: 0, error: "Rev AI network error for /jobs" } }
+        status := res.num("status")
+        respBytes := fromBase64(res.text("bodyBase64"))
+        rawBody := respBytes.present() ? respBytes.text() : ""
+        if status < 200 || status >= 300 {
+            msg := "Rev AI API error " + status + " for /jobs: " + rawBody
+            return Json { ok: false, status, error: explainRevAiError(msg, status, "/jobs") }
+        }
+        return Json { ok: true, status, body: readJson(rawBody) }
+    }
+
+    pollJob := (jobId: string) => {
+        deadline := now() + maxPollWaitMs()
+        for true {
+            res := fetchJob(jobId)
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            job := res.get("body")
+            status := job.text("status")
+            if status == "transcribed" { return Json { ok: true, job } }
+            if status == "failed" {
+                detail := job.text("failure_detail")
+                fail := job.text("failure")
+                reason := detail != "" ? detail : (fail != "" ? fail : "no reason reported")
+                return Json { ok: false, status: 0, error: "Rev AI job " + jobId + " failed: " + reason }
+            }
+            if now() + pollIntervalMs() > deadline {
+                stLabel := status != "" ? status : "in_progress"
+                return Json {
+                    ok: false,
+                    status: 0,
+                    error: "Rev AI job " + jobId + " was still \"" + stLabel + "\" after " + round(maxPollWaitMs() / 1000) + " s. The job is still running; open it under Transcription Jobs once it finishes."
+                }
+            }
+            sleep(pollIntervalMs())
+        }
+        return Json { ok: false, status: 0, error: "Rev AI job polling stopped unexpectedly" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        extId := extractExternalId(resourceId)
+        if typeId == "account" {
+            return Json { ok: true, resource: buildAccount(accountId) }
+        }
+        if typeId == "job" {
+            res := fetchJob(extId)
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            job := res.get("body")
+            var resource = mapJob(accountId, job)
+            if job.text("status") == "transcribed" {
+                trRes := fetchTranscript(extId)
+                trText := trRes.flag("ok") ? assembleTranscript(trRes.get("body")) : ""
+                resolved := resource.get("resolvedOutputs").set("__transcript__", jsonValue(trText))
+                resource = resource.set("resolvedOutputs", resolved)
+            }
+            return Json { ok: true, resource }
+        }
+        if typeId == "vocabulary" {
+            res := fetchFrom(baseUrl, "/vocabularies/" + encodeUrlComponent(extId), "GET", "", "application/json")
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            return Json { ok: true, resource: mapVocabulary(accountId, res.get("body")) }
+        }
+        if isInsightType(typeId) {
+            api := insightApi(typeId)
+            res := fetchFrom(hostUrl, api.text("prefix") + "/jobs/" + encodeUrlComponent(extId), "GET", "", "application/json")
+            if !res.flag("ok") { return Json { ok: false, status: res.num("status"), error: res.text("error") } }
+            job := res.get("body")
+            var resource = mapInsightJob(accountId, api, job)
+            if job.text("status") == "completed" {
+                resPath := api.text("prefix") + "/jobs/" + encodeUrlComponent(extId) + "/" + api.text("resultPath")
+                rRes := fetchFrom(hostUrl, resPath, "GET", "", api.text("resultAccept"))
+                if rRes.flag("ok") {
+                    resource = applyInsightResult(resource, api, rRes.get("body"))
+                }
+            }
+            return Json { ok: true, resource }
+        }
+        return Json { ok: false, status: 0, error: "Rev AI plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+    capabilities.put("transcribeAudio", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        if typeId != "account" {
+            return ClientReply.Err("Rev AI plugin: cannot transcribe audio for type \"" + typeId + "\"", 0)
+        }
+        audioBytes := fromBase64(payload.text("audioBase64"))
+        if !audioBytes.present() || audioBytes.size() == 0 {
+            return ClientReply.Err("Rev AI plugin: empty audio payload", 0)
+        }
+        if audioBytes.size() > maxAudioBytes() {
+            return ClientReply.Err("Rev AI plugin: clip is " + audioBytes.size() + " bytes, over the documented 2 GB multipart limit", 0)
+        }
+        payloadModel := payload.text("modelId")
+        transcriber := payloadModel != "" ? payloadModel : revaiDefaultTranscriber()
+        var options = Json { transcriber, metadata: "Infrawrench Speech tab" }
+        if payload.text("language") != "" {
+            options = options.set("language", jsonValue(payload.text("language")))
+        }
+        fileName := payload.text("fileName")
+        if fileName == "" { fileName = "clip" }
+        mimeType := payload.text("mimeType")
+
+        started := now()
+        subRes := submitJob(audioBytes, fileName, mimeType, options)
+        if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+        jobId := subRes.get("body").text("id")
+        if jobId == "" { return ClientReply.Err("Rev AI plugin: POST /jobs returned no job id", 0) }
+
+        pollRes := pollJob(jobId)
+        if !pollRes.flag("ok") { return ClientReply.Err(pollRes.text("error"), pollRes.num("status")) }
+        job := pollRes.get("job")
+
+        trRes := fetchTranscript(jobId)
+        if !trRes.flag("ok") { return ClientReply.Err(trRes.text("error"), trRes.num("status")) }
+        transcript := trRes.get("body")
+        elapsedMs := now() - started
+
+        var words: Json[] = []
+        var confSum = 0
+        var confCount = 0
+        for monologue in transcript.rows("monologues") {
+            spkVal := optNum(monologue.get("speaker"))
+            speaker := spkVal.kind() == "number" ? "Speaker " + spkVal.asNum() : ""
+            for element in monologue.rows("elements") {
+                cVal := optNum(element.get("confidence"))
+                if cVal.kind() == "number" {
+                    confSum = confSum + cVal.asNum()
+                    confCount = confCount + 1
+                }
+                if element.text("type") != "text" { continue }
+                text := element.text("value")
+                if text == "" { continue }
+                var wordItem = Json { text }
+                sVal := optNum(element.get("ts"))
+                eVal := optNum(element.get("end_ts"))
+                if sVal.kind() == "number" { wordItem = wordItem.set("start", sVal) }
+                if eVal.kind() == "number" { wordItem = wordItem.set("end", eVal) }
+                if speaker != "" { wordItem = wordItem.set("speaker", jsonValue(speaker)) }
+                words.push(wordItem)
+            }
+        }
+
+        durVal := optNum(job.get("duration_seconds"))
+        jobTrans := job.text("transcriber")
+        var summaryParts: string[] = ["transcriber " + (jobTrans != "" ? jobTrans : transcriber)]
+        if durVal.kind() == "number" {
+            summaryParts.push("" + roundTo(durVal.asNum(), 1) + " s of audio")
+        }
+        summaryParts.push("" + words.length + " words")
+        summaryParts.push("" + roundTo(elapsedMs / 1000, 1) + " s round-trip")
+
+        var out = Json {
+            text: assembleTranscript(transcript),
+            summary: join(summaryParts, " · "),
+            requestId: jobId
+        }
+        if job.text("language") != "" { out = out.set("language", jsonValue(job.text("language"))) }
+        if durVal.kind() == "number" { out = out.set("durationSeconds", durVal) }
+        if confCount > 0 { out = out.set("confidence", jsonValue(confSum / confCount)) }
+        if words.length > 0 { out = out.set("words", jsonValue(words)) }
+        return ClientReply.Ok(out)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            if typeId == "account" {
+                return ClientReply.Ok(jsonValue([buildAccount(accountId)]))
+            }
+            if typeId == "job" {
+                res := readJobPages(baseUrl, "/jobs", jobPageSize(), maxJobPages(), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for j in res.rows("items") { out.push(mapJob(accountId, j)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if typeId == "vocabulary" {
+                if !supportsVocabularies { return ClientReply.Ok(jsonValue([])) }
+                res := fetchFrom(baseUrl, appendQuery("/vocabularies", Json { limit: maxVocabularies() }), "GET", "", "application/json")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                body := res.get("body")
+                if body.kind() != "array" {
+                    return ClientReply.Err("Rev AI returned a non-list response for /vocabularies", 0)
+                }
+                rows := body.list()
+                if rows.length >= maxVocabularies() {
+                    return ClientReply.Err("Rev AI list for /vocabularies reached limit of " + maxVocabularies() + " items", 0)
+                }
+                var out: Json[] = []
+                for v in rows { out.push(mapVocabulary(accountId, v)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            if isInsightType(typeId) {
+                api := insightApi(typeId)
+                if !supportsInsight(api) { return ClientReply.Ok(jsonValue([])) }
+                res := readJobPages(hostUrl, api.text("prefix") + "/jobs", insightPageSize(), maxInsightJobPages(), false)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                var out: Json[] = []
+                for j in res.rows("items") { out.push(mapInsightJob(accountId, api, j)) }
+                return ClientReply.Ok(jsonValue(out))
+            }
+            return ClientReply.Err("Rev AI plugin: unknown resource type \"" + typeId + "\"", 0)
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            extId := extractExternalId(resourceId)
+
+            if typeId == "account" {
+                if outputKey == "endpoint" { return ClientReply.Ok(jsonValue(baseUrl)) }
+                if outputKey == "email" {
+                    res := fetchAccount()
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                    return ClientReply.Ok(jsonValue(res.get("body").text("email")))
+                }
+            }
+            if typeId == "job" {
+                if outputKey == "jobId" { return ClientReply.Ok(jsonValue(extId)) }
+                if outputKey == "transcriptUrl" {
+                    return ClientReply.Ok(jsonValue(baseUrl + "/jobs/" + encodeUrlComponent(extId) + "/transcript"))
+                }
+                if outputKey == "transcriptText" {
+                    jRes := fetchJob(extId)
+                    if !jRes.flag("ok") { return ClientReply.Err(jRes.text("error"), jRes.num("status")) }
+                    if jRes.get("body").text("status") != "transcribed" { return ClientReply.Ok(jsonValue("")) }
+                    tRes := fetchTranscript(extId)
+                    if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+                    return ClientReply.Ok(jsonValue(assembleTranscript(tRes.get("body"))))
+                }
+            }
+            if typeId == "vocabulary" && outputKey == "vocabularyId" {
+                return ClientReply.Ok(jsonValue(extId))
+            }
+            if isInsightType(typeId) {
+                if outputKey == "jobId" { return ClientReply.Ok(jsonValue(extId)) }
+                rRes := getResourceInternal(typeId, resourceId, accountId)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+                val := rRes.get("resource").get("fields").get(outputKey)
+                if val.present() && val.kind() != "null" {
+                    return ClientReply.Ok(jsonValue(jsonFieldText(val)))
+                }
+            }
+            return ClientReply.Err("Rev AI plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+
+            if resourceTypeId == "account" {
+                res := fetchAccount()
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                account := res.get("body")
+                total := numOr(account.get("total_balance"), 0)
+                return ClientReply.Ok(jsonValue([
+                    Json {
+                        label: "Total balance",
+                        value: usd(account.get("total_balance")),
+                        variant: total <= 0 ? "status-degraded" : "status-healthy"
+                    },
+                    Json { label: "Free", value: usd(account.get("free_balance")) },
+                    Json { label: "Purchased", value: usd(account.get("purchased_balance")) }
+                ]))
+            }
+
+            rRes := getResourceInternal(resourceTypeId, resourceId, accountId)
+            if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            fields := rRes.get("resource").get("fields")
+
+            if resourceTypeId == "job" {
+                status := fields.text("status")
+                variant := status == "failed" ? "status-error" : (status == "transcribed" ? "status-healthy" : "default")
+                transcriber := fields.text("transcriber")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: status, variant },
+                    Json { label: "Duration", value: "" + roundTo(numOr(fields.get("durationSeconds"), 0), 1) + " s" },
+                    Json { label: "Transcriber", value: transcriber != "" ? transcriber : "—" }
+                ]))
+            }
+            if resourceTypeId == "vocabulary" {
+                status := fields.text("status")
+                createdOn := fields.text("createdOn")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Status", value: status != "" ? status : "—" },
+                    Json { label: "Created", value: createdOn != "" ? createdOn : "—" }
+                ]))
+            }
+            if isInsightType(resourceTypeId) {
+                status := fields.text("status")
+                variant := status == "failed" ? "status-error" : (status == "completed" ? "status-healthy" : "default")
+                var stats: Json[] = [
+                    Json { label: "Status", value: status != "" ? status : "—", variant }
+                ]
+                if resourceTypeId == "language-id-job" && fields.text("topLanguage") != "" {
+                    stats.push(Json { label: "Top language", value: fields.text("topLanguage") })
+                }
+                if resourceTypeId == "sentiment-job" {
+                    stats.push(Json { label: "Positive", value: "" + numOr(fields.get("positive"), 0) })
+                    stats.push(Json { label: "Negative", value: "" + numOr(fields.get("negative"), 0) })
+                }
+                if resourceTypeId == "topic-job" {
+                    stats.push(Json { label: "Topics", value: "" + numOr(fields.get("topicCount"), 0) })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if resourceTypeId != "account" { return ClientReply.Ok(jsonValue([])) }
+
+            endMs := optNum(timeRange.get("endMs")).kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := optNum(timeRange.get("startMs")).kind() == "number" ? timeRange.num("startMs") : endMs - 30 * dayMs()
+
+            var jobs: Json[] = []
+            var cursor = ""
+            var page = 0
+            for page < maxMetricsPages() {
+                var q = Json { limit: jobPageSize() }
+                if cursor != "" { q = q.set("starting_after", jsonValue(cursor)) }
+                res := fetchFrom(baseUrl, appendQuery("/jobs", q), "GET", "", "application/json")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                body := res.get("body")
+                if body.kind() != "array" { break }
+                batch := body.list()
+                if batch.length == 0 { break }
+                for j in batch { jobs.push(j) }
+                last := batch[batch.length - 1]
+                lastId := last.text("id")
+                if lastId == "" || batch.length < jobPageSize() { break }
+                oldest := isoMillis(last.text("created_on"))
+                if finite(oldest) && oldest < startMs { break }
+                cursor = lastId
+                page = page + 1
+            }
+
+            var stamps: number[] = []
+            var dayJobs = dict<number>()
+            var dayFailed = dict<number>()
+            var dayMinutes = dict<number>()
+            var dayStreamMinutes = dict<number>()
+            var dayTurnaroundSum = dict<number>()
+            var dayTurnaroundCount = dict<number>()
+            var dayByTranscriber = dict<number>()
+            var transcribers: string[] = []
+
+            var bucketTime = floor(startMs / dayMs()) * dayMs()
+            for bucketTime <= endMs {
+                k := "" + bucketTime
+                stamps.push(bucketTime)
+                dayJobs.put(k, 0)
+                dayFailed.put(k, 0)
+                dayMinutes.put(k, 0)
+                dayStreamMinutes.put(k, 0)
+                dayTurnaroundSum.put(k, 0)
+                dayTurnaroundCount.put(k, 0)
+                bucketTime = bucketTime + dayMs()
+            }
+
+            for job in jobs {
+                created := isoMillis(job.text("created_on"))
+                if !finite(created) || created < startMs || created > endMs { continue }
+                dayKey := "" + (floor(created / dayMs()) * dayMs())
+                if !dayJobs.has(dayKey) { continue }
+                dayJobs.put(dayKey, dayJobs.getOr(dayKey, 0) + 1)
+                if job.text("status") == "failed" {
+                    dayFailed.put(dayKey, dayFailed.getOr(dayKey, 0) + 1)
+                }
+                minutes := numOr(job.get("duration_seconds"), 0) / 60
+                dayMinutes.put(dayKey, dayMinutes.getOr(dayKey, 0) + minutes)
+                streamMin := numOr(job.get("stream_duration_seconds"), 0) / 60
+                dayStreamMinutes.put(dayKey, dayStreamMinutes.getOr(dayKey, 0) + streamMin)
+                tr := job.text("transcriber")
+                if tr != "" && minutes > 0 {
+                    if !includes(transcribers, tr) { transcribers.push(tr) }
+                    tk := dayKey + "|" + tr
+                    dayByTranscriber.put(tk, dayByTranscriber.getOr(tk, 0) + minutes)
+                }
+                completed := isoMillis(job.text("completed_on"))
+                if job.text("status") == "transcribed" && finite(completed) && completed >= created {
+                    dayTurnaroundSum.put(dayKey, dayTurnaroundSum.getOr(dayKey, 0) + (completed - created) / 1000)
+                    dayTurnaroundCount.put(dayKey, dayTurnaroundCount.getOr(dayKey, 0) + 1)
+                }
+            }
+
+            orderedStamps := sorted(stamps, (a: number, b: number) => a - b)
+
+            var jobsPts: Json[] = []
+            var failedPts: Json[] = []
+            var minPts: Json[] = []
+            var streamPts: Json[] = []
+            var hasStream = false
+            var turnaroundPts: Json[] = []
+
+            for t in orderedStamps {
+                k := "" + t
+                jobsPts.push(Json { timestamp: t, value: roundTo(dayJobs.getOr(k, 0), 2) })
+                failedPts.push(Json { timestamp: t, value: roundTo(dayFailed.getOr(k, 0), 2) })
+                minPts.push(Json { timestamp: t, value: roundTo(dayMinutes.getOr(k, 0), 2) })
+                sm := roundTo(dayStreamMinutes.getOr(k, 0), 2)
+                if sm != 0 { hasStream = true }
+                streamPts.push(Json { timestamp: t, value: sm })
+                tc := dayTurnaroundCount.getOr(k, 0)
+                if tc > 0 {
+                    turnaroundPts.push(Json { timestamp: t, value: roundTo(dayTurnaroundSum.getOr(k, 0) / tc, 1) })
+                }
+            }
+
+            var series: Json[] = [
+                Json { label: "Jobs", unit: "count", points: jobsPts },
+                Json { label: "Failed jobs", unit: "count", points: failedPts },
+                Json { label: "Audio minutes", unit: "minutes", points: minPts }
+            ]
+
+            if transcribers.length > 1 {
+                for tr in sorted(transcribers, compareText) {
+                    var trPts: Json[] = []
+                    for t in orderedStamps {
+                        tk := "" + t + "|" + tr
+                        trPts.push(Json { timestamp: t, value: roundTo(dayByTranscriber.getOr(tk, 0), 2) })
+                    }
+                    series.push(Json { label: "Audio minutes: " + tr, unit: "minutes", points: trPts })
+                }
+            }
+            if hasStream {
+                series.push(Json { label: "Streaming minutes", unit: "minutes", points: streamPts })
+            }
+            if turnaroundPts.length > 0 {
+                series.push(Json { label: "Avg turnaround", unit: "seconds", points: turnaroundPts })
+            }
+            return ClientReply.Ok(jsonValue(series))
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "vocabulary" {
+                if !supportsVocabularies {
+                    return ClientReply.Err("Rev AI plugin: the EU deployment has no /vocabularies collection. Supply phrases inline on the job via `custom_vocabularies` instead.", 0)
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "phrases",
+                            label: "Phrases",
+                            kind: "string-list",
+                            required: true,
+                            description: "Technical jargon, proper nouns and uncommon phrases Rev AI should bias toward."
+                        },
+                        Json {
+                            key: "metadata",
+                            label: "Metadata",
+                            kind: "text",
+                            required: false,
+                            description: "Optional free-text label echoed back on the vocabulary (max 512 chars)."
+                        }
+                    ]
+                })
+            }
+            if isInsightType(typeId) {
+                api := insightApi(typeId)
+                if !supportsInsight(api) { return ClientReply.Err(insightUnavailableMsg(api), 0) }
+                metadataField := Json {
+                    key: "metadata",
+                    label: "Metadata",
+                    kind: "text",
+                    required: false,
+                    description: "Optional free-text label echoed back on the job (max 512 characters)."
+                }
+                if typeId == "language-id-job" {
+                    return ClientReply.Ok(Json {
+                        fields: [
+                            Json {
+                                key: "mediaUrl",
+                                label: "Media URL",
+                                kind: "text",
+                                required: true,
+                                placeholder: "https://example.com/recording.mp3",
+                                description: "A public URL Rev AI can download the audio or video from."
+                            },
+                            Json {
+                                key: "enableMultilingual",
+                                label: "Multilingual Audio",
+                                kind: "select",
+                                required: false,
+                                options: [
+                                    Json { id: "false", label: "No, one language" },
+                                    Json { id: "true", label: "Yes, several languages" }
+                                ],
+                                defaultValue: "false",
+                                description: "Tell Rev AI the media may switch between languages."
+                            },
+                            metadataField
+                        ]
+                    })
+                }
+                if typeId == "alignment-job" {
+                    return ClientReply.Ok(Json {
+                        fields: [
+                            Json {
+                                key: "mediaUrl",
+                                label: "Media URL",
+                                kind: "text",
+                                required: true,
+                                placeholder: "https://example.com/recording.mp3",
+                                description: "A public URL Rev AI can download the audio or video from."
+                            },
+                            Json {
+                                key: "transcriptText",
+                                label: "Transcript",
+                                kind: "code",
+                                required: true,
+                                description: "The words spoken in the media, separated by spaces. Leave punctuation out; Rev AI aligns words, not symbols."
+                            },
+                            Json {
+                                key: "language",
+                                label: "Language",
+                                kind: "select",
+                                required: true,
+                                options: alignmentLanguages(),
+                                defaultValue: "en"
+                            },
+                            metadataField
+                        ]
+                    })
+                }
+                // sentiment-job or topic-job: picker over newest transcribed jobs
+                jobsRes := readJobPages(baseUrl, "/jobs", jobPageSize(), 1, true)
+                var options: Json[] = []
+                if jobsRes.flag("ok") {
+                    for job in jobsRes.rows("items") {
+                        if job.text("status") != "transcribed" || job.text("id") == "" { continue }
+                        jName := job.text("name")
+                        jMeta := job.text("metadata")
+                        jId := job.text("id")
+                        label := jName != "" ? jName : (jMeta != "" ? jMeta : jId)
+                        var descParts: string[] = []
+                        if job.text("language") != "" { descParts.push(job.text("language")) }
+                        createdOn := job.text("created_on")
+                        if createdOn != "" {
+                            dayPrefix := len(createdOn) >= 10 ? substring(createdOn, 0, 10) : createdOn
+                            descParts.push(dayPrefix)
+                        }
+                        options.push(Json {
+                            id: jId,
+                            label,
+                            description: join(descParts, " · ")
+                        })
+                    }
+                }
+                var sourceField = Json {
+                    key: "sourceJobId",
+                    label: "Transcript",
+                    kind: "select",
+                    required: true,
+                    options,
+                    description: "A transcribed job from the last 30 days. Rev AI analyses English transcripts only."
+                }
+                if options.length > 0 {
+                    sourceField = sourceField.set("defaultValue", jsonValue(options[0].text("id")))
+                }
+                return ClientReply.Ok(Json { fields: [sourceField, metadataField] })
+            }
+            return ClientReply.Err("Rev AI plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if isInsightType(typeId) {
+                api := insightApi(typeId)
+                if !supportsInsight(api) { return ClientReply.Err(insightUnavailableMsg(api), 0) }
+                var body = Json {}
+                metadata := trim(fields.text("metadata"))
+                if metadata != "" {
+                    trimmedMeta := len(metadata) > 512 ? substring(metadata, 0, 512) : metadata
+                    body = body.set("metadata", jsonValue(trimmedMeta))
+                }
+                if typeId == "language-id-job" || typeId == "alignment-job" {
+                    url := trim(fields.text("mediaUrl"))
+                    if !testPattern("^https?://", "i", url) {
+                        return ClientReply.Err("Rev AI plugin: a public http(s) media URL is required", 0)
+                    }
+                    body = body.set("source_config", Json { url })
+                    if typeId == "language-id-job" {
+                        if fields.text("enableMultilingual") == "true" {
+                            body = body.set("enable_multilingual", jsonValue(true))
+                        }
+                    } else {
+                        text := trim(fields.text("transcriptText"))
+                        if text == "" { return ClientReply.Err("Rev AI plugin: the transcript to align is required", 0) }
+                        body = body.set("transcript_text", jsonValue(text))
+                        lang := fields.text("language")
+                        var validLang = false
+                        for l in alignmentLanguages() {
+                            if l.text("id") == lang { validLang = true }
+                        }
+                        body = body.set("language", jsonValue(validLang ? lang : "en"))
+                    }
+                } else {
+                    sourceJobId := trim(fields.text("sourceJobId"))
+                    if sourceJobId == "" { return ClientReply.Err("Rev AI plugin: pick a transcribed job to analyse", 0) }
+                    trRes := fetchTranscript(sourceJobId)
+                    if !trRes.flag("ok") { return ClientReply.Err(trRes.text("error"), trRes.num("status")) }
+                    body = body.set("json", trRes.get("body"))
+                    body = body.set("language", jsonValue("en"))
+                    if metadata == "" {
+                        body = body.set("metadata", jsonValue("Job " + sourceJobId))
+                    }
+                }
+                res := fetchFrom(hostUrl, api.text("prefix") + "/jobs", "POST", body.encode(), "application/json")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(mapInsightJob(accountId, api, res.get("body")))
+            }
+
+            if typeId != "vocabulary" {
+                return ClientReply.Err("Rev AI plugin: cannot create type \"" + typeId + "\"", 0)
+            }
+
+            var phrases: string[] = []
+            for rawPhrase in split(fields.text("phrases"), ",") {
+                p := trim(rawPhrase)
+                if p != "" { phrases.push(p) }
+            }
+            if phrases.length == 0 {
+                return ClientReply.Err("Rev AI plugin: a custom vocabulary needs at least one phrase", 0)
+            }
+            var body = Json { custom_vocabularies: [Json { phrases }] }
+            metadata := fields.text("metadata")
+            if metadata != "" { body = body.set("metadata", jsonValue(metadata)) }
+            res := fetchFrom(baseUrl, "/vocabularies", "POST", body.encode(), "application/json")
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapVocabulary(accountId, res.get("body")))
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extId := extractExternalId(resourceId)
+
+            if typeId == "job" {
+                res := requestVoid(baseUrl, "/jobs/" + encodeUrlComponent(extId), "DELETE")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "vocabulary" {
+                if !supportsVocabularies {
+                    return ClientReply.Err("Rev AI plugin: the EU deployment has no /vocabularies collection", 0)
+                }
+                res := requestVoid(baseUrl, "/vocabularies/" + encodeUrlComponent(extId), "DELETE")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if isInsightType(typeId) {
+                api := insightApi(typeId)
+                if !supportsInsight(api) { return ClientReply.Err(insightUnavailableMsg(api), 0) }
+                res := requestVoid(hostUrl, api.text("prefix") + "/jobs/" + encodeUrlComponent(extId), "DELETE")
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Rev AI plugin: cannot delete type \"" + typeId + "\"", 0)
+        },
+        renderSidebarItem: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            status := resource.get("fields").text("status")
+            var dotStatus = "info"
+            if typeId == "job" { dotStatus = jobStatusDot(status) }
+            else if typeId == "vocabulary" { dotStatus = vocabularyStatusDot(status) }
+            else if isInsightType(typeId) { dotStatus = insightStatusDot(status) }
+            return Json {
+                id: resource.text("id"),
+                label: resource.text("displayName"),
+                status: Json { kind: "status-dot", status: dotStatus }
+            }
+        },
+        renderDetail: (resource: Json) => {
+            typeId := resource.text("resourceTypeId")
+            if typeId == "account" { return ClientReply.Ok(renderAccountDetail(resource)) }
+            if typeId == "job" { return ClientReply.Ok(renderJobDetail(resource)) }
+            if typeId == "vocabulary" { return ClientReply.Ok(renderVocabularyDetail(resource)) }
+            if isInsightType(typeId) { return ClientReply.Ok(renderInsightDetail(resource, insightApi(typeId))) }
+            return ClientReply.Ok(Json {
+                title: resource.text("displayName"),
+                subtitle: typeId,
+                status: Json { kind: "status-dot", status: "info" },
+                sections: [Json {
+                    kind: "section",
+                    title: "Resource",
+                    children: [Json { kind: "text", content: typeId }]
+                }],
+                headerActions: []
+            })
+        },
+        capabilities
+    }
+}

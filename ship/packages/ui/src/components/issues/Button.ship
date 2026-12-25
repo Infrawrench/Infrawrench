@@ -1,0 +1,28 @@
+import { openExternalUrl } from "std/app"
+import { filingOptions } from "./links"
+
+export func IssueButton(state: Json, finding: Json, open: (finding: Json) => void) {
+    options := filingOptions(state,finding)
+    badges := options.rows("badges")
+    return (
+        <div class="inline-flex flex-wrap gap-2 items-center">
+            {badges.map((item) => (
+                <div class="inline-flex gap-1 items-center">
+                    <button class="text-xs font-medium text-info hover:text-info-strong whitespace-nowrap"
+                        title={item.text("title")} disabled={item.text("url") == ""}
+                        onClick={() => { if item.text("url") != "" { openExternalUrl(item.text("url")) } }}>{item.text("label")}</button>
+                    {item.text("status") != "" ? (
+                        <div title={item.text("hint")} class="inline-flex items-center gap-1 text-[11px] text-on-surface-muted whitespace-nowrap">
+                            <div ariaHidden class={"size-1.5 rounded-full " + item.text("tone")} />
+                            <span>{item.text("status")}</span>
+                        </div>
+                    ) : null}
+                </div>
+            ))}
+            {options.text("label") != "" ? (
+                <button class="text-xs text-on-surface-muted hover:text-on-surface-secondary whitespace-nowrap"
+                    onClick={() => { open(finding) }}>{options.text("label")}</button>
+            ) : null}
+        </div>
+    )
+}

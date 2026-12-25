@@ -1,0 +1,342 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, len, substring, toUpper } from "std/str"
+import { testPattern } from "std/regex"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, sorted, compareText } from "std/collections"
+import { pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    cloudGet,
+    billingGet,
+    readCursorList,
+    isPermissionStatus,
+    vendorName
+} from "./api"
+
+func dayMs() number {
+    return 86400000
+}
+
+func instanceCostsPath() string {
+    return "/api/v2/billing/organizations/{organization_id}/costs/instances"
+}
+
+func humanize(value: string) string {
+    var words: string[] = []
+    var cur = ""
+    var i = 0
+    n := len(value)
+    for i < n {
+        ch := substring(value, i, i + 1)
+        if ch == "_" || ch == "." || ch == "-" || ch == " " {
+            if cur != "" {
+                words.push(cur)
+                cur = ""
+            }
+        } else {
+            cur = cur + ch
+        }
+        i = i + 1
+    }
+    if cur != "" { words.push(cur) }
+    var titled: string[] = []
+    for w in words {
+        if len(w) > 0 {
+            titled.push(toUpper(substring(w, 0, 1)) + substring(w, 1, len(w)))
+        }
+    }
+    return join(titled, " ")
+}
+
+export func lineItemCategory(itemType: string) string {
+    if itemType == "" { return "Other" }
+    if itemType == "capacity" { return "Capacity" }
+    if itemType == "data_in" { return "Data Transfer In" }
+    if itemType == "data_out" { return "Data Transfer Out" }
+    if itemType == "data_internode" { return "Data Transfer (Inter-Node)" }
+    if itemType == "storage_api" { return "Snapshot Storage Requests" }
+    if itemType == "storage_bytes" { return "Snapshot Storage" }
+    return humanize(itemType)
+}
+
+export func instanceTypeLabel(instType: string) string {
+    if instType == "deployment" { return "Hosted deployment" }
+    if instType == "elasticsearch" { return "Elasticsearch project" }
+    if instType == "observability" { return "Observability project" }
+    if instType == "security" { return "Security project" }
+    if instType == "vectordb" { return "Vector database project" }
+    if instType != "" { return humanize(instType) }
+    return "Other"
+}
+
+export func regionFromSku(sku: string) string {
+    if sku == "" { return "" }
+    for part in split(sku, "_") {
+        if testPattern("^(?:aws|gcp|azure)-[a-z0-9-]+$", "", part) {
+            return part
+        }
+    }
+    return ""
+}
+
+func isoDay(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+}
+
+export func completeDays(dateRange: Json, nowMs: number) Json[] {
+    var out: Json[] = []
+    startMs := isoMillis(dateRange.text("fromDate") + "T00:00:00Z")
+    endMs := isoMillis(dateRange.text("toDate") + "T00:00:00Z")
+    if !finite(startMs) || !finite(endMs) { return out }
+    var d = startMs
+    for d <= endMs {
+        if d + dayMs() > nowMs { break }
+        out.push(Json { "from": d, to: d + dayMs() })
+        d = d + dayMs()
+    }
+    return out
+}
+
+export func listOrganizations(ctx: Json, http: HttpHostServices) Json {
+    path := "/organizations"
+    return readCursorList(path, "organizations", (send: Json) => {
+        q := send.get("query").kind() == "object" ? send.get("query") : Json {}
+        h := send.get("headers").kind() == "object" ? send.get("headers") : Json {}
+        return cloudGet(ctx, http, path, q, h)
+    })
+}
+
+func jsonNumOrNaN(val: Json) number {
+    if val.kind() == "number" { return val.asNum() }
+    if val.kind() == "string" && trim(val.asText()) != "" {
+        return parseNumber(val.asText())
+    }
+    return 0.0 / 0.0
+}
+
+export func aggregateRows(rows: Json[]) Json[] {
+    byKey := dict<Json>()
+    var order: string[] = []
+    for row in rows {
+        tagsObj := row.get("tags")
+        var tagParts: string[] = []
+        if tagsObj.kind() == "object" {
+            sortedKeys := sorted(tagsObj.keys(), (a: string, b: string) => compareText(a, b))
+            for k in sortedKeys {
+                tagParts.push(k + "=" + tagsObj.text(k))
+            }
+        }
+        key := row.text("date") + "|" +
+            row.text("service") + "|" +
+            row.text("region") + "|" +
+            row.text("resourceId") + "|" +
+            join(tagParts, ",")
+        if !byKey.has(key) {
+            byKey.put(key, row)
+            order.push(key)
+            continue
+        }
+        existing := byKey.getOr(key, Json {})
+        var updated = existing.set("amount", jsonValue(existing.num("amount") + row.num("amount")))
+        existingUnit := existing.text("usageUnit")
+        rowUnit := row.text("usageUnit")
+        if existingUnit != "" &&
+            existingUnit == rowUnit &&
+            existing.get("usageAmount").kind() == "number" &&
+            row.get("usageAmount").kind() == "number" {
+            updated = updated.set(
+                "usageAmount",
+                jsonValue(existing.num("usageAmount") + row.num("usageAmount"))
+            )
+        } else {
+            updated = updated.dropKey("usageAmount").dropKey("usageUnit")
+        }
+        byKey.put(key, updated)
+    }
+    var out: Json[] = []
+    for k in order {
+        out.push(byKey.getOr(k, Json {}))
+    }
+    return out
+}
+
+export func rowsForDay(date: string, orgId: string, body: Json) Json {
+    var rows: Json[] = []
+    instCheck := requireListPage(body, vendorName(), instanceCostsPath(), "instances")
+    if !instCheck.flag("ok") {
+        return Json { ok: false, error: instCheck.text("error"), rows: [] }
+    }
+    for inst in instCheck.rows("items") {
+        instanceId := inst.text("id")
+        itemsCheck := requireListPage(inst, vendorName(), instanceCostsPath(), "product_line_items")
+        if !itemsCheck.flag("ok") {
+            return Json { ok: false, error: itemsCheck.text("error"), rows: [] }
+        }
+        for item in itemsCheck.rows("items") {
+            amtVal := item.get("total_ecu")
+            amount := amtVal.present() ? jsonNumOrNaN(amtVal) : 0
+            if !finite(amount) || amount == 0 { continue }
+            region := regionFromSku(item.text("sku"))
+            qtyVal := item.get("quantity").get("value")
+            quantity := qtyVal.present() ? jsonNumOrNaN(qtyVal) : (0.0 / 0.0)
+            var tags = Json {
+                organization: orgId,
+                instance_type: instanceTypeLabel(inst.text("type"))
+            }
+            if inst.text("name") != "" {
+                tags = tags.set("instance", jsonValue(inst.text("name")))
+            }
+            if item.text("kind") != "" {
+                tags = tags.set("component", jsonValue(item.text("kind")))
+            }
+            var row = Json {
+                date,
+                service: lineItemCategory(item.text("type")),
+                tags,
+                currency: "USD",
+                amount
+            }
+            if region != "" { row = row.set("region", jsonValue(region)) }
+            if instanceId != "" { row = row.set("resourceId", jsonValue(instanceId)) }
+            unit := item.text("unit")
+            if finite(quantity) && unit != "" {
+                row = row.set("usageAmount", jsonValue(quantity))
+                row = row.set("usageUnit", jsonValue(unit))
+            }
+            rows.push(row)
+        }
+    }
+    return Json { ok: true, rows: aggregateRows(rows) }
+}
+
+export func fetchElasticCostData(ctx: Json, http: HttpHostServices, dateRange: Json, nowMs: number) Json {
+    orgsRes := listOrganizations(ctx, http)
+    if !orgsRes.flag("ok") {
+        st := orgsRes.num("status")
+        if st == 401 {
+            return Json { ok: false, status: st, error: orgsRes.text("error"), rows: [] }
+        }
+        if isPermissionStatus(st) {
+            return Json {
+                ok: false,
+                status: st,
+                isSetupError: true,
+                error: "This Elastic Cloud API key cannot read its organization. Create a key with the Billing admin role (or Organization owner) to collect costs.",
+                rows: []
+            }
+        }
+        return Json { ok: false, status: st, error: orgsRes.text("error"), rows: [] }
+    }
+    effectiveNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    days := completeDays(dateRange, effectiveNow)
+    var rows: Json[] = []
+    for org in orgsRes.rows("items") {
+        orgId := org.text("id")
+        orgLabel := org.text("name") != "" ? org.text("name") : orgId
+        for day in days {
+            fromMs := day.num("from")
+            toMs := day.num("to")
+            res := billingGet(
+                ctx,
+                http,
+                "/api/v2/billing/organizations/" + pathEncode(orgId) + "/costs/instances",
+                Json {
+                    "from": isoFromMillis(fromMs),
+                    to: isoFromMillis(toMs),
+                    include_names: true
+                }
+            )
+            if !res.flag("ok") {
+                if res.num("status") == 403 {
+                    return Json {
+                        ok: false,
+                        status: 403,
+                        isSetupError: true,
+                        error: "This Elastic Cloud API key cannot read billing for organization " + orgLabel + ". Give the key the Billing admin role (or Organization owner) under Organization, API keys.",
+                        rows: []
+                    }
+                }
+                return Json { ok: false, status: res.num("status"), error: res.text("error"), rows: [] }
+            }
+            body := res.get("body").kind() == "object" ? res.get("body") : Json {}
+            dayRes := rowsForDay(isoDay(fromMs), orgId, body)
+            if !dayRes.flag("ok") {
+                return Json { ok: false, status: 0, error: dayRes.text("error"), rows: [] }
+            }
+            for r in dayRes.rows("rows") {
+                rows.push(r)
+            }
+        }
+    }
+    return Json { ok: true, rows }
+}
+
+export func fetchCostsOverview(ctx: Json, http: HttpHostServices, orgId: string) Json {
+    return cloudGet(ctx, http, "/billing/costs/" + pathEncode(orgId), Json {}, Json {})
+}
+
+export func fetchElasticCreditBalance(ctx: Json, http: HttpHostServices, nowMs: number) Json {
+    orgsRes := listOrganizations(ctx, http)
+    if !orgsRes.flag("ok") {
+        return Json { ok: false, status: orgsRes.num("status"), error: orgsRes.text("error"), items: [] }
+    }
+    effectiveNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    orgs := orgsRes.rows("items")
+    var out: Json[] = []
+    for org in orgs {
+        orgId := org.text("id")
+        ovRes := fetchCostsOverview(ctx, http, orgId)
+        if !ovRes.flag("ok") {
+            if ovRes.num("status") == 403 {
+                return Json {
+                    ok: false,
+                    status: 403,
+                    isCreditAccessError: true,
+                    error: "This Elastic Cloud API key cannot read the organization's billing. Give it the Billing admin role to see the prepaid balance.",
+                    items: []
+                }
+            }
+            return Json { ok: false, status: ovRes.num("status"), error: ovRes.text("error"), items: [] }
+        }
+        overview := ovRes.get("body")
+        orgLabel := org.text("name") != "" ? org.text("name") : orgId
+        prefix := orgs.length > 1 ? orgLabel + ": " : ""
+        lineItems := overview.get("balance").rows("line_items")
+        var idx = 0
+        for item in lineItems {
+            endStr := item.text("end")
+            startStr := item.text("start")
+            endMs := endStr != "" ? isoMillis(endStr) : (0.0 / 0.0)
+            startMs := startStr != "" ? isoMillis(startStr) : (0.0 / 0.0)
+            if finite(endMs) && endMs < effectiveNow {
+                idx = idx + 1
+                continue
+            }
+            if finite(startMs) && startMs > effectiveNow {
+                idx = idx + 1
+                continue
+            }
+            itemId := item.get("id").present() ? item.text("id") : ("" + idx)
+            untilSuffix := endStr != "" ? " (until " + substring(endStr, 0, len(endStr) >= 10 ? 10 : len(endStr)) + ")" : ""
+            remVal := item.get("ecu_balance")
+            remaining := remVal.present() ? jsonNumOrNaN(remVal) : 0
+            var entry = Json {
+                key: orgId + ":" + itemId,
+                label: prefix + "Prepaid ECUs" + untilSuffix,
+                remaining: finite(remaining) ? remaining : 0,
+                currency: "USD"
+            }
+            if item.get("ecu_quantity").kind() == "number" {
+                entry = entry.set("granted", item.get("ecu_quantity"))
+            }
+            if endStr != "" {
+                entry = entry.set("expiresAt", jsonValue(endStr))
+            }
+            out.push(entry)
+            idx = idx + 1
+        }
+    }
+    return Json { ok: true, items: out }
+}

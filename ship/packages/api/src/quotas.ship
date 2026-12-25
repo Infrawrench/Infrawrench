@@ -1,0 +1,162 @@
+import { dict, sorted, includes, compareText } from "std/collections"
+import { startsWith, toLower } from "std/str"
+import { jsonValue } from "std/json"
+import { isoMillis } from "std/time"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, timeOrNull } from "./auth"
+import { accountPlugin } from "./provider_call"
+import { rowsOrLog } from "./found"
+
+// How close each account is to its providers' limits.
+
+const TREND_DAYS = 14
+const DAY_MS = 86400000
+const HORIZON_DAYS = 30
+const FEWEST_POINTS = 3
+
+struct Point {
+    at: number
+    share: number
+}
+
+// How much fuller each day, as the best line through the readings.
+func slopeOf(points: Point[]) Json {
+    if points.length < FEWEST_POINTS { return jsonValue(null) }
+    var at = 0
+    var share = 0
+    for p in points {
+        at = at + p.at / DAY_MS / points.length
+        share = share + p.share / points.length
+    }
+    var over = 0
+    var under = 0
+    for p in points {
+        off := p.at / DAY_MS - at
+        over = over + off * (p.share - share)
+        under = under + off * off
+    }
+    return under == 0 ? jsonValue(null) : jsonValue(over / under)
+}
+
+func trendOf(points: Point[], share: number) Json {
+    perDay := slopeOf(points)
+    trend := Json { perDay, daysToExhaustion: null, points: points.length }
+    if !perDay.present() || perDay.asNum() <= 0 || share >= 1 { return trend }
+    days := (1 - share) / perDay.asNum()
+    return days > HORIZON_DAYS ? trend : trend.set("daysToExhaustion", jsonValue(days))
+}
+
+func rankOf(row: Json) number {
+    severity := row.text("severity")
+    return severity == "exhausted" ? 0 : (severity == "critical" ? 1 : (severity == "trending" ? 2 : 3))
+}
+
+func daysLeft(row: Json) number {
+    days := row.get("trend").get("daysToExhaustion")
+    return days.present() ? days.asNum() : 1000000
+}
+
+func worstFirst(a: Json, b: Json) number {
+    if rankOf(a) != rankOf(b) { return rankOf(a) - rankOf(b) }
+    if a.num("utilization") != b.num("utilization") { return b.num("utilization") > a.num("utilization") ? 1 : -1 }
+    if daysLeft(a) != daysLeft(b) { return daysLeft(a) > daysLeft(b) ? 1 : -1 }
+    return compareText(a.text("accountId") + ":" + a.text("key"), b.text("accountId") + ":" + b.text("key"))
+}
+
+func link(url: string) Json { return startsWith(url, "https://") ? jsonValue(url) : jsonValue(null) }
+
+export func quotaFeed(services: ApiServices, orgId: string, threshold: number) Json {
+    db := services.db
+    org := [jsonValue(orgId)]
+    declared := dict<Json>()
+    known := dict<Json>()
+    var watched: Json[] = []
+    var unsupported: string[] = []
+    for a in rowsOrLog(db, "quota accounts", "SELECT id, plugin_id, display_name FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", org) {
+        pluginId := a.text("plugin_id")
+        quotas := match accountPlugin(services, pluginId) {
+            plugin: Plugin => plugin.manifest.get("quotas"),
+            _ => jsonValue(null),
+        }
+        if quotas.kind() == "object" {
+            declared.put(pluginId, quotas)
+            known.put(a.text("id"), a)
+            watched.push(a)
+        } else if !includes(unsupported, pluginId) { unsupported.push(pluginId) }
+    }
+    unsupported = sorted(unsupported, compareText)
+    if watched.length == 0 { return Json { rows: [], accounts: [], threshold, unsupportedPluginIds: unsupported } }
+
+    since := isoAt(currentUnixSec(services) - TREND_DAYS * 86400)
+    history := dict<Point[]>()
+    for s in rowsOrLog(db, "quota history", "SELECT account_id, quota_key, utilization, observed_at FROM account_quota_snapshots WHERE organization_id = $1 AND observed_at >= $2 ORDER BY observed_at", [jsonValue(orgId), jsonValue(since)]) {
+        key := s.text("account_id") + ":" + s.text("quota_key")
+        var points = history.getOr(key, [])
+        points.push(Point { at: isoMillis(timeOrNull(s, "observed_at").asText()), share: s.num("utilization") })
+        history.put(key, points)
+    }
+
+    counts := dict<number>()
+    var rows: Json[] = []
+    for q in rowsOrLog(db, "quotas", "SELECT * FROM account_quota_usage WHERE organization_id = $1", org) {
+        accountId := q.text("account_id")
+        if !known.has(accountId) { continue }
+        account := known.getOr(accountId, Json {})
+        counts.put(accountId, counts.getOr(accountId, 0) + 1)
+        share := q.num("utilization")
+        trend := trendOf(history.getOr(accountId + ":" + q.text("quota_key"), []), share)
+        soon := trend.get("daysToExhaustion").present()
+        docs := link(q.text("docs_url"))
+        adjustable := q.get("adjustable")
+        rows.push(Json {
+            key: q.get("quota_key"), accountId, accountName: account.get("display_name"), pluginId: account.get("plugin_id"),
+            service: q.get("service"), name: q.get("name"), region: q.get("region"),
+            limit: q.get("quota_limit"), used: q.get("used"), utilization: share, unit: q.get("unit"),
+            // SQLite keeps a yes or no as a number.
+            adjustable: adjustable.present() ? jsonValue(q.flag("adjustable") || q.num("adjustable") == 1) : jsonValue(null),
+            docsUrl: docs.present() ? docs : link(declared.getOr(account.text("plugin_id"), Json {}).text("increaseUrl")),
+            observedAt: timeOrNull(q, "observed_at"),
+            severity: share >= 1 ? "exhausted" : (share >= threshold ? "critical" : (soon ? "trending" : "ok")),
+            trend
+        })
+    }
+
+    polls := dict<Json>()
+    for p in rowsOrLog(db, "quota polls", "SELECT * FROM account_quota_polls WHERE organization_id = $1", org) { polls.put(p.text("account_id"), p) }
+    var accounts: Json[] = []
+    for a in watched {
+        poll := polls.getOr(a.text("id"), Json { last_error: null, last_error_help_label: null, last_error_help_url: null })
+        accounts.push(Json {
+            accountId: a.get("id"), accountName: a.get("display_name"), pluginId: a.get("plugin_id"), quotaCount: counts.getOr(a.text("id"), 0),
+            lastPolledAt: timeOrNull(poll, "last_polled_at"), lastError: poll.get("last_error"),
+            lastErrorHelpLabel: poll.get("last_error_help_label"), lastErrorHelpUrl: poll.get("last_error_help_url"),
+            partial: declared.getOr(a.text("plugin_id"), Json {}).flag("partial")
+        })
+    }
+    return Json {
+        rows: sorted(rows, worstFirst),
+        accounts: sorted(accounts, (a: Json, b: Json) => compareText(toLower(a.text("accountName")), toLower(b.text("accountName")))),
+        threshold, unsupportedPluginIds: unsupported
+    }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_filling_quota_has_a_day_it_runs_out() {
+        filling := [Point { at: 0, share: 0.4 }, Point { at: DAY_MS, share: 0.45 }, Point { at: 2 * DAY_MS, share: 0.5 }]
+        days := trendOf(filling, 0.5).num("daysToExhaustion")
+        assert(days > 9.99 && days < 10.01)
+        assert(!trendOf(filling, 1).get("daysToExhaustion").present())
+        assert(!trendOf([filling[0], filling[1]], 0.5).get("perDay").present())
+        same := [filling[0], filling[0], filling[0]]
+        assert(!trendOf(same, 0.5).get("perDay").present())
+        a := Json { severity: "critical", utilization: 0.9, accountId: "b", key: "k", trend: Json { daysToExhaustion: null } }
+        b := Json { severity: "critical", utilization: 0.9, accountId: "c", key: "k", trend: Json { daysToExhaustion: 3 } }
+        c := Json { severity: "exhausted", utilization: 1, accountId: "a", key: "k", trend: Json { daysToExhaustion: null } }
+        order := sorted([a, b, c], worstFirst)
+        assertEq(order[0].text("accountId") + order[1].text("accountId") + order[2].text("accountId"), "acb")
+    }
+}

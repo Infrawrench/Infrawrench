@@ -1,0 +1,171 @@
+import { Dict, dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { contains, join, toLower, toUpper, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { isoMillis } from "std/time"
+import { stringsOf } from "./auth"
+import { resourceCarbon, resourceCost } from "./carbon"
+import { findRow } from "./found"
+import { pricingAnswer, pricingSchema } from "./pricing_warehouse"
+import { Caller, ToolAnswer, ToolHandler, ask, gave, wrong } from "./tool_call"
+import { fine, onlyRows, picked, refused } from "./tool_help"
+
+// The assistant's tools for vulnerabilities, cryptography, what changed, and
+// what a machine costs or would cost.
+
+func upTo(rows: Json[], count: number) Json[] {
+    var out: Json[] = []
+    for row in rows { if out.length < count { out.push(row) } }
+    return out
+}
+
+func vulnerabilityFits(row: Json, input: Json) bool {
+    severities := stringsOf(input.get("severity"))
+    if severities.length > 0 && !includes(severities, row.text("severity")) { return false }
+    if input.get("running").present() && (row.rows("running").length > 0) != input.flag("running") { return false }
+    if input.flag("fixAvailable") && !row.flag("fixAvailable") { return false }
+    if input.flag("kev") && !row.get("kev").present() { return false }
+    if input.flag("kev") && row.get("kev").kind() == "boolean" && !row.flag("kev") { return false }
+    for key in ["pluginId", "accountId"] { if input.text(key) != "" && row.text(key) != input.text(key) { return false } }
+    service := input.text("serviceId")
+    if service != "" && onlyRows(row.rows("services"), (held: Json) => held.text("id") == service).length == 0 { return false }
+    resource := input.text("resourceId")
+    if resource != "" && onlyRows(row.rows("running"), (held: Json) => held.text("resourceId") == resource).length == 0 { return false }
+    wanted := toLower(trim(input.text("search")))
+    if wanted == "" { return true }
+    hay := row.text("advisoryId") + "\n" + join(stringsOf(row.get("aliases")), "\n") + "\n" + row.text("packageName") + "\n" + row.get("artifact").text("name") + "\n" + row.text("title")
+    return contains(toLower(hay), wanted)
+}
+
+func vulnerabilities(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/vulnerabilities", Json {})
+    if !fine(sent) { return refused(sent) }
+    limit := input.num("limit") > 0 ? input.num("limit") : 50
+    fits := (row: Json) => vulnerabilityFits(row, input)
+    matched := onlyRows(sent.body.rows("findings"), fits)
+    var out = Json { findings: upTo(matched, limit), matchedCount: matched.length, truncated: matched.length > limit }
+        .merge(picked(sent.body, ["totalCount", "counts", "runningCounts", "dismissedCount"]))
+    if input.flag("includeDismissed") { out = out.set("dismissed", jsonValue(upTo(onlyRows(sent.body.rows("dismissed"), fits), limit))) }
+    return gave(out.merge(picked(sent.body, ["sources", "kevUpdatedAt", "generatedAt"])))
+}
+
+func dismissVulnerability(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "POST", "/vulnerabilities/dismissals", picked(input, ["advisoryId", "artifactKey", "reason"]))
+    return fine(sent) ? gave(Json { dismissed: picked(sent.body, ["advisoryId", "artifactKey", "dismissedAt", "dismissedBy", "reason"]) }) : refused(sent)
+}
+
+func restoreVulnerability(call: Caller, tool: Json, input: Json) ToolAnswer {
+    advisoryId := toUpper(trim(input.text("advisoryId")))
+    if advisoryId == "" { return wrong("That vulnerability is not dismissed.") }
+    sent := ask(call, tool, "DELETE", "/vulnerabilities/dismissals?advisoryId=" + encodeUrlComponent(advisoryId) + "&artifactKey=" + encodeUrlComponent(input.text("artifactKey")), Json {})
+    if sent.status == 404 { return wrong("That vulnerability is not dismissed.") }
+    return fine(sent) ? gave(Json { restored: Json { advisoryId, artifactKey: input.get("artifactKey") } }) : refused(sent)
+}
+
+func cryptoAssets(call: Caller, tool: Json, input: Json) ToolAnswer {
+    all := ask(call, tool, "GET", "/crypto/assets?limit=1", Json {})
+    if !fine(all) { return refused(all) }
+    away := ask(call, tool, "GET", "/crypto/assets?dismissed=true&limit=1", Json {})
+    var query = "?limit=" + (input.num("limit") > 0 ? input.num("limit") : 50)
+    for key in ["source", "status", "accountId"] { if input.text(key) != "" { query = query + "&" + key + "=" + encodeUrlComponent(input.text(key)) } }
+    if input.num("priority") > 0 { query = query + "&priority=" + input.num("priority") }
+    if input.flag("dismissed") { query = query + "&dismissed=true" }
+    sent := ask(call, tool, "GET", "/crypto/assets" + query, Json {})
+    if !fine(sent) { return refused(sent) }
+    assets := sent.body.rows("assets")
+    return gave(Json {
+        assets,
+        matchedCount: sent.body.get("totalCount"),
+        truncated: sent.body.num("totalCount") > assets.length,
+        matchedCounts: sent.body.get("counts"),
+        totalCount: all.body.get("totalCount"),
+        counts: all.body.get("counts"),
+        dismissedCount: away.body.num("totalCount"),
+        generatedAt: sent.body.get("generatedAt")
+    })
+}
+
+func cryptoEndpoints(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/crypto/endpoints", Json {})
+    if !fine(sent) { return refused(sent) }
+    all := sent.body.rows("endpoints")
+    endpoints := onlyRows(all, (row: Json) => (input.text("status") == "" || row.text("status") == input.text("status")) && (input.text("protocol") == "" || row.text("protocol") == input.text("protocol")))
+    return gave(Json { endpoints, matchedCount: endpoints.length, totalCount: all.length }.merge(picked(sent.body, ["probingEnabled", "discoveredOmitted", "limits"])))
+}
+
+func dismissCrypto(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "POST", "/crypto/dismissals", picked(input, ["assetKey", "reason"]))
+    return fine(sent) ? gave(Json { dismissed: sent.body }) : refused(sent)
+}
+
+func restoreCrypto(call: Caller, tool: Json, input: Json) ToolAnswer {
+    assetKey := trim(input.text("assetKey"))
+    sent := ask(call, tool, "DELETE", "/crypto/dismissals?assetKey=" + encodeUrlComponent(assetKey), Json {})
+    if sent.status == 404 { return wrong("That asset is not dismissed.") }
+    return fine(sent) ? gave(Json { restored: Json { assetKey } }) : refused(sent)
+}
+
+func whatChanged(call: Caller, tool: Json, input: Json) ToolAnswer {
+    var query = ""
+    if input.get("at").present() {
+        given := trim(input.text("at"))
+        // Without an offset the time is UTC, not this server's own zone.
+        at := testPattern("^\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?$", "", given) ? given + "Z" : given
+        if !(isoMillis(at) > 0) { return wrong("Invalid 'at' timestamp: " + input.text("at")) }
+        query = "?at=" + encodeUrlComponent(at)
+    }
+    if input.num("window_minutes") > 0 { query = query + (query == "" ? "?" : "&") + "window=" + input.num("window_minutes") }
+    sent := ask(call, tool, "GET", "/moment" + query, Json {})
+    return fine(sent) ? gave(sent.body) : refused(sent)
+}
+
+func footprint(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    resourceId := input.text("resourceId")
+    row := findRow(call.ctx.db, "SELECT account_id, resource_type_id FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(resourceId), jsonValue(call.who.orgId)]).row
+    if !row.present() { return wrong("Resource " + resourceId + " not found") }
+    fields := input.get("fields").kind() == "object" ? input.get("fields") : Json {}
+    services := call.ctx.services
+    cost := resourceCost(services, call.who.orgId, row.text("account_id"), row.text("resource_type_id"), resourceId, fields)
+    carbon := resourceCarbon(services, call.who.orgId, row.text("account_id"), row.text("resource_type_id"), resourceId, fields)
+    return gave(Json { resourceId, cost: cost.present() ? cost : jsonValue(null), carbon: carbon.present() ? carbon : jsonValue(null) })
+}
+
+func pricingTables(call: Caller, _tool: Json, _input: Json) ToolAnswer { return gave(pricingSchema(call.ctx.services)) }
+
+func pricingQuery(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    out := pricingAnswer(call.ctx.services, input)
+    return out.text("error") != "" ? wrong(out.text("error")) : gave(out)
+}
+
+export func securityTools() Dict<ToolHandler> {
+    out := dict<ToolHandler>()
+    out.put("list_vulnerabilities", vulnerabilities)
+    out.put("dismiss_vulnerability", dismissVulnerability)
+    out.put("restore_vulnerability", restoreVulnerability)
+    out.put("list_crypto_assets", cryptoAssets)
+    out.put("list_crypto_endpoints", cryptoEndpoints)
+    out.put("dismiss_crypto_asset", dismissCrypto)
+    out.put("restore_crypto_asset", restoreCrypto)
+    out.put("what_changed", whatChanged)
+    out.put("estimate_resource_footprint", footprint)
+    out.put("get_instance_pricing_schema", pricingTables)
+    out.put("query_instance_pricing", pricingQuery)
+    return out
+}
+
+[cfg(test)]
+mod tests {
+    import { assert } from "std/testing"
+
+    [test]
+    func a_finding_is_matched_on_every_filter() {
+        row := Json { advisoryId: "CVE-1", severity: "high", aliases: ["GHSA-x"], artifact: Json { name: "web" }, running: [Json { resourceId: "r1" }], kev: true, fixAvailable: true, pluginId: "aws" }
+        assert(vulnerabilityFits(row, Json {}))
+        assert(vulnerabilityFits(row, Json { severity: ["high"], running: true, kev: true, fixAvailable: true, search: "ghsa", resourceId: "r1" }))
+        assert(!vulnerabilityFits(row, Json { running: false }), "it is running")
+        assert(!vulnerabilityFits(row, Json { severity: ["low"] }))
+        assert(!vulnerabilityFits(row, Json { resourceId: "r2" }))
+        assert(!vulnerabilityFits(row.set("kev", jsonValue(null)), Json { kev: true }))
+    }
+}

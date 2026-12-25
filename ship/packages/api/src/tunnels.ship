@@ -1,0 +1,306 @@
+import { dict } from "std/collections"
+import { buildAad, uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { TcpListener } from "std/net"
+import { testPattern } from "std/regex"
+import { SshClient, dialSsh, fingerprint, sshForward } from "std/ssh"
+import { endsWith, indexOf, lastIndexOf, len, split, startsWith, stripSuffix, substring, toLower, trim } from "std/str"
+import { awaitOneshotTimeout, oneshot } from "std/sync"
+import { parseNumber } from "std/math"
+import { dialAddress, lendPort, returnPort } from "@infrawrench/ship-providers/drivers/dial"
+import { findRow, openSecret } from "./found"
+import { storedKey, untrustedKey, untrustedText } from "./remote"
+import { ApiServices } from "./types"
+
+// Accounts whose service is only reachable from inside a network. This server
+// connects to an SSH host there and reaches the service through it. A tunnel
+// is opened when it is first needed and kept until its connection ends.
+//
+// Inside this server the far end has a name of its own that nobody can guess,
+// so an account can only use its own tunnel.
+
+const CONNECT_MS = 20000
+
+export struct TunnelTo {
+    sshHost: string
+    sshPort: number
+    sshUser: string
+    privateKey: string
+    remoteHost: string
+    remotePort: number
+}
+
+export struct Tunnel {
+    id: string
+    orgId: string
+    accountId: string
+    to: TunnelTo
+    name: string
+    port: number
+    client: SshClient
+    listener: TcpListener
+}
+
+export struct Opened {
+    tunnel: Tunnel | null
+    problem: string
+    // The host's key, when somebody has to accept it first.
+    trust: Json
+}
+
+const tunnels = dict<Tunnel | null>()
+
+func notOpened(problem: string, trust: Json) Opened { return Opened { tunnel: null, problem, trust } }
+
+func found(keep: (tunnel: Tunnel) => bool) Tunnel[] {
+    var out: Tunnel[] = []
+    for id in tunnels.keys() {
+        match tunnels.getOr(id, null) {
+            tunnel: Tunnel => { if keep(tunnel) { out.push(tunnel) } },
+            _ => {},
+        }
+    }
+    return out
+}
+
+export func tunnelsOf(orgId: string) Tunnel[] { return found((t: Tunnel) => t.orgId == orgId) }
+
+func ended(id: string) void {
+    match tunnels.getOr(id, null) {
+        tunnel: Tunnel => {
+            tunnels.remove(id)
+            returnPort(tunnel.name)
+            tunnel.listener.close()
+            tunnel.client.destroy()
+        },
+        _ => {},
+    }
+}
+
+export func closeTunnel(orgId: string, id: string) void {
+    for tunnel in tunnelsOf(orgId) { if tunnel.id == id { ended(id) } }
+}
+
+export func closeAccountTunnels(accountId: string) void {
+    for tunnel in found((t: Tunnel) => t.accountId == accountId) { ended(tunnel.id) }
+}
+
+// The account's tunnel, opened now if it is not there.
+export func openTunnel(services: ApiServices, orgId: string, accountId: string, to: TunnelTo) Opened {
+    for tunnel in found((t: Tunnel) => t.accountId == accountId && t.orgId == orgId) { return Opened { tunnel, problem: "", trust: jsonValue(null) } }
+    dial := dialAddress("SSH host", to.sshHost)
+    if dial.problem != "" { return notOpened(dial.problem, jsonValue(null)) }
+    known := storedKey(services, orgId, to.sshHost, to.sshPort)
+    if known.problem != "" { return notOpened(known.problem, jsonValue(null)) }
+    var trust = jsonValue(null)
+    id := uuid()
+    done := oneshot()
+    client := dialSsh(Json { host: dial.address, port: to.sshPort, username: to.sshUser, privateKey: to.privateKey, readyTimeoutMs: CONNECT_MS, keepaliveIntervalMs: 15000 }, (hostKey: string) => {
+        shown := fingerprint(hostKey)
+        if shown != "" && shown == known.fingerprint { return true }
+        trust = untrustedKey(to.sshHost, to.sshPort, known.fingerprint, shown)
+        return false
+    }, (_client: SshClient) => { done.resolve(Json { problem: "" }) }, (reason: string) => {
+        done.resolve(Json { problem: reason != "" ? reason : "The SSH connection closed." })
+        ended(id)
+    })
+    if !client.present() { return notOpened("The SSH key could not be used.", jsonValue(null)) }
+    answer := awaitOneshotTimeout(done, CONNECT_MS + 2000)
+    if trust.present() {
+        client.destroy()
+        return notOpened(untrustedText(trust), trust)
+    }
+    problem := answer.present() ? answer.text("problem") : "connecting to " + to.sshHost + ":" + to.sshPort + " timed out"
+    if problem != "" {
+        client.destroy()
+        return notOpened(problem, jsonValue(null))
+    }
+    return match sshForward(client, to.remoteHost, to.remotePort) {
+        err(e) => {
+            client.destroy()
+            return notOpened(e.message, jsonValue(null))
+        },
+        ok(listener) => {
+            // Another request may have opened one meanwhile.
+            for tunnel in found((t: Tunnel) => t.accountId == accountId && t.orgId == orgId) {
+                listener.close()
+                client.destroy()
+                return Opened { tunnel, problem: "", trust: jsonValue(null) }
+            }
+            tunnel := Tunnel { id, orgId, accountId, to, name: lendPort(listener.port()), port: listener.port(), client, listener }
+            tunnels.put(id, tunnel)
+            return Opened { tunnel, problem: "", trust: jsonValue(null) }
+        },
+    }
+}
+
+export func savedTunnel(services: ApiServices, orgId: string, accountId: string) Opened {
+    row := findRow(services.db, "SELECT * FROM ssh_tunnel_configs WHERE account_id = $1 AND organization_id = $2", [jsonValue(accountId), jsonValue(orgId)])
+    if row.problem != "" { return notOpened(row.problem, jsonValue(null)) }
+    config := row.row
+    if config.text("id") == "" { return notOpened("", jsonValue(null)) }
+    key := openSecret(config.text("encrypted_private_key"), config.text("private_key_iv"), services.encryptionKey, buildAad("sshTunnelConfig", config.text("id"), "privateKey"))
+    if key.problem != "" { return notOpened("The tunnel's SSH key could not be read.", jsonValue(null)) }
+    return openTunnel(services, orgId, accountId, TunnelTo {
+        sshHost: config.text("ssh_host"), sshPort: config.num("ssh_port"), sshUser: config.text("ssh_user"), privateKey: key.text,
+        remoteHost: config.text("remote_host"), remotePort: config.num("remote_port")
+    })
+}
+
+// ------------------------------------------------ an account's own addresses
+
+struct Written {
+    host: string
+    // 0 when none was given.
+    port: number
+    at: number
+    end: number
+}
+
+func hostName(host: string) string {
+    bare := startsWith(host, "[") && endsWith(host, "]") ? substring(host, 1, len(host) - 1) : host
+    return toLower(stripSuffix(bare, "."))
+}
+
+func hostPortAt(text: string, at: number) Written | null {
+    close := startsWith(text, "[") ? indexOf(text, "]") : -1
+    colon := close >= 0 ? (close + 1 < len(text) ? close + 1 : -1) : lastIndexOf(text, ":")
+    host := colon < 0 ? text : substring(text, 0, colon)
+    port := colon < 0 ? "" : substring(text, colon + 1, len(text))
+    if colon >= 0 && (substring(text, colon, colon + 1) != ":" || !testPattern("^[0-9]{1,5}$", "", port)) { return null }
+    named := close >= 0 ? "^\\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(%[A-Za-z0-9._~%-]+)?\\]$" : "^[A-Za-z0-9_~%-]+(\\.[A-Za-z0-9_~%-]+)*\\.?$"
+    if !testPattern(named, "", host) || (port != "" && parseNumber(port) > 65535) { return null }
+    return Written { host: hostName(host), port: port != "" ? parseNumber(port) : 0, at, end: at + len(text) }
+}
+
+// Every address in one entry, or none when it is not made of addresses only.
+func entryAddresses(entry: string, offset: number) Written[] {
+    var none: Written[] = []
+    text := trim(entry)
+    if text == "" { return none }
+    var at = offset + indexOf(entry, text)
+    var rest = text
+    mark := indexOf(text, "://")
+    isUrl := mark > 0 && testPattern("^[A-Za-z][A-Za-z0-9+.-]*$", "", substring(text, 0, mark))
+    if isUrl {
+        if endsWith(toLower(substring(text, 0, mark)), "+srv") { return none }
+        rest = substring(text, mark + 3, len(text))
+        at = at + mark + 3
+        for stop in ["/", "?", "#"] { if indexOf(rest, stop) >= 0 { rest = substring(rest, 0, indexOf(rest, stop)) } }
+    }
+    login := lastIndexOf(rest, "@") + 1
+    rest = substring(rest, login, len(rest))
+    at = at + login
+    if rest == "" { return none }
+    var out: Written[] = []
+    parts := isUrl ? split(rest, ",") : [rest]
+    for part in parts {
+        match hostPortAt(part, at) {
+            w: Written => out.push(w),
+            _ => { out = none },
+        }
+        if out.length == 0 { return none }
+        at = at + len(part) + 1
+    }
+    return out
+}
+
+func addressesOf(value: string) Written[] {
+    var none: Written[] = []
+    if testPattern("[\\r\\n]", "", value) { return none }
+    whole := entryAddresses(value, 0)
+    if whole.length > 0 { return whole }
+    var out: Written[] = []
+    var at = 0
+    for entry in split(value, ",") {
+        some := entryAddresses(entry, at)
+        if some.length == 0 { return none }
+        for one in some { out.push(one) }
+        at = at + len(entry) + 1
+    }
+    return out
+}
+
+func isLoopback(host: string) bool {
+    return host == "localhost" || endsWith(host, ".localhost") || host == "::1" || host == "0:0:0:0:0:0:0:1" || testPattern("^127\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}$", "", host)
+}
+
+func atFarEnd(w: Written, to: TunnelTo) bool {
+    far := hostName(to.remoteHost)
+    return (w.host == far || (isLoopback(w.host) && isLoopback(far))) && (w.port == 0 || w.port == to.remotePort)
+}
+
+// Puts the tunnel in place of the address it leads to. When no field names
+// that address and `alone` is set, the first address of each field is taken to
+// be it.
+func rewritten(fields: Json[], credentials: Json, to: TunnelTo, place: string, alone: bool) Json {
+    var named = false
+    for field in fields {
+        if field.text("tunnel") != "address" { continue }
+        for w in addressesOf(credentials.text(field.text("key"))) { if atFarEnd(w, to) { named = true } }
+    }
+    var out = credentials
+    for field in fields {
+        if field.text("tunnel") != "address" { continue }
+        value := credentials.text(field.text("key"))
+        var changed = ""
+        var copied = 0
+        var first = true
+        for w in addressesOf(value) {
+            if named ? atFarEnd(w, to) : (alone && first) {
+                changed = changed + substring(value, copied, w.at) + place
+                copied = w.end
+            }
+            first = false
+        }
+        if copied > 0 { out = out.set(field.text("key"), jsonValue(changed + substring(value, copied, len(value)))) }
+    }
+    return out
+}
+
+func declares(manifest: Json) bool {
+    for field in manifest.rows("credentialFields") { if field.text("tunnel") != "" { return true } }
+    return false
+}
+
+// An account's credentials as its provider's client should get them. `peer` is
+// for those of something else reached through the account.
+export func throughTunnel(services: ApiServices, accountId: string, manifest: Json, credentials: Json, peer: bool) Json {
+    if accountId == "" || !declares(manifest) { return credentials }
+    orgId := findRow(services.db, "SELECT organization_id FROM ssh_tunnel_configs WHERE account_id = $1", [jsonValue(accountId)]).row.text("organization_id")
+    if orgId == "" { return credentials }
+    opened := savedTunnel(services, orgId, accountId)
+    if opened.problem != "" { eprintln("[tunnel] " + accountId + ": " + opened.problem) }
+    return match opened.tunnel {
+        tunnel: Tunnel => rewritten(manifest.rows("credentialFields"), credentials, tunnel.to, tunnel.name + ":" + tunnel.port, !peer),
+        _ => credentials,
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func far(host: string, port: number) TunnelTo { return TunnelTo { sshHost: "s", sshPort: 22, sshUser: "u", privateKey: "", remoteHost: host, remotePort: port } }
+
+    func put(value: string, host: string, port: number, alone: bool) string {
+        return rewritten([Json { key: "url", tunnel: "address" }], Json { url: value }, far(host, port), "T:9", alone).text("url")
+    }
+
+    [test]
+    func the_address_a_tunnel_leads_to_is_replaced() {
+        assertEq(put("postgres://us:p@w@DB.internal.:5432/x?sslmode=require", "db.internal", 5432, true), "postgres://us:p@w@T:9/x?sslmode=require")
+        assertEq(put("mongodb://a:1,db:27017,c:3/x", "db", 27017, true), "mongodb://a:1,T:9,c:3/x")
+        assertEq(put("redis://localhost", "127.0.0.1", 6379, true), "redis://T:9")
+        assertEq(put("a:4222, nats://b:4222", "b", 4222, false), "a:4222, nats://T:9")
+        assertEq(put("https://[::1]:9200/p", "localhost", 9200, false), "https://T:9/p")
+    }
+
+    [test]
+    func an_unnamed_address_is_only_replaced_for_the_account_itself() {
+        assertEq(put("postgres://u@other:5432/x", "db", 5432, true), "postgres://u@T:9/x")
+        assertEq(put("postgres://u@other:5432/x", "db", 5432, false), "postgres://u@other:5432/x")
+        for value in ["mongodb+srv://h/x", "not an address", "", "a:99999", "h:1\nx"] { assertEq(put(value, "h", 1, true), value) }
+    }
+}

@@ -1,0 +1,211 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { isPersonalToken, mgmtGet, mgmtGetTarget, orgRefusedApiToken, axiomListOf } from "./api"
+
+func perm(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+func probeDefs() Json[] {
+    return [
+        Json {
+            id: "resources",
+            path: "/datasets",
+            query: Json {},
+            requiredPermissions: [
+                perm("datasets|read", "Datasets: read"),
+                perm("datasets|update", "Datasets: update")
+            ]
+        },
+        Json {
+            id: "monitors",
+            path: "/monitors",
+            query: Json {},
+            requiredPermissions: [
+                perm("monitors|read", "Monitors: read"),
+                perm("monitors|update", "Monitors: update")
+            ]
+        },
+        Json {
+            id: "notifiers",
+            path: "/notifiers",
+            query: Json {},
+            requiredPermissions: [perm("notifiers|read", "Notifiers: read")]
+        },
+        Json {
+            id: "dashboards",
+            path: "/dashboards",
+            query: Json { limit: 1 },
+            requiredPermissions: [perm("dashboards|read", "Dashboards: read")]
+        },
+        Json {
+            id: "api-tokens",
+            path: "/tokens",
+            query: Json {},
+            requiredPermissions: [perm("apiTokens|read", "API tokens: read")]
+        },
+        Json {
+            id: "users",
+            path: "/users",
+            query: Json {},
+            requiredPermissions: [perm("users|read", "Users: read")]
+        }
+    ]
+}
+
+func queryRequiredPermissions() Json[] {
+    return [perm("query|read", "Datasets: query")]
+}
+
+func rejectedMessage() string {
+    return "Axiom rejected the token. Check it, and for a personal access token the organization ID."
+}
+
+export func readAxiomOrg(cfg: Json, httpService: HttpHostServices, useTarget: bool) Json {
+    orgId := cfg.text("orgId")
+    if orgId != "" {
+        path := "/orgs/" + pathEncode(orgId)
+        res := useTarget ? mgmtGetTarget(cfg, httpService, path, Json {}) : mgmtGet(cfg, httpService, path, Json {})
+        if !res.flag("ok") { return res }
+        return Json { ok: true, org: res.get("body") }
+    }
+    res := useTarget ? mgmtGetTarget(cfg, httpService, "/orgs", Json {}) : mgmtGet(cfg, httpService, "/orgs", Json {})
+    if !res.flag("ok") { return res }
+    checked := axiomListOf(res.get("body"), "/orgs")
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, error: checked.text("error") }
+    }
+    rows := checked.rows("items")
+    if rows.length == 0 {
+        return Json { ok: true, org: null }
+    }
+    return Json { ok: true, org: rows[0] }
+}
+
+export func tokenAccepted(cfg: Json, httpService: HttpHostServices) bool {
+    orgRes := readAxiomOrg(cfg, httpService, false)
+    if orgRes.flag("ok") { return true }
+    if !orgRefusedApiToken(cfg.text("token"), orgRes.num("status")) { return false }
+
+    for probe in probeDefs() {
+        res := mgmtGet(cfg, httpService, probe.text("path"), probe.get("query"))
+        if res.flag("ok") { return true }
+        if res.num("status") != 403 { return false }
+    }
+
+    viewsRes := mgmtGet(cfg, httpService, "/views", Json {})
+    if viewsRes.flag("ok") { return true }
+    if viewsRes.num("status") != 403 { return false }
+
+    starredRes := mgmtGet(cfg, httpService, "/apl-starred-queries", Json { who: "all", limit: 1 })
+    if starredRes.flag("ok") { return true }
+    if starredRes.num("status") != 403 { return false }
+
+    endMs := now()
+    annRes := mgmtGet(cfg, httpService, "/annotations", Json {
+        start: isoFromMillis(endMs - 3600000),
+        end: isoFromMillis(endMs)
+    })
+    if annRes.flag("ok") { return true }
+    return false
+}
+
+func makeRejectedResult(message: string) Json {
+    var checks: Json[] = []
+    for probe in probeDefs() {
+        checks.push(Json {
+            capabilityId: probe.text("id"),
+            status: "missing",
+            missingPermissions: probe.get("requiredPermissions"),
+            message
+        })
+    }
+    checks.push(Json {
+        capabilityId: "metrics",
+        status: "missing",
+        missingPermissions: queryRequiredPermissions(),
+        message
+    })
+    return Json { checks }
+}
+
+func makeUnknownResult(message: string) Json {
+    var checks: Json[] = []
+    for probe in probeDefs() {
+        checks.push(Json {
+            capabilityId: probe.text("id"),
+            status: "unknown",
+            message
+        })
+    }
+    checks.push(Json {
+        capabilityId: "metrics",
+        status: "unknown",
+        message
+    })
+    return Json { checks }
+}
+
+export func verifyAxiomCredentials(cfg: Json, httpService: HttpHostServices) Json {
+    var org = jsonValue(null)
+    var orgRefused = false
+
+    orgRes := readAxiomOrg(cfg, httpService, true)
+    if orgRes.flag("ok") {
+        org = orgRes.get("org")
+    } else {
+        st := orgRes.num("status")
+        orgRefused = orgRefusedApiToken(cfg.text("token"), st)
+        if !orgRefused {
+            if st == 401 || st == 403 {
+                return makeRejectedResult(rejectedMessage())
+            }
+            return makeUnknownResult(orgRes.text("error"))
+        }
+    }
+
+    var checks: Json[] = []
+    var allMissing = true
+    for probe in probeDefs() {
+        pRes := mgmtGetTarget(cfg, httpService, probe.text("path"), probe.get("query"))
+        if pRes.flag("ok") {
+            allMissing = false
+            checks.push(Json { capabilityId: probe.text("id"), status: "ok" })
+        } else if pRes.num("status") == 403 {
+            checks.push(Json {
+                capabilityId: probe.text("id"),
+                status: "missing",
+                missingPermissions: probe.get("requiredPermissions")
+            })
+        } else {
+            allMissing = false
+            checks.push(Json {
+                capabilityId: probe.text("id"),
+                status: "unknown",
+                message: pRes.text("error")
+            })
+        }
+    }
+
+    if orgRefused && allMissing && !tokenAccepted(cfg, httpService) {
+        return makeRejectedResult(rejectedMessage())
+    }
+
+    if isPersonalToken(cfg.text("token")) {
+        checks.push(Json { capabilityId: "metrics", status: "ok" })
+    } else {
+        checks.push(Json {
+            capabilityId: "metrics",
+            status: "unknown",
+            message: "Query access is per dataset; running a query to check it would bill query compute."
+        })
+    }
+
+    var out = Json { checks }
+    if org.kind() == "object" && org.text("name") != "" {
+        out = out.set("identity", jsonValue(org.text("name") + " (" + org.text("id") + ")"))
+    }
+    return out
+}

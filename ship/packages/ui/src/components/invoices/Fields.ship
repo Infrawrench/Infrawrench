@@ -1,0 +1,82 @@
+import { jsonField, jsonSet } from "std/json"
+import { parseNumber } from "std/math"
+import { invoiceButton, invoiceField, invoiceLabel } from "./model"
+import { setText, hasChoice, toggleChoice } from "../services/form"
+
+export func TextField(label: string, field: string, draft: string, hint: string, kind: string, update: (value: string) => void) {
+    id := "invoice-field-" + field
+    value := jsonField(draft,field)
+    style := invoiceField() + " w-full"
+    edit := (v: string) => { update(setText(draft,field,v)) }
+    return (
+        <div class="min-w-0 flex-1 flex flex-col gap-1">
+            <label htmlFor={id} class={invoiceLabel() + " whitespace-normal"}>{label}</label>
+            {kind == "area" || kind == "short" ? (
+                <textarea id={id} ariaLabel={label} rows={kind == "short" ? 2 : 3} class={style + (kind == "short" ? " h-[54px]" : " h-[74px]")}
+                    placeholder={hint} value={value} onInput={edit} />
+            ) : field == "currency" || field == "billingCurrency" || field == "prefix" ? (
+                <input id={id} ariaLabel={label} maxLength={field == "prefix" ? 16 : 3} class={style} placeholder={hint} value={value} onInput={edit} />
+            ) : field == "terms" ? (
+                <input id={id} ariaLabel={label} type="number" min={0} max={365} class={style} placeholder={hint} value={value} onInput={edit} />
+            ) : field == "start" ? (
+                <input id={id} ariaLabel={label} type="number" min={1} class={style} placeholder={hint} value={value} onInput={edit} />
+            ) : (
+                <input id={id} ariaLabel={label} type={kind} class={style} placeholder={hint} value={value} onInput={edit} />
+            )}
+        </div>
+    )
+}
+
+export func Tick(label: string, emphasis: bool, draft: string, field: string, update: (value: string) => void) {
+    id := "invoice-check-" + field
+    return (
+        <label htmlFor={id} class="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" id={id} ariaLabel={label} checked={jsonField(draft,field) == "true"}
+                onChange={(v: bool) => { update(jsonSet(draft,field,v ? "true" : "false")) }} />
+            <span class={"flex-1 min-w-0 text-xs whitespace-normal " + (emphasis ? "text-on-surface" : "text-on-surface-faint")}>{label}</span>
+        </label>
+    )
+}
+
+func ScopeItem(item: string, checked: bool, owners: bool, filtered: bool, toggle: () => void) {
+    plugin := jsonField(item,"pluginId")
+    id := (plugin == "" ? "invoice-centre-" : "invoice-account-") + jsonField(item,"id")
+    name := jsonField(item,"name")
+    label := !filtered && jsonField(item,"label") != "" ? jsonField(item,"label") : name
+    owner := owners ? jsonField(item,"owner") : ""
+    depth := filtered || plugin != "" ? 0 : parseNumber(jsonField(item,"depth"))
+    return (
+        <label htmlFor={id} class="flex items-center cursor-pointer py-0.5 shrink-0 text-sm text-on-surface" title={name}>
+            {depth > 0 ? (<div class="shrink-0" pixelWidth={depth * 12} />) : null}
+            <input type="checkbox" id={id} ariaLabel={owner == "" ? name : name + ", billed to " + owner} checked={checked} onChange={toggle} />
+            <span class="ml-2 min-w-0 truncate">{label}</span>
+            {plugin != "" ? (<span class={invoiceLabel() + " ml-2 shrink-0"}>{plugin}</span>) : null}
+            {owner != "" ? (<span class={invoiceLabel() + " flex-1 min-w-0 ml-2 text-right truncate"}>{owner}</span>) : null}
+        </label>
+    )
+}
+
+export func ScopeItems(items: string[], selected: string[], empty: string, owners: bool, filtered: bool, update: (items: string) => void) {
+    accounts := items.length > 0 && jsonField(items[0],"pluginId") != ""
+    return (
+        <div class={(owners ? "h-48" : accounts ? "max-h-32" : "max-h-40") + " overflow-y-auto rounded-lg border border-border bg-surface-sunken p-2 flex flex-col"}>
+            {items.length == 0 ? (<span class="text-xs text-on-surface-faint whitespace-normal">{empty}</span>) : null}
+            {items.map((item) => (
+                <ScopeItem item={item} owners={owners} filtered={filtered} checked={hasChoice(selected,jsonField(item,"id"))}
+                    toggle={() => { update(toggleChoice(selected,jsonField(item,"id"))) }} />
+            ))}
+        </div>
+    )
+}
+
+export func SubmitRow(label: string, pending: string, busy: bool, disabled: bool, failure: string, cancel: () => void, submit: () => void) {
+    return (
+        <div class="flex flex-col gap-2">
+            {failure != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{failure}</span>) : null}
+            <div class="flex justify-end gap-2">
+                <button class={invoiceButton()} disabled={busy} onClick={cancel}>Cancel</button>
+                <button class={invoiceButton()} disabled={busy || disabled} onClick={submit}>{busy ? pending : label}</button>
+            </div>
+        </div>
+    )
+}

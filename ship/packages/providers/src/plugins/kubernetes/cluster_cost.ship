@@ -1,0 +1,273 @@
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { finite } from "std/math"
+import { isoMillis } from "std/time"
+import { k8sFetch } from "./shared"
+import { bytesPerGib, parseQuantity, parseQuantityOrZero } from "./quantity"
+import { effectivePodResources, ownerWorkload } from "./pod_resources"
+import { fetchClusterUtilization, podUtilizationKey } from "./metrics_api"
+import { podAcceleratorRequests, readNodeGpus } from "./gpu"
+import { fetchGpuUtilization } from "./gpu_metrics"
+import { gpuRateFor, loadBalancerRate, rateForNode, storageRate } from "./node_rates"
+import { namespacedKey, resolveLoadBalancerTarget, resolveVolumeMounts } from "./attribution"
+import { allocateClusterCost } from "./cost_model"
+
+func pairFrom(mapObj: Json) Json {
+    if mapObj.kind() != "object" {
+        return Json { cpuCores: 0, memoryBytes: 0 }
+    }
+    return Json {
+        cpuCores: parseQuantityOrZero(mapObj.get("cpu")),
+        memoryBytes: parseQuantityOrZero(mapObj.get("memory"))
+    }
+}
+
+func buildVolumes(claimItems: Json[], attributable: Json[], rates: Json) Json[] {
+    mounts := resolveVolumeMounts(attributable)
+    var out: Json[] = []
+    for pvc in claimItems {
+        meta := pvc.get("metadata")
+        ns := meta.text("namespace") != "" ? meta.text("namespace") : "default"
+        name := meta.text("name")
+        statusObj := pvc.get("status")
+        spec := pvc.get("spec")
+        prov := parseQuantity(statusObj.get("capacity").get("storage"))
+        reqBytes := parseQuantityOrZero(spec.get("resources").get("requests").get("storage"))
+        bytes := prov.flag("ok") ? prov.num("value") : reqBytes
+        storageClass := spec.text("storageClassName")
+        rateRes := storageRate(rates, storageClass)
+        key := namespacedKey(ns, name)
+        var entry = Json {
+            name,
+            namespace: ns,
+            phase: statusObj.text("phase") != "" ? statusObj.text("phase") : "Pending",
+            storageClass,
+            gib: bytes / bytesPerGib(),
+            capacityBasis: prov.flag("ok") ? "provisioned" : "requested",
+            mountedBy: mounts.rows(key)
+        }
+        if rateRes.flag("found") {
+            entry = entry.set("gibMonthRate", jsonValue(rateRes.num("rate")))
+        }
+        out.push(entry)
+    }
+    return out
+}
+
+func buildLoadBalancers(svcItems: Json[], attributable: Json[], rates: Json) Json[] {
+    var out: Json[] = []
+    for service in svcItems {
+        spec := service.get("spec")
+        if spec.text("type") != "LoadBalancer" { continue }
+        meta := service.get("metadata")
+        ns := meta.text("namespace") != "" ? meta.text("namespace") : "default"
+        name := meta.text("name")
+        var addrs: string[] = []
+        for entry in service.get("status").get("loadBalancer").rows("ingress") {
+            a := entry.text("ip") != "" ? entry.text("ip") : entry.text("hostname")
+            if a != "" { addrs.push(a) }
+        }
+        target := resolveLoadBalancerTarget(ns, spec.get("selector"), attributable)
+        rateRes := loadBalancerRate(rates, ns, name)
+        var row = Json {
+            name,
+            namespace: ns,
+            address: join(addrs, ", "),
+            loadBalancerClass: spec.text("loadBalancerClass")
+        }
+        if target.present() {
+            row = row.set("target", target)
+        }
+        if rateRes.flag("found") {
+            row = row.set("hourlyRate", jsonValue(rateRes.num("rate")))
+        }
+        out.push(row)
+    }
+    return out
+}
+
+export func computeClusterCost(
+    parsed: Json,
+    services: HostServices,
+    rates: Json,
+    gpuMetricsSetting: string,
+    nowMs: number
+) Json {
+    nodeRes := k8sFetch(parsed, services, "/api/v1/nodes", Json {})
+    if !nodeRes.flag("ok") { return nodeRes }
+    podRes := k8sFetch(parsed, services, "/api/v1/pods", Json {})
+    if !podRes.flag("ok") { return podRes }
+    utilization := fetchClusterUtilization(parsed, services)
+    claimRes := k8sFetch(parsed, services, "/api/v1/persistentvolumeclaims", Json {})
+    svcRes := k8sFetch(parsed, services, "/api/v1/services", Json {})
+
+    nodeItems := nodeRes.get("data").rows("items")
+    podItems := podRes.get("data").rows("items")
+    hasClaims := claimRes.flag("ok")
+    hasSvcs := svcRes.flag("ok")
+    claimItems := hasClaims ? claimRes.get("data").rows("items") : []
+    svcItems := hasSvcs ? svcRes.get("data").rows("items") : []
+
+    var nodeLabels = Json {}
+    var nodes: Json[] = []
+    var anyNodeGpu = false
+    utilNodes := utilization.get("nodes")
+
+    for n in nodeItems {
+        meta := n.get("metadata")
+        nName := meta.text("name")
+        labels := meta.get("labels").kind() == "object" ? meta.get("labels") : Json {}
+        nodeLabels = nodeLabels.set(nName, labels)
+        instType := labels.text("node.kubernetes.io/instance-type")
+        if instType == "" { instType = labels.text("beta.kubernetes.io/instance-type") }
+        statusObj := n.get("status")
+        cap := pairFrom(statusObj.get("capacity"))
+        allocRaw := pairFrom(statusObj.get("allocatable"))
+        effCap := (cap.num("cpuCores") > 0 || cap.num("memoryBytes") > 0) ? cap : allocRaw
+        rateRes := rateForNode(rates, nName, instType, labels)
+        gpus := readNodeGpus(labels, statusObj.get("capacity"), statusObj.get("allocatable"), instType)
+        if gpus.present() { anyNodeGpu = true }
+        perGpu := gpus.present() ? gpuRateFor(rates, gpus) : Json { found: false, rate: 0 }
+
+        var nodeObj = Json {
+            name: nName,
+            capacity: effCap,
+            allocatable: allocRaw,
+            instanceType: instType,
+            zone: labels.text("topology.kubernetes.io/zone"),
+            region: labels.text("topology.kubernetes.io/region")
+        }
+        if rateRes.flag("found") {
+            nodeObj = nodeObj.set("hourlyRate", jsonValue(rateRes.num("rate")))
+        }
+        if utilNodes.get(nName).kind() == "object" {
+            nodeObj = nodeObj.set("usage", utilNodes.get(nName))
+        }
+        if gpus.present() {
+            nodeObj = nodeObj.set("gpus", gpus)
+        }
+        if perGpu.flag("found") {
+            nodeObj = nodeObj.set("perGpuHourlyRate", jsonValue(perGpu.num("rate")))
+        }
+        nodes.push(nodeObj)
+    }
+
+    var pods: Json[] = []
+    var podLabels = Json {}
+    var attributable: Json[] = []
+    var anyPodGpu = false
+    utilPods := utilization.get("pods")
+
+    for pod in podItems {
+        phase := pod.get("status").text("phase")
+        if phase == "Succeeded" || phase == "Failed" { continue }
+        meta := pod.get("metadata")
+        pName := meta.text("name")
+        ns := meta.text("namespace") != "" ? meta.text("namespace") : "default"
+        labels := meta.get("labels").kind() == "object" ? meta.get("labels") : Json {}
+        podLabels = podLabels.set(namespacedKey(ns, pName), labels)
+        spec := pod.get("spec")
+        eff := effectivePodResources(spec)
+        owner := ownerWorkload(meta.rows("ownerReferences"), labels, pName)
+        workload := owner.text("workload")
+        workloadKind := owner.text("workloadKind")
+        uKey := podUtilizationKey(ns, pName)
+        accelReqs := podAcceleratorRequests(spec)
+        hasAccel := accelReqs.keys().length > 0
+        if hasAccel { anyPodGpu = true }
+
+        startStr := pod.get("status").text("startTime")
+        startedMs := startStr != "" ? isoMillis(startStr) : -1
+
+        var podObj = Json {
+            name: pName,
+            namespace: ns,
+            nodeName: spec.text("nodeName"),
+            workload,
+            workloadKind,
+            requests: eff.get("requests"),
+            limits: eff.get("limits")
+        }
+        if utilPods.get(uKey).kind() == "object" {
+            podObj = podObj.set("usage", utilPods.get(uKey))
+        }
+        if hasAccel {
+            podObj = podObj.set("acceleratorRequests", accelReqs)
+        }
+        if startStr != "" && finite(startedMs) {
+            podObj = podObj.set("ageHours", jsonValue((nowMs - startedMs) / 3600000))
+        }
+        pods.push(podObj)
+
+        var claims: string[] = []
+        for vol in spec.rows("volumes") {
+            cn := vol.get("persistentVolumeClaim").text("claimName")
+            if cn != "" { claims.push(cn) }
+        }
+        attributable.push(Json {
+            namespace: ns,
+            labels,
+            workload,
+            workloadKind,
+            claimNames: claims
+        })
+    }
+
+    var gpuMetrics = jsonValue(null)
+    if anyNodeGpu && anyPodGpu {
+        gpuUtil := fetchGpuUtilization(parsed, services, gpuMetricsSetting, svcItems, podItems)
+        gpuMetrics = gpuUtil.get("source")
+        gpuPods := gpuUtil.get("pods")
+        var updatedPods: Json[] = []
+        for pod in pods {
+            var p = pod
+            if p.get("acceleratorRequests").kind() == "object" {
+                gKey := p.text("namespace") + "/" + p.text("name")
+                if gpuPods.get(gKey).kind() == "object" {
+                    p = p.set("gpuUsage", gpuPods.get(gKey))
+                }
+            }
+            updatedPods.push(p)
+        }
+        pods = updatedPods
+    }
+
+    var modelInput = Json {
+        nodes,
+        pods,
+        currency: rates.text("currency") != "" ? rates.text("currency") : "USD"
+    }
+    if hasClaims {
+        modelInput = modelInput.set("volumes", jsonValue(buildVolumes(claimItems, attributable, rates)))
+    }
+    if hasSvcs {
+        modelInput = modelInput.set("loadBalancers", jsonValue(buildLoadBalancers(svcItems, attributable, rates)))
+    }
+    if rates.get("controlPlaneHourly").kind() == "number" {
+        modelInput = modelInput.set("controlPlaneHourlyRate", rates.get("controlPlaneHourly"))
+    }
+
+    allocation := allocateClusterCost(modelInput)
+
+    var claimLabels = Json {}
+    for pvc in claimItems {
+        meta := pvc.get("metadata")
+        ns := meta.text("namespace") != "" ? meta.text("namespace") : "default"
+        lbls := meta.get("labels").kind() == "object" ? meta.get("labels") : Json {}
+        claimLabels = claimLabels.set(namespacedKey(ns, meta.text("name")), lbls)
+    }
+
+    return Json {
+        ok: true,
+        allocation,
+        utilization,
+        rateSource: rates.text("source"),
+        unpriced: allocation.num("pricedNodeCount") == 0,
+        extrasUnavailable: !hasClaims || !hasSvcs,
+        gpuMetrics,
+        nodeLabels,
+        claimLabels,
+        podLabels
+    }
+}

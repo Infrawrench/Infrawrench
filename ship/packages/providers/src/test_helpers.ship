@@ -1,0 +1,48 @@
+[cfg(test)]
+import { HostServices, HttpHostServices, ClientReply, replyOk, replyJson, replyError } from "@infrawrench/ship-plugin-base/types"
+[cfg(test)]
+import { jsonValue } from "std/json"
+[cfg(test)]
+import { fail } from "std/testing"
+
+[cfg(test)]
+export struct MockHttpFixture {
+    services: HostServices
+    calls: Json[]
+}
+
+[cfg(test)]
+export func makeMockHttp(handler: (req: Json) => Json) MockHttpFixture {
+    var calls: Json[] = []
+    httpSvc := HttpHostServices {
+        request: (req: Json) => {
+            calls.push(req)
+            res := handler(req)
+            status := res.num("status") > 0 ? res.num("status") : 200
+            hdrs := res.get("headers").kind() == "object" ? res.get("headers") : Json {}
+            body := res.text("body")
+            var out = Json {
+                ok: status >= 200 && status < 300,
+                status,
+                headers: hdrs,
+                body
+            }
+            if res.text("bodyBase64") != "" {
+                out = out.set("bodyBase64", jsonValue(res.text("bodyBase64")))
+            }
+            return out
+        }
+    }
+    return MockHttpFixture {
+        services: HostServices { http: httpSvc },
+        calls
+    }
+}
+
+[cfg(test)]
+export func unwrapReply(reply: ClientReply) Json {
+    if !replyOk(reply) {
+        fail("Plugin call failed: " + replyError(reply))
+    }
+    return replyJson(reply)
+}

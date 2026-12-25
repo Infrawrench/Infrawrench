@@ -1,0 +1,210 @@
+import { floor } from "std/math"
+import { jsonValue, readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { CloudOrgRow } from "@infrawrench/ship-ui-core/models"
+import { orgRequest } from "../organization"
+import { primary, secondary } from "../services/form"
+import { Line, LiveTerminal } from "./LiveTerminal"
+import { RoleBadge } from "./SharePanel"
+import { currentDriver, joinedPeople, personCalled } from "./share"
+
+const NOT_VALID = "That link is not valid, or the session it points at has ended."
+const LOST = "This session is being served by a server instance we could not reach. Ask the sharer to reopen the terminal and send a new link."
+// One character of the terminal's font at its usual size.
+const CELL_WIDTH = 7.83
+const CELL_HEIGHT = 17
+
+func hostName(share: Json) string { return share.text("username") + "@" + share.text("host") + (share.num("port") > 0 && share.num("port") != 22 ? ":" + share.num("port") : "") }
+
+// A link somebody sent: what it leads to, then the terminal itself.
+export func SharedConsole(orgs: CloudOrgRow[], token: string, invite: string, signingIn: bool, signIn: () => void, leave: () => void) {
+    var current = ""
+    var org = ""
+    var found = jsonValue(null)
+    var problem = ""
+    var joining = false
+    var joined = jsonValue(null)
+    var session = ""
+    context := token == "" ? "" : invite + "/" + orgs.length
+    if current != context {
+        current = context
+        org = ""
+        found = jsonValue(null)
+        problem = ""
+        joining = false
+        joined = jsonValue(null)
+        if context != "" && orgs.length > 0 {
+            mine := context
+            spawn (() => {
+                for one in orgs {
+                    answer := readJson(orgRequest(one.id, token, "GET", "/shared-consoles/invites/" + encodeUrlComponent(invite), ""))
+                    if current != mine { return }
+                    if answer.get("share").present() { org = one.id; found = answer; return }
+                }
+                if current == mine { problem = NOT_VALID }
+            })()
+        }
+    }
+    if joined.present() { return <Viewer org={org} token={token} instance={session} first={joined} leave={leave} /> }
+    share := found.get("share")
+    return (
+        <div class="flex-1 flex items-center justify-center p-6 overflow-y-auto">
+            <div class="w-full max-w-lg rounded-xl bg-surface-raised border border-border p-6 flex flex-col gap-4">
+                {token == "" ? (
+                    <div class="flex flex-col gap-3 items-start">
+                        <h1 class="text-base font-semibold text-on-surface">Join a shared terminal</h1>
+                        <span class="text-sm text-on-surface-muted whitespace-normal">Sign in to open this link.</span>
+                        <button class={primary()} disabled={signingIn} onClick={() => { signIn() }}>{signingIn ? "Signing in…" : "Sign in"}</button>
+                    </div>
+                ) : problem != "" && !share.present() ? (
+                    <div class="flex flex-col gap-3 items-start">
+                        <h1 class="text-base font-semibold text-on-surface">Link not valid</h1>
+                        <span role="alert" class="text-sm text-on-surface-muted whitespace-normal">{problem}</span>
+                        <button class={secondary()} onClick={() => { leave() }}>Back to the dashboard</button>
+                    </div>
+                ) : !share.present() ? <span class="text-sm text-on-surface-muted" role="status">Checking that link…</span> : (
+                    <div class="flex flex-col gap-4">
+                        <h1 class="text-base font-semibold text-on-surface">Join a shared terminal</h1>
+                        <div class="flex flex-col gap-1 rounded-lg border border-border p-3">
+                            <span class="text-sm font-mono text-on-surface">{hostName(share)}</span>
+                            <span class="text-xs text-on-surface-muted">{"shared by " + (share.text("ownerName") == "" ? share.text("ownerUserId") : share.text("ownerName")) + (share.flag("allowHandover") ? "" : " · read-only share")}</span>
+                        </div>
+                        <span class="text-xs text-on-surface-muted whitespace-normal">{"You will see this session live. You start as an observer (the server drops your keystrokes) " + (share.flag("allowHandover") ? "and the person sharing can hand you the keyboard." : "and this session was shared read-only, so the keyboard cannot move.") +
+                            " Your join, and anything you do afterwards, is written to this organization's audit log" + (share.text("recordingId") != "" ? " and to the session recording." : ".")}</span>
+                        {!found.flag("joinable") ? <span role="alert" class="text-xs text-danger whitespace-normal">{found.text("error") == "" ? "You cannot join this session." : found.text("error")}</span> : null}
+                        {problem != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{problem}</span> : null}
+                        <div class="flex justify-end gap-2">
+                            <button class={secondary()} onClick={() => { leave() }}>Back to the dashboard</button>
+                            {found.flag("joinable") ? (
+                                <button class={primary()} disabled={joining} onClick={() => {
+                                    joining = true
+                                    problem = ""
+                                    mine := current
+                                    spawn (() => {
+                                        answer := readJson(orgRequest(org, token, "POST", "/shared-consoles/" + encodeUrlComponent(share.text("id")) + "/join", Json { token: invite }.encode()))
+                                        if current != mine { return }
+                                        joining = false
+                                        if !answer.get("share").present() { problem = answer.text("error") == "" ? "You cannot join this session." : answer.text("error"); return }
+                                        session = uuid()
+                                        joined = answer
+                                    })()
+                                }}>{joining ? "Joining…" : found.flag("rejoin") ? "Rejoin this session" : "Join as observer"}</button>
+                            ) : null}
+                        </div>
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}
+
+// Somebody else's terminal at the size of the driver's window. `first` is what
+// joining answered: {share, participants, you, routingKey}.
+func Viewer(org: string, token: string, instance: string, first: Json, leave: () => void) {
+    var owner = ""
+    var share = jsonValue(null)
+    var people: Json[] = []
+    var you = ""
+    var status = ""
+    var over = ""
+    var asked = false
+    var problem = ""
+    var line: Line | null = null
+    var viewport = ""
+    if owner != instance {
+        owner = instance
+        share = first.get("share")
+        people = first.rows("participants")
+        you = first.get("you").kind() == "object" ? first.get("you").text("id") : first.text("you")
+        status = "Connecting…"
+        over = ""
+        asked = false
+        problem = ""
+        viewport = ""
+    }
+    tell := () => {
+        to := line
+        if to != null && viewport != "" { to.say(viewport) }
+    }
+    sized := (size: Json) => {
+        to := line
+        if to != null && size.num("cols") > 0 { to.write(Json { type: "resize", cols: size.num("cols"), rows: size.num("rows") }.encode()) }
+    }
+    heard := (text: string) => {
+        event := readJson(text)
+        if event.text("type") == "closed" {
+            if over == "" {
+                over = event.text("status") == "" ? "This session ended." : event.text("status")
+                status = "Disconnected"
+            }
+            return
+        }
+        frame := event.get("frame")
+        kind := frame.text("type")
+        if kind == "console:finding" { status = "Finding this session…" }
+        if kind == "console:attached" { status = "Watching"; you = frame.text("participantId"); sized(frame.get("ptySize")); tell() }
+        if kind == "console:pty-size" { sized(frame) }
+        if kind == "console:state" {
+            share = frame.get("share")
+            people = frame.rows("participants")
+            if frame.text("youParticipantId") != "" { you = frame.text("youParticipantId") }
+            for person in people { if person.text("id") == you { asked = person.text("driverRequestedAt") != "" } }
+        }
+        if kind == "console:detached" { over = frame.text("message") == "" ? "This session ended." : frame.text("message"); status = "Disconnected" }
+        if kind == "console:error" { over = frame.text("code") == "console_not_here" ? LOST : frame.text("error"); status = "Connection failed" }
+    }
+    here := joinedPeople(people)
+    driving := you != "" && currentDriver(people).text("id") == you
+    grid := Json { cols: first.get("share").num("ptyCols") > 0 ? first.get("share").num("ptyCols") : 80, rows: first.get("share").num("ptyRows") > 0 ? first.get("share").num("ptyRows") : 24 }
+    config := Json {
+        kind: "console", sharedConsoleId: first.get("share").text("id"), routingKey: first.text("routingKey") == "" ? first.get("share").text("routingKey") : first.text("routingKey"),
+        greeting: "What happens from here on is shown live.", ending: "Session closed", label: "Shared console " + hostName(first.get("share"))
+    }
+    return (
+        <div class="relative flex-1 min-h-0 flex flex-col">
+            <div class="shrink-0 flex flex-wrap items-center gap-3 px-3 py-1.5 border-b border-border bg-surface">
+                <span class="text-xs font-mono text-on-surface">{hostName(share)}</span>
+                <span class="text-[11px] text-on-surface-muted" role="status">{"shared by " + (share.text("ownerName") == "" ? share.text("ownerUserId") : share.text("ownerName")) + " · " + status}</span>
+                <div class="flex-1 flex flex-wrap gap-2">
+                    {here.map((person) => (<div class="flex items-center gap-1 text-[11px] text-on-surface-secondary"><span>{personCalled(person) + (person.text("id") == you ? " (you)" : "")}</span><RoleBadge role={person.text("role")} /></div>))}
+                </div>
+                {problem != "" ? <span role="alert" class="text-[11px] text-danger">{problem}</span> : null}
+                {share.flag("allowHandover") && !driving && over == "" ? (
+                    <button class={secondary()} disabled={asked || status != "Watching"} onClick={() => {
+                        asked = true
+                        problem = ""
+                        mine := instance
+                        spawn (() => {
+                            answer := readJson(orgRequest(org, token, "POST", "/shared-consoles/" + encodeUrlComponent(share.text("id")) + "/request-driver", "{}"))
+                            if owner == mine && answer.text("error") != "" { asked = false; problem = answer.text("error") }
+                        })()
+                    }}>{asked ? "Asked for keyboard" : "Ask for keyboard"}</button>
+                ) : null}
+                <button class={secondary()} onClick={() => {
+                    id := share.text("id")
+                    spawn (() => { _left := orgRequest(org, token, "POST", "/shared-consoles/" + encodeUrlComponent(id) + "/leave", "{}") })()
+                    leave()
+                }}>Leave</button>
+            </div>
+            {!driving && over == "" ? <span class="shrink-0 px-3 py-1 text-[11px] text-on-surface-muted bg-surface-raised border-b border-border">Read-only: the server drops your keystrokes. Shown at the driver’s window size.</span> : null}
+            <div class="relative flex-1 min-h-0 flex flex-col" onResize={(width: number, height: number) => {
+                cols := floor((width - 30) / CELL_WIDTH)
+                rows := floor((height - 16) / CELL_HEIGHT)
+                if cols < 2 || rows < 2 { return }
+                next := Json { type: "viewport", cols, rows }.encode()
+                if next != viewport { viewport = next; tell() }
+            }}>
+                <LiveTerminal org={org} token={token} instance={instance} config={config.encode()} grid={grid.encode()} active={over == ""} begin={(started: Line) => { line = started }} event={(text: string) => { heard(text) }} />
+                {over != "" ? (
+                    <div class="absolute inset-0 bg-black/60 flex items-center justify-center p-6">
+                        <div class="max-w-md rounded-xl bg-surface-raised border border-border p-5 flex flex-col gap-3 items-start">
+                            <span role="alert" class="text-sm text-on-surface whitespace-normal">{over}</span>
+                            <button class={primary()} onClick={() => { leave() }}>Back to the dashboard</button>
+                        </div>
+                    </div>
+                ) : null}
+            </div>
+        </div>
+    )
+}

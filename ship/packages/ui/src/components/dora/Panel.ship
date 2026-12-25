@@ -1,0 +1,107 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { setText } from "../services/form"
+import { read, query, selectScope, secondary, picker } from "./model"
+import { Report } from "./Report"
+import { History } from "./History"
+
+func Header(days: string, choose: (days: string) => void, refresh: () => void, settings: () => void) {
+    return (
+        <div class="flex flex-wrap items-start justify-between gap-3 shrink-0">
+            <div class="flex flex-col max-w-[672px]">
+                <h2 class="text-base font-semibold">Delivery</h2>
+                <p class="text-xs text-on-surface-faint whitespace-normal">{"The four DORA metrics for production: how often you deploy, how long a commit takes to reach production, how often a change causes a failure, and how fast you recover."}</p>
+            </div>
+            <div class="flex items-center gap-2">
+                <select class={picker() + " py-1.5"} id="dora-range" ariaLabel="Range" value={days} onChange={choose}>
+                    {["7","30","90","180","365"].map((d) => (<option value={d}>{"Last " + d + " days"}</option>))}
+                </select>
+                <button class={secondary()} onClick={refresh}>Refresh</button>
+                <button class={secondary()} onClick={settings}>Settings</button>
+            </div>
+        </div>
+    )
+}
+
+func Scope(view: string, filters: string, change: (next: string) => void) {
+    dimension := jsonField(filters,"dimension")
+    values := jsonSubArray(jsonField(view,"scopeValues"),dimension)
+    return (
+        <div class="flex flex-wrap items-center gap-2 text-sm shrink-0">
+            <label class="text-on-surface-secondary" htmlFor="dora-scope-dimension">Scope</label>
+            <select class={picker() + " py-1.5"} id="dora-scope-dimension" ariaLabel="Scope"
+                value={dimension} onChange={(v: string) => { change(selectScope(filters,v,"")) }}>
+                <option value="">All production</option>
+                {jsonSubArray(view,"dimensions").map((d) => (<option value={jsonField(d,"id")}>{jsonField(d,"label")}</option>))}
+            </select>
+            {dimension != "" ? (
+                <select class={picker() + " py-1.5"} id="dora-scope-value" ariaLabel="Scope value"
+                    value={jsonField(filters,"value")} onChange={(v: string) => { change(setText(filters,"value",v)) }}>
+                    <option value="">Not known</option>
+                    {values.map((v) => (<option value={jsonField(v,"key")}>{jsonField(v,"label")}</option>))}
+                </select>
+            ) : null}
+        </div>
+    )
+}
+
+export func DeliveryMetricsPanel(org: string, token: string, workspace: number, revision: number, modal: (payload: string) => void) {
+    var current = ""
+    var requested = ""
+    var filters = ""
+    var view = ""
+    var detail = ""
+    var issue = ""
+    var sequence = 0
+    var refresh = 0
+    scope := org + "/" + workspace
+    if current != scope {
+        current = scope
+        requested = ""
+        view = ""
+        detail = ""
+        issue = ""
+        filters = "{\"days\":\"30\",\"group\":\"environment\"}"
+    }
+    if org == "" {
+        return (<div class="p-6 text-sm text-on-surface-faint">{"Delivery metrics require cloud mode: sign in to sync."}</div>)
+    }
+    key := scope + "/" + revision + "/" + refresh + "/" + filters
+    if requested != key {
+        requested = key
+        sequence = sequence + 1
+        requestId := sequence
+        input := filters
+        issue = ""
+        spawn (() => {
+            windowArgs := query(input)
+            if current != scope || sequence != requestId { return }
+            issue = jsonField(windowArgs,"error")
+            if issue != "" { return }
+            detail = setText(windowArgs,"revision","" + requestId)
+            result := read(org,token,"report",jsonField(windowArgs,"report"))
+            if current != scope || sequence != requestId { return }
+            issue = jsonField(result,"error")
+            if issue == "" { view = result }
+        })()
+    }
+    return (
+        <div class="flex-1 min-h-0 min-w-0 flex flex-col overflow-y-auto">
+            <div class="w-full p-6 max-w-[1152px] mx-auto flex flex-col gap-6 shrink-0">
+                <Header days={jsonField(filters,"days")} choose={(days: string) => { filters = setText(filters,"days",days) }}
+                    refresh={() => { refresh = refresh + 1 }} settings={() => { modal("{}") }} />
+                <Scope view={view} filters={filters} change={(v: string) => { filters = v }} />
+                {issue != "" ? (
+                    <div class="flex gap-1 text-sm text-danger" role="alert">
+                        <span>{issue}</span>
+                        <button class="underline" onClick={() => { refresh = refresh + 1 }}>Retry</button>
+                    </div>
+                ) : view == "" ? (<p class="text-sm text-on-surface-faint" role="status">Loading delivery metrics…</p>) : null}
+                {view != "" ? (
+                    <Report view={view} group={jsonField(filters,"group")} change={(group: string) => { filters = setText(filters,"group",group) }}
+                        pick={(value: string) => { filters = selectScope(filters,jsonField(filters,"group"),value) }} />
+                ) : null}
+                {view != "" ? (<History org={org} token={token} scope={scope} windowArgs={detail} />) : null}
+            </div>
+        </div>
+    )
+}

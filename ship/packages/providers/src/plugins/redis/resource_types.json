@@ -1,0 +1,40 @@
+[
+  {
+    "id": "redis-instance",
+    "description": "A Redis server, connected via connection string",
+    "iconKey": "redis",
+    "supportsMetrics": true,
+    "displayName": "Redis Instance",
+    "pluralDisplayName": "Redis Instances",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "kind": "secret",
+        "required": true,
+        "allowLiteral": true,
+        "description": "Redis connection URI (redis:// or rediss://).",
+        "resolvableOutputKeys": ["connectionString"]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true
+      },
+      {
+        "key": "redisVersion",
+        "label": "Redis Version",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

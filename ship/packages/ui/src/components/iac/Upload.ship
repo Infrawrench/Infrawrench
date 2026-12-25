@@ -1,0 +1,88 @@
+import { trim } from "std/str"
+import { jsonField } from "std/json"
+import { chooseTextDocumentWithLimit } from "std/dialog"
+import { AccountRow } from "@infrawrench/ship-ui-core/models"
+import { primary, suggestedLabel, uploadState } from "./model"
+
+export func Upload(org: string, token: string, accounts: AccountRow[], instance: string, busy: bool,
+    label: string, account: string, text: string, change: (instance: string, label: string, account: string, text: string) => void,
+    working: (instance: string) => bool, done: (instance: string, id: string, message: string) => void) {
+    var scope = ""
+    var filename = ""
+    var issue = ""
+    var submit = false
+    var picking = false
+    if scope != instance {
+        scope = instance
+        filename = ""
+        issue = ""
+        submit = false
+        picking = false
+    }
+    locked := busy || picking
+    allowed := !locked && trim(label) != "" && text != ""
+    if submit {
+        submit = false
+        if allowed && instance != "" && working(instance) {
+            issue = ""
+            spawn (() => {
+                response := uploadState(org,token,label,account,text)
+                if scope != instance { return }
+                id := jsonField(jsonField(response,"state"),"id")
+                done(instance,id,jsonField(response,"error"))
+            })()
+        }
+    }
+    field := "mt-1 w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface"
+    hint := "Paste a .tfstate or the output of `terraform show -json`"
+    return (
+        <div class="rounded-xl border border-border bg-surface-raised shadow-card p-4 flex flex-col gap-3 shrink-0">
+            <div class="flex gap-3">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <label class="text-xs text-on-surface-tertiary" htmlFor="iac-label">Label</label>
+                    <input ariaLabel="Label" id="iac-label" placeholder="prod / us-east-1" class={field}
+                        disabled={locked} maxLength={120} value={label} onInput={(value: string) => { change(instance,value,account,text) }} onSubmit={() => { submit = true }} />
+                </div>
+                <div class="flex flex-col flex-1 min-w-0">
+                    <label class="text-xs text-on-surface-tertiary" htmlFor="iac-scope">Scope</label>
+                    <select ariaLabel="Scope" id="iac-scope" value={account} disabled={locked} class={field} onChange={(value: string) => { change(instance,label,value,text) }}>
+                        <option value="">Whole organization</option>
+                        {accounts.map((row) => (<option value={row.id}>{row.displayName}</option>))}
+                    </select>
+                </div>
+            </div>
+            <div class="flex flex-col text-xs text-on-surface-tertiary">
+                <label htmlFor="iac-file">State document</label>
+                <button id="iac-file" ariaLabel="State document" class="mt-1 w-full flex items-center gap-1 text-left"
+                    disabled={locked} onClick={() => {
+                        picking = true
+                        spawn (() => {
+                            file := chooseTextDocumentWithLimit(".json,.tfstate,application/json",8388608)
+                            if scope != instance { return }
+                            picking = false
+                            if file.length == 0 { return }
+                            issue = ""
+                            filename = file[1]
+                            if file[0] == "ok" {
+                                change(instance,trim(label) == "" ? suggestedLabel(file[1]) : label,account,file[2])
+                            } else {
+                                change(instance,label,account,"")
+                                issue = file[0] == "size" ? "The state document exceeds 8 MiB." : "Could not read the file."
+                            }
+                        })()
+                    }}>
+                    <span class="hover:underline shrink-0">Choose file</span>
+                    <span class="truncate">{filename == "" ? "No file chosen" : filename}</span>
+                </button>
+            </div>
+            <textarea id="iac-document" ariaLabel={hint} rows={6} value={text} disabled={locked}
+                placeholder={hint} onInput={(value: string) => { change(instance,label,account,value); issue = "" }}
+                class="w-full mb-[4.5px] rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 font-mono text-[11px] leading-[16.5px] text-on-surface" />
+            {issue != "" ? (<p role="alert" class="text-xs text-danger">{issue}</p>) : null}
+            <p class="text-[11px] text-on-surface-faint leading-snug whitespace-normal">Sensitive attributes are dropped before storage, and only the attributes drift detection needs are kept.</p>
+            <div class="flex">
+                <button disabled={!allowed} class={primary()} onClick={() => { submit = true }}>{busy ? "Parsing…" : "Upload"}</button>
+            </div>
+        </div>
+    )
+}

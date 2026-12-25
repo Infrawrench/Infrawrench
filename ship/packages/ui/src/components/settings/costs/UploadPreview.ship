@@ -1,0 +1,91 @@
+import { join } from "std/str"
+import { slice } from "std/collections"
+import { systemLocale } from "std/intl"
+import { invoiceMoney } from "../../invoices/amounts"
+import { textOr } from "../../records"
+
+export func totalsLabel(totals: Json) string {
+    var parts: string[] = []
+    for key in totals.keys() { parts.push(invoiceMoney(totals.num(key),key,systemLocale())) }
+    return textOr(join(parts," + "),"-")
+}
+
+func tagText(tags: Json) string {
+    var items: string[] = []
+    for key in tags.keys() { items.push(key + "=" + tags.text(key)) }
+    return join(items,", ")
+}
+
+func amountLabel(row: Json) string {
+    label := invoiceMoney(row.num("amount"),row.text("currency"),systemLocale())
+    return label + (row.text("chargeType") == "" ? "" : " · " + row.text("chargeType"))
+}
+
+func UploadRows(rows: Json[]) {
+    return (
+        <div class="flex flex-col overflow-x-auto overflow-y-auto max-h-72 border border-border/50 rounded text-xs">
+            <div class="flex gap-2 px-2 py-1 font-medium text-on-surface-muted bg-surface shrink-0">
+                <span class="w-20">Date</span><span class="w-32">Cost</span><span class="w-24">Service</span><span class="w-24">Account</span>
+                <span class="w-20">Region</span><span class="w-32">Resource</span><span class="w-24">Usage</span><span class="w-44">Tags</span>
+            </div>
+            {slice(rows,0,15).map((row) => (
+                <div class="flex gap-2 px-2 py-1 border-t border-border/40 shrink-0">
+                    <span class="w-20">{row.text("date")}</span><span class="w-32 whitespace-normal">{amountLabel(row)}</span>
+                    <span class="w-24 truncate">{row.text("service")}</span><span class="w-24 truncate">{row.text("subAccount")}</span>
+                    <span class="w-20 truncate">{row.text("region")}</span><span class="w-32 truncate">{row.text("resourceId")}</span>
+                    <span class="w-24 whitespace-normal">{row.get("usageAmount").present() ? row.text("usageAmount") + " " + row.text("usageUnit") : ""}</span>
+                    <span class="w-44 truncate" title={tagText(row.get("tags"))}>{tagText(row.get("tags"))}</span>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func UploadPreview(result: Json, overlap: Json[], mode: string, busy: bool, choose: (next: string) => void) {
+    var expanded = false
+    first := textOr(result.text("fromDate"),"-")
+    last := textOr(result.text("toDate"),"-")
+    rows := result.rows("rows")
+    return (
+        <div class="flex flex-col gap-3 text-xs">
+            <p class="text-on-surface-muted whitespace-normal">
+                {"" + result.num("lineCount") + " line(s) read → " + rows.length + " daily row(s), " + first + " to " + last + ", total " + totalsLabel(result.get("totals")) + ". " + result.num("errorCount") + " line(s) skipped."}
+            </p>
+            {rows.length > 0 ? <UploadRows rows={rows} /> : null}
+            {result.num("errorCount") > 0 ? (
+                <div class="flex flex-col gap-1">
+                    <button class="self-start text-warning" onClick={() => { expanded = !expanded }}>
+                        {(expanded ? "▾ " : "▸ ") + result.num("errorCount") + " line(s) could not be read and will be skipped"}
+                    </button>
+                    {expanded ? (
+                        <div class="flex flex-col gap-0.5 max-h-48 overflow-y-auto">
+                            {result.rows("errors").map((item) => (
+                                <span class="text-on-surface-muted whitespace-normal shrink-0">{"Line " + item.text("line") + ": " + item.text("message")}</span>
+                            ))}
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+            {overlap.length > 0 ? (
+                <div class="flex flex-col gap-2 rounded-lg border border-warning/50 p-3">
+                    <p class="text-warning whitespace-normal">{"These dates overlap " + overlap.length + " earlier upload(s) of this source. Choose what happens to that spend:"}</p>
+                    {overlap.map((item) => (
+                        <span class="text-on-surface-muted whitespace-normal">{textOr(item.text("fileName"),"-") + " (" + item.text("fromDate") + " → " + item.text("toDate") + ", " + totalsLabel(item.get("totals")) + ")"}</span>
+                    ))}
+                    <div class="flex items-start gap-2">
+                        <input type="radio" name="cost-upload-mode" ariaLabel="Replace" checked={mode == "replace"} disabled={busy} onChange={(v: bool) => { if v && !busy { choose("replace") } }} />
+                        <span class="flex-1 whitespace-normal cursor-pointer" onClick={() => { if !busy { choose("replace") } }}>
+                            {"Replace: remove everything this source holds from " + first + " to " + last + ", then add this file (for a corrected re-export)."}
+                        </span>
+                    </div>
+                    <div class="flex items-start gap-2">
+                        <input type="radio" name="cost-upload-mode" ariaLabel="Append" checked={mode == "append"} disabled={busy} onChange={(v: bool) => { if v && !busy { choose("append") } }} />
+                        <span class="flex-1 whitespace-normal cursor-pointer" onClick={() => { if !busy { choose("append") } }}>
+                            Append: keep the earlier spend and add this file to it (for a file covering different charges).
+                        </span>
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

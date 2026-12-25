@@ -1,0 +1,94 @@
+import { includes } from "std/collections"
+import { readJson } from "std/json"
+import { containsText, toLower, toUpper } from "std/str"
+import { textOr } from "../../records"
+import { picked, toggled } from "./rows"
+
+func badgeTone(badge: string) string {
+    if badge == "DEPRECATED" { return "bg-red-500/15 text-danger" }
+    if badge == "ALPHA" { return "bg-orange-500/15 text-severe" }
+    return badge == "BETA" ? "bg-amber-500/15 text-warning" : "bg-surface-overlay text-on-surface-tertiary"
+}
+
+func Policy(policy: Json, on: bool, locked: bool, toggle: () => void) {
+    return (
+        <button role="checkbox" ariaChecked={on} ariaLabel={policy.text("label")} disabled={locked} onClick={toggle}
+            class={"w-full text-left px-3 py-2 text-sm flex items-start gap-2 border-b border-border " + (on ? "bg-accent-muted text-accent-on-muted" : "text-on-surface-secondary hover:bg-surface-overlay")}>
+            <div class={"mt-0.5 size-3.5 shrink-0 rounded border flex items-center justify-center " + (on ? "border-accent bg-accent text-on-accent" : "border-border-strong bg-surface-sunken")}>{on ? <icon name="check" class="size-2.5" /> : null}</div>
+            <div class="flex-1 min-w-0 flex flex-col">
+                <div class="flex items-center gap-2">
+                    <span class="truncate font-medium">{policy.text("label")}</span>
+                    {policy.text("badge") != "" ? <span class={"shrink-0 rounded px-1.5 py-0.5 text-[10px] leading-none font-semibold " + badgeTone(toUpper(policy.text("badge")))}>{toUpper(policy.text("badge"))}</span> : null}
+                </div>
+                {policy.text("description") != "" ? <span class="text-[11px] text-on-surface-faint truncate mt-0.5">{policy.text("description")}</span> : null}
+            </div>
+        </button>
+    )
+}
+
+func found(policies: Json[], term: string) Json[] {
+    query := toLower(term)
+    var rows: Json[] = []
+    for one in policies { if query == "" || containsText(toLower(one.text("label") + "\n" + one.text("id") + "\n" + one.text("description")), query) { rows.push(one) } }
+    return rows
+}
+
+// Headings with their rows, in the order the provider gave the categories.
+func grouped(policies: Json[]) Json[] {
+    var names: string[] = []
+    for one in policies { name := textOr(one.text("category"), "Other"); if !includes(names, name) { names.push(name) } }
+    var groups: Json[] = []
+    for name in names {
+        var rows: Json[] = []
+        for one in policies { if textOr(one.text("category"), "Other") == name { rows.push(one) } }
+        groups.push(Json { name, rows })
+    }
+    return groups
+}
+
+func labelOf(policies: Json[], id: string) string {
+    for one in policies { if one.text("id") == id { return one.text("label") } }
+    return id
+}
+
+export func PolicyPicker(owner: string, raw: string, value: string, locked: bool, edit: (value: string) => void) {
+    var held = ""
+    var term = ""
+    if held != owner { held = owner; term = "" }
+    field := readJson(raw)
+    policies := field.rows("policies")
+    chosen := picked(value)
+    matches := found(policies, term)
+    return (
+        <div class="border border-border-strong rounded-lg overflow-hidden flex flex-col">
+            {chosen.length > 0 ? (
+                <div class="px-3 py-2 border-b border-border-strong bg-surface-overlay/30 flex flex-wrap gap-1">
+                    {chosen.map((id) => (
+                        <div class="flex items-center gap-1 px-2 py-0.5 rounded-md bg-accent-muted text-accent-on-muted text-xs">
+                            <span class="truncate max-w-60">{labelOf(policies, id)}</span>
+                            <button disabled={locked} ariaLabel={"Remove " + labelOf(policies, id)} onClick={() => { edit(toggled(value, id)) }}><icon name="close" class="size-3" /></button>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+            <div class="px-3 py-2 border-b border-border-strong bg-surface-overlay/50 flex items-center gap-2">
+                <input id={"resource-field-" + field.text("key")} ariaLabel={"Search " + field.text("label")} value={term} placeholder={"Search " + policies.length + (policies.length == 1 ? " option…" : " options…")}
+                    class="flex-1 bg-transparent text-sm text-on-surface-secondary" onInput={(v: string) => { term = v }} />
+                {chosen.length > 0 ? <span class="text-[11px] text-on-surface-faint">{"" + chosen.length + " selected"}</span> : null}
+            </div>
+            <div class="max-h-64 overflow-y-auto flex flex-col">
+                {matches.length == 0 ? <span class="p-3 text-xs text-on-surface-faint">No matches</span> : null}
+                {grouped(matches).map((group) => (
+                    <div class="flex flex-col shrink-0">
+                        {term == "" ? (
+                            <div class="px-3 py-1 bg-surface-overlay/30 border-b border-border flex items-center justify-between text-[10px] text-on-surface-faint">
+                                <span class="font-semibold tracking-wide">{toUpper(group.text("name"))}</span><span>{"" + group.rows("rows").length}</span>
+                            </div>
+                        ) : null}
+                        {group.rows("rows").map((policy) => (<Policy policy={policy} on={includes(chosen, policy.text("id"))} locked={locked} toggle={() => { edit(toggled(value, policy.text("id"))) }} />))}
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}

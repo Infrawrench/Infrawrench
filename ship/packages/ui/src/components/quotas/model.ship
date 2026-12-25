@@ -1,0 +1,114 @@
+import { jsonSubArray, jsonField, jsonFieldKind } from "std/json"
+import { splitOrEmpty } from "std/str"
+import { measureText } from "std/app"
+import { max, min, parseNumber } from "std/math"
+import { orgRequest } from "../organization"
+import { quotaTable } from "./readings"
+
+// Keep the utilization column flexible. Other columns use the widest content
+// of the visible rows, including the smaller labels on either side of a bar.
+export struct QuotaColumns {
+    name: number
+    context: number
+    amount: number
+    percent: number
+    trend: number
+    action: number
+}
+
+export struct QuotaGroup {
+    title: string
+    subtitle: string
+    count: string
+    rows: string[]
+    widths: QuotaColumns
+}
+
+export func loadFeed(org: string, token: string, runway: bool) string {
+    data := orgRequest(org,token,"GET",runway ? "/quotas/runway" : "/quotas","")
+    if jsonField(data,"error") != "" { return data }
+    if jsonFieldKind(data,"rows") != "array" { return "{\"error\":\"Invalid usage readings.\"}" }
+    return quotaTable(data,runway)
+}
+
+func amountWidth(row: string) number {
+    return measureText(jsonField(row,"used") + " " + jsonField(row,"total"),14,400)
+}
+
+func wordWidth(name: string) number {
+    var width = 0
+    for word in splitOrEmpty(name," ") {
+        width = max(width,measureText(word,14,500))
+    }
+    return width
+}
+
+export func quotaContext(row: string, group: string) string {
+    return group == "account" ? jsonField(row,"service") : jsonField(row,"accountName")
+}
+
+func quotaWidths(rows: string[], group: string) QuotaColumns {
+    var name = 0
+    var context = 0
+    var amount = 0
+    var percent = 0
+    var trend = 0
+    var action = 0
+    for row in rows {
+        region := jsonField(row,"region")
+        // Reserve the gap, pill padding and first unbreakable part of a region.
+        chip := region == "" ? 0 : measureText(region,11,400) + 18
+        prefix := splitOrEmpty(region,"-")
+        first := prefix.length > 1 ? measureText(prefix[0] + "-",11,400) + 17 : chip
+        name = max(name,max(wordWidth(jsonField(row,"name")) + first,chip))
+        context = max(context,measureText(quotaContext(row,group),12,400))
+        amount = max(amount,amountWidth(row))
+        percent = max(percent,measureText(jsonField(row,"percent"),14,500))
+        trend = max(trend,measureText(jsonField(row,"trend"),12,400))
+        action = max(action,measureText(jsonField(row,"action"),11,400))
+    }
+    return QuotaColumns { name: min(260,name) + 33, context: context + 25, amount: amount + 25, percent: percent + 25, trend: trend + 25, action: action + 33 }
+}
+
+export func groupsFor(view: string, mode: string, risk: bool) QuotaGroup[] {
+    rows := jsonSubArray(view,"rows")
+    var groups: QuotaGroup[] = []
+    for group in jsonSubArray(view,mode) {
+        var visible: string[] = []
+        for index in jsonSubArray(group,"indices") {
+            row := rows[parseNumber(index)]
+            if !risk || jsonField(row,"status") != "ok" { visible.push(row) }
+        }
+        if visible.length > 0 {
+            groups.push(QuotaGroup {
+                title: jsonField(group,"title"), subtitle: jsonField(group,"subtitle"),
+                count: "" + visible.length + (visible.length == 1 ? " quota" : " quotas"),
+                rows: visible, widths: quotaWidths(visible,mode)
+            })
+        }
+    }
+    return groups
+}
+
+export func runwayRows(view: string, risk: bool) string[] {
+    var visible: string[] = []
+    for row in jsonSubArray(view,"rows") {
+        if !risk || jsonField(row,"status") != "ok" { visible.push(row) }
+    }
+    return visible
+}
+
+export func runwayWidths(rows: string[]) QuotaColumns {
+    var name = measureText("Resource",12,400)
+    var usage = measureText("Usage",12,400)
+    var amount = measureText("Of limit",12,400)
+    var eta = measureText("Runway",12,400)
+    for row in rows {
+        name = max(name,measureText(jsonField(row,"displayName"),14,500) + 8 + measureText(jsonField(row,"accountName"),12,400))
+        usage = max(usage,measureText(jsonField(row,"usage") + (jsonField(row,"monthly") == "true" ? " monthly" : ""),12,400))
+        source := jsonField(row,"source")
+        amount = max(amount,amountWidth(row) + (source == "" ? 0 : 4 + measureText(source,11,400)))
+        eta = max(eta,measureText(jsonField(row,"eta"),12,400))
+    }
+    return QuotaColumns { name: name + 33, context: usage + 25, amount: amount + 25, percent: 0, trend: eta + 33, action: 0 }
+}

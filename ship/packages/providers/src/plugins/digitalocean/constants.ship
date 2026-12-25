@@ -1,0 +1,66 @@
+import { jsonValue } from "std/json"
+import { len, substring } from "std/str"
+
+export func spacesRegions() string[] {
+    return [
+        "nyc3",
+        "sfo3",
+        "ams3",
+        "fra1",
+        "sgp1",
+        "syd1",
+        "sfo2",
+        "lon1",
+        "tor1",
+        "blr1",
+        "atl1",
+        "mkc1"
+    ]
+}
+
+func exactRegionInfo(slug: string) Json {
+    if slug == "nyc1" || slug == "nyc2" || slug == "nyc3" {
+        return Json { location: "New York City, USA", flag: "🇺🇸" }
+    }
+    if slug == "sfo1" || slug == "sfo2" || slug == "sfo3" {
+        return Json { location: "San Francisco, USA", flag: "🇺🇸" }
+    }
+    if slug == "atl1" { return Json { location: "Atlanta, USA", flag: "🇺🇸" } }
+    if slug == "ric1" { return Json { location: "Richmond, USA", flag: "🇺🇸" } }
+    if slug == "mkc1" { return Json { location: "Kansas City, USA", flag: "🇺🇸" } }
+    if slug == "mem1" { return Json { location: "Memphis, USA", flag: "🇺🇸" } }
+    if slug == "ams2" || slug == "ams3" {
+        return Json { location: "Amsterdam, Netherlands", flag: "🇳🇱" }
+    }
+    if slug == "fra1" { return Json { location: "Frankfurt, Germany", flag: "🇩🇪" } }
+    if slug == "lon1" { return Json { location: "London, UK", flag: "🇬🇧" } }
+    if slug == "tor1" { return Json { location: "Toronto, Canada", flag: "🇨🇦" } }
+    if slug == "blr1" { return Json { location: "Bangalore, India", flag: "🇮🇳" } }
+    if slug == "sgp1" { return Json { location: "Singapore", flag: "🇸🇬" } }
+    if slug == "syd1" { return Json { location: "Sydney, Australia", flag: "🇦🇺" } }
+    return jsonValue(null)
+}
+
+func prefixRegionInfo(prefix: string) Json {
+    if prefix == "nyc" { return Json { location: "New York City, USA", flag: "🇺🇸" } }
+    if prefix == "sfo" { return Json { location: "San Francisco, USA", flag: "🇺🇸" } }
+    if prefix == "atl" { return Json { location: "Atlanta, USA", flag: "🇺🇸" } }
+    if prefix == "ric" { return Json { location: "Richmond, USA", flag: "🇺🇸" } }
+    if prefix == "mkc" { return Json { location: "Kansas City, USA", flag: "🇺🇸" } }
+    if prefix == "mem" { return Json { location: "Memphis, USA", flag: "🇺🇸" } }
+    if prefix == "ams" { return Json { location: "Amsterdam, Netherlands", flag: "🇳🇱" } }
+    if prefix == "fra" { return Json { location: "Frankfurt, Germany", flag: "🇩🇪" } }
+    if prefix == "lon" { return Json { location: "London, UK", flag: "🇬🇧" } }
+    if prefix == "tor" { return Json { location: "Toronto, Canada", flag: "🇨🇦" } }
+    if prefix == "blr" { return Json { location: "Bangalore, India", flag: "🇮🇳" } }
+    if prefix == "sgp" { return Json { location: "Singapore", flag: "🇸🇬" } }
+    if prefix == "syd" { return Json { location: "Sydney, Australia", flag: "🇦🇺" } }
+    return jsonValue(null)
+}
+
+export func regionDisplay(slug: string) Json {
+    exact := exactRegionInfo(slug)
+    if exact.present() { return exact }
+    prefix := len(slug) >= 3 ? substring(slug, 0, 3) : slug
+    return prefixRegionInfo(prefix)
+}

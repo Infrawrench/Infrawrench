@@ -1,0 +1,132 @@
+import { chooseTextDocumentWithLimit } from "std/dialog"
+import { parseNumber } from "std/math"
+import { slice, includes } from "std/collections"
+import { toLower } from "std/str"
+import { strings } from "../records"
+import { parseCostCsv } from "../settings/costs/costCsv"
+import { metricMapping, metricBatch, metricLabels } from "./metricValuesModel"
+import { field, secondary, primary, AmountRow } from "./Labels"
+
+func columnNames(headers: string[]) Json {
+    var names = Json {}
+    for i, header := range headers {
+        names = names.set("" + i,"" + (i+1) + (header == "" ? "" : " · " + header))
+    }
+    return names
+}
+
+func Settings(plan: Json, headers: string[], forecast: bool, update: (next: Json) => void) {
+    columns := columnNames(headers)
+    labels := plan.get("labels")
+    choices := Json { date: "Day column", value: "Value column", label: "Label column (optional)" }
+    available := forecast ? ["date","value"] : ["date","value","label"]
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex items-center gap-2 text-sm">
+                <input type="checkbox" ariaLabel="The first row is a header" checked={plan.flag("header")} onChange={(checked: bool) => {
+                    update(metricMapping(checked ? headers : [],forecast).set("header",checked))
+                }} />
+                <span>The first row is a header</span>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+                {available.map((key) => (
+                    <div class="flex flex-col gap-1 text-xs">
+                        <span>{choices.text(key)}</span>
+                        <select ariaLabel={choices.text(key)} class={field()} value={plan.text(key)} onChange={(id: string) => {
+                            update(plan.set(key,parseNumber(id)).set("labels",labels.dropKey(id)))
+                        }}>
+                            {key == "label" ? <option value="-1">None</option> : null}
+                            {columns.keys().map((id) => (<option value={id}>{columns.text(id)}</option>))}
+                        </select>
+                    </div>
+                ))}
+                <div class="flex flex-col gap-1 text-xs">
+                    <span>Date format</span>
+                    <select ariaLabel="Date format" class={field()} value={plan.text("format")}
+                        onChange={(value: string) => { update(plan.set("format",value)) }}>
+                        <option value="auto">YYYY-MM-DD (or an ISO timestamp)</option>
+                        <option value="mdy">MM/DD/YYYY</option>
+                        <option value="dmy">DD/MM/YYYY</option>
+                    </select>
+                </div>
+            </div>
+            {!forecast && columns.keys().length > 2 ? (
+                <div class="flex flex-col gap-2">
+                    <h4 class="text-sm font-medium">Label columns</h4>
+                    {columns.keys().map((id) => includes([plan.text("date"),plan.text("value"),plan.text("label")],id) ? null : (
+                        <div class="flex items-center gap-2 text-xs">
+                            <input ariaLabel={"Include " + columns.text(id)} type="checkbox" checked={labels.get(id).present()} onChange={(checked: bool) => {
+                                update(plan.set("labels",checked ? labels.set(id,toLower(headers[parseNumber(id)])) : labels.dropKey(id)))
+                            }} />
+                            <span class="flex-1">{columns.text(id)}</span>
+                            {labels.get(id).present() ? <input ariaLabel={"Label key for " + columns.text(id)} class={field()} value={labels.text(id)}
+                                onInput={(value) => { update(plan.set("labels",labels.set(id,value))) }} /> : null}
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func MetricUpload(metric: Json, forecast: bool, cancel: () => void, save: (job: Json) => void) {
+    var table = Json {}
+    var plan = Json {}
+    var job = Json {}
+    var fileName = ""
+    var busy = false
+    var failure = ""
+    update := (value: Json) => {
+        plan = value
+        job = metricBatch(metric.text("id"),forecast,table,value)
+    }
+    pick := () => {
+        if busy { return }
+        busy = true
+        spawn (() => {
+            document := chooseTextDocumentWithLimit(".csv,.tsv,.txt,text/csv",10485760)
+            busy = false
+            if document.length == 0 { return }
+            failure = ""
+            fileName = ""
+            if document.length != 3 || document[0] != "ok" { failure = "Choose a readable CSV file up to 10 MB."; return }
+            parsed := parseCostCsv(document[2])
+            headers := strings(parsed.rows("headers"))
+            if headers.length < 2 { failure = "Choose a file with at least two columns."; return }
+            table = parsed
+            fileName = document[1]
+            update(metricMapping(headers,forecast))
+        })()
+    }
+    values := job.get("body").rows("values")
+    title := (forecast ? "Upload forecasted values for " : "Upload a CSV for ") + metric.text("name")
+    return (
+        <div role="region" ariaLabel={title} class="flex flex-col gap-3 rounded-xl border border-border p-4 bg-surface-raised">
+            <h3 class="text-base font-semibold">{title}</h3>
+            <p class="text-sm whitespace-normal">{forecast ? "Send one planned value per day. An existing forecast for the same day will be replaced." :
+                "A day with the same labels replaces the previous value. Different labels on the same day are separate values."}</p>
+            <div class="flex items-center gap-2">
+                <button class={secondary()} disabled={busy} onClick={pick}>CSV file</button>
+                <span class="text-sm">{fileName}</span>
+            </div>
+            {fileName != "" ? (
+                <div class="flex flex-col gap-3">
+                    <Settings plan={plan} headers={strings(table.rows("headers"))} forecast={forecast} update={update} />
+                    {job.text("error") != "" ? <span role="alert" class="text-danger text-sm whitespace-normal">{job.text("error")}</span> :
+                        <div class="flex flex-col">
+                            <h4 class="text-sm font-medium">{"Preview · " + values.length + (values.length == 1 ? " value" : " values")}</h4>
+                            {slice(values,0,5).map((item) => (
+                                <AmountRow label={item.text("date")} value={item.text("value")} note={metric.text("unit")}
+                                    detail={item.text("label") != "" ? item.text("label") : metricLabels(item.get("labels"))} />
+                            ))}
+                        </div>}
+                </div>
+            ) : null}
+            {failure != "" ? <span role="alert" class="text-danger text-sm">{failure}</span> : null}
+            <div class="flex gap-2 justify-end">
+                <button class={secondary()} disabled={busy} onClick={cancel}>Cancel</button>
+                <button class={primary()} disabled={fileName == "" || busy || values.length == 0 || job.text("error") != ""} onClick={() => { save(job) }}>Upload</button>
+            </div>
+        </div>
+    )
+}

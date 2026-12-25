@@ -1,0 +1,101 @@
+import { jsonValue } from "std/json"
+import { substring, len } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+
+func toNum(val: Json) number {
+    if val.kind() == "number" { return val.asNum() }
+    if val.kind() == "string" && val.asText() != "" { return parseNumber(val.asText()) }
+    return 0
+}
+
+export func invoicesToCostRows(invoices: Json[], dateRange: Json) Json[] {
+    fromDate := dateRange.text("fromDate")
+    fromMonthStart := (len(fromDate) >= 7 ? substring(fromDate, 0, 7) : fromDate) + "-01"
+    toDate := dateRange.text("toDate")
+
+    var keys: string[] = []
+    var totals = Json {}
+
+    addRow := (row: Json) => {
+        amt := row.num("amount")
+        if !finite(amt) || amt == 0 { return }
+        chargeType := row.text("chargeType") != "" ? row.text("chargeType") : "usage"
+        key := row.text("date") + "|" + row.text("service") + "|" + row.text("resourceId") + "|" + chargeType
+        if totals.get(key).exists() {
+            cur := totals.get(key)
+            totals = totals.set(key, cur.set("amount", jsonValue(cur.num("amount") + amt)))
+        } else {
+            keys.push(key)
+            totals = totals.set(key, row)
+        }
+    }
+
+    for inv in invoices {
+        periodStart := inv.text("period_start")
+        date := len(periodStart) >= 10 ? substring(periodStart, 0, 10) : periodStart
+        if date == "" || date < fromMonthStart || date > toDate { continue }
+        invStatus := inv.text("status")
+
+        for item in inv.rows("invoice_items") {
+            cluster := item.get("cluster")
+            clusterId := cluster.text("id")
+            clusterName := cluster.text("name")
+            clusterPlan := cluster.text("plan")
+            clusterCloud := cluster.text("cloud_provider")
+            regions := cluster.rows("regions")
+            firstRegion := regions.length > 0 ? regions[0].text("name") : ""
+
+            for li in item.rows("line_items") {
+                totalObj := li.get("total")
+                currency := totalObj.text("currency") != "" ? totalObj.text("currency") : "USD"
+                if currency != "USD" { continue }
+                var tags = Json {
+                    cluster: clusterName,
+                    invoiceStatus: invStatus
+                }
+                if clusterPlan != "" { tags = tags.set("plan", jsonValue(clusterPlan)) }
+                if clusterCloud != "" { tags = tags.set("cloud", jsonValue(clusterCloud)) }
+                var row = Json {
+                    date,
+                    service: li.text("description"),
+                    resourceId: clusterId,
+                    tags,
+                    currency: "USD",
+                    amount: toNum(totalObj.get("amount")),
+                    chargeType: "usage"
+                }
+                if firstRegion != "" { row = row.set("region", jsonValue(firstRegion)) }
+                if li.get("quantity").kind() == "number" {
+                    row = row.set("usageAmount", li.get("quantity"))
+                }
+                if li.get("quantity_unit").kind() == "string" {
+                    row = row.set("usageUnit", li.get("quantity_unit"))
+                }
+                addRow(row)
+            }
+        }
+
+        for adj in inv.rows("adjustments") {
+            amtObj := adj.get("amount")
+            currency := amtObj.text("currency") != "" ? amtObj.text("currency") : "USD"
+            if currency != "USD" { continue }
+            amount := toNum(amtObj.get("amount"))
+            addRow(Json {
+                date,
+                service: adj.text("name"),
+                tags: Json { invoiceStatus: invStatus },
+                currency: "USD",
+                amount,
+                chargeType: amount < 0 ? "credit" : "adjustment"
+            })
+        }
+    }
+
+    var out: Json[] = []
+    for k in keys {
+        r := totals.get(k)
+        rounded := round(r.num("amount") * 1000000) / 1000000
+        out.push(r.set("amount", jsonValue(rounded)))
+    }
+    return out
+}

@@ -1,0 +1,120 @@
+import { toUpper } from "std/str"
+import { profileDate } from "@infrawrench/ship-ui-core/profile"
+import { device, sessionDetails, canRevoke, deletionAllowed } from "./model"
+
+func FactorList(items: Json, busy: bool, act: (request: Json) => void) {
+    return (
+        items.text("error") != "" ? (
+            <span class="text-xs text-danger whitespace-normal">{items.text("error")}</span>
+        ) : items.kind() != "array" ? (
+            <span class="text-xs text-on-surface-faint">Loading…</span>
+        ) : items.list().length == 0 ? (
+            <span class="text-sm text-on-surface-muted whitespace-normal">No authenticator apps yet. Your account is protected by your sign-in method alone.</span>
+        ) : (
+            <div class="flex flex-col border border-border rounded-lg">
+                {items.list().map((factor, index) => (
+                    <div class={index == 0 ? "flex items-center justify-between px-3 py-2" : "flex items-center justify-between px-3 py-2 border-t border-border/50"}>
+                        <div class="flex flex-col min-w-0">
+                            <span class="text-sm text-on-surface-secondary">{factor.text("totpUser") == "" ? "Authenticator app" : factor.text("totpUser")}</span>
+                            <span class="text-xs text-on-surface-muted">{toUpper(factor.text("type")) + " · added " + profileDate(factor.text("createdAt"))}</span>
+                        </div>
+                        <button disabled={busy} class="text-xs text-danger hover:text-danger-strong" onClick={() => { act(Json { kind: "remove", id: factor.text("id") }) }}>Remove</button>
+                    </div>
+                ))}
+            </div>
+        )
+    )
+}
+
+func SessionList(items: Json, busy: bool, act: (request: Json) => void) {
+    return (
+        items.text("error") != "" ? (
+            <span class="text-xs text-danger whitespace-normal">{items.text("error")}</span>
+        ) : items.kind() != "array" ? (
+            <span class="text-xs text-on-surface-faint">Loading…</span>
+        ) : items.list().length == 0 ? (
+            <span class="text-sm text-on-surface-muted">No active sessions.</span>
+        ) : (
+            <div class="flex flex-col border border-border rounded-lg">
+                {items.list().map((row, index) => (
+                    <div class={index == 0 ? "flex items-center justify-between gap-3 px-3 py-2" : "flex items-center justify-between gap-3 px-3 py-2 border-t border-border/50"}>
+                        <div class="flex flex-col flex-1 min-w-0">
+                            <div class="flex items-center gap-2">
+                                <span class="text-sm text-on-surface-secondary truncate" title={row.text("userAgent")}>{device(row.text("userAgent"))}</span>
+                                {row.flag("current") ? <span class="text-xs text-success">This device</span> : null}
+                            </div>
+                            <span class="text-xs text-on-surface-muted truncate">{sessionDetails(row)}</span>
+                        </div>
+                        {!row.flag("current") ? (
+                            <button class="text-xs text-danger hover:text-danger-strong" disabled={busy} onClick={() => { act(Json { kind: "revoke", id: row.text("id") }) }}>Sign out</button>
+                        ) : null}
+                    </div>
+                ))}
+            </div>
+        )
+    )
+}
+
+export func SecurityCards(data: Json, act: (request: Json) => void) {
+    busy := data.text("busy") != ""
+    return (
+        <div class="flex flex-col gap-4">
+            <div class="border border-border rounded-xl p-5 flex flex-col">
+                <div class="flex items-start justify-between gap-4 mb-3">
+                    <div class="flex flex-col gap-1">
+                        <span class="text-sm font-semibold text-on-surface-secondary">Two-factor authentication</span>
+                        <span class="text-xs text-on-surface-muted max-w-md whitespace-normal">Add a time-based one-time code from an authenticator app as a second step when you sign in.</span>
+                    </div>
+                    <button class="px-3 py-1.5 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg shrink-0"
+                        disabled={busy} onClick={() => { act(Json { kind: "enroll" }) }}>Add authenticator app</button>
+                </div>
+                {data.text("factorError") != "" ? <span class="text-xs text-danger mb-2">{data.text("factorError")}</span> : null}
+                <FactorList items={data.get("factors")} busy={busy} act={act} />
+            </div>
+            <div class="border border-border rounded-xl p-5 flex flex-col">
+                <div class="flex items-start justify-between gap-4 mb-3">
+                    <div class="flex flex-col gap-1">
+                        <span class="text-sm font-semibold text-on-surface-secondary">Active sessions</span>
+                        <span class="text-xs text-on-surface-muted max-w-md whitespace-normal">Everywhere you're signed in: web, desktop, CLI and mobile.</span>
+                    </div>
+                    {canRevoke(data,"") ? (
+                        <button class="px-3 py-1.5 text-sm font-medium border border-border hover:bg-surface-overlay disabled:opacity-50 text-on-surface-secondary rounded-lg shrink-0"
+                            disabled={busy} onClick={() => { act(Json { kind: "others" }) }}>{data.text("busy") == "others" ? "Signing out…" : "Sign out other sessions"}</button>
+                    ) : null}
+                </div>
+                {data.text("sessionError") != "" ? <span class="text-xs text-danger mb-2">{data.text("sessionError")}</span> : null}
+                <SessionList items={data.get("sessions")} busy={busy} act={act} />
+            </div>
+        </div>
+    )
+}
+
+export func DeleteCard(data: Json, act: (request: Json) => void) {
+    preview := data.get("preview")
+    blocked := preview.rows("blockers").length > 0
+    affected := blocked ? preview.rows("blockers") : preview.rows("organizationsToDelete")
+    plural := affected.length != 1
+    enabled := data.text("busy") == "" && deletionAllowed(preview)
+    return (
+        <div class="border border-red-500/30 rounded-xl p-5 flex flex-col">
+            <span class="text-sm font-semibold text-on-surface-secondary mb-1">Delete account</span>
+            <span class="text-xs text-on-surface-tertiary mb-3 whitespace-normal">Permanently deletes your account, your SSH and API keys, your chat history, and your membership of every organization. This cannot be undone.</span>
+            {preview.text("error") != "" ? <span class="text-xs text-danger mb-3">{preview.text("error")}</span> : null}
+            {affected.length > 0 ? (
+                <div class="mb-3 rounded-lg border border-border bg-surface-overlay p-3 flex flex-col">
+                    <span class="text-xs text-on-surface-secondary mb-2 whitespace-normal">
+                        {blocked ? "You are the only owner of " + (plural ? "these organizations" : "an organization") + " that other people belong to. Promote another owner in Settings → Team, then come back."
+                            : "You are the only member of " + (plural ? "these organizations, so they" : "this organization, so it") + " will be deleted too, along with everything in " + (plural ? "them" : "it") + ". Any active subscription is cancelled."}
+                    </span>
+                    <div class="flex flex-col gap-1">
+                        {affected.map((org) => (
+                            <span class="text-xs text-on-surface-tertiary">{org.text("name") + (blocked ? ": " + org.get("memberCount").asText() + " members" : "")}</span>
+                        ))}
+                    </div>
+                </div>
+            ) : null}
+            <button class="self-start px-3 py-1.5 text-sm font-medium bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white rounded-lg" disabled={!enabled}
+                onClick={() => { if enabled { act(Json { kind: "confirm" }) } }}>Delete account</button>
+        </div>
+    )
+}

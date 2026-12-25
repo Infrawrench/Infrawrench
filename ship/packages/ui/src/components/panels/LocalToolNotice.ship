@@ -1,0 +1,65 @@
+// Desktop panels use distinct local-mode explanations and layouts.
+func localNotice(key: string) string {
+    if key == "vulnerabilities" { return "Vulnerability findings are a cloud feature: the cloud poller collects them from each provider's scanner, and a local workspace has no poller. Sign in to an organization to see what is running with a known vulnerability." }
+    if key == "compliance" { return "Compliance is a cloud feature: its evidence is your organization's audit log, access decisions, scanner findings and restore drills, and a local workspace has none of them. Sign in to an organization to map that evidence to SOC 2 and ISO 27001 controls and export an evidence pack." }
+    if key == "backups" { return "Backup coverage is a cloud feature. Sign in to an organization to see which resources are recoverable." }
+    if key == "wallboard" { return "The wallboard is a cloud feature. Sign in to an organization to use it." }
+    if key == "calendar" { return "The operations calendar is a cloud feature. Sign in to an organization to use it." }
+    if key == "runbooks" { return "Runbooks are a cloud feature. Sign in to an organization to use them." }
+    if key == "query-monitors" { return "Query monitors run on a cloud schedule. Sign in to an organization to use them." }
+    if key == "cost-reports" { return "Cost reports live in Infrawrench Cloud. Sign in and pick an organization to see them." }
+    if key == "cost-canvases" { return "Canvases live in Infrawrench Cloud. Sign in and pick an organization to see them." }
+    if key == "k8s-efficiency" { return "Kubernetes efficiency reports live in Infrawrench Cloud. Sign in and pick an organization to see them." }
+    if key == "invoices" { return "Invoices live in Infrawrench Cloud. Sign in and pick an organization to see them." }
+    if key == "price-catalog" { return "The price catalog requires cloud mode: sign in to sync." }
+    if key == "migration-estimates" { return "Migration estimates live in Infrawrench Cloud. Sign in and pick an organization to see them." }
+    if key == "metric-alerts" { return "Metric alerts require cloud mode: sign in to sync." }
+    if key == "probes" { return "Synthetic probes require cloud mode: sign in to sync." }
+    if key == "heartbeats" { return "Heartbeats require cloud mode: sign in to sync." }
+    if key == "slos" { return "SLOs require cloud mode: sign in to sync." }
+    if key == "incidents" { return "Incidents require cloud mode: sign in to sync." }
+    if key == "status-pages" { return "Status pages require cloud mode: sign in to sync." }
+    if key == "services" { return "Services require cloud mode: sign in to sync." }
+    if key == "changes" { return "The change timeline is recorded by Infrawrench Cloud. Sign in to an organization to see it." }
+    if key == "iac" { return "Reconciliation compares your Terraform state against resources synced by Infrawrench Cloud. Sign in to an organization to use it." }
+    if key == "resource-reports" { return "Resource reports live in Infrawrench Cloud. Sign in and pick an organization to see them." }
+    if key == "quotas" { return "The quota radar requires cloud mode: sign in to sync." }
+    if key == "jit-access" { return "Just-in-time access needs Infrawrench Cloud. Sign in to an organization to request or approve access." }
+    if key == "offboarding" { return "Offboarding requires cloud mode: sign in to sync." }
+    if key == "ci" { return "CI requires cloud mode: sign in to sync." }
+    if key == "delivery" { return "Delivery metrics require cloud mode: sign in to sync." }
+    if key == "environments" { return "Ephemeral environments require cloud mode: sign in to sync." }
+    if key == "env-files" { return "Environment files require cloud mode: sign in to sync." }
+    return "Sign in to an organization to use this tool."
+}
+
+func localHeading(key: string) string {
+    if key == "vulnerabilities" { return "Vulnerabilities" }
+    if key == "compliance" { return "Compliance" }
+    if key == "backups" { return "Backups" }
+    if key == "wallboard" { return "Wallboard" }
+    if key == "calendar" { return "Calendar" }
+    if key == "runbooks" { return "Runbooks" }
+    if key == "query-monitors" { return "Query monitors" }
+    if key == "changes" { return "Changes" }
+    if key == "iac" { return "Infrastructure as Code" }
+    return ""
+}
+
+export func LocalToolNotice(toolKey: string) {
+    title := localHeading(toolKey)
+    if title != "" {
+        return (
+            <div class="flex-1 flex flex-col overflow-y-auto p-6">
+                <h1 class="text-xl font-semibold mb-1">{title}</h1>
+                <p class="text-sm text-on-surface-muted whitespace-normal">{localNotice(toolKey)}</p>
+            </div>
+        )
+    }
+    if toolKey == "cost-reports" || toolKey == "cost-canvases" || toolKey == "k8s-efficiency" || toolKey == "migration-estimates" || toolKey == "invoices" || toolKey == "resource-reports" {
+        return <div class="flex-1 flex items-center justify-center px-8 text-center text-sm text-on-surface-faint">{localNotice(toolKey)}</div>
+    }
+    return <div class="p-6 text-sm text-on-surface-faint">{localNotice(toolKey)}</div>
+}
+
+// Desktop keeps the time window selectable in local mode. There is no report to export.

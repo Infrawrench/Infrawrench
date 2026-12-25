@@ -1,0 +1,131 @@
+import { jsonValue } from "std/json"
+import { len, substring } from "std/str"
+import { finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { dict } from "std/collections"
+import { isNotAvailable, readOvhList } from "./lists"
+
+const MAX_DETAILS_PER_BILL = 300
+
+func numVal(obj: Json, key: string) number {
+    if obj.kind() != "object" { return 0 }
+    v := obj.get(key)
+    return v.kind() == "number" && finite(v.asNum()) ? v.asNum() : 0
+}
+
+export func fetchOvhCostData(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    range: Json
+) Json {
+    fromDate := range.text("fromDate")
+    toDate := range.text("toDate")
+    totals := dict<Json>()
+    var order: string[] = []
+
+    addRow := (date: string, service: string, currency: string, amount: number) => {
+        if !finite(amount) || amount == 0 { return }
+        key := date + " " + service + " " + currency
+        if totals.has(key) {
+            prev := totals.getOr(key, Json {})
+            totals.put(key, prev.set("amount", jsonValue(prev.num("amount") + amount)))
+        } else {
+            totals.put(key, Json { date, service, currency, amount })
+            order.push(key)
+        }
+    }
+
+    // 1. Invoices issued inside the chunk.
+    qs := "date.from=" + encodeUrlComponent(fromDate + "T00:00:00Z") + "&date.to=" + encodeUrlComponent(toDate + "T23:59:59Z")
+    billPath := "/me/bill?" + qs
+    billListRes := readOvhList(ovhFetch(billPath, "GET", ""), billPath)
+    if !billListRes.flag("ok") { return billListRes }
+
+    for billIdVal in billListRes.rows("items") {
+        billId := billIdVal.asText()
+        encodedBill := encodeUrlComponent(billId)
+        billRes := ovhFetch("/me/bill/" + encodedBill, "GET", "")
+        if !billRes.flag("ok") { return billRes }
+        bill := billRes.get("body")
+        rawDate := bill.text("date")
+        date := len(rawDate) >= 10 ? substring(rawDate, 0, 10) : ""
+        if date == "" || date < fromDate || date > toDate { continue }
+
+        pwt := bill.get("priceWithoutTax")
+        billCurrency := pwt.kind() == "object" && pwt.text("currencyCode") != "" ? pwt.text("currencyCode") : "EUR"
+
+        var hasDetails = false
+        var staged: Json[] = []
+        dIdsRes := ovhFetch("/me/bill/" + encodedBill + "/details", "GET", "")
+        if !dIdsRes.flag("ok") {
+            if !isNotAvailable(dIdsRes) { return dIdsRes }
+        } else {
+            dIdsBody := dIdsRes.get("body")
+            dIds := dIdsBody.kind() == "array" ? dIdsBody.list() : []
+            if dIds.length > 0 && dIds.length <= MAX_DETAILS_PER_BILL {
+                var aborted = false
+                for detailIdVal in dIds {
+                    dRes := ovhFetch("/me/bill/" + encodedBill + "/details/" + encodeUrlComponent(detailIdVal.asText()), "GET", "")
+                    if !dRes.flag("ok") {
+                        if !isNotAvailable(dRes) { return dRes }
+                        aborted = true
+                        break
+                    }
+                    det := dRes.get("body")
+                    tp := det.get("totalPrice")
+                    svc := det.text("domain") != "" ? det.text("domain") : det.text("description")
+                    dCurr := tp.kind() == "object" && tp.text("currencyCode") != "" ? tp.text("currencyCode") : billCurrency
+                    staged.push(Json { service: svc, currency: dCurr, amount: numVal(tp, "value") })
+                }
+                if !aborted { hasDetails = true }
+            }
+        }
+
+        if hasDetails {
+            for line in staged {
+                addRow(date, line.text("service"), line.text("currency"), line.num("amount"))
+            }
+        } else {
+            addRow(date, "", billCurrency, numVal(pwt, "value"))
+        }
+    }
+
+    // 2. Unbilled in-progress period when chunk covers today.
+    todayIso := isoFromMillis(now())
+    today := len(todayIso) >= 10 ? substring(todayIso, 0, 10) : ""
+    if today != "" && today >= fromDate && today <= toDate {
+        cRes := readOvhList(ovhFetch("/me/consumption/usage/current", "GET", ""), "/me/consumption/usage/current")
+        if !cRes.flag("ok") {
+            if !isNotAvailable(cRes) { return cRes }
+        } else {
+            for tx in cRes.rows("items") {
+                rawBegin := tx.text("beginDate")
+                begin := len(rawBegin) >= 10 ? substring(rawBegin, 0, 10) : ""
+                date := begin != "" && begin >= fromDate && begin <= toDate ? begin : fromDate
+                txPrice := tx.get("price")
+                txCurrency := txPrice.kind() == "object" && txPrice.text("currencyCode") != "" ? txPrice.text("currencyCode") : "EUR"
+                svcIdText := tx.get("serviceId").present() && tx.get("serviceId").kind() != "null" ? tx.get("serviceId").asText() : ""
+                elements := tx.rows("elements")
+                if elements.length == 0 {
+                    addRow(date, svcIdText, txCurrency, numVal(txPrice, "value"))
+                    continue
+                }
+                for el in elements {
+                    svcName := el.text("planFamily") != "" ? el.text("planFamily") : (el.text("planCode") != "" ? el.text("planCode") : svcIdText)
+                    elPrice := el.get("price")
+                    elCurr := elPrice.kind() == "object" && elPrice.text("currencyCode") != "" ? elPrice.text("currencyCode") : txCurrency
+                    addRow(date, svcName, elCurr, numVal(elPrice, "value"))
+                }
+            }
+        }
+    }
+
+    var rows: Json[] = []
+    for k in order {
+        row := totals.getOr(k, Json {})
+        if row.num("amount") != 0 {
+            rows.push(row)
+        }
+    }
+    return Json { ok: true, rows }
+}

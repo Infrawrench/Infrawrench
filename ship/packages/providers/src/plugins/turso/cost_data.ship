@@ -1,0 +1,40 @@
+import { substring } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { dict } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { tursoFetch } from "./api"
+
+export func fetchTursoCostData(token: string, httpService: HttpHostServices, orgName: string, costRange: Json) Json {
+    res := tursoFetch(token, httpService, "GET", "/v1/organizations/" + pathEncode(orgName) + "/invoices?type=issued", "")
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), error: res.text("error") }
+    }
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    totals := dict<number>()
+    var orderedDates: string[] = []
+
+    for invoice in res.get("body").rows("invoices") {
+        dueDate := invoice.text("due_date")
+        date := substring(dueDate, 0, 10)
+        if date == "" || date < fromDate || date > toDate { continue }
+        amount := parseNumber(invoice.text("amount_due"))
+        if !finite(amount) || amount == 0 { continue }
+        if !totals.has(date) {
+            orderedDates.push(date)
+            totals.put(date, amount)
+        } else {
+            totals.put(date, totals.getOr(date, 0) + amount)
+        }
+    }
+
+    var rows: Json[] = []
+    for date in orderedDates {
+        amount := totals.getOr(date, 0)
+        if amount != 0 {
+            rows.push(Json { date, currency: "USD", amount })
+        }
+    }
+    return Json { ok: true, rows }
+}

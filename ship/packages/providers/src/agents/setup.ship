@@ -1,0 +1,98 @@
+import { readJson } from "std/json"
+import { contains } from "std/str"
+import { includes, map } from "std/collections"
+import { cloneable, validProject } from "@infrawrench/ship-agents/project"
+import { compatible } from "@infrawrench/ship-agents/policy/document"
+import { AgentContext, notify } from "./context"
+import { accessSettings } from "./settings"
+import { logStep, completed, workspaceName } from "./sessions"
+import { setupPlan } from "./plans"
+import { projectResources, resourcePlan } from "./resources"
+import { copyPreferences } from "./preferences"
+import { attach } from "./services"
+import { bootstrap, setupScript } from "./commands/bootstrap"
+import { installServer } from "./commands/server"
+import { installNibblets } from "./commands/nibblets"
+import { validBranch } from "./commands/transfer"
+import { install, endpoint, success } from "./transport"
+import { sendEnvironment, syncProject } from "./sync"
+
+func bootstrapCommand(row: Json, plan: Json) string {
+    access := accessSettings(row)
+    tool := access.text("tool")
+    surface := access.text("surface")
+    if surface == "nibblets" { return installNibblets() }
+    if surface == "t3-code" { return installServer(tool,workspaceName(row),access.get("t3Policy")) }
+    return bootstrap(tool,workspaceName(row),row.text("branch_name"),row.text("repo"),plan)
+}
+
+func setup(ctx: AgentContext, row: Json) string {
+    id := row.text("id")
+    access := accessSettings(row)
+    surface := access.text("surface")
+    terminal := surface == "terminal"
+    repo := row.text("repo")
+    name := workspaceName(row)
+    invalid := validProject(row.text("project_name"),name,repo,terminal)
+    if invalid != "" { return invalid }
+    if !validBranch(row.text("branch_name")) || !includes(["codex","claude-code"],access.text("tool")) { return "Invalid agent session." }
+    if surface == "t3-code" && !compatible(access.get("t3Policy"),access.text("tool"),access.text("t3Access")) {
+        return "The T3 Code policy does not fit this server."
+    }
+    var plan = readJson(row.text("setup_plan_json"))
+    if plan.text("source") == "" {
+        plan = setupPlan(ctx,access,repo,name)
+        if plan.text("error") != "" { return plan.text("error") }
+    }
+    if !plan.get("resourceTargets").present() {
+        plan = resourcePlan(ctx,plan)
+        if plan.text("error") != "" { return plan.text("error") }
+    }
+    env := projectResources(ctx,row,plan)
+    if env.text("error") != "" { return env.text("error") }
+    notify(ctx,"Waiting for VM SSH to become available.")
+    logStep(ctx,id,"Waiting for VM SSH to become available.","setting-up")
+    config := endpoint(ctx,row,true)
+    if config.text("error") != "" { return config.text("error") }
+    transfer := copyPreferences(ctx,row,config)
+    if transfer != "" { return transfer }
+    if !sendEnvironment(ctx,config,env.get("env")) { return "Could not upload the project environment." }
+    message := terminal ? "Installing coding tools and preparing workspace." :
+        surface == "t3-code" ? "Installing the T3 Code server and its agent CLI." : "Installing the Nibblets server."
+    notify(ctx,message)
+    logStep(ctx,id,message,"setting-up")
+    result := install(ctx,config,id,bootstrapCommand(row,plan),surface == "nibblets" ? 1200000 : 900000)
+    if !success(result) {
+        if result.text("error") != "" { return result.text("error") }
+        return result.num("code") == 124 ? "VM setup timed out. Retry setup." : "Could not install the agent or prepare its workspace. Check the VM and retry."
+    }
+    if surface == "nibblets" && contains(result.text("stderr"),"nibblets needs a restart") {
+        logStep(ctx,id,"Restart the VM before your first nibblet to turn on the memory controller.","")
+    }
+    if terminal && !cloneable(repo) {
+        problem := syncProject(ctx,row,config)
+        if problem != "" { return problem }
+    }
+    finished := "Repository setup complete."
+    logs := map(readJson(row.text("logs_json")).list(),(entry: Json) => entry.asText())
+    if terminal && !includes(logs,finished) {
+        script := install(ctx,config,id,setupScript(name),900000)
+        if !success(script) { return "The repository agent-setup script failed. Check the project on the VM before retrying." }
+        if !logStep(ctx,id,finished,"") { return "Could not record repository setup." }
+    }
+    return attach(ctx,row,config)
+}
+
+export func prepareSession(ctx: AgentContext, row: Json) string {
+    if completed(row) { return "" }
+    id := row.text("id")
+    if !logStep(ctx,id,"Preparing VM for coding session.","setting-up") { return "Could not save session progress." }
+    issue := setup(ctx,row)
+    if issue != "" {
+        logStep(ctx,id,"Setup failed: " + issue,"setting-up")
+        return issue
+    }
+    if !logStep(ctx,id,"Agent VM setup complete.","up") { return "Could not save session progress." }
+    notify(ctx,"Refreshing local resources…")
+    return ""
+}

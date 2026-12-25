@@ -1,0 +1,466 @@
+import { join, len } from "std/str"
+import { round, finite, fixed } from "std/math"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { jsonValue } from "std/json"
+import { hoursPerDay, formatMoney } from "./cost_model"
+import { formatGpus } from "./gpu"
+import { formatCores, formatMemory } from "./quantity"
+
+export func rightsizingNote() string {
+    return "This report diagnoses CPU and memory; it does not prescribe a new request value. Live " +
+        "usage is an instantaneous sample, and a request derived from one sample would be a guess " +
+        "dressed up as a recommendation. Use the numbers here to pick the workloads worth looking " +
+        "at, then size them against a peak you trust."
+}
+
+func isNum(j: Json) bool {
+    return j.kind() == "number" && finite(j.asNum())
+}
+
+func sumOrNull(values: Json[]) Json {
+    var total = 0
+    var saw = false
+    for v in values {
+        if !isNum(v) { continue }
+        total = total + v.asNum()
+        saw = true
+    }
+    return saw ? jsonValue(total) : jsonValue(null)
+}
+
+func ratioOrNull(hasUsed: bool, used: number, requested: number) Json {
+    if !hasUsed || !(requested > 0) { return jsonValue(null) }
+    return jsonValue(used / requested)
+}
+
+func rowFrom(source: Json, key: string, label: string, workloadKind: string) Json {
+    return Json {
+        key,
+        label,
+        namespace: source.text("namespace"),
+        workloadKind,
+        podCount: source.num("podCount"),
+        requests: source.get("requests"),
+        usage: source.get("usage"),
+        wasted: source.get("wasted"),
+        efficiency: source.get("efficiency"),
+        dailyCost: source.get("dailyCost"),
+        wastedDailyCost: source.get("wastedDailyCost"),
+        unknown: source.flag("usageUnknown"),
+        gpus: source.num("gpus"),
+        gpuDailyCost: source.get("gpuDailyCost"),
+        gpuUtilization: source.get("gpuUtilization"),
+        gpuWastedDailyCost: source.get("gpuWastedDailyCost"),
+        gpuUnknown: source.flag("gpuUsageUnknown")
+    }
+}
+
+export func totalWaste(row: Json) Json {
+    w := row.get("wastedDailyCost")
+    gw := row.get("gpuWastedDailyCost")
+    if !isNum(w) && !isNum(gw) { return jsonValue(null) }
+    return jsonValue((isNum(w) ? w.asNum() : 0) + (isNum(gw) ? gw.asNum() : 0))
+}
+
+func wasteTier(row: Json) number {
+    if isNum(totalWaste(row)) { return 0 }
+    return row.flag("unknown") ? 2 : 1
+}
+
+func compareByWaste(a: Json, b: Json) number {
+    ta := wasteTier(a)
+    tb := wasteTier(b)
+    if ta != tb { return ta - tb }
+    if ta == 0 {
+        wa := isNum(totalWaste(a)) ? totalWaste(a).asNum() : 0
+        wb := isNum(totalWaste(b)) ? totalWaste(b).asNum() : 0
+        if wb != wa { return wb - wa }
+        return compareText(a.text("key"), b.text("key"))
+    }
+    if ta == 1 {
+        ca := a.get("wasted").kind() == "object" ? a.get("wasted").num("cpuCores") : 0
+        cb := b.get("wasted").kind() == "object" ? b.get("wasted").num("cpuCores") : 0
+        if cb != ca { return cb - ca }
+        return compareText(a.text("key"), b.text("key"))
+    }
+    return compareText(a.text("key"), b.text("key"))
+}
+
+export func buildNodeGroups(cluster: Json, nodeAttrs: Json) Json[] {
+    wastedByNode := dict<Json[]>()
+    for pod in cluster.rows("pods") {
+        nName := pod.text("nodeName")
+        var list = wastedByNode.getOr(nName, [])
+        list.push(pod.get("wastedDailyCost"))
+        wastedByNode.put(nName, list)
+    }
+
+    groups := dict<Json>()
+    instSets := dict<string[]>()
+    nodeCostLists := dict<Json[]>()
+    idleLists := dict<Json[]>()
+    wastedLists := dict<Json[]>()
+
+    for node in cluster.rows("nodes") {
+        nName := node.text("name")
+        attrs := nodeAttrs.get(nName)
+        instType := (attrs.kind() == "object" && attrs.text("instanceType") != "") ? attrs.text("instanceType") : node.text("instanceType")
+        pool := attrs.kind() == "object" ? attrs.text("nodePool") : ""
+        label := pool != "" ? pool : (instType != "" ? instType : "unlabelled")
+        capType := attrs.kind() == "object" ? attrs.text("capacityType") : ""
+        key := label + "|" + capType
+
+        if !groups.has(key) {
+            groups.put(key, Json { key, label, nodePool: pool, capacityType: capType, nodeCount: 0 })
+        }
+        g := groups.getOr(key, Json {})
+        groups.put(key, g.set("nodeCount", jsonValue(g.num("nodeCount") + 1)))
+
+        if instType != "" {
+            var iset = instSets.getOr(key, [])
+            if !includes(iset, instType) {
+                iset.push(instType)
+                instSets.put(key, iset)
+            }
+        }
+        var ncl = nodeCostLists.getOr(key, [])
+        rateVal := node.get("hourlyRate")
+        ncl.push(isNum(rateVal) ? jsonValue(rateVal.asNum() * hoursPerDay()) : jsonValue(null))
+        nodeCostLists.put(key, ncl)
+
+        var idl = idleLists.getOr(key, [])
+        idleVal := node.get("hourlyIdleCost")
+        idl.push(isNum(idleVal) ? jsonValue(idleVal.asNum() * hoursPerDay()) : jsonValue(null))
+        idleLists.put(key, idl)
+
+        var wl = wastedLists.getOr(key, [])
+        for wv in wastedByNode.getOr(nName, []) { wl.push(wv) }
+        wastedLists.put(key, wl)
+    }
+
+    var rows: Json[] = []
+    for key in groups.keys() {
+        g := groups.getOr(key, Json {})
+        dailyNodeCost := sumOrNull(nodeCostLists.getOr(key, []))
+        dailyIdleCost := sumOrNull(idleLists.getOr(key, []))
+        types := sorted(instSets.getOr(key, []), (a: string, b: string) => compareText(a, b))
+        instStr := types.length == 0 ? "" : (types.length == 1 ? types[0] : "" + types.length + " types")
+        idleShare := (isNum(dailyIdleCost) && isNum(dailyNodeCost) && dailyNodeCost.asNum() > 0) ? jsonValue(dailyIdleCost.asNum() / dailyNodeCost.asNum()) : jsonValue(null)
+        rows.push(Json {
+            key,
+            label: g.text("label"),
+            nodePool: g.text("nodePool"),
+            capacityType: g.text("capacityType"),
+            instanceTypes: instStr,
+            nodeCount: g.num("nodeCount"),
+            dailyNodeCost,
+            dailyIdleCost,
+            idleShare,
+            wastedDailyCost: sumOrNull(wastedLists.getOr(key, []))
+        })
+    }
+
+    return sorted(rows, (a: Json, b: Json) => {
+        ia := isNum(a.get("dailyIdleCost")) ? a.num("dailyIdleCost") : -1
+        ib := isNum(b.get("dailyIdleCost")) ? b.num("dailyIdleCost") : -1
+        if ib != ia { return ib - ia }
+        if b.num("nodeCount") != a.num("nodeCount") { return b.num("nodeCount") - a.num("nodeCount") }
+        return compareText(a.text("key"), b.text("key"))
+    })
+}
+
+export func buildEfficiencyReport(
+    cluster: Json,
+    generatedAt: string,
+    namespaceFilter: string,
+    nodeAttrs: Json
+) Json {
+    scoped := namespaceFilter == ""
+    var nsRows: Json[] = []
+    for ns in cluster.rows("namespaces") {
+        if !scoped && ns.text("namespace") != namespaceFilter { continue }
+        nsRows.push(rowFrom(ns, ns.text("namespace"), ns.text("namespace"), ""))
+    }
+    var wRows: Json[] = []
+    for w in cluster.rows("workloads") {
+        if !scoped && w.text("namespace") != namespaceFilter { continue }
+        wRows.push(rowFrom(w, w.text("key"), w.text("workload"), w.text("workloadKind")))
+    }
+
+    namespaces := sorted(nsRows, (a: Json, b: Json) => compareByWaste(a, b))
+    workloads := sorted(wRows, (a: Json, b: Json) => compareByWaste(a, b))
+
+    var reqCpu = 0
+    var reqMem = 0
+    var anyUsage = false
+    var uCpu = 0
+    var uMem = 0
+    var wCpu = 0
+    var wMem = 0
+    var dailyCostList: Json[] = []
+    var wastedDailyList: Json[] = []
+    var gpusTotal = 0
+    var gpuDailyList: Json[] = []
+    var gpuWastedList: Json[] = []
+    var gpuWeight = 0
+    var gpuBusy = 0
+
+    for r in namespaces {
+        reqCpu = reqCpu + r.get("requests").num("cpuCores")
+        reqMem = reqMem + r.get("requests").num("memoryBytes")
+        if r.get("usage").kind() == "object" {
+            anyUsage = true
+            uCpu = uCpu + r.get("usage").num("cpuCores")
+            uMem = uMem + r.get("usage").num("memoryBytes")
+        }
+        if r.get("wasted").kind() == "object" {
+            wCpu = wCpu + r.get("wasted").num("cpuCores")
+            wMem = wMem + r.get("wasted").num("memoryBytes")
+        }
+        dailyCostList.push(r.get("dailyCost"))
+        wastedDailyList.push(r.get("wastedDailyCost"))
+        g := r.num("gpus")
+        gpusTotal = gpusTotal + g
+        gpuDailyList.push(r.get("gpuDailyCost"))
+        gpuWastedList.push(r.get("gpuWastedDailyCost"))
+        if isNum(r.get("gpuUtilization")) && g > 0 {
+            gpuWeight = gpuWeight + g
+            gpuBusy = gpuBusy + r.num("gpuUtilization") * g
+        }
+    }
+
+    var unknownWorkloads = 0
+    for w in workloads {
+        if w.flag("unknown") { unknownWorkloads = unknownWorkloads + 1 }
+    }
+
+    var gpuRightsizing: Json[] = []
+    clusterGpu := cluster.get("gpu")
+    for f in clusterGpu.rows("rightsizing") {
+        if scoped || f.text("namespace") == namespaceFilter {
+            gpuRightsizing.push(f)
+        }
+    }
+
+    totalUsage := anyUsage ? Json { cpuCores: uCpu, memoryBytes: uMem } : jsonValue(null)
+    totalWasted := anyUsage ? Json { cpuCores: wCpu, memoryBytes: wMem } : jsonValue(null)
+    hasClusterGpus := clusterGpu.num("nodeCount") > 0
+
+    return Json {
+        generatedAt,
+        currency: cluster.text("currency"),
+        measured: cluster.text("basis") == "usage-or-requests",
+        unknownWorkloads,
+        totalWorkloads: workloads.length,
+        partiallyPriced: cluster.rows("unpricedNodes").length > 0,
+        totals: Json {
+            requests: Json { cpuCores: reqCpu, memoryBytes: reqMem },
+            usage: totalUsage,
+            wasted: totalWasted,
+            efficiency: Json {
+                cpu: ratioOrNull(anyUsage, uCpu, reqCpu),
+                memory: ratioOrNull(anyUsage, uMem, reqMem)
+            },
+            dailyCost: sumOrNull(dailyCostList),
+            wastedDailyCost: sumOrNull(wastedDailyList),
+            dailyIdleCost: scoped ? cluster.get("dailyIdleCost") : jsonValue(null),
+            dailyUnattachedStorageCost: scoped ? cluster.get("storage").get("dailyUnattachedCost") : jsonValue(null),
+            gpus: gpusTotal,
+            gpuDailyCost: sumOrNull(gpuDailyList),
+            gpuUtilization: gpuWeight > 0 ? jsonValue(gpuBusy / gpuWeight) : jsonValue(null),
+            gpuWastedDailyCost: sumOrNull(gpuWastedList),
+            dailyIdleGpuCost: (scoped && hasClusterGpus) ? clusterGpu.get("dailyIdleCost") : jsonValue(null),
+            idleGpus: (scoped && hasClusterGpus) ? jsonValue(clusterGpu.num("idle")) : jsonValue(null)
+        },
+        namespaces,
+        workloads,
+        gpuRightsizing,
+        hasGpus: gpusTotal > 0 || (scoped && hasClusterGpus),
+        nodeGroups: (scoped && nodeAttrs.kind() == "object") ? buildNodeGroups(cluster, nodeAttrs) : []
+    }
+}
+
+export func formatCapacityType(value: string) string {
+    return value != "" ? value : "unknown"
+}
+
+export func formatEfficiencyCell(row: Json, dimension: string) string {
+    if row.flag("unknown") { return "unknown" }
+    val := row.get("efficiency").get(dimension)
+    if !isNum(val) { return "—" }
+    return "" + round(val.asNum() * 100) + "%"
+}
+
+export func formatPair(pair: Json, unknown: bool) string {
+    if unknown { return "unknown" }
+    if pair.kind() != "object" { return "—" }
+    return formatCores(pair.num("cpuCores")) + " CPU · " + formatMemory(pair.num("memoryBytes"))
+}
+
+export func formatGpuUtilizationCell(row: Json) string {
+    if !(row.num("gpus") > 0) { return "—" }
+    util := row.get("gpuUtilization")
+    if !isNum(util) { return "unknown" }
+    return "" + round(util.asNum() * 100) + "%"
+}
+
+export func formatGpuCell(row: Json) string {
+    return row.num("gpus") > 0 ? formatGpus(row.num("gpus")) : "—"
+}
+
+export func formatDaily(amount: Json, currency: string) string {
+    if !isNum(amount) { return "—" }
+    return formatMoney(amount.asNum(), currency) + "/day"
+}
+
+export func describeGpuFinding(finding: Json, currency: string) string {
+    p95 := "" + round(finding.num("p95Utilization") * 100) + "%"
+    mem := fixed(finding.num("peakMemoryMiB") / 1024, 1) + " GiB"
+    gpp := finding.num("gpusPerPod")
+    gpus := "" + gpp + " whole GPU" + (gpp == 1 ? "" : "s") + " per pod"
+    if finding.text("suggestion") == "mig" && finding.get("profile").kind() == "object" {
+        savingVal := finding.get("savingDailyCost")
+        saving := isNum(savingVal) ? ", about " + formatDaily(savingVal, currency) + " less" : ""
+        mult := gpp > 1 ? " (×" + gpp + ")" : ""
+        return gpus + ", p95 busy " + p95 + ", peak memory " + mem + ": fits MIG " +
+            finding.get("profile").text("name") + mult + saving
+    }
+    return gpus + ", p95 busy " + p95 + ", peak memory " + mem +
+        ": no MIG on this model; a time-sliced or MPS share would serve it"
+}
+
+func padCol(text: string, width: number) string {
+    if len(text) >= width { return text + " " }
+    var out = text
+    for len(out) < width {
+        out = out + " "
+    }
+    return out
+}
+
+func repeatChar(ch: string, n: number) string {
+    var out = ""
+    var i = 0
+    for i < n {
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+func appendReportSection(
+    lines: string[],
+    heading: string,
+    rows: Json[],
+    showKind: bool,
+    gpu: bool,
+    currency: string
+) void {
+    if rows.length == 0 { return }
+    lines.push(heading)
+    lines.push(
+        "  " + padCol("NAME", 34) + (showKind ? padCol("KIND", 13) : "") +
+        padCol("CPU", 9) + padCol("MEM", 9) +
+        (gpu ? padCol("GPU", 10) + padCol("GPU BUSY", 10) : "") +
+        padCol("WASTED/DAY", 13) + "COST/DAY"
+    )
+    for row in rows {
+        name := showKind ? row.text("namespace") + "/" + row.text("label") : row.text("label")
+        lines.push(
+            "  " + padCol(name, 34) + (showKind ? padCol(row.text("workloadKind"), 13) : "") +
+            padCol(formatEfficiencyCell(row, "cpu"), 9) + padCol(formatEfficiencyCell(row, "memory"), 9) +
+            (gpu ? padCol(formatGpuCell(row), 10) + padCol(formatGpuUtilizationCell(row), 10) : "") +
+            padCol(formatDaily(totalWaste(row), currency), 13) + formatDaily(row.get("dailyCost"), currency)
+        )
+    }
+    lines.push("")
+}
+
+export func formatEfficiencyReportText(report: Json, title: string) string {
+    var lines: string[] = []
+    currency := report.text("currency")
+    totals := report.get("totals")
+    measured := report.flag("measured")
+    gpu := report.flag("hasGpus")
+
+    lines.push(title)
+    lines.push(repeatChar("=", len(title)))
+    lines.push("Generated " + report.text("generatedAt"))
+    lines.push("")
+
+    lines.push("SUMMARY")
+    lines.push("  Requested            " + formatPair(totals.get("requests"), false))
+    lines.push("  Used                 " + formatPair(totals.get("usage"), !measured))
+    lines.push("  Unused (requested)   " + formatPair(totals.get("wasted"), !measured))
+    lines.push("  Attributed cost      " + formatDaily(totals.get("dailyCost"), currency))
+    lines.push("  Cost of unused       " + formatDaily(totals.get("wastedDailyCost"), currency))
+    if isNum(totals.get("dailyIdleCost")) {
+        lines.push("  Idle node capacity   " + formatDaily(totals.get("dailyIdleCost"), currency))
+    }
+    if isNum(totals.get("dailyUnattachedStorageCost")) {
+        lines.push("  Unattached storage   " + formatDaily(totals.get("dailyUnattachedStorageCost"), currency))
+    }
+    if gpu {
+        util := totals.get("gpuUtilization")
+        utilSuffix := isNum(util) ? " · " + round(util.asNum() * 100) + "% busy" : ""
+        lines.push("  GPUs requested       " + formatGpus(totals.num("gpus")) + utilSuffix)
+        lines.push("  GPU cost             " + formatDaily(totals.get("gpuDailyCost"), currency))
+        lines.push("  Requested GPU idle   " + formatDaily(totals.get("gpuWastedDailyCost"), currency))
+        if isNum(totals.get("dailyIdleGpuCost")) {
+            idleGpusVal := isNum(totals.get("idleGpus")) ? totals.num("idleGpus") : 0
+            lines.push("  Unrequested GPUs     " + formatDaily(totals.get("dailyIdleGpuCost"), currency) + " (" + formatGpus(idleGpusVal) + ")")
+        }
+    }
+    lines.push("")
+
+    appendReportSection(lines, "BY NAMESPACE (worst first)", report.rows("namespaces"), false, gpu, currency)
+    appendReportSection(lines, "BY WORKLOAD (worst first)", report.rows("workloads"), true, gpu, currency)
+
+    rsFindings := report.rows("gpuRightsizing")
+    if rsFindings.length > 0 {
+        lines.push("GPU RIGHT-SIZING (p95 over the history window)")
+        for finding in rsFindings {
+            lines.push("  " + finding.text("namespace") + "/" + finding.text("workload") + " (" + finding.text("workloadKind") + ")")
+            lines.push("    " + describeGpuFinding(finding, currency))
+        }
+        lines.push("")
+    }
+
+    nodeGroups := report.rows("nodeGroups")
+    if nodeGroups.length > 0 {
+        lines.push("BY NODE GROUP (most idle first)")
+        lines.push("  " + padCol("POOL", 26) + padCol("CAPACITY", 11) + padCol("NODES", 7) + padCol("IDLE", 7) + padCol("IDLE/DAY", 13) + "NODES/DAY")
+        for group in nodeGroups {
+            idleShareVal := group.get("idleShare")
+            idlePct := isNum(idleShareVal) ? "" + round(idleShareVal.asNum() * 100) + "%" : "—"
+            lines.push(
+                "  " + padCol(group.text("label"), 26) +
+                padCol(formatCapacityType(group.text("capacityType")), 11) +
+                padCol("" + group.num("nodeCount"), 7) +
+                padCol(idlePct, 7) +
+                padCol(formatDaily(group.get("dailyIdleCost"), currency), 13) +
+                formatDaily(group.get("dailyNodeCost"), currency)
+            )
+        }
+        lines.push("")
+    }
+
+    lines.push("NOTES")
+    lines.push("  Derived allocation, not a billed amount. The cluster's money is invoiced to the")
+    lines.push("  cloud account that owns the nodes; this is that bill, re-cut.")
+    if !measured {
+        lines.push("  metrics-server is not reporting, so nothing here is measured;")
+        lines.push("  efficiency figures read 'unknown'.")
+    } else if report.num("unknownWorkloads") > 0 {
+        lines.push("  " + report.num("unknownWorkloads") + " of " + report.num("totalWorkloads") + " workloads have no usage data and read 'unknown'.")
+    }
+    if report.flag("partiallyPriced") {
+        lines.push("  Some nodes have no hourly rate, so their workloads show waste without money.")
+    }
+    if gpu {
+        lines.push("  Wasted includes requested-but-idle GPU time where GPU utilization was measured.")
+    }
+    lines.push("  " + rightsizingNote())
+
+    return join(lines, "\n")
+}

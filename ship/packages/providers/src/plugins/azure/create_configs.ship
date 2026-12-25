@@ -1,0 +1,1039 @@
+import { jsonValue } from "std/json"
+import { replace } from "std/str"
+import { armBase, listAllPages } from "./http"
+import { azureRegions } from "./regions"
+import { extractResourceGroup, keyVaultApiVersion } from "./listers_shared"
+
+func fetchRgOptions(armGetFn: (url: string) => Json, subscriptionId: string) Json {
+    res := listAllPages(
+        armGetFn,
+        armBase() + "/subscriptions/" + subscriptionId + "/resourcegroups?api-version=2022-09-01"
+    )
+    if !res.flag("ok") { return res }
+    var opts: Json[] = []
+    for rg in res.rows("items") {
+        name := rg.text("name")
+        opts.push(Json { id: name, label: name })
+    }
+    return Json { ok: true, options: opts }
+}
+
+func simpleCreateConfig(armGetFn: (url: string) => Json, subscriptionId: string, nameLabel: string, description: string, includeRegion: bool) Json {
+    rgRes := fetchRgOptions(armGetFn, subscriptionId)
+    if !rgRes.flag("ok") { return rgRes }
+    var fields: Json[] = [
+        Json { key: "name", label: nameLabel, kind: "text", required: true, description },
+        Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") }
+    ]
+    if includeRegion {
+        fields.push(Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() })
+    }
+    return Json { ok: true, config: Json { fields } }
+}
+
+func flexibleDbCreateConfig(armGetFn: (url: string) => Json, subscriptionId: string, dbEngine: string, versions: string[]) Json {
+    rgRes := fetchRgOptions(armGetFn, subscriptionId)
+    if !rgRes.flag("ok") { return rgRes }
+    var verOpts: Json[] = []
+    for v in versions { verOpts.push(Json { id: v, label: v }) }
+    return Json {
+        ok: true,
+        config: Json {
+            fields: [
+                Json { key: "name", label: dbEngine + " Server Name", kind: "text", required: true, description: "Globally unique " + dbEngine + " server name" },
+                Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                Json { key: "version", label: dbEngine + " Version", kind: "select", required: true, defaultValue: versions[0], options: verOpts },
+                Json {
+                    key: "sku",
+                    label: "Compute Tier",
+                    kind: "size-picker",
+                    required: true,
+                    sizes: [
+                        Json { id: "Standard_B1ms", label: "B1ms", vcpus: 1, memoryMb: 2048, category: "Burstable" },
+                        Json { id: "Standard_B2s", label: "B2s", vcpus: 2, memoryMb: 4096, category: "Burstable" },
+                        Json { id: "Standard_B2ms", label: "B2ms", vcpus: 2, memoryMb: 8192, category: "Burstable" },
+                        Json { id: "Standard_D2ds_v4", label: "D2ds v4", vcpus: 2, memoryMb: 8192, category: "General Purpose" },
+                        Json { id: "Standard_D4ds_v4", label: "D4ds v4", vcpus: 4, memoryMb: 16384, category: "General Purpose" },
+                        Json { id: "Standard_D8ds_v4", label: "D8ds v4", vcpus: 8, memoryMb: 32768, category: "General Purpose" },
+                        Json { id: "Standard_E2ds_v4", label: "E2ds v4", vcpus: 2, memoryMb: 16384, category: "Memory Optimized" },
+                        Json { id: "Standard_E4ds_v4", label: "E4ds v4", vcpus: 4, memoryMb: 32768, category: "Memory Optimized" }
+                    ]
+                },
+                Json { key: "storageSizeGb", label: "Storage Size", kind: "disk-slider", required: true, minGb: 32, maxGb: 16384, defaultGb: 128, stepGb: 32 },
+                Json { key: "adminUsername", label: "Admin Username", kind: "text", required: true, defaultValue: "adminuser" },
+                Json { key: "adminPassword", label: "Admin Password", kind: "text", required: true, description: "Must meet Azure password complexity requirements" }
+            ]
+        }
+    }
+}
+
+func messagingNamespaceCreateConfig(armGetFn: (url: string) => Json, subscriptionId: string, label: string) Json {
+    rgRes := fetchRgOptions(armGetFn, subscriptionId)
+    if !rgRes.flag("ok") { return rgRes }
+    return Json {
+        ok: true,
+        config: Json {
+            fields: [
+                Json { key: "name", label: label + " Name", kind: "text", required: true, description: "Globally unique namespace name" },
+                Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                Json {
+                    key: "sku",
+                    label: "Pricing Tier",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "Standard",
+                    options: [
+                        Json { id: "Basic", label: "Basic" },
+                        Json { id: "Standard", label: "Standard" },
+                        Json { id: "Premium", label: "Premium" }
+                    ]
+                }
+            ]
+        }
+    }
+}
+
+export func getAzureCreateConfig(armGetFn: (url: string) => Json, subscriptionId: string, typeId: string) Json {
+    if typeId == "azure-app-registration" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "displayName", label: "Display Name", kind: "text", required: true, description: "Shown in the Entra ID portal. 1–120 chars." }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-resource-group" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Resource Group Name", kind: "text", required: true, description: "Name for the new resource group" },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-managed-identity" {
+        return simpleCreateConfig(armGetFn, subscriptionId, "Managed Identity Name", "Name for the user-assigned managed identity", true)
+    }
+    if typeId == "azure-dns-zone" {
+        return simpleCreateConfig(armGetFn, subscriptionId, "DNS Zone Name", "DNS zone name (e.g. example.com)", false)
+    }
+    if typeId == "azure-nsg" {
+        return simpleCreateConfig(armGetFn, subscriptionId, "NSG Name", "e.g. my-nsg", true)
+    }
+    if typeId == "azure-postgres-flexible" {
+        return flexibleDbCreateConfig(armGetFn, subscriptionId, "PostgreSQL", ["16", "15", "14", "13"])
+    }
+    if typeId == "azure-mysql-flexible" {
+        return flexibleDbCreateConfig(armGetFn, subscriptionId, "MySQL", ["8.0.21", "5.7"])
+    }
+    if typeId == "azure-service-bus" {
+        return messagingNamespaceCreateConfig(armGetFn, subscriptionId, "Service Bus Namespace")
+    }
+    if typeId == "azure-event-hub" {
+        return messagingNamespaceCreateConfig(armGetFn, subscriptionId, "Event Hub Namespace")
+    }
+
+    if typeId == "azure-vm" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "VM Name", kind: "text", required: true, description: "Name for the virtual machine" },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "size",
+                        label: "VM Size",
+                        kind: "size-picker",
+                        required: true,
+                        sizes: [
+                            Json { id: "Standard_B1s", label: "B1s", vcpus: 1, memoryMb: 1024, category: "Burstable" },
+                            Json { id: "Standard_B1ms", label: "B1ms", vcpus: 1, memoryMb: 2048, category: "Burstable" },
+                            Json { id: "Standard_B2s", label: "B2s", vcpus: 2, memoryMb: 4096, category: "Burstable" },
+                            Json { id: "Standard_B2ms", label: "B2ms", vcpus: 2, memoryMb: 8192, category: "Burstable" },
+                            Json { id: "Standard_B4ms", label: "B4ms", vcpus: 4, memoryMb: 16384, category: "Burstable" },
+                            Json { id: "Standard_D2s_v5", label: "D2s v5", vcpus: 2, memoryMb: 8192, category: "General purpose" },
+                            Json { id: "Standard_D4s_v5", label: "D4s v5", vcpus: 4, memoryMb: 16384, category: "General purpose" },
+                            Json { id: "Standard_D8s_v5", label: "D8s v5", vcpus: 8, memoryMb: 32768, category: "General purpose" },
+                            Json { id: "Standard_D16s_v5", label: "D16s v5", vcpus: 16, memoryMb: 65536, category: "General purpose" },
+                            Json { id: "Standard_D32s_v5", label: "D32s v5", vcpus: 32, memoryMb: 131072, category: "General purpose" },
+                            Json { id: "Standard_E2s_v5", label: "E2s v5", vcpus: 2, memoryMb: 16384, category: "Memory optimized" },
+                            Json { id: "Standard_E4s_v5", label: "E4s v5", vcpus: 4, memoryMb: 32768, category: "Memory optimized" },
+                            Json { id: "Standard_E8s_v5", label: "E8s v5", vcpus: 8, memoryMb: 65536, category: "Memory optimized" },
+                            Json { id: "Standard_F2s_v2", label: "F2s v2", vcpus: 2, memoryMb: 4096, category: "Compute optimized" },
+                            Json { id: "Standard_F4s_v2", label: "F4s v2", vcpus: 4, memoryMb: 8192, category: "Compute optimized" },
+                            Json { id: "Standard_F8s_v2", label: "F8s v2", vcpus: 8, memoryMb: 16384, category: "Compute optimized" }
+                        ]
+                    },
+                    Json {
+                        key: "image",
+                        label: "OS Image",
+                        kind: "image-picker",
+                        required: true,
+                        images: [
+                            Json { id: "Canonical:0001-com-ubuntu-server-jammy:22_04-lts:latest", label: "Ubuntu 22.04 LTS", family: "ubuntu", category: "Ubuntu" },
+                            Json { id: "Canonical:ubuntu-24_04-lts:server:latest", label: "Ubuntu 24.04 LTS", family: "ubuntu", category: "Ubuntu" },
+                            Json { id: "Canonical:0001-com-ubuntu-server-focal:20_04-lts:latest", label: "Ubuntu 20.04 LTS", family: "ubuntu", category: "Ubuntu" },
+                            Json { id: "Debian:debian-12:12:latest", label: "Debian 12", family: "debian", category: "Debian" },
+                            Json { id: "Debian:debian-11:11:latest", label: "Debian 11", family: "debian", category: "Debian" },
+                            Json { id: "RedHat:RHEL:9-lvm:latest", label: "RHEL 9", family: "rhel", category: "Red Hat" },
+                            Json { id: "RedHat:RHEL:8-lvm:latest", label: "RHEL 8", family: "rhel", category: "Red Hat" },
+                            Json { id: "OpenLogic:CentOS:7_9:latest", label: "CentOS 7.9", family: "centos", category: "CentOS" },
+                            Json { id: "SUSE:sles-15-sp5:gen2:latest", label: "SLES 15 SP5", family: "suse", category: "SUSE" },
+                            Json { id: "MicrosoftWindowsServer:WindowsServer:2022-datacenter-g2:latest", label: "Windows Server 2022", family: "windows", category: "Windows" },
+                            Json { id: "MicrosoftWindowsServer:WindowsServer:2019-datacenter-gensecond:latest", label: "Windows Server 2019", family: "windows", category: "Windows" }
+                        ]
+                    },
+                    Json { key: "bootDiskSizeGb", label: "Boot Disk Size", kind: "disk-slider", required: true, minGb: 30, maxGb: 4095, defaultGb: 64, stepGb: 1 },
+                    Json { key: "sshKey", label: "SSH Public Key", kind: "ssh-key-picker", required: false, description: "SSH public key for Linux VMs" },
+                    Json { key: "adminUsername", label: "Admin Username", kind: "text", required: true, defaultValue: "azureuser", description: "Username for the VM administrator account" },
+                    Json {
+                        key: "addExtraDisk",
+                        label: "Extra Managed Disk",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "None" },
+                            Json { id: "true", label: "Add an extra data disk" }
+                        ]
+                    },
+                    Json { key: "extraDiskSizeGb", label: "Extra Disk Size", kind: "disk-slider", required: false, minGb: 32, maxGb: 32767, defaultGb: 128, stepGb: 32, showWhen: Json { fieldKey: "addExtraDisk", fieldValue: "true" } },
+                    Json {
+                        key: "extraDiskSku",
+                        label: "Extra Disk SKU",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "Premium_LRS",
+                        options: [
+                            Json { id: "Standard_LRS", label: "Standard HDD" },
+                            Json { id: "StandardSSD_LRS", label: "Standard SSD" },
+                            Json { id: "Premium_LRS", label: "Premium SSD" }
+                        ],
+                        showWhen: Json { fieldKey: "addExtraDisk", fieldValue: "true" }
+                    },
+                    Json {
+                        key: "network",
+                        label: "Virtual Network",
+                        kind: "resource-picker",
+                        required: false,
+                        description: "Virtual network to attach the VM to",
+                        associationSources: [Json { pluginId: "azure", resourceTypeId: "azure-vnet", outputKey: "resourceId" }]
+                    },
+                    Json {
+                        key: "securityGroup",
+                        label: "Network Security Group (firewall)",
+                        kind: "resource-picker",
+                        required: false,
+                        description: "Apply an existing NSG to the VM. Leave blank to auto-create one.",
+                        associationSources: [Json { pluginId: "azure", resourceTypeId: "azure-nsg", outputKey: "resourceId" }]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-aks-cluster" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Cluster Name", kind: "text", required: true },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "kubernetesVersion",
+                        label: "Kubernetes Version",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "1.34",
+                        options: [
+                            Json { id: "1.35", label: "1.35" },
+                            Json { id: "1.34", label: "1.34" },
+                            Json { id: "1.33", label: "1.33" },
+                            Json { id: "1.32", label: "1.32" },
+                            Json { id: "1.31", label: "1.31" }
+                        ]
+                    },
+                    Json {
+                        key: "nodeSize",
+                        label: "Node VM Size",
+                        kind: "size-picker",
+                        required: true,
+                        defaultValue: "Standard_D2s_v5",
+                        sizes: [
+                            Json { id: "Standard_D2s_v5", label: "D2s v5", vcpus: 2, memoryMb: 8192, category: "General purpose" },
+                            Json { id: "Standard_D4s_v5", label: "D4s v5", vcpus: 4, memoryMb: 16384, category: "General purpose" },
+                            Json { id: "Standard_D8s_v5", label: "D8s v5", vcpus: 8, memoryMb: 32768, category: "General purpose" },
+                            Json { id: "Standard_E2s_v5", label: "E2s v5", vcpus: 2, memoryMb: 16384, category: "Memory optimized" },
+                            Json { id: "Standard_E4s_v5", label: "E4s v5", vcpus: 4, memoryMb: 32768, category: "Memory optimized" }
+                        ]
+                    },
+                    Json { key: "nodeCount", label: "Node Count", kind: "number", required: true, defaultValue: "2", minValue: 1, stepValue: 1 },
+                    Json { key: "osDiskSizeGb", label: "OS Disk Size", kind: "disk-slider", required: false, minGb: 30, maxGb: 1024, defaultGb: 100, stepGb: 10 },
+                    Json {
+                        key: "networkPlugin",
+                        label: "Network Plugin",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "azure",
+                        options: [
+                            Json { id: "kubenet", label: "kubenet" },
+                            Json { id: "azure", label: "azure (Azure CNI)" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-storage-account" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Storage Account Name", kind: "text", required: true, description: "Globally unique name (3-24 lowercase letters/numbers)" },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "sku",
+                        label: "Performance / Replication",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Standard_LRS",
+                        options: [
+                            Json { id: "Standard_LRS", label: "Standard LRS" },
+                            Json { id: "Standard_GRS", label: "Standard GRS" },
+                            Json { id: "Standard_ZRS", label: "Standard ZRS" },
+                            Json { id: "Standard_RAGRS", label: "Standard RA-GRS" },
+                            Json { id: "Premium_LRS", label: "Premium LRS" }
+                        ]
+                    },
+                    Json {
+                        key: "kind",
+                        label: "Kind",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "StorageV2",
+                        options: [
+                            Json { id: "StorageV2", label: "General Purpose v2" },
+                            Json { id: "BlobStorage", label: "Blob Storage" },
+                            Json { id: "BlockBlobStorage", label: "Block Blob Storage" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-cosmos-db" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Account Name", kind: "text", required: true, description: "Globally unique Cosmos DB account name" },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "kind",
+                        label: "API",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "GlobalDocumentDB",
+                        options: [
+                            Json { id: "GlobalDocumentDB", label: "NoSQL (Core)" },
+                            Json { id: "MongoDB", label: "MongoDB" }
+                        ]
+                    },
+                    Json {
+                        key: "consistencyLevel",
+                        label: "Consistency Level",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Session",
+                        options: [
+                            Json { id: "Strong", label: "Strong" },
+                            Json { id: "BoundedStaleness", label: "Bounded Staleness" },
+                            Json { id: "Session", label: "Session" },
+                            Json { id: "ConsistentPrefix", label: "Consistent Prefix" },
+                            Json { id: "Eventual", label: "Eventual" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-redis-cache" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Redis Cache Name", kind: "text", required: true, description: "Globally unique DNS name" },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "sku",
+                        label: "Pricing Tier",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Basic",
+                        options: [
+                            Json { id: "Basic", label: "Basic" },
+                            Json { id: "Standard", label: "Standard" },
+                            Json { id: "Premium", label: "Premium" }
+                        ]
+                    },
+                    Json {
+                        key: "capacity",
+                        label: "Cache Size",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "0",
+                        options: [
+                            Json { id: "0", label: "C0 (250 MB)" },
+                            Json { id: "1", label: "C1 (1 GB)" },
+                            Json { id: "2", label: "C2 (2.5 GB)" },
+                            Json { id: "3", label: "C3 (6 GB)" },
+                            Json { id: "4", label: "C4 (13 GB)" },
+                            Json { id: "5", label: "C5 (26 GB)" },
+                            Json { id: "6", label: "C6 (53 GB)" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-log-analytics" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Workspace Name", kind: "text", required: true, description: "Name for the Log Analytics workspace" },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "sku",
+                        label: "Pricing Tier",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "PerGB2018",
+                        options: [
+                            Json { id: "PerGB2018", label: "Pay-as-you-go (Per GB)" },
+                            Json { id: "Free", label: "Free (500 MB/day limit)" },
+                            Json { id: "Standalone", label: "Standalone" },
+                            Json { id: "PerNode", label: "Per Node (OMS)" }
+                        ]
+                    },
+                    Json {
+                        key: "retentionInDays",
+                        label: "Data Retention",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "30",
+                        options: [
+                            Json { id: "30", label: "30 days" },
+                            Json { id: "60", label: "60 days" },
+                            Json { id: "90", label: "90 days" },
+                            Json { id: "120", label: "120 days" },
+                            Json { id: "180", label: "180 days" },
+                            Json { id: "365", label: "365 days" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-vnet" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "VNet Name", kind: "text", required: true, description: "Name for the virtual network" },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json { key: "addressSpace", label: "Address Space (CIDR)", kind: "text", required: true, defaultValue: "10.0.0.0/16", description: "IPv4 address range in CIDR notation" },
+                    Json { key: "subnetName", label: "Default Subnet Name", kind: "text", required: true, defaultValue: "default" },
+                    Json { key: "subnetPrefix", label: "Subnet Address Prefix", kind: "text", required: true, defaultValue: "10.0.0.0/24" }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-key-vault" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Key Vault Name", kind: "text", required: true, description: "Globally unique name (3-24 alphanumeric characters and hyphens)" },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "sku",
+                        label: "SKU",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "standard",
+                        options: [
+                            Json { id: "standard", label: "Standard" },
+                            Json { id: "premium", label: "Premium (HSM-backed keys)" }
+                        ]
+                    },
+                    Json {
+                        key: "enableSoftDelete",
+                        label: "Soft Delete",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "true",
+                        options: [
+                            Json { id: "true", label: "Enabled (recommended)" },
+                            Json { id: "false", label: "Disabled" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-key-vault-key" {
+        vRes := listAllPages(
+            armGetFn,
+            armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.KeyVault/vaults?api-version=" + keyVaultApiVersion()
+        )
+        if !vRes.flag("ok") { return vRes }
+        var vOpts: Json[] = []
+        for v in vRes.rows("items") {
+            rg := extractResourceGroup(v.text("id"))
+            nm := v.text("name")
+            vOpts.push(Json { id: rg + "/" + nm, label: nm + " (" + rg + ")" })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "vault", label: "Key Vault", kind: "select", required: true, options: vOpts },
+                    Json { key: "name", label: "Key Name", kind: "text", required: true, description: "1-127 letters, digits and hyphens" },
+                    Json {
+                        key: "keyKind",
+                        label: "Key Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "RSA-3072",
+                        options: [
+                            Json { id: "RSA-2048", label: "RSA 2048" },
+                            Json { id: "RSA-3072", label: "RSA 3072" },
+                            Json { id: "RSA-4096", label: "RSA 4096" },
+                            Json { id: "EC-P-256", label: "EC P-256" },
+                            Json { id: "EC-P-384", label: "EC P-384" },
+                            Json { id: "EC-P-521", label: "EC P-521" },
+                            Json { id: "EC-P-256K", label: "EC P-256K (secp256k1)" }
+                        ]
+                    },
+                    Json {
+                        key: "protection",
+                        label: "Protection",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "software",
+                        options: [
+                            Json { id: "software", label: "Software" },
+                            Json { id: "hsm", label: "HSM (Premium vaults only)" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-container-registry" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Registry Name", kind: "text", required: true, description: "Globally unique name (5-50 alphanumeric characters)" },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "sku",
+                        label: "SKU",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Basic",
+                        options: [
+                            Json { id: "Basic", label: "Basic" },
+                            Json { id: "Standard", label: "Standard" },
+                            Json { id: "Premium", label: "Premium (geo-replication)" }
+                        ]
+                    },
+                    Json {
+                        key: "adminEnabled",
+                        label: "Admin User",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "true",
+                        description: "Required for docker login and the registry's username/password/dockerConfigJson outputs",
+                        options: [
+                            Json { id: "true", label: "Enabled" },
+                            Json { id: "false", label: "Disabled" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-container-instance" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Container Group Name", kind: "text", required: true },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json { key: "image", label: "Container Image", kind: "text", required: true, description: "Docker image (e.g. mcr.microsoft.com/azuredocs/aci-helloworld:latest)" },
+                    Json {
+                        key: "osType",
+                        label: "OS Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Linux",
+                        options: [Json { id: "Linux", label: "Linux" }, Json { id: "Windows", label: "Windows" }]
+                    },
+                    Json {
+                        key: "cpu",
+                        label: "CPU Cores",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "1",
+                        options: [
+                            Json { id: "0.5", label: "0.5 cores" },
+                            Json { id: "1", label: "1 core" },
+                            Json { id: "2", label: "2 cores" },
+                            Json { id: "4", label: "4 cores" }
+                        ]
+                    },
+                    Json {
+                        key: "memoryGb",
+                        label: "Memory (GB)",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "1.5",
+                        options: [
+                            Json { id: "0.5", label: "0.5 GB" },
+                            Json { id: "1", label: "1 GB" },
+                            Json { id: "1.5", label: "1.5 GB" },
+                            Json { id: "2", label: "2 GB" },
+                            Json { id: "4", label: "4 GB" },
+                            Json { id: "8", label: "8 GB" }
+                        ]
+                    },
+                    Json { key: "port", label: "Port", kind: "text", required: false, defaultValue: "80", description: "Container port to expose" },
+                    Json {
+                        key: "restartPolicy",
+                        label: "Restart Policy",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Always",
+                        options: [
+                            Json { id: "Always", label: "Always" },
+                            Json { id: "OnFailure", label: "On Failure" },
+                            Json { id: "Never", label: "Never" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-public-ip" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Public IP Name", kind: "text", required: true },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "sku",
+                        label: "SKU",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Standard",
+                        options: [Json { id: "Basic", label: "Basic" }, Json { id: "Standard", label: "Standard" }]
+                    },
+                    Json {
+                        key: "allocationMethod",
+                        label: "Allocation",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Static",
+                        options: [Json { id: "Static", label: "Static" }, Json { id: "Dynamic", label: "Dynamic" }]
+                    },
+                    Json {
+                        key: "ipVersion",
+                        label: "IP Version",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "IPv4",
+                        options: [Json { id: "IPv4", label: "IPv4" }, Json { id: "IPv6", label: "IPv6" }]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-disk" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Disk Name", kind: "text", required: true },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "sku",
+                        label: "Disk Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Premium_LRS",
+                        options: [
+                            Json { id: "Standard_LRS", label: "Standard HDD (LRS)" },
+                            Json { id: "StandardSSD_LRS", label: "Standard SSD (LRS)" },
+                            Json { id: "Premium_LRS", label: "Premium SSD (LRS)" },
+                            Json { id: "PremiumV2_LRS", label: "Premium SSD v2 (LRS)" },
+                            Json { id: "UltraSSD_LRS", label: "Ultra Disk" }
+                        ]
+                    },
+                    Json { key: "diskSizeGb", label: "Size", kind: "disk-slider", required: true, minGb: 1, maxGb: 32767, defaultGb: 128, stepGb: 1 }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-app-service" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "App Name", kind: "text", required: true, description: "Globally unique name (becomes <name>.azurewebsites.net)" },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "runtime",
+                        label: "Runtime Stack",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "NODE|20-lts",
+                        options: [
+                            Json { id: "NODE|20-lts", label: "Node.js 20 LTS" },
+                            Json { id: "NODE|18-lts", label: "Node.js 18 LTS" },
+                            Json { id: "PYTHON|3.12", label: "Python 3.12" },
+                            Json { id: "PYTHON|3.11", label: "Python 3.11" },
+                            Json { id: "DOTNETCORE|8.0", label: ".NET 8" },
+                            Json { id: "DOTNETCORE|6.0", label: ".NET 6" },
+                            Json { id: "JAVA|17-java17", label: "Java 17" },
+                            Json { id: "PHP|8.3", label: "PHP 8.3" },
+                            Json { id: "GO|1.21", label: "Go 1.21" }
+                        ]
+                    },
+                    Json {
+                        key: "sku",
+                        label: "App Service Plan SKU",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "B1",
+                        options: [
+                            Json { id: "F1", label: "Free (F1)" },
+                            Json { id: "B1", label: "Basic B1" },
+                            Json { id: "B2", label: "Basic B2" },
+                            Json { id: "S1", label: "Standard S1" },
+                            Json { id: "S2", label: "Standard S2" },
+                            Json { id: "P1v3", label: "Premium v3 P1" },
+                            Json { id: "P2v3", label: "Premium v3 P2" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-function-app" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        saRes := listAllPages(
+            armGetFn,
+            armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Storage/storageAccounts?api-version=2023-01-01"
+        )
+        if !saRes.flag("ok") { return saRes }
+        var saOpts: Json[] = []
+        for sa in saRes.rows("items") {
+            saRg := extractResourceGroup(sa.text("id"))
+            nm := sa.text("name")
+            saOpts.push(Json { id: saRg + "/" + nm, label: nm })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Function App Name", kind: "text", required: true, description: "Globally unique name (becomes <name>.azurewebsites.net)" },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "runtime",
+                        label: "Runtime Stack",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "node",
+                        options: [
+                            Json { id: "node", label: "Node.js" },
+                            Json { id: "python", label: "Python" },
+                            Json { id: "dotnet-isolated", label: ".NET (Isolated)" },
+                            Json { id: "java", label: "Java" },
+                            Json { id: "powershell", label: "PowerShell" }
+                        ]
+                    },
+                    Json {
+                        key: "runtimeVersion",
+                        label: "Runtime Version",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "~4",
+                        options: [Json { id: "~4", label: "Functions v4" }]
+                    },
+                    Json { key: "storageAccount", label: "Storage Account", kind: "select", required: true, options: saOpts, description: "Storage account required for function triggers and state" },
+                    Json {
+                        key: "sku",
+                        label: "Hosting Plan",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Y1",
+                        options: [
+                            Json { id: "Y1", label: "Consumption (Serverless, pay per execution)" },
+                            Json { id: "B1", label: "Basic B1" },
+                            Json { id: "S1", label: "Standard S1" },
+                            Json { id: "EP1", label: "Elastic Premium EP1" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-sql-database" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        srvRes := listAllPages(
+            armGetFn,
+            armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.Sql/servers?api-version=2023-05-01-preview"
+        )
+        if !srvRes.flag("ok") { return srvRes }
+        var srvOpts: Json[] = []
+        for s in srvRes.rows("items") {
+            sRg := extractResourceGroup(s.text("id"))
+            nm := s.text("name")
+            srvOpts.push(Json { id: sRg + "/" + nm, label: nm })
+        }
+        var fields: Json[] = [
+            Json { key: "databaseName", label: "Database Name", kind: "text", required: true }
+        ]
+        if srvOpts.length > 0 {
+            var withNew: Json[] = [Json { id: "", label: "(Create new server)" }]
+            for o in srvOpts { withNew.push(o) }
+            fields.push(Json {
+                key: "existingServer",
+                label: "Existing SQL Server",
+                kind: "select",
+                required: false,
+                options: withNew,
+                description: "Select an existing server or create a new one"
+            })
+        }
+        fields.push(Json { key: "serverName", label: "New SQL Server Name", kind: "text", required: false, description: "Globally unique server name (only if creating new server)" })
+        fields.push(Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") })
+        fields.push(Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() })
+        fields.push(Json { key: "adminUsername", label: "Server Admin Username", kind: "text", required: false, defaultValue: "sqladmin", description: "Only for new server" })
+        fields.push(Json { key: "adminPassword", label: "Server Admin Password", kind: "text", required: false, description: "Only for new server. Must meet complexity requirements." })
+        fields.push(Json {
+            key: "sku",
+            label: "Pricing Tier",
+            kind: "select",
+            required: true,
+            defaultValue: "Basic",
+            options: [
+                Json { id: "Basic", label: "Basic (5 DTU)" },
+                Json { id: "S0", label: "Standard S0 (10 DTU)" },
+                Json { id: "S1", label: "Standard S1 (20 DTU)" },
+                Json { id: "S2", label: "Standard S2 (50 DTU)" },
+                Json { id: "P1", label: "Premium P1 (125 DTU)" },
+                Json { id: "GP_S_Gen5_1", label: "General Purpose Serverless (1 vCore)" },
+                Json { id: "GP_Gen5_2", label: "General Purpose Provisioned (2 vCores)" }
+            ]
+        })
+        fields.push(Json {
+            key: "maxSizeGb",
+            label: "Max Size",
+            kind: "select",
+            required: true,
+            defaultValue: "2",
+            options: [
+                Json { id: "1", label: "1 GB" },
+                Json { id: "2", label: "2 GB" },
+                Json { id: "5", label: "5 GB" },
+                Json { id: "10", label: "10 GB" },
+                Json { id: "50", label: "50 GB" },
+                Json { id: "100", label: "100 GB" },
+                Json { id: "250", label: "250 GB" }
+            ]
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "azure-load-balancer" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Load Balancer Name", kind: "text", required: true, description: "Name for the load balancer" },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json { key: "region", label: "Region", kind: "region-picker", required: true, regions: azureRegions() },
+                    Json {
+                        key: "sku",
+                        label: "SKU",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "Standard",
+                        options: [Json { id: "Standard", label: "Standard" }, Json { id: "Basic", label: "Basic" }]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "azure-container-app" {
+        rgRes := fetchRgOptions(armGetFn, subscriptionId)
+        if !rgRes.flag("ok") { return rgRes }
+        envRes := listAllPages(
+            armGetFn,
+            armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.App/managedEnvironments?api-version=2025-07-01"
+        )
+        if !envRes.flag("ok") { return envRes }
+        var envOpts: Json[] = []
+        for e in envRes.rows("items") {
+            envOpts.push(Json { id: e.text("id"), label: e.text("name"), description: e.text("location") })
+        }
+        regRes := listAllPages(
+            armGetFn,
+            armBase() + "/subscriptions/" + subscriptionId + "/providers/Microsoft.ContainerRegistry/registries?api-version=2023-07-01"
+        )
+        var regOpts: Json[] = []
+        if regRes.flag("ok") {
+            for r in regRes.rows("items") {
+                rProps := r.get("properties")
+                ls := rProps.kind() == "object" && rProps.text("loginServer") != "" ? rProps.text("loginServer") : r.text("name")
+                regOpts.push(Json {
+                    id: r.text("id"),
+                    label: ls,
+                    description: rProps.kind() == "object" && rProps.flag("adminUserEnabled") ? "Admin user enabled" : "Admin user disabled"
+                })
+            }
+        }
+        sizePairs := [
+            Json { cpu: "0.25", mem: "0.5Gi" },
+            Json { cpu: "0.5", mem: "1Gi" },
+            Json { cpu: "0.75", mem: "1.5Gi" },
+            Json { cpu: "1", mem: "2Gi" },
+            Json { cpu: "1.25", mem: "2.5Gi" },
+            Json { cpu: "1.5", mem: "3Gi" },
+            Json { cpu: "1.75", mem: "3.5Gi" },
+            Json { cpu: "2", mem: "4Gi" },
+            Json { cpu: "2.5", mem: "5Gi" },
+            Json { cpu: "3", mem: "6Gi" },
+            Json { cpu: "3.5", mem: "7Gi" },
+            Json { cpu: "4", mem: "8Gi" }
+        ]
+        var sizeOpts: Json[] = []
+        for sp in sizePairs {
+            sizeOpts.push(Json {
+                id: sp.text("cpu") + "|" + sp.text("mem"),
+                label: sp.text("cpu") + " vCPU, " + replace(sp.text("mem"), "Gi", " GiB")
+            })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "App Name", kind: "text", required: true, description: "2-32 lowercase letters, numbers and hyphens" },
+                    Json { key: "resourceGroup", label: "Resource Group", kind: "select", required: true, options: rgRes.get("options") },
+                    Json {
+                        key: "environmentId",
+                        label: "Container Apps Environment",
+                        kind: "select",
+                        required: true,
+                        options: envOpts,
+                        description: envOpts.length > 0 ?
+                            "The app is created in the environment's region and network" :
+                            "No Container Apps environments found in this subscription: create one in the Azure portal first"
+                    },
+                    Json { key: "image", label: "Container Image", kind: "text", required: true, defaultValue: "mcr.microsoft.com/k8se/quickstart:latest", description: "Image reference, e.g. myregistry.azurecr.io/api:1.0" },
+                    Json { key: "registryId", label: "Azure Container Registry", kind: "select", required: false, options: regOpts, description: "Registry to authenticate against for a private image. Needs the registry's admin user enabled" },
+                    Json { key: "size", label: "CPU and Memory", kind: "select", required: true, defaultValue: "0.5|1Gi", options: sizeOpts },
+                    Json {
+                        key: "ingress",
+                        label: "Ingress",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "external",
+                        options: [
+                            Json { id: "external", label: "External", description: "Reachable from the internet" },
+                            Json { id: "internal", label: "Internal", description: "Only inside the environment" },
+                            Json { id: "none", label: "None", description: "Background worker, no HTTP endpoint" }
+                        ]
+                    },
+                    Json { key: "targetPort", label: "Target Port", kind: "number", required: false, defaultValue: "80", description: "Port the container listens on", showWhen: Json { fieldKey: "ingress", fieldValuesNot: ["none"] } },
+                    Json { key: "minReplicas", label: "Min Replicas", kind: "number", required: false, defaultValue: "0", description: "0 lets the app scale to zero when idle" },
+                    Json { key: "maxReplicas", label: "Max Replicas", kind: "number", required: false, defaultValue: "10" }
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, error: "Azure plugin: create not supported for type \"" + typeId + "\"" }
+}

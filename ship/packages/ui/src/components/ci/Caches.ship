@@ -1,0 +1,129 @@
+import { caches, cleared } from "./runData"
+import { jsonField, jsonSubArray, jsonSet } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { setText } from "../services/form"
+import { orgRequest } from "../organization"
+import { card, subtitle, Pending, Issue } from "./Common"
+import { request } from "./model"
+
+func hasContent(accounts: string[]) bool {
+    for row in accounts {
+        if jsonField(row,"error") != "" || jsonSubArray(row,"repos").length != 0 { return true }
+    }
+    return false
+}
+
+func Account(account: string, write: bool, modal: (payload: string) => void) {
+    login := jsonField(account,"accountLogin")
+    quota := jsonField(account,"quota")
+    repos := jsonSubArray(account,"repos")
+    return (
+        <div class="flex flex-col text-xs">
+            <p class="font-medium text-on-surface-secondary">{login + ": " + jsonField(account,"used") + (quota == "" ? "" : " of " + quota)}</p>
+            {jsonField(account,"error") != "" ? (
+                <Issue text={"The runners could not say: " + jsonField(account,"error")} />
+            ) : repos.length == 0 ? <p class="text-on-surface-faint">No caches saved.</p> : (
+                <div class="flex flex-col mt-1" role="table" ariaLabel={"Caches of " + login + "'s repositories"}>
+                    <div role="row" class="flex py-1 font-bold text-on-surface-faint">
+                        <span role="columnheader" percentWidth={27}>Repository</span>
+                        <span role="columnheader" percentWidth={17.6}>Entries</span>
+                        <span role="columnheader" percentWidth={20.4}>Size</span>
+                        <span role="columnheader" ariaLabel="Actions" class="flex-1" />
+                    </div>
+                    {repos.map((repo) => (
+                        <div role="row" class="flex items-center py-1.5 border-t border-border">
+                            <span role="cell" percentWidth={27}>{jsonField(repo,"repo")}</span>
+                            <span role="cell" percentWidth={17.6} class="text-on-surface-muted">{jsonField(repo,"entries")}</span>
+                            <span role="cell" percentWidth={20.4} class="text-on-surface-muted">{jsonField(repo,"size")}</span>
+                            <div role="cell" class="flex flex-1 justify-end">
+                                {write ? (
+                                    <button class="rounded border border-border px-2 py-0.5 text-xs text-on-surface hover:bg-surface-sunken"
+                                        ariaLabel={"Clear the cache of " + login + "/" + jsonField(repo,"repo")} onClick={() => {
+                                            if write {
+                                                target := setText(repo,"accountLogin",login)
+                                                modal(setText(setText(target,"installationId",jsonField(account,"installationId")),"kind","clear"))
+                                            }
+                                        }}>Clear cache</button>
+                                ) : null}
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func Caches(org: string, token: string, workspace: number, write: bool, reply: string, dismiss: () => void, modal: (payload: string) => void) {
+    var current = ""
+    var data = ""
+    key := org + "/" + workspace + "/" + jsonField(reply,"id")
+    if current != key {
+        current = key
+        data = ""
+        spawn (() => {
+            raw := request(org,token,"/caches")
+            result := jsonField(raw,"error") == "" ? caches(raw) : raw
+            if current == key { data = result }
+        })()
+    }
+    accounts := jsonSubArray(data,"rows")
+    return (
+        <div class={card()}>
+            <div class="flex flex-col">
+                <h3 class={subtitle()}>Caches</h3>
+                <p class="text-xs text-on-surface-faint whitespace-normal">{"Each repository's saved caches and task cache results, across every branch and pull request."}</p>
+            </div>
+            {jsonField(reply,"notice") != "" ? (
+                <div role="status" class="flex items-start justify-between gap-2 rounded border border-success/40 bg-success/10 px-3 py-2 text-xs text-on-surface">
+                    <span>{jsonField(reply,"notice")}</span>
+                    <button class="shrink-0 text-on-surface-faint hover:text-on-surface" onClick={dismiss}>Dismiss</button>
+                </div>
+            ) : null}
+            {data == "" ? <Pending /> : jsonField(data,"error") != "" ? <Issue text={jsonField(data,"error")} /> : !hasContent(accounts) ? (
+                <p class="text-xs text-on-surface-muted">No repository has saved a cache yet.</p>
+            ) : (
+                <div class="flex flex-col gap-3">
+                    {accounts.map((a) => (<Account account={a} write={write} modal={modal} />))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func ClearCache(org: string, token: string, instance: string, target: string, busy: bool,
+    changeBusy: (v: bool) => void, finish: (data: string) => void) {
+    var current = ""
+    var issue = ""
+    if current != instance { current = instance; issue = "" }
+    login := jsonField(target,"accountLogin")
+    repo := jsonField(target,"repo")
+    id := jsonField(target,"installationId")
+    return (
+        <div class="w-[440px] max-w-full flex flex-col gap-3 rounded-xl border border-border-strong bg-surface-raised p-6 shadow-2xl">
+            <h2 class={subtitle()}>{"Clear the cache of " + login + "/" + repo + "?"}</h2>
+            <p class="text-xs text-on-surface-muted whitespace-normal">{"This deletes " + jsonField(target,"entries") + " cache entries (" + jsonField(target,"size") + ") across every branch and pull request, the task cache's results included. The next run of each job starts cold and saves them again."}</p>
+            <p class="text-xs text-on-surface-faint">Other repositories keep their caches. This cannot be undone.</p>
+            {issue != "" ? <Issue text={issue} /> : null}
+            <div class="flex justify-end gap-2 pt-1">
+                <button class="rounded-lg px-3 py-1.5 text-xs text-on-surface-tertiary hover:text-on-surface-secondary"
+                    disabled={busy} onClick={() => { if !busy { finish("") } }}>Cancel</button>
+                <button class="rounded-lg bg-red-600 px-3 py-1.5 text-xs text-white hover:bg-red-500 disabled:opacity-40"
+                    disabled={busy} onClick={() => {
+                        if busy || id == "" || repo == "" { return }
+                        changeBusy(true)
+                        issue = ""
+                        spawn (() => {
+                            response := orgRequest(org,token,"DELETE","/ci/caches/" + encodeUrlComponent(id) + "/" + encodeUrlComponent(repo),"")
+                            if current != instance { return }
+                            issue = jsonField(response,"error")
+                            if issue == "" {
+                                result := cleared(response,login)
+                                finish(setText(result,"id",instance))
+                            } else { changeBusy(false) }
+                        })()
+                    }}>{busy ? "Clearing…" : "Clear cache"}</button>
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,648 @@
+import { jsonValue, readJson } from "std/json"
+import { abs, finite, parseNumber } from "std/math"
+import { isoFromMillis } from "std/time"
+import { numberText } from "std/intl"
+import { endsWith, substring, len } from "std/str"
+import { includes, sorted, compareText } from "std/collections"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { describeGpus, functionKind } from "./mappers"
+import { titleCase } from "./cost_data"
+import { costMetricsWindowMs, functionMetricsWindowMs } from "./metrics"
+
+export func summaryKey() string { return "__summary__" }
+export func ratesKey() string { return "__rates__" }
+export func appInfoKey() string { return "__appInfo__" }
+export func tagsKey() string { return "__tags__" }
+export func deploymentsKey() string { return "__deployments__" }
+export func functionKey() string { return "__function__" }
+export func statsKey() string { return "__stats__" }
+export func billingNoteKey() string { return "__billingNote__" }
+
+func isStoppableState(state: string) bool {
+    return includes(["deployed", "ephemeral", "detached", "detached-disconnected", "initializing"], state)
+}
+
+export func formatUsd(n: number) string {
+    formatted := numberText(n, "en-US", "USD", 2, 2)
+    if formatted != "" { return formatted }
+    return "$" + n
+}
+
+func usdText(val: Json) string {
+    if !val.present() { return "" }
+    if val.kind() == "number" {
+        return finite(val.asNum()) ? formatUsd(val.asNum()) : ""
+    }
+    if val.kind() == "string" {
+        raw := val.asText()
+        if raw == "" { return "" }
+        n := parseNumber(raw)
+        return finite(n) ? formatUsd(n) : ""
+    }
+    return ""
+}
+
+func kvEntry(key: string, val: Json, copyable: bool) Json {
+    if !val.present() { return jsonValue(null) }
+    text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+    if text == "" { return jsonValue(null) }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvList(entries: Json[]) Json {
+    var items: Json[] = []
+    for e in entries {
+        if e.present() { items.push(e) }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openInModalActions(url: string) Json[] {
+    if url == "" { return [] }
+    return [Json { kind: "action", label: "Open in Modal", action: Json { "type": "open-url", url } }]
+}
+
+func parseStashed(outputs: Json, key: string) Json {
+    raw := outputs.text(key)
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.present() ? parsed : jsonValue(null)
+}
+
+func formatSecs(val: Json) string {
+    if val.kind() != "number" { return "" }
+    n := val.asNum()
+    if n >= 3600 && n % 3600 == 0 { return "" + (n / 3600) + "h" }
+    if n >= 60 && n % 60 == 0 { return "" + (n / 60) + "m" }
+    return "" + n + "s"
+}
+
+export func appStatus(state: string) string {
+    if state == "deployed" { return "healthy" }
+    if state == "ephemeral" || state == "detached" || state == "initializing" { return "info" }
+    if state == "stopping" || state == "detached-disconnected" { return "degraded" }
+    return "unknown"
+}
+
+func moneyTableNodes(label: string, valuesObj: Json) Json[] {
+    if valuesObj.kind() != "object" { return [] }
+    var pairs: Json[] = []
+    for k in valuesObj.keys() {
+        v := valuesObj.num(k)
+        if v != 0 { pairs.push(Json { k, v }) }
+    }
+    if pairs.length == 0 { return [] }
+    ordered := sorted(pairs, (a: Json, b: Json) => abs(b.num("v")) - abs(a.num("v")))
+    var rows: Json[] = []
+    for p in ordered {
+        rows.push(Json {
+            cells: Json {
+                item: titleCase(p.text("k")),
+                amount: formatUsd(p.num("v"))
+            }
+        })
+    }
+    return [Json {
+        kind: "table",
+        columns: [
+            Json { key: "item", label, width: "wide" },
+            Json { key: "amount", label: "Amount" }
+        ],
+        rows
+    }]
+}
+
+func renderWorkspace(r: Json) Json {
+    f := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    summary := parseStashed(outputs, summaryKey())
+    rates := parseStashed(outputs, ratesKey())
+    note := outputs.text(billingNoteKey())
+
+    meteredVal := summary.present() && summary.get("metered").present() ? summary.get("metered") : f.get("monthMetered")
+    billedVal := summary.present() && summary.get("billed").present() ? summary.get("billed") : f.get("monthBilled")
+    periodStr := ""
+    if summary.present() && summary.get("startMs").kind() == "number" && summary.get("endMs").kind() == "number" {
+        periodStr = substring(isoFromMillis(summary.num("startMs")), 0, 10) + " to " + substring(isoFromMillis(summary.num("endMs")), 0, 10)
+    }
+
+    var cycleChildren: Json[] = [
+        kvList([
+            kvEntry("Metered", jsonValue(usdText(meteredVal)), false),
+            kvEntry("Billed", jsonValue(usdText(billedVal)), false),
+            kvEntry("Period", jsonValue(periodStr), false)
+        ])
+    ]
+    if summary.present() {
+        for n in moneyTableNodes("Metered by product", summary.get("breakdown")) {
+            cycleChildren.push(n)
+        }
+        for n in moneyTableNodes("Adjustments (credits, plan, allowances)", summary.get("adjustments")) {
+            cycleChildren.push(n)
+        }
+    }
+    if note != "" { cycleChildren.push(mutedNode(note)) }
+    cycleChildren.push(mutedNode("Metered cost is before credits, plan allowances and reservations; billed cost is what Modal invoices."))
+
+    var sections: Json[] = [
+        sectionNode("Workspace", [
+            kvList([
+                kvEntry("Name", f.get("name"), true),
+                kvEntry("Environments", f.get("environmentCount"), false)
+            ])
+        ]),
+        sectionNode("This billing cycle", cycleChildren)
+    ]
+
+    if rates.present() && rates.get("rates").kind() == "object" {
+        rateMap := rates.get("rates")
+        rateKeys := sorted(rateMap.keys(), (a: string, b: string) => compareText(a, b))
+        if rateKeys.length > 0 {
+            var rows: Json[] = []
+            for k in rateKeys {
+                rows.push(Json { cells: Json { resource: k, rate: "" + rateMap.num(k) } })
+            }
+            sections.push(sectionNode("Rate card", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "resource", label: "Resource", width: "wide" },
+                        Json { key: "rate", label: "Rate (USD)" }
+                    ],
+                    rows
+                },
+                mutedNode("Compute rates are per unit per hour; storage is per GiB per month.")
+            ]))
+        }
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Workspace",
+        status: Json { kind: "status-dot", status: "healthy", label: "Workspace" },
+        sections,
+        headerActions: openInModalActions(outputs.text("url"))
+    }
+}
+
+func renderEnvironment(r: Json) Json {
+    f := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    summary := parseStashed(outputs, summaryKey())
+    reached := f.flag("spendLimitReached")
+    spendVal := summary.present() && summary.get("metered").present() ? summary.get("metered") : f.get("cycleUsage")
+
+    var spendChildren: Json[] = [
+        kvList([
+            kvEntry("Spend", jsonValue(usdText(spendVal)), false),
+            kvEntry("Budget", jsonValue(usdText(f.get("cycleBudget"))), false),
+            kvEntry("Spend limit", jsonValue(usdText(f.get("spendLimit"))), false),
+            kvEntry("Spend limit reached", f.get("spendLimitReached"), false)
+        ])
+    ]
+    if summary.present() {
+        for n in moneyTableNodes("Metered by product", summary.get("breakdown")) {
+            spendChildren.push(n)
+        }
+    }
+    spendChildren.push(mutedNode("Credits and other adjustments apply to the whole workspace, so an environment shows metered cost only."))
+
+    maxTasks := f.get("maxConcurrentTasks").present() ? f.get("maxConcurrentTasks") : jsonValue("No cap")
+    maxGpus := f.get("maxConcurrentGpus").present() ? f.get("maxConcurrentGpus") : jsonValue("No cap")
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Environment", f.flag("isDefault") ? "default" : ""]),
+        status: Json {
+            kind: "status-dot",
+            status: reached ? "error" : "healthy",
+            label: reached ? "Spend limit reached" : "Active"
+        },
+        sections: [
+            sectionNode("Environment", [
+                kvList([
+                    kvEntry("Name", f.get("name"), true),
+                    kvEntry("Default", f.get("isDefault"), false),
+                    kvEntry("Web endpoint suffix", f.get("webhookSuffix"), false),
+                    kvEntry("Created", f.get("createdAt"), false),
+                    kvEntry("Environment ID", f.get("environmentId"), true)
+                ])
+            ]),
+            sectionNode("Concurrency", [
+                kvList([
+                    kvEntry("Running containers", f.get("currentConcurrentTasks"), false),
+                    kvEntry("Max concurrent containers", maxTasks, false),
+                    kvEntry("GPUs in use", f.get("currentConcurrentGpus"), false),
+                    kvEntry("Max concurrent GPUs", maxGpus, false)
+                ])
+            ]),
+            sectionNode("Spend this cycle", spendChildren)
+        ],
+        headerActions: openInModalActions(outputs.text("url"))
+    }
+}
+
+func renderApp(r: Json) Json {
+    f := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    state := f.text("state")
+    info := parseStashed(outputs, appInfoKey())
+    tags := parseStashed(outputs, tagsKey())
+    history := parseStashed(outputs, deploymentsKey())
+
+    var sections: Json[] = [
+        sectionNode("App", [
+            kvList([
+                kvEntry("Name", f.get("name"), true),
+                kvEntry("State", jsonValue(state), false),
+                kvEntry("Environment", f.get("environment"), false),
+                kvEntry("Running containers", f.get("runningTasks"), false),
+                kvEntry("Description", f.get("description"), false),
+                kvEntry("Version", f.get("version"), false),
+                kvEntry("Deployed", f.get("deployedAt"), false),
+                kvEntry("Deployed by", f.get("deployedBy"), false),
+                kvEntry("Created", f.get("createdAt"), false),
+                kvEntry("Created by", f.get("createdBy"), false),
+                kvEntry("Stopped", f.get("stoppedAt"), false),
+                kvEntry("Stopped by", f.get("stoppedBy"), false),
+                kvEntry("App ID", f.get("appId"), true)
+            ])
+        ])
+    ]
+
+    if info.present() {
+        fns := info.rows("functions")
+        if fns.length > 0 {
+            var fnRows: Json[] = []
+            for fnItem in fns {
+                tag := fnItem.text("tag")
+                fnName := endsWith(tag, ".*") ? substring(tag, 0, len(tag) - 2) : tag
+                gpuText := describeGpus(fnItem.rows("gpus"))
+                schedObj := fnItem.get("schedule")
+                schedText := schedObj.kind() == "object" ? schedObj.text("description") : ""
+                fnRows.push(Json {
+                    cells: Json {
+                        name: fnName,
+                        kind: functionKind(fnItem),
+                        gpu: gpuText != "" ? gpuText : "None",
+                        schedule: schedText
+                    }
+                })
+            }
+            sections.push(sectionNode("Functions and servers (" + fns.length + ")", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "name", label: "Name", width: "wide" },
+                        Json { key: "kind", label: "Kind" },
+                        Json { key: "gpu", label: "GPU" },
+                        Json { key: "schedule", label: "Schedule" }
+                    ],
+                    rows: fnRows
+                }
+            ]))
+        }
+    }
+
+    if tags.present() && tags.kind() == "object" {
+        tagKeys := sorted(tags.keys(), (a: string, b: string) => compareText(a, b))
+        if tagKeys.length > 0 {
+            var tagEntries: Json[] = []
+            for k in tagKeys {
+                tagEntries.push(kvEntry(k, tags.get(k), false))
+            }
+            sections.push(sectionNode("Tags", [
+                kvList(tagEntries),
+                mutedNode("Tags ride along on this app's cost rows, so cost can be grouped and filtered by them.")
+            ]))
+        }
+    }
+
+    if history.present() {
+        deps := history.rows("deployments")
+        prodVer := history.num("productionVersion")
+        if deps.length > 0 {
+            var depRows: Json[] = []
+            var i = 0
+            for i < deps.length && i < 25 {
+                d := deps[i]
+                ver := d.num("version")
+                rb := d.num("rollbackVersion")
+                var verLabel = "v" + ver
+                if ver == prodVer { verLabel = verLabel + " (live)" }
+                if rb > 0 { verLabel = verLabel + " (rollback to v" + rb + ")" }
+                atStr := d.get("deployedAt").kind() == "number" ? isoFromMillis(d.num("deployedAt")) : ""
+                depRows.push(Json {
+                    cells: Json {
+                        version: verLabel,
+                        at: atStr,
+                        by: d.text("deployedBy"),
+                        tag: d.text("tag"),
+                        client: d.text("clientVersion")
+                    }
+                })
+                i = i + 1
+            }
+            sections.push(sectionNode("Deployment history", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "version", label: "Version" },
+                        Json { key: "at", label: "Deployed", width: "wide" },
+                        Json { key: "by", label: "By" },
+                        Json { key: "tag", label: "Tag" },
+                        Json { key: "client", label: "Client" }
+                    ],
+                    rows: depRows
+                }
+            ]))
+        }
+    }
+
+    var actions = openInModalActions(outputs.text("url"))
+    if isStoppableState(state) {
+        actions.push(Json {
+            kind: "action",
+            label: "Stop app",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "stop",
+                confirmMessage: "Stop this app? Its running containers are terminated, scheduled functions stop firing and web endpoints stop answering. A stopped app cannot be restarted; it has to be deployed again.",
+                successMessage: "App stopped.",
+                destructive: true
+            }
+        })
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["App", f.text("environment")]),
+        status: Json { kind: "status-dot", status: appStatus(state), label: state != "" ? state : "App" },
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderFunction(r: Json) Json {
+    f := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    detail := parseStashed(outputs, functionKey())
+    stats := parseStashed(outputs, statsKey())
+    isScheduled := r.text("resourceTypeId") == "scheduled-function"
+
+    detailSched := detail.present() && detail.get("schedule").kind() == "object" ? detail.get("schedule").text("description") : ""
+    schedVal := f.text("schedule") != "" ? f.text("schedule") : detailSched
+    gpuVal := f.text("gpu") != "" ? f.text("gpu") : "None"
+
+    var mainChildren: Json[] = [
+        kvList([
+            kvEntry("Name", f.get("name"), true),
+            kvEntry("App", f.get("app"), false),
+            kvEntry("Environment", f.get("environment"), false),
+            kvEntry("Kind", f.get("kind"), false),
+            kvEntry("Schedule", jsonValue(schedVal), false),
+            kvEntry("GPU", jsonValue(gpuVal), false),
+            kvEntry("Module", detail.present() ? detail.get("module") : jsonValue(null), false),
+            kvEntry("Region", detail.present() ? detail.get("routingRegion") : jsonValue(null), false),
+            kvEntry("Function ID", f.get("functionId"), true)
+        ])
+    ]
+    if detail.present() && detail.text("webUrl") != "" {
+        mainChildren.push(Json {
+            kind: "text",
+            variant: "mono",
+            content: detail.text("webUrl"),
+            copyable: true
+        })
+    }
+
+    var sections: Json[] = [
+        sectionNode(isScheduled ? "Scheduled function" : "Function", mainChildren)
+    ]
+
+    if stats.present() {
+        sections.push(sectionNode("Right now", [
+            kvList([
+                kvEntry("Queued inputs", stats.get("backlog"), false),
+                kvEntry("Running inputs", stats.get("runningInputs"), false),
+                kvEntry("Containers", stats.get("totalTasks"), false),
+                kvEntry("Spare input capacity", stats.get("inputHeadroom"), false)
+            ])
+        ]))
+    }
+
+    if detail.present() {
+        minC := detail.get("minContainers").present() ? detail.get("minContainers") : jsonValue(0)
+        maxC := detail.get("maxContainers").present() ? detail.get("maxContainers") : jsonValue("No cap")
+        timeoutVal := detail.num("timeoutSecs") > 0 ? jsonValue(detail.num("timeoutSecs")) : jsonValue(null)
+        startupVal := detail.num("startupTimeoutSecs") > 0 ? jsonValue(detail.num("startupTimeoutSecs")) : jsonValue(null)
+        sections.push(sectionNode("Scaling", [
+            kvList([
+                kvEntry("Min containers", minC, false),
+                kvEntry("Max containers", maxC, false),
+                kvEntry("Buffer containers", detail.get("bufferContainers"), false),
+                kvEntry("Scale-up window", jsonValue(formatSecs(detail.get("scaleupWindowSecs"))), false),
+                kvEntry("Scale-down window", jsonValue(formatSecs(detail.get("scaledownWindowSecs"))), false),
+                kvEntry("Target concurrency", detail.get("targetConcurrency"), false),
+                kvEntry("Timeout", jsonValue(formatSecs(timeoutVal)), false),
+                kvEntry("Startup timeout", jsonValue(formatSecs(startupVal)), false)
+            ])
+        ]))
+
+        hw := detail.rows("hardware")
+        if hw.length > 0 {
+            var hwRows: Json[] = []
+            for h in hw {
+                gpuText := describeGpus(h.rows("gpus"))
+                mCpu := h.num("milliCpu")
+                mCpuMax := h.num("milliCpuMax")
+                cpuText := mCpu > 0 ? ("" + (mCpu / 1000) + (mCpuMax > 0 ? " to " + (mCpuMax / 1000) : "") + " cores") : "Default"
+                mem := h.num("memoryMb")
+                memMax := h.num("memoryMbMax")
+                memText := mem > 0 ? ("" + mem + " MiB" + (memMax > 0 ? " to " + memMax + " MiB" : "")) : "Default"
+                disk := h.num("ephemeralDiskMb")
+                diskText := disk > 0 ? ("" + disk + " MiB") : "Default"
+                maxConc := h.num("maxConcurrentInputs")
+                targetConc := h.num("targetConcurrentInputs")
+                concText := maxConc > 0 ? ("" + (targetConc > 0 ? targetConc : maxConc) + " target, " + maxConc + " max") : "1"
+                cloudText := h.text("cloud") != "" ? h.text("cloud") : "Auto"
+                hwRows.push(Json {
+                    cells: Json {
+                        gpu: gpuText != "" ? gpuText : "None",
+                        cpu: cpuText,
+                        memory: memText,
+                        disk: diskText,
+                        concurrency: concText,
+                        cloud: cloudText
+                    }
+                })
+            }
+            sections.push(sectionNode(hw.length > 1 ? "Hardware (in preference order)" : "Hardware", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "gpu", label: "GPU", width: "wide" },
+                        Json { key: "cpu", label: "CPU" },
+                        Json { key: "memory", label: "Memory" },
+                        Json { key: "disk", label: "Disk" },
+                        Json { key: "concurrency", label: "Inputs per container" },
+                        Json { key: "cloud", label: "Cloud" }
+                    ],
+                    rows: hwRows
+                },
+                mutedNode("Resources and scaling are set in the app's code (the @app.function decorator) and change on the next deploy.")
+            ]))
+        }
+    }
+
+    subKind := isScheduled ? "Scheduled function" : (f.text("kind") != "" ? f.text("kind") : "Function")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([subKind, f.text("app")]),
+        status: Json { kind: "status-dot", status: "healthy", label: f.text("gpu") != "" ? f.text("gpu") : "CPU" },
+        sections,
+        headerActions: openInModalActions(outputs.text("url"))
+    }
+}
+
+func renderNamed(r: Json, typeLabel: string, extraEntries: Json[], note: string) Json {
+    f := r.get("fields")
+    var entries: Json[] = [
+        kvEntry("Name", f.get("name"), true),
+        kvEntry("Environment", f.get("environment"), false)
+    ]
+    for e in extraEntries { entries.push(e) }
+    entries.push(kvEntry("Created", f.get("createdAt"), false))
+    entries.push(kvEntry("Created by", f.get("createdBy"), false))
+
+    var children: Json[] = [kvList(entries)]
+    if note != "" { children.push(mutedNode(note)) }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([typeLabel, f.text("environment")]),
+        status: Json { kind: "status-dot", status: "healthy", label: typeLabel },
+        sections: [sectionNode(typeLabel, children)]
+    }
+}
+
+export func renderModalDetail(r: Json, resourceTypes: Json[]) Json {
+    typeId := r.text("resourceTypeId")
+    f := r.get("fields")
+    var schema = Json {}
+    var windowMs = costMetricsWindowMs()
+
+    if typeId == "workspace" {
+        schema = renderWorkspace(r)
+    } else if typeId == "environment" {
+        schema = renderEnvironment(r)
+    } else if typeId == "app" {
+        schema = renderApp(r)
+    } else if typeId == "function" || typeId == "scheduled-function" {
+        schema = renderFunction(r)
+        windowMs = functionMetricsWindowMs()
+    } else if typeId == "volume" {
+        schema = renderNamed(
+            r,
+            "Volume",
+            [kvEntry("Version", f.get("version"), false), kvEntry("Volume ID", f.get("volumeId"), false)],
+            "Deleting a volume deletes every file in it, for every app that mounts it."
+        )
+    } else if typeId == "secret" {
+        schema = renderNamed(
+            r,
+            "Secret",
+            [
+                kvEntry("Keys", f.get("keys"), false),
+                kvEntry("Last used", f.get("lastUsedAt"), false),
+                kvEntry("Secret ID", f.get("secretId"), false)
+            ],
+            "Only key names are shown; Infrawrench never reads secret values."
+        )
+    } else if typeId == "dict" {
+        schema = renderNamed(r, "Dict", [kvEntry("Dict ID", f.get("dictId"), false)], "")
+    } else if typeId == "queue" {
+        schema = renderNamed(
+            r,
+            "Queue",
+            [
+                kvEntry("Partitions", f.get("partitions"), false),
+                kvEntry("Items", f.get("totalSize"), false),
+                kvEntry("Queue ID", f.get("queueId"), false)
+            ],
+            ""
+        )
+    } else {
+        var entries: Json[] = []
+        if f.kind() == "object" {
+            for k in f.keys() { entries.push(kvEntry(k, f.get(k), false)) }
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvList(entries)])]
+        }
+    }
+
+    return withDetailMetricsCapability(schema, resourceTypes, typeId, windowMs)
+}
+
+export func renderModalSidebar(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    f := r.get("fields")
+    label := r.text("displayName") != "" ? r.text("displayName") : r.text("id")
+
+    var statusVal = "info"
+    var statusLabel = f.text("environment") != "" ? f.text("environment") : typeId
+
+    if typeId == "workspace" {
+        statusVal = "healthy"
+        statusLabel = f.get("monthBilled").present() ? usdText(f.get("monthBilled")) : "Workspace"
+    } else if typeId == "environment" {
+        if f.flag("spendLimitReached") {
+            statusVal = "error"
+            statusLabel = "Spend limit reached"
+        } else {
+            statusVal = "healthy"
+            statusLabel = f.flag("isDefault") ? "Default" : "Environment"
+        }
+    } else if typeId == "app" {
+        st := f.text("state")
+        statusVal = appStatus(st)
+        statusLabel = st != "" ? st : "App"
+    } else if typeId == "function" || typeId == "scheduled-function" {
+        statusVal = "healthy"
+        if f.text("schedule") != "" {
+            statusLabel = f.text("schedule")
+        } else if f.text("gpu") != "" {
+            statusLabel = f.text("gpu")
+        } else if f.text("kind") != "" {
+            statusLabel = f.text("kind")
+        } else {
+            statusLabel = "Function"
+        }
+    } else if typeId == "queue" {
+        statusVal = "info"
+        sz := f.get("totalSize").present() ? f.text("totalSize") : "0"
+        statusLabel = sz + " items"
+    } else if typeId == "secret" {
+        statusVal = "info"
+        kc := f.get("keyCount").present() ? f.text("keyCount") : "0"
+        statusLabel = kc + " keys"
+    }
+
+    return Json {
+        id: r.text("id"),
+        label,
+        status: Json { kind: "status-dot", status: statusVal, label: statusLabel }
+    }
+}

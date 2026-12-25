@@ -1,0 +1,99 @@
+import { sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { buildAad, encrypt } from "std/crypto"
+import { eprintln } from "std/io"
+import { isoFromMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { currentMillis, currentUnixSec, isoAt } from "./auth"
+import { openSecret, rowsOrLog } from "./found"
+import { withAccount } from "./provider_call"
+import { saveCreated } from "./environments"
+
+// A secret field can point at another resource's output. When that output
+// changes, everything using it has to be given the new value.
+
+func outputOf(services: ApiServices, orgId: string, ref: Json) ClientReply {
+    return withAccount(services, orgId, ref.text("source_account_id"), (_plugin: Plugin, client: PluginClient) => {
+        if client.resolveOutput == null { return ClientReply.Err("The provider cannot read this output", 400) }
+        resolve := client.resolveOutput
+        return resolve(ref.text("source_resource_type_id"), ref.text("source_resource_id"), ref.text("source_output_key"), ref.text("source_account_id"))
+    })
+}
+
+func give(services: ApiServices, orgId: string, ref: Json, value: string) string {
+    var known = true
+    reply := withAccount(services, orgId, ref.text("account_id"), (_plugin: Plugin, client: PluginClient) => {
+        if client.updateResource == null {
+            known = false
+            return ClientReply.Void
+        }
+        update := client.updateResource
+        return update(ref.text("resource_type_id"), ref.text("resource_id"), ref.text("account_id"), Json {}.set(ref.text("field_key"), jsonValue(value)))
+    })
+    if !known { return "" }
+    if !replyOk(reply) { return replyError(reply) != "" ? replyError(reply) : "The provider refused the new value" }
+    updated := replyJson(reply).get("resource").kind() == "object" ? replyJson(reply).get("resource") : replyJson(reply)
+    if updated.text("id") == ref.text("resource_id") {
+        problem := saveCreated(services, orgId, ref.text("account_id"), ref.text("plugin_id"), ref.text("resource_type_id"), updated)
+        if problem != "" { return problem }
+    }
+    return match encrypt(value, services.encryptionKey, buildAad("secretField", ref.text("resource_id") + ":" + ref.text("field_key"), "cache")) {
+        err(e) => e.message,
+        ok(sealed) => match sqlExec(
+            services.db,
+            "UPDATE secret_field_states SET cached_encrypted_value = $1, cached_value_iv = $2, cached_at = $3, updated_at = $3 WHERE resource_id = $4 AND field_key = $5",
+            [jsonValue(sealed.ciphertext), jsonValue(sealed.iv), jsonValue(isoAt(currentUnixSec(services))), ref.get("resource_id"), ref.get("field_key")]
+        ) { ok(_) => "", err(e) => e.message },
+    }
+}
+
+// Remember that a new resource's field was picked from another resource, with
+// the value it was given.
+export func follow(services: ApiServices, orgId: string, consumerId: string, key: string, ref: Json) string {
+    aad := buildAad("secretField", consumerId + ":" + key, "cache")
+    problem := match encrypt(ref.text("value"), services.encryptionKey, aad) {
+        err(e) => e.message,
+        ok(sealed) => match sqlExec(
+            services.db,
+            "INSERT INTO secret_field_states (id, resource_id, field_key, resolution_kind, source_plugin_id, source_resource_type_id, source_resource_id, source_account_id, source_output_key, cached_encrypted_value, cached_value_iv, cached_at) VALUES ($1, $2, $3, 'output-ref', $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (resource_id, field_key) DO UPDATE SET resolution_kind = 'output-ref', encrypted_value = NULL, value_iv = NULL, source_plugin_id = excluded.source_plugin_id, source_resource_type_id = excluded.source_resource_type_id, source_resource_id = excluded.source_resource_id, source_account_id = excluded.source_account_id, source_output_key = excluded.source_output_key, cached_encrypted_value = excluded.cached_encrypted_value, cached_value_iv = excluded.cached_value_iv, cached_at = excluded.cached_at, updated_at = excluded.cached_at",
+            [
+                jsonValue(uuid()), jsonValue(consumerId), jsonValue(key), ref.get("pluginId"), ref.get("resourceTypeId"), ref.get("resourceId"), ref.get("accountId"), ref.get("outputKey"),
+                jsonValue(sealed.ciphertext), jsonValue(sealed.iv), jsonValue(isoFromMillis(currentMillis(services)))
+            ]
+        ) { ok(_) => "", err(e) => e.message },
+    }
+    if problem != "" { return problem }
+    // The graph's line between them needs the other resource to be known here.
+    return match sqlExec(
+        services.db,
+        "INSERT INTO associations (id, consumer_resource_id, consumer_field_key, provider_resource_id, provider_output_key, sync_version) SELECT $1, $2, $3, p.id, $4, COALESCE((SELECT MAX(a.sync_version) FROM associations a JOIN resources r ON r.id = a.consumer_resource_id WHERE r.organization_id = $6), 0) + 1 FROM resources p WHERE p.id = $5 AND p.organization_id = $6 ON CONFLICT (consumer_resource_id, consumer_field_key) DO UPDATE SET provider_resource_id = excluded.provider_resource_id, provider_output_key = excluded.provider_output_key, sync_version = excluded.sync_version, updated_at = $7",
+        [jsonValue(uuid()), jsonValue(consumerId), jsonValue(key), ref.get("outputKey"), ref.get("resourceId"), jsonValue(orgId), jsonValue(isoFromMillis(currentMillis(services)))]
+    ) { ok(_) => "", err(e) => e.message }
+}
+
+// Bring everything in one account up to date.
+export func refreshReferences(services: ApiServices, orgId: string, accountId: string) void {
+    refs := rowsOrLog(
+        services.db,
+        "[references]",
+        "SELECT s.*, r.account_id, r.plugin_id, r.resource_type_id FROM secret_field_states s JOIN resources r ON r.id = s.resource_id WHERE r.account_id = $1 AND r.organization_id = $2 AND s.resolution_kind = 'output-ref' AND r.deleted_at IS NULL",
+        [jsonValue(accountId), jsonValue(orgId)]
+    )
+    for ref in refs {
+        if ref.text("source_account_id") == "" || ref.text("source_resource_type_id") == "" || ref.text("source_resource_id") == "" || ref.text("source_output_key") == "" { continue }
+        name := ref.text("resource_id") + "." + ref.text("field_key")
+        reply := outputOf(services, orgId, ref)
+        if !replyOk(reply) {
+            eprintln("[references] could not read the value for " + name + ": " + replyError(reply))
+            continue
+        }
+        value := replyJson(reply).asText()
+        if value == "" { continue }
+        held := openSecret(ref.text("cached_encrypted_value"), ref.text("cached_value_iv"), services.encryptionKey, buildAad("secretField", ref.text("resource_id") + ":" + ref.text("field_key"), "cache"))
+        if held.problem == "" && held.text == value { continue }
+        problem := give(services, orgId, ref, value)
+        if problem != "" { eprintln("[references] could not update " + name + ": " + problem) }
+    }
+}

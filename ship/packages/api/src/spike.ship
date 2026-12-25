@@ -1,0 +1,46 @@
+import { sqrt } from "std/math"
+
+// Whether one day stands out from the days before it.
+
+export struct Finding {
+    // "spike", "new_source" or ""
+    kind: string
+    mean: number
+    threshold: number
+}
+
+// `coverage` is how many days before this one the organization has any cost for:
+// without a week of it, everything would look new.
+export func judge(baseline: number[], actual: number, coverage: number, sigmas: number, minDelta: number, minNew: number) Finding {
+    nothing := Finding { kind: "", mean: 0, threshold: 0 }
+    if baseline.length == 0 { return nothing }
+    var total = 0
+    var seen = 0
+    for amount in baseline {
+        total = total + amount
+        if amount > 0 { seen = seen + 1 }
+    }
+    mean := total / baseline.length
+    var spread = 0
+    for amount in baseline { spread = spread + (amount - mean) * (amount - mean) }
+    threshold := mean + sigmas * sqrt(spread / baseline.length)
+    if seen >= 7 && actual > threshold && actual - mean >= minDelta { return Finding { kind: "spike", mean, threshold } }
+    if coverage >= 7 && actual >= minNew && total < minNew { return Finding { kind: "new_source", mean, threshold: minNew } }
+    return nothing
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func only_a_real_jump_is_an_anomaly() {
+        var steady: number[] = []
+        for steady.length < 28 { steady.push(100) }
+        assertEq(judge(steady, 105, 28, 3, 10, 25).kind, "")
+        assertEq(judge(steady, 150, 28, 3, 10, 25).kind, "spike")
+        assertEq(judge([0, 0, 0], 30, 28, 3, 10, 25).kind, "new_source")
+        // Nothing is new to somebody who connected yesterday.
+        assertEq(judge([0, 0, 0], 30, 2, 3, 10, 25).kind, "")
+    }
+}

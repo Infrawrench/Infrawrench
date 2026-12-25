@@ -1,0 +1,157 @@
+import { indexBy, readJson } from "std/json"
+import { publicField, safeFields } from "./metadata"
+
+// A root detail replaces the account inventory, so it must retain both
+// direct children and the plugin's other top-level resource types.
+export func relatedTypes(types: Json, root: Json) Json[] {
+    var result: Json[] = []
+    rootType := root.text("resourceTypeId")
+    var primary = ""
+    for key in types.keys() {
+        kind := types.get(key)
+        if kind.flag("accountRoot") && kind.text("parentTypeId") == "" { primary = key; break }
+    }
+    if primary == "" || primary != rootType { return result }
+    for key in types.keys() {
+        if key == rootType || key == "__account__" { continue }
+        kind := types.get(key)
+        parent := kind.text("parentTypeId")
+        if parent == "" || parent == rootType { result.push(kind) }
+    }
+    return result
+}
+
+func childType(kind: Json, live: bool) Json {
+    var showcase: Json[] = []
+    for field in kind.rows("fields") {
+        if publicField(field) && field.flag("showcase") {
+            showcase.push(Json { key: field.text("key"), label: field.text("label") })
+        }
+    }
+    return Json {
+        id: kind.text("id"), displayName: kind.text("displayName"),
+        pluralDisplayName: kind.text("pluralDisplayName"), iconKey: kind.text("iconKey"), showcase,
+        topLevel: kind.text("parentTypeId") == "", supportsCreate: live && kind.flag("supportsCreate")
+    }
+}
+
+func childItem(row: Json, kind: Json, fields: Json) Json {
+    return Json {
+        id: row.text("id"), displayName: row.text("displayName"), resourceTypeId: kind.text("id"),
+        accountId: row.text("accountId"), pluginId: row.text("pluginId"), fields: safeFields(kind,fields),
+        canDelete: false
+    }
+}
+
+// Apply the same parent, ownership and field visibility rules to a live
+// provider result and to read-only rows from the synced inventory.
+export func rootContents(related: Json[], root: Json, rows: Json[], live: bool) Json {
+    if related.length == 0 { return Json {} }
+    var childTypes: Json[] = []
+    for kind in related { childTypes.push(childType(kind,live)) }
+    kinds := indexBy(related,"id")
+    var childResources: Json[] = []
+    for row in rows {
+        if row.text("accountId") != root.text("accountId") || row.text("pluginId") != root.text("pluginId") { continue }
+        kind := kinds.get(row.text("resourceTypeId"))
+        if !kind.present() { continue }
+        parent := kind.text("parentTypeId") == "" ? "" : root.text("id")
+        if row.text("parentResourceId") != parent { continue }
+        fields := live ? row.get("fields") : readJson(row.text("fields"))
+        childResources.push(childItem(row,kind,fields))
+    }
+    return Json { childTypes, childResources }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { contains } from "std/str"
+    import { jsonValue } from "std/json"
+
+    [test]
+    func live_and_offline_root_views_expose_only_owned_public_children_and_top_level_rows() {
+        types := Json {
+            tenant: Json { id: "tenant", accountRoot: true },
+            project: Json {
+                id: "project",
+                supportsCreate: true,
+                fields: [
+                    Json { key: "region", label: "Region", showcase: true },
+                    Json { key: "token", sensitive: true, showcase: true },
+                    Json { key: "passphrase", kind: "password", showcase: true },
+                ]
+            },
+            site: Json { id: "site", parentTypeId: "tenant", supportsCreate: true },
+            disk: Json { id: "disk", parentTypeId: "site" },
+            "__account__": Json { id: "__account__" },
+        }
+        root := Json {
+            id: "demo:tenant:one",
+            accountId: "demo",
+            pluginId: "provider",
+            resourceTypeId: "tenant",
+        }
+        related := relatedTypes(types, root)
+        var relatedIds: string[] = []
+        for kind in related { relatedIds.push(kind.text("id")) }
+        assertEq(relatedIds, ["project", "site"])
+        assertEq(relatedTypes(types, root.set("resourceTypeId", jsonValue("site"))).length, 0)
+
+        secretFields := Json {
+            region: "EU",
+            token: "private",
+            passphrase: "private",
+            extra: "private",
+        }
+        for live in [false, true] {
+            fieldsVal := live ? secretFields : jsonValue(secretFields.encode())
+            project := Json {
+                id: "demo:project:one",
+                accountId: "demo",
+                pluginId: "provider",
+                resourceTypeId: "project",
+                fields: fieldsVal,
+            }
+            site := Json {
+                id: "demo:site:one",
+                accountId: "demo",
+                pluginId: "provider",
+                resourceTypeId: "site",
+                parentResourceId: "demo:tenant:one",
+                fields: fieldsVal,
+            }
+            rows := [
+                project,
+                site,
+                project.set("parentResourceId", jsonValue("demo:tenant:one")),
+                site.set("parentResourceId", jsonValue("demo:tenant:two")),
+                site.set("accountId", jsonValue("other")),
+                site.set("pluginId", jsonValue("other")),
+                site.set("resourceTypeId", jsonValue("disk")),
+            ]
+            result := rootContents(related, root, rows, live)
+            childTypes := result.rows("childTypes")
+            assertEq(childTypes.length, 2)
+            assertEq(childTypes[0].text("id"), "project")
+            assertEq(childTypes[0].flag("topLevel"), true)
+            assertEq(childTypes[0].flag("supportsCreate"), live)
+            assert(childTypes[0].get("showcase").equivalent(jsonValue([
+                Json { key: "region", label: "Region" }
+            ])))
+            assertEq(childTypes[1].text("id"), "site")
+            assertEq(childTypes[1].flag("topLevel"), false)
+            assertEq(childTypes[1].flag("supportsCreate"), live)
+
+            childResources := result.rows("childResources")
+            assertEq(childResources.length, 2)
+            assertEq(childResources[0].text("id"), "demo:project:one")
+            assert(childResources[0].get("fields").equivalent(Json { region: "EU" }))
+            assertEq(childResources[0].flag("canDelete"), false)
+            assertEq(childResources[1].text("id"), "demo:site:one")
+            assert(childResources[1].get("fields").equivalent(Json {}))
+            assertEq(childResources[1].flag("canDelete"), false)
+            assert(!contains(result.encode(), "private"))
+        }
+    }
+}

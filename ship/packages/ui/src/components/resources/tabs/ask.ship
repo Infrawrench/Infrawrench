@@ -1,0 +1,117 @@
+import { jsonValue, readJson } from "std/json"
+import { split, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { localAbility } from "@infrawrench/ship-providers/live/abilities"
+import { Answer, Target } from "../../consoles/model"
+import { orgRequestWithin } from "../../organization"
+
+// What the tabs of a resource's page ask its provider. Of the cloud, through
+// the server; of an account kept on this computer, straight from here.
+
+export struct Asked {
+    method: string
+    path: string
+    body: Json
+}
+
+func query(to: Target) string {
+    base := "?resourceId=" + encodeUrlComponent(to.resourceId) + "&accountId=" + encodeUrlComponent(to.accountId)
+    return to.parentId == "" ? base : base + "&parentResourceId=" + encodeUrlComponent(to.parentId)
+}
+
+// The request of one ability. An empty path means the server has none.
+export func asked(to: Target, ability: string, body: Json) Asked {
+    own := "/resources/" + encodeUrlComponent(to.pluginId) + "/" + encodeUrlComponent(to.typeId)
+    parent := to.parentId == "" ? Json {} : Json { parentResourceId: to.parentId }
+    placed := body.merge(Json { accountId: to.accountId, resourceId: to.resourceId }).merge(parent)
+    named := placed.merge(Json { pluginId: to.pluginId, resourceTypeId: to.typeId })
+    post := (path: string, sent: Json) => Asked { method: "POST", path, body: sent }
+    return match ability {
+        "describe" => post(own + "/describe", placed),
+        "logs" => post(own + "/logs", placed),
+        "metrics" => post(own + "/metrics", placed),
+        "manifest" => Asked { method: "GET", path: own + "/manifest" + query(to), body: Json {} },
+        "manifest-apply" => post(own + "/manifest", placed),
+        "versions" => Asked { method: "GET", path: own + "/secret-versions" + query(to), body: Json {} },
+        "version-access" => post(own + "/secret-versions/access", placed),
+        "version-add" => post(own + "/secret-versions/add", placed),
+        "version-modify" => post(own + "/secret-versions/modify", placed),
+        "artifacts" => post("/artifacts/list", named),
+        "kv-list" => post("/kv-browser/list", named),
+        "kv-get" => post("/kv-browser/get", named),
+        "kv-put" => post("/kv-browser/put", named),
+        "kv-delete" => post("/kv-browser/delete", named),
+        "nosql" => post("/resources/nosql-command", named),
+        "publish" => post("/resources/publish-message", withPayload(named, body)),
+        "synthesize" => post("/resources/synthesize-speech", withPayload(named, body)),
+        "transcribe" => post("/resources/transcribe-audio", withPayload(named, body)),
+        "chat" => post("/resources/chat-stream", named),
+        _ => post("", Json {}),
+    }
+}
+
+// An account of this computer, as the dialogs name a resource.
+export func localTarget(target: Json) Target {
+    return Target { org: "", token: "", accountId: target.text("accountId"), typeId: target.text("resourceTypeId"), resourceId: target.text("resourceId"), pluginId: target.text("pluginId"), parentId: target.text("parentResourceId") }
+}
+
+func withPayload(named: Json, body: Json) Json {
+    var identity = Json {}
+    for key in ["pluginId", "accountId", "resourceTypeId", "resourceId", "parentResourceId"] { if named.get(key).present() { identity = identity.set(key, named.get(key)) } }
+    return identity.set("payload", body)
+}
+
+func answered(reply: Json) Answer {
+    if reply.kind() == "object" && reply.get("error").kind() == "string" { return Answer { value: jsonValue(null), problem: reply.text("error") != "" ? reply.text("error") : "Could not complete the request." } }
+    return Answer { value: reply, problem: "" }
+}
+
+// One event a line, as the server streams them.
+export func eventLines(text: string) Json[] {
+    var events: Json[] = []
+    for line in split(text, "\n") { if trim(line) != "" { events.push(readJson(line)) } }
+    return events
+}
+
+export func askResource(to: Target, ability: string, body: Json) Answer {
+    if to.org == "" {
+        said := localAbility(Json { path: localAccountDbPath(), accountId: to.accountId, pluginId: to.pluginId, resourceTypeId: to.typeId, resourceId: to.resourceId, parentId: to.parentId, ability, body })
+        problem := said.present() ? said.text("error") : "Could not reach this account."
+        return Answer { value: said.get("answer"), problem }
+    }
+    request := asked(to, ability, body)
+    // A model may think, and a clip may be long.
+    slow := ability == "chat" || ability == "synthesize" || ability == "transcribe"
+    raw := orgRequestWithin(to.org, to.token, request.method, request.path, request.method == "GET" ? "" : request.body.encode(), slow ? 600 : 60)
+    if ability != "chat" { return answered(readJson(raw)) }
+    events := eventLines(raw)
+    if events.length == 1 && events[0].text("kind") == "" { return answered(events[0]) }
+    return Answer { value: Json { events }, problem: "" }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func target(parent: string) Target {
+        return Target { org: "o", token: "t", accountId: "acc", typeId: "k v", resourceId: "acc:kv:1", pluginId: "cf", parentId: parent }
+    }
+
+    [test]
+    func each_ability_goes_to_its_own_route() {
+        listed := asked(target(""), "kv-list", Json { prefix: "a" })
+        assertEq(listed.path, "/kv-browser/list")
+        assertEq(listed.body.text("resourceTypeId") + listed.body.text("prefix"), "k va")
+        assertEq(asked(target("p:1"), "manifest", Json {}).path, "/resources/cf/k%20v/manifest?resourceId=acc%3Akv%3A1&accountId=acc&parentResourceId=p%3A1")
+        sent := asked(target("p:1"), "publish", Json { body: "hi" }).body
+        assertEq(sent.get("payload").encode() + sent.text("body") + sent.text("parentResourceId"), "{\"body\":\"hi\"}p:1")
+        // A payload may name things as the request does.
+        assertEq(asked(target(""), "publish", Json { accountId: "x" }).body.text("accountId"), "acc")
+    }
+
+    [test]
+    func a_stream_is_read_line_by_line() {
+        assertEq(eventLines("{\"kind\":\"delta\"}\n\n{\"kind\":\"done\"}\n").length, 2)
+    }
+}

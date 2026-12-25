@@ -66,6 +66,7 @@
 import type { CostDateRange, CostFilter } from "./costs";
 import { resolveCostDateRange } from "./costs";
 import type { CloudFetch } from "./fetch";
+import { isValidIsoDay } from "./iso-day";
 
 /** The plugin whose rows these reports read. */
 export const KUBERNETES_COST_PLUGIN_ID = "kubernetes";
@@ -481,7 +482,7 @@ export function kubernetesEfficiencyConfigProblem(
   const categories = config.categories ?? [];
   if (new Set(categories).size !== categories.length) return "A category is listed twice.";
   const { from, to } = resolveKubernetesEfficiencyRange(config, today);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+  if (!isValidIsoDay(from) || !isValidIsoDay(to)) {
     return "Dates must be YYYY-MM-DD.";
   }
   if (from > to) return "The start date is after the end date.";
@@ -834,7 +835,7 @@ function csvCell(value: string | number | null): string {
   const text = typeof value === "number" ? String(Number(value.toFixed(6))) : value;
   // Formula-leading characters are neutralised so a spreadsheet never runs a
   // label as a formula.
-  const safe = /^[=+\-@\t\r]/.test(text) && typeof value === "string" ? `'${text}` : text;
+  const safe = /^[=+\-@\t\r\n]/.test(text) && typeof value === "string" ? `'${text}` : text;
   return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
 

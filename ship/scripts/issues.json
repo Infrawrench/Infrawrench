@@ -1,0 +1,46 @@
+{
+  "/jira": {
+    "integration": {
+      "siteUrl": "https://example.invalid",
+      "defaultProjectKey": "OPS",
+      "defaultIssueTypeId": "bug"
+    }
+  },
+  "/jira/links": [],
+  "/jira/projects": [
+    { "id": "operations", "name": "Operations", "key": "OPS" },
+    { "id": "security", "name": "Security", "key": "SEC" }
+  ],
+  "/jira/projects/OPS/issue-types": [{ "id": "bug", "name": "Bug" }],
+  "/jira/projects/SEC/issue-types": [{ "id": "task", "name": "Task" }],
+  "/linear": { "integration": { "defaultTeamId": null } },
+  "/linear/teams": [{ "id": "team-1", "key": "ENG", "name": "Engineering" }],
+  "/linear/links": [],
+  "/github-issues": {
+    "settings": { "enabled": true, "pullRequestsEnabled": false },
+    "installations": [
+      { "installationId": 17, "accountLogin": "example", "issues": "write", "checked": true },
+      {
+        "installationId": 18,
+        "accountLogin": "review",
+        "issues": "read",
+        "checked": true,
+        "manageUrl": "https://example.invalid/permissions"
+      }
+    ]
+  },
+  "/github/repos": {
+    "repos": [
+      { "installationId": 17, "id": 314, "fullName": "example/checkout" },
+      { "installationId": 18, "id": 315, "fullName": "review/catalog" }
+    ]
+  },
+  "/github-issues/route": {
+    "repo": { "installationId": 17, "fullName": "example/checkout" },
+    "labels": ["operations", "infrawrench"],
+    "assignees": ["demo"]
+  },
+  "/github-issues/labels": [{ "name": "operations" }, { "name": "security" }],
+  "/github-issues/assignees": [{ "login": "demo" }, { "login": "reviewer" }],
+  "/github-issues/links": []
+}

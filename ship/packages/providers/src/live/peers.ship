@@ -1,0 +1,119 @@
+import { ClientReply, PluginClient, emptyPlugin, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { peerClient, visiblePeer } from "../clients"
+import { Directory, directory } from "../metadata"
+import { accountPlugins } from "../registry"
+import { currentResource } from "../resource"
+import { callCapability } from "./connect"
+
+// The other providers reached through a resource, such as the Kubernetes
+// inside a cloud's cluster, for accounts kept on this computer.
+
+export func localPeerStubs(catalog: Directory, kind: Json, fields: Json) Json[] {
+    var stubs: Json[] = []
+    for link in kind.rows("peerIntegrations") {
+        id := link.text("pluginId")
+        if !visiblePeer(link, fields) || !catalog.plugins.has(id) { continue }
+        plugin := catalog.plugins.getOr(id, emptyPlugin())
+        stubs.push(Json { tabLabel: link.text("tabLabel"), pluginLogoSvg: plugin.manifest.text("logoSvg"), peerPluginId: id })
+    }
+    return stubs
+}
+
+func failed(problem: string) Json {
+    var none: Json[] = []
+    return Json { status: Json { kind: "status-dot", status: "error", label: problem }, resourceGroups: none }
+}
+
+[host]
+export func localPeerPane(input: Json) Json {
+    path := input.text("path")
+    catalog := directory(path, accountPlugins(path))
+    resource := currentResource(catalog, input)
+    if !resource.row.present() { return failed("Resource not found") }
+    wanted := input.text("peerPluginId")
+    for link in resource.kind.rows("peerIntegrations") {
+        if link.text("pluginId") != wanted { continue }
+        return match peerClient(catalog, input.text("accountId"), resource.client, resource.row, wanted) {
+            peer: PluginClient => {
+                if peer.capabilities == null { return failed("This provider has nothing to show here") }
+                all := peer.capabilities
+                render := all.getOr("renderPeerPane", (_args: Json[]) => ClientReply.Err("This provider has nothing to show here", 400))
+                context := Json {
+                    tabLabel: link.text("tabLabel"), parentPluginId: resource.row.text("pluginId"), parentResourceTypeId: resource.row.text("resourceTypeId"),
+                    parentResourceId: resource.row.text("id"), accountId: input.text("accountId")
+                }
+                reply := render([context])
+                return replyOk(reply) ? replyJson(reply).set("supportsYamlImport", all.has("importYaml")) : failed(replyError(reply))
+            },
+            _ => failed("Could not connect"),
+        }
+    }
+    return failed("Resource not found")
+}
+
+// {applied} or {error}.
+[host]
+export func importPeerYaml(input: Json) Json {
+    path := input.text("path")
+    return importInto(directory(path, accountPlugins(path)), input)
+}
+
+func importInto(catalog: Directory, input: Json) Json {
+    resource := currentResource(catalog, input)
+    if !resource.row.present() { return Json { "error": "Resource not found" } }
+    return match peerClient(catalog, input.text("accountId"), resource.client, resource.row, input.text("peerPluginId")) {
+        peer: PluginClient => {
+            reply := callCapability(peer, "importYaml", [input.get("accountId"), input.get("yaml")])
+            return replyOk(reply) ? replyJson(reply) : Json { "error": replyError(reply) }
+        },
+        _ => Json { "error": "Could not connect" },
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { tempFolder } from "std/fs"
+    import { jsonValue } from "std/json"
+    import { HostServices, Plugin, emptyClient } from "@infrawrench/ship-plugin-base/types"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import { testVaultReset } from "@infrawrench/ship-storage/vault"
+
+    [test]
+    func yaml_goes_to_the_cluster_behind_a_resource() {
+        testVaultReset()
+        folder := tempFolder("iw-peers-")
+        path := folder.path() + "/data.db"
+        given: string[] = []
+        plugins := dict<Plugin>()
+        plugins.put("cloud", Plugin {
+            manifest: Json { id: "cloud" },
+            resourceTypes: [Json { id: "cluster", peerIntegrations: [Json { pluginId: "kubernetes", tabLabel: "Kubernetes", credentialMappings: [Json { outputKey: "config", credentialKey: "kubeconfig" }] }] }],
+            createClient: (_credentials: Json, _services: HostServices) => PluginClient {
+                listResources: emptyClient().listResources, renderDetail: emptyClient().renderDetail,
+                getResource: (kind: string, id: string, account: string) => ClientReply.Ok(Json { id, accountId: account, pluginId: "cloud", resourceTypeId: kind, displayName: "c", fields: Json {} }),
+                resolveOutput: (_kind: string, _id: string, _key: string, _account: string) => ClientReply.Ok(jsonValue("for-c"))
+            }
+        })
+        plugins.put("kubernetes", Plugin {
+            manifest: Json { id: "kubernetes" }, resourceTypes: [],
+            createClient: (credentials: Json, _services: HostServices) => {
+                abilities := dict<async (args: Json[]) => ClientReply>()
+                abilities.put("importYaml", (args: Json[]) => {
+                    given.push(credentials.text("kubeconfig") + " " + args[1].asText())
+                    return args[1].asText() == "bad" ? ClientReply.Err("No YAML documents found", 400) : ClientReply.Ok(Json { applied: 2 })
+                })
+                return PluginClient { listResources: emptyClient().listResources, getResource: emptyClient().getResource, renderDetail: emptyClient().renderDetail, capabilities: abilities }
+            }
+        })
+        account := manageAccount(path, "create", Json { pluginId: "cloud", displayName: "c", credentials: Json { token: "t" } }.encode())
+        input := Json { accountId: account, resourceTypeId: "cluster", resourceId: account + ":cluster:1", peerPluginId: "kubernetes", yaml: "a: 1" }
+        catalog := directory(path, plugins)
+        assertEq(importInto(catalog, input).num("applied"), 2)
+        assertEq(given, ["for-c a: 1"])
+        assertEq(importInto(catalog, input.set("yaml", "bad")).text("error"), "No YAML documents found")
+        assertEq(importInto(catalog, input.set("peerPluginId", "cloud")).text("error"), "Could not connect")
+        folder.close()
+    }
+}

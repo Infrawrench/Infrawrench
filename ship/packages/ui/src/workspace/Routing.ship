@@ -1,0 +1,45 @@
+import { matchPath, onPathChange, replacePath, setPathBase } from "std/router"
+import { watch } from "std/signal"
+import { encodeUrlComponent } from "std/url"
+import { readAddress } from "@infrawrench/ship-ui-core/addresses"
+import { saveSelectedOrg } from "@infrawrench/ship-ui-core/profile"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { routeTitleForPath } from "@infrawrench/ship-ui-core/routes"
+import { Workspace } from "../state/Workspace"
+
+export func showPath(app: Workspace, path: string) {
+    app.nav.route = path
+    if !matchPath("/moment",path) {
+        app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, path, routeTitleForPath(path, app.dashboard.rows, app.account.rows))
+    }
+}
+
+func baseOf(orgId: string) string { return orgId == "" ? "" : "/org/" + encodeUrlComponent(orgId) }
+
+// Back and Forward can lead to a page of the organization shown before.
+func returnTo(app: Workspace, address: string) {
+    found := readAddress(address)
+    if found.orgId == "" { showPath(app,address); return }
+    for org in app.session.organizations {
+        if org.id == found.orgId && org.id != app.session.orgId {
+            app.session.orgId = org.id
+            app.session.orgName = org.displayName
+            saveSelectedOrg(org.id,org.displayName)
+        }
+    }
+    setPathBase(baseOf(app.session.orgId))
+    showPath(app,replacePath(found.path))
+}
+
+export func watchRouting(app: Workspace) {
+    watch(() => { onPathChange((path: string) => { returnTo(app,path) }) })
+    // A copied address opens in the organization it was copied from. Until the
+    // sign-in is confirmed, that is the one the link named.
+    watch(() => { setPathBase(baseOf(app.session.orgId != "" ? app.session.orgId : app.session.entryOrg)) })
+    watch(() => {
+        if matchPath("/savings", app.nav.route) {
+            app.nav.route = replacePath("/costs")
+            app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, app.nav.route, "Costs")
+        }
+    })
+}

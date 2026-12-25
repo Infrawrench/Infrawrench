@@ -1,0 +1,524 @@
+import { jsonValue } from "std/json"
+import { split, join, startsWith, trim, len, substring } from "std/str"
+import { max, round, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { sorted } from "std/collections"
+
+export func pluginId() string {
+    return "pulumi-cloud"
+}
+
+export func cleanFields(input: Json) Json {
+    var out = Json {}
+    if input.kind() != "object" { return out }
+    for key in input.keys() {
+        val := input.get(key)
+        k := val.kind()
+        if !val.present() || k == "null" || k == "missing" { continue }
+        if k == "string" || k == "number" || k == "boolean" {
+            out = out.set(key, val)
+        } else {
+            out = out.set(key, jsonValue(val.encode()))
+        }
+    }
+    return out
+}
+
+export func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentTypeId: string,
+    parentExternalId: string,
+    createdAt: string
+) Json {
+    nowStr := isoFromMillis(now())
+    var resolved = Json {}
+    if outputs.kind() == "object" {
+        for key in outputs.keys() {
+            v := outputs.text(key)
+            if v != "" {
+                resolved = resolved.set(key, jsonValue(v))
+            }
+        }
+    }
+    var item = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: resolved,
+        secretStates: [],
+        externalId,
+        createdAt: createdAt != "" ? createdAt : nowStr,
+        updatedAt: nowStr
+    }
+    if parentTypeId != "" && parentExternalId != "" {
+        item = item.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExternalId))
+    }
+    return item
+}
+
+export func unixIso(val: Json) string {
+    if val.kind() != "number" { return "" }
+    n := val.asNum()
+    if !finite(n) || n == 0 { return "" }
+    millis := n < 1000000000000 ? n * 1000 : n
+    return isoFromMillis(millis)
+}
+
+export func parts(id: string) string[] {
+    return split(id, "/")
+}
+
+export func flattenUpdate(row: Json) Json {
+    if row.kind() != "object" { return Json {} }
+    info := row.get("info")
+    base := info.kind() == "object" ? info : Json {}
+    return base.merge(row.dropKey("info"))
+}
+
+export func repoUrlOf(git: Json) string {
+    if git.kind() != "object" { return "" }
+    if git.text("repoUrl") != "" { return git.text("repoUrl") }
+    if git.text("repoURL") != "" { return git.text("repoURL") }
+    return ""
+}
+
+export func outputText(val: Json) string {
+    k := val.kind()
+    if k == "string" { return val.asText() }
+    if !val.present() || k == "null" || k == "missing" { return "" }
+    return val.encode()
+}
+
+export func mapOrganization(accountId: string, org: string, url: string, stats: Json) Json {
+    var fields = Json { name: org }
+    if stats.text("role") != "" { fields = fields.set("role", jsonValue(stats.text("role"))) }
+    for key in [
+        "memberCount", "stackCount", "projectCount", "environmentCount",
+        "resourceHours30d", "deploymentMinutes30d", "secretHours30d"
+    ] {
+        v := stats.get(key)
+        if v.kind() == "number" { fields = fields.set(key, v) }
+    }
+    if stats.get("rum").kind() == "number" {
+        fields = fields.set("resourcesUnderManagement", stats.get("rum"))
+    }
+    return makeInstance(
+        accountId,
+        "organization",
+        org,
+        org,
+        fields,
+        Json { name: org, url },
+        "",
+        "",
+        ""
+    )
+}
+
+export func mapProject(accountId: string, org: string, project: string, stacks: Json[], url: string) Json {
+    var lastVal = 0
+    var totalResources = 0
+    for s in stacks {
+        lu := s.get("lastUpdate")
+        if lu.kind() == "number" && lu.asNum() > lastVal {
+            lastVal = lu.asNum()
+        }
+        rc := s.get("resourceCount")
+        if rc.kind() == "number" {
+            totalResources = totalResources + rc.asNum()
+        }
+    }
+    return makeInstance(
+        accountId,
+        "project",
+        project,
+        project,
+        Json {
+            name: project,
+            stackCount: stacks.length,
+            resourceCount: totalResources,
+            lastUpdate: unixIso(jsonValue(lastVal)),
+            organization: org
+        },
+        Json { name: project, url },
+        "",
+        "",
+        ""
+    )
+}
+
+export func mapStack(accountId: string, s: Json, url: string, extra: Json) Json {
+    orgName := s.text("orgName")
+    projectName := s.text("projectName")
+    stackName := s.text("stackName")
+    key := projectName + "/" + stackName
+    fqn := orgName + "/" + projectName + "/" + stackName
+    tags := s.get("tags")
+    var userTags: string[] = []
+    if tags.kind() == "object" {
+        for tk in tags.keys() {
+            if !startsWith(tk, "pulumi:") && !startsWith(tk, "vcs:") && !startsWith(tk, "gitHub:") {
+                userTags.push(tk + "=" + tags.text(tk))
+            }
+        }
+    }
+    vcsOwner := tags.kind() == "object" ? tags.text("vcs:owner") : ""
+    vcsRepo := tags.kind() == "object" ? tags.text("vcs:repo") : ""
+    repo := vcsOwner != "" && vcsRepo != "" ? vcsOwner + "/" + vcsRepo : extra.text("repo")
+    curOp := s.get("currentOperation")
+    cfg := s.get("config")
+
+    var fields = Json {
+        name: stackName,
+        project: projectName,
+        organization: orgName,
+        fullyQualifiedName: fqn,
+        lastUpdate: unixIso(s.get("lastUpdate")),
+        tags: join(userTags, ", ")
+    }
+    if s.get("resourceCount").kind() == "number" { fields = fields.set("resourceCount", s.get("resourceCount")) }
+    if s.get("version").kind() == "number" { fields = fields.set("version", s.get("version")) }
+    if curOp.kind() == "object" && curOp.text("kind") != "" {
+        fields = fields.set("currentOperation", jsonValue(curOp.text("kind")))
+    }
+    if curOp.kind() == "object" && curOp.text("author") != "" {
+        fields = fields.set("operationAuthor", jsonValue(curOp.text("author")))
+    }
+    if tags.kind() == "object" && tags.text("pulumi:description") != "" {
+        fields = fields.set("description", jsonValue(tags.text("pulumi:description")))
+    }
+    if tags.kind() == "object" && tags.text("pulumi:runtime") != "" {
+        fields = fields.set("runtime", jsonValue(tags.text("pulumi:runtime")))
+    }
+    if repo != "" { fields = fields.set("repository", jsonValue(repo)) }
+    if cfg.kind() == "object" && cfg.text("secretsProvider") != "" {
+        fields = fields.set("secretsProvider", jsonValue(cfg.text("secretsProvider")))
+    }
+    if cfg.kind() == "object" && cfg.get("environment").present() {
+        fields = fields.set("environment", cfg.get("environment"))
+    }
+    if extra.get("driftDetected").kind() == "boolean" {
+        fields = fields.set("driftDetected", extra.get("driftDetected"))
+    }
+    if extra.get("outputCount").kind() == "number" {
+        fields = fields.set("outputCount", extra.get("outputCount"))
+    }
+    if s.text("id") != "" { fields = fields.set("stackId", jsonValue(s.text("id"))) }
+
+    return makeInstance(
+        accountId,
+        "stack",
+        key,
+        key,
+        fields,
+        Json { name: stackName, fullyQualifiedName: fqn, url },
+        "project",
+        projectName,
+        ""
+    )
+}
+
+export func mapOutput(accountId: string, project: string, stack: string, name: string, val: Json, secret: bool) Json {
+    k := val.kind()
+    valType := k == "array" ? "list" :
+        k == "null" ? "null" :
+        k == "object" && !secret ? "object" :
+        k == "missing" ? "undefined" :
+        k
+    text := outputText(val)
+    preview := len(text) > 500 ? substring(text, 0, 500) : text
+    var fields = Json {
+        name,
+        secret,
+        "type": valType,
+        project,
+        stack
+    }
+    if !secret {
+        fields = fields.set("preview", jsonValue(preview))
+    }
+    var outputs = Json { name }
+    if !secret {
+        outputs = outputs.set("value", jsonValue(text))
+    }
+    return makeInstance(
+        accountId,
+        "stack-output",
+        project + "/" + stack + "/" + name,
+        project + "/" + stack + "." + name,
+        fields,
+        outputs,
+        "stack",
+        project + "/" + stack,
+        ""
+    )
+}
+
+export func deploymentSeconds(d: Json) Json {
+    jobs := d.rows("jobs")
+    job := jobs.length > 0 ? jobs[0] : Json {}
+    startStr := job.text("started") != "" ? job.text("started") : d.text("created")
+    endStr := job.text("lastUpdated") != "" ? job.text("lastUpdated") : d.text("modified")
+    if startStr == "" || endStr == "" { return jsonValue(null) }
+    startMs := isoMillis(startStr)
+    endMs := isoMillis(endStr)
+    if !finite(startMs) || !finite(endMs) { return jsonValue(null) }
+    return jsonValue(max(0, round((endMs - startMs) / 1000)))
+}
+
+export func mapDeployment(accountId: string, d: Json, url: string) Json {
+    project := d.text("projectName")
+    stack := d.text("stackName")
+    status := d.text("status")
+    op := d.text("pulumiOperation")
+    depId := d.text("id")
+    isFinal := status == "succeeded" || status == "failed" || status == "skipped"
+    updates := d.rows("updates")
+    firstUpd := updates.length > 0 ? updates[0] : Json {}
+    jobs := d.rows("jobs")
+    firstJob := jobs.length > 0 ? jobs[0] : Json {}
+    var stepParts: string[] = []
+    for st in firstJob.rows("steps") {
+        stepParts.push(st.text("name") + ": " + st.text("status"))
+    }
+    reqBy := d.get("requestedBy")
+    reqName := reqBy.kind() == "object" ? (reqBy.text("name") != "" ? reqBy.text("name") : reqBy.text("githubLogin")) : ""
+    verText := d.get("version").present() ? d.text("version") : "?"
+    disp := trim(project + "/" + stack + " #" + verText + " " + op)
+
+    var fields = Json {
+        status,
+        operation: op,
+        project,
+        stack,
+        deploymentId: depId
+    }
+    if d.get("version").kind() == "number" { fields = fields.set("version", d.get("version")) }
+    if d.text("initiator") != "" { fields = fields.set("initiator", jsonValue(d.text("initiator"))) }
+    if reqName != "" { fields = fields.set("requestedBy", jsonValue(reqName)) }
+    if firstUpd.text("result") != "" { fields = fields.set("updateResult", jsonValue(firstUpd.text("result"))) }
+    if firstUpd.get("version").kind() == "number" { fields = fields.set("updateVersion", firstUpd.get("version")) }
+    if stepParts.length > 0 { fields = fields.set("steps", jsonValue(join(stepParts, ", "))) }
+    if isFinal {
+        secs := deploymentSeconds(d)
+        if secs.kind() == "number" { fields = fields.set("durationSecs", secs) }
+    }
+    if d.get("paused").kind() == "boolean" { fields = fields.set("paused", d.get("paused")) }
+    if d.text("created") != "" { fields = fields.set("created", jsonValue(d.text("created"))) }
+
+    return makeInstance(
+        accountId,
+        "deployment",
+        project + "/" + stack + "/" + depId,
+        disp,
+        fields,
+        Json { deploymentId: depId, url },
+        "stack",
+        project + "/" + stack,
+        d.text("created")
+    )
+}
+
+export func mapEnvironment(accountId: string, org: string, e: Json, url: string, referrers: Json) Json {
+    project := e.text("project") != "" ? e.text("project") : "default"
+    name := e.text("name")
+    ownedBy := e.get("ownedBy")
+    owner := ownedBy.kind() == "object" ? (ownedBy.text("name") != "" ? ownedBy.text("name") : ownedBy.text("githubLogin")) : ""
+    settings := e.get("settings")
+    tags := e.get("tags")
+    var tagParts: string[] = []
+    if tags.kind() == "object" {
+        for tk in tags.keys() {
+            tagParts.push(tk + "=" + tags.text(tk))
+        }
+    }
+    var fields = Json {
+        name,
+        project,
+        tags: join(tagParts, ", "),
+        organization: org
+    }
+    if owner != "" { fields = fields.set("owner", jsonValue(owner)) }
+    if referrers.kind() == "object" {
+        if referrers.get("stacks").kind() == "number" {
+            fields = fields.set("stackReferrers", referrers.get("stacks"))
+        }
+        if referrers.get("environments").kind() == "number" {
+            fields = fields.set("environmentReferrers", referrers.get("environments"))
+        }
+    }
+    if settings.kind() == "object" && settings.get("deletionProtected").kind() == "boolean" {
+        fields = fields.set("deletionProtected", settings.get("deletionProtected"))
+    }
+    if e.text("modified") != "" { fields = fields.set("modified", jsonValue(e.text("modified"))) }
+    if e.text("id") != "" { fields = fields.set("environmentId", jsonValue(e.text("id"))) }
+
+    return makeInstance(
+        accountId,
+        "environment",
+        project + "/" + name,
+        project + "/" + name,
+        fields,
+        Json { name: project + "/" + name, url },
+        "",
+        "",
+        e.text("created")
+    )
+}
+
+export func mapToken(accountId: string, org: string, t: Json) Json {
+    tid := t.text("id")
+    disp := t.text("name") != "" ? t.text("name") : (t.text("description") != "" ? t.text("description") : tid)
+    var fields = Json {
+        lastUsed: unixIso(t.get("lastUsed")),
+        expires: unixIso(t.get("expires")),
+        organization: org,
+        tokenId: tid
+    }
+    if t.text("name") != "" { fields = fields.set("name", jsonValue(t.text("name"))) }
+    if t.text("description") != "" { fields = fields.set("description", jsonValue(t.text("description"))) }
+    if t.text("type") != "" { fields = fields.set("type", jsonValue(t.text("type"))) }
+    if t.get("admin").kind() == "boolean" { fields = fields.set("admin", t.get("admin")) }
+    if t.text("createdBy") != "" { fields = fields.set("createdBy", jsonValue(t.text("createdBy"))) }
+    if t.text("created") != "" { fields = fields.set("created", jsonValue(t.text("created"))) }
+
+    return makeInstance(
+        accountId,
+        "access-token",
+        tid,
+        disp,
+        fields,
+        Json { tokenId: tid },
+        "",
+        "",
+        t.text("created")
+    )
+}
+
+export func mapTeam(accountId: string, org: string, t: Json) Json {
+    name := t.text("name")
+    disp := t.text("displayName") != "" ? t.text("displayName") : name
+    var fields = Json {
+        name,
+        organization: org
+    }
+    if t.text("displayName") != "" { fields = fields.set("displayName", jsonValue(t.text("displayName"))) }
+    if t.text("description") != "" { fields = fields.set("description", jsonValue(t.text("description"))) }
+    if t.text("kind") != "" { fields = fields.set("kind", jsonValue(t.text("kind"))) }
+    if t.get("members").kind() == "array" { fields = fields.set("memberCount", jsonValue(t.rows("members").length)) }
+    if t.get("stacks").kind() == "array" { fields = fields.set("stackCount", jsonValue(t.rows("stacks").length)) }
+    if t.get("environments").kind() == "array" { fields = fields.set("environmentCount", jsonValue(t.rows("environments").length)) }
+
+    return makeInstance(
+        accountId,
+        "team",
+        name,
+        disp,
+        fields,
+        Json { name },
+        "",
+        "",
+        ""
+    )
+}
+
+export func mapWebhook(accountId: string, org: string, w: Json) Json {
+    name := w.text("name") != "" ? w.text("name") : w.text("displayName")
+    disp := w.text("displayName") != "" ? w.text("displayName") : name
+    var groupList: string[] = []
+    for g in w.rows("groups") { groupList.push(g.asText()) }
+    var filterList: string[] = []
+    for fl in w.rows("filters") { filterList.push(fl.asText()) }
+    var fields = Json {
+        name,
+        displayName: w.text("displayName"),
+        payloadUrl: w.text("payloadUrl"),
+        active: w.flag("active"),
+        format: w.text("format") != "" ? w.text("format") : "raw",
+        groups: join(groupList, ", "),
+        filters: join(filterList, ", "),
+        organization: org
+    }
+    if w.get("hasSecret").kind() == "boolean" {
+        fields = fields.set("hasSecret", w.get("hasSecret"))
+    }
+    return makeInstance(
+        accountId,
+        "webhook",
+        name,
+        disp,
+        fields,
+        Json { name },
+        "",
+        "",
+        ""
+    )
+}
+
+export func mapPolicyPack(accountId: string, org: string, p: Json) Json {
+    name := p.text("name")
+    disp := p.text("displayName") != "" ? p.text("displayName") : name
+    var nums: number[] = []
+    for v in p.rows("versions") {
+        if v.kind() == "number" { nums.push(v.asNum()) }
+    }
+    desc := sorted(nums, (a: number, b: number) => b - a)
+    var tagList: string[] = []
+    for vt in p.rows("versionTags") { tagList.push(vt.asText()) }
+    var fields = Json {
+        name,
+        versionCount: desc.length,
+        versionTags: join(tagList, ", "),
+        organization: org
+    }
+    if p.text("displayName") != "" { fields = fields.set("displayName", jsonValue(p.text("displayName"))) }
+    if desc.length > 0 { fields = fields.set("latestVersion", jsonValue(desc[0])) }
+
+    return makeInstance(
+        accountId,
+        "policy-pack",
+        name,
+        disp,
+        fields,
+        Json { name },
+        "",
+        "",
+        ""
+    )
+}
+
+export func mapPolicyGroup(accountId: string, org: string, g: Json) Json {
+    name := g.text("name")
+    var fields = Json {
+        name,
+        organization: org
+    }
+    if g.get("isOrgDefault").kind() == "boolean" { fields = fields.set("isOrgDefault", g.get("isOrgDefault")) }
+    if g.text("mode") != "" { fields = fields.set("mode", jsonValue(g.text("mode"))) }
+    if g.text("entityType") != "" { fields = fields.set("entityType", jsonValue(g.text("entityType"))) }
+    if g.get("numStacks").kind() == "number" { fields = fields.set("stackCount", g.get("numStacks")) }
+    if g.get("numAccounts").kind() == "number" { fields = fields.set("accountCount", g.get("numAccounts")) }
+    if g.get("numEnabledPolicyPacks").kind() == "number" {
+        fields = fields.set("policyPackCount", g.get("numEnabledPolicyPacks"))
+    }
+
+    return makeInstance(
+        accountId,
+        "policy-group",
+        name,
+        name,
+        fields,
+        Json { name },
+        "",
+        "",
+        ""
+    )
+}

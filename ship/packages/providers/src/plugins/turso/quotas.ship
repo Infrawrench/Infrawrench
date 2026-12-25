@@ -1,0 +1,63 @@
+import { finite } from "std/math"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { orgPath, tursoFetch } from "./api"
+
+export func fetchTursoQuotas(token: string, httpService: HttpHostServices, orgName: string) Json {
+    base := orgPath(orgName)
+    plansRes := tursoFetch(token, httpService, "GET", base + "/plans", "")
+    if !plansRes.flag("ok") { return Json { ok: false, status: plansRes.num("status"), error: plansRes.text("error") } }
+
+    subRes := tursoFetch(token, httpService, "GET", base + "/subscription", "")
+    if !subRes.flag("ok") { return Json { ok: false, status: subRes.num("status"), error: subRes.text("error") } }
+
+    usageRes := tursoFetch(token, httpService, "GET", base + "/usage", "")
+    if !usageRes.flag("ok") { return Json { ok: false, status: usageRes.num("status"), error: usageRes.text("error") } }
+
+    sub := subRes.get("body").get("subscription")
+    planName := sub.text("plan") != "" ? sub.text("plan") : sub.text("name")
+    var planQuotas = Json {}
+    var foundPlan = false
+    for p in plansRes.get("body").rows("plans") {
+        if p.text("name") == planName && p.get("quotas").kind() == "object" {
+            planQuotas = p.get("quotas")
+            foundPlan = true
+            break
+        }
+    }
+    if !foundPlan {
+        label := planName != "" ? planName : "unknown"
+        return Json { ok: false, status: 0, error: "Turso plugin: no quotas published for plan \"" + label + "\"" }
+    }
+
+    usedObj := usageRes.get("body").get("organization").get("usage")
+    dimensions := [
+        Json { id: "rows-read", name: "Rows read (billing cycle)", quota: "rowsRead", usage: "rows_read", unit: "rows" },
+        Json { id: "rows-written", name: "Rows written (billing cycle)", quota: "rowsWritten", usage: "rows_written", unit: "rows" },
+        Json { id: "storage", name: "Storage", quota: "storage", usage: "storage_bytes", unit: "bytes" },
+        Json { id: "bytes-synced", name: "Embedded replica sync (billing cycle)", quota: "bytesSynced", usage: "bytes_synced", unit: "bytes" },
+        Json { id: "databases", name: "Databases", quota: "databases", usage: "databases", unit: "databases" },
+        Json { id: "groups", name: "Groups", quota: "groups", usage: "groups", unit: "groups" },
+        Json { id: "locations", name: "Locations", quota: "locations", usage: "locations", unit: "locations" }
+    ]
+
+    var rows: Json[] = []
+    for dim in dimensions {
+        limitVal := planQuotas.get(dim.text("quota"))
+        if limitVal.kind() != "number" { continue }
+        limit := limitVal.asNum()
+        if !finite(limit) || limit <= 0 { continue }
+        usedVal := usedObj.get(dim.text("usage"))
+        used := usedVal.kind() == "number" && finite(usedVal.asNum()) ? usedVal.asNum() : 0
+        rows.push(Json {
+            id: dim.text("id"),
+            service: "organization",
+            name: dim.text("name"),
+            limit,
+            used,
+            unit: dim.text("unit"),
+            adjustable: true,
+            docsUrl: "https://turso.tech/pricing"
+        })
+    }
+    return Json { ok: true, rows }
+}

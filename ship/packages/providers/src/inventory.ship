@@ -1,0 +1,180 @@
+import { now } from "std/time"
+import { emptyPlugin } from "@infrawrench/ship-plugin-base/types"
+import { Directory, directory, resourceTypes } from "./metadata"
+import { accountPlugins } from "./registry"
+import { sections } from "./resource"
+import { compareInventories } from "./environments/diff"
+
+export func localDiff(catalog: Directory, request: Json) Json {
+    a := request.text("a")
+    b := request.text("b")
+    if a == "" || b == "" || a == b { return Json { "error": "Choose two different accounts." } }
+    left := catalog.accounts.getOr(a,Json {})
+    right := catalog.accounts.getOr(b,Json {})
+    plugin := left.text("pluginId")
+    if plugin == "" || plugin != right.text("pluginId") { return Json { "error": "Choose two accounts of the same provider." } }
+    name := catalog.plugins.getOr(plugin,emptyPlugin()).manifest.text("displayName")
+    first := spawn sections(catalog,a,false)
+    second := spawn sections(catalog,b,false)
+    x := first.result().get("groups")
+    y := second.result().get("groups")
+    if !x.present() || !y.present() { return Json { "error": "Could not compare local accounts. Check both connections and retry." } }
+    types := resourceTypes(catalog,plugin).dropKey("__account__")
+    return compareInventories(left.set("resources",x),right.set("resources",y),name,types,request.flag("identity"),now())
+}
+
+[host]
+export func compareAccounts(request: Json) Json {
+    return localDiff(directory(request.text("path"),accountPlugins(request.text("path"))),request)
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { dict, sorted, compareText } from "std/collections"
+    import { contains } from "std/str"
+    import { tempFolder } from "std/fs"
+    import { HostServices, Plugin, PluginClient, ClientReply } from "@infrawrench/ship-plugin-base/types"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import { testVaultReset } from "@infrawrench/ship-storage/vault"
+    import { assert, assertEq, assertContains, assertJsonEq } from "std/testing"
+
+    func fixtureResourceTypes() Json[] {
+        var rtypes: Json[] = []
+        for id in ["server", "queue", "foreign"] {
+            rtypes.push(Json {
+                id,
+                displayName: id,
+                outputs: [],
+                fields: [
+                    Json { kind: "text", key: "size" },
+                    Json { kind: "text", key: "id" },
+                    Json { kind: "password", key: "password" },
+                    Json { kind: "secret", key: "secret" }
+                ]
+            })
+        }
+        return rtypes
+    }
+
+    [test]
+    func local_comparison_omits_failed_and_foreign_types_and_never_returns_passwords() {
+        testVaultReset()
+        folder := tempFolder("ship-inv-diff-")
+        path := folder.path() + "/vault.db"
+
+        acctA := manageAccount(path, "create", Json {
+            pluginId: "fixture",
+            displayName: "Prod",
+            credentials: Json { key: "private-token" }
+        }.encode())
+        acctB := manageAccount(path, "create", Json {
+            pluginId: "fixture",
+            displayName: "Stage",
+            credentials: Json { key: "private-token" }
+        }.encode())
+        acctOther := manageAccount(path, "create", Json {
+            pluginId: "another",
+            displayName: "Elsewhere",
+            credentials: Json { key: "private-token" }
+        }.encode())
+        assert(acctA != "")
+        assert(acctB != "")
+        assert(acctOther != "")
+
+        var calls: string[] = []
+        fixturePlugin := Plugin {
+            manifest: Json { id: "fixture", displayName: "Fixture" },
+            resourceTypes: fixtureResourceTypes(),
+            createClient: (_creds: Json, _services: HostServices) => {
+                return PluginClient {
+                    listResources: (typeId: string, accountId: string) => {
+                        calls.push(typeId)
+                        baseline := accountId == acctA
+                        if typeId == "queue" && !baseline {
+                            return ClientReply.Err("private provider detail", 500)
+                        }
+                        name := baseline ? "prod" : "stage"
+                        ownerPrefix := typeId == "foreign" && !baseline ? acctA : accountId
+                        row := Json {
+                            id: ownerPrefix + ":" + typeId + ":one",
+                            pluginId: "fixture",
+                            resourceTypeId: typeId,
+                            displayName: "gateway-" + name,
+                            accountId,
+                            fields: Json {
+                                id: name,
+                                undeclared: "private-" + name,
+                                size: baseline ? 1 : 2,
+                                secret: "private-" + name,
+                                password: "private-" + name
+                            },
+                            outputs: Json { address: "private-address-" + name },
+                            resolvedOutputs: Json { address: "private-address-" + name }
+                        }
+                        return ClientReply.Ok(jsonValue([row]))
+                    },
+                    getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                    renderDetail: (r: Json) => ClientReply.Ok(Json { title: r.text("displayName") })
+                }
+            }
+        }
+        anotherPlugin := Plugin {
+            manifest: Json { id: "another", displayName: "Fixture" },
+            resourceTypes: fixtureResourceTypes(),
+            createClient: (_creds: Json, _services: HostServices) => {
+                return PluginClient {
+                    listResources: (typeId: string, _accountId: string) => {
+                        calls.push(typeId)
+                        return ClientReply.Ok(jsonValue([]))
+                    },
+                    getResource: (_t: string, _r: string, _a: string) => ClientReply.Ok(Json {}),
+                    renderDetail: (r: Json) => ClientReply.Ok(Json { title: r.text("displayName") })
+                }
+            }
+        }
+        plugins := dict<Plugin>()
+        plugins.put("fixture", fixturePlugin)
+        plugins.put("another", anotherPlugin)
+        catalog := directory(path, plugins)
+
+        sameErr := localDiff(catalog, Json { a: acctA, b: acctA, identity: false })
+        assertContains(sameErr.text("error"), "different")
+        otherErr := localDiff(catalog, Json { a: acctA, b: acctOther, identity: false })
+        assertContains(otherErr.text("error"), "same provider")
+        assertEq(calls.length, 0)
+
+        diffRes := localDiff(catalog, Json { a: acctA, b: acctB, identity: false })
+        assertEq(diffRes.text("error"), "")
+        assertEq(calls.length, 6)
+
+        totals := diffRes.get("totals")
+        assertEq(totals.num("onlyInA"), 0)
+        assertEq(totals.num("onlyInB"), 0)
+        assertEq(totals.num("identical"), 0)
+        assertEq(totals.num("changed"), 1)
+        assertEq(totals.num("suppressedFieldChanges"), 1)
+
+        var unavailIds: string[] = []
+        for item in diffRes.rows("unavailableTypes") {
+            unavailIds.push(item.text("resourceTypeId"))
+        }
+        assertEq(sorted(unavailIds, (x: string, y: string) => compareText(x, y)), ["foreign", "queue"])
+
+        entryChanges := diffRes.rows("entries")[0].rows("changes")
+        assertEq(entryChanges.length, 1)
+        assertJsonEq(entryChanges[0], Json { field: "size", a: 1, b: 2 })
+
+        full := localDiff(catalog, Json { a: acctA, b: acctB, identity: true })
+        assertEq(full.text("error"), "")
+        assert(!contains(full.encode(), "private"))
+        var fullFields: string[] = []
+        for ch in full.rows("entries")[0].rows("changes") {
+            fullFields.push(ch.text("field"))
+        }
+        assertEq(sorted(fullFields, (x: string, y: string) => compareText(x, y)), ["id", "size"])
+
+        folder.close()
+        testVaultReset()
+    }
+}

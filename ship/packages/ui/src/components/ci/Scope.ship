@@ -1,0 +1,121 @@
+import { jsonField, jsonFieldKind, jsonArrayItems, jsonStrings, jsonQuote, jsonSet } from "std/json"
+import { trim, splitOrEmpty } from "std/str"
+import { floor, parseNumber } from "std/math"
+import { pluginLogoSvg } from "@infrawrench/ship-plugins"
+import { hasChoice, toggleChoice, setText } from "../services/form"
+import { labelStyle, inputStyle } from "../settings/styles"
+
+export func Tile(plugin: string, small: bool, keyIcon: bool) {
+    svg := pluginLogoSvg(plugin)
+    return (
+        <div class={"flex shrink-0 items-center justify-center rounded-md border border-border bg-surface text-on-surface-faint " + (small ? "size-6" : "size-8")}>
+            {svg != "" ? <icon svg={svg} class={small ? "size-4" : "size-5"} /> : (
+                <icon name={keyIcon ? "key" : "cloud"} class={small ? "size-[13px]" : "size-4"} />
+            )}
+        </div>
+    )
+}
+
+export func Chip(label: string, tone: string) {
+    color := tone == "on" ? "border-success/30 bg-success/10 text-success" : tone == "warning" ? "border-warning/30 bg-warning/10 text-warning" : "border-border bg-surface text-on-surface-muted"
+    return <span class={"rounded-full truncate border px-2 py-0.5 text-[11px] leading-4 " + color}>{label}</span>
+}
+
+export func changeList(source: string, key: string, item: string) string {
+    return jsonSet(source,key,toggleChoice(jsonArrayItems(jsonField(source,key)),item))
+}
+
+export func chosen(source: string, key: string, item: string) bool {
+    return hasChoice(jsonArrayItems(jsonField(source,key)),item)
+}
+
+export func invalidBranch(value: string) bool {
+    if value == "" { return false }
+    for segment in splitOrEmpty(value,",") { if trim(segment) != "" { return false } }
+    return true
+}
+
+func repoOptions(all: string, selected: string) string[] {
+    var items = jsonStrings(all)
+    for name in jsonStrings(selected) {
+        if !hasChoice(jsonArrayItems(all),name) { items.push(name) }
+    }
+    return items
+}
+
+func option(active: bool) string {
+    return "flex items-center rounded-md px-2.5 py-1 text-xs " + (active ? "bg-surface-overlay text-on-surface shadow-sm" : "text-on-surface-muted hover:text-on-surface")
+}
+
+export func Scope(prefix: string, data: string, repositories: string, repos: string, pattern: string,
+    disabled: bool, change: (data: string) => void) {
+    restricted := jsonFieldKind(data,repos) == "array"
+    branch := jsonField(data,pattern)
+    known := repoOptions(repositories,jsonField(data,repos))
+    issue := invalidBranch(branch)
+    return (
+        <div class="flex flex-col gap-4 shrink-0">
+            <div class="flex flex-col items-start">
+                <span class={labelStyle()}>Repositories</span>
+                <div role="radiogroup" ariaLabel="Repositories" class="flex rounded-lg border border-border-strong p-0.5">
+                    <button role="radio" ariaChecked={!restricted} disabled={disabled} class={option(!restricted)}
+                        onClick={() => { if restricted && !disabled { change(jsonSet(data,repos,"null")) } }}>Every repository</button>
+                    <button role="radio" ariaChecked={restricted} disabled={disabled} class={option(restricted)}
+                        onClick={() => { if !restricted && !disabled { change(jsonSet(data,repos,"[]")) } }}>Chosen repositories</button>
+                </div>
+                {restricted ? (
+                    <div class="mt-2 grid w-full max-h-40 grid-cols-2 gap-x-4 gap-y-1.5 overflow-y-auto rounded-lg border border-border p-2.5">
+                        {known.map((repo) => (
+                            <label class="flex items-center min-w-0 gap-2 font-mono text-xs text-on-surface">
+                                <input type="checkbox" id={prefix + "-repo-" + repo} ariaLabel={repo} checked={chosen(data,repos,repo)} disabled={disabled}
+                                    onChange={(v: bool) => { if !disabled && v != chosen(data,repos,repo) { change(changeList(data,repos,repo)) } }} />
+                                <span class="truncate min-w-0">{repo}</span>
+                            </label>
+                        ))}
+                        {known.length == 0 ? <span class="text-xs text-on-surface-muted">No repositories run CI yet.</span> : null}
+                    </div>
+                ) : null}
+            </div>
+            <div class="flex flex-col">
+                <label class={labelStyle()} htmlFor={prefix + "-branches"}>Branches</label>
+                <input id={prefix + "-branches"} value={branch} ariaLabel="Branches" ariaInvalid={issue} class={inputStyle() + " font-mono"}
+                    placeholder="main, release/*" autoComplete="off" disabled={disabled}
+                    onInput={(v: string) => { if !disabled { change(jsonSet(data,pattern,trim(v) == "" ? "null" : jsonQuote(v))) } }} />
+                <p class={issue ? "mt-1 text-[11px] text-danger" : "mt-1 text-[11px] text-on-surface-faint"}>
+                    {issue ? "No branch: name at least one, or clear the field for every branch" : "Patterns separated by commas. Leave empty for every branch."}
+                </p>
+            </div>
+        </div>
+    )
+}
+
+func limitChange(data: string, key: string, v: string) string {
+    n := parseNumber(v)
+    if n >= 1 && n <= 1440 && n == floor(n) { return jsonSet(data,key,"" + n) }
+    return setText(data,key,v)
+}
+
+export func limitIssue(data: string) string {
+    jobs := parseNumber(jsonField(data,"maxConcurrentJobs"))
+    minutes := parseNumber(jsonField(data,"maxJobMinutes"))
+    if jsonFieldKind(data,"maxConcurrentJobs") != "number" || jobs < 1 || jobs > 50 || floor(jobs) != jobs { return "Jobs at once must be between 1 and 50." }
+    if jsonFieldKind(data,"maxJobMinutes") != "number" || minutes < 1 || minutes > 1440 || floor(minutes) != minutes { return "Minutes per job must be between 1 and 1440." }
+    return ""
+}
+
+export func Limits(prefix: string, data: string, disabled: bool, change: (data: string) => void) {
+    return (
+        <div class="flex gap-3 shrink-0">
+            <div class="flex flex-1 min-w-0 flex-col">
+                <label class={labelStyle()} htmlFor={prefix + "-jobs"}>Jobs at once</label>
+                <input id={prefix + "-jobs"} type="number" ariaLabel="Jobs at once" min="1" max="50" class={inputStyle()} disabled={disabled}
+                    value={jsonField(data,"maxConcurrentJobs")} onInput={(v: string) => { if !disabled { change(limitChange(data,"maxConcurrentJobs",v)) } }} />
+            </div>
+            <div class="flex flex-1 min-w-0 flex-col">
+                <label class={labelStyle()} htmlFor={prefix + "-minutes"}>Minutes per job</label>
+                <input id={prefix + "-minutes"} type="number" ariaLabel="Minutes per job" min="1" max="1440" class={inputStyle()} disabled={disabled}
+                    value={jsonField(data,"maxJobMinutes")} onInput={(v: string) => { if !disabled { change(limitChange(data,"maxJobMinutes",v)) } }} />
+            </div>
+        </div>
+    )
+}

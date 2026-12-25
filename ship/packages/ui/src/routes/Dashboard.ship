@@ -1,0 +1,259 @@
+import { matchPath, pushPath, routeParam } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { jsonField } from "std/json"
+import { trim } from "std/str"
+import { uuid } from "std/crypto"
+import { isDefaultDashboard } from "@infrawrench/ship-ui-core/cards"
+import {
+    changeDashboardPin,
+    changeMyDashboardDefault,
+    deleteDashboardWidgetSmart,
+    exportOrgPdf,
+    loadDashboards,
+    dashboardSlot,
+    moveDashboardCard,
+    persistDashboardOrder,
+    renameDashboardSmart,
+} from "@infrawrench/ship-ui-core/dashboards"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+import { navigateActiveTab, renameDashboardTabs } from "@infrawrench/ship-ui-core/navigation"
+import { routeTitleForPath } from "@infrawrench/ship-ui-core/routes"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { isStarred } from "@infrawrench/ship-ui-core/stars"
+import { cloudWorkflowHistory, loadWorkflowRuns } from "@infrawrench/ship-ui-core/workflows/history"
+import { loadWorkflows, runPinnedWorkflow } from "@infrawrench/ship-ui-core/workflows/repository"
+import { DashboardView } from "../components/DashboardView"
+import { canvasRoute } from "../components/costCanvases/model"
+import { duplicateWidget } from "../components/dashboard/WidgetApi"
+import { Workspace } from "../state/Workspace"
+import { openIssue } from "../state/actions"
+
+export func DashboardRoute(app: Workspace) {
+    filingScope := app.dialog.scope
+    dashboardRoute := matchPath("/dashboard/:dashboardId",app.nav.route) ? routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") : ""
+    dashboardKey := dashboardRoute == "" ? "" : app.session.orgId + "/" + dashboardRoute + ":" + app.dashboard.refresh
+    return (
+        <DashboardView
+            trackers={app.issues.trackers} onFile={(finding: Json) => {
+                if filingScope == app.dialog.scope { openIssue(app,finding) }
+            }}
+            org={app.session.orgId} token={app.session.token} scope={dashboardKey + "/" + app.dashboard.graphRefresh}
+            dashboardId={routeParam("/dashboard/:dashboardId", app.nav.route, "dashboardId")}
+            title={(app.dashboard.title != "" && dashboardRoute != "" ? app.dashboard.title : routeTitleForPath(app.nav.route, app.dashboard.rows, app.account.rows))}
+            isDefault={isDefaultDashboard(app.dashboard.rows, routeParam("/dashboard/:dashboardId", app.nav.route, "dashboardId"))}
+            hasCloudOrg={app.session.orgId != ""}
+            loading={app.dashboard.loading}
+            cards={app.dashboard.cards}
+            localResources={app.resources}
+            onShare={() => { app.dashboard.dialogId = uuid(); app.dashboard.dialog = "share" }}
+            onSchedule={() => { app.dashboard.dialogId = uuid(); app.dashboard.deliveryDetail = ""; app.dashboard.dialog = "delivery" }}
+            downloading={app.dashboard.download == dashboardKey}
+            onExport={() => {
+                if app.dashboard.download == dashboardKey || dashboardRoute == "" || app.session.orgId == "" { return }
+                oid := app.session.orgId
+                tok := app.session.token
+                title := (app.dashboard.title != "" && dashboardRoute != "" ? app.dashboard.title : routeTitleForPath(app.nav.route,app.dashboard.rows,app.account.rows))
+                path := "/dashboards/" + encodeUrlComponent(dashboardRoute)
+                ticket := dashboardKey
+                app.dashboard.download = ticket
+                spawn (() => {
+                    okPdf := exportOrgPdf(oid,tok,path,title,"dashboard")
+                    if app.dashboard.download != ticket { return }
+                    app.dashboard.download = ""
+                    if !okPdf && app.session.orgId == oid && app.session.token == tok { app.nav.toast = "Couldn't export the dashboard as a PDF" }
+                })()
+            }}
+            defaultResolution={app.dashboard.defaultId}
+            defaultSaving={app.dashboard.defaultSaving}
+            starred={isStarred(app.stars.items,"dashboard",dashboardRoute)}
+            starDisabled={!app.stars.ready || app.stars.saving}
+            onToggleStar={() => {
+                if app.stars.saving || !app.stars.ready { return }
+                app.stars.name = (app.dashboard.title != "" && dashboardRoute != "" ? app.dashboard.title : routeTitleForPath(app.nav.route,app.dashboard.rows,app.account.rows))
+                app.stars.kind = "dashboard"
+                app.stars.request = dashboardRoute
+            }}
+            onRenameDashboard={(did: string, newName: string) => {
+                oid := app.session.orgId
+                tok := app.session.token
+                nm := trim(newName) == "" ? "Dashboard" : trim(newName)
+                spawn (() => {
+                    status := renameDashboardSmart(oid,tok,did,nm)
+                    if app.session.orgId != oid || app.session.token != tok { return }
+                    if status != "ok" { app.nav.toast = "Could not rename the dashboard."; return }
+                    updated := loadDashboards(oid,tok)
+                    if app.session.orgId != oid || app.session.token != tok { return }
+                    app.dashboard.rows = updated
+                    if routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") == did { app.dashboard.title = nm }
+                    app.nav.tabs = renameDashboardTabs(app.nav.tabs,did,nm)
+                })()
+            }}
+            onDeleteDashboard={(id: string) => { if app.dashboard.deletingDashboard == "" { app.dashboard.removeDashboard = id } }}
+            onSetDefaultDashboard={(did: string, clear: bool) => {
+                if app.dashboard.defaultSaving { return }
+                app.dashboard.defaultSaving = true
+                oid := app.session.orgId
+                tok := app.session.token
+                generation := app.session.revision
+                spawn (() => {
+                    resolved := changeMyDashboardDefault(oid,tok,did,clear)
+                    if generation != app.session.revision { return }
+                    if jsonField(resolved,"dashboardId") == "" {
+                        app.nav.toast = clear ? "Couldn't clear your default dashboard" : "Couldn't set your default dashboard"
+                    } else { app.dashboard.defaultId = resolved }
+                    app.dashboard.defaultSaving = false
+                })()
+            }}
+            onOpenPalette={() => {
+                app.palette.open = true
+                app.palette.query = ""
+                app.palette.index = 0
+            }}
+            onOpenWorkflow={(id: string) => {
+                dest := "/workflows?workflow=" + encodeUrlComponent(id)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Workflows")
+            }}
+            runningPin={app.dashboard.pinOrg == app.session.orgId ? app.dashboard.runningPin : ""}
+            onRunWorkflow={(did: string, id: string) => {
+                if app.dashboard.runningPin != "" { app.nav.toast = "A dashboard workflow is still running."; return }
+                if app.workflow.running == id { app.nav.toast = "Workflow already running."; return }
+                oid := app.session.orgId
+                tok := app.session.token
+                app.dashboard.pinOrg = oid
+                app.dashboard.runningPin = id
+                spawn (() => {
+                    outcome := runPinnedWorkflow(oid,tok,did,id)
+                    app.dashboard.runningPin = ""
+                    if app.session.orgId != oid || app.session.token != tok { return }
+                    if outcome != "ok" { app.nav.toast = outcome }
+                    // The editor may already be mounted behind the dashboard.
+                    // Refresh the saved results without resetting an unsaved draft.
+                    if app.workflow.scope == "workflow:" + oid && !app.workflow.busy {
+                        if oid == "" {
+                            app.workflow.rows = loadWorkflows()
+                            if app.workflow.historyId == id { app.workflow.history = loadWorkflowRuns(id) }
+                        } else if app.workflow.historyId == id {
+                            rev := app.workflow.revision
+                            rows := cloudWorkflowHistory(oid,tok,id)
+                            values := loadSettingsRawJson(oid,tok,"/workflows/" + encodeUrlComponent(id) + "/metrics")
+                            if app.session.orgId == oid && app.workflow.revision == rev && app.workflow.historyId == id && !app.workflow.busy {
+                                app.workflow.history = rows
+                                app.workflow.cloudValues = values
+                            }
+                        }
+                    }
+                    if routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") == did { app.dashboard.refresh = app.dashboard.refresh + 1 }
+                })()
+            }}
+            onOpenResource={(aid: string, rid: string, title: string) => {
+                dest := "/resource/" + encodeUrlComponent(aid) + "/" + encodeUrlComponent(rid)
+                app.nav.route = pushPath(dest)
+                app.nav.tabs = navigateActiveTab(app.nav.tabs, app.nav.activeTab, dest, title)
+            }}
+            onAnnotate={(date: string, annotation: string) => {
+                app.widgets.annotationDate = date
+                app.widgets.annotationRecord = annotation
+                app.widgets.annotationSession = uuid()
+                app.widgets.editModalKind = "annotation"
+            }}
+            onEditCard={(c: DashboardCardItem) => {
+                app.widgets.widgetSession = uuid()
+                app.widgets.widgetConfig = c.config
+                app.widgets.editModalDashId = routeParam("/dashboard/:dashboardId", app.nav.route, "dashboardId")
+                app.widgets.editModalTitle = c.title
+                if c.kind == "budget" {
+                    app.costs.budgetRecord = c.detail
+                    app.costs.budgetSession = uuid()
+                    app.widgets.editModalKind = "budget"
+                } else if c.kind == "cost_canvas" {
+                    dest := canvasRoute(jsonField(c.config,"canvasId"))
+                    app.nav.route = pushPath(dest)
+                    app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Canvases")
+                } else if c.kind == "cost_report" {
+                    dest := "/cost-reports?report=" + encodeUrlComponent(jsonField(c.config,"reportId"))
+                    app.nav.route = pushPath(dest)
+                    app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Reports")
+                } else if c.kind == "cost_graph" || c.kind == "text" || c.kind == "kpi" || c.kind == "realized_savings" {
+                    app.widgets.editModalKind = c.kind
+                    app.widgets.editModalTargetId = c.resourceId
+                } else if c.kind == "custom_graph" {
+                    app.dashboard.graphId = c.graphId
+                    app.dashboard.dialogId = uuid()
+                    app.dashboard.dialog = "graph-editor"
+                }
+            }}
+            onDuplicateCard={(did: string, wid: string) => {
+                oid := app.session.orgId
+                tok := app.session.token
+                id := did
+                target := wid
+                spawn (() => {
+                    issue := duplicateWidget(oid,tok,target)
+                    if app.session.orgId != oid || app.session.token != tok { return }
+                    if issue != "" { app.nav.toast = issue; return }
+                    if app.session.orgId == oid && routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") == id { app.dashboard.refresh = app.dashboard.refresh + 1 }
+                })()
+            }}
+            onRemoveCard={(did: string, cardKind: string, rwId: string) => {
+                oid := app.session.orgId
+                tok := app.session.token
+                id := did
+                ck := cardKind
+                target := rwId
+                spawn (() => {
+                    status := deleteDashboardWidgetSmart(oid,tok,id,ck,target)
+                    if app.session.orgId != oid || app.session.token != tok { return }
+                    if status != "ok" { app.nav.toast = status; return }
+                    if routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") == id { app.dashboard.refresh = app.dashboard.refresh + 1 }
+                })()
+            }}
+            onAddWidgetKind={(did: string, kind: string) => {
+                app.widgets.widgetSession = uuid()
+                app.widgets.widgetConfig = ""
+                app.widgets.editModalDashId = did
+                if kind == "new_budget" || kind == "existing_budget" {
+                    app.costs.budgetRecord = ""
+                    app.costs.budgetSession = uuid()
+                    app.widgets.editModalKind = kind == "new_budget" ? "budget" : "budget-picker"
+                } else if kind == "custom_graph" {
+                    app.dashboard.dialogId = uuid()
+                    app.dashboard.dialog = "graph-picker"
+                } else {
+                    app.widgets.editModalKind = kind
+                    app.widgets.editModalTargetId = ""
+                    app.widgets.editModalTitle = ""
+                }
+            }}
+            onReorderCards={(did: string, draggedId: string, targetId: string) => {
+                if did == "" || routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") != did { return }
+                source := dashboardSlot(app.dashboard.cards,draggedId)
+                if source < 0 || draggedId == targetId { return }
+                reordered := moveDashboardCard(app.dashboard.cards,draggedId,targetId)
+                if reordered[source].id == draggedId { return }
+                app.dashboard.cards = reordered
+                oid := app.session.orgId
+                tok := app.session.token
+                id := did
+                spawn (() => {
+                    status := persistDashboardOrder(oid,tok,id,reordered)
+                    if app.session.orgId == oid && routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") == id && status != "ok" {
+                        app.nav.toast = status
+                        app.dashboard.refresh = app.dashboard.refresh + 1
+                    }
+                })()
+            }}
+            onPinResource={(did: string, rid: string) => {
+                oid := app.session.orgId
+                tok := app.session.token
+                spawn (() => {
+                    status := changeDashboardPin(oid,tok,did,"resource",rid,true)
+                    if app.session.orgId != oid || app.session.token != tok { return }
+                    if status != "ok" { app.nav.toast = status; return }
+                    if routeParam("/dashboard/:dashboardId",app.nav.route,"dashboardId") == did { app.dashboard.refresh = app.dashboard.refresh + 1 }
+                })()
+            }}
+            onStatusToast={(msg: string) => { app.nav.toast = msg }}
+        />
+    )
+}

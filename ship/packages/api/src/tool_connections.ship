@@ -1,0 +1,300 @@
+import { Dict, dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { floor } from "std/math"
+import { testPattern } from "std/regex"
+import { contains, substring, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { recordAuditEvent } from "./auth"
+import { Where, runDocker, runKv, runReading, runStatement } from "./databases"
+import { withAccount } from "./provider_call"
+import { Target, runCommand } from "./remote"
+import { keyText } from "./ssh_hosts"
+import { Caller, ToolAnswer, ToolHandler, ask, gave, wrong } from "./tool_call"
+import { capable, fine, picked, reached, refused, shown } from "./tool_help"
+
+// The assistant's tools that reach into an account: its databases, hosts,
+// storage and secrets, and the SSH keys and host keys used to get there.
+
+const SIDECAR_HINT = "If this is a managed-database provider (Neon, RDS, Cloud SQL, DO managed databases, …), retry with `pluginId` set to the SQL sidecar plugin (e.g. 'postgres', 'mysql') and `parentResourceId` set to the database resource id; see list_resource_sidecars for what the resource exposes."
+
+export func whereOf(call: Caller, input: Json) Where {
+    return Where {
+        orgId: call.who.orgId, accountId: input.text("accountId"), typeId: input.text("resourceTypeId"), resourceId: input.text("resourceId"),
+        pluginId: input.text("pluginId"), parentId: input.text("parentResourceId")
+    }
+}
+
+func noted(call: Caller, action: string, kind: string, id: string, about: Json) void {
+    recordAuditEvent(call.ctx.services, call.who.orgId, call.who, action, kind, id, about.set("source", jsonValue(call.source)))
+}
+
+func isGone(reply: ClientReply) bool {
+    return match reply {
+        Err(_, status) => status == 404,
+        _ => false,
+    }
+}
+
+// A database call's answer. The provider's own 404 for what is asked keeps its words.
+func fromDatabase(reply: ClientReply, notFound: string, show: (value: Json) => Json) ToolAnswer {
+    if replyOk(reply) { return gave(show(replyJson(reply))) }
+    problem := replyError(reply)
+    if problem == "No SQL driver available" { return wrong("No SQL driver available for this account. " + SIDECAR_HINT) }
+    if problem == "No KV driver available" || problem == "No Docker driver available" { return wrong(problem + " for this account") }
+    if isGone(reply) && (contains(problem, "no longer connected") || contains(problem, "parent resource")) { return wrong(notFound) }
+    return wrong(problem != "" ? problem : "The query failed.")
+}
+
+func query(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return fromDatabase(runReading(call.ctx.services, whereOf(call, input), input.text("sql")), "Account or sidecar resource not found", (value: Json) => value)
+}
+
+func execute(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    where := whereOf(call, input)
+    sql := input.text("sql")
+    noted(call, "sql.execute", "account", where.accountId, picked(input, ["resourceId", "resourceTypeId"]).set("sqlSnippet", jsonValue(substring(sql, 0, 200))))
+    return fromDatabase(runStatement(call.ctx.services, where, sql, input.rows("params")), "Account or sidecar resource not found", (value: Json) => {
+        return Json { affectedRows: value.kind() == "object" ? value.get("affectedRows") : value }
+    })
+}
+
+func introspect(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    where := whereOf(call, input)
+    run := (_plugin: Plugin, client: PluginClient) => {
+        if where.resourceId != "" && client.capabilities != null {
+            table := client.capabilities
+            if table.has("introspectResource") {
+                return shown(capable(client, "introspectResource", "", [jsonValue(where.resourceId), jsonValue(where.accountId)]), "The schema could not be read.", (value: Json) => gave(value))
+            }
+        }
+        reply := capable(client, "introspect", "Plugin does not support SQL introspection directly. For REST-queried databases (ClickHouse, BigQuery, Databricks, D1), retry with `resourceId` set to the database resource id. " + SIDECAR_HINT, [])
+        return shown(reply, "The schema could not be read.", (value: Json) => gave(value))
+    }
+    if input.text("pluginId") != "" { return reached(call, input, "Account or sidecar resource not found", run) }
+    return ownAccount(call, input, "Account or sidecar resource not found", run)
+}
+
+func ownAccount(call: Caller, input: Json, notFound: string, run: async (plugin: Plugin, client: PluginClient) => ToolAnswer) ToolAnswer {
+    var answer = wrong(notFound)
+    reply := withAccount(call.ctx.services, call.who.orgId, input.text("accountId"), (plugin: Plugin, client: PluginClient) => {
+        answer = run(plugin, client)
+        return ClientReply.Void
+    })
+    return replyOk(reply) || isGone(reply) ? answer : wrong(replyError(reply))
+}
+
+func kvCommand(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    noted(call, "kv.command", "account", input.text("accountId"), picked(input, ["command"]))
+    var args = [input.get("command")]
+    for arg in input.rows("args") { args.push(arg) }
+    reply := runKv(call.ctx.services, call.who.orgId, input.text("accountId"), input.text("pluginId"), input.text("parentResourceId"), args)
+    return fromDatabase(reply, "Account or peer resource not found", (value: Json) => Json { result: value })
+}
+
+func dockerCommand(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    noted(call, "docker.command", "account", input.text("accountId"), picked(input, ["op"]))
+    params := input.get("params").kind() == "object" ? input.get("params") : Json {}
+    return fromDatabase(runDocker(call.ctx.services, call.who.orgId, input.text("accountId"), input.text("op"), params), "Account not found", (value: Json) => Json { result: value })
+}
+
+// ---- Hosts ----
+
+func sshExec(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return ownAccount(call, input, "Account not found", (_plugin: Plugin, client: PluginClient) => {
+        var host = input.text("sshHost")
+        var port = 22
+        var user = input.text("sshUsername") != "" ? input.text("sshUsername") : "root"
+        var privateKey = ""
+        if client.getSshConfig != null {
+            own := client.getSshConfig()
+            if !replyOk(own) { return wrong(replyError(own) != "" ? replyError(own) : "Failed to resolve SSH config") }
+            config := replyJson(own)
+            host = config.text("host")
+            port = config.num("port") > 0 ? config.num("port") : 22
+            user = config.text("username")
+            privateKey = config.text("privateKey")
+        } else {
+            if host == "" || input.text("sshKeyId") == "" { return wrong("Plugin does not support SSH and no SSH key/host provided") }
+            key := keyText(call.ctx.services, call.who.orgId, input.text("sshKeyId"))
+            if key.problem != "" { return wrong(key.problem) }
+            privateKey = key.text
+        }
+        command := input.text("command")
+        ran := runCommand(call.ctx.services, call.who.orgId, Target { host, port, user, privateKey }, command, "")
+        about := Json { sshHost: host, commandSnippet: substring(command, 0, 200) }
+        if ran.problem == "" && ran.code == 0 {
+            noted(call, "ssh.exec", "account", input.text("accountId"), about.set("exitCode", jsonValue(0)))
+            return gave(Json { stdout: ran.stdout, code: 0 })
+        }
+        var why = ran.problem != "" ? ran.problem : "Command exited with code " + ran.code + (ran.stderr != "" ? ": " + ran.stderr : "")
+        if ran.trust.present() {
+            stored := ran.trust.text("storedFingerprint")
+            why = why + " Have the user verify this fingerprint out-of-band, then call trust_ssh_host { host: \"" + ran.trust.text("host") + "\", port: " + ran.trust.num("port") + ", fingerprint: \"" + ran.trust.text("presentedFingerprint") + "\"" + (stored != "" ? ", previousFingerprint: \"" + stored + "\"" : "") + " } and retry."
+        }
+        noted(call, "ssh.exec", "account", input.text("accountId"), about.set("error", jsonValue(why)))
+        return wrong(why)
+    })
+}
+
+// ---- Storage ----
+
+func listObjects(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return ownAccount(call, input, "Account not found", (_plugin: Plugin, client: PluginClient) => {
+        if client.listStorageObjects == null { return wrong("Plugin does not support storage listing") }
+        list := client.listStorageObjects
+        return shown(list(input.text("bucket"), input.get("prefix")), "The bucket could not be listed.", (value: Json) => gave(value))
+    })
+}
+
+func changeObject(call: Caller, input: Json, capability: string, missing: string, action: string) ToolAnswer {
+    return ownAccount(call, input, "Account not found", (_plugin: Plugin, client: PluginClient) => {
+        return shown(capable(client, capability, missing, [input.get("bucket"), input.get("key")]), "The storage change failed.", (_value: Json) => {
+            noted(call, action, "account", input.text("accountId"), picked(input, ["bucket", "key"]))
+            return gave(Json { "ok": true })
+        })
+    })
+}
+
+func makeFolder(call: Caller, _tool: Json, input: Json) ToolAnswer { return changeObject(call, input, "makeStorageFolder", "Plugin does not support folder creation", "storage.mkdir") }
+
+func deleteObject(call: Caller, _tool: Json, input: Json) ToolAnswer { return changeObject(call, input, "deleteStorageObject", "Plugin does not support object deletion", "storage.delete") }
+
+// ---- Secrets ----
+
+// Runs a provider's own function on one resource. `extra` follows the type, resource and account.
+func onSecret(call: Caller, input: Json, capability: string, missing: string, extra: string[], done: (value: Json) => ToolAnswer) ToolAnswer {
+    return reached(call, input, "Account or peer resource not found", (_plugin: Plugin, client: PluginClient) => {
+        var args = [input.get("resourceTypeId"), input.get("resourceId"), input.get("accountId")]
+        for name in extra { args.push(input.get(name)) }
+        return shown(capable(client, capability, missing, args), "The provider refused the request.", done)
+    })
+}
+
+func notedSecret(call: Caller, input: Json, action: string, more: Json) void {
+    noted(call, action, "resource", input.text("resourceId"), picked(input, ["pluginId", "resourceTypeId"]).merge(more))
+}
+
+func listVersions(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    var none: string[] = []
+    return onSecret(call, input, "listSecretVersions", "Plugin does not support secret versions", none, (value: Json) => gave(value))
+}
+
+func readVersion(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return onSecret(call, input, "accessSecretVersion", "Plugin does not support secret reveal", ["versionId"], (value: Json) => {
+        notedSecret(call, input, "secret.access", picked(input, ["versionId"]))
+        return gave(Json { value: value.kind() == "object" ? value.get("value") : value })
+    })
+}
+
+func addVersion(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return onSecret(call, input, "addSecretVersion", "Plugin does not support adding versions", ["value"], (value: Json) => {
+        notedSecret(call, input, "secret.add_version", Json { versionId: value.get("id") })
+        return gave(value)
+    })
+}
+
+func modifyVersion(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return onSecret(call, input, "modifySecretVersion", "Plugin does not support modifying versions", ["versionId", "action"], (value: Json) => {
+        notedSecret(call, input, "secret." + input.text("action"), picked(input, ["versionId"]))
+        return gave(value)
+    })
+}
+
+func exportCredential(call: Caller, _tool: Json, input: Json) ToolAnswer {
+    return onSecret(call, input, "exportCredential", "Plugin does not support credential export", ["formatId"], (value: Json) => {
+        notedSecret(call, input, "credential.export", picked(input, ["formatId"]))
+        return gave(value)
+    })
+}
+
+// ---- SSH keys and trusted hosts ----
+
+func listKeys(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/ssh-keys", Json {})
+    if !fine(sent) { return refused(sent) }
+    var out: Json[] = []
+    for key in sent.body.list() {
+        out.push(picked(key, ["id", "name", "keyType", "isImported", "fingerprint", "publicKey"]).merge(Json { ownerUserId: key.get("userId"), ownerEmail: key.get("ownerEmail"), createdAt: key.get("createdAt") }))
+    }
+    return gave(jsonValue(out))
+}
+
+func createKey(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "POST", "/ssh-keys", picked(input, ["name"]))
+    if !fine(sent) { return refused(sent) }
+    // The private half stays on the server.
+    return gave(picked(sent.body, ["id", "name", "keyType", "fingerprint", "publicKey"]).set("note", jsonValue("Private key stored encrypted server-side; use this key id with ssh_exec or SSH tunnels. To download a private key, generate a key in Settings → SSH keys instead.")))
+}
+
+func importKey(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "POST", "/ssh-keys/import", picked(input, ["name", "publicKey"]))
+    return fine(sent) ? gave(picked(sent.body, ["id", "name", "keyType", "fingerprint", "publicKey"]).set("isImported", jsonValue(true))) : refused(sent)
+}
+
+func deleteKey(call: Caller, tool: Json, input: Json) ToolAnswer {
+    sent := ask(call, tool, "DELETE", "/ssh-keys/" + encodeUrlComponent(input.text("sshKeyId")), Json {})
+    if sent.status == 404 { return wrong("SSH key not found: wrong id, or it belongs to another member and you lack team:role:write") }
+    return fine(sent) ? gave(Json { deleted: input.get("sshKeyId") }) : refused(sent)
+}
+
+func listHosts(call: Caller, tool: Json, _input: Json) ToolAnswer {
+    sent := ask(call, tool, "GET", "/ssh-host-keys", Json {})
+    return fine(sent) ? gave(sent.body.get("pins")) : refused(sent)
+}
+
+func portOf(input: Json) number { return input.get("port").present() ? input.num("port") : 22 }
+
+func trustHost(call: Caller, tool: Json, input: Json) ToolAnswer {
+    host := trim(input.text("host"))
+    port := portOf(input)
+    fingerprint := trim(input.text("fingerprint"))
+    if host == "" { return wrong("host is required") }
+    if floor(port) != port || port < 1 || port > 65535 { return wrong("port must be an integer between 1 and 65535") }
+    if !testPattern("^SHA256:[A-Za-z0-9+/]+$", "", fingerprint) { return wrong("fingerprint must be 'SHA256:<base64>' (no padding)") }
+    var body = Json { host, port, fingerprint }
+    if input.text("previousFingerprint") != "" { body = body.set("previousFingerprint", input.get("previousFingerprint")) }
+    sent := ask(call, tool, "POST", "/ssh-host-keys/trust", body)
+    if sent.status == 409 { return wrong("Host key conflict for " + host + ":" + port + ": stored=" + sent.body.text("storedFingerprint") + ", presented=" + sent.body.text("presentedFingerprint") + ". Re-verify with the user before retrying.") }
+    return fine(sent) ? gave(Json { trusted: true, host, port, fingerprint, note: "Retry the original SSH/SFTP/tunnel action now." }) : refused(sent)
+}
+
+func distrustHost(call: Caller, tool: Json, input: Json) ToolAnswer {
+    host := trim(input.text("host"))
+    port := portOf(input)
+    if host == "" { return wrong("host is required") }
+    held := ask(call, tool, "GET", "/ssh-host-keys", Json {})
+    if !fine(held) { return refused(held) }
+    for pin in held.body.rows("pins") {
+        if pin.text("host") != host || pin.num("port") != port { continue }
+        sent := ask(call, tool, "DELETE", "/ssh-host-keys/" + encodeUrlComponent(pin.text("id")), Json {})
+        if sent.status != 404 { return fine(sent) ? gave(Json { removed: true, host, port, fingerprint: pin.get("fingerprint") }) : refused(sent) }
+    }
+    return wrong("No pinned host key for " + host + ":" + port + " (see list_trusted_ssh_hosts)")
+}
+
+export func connectionTools() Dict<ToolHandler> {
+    all := dict<ToolHandler>()
+    all.put("sql_query", query)
+    all.put("sql_execute", execute)
+    all.put("introspect_sql_schema", introspect)
+    all.put("kv_command", kvCommand)
+    all.put("docker_command", dockerCommand)
+    all.put("ssh_exec", sshExec)
+    all.put("list_storage_objects", listObjects)
+    all.put("make_storage_folder", makeFolder)
+    all.put("delete_storage_object", deleteObject)
+    all.put("list_secret_versions", listVersions)
+    all.put("access_secret_version", readVersion)
+    all.put("add_secret_version", addVersion)
+    all.put("modify_secret_version", modifyVersion)
+    all.put("export_credential", exportCredential)
+    all.put("list_ssh_keys", listKeys)
+    all.put("create_ssh_key", createKey)
+    all.put("import_ssh_key", importKey)
+    all.put("delete_ssh_key", deleteKey)
+    all.put("list_trusted_ssh_hosts", listHosts)
+    all.put("trust_ssh_host", trustHost)
+    all.put("remove_ssh_host_trust", distrustHost)
+    return all
+}

@@ -1,0 +1,125 @@
+import { jsonField, jsonSubArray, jsonQuote } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { trim } from "std/str"
+import { loadSettingsRawJson, settingsApiDelete, settingsApiPost } from "@infrawrench/ship-ui-core/settings-api"
+
+func findSnippet(rows: string[], id: string) string {
+    for item in rows { if jsonField(item,"id") == id { return item } }
+    return ""
+}
+
+func updateSnippets(org: string, token: string, remove: string, name: string, command: string) string {
+    if org == "" || token == "" { return "Sign in to manage snippets." }
+    if remove != "" {
+        response := settingsApiDelete(org,token,"/ssh-fanout/snippets/" + encodeUrlComponent(remove))
+        if jsonField(response,"error") != "" { return jsonField(response,"error") }
+        if jsonField(response,"ok") != "true" { return "Could not delete snippet." }
+    } else {
+        body := "{\"name\":" + jsonQuote(trim(name)) + ",\"command\":" + jsonQuote(trim(command)) + "}"
+        response := settingsApiPost(org,token,"/ssh-fanout/snippets",body)
+        if jsonField(response,"error") != "" { return jsonField(response,"error") }
+        if jsonField(response,"id") == "" { return "Could not save snippet." }
+    }
+    return ""
+}
+
+export func CommandBar(org: string, token: string, scope: string, command: string, busy: bool, insert: (v: string) => void) {
+    var source = ""
+    var snippets = ""
+    var saving = false
+    var name = ""
+    var remove = ""
+    var issue = ""
+    var submitting = false
+    var generation = 0
+    if source != scope {
+        source = scope
+        snippets = ""
+        saving = false
+        name = ""
+        remove = ""
+        submitting = false
+        issue = ""
+        generation = generation + 1
+        if org != "" {
+            current := generation
+            oid := org
+            tok := token
+            spawn (() => {
+                data := loadSettingsRawJson(oid,tok,"/ssh-fanout/snippets")
+                if current == generation { snippets = data }
+            })()
+        }
+    }
+    rows := jsonSubArray(snippets,"snippets")
+    locked := busy || submitting
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <div class="flex items-center gap-2">
+                <span class="text-xs text-on-surface-muted">Command</span>
+                {rows.length > 0 ? (
+                    <select id="fanout-insert" value="" ariaLabel="Insert saved snippet" disabled={locked} class="rounded bg-surface border border-border px-2 py-1 text-sm text-on-surface"
+                        onChange={(v: string) => {
+                            item := findSnippet(rows,v)
+                            if item != "" { insert(jsonField(item,"command")) }
+                        }}>
+                        <option value="">Insert snippet…</option>
+                        {rows.map((snippet) => (<option value={jsonField(snippet,"id")}>{jsonField(snippet,"name")}</option>))}
+                    </select>
+                ) : null}
+                {org != "" && !saving ? (
+                    <button class="px-3 py-1.5 rounded border border-border text-sm text-on-surface-secondary hover:bg-surface-overlay disabled:opacity-50" disabled={locked || trim(command) == ""}
+                        onClick={() => { saving = true; remove = ""; issue = "" }}>Save as snippet</button>
+                ) : null}
+                {rows.length > 0 ? (
+                    <select id="fanout-delete" value="" ariaLabel="Delete saved snippet" disabled={locked} class="rounded bg-surface border border-border px-2 py-1 text-sm text-on-surface"
+                        onChange={(v: string) => { remove = v; saving = false; issue = "" }}>
+                        <option value="">Delete snippet…</option>
+                        {rows.map((snippet) => (<option value={jsonField(snippet,"id")}>{jsonField(snippet,"name")}</option>))}
+                    </select>
+                ) : null}
+            </div>
+            {saving || remove != "" ? (
+                <div class="flex items-center gap-2">
+                    {saving ? (
+                        <input id="fanout-snippet-name" ariaLabel="Snippet name" value={name} disabled={locked} placeholder="Snippet name" maxLength={100}
+                            class="w-56 bg-surface border border-border rounded px-2 py-1 text-sm text-on-surface focus:border-accent" onInput={(v: string) => { name = v }} />
+                    ) : (
+                        <span class="text-sm text-on-surface">{"Delete snippet \"" + jsonField(findSnippet(rows,remove),"name") + "\"?"}</span>
+                    )}
+                    <button class={saving ? "px-3 py-1.5 rounded bg-accent text-on-accent text-sm font-medium disabled:opacity-50" : "px-3 py-1.5 rounded bg-danger text-white text-sm font-medium disabled:opacity-50"}
+                        disabled={locked || (saving && (trim(name) == "" || trim(command) == ""))}
+                        onClick={() => {
+                            if submitting || busy { return }
+                            submitting = true
+                            issue = ""
+                            generation = generation + 1
+                            current := generation
+                            oid := org
+                            tok := token
+                            id := remove
+                            title := name
+                            body := command
+                            spawn (() => {
+                                problem := updateSnippets(oid,tok,id,title,body)
+                                if generation != current { return }
+                                if problem == "" {
+                                    data := loadSettingsRawJson(oid,tok,"/ssh-fanout/snippets")
+                                    if generation != current { return }
+                                    snippets = data
+                                    name = ""
+                                    saving = false
+                                    remove = ""
+                                }
+                                issue = problem
+                                submitting = false
+                            })()
+                        }}>{saving ? "Save" : "Delete"}</button>
+                    <button class="px-3 py-1.5 rounded border border-border text-sm text-on-surface-secondary hover:bg-surface-overlay" disabled={locked}
+                        onClick={() => { saving = false; remove = ""; issue = "" }}>Cancel</button>
+                </div>
+            ) : null}
+            {issue != "" ? (<span class="text-sm text-danger">{issue}</span>) : null}
+        </div>
+    )
+}

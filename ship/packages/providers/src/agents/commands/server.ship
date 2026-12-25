@@ -1,0 +1,221 @@
+import { quote, quotedContent, executable, toolLabel, toolPackage, setupLock, systemPackages, mise, npmPrefix, installCli } from "./shared"
+import { policyCommands } from "./policy"
+import { installService } from "./service"
+
+func githubCli() string {
+    return `
+install_github_cli() {
+  if command -v gh >/dev/null 2>&1; then return 0; fi
+  gh_arch=""
+  case "$(uname -m)" in
+    x86_64|amd64) gh_arch="amd64" ;;
+    aarch64|arm64) gh_arch="arm64" ;;
+    *) echo "warning: no GitHub CLI build for $(uname -m); skipping" >&2; return 0 ;;
+  esac
+  # Resolve the version from the /releases/latest redirect — the GitHub API
+  # would work too, but it rate-limits unauthenticated callers.
+  gh_latest_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/cli/cli/releases/latest 2>/dev/null || true)"
+  case "$gh_latest_url" in
+    */tag/v*) gh_version="\${gh_latest_url##*/tag/v}" ;;
+    *) echo "warning: could not resolve the latest GitHub CLI release; skipping" >&2; return 0 ;;
+  esac
+  log_step "Installing GitHub CLI $gh_version."
+  gh_tmp="$(mktemp -d)"
+  if curl -fsSL --retry 3 --retry-delay 2 "https://github.com/cli/cli/releases/download/v\${gh_version}/gh_\${gh_version}_linux_\${gh_arch}.tar.gz" -o "$gh_tmp/gh.tar.gz" && tar -xzf "$gh_tmp/gh.tar.gz" -C "$gh_tmp"; then
+    gh_bin="$(find "$gh_tmp" -type f -name gh -perm -100 2>/dev/null | head -n 1)"
+    if [ -n "$gh_bin" ]; then
+      mkdir -p "$HOME/.local/bin"
+      cp "$gh_bin" "$HOME/.local/bin/gh" && chmod +x "$HOME/.local/bin/gh"
+    else
+      echo "warning: GitHub CLI archive had no gh binary; skipping" >&2
+    fi
+  else
+    echo "warning: GitHub CLI download failed; skipping" >&2
+  fi
+  rm -rf "$gh_tmp"
+}
+install_github_cli
+`
+}
+
+func openShim() string {
+    return `
+install_xdg_open_noop() {
+  if command -v xdg-open >/dev/null 2>&1; then
+    return 0
+  fi
+  log_step "Disabling server-side open-in-browser."
+  mkdir -p "$HOME/.local/bin"
+  cat > "$HOME/.local/bin/xdg-open" <<'INFRAWRENCH_XDG_OPEN'
+#!/bin/sh
+# Installed by Infrawrench for T3 Code agent VMs.
+#
+# T3 Code's "open in browser" runs on the machine hosting the server. This is
+# a headless VM, so there is nothing to open — without this shim the launcher
+# fails with a command-not-found error the user cannot act on. Exit 0 so it
+# reads as "handled", and log for anyone debugging a link that went nowhere.
+[ -n "\${1:-}" ] && logger -t infrawrench-xdg-open "suppressed open request: $1" 2>/dev/null
+exit 0
+INFRAWRENCH_XDG_OPEN
+  chmod +x "$HOME/.local/bin/xdg-open"
+}
+install_xdg_open_noop
+`
+}
+
+export func installServer(tool: string, projectsDir: string, policy: Json) string { return installT3(tool, projectsDir, policy, false) }
+
+export func installCloudServer(tool: string, projectsDir: string, policy: Json) string { return installT3(tool, projectsDir, policy, true) }
+
+func installT3(tool: string, projectsDir: string, policy: Json, sandbox: bool) string {
+    toolCommand := executable(tool)
+    companionTool := tool == "claude-code" ? "codex" : "claude-code"
+    companionCommand := executable(companionTool)
+    companionPackage := toolPackage(companionTool)
+    script := `
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin:$PATH"
+export MISE_YES=1
+
+PROJECTS_DIR="$HOME/${quotedContent(projectsDir)}"
+MARKER_DIR="$HOME/.infrawrench-agent"
+MARKER="$MARKER_DIR/setup-t3-${quotedContent(toolCommand)}-pair"
+
+log_step() {
+  printf '%s%s\\n' 'INFRAWRENCH_AGENT_STEP:' "$1" >&2
+}
+
+mkdir -p "$MARKER_DIR" "$PROJECTS_DIR"
+${setupLock()}
+if command -v t3 >/dev/null 2>&1 && command -v ${quote(toolCommand)} >/dev/null 2>&1 && command -v ${quote(companionCommand)} >/dev/null 2>&1 && [ -f "$MARKER" ]; then
+  log_step "Bootstrap already complete."
+  exit 0
+fi
+
+# System packages install in the BACKGROUND: mise, Node (a prebuilt tarball)
+# and the npm CLIs only need curl/tar/gzip, which every cloud image ships.
+# Anything wanting git or a compiler waits for the join below.
+${systemPackages()}
+${mise()}
+
+install_runtime node '24'
+
+eval "$(mise activate bash)" || true
+hash -r
+
+# T3 Code's server package pins engines.node; a version manager quietly
+# resolving to an older line fails much later with a confusing error, so
+# check it here where the message can name the requirement.
+require_t3_node_version() {
+  node_version="$(node -p 'process.versions.node' 2>/dev/null || true)"
+  if [ -z "$node_version" ]; then
+    echo "Node did not install into PATH; T3 Code requires ^22.16 || ^23.11 || >=24.10" >&2
+    exit 1
+  fi
+  node_major="$(printf '%s' "$node_version" | cut -d. -f1)"
+  node_minor="$(printf '%s' "$node_version" | cut -d. -f2)"
+  node_ok=0
+  if [ "$node_major" -gt 24 ]; then node_ok=1; fi
+  if [ "$node_major" -eq 24 ] && [ "$node_minor" -ge 10 ]; then node_ok=1; fi
+  if [ "$node_major" -eq 23 ] && [ "$node_minor" -ge 11 ]; then node_ok=1; fi
+  if [ "$node_major" -eq 22 ] && [ "$node_minor" -ge 16 ]; then node_ok=1; fi
+  if [ "$node_ok" != "1" ]; then
+    echo "Node $node_version does not satisfy the T3 Code requirement ^22.16 || ^23.11 || >=24.10" >&2
+    exit 1
+  fi
+  log_step "Using Node $node_version."
+}
+require_t3_node_version
+
+${npmPrefix()}
+${installCli()}
+
+# The npm installs below MUST NOT start before this join. Unlike the pure-JS
+# agent CLIs, \`t3\` depends on node-pty — a native addon npm compiles with
+# node-gyp, which needs make/g++/python3 from the system packages. Running it
+# early fails with "gyp ERR! stack Error: not found: make", npm leaves a
+# launcher pointing at an unbuilt package, and the whole bootstrap aborts.
+# git (for the source-control features) comes from the same install.
+wait_for_system_packages
+
+# node-pty publishes prebuilds for darwin-{arm64,x64} and win32-{x64,arm64}
+# only — there is NO Linux prebuild — so \`node scripts/prebuild.js\` always
+# falls through to \`node-gyp rebuild\` here and the addon is compiled on every
+# agent VM. Both it and msgpackr-extract must therefore be allow-listed:
+# without their install scripts t3 installs "successfully" and then dies the
+# first time it opens a terminal.
+install_cli_command t3 t3 'T3 Code' node-pty,msgpackr-extract
+# T3 Code drives provider CLIs rather than shipping them, so BOTH supported
+# CLIs are installed — not just the session's tool.
+#
+# T3 Code reaches for a provider other than the one you are chatting with for
+# its own auxiliary work: generating a thread title runs \`codex exec\` even in
+# a Claude Code thread. With only the session's CLI present that fails
+# \`spawn codex ENOENT\`, and the failure surfaces as an opaque runtime error
+# rather than "the CLI is missing". Installing the pair is a few seconds of
+# npm and removes a whole class of confusing breakage.
+#
+# The session's tool is installed FIRST so it wins any ordering, and it is the
+# one the connect script signs in. The other providers T3 Code supports
+# (cursor-agent, grok, opencode) can be added from the session terminal.
+install_cli_command ${quote(toolCommand)} ${quote(toolPackage(tool))} ${quote(toolLabel(tool))}
+install_cli_command ${quote(companionCommand)} ${quote(companionPackage)} ${quote(toolLabel(companionTool))}
+${githubCli()}${openShim()}
+${
+  policy.present()
+    ? `${policyCommands(policy)}
+log_step "Installing the organization's T3 Code policy."
+install_t3_policy || exit 1
+`
+    : ""
+}
+${installService(sandbox)}
+
+log_step "Bootstrap complete."
+touch "$MARKER"
+`
+    return "timeout 600s bash -lc " + quote(script)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains } from "std/testing"
+    import { jsonValue } from "std/json"
+    import { contains, indexOf } from "std/str"
+    import { checkShellSyntax, extractBashScript } from "../test_fixture"
+
+    [test]
+    func t3_server_bootstrap_preserves_install_order_standard_permissions_and_confirmed_policy() {
+        policies := [
+            jsonValue(null),
+            Json { schemaVersion: 1, organization: "Team's ${HOME}" }
+        ]
+        for policy in policies {
+            for tool in ["codex", "claude-code"] {
+                cmd := installServer(tool, "projects", policy)
+                checkShellSyntax(cmd)
+                inner := extractBashScript(cmd)
+
+                assertContains(cmd, "timeout 600s bash -lc ")
+                assertContains(inner, "install_runtime node '24'")
+                assertContains(inner, "install_cli_command t3 t3 'T3 Code' node-pty,msgpackr-extract")
+                assertContains(inner, "install_github_cli")
+                assertContains(inner, "install_xdg_open_noop")
+                assert(!contains(inner, "IS_SANDBOX=1"))
+
+                primary := tool == "claude-code" ? "install_cli_command 'claude'" : "install_cli_command 'codex'"
+                companion := tool == "claude-code" ? "install_cli_command 'codex'" : "install_cli_command 'claude'"
+                assert(indexOf(inner, primary) > 0 && indexOf(inner, companion) > indexOf(inner, primary))
+
+                if policy.present() {
+                    assertContains(inner, "Team's ${HOME}")
+                    assertContains(inner, "install_t3_policy || exit 1")
+                    assertContains(inner, "if ! t3_policy_as_root touch '/etc/t3code/.infrawrench-managed'; then")
+                } else {
+                    assert(!contains(inner, "install_t3_policy"))
+                }
+            }
+        }
+    }
+}

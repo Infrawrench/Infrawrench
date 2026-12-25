@@ -1,0 +1,144 @@
+import { sha256 } from "std/crypto"
+import { embed } from "std/embed"
+import { get as envGet } from "std/env"
+import { HttpReply, httpJson, httpReply, httpText } from "std/http"
+import { contains, replace, split, stripPrefix, stripSuffix, substring } from "std/str"
+import { Route, RouteContext } from "./types"
+
+// How agents and MCP clients find the endpoint and learn to sign in.
+
+const CARD_TYPE = "application/mcp-server-card+json"
+const SITE = "https://infrawrench.com"
+
+export func publicBase(ctx: RouteContext) string {
+    base := ctx.services.baseUrl != "" ? ctx.services.baseUrl : "https://app.infrawrench.com"
+    return stripSuffix(base, "/")
+}
+
+func hostOf(base: string) string {
+    rest := split(stripPrefix(stripPrefix(base, "https://"), "http://"), "/")[0]
+    return split(rest, ":")[0]
+}
+
+// Where people sign in for an MCP client, or "" if nobody set it.
+func signInServer() string {
+    named := envGet("WORKOS_AUTHKIT_DOMAIN") ?? ""
+    return stripSuffix(named != "" ? named : envGet("WORKOS_ISSUER") ?? "", "/")
+}
+
+func unconfigured() HttpReply {
+    return httpJson(500, Json {
+        "error": "server_error",
+        error_description: "WORKOS_AUTHKIT_DOMAIN (or WORKOS_ISSUER) is not configured; MCP OAuth discovery is unavailable."
+    }, Json {})
+}
+
+func protectedResource(ctx: RouteContext) HttpReply {
+    server := signInServer()
+    if server == "" { return unconfigured() }
+    base := publicBase(ctx)
+    return httpJson(200, Json {
+        resource: base + "/api/mcp",
+        authorization_servers: [server],
+        scopes_supported: ["openid", "profile", "email", "offline_access"],
+        bearer_methods_supported: ["header"],
+        resource_documentation: base + "/docs/features/mcp",
+        resource_name: "Infrawrench",
+        resource_policy_uri: SITE + "/privacy",
+        agent_auth: Json {
+            identity_endpoint: base + "/api/agent/identity",
+            claim_endpoint: base + "/api/agent/identity/claim",
+            verification_uri: base + "/claim",
+            identity_types_supported: ["anonymous"],
+            skill: base + "/auth.md"
+        }
+    }, Json {})
+}
+
+func serverCard(base: string) Json {
+    var name = "infrawrench"
+    var labels = ""
+    for label in split(hostOf(base), ".") { labels = labels == "" ? label : label + "." + labels }
+    name = labels + "/" + name
+    return Json {
+        "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+        name,
+        version: "0.1.0",
+        title: "Infrawrench",
+        description: "List, search, inspect, create and edit cloud resources, query costs and run workflows across the providers connected to your Infrawrench organization.",
+        websiteUrl: SITE,
+        icons: [
+            Json { src: SITE + "/icon.svg", mimeType: "image/svg+xml", sizes: ["any"] },
+            Json { src: SITE + "/icon.png", mimeType: "image/png" }
+        ],
+        remotes: [Json { type: "streamable-http", url: base + "/api/mcp" }],
+        _meta: Json {
+            "app.mcpnow/provider": Json { privacyPolicyUrl: SITE + "/privacy", supportEmail: "astrid@infrawrench.com", documentationUrl: base + "/docs/features/mcp" }
+        }
+    }
+}
+
+func catalog(base: string) Json {
+    return Json {
+        specVersion: "1.0",
+        entries: [Json { identifier: "urn:air:" + hostOf(base) + ":mcp:infrawrench", type: CARD_TYPE, url: base + "/api/mcp/server-card" }]
+    }
+}
+
+// Read by pages on other sites, and asked for often.
+func publicDocument(ctx: RouteContext, contentType: string, document: Json) HttpReply {
+    body := document.encode()
+    etag := "\"" + substring(sha256(body), 0, 16) + "\""
+    headers := Json {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET",
+        "access-control-allow-headers": "Content-Type, If-None-Match",
+        "access-control-expose-headers": "ETag",
+        "cache-control": "public, max-age=3600",
+        "content-type": contentType,
+        etag
+    }
+    known := ctx.req.header("if-none-match")
+    if known == "*" || contains(known, etag) { return httpReply(304, headers, "") }
+    return httpReply(200, headers, body)
+}
+
+func page(pattern: string, show: async (ctx: RouteContext) => HttpReply) Route {
+    return Route { method: "GET", pattern, auth: "public", permission: "", handler: show }
+}
+
+export func discoveryRoutes() Route[] {
+    return [
+        page("/.well-known/oauth-protected-resource", (ctx: RouteContext) => protectedResource(ctx)),
+        page("/.well-known/oauth-protected-resource/api/mcp", (ctx: RouteContext) => protectedResource(ctx)),
+        page("/.well-known/oauth-authorization-server", (_ctx: RouteContext) => {
+            server := signInServer()
+            return server == "" ? unconfigured() : httpReply(302, Json { location: server + "/.well-known/oauth-authorization-server" }, "")
+        }),
+        page("/.well-known/ai-catalog.json", (ctx: RouteContext) => publicDocument(ctx, "application/ai-catalog+json", catalog(publicBase(ctx)))),
+        page("/api/mcp/server-card", (ctx: RouteContext) => publicDocument(ctx, CARD_TYPE, serverCard(publicBase(ctx)))),
+        page("/auth.md", (ctx: RouteContext) => httpText(200, replace(embed<Json>("./auth_md.json").text("text"), "{base}", publicBase(ctx)), Json {
+            "content-type": "text/markdown; charset=utf-8", "cache-control": "public, max-age=300"
+        }))
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func the_card_names_this_server() {
+        card := serverCard("https://app.example.com:8443")
+        assertEq(card.text("name"), "com.example.app/infrawrench")
+        assertEq(card.rows("remotes")[0].text("url"), "https://app.example.com:8443/api/mcp")
+        assertEq(catalog("https://app.example.com").rows("entries")[0].text("identifier"), "urn:air:app.example.com:mcp:infrawrench")
+    }
+
+    [test]
+    func the_guide_names_this_server_everywhere() {
+        text := replace(embed<Json>("./auth_md.json").text("text"), "{base}", "https://app.example.com")
+        assert(contains(text, "https://app.example.com/api/agent/identity"), "address")
+        assert(!contains(text, "{base}"), "left over")
+    }
+}

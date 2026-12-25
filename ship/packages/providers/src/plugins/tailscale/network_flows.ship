@@ -1,0 +1,230 @@
+import { trim, toLower, replace } from "std/str"
+import { ceil, floor, max, min, finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+
+export func flowMetricsDefaultRangeMs() number { return 3600000 }
+export func flowMetricsMaxRangeMs() number { return 86400000 }
+export func flowLogRetentionMs() number { return 2592000000 }
+
+func bucketsCount() number { return 60 }
+
+func trafficKinds() Json[] {
+    return [
+        Json { key: "virtualTraffic", label: "Tailnet", always: true },
+        Json { key: "subnetTraffic", label: "Subnet", always: false },
+        Json { key: "exitTraffic", label: "Exit node", always: false },
+        Json { key: "physicalTraffic", label: "Physical", always: true }
+    ]
+}
+
+func sumField(rows: Json[], fieldKey: string) number {
+    var total = 0
+    for row in rows {
+        v := row.get(fieldKey)
+        if v.kind() == "number" && finite(v.asNum()) {
+            total = total + v.asNum()
+        }
+    }
+    return total
+}
+
+export func flowWindow(timeRange: Json, nowMs: number) Json {
+    effectiveNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    hasEnd := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" && finite(timeRange.num("endMs"))
+    hasStart := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && finite(timeRange.num("startMs"))
+    endMs := min(hasEnd ? timeRange.num("endMs") : effectiveNow, effectiveNow)
+    rawStart := hasStart ? timeRange.num("startMs") : endMs - flowMetricsDefaultRangeMs()
+    clampedStart := max(rawStart, max(endMs - flowMetricsMaxRangeMs(), effectiveNow - flowLogRetentionMs()))
+    startMs := min(clampedStart, endMs - 60000)
+    return Json { startMs, endMs }
+}
+
+func blankNumbers(count: number) number[] {
+    var arr: number[] = []
+    var i = 0
+    for i < count {
+        arr.push(0)
+        i = i + 1
+    }
+    return arr
+}
+
+func buildRateSeries(label: string, unit: string, values: number[], startMs: number, bucketMs: number, seconds: number) Json {
+    var points: Json[] = []
+    var i = 0
+    for i < values.length {
+        points.push(Json {
+            timestamp: startMs + i * bucketMs,
+            value: values[i] / seconds
+        })
+        i = i + 1
+    }
+    return Json { label, unit, points }
+}
+
+export func flowSeries(logs: Json[], window: Json, nodeId: string) Json[] {
+    startMs := window.num("startMs")
+    endMs := window.num("endMs")
+    bucketMs := max(60000, ceil((endMs - startMs) / bucketsCount() / 60000) * 60000)
+    count := max(1, ceil((endMs - startMs) / bucketMs))
+
+    var vTx = blankNumbers(count)
+    var vRx = blankNumbers(count)
+    var sTx = blankNumbers(count)
+    var sRx = blankNumbers(count)
+    var eTx = blankNumbers(count)
+    var eRx = blankNumbers(count)
+    var pTx = blankNumbers(count)
+    var pRx = blankNumbers(count)
+    var pktTx = blankNumbers(count)
+    var pktRx = blankNumbers(count)
+
+    var seenSubnet = false
+    var seenExit = false
+
+    var nodeBuckets: string[][] = []
+    var bIdx = 0
+    for bIdx < count {
+        var emptyBucket: string[] = []
+        nodeBuckets.push(emptyBucket)
+        bIdx = bIdx + 1
+    }
+
+    for entry in logs {
+        entryNode := entry.text("nodeId")
+        if nodeId != "" && entryNode != nodeId { continue }
+        rawTime := entry.text("start") != "" ? entry.text("start") : entry.text("logged")
+        if rawTime == "" { continue }
+        at := isoMillis(rawTime)
+        if !finite(at) || at < startMs || at >= endMs { continue }
+        idx := floor((at - startMs) / bucketMs)
+        if idx < 0 || idx >= count { continue }
+
+        if entryNode != "" && !includes(nodeBuckets[idx], entryNode) {
+            nodeBuckets[idx].push(entryNode)
+        }
+
+        vRows := entry.rows("virtualTraffic")
+        if vRows.length > 0 {
+            vTx[idx] = vTx[idx] + sumField(vRows, "txBytes")
+            vRx[idx] = vRx[idx] + sumField(vRows, "rxBytes")
+            pktTx[idx] = pktTx[idx] + sumField(vRows, "txPkts")
+            pktRx[idx] = pktRx[idx] + sumField(vRows, "rxPkts")
+        }
+
+        sRows := entry.rows("subnetTraffic")
+        if sRows.length > 0 {
+            seenSubnet = true
+            sTx[idx] = sTx[idx] + sumField(sRows, "txBytes")
+            sRx[idx] = sRx[idx] + sumField(sRows, "rxBytes")
+        }
+
+        eRows := entry.rows("exitTraffic")
+        if eRows.length > 0 {
+            seenExit = true
+            eTx[idx] = eTx[idx] + sumField(eRows, "txBytes")
+            eRx[idx] = eRx[idx] + sumField(eRows, "rxBytes")
+        }
+
+        pRows := entry.rows("physicalTraffic")
+        if pRows.length > 0 {
+            pTx[idx] = pTx[idx] + sumField(pRows, "txBytes")
+            pRx[idx] = pRx[idx] + sumField(pRows, "rxBytes")
+        }
+    }
+
+    seconds := bucketMs / 1000
+    var series: Json[] = [
+        buildRateSeries("Tailnet traffic sent", "bytes/s", vTx, startMs, bucketMs, seconds),
+        buildRateSeries("Tailnet traffic received", "bytes/s", vRx, startMs, bucketMs, seconds)
+    ]
+    if seenSubnet {
+        series.push(buildRateSeries("Subnet traffic sent", "bytes/s", sTx, startMs, bucketMs, seconds))
+        series.push(buildRateSeries("Subnet traffic received", "bytes/s", sRx, startMs, bucketMs, seconds))
+    }
+    if seenExit {
+        series.push(buildRateSeries("Exit node traffic sent", "bytes/s", eTx, startMs, bucketMs, seconds))
+        series.push(buildRateSeries("Exit node traffic received", "bytes/s", eRx, startMs, bucketMs, seconds))
+    }
+    series.push(buildRateSeries("Physical traffic sent", "bytes/s", pTx, startMs, bucketMs, seconds))
+    series.push(buildRateSeries("Physical traffic received", "bytes/s", pRx, startMs, bucketMs, seconds))
+    series.push(buildRateSeries("Tailnet packets sent", "packets/s", pktTx, startMs, bucketMs, seconds))
+    series.push(buildRateSeries("Tailnet packets received", "packets/s", pktRx, startMs, bucketMs, seconds))
+
+    if nodeId == "" {
+        var devPoints: Json[] = []
+        var j = 0
+        for j < count {
+            devPoints.push(Json {
+                timestamp: startMs + j * bucketMs,
+                value: nodeBuckets[j].length
+            })
+            j = j + 1
+        }
+        series.push(Json {
+            label: "Devices reporting traffic",
+            unit: "devices",
+            points: devPoints
+        })
+    }
+    return series
+}
+
+func labelEndpoint(endpoint: string, names: Json) string {
+    if endpoint == "" { return "?" }
+    matches := findMatches("^\\[?([^\\]]+?)\\]?:(\\d+)$", "", endpoint).list()
+    if matches.length > 0 && matches[0].list().length >= 3 {
+        hostKey := matches[0].list()[1].asText()
+        port := matches[0].list()[2].asText()
+        host := names.text(hostKey)
+        if host != "" { return host + ":" + port }
+        return endpoint
+    }
+    direct := names.text(endpoint)
+    return direct != "" ? direct : endpoint
+}
+
+func collapseSpaces(s: string) string {
+    var out = s
+    matches := findMatches(" {2,}", "", out).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length > 0 {
+            out = replace(out, parts[0].asText(), " ")
+        }
+    }
+    return trim(out)
+}
+
+export func formatFlowLogs(logs: Json[], names: Json, nodeId: string) string[] {
+    var lines: string[] = []
+    kinds := trafficKinds()
+    for entry in logs {
+        entryNode := entry.text("nodeId")
+        if nodeId != "" && entryNode != nodeId { continue }
+        var who = ""
+        if nodeId == "" {
+            named := entryNode != "" ? names.text(entryNode) : ""
+            who = " " + (named != "" ? named : (entryNode != "" ? entryNode : "?"))
+        }
+        stamp := entry.text("start") != "" ? entry.text("start") : entry.text("logged")
+        for k in kinds {
+            kindKey := k.text("key")
+            kindLabel := toLower(k.text("label"))
+            for row in entry.rows(kindKey) {
+                proto := row.text("proto")
+                src := labelEndpoint(row.text("src"), names)
+                dst := labelEndpoint(row.text("dst"), names)
+                txB := row.get("txBytes").kind() == "number" ? row.num("txBytes") : 0
+                txP := row.get("txPkts").kind() == "number" ? row.num("txPkts") : 0
+                rxB := row.get("rxBytes").kind() == "number" ? row.num("rxBytes") : 0
+                rxP := row.get("rxPkts").kind() == "number" ? row.num("rxPkts") : 0
+                raw := stamp + who + " " + kindLabel + " " + proto + " " + src + " -> " + dst + " tx " + txB + "B/" + txP + "p rx " + rxB + "B/" + rxP + "p"
+                lines.push(collapseSpaces(raw))
+            }
+        }
+    }
+    return lines
+}

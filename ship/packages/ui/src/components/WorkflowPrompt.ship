@@ -1,0 +1,197 @@
+import { focusControl } from "std/app"
+import { jsonField, jsonQuote, jsonSubArray } from "std/json"
+import { trim } from "std/str"
+
+// Only the desktop provider boundary may raise a consent request. Its
+// operation, target and scope stay in the workflow pane, separately from
+// questions written by workflow authors.
+export func WorkflowPrompt(question: string, onAnswer: (answer: string) => void) {
+    var previous = ""
+    if jsonField(question,"kind") != "provider-review" { return <div class="hidden" /> }
+    if previous != question {
+        previous = question
+        focusControl("workflow-deny")
+    }
+    return <ReviewProviderRequest request={question} onAnswer={onAnswer} />
+}
+
+// Keep this component mounted when the tab loses focus. Discard a draft
+// only when this specific question (including its host-issued id) changes.
+export func WorkflowInput(question: string, visible: bool, respond: (request: string, answer: string) => void) {
+    var previous = ""
+    var answer = ""
+    kind := jsonField(question,"kind")
+    message := jsonField(question,"message")
+    options := jsonSubArray(question,"options")
+    if previous != question {
+        previous = question
+        answer = jsonField(question,"defaultValue")
+        if kind == "select" && answer == "" && options.length > 0 { answer = jsonField(options[0],"value") }
+    }
+    if !visible || kind == "provider-review" { return <div class="hidden" /> }
+    // Capture this render's request by value. A queued key or click from a
+    // superseded prompt must not answer the next one.
+    onAnswer := (value: string) => { respond(question,value) }
+    submit := () => {
+        if kind == "number" && trim(answer) == "" { onAnswer("null"); return }
+        // The provider converts numeric text to a number after transport.
+        onAnswer(jsonQuote(answer))
+    }
+    field := "w-full bg-surface-overlay border border-border-strong focus:border-accent-subtle rounded px-2 py-1.5 text-on-surface"
+    panel := "flex flex-col bg-surface-raised border border-border-strong rounded-xl shadow-2xl p-6 "
+    secondary := "text-xs px-3 py-1.5 rounded bg-on-surface/10 hover:bg-on-surface/20 text-on-surface-secondary"
+    primary := "text-xs px-3 py-1.5 rounded bg-accent hover:bg-accent-hover text-on-accent"
+    return (
+        <div role="dialog" ariaModal ariaLabel="Workflow input" class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class={panel + (kind == "code" ? "w-[640px] max-w-full" : "w-[440px] max-w-full")}>
+                <span class="text-sm font-semibold mb-1">Workflow input</span>
+                <div class="max-h-32 overflow-y-auto mb-2">
+                    <span class="text-sm text-on-surface-secondary whitespace-pre-wrap break-words">{message}</span>
+                </div>
+                <span class="text-[11px] text-on-surface-muted whitespace-normal mb-3">The workflow can log your answer. Keep sensitive information out of this field.</span>
+                {kind == "boolean" ? <div class="hidden" /> : kind == "select" ? (
+                    <select id="workflow-choice" ariaLabel={message} autoFocus class={field + " text-sm mb-4"} value={answer}
+                        onChange={(v: string) => { answer = v }} onKeyDown={(key: string) => { if key == "enter" { submit() } }}>
+                        {options.map((option) => (
+                            <option value={jsonField(option,"value")}>{jsonField(option,"label")}</option>
+                        ))}
+                    </select>
+                ) : kind == "code" ? (
+                    <textarea id="workflow-answer-code" ariaLabel={message} autoFocus rows={12} spellCheck="false"
+                        class={field + " h-64 text-xs font-mono mb-2"} value={answer} onInput={(v) => { answer = v }}
+                        onKeyDown={(key: string) => { if key == "cmd+enter" || key == "ctrl+enter" { submit() } }} />
+                ) : (
+                    <input id="workflow-answer" ariaLabel={message} autoFocus autoComplete="off" class={field + " text-sm mb-4"}
+                        type={kind == "number" ? "number" : kind == "date" ? "date" : kind == "password" ? "password" : "text"}
+                        value={answer} onInput={(v) => { answer = v }} onSubmit={submit} />
+                )}
+                <div class="flex items-center justify-end gap-2">
+                    {kind == "code" ? <span class="flex-1 text-[11px] text-on-surface-faint">⌘/Ctrl+↵ to submit</span> : <div class="hidden" />}
+                    <button class={secondary} onClick={() => { onAnswer("null") }}>Cancel</button>
+                    {kind == "boolean" ? (
+                        <div class="flex items-center gap-2">
+                            <button class={secondary} onClick={() => { onAnswer("false") }}>No</button>
+                            <button class={primary} onClick={() => { onAnswer("true") }}>Yes</button>
+                        </div>
+                    ) : <button class={primary} onClick={submit}>Submit</button>}
+                </div>
+            </div>
+        </div>
+    )
+}
+
+// This kind can only be sent by the desktop provider boundary. Workflow
+// questions are validated separately and cannot supply a review token.
+func ReviewProviderRequest(request: string, onAnswer: (answer: string) => void) {
+    network := jsonField(request,"network") == "true"
+    title := network ? "Review network request" : "Review provider request"
+    writes := jsonField(request,"writing") == "true"
+    details := jsonField(request,"details")
+    return (
+        <div class="flex flex-col shrink-0 border-t border-border-strong bg-surface-raised gap-2 p-4" role="alertdialog" ariaLabel={title}>
+            <div class="flex items-center gap-2">
+                <icon name="shield" class="size-4 text-warning" />
+                <span class="text-sm font-semibold">{title}</span>
+                <span class="text-xs text-on-surface-muted">One operation</span>
+            </div>
+            <div class="flex flex-col max-h-48 overflow-y-auto gap-1">
+                <span class="text-sm font-medium">{jsonField(request,"operation") + " · " + jsonField(request,"resourceType")}</span>
+                <span class="text-xs text-on-surface-secondary">{jsonField(request,"provider") + " · " + jsonField(request,"account")}</span>
+                {network ? <div class="hidden" /> : <span class="text-xs text-on-surface-muted font-mono">{jsonField(request,"accountId")}</span>}
+                {details != "{}" ? <pre class="p-2 rounded bg-surface-sunken font-mono text-xs">{details}</pre> : <div class="hidden" />}
+            </div>
+            <span class={writes ? "text-xs text-warning" : "text-xs text-on-surface-muted"}>{network ? "The destination receives this request, including any hidden headers and assigned secrets it contains. The workflow can log the response." : writes ? "This changes live resources and may incur charges or permanently delete data." : "The workflow can read and log the returned data."}</span>
+            <div class="flex items-center justify-end gap-2">
+                <button id="workflow-deny" class="rounded-lg border border-border-strong px-3 py-1.5 text-xs" onClick={() => { onAnswer("null") }}>Deny</button>
+                <button class={writes ? "rounded-lg bg-red-700 text-white px-3 py-1.5 text-xs font-medium" : "rounded-lg bg-accent text-on-accent px-3 py-1.5 text-xs font-medium"}
+                    onClick={() => { onAnswer(jsonQuote(jsonField(request,"id"))) }}>{network ? "Allow request once" : writes ? "Allow change once" : "Allow read once"}</button>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson, jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { assert, assertEq, assertContains, renderHtml, controlInput, controlChange, controlClick } from "std/testing"
+
+    [test]
+    func workflow_input_escapes_message_and_separates_typed_answers() {
+        var answers: string[] = []
+        record := (_request: string, reply: string) => {
+            answers.push(reply)
+        }
+
+        numberQuestion := Json { id: "number", kind: "number", message: "<b>Question</b>" }.encode()
+        numberView := WorkflowInput(numberQuestion, true, record)
+        numberHtml := renderHtml(numberView)
+        assertContains(numberHtml, "The workflow can log your answer")
+        assert(!contains(numberHtml, "<b>Question</b>"))
+
+        controlClick(numberView, "Submit")
+        controlInput(numberView, "workflow-answer", "6")
+        hiddenNumber := WorkflowInput(numberQuestion, false, record)
+        assert(!contains(renderHtml(hiddenNumber), "workflow-answer"))
+        controlClick(numberView, "Submit")
+
+        boolView := WorkflowInput(
+            Json { id: "boolean", kind: "boolean", message: "<b>Question</b>" }.encode(),
+            true,
+            record,
+        )
+        controlClick(boolView, "No")
+        controlClick(boolView, "Yes")
+
+        codeView := WorkflowInput(
+            Json { id: "code", kind: "code", message: "<b>Question</b>" }.encode(),
+            true,
+            record,
+        )
+        controlInput(codeView, "workflow-answer-code", "one\ntwo")
+        controlClick(codeView, "Submit")
+
+        choiceView := WorkflowInput(
+            Json {
+                id: "select",
+                kind: "select",
+                message: "<b>Question</b>",
+                options: [
+                    Json { value: "eu", label: "Europe" },
+                    Json { value: "us", label: "America" },
+                ],
+            }.encode(),
+            true,
+            record,
+        )
+        controlClick(choiceView, "Submit")
+        controlChange(choiceView, "workflow-choice", "us")
+        controlClick(choiceView, "Submit")
+
+        dateView := WorkflowInput(
+            Json { id: "date", kind: "date", message: "<b>Question</b>" }.encode(),
+            true,
+            record,
+        )
+        controlClick(dateView, "Cancel")
+
+        var parsed: Json[] = []
+        for rawAnswer in answers {
+            parsed.push(readJson(rawAnswer))
+        }
+        expected := [
+            jsonValue(null),
+            jsonValue("6"),
+            jsonValue(false),
+            jsonValue(true),
+            jsonValue("one\ntwo"),
+            jsonValue("eu"),
+            jsonValue("us"),
+            jsonValue(null),
+        ]
+        assertEq(parsed.length, expected.length)
+        for idx := 0; idx < expected.length; idx++ {
+            assert(parsed[idx].equivalent(expected[idx]))
+        }
+    }
+}

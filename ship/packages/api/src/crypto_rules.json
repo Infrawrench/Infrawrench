@@ -1,0 +1,1875 @@
+{
+  "rules": [
+    {
+      "id": "js.node-crypto.generate-key-pair",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`](?:node:)?crypto[\"'`]", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bgenerateKeyPair(?:Sync)?\\(\\s*[\"'`](rsa|rsa-pss|dsa|ec)[\"'`](?:\\s*,\\s*\\{[^}]{0,300}?(?:modulusLength\\s*:\\s*(\\d{3,5})|namedCurve\\s*:\\s*[\"'`]([\\w-]+)[\"'`]))?",
+      "keySize": "$2",
+      "curve": "$3"
+    },
+    {
+      "id": "js.node-crypto.generate-key-pair-signature",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`](?:node:)?crypto[\"'`]", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bgenerateKeyPair(?:Sync)?\\(\\s*[\"'`](ed25519|ed448|ml-dsa-(?:44|65|87)|slh-dsa-[a-z0-9-]{1,20})[\"'`]"
+    },
+    {
+      "id": "js.node-crypto.generate-key-pair-key-exchange",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`](?:node:)?crypto[\"'`]", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bgenerateKeyPair(?:Sync)?\\(\\s*[\"'`](x25519|x448|dh|ml-kem-(?:512|768|1024))[\"'`]"
+    },
+    {
+      "id": "js.node-crypto.create-sign",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`](?:node:)?crypto[\"'`]", "flags": "" }],
+      "algorithm": "Classical public key",
+      "usage": "signature",
+      "confidence": "likely",
+      "pattern": "\\bcreate(?:Sign|Verify)\\("
+    },
+    {
+      "id": "js.node-crypto.create-ecdh",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`](?:node:)?crypto[\"'`]", "flags": "" }],
+      "algorithm": "ECDH",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bcreateECDH\\(\\s*(?:[\"'`]([\\w-]+)[\"'`])?",
+      "curve": "$1"
+    },
+    {
+      "id": "js.node-crypto.public-encrypt",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`](?:node:)?crypto[\"'`]", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "encryption",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:publicEncrypt|privateDecrypt|privateEncrypt|publicDecrypt)\\("
+    },
+    {
+      "id": "js.node-crypto.diffie-hellman",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`](?:node:)?crypto[\"'`]", "flags": "" }],
+      "algorithm": "DH",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:createDiffieHellman(?:Group)?|getDiffieHellman)\\("
+    },
+    {
+      "id": "js.node-crypto.diffie-hellman-keys",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`](?:node:)?crypto[\"'`]", "flags": "" }],
+      "algorithm": "Classical public key",
+      "usage": "key-exchange",
+      "confidence": "likely",
+      "pattern": "\\bdiffieHellman\\(\\s*\\{"
+    },
+    {
+      "id": "js.webcrypto.rsa-oaep",
+      "languages": ["js"],
+      "imports": [
+        { "pattern": "\\bsubtle\\b", "flags": "" },
+        { "pattern": "\\bwebcrypto\\b", "flags": "" },
+        { "pattern": "\\bSubtleCrypto\\b", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "encryption",
+      "confidence": "confirmed",
+      "pattern": "\\bname\\s*:\\s*[\"'`](RSA-OAEP)[\"'`](?:[^}]{0,200}?(?:namedCurve\\s*:\\s*[\"'`]([\\w-]+)[\"'`]|modulusLength\\s*:\\s*(\\d{3,5})))?",
+      "keySize": "$3"
+    },
+    {
+      "id": "js.webcrypto.signature",
+      "languages": ["js"],
+      "imports": [
+        { "pattern": "\\bsubtle\\b", "flags": "" },
+        { "pattern": "\\bwebcrypto\\b", "flags": "" },
+        { "pattern": "\\bSubtleCrypto\\b", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bname\\s*:\\s*[\"'`](RSASSA-PKCS1-v1_5|RSA-PSS|ECDSA|Ed25519|Ed448|ML-DSA-(?:44|65|87))[\"'`](?:[^}]{0,200}?(?:namedCurve\\s*:\\s*[\"'`]([\\w-]+)[\"'`]|modulusLength\\s*:\\s*(\\d{3,5})))?",
+      "keySize": "$3",
+      "curve": "$2"
+    },
+    {
+      "id": "js.webcrypto.key-agreement",
+      "languages": ["js"],
+      "imports": [
+        { "pattern": "\\bsubtle\\b", "flags": "" },
+        { "pattern": "\\bwebcrypto\\b", "flags": "" },
+        { "pattern": "\\bSubtleCrypto\\b", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bname\\s*:\\s*[\"'`](ECDH|X25519|X448|ML-KEM-(?:512|768|1024))[\"'`](?:[^}]{0,200}?(?:namedCurve\\s*:\\s*[\"'`]([\\w-]+)[\"'`]|modulusLength\\s*:\\s*(\\d{3,5})))?",
+      "curve": "$2"
+    },
+    {
+      "id": "js.jose.signature-alg",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`]jose[\"'`]", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "[\"'`]((?:RS|PS|ES)(?:256|384|512)|ES256K|EdDSA|Ed25519|ML-DSA-(?:44|65|87))[\"'`]",
+      "anchor": "any"
+    },
+    {
+      "id": "js.jose.key-management-alg",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`]jose[\"'`]", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "[\"'`](RSA-OAEP(?:-(?:256|384|512))?|RSA1_5|ECDH-ES(?:\\+A(?:128|192|256)KW)?)[\"'`]",
+      "anchor": "any"
+    },
+    {
+      "id": "js.jsonwebtoken.asymmetric-alg",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`]jsonwebtoken[\"'`]", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\balgorithms?\\s*:\\s*\\[?\\s*[\"'`]((?:RS|PS|ES)(?:256|384|512))[\"'`]"
+    },
+    {
+      "id": "js.node-forge.rsa-generate",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`]node-forge[\"'`]", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\brsa\\.generateKeyPair\\(\\s*(?:\\{\\s*bits\\s*:\\s*)?(\\d{3,5})?",
+      "keySize": "$1"
+    },
+    {
+      "id": "js.node-forge.ed25519",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`]node-forge[\"'`]", "flags": "" }],
+      "algorithm": "Ed25519",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bed25519\\.(?:generateKeyPair|sign|verify)\\("
+    },
+    {
+      "id": "js.elliptic.ec",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`]elliptic[\"'`]", "flags": "" }],
+      "algorithm": "ECDSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bnew\\s+(?:\\w+\\.)?(?:ec|EC)\\(\\s*[\"'`]([\\w-]+)[\"'`]",
+      "curve": "$1"
+    },
+    {
+      "id": "js.elliptic.eddsa",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`]elliptic[\"'`]", "flags": "" }],
+      "algorithm": "Ed25519",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bnew\\s+(?:\\w+\\.)?(?:eddsa|EdDSA)\\(\\s*[\"'`]ed25519[\"'`]"
+    },
+    {
+      "id": "js.noble-curves.weierstrass",
+      "languages": ["js"],
+      "imports": [
+        {
+          "pattern": "[\"'`]@noble\\/(?:curves|secp256k1|ed25519)(?:\\/[\\w.-]+)?[\"'`]",
+          "flags": ""
+        }
+      ],
+      "algorithm": "ECDSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(secp256k1|p256|p384|p521|secp256r1|secp384r1|secp521r1)\\.(?:sign|verify|getPublicKey|getSharedSecret|keygen)\\(",
+      "curve": "$1"
+    },
+    {
+      "id": "js.noble-curves.ed25519",
+      "languages": ["js"],
+      "imports": [
+        {
+          "pattern": "[\"'`]@noble\\/(?:curves|secp256k1|ed25519)(?:\\/[\\w.-]+)?[\"'`]",
+          "flags": ""
+        }
+      ],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(ed25519|ed448)(?:ph|ctx)?\\.(?:sign|verify|getPublicKey|keygen)\\("
+    },
+    {
+      "id": "js.noble-curves.x25519",
+      "languages": ["js"],
+      "imports": [
+        {
+          "pattern": "[\"'`]@noble\\/(?:curves|secp256k1|ed25519)(?:\\/[\\w.-]+)?[\"'`]",
+          "flags": ""
+        }
+      ],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\b(x25519|x448)\\.(?:getSharedSecret|getPublicKey|scalarMult|scalarMultBase|keygen)\\("
+    },
+    {
+      "id": "js.noble-post-quantum.ml-kem",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`]@noble\\/post-quantum(?:\\/[\\w.-]+)?[\"'`]", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\b(ml_kem(?:512|768|1024))\\.(?:keygen|encapsulate|decapsulate)\\("
+    },
+    {
+      "id": "js.noble-post-quantum.ml-dsa",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`]@noble\\/post-quantum(?:\\/[\\w.-]+)?[\"'`]", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(ml_dsa(?:44|65|87))\\.(?:keygen|sign|verify)\\("
+    },
+    {
+      "id": "js.tweetnacl.box",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`]tweetnacl[\"'`]", "flags": "" }],
+      "algorithm": "X25519",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bnacl\\.(?:box|scalarMult)\\b"
+    },
+    {
+      "id": "js.tweetnacl.sign",
+      "languages": ["js"],
+      "imports": [{ "pattern": "[\"'`]tweetnacl[\"'`]", "flags": "" }],
+      "algorithm": "Ed25519",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bnacl\\.sign\\b"
+    },
+    {
+      "id": "python.cryptography.rsa-generate",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+cryptography\\b", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\brsa\\.generate_private_key\\((?:[^)]{0,200}?key_size\\s*=\\s*(\\d{3,5}))?",
+      "keySize": "$1"
+    },
+    {
+      "id": "python.cryptography.ec-generate",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+cryptography\\b", "flags": "" }],
+      "algorithm": "EC",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bec\\.(?:generate_private_key|derive_private_key)\\((?:[^)]{0,120}?\\b(SECP\\d{3}[RK]1|SECT\\d{3}[RK]1|BrainpoolP\\d{3}R1))?",
+      "curve": "$1"
+    },
+    {
+      "id": "python.cryptography.ecdh",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+cryptography\\b", "flags": "" }],
+      "algorithm": "ECDH",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bec\\.ECDH\\("
+    },
+    {
+      "id": "python.cryptography.ecdsa",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+cryptography\\b", "flags": "" }],
+      "algorithm": "ECDSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bec\\.ECDSA\\("
+    },
+    {
+      "id": "python.cryptography.ed25519",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+cryptography\\b", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(Ed25519|Ed448)PrivateKey\\.(?:generate|from_private_bytes)\\("
+    },
+    {
+      "id": "python.cryptography.x25519",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+cryptography\\b", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\b(X25519|X448)PrivateKey\\.(?:generate|from_private_bytes)\\("
+    },
+    {
+      "id": "python.cryptography.dh",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+cryptography\\b", "flags": "" }],
+      "algorithm": "DH",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bdh\\.(?:generate_parameters|DHParameterNumbers)\\("
+    },
+    {
+      "id": "python.cryptography.dsa",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+cryptography\\b", "flags": "" }],
+      "algorithm": "DSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bdsa\\.generate_private_key\\("
+    },
+    {
+      "id": "python.cryptography.rsa-oaep",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+cryptography\\b", "flags": "" }],
+      "algorithm": "RSA-OAEP",
+      "usage": "encryption",
+      "confidence": "confirmed",
+      "pattern": "\\bpadding\\.OAEP\\("
+    },
+    {
+      "id": "python.pycryptodome.rsa",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+(?:Crypto|Cryptodome)\\b", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bRSA\\.(?:generate|import_key|importKey|construct)\\(\\s*(\\d{3,5})?",
+      "keySize": "$1"
+    },
+    {
+      "id": "python.pycryptodome.ecc",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+(?:Crypto|Cryptodome)\\b", "flags": "" }],
+      "algorithm": "EC",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bECC\\.(?:generate|import_key|construct)\\((?:[^)]{0,80}?curve\\s*=\\s*[\"']([\\w-]+)[\"'])?",
+      "curve": "$1"
+    },
+    {
+      "id": "python.pycryptodome.dsa",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+(?:Crypto|Cryptodome)\\b", "flags": "" }],
+      "algorithm": "DSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bDSA\\.(?:generate|import_key|construct)\\("
+    },
+    {
+      "id": "python.pycryptodome.pkcs1-oaep",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+(?:Crypto|Cryptodome)\\b", "flags": "" }],
+      "algorithm": "RSA-OAEP",
+      "usage": "encryption",
+      "confidence": "confirmed",
+      "pattern": "\\bPKCS1_OAEP\\.new\\("
+    },
+    {
+      "id": "python.pycryptodome.rsa-signature",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+(?:Crypto|Cryptodome)\\b", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:pkcs1_15|pss|PKCS1_v1_5|PKCS1_PSS)\\.new\\("
+    },
+    {
+      "id": "python.paramiko.key",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+paramiko\\b", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "ssh-user-key",
+      "confidence": "confirmed",
+      "pattern": "\\b(RSAKey|ECDSAKey|Ed25519Key|DSSKey)\\b(?:\\.generate\\(|\\.from_private_key(?:_file)?\\(|\\()"
+    },
+    {
+      "id": "python.ecdsa.signing-key",
+      "languages": ["python"],
+      "imports": [{ "pattern": "\\b(?:from|import)\\s+ecdsa\\b", "flags": "" }],
+      "algorithm": "ECDSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:SigningKey|VerifyingKey)\\.(?:generate|from_string|from_pem|from_der|from_secret_exponent)\\((?:[^)]{0,80}?curve\\s*=\\s*(?:ecdsa\\.)?(NIST\\d{3}p|SECP256k1|BRAINPOOLP\\d{3}r1))?",
+      "curve": "$1"
+    },
+    {
+      "id": "python.rsa.newkeys",
+      "languages": ["python"],
+      "imports": [
+        { "pattern": "(?:^|\\n)[ \\t]*import\\s+rsa\\b", "flags": "" },
+        { "pattern": "\\bfrom\\s+rsa\\b", "flags": "" }
+      ],
+      "algorithm": "RSA",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\brsa\\.newkeys\\(\\s*(\\d{3,5})?",
+      "keySize": "$1"
+    },
+    {
+      "id": "python.rsa.encrypt",
+      "languages": ["python"],
+      "imports": [
+        { "pattern": "(?:^|\\n)[ \\t]*import\\s+rsa\\b", "flags": "" },
+        { "pattern": "\\bfrom\\s+rsa\\b", "flags": "" }
+      ],
+      "algorithm": "RSA",
+      "usage": "encryption",
+      "confidence": "confirmed",
+      "pattern": "\\brsa\\.(?:encrypt|decrypt)\\("
+    },
+    {
+      "id": "python.rsa.sign",
+      "languages": ["python"],
+      "imports": [
+        { "pattern": "(?:^|\\n)[ \\t]*import\\s+rsa\\b", "flags": "" },
+        { "pattern": "\\bfrom\\s+rsa\\b", "flags": "" }
+      ],
+      "algorithm": "RSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\brsa\\.(?:sign|verify|sign_hash)\\("
+    },
+    {
+      "id": "python.pyjwt.asymmetric-alg",
+      "languages": ["python"],
+      "imports": [
+        { "pattern": "(?:^|\\n)[ \\t]*import\\s+jwt\\b", "flags": "" },
+        { "pattern": "\\bfrom\\s+jwt\\b", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\balgorithms?\\s*=\\s*\\[?\\s*[\"']((?:RS|PS|ES)(?:256|384|512)|ES256K|EdDSA)[\"']"
+    },
+    {
+      "id": "go.crypto-rsa.generate-key",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"crypto\\/rsa\"", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\brsa\\.GenerateKey\\(\\s*[\\w.]+\\s*,\\s*(\\d{3,5})?",
+      "keySize": "$1"
+    },
+    {
+      "id": "go.crypto-rsa.encrypt",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"crypto\\/rsa\"", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "encryption",
+      "confidence": "confirmed",
+      "pattern": "\\brsa\\.(?:Encrypt|Decrypt)(?:OAEP|PKCS1v15)\\("
+    },
+    {
+      "id": "go.crypto-rsa.sign",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"crypto\\/rsa\"", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\brsa\\.(?:Sign|Verify)(?:PKCS1v15|PSS)\\("
+    },
+    {
+      "id": "go.crypto-ecdsa.generate-key",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"crypto\\/ecdsa\"", "flags": "" }],
+      "algorithm": "ECDSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\becdsa\\.GenerateKey\\(\\s*(?:elliptic\\.(P224|P256|P384|P521)\\(\\))?",
+      "curve": "$1"
+    },
+    {
+      "id": "go.crypto-ecdsa.sign",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"crypto\\/ecdsa\"", "flags": "" }],
+      "algorithm": "ECDSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\becdsa\\.(?:Sign|Verify)(?:ASN1)?\\("
+    },
+    {
+      "id": "go.crypto-ecdh.curve",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"crypto\\/ecdh\"", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\becdh\\.(P256|P384|P521|X25519)\\(\\)"
+    },
+    {
+      "id": "go.crypto-ed25519",
+      "languages": ["go"],
+      "imports": [
+        { "pattern": "\"crypto\\/ed25519\"", "flags": "" },
+        { "pattern": "\"golang\\.org\\/x\\/crypto\\/ed25519\"", "flags": "" }
+      ],
+      "algorithm": "Ed25519",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bed25519\\.(?:GenerateKey|Sign|Verify|NewKeyFromSeed)\\("
+    },
+    {
+      "id": "go.crypto-mlkem",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"crypto\\/mlkem\"", "flags": "" }],
+      "algorithm": "ML-KEM-$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bmlkem\\.(?:GenerateKey|NewDecapsulationKey|NewEncapsulationKey)(768|1024)\\("
+    },
+    {
+      "id": "go.crypto-tls.curve-preferences",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"crypto\\/tls\"", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bCurvePreferences\\s*[:=]\\s*\\[\\]tls\\.CurveID\\s*\\{([^}]{0,400})\\}",
+      "list": { "kind": "tls-groups", "order": "any" }
+    },
+    {
+      "id": "go.x-crypto-ssh.key",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"golang\\.org\\/x\\/crypto\\/ssh\"", "flags": "" }],
+      "algorithm": "Classical public key",
+      "usage": "ssh-user-key",
+      "confidence": "possible",
+      "pattern": "\\bssh\\.(?:ParsePrivateKey|ParseRawPrivateKey|ParsePrivateKeyWithPassphrase|NewSignerFromKey|ParseAuthorizedKey|ParsePublicKey|NewPublicKey)\\("
+    },
+    {
+      "id": "go.x-crypto-ssh.key-exchanges",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"golang\\.org\\/x\\/crypto\\/ssh\"", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bKeyExchanges\\s*:\\s*\\[\\]string\\s*\\{([^}]{0,600})\\}",
+      "list": { "kind": "ssh-algorithms", "order": "ordered" }
+    },
+    {
+      "id": "go.x-crypto-ssh.host-key-algorithms",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"golang\\.org\\/x\\/crypto\\/ssh\"", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "ssh-host-key",
+      "confidence": "confirmed",
+      "pattern": "\\bHostKeyAlgorithms\\s*:\\s*\\[\\]string\\s*\\{([^}]{0,600})\\}",
+      "list": { "kind": "ssh-algorithms", "order": "ordered" }
+    },
+    {
+      "id": "go.x-crypto-curve25519",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"golang\\.org\\/x\\/crypto\\/curve25519\"", "flags": "" }],
+      "algorithm": "X25519",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bcurve25519\\.(?:X25519|ScalarMult|ScalarBaseMult)\\("
+    },
+    {
+      "id": "go.jwt.signing-method",
+      "languages": ["go"],
+      "imports": [{ "pattern": "\"github\\.com\\/golang-jwt\\/jwt", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bjwt\\.SigningMethod((?:RS|PS|ES)(?:256|384|512)|EdDSA)\\b"
+    },
+    {
+      "id": "jvm.jca.key-pair-generator",
+      "languages": ["java", "kotlin"],
+      "imports": [
+        { "pattern": "\\bjava\\.security\\b", "flags": "" },
+        { "pattern": "\\bjavax\\.crypto\\b", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bKeyPairGenerator\\.getInstance\\(\\s*\"([\\w./-]+)\""
+    },
+    {
+      "id": "jvm.jca.key-factory",
+      "languages": ["java", "kotlin"],
+      "imports": [
+        { "pattern": "\\bjava\\.security\\b", "flags": "" },
+        { "pattern": "\\bjavax\\.crypto\\b", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "likely",
+      "pattern": "\\bKeyFactory\\.getInstance\\(\\s*\"([\\w./-]+)\""
+    },
+    {
+      "id": "jvm.jca.signature",
+      "languages": ["java", "kotlin"],
+      "imports": [
+        { "pattern": "\\bjava\\.security\\b", "flags": "" },
+        { "pattern": "\\bjavax\\.crypto\\b", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bSignature\\.getInstance\\(\\s*\"([\\w./-]+)\""
+    },
+    {
+      "id": "jvm.jca.key-agreement",
+      "languages": ["java", "kotlin"],
+      "imports": [
+        { "pattern": "\\bjava\\.security\\b", "flags": "" },
+        { "pattern": "\\bjavax\\.crypto\\b", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bKeyAgreement\\.getInstance\\(\\s*\"([\\w./-]+)\""
+    },
+    {
+      "id": "jvm.jca.cipher-rsa",
+      "languages": ["java", "kotlin"],
+      "imports": [
+        { "pattern": "\\bjava\\.security\\b", "flags": "" },
+        { "pattern": "\\bjavax\\.crypto\\b", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "encryption",
+      "confidence": "confirmed",
+      "pattern": "\\bCipher\\.getInstance\\(\\s*\"(RSA|ECIES)\\b"
+    },
+    {
+      "id": "jvm.jca.kem",
+      "languages": ["java", "kotlin"],
+      "imports": [
+        { "pattern": "\\bjava\\.security\\b", "flags": "" },
+        { "pattern": "\\bjavax\\.crypto\\b", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bKEM\\.getInstance\\(\\s*\"([\\w./-]+)\""
+    },
+    {
+      "id": "jvm.jca.ec-gen-parameter-spec",
+      "languages": ["java", "kotlin"],
+      "imports": [
+        { "pattern": "\\bjava\\.security\\b", "flags": "" },
+        { "pattern": "\\bjavax\\.crypto\\b", "flags": "" }
+      ],
+      "algorithm": "EC",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bECGenParameterSpec\\(\\s*\"([\\w-]+)\"",
+      "curve": "$1"
+    },
+    {
+      "id": "jvm.bouncycastle.key-pair-generator",
+      "languages": ["java", "kotlin"],
+      "imports": [{ "pattern": "\\borg\\.bouncycastle\\b", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\b(RSA|EC|DSA|DH|Ed25519|Ed448|X25519|X448)KeyPairGenerator\\s*\\("
+    },
+    {
+      "id": "jvm.bouncycastle.post-quantum",
+      "languages": ["java", "kotlin"],
+      "imports": [{ "pattern": "\\borg\\.bouncycastle\\b", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\b(MLKEM|MLDSA|SLHDSA|Kyber|Dilithium|Falcon|SPHINCSPlus|HQC|Frodo)KeyPairGenerator\\s*\\("
+    },
+    {
+      "id": "jvm.jwt.asymmetric-alg",
+      "languages": ["java", "kotlin"],
+      "imports": [
+        { "pattern": "\\bio\\.jsonwebtoken\\b", "flags": "" },
+        { "pattern": "\\bcom\\.nimbusds\\b", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:SignatureAlgorithm|JWSAlgorithm|Jwts\\.SIG)\\.((?:RS|PS|ES)(?:256|384|512)|ES256K|EdDSA)\\b"
+    },
+    {
+      "id": "rust.rsa.private-key",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\brsa::", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bRsaPrivateKey::(?:new|new_with_exp|from_pkcs1_pem|from_pkcs8_pem|from_pkcs1_der|from_pkcs8_der)\\((?:[^,)\\n]{0,80},\\s*(\\d{3,5}))?",
+      "keySize": "$1"
+    },
+    {
+      "id": "rust.rsa.encrypt",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\brsa::", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "encryption",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:Oaep::new|Pkcs1v15Encrypt)\\b"
+    },
+    {
+      "id": "rust.elliptic-curves.ecdsa",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\b(?:p256|p384|p521|k256)::", "flags": "" }],
+      "algorithm": "ECDSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(p256|p384|p521|k256)::ecdsa\\b",
+      "curve": "$1"
+    },
+    {
+      "id": "rust.elliptic-curves.ecdh",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\b(?:p256|p384|p521|k256)::", "flags": "" }],
+      "algorithm": "ECDH",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\b(p256|p384|p521|k256)::(?:ecdh|elliptic_curve::ecdh)\\b",
+      "curve": "$1"
+    },
+    {
+      "id": "rust.ring.rsa-signature",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\b(?:ring|aws_lc_rs)::", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bsignature::RSA_(?:PKCS1|PSS)_\\w{1,40}|\\bRsaKeyPair::"
+    },
+    {
+      "id": "rust.ring.ecdsa-signature",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\b(?:ring|aws_lc_rs)::", "flags": "" }],
+      "algorithm": "ECDSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bsignature::ECDSA_(P256|P384|P521)\\w{0,40}|\\bEcdsaKeyPair::",
+      "curve": "$1"
+    },
+    {
+      "id": "rust.ring.ed25519",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\b(?:ring|aws_lc_rs)::", "flags": "" }],
+      "algorithm": "Ed25519",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bsignature::ED25519\\b|\\bEd25519KeyPair::"
+    },
+    {
+      "id": "rust.ring.agreement",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\b(?:ring|aws_lc_rs)::", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bagreement::(X25519|ECDH_P256|ECDH_P384|ECDH_P521)\\b"
+    },
+    {
+      "id": "rust.aws-lc-rs.ml-kem",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\baws_lc_rs::", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bkem::(ML_KEM_(?:512|768|1024))\\b"
+    },
+    {
+      "id": "rust.rustls.kx-groups",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\brustls\\b", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bkx_groups\\s*:\\s*vec!\\[([^\\]]{0,400})\\]",
+      "list": { "kind": "tls-groups", "order": "ordered" }
+    },
+    {
+      "id": "rust.rustls.post-quantum",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\brustls_post_quantum\\b", "flags": "" }],
+      "algorithm": "X25519MLKEM768",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\brustls_post_quantum::(?:provider|X25519MLKEM768)\\b"
+    },
+    {
+      "id": "rust.ed25519-dalek",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\bed25519_dalek\\b", "flags": "" }],
+      "algorithm": "Ed25519",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:SigningKey|Keypair)::(?:generate|from_bytes|from_keypair_bytes|from_pkcs8_pem)\\("
+    },
+    {
+      "id": "rust.x25519-dalek",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\bx25519_dalek\\b", "flags": "" }],
+      "algorithm": "X25519",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:EphemeralSecret|StaticSecret|ReusableSecret)::(?:random|random_from_rng|new|from)\\b"
+    },
+    {
+      "id": "rust.openssl.rsa-generate",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\bopenssl::", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bRsa::generate\\(\\s*(\\d{3,5})?",
+      "keySize": "$1"
+    },
+    {
+      "id": "rust.openssl.ec-key",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\bopenssl::", "flags": "" }],
+      "algorithm": "EC",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bEcKey::(?:generate|from_curve_name)\\("
+    },
+    {
+      "id": "rust.ml-kem",
+      "languages": ["rust"],
+      "imports": [{ "pattern": "\\bml_kem\\b", "flags": "" }],
+      "algorithm": "ML-KEM-$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bMlKem(512|768|1024)\\b"
+    },
+    {
+      "id": "c.openssl.rsa-generate",
+      "languages": ["c", "cpp"],
+      "imports": [{ "pattern": "#[ \\t]*include[ \\t]*<openssl\\/[\\w.]+>", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bRSA_generate_(?:key(?:_ex)?|multi_prime_key)\\(|\\bEVP_RSA_gen\\(\\s*(\\d{3,5})?",
+      "keySize": "$1"
+    },
+    {
+      "id": "c.openssl.rsa-encrypt",
+      "languages": ["c", "cpp"],
+      "imports": [{ "pattern": "#[ \\t]*include[ \\t]*<openssl\\/[\\w.]+>", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "encryption",
+      "confidence": "confirmed",
+      "pattern": "\\bRSA_(?:public_encrypt|private_decrypt|private_encrypt|public_decrypt)\\("
+    },
+    {
+      "id": "c.openssl.rsa-sign",
+      "languages": ["c", "cpp"],
+      "imports": [{ "pattern": "#[ \\t]*include[ \\t]*<openssl\\/[\\w.]+>", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bRSA_(?:sign|verify)(?:_ASN1_OCTET_STRING)?\\("
+    },
+    {
+      "id": "c.openssl.ec-key",
+      "languages": ["c", "cpp"],
+      "imports": [{ "pattern": "#[ \\t]*include[ \\t]*<openssl\\/[\\w.]+>", "flags": "" }],
+      "algorithm": "EC",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bEC_KEY_(?:new_by_curve_name|generate_key|new)\\(\\s*(?:NID_(\\w{1,40}))?",
+      "curve": "$1"
+    },
+    {
+      "id": "c.openssl.ecdh",
+      "languages": ["c", "cpp"],
+      "imports": [{ "pattern": "#[ \\t]*include[ \\t]*<openssl\\/[\\w.]+>", "flags": "" }],
+      "algorithm": "ECDH",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bECDH_compute_key\\("
+    },
+    {
+      "id": "c.openssl.ecdsa",
+      "languages": ["c", "cpp"],
+      "imports": [{ "pattern": "#[ \\t]*include[ \\t]*<openssl\\/[\\w.]+>", "flags": "" }],
+      "algorithm": "ECDSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bECDSA_(?:do_)?(?:sign|verify)\\("
+    },
+    {
+      "id": "c.openssl.dh",
+      "languages": ["c", "cpp"],
+      "imports": [{ "pattern": "#[ \\t]*include[ \\t]*<openssl\\/[\\w.]+>", "flags": "" }],
+      "algorithm": "DH",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bDH_(?:generate_parameters_ex|generate_key|compute_key)\\("
+    },
+    {
+      "id": "c.openssl.evp-pkey-id",
+      "languages": ["c", "cpp"],
+      "imports": [{ "pattern": "#[ \\t]*include[ \\t]*<openssl\\/[\\w.]+>", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "likely",
+      "pattern": "\\bEVP_PKEY_(RSA_PSS|RSA|EC|ED25519|ED448|X25519|X448|DSA|DH)\\b"
+    },
+    {
+      "id": "c.openssl.evp-pkey-name",
+      "languages": ["c", "cpp"],
+      "imports": [{ "pattern": "#[ \\t]*include[ \\t]*<openssl\\/[\\w.]+>", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bEVP_PKEY_(?:CTX_new_from_name|Q_keygen)\\(\\s*[^,\\n]{1,40},\\s*(?:[^,\\n\"]{1,40},\\s*)?\"([\\w-]+)\""
+    },
+    {
+      "id": "c.openssl.groups-list",
+      "languages": ["c", "cpp"],
+      "imports": [{ "pattern": "#[ \\t]*include[ \\t]*<openssl\\/[\\w.]+>", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bSSL(?:_CTX)?_set1_(?:groups|curves)_list\\(\\s*[^,\\n]{1,60},\\s*\"([^\"\\n]{1,300})\"",
+      "list": { "kind": "tls-groups", "order": "ordered" }
+    },
+    {
+      "id": "csharp.rsa",
+      "languages": ["csharp"],
+      "imports": [{ "pattern": "\\bSystem\\.Security\\.Cryptography\\b", "flags": "" }],
+      "algorithm": "RSA",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:RSA\\.Create|new\\s+RSACryptoServiceProvider|new\\s+RSACng|new\\s+RSAOpenSsl)\\(\\s*(\\d{3,5})?",
+      "keySize": "$1"
+    },
+    {
+      "id": "csharp.ecdsa",
+      "languages": ["csharp"],
+      "imports": [{ "pattern": "\\bSystem\\.Security\\.Cryptography\\b", "flags": "" }],
+      "algorithm": "ECDSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:ECDsa\\.Create|new\\s+ECDsaCng|new\\s+ECDsaOpenSsl)\\(\\s*(?:ECCurve\\.NamedCurves\\.(\\w{1,30}))?",
+      "curve": "$1"
+    },
+    {
+      "id": "csharp.ecdh",
+      "languages": ["csharp"],
+      "imports": [{ "pattern": "\\bSystem\\.Security\\.Cryptography\\b", "flags": "" }],
+      "algorithm": "ECDH",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:ECDiffieHellman\\.Create|new\\s+ECDiffieHellmanCng|new\\s+ECDiffieHellmanOpenSsl)\\(\\s*(?:ECCurve\\.NamedCurves\\.(\\w{1,30}))?",
+      "curve": "$1"
+    },
+    {
+      "id": "csharp.dsa",
+      "languages": ["csharp"],
+      "imports": [{ "pattern": "\\bSystem\\.Security\\.Cryptography\\b", "flags": "" }],
+      "algorithm": "DSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:DSA\\.Create|new\\s+DSACryptoServiceProvider|new\\s+DSACng)\\("
+    },
+    {
+      "id": "csharp.ml-kem",
+      "languages": ["csharp"],
+      "imports": [{ "pattern": "\\bSystem\\.Security\\.Cryptography\\b", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bMLKem\\.(?:GenerateKey|ImportPrivateSeed|ImportDecapsulationKey|ImportEncapsulationKey|ImportFromPem)\\(\\s*(?:MLKemAlgorithm\\.(MLKem(?:512|768|1024)))?",
+      "fallback": "ML-KEM"
+    },
+    {
+      "id": "csharp.ml-dsa",
+      "languages": ["csharp"],
+      "imports": [{ "pattern": "\\bSystem\\.Security\\.Cryptography\\b", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(MLDsa|SlhDsa)\\.(?:GenerateKey|ImportMLDsaPrivateSeed|ImportFromPem|ImportPkcs8PrivateKey|ImportSubjectPublicKeyInfo)\\("
+    },
+    {
+      "id": "ruby.openssl.pkey-rsa",
+      "languages": ["ruby"],
+      "imports": [
+        { "pattern": "\\bOpenSSL::", "flags": "" },
+        { "pattern": "\\brequire\\s+[\"']openssl[\"']", "flags": "" }
+      ],
+      "algorithm": "RSA",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bOpenSSL::PKey::RSA\\.(?:new|generate)\\b\\(?\\s*(\\d{3,5})?",
+      "keySize": "$1"
+    },
+    {
+      "id": "ruby.openssl.pkey-ec",
+      "languages": ["ruby"],
+      "imports": [
+        { "pattern": "\\bOpenSSL::", "flags": "" },
+        { "pattern": "\\brequire\\s+[\"']openssl[\"']", "flags": "" }
+      ],
+      "algorithm": "EC",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bOpenSSL::PKey::EC\\.(?:new|generate)\\b\\(?\\s*(?:[\"']([\\w-]+)[\"'])?",
+      "curve": "$1"
+    },
+    {
+      "id": "ruby.openssl.pkey-dsa-dh",
+      "languages": ["ruby"],
+      "imports": [
+        { "pattern": "\\bOpenSSL::", "flags": "" },
+        { "pattern": "\\brequire\\s+[\"']openssl[\"']", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bOpenSSL::PKey::(DSA|DH)\\.(?:new|generate)\\b"
+    },
+    {
+      "id": "ruby.openssl.generate-key",
+      "languages": ["ruby"],
+      "imports": [
+        { "pattern": "\\bOpenSSL::", "flags": "" },
+        { "pattern": "\\brequire\\s+[\"']openssl[\"']", "flags": "" }
+      ],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bOpenSSL::PKey\\.generate_key\\(\\s*[\"']([\\w-]+)[\"']"
+    },
+    {
+      "id": "ruby.jwt.asymmetric-alg",
+      "languages": ["ruby"],
+      "imports": [{ "pattern": "\\brequire\\s+[\"']jwt[\"']", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bJWT\\.(?:encode|decode)\\([^\\n]{0,200}?[\"']((?:RS|PS|ES)(?:256|384|512)|ES256K|EdDSA|ED25519)[\"']"
+    },
+    {
+      "id": "ruby.ed25519",
+      "languages": ["ruby"],
+      "imports": [{ "pattern": "\\brequire\\s+[\"']ed25519[\"']", "flags": "" }],
+      "algorithm": "Ed25519",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bEd25519::SigningKey\\b"
+    },
+    {
+      "id": "php.openssl.pkey-new",
+      "languages": ["php"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "likely",
+      "pattern": "\\bopenssl_pkey_new\\((?:[^;]{0,300}?OPENSSL_KEYTYPE_(RSA|EC|DSA|DH))?",
+      "fallback": "RSA"
+    },
+    {
+      "id": "php.openssl.public-encrypt",
+      "languages": ["php"],
+      "imports": [],
+      "algorithm": "RSA",
+      "usage": "encryption",
+      "confidence": "confirmed",
+      "pattern": "\\bopenssl_(?:public_encrypt|private_decrypt|private_encrypt|public_decrypt|seal|open)\\("
+    },
+    {
+      "id": "php.openssl.sign",
+      "languages": ["php"],
+      "imports": [],
+      "algorithm": "Classical public key",
+      "usage": "signature",
+      "confidence": "likely",
+      "pattern": "\\bopenssl_(?:sign|verify)\\("
+    },
+    {
+      "id": "php.sodium.box",
+      "languages": ["php"],
+      "imports": [],
+      "algorithm": "X25519",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bsodium_crypto_(?:box|kx|scalarmult)\\w{0,40}\\("
+    },
+    {
+      "id": "php.sodium.sign",
+      "languages": ["php"],
+      "imports": [],
+      "algorithm": "Ed25519",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bsodium_crypto_sign\\w{0,40}\\("
+    },
+    {
+      "id": "php.phpseclib.key",
+      "languages": ["php"],
+      "imports": [{ "pattern": "\\bphpseclib\\d?\\\\", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\b(RSA|EC|DSA|DH)::(?:createKey|createParameters|load|loadPrivateKey|loadPublicKey)\\("
+    },
+    {
+      "id": "swift.cryptokit.nist-signing",
+      "languages": ["swift"],
+      "imports": [{ "pattern": "\\bimport\\s+(?:CryptoKit|Crypto)\\b", "flags": "" }],
+      "algorithm": "ECDSA",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(P256|P384|P521)\\.Signing\\.(?:PrivateKey|PublicKey|ECDSASignature)\\b",
+      "curve": "$1"
+    },
+    {
+      "id": "swift.cryptokit.nist-key-agreement",
+      "languages": ["swift"],
+      "imports": [{ "pattern": "\\bimport\\s+(?:CryptoKit|Crypto)\\b", "flags": "" }],
+      "algorithm": "ECDH",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\b(P256|P384|P521)\\.KeyAgreement\\.(?:PrivateKey|PublicKey)\\b",
+      "curve": "$1"
+    },
+    {
+      "id": "swift.cryptokit.curve25519-signing",
+      "languages": ["swift"],
+      "imports": [{ "pattern": "\\bimport\\s+(?:CryptoKit|Crypto)\\b", "flags": "" }],
+      "algorithm": "Ed25519",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\bCurve25519\\.Signing\\.(?:PrivateKey|PublicKey)\\b"
+    },
+    {
+      "id": "swift.cryptokit.curve25519-key-agreement",
+      "languages": ["swift"],
+      "imports": [{ "pattern": "\\bimport\\s+(?:CryptoKit|Crypto)\\b", "flags": "" }],
+      "algorithm": "X25519",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bCurve25519\\.KeyAgreement\\.(?:PrivateKey|PublicKey)\\b"
+    },
+    {
+      "id": "swift.cryptokit.ml-kem",
+      "languages": ["swift"],
+      "imports": [{ "pattern": "\\bimport\\s+(?:CryptoKit|Crypto)\\b", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\b(MLKEM768|MLKEM1024)\\.(?:PrivateKey|PublicKey)\\b"
+    },
+    {
+      "id": "swift.cryptokit.ml-dsa",
+      "languages": ["swift"],
+      "imports": [{ "pattern": "\\bimport\\s+(?:CryptoKit|Crypto)\\b", "flags": "" }],
+      "algorithm": "$1",
+      "usage": "signature",
+      "confidence": "confirmed",
+      "pattern": "\\b(MLDSA65|MLDSA87)\\.(?:PrivateKey|PublicKey)\\b"
+    },
+    {
+      "id": "swift.cryptokit.x-wing",
+      "languages": ["swift"],
+      "imports": [{ "pattern": "\\bimport\\s+(?:CryptoKit|Crypto)\\b", "flags": "" }],
+      "algorithm": "X-Wing",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bXWingMLKEM768X25519\\.(?:PrivateKey|PublicKey)\\b"
+    },
+    {
+      "id": "swift.security.key-type",
+      "languages": ["swift"],
+      "imports": [
+        {
+          "pattern": "\\bimport\\s+(?:Security|Foundation|UIKit|AppKit|LocalAuthentication)\\b",
+          "flags": ""
+        }
+      ],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bkSecAttrKeyType(RSA|ECSECPrimeRandom|EC)\\b",
+      "map": { "ecsecprimerandom": "EC" }
+    },
+    {
+      "id": "shell.openssl.genrsa",
+      "languages": ["shell", "dockerfile", "makefile", "yaml"],
+      "imports": [],
+      "algorithm": "RSA",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "tail": true,
+      "pattern": "\\bopenssl\\s+genrsa\\b(?:[^\\n;|&]{0,300}?[ \\t](\\d{3,5})(?:[\\s\"';|&)]|$))?",
+      "keySize": "$1",
+      "anchor": "any"
+    },
+    {
+      "id": "shell.openssl.genpkey",
+      "languages": ["shell", "dockerfile", "makefile", "yaml"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bopenssl\\s+genpkey\\b[^\\n;|&]{0,300}?-algorithm[ \\t]+[\"']?([\\w-]+)(?:[^\\n;|&]{0,300}?rsa_keygen_bits:(\\d{3,5}))?",
+      "keySize": "$2",
+      "anchor": "any"
+    },
+    {
+      "id": "shell.openssl.req-newkey",
+      "languages": ["shell", "dockerfile", "makefile", "yaml"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "certificate",
+      "confidence": "confirmed",
+      "pattern": "\\bopenssl\\s+req\\b[^\\n;|&]{0,300}?-newkey[ \\t]+[\"']?(rsa|ec|ed25519|ed448|dsa|ml-?dsa-?(?:44|65|87))\\b(?::(\\d{3,5}))?",
+      "keySize": "$2",
+      "anchor": "any"
+    },
+    {
+      "id": "shell.openssl.ecparam",
+      "languages": ["shell", "dockerfile", "makefile", "yaml"],
+      "imports": [],
+      "algorithm": "EC",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bopenssl\\s+ecparam\\b[^\\n;|&]{0,300}?-name[ \\t]+[\"']?([\\w-]+)",
+      "curve": "$1",
+      "anchor": "any"
+    },
+    {
+      "id": "shell.openssl.dhparam",
+      "languages": ["shell", "dockerfile", "makefile", "yaml"],
+      "imports": [],
+      "algorithm": "DH",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bopenssl\\s+dhparam\\b",
+      "anchor": "any"
+    },
+    {
+      "id": "shell.ssh-keygen",
+      "languages": ["shell", "dockerfile", "makefile", "yaml"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "ssh-user-key",
+      "confidence": "likely",
+      "pattern": "\\bssh-keygen\\b[^\\n;|&]{0,300}?-t[ \\t]*[\"']?(rsa|ecdsa-sk|ecdsa|ed25519-sk|ed25519|dsa|mldsa44-ed25519)\\b(?:[^\\n;|&]{0,300}?-b[ \\t]*(\\d{3,5}))?",
+      "keySize": "$2",
+      "anchor": "any"
+    },
+    {
+      "id": "shell.keytool",
+      "languages": ["shell", "dockerfile", "makefile", "yaml"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "stored-key",
+      "confidence": "confirmed",
+      "pattern": "\\bkeytool\\b[^\\n;|&]{0,300}?-keyalg[ \\t]+[\"']?([\\w-]+)(?:[^\\n;|&]{0,300}?-keysize[ \\t]+(\\d{3,5}))?",
+      "keySize": "$2",
+      "anchor": "any"
+    },
+    {
+      "id": "ssh.kex-algorithms",
+      "languages": ["sshconfig", "config", "shell", "dockerfile", "yaml"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bKexAlgorithms[ \\t=]+[\"']?([+^-]?[\\w@.,*-]{1,600})",
+      "anchor": "any",
+      "list": { "kind": "ssh-algorithms", "order": "ordered" }
+    },
+    {
+      "id": "ssh.host-key-algorithms",
+      "languages": ["sshconfig", "config", "shell", "dockerfile", "yaml"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "ssh-host-key",
+      "confidence": "confirmed",
+      "pattern": "\\bHostKeyAlgorithms[ \\t=]+[\"']?([+^-]?[\\w@.,*-]{1,600})",
+      "anchor": "any",
+      "list": { "kind": "ssh-algorithms", "order": "ordered" }
+    },
+    {
+      "id": "ssh.pubkey-accepted-algorithms",
+      "languages": ["sshconfig", "config", "shell", "dockerfile", "yaml"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "ssh-user-key",
+      "confidence": "confirmed",
+      "pattern": "\\bPubkeyAccepted(?:Algorithms|KeyTypes)[ \\t=]+[\"']?([+^-]?[\\w@.,*-]{1,600})",
+      "anchor": "any",
+      "list": { "kind": "ssh-algorithms", "order": "ordered" }
+    },
+    {
+      "id": "ssh.host-key-file",
+      "languages": ["sshconfig"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "ssh-host-key",
+      "confidence": "confirmed",
+      "pattern": "\\bHostKey[ \\t]+\\S{0,200}?ssh_host_(rsa|ecdsa|ed25519|dsa)_key\\b",
+      "anchor": "any"
+    },
+    {
+      "id": "nginx.ssl-ecdh-curve",
+      "languages": ["config", "yaml"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bssl[_-]ecdh[_-]curve[\"']?[ \\t:=]+[\"']?([\\w:.-]{1,300})",
+      "anchor": "any",
+      "list": { "kind": "tls-groups", "order": "ordered" }
+    },
+    {
+      "id": "apache.ssl-openssl-conf-cmd",
+      "languages": ["config"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bSSLOpenSSLConfCmd[ \\t]+(?:Groups|Curves)[ \\t]+[\"']?([\\w:.-]{1,300})",
+      "anchor": "any",
+      "list": { "kind": "tls-groups", "order": "ordered" }
+    },
+    {
+      "id": "haproxy.default-curves",
+      "languages": ["config"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\bssl-default-(?:bind|server)-curves[ \\t]+([\\w:.-]{1,300})",
+      "anchor": "any",
+      "list": { "kind": "tls-groups", "order": "ordered" }
+    },
+    {
+      "id": "haproxy.bind-curves",
+      "languages": ["config"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\b(?:bind|server)[ \\t][^\\n]{0,400}?[ \\t]curves[ \\t]+([\\w:.-]{1,300})",
+      "anchor": "any",
+      "list": { "kind": "tls-groups", "order": "ordered" }
+    },
+    {
+      "id": "envoy.ecdh-curves",
+      "languages": ["yaml", "json"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "\\becdh_curves[\"']?[ \\t]*:[ \\t]*(\\[[^\\]\\n]{0,300}\\]|(?:[ \\t]*\\r?\\n[ \\t]*-[ \\t]*[\"']?[\\w-]{1,40}[\"']?){1,16})",
+      "anchor": "any",
+      "list": { "kind": "tls-groups", "order": "ordered" }
+    },
+    {
+      "id": "openssl.conf-groups",
+      "languages": ["config"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "(?:^|\\n)[ \\t]*(?:Groups|Curves)[ \\t]*=[ \\t]*([\\w:.,?*\\/ \\t-]{1,300})",
+      "anchor": "any",
+      "list": { "kind": "tls-groups", "order": "ordered" },
+      "skip": true
+    },
+    {
+      "id": "caddy.curves",
+      "languages": ["config"],
+      "imports": [],
+      "algorithm": "$1",
+      "usage": "key-exchange",
+      "confidence": "confirmed",
+      "pattern": "(?:^|\\n)[ \\t]*curves[ \\t]+([\\w \\t-]{1,300})",
+      "anchor": "any",
+      "list": { "kind": "tls-groups", "order": "ordered" },
+      "skip": true,
+      "paths": "(?:^|\\/)Caddyfile$"
+    }
+  ],
+  "titles": {
+    "js.node-crypto.generate-key-pair": "RSA, DSA or EC key pair generated with node:crypto",
+    "js.node-crypto.generate-key-pair-signature": "Signing key pair generated with node:crypto",
+    "js.node-crypto.generate-key-pair-key-exchange": "Key agreement key pair generated with node:crypto",
+    "js.node-crypto.create-sign": "Signature made or checked with node:crypto createSign or createVerify",
+    "js.node-crypto.create-ecdh": "ECDH key agreement with node:crypto",
+    "js.node-crypto.public-encrypt": "RSA encryption with node:crypto",
+    "js.node-crypto.diffie-hellman": "Finite-field Diffie-Hellman with node:crypto",
+    "js.node-crypto.diffie-hellman-keys": "Key agreement with node:crypto diffieHellman",
+    "js.webcrypto.rsa-oaep": "RSA-OAEP encryption with WebCrypto",
+    "js.webcrypto.signature": "Signature algorithm used with WebCrypto",
+    "js.webcrypto.key-agreement": "Key agreement algorithm used with WebCrypto",
+    "js.jose.signature-alg": "Asymmetric JWS algorithm used with jose",
+    "js.jose.key-management-alg": "Asymmetric JWE key management algorithm used with jose",
+    "js.jsonwebtoken.asymmetric-alg": "Asymmetric JWT algorithm used with jsonwebtoken",
+    "js.node-forge.rsa-generate": "RSA key pair generated with node-forge",
+    "js.node-forge.ed25519": "Ed25519 used with node-forge",
+    "js.elliptic.ec": "Elliptic-curve key used with elliptic",
+    "js.elliptic.eddsa": "Ed25519 used with elliptic",
+    "js.noble-curves.weierstrass": "Elliptic-curve signature or key agreement with @noble/curves",
+    "js.noble-curves.ed25519": "EdDSA signature with @noble/curves",
+    "js.noble-curves.x25519": "X25519 or X448 key agreement with @noble/curves",
+    "js.noble-post-quantum.ml-kem": "ML-KEM used with @noble/post-quantum",
+    "js.noble-post-quantum.ml-dsa": "ML-DSA used with @noble/post-quantum",
+    "js.tweetnacl.box": "X25519 key agreement with tweetnacl",
+    "js.tweetnacl.sign": "Ed25519 signature with tweetnacl",
+    "python.cryptography.rsa-generate": "RSA key generated with cryptography",
+    "python.cryptography.ec-generate": "Elliptic-curve key generated with cryptography",
+    "python.cryptography.ecdh": "ECDH key agreement with cryptography",
+    "python.cryptography.ecdsa": "ECDSA signature with cryptography",
+    "python.cryptography.ed25519": "EdDSA key used with cryptography",
+    "python.cryptography.x25519": "X25519 or X448 key agreement with cryptography",
+    "python.cryptography.dh": "Finite-field Diffie-Hellman with cryptography",
+    "python.cryptography.dsa": "DSA key generated with cryptography",
+    "python.cryptography.rsa-oaep": "RSA-OAEP encryption with cryptography",
+    "python.pycryptodome.rsa": "RSA key used with PyCryptodome",
+    "python.pycryptodome.ecc": "Elliptic-curve key used with PyCryptodome",
+    "python.pycryptodome.dsa": "DSA key used with PyCryptodome",
+    "python.pycryptodome.pkcs1-oaep": "RSA-OAEP encryption with PyCryptodome",
+    "python.pycryptodome.rsa-signature": "RSA signature with PyCryptodome",
+    "python.paramiko.key": "SSH key used with paramiko",
+    "python.ecdsa.signing-key": "ECDSA key used with the ecdsa package",
+    "python.rsa.newkeys": "RSA key generated with the rsa package",
+    "python.rsa.encrypt": "RSA encryption with the rsa package",
+    "python.rsa.sign": "RSA signature with the rsa package",
+    "python.pyjwt.asymmetric-alg": "Asymmetric JWT algorithm used with PyJWT",
+    "go.crypto-rsa.generate-key": "RSA key generated with crypto/rsa",
+    "go.crypto-rsa.encrypt": "RSA encryption with crypto/rsa",
+    "go.crypto-rsa.sign": "RSA signature with crypto/rsa",
+    "go.crypto-ecdsa.generate-key": "ECDSA key generated with crypto/ecdsa",
+    "go.crypto-ecdsa.sign": "ECDSA signature with crypto/ecdsa",
+    "go.crypto-ecdh.curve": "ECDH or X25519 key agreement with crypto/ecdh",
+    "go.crypto-ed25519": "Ed25519 used with crypto/ed25519",
+    "go.crypto-mlkem": "ML-KEM used with crypto/mlkem",
+    "go.crypto-tls.curve-preferences": "TLS key exchange groups set in tls.Config.CurvePreferences",
+    "go.x-crypto-ssh.key": "SSH key parsed or used with x/crypto/ssh",
+    "go.x-crypto-ssh.key-exchanges": "SSH key exchange methods set with x/crypto/ssh",
+    "go.x-crypto-ssh.host-key-algorithms": "SSH host key algorithms set with x/crypto/ssh",
+    "go.x-crypto-curve25519": "X25519 key agreement with x/crypto/curve25519",
+    "go.jwt.signing-method": "Asymmetric JWT signing method used with golang-jwt",
+    "jvm.jca.key-pair-generator": "Key pair generated with KeyPairGenerator",
+    "jvm.jca.key-factory": "Key loaded with KeyFactory",
+    "jvm.jca.signature": "Signature algorithm requested from the JCA",
+    "jvm.jca.key-agreement": "Key agreement algorithm requested from the JCA",
+    "jvm.jca.cipher-rsa": "RSA or ECIES encryption requested from the JCA",
+    "jvm.jca.kem": "Key encapsulation requested from the JCA",
+    "jvm.jca.ec-gen-parameter-spec": "Elliptic curve named in ECGenParameterSpec",
+    "jvm.bouncycastle.key-pair-generator": "Key pair generated with BouncyCastle",
+    "jvm.bouncycastle.post-quantum": "Post-quantum key pair generated with BouncyCastle",
+    "jvm.jwt.asymmetric-alg": "Asymmetric JWT algorithm used with jjwt or Nimbus JOSE",
+    "rust.rsa.private-key": "RSA key created or loaded with the rsa crate",
+    "rust.rsa.encrypt": "RSA encryption with the rsa crate",
+    "rust.elliptic-curves.ecdsa": "ECDSA with the p256, p384, p521 or k256 crate",
+    "rust.elliptic-curves.ecdh": "ECDH with the p256, p384, p521 or k256 crate",
+    "rust.ring.rsa-signature": "RSA signature with ring or aws-lc-rs",
+    "rust.ring.ecdsa-signature": "ECDSA signature with ring or aws-lc-rs",
+    "rust.ring.ed25519": "Ed25519 signature with ring or aws-lc-rs",
+    "rust.ring.agreement": "Key agreement with ring or aws-lc-rs",
+    "rust.aws-lc-rs.ml-kem": "ML-KEM used with aws-lc-rs",
+    "rust.rustls.kx-groups": "TLS key exchange groups set on a rustls CryptoProvider",
+    "rust.rustls.post-quantum": "Hybrid key exchange enabled with rustls-post-quantum",
+    "rust.ed25519-dalek": "Ed25519 key used with ed25519-dalek",
+    "rust.x25519-dalek": "X25519 key agreement with x25519-dalek",
+    "rust.openssl.rsa-generate": "RSA key generated with the openssl crate",
+    "rust.openssl.ec-key": "Elliptic-curve key created with the openssl crate",
+    "rust.ml-kem": "ML-KEM used with the ml-kem crate",
+    "c.openssl.rsa-generate": "RSA key generated with OpenSSL",
+    "c.openssl.rsa-encrypt": "RSA encryption with OpenSSL",
+    "c.openssl.rsa-sign": "RSA signature with OpenSSL",
+    "c.openssl.ec-key": "Elliptic-curve key created with OpenSSL EC_KEY",
+    "c.openssl.ecdh": "ECDH key agreement with OpenSSL",
+    "c.openssl.ecdsa": "ECDSA signature with OpenSSL",
+    "c.openssl.dh": "Finite-field Diffie-Hellman with OpenSSL",
+    "c.openssl.evp-pkey-id": "Key type named by an OpenSSL EVP_PKEY constant",
+    "c.openssl.evp-pkey-name": "Key type named in an OpenSSL EVP_PKEY call",
+    "c.openssl.groups-list": "TLS key exchange groups set with OpenSSL",
+    "csharp.rsa": "RSA key created with System.Security.Cryptography",
+    "csharp.ecdsa": "ECDSA key created with System.Security.Cryptography",
+    "csharp.ecdh": "ECDH key created with System.Security.Cryptography",
+    "csharp.dsa": "DSA key created with System.Security.Cryptography",
+    "csharp.ml-kem": "ML-KEM used with System.Security.Cryptography",
+    "csharp.ml-dsa": "ML-DSA or SLH-DSA used with System.Security.Cryptography",
+    "ruby.openssl.pkey-rsa": "RSA key created with OpenSSL::PKey",
+    "ruby.openssl.pkey-ec": "Elliptic-curve key created with OpenSSL::PKey",
+    "ruby.openssl.pkey-dsa-dh": "DSA or Diffie-Hellman key created with OpenSSL::PKey",
+    "ruby.openssl.generate-key": "Key generated with OpenSSL::PKey.generate_key",
+    "ruby.jwt.asymmetric-alg": "Asymmetric JWT algorithm used with the jwt gem",
+    "ruby.ed25519": "Ed25519 key used with the ed25519 gem",
+    "php.openssl.pkey-new": "Key pair generated with openssl_pkey_new",
+    "php.openssl.public-encrypt": "RSA encryption with the openssl extension",
+    "php.openssl.sign": "Signature made or checked with the openssl extension",
+    "php.sodium.box": "X25519 key agreement with the sodium extension",
+    "php.sodium.sign": "Ed25519 signature with the sodium extension",
+    "php.phpseclib.key": "Key created or loaded with phpseclib",
+    "swift.cryptokit.nist-signing": "ECDSA key used with CryptoKit",
+    "swift.cryptokit.nist-key-agreement": "ECDH key used with CryptoKit",
+    "swift.cryptokit.curve25519-signing": "Ed25519 key used with CryptoKit",
+    "swift.cryptokit.curve25519-key-agreement": "X25519 key used with CryptoKit",
+    "swift.cryptokit.ml-kem": "ML-KEM key used with CryptoKit",
+    "swift.cryptokit.ml-dsa": "ML-DSA key used with CryptoKit",
+    "swift.cryptokit.x-wing": "X-Wing hybrid KEM key used with CryptoKit",
+    "swift.security.key-type": "Key type named for the Security framework",
+    "shell.openssl.genrsa": "RSA key generated with openssl genrsa",
+    "shell.openssl.genpkey": "Key generated with openssl genpkey",
+    "shell.openssl.req-newkey": "Certificate request with a new key from openssl req",
+    "shell.openssl.ecparam": "Elliptic-curve key or parameters from openssl ecparam",
+    "shell.openssl.dhparam": "Diffie-Hellman parameters from openssl dhparam",
+    "shell.ssh-keygen": "SSH key generated with ssh-keygen",
+    "shell.keytool": "Key pair generated with keytool",
+    "ssh.kex-algorithms": "SSH key exchange methods set with KexAlgorithms",
+    "ssh.host-key-algorithms": "SSH host key algorithms set with HostKeyAlgorithms",
+    "ssh.pubkey-accepted-algorithms": "SSH user key algorithms set with PubkeyAcceptedAlgorithms",
+    "ssh.host-key-file": "SSH host key named in sshd_config",
+    "nginx.ssl-ecdh-curve": "TLS key exchange groups set with nginx ssl_ecdh_curve",
+    "apache.ssl-openssl-conf-cmd": "TLS key exchange groups set with Apache SSLOpenSSLConfCmd",
+    "haproxy.default-curves": "TLS key exchange groups set with HAProxy ssl-default-bind-curves",
+    "haproxy.bind-curves": "TLS key exchange groups set on an HAProxy bind or server line",
+    "envoy.ecdh-curves": "TLS key exchange groups set with Envoy ecdh_curves",
+    "openssl.conf-groups": "TLS key exchange groups set in an OpenSSL configuration file",
+    "caddy.curves": "TLS key exchange groups set with Caddy curves",
+    "artifact.x509-certificate": "X.509 certificate",
+    "artifact.pem-public-key": "Public key in PEM",
+    "artifact.pem-certificate-request": "Certificate signing request",
+    "artifact.pem-private-key": "Private key committed in PEM",
+    "artifact.openssh-public-key": "OpenSSH public key",
+    "artifact.ssh-authorized-key": "Key in authorized_keys",
+    "artifact.ssh-known-host": "Host key in known_hosts",
+    "k8s.cert-manager.private-key-algorithm": "Private key algorithm of a cert-manager Certificate",
+    "k8s.cert-manager.default-private-key": "cert-manager Certificate with the default RSA 2048 key",
+    "terraform.crypto-attribute": "Algorithm set on a Terraform resource",
+    "manifest.package-json": "Cryptography library in package.json",
+    "manifest.go-mod": "Cryptography library in go.mod",
+    "manifest.requirements-txt": "Cryptography library in a requirements file",
+    "manifest.pyproject-toml": "Cryptography library in pyproject.toml",
+    "manifest.cargo-toml": "Cryptography library in Cargo.toml",
+    "manifest.pom-xml": "Cryptography library in pom.xml",
+    "manifest.gradle": "Cryptography library in a Gradle build file"
+  },
+  "extensions": {
+    "js": "js",
+    "mjs": "js",
+    "cjs": "js",
+    "jsx": "js",
+    "ts": "js",
+    "mts": "js",
+    "cts": "js",
+    "tsx": "js",
+    "vue": "js",
+    "svelte": "js",
+    "py": "python",
+    "pyw": "python",
+    "go": "go",
+    "java": "java",
+    "gradle": "java",
+    "kt": "kotlin",
+    "kts": "kotlin",
+    "rs": "rust",
+    "c": "c",
+    "h": "c",
+    "cc": "cpp",
+    "cpp": "cpp",
+    "cxx": "cpp",
+    "hpp": "cpp",
+    "hh": "cpp",
+    "hxx": "cpp",
+    "cs": "csharp",
+    "rb": "ruby",
+    "rake": "ruby",
+    "gemspec": "ruby",
+    "php": "php",
+    "phtml": "php",
+    "swift": "swift",
+    "sh": "shell",
+    "bash": "shell",
+    "zsh": "shell",
+    "ksh": "shell",
+    "dockerfile": "dockerfile",
+    "mk": "makefile",
+    "tf": "hcl",
+    "hcl": "hcl",
+    "tfvars": "hcl",
+    "yml": "yaml",
+    "yaml": "yaml",
+    "json": "json",
+    "jsonc": "json",
+    "toml": "toml",
+    "xml": "xml",
+    "csproj": "xml",
+    "conf": "config",
+    "cnf": "config",
+    "cfg": "config",
+    "ini": "config",
+    "properties": "config",
+    "env": "config",
+    "pem": "text",
+    "crt": "text",
+    "cer": "text",
+    "der": "text",
+    "key": "text",
+    "pub": "text",
+    "csr": "text",
+    "p8": "text",
+    "pk8": "text"
+  },
+  "names": {
+    "Dockerfile": "dockerfile",
+    "Containerfile": "dockerfile",
+    "Makefile": "makefile",
+    "makefile": "makefile",
+    "GNUmakefile": "makefile",
+    "Gemfile": "ruby",
+    "Rakefile": "ruby",
+    "Caddyfile": "config",
+    "go.mod": "gomod",
+    "sshd_config": "sshconfig",
+    "ssh_config": "sshconfig",
+    "authorized_keys": "text",
+    "authorized_keys2": "text",
+    "known_hosts": "text",
+    "known_hosts2": "text",
+    "ssh_known_hosts": "text",
+    ".env": "config"
+  },
+  "families": {
+    "js": "c-like",
+    "go": "c-like",
+    "java": "c-like",
+    "kotlin": "c-like",
+    "rust": "c-like",
+    "c": "c-like",
+    "cpp": "c-like",
+    "csharp": "c-like",
+    "swift": "c-like",
+    "php": "c-like",
+    "gomod": "c-like",
+    "python": "python",
+    "ruby": "ruby",
+    "shell": "shell",
+    "dockerfile": "shell",
+    "makefile": "shell",
+    "hcl": "hcl",
+    "yaml": "hash-comment",
+    "toml": "hash-comment",
+    "config": "hash-comment",
+    "sshconfig": "hash-comment",
+    "requirements": "hash-comment",
+    "text": "hash-comment",
+    "xml": "xml",
+    "json": "plain"
+  },
+  "excluded": [
+    "node_modules",
+    "vendor",
+    ".git",
+    "bower_components",
+    "jspm_packages",
+    ".terraform",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "site-packages",
+    ".tox",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".gradle",
+    "Pods",
+    ".yarn",
+    ".pnpm-store",
+    "dist",
+    "target"
+  ],
+  "lockfiles": [
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "deno.lock",
+    "Cargo.lock",
+    "go.sum",
+    "go.work.sum",
+    "poetry.lock",
+    "Pipfile.lock",
+    "uv.lock",
+    "pdm.lock",
+    "composer.lock",
+    "Gemfile.lock",
+    "flake.lock",
+    ".terraform.lock.hcl",
+    "packages.lock.json",
+    "gradle.lockfile",
+    "Podfile.lock",
+    "Package.resolved",
+    "mix.lock",
+    "pubspec.lock"
+  ],
+  "libraries": {
+    "npm": {
+      "node-forge": "Classical public key",
+      "node-rsa": "RSA",
+      "jsrsasign": "Classical public key",
+      "elliptic": "EC",
+      "secp256k1": "secp256k1",
+      "@noble/curves": "Classical public key",
+      "@noble/secp256k1": "secp256k1",
+      "@noble/ed25519": "Ed25519",
+      "tweetnacl": "Classical public key",
+      "libsodium-wrappers": "Classical public key",
+      "jsonwebtoken": "Classical public key",
+      "jose": "unknown",
+      "openpgp": "unknown",
+      "ssh2": "Classical public key",
+      "@noble/post-quantum": "ML-KEM",
+      "mlkem": "ML-KEM",
+      "crystals-kyber": "ML-KEM"
+    },
+    "go": {
+      "golang.org/x/crypto": "unknown",
+      "github.com/golang-jwt/jwt": "Classical public key",
+      "github.com/go-jose/go-jose": "Classical public key",
+      "github.com/lestrrat-go/jwx": "Classical public key",
+      "github.com/cloudflare/circl": "unknown",
+      "github.com/open-quantum-safe/liboqs-go": "ML-KEM",
+      "filippo.io/mlkem768": "ML-KEM-768",
+      "filippo.io/edwards25519": "Ed25519"
+    },
+    "pypi": {
+      "cryptography": "unknown",
+      "pyopenssl": "unknown",
+      "pycryptodome": "Classical public key",
+      "pycryptodomex": "Classical public key",
+      "paramiko": "Classical public key",
+      "ecdsa": "ECDSA",
+      "rsa": "RSA",
+      "pyjwt": "Classical public key",
+      "python-jose": "Classical public key",
+      "pynacl": "Classical public key",
+      "liboqs-python": "ML-KEM",
+      "pqcrypto": "ML-KEM"
+    },
+    "cargo": {
+      "rsa": "RSA",
+      "p256": "P-256",
+      "p384": "P-384",
+      "p521": "P-521",
+      "k256": "secp256k1",
+      "ecdsa": "ECDSA",
+      "ed25519-dalek": "Ed25519",
+      "x25519-dalek": "X25519",
+      "curve25519-dalek": "X25519",
+      "ring": "Classical public key",
+      "jsonwebtoken": "Classical public key",
+      "rustls": "unknown",
+      "aws-lc-rs": "unknown",
+      "openssl": "unknown",
+      "rustls-post-quantum": "X25519MLKEM768",
+      "ml-kem": "ML-KEM",
+      "ml-dsa": "ML-DSA",
+      "slh-dsa": "SLH-DSA",
+      "pqcrypto": "ML-KEM",
+      "oqs": "ML-KEM"
+    },
+    "maven": {
+      "org.bouncycastle:bc*": "unknown",
+      "io.jsonwebtoken:jjwt*": "Classical public key",
+      "com.nimbusds:nimbus-jose-jwt": "Classical public key",
+      "com.auth0:java-jwt": "Classical public key",
+      "org.openquantumsafe:liboqs-java": "ML-KEM"
+    }
+  },
+  "terraform": {
+    "aws_kms_key": {
+      "customer_master_key_spec": {
+        "role": "stored-key",
+        "values": {
+          "RSA_2048": "RSA-2048",
+          "RSA_3072": "RSA-3072",
+          "RSA_4096": "RSA-4096",
+          "ECC_NIST_P256": "EC-P256",
+          "ECC_NIST_P384": "EC-P384",
+          "ECC_NIST_P521": "EC-P521",
+          "ECC_SECG_P256K1": "EC-secp256k1",
+          "ECC_NIST_EDWARDS25519": "Ed25519",
+          "SM2": "SM2",
+          "SYMMETRIC_DEFAULT": "AES-256",
+          "HMAC_224": "HMAC-SHA224",
+          "HMAC_256": "HMAC-SHA256",
+          "HMAC_384": "HMAC-SHA384",
+          "HMAC_512": "HMAC-SHA512",
+          "ML_DSA_44": "ML-DSA-44",
+          "ML_DSA_65": "ML-DSA-65",
+          "ML_DSA_87": "ML-DSA-87",
+          "ML_KEM_512": "ML-KEM-512",
+          "ML_KEM_768": "ML-KEM-768",
+          "ML_KEM_1024": "ML-KEM-1024"
+        }
+      }
+    },
+    "aws_api_gateway_domain_name": {
+      "security_policy": {
+        "role": "tls-policy",
+        "values": {
+          "TLS_1_0": ["ECDHE", "RSA"],
+          "TLS_1_2": ["ECDHE", "RSA"],
+          "SecurityPolicy_TLS13_1_3_2025_09": ["ECDHE"],
+          "SecurityPolicy_TLS13_1_3_FIPS_2025_09": ["ECDHE"],
+          "SecurityPolicy_TLS13_1_2_2021_06": ["ECDHE", "RSA"],
+          "SecurityPolicy_TLS13_1_2_PQ_2025_09": ["X25519MLKEM768", "ECDHE", "RSA"],
+          "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09": ["X25519MLKEM768", "ECDHE"],
+          "SecurityPolicy_TLS13_1_2_FIPS_PQ_2025_09": ["X25519MLKEM768", "ECDHE"],
+          "SecurityPolicy_TLS13_1_2_FIPS_PFS_PQ_2025_09": ["X25519MLKEM768", "ECDHE"],
+          "SecurityPolicy_TLS13_1_2_Ext2_PQ_2025_09": ["X25519MLKEM768", "ECDHE"],
+          "SecurityPolicy_TLS13_1_2_Ext2_FIPS_PQ_2025_09": ["X25519MLKEM768", "ECDHE"],
+          "SecurityPolicy_TLS13_2025_EDGE": ["ECDHE"],
+          "SecurityPolicy_TLS12_PFS_2025_EDGE": ["ECDHE"],
+          "SecurityPolicy_TLS12_2018_EDGE": ["ECDHE", "RSA"]
+        }
+      }
+    },
+    "cloudflare_zone": { "name": { "role": "endpoint" } },
+    "google_compute_ssl_policy": {
+      "post_quantum_key_exchange": {
+        "role": "kex-setting",
+        "values": {
+          "DEFAULT": ["X25519MLKEM768", "x25519", "secp256r1", "secp384r1"],
+          "ENABLED": ["X25519MLKEM768", "x25519", "secp256r1", "secp384r1"],
+          "DEFERRED": ["x25519", "secp256r1", "secp384r1"]
+        }
+      }
+    },
+    "vultr_ssh_key": { "ssh_key": { "role": "ssh-key" } },
+    "civo_ssh_key": { "public_key": { "role": "ssh-key" } },
+    "bunnynet_pullzone_hostname": { "name": { "role": "endpoint" } }
+  }
+}

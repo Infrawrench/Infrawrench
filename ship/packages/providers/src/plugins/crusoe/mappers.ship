@@ -1,0 +1,492 @@
+import { jsonValue } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf, toUpper, toLower, stripPrefix
+} from "std/str"
+import { round, finite, pow, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, Dict, includes } from "std/collections"
+
+export func pluginId() string { return "crusoe" }
+
+export func makeInstance(opts: Json) Json {
+    nowIso := isoFromMillis(now())
+    accountId := opts.text("accountId")
+    typeId := opts.text("typeId")
+    extId := opts.text("externalId")
+    created := opts.text("createdAt") != "" ? opts.text("createdAt") : nowIso
+    outputs := opts.get("outputs").kind() == "object" ? opts.get("outputs") : Json {}
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + extId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: opts.text("displayName"),
+        fields: opts.get("fields"),
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId: extId,
+        createdAt: created,
+        updatedAt: nowIso,
+        lastSyncedAt: nowIso
+    }
+    if opts.text("parentResourceId") != "" {
+        inst = inst.set("parentResourceId", jsonValue(opts.text("parentResourceId")))
+    }
+    return inst
+}
+
+export func scopedId(projectId: string, id: string) string {
+    return projectId + "/" + id
+}
+
+export func externalOf(resourceId: string) string {
+    first := indexOf(resourceId, ":")
+    if first < 0 { return resourceId }
+    rest := substring(resourceId, first + 1, len(resourceId))
+    second := indexOf(rest, ":")
+    if second < 0 { return resourceId }
+    return substring(rest, second + 1, len(rest))
+}
+
+export func parseScopedId(resourceIdOrExternal: string) Json {
+    ext := externalOf(resourceIdOrExternal)
+    slash := indexOf(ext, "/")
+    if slash <= 0 || slash == len(ext) - 1 {
+        return Json {
+            "ok": false,
+            "error": "Crusoe plugin: cannot parse resource id \"" + resourceIdOrExternal + "\""
+        }
+    }
+    return Json {
+        "ok": true,
+        projectId: substring(ext, 0, slash),
+        id: substring(ext, slash + 1, len(ext))
+    }
+}
+
+export func normalizeVmState(raw: string) string {
+    if raw == "STATE_RUNNING" { return "running" }
+    if raw == "STATE_RUNNING_DEGRADED" { return "degraded" }
+    if raw == "STATE_SHUTOFF" || raw == "STATE_SHUTDOWN" { return "stopped" }
+    if raw == "STATE_PAUSED" || raw == "STATE_PMSUSPENDED" { return "paused" }
+    if raw == "STATE_CRASHED" || raw == "STATE_BLOCKED" { return "crashed" }
+    if raw == "STATE_DEFINING" || raw == "STATE_RESOURCING_LOCATION" || raw == "STATE_RESOURCING_AGENT" {
+        return "provisioning"
+    }
+    return "unknown"
+}
+
+export func parseSizeGib(size: string) number {
+    if size == "" { return 0 }
+    matches := findMatches("^\\s*([\\d.]+)\\s*([KMGTP]i?B)?\\s*$", "i", size).list()
+    if matches.length == 0 { return 0 }
+    parts := matches[0].list()
+    if parts.length < 2 { return 0 }
+    n := parseNumber(parts[1].asText())
+    if !finite(n) { return 0 }
+    rawUnit := parts.length > 2 && parts[2].kind() == "string" && parts[2].asText() != "" ? parts[2].asText() : "B"
+    unit := toUpper(rawUnit)
+    var factor = 0
+    if unit == "B" { factor = 1 / pow(1024, 3) }
+    else if unit == "KIB" || unit == "KB" { factor = 1 / pow(1024, 2) }
+    else if unit == "MIB" || unit == "MB" { factor = 1 / 1024 }
+    else if unit == "GIB" || unit == "GB" { factor = 1 }
+    else if unit == "TIB" || unit == "TB" { factor = 1024 }
+    else if unit == "PIB" || unit == "PB" { factor = pow(1024, 2) }
+    return round(n * factor * 100) / 100
+}
+
+export func splitList(value: string) string[] {
+    if value == "" { return [] }
+    var out: string[] = []
+    for line in split(value, "\n") {
+        for part in split(line, ",") {
+            t := trim(part)
+            if t != "" { out.push(t) }
+        }
+    }
+    return out
+}
+
+func joinNonEmpty(values: string[]) string {
+    var kept: string[] = []
+    for v in values {
+        if v != "" { kept.push(v) }
+    }
+    return join(kept, ", ")
+}
+
+func jsonTextArray(arr: Json) string[] {
+    var out: string[] = []
+    for item in arr.list() {
+        t := item.asText()
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+export func formatFirewallTargets(targets: Json[]) string {
+    var vals: string[] = []
+    for t in targets {
+        v := t.text("cidr") != "" ? t.text("cidr") : t.text("resource_id")
+        if v != "" { vals.push(v) }
+    }
+    return join(vals, ", ")
+}
+
+export func parseFirewallTargets(value: string) Json[] {
+    var out: Json[] = []
+    for v in splitList(value) {
+        if testPattern("^[\\d.:/a-fA-F]+$", "", v) && testPattern("[.:]", "", v) {
+            out.push(Json { cidr: v })
+        } else {
+            out.push(Json { resource_id: v })
+        }
+    }
+    return out
+}
+
+export func mapProject(p: Json, accountId: string, orgs: Dict<Json>) Json {
+    pid := p.text("id")
+    orgId := p.text("organization_id")
+    org := orgId != "" ? orgs.getOr(orgId, Json {}) : Json {}
+    resObj := p.get("resources")
+    return makeInstance(Json {
+        accountId,
+        typeId: "project",
+        externalId: pid,
+        displayName: p.text("name") != "" ? p.text("name") : pid,
+        fields: Json {
+            name: p.text("name"),
+            organizationName: org.text("name"),
+            organizationId: orgId,
+            vmCount: resObj.get("instances").num("count"),
+            diskCount: resObj.get("disks").num("count"),
+            networkCount: resObj.get("vpc_networks").num("count")
+        }
+    })
+}
+
+export func mapVm(vm: Json, projectId: string, accountId: string, types: Dict<Json>) Json {
+    nics := vm.rows("network_interfaces")
+    nic := nics.length > 0 ? nics[0] : Json {}
+    ips := nic.rows("ips")
+    ip := ips.length > 0 ? ips[0] : Json {}
+    vmTypeKey := vm.text("type")
+    vmType := vmTypeKey != "" ? types.getOr(vmTypeKey, Json {}) : Json {}
+    var diskIds: string[] = []
+    for d in vm.rows("disks") {
+        if d.text("id") != "" { diskIds.push(d.text("id")) }
+    }
+    vmId := vm.text("id")
+    return makeInstance(Json {
+        accountId,
+        typeId: "vm",
+        externalId: scopedId(projectId, vmId),
+        displayName: vm.text("name") != "" ? vm.text("name") : vmId,
+        fields: Json {
+            name: vm.text("name"),
+            state: normalizeVmState(vm.text("state")),
+            "type": vmTypeKey,
+            location: vm.text("location"),
+            projectId,
+            billingType: vm.text("billing_type"),
+            reservationId: vm.text("reservation_id"),
+            gpuType: vmType.text("gpu_type"),
+            gpuCount: vmType.num("num_gpu"),
+            vcpus: vmType.num("cpu_cores"),
+            memoryGb: vmType.num("memory_gb"),
+            diskIds: join(diskIds, ", "),
+            subnetId: nic.text("subnet"),
+            networkId: nic.text("network"),
+            publicIpType: ip.get("public_ipv4").text("type"),
+            rawState: vm.text("state"),
+            createdAt: vm.text("created_at")
+        },
+        outputs: Json {
+            publicIp: ip.get("public_ipv4").text("address"),
+            privateIp: ip.get("private_ipv4").text("address"),
+            dnsName: nic.text("external_dns_name")
+        },
+        parentResourceId: projectId != "" ? accountId + ":project:" + projectId : "",
+        createdAt: vm.text("created_at")
+    })
+}
+
+export func mapDisk(d: Json, projectId: string, accountId: string) Json {
+    attached := d.rows("attached_to")
+    var vmIds: string[] = []
+    var attTypes: string[] = []
+    for a in attached {
+        vid := a.text("vm_id")
+        if vid != "" { vmIds.push(vid) }
+        at := a.text("attachment_type")
+        if at != "" && !includes(attTypes, at) { attTypes.push(at) }
+    }
+    did := d.text("id")
+    return makeInstance(Json {
+        accountId,
+        typeId: "disk",
+        externalId: scopedId(projectId, did),
+        displayName: d.text("name") != "" ? d.text("name") : did,
+        fields: Json {
+            name: d.text("name"),
+            sizeGib: parseSizeGib(d.text("size")),
+            "type": d.text("type"),
+            location: d.text("location"),
+            projectId,
+            attachedVmIds: join(vmIds, ", "),
+            attachmentType: join(attTypes, ", "),
+            blockSize: d.num("block_size"),
+            serialNumber: d.text("serial_number"),
+            createdAt: d.text("created_at")
+        },
+        outputs: Json { dnsName: d.text("dns_name") },
+        parentResourceId: projectId != "" ? accountId + ":project:" + projectId : "",
+        createdAt: d.text("created_at")
+    })
+}
+
+export func mapSnapshot(s: Json, projectId: string, accountId: string) Json {
+    sizeVal := s.get("size")
+    var bytes = 0
+    if sizeVal.kind() == "number" { bytes = sizeVal.asNum() }
+    else if sizeVal.kind() == "string" && sizeVal.asText() != "" {
+        p := parseNumber(sizeVal.asText())
+        if finite(p) { bytes = p }
+    }
+    sizeGib := finite(bytes) ? round((bytes / pow(1024, 3)) * 100) / 100 : 0
+    sid := s.text("id")
+    return makeInstance(Json {
+        accountId,
+        typeId: "snapshot",
+        externalId: scopedId(projectId, sid),
+        displayName: s.text("name") != "" ? s.text("name") : sid,
+        fields: Json {
+            name: s.text("name"),
+            sizeGib,
+            sourceDiskId: s.text("created_from"),
+            projectId,
+            createdAt: s.text("created_at")
+        },
+        parentResourceId: projectId != "" ? accountId + ":project:" + projectId : "",
+        createdAt: s.text("created_at")
+    })
+}
+
+export func mapNetwork(n: Json, projectId: string, accountId: string) Json {
+    nid := n.text("id")
+    return makeInstance(Json {
+        accountId,
+        typeId: "vpc-network",
+        externalId: scopedId(projectId, nid),
+        displayName: n.text("name") != "" ? n.text("name") : nid,
+        fields: Json {
+            name: n.text("name"),
+            cidr: n.text("cidr"),
+            subnetIds: join(jsonTextArray(n.get("subnets")), ", "),
+            gatewayId: n.text("gateway"),
+            projectId
+        },
+        parentResourceId: projectId != "" ? accountId + ":project:" + projectId : ""
+    })
+}
+
+export func mapSubnet(s: Json, projectId: string, accountId: string) Json {
+    nats := s.rows("nat_gateways")
+    var natIps: string[] = []
+    for g in nats {
+        ip := g.text("public_ipv4_address")
+        if ip != "" { natIps.push(ip) }
+    }
+    sid := s.text("id")
+    return makeInstance(Json {
+        accountId,
+        typeId: "vpc-subnet",
+        externalId: scopedId(projectId, sid),
+        displayName: s.text("name") != "" ? s.text("name") : sid,
+        fields: Json {
+            name: s.text("name"),
+            cidr: s.text("cidr"),
+            location: s.text("location"),
+            networkId: s.text("vpc_network_id"),
+            natGateway: nats.length > 0,
+            natPublicIp: join(natIps, ", "),
+            projectId
+        },
+        parentResourceId: projectId != "" ? accountId + ":project:" + projectId : ""
+    })
+}
+
+export func mapFirewallRule(r: Json, projectId: string, accountId: string) Json {
+    rid := r.text("id")
+    return makeInstance(Json {
+        accountId,
+        typeId: "firewall-rule",
+        externalId: scopedId(projectId, rid),
+        displayName: r.text("name") != "" ? r.text("name") : rid,
+        fields: Json {
+            name: r.text("name"),
+            networkId: r.text("vpc_network_id"),
+            direction: r.text("direction"),
+            action: r.text("action"),
+            state: r.text("state"),
+            protocols: join(jsonTextArray(r.get("protocols")), ", "),
+            sources: formatFirewallTargets(r.rows("sources")),
+            sourcePorts: join(jsonTextArray(r.get("source_ports")), ", "),
+            destinations: formatFirewallTargets(r.rows("destinations")),
+            destinationPorts: join(jsonTextArray(r.get("destination_ports")), ", "),
+            projectId
+        },
+        parentResourceId: projectId != "" ? accountId + ":project:" + projectId : ""
+    })
+}
+
+export func mapSshKey(k: Json, accountId: string) Json {
+    kid := k.text("id")
+    return makeInstance(Json {
+        accountId,
+        typeId: "ssh-key",
+        externalId: kid,
+        displayName: k.text("name") != "" ? k.text("name") : kid,
+        fields: Json {
+            name: k.text("name"),
+            fingerprint: k.get("fingerprints").text("sha256"),
+            publicKey: k.text("public_key"),
+            createdAt: k.text("created_at")
+        },
+        createdAt: k.text("created_at")
+    })
+}
+
+export func mapCluster(c: Json, projectId: string, accountId: string) Json {
+    cid := c.text("id")
+    dnsName := c.text("dns_name")
+    return makeInstance(Json {
+        accountId,
+        typeId: "kubernetes-cluster",
+        externalId: scopedId(projectId, cid),
+        displayName: c.text("name") != "" ? c.text("name") : cid,
+        fields: Json {
+            name: c.text("name"),
+            state: c.text("state"),
+            version: c.text("version"),
+            location: c.text("location"),
+            projectId,
+            nodePoolIds: join(jsonTextArray(c.get("node_pools")), ", "),
+            dnsName,
+            private: c.flag("private"),
+            subnetId: c.text("subnet_id"),
+            clusterCidr: c.text("cluster_cidr"),
+            serviceCidr: c.text("service_cluster_ip_range"),
+            routingMode: c.text("routing_mode"),
+            addOns: join(jsonTextArray(c.get("add_ons")), ", "),
+            createdAt: c.text("created_at")
+        },
+        outputs: Json { clusterEndpoint: dnsName != "" ? "https://" + dnsName : "" },
+        parentResourceId: projectId != "" ? accountId + ":project:" + projectId : "",
+        createdAt: c.text("created_at")
+    })
+}
+
+export func mapNodePool(np: Json, projectId: string, accountId: string) Json {
+    issues := np.get("health").rows("issues")
+    var issueMsgs: string[] = []
+    for iss in issues {
+        msg := iss.text("message") != "" ? iss.text("message") : iss.text("code")
+        issueMsgs.push(msg)
+    }
+    health := issues.length > 0 ? join(issueMsgs, "; ") : "healthy"
+    auto := np.get("autoscaling_config")
+    rawState := np.text("state")
+    normState := toLower(stripPrefix(rawState, "STATE_"))
+    npId := np.text("id")
+    clusterId := np.text("cluster_id")
+    return makeInstance(Json {
+        accountId,
+        typeId: "node-pool",
+        externalId: scopedId(projectId, npId),
+        displayName: np.text("name") != "" ? np.text("name") : npId,
+        fields: Json {
+            name: np.text("name"),
+            clusterId,
+            "type": np.text("type"),
+            count: np.num("count"),
+            currentCount: np.num("current"),
+            autoscaling: auto.flag("enabled"),
+            minNodes: auto.num("min_node_size"),
+            maxNodes: auto.num("max_node_size"),
+            state: normState,
+            health,
+            subnetId: np.text("subnet_id"),
+            reservationId: np.text("reservation_id"),
+            publicIpType: np.text("public_ip_type"),
+            instanceIds: join(jsonTextArray(np.get("instance_ids")), ", "),
+            projectId
+        },
+        parentResourceId: clusterId != "" ? accountId + ":kubernetes-cluster:" + scopedId(projectId, clusterId) : "",
+        createdAt: np.text("created_at")
+    })
+}
+
+export func mapLoadBalancer(lb: Json, projectId: string, accountId: string) Json {
+    listeners := lb.rows("listen_ports_and_backends")
+    var listenPorts: string[] = []
+    var backends: string[] = []
+    for l in listeners {
+        if l.num("listen_port") != 0 {
+            listenPorts.push("" + l.num("listen_port"))
+        }
+        for b in l.rows("backends") {
+            ip := b.text("ip") != "" ? b.text("ip") : "?"
+            port := b.get("port").present() ? b.get("port").asText() : "?"
+            st := b.text("status") != "" ? " (" + b.text("status") + ")" : ""
+            backends.push(ip + ":" + port + st)
+        }
+    }
+    lbid := lb.text("id")
+    return makeInstance(Json {
+        accountId,
+        typeId: "load-balancer",
+        externalId: scopedId(projectId, lbid),
+        displayName: lb.text("name") != "" ? lb.text("name") : lbid,
+        fields: Json {
+            name: lb.text("name"),
+            location: lb.text("location"),
+            protocol: lb.text("protocol"),
+            networkId: lb.text("vpc_id"),
+            listenPorts: joinNonEmpty(listenPorts),
+            backends: join(backends, ", "),
+            projectId
+        },
+        outputs: Json { vip: lb.text("vip") },
+        parentResourceId: projectId != "" ? accountId + ":project:" + projectId : ""
+    })
+}
+
+export func mapReservation(r: Json, organizationId: string, accountId: string) Json {
+    quantity := r.num("quantity")
+    used := r.num("used_quantity")
+    util := quantity > 0 ? round((used / quantity) * 1000) / 10 : 0
+    prodLine := r.text("product_line")
+    return makeInstance(Json {
+        accountId,
+        typeId: "reservation",
+        externalId: organizationId + "/" + r.text("id"),
+        displayName: (prodLine != "" ? prodLine : "Reservation") + " × " + quantity,
+        fields: Json {
+            productLine: prodLine,
+            reservationType: r.text("reservation_type"),
+            quantity,
+            usedQuantity: used,
+            utilizationPercent: util,
+            locations: join(jsonTextArray(r.get("locations")), ", "),
+            projectIds: join(jsonTextArray(r.get("projects")), ", "),
+            vmIds: join(jsonTextArray(r.get("vm_ids")), ", "),
+            contractStartDate: r.text("contract_start_date"),
+            contractEndDate: r.text("contract_end_date"),
+            organizationId
+        }
+    })
+}

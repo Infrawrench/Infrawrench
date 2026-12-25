@@ -1,0 +1,52 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { measureText } from "std/app"
+
+func Option(id: string, label: string, detail: string, checked: bool, choose: (next: string) => void) {
+    return (
+        <label htmlFor={"policy-" + id} class={"flex cursor-pointer items-start gap-2 rounded-lg border px-3 py-2 " + (checked ? "border-accent bg-accent-muted/40" : "border-border hover:bg-surface-sunken")}>
+            <input type="radio" name="t3-policy-rollout" id={"policy-" + id} ariaLabel={label} checked={checked} onChange={(on: bool) => { if on { choose(id) } }} class="mt-0.5" />
+            <div class="flex flex-col flex-1 min-w-0 text-xs">
+                <span class="font-medium text-on-surface">{label}</span>
+                <span class="text-on-surface-muted whitespace-normal">{detail}</span>
+            </div>
+        </label>
+    )
+}
+
+export func Rollout(count: string, selected: string, narrow: bool, choose: (next: string) => void) {
+    return (
+        <div class="shrink-0 flex flex-col gap-2 border-t border-border px-4 py-3" role="radiogroup" ariaLabel="When existing servers apply the change">
+            <span class="text-xs font-medium text-on-surface">{"Existing T3 Code servers (" + count + ") apply the change"}</span>
+            <div class="grid gap-2" gridColumns={narrow ? 1 : 2}>
+                <Option id="restart" checked={selected == "restart"} choose={choose}
+                    label="Now, restarting T3 Code" detail="Interrupts running agent turns, terminals and connected apps." />
+                <Option id="next-restart" checked={selected == "next-restart"} choose={choose}
+                    label="At their next restart" detail="Installed now; each server keeps its current policy until T3 Code restarts." />
+            </div>
+            {selected == "" ? (<span class="text-xs text-on-surface-muted">Choose when existing servers apply the change to save it.</span>) : null}
+        </div>
+    )
+}
+
+export func issuesHeight(issues: string[], failure: string, width: number) number {
+    if issues.length == 0 && failure == "" { return 0 }
+    var height = failure == "" ? 21 : 41
+    for issue in issues {
+        size := measureText(jsonField(issue,"text"),12,400)
+        height = height + 30 + (size > width - 52 ? 16 : 0)
+    }
+    return height > 160 ? 160 : height
+}
+
+export func Issues(issues: string[], failure: string, height: number) {
+    return (
+        <div class="flex flex-col gap-1 shrink-0 overflow-y-auto border-t border-border px-4 py-3" role="alert" pixelHeight={height}>
+            {issues.map((issue) => (
+                <div class={"shrink-0 rounded border px-2 py-1 text-xs whitespace-normal " + (jsonField(issue,"level") == "error" ? "border-red-500/30 bg-red-500/10 text-danger" : "border-amber-500/30 bg-amber-500/10 text-warning")}>
+                    {jsonField(issue,"text")}
+                </div>
+            ))}
+            {failure != "" ? (<span class="shrink-0 text-xs text-danger whitespace-normal">{failure}</span>) : null}
+        </div>
+    )
+}

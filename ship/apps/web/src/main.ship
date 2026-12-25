@@ -1,0 +1,38 @@
+// `@infrawrench/ship-web` — Browser Web Entry (`surface/web`)
+// Mounts the EXACT SAME modular `@infrawrench/ship-ui` component tree into the DOM,
+// except at the few addresses that have a page of their own.
+
+import { render } from "surface/web"
+import { currentPath } from "std/router"
+import { configureApp } from "std/app"
+import { InfrawrenchApp } from "@infrawrench/ship-ui"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { pageAt } from "./pages"
+import { AdminPage } from "./Admin"
+import { ClaimPage } from "./Claim"
+import { InvitePage } from "./Invite"
+import { LinkAgentsPage } from "./LinkAgents"
+import { OnboardingPage } from "./Onboarding"
+import { SharePage } from "./Share"
+import { StatusPage } from "./Status"
+import { addStyles } from "./styles"
+
+func Page(name: string, subject: string) {
+    if name == "onboarding" { return <OnboardingPage /> }
+    if name == "invite" { return <InvitePage token={subject} /> }
+    if name == "claim" { return <ClaimPage /> }
+    if name == "link-agents" { return <LinkAgentsPage /> }
+    if name == "admin" { return <AdminPage /> }
+    if name == "share" { return <SharePage token={subject} /> }
+    return <StatusPage slug={subject} />
+}
+
+func App() {
+    page := pageAt(currentPath())
+    if page.name == "" { return <InfrawrenchApp isDesktop={false} /> }
+    _ready := configureApp("Infrawrench", "infrawrench", cloudBaseUrl())
+    addStyles()
+    return <Page name={page.name} subject={page.key} />
+}
+
+mounted := render(<App />, "#app")

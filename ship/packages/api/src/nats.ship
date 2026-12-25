@@ -1,0 +1,914 @@
+import { Bytes, bytesOf, concatBytes, fromBase64, utf8 } from "std/bytes"
+import { compareText, includes, sorted } from "std/collections"
+import { digestBytes, ed25519Public, ed25519Sign, randomBytesHex } from "std/crypto"
+import { jsonValue, readJson } from "std/json"
+import { finite, floor, max, min, parseNumber } from "std/math"
+import { TcpConn, tcpReadExact, tcpReadLine, tcpStartTls, tcpWrite } from "std/net"
+import { testPattern } from "std/regex"
+import { contains, endsWith, indexOf, join, lastIndexOf, len, replace, split, startsWith, substring, toLower, toUpper, trim } from "std/str"
+import { decodeUrlComponent } from "std/url"
+import { isoFromMillis, now, isoMillis } from "std/time"
+import { ClientReply, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { Endpoint, hostAndPort, onEndpoint } from "@infrawrench/ship-providers/drivers/endpoints"
+
+// NATS, one connection for each call, with JetStream and the key-value and
+// object stores built on it. The cluster's own list of other servers is not
+// followed, because only the ones the account names have been checked.
+
+const AUTH = "natsauth:"
+const MOST = 1000
+const PREVIEW = 1048576
+const LARGEST = 67108864
+const WAIT_MS = 10000
+
+func bad(message: string) ClientReply { return ClientReply.Err(message, 400) }
+
+// Servers --------------------------------------------------------------------
+
+struct Server {
+    to: Endpoint
+    tls: bool
+    // Whether a password was given, or a name alone, which is then a token.
+    named: bool
+    secret: bool
+}
+
+func serversOf(raw: string) Server[] {
+    var out: Server[] = []
+    for part in split(replace(replace(replace(raw, ",", " "), "\n", " "), "\t", " "), " ") {
+        token := trim(part)
+        if token == "" { continue }
+        mark := indexOf(token, "://")
+        scheme := mark >= 0 ? toLower(substring(token, 0, mark)) : "nats"
+        var rest = mark >= 0 ? substring(token, mark + 3, len(token)) : token
+        if indexOf(rest, "/") >= 0 { rest = substring(rest, 0, indexOf(rest, "/")) }
+        at := lastIndexOf(rest, "@")
+        login := at < 0 ? "" : substring(rest, 0, at)
+        colon := indexOf(login, ":")
+        to := hostAndPort(substring(rest, at + 1, len(rest)), 4222)
+        to.user = decodeUrlComponent(colon < 0 ? login : substring(login, 0, colon))
+        to.password = colon < 0 ? "" : decodeUrlComponent(substring(login, colon + 1, len(login)))
+        if scheme != "nats" && scheme != "tls" { to.problem = "unsupported NATS URL scheme \"" + scheme + "\"" }
+        out.push(Server { to, tls: scheme == "tls", named: at >= 0, secret: colon >= 0 })
+    }
+    return out
+}
+
+func described(servers: Server[]) string {
+    var out: string[] = []
+    for s in servers { out.push((contains(s.to.host, ":") ? "[" + s.to.host + "]" : s.to.host) + ":" + s.to.port) }
+    return join(out, ", ")
+}
+
+// Keys -----------------------------------------------------------------------
+
+const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+func base32(b: Bytes) string {
+    var out = ""
+    var held = 0
+    var bits = 0
+    var i = 0
+    for i < b.size() {
+        held = held * 256 + b.at(i)
+        bits = bits + 8
+        for bits >= 5 {
+            bits = bits - 5
+            at := held >> bits & 31
+            out = out + substring(LETTERS, at, at + 1)
+        }
+        held = held & (1 << bits) - 1
+        i = i + 1
+    }
+    if bits > 0 {
+        at := held << 5 - bits & 31
+        out = out + substring(LETTERS, at, at + 1)
+    }
+    return out
+}
+
+func unbase32(text: string) Bytes {
+    var out: number[] = []
+    var held = 0
+    var bits = 0
+    var i = 0
+    for i < len(text) {
+        at := indexOf(LETTERS, substring(text, i, i + 1))
+        if at < 0 { return bytesOf([256]) }
+        held = held * 32 + at
+        bits = bits + 5
+        if bits >= 8 {
+            bits = bits - 8
+            out.push(held >> bits & 255)
+            held = held & (1 << bits) - 1
+        }
+        i = i + 1
+    }
+    return bytesOf(out)
+}
+
+func crc16(b: Bytes) number {
+    var crc = 0
+    var i = 0
+    for i < b.size() {
+        crc = crc ^ (b.at(i) << 8)
+        var turn = 0
+        for turn < 8 {
+            crc = (crc & 32768) != 0 ? (crc << 1 ^ 4129) & 65535 : crc << 1 & 65535
+            turn = turn + 1
+        }
+        i = i + 1
+    }
+    return crc
+}
+
+struct NKey {
+    seed: Bytes
+    public: string
+    problem: string
+}
+
+func keyOf(text: string) NKey {
+    raw := unbase32(toUpper(trim(text)))
+    broken := NKey { seed: raw, public: "", problem: "The NKey seed is not valid. It starts with SU and is 58 characters long." }
+    if raw.size() != 36 || (raw.at(0) & 248) != 144 { return broken }
+    sum := crc16(raw.slice(0, 34))
+    if raw.at(34) != sum % 256 || raw.at(35) != floor(sum / 256) { return broken }
+    seed := raw.slice(2, 34)
+    kind := (raw.at(0) & 7) << 5 | raw.at(1) >> 3
+    body := concatBytes([bytesOf([kind]), ed25519Public(seed)])
+    check := crc16(body)
+    return NKey { seed, public: base32(concatBytes([body, bytesOf([check % 256, floor(check / 256)])])), problem: "" }
+}
+
+// The text between a -----BEGIN … line and the next line of dashes.
+func section(text: string, name: string) string {
+    start := indexOf(text, "BEGIN " + name)
+    if start < 0 { return "" }
+    var out = ""
+    var inside = false
+    for line in split(substring(text, start, len(text)), "\n") {
+        if startsWith(trim(line), "---") { break }
+        if inside { out = out + trim(line) }
+        inside = true
+    }
+    return out
+}
+
+func urlBase64(b: Bytes) string { return replace(replace(b.base64(), "+", "-"), "/", "_") }
+
+// Talking --------------------------------------------------------------------
+
+struct Message {
+    // Which subscription it came through. A stream delivers under the subject
+    // the message was stored with, so that does not tell.
+    sid: string
+    subject: string
+    reply: string
+    status: number
+    headers: Json
+    data: Bytes
+    problem: string
+}
+
+func nothing(problem: string) Message { return Message { sid: "", subject: "", reply: "", status: 0, headers: Json {}, data: utf8(""), problem } }
+
+struct Link {
+    conn: TcpConn
+    inbox: string
+    next: number
+    info: Json
+    // Arrived while something else was being waited for.
+    held: Message[]
+}
+
+func readHeaders(b: Bytes) Message {
+    out := nothing("")
+    lines := split(b.text(), "\r\n")
+    // NATS/1.0 503 No Responders
+    status := parseNumber(split(trim(substring(lines[0], 8, len(lines[0]))), " ")[0])
+    out.status = finite(status) ? status : 0
+    var headers = Json {}
+    for i, line := range lines {
+        at := indexOf(line, ":")
+        if i == 0 || at < 1 { continue }
+        name := substring(line, 0, at)
+        value := trim(substring(line, at + 1, len(line)))
+        headers = headers.set(name, headers.get(name).present() ? headers.text(name) + ", " + value : value)
+    }
+    out.headers = headers
+    return out
+}
+
+func send(link: Link, parts: Bytes[]) string { return match tcpWrite(link.conn, concatBytes(parts)) { ok(_) => "", err(e) => e.message, } }
+
+// The next message, PONG as a message without a subject, or a problem.
+func receive(link: Link) Message {
+    for true {
+        line := match tcpReadLine(link.conn, 1048576) { ok(b) => Message { sid: "", subject: b.text(), reply: "", status: 0, headers: Json {}, data: b, problem: "" }, err(e) => nothing(e.message), }
+        if line.problem != "" { return line }
+        words := split(line.subject, " ")
+        verb := toUpper(words[0])
+        if verb == "PING" {
+            sent := send(link, [utf8("PONG\r\n")])
+            if sent != "" { return nothing(sent) }
+        } else if verb == "PONG" { return nothing("") } else if verb == "-ERR" { return nothing(replace(trim(substring(line.subject, 4, len(line.subject))), "'", "")) } else if verb == "MSG" || verb == "HMSG" {
+            total := parseNumber(words[words.length - 1])
+            head := verb == "HMSG" ? parseNumber(words[words.length - 2]) : 0
+            if !finite(total) || !finite(head) || total > LARGEST || head > total { return nothing("The server's message could not be read") }
+            body := match tcpReadExact(link.conn, total + 2) { ok(b) => Message { sid: "", subject: "", reply: "", status: 0, headers: Json {}, data: b, problem: "" }, err(e) => nothing(e.message), }
+            if body.problem != "" { return body }
+            var out = head > 0 ? readHeaders(body.data.slice(0, head)) : nothing("")
+            out.subject = words[1]
+            out.sid = words[2]
+            out.reply = words.length == (verb == "HMSG" ? 6 : 5) ? words[3] : ""
+            out.data = body.data.slice(head, total)
+            return out
+        }
+    }
+    return nothing("")
+}
+
+// The reply to a request, or what a subscription brings.
+func waitFor(link: Link, sid: string, subject: string) Message {
+    fits := (m: Message) => m.sid == sid && (subject == "" || m.subject == subject)
+    var kept: Message[] = []
+    var found: Message[] = []
+    for m in link.held { if fits(m) && found.length == 0 { found.push(m) } else { kept.push(m) } }
+    link.held = kept
+    if found.length > 0 { return found[0] }
+    for true {
+        m := receive(link)
+        if m.problem != "" || fits(m) { return m }
+        if m.sid != "" { link.held.push(m) }
+    }
+    return nothing("")
+}
+
+// What cannot be part of a subject would be read as another command.
+func subjectProblem(subject: string) string {
+    if !testPattern("^[^\\s\\x00-\\x1f\\x7f]+$", "", subject) || startsWith(subject, ".") || endsWith(subject, ".") || contains(subject, "..") { return "\"" + subject + "\" is not a valid subject" }
+    return ""
+}
+
+func headerBlock(headers: Json) string {
+    if headers.keys().length == 0 { return "" }
+    var out = "NATS/1.0\r\n"
+    for key in headers.keys() { out = out + key + ": " + headers.text(key) + "\r\n" }
+    return out + "\r\n"
+}
+
+func publish(link: Link, subject: string, reply: string, headers: Json, data: Bytes) string {
+    wrong := subjectProblem(subject)
+    if wrong != "" { return wrong }
+    most := link.info.num("max_payload")
+    head := utf8(headerBlock(headers))
+    if most > 0 && head.size() + data.size() > most { return "The message is larger than the server's limit of " + most + " bytes" }
+    address := subject + (reply != "" ? " " + reply : "")
+    line := head.size() > 0 ? "HPUB " + address + " " + head.size() + " " + (head.size() + data.size()) : "PUB " + address + " " + data.size()
+    return send(link, [utf8(line + "\r\n"), head, data, utf8("\r\n")])
+}
+
+func request(link: Link, subject: string, headers: Json, data: Bytes) Message {
+    link.next = link.next + 1
+    reply := link.inbox + "." + link.next
+    sent := publish(link, subject, reply, headers, data)
+    if sent != "" { return nothing(sent) }
+    m := waitFor(link, "1", reply)
+    if m.problem == "" && m.status == 503 { return nothing(startsWith(subject, "$JS") ? "JetStream is not enabled for this account or server." : "no responders") }
+    return m
+}
+
+// Connecting -----------------------------------------------------------------
+
+func enter(link: Link, server: Server, all: Server[], auth: Json) string {
+    first := match tcpReadLine(link.conn, 1048576) { ok(b) => b, err(e) => utf8("!" + e.message), }
+    opening := first.text()
+    if startsWith(opening, "!") { return substring(opening, 1, len(opening)) }
+    if !startsWith(toUpper(opening), "INFO ") { return "The server does not speak the NATS protocol" }
+    link.info = readJson(trim(substring(opening, 5, len(opening))))
+    info := link.info
+
+    var must = server.tls || auth.text("cert") != "" || auth.text("key") != ""
+    for s in all { if s.tls { must = true } }
+    offered := info.flag("tls_required") || info.flag("tls_available")
+    if must && !offered { return "The server does not support TLS, which this account asks for" }
+    // An authority entered for the monitoring port does not force it here.
+    if info.flag("tls_required") || offered && (must || auth.text("ca") != "" || auth.text("servername") != "") {
+        opts := Json { caCert: auth.text("ca"), clientCert: auth.text("cert"), clientKey: auth.text("key"), serverName: auth.text("servername") }
+        problem := match tcpStartTls(link.conn, opts) { ok(_) => "", err(e) => e.message, }
+        if problem != "" { return "NATS TLS verification failed: " + problem + ". Add the server's CA under CA Certificate, or set the TLS server name when connecting through a tunnel." }
+    }
+
+    var hello = Json { verbose: false, pedantic: false, lang: "ship", version: "1.0.0", name: "infrawrench", protocol: 1, headers: true, no_responders: true, tls_required: false, echo: true }
+    seed := auth.text("creds") != "" ? section(auth.text("creds"), "USER NKEY SEED") : auth.text("nkeySeed")
+    if auth.text("creds") != "" {
+        jwt := section(auth.text("creds"), "NATS USER JWT")
+        if jwt == "" || seed == "" { return "The .creds file must hold a user JWT and an NKey seed" }
+        hello = hello.set("jwt", jwt)
+    }
+    if seed != "" {
+        key := keyOf(seed)
+        if key.problem != "" { return key.problem }
+        hello = hello.set("nkey", key.public)
+        if info.text("nonce") != "" { hello = hello.set("sig", replace(urlBase64(ed25519Sign(key.seed, utf8(info.text("nonce")))), "=", "")) }
+    }
+    if auth.text("token") != "" { hello = hello.set("auth_token", auth.text("token")) } else if auth.text("user") != "" { hello = hello.set("user", auth.text("user")).set("pass", auth.text("pass")) } else if seed == "" {
+        for s in all {
+            if !s.named { continue }
+            hello = s.secret ? hello.set("user", s.to.user).set("pass", s.to.password) : hello.set("auth_token", s.to.user)
+            break
+        }
+    }
+    sent := send(link, [utf8("CONNECT " + hello.encode() + "\r\nPING\r\n")])
+    if sent != "" { return sent }
+    met := receive(link)
+    if met.problem != "" { return met.problem }
+    return send(link, [utf8("SUB " + link.inbox + ".* 1\r\n")])
+}
+
+func explained(message: string, servers: Server[]) string {
+    lower := toLower(message)
+    if contains(lower, "authorization violation") || contains(lower, "authentication") { return "NATS rejected the credentials at " + described(servers) + ". Check the user and password, token, NKey seed or .creds file on this account." }
+    if contains(lower, "permissions violation") { return "NATS denied the operation for this user: " + message }
+    return message
+}
+
+struct Tried { reached: bool }
+
+func onNats(raw: string, auth: Json, wait: number, run: async (link: Link) => ClientReply) ClientReply {
+    servers := serversOf(raw)
+    if servers.length == 0 { return bad("NATS driver: no server URL on this account") }
+    var last = bad("")
+    for server in servers {
+        tried := Tried { reached: false }
+        unreachable := (_message: string) => "Cannot connect to NATS at " + described(servers) + ". Check that the client port (4222) is reachable; for a server on a private network, add an SSH tunnel to this account."
+        last = onEndpoint("NATS host", server.to, Json { connectTimeoutMs: 8000, timeoutMs: wait }, unreachable, (conn: TcpConn) => {
+            tried.reached = true
+            link := Link { conn, inbox: "_INBOX." + randomBytesHex(11), next: 0, info: Json {}, held: [] }
+            problem := enter(link, server, servers, auth)
+            return problem != "" ? bad(explained(problem, servers)) : run(link)
+        })
+        if tried.reached { break }
+    }
+    return match last { ClientReply.Err(message, status) => ClientReply.Err(explained(message, servers), status), _ => last, }
+}
+
+// JetStream ------------------------------------------------------------------
+
+func api(link: Link, subject: string, body: Json) ClientReply {
+    m := request(link, "$JS.API." + subject, Json {}, utf8(body.kind() == "object" && body.keys().length > 0 ? body.encode() : ""))
+    if m.problem != "" { return bad(m.problem) }
+    answer := readJson(m.data.text())
+    refused := answer.get("error")
+    // The code of the error, in place of a status, for those who look for one.
+    if refused.kind() == "object" { return ClientReply.Err(refused.text("description"), refused.num("err_code")) }
+    return answer.kind() == "object" ? ClientReply.Ok(answer) : bad("JetStream's answer could not be read")
+}
+
+func named(kind: string, name: string) string {
+    if name == "" { return "NATS driver: " + kind + " is required" }
+    return testPattern("^[^\\s.*>/\\\\\\x00-\\x1f]+$", "", name) ? "" : "\"" + name + "\" is not a valid " + kind
+}
+
+func fixed(stream: Json) Json {
+    var config = stream.get("config")
+    for flag in ["sealed", "deny_delete", "deny_purge", "allow_rollup_hdrs"] { config = config.set(flag, config.flag(flag)) }
+    return stream.set("config", config)
+}
+
+func streamReply(reply: ClientReply) ClientReply { return replyOk(reply) ? ClientReply.Ok(fixed(replyJson(reply))) : reply }
+
+func pages(link: Link, subject: string, key: string) ClientReply {
+    var out: Json[] = []
+    for true {
+        reply := api(link, subject, Json { offset: out.length })
+        if !replyOk(reply) { return reply }
+        items := replyJson(reply).rows(key)
+        for item in items { if out.length < MOST { out.push(key == "streams" ? fixed(item) : item) } }
+        if items.length == 0 || out.length >= MOST || out.length >= replyJson(reply).num("total") { break }
+    }
+    return ClientReply.Ok(jsonValue(out))
+}
+
+func merged(old: Json, change: Json) Json {
+    var out = old
+    for key in change.keys() { out = out.set(key, change.get(key)) }
+    return out
+}
+
+func moment(stamp: string) string {
+    dot := indexOf(stamp, ".")
+    if dot < 0 { return isoFromMillis(isoMillis(stamp)) }
+    var end = dot + 1
+    for end < len(stamp) && contains("0123456789", substring(stamp, end, end + 1)) { end = end + 1 }
+    millis := substring(substring(stamp, dot + 1, end) + "000", 0, 3)
+    return isoFromMillis(isoMillis(substring(stamp, 0, dot) + "." + millis + substring(stamp, end, len(stamp))))
+}
+
+struct Stored {
+    seq: number
+    subject: string
+    time: string
+    headers: Json
+    data: Bytes
+    found: bool
+    problem: string
+}
+
+func lost(found: bool, problem: string) Stored { return Stored { seq: 0, subject: "", time: "", headers: Json {}, data: utf8(""), found, problem } }
+
+func stored(link: Link, stream: string, which: Json) Stored {
+    return match api(link, "STREAM.MSG.GET." + stream, which) {
+        ClientReply.Err(message, code) => lost(false, code == 10037 ? "" : message),
+        ClientReply.Ok(answer) => {
+            m := answer.get("message")
+            data := m.text("data") != "" ? fromBase64(m.text("data")) : utf8("")
+            headers := m.text("hdrs") != "" ? readHeaders(fromBase64(m.text("hdrs"))).headers : Json {}
+            return Stored { seq: m.num("seq"), subject: m.text("subject"), time: moment(m.text("time")), headers, data, found: true, problem: "" }
+        },
+        ClientReply.Void => lost(false, ""),
+    }
+}
+
+func shown(data: Bytes, into: Json) Json { return data.validUtf8() ? into.set("data", data.text()).set("encoding", "utf8") : into.set("data", data.base64()).set("encoding", "base64") }
+func headed(headers: Json, into: Json) Json { return headers.keys().length > 0 ? into.set("headers", headers) : into }
+
+// The messages of a stream that match, read by a consumer of our own.
+func consume(link: Link, stream: string, filter: string, policy: string, headersOnly: bool, limit: number) Reading {
+    name := "infrawrench_" + randomBytesHex(8)
+    // Two words after the inbox, which the replies' subscription leaves alone.
+    link.next = link.next + 1
+    sid := "" + (link.next + 1)
+    deliver := link.inbox + ".d." + sid
+    ready := send(link, [utf8("SUB " + deliver + " " + sid + "\r\n")])
+    if ready != "" { return Reading { items: [], problem: ready } }
+    config := Json { name, deliver_policy: policy, ack_policy: "none", replay_policy: "instant", filter_subject: filter, headers_only: headersOnly, deliver_subject: deliver, max_deliver: 1, mem_storage: true, num_replicas: 1, inactive_threshold: 30000000000 }
+    made := api(link, "CONSUMER.CREATE." + stream + "." + name + "." + filter, Json { stream_name: stream, config, action: "create" })
+    var out: Stored[] = []
+    refused := match made { ClientReply.Err(message, _) => message, _ => "", }
+    if refused != "" { return Reading { items: out, problem: refused } }
+    var problem = ""
+    // What was waiting when the consumer began, including what is on its way.
+    var left = replyJson(made).num("num_pending") + replyJson(made).get("delivered").num("consumer_seq")
+    for left > 0 && out.length < limit {
+        m := waitFor(link, sid, "")
+        if m.problem != "" {
+            problem = m.problem
+            break
+        }
+        if m.status > 0 { continue }
+        // $JS.ACK.stream.consumer.delivered.seq.seq.time.pending, or with a
+        // domain and an account before the stream.
+        words := split(m.reply, ".")
+        at := words.length == 9 ? 0 : 2
+        if words.length < 9 + at { continue }
+        out.push(Stored { seq: parseNumber(words[5 + at]), subject: m.subject, time: isoFromMillis(floor(parseNumber(words[7 + at]) / 1000000)), headers: m.headers, data: m.data, found: true, problem: "" })
+        left = parseNumber(words[8 + at])
+    }
+    link.held = []
+    if problem == "" {
+        _stopped := send(link, [utf8("UNSUB " + sid + "\r\n")])
+        _gone := api(link, "CONSUMER.DELETE." + stream + "." + name, Json {})
+    }
+    return Reading { items: out, problem }
+}
+
+struct Reading {
+    items: Stored[]
+    problem: string
+}
+
+func summary(m: Stored) Json { return Json { seq: m.seq, subject: m.subject, time: m.time, size: m.data.size() } }
+
+// Newest first, or from the oldest when only some subjects are wanted.
+func listMessages(link: Link, stream: string, o: Json) ClientReply {
+    limit := min(max(o.get("limit").kind() == "number" ? floor(o.num("limit")) : 50, 1), 200)
+    info := api(link, "STREAM.INFO." + stream, Json {})
+    if !replyOk(info) { return info }
+    state := replyJson(info).get("state")
+    var items: Json[] = []
+    if state.num("messages") == 0 { return ClientReply.Ok(Json { items }) }
+    first := state.num("first_seq")
+    last := state.num("last_seq")
+    asked := o.get("cursor").kind() == "number"
+    answer := (next: number, more: bool) => {
+        out := Json { items: jsonValue(items) }
+        return ClientReply.Ok(more ? out.set("nextCursor", next) : out)
+    }
+    if o.text("subject") != "" {
+        var seq = asked ? max(o.num("cursor"), first) : first
+        for items.length < limit && seq <= last {
+            m := stored(link, stream, Json { seq, next_by_subj: o.text("subject") })
+            if m.problem != "" { return bad(m.problem) }
+            if !m.found { break }
+            items.push(summary(m))
+            seq = m.seq + 1
+        }
+        return answer(seq, items.length == limit && seq <= last)
+    }
+    var seq = asked ? min(o.num("cursor"), last) : last
+    var budget = limit * 4
+    for items.length < limit && seq >= first && budget > 0 {
+        m := stored(link, stream, Json { seq })
+        if m.problem != "" { return bad(m.problem) }
+        if m.found { items.push(summary(m)) }
+        seq = seq - 1
+        budget = budget - 1
+    }
+    return answer(seq, seq >= first)
+}
+
+func jetPublish(link: Link, subject: string, headers: Json, data: Bytes) ClientReply {
+    m := request(link, subject, headers, data)
+    if m.problem == "no responders" { return bad("No stream captures the subject \"" + subject + "\"") }
+    if m.problem != "" { return bad(m.problem) }
+    ack := readJson(m.data.text())
+    if ack.get("error").kind() == "object" { return bad(ack.get("error").text("description")) }
+    return ack.text("stream") != "" ? ClientReply.Ok(ack) : bad("The answer did not come from a stream")
+}
+
+// The key-value store --------------------------------------------------------
+
+func bucketProblem(name: string) string {
+    if name == "" { return "NATS driver: bucket name is required" }
+    return testPattern("^[-A-Za-z0-9_]+$", "", name) ? "" : "invalid bucket name: " + name
+}
+
+func keyProblem(key: string, search: bool) string {
+    if key == "" { return "NATS driver: key is required" }
+    fine := testPattern(search ? "^[-/=.>*A-Za-z0-9_]+$" : "^[-/=.A-Za-z0-9_]+$", "", key) && !startsWith(key, ".") && !endsWith(key, ".") && !contains(key, "..")
+    return fine ? "" : "invalid key: " + key
+}
+
+func operation(headers: Json) string {
+    if headers.text("Nats-Marker-Reason") == "MaxAge" { return "PURGE" }
+    return headers.text("KV-Operation") != "" ? headers.text("KV-Operation") : "PUT"
+}
+
+func entry(bucket: string, m: Stored) Json {
+    op := operation(m.headers)
+    prefix := "$KV." + bucket + "."
+    out := Json { key: substring(m.subject, len(prefix), len(m.subject)), revision: m.seq, operation: op, created: m.time, size: m.data.size() }
+    return op == "PUT" ? shown(m.data, out) : out
+}
+
+func keyValue(link: Link, cmd: string, word: (i: number) => string) ClientReply {
+    bucket := word(0)
+    wrong := bucketProblem(bucket)
+    if wrong != "" { return bad(wrong) }
+    stream := "KV_" + bucket
+    prefix := "$KV." + bucket + "."
+    if cmd == "kv-delete" {
+        reply := api(link, "STREAM.DELETE." + stream, Json {})
+        return replyOk(reply) ? ClientReply.Ok(Json { ok: replyJson(reply).flag("success") }) : reply
+    }
+    if cmd == "kv-create" { return createBucket(link, stream, [prefix + ">"], word(1), true) }
+    if cmd == "kv-keys" || cmd == "kv-history" {
+        search := word(1) != "" ? word(1) : ">"
+        unfit := keyProblem(search, true)
+        if unfit != "" { return bad(unfit) }
+        asked := parseNumber(word(2))
+        limit := finite(asked) && asked >= 1 ? floor(asked) : (cmd == "kv-keys" ? MOST : 100)
+        if cmd == "kv-keys" {
+            got := consume(link, stream, prefix + search, "last_per_subject", true, 100000)
+            if got.problem != "" { return bad(got.problem) }
+            var keys: string[] = []
+            for m in got.items { if operation(m.headers) == "PUT" && keys.length < min(limit, 10000) { keys.push(substring(m.subject, len(prefix), len(m.subject))) } }
+            return ClientReply.Ok(jsonValue(sorted(keys, compareText)))
+        }
+        got := consume(link, stream, prefix + search, "all", false, 5000)
+        if got.problem != "" { return bad(got.problem) }
+        var out: Json[] = []
+        var i = got.items.length - 1
+        for i >= 0 && out.length < min(limit, 1000) {
+            out.push(entry(bucket, got.items[i]))
+            i = i - 1
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+    key := word(1)
+    unfit := keyProblem(key, false)
+    if unfit != "" { return bad(unfit) }
+    subject := prefix + key
+    if cmd == "kv-get" {
+        revision := parseNumber(word(2))
+        m := stored(link, stream, word(2) != "" && revision > 0 ? Json { seq: revision } : Json { last_by_subj: subject })
+        if m.problem != "" { return bad(m.problem) }
+        return ClientReply.Ok(m.found && m.subject == subject ? entry(bucket, m) : jsonValue(null))
+    }
+    if cmd == "kv-put" {
+        reply := jetPublish(link, subject, Json {}, utf8(word(2)))
+        return replyOk(reply) ? ClientReply.Ok(Json { revision: replyJson(reply).num("seq") }) : reply
+    }
+    purge := word(2) == "1" || word(2) == "true"
+    headers := purge ? Json { "KV-Operation": "PURGE", "Nats-Rollup": "sub" } : Json { "KV-Operation": "DEL" }
+    reply := jetPublish(link, subject, headers, utf8(""))
+    return replyOk(reply) ? ClientReply.Ok(Json { ok: true }) : reply
+}
+
+// A bucket is a stream set up in a certain way. One that exists is kept.
+func createBucket(link: Link, stream: string, subjects: string[], raw: string, kv: bool) ClientReply {
+    o := raw == "" ? Json {} : readJson(raw)
+    if o.kind() != "object" { return bad("NATS driver: bucket options is not valid JSON") }
+    number := (key: string, usual: number) => o.get(key).kind() == "number" ? o.num(key) : usual
+    var config = Json { name: stream, subjects, storage: o.text("storage") != "" ? o.text("storage") : "file", retention: "limits", discard: "new", max_bytes: number("max_bytes", -1), num_replicas: number("replicas", 1), allow_direct: true, allow_rollup_hdrs: true }
+    // Milliseconds for one and nanoseconds for the other, as in the libraries.
+    config = config.set("max_age", number("ttl", 0) * (kv ? 1000000 : 1))
+    if o.text("description") != "" { config = config.set("description", o.text("description")) }
+    if o.get("compression").kind() == "boolean" { config = config.set("compression", o.flag("compression") ? "s2" : "none") }
+    if kv { config = config.set("max_msgs_per_subject", number("history", 1)).set("max_msg_size", number("maxValueSize", -1)) }
+    there := api(link, "STREAM.INFO." + stream, Json {})
+    if replyOk(there) { return streamReply(there) }
+    missing := match there { ClientReply.Err(_, code) => code == 10059, _ => false, }
+    if !missing { return there }
+    made := api(link, "STREAM.CREATE." + stream, config)
+    return replyOk(made) ? streamReply(api(link, "STREAM.INFO." + stream, Json {})) : made
+}
+
+// The object store -----------------------------------------------------------
+
+func objectView(o: Json) Json {
+    var out = Json { name: o.text("name") }
+    if o.text("description") != "" { out = out.set("description", o.text("description")) }
+    out = out.set("size", o.num("size")).set("chunks", o.num("chunks")).set("digest", o.text("digest")).set("mtime", o.text("mtime"))
+    if o.get("options").get("link").present() { out = out.set("link", true) }
+    var headers = Json {}
+    for key in o.get("headers").keys() {
+        var values: string[] = []
+        for v in o.get("headers").rows(key) { values.push(v.asText()) }
+        headers = headers.set(key, join(values, ", "))
+    }
+    return headed(headers, out)
+}
+
+func metaSubject(bucket: string, name: string) string { return "$O." + bucket + ".M." + urlBase64(utf8(name)) }
+
+struct Meta {
+    info: Json
+    found: bool
+    problem: string
+}
+
+func metaOf(link: Link, bucket: string, name: string) Meta {
+    m := stored(link, "OBJ_" + bucket, Json { last_by_subj: metaSubject(bucket, name) })
+    info := m.found ? readJson(m.data.text()) : Json {}
+    return Meta { info, found: m.found, problem: m.problem }
+}
+
+func objects(link: Link, cmd: string, word: (i: number) => string) ClientReply {
+    bucket := word(0)
+    wrong := bucketProblem(bucket)
+    if wrong != "" { return bad(wrong) }
+    stream := "OBJ_" + bucket
+    if cmd == "obj-create" { return createBucket(link, stream, ["$O." + bucket + ".C.>", "$O." + bucket + ".M.>"], word(1), false) }
+    if cmd == "obj-delete" {
+        reply := api(link, "STREAM.DELETE." + stream, Json {})
+        return replyOk(reply) ? ClientReply.Ok(Json { ok: replyJson(reply).flag("success") }) : reply
+    }
+    if cmd == "obj-list" {
+        got := consume(link, stream, "$O." + bucket + ".M.>", "last_per_subject", false, 100000)
+        if got.problem != "" { return bad(got.problem) }
+        var out: Json[] = []
+        for m in got.items {
+            info := readJson(m.data.text())
+            if info.kind() == "object" && !info.flag("deleted") { out.push(objectView(info)) }
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+    name := word(1)
+    if name == "" { return bad("NATS driver: object name is required") }
+    old := metaOf(link, bucket, name)
+    if old.problem != "" { return bad(old.problem) }
+    there := old.found && !old.info.flag("deleted")
+    chunks := (nuid: string) => "$O." + bucket + ".C." + nuid
+    if cmd == "obj-info" { return ClientReply.Ok(there ? objectView(old.info) : jsonValue(null)) }
+    if cmd == "obj-remove" {
+        if !old.found { return ClientReply.Ok(Json { ok: true }) }
+        gone := old.info.set("deleted", true).set("size", 0).set("chunks", 0).set("digest", "")
+        said := jetPublish(link, metaSubject(bucket, name), Json { "Nats-Rollup": "sub" }, utf8(gone.encode()))
+        if !replyOk(said) { return said }
+        purged := api(link, "STREAM.PURGE." + stream, Json { filter: chunks(old.info.text("nuid")) })
+        return replyOk(purged) ? ClientReply.Ok(Json { ok: true }) : purged
+    }
+    if cmd == "obj-put" { return putObject(link, bucket, name, word(2), word(3), there ? old.info.text("nuid") : "") }
+
+    if !there { return ClientReply.Ok(jsonValue(null)) }
+    view := objectView(old.info)
+    asked := parseNumber(word(2))
+    if old.info.num("size") > min(finite(asked) && asked > 0 ? asked : PREVIEW, PREVIEW) { return ClientReply.Ok(Json { info: view, truncated: true }) }
+    // A link leads to an object in this store or another.
+    var home = bucket
+    var info = old.info
+    var hops = 0
+    for info.get("options").get("link").present() {
+        link_ := info.get("options").get("link")
+        if link_.text("name") == "" { return bad("link is a bucket") }
+        home = link_.text("bucket")
+        hops = hops + 1
+        if hops > 4 || bucketProblem(home) != "" { return bad("The link leads nowhere") }
+        next := metaOf(link, home, link_.text("name"))
+        if next.problem != "" { return bad(next.problem) }
+        if !next.found || next.info.flag("deleted") { return ClientReply.Ok(jsonValue(null)) }
+        info = next.info
+        if info.num("size") > PREVIEW { return ClientReply.Ok(Json { info: view, truncated: true }) }
+    }
+    out := Json { info: view, truncated: false }
+    if info.num("size") == 0 { return ClientReply.Ok(shown(utf8(""), out)) }
+    got := consume(link, "OBJ_" + home, "$O." + home + ".C." + info.text("nuid"), "all", false, 100000)
+    if got.problem != "" { return bad(got.problem) }
+    var parts: Bytes[] = []
+    for m in got.items { parts.push(m.data) }
+    body := concatBytes(parts)
+    if "SHA-256=" + urlBase64(digestBytes("sha256", body)) != info.text("digest") { return bad("received a corrupt object, digests do not match") }
+    return ClientReply.Ok(shown(body, out))
+}
+
+func putObject(link: Link, bucket: string, name: string, encoded: string, description: string, old: string) ClientReply {
+    body := encoded == "" ? utf8("") : fromBase64(encoded)
+    if !body.present() { return bad("NATS driver: the object must be base64") }
+    stream := "OBJ_" + bucket
+    nuid := randomBytesHex(11)
+    limit := link.info.num("max_payload")
+    size := limit > 0 ? min(131072, limit) : 131072
+    fail := (reply: ClientReply) => {
+        _undone := api(link, "STREAM.PURGE." + stream, Json { filter: "$O." + bucket + ".C." + nuid })
+        return reply
+    }
+    var at = 0
+    var chunks = 0
+    for at < body.size() {
+        said := jetPublish(link, "$O." + bucket + ".C." + nuid, Json {}, body.slice(at, min(at + size, body.size())))
+        if !replyOk(said) { return fail(said) }
+        at = at + size
+        chunks = chunks + 1
+    }
+    var info = Json { bucket, nuid, size: body.size(), chunks, name, options: Json { max_chunk_size: size }, mtime: isoFromMillis(now()), digest: "SHA-256=" + urlBase64(digestBytes("sha256", body)), deleted: false }
+    if description != "" { info = info.set("description", description) }
+    said := jetPublish(link, metaSubject(bucket, name), Json { "Nats-Rollup": "sub" }, utf8(info.encode()))
+    if !replyOk(said) { return fail(said) }
+    if old != "" { _purged := api(link, "STREAM.PURGE." + stream, Json { filter: "$O." + bucket + ".C." + old }) }
+    return ClientReply.Ok(objectView(info))
+}
+
+// Commands -------------------------------------------------------------------
+
+func perform(link: Link, cmd: string, args: string[]) ClientReply {
+    word := (i: number) => args.length > i ? args[i] : ""
+    if startsWith(cmd, "kv-") { return keyValue(link, cmd, word) }
+    if startsWith(cmd, "obj-") { return objects(link, cmd, word) }
+    if cmd == "publish" { return publishCommand(link, word) }
+    if cmd == "info" {
+        account := request(link, "$SYS.REQ.USER.INFO", Json {}, utf8(""))
+        jetstream := match api(link, "INFO", Json {}) { ClientReply.Ok(v) => v, ClientReply.Err(message, _) => Json { error: message }, ClientReply.Void => Json {}, }
+        out := Json { server: link.info, jetstream }
+        name := account.problem == "" ? readJson(account.data.text()).get("data").text("account") : ""
+        return ClientReply.Ok(name != "" ? out.set("account", name) : out)
+    }
+    if cmd == "streams" { return pages(link, "STREAM.LIST", "streams") }
+    config := (i: number) => word(i) == "" ? Json {} : readJson(word(i))
+    if cmd == "stream-add" {
+        wrong := config(0).kind() != "object" ? "NATS driver: stream configuration is not valid JSON" : named("stream name", config(0).text("name"))
+        return wrong != "" ? bad(wrong) : streamReply(api(link, "STREAM.CREATE." + config(0).text("name"), config(0)))
+    }
+    stream := word(0)
+    unfit := named("stream name", stream)
+    if unfit != "" { return bad(unfit) }
+    if cmd == "stream" { return streamReply(api(link, "STREAM.INFO." + stream, Json {})) }
+    if cmd == "stream-update" {
+        if config(1).kind() != "object" { return bad("NATS driver: stream configuration is not valid JSON") }
+        now_ := streamReply(api(link, "STREAM.INFO." + stream, Json {}))
+        return replyOk(now_) ? streamReply(api(link, "STREAM.UPDATE." + stream, merged(replyJson(now_).get("config"), config(1)))) : now_
+    }
+    if cmd == "stream-purge" {
+        // Options that cannot be read must not purge everything.
+        if config(1).kind() != "object" { return bad("NATS driver: purge options is not valid JSON") }
+        if config(1).get("keep").present() && config(1).get("seq").present() { return bad("keep and seq are mutually exclusive") }
+        reply := api(link, "STREAM.PURGE." + stream, config(1))
+        return replyOk(reply) ? ClientReply.Ok(Json { purged: replyJson(reply).num("purged") }) : reply
+    }
+    done := (reply: ClientReply) => replyOk(reply) ? ClientReply.Ok(Json { ok: replyJson(reply).flag("success") }) : reply
+    if cmd == "stream-delete" { return done(api(link, "STREAM.DELETE." + stream, Json {})) }
+    if cmd == "messages" { return config(1).kind() == "object" ? listMessages(link, stream, config(1)) : bad("NATS driver: options is not valid JSON") }
+    if cmd == "message" || cmd == "message-delete" {
+        seq := parseNumber(word(1))
+        if word(1) == "" || !finite(seq) || floor(seq) != seq || seq < 1 { return bad("NATS driver: a sequence number is required") }
+        if cmd == "message-delete" { return done(api(link, "STREAM.MSG.DELETE." + stream, Json { seq, no_erase: !(word(2) == "1" || word(2) == "true") })) }
+        m := stored(link, stream, Json { seq })
+        if m.problem != "" { return bad(m.problem) }
+        return ClientReply.Ok(m.found ? shown(m.data, headed(m.headers, summary(m))) : jsonValue(null))
+    }
+    if cmd == "consumers" { return pages(link, "CONSUMER.LIST." + stream, "consumers") }
+    if cmd == "consumer-add" { return config(1).kind() == "object" ? saveConsumer(link, stream, config(1), "create") : bad("NATS driver: consumer configuration is not valid JSON") }
+    consumer := word(1)
+    odd := named("consumer name", consumer)
+    if odd != "" { return bad(odd) }
+    here := stream + "." + consumer
+    if cmd == "consumer" { return api(link, "CONSUMER.INFO." + here, Json {}) }
+    if cmd == "consumer-delete" { return done(api(link, "CONSUMER.DELETE." + here, Json {})) }
+    if cmd == "consumer-resume" { return api(link, "CONSUMER.PAUSE." + here, Json { pause_until: "1970-01-01T00:00:00.000Z" }) }
+    if cmd == "consumer-pause" {
+        until := isoMillis(word(2))
+        if word(2) == "" || !finite(until) { return bad("NATS driver: the pause end time is not a date") }
+        return api(link, "CONSUMER.PAUSE." + here, Json { pause_until: isoFromMillis(until) })
+    }
+    if config(2).kind() != "object" { return bad("NATS driver: consumer configuration is not valid JSON") }
+    was := api(link, "CONSUMER.INFO." + here, Json {})
+    return replyOk(was) ? saveConsumer(link, stream, merged(replyJson(was).get("config"), config(2)), "update") : was
+}
+
+func saveConsumer(link: Link, stream: string, config: Json, action: string) ClientReply {
+    name := config.text("name") != "" ? config.text("name") : config.text("durable_name")
+    wrong := named("consumer name", name)
+    if wrong != "" { return bad(wrong) }
+    filter := config.text("filter_subject")
+    several := config.get("filter_subjects").kind() == "array"
+    if !several && filter != "" && subjectProblem(filter) != "" { return bad(subjectProblem(filter)) }
+    where := several && config.text("durable_name") != "" ? "CONSUMER.DURABLE.CREATE." + stream + "." + config.text("durable_name") : "CONSUMER.CREATE." + stream + "." + name + (filter != "" && filter != ">" && !several ? "." + filter : "")
+    return api(link, where, Json { stream_name: stream, config, action })
+}
+
+func publishCommand(link: Link, word: (i: number) => string) ClientReply {
+    subject := word(0)
+    if subject == "" { return bad("NATS driver: subject is required") }
+    given := word(2) == "" ? Json {} : readJson(word(2))
+    if given.kind() != "object" { return bad("NATS driver: headers must be a JSON object") }
+    var headers = Json {}
+    for key in given.keys() {
+        if trim(key) == "" { continue }
+        value := given.get(key).kind() == "string" ? given.text(key) : (given.get(key).present() ? given.get(key).encode() : "")
+        // Either could otherwise add a header or end them early.
+        if !testPattern("^[!-9;-~]+$", "", trim(key)) || contains(value, "\r") || contains(value, "\n") { return bad("\"" + key + "\" is not a valid header") }
+        headers = headers.set(trim(key), value)
+    }
+    data := utf8(word(1))
+    if word(3) == "request" {
+        m := request(link, subject, headers, data)
+        if m.problem != "" { return bad(m.problem) }
+        return ClientReply.Ok(headed(m.headers, Json { reply: shown(m.data, Json {}) }))
+    }
+    if word(3) == "jetstream" {
+        reply := jetPublish(link, subject, word(5) != "" ? headers.set("Nats-Msg-Id", word(5)) : headers, data)
+        ack := replyJson(reply)
+        return replyOk(reply) ? ClientReply.Ok(Json { stream: ack.text("stream"), seq: ack.num("seq"), duplicate: ack.flag("duplicate") }) : reply
+    }
+    sent := publish(link, subject, "", headers, data)
+    if sent != "" { return bad(sent) }
+    // The server answers once it has dealt with the message, or refused it.
+    asked := send(link, [utf8("PING\r\n")])
+    if asked != "" { return bad(asked) }
+    m := receive(link)
+    return m.problem != "" ? bad(m.problem) : ClientReply.Ok(Json { ok: true })
+}
+
+const NAMES = ["info", "streams", "stream", "stream-add", "stream-update", "stream-purge", "stream-delete", "messages", "message", "message-delete", "consumers", "consumer", "consumer-add", "consumer-update", "consumer-delete", "consumer-pause", "consumer-resume", "kv-create", "kv-delete", "kv-keys", "kv-get", "kv-put", "kv-del", "kv-history", "obj-create", "obj-delete", "obj-list", "obj-info", "obj-get", "obj-put", "obj-remove", "publish"]
+
+// The first of `args` names the command. The next may say how to log in.
+export func natsCommand(servers: string, args: Json[]) ClientReply {
+    cmd := args.length > 0 ? args[0].asText() : ""
+    if !includes(NAMES, cmd) { return bad("NATS driver: unknown command \"" + cmd + "\"") }
+    var auth = Json {}
+    var rest: string[] = []
+    for i, arg := range args {
+        said := arg.kind() == "string" ? arg.asText() : (arg.present() ? arg.encode() : "")
+        if i == 1 && startsWith(said, AUTH) {
+            auth = readJson(substring(said, len(AUTH), len(said)))
+            if auth.kind() != "object" { return bad("NATS driver: malformed auth argument") }
+        } else if i > 0 { rest.push(said) }
+    }
+    asked := cmd == "publish" && rest.length > 4 ? parseNumber(rest[4]) : 0
+    wait := cmd == "publish" && rest.length > 3 && rest[3] != "" && rest[3] != "core" ? min(max(finite(asked) && asked > 0 ? asked : 5000, 100), 60000) : WAIT_MS
+    return onNats(servers, auth, wait, (link: Link) => perform(link, cmd, rest))
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func servers_are_read_one_by_one() {
+        s := serversOf("nats://us%40er:p%3Aw@a.example.com, tls://b.example.com:5222/x\n[2001:4860::1] tok@c.example.com http://d")
+        assertEq(described(s), "a.example.com:4222, b.example.com:5222, [2001:4860::1]:4222, c.example.com:4222, d:4222")
+        assertEq(s[0].to.user + " " + s[0].to.password, "us@er p:w")
+        assert(s[1].tls && !s[0].tls && s[0].secret && s[3].named && !s[3].secret)
+        assert(s[4].to.problem != "")
+    }
+
+    [test]
+    func a_seed_gives_its_public_key() {
+        // From the nkeys documentation.
+        key := keyOf("SUACSSL3UAHUDXKFSNVUZRF5UHPMWZ6BFDTJ7M6USDXIEDNPPQYYYCU3VY")
+        assertEq(key.problem, "")
+        assertEq(key.public, "UDXU4RCSJNZOIQHZNWXHXORDPRTGNJAHAHFRGZNEEJCPQTT2M7NLCNF4")
+        assert(keyOf("SUACSSL3UAHUDXKFSNVUZRF5UHPMWZ6BFDTJ7M6USDXIEDNPPQYYYCU3VA").problem != "")
+        assert(keyOf("hello").problem != "")
+    }
+
+    [test]
+    func nothing_slips_into_the_protocol() {
+        for s in ["a b", "a\r\nPUB x 0", "", ".a", "a..b", "a."] { assert(subjectProblem(s) != "") }
+        assertEq(subjectProblem("orders.*.>"), "")
+        for n in ["a.b", "*", ">", "a b", "", "a/b"] { assert(named("stream name", n) != "") }
+        assertEq(moment("2024-02-29T10:20:30.123456789Z") + moment("2024-02-29T10:20:30Z"), "2024-02-29T10:20:30.123Z2024-02-29T10:20:30.000Z")
+        assertEq(section("-----BEGIN NATS USER JWT-----\nab\ncd\n------END NATS USER JWT------\n", "NATS USER JWT"), "abcd")
+    }
+}

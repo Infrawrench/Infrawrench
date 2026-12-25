@@ -1,0 +1,238 @@
+import { jsonValue } from "std/json"
+import { floor, ceil, max, min, round, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, Dict, sorted, slice } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { circleV2, circleV2Paged, slugSegment } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 30 * 24 * 60 * 60 * 1000
+}
+
+func dayMs() number {
+    return 24 * 60 * 60 * 1000
+}
+
+func hourMs() number {
+    return 60 * 60 * 1000
+}
+
+export func maxInsightsDays() number {
+    return 90
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+export func insightsWindow(timeRange: Json, nowMs: number) Json {
+    refNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    floorMs := refNow - (maxInsightsDays() - 1) * dayMs()
+    startMs := max(timeRange.num("startMs"), floorMs)
+    endMs := max(startMs + 60000, min(timeRange.num("endMs"), refNow))
+    bucketMs := endMs - startMs <= 2 * dayMs() ? hourMs() : dayMs()
+    return Json {
+        startMs,
+        endMs,
+        bucketMs,
+        start: isoFromMillis(startMs),
+        end: isoFromMillis(endMs)
+    }
+}
+
+export func percentile(values: number[], p: number) Json {
+    if values.length == 0 { return jsonValue(null) }
+    ordered := sorted(values, (a: number, b: number) => a - b)
+    rawRank := ceil((p / 100) * ordered.length) - 1
+    rank := min(ordered.length - 1, max(0, rawRank))
+    return jsonValue(ordered[rank])
+}
+
+export func workflowRunSeries(runs: Json[], bucketMs: number) Json[] {
+    buckets := dict<Json[]>()
+    var times: number[] = []
+    seenTimes := dict<bool>()
+
+    for run in runs {
+        if run.flag("is_approval") { continue }
+        t := isoMillis(run.text("created_at"))
+        if !finite(t) { continue }
+        b := floor(t / bucketMs) * bucketMs
+        bKey := "" + b
+        buckets.append(bKey, run)
+        if !seenTimes.has(bKey) {
+            seenTimes.put(bKey, true)
+            times.push(b)
+        }
+    }
+
+    orderedTimes := sorted(times, (a: number, b: number) => a - b)
+    var p50Pts: Json[] = []
+    var p95Pts: Json[] = []
+    var successPts: Json[] = []
+    var creditsPts: Json[] = []
+    var countPts: Json[] = []
+
+    for timestamp in orderedTimes {
+        group := buckets.getOr("" + timestamp, [])
+        var durations: number[] = []
+        var finishedCount = 0
+        var successCount = 0
+        var creditsSum = 0
+        for r in group {
+            dVal := r.get("duration")
+            if dVal.kind() == "number" && finite(dVal.asNum()) {
+                durations.push(dVal.asNum())
+            }
+            if r.text("status") != "canceled" {
+                finishedCount = finishedCount + 1
+                if r.text("status") == "success" {
+                    successCount = successCount + 1
+                }
+            }
+            cVal := r.get("credits_used")
+            if cVal.kind() == "number" && finite(cVal.asNum()) {
+                creditsSum = creditsSum + cVal.asNum()
+            }
+        }
+        a := percentile(durations, 50)
+        b := percentile(durations, 95)
+        if a.kind() == "number" { p50Pts.push(Json { timestamp, value: a.asNum() }) }
+        if b.kind() == "number" { p95Pts.push(Json { timestamp, value: b.asNum() }) }
+        if finishedCount > 0 {
+            successPts.push(Json { timestamp, value: round((successCount / finishedCount) * 1000) / 10 })
+        }
+        creditsPts.push(Json { timestamp, value: creditsSum })
+        countPts.push(Json { timestamp, value: group.length })
+    }
+
+    var series: Json[] = []
+    if p50Pts.length > 0 { series.push(Json { label: "Duration p50", unit: "s", points: p50Pts }) }
+    if p95Pts.length > 0 { series.push(Json { label: "Duration p95", unit: "s", points: p95Pts }) }
+    if successPts.length > 0 { series.push(Json { label: "Success rate", unit: "%", points: successPts }) }
+    if creditsPts.length > 0 { series.push(Json { label: "Credits used", unit: "credits", points: creditsPts }) }
+    if countPts.length > 0 { series.push(Json { label: "Runs", unit: "runs", points: countPts }) }
+    return series
+}
+
+export func workflowSeries(
+    token: string,
+    httpService: HttpHostServices,
+    projectSlug: string,
+    workflow: string,
+    timeRange: Json
+) Json {
+    seg := slugSegment(projectSlug)
+    if !seg.flag("ok") { return Json { ok: false, error: seg.text("error") } }
+    w := insightsWindow(timeRange, now())
+    res := circleV2Paged(
+        token,
+        httpService,
+        "/insights/" + seg.text("value") + "/workflows/" + pathEncode(workflow),
+        "items",
+        Json { "all-branches": true, "start-date": w.text("start"), "end-date": w.text("end") },
+        20,
+        true
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    return Json { ok: true, series: workflowRunSeries(res.rows("items"), w.num("bucketMs")) }
+}
+
+func mapToSeries(label: string, unit: string, m: Dict<number>, times: number[]) Json {
+    var pts: Json[] = []
+    for timestamp in times {
+        key := "" + timestamp
+        if m.has(key) {
+            pts.push(Json { timestamp, value: m.getOr(key, 0) })
+        }
+    }
+    return Json { label, unit, points: pts }
+}
+
+export func projectSeriesFrom(items: Json[]) Json[] {
+    credits := dict<number>()
+    runs := dict<number>()
+    failed := dict<number>()
+    var times: number[] = []
+    seen := dict<bool>()
+
+    for item in items {
+        t := isoMillis(item.text("timestamp"))
+        if !finite(t) { continue }
+        tKey := "" + t
+        if !seen.has(tKey) {
+            seen.put(tKey, true)
+            times.push(t)
+        }
+        m := item.get("metrics")
+        cVal := m.kind() == "object" ? m.num("total_credits_used") : 0
+        rVal := m.kind() == "object" ? m.num("total_runs") : 0
+        fVal := m.kind() == "object" ? m.num("failed_runs") : 0
+        credits.put(tKey, credits.getOr(tKey, 0) + cVal)
+        runs.put(tKey, runs.getOr(tKey, 0) + rVal)
+        failed.put(tKey, failed.getOr(tKey, 0) + fVal)
+    }
+
+    ordered := sorted(times, (a: number, b: number) => a - b)
+    var out: Json[] = []
+    if ordered.length > 0 {
+        out.push(mapToSeries("Credits used", "credits", credits, ordered))
+        out.push(mapToSeries("Job runs", "runs", runs, ordered))
+        out.push(mapToSeries("Failed job runs", "runs", failed, ordered))
+    }
+    return out
+}
+
+export func projectSeries(
+    token: string,
+    httpService: HttpHostServices,
+    projectSlug: string,
+    timeRange: Json
+) Json {
+    seg := slugSegment(projectSlug)
+    if !seg.flag("ok") { return Json { ok: false, error: seg.text("error") } }
+    w := insightsWindow(timeRange, now())
+    granularity := w.num("bucketMs") == hourMs() ? "hourly" : "daily"
+    slug := seg.text("value")
+
+    wfRes := circleV2Paged(
+        token,
+        httpService,
+        "/insights/" + slug + "/workflows",
+        "items",
+        Json { "all-branches": true, "reporting-window": "last-90-days" },
+        3,
+        true
+    )
+    if !wfRes.flag("ok") {
+        return Json { ok: false, error: wfRes.text("error") }
+    }
+    ordered := sorted(wfRes.rows("items"), (a: Json, b: Json) =>
+        b.get("metrics").num("total_credits_used") - a.get("metrics").num("total_credits_used")
+    )
+    busiest := ordered.length > 10 ? slice(ordered, 0, 10) : ordered
+    var items: Json[] = []
+    for wf in busiest {
+        res := circleV2(
+            token,
+            httpService,
+            "GET",
+            "/insights/time-series/" + slug + "/workflows/" + pathEncode(wf.text("name")) + "/jobs",
+            Json { granularity, "start-date": w.text("start"), "end-date": w.text("end") },
+            jsonValue(null)
+        )
+        if res.flag("ok") {
+            for row in res.get("body").rows("items") {
+                items.push(row)
+            }
+        }
+    }
+    return Json { ok: true, series: projectSeriesFrom(items) }
+}

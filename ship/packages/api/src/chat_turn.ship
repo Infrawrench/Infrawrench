@@ -1,0 +1,466 @@
+import { dict, includes } from "std/collections"
+import { embed } from "std/embed"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { finite, floor, max, min, round, parseNumber } from "std/math"
+import { join, len, replace, substring } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { currentMillis, currentUnixSec, jsonColumn } from "./auth"
+import { aiConfigured, blocksOf, costOf, holdSpend, keepSpend, notConfigured, releaseSpend, streamTurn, tokensIn } from "./claude"
+import { approvalSummary, tellSlack, waitsForApproval } from "./chat_approvals"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { secretNameProblem } from "./secret_names"
+import { readQuestions } from "./questions"
+import { Caller, ToolAnswer, wrong } from "./tool_call"
+import { createTools, runCreate } from "./tool_create"
+import { deniedCall, generalTools, offeredTools, runTool } from "./tools"
+import { slackReady } from "./deliver"
+import { isTrue } from "./team"
+import { fenced, recordTokens, webHandler, webTools } from "./web_tools"
+
+// One turn of the chat: the model answers, its tools run, and it carries on
+// until it is done or somebody has to decide something.
+
+const ASK = "ask_question"
+const SLEEP = "sleep"
+const SECRET = "write_workflow_secret"
+const MOST_WORDS = 32000
+const MOST_ROUNDS = 32
+const KEEP_EVERY_SEC = 200
+const UNFENCED = ["web_search", "web_fetch", "sleep", "ask_question", "write_workflow_secret"]
+
+type Emit = async (event: Json) => void
+
+func texts() Json { return embed<Json>("./chat_text.json") }
+
+export func askName() string { return ASK }
+
+func event(kind: string, rest: Json) Json { return Json {}.set("type", jsonValue(kind)).merge(rest) }
+
+func failure(emit: Emit, message: string) void { emit(event("error", Json { message })) }
+
+// Later than every message before it, so that they always read in order.
+func nextStamp(call: Caller) string {
+    last := findRow(call.ctx.db, "SELECT created_at FROM chat_messages WHERE conversation_id = $1 ORDER BY created_at DESC LIMIT 1", [jsonValue(call.conversationId)]).row
+    now := currentMillis(call.ctx.services)
+    before := last.text("created_at") != "" ? isoMillis(last.text("created_at")) : 0
+    return isoFromMillis(finite(before) ? max(now, floor(before) + 1) : now)
+}
+
+func touch(call: Caller) string {
+    return findRow(call.ctx.db, "UPDATE chat_conversations SET updated_at = $1 WHERE id = $2 RETURNING id", [jsonValue(isoFromMillis(currentMillis(call.ctx.services))), jsonValue(call.conversationId)]).problem
+}
+
+func saveMessage(call: Caller, id: string, role: string, content: Json[]) string {
+    return findRow(
+        call.ctx.db,
+        "INSERT INTO chat_messages (id, conversation_id, role, content, created_at) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        [jsonValue(id), jsonValue(call.conversationId), jsonValue(role), jsonValue(jsonValue(content).encode()), jsonValue(nextStamp(call))]
+    ).problem
+}
+
+func resultBlock(useId: string, text: string, failed: bool) Json {
+    return Json { type: "tool_result", tool_use_id: useId, content: [Json { type: "text", text }], is_error: failed }
+}
+
+export func secretText(secretId: string, requestId: string, name: string) string {
+    return Json { id: secretId != "" ? secretId : requestId, name, stored: true }.encode()
+}
+
+export func settled(call: Caller, messageId: string) bool {
+    for row in rowsOrLog(call.ctx.db, "Chat actions", "SELECT status FROM chat_pending_actions WHERE message_id = $1", [jsonValue(messageId)]) {
+        if !includes(["executed", "errored", "rejected"], row.text("status")) { return false }
+    }
+    for row in rowsOrLog(call.ctx.db, "Chat secret requests", "SELECT status FROM chat_pending_secret_requests WHERE message_id = $1", [jsonValue(messageId)]) {
+        if row.text("status") != "stored" { return false }
+    }
+    return true
+}
+
+struct Collected {
+    blocks: Json[]
+    problem: string
+}
+
+// What was decided about the latest answer, once everything has been.
+func decided(call: Caller) Collected {
+    var blocks: Json[] = []
+    nothing := Collected { blocks, problem: "" }
+    found := findRow(call.ctx.db, "SELECT id FROM chat_messages WHERE conversation_id = $1 AND role = 'assistant' ORDER BY created_at DESC LIMIT 1", [jsonValue(call.conversationId)])
+    if found.problem != "" { return Collected { blocks, problem: found.problem } }
+    if !found.row.present() { return nothing }
+    id := found.row.get("id")
+    // Answers already sent must not be sent twice.
+    after := findRow(call.ctx.db, "SELECT m.id FROM chat_messages m JOIN chat_messages a ON a.id = $1 WHERE m.conversation_id = $2 AND m.role = 'user' AND m.created_at > a.created_at LIMIT 1", [id, jsonValue(call.conversationId)])
+    if after.problem != "" { return Collected { blocks, problem: after.problem } }
+    if after.row.present() { return nothing }
+    actions := findRows(call.ctx.db, "SELECT * FROM chat_pending_actions WHERE message_id = $1 ORDER BY created_at", [id])
+    secrets := findRows(call.ctx.db, "SELECT * FROM chat_pending_secret_requests WHERE message_id = $1 ORDER BY created_at", [id])
+    if actions.problem != "" || secrets.problem != "" { return Collected { blocks, problem: actions.problem + secrets.problem } }
+    for row in actions.rows {
+        if row.text("status") == "pending" || row.text("status") == "approved" { return nothing }
+    }
+    for row in secrets.rows { if row.text("status") != "stored" { return nothing } }
+    for row in actions.rows { blocks.push(resultBlock(row.text("tool_use_id"), row.text("result"), isTrue(row, "is_error"))) }
+    for row in secrets.rows { blocks.push(resultBlock(row.text("tool_use_id"), secretText(row.text("secret_id"), row.text("id"), row.text("name")), false)) }
+    return Collected { blocks, problem: "" }
+}
+
+func canvasContext(call: Caller) string {
+    row := findRow(call.ctx.db, "SELECT k.id, k.name, k.spec FROM chat_conversations c JOIN cost_canvases k ON k.id = c.cost_canvas_id AND k.organization_id = c.organization_id WHERE c.id = $1", [jsonValue(call.conversationId)]).row
+    if !row.present() { return "" }
+    blocks := jsonColumn(row, "spec").rows("blocks").length
+    var text = texts().text("canvas")
+    text = replace(text, "{blocks}", "" + blocks)
+    text = replace(text, "{s}", blocks == 1 ? "" : "s")
+    text = replace(text, "{id}", row.text("id"))
+    return replace(text, "{name}", row.text("name"))
+}
+
+func toolShape(tool: Json) Json {
+    schema := tool.get("schema")
+    var input = Json { type: "object", properties: schema.get("properties").present() ? schema.get("properties") : Json {} }
+    if schema.rows("required").length > 0 { input = input.set("required", schema.get("required")) }
+    return Json { name: tool.get("name"), description: tool.get("description"), input_schema: input }
+}
+
+func ownShape(tool: Json) Json { return Json { name: tool.get("name"), description: tool.get("description"), input_schema: tool.get("inputSchema") } }
+
+func toolList(call: Caller) Json[] {
+    cached := Json { type: "ephemeral" }
+    var ready: Json[] = []
+    var later: Json[] = []
+    for tool in offeredTools(call.ctx, call.who.orgId) {
+        if tool.flag("alwaysLoaded") { ready.push(toolShape(tool)) } else { later.push(toolShape(tool).set("defer_loading", jsonValue(true))) }
+    }
+    for tool in createTools() { later.push(toolShape(tool).set("defer_loading", jsonValue(true))) }
+    for tool in webTools() { ready.push(toolShape(tool)) }
+    ready.push(ownShape(texts().get("sleep")))
+    ready.push(ownShape(texts().get("ask")).set("cache_control", cached))
+    var out: Json[] = []
+    if later.length > 0 { out.push(Json { type: "tool_search_tool_bm25_20251119", name: "tool_search_tool_bm25" }) }
+    for tool in ready { out.push(tool) }
+    for tool in later { out.push(tool) }
+    return out
+}
+
+func resultText(content: Json) string {
+    if content.kind() == "string" { return content.asText() }
+    var parts: string[] = []
+    for part in content.list() { parts.push(part.text("text")) }
+    return join(parts, "\n")
+}
+
+// The stored messages as they are sent: what tools returned is marked as data.
+export func sentMessages(stored: Json[]) Json[] {
+    names := dict<string>()
+    for m in stored { for block in jsonColumn(m, "content").list() { if block.text("type") == "tool_use" { names.put(block.text("id"), block.text("name")) } } }
+    var out: Json[] = []
+    for m in stored {
+        var content: Json[] = []
+        for block in jsonColumn(m, "content").list() {
+            kind := block.text("type")
+            if kind == "thinking" || kind == "redacted_thinking" {
+                content.push(block.dropKey("provider"))
+                continue
+            }
+            if kind != "tool_result" || includes(UNFENCED, names.getOr(block.text("tool_use_id"), "")) {
+                content.push(block)
+                continue
+            }
+            text := fenced("tool_output", resultText(block.get("content")), "data from the user's infrastructure and third-party systems")
+            content.push(block.set("content", jsonValue([Json { type: "text", text }])))
+        }
+        out.push(Json { role: m.text("role") == "assistant" ? "assistant" : "user", content })
+    }
+    return out
+}
+
+func secretAsked(input: Json) Json {
+    var out = Json {}
+    if input.get("secretId").kind() == "string" && input.text("secretId") != "" { out = out.set("secretId", input.get("secretId")) }
+    out = out.set("name", jsonValue(input.get("name").kind() == "string" && input.text("name") != "" ? input.text("name") : "workflow-secret"))
+    for key in ["title", "description"] { if input.get(key).kind() == "string" && input.text(key) != "" { out = out.set(key, input.get(key)) } }
+    return out
+}
+
+// A secret the model wrote itself is never kept.
+func withoutSecrets(blocks: Json[]) Json[] {
+    var out: Json[] = []
+    for block in blocks { out.push(block.text("type") == "tool_use" && block.text("name") == SECRET ? block.set("input", secretAsked(block.get("input"))) : block) }
+    return out
+}
+
+func shortened(text: string) string {
+    size := len(text)
+    return size <= 500 ? text : substring(text, 0, 500) + "\n... [" + (size - 500) + " more chars]"
+}
+
+struct Tools {
+    named: Dict<Json>
+}
+
+func toolsFor(call: Caller) Tools {
+    named := dict<Json>()
+    for tool in generalTools() { named.put(tool.text("name"), tool) }
+    for tool in createTools() { named.put(tool.text("name"), tool) }
+    for tool in webTools() { named.put(tool.text("name"), tool) }
+    return Tools { named }
+}
+
+func runAny(call: Caller, tool: Json, input: Json) ToolAnswer {
+    denied := deniedCall(call, tool, input)
+    if denied != "" { return wrong(denied) }
+    if tool.get("creates").exists() { return runCreate(call, tool, input) }
+    web := webHandler(tool.text("name"))
+    if web != null { return web(call, tool, input) }
+    return runTool(call, tool, input)
+}
+
+struct Pending {
+    id: string
+    use: Json
+    toolName: string
+    input: Json
+    status: string
+    result: string
+    failed: bool
+    summary: string
+}
+
+func savePending(call: Caller, one: Pending) string {
+    now := jsonValue(isoFromMillis(currentMillis(call.ctx.services)))
+    open := one.status == "pending"
+    return findRow(
+        call.ctx.db,
+        "INSERT INTO chat_pending_actions (id, conversation_id, message_id, tool_use_id, tool_name, tool_input, status, result, is_error, summary, resolved_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id",
+        [jsonValue(one.id), jsonValue(call.conversationId), jsonValue(call.messageId), one.use.get("id"), jsonValue(one.toolName), jsonValue(one.input.encode()), jsonValue(one.status), open ? jsonValue(null) : jsonValue(one.result), jsonValue(one.failed), one.summary != "" ? jsonValue(one.summary) : jsonValue(null), open ? jsonValue(null) : now, now]
+    ).problem
+}
+
+struct Round {
+    // The turn is over, whether it went well or not.
+    over: bool
+}
+
+// One request to the model and everything it asked for.
+func oneRound(call: Caller, emit: Emit, tools: Json[], named: Dict<Json>, system: string) Round {
+    done := Round { over: true }
+    db := call.ctx.db
+    services := call.ctx.services
+    conversation := findRow(db, "SELECT model FROM chat_conversations WHERE id = $1", [jsonValue(call.conversationId)])
+    stored := findRows(db, "SELECT id, role, content FROM chat_messages WHERE conversation_id = $1 ORDER BY created_at", [jsonValue(call.conversationId)])
+    if !conversation.row.present() || stored.problem != "" {
+        failure(emit, stored.problem != "" ? stored.problem : "Conversation not found")
+        return done
+    }
+    if !aiConfigured() {
+        failure(emit, notConfigured())
+        return done
+    }
+    model := conversation.row.text("model")
+    messages := sentMessages(stored.rows)
+    hold := holdSpend(services, call.who.orgId, costOf(model, tokensIn(len(system) + len(jsonValue(messages).encode())), MOST_WORDS, 0, 0))
+    if hold.blocked {
+        emit(event("spend_blocked", Json { monthToDateMicros: hold.spend.micros, monthlyCapMicros: hold.spend.cap, freeTier: hold.spend.free }))
+        return done
+    }
+    if hold.problem != "" {
+        failure(emit, hold.problem)
+        return done
+    }
+    emit(event("message_start", Json { messageId: call.messageId, role: "assistant" }))
+    var secretUses: string[] = []
+    var kept = currentUnixSec(services)
+    cached := Json { type: "ephemeral" }
+    turn := streamTurn(Json {
+        model, max_tokens: MOST_WORDS, tools, messages, cache_control: cached,
+        system: [Json { type: "text", text: system, cache_control: cached }]
+    }, (sent: Json) => {
+        if sent.text("type") == "tool_use_start" && sent.text("name") == SECRET { secretUses.push(sent.text("toolUseId")) }
+        if sent.text("type") == "tool_use_input" && includes(secretUses, sent.text("toolUseId")) { return }
+        emit(sent)
+    }, () => {
+        if currentUnixSec(services) - kept < KEEP_EVERY_SEC { return }
+        kept = currentUnixSec(services)
+        keepSpend(services, hold.id)
+    })
+    if turn.problem != "" {
+        releaseSpend(services, hold.id)
+        failure(emit, turn.problem)
+        return done
+    }
+    blocks := withoutSecrets(blocksOf(turn))
+    saved := findRow(
+        db,
+        "INSERT INTO chat_messages (id, conversation_id, role, content, stop_reason, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at) VALUES ($1, $2, 'assistant', $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+        [jsonValue(call.messageId), jsonValue(call.conversationId), jsonValue(jsonValue(blocks).encode()), turn.stop != "" ? jsonValue(turn.stop) : jsonValue(null), jsonValue(turn.input), jsonValue(turn.output), jsonValue(turn.read), jsonValue(turn.write), jsonValue(nextStamp(call))]
+    )
+    micros := costOf(model, turn.input, turn.output, turn.read, turn.write)
+    billed := saved.problem != "" ? saved.problem : recordTokens(call, model, turn.input, turn.output, turn.read, turn.write, micros)
+    releaseSpend(services, hold.id)
+    if billed != "" {
+        failure(emit, billed)
+        return done
+    }
+    _touched := touch(call)
+    ending := Json { messageId: call.messageId, stopReason: turn.stop != "" ? jsonValue(turn.stop) : jsonValue(null), costMicros: micros }
+    var uses: Json[] = []
+    for block in blocks { if block.text("type") == "tool_use" { uses.push(block) } }
+    // Only a finished request to use tools is acted on. One cut short may be
+    // missing part of what it meant to say.
+    if uses.length == 0 || turn.stop != "tool_use" {
+        if uses.length > 0 {
+            var unrun: Json[] = []
+            for use in uses { unrun.push(resultBlock(use.text("id"), "Not run: the answer was cut off before the request was complete.", true)) }
+            _kept := saveMessage(call, uuid(), "user", unrun)
+        }
+        if turn.stop == "refusal" { failure(emit, "Claude declined to answer this request. Try rephrasing it.") } else { emit(event("turn_end", ending.set("hasPending", jsonValue(false)))) }
+        return done
+    }
+    var results: Json[] = []
+    var waiting = false
+    var problem = ""
+    for use in uses {
+        one := handle(call, emit, named, stored.rows, use)
+        if one.problem != "" { problem = one.problem }
+        if one.waits { waiting = true } else { results.push(resultBlock(use.text("id"), one.text, one.failed)) }
+    }
+    if waiting {
+        for result in results {
+            for use in uses {
+                if use.text("id") != result.text("tool_use_id") { continue }
+                lost := savePending(call, Pending { id: uuid(), use, toolName: use.text("name"), input: use.get("input"), status: "executed", result: resultText(result.get("content")), failed: result.flag("is_error"), summary: "" })
+                if lost != "" { problem = lost }
+            }
+        }
+    } else {
+        lost := saveMessage(call, uuid(), "user", results)
+        if lost != "" { problem = lost }
+    }
+    if problem != "" {
+        failure(emit, problem)
+        return done
+    }
+    emit(event("turn_end", ending.set("hasPending", jsonValue(waiting))))
+    return Round { over: waiting }
+}
+
+struct Handled {
+    // Somebody has to decide, answer or wait first.
+    waits: bool
+    text: string
+    failed: bool
+    problem: string
+}
+
+func ran(emit: Emit, use: Json, answer: ToolAnswer) Handled {
+    emit(event("tool_executed", Json { toolUseId: use.get("id"), isError: answer.failed, resultPreview: shortened(answer.text) }))
+    return Handled { waits: false, text: answer.text, failed: answer.failed, problem: "" }
+}
+
+func waits(problem: string) Handled { return Handled { waits: true, text: "", failed: false, problem } }
+
+func handle(call: Caller, emit: Emit, named: Dict<Json>, stored: Json[], use: Json) Handled {
+    name := use.text("name")
+    input := use.get("input")
+    if name == SLEEP {
+        wanted := input.get("seconds").kind() == "string" ? parseNumber(input.text("seconds")) : input.num("seconds")
+        seconds := min(300, max(1, round(finite(wanted) ? wanted : 1)))
+        lost := savePending(call, Pending { id: uuid(), use, toolName: SLEEP, input: Json { seconds }, status: "executed", result: "Slept " + seconds + " seconds.", failed: false, summary: "" })
+        emit(event("sleep", Json { toolUseId: use.get("id"), seconds }))
+        return waits(lost)
+    }
+    if name == ASK {
+        asked := readQuestions(input)
+        if asked.problem != "" { return ran(emit, use, wrong(asked.problem)) }
+        id := uuid()
+        lost := savePending(call, Pending { id, use, toolName: ASK, input: Json { questions: asked.items }, status: "pending", result: "", failed: false, summary: "" })
+        if lost == "" { emit(event("pending_action", Json { pendingActionId: id, toolName: ASK, toolUseId: use.get("id") })) }
+        return waits(lost)
+    }
+    if !named.has(name) { return ran(emit, use, wrong("Unknown tool: " + name)) }
+    if input.get("__parse_error").exists() { return ran(emit, use, wrong("The tool input was not valid JSON. Send the call again.")) }
+    tool := named.getOr(name, Json {})
+    denied := deniedCall(call, tool, input)
+    if denied != "" { return ran(emit, use, wrong(denied)) }
+    if name == SECRET {
+        about := secretAsked(input)
+        // Said now, while the model can still choose another name. Later it
+        // would be the person's problem, with a secret nobody can store.
+        unusable := secretNameProblem(call.ctx.db, call.who.orgId, about.text("name"))
+        if unusable != "" { return ran(emit, use, wrong(unusable)) }
+        id := uuid()
+        now := jsonValue(isoFromMillis(currentMillis(call.ctx.services)))
+        given := (key: string) => about.get(key).exists() ? about.get(key) : jsonValue(null)
+        lost := findRow(
+            call.ctx.db,
+            "INSERT INTO chat_pending_secret_requests (id, conversation_id, message_id, tool_use_id, secret_id, name, title, description, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10) RETURNING id",
+            [jsonValue(id), jsonValue(call.conversationId), jsonValue(call.messageId), use.get("id"), given("secretId"), about.get("name"), given("title"), given("description"), now, now]
+        ).problem
+        if lost == "" { emit(event("secret_request", Json { requestId: id, toolUseId: use.get("id") }.merge(about))) }
+        return waits(lost)
+    }
+    if waitsForApproval(call, tool, input, stored) {
+        id := uuid()
+        lost := savePending(call, Pending { id, use, toolName: name, input, status: "pending", result: "", failed: false, summary: approvalSummary(call, tool, input) })
+        if lost == "" {
+            _told := spawn tellSlack(call, slackReady(), id, name, input)
+            emit(event("pending_action", Json { pendingActionId: id, toolName: name, toolUseId: use.get("id") }))
+        }
+        return waits(lost)
+    }
+    return ran(emit, use, runAny(call, tool, input))
+}
+
+// `text` is what the person wrote; "" carries on after their decisions.
+export func runTurn(start: Caller, text: string, emit: Emit) void {
+    if text != "" {
+        lost := saveMessage(start, uuid(), "user", [Json { type: "text", text }])
+        if lost != "" { return failure(emit, lost) }
+        _touched := touch(start)
+    } else {
+        found := decided(start)
+        if found.problem != "" { return failure(emit, found.problem) }
+        if found.blocks.length > 0 {
+            lost := saveMessage(start, uuid(), "user", found.blocks)
+            if lost != "" { return failure(emit, lost) }
+        }
+    }
+    system := texts().text("system") + canvasContext(start)
+    tools := toolList(start)
+    named := toolsFor(start).named
+    var i = 0
+    for i < MOST_ROUNDS {
+        i = i + 1
+        call := Caller { ctx: start.ctx, who: start.who, source: start.source, conversationId: start.conversationId, messageId: uuid() }
+        if oneRound(call, emit, tools, named, system).over { return }
+    }
+    failure(emit, "Agent loop hit max iterations (32)")
+}
+
+// ---- Decisions ----
+
+// Takes the decision for one waiting action. False when somebody was first.
+export func claimAction(call: Caller, id: string, status: string) bool {
+    return findRow(call.ctx.db, "UPDATE chat_pending_actions SET status = $1 WHERE id = $2 AND status = 'pending' RETURNING id", [jsonValue(status), jsonValue(id)]).row.present()
+}
+
+export func resolveAction(call: Caller, id: string, status: string, result: string, failed: bool) string {
+    return findRow(
+        call.ctx.db,
+        "UPDATE chat_pending_actions SET status = $1, result = $2, is_error = $3, resolved_at = $4 WHERE id = $5 RETURNING id",
+        [jsonValue(status), jsonValue(result), jsonValue(failed), jsonValue(isoFromMillis(currentMillis(call.ctx.services))), jsonValue(id)]
+    ).problem
+}
+
+// Runs an action somebody approved. `call` is the person whose conversation it is.
+export func runApproved(call: Caller, row: Json) string {
+    name := row.text("tool_name")
+    named := toolsFor(call).named
+    answer := named.has(name) ? runAny(call, named.getOr(name, Json {}), jsonColumn(row, "tool_input")) : wrong("Unknown tool: " + name)
+    lost := resolveAction(call, row.text("id"), answer.failed ? "errored" : "executed", answer.text, answer.failed)
+    if lost != "" { eprintln("[chat] an approved action ran, but its result could not be saved: " + lost) }
+    return lost
+}

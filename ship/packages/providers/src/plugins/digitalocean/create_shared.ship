@@ -1,0 +1,146 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { compareText, sorted } from "std/collections"
+import { doGetAll, pickerOpts } from "./api"
+import { regionDisplay } from "./constants"
+
+export func kafkaAclFields() Json[] {
+    return [
+        Json {
+            key: "topic",
+            label: "Topic",
+            kind: "text",
+            required: false,
+            defaultValue: "*",
+            description: "Topic name or regex this user can access. `*` matches every topic."
+        },
+        Json {
+            key: "permission",
+            label: "Permission",
+            kind: "select",
+            required: false,
+            defaultValue: "admin",
+            options: [
+                Json { id: "admin", label: "Admin (produce, consume, and manage topics)" },
+                Json { id: "produceconsume", label: "Produce & consume" },
+                Json { id: "produce", label: "Produce only" },
+                Json { id: "consume", label: "Consume only" }
+            ]
+        }
+    ]
+}
+
+export func buildProjectField(cfg: Json, http: HttpHostServices, parentResourceId: string) Json[] {
+    if parentResourceId != "" { return [] }
+    res := doGetAll(cfg, http, "/projects", "projects", pickerOpts())
+    if !res.flag("ok") { return [] }
+    projects := res.rows("items")
+    if projects.length == 0 { return [] }
+    var options: Json[] = []
+    var defaultId = ""
+    for p in projects {
+        pid := p.text("id")
+        name := p.text("name")
+        isDef := p.flag("is_default")
+        if isDef && defaultId == "" { defaultId = pid }
+        options.push(Json {
+            id: pid,
+            label: isDef ? name + " (default)" : name
+        })
+    }
+    if defaultId == "" && options.length > 0 {
+        defaultId = options[0].text("id")
+    }
+    var field = Json {
+        key: "projectId",
+        label: "Project",
+        kind: "select",
+        required: false,
+        options,
+        description: "DigitalOcean project to assign this resource to."
+    }
+    if defaultId != "" { field = field.set("defaultValue", jsonValue(defaultId)) }
+    return [field]
+}
+
+export func regionOptions(cfg: Json, http: HttpHostServices) Json {
+    res := doGetAll(cfg, http, "/regions", "regions", pickerOpts())
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for r in res.rows("items") {
+        if !r.flag("available") { continue }
+        slug := r.text("slug")
+        info := regionDisplay(slug)
+        var opt = Json { id: slug, label: r.text("name") }
+        if info.present() {
+            opt = opt.set("location", jsonValue(info.text("location")))
+            opt = opt.set("flag", jsonValue(info.text("flag")))
+        }
+        out.push(opt)
+    }
+    return Json { ok: true, regions: out }
+}
+
+export func dropletOptions(cfg: Json, http: HttpHostServices, region: string) Json[] {
+    res := doGetAll(cfg, http, "/droplets", "droplets", pickerOpts())
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for d in res.rows("items") {
+        did := d.text("id")
+        if did == "" { continue }
+        slug := d.get("region").text("slug")
+        if region != "" && slug != region { continue }
+        name := d.text("name") != "" ? d.text("name") : did
+        lbl := slug != "" ? name + " (" + slug + ")" : name
+        out.push(Json { id: did, label: lbl })
+    }
+    return sorted(out, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+}
+
+export func vpcOptions(cfg: Json, http: HttpHostServices) Json[] {
+    res := doGetAll(cfg, http, "/vpcs", "vpcs", pickerOpts())
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for v in res.rows("items") {
+        vid := v.text("id")
+        if vid == "" { continue }
+        name := v.text("name") != "" ? v.text("name") : vid
+        defSuffix := v.flag("default") ? ", default" : ""
+        out.push(Json {
+            id: vid,
+            label: name + " (" + v.text("region") + defSuffix + ")"
+        })
+    }
+    return sorted(out, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+}
+
+export func tagOptions(cfg: Json, http: HttpHostServices) Json[] {
+    res := doGetAll(cfg, http, "/tags", "tags", pickerOpts())
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for t in res.rows("items") {
+        name := t.text("name")
+        if name != "" { out.push(Json { id: name, label: name }) }
+    }
+    return out
+}
+
+export func certificateOptions(cfg: Json, http: HttpHostServices) Json[] {
+    res := doGetAll(cfg, http, "/certificates", "certificates", pickerOpts())
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for c in res.rows("items") {
+        cid := c.text("id")
+        if cid == "" { continue }
+        var dnsNames: string[] = []
+        for dn in c.rows("dns_names") { dnsNames.push(dn.asText()) }
+        joined := join(dnsNames, ", ")
+        name := c.text("name")
+        out.push(Json {
+            id: cid,
+            label: joined != "" ? name + " (" + joined + ")" : name
+        })
+    }
+    return out
+}

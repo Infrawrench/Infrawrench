@@ -1,0 +1,84 @@
+import { floor } from "std/math"
+import { now } from "std/time"
+import { dict, sorted } from "std/collections"
+
+export func defaultMetricsWindowMs() number {
+    return 30 * 24 * 60 * 60 * 1000
+}
+
+func dayMs() number {
+    return 24 * 60 * 60 * 1000
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" && timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json { startMs: endMs - windowMs, endMs }
+}
+
+export func runSeries(runs: Json[], startMs: number, endMs: number) Json[] {
+    buckets := dict<Json[]>()
+    var times: number[] = []
+    seen := dict<bool>()
+
+    for r in runs {
+        t := r.num("createdAt") * 1000
+        if t < startMs || t > endMs { continue }
+        k := floor(t / dayMs()) * dayMs()
+        kStr := "" + k
+        buckets.append(kStr, r)
+        if !seen.has(kStr) {
+            seen.put(kStr, true)
+            times.push(k)
+        }
+    }
+
+    ordered := sorted(times, (a: number, b: number) => a - b)
+    var countPts: Json[] = []
+    var failedPts: Json[] = []
+    var trackedPts: Json[] = []
+    var driftPts: Json[] = []
+    var addPts: Json[] = []
+    var changePts: Json[] = []
+    var delPts: Json[] = []
+
+    for timestamp in ordered {
+        group := buckets.getOr("" + timestamp, [])
+        var failedN = 0
+        var trackedN = 0
+        var driftN = 0
+        var addN = 0
+        var changeN = 0
+        var delN = 0
+        for r in group {
+            if r.text("state") == "FAILED" { failedN = failedN + 1 }
+            if r.text("type") == "TRACKED" { trackedN = trackedN + 1 }
+            if r.flag("driftDetection") { driftN = driftN + 1 }
+            delta := r.get("delta")
+            if delta.kind() == "object" {
+                addN = addN + delta.num("addCount")
+                changeN = changeN + delta.num("changeCount")
+                delN = delN + delta.num("deleteCount")
+            }
+        }
+        countPts.push(Json { timestamp, value: group.length })
+        failedPts.push(Json { timestamp, value: failedN })
+        trackedPts.push(Json { timestamp, value: trackedN })
+        driftPts.push(Json { timestamp, value: driftN })
+        addPts.push(Json { timestamp, value: addN })
+        changePts.push(Json { timestamp, value: changeN })
+        delPts.push(Json { timestamp, value: delN })
+    }
+
+    var out: Json[] = []
+    if countPts.length > 0 { out.push(Json { label: "Runs", unit: "runs", points: countPts }) }
+    if failedPts.length > 0 { out.push(Json { label: "Failed runs", unit: "runs", points: failedPts }) }
+    if trackedPts.length > 0 { out.push(Json { label: "Tracked runs", unit: "runs", points: trackedPts }) }
+    if driftPts.length > 0 { out.push(Json { label: "Drift detection runs", unit: "runs", points: driftPts }) }
+    if addPts.length > 0 { out.push(Json { label: "Resources to add", unit: "resources", points: addPts }) }
+    if changePts.length > 0 { out.push(Json { label: "Resources to change", unit: "resources", points: changePts }) }
+    if delPts.length > 0 { out.push(Json { label: "Resources to delete", unit: "resources", points: delPts }) }
+    return out
+}

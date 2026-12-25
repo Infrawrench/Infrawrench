@@ -1,0 +1,638 @@
+import { jsonValue } from "std/json"
+import { Dict } from "std/collections"
+import { split, stripPrefix } from "std/str"
+import { pathEncode, externalIdOf } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { mgmtGet, paged } from "./api"
+import { resolveTeamId } from "./preflight"
+import { usageMetricOptions, deployKeyActions, roleActions } from "./constants"
+
+func regionLocation(name: string) string {
+    if name == "aws-us-east-1" { return "US East (N. Virginia)" }
+    if name == "aws-eu-west-1" { return "EU West (Ireland)" }
+    if name == "aws-ca-central-1" { return "Canada (Central)" }
+    if name == "aws-ap-southeast-2" { return "Asia Pacific (Sydney)" }
+    return name
+}
+
+func regionFlag(name: string) string {
+    if name == "aws-us-east-1" { return "🇺🇸" }
+    if name == "aws-eu-west-1" { return "🇮🇪" }
+    if name == "aws-ca-central-1" { return "🇨🇦" }
+    if name == "aws-ap-southeast-2" { return "🇦🇺" }
+    return ""
+}
+
+func typeOptions() Json[] {
+    return [
+        Json { id: "prod", label: "Production" },
+        Json { id: "dev", label: "Development" },
+        Json { id: "preview", label: "Preview" },
+        Json { id: "custom", label: "Custom" }
+    ]
+}
+
+func fetchRegionOptions(ctx: Json, http: HttpHostServices, teamCache: Dict<number>) Json {
+    tidRes := resolveTeamId(ctx, http, teamCache)
+    if !tidRes.flag("ok") { return tidRes }
+    res := mgmtGet(ctx, http, "/teams/" + pathEncode("" + tidRes.num("teamId")) + "/list_deployment_regions", Json {})
+    if !res.flag("ok") { return res }
+    var regions: Json[] = []
+    for r in res.get("body").rows("items") {
+        if !r.flag("available") { continue }
+        rName := r.text("name")
+        rLabel := r.text("displayName") != "" ? r.text("displayName") : rName
+        regions.push(Json {
+            id: rName,
+            label: rLabel,
+            location: regionLocation(rName),
+            flag: regionFlag(rName)
+        })
+    }
+    return Json { ok: true, regions }
+}
+
+func fetchClassOptions(ctx: Json, http: HttpHostServices, teamCache: Dict<number>) Json {
+    tidRes := resolveTeamId(ctx, http, teamCache)
+    if !tidRes.flag("ok") { return tidRes }
+    res := mgmtGet(ctx, http, "/teams/" + pathEncode("" + tidRes.num("teamId")) + "/list_deployment_classes", Json {})
+    if !res.flag("ok") { return res }
+    var options: Json[] = [Json { id: "", label: "Team default" }]
+    for c in res.get("body").rows("items") {
+        if !c.flag("available") { continue }
+        cType := c.text("type")
+        options.push(Json { id: cType, label: cType })
+    }
+    return Json { ok: true, options }
+}
+
+func fetchProjectsForPicker(ctx: Json, http: HttpHostServices, teamCache: Dict<number>) Json {
+    tidRes := resolveTeamId(ctx, http, teamCache)
+    if !tidRes.flag("ok") { return tidRes }
+    team := pathEncode("" + tidRes.num("teamId"))
+    return paged(ctx, http, "/teams/{team_id}/projects", "/teams/" + team + "/projects", Json {})
+}
+
+func fetchDeploymentsForPicker(ctx: Json, http: HttpHostServices, teamCache: Dict<number>) Json {
+    tidRes := resolveTeamId(ctx, http, teamCache)
+    if !tidRes.flag("ok") { return tidRes }
+    team := pathEncode("" + tidRes.num("teamId"))
+    res := paged(ctx, http, "/teams/{team_id}/list_deployments", "/teams/" + team + "/list_deployments", Json {})
+    if !res.flag("ok") { return res }
+    var cloud: Json[] = []
+    for d in res.rows("items") {
+        if d.text("kind") != "local" { cloud.push(d) }
+    }
+    return Json { ok: true, items: cloud }
+}
+
+func projectPickerFields(ctx: Json, http: HttpHostServices, teamCache: Dict<number>, parent: string) Json {
+    if parent != "" { return Json { ok: true, fields: [] } }
+    projsRes := fetchProjectsForPicker(ctx, http, teamCache)
+    if !projsRes.flag("ok") { return projsRes }
+    var options: Json[] = []
+    for p in projsRes.rows("items") {
+        options.push(Json {
+            id: "" + p.num("id"),
+            label: p.text("name"),
+            description: p.text("slug")
+        })
+    }
+    var field = Json {
+        key: "projectId",
+        label: "Project",
+        kind: "select",
+        required: true,
+        options
+    }
+    if options.length > 0 {
+        field = field.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return Json { ok: true, fields: [field] }
+}
+
+func deploymentPickerFields(ctx: Json, http: HttpHostServices, teamCache: Dict<number>, parent: string) Json {
+    if parent != "" { return Json { ok: true, fields: [] } }
+    depsRes := fetchDeploymentsForPicker(ctx, http, teamCache)
+    if !depsRes.flag("ok") { return depsRes }
+    projsRes := fetchProjectsForPicker(ctx, http, teamCache)
+    if !projsRes.flag("ok") { return projsRes }
+    var names = Json {}
+    for p in projsRes.rows("items") {
+        names = names.set("" + p.num("id"), jsonValue(p.text("name")))
+    }
+    var options: Json[] = []
+    for d in depsRes.rows("items") {
+        pidStr := "" + d.num("projectId")
+        projName := names.text(pidStr) != "" ? names.text(pidStr) : pidStr
+        dName := d.text("name")
+        ref := d.text("reference")
+        labelSuffix := ref != "" ? ref : dName
+        options.push(Json {
+            id: dName,
+            label: projName + " / " + labelSuffix,
+            description: d.text("deploymentType") + " · " + dName
+        })
+    }
+    var field = Json {
+        key: "deploymentName",
+        label: "Deployment",
+        kind: "select",
+        required: true,
+        options
+    }
+    if options.length > 0 {
+        field = field.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return Json { ok: true, fields: [field] }
+}
+
+func streamShowWhen(types: string[]) Json {
+    return Json { fieldKey: "streamType", fieldValues: types }
+}
+
+export func getConvexCreateConfig(ctx: Json, http: HttpHostServices, teamCache: Dict<number>, typeId: string, parentResourceId: string) Json {
+    parent := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+
+    if typeId == "convex-project" {
+        regRes := fetchRegionOptions(ctx, http, teamCache)
+        if !regRes.flag("ok") { return regRes }
+        clsRes := fetchClassOptions(ctx, http, teamCache)
+        if !clsRes.flag("ok") { return clsRes }
+        regions := regRes.rows("regions")
+        classes := clsRes.rows("options")
+
+        var regionField = Json {
+            key: "region",
+            label: "Region",
+            kind: "region-picker",
+            required: false,
+            regions,
+            showWhen: Json { fieldKey: "deploymentType", fieldValuesNot: [""] }
+        }
+        if regions.length > 0 {
+            regionField = regionField.set("defaultValue", jsonValue(regions[0].text("id")))
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Project Name", kind: "text", required: true },
+                    Json {
+                        key: "deploymentType",
+                        label: "Create a Deployment",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "", label: "No, just the project" },
+                            Json { id: "prod", label: "Production" },
+                            Json { id: "dev", label: "Development" }
+                        ],
+                        defaultValue: "prod"
+                    },
+                    regionField,
+                    Json {
+                        key: "class",
+                        label: "Deployment Class",
+                        kind: "select",
+                        required: false,
+                        options: classes,
+                        defaultValue: "",
+                        showWhen: Json { fieldKey: "deploymentType", fieldValuesNot: [""] }
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "convex-deployment" {
+        regRes := fetchRegionOptions(ctx, http, teamCache)
+        if !regRes.flag("ok") { return regRes }
+        clsRes := fetchClassOptions(ctx, http, teamCache)
+        if !clsRes.flag("ok") { return clsRes }
+        pickerRes := projectPickerFields(ctx, http, teamCache, parent)
+        if !pickerRes.flag("ok") { return pickerRes }
+        regions := regRes.rows("regions")
+        classes := clsRes.rows("options")
+
+        var fields: Json[] = []
+        for pf in pickerRes.rows("fields") { fields.push(pf) }
+        fields.push(Json {
+            key: "deploymentType",
+            label: "Type",
+            kind: "select",
+            required: true,
+            options: typeOptions(),
+            defaultValue: "dev"
+        })
+        fields.push(Json {
+            key: "reference",
+            label: "Reference",
+            kind: "text",
+            required: false,
+            placeholder: "staging",
+            description: "A name unique within the project, used by the CLI's --deployment flag."
+        })
+        var regionField = Json {
+            key: "region",
+            label: "Region",
+            kind: "region-picker",
+            required: false,
+            regions
+        }
+        if regions.length > 0 {
+            regionField = regionField.set("defaultValue", jsonValue(regions[0].text("id")))
+        }
+        fields.push(regionField)
+        fields.push(Json {
+            key: "class",
+            label: "Class",
+            kind: "select",
+            required: false,
+            options: classes,
+            defaultValue: ""
+        })
+        fields.push(Json {
+            key: "isDefault",
+            label: "Default Production Deployment",
+            kind: "select",
+            required: false,
+            options: [
+                Json { id: "", label: "Leave as is" },
+                Json { id: "true", label: "Yes" },
+                Json { id: "false", label: "No" }
+            ],
+            defaultValue: "",
+            showWhen: Json { fieldKey: "deploymentType", fieldValue: "prod" }
+        })
+        fields.push(Json {
+            key: "expiresAt",
+            label: "Delete Automatically At",
+            kind: "datetime",
+            required: false,
+            description: "Optional. Preview deployments expire by default."
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "convex-env-var" {
+        pickerRes := deploymentPickerFields(ctx, http, teamCache, parent)
+        if !pickerRes.flag("ok") { return pickerRes }
+        var fields: Json[] = []
+        for pf in pickerRes.rows("fields") { fields.push(pf) }
+        fields.push(Json {
+            key: "name",
+            label: "Name",
+            kind: "text",
+            required: true,
+            placeholder: "OPENAI_API_KEY"
+        })
+        fields.push(Json { key: "value", label: "Value", kind: "password", required: true })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "convex-default-env-var" {
+        pickerRes := projectPickerFields(ctx, http, teamCache, parent)
+        if !pickerRes.flag("ok") { return pickerRes }
+        var fields: Json[] = []
+        for pf in pickerRes.rows("fields") { fields.push(pf) }
+        fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+        fields.push(Json { key: "value", label: "Value", kind: "password", required: true })
+        fields.push(Json {
+            key: "deploymentTypes",
+            label: "Apply To",
+            kind: "policy-picker",
+            required: true,
+            policies: typeOptions(),
+            description: "New deployments of these types start with this variable."
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "convex-deploy-key" {
+        pickerRes := deploymentPickerFields(ctx, http, teamCache, parent)
+        if !pickerRes.flag("ok") { return pickerRes }
+        var fields: Json[] = []
+        for pf in pickerRes.rows("fields") { fields.push(pf) }
+        var policies: Json[] = []
+        for a in deployKeyActions() {
+            parts := split(a, ":")
+            cat := parts.length > 1 ? parts[1] : ""
+            policies.push(Json {
+                id: a,
+                label: stripPrefix(a, "deployment:"),
+                category: cat
+            })
+        }
+        fields.push(Json {
+            key: "name",
+            label: "Name",
+            kind: "text",
+            required: true,
+            placeholder: "github-actions"
+        })
+        fields.push(Json {
+            key: "allowedActions",
+            label: "Allowed Actions",
+            kind: "policy-picker",
+            required: false,
+            description: "Leave empty for a key with every permission on this deployment.",
+            policies
+        })
+        fields.push(Json { key: "expiresAt", label: "Expires At", kind: "datetime", required: false })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "convex-preview-deploy-key" {
+        pickerRes := projectPickerFields(ctx, http, teamCache, parent)
+        if !pickerRes.flag("ok") { return pickerRes }
+        var fields: Json[] = []
+        for pf in pickerRes.rows("fields") { fields.push(pf) }
+        fields.push(Json {
+            key: "name",
+            label: "Name",
+            kind: "text",
+            required: true,
+            placeholder: "vercel-previews"
+        })
+        fields.push(Json { key: "expiresAt", label: "Expires At", kind: "datetime", required: false })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "convex-custom-domain" {
+        pickerRes := deploymentPickerFields(ctx, http, teamCache, parent)
+        if !pickerRes.flag("ok") { return pickerRes }
+        var fields: Json[] = []
+        for pf in pickerRes.rows("fields") { fields.push(pf) }
+        fields.push(Json {
+            key: "domain",
+            label: "Domain",
+            kind: "text",
+            required: true,
+            placeholder: "api.example.com"
+        })
+        fields.push(Json {
+            key: "requestDestination",
+            label: "Serves",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "convexCloud", label: "Client API (convex.cloud)" },
+                Json { id: "convexSite", label: "HTTP actions (convex.site)" }
+            ],
+            defaultValue: "convexCloud",
+            description: "Point a CNAME at the deployment afterwards; Convex verifies it automatically."
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "convex-log-stream" {
+        pickerRes := deploymentPickerFields(ctx, http, teamCache, parent)
+        if !pickerRes.flag("ok") { return pickerRes }
+        var fields: Json[] = []
+        for pf in pickerRes.rows("fields") { fields.push(pf) }
+        var ddSites: Json[] = []
+        for s in ["US1", "US3", "US5", "EU", "US1_FED", "AP1"] {
+            ddSites.push(Json { id: s, label: s })
+        }
+        var topicPolicies: Json[] = []
+        for t in [
+            "console",
+            "function_execution",
+            "exception",
+            "audit_log",
+            "verification",
+            "scheduler_stats",
+            "scheduled_job_lag",
+            "current_storage_usage",
+            "concurrency_stats",
+            "storage_api_bandwidth",
+            "ai_gateway_usage",
+            "log_stream_egress",
+            "custom_audit"
+        ] {
+            topicPolicies.push(Json { id: t, label: t })
+        }
+        fields.push(Json {
+            key: "streamType",
+            label: "Destination",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "webhook", label: "Webhook" },
+                Json { id: "datadog", label: "Datadog" },
+                Json { id: "axiom", label: "Axiom" },
+                Json { id: "sentry", label: "Sentry (exceptions)" },
+                Json { id: "postHogLogs", label: "PostHog Logs" },
+                Json { id: "postHogErrorTracking", label: "PostHog Error Tracking" }
+            ],
+            defaultValue: "webhook"
+        })
+        fields.push(Json {
+            key: "url",
+            label: "Webhook URL",
+            kind: "text",
+            required: false,
+            showWhen: streamShowWhen(["webhook"])
+        })
+        fields.push(Json {
+            key: "format",
+            label: "Format",
+            kind: "select",
+            required: false,
+            options: [
+                Json { id: "jsonl", label: "JSONL (one event per line)" },
+                Json { id: "json", label: "JSON (array per request)" }
+            ],
+            defaultValue: "jsonl",
+            showWhen: streamShowWhen(["webhook"])
+        })
+        fields.push(Json {
+            key: "siteLocation",
+            label: "Datadog Site",
+            kind: "select",
+            required: false,
+            options: ddSites,
+            defaultValue: "US1",
+            showWhen: streamShowWhen(["datadog"])
+        })
+        fields.push(Json {
+            key: "apiKey",
+            label: "API Key or Token",
+            kind: "password",
+            required: false,
+            showWhen: streamShowWhen(["datadog", "axiom", "postHogLogs", "postHogErrorTracking"])
+        })
+        fields.push(Json {
+            key: "service",
+            label: "Datadog Service",
+            kind: "text",
+            required: false,
+            showWhen: streamShowWhen(["datadog"])
+        })
+        fields.push(Json {
+            key: "tags",
+            label: "Datadog Tags",
+            kind: "string-list",
+            required: false,
+            showWhen: streamShowWhen(["datadog"])
+        })
+        fields.push(Json {
+            key: "datasetName",
+            label: "Axiom Dataset",
+            kind: "text",
+            required: false,
+            showWhen: streamShowWhen(["axiom"])
+        })
+        fields.push(Json {
+            key: "ingestUrl",
+            label: "Axiom Ingest URL",
+            kind: "text",
+            required: false,
+            showWhen: streamShowWhen(["axiom"])
+        })
+        fields.push(Json {
+            key: "dsn",
+            label: "Sentry DSN",
+            kind: "password",
+            required: false,
+            showWhen: streamShowWhen(["sentry"])
+        })
+        fields.push(Json {
+            key: "host",
+            label: "PostHog Host",
+            kind: "text",
+            required: false,
+            placeholder: "https://us.i.posthog.com",
+            showWhen: streamShowWhen(["postHogLogs", "postHogErrorTracking"])
+        })
+        fields.push(Json {
+            key: "topics",
+            label: "Topics",
+            kind: "policy-picker",
+            required: false,
+            description: "Leave empty to send every topic, including future ones.",
+            policies: topicPolicies,
+            showWhen: streamShowWhen(["webhook", "datadog", "axiom", "postHogLogs"])
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "convex-usage-limit" {
+        pickerRes := deploymentPickerFields(ctx, http, teamCache, parent)
+        if !pickerRes.flag("ok") { return pickerRes }
+        var fields: Json[] = []
+        for pf in pickerRes.rows("fields") { fields.push(pf) }
+        fields.push(Json {
+            key: "metric",
+            label: "Metric",
+            kind: "select",
+            required: true,
+            options: usageMetricOptions(),
+            defaultValue: "functionCalls"
+        })
+        fields.push(Json {
+            key: "window",
+            label: "Per",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "month", label: "Calendar month" },
+                Json { id: "day", label: "Calendar day (UTC)" }
+            ],
+            defaultValue: "month"
+        })
+        fields.push(Json { key: "limit", label: "Limit", kind: "number", required: true, minValue: 1 })
+        fields.push(Json {
+            key: "limitType",
+            label: "When Crossed",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "warning", label: "Warn" },
+                Json { id: "disable", label: "Disable the deployment" }
+            ],
+            defaultValue: "warning"
+        })
+        fields.push(Json {
+            key: "enabled",
+            label: "Enabled",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "true", label: "Yes" },
+                Json { id: "false", label: "No" }
+            ],
+            defaultValue: "true"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "convex-invite" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "email", label: "Email", kind: "text", required: true },
+                    Json {
+                        key: "role",
+                        label: "Role",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "developer", label: "Developer" },
+                            Json { id: "admin", label: "Admin" }
+                        ],
+                        defaultValue: "developer"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "convex-custom-role" {
+        var policies: Json[] = []
+        for a in roleActions() {
+            parts := split(a, ":")
+            cat := parts.length > 0 ? parts[0] : ""
+            policies.push(Json { id: a, label: a, category: cat })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "effect",
+                        label: "Effect",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "allow", label: "Allow" },
+                            Json { id: "deny", label: "Deny" }
+                        ],
+                        defaultValue: "allow"
+                    },
+                    Json {
+                        key: "actions",
+                        label: "Permissions",
+                        kind: "policy-picker",
+                        required: true,
+                        policies
+                    },
+                    Json {
+                        key: "resource",
+                        label: "Applies To",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "project:*",
+                        description: "Resource path: project:* for every project, project:slug=my-app for one, project:*:deployment:type=prod for production deployments."
+                    }
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, error: "Convex plugin: no create form for \"" + typeId + "\"." }
+}

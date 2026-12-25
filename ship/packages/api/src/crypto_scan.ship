@@ -1,0 +1,674 @@
+// Public-key cryptography in source code: calls, configuration, keys and the
+// libraries that bring it. The rules are data (crypto_rules.json); this runs
+// them, reads the formats a pattern cannot, and names what was found.
+import { Bytes } from "std/bytes"
+import { Dict, dict, sorted } from "std/collections"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { max, min, parseNumber } from "std/math"
+import { findMatches, matchPositions, testPattern } from "std/regex"
+import { contains, endsWith, indexOf, join, lastIndexOf, len, replace, split, startsWith, stripPrefix, stripSuffix, substring, toLower, trim, utf8Length, words } from "std/str"
+import { lossy } from "./tar"
+import { classify, classifyList, cryptoPriority } from "./crypto_algorithms"
+import { readDer, readPem, readSshKeys } from "./crypto_keys"
+import { placed } from "./hcl"
+import { lexKinds, withoutComments } from "./crypto_lex"
+
+const CODE = 0
+const COMMENT = 2
+const MOST_BYTES = 1048576
+const MOST_ASSETS = 500
+
+func data() Json { return embed<Json>("./crypto_rules.json") }
+
+struct Finding {
+    at: number
+    rule: string
+    algorithm: string
+    // -1 when it isn't known.
+    keySize: number
+    curve: string
+    usage: string
+    confidence: string
+    lifetime: string
+    said: string
+    names: string[]
+    ordered: bool
+    // Leave it out when the name is not an algorithm.
+    quiet: bool
+    unsure: bool
+    detail: Json
+}
+
+func found(at: number, rule: string, algorithm: string, usage: string, confidence: string, said: string, detail: Json) Finding {
+    return Finding { at, rule, algorithm, keySize: -1, curve: "", usage, confidence, lifetime: "", said, names: [], ordered: false, quiet: false, unsure: false, detail }
+}
+
+export struct FileScan {
+    assets: Json[]
+    // Why nothing (or not everything) was read, or "".
+    skipped: string
+    bytes: number
+}
+
+// Which files --------------------------------------------------------------
+
+func plainPath(path: string) string {
+    var out = replace(path, "\\", "/")
+    for startsWith(out, "./") { out = substring(out, 2, len(out)) }
+    for startsWith(out, "/") { out = substring(out, 1, len(out)) }
+    return out
+}
+
+struct Reading {
+    language: string
+    skipped: string
+}
+
+func listed(list: Json, name: string) bool {
+    for item in list.list() { if item.asText() == name { return true } }
+    return false
+}
+
+func readable(path: string) Reading {
+    as_ := (language: string) => Reading { language, skipped: "" }
+    not := (skipped: string) => Reading { language: "", skipped }
+    segments := split(plainPath(path), "/")
+    name := segments[segments.length - 1]
+    if name == "" { return not("unsupported") }
+    for i, segment := range segments { if i < segments.length - 1 && listed(data().get("excluded"), segment) { return not("excluded-directory") } }
+    if listed(data().get("lockfiles"), name) { return not("lockfile") }
+    if testPattern("(?:\\.min\\.(?:m?js|css)|\\.bundle\\.js|\\.map|\\.pb\\.(?:go|cc|h)|_pb2(?:_grpc)?\\.pyi?|\\.pb\\.swift|\\.g\\.dart|\\.gen\\.[a-z]+|\\.generated\\.[a-z]+|[._-]generated\\.[a-z]+|\\.designer\\.cs|\\.d\\.(?:m|c)?ts)$|^zz_generated\\.", "i", name) { return not("generated") }
+    parent := segments.length > 1 ? segments[segments.length - 2] : ""
+    if parent == "sshd_config.d" || parent == "ssh_config.d" || (name == "config" && parent == ".ssh") { return as_("sshconfig") }
+    if data().get("names").text(name) != "" { return as_(data().get("names").text(name)) }
+    if startsWith(name, "Dockerfile.") || startsWith(name, "Containerfile.") { return as_("dockerfile") }
+    if startsWith(name, ".env.") { return as_("config") }
+    if isRequirements(name) { return as_("requirements") }
+    dot := lastIndexOf(name, ".")
+    if dot < 0 { return as_("text") }
+    language := dot > 0 ? data().get("extensions").text(toLower(substring(name, dot + 1, len(name)))) : ""
+    return language != "" ? as_(language) : not("unsupported")
+}
+
+func isRequirements(name: string) bool { return testPattern("^(?:requirements|constraints)[\\w.-]*\\.(?:txt|in)$", "", name) }
+
+// Why a path is never read, or "".
+export func pathSkipped(path: string) string { return readable(path).skipped }
+
+export func isTestPath(path: string) bool {
+    return testPattern("(^|/)(__tests?__|tests?|Tests?|specs?|__mocks__|__fixtures__|fixtures|testdata|e2e)/|[._-](test|spec)\\.[^/]+$|(^|/)test_[^/]+\\.py$|(^|/)conftest\\.py$|[a-z0-9]Tests?\\.(java|kt|cs|swift|scala)$", "", plainPath(path))
+}
+
+func shebang(text: string) string {
+    if !startsWith(text, "#!") { return "" }
+    line := substring(split(substring(text, 0, 200), "\n")[0], 0, 200)
+    for pair in [["\\b(?:ba|z|k|da)?sh\\b", "shell"], ["\\bpython[\\d.]*\\b", "python"], ["\\bruby\\b", "ruby"], ["\\b(?:node|deno|bun)\\b", "js"], ["\\bphp\\b", "php"]] {
+        if testPattern(pair[0], "", line) { return pair[1] }
+    }
+    return ""
+}
+
+func looksGenerated(text: string) bool {
+    if testPattern("@generated\\b|\\bCode generated\\b[^\\n]{0,120}\\bDO NOT EDIT\\b|<auto-generated\\b|\\bAUTO-?GENERATED FILE\\b|\\bThis file (?:is|was) (?:auto-?)?generated\\b", "i", substring(text, 0, 2048)) { return true }
+    for line in split(text, "\n") { if len(line) > 20000 { return true } }
+    return false
+}
+
+// Rules --------------------------------------------------------------------
+
+// $1 to $9 stand for what the pattern caught; "" when one of them is missing.
+func filled(template: string, m: Json) string {
+    if !contains(template, "$") { return template }
+    var out = template
+    for i in [1, 2, 3, 4, 5, 6, 7, 8, 9] {
+        if !contains(out, "$" + i) { continue }
+        value := m.at(i).asText()
+        if value == "" { return "" }
+        out = replace(out, "$" + i, value)
+    }
+    return out
+}
+
+func pieces(pattern: string, text: string) string[] {
+    var out: string[] = []
+    for m in findMatches(pattern, "", text).list() { out.push(m.at(0).asText()) }
+    return out
+}
+
+func tlsNames(text: string) string[] {
+    var out: string[] = []
+    for token in pieces("[^\\s:,|/\\[\\]{}()\"']+", text) {
+        if startsWith(token, "-") || startsWith(token, "!") { continue }
+        var name = token
+        for startsWith(name, "?") || startsWith(name, "*") || startsWith(name, "&") { name = substring(name, 1, len(name)) }
+        name = substring(name, lastIndexOf(name, ".") + 1, len(name))
+        if name != "" && name != "DEFAULT" { out.push(name) }
+    }
+    return out
+}
+
+func sshNames(text: string) string[] {
+    var out: string[] = []
+    for token in pieces("[^\\s,\"'{}]+", text) {
+        var name = stripPrefix(replace(token, "*", ""), "ssh.")
+        for word in ["KeyExchange", "KeyAlgo", "CertAlgo"] {
+            if startsWith(name, word) {
+                name = stripPrefix(name, word)
+                break
+            }
+        }
+        if name != "" { out.push(name) }
+    }
+    return out
+}
+
+const RULES = dict<Json[]>()
+
+func rulesFor(language: string) Json[] {
+    if !RULES.has(language) {
+        var out: Json[] = []
+        for r in data().rows("rules") { if listed(r.get("languages"), language) { out.push(r) } }
+        RULES.put(language, out)
+    }
+    return RULES.getOr(language, [])
+}
+
+func imported(rule: Json, masked: string) bool {
+    needs := rule.rows("imports")
+    for i in needs { if testPattern(i.text("pattern"), i.text("flags"), masked) { return true } }
+    return needs.length == 0
+}
+
+func byRules(language: string, path: string, text: string, masked: string, kinds: number[], out: Finding[]) void {
+    for rule in rulesFor(language) {
+        if rule.text("paths") != "" && !testPattern(rule.text("paths"), "", path) { continue }
+        if !imported(rule, masked) { continue }
+        matches := findMatches(rule.text("pattern"), rule.text("flags"), masked).list()
+        if matches.length == 0 { continue }
+        starts := matchPositions(rule.text("pattern"), rule.text("flags"), masked)
+        for i, m := range matches {
+            whole := m.at(0).asText()
+            var end = starts[i] + len(whole)
+            if whole == "" { continue }
+            var start = starts[i]
+            for start < end && trim(substring(masked, start, start + 1)) == "" { start = start + 1 }
+            kind := start < kinds.length ? kinds[start] : CODE
+            if kind == COMMENT || (rule.text("anchor") != "any" && kind != CODE) { continue }
+            // Such a pattern also takes the character that ends its number.
+            if rule.flag("tail") && m.at(1).asText() != "" && !testPattern("[0-9]$", "", whole) { end = end - 1 }
+            var algorithm = filled(rule.text("algorithm"), m)
+            if algorithm == "" { algorithm = rule.text("fallback") }
+            if algorithm == "" { continue }
+            known := rule.get("map").text(toLower(algorithm))
+            if known != "" { algorithm = known }
+            f := found(start, rule.text("id"), algorithm, rule.text("usage"), rule.text("confidence"), substring(text, start, end), Json {})
+            size := filled(rule.text("keySize"), m)
+            if testPattern("^[0-9]+$", "", size) { f.keySize = parseNumber(size) }
+            f.curve = filled(rule.text("curve"), m)
+            f.lifetime = rule.text("lifetime")
+            f.quiet = rule.flag("skip")
+            list := rule.get("list")
+            if list.present() {
+                f.ordered = list.text("order") == "ordered"
+                if list.text("kind") == "tls-groups" {
+                    f.names = tlsNames(algorithm)
+                    f.detail = Json { protocol: "tls" }
+                } else {
+                    // OpenSSH: + adds to the defaults, - takes away from them.
+                    var given = trim(algorithm)
+                    if startsWith(given, "\"") || startsWith(given, "'") { given = substring(given, 1, len(given)) }
+                    sign := substring(given, 0, 1)
+                    signed := sign == "+" || sign == "-" || sign == "^"
+                    f.names = sshNames(signed ? substring(given, 1, len(given)) : given)
+                    f.detail = Json { protocol: "ssh" }
+                    if sign == "+" || sign == "-" {
+                        f.unsure = true
+                        f.detail = f.detail.set("note", jsonValue(sign == "+" ? "The list is appended to the OpenSSH defaults, which depend on its version, so the preferred algorithm is not in this file." : "The list removes algorithms from the OpenSSH defaults, which depend on its version, so what remains is not in this file."))
+                    }
+                }
+                if f.names.length == 0 { continue }
+            }
+            out.push(f)
+        }
+    }
+}
+
+// Keys ---------------------------------------------------------------------
+
+func keyFinding(k: Json, rule: string, usage: string, said: string) Finding {
+    f := found(k.num("at"), rule, k.text("algorithm"), usage, k.text("confidence"), said, k.get("detail"))
+    if k.get("keySize").present() { f.keySize = k.num("keySize") }
+    f.curve = k.text("curve")
+    f.lifetime = k.text("lifetime")
+    return f
+}
+
+func blockFinding(k: Json, masked: string) Finding {
+    block := k.text("block")
+    if block == "private" {
+        f := keyFinding(k, "artifact.pem-private-key", "stored-key", "-----BEGIN " + k.get("detail").text("keyFormat") + "-----")
+        f.detail = Json { leakedPrivateKey: true }.merge(k.get("detail"))
+        return f
+    }
+    what := block == "certificate" ? "certificate" : (block == "request" ? "certificate request" : "public key")
+    rule := block == "certificate" ? "artifact.x509-certificate" : (block == "request" ? "artifact.pem-certificate-request" : "artifact.pem-public-key")
+    return keyFinding(k, rule, block == "public" ? "stored-key" : "certificate", what + " " + k.get("detail").text("fingerprint"))
+}
+
+func byKeys(masked: string, path: string, out: Finding[]) void {
+    if contains(masked, "-----BEGIN ") { for k in readPem(masked) { out.push(blockFinding(k, masked)) } }
+    if !contains(masked, "AAAA") { return }
+    name := substring(path, lastIndexOf(path, "/") + 1, len(path))
+    known := testPattern("^(?:ssh_)?known_hosts2?$", "", name)
+    host := known || testPattern("^ssh_host_\\w+_key\\.pub$", "", name)
+    rule := known ? "artifact.ssh-known-host" : (testPattern("^authorized_keys2?$", "", name) ? "artifact.ssh-authorized-key" : "artifact.openssh-public-key")
+    for k in readSshKeys(masked) { out.push(keyFinding(k, rule, host ? "ssh-host-key" : "ssh-user-key", k.text("algorithm") + " " + k.get("detail").text("fingerprint"))) }
+}
+
+// Libraries ----------------------------------------------------------------
+
+struct Library {
+    at: number
+    name: string
+    algorithm: string
+}
+
+func mavenAlgorithm(group: string, artifact: string) string {
+    table := data().get("libraries").get("maven")
+    for key in table.keys() {
+        parts := split(key, ":")
+        fits := endsWith(parts[1], "*") ? startsWith(artifact, stripSuffix(parts[1], "*")) : artifact == parts[1]
+        if parts[0] == group && fits { return table.text(key) }
+    }
+    return ""
+}
+
+func eachMatch(pattern: string, text: string, visit: (at: number, m: Json) => void) void {
+    matches := findMatches(pattern, "", text).list()
+    if matches.length == 0 { return }
+    starts := matchPositions(pattern, "", text)
+    for i, m := range matches { visit(starts[i], m) }
+}
+
+func pythonName(name: string) string { return join(pieces("[^-_.]+", toLower(name)), "-") }
+
+func byManifest(masked: string, path: string, out: Finding[]) void {
+    name := substring(path, lastIndexOf(path, "/") + 1, len(path))
+    libraries := data().get("libraries")
+    var hits: Library[] = []
+    add := (at: number, library: string, algorithm: string) => { if algorithm != "" { hits.push(Library { at, name: library, algorithm }) } }
+    var rule = ""
+    if name == "package.json" {
+        rule = "manifest.package-json"
+        eachMatch("\"(?:dependencies|devDependencies|optionalDependencies|peerDependencies)\"[ \\t\\r\\n]*:[ \\t\\r\\n]*\\{([^{}]*)\\}", masked, (at: number, section: Json) => {
+            base := at + indexOf(section.at(0).asText(), "{") + 1
+            eachMatch("\"((?:@[\\w.-]+/)?[\\w.-]+)\"[ \\t\\r\\n]*:", section.at(1).asText(), (within: number, m: Json) => { add(base + within, m.at(1).asText(), libraries.get("npm").text(m.at(1).asText())) })
+        })
+    }
+    inner := (at: number, m: Json) => at + indexOf(m.at(0).asText(), m.at(1).asText())
+    if name == "go.mod" {
+        rule = "manifest.go-mod"
+        eachMatch("(?:^|\\n)[ \\t]*(?:require[ \\t]+)?([\\w.-]+(?:/[\\w.~-]+)+)[ \\t]+v[0-9]", masked, (at: number, m: Json) => {
+            module := m.at(1).asText()
+            for prefix in libraries.get("go").keys() {
+                if module == prefix || startsWith(module, prefix + "/") {
+                    add(inner(at, m), prefix, libraries.get("go").text(prefix))
+                    break
+                }
+            }
+        })
+    }
+    if isRequirements(name) {
+        rule = "manifest.requirements-txt"
+        var start = 0
+        for line in split(masked, "\n") {
+            for m in findMatches("^[ \\t]*([A-Za-z0-9][A-Za-z0-9._-]*)[ \\t]*(?:\\[[^\\]\\n]{0,200}\\])?[ \\t]*(?:[=<>!~;@\\r]|$)", "", line).list() {
+                add(inner(start, m), pythonName(m.at(1).asText()), libraries.get("pypi").text(pythonName(m.at(1).asText())))
+            }
+            start = start + len(line) + 1
+        }
+    }
+    tomlKey := "(?:^|\\n)[ \\t]*([A-Za-z0-9][A-Za-z0-9._-]*)[ \\t]*="
+    if name == "pyproject.toml" {
+        rule = "manifest.pyproject-toml"
+        eachMatch("[\"']([A-Za-z0-9][A-Za-z0-9._-]*)[ \\t]*(?:\\[[^\\]\\n\"']{0,200}\\])?[ \\t]*(?:[=<>!~;@][^\"'\\n]{0,200})?[\"']", masked, (at: number, m: Json) => { add(at + 1, pythonName(m.at(1).asText()), libraries.get("pypi").text(pythonName(m.at(1).asText()))) })
+        eachMatch(tomlKey, masked, (at: number, m: Json) => { add(inner(at, m), pythonName(m.at(1).asText()), libraries.get("pypi").text(pythonName(m.at(1).asText()))) })
+    }
+    if name == "Cargo.toml" {
+        rule = "manifest.cargo-toml"
+        for pattern in [tomlKey, "(?:^|\\n)[ \\t]*\\[(?:[\\w.-]+\\.)?(?:dev-|build-)?dependencies\\.([\\w-]+)\\]"] {
+            eachMatch(pattern, masked, (at: number, m: Json) => { add(inner(at, m), m.at(1).asText(), libraries.get("cargo").text(m.at(1).asText())) })
+        }
+    }
+    coordinate := (at: number, m: Json) => { add(at, m.at(1).asText() + ":" + m.at(2).asText(), mavenAlgorithm(m.at(1).asText(), m.at(2).asText())) }
+    if name == "pom.xml" {
+        rule = "manifest.pom-xml"
+        eachMatch("<groupId>[ \\t\\r\\n]*([\\w.-]+)[ \\t\\r\\n]*</groupId>[ \\t\\r\\n]*<artifactId>[ \\t\\r\\n]*([\\w.-]+)[ \\t\\r\\n]*</artifactId>", masked, coordinate)
+    }
+    if name == "build.gradle" || name == "build.gradle.kts" {
+        rule = "manifest.gradle"
+        eachMatch("[\"']([\\w.-]+):([\\w.-]+)(?::[^\"'\\n]{0,100})?[\"']", masked, (at: number, m: Json) => { coordinate(at + 1, m) })
+    }
+    seen := dict<bool>()
+    for h in sorted(hits, (a: Library, b: Library) => a.at - b.at) {
+        if seen.has(h.name) { continue }
+        seen.put(h.name, true)
+        out.push(found(h.at, rule, h.algorithm, "library", "possible", h.name, Json { library: h.name }))
+    }
+}
+
+// cert-manager -------------------------------------------------------------
+
+func firstGroup(pattern: string, text: string, group: number) string { return findMatches(pattern, "", text).at(0).at(group).asText() }
+
+// The lines after `start` that are indented deeper than their heading.
+func deeper(text: string, start: number, indent: number) string {
+    var end = start
+    for i, line := range split(substring(text, start, len(text)), "\n") {
+        leading := len(line) - len(replace(firstGroup("^[ \\t]*(.*)", line, 1), "\n", ""))
+        if trim(line) != "" && leading <= indent && i > 0 { break }
+        end = end + len(line) + 1
+        if end - start > 4000 { break }
+    }
+    return substring(text, start, end)
+}
+
+func byCertManager(masked: string, out: Finding[]) void {
+    if !contains(masked, "cert-manager.io/") { return }
+    var documents: string[] = []
+    var part: string[] = []
+    // Each document keeps the end of its separator, so positions add up.
+    for line in split(masked, "\n") {
+        if testPattern("^---[ \\t]*\\r?$", "", line) {
+            documents.push(join(part, "\n"))
+            part = []
+        }
+        part.push(line)
+    }
+    documents.push(join(part, "\n"))
+    var start = 0
+    for document in documents {
+        base := start
+        start = start + len(document) + 1
+        if !testPattern("(?:^|\\n)[ \\t]*apiVersion:[ \\t]*[\"']?cert-manager\\.io/", "", document) { continue }
+        kindLine := "(?:^|\\n)([ \\t]*)kind:[ \\t]*[\"']?Certificate[\"']?[ \\t]*(?:\\r?\\n|$)"
+        kinds := matchPositions(kindLine, "", document)
+        if kinds.length == 0 { continue }
+        kindAt := base + kinds[0] + indexOf(firstGroup(kindLine, document, 0), "kind:")
+        name := firstGroup("(?:^|\\n)[ \\t]+name:[ \\t]*[\"']?([\\w.-]{1,200})", document, 1)
+        authority := testPattern("(?:^|\\n)[ \\t]+isCA:[ \\t]*[\"']?true\\b", "", document)
+        keyLine := "(?:^|\\n)([ \\t]+)privateKey:[ \\t]*(?:\\r?\\n|\\{)"
+        keys := matchPositions(keyLine, "", document)
+        keyEnd := keys.length > 0 ? keys[0] + len(firstGroup(keyLine, document, 0)) : 0
+        block := keys.length > 0 ? deeper(document, keyEnd, len(firstGroup(keyLine, document, 1))) : ""
+        algorithm := firstGroup("(?:^|\\n)[ \\t]+algorithm:[ \\t]*[\"']?(RSA|ECDSA|Ed25519|MLDSA)\\b", "\n" + block, 1)
+        size := firstGroup("(?:^|\\n)[ \\t]+size:[ \\t]*[\"']?([0-9]{2,5})\\b", "\n" + block, 1)
+        bits := size != "" ? parseNumber(size) : 2048
+        if algorithm == "" {
+            f := found(kindAt, "k8s.cert-manager.default-private-key", "RSA", "certificate", "likely", "Certificate " + name + " privateKey.algorithm unset", Json { note: "No privateKey.algorithm is set, so cert-manager issues an RSA key." })
+            f.keySize = bits
+            f.lifetime = authority ? "long" : ""
+            out.push(f)
+            continue
+        }
+        f := found(base + keyEnd + max(0, indexOf(block, "algorithm:")), "k8s.cert-manager.private-key-algorithm", algorithm, "certificate", "confirmed", "Certificate " + name + " privateKey.algorithm " + algorithm + (size != "" ? " size " + size : ""), Json {})
+        f.lifetime = authority ? "long" : ""
+        if algorithm == "MLDSA" { f.algorithm = size == "44" || size == "65" || size == "87" ? "ML-DSA-" + size : "ML-DSA" }
+        if algorithm == "ECDSA" && (size == "" || size == "256" || size == "384" || size == "521") { f.curve = "P-" + (size != "" ? size : "256") }
+        if algorithm == "RSA" { f.keySize = bits }
+        out.push(f)
+    }
+}
+
+// Terraform ----------------------------------------------------------------
+
+struct Span {
+    start: number
+    end: number
+    depth: number
+}
+
+struct Source {
+    text: string
+    kinds: number[]
+    chars: string[]
+    depth: number[]
+}
+
+func sourceOf(text: string, kinds: number[]) Source {
+    chars := placed(text)
+    var depth: number[] = []
+    var d = 0
+    for i, c := range chars {
+        depth.push(d)
+        if kinds[i] != CODE { continue }
+        if c == "{" { d = d + 1 }
+        if c == "}" { d = max(0, d - 1) }
+    }
+    return Source { text, kinds, chars, depth }
+}
+
+func closing(s: Source, open: number) number {
+    var i = open + 1
+    for i < s.chars.length {
+        if s.kinds[i] == CODE && s.chars[i] == "}" && s.depth[i] == s.depth[open] + 1 { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+func escaped(text: string) string {
+    var out = ""
+    for c in split(text, "") { out = out + (contains(".*+?^${}()|[]\\", c) ? "\\" + c : c) }
+    return out
+}
+
+func nestedIn(s: Source, span: Span, name: string) Span[] {
+    var out: Span[] = []
+    eachMatch("\\n[ \\t]*(?:dynamic[ \\t]+)?\"?" + escaped(name) + "\"?(?:[ \\t]+\"[^\"\\n]{0,200}\")?[ \\t]*=?[ \\t]*\\{", substring(s.text, span.start, span.end), (at: number, m: Json) => {
+        open := span.start + at + len(m.at(0).asText()) - 1
+        if s.kinds[open] != CODE || s.depth[open] != span.depth { return }
+        close := closing(s, open)
+        if close >= 0 && close <= span.end { out.push(Span { start: open + 1, end: close, depth: span.depth + 1 }) }
+    })
+    return out
+}
+
+struct Held {
+    at: number
+    raw: string
+}
+
+func valuesIn(s: Source, span: Span, name: string) Held[] {
+    var out: Held[] = []
+    base := max(0, span.start - 1)
+    eachMatch("(?:^|\\n|\\{)[ \\t]*" + escaped(name) + "[ \\t]*=[ \\t]*", substring(s.text, base, span.end), (within: number, m: Json) => {
+        whole := m.at(0).asText()
+        at := base + within + len(whole)
+        nameAt := base + within + indexOf(whole, name)
+        if at >= span.end || s.kinds[nameAt] != CODE || s.depth[nameAt] != span.depth { return }
+        var end = at
+        if s.chars[at] == "[" {
+            end = at + 1
+            for end < span.end && !(s.kinds[end] == CODE && s.chars[end] == "]") { end = end + 1 }
+            end = end < span.end ? end + 1 : end
+        } else { for end < span.end && s.chars[end] != "\n" { end = end + 1 } }
+        var raw: string[] = []
+        var i = at
+        for i < end {
+            raw.push(s.kinds[i] == COMMENT ? " " : s.chars[i])
+            i = i + 1
+        }
+        out.push(Held { at, raw: trim(join(raw, "")) })
+    })
+    return out
+}
+
+// The values of a literal or a list of them; empty for an expression.
+func literalsOf(raw: string) string[] | null {
+    text := "^\"((?:[^\"\\\\$]|\\\\.|\\$+(?:[^\"\\\\${]|\\\\.))*\\$*)\"$"
+    if testPattern("^-?[0-9]+(?:\\.[0-9]+)?$", "", raw) { return [raw] }
+    if testPattern(text, "", raw) { return [firstGroup(text, raw, 1)] }
+    if !startsWith(raw, "[") || !endsWith(raw, "]") { return null }
+    var out: string[] = []
+    for item in split(substring(raw, 1, len(raw) - 1), ",") {
+        if trim(item) == "" { continue }
+        if !testPattern(text, "", trim(item)) { return null }
+        out.push(firstGroup(text, trim(item), 1))
+    }
+    return out
+}
+
+func usageOf(role: string) string {
+    return Json { "certificate-key": "certificate", "stored-key": "stored-key", "tls-policy": "key-exchange", "kex-setting": "key-exchange", "ssh-key": "ssh-user-key", "ssh-host-key": "ssh-host-key" }.text(role)
+}
+
+func readAttribute(s: Source, kind: string, name: string, path: string, flag: Json, held: Held, out: Finding[]) void {
+    rule := "terraform.crypto-attribute"
+    usage := usageOf(flag.text("role"))
+    detail := Json { resourceType: kind, resourceName: name, attribute: path, role: flag.text("role") }
+    label := kind + "." + name + " " + path + " = "
+    given := match literalsOf(held.raw) {
+        values: string[] => values,
+        _ => ["\u0000"],
+    }
+    if given.length == 1 && given[0] == "\u0000" {
+        out.push(found(held.at, rule, "unknown", usage, "possible", label + held.raw, detail.set("note", jsonValue("Set from an expression, so the algorithm is not in this file."))))
+        return
+    }
+    for literal in given {
+        if contains(literal, "-----BEGIN") { continue }
+        var mapped = flag.get("values").get(literal)
+        if !mapped.present() { for key in flag.get("values").keys() { if !mapped.present() && toLower(key) == toLower(literal) { mapped = flag.get("values").get(key) } } }
+        within := given.length > 1 ? indexOf(substring(s.text, held.at, len(s.text)), "\"" + literal + "\"") : -1
+        f := found(within < 0 ? held.at : held.at + within, rule, mapped.kind() == "string" ? mapped.asText() : literal, usage, "confirmed", label + literal, detail.set("value", jsonValue(substring(literal, 0, 120))))
+        if mapped.kind() == "array" {
+            for n in mapped.list() { f.names.push(n.asText()) }
+            f.ordered = true
+        }
+        out.push(f)
+    }
+}
+
+func byTerraform(text: string, kinds: number[], attributes: Json, out: Finding[]) void {
+    s := sourceOf(text, kinds)
+    eachMatch("(?:^|\\n)[ \\t]*resource[ \\t]+\"([^\"\\n]{1,200})\"[ \\t]+\"([^\"\\n]{1,200})\"[ \\t]*\\{", text, (at: number, m: Json) => {
+        kind := m.at(1).asText()
+        flagged := attributes.get(kind)
+        whole := m.at(0).asText()
+        word := at + indexOf(whole, "resource")
+        open := at + len(whole) - 1
+        if !flagged.present() || s.kinds[word] != CODE || s.depth[word] != 0 { return }
+        close := closing(s, open)
+        if close < 0 { return }
+        for path in flagged.keys() {
+            flag := flagged.get(path)
+            if flag.text("role") == "endpoint" { continue }
+            segments := split(path, ".")
+            var spans = [Span { start: open + 1, end: close, depth: 1 }]
+            for i, segment := range segments {
+                if i == segments.length - 1 { break }
+                var inner: Span[] = []
+                for span in spans { for n in nestedIn(s, span, segment) { inner.push(n) } }
+                spans = inner
+            }
+            for span in spans { for held in valuesIn(s, span, segments[segments.length - 1]) { readAttribute(s, kind, m.at(2).asText(), path, flag, held, out) } }
+        }
+    })
+}
+
+// Assets -------------------------------------------------------------------
+
+func assetsOf(findings: Finding[], path: string, text: string, language: string) Json[] {
+    var starts = [0]
+    var at = 0
+    for line in split(text, "\n") {
+        at = at + len(line) + 1
+        starts.push(at)
+    }
+    var out: Json[] = []
+    seen := dict<bool>()
+    times := dict<number>()
+    var line = 0
+    for f in sorted(findings, (a: Finding, b: Finding) => a.at - b.at) {
+        about := f.names.length > 0 ? classifyList(f.names, f.usage, f.ordered) : classify(f.algorithm, f.keySize, f.curve, f.usage, f.lifetime)
+        if (about.text("status") == "unknown" && f.quiet) || about.text("status") == "not-affected" || seen.has(f.rule + "\n" + f.at) { continue }
+        seen.put(f.rule + "\n" + f.at, true)
+        status := f.unsure ? "unknown" : about.text("status")
+        said := substring(join(words(f.said), " "), 0, 200)
+        var detail = f.detail.merge(Json { "match": said, language })
+        if f.names.length > 0 { detail = detail.set("list", jsonValue(join(f.names, ","))) }
+        if about.flag("hybridOffered") && status != "hybrid" && status != "pq" { detail = detail.set("hybridOffered", jsonValue(true)) }
+        if about.text("note") != "" && !detail.get("note").present() { detail = detail.set("note", about.get("note")) }
+        for line + 1 < starts.length - 1 && starts[line + 1] <= f.at { line = line + 1 }
+        same := f.rule + "\n" + about.text("algorithm") + "\n" + f.usage + "\n" + said
+        times.put(same, times.getOr(same, 0) + 1)
+        var asset = Json {
+            source: "static",
+            location: Json { kind: "file", path, line: line + 1, column: f.at - starts[line] + 1 },
+            algorithm: about.text("algorithm"),
+            usage: f.usage,
+            status,
+            priority: f.unsure ? cryptoPriority(f.usage, "unknown", f.lifetime) : about.num("priority"),
+            confidence: f.confidence,
+            ruleId: f.rule,
+            detail: detail.set("occurrence", jsonValue(times.getOr(same, 1)))
+        }
+        if about.get("keySize").present() { asset = asset.set("keySize", about.get("keySize")) }
+        if about.text("curve") != "" { asset = asset.set("curve", about.get("curve")) }
+        out.push(asset)
+    }
+    return out
+}
+
+func nothing(skipped: string) FileScan { return FileScan { assets: [], skipped, bytes: 0 } }
+
+export func scanText(given: string, content: string) FileScan { return scanWith(given, content, data().get("terraform")) }
+
+// `attributes`: { terraform type: { attribute path: { role, values? } } }.
+export func scanWith(given: string, content: string, attributes: Json) FileScan {
+    path := plainPath(given)
+    how := readable(path)
+    if how.skipped != "" { return nothing(how.skipped) }
+    bytes := utf8Length(content)
+    if bytes > MOST_BYTES { return nothing("too-large") }
+    if contains(substring(content, 0, 8000), "\u0000") { return nothing("binary") }
+    text := startsWith(content, "\uFEFF") ? substring(content, 1, len(content)) : content
+    if looksGenerated(text) { return nothing("generated") }
+    language := how.language == "text" && shebang(text) != "" ? shebang(text) : how.language
+    family := data().get("families").text(language)
+    kinds := lexKinds(text, language, family)
+    masked := withoutComments(text, kinds, family == "shell")
+    var findings: Finding[] = []
+    byRules(language, path, text, masked, kinds, findings)
+    byKeys(masked, path, findings)
+    byManifest(masked, path, findings)
+    if language == "yaml" { byCertManager(masked, findings) }
+    if language == "hcl" { byTerraform(text, kinds, attributes, findings) }
+    assets := assetsOf(findings, path, text, language)
+    if assets.length <= MOST_ASSETS { return FileScan { assets, skipped: "", bytes } }
+    var kept: Json[] = []
+    for a in assets { if kept.length < MOST_ASSETS { kept.push(a) } }
+    return FileScan { assets: kept, skipped: "asset-cap", bytes }
+}
+
+// A file as it is stored, which may be a certificate in binary.
+export func scanBytes(given: string, content: Bytes) FileScan {
+    path := plainPath(given)
+    how := readable(path)
+    if how.skipped != "" { return nothing(how.skipped) }
+    if content.size() > MOST_BYTES { return nothing("too-large") }
+    if !contains(lossy(content.slice(0, min(8000, content.size()))), "\u0000") {
+        // Counted as it is stored, not as it decodes.
+        read := scanText(path, lossy(content))
+        return FileScan { assets: read.assets, skipped: read.skipped, bytes: read.bytes > 0 ? content.size() : 0 }
+    }
+    if !testPattern("[^/]\\.(?:der|cer|crt|key|p8|pk8)$", "i", path) { return nothing("binary") }
+    key := readDer(content)
+    if key.text("algorithm") == "" { return nothing("binary") }
+    assets := assetsOf([blockFinding(key, "")], path, "", "text")
+    return assets.length > 0 ? FileScan { assets, skipped: "", bytes: content.size() } : nothing("binary")
+}
+
+export func ruleTitle(id: string) string { return data().get("titles").text(id) }

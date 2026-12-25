@@ -1,0 +1,113 @@
+import { jsonValue } from "std/json"
+import { toLower } from "std/str"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { platformFetch } from "./api"
+
+export func maxResultRecords() number { return 1000 }
+func queryBase() string { return "/platform/storage/query/v1" }
+func pollLimit() number { return 30 }
+
+export func dqlTables() Json[] {
+    names := [
+        "logs",
+        "events",
+        "bizevents",
+        "spans",
+        "dt.davis.problems",
+        "dt.davis.events",
+        "security.events",
+        "user.events",
+        "dt.system.events",
+        "dt.entity.host",
+        "dt.entity.service",
+        "dt.entity.process_group",
+        "dt.entity.application",
+        "dt.entity.kubernetes_cluster"
+    ]
+    var out: Json[] = []
+    for name in names {
+        out.push(Json { name, columns: [] })
+    }
+    return out
+}
+
+export func defaultDql() string {
+    return "fetch logs\n| sort timestamp desc\n| limit 100"
+}
+
+export func dqlTableQuery() string {
+    return "fetch {table}\n| limit 100"
+}
+
+func rowsOf(resBody: Json) Json[] {
+    result := resBody.get("result")
+    if result.kind() != "object" { return [] }
+    var out: Json[] = []
+    for rec in result.rows("records") {
+        if rec.present() && rec.kind() == "object" {
+            out.push(rec)
+        }
+    }
+    return out
+}
+
+export func runDql(ctx: Json, httpService: HttpHostServices, query: string, opts: Json) Json {
+    maxRecs := opts.kind() == "object" && opts.num("maxResultRecords") > 0 ? opts.num("maxResultRecords") : maxResultRecords()
+    var payload = Json {
+        query,
+        requestTimeoutMilliseconds: 10000,
+        maxResultRecords: maxRecs
+    }
+    if opts.kind() == "object" {
+        tfStart := opts.text("defaultTimeframeStart")
+        tfEnd := opts.text("defaultTimeframeEnd")
+        if tfStart != "" { payload = payload.set("defaultTimeframeStart", jsonValue(tfStart)) }
+        if tfEnd != "" { payload = payload.set("defaultTimeframeEnd", jsonValue(tfEnd)) }
+    }
+    started := platformFetch(ctx, httpService, queryBase() + "/query:execute", "POST", Json {}, payload)
+    if !started.flag("ok") {
+        return Json { ok: false, status: started.num("status"), rows: [], error: started.text("error") }
+    }
+    var resBody = started.get("body")
+    var i = 0
+    for i < pollLimit() && (resBody.text("state") == "RUNNING" || resBody.text("state") == "NOT_STARTED") {
+        reqToken := resBody.text("requestToken")
+        if reqToken == "" { break }
+        polled := platformFetch(
+            ctx,
+            httpService,
+            queryBase() + "/query:poll",
+            "GET",
+            Json { "request-token": reqToken, "request-timeout-milliseconds": 10000 },
+            jsonValue(null)
+        )
+        if !polled.flag("ok") {
+            return Json { ok: false, status: polled.num("status"), rows: [], error: polled.text("error") }
+        }
+        resBody = polled.get("body")
+        i = i + 1
+    }
+    state := resBody.text("state")
+    if state == "SUCCEEDED" {
+        return Json { ok: true, status: 200, rows: rowsOf(resBody), error: "" }
+    }
+    if state == "RUNNING" || state == "NOT_STARTED" {
+        return Json {
+            ok: false,
+            status: 504,
+            rows: [],
+            error: "The DQL query is still running after five minutes. Narrow the timeframe or add a limit."
+        }
+    }
+    errObj := resBody.get("error")
+    detailsObj := errObj.get("details")
+    detail := detailsObj.text("errorMessage") != "" ? detailsObj.text("errorMessage") : errObj.text("message")
+    stateLower := state != "" ? toLower(state) : "failed"
+    suffix := detail != "" ? ": " + detail : ""
+    return Json {
+        ok: false,
+        status: 400,
+        rows: [],
+        error: "DQL query " + stateLower + suffix
+    }
+}

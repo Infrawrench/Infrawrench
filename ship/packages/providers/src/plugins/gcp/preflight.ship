@@ -1,0 +1,266 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { join, len, substring, toLower } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { dict, Dict, includes, sorted, compareText, unique } from "std/collections"
+import { fetchAccessToken, gcpRawHttp } from "./api"
+
+const IAM_HELP_LINK = Json {
+    label: "Open IAM roles in the Cloud console",
+    url: "https://console.cloud.google.com/iam-admin/roles"
+}
+
+const BILLING_EXPORT_HELP_LINK = Json {
+    label: "Set up Cloud Billing export to BigQuery",
+    url: "https://cloud.google.com/billing/docs/how-to/export-data-bigquery"
+}
+
+const TEST_CHUNK = 100
+
+func gcpCapabilities() Json[] {
+    return [
+        Json {
+            id: "resources",
+            label: "Resource inventory",
+            requiredPermissions: [
+                Json { id: "compute.instances.list", label: "List Compute Engine instances" },
+                Json { id: "storage.buckets.list", label: "List Cloud Storage buckets" },
+                Json { id: "container.clusters.list", label: "List GKE clusters" },
+                Json { id: "cloudsql.instances.list", label: "List Cloud SQL instances" },
+                Json { id: "run.services.list", label: "List Cloud Run services" },
+                Json { id: "pubsub.topics.list", label: "List Pub/Sub topics" },
+                Json { id: "bigquery.datasets.get", label: "List BigQuery datasets" },
+                Json { id: "secretmanager.secrets.list", label: "List Secret Manager secrets" }
+            ]
+        },
+        Json {
+            id: "metrics",
+            label: "Metrics & dashboards",
+            requiredPermissions: [
+                Json { id: "monitoring.timeSeries.list", label: "Read Cloud Monitoring time series" },
+                Json { id: "logging.logEntries.list", label: "Read Cloud Logging entries" }
+            ]
+        },
+        Json {
+            id: "idle-findings",
+            label: "Idle resource findings",
+            requiredPermissions: [
+                Json { id: "monitoring.timeSeries.list", label: "Read GKE and Cloud NAT metrics over the idle rules' lookback window" }
+            ]
+        },
+        Json {
+            id: "costs",
+            label: "Cost reporting",
+            requiredPermissions: [
+                Json { id: "bigquery.jobs.create", label: "Run BigQuery queries (billing export)" },
+                Json { id: "bigquery.tables.getData", label: "Read the billing export table" }
+            ]
+        }
+    ]
+}
+
+func templatePermissionsFor(capId: string) string[] {
+    if capId == "resources" {
+        return [
+            "aiplatform.endpoints.list",
+            "alloydb.clusters.list",
+            "alloydb.instances.list",
+            "appengine.services.list",
+            "artifactregistry.repositories.list",
+            "bigquery.datasets.get",
+            "bigquery.tables.list",
+            "bigtable.instances.list",
+            "cloudbuild.builds.list",
+            "clouddeploy.deliveryPipelines.list",
+            "certificatemanager.certs.list",
+            "cloudfunctions.functions.list",
+            "cloudkms.cryptoKeys.list",
+            "cloudkms.keyRings.list",
+            "cloudkms.locations.list",
+            "cloudscheduler.jobs.list",
+            "cloudscheduler.locations.list",
+            "cloudsql.instances.list",
+            "cloudtasks.locations.list",
+            "cloudtasks.queues.list",
+            "composer.environments.list",
+            "compute.addresses.list",
+            "compute.autoscalers.list",
+            "compute.backendServices.list",
+            "compute.disks.list",
+            "compute.firewalls.list",
+            "compute.forwardingRules.list",
+            "compute.healthChecks.list",
+            "compute.instanceGroupManagers.list",
+            "compute.instanceTemplates.list",
+            "compute.instances.list",
+            "compute.networks.list",
+            "compute.routers.list",
+            "compute.securityPolicies.list",
+            "compute.sslCertificates.list",
+            "compute.sslPolicies.list",
+            "compute.subnetworks.list",
+            "container.clusters.list",
+            "dataflow.jobs.list",
+            "datastore.databases.list",
+            "dns.managedZones.list",
+            "dns.resourceRecordSets.list",
+            "file.instances.list",
+            "iam.serviceAccounts.list",
+            "logging.sinks.list",
+            "memcache.instances.list",
+            "memorystore.instances.list",
+            "monitoring.alertPolicies.list",
+            "privateca.caPools.list",
+            "privateca.certificateAuthorities.list",
+            "pubsub.subscriptions.list",
+            "pubsub.topics.list",
+            "redis.instances.list",
+            "resourcemanager.projects.get",
+            "run.jobs.list",
+            "run.services.list",
+            "secretmanager.secrets.list",
+            "spanner.backups.list",
+            "spanner.databases.list",
+            "spanner.instances.list",
+            "storage.buckets.list",
+            "workflows.workflows.list"
+        ]
+    }
+    if capId == "metrics" {
+        return ["monitoring.timeSeries.list", "logging.logEntries.list"]
+    }
+    if capId == "idle-findings" {
+        return ["monitoring.timeSeries.list"]
+    }
+    if capId == "costs" {
+        return ["bigquery.jobs.create", "bigquery.tables.getData"]
+    }
+    return []
+}
+
+export func buildGcpPolicyTemplate(capabilityIds: string[]) Json {
+    caps := gcpCapabilities()
+    var permsRaw: string[] = []
+    var labels: string[] = []
+    for c in caps {
+        cId := c.text("id")
+        if !includes(capabilityIds, cId) { continue }
+        labels.push(toLower(c.text("label")))
+        tPerms := templatePermissionsFor(cId)
+        for p in tPerms {
+            permsRaw.push(p)
+        }
+    }
+    perms := sorted(unique(permsRaw), compareText)
+    var lines = [
+        "title: \"Infrawrench\"",
+        "description: \"Least-privilege role for the Infrawrench service account: " + join(labels, ", ") + ".\"",
+        "stage: \"GA\"",
+        "includedPermissions:"
+    ]
+    for p in perms {
+        lines.push("- " + p)
+    }
+    return Json {
+        formatLabel: "GCP custom role (YAML)",
+        language: "yaml",
+        document: join(lines, "\n") + "\n",
+        instructions: "Save as role.yaml, create it with `gcloud iam roles create infrawrench --project=YOUR_PROJECT --file=role.yaml`, then grant it to the service account whose key you pasted. Cost reporting also needs it (or BigQuery Data Viewer) on the billing export dataset.",
+        helpLink: IAM_HELP_LINK
+    }
+}
+
+func shortMessage(raw: string) string {
+    return len(raw) > 300 ? substring(raw, 0, 299) + "…" : raw
+}
+
+export func runGcpPreflight(key: Json, project: string, billingExportTable: string, httpService: HttpHostServices) Json {
+    caps := gcpCapabilities()
+    var allPerms: string[] = []
+    for c in caps {
+        for p in c.rows("requiredPermissions") {
+            allPerms.push(p.text("id"))
+        }
+    }
+
+    tokRes := fetchAccessToken(key, httpService)
+    if !tokRes.flag("ok") {
+        msg := shortMessage(tokRes.text("error"))
+        var checks: Json[] = []
+        for c in caps {
+            checks.push(Json { capabilityId: c.text("id"), status: "unknown", message: msg })
+        }
+        return Json { identity: key.text("client_email"), checks }
+    }
+    tok := tokRes.text("token")
+
+    var granted: Dict<bool> = dict<bool>()
+    var i = 0
+    for i < allPerms.length {
+        var chunk: string[] = []
+        var j = i
+        for j < allPerms.length && j < i + TEST_CHUNK {
+            chunk.push(allPerms[j])
+            j = j + 1
+        }
+        url := "https://cloudresourcemanager.googleapis.com/v3/projects/" + encodeUrlComponent(project) + ":testIamPermissions"
+        res := gcpRawHttp(
+            httpService,
+            "POST",
+            url,
+            Json { Authorization: "Bearer " + tok, "Content-Type": "application/json" },
+            Json { permissions: chunk }.encode(),
+            true
+        )
+        if !res.flag("ok") {
+            errMsg := res.num("status") == 0
+                ? res.text("error")
+                : ("testIamPermissions failed: " + res.num("status") + ": " + res.text("rawBody"))
+            msg := shortMessage(errMsg)
+            var checks: Json[] = []
+            for c in caps {
+                checks.push(Json { capabilityId: c.text("id"), status: "unknown", message: msg })
+            }
+            return Json { identity: key.text("client_email"), checks }
+        }
+        body := readJson(res.text("rawBody"))
+        for gp in body.rows("permissions") {
+            granted.put(gp.asText(), true)
+        }
+        i = i + TEST_CHUNK
+    }
+
+    var checks: Json[] = []
+    for c in caps {
+        cId := c.text("id")
+        var missing: Json[] = []
+        for p in c.rows("requiredPermissions") {
+            if !granted.has(p.text("id")) {
+                missing.push(p)
+            }
+        }
+        if cId == "costs" && billingExportTable == "" {
+            checks.push(Json {
+                capabilityId: "costs",
+                status: "missing",
+                missingPermissions: missing,
+                message: "The \"Billing export table\" field is blank. Enable the Cloud Billing \"standard usage cost\" export to BigQuery and enter the table as project.dataset.table.",
+                helpLink: BILLING_EXPORT_HELP_LINK
+            })
+        } else if missing.length > 0 {
+            checks.push(Json {
+                capabilityId: cId,
+                status: "missing",
+                missingPermissions: missing,
+                helpLink: IAM_HELP_LINK
+            })
+        } else {
+            checks.push(Json {
+                capabilityId: cId,
+                status: "ok"
+            })
+        }
+    }
+
+    return Json { identity: key.text("client_email"), checks }
+}

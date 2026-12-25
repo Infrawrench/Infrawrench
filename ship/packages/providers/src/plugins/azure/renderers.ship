@@ -1,0 +1,305 @@
+import { jsonValue } from "std/json"
+import { contains, toLower } from "std/str"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    labeledOutputItems,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { azureActionButtons } from "./actions"
+
+export func isAzureLogType(typeId: string) bool {
+    return typeId == "azure-container-instance" ||
+        typeId == "azure-container-app" ||
+        typeId == "azure-container-app-environment"
+}
+
+func detailDotStatus(stateRaw: string) string {
+    s := toLower(stateRaw)
+    if includes(["succeeded", "running", "active", "online", "available", "ready", "vm running"], s) {
+        return "healthy"
+    }
+    if includes(["creating", "inprogress", "progressing", "updating", "provisioning", "starting", "scaling", "upgrading", "resuming"], s) {
+        return "provisioning"
+    }
+    if includes(["vm deallocated", "vm stopped", "stopped", "stopping", "paused", "pausing", "deallocated"], s) {
+        return "degraded"
+    }
+    if includes(["deleting", "failed", "offline", "inaccessible", "suspect"], s) {
+        return "error"
+    }
+    return "info"
+}
+
+func sidebarDotStatus(stateRaw: string) string {
+    s := toLower(stateRaw)
+    if includes(["succeeded", "running", "active", "online", "available", "vm running"], s) {
+        return "healthy"
+    }
+    if includes(["stopped", "vm deallocated", "vm stopped", "paused"], s) {
+        return "degraded"
+    }
+    if includes(["failed", "deleting"], s) {
+        return "error"
+    }
+    return "info"
+}
+
+func stateFieldOf(fields: Json) string {
+    if fields.get("provisioningState").present() { return fields.text("provisioningState") }
+    if fields.get("state").present() { return fields.text("state") }
+    if fields.get("status").present() { return fields.text("status") }
+    if fields.get("powerState").present() { return fields.text("powerState") }
+    return ""
+}
+
+export func azureInstancePricing(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId != "azure-vm" && rtId != "azure-aks-cluster" {
+        return jsonValue(null)
+    }
+    fields := resource.get("fields")
+    vmSize := fields.text("vmSize")
+    if vmSize == "" { return jsonValue(null) }
+    osStr := fields.text("osType")
+    osVal := testPattern("windows", "i", osStr) ? "Windows" : "Linux"
+    return Json {
+        platform: "azure",
+        instanceTypes: [vmSize],
+        region: fields.text("location"),
+        selection: Json {
+            operating_system: osVal,
+            "variant.priority": "Regular"
+        }
+    }
+}
+
+export func renderAzureDetail(resource: Json, resourceTypes: Json[]) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    state := stateFieldOf(fields)
+    dotStatus := detailDotStatus(state)
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labeledFieldItems(fields, resourceTypes, rtId)
+                }
+            ]
+        }
+    ]
+
+    outputItems := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, rtId)
+    if outputItems.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Outputs",
+            children: [Json { kind: "key-value-list", items: outputItems }]
+        })
+    }
+
+    locOrRg := fields.get("location").present() ? fields.text("location") : fields.text("resourceGroup")
+    var statusDot = Json { kind: "status-dot", status: dotStatus }
+    if state != "" { statusDot = statusDot.set("label", jsonValue(state)) }
+
+    var headerActions: Json[] = []
+    for btn in azureActionButtons(resource) {
+        headerActions.push(btn)
+    }
+    headerActions.push(Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    })
+
+    var detail = Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle([resourceTypeDisplayName(resourceTypes, rtId), locOrRg]),
+        status: statusDot,
+        sections,
+        headerActions
+    }
+
+    if isAzureLogType(rtId) {
+        detail = detail.set("logs", Json { defaultTailLines: 200 })
+    }
+
+    if rtId == "azure-storage-account" {
+        detail = detail.set("storageBrowser", Json { bucketName: fields.text("name") })
+    }
+
+    if rtId == "azure-container-registry" {
+        detail = detail.set("artifactRegistry", Json { format: "docker", supportsTags: true })
+        var acrDot = Json {
+            kind: "status-dot",
+            status: dotStatus == "info" ? "healthy" : dotStatus
+        }
+        if state != "" { acrDot = acrDot.set("label", jsonValue(state)) }
+        detail = detail.set("status", acrDot)
+    }
+
+    if rtId == "azure-service-bus" {
+        detail = detail.set("publishPanel", Json {
+            tabLabel: "Send",
+            subtitle: "Send a message into a queue or topic inside " + resource.text("displayName"),
+            bodyFormat: "json",
+            defaultBody: "{\n  \"hello\": \"world\"\n}",
+            helpText: "Posted to the Service Bus REST API. The body becomes the message payload. JSON is recommended.",
+            submitLabel: "Send",
+            extraFields: [
+                Json {
+                    key: "entity",
+                    label: "Queue or topic name",
+                    kind: "text",
+                    placeholder: "my-queue",
+                    helpText: "The queue or topic inside this namespace that the message should land in."
+                },
+                Json {
+                    key: "properties",
+                    label: "Application properties",
+                    kind: "key-value-list",
+                    helpText: "Sent as BrokerProperties on the message."
+                }
+            ]
+        })
+    }
+
+    if rtId == "azure-event-hub" {
+        detail = detail.set("publishPanel", Json {
+            tabLabel: "Send",
+            subtitle: "Send an event into a hub inside " + resource.text("displayName"),
+            bodyFormat: "json",
+            defaultBody: "{\n  \"event\": \"test\"\n}",
+            helpText: "Posted to the Event Hubs REST API. The body becomes the event payload.",
+            submitLabel: "Send event",
+            extraFields: [
+                Json {
+                    key: "hub",
+                    label: "Event hub name",
+                    kind: "text",
+                    placeholder: "my-hub",
+                    helpText: "The event hub inside this namespace that should receive the event."
+                },
+                Json {
+                    key: "partitionKey",
+                    label: "Partition key",
+                    kind: "text",
+                    optional: true,
+                    helpText: "Optional. Events with the same key land on the same partition."
+                }
+            ]
+        })
+    }
+
+    detail = withDetailMetricsCapability(detail, resourceTypes, rtId, 3600000)
+    pricing := azureInstancePricing(resource)
+    if pricing.present() {
+        detail = detail.set("instancePricing", pricing)
+    }
+    return detail
+}
+
+export func renderAzureSidebarItem(resource: Json) Json {
+    state := stateFieldOf(resource.get("fields"))
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: sidebarDotStatus(state) }
+    }
+}
+
+func anyContains(haystack: string, needles: string[]) bool {
+    for n in needles {
+        if contains(haystack, n) { return true }
+    }
+    return false
+}
+
+export func buildAzureDashboardStats(resource: Json) Json[] {
+    f := resource.get("fields")
+    ro := resource.get("resolvedOutputs")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "azure-vm" {
+        state := f.get("state").present() ? f.text("state") : "unknown"
+        variant := state == "Running" ? "status-healthy" : (state == "Deallocated" || state == "Stopped" ? "status-error" : "status-degraded")
+        var stats: Json[] = [
+            Json { label: "State", value: state, variant },
+            Json { label: "Location", value: f.text("location") }
+        ]
+        if ro.text("publicIp") != "" {
+            stats.push(Json { label: "Public IP", value: ro.text("publicIp") })
+        }
+        return stats
+    }
+
+    if rtId == "azure-aks-cluster" {
+        nodeCountStr := f.get("nodeCount").present() ? f.get("nodeCount").asText() : "0"
+        return [
+            Json { label: "Version", value: f.text("version") },
+            Json { label: "Location", value: f.text("location") },
+            Json { label: "Nodes", value: nodeCountStr }
+        ]
+    }
+
+    if rtId == "azure-sql-server" || rtId == "azure-sql-database" || rtId == "azure-cosmos-account" {
+        stateVal := f.get("state").present() ? f.text("state") : (f.get("status").present() ? f.text("status") : "unknown")
+        variant := stateVal == "Ready" || stateVal == "Online" || stateVal == "Running" ? "status-healthy" : "status-degraded"
+        return [
+            Json { label: "State", value: stateVal, variant },
+            Json { label: "Location", value: f.text("location") }
+        ]
+    }
+
+    var stats: Json[] = []
+    statusVal := f.get("status").present() ? f.get("status") : (
+        f.get("state").present() ? f.get("state") : (
+            f.get("provisioningState").present() ? f.get("provisioningState") : f.get("phase")
+        )
+    )
+    if statusVal.present() {
+        sText := statusVal.asText()
+        sLower := toLower(sText)
+        var variant = "default"
+        if anyContains(sLower, ["running", "active", "available", "ready", "enabled", "healthy", "succeeded", "online"]) {
+            variant = "status-healthy"
+        } else if anyContains(sLower, ["error", "failed", "terminated", "deleted", "unhealthy"]) {
+            variant = "status-error"
+        } else if anyContains(sLower, ["pending", "creating", "updating", "stopping", "degraded", "warning"]) {
+            variant = "status-degraded"
+        }
+        stats.push(Json { label: "Status", value: sText, variant })
+    }
+
+    var typeVal = jsonValue(null)
+    for k in ["type", "kind", "engine", "instanceType", "tier", "machineType", "size", "sku"] {
+        v := f.get(k)
+        if v.present() {
+            typeVal = v
+            break
+        }
+    }
+    if typeVal.present() {
+        stats.push(Json { label: "Type", value: typeVal.asText() })
+    }
+
+    var regionVal = jsonValue(null)
+    for k in ["region", "location", "zone"] {
+        v := f.get(k)
+        if v.present() {
+            regionVal = v
+            break
+        }
+    }
+    if regionVal.present() {
+        stats.push(Json { label: "Region", value: regionVal.asText() })
+    }
+    return stats
+}

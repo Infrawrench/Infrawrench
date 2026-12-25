@@ -1,0 +1,124 @@
+import { Bytes, utf8, utf8Decoder } from "std/bytes"
+import { get as envGet } from "std/env"
+import { fileInfo } from "std/fs"
+import { jsonValue, readJson } from "std/json"
+import { ChildProcess, startProcess } from "std/process"
+import { endsWith, indexOf, len, substring, trim } from "std/str"
+import { awaitOneshotTimeout, oneshot } from "std/sync"
+import { sleep } from "std/time"
+
+// Customers' workflow and graph code. It runs in a sandbox inside a program of
+// its own, which is given no settings and can only ask this server for things.
+// One JSON value a line, both ways.
+
+const DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+// Far more than one answer needs; a line that never ends is not kept.
+const LONGEST_LINE = 67108864
+const STOP_GRACE_MS = 5000
+
+export struct Answer {
+    value: Json
+    problem: string
+}
+
+export func answered(value: Json) Answer { return Answer { value, problem: "" } }
+export func refusedAnswer(why: string) Answer { return Answer { value: jsonValue(null), problem: why != "" ? why : "The request failed" } }
+
+// Somebody can stop a run while it is going.
+export struct Stopper {
+    stopped: bool
+    children: ChildProcess[]
+}
+
+export func newStopper() Stopper { return Stopper { stopped: false, children: [] } }
+
+func endAfterGrace(child: ChildProcess) void {
+    sleep(STOP_GRACE_MS)
+    child.kill()
+}
+
+export func stopRun(stopper: Stopper) void {
+    if stopper.stopped { return }
+    stopper.stopped = true
+    for child in stopper.children {
+        child.write(utf8("{\"stop\":true}\n"))
+        _ending := spawn endAfterGrace(child)
+    }
+}
+
+// Where the program is: what this server was told, or beside its own source.
+func runnerPath() string {
+    told := trim(envGet("INFRAWRENCH_WORKFLOW_RUNNER"))
+    if told != "" { return told }
+    for place in ["adapters/workflow-runner.ts", "apps/api/adapters/workflow-runner.ts"] {
+        if match fileInfo(place) { ok(_) => true, err(_) => false } { return place }
+    }
+    return ""
+}
+
+export struct Outcome {
+    value: Json
+    problem: string
+}
+
+func reply(child: ChildProcess, id: number, answer: async () => Answer) void {
+    said := answer()
+    line := said.problem != "" ? Json { answer: id }.set("error", jsonValue(said.problem)) : Json { answer: id, value: said.value }
+    child.write(utf8(line.encode() + "\n"))
+}
+
+// Runs one job to its end. `answer` is asked for everything the code wants, and
+// decides for itself whether the code may have it.
+export func runSandbox(job: Json, stopper: Stopper, timeoutMs: number, answer: async (target: string, method: string, args: Json[]) => Answer, onLog: (entry: Json) => void) Outcome {
+    if stopper.stopped { return Outcome { value: jsonValue(null), problem: "Workflow stopped" } }
+    path := runnerPath()
+    if path == "" { return Outcome { value: jsonValue(null), problem: "This server is not set up to run workflow code (INFRAWRENCH_WORKFLOW_RUNNER)." } }
+    script := endsWith(path, ".ts") || endsWith(path, ".js") || endsWith(path, ".mjs")
+    given := trim(envGet("INFRAWRENCH_WORKFLOW_RUNTIME"))
+    runtime := given != "" ? given : "bun"
+    done := oneshot()
+    decoder := utf8Decoder()
+    var pending = ""
+    var problems = ""
+    var running: ChildProcess[] = []
+    hear := (line: string) => {
+        said := readJson(line)
+        if said.kind() != "object" { return }
+        if said.get("ask").kind() == "number" {
+            for child in running {
+                _answering := spawn reply(child, said.num("ask"), () => answer(said.text("target"), said.text("method"), said.rows("args")))
+            }
+            return
+        }
+        if said.get("log").kind() == "object" { return onLog(said.get("log")) }
+        if said.get("failed").kind() == "string" { done.resolve(Json { problem: said.text("failed") }) } else { done.resolve(Json { value: said.get("done") }) }
+    }
+    child := startProcess(script ? runtime : path, script ? [path] : [], Json { "env": Json { PATH: envGet("PATH") != "" ? envGet("PATH") : DEFAULT_PATH } }, (data: Bytes, isError: bool) => {
+        if isError {
+            if len(problems) < 4000 { problems = problems + data.text() }
+            return
+        }
+        pending = pending + decoder.decode(data)
+        for true {
+            end := indexOf(pending, "\n")
+            if end < 0 { break }
+            line := substring(pending, 0, end)
+            pending = substring(pending, end + 1, len(pending))
+            hear(line)
+        }
+        if len(pending) > LONGEST_LINE {
+            pending = ""
+            done.resolve(Json { problem: "The workflow produced more than this server can take in." })
+        }
+    }, (_code: number) => {
+        done.resolve(Json { problem: problems != "" ? "The workflow sandbox ended early: " + trim(problems) : "The workflow sandbox ended early." })
+    })
+    if !child.present() { return Outcome { value: jsonValue(null), problem: "The workflow sandbox could not be started: " + child.failure() } }
+    running.push(child)
+    stopper.children.push(child)
+    child.write(utf8(job.encode() + "\n"))
+    ended := awaitOneshotTimeout(done, timeoutMs)
+    child.kill()
+    if !ended.present() { return Outcome { value: jsonValue(null), problem: "The workflow sandbox did not finish in time." } }
+    return Outcome { value: ended.get("value"), problem: ended.text("problem") }
+}

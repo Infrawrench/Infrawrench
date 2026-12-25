@@ -1,0 +1,90 @@
+import { ChatConversationRow } from "@infrawrench/ship-ui-core/models"
+import { Conversation } from "../chat/Conversation"
+import { ChatModelPicker } from "../chat/Models"
+
+export func ChatPanel(
+    hasCloudOrg: bool,
+    conversationId: string,
+    conversations: ChatConversationRow[],
+    loading: bool, failed: bool, busy: bool,
+    org: string, token: string, scope: string, activity: () => void,
+    onNewChat: (model: string) => void,
+    onOpenChat: (id: string, title: string) => void,
+    onArchiveChat: (id: string) => void,
+) {
+    var draftId = ""
+    var newModel = "claude-sonnet-5-5"
+    listKey := scope + "/" + org + "/" + conversationId
+    if draftId != listKey {
+        draftId = listKey
+        newModel = "claude-sonnet-5-5"
+    }
+
+    if !hasCloudOrg {
+        return (
+            <div class="flex-1 flex items-center justify-center p-6">
+                <div class="max-w-sm text-center flex flex-col items-center gap-2">
+                    <icon name="chat" class="size-6 text-on-surface-faint" />
+                    <span class="text-sm text-on-surface-muted whitespace-normal">
+                        Chat runs through Infrawrench Cloud. Sign in and select an organization to ask the agent about your infrastructure.
+                    </span>
+                </div>
+            </div>
+        )
+    }
+
+    if conversationId == "" {
+        return (
+            <div class="flex-1 min-w-0 overflow-y-auto">
+                <div class="max-w-3xl w-full mx-auto p-6 flex flex-col">
+                    <div class="flex items-center justify-between mb-6">
+                        <h1 class="text-xl font-semibold text-on-surface">Chat</h1>
+                        <div class="flex items-center gap-2">
+                            <ChatModelPicker creating={true} selected={newModel} disabled={busy} change={(choice: string) => { newModel = choice }} />
+                            <button disabled={busy} class="px-3 py-1.5 rounded-lg bg-accent text-on-accent text-sm font-medium hover:bg-accent-hover disabled:opacity-50" onClick={() => { onNewChat(newModel) }}>New chat</button>
+                        </div>
+                    </div>
+                    {loading ? (
+                        <span role="status" class="text-sm text-on-surface-faint">Loading…</span>
+                    ) : failed ? (
+                        <div role="alert" class="flex items-center gap-3 mb-3 text-sm">
+                            <span class="text-danger">Couldn’t load chats.</span>
+                            <button class="text-on-surface-secondary hover:underline" disabled={busy} onClick={activity}>Retry</button>
+                        </div>
+                    ) : conversations.length == 0 ? (
+                        <span class="text-sm text-on-surface-muted whitespace-normal">No chats yet. Start one to ask the agent to inspect or change your infrastructure.</span>
+                    ) : null}
+                    {conversations.length > 0 ? (
+                        <div class="flex flex-col rounded-xl border border-border overflow-hidden shrink-0">
+                            {conversations.map((c) => (
+                                <div class={c.id == conversations[0].id
+                                    ? "flex items-center justify-between px-4 py-3 hover:bg-surface-overlay"
+                                    : "flex items-center justify-between px-4 py-3 hover:bg-surface-overlay border-t border-border"}>
+                                    <button class="flex-1 min-w-0 flex flex-col text-left" onClick={() => { onOpenChat(c.id, c.title) }}>
+                                        <span class="text-sm font-medium text-on-surface-secondary truncate">{c.title}</span>
+                                        <span class="text-xs text-on-surface-faint">{c.updatedAt + " · " + c.model}</span>
+                                    </button>
+                                    <button disabled={busy} class="ml-3 text-xs text-on-surface-faint hover:text-danger disabled:opacity-50" onClick={() => { onArchiveChat(c.id) }}>Archive</button>
+                                </div>
+                            ))}
+                        </div>
+                    ) : null}
+                </div>
+            </div>
+        )
+    }
+
+    var activeTitle = "Chat"
+    var model = ""
+    for c in conversations {
+        if c.id == conversationId {
+            activeTitle = c.title
+            model = c.model
+        }
+    }
+
+    return (
+        <Conversation org={org} token={token} id={conversationId} scope={scope} title={activeTitle} model={model} initial=""
+            placeholder="Ask anything about your infrastructure…" activity={(data: string) => { activity() }} />
+    )
+}

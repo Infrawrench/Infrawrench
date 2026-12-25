@@ -1,0 +1,29 @@
+import { testPattern } from "std/regex"
+import { externalIdOf, remediationField, shellQuote } from "@infrawrench/ship-plugin-base"
+
+export func twilioRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    if resource.text("resourceTypeId") != "phone-number" { return [] }
+    sid := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+    if !testPattern("^PN[0-9a-fA-F]{32}$", "", sid) { return [] }
+    fields := resource.get("fields")
+    sub := remediationField(fields, "subaccountSid")
+    accountFlag := sub != "" ? " --account-sid " + shellQuote(sub) : ""
+    phoneNum := remediationField(fields, "phoneNumber")
+    displayNum := phoneNum != "" ? phoneNum : sid
+    return [
+        Json {
+            tool: "twilio",
+            command: "twilio api:core:incoming-phone-numbers:fetch --sid " + shellQuote(sid) + accountFlag,
+            description: "Confirm nothing is configured to answer the number.",
+            destructive: false
+        },
+        Json {
+            tool: "twilio",
+            command: "twilio api:core:incoming-phone-numbers:remove --sid " + shellQuote(sid) + accountFlag,
+            description: "Release " + displayNum + "; Twilio stops billing it, and the number may not be available to buy back.",
+            destructive: true
+        }
+    ]
+}

@@ -1,0 +1,105 @@
+import { jsonField, jsonSubArray, jsonStrings } from "std/json"
+import { toUpper } from "std/str"
+import { itemBy } from "../services/form"
+
+func shade(kind: string) string {
+    if kind == "change-freeze" { return "bg-accent/10 text-info" }
+    if kind == "sleep-schedule" { return "bg-surface-overlay text-on-surface-tertiary" }
+    if kind == "expiry" { return "bg-amber-500/10 text-warning" }
+    if kind == "commitment-expiry" { return "bg-violet-500/10 text-on-surface-secondary" }
+    if kind == "workflow-schedule" { return "bg-emerald-500/10 text-success" }
+    return "bg-red-500/10 text-danger"
+}
+
+func Chip(event: string, compact: bool) {
+    severity := jsonField(event,"severity")
+    title := jsonField(event,"title")
+    detail := jsonField(event,"detail")
+    critical := severity == "critical"
+    return (
+        <div title={detail == "" ? title : detail} class={"flex w-full items-center gap-1.5 rounded px-1.5 py-0.5 text-left text-xs " + shade(jsonField(event,"kind"))}>
+            {severity != "info" ? (
+                <div class="flex shrink-0" title={critical ? "Critical" : "Warning"} ariaLabel={critical ? "Critical" : "Warning"}>
+                    <icon name="triangle-alert" class={critical ? "size-[11px] text-danger" : "size-[11px] text-warning"} />
+                </div>
+            ) : null}
+            <span class="flex-1 min-w-0 truncate">{title}</span>
+            {!compact ? (<span class="shrink-0 text-xs text-on-surface-faint">{jsonField(event,"time")}</span>) : null}
+        </div>
+    )
+}
+
+func EventRows(day: string, selected: bool) {
+    events := jsonSubArray(day,"events")
+    return (
+        <div class={selected ? "flex flex-col gap-1.5" : "flex flex-col gap-1"}>
+            {events.length == 0 ? (<span class="text-xs text-on-surface-faint">Nothing scheduled.</span>) : null}
+            {events.map((event) => (
+                <div class="flex flex-col">
+                    <Chip event={event} compact={false} />
+                    {jsonField(event,"detail") != "" ? (<span class="mt-0.5 pl-3 text-xs text-on-surface-tertiary whitespace-normal">{jsonField(event,"detail")}</span>) : null}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func Agenda(view: string) {
+    days := jsonSubArray(view,"agenda")
+    return (
+        <div class="flex flex-col gap-4">
+            {days.length == 0 ? (<span class="text-sm text-on-surface-faint">Nothing dated in this window. Try a wider month or turn a filter back on.</span>) : null}
+            {days.map((day) => (
+                <div class="flex flex-col">
+                    <h3 class="mb-1.5 text-xs font-medium tracking-wide text-on-surface-faint">{toUpper(jsonField(day,"title"))}</h3>
+                    <EventRows day={day} selected={false} />
+                </div>
+            ))}
+        </div>
+    )
+}
+
+func Day(cell: string, selected: bool, pick: (cell: string) => void) {
+    inside := jsonField(cell,"inside") == "true"
+    more := jsonField(cell,"more")
+    border := jsonField(cell,"last") == "true" ? "" : " border-r"
+    style := jsonField(cell,"today") == "true" ? "bg-accent text-on-accent" : selected ? "bg-surface-overlay text-on-surface" : inside ? "text-on-surface-secondary" : "text-on-surface-faint"
+    return (
+        <div role="gridcell" class={"flex-1 min-w-0 flex flex-col min-h-24 border-t border-border p-1" + border + (inside ? "" : " bg-surface-overlay/40")}>
+            <button ariaLabel={jsonField(cell,"label")} ariaExpanded={selected}
+                class={"mb-1 flex h-5 w-5 items-center justify-center rounded-full text-xs " + style}
+                onClick={() => { pick(selected ? "" : cell) }}>{jsonField(cell,"day")}</button>
+            <div class="flex flex-col gap-0.5">
+                {jsonSubArray(cell,"chips").map((event) => (<Chip event={event} compact={true} />))}
+                {more != "" ? (<button class="px-1.5 text-left text-xs text-on-surface-faint hover:text-on-surface-secondary" onClick={() => { pick(cell) }}>{more}</button>) : null}
+            </div>
+        </div>
+    )
+}
+
+export func CalendarGrid(view: string, selection: string, pick: (cell: string) => void) {
+    key := jsonField(selection,"key")
+    details := itemBy(jsonSubArray(view,"agenda"),"key",key)
+    return (
+        <div class="flex flex-col shrink-0">
+            <div role="grid" ariaLabel={jsonField(view,"title")} class="flex flex-col overflow-hidden rounded-xl border border-border">
+                <div role="row" class="flex border-b border-border bg-surface-overlay">
+                    {jsonStrings(jsonField(view,"weekdays")).map((day) => (
+                        <div role="columnheader" class="flex flex-1 px-2 py-1.5 items-center justify-center text-xs font-medium text-on-surface-tertiary">{day}</div>
+                    ))}
+                </div>
+                {jsonSubArray(view,"cells").map((week) => (
+                    <div role="row" class="flex items-stretch">
+                        {jsonSubArray(week,"cells").map((cell) => (<Day cell={cell} selected={jsonField(cell,"key") == key} pick={pick} />))}
+                    </div>
+                ))}
+            </div>
+            {selection != "" ? (
+                <div class="flex flex-col mt-4 rounded-xl border border-border p-4">
+                    <h3 class="mb-2 text-sm font-medium text-on-surface">{jsonField(selection,"title")}</h3>
+                    <EventRows day={details} selected={true} />
+                </div>
+            ) : null}
+        </div>
+    )
+}

@@ -1,0 +1,153 @@
+import { jsonField, jsonSubArray, jsonArrayItems } from "std/json"
+import { hasChoice, toggleChoice } from "../services/form"
+import { loadPosture, groupFindings, acceptRisk } from "./model"
+import { Findings } from "./Findings"
+import { Badges, GroupBy, GroupHeader } from "../inventory/Table"
+import { Leaks } from "./Leaks"
+
+func Results(trackers: Json, file: (finding: Json) => void, view: string, issue: string, mode: string, expanded: bool, editing: string, note: string, pending: string,
+    open: (row: string) => void, choose: (name: string) => void, expand: () => void,
+    toggle: (key: string) => void, update: (value: string) => void, submit: (row: string, restore: bool) => void) {
+    groups := jsonSubArray(view,"groups")
+    dismissed := jsonSubArray(view,"dismissed")
+    return (
+        <div class="flex flex-col shrink-0">
+            <Badges view={view} />
+            {issue != "" ? (<p class="mb-4 text-xs text-danger whitespace-normal" role="alert">{issue}</p>) : null}
+            {groups.length == 0 ? (
+                <p class="text-sm text-on-surface-faint whitespace-normal">{dismissed.length == 0 ? "No findings. Nothing the available checks cover is flagged." : "No open findings. Everything flagged was dismissed as an accepted risk; see the list below."}</p>
+            ) : (
+                <div class="flex flex-col shrink-0">
+                    <div class="mb-4 flex"><GroupBy description="Group findings by" labels={["Severity","Category","Account"]} mode={mode} choose={choose} /></div>
+                    <div class="flex flex-col gap-4">
+                        {groups.map((group) => (
+                            <div class="flex flex-col gap-2">
+                                <GroupHeader group={group} noun="finding" />
+                                <Findings label={jsonField(group,"title") + " findings"} trackers={trackers} file={file} rows={jsonSubArray(group,"items")}
+                                    accepted={false} open={open} editing={editing} note={note} pending={pending}
+                                    toggle={toggle} update={update} submit={submit} />
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
+            {dismissed.length > 0 ? (
+                <div class="flex flex-col mt-8">
+                    <button ariaExpanded={expanded} onClick={expand} class="mt-0.5 flex self-start items-center gap-1 text-sm font-medium text-on-surface-secondary hover:text-on-surface">
+                        <icon name={expanded ? "chevron-down" : "chevron-right"} class="size-3" />
+                        <span>{"Dismissed (" + dismissed.length + ")"}</span>
+                    </button>
+                    <p class="mt-1 text-xs text-on-surface-faint whitespace-normal">Accepted risks. Still evaluated, but hidden from the list above and from posture alerts until restored.</p>
+                    {expanded ? (
+                        <div class="mt-3 flex flex-col">
+                            <Findings label="Dismissed findings" trackers={trackers} file={file} rows={dismissed}
+                                accepted={true} open={open} editing="" note="" pending={pending}
+                                toggle={toggle} update={update} submit={submit} />
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+            {groups.length > 0 || dismissed.length > 0 ? (
+                <p class="mt-4 text-xs text-on-surface-faint whitespace-normal">Computed from synced data; nothing here contacts a provider. Critical and high findings trigger posture alerts.</p>
+            ) : null}
+        </div>
+    )
+}
+
+export func PosturePanel(trackers: Json, file: (finding: Json) => void, org: string, token: string, workspace: number, revision: number, desktop: bool,
+    open: (row: string) => void, account: (id: string) => void, vulnerabilities: () => void) {
+    var scope = ""
+    var requested = ""
+    var refresh = 0
+    var data = ""
+    var mode = "severity"
+    var view = ""
+    var grouped = ""
+    var issue = ""
+    var actionIssue = ""
+    var pending = "[]"
+    var expanded = false
+    var editing = ""
+    var note = ""
+    var sequence = 0
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        data = ""
+        view = ""
+        grouped = ""
+        mode = "severity"
+        editing = ""
+        note = ""
+        pending = "[]"
+        expanded = false
+        issue = ""
+        actionIssue = ""
+    }
+    key := context + "/" + revision + "/" + refresh
+    if requested != key {
+        requested = key
+        issue = ""
+        spawn (() => {
+            reply := loadPosture(org,token,desktop)
+            if scope != context || requested != key { return }
+            issue = jsonField(reply,"error")
+            if issue == "" {
+                data = reply
+                sequence = sequence + 1
+            }
+        })()
+    }
+    group := "" + sequence + "/" + mode
+    if data != "" && grouped != group {
+        grouped = group
+        spawn (() => {
+            page := groupFindings(data,mode)
+            if scope != context || grouped != group { return }
+            if jsonField(page,"error") == "" { view = page } else { issue = jsonField(page,"error") }
+        })()
+    }
+    return (
+        <div class="flex-1 min-w-0 min-h-0 overflow-y-auto flex flex-col p-6">
+            <div class="mb-1 flex flex-wrap items-center justify-between gap-3 shrink-0">
+                <h1 class="text-xl font-semibold">Posture</h1>
+                <button class="mt-1.5 text-xs text-on-surface-tertiary underline hover:text-on-surface-secondary" onClick={vulnerabilities}>Scanner findings are in Vulnerabilities</button>
+            </div>
+            <p class="text-sm text-on-surface-muted mb-6 whitespace-normal shrink-0">Security checks across every provider (public buckets, open firewall rules, unencrypted disks, stale credentials), from the last sync.</p>
+            {org != "" ? (<Leaks org={org} token={token} context={context} open={open} account={account} />) : null}
+            {issue != "" && view == "" ? (
+                <div role="alert" class="text-sm text-danger flex gap-1 items-center">
+                    <span>{"Couldn't load the posture findings: " + issue}</span>
+                    <button class="underline" onClick={() => { refresh = refresh + 1 }}>Retry</button>
+                </div>
+            ) : view == "" ? (
+                <p role="status" class="text-sm text-on-surface-faint">Scanning synced resources…</p>
+            ) : (
+                <div class="flex flex-col shrink-0">
+                    {issue != "" ? (<p role="alert" class="mb-4 text-xs text-danger whitespace-normal">{"Couldn't refresh; showing the last loaded findings. " + issue}</p>) : null}
+                    <Results trackers={trackers} file={file} view={view} issue={actionIssue} mode={mode} expanded={expanded} editing={editing} note={note} pending={pending}
+                        open={open} expand={() => { expanded = !expanded }} choose={(name: string) => { mode = name }}
+                        toggle={(id: string) => { editing = id == editing ? "" : id; note = ""; actionIssue = "" }}
+                        update={(value: string) => { note = value }}
+                        submit={(row: string, restore: bool) => {
+                            id := jsonField(row,"key")
+                            if hasChoice(jsonArrayItems(pending),id) { return }
+                            pending = toggleChoice(jsonArrayItems(pending),id)
+                            actionIssue = ""
+                            reason := note
+                            spawn (() => {
+                                reply := acceptRisk(org,token,desktop,row,restore,reason)
+                                if scope != context { return }
+                                pending = toggleChoice(jsonArrayItems(pending),id)
+                                actionIssue = jsonField(reply,"error")
+                                if actionIssue == "" {
+                                    if editing == id { editing = ""; note = "" }
+                                    refresh = refresh + 1
+                                }
+                            })()
+                        }} />
+                </div>
+            )}
+        </div>
+    )
+}

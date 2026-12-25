@@ -1,0 +1,104 @@
+// Stripe, which takes the money.
+
+import { utf8 } from "std/bytes"
+import { hmacSha256Hex, timingSafeEqual, uuid } from "std/crypto"
+import { get as envGet } from "std/env"
+import { jsonValue, readJson } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { indexOf, join, split, substring, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { sleep } from "std/time"
+import { ApiServices } from "./types"
+import { requestOwn } from "./outbound"
+
+// Where a subscription keeps its dates depends on this, so it is not left to
+// the account's own setting.
+const VERSION = "2025-02-24.acacia"
+const TRIES = 3
+const TOLERANCE_SECONDS = 300
+
+export struct Stripe {
+    done: bool
+    value: Json
+    // Stripe's status, or 0 when it could not be reached.
+    status: number
+    message: string
+    code: string
+}
+
+export func stripeConfigured() bool { return trim(envGet("STRIPE_SECRET_KEY")) != "" }
+
+// A price this server was set up with, or "".
+export func stripePrice(name: string) string { return trim(envGet("STRIPE_" + (name != "" ? name + "_" : "") + "PRICE_ID")) }
+
+// Fields are named as in a form: ["line_items[0][price]", "price_1"]. The same
+// `onceKey` never does the same thing twice, whichever server sends it.
+export func stripe(services: ApiServices, method: string, path: string, fields: string[][], onceKey: string) Stripe {
+    key := trim(envGet("STRIPE_SECRET_KEY"))
+    if key == "" { return Stripe { done: false, value: Json {}, status: 0, message: "STRIPE_SECRET_KEY environment variable is required", code: "" } }
+    var parts: string[] = []
+    for field in fields { parts.push(encodeUrlComponent(field[0]) + "=" + encodeUrlComponent(field[1])) }
+    form := join(parts, "&")
+    var headers = Json { authorization: "Bearer " + key, "stripe-version": VERSION, "content-type": "application/x-www-form-urlencoded" }
+    if method == "POST" { headers = headers.set("idempotency-key", jsonValue(onceKey != "" ? onceKey : uuid())) }
+    url := "https://api.stripe.com/v1/" + path + (method == "GET" && form != "" ? "?" + form : "")
+    var reply = Json {}
+    var tried = 0
+    for tried < TRIES {
+        if tried > 0 { sleep(500 * tried) }
+        reply = requestOwn(services, method, url, headers, method == "GET" ? "" : form)
+        tried = tried + 1
+        status := reply.num("status")
+        if status != 0 && status != 409 && status < 500 { break }
+    }
+    status := reply.num("status")
+    if status == 0 { return Stripe { done: false, value: Json {}, status, message: "Stripe could not be reached: " + reply.text("error"), code: "" } }
+    value := readJson(reply.text("body"))
+    if status >= 200 && status < 300 { return Stripe { done: true, value, status, message: "", code: "" } }
+    said := value.get("error")
+    return Stripe { done: false, value: Json {}, status, message: said.text("message") != "" ? said.text("message") : "Stripe answered " + status, code: said.text("code") }
+}
+
+// A reference is an id, or the thing itself when it was asked for in full.
+export func stripeId(value: Json) string { return value.kind() == "string" ? value.asText() : value.text("id") }
+
+// Whether Stripe signed this, and lately.
+export func stripeSigned(header: string, body: string, secret: string, nowSeconds: number) bool {
+    if secret == "" || body == "" { return false }
+    var at = ""
+    var signatures: string[] = []
+    for part in split(header, ",") {
+        cut := indexOf(part, "=")
+        if cut < 0 { continue }
+        name := substring(part, 0, cut)
+        value := substring(part, cut + 1, part.length)
+        if name == "t" { at = value }
+        if name == "v1" { signatures.push(value) }
+    }
+    when := parseNumber(at)
+    if at == "" || !finite(when) || nowSeconds - when > TOLERANCE_SECONDS { return false }
+    expected := hmacSha256Hex(utf8(secret), utf8(at + "." + body))
+    var signed = false
+    for given in signatures { if expected != "" && timingSafeEqual(given, expected) { signed = true } }
+    return signed
+}
+
+
+[cfg(test)]
+mod tests {
+    import { assert } from "std/testing"
+
+    [test]
+    func only_a_fresh_signature_is_believed() {
+        sign := (at: string, body: string) => hmacSha256Hex(utf8("whsec"), utf8(at + "." + body))
+        good := "t=1000,v1=" + sign("1000", "{}") + ",v0=x"
+        assert(stripeSigned(good, "{}", "whsec", 1100))
+        assert(stripeSigned("t=1000,v1=00," + substring(good, 7, good.length), "{}", "whsec", 1100))
+        assert(!stripeSigned(good, "{ }", "whsec", 1100))
+        assert(!stripeSigned(good, "{}", "other", 1100))
+        assert(!stripeSigned(good, "{}", "", 1100))
+        assert(!stripeSigned(good, "{}", "whsec", 1301))
+        assert(!stripeSigned("v1=" + sign("", "{}"), "{}", "whsec", 100))
+        assert(!stripeSigned("t=1000", "{}", "whsec", 1000))
+    }
+}

@@ -1,0 +1,261 @@
+import { includes, range } from "std/collections"
+import { trim, len, toLower, join } from "std/str"
+import { isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { finite, round, parseNumber } from "std/math"
+import { dimensions, keyed } from "../dashboard/query/dimensions"
+import { textOr, dateLabel } from "../records"
+import { validDay } from "../dates"
+
+export func metricLabelsInUse(draft: Json) string[] {
+    var labels: string[] = []
+    for row in draft.rows("labelMappings") {
+        label := toLower(trim(row.text("label")))
+        if label != "" && !includes(labels,label) { labels.push(label) }
+    }
+    return labels
+}
+
+export func newLabelMapping(draft: Json, known: string[]) Json {
+    mapped := metricLabelsInUse(draft)
+    var label = ""
+    for key in known {
+        if !includes(mapped,key) { label = key; break }
+    }
+    return Json { label, target: Json { kind: "dimension", dimension: "tag" } }
+}
+
+export func metricThreshold(draft: Json) Json {
+    if draft.text("kind") == "currency" { return Json { mode: "margin", direction: "below", value: 30 } }
+    return Json { mode: "unit_cost", direction: "above", value: 1 }
+}
+
+export func changeRule(draft: Json, field: string, index: number, item: Json, remove: bool) Json {
+    if field != "labelMappings" && field != "thresholds" { return draft }
+    var rows: Json[] = []
+    original := draft.rows(field)
+    for i in range(0,original.length) {
+        if i != index { rows.push(original[i]) }
+        else if !remove { rows.push(item) }
+    }
+    if !remove && index == original.length { rows.push(item) }
+    return draft.set(field,rows)
+}
+
+export func metricRules(draft: Json) Json {
+    var mappings: Json[] = []
+    var labels: string[] = []
+    for row in draft.rows("labelMappings") {
+        label := toLower(trim(row.text("label")))
+        if label != "" {
+            if len(label) > 64 || !testPattern("^[a-z0-9][a-z0-9_.-]*$","",label) { return Json { error: "Enter a valid label key of up to 64 characters." } }
+            if includes(labels,label) { return Json { error: "The label “" + label + "” is mapped twice." } }
+            raw := row.get("target")
+            var target = Json { kind: "cost_centre" }
+            if raw.text("kind") != "cost_centre" {
+                dimension := raw.text("dimension")
+                if raw.text("kind") != "dimension" || !includes(dimensions(),dimension) { return Json { error: "Choose a cost dimension." } }
+                target = Json { kind: "dimension", dimension }
+                if keyed(dimension) {
+                    tag := trim(raw.text("tagKey"))
+                    if tag == "" { return Json { error: "Choose a tag key for “" + label + "”." } }
+                    target = target.set("tagKey",tag)
+                }
+            }
+            labels.push(label)
+            mappings.push(Json { label, target })
+        }
+    }
+    if mappings.length > 8 { return Json { error: "A metric accepts at most 8 label mappings." } }
+    var thresholds: Json[] = []
+    if draft.rows("thresholds").length > 10 { return Json { error: "A metric accepts at most 10 thresholds." } }
+    for row in draft.rows("thresholds") {
+        mode := row.text("mode")
+        direction := row.text("direction")
+        if !includes(["margin","unit_cost"],mode) || !includes(["above","below"],direction) { return Json { error: "Choose a calculation and direction." } }
+        if mode == "margin" && draft.text("kind") != "currency" { return Json { error: "A margin threshold needs a revenue metric." } }
+        raw := trim(row.text("value"))
+        value := parseNumber(raw)
+        if raw == "" || !finite(value) { return Json { error: "A threshold needs a finite value." } }
+        windowDays := row.get("windowDays").present() ? parseNumber(row.text("windowDays")) : 7
+        if !finite(windowDays) || windowDays < 1 || windowDays > 90 || round(windowDays) != windowDays {
+            return Json { error: "A threshold window is 1–90 days." }
+        }
+        var threshold = Json { mode, direction, value }
+        if row.get("windowDays").present() { threshold = threshold.set("windowDays",windowDays) }
+        scale := row.get("scale").present() ? parseNumber(row.text("scale")) : 1
+        if !includes([1,100,1000,1000000,1000000000],scale) { return Json { error: "Choose a valid threshold scale." } }
+        if scale != 1 { threshold = threshold.set("scale",scale) }
+        group := toLower(trim(row.text("groupByLabel")))
+        if group != "" {
+            if !includes(labels,group) { return Json { error: "Map the label “" + group + "” before using it in a threshold." } }
+            threshold = threshold.set("groupByLabel",group)
+        }
+        thresholds.push(threshold)
+    }
+    return Json { labelMappings: mappings, thresholds }
+}
+
+export func metricSummary(metric: Json) string {
+    count := metric.rows("costScope").length
+    labels := metricLabelsInUse(metric)
+    thresholds := metric.rows("thresholds").length
+    return metric.text("key") + " · per " + metric.text("unit") +
+        (metric.text("kind") == "currency" ? " · revenue in " + metric.text("currency") : "") +
+        (count == 0 ? " · all spend" : " · scoped to " + count + (count == 1 ? " filter" : " filters")) +
+        (labels.length == 0 ? "" : " · per " + join(labels,", ")) +
+        (thresholds == 0 ? "" : " · " + thresholds + " alert thresholds")
+}
+
+export func metricCoverage(metric: Json) string {
+    coverage := metric.get("coverage")
+    first := coverage.text("firstDay")
+    last := coverage.text("lastDay")
+    if !validDay(first) || !validDay(last) { return "No values reported yet, so unit costs will be blank." }
+    days := coverage.num("reportedDays")
+    missing := round((isoMillis(last)-isoMillis(first))/86400000)+1-days
+    return "" + days + (days == 1 ? " day" : " days") + " reported, " + first + " → " + last +
+        (missing > 0 ? " (" + missing + " missing)" : "")
+}
+
+export func importerSummary(importer: Json) string {
+    source := "Imported from " + textOr(importer.text("sourceLabel"),"a removed source") + " · " + textOr(importer.text("accountName"),"removed account")
+    if !importer.flag("enabled") { return source + " · paused" }
+    if importer.text("lastStatus") == "error" { return source + " · last run failed: " + importer.text("lastError") }
+    if importer.text("lastRunAt") == "" { return source + " · first run pending" }
+    return source + " · last run " + dateLabel(importer.text("lastRunAt"),"short")
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertContains, assertEq } from "std/testing"
+    import { allocationSave } from "./allocationModel"
+
+    func teamMapping() Json {
+        return Json {
+            label: "Team",
+            target: Json { kind: "dimension", dimension: "tag", tagKey: "env:team" }
+        }
+    }
+
+    func wholeMetric() Json {
+        return Json {
+            id: "org/metric",
+            name: "Active users",
+            key: "active",
+            unit: "user",
+            kind: "count",
+            costScope: [],
+            savedFilterId: "stored",
+            labelMappings: [teamMapping()],
+            thresholds: []
+        }
+    }
+
+    [test]
+    func metric_rule_editor_adds_edits_and_removes_mappings_independently_of_thresholds() {
+        draft := wholeMetric()
+        next := newLabelMapping(draft, ["team", "customer"])
+        assert(next.equivalent(Json {
+            label: "customer",
+            target: Json { kind: "dimension", dimension: "tag" }
+        }))
+        added := changeRule(draft, "labelMappings", 1, next, false)
+        assertContains(metricRules(added).text("error"), "tag key")
+
+        consumer := next.set("target", Json { kind: "cost_centre" })
+        mapped := changeRule(added, "labelMappings", 1, consumer, false)
+        threshold := metricThreshold(mapped)
+        assert(threshold.equivalent(Json { mode: "unit_cost", direction: "above", value: 1 }))
+
+        complete := changeRule(
+            mapped,
+            "thresholds",
+            0,
+            threshold
+                .set("groupByLabel", " Customer ")
+                .set("value", "0.125")
+                .set("scale", "1000")
+                .set("windowDays", "30"),
+            false
+        )
+        submitted := allocationSave("metrics", complete)
+        assertEq(submitted.text("path"), "/business-metrics/org%2Fmetric")
+        assertEq(submitted.text("method"), "PUT")
+        body := submitted.get("body")
+        assertEq(body.text("savedFilterId"), "stored")
+        assert(body.get("labelMappings").equivalent(Json {
+            rows: [
+                teamMapping().set("label", "team"),
+                consumer
+            ]
+        }.get("rows")))
+        assert(body.get("thresholds").equivalent(Json {
+            rows: [Json {
+                mode: "unit_cost",
+                direction: "above",
+                value: 0.125,
+                scale: 1000,
+                windowDays: 30,
+                groupByLabel: "customer"
+            }]
+        }.get("rows")))
+
+        removed := changeRule(complete, "labelMappings", 1, Json {}, true)
+        assertContains(metricRules(removed).text("error"), "customer")
+        cleaned := changeRule(removed, "thresholds", 0, Json {}, true)
+        assertEq(allocationSave("metrics", cleaned).get("body").rows("thresholds").length, 0)
+        assert(draft.equivalent(wholeMetric()))
+    }
+
+    [test]
+    func business_metric_limits_scales_revenue_and_tag_requirements_are_enforced_before_saving() {
+        base := wholeMetric()
+        revenue := base.merge(Json { kind: "currency", currency: "USD" })
+        margin := metricThreshold(revenue)
+        assert(margin.equivalent(Json { mode: "margin", direction: "below", value: 30 }))
+        standard := metricThreshold(base)
+
+        for scale in [1, 100, 1000, 1000000, 1000000000] {
+            res := allocationSave("metrics", base.set("thresholds", [standard.set("scale", scale)]))
+            got := res.get("body").rows("thresholds")[0].get("scale")
+            assertEq(got.present() ? got.asNum() : 1, scale)
+        }
+
+        var elevenThresholds: Json[] = []
+        var t = 0
+        for t < 11 { elevenThresholds.push(standard); t = t + 1 }
+        var nineMappings: Json[] = []
+        var m = 0
+        for m < 9 { nineMappings.push(teamMapping().set("label", "label" + m)); m = m + 1 }
+
+        badPatches := [
+            Json { thresholds: [margin] },
+            Json { thresholds: [standard.set("scale", 2)] },
+            Json { thresholds: [standard.set("windowDays", 0)] },
+            Json { thresholds: [standard.set("windowDays", 91)] },
+            Json { thresholds: [standard.set("windowDays", "")] },
+            Json { thresholds: [standard.set("value", "NaN")] },
+            Json { thresholds: [standard.set("value", "")] },
+            Json { thresholds: [standard.set("groupByLabel", "unknown")] },
+            Json { thresholds: elevenThresholds },
+            Json { labelMappings: [teamMapping(), teamMapping().set("label", " team ")] },
+            Json { labelMappings: [teamMapping().set("label", "two words")] },
+            Json { labelMappings: [teamMapping().set("target", Json { kind: "dimension", dimension: "virtual_tag" })] },
+            Json { labelMappings: nineMappings }
+        ]
+        for patch in badPatches {
+            assert(allocationSave("metrics", base.merge(patch)).text("error") != "")
+        }
+
+        valid := allocationSave(
+            "metrics",
+            revenue
+                .set("thresholds", [margin])
+                .set("labelMappings", [teamMapping(), teamMapping().set("label", " ")])
+        )
+        assertEq(valid.get("body").rows("labelMappings").length, 1)
+        assertEq(valid.get("body").rows("thresholds").length, 1)
+        assert(valid.get("body").rows("thresholds")[0].equivalent(margin))
+    }
+}

@@ -1,0 +1,216 @@
+import { encodeUrlComponent, decodeUrlComponent } from "std/url"
+import { timingSafeEqual, uuid } from "std/crypto"
+import { HttpReply, httpRedirect, httpReply } from "std/http"
+
+import { jsonValue, readJson } from "std/json"
+import { indexOf, len, replace, split, startsWith, substring, trim } from "std/str"
+import { AuthOutcome, Principal, Route, RouteContext, jsonError } from "./types"
+import { authenticatePerson, memberAccess } from "./auth"
+import { viewFor } from "./cost_rows"
+import { grants } from "./permissions"
+import { findingNow } from "./anomaly_answers"
+import { appUrl, escapeHtml as escapeText } from "./deliver"
+import { moneyText } from "./parcels"
+
+// The "expected / unexpected" links in an alert about unusual spending. They
+// open a small form, so that a mail scanner following the link changes nothing.
+
+const PATH = "/api/anomaly-feedback"
+const COOKIE = "anomaly_feedback_csrf"
+
+func escapeHtml(text: string) string { return replace(escapeText(text), "'", "&#39;") }
+
+func reasons() string[][] {
+    return [["planned_launch", "Planned launch"], ["migration", "Migration"], ["seasonal", "Seasonal"], ["pricing_change", "Pricing change"], ["data_issue", "Data issue"], ["other", "Other"]]
+}
+
+func recurrences() string[][] {
+    return [["one_off", "One-off"], ["weekly", "Recurring weekly"], ["monthly", "Recurring monthly"], ["seasonal", "Seasonal (yearly)"]]
+}
+
+func known(pairs: string[][], value: string) string {
+    for pair in pairs { if pair[0] == value { return value } }
+    return ""
+}
+
+func isVerdict(value: string) bool { return value == "expected" || value == "unexpected" }
+
+func page(inner: string, status: number) HttpReply {
+    style := " body { font-family: system-ui, sans-serif; background: #0f1117; color: #e6e8ee; display: grid; place-items: center; min-height: 100vh; margin: 0; }\n main { max-width: 28rem; width: 100%; padding: 2rem; background: #171a23; border: 1px solid #2a2f3d; border-radius: 12px; box-sizing: border-box; }\n h1 { font-size: 1.2rem; margin-top: 0; }\n p.hint { color: #9aa1b2; font-size: 0.85rem; }\n label { display: block; font-size: 0.85rem; margin: 0.9rem 0 0.3rem; color: #c3c8d4; }\n select, textarea { width: 100%; box-sizing: border-box; background: #0f1117; color: #e6e8ee; border: 1px solid #2a2f3d; border-radius: 8px; padding: 0.5rem; font: inherit; }\n fieldset { border: 0; padding: 0; margin: 0; display: flex; gap: 1rem; }\n button { margin-top: 1.2rem; background: #4f6df5; color: #fff; border: 0; border-radius: 8px; padding: 0.6rem 1.2rem; font-size: 1rem; cursor: pointer; }\n"
+    html := "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Anomaly feedback</title>\n<style>\n" + style + "</style>\n</head>\n<body>\n<main>\n" + inner + "\n</main>\n</body>\n</html>"
+    return httpReply(status, Json { "content-type": "text/html; charset=UTF-8" }, html)
+}
+
+func errorPage(message: string, status: number) HttpReply {
+    return page("<h1>Anomaly feedback</h1><p>" + escapeHtml(message) + "</p>", status)
+}
+
+struct Asked {
+    status: number
+    message: string
+    who: Principal
+    anomaly: Json
+}
+
+func turnedAway(who: Principal, status: number, message: string) Asked { return Asked { status, message, who, anomaly: Json {} } }
+
+func resolve(ctx: RouteContext, orgId: string, anomalyId: string) Asked {
+    return match authenticatePerson(ctx.req, ctx.services) {
+        AuthOutcome.Refused(status, message) => turnedAway(ctx.principal, status, message),
+        AuthOutcome.Allowed(person) => resolveFor(ctx, person, orgId, anomalyId),
+    }
+}
+
+func resolveFor(ctx: RouteContext, person: Principal, orgId: string, anomalyId: string) Asked {
+    access := memberAccess(ctx.services, orgId, person.userId, true)
+    var who = person
+    who.orgId = orgId
+    who.role = access.role
+    who.permissions = access.permissions
+    if !access.member || access.permissions.length == 0 { return turnedAway(who, 403, "You are not a member of the organization this anomaly belongs to.") }
+    if !grants(access.permissions, "costs:write") { return turnedAway(who, 403, "You need the costs:write permission to give anomaly feedback.") }
+    // Someone who may see only part of the spending sees no findings about all of it.
+    limited := viewFor(ctx.db, orgId, person.userId, "").layers.length > 0
+    anomaly := limited ? Json {} : findingNow(ctx.db, orgId, anomalyId)
+    if anomaly.text("id") == "" { return turnedAway(who, 404, "That anomaly no longer exists.") }
+    return Asked { status: 0, message: "", who, anomaly }
+}
+
+func refusal(asked: Asked) HttpReply {
+    // Not signed in is said as everywhere else, the rest as a page.
+    return asked.message == "Unauthorized" || startsWith(asked.message, "Agent credentials") ? jsonError(asked.status, asked.message) : errorPage(asked.message, asked.status)
+}
+
+func option(value: string, label: string, chosen: bool) string {
+    return "<option value=\"" + escapeHtml(value) + "\"" + (chosen ? " selected" : "") + ">" + escapeHtml(label) + "</option>"
+}
+
+func radio(value: string, label: string, chosen: bool) string {
+    return "<label><input type=\"radio\" name=\"verdict\" value=\"" + value + "\"" + (chosen ? " checked" : "") + "> " + label + "</label>"
+}
+
+func form(ctx: RouteContext) HttpReply {
+    orgId := ctx.req.queryParam("o")
+    anomalyId := ctx.req.queryParam("a")
+    asked := ctx.req.queryParam("v")
+    if orgId == "" || anomalyId == "" { return errorPage("This link is incomplete.", 400) }
+    if ctx.req.cookie("wos-session") == "" && ctx.req.header("authorization") == "" {
+        back := PATH + "?o=" + encodeUrlComponent(orgId) + "&a=" + encodeUrlComponent(anomalyId) + (isVerdict(asked) ? "&v=" + asked : "")
+        return httpRedirect(302, "/api/auth/sign-in?return_to=" + encodeUrlComponent(len(back) > 512 ? "/" : back), Json {})
+    }
+    found := resolve(ctx, orgId, anomalyId)
+    if found.status != 0 { return refusal(found) }
+    given := found.anomaly.get("feedback")
+    verdict := isVerdict(asked) ? asked : (isVerdict(given.text("verdict")) ? given.text("verdict") : "expected")
+    var why = option("", "No reason", given.text("reason") == "")
+    for pair in reasons() { why = why + option(pair[0], pair[1], given.text("reason") == pair[0]) }
+    var again = option("", "Don't suppress future alerts", true)
+    for pair in recurrences() { again = again + option(pair[0], pair[1], false) }
+    byName := given.text("byName") != "" ? " by " + escapeHtml(given.text("byName")) : ""
+    prior := given.text("verdict") != "" ? "<p class=\"hint\">Currently marked " + escapeHtml(given.text("verdict")) + byName + " on " + escapeHtml(substring(given.text("at"), 0, 10)) + ".</p>" : ""
+    currency := found.anomaly.text("currency") != "" ? found.anomaly.text("currency") : "USD"
+    csrf := uuid()
+    secure := startsWith(appUrl(ctx.services, ""), "https://")
+    return page("<h1>Was this anomaly expected?</h1>\n<p><strong>" + escapeHtml(found.anomaly.text("dimensionKey")) + "</strong> spent " + escapeHtml(moneyText(found.anomaly.num("actualCents") / 100, currency)) + " on\n" + escapeHtml(found.anomaly.text("day")) + ".</p>\n" + prior + "<form method=\"post\" action=\"" + PATH + "\">\n<input type=\"hidden\" name=\"o\" value=\"" + escapeHtml(orgId) + "\">\n<input type=\"hidden\" name=\"a\" value=\"" + escapeHtml(anomalyId) + "\">\n<input type=\"hidden\" name=\"csrf\" value=\"" + csrf + "\">\n<fieldset>" + radio("expected", "Expected", verdict == "expected") + radio("unexpected", "Unexpected", verdict == "unexpected") + "</fieldset>\n<label for=\"reason\">Reason</label>\n<select id=\"reason\" name=\"reason\">" + why + "</select>\n<label for=\"note\">Note</label>\n<textarea id=\"note\" name=\"note\" rows=\"3\" maxlength=\"500\">" + escapeHtml(given.text("note")) + "</textarea>\n<label for=\"recurrence\">If expected, stop the same pattern alerting</label>\n<select id=\"recurrence\" name=\"recurrence\">" + again + "</select>\n<p class=\"hint\">Unexpected anomalies keep full sensitivity. File them in Jira or Linear\nfrom the Costs panel.</p>\n<button type=\"submit\">Save feedback</button>\n</form>", 200).withCookie(COOKIE + "=" + csrf + "; Max-Age=900; Path=" + PATH + "; HttpOnly" + (secure ? "; Secure" : "") + "; SameSite=Lax")
+}
+
+func field(body: string, name: string) string {
+    for pair in split(body, "&") {
+        at := indexOf(pair, "=")
+        if at > 0 && decodeUrlComponent(replace(substring(pair, 0, at), "+", " ")) == name { return decodeUrlComponent(replace(substring(pair, at + 1, len(pair)), "+", " ")) }
+    }
+    return ""
+}
+
+func submit(ctx: RouteContext) HttpReply {
+    body := ctx.req.text()
+    orgId := field(body, "o")
+    anomalyId := field(body, "a")
+    sent := field(body, "csrf")
+    kept := ctx.req.cookie(COOKIE)
+    if sent == "" || kept == "" || !timingSafeEqual(sent, kept) { return errorPage("This form expired. Open the link from the alert again.", 400) }
+    verdict := field(body, "verdict")
+    if orgId == "" || anomalyId == "" || !isVerdict(verdict) { return errorPage("Choose expected or unexpected.", 400) }
+    found := resolve(ctx, orgId, anomalyId)
+    if found.status != 0 { return refusal(found) }
+    if ctx.act == null { return errorPage("This cannot be done on this server.", 400) }
+    var answer = Json { verdict }
+    reason := known(reasons(), field(body, "reason"))
+    if reason != "" { answer = answer.set("reason", jsonValue(reason)) }
+    note := trim(substring(trim(field(body, "note")), 0, 500))
+    if note != "" { answer = answer.set("note", jsonValue(note)) }
+    recurrence := known(recurrences(), field(body, "recurrence"))
+    if verdict == "expected" && recurrence != "" { answer = answer.set("suppress", Json { recurrence }) }
+    act := ctx.act
+    reply := act(found.who, "POST", "/api/org/" + encodeUrlComponent(orgId) + "/costs/anomalies/" + encodeUrlComponent(anomalyId) + "/feedback", answer)
+    if reply.status() == 404 { return errorPage("That anomaly no longer exists.", 404) }
+    if reply.status() >= 500 { return reply }
+    if reply.status() >= 400 {
+        said := readJson(reply.bodyText()).text("error")
+        return errorPage(said != "" ? said : "That could not be saved.", 400)
+    }
+    return httpRedirect(302, appUrl(ctx.services, "/org/" + orgId + "/costs"), Json {}).withCookie(COOKIE + "=; Max-Age=0; Path=" + PATH)
+}
+
+export func anomalyLinkRoutes() Route[] {
+    return [
+        Route { method: "GET", pattern: PATH, auth: "public", permission: "", handler: (ctx: RouteContext) => form(ctx) },
+        Route { method: "POST", pattern: PATH, auth: "public", permission: "", handler: (ctx: RouteContext) => submit(ctx) }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq, assertContains, assert } from "std/testing"
+    import { contains } from "std/str"
+    import { openSql } from "std/sql"
+    import { generateKey, jwtSignHs256 } from "std/crypto"
+    import { makeHttpRequest, HttpReply } from "std/http"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { ApiServices } from "./types"
+    import { coreDomains } from "./index"
+    import { makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { getDomainRecord, upsertDomainRecord } from "./store"
+
+    [test]
+    func the_link_in_an_alert_marks_the_real_anomaly() {
+        now := 1790000000
+        match openSql(":memory:", Json {}) {
+            err(e) => assertEq(e.message, ""),
+            ok(db) => {
+                initCoreSchema(db)
+                services := ApiServices { db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: generateKey(), hostServices: HostServices {}, nowSec: () => now }
+                addOrganization(services, "o", "Org", 0)
+                addUser(services, "u", "u@x.test", "U")
+                addUser(services, "v", "v@x.test", "V")
+                addMember(services, "o", "u", "owner")
+                _a := upsertDomainRecord(db, "cost_anomalies", "o", "a1", Json { day: "2026-09-20", kind: "spike", dimension: "service", dimensionKey: "S3 <b>", currency: "USD", actualCents: 12345, baselineCents: 100, thresholdCents: 200 }, now)
+                api := makeApiRouter(coreDomains(), services)
+                token := jwtSignHs256(Json { sub: "u", email: "u@x.test", exp: now + 900 }, "s", Json {})
+                other := jwtSignHs256(Json { sub: "v", email: "v@x.test", exp: now + 900 }, "s", Json {})
+                link := "https://app.test/api/anomaly-feedback?o=o&a=a1&v=unexpected"
+                assertContains(api.handle(makeHttpRequest("GET", link, Json {}, "")).header("location"), "/api/auth/sign-in?return_to=")
+                assertEq(api.handle(makeHttpRequest("GET", link, Json { authorization: "Bearer " + other }, "")).status(), 403)
+                shown := api.handle(makeHttpRequest("GET", link, Json { authorization: "Bearer " + token }, ""))
+                assertEq(shown.status(), 200)
+                assertContains(shown.bodyText(), "S3 &lt;b&gt;")
+                assertContains(shown.bodyText(), "$123.45")
+                cookie := split(shown.cookies()[0], ";")[0]
+                csrf := split(cookie, "=")[1]
+                body := "o=o&a=a1&verdict=expected&reason=migration&note=Moving+it&recurrence=weekly&csrf="
+                without := api.handle(makeHttpRequest("POST", link, Json { authorization: "Bearer " + token }, body + csrf))
+                assertEq(without.status(), 400)
+                sent := api.handle(makeHttpRequest("POST", link, Json { authorization: "Bearer " + token, cookie, "content-type": "application/x-www-form-urlencoded" }, body + csrf))
+                assertEq(sent.bodyText(), "")
+                assertEq(sent.status(), 302)
+                assertEq(sent.header("location"), "https://app.test/org/o/costs")
+                saved := getDomainRecord(db, "cost_anomalies", "o", "a1")
+                assertEq(saved.get("feedback").text("verdict"), "expected")
+                assertEq(saved.get("feedback").text("note"), "Moving it")
+                assert(saved.text("suppressionId") != "")
+            },
+        }
+    }
+}

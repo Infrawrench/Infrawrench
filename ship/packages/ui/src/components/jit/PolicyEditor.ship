@@ -1,0 +1,132 @@
+import { jsonField, jsonSet, jsonSubArray, jsonArrayItems } from "std/json"
+import { parseNumber } from "std/math"
+import { itemBy, hasChoice, toggleChoice, setText, serviceLimit } from "../services/form"
+import { primary, secondary, inputStyle, labelStyle } from "../settings/styles"
+
+import { Targets } from "./Targets"
+import { validPolicy } from "./policies"
+
+func Checklist(title: string, items: string[], fields: string, key: string, change: (value: string) => void) {
+    selected := jsonArrayItems(jsonField(fields,key))
+    return (
+        <div role="group" ariaLabel={title} class="flex flex-col flex-1 min-w-0">
+            <span class={labelStyle() + " whitespace-normal"}>{title}</span>
+            {items.length == 0 ? (
+                <p class="text-xs text-on-surface-faint">Nothing to pick from.</p>
+            ) : (
+                <div class="flex flex-col max-h-40 overflow-y-auto border border-border rounded-lg p-2 gap-1">
+                    {items.map((entry) => (
+                        <div class="flex items-center gap-2 text-sm text-on-surface-secondary shrink-0">
+                            <input type="checkbox" class="size-[13px] shrink-0" id={key + "-" + jsonField(entry,"id")} ariaLabel={jsonField(entry,"label")}
+                                checked={hasChoice(selected,jsonField(entry,"id"))} onChange={(v: bool) => {
+                                    change(jsonSet(fields,key,toggleChoice(selected,jsonField(entry,"id"))))
+                                }} />
+                            <label htmlFor={key + "-" + jsonField(entry,"id")} class="whitespace-normal">{jsonField(entry,"label")}</label>
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+func Period(title: string, key: string, options: string[], fields: string, change: (value: string) => void) {
+    maximum := parseNumber(jsonField(fields,"maxDurationMinutes"))
+    return (
+        <div class="flex flex-col flex-1 min-w-0">
+            <label class={labelStyle() + " whitespace-normal"} htmlFor={key}>{title}</label>
+            <select id={key} ariaLabel={title} class={inputStyle()} value={jsonField(fields,key)} onChange={(v: string) => {
+                updated := jsonSet(fields,key,v)
+                if key == "maxDurationMinutes" && parseNumber(jsonField(fields,"defaultDurationMinutes")) > parseNumber(v) {
+                    change(jsonSet(updated,"defaultDurationMinutes",v))
+                } else { change(updated) }
+            }}>
+                {options.map((item) => (
+                    key != "defaultDurationMinutes" || parseNumber(jsonField(item,"minutes")) <= maximum ? (
+                        <option value={jsonField(item,"minutes")}>{jsonField(item,"label")}</option>
+                    ) : null
+                ))}
+            </select>
+        </div>
+    )
+}
+
+func Flag(title: string, key: string, fields: string, change: (value: string) => void) {
+    return (
+        <div class="flex items-start gap-2 text-sm text-on-surface-secondary">
+            <input id={key} ariaLabel={title} type="checkbox" class="size-[13px] shrink-0" checked={jsonField(fields,key) == "true"}
+                onChange={(v: bool) => { change(jsonSet(fields,key,v ? "true" : "false")) }} />
+            <div class="flex flex-col">
+                <label htmlFor={key} class="whitespace-normal">{title}</label>
+                {key == "allowSelfApprovalDuringIncident" ? (
+                    <p class="text-xs text-on-surface-tertiary whitespace-normal">{"Recorded as self-approved, with the incident. Only covers the approver's own principal."}</p>
+                ) : null}
+            </div>
+        </div>
+    )
+}
+
+export func PolicyEditor(org: string, token: string, instance: string, fields: string, view: string, busy: bool, issue: string,
+    change: (value: string) => void, cancel: () => void, save: () => void) {
+    accounts := jsonSubArray(view,"accounts")
+    account := itemBy(accounts,"id",jsonField(fields,"accountId"))
+    description := jsonField(jsonField(account,"labels"),"description")
+    durations := jsonSubArray(view,"durations")
+    members := jsonSubArray(view,"members")
+    roles := jsonSubArray(view,"roles")
+    return (
+        <div class="border border-border rounded-xl p-5 flex flex-col gap-5 shrink-0">
+            <div class="flex gap-4">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <label class={labelStyle()} htmlFor="jit-name">Name</label>
+                    <input class={inputStyle()} id="jit-name" ariaLabel="Name" value={jsonField(fields,"name")} maxLength={serviceLimit(view,"maxNameLength")}
+                        placeholder="Production admin for on-call" onInput={(v: string) => { change(setText(fields,"name",v)) }} />
+                </div>
+                <div class="flex flex-col flex-1 min-w-0">
+                    <label class={labelStyle()} htmlFor="jit-account">Account</label>
+                    <select class={inputStyle()} id="jit-account" ariaLabel="Account" value={jsonField(fields,"accountId")}
+                        onChange={(v: string) => { change(jsonSet(setText(fields,"accountId",v),"targets","[]")) }}>
+                        {accounts.map((item) => (<option value={jsonField(item,"id")}>{jsonField(item,"displayName")}</option>))}
+                    </select>
+                </div>
+            </div>
+            <div class="flex flex-col">
+                <label class={labelStyle()} htmlFor="jit-description">Description</label>
+                <input class={inputStyle()} id="jit-description" ariaLabel="Description" value={jsonField(fields,"description")}
+                    maxLength={serviceLimit(view,"maxDescriptionLength")} onInput={(v: string) => { change(setText(fields,"description",v)) }} />
+            </div>
+            {description != "" ? (<span class="text-xs text-on-surface-tertiary whitespace-normal">{description}</span>) : null}
+            <Targets org={org} token={token} instance={instance} account={account} fields={fields} view={view} change={change} />
+            <div class="flex gap-4">
+                <Period title="Longest window" key="maxDurationMinutes" options={durations} fields={fields} change={change} />
+                <Period title="Default window" key="defaultDurationMinutes" options={durations} fields={fields} change={change} />
+                <Period title="Undecided requests time out after" key="requestTimeoutMinutes" options={jsonSubArray(view,"timeouts")} fields={fields} change={change} />
+            </div>
+            <div class="flex flex-col gap-4">
+                <div class="flex items-start gap-4">
+                    <Checklist title="Who may request: members (none picked means everyone)" items={members} key="requesterUserIds" fields={fields} change={change} />
+                    <Checklist title="Who may request: roles" items={roles} key="requesterRoleIds" fields={fields} change={change} />
+                </div>
+                <div class="flex items-start gap-4">
+                    <Checklist title="Approvers: members" items={members} key="approverUserIds" fields={fields} change={change} />
+                    <Checklist title="Approvers: roles" items={roles} key="approverRoleIds" fields={fields} change={change} />
+                </div>
+                <div class="flex gap-4">
+                    <Checklist title="Approvers: whoever is on call" items={jsonSubArray(view,"schedules")} key="approverOnCallScheduleIds" fields={fields} change={change} />
+                    <div class="flex-1" />
+                </div>
+            </div>
+            <div class="flex flex-col gap-2">
+                <Flag title="Policy is on" key="enabled" fields={fields} change={change} />
+                <Flag title="Require a reason" key="requireReason" fields={fields} change={change} />
+                <Flag title="Require a ticket reference" key="requireTicket" fields={fields} change={change} />
+                <Flag title="Let an approver approve their own request while a declared incident is open" key="allowSelfApprovalDuringIncident" fields={fields} change={change} />
+            </div>
+            {issue != "" ? (<p role="alert" class="text-sm text-danger whitespace-normal">{issue}</p>) : null}
+            <div class="flex gap-2">
+                <button class={primary()} disabled={busy || !validPolicy(fields)} onClick={save}>{busy ? "Saving…" : "Save policy"}</button>
+                <button class={secondary()} disabled={busy} onClick={cancel}>Cancel</button>
+            </div>
+        </div>
+    )
+}

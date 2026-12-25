@@ -1,0 +1,24 @@
+import { jsonValue } from "std/json"
+import { startsWith } from "std/str"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func anthropicStatusPageUrl() string {
+    return "https://status.claude.com"
+}
+
+export func mapAnthropicComponent(name: string) Json {
+    if startsWith(name, "Claude API") || startsWith(name, "Claude Console") {
+        return Json { services: [name], providerWide: true }
+    }
+    if name == "claude.ai" ||
+        startsWith(name, "Claude Code") ||
+        startsWith(name, "Claude Cowork") ||
+        startsWith(name, "Claude for Government") {
+        return jsonValue(null)
+    }
+    return Json { services: [name] }
+}
+
+export func parseAnthropicStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, anthropicStatusPageUrl(), mapAnthropicComponent)
+}

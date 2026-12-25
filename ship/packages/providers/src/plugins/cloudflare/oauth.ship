@@ -1,0 +1,49 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+func cfOAuthGet(httpService: HttpHostServices, token: string, path: string) Json {
+    res := typedRestRequest(Json {
+        vendor: "Cloudflare",
+        url: "https://api.cloudflare.com/client/v4" + path,
+        errorPath: path,
+        method: "GET",
+        headers: Json {
+            Authorization: "Bearer " + token,
+            Accept: "application/json"
+        },
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") { return jsonValue(null) }
+    body := res.get("body")
+    if body.kind() == "object" && body.flag("success") {
+        return body.get("result")
+    }
+    return jsonValue(null)
+}
+
+func nonEmptyText(v: Json) string {
+    if v.kind() != "string" { return "" }
+    return trim(v.asText())
+}
+
+export func completeCloudflareOAuth(tokens: Json, httpService: HttpHostServices) Json {
+    accessToken := tokens.text("accessToken")
+    accounts := cfOAuthGet(httpService, accessToken, "/accounts?per_page=50")
+    if accounts.kind() == "array" && accounts.list().length == 1 {
+        acctName := nonEmptyText(accounts.list()[0].get("name"))
+        if acctName != "" {
+            return Json { accountName: acctName }
+        }
+    }
+    user := cfOAuthGet(httpService, accessToken, "/user")
+    if user.kind() == "object" {
+        email := nonEmptyText(user.get("email"))
+        if email != "" {
+            return Json { accountName: email }
+        }
+    }
+    return Json {}
+}

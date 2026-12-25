@@ -1,0 +1,1682 @@
+{
+  "aws/lambda-function": [
+    {
+      "key": "metric:Max Duration",
+      "source": "metric",
+      "valueKey": "Max Duration",
+      "label": "Timeout",
+      "limit": { "field": "timeout", "scale": 1000 },
+      "unit": "ms"
+    }
+  ],
+  "aws/eks-cluster": [
+    {
+      "key": "nodeCount",
+      "source": "field",
+      "valueKey": "nodeCount",
+      "label": "Node Group Capacity",
+      "limit": { "field": "maxNodeCount" },
+      "unit": "nodes"
+    },
+    {
+      "key": "metric:etcd Size Allocated",
+      "source": "metric",
+      "valueKey": "etcd Size Allocated",
+      "label": "etcd Database",
+      "limit": {
+        "plan": {
+          "field": "controlPlaneTier",
+          "allowances": {
+            "standard": 8589934592,
+            "tier-xl": 17179869184,
+            "tier-2xl": 17179869184,
+            "tier-4xl": 17179869184,
+            "tier-8xl": 17179869184
+          }
+        }
+      },
+      "unit": "bytes"
+    }
+  ],
+  "aws/auto-scaling-group": [
+    {
+      "key": "desiredCapacity",
+      "source": "field",
+      "valueKey": "desiredCapacity",
+      "label": "Scaling Headroom",
+      "limit": { "field": "maxSize" },
+      "unit": "instances"
+    }
+  ],
+  "aws/efs-file-system": [
+    {
+      "key": "metric:% I/O Limit",
+      "source": "metric",
+      "valueKey": "% I/O Limit",
+      "label": "I/O Limit",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "aws/rds-instance": [
+    {
+      "key": "metric:Storage Used",
+      "source": "metric",
+      "valueKey": "Storage Used",
+      "label": "Storage",
+      "limit": { "field": "storageLimitGb", "scale": 1073741824 },
+      "unit": "bytes"
+    }
+  ],
+  "aws/rds-cluster": [
+    {
+      "key": "metric:% Volume Used",
+      "source": "metric",
+      "valueKey": "% Volume Used",
+      "label": "Cluster Volume",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Serverless Capacity",
+      "source": "metric",
+      "valueKey": "Serverless Capacity",
+      "label": "Serverless Capacity",
+      "limit": { "field": "maxAcu" },
+      "unit": "ACU"
+    }
+  ],
+  "aws/elasticache-cluster": [
+    {
+      "key": "metric:Memory Used",
+      "source": "metric",
+      "valueKey": "Memory Used",
+      "label": "Memory",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "aws/elasticache-serverless-cache": [
+    {
+      "key": "metric:Data Stored",
+      "source": "metric",
+      "valueKey": "Data Stored",
+      "label": "Data Storage",
+      "limit": { "field": "maxDataStorageGb", "scale": 1000000000 },
+      "unit": "bytes"
+    },
+    {
+      "key": "metric:ECPUs per Second",
+      "source": "metric",
+      "valueKey": "ECPUs per Second",
+      "label": "ECPU Rate",
+      "limit": { "field": "maxEcpuPerSecond" },
+      "unit": "ECPU/s"
+    }
+  ],
+  "aws/redshift-cluster": [
+    {
+      "key": "metric:% Disk Used",
+      "source": "metric",
+      "valueKey": "% Disk Used",
+      "label": "Disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "aws/opensearch-domain": [
+    {
+      "key": "metric:Storage Used",
+      "source": "metric",
+      "valueKey": "Storage Used",
+      "label": "Storage",
+      "limit": { "field": "dataStorageGb", "scale": 1073741824 },
+      "unit": "bytes"
+    }
+  ],
+  "aws/neptune-cluster": [
+    {
+      "key": "metric:% Volume Used",
+      "source": "metric",
+      "valueKey": "% Volume Used",
+      "label": "Cluster Volume",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "aws/documentdb-cluster": [
+    {
+      "key": "metric:Volume Used",
+      "source": "metric",
+      "valueKey": "Volume Used",
+      "label": "Cluster Volume",
+      "limit": {
+        "plan": {
+          "field": "engineVersion",
+          "allowances": {
+            "3.6.0": 140737488355328,
+            "4.0.0": 140737488355328,
+            "5.0.0": 140737488355328,
+            "8.0.0": 281474976710656
+          }
+        }
+      },
+      "unit": "bytes"
+    }
+  ],
+  "aws/subnet": [
+    {
+      "key": "usedIps",
+      "source": "field",
+      "valueKey": "usedIps",
+      "label": "IPv4 Addresses",
+      "limit": { "field": "usableIps" },
+      "unit": "addresses"
+    }
+  ],
+  "aws/route53-hosted-zone": [
+    {
+      "key": "recordCount",
+      "source": "field",
+      "valueKey": "recordCount",
+      "label": "Records",
+      "limit": { "constant": 10000 },
+      "unit": "records"
+    }
+  ],
+  "aws/sqs-queue": [
+    {
+      "key": "approximateMessagesNotVisible",
+      "source": "field",
+      "valueKey": "approximateMessagesNotVisible",
+      "label": "In-Flight Messages",
+      "limit": { "constant": 120000 },
+      "unit": "messages"
+    }
+  ],
+  "aws/msk-cluster": [
+    {
+      "key": "metric:Data Log Disk Used",
+      "source": "metric",
+      "valueKey": "Data Log Disk Used",
+      "label": "Broker Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "aws/mq-broker": [
+    {
+      "key": "metric:Store Used",
+      "source": "metric",
+      "valueKey": "Store Used",
+      "label": "Message Store",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Memory Used (of limit)",
+      "source": "metric",
+      "valueKey": "Memory Used (of limit)",
+      "label": "Memory",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "aws/waf-web-acl": [
+    {
+      "key": "capacity",
+      "source": "field",
+      "valueKey": "capacity",
+      "label": "Rule Capacity",
+      "limit": { "constant": 5000 },
+      "unit": "WCU"
+    }
+  ],
+  "aws/cloudwatch-log-group": [
+    {
+      "key": "metricFilterCount",
+      "source": "field",
+      "valueKey": "metricFilterCount",
+      "label": "Metric Filters",
+      "limit": { "constant": 100 },
+      "unit": "filters"
+    }
+  ],
+  "cloudflare/d1-database": [
+    {
+      "key": "fileSize",
+      "source": "field",
+      "valueKey": "fileSize",
+      "label": "Database Size",
+      "limit": { "constant": 10000000000 },
+      "unit": "bytes"
+    }
+  ],
+  "cloudflare/queue": [
+    {
+      "key": "metric:Backlog Bytes",
+      "source": "metric",
+      "valueKey": "Backlog Bytes",
+      "label": "Backlog",
+      "limit": { "constant": 25000000000 },
+      "unit": "bytes"
+    }
+  ],
+  "digitalocean/droplet": [
+    {
+      "key": "metric:Filesystem Used",
+      "source": "metric",
+      "valueKey": "Filesystem Used",
+      "label": "Disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "digitalocean/doks-cluster": [
+    {
+      "key": "autoscaleNodeCount",
+      "source": "field",
+      "valueKey": "autoscaleNodeCount",
+      "label": "Autoscale nodes",
+      "limit": { "field": "autoscaleMaxNodes" },
+      "unit": "nodes"
+    }
+  ],
+  "digitalocean/managed-database": [
+    {
+      "key": "metric:Disk Used",
+      "source": "metric",
+      "valueKey": "Disk Used",
+      "label": "Disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "digitalocean/container-registry": [
+    {
+      "key": "storageUsageBytes",
+      "source": "field",
+      "valueKey": "storageUsageBytes",
+      "label": "Storage",
+      "limit": { "field": "includedStorageBytes" },
+      "unit": "bytes"
+    },
+    {
+      "key": "repositoryCount",
+      "source": "field",
+      "valueKey": "repositoryCount",
+      "label": "Repositories",
+      "limit": { "field": "includedRepositories" },
+      "unit": "repositories"
+    }
+  ],
+  "digitalocean/load-balancer": [
+    {
+      "key": "metric:Connections Used",
+      "source": "metric",
+      "valueKey": "Connections Used",
+      "label": "Connections",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:TLS Connection Rate Used",
+      "source": "metric",
+      "valueKey": "TLS Connection Rate Used",
+      "label": "TLS connection rate",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "digitalocean/autoscale-pool": [
+    {
+      "key": "activeResourcesCount",
+      "source": "field",
+      "valueKey": "activeResourcesCount",
+      "label": "Pool size",
+      "limit": { "field": "maxInstances" },
+      "unit": "droplets"
+    }
+  ],
+  "gcp/gce-instance": [
+    {
+      "key": "metric:Disk Used (fullest volume)",
+      "source": "metric",
+      "valueKey": "Disk Used (fullest volume)",
+      "label": "Disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "gcp/instance-group": [
+    {
+      "key": "targetSize",
+      "source": "field",
+      "valueKey": "targetSize",
+      "label": "Instances",
+      "limit": { "field": "autoscalerMaxSize" },
+      "unit": "instances"
+    }
+  ],
+  "gcp/gke-cluster": [
+    {
+      "key": "metric:Node Count",
+      "source": "metric",
+      "valueKey": "Node Count",
+      "label": "Nodes",
+      "limit": { "field": "maxNodeCount" },
+      "unit": "nodes"
+    }
+  ],
+  "gcp/cloudsql-instance": [
+    {
+      "key": "metric:Disk Utilization",
+      "source": "metric",
+      "valueKey": "Disk Utilization",
+      "label": "Disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Disk Used of Auto-Increase Limit",
+      "source": "metric",
+      "valueKey": "Disk Used of Auto-Increase Limit",
+      "label": "Disk Auto-Increase Limit",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:MySQL Connections Used",
+      "source": "metric",
+      "valueKey": "MySQL Connections Used",
+      "label": "Connections",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:PostgreSQL Connections",
+      "source": "metric",
+      "valueKey": "PostgreSQL Connections",
+      "label": "Connections",
+      "limit": { "field": "maxConnections" },
+      "unit": "connections"
+    }
+  ],
+  "gcp/spanner-instance": [
+    {
+      "key": "metric:Storage Utilization",
+      "source": "metric",
+      "valueKey": "Storage Utilization",
+      "label": "Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "gcp/bigtable-instance": [
+    {
+      "key": "metric:Storage Utilization",
+      "source": "metric",
+      "valueKey": "Storage Utilization",
+      "label": "Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "gcp/memorystore-redis": [
+    {
+      "key": "metric:Memory Usage",
+      "source": "metric",
+      "valueKey": "Memory Usage",
+      "label": "Memory",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "gcp/memorystore-valkey": [
+    {
+      "key": "metric:Memory Utilization (busiest node)",
+      "source": "metric",
+      "valueKey": "Memory Utilization (busiest node)",
+      "label": "Memory",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "gcp/alloydb-instance": [
+    {
+      "key": "metric:Connections Used (per node)",
+      "source": "metric",
+      "valueKey": "Connections Used (per node)",
+      "label": "Connections",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "gcp/filestore-instance": [
+    {
+      "key": "metric:Used Space",
+      "source": "metric",
+      "valueKey": "Used Space",
+      "label": "Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "gcp/pubsub-subscription": [
+    {
+      "key": "metric:Oldest Unacked Age",
+      "source": "metric",
+      "valueKey": "Oldest Unacked Age",
+      "label": "Backlog Age",
+      "limit": { "field": "messageRetentionSeconds" },
+      "unit": "s"
+    }
+  ],
+  "gcp/cloud-run-service": [
+    {
+      "key": "metric:Container Instances",
+      "source": "metric",
+      "valueKey": "Container Instances",
+      "label": "Instances",
+      "limit": { "field": "maxInstances" },
+      "unit": "instances"
+    },
+    {
+      "key": "metric:Memory Utilization (p95)",
+      "source": "metric",
+      "valueKey": "Memory Utilization (p95)",
+      "label": "Memory",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "gcp/cloud-function": [
+    {
+      "key": "metric:Container Instances",
+      "source": "metric",
+      "valueKey": "Container Instances",
+      "label": "Instances",
+      "limit": { "field": "maxInstances" },
+      "unit": "instances"
+    },
+    {
+      "key": "metric:Memory Utilization (p95)",
+      "source": "metric",
+      "valueKey": "Memory Utilization (p95)",
+      "label": "Memory",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "gcp/cloud-nat": [
+    {
+      "key": "metric:Port usage (max per VM)",
+      "source": "metric",
+      "valueKey": "Port usage (max per VM)",
+      "label": "NAT Ports per VM",
+      "limit": { "field": "portsPerVm" },
+      "unit": "ports"
+    }
+  ],
+  "gcp/composer-environment": [
+    {
+      "key": "metric:Database Disk Utilization",
+      "source": "metric",
+      "valueKey": "Database Disk Utilization",
+      "label": "Airflow Database Disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Database Connections Used",
+      "source": "metric",
+      "valueKey": "Database Connections Used",
+      "label": "Airflow Database Connections",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "hetzner/server": [
+    {
+      "key": "outgoingTrafficBytes",
+      "source": "field",
+      "valueKey": "outgoingTrafficBytes",
+      "label": "Traffic",
+      "limit": { "field": "includedTrafficBytes" },
+      "unit": "bytes",
+      "cycle": { "period": "monthly", "anchorDay": 1 }
+    }
+  ],
+  "hetzner/load-balancer": [
+    {
+      "key": "serviceCount",
+      "source": "field",
+      "valueKey": "serviceCount",
+      "label": "Services",
+      "limit": { "field": "maxServices" },
+      "unit": "services"
+    },
+    {
+      "key": "outgoingTrafficBytes",
+      "source": "field",
+      "valueKey": "outgoingTrafficBytes",
+      "label": "Traffic",
+      "limit": { "field": "includedTrafficBytes" },
+      "unit": "bytes",
+      "cycle": { "period": "monthly", "anchorDay": 1 }
+    }
+  ],
+  "hetzner/storage-box": [
+    {
+      "key": "usedGb",
+      "source": "field",
+      "valueKey": "usedGb",
+      "label": "Storage",
+      "limit": { "field": "sizeGb" },
+      "unit": "GB"
+    }
+  ],
+  "linode/database": [
+    {
+      "key": "diskUsedGb",
+      "source": "field",
+      "valueKey": "diskUsedGb",
+      "label": "Storage",
+      "limit": { "field": "diskTotalGb" },
+      "unit": "GB"
+    }
+  ],
+  "linode/account": [
+    {
+      "key": "transferUsedGb",
+      "source": "field",
+      "valueKey": "transferUsedGb",
+      "label": "Network transfer",
+      "limit": { "field": "transferQuotaGb" },
+      "unit": "GB",
+      "cycle": { "period": "monthly", "anchorDay": 1 }
+    }
+  ],
+  "mongodb-atlas/organization": [
+    {
+      "key": "projectCount",
+      "source": "field",
+      "valueKey": "projectCount",
+      "label": "Projects",
+      "limit": { "constant": 250 },
+      "unit": "projects"
+    }
+  ],
+  "mongodb-atlas/project": [
+    {
+      "key": "clusterCount",
+      "source": "field",
+      "valueKey": "clusterCount",
+      "label": "Clusters",
+      "limit": { "constant": 25 },
+      "unit": "clusters"
+    }
+  ],
+  "mongodb-atlas/cluster": [
+    {
+      "key": "metric:Disk used (max node)",
+      "source": "metric",
+      "valueKey": "Disk used (max node)",
+      "label": "Disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Connections (max node)",
+      "source": "metric",
+      "valueKey": "Connections (max node)",
+      "label": "Connections",
+      "limit": {
+        "plan": {
+          "field": "instanceSize",
+          "allowances": {
+            "M10": 1500,
+            "M20": 3000,
+            "M30": 3000,
+            "M40": 6000,
+            "M50": 16000,
+            "M60": 32000,
+            "M140": 96000,
+            "M200": 128000,
+            "M300": 128000,
+            "M400": 128000,
+            "M600": 128000
+          }
+        }
+      },
+      "unit": "connections"
+    }
+  ],
+  "neon/neon-project": [
+    {
+      "key": "computeCuHours",
+      "source": "field",
+      "valueKey": "computeCuHours",
+      "label": "Compute",
+      "limit": { "plan": { "field": "plan", "allowances": { "free_v3": 100 } } },
+      "unit": "CU-hours",
+      "cycle": {
+        "period": "monthly",
+        "startField": "consumptionPeriodStart",
+        "endField": "consumptionPeriodEnd"
+      }
+    },
+    {
+      "key": "dataTransferBytes",
+      "source": "field",
+      "valueKey": "dataTransferBytes",
+      "label": "Network transfer",
+      "limit": { "plan": { "field": "plan", "allowances": { "free_v3": 5000000000 } } },
+      "unit": "bytes",
+      "cycle": {
+        "period": "monthly",
+        "startField": "consumptionPeriodStart",
+        "endField": "consumptionPeriodEnd"
+      }
+    },
+    {
+      "key": "activeTimeSeconds",
+      "source": "field",
+      "valueKey": "activeTimeSeconds",
+      "label": "Active time quota",
+      "limit": { "field": "activeTimeQuotaSeconds" },
+      "unit": "seconds",
+      "cycle": {
+        "period": "monthly",
+        "startField": "consumptionPeriodStart",
+        "endField": "consumptionPeriodEnd"
+      }
+    },
+    {
+      "key": "writtenDataBytes",
+      "source": "field",
+      "valueKey": "writtenDataBytes",
+      "label": "Written data quota",
+      "limit": { "field": "writtenDataQuotaBytes" },
+      "unit": "bytes",
+      "cycle": {
+        "period": "monthly",
+        "startField": "consumptionPeriodStart",
+        "endField": "consumptionPeriodEnd"
+      }
+    }
+  ],
+  "neon/neon-branch": [
+    {
+      "key": "logicalSize",
+      "source": "field",
+      "valueKey": "logicalSize",
+      "label": "Logical size",
+      "limit": { "field": "logicalSizeLimit" },
+      "unit": "bytes"
+    }
+  ],
+  "oracle-cloud/autonomous-database": [
+    {
+      "key": "storageUsedGb",
+      "source": "field",
+      "valueKey": "storageUsedGb",
+      "label": "Storage",
+      "limit": { "field": "storageLimitGb" },
+      "unit": "GB"
+    }
+  ],
+  "ovh/managed-kube": [
+    {
+      "key": "etcdUsedBytes",
+      "source": "field",
+      "valueKey": "etcdUsedBytes",
+      "label": "etcd",
+      "limit": { "field": "etcdQuotaBytes" },
+      "unit": "bytes"
+    }
+  ],
+  "ovh/container-registry": [
+    {
+      "key": "usedBytes",
+      "source": "field",
+      "valueKey": "usedBytes",
+      "label": "Image Storage",
+      "limit": { "field": "storageLimitBytes" },
+      "unit": "bytes"
+    }
+  ],
+  "scaleway/rdb-instance": [
+    {
+      "key": "metric:Disk Usage",
+      "source": "metric",
+      "valueKey": "Disk Usage",
+      "label": "Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Connection Usage",
+      "source": "metric",
+      "valueKey": "Connection Usage",
+      "label": "Connections",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "planetscale/ps-branch": [
+    {
+      "key": "metric:Volume Used (highest)",
+      "source": "metric",
+      "valueKey": "Volume Used (highest)",
+      "label": "Disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:PgBouncer Client Connections Used",
+      "source": "metric",
+      "valueKey": "PgBouncer Client Connections Used",
+      "label": "PgBouncer client connections",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Replication Slot WAL Used",
+      "source": "metric",
+      "valueKey": "Replication Slot WAL Used",
+      "label": "Replication slot WAL",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "redis-cloud/rc-database": [
+    {
+      "key": "memoryUsedMb",
+      "source": "field",
+      "valueKey": "memoryUsedMb",
+      "label": "Memory",
+      "limit": { "field": "memoryLimitGb", "scale": 1024 },
+      "unit": "MB"
+    }
+  ],
+  "azure/azure-vnet": [
+    {
+      "key": "subnetCount",
+      "source": "field",
+      "valueKey": "subnetCount",
+      "label": "Subnets",
+      "limit": { "constant": 3000 },
+      "unit": "subnets"
+    }
+  ],
+  "azure/azure-subnet": [
+    {
+      "key": "ipAddressesUsed",
+      "source": "field",
+      "valueKey": "ipAddressesUsed",
+      "label": "IP Addresses Used",
+      "limit": { "field": "ipAddressCapacity" },
+      "unit": "IP addresses"
+    }
+  ],
+  "azure/azure-route-table": [
+    {
+      "key": "routeCount",
+      "source": "field",
+      "valueKey": "routeCount",
+      "label": "Routes",
+      "limit": { "constant": 1000 },
+      "unit": "routes"
+    }
+  ],
+  "azure/azure-aks-cluster": [
+    {
+      "key": "autoscaleNodeCount",
+      "source": "field",
+      "valueKey": "autoscaleNodeCount",
+      "label": "Autoscaled Nodes",
+      "limit": { "field": "autoscaleMaxNodes" },
+      "unit": "nodes"
+    },
+    {
+      "key": "metric:ETCD Database Usage Percentage",
+      "source": "metric",
+      "valueKey": "ETCD Database Usage Percentage",
+      "label": "etcd database",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Disk Used Percentage",
+      "source": "metric",
+      "valueKey": "Disk Used Percentage",
+      "label": "Node disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "azure/azure-sql-database": [
+    {
+      "key": "metric:Data space used percent",
+      "source": "metric",
+      "valueKey": "Data space used percent",
+      "label": "Data space",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Sessions percentage",
+      "source": "metric",
+      "valueKey": "Sessions percentage",
+      "label": "Sessions",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Workers percentage",
+      "source": "metric",
+      "valueKey": "Workers percentage",
+      "label": "Workers",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "azure/azure-storage-account": [
+    {
+      "key": "metric:Used capacity",
+      "source": "metric",
+      "valueKey": "Used capacity",
+      "label": "Account capacity",
+      "limit": {
+        "plan": {
+          "field": "sku",
+          "allowances": {
+            "Standard_LRS": 5629499534213120,
+            "Standard_GRS": 5629499534213120,
+            "Standard_RAGRS": 5629499534213120,
+            "Standard_ZRS": 5629499534213120,
+            "Standard_GZRS": 5629499534213120,
+            "Standard_RAGZRS": 5629499534213120
+          }
+        }
+      },
+      "unit": "bytes"
+    }
+  ],
+  "azure/azure-app-service-plan": [
+    {
+      "key": "workerCount",
+      "source": "field",
+      "valueKey": "workerCount",
+      "label": "Instances",
+      "limit": { "field": "maximumWorkers" },
+      "unit": "instances"
+    },
+    {
+      "key": "siteCount",
+      "source": "field",
+      "valueKey": "siteCount",
+      "label": "Apps",
+      "limit": { "plan": { "field": "tier", "allowances": { "Free": 10, "Shared": 100 } } },
+      "unit": "apps"
+    },
+    {
+      "key": "fileSystemUsedBytes",
+      "source": "field",
+      "valueKey": "fileSystemUsedBytes",
+      "label": "File system storage",
+      "limit": { "field": "fileSystemLimitBytes" },
+      "unit": "bytes"
+    }
+  ],
+  "azure/azure-redis-cache": [
+    {
+      "key": "metric:Used Memory Percentage",
+      "source": "metric",
+      "valueKey": "Used Memory Percentage",
+      "label": "Memory",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "azure/azure-service-bus": [
+    {
+      "key": "fullestEntityPercent",
+      "source": "field",
+      "valueKey": "fullestEntityPercent",
+      "label": "Fullest queue or topic",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "azure/azure-container-registry": [
+    {
+      "key": "storageUsedBytes",
+      "source": "field",
+      "valueKey": "storageUsedBytes",
+      "label": "Storage",
+      "limit": { "field": "storageQuotaBytes" },
+      "unit": "bytes"
+    },
+    {
+      "key": "webhookCount",
+      "source": "field",
+      "valueKey": "webhookCount",
+      "label": "Webhooks",
+      "limit": { "field": "webhookLimit" },
+      "unit": "webhooks"
+    }
+  ],
+  "azure/azure-load-balancer": [
+    {
+      "key": "frontendIpCount",
+      "source": "field",
+      "valueKey": "frontendIpCount",
+      "label": "Frontend IPs",
+      "limit": { "plan": { "field": "sku", "allowances": { "Standard": 600, "Basic": 200 } } },
+      "unit": "frontend IPs"
+    },
+    {
+      "key": "totalRuleCount",
+      "source": "field",
+      "valueKey": "totalRuleCount",
+      "label": "Rules",
+      "limit": { "plan": { "field": "sku", "allowances": { "Standard": 1500, "Basic": 250 } } },
+      "unit": "rules"
+    }
+  ],
+  "azure/azure-dns-zone": [
+    {
+      "key": "numberOfRecordSets",
+      "source": "field",
+      "valueKey": "numberOfRecordSets",
+      "label": "Record Sets",
+      "limit": { "field": "maxNumberOfRecordSets" },
+      "unit": "record sets"
+    }
+  ],
+  "azure/azure-private-dns-zone": [
+    {
+      "key": "numberOfRecordSets",
+      "source": "field",
+      "valueKey": "numberOfRecordSets",
+      "label": "Record Sets",
+      "limit": { "field": "maxNumberOfRecordSets" },
+      "unit": "record sets"
+    },
+    {
+      "key": "virtualNetworkLinkCount",
+      "source": "field",
+      "valueKey": "virtualNetworkLinkCount",
+      "label": "Virtual Network Links",
+      "limit": { "field": "maxVirtualNetworkLinks" },
+      "unit": "links"
+    }
+  ],
+  "azure/azure-nsg": [
+    {
+      "key": "securityRuleCount",
+      "source": "field",
+      "valueKey": "securityRuleCount",
+      "label": "Security Rules",
+      "limit": { "constant": 2000 },
+      "unit": "rules"
+    }
+  ],
+  "azure/azure-postgres-flexible": [
+    {
+      "key": "metric:Storage percent",
+      "source": "metric",
+      "valueKey": "Storage percent",
+      "label": "Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Maximum Used Transaction IDs",
+      "source": "metric",
+      "valueKey": "Maximum Used Transaction IDs",
+      "label": "Transaction ID wraparound",
+      "limit": { "constant": 2144483648 },
+      "unit": "transaction IDs"
+    }
+  ],
+  "azure/azure-mysql-flexible": [
+    {
+      "key": "metric:Storage Percent",
+      "source": "metric",
+      "valueKey": "Storage Percent",
+      "label": "Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "azure/azure-event-hub": [
+    {
+      "key": "throughputUnits",
+      "source": "field",
+      "valueKey": "throughputUnits",
+      "label": "Throughput Units",
+      "limit": { "field": "maximumThroughputUnits" },
+      "unit": "throughput units"
+    }
+  ],
+  "azure/azure-app-gateway": [
+    {
+      "key": "backendPoolCount",
+      "source": "field",
+      "valueKey": "backendPoolCount",
+      "label": "Backend Pools",
+      "limit": { "constant": 100 },
+      "unit": "pools"
+    },
+    {
+      "key": "httpListenerCount",
+      "source": "field",
+      "valueKey": "httpListenerCount",
+      "label": "HTTP Listeners",
+      "limit": { "constant": 200 },
+      "unit": "listeners"
+    }
+  ],
+  "azure/azure-firewall": [
+    {
+      "key": "metric:SNAT port utilization",
+      "source": "metric",
+      "valueKey": "SNAT port utilization",
+      "label": "SNAT ports",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "azure/azure-container-app": [
+    {
+      "key": "metric:Replica Count",
+      "source": "metric",
+      "valueKey": "Replica Count",
+      "label": "Replica Count",
+      "limit": { "field": "maxReplicas" },
+      "unit": "replicas"
+    }
+  ],
+  "azure/azure-managed-redis": [
+    {
+      "key": "metric:Used Memory Percentage",
+      "source": "metric",
+      "valueKey": "Used Memory Percentage",
+      "label": "Memory",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "fly/volume": [
+    {
+      "key": "fsUsedBytes",
+      "source": "field",
+      "valueKey": "fsUsedBytes",
+      "label": "Storage",
+      "limit": { "field": "fsSizeBytes" },
+      "unit": "bytes"
+    }
+  ],
+  "github/budget": [
+    {
+      "key": "spentThisMonth",
+      "source": "field",
+      "valueKey": "spentThisMonth",
+      "label": "Budget",
+      "limit": { "field": "stopsAt" },
+      "unit": "USD",
+      "cycle": { "period": "monthly", "anchorDay": 1 }
+    }
+  ],
+  "elastic-cloud/deployment": [
+    {
+      "key": "diskUsedPercent",
+      "source": "field",
+      "valueKey": "diskUsedPercent",
+      "label": "Disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "datadog/host": [
+    {
+      "key": "metric:Disk in use (fullest)",
+      "source": "metric",
+      "valueKey": "Disk in use (fullest)",
+      "label": "Disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "confluent-cloud/kafka-cluster": [
+    {
+      "key": "partitions",
+      "source": "field",
+      "valueKey": "partitions",
+      "label": "Partitions",
+      "limit": { "field": "partitionLimit" },
+      "unit": "partitions"
+    },
+    {
+      "key": "metric:eCKUs",
+      "source": "metric",
+      "valueKey": "eCKUs",
+      "label": "eCKUs",
+      "limit": { "field": "maxEcku" },
+      "unit": "eCKUs"
+    },
+    {
+      "key": "metric:CKU utilization",
+      "source": "metric",
+      "valueKey": "CKU utilization",
+      "label": "Cluster load",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "confluent-cloud/flink-compute-pool": [
+    {
+      "key": "currentCfu",
+      "source": "field",
+      "valueKey": "currentCfu",
+      "label": "Compute",
+      "limit": { "field": "maxCfu" },
+      "unit": "CFUs"
+    }
+  ],
+  "confluent-cloud/ksqldb-cluster": [
+    {
+      "key": "metric:Storage utilization",
+      "source": "metric",
+      "valueKey": "Storage utilization",
+      "label": "Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "confluent-cloud/schema-registry": [
+    {
+      "key": "metric:Schemas",
+      "source": "metric",
+      "valueKey": "Schemas",
+      "label": "Schemas",
+      "limit": { "plan": { "field": "package", "allowances": { "ADVANCED": 20000 } } },
+      "unit": "schemas"
+    }
+  ],
+  "grafana-cloud/organization": [
+    {
+      "key": "metricsSeries",
+      "source": "field",
+      "valueKey": "metricsSeries",
+      "label": "Included metrics series",
+      "limit": { "field": "metricsSeriesIncluded" },
+      "unit": "series",
+      "cycle": {
+        "period": "monthly",
+        "startField": "billingPeriodStart",
+        "endField": "billingPeriodEnd"
+      }
+    },
+    {
+      "key": "logsIngestedGb",
+      "source": "field",
+      "valueKey": "logsIngestedGb",
+      "label": "Included logs",
+      "limit": { "field": "logsIncludedGb" },
+      "unit": "GB",
+      "cycle": {
+        "period": "monthly",
+        "startField": "billingPeriodStart",
+        "endField": "billingPeriodEnd"
+      }
+    },
+    {
+      "key": "grafanaUsers",
+      "source": "field",
+      "valueKey": "grafanaUsers",
+      "label": "Included Grafana users",
+      "limit": { "field": "grafanaUsersIncluded" },
+      "unit": "users",
+      "cycle": {
+        "period": "monthly",
+        "startField": "billingPeriodStart",
+        "endField": "billingPeriodEnd"
+      }
+    }
+  ],
+  "render/disk": [
+    {
+      "key": "metric:Disk Used %",
+      "source": "metric",
+      "valueKey": "Disk Used %",
+      "label": "Disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "render/postgres": [
+    {
+      "key": "metric:Disk Used %",
+      "source": "metric",
+      "valueKey": "Disk Used %",
+      "label": "Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "supabase/supabase-project": [
+    {
+      "key": "functionCount",
+      "source": "field",
+      "valueKey": "functionCount",
+      "label": "Edge Functions",
+      "limit": {
+        "plan": {
+          "field": "organizationPlan",
+          "allowances": { "free": 100, "pro": 1000, "team": 2000 }
+        }
+      },
+      "unit": "functions"
+    }
+  ],
+  "vultr/database": [
+    {
+      "key": "metric:Disk Used",
+      "source": "metric",
+      "valueKey": "Disk Used",
+      "label": "Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "vultr/account": [
+    {
+      "key": "bandwidthGbOut",
+      "source": "field",
+      "valueKey": "bandwidthGbOut",
+      "label": "Bandwidth",
+      "limit": { "field": "bandwidthCreditsGb" },
+      "unit": "GB",
+      "cycle": { "period": "monthly", "anchorDay": 1 }
+    }
+  ],
+  "resend/resend-account": [
+    {
+      "key": "emailsThisPeriod",
+      "source": "field",
+      "valueKey": "emailsThisPeriod",
+      "label": "Monthly emails",
+      "limit": { "field": "monthlyLimit" },
+      "unit": "emails",
+      "cycle": { "period": "monthly", "endField": "periodResetsAt", "anchorDay": 1 }
+    },
+    {
+      "key": "contacts",
+      "source": "field",
+      "valueKey": "contacts",
+      "label": "Contacts",
+      "limit": { "field": "contactsLimit" },
+      "unit": "contacts"
+    },
+    {
+      "key": "domains",
+      "source": "field",
+      "valueKey": "domains",
+      "label": "Domains",
+      "limit": { "field": "domainsLimit" },
+      "unit": "domains"
+    },
+    {
+      "key": "segments",
+      "source": "field",
+      "valueKey": "segments",
+      "label": "Segments",
+      "limit": { "field": "segmentsLimit" },
+      "unit": "segments"
+    },
+    {
+      "key": "automationRuns",
+      "source": "field",
+      "valueKey": "automationRuns",
+      "label": "Monthly automation runs",
+      "limit": { "field": "automationRunsLimit" },
+      "unit": "runs",
+      "cycle": { "period": "monthly", "endField": "automationRunsResetAt", "anchorDay": 1 }
+    }
+  ],
+  "railway/workspace": [
+    {
+      "key": "currentUsage",
+      "source": "field",
+      "valueKey": "currentUsage",
+      "label": "Usage Hard Limit",
+      "limit": { "field": "hardLimit" },
+      "unit": "USD",
+      "cycle": {
+        "period": "monthly",
+        "startField": "billingPeriodStart",
+        "endField": "billingPeriodEnd"
+      }
+    }
+  ],
+  "railway/volume": [
+    {
+      "key": "usedGb",
+      "source": "field",
+      "valueKey": "usedGb",
+      "label": "Storage",
+      "limit": { "field": "sizeGb" },
+      "unit": "GB"
+    }
+  ],
+  "xata/xata-organization": [
+    {
+      "key": "creditsUsed",
+      "source": "field",
+      "valueKey": "creditsUsed",
+      "label": "Credits",
+      "limit": { "field": "creditsGranted" },
+      "unit": "USD"
+    }
+  ],
+  "xata/xata-branch": [
+    {
+      "key": "metric:Disk Used (highest)",
+      "source": "metric",
+      "valueKey": "Disk Used (highest)",
+      "label": "Disk",
+      "limit": { "field": "storageGb", "scale": 1073741824 },
+      "unit": "bytes"
+    }
+  ],
+  "heroku/app": [
+    {
+      "key": "slugSizeMb",
+      "source": "field",
+      "valueKey": "slugSizeMb",
+      "label": "Slug Size",
+      "limit": { "constant": 1000 },
+      "unit": "MB"
+    }
+  ],
+  "upcloud/database": [
+    {
+      "key": "metric:Disk Used",
+      "source": "metric",
+      "valueKey": "Disk Used",
+      "label": "Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "koyeb/service": [
+    {
+      "key": "dbSizeMb",
+      "source": "field",
+      "valueKey": "dbSizeMb",
+      "label": "Database Storage",
+      "limit": { "plan": { "field": "instanceType", "allowances": { "free": 1000 } } },
+      "unit": "MB"
+    }
+  ],
+  "koyeb/volume": [
+    {
+      "key": "usedGb",
+      "source": "field",
+      "valueKey": "usedGb",
+      "label": "Storage",
+      "limit": { "field": "sizeGb" },
+      "unit": "GB"
+    }
+  ],
+  "sendgrid/sendgrid-account": [
+    {
+      "key": "creditsUsed",
+      "source": "field",
+      "valueKey": "creditsUsed",
+      "label": "Email credits",
+      "limit": { "field": "creditsTotal" },
+      "unit": "emails",
+      "cycle": {
+        "period": "monthly",
+        "startField": "creditsLastReset",
+        "endField": "creditsNextReset"
+      }
+    }
+  ],
+  "upstash/upstash-redis": [
+    {
+      "key": "metric:Connections",
+      "source": "metric",
+      "valueKey": "Connections",
+      "label": "Connections",
+      "limit": { "field": "maxClients" },
+      "unit": "connections"
+    }
+  ],
+  "upstash/upstash-vector": [
+    {
+      "key": "metric:Vectors",
+      "source": "metric",
+      "valueKey": "Vectors",
+      "label": "Vectors",
+      "limit": { "field": "maxVectors" },
+      "unit": "vectors"
+    }
+  ],
+  "upstash/upstash-search": [
+    {
+      "key": "metric:Documents",
+      "source": "metric",
+      "valueKey": "Documents",
+      "label": "Documents",
+      "limit": { "field": "maxDocuments" },
+      "unit": "documents"
+    }
+  ],
+  "mailgun/mailgun-account": [
+    {
+      "key": "monthlySent",
+      "source": "field",
+      "valueKey": "monthlySent",
+      "label": "Custom monthly limit",
+      "limit": { "field": "monthlyLimit" },
+      "unit": "emails",
+      "cycle": { "period": "monthly", "anchorDay": 1 }
+    }
+  ],
+  "exoscale/dbaas": [
+    {
+      "key": "metric:Disk Used",
+      "source": "metric",
+      "valueKey": "Disk Used",
+      "label": "Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "alibaba-cloud/rds-instance": [
+    {
+      "key": "metric:Disk Utilization",
+      "source": "metric",
+      "valueKey": "Disk Utilization",
+      "label": "Storage",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Connection Utilization",
+      "source": "metric",
+      "valueKey": "Connection Utilization",
+      "label": "Connections",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "pinecone/index": [
+    {
+      "key": "metric:Fullness",
+      "source": "metric",
+      "valueKey": "Fullness",
+      "label": "Index fullness",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Storage Fullness (stats)",
+      "source": "metric",
+      "valueKey": "Storage Fullness (stats)",
+      "label": "Storage fullness",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    },
+    {
+      "key": "metric:Memory Fullness (stats)",
+      "source": "metric",
+      "valueKey": "Memory Fullness (stats)",
+      "label": "Memory fullness",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "aiven/aiven-service": [
+    {
+      "key": "metric:Disk used (max node)",
+      "source": "metric",
+      "valueKey": "Disk used (max node)",
+      "label": "Disk",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "datastax-astra/astra-database": [
+    {
+      "key": "usedStorageGb",
+      "source": "field",
+      "valueKey": "usedStorageGb",
+      "label": "Storage",
+      "limit": { "field": "totalStorageGb" },
+      "unit": "GB"
+    }
+  ],
+  "qdrant-cloud/cluster": [
+    {
+      "key": "metric:Disk used (max node)",
+      "source": "metric",
+      "valueKey": "Disk used (max node)",
+      "label": "Disk",
+      "limit": { "field": "diskGibPerNode", "scale": 1073741824 },
+      "unit": "bytes"
+    },
+    {
+      "key": "metric:RAM RSS (max node)",
+      "source": "metric",
+      "valueKey": "RAM RSS (max node)",
+      "label": "Memory",
+      "limit": { "field": "ramGibPerNode", "scale": 1073741824 },
+      "unit": "bytes"
+    }
+  ],
+  "couchbase-capella/capella-bucket": [
+    {
+      "key": "memoryUsedMib",
+      "source": "field",
+      "valueKey": "memoryUsedMib",
+      "label": "Memory quota",
+      "limit": { "field": "memoryAllocationInMb" },
+      "unit": "MiB"
+    }
+  ],
+  "algolia/application": [
+    {
+      "key": "metric:Search Capacity Used",
+      "source": "metric",
+      "valueKey": "Search Capacity Used",
+      "label": "Search capacity",
+      "limit": { "constant": 100 },
+      "unit": "%"
+    }
+  ],
+  "bunny/pull-zone": [
+    {
+      "key": "monthlyBandwidthUsed",
+      "source": "field",
+      "valueKey": "monthlyBandwidthUsed",
+      "label": "Monthly bandwidth limit",
+      "limit": { "field": "monthlyBandwidthLimit" },
+      "unit": "bytes",
+      "cycle": { "period": "monthly", "anchorDay": 1 }
+    }
+  ],
+  "jfrog/jfrog-platform": [
+    {
+      "key": "fileStoreUsedBytes",
+      "source": "field",
+      "valueKey": "fileStoreUsedBytes",
+      "label": "File store",
+      "limit": { "field": "fileStoreTotalBytes" },
+      "unit": "bytes"
+    }
+  ],
+  "posthog/organization": [
+    {
+      "key": "eventsUsed",
+      "source": "field",
+      "valueKey": "eventsUsed",
+      "label": "Events",
+      "limit": { "field": "eventsLimit" },
+      "unit": "events",
+      "cycle": { "period": "monthly", "startField": "periodStart", "endField": "periodEnd" }
+    },
+    {
+      "key": "recordingsUsed",
+      "source": "field",
+      "valueKey": "recordingsUsed",
+      "label": "Session recordings",
+      "limit": { "field": "recordingsLimit" },
+      "unit": "recordings",
+      "cycle": { "period": "monthly", "startField": "periodStart", "endField": "periodEnd" }
+    },
+    {
+      "key": "flagRequestsUsed",
+      "source": "field",
+      "valueKey": "flagRequestsUsed",
+      "label": "Feature flag requests",
+      "limit": { "field": "flagRequestsLimit" },
+      "unit": "requests",
+      "cycle": { "period": "monthly", "startField": "periodStart", "endField": "periodEnd" }
+    },
+    {
+      "key": "exceptionsUsed",
+      "source": "field",
+      "valueKey": "exceptionsUsed",
+      "label": "Exceptions",
+      "limit": { "field": "exceptionsLimit" },
+      "unit": "exceptions",
+      "cycle": { "period": "monthly", "startField": "periodStart", "endField": "periodEnd" }
+    },
+    {
+      "key": "surveyResponsesUsed",
+      "source": "field",
+      "valueKey": "surveyResponsesUsed",
+      "label": "Survey responses",
+      "limit": { "field": "surveyResponsesLimit" },
+      "unit": "responses",
+      "cycle": { "period": "monthly", "startField": "periodStart", "endField": "periodEnd" }
+    }
+  ],
+  "clerk/organization": [
+    {
+      "key": "membersCount",
+      "source": "field",
+      "valueKey": "membersCount",
+      "label": "Member limit",
+      "limit": { "field": "maxAllowedMemberships" },
+      "unit": "members"
+    }
+  ]
+}

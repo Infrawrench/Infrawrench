@@ -1,0 +1,93 @@
+import { virtualTags } from "./memberChanges"
+import { orgRequest } from "../organization"
+import { jsonSubArray } from "std/json"
+import { Rules } from "./Rules"
+import { ResourcePicker } from "./Picker"
+import { membershipCounts } from "./membership"
+
+func ResourceTab(id: string, label: string, active: bool, count: number, choose: () => void) {
+    return (
+        <button role="tab" id={id} ariaControls={id + "-panel"} ariaLabel={count >= 0 ? label + " " + count : label} ariaSelected={active} onClick={choose}
+            class={active ? "-mb-px flex items-center gap-1.5 border-b-2 border-accent px-2.5 pb-2 pt-1 text-sm font-medium text-on-surface" : "-mb-px flex items-center gap-1.5 border-b-2 border-transparent px-2.5 pb-2 pt-1 text-sm text-on-surface-secondary hover:text-on-surface"}>
+            <span>{label}</span>
+            {count >= 0 ? (<span class={"rounded-full px-1.5 text-[11px] tabular-nums " + (active ? "bg-accent/15 text-accent" : "bg-surface-sunken text-on-surface-faint")}>{count}</span>) : null}
+        </button>
+    )
+}
+
+export func ServiceResources(org: string, token: string, instance: string, detail: string, draft: string, pending: string,
+    busy: bool, change: (next: string) => void, setPending: (next: string) => void) {
+    var loaded = ""
+    var tab = "add"
+    var accounts = ""
+    var tags = ""
+    var virtuals = ""
+    if loaded != instance {
+        loaded = instance
+        tab = "add"
+        accounts = ""
+        tags = ""
+        virtuals = ""
+        oid := org
+        tok := token
+        current := instance
+        spawn (() => {
+            rows := orgRequest(oid,tok,"GET","/accounts","")
+            if loaded == current { accounts = rows }
+        })()
+        spawn (() => {
+            data := orgRequest(oid,tok,"GET","/tag-keys","")
+            if loaded == current { tags = data }
+        })()
+        spawn (() => {
+            data := orgRequest(oid,tok,"GET","/virtual-tags","")
+            rows := virtualTags(data)
+            if loaded == current { virtuals = rows }
+        })()
+    }
+    counts := membershipCounts(detail,pending)
+    ruleCount := jsonSubArray(draft,"rules").length
+    prefix := "service-resources-" + instance + "-"
+    return (
+        <div class="flex flex-col min-w-0 flex-1 min-h-0 px-4 py-5">
+            <div role="tablist" ariaLabel="Resources" class="flex gap-1 border-b border-border mb-3 shrink-0">
+                <ResourceTab id={prefix + "add"} label="Add resources" active={tab == "add"} count={-1} choose={() => { tab = "add" }} />
+                <ResourceTab id={prefix + "members"} label="In this service" active={tab == "members"} count={counts.count} choose={() => { tab = "members" }} />
+                <ResourceTab id={prefix + "rules"} label="Membership rules" active={tab == "rules"} count={ruleCount == 0 ? -1 : ruleCount} choose={() => { tab = "rules" }} />
+            </div>
+            <div role="tabpanel" id={prefix + tab + "-panel"} ariaLabelledBy={prefix + tab} class="mx-1 flex flex-col flex-1 min-h-0">
+                {tab == "rules" ? (
+                    <Rules draft={draft} detail={detail} tags={tags} virtuals={virtuals} accounts={accounts} busy={busy} change={change} />
+                ) : (
+                    <ResourcePicker org={org} token={token} instance={instance} detail={detail} pending={pending} busy={busy} members={tab == "members"} addOnly={false}
+                        change={setPending} add={() => { tab = "add" }} />
+                )}
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertContains, fail, controlHtml, controlClick } from "std/testing"
+
+    [test]
+    func resource_tabs_announce_counts_and_retain_single_active_selection() {
+        unexpected := (next: string) => {
+            fail("Changing tabs should leave the service draft intact")
+        }
+        draft := Json { rules: [Json { kind: "name" }] }.encode()
+        detail := Json { members: [Json { id: "member" }] }.encode()
+        pending := Json { rows: [Json { action: "add", id: "second" }] }.get("rows").encode()
+        root := ServiceResources("", "", "", detail, draft, pending, false, unexpected, unexpected)
+
+        tabs := ["Add resources", "In this service 2", "Membership rules 1"]
+        for activeTab in tabs {
+            controlClick(root, activeTab)
+            for tabLabel in tabs {
+                expectedAttr := tabLabel == activeTab ? "aria-selected=\"true\"" : "aria-selected=\"false\""
+                assertContains(controlHtml(root, tabLabel), expectedAttr)
+            }
+        }
+    }
+}

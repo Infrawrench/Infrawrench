@@ -1,0 +1,174 @@
+import { includes, filter } from "std/collections"
+import { len, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { formatNumericDateTime } from "std/time"
+import { strings, textOr } from "../../records"
+
+export func allowedDurations(catalog: Json) number[] {
+    minimum := catalog.get("minGrantMinutes").present() ? catalog.num("minGrantMinutes") : 5
+    maximum := catalog.get("maxGrantMinutes").present() ? catalog.num("maxGrantMinutes") : 480
+    return filter([15,30,60,120,240,480],(minutes: number) => minutes >= minimum && minutes <= maximum)
+}
+
+export func requestBody(catalog: Json, selected: string[], reason: string, duration: number) string {
+    if len(trim(reason)) < 10 || selected.length == 0 || !includes(allowedDurations(catalog),duration) { return "" }
+    held := strings(catalog.rows("held"))
+    allowed := strings(catalog.rows("permissions"))
+    var permissions: string[] = []
+    for name in selected {
+        if !includes(allowed,name) || includes(held,name) || includes(permissions,name) { return "" }
+        permissions.push(name)
+    }
+    return Json { permissions, reason, durationMinutes: duration }.encode()
+}
+
+export func requestPath(row: Json, action: string, requestable: bool, approver: bool) string {
+    id := row.text("id")
+    if id == "" { return "" }
+    if action == "revoke" {
+        if !row.flag("active") { return "" }
+    } else {
+        if row.text("status") != "pending" { return "" }
+        if action == "withdraw" {
+            if !requestable { return "" }
+        } else if !approver || (action != "approve" && action != "deny") { return "" }
+    }
+    return "/access-requests/" + encodeUrlComponent(id) + "/" + action
+}
+
+export func requestGroups(rows: Json[]) Json {
+    var active: Json[] = []
+    var pending: Json[] = []
+    var history: Json[] = []
+    for row in rows {
+        if row.flag("active") { active.push(row) }
+        if row.text("status") == "pending" { pending.push(row) }
+        else if !row.flag("active") { history.push(row) }
+    }
+    return Json { active, pending, history }
+}
+
+export func outcome(row: Json) string {
+    who := row.text("decidedByName")
+    note := row.text("decisionNote")
+    by := who == "" ? "" : " by " + who
+    if row.text("revokedAt") != "" {
+        revokedBy := row.text("revokedByName")
+        return "Ended early" + (revokedBy == "" ? "" : " by " + revokedBy) + " on " + formatNumericDateTime(row.text("revokedAt"))
+    }
+    if row.text("status") == "approved" && row.text("grantExpiresAt") != "" {
+        return "Approved" + by + "; lapsed " + formatNumericDateTime(row.text("grantExpiresAt"))
+    }
+    if row.text("status") == "denied" { return "Denied" + by + (note == "" ? "" : ": " + note) }
+    return textOr(note,"Expired without a decision")
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson } from "std/json"
+    import { startsWith, endsWith } from "std/str"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func break_glass_requests_use_bounded_durations_and_reject_held_or_unlisted_grants() {
+        catalog := Json {
+            minGrantMinutes: 30,
+            maxGrantMinutes: 120,
+            permissions: ["logs:read", "resources:write", "accounts:write"],
+            held: ["logs:read"],
+        }
+        why := "Restore \"prod\"\nfrom backup"
+        perms := ["resources:write", "accounts:write"]
+        assertEq(allowedDurations(catalog), [30, 60, 120])
+
+        encoded := requestBody(catalog, perms, why, 120)
+        expected := Json { permissions: perms, reason: why, durationMinutes: 120 }
+        assert(readJson(encoded).equivalent(expected))
+
+        var emptyPerms: string[] = []
+        assertEq(requestBody(catalog, emptyPerms, why, 60), "")
+        assertEq(requestBody(catalog, ["logs:read"], why, 60), "")
+        assertEq(requestBody(catalog, ["*"], why, 60), "")
+        assertEq(requestBody(catalog, ["resources:write", "accounts:write", "resources:write"], why, 60), "")
+        assertEq(requestBody(catalog, perms, "  short  ", 60), "")
+        assertEq(requestBody(catalog, perms, why, 480), "")
+        assertEq(requestBody(catalog, perms, why, 42), "")
+    }
+
+    [test]
+    func access_decisions_use_request_id_status_and_caller_permissions() {
+        pending := Json { id: "req/a b", status: "pending" }
+        live := Json { id: "live", status: "approved", active: true }
+        past := Json { id: "past", status: "denied", decidedByName: "Jo", decisionNote: "Duplicate" }
+        expired := Json { id: "expired", status: "expired" }
+
+        groups := requestGroups([pending, live, past, expired])
+        expectedGroups := Json { pending: [pending], active: [live], history: [past, expired] }
+        assert(groups.equivalent(expectedGroups))
+
+        for action in ["approve", "deny"] {
+            assertEq(requestPath(pending, action, false, true), "/access-requests/req%2Fa%20b/" + action)
+            assertEq(requestPath(pending, action, true, false), "")
+            assertEq(requestPath(past, action, true, true), "")
+        }
+        assert(endsWith(requestPath(pending, "withdraw", true, false), "/withdraw"))
+        assertEq(requestPath(pending, "withdraw", false, true), "")
+        assertEq(requestPath(live, "revoke", false, false), "/access-requests/live/revoke")
+        assertEq(requestPath(past, "revoke", true, true), "")
+        assertEq(requestPath(pending, "../anything", true, true), "")
+
+        assertEq(outcome(past), "Denied by Jo: Duplicate")
+        assertEq(outcome(expired), "Expired without a decision")
+        revokedRow := live.merge(Json { revokedByName: "Jo", revokedAt: "2026-12-15T10:00:00Z" })
+        assert(startsWith(outcome(revokedRow), "Ended early by Jo on "))
+    }
+
+    [test]
+    func paired_settings_fixtures_match_access_request_contracts() {
+        ownRow := Json {
+            userName: "Ada Example",
+            durationMinutes: 120,
+            permissions: ["resources:write"],
+            reason: "Restore the staging database",
+            createdAt: "2026-12-15T09:00:00Z",
+            expiresAt: "2026-12-15T12:00:00Z",
+            active: false,
+            status: "pending",
+            id: "own",
+        }
+        assertEq(requestPath(ownRow, "withdraw", true, true), "/access-requests/own/withdraw")
+
+        stagingPending := Json {
+            userName: "Sam Example",
+            durationMinutes: 120,
+            permissions: ["resources:write"],
+            reason: "Inspect staging infrastructure",
+            createdAt: "2026-12-15T09:00:00Z",
+            expiresAt: "2026-12-15T12:00:00Z",
+            active: false,
+            status: "pending",
+            id: "staging",
+        }
+        assertEq(requestPath(stagingPending, "approve", true, true), "/access-requests/staging/approve")
+
+        stagingActive := stagingPending.merge(Json {
+            active: true,
+            status: "approved",
+            grantExpiresAt: "2026-12-15T12:00:00Z",
+        })
+        assertEq(requestPath(stagingActive, "revoke", true, true), "/access-requests/staging/revoke")
+
+        restorePending := Json {
+            userName: "Sam Example",
+            durationMinutes: 120,
+            permissions: ["resources:write"],
+            reason: "Review a restored snapshot",
+            createdAt: "2026-12-15T09:00:00Z",
+            expiresAt: "2026-12-15T12:00:00Z",
+            active: false,
+            status: "pending",
+            id: "restore",
+        }
+        assertEq(requestPath(restorePending, "deny", true, true), "/access-requests/restore/deny")
+    }
+}

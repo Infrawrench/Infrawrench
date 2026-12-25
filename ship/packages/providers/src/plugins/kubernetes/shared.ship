@@ -1,0 +1,290 @@
+import { jsonValue } from "std/json"
+import { writeYaml } from "std/yaml"
+import { fromBase64 } from "std/bytes"
+import { split, join, len, replace, toLower, contains, words } from "std/str"
+import { floor, finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { sorted } from "std/collections"
+import { HostServices, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func certManagerApi() string {
+    return "/apis/cert-manager.io/v1"
+}
+
+export func k8sApiForKind(kind: string) Json {
+    if kind == "Pod" { return Json { found: true, plural: "pods", namespaced: true } }
+    if kind == "Service" { return Json { found: true, plural: "services", namespaced: true } }
+    if kind == "Deployment" { return Json { found: true, plural: "deployments", namespaced: true } }
+    if kind == "StatefulSet" { return Json { found: true, plural: "statefulsets", namespaced: true } }
+    if kind == "DaemonSet" { return Json { found: true, plural: "daemonsets", namespaced: true } }
+    if kind == "ReplicaSet" { return Json { found: true, plural: "replicasets", namespaced: true } }
+    if kind == "Job" { return Json { found: true, plural: "jobs", namespaced: true } }
+    if kind == "CronJob" { return Json { found: true, plural: "cronjobs", namespaced: true } }
+    if kind == "Ingress" { return Json { found: true, plural: "ingresses", namespaced: true } }
+    if kind == "IngressClass" { return Json { found: true, plural: "ingressclasses", namespaced: false } }
+    if kind == "ConfigMap" { return Json { found: true, plural: "configmaps", namespaced: true } }
+    if kind == "Secret" { return Json { found: true, plural: "secrets", namespaced: true } }
+    if kind == "Namespace" { return Json { found: true, plural: "namespaces", namespaced: false } }
+    if kind == "ServiceAccount" { return Json { found: true, plural: "serviceaccounts", namespaced: true } }
+    if kind == "PersistentVolumeClaim" { return Json { found: true, plural: "persistentvolumeclaims", namespaced: true } }
+    if kind == "PersistentVolume" { return Json { found: true, plural: "persistentvolumes", namespaced: false } }
+    if kind == "StorageClass" { return Json { found: true, plural: "storageclasses", namespaced: false } }
+    if kind == "Role" { return Json { found: true, plural: "roles", namespaced: true } }
+    if kind == "RoleBinding" { return Json { found: true, plural: "rolebindings", namespaced: true } }
+    if kind == "ClusterRole" { return Json { found: true, plural: "clusterroles", namespaced: false } }
+    if kind == "ClusterRoleBinding" { return Json { found: true, plural: "clusterrolebindings", namespaced: false } }
+    if kind == "HorizontalPodAutoscaler" { return Json { found: true, plural: "horizontalpodautoscalers", namespaced: true } }
+    if kind == "NetworkPolicy" { return Json { found: true, plural: "networkpolicies", namespaced: true } }
+    if kind == "PodDisruptionBudget" { return Json { found: true, plural: "poddisruptionbudgets", namespaced: true } }
+    if kind == "Endpoints" { return Json { found: true, plural: "endpoints", namespaced: true } }
+    if kind == "ResourceQuota" { return Json { found: true, plural: "resourcequotas", namespaced: true } }
+    if kind == "LimitRange" { return Json { found: true, plural: "limitranges", namespaced: true } }
+    if kind == "Certificate" { return Json { found: true, plural: "certificates", namespaced: true } }
+    if kind == "Issuer" { return Json { found: true, plural: "issuers", namespaced: true } }
+    if kind == "ClusterIssuer" { return Json { found: true, plural: "clusterissuers", namespaced: false } }
+    return Json { found: false }
+}
+
+export func isApiNotServed(message: string) bool {
+    return testPattern("\\b404\\b", "", message) || testPattern("NotFound", "i", message)
+}
+
+export func k8sKindForType(typeId: string) string {
+    if typeId == "k8s-pod" { return "Pod" }
+    if typeId == "k8s-deployment" { return "Deployment" }
+    if typeId == "k8s-service" { return "Service" }
+    if typeId == "k8s-statefulset" { return "StatefulSet" }
+    if typeId == "k8s-daemonset" { return "DaemonSet" }
+    if typeId == "k8s-job" { return "Job" }
+    if typeId == "k8s-cronjob" { return "CronJob" }
+    if typeId == "k8s-ingress" { return "Ingress" }
+    if typeId == "k8s-configmap" { return "ConfigMap" }
+    if typeId == "k8s-secret" { return "Secret" }
+    if typeId == "k8s-namespace" { return "Namespace" }
+    if typeId == "k8s-certificate" { return "Certificate" }
+    return typeId
+}
+
+export func k8sApiPath(typeId: string) Json {
+    if typeId == "k8s-pod" { return Json { ok: true, prefix: "/api/v1", plural: "pods", namespaced: true } }
+    if typeId == "k8s-deployment" { return Json { ok: true, prefix: "/apis/apps/v1", plural: "deployments", namespaced: true } }
+    if typeId == "k8s-service" { return Json { ok: true, prefix: "/api/v1", plural: "services", namespaced: true } }
+    if typeId == "k8s-statefulset" { return Json { ok: true, prefix: "/apis/apps/v1", plural: "statefulsets", namespaced: true } }
+    if typeId == "k8s-daemonset" { return Json { ok: true, prefix: "/apis/apps/v1", plural: "daemonsets", namespaced: true } }
+    if typeId == "k8s-job" { return Json { ok: true, prefix: "/apis/batch/v1", plural: "jobs", namespaced: true } }
+    if typeId == "k8s-cronjob" { return Json { ok: true, prefix: "/apis/batch/v1", plural: "cronjobs", namespaced: true } }
+    if typeId == "k8s-ingress" { return Json { ok: true, prefix: "/apis/networking.k8s.io/v1", plural: "ingresses", namespaced: true } }
+    if typeId == "k8s-configmap" { return Json { ok: true, prefix: "/api/v1", plural: "configmaps", namespaced: true } }
+    if typeId == "k8s-secret" { return Json { ok: true, prefix: "/api/v1", plural: "secrets", namespaced: true } }
+    if typeId == "k8s-namespace" { return Json { ok: true, prefix: "/api/v1", plural: "namespaces", namespaced: false } }
+    if typeId == "k8s-certificate" { return Json { ok: true, prefix: certManagerApi(), plural: "certificates", namespaced: true } }
+    return Json { ok: false, error: "Unknown resource type for manifest: " + typeId }
+}
+
+export func parseResourceId(resourceId: string) Json {
+    parts := split(resourceId, ":")
+    typeId := parts.length > 1 ? parts[1] : ""
+    if parts.length >= 4 {
+        return Json { typeId, namespace: parts[2], name: parts[3] }
+    }
+    return Json { typeId, namespace: "", name: parts.length > 2 ? parts[2] : "" }
+}
+
+export func buildResourcePath(resourceId: string) Json {
+    parsed := parseResourceId(resourceId)
+    typeId := parsed.text("typeId")
+    namespace := parsed.text("namespace")
+    name := parsed.text("name")
+    api := k8sApiPath(typeId)
+    if !api.flag("ok") { return api }
+    if api.flag("namespaced") {
+        path := api.text("prefix") + "/namespaces/" + encodeUrlComponent(namespace) + "/" +
+            api.text("plural") + "/" + encodeUrlComponent(name)
+        return Json { ok: true, path }
+    }
+    path := api.text("prefix") + "/" + api.text("plural") + "/" + encodeUrlComponent(name)
+    return Json { ok: true, path }
+}
+
+func formatAge(isoTimestamp: string) string {
+    if isoTimestamp == "" { return "<unknown>" }
+    parsedMs := isoMillis(isoTimestamp)
+    if !finite(parsedMs) { return "<unknown>" }
+    ms := now() - parsedMs
+    if !finite(ms) || ms < 0 { return "<unknown>" }
+    s := floor(ms / 1000)
+    if s < 60 { return "" + s + "s" }
+    m := floor(s / 60)
+    if m < 60 { return "" + m + "m" }
+    h := floor(m / 60)
+    if h < 48 { return "" + h + "h" }
+    d := floor(h / 24)
+    return "" + d + "d"
+}
+
+func eventTimestamp(evt: Json) string {
+    if evt.text("lastTimestamp") != "" { return evt.text("lastTimestamp") }
+    if evt.text("eventTime") != "" { return evt.text("eventTime") }
+    return evt.text("firstTimestamp")
+}
+
+func padRight(s: string, width: number) string {
+    var out = s
+    for len(out) < width {
+        out = out + " "
+    }
+    return out
+}
+
+export func formatDescribe(kind: string, obj: Json, events: Json[]) string {
+    var lines: string[] = []
+    meta := obj.get("metadata").kind() == "object" ? obj.get("metadata") : Json {}
+    lines.push("Name:         " + meta.text("name"))
+    if meta.text("namespace") != "" {
+        lines.push("Namespace:    " + meta.text("namespace"))
+    }
+    lines.push("Kind:         " + kind)
+    created := meta.text("creationTimestamp")
+    if created != "" {
+        lines.push("Created:      " + created + " (" + formatAge(created) + " ago)")
+    }
+    labels := meta.get("labels")
+    if labels.kind() == "object" && labels.keys().length > 0 {
+        lines.push("Labels:")
+        for k in labels.keys() {
+            lines.push("              " + k + "=" + labels.text(k))
+        }
+    }
+    annotations := meta.get("annotations")
+    if annotations.kind() == "object" && annotations.keys().length > 0 {
+        lines.push("Annotations:")
+        for k in annotations.keys() {
+            lines.push("              " + k + ": " + annotations.text(k))
+        }
+    }
+
+    lines.push("")
+    lines.push("Spec / Status:")
+    lines.push("--------------")
+    rest := obj.dropKey("metadata")
+    yamlBody := writeYaml(rest)
+    for line in split(yamlBody, "\n") {
+        lines.push(line != "" ? "  " + line : "")
+    }
+
+    lines.push("")
+    lines.push("Events:")
+    if events.length == 0 {
+        lines.push("  <none>")
+    } else {
+        lines.push("  Type       Reason           Age     From              Message")
+        lines.push("  ----       ------           ----    ----              -------")
+        ordered := sorted(events, (a: Json, b: Json) => {
+            taRaw := isoMillis(eventTimestamp(a))
+            tbRaw := isoMillis(eventTimestamp(b))
+            ta := finite(taRaw) ? taRaw : 0
+            tb := finite(tbRaw) ? tbRaw : 0
+            return tb - ta
+        })
+        for e in ordered {
+            evType := padRight(e.text("type"), 10)
+            reason := padRight(e.text("reason"), 16)
+            age := padRight(formatAge(eventTimestamp(e)), 7)
+            srcComp := e.get("source").kind() == "object" ? e.get("source").text("component") : ""
+            fromCol := padRight(srcComp, 17)
+            msg := join(words(e.text("message")), " ")
+            lines.push("  " + evType + " " + reason + " " + age + " " + fromCol + " " + msg)
+        }
+    }
+
+    return join(lines, "\n")
+}
+
+func decodeBase64Pem(b64: string) string {
+    if b64 == "" { return "" }
+    decoded := fromBase64(b64)
+    return decoded.present() ? decoded.text() : ""
+}
+
+export func k8sFetch(parsed: Json, services: HostServices, path: string, opts: Json) Json {
+    method := opts.text("method") != "" ? opts.text("method") : "GET"
+    extraHeaders := opts.get("headers").kind() == "object" ? opts.get("headers") : Json {}
+    hasBody := opts.get("body").present()
+    bodyStr := hasBody ? opts.text("body") : ""
+
+    server := parsed.text("server")
+    if server == "" {
+        return Json { ok: false, status: 0, error: "Kubernetes plugin: no server in kubeconfig" }
+    }
+    var headers = Json {}
+    headers = headers.set("Content-Type", jsonValue("application/json"))
+    for k in extraHeaders.keys() {
+        headers = headers.set(k, jsonValue(extraHeaders.text(k)))
+    }
+    token := parsed.text("token")
+    if token != "" {
+        headers = headers.set("Authorization", jsonValue("Bearer " + token))
+    }
+    caPem := decodeBase64Pem(parsed.text("caCertData"))
+    fullUrl := server + path
+
+    var restOpts = Json {
+        vendor: "K8s",
+        url: fullUrl,
+        errorPath: fullUrl,
+        method,
+        headers,
+        responseAs: "json"
+    }
+    if hasBody && bodyStr != "" {
+        restOpts = restOpts.set("body", jsonValue(bodyStr))
+    }
+    if caPem != "" {
+        restOpts = restOpts.set("caCert", jsonValue(caPem))
+    }
+    rr := typedRestRequest(restOpts, httpOf(services))
+    if !rr.flag("ok") {
+        return Json { ok: false, status: rr.num("status"), error: rr.text("error") }
+    }
+    data := rr.get("body")
+    return Json {
+        ok: true,
+        status: rr.num("status"),
+        data: data.present() && data.kind() != "null" ? data : Json {}
+    }
+}
+
+export func k8sFetchText(parsed: Json, services: HostServices, path: string) Json {
+    server := parsed.text("server")
+    if server == "" {
+        return Json { ok: false, status: 0, error: "Kubernetes plugin: no server in kubeconfig" }
+    }
+    var headers = Json {}
+    token := parsed.text("token")
+    if token != "" {
+        headers = headers.set("Authorization", jsonValue("Bearer " + token))
+    }
+    caPem := decodeBase64Pem(parsed.text("caCertData"))
+    fullUrl := server + path
+
+    var restOpts = Json {
+        vendor: "K8s",
+        url: fullUrl,
+        errorPath: fullUrl,
+        method: "GET",
+        headers,
+        contentType: "with-body",
+        responseAs: "text"
+    }
+    if caPem != "" {
+        restOpts = restOpts.set("caCert", jsonValue(caPem))
+    }
+    rr := typedRestRequest(restOpts, httpOf(services))
+    if !rr.flag("ok") {
+        return Json { ok: false, status: rr.num("status"), error: rr.text("error") }
+    }
+    return Json { ok: true, status: rr.num("status"), text: rr.text("body") }
+}

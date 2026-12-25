@@ -1,0 +1,178 @@
+import { jsonValue } from "std/json"
+import { trim, split, indexOf, substring, len, toLower, startsWith, replace } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { dict } from "std/collections"
+import { hoursPerMonth, listPrices, instanceSpec } from "./catalog"
+
+const GIB_IN_GB = 1.073741824
+
+func emptyRates() Json {
+    return Json {
+        instance: Json {},
+        byPlan: Json {
+            "on-demand": Json {},
+            reserved: Json {},
+            spot: Json {},
+            flex: Json {}
+        }
+    }
+}
+
+func coerceRate(raw: string) Json {
+    var s = trim(raw)
+    if startsWith(s, "$") {
+        s = substring(s, 1, len(s))
+    }
+    if s == "" { return jsonValue(null) }
+    n := parseNumber(s)
+    if finite(n) && n >= 0 {
+        return jsonValue(n)
+    }
+    return jsonValue(null)
+}
+
+export func normalisePlan(raw: string) string {
+    v := toLower(trim(raw))
+    if v == "" { return "" }
+    if v == "on-demand" || v == "ondemand" || v == "standard" { return "on-demand" }
+    if startsWith(v, "reserv") || v == "committed" { return "reserved" }
+    if v == "spot" || v == "dynamic" { return "spot" }
+    if startsWith(v, "flex") { return "flex" }
+    return ""
+}
+
+export func parseNegotiatedRates(raw: string) Json {
+    var out = emptyRates()
+    text := trim(raw)
+    if text == "" { return out }
+    var instMap = Json {}
+    var byPlan = out.get("byPlan")
+    lines := split(replace(text, "\n", ","), ",")
+    for entry in lines {
+        eq := indexOf(entry, "=")
+        if eq < 0 { continue }
+        key := trim(substring(entry, 0, eq))
+        val := coerceRate(substring(entry, eq + 1, len(entry)))
+        if key == "" || !val.present() { continue }
+        lower := toLower(key)
+        if lower == "storage" {
+            out = out.set("storageGbMonth", val)
+        } else if lower == "objectstorage" {
+            out = out.set("objectGbMonth", val)
+        } else if lower == "ip" {
+            out = out.set("ipMonth", val)
+        } else {
+            slash := indexOf(key, "/")
+            if slash > 0 {
+                plan := normalisePlan(substring(key, 0, slash))
+                sku := trim(substring(key, slash + 1, len(key)))
+                if plan != "" && sku != "" {
+                    planMap := byPlan.get(plan).set(sku, val)
+                    byPlan = byPlan.set(plan, planMap)
+                }
+            } else {
+                instMap = instMap.set(key, val)
+            }
+        }
+    }
+    out = out.set("instance", instMap)
+    out = out.set("byPlan", byPlan)
+    return out
+}
+
+export func hasNegotiatedRates(rates: Json) bool {
+    if rates.get("instance").keys().length > 0 { return true }
+    plans := ["on-demand", "reserved", "spot", "flex"]
+    byPlan := rates.get("byPlan")
+    for p in plans {
+        if byPlan.get(p).keys().length > 0 { return true }
+    }
+    if rates.get("storageGbMonth").kind() == "number" { return true }
+    if rates.get("objectGbMonth").kind() == "number" { return true }
+    if rates.get("ipMonth").kind() == "number" { return true }
+    return false
+}
+
+export func instanceHourRate(rates: Json, sku: string, plan: string) Json {
+    if plan != "" {
+        planned := rates.get("byPlan").get(plan).get(sku)
+        if planned.kind() == "number" {
+            return Json { rate: planned.asNum(), source: "negotiated" }
+        }
+    }
+    flat := rates.get("instance").get(sku)
+    if flat.kind() == "number" {
+        return Json { rate: flat.asNum(), source: "negotiated" }
+    }
+    spec := instanceSpec(sku)
+    if spec.present() && spec.get("hourlyUsd").kind() == "number" {
+        return Json { rate: spec.num("hourlyUsd"), source: "list" }
+    }
+    return Json { rate: 0, source: "unpriced" }
+}
+
+export func rateForUsage(rates: Json, row: Json) Json {
+    sku := row.text("sku")
+    service := row.text("service")
+    plan := row.text("plan")
+    var unit = toLower(row.text("unit"))
+    unit = replace(unit, " ", "-")
+    unit = replace(unit, "_", "-")
+    if unit == "instance-hour" || unit == "instance-hours" || unit == "node-hour" {
+        return instanceHourRate(rates, sku, plan)
+    }
+    if unit == "gpu-hour" || unit == "gpu-hours" {
+        perInstance := instanceHourRate(rates, sku, plan)
+        spec := instanceSpec(sku)
+        gpus := spec.present() ? spec.num("gpuCount") : 0
+        if perInstance.text("source") == "unpriced" || gpus <= 0 {
+            return Json { rate: 0, source: "unpriced" }
+        }
+        return Json { rate: perInstance.num("rate") / gpus, source: perInstance.text("source") }
+    }
+    if unit == "gib-hour" || unit == "gib-hours" {
+        isObject := testPattern("object", "i", service) || testPattern("object|caios", "i", sku)
+        prices := listPrices()
+        negVal := isObject ? rates.get("objectGbMonth") : rates.get("storageGbMonth")
+        hasNeg := negVal.kind() == "number"
+        perGbMonth := hasNeg ? negVal.asNum() : (isObject ? prices.num("objectHotGbMonth") : prices.num("dfsGbMonth"))
+        return Json {
+            rate: (perGbMonth * GIB_IN_GB) / hoursPerMonth(),
+            source: hasNeg ? "negotiated" : "list"
+        }
+    }
+    if unit == "ip-hour" || unit == "ip-hours" || unit == "address-hour" {
+        prices := listPrices()
+        ipVal := rates.get("ipMonth")
+        hasNeg := ipVal.kind() == "number"
+        perMonth := hasNeg ? ipVal.asNum() : prices.num("publicIpMonth")
+        return Json {
+            rate: perMonth / hoursPerMonth(),
+            source: hasNeg ? "negotiated" : "list"
+        }
+    }
+    return Json { rate: 0, source: "unpriced" }
+}
+
+export func nodeHourlyRatesJson(rates: Json, skus: string[]) string {
+    var byInstanceType = Json {}
+    var negotiated = false
+    seen := dict<bool>()
+    for sku in skus {
+        if sku == "" || seen.has(sku) { continue }
+        seen.put(sku, true)
+        priced := instanceHourRate(rates, sku, "on-demand")
+        if priced.text("source") == "unpriced" { continue }
+        if priced.text("source") == "negotiated" { negotiated = true }
+        byInstanceType = byInstanceType.set(sku, jsonValue(priced.num("rate")))
+    }
+    if byInstanceType.keys().length == 0 { return "" }
+    payload := Json {
+        currency: "USD",
+        source: negotiated ? "manual" : "list-price",
+        byInstanceType,
+        byNodeName: Json {}
+    }
+    return payload.encode()
+}

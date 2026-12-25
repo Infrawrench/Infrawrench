@@ -1,0 +1,1267 @@
+[
+  {
+    "id": "workspace",
+    "description": "A Railway workspace, with its plan, members, usage this period and spend limit",
+    "supportsUpdate": true,
+    "iconKey": "team",
+    "postureChecks": [
+      {
+        "id": "railway-workspace-no-2fa",
+        "title": "Two-factor authentication not enforced",
+        "severity": "medium",
+        "category": "other",
+        "conditions": [
+          {
+            "fieldKey": "has2FAEnforcement",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Members can sign in to Railway without a second factor, and one stolen password reaches every project, variable and database in the workspace."
+      }
+    ],
+    "displayName": "Workspace",
+    "pluralDisplayName": "Workspaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["FREE", "HOBBY", "PRO"],
+        "editable": false
+      },
+      {
+        "key": "has2FAEnforcement",
+        "label": "Two-Factor Enforced",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "memberCount",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "preferredRegion",
+        "label": "Default Region",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "currentUsage",
+        "label": "Usage This Period (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "hardLimit"
+          },
+          "unit": "USD",
+          "cycle": {
+            "period": "monthly",
+            "startField": "billingPeriodStart",
+            "endField": "billingPeriodEnd"
+          },
+          "label": "Usage Hard Limit"
+        }
+      },
+      {
+        "key": "creditBalance",
+        "label": "Credit Balance (USD)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingPeriodStart",
+        "label": "Billing Period Starts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "billingPeriodEnd",
+        "label": "Billing Period Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "softLimit",
+        "label": "Usage Alert (USD)",
+        "kind": "number",
+        "required": false,
+        "description": "Email alert when usage this period passes this amount. Clear both limits to remove them."
+      },
+      {
+        "key": "hardLimit",
+        "label": "Hard Limit (USD)",
+        "kind": "number",
+        "required": false,
+        "description": "Railway stops every workload in the workspace when usage reaches this amount."
+      },
+      {
+        "key": "isOverLimit",
+        "label": "Over Limit",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "project",
+    "description": "A Railway project: services, volumes and environments deployed together",
+    "dependsOn": [
+      {
+        "fieldKey": "workspaceId",
+        "targetTypeId": "workspace",
+        "label": "in workspace"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "folder",
+    "postureChecks": [
+      {
+        "id": "railway-project-public",
+        "title": "Project canvas is public",
+        "severity": "low",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "isPublic",
+            "when": "truthy"
+          }
+        ],
+        "reason": "Anyone with the link can see the project's services, deployments and logs. Variables stay private, but logs often are not."
+      }
+    ],
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "prDeploys",
+        "label": "PR Environments",
+        "kind": "boolean",
+        "required": false,
+        "description": "Create a temporary environment for every pull request."
+      },
+      {
+        "key": "isPublic",
+        "label": "Public",
+        "kind": "boolean",
+        "required": false,
+        "description": "Anyone with the link can view the project canvas (not its variables)."
+      },
+      {
+        "key": "environmentCount",
+        "label": "Environments",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "serviceCount",
+        "label": "Services",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceName",
+        "label": "Workspace Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "environment",
+    "description": "An isolated copy of a Railway project's services (production, staging, PR)",
+    "parentTypeId": "project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in project"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "layers",
+    "displayName": "Environment",
+    "pluralDisplayName": "Environments",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "isEphemeral",
+        "label": "Ephemeral (PR)",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceCount",
+        "label": "Services",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "volumeCount",
+        "label": "Volumes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project Name",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "environmentId",
+        "label": "Environment ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "service",
+    "apiDocsUrl": "https://docs.railway.com/integrations/api/manage-services#create-a-service",
+    "description": "A Railway service as deployed in one environment",
+    "parentTypeId": "environment",
+    "showInSidebar": true,
+    "equivalence": "container-app",
+    "dependsOn": [
+      {
+        "fieldKey": "environmentId",
+        "targetTypeId": "environment",
+        "label": "in environment"
+      },
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "project",
+        "label": "in project"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "server",
+    "lifecycle": {
+      "startActionId": "redeploy",
+      "stopActionId": "stop",
+      "statusFieldKey": "state",
+      "runningValues": ["running"],
+      "stoppedValues": ["stopped"]
+    },
+    "secretExportTemplates": [
+      {
+        "id": "service-url",
+        "displayName": "Service URL",
+        "description": "The service's public URL",
+        "entries": [
+          {
+            "envKey": "SERVICE_URL",
+            "outputKey": "url"
+          }
+        ]
+      }
+    ],
+    "displayName": "Service",
+    "pluralDisplayName": "Services",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Renames the service in every environment."
+      },
+      {
+        "key": "status",
+        "label": "Deployment Status",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["running", "stopped", "none"],
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": [
+          "us-west2",
+          "us-east4-eqdc4a",
+          "europe-west4-drams3a",
+          "asia-southeast1-eqsg3a"
+        ],
+        "sizing": "region",
+        "description": "Moving regions redeploys the service; attached volumes migrate."
+      },
+      {
+        "key": "numReplicas",
+        "label": "Replicas",
+        "kind": "number",
+        "required": false,
+        "sizing": "node-count",
+        "description": "Instances to run in the region (1 to the plan's replica limit)."
+      },
+      {
+        "key": "vcpuLimit",
+        "label": "vCPU Limit",
+        "kind": "number",
+        "required": false,
+        "description": "Maximum vCPUs per replica. Railway bills what is used, up to this limit."
+      },
+      {
+        "key": "memoryLimitGb",
+        "label": "Memory Limit (GB)",
+        "kind": "number",
+        "required": false,
+        "description": "Maximum memory per replica."
+      },
+      {
+        "key": "repo",
+        "label": "Repository",
+        "kind": "string",
+        "required": false,
+        "description": "GitHub repository (owner/name) to build from."
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "description": "Docker image to deploy instead of a repository."
+      },
+      {
+        "key": "builder",
+        "label": "Builder",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["RAILPACK", "NIXPACKS", "HEROKU", "PAKETO"]
+      },
+      {
+        "key": "buildCommand",
+        "label": "Build Command",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "startCommand",
+        "label": "Start Command",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "preDeployCommand",
+        "label": "Pre-Deploy Command",
+        "kind": "string",
+        "required": false,
+        "description": "Runs before each deploy, e.g. migrations."
+      },
+      {
+        "key": "rootDirectory",
+        "label": "Root Directory",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "dockerfilePath",
+        "label": "Dockerfile Path",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "railwayConfigFile",
+        "label": "Config File",
+        "kind": "string",
+        "required": false,
+        "description": "Path to railway.json or railway.toml."
+      },
+      {
+        "key": "healthcheckPath",
+        "label": "Healthcheck Path",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "healthcheckTimeout",
+        "label": "Healthcheck Timeout (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "cronSchedule",
+        "label": "Cron Schedule",
+        "kind": "string",
+        "required": false,
+        "schedule": "cron",
+        "description": "Run as a cron job on this UTC schedule instead of staying up."
+      },
+      {
+        "key": "nextCronRunAt",
+        "label": "Next Cron Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sleepApplication",
+        "label": "Serverless (Sleep When Idle)",
+        "kind": "boolean",
+        "required": false,
+        "description": "Stop the service after 10 minutes without outbound traffic and wake it on the next request."
+      },
+      {
+        "key": "restartPolicyType",
+        "label": "Restart Policy",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["ON_FAILURE", "ALWAYS", "NEVER"]
+      },
+      {
+        "key": "restartPolicyMaxRetries",
+        "label": "Max Restart Retries",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "latestDeploymentId",
+        "label": "Latest Deployment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentName",
+        "label": "Environment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectName",
+        "label": "Project Name",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "serviceId",
+        "label": "Service ID",
+        "sensitive": false
+      },
+      {
+        "key": "url",
+        "label": "Public URL",
+        "sensitive": false
+      },
+      {
+        "key": "hostname",
+        "label": "Public Hostname",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "deployment",
+    "description": "A build and release of a Railway service in one environment",
+    "parentTypeId": "service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "service",
+        "matchTemplate": "{environmentId}/{serviceId}",
+        "label": "deployment of"
+      }
+    ],
+    "iconKey": "deployment",
+    "displayName": "Deployment",
+    "pluralDisplayName": "Deployments",
+    "fields": [
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": true,
+        "showcase": true
+      },
+      {
+        "key": "reason",
+        "label": "Trigger",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "commitHash",
+        "label": "Commit",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "commitMessage",
+        "label": "Commit Message",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "branch",
+        "label": "Branch",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "image",
+        "label": "Image",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "canRollback",
+        "label": "Can Roll Back",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "deploymentStopped",
+        "label": "Stopped",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service Name",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "deploymentId",
+        "label": "Deployment ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "variable",
+    "description": "A service variable in one Railway environment",
+    "parentTypeId": "service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "service",
+        "matchTemplate": "{environmentId}/{serviceId}",
+        "label": "set on"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "secret",
+    "displayName": "Variable",
+    "pluralDisplayName": "Variables",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "New value. Leave blank to keep the current one. Reference other variables with ${{ Service.VAR }}. Saving redeploys the service."
+      },
+      {
+        "key": "serviceId",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Service Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "Name",
+        "sensitive": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "shared-variable",
+    "description": "A variable shared by every service in a Railway environment",
+    "parentTypeId": "environment",
+    "dependsOn": [
+      {
+        "fieldKey": "environmentId",
+        "targetTypeId": "environment",
+        "label": "shared in"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "secret",
+    "displayName": "Shared Variable",
+    "pluralDisplayName": "Shared Variables",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "New value. Leave blank to keep the current one."
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentName",
+        "label": "Environment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "key",
+        "label": "Name",
+        "sensitive": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "volume",
+    "description": "A persistent Railway volume mounted into a service",
+    "equivalence": "block-volume",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "service",
+        "matchTemplate": "{environmentId}/{serviceId}",
+        "label": "mounted by"
+      },
+      {
+        "fieldKey": "environmentId",
+        "targetTypeId": "environment",
+        "label": "in environment"
+      }
+    ],
+    "orphanRule": {
+      "conditions": [
+        {
+          "fieldKey": "serviceId",
+          "when": "empty"
+        }
+      ],
+      "reason": "Not mounted by any service, but its storage is still billed every minute."
+    },
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsMetrics": true,
+    "iconKey": "volume",
+    "attachTargets": [
+      {
+        "pluginId": "railway",
+        "resourceTypeId": "service",
+        "verb": "Mount on"
+      }
+    ],
+    "displayName": "Volume",
+    "pluralDisplayName": "Volumes",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "mountPath",
+        "label": "Mount Path",
+        "kind": "string",
+        "required": true,
+        "description": "Absolute path inside the service, e.g. /data."
+      },
+      {
+        "key": "sizeGb",
+        "label": "Size (GB)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "sizing": "disk-gb"
+      },
+      {
+        "key": "usedGb",
+        "label": "Used (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false,
+        "usage": {
+          "limit": {
+            "field": "sizeGb"
+          },
+          "unit": "GB",
+          "label": "Storage"
+        }
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true,
+        "sizing": "region"
+      },
+      {
+        "key": "serviceId",
+        "label": "Attached Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceName",
+        "label": "Attached Service Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentName",
+        "label": "Environment Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "volumeInstanceId",
+        "label": "Volume Instance",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "volumeId",
+        "label": "Volume ID",
+        "sensitive": false
+      },
+      {
+        "key": "mountPath",
+        "label": "Mount Path",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "domain",
+    "description": "A Railway-provided or custom domain routed to a service",
+    "parentTypeId": "service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "service",
+        "matchTemplate": "{environmentId}/{serviceId}",
+        "label": "routes to"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "certExpiresAt",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "Certificate expires"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "iconKey": "globe",
+    "displayName": "Domain",
+    "pluralDisplayName": "Domains",
+    "fields": [
+      {
+        "key": "domain",
+        "label": "Domain",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "kind",
+        "label": "Kind",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "enumValues": ["railway", "custom"],
+        "editable": false
+      },
+      {
+        "key": "targetPort",
+        "label": "Target Port",
+        "kind": "number",
+        "required": false,
+        "description": "Port inside the service the domain routes to. Blank uses the PORT variable."
+      },
+      {
+        "key": "syncStatus",
+        "label": "Sync Status",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "verified",
+        "label": "DNS Verified",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certificateStatus",
+        "label": "Certificate",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certificateError",
+        "label": "Certificate Error",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "certExpiresAt",
+        "label": "Certificate Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dnsRecords",
+        "label": "Required DNS Records",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "hostname",
+        "label": "Hostname",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "tcp-proxy",
+    "apiDocsUrl": "https://docs.railway.com/integrations/api/api-cookbook#tcp-proxies",
+    "description": "A public TCP endpoint forwarding to a port inside a Railway service",
+    "parentTypeId": "service",
+    "dependsOn": [
+      {
+        "fieldKey": "serviceId",
+        "targetTypeId": "service",
+        "matchTemplate": "{environmentId}/{serviceId}",
+        "label": "forwards to"
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "railway-tcp-proxy-public",
+        "title": "Service reachable over a public TCP port",
+        "severity": "low",
+        "category": "public-exposure",
+        "conditions": [
+          {
+            "fieldKey": "endpoint",
+            "when": "notEquals",
+            "value": ""
+          }
+        ],
+        "reason": "Anyone on the internet can connect to this port. That is the point for a database you reach from outside Railway, so make sure the service behind it requires strong authentication."
+      }
+    ],
+    "supportsCreate": true,
+    "iconKey": "network",
+    "displayName": "TCP Proxy",
+    "pluralDisplayName": "TCP Proxys",
+    "fields": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "domain",
+        "label": "Host",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "proxyPort",
+        "label": "Public Port",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "applicationPort",
+        "label": "Service Port",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "syncStatus",
+        "label": "Sync Status",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "serviceId",
+        "label": "Service",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "environmentId",
+        "label": "Environment",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      }
+    ],
+    "outputs": [
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "sensitive": false
+      },
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

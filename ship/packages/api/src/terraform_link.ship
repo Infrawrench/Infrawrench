@@ -1,0 +1,212 @@
+import { dict, includes, slice, sorted } from "std/collections"
+import { uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { findMatches } from "std/regex"
+import { join, len, substring, toLower } from "std/str"
+import { isoFromMillis } from "std/time"
+import { currentMillis } from "./auth"
+import { FoundRows, findRow, findRows, rowsOrLog } from "./found"
+import { workspaceToken } from "./git_tokens"
+import { ask } from "./outbound"
+import { inventoryCandidate, resourceColumns } from "./terraform"
+import { workspaceUrl } from "./terraform_run"
+import { Batch, changeIn, takeTurn, together } from "./trials"
+import { ApiServices } from "./types"
+
+// Which of an organization's resources a Terraform workspace manages, read
+// from its state. The state is held for one comparison and kept nowhere:
+// only addresses, types, names and which resource each is are written down.
+
+const MOST_INSTANCES = 20000
+const RELINK_MS = 21600000
+const RETRY_MS = 120000
+const ROWS_AT_ONCE = 500
+
+// A read from the forge as this app, for one workspace's state and plans.
+export func forgeRead(services: ApiServices, repositoryId: string, workspaceId: string, url: string) Json {
+    token := workspaceToken(services, repositoryId, "terraform-link", workspaceId, "read", 600)
+    if token.problem != "" { return Json { status: 0, error: token.problem, body: "" } }
+    return ask(services, Json { method: "GET", url, own: true, timeoutMs: 60000, maxBytes: 67108864, headers: Json { authorization: "Bearer " + token.token } })
+}
+
+func cut(text: string, most: number) string { return len(text) <= most ? text : substring(text, 0, most - 1) + "…" }
+
+// What identifies an instance, as reconciling a state under IaC reads it.
+func identifiersOf(attributes: Json) string[] {
+    var out: string[] = []
+    for key in ["id", "arn", "self_link"] {
+        value := attributes.get(key)
+        fits := value.kind() == "number" || value.kind() == "string" && value.asText() != "" && len(value.asText()) <= 2048
+        if fits && !includes(out, toLower(value.asText())) { out.push(toLower(value.asText())) }
+    }
+    return out
+}
+
+func labelOf(attributes: Json) string {
+    if attributes.get("name").kind() == "string" && attributes.text("name") != "" { return cut(attributes.text("name"), 256) }
+    tag := attributes.get("tags").get("Name")
+    return tag.kind() == "string" ? cut(tag.asText(), 256) : ""
+}
+
+struct Instance {
+    address: string
+    type: string
+    provider: string
+    label: string
+    identifiers: string[]
+    resourceId: string
+    matchedBy: string
+}
+
+export func stateInstances(state: Json) Instance[] {
+    var out: Instance[] = []
+    for r in state.rows("resources") {
+        if r.get("type").kind() != "string" || r.get("name").kind() != "string" || r.text("mode") == "data" { continue }
+        source := r.get("provider").kind() == "string" ? findMatches("provider\\[\"([^\"]+)\"\\]", "", r.text("provider")).list() : []
+        provider := source.length > 0 ? cut(source[0].at(1).asText(), 256) : ""
+        head := (r.get("module").kind() == "string" && r.text("module") != "" ? r.text("module") + "." : "") + r.text("type") + "." + r.text("name")
+        for i in r.rows("instances") {
+            // A deposed one is on its way out, not what the address manages.
+            if i.kind() != "object" || i.get("deposed").kind() == "string" { continue }
+            if out.length >= MOST_INSTANCES { return out }
+            index := i.get("index_key")
+            indexed := index.kind() == "number" || index.kind() == "string"
+            attributes := i.get("attributes")
+            out.push(Instance { address: cut(indexed ? head + "[" + index.encode() + "]" : head, 1024), type: cut(r.text("type"), 256), provider, label: labelOf(attributes), identifiers: identifiersOf(attributes), resourceId: "", matchedBy: "" })
+        }
+    }
+    return out
+}
+
+// Ties each candidate to one instance: by the import id, then the external id,
+// within its Terraform type. Without a type, only when there is one instance
+// it could be.
+export func matchInstances(instances: Instance[], candidates: Json[]) void {
+    index := dict<Instance[]>()
+    for i in instances {
+        for identifier in i.identifiers {
+            index.append(i.type + "\n" + identifier, i)
+            index.append("\n" + identifier, i)
+        }
+    }
+    for c in sorted(candidates, (a: Json, b: Json) => a.text("resourceId") < b.text("resourceId") ? -1 : a.text("resourceId") > b.text("resourceId") ? 1 : 0) {
+        for basis in ["import-id", "external-id"] {
+            identifier := toLower(c.text(basis == "import-id" ? "importId" : "externalId"))
+            if identifier == "" { continue }
+            typed := c.text("terraformType") != ""
+            var free: Instance[] = []
+            for i in index.getOr(c.text("terraformType") + "\n" + identifier, []) { if i.resourceId == "" { free.push(i) } }
+            if free.length == 0 || !typed && free.length != 1 { continue }
+            free[0].resourceId = c.text("resourceId")
+            free[0].matchedBy = typed ? basis : "identifier"
+            break
+        }
+    }
+}
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func insertRows(batch: Batch, workspace: Json, stateVersionId: Json, instances: Instance[]) void {
+    var marks: string[] = []
+    var args = [workspace.get("id"), workspace.get("organization_id"), stateVersionId]
+    for i in instances {
+        n := args.length
+        marks.push("($" + (n + 1) + ", $1, $2, $3, $" + (n + 2) + ", $" + (n + 3) + ", $" + (n + 4) + ", $" + (n + 5) + ", $" + (n + 6) + ", $" + (n + 7) + ")")
+        for value in [jsonValue(uuid()), jsonValue(i.address), jsonValue(i.type), orNull(i.provider), orNull(i.label), orNull(i.resourceId), orNull(i.matchedBy)] { args.push(value) }
+    }
+    changeIn(batch, "INSERT INTO git_terraform_managed_resources (id, workspace_id, organization_id, state_version_id, address, terraform_type, provider, label, resource_id, matched_by) VALUES " + join(marks, ", "), args)
+}
+
+// Puts these in place of what the workspace managed. `current` says that they
+// are of the state version the workspace's row names.
+func replaceManaged(services: ApiServices, workspace: Json, stateVersionId: Json, instances: Instance[], current: bool) string {
+    seen := dict<bool>()
+    var kept: Instance[] = []
+    for i in instances {
+        if !seen.has(i.address) { kept.push(i) }
+        seen.put(i.address, true)
+    }
+    return together(services.db, (batch: Batch) => {
+        takeTurn(batch, "terraform-link:" + workspace.text("id"))
+        changeIn(batch, "DELETE FROM git_terraform_managed_resources WHERE workspace_id = $1", [workspace.get("id")])
+        var at = 0
+        for at < kept.length {
+            insertRows(batch, workspace, stateVersionId, slice(kept, at, at + ROWS_AT_ONCE))
+            at = at + ROWS_AT_ONCE
+        }
+        now := jsonValue(isoFromMillis(currentMillis(services)))
+        if current { changeIn(batch, "UPDATE git_terraform_workspaces SET linked_at = $1, linked_state_version_id = $2 WHERE id = $3", [now, stateVersionId, workspace.get("id")]) } else { changeIn(batch, "UPDATE git_terraform_workspaces SET linked_at = $1 WHERE id = $2", [now, workspace.get("id")]) }
+    })
+}
+
+func linkWorkspace(services: ApiServices, workspace: Json, inventory: () => FoundRows) string {
+    none := jsonValue(null)
+    if workspace.text("current_state_version_id") == "" { return replaceManaged(services, workspace, none, [], true) }
+    reply := forgeRead(services, workspace.text("repository_id"), workspace.text("id"), workspaceUrl(workspace.text("slug"), workspace.text("repository"), workspace.text("name")) + "/state")
+    status := reply.num("status")
+    // Purged since its row was written, so it manages nothing now.
+    if status == 404 { return replaceManaged(services, workspace, none, [], false) }
+    if status < 200 || status >= 300 { return status == 0 ? "The forge did not answer: " + reply.text("error") : "The forge answered " + status + " for the state of " + workspace.text("name") }
+    state := readJson(reply.text("body"))
+    if state.kind() != "object" { return "The forge's answer for the state of " + workspace.text("name") + " is not a state" }
+    candidates := inventory()
+    if candidates.problem != "" { return candidates.problem }
+    instances := stateInstances(state)
+    matchInstances(instances, candidates.rows)
+    // The row may trail the state by a write. Then these are of a newer one,
+    // and the workspace is linked again on a later pass.
+    serial := parseNumber(reply.get("headers").text("x-terraform-state-serial"))
+    current := workspace.get("current_serial").present() && finite(serial) && serial == parseNumber(workspace.text("current_serial"))
+    return replaceManaged(services, workspace, current ? workspace.get("current_state_version_id") : none, instances, current)
+}
+
+const DUE = "organization_id IS NOT NULL AND ((current_state_version_id IS DISTINCT FROM linked_state_version_id AND (linked_at IS NULL OR linked_at < $1)) OR (current_state_version_id IS NOT NULL AND linked_at < $2))"
+
+export func linkWorkspaces(services: ApiServices) void {
+    now := currentMillis(services)
+    times := [jsonValue(isoFromMillis(now - RETRY_MS)), jsonValue(isoFromMillis(now - RELINK_MS))]
+    due := rowsOrLog(services.db, "terraform", "SELECT id FROM git_terraform_workspaces WHERE " + DUE + " ORDER BY CASE WHEN linked_at IS NULL THEN 0 ELSE 1 END, linked_at LIMIT 5", times)
+    // An organization's resources are mapped once however many workspaces it has.
+    inventories := dict<Json[]>()
+    for one in due {
+        // Claimed for as long as a failed one waits.
+        claimed := findRow(services.db, "UPDATE git_terraform_workspaces SET linked_at = $3 WHERE id = $4 AND " + DUE + " RETURNING id, organization_id, repository_id, name, current_state_version_id, CAST(current_serial AS double precision) AS current_serial", [times[0], times[1], jsonValue(isoFromMillis(now)), one.get("id")])
+        if claimed.row.text("id") == "" { continue }
+        orgId := claimed.row.text("organization_id")
+        home := findRow(services.db, "SELECT r.name AS repository, n.slug FROM git_repositories r JOIN git_namespaces n ON n.id = r.namespace_id WHERE r.id = $1", [claimed.row.get("repository_id")])
+        var problem = home.problem
+        if problem == "" {
+            problem = linkWorkspace(services, claimed.row.merge(home.row), () => {
+                if inventories.has(orgId) { return FoundRows { rows: inventories.getOr(orgId, []), problem: "" } }
+                found := findRows(services.db, "SELECT " + resourceColumns() + " FROM resources WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)])
+                if found.problem != "" { return found }
+                var candidates: Json[] = []
+                for row in found.rows { candidates.push(inventoryCandidate(services, row)) }
+                inventories.put(orgId, candidates)
+                return FoundRows { rows: candidates, problem: "" }
+            })
+        }
+        if problem != "" { eprintln("[terraform] could not link workspace " + one.text("id") + ": " + problem) }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func instance(name: string, identifier: string) Json { return Json { mode: "managed", type: "aws_instance", name, instances: [Json { attributes: Json { id: identifier, password: "p" } }] } }
+    func candidate(resourceId: string, terraformType: string, externalId: string) Json { return Json { resourceId, terraformType, importId: "", externalId } }
+
+    [test]
+    func an_id_two_instances_share_ties_only_what_has_a_type() {
+        state := Json { resources: [instance("a", "I-1"), instance("b", "i-1"), instance("c", "i-2")] }
+        guessed := stateInstances(state)
+        matchInstances(guessed, [candidate("r1", "", "i-1"), candidate("r2", "", "i-2"), candidate("r3", "aws_eip", "i-1")])
+        assertEq(guessed[0].resourceId + guessed[1].resourceId + "," + guessed[2].resourceId + " " + guessed[2].matchedBy, ",r2 identifier")
+        typed := stateInstances(state)
+        matchInstances(typed, [candidate("r2", "aws_instance", "i-1"), candidate("r1", "aws_instance", "i-1")])
+        assertEq(typed[0].resourceId + "," + typed[1].resourceId + " " + typed[0].matchedBy, "r1,r2 external-id")
+    }
+}

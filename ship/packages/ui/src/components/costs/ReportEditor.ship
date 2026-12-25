@@ -1,0 +1,555 @@
+import { filter, groupBy } from "std/collections"
+import { jsonStrings } from "std/json"
+import { MultiSelectField } from "../MultiSelect"
+import { textOr } from "../records"
+import { primary } from "./Labels"
+import { reportInput, reportConfig, filterLabels, setReportFilter } from "./reports"
+import { openedFilters, reportChoices } from "./reportLibrary"
+import { reportHeading, ReportTitle, DestinationFolder, ReportPeriod, ReportDisplay } from "./ReportFields"
+
+func filterHint(label: string) string {
+    options := Json { Accounts: "All accounts", "Traffic classes": "All traffic classes", Direction: "Both directions",
+        "VPCs / networks": "All VPCs and networks", Regions: "All regions", "Availability zones": "All zones",
+        Sources: "Any source", Destinations: "Any destination", "Peer services": "All services", "Peer resource types": "All resource types" }
+    return textOr(options.text(label),"Choose…")
+}
+
+func filterOptions(options: Json) string[] {
+    var list: string[] = []
+    for id in options.keys() {
+        list.push(Json { id, label: options.text(id) }.encode())
+    }
+    return list
+}
+
+func FilterChoices(name: string, label: string, compact: bool, options: Json, loading: bool, selected: Json,
+    expanded: bool, expand: (open: bool) => void, change: (value: string) => void) {
+    id := "report-filter-" + name
+    return (
+        <div class="flex flex-1 min-w-0 gap-3 items-start">
+            {!compact ? <label htmlFor={id} class="w-36 shrink-0 pt-2 text-sm text-on-surface-secondary">{label}</label> : null}
+            <div class="flex-1 min-w-0 flex flex-col" onClickOutside={() => { if expanded { expand(false) } }}>
+                <MultiSelectField id={id} label={label} hint={compact ? filterHint(label) : "Choose…"}
+                    options={filterOptions(options)} value={selected.present() ? selected.encode() : "[]"}
+                    expanded={expanded} status={loading ? "Loading values…" : ""}
+                    disabled={false} limit={200} searchIds={false} expand={expand} change={change} />
+            </div>
+        </div>
+    )
+}
+
+export func ReportEditor(instance: string, network: bool, original: Json, data: Json, folders: Json, save: (job: Json) => void, cancel: () => void) {
+    var owner = ""
+    var draft = Json {}
+    var config = Json {}
+    var opened = Json {}
+    var expanded = ""
+    var limit = "25"
+    var problem = ""
+    if owner != instance {
+        owner = instance
+        draft = original
+        config = original.get("config").present() ? original.get("config") : reportConfig(network)
+        limit = textOr(config.text("topN"),"25")
+        opened = openedFilters(config,network)
+        expanded = ""
+        problem = ""
+    }
+    saving := data.flag("saving")
+    create := original.text("id") == ""
+    title := (create ? "New " : "Edit ") + (network ? "network flow report" : "commitment report")
+    labels := filterLabels(network)
+    shown := filter(labels.keys(),(id: string) => opened.flag(id))
+    available := filter(labels.keys(),(id: string) => !opened.flag(id))
+    rows := groupBy(shown,(id: string) => network && id == "zones" ? "regions" : network && id == "resourceTypes" ? "services" : id)
+    options := data.get("options")
+    failure := textOr(problem,data.text("problem"))
+    submit := () => {
+        if saving { return }
+        job := reportInput(network,draft,config,limit)
+        problem = job.text("error")
+        if problem == "" { save(job) }
+    }
+    return (
+        <div class={"relative pointer-events-auto rounded-2xl bg-surface-raised border border-border shadow-2xl flex flex-col overflow-hidden "+
+            (network ? "w-[608px] max-w-92/100 h-88/100" : "w-[640px] max-w-94/100 max-h-88/100")}>
+            <div class="min-h-0 overflow-y-auto">
+                <div class={"flex flex-col shrink-0 w-full "+(network ? "p-5 gap-4" : "")}>
+                    <ReportTitle title={title} network={network} draft={draft} cancel={cancel} change={(next: Json) => { draft = next }} />
+                    <div class={network ? "flex flex-col gap-4 shrink-0" : "flex flex-col gap-6 border-t border-border px-6 py-5"}>
+                        {network ? <DestinationFolder network={true} folders={folders} draft={draft} change={(id: string) => { draft = draft.set("folderId",id) }} /> : null}
+                        <ReportPeriod network={network} config={config} change={(next: Json) => { config = next }} />
+                        <ReportDisplay network={network} config={config} limit={limit} change={(next: Json) => { config = next }} top={(next: string) => { limit = next }} />
+                        <div class="flex flex-col gap-3">
+                            {network ? (
+                                <div class="flex items-center mb-3">
+                                    <h3 class="text-xs font-semibold text-on-surface-secondary">Filters</h3>
+                                    <div class="flex-1 border-t border-border" />
+                                </div>
+                            ) : <h3 class={reportHeading()}>FILTERS</h3>}
+                            {rows.map((row) => (
+                                <div class="flex items-start gap-3">
+                                    {row.map((id) => (
+                                        <div class="flex flex-1 min-w-0 items-start gap-3">
+                                            <FilterChoices name={id} label={labels.text(id)} compact={network}
+                                                options={reportChoices(options,id,original.get("config"))}
+                                                loading={!options.present()} selected={config.get("filters").get(id)}
+                                                expanded={expanded == id} expand={(open: bool) => { expanded = open ? id : "" }}
+                                                change={(value: string) => { config = setReportFilter(config,id,jsonStrings(value)) }} />
+                                            {!network ? <button class="mt-1 rounded-lg p-1.5 text-on-surface-faint hover:bg-surface-overlay hover:text-on-surface" ariaLabel={"Remove the "+labels.text(id)+" filter"}
+                                                onClick={() => { expanded = ""; opened = opened.dropKey(id); config = setReportFilter(config,id,[]) }}>
+                                                <icon name="x" class="size-4" />
+                                            </button> : null}
+                                        </div>
+                                    ))}
+                                </div>
+                            ))}
+                            {available.length > 0 ? (
+                                <div class="flex flex-wrap gap-2">
+                                    {available.map((id) => (
+                                        <button ariaLabel={labels.text(id)} class="flex items-center gap-1.5 rounded-full border border-dashed border-border px-3 py-1 text-sm text-on-surface-tertiary hover:border-border-strong"
+                                            onClick={() => { opened = opened.set(id,true) }}>
+                                            <icon name="plus" class="size-3" />
+                                            <span>{labels.text(id)}</span>
+                                        </button>
+                                    ))}
+                                </div>
+                            ) : null}
+                            {network ? <p class="text-[11px] text-on-surface-faint whitespace-normal">VPC, region and zone filters match either end of a flow. The peer is the destination of egress and the source of ingress. Without an account filter, Kubernetes cluster traffic is left out because a cloud flow log already counts it.</p> : null}
+                        </div>
+                        {failure != "" ? <span role="alert" class="text-sm text-danger whitespace-normal">{failure}</span> : null}
+                    </div>
+                    {network ? (
+                        <div class="flex justify-end gap-2 shrink-0 pt-1">
+                            <button class="rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary hover:bg-surface-sunken"
+                                disabled={saving} onClick={cancel}>Cancel</button>
+                            <button class={primary()} disabled={saving} onClick={submit}>{saving ? "Saving…" : "Save"}</button>
+                        </div>
+                    ) : null}
+                </div>
+            </div>
+            {!network ? (
+                <div class="flex gap-3 items-center border-t border-border bg-surface px-6 py-3.5 shrink-0">
+                    <DestinationFolder network={false} folders={folders} draft={draft} change={(id: string) => { draft = draft.set("folderId",id) }} />
+                    <div class="flex gap-2">
+                        <button class="px-3.5 py-2 rounded-lg text-sm text-on-surface-secondary hover:bg-surface-overlay"
+                            disabled={saving} onClick={cancel}>Cancel</button>
+                        <button class="rounded-lg px-4 py-2 text-sm font-medium bg-accent hover:bg-accent-hover text-on-accent disabled:opacity-50"
+                            disabled={saving} onClick={submit}>{saving ? "Saving…" : create ? "Create report" : "Save changes"}</button>
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { signal } from "std/signal"
+    import { contains } from "std/str"
+    import { isoMillis } from "std/time"
+    import {
+        assert,
+        assertContains,
+        assertEq,
+        controlChange,
+        controlClick,
+        controlHtml,
+        controlInput,
+        renderHtml
+    } from "std/testing"
+    import { folderChoices, reportRange, resolveReportChoices } from "./reportLibrary"
+
+    func editorOptions() Json {
+        return Json {
+            providers: [Json { pluginId: "inventory", displayName: "Inventory", status: "inventory_only" }],
+            accounts: [
+                Json { id: "acct", name: "Demo" },
+                Json { id: "pods", name: "Pods", recut: true }
+            ],
+            commitments: [
+                Json { commitmentId: "plan", description: "Reserve", accountId: "acct", kind: "reservation" }
+            ],
+            endpoints: [
+                Json { side: "source", label: "Server", ref: "server" },
+                Json { side: "destination", ref: "internet" },
+                Json { side: "both", ref: "peer" }
+            ],
+            trafficClasses: ["cross_region", "internet_egress"],
+            regions: ["west", "east"]
+        }
+    }
+
+    func editorPaths() Json {
+        return folderChoices([
+            Json { id: "child", name: "Production", parentFolderId: "ops" },
+            Json { id: "ops", name: "Ops", parentFolderId: jsonValue(null) },
+            Json { id: "test", name: "Test", parentFolderId: jsonValue(null) }
+        ])
+    }
+
+    func editorItem() Json {
+        return Json {
+            id: "a/b",
+            name: "Regions",
+            folderId: "child",
+            description: "Transfer by region",
+            config: reportConfig(true)
+        }
+    }
+
+    [test]
+    func pending_options_show_loading_and_hydrated_editor_submits_selected_account() {
+        var initCalls: Json[] = []
+        calls := signal(initCalls)
+        pending := ReportEditor(
+            "test",
+            true,
+            Json {},
+            Json { options: jsonValue(null) },
+            editorPaths(),
+            (job: Json) => { calls.push(job) },
+            () => {}
+        )
+        controlInput(pending, "Name", "Pending")
+        controlClick(pending, "Accounts")
+        assertContains(renderHtml(pending), "Loading values…")
+
+        hydrated := ReportEditor(
+            "test",
+            true,
+            Json {},
+            Json { options: editorOptions() },
+            editorPaths(),
+            (job: Json) => { calls.push(job) },
+            () => {}
+        )
+        controlInput(hydrated, "Name", "Pending")
+        controlClick(hydrated, "Accounts")
+        controlClick(hydrated, "Demo")
+        controlClick(hydrated, "Save")
+        recorded := calls
+        assertEq(recorded.length, 1)
+        assertEq(recorded[0].get("body").text("name"), "Pending")
+        assert(recorded[0].get("body").get("config").get("filters").equivalent(Json { accountIds: ["acct"] }))
+
+        // Cross-org and kind guard contract for deferred report options
+        opened := Json { action: "saved-cost-report", mode: "create", waitingEditor: "draft-A", network: false }
+        loaded := Json {
+            action: "saved-cost-report-options",
+            org: "org-one",
+            waitingEditor: "draft-A",
+            options: editorOptions(),
+            folders: [
+                Json { id: "child", name: "Production", parentFolderId: "ops" },
+                Json { id: "ops", name: "Ops", parentFolderId: jsonValue(null) },
+                Json { id: "test", name: "Test", parentFolderId: jsonValue(null) }
+            ],
+            network: false
+        }
+        resolved := resolveReportChoices(opened, loaded)
+        assert(resolved.get("options").equivalent(editorOptions()))
+        assert(resolved.get("folders").equivalent(editorPaths()))
+    }
+
+    [test]
+    func quarterly_windows_are_available_for_commitments_only() {
+        var initCalls: Json[] = []
+        calls := signal(initCalls)
+        root := ReportEditor(
+            "test",
+            false,
+            Json {},
+            Json { options: editorOptions() },
+            editorPaths(),
+            (job: Json) => { calls.push(job) },
+            () => {}
+        )
+        controlInput(root, "Name", "Quarterly")
+        controlClick(root, "Quarterly")
+        controlClick(root, "Add a description")
+        controlInput(root, "Description", "Long-term report")
+        controlClick(root, "Create report")
+
+        recorded := calls
+        assertEq(recorded.length, 1)
+        assertEq(recorded[0].get("body").get("config").text("granularity"), "quarterly")
+        assertEq(recorded[0].get("body").text("description"), "Long-term report")
+
+        invalid := reportInput(true, Json { name: "Daily" }, reportConfig(true).set("granularity", "quarterly"), "25")
+        assert(invalid.text("error") != "")
+    }
+
+    [test]
+    func editing_network_report_persists_cleared_fields_and_normalized_filters() {
+        var initCalls: Json[] = []
+        calls := signal(initCalls)
+        root := ReportEditor(
+            "test",
+            true,
+            editorItem(),
+            Json { options: editorOptions() },
+            editorPaths(),
+            (job: Json) => { calls.push(job) },
+            () => {}
+        )
+        controlInput(root, "Name", "  Fleet  ")
+        controlInput(root, "Description", "   ")
+        controlChange(root, "Folder", "")
+        controlClick(root, "Sources")
+        controlClick(root, "Server (server)")
+        controlClick(root, "Destinations")
+        controlClick(root, "Internet (internet)")
+        controlClick(root, "Traffic classes")
+        controlClick(root, "Cross-region")
+        controlClick(root, "Direction")
+        controlClick(root, "Egress")
+        controlChange(root, "Show", "bytes")
+        controlChange(root, "Group by", "destination")
+        controlInput(root, "Rows listed", "12")
+        controlClick(root, "Save")
+
+        recorded := calls
+        assertEq(recorded.length, 1)
+        req := recorded[0]
+        assertEq(req.text("method"), "PUT")
+        assertEq(req.text("path"), "/network-flows/reports/a%2Fb")
+        expectedBody := Json {
+            name: "Fleet",
+            description: jsonValue(null),
+            folderId: jsonValue(null),
+            config: reportConfig(true).merge(Json {
+                groupBy: "destination",
+                metric: "bytes",
+                topN: 12,
+                filters: Json {
+                    sourceRefs: ["server"],
+                    destinationRefs: ["internet"],
+                    trafficClasses: ["cross_region"],
+                    directions: ["egress"]
+                }
+            })
+        }
+        assert(req.get("body").equivalent(expectedBody))
+
+        controlClick(root, "Accounts")
+        assertContains(renderHtml(root), "Pods (Kubernetes cluster)")
+    }
+
+    [test]
+    func network_filters_search_labels_and_clear_each_dimension_independently() {
+        var initCalls: Json[] = []
+        calls := signal(initCalls)
+        root := ReportEditor(
+            "test",
+            true,
+            editorItem(),
+            Json { options: editorOptions() },
+            editorPaths(),
+            (job: Json) => { calls.push(job) },
+            () => {}
+        )
+        // Verify search-by-label (not ID) on the mounted account MultiSelectField directly.
+        var pickedAccounts = "[]"
+        accountPicker := MultiSelectField(
+            "report-filter-accountIds",
+            "Accounts",
+            "All accounts",
+            filterOptions(reportChoices(editorOptions(), "accountIds", editorItem().get("config"))),
+            pickedAccounts,
+            true,
+            "",
+            false,
+            200,
+            false,
+            (_open: bool) => {},
+            (next: string) => { pickedAccounts = next }
+        )
+        controlInput(accountPicker, "Filter Accounts", "acct")
+        assertContains(renderHtml(accountPicker), "No matches for")
+        controlInput(accountPicker, "Filter Accounts", " dEmO ")
+        controlClick(accountPicker, "Demo")
+        assertEq(pickedAccounts, "[\"acct\"]")
+
+        controlClick(root, "Accounts")
+        controlClick(root, "Demo")
+        assertContains(renderHtml(root), "Remove Demo")
+
+        controlClick(root, "Pods (Kubernetes cluster)")
+        assertContains(renderHtml(root), "2 selected")
+
+        controlClick(root, "Regions")
+        assert(!contains(renderHtml(root), "aria-label=\"Filter Accounts\""))
+        controlClick(root, "west")
+        controlClick(root, "east")
+        controlClick(root, "Clear")
+        html := renderHtml(root)
+        assert(!contains(html, "Remove west"))
+        assert(!contains(html, "Remove east"))
+
+        controlClick(root, "Save")
+        recorded := calls
+        assertEq(recorded.length, 1)
+        assert(recorded[0].get("body").get("config").get("filters").equivalent(Json {
+            accountIds: ["acct", "pods"]
+        }))
+    }
+
+    [test]
+    func commitment_filter_pills_add_remove_constraints_and_preserve_unavailable_choices() {
+        var initCalls: Json[] = []
+        calls := signal(initCalls)
+        root := ReportEditor(
+            "test",
+            false,
+            Json {},
+            Json { options: editorOptions() },
+            editorPaths(),
+            (job: Json) => { calls.push(job) },
+            () => {}
+        )
+        assertContains(controlHtml(root, "Providers"), "<button")
+        assertContains(controlHtml(root, "Granularity"), "role=\"radiogroup\"")
+        assertContains(controlHtml(root, "Weekly"), "role=\"radio\"")
+
+        controlInput(root, "Name", "Coverage")
+        controlClick(root, "Providers")
+        controlClick(root, "report-filter-providers")
+        assertContains(renderHtml(root), "Inventory (holdings only, not measurable)")
+        controlClick(root, "Inventory (holdings only, not measurable)")
+
+        controlClick(root, "Commitments")
+        controlClick(root, "report-filter-commitmentIds")
+        assertContains(renderHtml(root), "Reserve · Demo · Reservations")
+        controlClick(root, "Reserve · Demo · Reservations")
+        controlClick(root, "Remove the Providers filter")
+        controlChange(root, "Chart metric", "utilization")
+        controlClick(root, "Create report")
+
+        recorded := calls
+        assertEq(recorded.length, 1)
+        expectedReq := Json {
+            method: "POST",
+            path: "/commitments/reports",
+            body: Json {
+                name: "Coverage",
+                description: jsonValue(null),
+                folderId: jsonValue(null),
+                config: reportConfig(false).merge(Json {
+                    metric: "utilization",
+                    filters: Json { commitmentIds: ["plan"] }
+                })
+            }
+        }
+        assert(recorded[0].equivalent(expectedReq))
+
+        var initOldCalls: Json[] = []
+        oldCalls := signal(initOldCalls)
+        oldRoot := ReportEditor(
+            "test",
+            false,
+            editorItem().set("config", reportConfig(false).set("filters", Json { regions: ["old-region"] })),
+            Json { options: editorOptions() },
+            editorPaths(),
+            (job: Json) => { oldCalls.push(job) },
+            () => {}
+        )
+        controlClick(oldRoot, "Remove old-region")
+        controlClick(oldRoot, "Regions")
+        assertContains(renderHtml(oldRoot), "old-region")
+        controlClick(oldRoot, "old-region")
+        controlClick(oldRoot, "Save changes")
+        assert(oldCalls[0].get("body").get("config").get("filters").equivalent(Json {
+            regions: ["old-region"]
+        }))
+    }
+
+    [test]
+    func custom_windows_use_default_duration_with_invalid_edits_blocked_locally() {
+        for network in [true, false] {
+            rng := reportRange(network, "custom")
+            span := (isoMillis(rng.text("to")) - isoMillis(rng.text("from"))) / 86400000
+            assertEq(span, network ? 29 : 89)
+
+            var initCalls: Json[] = []
+            calls := signal(initCalls)
+            root := ReportEditor(
+                "test",
+                network,
+                Json {},
+                Json { options: editorOptions() },
+                editorPaths(),
+                (job: Json) => { calls.push(job) },
+                () => {}
+            )
+            saveLabel := network ? "Save" : "Create report"
+            controlClick(root, saveLabel)
+            assertContains(renderHtml(root), "Enter a report name")
+
+            controlInput(root, "Name", "Daily")
+            controlChange(root, "Date range", "custom")
+            controlInput(root, "From", "2026-06-01")
+            controlInput(root, "To", "2026-04-01")
+            controlClick(root, saveLabel)
+            assertContains(renderHtml(root), "Choose a date range")
+            assertEq(calls.length, 0)
+
+            controlInput(root, "To", "2026-06-28")
+            controlClick(root, saveLabel)
+            assertEq(calls.length, 1)
+            assert(calls[0].get("body").get("config").get("dateRange").equivalent(Json {
+                kind: "absolute",
+                from: "2026-06-01",
+                to: "2026-06-28"
+            }))
+        }
+    }
+
+    [test]
+    func failed_save_preserves_draft_disables_repeat_submission_and_honors_cancel() {
+        var initCalls: Json[] = []
+        calls := signal(initCalls)
+        var initCancelled: bool[] = []
+        cancelled := signal(initCancelled)
+
+        denied := ReportEditor(
+            "test",
+            false,
+            Json { name: "Do not lose" },
+            Json { options: editorOptions(), problem: "You do not have permission." },
+            editorPaths(),
+            (job: Json) => { calls.push(job) },
+            () => { cancelled.push(true) }
+        )
+        assertContains(renderHtml(denied), "You do not have permission.")
+        assertContains(controlHtml(denied, "Name"), "Do not lose")
+
+        busy := ReportEditor(
+            "test",
+            false,
+            Json { name: "Do not lose" },
+            Json { options: editorOptions(), saving: true },
+            editorPaths(),
+            (job: Json) => { calls.push(job) },
+            () => { cancelled.push(true) }
+        )
+        assertContains(controlHtml(busy, "Saving…"), " disabled")
+        controlClick(busy, "Saving…")
+        assertEq(calls.length, 0)
+
+        controlClick(denied, "Cancel")
+        assertEq(cancelled, [true])
+
+        fresh := ReportEditor(
+            "test",
+            false,
+            Json {},
+            Json { options: editorOptions() },
+            editorPaths(),
+            (job: Json) => {},
+            () => {}
+        )
+        assert(!contains(renderHtml(fresh), "Do not lose"))
+    }
+}

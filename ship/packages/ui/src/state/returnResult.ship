@@ -1,0 +1,49 @@
+import { join, split } from "std/str"
+import { includes } from "std/collections"
+import { queryParam } from "std/router"
+
+// Installing the GitHub App or the Slack app comes back here with
+// ?github=<result> or ?slack=<result>.
+
+func githubMessage(result: string) string {
+    if result == "" { return "" }
+    if result == "connected" { return "GitHub connected. Your repositories are now available in the repo picker." }
+    if result == "requested" { return "GitHub install requested. An owner of the GitHub organization has to approve the installation before repositories show up." }
+    return "GitHub connection failed. The install couldn't be completed. Try connecting again."
+}
+
+func slackMessage(result: string) string {
+    if result == "connected" { return "Slack workspace connected." }
+    if result == "cancelled" { return "Slack install was cancelled." }
+    if result == "linked" { return "Your Slack account is linked. You can now run /infrawrench commands and decide approvals from Slack." }
+    return result == "error" ? "The Slack install didn't complete. Try connecting again." : ""
+}
+
+export func returnMessage(address: string) string {
+    github := githubMessage(queryParam(address, "github"))
+    return github != "" ? github : slackMessage(queryParam(address, "slack"))
+}
+
+// The address without the result, so that a reload doesn't tell it again.
+export func withoutReturnResult(address: string) string {
+    parts := split(address, "?")
+    if parts.length < 2 || returnMessage(address) == "" { return address }
+    var kept: string[] = []
+    for pair in split(parts[1], "&") { if !includes(["github", "slack"], split(pair, "=")[0]) { kept.push(pair) } }
+    return parts[0] + (kept.length == 0 ? "" : "?" + join(kept, "&"))
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func an_install_result_is_told_once_and_leaves_the_rest_of_the_address() {
+        assertEq(withoutReturnResult("/org/o/agents?github=connected"), "/org/o/agents")
+        assertEq(withoutReturnResult("/org/o/agents?tab=a&github=error&b=1"), "/org/o/agents?tab=a&b=1")
+        assertEq(withoutReturnResult("/org/o/settings/paging?slack=linked"), "/org/o/settings/paging")
+        assertEq(withoutReturnResult("/org/o/costs?a=1"), "/org/o/costs?a=1")
+        assertEq(returnMessage("/org/o/agents"), "")
+        assert(returnMessage("/?github=anything") != returnMessage("/?github=connected"))
+    }
+}

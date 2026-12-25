@@ -1,0 +1,341 @@
+import { jsonValue } from "std/json"
+import { substring, padStart, stripSuffix, len } from "std/str"
+import { round, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { Dict, dict, sorted } from "std/collections"
+import { compareLabels } from "std/intl"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { cloudGet, cloudItems } from "./api"
+import { listStacks, orgSlugOf, resolveOrg } from "./account"
+
+func round2(n: number) number {
+    return round(n * 100) / 100
+}
+
+export func monthStartsInRange(fromDate: string, toDate: string, today: string) string[] {
+    endDate := toDate < today ? toDate : today
+    var out: string[] = []
+    if len(fromDate) < 10 || len(endDate) < 10 { return out }
+    var year = parseNumber(substring(fromDate, 0, 4))
+    var month = parseNumber(substring(fromDate, 5, 7))
+    if substring(fromDate, 8, 10) != "01" {
+        month = month + 1
+        if month > 12 {
+            month = 1
+            year = year + 1
+        }
+    }
+    var guard = 0
+    for guard < 1200 {
+        day := "" + year + "-" + padStart("" + month, 2, "0") + "-01"
+        if day > endDate { break }
+        out.push(day)
+        month = month + 1
+        if month > 12 {
+            month = 1
+            year = year + 1
+        }
+        guard = guard + 1
+    }
+    return out
+}
+
+export func fetchBilledUsage(
+    ctx: Json,
+    httpService: HttpHostServices,
+    orgSlug: string,
+    monthStart: string,
+    refusalMeansNoBill: bool
+) Json {
+    path := "/orgs/" + pathEncode(orgSlug) + "/billed-usage"
+    monthNum := parseNumber(substring(monthStart, 5, 7))
+    yearNum := parseNumber(substring(monthStart, 0, 4))
+    res := cloudGet(ctx, httpService, path, Json { month: monthNum, year: yearNum })
+    if !res.flag("ok") {
+        st := res.num("status")
+        if st == 401 || st == 403 {
+            return Json {
+                ok: false,
+                status: st,
+                isSetupError: true,
+                error: "This access policy token cannot read billed usage. Add the orgs:read scope (or org-billing-info:read) to its access policy."
+            }
+        }
+        if refusalMeansNoBill && (st == 400 || st == 404) {
+            return Json { ok: true, items: [] }
+        }
+        return Json { ok: false, status: st, error: res.text("error") }
+    }
+    checked := cloudItems(res.get("body"), path)
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, error: checked.text("error"), incompleteList: true }
+    }
+    return Json { ok: true, items: checked.get("items") }
+}
+
+export func splitAmount(total: number, weights: number[]) number[] {
+    if weights.length == 0 { return [] }
+    var sumWeights = 0
+    for w in weights {
+        if w > 0 { sumWeights = sumWeights + w }
+    }
+    var raw: number[] = []
+    var rounded: number[] = []
+    var roundedSum = 0
+    for w in weights {
+        r := sumWeights > 0 ? (total * (w > 0 ? w : 0)) / sumWeights : total / weights.length
+        raw.push(r)
+        rd := round2(r)
+        rounded.push(rd)
+        roundedSum = roundedSum + rd
+    }
+    diff := round2(round2(total) - roundedSum)
+    if diff != 0 {
+        var largest = 0
+        var i = 1
+        for i < raw.length {
+            if raw[i] > raw[largest] { largest = i }
+            i = i + 1
+        }
+        rounded[largest] = round2(rounded[largest] + diff)
+    }
+    return rounded
+}
+
+func buildStackIndex(stacks: Json[]) Dict<Json> {
+    var out = dict<Json>()
+    for s in stacks {
+        idVal := s.get("id")
+        slug := s.text("slug")
+        if !idVal.present() || slug == "" { continue }
+        var entry = Json { slug }
+        if s.text("regionSlug") != "" {
+            entry = entry.set("region", jsonValue(s.text("regionSlug")))
+        }
+        out.put(idVal.asText(), entry)
+    }
+    return out
+}
+
+export func aggregateRows(rows: Json[]) Json[] {
+    var order: string[] = []
+    var byKey = dict<Json>()
+    for row in rows {
+        key := row.text("date") + "|" + row.text("service") + "|" + row.text("region") + "|" + row.text("resourceId") + "|" + row.text("usageUnit")
+        if !byKey.has(key) {
+            order.push(key)
+            byKey.put(key, row)
+            continue
+        }
+        existing := byKey.getOr(key, Json {})
+        var updated = existing.set("amount", jsonValue(round2(existing.num("amount") + row.num("amount"))))
+        if row.get("usageAmount").kind() == "number" {
+            prev := existing.get("usageAmount").kind() == "number" ? existing.num("usageAmount") : 0
+            updated = updated.set("usageAmount", jsonValue(prev + row.num("usageAmount")))
+        }
+        byKey.put(key, updated)
+    }
+    var out: Json[] = []
+    for key in order {
+        out.push(byKey.getOr(key, Json {}))
+    }
+    return out
+}
+
+export func rowsForMonth(monthStart: string, items: Json[], stacks: Dict<Json>) Json[] {
+    var rows: Json[] = []
+    for item in items {
+        service := item.text("dimensionName") != "" ? item.text("dimensionName") : (item.text("dimensionId") != "" ? item.text("dimensionId") : "Other")
+        amountDue := item.get("amountDue").kind() == "number" ? item.num("amountDue") : 0
+        unit := item.text("unit")
+        var usages: Json[] = []
+        for u in item.rows("usages") {
+            tu := u.get("totalUsage").kind() == "number" ? u.num("totalUsage") : 0
+            ac := u.get("attributedCost").kind() == "number" ? u.num("attributedCost") : 0
+            if tu > 0 || ac != 0 {
+                usages.push(u)
+            }
+        }
+        if usages.length == 0 {
+            totalUsageVal := item.get("totalUsage")
+            hasUsage := totalUsageVal.kind() == "number" && totalUsageVal.asNum() != 0
+            if amountDue == 0 && !hasUsage { continue }
+            var row = Json {
+                date: monthStart,
+                service,
+                currency: "USD",
+                amount: round2(amountDue)
+            }
+            if totalUsageVal.kind() == "number" {
+                row = row.set("usageAmount", totalUsageVal)
+            }
+            if unit != "" {
+                row = row.set("usageUnit", jsonValue(unit))
+            }
+            rows.push(row)
+            continue
+        }
+        var attributed: number[] = []
+        var useAttributed = false
+        var usageWeights: number[] = []
+        for u in usages {
+            ac := u.get("attributedCost").kind() == "number" ? u.num("attributedCost") : 0
+            attributed.push(ac)
+            if ac != 0 { useAttributed = true }
+            tu := u.get("totalUsage").kind() == "number" ? u.num("totalUsage") : 0
+            usageWeights.push(tu)
+        }
+        amounts := splitAmount(amountDue, useAttributed ? attributed : usageWeights)
+        var i = 0
+        for u in usages {
+            stackIdVal := u.get("stackId")
+            hasRef := stackIdVal.present() && stacks.has(stackIdVal.asText())
+            ref := hasRef ? stacks.getOr(stackIdVal.asText(), Json {}) : Json {}
+            slug := hasRef ? ref.text("slug") : stripSuffix(u.text("stackName"), ".grafana.net")
+            var row = Json {
+                date: monthStart,
+                service,
+                currency: "USD",
+                amount: amounts[i]
+            }
+            if hasRef && ref.text("region") != "" {
+                row = row.set("region", jsonValue(ref.text("region")))
+            }
+            if slug != "" {
+                row = row.set("resourceId", jsonValue(slug))
+                row = row.set("tags", Json { stack: slug })
+            }
+            if u.get("totalUsage").kind() == "number" {
+                row = row.set("usageAmount", u.get("totalUsage"))
+            }
+            if unit != "" {
+                row = row.set("usageUnit", jsonValue(unit))
+            }
+            rows.push(row)
+            i = i + 1
+        }
+    }
+    return aggregateRows(rows)
+}
+
+func stacksOrNone(ctx: Json, httpService: HttpHostServices, orgSlugCred: string, cache: Dict<Json>) Json {
+    res := listStacks(ctx, httpService, orgSlugCred, cache)
+    if !res.flag("ok") {
+        if res.flag("incompleteList") { return res }
+        return Json { ok: true, items: [] }
+    }
+    return res
+}
+
+export func fetchGrafanaCostData(
+    ctx: Json,
+    httpService: HttpHostServices,
+    orgSlugCred: string,
+    costRange: Json,
+    nowMs: number,
+    cache: Dict<Json>
+) Json {
+    today := substring(isoFromMillis(nowMs > 0 ? nowMs : now()), 0, 10)
+    months := monthStartsInRange(costRange.text("fromDate"), costRange.text("toDate"), today)
+    if months.length == 0 { return Json { ok: true, rows: [] } }
+
+    slugRes := orgSlugOf(ctx, httpService, orgSlugCred, cache)
+    if !slugRes.flag("ok") { return slugRes }
+    slug := slugRes.text("slug")
+
+    orgRes := resolveOrg(ctx, httpService, orgSlugCred, cache)
+    if !orgRes.flag("ok") { return orgRes }
+    createdAt := orgRes.get("org").text("createdAt")
+    firstMonth := len(createdAt) >= 7 ? substring(createdAt, 0, 7) + "-01" : ""
+
+    stacksRes := stacksOrNone(ctx, httpService, orgSlugCred, cache)
+    if !stacksRes.flag("ok") { return stacksRes }
+    stackMap := buildStackIndex(stacksRes.rows("items"))
+
+    var allRows: Json[] = []
+    for month in months {
+        beforeOrg := firstMonth != "" && month < firstMonth
+        usageRes := fetchBilledUsage(ctx, httpService, slug, month, beforeOrg)
+        if !usageRes.flag("ok") { return usageRes }
+        for r in rowsForMonth(month, usageRes.rows("items"), stackMap) {
+            allRows.push(r)
+        }
+    }
+    return Json { ok: true, rows: allRows }
+}
+
+export func fetchBillSummary(
+    ctx: Json,
+    httpService: HttpHostServices,
+    orgSlugCred: string,
+    nowMs: number,
+    cache: Dict<Json>
+) Json {
+    iso := isoFromMillis(nowMs > 0 ? nowMs : now())
+    monthPrefix := substring(iso, 0, 7)
+    month := monthPrefix + "-01"
+
+    slugRes := orgSlugOf(ctx, httpService, orgSlugCred, cache)
+    if !slugRes.flag("ok") { return slugRes }
+    slug := slugRes.text("slug")
+
+    usageRes := fetchBilledUsage(ctx, httpService, slug, month, true)
+    if !usageRes.flag("ok") { return usageRes }
+    items := usageRes.rows("items")
+
+    stacksRes := stacksOrNone(ctx, httpService, orgSlugCred, cache)
+    if !stacksRes.flag("ok") { return stacksRes }
+    stackMap := buildStackIndex(stacksRes.rows("items"))
+
+    var byStack = dict<number>()
+    for row in rowsForMonth(month, items, stackMap) {
+        rid := row.text("resourceId")
+        if rid == "" { continue }
+        prev := byStack.getOr(rid, 0)
+        byStack.put(rid, round2(prev + row.num("amount")))
+    }
+
+    var products: Json[] = []
+    var totalSum = 0
+    var periodStart = ""
+    var periodEnd = ""
+    for item in items {
+        if periodStart == "" && item.text("periodStart") != "" { periodStart = item.text("periodStart") }
+        if periodEnd == "" && item.text("periodEnd") != "" { periodEnd = item.text("periodEnd") }
+        prodName := item.text("dimensionName") != "" ? item.text("dimensionName") : (item.text("dimensionId") != "" ? item.text("dimensionId") : "Other")
+        amt := round2(item.get("amountDue").kind() == "number" ? item.num("amountDue") : 0)
+        totalSum = totalSum + amt
+        var p = Json {
+            product: prodName,
+            unit: item.text("unit"),
+            amount: amt
+        }
+        if item.text("dimensionId") != "" { p = p.set("dimensionId", jsonValue(item.text("dimensionId"))) }
+        if item.get("totalUsage").kind() == "number" { p = p.set("usage", item.get("totalUsage")) }
+        if item.get("includedUsage").kind() == "number" { p = p.set("included", item.get("includedUsage")) }
+        if item.get("overage").kind() == "number" { p = p.set("overage", item.get("overage")) }
+        products.push(p)
+    }
+    sortedProducts := sorted(products, (a: Json, b: Json) => {
+        diff := b.num("amount") - a.num("amount")
+        if diff != 0 { return diff }
+        return compareLabels(a.text("product"), b.text("product"))
+    })
+
+    var stackEntries: Json[] = []
+    for st in byStack.keys() {
+        stackEntries.push(Json { stack: st, amount: byStack.getOr(st, 0) })
+    }
+    sortedStacks := sorted(stackEntries, (a: Json, b: Json) => b.num("amount") - a.num("amount"))
+
+    var summary = Json {
+        month: monthPrefix,
+        total: round2(totalSum),
+        products: sortedProducts,
+        stacks: sortedStacks
+    }
+    if periodStart != "" { summary = summary.set("periodStart", jsonValue(periodStart)) }
+    if periodEnd != "" { summary = summary.set("periodEnd", jsonValue(periodEnd)) }
+    return Json { ok: true, summary }
+}

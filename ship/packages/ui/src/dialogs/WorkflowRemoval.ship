@@ -1,0 +1,72 @@
+import { readJson, jsonField } from "std/json"
+import { uuid } from "std/crypto"
+import { Workspace } from "../state/Workspace"
+import { performWorkflowAction, updateWorkflowSecret } from "../routes/WorkflowActions"
+
+func canRemove(app: Workspace, id: string, name: string, secret: bool) bool {
+    if id == "" || app.workflow.running != "" || app.workflow.busy || app.secrets.busy { return false }
+    if secret {
+        if app.secrets.request != app.workflow.selectedId || app.secrets.ids == "" { return false }
+        for item in app.secrets.items {
+            if jsonField(item,"id") == id && jsonField(item,"name") == name { return true }
+        }
+    } else if app.workflow.selectedId == id {
+        for item in app.workflow.rows {
+            if item.id == id && item.name == name { return true }
+        }
+    }
+    return false
+}
+
+export func requestRemoval(app: Workspace, id: string, name: string, secret: bool) {
+    if app.dialog.kind != "" || !canRemove(app,id,name,secret) { return }
+    target := Json { id, name, secret, workflow: app.workflow.selectedId, revision: "" + app.workflow.revision }
+    app.dialog.payload = target.encode()
+    app.dialog.instance = uuid()
+    app.dialog.kind = "workflow-removal"
+}
+
+// Read the target once before dismissing the dialog. Component bindings
+// derived from the dialog payload change when its owner clears the payload.
+func finishRemoval(app: Workspace, instance: string, confirmed: bool) {
+    if app.dialog.kind != "workflow-removal" || app.dialog.instance != instance { return }
+    target := readJson(app.dialog.payload)
+    app.dialog.kind = ""
+    app.dialog.instance = ""
+    app.dialog.payload = ""
+    if !confirmed || target.text("workflow") != app.workflow.selectedId { return }
+    if target.text("revision") != "" + app.workflow.revision { return }
+    id := target.text("id")
+    secret := target.flag("secret")
+    if !canRemove(app,id,target.text("name"),secret) { return }
+    if secret {
+        updateWorkflowSecret(app,"delete",id,"","")
+    } else {
+        performWorkflowAction(app,"delete",id,"","",false,"","[]","")
+    }
+}
+
+export func WorkflowRemoval(app: Workspace, instance: string) {
+    target := readJson(app.dialog.payload)
+    return (
+        <RemovalPrompt secret={target.flag("secret")} name={target.text("name")}
+            answer={(confirmed: bool) => { finishRemoval(app,instance,confirmed) }} />
+    )
+}
+
+export func RemovalPrompt(secret: bool, name: string, answer: (confirmed: bool) => void) {
+    title := secret ? "Delete workflow secret" : "Delete workflow"
+    question := title + " \"" + name + "\"? " + (secret ? "It will be unassigned from workflows." : "This cannot be undone.")
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { answer(false) }} />
+            <div class="relative w-full max-w-md bg-surface rounded-xl border border-border p-6 flex flex-col gap-4">
+                <span class="text-sm whitespace-normal break-words">{question}</span>
+                <div class="flex justify-end gap-2">
+                    <button autoFocus class="px-3 py-1.5 text-sm border border-border-strong rounded-lg" onClick={() => { answer(false) }}>Cancel</button>
+                    <button class="px-3 py-1.5 text-sm text-danger border border-danger rounded-lg" onClick={() => { answer(true) }}>Confirm deletion</button>
+                </div>
+            </div>
+        </div>
+    )
+}

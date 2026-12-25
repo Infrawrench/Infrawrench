@@ -1,0 +1,305 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, split, join, len, substring, startsWith, endsWith, stripPrefix, stripSuffix, trimEndChars, contains, replace } from "std/str"
+import { now } from "std/time"
+import { resolveUrl } from "std/url"
+import { fromBase64, utf8 } from "std/bytes"
+import { testPattern, findMatches } from "std/regex"
+import { Dict } from "std/collections"
+import { fetchOnce } from "std/host"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func normaliseEndpoint(raw: string) Json {
+    var v = toLower(trim(raw))
+    if v == "" {
+        return Json {
+            ok: false,
+            error: "Spacelift plugin: enter your account name or GraphQL endpoint"
+        }
+    }
+    if startsWith(v, "https://") {
+        v = stripPrefix(v, "https://")
+    } else if startsWith(v, "http://") {
+        v = stripPrefix(v, "http://")
+    }
+    if endsWith(v, "/graphql/") {
+        v = stripSuffix(v, "/graphql/")
+    } else if endsWith(v, "/graphql") {
+        v = stripSuffix(v, "/graphql")
+    }
+    v = trimEndChars(v, "/")
+    if testPattern("^[a-z0-9][a-z0-9-]*$", "", v) {
+        v = v + ".app.spacelift.io"
+    }
+    if !testPattern("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:\\d{1,5})?$", "", v) {
+        return Json {
+            ok: false,
+            error: "Spacelift plugin: \"" + raw + "\" is not an account name or hostname"
+        }
+    }
+    return Json { ok: true, value: "https://" + v + "/graphql" }
+}
+
+export func webBase(endpoint: string) string {
+    return endsWith(endpoint, "/graphql") ? stripSuffix(endpoint, "/graphql") : endpoint
+}
+
+export func accountName(endpoint: string) string {
+    parsed := resolveUrl(endpoint, "")
+    if parsed.kind() != "object" { return "" }
+    host := parsed.text("hostname")
+    parts := split(host, ".")
+    return parts.length > 0 ? parts[0] : ""
+}
+
+export func validateSpaceliftServerCredentials(credentials: Json) string {
+    norm := normaliseEndpoint(credentials.text("endpoint"))
+    if !norm.flag("ok") {
+        return norm.text("error")
+    }
+    parsed := resolveUrl(norm.text("value"), "")
+    if parsed.kind() != "object" {
+        return "Invalid Spacelift endpoint URL"
+    }
+    host := toLower(parsed.text("hostname"))
+    if testPattern("^\\d+\\.\\d+\\.\\d+\\.\\d+$", "", host) ||
+        host == "localhost" ||
+        testPattern("\\.(localhost|local|internal)$", "", host) {
+        return "The Spacelift endpoint is a private address. Infrawrench cloud only connects to public hostnames; use the desktop app or a bastion for a private install."
+    }
+    return ""
+}
+
+func jwtExpiry(jwt: string) number {
+    parts := split(jwt, ".")
+    if parts.length >= 2 {
+        var b64 = replace(replace(parts[1], "-", "+"), "_", "/")
+        rem := len(b64) % 4
+        if rem == 2 { b64 = b64 + "==" }
+        else if rem == 3 { b64 = b64 + "=" }
+        decoded := fromBase64(b64)
+        if decoded.present() {
+            parsed := readJson(decoded.text())
+            if parsed.kind() == "object" && parsed.get("exp").kind() == "number" {
+                return parsed.num("exp") * 1000
+            }
+        }
+    }
+    return now() + 50 * 60 * 1000
+}
+
+export func statusForErrors(errors: Json[]) number {
+    var parts: string[] = []
+    for e in errors {
+        ext := e.get("extensions")
+        code := ext.kind() == "object" ? ext.text("code") : ""
+        parts.push(code + " " + e.text("message"))
+    }
+    text := toLower(join(parts, " "))
+    if testPattern("unauthori[sz]ed|unauthenticated|invalid token|jwt", "", text) { return 401 }
+    if testPattern("forbidden|permission|not allowed|access denied", "", text) { return 403 }
+    if testPattern("not found|does not exist|could not find", "", text) { return 404 }
+    if testPattern("rate limit|too many", "", text) { return 429 }
+    return 400
+}
+
+func postRaw(endpoint: string, caCert: string, httpService: HttpHostServices, bodyObj: Json, bearer: string) Json {
+    var headers = Json {
+        "Content-Type": "application/json",
+        Accept: "application/json"
+    }
+    if bearer != "" {
+        headers = headers.set("Authorization", jsonValue("Bearer " + bearer))
+    }
+    payload := bodyObj.encode()
+
+    if httpService.request != null {
+        var req = Json {
+            url: endpoint,
+            method: "POST",
+            headers,
+            body: payload
+        }
+        if caCert != "" {
+            req = req.set("caCert", jsonValue(caCert))
+        }
+        res := httpService.request(req)
+        if !res.present() {
+            return Json { ok: false, status: 0, text: "", error: "Spacelift network error" }
+        }
+        return Json { ok: true, status: res.num("status"), text: res.text("body") }
+    }
+
+    res := fetchOnce(Json {
+        url: endpoint,
+        method: "POST",
+        headers,
+        bodyBase64: utf8(payload).base64(),
+        maxBytes: 16777216,
+        timeoutMs: 60000
+    })
+    if !res.present() {
+        return Json { ok: false, status: 0, text: "", error: "Spacelift network error" }
+    }
+    bytes := fromBase64(res.text("bodyBase64"))
+    return Json {
+        ok: true,
+        status: res.num("status"),
+        text: bytes.present() ? bytes.text() : ""
+    }
+}
+
+func parseGql(status: number, text: string, what: string) Json {
+    if status < 200 || status >= 300 {
+        snippet := len(text) > 500 ? substring(text, 0, 500) : text
+        return Json {
+            ok: false,
+            status,
+            error: "Spacelift API error " + status + " for " + what + ": " + snippet
+        }
+    }
+    parsed := readJson(text)
+    if !parsed.exists() || parsed.kind() != "object" {
+        return Json {
+            ok: false,
+            status: 502,
+            error: "Spacelift API returned a non-JSON answer for " + what
+        }
+    }
+    errs := parsed.rows("errors")
+    if errs.length > 0 {
+        var msgs: string[] = []
+        for e in errs {
+            msgs.push(e.text("message"))
+        }
+        return Json {
+            ok: false,
+            status: statusForErrors(errs),
+            error: "Spacelift API error for " + what + ": " + join(msgs, "; ")
+        }
+    }
+    return Json { ok: true, status, data: parsed.get("data") }
+}
+
+export func exchangeToken(
+    endpoint: string,
+    keyId: string,
+    keySecret: string,
+    caCert: string,
+    jwtCache: Dict<Json>,
+    httpService: HttpHostServices,
+    force: bool
+) Json {
+    if !force && jwtCache.has("jwt") {
+        cached := jwtCache.getOr("jwt", Json {})
+        if cached.text("token") != "" && cached.num("expiresAt") - 60000 > now() {
+            return Json { ok: true, token: cached.text("token") }
+        }
+    }
+    postRes := postRaw(
+        endpoint,
+        caCert,
+        httpService,
+        Json {
+            query: "mutation GetSpaceliftToken($id: ID!, $secret: String!) { apiKeyUser(id: $id, secret: $secret) { jwt } }",
+            variables: Json { id: keyId, secret: keySecret }
+        },
+        ""
+    )
+    if !postRes.flag("ok") {
+        return Json { ok: false, status: 0, error: postRes.text("error") }
+    }
+    parsed := parseGql(postRes.num("status"), postRes.text("text"), "apiKeyUser")
+    if !parsed.flag("ok") { return parsed }
+    apiKeyUser := parsed.get("data").get("apiKeyUser")
+    jwt := apiKeyUser.kind() == "object" ? apiKeyUser.text("jwt") : ""
+    if jwt == "" {
+        return Json {
+            ok: false,
+            status: 401,
+            error: "Spacelift rejected the API key: check the key ID and secret, and that the key is a secret-based key."
+        }
+    }
+    jwtCache.put("jwt", Json { token: jwt, expiresAt: jwtExpiry(jwt) })
+    return Json { ok: true, token: jwt }
+}
+
+export func gqlRequest(
+    endpoint: string,
+    keyId: string,
+    keySecret: string,
+    caCert: string,
+    jwtCache: Dict<Json>,
+    httpService: HttpHostServices,
+    name: string,
+    query: string,
+    variables: Json
+) Json {
+    tokRes := exchangeToken(endpoint, keyId, keySecret, caCert, jwtCache, httpService, false)
+    if !tokRes.flag("ok") { return tokRes }
+    var bearer = tokRes.text("token")
+    vars := variables.kind() == "object" ? variables : Json {}
+    var postRes = postRaw(endpoint, caCert, httpService, Json { query, variables: vars }, bearer)
+    if !postRes.flag("ok") {
+        return Json { ok: false, status: 0, error: postRes.text("error") }
+    }
+    st := postRes.num("status")
+    txt := postRes.text("text")
+    unauthorized := st == 401 ||
+        (st == 200 && contains(txt, "\"errors\"") && testPattern("unauthori[sz]ed|unauthenticated", "i", txt))
+    if unauthorized {
+        tokRes2 := exchangeToken(endpoint, keyId, keySecret, caCert, jwtCache, httpService, true)
+        if !tokRes2.flag("ok") { return tokRes2 }
+        bearer = tokRes2.text("token")
+        postRes = postRaw(endpoint, caCert, httpService, Json { query, variables: vars }, bearer)
+        if !postRes.flag("ok") {
+            return Json { ok: false, status: 0, error: postRes.text("error") }
+        }
+    }
+    return parseGql(postRes.num("status"), postRes.text("text"), name)
+}
+
+export func stripAnsi(s: string) string {
+    var out = s
+    matches := findMatches("\u001b\\[[0-9;?]*[A-Za-z]", "", out).list()
+    for m in matches {
+        parts := m.list()
+        if parts.length > 0 {
+            out = replace(out, parts[0].asText(), "")
+        }
+    }
+    return out
+}
+
+export func downloadStateText(httpService: HttpHostServices, url: string) Json {
+    if httpService.request != null {
+        res := httpService.request(Json {
+            url,
+            method: "GET",
+            headers: Json {}
+        })
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "State download failed" }
+        }
+        st := res.num("status")
+        if st < 200 || st >= 300 {
+            return Json { ok: false, status: st, error: "State download failed (" + st + ")" }
+        }
+        return Json { ok: true, body: res.text("body") }
+    }
+    res := fetchOnce(Json {
+        url,
+        method: "GET",
+        headers: Json {},
+        maxBytes: 67108864,
+        timeoutMs: 60000
+    })
+    if !res.present() {
+        return Json { ok: false, status: 0, error: "State download failed" }
+    }
+    st := res.num("status")
+    if st < 200 || st >= 300 {
+        return Json { ok: false, status: st, error: "State download failed (" + st + ")" }
+    }
+    bytes := fromBase64(res.text("bodyBase64"))
+    return Json { ok: true, body: bytes.present() ? bytes.text() : "" }
+}

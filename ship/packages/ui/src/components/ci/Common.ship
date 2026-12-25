@@ -1,0 +1,26 @@
+import { jsonField } from "std/json"
+
+export func card() string {
+    return "flex flex-col shrink-0 rounded border border-border bg-surface-raised p-4 gap-3"
+}
+export func subtitle() string { return "text-sm font-semibold text-on-surface" }
+export func field() string {
+    return "rounded border border-border bg-surface px-2 py-1 text-xs text-on-surface placeholder:text-on-surface-faint"
+}
+export func secondary() string {
+    return "rounded border border-border px-2.5 py-1 text-xs text-on-surface hover:bg-surface-sunken disabled:opacity-50 shrink-0"
+}
+export func primary() string {
+    return "rounded bg-accent px-3 py-1 text-xs text-on-accent disabled:opacity-50 hover:bg-accent-hover shrink-0"
+}
+export func link() string { return "text-xs text-accent hover:underline disabled:opacity-50 shrink-0" }
+export func danger() string { return "text-xs text-danger hover:underline disabled:opacity-50 shrink-0" }
+export func Warning(text: string) {
+    return <p role="status" class="rounded border px-3 py-2 text-xs border-warning/40 bg-warning/10 text-on-surface whitespace-normal">{text}</p>
+}
+export func Issue(text: string) {
+    return <p role="alert" class="text-xs text-danger whitespace-normal">{text}</p>
+}
+export func Pending() {
+    return <p role="status" class="text-xs text-on-surface-faint">Loading…</p>
+}

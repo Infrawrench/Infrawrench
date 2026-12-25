@@ -1,0 +1,133 @@
+import { jsonValue } from "std/json"
+import {
+    appendQuery,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+const STATS_BASE = "https://stats.wasabisys.com"
+const WAC_BASE = "https://partner.wasabisys.com"
+const STATS_PAGE_SIZE = 100
+
+func cleanQuery(query: Json) Json {
+    if !query.present() || query.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in query.keys() {
+        v := query.get(k)
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        out = out.set(k, v)
+    }
+    return out
+}
+
+func jsonCall(
+    ctx: Json,
+    vendor: string,
+    baseUrl: string,
+    path: string,
+    auth: string,
+    method: string,
+    query: Json,
+    body: Json,
+    http: HttpHostServices
+) Json {
+    fullPath := appendQuery(path, cleanQuery(query))
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor,
+        url: baseUrl + fullPath,
+        errorPath: path,
+        method: method != "" ? method : "GET",
+        headers: Json {
+            Accept: "application/json",
+            Authorization: auth
+        },
+        body: encodedBody,
+        caCert: ctx.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, http)
+}
+
+export func statsFetch(ctx: Json, path: string, query: Json, http: HttpHostServices) Json {
+    auth := ctx.text("accessKey") + ":" + ctx.text("secretKey")
+    return jsonCall(ctx, "Wasabi Stats", STATS_BASE, path, auth, "GET", query, jsonValue(null), http)
+}
+
+export func wacFetch(ctx: Json, path: string, method: string, query: Json, body: Json, http: HttpHostServices) Json {
+    wacKey := ctx.text("wacKey")
+    if wacKey == "" {
+        return Json {
+            ok: false,
+            status: 403,
+            error: "Sub-accounts need a Wasabi Account Control API key on this account."
+        }
+    }
+    return jsonCall(ctx, "Wasabi Account Control", WAC_BASE, path, wacKey, method, query, body, http)
+}
+
+export func statsPaged(
+    ctx: Json,
+    path: string,
+    query: Json,
+    maxPages: number,
+    partial: bool,
+    http: HttpHostServices
+) Json {
+    limit := maxPages > 0 ? maxPages : 1000
+    var out: Json[] = []
+    var hasPageCount = false
+    var pageCount = 0
+    var page = 0
+    for page < limit {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("pageNum", jsonValue(page))
+        q = q.set("pageSize", jsonValue(STATS_PAGE_SIZE))
+        res := statsFetch(ctx, path, q, http)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                records: [],
+                error: res.text("error")
+            }
+        }
+        body := res.get("body")
+        var records: Json[] = []
+        if body.kind() == "array" {
+            records = body.list()
+        } else {
+            checked := requireListPage(body, "Wasabi Stats", path, "Records")
+            if !checked.flag("ok") {
+                return Json {
+                    ok: false,
+                    status: res.num("status"),
+                    records: [],
+                    error: checked.text("error")
+                }
+            }
+            records = checked.rows("items")
+            if page == 0 && body.kind() == "object" {
+                pageInfo := body.get("PageInfo")
+                if pageInfo.kind() == "object" && pageInfo.get("PageCount").kind() == "number" {
+                    hasPageCount = true
+                    pageCount = pageInfo.num("PageCount")
+                }
+            }
+        }
+        for rec in records { out.push(rec) }
+        more := hasPageCount ? (page + 1 < pageCount) : (records.length >= STATS_PAGE_SIZE)
+        if !more || records.length == 0 {
+            return Json { ok: true, records: out }
+        }
+        page = page + 1
+    }
+    if partial {
+        return Json { ok: true, records: out }
+    }
+    truncErr := listTruncatedError("Wasabi Stats", path, out.length, limit, 0)
+    return Json { ok: false, status: 0, records: [], error: truncErr.errorMessage() }
+}

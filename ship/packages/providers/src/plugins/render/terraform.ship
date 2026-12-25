@@ -1,0 +1,277 @@
+import { jsonValue } from "std/json"
+import { split, trim } from "std/str"
+import { includes } from "std/collections"
+import {
+    fieldString,
+    fieldNumber,
+    fieldBool,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+
+func serviceTfType(svcType: string) string {
+    if svcType == "web_service" { return "render_web_service" }
+    if svcType == "private_service" { return "render_private_service" }
+    if svcType == "background_worker" { return "render_background_worker" }
+    if svcType == "cron_job" { return "render_cron_job" }
+    return ""
+}
+
+func runtimeSource(fields: Json) Json {
+    runtime := fieldString(fields, "runtime")
+    repo := fieldString(fields, "repo")
+    branch := fieldString(fields, "branch")
+    image := fieldString(fields, "imagePath")
+    if runtime == "image" || (repo == "" && image != "") {
+        if image == "" { return jsonValue(null) }
+        return tfMap(Json {
+            image: tfMap(Json { image_url: tfStr(image) })
+        })
+    }
+    if repo == "" || branch == "" { return jsonValue(null) }
+    if runtime == "docker" {
+        return tfMap(Json {
+            docker: tfMap(Json {
+                repo_url: tfStr(repo),
+                branch: tfStr(branch)
+            })
+        })
+    }
+    if !includes(["node", "python", "ruby", "go", "rust", "elixir"], runtime) {
+        return jsonValue(null)
+    }
+    var nativeEntries = Json {
+        runtime: tfStr(runtime),
+        repo_url: tfStr(repo),
+        branch: tfStr(branch),
+        build_command: tfStr(fieldString(fields, "buildCommand"))
+    }
+    autoDep := fieldString(fields, "autoDeploy")
+    if autoDep != "" {
+        nativeEntries = nativeEntries.set("auto_deploy_trigger", tfStr(autoDep))
+    }
+    return tfMap(Json {
+        native_runtime: tfMap(nativeEntries)
+    })
+}
+
+func mapServiceTf(r: Json) Json {
+    fields := r.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : r.text("displayName")
+    svcType := fieldString(fields, "serviceType")
+    ext := r.text("externalId")
+
+    if svcType == "static_site" {
+        repo := fieldString(fields, "repo")
+        branch := fieldString(fields, "branch")
+        if repo == "" || branch == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            repo_url: tfStr(repo),
+            branch: tfStr(branch),
+            build_command: tfStr(fieldString(fields, "buildCommand"))
+        }
+        publish := fieldString(fields, "publishPath")
+        if publish != "" { attrs = attrs.set("publish_path", tfStr(publish)) }
+        root := fieldString(fields, "rootDir")
+        if root != "" { attrs = attrs.set("root_directory", tfStr(root)) }
+        var resObj = Json {
+            "type": "render_static_site",
+            name,
+            attributes: attrs,
+            comments: ["Headers, routes and custom domains are not reconstructed."]
+        }
+        if ext != "" { resObj = resObj.set("importId", jsonValue(ext)) }
+        return Json { resource: resObj }
+    }
+
+    tfType := serviceTfType(svcType)
+    plan := fieldString(fields, "plan")
+    region := fieldString(fields, "region")
+    source := runtimeSource(fields)
+    if tfType == "" || plan == "" || region == "" || !source.present() || source.kind() == "null" {
+        return jsonValue(null)
+    }
+
+    var attrs = Json {
+        name: tfStr(name),
+        plan: tfStr(plan),
+        region: tfStr(region),
+        runtime_source: source
+    }
+    start := fieldString(fields, "startCommand")
+    if start != "" { attrs = attrs.set("start_command", tfStr(start)) }
+    pre := fieldString(fields, "preDeployCommand")
+    if pre != "" && svcType != "cron_job" { attrs = attrs.set("pre_deploy_command", tfStr(pre)) }
+    root := fieldString(fields, "rootDir")
+    if root != "" { attrs = attrs.set("root_directory", tfStr(root)) }
+    health := fieldString(fields, "healthCheckPath")
+    if health != "" && svcType == "web_service" { attrs = attrs.set("health_check_path", tfStr(health)) }
+    env := fieldString(fields, "environmentId")
+    if env != "" { attrs = attrs.set("environment_id", tfStr(env)) }
+
+    if svcType == "cron_job" {
+        sched := fieldString(fields, "schedule")
+        if sched == "" { return jsonValue(null) }
+        attrs = attrs.set("schedule", tfStr(sched))
+    } else if fieldBool(fields, "autoscalingEnabled") {
+        minVal := fieldNumber(fields, "autoscalingMin")
+        maxVal := fieldNumber(fields, "autoscalingMax")
+        if minVal.kind() == "number" && maxVal.kind() == "number" {
+            cpuVal := fieldNumber(fields, "autoscalingCpuPercent")
+            memVal := fieldNumber(fields, "autoscalingMemoryPercent")
+            attrs = attrs.set("autoscaling", tfMap(Json {
+                enabled: tfBool(true),
+                min: tfNum(minVal.asNum()),
+                max: tfNum(maxVal.asNum()),
+                criteria: tfMap(Json {
+                    cpu: tfMap(Json {
+                        enabled: tfBool(cpuVal.kind() == "number"),
+                        percentage: tfNum(cpuVal.kind() == "number" ? cpuVal.asNum() : 70)
+                    }),
+                    memory: tfMap(Json {
+                        enabled: tfBool(memVal.kind() == "number"),
+                        percentage: tfNum(memVal.kind() == "number" ? memVal.asNum() : 70)
+                    })
+                })
+            }))
+        }
+    } else {
+        nVal := fieldNumber(fields, "numInstances")
+        if nVal.kind() == "number" { attrs = attrs.set("num_instances", tfNum(nVal.asNum())) }
+    }
+
+    var resObj = Json {
+        "type": tfType,
+        name,
+        attributes: attrs,
+        comments: [
+            "Environment variables, secret files, disks and custom domains are not reconstructed;",
+            "add env_vars, disk and custom_domains after import or Terraform will remove them."
+        ]
+    }
+    if ext != "" { resObj = resObj.set("importId", jsonValue(ext)) }
+    return Json { resource: resObj }
+}
+
+export func mapRenderTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+    ext := resource.text("externalId")
+
+    if typeId == "service" {
+        return mapServiceTf(resource)
+    }
+
+    if typeId == "postgres" {
+        plan := fieldString(fields, "plan")
+        region := fieldString(fields, "region")
+        version := fieldString(fields, "version")
+        if plan == "" || region == "" || version == "" || fieldString(fields, "role") == "replica" {
+            return jsonValue(null)
+        }
+        var attrs = Json {
+            name: tfStr(name),
+            plan: tfStr(plan),
+            region: tfStr(region),
+            version: tfStr(version)
+        }
+        db := fieldString(fields, "databaseName")
+        if db != "" { attrs = attrs.set("database_name", tfStr(db)) }
+        user := fieldString(fields, "databaseUser")
+        if user != "" { attrs = attrs.set("database_user", tfStr(user)) }
+        diskVal := fieldNumber(fields, "diskSizeGB")
+        if diskVal.kind() == "number" { attrs = attrs.set("disk_size_gb", tfNum(diskVal.asNum())) }
+        if fieldBool(fields, "highAvailabilityEnabled") {
+            attrs = attrs.set("high_availability_enabled", tfBool(true))
+        }
+        env := fieldString(fields, "environmentId")
+        if env != "" { attrs = attrs.set("environment_id", tfStr(env)) }
+        cidrs := fieldString(fields, "allowedCidrs")
+        if cidrs != "" {
+            var cidrItems: Json[] = []
+            for part in split(cidrs, ",") {
+                c := trim(part)
+                if c != "" {
+                    cidrItems.push(tfMap(Json { cidr_block: tfStr(c), description: tfStr("") }))
+                }
+            }
+            if cidrItems.length > 0 {
+                attrs = attrs.set("ip_allow_list", tfList(cidrItems))
+            }
+        }
+        var resObj = Json { "type": "render_postgres", name, attributes: attrs }
+        if ext != "" { resObj = resObj.set("importId", jsonValue(ext)) }
+        return Json { resource: resObj }
+    }
+
+    if typeId == "key-value" {
+        region := fieldString(fields, "region")
+        policy := fieldString(fields, "maxmemoryPolicy")
+        if region == "" || policy == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            region: tfStr(region),
+            max_memory_policy: tfStr(policy)
+        }
+        plan := fieldString(fields, "plan")
+        if plan != "" { attrs = attrs.set("plan", tfStr(plan)) }
+        persistence := fieldString(fields, "persistenceMode")
+        if persistence != "" { attrs = attrs.set("persistence_mode", tfStr(persistence)) }
+        env := fieldString(fields, "environmentId")
+        if env != "" { attrs = attrs.set("environment_id", tfStr(env)) }
+        var resObj = Json { "type": "render_keyvalue", name, attributes: attrs }
+        if ext != "" { resObj = resObj.set("importId", jsonValue(ext)) }
+        return Json { resource: resObj }
+    }
+
+    if typeId == "env-group" {
+        var attrs = Json { name: tfStr(name) }
+        env := fieldString(fields, "environmentId")
+        if env != "" { attrs = attrs.set("environment_id", tfStr(env)) }
+        var resObj = Json {
+            "type": "render_env_group",
+            name,
+            attributes: attrs,
+            comments: [
+                "Variable values are not synced into Infrawrench; add env_vars and secret_files",
+                "before applying, or Terraform will remove the group's variables."
+            ]
+        }
+        if ext != "" { resObj = resObj.set("importId", jsonValue(ext)) }
+        return Json { resource: resObj }
+    }
+
+    return jsonValue(null)
+}
+
+export func renderTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "render",
+            source: "render-oss/render",
+            version: "~> 1.9"
+        },
+        providerConfig: Json {
+            api_key: tfRef("var.render_api_key"),
+            owner_id: tfRef("var.render_owner_id")
+        },
+        variables: [
+            Json {
+                name: "render_api_key",
+                description: "Render API key (Account Settings, API Keys)",
+                sensitive: true
+            },
+            Json {
+                name: "render_owner_id",
+                description: "Render workspace id (usr-… or tea-…)"
+            }
+        ],
+        supportedResourceTypeIds: ["service", "postgres", "key-value", "env-group"]
+    }
+}

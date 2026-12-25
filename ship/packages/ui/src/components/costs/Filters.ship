@@ -1,0 +1,13 @@
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../organization"
+import { InlineFilters } from "../dashboard/CostScopeEditor"
+
+export func CostTerms(org: string, token: string, instance: string, label: string, rows: string, change: (rows: string, invalid: bool) => void) {
+    return (
+        <InlineFilters instance={instance} prefix={instance} label={label} rows={rows} change={change}
+            load={(dimension: string, tag: string) => {
+                params := "?dimension=" + encodeUrlComponent(dimension) + (tag == "" ? "" : "&tagKey=" + encodeUrlComponent(tag))
+                return orgRequest(org,token,"GET","/costs/dimensions" + params,"")
+            }} />
+    )
+}

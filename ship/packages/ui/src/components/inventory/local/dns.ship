@@ -1,0 +1,221 @@
+import { jsonValue, indexBy } from "std/json"
+import { dict, Dict, includes, sorted } from "std/collections"
+import { isoFromMillis } from "std/time"
+import { compareLabels } from "std/intl"
+import { trunc, parseNumber } from "std/math"
+import { toLower, toUpper, trim, split } from "std/str"
+import { identity, typeKey, typeIndex } from "./records"
+import { enabled } from "./posture"
+import { localAddresses, hostName, qualifiedName } from "./addresses"
+
+func field(role: Json, name: string, fallback: string) string {
+    return role.get(name).present() ? role.text(name) : fallback
+}
+
+func optionalNumber(raw: Json) Json {
+    if !includes(["number","string"],raw.kind()) || trim(raw.asText()) == "" { return jsonValue(null) }
+    return jsonValue(parseNumber(raw.asText()))
+}
+
+func privateZone(role: Json, fields: Json) bool {
+    if role.flag("isPrivate") { return true }
+    value := fields.get(role.text("privateKey"))
+    if !role.get("privateValues").present() { return enabled(value) }
+    for item in role.rows("privateValues") {
+        if toLower(item.asText()) == toLower(trim(value.asText())) { return true }
+    }
+    return false
+}
+
+func zoneRow(base: Json, role: Json, fields: Json) Json {
+    name := hostName(fields.text(field(role,"domainKey","name")))
+    status := trim(fields.text(role.text("statusKey")))
+    count := optionalNumber(fields.get(role.text("recordCountKey")))
+    return base.dropKey("externalId").dropKey("displayName").merge(Json {
+        domain: name != "" ? name : hostName(base.text("displayName")),
+        status: status != "" ? jsonValue(status) : jsonValue(null),
+        isPrivate: privateZone(role,fields), recordCount: 0, danglingCount: 0,
+        providerRecordCount: count.present() ? jsonValue(trunc(count.asNum())) : jsonValue(null)
+    })
+}
+
+func recordRow(base: Json, zone: Json, role: Json, fields: Json, owners: Dict<Json>) Json {
+    kind := toUpper(trim(fields.text(field(role,"typeKey","type"))))
+    address := includes(["A","AAAA","CNAME","ALIAS","ANAME","NS"],kind)
+    var status = "not-analysed"
+    var targets: Json[] = []
+    for text in split(fields.text(field(role,"contentKey","content")),",") {
+        value := hostName(text)
+        if value == "" { continue }
+        resource := address ? owners.getOr(value,jsonValue(null)) : jsonValue(null)
+        classification := !address ? "not-analysed" : resource.present() ? "owned" : "external"
+        if status == "not-analysed" || classification == "external" { status = classification }
+        targets.push(Json { value, classification, resource, service: null })
+    }
+    return base.dropKey("externalId").dropKey("displayName").merge(Json {
+        zoneResourceId: zone.present() ? zone.get("resourceId") : jsonValue(null),
+        zoneDomain: zone.present() ? zone.get("domain") : jsonValue(null),
+        name: qualifiedName(fields.text(field(role,"nameKey","name")),zone.text("domain")),
+        "type": kind, ttl: optionalNumber(fields.get(field(role,"ttlKey","ttl"))),
+        priority: optionalNumber(fields.get(role.text("priorityKey"))),
+        proxied: enabled(fields.get(role.text("proxiedKey"))), targets, status
+    })
+}
+
+func zoneOrder(a: Json, b: Json) number {
+    name := compareLabels(a.text("domain"),b.text("domain"))
+    return name != 0 ? name : compareLabels(a.text("accountName"),b.text("accountName"))
+}
+
+func recordOrder(a: Json, b: Json) number {
+    rank := Json { dangling: 0, external: 1, owned: 2, "not-analysed": 3 }
+    kind := rank.num(a.text("status")) - rank.num(b.text("status"))
+    if kind != 0 { return kind }
+    name := compareLabels(a.text("name"),b.text("name"))
+    return name != 0 ? name : compareLabels(a.text("type"),b.text("type"))
+}
+
+func skippedOrder(a: Json, b: Json) number {
+    provider := compareLabels(a.text("pluginName"),b.text("pluginName"))
+    return provider != 0 ? provider : compareLabels(a.text("label"),b.text("label"))
+}
+
+func skipped(input: Json) Json[] {
+    accounts := indexBy(input.rows("accounts"),"pluginId")
+    synced := dict<bool>()
+    for item in input.rows("resources") { synced.put(typeKey(item),true) }
+    notes := dict<Json>()
+    for plugin in input.rows("plugins") {
+        id := plugin.text("id")
+        name := plugin.text("displayName")
+        for kind in plugin.rows("resourceTypes") {
+            if synced.has(id + ":" + kind.text("id")) { continue }
+            for declaration in kind.rows("dnsServiceHosts") {
+                label := declaration.text("label")
+                key := id + "|" + label
+                if notes.has(key) { continue }
+                reason := !accounts.get(id).present() ? "No " + name + " account is connected, so a record pointing here can't be told apart from one you legitimately don't own." : "No " + kind.text("displayName") + " has synced yet; an account with none is indistinguishable from one whose credentials can't list them."
+                notes.put(key,Json { pluginId: id, pluginName: name, label, reason })
+            }
+        }
+    }
+    return sorted(notes.values(),(a: Json,b: Json) => skippedOrder(a,b))
+}
+
+export func dnsInventory(input: Json, time: number) Json {
+    if input.text("error") != "" { return input }
+    resources := input.rows("resources")
+    types := typeIndex(input)
+    accounts := indexBy(input.rows("accounts"),"id")
+    owners := localAddresses(resources,types)
+    zones := dict<Json>()
+    zoneIds := dict<string>()
+    var records: Json[] = []
+    var counts = Json { owned: 0, dangling: 0, external: 0, notAnalysed: 0 }
+    for resource in resources {
+        kind := types.get(typeKey(resource))
+        role := kind.get("dnsRole")
+        account := accounts.get(resource.text("accountId"))
+        if role.text("role") != "zone" || !account.present() { continue }
+        zone := zoneRow(identity(resource,kind,account),role,resource.get("fields"))
+        key := resource.text("id")
+        zones.put(key,zone)
+        for alias in [resource.text("externalId"),zone.text("domain")] {
+            if alias != "" { zoneIds.put(resource.text("pluginId") + "|" + toLower(trim(alias)),key) }
+        }
+    }
+    for resource in resources {
+        kind := types.get(typeKey(resource))
+        role := kind.get("dnsRole")
+        account := accounts.get(resource.text("accountId"))
+        if role.text("role") != "record" || !account.present() { continue }
+        fields := resource.get("fields")
+        named := toLower(trim(fields.text(role.text("zoneKey"))))
+        parent := resource.text("parentResourceId")
+        zoneId := zones.has(parent) ? parent : zoneIds.getOr(resource.text("pluginId") + "|" + named,"")
+        zone := zones.getOr(zoneId,jsonValue(null))
+        row := recordRow(identity(resource,kind,account),zone,role,fields,owners)
+        records.push(row)
+        if zone.present() { zones.put(zoneId,zone.set("recordCount",zone.num("recordCount") + 1)) }
+        group := row.text("status") == "not-analysed" ? "notAnalysed" : row.text("status")
+        counts = counts.set(group,counts.num(group) + 1)
+    }
+    return Json {
+        zones: sorted(zones.values(),(a: Json,b: Json) => zoneOrder(a,b)),
+        records: sorted(records,(a: Json,b: Json) => recordOrder(a,b)),
+        counts: counts.merge(Json { zones: zones.size(), records: records.length }),
+        skippedNamespaces: skipped(input), generatedAt: isoFromMillis(time)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { tempFolder } from "std/fs"
+    import { sql, transact } from "std/sqlite"
+    import { isoMillis } from "std/time"
+    import { readInventory } from "@infrawrench/ship-ui-core/desktop/inventory"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func dns_inventory_evaluates_local_zones_and_records_from_synced_snapshot() {
+        folder := tempFolder("ship-local-dns-")
+        path := folder.path() + "/test.sqlite"
+        setup := transact(path, "create", [
+            sql`CREATE TABLE accounts(id,display_name,plugin_id,deleted_at,credentials)`,
+            sql`CREATE TABLE resources(id,plugin_id,resource_type_id,account_id,display_name,external_id,parent_resource_id,fields_json,deleted_at)`,
+            sql`CREATE TABLE posture_dismissals(id,resource_id,rule_id,reason,created_at,updated_at,UNIQUE(resource_id,rule_id))`,
+            sql`INSERT INTO accounts VALUES ('a','Production','demo',null,'private account data'),('b','Deleted','demo',1,null)`,
+            sql`INSERT INTO resources VALUES ('example','demo','zone','a','example',null,null,'{"name":"example.org"}',null)`,
+            sql`INSERT INTO resources VALUES ('app','demo','record','a','app',null,'example','{"type":"A","name":"app","content":"192.0.2.10","ttl":300}',null)`,
+            sql`INSERT INTO resources VALUES ('lost','demo','record','a','lost',null,'example','{"type":"A","name":"lost","content":"192.0.2.1"}',1)`,
+            sql`INSERT INTO resources VALUES ('bad','demo','record','a','bad',null,'example','{',null)`
+        ])
+        assertEq(setup.text("error"), "")
+
+        catalog := jsonValue([
+            Json {
+                id: "demo",
+                displayName: "Demo",
+                resourceTypes: [
+                    Json { id: "zone", displayName: "Zone", dnsRole: Json { role: "zone", domainKey: "name" } },
+                    Json { id: "record", displayName: "Record", dnsRole: Json { role: "record" } }
+                ]
+            }
+        ])
+        nowMs := isoMillis("2026-01-04T00:00:00.000Z")
+        snapshot := readInventory(path, catalog, true)
+        dns := dnsInventory(snapshot, nowMs)
+
+        assertEq(dns.text("generatedAt"), "2026-01-04T00:00:00.000Z")
+        zones := dns.rows("zones")
+        assertEq(zones.length, 1)
+        assertEq(zones[0].text("resourceId"), "example")
+        assertEq(zones[0].text("domain"), "example.org")
+        assertEq(zones[0].num("recordCount"), 2)
+        assertEq(zones[0].flag("isPrivate"), false)
+
+        records := dns.rows("records")
+        assertEq(records.length, 2)
+        var foundApp = false
+        for rec in records {
+            if rec.text("resourceId") == "app" {
+                foundApp = true
+                assertEq(rec.text("name"), "app.example.org")
+                assertEq(rec.text("type"), "A")
+                assertEq(rec.num("ttl"), 300)
+                assertEq(rec.text("status"), "external")
+                assertEq(rec.rows("targets").length, 1)
+                assertEq(rec.rows("targets")[0].text("value"), "192.0.2.10")
+            }
+        }
+        assert(foundApp)
+
+        counts := dns.get("counts")
+        assertEq(counts.num("zones"), 1)
+        assertEq(counts.num("records"), 2)
+        assertEq(counts.num("external"), 1)
+        assertEq(counts.num("notAnalysed"), 1)
+
+        folder.close()
+    }
+}

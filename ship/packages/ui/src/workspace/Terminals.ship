@@ -1,0 +1,15 @@
+import { matchPath, routeParam } from "std/router"
+import { resolveResource } from "@infrawrench/ship-ui-core/resources"
+import { TerminalDeck } from "../components/terminal/Deck"
+import { Workspace } from "../state/Workspace"
+
+export func Terminals(app: Workspace) {
+    accountId := matchPath("/accounts/:accountId",app.nav.route) ? routeParam("/accounts/:accountId",app.nav.route,"accountId") : routeParam("/resource/:accountId/:resourceId",app.nav.route,"accountId")
+    return (
+        <TerminalDeck tabs={app.nav.tabs} tab={app.nav.activeTab} route={app.nav.route} workspace={app.session.revision}
+            org={app.session.orgId} token={app.session.token} desktop={app.desktop} loading={app.account.loading}
+            resource={resolveResource(app.account.resources,accountId,routeParam("/resource/:accountId/:resourceId",app.nav.route,"resourceId"))}
+            launch={app.tools.agentLaunch} consumed={() => { app.tools.agentLaunch = "" }}
+            obscured={app.session.orgMenuOpen || app.dialog.kind != "" || app.palette.open} notify={(message: string) => { app.nav.toast = message }} />
+    )
+}

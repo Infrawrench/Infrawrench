@@ -1,0 +1,79 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { uuid } from "std/crypto"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+import { costsPath, costReportsModel, reportLinkStyle } from "./model"
+import { ReportAlertEditor } from "./AlertEditor"
+
+func AlertSummary(view: string, alert: string) {
+    recent := jsonSubArray(view,"recent")
+    return (
+        <div class="flex flex-col gap-2">
+            <div class="flex items-center">
+                <span class={jsonField(view,"enabled") == "true" ? "text-xs text-success" : "text-xs text-on-surface-faint"}>{jsonField(view,"enabled") == "true" ? "On" : "Off"}</span>
+                <span class="text-xs text-on-surface-secondary">{jsonField(view,"summary")}</span>
+            </div>
+            {jsonField(alert,"lastError") != "" ? (<span role="alert" class="text-xs text-danger whitespace-normal">{"The last check failed: " + jsonField(alert,"lastError")}</span>) : null}
+            {recent.length == 0 ? (<span class="text-xs text-on-surface-faint">{jsonField(view,"checked")}</span>) : (
+                <div class="flex flex-col gap-1">
+                    {recent.map((item) => (
+                        <div class="flex items-center gap-2 text-xs">
+                            <span class="text-on-surface-secondary">{jsonField(item,"day")}</span>
+                            <span>{jsonField(item,"description")}</span>
+                            <span class="text-on-surface-faint">{jsonField(item,"sent")}</span>
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func ReportAlert(org: string, token: string, scope: string, id: string) {
+    var loaded = ""
+    var revision = 0
+    var view = ""
+    var editor = ""
+    key := scope + "/" + revision
+    if loaded != key {
+        loaded = key
+        view = ""
+        editor = ""
+        ticket := key
+        spawn (() => {
+            response := orgRequest(org,token,"GET","/cost-report-anomaly-alerts","")
+            if loaded != ticket { return }
+            if jsonField(response,"error") != "" { view = response; return }
+            result := costReportsModel("alert",setText(response,"id",id))
+            if loaded == ticket { view = result }
+        })()
+    }
+    alert := jsonField(view,"alert")
+    issue := jsonField(view,"error")
+    return (
+        <div class="flex flex-col gap-2 border-t border-border pt-4 shrink-0">
+            <div class="flex items-center gap-2">
+                <span role="heading" class="flex-1 text-sm font-semibold text-on-surface">Anomaly alert</span>
+                {editor == "" && view != "" && issue == "" ? (
+                    <button class={reportLinkStyle()} onClick={() => { editor = uuid() }}>{alert == "" ? "Set up" : "Edit"}</button>
+                ) : null}
+            </div>
+            <span class="text-xs text-on-surface-muted whitespace-normal">Watches this report’s own scope, its filters and saved filter, and tells the people you pick when a day’s spend spikes against the previous four weeks. It runs beside the organization’s anomaly alerts, not instead of them.</span>
+            {issue != "" ? (
+                <div class="flex items-center gap-2">
+                    <span role="alert" class="text-xs text-danger whitespace-normal">{issue}</span>
+                    <button class={reportLinkStyle()} onClick={() => { revision = revision + 1 }}>Retry</button>
+                </div>
+            ) : view == "" ? (<span role="status" class="text-xs text-on-surface-faint">Loading…</span>) : editor != "" ? (
+                <ReportAlertEditor org={org} token={token} path={costsPath(id) + "/anomaly-alert"} instance={editor} view={view}
+                    close={(changed: bool) => {
+                        if loaded != key { return }
+                        editor = ""
+                        if changed { revision = revision + 1 }
+                    }} />
+            ) : alert == "" ? (
+                <span class="text-xs text-on-surface-faint">No anomaly alert on this report yet.</span>
+            ) : (<AlertSummary view={view} alert={alert} />)}
+        </div>
+    )
+}

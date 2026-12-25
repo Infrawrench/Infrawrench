@@ -1,0 +1,820 @@
+import { SqlTx, sqlBegin, sqlCommit, sqlExec, sqlRollback, sqlTxExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { Dict, dict, includes } from "std/collections"
+import { contains, indexOf, join, len, replace, split, startsWith, substring, toLower, trim, toUpper } from "std/str"
+import { finite, floor, max, min, round } from "std/math"
+import { isoMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { testPattern } from "std/regex"
+import { eprintln } from "std/io"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { normalizeQuotaUsage, normalizeVulnerabilityFindings } from "@infrawrench/ship-plugin-base"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { computeSeatList } from "./seats"
+import { savingsFromSeats } from "./savings_capture"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, jsonColumn, stringsOf, timeOrNull } from "./auth"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { accountPlugin, callProvider, withAccount } from "./provider_call"
+import { readWhole, syncResources } from "./account_sync"
+import { syncFailed, syncWorked, tellOfDrift } from "./sync_alerts"
+import { tagsHash, writeCosts } from "./cost_rows"
+import { dayOf, dayPlus } from "./ranges"
+import { attributeAfterCosts } from "./ai_attribution"
+import { findAnomalies } from "./anomalies"
+import { watchCommitments } from "./commitment_alerts"
+import { measurePinned } from "./pinned"
+import { watchBudgets } from "./budget_alerts"
+import { watchCostChanges } from "./cost_changes"
+import { watchUnitCosts } from "./unit_cost_alerts"
+
+// Reading connected accounts without being asked: what is running every few
+// seconds, and costs, unused things, seats and quotas a few times a day.
+//
+// Each read is claimed by moving its next time forward, so several servers can
+// share the work and one that stops half way only delays it.
+
+const AT_ONCE = 4
+const PER_TICK = 8
+const DAILY_PER_TICK = 2
+const HOUR = 3600
+const DAY = 86400
+const INVENTORY_LEASE = 300
+const SLOW_LEASE = 1800
+
+export struct Due {
+    id: string
+    orgId: string
+    pluginId: string
+    name: string
+    failures: number
+}
+
+func pluginsOf(services: ApiServices) Dict<Plugin> { return services.plugins ?? installedPlugins() }
+
+export func pluginsWith(services: ApiServices, part: string) string[] {
+    var out: string[] = []
+    for plugin in pluginsOf(services).values() { if plugin.manifest.get(part).kind() == "object" { out.push(plugin.manifest.text("id")) } }
+    return out
+}
+
+func productOf(capability: Json) string {
+    if capability.text("product") != "" { return capability.text("product") }
+    id := capability.text("id")
+    if includes(["costs", "commitments", "credits", "seats", "idle-findings", "ai-request-logs"], id) { return "costs" }
+    return includes(["metrics", "logs", "slos", "synthetics"], id) ? "observability" : "infrastructure"
+}
+
+// Whether someone connected this account for `product`.
+export func connectedFor(services: ApiServices, pluginId: string, products: Json, product: string) bool {
+    if products.kind() != "array" { return true }
+    chosen := stringsOf(products)
+    var offers = false
+    match accountPlugin(services, pluginId) {
+        plugin: Plugin => {
+            var found = false
+            for c in plugin.manifest.get("preflight").rows("capabilities") { if productOf(c) == product { found = true } }
+            offers = found
+        },
+        _ => {},
+    }
+    if product != "" && offers { return includes(chosen, product) }
+    for id in chosen { if id != "costs" { return true } }
+    return false
+}
+
+export func marks(items: string[], args: Json[]) string {
+    var out: string[] = []
+    for item in items {
+        args.push(jsonValue(item))
+        out.push("$" + args.length)
+    }
+    return join(out, ", ")
+}
+
+// Accounts a gateway has to reach are not this server's to read.
+const HERE = "a.deleted_at IS NULL AND a.requires_gateway = FALSE"
+
+func pollTableOf(part: string) string {
+    names := Json { idleFindings: "idle", seats: "seat", quotas: "quota", credits: "credit", commitments: "commitment", vulnerabilities: "vulnerability" }
+    return "account_" + names.text(part) + "_polls"
+}
+
+func claim(services: ApiServices, part: string, product: string, limit: number) Due[] {
+    now := currentUnixSec(services)
+    stamp := jsonValue(isoAt(now))
+    args := [stamp]
+    var out: Due[] = []
+    own := part == "" || part == "costs"
+    prefix := part == "costs" ? "cost_" : ""
+    table := own ? "" : pollTableOf(part)
+    p := own ? "a." + prefix : "p."
+    var only = ""
+    if part != "" {
+        capable := pluginsWith(services, part)
+        if capable.length == 0 { return out }
+        only = " AND a.plugin_id IN (" + marks(capable, args) + ")"
+    }
+    failures := own ? "a." + prefix + "poll_failure_count" : "p.failure_count"
+    rows := rowsOrLog(
+        services.db,
+        "[poller] " + (part != "" ? part : "accounts"),
+        "SELECT a.id, a.organization_id, a.plugin_id, a.display_name, a.products, " + failures + " AS failures FROM accounts a" + (own ? "" : " LEFT JOIN " + table + " p ON p.account_id = a.id") + " WHERE " + HERE + only + " AND (" + p + "next_poll_at IS NULL OR " + p + "next_poll_at <= $1) ORDER BY CASE WHEN " + p + "last_polled_at IS NULL THEN 0 ELSE 1 END, " + p + "last_polled_at, a.id",
+        args
+    )
+    for row in rows {
+        if out.length == limit { break }
+        if !connectedFor(services, row.text("plugin_id"), jsonColumn(row, "products"), product) { continue }
+        until := jsonValue(isoAt(now + (part == "" ? INVENTORY_LEASE : SLOW_LEASE)))
+        won := own
+            ? rowsOrLog(services.db, "[poller] claim", "UPDATE accounts SET " + prefix + "next_poll_at = $2 WHERE id = $1 AND (" + prefix + "next_poll_at IS NULL OR " + prefix + "next_poll_at <= $3) RETURNING id", [row.get("id"), until, stamp])
+            : rowsOrLog(services.db, "[poller] claim", "INSERT INTO " + table + " (account_id, organization_id, next_poll_at) VALUES ($1, $2, $3) ON CONFLICT (account_id) DO UPDATE SET next_poll_at = excluded.next_poll_at WHERE " + table + ".next_poll_at IS NULL OR " + table + ".next_poll_at <= $4 RETURNING account_id", [row.get("id"), row.get("organization_id"), until, stamp])
+        if won.length > 0 { out.push(Due { id: row.text("id"), orgId: row.text("organization_id"), pluginId: row.text("plugin_id"), name: row.text("display_name"), failures: row.num("failures") }) }
+    }
+    return out
+}
+
+func write(services: ApiServices, sql: string, args: Json[]) {
+    match sqlExec(services.db, sql, args) {
+        ok(_) => {},
+        err(e) => { eprintln("[poller] " + e.message) },
+    }
+}
+
+// Between 0 and 1, so that accounts connected together are not read together.
+export func scatter(id: string) number {
+    var n = 0
+    for c in split(id, "") { n = (n * 31 + indexOf("0123456789abcdefghijklmnopqrstuvwxyz-", toLower(c)) + 1) % 9973 }
+    return n / 9973
+}
+
+func waitAfter(failures: number, first: number, most: number) number {
+    var wait = first
+    for i := 0; i < failures && wait < most; i++ { wait = wait * 2 }
+    return min(wait, most)
+}
+
+// ---------------------------------------------------------------------------
+// What is running
+// ---------------------------------------------------------------------------
+
+struct Bucket {
+    tokens: number
+    filledAt: number
+    // Half the size until then, after a provider said to slow down.
+    slowUntil: number
+}
+
+buckets := dict<Bucket>()
+
+func bucketOf(due: Due, limit: Json, now: number) Bucket {
+    size := limit.num("capacity") > 0 ? limit.num("capacity") : 60
+    rate := limit.num("refillPerSecond") > 0 ? limit.num("refillPerSecond") : 1
+    old := buckets.getOr(due.id, Bucket { tokens: size, filledAt: now, slowUntil: 0 })
+    room := old.slowUntil > now ? max(1, floor(size / 2)) : size
+    return Bucket { tokens: min(room, old.tokens + max(0, now - old.filledAt) * rate), filledAt: now, slowUntil: old.slowUntil }
+}
+
+func isRateLimit(message: string, status: number) bool {
+    said := toLower(message)
+    if status == 429 || contains(said, "rate limit") || contains(said, "ratelimitexceeded") || contains(said, "too many requests") || contains(said, "quota") { return true }
+    return status == 0 && testPattern("\\b429\\b", "", said)
+}
+
+// Worth trying again later, unlike a permission that is missing.
+func willPass(message: string, status: number) bool {
+    if isRateLimit(message, status) || status >= 500 { return true }
+    said := toLower(message)
+    return status == 0 && (testPattern("\\b5\\d\\d\\b", "", said) || contains(said, "timeout") || contains(said, "econnreset"))
+}
+
+export func pollInventory(services: ApiServices, due: Due) void {
+    limit := match accountPlugin(services, due.pluginId) { plugin: Plugin => plugin.manifest.get("rateLimit"), _ => Json {}, }
+    now := currentUnixSec(services)
+    result := syncResources(services, due.orgId, due.id, [], (_typeId: string) => {
+        b := bucketOf(due, limit, now)
+        allowed := b.tokens >= 1
+        buckets.put(due.id, Bucket { tokens: allowed ? b.tokens - 1 : b.tokens, filledAt: b.filledAt, slowUntil: b.slowUntil })
+        return allowed
+    })
+    var trouble = result.problem
+    for f in result.failed {
+        message := f.text("message")
+        if !f.flag("incomplete") && willPass(message, f.num("status")) {
+            if trouble == "" { trouble = message }
+            if isRateLimit(message, f.num("status")) {
+                b := bucketOf(due, limit, now)
+                buckets.put(due.id, Bucket { tokens: b.tokens, filledAt: now, slowUntil: now + 300 })
+            }
+        }
+        syncFailed(services, due.orgId, due.id, due.name, f.text("typeId"), message)
+    }
+    for row in rowsOrLog(services.db, "[poller] recovery", "SELECT resource_type_id FROM account_sync_failures WHERE account_id = $1 UNION SELECT resource_type_id FROM paging_incidents WHERE account_id = $1 AND closed_at IS NULL", [jsonValue(due.id)]) {
+        typeId := row.text("resource_type_id")
+        var failing = false
+        for f in result.failed { if f.text("typeId") == typeId { failing = true } }
+        if !failing && includes(result.read, typeId) { syncWorked(services, due.orgId, due.id, due.name, typeId) }
+    }
+    if trouble == "" { measurePinned(services, due.orgId, due.id) }
+    failures := trouble != "" ? due.failures + 1 : 0
+    after := currentUnixSec(services)
+    if trouble != "" { eprintln("[poller] sync of " + due.id + " (" + due.pluginId + ") failed " + failures + "x: " + trouble) }
+    write(services, "UPDATE accounts SET last_polled_at = $2, next_poll_at = $3, poll_failure_count = $4 WHERE id = $1", [jsonValue(due.id), jsonValue(isoAt(after)), jsonValue(isoAt(after + (failures > 0 ? waitAfter(failures - 1, 15, 600) : 15))), jsonValue(failures)])
+    tellOfDrift(services, due.orgId, due.id, result.changes)
+}
+
+// ---------------------------------------------------------------------------
+// Costs
+// ---------------------------------------------------------------------------
+
+func identity(row: Json) string {
+    tags := row.get("tags").kind() == "object" ? row.get("tags") : Json {}
+    return jsonValue([row.get("date"), jsonValue(row.text("service")), jsonValue(row.text("region")), jsonValue(row.text("resourceId")), jsonValue(tagsHash(tags, row.text("chargeType"), row.text("commitmentId"))), row.get("currency")]).encode()
+}
+
+// Rows we have for days that were just read again and no longer include them.
+func superseded(services: ApiServices, due: Due, first: string, last: string, rows: Json[], monthly: bool) Json[] {
+    days := dict<bool>()
+    kept := dict<bool>()
+    for row in rows {
+        day := row.text("date")
+        days.put(day, true)
+        if monthly && substring(day, 8, 10) == "01" { days.put(substring(day, 0, 7), true) }
+        kept.put(identity(row), true)
+    }
+    var out: Json[] = []
+    for old in rowsOrLog(services.db, "[poller] costs", "SELECT CAST(day AS TEXT) AS day, service, region, resource_id, tags, currency, charge_type, commitment_id FROM cost_daily WHERE organization_id = $1 AND account_id = $2 AND plugin_id = $3 AND day >= $4 AND day <= $5 AND (amount <> 0 OR amortized_amount <> 0)", [jsonValue(due.orgId), jsonValue(due.id), jsonValue(due.pluginId), jsonValue(first), jsonValue(last)]) {
+        day := substring(old.text("day"), 0, 10)
+        if !days.has(day) && !days.has(substring(day, 0, 7)) { continue }
+        tags := jsonColumn(old, "tags")
+        // Rows of our own making are not the provider's to take back.
+        var ours = false
+        for key in tags.keys() { if startsWith(key, "infrawrench:") { ours = true } }
+        row := Json {
+            accountId: due.id, pluginId: due.pluginId, date: day, service: old.text("service"), region: old.text("region"), resourceId: old.text("resource_id"),
+            tags, currency: old.text("currency"), chargeType: old.text("charge_type"), commitmentId: old.text("commitment_id"), amount: 0, usageAmount: 0, usageUnit: ""
+        }
+        if !ours && !kept.has(identity(row)) { out.push(row) }
+    }
+    return out
+}
+
+struct Collected {
+    count: number
+    problem: string
+}
+
+func failed(problem: string) Collected { return Collected { count: 0, problem: problem != "" ? problem : "Unknown error" } }
+
+func readCosts(services: ApiServices, due: Due, declared: Json, first: string, last: string) Collected {
+    var count = 0
+    var start = first
+    for start <= last {
+        nextMonth := substring(dayPlus(substring(start, 0, 7) + "-01", 32), 0, 7) + "-01"
+        end := dayPlus(nextMonth, -1) < last ? dayPlus(nextMonth, -1) : last
+        range1 := Json { fromDate: start, toDate: end }
+        reply := readWhole(() => withAccount(services, due.orgId, due.id, (_plugin: Plugin, client: PluginClient) => {
+            if client.fetchCostData == null { return ClientReply.Err("This provider does not report costs", 400) }
+            fetch := client.fetchCostData
+            return fetch(range1)
+        }))
+        if !replyOk(reply) { return failed(replyError(reply)) }
+        answer := replyJson(reply)
+        given := answer.kind() == "array" ? (Json { rows: answer }).rows("rows") : answer.rows("rows")
+        var rows: Json[] = []
+        for raw in given {
+            if !testPattern("^\\d{4}-\\d\\d-\\d\\d", "", raw.text("date")) || raw.text("currency") == "" || raw.get("amount").kind() != "number" { continue }
+            var row = raw.merge(Json { accountId: due.id, pluginId: due.pluginId, date: substring(raw.text("date"), 0, 10), currency: toUpper(raw.text("currency")) })
+            if declared.flag("estimated") && row.get("listAmount").kind() != "number" { row = row.set("listAmount", row.get("amount")) }
+            rows.push(row)
+        }
+        if rows.length > 0 {
+            count = count + rows.length
+            if !answer.flag("degraded") { for old in superseded(services, due, start, end, rows, declared.flag("periodNative")) { rows.push(old) } }
+            problem := writeCosts(services.db, due.orgId, rows)
+            if problem != "" { return failed("The costs could not be saved: " + problem) }
+        }
+        start = nextMonth
+    }
+    return Collected { count, problem: "" }
+}
+
+export func pollCosts(services: ApiServices, due: Due) void {
+    declared := match accountPlugin(services, due.pluginId) { plugin: Plugin => plugin.manifest.get("costs"), _ => Json {}, }
+    account := findRow(services.db, "SELECT cost_backfilled_at FROM accounts WHERE id = $1", [jsonValue(due.id)])
+    fresh := !account.row.get("cost_backfilled_at").present()
+    days := fresh ? (declared.num("maxHistoryDays") > 0 ? declared.num("maxHistoryDays") : 365) : (declared.get("restatementDays").kind() == "number" ? declared.num("restatementDays") : 3)
+    today := dayOf(currentUnixSec(services) * 1000)
+    got := account.problem != "" ? failed(account.problem) : readCosts(services, due, declared, dayPlus(today, -days), today)
+    now := currentUnixSec(services)
+    if got.problem != "" {
+        eprintln("[poller] costs of " + due.id + " (" + due.pluginId + ") failed: " + got.problem)
+        said := trim(got.problem)
+        write(services, "UPDATE accounts SET cost_last_polled_at = $2, cost_next_poll_at = $3, cost_poll_failure_count = $4, cost_poll_error = $5, cost_poll_error_help_label = NULL, cost_poll_error_help_url = NULL WHERE id = $1", [jsonValue(due.id), jsonValue(isoAt(now)), jsonValue(isoAt(now + waitAfter(due.failures, HOUR, DAY))), jsonValue(due.failures + 1), jsonValue(len(said) > 600 ? substring(said, 0, 599) + "…" : said)])
+        return
+    }
+    write(services, "UPDATE accounts SET cost_last_polled_at = $2, cost_next_poll_at = $3, cost_poll_failure_count = 0, cost_poll_error = NULL, cost_poll_error_help_label = NULL, cost_poll_error_help_url = NULL" + (fresh && got.count > 0 ? ", cost_backfilled_at = $2" : "") + " WHERE id = $1", [jsonValue(due.id), jsonValue(isoAt(now)), jsonValue(isoAt(now + DAY + floor(scatter(due.id) * HOUR)))])
+    watchBudgets(services, due.orgId)
+    attributeAfterCosts(services, due.orgId)
+    findAnomalies(services, due.orgId)
+    watchCostChanges(services, due.orgId)
+    watchCommitments(services, due.orgId)
+    watchUnitCosts(services, due.orgId)
+}
+
+// ---------------------------------------------------------------------------
+// Unused things, seats and quotas
+// ---------------------------------------------------------------------------
+
+func clean(value: Json, limit: number) string {
+    if value.kind() != "string" { return "" }
+    text := trim(value.asText())
+    return len(text) > limit ? substring(text, 0, limit) : text
+}
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func timeOf(value: Json) Json {
+    ms := value.kind() == "string" ? isoMillis(value.asText()) : 0
+    return finite(ms) && ms > 0 ? jsonValue(isoAt(ms / 1000)) : jsonValue(null)
+}
+
+func plain(value: Json) bool { return includes(["string", "number", "boolean"], value.kind()) }
+
+func plainFields(value: Json) Json {
+    var out = Json {}
+    if value.kind() == "object" { for key in value.keys() { if plain(value.get(key)) { out = out.set(key, value.get(key)) } } }
+    return out
+}
+
+// Everything that was read replaces everything there was, or nothing changes.
+// Rows that were not written this time are removed by their time.
+func replaceAll(services: ApiServices, statements: Json[][], sql: string, tidy: string, tidyArgs: Json[]) string {
+    return match sqlBegin(services.db) {
+        err(e) => e.message,
+        ok(tx) => {
+            var problem = ""
+            for args in statements { if problem == "" { problem = match sqlTxExec(tx, sql, args) { ok(_) => "", err(e) => e.message } } }
+            if problem == "" && tidy != "" { problem = match sqlTxExec(tx, tidy, tidyArgs) { ok(_) => "", err(e) => e.message } }
+            if problem != "" {
+                _undone := sqlRollback(tx)
+                return problem
+            }
+            return match sqlCommit(tx) { ok(_) => "", err(e) => e.message }
+        },
+    }
+}
+
+func listOf(reply: ClientReply) Json[] {
+    answer := replyJson(reply)
+    return answer.kind() == "array" ? (Json { items: answer }).rows("items") : []
+}
+
+export struct IdleSettings {
+    enabled: bool
+    lookbackDays: number
+    rules: Json
+}
+
+export func idleSettings(services: ApiServices, orgId: string) IdleSettings {
+    row := findRow(services.db, "SELECT enabled, lookback_days, rules FROM org_idle_finding_settings WHERE organization_id = $1", [jsonValue(orgId)]).row
+    if !row.present() { return IdleSettings { enabled: true, lookbackDays: 14, rules: Json {} } }
+    rules := jsonColumn(row, "rules")
+    return IdleSettings { enabled: row.flag("enabled") || row.num("enabled") == 1, lookbackDays: min(42, max(7, round(row.num("lookback_days")))), rules: rules.kind() == "object" ? rules : Json {} }
+}
+
+export func thresholdsOf(rule: Json, override: Json) Json {
+    var out = Json {}
+    for t in rule.rows("thresholds") {
+        set := override.get("thresholds").get(t.text("key"))
+        out = out.set(t.text("key"), set.kind() == "number" ? jsonValue(min(t.num("max"), max(t.num("min"), set.asNum()))) : t.get("default"))
+    }
+    return out
+}
+
+func collectIdle(services: ApiServices, due: Due) Collected {
+    settings := idleSettings(services, due.orgId)
+    declared := match accountPlugin(services, due.pluginId) { plugin: Plugin => plugin.manifest.get("idleFindings"), _ => Json {}, }
+    var rules = Json {}
+    var typeIds: string[] = []
+    if settings.enabled {
+        for rule in declared.rows("rules") {
+            override := settings.rules.get(due.pluginId + ":" + rule.text("id"))
+            if override.get("enabled").kind() == "boolean" && !override.flag("enabled") { continue }
+            rules = rules.set(rule.text("id"), Json { thresholds: thresholdsOf(rule, override) })
+            for id in stringsOf(rule.get("resourceTypeIds")) { if !includes(typeIds, id) { typeIds.push(id) } }
+        }
+    }
+    now := currentUnixSec(services)
+    stamp := jsonValue(isoAt(now))
+    var rows: Json[][] = []
+    if rules.keys().length > 0 {
+        byId := dict<Json>()
+        var resources: Json[] = []
+        if typeIds.length > 0 {
+            args := [jsonValue(due.id)]
+            found := findRows(services.db, "SELECT id, resource_type_id, external_id, display_name, fields_json, outputs_json FROM resources WHERE account_id = $1 AND deleted_at IS NULL AND resource_type_id IN (" + marks(typeIds, args) + ")", args)
+            if found.problem != "" { return failed(found.problem) }
+            for r in found.rows {
+                var outputs = Json {}
+                given := jsonColumn(r, "outputs_json")
+                for key in given.keys() { if given.get(key).kind() == "string" { outputs = outputs.set(key, given.get(key)) } }
+                resource := Json { id: r.text("id"), resourceTypeId: r.text("resource_type_id"), externalId: orNull(r.text("external_id")), displayName: r.text("display_name"), fields: plainFields(jsonColumn(r, "fields_json")), resolvedOutputs: outputs }
+                byId.put(r.text("id"), resource)
+                resources.push(resource)
+            }
+        }
+        reply := callProvider(services, due.orgId, due.id, "fetchIdleFindings", [jsonValue(due.id), Json { lookbackDays: settings.lookbackDays, windowEnd: isoAt(now), rules, resources }])
+        if !replyOk(reply) { return failed(replyError(reply)) }
+        seen := dict<bool>()
+        for f in listOf(reply) {
+            ruleId := clean(f.get("ruleId"), 100)
+            subject := clean(f.get("subjectKey"), 512)
+            resourceId := f.text("resourceId")
+            if !rules.get(ruleId).present() || subject == "" || seen.has(ruleId + "\n" + subject) || (resourceId != "" && !byId.has(resourceId)) { continue }
+            seen.put(ruleId + "\n" + subject, true)
+            var evidence: Json[] = []
+            for e in f.rows("evidence") {
+                metric := clean(e.get("metric"), 200)
+                if metric == "" || evidence.length == 8 { continue }
+                number0 := (name: string) => e.get(name).kind() == "number" ? e.get(name) : jsonValue(null)
+                var kept = Json { metric, label: clean(e.get("label"), 200) != "" ? clean(e.get("label"), 200) : metric, statistic: e.get("statistic"), value: number0("value"), unit: e.get("unit") }
+                if e.get("threshold").exists() { kept = kept.set("threshold", number0("threshold")) }
+                if e.text("comparison") != "" { kept = kept.set("comparison", e.get("comparison")) }
+                evidence.push(kept)
+            }
+            est := f.get("estimate")
+            var estimate = jsonValue(null)
+            if est.get("monthlyAmount").kind() == "number" && est.num("monthlyAmount") >= 0 && testPattern("^[A-Z]{3}$", "", est.text("currency")) {
+                var priced = Json { monthlyAmount: round(est.num("monthlyAmount") * 100) / 100, currency: est.text("currency"), basis: "list-price" }
+                if est.text("note") != "" { priced = priced.set("note", jsonValue(clean(est.get("note"), 500))) }
+                estimate = jsonValue(priced.encode())
+            }
+            name := clean(f.get("displayName"), 300)
+            reason := clean(f.get("reason"), 500)
+            rows.push([
+                jsonValue(uuid()), jsonValue(due.orgId), jsonValue(due.id), jsonValue(due.pluginId), jsonValue(ruleId), jsonValue(subject), orNull(resourceId), orNull(byId.getOr(resourceId, Json {}).text("resourceTypeId")),
+                jsonValue(name != "" ? name : subject), orNull(resourceId == "" ? clean(f.get("subjectLabel"), 100) : ""), jsonValue(reason != "" ? reason : "Idle over the lookback window"),
+                jsonValue(jsonValue(evidence).encode()), estimate, jsonValue(plainFields(f.get("fields")).encode()), jsonValue(settings.lookbackDays), stamp
+            ])
+        }
+    }
+    problem := replaceAll(
+        services, rows,
+        "INSERT INTO account_idle_findings (id, organization_id, account_id, plugin_id, rule_id, subject_key, resource_id, resource_type_id, display_name, subject_label, reason, evidence, estimate, fields, lookback_days, first_detected_at, evaluated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16) ON CONFLICT (account_id, rule_id, subject_key) DO UPDATE SET resource_id = excluded.resource_id, resource_type_id = excluded.resource_type_id, display_name = excluded.display_name, subject_label = excluded.subject_label, reason = excluded.reason, evidence = excluded.evidence, estimate = excluded.estimate, fields = excluded.fields, lookback_days = excluded.lookback_days, evaluated_at = excluded.evaluated_at",
+        "DELETE FROM account_idle_findings WHERE account_id = $1 AND evaluated_at <> $2", [jsonValue(due.id), stamp]
+    )
+    return problem != "" ? failed(problem) : Collected { count: rows.length, problem: "" }
+}
+
+func priceOf(raw: Json) Json {
+    currency := toUpper(clean(raw.get("currency"), 3))
+    if raw.get("monthly").kind() != "number" || !finite(raw.num("monthly")) || raw.num("monthly") < 0 || currency == "" || !includes(["billing", "catalog", "configured", "list-price"], raw.text("source")) { return Json {} }
+    out := Json { monthly: raw.num("monthly"), currency, source: raw.text("source") }
+    note := clean(raw.get("note"), 300)
+    return note != "" ? out.set("note", jsonValue(note)) : out
+}
+
+func collectSeats(services: ApiServices, due: Due) Collected {
+    declared := match accountPlugin(services, due.pluginId) { plugin: Plugin => plugin.manifest.get("seats"), _ => Json {}, }
+    set := findRow(services.db, "SELECT inactive_days FROM org_seat_settings WHERE organization_id = $1", [jsonValue(due.orgId)]).row.num("inactive_days")
+    reply := readWhole(() => callProvider(services, due.orgId, due.id, "fetchSeats", [jsonValue(due.id), Json { lookbackDays: set > 0 ? set : 30 }]))
+    if !replyOk(reply) { return failed(replyError(reply)) }
+    if replyJson(reply).kind() != "array" { return failed("The provider did not answer with a list of seats") }
+    stamp := jsonValue(isoAt(currentUnixSec(services)))
+    var rows: Json[][] = []
+    seen := dict<bool>()
+    for s in listOf(reply) {
+        member := clean(s.get("memberId"), 200)
+        product := clean(s.get("product"), 100)
+        kind := clean(s.get("seatType"), 100)
+        key := clean(s.get("seatKey"), 100)
+        if member == "" || product == "" || kind == "" || seen.has(member + "\n" + key) { continue }
+        seen.put(member + "\n" + key, true)
+        price := priceOf(s.get("price"))
+        activity := s.get("activity")
+        basis := includes(["last-activity", "last-login", "usage-window"], activity.text("basis")) ? activity.text("basis") : "none"
+        window := basis == "usage-window" && activity.num("windowDays") > 0 ? jsonValue(floor(activity.num("windowDays"))) : jsonValue(null)
+        cheaper := priceOf(s.get("downgrade").get("price"))
+        cheaperType := clean(s.get("downgrade").get("seatType"), 100)
+        downgrade := cheaper.text("currency") != "" && cheaperType != "" ? jsonValue((Json { seatType: cheaperType, price: cheaper, reason: clean(s.get("downgrade").get("reason"), 300) }).encode()) : jsonValue(null)
+        var context = Json {}
+        for k in s.get("context").keys() { if clean(s.get("context").get(k), 300) != "" { context = context.set(len(k) > 60 ? substring(k, 0, 60) : k, jsonValue(clean(s.get("context").get(k), 300))) } }
+        typeId := clean(s.get("resource").get("resourceTypeId"), 100)
+        externalId := clean(s.get("resource").get("externalId"), 300)
+        whole := typeId != "" && externalId != ""
+        rows.push([
+            jsonValue(uuid()), jsonValue(due.orgId), jsonValue(due.id), jsonValue(due.pluginId), jsonValue(member), jsonValue(key),
+            orNull(clean(s.get("name"), 200)), orNull(toLower(clean(s.get("email"), 320))), orNull(clean(s.get("login"), 200)), jsonValue(product),
+            jsonValue(includes(["ai-coding", "ai-assistant", "source-control", "identity"], s.text("category")) ? s.text("category") : "other"), jsonValue(kind),
+            price.get("monthly").exists() ? price.get("monthly") : jsonValue(null), orNull(price.text("currency")), orNull(price.text("source")), orNull(price.text("note")),
+            jsonValue(basis), basis == "none" ? jsonValue(null) : timeOf(activity.get("lastActiveAt")), window, jsonValue(clean(activity.get("source"), 200)),
+            timeOf(s.get("assignedAt")), timeOf(s.get("pendingRemovalOn")), jsonValue(s.flag("removable") && declared.flag("removal")), orNull(clean(s.get("removalNote"), 300)),
+            downgrade, context.keys().length > 0 ? jsonValue(context.encode()) : jsonValue(null), whole ? jsonValue(typeId) : jsonValue(null), whole ? jsonValue(externalId) : jsonValue(null), stamp
+        ])
+    }
+    // Judged against the whole organization: the other half of a duplicate is elsewhere.
+    before := computeSeatList(services, due.orgId)
+    columns := "name, email, login, product, category, seat_type, monthly_price, currency, price_source, price_note, activity_basis, last_active_at, activity_window_days, activity_source, assigned_at, pending_removal_on, removable, removal_note, downgrade, context, resource_type_id, external_id, last_seen_at"
+    problem := replaceAll(
+        services, rows,
+        "INSERT INTO account_seats (id, organization_id, account_id, plugin_id, member_id, seat_key, " + columns + ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29) ON CONFLICT (account_id, member_id, seat_key) DO UPDATE SET " + setAll(columns) + ", updated_at = excluded.last_seen_at",
+        "DELETE FROM account_seats WHERE account_id = $1 AND last_seen_at < $2", [jsonValue(due.id), stamp]
+    )
+    if problem != "" { return failed(problem) }
+    var listed: Json[] = []
+    for row in rows { listed.push(Json { memberId: row[4], seatKey: row[5], seatType: row[11], pendingRemovalOn: row[21] }) }
+    savingsFromSeats(services, due.orgId, due.id, before, listed)
+    return Collected { count: rows.length, problem: "" }
+}
+
+func collectQuotas(services: ApiServices, due: Due) Collected {
+    reply := withAccount(services, due.orgId, due.id, (_plugin: Plugin, client: PluginClient) => {
+        if client.fetchQuotas == null { return ClientReply.Err("This provider does not report quotas", 400) }
+        fetch := client.fetchQuotas
+        return fetch(Json { accountId: due.id })
+    })
+    if !replyOk(reply) { return failed(replyError(reply)) }
+    if replyJson(reply).kind() != "array" { return failed("The provider did not answer with a list of quotas") }
+    stamp := jsonValue(isoAt(currentUnixSec(services)))
+    var rows: Json[][] = []
+    var history: Json[][] = []
+    for q in normalizeQuotaUsage(listOf(reply)) {
+        share := jsonValue(q.num("used") / q.num("limit"))
+        url := startsWith(q.text("docsUrl"), "https://") ? q.get("docsUrl") : jsonValue(null)
+        rows.push([
+            jsonValue(uuid()), jsonValue(due.orgId), jsonValue(due.id), q.get("id"), jsonValue(q.text("service")), jsonValue(q.text("name")), orNull(q.text("region")), q.get("limit"), q.get("used"), share,
+            orNull(q.text("unit")), q.get("adjustable").kind() == "boolean" ? q.get("adjustable") : jsonValue(null), url, stamp
+        ])
+        history.push([jsonValue(uuid()), jsonValue(due.orgId), jsonValue(due.id), q.get("id"), q.get("limit"), q.get("used"), share, stamp])
+    }
+    problem := replaceAll(
+        services, rows,
+        "INSERT INTO account_quota_usage (id, organization_id, account_id, quota_key, service, name, region, quota_limit, used, utilization, unit, adjustable, docs_url, observed_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT (account_id, quota_key) DO UPDATE SET service = excluded.service, name = excluded.name, region = excluded.region, quota_limit = excluded.quota_limit, used = excluded.used, utilization = excluded.utilization, unit = excluded.unit, adjustable = excluded.adjustable, docs_url = excluded.docs_url, observed_at = excluded.observed_at",
+        "DELETE FROM account_quota_usage WHERE account_id = $1 AND observed_at <> $2", [jsonValue(due.id), stamp]
+    )
+    if problem != "" { return failed(problem) }
+    kept := replaceAll(services, history, "INSERT INTO account_quota_snapshots (id, organization_id, account_id, quota_key, quota_limit, used, utilization, observed_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", "", [])
+    if kept != "" { eprintln("[poller] quota history of " + due.id + ": " + kept) }
+    return Collected { count: rows.length, problem: "" }
+}
+
+func numberOr(row: Json, name: string) Json { return row.get(name).kind() == "number" ? row.get(name) : jsonValue(null) }
+
+func collectCredits(services: ApiServices, due: Due) Collected {
+    declared := match accountPlugin(services, due.pluginId) { plugin: Plugin => plugin.manifest.get("credits"), _ => Json {}, }
+    reply := withAccount(services, due.orgId, due.id, (_plugin: Plugin, client: PluginClient) => {
+        if client.fetchCreditBalance == null { return ClientReply.Err("This provider does not report a credit balance", 400) }
+        fetch := client.fetchCreditBalance
+        return fetch(Json { accountId: due.id })
+    })
+    if !replyOk(reply) { return failed(replyError(reply)) }
+    if replyJson(reply).kind() != "array" { return failed("The provider did not answer with a list of balances") }
+    stamp := jsonValue(isoAt(currentUnixSec(services)))
+    var rows: Json[][] = []
+    var history: Json[][] = []
+    for b in listOf(reply) {
+        if b.get("remaining").kind() != "number" || !finite(b.num("remaining")) { continue }
+        key := jsonValue(b.text("key") != "" ? b.text("key") : "default")
+        currency := jsonValue(b.text("currency") != "" ? b.text("currency") : "USD")
+        label := b.text("label") != "" ? b.text("label") : (declared.text("label") != "" ? declared.text("label") : "Credits")
+        rows.push([jsonValue(uuid()), jsonValue(due.orgId), jsonValue(due.id), key, jsonValue(label), b.get("remaining"), currency, numberOr(b, "granted"), timeOf(b.get("expiresAt")), stamp])
+        history.push([jsonValue(uuid()), jsonValue(due.orgId), jsonValue(due.id), key, b.get("remaining"), currency, stamp])
+    }
+    problem := replaceAll(
+        services, rows,
+        "INSERT INTO account_credit_balances (id, organization_id, account_id, pot_key, label, remaining, currency, granted, credit_expires_at, observed_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (account_id, pot_key) DO UPDATE SET label = excluded.label, remaining = excluded.remaining, currency = excluded.currency, granted = excluded.granted, credit_expires_at = excluded.credit_expires_at, observed_at = excluded.observed_at",
+        "DELETE FROM account_credit_balances WHERE account_id = $1 AND observed_at <> $2", [jsonValue(due.id), stamp]
+    )
+    if problem != "" { return failed(problem) }
+    kept := replaceAll(services, history, "INSERT INTO account_credit_snapshots (id, organization_id, account_id, pot_key, remaining, currency, observed_at) VALUES ($1, $2, $3, $4, $5, $6, $7)", "", [])
+    if kept != "" { eprintln("[poller] credit history of " + due.id + ": " + kept) }
+    return Collected { count: rows.length, problem: "" }
+}
+
+func encodedOr(row: Json, name: string) Json { return row.get(name).present() ? jsonValue(row.get(name).encode()) : jsonValue(null) }
+
+func collectCommitments(services: ApiServices, due: Due) Collected {
+    reply := readWhole(() => callProvider(services, due.orgId, due.id, "fetchCommitments", [jsonValue(due.id)]))
+    if !replyOk(reply) { return failed(replyError(reply)) }
+    if replyJson(reply).kind() != "array" { return failed("The provider did not answer with a list of commitments") }
+    stamp := jsonValue(isoAt(currentUnixSec(services)))
+    var rows: Json[][] = []
+    for c in listOf(reply) {
+        if c.text("id") == "" { continue }
+        rows.push([
+            jsonValue(uuid()), jsonValue(due.orgId), jsonValue(due.id), jsonValue(due.pluginId), c.get("id"), jsonValue(c.text("kind")), jsonValue(c.text("description")),
+            orNull(c.text("scope")), orNull(c.text("region")), timeOf(c.get("startDate")), timeOf(c.get("endDate")), numberOr(c, "termDays"), orNull(c.text("paymentOption")), orNull(c.text("currency")),
+            numberOr(c, "upfrontAmount"), numberOr(c, "recurringAmount"), orNull(c.text("recurringPeriod")), numberOr(c, "hourlyCommitmentAmount"), encodedOr(c, "unitCommitments"),
+            jsonValue(c.text("state")), encodedOr(c, "providerUtilization"), stamp
+        ])
+    }
+    problem := replaceAll(
+        services, rows,
+        "INSERT INTO account_commitments (id, organization_id, account_id, plugin_id, commitment_id, kind, description, scope, region, start_date, end_date, term_days, payment_option, currency, upfront_amount, recurring_amount, recurring_period, hourly_commitment_amount, unit_commitments, state, provider_utilization, last_seen_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22) ON CONFLICT (account_id, commitment_id) DO UPDATE SET " + setAll("kind, description, scope, region, start_date, end_date, term_days, payment_option, currency, upfront_amount, recurring_amount, recurring_period, hourly_commitment_amount, unit_commitments, state, provider_utilization, last_seen_at") + ", updated_at = excluded.last_seen_at",
+        "DELETE FROM account_commitments WHERE account_id = $1 AND last_seen_at < $2", [jsonValue(due.id), stamp]
+    )
+    return problem != "" ? failed(problem) : Collected { count: rows.length, problem: "" }
+}
+
+func setAll(columns: string) string {
+    var sets: string[] = []
+    for name in split(columns, ", ") { sets.push(name + " = excluded." + name) }
+    return join(sets, ", ")
+}
+
+func safeUrl(url: string) Json { return startsWith(url, "https://") ? jsonValue(url) : jsonValue(null) }
+
+func boolOr(row: Json, name: string) Json { return row.get(name).kind() == "boolean" ? row.get(name) : jsonValue(null) }
+
+const MOST_FINDINGS = 50000
+
+func collectVulnerabilities(services: ApiServices, due: Due) Collected {
+    reply := readWhole(() => callProvider(services, due.orgId, due.id, "listVulnerabilityFindings", [jsonValue(due.id)]))
+    if !replyOk(reply) { return failed(replyError(reply)) }
+    if replyJson(reply).kind() != "array" { return failed("The scanner did not answer with a list of findings") }
+    given := listOf(reply)
+    findings := normalizeVulnerabilityFindings(given)
+    if findings.length > MOST_FINDINGS { return failed("The scanner has more than " + MOST_FINDINGS + " findings, and part of a list would read the rest as fixed, so it was not used.") }
+    stamp := jsonValue(isoAt(currentUnixSec(services)))
+    var rows: Json[][] = []
+    for f in findings {
+        a := f.get("artifact")
+        title := f.text("title")
+        rows.push([
+            jsonValue(uuid()), jsonValue(due.orgId), jsonValue(due.id), jsonValue(due.pluginId), f.get("id"), f.get("advisoryId"), jsonValue(jsonValue(stringsOf(f.get("aliases"))).encode()),
+            orNull(len(title) > 1000 ? substring(title, 0, 1000) : title), f.get("severity"), numberOr(f, "cvssScore"), orNull(f.text("cvssVector")), orNull(f.text("packageName")), orNull(f.text("packageEcosystem")),
+            orNull(f.text("installedVersion")), orNull(f.text("fixedVersion")), boolOr(f, "fixAvailable"), boolOr(f, "exploitAvailable"), jsonValue(a.text("kind")), jsonValue(a.text("name")), orNull(a.text("digest")),
+            jsonValue(jsonValue(stringsOf(a.get("tags"))).encode()), orNull(a.text("resourceExternalId")), safeUrl(a.text("url")), timeOf(f.get("firstSeenAt")), timeOf(f.get("lastSeenAt")), safeUrl(f.text("url")), stamp
+        ])
+    }
+    columns := "plugin_id, finding_id, advisory_id, aliases, title, severity, cvss_score, cvss_vector, package_name, package_ecosystem, installed_version, fixed_version, fix_available, exploit_available, artifact_kind, artifact_name, artifact_digest, artifact_tags, artifact_resource_id, artifact_url, first_seen_at, last_seen_at, url, collected_at"
+    var places: string[] = []
+    for i := 1; i <= 27; i++ { places.push("$" + i) }
+    before := findRows(services.db, "SELECT finding_id, advisory_id, severity, artifact_kind, artifact_name, first_seen_at, created_at FROM account_vulnerability_findings WHERE account_id = $1", [jsonValue(due.id)])
+    if before.problem != "" { return failed(before.problem) }
+    problem := replaceAll(
+        services, rows,
+        "INSERT INTO account_vulnerability_findings (id, organization_id, account_id, " + columns + ") VALUES (" + join(places, ", ") + ") ON CONFLICT (account_id, finding_id) DO UPDATE SET " + setAll(columns),
+        "DELETE FROM account_vulnerability_findings WHERE account_id = $1 AND collected_at <> $2", [jsonValue(due.id), stamp]
+    )
+    if problem != "" { return failed(problem) }
+    // What is gone was fixed, unless something here could not be understood.
+    if given.length == findings.length {
+        still := dict<bool>()
+        for f in findings { still.put(f.text("id"), true) }
+        for old in before.rows {
+            if still.has(old.text("finding_id")) { continue }
+            write(services, "INSERT INTO vulnerability_resolutions (id, organization_id, account_id, plugin_id, finding_id, advisory_id, severity, artifact_kind, artifact_name, first_seen_at, resolved_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)", [
+                jsonValue(uuid()), jsonValue(due.orgId), jsonValue(due.id), jsonValue(due.pluginId), old.get("finding_id"), old.get("advisory_id"), old.get("severity"), old.get("artifact_kind"), old.get("artifact_name"),
+                timeOrNull(old, old.text("first_seen_at") != "" ? "first_seen_at" : "created_at"), stamp
+            ])
+        }
+    }
+    return Collected { count: rows.length, problem: "" }
+}
+
+// Seats and commitments have no help link of their own.
+func settle(services: ApiServices, due: Due, table: string, got: Collected, every: number, spread: number, first: number) {
+    now := currentUnixSec(services)
+    links := table == "account_seat_polls" || table == "account_commitment_polls" ? "" : ", last_error_help_label = NULL, last_error_help_url = NULL"
+    if got.problem != "" {
+        eprintln("[poller] " + replace(replace(table, "account_", ""), "_polls", "") + " read of " + due.id + " (" + due.pluginId + ") failed: " + got.problem)
+        write(services, "UPDATE " + table + " SET next_poll_at = $2, failure_count = failure_count + 1, last_error = $3" + links + " WHERE account_id = $1", [jsonValue(due.id), jsonValue(isoAt(now + waitAfter(due.failures, first, DAY))), jsonValue(substring(got.problem, 0, min(500, len(got.problem))))])
+        return
+    }
+    write(services, "UPDATE " + table + " SET last_polled_at = $2, next_poll_at = $3, failure_count = 0, last_error = NULL" + links + " WHERE account_id = $1", [jsonValue(due.id), jsonValue(isoAt(now)), jsonValue(isoAt(now + every + floor(scatter(due.id) * spread)))])
+}
+
+// ---------------------------------------------------------------------------
+
+export func pollAccounts(services: ApiServices) void {
+    accounts := claim(services, "", "", PER_TICK)
+    for start := 0; start < accounts.length; start = start + AT_ONCE {
+        var pending: Task<void>[] = []
+        for i := start; i < min(accounts.length, start + AT_ONCE); i++ {
+            due := accounts[i]
+            work := spawn pollInventory(services, due)
+            pending.push(work)
+        }
+        for work in pending { work.result() }
+    }
+    // One at a time, as these say which part of an answer was missing.
+    for due in claim(services, "costs", "costs", DAILY_PER_TICK) { pollCosts(services, due) }
+    for due in claim(services, "quotas", "infrastructure", DAILY_PER_TICK) { settle(services, due, "account_quota_polls", collectQuotas(services, due), 6 * HOUR, 45 * 60, HOUR / 2) }
+    for due in claim(services, "seats", "costs", DAILY_PER_TICK) { settle(services, due, "account_seat_polls", collectSeats(services, due), DAY, 2 * HOUR, HOUR) }
+    for due in claim(services, "credits", "costs", DAILY_PER_TICK) { settle(services, due, "account_credit_polls", collectCredits(services, due), 12 * HOUR, HOUR, HOUR) }
+    for due in claim(services, "commitments", "costs", DAILY_PER_TICK) { settle(services, due, "account_commitment_polls", collectCommitments(services, due), DAY, 2 * HOUR, HOUR) }
+    for due in claim(services, "vulnerabilities", "security", DAILY_PER_TICK) { settle(services, due, "account_vulnerability_polls", collectVulnerabilities(services, due), 6 * HOUR, 45 * 60, HOUR / 2) }
+    for due in claim(services, "idleFindings", "costs", DAILY_PER_TICK) { settle(services, due, "account_idle_polls", collectIdle(services, due), DAY, 2 * HOUR, HOUR) }
+}
+
+
+// Ask for a new read at the next tick. Returns how many accounts that is.
+export func readSoon(services: ApiServices, orgId: string, table: string) number {
+    return rowsOrLog(services.db, "[poller] rescan", "UPDATE " + table + " SET next_poll_at = $2 WHERE organization_id = $1 RETURNING account_id", [jsonValue(orgId), jsonValue(isoAt(currentUnixSec(services)))]).length
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func accounts_are_read_when_due_and_only_then() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        var clock = 1767654000
+        var broken = false
+        var calls: string[] = []
+        var costs = [Json { date: "2026-01-04", service: "Disks", currency: "usd", amount: 5 }, Json { date: "2026-01-04", service: "VMs", currency: "USD", amount: 7 }]
+        capabilities := dict<async (args: Json[]) => ClientReply>()
+        capabilities.put("fetchSeats", (args: Json[]) => {
+            calls.push("seats")
+            return ClientReply.Ok(jsonValue([Json { memberId: "m1", product: "Fake", seatType: "Pro", email: "A@X.TEST", price: Json { monthly: 20, currency: "usd", source: "billing" }, activity: Json { basis: "last-login", lastActiveAt: "2025-01-01T00:00:00Z" }, removable: true }, Json { memberId: "m2" }]))
+        })
+        capabilities.put("fetchCommitments", (_args: Json[]) => ClientReply.Ok(jsonValue([Json { id: "ri-1", kind: "reservation", description: "One year", state: "active", endDate: "2026-06-01", unitCommitments: [Json { units: 2 }] }])))
+        capabilities.put("listVulnerabilityFindings", (_args: Json[]) => {
+            var out = [Json { id: "f1", advisoryId: "cve-1", severity: "High", artifact: Json { kind: "image", name: "web" } }]
+            if !broken { out.push(Json { id: "f2", advisoryId: "CVE-2", cvssScore: 9.8, artifact: Json { kind: "image", name: "web" } }) }
+            return ClientReply.Ok(jsonValue(out))
+        })
+        capabilities.put("fetchIdleFindings", (args: Json[]) => {
+            calls.push("idle " + args[1].get("rules").get("nat").get("thresholds").num("maxBytes") + " " + args[1].rows("resources").length)
+            return ClientReply.Ok(jsonValue([Json { ruleId: "nat", subjectKey: "n1", resourceId: "box", displayName: "Box", reason: "Nothing uses it" }, Json { ruleId: "other", subjectKey: "x" }]))
+        })
+        plugins := dict<Plugin>()
+        plugins.put("fake", Plugin {
+            manifest: Json {
+                id: "fake", displayName: "Fake", costs: Json { restatementDays: 3 }, quotas: Json { label: "Limits" }, seats: Json { removal: true }, credits: Json { label: "Prepaid" }, commitments: Json { kinds: [] }, vulnerabilities: Json { label: "Scan" },
+                idleFindings: Json { rules: [Json { id: "nat", resourceTypeIds: ["box"], thresholds: [Json { key: "maxBytes", default: 10, min: 0, max: 50 }] }] },
+                preflight: Json { capabilities: [Json { id: "costs" }] }
+            },
+            resourceTypes: [Json { id: "box" }],
+            createClient: (_c: Json, _s: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => {
+                    calls.push("list")
+                    return broken ? ClientReply.Err("Try later", 503) : ClientReply.Ok(jsonValue([Json { id: "box", displayName: "Box", fields: Json {} }]))
+                },
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Void,
+                renderDetail: (_r: Json) => ClientReply.Void,
+                fetchCostData: (opts: Json) => {
+                    calls.push("costs")
+                    var out: Json[] = []
+                    for row in costs { if row.text("date") >= opts.text("fromDate") && row.text("date") <= opts.text("toDate") { out.push(row) } }
+                    return ClientReply.Ok(jsonValue(out))
+                },
+                fetchQuotas: (_o: Json) => ClientReply.Ok(jsonValue([Json { id: "q", service: "VMs", name: "Boxes", limit: 10, used: 4 }])),
+                fetchCreditBalance: (_o: Json) => ClientReply.Ok(jsonValue([Json { remaining: 12.5 }])),
+                capabilities
+            }
+        })
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => clock }
+        write(services, "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')", [])
+        add := (id: string, products: string) => match encrypt("{}", key, buildAad("account", id, "credentials")) {
+            ok(sealed) => write(services, "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv, products) VALUES ($1, 'o', 'fake', $1, $2, $3, $4)", [jsonValue(id), jsonValue(sealed.ciphertext), jsonValue(sealed.iv), orNull(products)]),
+            err(e) => assertEq(e.message, ""),
+        }
+        add("a", "")
+        one := (sql: string) => findRow(db, sql, []).row
+        pollAccounts(services)
+        assertEq(one("SELECT COUNT(*) AS n FROM resources").num("n"), 1)
+        assertEq(one("SELECT SUM(amount) AS n FROM cost_daily").num("n"), 12)
+        assertEq(one("SELECT utilization AS n FROM account_quota_usage").num("n"), 0.4)
+        assertEq(one("SELECT email FROM account_seats").text("email"), "a@x.test")
+        assertEq(one("SELECT COUNT(*) AS n FROM account_idle_findings").num("n"), 1)
+        assert(includes(calls, "idle 10 1"))
+        assertEq(one("SELECT label FROM account_credit_balances").text("label"), "Prepaid")
+        assertEq(one("SELECT commitment_id AS id FROM account_commitments").text("id"), "ri-1")
+        assertEq(one("SELECT severity FROM account_vulnerability_findings WHERE finding_id = 'f2'").text("severity"), "critical")
+        assert(one("SELECT cost_backfilled_at AS t FROM accounts WHERE id = 'a'").get("t").present())
+
+        // Nothing is due yet.
+        calls = []
+        pollAccounts(services)
+        assertEq(calls.length, 0)
+
+        // A day later one charge is gone, and the account cannot be listed.
+        clock = clock + DAY + 3 * HOUR
+        costs = [costs[1]]
+        broken = true
+        pollAccounts(services)
+        assertEq(one("SELECT SUM(amount) AS n FROM cost_daily").num("n"), 7)
+        assertEq(one("SELECT poll_failure_count AS n FROM accounts WHERE id = 'a'").num("n"), 1)
+        assertEq(one("SELECT finding_id AS id FROM vulnerability_resolutions").text("id"), "f2")
+        assertEq(one("SELECT COUNT(*) AS n FROM resources WHERE deleted_at IS NULL").num("n"), 1)
+
+        // Connected for its costs alone, nothing is listed.
+        calls = []
+        add("b", "[\"costs\"]")
+        for due in claim(services, "", "", 9) { assert(due.id != "b") }
+        assertEq(claim(services, "costs", "costs", 9).length, 1)
+        assertEq(readSoon(services, "o", "account_seat_polls"), 1)
+        assertEq(waitAfter(3, 15, 600), 120)
+        assert(willPass("HTTP 503", 0) && !willPass("Access denied", 403))
+    }
+}

@@ -1,0 +1,66 @@
+import { jsonField, jsonSubArray, jsonStrings } from "std/json"
+import { parseNumber } from "std/math"
+import { style } from "./model"
+
+export func Badge(row: string) {
+    return (
+        <span class={"rounded-md px-2 py-0.5 text-[11px] leading-[15.7px] font-medium " + style(jsonField(row,"status"))}>{jsonField(row,"badge")}</span>
+    )
+}
+
+export func Lines(items: string[]) {
+    return (
+        <div class="flex flex-col pl-2 text-xs text-danger">
+            {items.map((value) => (
+                <div class="flex gap-2 items-start">
+                    <span>•</span>
+                    <span class="flex-1 min-w-0 whitespace-normal">{value}</span>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+export func Source(row: string) {
+    snapshot := jsonField(row,"kind") == "snapshot"
+    count := jsonField(row,"itemCount")
+    metrics := jsonSubArray(row,"metrics")
+    gaps := jsonStrings(jsonField(row,"gaps"))
+    return (
+        <div class="flex flex-col rounded-xl border border-border px-4 py-3 shrink-0">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="text-sm font-medium text-on-surface">{jsonField(row,"label")}</span>
+                <Badge row={row} />
+                <span class="text-[11px] text-on-surface-faint" title={snapshot ? "Describes the organization as it stands now; the period does not filter it." : "A log of what happened, filtered to the period."}>{snapshot ? "Snapshot" : "Period log"}</span>
+                {parseNumber(count) > 0 ? (<span class="text-[11px] text-on-surface-faint">{count + " row(s) in the pack"}</span>) : null}
+            </div>
+            <p class="mt-1 text-xs text-on-surface-secondary whitespace-normal">{jsonField(row,"summary")}</p>
+            {jsonField(row,"status") == "unavailable" && jsonField(row,"error") != "" ? (
+                <p role="alert" class="mt-1 text-xs text-danger whitespace-normal">{jsonField(row,"error")}</p>
+            ) : null}
+            {gaps.length > 0 ? (<div class="mt-2"><Lines items={gaps} /></div>) : null}
+            {metrics.length > 0 ? (
+                <div class="mt-2 flex flex-col text-xs max-w-md">
+                    {metrics.map((metric,i) => (
+                        <div class={"flex items-center justify-between gap-3 py-1 " + (i == metrics.length - 1 ? "" : "border-b border-border")}>
+                            <span class="text-on-surface-tertiary">{jsonField(metric,"label")}</span>
+                            <span class="tabular-nums text-on-surface">{jsonField(metric,"text")}</span>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+export func Sources(items: string[]) {
+    return (
+        <div class="mt-8 flex flex-col shrink-0">
+            <h2 class="mb-1 text-sm font-semibold">Evidence sources</h2>
+            <p class="mb-3 text-xs text-on-surface-faint whitespace-normal">What each source reported for this period. A source you lack the permission for is listed as unavailable rather than hidden.</p>
+            <div class="flex flex-col gap-2">
+                {items.map((item) => (<Source row={item} />))}
+            </div>
+        </div>
+    )
+}

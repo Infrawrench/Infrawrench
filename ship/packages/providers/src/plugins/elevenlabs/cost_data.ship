@@ -1,0 +1,502 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, len, substring, toLower, toUpper } from "std/str"
+import { abs, finite, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, Dict, includes, sorted, compareText } from "std/collections"
+import { listPageError, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { rawElevenLabsRequest, vendorName } from "./api"
+
+func usageByProductPath() string { return "/v1/workspace/analytics/query/usage-by-product-over-time" }
+func characterStatsPath() string { return "/v1/usage/character-stats" }
+func subscriptionPath() string { return "/v1/user/subscription" }
+func dayMs() number { return 86400000 }
+func daySeconds() number { return 86400 }
+func fallbackCurrency() string { return "USD" }
+
+func currencyUnits() string[] { return ["usd", "eur", "inr", "pln", "gbp"] }
+func moneyColumnNames() string[] { return ["fiat_units_spent", "fiat_units", "cost", "spend", "amount"] }
+func timeColumnNames() string[] { return ["time", "timestamp", "bucket", "bucket_start", "start_time", "date"] }
+
+export func elevenLabsCostSetupErrorMessage() string {
+    return "This ElevenLabs API key cannot read usage. Grant it the User / usage read scope, or replace it with a workspace key, then re-run cost collection."
+}
+
+func isForbidden(statusCode: number) bool {
+    return statusCode == 401 || statusCode == 403
+}
+
+func isMissingEndpoint(statusCode: number) bool {
+    return statusCode == 404 || statusCode == 405 || statusCode == 501
+}
+
+func normalizeCurrency(cell: Json) string {
+    if cell.kind() != "string" { return "" }
+    trimmed := trim(cell.asText())
+    if !testPattern("^[A-Za-z]{3}$", "", trimmed) { return "" }
+    return toUpper(trimmed)
+}
+
+func dayStartMs(isoDate: string) number {
+    return isoMillis(isoDate + "T00:00:00.000Z")
+}
+
+func toIsoDate(cell: Json) string {
+    if !cell.present() { return "" }
+    if cell.kind() == "number" {
+        val := cell.asNum()
+        if !finite(val) { return "" }
+        ms := abs(val) < 100000000000 ? val * 1000 : val
+        iso := isoFromMillis(ms)
+        return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+    }
+    if cell.kind() == "string" {
+        s := cell.asText()
+        if testPattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}", "", s) {
+            return substring(s, 0, 10)
+        }
+        parsed := isoMillis(s)
+        if finite(parsed) {
+            iso := isoFromMillis(parsed)
+            return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+        }
+    }
+    return ""
+}
+
+func toNum(cell: Json) number {
+    if cell.kind() == "number" && finite(cell.asNum()) { return cell.asNum() }
+    if cell.kind() == "string" && trim(cell.asText()) != "" {
+        n := parseNumber(trim(cell.asText()))
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+func toLabel(cell: Json) string {
+    if !cell.present() { return "" }
+    k := cell.kind()
+    if k == "string" || k == "number" || k == "boolean" { return cell.asText() }
+    return ""
+}
+
+func parseJsonBody(rawBody: string, path: string) Json {
+    if rawBody == "" { return Json { ok: true, body: Json {}, error: "" } }
+    parsed := readJson(rawBody)
+    if parsed.kind() == "missing" {
+        clipped := len(rawBody) > 200 ? substring(rawBody, 0, 200) : rawBody
+        return Json {
+            ok: false,
+            body: null,
+            error: "ElevenLabs API returned a malformed JSON body for " + path + ": " + clipped
+        }
+    }
+    return Json { ok: true, body: parsed, error: "" }
+}
+
+func workspaceCurrency(apiKey: string, caCert: string, httpService: HttpHostServices) string {
+    res := rawElevenLabsRequest(
+        apiKey,
+        caCert,
+        httpService,
+        "GET",
+        subscriptionPath(),
+        Json {},
+        "",
+        false,
+        false,
+        Json { "Content-Type": "application/json" }
+    )
+    if !res.flag("ok") { return fallbackCurrency() }
+    st := res.num("status")
+    if st < 200 || st >= 300 { return fallbackCurrency() }
+    parsed := parseJsonBody(res.text("rawBody"), subscriptionPath())
+    if !parsed.flag("ok") || parsed.get("body").kind() != "object" { return fallbackCurrency() }
+    cur := normalizeCurrency(parsed.get("body").get("currency"))
+    return cur != "" ? cur : fallbackCurrency()
+}
+
+func findColIdx(columns: Json[], candidates: string[]) number {
+    var i = 0
+    for i < columns.length {
+        if includes(candidates, toLower(columns[i].asText())) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+func planColumns(body: Json) Json {
+    if body.kind() != "object" { return jsonValue(null) }
+    columns := body.rows("columns")
+    types := body.rows("column_types")
+    units := body.rows("column_units")
+
+    var timeIdx = -1
+    var ti = 0
+    for ti < types.length {
+        if types[ti].asText() == "DateTime" {
+            timeIdx = ti
+            break
+        }
+        ti = ti + 1
+    }
+    if timeIdx < 0 { timeIdx = findColIdx(columns, timeColumnNames()) }
+
+    var currencyCols: number[] = []
+    var ui = 0
+    for ui < units.length {
+        if units[ui].kind() == "string" && includes(currencyUnits(), toLower(units[ui].asText())) {
+            currencyCols.push(ui)
+        }
+        ui = ui + 1
+    }
+
+    var moneyIdx = -1
+    for idx in currencyCols {
+        if idx < columns.length && includes(moneyColumnNames(), toLower(columns[idx].asText())) {
+            moneyIdx = idx
+            break
+        }
+    }
+    if moneyIdx < 0 && currencyCols.length > 0 { moneyIdx = currencyCols[0] }
+    if moneyIdx < 0 { moneyIdx = findColIdx(columns, moneyColumnNames()) }
+    if moneyIdx < 0 || timeIdx < 0 { return jsonValue(null) }
+
+    var unitCurrency = ""
+    if moneyIdx < units.length && units[moneyIdx].kind() == "string" {
+        uLow := toLower(units[moneyIdx].asText())
+        if includes(currencyUnits(), uLow) { unitCurrency = toUpper(uLow) }
+    }
+
+    var creditsIdx = -1
+    var ci = 0
+    for ci < units.length {
+        if units[ci].kind() == "string" && units[ci].asText() == "credits" {
+            creditsIdx = ci
+            break
+        }
+        ci = ci + 1
+    }
+
+    return Json {
+        timeIdx,
+        moneyIdx,
+        creditsIdx,
+        serviceIdx: findColIdx(columns, ["product_type"]),
+        regionIdx: findColIdx(columns, ["region"]),
+        currencyIdx: findColIdx(columns, ["fiat_currency"]),
+        unitCurrency
+    }
+}
+
+func finalizeBuckets(
+    keys: string[],
+    dates: Dict<string>,
+    services: Dict<string>,
+    regions: Dict<string>,
+    currencies: Dict<string>,
+    amounts: Dict<number>,
+    credits: Dict<number>
+) Json[] {
+    ordered := sorted(keys, (a: string, b: string) => compareText(a, b))
+    var rows: Json[] = []
+    for k in ordered {
+        amt := amounts.getOr(k, 0)
+        if amt == 0 { continue }
+        var row = Json {
+            date: dates.getOr(k, ""),
+            currency: currencies.getOr(k, fallbackCurrency()),
+            amount: amt
+        }
+        svc := services.getOr(k, "")
+        if svc != "" { row = row.set("service", jsonValue(svc)) }
+        reg := regions.getOr(k, "")
+        if reg != "" { row = row.set("region", jsonValue(reg)) }
+        cred := credits.getOr(k, 0)
+        if cred > 0 {
+            row = row.set("usageAmount", jsonValue(cred)).set("usageUnit", jsonValue("credits"))
+        }
+        rows.push(row)
+    }
+    return rows
+}
+
+func fetchViaAnalytics(apiKey: string, caCert: string, httpService: HttpHostServices, costRange: Json) Json {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    payload := Json {
+        start_time: dayStartMs(fromDate),
+        end_time: dayStartMs(toDate) + dayMs() - 1,
+        interval_seconds: daySeconds(),
+        group_by: ["product_type", "region", "fiat_currency"],
+        time_zone: "UTC"
+    }
+
+    res := rawElevenLabsRequest(
+        apiKey,
+        caCert,
+        httpService,
+        "POST",
+        usageByProductPath(),
+        Json {},
+        payload.encode(),
+        true,
+        false,
+        Json { "Content-Type": "application/json" }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, fallback: false, rows: [], error: res.text("error") }
+    }
+    st := res.num("status")
+    if isMissingEndpoint(st) || isForbidden(st) {
+        return Json { ok: false, fallback: true, rows: [], error: "" }
+    }
+    rawBody := res.text("rawBody")
+    if st < 200 || st >= 300 {
+        clipped := len(rawBody) > 500 ? substring(rawBody, 0, 500) : rawBody
+        return Json {
+            ok: false,
+            fallback: false,
+            rows: [],
+            error: "ElevenLabs API error " + st + " for " + usageByProductPath() + ": " + clipped
+        }
+    }
+
+    parsed := parseJsonBody(rawBody, usageByProductPath())
+    if !parsed.flag("ok") {
+        return Json { ok: false, fallback: false, rows: [], error: parsed.text("error") }
+    }
+    body := parsed.get("body")
+    plan := planColumns(body)
+    if !plan.present() {
+        return Json { ok: false, fallback: true, rows: [], error: "" }
+    }
+
+    checked := requireListPage(body, vendorName(), usageByProductPath(), "rows")
+    if !checked.flag("ok") {
+        return Json { ok: false, fallback: false, rows: [], error: checked.text("error") }
+    }
+    rows := checked.rows("items")
+    if rows.length == 0 {
+        return Json { ok: true, fallback: false, rows: [], error: "" }
+    }
+
+    var defaultCurrency = plan.text("unitCurrency")
+    if defaultCurrency == "" {
+        defaultCurrency = workspaceCurrency(apiKey, caCert, httpService)
+    }
+
+    var keyOrder: string[] = []
+    dates := dict<string>()
+    services := dict<string>()
+    regions := dict<string>()
+    currencies := dict<string>()
+    amounts := dict<number>()
+    credits := dict<number>()
+
+    timeIdx := plan.num("timeIdx")
+    moneyIdx := plan.num("moneyIdx")
+    creditsIdx := plan.num("creditsIdx")
+    serviceIdx := plan.num("serviceIdx")
+    regionIdx := plan.num("regionIdx")
+    currencyIdx := plan.num("currencyIdx")
+
+    var dated = 0
+    for row in rows {
+        if row.kind() != "array" { continue }
+        date := toIsoDate(row.at(timeIdx))
+        if date == "" { continue }
+        dated = dated + 1
+        if date < fromDate || date > toDate { continue }
+
+        amount := toNum(row.at(moneyIdx))
+        cred := creditsIdx >= 0 ? toNum(row.at(creditsIdx)) : 0
+        if amount == 0 && cred == 0 { continue }
+
+        svc := serviceIdx >= 0 ? toLabel(row.at(serviceIdx)) : ""
+        reg := regionIdx >= 0 ? toLabel(row.at(regionIdx)) : ""
+        rowCur := currencyIdx >= 0 ? normalizeCurrency(row.at(currencyIdx)) : ""
+        cur := rowCur != "" ? rowCur : defaultCurrency
+
+        bKey := date + "|" + svc + "|" + reg + "|" + cur
+        if !amounts.has(bKey) {
+            keyOrder.push(bKey)
+            dates.put(bKey, date)
+            services.put(bKey, svc)
+            regions.put(bKey, reg)
+            currencies.put(bKey, cur)
+            amounts.put(bKey, amount)
+            credits.put(bKey, cred)
+        } else {
+            amounts.put(bKey, amounts.getOr(bKey, 0) + amount)
+            credits.put(bKey, credits.getOr(bKey, 0) + cred)
+        }
+    }
+
+    if dated == 0 {
+        return Json { ok: false, fallback: true, rows: [], error: "" }
+    }
+    return Json {
+        ok: true,
+        fallback: false,
+        rows: finalizeBuckets(keyOrder, dates, services, regions, currencies, amounts, credits),
+        error: ""
+    }
+}
+
+func fetchViaCharacterStats(apiKey: string, caCert: string, httpService: HttpHostServices, costRange: Json) Json {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    baseQuery := Json {
+        start_unix: dayStartMs(fromDate),
+        end_unix: dayStartMs(toDate) + dayMs() - 1,
+        aggregation_interval: "day",
+        metric: "fiat_units_spent",
+        breakdown_type: "product_type"
+    }
+
+    var res = rawElevenLabsRequest(
+        apiKey,
+        caCert,
+        httpService,
+        "GET",
+        characterStatsPath(),
+        baseQuery.set("include_workspace_metrics", jsonValue(true)),
+        "",
+        false,
+        false,
+        Json { "Content-Type": "application/json" }
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, isSetupError: false, rows: [], error: res.text("error") }
+    }
+    if isForbidden(res.num("status")) {
+        res = rawElevenLabsRequest(
+            apiKey,
+            caCert,
+            httpService,
+            "GET",
+            characterStatsPath(),
+            baseQuery,
+            "",
+            false,
+            false,
+            Json { "Content-Type": "application/json" }
+        )
+        if !res.flag("ok") {
+            return Json { ok: false, isSetupError: false, rows: [], error: res.text("error") }
+        }
+    }
+
+    st := res.num("status")
+    if isForbidden(st) {
+        return Json {
+            ok: false,
+            isSetupError: true,
+            rows: [],
+            error: elevenLabsCostSetupErrorMessage()
+        }
+    }
+    rawBody := res.text("rawBody")
+    if st < 200 || st >= 300 {
+        clipped := len(rawBody) > 500 ? substring(rawBody, 0, 500) : rawBody
+        return Json {
+            ok: false,
+            isSetupError: false,
+            rows: [],
+            error: "ElevenLabs API error " + st + " for " + characterStatsPath() + ": " + clipped
+        }
+    }
+
+    parsed := parseJsonBody(rawBody, characterStatsPath())
+    if !parsed.flag("ok") {
+        return Json { ok: false, isSetupError: false, rows: [], error: parsed.text("error") }
+    }
+    body := parsed.get("body")
+    timeCheck := requireListPage(body, vendorName(), characterStatsPath(), "time")
+    if !timeCheck.flag("ok") {
+        return Json { ok: false, isSetupError: false, rows: [], error: timeCheck.text("error") }
+    }
+    timeList := timeCheck.rows("items")
+    if timeList.length == 0 {
+        return Json { ok: true, isSetupError: false, rows: [], error: "" }
+    }
+    usageObj := body.get("usage")
+    if usageObj.kind() != "object" {
+        errVal := listPageError(vendorName(), characterStatsPath(), "usage", usageObj, body)
+        return Json { ok: false, isSetupError: false, rows: [], error: errVal.errorMessage() }
+    }
+    var anyReadableTime = false
+    for stamp in timeList {
+        if toIsoDate(stamp) != "" {
+            anyReadableTime = true
+            break
+        }
+    }
+    if !anyReadableTime {
+        return Json {
+            ok: false,
+            isSetupError: false,
+            rows: [],
+            error: "ElevenLabs answered " + characterStatsPath() + " with no time it could read"
+        }
+    }
+
+    currency := workspaceCurrency(apiKey, caCert, httpService)
+
+    var keyOrder: string[] = []
+    dates := dict<string>()
+    services := dict<string>()
+    regions := dict<string>()
+    currencies := dict<string>()
+    amounts := dict<number>()
+    credits := dict<number>()
+
+    for svc in usageObj.keys() {
+        seriesCheck := requireListPage(usageObj, vendorName(), characterStatsPath(), svc)
+        if !seriesCheck.flag("ok") {
+            return Json { ok: false, isSetupError: false, rows: [], error: seriesCheck.text("error") }
+        }
+        series := seriesCheck.rows("items")
+        var i = 0
+        for i < timeList.length {
+            date := toIsoDate(timeList[i])
+            if date != "" && date >= fromDate && date <= toDate {
+                amt := i < series.length ? toNum(series[i]) : 0
+                if amt != 0 {
+                    bKey := date + "|" + svc + "||" + currency
+                    if !amounts.has(bKey) {
+                        keyOrder.push(bKey)
+                        dates.put(bKey, date)
+                        services.put(bKey, svc)
+                        regions.put(bKey, "")
+                        currencies.put(bKey, currency)
+                        amounts.put(bKey, amt)
+                        credits.put(bKey, 0)
+                    } else {
+                        amounts.put(bKey, amounts.getOr(bKey, 0) + amt)
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    return Json {
+        ok: true,
+        isSetupError: false,
+        rows: finalizeBuckets(keyOrder, dates, services, regions, currencies, amounts, credits),
+        error: ""
+    }
+}
+
+export func fetchElevenLabsCostData(ctx: Json, httpService: HttpHostServices, costRange: Json) Json {
+    apiKey := ctx.text("apiKey")
+    caCert := ctx.text("caCert")
+    viaAnalytics := fetchViaAnalytics(apiKey, caCert, httpService, costRange)
+    if viaAnalytics.flag("ok") || !viaAnalytics.flag("fallback") {
+        return viaAnalytics
+    }
+    return fetchViaCharacterStats(apiKey, caCert, httpService, costRange)
+}

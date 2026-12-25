@@ -1,0 +1,59 @@
+import { includes, filter } from "std/collections"
+import { len, trim, toLower, join, substring, split, contains, words } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+
+// Drop the environment qualifier from a name, including inside an acronym
+// or next to a number. Preserve numeric ordinals, e.g. prodWeb02 and web02.
+func parts(name: string, splitDigits: bool) string[] {
+    var result: string[] = []
+    for group in findMatches("[a-zA-Z0-9]+","",name).list() {
+        term := group.at(0).asText()
+        var start = 0
+        for i := 1; i < len(term); i++ {
+            before := substring(term,i-1,i)
+            here := substring(term,i,i+1)
+            digit := contains("0123456789",here)
+            lastDigit := contains("0123456789",before)
+            capital := !digit && toLower(here) != here
+            next := substring(term,i+1,i+2)
+            endOfAcronym := capital && next != "" && contains("abcdefghijklmnopqrstuvwxyz",next)
+            if (capital && (toLower(before) == before || endOfAcronym)) || (splitDigits && digit != lastDigit) {
+                result.push(toLower(substring(term,start,i)))
+                start = i
+            }
+        }
+        result.push(toLower(substring(term,start,len(term))))
+    }
+    return result
+}
+
+export func environmentTokens(a: string, b: string) string[] {
+    var tokens = words("prod production prd live stg stage staging dev devel development test testing qa uat sandbox sbx preview preprod demo canary beta alpha local")
+    for token in parts(a + " " + b,true) { tokens.push(token) }
+    return tokens
+}
+
+export func normalizedName(name: string, tokens: string[]) string {
+    all := parts(name,true)
+    kept := filter(all,(term: string) => !includes(tokens,term))
+    return join(kept.length == 0 ? all : kept,"-")
+}
+
+func instant(value: Json) bool {
+    return value.kind() == "string" && testPattern("^\\d{4}-\\d{2}-\\d{2}([T ]\\d{2}:\\d{2}(:\\d{2})?(\\.\\d+)?(Z|[+-]\\d{2}:?\\d{2})?)?$","",trim(value.asText()))
+}
+
+func selfReference(value: Json, ref: Json) bool {
+    if value.kind() != "string" { return false }
+    return value.asText() == ref.text("id") || (ref.get("externalId").present() && value.asText() == ref.text("externalId"))
+}
+
+export func identityChange(field: string, before: Json, after: Json, a: Json, b: Json) bool {
+    path := split(field,".")
+    terms := parts(path[path.length-1],false)
+    last := terms.length > 0 ? terms[terms.length-1] : ""
+    if includes(words("id ids uuid guid arn arns urn url urls uri uris href link links endpoint endpoints host hostname hostnames address addresses ip ips ipv4 ipv6 fqdn dns etag fingerprint checksum digest hash"),last) { return true }
+    if instant(before) && instant(after) { return true }
+    if includes(words("at time timestamp date since epoch"),last) && before.kind() == "number" && after.kind() == "number" { return true }
+    return selfReference(before,a) && selfReference(after,b)
+}

@@ -1,0 +1,65 @@
+import { jsonValue } from "std/json"
+import { trim, replace, stripPrefix } from "std/str"
+import { finite, parseNumber } from "std/math"
+
+export func productDataIngest() string { return "Data ingest" }
+export func productFullPlatformUsers() string { return "Full platform users" }
+export func productCoreUsers() string { return "Core users" }
+export func productCoreCompute() string { return "Core compute" }
+export func productAdvancedCompute() string { return "Advanced compute" }
+export func productSyntheticChecks() string { return "Synthetic checks" }
+
+func parseOneRate(credentials: Json, key: string, label: string, hasFallback: bool, fallback: string) Json {
+    rawVal := credentials.get(key)
+    rawStr := rawVal.present() && rawVal.kind() != "null" ? trim(rawVal.asText()) : ""
+    cleaned := replace(stripPrefix(rawStr, "$"), ",", "")
+    if cleaned == "" {
+        if !hasFallback {
+            return Json { ok: true, present: false, value: 0 }
+        }
+        fbNum := parseNumber(fallback)
+        return Json { ok: true, present: true, value: fbNum }
+    }
+    n := parseNumber(cleaned)
+    if !finite(n) || n < 0 {
+        return Json {
+            ok: false,
+            present: false,
+            value: 0,
+            error: "New Relic plugin: \"" + label + "\" must be a non-negative number, got \"" + cleaned + "\"."
+        }
+    }
+    return Json { ok: true, present: true, value: n }
+}
+
+export func parseRates(credentials: Json) Json {
+    coreCcuRes := parseOneRate(credentials, "coreCcuPrice", "Core compute price per CCU", false, "")
+    if !coreCcuRes.flag("ok") { return coreCcuRes }
+    advCcuRes := parseOneRate(credentials, "advancedCcuPrice", "Advanced compute price per CCU", false, "")
+    if !advCcuRes.flag("ok") { return advCcuRes }
+    dataRes := parseOneRate(credentials, "dataPricePerGb", "Data ingest price per GB", true, "0.40")
+    if !dataRes.flag("ok") { return dataRes }
+    freeRes := parseOneRate(credentials, "freeGbPerMonth", "Free GB per month", true, "100")
+    if !freeRes.flag("ok") { return freeRes }
+    fullRes := parseOneRate(credentials, "fullPlatformUserPrice", "Full platform user price", true, "349")
+    if !fullRes.flag("ok") { return fullRes }
+    coreRes := parseOneRate(credentials, "coreUserPrice", "Core user price", true, "49")
+    if !coreRes.flag("ok") { return coreRes }
+    synthRes := parseOneRate(credentials, "syntheticCheckPrice", "Synthetic check price", true, "0.005")
+    if !synthRes.flag("ok") { return synthRes }
+
+    var rates = Json {
+        dataPerGb: dataRes.num("value"),
+        freeGbPerMonth: freeRes.num("value"),
+        fullPlatformUser: fullRes.num("value"),
+        coreUser: coreRes.num("value"),
+        syntheticCheck: synthRes.num("value")
+    }
+    if coreCcuRes.flag("present") {
+        rates = rates.set("coreCcu", jsonValue(coreCcuRes.num("value")))
+    }
+    if advCcuRes.flag("present") {
+        rates = rates.set("advancedCcu", jsonValue(advCcuRes.num("value")))
+    }
+    return Json { ok: true, rates }
+}

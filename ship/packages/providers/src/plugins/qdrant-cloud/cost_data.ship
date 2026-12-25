@@ -1,0 +1,157 @@
+import { jsonValue } from "std/json"
+import { substring, toLower, contains, len } from "std/str"
+import { floor, min, round, finite, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { dict } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { cloudRequest, listItems, millicents } from "./api"
+
+func dayMs() number { return 86400000 }
+
+func monthsBetween(fromDate: string, toDate: string) Json[] {
+    var out: Json[] = []
+    if len(fromDate) < 7 || len(toDate) < 7 { return out }
+    var y = parseNumber(substring(fromDate, 0, 4))
+    var m = parseNumber(substring(fromDate, 5, 7))
+    endY := parseNumber(substring(toDate, 0, 4))
+    endM := parseNumber(substring(toDate, 5, 7))
+    if !finite(y) || !finite(m) || !finite(endY) || !finite(endM) { return out }
+    for y < endY || (y == endY && m <= endM) {
+        out.push(Json { year: y, month: m })
+        m = m + 1
+        if m > 12 {
+            m = 1
+            y = y + 1
+        }
+    }
+    return out
+}
+
+func serviceName(rawType: string) string {
+    t := toLower(rawType)
+    if contains(t, "disk") { return "Extra Disk" }
+    if contains(t, "storage") { return "Storage Tier" }
+    if contains(t, "backup") { return "Backups" }
+    if contains(t, "inference") { return "Inference" }
+    if contains(t, "cluster") || contains(t, "booking") { return "Clusters" }
+    return rawType != "" ? rawType : "Other"
+}
+
+export func spreadItem(item: Json) Json[] {
+    net := millicents(item.get("amountMillicents")) - millicents(item.get("discountAmountMillicents"))
+    if net == 0 { return [] }
+    startStr := item.text("startTime")
+    endStr := item.text("endTime")
+    startMs := startStr != "" ? isoMillis(startStr) : 0
+    endMs := endStr != "" ? isoMillis(endStr) : 0
+    currency := item.text("currency") != "" ? item.text("currency") : "USD"
+    svc := serviceName(item.text("billableEntityType"))
+    clusterId := item.text("clusterId")
+    labels := item.get("clusterLabels")
+    hasTags := labels.kind() == "object" && labels.keys().length > 0
+
+    var base = Json { service: svc, currency }
+    if clusterId != "" { base = base.set("resourceId", jsonValue(clusterId)) }
+    if hasTags { base = base.set("tags", labels) }
+
+    if startStr == "" || endStr == "" || !finite(startMs) || !finite(endMs) || endMs <= startMs {
+        rawDate := startStr != "" ? startStr : endStr
+        date := len(rawDate) >= 10 ? substring(rawDate, 0, 10) : ""
+        if date == "" { return [] }
+        return [base.set("date", jsonValue(date)).set("amount", jsonValue(net))]
+    }
+
+    usageHoursVal := item.get("usageHours")
+    usageHours := usageHoursVal.kind() == "number" && finite(usageHoursVal.asNum()) ? usageHoursVal.asNum() : 0
+    span := endMs - startMs
+    var rows: Json[] = []
+    var cursor = startMs
+    for cursor < endMs {
+        dayStart := floor(cursor / dayMs()) * dayMs()
+        next := min(endMs, dayStart + dayMs())
+        share := (next - cursor) / span
+        dateStr := substring(isoFromMillis(dayStart), 0, 10)
+        var row = base.set("date", jsonValue(dateStr)).set("amount", jsonValue(net * share))
+        if usageHours != 0 {
+            row = row.set("usageAmount", jsonValue(usageHours * share)).set("usageUnit", jsonValue("Hours"))
+        }
+        rows.push(row)
+        cursor = next
+    }
+    return rows
+}
+
+export func aggregateRows(rows: Json[]) Json[] {
+    acc := dict<Json>()
+    var order: string[] = []
+    for r in rows {
+        tags := r.get("tags").kind() == "object" ? r.get("tags") : Json {}
+        key := r.text("date") + "|" + r.text("service") + "|" + r.text("resourceId") + "|" + r.text("currency") + "|" + tags.encode()
+        if acc.has(key) {
+            cur := acc.getOr(key, Json {})
+            var updated = cur.set("amount", jsonValue(cur.num("amount") + r.num("amount")))
+            if r.get("usageAmount").kind() == "number" {
+                prevUsage := cur.get("usageAmount").kind() == "number" ? cur.num("usageAmount") : 0
+                updated = updated.set("usageAmount", jsonValue(prevUsage + r.num("usageAmount")))
+            }
+            acc.put(key, updated)
+        } else {
+            order.push(key)
+            acc.put(key, r)
+        }
+    }
+    var out: Json[] = []
+    for key in order {
+        r := acc.getOr(key, Json {})
+        var item = r.set("amount", jsonValue(round(r.num("amount") * 100000) / 100000))
+        if item.get("usageAmount").kind() == "number" {
+            item = item.set("usageAmount", jsonValue(round(item.num("usageAmount") * 1000) / 1000))
+        }
+        out.push(item)
+    }
+    return out
+}
+
+export func fetchQdrantCostData(
+    apiKey: string,
+    caCert: string,
+    httpService: HttpHostServices,
+    accountId: string,
+    costRange: Json
+) Json {
+    fromDate := costRange.text("fromDate")
+    toDate := costRange.text("toDate")
+    var rows: Json[] = []
+    for ym in monthsBetween(fromDate, toDate) {
+        yearStr := "" + ym.num("year")
+        monthStr := "" + ym.num("month")
+        path := "/api/metering/v1/accounts/" + pathEncode(accountId) + "/meterings/" + pathEncode(yearStr) + "/" + pathEncode(monthStr)
+        res := cloudRequest(apiKey, caCert, httpService, "GET", path, Json {}, jsonValue(null))
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 401 || st == 403 {
+                return Json {
+                    ok: false,
+                    isSetupError: true,
+                    rows: [],
+                    error: "The management key cannot read billing. Give its role the read:payment_information permission in Qdrant Cloud, Access Management."
+                }
+            }
+            return Json { ok: false, isSetupError: false, rows: [], error: res.text("error") }
+        }
+        checked := listItems(res.get("body"), "/api/metering/v1/accounts/{accountId}/meterings/{year}/{month}")
+        if !checked.flag("ok") {
+            return Json { ok: false, isSetupError: false, rows: [], error: checked.text("error") }
+        }
+        for item in checked.rows("items") {
+            for r in spreadItem(item) {
+                d := r.text("date")
+                if d >= fromDate && d <= toDate {
+                    rows.push(r)
+                }
+            }
+        }
+    }
+    return Json { ok: true, isSetupError: false, rows: aggregateRows(rows), error: "" }
+}

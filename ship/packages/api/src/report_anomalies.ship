@@ -1,0 +1,148 @@
+import { SqlDb, sqlExec } from "std/sql"
+import { jsonValue } from "std/json"
+import { dict } from "std/collections"
+import { round } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { uuid } from "std/crypto"
+import { eprintln } from "std/io"
+import { substring } from "std/str"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, jsonColumn } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { rowAmountForBasis, viewFor, wholeOrg } from "./cost_rows"
+import { matchedCosts } from "./domains/wave3_costs_core"
+import { Alert, appUrl, reached, routeTo } from "./deliver"
+import { amountText } from "./anomaly_causes"
+import { judge } from "./spike"
+
+// Unusual spending in what one saved report covers, told only to the places
+// picked on that report.
+
+const BASELINE = 28
+const JUDGED = 3
+const COOLDOWN = 7
+const SHOWN = 20
+
+func plus(day: string, days: number) string { return substring(isoFromMillis(isoMillis(day + "T00:00:00.000Z") + days * 86400000), 0, 10) }
+
+func money(amount: number, currency: string) string { return amountText(amount, currency, amount) }
+
+// The latest findings of a report's alert.
+export func recentReportAnomalies(db: SqlDb, reportId: string) Json[] {
+    var out: Json[] = []
+    rows := rowsOrLog(
+        db, "Report anomalies",
+        "SELECT f.id, CAST(f.day AS TEXT) AS day, f.currency, f.actual_amount, f.baseline_amount, f.threshold_amount, f.notified_at, f.created_at FROM cost_report_anomalies f JOIN cost_report_anomaly_alerts a ON a.id = f.alert_id WHERE a.cost_report_id = $1 ORDER BY f.day DESC, f.created_at DESC LIMIT " + SHOWN,
+        [jsonValue(reportId)]
+    )
+    for row in rows {
+        out.push(Json {
+            id: row.text("id"), day: substring(row.text("day"), 0, 10), currency: row.text("currency"), actual: row.num("actual_amount"), baseline: row.num("baseline_amount"), threshold: row.num("threshold_amount"),
+            notifiedAt: row.get("notified_at").present() ? jsonValue(isoFromMillis(isoMillis(row.text("notified_at")))) : jsonValue(null),
+            createdAt: isoFromMillis(isoMillis(row.text("created_at")))
+        })
+    }
+    return out
+}
+
+func tell(services: ApiServices, orgId: string, alert: Json, id: string, day: string, currency: string, actual: number, mean: number, threshold: number) void {
+    recent := rowsOrLog(
+        services.db, "Report anomaly cooldown",
+        "SELECT COUNT(*) AS n FROM cost_report_anomalies WHERE alert_id = $1 AND currency = $2 AND notified_at IS NOT NULL AND day >= $3 AND day < $4",
+        [alert.get("id"), jsonValue(currency), jsonValue(plus(day, -COOLDOWN)), jsonValue(day)]
+    )
+    places := jsonColumn(alert, "destinations").list()
+    if recent.length == 0 || recent[0].num("n") > 0 || places.length == 0 { return }
+    name := alert.text("name")
+    page := appUrl(services, "/org/" + orgId + "/cost-reports/" + alert.text("cost_report_id"))
+    spent := money(actual, currency)
+    usual := money(mean, currency)
+    var facts = Json {
+        amountCents: round(actual * 100), currency, key: name, pushBody: name + ": " + spent + " on " + day + " against " + usual + "/day.",
+        finding: Json {
+            sourceKind: "cost_anomaly", sourceId: id, title: "\"" + name + "\" spend spiked on " + day, appUrl: page,
+            details: [Json { label: "Report", value: name }, Json { label: "Day", value: day }, Json { label: "Spend", value: spent }, Json { label: "Baseline (" + BASELINE + "d mean)", value: usual }]
+        }
+    }
+    if alert.text("visibility_user_id") != "" { facts = facts.set("seenBy", alert.get("visibility_user_id")) }
+    routed := routeTo(services, Alert {
+        orgId,
+        trigger: "anomalyAlerts",
+        severity: "warning",
+        title: "Cost anomaly in report \"" + name + "\"",
+        body: "infrawrench spend anomaly: the scope of report \"" + name + "\" cost " + spent + " on " + day + ", against a " + usual + "/day baseline over the prior " + BASELINE + " days (the alert fires above " + money(threshold, currency) + ").",
+        context: day + " · report anomaly alert",
+        url: page,
+        pushData: Json { type: "cost_report_anomaly", orgId, reportId: alert.text("cost_report_id"), day },
+        facts
+    }, places, "anomaly alert on report \"" + name + "\"")
+    if !reached(routed) { return }
+    match sqlExec(services.db, "UPDATE cost_report_anomalies SET notified_at = $2 WHERE id = $1", [jsonValue(id), jsonValue(isoAt(currentUnixSec(services)))]) {
+        ok(_) => {},
+        err(e) => { eprintln("Report anomaly " + id + ": " + e.message) },
+    }
+}
+
+// What went wrong, or "".
+func watchOne(services: ApiServices, orgId: string, alert: Json, newest: string) string {
+    config := jsonColumn(alert, "config")
+    seer := alert.text("visibility_user_id")
+    view := seer != "" ? viewFor(services.db, orgId, seer, "") : wholeOrg(services.db, orgId)
+    spent := matchedCosts(view, Json { filters: config.rows("filters"), savedFilterId: config.text("savedFilterId") }, plus(newest, 1 - JUDGED - BASELINE), newest)
+    if spent.problem != "" { return spent.problem }
+    amounts := dict<number>()
+    known := dict<bool>()
+    var currencies: string[] = []
+    for row in spent.rows {
+        currency := row.text("currency")
+        if !known.has(currency) {
+            known.put(currency, true)
+            currencies.push(currency)
+        }
+        at := currency + "\t" + row.text("date")
+        amounts.put(at, amounts.getOr(at, 0) + rowAmountForBasis(row, config.text("costBasis")))
+    }
+    for currency in currencies {
+        var back = JUDGED - 1
+        for back >= 0 {
+            day := plus(newest, -back)
+            back = back - 1
+            var baseline: number[] = []
+            var before = BASELINE
+            for before > 0 {
+                baseline.push(amounts.getOr(currency + "\t" + plus(day, -before), 0))
+                before = before - 1
+            }
+            actual := amounts.getOr(currency + "\t" + day, 0)
+            // No days of coverage: only a rise counts here, never something new.
+            found := judge(baseline, actual, 0, alert.num("sigmas"), alert.num("min_delta_cents") / 100, 0)
+            if found.kind != "spike" { continue }
+            kept := findRow(
+                services.db,
+                "INSERT INTO cost_report_anomalies (id, organization_id, alert_id, day, currency, actual_amount, baseline_amount, threshold_amount, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (alert_id, day, currency) DO UPDATE SET actual_amount = excluded.actual_amount, baseline_amount = excluded.baseline_amount, threshold_amount = excluded.threshold_amount RETURNING id, notified_at",
+                [jsonValue(uuid()), jsonValue(orgId), alert.get("id"), jsonValue(day), jsonValue(currency), jsonValue(actual), jsonValue(found.mean), jsonValue(found.threshold), jsonValue(isoAt(currentUnixSec(services)))]
+            )
+            if kept.problem != "" { return kept.problem }
+            if !kept.row.get("notified_at").present() { tell(services, orgId, alert, kept.row.text("id"), day, currency, actual, found.mean, found.threshold) }
+        }
+    }
+    return ""
+}
+
+export func watchReports(services: ApiServices, orgId: string) void {
+    now := currentUnixSec(services)
+    newest := plus(substring(isoAt(now), 0, 10), -1)
+    alerts := rowsOrLog(
+        services.db, "Report anomaly alerts",
+        "SELECT a.id, a.cost_report_id, a.sigmas, a.min_delta_cents, a.destinations, a.visibility_user_id, r.name, r.config FROM cost_report_anomaly_alerts a JOIN cost_reports r ON r.id = a.cost_report_id WHERE a.organization_id = $1 AND a.enabled = $2 AND r.deleted_at IS NULL",
+        [jsonValue(orgId), jsonValue(true)]
+    )
+    for alert in alerts {
+        problem := watchOne(services, orgId, alert, newest)
+        if problem != "" { eprintln("Report anomaly alert " + alert.text("id") + ": " + problem) }
+        match sqlExec(services.db, "UPDATE cost_report_anomaly_alerts SET last_evaluated_at = $2, last_error = $3 WHERE id = $1", [alert.get("id"), jsonValue(isoAt(now)), problem != "" ? jsonValue(problem) : jsonValue(null)]) {
+            ok(_) => {},
+            err(e) => { eprintln("Report anomaly alert " + alert.text("id") + ": " + e.message) },
+        }
+    }
+}

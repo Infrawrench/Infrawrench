@@ -1,0 +1,356 @@
+import { dateLabel } from "../records"
+import { alertSummary, RecentFirings } from "./AlertEvents"
+import { EfficiencyEvent } from "./EfficiencyEvent"
+import { AlertEditor } from "./AlertEditor"
+import { AlertTools } from "./AlertTools"
+import { Anomaly } from "./Anomaly"
+import { removeRecord } from "./feeds"
+import { Heading, Empty, secondary } from "./Labels"
+
+func ChangeAlerts(org: string, token: string, data: Json, save: (job: Json) => void) {
+    var editing = false
+    var original = Json {}
+    cadences := Json { daily: "Daily", weekly: "Weekly", monthly: "Monthly" }
+    if editing { return <AlertEditor org={org} token={token} original={original} cancel={() => { editing = false }} save={save} /> }
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex gap-2 items-center justify-between">
+                <Heading title="Change alerts" summary="" />
+                <button class={secondary()} onClick={() => { original = Json {}; editing = true }}>New alert</button>
+            </div>
+            {data.text("error") != "" ? <span role="alert" class="text-sm text-danger whitespace-normal">{"Couldn't load change alerts: " + data.text("error")}</span> :
+                data.rows("items").length == 0 ? <Empty text="No change alerts yet. A change alert fires when spend on a scope moves past a threshold versus the prior period." /> : null}
+            {data.rows("items").map((item) => (
+                <div class="flex gap-3 items-center p-3 rounded-xl border border-border text-xs">
+                    <div class="flex flex-1 flex-col gap-1 min-w-0">
+                        <div class="flex gap-2 items-center">
+                            <span class="text-sm font-medium truncate">{item.text("name")}</span>
+                            <span class="text-[11px] rounded-md border border-border text-on-surface-secondary px-1.5 py-0.5">{cadences.text(item.text("cadence"))}</span>
+                            {!item.flag("enabled") ? <span class="text-[11px] text-on-surface-faint">Paused</span> : null}
+                        </div>
+                        <span class="text-on-surface-faint whitespace-normal">{alertSummary(item)}</span>
+                    </div>
+                    <span class="text-on-surface-muted">{item.text("lastFiredAt") == "" ? "Never fired" : "Last fired " + dateLabel(item.text("lastFiredAt"),"short")}</span>
+                    <button class="underline" onClick={() => { original = item; editing = true }}>Edit</button>
+                    <button class="underline hover:text-danger" onClick={() => { save(removeRecord("/cost-alerts",item,"Delete the alert “" + item.text("name") + "”?")) }}>Delete</button>
+                </div>
+            ))}
+        </div>
+    )
+}
+
+func AnomalyHeading(data: Json) {
+    var openCount = 0
+    for item in data.rows("items") {
+        if !item.get("acknowledgement").present() { openCount = openCount+1 }
+    }
+    return (
+        <div class="flex flex-1 min-w-0 items-baseline gap-2 text-sm">
+            <h2 class="font-semibold text-on-surface">Anomalies</h2>
+            {data.rows("items").length > 0 ? <span class="text-on-surface-faint">{openCount == 0 ? "all explained" : "" + openCount + " unexplained"}</span> : null}
+        </div>
+    )
+}
+
+export func AlertSections(org: string, token: string, trackers: Json, topic: string, data: Json, save: (job: Json) => void) {
+    var open = Json {}
+    anomalies := topic == "anomalies"
+    options := anomalies ? ["Suppressions","Precision","Tune detection"] : ["Tune alerts"]
+    if topic == "alerts" { return <ChangeAlerts org={org} token={token} data={data} save={save} /> }
+    if topic == "alertEvents" {
+        if data.text("error") != "" { return <div class="hidden" /> }
+        return <RecentFirings data={data} />
+    }
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex items-center justify-end gap-2">
+                {anomalies ? <AnomalyHeading data={data} /> : (
+                    <div class="flex flex-col flex-1 min-w-0">
+                        <h2 class="text-sm font-semibold text-on-surface-secondary">{"Commitment & unit-cost alerts"}</h2>
+                        <p class="text-xs text-on-surface-faint whitespace-normal">Commitments about to lapse or sitting unused, and unit costs going the wrong way.</p>
+                    </div>
+                )}
+                {options.map((label) => (
+                    <button class={secondary()} ariaExpanded={open.flag(label)} onClick={() => { open = open.set(label,!open.flag(label)) }}>
+                        {open.flag(label) && label == "Tune detection" ? "Hide tuning" : open.flag(label) && label == "Tune alerts" ? "Hide settings" : label}
+                    </button>
+                ))}
+            </div>
+            {open.flag("Tune detection") ? <AlertTools org={org} token={token} mode="Tune detection" save={save} /> : null}
+            {open.flag("Suppressions") ? <AlertTools org={org} token={token} mode="Suppressions" save={save} /> : null}
+            {open.flag("Precision") ? <AlertTools org={org} token={token} mode="Precision" save={save} /> : null}
+            {open.flag("Tune alerts") ? <AlertTools org={org} token={token} mode="Tune alerts" save={save} /> : null}
+            {data.text("error") != "" ? (
+                <div role="alert" class={anomalies ? "flex text-sm text-danger" : "flex text-sm text-danger rounded-xl border border-border p-4"}>
+                    <span class="whitespace-normal">{(anomalies ? "Couldn't load anomalies: " : "Couldn’t load efficiency alerts: ") + data.text("error")}</span>
+                </div>
+            ) : data.rows("items").length == 0 ? <div class={anomalies ? "flex" : "flex rounded-xl border border-border p-4"}><Empty text={anomalies ?
+                "No spend anomalies in the last 30 days. Each day's spend per provider and service is compared to its 28-day baseline." :
+                "Nothing has fired yet. Commitment alerts need a commitment. Unit-cost alerts need a business metric with two weeks of values on each side."} /></div> : null}
+            {anomalies ? data.rows("items").map((row) => (<Anomaly org={org} token={token} trackers={trackers} item={row} save={save} />)) :
+                data.rows("items").length > 0 ? (
+                    <div class="flex flex-col rounded-xl border border-border">
+                        {data.rows("items").map((row,i) => (<EfficiencyEvent row={row} last={i + 1 == data.rows("items").length} />))}
+                    </div>
+                ) : null}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { assert, assertContains, assertEq, fail, renderHtml } from "std/testing"
+    import { firingChange } from "./AlertEvents"
+    import { AnomalyBreakdown } from "./AnomalyBreakdown"
+    import { ExplanationEditor, FeedbackEditor } from "./FeedbackEditor"
+
+    [test]
+    func alert_sections_renders_efficiency_events_with_detector_details() {
+        event := Json {
+            id: "first",
+            accountName: "Fixture",
+            kind: "unit_cost_threshold",
+            detail: Json {
+                direction: "below",
+                thresholdDisplay: "20",
+                observedDisplay: "15",
+                labelKey: "env",
+                labelValue: ""
+            },
+            remediation: Json {
+                iac: jsonValue(null),
+                placeholders: [],
+                commands: [
+                    Json {
+                        tool: "terraform",
+                        command: "fixture:review",
+                        description: "Review state",
+                        destructive: false
+                    }
+                ]
+            },
+            notifiedAt: jsonValue(null)
+        }
+        html := renderHtml(AlertSections(
+            "", "", Json {}, "efficiency", Json { items: [event] },
+            (_job: Json) => { fail("Unexpected save in AlertSections") }
+        ))
+        assertContains(html, "15, below the 20 limit · env=(no label)")
+        assertContains(html, "Not delivered")
+        assertContains(html, ">Remediate<")
+    }
+
+    [test]
+    func populated_anomaly_rows_breakdown_and_feedback_editors_render_cleanly() {
+        driver := Json {
+            facet: "resource",
+            key: "provider-id",
+            label: "Worker",
+            tagKey: null,
+            accountId: "fake",
+            resource: Json {
+                id: "worker/99",
+                name: "Worker",
+                accountId: "fake",
+                pluginId: "test",
+                resourceTypeId: "server",
+            },
+            actualCents: 8000,
+            baselineCents: 2000,
+            deltaCents: 6000,
+            share: 0.6,
+        }
+        contributors := [
+            driver.merge(Json { facet: "region", key: "us-west", label: "West", resource: null, share: 0.95, deltaCents: 9500 }),
+            driver.merge(Json { key: "hidden", label: "Hidden", other: true, share: 1, deltaCents: 10000 }),
+            driver.merge(Json { key: "small", share: 0.19, deltaCents: 1900 }),
+            driver.merge(Json { key: "prior", share: 0.25, deltaCents: 2500 }),
+            driver,
+            driver.merge(Json { facet: "account", key: "ops", label: "Ops", resource: null }),
+            driver.merge(Json { facet: "tag", key: "", tagKey: "env", label: "", resource: null }),
+            driver.merge(Json { facet: "charge_type", key: "fee", resource: null }),
+            driver.merge(Json { facet: "usage_unit", key: "hour", resource: null }),
+        ]
+        item := Json {
+            id: "event/7",
+            day: "2024-03-02",
+            kind: "spike",
+            dimension: "service",
+            dimensionKey: "Compute",
+            currency: "USD",
+            actualCents: 15000,
+            baselineCents: 5000,
+            detectedAt: "2024-03-03T00:00:00.000Z",
+            contributors,
+            hints: [
+                "resource Worker (provider-id) drove most of the increase, and changed in the window",
+                "Plan changed",
+            ],
+        }
+        trackers := Json { jira: Json { available: true } }
+        rejectSave := (_job: Json) => { fail("Unexpected submission") }
+        noop := () => {}
+
+        html := renderHtml(AlertSections("", "", trackers, "anomalies", Json { items: [item] }, rejectSave))
+        for label in [
+            "Breakdown",
+            "Worker",
+            "Driven by",
+            "60% of the rise",
+            "Expected",
+            "Unexpected",
+            "Explain",
+            "File in Jira",
+        ] {
+            assertContains(html, label)
+        }
+        assert(!contains(html, "Hidden"))
+
+        breakdown := renderHtml(AnomalyBreakdown("", "", item, rejectSave, noop))
+        for label in [
+            "Chart Worker",
+            "Open resource",
+            "Other (outside your cost scope)",
+            "Save as cost report",
+        ] {
+            assertContains(breakdown, label)
+        }
+        assert(!contains(breakdown, "Chart Hidden"))
+        assert(!contains(breakdown, "Chart hour"))
+
+        for verdict in ["expected", "unexpected"] {
+            modal := renderHtml(FeedbackEditor("", "", trackers, item, verdict, rejectSave, noop))
+            assertContains(modal, "Save feedback")
+            assertContains(modal, verdict == "expected" ? "Suppress future alerts" : "File in Jira")
+        }
+
+        assertContains(renderHtml(ExplanationEditor(item, rejectSave, noop)), "Compute spend +200%: ")
+        fresh := item.set("kind", "new_source").set("baselineCents", 0)
+        assertContains(renderHtml(ExplanationEditor(fresh, rejectSave, noop)), "Compute started spending: ")
+    }
+
+    [test]
+    func signed_out_alerts_retains_controls_and_shows_cloud_requirement() {
+        cloudError := "Costs require cloud mode: sign in to sync."
+        trackers := Json { jira: Json { available: true } }
+        rejectSave := (_job: Json) => { fail("Unexpected submission") }
+
+        topics := ["anomalies", "alerts", "efficiency"]
+        labels := ["Tune detection", "New alert", "Tune alerts"]
+        prefixes := ["Couldn't load anomalies", "Couldn't load change alerts", "Couldn’t load efficiency alerts"]
+        empties := ["No spend anomalies", "No change alerts", "Nothing has fired"]
+        var ti = 0
+        for ti < topics.length {
+            html := renderHtml(AlertSections("", "", trackers, topics[ti], Json { error: cloudError }, rejectSave))
+            assertContains(html, labels[ti])
+            assertContains(html, prefixes[ti] + ": " + cloudError)
+            assert(!contains(html, empties[ti]))
+            ti = ti + 1
+        }
+
+        modes := ["Tune detection", "Tune alerts", "Suppressions", "Precision"]
+        modeTexts := ["load detection settings", "load alert settings", "Add suppression", "Months to show"]
+        var mi = 0
+        for mi < modes.length {
+            panel := renderHtml(AlertTools("", "", modes[mi], rejectSave))
+            assertContains(panel, modeTexts[mi])
+            assertContains(panel, cloudError)
+            assert(!contains(panel, "Retry"))
+            mi = mi + 1
+        }
+
+        editor := renderHtml(AlertEditor("", "", Json {}, () => {}, rejectSave))
+        assertContains(editor, "Moves at least (%)")
+        assertContains(editor, "e.g. Weekly AWS movement")
+        assertContains(editor, "load email recipients.")
+        assertContains(editor, "Cancel")
+    }
+
+    [test]
+    func alert_sections_expose_controls_alongside_meaningful_empty_states() {
+        empty := Json { items: [] }
+        noop := (_job: Json) => {}
+
+        alertsHtml := renderHtml(AlertSections("", "", Json {}, "alerts", empty, noop))
+        assertContains(alertsHtml, "New alert")
+        assertContains(alertsHtml, "No change alerts yet")
+
+        anomaliesHtml := renderHtml(AlertSections("", "", Json {}, "anomalies", empty, noop))
+        assertContains(anomaliesHtml, "Tune detection")
+        assertContains(anomaliesHtml, "No spend anomalies")
+
+        effHtml := renderHtml(AlertSections("", "", Json {}, "efficiency", empty, noop))
+        assertContains(effHtml, "Tune alerts")
+        assertContains(effHtml, "Nothing has fired yet")
+    }
+
+    [test]
+    func change_alert_rows_and_recent_firings_spell_out_thresholds_scopes_recipients_and_cadence() {
+        rule := Json {
+            id: "weekly",
+            name: "Cloud forecast",
+            cadence: "weekly",
+            thresholdPercent: 15,
+            thresholdAmountCents: 12345,
+            groupBy: "virtual_tag",
+            groupByTagKey: "Team",
+            filters: [Json { dimension: "service", op: "in", values: ["compute"] }],
+            direction: "both",
+            enabled: false,
+            emailRecipients: Json { userIds: ["u"], addresses: ["alerts@example.test"] }
+        }
+        cadences := ["weekly", "monthly", "daily"]
+        cadenceTexts := [
+            "last 7 complete days vs the prior 7",
+            "month to date vs the same number of days last month",
+            "yesterday vs the same day last week"
+        ]
+        var i = 0
+        for i < cadences.length {
+            summary := alertSummary(rule.set("cadence", cadences[i]))
+            assertContains(summary, "≥ 15% and ≥ ")
+            assertContains(summary, "either way · each virtual tag (Team) · 1 filter")
+            assertContains(summary, cadenceTexts[i])
+            assertContains(summary, "emails 2")
+            i = i + 1
+        }
+
+        noop := (_job: Json) => {}
+        html := renderHtml(AlertSections("", "", Json {}, "alerts", Json { items: [rule] }, noop))
+        for label in ["Cloud forecast", "Weekly", "Paused", "Never fired", "Edit", "Delete"] {
+            assertContains(html, label)
+        }
+
+        assertEq(firingChange(Json { changePercent: jsonValue(null) }), "new")
+        percents := [0, 0.1, 1.5, -1.5, -76.8, 167.5]
+        deltaExpected := ["0%", "0%", "+2%", "-1%", "-77%", "+168%"]
+        var p = 0
+        for p < percents.length {
+            assertEq(firingChange(Json { changePercent: percents[p] }), deltaExpected[p])
+            p = p + 1
+        }
+
+        firing := Json {
+            id: "day-1",
+            alertName: "Cloud forecast",
+            groupKey: "QA",
+            windowFrom: "2024-02-29",
+            windowTo: "2024-03-06",
+            firedAt: "2024-03-07T05:01:00Z",
+            currency: "USD",
+            previousAmountCents: 1000,
+            currentAmountCents: 1252,
+            changePercent: 25.2,
+            direction: "increase"
+        }
+        eventsHtml := renderHtml(AlertSections("", "", Json {}, "alertEvents", Json { items: [firing] }, noop))
+        for label in [
+            "When", "Alert", "Window", "Previous → current", "Change",
+            "Cloud forecast", "QA", "+25%"
+        ] {
+            assertContains(eventsHtml, label)
+        }
+    }
+}

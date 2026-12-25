@@ -1,0 +1,53 @@
+import { now, isoMillis } from "std/time"
+import { toLower } from "std/str"
+import { finite } from "std/math"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func parseAivenStatusFeed(body: string, nowMs: number) Json[] {
+    effectiveNow := finite(nowMs) && nowMs > 0 ? nowMs : now()
+    maxResolvedAgeMs := 3 * 24 * 60 * 60 * 1000
+    statusPageUrl := "https://status.aiven.io"
+    raw := parseStatuspageIncidents(body, statusPageUrl, (name: string) => {
+        return Json { services: [name], providerWide: true }
+    })
+    var out: Json[] = []
+    for item in raw {
+        state := item.text("state")
+        resolvedAt := item.text("resolvedAt")
+        if state == "resolved" && resolvedAt != "" {
+            resolvedMs := isoMillis(resolvedAt)
+            if finite(resolvedMs) && effectiveNow - resolvedMs > maxResolvedAgeMs {
+                continue
+            }
+        }
+        haystack := item.text("title") + " " + item.text("lastUpdateText")
+        matches := findMatches("\\b(?:aws|google|azure|do|upcloud)-[a-z]+(?:-[a-z]+)*-?\\d+[a-z]?\\b", "i", haystack).list()
+        var regions: string[] = []
+        for r in item.rows("regions") {
+            rs := r.asText()
+            if rs != "" && !includes(regions, rs) {
+                regions.push(rs)
+            }
+        }
+        var added = false
+        for m in matches {
+            parts := m.list()
+            if parts.length > 0 {
+                cloud := toLower(parts[0].asText())
+                if cloud != "" && !includes(regions, cloud) {
+                    regions.push(cloud)
+                    added = true
+                }
+            }
+        }
+        if added {
+            out.push(item.set("regions", jsonValue(regions)))
+        } else {
+            out.push(item)
+        }
+    }
+    return out
+}

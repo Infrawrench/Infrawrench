@@ -1,0 +1,87 @@
+import { jsonValue } from "std/json"
+import { stripSuffix, toUpper, substring, len, trim, contains } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { cloudApi } from "./api"
+
+func metricLabel(key: string) string {
+    if key == "computeCHC" { return "Compute" }
+    if key == "storageCHC" { return "Storage" }
+    if key == "backupCHC" { return "Backup" }
+    if key == "dataTransferCHC" { return "Data Transfer" }
+    if key == "publicDataTransferCHC" { return "Public Data Transfer" }
+    if key == "interRegionTier1DataTransferCHC" { return "Inter-Region Data Transfer (Tier 1)" }
+    if key == "interRegionTier2DataTransferCHC" { return "Inter-Region Data Transfer (Tier 2)" }
+    if key == "interRegionTier3DataTransferCHC" { return "Inter-Region Data Transfer (Tier 3)" }
+    if key == "interRegionTier4DataTransferCHC" { return "Inter-Region Data Transfer (Tier 4)" }
+    if key == "initialLoadCHC" { return "Initial Load" }
+    if key == "clickpipesCHC" { return "ClickPipes" }
+
+    base := stripSuffix(key, "CHC")
+    var words = ""
+    n := len(base)
+    var i = 0
+    for i < n {
+        ch := substring(base, i, i + 1)
+        if i > 0 {
+            prev := substring(base, i - 1, i)
+            prevLowerOrDigit := contains("abcdefghijklmnopqrstuvwxyz0123456789", prev)
+            curUpper := contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch)
+            if prevLowerOrDigit && curUpper {
+                words = words + " "
+            }
+        }
+        words = words + ch
+        i = i + 1
+    }
+    trimmed := trim(words)
+    if len(trimmed) == 0 { return key }
+    return toUpper(substring(trimmed, 0, 1)) + substring(trimmed, 1, len(trimmed))
+}
+
+export func fetchClickHouseCostData(ctx: Json, httpService: HttpHostServices, rangeVal: Json) Json {
+    orgId := ctx.text("organizationId")
+    fromDate := rangeVal.text("fromDate")
+    toDate := rangeVal.text("toDate")
+    basePath := "/v1/organizations/" + orgId + "/usageCost"
+    path := basePath + "?from_date=" + fromDate + "&to_date=" + toDate
+    res := cloudApi(ctx, httpService, "GET", path, jsonValue(null))
+    if !res.flag("ok") {
+        return Json { ok: false, rows: [], error: res.text("error") }
+    }
+    report := res.get("body").get("result")
+    var records: Json[] = []
+    if !report.get("costs").exists() && report.get("grandTotalCHC").kind() == "number" && report.num("grandTotalCHC") == 0 {
+        records = []
+    } else {
+        pageRes := requireListPage(report, "ClickHouse Cloud", basePath, "costs")
+        if !pageRes.flag("ok") {
+            return Json { ok: false, rows: [], error: pageRes.text("error") }
+        }
+        records = pageRes.rows("items")
+    }
+
+    var rows: Json[] = []
+    for rec in records {
+        date := rec.text("date")
+        if date == "" { continue }
+        resourceId := rec.text("entityId")
+        metrics := rec.get("metrics")
+        if metrics.kind() != "object" { continue }
+        for mKey in metrics.keys() {
+            v := metrics.get(mKey)
+            if !v.present() || v.kind() == "null" { continue }
+            amt := v.kind() == "number" ? v.asNum() : parseNumber(v.asText())
+            if !finite(amt) || amt == 0 { continue }
+            rows.push(Json {
+                date,
+                service: metricLabel(mKey),
+                resourceId,
+                currency: "USD",
+                amount: amt
+            })
+        }
+    }
+    return Json { ok: true, rows, error: "" }
+}

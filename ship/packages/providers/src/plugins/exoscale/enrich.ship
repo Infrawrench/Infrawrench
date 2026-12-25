@@ -1,0 +1,150 @@
+import { jsonValue } from "std/json"
+import { substring, len } from "std/str"
+import { dict, includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { defaultZone, exoGet, trailingId, zonal, strVal } from "./api"
+import { instanceTypeOptions, templateOptions } from "./create"
+import { dbaasPath } from "./listers"
+
+func stashOutputs(r: Json, values: Json) Json {
+    existing := r.get("resolvedOutputs")
+    var outputs = existing.kind() == "object" ? existing : Json {}
+    for k in values.keys() {
+        val := values.get(k)
+        if val.present() && val.kind() != "null" {
+            outputs = outputs.set("__" + k + "__", jsonValue(val.encode()))
+        }
+    }
+    return r.set("resolvedOutputs", outputs)
+}
+
+export func enrichDetail(cfg: Json, http: HttpHostServices, r: Json) Json {
+    rtId := r.text("resourceTypeId")
+    zp := zonal(r.text("id"))
+    zone := zp.text("zone")
+    id := zp.text("id")
+    gz := defaultZone()
+
+    if rtId == "instance" {
+        instRes := exoGet(cfg, http, zone, "/instance/" + id)
+        inst := instRes.flag("ok") ? instRes.get("body") : Json {}
+        allTypes := instanceTypeOptions(cfg, http)
+        var zoneTypes: Json[] = []
+        for t in allTypes {
+            avail := t.get("availableFor")
+            if avail.kind() == "array" {
+                var zList: string[] = []
+                for z in avail.list() { zList.push(z.asText()) }
+                if includes(zList, zone) { zoneTypes.push(t) }
+            } else {
+                zoneTypes.push(t)
+            }
+        }
+        images := templateOptions(cfg, http, zone)
+
+        sgNames := dict<string>()
+        sgRes := exoGet(cfg, http, gz, "/security-group")
+        if sgRes.flag("ok") {
+            for g in sgRes.get("body").rows("security-groups") {
+                sgNames.put(strVal(g.get("id")), strVal(g.get("name")))
+            }
+        }
+        eipNames := dict<string>()
+        eipRes := exoGet(cfg, http, zone, "/elastic-ip")
+        if eipRes.flag("ok") {
+            for e in eipRes.get("body").rows("elastic-ips") {
+                eipNames.put(strVal(e.get("id")), strVal(e.get("ip")))
+            }
+        }
+        netNames := dict<string>()
+        netRes := exoGet(cfg, http, zone, "/private-network")
+        if netRes.flag("ok") {
+            for n in netRes.get("body").rows("private-networks") {
+                netNames.put(strVal(n.get("id")), strVal(n.get("name")))
+            }
+        }
+
+        var snapshots: Json[] = []
+        for s in inst.rows("snapshots") {
+            sid := strVal(s.get("id"))
+            snapshots.push(Json {
+                id: sid,
+                label: len(sid) > 8 ? substring(sid, 0, 8) : sid
+            })
+        }
+        var securityGroups: Json[] = []
+        for x in inst.rows("security-groups") {
+            xid := strVal(x.get("id"))
+            securityGroups.push(Json { id: xid, label: sgNames.getOr(xid, xid) })
+        }
+        var elasticIps: Json[] = []
+        for x in inst.rows("elastic-ips") {
+            xid := strVal(x.get("id"))
+            elasticIps.push(Json { id: xid, label: eipNames.getOr(xid, xid) })
+        }
+        var privateNetworks: Json[] = []
+        for x in inst.rows("private-networks") {
+            xid := strVal(x.get("id"))
+            privateNetworks.push(Json { id: xid, label: netNames.getOr(xid, xid) })
+        }
+
+        return stashOutputs(r, Json {
+            types: zoneTypes,
+            images,
+            snapshots,
+            securityGroups,
+            elasticIps,
+            privateNetworks
+        })
+    }
+
+    if rtId == "security-group" {
+        gRes := exoGet(cfg, http, gz, "/security-group/" + trailingId(r.text("id")))
+        if gRes.flag("ok") && gRes.get("body").get("rules").kind() == "array" {
+            return stashOutputs(r, Json { rules: gRes.get("body").get("rules") })
+        }
+        return r
+    }
+
+    if rtId == "sks-cluster" {
+        verRes := exoGet(cfg, http, gz, "/sks-cluster-version")
+        current := r.get("fields").text("version")
+        var newer: string[] = []
+        if verRes.flag("ok") {
+            for v in verRes.get("body").rows("sks-cluster-versions") {
+                vs := v.asText()
+                if vs > current { newer.push(vs) }
+            }
+        }
+        return stashOutputs(r, Json { versions: newer })
+    }
+
+    if rtId == "nlb" {
+        lbRes := exoGet(cfg, http, zone, "/load-balancer/" + id)
+        poolRes := exoGet(cfg, http, zone, "/instance-pool")
+        var pools: Json[] = []
+        if poolRes.flag("ok") {
+            for p in poolRes.get("body").rows("instance-pools") {
+                pools.push(Json { id: strVal(p.get("id")), label: strVal(p.get("name")) })
+            }
+        }
+        var vals = Json { pools }
+        if lbRes.flag("ok") && lbRes.get("body").get("services").kind() == "array" {
+            vals = vals.set("services", lbRes.get("body").get("services"))
+        }
+        return stashOutputs(r, vals)
+    }
+
+    if rtId == "dbaas" {
+        dbType := r.get("fields").text("type")
+        fullRes := exoGet(cfg, http, zone, "/dbaas-" + dbaasPath(dbType) + "/" + id)
+        if !fullRes.flag("ok") { return r }
+        full := fullRes.get("body")
+        var vals = Json {}
+        if full.get("users").kind() == "array" { vals = vals.set("users", full.get("users")) }
+        if full.get("backups").kind() == "array" { vals = vals.set("backups", full.get("backups")) }
+        return stashOutputs(r, vals)
+    }
+
+    return r
+}

@@ -288,6 +288,17 @@ describe("kubernetesEfficiencyConfigProblem", () => {
     ).toMatch(/label key/);
   });
 
+  it("requires real calendar days, including leap days", () => {
+    const validate = (day: string) =>
+      kubernetesEfficiencyConfigProblem(
+        config({ dateRange: { kind: "absolute", from: day, to: day } }),
+        today,
+      );
+    expect(validate("2026-02-29")).toMatch(/YYYY-MM-DD/);
+    expect(validate("2024-02-29")).toBeNull();
+    expect(validate("2026-13-01")).toMatch(/YYYY-MM-DD/);
+  });
+
   it("bounds the window", () => {
     expect(
       kubernetesEfficiencyConfigProblem(
@@ -306,7 +317,11 @@ describe("kubernetesEfficiencyConfigProblem", () => {
 
 describe("kubernetesEfficiencyCsv", () => {
   it("writes a header, rows, categories and totals, and neutralises formulas", () => {
-    const scan = [row({ group: "=HYPERLINK(1)", amount: 4 }), row({ group: "a,b", amount: 2 })];
+    const scan = [
+      row({ group: "=HYPERLINK(1)", amount: 4 }),
+      row({ group: "a,b", amount: 1 }),
+      row({ group: "\n=1", amount: 1 }),
+    ];
     const csv = kubernetesEfficiencyCsv(
       buildKubernetesEfficiencyResult(scan, {
         config: config(),
@@ -321,6 +336,7 @@ describe("kubernetesEfficiencyCsv", () => {
     );
     expect(csv).toContain("'=HYPERLINK(1)");
     expect(csv).toContain('"a,b"');
+    expect(csv).toContain('"\'\n=1"');
     expect(lines.some((l) => l.startsWith("USD,,Total,total,,6,"))).toBe(true);
     expect(lines.some((l) => l.startsWith("USD,2026-10-01,Total,total,"))).toBe(true);
   });

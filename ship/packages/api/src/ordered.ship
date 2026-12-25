@@ -1,0 +1,17 @@
+import { SqlDb } from "std/sql"
+import { jsonValue } from "std/json"
+import { dict } from "std/collections"
+import { rowsOrLog } from "./found"
+import { listDomainRecords } from "./store"
+
+// An organization's records in the order the database gives `column`: only it
+// knows its collation and full-precision times.
+export func inOrder(db: SqlDb, table: string, column: string, domainName: string, orgId: string) Json[] {
+    byId := dict<Json>()
+    for rec in listDomainRecords(db, domainName, orgId) { byId.put(rec.text("id"), rec) }
+    var out: Json[] = []
+    for row in rowsOrLog(db, "[" + table + "]", "SELECT id FROM " + table + " WHERE organization_id = $1 ORDER BY " + column, [jsonValue(orgId)]) {
+        if byId.has(row.text("id")) { out.push(byId.getOr(row.text("id"), Json {})) }
+    }
+    return out
+}

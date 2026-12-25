@@ -1,0 +1,176 @@
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonSubArray } from "std/json"
+import { orgRequest } from "../organization"
+import { leakView } from "./exposures"
+import { optionStyle } from "../inventory/Table"
+import { LeakRow } from "./LeakRow"
+
+func readLeaks(org: string, token: string) string {
+    data := orgRequest(org,token,"GET","/leaked-secrets","")
+    if jsonField(data,"error") != "" { return data }
+    return leakView(data,"","")
+}
+
+func changeLeak(org: string, token: string, id: string, action: string, body: string, data: string) string {
+    if id == "" || (action != "rotate" && action != "mark-rotated" && action != "dismiss" && action != "reopen") {
+        return "{\"error\":\"Select a finding and an action.\"}"
+    }
+    result := orgRequest(org,token,"POST","/leaked-secrets/" + encodeUrlComponent(id) + "/" + action,body)
+    if jsonField(result,"error") != "" { return result }
+    updated := jsonField(result,"leak")
+    if updated == "" { return "{\"error\":\"The server returned no leak.\"}" }
+    return leakView(data,id,updated)
+}
+
+func scanMessage(reply: string) string {
+    if jsonField(reply,"error") != "" { return jsonField(reply,"error") }
+    errors := jsonField(reply,"errors")
+    return "Scanned " + jsonField(reply,"scanned") + " accounts" + (errors == "0" ? "" : ", " + errors + " failed") + ". New leaks: " + jsonField(reply,"newLeaks") + "."
+}
+
+func byStatus(view: string, status: string) string[] {
+    var rows: string[] = []
+    for item in jsonSubArray(view,"items") {
+        if jsonField(item,"status") == status { rows.push(item) }
+    }
+    return rows
+}
+
+func Feed(view: string, status: string, pending: string, actionIssue: string, editing: string, kind: string, fields: string, secret: string,
+    open: (row: string) => void, account: (id: string) => void, choose: (value: string) => void, edit: (id: string, kind: string) => void,
+    update: (data: string) => void, replace: (value: string) => void, submit: (id: string, action: string, body: string) => void) {
+    rows := byStatus(view,status)
+    return (
+        <div class="flex flex-col shrink-0">
+            <div class="mb-3 flex flex-col gap-0.5 text-xs text-on-surface-faint">
+                {jsonSubArray(view,"sources").map((scanner) => (<p class="whitespace-normal">{jsonField(scanner,"note")}</p>))}
+            </div>
+            <div role="tablist" ariaLabel="Leak status" class="flex self-start rounded-lg border border-border overflow-hidden text-xs mb-3">
+                {jsonSubArray(view,"tabs").map((tab) => (
+                    <button role="tab" ariaLabel={jsonField(tab,"label")} ariaSelected={status == jsonField(tab,"key")} class={optionStyle(status == jsonField(tab,"key"))}
+                        onClick={() => { choose(jsonField(tab,"key")) }}>{jsonField(tab,"label")}</button>
+                ))}
+            </div>
+            {actionIssue != "" ? (<p role="alert" class="mb-3 text-xs text-danger whitespace-normal">{actionIssue}</p>) : null}
+            {rows.length == 0 ? (
+                <p class="text-sm text-on-surface-faint">{status == "open" ? "No open leaks." : "Nothing here."}</p>
+            ) : (
+                <div class="flex flex-col border border-border rounded-xl overflow-hidden shrink-0">
+                    {rows.map((row,i) => (
+                        <LeakRow row={row} last={i == rows.length - 1} kind={jsonField(row,"id") == editing ? kind : ""} busy={pending != ""}
+                            fields={fields} secret={secret} account={account} open={open} update={update} replace={replace}
+                            edit={(next: string) => { edit(jsonField(row,"id"),next) }}
+                            apply={(action: string, body: string) => { submit(jsonField(row,"id"),action,body) }} />
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+export func Leaks(org: string, token: string, context: string, open: (row: string) => void, account: (id: string) => void) {
+    var scope = ""
+    var view = ""
+    var requested = ""
+    var refresh = 0
+    var status = "open"
+    var issue = ""
+    var actionIssue = ""
+    var pending = ""
+    var scanning = false
+    var message = ""
+    var editing = ""
+    var kind = ""
+    var fields = "{}"
+    var secret = ""
+    if scope != context {
+        scope = context
+        view = ""
+        status = "open"
+        issue = ""
+        actionIssue = ""
+        pending = ""
+        scanning = false
+        message = ""
+        editing = ""
+        kind = ""
+        fields = "{}"
+        secret = ""
+    }
+    key := context + "/" + refresh
+    if requested != key {
+        requested = key
+        spawn (() => {
+            page := readLeaks(org,token)
+            if scope != context || requested != key { return }
+            issue = jsonField(page,"error")
+            if issue == "" { view = page }
+            scanning = false
+        })()
+    }
+    connected := jsonSubArray(view,"sources").length > 0
+    return (
+        <div class="mb-8 flex flex-col shrink-0" ariaLabel="Leaked credentials">
+            <div class="flex flex-wrap items-center justify-between gap-3 mb-1">
+                <h2 class={"text-base font-semibold" + (connected ? " mb-1" : "")}>Leaked credentials</h2>
+                {connected ? (
+                    <button class="px-3 py-1.5 text-xs text-on-surface-muted hover:text-on-surface-secondary border border-border hover:border-border-strong rounded-lg disabled:opacity-50"
+                        disabled={scanning || pending != ""} onClick={() => {
+                            scanning = true
+                            message = ""
+                            secret = ""
+                            editing = ""
+                            spawn (() => {
+                                reply := orgRequest(org,token,"POST","/leaked-secrets/scan","{}")
+                                if scope != context { return }
+                                message = scanMessage(reply)
+                                if jsonField(reply,"error") == "" { refresh = refresh + 1 } else { scanning = false }
+                            })()
+                        }}>{scanning ? "Scanning…" : "Scan now"}</button>
+                ) : null}
+            </div>
+            <p class="text-sm text-on-surface-muted mb-3 whitespace-normal">Secrets found committed to code by GitHub secret scanning or GitLab secret detection, matched to the account or stored secret they belong to. Infrawrench compares keyed fingerprints and never sends a stored secret anywhere.</p>
+            {issue != "" ? (
+                <div role="alert" class="flex items-center gap-1 mb-3 text-xs text-danger">
+                    <span>{"Couldn't load leaked credentials: " + issue}</span>
+                    <button class="underline" disabled={pending != "" || scanning} onClick={() => { refresh = refresh + 1 }}>Retry</button>
+                </div>
+            ) : null}
+            {message != "" ? (<p role="status" class="mb-3 text-xs text-on-surface-tertiary">{message}</p>) : null}
+            {view != "" && !connected ? (
+                <p class="text-sm text-on-surface-faint whitespace-normal">No scanner connected. Add a GitHub organization or a GitLab account to start finding credentials committed to code.</p>
+            ) : null}
+            {connected ? (
+                <Feed view={view} status={status} pending={scanning ? "scan" : pending} actionIssue={actionIssue} editing={editing} kind={kind}
+                    fields={fields} secret={secret} open={open} account={account}
+                    choose={(value: string) => { status = value; editing = ""; fields = "{}"; secret = "" }}
+                    edit={(id: string, next: string) => {
+                        actionIssue = ""
+                        secret = ""
+                        fields = "{}"
+                        editing = next == "" ? "" : id
+                        kind = next
+                    }}
+                    update={(data: string) => { fields = data }}
+                    replace={(value: string) => { secret = value }}
+                    submit={(id: string, action: string, body: string) => {
+                        if pending != "" || scanning { return }
+                        pending = id
+                        actionIssue = ""
+                        spawn (() => {
+                            reply := changeLeak(org,token,id,action,body,jsonField(view,"data"))
+                            if scope != context { return }
+                            pending = ""
+                            actionIssue = jsonField(reply,"error")
+                            if actionIssue == "" {
+                                view = reply
+                                editing = ""
+                                fields = "{}"
+                                secret = ""
+                            }
+                        })()
+                    }} />
+            ) : null}
+        </div>
+    )
+}

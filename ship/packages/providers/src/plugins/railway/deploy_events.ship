@@ -1,0 +1,58 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { includes } from "std/collections"
+import { deployTime } from "@infrawrench/ship-plugin-base"
+
+func readField(resource: Json, key: string) string {
+    if resource.kind() != "object" { return "" }
+    fields := resource.get("fields")
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() || val.kind() == "null" { return "" }
+    return trim(val.asText())
+}
+
+func mapRailwayDeployStatus(raw: string) string {
+    s := toLower(trim(raw))
+    if includes(["success", "removed", "sleeping"], s) { return "success" }
+    if includes(["failed", "crashed"], s) { return "failure" }
+    if s == "skipped" { return "canceled" }
+    return "in_progress"
+}
+
+export func toRailwayDeployEvent(resource: Json, target: Json) Json {
+    fields := resource.get("fields")
+    at := deployTime(fields.get("createdAt"))
+    if at == "" { return jsonValue(null) }
+
+    var name = readField(resource, "serviceName")
+    if name == "" && target.kind() == "object" { name = target.text("displayName") }
+    if name == "" { name = resource.text("displayName") }
+
+    var envName = target.kind() == "object" ? readField(target, "environmentName") : ""
+    if envName == "" { envName = readField(resource, "environmentId") }
+
+    repo := target.kind() == "object" ? readField(target, "repo") : ""
+    commitSha := readField(resource, "commitHash")
+    url := readField(resource, "url")
+    reason := toLower(readField(resource, "reason"))
+
+    return Json {
+        kind: "deployment",
+        name,
+        environment: envName != "" ? jsonValue(envName) : jsonValue(null),
+        repository: repo != "" ? jsonValue(repo) : jsonValue(null),
+        commitSha: commitSha != "" ? jsonValue(commitSha) : jsonValue(null),
+        commitAt: null,
+        deployedAt: at,
+        status: mapRailwayDeployStatus(readField(resource, "status")),
+        isRollback: reason == "rollback",
+        url: url != "" ? jsonValue(url) : jsonValue(null)
+    }
+}
+
+export func railwayDeployEvents() Json {
+    return Json {
+        resourceTypeIds: ["deployment"]
+    }
+}

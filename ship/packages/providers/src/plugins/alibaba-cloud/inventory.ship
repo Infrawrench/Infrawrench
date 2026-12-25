@@ -1,0 +1,265 @@
+import { jsonValue } from "std/json"
+import { ceil, min } from "std/math"
+import { Dict, includes } from "std/collections"
+import {
+    reportUnreadListPart,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    aliRpc,
+    isPermissionGapResult,
+    isServiceUnavailableResult
+} from "./api"
+import {
+    defaultRegion,
+    isKnownRegion,
+    productInRegion,
+    publicRegionIds
+} from "./regions"
+
+export func vendorName() string {
+    return "Alibaba Cloud"
+}
+
+const MAX_LIST_ROWS = 100000
+const MAX_LIST_REQUESTS = 1000
+
+export func maxPagesFor(pageSize: number) number {
+    return min(MAX_LIST_REQUESTS, ceil(MAX_LIST_ROWS / pageSize))
+}
+
+// Resolve regions to scan. Uses cache dict keyed by "regions" when populated.
+export func inventoryRegions(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>
+) Json {
+    if configuredRegions.length > 0 {
+        return Json { ok: true, regions: configuredRegions }
+    }
+    if cache.has("regions") {
+        return Json { ok: true, regions: cache.getOr("regions", jsonValue([])) }
+    }
+    res := aliRpc(apiCfg, httpService, "ecs", homeRegion, "DescribeRegions", Json {
+        AcceptLanguage: "en-US"
+    }, false)
+    if !res.flag("ok") {
+        if isPermissionGapResult(res) {
+            all := publicRegionIds()
+            cache.put("regions", jsonValue(all))
+            return Json { ok: true, regions: all }
+        }
+        return res
+    }
+    data := res.get("data")
+    regionsObj := data.get("Regions")
+    page := requireListPage(regionsObj.kind() == "object" ? regionsObj : Json {}, vendorName(), "DescribeRegions", "Region")
+    if !page.flag("ok") {
+        return Json { ok: false, error: page.text("error") }
+    }
+    var usable: string[] = []
+    for r in page.rows("items") {
+        rid := r.text("RegionId")
+        if isKnownRegion(rid) {
+            usable.push(rid)
+        }
+    }
+    finalRegions := usable.length > 0 ? usable : [homeRegion]
+    cache.put("regions", jsonValue(finalRegions))
+    return Json { ok: true, regions: finalRegions }
+}
+
+export func inventoryRegionsFor(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    product: string,
+    regionHint: string
+) Json {
+    var allRegions: string[] = []
+    if regionHint != "" {
+        allRegions = [regionHint]
+    } else {
+        rRes := inventoryRegions(apiCfg, httpService, homeRegion, configuredRegions, cache)
+        if !rRes.flag("ok") { return rRes }
+        for r in rRes.rows("regions") {
+            allRegions.push(r.asText())
+        }
+    }
+    var filtered: string[] = []
+    for r in allRegions {
+        if productInRegion(product, r) {
+            filtered.push(r)
+        }
+    }
+    return Json { ok: true, regions: filtered }
+}
+
+export func inventoryCaller(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    cache: Dict<Json>
+) Json {
+    if cache.has("caller") {
+        return Json { ok: true, caller: cache.getOr("caller", Json {}) }
+    }
+    region := productInRegion("sts", homeRegion) ? homeRegion : defaultRegion()
+    res := aliRpc(apiCfg, httpService, "sts", region, "GetCallerIdentity", Json {}, false)
+    if !res.flag("ok") { return res }
+    caller := res.get("data")
+    cache.put("caller", caller)
+    return Json { ok: true, caller }
+}
+
+// For a list the credential is refused as a whole.
+export func keepRowsWhenRefused(errRes: Json) Json {
+    if !isPermissionGapResult(errRes) {
+        return errRes
+    }
+    if !reportUnreadListPart(Json { idPrefixes: [""] }) {
+        return errRes
+    }
+    return Json { ok: true, items: [] }
+}
+
+// Run fn in every region the product is served in.
+// fn(region) returns Json { ok: true, items: Json[] } or error Json.
+export func perRegion(
+    apiCfg: Json,
+    httpService: HttpHostServices,
+    homeRegion: string,
+    configuredRegions: string[],
+    cache: Dict<Json>,
+    product: string,
+    regionHint: string,
+    fn: (region: string) => Json
+) Json {
+    regRes := inventoryRegionsFor(apiCfg, httpService, homeRegion, configuredRegions, cache, product, regionHint)
+    if !regRes.flag("ok") { return regRes }
+    var refused = jsonValue(null)
+    var answered = false
+    var allItems: Json[] = []
+    for rVal in regRes.rows("regions") {
+        region := rVal.asText()
+        res := fn(region)
+        if res.flag("ok") {
+            answered = true
+            for item in res.rows("items") {
+                allItems.push(item)
+            }
+            continue
+        }
+        if isServiceUnavailableResult(res) {
+            continue
+        }
+        if isPermissionGapResult(res) {
+            refused = res
+            continue
+        }
+        return res
+    }
+    if refused.kind() == "object" && !answered {
+        return keepRowsWhenRefused(refused)
+    }
+    return Json { ok: true, items: allItems }
+}
+
+// Page through a PageNumber/PageSize listing until TotalCount is reached.
+// fetchPage(page) returns Json { ok: true, container, listKey, hasTotal, total } or error Json.
+export func pageNumbers(
+    path: string,
+    keyLabel: string,
+    pageSize: number,
+    fetchPage: (page: number) => Json
+) Json {
+    maxPages := maxPagesFor(pageSize)
+    var out: Json[] = []
+    var page = 1
+    for page <= maxPages {
+        res := fetchPage(page)
+        if !res.flag("ok") { return res }
+        container := res.get("container")
+        listKey := res.text("listKey")
+        hasTotal := res.flag("hasTotal")
+        total := res.num("total")
+
+        var rows: Json[] = []
+        rawItems := container.kind() == "object" ? container.get(listKey) : jsonValue(null)
+        if !rawItems.exists() && hasTotal && total == 0 {
+            rows = []
+        } else {
+            checked := requireListPage(container.kind() == "object" ? container : Json {}, vendorName(), path, listKey)
+            if !checked.flag("ok") {
+                return Json { ok: false, error: checked.text("error") }
+            }
+            rows = checked.rows("items")
+        }
+        for row in rows {
+            out.push(row)
+        }
+        if rows.length == 0 {
+            return Json { ok: true, items: out }
+        }
+        if !hasTotal {
+            if rows.length < pageSize { return Json { ok: true, items: out } }
+        } else {
+            if out.length >= total { return Json { ok: true, items: out } }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError(vendorName(), path, out.length, maxPages, 0)
+    return Json { ok: false, error: truncErr.errorMessage() }
+}
+
+// Page through a NextToken listing.
+// fetchPage(token) returns Json { ok: true, container, listKey, next, total } or error Json.
+export func nextTokens(
+    path: string,
+    keyLabel: string,
+    pageSize: number,
+    missingListIsEmpty: bool,
+    fetchPage: (token: string) => Json
+) Json {
+    maxPages := maxPagesFor(pageSize)
+    var out: Json[] = []
+    var token = ""
+    var i = 0
+    for i < maxPages {
+        res := fetchPage(token)
+        if !res.flag("ok") { return res }
+        container := res.get("container")
+        listKey := res.text("listKey")
+        nextTok := res.text("next")
+        total := res.num("total")
+
+        rawItems := container.kind() == "object" ? container.get(listKey) : jsonValue(null)
+        emptyLastPage := nextTok == "" && total == 0
+        var rows: Json[] = []
+        if !rawItems.exists() && missingListIsEmpty && emptyLastPage {
+            rows = []
+        } else {
+            checked := requireListPage(container.kind() == "object" ? container : Json {}, vendorName(), path, listKey)
+            if !checked.flag("ok") {
+                return Json { ok: false, error: checked.text("error") }
+            }
+            rows = checked.rows("items")
+        }
+        for row in rows {
+            out.push(row)
+        }
+        if nextTok == "" {
+            return Json { ok: true, items: out }
+        }
+        token = nextTok
+        i = i + 1
+    }
+    truncErr := listTruncatedError(vendorName(), path, out.length, maxPages, 0)
+    return Json { ok: false, error: truncErr.errorMessage() }
+}

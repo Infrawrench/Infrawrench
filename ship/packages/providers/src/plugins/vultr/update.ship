@@ -1,0 +1,192 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import {
+    vultrSend,
+    trailingId,
+    formBool,
+    intOrNull,
+    listValue,
+    encodeBase64
+} from "./api"
+
+func splitSlash(id: string) Json {
+    i := indexOf(id, "/")
+    if i < 0 { return Json { a: id, b: "" } }
+    return Json { a: substring(id, 0, i), b: substring(id, i + 1, len(id)) }
+}
+
+func sendIfNonEmpty(cfg: Json, http: HttpHostServices, method: string, path: string, body: Json) Json {
+    if body.keys().length == 0 {
+        return Json { ok: true }
+    }
+    return vultrSend(cfg, http, method, path, body, true)
+}
+
+export func applyUpdate(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string, fields: Json) Json {
+    id := trailingId(resourceId)
+    parts := splitSlash(id)
+    a := parts.text("a")
+    b := parts.text("b")
+    var body = Json {}
+
+    if typeId == "instance" {
+        if fields.get("label").exists() { body = body.set("label", jsonValue(fields.text("label"))) }
+        if fields.get("plan").exists() { body = body.set("plan", jsonValue(fields.text("plan"))) }
+        if fields.get("tags").exists() { body = body.set("tags", jsonValue(listValue(fields.text("tags")))) }
+        if fields.get("backupsEnabled").exists() {
+            bv := formBool(fields.text("backupsEnabled"))
+            if bv.kind() == "boolean" {
+                body = body.set("backups", jsonValue(bv.asBool() ? "enabled" : "disabled"))
+            }
+        }
+        if fields.get("ddosProtection").exists() {
+            dv := formBool(fields.text("ddosProtection"))
+            if dv.kind() == "boolean" { body = body.set("ddos_protection", dv) }
+        }
+        return sendIfNonEmpty(cfg, http, "PATCH", "/instances/" + id, body)
+    }
+
+    if typeId == "bare-metal" {
+        if fields.get("label").exists() { body = body.set("label", jsonValue(fields.text("label"))) }
+        if fields.get("tags").exists() { body = body.set("tags", jsonValue(listValue(fields.text("tags")))) }
+        return sendIfNonEmpty(cfg, http, "PATCH", "/bare-metals/" + id, body)
+    }
+
+    if typeId == "block-storage" {
+        if fields.get("label").exists() { body = body.set("label", jsonValue(fields.text("label"))) }
+        if fields.get("sizeGb").exists() {
+            sv := intOrNull(fields.text("sizeGb"))
+            if sv.kind() == "number" { body = body.set("size_gb", sv) }
+        }
+        return sendIfNonEmpty(cfg, http, "PATCH", "/blocks/" + id, body)
+    }
+
+    if typeId == "snapshot" {
+        if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+        return sendIfNonEmpty(cfg, http, "PUT", "/snapshots/" + id, body)
+    }
+
+    if typeId == "kubernetes-cluster" {
+        if fields.get("label").exists() { body = body.set("label", jsonValue(fields.text("label"))) }
+        return sendIfNonEmpty(cfg, http, "PUT", "/kubernetes/clusters/" + id, body)
+    }
+
+    if typeId == "node-pool" {
+        if fields.get("nodeQuantity").exists() {
+            qv := intOrNull(fields.text("nodeQuantity"))
+            if qv.kind() == "number" { body = body.set("node_quantity", qv) }
+        }
+        if fields.get("autoScaler").exists() {
+            av := formBool(fields.text("autoScaler"))
+            if av.kind() == "boolean" { body = body.set("auto_scaler", av) }
+        }
+        if fields.get("minNodes").exists() {
+            mv := intOrNull(fields.text("minNodes"))
+            if mv.kind() == "number" { body = body.set("min_nodes", mv) }
+        }
+        if fields.get("maxNodes").exists() {
+            xv := intOrNull(fields.text("maxNodes"))
+            if xv.kind() == "number" { body = body.set("max_nodes", xv) }
+        }
+        if fields.get("tag").exists() { body = body.set("tag", jsonValue(fields.text("tag"))) }
+        return sendIfNonEmpty(cfg, http, "PATCH", "/kubernetes/clusters/" + a + "/node-pools/" + b, body)
+    }
+
+    if typeId == "database" {
+        if fields.get("label").exists() { body = body.set("label", jsonValue(fields.text("label"))) }
+        if fields.get("plan").exists() { body = body.set("plan", jsonValue(fields.text("plan"))) }
+        if fields.get("tag").exists() { body = body.set("tag", jsonValue(fields.text("tag"))) }
+        if fields.get("trustedIps").exists() { body = body.set("trusted_ips", jsonValue(listValue(fields.text("trustedIps")))) }
+        if fields.get("maintenanceDow").exists() { body = body.set("maintenance_dow", jsonValue(fields.text("maintenanceDow"))) }
+        if fields.get("maintenanceTime").exists() { body = body.set("maintenance_time", jsonValue(fields.text("maintenanceTime"))) }
+        return sendIfNonEmpty(cfg, http, "PUT", "/databases/" + id, body)
+    }
+
+    if typeId == "database-user" {
+        pass := fields.text("password")
+        if pass == "" { return Json { ok: true } }
+        return vultrSend(cfg, http, "PUT", "/databases/" + a + "/users/" + encodeUrlComponent(b), Json { password: pass }, true)
+    }
+
+    if typeId == "load-balancer" {
+        if fields.get("label").exists() { body = body.set("label", jsonValue(fields.text("label"))) }
+        if fields.get("nodes").exists() {
+            nv := intOrNull(fields.text("nodes"))
+            if nv.kind() == "number" { body = body.set("nodes", nv) }
+        }
+        if fields.get("balancingAlgorithm").exists() { body = body.set("balancing_algorithm", jsonValue(fields.text("balancingAlgorithm"))) }
+        if fields.get("sslRedirect").exists() {
+            sv := formBool(fields.text("sslRedirect"))
+            if sv.kind() == "boolean" { body = body.set("ssl_redirect", sv) }
+        }
+        if fields.get("proxyProtocol").exists() {
+            pv := formBool(fields.text("proxyProtocol"))
+            if pv.kind() == "boolean" { body = body.set("proxy_protocol", pv) }
+        }
+        return sendIfNonEmpty(cfg, http, "PATCH", "/load-balancers/" + id, body)
+    }
+
+    if typeId == "firewall-group" {
+        if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+        return sendIfNonEmpty(cfg, http, "PUT", "/firewalls/" + id, body)
+    }
+
+    if typeId == "vpc" {
+        if fields.get("description").exists() { body = body.set("description", jsonValue(fields.text("description"))) }
+        return sendIfNonEmpty(cfg, http, "PUT", "/vpcs/" + id, body)
+    }
+
+    if typeId == "reserved-ip" {
+        if fields.get("label").exists() { body = body.set("label", jsonValue(fields.text("label"))) }
+        return sendIfNonEmpty(cfg, http, "PATCH", "/reserved-ips/" + id, body)
+    }
+
+    if typeId == "domain" {
+        dom := encodeUrlComponent(id)
+        if fields.get("dnsSec").exists() {
+            sec := fields.text("dnsSec") == "enabled" ? "enabled" : "disabled"
+            res := vultrSend(cfg, http, "PUT", "/domains/" + dom, Json { dns_sec: sec }, true)
+            if !res.flag("ok") { return res }
+        }
+        if fields.get("soaPrimary").exists() { body = body.set("nsprimary", jsonValue(fields.text("soaPrimary"))) }
+        if fields.get("soaEmail").exists() { body = body.set("email", jsonValue(fields.text("soaEmail"))) }
+        return sendIfNonEmpty(cfg, http, "PATCH", "/domains/" + dom + "/soa", body)
+    }
+
+    if typeId == "dns-record" {
+        if fields.get("name").exists() {
+            n := trim(fields.text("name"))
+            body = body.set("name", jsonValue(n == "@" ? "" : n))
+        }
+        if fields.get("data").exists() { body = body.set("data", jsonValue(fields.text("data"))) }
+        if fields.get("ttl").exists() {
+            tv := intOrNull(fields.text("ttl"))
+            if tv.kind() == "number" { body = body.set("ttl", tv) }
+        }
+        if fields.get("priority").exists() {
+            pv := intOrNull(fields.text("priority"))
+            if pv.kind() == "number" { body = body.set("priority", pv) }
+        }
+        return sendIfNonEmpty(cfg, http, "PATCH", "/domains/" + encodeUrlComponent(a) + "/records/" + b, body)
+    }
+
+    if typeId == "object-storage" {
+        if fields.get("label").exists() { body = body.set("label", jsonValue(fields.text("label"))) }
+        return sendIfNonEmpty(cfg, http, "PUT", "/object-storage/" + id, body)
+    }
+
+    if typeId == "ssh-key" {
+        if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+        return sendIfNonEmpty(cfg, http, "PATCH", "/ssh-keys/" + id, body)
+    }
+
+    if typeId == "startup-script" {
+        if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+        if fields.get("script").exists() { body = body.set("script", jsonValue(encodeBase64(fields.text("script")))) }
+        return sendIfNonEmpty(cfg, http, "PATCH", "/startup-scripts/" + id, body)
+    }
+
+    return Json { ok: false, error: "Vultr plugin: \"" + typeId + "\" cannot be edited" }
+}

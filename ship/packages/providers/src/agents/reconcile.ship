@@ -1,0 +1,152 @@
+import { tempFolder, createFile } from "std/fs"
+import { Bytes } from "std/bytes"
+import { uuid } from "std/crypto"
+import { split } from "std/str"
+import { testPattern } from "std/regex"
+import { cloneable } from "@infrawrench/ship-agents/project"
+import { AgentContext } from "./context"
+import { folder, git, gitBytes, canFetch } from "./paths"
+import { endpoint, run, success, download } from "./transport"
+import { workspaceName } from "./sessions"
+import { remoteHome } from "./sync"
+import { exportBranch, validBranch } from "./commands/transfer"
+import { quote } from "./commands/shared"
+
+func fetch(ctx: AgentContext, root: string, bundle: string, branch: string) Json {
+    ref := "refs/heads/" + branch
+    entry := git(ctx,root,["bundle","list-heads",bundle,ref])
+    tip := split(entry," ")[0]
+    invalid := Json { error: "The VM did not return a valid Git bundle for this branch." }
+    if !testPattern("^([0-9a-f]{40}|[0-9a-f]{64})$","",tip) || entry != tip + " " + ref ||
+        !gitBytes(ctx,root,["bundle","verify",bundle]).present() { return invalid }
+    old := git(ctx,root,["rev-parse","--verify",ref])
+    if old == tip { return Json { branchName: branch,message: branch + " is already up to date." } }
+    checked := git(ctx,root,["symbolic-ref","-q","HEAD"]) == ref
+    // Never force a ref update. Git also refuses to update a branch in a
+    // different worktree. Merge only the exact commit verified above.
+    target := checked ? ref : ref + ":" + ref
+    result := gitBytes(ctx,root,["fetch","--no-tags","--no-recurse-submodules","--no-write-fetch-head",bundle,target])
+    conflict := Json { error: "Cannot fast-forward " + branch + ". Check for local changes, diverged commits or another active worktree." }
+    if !result.present() { return conflict }
+    if checked {
+        if git(ctx,root,["symbolic-ref","-q","HEAD"]) != ref ||
+            !gitBytes(ctx,root,["merge","--ff-only","--no-edit",tip]).present() { return conflict }
+    }
+    if git(ctx,root,["rev-parse","--verify",ref]) != tip { return conflict }
+    revision := old == "" ? tip : old + ".." + tip
+    count := git(ctx,root,["rev-list","--count",revision])
+    message := "Fetched " + count + " new commit" + (count == "1" ? "" : "s") + " on " + branch + " into " + root + "."
+    return Json { branchName: branch,message }
+}
+
+export func importBranch(ctx: AgentContext, root: string, branch: string, bytes: Bytes) Json {
+    failed := Json { error: "Could not prepare the downloaded branch." }
+    if !canFetch(ctx,root,branch) || !bytes.present() || bytes.size() > 268435456 { return failed }
+    temp := tempFolder("infrawrench-")
+    if temp.path() == "" { return failed }
+    file := temp.path() + "/agent.bundle"
+    result := createFile(file, bytes, false) ? fetch(ctx, root, file, branch) : failed
+    temp.close()
+    return result
+}
+
+export func reconcile(ctx: AgentContext, row: Json) Json {
+    branchName := row.text("branch_name")
+    if row.text("surface") == "nibblets" {
+        return Json { branchName,message: "A Nibblets server has no Infrawrench-managed checkout. Infrawrench has nothing to reconcile." }
+    }
+    if row.text("surface") == "t3-code" {
+        return Json { branchName,message: "T3 Code owns this server's projects and branches, so push from inside T3 Code. Infrawrench has nothing to reconcile." }
+    }
+    repo := row.text("repo")
+    if cloneable(repo) {
+        return Json { branchName,message: "This session was cloned from a Git URL. Open the agent terminal and push " + branchName + " from the VM (the local app has no checkout to fetch into)." }
+    }
+    if !validBranch(branchName) { return Json { error: "Invalid agent branch." } }
+    source := folder(ctx,repo,branchName)
+    if source.text("error") != "" { return source }
+    config := endpoint(ctx,row,false)
+    if config.text("error") != "" { return config }
+    home := remoteHome(ctx,config)
+    if home == "" { return Json { error: "Could not check the remote home directory." } }
+    remote := home + "/.infrawrench-" + uuid() + ".bundle"
+    result := run(ctx,config,exportBranch(workspaceName(row),branchName,remote),240000)
+    if !success(result) {
+        run(ctx,config,"rm -f -- " + quote(remote),100000)
+        return Json { error: result.num("code") == 42 ? "Commit changes on the VM's agent branch before fetching." : "Could not prepare the agent branch on the VM." }
+    }
+    bytes := download(ctx,config,remote)
+    run(ctx,config,"rm -f -- " + quote(remote),100000)
+    return importBranch(ctx,source.text("root"),branchName,bytes)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { realPath, readBytes } from "std/fs"
+    import { makeAgentFixture, runGit } from "./test_fixture"
+
+    [test]
+    func reconciliation_requires_explicit_approval_and_refuses_to_replace_local_commits() {
+        f := makeAgentFixture()
+        defer f.close()
+        temp := tempFolder("iw-agent-reconcile-")
+        defer temp.close()
+
+        root := realPath(temp.path())
+        repo := root + "/demo"
+        vm := root + "/vm"
+        branch := "infrawrench/agent-12345678"
+
+        runGit(root, ["init", "-q", repo])
+        runGit(root, ["-C", repo, "commit", "--allow-empty", "-qm", "base"])
+        runGit(root, ["clone", "-q", repo, vm])
+        runGit(root, ["-C", vm, "checkout", "-qb", branch])
+
+        makeBundle := (n: number) => {
+            runGit(root, ["-C", vm, "commit", "--allow-empty", "-qm", "remote " + n])
+            bundlePath := root + "/change" + n + ".bundle"
+            runGit(root, ["-C", vm, "bundle", "create", bundlePath, "refs/heads/" + branch])
+            return readBytes(bundlePath, 16777216)
+        }
+
+        ctx := f.context(true)
+        first := makeBundle(1)
+        assert(importBranch(ctx, repo, branch, first).text("error") != "")
+
+        assertEq(folder(ctx, repo, "").text("root"), repo)
+        assert(importBranch(ctx, repo, branch, first).text("error") != "")
+
+        assertEq(folder(ctx, repo, "infrawrench/agent-22222222").text("root"), repo)
+        assert(importBranch(ctx, repo, branch, first).text("error") != "")
+
+        assertEq(folder(ctx, repo, branch).text("root"), repo)
+        lastQuestion := f.events[f.events.length - 1].get("question")
+        assertContains(lastQuestion.text("detail"), branch)
+        assertEq(lastQuestion.text("kind"), "reconcile")
+
+        assert(importBranch(ctx, repo, "other", first).text("error") != "")
+        assert(importBranch(ctx, repo, "infrawrench/agent-22222222", first).text("error") != "")
+
+        imported := importBranch(ctx, repo, branch, first)
+        assertEq(imported.text("branchName"), branch)
+        assertContains(importBranch(ctx, repo, branch, first).text("message"), "up to date")
+
+        runGit(root, ["-C", repo, "checkout", "-q", branch])
+        second := makeBundle(2)
+        assertContains(importBranch(ctx, repo, branch, second).text("message"), "1 new commit")
+        assertEq(
+            runGit(root, ["-C", repo, "rev-parse", "HEAD"]),
+            runGit(root, ["-C", vm, "rev-parse", "HEAD"])
+        )
+
+        runGit(root, ["-C", repo, "commit", "--allow-empty", "-qm", "local"])
+        tip := runGit(root, ["-C", repo, "rev-parse", "HEAD"])
+        third := makeBundle(3)
+        assertContains(importBranch(ctx, repo, branch, third).text("error"), "fast-forward")
+
+        runGit(root, ["-C", repo, "checkout", "-q", "--detach"])
+        assertContains(importBranch(ctx, repo, branch, third).text("error"), "fast-forward")
+        assertEq(runGit(root, ["-C", repo, "rev-parse", branch]), tip)
+    }
+}

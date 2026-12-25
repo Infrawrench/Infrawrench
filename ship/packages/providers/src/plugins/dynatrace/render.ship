@@ -1,0 +1,650 @@
+import { jsonValue, readJson } from "std/json"
+import { split, join, trimEndChars, substring, len } from "std/str"
+import { fixed, abs, finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import {
+    formatBytes, joinSubtitle, resourceTypeDisplayName, withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { defaultDql, dqlTables, dqlTableQuery } from "./dql"
+import { metricsWindowMs } from "./metrics"
+
+export func costSummaryKey() string { return "__costSummary__" }
+export func commentsKey() string { return "__comments__" }
+export func dqlOutputKey() string { return "environmentId" }
+
+func kvItem(key: string, val: Json, copyable: bool) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+    if text == "" { return jsonValue(null) }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvList(items: Json[]) Json {
+    var clean: Json[] = []
+    for it in items {
+        if it.kind() == "object" { clean.push(it) }
+    }
+    return Json { kind: "key-value-list", items: clean }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openUrlActions(label: string, url: string) Json[] {
+    if url == "" { return [] }
+    return [Json { kind: "action", label, action: Json { "type": "open-url", url } }]
+}
+
+func pluginActionNode(label: string, actionId: string, confirmMsg: string, successMsg: string) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    return Json { kind: "action", label, action: act }
+}
+
+func promptActionNode(label: string, command: string, title: string, fields: Json[], description: string, submitLabel: string) Json {
+    var act = Json { "type": "prompt-nosql-command", command, title, fields }
+    if description != "" { act = act.set("description", jsonValue(description)) }
+    if submitLabel != "" { act = act.set("submitLabel", jsonValue(submitLabel)) }
+    return Json { kind: "action", label, action: act }
+}
+
+func formatMoney(amount: number, currency: string) string {
+    neg := amount < 0
+    a := abs(amount)
+    fixedStr := fixed(a, 2)
+    parts := split(fixedStr, ".")
+    intPart := parts.length > 0 ? parts[0] : "0"
+    decPart := parts.length > 1 ? parts[1] : "00"
+    var withCommas = ""
+    n := len(intPart)
+    var i = 0
+    for i < n {
+        if i > 0 && (n - i) % 3 == 0 {
+            withCommas = withCommas + ","
+        }
+        withCommas = withCommas + substring(intPart, i, i + 1)
+        i = i + 1
+    }
+    numStr := (neg ? "-" : "") + withCommas + "." + decPart
+    if currency == "USD" { return (neg ? "-$" : "$") + withCommas + "." + decPart }
+    if currency == "EUR" { return (neg ? "-€" : "€") + withCommas + "." + decPart }
+    if currency == "GBP" { return (neg ? "-£" : "£") + withCommas + "." + decPart }
+    return numStr + " " + (currency != "" ? currency : "USD")
+}
+
+func uiLink(envUrl: string, path: string) string {
+    if envUrl == "" { return "" }
+    return trimEndChars(envUrl, "/") + path
+}
+
+func envUrlOf(r: Json) string {
+    ro := r.get("resolvedOutputs")
+    if ro.text("__envUrl__") != "" { return ro.text("__envUrl__") }
+    return r.get("fields").text("envUrl")
+}
+
+export func problemStatus(fields: Json) string {
+    if fields.text("status") == "CLOSED" { return "healthy" }
+    sev := fields.text("severityLevel")
+    if sev == "AVAILABILITY" || sev == "ERROR" { return "error" }
+    if sev == "MONITORING_UNAVAILABLE" { return "unknown" }
+    return "degraded"
+}
+
+export func sloStatus(fields: Json) string {
+    if fields.get("enabled").kind() == "boolean" && !fields.flag("enabled") { return "unknown" }
+    st := fields.text("status")
+    if st == "SUCCESS" { return "healthy" }
+    if st == "WARNING" { return "degraded" }
+    if st == "FAILURE" { return "error" }
+    return "info"
+}
+
+func renderEnvironment(r: Json) Json {
+    f := r.get("fields")
+    costRaw := r.get("resolvedOutputs").text(costSummaryKey())
+    cost := costRaw != "" ? readJson(costRaw) : jsonValue(null)
+    grail := f.flag("grail")
+
+    var sections: Json[] = [
+        sectionNode("Environment", [
+            kvList([
+                kvItem("Environment ID", f.get("environmentId"), true),
+                kvItem("URL", f.get("url"), true),
+                kvItem("Platform URL", f.get("platformUrl"), true),
+                kvItem("Version", f.get("version"), false),
+                kvItem("Hosts", f.get("hostCount"), false),
+                kvItem("Services", f.get("serviceCount"), false),
+                kvItem("Web applications", f.get("applicationCount"), false),
+                kvItem("Open problems", f.get("openProblems"), false)
+            ])
+        ])
+    ]
+
+    var costChildren: Json[] = []
+    if cost.kind() == "object" && cost.get("total").kind() == "number" {
+        cur := cost.text("currency") != "" ? cost.text("currency") : "USD"
+        costChildren.push(kvList([kvItem("Cost this month so far", jsonValue(formatMoney(cost.num("total"), cur)), false)]))
+        byCap := cost.rows("byCapability")
+        if byCap.length > 0 {
+            var rows: Json[] = []
+            for c in byCap {
+                rows.push(Json {
+                    cells: Json {
+                        capability: c.text("name"),
+                        amount: formatMoney(c.num("amount"), cur)
+                    }
+                })
+            }
+            costChildren.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "capability", label: "Capability", width: "wide" },
+                    Json { key: "amount", label: "Amount" }
+                ],
+                rows
+            })
+        }
+        costChildren.push(mutedNode("Dynatrace Platform Subscription cost booked against this environment, by capability."))
+    } else if cost.kind() == "object" && cost.text("error") != "" {
+        costChildren.push(mutedNode(cost.text("error")))
+    } else {
+        costChildren.push(mutedNode("Add an OAuth client (account UUID, client id and secret with account-uac-read) to the account's credentials to see this environment's platform subscription cost here and in Costs."))
+    }
+    sections.push(sectionNode("Cost", costChildren))
+    sections.push(sectionNode("Query", [
+        mutedNode(
+            grail
+                ? "Run DQL against Grail from the DQL Editor tab, for example fetch logs or fetch dt.entity.host."
+                : "Add a platform token (Edit credentials) to run DQL against Grail. Managed environments have no Grail."
+        )
+    ]))
+
+    openTarget := f.text("platformUrl") != "" ? f.text("platformUrl") : f.text("url")
+    statusLabel := f.text("environmentId") != "" ? f.text("environmentId") : "Environment"
+    var schema = Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Environment", f.text("version")]),
+        status: Json { kind: "status-dot", status: "healthy", label: statusLabel },
+        sections,
+        headerActions: openUrlActions("Open Dynatrace", openTarget)
+    }
+    if grail {
+        schema = schema.set("sqlEditor", Json {
+            connectionStringOutputKey: dqlOutputKey(),
+            defaultQuery: defaultDql(),
+            tables: dqlTables(),
+            queryLanguage: "DQL",
+            tableQuery: dqlTableQuery()
+        })
+    }
+    return schema
+}
+
+func entityLink(r: Json) string {
+    eid := r.get("fields").text("entityId") != "" ? r.get("fields").text("entityId") : r.text("externalId")
+    env := envUrlOf(r)
+    if env == "" || eid == "" { return "" }
+    rtId := r.text("resourceTypeId")
+    if rtId == "host" { return uiLink(env, "/#newhosts/hostdetails;id=" + eid) }
+    if rtId == "service" { return uiLink(env, "/#newservices/serviceOverview;id=" + eid) }
+    if rtId == "process-group" { return uiLink(env, "/#processgroupdetails;id=" + eid) }
+    if rtId == "application" { return uiLink(env, "/#uemapplications/uemappmetrics;uemapplicationId=" + eid) }
+    return uiLink(env, "/#entity;id=" + eid)
+}
+
+func renderEntity(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    label := resourceTypeDisplayName(resourceTypes, rtId)
+    var rows: Json[] = []
+    if rtId == "host" {
+        memText := f.get("memoryBytes").kind() == "number" ? formatBytes(f.num("memoryBytes")) : ""
+        rows.push(kvItem("OS", jsonValue(joinSubtitle([f.text("osType"), f.text("osVersion")])), false))
+        rows.push(kvItem("CPU cores", f.get("cpuCores"), false))
+        rows.push(kvItem("Memory", jsonValue(memText), false))
+        rows.push(kvItem("Monitoring mode", f.get("monitoringMode"), false))
+        rows.push(kvItem("State", f.get("state"), false))
+        rows.push(kvItem("IP addresses", f.get("ipAddresses"), true))
+        rows.push(kvItem("Cloud", f.get("cloudType"), false))
+        rows.push(kvItem("Host group", f.get("hostGroup"), false))
+        rows.push(kvItem("OneAgent", f.get("oneAgentVersion"), false))
+    } else if rtId == "process-group" {
+        rows.push(kvItem("Technologies", f.get("technologies"), false))
+        rows.push(kvItem("Hosts", f.get("runsOn"), false))
+    } else if rtId == "service" {
+        rows.push(kvItem("Service type", f.get("serviceType"), false))
+        rows.push(kvItem("Technology", f.get("technology"), false))
+        rows.push(kvItem("Web server", f.get("webServer"), false))
+        rows.push(kvItem("Process groups", f.get("runsOn"), false))
+    } else if rtId == "application" {
+        rows.push(kvItem("Application type", f.get("applicationType"), false))
+    } else if rtId == "kubernetes-cluster" {
+        rows.push(kvItem("Distribution", f.get("distribution"), false))
+        rows.push(kvItem("Kubernetes version", f.get("kubernetesVersion"), false))
+        rows.push(kvItem("Cloud", f.get("cloudType"), false))
+    }
+    rows.push(kvItem("Tags", f.get("tags"), false))
+    rows.push(kvItem("Management zones", f.get("managementZones"), false))
+    rows.push(kvItem("First seen", f.get("firstSeen"), false))
+    rows.push(kvItem("Last seen", f.get("lastSeen"), false))
+    rows.push(kvItem("Entity ID", f.get("entityId"), true))
+
+    offline := rtId == "host" && f.text("state") != "" && f.text("state") != "RUNNING"
+    hasLogs := rtId == "host" || rtId == "service"
+    subExtra := rtId == "host" ? f.text("osType") : f.text("serviceType")
+    var schema = Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([label, subExtra]),
+        status: Json {
+            kind: "status-dot",
+            status: offline ? "degraded" : "healthy",
+            label: offline ? f.text("state") : "Monitored"
+        },
+        sections: [sectionNode(label, [kvList(rows)])],
+        headerActions: openUrlActions("Open in Dynatrace", entityLink(r))
+    }
+    if hasLogs {
+        schema = schema.set("logs", Json { defaultTailLines: 200 })
+    }
+    return schema
+}
+
+func renderProblem(r: Json) Json {
+    f := r.get("fields")
+    isOpen := f.text("status") != "CLOSED"
+    commentsRaw := r.get("resolvedOutputs").text(commentsKey())
+    commentsVal := commentsRaw != "" ? readJson(commentsRaw) : jsonValue(null)
+    var sections: Json[] = [
+        sectionNode("Problem", [
+            kvList([
+                kvItem("Problem", f.get("displayId"), true),
+                kvItem("Title", f.get("title"), false),
+                kvItem("Status", f.get("status"), false),
+                kvItem("Severity", f.get("severityLevel"), false),
+                kvItem("Impact", f.get("impactLevel"), false),
+                kvItem("Root cause", f.get("rootCause"), false),
+                kvItem("Affected", f.get("affectedEntities"), false),
+                kvItem("Management zones", f.get("managementZones"), false),
+                kvItem("Started", f.get("startTime"), false),
+                kvItem("Ended", f.get("endTime"), false)
+            ])
+        ])
+    ]
+    if commentsVal.kind() == "array" && commentsVal.list().length > 0 {
+        var cRows: Json[] = []
+        for c in commentsVal.list() {
+            cRows.push(Json {
+                cells: Json {
+                    at: c.text("at"),
+                    author: c.text("author"),
+                    content: c.text("content")
+                }
+            })
+        }
+        sections.push(sectionNode("Comments", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "at", label: "When" },
+                    Json { key: "author", label: "Author" },
+                    Json { key: "content", label: "Comment", width: "wide" }
+                ],
+                rows: cRows
+            }
+        ]))
+    }
+
+    env := envUrlOf(r)
+    openLink := env != "" ? uiLink(env, "/#problems/problemdetails;pid=" + encodeUrlComponent(r.text("externalId"))) : ""
+    commentField := Json {
+        key: "message",
+        label: "Comment",
+        kind: "text",
+        required: true,
+        multiline: true
+    }
+    closingField := Json {
+        key: "message",
+        label: "Closing comment",
+        kind: "text",
+        required: true,
+        multiline: true
+    }
+    var actions: Json[] = []
+    for a in openUrlActions("Open in Dynatrace", openLink) { actions.push(a) }
+    actions.push(promptActionNode("Add comment", "comment", "Comment on this problem", [commentField], "", "Add comment"))
+    if isOpen {
+        actions.push(promptActionNode(
+            "Close problem",
+            "close",
+            "Close this problem",
+            [closingField],
+            "Closing tells Davis the problem is resolved. If the cause is still present, Davis opens a new problem.",
+            "Close problem"
+        ))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Problem", f.text("severityLevel"), f.text("impactLevel")]),
+        status: Json {
+            kind: "status-dot",
+            status: problemStatus(f),
+            label: isOpen ? "Open" : "Closed"
+        },
+        sections,
+        headerActions: actions
+    }
+}
+
+func pctText(v: Json) Json {
+    if v.kind() != "number" { return jsonValue("") }
+    return jsonValue("" + v.asNum() + "%")
+}
+
+func renderSlo(r: Json) Json {
+    f := r.get("fields")
+    enabledNode := f.get("enabled")
+    isEnabled := !(enabledNode.kind() == "boolean" && !enabledNode.asBool())
+    statusLabel := isEnabled ? (f.text("status") != "" ? f.text("status") : "Not evaluated") : "Disabled"
+    exprText := f.text("metricExpression") != "" ? f.text("metricExpression") : "No expression"
+    toggleAction := isEnabled
+        ? pluginActionNode("Turn off", "disable", "Turn this SLO off? It stops being evaluated until turned back on.", "SLO turned off")
+        : pluginActionNode("Turn on", "enable", "", "SLO turned on")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["SLO", f.text("timeframe")]),
+        status: Json {
+            kind: "status-dot",
+            status: sloStatus(f),
+            label: statusLabel
+        },
+        sections: [
+            sectionNode("Status", [
+                kvList([
+                    kvItem("Current", pctText(f.get("evaluatedPercentage")), false),
+                    kvItem("Target", pctText(f.get("target")), false),
+                    kvItem("Warning", pctText(f.get("warning")), false),
+                    kvItem("Error budget left", pctText(f.get("errorBudget")), false),
+                    kvItem("Open problems", f.get("relatedOpenProblems"), false)
+                ])
+            ]),
+            sectionNode("Definition", [
+                kvList([
+                    kvItem("Description", f.get("description"), false),
+                    kvItem("Timeframe", f.get("timeframe"), false),
+                    kvItem("Entity filter", f.get("filter"), true),
+                    kvItem("Metric name", f.get("metricName"), true),
+                    kvItem("Evaluation", f.get("evaluationType"), false)
+                ]),
+                Json {
+                    kind: "text",
+                    variant: "mono",
+                    content: exprText,
+                    copyable: true
+                }
+            ])
+        ],
+        headerActions: [toggleAction]
+    }
+}
+
+func renderMonitor(r: Json) Json {
+    f := r.get("fields")
+    isEnabled := f.flag("enabled")
+    freqText := f.get("frequencyMin").present() ? "every " + f.text("frequencyMin") + " min" : ""
+    env := envUrlOf(r)
+    openLink := env != "" ? uiLink(env, "/#monitordetails;id=" + f.text("entityId")) : ""
+    var actions: Json[] = []
+    for a in openUrlActions("Open in Dynatrace", openLink) { actions.push(a) }
+    actions.push(
+        isEnabled
+            ? pluginActionNode("Turn off", "disable", "Turn this monitor off? It stops running from every location until turned back on.", "Monitor turned off")
+            : pluginActionNode("Turn on", "enable", "", "Monitor turned on")
+    )
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Synthetic monitor", f.text("type")]),
+        status: Json {
+            kind: "status-dot",
+            status: isEnabled ? "healthy" : "unknown",
+            label: isEnabled ? "Enabled" : "Disabled"
+        },
+        sections: [
+            sectionNode("Monitor", [
+                kvList([
+                    kvItem("Type", f.get("type"), false),
+                    kvItem("URL", f.get("url"), true),
+                    kvItem("Frequency", jsonValue(freqText), false),
+                    kvItem("Locations", f.get("locations"), false),
+                    kvItem("Tags", f.get("tags"), false),
+                    kvItem("Entity ID", f.get("entityId"), true)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderAlertingProfile(r: Json) Json {
+    f := r.get("fields")
+    rulesRaw := f.text("rulesJson")
+    rulesVal := rulesRaw != "" ? readJson(rulesRaw) : readJson("[]")
+    rules := rulesVal.kind() == "array" ? rulesVal.list() : []
+
+    var ruleChildren: Json[] = []
+    if rules.length > 0 {
+        var rows: Json[] = []
+        for rule in rules {
+            delay := rule.get("delayInMinutes").kind() == "number" ? rule.num("delayInMinutes") : 0
+            incMode := rule.text("tagFilterIncludeMode")
+            var tagParts: string[] = []
+            for t in rule.rows("tagFilter") {
+                if t.asText() != "" { tagParts.push(t.asText()) }
+            }
+            tagStr := incMode != "" && incMode != "NONE" ? incMode + ": " + join(tagParts, ", ") : "Any entity"
+            rows.push(Json {
+                cells: Json {
+                    severity: rule.text("severityLevel"),
+                    delay: "" + delay + " min",
+                    tags: tagStr
+                }
+            })
+        }
+        ruleChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "severity", label: "Severity" },
+                Json { key: "delay", label: "Notify after" },
+                Json { key: "tags", label: "Tag filter", width: "wide" }
+            ],
+            rows
+        })
+    } else {
+        ruleChildren.push(mutedNode("No severity rules: this profile matches no problems."))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Alerting profile",
+        status: Json { kind: "status-dot", status: "info", label: "" + rules.length + " rules" },
+        sections: [
+            sectionNode("Alerting profile", [
+                kvList([
+                    kvItem("Name", f.get("name"), false),
+                    kvItem("Management zone", f.get("managementZone"), false),
+                    kvItem("Event filters", f.get("eventFilterCount"), false),
+                    kvItem("Object ID", f.get("objectId"), true)
+                ])
+            ]),
+            sectionNode("Severity rules", ruleChildren)
+        ]
+    }
+}
+
+func renderMaintenanceWindow(r: Json) Json {
+    f := r.get("fields")
+    isEnabled := f.flag("enabled")
+    toggleAction := isEnabled
+        ? pluginActionNode("Turn off", "disable", "", "Maintenance window turned off")
+        : pluginActionNode("Turn on", "enable", "", "Maintenance window turned on")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Maintenance window", f.text("maintenanceType")]),
+        status: Json {
+            kind: "status-dot",
+            status: isEnabled ? "info" : "unknown",
+            label: isEnabled ? "Enabled" : "Disabled"
+        },
+        sections: [
+            sectionNode("Maintenance window", [
+                kvList([
+                    kvItem("Name", f.get("name"), false),
+                    kvItem("Description", f.get("description"), false),
+                    kvItem("Type", f.get("maintenanceType"), false),
+                    kvItem("Suppression", f.get("suppression"), false),
+                    kvItem("Pause synthetic monitors", jsonValue(f.flag("disableSynthetic")), false),
+                    kvItem("When", f.get("schedule"), false),
+                    kvItem("Scope", f.get("filters"), false),
+                    kvItem("Object ID", f.get("objectId"), true)
+                ])
+            ])
+        ],
+        headerActions: [toggleAction]
+    }
+}
+
+func renderApiToken(r: Json) Json {
+    f := r.get("fields")
+    isEnabled := f.flag("enabled")
+    exp := f.text("expirationDate")
+    expMs := exp != "" ? isoMillis(exp) : 0
+    isExpired := exp != "" && finite(expMs) && expMs > 0 && expMs < now()
+    var scopeLines: string[] = []
+    for s in split(f.text("scopes"), ", ") {
+        if s != "" { scopeLines.push(s) }
+    }
+    scopeContent := scopeLines.length > 0 ? join(scopeLines, "\n") : "None"
+    toggleAction := isEnabled
+        ? pluginActionNode("Turn off", "disable", "Turn this token off? Anything using it is refused until it is turned back on.", "Token turned off")
+        : pluginActionNode("Turn on", "enable", "", "Token turned on")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Access token", f.text("owner")]),
+        status: Json {
+            kind: "status-dot",
+            status: isExpired ? "error" : isEnabled ? "healthy" : "unknown",
+            label: isExpired ? "Expired" : isEnabled ? "Enabled" : "Disabled"
+        },
+        sections: [
+            sectionNode("Token", [
+                kvList([
+                    kvItem("Name", f.get("name"), false),
+                    kvItem("Owner", f.get("owner"), false),
+                    kvItem("Personal", jsonValue(f.flag("personalAccessToken")), false),
+                    kvItem("Expires", jsonValue(exp != "" ? exp : "Never"), false),
+                    kvItem("Last used", f.get("lastUsedDate"), false),
+                    kvItem("Last used from", f.get("lastUsedIpAddress"), false),
+                    kvItem("Created", f.get("creationDate"), false)
+                ]),
+                mutedNode("Dynatrace only shows a token's secret when it is created. Deleting the token revokes it at once.")
+            ]),
+            sectionNode("Scopes", [
+                Json {
+                    kind: "text",
+                    variant: "mono",
+                    content: scopeContent
+                }
+            ])
+        ],
+        headerActions: [toggleAction]
+    }
+}
+
+export func renderDynatraceDetail(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var schema = Json {}
+    if rtId == "environment" {
+        schema = renderEnvironment(r)
+    } else if rtId == "host" || rtId == "process-group" || rtId == "service" || rtId == "application" || rtId == "kubernetes-cluster" {
+        schema = renderEntity(r, resourceTypes)
+    } else if rtId == "problem" {
+        schema = renderProblem(r)
+    } else if rtId == "slo" {
+        schema = renderSlo(r)
+    } else if rtId == "synthetic-monitor" {
+        schema = renderMonitor(r)
+    } else if rtId == "alerting-profile" {
+        schema = renderAlertingProfile(r)
+    } else if rtId == "maintenance-window" {
+        schema = renderMaintenanceWindow(r)
+    } else if rtId == "api-token" {
+        schema = renderApiToken(r)
+    } else {
+        f := r.get("fields")
+        var items: Json[] = []
+        if f.kind() == "object" {
+            for k in f.keys() {
+                items.push(kvItem(k, f.get(k), false))
+            }
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvList(items)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, metricsWindowMs())
+}
+
+export func renderDynatraceSidebar(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    rid := r.text("id")
+    label := r.text("displayName") != "" ? r.text("displayName") : rid
+
+    var st = "info"
+    var stLabel = rtId
+
+    if rtId == "environment" {
+        st = "healthy"
+        stLabel = f.text("environmentId") != "" ? f.text("environmentId") : "Environment"
+    } else if rtId == "host" {
+        state := f.text("state")
+        st = state != "" && state != "RUNNING" ? "degraded" : "healthy"
+        stLabel = state != "" ? state : (f.text("osType") != "" ? f.text("osType") : "Host")
+    } else if rtId == "problem" {
+        st = problemStatus(f)
+        stLabel = f.text("status") != "" ? f.text("status") : "Problem"
+    } else if rtId == "slo" {
+        st = sloStatus(f)
+        isDisabled := f.get("enabled").kind() == "boolean" && !f.flag("enabled")
+        stLabel = isDisabled ? "Disabled" : (f.text("status") != "" ? f.text("status") : "SLO")
+    } else if rtId == "synthetic-monitor" || rtId == "maintenance-window" || rtId == "api-token" {
+        if f.flag("enabled") {
+            st = "healthy"
+            stLabel = f.text("type") != "" ? f.text("type") : "Enabled"
+        } else {
+            st = "unknown"
+            stLabel = "Disabled"
+        }
+    } else {
+        st = "info"
+        stLabel = f.text("serviceType") != "" ? f.text("serviceType") : (f.text("technologies") != "" ? f.text("technologies") : rtId)
+    }
+
+    return Json {
+        id: rid,
+        label,
+        status: Json { kind: "status-dot", status: st, label: stLabel }
+    }
+}

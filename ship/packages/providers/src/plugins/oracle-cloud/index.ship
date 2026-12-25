@@ -1,0 +1,123 @@
+import { embed } from "std/embed"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createOracleCloudClient } from "./client"
+import { parseStatusFeed as parseOciStatusFeed } from "./status_feed"
+import { ociTerraformExport, mapOciTerraformResource } from "./terraform"
+import { ociRemediationCommands } from "./remediation"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseOciStatusFeed(body)
+}
+
+export func terraformExport() Json {
+    return ociTerraformExport()
+}
+
+export func remediationCommands(finding: Json) Json[] {
+    return ociRemediationCommands(finding)
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(ociTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapOciTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createOracleCloudClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseOciStatusFeed(body),
+        remediationCommands: (finding: Json) => ociRemediationCommands(finding),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract, replyOk, replyJson } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "oracle-cloud")
+        assert(p.manifest.text("displayName") != "", "displayName should be non-empty")
+        assert(p.resourceTypes.length > 0, "oracle-cloud should declare resourceTypes")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            headers: Json { "content-type": "application/json" },
+            body: "[]"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "empty credentials should return null")
+
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":ocid1.tenancy.oc1..aaaaaaaatest",
+                    pluginId: "oracle-cloud",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    displayName: "Test Tenancy",
+                    externalId: "ocid1.tenancy.oc1..aaaaaaaatest",
+                    fields: Json { name: "Test Tenancy", homeRegion: "us-ashburn-1" },
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+
+                sidebarFn := client.renderSidebarItem
+                if sidebarFn != null {
+                    sidebar := sidebarFn(sample)
+                    assertEq(sidebar.kind(), "object")
+                }
+
+                unknownReply := client.listResources("unknown-type", "acc_1")
+                assert(!replyOk(unknownReply), "unknown resource type should return Err")
+            },
+            _ => fail("expected PluginClient"),
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "oracle-cloud should expose parseStatusFeed")
+        if parseFeed != null {
+            emptyRss := parseFeed("<rss><channel></channel></rss>")
+            assertEq(emptyRss.length, 0)
+        }
+    }
+}

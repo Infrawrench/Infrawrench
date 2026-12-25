@@ -1,0 +1,122 @@
+import { readJson, jsonField, jsonSubArray } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { defaultFieldValue, shown } from "./conditions"
+import { trim } from "std/str"
+import { localDateTimeValue, localDateTimeIso, isoMillis } from "std/time"
+
+export struct ResourceInput {
+    key: string
+    value: string
+    initial: string
+    field: string
+}
+
+export func resourceInputs(fields: string[], existing: string) ResourceInput[] {
+    var inputs: ResourceInput[] = []
+    values := readJson(existing)
+    for field in fields {
+        schema := readJson(field)
+        key := schema.text("key")
+        var value = values.get(key).exists() ? values.text(key) : defaultFieldValue(schema)
+        // A blank subdomain is the domain itself.
+        if value == "" && schema.text("hostnameSuffix") != "" { value = schema.text("hostnameSuffix") + (schema.flag("hostnamePath") ? "/*" : "") }
+        inputs.push(ResourceInput {key: key, value: value, initial: value, field: field})
+    }
+    return inputs
+}
+
+export func changeInput(inputs: ResourceInput[], key: string, value: string) ResourceInput[] {
+    var changed: ResourceInput[] = []
+    for item in inputs {
+        changed.push(ResourceInput { key: item.key, value: item.key == key ? value : item.value, initial: item.initial, field: item.field })
+    }
+    return changed
+}
+
+// The form after a field's own button made its value, with the new thing among its choices.
+export func madeInput(inputs: ResourceInput[], key: string, raw: string) ResourceInput[] {
+    result := readJson(raw)
+    option := result.get("option")
+    var next: ResourceInput[] = []
+    for item in changeInput(inputs, key, result.text("value")) {
+        if item.key != key || !option.present() { next.push(item); continue }
+        field := readJson(item.field)
+        var options: Json[] = [option]
+        for one in field.rows("options") { if one.text("id") != option.text("id") { options.push(one) } }
+        next.push(ResourceInput { key: item.key, value: item.value, initial: item.initial, field: field.set("options", options).encode() })
+    }
+    return next
+}
+
+export func inputValue(inputs: ResourceInput[], key: string) string {
+    for item in inputs {
+        if item.key == key { return item.value }
+    }
+    return ""
+}
+
+export func inputValues(inputs: ResourceInput[]) Json {
+    var values = Json {}
+    for item in inputs { values = values.set(item.key,item.value) }
+    return values
+}
+
+export func visibleInputs(inputs: ResourceInput[], code: bool) ResourceInput[] {
+    values := inputValues(inputs)
+    var visible: ResourceInput[] = []
+    for item in inputs {
+        if (jsonField(item.field,"kind") == "code") == code && jsonField(item.field,"hidden") != "true" && shown(readJson(item.field),values) { visible.push(item) }
+    }
+    return visible
+}
+
+export func inputError(inputs: ResourceInput[]) string {
+    values := inputValues(inputs)
+    for item in inputs {
+        if !shown(readJson(item.field),values) || jsonField(item.field,"hidden") == "true" { continue }
+        label := jsonField(item.field,"label")
+        kind := jsonField(item.field,"kind")
+        value := trim(item.value)
+        if value == "" && jsonField(item.field,"required") == "true" { return label + " is required" }
+        if value != "" && (kind == "number" || kind == "disk-slider") {
+            n := parseNumber(value)
+            low := jsonField(item.field,kind == "number" ? "minValue" : "minGb")
+            high := jsonField(item.field,kind == "number" ? "maxValue" : "maxGb")
+            if !finite(n) { return label + " must be a number" }
+            if low != "" && n < parseNumber(low) { return label + " must be at least " + low }
+            if high != "" && n > parseNumber(high) { return label + " must be at most " + high }
+        }
+    }
+    return ""
+}
+
+export func inputPayload(inputs: ResourceInput[], changedOnly: bool) string {
+    values := inputValues(inputs)
+    var body = Json {}
+    for item in inputs {
+        if !shown(readJson(item.field),values) || (changedOnly && item.value == item.initial) { continue }
+        body = body.set(item.key,item.value)
+    }
+    return body.encode()
+}
+
+export func resourceOptions(field: string) string[] {
+    kind := jsonField(field,"kind")
+    if kind == "region-picker" { return jsonSubArray(field,"regions") }
+    if kind == "size-picker" { return jsonSubArray(field,"sizes") }
+    if kind == "image-picker" { return jsonSubArray(field,"images") }
+    if kind == "disk-picker" { return jsonSubArray(field,"disks") }
+    return jsonSubArray(field,"options")
+}
+
+export func dateFieldValue(mode: string, value: string) string {
+    if value == "" || mode == "date" { return value }
+    return localDateTimeValue(mode == "epoch-ms" ? parseNumber(value) : isoMillis(value))
+}
+
+export func dateFieldInput(mode: string, value: string) string {
+    if value == "" || mode == "date" { return value }
+    iso := localDateTimeIso(value)
+    if iso == "" { return "" }
+    return mode == "epoch-ms" ? "" + isoMillis(iso) : iso
+}

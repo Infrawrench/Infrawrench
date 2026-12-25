@@ -1,0 +1,1887 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, toLower, toUpper, replace, padStart, len, substring, indexOf, stripSuffix } from "std/str"
+import { round, floor, min, max, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { dict, Dict, sorted, reversed, includes, compareText } from "std/collections"
+import {
+    decodePromptArgs,
+    externalIdOf,
+    listTruncatedError,
+    reportUnreadListPart,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import {
+    ClientReply,
+    HostServices,
+    PluginClient,
+    httpOf
+} from "@infrawrench/ship-plugin-base/types"
+import {
+    tAccount,
+    tSubscription,
+    tDatabase,
+    tVpcPeering,
+    tTransitGateway,
+    tPscEndpoint,
+    tAclRule,
+    tAclRole,
+    tAclUser,
+    tCloudAccount,
+    persistenceOptions,
+    evictionOptions,
+    enrichVersions,
+    enrichBackup,
+    enrichTags,
+    enrichPlans,
+    enrichSupportedAlerts,
+    enrichMaintenance,
+    enrichCidr,
+    enrichInvitations,
+    enrichPricing,
+    enrichPsc,
+    enrichPaymentMethods,
+    enrichTasks,
+    enrichUsers,
+    enrichRuleOptions,
+    enrichDatabaseOptions,
+    enrichRoleOptions,
+    enrichCreationScript,
+    enrichDeletionScript,
+    enrichUpgrade
+} from "./constants"
+import {
+    rcFetch,
+    readViaTask,
+    submitTask,
+    failureStatus,
+    saysSubscriptionHasNone
+} from "./api"
+import {
+    databaseDatasetGb,
+    mapAccount,
+    mapAclRole,
+    mapAclRule,
+    mapAclUser,
+    mapCloudAccount,
+    mapDatabase,
+    mapEssentialsSubscription,
+    mapProSubscription,
+    mapPscEndpoint,
+    mapTransitGateway,
+    mapVpcPeering,
+    parseSubscriptionExternalId,
+    splitEndpoint,
+    subscriptionExternalId
+} from "./mappers"
+import {
+    metricsWindowMs,
+    memorySeries,
+    prometheusSeries,
+    scrapePrometheus
+} from "./metrics"
+import {
+    alertDefinition,
+    minDatasetGb,
+    renderRedisCloudDetail,
+    renderRedisCloudSidebar,
+    roleFormFields
+} from "./render"
+import { fetchRedisCloudCostData } from "./cost_data"
+
+func dbPageSize() number { return 100 }
+func maxDbPages() number { return 100 }
+func cacheTtlMs() number { return 20000 }
+
+func csvList(raw: string) string[] {
+    normalized := replace(raw, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        s := trim(part)
+        if s != "" { out.push(s) }
+    }
+    return out
+}
+
+func parseBoolOpt(fields: Json, key: string) Json {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return jsonValue(null) }
+    if v.kind() == "boolean" { return v }
+    s := trim(v.asText())
+    if s == "" { return jsonValue(null) }
+    return jsonValue(s == "true" || s == "1" || s == "yes")
+}
+
+func isInt(n: number) bool {
+    return finite(n) && floor(n) == n
+}
+
+func finishedMessage(finished: bool, what: string) Json {
+    msg := finished ?
+        what + " complete." :
+        what + " submitted; Redis Cloud is still processing it. Refresh in a few minutes."
+    return Json { ok: true, message: msg }
+}
+
+func padRight(s: string, width: number) string {
+    var out = s
+    for len(out) < width {
+        out = out + " "
+    }
+    return out
+}
+
+func formatLogStamp(raw: string) string {
+    var s = replace(raw, "T", " ")
+    if len(s) > 0 && substring(s, len(s) - 1, len(s)) == "Z" {
+        s = stripSuffix(s, "Z")
+        dot := indexOf(s, ".")
+        if dot >= 0 {
+            s = substring(s, 0, dot)
+        }
+    }
+    return s
+}
+
+func clearCache(cache: Dict<Json>) void {
+    for k in cache.keys() {
+        cache.remove(k)
+    }
+}
+
+func cacheGet(cache: Dict<Json>, key: string) Json {
+    if !cache.has(key) { return jsonValue(null) }
+    entry := cache.getOr(key, Json {})
+    if now() - entry.num("at") < cacheTtlMs() {
+        return entry.get("value")
+    }
+    cache.remove(key)
+    return jsonValue(null)
+}
+
+func cachePut(cache: Dict<Json>, key: string, value: Json) void {
+    cache.put(key, Json { at: now(), value })
+}
+
+func providerOfSub(sub: Json) string {
+    var parts: string[] = []
+    for c in sub.rows("cloudDetails") {
+        parts.push(c.text("provider"))
+    }
+    return join(parts, ",")
+}
+
+func asEntries(subVal: Json) Json[] {
+    if subVal.kind() == "array" { return subVal.list() }
+    if subVal.kind() == "object" { return [subVal] }
+    return []
+}
+
+func planSizeMb(plan: Json) number {
+    unit := toUpper(plan.text("sizeMeasurementUnit") != "" ? plan.text("sizeMeasurementUnit") : "GB")
+    sz := plan.num("size")
+    return unit == "MB" ? sz : sz * 1024
+}
+
+func buildPlanOptions(plans: Json[], usedMb: number) Json[] {
+    var filtered: Json[] = []
+    for p in plans {
+        if !p.get("id").present() { continue }
+        if usedMb > 0 && planSizeMb(p) < usedMb * 1.1 { continue }
+        filtered.push(p)
+    }
+    ordered := sorted(filtered, (a: Json, b: Json) => a.num("price") - b.num("price"))
+    var out: Json[] = []
+    for p in ordered {
+        var descParts: string[] = []
+        if p.get("size").present() {
+            unit := p.text("sizeMeasurementUnit") != "" ? p.text("sizeMeasurementUnit") : "GB"
+            descParts.push(p.text("size") + " " + unit)
+        }
+        if p.text("availability") != "" { descParts.push(p.text("availability")) }
+        if p.get("price").present() {
+            cur := p.text("priceCurrency") != "" ? p.text("priceCurrency") : "USD"
+            per := toLower(p.text("pricePeriod") != "" ? p.text("pricePeriod") : "month")
+            descParts.push(p.text("price") + " " + cur + "/" + per)
+        }
+        pid := p.text("id")
+        out.push(Json {
+            id: pid,
+            label: p.text("name") != "" ? p.text("name") : pid,
+            description: join(descParts, " · ")
+        })
+    }
+    return out
+}
+
+func databaseOption(d: Json) Json {
+    fields := d.get("fields")
+    cat := fields.text("subscriptionName") != "" ? fields.text("subscriptionName") : fields.text("subscriptionId")
+    return Json {
+        id: fields.text("subscriptionId") + "/" + d.text("externalId"),
+        label: d.text("displayName"),
+        category: cat
+    }
+}
+
+func parseRoleRules(fields: Json) Json {
+    var keys: string[] = []
+    rawDbs := fields.text("databases")
+    if rawDbs != "" {
+        parsed := readJson(rawDbs)
+        if parsed.kind() == "array" {
+            for item in parsed.list() { keys.push(item.asText()) }
+        } else {
+            keys = csvList(rawDbs)
+        }
+    }
+    ruleName := fields.text("ruleName")
+    if ruleName == "" { return Json { ok: false, error: "Pick an ACL rule." } }
+    if keys.length == 0 { return Json { ok: false, error: "Pick at least one database." } }
+    var dbs: Json[] = []
+    for k in keys {
+        parts := split(k, "/")
+        subN := parts.length > 0 ? parseNumber(parts[0]) : 0
+        dbN := parts.length > 1 ? parseNumber(parts[1]) : 0
+        dbs.push(Json {
+            subscriptionId: finite(subN) ? subN : 0,
+            databaseId: finite(dbN) ? dbN : 0
+        })
+    }
+    return Json {
+        ok: true,
+        rules: [Json { ruleName, databases: dbs }]
+    }
+}
+
+func systemLogText(entries: Json[]) string {
+    var out = ""
+    for e in reversed(entries) {
+        originator := e.text("originator")
+        apiKeyName := e.text("apiKeyName")
+        origPart := originator != "" ? "  [" + originator + (apiKeyName != "" ? " via " + apiKeyName : "") + "]" : ""
+        out = out + formatLogStamp(e.text("time")) + "  " + padRight(e.text("type"), 12) + "  " + e.text("description") + origPart + "\n"
+    }
+    return out
+}
+
+export func createRedisCloudClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    accountKey := trim(credentials.text("accountKey"))
+    userKey := trim(credentials.text("userKey"))
+    if accountKey == "" || userKey == "" { return null }
+
+    http := httpOf(services)
+    ctx := Json { accountKey, userKey }
+    cache := dict<Json>()
+    dbIndex := dict<Json>()
+
+    apiGetReq := (path: string, query: Json) => rcFetch(ctx, http, "GET", path, jsonValue(null), query)
+
+    loadProSubscriptions := () => {
+        hit := cacheGet(cache, "pro-subs")
+        if hit.present() { return Json { ok: true, items: hit } }
+        res := apiGetReq("/subscriptions", Json {})
+        if !res.flag("ok") { return res }
+        items := res.get("body").rows("subscriptions")
+        cachePut(cache, "pro-subs", jsonValue(items))
+        return Json { ok: true, items }
+    }
+
+    loadEssentialsSubscriptions := () => {
+        hit := cacheGet(cache, "ess-subs")
+        if hit.present() { return Json { ok: true, items: hit } }
+        res := apiGetReq("/fixed/subscriptions", Json {})
+        if !res.flag("ok") { return res }
+        items := res.get("body").rows("subscriptions")
+        cachePut(cache, "ess-subs", jsonValue(items))
+        return Json { ok: true, items }
+    }
+
+    loadProPricing := (subscriptionId: number) => {
+        key := "pricing-" + subscriptionId
+        hit := cacheGet(cache, key)
+        if hit.present() { return Json { ok: true, items: hit } }
+        res := apiGetReq("/subscriptions/" + subscriptionId + "/pricing", Json {})
+        if !res.flag("ok") { return res }
+        items := res.get("body").rows("pricing")
+        cachePut(cache, key, jsonValue(items))
+        return Json { ok: true, items }
+    }
+
+    loadDatabasePages := (path: string) => {
+        var out: Json[] = []
+        var page = 0
+        for page < maxDbPages() {
+            res := apiGetReq(path, Json { offset: out.length, limit: dbPageSize() })
+            if !res.flag("ok") { return res }
+            entries := asEntries(res.get("body").get("subscription"))
+            var batch: Json[] = []
+            for entry in entries {
+                for db in entry.rows("databases") {
+                    batch.push(db)
+                    out.push(db)
+                }
+            }
+            if batch.length == 0 {
+                return Json { ok: true, items: out }
+            }
+            if batch.length < dbPageSize() {
+                var hasTotal = false
+                var total = 0
+                for entry in entries {
+                    if entry.get("numberOfDatabases").kind() == "number" {
+                        n := entry.num("numberOfDatabases")
+                        if !hasTotal || n > total {
+                            total = n
+                            hasTotal = true
+                        }
+                    }
+                }
+                if !hasTotal || out.length >= total {
+                    return Json { ok: true, items: out }
+                }
+            }
+            page = page + 1
+        }
+        truncErr := listTruncatedError("Redis Cloud", path, out.length, maxDbPages(), 0)
+        return Json { ok: false, status: 0, error: truncErr.errorMessage(), isTaskError: false }
+    }
+
+    loadProDatabases := (subscriptionId: number) => {
+        key := "pro-dbs-" + subscriptionId
+        hit := cacheGet(cache, key)
+        if hit.present() { return Json { ok: true, items: hit } }
+        res := loadDatabasePages("/subscriptions/" + subscriptionId + "/databases")
+        if !res.flag("ok") { return res }
+        cachePut(cache, key, res.get("items"))
+        return res
+    }
+
+    loadEssentialsDatabases := (subscriptionId: number) => {
+        key := "ess-dbs-" + subscriptionId
+        hit := cacheGet(cache, key)
+        if hit.present() { return Json { ok: true, items: hit } }
+        res := loadDatabasePages("/fixed/subscriptions/" + subscriptionId + "/databases")
+        if !res.flag("ok") { return res }
+        cachePut(cache, key, res.get("items"))
+        return res
+    }
+
+    loadDatabasesList := (accountId: string) => {
+        proRes := loadProSubscriptions()
+        if !proRes.flag("ok") { return proRes }
+        essRes := loadEssentialsSubscriptions()
+        if !essRes.flag("ok") { return essRes }
+        var out: Json[] = []
+        for sub in proRes.rows("items") {
+            if !sub.get("id").present() { continue }
+            subIdStr := sub.text("id")
+            var dctx = Json { kind: "pro", subscriptionId: subIdStr }
+            if sub.text("name") != "" { dctx = dctx.set("subscriptionName", jsonValue(sub.text("name"))) }
+            dbsRes := loadProDatabases(sub.num("id"))
+            if !dbsRes.flag("ok") { return dbsRes }
+            for db in dbsRes.rows("items") {
+                if !db.get("databaseId").present() { continue }
+                dbIdStr := db.text("databaseId")
+                dbIndex.put(dbIdStr, dctx.set("databaseId", jsonValue(dbIdStr)))
+                out.push(mapDatabase(accountId, db, dctx))
+            }
+        }
+        for sub in essRes.rows("items") {
+            if !sub.get("id").present() { continue }
+            subIdStr := sub.text("id")
+            isFree := sub.get("price").kind() == "number" && sub.num("price") == 0
+            var dctx = Json { kind: "essentials", subscriptionId: subIdStr, free: isFree }
+            if sub.text("name") != "" { dctx = dctx.set("subscriptionName", jsonValue(sub.text("name"))) }
+            dbsRes := loadEssentialsDatabases(sub.num("id"))
+            if !dbsRes.flag("ok") { return dbsRes }
+            for db in dbsRes.rows("items") {
+                if !db.get("databaseId").present() { continue }
+                dbIdStr := db.text("databaseId")
+                dbIndex.put(dbIdStr, dctx.set("databaseId", jsonValue(dbIdStr)))
+                out.push(mapDatabase(accountId, db, dctx))
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    resolveDbRef := (databaseId: string, accountId: string) => {
+        if dbIndex.has(databaseId) {
+            return Json { ok: true, ref: dbIndex.getOr(databaseId, Json {}) }
+        }
+        listed := loadDatabasesList(accountId)
+        if !listed.flag("ok") { return listed }
+        if dbIndex.has(databaseId) {
+            return Json { ok: true, ref: dbIndex.getOr(databaseId, Json {}) }
+        }
+        return Json { ok: false, error: "Redis Cloud plugin: database " + databaseId + " not found" }
+    }
+
+    dbPathOf := (ref: Json) => {
+        return ref.text("kind") == "pro" ?
+            "/subscriptions/" + ref.text("subscriptionId") + "/databases/" + ref.text("databaseId") :
+            "/fixed/subscriptions/" + ref.text("subscriptionId") + "/databases/" + ref.text("databaseId")
+    }
+
+    fetchSingleDatabase := (ref: Json) => {
+        key := "db-" + ref.text("databaseId")
+        hit := cacheGet(cache, key)
+        if hit.present() { return Json { ok: true, db: hit } }
+        res := apiGetReq(dbPathOf(ref), Json {})
+        if !res.flag("ok") { return res }
+        cachePut(cache, key, res.get("body"))
+        return Json { ok: true, db: res.get("body") }
+    }
+
+    loadPscService := (subscriptionId: string) => {
+        res := readViaTask(ctx, http, "/subscriptions/" + subscriptionId + "/private-service-connect", 15000)
+        if !res.flag("ok") {
+            if saysSubscriptionHasNone(res) { return Json { ok: true, service: null } }
+            return res
+        }
+        return Json { ok: true, service: res.get("resource") }
+    }
+
+    loadAclRules := () => {
+        hit := cacheGet(cache, "acl-rules")
+        if hit.present() { return Json { ok: true, items: hit } }
+        res := apiGetReq("/acl/redisRules", Json {})
+        if !res.flag("ok") { return res }
+        items := res.get("body").rows("redisRules")
+        cachePut(cache, "acl-rules", jsonValue(items))
+        return Json { ok: true, items }
+    }
+
+    loadAclRoles := () => {
+        hit := cacheGet(cache, "acl-roles")
+        if hit.present() { return Json { ok: true, items: hit } }
+        res := apiGetReq("/acl/roles", Json {})
+        if !res.flag("ok") { return res }
+        items := res.get("body").rows("roles")
+        cachePut(cache, "acl-roles", jsonValue(items))
+        return Json { ok: true, items }
+    }
+
+    loadAclUsers := () => {
+        hit := cacheGet(cache, "acl-users")
+        if hit.present() { return Json { ok: true, items: hit } }
+        res := apiGetReq("/acl/users", Json {})
+        if !res.flag("ok") { return res }
+        items := res.get("body").rows("users")
+        cachePut(cache, "acl-users", jsonValue(items))
+        return Json { ok: true, items }
+    }
+
+    loadPaymentMethods := () => {
+        hit := cacheGet(cache, "payment-methods")
+        if hit.present() { return Json { ok: true, items: hit } }
+        res := apiGetReq("/payment-methods", Json {})
+        if !res.flag("ok") { return res }
+        items := res.get("body").rows("paymentMethods")
+        cachePut(cache, "payment-methods", jsonValue(items))
+        return Json { ok: true, items }
+    }
+
+    loadEssentialsPlansFor := (subscriptionId: string) => {
+        key := "ess-plans-" + subscriptionId
+        hit := cacheGet(cache, key)
+        if hit.present() { return Json { ok: true, items: hit } }
+        res := apiGetReq("/fixed/plans/subscriptions/" + subscriptionId, Json {})
+        if !res.flag("ok") { return res }
+        items := res.get("body").rows("plans")
+        cachePut(cache, key, jsonValue(items))
+        return Json { ok: true, items }
+    }
+
+    handleScoped := (res: Json) => {
+        if res.flag("ok") { return res }
+        if failureStatus(res) == 403 {
+            if reportUnreadListPart(Json { idPrefixes: [""] }) {
+                return Json { ok: true, items: [] }
+            }
+        }
+        return res
+    }
+
+    loadListByType := (typeId: string, accountId: string) => {
+        if typeId == tAccount() {
+            res := apiGetReq("/", Json {})
+            if !res.flag("ok") { return res }
+            pmRes := loadPaymentMethods()
+            pmCount := pmRes.flag("ok") ? jsonValue(pmRes.rows("items").length) : jsonValue(null)
+            acctObj := res.get("body").get("account")
+            return Json {
+                ok: true,
+                items: [mapAccount(accountId, acctObj.kind() == "object" ? acctObj : Json {}, pmCount)]
+            }
+        }
+        if typeId == tSubscription() {
+            proRes := loadProSubscriptions()
+            if !proRes.flag("ok") { return handleScoped(proRes) }
+            essRes := loadEssentialsSubscriptions()
+            if !essRes.flag("ok") { return handleScoped(essRes) }
+            var out: Json[] = []
+            for s in proRes.rows("items") { out.push(mapProSubscription(accountId, s)) }
+            for s in essRes.rows("items") { out.push(mapEssentialsSubscription(accountId, s)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tDatabase() {
+            return handleScoped(loadDatabasesList(accountId))
+        }
+        if typeId == tVpcPeering() {
+            proRes := loadProSubscriptions()
+            if !proRes.flag("ok") { return handleScoped(proRes) }
+            var out: Json[] = []
+            for sub in proRes.rows("items") {
+                if !sub.get("id").present() || sub.text("status") != "active" { continue }
+                provider := providerOfSub(sub)
+                if !testPattern("aws|gcp", "i", provider) { continue }
+                subIdStr := sub.text("id")
+                if sub.text("deploymentType") == "active-active" {
+                    tRes := readViaTask(ctx, http, "/subscriptions/" + subIdStr + "/regions/peerings", 15000)
+                    if !tRes.flag("ok") {
+                        if saysSubscriptionHasNone(tRes) { continue }
+                        return handleScoped(tRes)
+                    }
+                    for reg in tRes.get("resource").rows("regions") {
+                        regName := reg.text("region")
+                        for p in reg.rows("vpcPeerings") {
+                            var merged = p
+                            if !p.get("vpcPeeringId").present() && p.get("id").present() {
+                                merged = merged.set("vpcPeeringId", p.get("id"))
+                            }
+                            if p.text("regionName") == "" && regName != "" {
+                                merged = merged.set("regionName", jsonValue(regName))
+                            }
+                            if p.text("projectUid") == "" && p.text("vpcProjectUid") != "" {
+                                merged = merged.set("projectUid", jsonValue(p.text("vpcProjectUid")))
+                            }
+                            if p.text("networkName") == "" && p.text("vpcNetworkName") != "" {
+                                merged = merged.set("networkName", jsonValue(p.text("vpcNetworkName")))
+                            }
+                            out.push(mapVpcPeering(accountId, subIdStr, provider, merged))
+                        }
+                    }
+                } else {
+                    tRes := readViaTask(ctx, http, "/subscriptions/" + subIdStr + "/peerings", 15000)
+                    if !tRes.flag("ok") {
+                        if saysSubscriptionHasNone(tRes) { continue }
+                        return handleScoped(tRes)
+                    }
+                    for p in tRes.get("resource").rows("peerings") {
+                        out.push(mapVpcPeering(accountId, subIdStr, provider, p))
+                    }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tTransitGateway() {
+            proRes := loadProSubscriptions()
+            if !proRes.flag("ok") { return handleScoped(proRes) }
+            var out: Json[] = []
+            for sub in proRes.rows("items") {
+                if !sub.get("id").present() || sub.text("status") != "active" { continue }
+                if !testPattern("aws", "i", providerOfSub(sub)) || sub.text("deploymentType") == "active-active" {
+                    continue
+                }
+                subIdStr := sub.text("id")
+                tRes := readViaTask(ctx, http, "/subscriptions/" + subIdStr + "/transitGateways", 15000)
+                if !tRes.flag("ok") {
+                    if saysSubscriptionHasNone(tRes) { continue }
+                    return handleScoped(tRes)
+                }
+                for t in tRes.get("resource").rows("tgws") {
+                    out.push(mapTransitGateway(accountId, subIdStr, t))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tPscEndpoint() {
+            proRes := loadProSubscriptions()
+            if !proRes.flag("ok") { return handleScoped(proRes) }
+            var out: Json[] = []
+            for sub in proRes.rows("items") {
+                if !sub.get("id").present() || sub.text("status") != "active" { continue }
+                if !testPattern("gcp", "i", providerOfSub(sub)) || sub.text("deploymentType") == "active-active" {
+                    continue
+                }
+                subIdStr := sub.text("id")
+                svcRes := loadPscService(subIdStr)
+                if !svcRes.flag("ok") { return handleScoped(svcRes) }
+                svc := svcRes.get("service")
+                if svc.kind() != "object" || !svc.get("id").present() { continue }
+                epRes := readViaTask(ctx, http, "/subscriptions/" + subIdStr + "/private-service-connect/" + svc.text("id"), 15000)
+                if !epRes.flag("ok") {
+                    if saysSubscriptionHasNone(epRes) { continue }
+                    return handleScoped(epRes)
+                }
+                for ep in epRes.get("resource").rows("endpoints") {
+                    out.push(mapPscEndpoint(accountId, subIdStr, svc, ep))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tAclRule() {
+            res := loadAclRules()
+            if !res.flag("ok") { return handleScoped(res) }
+            var out: Json[] = []
+            for r in res.rows("items") { out.push(mapAclRule(accountId, r)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tAclRole() {
+            res := loadAclRoles()
+            if !res.flag("ok") { return handleScoped(res) }
+            var out: Json[] = []
+            for r in res.rows("items") { out.push(mapAclRole(accountId, r)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tAclUser() {
+            res := loadAclUsers()
+            if !res.flag("ok") { return handleScoped(res) }
+            var out: Json[] = []
+            for u in res.rows("items") { out.push(mapAclUser(accountId, u)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == tCloudAccount() {
+            res := apiGetReq("/cloud-accounts", Json {})
+            if !res.flag("ok") { return handleScoped(res) }
+            var out: Json[] = []
+            for c in res.get("body").rows("cloudAccounts") { out.push(mapCloudAccount(accountId, c)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Redis Cloud plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == tDatabase() {
+            refRes := resolveDbRef(ext, accountId)
+            if !refRes.flag("ok") { return refRes }
+            ref := refRes.get("ref")
+            dbRes := fetchSingleDatabase(ref)
+            if !dbRes.flag("ok") { return dbRes }
+            return Json { ok: true, resource: mapDatabase(accountId, dbRes.get("db"), ref) }
+        }
+        listed := loadListByType(typeId, accountId)
+        if !listed.flag("ok") { return listed }
+        for r in listed.rows("items") {
+            if r.text("id") == resourceId {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, error: "Redis Cloud plugin: resource " + typeId + "/" + ext + " not found" }
+    }
+
+    subscriptionOptions := (kindFilter: string) => {
+        var opts: Json[] = []
+        if kindFilter != "essentials" {
+            proRes := loadProSubscriptions()
+            if !proRes.flag("ok") { return proRes }
+            for s in proRes.rows("items") {
+                sid := s.text("id")
+                opts.push(Json {
+                    id: subscriptionExternalId("pro", sid),
+                    label: s.text("name") != "" ? s.text("name") : sid,
+                    description: "Pro · " + providerOfSub(s)
+                })
+            }
+        }
+        if kindFilter != "pro" {
+            essRes := loadEssentialsSubscriptions()
+            if !essRes.flag("ok") { return essRes }
+            for s in essRes.rows("items") {
+                sid := s.text("id")
+                opts.push(Json {
+                    id: subscriptionExternalId("essentials", sid),
+                    label: s.text("name") != "" ? s.text("name") : sid,
+                    description: "Essentials · " + s.text("planName")
+                })
+            }
+        }
+        return Json { ok: true, options: opts }
+    }
+
+    changePlanImpl := (subscriptionId: string, planId: string, usedMb: number) => {
+        if planId == "" { return Json { ok: false, error: "Pick a plan." } }
+        plansRes := loadEssentialsPlansFor(subscriptionId)
+        if !plansRes.flag("ok") { return plansRes }
+        var found = jsonValue(null)
+        for p in plansRes.rows("items") {
+            if p.text("id") == planId { found = p }
+        }
+        if found.kind() != "object" {
+            return Json { ok: false, error: "That plan is not compatible with this subscription." }
+        }
+        if usedMb > 0 && planSizeMb(found) < usedMb * 1.1 {
+            pName := found.text("name") != "" ? found.text("name") : "that plan"
+            return Json { ok: false, error: "The data already stored (" + usedMb + " MB) does not fit in " + pName + "." }
+        }
+        planNum := parseNumber(planId)
+        subRes := submitTask(ctx, http, "PUT", "/fixed/subscriptions/" + subscriptionId, Json { planId: planNum }, 30000)
+        if !subRes.flag("ok") { return subRes }
+        return Json { ok: true, result: finishedMessage(subRes.flag("finished"), "Plan change") }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := loadListByType(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        if typeId == tSubscription() && outputKey == "prometheusEndpoint" {
+            parsed := parseSubscriptionExternalId(ext)
+            if parsed.kind() != "object" || parsed.text("kind") != "pro" { return ClientReply.Ok(jsonValue("")) }
+            subRes := apiGetReq("/subscriptions/" + parsed.text("id"), Json {})
+            if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            return ClientReply.Ok(jsonValue(subRes.get("body").text("prometheusEndpoint")))
+        }
+        if typeId != tDatabase() {
+            return ClientReply.Err("Redis Cloud plugin: cannot resolve \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+        }
+        refRes := resolveDbRef(ext, accountId)
+        if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+        dbRes := fetchSingleDatabase(refRes.get("ref"))
+        if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+        db := dbRes.get("db")
+        ep := db.text("publicEndpoint") != "" ? db.text("publicEndpoint") : db.text("privateEndpoint")
+        hp := splitEndpoint(ep)
+        host := hp.text("host")
+        port := hp.text("port")
+        sec := db.get("security")
+        password := sec.kind() == "object" ? sec.text("password") : ""
+        if outputKey == "host" { return ClientReply.Ok(jsonValue(host)) }
+        if outputKey == "port" { return ClientReply.Ok(jsonValue(port)) }
+        if outputKey == "password" { return ClientReply.Ok(jsonValue(password)) }
+        if outputKey == "connectionString" {
+            if host == "" { return ClientReply.Err("This database has no endpoint yet.", 0) }
+            scheme := sec.kind() == "object" && sec.flag("enableTls") ? "rediss" : "redis"
+            auth := password != "" ? "default:" + encodeUrlComponent(password) + "@" : ""
+            portPart := port != "" ? ":" + port : ""
+            return ClientReply.Ok(jsonValue(scheme + "://" + auth + host + portPart))
+        }
+        return ClientReply.Err("Redis Cloud plugin: unknown output \"" + outputKey + "\"", 0)
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        var outputs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+        typeId := resource.text("resourceTypeId")
+        accountId := resource.text("accountId")
+
+        if typeId == tDatabase() {
+            refRes := resolveDbRef(ext, accountId)
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+            ref := refRes.get("ref")
+            base := dbPathOf(ref)
+            verRes := apiGetReq(base + "/available-target-versions", Json {})
+            if verRes.flag("ok") {
+                var vers: string[] = []
+                for t in verRes.get("body").rows("targets") {
+                    if t.kind() == "string" && t.asText() != "" {
+                        vers.push(t.asText())
+                    } else if t.kind() == "object" && t.text("version") != "" {
+                        vers.push(t.text("version"))
+                    }
+                }
+                if verRes.get("body").get("targets").kind() == "array" {
+                    outputs = outputs.set(enrichVersions(), jsonValue(jsonValue(vers).encode()))
+                }
+            }
+            bkRes := apiGetReq(base + "/backup", Json {})
+            if bkRes.flag("ok") && bkRes.get("body").kind() == "object" {
+                bk := bkRes.get("body")
+                var bkObj = Json {}
+                if bk.text("status") != "" { bkObj = bkObj.set("status", jsonValue(bk.text("status"))) }
+                if bk.text("description") != "" { bkObj = bkObj.set("description", jsonValue(bk.text("description"))) }
+                outputs = outputs.set(enrichBackup(), jsonValue(bkObj.encode()))
+            }
+            tagRes := apiGetReq(base + "/tags", Json {})
+            if tagRes.flag("ok") && tagRes.get("body").get("tags").kind() == "array" {
+                outputs = outputs.set(enrichTags(), jsonValue(tagRes.get("body").get("tags").encode()))
+            }
+            upRes := apiGetReq(base + "/upgrade", Json {})
+            if upRes.flag("ok") && upRes.get("body").text("upgradeStatus") != "" {
+                outputs = outputs.set(enrichUpgrade(), jsonValue(upRes.get("body").encode()))
+            }
+            if ref.text("kind") == "essentials" {
+                plansRes := loadEssentialsPlansFor(ref.text("subscriptionId"))
+                if plansRes.flag("ok") {
+                    plans := plansRes.rows("items")
+                    usedMb := resource.get("fields").num("memoryUsedMb")
+                    outputs = outputs.set(enrichPlans(), jsonValue(jsonValue(buildPlanOptions(plans, usedMb)).encode()))
+                    essRes := loadEssentialsSubscriptions()
+                    if essRes.flag("ok") {
+                        var subPlanId = ""
+                        for s in essRes.rows("items") {
+                            if s.text("id") == ref.text("subscriptionId") {
+                                subPlanId = s.text("planId")
+                            }
+                        }
+                        if subPlanId != "" {
+                            for p in plans {
+                                if p.text("id") == subPlanId && p.get("supportedAlerts").kind() == "array" {
+                                    outputs = outputs.set(enrichSupportedAlerts(), jsonValue(p.get("supportedAlerts").encode()))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if typeId == tSubscription() {
+            parsed := parseSubscriptionExternalId(ext)
+            if parsed.kind() == "object" {
+                if parsed.text("kind") == "essentials" {
+                    plansRes := loadEssentialsPlansFor(parsed.text("id"))
+                    if plansRes.flag("ok") {
+                        outputs = outputs.set(enrichPlans(), jsonValue(jsonValue(buildPlanOptions(plansRes.rows("items"), 0)).encode()))
+                    }
+                } else {
+                    proRes := loadProSubscriptions()
+                    var sub = jsonValue(null)
+                    if proRes.flag("ok") {
+                        for s in proRes.rows("items") {
+                            if s.text("id") == parsed.text("id") { sub = s }
+                        }
+                    }
+                    provider := sub.kind() == "object" ? providerOfSub(sub) : resource.get("fields").text("provider")
+                    pidNum := parseNumber(parsed.text("id"))
+                    prRes := loadProPricing(finite(pidNum) ? pidNum : 0)
+                    if prRes.flag("ok") {
+                        outputs = outputs.set(enrichPricing(), jsonValue(prRes.get("items").encode()))
+                    }
+                    mwRes := apiGetReq("/subscriptions/" + parsed.text("id") + "/maintenance-windows", Json {})
+                    if mwRes.flag("ok") && mwRes.get("body").present() {
+                        outputs = outputs.set(enrichMaintenance(), jsonValue(mwRes.get("body").encode()))
+                    }
+                    cidrRes := readViaTask(ctx, http, "/subscriptions/" + parsed.text("id") + "/cidr", 15000)
+                    if cidrRes.flag("ok") && cidrRes.get("resource").present() {
+                        outputs = outputs.set(enrichCidr(), jsonValue(cidrRes.get("resource").encode()))
+                    }
+                    if testPattern("aws", "i", provider) && (sub.kind() != "object" || sub.text("deploymentType") != "active-active") {
+                        invRes := readViaTask(ctx, http, "/subscriptions/" + parsed.text("id") + "/transitGateways/invitations", 15000)
+                        if invRes.flag("ok") && invRes.get("resource").get("resources").kind() == "array" {
+                            var pending: Json[] = []
+                            for inv in invRes.get("resource").rows("resources") {
+                                if !testPattern("accepted", "i", inv.text("status")) {
+                                    pending.push(inv)
+                                }
+                            }
+                            outputs = outputs.set(enrichInvitations(), jsonValue(jsonValue(pending).encode()))
+                        }
+                    }
+                    if testPattern("gcp", "i", provider) {
+                        svcRes := loadPscService(parsed.text("id"))
+                        if svcRes.flag("ok") && svcRes.get("service").kind() == "object" && svcRes.get("service").get("id").present() {
+                            outputs = outputs.set(enrichPsc(), jsonValue(svcRes.get("service").encode()))
+                        }
+                    }
+                }
+            }
+        } else if typeId == tPscEndpoint() {
+            parts := split(ext, "/")
+            if parts.length >= 3 {
+                base := "/subscriptions/" + parts[0] + "/private-service-connect/" + parts[1] + "/endpoints/" + parts[2]
+                crRes := readViaTask(ctx, http, base + "/creationScripts", 15000)
+                if crRes.flag("ok") {
+                    bash := crRes.get("resource").get("script").text("bash")
+                    if bash != "" { outputs = outputs.set(enrichCreationScript(), jsonValue(bash)) }
+                }
+                delRes := readViaTask(ctx, http, base + "/deletionScripts", 15000)
+                if delRes.flag("ok") {
+                    bash := delRes.get("resource").get("script").text("bash")
+                    if bash != "" { outputs = outputs.set(enrichDeletionScript(), jsonValue(bash)) }
+                }
+            }
+        } else if typeId == tAclRole() {
+            rulesRes := loadAclRules()
+            if rulesRes.flag("ok") {
+                var ruleOpts: Json[] = []
+                for r in rulesRes.rows("items") {
+                    rn := r.text("name")
+                    ruleOpts.push(Json { id: rn, label: rn })
+                }
+                outputs = outputs.set(enrichRuleOptions(), jsonValue(jsonValue(ruleOpts).encode()))
+            }
+            dbsRes := loadDatabasesList(accountId)
+            if dbsRes.flag("ok") {
+                var dbOpts: Json[] = []
+                for d in dbsRes.rows("items") { dbOpts.push(databaseOption(d)) }
+                outputs = outputs.set(enrichDatabaseOptions(), jsonValue(jsonValue(dbOpts).encode()))
+            }
+        } else if typeId == tAclUser() {
+            rolesRes := loadAclRoles()
+            if rolesRes.flag("ok") {
+                var roleOpts: Json[] = []
+                for r in rolesRes.rows("items") {
+                    rn := r.text("name")
+                    roleOpts.push(Json { id: rn, label: rn })
+                }
+                outputs = outputs.set(enrichRoleOptions(), jsonValue(jsonValue(roleOpts).encode()))
+            }
+        } else if typeId == tAccount() {
+            pmRes := loadPaymentMethods()
+            if pmRes.flag("ok") {
+                outputs = outputs.set(enrichPaymentMethods(), jsonValue(pmRes.get("items").encode()))
+            }
+            tasksRes := apiGetReq("/tasks", Json {})
+            if tasksRes.flag("ok") {
+                tb := tasksRes.get("body")
+                tList := tb.kind() == "array" ? tb.list() : tb.rows("tasks")
+                orderedTasks := sorted(tList, (a: Json, b: Json) => compareText(b.text("timestamp"), a.text("timestamp")))
+                outputs = outputs.set(enrichTasks(), jsonValue(jsonValue(orderedTasks).encode()))
+            }
+            usersRes := apiGetReq("/users", Json {})
+            if usersRes.flag("ok") && usersRes.get("body").get("users").kind() == "array" {
+                outputs = outputs.set(enrichUsers(), jsonValue(usersRes.get("body").get("users").encode()))
+            }
+        }
+        return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        schema := renderRedisCloudDetail(resource)
+        return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), metricsWindowMs()))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return renderRedisCloudSidebar(resource)
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+
+        if typeId == tDatabase() {
+            parent := parentResourceId != "" ? parseSubscriptionExternalId(externalIdOf(parentResourceId)) : jsonValue(null)
+            hasParent := parent.kind() == "object"
+            isPro := hasParent && parent.text("kind") == "pro"
+            isEss := hasParent && parent.text("kind") == "essentials"
+            var fields: Json[] = []
+            if !hasParent {
+                subOpts := subscriptionOptions("")
+                if !subOpts.flag("ok") { return ClientReply.Err(subOpts.text("error"), subOpts.num("status")) }
+                fields.push(Json {
+                    key: "subscription",
+                    label: "Subscription",
+                    kind: "select",
+                    required: true,
+                    options: subOpts.get("options")
+                })
+            }
+            fields.push(Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: true,
+                placeholder: "cache-prod",
+                description: "Up to 40 letters, digits and hyphens; starts with a letter."
+            })
+            if !isEss {
+                fields.push(Json {
+                    key: "datasetSizeInGb",
+                    label: "Dataset size (GB)",
+                    kind: "number",
+                    required: !hasParent || isPro,
+                    minValue: 0.1,
+                    stepValue: 0.1,
+                    defaultValue: "1",
+                    description: "Pro only. Essentials databases take their size from the plan."
+                })
+                fields.push(Json {
+                    key: "throughput",
+                    label: "Throughput (ops/sec)",
+                    kind: "number",
+                    required: false,
+                    minValue: 100,
+                    stepValue: 100,
+                    defaultValue: "1000",
+                    description: "Pro only."
+                })
+            }
+            var persOpts: Json[] = []
+            for p in persistenceOptions() { persOpts.push(Json { id: p, label: p }) }
+            var evictOpts: Json[] = []
+            for p in evictionOptions() { evictOpts.push(Json { id: p, label: p }) }
+            fields.push(Json {
+                key: "replication",
+                label: "Replication",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "true", label: "On (high availability)" },
+                    Json { id: "false", label: "Off" }
+                ],
+                defaultValue: "true"
+            })
+            fields.push(Json {
+                key: "dataPersistence",
+                label: "Persistence",
+                kind: "select",
+                required: false,
+                options: persOpts,
+                defaultValue: "none"
+            })
+            fields.push(Json {
+                key: "dataEvictionPolicy",
+                label: "Eviction policy",
+                kind: "select",
+                required: false,
+                options: evictOpts,
+                defaultValue: "volatile-lru"
+            })
+            fields.push(Json {
+                key: "enableTls",
+                label: "Require TLS",
+                kind: "select",
+                required: false,
+                options: [
+                    Json { id: "true", label: "Yes" },
+                    Json { id: "false", label: "No" }
+                ],
+                defaultValue: "true"
+            })
+            fields.push(Json {
+                key: "password",
+                label: "Default user password",
+                kind: "text",
+                required: false,
+                description: "Leave blank and Redis Cloud generates one; it is readable from the database's outputs."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tVpcPeering() {
+            parent := parentResourceId != "" ? parseSubscriptionExternalId(externalIdOf(parentResourceId)) : jsonValue(null)
+            hasParent := parent.kind() == "object"
+            var sub = jsonValue(null)
+            if hasParent {
+                proRes := loadProSubscriptions()
+                if proRes.flag("ok") {
+                    for s in proRes.rows("items") {
+                        if s.text("id") == parent.text("id") { sub = s }
+                    }
+                }
+            }
+            provider := sub.kind() == "object" ? providerOfSub(sub) : ""
+            gcp := testPattern("gcp", "i", provider)
+            var fields: Json[] = []
+            if !hasParent {
+                subOpts := subscriptionOptions("pro")
+                if !subOpts.flag("ok") { return ClientReply.Err(subOpts.text("error"), subOpts.num("status")) }
+                fields.push(Json {
+                    key: "subscription",
+                    label: "Subscription",
+                    kind: "select",
+                    required: true,
+                    options: subOpts.get("options")
+                })
+            }
+            if gcp {
+                fields.push(Json { key: "vpcProjectUid", label: "Google Cloud project ID", kind: "text", required: true })
+                fields.push(Json { key: "vpcNetworkName", label: "VPC network name", kind: "text", required: true })
+            } else {
+                var regionOpts: Json[] = []
+                regRes := apiGetReq("/regions", Json {})
+                if regRes.flag("ok") {
+                    for r in regRes.get("body").rows("regions") {
+                        if testPattern("aws", "i", r.text("provider")) && r.text("name") != "" {
+                            regionOpts.push(Json { id: r.text("name"), label: r.text("name") })
+                        }
+                    }
+                }
+                var regField = Json {
+                    key: "region",
+                    label: "AWS region of your VPC",
+                    kind: "select",
+                    required: true,
+                    options: regionOpts
+                }
+                if sub.kind() == "object" {
+                    cds := sub.rows("cloudDetails")
+                    if cds.length > 0 && cds[0].rows("regions").length > 0 && cds[0].rows("regions")[0].text("region") != "" {
+                        regField = regField.set("defaultValue", jsonValue(cds[0].rows("regions")[0].text("region")))
+                    }
+                }
+                fields.push(regField)
+                fields.push(Json { key: "awsAccountId", label: "AWS account ID", kind: "text", required: true, placeholder: "123456789012" })
+                fields.push(Json { key: "vpcId", label: "VPC ID", kind: "text", required: true, placeholder: "vpc-0123456789abcdef0" })
+                fields.push(Json { key: "vpcCidrs", label: "VPC CIDRs", kind: "string-list", required: true, placeholder: "10.10.0.0/16" })
+            }
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == tPscEndpoint() {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "gcpProjectId", label: "Google Cloud project ID", kind: "text", required: true },
+                    Json { key: "gcpVpcName", label: "VPC network name", kind: "text", required: true },
+                    Json { key: "gcpVpcSubnetName", label: "Subnet name", kind: "text", required: true },
+                    Json {
+                        key: "endpointConnectionName",
+                        label: "Endpoint name prefix",
+                        kind: "text",
+                        required: true,
+                        description: "Google Cloud names the endpoints prefix + number."
+                    }
+                ]
+            })
+        }
+
+        if typeId == tAclRule() {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "cache-read" },
+                    Json {
+                        key: "rule",
+                        label: "Rule",
+                        kind: "text",
+                        required: true,
+                        placeholder: "+@read ~cache:*",
+                        description: "Redis ACL syntax: +@category or +command to allow, ~pattern for keys."
+                    }
+                ]
+            })
+        }
+
+        if typeId == tAclRole() {
+            rulesRes := loadAclRules()
+            if !rulesRes.flag("ok") { return ClientReply.Err(rulesRes.text("error"), rulesRes.num("status")) }
+            dbsRes := loadDatabasesList("create")
+            if !dbsRes.flag("ok") { return ClientReply.Err(dbsRes.text("error"), dbsRes.num("status")) }
+            var ruleOpts: Json[] = []
+            for r in rulesRes.rows("items") {
+                rn := r.text("name")
+                ruleOpts.push(Json { id: rn, label: rn })
+            }
+            var dbOpts: Json[] = []
+            for d in dbsRes.rows("items") { dbOpts.push(databaseOption(d)) }
+            return ClientReply.Ok(Json { fields: roleFormFields(ruleOpts, dbOpts, Json {}, true) })
+        }
+
+        if typeId == tAclUser() {
+            rolesRes := loadAclRoles()
+            if !rolesRes.flag("ok") { return ClientReply.Err(rolesRes.text("error"), rolesRes.num("status")) }
+            var roleOpts: Json[] = []
+            for r in rolesRes.rows("items") {
+                rn := r.text("name")
+                roleOpts.push(Json { id: rn, label: rn })
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "role", label: "Role", kind: "select", required: true, options: roleOpts },
+                    Json {
+                        key: "password",
+                        label: "Password",
+                        kind: "text",
+                        required: true,
+                        description: "Needs a lowercase letter, an uppercase letter, a number and a special character."
+                    }
+                ]
+            })
+        }
+
+        return ClientReply.Err("Redis Cloud plugin: creating \"" + typeId + "\" is not supported", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() != "null" ? parentResourceIdVal.asText() : ""
+        clearCache(cache)
+
+        if typeId == tDatabase() {
+            parentExt := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("subscription")
+            parent := parseSubscriptionExternalId(parentExt)
+            if parent.kind() != "object" { return ClientReply.Err("Pick a subscription first.", 0) }
+            name := trim(fields.text("name"))
+            if !testPattern("^[a-zA-Z][a-zA-Z0-9-]{0,38}[a-zA-Z0-9]$|^[a-zA-Z]$", "", name) {
+                return ClientReply.Err("Name must be up to 40 letters, digits and hyphens, starting with a letter and not ending with a hyphen.", 0)
+            }
+            var body = Json { name }
+            repVal := parseBoolOpt(fields, "replication")
+            if repVal.kind() == "boolean" { body = body.set("replication", repVal) }
+            if fields.text("dataPersistence") != "" { body = body.set("dataPersistence", jsonValue(fields.text("dataPersistence"))) }
+            if fields.text("dataEvictionPolicy") != "" { body = body.set("dataEvictionPolicy", jsonValue(fields.text("dataEvictionPolicy"))) }
+            tlsVal := parseBoolOpt(fields, "enableTls")
+            if tlsVal.kind() == "boolean" { body = body.set("enableTls", tlsVal) }
+            if fields.text("password") != "" { body = body.set("password", jsonValue(fields.text("password"))) }
+            var path = ""
+            if parent.text("kind") == "pro" {
+                size := parseNumber(fields.text("datasetSizeInGb"))
+                if !finite(size) || size < 0.1 { return ClientReply.Err("Dataset size must be at least 0.1 GB.", 0) }
+                body = body.set("datasetSizeInGb", jsonValue(size))
+                opsRaw := fields.text("throughput")
+                ops := opsRaw != "" ? parseNumber(opsRaw) : 1000
+                body = body.set("throughputMeasurement", Json { by: "operations-per-second", value: finite(ops) ? ops : 1000 })
+                path = "/subscriptions/" + parent.text("id") + "/databases"
+            } else {
+                path = "/fixed/subscriptions/" + parent.text("id") + "/databases"
+            }
+            subRes := submitTask(ctx, http, "POST", path, body, 30000)
+            if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            dbIdVal := subRes.get("task").get("response").get("resourceId")
+            dctx := Json { kind: parent.text("kind"), subscriptionId: parent.text("id") }
+            if dbIdVal.present() {
+                dbIdStr := dbIdVal.asText()
+                dbIndex.put(dbIdStr, dctx.set("databaseId", jsonValue(dbIdStr)))
+                return ClientReply.Ok(mapDatabase(accountId, Json { databaseId: dbIdVal, name, status: "pending" }, dctx))
+            }
+            return ClientReply.Ok(mapDatabase(accountId, Json { databaseId: 0, name, status: "pending" }, dctx))
+        }
+
+        if typeId == tVpcPeering() {
+            parentExt := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("subscription")
+            parent := parseSubscriptionExternalId(parentExt)
+            if parent.kind() != "object" { return ClientReply.Err("Pick a subscription first.", 0) }
+            isGcp := fields.text("vpcProjectUid") != ""
+            body := isGcp ?
+                Json {
+                    provider: "GCP",
+                    vpcProjectUid: fields.text("vpcProjectUid"),
+                    vpcNetworkName: fields.text("vpcNetworkName")
+                } :
+                Json {
+                    provider: "AWS",
+                    region: fields.text("region"),
+                    awsAccountId: fields.text("awsAccountId"),
+                    vpcId: fields.text("vpcId"),
+                    vpcCidrs: csvList(fields.text("vpcCidrs"))
+                }
+            subRes := submitTask(ctx, http, "POST", "/subscriptions/" + parent.text("id") + "/peerings", body, 30000)
+            if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            resId := subRes.get("task").get("response").get("resourceId")
+            return ClientReply.Ok(mapVpcPeering(accountId, parent.text("id"), body.text("provider"), Json {
+                vpcPeeringId: resId.present() ? resId : jsonValue(0),
+                status: "pending-acceptance",
+                vpcUid: fields.text("vpcId"),
+                awsAccountId: fields.text("awsAccountId"),
+                projectUid: fields.text("vpcProjectUid"),
+                networkName: fields.text("vpcNetworkName")
+            }))
+        }
+
+        if typeId == tPscEndpoint() {
+            parentExt := parentResourceId != "" ? externalIdOf(parentResourceId) : fields.text("subscription")
+            parent := parseSubscriptionExternalId(parentExt)
+            if parent.kind() != "object" { return ClientReply.Err("Pick a subscription first.", 0) }
+            svcRes := loadPscService(parent.text("id"))
+            if !svcRes.flag("ok") { return ClientReply.Err(svcRes.text("error"), svcRes.num("status")) }
+            var service = svcRes.get("service")
+            if service.kind() != "object" || !service.get("id").present() {
+                setupRes := submitTask(ctx, http, "POST", "/subscriptions/" + parent.text("id") + "/private-service-connect", jsonValue(null), 60000)
+                if !setupRes.flag("ok") { return ClientReply.Err(setupRes.text("error"), setupRes.num("status")) }
+                svcRes2 := loadPscService(parent.text("id"))
+                if !svcRes2.flag("ok") { return ClientReply.Err(svcRes2.text("error"), svcRes2.num("status")) }
+                service = svcRes2.get("service")
+            }
+            if service.kind() != "object" || !service.get("id").present() {
+                return ClientReply.Err("Private Service Connect is still being set up for this subscription; try again shortly.", 0)
+            }
+            body := Json {
+                gcpProjectId: fields.text("gcpProjectId"),
+                gcpVpcName: fields.text("gcpVpcName"),
+                gcpVpcSubnetName: fields.text("gcpVpcSubnetName"),
+                endpointConnectionName: fields.text("endpointConnectionName")
+            }
+            subRes := submitTask(ctx, http, "POST", "/subscriptions/" + parent.text("id") + "/private-service-connect/" + service.text("id"), body, 30000)
+            if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            resId := subRes.get("task").get("response").get("resourceId")
+            return ClientReply.Ok(mapPscEndpoint(accountId, parent.text("id"), service, body.merge(Json {
+                id: resId.present() ? resId : jsonValue(0),
+                status: "initialized"
+            })))
+        }
+
+        if typeId == tAclRule() {
+            subRes := submitTask(ctx, http, "POST", "/acl/redisRules", Json {
+                name: fields.text("name"),
+                redisRule: fields.text("rule")
+            }, 20000)
+            if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            resId := subRes.get("task").get("response").get("resourceId")
+            return ClientReply.Ok(mapAclRule(accountId, Json {
+                id: resId.present() ? resId : jsonValue(0),
+                name: fields.text("name"),
+                acl: fields.text("rule"),
+                status: "pending"
+            }))
+        }
+
+        if typeId == tAclRole() {
+            rr := parseRoleRules(fields)
+            if !rr.flag("ok") { return ClientReply.Err(rr.text("error"), 0) }
+            subRes := submitTask(ctx, http, "POST", "/acl/roles", Json {
+                name: fields.text("name"),
+                redisRules: rr.get("rules")
+            }, 20000)
+            if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            resId := subRes.get("task").get("response").get("resourceId")
+            return ClientReply.Ok(mapAclRole(accountId, Json {
+                id: resId.present() ? resId : jsonValue(0),
+                name: fields.text("name"),
+                status: "pending"
+            }))
+        }
+
+        if typeId == tAclUser() {
+            subRes := submitTask(ctx, http, "POST", "/acl/users", Json {
+                name: fields.text("name"),
+                role: fields.text("role"),
+                password: fields.text("password")
+            }, 20000)
+            if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            resId := subRes.get("task").get("response").get("resourceId")
+            return ClientReply.Ok(mapAclUser(accountId, Json {
+                id: resId.present() ? resId : jsonValue(0),
+                name: fields.text("name"),
+                role: fields.text("role"),
+                status: "pending"
+            }))
+        }
+
+        return ClientReply.Err("Redis Cloud plugin: creating \"" + typeId + "\" is not supported", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        ext := externalIdOf(resourceId)
+        clearCache(cache)
+
+        if typeId == tSubscription() {
+            parsed := parseSubscriptionExternalId(ext)
+            if parsed.kind() != "object" { return ClientReply.Err("Unknown subscription", 0) }
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if parsed.text("kind") == "pro" && fields.get("publicEndpointAccess").exists() {
+                bVal := parseBoolOpt(fields, "publicEndpointAccess")
+                if bVal.kind() == "boolean" { body = body.set("publicEndpointAccess", bVal) }
+            }
+            if body.keys().length > 0 {
+                path := parsed.text("kind") == "pro" ?
+                    "/subscriptions/" + parsed.text("id") :
+                    "/fixed/subscriptions/" + parsed.text("id")
+                subRes := submitTask(ctx, http, "PUT", path, body, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            }
+        } else if typeId == tDatabase() {
+            refRes := resolveDbRef(ext, accountId)
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+            ref := refRes.get("ref")
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("replication").exists() {
+                bVal := parseBoolOpt(fields, "replication")
+                if bVal.kind() == "boolean" { body = body.set("replication", bVal) }
+            }
+            if fields.text("dataPersistence") != "" { body = body.set("dataPersistence", jsonValue(fields.text("dataPersistence"))) }
+            if fields.text("dataEvictionPolicy") != "" { body = body.set("dataEvictionPolicy", jsonValue(fields.text("dataEvictionPolicy"))) }
+            if fields.get("enableTls").exists() {
+                bVal := parseBoolOpt(fields, "enableTls")
+                if bVal.kind() == "boolean" { body = body.set("enableTls", bVal) }
+            }
+            if fields.get("defaultUserEnabled").exists() {
+                bVal := parseBoolOpt(fields, "defaultUserEnabled")
+                if bVal.kind() == "boolean" { body = body.set("enableDefaultUser", bVal) }
+            }
+            if fields.get("sourceIps").exists() {
+                ipKey := ref.text("kind") == "pro" ? "sourceIp" : "sourceIps"
+                body = body.set(ipKey, jsonValue(csvList(fields.text("sourceIps"))))
+            }
+            if fields.text("password") != "" { body = body.set("password", jsonValue(fields.text("password"))) }
+            if body.keys().length > 0 {
+                subRes := submitTask(ctx, http, "PUT", dbPathOf(ref), body, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            }
+        } else if typeId == tVpcPeering() {
+            parts := split(ext, "/")
+            if parts.length >= 2 && fields.get("vpcCidrs").exists() {
+                subRes := submitTask(ctx, http, "PUT", "/subscriptions/" + parts[0] + "/peerings/" + parts[1], Json {
+                    vpcCidrs: csvList(fields.text("vpcCidrs"))
+                }, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            }
+        } else if typeId == tTransitGateway() {
+            parts := split(ext, "/")
+            if parts.length >= 2 && fields.get("cidrs").exists() {
+                var cidrs: Json[] = []
+                for addr in csvList(fields.text("cidrs")) {
+                    cidrs.push(Json { cidrAddress: addr })
+                }
+                subRes := submitTask(ctx, http, "PUT", "/subscriptions/" + parts[0] + "/transitGateways/" + parts[1] + "/attachment", Json { cidrs }, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            }
+        } else if typeId == tAclRule() {
+            rulesRes := loadAclRules()
+            var current = Json {}
+            if rulesRes.flag("ok") {
+                for r in rulesRes.rows("items") {
+                    if r.text("id") == ext { current = r }
+                }
+            }
+            subRes := submitTask(ctx, http, "PUT", "/acl/redisRules/" + ext, Json {
+                name: fields.get("name").exists() ? fields.text("name") : current.text("name"),
+                redisRule: fields.get("rule").exists() ? fields.text("rule") : current.text("acl")
+            }, 20000)
+            if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+        } else if typeId == tAclRole() {
+            if fields.get("name").exists() {
+                subRes := submitTask(ctx, http, "PUT", "/acl/roles/" + ext, Json { name: fields.text("name") }, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            }
+        } else if typeId == tAclUser() {
+            if fields.text("password") != "" {
+                subRes := submitTask(ctx, http, "PUT", "/acl/users/" + ext, Json { password: fields.text("password") }, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            }
+        } else {
+            return ClientReply.Err("Redis Cloud plugin: updating \"" + typeId + "\" is not supported", 0)
+        }
+
+        clearCache(cache)
+        refreshed := getResourceImpl(typeId, resourceId, accountId)
+        if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), refreshed.num("status")) }
+        return ClientReply.Ok(refreshed.get("resource"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+        clearCache(cache)
+        var path = ""
+        if typeId == tSubscription() {
+            parsed := parseSubscriptionExternalId(ext)
+            if parsed.kind() != "object" { return ClientReply.Err("Unknown subscription", 0) }
+            path = parsed.text("kind") == "pro" ?
+                "/subscriptions/" + parsed.text("id") :
+                "/fixed/subscriptions/" + parsed.text("id")
+        } else if typeId == tDatabase() {
+            refRes := resolveDbRef(ext, accountId)
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+            path = dbPathOf(refRes.get("ref"))
+        } else if typeId == tVpcPeering() {
+            parts := split(ext, "/")
+            path = "/subscriptions/" + parts[0] + "/peerings/" + parts[1]
+        } else if typeId == tPscEndpoint() {
+            parts := split(ext, "/")
+            path = "/subscriptions/" + parts[0] + "/private-service-connect/" + parts[1] + "/endpoints/" + parts[2]
+        } else if typeId == tAclRule() {
+            path = "/acl/redisRules/" + ext
+        } else if typeId == tAclRole() {
+            path = "/acl/roles/" + ext
+        } else if typeId == tAclUser() {
+            path = "/acl/users/" + ext
+        } else if typeId == tCloudAccount() {
+            path = "/cloud-accounts/" + ext
+        } else {
+            return ClientReply.Err("Redis Cloud plugin: deleting \"" + typeId + "\" is not supported", 0)
+        }
+        subRes := submitTask(ctx, http, "DELETE", path, jsonValue(null), 15000)
+        if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        accountId := resource.text("accountId") != "" ? resource.text("accountId") : args.text("accountId")
+        ext := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+        clearCache(cache)
+
+        if typeId == tDatabase() && actionId == "flush" {
+            refRes := resolveDbRef(ext, accountId)
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+            ref := refRes.get("ref")
+            if ref.text("kind") != "pro" { return ClientReply.Err("Flush is only available for Pro databases.", 0) }
+            subRes := submitTask(ctx, http, "PUT", dbPathOf(ref) + "/flush", Json {}, 20000)
+            if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == tSubscription() {
+            parsed := parseSubscriptionExternalId(ext)
+            if parsed.kind() != "object" { return ClientReply.Err("Unknown subscription", 0) }
+            invMatches := findMatches("^tgw-(accept|reject):(\\d+)$", "", actionId).list()
+            if invMatches.length > 0 && invMatches[0].list().length >= 3 {
+                verb := invMatches[0].list()[1].asText()
+                invId := invMatches[0].list()[2].asText()
+                subRes := submitTask(ctx, http, "PUT", "/subscriptions/" + parsed.text("id") + "/transitGateways/invitations/" + invId + "/" + verb, Json {}, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "psc-setup" {
+                subRes := submitTask(ctx, http, "POST", "/subscriptions/" + parsed.text("id") + "/private-service-connect", jsonValue(null), 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == tTransitGateway() {
+            parts := split(ext, "/")
+            if parts.length >= 2 {
+                if actionId == "tgw-attach" {
+                    subRes := submitTask(ctx, http, "POST", "/subscriptions/" + parts[0] + "/transitGateways/" + parts[1] + "/attachment", jsonValue(null), 20000)
+                    if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+                    return ClientReply.Void
+                }
+                if actionId == "tgw-detach" {
+                    subRes := submitTask(ctx, http, "DELETE", "/subscriptions/" + parts[0] + "/transitGateways/" + parts[1] + "/attachment", jsonValue(null), 20000)
+                    if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+                    return ClientReply.Void
+                }
+            }
+        }
+        if typeId == tPscEndpoint() && actionId == "psc-accept" {
+            parts := split(ext, "/")
+            if parts.length >= 3 {
+                subRes := submitTask(ctx, http, "PUT", "/subscriptions/" + parts[0] + "/private-service-connect/" + parts[1] + "/endpoints/" + parts[2], Json { action: "accept" }, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+                return ClientReply.Void
+            }
+        }
+        return ClientReply.Err("Redis Cloud plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : Json {}
+        form := decodePromptArgs(cmdArgs)
+        ext := externalIdOf(resourceId)
+        clearCache(cache)
+
+        if typeId == tDatabase() {
+            refRes := resolveDbRef(ext, accountId)
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+            ref := refRes.get("ref")
+            base := dbPathOf(ref)
+            if command == "resize-memory" {
+                if ref.text("kind") != "pro" { return ClientReply.Err("Essentials databases change size through their plan.", 0) }
+                size := parseNumber(form.text("datasetSizeInGb"))
+                if !finite(size) || size < 0.1 { return ClientReply.Err("Dataset size must be at least 0.1 GB.", 0) }
+                if round(size * 10) != size * 10 { return ClientReply.Err("Dataset size goes in steps of 0.1 GB.", 0) }
+                dbRes := fetchSingleDatabase(ref)
+                if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+                usedMb := dbRes.get("db").num("memoryUsedInMb")
+                usedGb := usedMb / 1024
+                minGb := minDatasetGb(usedMb)
+                if size < minGb {
+                    return ClientReply.Err("The database already holds " + (round(usedGb * 100) / 100) + " GB; choose at least " + minGb + " GB.", 0)
+                }
+                dryRun := form.text("dryRun") == "true"
+                var body = Json { datasetSizeInGb: size }
+                if dryRun { body = body.set("dryRun", jsonValue(true)) }
+                subRes := submitTask(ctx, http, "PUT", base, body, 30000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+                return ClientReply.Ok(finishedMessage(subRes.flag("finished"), dryRun ? "Validation" : "Resize"))
+            }
+            if command == "change-plan" {
+                dbRes := fetchSingleDatabase(ref)
+                if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+                cpRes := changePlanImpl(ref.text("subscriptionId"), form.text("planId"), dbRes.get("db").num("memoryUsedInMb"))
+                if !cpRes.flag("ok") { return ClientReply.Err(cpRes.text("error"), cpRes.num("status")) }
+                return ClientReply.Ok(cpRes.get("result"))
+            }
+            if command == "set-alerts" {
+                var alerts: Json[] = []
+                for aName in form.keys() {
+                    rawVal := form.text(aName)
+                    if rawVal == "" { continue }
+                    def := alertDefinition(aName)
+                    if def.kind() != "object" { continue }
+                    valNum := parseNumber(rawVal)
+                    if !isInt(valNum) || valNum < def.num("min") || valNum > def.num("max") {
+                        return ClientReply.Err(def.text("label") + " must be a whole number from " + def.num("min") + " to " + def.num("max") + ".", 0)
+                    }
+                    alerts.push(Json { name: aName, value: valNum })
+                }
+                subRes := submitTask(ctx, http, "PUT", base, Json { alerts }, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+                return ClientReply.Ok(finishedMessage(subRes.flag("finished"), "Alert update"))
+            }
+            if command == "backup" {
+                pathVal := form.text("adhocBackupPath")
+                body := pathVal != "" ? Json { adhocBackupPath: pathVal } : Json {}
+                subRes := submitTask(ctx, http, "POST", base + "/backup", body, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+                return ClientReply.Ok(finishedMessage(subRes.flag("finished"), "Backup"))
+            }
+            if command == "import" {
+                uris := csvList(form.text("importFromUri"))
+                srcType := form.text("sourceType")
+                if srcType == "" || uris.length == 0 {
+                    return ClientReply.Err("Pick a source and give at least one URI.", 0)
+                }
+                subRes := submitTask(ctx, http, "POST", base + "/import", Json {
+                    sourceType: srcType,
+                    importFromUri: uris
+                }, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+                return ClientReply.Ok(finishedMessage(subRes.flag("finished"), "Import"))
+            }
+            if command == "upgrade-version" {
+                targetVer := form.text("targetRedisVersion")
+                if targetVer == "" { return ClientReply.Err("Pick a version.", 0) }
+                subRes := submitTask(ctx, http, "POST", base + "/upgrade", Json { targetRedisVersion: targetVer }, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+                return ClientReply.Ok(finishedMessage(subRes.flag("finished"), "Upgrade"))
+            }
+            if command == "set-tags" {
+                var tags: Json[] = []
+                for t in csvList(form.text("tags")) {
+                    eq := indexOf(t, "=")
+                    k := trim(eq < 0 ? t : substring(t, 0, eq))
+                    v := trim(eq < 0 ? "" : substring(t, eq + 1, len(t)))
+                    if k == "" || k != toLower(k) || v != toLower(v) {
+                        return ClientReply.Err("Tag \"" + t + "\" must be key=value in lowercase.", 0)
+                    }
+                    tags.push(Json { key: k, value: v })
+                }
+                res := rcFetch(ctx, http, "PUT", base + "/tags", Json { tags }, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { ok: true, message: "Tags saved." })
+            }
+        }
+
+        if typeId == tSubscription() {
+            parsed := parseSubscriptionExternalId(ext)
+            if parsed.kind() != "object" { return ClientReply.Err("Unknown subscription", 0) }
+            if command == "change-plan" {
+                cpRes := changePlanImpl(parsed.text("id"), form.text("planId"), 0)
+                if !cpRes.flag("ok") { return ClientReply.Err(cpRes.text("error"), cpRes.num("status")) }
+                return ClientReply.Ok(cpRes.get("result"))
+            }
+            if command == "set-maintenance" {
+                mode := form.text("mode") == "manual" ? "manual" : "automatic"
+                var body = Json { mode }
+                if mode == "manual" {
+                    var days: string[] = []
+                    rawDays := form.text("days")
+                    if rawDays != "" {
+                        pDays := readJson(rawDays)
+                        if pDays.kind() == "array" {
+                            for d in pDays.list() { days.push(d.asText()) }
+                        } else {
+                            days = csvList(rawDays)
+                        }
+                    }
+                    startHour := parseNumber(form.text("startHour"))
+                    duration := parseNumber(form.text("durationInHours"))
+                    if days.length == 0 { return ClientReply.Err("Pick at least one day.", 0) }
+                    if !isInt(startHour) || startHour < 0 || startHour > 23 {
+                        return ClientReply.Err("Start hour must be 0 to 23.", 0)
+                    }
+                    if !isInt(duration) || duration < 4 || duration > 24 {
+                        return ClientReply.Err("Duration must be 4 to 24 hours.", 0)
+                    }
+                    body = body.set("windows", jsonValue([Json { startHour, durationInHours: duration, days }]))
+                }
+                subRes := submitTask(ctx, http, "PUT", "/subscriptions/" + parsed.text("id") + "/maintenance-windows", body, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+                return ClientReply.Ok(Json { ok: true, message: "Maintenance windows saved." })
+            }
+            if command == "set-cidr" {
+                subRes := submitTask(ctx, http, "PUT", "/subscriptions/" + parsed.text("id") + "/cidr", Json {
+                    cidrIps: csvList(form.text("cidrIps")),
+                    securityGroupIds: csvList(form.text("securityGroupIds"))
+                }, 20000)
+                if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+                return ClientReply.Ok(finishedMessage(subRes.flag("finished"), "Allow list update"))
+            }
+        }
+
+        if typeId == tAclRole() && command == "set-role-rules" {
+            rr := parseRoleRules(form)
+            if !rr.flag("ok") { return ClientReply.Err(rr.text("error"), 0) }
+            subRes := submitTask(ctx, http, "PUT", "/acl/roles/" + ext, Json { redisRules: rr.get("rules") }, 20000)
+            if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Role updated." })
+        }
+
+        if typeId == tAclUser() && command == "set-user-role" {
+            if form.text("role") == "" { return ClientReply.Err("Pick a role.", 0) }
+            subRes := submitTask(ctx, http, "PUT", "/acl/users/" + ext, Json { role: form.text("role") }, 20000)
+            if !subRes.flag("ok") { return ClientReply.Err(subRes.text("error"), subRes.num("status")) }
+            return ClientReply.Ok(Json { ok: true, message: "Role changed." })
+        }
+
+        return ClientReply.Err("Redis Cloud plugin: command \"" + command + "\" is not supported for \"" + typeId + "\"", 0)
+    })
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        if resourceTypeId != tDatabase() { return ClientReply.Ok(jsonValue([])) }
+        refRes := resolveDbRef(externalIdOf(resourceId), accountId)
+        if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+        ref := refRes.get("ref")
+        dbRes := apiGetReq(dbPathOf(ref), Json {})
+        if !dbRes.flag("ok") { return ClientReply.Err(dbRes.text("error"), dbRes.num("status")) }
+        db := dbRes.get("body")
+        timestamp := now()
+        var series = memorySeries(db.get("memoryUsedInMb"), databaseDatasetGb(db), timestamp)
+        if ref.text("kind") == "pro" {
+            proRes := loadProSubscriptions()
+            if proRes.flag("ok") {
+                for s in proRes.rows("items") {
+                    if s.text("id") == ref.text("subscriptionId") && s.text("prometheusEndpoint") != "" {
+                        scraped := scrapePrometheus(s.text("prometheusEndpoint"), http)
+                        if scraped.flag("ok") {
+                            for ps in prometheusSeries(scraped.rows("samples"), ref.text("databaseId"), timestamp) {
+                                series.push(ps)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return ClientReply.Ok(jsonValue(series))
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := getResourceImpl(resourceTypeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        flds := res.get("resource").get("fields")
+        st := flds.text("status")
+        stVariant := toLower(st) == "active" ? "status-healthy" : "status-degraded"
+        if resourceTypeId == tDatabase() {
+            memVal := flds.get("memoryUsedMb").present() ?
+                flds.text("memoryUsedMb") + " MB / " + (flds.get("datasetSizeGb").present() ? flds.text("datasetSizeGb") : "?") + " GB" :
+                ""
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st, variant: stVariant },
+                Json { label: "Memory", value: memVal },
+                Json { label: "Throughput", value: flds.text("throughput") },
+                Json { label: "Version", value: flds.text("redisVersion") }
+            ]))
+        }
+        if resourceTypeId == tSubscription() {
+            planText := flds.text("planName") != "" ? flds.text("planName") : flds.text("plan")
+            priceText := flds.get("monthlyPrice").present() ?
+                flds.text("monthlyPrice") + " " + (flds.text("priceCurrency") != "" ? flds.text("priceCurrency") : "USD") + "/mo" :
+                ""
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: st, variant: stVariant },
+                Json { label: "Plan", value: planText },
+                Json { label: "Databases", value: flds.text("numberOfDatabases") },
+                Json { label: "List price", value: priceText }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([Json { label: "Status", value: st }]))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, accountId: string, params: Json) => {
+        rawTail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 100
+        tail := min(max(rawTail, 1), 1000)
+        reqContainer := params.text("container")
+
+        if typeId == tDatabase() {
+            containers := ["Slow log", "System log"]
+            active := reqContainer != "" && includes(containers, reqContainer) ? reqContainer : "Slow log"
+            refRes := resolveDbRef(externalIdOf(resourceId), accountId)
+            if !refRes.flag("ok") { return ClientReply.Err(refRes.text("error"), refRes.num("status")) }
+            ref := refRes.get("ref")
+            if active == "Slow log" {
+                res := apiGetReq(dbPathOf(ref) + "/slow-log", Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                entries := res.get("body").rows("entries")
+                var sliced: Json[] = []
+                var i = 0
+                for i < entries.length && i < tail {
+                    sliced.push(entries[i])
+                    i = i + 1
+                }
+                var text = ""
+                for e in reversed(sliced) {
+                    dur := e.get("duration").present() ? e.text("duration") : "?"
+                    text = text + formatLogStamp(e.text("startTime")) + "  " + padStart(dur, 8, " ") + " µs  " + e.text("arguments") + "\n"
+                }
+                if text == "" { text = "No slow commands recorded.\n" }
+                return ClientReply.Ok(Json { text, containers, activeContainer: active })
+            }
+            dbIdNum := parseNumber(ref.text("databaseId"))
+            res := apiGetReq("/logs", Json { limit: tail, resourceId: finite(dbIdNum) ? dbIdNum : 0 })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(Json {
+                text: systemLogText(res.get("body").rows("entries")),
+                containers,
+                activeContainer: active
+            })
+        }
+
+        containers := ["System log", "Session log"]
+        active := reqContainer != "" && includes(containers, reqContainer) ? reqContainer : "System log"
+        if active == "Session log" {
+            res := apiGetReq("/session-logs", Json { limit: min(tail, 100) })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var text = ""
+            for e in reversed(res.get("body").rows("entries")) {
+                act := e.text("action") != "" ? e.text("action") : e.text("type")
+                rolePart := e.text("userRole") != "" ? " (" + e.text("userRole") + ")" : ""
+                ipPart := e.text("ipAddress") != "" ? " from " + e.text("ipAddress") : ""
+                text = text + formatLogStamp(e.text("time")) + "  " + act + "  " + e.text("user") + rolePart + ipPart + "\n"
+            }
+            return ClientReply.Ok(Json { text, containers, activeContainer: active })
+        }
+        res := apiGetReq("/logs", Json { limit: tail })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(Json {
+            text: systemLogText(res.get("body").rows("entries")),
+            containers,
+            activeContainer: active
+        })
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        timeRange := opts.get("dateRange").kind() == "object"
+            ? opts.get("dateRange")
+            : (opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        pricingLoader := (subId: number) => {
+            pRes := loadProPricing(subId)
+            var empty: Json[] = []
+            return pRes.flag("ok") ? pRes.rows("items") : empty
+        }
+        costRes := fetchRedisCloudCostData(
+            ctx,
+            http,
+            timeRange,
+            now(),
+            loadProSubscriptions,
+            loadEssentialsSubscriptions,
+            pricingLoader
+        )
+        if !costRes.flag("ok") { return ClientReply.Err(costRes.text("error"), costRes.num("status")) }
+        return ClientReply.Ok(costRes.get("result"))
+    }
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        resolveOutput: resolveOutputFn,
+        enrichDetail: enrichDetailFn,
+        renderDetail: renderDetailFn,
+        renderSidebarItem: renderSidebarItemFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        invokeAction: invokeActionFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchDashboardStats: fetchDashboardStatsFn,
+        getLogs: getLogsFn,
+        fetchCostData: fetchCostDataFn,
+        capabilities
+    }
+}

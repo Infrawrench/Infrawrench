@@ -108,6 +108,19 @@ export interface ServiceMembershipRule {
   accountId: string | null;
 }
 
+export const SERVICE_COMMON_CURRENCIES = [
+  "USD",
+  "EUR",
+  "GBP",
+  "JPY",
+  "CAD",
+  "AUD",
+  "CHF",
+  "INR",
+  "SEK",
+  "NZD",
+] as const;
+
 export const SERVICE_LIMITS = {
   nameMaxLength: 120,
   slugMaxLength: 64,

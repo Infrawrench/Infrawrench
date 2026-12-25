@@ -1,0 +1,6 @@
+[package]
+name = "@infrawrench/ship-plugin-base"
+version = "0.1.0"
+kind = "lib"
+entry = "src/index.ship"
+target = "ts"

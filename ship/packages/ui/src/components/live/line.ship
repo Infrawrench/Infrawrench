@@ -1,0 +1,258 @@
+import { filter, includes } from "std/collections"
+import { max, min } from "std/math"
+
+// One connection to Neon Realtime. A panel only wants to know that its query's
+// result moved, so the rows themselves are never kept.
+
+export struct Member {
+    // The topic and its ids, as the server is asked for them.
+    ask: Json
+    // Counts the times the result moved.
+    news: number = 0
+    // "" until the server answers, then poll or neon.
+    driver: string = ""
+    seen: number = 0
+    capability: string = ""
+    fingerprint: string = ""
+    expiresAt: number = 0
+    asking: bool = false
+    askAt: number = 0
+    requestId: string = ""
+    liveId: string = ""
+    retryAt: number = 0
+    tries: number = 0
+    // The first result is what the panel just loaded; each later one is news.
+    primed: bool = false
+    synced: bool = false
+    moved: bool = false
+}
+
+export struct Line {
+    url: string
+    members: Member[]
+    ready: bool = false
+    // Given up on: whoever is on it polls.
+    dead: bool = false
+    lost: bool = false
+    requests: number = 0
+    heardAt: number = 0
+    pingedAt: number = 0
+    touched: string[]
+}
+
+export func backoff(tries: number) number { return min(60000, 1000 * (tries > 6 ? 64 : tries < 1 ? 1 : [1, 1, 2, 4, 8, 16, 32][tries])) }
+
+func byLive(line: Line, id: string) Member | null {
+    for member in line.members { if id != "" && member.liveId == id { return member } }
+    return null
+}
+
+func byRequest(line: Line, id: string) Member | null {
+    for member in line.members { if id != "" && member.requestId == id { return member } }
+    return null
+}
+
+func detach(member: Member) void {
+    member.requestId = ""
+    member.liveId = ""
+    member.synced = false
+    member.moved = false
+}
+
+export func lineClosed(line: Line) void {
+    line.ready = false
+    line.touched = []
+    for member in line.members { detach(member) }
+}
+
+func trouble(member: Member, message: Json, now: number) void {
+    code := message.text("code")
+    detach(member)
+    if code == "authorization_expired" {
+        member.capability = ""
+        member.expiresAt = 0
+    } else if includes(["backend_overloaded", "backend_unavailable", "resource_exhausted", "upstream_cancelled"], code) {
+        member.tries = member.tries + 1
+        member.retryAt = now + max(message.num("retry_after_ms"), backoff(member.tries))
+    } else { member.driver = "poll" }
+}
+
+// What to answer the server with.
+export func lineHeard(line: Line, message: Json, now: number) Json[] {
+    line.heardAt = now
+    line.pingedAt = 0
+    var out: Json[] = []
+    kind := message.text("type")
+    if kind == "ping" { return [Json { "type": "pong", token: message.text("token") }] }
+    if kind == "ready" {
+        line.ready = true
+        out.push(Json { "type": "client_info", metadata: "{\"sdk\":\"javascript\",\"release_line\":\"0.2\",\"version\":\"0.2.1\"}" })
+        return concatRequests(out, lineDue(line, now))
+    }
+    if kind == "connection_error" {
+        if includes(["resource_exhausted", "slow_consumer", "heartbeat_timeout", "backend_session_lost", "fence_failed", "internal_error"], message.text("code")) { line.lost = true } else { line.dead = true }
+        return out
+    }
+    if kind == "open" { line.touched = [] }
+    if kind == "keyed_results" || kind == "reset_required" {
+        for target in message.rows("targets") {
+            id := target.text("live_id")
+            line.touched.push(id)
+            // A new full result follows, and that is the news.
+            if kind == "reset_required" { match byLive(line, id) { member: Member => { member.synced = false }, _ => {} } }
+        }
+    }
+    if kind == "commit" {
+        for member in line.members {
+            if !includes(line.touched, member.liveId) { continue }
+            if member.synced { member.news = member.news + 1 } else { member.moved = true }
+        }
+        line.touched = []
+    }
+    if kind == "subscribed" || kind == "subscribe_rejected" {
+        match byRequest(line, message.text("request_id")) {
+            member: Member => {
+                if kind == "subscribed" {
+                    member.requestId = ""
+                    member.liveId = message.text("live_id")
+                } else { trouble(member, message, now) }
+            },
+            // Whoever asked has gone.
+            _ => { if kind == "subscribed" { out.push(Json { "type": "unsubscribe", live_id: message.text("live_id") }) } },
+        }
+    }
+    if kind == "subscription_error" { match byLive(line, message.text("live_id")) { member: Member => { trouble(member, message, now) }, _ => {} } }
+    if kind == "baseline_sync_end" {
+        match byLive(line, message.text("live_id")) {
+            member: Member => {
+                if member.primed || member.moved { member.news = member.news + 1 }
+                member.primed = true
+                member.synced = true
+                member.moved = false
+                member.tries = 0
+            },
+            _ => {},
+        }
+    }
+    return out
+}
+
+func concatRequests(first: Json[], rest: Json[]) Json[] {
+    for one in rest { first.push(one) }
+    return first
+}
+
+// The subscriptions that can be asked for now.
+export func lineDue(line: Line, now: number) Json[] {
+    var out: Json[] = []
+    if !line.ready { return out }
+    for member in line.members {
+        if member.liveId != "" || member.requestId != "" || member.capability == "" || member.expiresAt <= now || member.retryAt > now { continue }
+        line.requests = line.requests + 1
+        member.requestId = "" + line.requests
+        out.push(Json { "type": "subscribe", request_id: member.requestId, authorization: member.capability })
+    }
+    return out
+}
+
+// Takes a ticket for `member`. False when it has to start over: another query,
+// another address, or no push at all.
+export func renewed(line: Line, member: Member, ticket: Json) bool {
+    query := ticket.get("query")
+    if ticket.text("driver") != "neon" || ticket.text("url") != line.url || (member.fingerprint != "" && query.text("queryFingerprint") != member.fingerprint) { return false }
+    if query.text("capability") == "" || query.text("queryFingerprint") == "" || query.num("expiresAt") <= 0 { return false }
+    member.capability = query.text("capability")
+    member.fingerprint = query.text("queryFingerprint")
+    member.expiresAt = query.num("expiresAt")
+    return true
+}
+
+export func leave(line: Line, member: Member) Json[] {
+    line.members = filter(line.members, (one: Member) => one.ask.encode() != member.ask.encode())
+    id := member.liveId
+    detach(member)
+    return line.ready && id != "" ? [Json { "type": "unsubscribe", live_id: id }] : []
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func ticket(capability: string, print: string) Json {
+        return Json { driver: "neon", url: "wss://live.test", query: Json { capability, queryFingerprint: print, expiresAt: 60000 } }
+    }
+
+    func joined() Line {
+        member := Member { ask: Json { topic: "ci-runs" } }
+        line := Line { url: "wss://live.test", members: [member], touched: [] }
+        assert(renewed(line, member, ticket("a", "p")), "taken")
+        return line
+    }
+
+    func say(line: Line, message: Json) string {
+        var kinds = ""
+        for one in lineHeard(line, message, 1000) { kinds = kinds + one.text("type") + " " }
+        return kinds
+    }
+
+    func publish(line: Line, kind: string) void {
+        _open := say(line, Json { "type": "open", publication_id: "x" })
+        _body := say(line, Json { "type": kind, publication_id: "x", index: 0, targets: [Json { live_id: "7" }] })
+        _commit := say(line, Json { "type": "commit", publication_id: "x", body_count: 1 })
+    }
+
+    func sync(line: Line) void { _end := say(line, Json { "type": "baseline_sync_end", live_id: "7" }) }
+
+    [test]
+    func only_what_follows_the_first_result_is_news() {
+        line := joined()
+        member := line.members[0]
+        assertEq(say(line, Json { "type": "ready" }), "client_info subscribe ")
+        assertEq(say(line, Json { "type": "subscribed", request_id: "1", live_id: "7" }), "")
+        sync(line)
+        assertEq(member.news, 0)
+        publish(line, "keyed_results")
+        assertEq(member.news, 1)
+        // A reset is one change: its new result, not the notice.
+        publish(line, "reset_required")
+        assertEq(member.news, 1)
+        sync(line)
+        assertEq(member.news, 2)
+        // Whatever happened while the connection was down counts too.
+        lineClosed(line)
+        assertEq(say(line, Json { "type": "ready" }), "client_info subscribe ")
+        _again := say(line, Json { "type": "subscribed", request_id: "2", live_id: "7" })
+        sync(line)
+        assertEq(member.news, 3)
+        assertEq(say(line, Json { "type": "ping", token: "t" }), "pong ")
+    }
+
+    [test]
+    func a_change_during_the_first_result_is_not_lost() {
+        line := joined()
+        _ready := say(line, Json { "type": "ready" })
+        _in := say(line, Json { "type": "subscribed", request_id: "1", live_id: "7" })
+        publish(line, "keyed_results")
+        assertEq(line.members[0].news, 0)
+        sync(line)
+        assertEq(line.members[0].news, 1)
+    }
+
+    [test]
+    func a_refusal_is_retried_renewed_or_final_by_its_code() {
+        for code in ["backend_overloaded", "authorization_expired", "authorization_failed"] {
+            line := joined()
+            member := line.members[0]
+            _ready := say(line, Json { "type": "ready" })
+            _no := say(line, Json { "type": "subscribe_rejected", request_id: "1", code, retry_after_ms: 9000 })
+            assertEq(member.driver, code == "authorization_failed" ? "poll" : "")
+            assertEq(member.capability == "", code == "authorization_expired")
+            assertEq(member.retryAt, code == "backend_overloaded" ? 10000 : 0)
+        }
+        line := joined()
+        assert(!renewed(line, line.members[0], ticket("b", "other")), "a different query starts over")
+        assert(!renewed(line, line.members[0], Json { driver: "poll" }), "so does polling")
+        _fatal := say(line, Json { "type": "connection_error", code: "protocol_error" })
+        assert(line.dead && !line.lost, "polls from now on")
+    }
+}

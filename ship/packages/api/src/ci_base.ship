@@ -1,0 +1,247 @@
+import { get as envGet } from "std/env"
+import { sorted } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { compareLabels } from "std/intl"
+import { max } from "std/math"
+import { testPattern } from "std/regex"
+import { contains, join, len, split, substring, toLower, trimEndChars } from "std/str"
+import { encodeUrlComponent, resolveUrl } from "std/url"
+import { uuid } from "std/crypto"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt } from "./auth"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { gitForgeBase } from "./git_forge"
+import { githubConfigured } from "./github"
+import { ask } from "./outbound"
+import { planOf } from "./team"
+
+// What the rest of CI stands on: the runner pool's proxy, how a repository is
+// addressed there, the plan's allowance, and the accounts, caches and values
+// an organization keeps on it.
+
+// An answer, or why there is none and the status to say it with.
+export struct Ci {
+    value: Json
+    problem: string
+    status: number
+}
+
+export func ciGave(value: Json) Ci { return Ci { value, problem: "", status: 200 } }
+
+export func ciRefused(problem: string, status: number) Ci { return Ci { value: Json {}, problem, status } }
+
+func setting(name: string) string {
+    given := envGet(name)
+    return given != null ? given : ""
+}
+
+export func ciConfigured() bool { return setting("CI_PROXY_URL") != "" && setting("CI_PROXY_KEY") != "" }
+
+export func proxyBase() string { return trimEndChars(setting("CI_PROXY_URL"), "/") }
+
+// One call to the proxy, whatever it answers: {status, body, error}. Status 0
+// is no answer at all.
+export func proxyAsk(services: ApiServices, method: string, path: string, body: string) Json {
+    if !ciConfigured() { return Json { status: 503, body: "{\"error\":\"CI is not configured (CI_PROXY_URL, CI_PROXY_KEY).\"}" } }
+    bearer := Json { authorization: "Bearer " + setting("CI_PROXY_KEY") }
+    req := Json { method, url: proxyBase() + path, headers: body != "" ? bearer.set("content-type", "application/json") : bearer, own: true, timeoutMs: 20000 }
+    return ask(services, body != "" ? req.set("body", jsonValue(body)) : req)
+}
+
+// The same, read as JSON, with a refusal's own words.
+export func proxyRead(services: ApiServices, method: string, path: string, body: string) Ci {
+    reply := proxyAsk(services, method, path, body)
+    status := reply.num("status")
+    if status == 0 { return ciRefused(reply.text("error"), 0) }
+    answer := readJson(reply.text("body"))
+    if status >= 200 && status < 300 { return ciGave(answer) }
+    said := answer.kind() == "object" ? answer.text("error") : ""
+    return ciRefused(said != "" ? said : "the CI proxy answered " + status, status)
+}
+
+export func gitHost() string {
+    host := toLower(resolveUrl(gitForgeBase(), "").text("hostname"))
+    return host != "" ? host : "ombud.io"
+}
+
+func keyText(text: string) string {
+    var out = ""
+    for c in split(toLower(text), "") { out = out + (testPattern("^[a-z0-9._-]$", "", c) ? c : "_") }
+    return out
+}
+
+export func accountOwnerKey(login: string) string { return "github.com-" + toLower(login) }
+
+export func gitOwnerKey(namespace: string) string { return keyText(gitHost() + "-" + namespace) }
+
+export func repoKey(fullName: string) string {
+    parts := split(fullName, "/")
+    return parts.length > 1 ? toLower(parts[1]) : "repo"
+}
+
+export func sourceOwnerKey(fullName: string, gitRepositoryId: string) string {
+    owner := split(fullName, "/")[0]
+    return gitRepositoryId != "" ? gitOwnerKey(owner) : accountOwnerKey(owner)
+}
+
+export func repoUrl(fullName: string, gitRepositoryId: string) string {
+    if gitRepositoryId == "" { return "https://github.com/" + fullName }
+    var parts: string[] = []
+    for part in split(fullName, "/") { parts.push(encodeUrlComponent(part)) }
+    return gitForgeBase() + "/" + join(parts, "/")
+}
+
+const FREE_VCPU_SECONDS = 6000
+
+export func freeAllowance() string { return "100 vCPU-minutes / month" }
+
+export func allowanceSpent() string { return "You have used this month's free Infrawrench CI allowance (" + freeAllowance() + "). Upgrade to Pro under Settings > Billing for unlimited usage-billed CI" }
+
+// Why this organization may not run CI now, or "". A failed read refuses.
+export func ciPlanProblem(services: ApiServices, orgId: string) string {
+    plan := planOf(services, orgId)
+    if plan.paid { return "" }
+    month := substring(isoAt(currentUnixSec(services)), 0, 7) + "-01T00:00:00.000Z"
+    used := findRow(services.db, "SELECT COALESCE(SUM(vcpu_seconds), 0) AS used FROM ci_runs WHERE organization_id = $1 AND finished_at IS NOT NULL AND finished_at >= $2", [jsonValue(orgId), jsonValue(month)])
+    if used.problem != "" { return "This organization's CI allowance could not be read; try again." }
+    if used.row.num("used") < FREE_VCPU_SECONDS { return "" }
+    return plan.reason == "inactive" ? "You have used this month's free Infrawrench CI allowance (" + freeAllowance() + "), and this organization's subscription is " + plan.status + ". Reactivate it under Settings → Billing." : allowanceSpent() + "."
+}
+
+func accountJson(row: Json) Json {
+    login := row.text("account_login")
+    return Json {
+        installationId: row.num("installation_id"),
+        accountLogin: login != "" ? login : "" + row.num("installation_id"),
+        accountType: row.text("account_type") != "" ? jsonValue(row.text("account_type")) : jsonValue(null),
+        ciEnabled: row.text("ci_id") != ""
+    }
+}
+
+export func ciStatus(services: ApiServices, orgId: string) Ci {
+    found := findRows(services.db, "SELECT g.installation_id, g.account_login, g.account_type, c.id AS ci_id FROM github_installations g LEFT JOIN ci_accounts c ON c.installation_id = g.installation_id AND c.organization_id = g.organization_id WHERE g.organization_id = $1 AND g.deleted_at IS NULL ORDER BY g.account_login", [jsonValue(orgId)])
+    if found.problem != "" { return ciRefused("The connected GitHub accounts could not be read.", 500) }
+    var accounts: Json[] = []
+    for row in found.rows { accounts.push(accountJson(row)) }
+    return ciGave(Json { enabled: true, configured: ciConfigured(), githubConfigured: githubConfigured(), planIncludesCi: ciPlanProblem(services, orgId) == "", accounts })
+}
+
+export func setCiAccount(services: ApiServices, orgId: string, installationId: number, enabled: bool, userId: string) Ci {
+    if enabled {
+        plan := ciPlanProblem(services, orgId)
+        if plan != "" { return ciRefused(plan, 402) }
+    }
+    found := findRow(services.db, "SELECT installation_id, account_login, account_type FROM github_installations WHERE organization_id = $1 AND installation_id = $2 AND deleted_at IS NULL", [jsonValue(orgId), jsonValue(installationId)])
+    if found.problem != "" { return ciRefused("That GitHub account could not be read.", 500) }
+    if found.row.num("installation_id") == 0 { return ciRefused("That GitHub account is not connected to this organization.", 404) }
+    account := accountJson(found.row).set("ciEnabled", jsonValue(enabled))
+    changed := enabled
+        ? findRow(services.db, "INSERT INTO ci_accounts (id, organization_id, installation_id, account_login, enabled_by_user_id) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING", [jsonValue(uuid()), jsonValue(orgId), jsonValue(installationId), jsonValue(account.text("accountLogin")), jsonValue(userId)])
+        : findRow(services.db, "DELETE FROM ci_accounts WHERE organization_id = $1 AND installation_id = $2", [jsonValue(orgId), jsonValue(installationId)])
+    return changed.problem != "" ? ciRefused("The change could not be saved.", 500) : ciGave(account)
+}
+
+func repoNameFits(name: string) bool { return testPattern("^[A-Za-z0-9._-]{1,100}$", "", name) && !contains(name, "..") }
+
+// The login CI is on for, or "".
+func loginOf(services: ApiServices, orgId: string, installationId: number) Ci {
+    found := findRow(services.db, "SELECT account_login FROM ci_accounts WHERE organization_id = $1 AND installation_id = $2", [jsonValue(orgId), jsonValue(installationId)])
+    if found.problem != "" { return ciRefused("That GitHub account could not be read.", 500) }
+    login := found.row.text("account_login")
+    return login != "" ? ciGave(jsonValue(login)) : ciRefused("That GitHub account does not run CI for this organization.", 404)
+}
+
+func cachesOf(services: ApiServices, account: Json, into: Json[], at: number) void {
+    login := account.text("account_login")
+    base := Json { installationId: account.num("installation_id"), accountLogin: login }
+    read := proxyRead(services, "GET", "/v1/storage/" + encodeUrlComponent(accountOwnerKey(login)), "")
+    if read.problem != "" {
+        into[at] = base.merge(Json { usedBytes: 0, quotaBytes: jsonValue(null), repos: [], error: read.problem })
+        return
+    }
+    held := read.value.get("repos")
+    var repos: Json[] = []
+    for repo in held.keys() { repos.push(Json { repo, bytes: max(0, held.get(repo).num("bytes")), entries: max(0, held.get(repo).num("entries")) }) }
+    quota := read.value.get("quota_bytes")
+    into[at] = base.merge(Json {
+        usedBytes: max(0, read.value.num("used_bytes")),
+        quotaBytes: quota.kind() == "number" ? quota : jsonValue(null),
+        repos: sorted(repos, (a: Json, b: Json) => a.num("bytes") != b.num("bytes") ? b.num("bytes") - a.num("bytes") : compareLabels(a.text("repo"), b.text("repo"))),
+        error: jsonValue(null)
+    })
+}
+
+export func listCiCaches(services: ApiServices, orgId: string) Ci {
+    found := findRows(services.db, "SELECT installation_id, account_login FROM ci_accounts WHERE organization_id = $1 ORDER BY account_login", [jsonValue(orgId)])
+    if found.problem != "" { return ciRefused("The CI accounts could not be read.", 500) }
+    var accounts: Json[] = []
+    for _row in found.rows { accounts.push(Json {}) }
+    var work: Task<void>[] = []
+    for i, row := range found.rows { work.push(spawn cachesOf(services, row, accounts, i)) }
+    for one in work { one.result() }
+    return ciGave(Json { accounts })
+}
+
+export func clearCiCache(services: ApiServices, orgId: string, installationId: number, repo: string) Ci {
+    if !repoNameFits(repo) { return ciRefused("That is not a repository name.", 400) }
+    login := loginOf(services, orgId, installationId)
+    if login.problem != "" { return login }
+    key := toLower(repo)
+    cleared := proxyRead(services, "DELETE", "/v1/storage/" + encodeUrlComponent(accountOwnerKey(login.value.asText())) + "/" + encodeUrlComponent(key), "")
+    if cleared.problem == "" { return ciGave(Json { installationId, repo: key, deletedEntries: max(0, cleared.value.num("deleted_entries")), deletedBytes: max(0, cleared.value.num("deleted_bytes")) }) }
+    if cleared.status == 400 { return cleared }
+    return ciRefused(cleared.status == 404 ? "The CI runners cannot clear caches yet." : "The CI runners could not clear the cache: " + cleared.problem, 409)
+}
+
+// Where an owner's secrets and variables live on the proxy. An owner is a
+// GitHub installation, or a namespace of the organization's own Git hosting.
+func scopePath(services: ApiServices, orgId: string, installationId: number, namespace: string, repo: string) Ci {
+    var owner = ""
+    if namespace != "" {
+        found := findRow(services.db, "SELECT namespace FROM ci_git_repositories WHERE organization_id = $1 AND lower(namespace) = $2 LIMIT 1", [jsonValue(orgId), jsonValue(toLower(namespace))])
+        if found.problem != "" { return ciRefused("That namespace could not be read.", 500) }
+        if found.row.text("namespace") == "" { return ciRefused("That namespace runs no CI for this organization.", 404) }
+        owner = gitOwnerKey(found.row.text("namespace"))
+    } else {
+        login := loginOf(services, orgId, installationId)
+        if login.problem != "" { return login }
+        owner = accountOwnerKey(login.value.asText())
+    }
+    if repo != "" && !repoNameFits(repo) { return ciRefused("That is not a repository name.", 400) }
+    return ciGave(jsonValue("/v1/orgs/" + encodeUrlComponent(owner) + (repo != "" ? "/repos/" + encodeUrlComponent(toLower(repo)) : "")))
+}
+
+func valueRefusal(failed: Ci) Ci {
+    if failed.status == 400 || failed.status == 404 || failed.status == 409 { return failed }
+    return failed.status == 503 ? ciRefused("Secrets are not set up on the CI runner pool yet.", 409) : ciRefused(failed.problem, 500)
+}
+
+func updatedAt(entry: Json) string { return isoAt(entry.num("updated-at")) }
+
+export func listCiValues(services: ApiServices, orgId: string, installationId: number, namespace: string, repo: string) Ci {
+    base := scopePath(services, orgId, installationId, namespace, repo)
+    if base.problem != "" { return base }
+    held := proxyRead(services, "GET", base.value.asText() + "/secrets", "")
+    if held.problem != "" { return valueRefusal(held) }
+    plain := proxyRead(services, "GET", base.value.asText() + "/vars", "")
+    if plain.problem != "" { return valueRefusal(plain) }
+    var secrets: Json[] = []
+    for entry in held.value.rows("secrets") { secrets.push(Json { name: entry.text("name"), updatedAt: updatedAt(entry) }) }
+    var variables: Json[] = []
+    for entry in plain.value.rows("vars") { variables.push(Json { name: entry.text("name"), value: entry.text("value"), updatedAt: updatedAt(entry) }) }
+    return ciGave(Json { installationId: namespace != "" ? 0 : installationId, repo: repo != "" ? jsonValue(repo) : jsonValue(null), secrets, variables })
+}
+
+// Sets one, or removes it when `remove`. `kind` is "secrets" or "variables".
+export func changeCiValue(services: ApiServices, orgId: string, installationId: number, namespace: string, repo: string, kind: string, name: string, value: string, remove: bool) Ci {
+    if !remove {
+        plan := ciPlanProblem(services, orgId)
+        if plan != "" { return ciRefused(plan, 402) }
+    }
+    if !testPattern("^[A-Za-z_][A-Za-z0-9_]{0,127}$", "", name) { return ciRefused("Names are letters, digits and _, not starting with a digit, up to 128.", 400) }
+    base := scopePath(services, orgId, installationId, namespace, repo)
+    if base.problem != "" { return base }
+    path := base.value.asText() + "/" + (kind == "secrets" ? "secrets" : "vars") + "/" + name
+    done := proxyRead(services, remove ? "DELETE" : "PUT", path, remove ? "" : Json { value }.encode())
+    return done.problem != "" ? valueRefusal(done) : ciGave(Json {})
+}

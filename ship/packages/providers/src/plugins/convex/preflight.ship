@@ -1,0 +1,107 @@
+import { Dict } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { mgmtGet, deployGet, paged } from "./api"
+
+func tokensUrl() string {
+    return "https://dashboard.convex.dev/team/settings/access-tokens"
+}
+
+func perm(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+func probeResult(capId: string, perms: Json[], res: Json) Json {
+    if res.flag("ok") {
+        return Json { capabilityId: capId, status: "ok" }
+    }
+    status := res.num("status")
+    if status == 400 || status == 401 || status == 403 {
+        return Json {
+            capabilityId: capId,
+            status: "missing",
+            missingPermissions: perms,
+            message: res.text("error"),
+            helpLink: Json { label: "Team access tokens", url: tokensUrl() }
+        }
+    }
+    return Json {
+        capabilityId: capId,
+        status: "unknown",
+        message: res.text("error")
+    }
+}
+
+export func resolveTeamId(ctx: Json, http: HttpHostServices, teamCache: Dict<number>) Json {
+    if teamCache.has("teamId") {
+        return Json { ok: true, teamId: teamCache.getOr("teamId", 0) }
+    }
+    res := mgmtGet(ctx, http, "/token_details", Json {})
+    if !res.flag("ok") { return res }
+    body := res.get("body")
+    if body.kind() != "object" || body.text("type") != "teamToken" || body.get("teamId").kind() != "number" {
+        return Json {
+            ok: false,
+            status: 400,
+            code: "",
+            error: "Convex plugin: this is not a team access token. Create one under Team Settings > Access Tokens."
+        }
+    }
+    tid := body.num("teamId")
+    teamCache.put("teamId", tid)
+    return Json { ok: true, teamId: tid }
+}
+
+export func verifyConvexCredentials(ctx: Json, http: HttpHostServices, teamCache: Dict<number>) Json {
+    pTeam := perm("team-token", "A team access token (not a deploy or project key)")
+    pProjects := perm("project:view", "project:view / deployment:view")
+    pEnv := perm("deployment:env:view", "deployment:env:view")
+    pMembers := perm("member:view", "member:view")
+
+    var deployments: Json[] = []
+    var invRes = Json { ok: true }
+    tidRes := resolveTeamId(ctx, http, teamCache)
+    if !tidRes.flag("ok") {
+        invRes = tidRes
+    } else {
+        teamStr := pathEncode("" + tidRes.num("teamId"))
+        depRes := paged(ctx, http, "/teams/{team_id}/list_deployments", "/teams/" + teamStr + "/list_deployments", Json {})
+        if !depRes.flag("ok") {
+            invRes = depRes
+        } else {
+            deployments = depRes.rows("items")
+        }
+    }
+    inventory := probeResult("inventory", [pTeam, pProjects], invRes)
+
+    var cloudUrl = ""
+    for d in deployments {
+        if d.text("kind") != "local" && d.text("deploymentUrl") != "" {
+            cloudUrl = d.text("deploymentUrl")
+            break
+        }
+    }
+    var deployment = Json {
+        capabilityId: "deployment",
+        status: "unknown",
+        message: "No deployment to test against."
+    }
+    if cloudUrl != "" {
+        deployment = probeResult("deployment", [pEnv], deployGet(ctx, http, cloudUrl, "/list_environment_variables", Json {}))
+    }
+
+    var teamRes = Json { ok: true }
+    tidRes2 := resolveTeamId(ctx, http, teamCache)
+    if !tidRes2.flag("ok") {
+        teamRes = tidRes2
+    } else {
+        teamStr2 := pathEncode("" + tidRes2.num("teamId"))
+        teamRes = mgmtGet(ctx, http, "/teams/" + teamStr2 + "/list_members", Json {})
+    }
+    team := probeResult("team", [pMembers], teamRes)
+
+    return Json {
+        checks: [inventory, deployment, team],
+        identity: "" + deployments.length + " deployment(s)"
+    }
+}

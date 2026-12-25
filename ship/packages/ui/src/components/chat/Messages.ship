@@ -1,0 +1,122 @@
+import { jsonField, jsonArrayItems, jsonSubArray } from "std/json"
+import { includes } from "std/collections"
+import { Questions, SecretRequest } from "./Questions"
+
+func ToolCall(item: string, busy: bool, working: string, resolve: (action: string, id: string, value: string) => void) {
+    var owner = ""
+    var details = false
+    status := jsonField(item,"status")
+    id := jsonField(item,"id")
+    current := jsonField(item,"key") + "/" + status
+    pending := status == "pending"
+    if owner != current { owner = current; details = pending }
+    label := pending ? (working == "approve" ? "Running…" : working == "reject" ? "Rejecting…" : "Pending approval") : status == "approved" ? "Running…" : status == "rejected" ? "Rejected" : status == "errored" ? "Errored" : "Done"
+    tone := pending && working == "" ? "text-warning" : status == "rejected" || status == "errored" ? "text-danger" : status == "executed" ? "text-success" : "text-on-surface-muted"
+    return (
+        <div class="border border-border rounded-lg bg-surface-overlay text-xs flex flex-col shrink-0">
+            <div class="px-3 py-2 flex items-center justify-between gap-2">
+                <span class="font-mono text-on-surface-secondary truncate">{jsonField(item,"name")}</span>
+                <span class={tone}>{label}</span>
+            </div>
+            {jsonField(item,"summary") != "" ? (
+                <span class="mx-3 mb-2 whitespace-pre-wrap break-words rounded border border-border bg-surface-sunken px-2 py-1.5 font-mono text-[11px] text-on-surface-secondary">{jsonField(item,"summary")}</span>
+            ) : null}
+            {pending ? (
+                <div class="flex gap-2 px-3 pb-2">
+                    <button class="px-2.5 py-1 font-medium bg-emerald-600 hover:bg-emerald-500 text-white rounded disabled:opacity-50" disabled={busy}
+                        onClick={() => { resolve("approve",id,"") }}>Approve</button>
+                    <button class="px-2.5 py-1 font-medium bg-red-600 hover:bg-red-500 text-white rounded disabled:opacity-50" disabled={busy}
+                        onClick={() => { resolve("reject",id,"") }}>Reject</button>
+                </div>
+            ) : null}
+            <button ariaExpanded={details} class="border-t border-border flex items-center gap-1 px-3 py-1.5 text-on-surface-faint hover:text-on-surface"
+                onClick={() => { details = !details }}>
+                <icon name={details ? "chevron-down" : "chevron-right"} class="size-3" /><span>Details</span>
+            </button>
+            {details ? (
+                <div class="flex flex-col px-3 pb-2 gap-2 text-on-surface-muted">
+                    <span class="text-on-surface-faint">Input</span>
+                    {jsonField(item,"fields") != "" ? (<span class="font-mono text-[11px] whitespace-pre-wrap break-words">{jsonField(item,"fields")}</span>) : null}
+                    {jsonSubArray(item,"blocks").map((part) => (
+                        <div class="flex flex-col gap-1">
+                            <span class="text-on-surface-faint">{jsonField(part,"key")}</span>
+                            <div class="max-h-96 overflow-auto"><span class="font-mono text-[11px] whitespace-pre-wrap break-words">{jsonField(part,"text")}</span></div>
+                        </div>
+                    ))}
+                    {jsonField(item,"result") != "" ? (
+                        <div class="flex flex-col gap-1">
+                            <span class="text-on-surface-faint">{jsonField(item,"isError") == "true" ? "Result (error)" : "Result"}</span>
+                            <span class="font-mono text-[11px] whitespace-pre-wrap break-words">{jsonField(item,"result")}</span>
+                        </div>
+                    ) : null}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func ToolProgress(tool: string) {
+    done := jsonField(tool,"done") == "true"
+    return (
+        <div class="border border-border rounded-lg px-3 py-1.5 text-xs bg-surface-overlay flex items-center justify-between">
+            <span class="font-mono text-on-surface-secondary">{jsonField(tool,"name")}</span>
+            <span class={done ? "text-success" : "text-on-surface-muted"}>{done ? "Done" : "Running…"}</span>
+        </div>
+    )
+}
+
+func ChatContent(item: string, busy: bool, working: string, sleepIds: string[], resolve: (action: string, id: string, value: string) => void) {
+    kind := jsonField(item,"kind")
+    if kind == "text" { return <markdown key={jsonField(item,"key")} text={jsonField(item,"text")} /> }
+    if kind == "progress" { return <ToolProgress tool={item} /> }
+    if kind == "sleep" {
+        if includes(sleepIds,jsonField(item,"key")) { return <div class="hidden" /> }
+        return <span class="text-xs text-on-surface-faint italic">{"Slept " + jsonField(item,"seconds") + " seconds"}</span>
+    }
+    if kind == "questions" { return <Questions item={item} busy={busy} working={working != ""} resolve={resolve} /> }
+    if kind == "secret" { return <SecretRequest item={item} busy={busy} working={working != ""} resolve={resolve} /> }
+    return <ToolCall item={item} busy={busy} working={working} resolve={resolve} />
+}
+
+func UserMessage(text: string) {
+    return (
+        <div class="flex justify-end shrink-0">
+            <div class="relative max-w-[75%] rounded-2xl rounded-br-md bg-accent text-on-accent px-4 py-2 text-sm whitespace-pre-wrap break-words">
+                <div ariaHidden class="absolute right-0 bottom-0 size-[22px] rounded-md bg-accent" />
+                <span class="relative">{text}</span>
+            </div>
+        </div>
+    )
+}
+
+export func MessageList(view: string, loading: bool, busy: bool, replying: bool, user: string, streaming: string, tools: string, issue: string,
+    action: string, request: string, sleepIds: string[], seconds: number, retry: () => void, resolve: (action: string, id: string, value: string) => void) {
+    rows := jsonSubArray(view,"rows")
+    return (
+        <div class="max-w-3xl w-full mx-auto flex flex-col gap-3 shrink-0 py-4">
+            {loading ? (<span class="text-sm text-on-surface-muted">Loading…</span>) : null}
+            {rows.map((row) => (
+                <div class="flex flex-col gap-2 shrink-0">
+                    {jsonField(row,"user") == "true" ? (<UserMessage text={jsonField(row,"text")} />) :
+                        jsonSubArray(row,"parts").map((item) => (
+                            <ChatContent item={item} busy={busy} sleepIds={sleepIds} resolve={resolve}
+                                working={request == jsonField(item,"id") ? action : ""} />
+                        ))
+                    }
+                </div>
+            ))}
+            {user != "" ? (<UserMessage text={user} />) : null}
+            {replying || streaming != "" ? (
+                <div class="flex flex-col gap-2">
+                    {streaming != "" ? (<markdown key="stream" text={streaming} />) : null}
+                    {jsonArrayItems(tools).map((tool) => (<ToolProgress tool={tool} />))}
+                    {replying && streaming == "" && tools == "[]" ? (<span role="status" class="text-on-surface-faint text-sm animate-pulse">Thinking…</span>) : null}
+                </div>
+            ) : null}
+            {seconds > 0 ? (<span role="status" class="text-on-surface-faint text-sm animate-pulse">{"Sleeping " + seconds + (seconds == 1 ? " second…" : " seconds…")}</span>) : null}
+            {issue != "" ? (<span role="alert" class="text-danger text-sm whitespace-pre-wrap">{issue}</span>) : null}
+            {jsonField(view,"error") != "" ? <button class="text-sm text-on-surface-secondary hover:underline self-start" disabled={busy} onClick={retry}>Retry</button> : null}
+            <div ariaHidden class="h-0 shrink-0" />
+        </div>
+    )
+}

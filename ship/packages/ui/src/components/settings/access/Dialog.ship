@@ -1,0 +1,156 @@
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { readJson } from "std/json"
+import { uuid } from "std/crypto"
+import { Workspace } from "../../../state/Workspace"
+import { settingsHost, writeSettings } from "../operations"
+import { enrollmentCommand, registration } from "./bastionData"
+import { EnrollmentDialog, RegistrationDialog } from "./Enrollment"
+import { Revoke } from "./Revoke"
+import { removeAccess } from "./requests"
+
+func canManage(grants: string[], section: string) bool {
+    if section != "bastions" && section != "ssh-host-keys" { return false }
+    resource := section == "bastions" ? "bastions" : "accounts"
+    return hasOrgPermission(grants,resource + ":read") && hasOrgPermission(grants,resource + ":write")
+}
+
+export func openAccessDialog(app: Workspace, scope: string, section: string, request: Json) {
+    if app.dialog.scope != scope || app.dialog.kind != "" || !canManage(app.session.grants,section) { return }
+    create := request.flag("create")
+    source := request.get("row")
+    if (create && section != "bastions") || (!create && source.text("id") == "") { return }
+    row := Json { id: source.text("id"), name: source.text("name"), host: source.text("host"), port: source.text("port"), fingerprint: source.text("fingerprint") }
+    app.dialog.instance = uuid()
+    app.dialog.payload = Json { org: app.session.orgId, section, create, row }.encode()
+    app.dialog.kind = "access-settings"
+}
+
+// Only the original selection lives in workspace state. The enrollment
+// command stays inside this dialog instance until it is dismissed.
+export func AccessDialog(app: Workspace, instance: string) {
+    var owner = ""
+    var name = ""
+    var issue = ""
+    var command = ""
+    request := readJson(app.dialog.payload)
+    section := request.text("section")
+    row := request.get("row")
+    host := settingsHost(app.session.orgId,app.session.token,app.session.revision,app.settings.revision,app.session.grants)
+    if owner != instance {
+        owner = instance
+        name = ""; issue = ""; command = ""
+    }
+    close := () => {
+        if app.dialog.instance != instance || app.dialog.busy { return }
+        command = ""; name = ""; issue = ""
+        app.dialog.kind = ""; app.dialog.payload = ""; app.dialog.instance = ""
+    }
+    if host.org != request.text("org") || !canManage(host.grants,section) {
+        close()
+        return <div class="hidden" />
+    }
+    submit := () => {
+        if app.dialog.instance != instance || app.dialog.busy || command != "" || !canManage(app.session.grants,section) { return }
+        create := section == "bastions" && request.flag("create")
+        draft := create ? registration(name) : Json {}
+        issue = draft.text("error")
+        if issue != "" { return }
+        target := host
+        collection := section
+        id := row.text("id")
+        app.dialog.busy = true
+        spawn (() => {
+            var result = Json {}
+            if create { result = writeSettings(target,"POST","/bastions",draft.encode()) }
+            else { result = Json { error: removeAccess(target,collection,id) } }
+            if app.dialog.instance != instance || owner != instance { return }
+            app.dialog.busy = false
+            if target.org != app.session.orgId || !canManage(app.session.grants,collection) { close(); return }
+            issue = result.text("error")
+            if issue != "" { return }
+            app.settings.revision = app.settings.revision + 1
+            if !create { close(); return }
+            command = enrollmentCommand(cloudBaseUrl(),result.text("token"))
+            if command == "" { issue = "The server did not return a valid enrollment token. Check the bastion list before retrying." }
+        })()
+    }
+    if command != "" { return <EnrollmentDialog command={command} close={close} /> }
+    if request.flag("create") {
+        return <RegistrationDialog name={name} issue={issue} busy={app.dialog.busy} edit={(value: string) => { name = value; issue = "" }} submit={submit} close={close} />
+    }
+    return <Revoke row={row} pin={section == "ssh-host-keys"} busy={app.dialog.busy} problem={issue} confirm={submit} close={close} />
+}
+
+[cfg(test)]
+mod tests {
+    import { createLogin } from "@infrawrench/ship-ui-core/auth/desktop"
+    import { contains } from "std/str"
+    import { assert, assertEq, assertNe } from "std/testing"
+    import { AccountState } from "../../../state/AccountState"
+    import { DashboardState } from "../../../state/DashboardState"
+    import { DialogState } from "../../../state/DialogState"
+    import { NavState } from "../../../state/NavState"
+    import { SessionState } from "../../../state/SessionState"
+
+    [test]
+    func dialogs_reject_stale_navigation_and_never_retain_unrelated_row_fields() {
+        app := Workspace {
+            desktop: false,
+            initialOrg: "example",
+            resources: [],
+            pings: [],
+            session: SessionState {
+                entry: "",
+                entryOrg: "",
+                login: createLogin(),
+                orgId: "example",
+                orgName: "Example",
+                token: "",
+                locale: "en-US",
+                shellInstalled: false,
+                restoreBrowser: false,
+                grants: ["\"accounts:read\""]
+            },
+            nav: NavState {
+                route: "/",
+                tabs: [],
+                recentScope: "",
+                recentTabs: []
+            },
+            dashboard: DashboardState { rows: [] },
+            account: AccountState { rows: [], scope: "example" },
+            dialog: DialogState { scope: "active" }
+        }
+        request := Json {
+            row: Json {
+                id: "pin",
+                port: 22,
+                host: "example.invalid",
+                internalNote: "omit"
+            }
+        }
+
+        openAccessDialog(app, "active", "ssh-host-keys", request)
+        assertEq(app.dialog.kind, "")
+
+        app.session.grants = ["\"accounts:read\"", "\"accounts:write\""]
+        openAccessDialog(app, "previous", "ssh-host-keys", request)
+        openAccessDialog(app, "active", "ssh-host-keys", Json { create: true })
+        openAccessDialog(app, "active", "ssh-host-keys", Json { row: Json {} })
+        assertEq(app.dialog.kind, "")
+
+        openAccessDialog(app, "active", "ssh-host-keys", request)
+        assertEq(app.dialog.kind, "access-settings")
+        row := readJson(app.dialog.payload).get("row")
+        assertEq(row.text("id"), "pin")
+        assertEq(row.text("port"), "22")
+        assertEq(row.text("host"), "example.invalid")
+        assert(!contains(app.dialog.payload, "internalNote"))
+
+        inst := app.dialog.instance
+        assertNe(inst, "")
+        openAccessDialog(app, "active", "ssh-host-keys", Json { row: Json { id: "second" } })
+        assertEq(app.dialog.instance, inst)
+    }
+}

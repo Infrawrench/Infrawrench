@@ -1,0 +1,399 @@
+import { includes, slice } from "std/collections"
+import { fromBase64, utf8 } from "std/bytes"
+import { jsonValue } from "std/json"
+import { max, trunc } from "std/math"
+import { testPattern } from "std/regex"
+import { contains, indexOf, join, len, replace, split, startsWith, substring, trim, trimEndChars } from "std/str"
+
+// The scripts that run a cloud job on a machine, the same for every provider.
+// The bootstrap is what the machine starts with, so it holds nothing secret
+// but a token good for one fetch of the job script; the job script holds what
+// the job is lent and is never kept.
+
+export func ciJobTokenHeader() string { return "X-Infrawrench-Ci-Job" }
+
+func shq(value: string) string { return "'" + replace(value, "'", "'\\''") + "'" }
+
+func b64(value: string) string { return utf8(value).base64() }
+
+// `install` is false for a machine that outlives the job: its packages are
+// its owner's, so there the job fails naming what is missing.
+export func bootstrapScript(callbackUrl: string, token: string, install: bool) string {
+    header := ciJobTokenHeader() + ": $IWCI_TOKEN"
+    var out = [
+        "#!/bin/sh",
+        "# Infrawrench CI: fetch this job from Infrawrench and run it.",
+        "umask 077",
+        "IWCI_CB=" + shq(callbackUrl),
+        "IWCI_TOKEN=" + shq(token),
+        "_has() { command -v \"$1\" >/dev/null 2>&1; }",
+        "_post() {",
+        "  if _has curl; then curl -fsS -m 30 -o /dev/null -H \"" + header + "\" -H \"Content-Type: application/octet-stream\" --data-binary \"$2\" \"$IWCI_CB/$1\" 2>/dev/null",
+        "  elif _has wget; then wget -q -T 30 -O /dev/null --header \"" + header + "\" --header \"Content-Type: application/octet-stream\" --post-data \"$2\" \"$IWCI_CB/$1\" 2>/dev/null",
+        "  fi",
+        "}",
+        "_give_up() {",
+        "  echo \"Infrawrench CI: $1\" >&2",
+        "  _post \"log?stream=stderr\" \"[infrawrench] $1",
+        "\"",
+        "  _post \"finish?status=error&exit=0&timed_out=0\" \"\"",
+        "  exit 127",
+        "}",
+        "need=\"\"",
+        "for t in bash curl tar gzip base64; do _has \"$t\" || need=\"$need $t\"; done",
+        "if [ -n \"$need\" ]; then"
+    ]
+    if install {
+        for line in [
+            // Only what is missing: a package that conflicts with one the
+            // image has (curl beside curl-minimal) would fail the rest too.
+            "  if [ \"$(id -u)\" = 0 ]; then",
+            "    pk=\"\"",
+            "    for t in $need; do case \"$t\" in base64) pk=\"$pk coreutils\" ;; curl) pk=\"$pk curl ca-certificates\" ;; *) pk=\"$pk $t\" ;; esac; done",
+            "    if _has apt-get; then apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pk",
+            "    elif _has apk; then apk add --no-cache $pk",
+            "    elif _has dnf; then dnf install -y -q $pk",
+            "    elif _has microdnf; then microdnf install -y $pk",
+            "    elif _has yum; then yum install -y -q $pk",
+            "    elif _has zypper; then zypper -n -q install $pk",
+            "    elif _has pacman; then pacman -Sy --noconfirm --needed $pk",
+            "    fi >/dev/null 2>&1",
+            "  fi"
+        ] { out.push(line) }
+    }
+    out.push("  missing=\"\"")
+    out.push("  for t in $need; do _has \"$t\" || missing=\"$missing $t\"; done")
+    out.push(install
+        ? "  [ -z \"$missing\" ] || _give_up \"This machine has no$missing, and Infrawrench could not install it. A cloud job needs bash, curl, tar, gzip and base64: use an image that has them, or one where the job is root and apt, apk, dnf, yum, zypper or pacman can install them.\""
+        : "  [ -z \"$missing\" ] || _give_up \"This host has no$missing. A cloud job needs bash, curl, tar, gzip and base64: install them on the host.\"")
+    for line in [
+        "fi",
+        "i=0",
+        // Its own file: a reused host may run several jobs at once.
+        "F=$(mktemp \"${TMPDIR:-/tmp}/iwci-job.XXXXXX\") || exit 1",
+        "while [ \"$i\" -lt 30 ]; do",
+        "  if curl -fsS -m 60 -H \"" + header + "\" -o \"$F\" \"$IWCI_CB/script\"; then exec bash \"$F\"; fi",
+        "  i=$((i + 1))",
+        "  sleep 10",
+        "done",
+        "exit 1",
+        ""
+    ] { out.push(line) }
+    return join(out, "\n")
+}
+
+// Stand for the job's root and its home in values, filled in on the machine.
+const ROOT = "@@IWCI_ROOT@@"
+const HOME = "@@IWCI_HOME@@"
+
+func managerCommands(manager: string) string {
+    return match manager { "apt" => "apt-get", "apk" => "apk", "dnf" => "dnf|microdnf|yum", "zypper" => "zypper", "pacman" => "pacman", _ => "" }
+}
+
+func machineNames(arch: string) string {
+    return match arch { "x86_64" => "x86_64|amd64", "aarch64" => "aarch64|arm64", _ => "" }
+}
+
+func plainWord(text: string) bool { return testPattern("^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$", "", text) }
+
+// The lines that put the declared tools on the machine. A declaration is
+// checked again before it goes into a script that may run as root.
+func toolLines(tools: Json[], isolate: bool) string[] {
+    var seen: string[] = []
+    var out: string[] = []
+    for tool in tools {
+        command := tool.text("command")
+        if !plainWord(command) || includes(seen, command) { continue }
+        seen.push(command)
+        var packages: string[] = []
+        for manager in tool.get("packages").keys() {
+            name := tool.get("packages").get(manager)
+            if managerCommands(manager) != "" && name.kind() == "string" && plainWord(name.asText()) { packages.push(managerCommands(manager) + ") _pkg " + shq(name.asText()) + " ;;") }
+        }
+        var downloads: string[] = []
+        for arch in tool.get("downloads").keys() {
+            one := tool.get("downloads").get(arch)
+            if machineNames(arch) != "" && testPattern("^https:\\/\\/[^\\s'\"\\\\]+$", "", one.text("url")) && testPattern("^[0-9a-f]{64}$", "", one.text("sha256")) {
+                downloads.push(machineNames(arch) + ") _dl " + shq(command) + " " + shq(one.text("url")) + " " + shq(one.text("sha256")) + " ;;")
+            }
+        }
+        has := "command -v " + shq(command) + " > /dev/null 2>&1"
+        out.push("if ! " + has + "; then")
+        // A reused host's packages are its owner's.
+        if packages.length > 0 && !isolate { out.push("  if [ \"$(id -u)\" = 0 ]; then case \"$_PM\" in " + join(packages, " ") + " esac; fi") }
+        if downloads.length > 0 { out.push("  " + has + " || case \"$(uname -m)\" in " + join(downloads, " ") + " esac") }
+        ending := packages.length > 0 && downloads.length == 0
+            ? (isolate ? ": install it on the host." : ": it comes from the image's packages, which takes a job that is root and apt, apk, dnf, yum, zypper or pacman. Use an image that has it.")
+            : "."
+        out.push("  " + has + " || _note " + shq("This machine has no " + command + ", which what the job is lent is used with, and Infrawrench could not put it here" + ending))
+        out.push("fi")
+    }
+    if out.length == 0 { return out }
+    var all = [
+        "_PM=\"\"; for m in apt-get apk dnf microdnf yum zypper pacman; do if command -v \"$m\" > /dev/null 2>&1; then _PM=\"$m\"; break; fi; done",
+        "_pkg() {",
+        "  case \"$_PM\" in",
+        "    apt-get) apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \"$@\" ;;",
+        "    apk) apk add --no-cache \"$@\" ;;",
+        "    dnf|yum) \"$_PM\" install -y -q \"$@\" ;;",
+        "    microdnf) microdnf install -y \"$@\" ;;",
+        "    zypper) zypper -n -q install \"$@\" ;;",
+        "    pacman) pacman -Sy --noconfirm --needed \"$@\" ;;",
+        "    *) return 1 ;;",
+        "  esac > /dev/null 2>&1 < /dev/null",
+        "}",
+        // A download is used only when it is the file its declaration pinned.
+        "_dl() {",
+        "  local part=\"$W/bin/.$1.part\" sum",
+        "  curl -fsSL -m 600 -o \"$part\" \"$2\" 2> /dev/null || { rm -f \"$part\"; return 1; }",
+        "  sum=$( { sha256sum \"$part\" 2> /dev/null || shasum -a 256 \"$part\" 2> /dev/null; } | cut -d \" \" -f 1)",
+        "  if [ \"$sum\" = \"$3\" ]; then chmod 755 \"$part\" && mv \"$part\" \"$W/bin/$1\"; else rm -f \"$part\"; _note \"The download of $1 was not the file Infrawrench expects (its SHA-256 differs), so it was not used.\"; return 1; fi",
+        "}"
+    ]
+    for line in out { all.push(line) }
+    return all
+}
+
+// `whole` where it stands as a path of its own, as `with`.
+func movePath(value: string, whole: string, onto: string) string {
+    var out = ""
+    var done = 0
+    var at = 0
+    for true {
+        found := indexOf(substring(value, at, len(value)), whole)
+        if found < 0 { return out + substring(value, done, len(value)) }
+        start := at + found
+        end := start + len(whole)
+        opens := start == 0 || (start > done && testPattern("^[\\s:=\"']$", "", substring(value, start - 1, start)))
+        closes := end == len(value) || testPattern("^[\\s:\"'/]$", "", substring(value, end, end + 1))
+        if opens && closes {
+            out = out + substring(value, done, start) + onto
+            done = end
+            at = end
+        } else {
+            at = start + 1
+        }
+    }
+    return out
+}
+
+func underHome(path: string) bool { return path == "/root" || startsWith(path, "/root/") }
+
+// An absolute path as the job sees it: under the job's home (for `/root/...`)
+// or under its root, which is empty when the job needs none.
+func placed(path: string) string { return underHome(path) ? "\"$LH\"" + shq(substring(path, 5, len(path))) : "\"$R\"" + shq(path) }
+
+func rooted(value: string, cloneInto: string) string {
+    home := movePath(value, "/root", HOME)
+    return cloneInto != "" && cloneInto != "/" ? movePath(home, cloneInto, ROOT + cloneInto) : home
+}
+
+func folderOf(path: string) string {
+    parts := split(path, "/")
+    dir := join(slice(parts, 0, parts.length - 1), "/")
+    return dir != "" ? dir : "/"
+}
+
+// The script the callback serves the machine. Holds secrets: never log it.
+// input: {callbackUrl, token, proxyUrl, name, script, cwd, cloneInto,
+// timeoutSecs, changes, env, files, inputsUrl, artifacts, isolate, tools}
+export func jobScript(input: Json) string {
+    isolate := input.flag("isolate")
+    clones := input.get("cloneInto").kind() == "string"
+    cloneInto := input.text("cloneInto")
+    cwd := input.text("cwd")
+    anchor := clones ? cloneInto : cwd
+    tools := toolLines(input.rows("tools"), isolate)
+    var lendsSsh = false
+    for file in input.rows("files") { if startsWith(file.text("path"), "/root/.ssh/") { lendsSsh = true } }
+    var lines = [
+        "#!/bin/bash",
+        "# Infrawrench CI cloud job " + replace(replace(input.text("name"), "\r", " "), "\n", " ") + ". Holds the job's secrets.",
+        "rm -f -- \"$0\"",
+        "set -u",
+        "umask 077",
+        "IWCI_CB=" + shq(input.text("callbackUrl")),
+        "IWCI_H=" + shq(ciJobTokenHeader() + ": " + input.text("token")),
+        "IWCI_PROXY=" + shq(trimEndChars(input.text("proxyUrl"), "/")),
+        "W=$(mktemp -d \"${TMPDIR:-/tmp}/iwci.XXXXXX\")",
+        "mkdir -p \"$W/bin\"",
+        // The user's own home, whatever HOME says: the one OpenSSH reads.
+        "P=$(unset HOME; echo ~)"
+    ]
+    if isolate {
+        lines.push("if [ -n \"${IWCI_WORK:-}\" ]; then R=\"$IWCI_WORK/job\"; else R=$(mktemp -d \"${TMPDIR:-/tmp}/iwci-root.XXXXXX\"); export HOME=\"$R/home\"; fi; mkdir -p \"$R\" \"$HOME\"")
+        lines.push("LH=\"$HOME\"")
+    } else {
+        lines.push("R=\"\"")
+        // Where `/root` lands: the user's own home, or HOME, or a temporary
+        // one, whichever can be written first.
+        lines.push("if [ \"$P\" != / ] && mkdir -p \"$P\" 2> /dev/null && [ -w \"$P\" ]; then LH=\"$P\"")
+        lines.push("elif [ -n \"${HOME:-}\" ] && [ \"$HOME\" != / ] && mkdir -p \"$HOME\" 2> /dev/null && [ -w \"$HOME\" ]; then LH=\"$HOME\"")
+        lines.push("else LH=\"$W/home\"; mkdir -p \"$LH\"; fi")
+        // A job that cannot write where it starts gets a root of its own.
+        lines.push("if ! { mkdir -p " + shq(anchor) + " 2> /dev/null && [ -w " + shq(anchor) + " ]; }; then R=\"$W/root\"; mkdir -p \"$R\"; fi")
+    }
+    for line in [
+        // A value from the claim, with the job's root and home put in place.
+        "_val() { local v; v=\"$(printf %s \"$1\" | base64 -d; echo x)\"; v=\"${v%x}\"; v=\"${v//" + ROOT + "/$R}\"; printf %s \"${v//" + HOME + "/$LH}\"; }",
+        ": > \"$W/stdout\"; : > \"$W/stderr\"; echo 0 > \"$W/off.stdout\"; echo 0 > \"$W/off.stderr\"",
+        // Relays what each stream gained since the last call; nothing to send
+        // for 30 seconds sends a heartbeat. A 409 or 404 means the runner
+        // ended the job (cancelled, lost, timed out): stop.
+        "_call() {",
+        "  curl -sS -m 60 -o /dev/null -w \"%{http_code}\" -X POST -H \"$IWCI_H\" -H \"Content-Type: application/octet-stream\" --data-binary @\"$2\" \"$IWCI_CB/$1\" 2>/dev/null || echo 000",
+        "}",
+        "_flush() {",
+        "  local s off size n code sent=0",
+        "  for s in stdout stderr; do",
+        "    off=$(cat \"$W/off.$s\"); size=$(wc -c < \"$W/$s\")",
+        "    while [ \"$size\" -gt \"$off\" ]; do",
+        "      n=$((size - off)); [ \"$n\" -gt 524288 ] && n=524288",
+        "      tail -c +$((off + 1)) \"$W/$s\" | head -c \"$n\" > \"$W/chunk.$s\"",
+        "      code=$(_call \"log?stream=$s\" \"$W/chunk.$s\")",
+        "      case \"$code\" in",
+        "        2*) off=$((off + n)); echo \"$off\" > \"$W/off.$s\"; sent=1 ;;",
+        "        404|409) touch \"$W/stop\"; return ;;",
+        "        *) break ;;",
+        "      esac",
+        "    done",
+        "  done",
+        "  if [ \"$sent\" = 1 ]; then date +%s > \"$W/beat\"; return; fi",
+        "  if [ $(( $(date +%s) - $(cat \"$W/beat\" 2>/dev/null || echo 0) )) -ge 30 ]; then",
+        "    : > \"$W/empty\"; code=$(_call log \"$W/empty\")",
+        "    case \"$code\" in 2*) date +%s > \"$W/beat\" ;; 404|409) touch \"$W/stop\" ;; esac",
+        "  fi",
+        "}",
+        "_note() { printf \"[infrawrench] %s\\n\" \"$*\" >> \"$W/stderr\"; }",
+        // Ends the job: one last flush, then how it went, with $IWCI_OUTPUT on
+        // the first line (base64) and `git status --porcelain` after it.
+        "_finish() {",
+        "  local status=\"$1\" code=\"$2\" timed=\"$3\"",
+        "  touch \"$W/done\"; [ -n \"${RELAY:-}\" ] && wait \"$RELAY\" 2>/dev/null",
+        "  _flush",
+        "  { base64 < \"$W/output\" 2>/dev/null | tr -d \"\\n\"; echo; cat \"$W/changes\" 2>/dev/null; } > \"$W/finish\"",
+        // A job's own root goes before the report, so nothing of the job
+        // outlives what the executor is told.
+        "  [ -n \"$R\" ] && rm -rf \"$R\"",
+        "  _call \"finish?status=$status&exit=$code&timed_out=$timed\" \"$W/finish\" > /dev/null",
+        "  rm -rf \"$W\"",
+        "  exit 0",
+        "}",
+        "_fail() { _note \"$1\"; _finish error 0 0; }",
+        ": > \"$W/output\"",
+        "( while [ ! -e \"$W/done\" ] && [ ! -e \"$W/stop\" ]; do sleep 2; _flush; done ) &",
+        "RELAY=$!"
+    ] { lines.push(line) }
+    env := input.get("env")
+    for key in env.keys() {
+        if testPattern("^[A-Za-z_][A-Za-z0-9_]*$", "", key) { lines.push("export " + key + "=\"$(_val " + shq(b64(rooted(env.text(key), cloneInto))) + ")\"") }
+    }
+    for file in input.rows("files") {
+        path := file.text("path")
+        if !startsWith(path, "/") || contains(path, "\n") { continue }
+        mode := testPattern("^[0-7]{3,4}$", "", file.text("mode")) ? file.text("mode") : "600"
+        dir := placed(folderOf(path))
+        // A directory made for it is the job's alone; one that is there keeps its mode.
+        lines.push("{ [ -d " + dir + " ] || install -d -m 700 " + dir + "; } && _val " + shq(b64(rooted(file.text("content"), cloneInto))) + " > " + placed(path) + " && chmod " + mode + " " + placed(path) + " || _fail " + shq("could not write " + path))
+    }
+    if tools.length > 0 || lendsSsh {
+        // After the job's own `env:`, which may set PATH.
+        lines.push("export PATH=\"$W/bin:$PATH\"")
+        for line in tools { lines.push(line) }
+    }
+    if lendsSsh {
+        for line in [
+            // OpenSSH reads `~/.ssh/config` from the user's own home, not HOME.
+            // Where the lent one is somewhere else, the job's `ssh`, `scp` and
+            // `sftp` are told where, so the entries work as they are written.
+            "if [ \"$LH\" != \"$P\" ] && [ -e \"$LH/.ssh/config\" ]; then",
+            "  for t in ssh scp sftp; do",
+            "    real=$(command -v \"$t\" 2> /dev/null) || continue",
+            "    printf '#!/bin/bash\\nexec %q -F %q \"$@\"\\n' \"$real\" \"$LH/.ssh/config\" > \"$W/bin/.$t\" && chmod 755 \"$W/bin/.$t\" && mv \"$W/bin/.$t\" \"$W/bin/$t\"",
+            "  done",
+            "fi"
+        ] { lines.push(line) }
+    }
+    if cloneInto != "" {
+        into := placed(cloneInto)
+        // The token goes to the callback only: the archive link it answers is
+        // fetched without it, so a redirect never carries it to GitHub.
+        lines.push("SRC=$(curl -fsS -m 60 -H \"$IWCI_H\" -o /dev/null -w \"%{redirect_url}\" \"$IWCI_CB/source\") && [ -n \"$SRC\" ] && mkdir -p " + into + " && curl -fsSL -m 600 \"$SRC\" | tar -xzf - --strip-components=1 -C " + into + " || _fail \"could not fetch the commit\"")
+        if input.text("changes") == "fail" {
+            lines.push("if command -v git > /dev/null; then (cd " + into + " && git init -q && git add -A && git -c user.name=iwci -c user.email=ci@localhost commit -qm base) > /dev/null 2>&1; fi")
+        }
+    } else {
+        // Without a clone nothing else makes the directory the job starts in.
+        lines.push("mkdir -p " + placed(cwd) + " 2> /dev/null")
+    }
+    if input.text("inputsUrl") != "" {
+        lines.push("curl -fsS -m 1800 \"$IWCI_PROXY\"" + shq(input.text("inputsUrl")) + " | tar -xf - -C \"${R:-/}\" || _fail \"could not fetch the artifacts of the jobs it needs\"")
+    }
+    for line in [
+        "export IWCI_OUTPUT=\"$W/output\"",
+        "printf %s " + shq(b64(input.text("script"))) + " | base64 -d > \"$W/run.sh\"",
+        "cd " + placed(cwd) + " || _fail " + shq("no such directory: " + cwd),
+        "if command -v timeout > /dev/null; then T=\"timeout -k 10 " + max(1, trunc(input.num("timeoutSecs"))) + "\"; else T=\"\"; fi",
+        "$T bash -c 'set -euo pipefail; . \"$0\"' \"$W/run.sh\" >> \"$W/stdout\" 2>> \"$W/stderr\" < /dev/null &",
+        "JOB=$!",
+        "while kill -0 \"$JOB\" 2>/dev/null; do",
+        "  if [ -e \"$W/stop\" ]; then kill -TERM \"$JOB\" 2>/dev/null; rm -rf \"$W\"; [ -n \"$R\" ] && rm -rf \"$R\"; exit 0; fi",
+        "  sleep 1",
+        "done",
+        "wait \"$JOB\"; RC=$?",
+        "TIMED=0; [ \"$RC\" = 124 ] && TIMED=1"
+    ] { lines.push(line) }
+    if input.text("changes") == "fail" && cloneInto != "" {
+        into := placed(cloneInto)
+        lines.push("if command -v git > /dev/null && [ -d " + into + "/.git ]; then git -C " + into + " status --porcelain > \"$W/changes\" 2>/dev/null; fi")
+    }
+    paths := input.get("artifacts").get("paths")
+    if paths.kind() == "array" && paths.list().length > 0 {
+        var rel: string[] = []
+        for path in paths.list() {
+            var one = path.asText()
+            for startsWith(one, "/") { one = substring(one, 1, len(one)) }
+            rel.push(shq(one))
+        }
+        lines.push("if [ \"$RC\" = 0 ]; then")
+        lines.push("  set --; for p in " + join(rel, " ") + "; do [ -e \"$R/$p\" ] && set -- \"$@\" \"$p\"; done")
+        lines.push("  if [ \"$#\" -gt 0 ]; then tar -C \"${R:-/}\" -cf - \"$@\" | curl -fsS -m 1800 -T - \"$IWCI_PROXY\"" + shq(input.get("artifacts").text("url")) + " > /dev/null || _note \"could not upload the job's artifacts\"; fi")
+        lines.push("fi")
+    }
+    lines.push("if [ \"$RC\" = 0 ]; then _finish passed 0 0; else _finish failed \"$RC\" \"$TIMED\"; fi")
+    lines.push("")
+    return join(lines, "\n")
+}
+
+func plainBase64(text: string) string {
+    var out = ""
+    for part in split(replace(replace(trim(text), "-", "+"), "_", "/"), "=") {
+        out = part
+        break
+    }
+    rest := len(out) % 4
+    if rest == 1 { out = substring(out, 0, len(out) - 1) }
+    return rest == 2 ? out + "==" : rest == 3 ? out + "=" : out
+}
+
+// What the job script sends when it ends: `$IWCI_OUTPUT` (base64) on the
+// first line, `git status --porcelain` after. {output, changes}
+export func parseFinishBody(body: string) Json {
+    newline := indexOf(body, "\n")
+    first := newline < 0 ? body : substring(body, 0, newline)
+    rest := newline < 0 ? "" : substring(body, newline + 1, len(body))
+    var changes: Json[] = []
+    for line in split(rest, "\n") {
+        if len(line) < 4 { continue }
+        code := substring(line, 0, 2)
+        path := substring(line, 3, len(line))
+        if contains(code, "R") && contains(path, " -> ") {
+            parts := split(path, " -> ")
+            if parts[0] != "" { changes.push(Json { path: parts[0], kind: "deleted" }) }
+            if parts[1] != "" { changes.push(Json { path: parts[1], kind: "added" }) }
+        } else {
+            changes.push(Json { path, kind: code == "??" || contains(code, "A") ? "added" : contains(code, "D") ? "deleted" : "modified" })
+        }
+    }
+    return Json { output: fromBase64(plainBase64(first)).text(), changes: jsonValue(slice(changes, 0, 10000)) }
+}

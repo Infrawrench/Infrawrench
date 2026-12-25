@@ -1,0 +1,200 @@
+import { jsonValue } from "std/json"
+import { split, lastIndexOf, substring, len, toLower } from "std/str"
+import { max } from "std/math"
+import { findMatches } from "std/regex"
+import {
+    fieldString,
+    fieldNumber,
+    fieldBool,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+func sanitizeSecretVar(raw: string) string {
+    lower := toLower(raw)
+    var out = ""
+    n := len(lower)
+    var i = 0
+    for i < n {
+        ch := substring(lower, i, i + 1)
+        matches := findMatches("^[a-z0-9_]$", "", ch).list()
+        out = out + (matches.length > 0 ? ch : "_")
+        i = i + 1
+    }
+    return out
+}
+
+export func mapInfisicalTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    extId := resource.text("externalId")
+
+    if rtId == "project" {
+        name := fieldString(fields, "name")
+        slug := fieldString(fields, "slug")
+        if name == "" || slug == "" { return jsonValue(null) }
+        pType := fieldString(fields, "type")
+        var attributes = Json {
+            name: tfStr(name),
+            slug: tfStr(slug),
+            "type": tfStr(pType != "" ? pType : "secret-manager")
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attributes = attributes.set("description", tfStr(desc)) }
+        if fieldBool(fields, "hasDeleteProtection") {
+            attributes = attributes.set("has_delete_protection", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "infisical_project",
+                name: slug,
+                attributes,
+                importId: extId
+            }
+        }
+    }
+
+    if rtId == "environment" {
+        name := fieldString(fields, "name")
+        slug := fieldString(fields, "slug")
+        projectId := fieldString(fields, "projectId")
+        if name == "" || slug == "" || projectId == "" { return jsonValue(null) }
+        var attributes = Json {
+            project_id: tfStr(projectId),
+            name: tfStr(name),
+            slug: tfStr(slug)
+        }
+        pos := fieldNumber(fields, "position")
+        if pos.kind() == "number" {
+            attributes = attributes.set("position", tfNum(pos.asNum()))
+        }
+        parts := split(extId, "/")
+        envId := parts.length > 1 ? parts[1] : ""
+        projSlug := fieldString(fields, "projectSlug")
+        resName := (projSlug != "" ? projSlug : projectId) + "_" + slug
+        var resObj = Json {
+            "type": "infisical_project_environment",
+            name: resName,
+            attributes
+        }
+        if envId != "" { resObj = resObj.set("importId", jsonValue(envId)) }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "folder" {
+        name := fieldString(fields, "name")
+        path := fieldString(fields, "path")
+        env := fieldString(fields, "environment")
+        projectId := fieldString(fields, "projectId")
+        if name == "" || path == "" || env == "" || projectId == "" { return jsonValue(null) }
+        idx := lastIndexOf(path, "/")
+        parent := substring(path, 0, max(1, idx))
+        if parent == "" { parent = "/" }
+        return Json {
+            resource: Json {
+                "type": "infisical_secret_folder",
+                name: env + path,
+                attributes: Json {
+                    project_id: tfStr(projectId),
+                    environment_slug: tfStr(env),
+                    folder_path: tfStr(parent),
+                    name: tfStr(name)
+                },
+                comments: [
+                    "The provider cannot import folders: the first apply adopts the existing folder by path."
+                ]
+            }
+        }
+    }
+
+    if rtId == "secret" {
+        key := fieldString(fields, "key")
+        env := fieldString(fields, "environment")
+        projectId := fieldString(fields, "projectId")
+        if key == "" || env == "" || projectId == "" { return jsonValue(null) }
+        variable := sanitizeSecretVar("infisical_secret_" + env + "_" + key)
+        folderPath := fieldString(fields, "path")
+        return Json {
+            resource: Json {
+                "type": "infisical_secret",
+                name: env + "_" + key,
+                attributes: Json {
+                    workspace_id: tfStr(projectId),
+                    env_slug: tfStr(env),
+                    folder_path: tfStr(folderPath != "" ? folderPath : "/"),
+                    name: tfStr(key),
+                    value: tfRef("var." + variable)
+                },
+                comments: ["Set var." + variable + " before apply; secret values are never inlined."]
+            },
+            variables: [
+                Json {
+                    name: variable,
+                    description: "Value of Infisical secret " + key + " (" + env + ")",
+                    sensitive: true
+                }
+            ]
+        }
+    }
+
+    if rtId == "machine-identity" {
+        name := fieldString(fields, "name")
+        if name == "" { return jsonValue(null) }
+        role := fieldString(fields, "role")
+        var attributes = Json {
+            name: tfStr(name),
+            org_id: tfRef("var.infisical_org_id"),
+            role: tfStr(role != "" ? role : "no-access")
+        }
+        if fieldBool(fields, "hasDeleteProtection") {
+            attributes = attributes.set("has_delete_protection", tfBool(true))
+        }
+        return Json {
+            resource: Json {
+                "type": "infisical_identity",
+                name,
+                attributes,
+                importId: extId
+            },
+            variables: [
+                Json { name: "infisical_org_id", description: "Infisical organization ID" }
+            ]
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func infisicalTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "infisical",
+            source: "Infisical/infisical",
+            version: "~> 0.16"
+        },
+        providerConfig: Json {
+            host: tfRef("var.infisical_host"),
+            auth: tfBlock(Json {
+                universal: tfBlock(Json {
+                    client_id: tfRef("var.infisical_client_id"),
+                    client_secret: tfRef("var.infisical_client_secret")
+                })
+            })
+        },
+        variables: [
+            Json { name: "infisical_host", description: "Infisical URL, e.g. https://app.infisical.com" },
+            Json { name: "infisical_client_id", description: "Machine identity Universal Auth client ID", sensitive: true },
+            Json { name: "infisical_client_secret", description: "Machine identity Universal Auth client secret", sensitive: true }
+        ],
+        supportedResourceTypeIds: [
+            "project",
+            "environment",
+            "folder",
+            "secret",
+            "machine-identity"
+        ]
+    }
+}

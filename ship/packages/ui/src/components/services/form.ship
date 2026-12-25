@@ -1,0 +1,99 @@
+import { jsonField, jsonSet, jsonQuote, jsonArrayItems } from "std/json"
+import { parseNumber } from "std/math"
+
+export struct FormRow {
+    index: number
+    data: string
+}
+
+export func indexed(items: string[]) FormRow[] {
+    var rows: FormRow[] = []
+    for item in items {
+        rows.push(FormRow { index: rows.length, data: item })
+    }
+    return rows
+}
+
+export func setText(data: string, field: string, value: string) string {
+    return jsonSet(data,field,jsonQuote(value))
+}
+
+export func addItem(array: string, value: string) string {
+    if value == "" { return array }
+    var text = "["
+    for entry in jsonArrayItems(array) {
+        text = text + entry + ","
+    }
+    return text + value + "]"
+}
+
+// Empty is the deletion marker. All other values must be serialized JSON.
+export func replaceItem(array: string, index: number, value: string) string {
+    var text = "["
+    var at = 0
+    for entry in jsonArrayItems(array) {
+        part := at == index ? value : entry
+        if part != "" { text = text + (text == "[" ? "" : ",") + part }
+        at = at + 1
+    }
+    return text + "]"
+}
+
+export func withItem(data: string, field: string, index: number, value: string) string {
+    return jsonSet(data,field,replaceItem(jsonField(data,field),index,value))
+}
+
+export func itemBy(items: string[], key: string, id: string) string {
+    for row in items {
+        if jsonField(row,key) == id { return row }
+    }
+    return ""
+}
+
+export func hasChoice(items: string[], id: string) bool {
+    for item in items {
+        if item == jsonQuote(id) { return true }
+    }
+    return false
+}
+
+// Checkboxes send their resulting state. Keep the declared display order
+// when a selected tier or severity is removed and then selected again.
+export func checkedChoices(items: string[], options: string[], id: string, checked: bool) string {
+    var selected: string[] = []
+    for option in options {
+        if option == id ? checked : hasChoice(items,option) { selected.push(option) }
+    }
+    return Json { selected }.get("selected").encode()
+}
+
+export func toggleChoice(items: string[], id: string) string {
+    var value = "["
+    picked := jsonQuote(id)
+    var exists = false
+    for item in items {
+        if item == picked {
+            exists = true
+        } else {
+            value = value + (value == "[" ? "" : ",") + item
+        }
+    }
+    if !exists { value = value + (value == "[" ? "" : ",") + picked }
+    return value + "]"
+}
+
+export func serviceInput() string {
+    return "w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+}
+
+export func primary() string {
+    return "rounded-lg bg-accent hover:bg-accent-hover px-3 py-1.5 text-sm text-on-accent disabled:opacity-50"
+}
+
+export func secondary() string {
+    return "rounded-lg border border-border bg-surface-raised shadow-card px-3 py-1.5 text-sm text-on-surface hover:border-border-strong disabled:opacity-50"
+}
+
+export func serviceLimit(draft: string, name: string) number {
+    return parseNumber(jsonField(jsonField(draft,"limits"),name))
+}

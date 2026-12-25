@@ -1,0 +1,53 @@
+import { ciAccessRoutes } from "../ci_access"
+import { Domain } from "../types"
+
+export func wave2_ciDomain() Domain { return Domain { name: "wave2_ci", routes: ciAccessRoutes() } }
+
+[cfg(test)]
+mod tests {
+    import { generateKey, jwtSignHs256 } from "std/crypto"
+    import { HttpReply, makeHttpRequest } from "std/http"
+    import { openSql } from "std/sql"
+    import { readJson } from "std/json"
+    import { assert, assertEq } from "std/testing"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addMember, addOrganization, addUser } from "../identity"
+    import { makeApiRouter } from "../router"
+    import { initCoreSchema } from "../schema_sql"
+    import { ApiServices } from "../types"
+    import { wave1_ssh_connectDomain } from "./wave1_ssh_connect"
+
+    [test]
+    func only_the_owner_lends_a_key_and_an_admin_can_stop_it() {
+        services := ApiServices {
+            db: openSql(":memory:", Json {}),
+            production: true,
+            encryptionKey: generateKey(),
+            sessionSecret: "a-test-session-secret-of-some-length",
+            adminEmails: [],
+            baseUrl: "https://app.test",
+            hostServices: HostServices {},
+            nowSec: () => 1800000000
+        }
+        assert(initCoreSchema(services.db) && addOrganization(services, "org", "Org", 1800003600))
+        for name in ["owner", "admin"] {
+            assert(addUser(services, "user_" + name, name + "@app.test", "") && addMember(services, "org", "user_" + name, name))
+        }
+        router := makeApiRouter([wave2_ciDomain(), wave1_ssh_connectDomain()], services)
+        send := (who: string, method: string, path: string, body: Json) => {
+            token := jwtSignHs256(Json { sub: "user_" + who, email: who + "@app.test", exp: 1800000060 }, "a-test-session-secret-of-some-length", Json {})
+            return router.handle(makeHttpRequest(method, "https://app.test/api/org/org" + path, Json { authorization: "Bearer " + token, "content-type": "application/json" }, body.encode()))
+        }
+        first := readJson(send("admin", "POST", "/ssh-keys", Json { name: "laptop" }).bodyText()).text("id")
+        second := readJson(send("owner", "POST", "/ssh-keys", Json { name: "desk" }).bodyText()).text("id")
+        lend := Json { enabled: true, ciName: "deploy", repos: ["a/b"], branchPattern: "main" }
+        assertEq(send("owner", "PUT", "/ci/access/ssh-keys/" + first, lend).status(), 404)
+        lent := readJson(send("admin", "PUT", "/ci/access/ssh-keys/" + first, lend).bodyText()).get("lending")
+        assertEq(lent.text("keyName") + " " + lent.text("ownerName") + " " + lent.get("repos").encode(), "laptop admin@app.test [\"a/b\"]")
+        assert(lent.flag("mine"))
+        assertEq(send("owner", "PUT", "/ci/access/ssh-keys/" + second, lend).status(), 409)
+        assertEq(send("owner", "DELETE", "/ci/access/ssh-keys/" + first, Json {}).status(), 200)
+        assertEq(send("owner", "DELETE", "/ci/access/ssh-keys/" + first, Json {}).status(), 404)
+        assertEq(send("owner", "PUT", "/ci/access/ssh-keys/" + second, lend).status(), 200)
+    }
+}

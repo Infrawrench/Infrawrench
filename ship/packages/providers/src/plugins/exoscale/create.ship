@@ -1,0 +1,1471 @@
+import { jsonValue } from "std/json"
+import { now } from "std/time"
+import {
+    trim, split, len, substring, indexOf, contains, toUpper
+} from "std/str"
+import { round, min } from "std/math"
+import { includes, sorted } from "std/collections"
+import { testPattern } from "std/regex"
+import { dnsContentField, pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedSignedS3Fetch } from "@infrawrench/ship-plugin-base/typed_sigv4"
+import {
+    defaultZone,
+    exoGet,
+    exoPost,
+    exoPut,
+    exoSettle,
+    formZones,
+    byId,
+    intOr,
+    labelsFromText,
+    listValue,
+    trailingId,
+    utf8ToBase64,
+    zonal,
+    zonalExt,
+    strVal,
+    numVal
+} from "./api"
+import {
+    dbaasPath,
+    makeInstance,
+    mapBucket,
+    mapCluster,
+    mapDbaas,
+    mapDbaasDatabase,
+    mapDbaasUser,
+    mapDomain,
+    mapElasticIp,
+    mapInstance,
+    mapNlb,
+    mapNodepool,
+    mapPrivateNetwork,
+    mapSecurityGroup,
+    mapSnapshot,
+    mapVolume,
+    mapVolumeSnapshot,
+    sosEndpoint
+} from "./listers"
+
+func flagForZone(zone: string) string {
+    parts := split(zone, "-")
+    cc := parts.length > 0 ? parts[0] : ""
+    if cc == "ch" { return "🇨🇭" }
+    if cc == "de" { return "🇩🇪" }
+    if cc == "at" { return "🇦🇹" }
+    if cc == "bg" { return "🇧🇬" }
+    if cc == "hr" { return "🇭🇷" }
+    if cc == "es" { return "🇪🇸" }
+    return ""
+}
+
+func cityForZone(zone: string) string {
+    if zone == "ch-gva-2" { return "Geneva" }
+    if zone == "ch-dk-2" { return "Zurich" }
+    if zone == "de-fra-1" { return "Frankfurt" }
+    if zone == "de-muc-1" { return "Munich" }
+    if zone == "at-vie-1" { return "Vienna 1" }
+    if zone == "at-vie-2" { return "Vienna 2" }
+    if zone == "bg-sof-1" { return "Sofia" }
+    if zone == "hr-zag-1" { return "Zagreb" }
+    if zone == "es-mad-1" { return "Madrid" }
+    return zone
+}
+
+func dbaasLabel(name: string) string {
+    if name == "pg" { return "PostgreSQL" }
+    if name == "mysql" { return "MySQL" }
+    if name == "valkey" { return "Valkey" }
+    if name == "kafka" { return "Apache Kafka" }
+    if name == "opensearch" { return "OpenSearch" }
+    if name == "grafana" { return "Grafana" }
+    if name == "clickhouse" { return "ClickHouse" }
+    return ""
+}
+
+func capFirst(s: string) string {
+    if len(s) == 0 { return "" }
+    return toUpper(substring(s, 0, 1)) + substring(s, 1, len(s))
+}
+
+export func zoneOptions(cfg: Json, http: HttpHostServices) Json[] {
+    zones := formZones(cfg, http)
+    var out: Json[] = []
+    for z in zones {
+        var opt = Json { id: z, label: cityForZone(z), location: z }
+        fl := flagForZone(z)
+        if fl != "" { opt = opt.set("flag", jsonValue(fl)) }
+        out.push(opt)
+    }
+    return out
+}
+
+func regionField(regions: Json[]) Json {
+    var defVal = regions.length > 0 ? regions[0].text("id") : ""
+    for r in regions {
+        if r.text("id") == defaultZone() {
+            defVal = defaultZone()
+            break
+        }
+    }
+    return Json {
+        key: "zone",
+        label: "Zone",
+        kind: "region-picker",
+        required: true,
+        regions,
+        defaultValue: defVal
+    }
+}
+
+func compareSizeOptions(a: Json, b: Json) number {
+    diff := a.num("vcpus") - b.num("vcpus")
+    return diff != 0 ? diff : a.num("memoryMb") - b.num("memoryMb")
+}
+
+export func instanceTypeOptions(cfg: Json, http: HttpHostServices) Json[] {
+    res := exoGet(cfg, http, defaultZone(), "/instance-type")
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for t in res.get("body").rows("instance-types") {
+        if t.get("authorized").kind() == "boolean" && !t.flag("authorized") { continue }
+        family := strVal(t.get("family"))
+        var opt = Json {
+            id: strVal(t.get("id")),
+            label: family + "." + strVal(t.get("size")),
+            vcpus: numVal(t.get("cpus")),
+            memoryMb: round(numVal(t.get("memory")) / 1048576),
+            category: capFirst(family)
+        }
+        zonesVal := t.get("zones")
+        if zonesVal.kind() == "array" {
+            var zList: string[] = []
+            for z in zonesVal.list() { zList.push(z.asText()) }
+            opt = opt.set("availableFor", jsonValue(zList))
+        }
+        out.push(opt)
+    }
+    return sorted(out, (a: Json, b: Json) => compareSizeOptions(a, b))
+}
+
+export func templateOptions(cfg: Json, http: HttpHostServices, zone: string) Json[] {
+    pubRes := exoGet(cfg, http, zone, "/template?visibility=public")
+    privRes := exoGet(cfg, http, zone, "/template?visibility=private")
+    var out: Json[] = []
+    if privRes.flag("ok") {
+        for t in privRes.get("body").rows("templates") {
+            out.push(Json {
+                id: strVal(t.get("id")),
+                label: strVal(t.get("name")),
+                category: "My Templates",
+                isOwned: true
+            })
+        }
+    }
+    if pubRes.flag("ok") {
+        for t in pubRes.get("body").rows("templates") {
+            family := strVal(t.get("family"))
+            var opt = Json {
+                id: strVal(t.get("id")),
+                label: strVal(t.get("name")),
+                family,
+                category: family != "" ? capFirst(family) : "Other"
+            }
+            defUser := strVal(t.get("default-user"))
+            if defUser != "" {
+                opt = opt.set("description", jsonValue("User " + defUser))
+            }
+            out.push(opt)
+        }
+    }
+    return out
+}
+
+func securityGroupPolicies(cfg: Json, http: HttpHostServices) Json[] {
+    res := exoGet(cfg, http, defaultZone(), "/security-group")
+    if !res.flag("ok") { return [] }
+    var out: Json[] = []
+    for g in res.get("body").rows("security-groups") {
+        var opt = Json {
+            id: strVal(g.get("id")),
+            label: strVal(g.get("name")),
+            category: "Security groups"
+        }
+        desc := strVal(g.get("description"))
+        if desc != "" { opt = opt.set("description", jsonValue(desc)) }
+        out.push(opt)
+    }
+    return out
+}
+
+func yesNoField(key: string, label: string, defVal: string, description: string) Json {
+    var f = Json {
+        key,
+        label,
+        kind: "select",
+        required: false,
+        defaultValue: defVal,
+        options: [
+            Json { id: "true", label: "Yes" },
+            Json { id: "false", label: "No" }
+        ]
+    }
+    if description != "" { f = f.set("description", jsonValue(description)) }
+    return f
+}
+
+func pickerField(key: string, label: string, typeId: string, outputKey: string, required: bool, description: string) Json {
+    var f = Json {
+        key,
+        label,
+        kind: "resource-picker",
+        required,
+        associationSources: [Json { pluginId: "exoscale", resourceTypeId: typeId, outputKey }],
+        scopeFromFieldKey: "zone"
+    }
+    if description != "" { f = f.set("description", jsonValue(description)) }
+    return f
+}
+
+export func getCreateConfig(cfg: Json, http: HttpHostServices, typeId: string, parentResourceId: string) Json {
+    if typeId == "instance" {
+        regions := zoneOptions(cfg, http)
+        sizes := instanceTypeOptions(cfg, http)
+        images := templateOptions(cfg, http, defaultZone())
+        groups := securityGroupPolicies(cfg, http)
+
+        var defSize = sizes.length > 0 ? sizes[0].text("id") : ""
+        for s in sizes {
+            if s.text("label") == "standard.small" {
+                defSize = s.text("id")
+                break
+            }
+        }
+        var defImg = images.length > 0 ? images[0].text("id") : ""
+        for img in images {
+            if testPattern("Ubuntu 24\\.04 LTS$", "i", img.text("label")) {
+                defImg = img.text("id")
+                break
+            }
+        }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    regionField(regions),
+                    Json {
+                        key: "instanceType",
+                        label: "Type",
+                        kind: "size-picker",
+                        required: true,
+                        sizes,
+                        filterByFieldKey: "zone",
+                        defaultValue: defSize
+                    },
+                    Json {
+                        key: "template",
+                        label: "Template",
+                        kind: "image-picker",
+                        required: true,
+                        images,
+                        defaultValue: defImg
+                    },
+                    Json {
+                        key: "diskGb",
+                        label: "Disk",
+                        kind: "disk-slider",
+                        required: true,
+                        minGb: 10,
+                        maxGb: 1600,
+                        defaultGb: 50,
+                        stepGb: 10
+                    },
+                    Json { key: "sshPublicKey", label: "SSH Key", kind: "ssh-key-picker", required: false },
+                    Json {
+                        key: "securityGroups",
+                        label: "Security Groups",
+                        kind: "policy-picker",
+                        required: false,
+                        policies: groups
+                    },
+                    pickerField("privateNetworkId", "Private Network", "private-network", "networkId", false, ""),
+                    Json {
+                        key: "publicIp",
+                        label: "Public IP",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "inet4",
+                        options: [
+                            Json { id: "inet4", label: "IPv4" },
+                            Json { id: "dual", label: "IPv4 and IPv6" },
+                            Json { id: "none", label: "None (private only)" }
+                        ]
+                    },
+                    Json {
+                        key: "userData",
+                        label: "Cloud-init User Data",
+                        kind: "code",
+                        codeLanguage: "yaml",
+                        required: false
+                    },
+                    Json {
+                        key: "labels",
+                        label: "Labels",
+                        kind: "string-list",
+                        required: false,
+                        addLabel: "Add key=value"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "block-storage" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    regionField(zoneOptions(cfg, http)),
+                    Json {
+                        key: "sizeGb",
+                        label: "Size",
+                        kind: "disk-slider",
+                        required: true,
+                        minGb: 10,
+                        maxGb: 10000,
+                        defaultGb: 50,
+                        stepGb: 10
+                    },
+                    pickerField("instanceId", "Attach to Instance", "instance", "instanceId", false, "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "block-storage-snapshot" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "volumeRef",
+                        label: "Volume",
+                        kind: "resource-picker",
+                        required: true,
+                        associationSources: [Json { pluginId: "exoscale", resourceTypeId: "block-storage", outputKey: "volumeRef" }]
+                    },
+                    Json { key: "name", label: "Name", kind: "text", required: true }
+                ]
+            }
+        }
+    }
+
+    if typeId == "snapshot" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "instanceRef",
+                        label: "Instance",
+                        kind: "resource-picker",
+                        required: true,
+                        associationSources: [Json { pluginId: "exoscale", resourceTypeId: "instance", outputKey: "instanceRef" }]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "template" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    regionField(zoneOptions(cfg, http)),
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "url",
+                        label: "Image URL",
+                        kind: "text",
+                        required: true,
+                        placeholder: "https://…/image.qcow2",
+                        description: "A qcow2 image Exoscale can download"
+                    },
+                    Json { key: "checksum", label: "MD5 Checksum", kind: "text", required: true },
+                    Json { key: "defaultUser", label: "Default User", kind: "text", required: false, defaultValue: "ubuntu" },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == "private-network" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    regionField(zoneOptions(cfg, http)),
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    yesNoField("managed", "Managed (DHCP)", "true", "Exoscale hands out addresses from the range below"),
+                    Json {
+                        key: "startIp",
+                        label: "Start IP",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "10.0.0.10",
+                        showWhen: Json { fieldKey: "managed", fieldValue: "true" }
+                    },
+                    Json {
+                        key: "endIp",
+                        label: "End IP",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "10.0.0.250",
+                        showWhen: Json { fieldKey: "managed", fieldValue: "true" }
+                    },
+                    Json {
+                        key: "netmask",
+                        label: "Netmask",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "255.255.255.0",
+                        showWhen: Json { fieldKey: "managed", fieldValue: "true" }
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "security-group" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    yesNoField("allowSsh", "Allow SSH (TCP 22) from anywhere", "true", ""),
+                    yesNoField("allowWeb", "Allow HTTP and HTTPS from anywhere", "false", ""),
+                    yesNoField("allowPing", "Allow ping (ICMP)", "true", "")
+                ]
+            }
+        }
+    }
+
+    if typeId == "elastic-ip" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    regionField(zoneOptions(cfg, http)),
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "family",
+                        label: "Family",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "inet4",
+                        options: [
+                            Json { id: "inet4", label: "IPv4" },
+                            Json { id: "inet6", label: "IPv6" }
+                        ]
+                    },
+                    Json {
+                        key: "healthcheckMode",
+                        label: "Health Check",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "",
+                        options: [
+                            Json { id: "", label: "None" },
+                            Json { id: "tcp", label: "TCP" },
+                            Json { id: "http", label: "HTTP" },
+                            Json { id: "https", label: "HTTPS" }
+                        ],
+                        description: "A managed elastic IP only routes to instances passing the check"
+                    },
+                    Json {
+                        key: "healthcheckPort",
+                        label: "Health Check Port",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "80",
+                        showWhen: Json { fieldKey: "healthcheckMode", fieldValues: ["tcp", "http", "https"] }
+                    },
+                    Json {
+                        key: "healthcheckUri",
+                        label: "Health Check Path",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "/",
+                        showWhen: Json { fieldKey: "healthcheckMode", fieldValues: ["http", "https"] }
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "sks-cluster" {
+        regions := zoneOptions(cfg, http)
+        verRes := exoGet(cfg, http, defaultZone(), "/sks-cluster-version")
+        var verOpts: Json[] = []
+        var firstVer = ""
+        if verRes.flag("ok") {
+            for v in verRes.get("body").rows("sks-cluster-versions") {
+                vs := v.asText()
+                if firstVer == "" { firstVer = vs }
+                verOpts.push(Json { id: vs, label: vs })
+            }
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    regionField(regions),
+                    Json {
+                        key: "version",
+                        label: "Kubernetes Version",
+                        kind: "select",
+                        required: true,
+                        options: verOpts,
+                        defaultValue: firstVer
+                    },
+                    Json {
+                        key: "level",
+                        label: "Service Level",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "starter",
+                        options: [
+                            Json { id: "starter", label: "Starter", description: "Free control plane, no SLA" },
+                            Json { id: "pro", label: "Pro", description: "HA control plane with an SLA (billed)" }
+                        ]
+                    },
+                    Json {
+                        key: "cni",
+                        label: "CNI",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "calico",
+                        options: [
+                            Json { id: "calico", label: "Calico" },
+                            Json { id: "cilium", label: "Cilium" }
+                        ]
+                    },
+                    yesNoField("autoUpgrade", "Auto-upgrade patch versions", "true", ""),
+                    yesNoField("defaultSecurityGroup", "Create a security group for the nodes", "true", ""),
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == "sks-nodepool" {
+        sizes := instanceTypeOptions(cfg, http)
+        groups := securityGroupPolicies(cfg, http)
+        var defSize = sizes.length > 0 ? sizes[0].text("id") : ""
+        for s in sizes {
+            if s.text("label") == "standard.medium" {
+                defSize = s.text("id")
+                break
+            }
+        }
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            fields.push(Json {
+                key: "clusterRef",
+                label: "Cluster",
+                kind: "resource-picker",
+                required: true,
+                associationSources: [Json { pluginId: "exoscale", resourceTypeId: "sks-cluster", outputKey: "clusterRef" }]
+            })
+        }
+        fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+        fields.push(Json {
+            key: "instanceType",
+            label: "Instance Type",
+            kind: "size-picker",
+            required: true,
+            sizes,
+            defaultValue: defSize
+        })
+        fields.push(Json {
+            key: "size",
+            label: "Nodes",
+            kind: "number",
+            required: true,
+            minValue: 1,
+            maxValue: 100,
+            defaultValue: "2"
+        })
+        fields.push(Json {
+            key: "diskGb",
+            label: "Disk",
+            kind: "disk-slider",
+            required: false,
+            minGb: 20,
+            maxGb: 800,
+            defaultGb: 50,
+            stepGb: 10
+        })
+        fields.push(Json {
+            key: "securityGroups",
+            label: "Security Groups",
+            kind: "policy-picker",
+            required: false,
+            policies: groups,
+            description: "Include the cluster's node security group"
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "nlb" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    regionField(zoneOptions(cfg, http)),
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == "dbaas" {
+        regions := zoneOptions(cfg, http)
+        tRes := exoGet(cfg, http, defaultZone(), "/dbaas-service-type")
+        var list: Json[] = []
+        if tRes.flag("ok") {
+            for t in tRes.get("body").rows("dbaas-service-types") {
+                if dbaasLabel(strVal(t.get("name"))) != "" {
+                    list.push(t)
+                }
+            }
+        }
+        var sizes: Json[] = []
+        var typeOpts: Json[] = []
+        var hasPg = false
+        for t in list {
+            tName := strVal(t.get("name"))
+            if tName == "pg" { hasPg = true }
+            lbl := dbaasLabel(tName)
+            typeOpts.push(Json { id: tName, label: lbl != "" ? lbl : tName })
+            for p in t.rows("plans") {
+                if p.get("authorized").kind() == "boolean" && !p.flag("authorized") { continue }
+                pName := strVal(p.get("name"))
+                nCount := numVal(p.get("node-count"))
+                sizes.push(Json {
+                    id: tName + ":" + pName,
+                    label: pName,
+                    vcpus: numVal(p.get("node-cpu-count")),
+                    memoryMb: round(numVal(p.get("node-memory")) / 1048576),
+                    diskGb: round(numVal(p.get("disk-space")) / 1073741824),
+                    category: "" + nCount + " node" + (nCount == 1 ? "" : "s"),
+                    availableFor: [tName]
+                })
+            }
+        }
+        defType := hasPg ? "pg" : (list.length > 0 ? strVal(list[0].get("name")) : "")
+
+        var fields: Json[] = [
+            Json {
+                key: "name",
+                label: "Name",
+                kind: "text",
+                required: true,
+                description: "Lowercase letters, digits and dashes; unique in the organization"
+            },
+            Json {
+                key: "type",
+                label: "Type",
+                kind: "select",
+                required: true,
+                options: typeOpts,
+                defaultValue: defType
+            }
+        ]
+        for t in list {
+            tName := strVal(t.get("name"))
+            var vOpts: Json[] = []
+            for v in t.rows("available-versions") {
+                vs := v.asText()
+                vOpts.push(Json { id: vs, label: vs })
+            }
+            fields.push(Json {
+                key: "version_" + tName,
+                label: dbaasLabel(tName) + " Version",
+                kind: "select",
+                required: false,
+                options: vOpts,
+                defaultValue: strVal(t.get("default-version")),
+                showWhen: Json { fieldKey: "type", fieldValue: tName }
+            })
+        }
+        fields.push(regionField(regions))
+        fields.push(Json {
+            key: "plan",
+            label: "Plan",
+            kind: "size-picker",
+            required: true,
+            sizes,
+            filterByFieldKey: "type",
+            defaultValue: sizes.length > 0 ? sizes[0].text("id") : ""
+        })
+        fields.push(Json {
+            key: "ipFilter",
+            label: "Allowed IPs",
+            kind: "string-list",
+            required: false,
+            addLabel: "Add CIDR",
+            description: "Leave empty to allow none until you add some"
+        })
+        fields.push(yesNoField("terminationProtection", "Termination protection", "true", ""))
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "dbaas-user" || typeId == "dbaas-database" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            res := exoGet(cfg, http, defaultZone(), "/dbaas-service")
+            allowed := typeId == "dbaas-user" ?
+                ["pg", "mysql", "valkey", "kafka", "opensearch"] :
+                ["pg", "mysql"]
+            var svcOpts: Json[] = []
+            if res.flag("ok") {
+                for s in res.get("body").rows("dbaas-services") {
+                    sType := strVal(s.get("type"))
+                    if !includes(allowed, sType) { continue }
+                    lbl := dbaasLabel(sType)
+                    sZone := strVal(s.get("zone"))
+                    sName := strVal(s.get("name"))
+                    svcOpts.push(Json {
+                        id: sZone + "/" + sName,
+                        label: sName,
+                        description: (lbl != "" ? lbl : sType) + " · " + sZone
+                    })
+                }
+            }
+            fields.push(Json {
+                key: "service",
+                label: "Service",
+                kind: "select",
+                required: true,
+                options: svcOpts
+            })
+        }
+        if typeId == "dbaas-user" {
+            fields.push(Json { key: "username", label: "Username", kind: "text", required: true })
+        } else {
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+        }
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "dns-domain" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Domain", kind: "text", required: true, placeholder: "example.com" }
+                ]
+            }
+        }
+    }
+
+    if typeId == "dns-record" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            res := exoGet(cfg, http, defaultZone(), "/dns-domain")
+            var domOpts: Json[] = []
+            if res.flag("ok") {
+                for d in res.get("body").rows("dns-domains") {
+                    domOpts.push(Json { id: strVal(d.get("id")), label: strVal(d.get("unicode-name")) })
+                }
+            }
+            fields.push(Json {
+                key: "domainId",
+                label: "Domain",
+                kind: "select",
+                required: true,
+                options: domOpts
+            })
+        }
+        recTypes := ["A", "AAAA", "CNAME", "ALIAS", "MX", "TXT", "NS", "SRV", "CAA", "SSHFP", "NAPTR", "URL"]
+        var rtOpts: Json[] = []
+        for rt in recTypes { rtOpts.push(Json { id: rt, label: rt }) }
+        fields.push(Json {
+            key: "type",
+            label: "Type",
+            kind: "select",
+            required: true,
+            defaultValue: "A",
+            options: rtOpts
+        })
+        fields.push(Json {
+            key: "name",
+            label: "Name",
+            kind: "text",
+            required: false,
+            description: "Relative to the domain; empty for the apex"
+        })
+        for cf in dnsContentField(Json { key: "content", label: "Content" }) {
+            fields.push(cf)
+        }
+        fields.push(Json {
+            key: "ttl",
+            label: "TTL (seconds)",
+            kind: "number",
+            required: false,
+            defaultValue: "3600",
+            minValue: 0
+        })
+        fields.push(Json {
+            key: "priority",
+            label: "Priority",
+            kind: "number",
+            required: false,
+            defaultValue: "10",
+            showWhen: Json { fieldKey: "type", fieldValues: ["MX", "SRV"] }
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "bucket" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        description: "Globally unique: lowercase letters, digits, dots and dashes"
+                    },
+                    regionField(zoneOptions(cfg, http))
+                ]
+            }
+        }
+    }
+
+    if typeId == "ssh-key" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "publicKey",
+                        label: "Public Key",
+                        kind: "text",
+                        multiline: true,
+                        required: true,
+                        placeholder: "ssh-ed25519 AAAA… user@host"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "anti-affinity-group" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, error: "Exoscale plugin: no create form for \"" + typeId + "\"" }
+}
+
+func sanitizeKeyComment(raw: string) string {
+    var out = ""
+    var inDash = false
+    for ch in split(raw, "") {
+        if contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-", ch) {
+            out = out + ch
+            inDash = false
+        } else if !inDash {
+            out = out + "-"
+            inDash = true
+        }
+    }
+    return out
+}
+
+func splitWhitespace(s: string) string[] {
+    var out: string[] = []
+    var cur = ""
+    for ch in split(s, "") {
+        if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
+            if cur != "" {
+                out.push(cur)
+                cur = ""
+            }
+        } else {
+            cur = cur + ch
+        }
+    }
+    if cur != "" { out.push(cur) }
+    return out
+}
+
+export func ensureSshKey(cfg: Json, http: HttpHostServices, publicKey: string) Json {
+    key := trim(publicKey)
+    parts := splitWhitespace(key)
+    comment := parts.length > 2 ? parts[2] : "key"
+    mat := parts.length > 1 ? parts[1] : ""
+    suffix := len(mat) >= 8 ? substring(mat, len(mat) - 8, len(mat)) : (mat != "" ? mat : "" + now())
+    rawName := "infrawrench-" + sanitizeKeyComment(comment) + "-" + suffix
+    name := len(rawName) > 100 ? substring(rawName, 0, 100) : rawName
+
+    listRes := exoGet(cfg, http, defaultZone(), "/ssh-key")
+    if listRes.flag("ok") {
+        for k in listRes.get("body").rows("ssh-keys") {
+            if strVal(k.get("name")) == name {
+                return Json { ok: true, name }
+            }
+        }
+    }
+    opRes := exoSettle(cfg, http, defaultZone(), exoPost(cfg, http, defaultZone(), "/ssh-key", Json {
+        name,
+        "public-key": key
+    }))
+    if !opRes.flag("ok") { return opRes }
+    return Json { ok: true, name }
+}
+
+export func securityGroupPresetRules(fields: Json) Json[] {
+    var rules: Json[] = []
+    addTcpBoth := (port: number, desc: string) => {
+        for net in ["0.0.0.0/0", "::/0"] {
+            rules.push(Json {
+                "flow-direction": "ingress",
+                protocol: "tcp",
+                network: net,
+                "start-port": port,
+                "end-port": port,
+                description: desc
+            })
+        }
+    }
+    if fields.text("allowSsh") != "false" { addTcpBoth(22, "SSH") }
+    if fields.text("allowWeb") == "true" {
+        addTcpBoth(80, "HTTP")
+        addTcpBoth(443, "HTTPS")
+    }
+    if fields.text("allowPing") != "false" {
+        rules.push(Json {
+            "flow-direction": "ingress",
+            protocol: "icmp",
+            network: "0.0.0.0/0",
+            icmp: Json { "type": 8, code: 0 },
+            description: "Ping"
+        })
+    }
+    return rules
+}
+
+export func recordBody(fields: Json, includeType: bool) Json {
+    recType := fields.text("type") != "" ? fields.text("type") : "A"
+    rawName := trim(fields.text("name"))
+    name := rawName == "@" ? "" : rawName
+    var body = Json {
+        name,
+        content: fields.text("content"),
+        ttl: intOr(fields.text("ttl"), 3600)
+    }
+    if includeType {
+        body = body.set("type", jsonValue(recType))
+    }
+    if recType == "MX" || recType == "SRV" {
+        body = body.set("priority", jsonValue(intOr(fields.text("priority"), 10)))
+    }
+    return body
+}
+
+export func createBucket(cfg: Json, http: HttpHostServices, zone: string, name: string) Json {
+    res := typedSignedS3Fetch(Json {
+        accessKey: cfg.text("apiKey"),
+        secretKey: cfg.text("apiSecret"),
+        region: zone,
+        service: "s3",
+        method: "PUT",
+        url: sosEndpoint(zone) + "/" + pathEncode(name),
+        caCert: cfg.text("caCert")
+    }, http)
+    if !res.flag("ok") {
+        bodyText := res.text("bodyText")
+        clipped := substring(bodyText, 0, min(len(bodyText), 200))
+        return Json {
+            ok: false,
+            status: res.num("status"),
+            error: "SOS refused to create the bucket: " + res.num("status") + " " + clipped
+        }
+    }
+    return Json { ok: true }
+}
+
+func opRefId(opRes: Json) string {
+    refObj := opRes.get("op").get("reference")
+    return refObj.kind() == "object" ? strVal(refObj.get("id")) : ""
+}
+
+export func createResource(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    zone := fields.text("zone") != "" ? fields.text("zone") : defaultZone()
+    labels := labelsFromText(fields.text("labels"))
+    gz := defaultZone()
+
+    if typeId == "instance" {
+        var sshKey = ""
+        if fields.text("sshPublicKey") != "" {
+            skRes := ensureSshKey(cfg, http, fields.text("sshPublicKey"))
+            if !skRes.flag("ok") { return skRes }
+            sshKey = skRes.text("name")
+        }
+        groups := listValue(fields.text("securityGroups"))
+        var body = Json {
+            name: fields.text("name"),
+            "instance-type": byId(fields.text("instanceType")),
+            template: byId(fields.text("template")),
+            "disk-size": intOr(fields.text("diskGb"), 50),
+            "public-ip-assignment": fields.text("publicIp") != "" ? fields.text("publicIp") : "inet4"
+        }
+        if sshKey != "" { body = body.set("ssh-key", Json { name: sshKey }) }
+        if groups.length > 0 {
+            var sgObjs: Json[] = []
+            for gid in groups { sgObjs.push(Json { id: gid }) }
+            body = body.set("security-groups", jsonValue(sgObjs))
+        }
+        if fields.text("userData") != "" {
+            body = body.set("user-data", jsonValue(utf8ToBase64(fields.text("userData"))))
+        }
+        if labels.keys().length > 0 {
+            body = body.set("labels", labels)
+        }
+        opRes := exoSettle(cfg, http, zone, exoPost(cfg, http, zone, "/instance", body))
+        if !opRes.flag("ok") { return opRes }
+        id := opRefId(opRes)
+        privNet := fields.text("privateNetworkId")
+        if privNet != "" && id != "" {
+            attRes := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/private-network/" + privNet + ":attach", Json {
+                instance: Json { id }
+            }))
+            if !attRes.flag("ok") { return attRes }
+        }
+        var created = Json { id, name: fields.text("name") }
+        if id != "" {
+            gRes := exoGet(cfg, http, zone, "/instance/" + id)
+            if gRes.flag("ok") { created = gRes.get("body") }
+        }
+        return Json { ok: true, resource: mapInstance(created, zone, accountId, Json {}) }
+    }
+
+    if typeId == "block-storage" {
+        sizeGb := intOr(fields.text("sizeGb"), 50)
+        opRes := exoSettle(cfg, http, zone, exoPost(cfg, http, zone, "/block-storage", Json {
+            name: fields.text("name"),
+            size: sizeGb
+        }))
+        if !opRes.flag("ok") { return opRes }
+        id := opRefId(opRes)
+        instId := fields.text("instanceId")
+        if instId != "" && id != "" {
+            attRes := exoSettle(cfg, http, zone, exoPut(cfg, http, zone, "/block-storage/" + id + ":attach", Json {
+                instance: Json { id: instId }
+            }))
+            if !attRes.flag("ok") { return attRes }
+        }
+        var vol = Json { id, name: fields.text("name"), size: sizeGb }
+        if instId != "" { vol = vol.set("instance", Json { id: instId }) }
+        return Json { ok: true, resource: mapVolume(vol, zone, accountId) }
+    }
+
+    if typeId == "block-storage-snapshot" {
+        ref := zonalExt(fields.text("volumeRef"))
+        if ref.text("id") == "" {
+            return Json { ok: false, error: "Pick the volume to snapshot." }
+        }
+        rz := ref.text("zone")
+        opRes := exoSettle(cfg, http, rz, exoPost(cfg, http, rz, "/block-storage/" + ref.text("id") + ":create-snapshot", Json {
+            name: fields.text("name")
+        }))
+        if !opRes.flag("ok") { return opRes }
+        return Json {
+            ok: true,
+            resource: mapVolumeSnapshot(Json {
+                id: opRefId(opRes),
+                name: fields.text("name"),
+                "block-storage-volume": Json { id: ref.text("id") }
+            }, rz, accountId)
+        }
+    }
+
+    if typeId == "snapshot" {
+        ref := zonalExt(fields.text("instanceRef"))
+        if ref.text("id") == "" {
+            return Json { ok: false, error: "Pick the instance to snapshot." }
+        }
+        rz := ref.text("zone")
+        opRes := exoSettle(cfg, http, rz, exoPost(cfg, http, rz, "/instance/" + ref.text("id") + ":create-snapshot", jsonValue(null)))
+        if !opRes.flag("ok") { return opRes }
+        return Json {
+            ok: true,
+            resource: mapSnapshot(Json {
+                id: opRefId(opRes),
+                name: "snapshot",
+                instance: Json { id: ref.text("id") }
+            }, rz, accountId)
+        }
+    }
+
+    if typeId == "template" {
+        var body = Json {
+            name: fields.text("name"),
+            url: fields.text("url"),
+            checksum: fields.text("checksum"),
+            "ssh-key-enabled": true,
+            "password-enabled": false
+        }
+        if fields.text("defaultUser") != "" { body = body.set("default-user", jsonValue(fields.text("defaultUser"))) }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        opRes := exoSettle(cfg, http, zone, exoPost(cfg, http, zone, "/template", body))
+        if !opRes.flag("ok") { return opRes }
+        id := opRefId(opRes)
+        return Json {
+            ok: true,
+            resource: makeInstance(
+                accountId,
+                "template",
+                zone + "/" + id,
+                fields.text("name"),
+                Json { name: fields.text("name"), region: zone },
+                Json { templateId: id },
+                "",
+                ""
+            )
+        }
+    }
+
+    if typeId == "private-network" {
+        managed := fields.text("managed") != "false"
+        var body = Json { name: fields.text("name") }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        if managed {
+            body = body.set("start-ip", jsonValue(fields.text("startIp")))
+            body = body.set("end-ip", jsonValue(fields.text("endIp")))
+            body = body.set("netmask", jsonValue(fields.text("netmask")))
+        }
+        opRes := exoSettle(cfg, http, zone, exoPost(cfg, http, zone, "/private-network", body))
+        if !opRes.flag("ok") { return opRes }
+        return Json {
+            ok: true,
+            resource: mapPrivateNetwork(Json {
+                id: opRefId(opRes),
+                name: fields.text("name"),
+                "start-ip": managed ? fields.text("startIp") : "",
+                "end-ip": fields.text("endIp"),
+                netmask: fields.text("netmask")
+            }, zone, accountId)
+        }
+    }
+
+    if typeId == "security-group" {
+        var body = Json { name: fields.text("name") }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        opRes := exoSettle(cfg, http, gz, exoPost(cfg, http, gz, "/security-group", body))
+        if !opRes.flag("ok") { return opRes }
+        id := opRefId(opRes)
+        rules := securityGroupPresetRules(fields)
+        for rule in rules {
+            rRes := exoSettle(cfg, http, gz, exoPost(cfg, http, gz, "/security-group/" + id + "/rules", rule))
+            if !rRes.flag("ok") { return rRes }
+        }
+        return Json {
+            ok: true,
+            resource: mapSecurityGroup(Json {
+                id,
+                name: fields.text("name"),
+                description: fields.text("description"),
+                rules
+            }, accountId)
+        }
+    }
+
+    if typeId == "elastic-ip" {
+        mode := fields.text("healthcheckMode")
+        var body = Json { addressfamily: fields.text("family") != "" ? fields.text("family") : "inet4" }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        if mode != "" {
+            var hc = Json { mode, port: intOr(fields.text("healthcheckPort"), 80) }
+            if mode != "tcp" {
+                hc = hc.set("uri", jsonValue(fields.text("healthcheckUri") != "" ? fields.text("healthcheckUri") : "/"))
+            }
+            body = body.set("healthcheck", hc)
+        }
+        opRes := exoSettle(cfg, http, zone, exoPost(cfg, http, zone, "/elastic-ip", body))
+        if !opRes.flag("ok") { return opRes }
+        id := opRefId(opRes)
+        var eip = Json { id }
+        if id != "" {
+            gRes := exoGet(cfg, http, zone, "/elastic-ip/" + id)
+            if gRes.flag("ok") { eip = gRes.get("body") }
+        }
+        return Json { ok: true, resource: mapElasticIp(eip, zone, accountId, jsonValue([])) }
+    }
+
+    if typeId == "sks-cluster" {
+        var body = Json {
+            name: fields.text("name"),
+            version: fields.text("version"),
+            level: fields.text("level") != "" ? fields.text("level") : "starter",
+            cni: fields.text("cni") != "" ? fields.text("cni") : "calico",
+            "auto-upgrade": fields.text("autoUpgrade") != "false",
+            "create-default-security-group": fields.text("defaultSecurityGroup") != "false",
+            addons: ["exoscale-cloud-controller", "exoscale-container-storage-interface", "metrics-server"]
+        }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        opRes := exoSettle(cfg, http, zone, exoPost(cfg, http, zone, "/sks-cluster", body))
+        if !opRes.flag("ok") { return opRes }
+        id := opRefId(opRes)
+        var cluster = Json { id, name: fields.text("name") }
+        if id != "" {
+            gRes := exoGet(cfg, http, zone, "/sks-cluster/" + id)
+            if gRes.flag("ok") { cluster = gRes.get("body") }
+        }
+        return Json { ok: true, resource: mapCluster(cluster, zone, accountId) }
+    }
+
+    if typeId == "sks-nodepool" {
+        ref := fields.text("clusterRef") != "" ?
+            zonalExt(fields.text("clusterRef")) :
+            (parentResourceId != "" ? zonal(parentResourceId) : Json { zone: "", id: "" })
+        if ref.text("id") == "" {
+            return Json { ok: false, error: "Pick the cluster." }
+        }
+        rz := ref.text("zone")
+        cid := ref.text("id")
+        groups := listValue(fields.text("securityGroups"))
+        var body = Json {
+            name: fields.text("name"),
+            "instance-type": byId(fields.text("instanceType")),
+            size: intOr(fields.text("size"), 2),
+            "disk-size": intOr(fields.text("diskGb"), 50)
+        }
+        if groups.length > 0 {
+            var sgObjs: Json[] = []
+            for gid in groups { sgObjs.push(Json { id: gid }) }
+            body = body.set("security-groups", jsonValue(sgObjs))
+        }
+        opRes := exoSettle(cfg, http, rz, exoPost(cfg, http, rz, "/sks-cluster/" + cid + "/nodepool", body))
+        if !opRes.flag("ok") { return opRes }
+        poolId := opRefId(opRes)
+        cRes := exoGet(cfg, http, rz, "/sks-cluster/" + cid)
+        cluster := cRes.flag("ok") ? cRes.get("body") : Json { id: cid }
+        var pool = Json { id: poolId, name: fields.text("name"), size: intOr(fields.text("size"), 2) }
+        for p in cluster.rows("nodepools") {
+            if strVal(p.get("id")) == poolId {
+                pool = p
+                break
+            }
+        }
+        return Json { ok: true, resource: mapNodepool(pool, cluster, rz, accountId, Json {}) }
+    }
+
+    if typeId == "nlb" {
+        var body = Json { name: fields.text("name") }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        opRes := exoSettle(cfg, http, zone, exoPost(cfg, http, zone, "/load-balancer", body))
+        if !opRes.flag("ok") { return opRes }
+        id := opRefId(opRes)
+        var lb = Json { id, name: fields.text("name") }
+        if id != "" {
+            gRes := exoGet(cfg, http, zone, "/load-balancer/" + id)
+            if gRes.flag("ok") { lb = gRes.get("body") }
+        }
+        return Json { ok: true, resource: mapNlb(lb, zone, accountId) }
+    }
+
+    if typeId == "dbaas" {
+        rawPlan := fields.text("plan")
+        colon := indexOf(rawPlan, ":")
+        dbType := colon >= 0 ? substring(rawPlan, 0, colon) : (fields.text("type") != "" ? fields.text("type") : "pg")
+        plan := colon >= 0 ? substring(rawPlan, colon + 1, len(rawPlan)) : rawPlan
+        name := fields.text("name")
+        version := fields.text("version_" + dbType)
+        var body = Json {
+            plan,
+            "ip-filter": listValue(fields.text("ipFilter")),
+            "termination-protection": fields.text("terminationProtection") != "false"
+        }
+        if version != "" { body = body.set("version", jsonValue(version)) }
+        opRes := exoSettle(cfg, http, zone, exoPost(cfg, http, zone, "/dbaas-" + dbaasPath(dbType != "" ? dbType : "pg") + "/" + name, body))
+        if !opRes.flag("ok") { return opRes }
+        return Json {
+            ok: true,
+            resource: mapDbaas(Json { name, "type": dbType, zone, plan, state: "rebuilding" }, accountId)
+        }
+    }
+
+    if typeId == "dbaas-user" || typeId == "dbaas-database" {
+        ref := fields.text("service") != "" ?
+            zonalExt(fields.text("service")) :
+            (parentResourceId != "" ? zonal(parentResourceId) : Json { zone: "", id: "" })
+        if ref.text("id") == "" {
+            return Json { ok: false, error: "Pick the database service." }
+        }
+        svcRes := exoGet(cfg, http, gz, "/dbaas-service")
+        if !svcRes.flag("ok") { return svcRes }
+        var dbType = ""
+        for s in svcRes.get("body").rows("dbaas-services") {
+            if strVal(s.get("name")) == ref.text("id") {
+                dbType = strVal(s.get("type"))
+                break
+            }
+        }
+        if dbType == "" {
+            return Json { ok: false, error: "That database service no longer exists." }
+        }
+        family := dbaasPath(dbType)
+        rz := ref.text("zone")
+        svcName := ref.text("id")
+        if typeId == "dbaas-user" {
+            opRes := exoSettle(cfg, http, rz, exoPost(cfg, http, rz, "/dbaas-" + family + "/" + svcName + "/user", Json {
+                username: fields.text("username")
+            }))
+            if !opRes.flag("ok") { return opRes }
+            return Json {
+                ok: true,
+                resource: mapDbaasUser(
+                    Json { username: fields.text("username"), "type": "normal" },
+                    Json { name: svcName, zone: rz },
+                    accountId
+                )
+            }
+        }
+        opRes := exoSettle(cfg, http, rz, exoPost(cfg, http, rz, "/dbaas-" + family + "/" + svcName + "/database", Json {
+            "database-name": fields.text("name")
+        }))
+        if !opRes.flag("ok") { return opRes }
+        return Json {
+            ok: true,
+            resource: mapDbaasDatabase(fields.text("name"), Json { name: svcName, zone: rz }, accountId)
+        }
+    }
+
+    if typeId == "dns-domain" {
+        opRes := exoSettle(cfg, http, gz, exoPost(cfg, http, gz, "/dns-domain", Json {
+            "unicode-name": fields.text("name")
+        }))
+        if !opRes.flag("ok") { return opRes }
+        return Json {
+            ok: true,
+            resource: mapDomain(Json { id: opRefId(opRes), "unicode-name": fields.text("name") }, accountId, true, 0)
+        }
+    }
+
+    if typeId == "dns-record" {
+        domainId := fields.text("domainId") != "" ? fields.text("domainId") : (parentResourceId != "" ? trailingId(parentResourceId) : "")
+        if domainId == "" {
+            return Json { ok: false, error: "Pick the domain." }
+        }
+        opRes := exoSettle(cfg, http, gz, exoPost(cfg, http, gz, "/dns-domain/" + domainId + "/record", recordBody(fields, true)))
+        if !opRes.flag("ok") { return opRes }
+        dRes := exoGet(cfg, http, gz, "/dns-domain/" + domainId)
+        domain := dRes.flag("ok") ? dRes.get("body") : Json { id: domainId }
+        recType := fields.text("type") != "" ? fields.text("type") : "A"
+        rName := fields.text("name")
+        disp := (rName != "" ? rName : "@") + " " + recType
+        return Json {
+            ok: true,
+            resource: makeInstance(
+                accountId,
+                "dns-record",
+                domainId + "/" + opRefId(opRes),
+                disp,
+                Json {
+                    "type": recType,
+                    name: rName,
+                    content: fields.text("content"),
+                    ttl: intOr(fields.text("ttl"), 3600),
+                    priority: intOr(fields.text("priority"), 0),
+                    domainName: strVal(domain.get("unicode-name"))
+                },
+                Json {},
+                accountId + ":dns-domain:" + domainId,
+                ""
+            )
+        }
+    }
+
+    if typeId == "bucket" {
+        bRes := createBucket(cfg, http, zone, fields.text("name"))
+        if !bRes.flag("ok") { return bRes }
+        return Json {
+            ok: true,
+            resource: mapBucket(Json { name: fields.text("name"), "zone-name": zone, size: 0 }, accountId)
+        }
+    }
+
+    if typeId == "ssh-key" {
+        opRes := exoSettle(cfg, http, gz, exoPost(cfg, http, gz, "/ssh-key", Json {
+            name: fields.text("name"),
+            "public-key": trim(fields.text("publicKey"))
+        }))
+        if !opRes.flag("ok") { return opRes }
+        return Json {
+            ok: true,
+            resource: makeInstance(
+                accountId,
+                "ssh-key",
+                fields.text("name"),
+                fields.text("name"),
+                Json { name: fields.text("name"), fingerprint: "" },
+                Json {},
+                "",
+                ""
+            )
+        }
+    }
+
+    if typeId == "anti-affinity-group" {
+        var body = Json { name: fields.text("name") }
+        if fields.text("description") != "" { body = body.set("description", jsonValue(fields.text("description"))) }
+        opRes := exoSettle(cfg, http, gz, exoPost(cfg, http, gz, "/anti-affinity-group", body))
+        if !opRes.flag("ok") { return opRes }
+        id := opRefId(opRes)
+        return Json {
+            ok: true,
+            resource: makeInstance(
+                accountId,
+                "anti-affinity-group",
+                id,
+                fields.text("name"),
+                Json { name: fields.text("name"), description: fields.text("description"), instanceCount: 0 },
+                Json { groupId: id },
+                "",
+                ""
+            )
+        }
+    }
+
+    return Json { ok: false, error: "Exoscale plugin: cannot create \"" + typeId + "\"" }
+}

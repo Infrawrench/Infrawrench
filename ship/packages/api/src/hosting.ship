@@ -1,0 +1,343 @@
+import { dict, includes } from "std/collections"
+import { get as envGet } from "std/env"
+import { jsonValue } from "std/json"
+import { abs, finite, max, round, trunc, parseNumber } from "std/math"
+import { split } from "std/str"
+import { isoFromMillis, utcMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, timeOrNull } from "./auth"
+import { Outcome, broken, done, findRow, findRows, refused } from "./found"
+import { isTrue } from "./team"
+
+// Managed hosting as an organization sees it: the limits its repositories stay
+// under, what they used and what that costs. The Git forge and the hosting
+// router are Workers of their own, which deploy, and write the same tables.
+
+// What one component of hosting costs, in millionths of a dollar for each
+// `unitDivisor` units above the ones included each month.
+export func hostingPrices() Json[] {
+    return [
+        Json { component: "workers_requests", label: "Cloudflare Workers requests", category: "workers", unitLabel: "requests", unitDivisor: 1000000, includedMonthlyUnits: 1000000, priceMicrosPerBlock: 350000, rateSummary: "$0.35 / 1M requests (1M included)", ejectable: true },
+        Json { component: "workers_cpu_ms", label: "Cloudflare Workers CPU time", category: "workers", unitLabel: "CPU-ms", unitDivisor: 1000000, includedMonthlyUnits: 1000000, priceMicrosPerBlock: 25000, rateSummary: "$0.025 / 1M CPU-ms (1M included)", ejectable: true },
+        Json { component: "lambda_requests", label: "AWS Lambda SnapStart invocations", category: "lambda", unitLabel: "invocations", unitDivisor: 1000000, includedMonthlyUnits: 100000, priceMicrosPerBlock: 250000, rateSummary: "$0.25 / 1M requests (100k included)", ejectable: true },
+        Json { component: "lambda_gb_seconds", label: "AWS Lambda compute duration", category: "lambda", unitLabel: "GB-seconds", unitDivisor: 1, includedMonthlyUnits: 50000, priceMicrosPerBlock: 20, rateSummary: "$0.000020 / GB-s (50k GB-s included)", ejectable: true },
+        Json { component: "lambda_snapstart_cache_gb_seconds", label: "AWS Lambda SnapStart snapshot cache", category: "lambda", unitLabel: "GB-seconds", unitDivisor: 1, includedMonthlyUnits: 100000, priceMicrosPerBlock: 2, rateSummary: "$0.000002 / GB-s cached (100k included)", ejectable: true },
+        Json { component: "lambda_snapstart_restore_gb", label: "AWS Lambda SnapStart restores", category: "lambda", unitLabel: "GB restored", unitDivisor: 1, includedMonthlyUnits: 50, priceMicrosPerBlock: 180, rateSummary: "$0.00018 / GB restored (50 GB included)", ejectable: true },
+        Json { component: "neon_cu_hours", label: "Neon Postgres compute", category: "neon", unitLabel: "CU-hours", unitDivisor: 1, includedMonthlyUnits: 25, priceMicrosPerBlock: 190000, rateSummary: "$0.19 / CU-hour (25 CU-hours included)", ejectable: true },
+        Json { component: "neon_storage_gib_hours", label: "Neon Postgres storage", category: "neon", unitLabel: "GiB-hours", unitDivisor: 730, includedMonthlyUnits: 730, priceMicrosPerBlock: 400000, rateSummary: "$0.40 / GiB-month (1 GiB included)", ejectable: true },
+        Json { component: "registry_storage_gib_hours", label: "Container registry storage (R2)", category: "registry", unitLabel: "GiB-hours", unitDivisor: 730, includedMonthlyUnits: 3650, priceMicrosPerBlock: 50000, rateSummary: "$0.05 / GiB-month, $0 egress (5 GiB included)", ejectable: false },
+        Json { component: "custom_domains", label: "Custom domains (Cloudflare for SaaS)", category: "domains", unitLabel: "domain-months", unitDivisor: 1, includedMonthlyUnits: 5, priceMicrosPerBlock: 150000, rateSummary: "$0.15 / domain / month (5 included)", ejectable: true }
+    ]
+}
+
+export func hostingPrice(component: string) Json {
+    for price in hostingPrices() { if price.text("component") == component { return price } }
+    return Json {}
+}
+
+export struct Charge {
+    units: number
+    micros: number
+}
+
+// What `used` more units cost once `before` have been used this month.
+export func hostingCharge(price: Json, used: number, before: number) Charge {
+    units := max(0, max(0, used) - max(0, price.num("includedMonthlyUnits") - max(0, before)))
+    return Charge { units, micros: round(units / price.num("unitDivisor") * price.num("priceMicrosPerBlock")) }
+}
+
+// One limit an organization can set. "cu", "int" and "cap" are numbers between
+// `low` and `high`, a cap may be left out, and "choice" is one of `choices`.
+struct Limit {
+    key: string
+    column: string
+    kind: string
+    usual: Json
+    low: number
+    high: number
+    choices: string[]
+    // What to say when the value is outside them.
+    says: string
+}
+
+func ranged(key: string, column: string, kind: string, usual: number, low: number, high: number, says: string) Limit {
+    return Limit { key, column, kind, usual: jsonValue(usual), low, high, choices: [], says }
+}
+
+func cap(key: string, column: string, name: string) Limit {
+    return Limit { key, column, kind: "cap", usual: jsonValue(null), low: 100, high: 100000000, choices: [], says: name + " must be between $1 and $1,000,000" }
+}
+
+func choice(key: string, column: string, usual: string, choices: string[], says: string) Limit {
+    return Limit { key, column, kind: "choice", usual: jsonValue(usual), low: 0, high: 0, choices, says }
+}
+
+// In the order they are checked.
+func limits() Limit[] {
+    return [
+        ranged("neonMinCu", "neon_min_cu", "cu", 0.25, 0.25, 8, "Neon min compute must be between 0.25 and 8 CU"),
+        ranged("neonMaxCu", "neon_max_cu", "cu", 2, 0.25, 16, "Neon max compute must be between 0.25 and 16 CU"),
+        ranged("neonSuspendTimeoutSeconds", "neon_suspend_timeout_seconds", "int", 300, -1, 86400, "Neon suspend timeout must be -1 (never), 0 (default 300s), or between 60 and 86400 seconds"),
+        ranged("neonMaxStorageGb", "neon_max_storage_gb", "int", 10, 1, 500, "Neon max storage must be between 1 and 500 GiB"),
+        ranged("neonMaxPreviewBranches", "neon_max_preview_branches", "int", 10, 0, 100, "Max preview branches must be between 0 and 100"),
+        ranged("neonPreviewBranchTtlHours", "neon_preview_branch_ttl_hours", "int", 168, 1, 720, "Preview branch TTL must be between 1 and 720 hours"),
+        ranged("awsMemoryMb", "aws_memory_mb", "int", 1024, 128, 10240, "AWS Lambda memory must be between 128 and 10240 MB"),
+        ranged("awsTimeoutSeconds", "aws_timeout_seconds", "int", 30, 1, 900, "AWS Lambda timeout must be between 1 and 900 seconds"),
+        ranged("awsMaxConcurrency", "aws_max_concurrency", "int", 25, 1, 1000, "AWS Lambda max concurrency must be between 1 and 1000"),
+        ranged("skewProtectionMaxAgeSeconds", "skew_protection_max_age_seconds", "int", 86400, 300, 604800, "Skew protection window must be between 300 and 604800 seconds"),
+        ranged("maxRetainedVersions", "max_retained_versions", "int", 10, 1, 50, "Retained versions must be between 1 and 50"),
+        cap("neonMonthlyBudgetCents", "neon_monthly_budget_cents", "Neon monthly budget"),
+        cap("awsMonthlyBudgetCents", "aws_monthly_budget_cents", "AWS monthly budget"),
+        cap("monthlyHostingBudgetCents", "monthly_hosting_budget_cents", "Hosting monthly budget"),
+        Limit { key: "awsSnapStartEnabled", column: "aws_snapstart_enabled", kind: "bool", usual: jsonValue(true), low: 0, high: 0, choices: [], says: "" },
+        choice("awsRegion", "aws_region", "us-east-2", ["us-east-1", "us-east-2", "us-west-2", "eu-west-1", "eu-central-1", "ap-southeast-1", "ap-northeast-1"], "Unsupported AWS region: "),
+        choice("neonRegion", "neon_region", "aws-us-east-2", ["aws-us-east-1", "aws-us-east-2", "aws-us-west-2", "aws-eu-central-1", "aws-ap-southeast-1"], "Unsupported Neon region: "),
+        choice("defaultPreviewProtection", "default_preview_protection", "auto", ["auto", "public", "repo_members", "password"], "Unsupported preview protection mode: ")
+    ]
+}
+
+func limitsOf(row: Json) Json {
+    var out = Json {}
+    for limit in limits() {
+        held := row.get(limit.column)
+        value := !row.present() ? limit.usual : (limit.kind == "bool" ? jsonValue(isTrue(row, limit.column)) : (held.present() ? held : jsonValue(null)))
+        out = out.set(limit.key, value)
+    }
+    return out
+}
+
+// Whether a value sent for a limit is of its kind at all.
+func fits(limit: Limit, value: Json) bool {
+    if limit.kind == "bool" { return value.kind() == "boolean" }
+    if limit.kind == "choice" { return value.kind() == "string" && includes(limit.choices, value.asText()) }
+    if limit.kind == "cap" && value.kind() == "null" { return true }
+    if value.kind() != "number" || !finite(value.asNum()) { return false }
+    return limit.kind == "cu" || (trunc(value.asNum()) == value.asNum() && abs(value.asNum()) <= 9007199254740991)
+}
+
+func limitsProblem(asked: Json) string {
+    for limit in limits() {
+        value := asked.get(limit.key)
+        if limit.kind == "bool" || (limit.kind == "cap" && !value.present()) { continue }
+        if limit.kind == "choice" {
+            if !includes(limit.choices, value.asText()) { return limit.says + value.asText() }
+            continue
+        }
+        n := value.asNum()
+        if n < limit.low || n > limit.high { return limit.says }
+        if limit.key == "neonMaxCu" && asked.num("neonMinCu") > n { return "Neon minimum compute cannot exceed maximum compute" }
+        if limit.key == "neonSuspendTimeoutSeconds" && n > 0 && n < 60 { return limit.says }
+    }
+    return ""
+}
+
+func setting(name: string, usual: string) string {
+    given := envGet(name)
+    return given != "" ? given : usual
+}
+
+func previewDomain() string { return setting("HOSTING_PREVIEW_DOMAIN", "ombudpreviews.com") }
+
+func settingsJson(orgId: string, row: Json) Json {
+    return Json {
+        organizationId: orgId,
+        limits: limitsOf(row),
+        previewDomain: previewDomain(),
+        registryHost: setting("HOSTING_REGISTRY_HOST", "registry.ombud.io"),
+        pricing: hostingPrices(),
+        updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+export func hostingSettings(services: ApiServices, orgId: string) Outcome {
+    found := findRow(services.db, "SELECT * FROM org_hosting_settings WHERE organization_id = $1", [jsonValue(orgId)])
+    return found.problem != "" ? broken("hosting", found.problem) : done(settingsJson(orgId, found.row))
+}
+
+// Changes the limits `asked` names and leaves the others. `byUserId` is "" for
+// a key, which has no person behind it.
+export func changeHostingLimits(services: ApiServices, orgId: string, asked: Json, byUserId: string) Outcome {
+    if asked.kind() != "object" { return refused(400, "Invalid hosting limits") }
+    found := findRow(services.db, "SELECT * FROM org_hosting_settings WHERE organization_id = $1", [jsonValue(orgId)])
+    if found.problem != "" { return broken("hosting", found.problem) }
+    var wanted = limitsOf(found.row)
+    for limit in limits() {
+        value := asked.get(limit.key)
+        if !value.exists() { continue }
+        if !fits(limit, value) { return refused(400, "Invalid hosting limits") }
+        wanted = wanted.set(limit.key, value)
+    }
+    problem := limitsProblem(wanted)
+    if problem != "" { return refused(400, problem) }
+
+    now := jsonValue(isoFromMillis(currentMillis(services)))
+    var columns = "organization_id, created_at, updated_at, updated_by_user_id"
+    var marks = "$1, $2, $3, $4"
+    var changes = "updated_at = excluded.updated_at, updated_by_user_id = excluded.updated_by_user_id"
+    var values = [jsonValue(orgId), now, now, byUserId != "" ? jsonValue(byUserId) : jsonValue(null)]
+    for limit in limits() {
+        values.push(wanted.get(limit.key))
+        columns = columns + ", " + limit.column
+        marks = marks + ", $" + values.length
+        changes = changes + ", " + limit.column + " = excluded." + limit.column
+    }
+    kept := findRow(services.db, "INSERT INTO org_hosting_settings (" + columns + ") VALUES (" + marks + ") ON CONFLICT (organization_id) DO UPDATE SET " + changes + " RETURNING *", values)
+    if kept.problem != "" || !kept.row.present() { return broken("hosting", kept.problem != "" ? kept.problem : "The limits were not kept") }
+    return done(settingsJson(orgId, kept.row))
+}
+
+export func hostedProjects(services: ApiServices, orgId: string) Outcome {
+    found := findRows(
+        services.db,
+        "SELECT p.id, p.repository_id, r.name, n.slug AS owner, p.slug, p.runtime, p.eject_status, p.cloudflare_account_id, p.neon_account_id, p.aws_account_id, p.preview_protection, p.last_deployed_at, CAST((SELECT COUNT(*) FROM git_hosting_branches b WHERE b.project_id = p.id AND b.deleted_at IS NULL) AS double precision) AS branches, CAST((SELECT COUNT(*) FROM git_hosting_custom_domains d WHERE d.project_id = p.id AND d.status <> 'deleting') AS double precision) AS domains FROM git_hosting_projects p JOIN git_repositories r ON r.id = p.repository_id JOIN git_namespaces n ON n.id = r.namespace_id WHERE p.organization_id = $1 ORDER BY p.updated_at DESC",
+        [jsonValue(orgId)]
+    )
+    if found.problem != "" { return broken("hosting", found.problem) }
+    var projects: Json[] = []
+    for row in found.rows {
+        projects.push(Json {
+            id: row.text("id"),
+            repositoryId: row.text("repository_id"),
+            repositoryFullName: row.text("owner") + "/" + row.text("name"),
+            slug: row.text("slug"),
+            runtime: row.text("runtime"),
+            productionUrl: "https://" + row.text("slug") + "." + previewDomain(),
+            ejectStatus: row.text("eject_status"),
+            cloudflareEjected: row.text("cloudflare_account_id") != "",
+            neonEjected: row.text("neon_account_id") != "",
+            awsEjected: row.text("aws_account_id") != "",
+            previewProtection: row.text("preview_protection"),
+            activePreviewBranches: row.num("branches"),
+            customDomainCount: row.num("domains"),
+            lastDeployedAt: timeOrNull(row, "last_deployed_at")
+        })
+    }
+    return done(Json { projects })
+}
+
+export struct Month {
+    label: string
+    start: string
+    end: string
+}
+
+// The month a time is in.
+export func monthAt(millis: number) Month {
+    day := isoFromMillis(millis)
+    return monthOf(parseNumber(day.slice(0, 4)), parseNumber(day.slice(5, 7)))
+}
+
+func monthOf(year: number, month: number) Month {
+    start := isoFromMillis(utcMillis(year, month, 1))
+    return Month { label: start.slice(0, 7), start, end: isoFromMillis(utcMillis(year, month + 1, 1)) }
+}
+
+// "2026-03", or this month for what is missing or no number. Months past the
+// year's end run on into the next one.
+func monthAsked(asked: string, nowMillis: number) Month | null {
+    now := monthAt(nowMillis)
+    parts := split(asked, "-")
+    year := parseNumber(parts[0])
+    month := parts.length > 1 ? parseNumber(parts[1]) : 0
+    // Two digits are a year of the last century.
+    y := !finite(year) || year == 0 ? parseNumber(now.start.slice(0, 4)) : (trunc(year) >= 0 && trunc(year) <= 99 ? 1900 + trunc(year) : trunc(year))
+    m := !finite(month) || month == 0 ? parseNumber(now.start.slice(5, 7)) : trunc(month)
+    if y < 1000 || y > 9998 || abs(m) > 1200 { return null }
+    return monthOf(y, m)
+}
+
+export func hostingUsage(services: ApiServices, orgId: string, asked: string) Outcome {
+    month := monthAsked(asked, currentMillis(services))
+    if month == null { return refused(400, "Invalid month") }
+    org := jsonValue(orgId)
+    used := findRows(
+        services.db, "SELECT component, CAST(COALESCE(SUM(quantity), 0) AS double precision) AS units FROM git_hosting_usage_samples WHERE organization_id = $1 AND hour >= $2 AND hour < $3 GROUP BY component",
+        [org, jsonValue(month.start), jsonValue(month.end)]
+    )
+    if used.problem != "" { return broken("hosting", used.problem) }
+    counts := findRow(
+        services.db,
+        "SELECT CAST(COUNT(*) AS double precision) AS projects, CAST(COUNT(CASE WHEN p.eject_status = 'managed' THEN 1 END) AS double precision) AS managed, (SELECT CAST(COUNT(*) AS double precision) FROM git_hosting_branches b JOIN git_hosting_projects bp ON bp.id = b.project_id WHERE bp.organization_id = $1 AND b.deleted_at IS NULL) AS branches, (SELECT CAST(COUNT(*) AS double precision) FROM git_hosting_custom_domains d JOIN git_hosting_projects dp ON dp.id = d.project_id WHERE dp.organization_id = $2 AND d.status = 'active') AS domains FROM git_hosting_projects p WHERE p.organization_id = $3",
+        [org, org, org]
+    )
+    if counts.problem != "" { return broken("hosting", counts.problem) }
+    totals := dict<number>()
+    for row in used.rows { totals.put(row.text("component"), row.num("units")) }
+    var total = 0
+    var lines: Json[] = []
+    for price in hostingPrices() {
+        units := totals.getOr(price.text("component"), 0)
+        charge := hostingCharge(price, units, 0)
+        total = total + charge.micros
+        lines.push(Json {
+            component: price.text("component"),
+            label: price.text("label"),
+            category: price.text("category"),
+            unitLabel: price.text("unitLabel"),
+            totalUnits: units,
+            includedUnits: price.num("includedMonthlyUnits"),
+            billableUnits: charge.units,
+            estimatedCostMicros: charge.micros,
+            rateSummary: price.text("rateSummary")
+        })
+    }
+    return done(Json {
+        month: month.label,
+        lines,
+        totalEstimatedCostMicros: total,
+        activeProjects: counts.row.num("projects"),
+        managedProjects: counts.row.num("managed"),
+        ejectedProjects: counts.row.num("projects") - counts.row.num("managed"),
+        activePreviewBranches: counts.row.num("branches"),
+        customDomains: counts.row.num("domains")
+    })
+}
+
+[cfg(test)]
+mod tests {
+    import { openSql, sqlClose } from "std/sql"
+    import { assert, assertEq } from "std/testing"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { addOrganization } from "./identity"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func limits_change_one_at_a_time_and_only_within_bounds() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        services := ApiServices { db, baseUrl: "", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: "", hostServices: HostServices {}, nowSec: () => 1766656800 }
+        addOrganization(services, "o", "O", 0)
+        change := (asked: Json) => changeHostingLimits(services, "o", asked, "")
+        assertEq(change(Json { awsSnapStartEnabled: false, neonMonthlyBudgetCents: 500 }).problem, "")
+        assertEq(change(Json { awsMemoryMb: 512 }).problem, "")
+        assertEq(change(Json { neonMinCu: 4 }).problem, "Neon minimum compute cannot exceed maximum compute")
+        assertEq(change(Json { neonSuspendTimeoutSeconds: 30 }).status, 400)
+        assertEq(change(Json { awsMemoryMb: jsonValue(null) }).problem, "Invalid hosting limits")
+        kept := hostingSettings(services, "o").value.get("limits")
+        assertEq(kept.flag("awsSnapStartEnabled"), false)
+        assertEq(kept.num("neonMonthlyBudgetCents") + kept.num("awsMemoryMb") + kept.num("neonMaxCu"), 1014)
+        assertEq(change(Json { neonMonthlyBudgetCents: jsonValue(null) }).value.get("limits").get("neonMonthlyBudgetCents").kind(), "null")
+    }
+
+    [test]
+    func what_is_included_is_used_up_first() {
+        price := hostingPrice("neon_cu_hours")
+        assertEq(hostingCharge(price, 10, 0).units, 0)
+        assertEq(hostingCharge(price, 10, 20).micros, 950000)
+        assertEq(hostingCharge(price, 10, 30).units, 10)
+    }
+
+    [test]
+    func a_month_runs_on_past_the_end_of_the_year() {
+        now := utcMillis(2026, 12, 25)
+        said := (asked: string) => {
+            month := monthAsked(asked, now)
+            return month != null ? month.label + " " + month.end.slice(0, 10) : "no"
+        }
+        assertEq(said(""), "2026-12 2027-01-01")
+        assertEq(said("2026-3"), "2026-03 2026-04-01")
+        assertEq(said("2026-13"), "2027-01 2027-02-01")
+        assertEq(said("2026-9999999999"), "no")
+    }
+}

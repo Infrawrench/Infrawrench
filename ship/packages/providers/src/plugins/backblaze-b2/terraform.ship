@@ -1,0 +1,198 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    fieldBool,
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+import { splitList } from "./mappers"
+
+export func dynamicBlock(name: string, items: Json[]) Json {
+    var contentAttrs = Json {}
+    if items.length > 0 && items[0].kind() == "object" {
+        for k in items[0].keys() {
+            contentAttrs = contentAttrs.set(k, tfRef(name + ".value." + k))
+        }
+    }
+    var mapItems: Json[] = []
+    for item in items {
+        mapItems.push(tfMap(item))
+    }
+    return tfBlock(Json {
+        for_each: tfList(mapItems),
+        content: tfBlock(contentAttrs)
+    })
+}
+
+func tfStrList(arr: Json) Json {
+    var items: Json[] = []
+    if arr.kind() == "array" {
+        for v in arr.list() {
+            items.push(tfStr(v.asText()))
+        }
+    }
+    return tfList(items)
+}
+
+func tfDays(val: Json) Json {
+    if val.kind() == "number" { return tfNum(val.asNum()) }
+    return tfRef("null")
+}
+
+func mapBucket(resource: Json) Json {
+    fields := resource.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+    bucketType := fieldString(fields, "bucketType")
+    if name == "" || (bucketType != "allPrivate" && bucketType != "allPublic") {
+        return jsonValue(null)
+    }
+
+    var attributes = Json {
+        bucket_name: tfStr(name),
+        bucket_type: tfStr(bucketType)
+    }
+
+    rawInfo := fieldString(fields, "bucketInfo")
+    if rawInfo != "" {
+        info := readJson(rawInfo)
+        if info.kind() == "object" && info.keys().length > 0 {
+            var infoEntries = Json {}
+            for k in info.keys() {
+                infoEntries = infoEntries.set(k, tfStr(info.get(k).asText()))
+            }
+            attributes = attributes.set("bucket_info", tfMap(infoEntries))
+        }
+    }
+
+    rawCors := fieldString(fields, "corsRulesJson")
+    if rawCors != "" {
+        cors := readJson(rawCors)
+        if cors.kind() == "array" && cors.list().length > 0 {
+            var corsItems: Json[] = []
+            for r in cors.list() {
+                maxAge := r.get("maxAgeSeconds").kind() == "number" ? r.num("maxAgeSeconds") : 0
+                corsItems.push(Json {
+                    cors_rule_name: tfStr(r.text("corsRuleName")),
+                    allowed_origins: tfStrList(r.get("allowedOrigins")),
+                    allowed_operations: tfStrList(r.get("allowedOperations")),
+                    allowed_headers: tfStrList(r.get("allowedHeaders")),
+                    expose_headers: tfStrList(r.get("exposeHeaders")),
+                    max_age_seconds: tfNum(maxAge)
+                })
+            }
+            attributes = attributes.set("dynamic \"cors_rules\"", dynamicBlock("cors_rules", corsItems))
+        }
+    }
+
+    rawLifecycle := fieldString(fields, "lifecycleRulesJson")
+    if rawLifecycle != "" {
+        lifecycle := readJson(rawLifecycle)
+        if lifecycle.kind() == "array" && lifecycle.list().length > 0 {
+            var lcItems: Json[] = []
+            for r in lifecycle.list() {
+                lcItems.push(Json {
+                    file_name_prefix: tfStr(r.text("fileNamePrefix")),
+                    days_from_hiding_to_deleting: tfDays(r.get("daysFromHidingToDeleting")),
+                    days_from_uploading_to_hiding: tfDays(r.get("daysFromUploadingToHiding")),
+                    days_from_starting_to_canceling_unfinished_large_files: tfDays(r.get("daysFromStartingToCancelingUnfinishedLargeFiles"))
+                })
+            }
+            attributes = attributes.set("dynamic \"lifecycle_rules\"", dynamicBlock("lifecycle_rules", lcItems))
+        }
+    }
+
+    if fieldString(fields, "encryption") == "SSE-B2" {
+        attributes = attributes.set("default_server_side_encryption", tfBlock(Json {
+            mode: tfStr("SSE-B2"),
+            algorithm: tfStr("AES256")
+        }))
+    }
+
+    if fieldBool(fields, "objectLock") {
+        var lock = Json { is_file_lock_enabled: tfBool(true) }
+        mode := fieldString(fields, "retentionMode")
+        days := fieldNumber(fields, "retentionDays")
+        if mode != "" && mode != "none" && days.kind() == "number" && days.asNum() > 0 {
+            lock = lock.set("default_retention", tfBlock(Json {
+                mode: tfStr(mode),
+                period: tfBlock(Json {
+                    duration: tfNum(days.asNum()),
+                    unit: tfStr("days")
+                })
+            }))
+        }
+        attributes = attributes.set("file_lock_configuration", tfBlock(lock))
+    }
+
+    return Json {
+        resource: Json {
+            "type": "b2_bucket",
+            name,
+            attributes,
+            importId: resource.text("externalId")
+        }
+    }
+}
+
+export func mapB2TerraformResource(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "bucket" {
+        return mapBucket(resource)
+    }
+    if typeId == "application-key" {
+        fields := resource.get("fields")
+        keyName := fieldString(fields, "keyName")
+        capabilities := splitList(fieldString(fields, "capabilities"))
+        if keyName == "" || capabilities.length == 0 {
+            return jsonValue(null)
+        }
+        var capVals: Json[] = []
+        for c in capabilities { capVals.push(tfStr(c)) }
+        var attributes = Json {
+            key_name: tfStr(keyName),
+            capabilities: tfList(capVals)
+        }
+        bucketIds := splitList(fieldString(fields, "bucketIds"))
+        if bucketIds.length > 0 {
+            var bidVals: Json[] = []
+            for bid in bucketIds { bidVals.push(tfStr(bid)) }
+            attributes = attributes.set("bucket_ids", tfList(bidVals))
+        }
+        prefix := fieldString(fields, "namePrefix")
+        if prefix != "" {
+            attributes = attributes.set("name_prefix", tfStr(prefix))
+        }
+        return Json {
+            resource: Json {
+                "type": "b2_application_key",
+                name: keyName,
+                attributes,
+                comments: [
+                    "The provider cannot import an existing key: applying this creates a new key with a new secret."
+                ]
+            }
+        }
+    }
+    return jsonValue(null)
+}
+
+export func b2TerraformExport() Json {
+    return Json {
+        provider: Json { name: "b2", source: "Backblaze/b2", version: "~> 0.14" },
+        providerConfig: Json {
+            application_key_id: tfRef("var.b2_application_key_id"),
+            application_key: tfRef("var.b2_application_key")
+        },
+        variables: [
+            Json { name: "b2_application_key_id", description: "Backblaze B2 application key ID" },
+            Json { name: "b2_application_key", description: "Backblaze B2 application key", sensitive: true }
+        ],
+        supportedResourceTypeIds: ["bucket", "application-key"]
+    }
+}

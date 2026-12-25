@@ -1,0 +1,449 @@
+import { jsonValue } from "std/json"
+import { trim, join, indexOf, substring, len, startsWith } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { findMatches } from "std/regex"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { joinId, nsToIso } from "./api"
+
+export func pluginId() string {
+    return "nomad"
+}
+
+func isTruthyJson(val: Json) bool {
+    if !val.present() { return false }
+    k := val.kind()
+    if k == "boolean" { return val.asBool() }
+    if k == "number" { return val.asNum() != 0 }
+    if k == "string" { return val.asText() != "" }
+    return true
+}
+
+export func jobRow(job: Json, summary: Json) Json {
+    isPeriodic := isTruthyJson(job.get("Periodic"))
+    isParam := isTruthyJson(job.get("ParameterizedJob")) && !job.flag("Dispatched")
+    var out = job.set("Periodic", jsonValue(isPeriodic)).set("ParameterizedJob", jsonValue(isParam))
+    if summary.kind() == "object" {
+        out = out.set("JobSummary", summary)
+    }
+    return out
+}
+
+export func hostOf(addr: string) string {
+    m6 := findMatches("^\\[(.+)\\]:\\d+$", "", addr).list()
+    if m6.length > 0 && m6[0].list().length > 1 {
+        return m6[0].list()[1].asText()
+    }
+    m4 := findMatches("^([^:]+):\\d+$", "", addr).list()
+    if m4.length > 0 && m4[0].list().length > 1 {
+        return m4[0].list()[1].asText()
+    }
+    return addr
+}
+
+export func nodeRow(node: Json) Json {
+    var out = node
+    httpAddr := node.text("HTTPAddr")
+    if httpAddr != "" {
+        out = out.set("Address", jsonValue(hostOf(httpAddr)))
+    }
+    attrs := node.get("Attributes")
+    if attrs.kind() == "object" && attrs.text("nomad.version") != "" {
+        out = out.set("Version", jsonValue(attrs.text("nomad.version")))
+    }
+    return out
+}
+
+func cleanFields(raw: Json) Json {
+    var out = Json {}
+    if raw.kind() != "object" { return out }
+    for k in raw.keys() {
+        v := raw.get(k)
+        if !v.present() { continue }
+        kind := v.kind()
+        if kind == "string" || kind == "number" || kind == "boolean" {
+            out = out.set(k, v)
+        }
+    }
+    return out
+}
+
+func makeNomadInstance(accountId: string, typeId: string, externalId: string, displayName: string, fields: Json, parentResourceId: string, resolvedOutputs: Json) Json {
+    nowIso := isoFromMillis(now())
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: resolvedOutputs.kind() == "object" ? resolvedOutputs : Json {},
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func metaText(m: Json) string {
+    if m.kind() != "object" { return "" }
+    var parts: string[] = []
+    for k in m.keys() {
+        parts.push(k + "=" + m.text(k))
+    }
+    return join(parts, ", ")
+}
+
+export func parseMeta(raw: string) Json {
+    var out = Json {}
+    if raw == "" { return out }
+    matches := findMatches("[^,\\n]+", "", raw).list()
+    for m in matches {
+        caps := m.list()
+        if caps.length == 0 { continue }
+        part := caps[0].asText()
+        eq := indexOf(part, "=")
+        if eq > 0 {
+            k := trim(substring(part, 0, eq))
+            v := trim(substring(part, eq + 1, len(part)))
+            if k != "" {
+                out = out.set(k, jsonValue(v))
+            }
+        }
+    }
+    return out
+}
+
+export func jobRef(accountId: string, ns: string, id: string) string {
+    return accountId + ":nomad-job:" + joinId([ns, id])
+}
+
+export func mapJob(accountId: string, j: Json) Json {
+    ns := j.text("Namespace") != "" ? j.text("Namespace") : "default"
+    id := j.text("ID")
+    name := j.text("Name")
+    summaryObj := j.get("JobSummary").kind() == "object" ? j.get("JobSummary").get("Summary") : jsonValue(null)
+    hasSummary := summaryObj.kind() == "object" && summaryObj.keys().length > 0
+
+    var groups: string[] = []
+    var running = 0
+    var queued = 0
+    var failed = 0
+    var lost = 0
+    if summaryObj.kind() == "object" {
+        for gk in summaryObj.keys() {
+            groups.push(gk)
+            g := summaryObj.get(gk)
+            running = running + g.num("Running")
+            queued = queued + g.num("Queued")
+            failed = failed + g.num("Failed")
+            lost = lost + g.num("Lost")
+        }
+    } else {
+        for tg in j.rows("TaskGroups") {
+            groups.push(tg.text("Name"))
+        }
+    }
+    var dcs: string[] = []
+    for dc in j.rows("Datacenters") { dcs.push(dc.asText()) }
+
+    var fields = Json {
+        namespace: ns,
+        id,
+        datacenters: join(dcs, ", "),
+        groups: join(groups, ", ")
+    }
+    if j.get("Name").present() { fields = fields.set("name", j.get("Name")) }
+    if j.get("Type").present() { fields = fields.set("type", j.get("Type")) }
+    if j.get("Status").present() { fields = fields.set("status", j.get("Status")) }
+    if j.get("StatusDescription").present() { fields = fields.set("statusDescription", j.get("StatusDescription")) }
+    if j.get("Priority").kind() == "number" { fields = fields.set("priority", j.get("Priority")) }
+    if j.get("NodePool").present() { fields = fields.set("nodePool", j.get("NodePool")) }
+    if j.get("Version").kind() == "number" { fields = fields.set("version", j.get("Version")) }
+    if j.get("Stop").kind() == "boolean" { fields = fields.set("stopped", j.get("Stop")) }
+    if j.get("Periodic").kind() == "boolean" { fields = fields.set("periodic", j.get("Periodic")) }
+    if j.get("ParameterizedJob").kind() == "boolean" { fields = fields.set("parameterized", j.get("ParameterizedJob")) }
+    if j.text("ParentID") != "" { fields = fields.set("parentId", jsonValue(j.text("ParentID"))) }
+    if hasSummary {
+        fields = fields.set("running", jsonValue(running))
+        fields = fields.set("queued", jsonValue(queued))
+        fields = fields.set("failed", jsonValue(failed))
+        fields = fields.set("lost", jsonValue(lost))
+    }
+    submitTime := nsToIso(j.get("SubmitTime"))
+    if submitTime != "" { fields = fields.set("submitTime", jsonValue(submitTime)) }
+
+    return makeNomadInstance(accountId, "nomad-job", joinId([ns, id]), name != "" ? name : id, fields, "", Json {})
+}
+
+export func mapAllocation(accountId: string, a: Json) Json {
+    ns := a.text("Namespace") != "" ? a.text("Namespace") : "default"
+    id := a.text("ID")
+    name := a.text("Name")
+    taskStates := a.get("TaskStates")
+    var taskParts: string[] = []
+    var restarts = 0
+    if taskStates.kind() == "object" {
+        for tn in taskStates.keys() {
+            tsObj := taskStates.get(tn)
+            st := tsObj.text("State") != "" ? tsObj.text("State") : "?"
+            taskParts.push(tn + ": " + st)
+            restarts = restarts + tsObj.num("Restarts")
+        }
+    }
+    depStatus := a.get("DeploymentStatus")
+    var fields = Json {
+        namespace: ns,
+        tasks: join(taskParts, ", "),
+        restarts
+    }
+    if a.get("ID").present() { fields = fields.set("id", a.get("ID")) }
+    if a.get("Name").present() { fields = fields.set("name", a.get("Name")) }
+    if a.get("JobID").present() { fields = fields.set("jobId", a.get("JobID")) }
+    if a.get("JobVersion").kind() == "number" { fields = fields.set("jobVersion", a.get("JobVersion")) }
+    if a.get("TaskGroup").present() { fields = fields.set("taskGroup", a.get("TaskGroup")) }
+    if a.get("NodeName").present() { fields = fields.set("node", a.get("NodeName")) }
+    if a.get("NodeID").present() { fields = fields.set("nodeId", a.get("NodeID")) }
+    if a.get("ClientStatus").present() { fields = fields.set("clientStatus", a.get("ClientStatus")) }
+    if a.get("DesiredStatus").present() { fields = fields.set("desiredStatus", a.get("DesiredStatus")) }
+    if depStatus.kind() == "object" && depStatus.get("Healthy").kind() == "boolean" {
+        fields = fields.set("deploymentHealthy", jsonValue(depStatus.flag("Healthy") ? "healthy" : "unhealthy"))
+    }
+    createTime := nsToIso(a.get("CreateTime"))
+    if createTime != "" { fields = fields.set("createTime", jsonValue(createTime)) }
+    modifyTime := nsToIso(a.get("ModifyTime"))
+    if modifyTime != "" { fields = fields.set("modifyTime", jsonValue(modifyTime)) }
+
+    parentId := a.text("JobID") != "" ? jobRef(accountId, ns, a.text("JobID")) : ""
+    return makeNomadInstance(accountId, "nomad-allocation", id, name != "" ? name : id, fields, parentId, Json {})
+}
+
+export func mapDeployment(accountId: string, d: Json) Json {
+    ns := d.text("Namespace") != "" ? d.text("Namespace") : "default"
+    id := d.text("ID")
+    jobId := d.text("JobID")
+    jobVer := d.get("JobVersion").present() ? d.text("JobVersion") : "?"
+    tgObj := d.get("TaskGroups")
+    var groupNames: string[] = []
+    var desired = 0
+    var placed = 0
+    var healthy = 0
+    var unhealthy = 0
+    var canariesPending = 0
+    if tgObj.kind() == "object" {
+        for gn in tgObj.keys() {
+            groupNames.push(gn)
+            g := tgObj.get(gn)
+            desired = desired + g.num("DesiredTotal")
+            placed = placed + g.num("PlacedAllocs")
+            healthy = healthy + g.num("HealthyAllocs")
+            unhealthy = unhealthy + g.num("UnhealthyAllocs")
+            if g.num("DesiredCanaries") > 0 && !g.flag("Promoted") {
+                canariesPending = canariesPending + 1
+            }
+        }
+    }
+    var fields = Json {
+        namespace: ns,
+        groups: join(groupNames, ", "),
+        desired,
+        placed,
+        healthy,
+        unhealthy,
+        canariesPending
+    }
+    if d.get("ID").present() { fields = fields.set("id", d.get("ID")) }
+    if d.get("JobID").present() { fields = fields.set("jobId", d.get("JobID")) }
+    if d.get("JobVersion").kind() == "number" { fields = fields.set("jobVersion", d.get("JobVersion")) }
+    if d.get("Status").present() { fields = fields.set("status", d.get("Status")) }
+    if d.get("StatusDescription").present() { fields = fields.set("statusDescription", d.get("StatusDescription")) }
+
+    parentId := jobId != "" ? jobRef(accountId, ns, jobId) : ""
+    return makeNomadInstance(accountId, "nomad-deployment", id, jobId + " v" + jobVer, fields, parentId, Json {})
+}
+
+export func mapNode(accountId: string, n: Json, hasAllocCount: bool, allocations: number) Json {
+    id := n.text("ID")
+    name := n.text("Name")
+    driversObj := n.get("Drivers")
+    var healthyDrivers: string[] = []
+    if driversObj.kind() == "object" {
+        for dk in driversObj.keys() {
+            if driversObj.get(dk).flag("Healthy") { healthyDrivers.push(dk) }
+        }
+    }
+    resObj := n.get("NodeResources")
+    var fields = Json {
+        drivers: join(healthyDrivers, ", ")
+    }
+    if n.get("Name").present() { fields = fields.set("name", n.get("Name")) }
+    if n.get("Datacenter").present() { fields = fields.set("datacenter", n.get("Datacenter")) }
+    if n.get("NodeClass").present() { fields = fields.set("nodeClass", n.get("NodeClass")) }
+    if n.get("NodePool").present() { fields = fields.set("nodePool", n.get("NodePool")) }
+    if n.get("Status").present() { fields = fields.set("status", n.get("Status")) }
+    if n.get("Drain").kind() == "boolean" { fields = fields.set("drain", n.get("Drain")) }
+    if n.get("SchedulingEligibility").present() { fields = fields.set("eligibility", n.get("SchedulingEligibility")) }
+    if n.get("Address").present() { fields = fields.set("address", n.get("Address")) }
+    if n.get("Version").present() { fields = fields.set("version", n.get("Version")) }
+    if resObj.kind() == "object" {
+        cpu := resObj.get("Cpu")
+        if cpu.kind() == "object" {
+            if cpu.get("CpuShares").kind() == "number" { fields = fields.set("cpuMhz", cpu.get("CpuShares")) }
+            if cpu.get("TotalCpuCores").kind() == "number" { fields = fields.set("cores", cpu.get("TotalCpuCores")) }
+        }
+        mem := resObj.get("Memory")
+        if mem.kind() == "object" && mem.get("MemoryMB").kind() == "number" {
+            fields = fields.set("memoryMb", mem.get("MemoryMB"))
+        }
+        disk := resObj.get("Disk")
+        if disk.kind() == "object" && disk.get("DiskMB").kind() == "number" {
+            fields = fields.set("diskMb", disk.get("DiskMB"))
+        }
+    }
+    if hasAllocCount {
+        fields = fields.set("allocations", jsonValue(allocations))
+    }
+    outputs := Json { address: n.text("Address"), name }
+    return makeNomadInstance(accountId, "nomad-node", id, name != "" ? name : id, fields, "", outputs)
+}
+
+export func mapVariable(accountId: string, v: Json) Json {
+    ns := v.text("Namespace") != "" ? v.text("Namespace") : "default"
+    path := v.text("Path")
+    itemsObj := v.get("Items")
+    var fields = Json { namespace: ns, path }
+    if itemsObj.kind() == "object" {
+        ks := itemsObj.keys()
+        fields = fields.set("keys", jsonValue(join(ks, ", ")))
+        fields = fields.set("items", jsonValue(ks.length))
+    }
+    modTime := nsToIso(v.get("ModifyTime"))
+    if modTime != "" { fields = fields.set("modifyTime", jsonValue(modTime)) }
+    return makeNomadInstance(accountId, "nomad-variable", joinId([ns, path]), path, fields, "", Json {})
+}
+
+export func mapToken(accountId: string, t: Json) Json {
+    accessorId := t.text("AccessorID")
+    name := t.text("Name")
+    var pols: string[] = []
+    for p in t.rows("Policies") { pols.push(p.asText()) }
+    var roles: string[] = []
+    for r in t.rows("Roles") {
+        rn := r.text("Name") != "" ? r.text("Name") : r.text("ID")
+        roles.push(rn)
+    }
+    var fields = Json {
+        policies: join(pols, ", "),
+        roles: join(roles, ", ")
+    }
+    if t.get("AccessorID").present() { fields = fields.set("accessorId", t.get("AccessorID")) }
+    if t.get("Name").present() { fields = fields.set("name", t.get("Name")) }
+    if t.get("Type").present() { fields = fields.set("type", t.get("Type")) }
+    if t.get("Global").kind() == "boolean" { fields = fields.set("global", t.get("Global")) }
+    if t.get("CreateTime").present() { fields = fields.set("createTime", t.get("CreateTime")) }
+    exp := t.text("ExpirationTime")
+    if exp != "" && !startsWith(exp, "0001") {
+        fields = fields.set("expirationTime", jsonValue(exp))
+    }
+    return makeNomadInstance(accountId, "nomad-acl-token", accessorId, name != "" ? name : accessorId, fields, "", Json {})
+}
+
+export func mapVolume(accountId: string, v: Json, volType: string) Json {
+    ns := v.text("Namespace") != "" ? v.text("Namespace") : "default"
+    id := v.text("ID")
+    name := v.text("Name")
+    var fields = Json {
+        namespace: ns,
+        "type": volType
+    }
+    if v.get("ID").present() { fields = fields.set("id", v.get("ID")) }
+    if v.get("Name").present() { fields = fields.set("name", v.get("Name")) }
+    if v.get("PluginID").present() { fields = fields.set("pluginId", v.get("PluginID")) }
+    if v.get("Provider").present() { fields = fields.set("provider", v.get("Provider")) }
+    if v.get("State").present() { fields = fields.set("state", v.get("State")) }
+    if v.get("Schedulable").kind() == "boolean" { fields = fields.set("schedulable", v.get("Schedulable")) }
+    if v.get("AccessMode").present() { fields = fields.set("accessMode", v.get("AccessMode")) }
+    if v.get("AttachmentMode").present() { fields = fields.set("attachmentMode", v.get("AttachmentMode")) }
+    if v.get("CapacityBytes").kind() == "number" {
+        fields = fields.set("capacityBytes", v.get("CapacityBytes"))
+    } else if v.get("Capacity").kind() == "number" {
+        fields = fields.set("capacityBytes", v.get("Capacity"))
+    }
+    if v.get("NodeID").present() { fields = fields.set("nodeId", v.get("NodeID")) }
+    if volType == "csi" {
+        health := "" + v.num("ControllersHealthy") + "/" + v.num("ControllersExpected") + " controllers, " + v.num("NodesHealthy") + "/" + v.num("NodesExpected") + " nodes"
+        fields = fields.set("health", jsonValue(health))
+    }
+    return makeNomadInstance(accountId, "nomad-volume", joinId([volType, ns, id]), name != "" ? name : id, fields, "", Json {})
+}
+
+export func mapCsiPlugin(accountId: string, p: Json) Json {
+    id := p.text("ID")
+    var fields = Json {
+        controllers: "" + p.num("ControllersHealthy") + "/" + p.num("ControllersExpected"),
+        nodes: "" + p.num("NodesHealthy") + "/" + p.num("NodesExpected")
+    }
+    if p.get("ID").present() { fields = fields.set("id", p.get("ID")) }
+    if p.get("Provider").present() { fields = fields.set("provider", p.get("Provider")) }
+    if p.get("Version").present() { fields = fields.set("version", p.get("Version")) }
+    if p.get("ControllerRequired").kind() == "boolean" { fields = fields.set("controllerRequired", p.get("ControllerRequired")) }
+    return makeNomadInstance(accountId, "nomad-csi-plugin", id, id, fields, "", Json {})
+}
+
+export func mapService(accountId: string, ns: string, name: string, tags: string[], hasInstances: bool, instances: number) Json {
+    var fields = Json {
+        namespace: ns,
+        name,
+        tags: join(tags, ", ")
+    }
+    if hasInstances {
+        fields = fields.set("instances", jsonValue(instances))
+    }
+    return makeNomadInstance(accountId, "nomad-service", joinId([ns, name]), name, fields, "", Json {})
+}
+
+export func mapNamespace(accountId: string, n: Json) Json {
+    name := n.text("Name")
+    ext := pathEncode(name)
+    fields := Json {
+        name,
+        description: n.text("Description"),
+        quota: n.text("Quota"),
+        meta: metaText(n.get("Meta"))
+    }
+    return makeNomadInstance(accountId, "nomad-namespace", ext, name, fields, "", Json { name })
+}
+
+export func mapPool(accountId: string, p: Json, hasNodes: bool, nodes: number) Json {
+    name := p.text("Name")
+    ext := pathEncode(name)
+    sched := p.get("SchedulerConfiguration")
+    algo := sched.kind() == "object" ? sched.text("SchedulerAlgorithm") : ""
+    var fields = Json {
+        name,
+        description: p.text("Description"),
+        schedulerAlgorithm: algo,
+        meta: metaText(p.get("Meta"))
+    }
+    if hasNodes {
+        fields = fields.set("nodes", jsonValue(nodes))
+    }
+    return makeNomadInstance(accountId, "nomad-node-pool", ext, name, fields, "", Json { name })
+}
+
+export func mapPolicy(accountId: string, p: Json) Json {
+    name := p.text("Name")
+    ext := pathEncode(name)
+    fields := Json {
+        name,
+        description: p.text("Description")
+    }
+    var outputs = Json { name }
+    if p.get("Rules").present() {
+        outputs = outputs.set("rules", jsonValue(p.text("Rules")))
+    }
+    return makeNomadInstance(accountId, "nomad-acl-policy", ext, name, fields, "", outputs)
+}

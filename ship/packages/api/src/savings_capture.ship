@@ -1,0 +1,384 @@
+import { Plugin, PluginClient, ClientReply, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { Dict } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { abs } from "std/math"
+import { uuid } from "std/crypto"
+import { len, substring } from "std/str"
+import { isoFromMillis } from "std/time"
+import { ApiServices } from "./types"
+import { currentMillis, jsonColumn } from "./auth"
+import { idleSettings } from "./account_poll"
+import { findRow, findRows, rowsOrLog } from "./found"
+import { accountPlugin, withAccount } from "./provider_call"
+import { orphanReason, simpleFields, typeOf } from "./savings"
+import { carriesTags, tagsOf } from "./tags"
+import { Batch, changeIn, rowsIn, together } from "./trials"
+
+// Books a saving when somebody acts on waste: deletes something unused, moves
+// to a smaller size, sets a sleep schedule or gives up a seat. A saving that
+// cannot be booked never stops the action it came from.
+
+const MONTH_DAYS = 30.437
+const WINDOW_DAYS = 30
+const DAY_MS = 86400000
+const LONGEST_TITLE = 200
+const LONGEST_NOTE = 500
+
+func nothing() Json { return jsonValue(null) }
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : nothing() }
+func dayAt(services: ApiServices, back: number) string { return substring(isoFromMillis(currentMillis(services) - back * DAY_MS), 0, 10) }
+
+// `saving` holds the columns of savings_events. The same act, seen twice, is one saving.
+func book(services: ApiServices, orgId: string, saving: Json) string {
+    id := uuid()
+    stamp := jsonValue(isoFromMillis(currentMillis(services)))
+    title := saving.text("title")
+    var note = "Saving: " + title
+    if len(note) > LONGEST_NOTE { note = substring(note, 0, LONGEST_NOTE - 1) + "…" }
+    held := (key: string) => saving.get(key).present() ? saving.get(key) : nothing()
+    tags := saving.get("tags")
+    var made = false
+    problem := together(services.db, (batch: Batch) => {
+        rows := rowsIn(batch, "INSERT INTO savings_events (id, organization_id, kind, source, title, note, occurred_on, account_id, plugin_id, resource_type_id, resource_id, external_id, resource_name, tags, projected_monthly_amount, currency, baseline_daily_estimate, post_daily_estimate, off_fraction, schedule_id, dedupe_key, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24) ON CONFLICT DO NOTHING RETURNING id", [
+            jsonValue(id), jsonValue(orgId), saving.get("kind"), saving.get("source"), jsonValue(len(title) > LONGEST_TITLE ? substring(title, 0, LONGEST_TITLE) : title), held("note"), saving.get("day"),
+            held("accountId"), held("pluginId"), held("typeId"), held("resourceId"), held("externalId"), held("resourceName"), tags.kind() == "object" ? jsonValue(tags.encode()) : nothing(),
+            held("monthly"), held("currency"), held("before"), held("after"), held("offFraction"), held("scheduleId"), held("key"), held("userId"), stamp, stamp
+        ])
+        if rows.length == 0 { return }
+        made = true
+        annotation := jsonValue(uuid())
+        changeIn(batch, "INSERT INTO cost_annotations (id, organization_id, start_date, text, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)", [annotation, jsonValue(orgId), saving.get("day"), jsonValue(note), held("userId"), stamp, stamp])
+        changeIn(batch, "UPDATE savings_events SET cost_annotation_id = $1 WHERE id = $2", [annotation, jsonValue(id)])
+    })
+    if problem != "" {
+        eprintln("[savings] " + title + ": " + problem)
+        return ""
+    }
+    return made ? id : ""
+}
+
+func tagsIn(fields: Json) Json {
+    if !carriesTags(fields) { return nothing() }
+    found := tagsOf(fields)
+    var out = Json {}
+    for key in found.keys() { out = out.set(key, jsonValue(found.getOr(key, ""))) }
+    return out
+}
+
+func resourceRow(services: ApiServices, orgId: string, id: string) Json {
+    return findRow(services.db, "SELECT id, account_id, plugin_id, resource_type_id, external_id, display_name, fields_json FROM resources WHERE organization_id = $1 AND id = $2", [jsonValue(orgId), jsonValue(id)]).row
+}
+
+// What a resource costs a day: { perDay, currency }, from the bill if it is
+// named there in one currency, or else the provider's own estimate, or null.
+func dailyCost(services: ApiServices, orgId: string, accountId: string, typeId: string, externalId: string, fields: Json) Json {
+    if externalId != "" {
+        billed := rowsOrLog(
+            services.db, "[savings] cost",
+            "SELECT currency, SUM(amount) AS amount FROM cost_daily WHERE organization_id = $1 AND account_id = $2 AND resource_id = $3 AND day >= $4 AND day <= $5 GROUP BY currency",
+            [jsonValue(orgId), jsonValue(accountId), jsonValue(externalId), jsonValue(dayAt(services, WINDOW_DAYS)), jsonValue(dayAt(services, 1))]
+        )
+        if billed.length == 1 && billed[0].num("amount") > 0 { return Json { perDay: billed[0].num("amount") / WINDOW_DAYS, currency: billed[0].get("currency") } }
+    }
+    var asked = Json {}
+    for key in fields.keys() { asked = asked.set(key, jsonValue(fields.get(key).kind() == "string" ? fields.text(key) : fields.get(key).encode())) }
+    said := withAccount(services, orgId, accountId, (_plugin: Plugin, client: PluginClient) => {
+        if client.estimateCost == null { return ClientReply.Void }
+        estimate := client.estimateCost
+        return estimate(typeId, asked)
+    })
+    if !replyOk(said) {
+        eprintln("[savings] estimate for " + typeId + ": " + replyError(said))
+        return nothing()
+    }
+    price := replyJson(said)
+    return price.get("monthlyAmount").kind() == "number" ? Json { perDay: price.num("monthlyAmount") / MONTH_DAYS, currency: price.get("currency") } : nothing()
+}
+
+// Something was deleted. It is a saving only if it was seen to be unused.
+export func deletionSaving(services: ApiServices, orgId: string, resource: Json, source: string, userId: string) void {
+    id := resource.text("resourceId")
+    row := resourceRow(services, orgId, id)
+    given := resource.get("fields")
+    fields := simpleFields(given.kind() == "object" ? given : jsonColumn(row, "fields_json"))
+    rule := match accountPlugin(services, resource.text("pluginId")) {
+        plugin: Plugin => typeOf(plugin, resource.text("typeId")).get("orphanRule"),
+        _ => Json {},
+    }
+    var reason = orphanReason(rule, fields)
+    var idleEstimate = nothing()
+    if reason == "" {
+        rules := idleSettings(services, orgId).rules
+        for finding in rowsOrLog(services.db, "[savings] idle", "SELECT plugin_id, rule_id, reason, estimate FROM account_idle_findings WHERE organization_id = $1 AND resource_id = $2 LIMIT 5", [jsonValue(orgId), jsonValue(id)]) {
+            chosen := rules.get(finding.text("plugin_id") + ":" + finding.text("rule_id")).get("enabled")
+            if reason != "" || (chosen.kind() == "boolean" && !chosen.asBool()) { continue }
+            reason = finding.text("reason")
+            idleEstimate = jsonColumn(finding, "estimate")
+        }
+    }
+    if reason == "" { return }
+    var cost = dailyCost(services, orgId, resource.text("accountId"), resource.text("typeId"), row.text("external_id"), fields)
+    if !cost.present() && idleEstimate.get("monthlyAmount").kind() == "number" { cost = Json { perDay: idleEstimate.num("monthlyAmount") / MONTH_DAYS, currency: idleEstimate.get("currency") } }
+    known := cost.present()
+    stored := row.text("display_name") != "" ? row.text("display_name") : id
+    name := resource.text("name") != "" ? resource.text("name") : stored
+    _saved := book(services, orgId, Json {
+        kind: "orphan_deletion", source, title: "Deleted " + name, note: reason, day: dayAt(services, 0),
+        accountId: resource.get("accountId"), pluginId: resource.get("pluginId"), typeId: resource.get("typeId"), resourceId: id, externalId: orNull(row.text("external_id")), resourceName: name, tags: tagsIn(fields),
+        monthly: known ? jsonValue(cost.num("perDay") * MONTH_DAYS) : nothing(), currency: known ? cost.get("currency") : nothing(),
+        before: known ? cost.get("perDay") : nothing(), after: known ? jsonValue(0) : nothing(), key: "orphan_deletion:" + id, userId: orNull(userId)
+    })
+}
+
+func sizeIn(rule: Json, fields: Json) string {
+    for key in [rule.text("sizeFieldKey"), rule.text("createSizeFieldKey")] {
+        value := key != "" ? fields.get(key) : nothing()
+        if value.present() { return value.kind() == "string" ? value.asText() : value.encode() }
+    }
+    return ""
+}
+
+// The sizes a type comes in, at the prices of the resource's region.
+func sizesFor(services: ApiServices, orgId: string, accountId: string, kind: Json, fields: Json) Json[] {
+    rule := kind.get("rightsizing")
+    picker := rule.text("createSizeFieldKey") != "" ? rule.text("createSizeFieldKey") : rule.text("sizeFieldKey")
+    said := withAccount(services, orgId, accountId, (_plugin: Plugin, client: PluginClient) => {
+        if client.getCreateConfig == null { return ClientReply.Void }
+        config := client.getCreateConfig
+        shown := config(kind.text("id"), jsonValue(null))
+        if !replyOk(shown) { return shown }
+        var sizes: Json[] = []
+        for f in replyJson(shown).rows("fields") { if sizes.length == 0 && f.text("key") == picker && f.text("kind") == "size-picker" { sizes = f.rows("sizes") } }
+        if sizes.length == 0 || client.getCreateSizePricing == null { return ClientReply.Ok(jsonValue(sizes)) }
+        var wanted: Json[] = []
+        for s in sizes { wanted.push(Json { id: s.get("id"), vcpus: s.get("vcpus"), memoryMb: s.get("memoryMb") }) }
+        region := fields.text(rule.text("regionFieldKey"))
+        price := client.getCreateSizePricing
+        priced := price(kind.text("id"), region != "" ? Json { regionId: region, sizes: wanted } : Json { sizes: wanted })
+        if !replyOk(priced) { return ClientReply.Ok(jsonValue(sizes)) }
+        var out: Json[] = []
+        for s in sizes {
+            here := replyJson(priced).get(s.text("id"))
+            out.push(here.kind() == "number" ? s.set("priceMonthly", here) : s)
+        }
+        return ClientReply.Ok(jsonValue(out))
+    })
+    if !replyOk(said) { eprintln("[savings] sizes of " + kind.text("id") + ": " + replyError(said)) }
+    var none: Json[] = []
+    return replyOk(said) && replyJson(said).kind() == "array" ? replyJson(said).list() : none
+}
+
+// `resource` has `fieldsBefore` and `fieldsAfter`. Growing is not a saving.
+export func resizeSaving(services: ApiServices, orgId: string, resource: Json, source: string, userId: string) void {
+    kind := match accountPlugin(services, resource.text("pluginId")) {
+        plugin: Plugin => typeOf(plugin, resource.text("typeId")),
+        _ => Json {},
+    }
+    rule := kind.get("rightsizing")
+    if rule.kind() != "object" { return }
+    earlier := simpleFields(resource.get("fieldsBefore"))
+    later := simpleFields(resource.get("fieldsAfter"))
+    was := sizeIn(rule, earlier)
+    chosen := sizeIn(rule, later)
+    if was == "" || chosen == "" || was == chosen { return }
+    var large = Json {}
+    var small = Json {}
+    for size in sizesFor(services, orgId, resource.text("accountId"), kind, earlier.merge(later)) {
+        if size.text("id") == was { large = size }
+        if size.text("id") == chosen { small = size }
+    }
+    priced := large.get("priceMonthly").kind() == "number" && small.get("priceMonthly").kind() == "number"
+    if priced && small.num("priceMonthly") >= large.num("priceMonthly") { return }
+    if !priced {
+        if large.text("id") == "" || small.text("id") == "" { return }
+        if small.num("vcpus") > large.num("vcpus") || small.num("memoryMb") > large.num("memoryMb") { return }
+        if small.num("vcpus") == large.num("vcpus") && small.num("memoryMb") == large.num("memoryMb") { return }
+    }
+    label := (size: Json, id: string) => size.text("label") != "" ? size.text("label") : id
+    today := dayAt(services, 0)
+    _saved := book(services, orgId, Json {
+        kind: "rightsizing", source, title: "Resized " + resource.text("name") + " from " + label(large, was) + " to " + label(small, chosen), day: today,
+        accountId: resource.get("accountId"), pluginId: resource.get("pluginId"), typeId: resource.get("typeId"), resourceId: resource.get("resourceId"),
+        externalId: orNull(resource.text("externalId")), resourceName: resource.get("name"), tags: tagsIn(earlier.merge(later)),
+        monthly: priced ? jsonValue(large.num("priceMonthly") - small.num("priceMonthly")) : nothing(),
+        currency: priced ? jsonValue(rule.text("priceCurrency") != "" ? rule.text("priceCurrency") : "USD") : nothing(),
+        before: priced ? jsonValue(large.num("priceMonthly") / MONTH_DAYS) : nothing(), after: priced ? jsonValue(small.num("priceMonthly") / MONTH_DAYS) : nothing(),
+        key: "rightsizing:" + resource.text("resourceId") + ":" + chosen + ":" + today, userId: orNull(userId)
+    })
+}
+
+// What a sync found changed in the provider's own console.
+export func savingsFromSync(services: ApiServices, orgId: string, accountId: string, plugin: Plugin, prior: Dict<Json>, items: Json[], changes: Json[]) void {
+    for c in changes {
+        kind := typeOf(plugin, c.text("typeId"))
+        id := c.text("resourceId")
+        before := jsonColumn(prior.getOr(id, Json {}), "fields_json")
+        seen := Json { resourceId: id, accountId, pluginId: c.get("pluginId"), typeId: c.get("typeId"), name: c.get("name") }
+        if c.text("kind") == "deleted" && kind.get("orphanRule").kind() == "object" { deletionSaving(services, orgId, seen.set("fields", before), "detected", "") }
+        if c.text("kind") != "updated" || kind.get("rightsizing").kind() != "object" { continue }
+        var resized = false
+        for d in c.rows("diff") { if d.text("field") == kind.get("rightsizing").text("sizeFieldKey") { resized = true } }
+        if !resized { continue }
+        for item in items {
+            if item.text("id") == id { resizeSaving(services, orgId, seen.merge(Json { fieldsBefore: before, fieldsAfter: item.get("fieldsJson"), externalId: item.get("externalId") }), "detected", "") }
+        }
+    }
+}
+
+// A schedule in force saves for as long as it runs. `off` is the part of a week
+// it is off.
+export func scheduleSaving(services: ApiServices, orgId: string, schedule: Json, off: number, userId: string) void {
+    row := resourceRow(services, orgId, schedule.text("resource_id"))
+    if row.text("id") == "" || off <= 0 { return }
+    id := schedule.get("id")
+    held := findRows(services.db, "SELECT id, CAST(ended_on AS TEXT) AS ended_on, off_fraction FROM savings_events WHERE organization_id = $1 AND schedule_id = $2", [jsonValue(orgId), id])
+    if held.problem != "" {
+        eprintln("[savings] schedule " + id.asText() + ": " + held.problem)
+        return
+    }
+    var recent = ""
+    for event in held.rows {
+        if event.text("ended_on") == "" { return }
+        // Paused and resumed at once: the same stretch goes on.
+        if recent == "" && event.text("ended_on") >= dayAt(services, 1) && event.get("off_fraction").present() && abs(event.num("off_fraction") - off) < 0.000001 { recent = event.text("id") }
+    }
+    if recent != "" {
+        _reopened := rowsOrLog(services.db, "[savings] reopen", "UPDATE savings_events SET ended_on = NULL, updated_at = $1 WHERE id = $2", [jsonValue(isoFromMillis(currentMillis(services))), jsonValue(recent)])
+        return
+    }
+    fields := simpleFields(jsonColumn(row, "fields_json"))
+    cost := dailyCost(services, orgId, schedule.text("account_id"), schedule.text("resource_type_id"), row.text("external_id"), fields)
+    known := cost.present()
+    _saved := book(services, orgId, Json {
+        kind: "sleep_schedule", source: "in_app", title: "Sleep schedule on " + row.text("display_name"), day: dayAt(services, 0),
+        accountId: schedule.get("account_id"), pluginId: schedule.get("plugin_id"), typeId: schedule.get("resource_type_id"), resourceId: schedule.get("resource_id"),
+        externalId: orNull(row.text("external_id")), resourceName: row.get("display_name"), tags: tagsIn(fields),
+        monthly: known ? jsonValue(cost.num("perDay") * MONTH_DAYS * off) : nothing(), currency: known ? cost.get("currency") : nothing(),
+        before: known ? cost.get("perDay") : nothing(), offFraction: off, scheduleId: id, userId: orNull(userId)
+    })
+}
+
+// What it saved while it ran stays on the books.
+export func endScheduleSaving(services: ApiServices, orgId: string, scheduleId: string) void {
+    _ended := rowsOrLog(services.db, "[savings] end", "UPDATE savings_events SET ended_on = $1, updated_at = $2 WHERE organization_id = $3 AND schedule_id = $4 AND ended_on IS NULL", [jsonValue(dayAt(services, 0)), jsonValue(isoFromMillis(currentMillis(services))), jsonValue(orgId), jsonValue(scheduleId)])
+}
+
+export func seatSaving(services: ApiServices, orgId: string, seat: Json, finding: string, source: string, userId: string) void {
+    var holder = seat.text("memberId")
+    for key in ["login", "email", "name"] { if seat.text(key) != "" { holder = seat.text(key) } }
+    priced := seat.get("monthlyPrice").kind() == "number"
+    perDay := seat.num("monthlyPrice") / MONTH_DAYS
+    cheaper := seat.get("downgrade")
+    moved := finding == "downgrade"
+    if moved && (cheaper.kind() != "object" || cheaper.get("price").text("currency") != seat.text("currency")) { return }
+    after := moved ? cheaper.get("price").num("monthly") / MONTH_DAYS : 0
+    whose := seat.text("accountId") + ":" + seat.text("memberId")
+    notes := Json { inactive: "Seat was inactive", duplicate: "Same person held a seat on another tool in the same category", downgrade: "Moved to a cheaper tier" }
+    _saved := book(services, orgId, Json {
+        kind: "saas_seat", source, title: moved ? "Moved " + holder + " to " + cheaper.text("seatType") : "Removed " + seat.text("product") + " seat for " + holder, note: notes.get(finding), day: dayAt(services, 0),
+        accountId: seat.get("accountId"), pluginId: seat.get("pluginId"), typeId: orNull(seat.get("resource").text("resourceTypeId")), resourceName: holder + " (" + seat.text("seatType") + ")",
+        monthly: priced ? jsonValue((perDay - after) * MONTH_DAYS) : nothing(), currency: orNull(seat.text("currency")), before: priced ? jsonValue(perDay) : nothing(), after: priced ? jsonValue(after) : nothing(),
+        key: moved ? "seat_downgrade:" + whose + ":" + cheaper.text("seatType") : "seat_removal:" + whose + (seat.text("seatKey") != "" ? ":" + seat.text("seatKey") : ""), userId: orNull(userId)
+    })
+}
+
+// Seats an account had, against what its provider lists now.
+export func savingsFromSeats(services: ApiServices, orgId: string, accountId: string, before: Json, current: Json[]) void {
+    for finding in before.rows("findings") {
+        for seat in before.rows("seats") {
+            if seat.text("id") != finding.text("seatId") || seat.text("accountId") != accountId { continue }
+            var next = Json {}
+            for now in current { if now.text("memberId") == seat.text("memberId") && now.text("seatKey") == seat.text("seatKey") { next = now } }
+            kept := next.text("memberId") != ""
+            moved := kept && seat.get("downgrade").kind() == "object" && next.text("seatType") == seat.get("downgrade").text("seatType")
+            leaving := !kept || (next.get("pendingRemovalOn").present() && !seat.get("pendingRemovalOn").present())
+            if finding.text("kind") == "downgrade" ? moved : leaving { seatSaving(services, orgId, seat, finding.text("kind"), "detected", "") }
+        }
+    }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { dict } from "std/collections"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { round } from "std/math"
+    import { openSql, sqlClose } from "std/sql"
+    import { isoMillis } from "std/time"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func acting_on_waste_is_booked_once() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        run := (sql: string, args: Json[]) => { assertEq(findRow(db, sql, args).problem, "") }
+        run("INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')", [])
+        match encrypt("{}", key, buildAad("account", "a", "credentials")) {
+            ok(sealed) => run("INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'fake', 'Fake', $1, $2)", [jsonValue(sealed.ciphertext), jsonValue(sealed.iv)]),
+            err(e) => assertEq(e.message, ""),
+        }
+        run("INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, external_id, display_name, fields_json) VALUES ('vm', 'o', 'a', 'fake', 'vm', 'x', 'VM', '{\"size\":\"big\",\"server\":\"\"}')", [])
+        plugins := dict<Plugin>()
+        plugins.put("fake", Plugin {
+            manifest: Json { id: "fake", displayName: "Fake" },
+            resourceTypes: [Json { id: "vm", rightsizing: Json { sizeFieldKey: "size", priceCurrency: "EUR" }, orphanRule: Json { conditions: [Json { fieldKey: "server", when: "empty" }], reason: "Unused" } }],
+            createClient: (_c: Json, _s: HostServices) => PluginClient {
+                listResources: (_t: string, _a: string) => ClientReply.Void,
+                getResource: (_t: string, _r: string, _a: string) => ClientReply.Void,
+                renderDetail: (_r: Json) => ClientReply.Void,
+                estimateCost: (_t: string, _f: Json) => ClientReply.Ok(Json { monthlyAmount: 60, currency: "EUR" }),
+                getCreateConfig: (_t: string, _p: Json) => ClientReply.Ok(Json { fields: [Json { key: "size", kind: "size-picker", sizes: [
+                    Json { id: "big", label: "Big", vcpus: 4, memoryMb: 8192, priceMonthly: 40 }, Json { id: "small", label: "Small", vcpus: 2, memoryMb: 4096, priceMonthly: 15 }
+                ] }] })
+            }
+        })
+        clock := [isoMillis("2026-06-01T12:00:00Z") / 1000]
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => clock[0] }
+        events := () => rowsOrLog(db, "events", "SELECT * FROM savings_events ORDER BY created_at, title", [])
+        whom := Json { resourceId: "vm", accountId: "a", pluginId: "fake", typeId: "vm", name: "VM" }
+
+        resizeSaving(services, "o", whom.merge(Json { fieldsBefore: Json { size: "small" }, fieldsAfter: Json { size: "big" } }), "in_app", "")
+        assertEq(events().length, 0)
+        smaller := whom.merge(Json { fieldsBefore: Json { size: "big" }, fieldsAfter: Json { size: "small" } })
+        resizeSaving(services, "o", smaller, "in_app", "")
+        // The next sync sees the same change.
+        resizeSaving(services, "o", smaller, "detected", "")
+        assertEq(events().length, 1)
+        assertEq(events()[0].text("title") + " " + events()[0].num("projected_monthly_amount") + " " + events()[0].text("currency"), "Resized VM from Big to Small 25 EUR")
+        assertEq(rowsOrLog(db, "notes", "SELECT text FROM cost_annotations", [])[0].text("text"), "Saving: Resized VM from Big to Small")
+
+        schedule := Json { id: "s", resource_id: "vm", account_id: "a", plugin_id: "fake", resource_type_id: "vm" }
+        clock[0] = clock[0] + 1
+        scheduleSaving(services, "o", schedule, 0.5, "")
+        assertEq(round(events()[1].num("projected_monthly_amount")), 30)
+        endScheduleSaving(services, "o", "s")
+        scheduleSaving(services, "o", schedule, 0.5, "")
+        assertEq(events().length, 2)
+        assert(!events()[1].get("ended_on").present())
+        endScheduleSaving(services, "o", "s")
+        clock[0] = clock[0] + 1
+        scheduleSaving(services, "o", schedule, 0.25, "")
+        assertEq(events().length, 3)
+
+        clock[0] = clock[0] + 1
+        deletionSaving(services, "o", whom.set("fields", Json { server: "in-use" }), "in_app", "")
+        assertEq(events().length, 3)
+        deletionSaving(services, "o", whom, "in_app", "")
+        deletionSaving(services, "o", whom, "detected", "")
+        assertEq(events().length, 4)
+        assertEq(events()[3].text("title") + ": " + events()[3].text("note"), "Deleted VM: Unused")
+
+        clock[0] = clock[0] + 1
+        seat := Json { id: "1", accountId: "a", pluginId: "fake", memberId: "m", seatKey: "", email: "p@x.test", product: "Tool", seatType: "Pro", monthlyPrice: 20, currency: "USD", downgrade: Json { seatType: "Basic", price: Json { monthly: 5, currency: "USD" } } }
+        savingsFromSeats(services, "o", "a", Json { seats: [seat], findings: [Json { kind: "downgrade", seatId: "1" }] }, [Json { memberId: "m", seatKey: "", seatType: "Pro" }])
+        assertEq(events().length, 4)
+        savingsFromSeats(services, "o", "a", Json { seats: [seat], findings: [Json { kind: "downgrade", seatId: "1" }] }, [Json { memberId: "m", seatKey: "", seatType: "Basic" }])
+        assertEq(events()[4].text("title") + " " + round(events()[4].num("projected_monthly_amount")), "Moved p@x.test to Basic 15")
+        clock[0] = clock[0] + 1
+        savingsFromSeats(services, "o", "a", Json { seats: [seat], findings: [Json { kind: "inactive", seatId: "1" }] }, [])
+        assertEq(events()[5].text("title"), "Removed Tool seat for p@x.test")
+    }
+}

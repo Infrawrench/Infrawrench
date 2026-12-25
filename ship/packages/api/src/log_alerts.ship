@@ -1,0 +1,226 @@
+import { Dict, dict, includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { findMatches, matchingIndices, patternError } from "std/regex"
+import { contains, endsWith, join, len, split, startsWith, substring, toLower, trim } from "std/str"
+import { ClientReply, Plugin, PluginClient, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, jsonColumn, secondsOf } from "./auth"
+import { rowsOrLog } from "./found"
+import { Alert, appUrl, nobodyElse, reached, routeAlert } from "./deliver"
+import { withResource } from "./provider_call"
+
+// Saved log searches that tell people when something matches.
+
+const LEASE = 600
+const EVERY = 300
+const COOLDOWN = 1800
+const TAIL = 400
+const MOST_MATCHES = 25
+const MOST_SAMPLES = 3
+const SAMPLE = 300
+const LINE = 2000
+
+struct Found {
+    name: string
+    count: number
+    more: bool
+    // Newest last.
+    samples: string[]
+    problem: string
+}
+
+struct Lines {
+    // Which lines match, oldest first.
+    hits: number[]
+    problem: string
+}
+
+// `/pattern/`, `/pattern/i`, or words that must all be there: "a phrase" and
+// -without are words too.
+func search(lines: string[], expression: string) Lines {
+    expr := trim(expression)
+    var none: number[] = []
+    if len(expr) >= 3 && startsWith(expr, "/") && (endsWith(expr, "/") || endsWith(expr, "/i")) {
+        flags := endsWith(expr, "/i") ? "i" : ""
+        pattern := substring(expr, 1, len(expr) - 1 - len(flags))
+        if pattern != "" {
+            problem := patternError(pattern, flags)
+            return problem != "" ? Lines { hits: none, problem: "Invalid regex: " + problem } : Lines { hits: matchingIndices(pattern, flags, lines), problem: "" }
+        }
+    }
+    var wanted: string[] = []
+    var unwanted: string[] = []
+    for m in findMatches("(-)?\"([^\"]*)\"|(-)?(\\S+)", "", expr).list() {
+        quoted := m.at(2).kind() == "string"
+        word := toLower(m.at(quoted ? 2 : 4).asText())
+        if word == "" { continue }
+        if m.at(quoted ? 1 : 3).asText() == "-" { unwanted.push(word) } else { wanted.push(word) }
+    }
+    if wanted.length + unwanted.length == 0 { return Lines { hits: none, problem: "Alerting requires a non-empty search expression" } }
+    var hits: number[] = []
+    for i, line := range lines {
+        low := toLower(line)
+        var fits = true
+        for w in wanted { if !contains(low, w) { fits = false } }
+        for w in unwanted { if contains(low, w) { fits = false } }
+        if fits { hits.push(i) }
+    }
+    return Lines { hits, problem: "" }
+}
+
+func shortened(text: string, most: number) string { return len(text) > most ? substring(text, 0, most) + "…" : text }
+
+func matchesIn(name: string, text: string, expression: string) Found {
+    var lines: string[] = []
+    for line in split(text, "\n") { if line != "" { lines.push(len(line) > LINE ? substring(line, 0, LINE) : line) } }
+    got := search(lines, expression)
+    var samples: string[] = []
+    // The newest are counted first.
+    count := got.hits.length > MOST_MATCHES ? MOST_MATCHES : got.hits.length
+    first := got.hits.length - (count < MOST_SAMPLES ? count : MOST_SAMPLES)
+    for i, at := range got.hits { if i >= first { samples.push(shortened(lines[at], SAMPLE)) } }
+    more := count == MOST_MATCHES && got.hits[got.hits.length - count] > 0
+    return Found { name, count, more, samples, problem: got.problem }
+}
+
+func nothing(name: string, problem: string) Found { return Found { name, count: 0, more: false, samples: [], problem } }
+
+func readStream(services: ApiServices, orgId: string, stream: Json, names: Dict<string>, expression: string) Found {
+    parent := stream.text("parentResourceId")
+    anchor := parent != "" ? parent : stream.text("resourceId")
+    if !names.has(anchor) { return nothing(stream.text("resourceId"), (parent != "" ? "Parent resource " : "Resource ") + anchor + " is no longer synced") }
+    var name = names.getOr(anchor, "")
+    if parent != "" {
+        var tail: string[] = []
+        for i, part := range split(stream.text("resourceId"), ":") { if i >= 2 { tail.push(part) } }
+        name = name + "/" + (tail.length > 0 ? join(tail, ":") : stream.text("resourceId"))
+    }
+    reply := withResource(services, orgId, stream.text("accountId"), stream.text("pluginId"), parent, (_plugin: Plugin, client: PluginClient) => {
+        if client.getLogs == null { return ClientReply.Err("plugin no longer supports logs", 400) }
+        read := client.getLogs
+        var options = Json { tailLines: TAIL }
+        if stream.text("container") != "" { options = options.set("container", stream.get("container")) }
+        return read(stream.text("resourceTypeId"), stream.text("resourceId"), stream.text("accountId"), options)
+    })
+    if !replyOk(reply) { return nothing(name, name + ": " + replyError(reply)) }
+    logs := replyJson(reply)
+    return matchesIn(name, logs.kind() == "string" ? logs.asText() : logs.text("text"), expression)
+}
+
+func evaluate(services: ApiServices, row: Json) {
+    orgId := row.text("organization_id")
+    expression := row.text("search")
+    streams := jsonColumn(row, "resources").list()
+    names := dict<string>()
+    for s in streams {
+        id := s.text("parentResourceId") != "" ? s.text("parentResourceId") : s.text("resourceId")
+        for r in rowsOrLog(services.db, "[log-match]", "SELECT display_name FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(id), jsonValue(orgId)]) { names.put(id, r.text("display_name")) }
+    }
+    var problems: string[] = []
+    var where: string[] = []
+    var total = 0
+    var more = false
+    var sample = ""
+    probe := search([], expression)
+    if probe.problem != "" { problems.push(probe.problem) } else {
+        for s in streams {
+            f := readStream(services, orgId, s, names, expression)
+            if f.problem != "" { problems.push(f.problem) }
+            if f.count == 0 { continue }
+            total = total + f.count
+            more = more || f.more
+            where.push(f.name + ": " + f.count + (f.more ? "+" : ""))
+            sample = f.samples[f.samples.length - 1]
+        }
+    }
+    now := currentUnixSec(services)
+    stamp := jsonValue(isoAt(now))
+    var alerted = jsonValue(null)
+    if total > 0 && now - secondsOf(row, "last_alerted_at") >= COOLDOWN {
+        told := routeAlert(services, Alert {
+            orgId, trigger: "logMatchAlerts", severity: "warning", title: "Log match: " + row.text("name"),
+            body: total + (more ? "+" : "") + " matching line" + (total == 1 && !more ? "" : "s") + " for \"" + expression + "\" (" + join(where, ", ") + "): " + substring(sample, 0, len(sample) < 200 ? len(sample) : 200),
+            context: "Checked the last " + TAIL + " lines per resource; next alert after the " + COOLDOWN / 60 + "-minute cooldown.", url: appUrl(services, "/org/" + orgId + "/logs"),
+            pushData: Json { type: "log_match", orgId, queryId: row.text("id"), matchCount: total }, facts: Json { key: row.text("name") }
+        }, nobodyElse(), "", false)
+        if reached(told) { alerted = stamp }
+    }
+    problem := join(problems, "; ")
+    // Someone who edited it meanwhile has moved the next look, and wins.
+    _kept := rowsOrLog(
+        services.db, "[log-match]",
+        "UPDATE log_workspace_queries SET next_eval_at = $2, last_eval_at = $3, updated_at = $3, last_eval_error = $4, last_match_at = COALESCE($5, last_match_at), last_match_sample = COALESCE($6, last_match_sample), last_alerted_at = COALESCE($7, last_alerted_at) WHERE id = $1 AND next_eval_at = $8 RETURNING id",
+        [row.get("id"), jsonValue(isoAt(now + EVERY)), stamp, problem != "" ? jsonValue(len(problem) > 1000 ? substring(problem, 0, 1000) : problem) : jsonValue(null), total > 0 ? stamp : jsonValue(null), sample != "" ? jsonValue(sample) : jsonValue(null), alerted, jsonValue(isoAt(secondsOf(row, "next_eval_at")))]
+    )
+}
+
+export func watchLogs(services: ApiServices) void {
+    now := currentUnixSec(services)
+    due := "alert_enabled = TRUE AND next_eval_at <= $1"
+    var work: Task<void>[] = []
+    for d in rowsOrLog(services.db, "[log-match]", "SELECT id FROM log_workspace_queries WHERE " + due + " ORDER BY next_eval_at, id LIMIT 4", [jsonValue(isoAt(now))]) {
+        for row in rowsOrLog(services.db, "[log-match]", "UPDATE log_workspace_queries SET next_eval_at = $2, updated_at = $1 WHERE id = $3 AND " + due + " RETURNING *", [jsonValue(isoAt(now)), jsonValue(isoAt(now + LEASE)), d.get("id")]) { work.push(spawn evaluate(services, row)) }
+    }
+    for w in work { w.result() }
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose, sqlExec } from "std/sql"
+    import { buildAad, encrypt, generateKey } from "std/crypto"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { findRow } from "./found"
+
+    [test]
+    func words_phrases_and_patterns_are_found() {
+        lines := ["GET /a 200", "error: disk full", "Error: retry later", "ok"]
+        hits := (expression: string) => join(search(lines, expression).hits.map((n: number) => "" + n), ",")
+        assertEq(hits("error"), "1,2")
+        assertEq(hits("error -retry"), "1")
+        assertEq(hits("\"disk full\""), "1")
+        assertEq(hits("/^error/"), "1")
+        assertEq(hits("/^error/i"), "1,2")
+        assert(search(lines, "/(/").problem != "")
+        assert(search(lines, " ").problem != "")
+    }
+
+    [test]
+    func a_pod_in_a_cluster_is_read_through_the_cluster() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        key := generateKey()
+        sealed := match encrypt("{}", key, buildAad("account", "a", "credentials")) { ok(v) => v, err(e) => { assert(false, e.message) return }, }
+        now := 1766656800
+        var used: string[] = []
+        client := (logs: string) => PluginClient {
+            listResources: (_t: string, _a: string) => ClientReply.Void, getResource: (_t: string, _r: string, _a: string) => ClientReply.Void, renderDetail: (_r: Json) => ClientReply.Void,
+            resolveOutput: (_t: string, id: string, output: string, _a: string) => ClientReply.Ok(jsonValue(id + "/" + output)),
+            getLogs: (_t: string, _r: string, _a: string, _o: Json) => ClientReply.Ok(Json { text: logs })
+        }
+        plugins := dict<Plugin>()
+        plugins.put("cloud", Plugin {
+            manifest: Json { id: "cloud" }, resourceTypes: [Json { id: "cluster", peerIntegrations: [Json { pluginId: "inner", credentialMappings: [Json { outputKey: "config", credentialKey: "kubeconfig" }] }] }],
+            createClient: (_c: Json, _s: HostServices) => client("")
+        })
+        plugins.put("inner", Plugin { manifest: Json { id: "inner" }, resourceTypes: [], createClient: (c: Json, _s: HostServices) => {
+            used.push(c.text("kubeconfig"))
+            return client("fine\npanic: one\npanic: two\n")
+        } })
+        services := ApiServices { db, production: false, encryptionKey: key, sessionSecret: "", adminEmails: [], baseUrl: "", hostServices: HostServices {}, plugins, nowSec: () => now }
+        for sql in [
+            "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')",
+            "INSERT INTO accounts (id, organization_id, plugin_id, display_name, encrypted_credentials, credentials_iv) VALUES ('a', 'o', 'cloud', 'A', '" + sealed.ciphertext + "', '" + sealed.iv + "')",
+            "INSERT INTO resources (id, organization_id, account_id, plugin_id, resource_type_id, display_name) VALUES ('c', 'o', 'a', 'cloud', 'cluster', 'prod')",
+            "INSERT INTO log_workspace_queries (id, organization_id, name, resources, search, alert_enabled, next_eval_at) VALUES ('q', 'o', 'Panics', '[{\"resourceId\":\"a:pod:web:x\",\"parentResourceId\":\"c\",\"accountId\":\"a\",\"pluginId\":\"inner\",\"resourceTypeId\":\"pod\"},{\"resourceId\":\"gone\",\"accountId\":\"a\",\"pluginId\":\"cloud\",\"resourceTypeId\":\"t\"}]', 'panic', TRUE, '" + isoAt(now) + "')"
+        ] { assertEq(match sqlExec(db, sql, []) { ok(_) => "", err(e) => e.message }, "") }
+        watchLogs(services)
+        assertEq(join(used, ","), "c/config")
+        row := findRow(db, "SELECT * FROM log_workspace_queries", []).row
+        assertEq(row.text("last_match_sample"), "panic: two")
+        assertEq(row.text("last_eval_error"), "Resource gone is no longer synced")
+        assertEq(secondsOf(row, "next_eval_at"), now + EVERY)
+        assertEq(secondsOf(row, "last_match_at"), now)
+    }
+}

@@ -1,0 +1,642 @@
+import { deflate, inflate } from "std/archive"
+import { Bytes, bytesOf, concatBytes, fromBase64, noBytes, utf8 } from "std/bytes"
+import { fixed, abs, ceil, finite, floor, max, pow, round } from "std/math"
+import { indexOf, join, padStart, replace, split, startsWith, substring, toLower, trimEnd, trimEndChars, words } from "std/str"
+import { isoFromMillis } from "std/time"
+import { fontWidths } from "./pdf_widths"
+
+// Writes PDF files: text in the two standard fonts, lines and shapes, links and
+// pictures. Positions count from the top left of the page, in points.
+
+export func pageWidth() number { return 595.28 }
+export func pageHeight() number { return 841.89 }
+
+export struct PdfLink {
+    x: number
+    y: number
+    width: number
+    height: number
+    url: string
+}
+
+export struct PdfPage {
+    ops: string[]
+    links: PdfLink[]
+    width: number
+    height: number
+}
+
+export struct PdfImage {
+    width: number
+    height: number
+    colors: string
+    filter: string
+    data: Bytes
+    // How solid each pixel is. Missing when they all are.
+    mask: Bytes
+    problem: string
+}
+
+export struct Pdf {
+    title: string
+    author: string
+    subject: string
+    pages: PdfPage[]
+    images: PdfImage[]
+}
+
+export struct Shape {
+    fill: string
+    stroke: string
+    lineWidth: number
+    dash: number[]
+}
+
+export struct Point {
+    x: number
+    y: number
+}
+
+// ---------------------------------------------------------------------------
+// Characters
+// ---------------------------------------------------------------------------
+
+// Every character of a text as its number.
+func codePoints(text: string) number[] {
+    data := utf8(text)
+    var out: number[] = []
+    var i = 0
+    for i < data.size() {
+        first := data.at(i)
+        more := first < 128 ? 0 : (first < 224 ? 1 : (first < 240 ? 2 : 3))
+        var code = more == 0 ? first : (more == 1 ? first - 192 : (more == 2 ? first - 224 : first - 240))
+        var n = 1
+        for n <= more {
+            code = code * 64 + data.at(i + n) - 128
+            n = n + 1
+        }
+        out.push(code)
+        i = i + more + 1
+    }
+    return out
+}
+
+func letters(text: string) string[] {
+    data := utf8(text)
+    var out: string[] = []
+    var i = 0
+    for i < data.size() {
+        first := data.at(i)
+        size := first < 128 ? 1 : (first < 224 ? 2 : (first < 240 ? 3 : 4))
+        out.push(data.slice(i, i + size).text())
+        i = i + size
+    }
+    return out
+}
+
+// The characters the font's own table keeps between 128 and 159.
+func highCode(code: number) number {
+    known := [8364, 0, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 0, 381, 0, 0, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 0, 382, 376]
+    for i, c := range known { if c == code && code != 0 { return 128 + i } }
+    return -1
+}
+
+// Stand-ins for a few signs the fonts lack.
+func standIn(code: number) number[] {
+    var none: number[] = []
+    return match code {
+        8594 => [45, 62],
+        8592 => [60, 45],
+        8593 => [94],
+        8595 => [118],
+        8776 => [126],
+        8804 => [60, 61],
+        8805 => [62, 61],
+        8722 => [45],
+        10003 => [118],
+        10007 => [120],
+        8239 => [32],
+        8201 => [32],
+        _ => none,
+    }
+}
+
+func fontCodes(text: string) number[] {
+    var out: number[] = []
+    for code in codePoints(text) {
+        others := standIn(code)
+        if others.length > 0 {
+            for c in others { out.push(c) }
+        } else if code == 9 || code == 10 || code == 13 {
+            out.push(32)
+        } else if (code >= 32 && code <= 126) || (code >= 160 && code <= 255) {
+            out.push(code)
+        } else {
+            out.push(highCode(code) > 0 ? highCode(code) : 63)
+        }
+    }
+    return out
+}
+
+export func textWidth(text: string, size: number, bold: bool) number {
+    widths := fontWidths(bold)
+    var total = 0
+    for code in fontCodes(text) { total = total + widths[code - 32] }
+    return total * size / 1000
+}
+
+export func truncateText(text: string, room: number, size: number, bold: bool) string {
+    if textWidth(text, size, bold) <= room { return text }
+    chars := letters(text)
+    first := (n: number) => {
+        var kept: string[] = []
+        for i, c := range chars { if i < n { kept.push(c) } }
+        return join(kept, "")
+    }
+    var low = 0
+    var high = chars.length
+    for low < high {
+        middle := ceil((low + high) / 2)
+        if textWidth(first(middle) + "…", size, bold) <= room { low = middle } else { high = middle - 1 }
+    }
+    return low == 0 ? "…" : trimEnd(first(low)) + "…"
+}
+
+export func wrapText(text: string, room: number, size: number, bold: bool) string[] {
+    var out: string[] = []
+    for paragraph in split(replace(text, "\r\n", "\n"), "\n") {
+        parts := words(paragraph)
+        if parts.length == 0 {
+            out.push("")
+            continue
+        }
+        var line = ""
+        for word in parts {
+            longer := line != "" ? line + " " + word : word
+            if textWidth(longer, size, bold) <= room {
+                line = longer
+            } else {
+                if line != "" { out.push(line) }
+                line = truncateText(word, room, size, bold)
+            }
+        }
+        if line != "" { out.push(line) }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------
+
+func num(n: number) string {
+    if !finite(n) { return "0" }
+    text := trimEndChars(trimEndChars(fixed(n, 2), "0"), ".")
+    return text == "" ? "0" : text
+}
+
+func hexDigit(ch: string) number {
+    return ch == "" ? -1 : indexOf("0123456789abcdef", toLower(ch))
+}
+
+// Two digits as a number, or -1. A colour somebody typed may not be one: what
+// can be read of it counts.
+export func hexPair(text: string) number {
+    high := hexDigit(substring(text, 0, 1))
+    low := hexDigit(substring(text, 1, 2))
+    return high < 0 ? -1 : (low < 0 ? high : high * 16 + low)
+}
+
+// A colour such as #1a2b3c as the three numbers a PDF wants.
+func rgb(color: string) string {
+    hex := replace(color, "#", "")
+    var parts: string[] = []
+    for at in [0, 2, 4] {
+        pair_ := hex.length == 3 ? substring(hex, at / 2, at / 2 + 1) + substring(hex, at / 2, at / 2 + 1) : substring(hex + "000000", at, at + 2)
+        parts.push(num(max(0, hexPair(pair_)) / 255))
+    }
+    return join(parts, " ")
+}
+
+export func hexString(text: string) string {
+    digits := "0123456789abcdef"
+    var out: string[] = []
+    for code in fontCodes(text) {
+        out.push(substring(digits, floor(code / 16), floor(code / 16) + 1) + substring(digits, code % 16, code % 16 + 1))
+    }
+    return "<" + join(out, "") + ">"
+}
+
+func octal(code: number) string { return "\\" + floor(code / 64) + (floor(code / 8) % 8) + (code % 8) }
+
+func literal(text: string) string {
+    var out: string[] = []
+    for code in fontCodes(text) {
+        ch := code <= 126 ? bytesOf([code]).text() : ""
+        out.push(code == 40 || code == 41 || code == 92 ? "\\" + ch : (code > 126 ? octal(code) : ch))
+    }
+    return "(" + join(out, "") + ")"
+}
+
+export func newPdf(title: string, author: string, subject: string) Pdf { return Pdf { title, author, subject, pages: [], images: [] } }
+
+export func addPage(doc: Pdf) PdfPage {
+    page := PdfPage { ops: [], links: [], width: pageWidth(), height: pageHeight() }
+    doc.pages.push(page)
+    return page
+}
+
+export func filled(color: string) Shape { return Shape { fill: color, stroke: "", lineWidth: 1, dash: [] } }
+export func outlined(color: string, lineWidth: number) Shape { return Shape { fill: "", stroke: color, lineWidth, dash: [] } }
+
+func styled(page: PdfPage, shape: Shape) string {
+    var parts: string[] = []
+    if shape.fill != "" { parts.push(rgb(shape.fill) + " rg") }
+    if shape.stroke != "" {
+        parts.push(rgb(shape.stroke) + " RG")
+        parts.push(num(shape.lineWidth) + " w")
+        var dashes: string[] = []
+        for d in shape.dash { dashes.push(num(d)) }
+        parts.push("[" + join(dashes, " ") + "] 0 d")
+    }
+    if parts.length == 0 { return "" }
+    page.ops.push(join(parts, " "))
+    return shape.fill != "" && shape.stroke != "" ? "B" : (shape.fill != "" ? "f" : "S")
+}
+
+export func drawRect(page: PdfPage, x: number, top: number, width: number, height: number, shape: Shape) void {
+    if width <= 0 || height <= 0 { return }
+    page.ops.push("q")
+    paint := styled(page, shape)
+    if paint != "" { page.ops.push(num(x) + " " + num(page.height - top - height) + " " + num(width) + " " + num(height) + " re " + paint) }
+    page.ops.push("Q")
+}
+
+func path(page: PdfPage, points: Point[]) string {
+    var parts: string[] = []
+    for i, p := range points { parts.push(num(p.x) + " " + num(page.height - p.y) + (i == 0 ? " m" : " l")) }
+    return join(parts, " ")
+}
+
+export func drawPath(page: PdfPage, points: Point[], shape: Shape) void {
+    if points.length < 2 || shape.stroke == "" { return }
+    page.ops.push("q")
+    _p := styled(page, Shape { fill: "", stroke: shape.stroke, lineWidth: shape.lineWidth, dash: shape.dash })
+    page.ops.push(path(page, points) + " S")
+    page.ops.push("Q")
+}
+
+export func drawLine(page: PdfPage, x1: number, y1: number, x2: number, y2: number, shape: Shape) void {
+    drawPath(page, [Point { x: x1, y: y1 }, Point { x: x2, y: y2 }], shape)
+}
+
+export func drawPolygon(page: PdfPage, points: Point[], shape: Shape) void {
+    if points.length < 3 { return }
+    page.ops.push("q")
+    paint := styled(page, shape)
+    if paint != "" { page.ops.push(path(page, points) + " h " + paint) }
+    page.ops.push("Q")
+}
+
+export func drawText(page: PdfPage, x: number, top: number, text: string, size: number, bold: bool, color: string) void {
+    if text == "" { return }
+    baseline := page.height - top - size * 0.8
+    // Some readers space a euro sign wrongly, so what follows is placed afresh.
+    var runs: string[] = []
+    for i, part := range split(text, "€") {
+        if i > 0 { runs.push("€") }
+        if part != "" { runs.push(part) }
+    }
+    var at = x
+    for run in runs {
+        page.ops.push("BT " + rgb(color) + " rg /" + (bold ? "F2" : "F1") + " " + num(size) + " Tf " + num(at) + " " + num(baseline) + " Td " + hexString(run) + " Tj ET")
+        at = at + textWidth(run, size, bold)
+    }
+}
+
+export func drawTextRight(page: PdfPage, right: number, top: number, text: string, size: number, bold: bool, color: string) void {
+    drawText(page, right - textWidth(text, size, bold), top, text, size, bold, color)
+}
+
+export func addLink(page: PdfPage, x: number, top: number, width: number, height: number, url: string) void {
+    page.links.push(PdfLink { x, y: page.height - top - height, width, height, url })
+}
+
+// Gives the name to draw it by.
+export func addImage(doc: Pdf, image: PdfImage) string {
+    doc.images.push(image)
+    return "Im" + doc.images.length
+}
+
+export func drawImage(page: PdfPage, name: string, x: number, top: number, width: number, height: number) void {
+    if width <= 0 || height <= 0 { return }
+    page.ops.push("q " + num(width) + " 0 0 " + num(height) + " " + num(x) + " " + num(page.height - top - height) + " cm /" + name + " Do Q")
+}
+
+// ---------------------------------------------------------------------------
+// The file
+// ---------------------------------------------------------------------------
+
+struct Objects {
+    items: Bytes[]
+}
+
+// Objects are numbered from 1. This makes room for one and says its number.
+func reserve(o: Objects) number {
+    o.items.push(noBytes())
+    return o.items.length
+}
+
+func fill(o: Objects, id: number, body: string) void { o.items[id - 1] = utf8(body) }
+
+func stream(o: Objects, id: number, about: string, data: Bytes) void {
+    o.items[id - 1] = concatBytes([utf8("<< " + about + (about != "" ? " " : "") + "/Length " + data.size() + " >>\nstream\n"), data, utf8("\nendstream")])
+}
+
+func writeImage(o: Objects, image: PdfImage) number {
+    id := reserve(o)
+    about := "/Type /XObject /Subtype /Image /Width " + image.width + " /Height " + image.height
+    var masked = ""
+    if image.mask.present() {
+        mask := reserve(o)
+        stream(o, mask, about + " /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode", image.mask)
+        masked = " /SMask " + mask + " 0 R"
+    }
+    stream(o, id, about + " /ColorSpace /" + image.colors + " /BitsPerComponent 8 /Filter /" + image.filter + masked, image.data)
+    return id
+}
+
+func writePage(o: Objects, page: PdfPage, pictures: string) number {
+    id := reserve(o)
+    content := reserve(o)
+    stream(o, content, "/Filter /FlateDecode", deflate(utf8(join(page.ops, "\n"))))
+    var links: string[] = []
+    for link in page.links {
+        at := reserve(o)
+        fill(o, at, "<< /Type /Annot /Subtype /Link /Rect [" + num(link.x) + " " + num(link.y) + " " + num(link.x + link.width) + " " + num(link.y + link.height) + "] /Border [0 0 0] /A << /S /URI /URI " + literal(link.url) + " >> >>")
+        links.push(at + " 0 R")
+    }
+    annotations := links.length > 0 ? " /Annots [" + join(links, " ") + "]" : ""
+    fill(o, id, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + num(page.width) + " " + num(page.height) + "] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>" + pictures + " >> /Contents " + content + " 0 R" + annotations + " >>")
+    return id
+}
+
+func writeFont(o: Objects, id: number, name: string, bold: bool) void {
+    var widths: string[] = []
+    for w in fontWidths(bold) { widths.push("" + w) }
+    fill(o, id, "<< /Type /Font /Subtype /Type1 /BaseFont /" + name + " /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 255 /Widths [" + join(widths, " ") + "] >>")
+}
+
+export func pdfBytes(doc: Pdf, nowMs: number) Bytes {
+    if doc.pages.length == 0 { _p := addPage(doc) }
+    o := Objects { items: [] }
+    for _ in [1, 2, 3, 4, 5] { _r := reserve(o) }
+    var pictures: string[] = []
+    for i, image := range doc.images { pictures.push("/Im" + (i + 1) + " " + writeImage(o, image) + " 0 R") }
+    named := pictures.length > 0 ? " /XObject << " + join(pictures, " ") + " >>" : ""
+    var pages: string[] = []
+    for page in doc.pages { pages.push(writePage(o, page, named) + " 0 R") }
+    fill(o, 1, "<< /Type /Catalog /Pages 2 0 R >>")
+    fill(o, 2, "<< /Type /Pages /Kids [" + join(pages, " ") + "] /Count " + pages.length + " >>")
+    writeFont(o, 3, "Helvetica", false)
+    writeFont(o, 4, "Helvetica-Bold", true)
+    iso := isoFromMillis(nowMs)
+    made := replace(replace(replace(substring(iso, 0, 19), "-", ""), "T", ""), ":", "")
+    author := doc.author != "" ? " /Author " + literal(doc.author) : ""
+    subject := doc.subject != "" ? " /Subject " + literal(doc.subject) : ""
+    fill(o, 5, "<< /Title " + literal(doc.title) + " /Producer (Infrawrench) /Creator (Infrawrench)" + author + subject + " /CreationDate (D:" + made + "Z) >>")
+
+    // The second line marks the file as binary.
+    var parts = [utf8("%PDF-1.4\n%"), bytesOf([226, 227, 207, 211]), utf8("\n")]
+    var offset = 15
+    var table = ["xref\n0 " + (o.items.length + 1) + "\n", "0000000000 65535 f \n"]
+    for i, body := range o.items {
+        table.push(padStart("" + offset, 10, "0") + " 00000 n \n")
+        chunk := concatBytes([utf8((i + 1) + " 0 obj\n"), body, utf8("\nendobj\n")])
+        parts.push(chunk)
+        offset = offset + chunk.size()
+    }
+    table.push("trailer\n<< /Size " + (o.items.length + 1) + " /Root 1 0 R /Info 5 0 R >>\nstartxref\n" + offset + "\n%%EOF\n")
+    parts.push(utf8(join(table, "")))
+    return concatBytes(parts)
+}
+
+// ---------------------------------------------------------------------------
+// Pictures
+// ---------------------------------------------------------------------------
+
+const MAX_PIXELS = 4000000
+
+func badImage(problem: string) PdfImage { return PdfImage { width: 0, height: 0, colors: "", filter: "", data: noBytes(), mask: noBytes(), problem } }
+
+func pair(b: Bytes, at: number) number { return b.at(at) * 256 + b.at(at + 1) }
+
+func quad(b: Bytes, at: number) number { return pair(b, at) * 65536 + pair(b, at + 2) }
+
+// A JPEG goes into the file as it is; only its size has to be read.
+func readJpeg(b: Bytes) PdfImage {
+    if b.size() < 4 || b.at(0) != 255 || b.at(1) != 216 { return badImage("That file is not a JPEG") }
+    var i = 2
+    for i + 4 <= b.size() {
+        marker := b.at(i + 1)
+        if b.at(i) != 255 || marker == 255 {
+            i = i + 1
+            continue
+        }
+        if marker == 216 || marker == 1 || (marker >= 208 && marker <= 215) {
+            i = i + 2
+            continue
+        }
+        if marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204 {
+            if i + 9 >= b.size() { break }
+            height := pair(b, i + 5)
+            width := pair(b, i + 7)
+            parts := b.at(i + 9)
+            if width == 0 || height == 0 { return badImage("That JPEG has no dimensions") }
+            if parts != 1 && parts != 3 { return badImage("CMYK JPEGs aren't supported. Export the logo as an RGB JPEG or a PNG.") }
+            return PdfImage { width, height, colors: parts == 1 ? "DeviceGray" : "DeviceRGB", filter: "DCTDecode", data: b, mask: noBytes(), problem: "" }
+        }
+        if marker == 218 || marker == 217 { break }
+        i = i + 2 + pair(b, i + 2)
+    }
+    return badImage("That JPEG could not be read")
+}
+
+func paeth(a: number, b: number, c: number) number {
+    p := a + b - c
+    pa := abs(p - a)
+    pb := abs(p - b)
+    pc := abs(p - c)
+    if pa <= pb && pa <= pc { return a }
+    return pb <= pc ? b : c
+}
+
+struct Pixels {
+    rows: number[]
+    problem: string
+}
+
+// Undoes the per-row filters a PNG is stored with.
+func unfiltered(raw: Bytes, stride: number, height: number, step: number) Pixels {
+    var out: number[] = []
+    var y = 0
+    for y < height {
+        kind := raw.at(y * (stride + 1))
+        if kind > 4 { return Pixels { rows: out, problem: "That PNG uses an unknown filter" } }
+        var x = 0
+        for x < stride {
+            value := raw.at(y * (stride + 1) + 1 + x)
+            left := x >= step ? out[y * stride + x - step] : 0
+            above := y > 0 ? out[(y - 1) * stride + x] : 0
+            corner := y > 0 && x >= step ? out[(y - 1) * stride + x - step] : 0
+            add := kind == 0 ? 0 : (kind == 1 ? left : (kind == 2 ? above : (kind == 3 ? floor((left + above) / 2) : paeth(left, above, corner))))
+            out.push((value + add) % 256)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return Pixels { rows: out, problem: "" }
+}
+
+func readPng(b: Bytes) PdfImage {
+    signature := [137, 80, 78, 71, 13, 10, 26, 10]
+    for i, want := range signature { if b.at(i) != want { return badImage("That file is not a PNG") } }
+    var width = 0
+    var height = 0
+    var depth = 0
+    var kind = -1
+    var interlaced = false
+    var palette = noBytes()
+    var clear = noBytes()
+    var packed: Bytes[] = []
+    var at = 8
+    for at + 8 <= b.size() {
+        start := at + 8
+        end := start + quad(b, at)
+        if end > b.size() { return badImage("That PNG is truncated") }
+        name := b.slice(at + 4, at + 8).text()
+        if name == "IHDR" {
+            width = quad(b, start)
+            height = quad(b, start + 4)
+            depth = b.at(start + 8)
+            kind = b.at(start + 9)
+            interlaced = b.at(start + 12) != 0
+        }
+        if name == "PLTE" { palette = b.slice(start, end) }
+        if name == "tRNS" { clear = b.slice(start, end) }
+        if name == "IDAT" { packed.push(b.slice(start, end)) }
+        if name == "IEND" { break }
+        at = end + 4
+    }
+    if width == 0 || height == 0 { return badImage("That PNG has no dimensions") }
+    if width * height > MAX_PIXELS { return badImage("That image is too large; use one of at most 2000 × 2000 pixels") }
+    if interlaced { return badImage("Interlaced PNGs aren't supported. Save it without interlacing.") }
+    channels := kind == 0 || kind == 3 ? 1 : (kind == 2 ? 3 : (kind == 4 ? 2 : (kind == 6 ? 4 : 0)))
+    if channels == 0 { return badImage("That PNG's colour type isn't supported") }
+    small := depth == 1 || depth == 2 || depth == 4
+    if depth != 8 && !(small && channels == 1) { return badImage("16-bit PNGs aren't supported. Export the logo as an 8-bit PNG.") }
+    if kind == 3 && !palette.present() { return badImage("That PNG has no palette") }
+    stride := ceil(width * channels * depth / 8)
+    raw := inflate(concatBytes(packed), (stride + 1) * height + 1024)
+    if !raw.present() { return badImage("That PNG's image data could not be decompressed") }
+    if raw.size() < (stride + 1) * height { return badImage("That PNG is truncated") }
+    read := unfiltered(raw, stride, height, max(1, floor(channels * depth / 8)))
+    if read.problem != "" { return badImage(read.problem) }
+    pixels := read.rows
+
+    levels := pow(2, depth)
+    sample := (row: number, index: number) => {
+        bit := index * depth
+        whole := pixels[row * stride + floor(bit / 8)]
+        return floor(whole / pow(2, 8 - depth - bit % 8)) % levels
+    }
+    scale := depth < 8 ? 255 / (levels - 1) : 1
+    clearGray := kind == 0 && clear.present() ? pair(clear, 0) : -1
+    clearColor := kind == 2 && clear.size() >= 6
+    var colors: number[] = []
+    var solid: number[] = []
+    var seeThrough = false
+    var y = 0
+    for y < height {
+        var x = 0
+        for x < width {
+            var r = 0
+            var g = 0
+            var blue = 0
+            var a = 255
+            if kind == 0 {
+                v := sample(y, x)
+                r = round(v * scale)
+                g = r
+                blue = r
+                if v == clearGray { a = 0 }
+            } else if kind == 3 {
+                index := sample(y, x)
+                r = max(0, palette.at(index * 3))
+                g = max(0, palette.at(index * 3 + 1))
+                blue = max(0, palette.at(index * 3 + 2))
+                if index < clear.size() { a = clear.at(index) }
+            } else {
+                o := y * stride + x * channels
+                r = pixels[o]
+                g = kind == 4 ? r : pixels[o + 1]
+                blue = kind == 4 ? r : pixels[o + 2]
+                if kind == 4 { a = pixels[o + 1] }
+                if kind == 6 { a = pixels[o + 3] }
+                if clearColor && r == clear.at(1) && g == clear.at(3) && blue == clear.at(5) { a = 0 }
+            }
+            colors.push(r)
+            colors.push(g)
+            colors.push(blue)
+            solid.push(a)
+            if a != 255 { seeThrough = true }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return PdfImage { width, height, colors: "DeviceRGB", filter: "FlateDecode", data: deflate(bytesOf(colors)), mask: seeThrough ? deflate(bytesOf(solid)) : noBytes(), problem: "" }
+}
+
+// Reads a picture given as a `data:` address.
+export func readImage(address: string) PdfImage {
+    png := startsWith(address, "data:image/png;base64,")
+    if !png && !startsWith(address, "data:image/jpeg;base64,") { return badImage("The image must be a PNG or JPEG data URL") }
+    data := fromBase64(substring(address, png ? 22 : 23, address.length))
+    if data.size() == 0 { return badImage("The image must be a PNG or JPEG data URL") }
+    return png ? readPng(data) : readJpeg(data)
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func makes_a_file_readers_can_open() {
+        doc := newPdf("Invoice (1)", "Acmé", "")
+        page := addPage(doc)
+        drawText(page, 48, 48, "Total → 12 €", 10, true, "#111827")
+        text := concatBytes([utf8(""), pdfBytes(doc, 0)])
+        assert(text.size() > 1500, "a page and two fonts")
+        assertEq(text.slice(0, 8).text(), "%PDF-1.4")
+        assertEq(text.slice(text.size() - 6, text.size()).text(), "%%EOF\n")
+        assertEq(literal("Invoice (1) é"), "(Invoice \\(1\\) \\351)")
+        assertEq(hexString("→ €"), "<2d3e2080>")
+    }
+
+    [test]
+    func fits_text_into_its_column() {
+        assertEq(textWidth("Hello", 10, false), 22.78)
+        assertEq(truncateText("A long customer name", 60, 10, false), "A long cust…")
+        assertEq(join(wrapText("one two three\n\nfour", 40, 10, false), "|"), "one two|three||four")
+    }
+
+    [test]
+    func reads_a_see_through_png() {
+        // One red pixel, half see-through.
+        image := readImage("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP4z8DQAAAEgQGAjRy4IwAAAABJRU5ErkJggg==")
+        assertEq(image.problem, "")
+        assertEq(image.width, 1)
+        assert(image.mask.present(), "keeps how solid it is")
+        assertEq(readImage("data:image/png;base64,AAAA").problem, "That file is not a PNG")
+    }
+}

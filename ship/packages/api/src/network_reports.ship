@@ -1,0 +1,978 @@
+import { compareText, dict, includes, slice, sorted } from "std/collections"
+import { uuid } from "std/crypto"
+import { HttpReply, httpJson } from "std/http"
+import { compareLabels } from "std/intl"
+import { jsonValue, readJson } from "std/json"
+import { finite, floor, max, min, parseNumber } from "std/math"
+import { indexOf, join, len, replace, split, startsWith, substring, trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { currentMillis, jsonColumn, recordAuditEvent, recordBareEvent, timeOrNull } from "./auth"
+import { marks, pluginsWith } from "./account_poll"
+import { parseQuery } from "./cost_query"
+import { CostView, readCosts, rowMatchesAll, seesWhole, viewOf, withTags } from "./cost_rows"
+import { broken, findRow, findRows, refusal } from "./found"
+import { realDay } from "./metric_values"
+import { accountStates, flowFeed, flowsOf, hasFlows, isRecut, sideOf } from "./network_flows"
+import { dayMillis, dayOf, dayPlus, daySpan, savedWindow } from "./ranges"
+import { changeIn, rowsIn, together } from "./trials"
+import { Route, RouteContext, jsonError, paramOf } from "./types"
+import { tagKeys } from "./virtual_tags"
+
+// The network costs screen: the settings, the saved reports over the stored
+// flows, and one cluster's traffic with its bill handed out across it.
+//
+// Bytes are what the flow logs counted; money is those bytes at list price,
+// except in a cluster's report, where what was really billed is shared out.
+
+const BASE = "/api/org/:orgId/network-flows"
+const MOST_DAYS = 366
+const KEPT_DAYS = 90
+const USUAL_TOP = 25
+const DRAWN = 8
+const MOST_OPTIONS = 500
+const LONGEST_QUERY = 4000
+const BETWEEN = "\u001f"
+const REST = "infrawrench:truncated"
+const FIGURES = ["bytes", "estimatedCost", "sampledBytes", "sampledCost", "unattributedBytes", "truncatedBytes"]
+const CLASSES = ["intra_zone", "cross_zone", "cross_region", "internet_egress", "internet_ingress", "nat_gateway", "private_interconnect", "provider_service", "unknown"]
+// As the feed lists them.
+const SCOPES = ["intra_zone", "cross_zone", "cross_region", "internet_egress", "internet_ingress", "provider_service", "nat_gateway", "private_interconnect", "unknown"]
+const FILTERS = ["accountIds", "networks", "regions", "zones", "sourceRefs", "destinationRefs", "services", "resourceTypes", "trafficClasses", "directions"]
+const GROUPINGS = ["none", "pair", "source", "destination", "traffic_class", "service", "zone_pair", "region_pair", "account", "network"]
+const PRESETS = ["7d", "30d", "90d", "mtd", "last_month", "qtd", "ytd", "6m", "12m"]
+
+func failed(what: string, problem: string) HttpReply { return refusal(broken("[network-flow] " + what, problem)) }
+
+func stampOf(ctx: RouteContext) Json { return jsonValue(isoOf(ctx)) }
+
+func isoOf(ctx: RouteContext) string { return isoFromMillis(currentMillis(ctx.services)) }
+
+func todayOf(ctx: RouteContext) string { return dayOf(currentMillis(ctx.services)) }
+
+func whoOf(ctx: RouteContext) Json { return ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : jsonValue(null) }
+
+func isWhole(value: Json, least: number, most: number) bool {
+    n := value.asNum()
+    return value.kind() == "number" && finite(n) && floor(n) == n && n >= least && n <= most
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+func settingsOf(ctx: RouteContext, orgId: string) Json {
+    row := findRow(ctx.db, "SELECT enabled, initial_lookback_days FROM org_network_flow_settings WHERE organization_id = $1", [jsonValue(orgId)]).row
+    return row.present() ? Json { enabled: row.flag("enabled"), initialLookbackDays: row.num("initial_lookback_days") } : Json { enabled: false, initialLookbackDays: 7 }
+}
+
+func saveSettings(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    if ctx.bodyJson.kind() != "object" { return jsonError(400, "enabled must be a boolean") }
+    if ctx.bodyJson.get("enabled").kind() != "boolean" { return jsonError(400, "enabled must be a boolean") }
+    asked := ctx.bodyJson.get("initialLookbackDays")
+    if asked.exists() && asked.kind() != "number" { return jsonError(400, "initialLookbackDays must be a number") }
+    days := floor(asked.exists() ? asked.asNum() : settingsOf(ctx, orgId).num("initialLookbackDays"))
+    if !finite(days) || days < 1 || days > 30 { return jsonError(400, "initialLookbackDays must be between 1 and 30") }
+    enabled := ctx.bodyJson.flag("enabled")
+    saved := findRow(
+        ctx.db,
+        "INSERT INTO org_network_flow_settings (organization_id, enabled, initial_lookback_days, updated_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (organization_id) DO UPDATE SET enabled = excluded.enabled, initial_lookback_days = excluded.initial_lookback_days, updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at RETURNING organization_id",
+        [jsonValue(orgId), jsonValue(enabled), jsonValue(days), whoOf(ctx), stampOf(ctx), stampOf(ctx)]
+    )
+    if saved.problem != "" { return failed("settings", saved.problem) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, enabled ? "network_flows.enable" : "network_flows.disable", "organization", orgId, Json { initialLookbackDays: days })
+    return httpJson(200, Json { enabled, initialLookbackDays: days }, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// The feed
+// ---------------------------------------------------------------------------
+
+struct Asked {
+    first: string
+    last: string
+    limit: number
+    problem: string
+}
+
+func sent(ctx: RouteContext, name: string) bool { return indexOf("&" + ctx.req.query(), "&" + name + "=") >= 0 }
+
+func asked(ctx: RouteContext, usualLimit: number) Asked {
+    today := todayOf(ctx)
+    first := sent(ctx, "from") ? ctx.req.queryParam("from") : dayPlus(today, -13)
+    last := sent(ctx, "to") ? ctx.req.queryParam("to") : today
+    if !realDay(first) || !realDay(last) || first > last { return Asked { first, last, limit: 0, problem: "from/to must be YYYY-MM-DD with from <= to" } }
+    limit := sent(ctx, "limit") ? parseNumber(trim(ctx.req.queryParam("limit"))) : usualLimit
+    wrong := !finite(limit) || floor(limit) != limit || limit < 1 || limit > 200
+    return Asked { first, last, limit, problem: wrong ? "limit must be an integer between 1 and 200" : "" }
+}
+
+func feed(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    q := asked(ctx, 50)
+    scope := ctx.req.queryParam("scope")
+    if startsWith(q.problem, "from/to") { return jsonError(400, q.problem) }
+    if sent(ctx, "scope") && !includes(SCOPES, scope) { return jsonError(400, "scope must be one of " + join(SCOPES, ", ")) }
+    if q.problem != "" { return jsonError(400, q.problem) }
+    return flowFeed(ctx, orgId, settingsOf(ctx, orgId), q.first, q.last, scope, ctx.req.queryParam("accountId"), q.limit)
+}
+
+// ---------------------------------------------------------------------------
+// What a report may ask
+// ---------------------------------------------------------------------------
+
+struct Checked {
+    value: Json
+    problem: string
+}
+
+func wrong(problem: string) Checked { return Checked { value: Json {}, problem } }
+
+func rangeProblem(first: string, last: string) string { return daySpan(first, last) > MOST_DAYS ? "A network flow report covers at most " + MOST_DAYS + " days." : "" }
+
+func strangeKey(value: Json, known: string[]) string {
+    for key in value.keys() { if !includes(known, key) { return key } }
+    return ""
+}
+
+func checkedRange(given: Json) Checked {
+    if given.kind() != "object" { return wrong(given.kind() == "array" ? "config.dateRange.kind must be \"relative\" or \"absolute\"." : "config.dateRange is required.") }
+    if given.text("kind") == "relative" {
+        if !includes(PRESETS, given.text("preset")) { return wrong("config.dateRange.preset must be one of " + join(PRESETS, ", ") + ".") }
+        return Checked { value: Json { kind: "relative", preset: given.get("preset") }, problem: "" }
+    }
+    if given.text("kind") != "absolute" { return wrong("config.dateRange.kind must be \"relative\" or \"absolute\".") }
+    first := given.text("from")
+    last := given.text("to")
+    if given.get("from").kind() != "string" || given.get("to").kind() != "string" || !realDay(first) || !realDay(last) { return wrong("config.dateRange.from and .to must be YYYY-MM-DD days.") }
+    if first > last { return wrong("config.dateRange.from must not be after .to.") }
+    return Checked { value: Json { kind: "absolute", "from": first, to: last }, problem: "" }
+}
+
+// The setting, its usual value when it was left out, or "" for one there isn't.
+func chosen(config: Json, key: string, known: string[], usual: string) string {
+    given := config.get(key)
+    if !given.present() { return usual }
+    return given.kind() == "string" && includes(known, given.asText()) ? given.asText() : ""
+}
+
+func checkedConfig(c: Json) Checked {
+    if c.kind() != "object" { return wrong("config must be an object.") }
+    strange := strangeKey(c, ["version", "dateRange", "granularity", "groupBy", "filters", "metric", "topN"])
+    if strange != "" { return wrong("Unknown config field \"" + strange + "\".") }
+    if c.get("version").kind() != "number" || c.num("version") != 1 { return wrong("config.version must be 1.") }
+    dates := checkedRange(c.get("dateRange"))
+    if dates.problem != "" { return dates }
+    granularity := chosen(c, "granularity", ["daily", "weekly", "monthly"], "daily")
+    if granularity == "" { return wrong(c.text("granularity") == "hourly" ? "Hourly is not available: flows are stored one row per day, so an hourly bucket would be invented." : "config.granularity must be one of daily, weekly, monthly.") }
+    groupBy := chosen(c, "groupBy", GROUPINGS, "none")
+    if groupBy == "" { return wrong("config.groupBy must be one of " + join(GROUPINGS, ", ") + ".") }
+    metric := chosen(c, "metric", ["cost", "bytes", "both"], "both")
+    if metric == "" { return wrong("config.metric must be one of cost, bytes, both.") }
+    if c.get("topN").present() && !isWhole(c.get("topN"), 1, 200) { return wrong("config.topN must be a whole number from 1 to 200.") }
+    given := c.get("filters").present() ? c.get("filters") : Json {}
+    if given.kind() != "object" { return wrong("config.filters must be an object.") }
+    odd := strangeKey(given, FILTERS)
+    if odd != "" { return wrong("Unknown filter \"" + odd + "\".") }
+    var filters = Json {}
+    for key in FILTERS {
+        list := given.get(key)
+        if !list.present() { continue }
+        if list.kind() != "array" { return wrong("filters." + key + " must be a list.") }
+        if list.list().length > 200 { return wrong("filters." + key + " takes at most 200 values.") }
+        var values: string[] = []
+        for v in list.list() {
+            if v.kind() != "string" || trim(v.asText()) == "" { return wrong("filters." + key + " must contain non-empty strings.") }
+            if !includes(values, v.asText()) { values.push(v.asText()) }
+        }
+        if values.length > 0 { filters = filters.set(key, jsonValue(values)) }
+    }
+    for v in filters.rows("trafficClasses") { if !includes(CLASSES, v.asText()) { return wrong("filters.trafficClasses must contain " + join(CLASSES, ", ") + ".") } }
+    for v in filters.rows("directions") { if !includes(["egress", "ingress"], v.asText()) { return wrong("filters.directions must contain egress, ingress.") } }
+    if dates.value.text("kind") == "absolute" {
+        long := rangeProblem(dates.value.text("from"), dates.value.text("to"))
+        if long != "" { return wrong(long) }
+    }
+    config := Json { version: 1, dateRange: dates.value, granularity, groupBy, filters, metric }
+    return Checked { value: c.get("topN").present() ? config.set("topN", c.get("topN")) : config, problem: "" }
+}
+
+func checkedReport(body: Json) Checked {
+    if body.kind() != "object" { return wrong("Expected a JSON object.") }
+    strange := strangeKey(body, ["name", "description", "config", "folderId"])
+    if strange != "" { return wrong("Unknown field \"" + strange + "\".") }
+    name := body.get("name").kind() == "string" ? trim(body.text("name")) : ""
+    if name == "" { return wrong("name is required.") }
+    if len(name) > 120 { return wrong("name is at most 120 characters.") }
+    if body.get("description").present() && body.get("description").kind() != "string" { return wrong("description must be a string.") }
+    description := trim(body.text("description"))
+    if len(description) > 2000 { return wrong("description is at most 2000 characters.") }
+    if body.get("folderId").present() && body.get("folderId").kind() != "string" { return wrong("folderId must be a string or null.") }
+    config := checkedConfig(body.get("config"))
+    if config.problem != "" { return config }
+    return Checked {
+        value: Json { name, description: description != "" ? jsonValue(description) : jsonValue(null), config: config.value, folderId: body.text("folderId") != "" ? body.get("folderId") : jsonValue(null) },
+        problem: ""
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adding a report up
+// ---------------------------------------------------------------------------
+
+// Which stored rows a report reads.
+struct Reading {
+    where: string
+    args: Json[]
+}
+
+struct Estate {
+    // Accounts the reader may see.
+    accounts: Json[]
+    names: Dict<string>
+    recut: string[]
+    sampled: string[]
+}
+
+func estateOf(ctx: RouteContext, view: CostView, orgId: string) Estate {
+    var recut: string[] = []
+    var sampled: string[] = []
+    for id in sorted(pluginsWith(ctx.services, "networkFlows"), compareText) {
+        if isRecut(id) { recut.push(id) }
+        if flowsOf(id).flag("sampled") { sampled.push(id) }
+    }
+    var accounts: Json[] = []
+    names := dict<string>()
+    for row in findRows(ctx.db, "SELECT id, display_name, plugin_id FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)]).rows {
+        if !seesWhole(view, row.text("id")) { continue }
+        names.put(row.text("id"), row.text("display_name"))
+        if hasFlows(row.text("plugin_id")) { accounts.push(row) }
+    }
+    return Estate { accounts, names, recut, sampled }
+}
+
+// Traffic of a cluster is in its cloud account's flows already, so it counts
+// only for somebody who names the cluster.
+func readingOf(ctx: RouteContext, view: CostView, orgId: string, first: string, last: string, filters: Json, estate: Estate) Reading {
+    args := [jsonValue(orgId), jsonValue(first), jsonValue(last)]
+    var where = "organization_id = $1 AND day >= $2 AND day <= $3"
+    if view.layers.length > 0 {
+        var ids: string[] = []
+        for row in findRows(ctx.db, "SELECT DISTINCT account_id FROM network_flow_daily WHERE organization_id = $1", [jsonValue(orgId)]).rows { if seesWhole(view, row.text("account_id")) { ids.push(row.text("account_id")) } }
+        where = where + (ids.length > 0 ? " AND account_id IN (" + marks(ids, args) + ")" : " AND 1 = 0")
+    }
+    peer := (part: string) => "(CASE WHEN direction = 'egress' THEN dst_" + part + " ELSE src_" + part + " END)"
+    for key in FILTERS {
+        var values: string[] = []
+        for v in filters.rows(key) { values.push(v.asText()) }
+        if values.length == 0 { continue }
+        either := key == "networks" ? "network" : key == "regions" ? "region" : key == "zones" ? "zone" : ""
+        if either != "" {
+            where = where + " AND (src_" + either + " IN (" + marks(values, args) + ") OR dst_" + either + " IN (" + marks(values, args) + "))"
+            continue
+        }
+        column := match key {
+            "accountIds" => "account_id",
+            "sourceRefs" => "src_ref",
+            "destinationRefs" => "dst_ref",
+            "services" => peer("service"),
+            "resourceTypes" => peer("resource_type_id"),
+            "trafficClasses" => "scope",
+            _ => "direction",
+        }
+        where = where + " AND " + column + " IN (" + marks(values, args) + ")"
+    }
+    if filters.rows("accountIds").length == 0 && estate.recut.length > 0 { where = where + " AND plugin_id NOT IN (" + marks(estate.recut, args) + ")" }
+    return Reading { where, args }
+}
+
+struct Split {
+    key: string
+    labelA: string
+    labelB: string
+}
+
+func splitOf(groupBy: string, args: Json[]) Split {
+    pair := (part: string) => {
+        args.push(jsonValue(BETWEEN))
+        return "(src_" + part + " || CAST($" + args.length + " AS TEXT) || dst_" + part + ")"
+    }
+    none := "CAST('' AS TEXT)"
+    plain := (key: string) => Split { key, labelA: none, labelB: none }
+    if groupBy == "pair" { return Split { key: pair("ref"), labelA: "MAX(src_label)", labelB: "MAX(dst_label)" } }
+    if groupBy == "source" { return Split { key: "src_ref", labelA: "MAX(src_label)", labelB: none } }
+    if groupBy == "destination" { return Split { key: "dst_ref", labelA: "MAX(dst_label)", labelB: none } }
+    if groupBy == "traffic_class" { return plain("scope") }
+    if groupBy == "service" { return plain("(CASE WHEN direction = 'egress' THEN dst_service ELSE src_service END)") }
+    if groupBy == "zone_pair" { return plain(pair("zone")) }
+    if groupBy == "region_pair" { return plain(pair("region")) }
+    if groupBy == "account" { return plain("account_id") }
+    if groupBy == "network" { return plain("(CASE WHEN direction = 'egress' THEN src_network ELSE dst_network END)") }
+    return plain(none)
+}
+
+func figuresSql(sampled: string[], args: Json[]) string {
+    sum := (what: string, when: string, name: string) => "CAST(COALESCE(SUM(CASE WHEN " + when + " THEN " + what + " ELSE 0 END), 0) AS DOUBLE PRECISION) AS " + name
+    isSampled := sampled.length > 0 ? "plugin_id IN (" + marks(sampled, args) + ")" : "1 = 0"
+    return join([
+        "CAST(SUM(bytes) AS DOUBLE PRECISION) AS total_bytes", "CAST(SUM(estimated_cost) AS DOUBLE PRECISION) AS total_cost",
+        sum("bytes", isSampled, "sampled_bytes"), sum("estimated_cost", isSampled, "sampled_cost"),
+        sum("bytes", "attribution = 'unattributed'", "unattributed_bytes"), sum("bytes", "attribution = 'truncated'", "truncated_bytes")
+    ], ", ")
+}
+
+struct Totals { of: number[] }
+
+func nothing() Totals { return Totals { of: [0, 0, 0, 0, 0, 0] } }
+
+func totalsOf(row: Json) Totals {
+    return Totals { of: [row.num("total_bytes"), row.num("total_cost"), row.num("sampled_bytes"), row.num("sampled_cost"), row.num("unattributed_bytes"), row.num("truncated_bytes")] }
+}
+
+func add(into: Totals, more: Totals) void { for i, n := range more.of { into.of[i] = into.of[i] + n } }
+
+func told(t: Totals) Json {
+    var out = Json {}
+    for i, key := range FIGURES { out = out.set(key, jsonValue(t.of[i])) }
+    return out
+}
+
+export func bucketOf(day: string, granularity: string) string {
+    if granularity == "monthly" { return substring(day, 0, 8) + "01" }
+    // 1 January 1970 was a Thursday.
+    return granularity == "weekly" ? dayPlus(day, -((dayMillis(day) / 86400000 + 3) % 7)) : day
+}
+
+struct Line {
+    key: string
+    label: string
+    currency: string
+    buckets: Dict<Totals>
+    total: Totals
+}
+
+func currencyOf(row: Json) string { return row.text("currency") != "" ? row.text("currency") : "USD" }
+
+func linesOf(rows: Json[], granularity: string) Line[] {
+    lines := dict<Line>()
+    for row in rows {
+        id := row.text("group_key") + "\u0000" + currencyOf(row)
+        if !lines.has(id) { lines.put(id, Line { key: row.text("group_key"), label: row.text("group_key"), currency: currencyOf(row), buckets: dict<Totals>(), total: nothing() }) }
+        line := lines.getOr(id, Line { key: "", label: "", currency: "", buckets: dict<Totals>(), total: nothing() })
+        bucket := bucketOf(substring(row.text("day_text"), 0, 10), granularity)
+        if !line.buckets.has(bucket) { line.buckets.put(bucket, nothing()) }
+        add(line.buckets.getOr(bucket, nothing()), totalsOf(row))
+        add(line.total, totalsOf(row))
+    }
+    return lines.values()
+}
+
+func drawn(line: Line, buckets: string[]) Json {
+    var points: Json[] = []
+    for bucket in buckets { points.push(Json { bucket }.merge(told(line.buckets.getOr(bucket, nothing())))) }
+    return Json { id: line.key + "\u0000" + line.currency, groupKey: line.key, label: line.label, currency: line.currency, points, total: told(line.total) }
+}
+
+// What the drawn lines leave out of a currency's total.
+func remainder(whole: Line, lines: Line[], buckets: string[]) Line {
+    rest := Line { key: "__other__", label: "Everything else", currency: whole.currency, buckets: dict<Totals>(), total: nothing() }
+    for bucket in buckets {
+        drawnHere := nothing()
+        for line in lines { if line.currency == whole.currency { add(drawnHere, line.buckets.getOr(bucket, nothing())) } }
+        left := nothing()
+        for i, n := range whole.buckets.getOr(bucket, nothing()).of { left.of[i] = n - drawnHere.of[i] > 0.000000001 ? n - drawnHere.of[i] : 0 }
+        rest.buckets.put(bucket, left)
+        add(rest.total, left)
+    }
+    return rest
+}
+
+func dash(text: string) string { return text != "" ? text : "-" }
+
+func labelOf(groupBy: string, row: Json, names: Dict<string>) string {
+    key := row.text("group_key")
+    if includes(["pair", "zone_pair", "region_pair"], groupBy) {
+        ends := split(key, BETWEEN)
+        to := ends.length > 1 ? ends[1] : ""
+        return dash(row.text("label_a") != "" ? row.text("label_a") : ends[0]) + " → " + dash(row.text("label_b") != "" ? row.text("label_b") : to)
+    }
+    if groupBy == "account" { return names.getOr(key, key) }
+    return row.text("label_a") != "" ? row.text("label_a") : key
+}
+
+export struct ReportRun {
+    result: Json
+    problem: string
+    // The reader's own mistake, rather than ours.
+    refused: bool
+}
+
+export func runReport(ctx: RouteContext, orgId: string, config: Json) ReportRun {
+    today := todayOf(ctx)
+    window := savedWindow(config.get("dateRange"), currentMillis(ctx.services) / 1000)
+    first := window.first
+    last := window.last > today && first <= today ? today : window.last
+    long := rangeProblem(first, last)
+    if long != "" { return ReportRun { result: Json {}, problem: long, refused: true } }
+    view := viewOf(ctx, orgId)
+    estate := estateOf(ctx, view, orgId)
+    granularity := config.text("granularity")
+    groupBy := config.text("groupBy")
+    byBytes := config.text("metric") == "bytes"
+    topN := config.get("topN").present() ? config.num("topN") : USUAL_TOP
+    ranked := byBytes ? "total_bytes DESC, total_cost DESC" : "total_cost DESC, total_bytes DESC"
+    var problem = ""
+    ask := (what: string, sql: string, args: Json[]) => {
+        found := findRows(ctx.db, sql, args)
+        if found.problem != "" { problem = what + ": " + found.problem }
+        return found.rows
+    }
+    read := () => readingOf(ctx, view, orgId, first, last, config.get("filters"), estate)
+    better := (a: Totals, b: Totals) => {
+        by := byBytes ? [0, 1] : [1, 0]
+        return b.of[by[0]] != a.of[by[0]] ? b.of[by[0]] - a.of[by[0]] : b.of[by[1]] - a.of[by[1]]
+    }
+
+    all := read()
+    overall := sorted(linesOf(ask("totals", "SELECT CAST(day AS TEXT) AS day_text, CAST('' AS TEXT) AS group_key, currency, " + figuresSql(estate.sampled, all.args) + " FROM network_flow_daily WHERE " + all.where + " GROUP BY day, currency ORDER BY day", all.args), granularity), (a: Line, b: Line) => compareLabels(a.currency, b.currency))
+
+    var groups: Json[] = []
+    var groupCount = 0
+    var lines: Line[] = []
+    if groupBy != "none" {
+        g := read()
+        by := splitOf(groupBy, g.args)
+        rows := ask("groups", "SELECT " + by.key + " AS group_key, " + by.labelA + " AS label_a, " + by.labelB + " AS label_b, currency, " + figuresSql(estate.sampled, g.args) + ", CAST(COUNT(DISTINCT pair_hash) AS DOUBLE PRECISION) AS pairs, CAST(COUNT(*) OVER () AS DOUBLE PRECISION) AS all_groups FROM network_flow_daily WHERE " + g.where + " GROUP BY group_key, currency ORDER BY " + ranked + ", group_key LIMIT " + topN, g.args)
+        labels := dict<string>()
+        var keys: string[] = []
+        for row in rows {
+            label := labelOf(groupBy, row, estate.names)
+            labels.put(row.text("group_key") + "\u0000" + currencyOf(row), label)
+            if !includes(keys, row.text("group_key")) { keys.push(row.text("group_key")) }
+            groups.push(Json { groupKey: row.get("group_key"), label, currency: currencyOf(row), pairCount: row.num("pairs") }.merge(told(totalsOf(row))))
+            groupCount = row.num("all_groups")
+        }
+        groups = sorted(groups, (a: Json, b: Json) => {
+            order := better(Totals { of: [a.num("bytes"), a.num("estimatedCost")] }, Totals { of: [b.num("bytes"), b.num("estimatedCost")] })
+            return order != 0 ? order : compareLabels(a.text("label"), b.text("label"))
+        })
+        if keys.length > 0 {
+            cells := read()
+            cut := splitOf(groupBy, cells.args)
+            inner := "SELECT " + cut.key + " AS group_key, day, currency, plugin_id, attribution, bytes, estimated_cost FROM network_flow_daily WHERE " + cells.where
+            lines = linesOf(ask("series", "SELECT CAST(day AS TEXT) AS day_text, group_key, currency, " + figuresSql(estate.sampled, cells.args) + " FROM (" + inner + ") cells WHERE group_key IN (" + marks(slice(keys, 0, DRAWN), cells.args) + ") GROUP BY day, group_key, currency ORDER BY day", cells.args), granularity)
+            for line in lines { line.label = labels.getOr(line.key + "\u0000" + line.currency, line.key) }
+            lines = slice(sorted(lines, (a: Line, b: Line) => {
+                order := better(a.total, b.total)
+                return order != 0 ? order : compareLabels(a.label, b.label)
+            }), 0, DRAWN)
+        }
+    }
+
+    t := read()
+    var ends: string[] = []
+    for side in ["src", "dst"] { for part in ["ref", "label", "zone", "region", "service", "resource_type_id", "network"] { ends.push("MAX(" + side + "_" + part + ") AS " + side + "_" + part) } }
+    var topTalkers: Json[] = []
+    for row in ask("talkers", "SELECT scope, direction, " + join(ends, ", ") + ", MAX(attribution) AS attribution, MAX(currency) AS currency, MAX(account_id) AS account_id, MAX(plugin_id) AS plugin_id, CAST(SUM(bytes) AS DOUBLE PRECISION) AS total_bytes, CAST(SUM(packets) AS DOUBLE PRECISION) AS packets, CAST(SUM(estimated_cost) AS DOUBLE PRECISION) AS total_cost, CAST(COUNT(DISTINCT day) AS DOUBLE PRECISION) AS days FROM network_flow_daily WHERE " + t.where + " AND attribution <> 'truncated' GROUP BY scope, direction, pair_hash ORDER BY " + ranked + " LIMIT " + topN, t.args) {
+        topTalkers.push(Json {
+            source: sideOf(row, "src").set("network", row.get("src_network")), destination: sideOf(row, "dst").set("network", row.get("dst_network")), scope: row.get("scope"), direction: row.text("direction") == "ingress" ? "ingress" : "egress",
+            attribution: row.text("attribution") == "unattributed" ? "unattributed" : "resolved", bytes: row.num("total_bytes"), packets: row.num("packets"), estimatedCost: row.num("total_cost"), currency: currencyOf(row),
+            accountId: row.get("account_id"), accountName: estate.names.getOr(row.text("account_id"), ""), pluginId: row.get("plugin_id"), days: row.num("days"), sampled: includes(estate.sampled, row.text("plugin_id"))
+        })
+    }
+    if problem != "" { return ReportRun { result: Json {}, problem, refused: false } }
+
+    var buckets: string[] = []
+    for day := bucketOf(first, granularity); day <= bucketOf(last, granularity); day = bucketOf(granularity == "monthly" ? dayPlus(day, 31) : dayPlus(day, granularity == "weekly" ? 7 : 1), granularity) { buckets.push(day) }
+
+    var series: Json[] = []
+    for line in lines { series.push(drawn(line, buckets)) }
+    var totals: Json[] = []
+    for whole in overall {
+        whole.label = whole.currency
+        totals.push(drawn(whole, buckets))
+        if groupBy == "none" { continue }
+        rest := remainder(whole, lines, buckets)
+        if rest.total.of[0] > 0 || rest.total.of[1] > 0 { series.push(drawn(rest, buckets)) }
+    }
+
+    var notices: string[] = []
+    if !settingsOf(ctx, orgId).flag("enabled") { notices.push("collection_disabled") }
+    if estate.accounts.length == 0 { notices.push("no_flow_accounts") }
+    if first < dayPlus(today, 1 - KEPT_DAYS) { notices.push("beyond_retention") }
+    var sampledPluginIds: string[] = []
+    var clusters = false
+    for account in estate.accounts {
+        id := account.text("plugin_id")
+        if includes(estate.recut, id) { clusters = true }
+        if includes(estate.sampled, id) && !includes(sampledPluginIds, id) { sampledPluginIds.push(id) }
+    }
+    if clusters && config.get("filters").rows("accountIds").length == 0 { notices.push("recut_excluded") }
+    for i, notice := range ["sampled_sources", "unattributed_traffic", "truncated_traffic"] {
+        for whole in overall {
+            if whole.total.of[[2, 4, 5][i]] > 0 {
+                notices.push(notice)
+                break
+            }
+        }
+    }
+    if overall.length > 1 { notices.push("multiple_currencies") }
+
+    return ReportRun {
+        result: Json {
+            "from": first, to: last, granularity, groupBy, metric: config.get("metric"), estimated: true, buckets, series, overall: totals, groups, groupCount, topTalkers,
+            sampledPluginIds: sorted(sampledPluginIds, compareText), notices
+        },
+        problem: "", refused: false
+    }
+}
+
+func ran(run: ReportRun, more: Json) HttpReply {
+    if run.problem != "" { return run.refused ? jsonError(400, run.problem) : failed("report", run.problem) }
+    return httpJson(200, run.result.merge(more), Json {})
+}
+
+// ---------------------------------------------------------------------------
+// What the editor offers
+// ---------------------------------------------------------------------------
+
+func options(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    view := viewOf(ctx, orgId)
+    estate := estateOf(ctx, view, orgId)
+    today := todayOf(ctx)
+    noFilter := Estate { accounts: estate.accounts, names: estate.names, recut: [], sampled: [] }
+    read := () => readingOf(ctx, view, orgId, dayPlus(today, 1 - KEPT_DAYS), today, Json {}, noFilter)
+    var problem = ""
+    distinct := (columns: string[]) => {
+        seen := dict<bool>()
+        for column in columns {
+            r := read()
+            found := findRows(ctx.db, "SELECT DISTINCT " + column + " AS v FROM network_flow_daily WHERE " + r.where + " ORDER BY v LIMIT " + MOST_OPTIONS, r.args)
+            if found.problem != "" { problem = found.problem }
+            for row in found.rows { if row.text("v") != "" { seen.put(row.text("v"), true) } }
+        }
+        return sorted(seen.keys(), compareLabels)
+    }
+    peer := (part: string) => "(CASE WHEN direction = 'egress' THEN dst_" + part + " ELSE src_" + part + " END)"
+    networks := distinct(["src_network", "dst_network"])
+    regions := distinct(["src_region", "dst_region"])
+    zones := distinct(["src_zone", "dst_zone"])
+    services := distinct([peer("service")])
+    resourceTypes := distinct([peer("resource_type_id")])
+    seenScopes := distinct(["scope"])
+
+    a := read()
+    b := read()
+    // The second half's places come after the first's.
+    for value in b.args { a.args.push(value) }
+    var second = b.where
+    for n := b.args.length; n > 0; n = n - 1 { second = replace(second, "$" + n, "@" + (n + b.args.length)) }
+    second = replace(second, "@", "$")
+    one := (side: string, bit: number, where: string) => "SELECT " + side + "_ref AS ref, " + side + "_label AS label, " + side + "_resource_type_id AS resource_type_id, " + bit + " AS side, bytes FROM network_flow_daily WHERE " + where + " AND attribution <> 'truncated'"
+    ends := findRows(ctx.db, "SELECT ref, MAX(label) AS label, MAX(resource_type_id) AS resource_type_id, MIN(side) AS low, MAX(side) AS high, CAST(SUM(bytes) AS DOUBLE PRECISION) AS total FROM (" + one("src", 1, a.where) + " UNION ALL " + one("dst", 2, second) + ") ends GROUP BY ref ORDER BY total DESC, ref LIMIT " + MOST_OPTIONS, a.args)
+    if ends.problem != "" { problem = ends.problem }
+    if problem != "" { return failed("options", problem) }
+    var endpoints: Json[] = []
+    for row in ends.rows {
+        if row.text("ref") == "" { continue }
+        endpoints.push(Json { ref: row.get("ref"), label: row.text("label") != "" ? row.text("label") : row.text("ref"), resourceTypeId: row.get("resource_type_id"), side: row.num("low") != row.num("high") ? "both" : row.num("high") == 2 ? "destination" : "source" })
+    }
+    var accounts: Json[] = []
+    for account in estate.accounts { accounts.push(Json { id: account.get("id"), name: account.get("display_name"), pluginId: account.get("plugin_id"), recut: isRecut(account.text("plugin_id")) }) }
+    // The kinds there has been traffic of come first.
+    var classes: string[] = []
+    for scope in CLASSES { if includes(seenScopes, scope) { classes.push(scope) } }
+    for scope in CLASSES { if !includes(seenScopes, scope) { classes.push(scope) } }
+    return httpJson(200, Json { accounts: sorted(accounts, (x: Json, y: Json) => compareLabels(x.text("name"), y.text("name"))), networks, regions, zones, services, resourceTypes, endpoints, trafficClasses: classes }, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// Saved reports. Who may do what with one is decided before these run.
+// ---------------------------------------------------------------------------
+
+func wire(row: Json) Json {
+    return Json {
+        id: row.get("id"), name: row.get("name"), description: row.get("description").present() ? row.get("description") : jsonValue(null), config: jsonColumn(row, "config"), folderId: row.get("folder_id").present() ? row.get("folder_id") : jsonValue(null),
+        createdByUserId: row.get("created_by_user_id").present() ? row.get("created_by_user_id") : jsonValue(null), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func reportOf(ctx: RouteContext) Json {
+    return findRow(ctx.db, "SELECT * FROM network_flow_reports WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(paramOf(ctx, "id")), jsonValue(paramOf(ctx, "orgId"))]).row
+}
+
+func folderMissing(ctx: RouteContext, orgId: string, id: string) bool { return id != "" && !findRow(ctx.db, "SELECT id FROM cost_report_folders WHERE id = $1 AND organization_id = $2", [jsonValue(id), jsonValue(orgId)]).row.present() }
+
+func listReports(ctx: RouteContext) HttpReply {
+    found := findRows(ctx.db, "SELECT * FROM network_flow_reports WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY name", [jsonValue(paramOf(ctx, "orgId"))])
+    if found.problem != "" { return failed("reports", found.problem) }
+    var out: Json[] = []
+    for row in found.rows { out.push(wire(row)) }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+func addReport(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    if !ctx.bodyJson.exists() { return jsonError(400, "Invalid JSON body") }
+    given := checkedReport(ctx.bodyJson)
+    if given.problem != "" { return jsonError(400, given.problem) }
+    v := given.value
+    if folderMissing(ctx, orgId, v.text("folderId")) { return jsonError(400, "Unknown folder.") }
+    made := findRow(ctx.db, "INSERT INTO network_flow_reports (id, organization_id, name, description, config, folder_id, created_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *", [
+        jsonValue(uuid()), jsonValue(orgId), v.get("name"), v.get("description"), jsonValue(v.get("config").encode()), v.get("folderId"), whoOf(ctx), stampOf(ctx), stampOf(ctx)
+    ])
+    if made.problem != "" { return failed("save", made.problem) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "network_flow_report.create", "network_flow_report", made.row.text("id"), Json { name: v.get("name") })
+    return httpJson(200, wire(made.row), Json {})
+}
+
+func changeReport(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    if !ctx.bodyJson.exists() { return jsonError(400, "Invalid JSON body") }
+    given := checkedReport(ctx.bodyJson)
+    if given.problem != "" { return jsonError(400, given.problem) }
+    v := given.value
+    now := reportOf(ctx)
+    if !now.present() { return jsonError(404, "Not found") }
+    if v.text("folderId") != now.text("folder_id") && folderMissing(ctx, orgId, v.text("folderId")) { return jsonError(400, "Unknown folder.") }
+    saved := findRow(ctx.db, "UPDATE network_flow_reports SET name = $1, description = $2, config = $3, folder_id = $4, updated_at = $5 WHERE id = $6 AND organization_id = $7 AND deleted_at IS NULL RETURNING *", [
+        v.get("name"), v.get("description"), jsonValue(v.get("config").encode()), v.get("folderId"), stampOf(ctx), now.get("id"), jsonValue(orgId)
+    ])
+    if saved.problem != "" { return failed("save", saved.problem) }
+    if !saved.row.present() { return jsonError(404, "Not found") }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "network_flow_report.update", "network_flow_report", now.text("id"), Json { name: v.get("name") })
+    return httpJson(200, wire(saved.row), Json {})
+}
+
+func dropReport(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "id")
+    var gone = false
+    problem := together(ctx.db, (batch) => {
+        gone = rowsIn(batch, "UPDATE network_flow_reports SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND organization_id = $4 AND deleted_at IS NULL RETURNING id", [stampOf(ctx), stampOf(ctx), jsonValue(id), jsonValue(orgId)]).length > 0
+        if gone { changeIn(batch, "DELETE FROM object_access_grants WHERE organization_id = $1 AND object_type = 'network_flow_report' AND object_id = $2", [jsonValue(orgId), jsonValue(id)]) }
+    })
+    if problem != "" { return failed("delete", problem) }
+    if !gone { return jsonError(404, "Not found") }
+    recordBareEvent(ctx.services, orgId, ctx.principal, "network_flow_report.delete", "network_flow_report", id)
+    return httpJson(200, Json { ok: true }, Json {})
+}
+
+// ---------------------------------------------------------------------------
+// One cluster
+// ---------------------------------------------------------------------------
+
+struct Cluster {
+    row: Json
+    refusal: string
+}
+
+func clusterOf(ctx: RouteContext) Cluster {
+    row := findRow(ctx.db, "SELECT id, display_name, plugin_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(paramOf(ctx, "accountId")), jsonValue(paramOf(ctx, "orgId"))]).row
+    if !row.present() { return Cluster { row, refusal: "Account not found" } }
+    return Cluster { row, refusal: isRecut(row.text("plugin_id")) ? "" : "This account does not report pod-level network traffic. Pick a Kubernetes account." }
+}
+
+func clusterSettings(ctx: RouteContext) Json {
+    row := findRow(ctx.db, "SELECT billed_query, updated_at FROM kubernetes_network_settings WHERE account_id = $1 AND organization_id = $2", [jsonValue(paramOf(ctx, "accountId")), jsonValue(paramOf(ctx, "orgId"))]).row
+    return Json { accountId: paramOf(ctx, "accountId"), billedQuery: row.text("billed_query") != "" ? row.get("billed_query") : jsonValue(null), updatedAt: row.present() ? timeOrNull(row, "updated_at") : jsonValue(null) }
+}
+
+func getCluster(ctx: RouteContext) HttpReply {
+    cluster := clusterOf(ctx)
+    return cluster.refusal != "" ? jsonError(404, cluster.refusal) : httpJson(200, clusterSettings(ctx), Json {})
+}
+
+func saveCluster(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    given := ctx.bodyJson.get("billedQuery")
+    if given.kind() != "string" && given.kind() != "null" || ctx.bodyJson.kind() != "object" || !given.exists() { return jsonError(400, "billedQuery must be a string or null") }
+    cluster := clusterOf(ctx)
+    if cluster.refusal != "" { return jsonError(404, cluster.refusal) }
+    query := given.kind() == "string" ? trim(given.asText()) : ""
+    if len(query) > LONGEST_QUERY { return jsonError(400, "billedQuery must be at most " + LONGEST_QUERY + " characters") }
+    if query != "" {
+        parsed := parseQuery(query)
+        if parsed.problem != "" { return jsonError(400, parsed.problem) }
+        // Without a filter the whole bill would be handed to one cluster's pods.
+        if parsed.filters.length == 0 { return jsonError(400, "billedQuery must narrow the spend (for example by account and service); an empty query would apportion the whole bill") }
+    }
+    billedQuery := query != "" ? jsonValue(query) : jsonValue(null)
+    updatedAt := isoOf(ctx)
+    saved := findRow(
+        ctx.db,
+        "INSERT INTO kubernetes_network_settings (account_id, organization_id, billed_query, updated_by_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (account_id) DO UPDATE SET billed_query = excluded.billed_query, updated_by_user_id = excluded.updated_by_user_id, updated_at = excluded.updated_at RETURNING account_id",
+        [cluster.row.get("id"), jsonValue(orgId), billedQuery, whoOf(ctx), jsonValue(updatedAt), jsonValue(updatedAt)]
+    )
+    if saved.problem != "" { return failed("cluster settings", saved.problem) }
+    recordAuditEvent(ctx.services, orgId, ctx.principal, "network_flows.kubernetes_settings.update", "account", cluster.row.text("id"), Json { billedQuery })
+    return httpJson(200, Json { accountId: cluster.row.get("id"), billedQuery, updatedAt }, Json {})
+}
+
+export struct Shared {
+    parts: number[]
+    left: number
+    basis: string
+    scaled: bool
+}
+
+// One day's bill across that day's rows: each gets its list price, scaled down
+// when more was priced than billed. Never more than was billed.
+export func shareOut(bytes: number[], costs: number[], billed: number) Shared {
+    owed := finite(billed) && billed > 0 ? billed : 0
+    var estimate = 0
+    var carried = 0
+    for n in costs { estimate = estimate + max(0, n) }
+    for n in bytes { carried = carried + max(0, n) }
+    var parts: number[] = []
+    if estimate > 0 {
+        factor := min(1, owed / estimate)
+        var handed = 0
+        for n in costs {
+            parts.push(max(0, n) * factor)
+            handed = handed + max(0, n) * factor
+        }
+        return Shared { parts, left: max(0, owed - handed), basis: "cost", scaled: factor < 1 }
+    }
+    if carried > 0 && owed > 0 {
+        for n in bytes { parts.push(owed * max(0, n) / carried) }
+        return Shared { parts, left: 0, basis: "bytes", scaled: false }
+    }
+    for _n in bytes { parts.push(0) }
+    return Shared { parts, left: owed, basis: "none", scaled: false }
+}
+
+struct Billed {
+    // By day; null when nothing is handed out.
+    days: Dict<number>
+    known: bool
+    problem: string
+}
+
+func billedDays(view: CostView, query: string, first: string, last: string, currency: string) Billed {
+    days := dict<number>()
+    parsed := parseQuery(query)
+    if parsed.problem != "" { return Billed { days, known: false, problem: parsed.problem } }
+    costs := readCosts(view, first, last, true)
+    tagged := costs.problem != "" ? costs : withTags(view, costs.rows, tagKeys(parsed.filters, "none", ""), first, last)
+    if tagged.problem != "" { return Billed { days, known: false, problem: tagged.problem } }
+    var currencies: string[] = []
+    for row in tagged.rows {
+        if !rowMatchesAll(row, parsed.filters, []) { continue }
+        if !includes(currencies, row.text("currency")) { currencies.push(row.text("currency")) }
+        if row.text("currency") == currency { days.put(row.text("date"), days.getOr(row.text("date"), 0) + row.num("amount")) }
+    }
+    if currencies.length > 0 && !includes(currencies, currency) { return Billed { days, known: false, problem: "The billed rows are in " + join(currencies, ", ") + " but the traffic is priced in " + currency + "; nothing was apportioned rather than mixing currencies." } }
+    return Billed { days, known: true, problem: "" }
+}
+
+struct Tally {
+    key: string
+    label: string
+    namespace: string
+    kind: string
+    bytes: number
+    cost: number
+    given: number
+    scopes: Dict<number>
+    method: string
+}
+
+func tally(key: string, label: string, namespace: string, kind: string, method: string) Tally { return Tally { key, label, namespace, kind, bytes: 0, cost: 0, given: 0, scopes: dict<number>(), method } }
+
+// Listed from exact to estimated.
+func weaker(a: string, b: string) string {
+    if a == "" || b == "" { return a == "" ? b : a }
+    for method in ["counter_estimate", "in_cluster_flows"] { if a == method || b == method { return method } }
+    return a
+}
+
+func placed(ref: string, given: string, method: string) Tally {
+    label := given != "" ? given : ref
+    if ref == REST { return tally(ref, "Flows outside the stored top pairs", "", "truncated", method) }
+    if startsWith(ref, "k8s:node/") { return tally(ref, label, "", "node", method) }
+    parts := split(ref, "/")
+    return parts.length >= 3 ? tally(ref, given != "" ? given : parts[0] + "/" + parts[2], parts[0], "workload", method) : tally(ref, label, "", "workload", method)
+}
+
+func clusterReport(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    q := asked(ctx, 25)
+    if q.problem != "" { return jsonError(400, q.problem) }
+    cluster := clusterOf(ctx)
+    if cluster.refusal != "" { return jsonError(404, cluster.refusal) }
+    accountId := cluster.row.text("id")
+    view := viewOf(ctx, orgId)
+    found := findRows(ctx.db, "SELECT CAST(day AS TEXT) AS day_text, src_ref, MAX(src_label) AS src_label, scope, method, MAX(currency) AS currency, CAST(SUM(bytes) AS DOUBLE PRECISION) AS bytes, CAST(SUM(estimated_cost) AS DOUBLE PRECISION) AS cost FROM network_flow_daily WHERE organization_id = $1 AND account_id = $2 AND day >= $3 AND day <= $4 GROUP BY day, src_ref, scope, method ORDER BY day", [jsonValue(orgId), jsonValue(accountId), jsonValue(q.first), jsonValue(q.last)])
+    if found.problem != "" { return failed("cluster", found.problem) }
+    rows := seesWhole(view, accountId) ? found.rows : slice(found.rows, 0, 0)
+    var currency = ""
+    for row in rows { if currency == "" { currency = row.text("currency") } }
+    if currency == "" { currency = "USD" }
+    settings := clusterSettings(ctx)
+    query := settings.text("billedQuery")
+    billed := query != "" ? billedDays(view, query, q.first, q.last, currency) : Billed { days: dict<number>(), known: false, problem: "" }
+
+    byDay := dict<number[]>()
+    for i, row := range rows {
+        day := substring(row.text("day_text"), 0, 10)
+        var mine = byDay.getOr(day, [])
+        mine.push(i)
+        byDay.put(day, mine)
+    }
+    given := dict<number>()
+    var billedCost = 0
+    var unallocated = 0
+    var scaledDays = 0
+    var daysWithoutBilled = 0
+    var bases: string[] = []
+    if billed.known {
+        var days = byDay.keys()
+        for day in billed.days.keys() { if !byDay.has(day) { days.push(day) } }
+        for day in days {
+            mine := byDay.getOr(day, [])
+            if !billed.days.has(day) {
+                daysWithoutBilled = daysWithoutBilled + 1
+                continue
+            }
+            var bytes: number[] = []
+            var costs: number[] = []
+            for i in mine {
+                bytes.push(rows[i].num("bytes"))
+                costs.push(rows[i].num("cost"))
+            }
+            out := shareOut(bytes, costs, billed.days.getOr(day, 0))
+            billedCost = billedCost + billed.days.getOr(day, 0)
+            for n, i := range mine { given.put("" + i, out.parts[n]) }
+            unallocated = unallocated + out.left
+            if out.scaled { scaledDays = scaledDays + 1 }
+            if mine.length > 0 { bases.push(out.basis) }
+        }
+    }
+
+    workloads := dict<Tally>()
+    scopes := dict<Tally>()
+    methods := dict<Tally>()
+    spread := (into: Dict<Tally>, key: string, fresh: Tally, bytes: number, cost: number, part: number) => {
+        if !into.has(key) { into.put(key, fresh) }
+        one := into.getOr(key, fresh)
+        one.bytes = one.bytes + bytes
+        one.cost = one.cost + cost
+        one.given = one.given + part
+        return one
+    }
+    for i, row := range rows {
+        part := given.getOr("" + i, 0)
+        scope := row.text("scope")
+        method := row.text("method")
+        one := spread(workloads, row.text("src_ref"), placed(row.text("src_ref"), row.text("src_label"), method), row.num("bytes"), row.num("cost"), part)
+        one.scopes.put(scope, one.scopes.getOr(scope, 0) + row.num("bytes"))
+        one.method = weaker(one.method, method)
+        _scope := spread(scopes, scope, tally(scope, "", "", "", ""), row.num("bytes"), row.num("cost"), part)
+        _method := spread(methods, method, tally(method, "", "", "", ""), row.num("bytes"), 0, 0)
+    }
+    namespaces := dict<Tally>()
+    whole := tally("", "", "", "", "")
+    for one in workloads.values() {
+        whole.bytes = whole.bytes + one.bytes
+        whole.cost = whole.cost + one.cost
+        whole.given = whole.given + one.given
+        if one.kind != "workload" || one.namespace == "" { continue }
+        ns := spread(namespaces, one.namespace, tally(one.namespace, one.namespace, one.namespace, "namespace", one.method), one.bytes, one.cost, one.given)
+        for scope in one.scopes.keys() { ns.scopes.put(scope, ns.scopes.getOr(scope, 0) + one.scopes.getOr(scope, 0)) }
+        ns.method = weaker(ns.method, one.method)
+    }
+
+    shared := (n: number) => billed.known ? jsonValue(n) : jsonValue(null)
+    dearest := (a: Tally, b: Tally) => {
+        more := billed.known ? b.given - a.given : b.cost - a.cost
+        return more != 0 ? more : b.bytes - a.bytes
+    }
+    listed := (from_: Dict<Tally>) => {
+        var out: Json[] = []
+        for one in sorted(from_.values(), (a: Tally, b: Tally) => {
+            order := dearest(a, b)
+            return order != 0 ? order : compareLabels(a.key, b.key)
+        }) {
+            var byScope = Json {}
+            for scope in one.scopes.keys() { byScope = byScope.set(scope, jsonValue(one.scopes.getOr(scope, 0))) }
+            out.push(Json { key: one.key, label: one.label, namespace: one.namespace, kind: one.kind, bytes: one.bytes, estimatedCost: one.cost, allocatedCost: shared(one.given), byScope, method: one.method })
+        }
+        return out
+    }
+    var scopesOut: Json[] = []
+    for one in sorted(scopes.values(), dearest) { scopesOut.push(Json { scope: one.key, bytes: one.bytes, estimatedCost: one.cost, allocatedCost: shared(one.given) }) }
+    var methodsOut: Json[] = []
+    for one in sorted(methods.values(), (a: Tally, b: Tally) => b.bytes - a.bytes) { methodsOut.push(Json { method: one.key, bytes: one.bytes }) }
+    pairs := flowFeed(ctx, orgId, Json {}, q.first, q.last, "", accountId, q.limit)
+    if pairs.status() != 200 { return pairs }
+    var collection = jsonValue(null)
+    for state in accountStates(ctx.db, view, orgId) { if state.text("accountId") == accountId { collection = state } }
+    return httpJson(200, Json {
+        accountId, displayName: cluster.row.get("display_name"), "range": Json { "from": q.first, to: q.last }, estimated: true, currency,
+        totals: Json { bytes: whole.bytes, estimatedCost: whole.cost, allocatedCost: shared(whole.given), unallocatedCost: shared(unallocated) },
+        billed: Json {
+            query: settings.get("billedQuery"), "error": billed.problem != "" ? jsonValue(billed.problem) : jsonValue(null), billedCost: shared(billedCost),
+            basis: includes(bases, "bytes") ? "bytes" : includes(bases, "cost") ? "cost" : "none", scaledDays, daysWithoutBilled
+        },
+        scopes: scopesOut, methods: methodsOut, namespaces: listed(namespaces), workloads: listed(workloads), topTalkers: readJson(pairs.bodyText()).get("topFlows"), collection
+    }, Json {})
+}
+
+// ---------------------------------------------------------------------------
+
+func route(method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) Route { return Route { method, pattern: BASE + path, auth: "org", permission, handler } }
+
+export func networkFlowRoutes() Route[] {
+    return [
+        route("GET", "", "costs:read", feed),
+        route("GET", "/kubernetes/:accountId", "costs:read", clusterReport),
+        route("GET", "/kubernetes/:accountId/settings", "costs:read", getCluster),
+        route("PUT", "/kubernetes/:accountId/settings", "costs:write", saveCluster),
+        route("GET", "/report-options", "costs:read", options),
+        route("POST", "/report-query", "costs:read", (ctx: RouteContext) => {
+            if !ctx.bodyJson.exists() { return jsonError(400, "Invalid JSON body") }
+            given := checkedConfig(ctx.bodyJson)
+            return given.problem != "" ? jsonError(400, given.problem) : ran(runReport(ctx, paramOf(ctx, "orgId"), given.value), Json {})
+        }),
+        route("GET", "/reports", "costs:read", listReports),
+        route("POST", "/reports", "costs:write", addReport),
+        route("GET", "/reports/:id", "costs:read", (ctx: RouteContext) => {
+            report := reportOf(ctx)
+            return report.present() ? httpJson(200, wire(report), Json {}) : jsonError(404, "Not found")
+        }),
+        route("PUT", "/reports/:id", "costs:write", changeReport),
+        route("DELETE", "/reports/:id", "costs:write", dropReport),
+        route("POST", "/reports/:id/run", "costs:read", (ctx: RouteContext) => {
+            report := reportOf(ctx)
+            return report.present() ? ran(runReport(ctx, paramOf(ctx, "orgId"), jsonColumn(report, "config")), Json { reportId: report.get("id"), name: report.get("name") }) : jsonError(404, "Not found")
+        }),
+        route("GET", "/settings", "costs:read", (ctx: RouteContext) => httpJson(200, settingsOf(ctx, paramOf(ctx, "orgId")), Json {})),
+        route("PUT", "/settings", "org:settings:write", saveSettings)
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+    import { bucketOf, shareOut } from "./network_reports"
+
+    [test]
+    func a_bill_is_never_handed_out_twice() {
+        less := shareOut([1, 1], [3, 1], 2)
+        assertEq(less.parts[0] + " " + less.parts[1] + " " + less.left + " " + less.scaled, "1.5 0.5 0 true")
+        more := shareOut([1, 1], [3, 1], 10)
+        assertEq(more.parts[0] + " " + more.parts[1] + " " + more.left + " " + more.scaled, "3 1 6 false")
+        free := shareOut([3, 1], [0, 0], 8)
+        assertEq(free.parts[0] + " " + free.parts[1] + " " + free.basis, "6 2 bytes")
+        assertEq(shareOut([], [], 8).left, 8)
+    }
+
+    [test]
+    func weeks_start_on_monday() {
+        assertEq(bucketOf("2026-12-25", "weekly"), "2026-12-21")
+        assertEq(bucketOf("2026-12-21", "weekly"), "2026-12-21")
+        assertEq(bucketOf("2026-12-25", "monthly"), "2026-12-01")
+    }
+}

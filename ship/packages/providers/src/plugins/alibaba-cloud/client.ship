@@ -1,0 +1,1338 @@
+import { fromBase64, utf8 } from "std/bytes"
+import { jsonValue, readJson } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import {
+    endsWith,
+    lastIndexOf,
+    len,
+    replace,
+    split,
+    substring,
+    trim
+} from "std/str"
+import { finite, max, round } from "std/math"
+import { findMatches } from "std/regex"
+import { dict, includes } from "std/collections"
+import {
+    buildCostEstimate,
+    externalIdOf,
+    listPageError,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, InstancePricingHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { instancePricingOf } from "@infrawrench/ship-plugin-base/instance_rates"
+import { aliOss, aliRoa, aliRpc } from "./api"
+import { fetchBalance, fetchCostData, fetchQuotas, monthToDate } from "./billing"
+import {
+    alibabaCiListTagged,
+    alibabaCiPreflight,
+    alibabaCiStart,
+    alibabaCiStatus,
+    alibabaCiTeardown
+} from "./ci_executor"
+import { createResource, getCreateConfig, rdsEngines } from "./create"
+import { getResourceByExternalId } from "./get"
+import { alibabaInstancePricing, fetchWarehouseHourly } from "./instance_pricing"
+import { vendorName } from "./inventory"
+import {
+    functionHttpUrl,
+    listAccount,
+    listAlbs,
+    listBuckets,
+    listClusters,
+    listDisks,
+    listDomains,
+    listEips,
+    listFunctions,
+    listInstances,
+    listNodePools,
+    listRamUsers,
+    listRds,
+    listRecords,
+    listRedis,
+    listSecurityGroups,
+    listSlbs,
+    listSnapshots,
+    listVSwitches,
+    listVpcs,
+    splitRegional,
+    xmlValue
+} from "./listers"
+import { fetchSeries, metricTarget } from "./metrics"
+import { defaultRegion } from "./regions"
+import { renderDetail as renderAlibabaDetail, renderSidebarItem as renderAlibabaSidebarItem } from "./render"
+
+const HOURS_PER_MONTH = 730
+const MAX_FOLDER_DELETE_PAGES = 100
+
+func decodeXml(s: string) string {
+    var out = replace(s, "&lt;", "<")
+    out = replace(out, "&gt;", ">")
+    out = replace(out, "&quot;", "\"")
+    out = replace(out, "&apos;", "'")
+    out = replace(out, "&amp;", "&")
+    return out
+}
+
+func parseRegionsList(raw: string) string[] {
+    if trim(raw) == "" { return [] }
+    matches := findMatches("[^,\\s]+", "", raw).list()
+    var out: string[] = []
+    for m in matches {
+        parts := m.list()
+        if parts.length > 0 && trim(parts[0].asText()) != "" {
+            out.push(trim(parts[0].asText()))
+        }
+    }
+    return out
+}
+
+func parseNumVal(raw: string, fallback: number) number {
+    t := trim(raw)
+    if t == "" { return fallback }
+    p := readJson(t)
+    if p.kind() == "number" && finite(p.asNum()) { return p.asNum() }
+    return fallback
+}
+
+export func createAlibabaCloudClientWithPricing(
+    creds: Json,
+    resourceTypes: Json[],
+    services: HostServices,
+    pricingService: InstancePricingHostServices
+) PluginClient | null {
+    accessKeyId := trim(creds.text("accessKeyId"))
+    accessKeySecret := trim(creds.text("accessKeySecret"))
+    if accessKeyId == "" || accessKeySecret == "" {
+        return null
+    }
+
+    homeRegion := trim(creds.text("region")) != "" ? trim(creds.text("region")) : defaultRegion()
+    configuredRegions := parseRegionsList(creds.text("regions"))
+    caCert := creds.text("caCert")
+    apiCfg := Json { accessKeyId, accessKeySecret, caCert }
+
+    http := httpOf(services)
+
+    invCache := dict<Json>()
+    priceCache := dict<Json>()
+
+    getOne := (typeId: string, resourceId: string, accountId: string) => {
+        return getResourceByExternalId(
+            apiCfg,
+            http,
+            homeRegion,
+            configuredRegions,
+            invCache,
+            accountId,
+            typeId,
+            externalIdOf(resourceId)
+        )
+    }
+
+    fetchKubeconfig := (extId: string) => {
+        sr := splitRegional(extId)
+        if !sr.flag("ok") { return sr }
+        return aliRoa(apiCfg, http, Json {
+            product: "cs",
+            region: sr.text("region"),
+            action: "DescribeClusterUserKubeconfig",
+            method: "GET",
+            path: "/k8s/" + sr.text("id") + "/user_config"
+        })
+    }
+
+    ecsHourly := (params: Json, region: string) => {
+        key := params.set("__region", jsonValue(region)).encode()
+        if priceCache.has(key) {
+            return priceCache.getOr(key, Json { hasPrice: false })
+        }
+        fullParams := params.set("RegionId", jsonValue(region)).set("PriceUnit", jsonValue("Hour"))
+        res := aliRpc(apiCfg, http, "ecs", region, "DescribePrice", fullParams, false)
+        var entry = Json { hasPrice: false }
+        if res.flag("ok") {
+            pi := res.get("data").get("PriceInfo")
+            priceObj := pi.kind() == "object" ? pi.get("Price") : Json {}
+            tp := priceObj.kind() == "object" ? priceObj.get("TradePrice") : jsonValue(null)
+            if tp.kind() == "number" && finite(tp.asNum()) {
+                entry = Json { hasPrice: true, price: tp.asNum() }
+            }
+        }
+        priceCache.put(key, entry)
+        return entry
+    }
+
+    allKeysUnder := (bucket: string, prefix: string) => {
+        sr := splitRegional(bucket)
+        if !sr.flag("ok") { return sr }
+        region := sr.text("region")
+        id := sr.text("id")
+        var keys: string[] = []
+        var token = ""
+        var page = 0
+        for page < MAX_FOLDER_DELETE_PAGES {
+            var query = Json {
+                "list-type": "2",
+                "max-keys": "1000",
+                prefix
+            }
+            if token != "" { query = query.set("continuation-token", jsonValue(token)) }
+            res := aliOss(apiCfg, http, Json {
+                method: "GET",
+                region,
+                bucket: id,
+                query
+            })
+            if !res.flag("ok") { return res }
+            body := res.text("body")
+            matches := findMatches("<Key>([^<]*)</Key>", "", body).list()
+            for m in matches {
+                parts := m.list()
+                if parts.length > 1 {
+                    keys.push(decodeXml(parts[1].asText()))
+                }
+            }
+            if xmlValue(body, "IsTruncated") != "true" {
+                return Json { ok: true, keys }
+            }
+            token = xmlValue(body, "NextContinuationToken")
+            if token == "" {
+                pErr := listPageError(vendorName(), "OSS ListObjectsV2", "Contents", jsonValue(null), jsonValue(null))
+                return Json { ok: false, error: pErr.errorMessage() }
+            }
+            page = page + 1
+        }
+        tErr := listTruncatedError(vendorName(), "OSS ListObjectsV2", keys.length, MAX_FOLDER_DELETE_PAGES, 0)
+        return Json { ok: false, error: tErr.errorMessage() }
+    }
+
+    // -------------------------------------------------------------------------
+    // Listing
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        regionHint := ""
+        var res = Json { ok: false, status: 0, error: "Alibaba Cloud plugin: unknown resource type \"" + typeId + "\"" }
+        if typeId == "account" {
+            res = listAccount(apiCfg, http, homeRegion, configuredRegions, invCache, accountId)
+        } else if typeId == "ecs-instance" {
+            res = listInstances(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "disk" {
+            res = listDisks(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "snapshot" {
+            res = listSnapshots(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "vpc" {
+            res = listVpcs(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "vswitch" {
+            res = listVSwitches(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "security-group" {
+            res = listSecurityGroups(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "eip" {
+            res = listEips(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "slb" {
+            res = listSlbs(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "alb" {
+            res = listAlbs(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "rds-instance" {
+            res = listRds(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "redis-instance" {
+            res = listRedis(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "oss-bucket" {
+            res = listBuckets(apiCfg, http, homeRegion, accountId, regionHint)
+        } else if typeId == "ack-cluster" {
+            res = listClusters(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "ack-node-pool" {
+            res = listNodePools(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "fc-function" {
+            res = listFunctions(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, regionHint)
+        } else if typeId == "dns-domain" {
+            res = listDomains(apiCfg, http, accountId)
+        } else if typeId == "dns-record" {
+            res = listRecords(apiCfg, http, accountId)
+        } else if typeId == "ram-user" {
+            res = listRamUsers(apiCfg, http, accountId)
+        }
+
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getOne(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        ext := externalIdOf(resourceId)
+
+        if typeId == "ack-cluster" && outputKey == "kubeconfig" {
+            kRes := fetchKubeconfig(ext)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            return ClientReply.Ok(jsonValue(kRes.get("data").text("config")))
+        }
+        if typeId == "fc-function" && outputKey == "httpUrl" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            uRes := functionHttpUrl(apiCfg, http, sr.text("region"), sr.text("id"))
+            if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+            return ClientReply.Ok(jsonValue(uRes.text("url")))
+        }
+        gRes := getOne(typeId, resourceId, accountId)
+        if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+        outputs := gRes.get("resource").get("resolvedOutputs")
+        val := outputs.get(outputKey)
+        if !val.exists() || val.kind() == "null" {
+            return ClientReply.Err("Alibaba Cloud plugin: cannot resolve output \"" + outputKey + "\" for \"" + typeId + "\"", 0)
+        }
+        return ClientReply.Ok(jsonValue(val.asText()))
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        var fields = resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+        var outputs = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+        ext := resource.text("externalId")
+        rtId := resource.text("resourceTypeId")
+
+        if rtId == "account" {
+            mtdRes := monthToDate(apiCfg, http, 0)
+            if mtdRes.flag("ok") {
+                fields = fields.set("_mtd", jsonValue(mtdRes.get("summary").encode()))
+            }
+            balRes := fetchBalance(apiCfg, http)
+            if balRes.flag("ok") {
+                bals := balRes.rows("balances")
+                if bals.length > 0 {
+                    fields = fields.set("_balance", jsonValue(bals[0].encode()))
+                }
+            }
+            return ClientReply.Ok(resource.set("fields", fields).set("resolvedOutputs", outputs))
+        }
+
+        if rtId == "slb" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            attrRes := aliRpc(apiCfg, http, "slb", sr.text("region"), "DescribeLoadBalancerAttribute", Json {
+                LoadBalancerId: sr.text("id"),
+                RegionId: sr.text("region")
+            }, false)
+            if !attrRes.flag("ok") { return ClientReply.Err(attrRes.text("error"), attrRes.num("status")) }
+            attr := attrRes.get("data")
+            var listeners: Json[] = []
+            lpObj := attr.get("ListenerPortsAndProtocol")
+            if lpObj.kind() == "object" {
+                for l in lpObj.rows("ListenerPortAndProtocol") {
+                    listeners.push(Json {
+                        port: l.num("ListenerPort"),
+                        protocol: l.text("ListenerProtocol")
+                    })
+                }
+            }
+            var backends: Json[] = []
+            bsObj := attr.get("BackendServers")
+            if bsObj.kind() == "object" {
+                for b in bsObj.rows("BackendServer") {
+                    backends.push(Json {
+                        id: b.text("ServerId"),
+                        weight: b.get("Weight").kind() == "number" ? b.num("Weight") : 0,
+                        "type": b.text("Type") != "" ? b.text("Type") : "ecs"
+                    })
+                }
+            }
+            fields = fields.set("_listeners", jsonValue(jsonValue(listeners).encode()))
+            fields = fields.set("_backends", jsonValue(jsonValue(backends).encode()))
+            return ClientReply.Ok(resource.set("fields", fields).set("resolvedOutputs", outputs))
+        }
+
+        if rtId == "oss-bucket" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            statRes := aliOss(apiCfg, http, Json {
+                method: "GET",
+                region: sr.text("region"),
+                bucket: sr.text("id"),
+                query: Json { stat: "" }
+            })
+            if !statRes.flag("ok") { return ClientReply.Err(statRes.text("error"), statRes.num("status")) }
+            body := statRes.text("body")
+            statObj := Json {
+                objects: parseNumVal(xmlValue(body, "ObjectCount"), 0),
+                bytes: parseNumVal(xmlValue(body, "Storage"), 0)
+            }
+            fields = fields.set("_stat", jsonValue(statObj.encode()))
+            return ClientReply.Ok(resource.set("fields", fields).set("resolvedOutputs", outputs))
+        }
+
+        if rtId == "fc-function" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            uRes := functionHttpUrl(apiCfg, http, sr.text("region"), sr.text("id"))
+            if uRes.flag("ok") && uRes.text("url") != "" {
+                outputs = outputs.set("httpUrl", jsonValue(uRes.text("url")))
+            }
+            return ClientReply.Ok(resource.set("fields", fields).set("resolvedOutputs", outputs))
+        }
+
+        return ClientReply.Ok(resource)
+    }
+
+    renderDetailFn := (resource: Json) => {
+        detail := renderAlibabaDetail(resource, resourceTypes)
+        pricing := alibabaInstancePricing(resource)
+        if pricing.kind() == "object" {
+            return ClientReply.Ok(detail.set("instancePricing", pricing))
+        }
+        return ClientReply.Ok(detail)
+    }
+
+    renderSidebarItemFn := (resource: Json) => renderAlibabaSidebarItem(resource)
+
+    // -------------------------------------------------------------------------
+    // Create / update / delete / actions
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        res := getCreateConfig(apiCfg, http, homeRegion, configuredRegions, invCache, typeId, parentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("config"))
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentId := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        res := createResource(apiCfg, http, homeRegion, configuredRegions, invCache, accountId, typeId, fields, parentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        ext := externalIdOf(resourceId)
+        has := (k: string) => fields.get(k).exists() && fields.get(k).kind() != "null"
+
+        if typeId == "ecs-instance" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            region := sr.text("region")
+            id := sr.text("id")
+            if has("name") || has("description") {
+                var p = Json { InstanceId: id }
+                if fields.text("name") != "" { p = p.set("InstanceName", jsonValue(fields.text("name"))) }
+                if has("description") { p = p.set("Description", jsonValue(fields.text("description"))) }
+                r := aliRpc(apiCfg, http, "ecs", region, "ModifyInstanceAttribute", p, false)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            if fields.text("instanceType") != "" {
+                cur := getOne(typeId, resourceId, accountId)
+                if !cur.flag("ok") { return ClientReply.Err(cur.text("error"), cur.num("status")) }
+                if cur.get("resource").get("fields").text("chargeType") == "PrePaid" {
+                    r := aliRpc(apiCfg, http, "ecs", region, "ModifyPrepayInstanceSpec", Json {
+                        RegionId: region,
+                        InstanceId: id,
+                        InstanceType: fields.text("instanceType"),
+                        AutoPay: true
+                    }, false)
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                } else {
+                    r := aliRpc(apiCfg, http, "ecs", region, "ModifyInstanceSpec", Json {
+                        InstanceId: id,
+                        InstanceType: fields.text("instanceType")
+                    }, false)
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            }
+        } else if typeId == "disk" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            region := sr.text("region")
+            id := sr.text("id")
+            if has("name") || has("description") || has("deleteWithInstance") {
+                var p = Json { DiskId: id }
+                if fields.text("name") != "" { p = p.set("DiskName", jsonValue(fields.text("name"))) }
+                if has("description") { p = p.set("Description", jsonValue(fields.text("description"))) }
+                if has("deleteWithInstance") {
+                    p = p.set("DeleteWithInstance", jsonValue(fields.text("deleteWithInstance") == "true"))
+                }
+                r := aliRpc(apiCfg, http, "ecs", region, "ModifyDiskAttribute", p, false)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            if fields.text("sizeGb") != "" {
+                cur := getOne(typeId, resourceId, accountId)
+                if !cur.flag("ok") { return ClientReply.Err(cur.text("error"), cur.num("status")) }
+                resizeType := cur.get("resource").get("fields").text("status") == "In_use" ? "online" : "offline"
+                r := aliRpc(apiCfg, http, "ecs", region, "ResizeDisk", Json {
+                    DiskId: id,
+                    NewSize: fields.text("sizeGb"),
+                    Type: resizeType
+                }, false)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+        } else if typeId == "snapshot" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            var p = Json { SnapshotId: sr.text("id") }
+            if fields.text("name") != "" { p = p.set("SnapshotName", jsonValue(fields.text("name"))) }
+            if has("description") { p = p.set("Description", jsonValue(fields.text("description"))) }
+            if fields.text("retentionDays") != "" { p = p.set("RetentionDays", jsonValue(fields.text("retentionDays"))) }
+            r := aliRpc(apiCfg, http, "ecs", sr.text("region"), "ModifySnapshotAttribute", p, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "vpc" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            var p = Json { RegionId: sr.text("region"), VpcId: sr.text("id") }
+            if fields.text("name") != "" { p = p.set("VpcName", jsonValue(fields.text("name"))) }
+            if has("description") { p = p.set("Description", jsonValue(fields.text("description"))) }
+            r := aliRpc(apiCfg, http, "vpc", sr.text("region"), "ModifyVpcAttribute", p, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "vswitch" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            var p = Json { RegionId: sr.text("region"), VSwitchId: sr.text("id") }
+            if fields.text("name") != "" { p = p.set("VSwitchName", jsonValue(fields.text("name"))) }
+            if has("description") { p = p.set("Description", jsonValue(fields.text("description"))) }
+            r := aliRpc(apiCfg, http, "vpc", sr.text("region"), "ModifyVSwitchAttribute", p, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "security-group" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            var p = Json { RegionId: sr.text("region"), SecurityGroupId: sr.text("id") }
+            if fields.text("name") != "" { p = p.set("SecurityGroupName", jsonValue(fields.text("name"))) }
+            if has("description") { p = p.set("Description", jsonValue(fields.text("description"))) }
+            r := aliRpc(apiCfg, http, "ecs", sr.text("region"), "ModifySecurityGroupAttribute", p, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "eip" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            var p = Json { RegionId: sr.text("region"), AllocationId: sr.text("id") }
+            if fields.text("name") != "" { p = p.set("Name", jsonValue(fields.text("name"))) }
+            if fields.text("bandwidthMbps") != "" { p = p.set("Bandwidth", jsonValue(fields.text("bandwidthMbps"))) }
+            r := aliRpc(apiCfg, http, "vpc", sr.text("region"), "ModifyEipAddressAttribute", p, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "slb" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            if fields.text("name") != "" {
+                r := aliRpc(apiCfg, http, "slb", sr.text("region"), "SetLoadBalancerName", Json {
+                    RegionId: sr.text("region"),
+                    LoadBalancerId: sr.text("id"),
+                    LoadBalancerName: fields.text("name")
+                }, false)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+        } else if typeId == "alb" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            if fields.text("name") != "" {
+                r := aliRpc(apiCfg, http, "alb", sr.text("region"), "UpdateLoadBalancerAttribute", Json {
+                    LoadBalancerId: sr.text("id"),
+                    LoadBalancerName: fields.text("name")
+                }, false)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+        } else if typeId == "rds-instance" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            region := sr.text("region")
+            id := sr.text("id")
+            if fields.text("name") != "" {
+                r := aliRpc(apiCfg, http, "rds", region, "ModifyDBInstanceDescription", Json {
+                    DBInstanceId: id,
+                    DBInstanceDescription: fields.text("name")
+                }, false)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            if fields.text("instanceClass") != "" || fields.text("storageGb") != "" {
+                var p = Json { DBInstanceId: id }
+                if fields.text("instanceClass") != "" { p = p.set("DBInstanceClass", jsonValue(fields.text("instanceClass"))) }
+                if fields.text("storageGb") != "" { p = p.set("DBInstanceStorage", jsonValue(fields.text("storageGb"))) }
+                r := aliRpc(apiCfg, http, "rds", region, "ModifyDBInstanceSpec", p, false)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+        } else if typeId == "redis-instance" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            region := sr.text("region")
+            id := sr.text("id")
+            if fields.text("name") != "" {
+                r := aliRpc(apiCfg, http, "redis", region, "ModifyInstanceAttribute", Json {
+                    InstanceId: id,
+                    InstanceName: fields.text("name")
+                }, false)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            if fields.text("instanceClass") != "" {
+                r := aliRpc(apiCfg, http, "redis", region, "ModifyInstanceSpec", Json {
+                    RegionId: region,
+                    InstanceId: id,
+                    InstanceClass: fields.text("instanceClass"),
+                    AutoPay: true
+                }, false)
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+        } else if typeId == "oss-bucket" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            region := sr.text("region")
+            id := sr.text("id")
+            if fields.text("acl") != "" {
+                r := aliOss(apiCfg, http, Json {
+                    method: "PUT",
+                    region,
+                    bucket: id,
+                    query: Json { acl: "" },
+                    headers: Json { "x-oss-acl": fields.text("acl") }
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            ver := fields.text("versioning")
+            if ver != "" && ver != "Disabled" {
+                xml := "<?xml version=\"1.0\" encoding=\"UTF-8\"?><VersioningConfiguration><Status>" + ver + "</Status></VersioningConfiguration>"
+                r := aliOss(apiCfg, http, Json {
+                    method: "PUT",
+                    region,
+                    bucket: id,
+                    query: Json { versioning: "" },
+                    headers: Json { "content-type": "application/xml" },
+                    hasBodyText: true,
+                    bodyText: xml
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+        } else if typeId == "ack-cluster" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            region := sr.text("region")
+            id := sr.text("id")
+            if fields.text("name") != "" {
+                r := aliRoa(apiCfg, http, Json {
+                    product: "cs",
+                    region,
+                    action: "ModifyCluster",
+                    method: "PUT",
+                    path: "/api/v2/clusters/" + id,
+                    body: Json { cluster_name: fields.text("name") }
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            if fields.text("kubernetesVersion") != "" {
+                r := aliRoa(apiCfg, http, Json {
+                    product: "cs",
+                    region,
+                    action: "UpgradeCluster",
+                    method: "POST",
+                    path: "/api/v2/clusters/" + id + "/upgrade",
+                    body: Json { next_version: fields.text("kubernetesVersion"), master_only: true }
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+        } else if typeId == "ack-node-pool" {
+            parts := split(ext, "/")
+            if parts.length < 3 { return ClientReply.Err("Alibaba Cloud plugin: malformed node pool id", 0) }
+            var body = Json {}
+            if fields.text("name") != "" {
+                body = body.set("nodepool_info", Json { name: fields.text("name") })
+            }
+            if fields.text("desiredSize") != "" {
+                body = body.set("scaling_group", Json { desired_size: parseNumVal(fields.text("desiredSize"), 0) })
+            }
+            if body.keys().length > 0 {
+                r := aliRoa(apiCfg, http, Json {
+                    product: "cs",
+                    region: parts[0],
+                    action: "ModifyClusterNodePool",
+                    method: "PUT",
+                    path: "/clusters/" + parts[1] + "/nodepools/" + parts[2],
+                    body
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+        } else if typeId == "fc-function" {
+            sr := splitRegional(ext)
+            if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+            var body = Json {}
+            if fields.text("memoryMb") != "" { body = body.set("memorySize", jsonValue(parseNumVal(fields.text("memoryMb"), 0))) }
+            if fields.text("cpu") != "" { body = body.set("cpu", jsonValue(parseNumVal(fields.text("cpu"), 0))) }
+            if fields.text("timeoutSeconds") != "" { body = body.set("timeout", jsonValue(parseNumVal(fields.text("timeoutSeconds"), 0))) }
+            if has("description") { body = body.set("description", jsonValue(fields.text("description"))) }
+            r := aliRoa(apiCfg, http, Json {
+                product: "fc",
+                region: sr.text("region"),
+                action: "UpdateFunction",
+                method: "PUT",
+                path: "/2023-03-30/functions/" + sr.text("id"),
+                body
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "dns-record" {
+            cur := getOne(typeId, resourceId, accountId)
+            if !cur.flag("ok") { return ClientReply.Err(cur.text("error"), cur.num("status")) }
+            merged := cur.get("resource").get("fields").merge(fields)
+            slash := lastIndexOf(ext, "/")
+            recordId := slash >= 0 ? substring(ext, slash + 1, len(ext)) : ext
+            recType := merged.text("type")
+            var p = Json {
+                RecordId: recordId,
+                RR: merged.text("name") != "" ? merged.text("name") : "@",
+                Type: recType,
+                Value: merged.text("content"),
+                Lang: "en"
+            }
+            if merged.get("ttl").exists() && merged.text("ttl") != "" {
+                p = p.set("TTL", jsonValue(merged.get("ttl").asText()))
+            }
+            if recType == "MX" && merged.get("priority").exists() && merged.text("priority") != "" {
+                p = p.set("Priority", jsonValue(merged.get("priority").asText()))
+            }
+            r := aliRpc(apiCfg, http, "alidns", "", "UpdateDomainRecord", p, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else if typeId == "ram-user" {
+            var p = Json { UserName: ext }
+            if fields.text("displayName") != "" { p = p.set("NewDisplayName", jsonValue(fields.text("displayName"))) }
+            if has("email") { p = p.set("NewEmail", jsonValue(fields.text("email"))) }
+            if has("comments") { p = p.set("NewComments", jsonValue(fields.text("comments"))) }
+            r := aliRpc(apiCfg, http, "ram", "", "UpdateUser", p, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        } else {
+            return ClientReply.Err("Alibaba Cloud plugin: \"" + typeId + "\" cannot be edited", 0)
+        }
+
+        refreshed := getOne(typeId, resourceId, accountId)
+        if !refreshed.flag("ok") { return ClientReply.Err(refreshed.text("error"), refreshed.num("status")) }
+        return ClientReply.Ok(refreshed.get("resource"))
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        ext := externalIdOf(resourceId)
+
+        if typeId == "dns-domain" {
+            r := aliRpc(apiCfg, http, "alidns", "", "DeleteDomain", Json { DomainName: ext, Lang: "en" }, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "dns-record" {
+            slash := lastIndexOf(ext, "/")
+            recId := slash >= 0 ? substring(ext, slash + 1, len(ext)) : ext
+            r := aliRpc(apiCfg, http, "alidns", "", "DeleteDomainRecord", Json { RecordId: recId, Lang: "en" }, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "ram-user" {
+            r := aliRpc(apiCfg, http, "ram", "", "DeleteUser", Json { UserName: ext }, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "ack-node-pool" {
+            parts := split(ext, "/")
+            if parts.length < 3 { return ClientReply.Err("Alibaba Cloud plugin: malformed node pool id", 0) }
+            r := aliRoa(apiCfg, http, Json {
+                product: "cs",
+                region: parts[0],
+                action: "DeleteClusterNodepool",
+                method: "DELETE",
+                path: "/clusters/" + parts[1] + "/nodepools/" + parts[2]
+            })
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+
+        sr := splitRegional(ext)
+        if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+        region := sr.text("region")
+        id := sr.text("id")
+        var r = Json { ok: false, status: 0, error: "Alibaba Cloud plugin: \"" + typeId + "\" cannot be deleted" }
+
+        if typeId == "ecs-instance" {
+            r = aliRpc(apiCfg, http, "ecs", region, "DeleteInstance", Json { InstanceId: id, Force: true }, false)
+        } else if typeId == "disk" {
+            r = aliRpc(apiCfg, http, "ecs", region, "DeleteDisk", Json { DiskId: id }, false)
+        } else if typeId == "snapshot" {
+            r = aliRpc(apiCfg, http, "ecs", region, "DeleteSnapshot", Json { SnapshotId: id }, false)
+        } else if typeId == "vpc" {
+            r = aliRpc(apiCfg, http, "vpc", region, "DeleteVpc", Json { RegionId: region, VpcId: id }, false)
+        } else if typeId == "vswitch" {
+            r = aliRpc(apiCfg, http, "vpc", region, "DeleteVSwitch", Json { RegionId: region, VSwitchId: id }, false)
+        } else if typeId == "security-group" {
+            r = aliRpc(apiCfg, http, "ecs", region, "DeleteSecurityGroup", Json { RegionId: region, SecurityGroupId: id }, false)
+        } else if typeId == "eip" {
+            r = aliRpc(apiCfg, http, "vpc", region, "ReleaseEipAddress", Json { RegionId: region, AllocationId: id }, false)
+        } else if typeId == "slb" {
+            r = aliRpc(apiCfg, http, "slb", region, "DeleteLoadBalancer", Json { RegionId: region, LoadBalancerId: id }, false)
+        } else if typeId == "alb" {
+            r = aliRpc(apiCfg, http, "alb", region, "DeleteLoadBalancer", Json { LoadBalancerId: id }, false)
+        } else if typeId == "rds-instance" {
+            r = aliRpc(apiCfg, http, "rds", region, "DeleteDBInstance", Json { DBInstanceId: id }, false)
+        } else if typeId == "redis-instance" {
+            r = aliRpc(apiCfg, http, "redis", region, "DeleteInstance", Json { InstanceId: id }, false)
+        } else if typeId == "oss-bucket" {
+            r = aliOss(apiCfg, http, Json { method: "DELETE", region, bucket: id })
+        } else if typeId == "ack-cluster" {
+            r = aliRoa(apiCfg, http, Json { product: "cs", region, action: "DeleteCluster", method: "DELETE", path: "/clusters/" + id })
+        } else if typeId == "fc-function" {
+            r = aliRoa(apiCfg, http, Json { product: "fc", region, action: "DeleteFunction", method: "DELETE", path: "/2023-03-30/functions/" + id })
+        }
+
+        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        if resourceId == "" { resourceId = resource.text("externalId") }
+        accountId := resource.text("accountId")
+        ext := externalIdOf(resourceId)
+
+        if typeId == "dns-record" && (actionId == "enable" || actionId == "disable") {
+            slash := lastIndexOf(ext, "/")
+            recId := slash >= 0 ? substring(ext, slash + 1, len(ext)) : ext
+            r := aliRpc(apiCfg, http, "alidns", "", "SetDomainRecordStatus", Json {
+                RecordId: recId,
+                Status: actionId == "enable" ? "Enable" : "Disable",
+                Lang: "en"
+            }, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+
+        sr := splitRegional(ext)
+        if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+        region := sr.text("region")
+        id := sr.text("id")
+        key := typeId + ":" + actionId
+
+        var r = Json { ok: false, status: 0, error: "Alibaba Cloud plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"" }
+        if key == "ecs-instance:start" {
+            r = aliRpc(apiCfg, http, "ecs", region, "StartInstance", Json { InstanceId: id }, false)
+        } else if key == "ecs-instance:stop" || key == "ecs-instance:stop-force" {
+            cur := getOne(typeId, resourceId, accountId)
+            if !cur.flag("ok") { return ClientReply.Err(cur.text("error"), cur.num("status")) }
+            var p = Json { InstanceId: id, ForceStop: actionId == "stop-force" }
+            if cur.get("resource").get("fields").text("chargeType") == "PostPaid" {
+                p = p.set("StoppedMode", jsonValue("StopCharging"))
+            }
+            r = aliRpc(apiCfg, http, "ecs", region, "StopInstance", p, false)
+        } else if key == "ecs-instance:reboot" {
+            r = aliRpc(apiCfg, http, "ecs", region, "RebootInstance", Json { InstanceId: id }, false)
+        } else if key == "disk:snapshot" {
+            day := substring(isoFromMillis(now()), 0, 10)
+            r = aliRpc(apiCfg, http, "ecs", region, "CreateSnapshot", Json {
+                DiskId: id,
+                SnapshotName: id + "-" + day
+            }, false)
+        } else if key == "disk:detach" {
+            cur := getOne(typeId, resourceId, accountId)
+            if !cur.flag("ok") { return ClientReply.Err(cur.text("error"), cur.num("status")) }
+            r = aliRpc(apiCfg, http, "ecs", region, "DetachDisk", Json {
+                DiskId: id,
+                InstanceId: cur.get("resource").get("fields").text("instanceId")
+            }, false)
+        } else if key == "eip:unassociate" {
+            cur := getOne(typeId, resourceId, accountId)
+            if !cur.flag("ok") { return ClientReply.Err(cur.text("error"), cur.num("status")) }
+            f := cur.get("resource").get("fields")
+            var p = Json {
+                RegionId: region,
+                AllocationId: id,
+                InstanceId: f.text("instanceId")
+            }
+            if f.text("instanceType") != "" { p = p.set("InstanceType", jsonValue(f.text("instanceType"))) }
+            r = aliRpc(apiCfg, http, "vpc", region, "UnassociateEipAddress", p, false)
+        } else if key == "slb:activate" || key == "slb:deactivate" {
+            r = aliRpc(apiCfg, http, "slb", region, "SetLoadBalancerStatus", Json {
+                RegionId: region,
+                LoadBalancerId: id,
+                LoadBalancerStatus: actionId == "activate" ? "active" : "inactive"
+            }, false)
+        } else if key == "rds-instance:restart" {
+            r = aliRpc(apiCfg, http, "rds", region, "RestartDBInstance", Json { DBInstanceId: id }, false)
+        } else if key == "redis-instance:restart" {
+            r = aliRpc(apiCfg, http, "redis", region, "RestartInstance", Json { InstanceId: id }, false)
+        } else if key == "fc-function:enable-invocation" || key == "fc-function:disable-invocation" {
+            isEnable := actionId == "enable-invocation"
+            var req = Json {
+                product: "fc",
+                region,
+                action: isEnable ? "EnableFunctionInvocation" : "DisableFunctionInvocation",
+                method: "POST",
+                path: "/2023-03-30/functions/" + id + "/invoke/" + (isEnable ? "enable" : "disable")
+            }
+            if !isEnable { req = req.set("body", Json {}).set("hasBody", jsonValue(true)) }
+            r = aliRoa(apiCfg, http, req)
+        }
+
+        if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+        return ClientReply.Void
+    }
+
+    // -------------------------------------------------------------------------
+    // Metrics, cost, credits, quotas, estimates
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        sr := splitRegional(externalIdOf(resourceId))
+        if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+        target := metricTarget(resourceTypeId, sr.text("region"), sr.text("id"))
+        if target.kind() != "object" {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        series := fetchSeries(apiCfg, http, target, timeRange)
+        return ClientReply.Ok(jsonValue(series))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        dateRange := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object"
+                ? opts.get("range")
+                : (opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts))
+        res := fetchCostData(apiCfg, http, dateRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        res := fetchBalance(apiCfg, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("balances"))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        res := fetchQuotas(apiCfg, http, homeRegion)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("quotas"))
+    }
+
+    getCreateSizePricingFn := (typeId: string, request: Json) => {
+        region := request.text("regionId")
+        if typeId != "ecs-instance" || region == "" {
+            return ClientReply.Ok(Json {})
+        }
+        var sizeIds: string[] = []
+        for s in request.rows("sizes") {
+            if s.text("id") != "" { sizeIds.push(s.text("id")) }
+        }
+        wh := fetchWarehouseHourly(pricingService, sizeIds, region)
+        if wh.flag("ok") {
+            rates := wh.get("rates")
+            var out = Json {}
+            for k in rates.keys() {
+                monthly := round(rates.num(k) * HOURS_PER_MONTH * 100) / 100
+                out = out.set(k, jsonValue(monthly))
+            }
+            return ClientReply.Ok(out)
+        }
+        var out = Json {}
+        for sid in sizeIds {
+            h := ecsHourly(Json { ResourceType: "instance", InstanceType: sid }, region)
+            if h.flag("hasPrice") {
+                monthly := round(h.num("price") * HOURS_PER_MONTH * 100) / 100
+                out = out.set(sid, jsonValue(monthly))
+            }
+        }
+        return ClientReply.Ok(out)
+    }
+
+    estimateCostFn := (typeId: string, fields: Json) => {
+        region := fields.text("region")
+        if region == "" { return ClientReply.Ok(jsonValue(null)) }
+
+        if typeId == "ecs-instance" {
+            instType := fields.text("instanceType")
+            if instType == "" { return ClientReply.Ok(jsonValue(null)) }
+            diskGb := parseNumVal(fields.text("systemDiskGb"), 40)
+            category := fields.text("diskCategory") != "" ? fields.text("diskCategory") : "cloud_essd"
+
+            wh := fetchWarehouseHourly(pricingService, [instType], region)
+            liveInst := ecsHourly(Json { ResourceType: "instance", InstanceType: instType }, region)
+            withDisk := ecsHourly(Json {
+                ResourceType: "instance",
+                InstanceType: instType,
+                "SystemDisk.Category": category,
+                "SystemDisk.Size": diskGb
+            }, region)
+
+            var hasInst = false
+            var instHourly = 0
+            if wh.flag("ok") && wh.get("rates").get(instType).kind() == "number" {
+                hasInst = true
+                instHourly = wh.get("rates").num(instType)
+            } else if liveInst.flag("hasPrice") {
+                hasInst = true
+                instHourly = liveInst.num("price")
+            }
+            if !hasInst { return ClientReply.Ok(jsonValue(null)) }
+
+            hasDisk := withDisk.flag("hasPrice") && liveInst.flag("hasPrice")
+            var items: Json[] = [
+                Json {
+                    label: instType + " (pay-as-you-go)",
+                    monthlyAmount: instHourly * HOURS_PER_MONTH
+                }
+            ]
+            if hasDisk {
+                diskHourly := max(0, withDisk.num("price") - liveInst.num("price"))
+                items.push(Json {
+                    label: "System disk " + diskGb + " GB " + category,
+                    monthlyAmount: diskHourly * HOURS_PER_MONTH
+                })
+            }
+            est := buildCostEstimate(items, "USD", "Public traffic is billed by usage and not included.")
+            if est.kind() != "object" { return ClientReply.Ok(jsonValue(null)) }
+            if !hasDisk {
+                return ClientReply.Ok(est.set("partial", jsonValue(true)))
+            }
+            return ClientReply.Ok(est)
+        }
+
+        if typeId == "disk" {
+            size := parseNumVal(fields.text("sizeGb"), 0)
+            if size <= 0 { return ClientReply.Ok(jsonValue(null)) }
+            category := fields.text("category") != "" ? fields.text("category") : "cloud_essd"
+            h := ecsHourly(Json {
+                ResourceType: "disk",
+                "DataDisk.1.Category": category,
+                "DataDisk.1.Size": size
+            }, region)
+            if !h.flag("hasPrice") { return ClientReply.Ok(jsonValue(null)) }
+            return ClientReply.Ok(buildCostEstimate([
+                Json { label: "" + size + " GB " + category, monthlyAmount: h.num("price") * HOURS_PER_MONTH }
+            ], "USD", ""))
+        }
+
+        if typeId == "rds-instance" {
+            engKey := fields.text("engine")
+            var engine = jsonValue(null)
+            for e in rdsEngines() {
+                if e.text("id") == engKey {
+                    engine = e
+                    break
+                }
+            }
+            cls := fields.text("instanceClass")
+            storage := parseNumVal(fields.text("storageGb"), 0)
+            if engine.kind() != "object" || cls == "" || storage <= 0 { return ClientReply.Ok(jsonValue(null)) }
+            res := aliRpc(apiCfg, http, "rds", region, "DescribePrice", Json {
+                RegionId: region,
+                CommodityCode: "bards_intl",
+                Engine: engine.text("engine"),
+                EngineVersion: engine.text("version"),
+                DBInstanceClass: cls,
+                DBInstanceStorage: storage,
+                PayType: "Postpaid",
+                TimeType: "Hour",
+                UsedTime: 1,
+                Quantity: 1,
+                OrderType: "BUY"
+            }, false)
+            if !res.flag("ok") { return ClientReply.Ok(jsonValue(null)) }
+            pi := res.get("data").get("PriceInfo")
+            tp := pi.kind() == "object" ? pi.get("TradePrice") : jsonValue(null)
+            if tp.kind() != "number" || !finite(tp.asNum()) { return ClientReply.Ok(jsonValue(null)) }
+            curr := pi.text("Currency") != "" ? pi.text("Currency") : "USD"
+            return ClientReply.Ok(buildCostEstimate([
+                Json { label: cls + " with " + storage + " GB", monthlyAmount: tp.asNum() * HOURS_PER_MONTH }
+            ], curr, ""))
+        }
+
+        return ClientReply.Ok(jsonValue(null))
+    }
+
+    // -------------------------------------------------------------------------
+    // OSS browser
+
+    listStorageObjectsFn := (bucket: string, prefixVal: Json) => {
+        prefix := prefixVal.present() && prefixVal.kind() == "string" ? prefixVal.asText() : ""
+        sr := splitRegional(bucket)
+        if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+        region := sr.text("region")
+        id := sr.text("id")
+
+        var out: Json[] = []
+        var token = ""
+        var page = 0
+        for page < 20 {
+            var query = Json {
+                "list-type": "2",
+                delimiter: "/",
+                "max-keys": "1000",
+                prefix
+            }
+            if token != "" { query = query.set("continuation-token", jsonValue(token)) }
+            res := aliOss(apiCfg, http, Json {
+                method: "GET",
+                region,
+                bucket: id,
+                query
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            body := res.text("body")
+
+            cpMatches := findMatches("<CommonPrefixes>\\s*<Prefix>([^<]*)</Prefix>", "", body).list()
+            for m in cpMatches {
+                parts := m.list()
+                if parts.length > 1 {
+                    key := decodeXml(parts[1].asText())
+                    var name = substring(key, len(prefix), len(key))
+                    if endsWith(name, "/") { name = substring(name, 0, len(name) - 1) }
+                    out.push(Json {
+                        key,
+                        name,
+                        size: 0,
+                        lastModified: "",
+                        isDirectory: true
+                    })
+                }
+            }
+
+            cMatches := findMatches("<Contents>([\\s\\S]*?)</Contents>", "", body).list()
+            for m in cMatches {
+                parts := m.list()
+                if parts.length > 1 {
+                    block := parts[1].asText()
+                    key := decodeXml(xmlValue(block, "Key"))
+                    if key == prefix { continue }
+                    out.push(Json {
+                        key,
+                        name: substring(key, len(prefix), len(key)),
+                        size: parseNumVal(xmlValue(block, "Size"), 0),
+                        lastModified: xmlValue(block, "LastModified"),
+                        isDirectory: false
+                    })
+                }
+            }
+
+            token = xmlValue(body, "NextContinuationToken")
+            if xmlValue(body, "IsTruncated") != "true" || token == "" { break }
+            page = page + 1
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    // -------------------------------------------------------------------------
+    // Domain-specific capabilities
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+
+        src := splitRegional(externalIdOf(sourceResourceId))
+        if !src.flag("ok") { return ClientReply.Err(src.text("error"), src.num("status")) }
+        tgt := splitRegional(externalIdOf(targetResourceId))
+        if !tgt.flag("ok") { return ClientReply.Err(tgt.text("error"), tgt.num("status")) }
+
+        if targetTypeId != "ecs-instance" {
+            return ClientReply.Err("Alibaba Cloud plugin: cannot attach " + sourceTypeId + " to " + targetTypeId, 0)
+        }
+        if sourceTypeId == "disk" {
+            r := aliRpc(apiCfg, http, "ecs", src.text("region"), "AttachDisk", Json {
+                DiskId: src.text("id"),
+                InstanceId: tgt.text("id")
+            }, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+        if sourceTypeId == "eip" {
+            r := aliRpc(apiCfg, http, "vpc", src.text("region"), "AssociateEipAddress", Json {
+                RegionId: src.text("region"),
+                AllocationId: src.text("id"),
+                InstanceId: tgt.text("id"),
+                InstanceType: "EcsInstance"
+            }, false)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Alibaba Cloud plugin: cannot attach " + sourceTypeId + " to " + targetTypeId, 0)
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+
+        if typeId != "ack-cluster" || formatId != "kubeconfig" {
+            return ClientReply.Err("Alibaba Cloud plugin: no \"" + formatId + "\" credential for \"" + typeId + "\"", 0)
+        }
+        ext := externalIdOf(resourceId)
+        sr := splitRegional(ext)
+        if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+        kRes := fetchKubeconfig(ext)
+        if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+        data := kRes.get("data")
+        var out = Json {
+            content: data.text("config"),
+            filename: "kubeconfig-" + sr.text("id") + ".yaml",
+            mimeType: "application/yaml"
+        }
+        if data.text("expiration") != "" {
+            out = out.set("warning", jsonValue("The client certificate in this kubeconfig expires " + data.text("expiration") + "."))
+        }
+        return ClientReply.Ok(out)
+    })
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        region := args.length > 1 && args[1].present() ? args[1].asText() : ""
+        res := alibabaCiPreflight(apiCfg, http, homeRegion, kind, region)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := alibabaCiStart(apiCfg, http, homeRegion, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := alibabaCiStatus(apiCfg, http, homeRegion, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := alibabaCiTeardown(apiCfg, http, homeRegion, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        rawRegions := args.length > 1 && args[1].present() ? args[1].list() : []
+        var regions: string[] = []
+        for r in rawRegions { regions.push(r.asText()) }
+        res := alibabaCiListTagged(apiCfg, http, homeRegion, tagKey, regions)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        sr := splitRegional(bucket)
+        if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+        var bodyBase64 = ""
+        var ct = "application/octet-stream"
+        if file.kind() == "object" {
+            if file.text("bodyBase64") != "" {
+                dec := fromBase64(file.text("bodyBase64"))
+                if !dec.present() { return ClientReply.Err("Alibaba Cloud plugin: invalid base64 file content", 0) }
+                bodyBase64 = file.text("bodyBase64")
+            } else if file.text("contentBase64") != "" {
+                dec := fromBase64(file.text("contentBase64"))
+                if !dec.present() { return ClientReply.Err("Alibaba Cloud plugin: invalid base64 file content", 0) }
+                bodyBase64 = file.text("contentBase64")
+            } else if file.get("body").kind() == "string" {
+                bodyBase64 = utf8(file.text("body")).base64()
+            }
+            if file.text("contentType") != "" { ct = file.text("contentType") }
+            else if file.text("type") != "" { ct = file.text("type") }
+        } else if file.kind() == "string" {
+            dec := fromBase64(file.asText())
+            bodyBase64 = dec.present() ? file.asText() : utf8(file.asText()).base64()
+        }
+        res := aliOss(apiCfg, http, Json {
+            method: "PUT",
+            region: sr.text("region"),
+            bucket: sr.text("id"),
+            key,
+            headers: Json { "content-type": ct },
+            hasBodyBase64: true,
+            bodyBase64
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        sr := splitRegional(bucket)
+        if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+        folderKey := endsWith(key, "/") ? key : key + "/"
+        res := aliOss(apiCfg, http, Json {
+            method: "PUT",
+            region: sr.text("region"),
+            bucket: sr.text("id"),
+            key: folderKey,
+            headers: Json { "content-type": "application/octet-stream" },
+            hasBodyBase64: true,
+            bodyBase64: ""
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        key := args.length > 1 ? args[1].asText() : ""
+        sr := splitRegional(bucket)
+        if !sr.flag("ok") { return ClientReply.Err(sr.text("error"), sr.num("status")) }
+        region := sr.text("region")
+        id := sr.text("id")
+
+        var keys: string[] = []
+        if endsWith(key, "/") {
+            kRes := allKeysUnder(bucket, key)
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            for k in kRes.rows("keys") {
+                kv := k.asText()
+                if !includes(keys, kv) { keys.push(kv) }
+            }
+            if !includes(keys, key) { keys.push(key) }
+        } else {
+            keys.push(key)
+        }
+
+        for k in keys {
+            dRes := aliOss(apiCfg, http, Json {
+                method: "DELETE",
+                region,
+                bucket: id,
+                key: k
+            })
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+        }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        fetchQuotas: (opts: Json) => fetchQuotasFn(opts),
+        getCreateSizePricing: (typeId: string, request: Json) => getCreateSizePricingFn(typeId, request),
+        estimateCost: (typeId: string, fields: Json) => estimateCostFn(typeId, fields),
+        listStorageObjects: (bucket: string, prefix: Json) => listStorageObjectsFn(bucket, prefix),
+        capabilities
+    }
+}
+
+export func createAlibabaCloudClient(
+    creds: Json,
+    resourceTypes: Json[],
+    services: HostServices
+) PluginClient | null {
+    return createAlibabaCloudClientWithPricing(creds, resourceTypes, services, instancePricingOf(services))
+}

@@ -1,0 +1,63 @@
+import { jsonValue } from "std/json"
+import { round, fixed, abs, finite, parseNumber } from "std/math"
+import { estimate, carbon } from "../records"
+
+func priced(item: Json) bool {
+    return item.get("monthlyAmount").kind() == "number" && finite(item.num("monthlyAmount"))
+}
+
+func monthlyPrice(data: Json) Json {
+    if !priced(data) { return jsonValue(null) }
+    currency := data.text("currency")
+    var items: Json[] = []
+    for item in data.rows("lineItems") {
+        items.push(Json {
+            label: item.get("label"), detail: item.get("detail"),
+            price: estimate(item.num("monthlyAmount"),currency)
+        })
+    }
+    return Json {
+        label: estimate(data.num("monthlyAmount"),currency) + "/mo",
+        partial: data.get("partial"), items, notes: data.rows("notes")
+    }
+}
+
+func emissions(data: Json) Json {
+    footprint := data.get("estimate")
+    kg := footprint.num("kgCo2e")
+    if footprint.get("kgCo2e").kind() != "number" || !finite(kg) { return jsonValue(null) }
+    count := footprint.num("count") == 1 ? "" : footprint.text("count") + " × "
+    basis := footprint.text("gridBasis") == "ccf" ? "Cloud Carbon Footprint" : "Ember 2024"
+    return Json {
+        label: "~" + carbon(kg) + " CO2e/mo",
+        resource: count + footprint.text("vcpus") + " vCPU · " + footprint.text("gridZone"),
+        factors: "" + round(footprint.num("gridIntensity")) + " g/kWh (" + basis + ") · PUE " + footprint.text("pue") + " · 50% utilisation",
+        aggregate: data.text("role") == "aggregate"
+    }
+}
+
+export func estimateDisplay(response: Json) Json {
+    return Json { price: monthlyPrice(response.get("estimate")), emissions: emissions(response.get("carbon")) }
+}
+
+func priceChange(before: Json, after: Json) Json {
+    currency := after.text("currency")
+    if !priced(before) || !priced(after) || before.text("currency") != currency { return jsonValue(null) }
+    delta := parseNumber(fixed(after.num("monthlyAmount") - before.num("monthlyAmount"),2))
+    if abs(delta) < 0.01 { return jsonValue(null) }
+    return jsonValue((delta > 0 ? "This change adds " : "This change saves ") + estimate(abs(delta),currency) + "/month")
+}
+
+func carbonChange(before: Json, after: Json) Json {
+    if !before.present() || !after.present() { return jsonValue(null) }
+    delta := after.num("kgCo2e") - before.num("kgCo2e")
+    if !finite(delta) || abs(delta) < 0.0005 { return jsonValue("no change in CO2e") }
+    return jsonValue((delta > 0 ? "+" : "-") + carbon(abs(delta)) + " CO2e/mo")
+}
+
+export func estimateChange(before: Json, after: Json) Json {
+    return estimateDisplay(after).merge(Json {
+        change: priceChange(before.get("estimate"),after.get("estimate")),
+        carbon: carbonChange(before.get("carbon").get("estimate"),after.get("carbon").get("estimate"))
+    })
+}

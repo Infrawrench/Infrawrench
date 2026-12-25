@@ -1,0 +1,117 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { finite } from "std/math"
+import { toLower, len, substring } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatusFeedXml, stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+func statusPageUrl() string {
+    return "https://status.civo.com"
+}
+
+func activeWindowMs() number {
+    return 14 * 24 * 60 * 60 * 1000
+}
+
+export func regionsIn(text: string) string[] {
+    var found: string[] = []
+    for m in findMatches("\\b(LON1|FRA1|NYC1|PHX1|MUM1|[A-Z]{3}\\d)\\b", "", text).list() {
+        parts := m.list()
+        if parts.length > 1 {
+            code := toLower(parts[1].asText())
+            if code != "" && !includes(found, code) { found.push(code) }
+        }
+    }
+    return found
+}
+
+func stripBracketPrefix(title: string) string {
+    matches := findMatches("^\\s*\\[[^\\]]+\\]\\s*", "", title).list()
+    if matches.length == 0 { return title }
+    parts := matches[0].list()
+    if parts.length == 0 { return title }
+    prefix := parts[0].asText()
+    return substring(title, len(prefix), len(title))
+}
+
+export func parseStatusFeed(body: string, nowMs: number) Json {
+    if !testPattern("<rss[\\s>]", "i", body) {
+        return Json { ok: false, error: "Civo status feed: not an RSS document", incidents: [] }
+    }
+    clock := nowMs > 0 ? nowMs : now()
+    items := parseStatusFeedXml(body)
+    var out: Json[] = []
+    for item in items {
+        pubRaw := item.text("publishedAt")
+        pubMs := pubRaw != "" ? isoMillis(pubRaw) : 0
+        if pubRaw == "" || !finite(pubMs) || clock - pubMs > activeWindowMs() { continue }
+        title := item.text("title")
+        if testPattern("^\\s*\\[resolved\\]", "i", title) { continue }
+        descRaw := item.text("description")
+        text := title + " " + descRaw
+        titleRegions := regionsIn(title)
+        regions := titleRegions.length > 0 ? titleRegions : regionsIn(text)
+
+        var services: string[] = []
+        var resourceTypes: string[] = []
+        if testPattern("kubernetes|k3s|cluster", "i", title) {
+            services.push("Kubernetes")
+            resourceTypes.push("kubernetes-cluster")
+            resourceTypes.push("node-pool")
+        }
+        if testPattern("database|dbaas|mysql|postgres", "i", title) {
+            services.push("Databases")
+            resourceTypes.push("database")
+            resourceTypes.push("database-backup")
+        }
+        if testPattern("object store|objectstore|s3", "i", title) {
+            services.push("Object Storage")
+            resourceTypes.push("object-store")
+            resourceTypes.push("object-store-credential")
+        }
+        if testPattern("load ?balancer", "i", title) {
+            services.push("Load Balancers")
+            resourceTypes.push("load-balancer")
+        }
+        if testPattern("volume|storage", "i", title) {
+            services.push("Storage")
+            resourceTypes.push("volume")
+            resourceTypes.push("volume-snapshot")
+        }
+        if testPattern("dns", "i", title) {
+            services.push("DNS")
+            resourceTypes.push("domain")
+            resourceTypes.push("dns-record")
+        }
+
+        maintenance := testPattern("maintenance|scheduled", "i", title)
+        state := testPattern("monitoring", "i", title) ? "monitoring" : "investigating"
+        impact := maintenance ? "maintenance" : (testPattern("outage|down|unavailable", "i", title) ? "major" : "minor")
+        url := item.text("link") != "" ? item.text("link") : statusPageUrl()
+
+        var inc = Json {
+            externalId: item.text("guid"),
+            title: stripBracketPrefix(title),
+            state,
+            impact,
+            url,
+            startedAt: isoFromMillis(pubMs),
+            regions,
+            services
+        }
+        if descRaw != "" {
+            cleaned := stripStatusHtml(descRaw)
+            clipped := len(cleaned) > 500 ? substring(cleaned, 0, 500) : cleaned
+            if clipped != "" { inc = inc.set("lastUpdateText", jsonValue(clipped)) }
+        }
+        if resourceTypes.length > 0 {
+            inc = inc.set("resourceTypes", jsonValue(resourceTypes))
+        }
+        if regions.length == 0 && resourceTypes.length == 0 {
+            inc = inc.set("providerWide", jsonValue(true))
+        }
+        out.push(inc)
+    }
+    return Json { ok: true, incidents: out }
+}

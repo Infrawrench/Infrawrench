@@ -1,0 +1,423 @@
+import { jsonValue } from "std/json"
+import { Bytes, utf8, fromBase64, concatBytes } from "std/bytes"
+import { randomBytes } from "std/crypto"
+import { trim, split, join, replace, startsWith, substring, len, toLower, indexOf, lastIndexOf, padStart } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+import { ceil, floor, max, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { includes, sorted, compareText, slice } from "std/collections"
+
+export func ciDefaultMachine() string { return "gpu_1x_a10" }
+export func ciDefaultImage() string { return "Lambda Stack" }
+func ciTag() string { return "infrawrench-ci" }
+func ciRunTag() string { return "infrawrench-ci-run" }
+func ciJobTag() string { return "infrawrench-ci-job" }
+func noSuchId() string { return "00000000000000000000000000000000" }
+
+func b64Table() string {
+    return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+}
+
+func bytesToNumbers(b: Bytes) number[] {
+    b64 := b.base64()
+    table := b64Table()
+    var out: number[] = []
+    chars := split(b64, "")
+    var i = 0
+    for i + 3 < chars.length {
+        c0 := indexOf(table, chars[i])
+        c1 := indexOf(table, chars[i + 1])
+        c2 := chars[i + 2] == "=" ? -1 : indexOf(table, chars[i + 2])
+        c3 := chars[i + 3] == "=" ? -1 : indexOf(table, chars[i + 3])
+        if c0 < 0 || c1 < 0 { break }
+        out.push(c0 * 4 + floor(c1 / 16))
+        if c2 >= 0 {
+            out.push((c1 % 16) * 16 + floor(c2 / 4))
+        }
+        if c3 >= 0 {
+            out.push((c2 % 4) * 64 + c3)
+        }
+        i = i + 4
+    }
+    return out
+}
+
+func numbersToBytes(nums: number[]) Bytes {
+    table := split(b64Table(), "")
+    var out: string[] = []
+    var i = 0
+    for i < nums.length {
+        b0 := nums[i]
+        has1 := i + 1 < nums.length
+        has2 := i + 2 < nums.length
+        b1 := has1 ? nums[i + 1] : 0
+        b2 := has2 ? nums[i + 2] : 0
+        out.push(table[floor(b0 / 4)])
+        out.push(table[(b0 % 4) * 16 + floor(b1 / 16)])
+        out.push(has1 ? table[(b1 % 16) * 4 + floor(b2 / 64)] : "=")
+        out.push(has2 ? table[b2 % 64] : "=")
+        i = i + 3
+    }
+    return fromBase64(join(out, ""))
+}
+
+func hexDigits() string[] {
+    return ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+}
+
+func byteToHex(b: number) string {
+    digits := hexDigits()
+    return digits[floor(b / 16) % 16] + digits[b % 16]
+}
+
+func u16ToHex(n: number) string {
+    return byteToHex(floor(n / 256) % 256) + byteToHex(n % 256)
+}
+
+func hexNibble(ch: string) number {
+    idx := indexOf("0123456789abcdef", toLower(ch))
+    return idx < 0 ? 0 : idx
+}
+
+func xorByte(a: number, b: number) number {
+    hi := floor(a / 256) * 256
+    lo := a % 256
+    var res = 0
+    var bit = 1
+    var k = 0
+    for k < 8 {
+        ab := floor(lo / bit) % 2
+        bb := floor(b / bit) % 2
+        if ab != bb { res = res + bit }
+        bit = bit * 2
+        k = k + 1
+    }
+    return hi + res
+}
+
+func fnv64(text: string) string {
+    var h0 = 9000 - 3 // 0x2325 = 8997
+    var h1 = 33826    // 0x8422
+    var h2 = 40164    // 0x9ce4
+    var h3 = 52210    // 0xcbf2
+    for byteVal in bytesToNumbers(utf8(text)) {
+        h0 = xorByte(h0, byteVal)
+        p0 := h0 * 435
+        c0 := floor(p0 / 65536)
+        r0 := p0 % 65536
+
+        p1 := h1 * 435 + c0
+        c1 := floor(p1 / 65536)
+        r1 := p1 % 65536
+
+        p2 := h2 * 435 + h0 * 256 + c1
+        c2 := floor(p2 / 65536)
+        r2 := p2 % 65536
+
+        p3 := h3 * 435 + h1 * 256 + c2
+        r3 := p3 % 65536
+
+        h0 = r0
+        h1 = r1
+        h2 = r2
+        h3 = r3
+    }
+    return u16ToHex(h3) + u16ToHex(h2) + u16ToHex(h1) + u16ToHex(h0)
+}
+
+export func ciComputeKey(spec: Json) string {
+    tags := spec.get("tags")
+    job := tags.text(ciJobTag())
+    if job != "" {
+        var plain = ""
+        for ch in split(toLower(job), "") {
+            if testPattern("[0-9a-f]", "", ch) { plain = plain + ch }
+        }
+        noDashes := replace(job, "-", "")
+        if len(plain) >= 24 && len(plain) == len(noDashes) {
+            var trimmed = len(plain) > 32 ? substring(plain, 0, 32) : plain
+            for len(trimmed) < 32 { trimmed = trimmed + "0" }
+            return trimmed
+        }
+    }
+    source := job != "" ? job : tags.text(ciRunTag()) + "\u0000" + spec.text("name")
+    return fnv64("a\u0000" + source) + fnv64("b\u0000" + source)
+}
+
+export func ciMachineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+func ciShellQuote(value: string) string {
+    return "'" + replace(value, "'", "'\\''") + "'"
+}
+
+export func lambdaTagKey(key: string) string {
+    if testPattern("^[a-z][a-z0-9-:]{1,54}$", "", key) && !startsWith(key, "x-") {
+        return key
+    }
+    var hex = ""
+    for b in bytesToNumbers(utf8(key)) {
+        hex = hex + byteToHex(b)
+    }
+    full := "x-" + hex
+    return len(full) > 55 ? substring(full, 0, 55) : full
+}
+
+export func tagKeyOf(key: string) string {
+    matches := findMatches("^x-((?:[0-9a-f]{2})+)$", "", key).list()
+    if matches.length == 0 || matches[0].list().length < 2 { return key }
+    hex := matches[0].list()[1].asText()
+    chars := split(hex, "")
+    var nums: number[] = []
+    var i = 0
+    for i + 1 < chars.length {
+        nums.push(hexNibble(chars[i]) * 16 + hexNibble(chars[i + 1]))
+        i = i + 2
+    }
+    decoded := numbersToBytes(nums)
+    return decoded.present() ? decoded.text() : key
+}
+
+export func lambdaTags(tags: Json) Json[] {
+    var out: Json[] = []
+    for k in tags.keys() {
+        val := tags.text(k)
+        capped := len(val) > 128 ? substring(val, 0, 128) : val
+        out.push(Json { key: lambdaTagKey(k), value: capped })
+    }
+    return out
+}
+
+export func tagsOf(instance: Json) Json {
+    var out = Json {}
+    for tag in instance.rows("tags") {
+        k := tag.text("key")
+        if k != "" {
+            out = out.set(tagKeyOf(k), jsonValue(tag.text("value")))
+        }
+    }
+    return out
+}
+
+export func lambdaUserData(bootstrap: string, maxSeconds: number) string {
+    seconds := max(60, ceil(maxSeconds))
+    return join([
+        "#!/bin/bash",
+        "# Infrawrench CI: run the job, and stop it once its time is up.",
+        "timeout --kill-after=30 " + seconds + " /bin/bash -c " + ciShellQuote(bootstrap),
+        ""
+    ], "\n")
+}
+
+// Returns Json { ok: true, type, count } or Json { ok: false, error }
+export func parseCiGpu(gpu: string) Json {
+    text := trim(gpu)
+    colon := lastIndexOf(text, ":")
+    gpuType := trim(colon < 0 ? text : substring(text, 0, colon))
+    countText := colon < 0 ? "1" : trim(substring(text, colon + 1, len(text)))
+    if gpuType == "" {
+        return Json { ok: false, error: "`cloud.gpu` names no GPU type: `" + gpu + "`." }
+    }
+    if !testPattern("^\\d+$", "", countText) {
+        return Json { ok: false, error: "`cloud.gpu` wants a GPU count from 1 to 64 after the colon, not `" + countText + "`." }
+    }
+    count := parseNumber(countText)
+    if count < 1 || count > 64 {
+        return Json { ok: false, error: "`cloud.gpu` wants a GPU count from 1 to 64 after the colon, not `" + countText + "`." }
+    }
+    return Json { ok: true, type: gpuType, count }
+}
+
+func ciGpuWords(name: string) string[] {
+    brands := ["nvidia", "amd", "geforce", "tesla"]
+    var out: string[] = []
+    matches := findMatches("[a-z0-9]+", "", toLower(name)).list()
+    for m in matches {
+        w := m.list()[0].asText()
+        if w != "" && !includes(brands, w) { out.push(w) }
+    }
+    return out
+}
+
+func ciGpuMatches(gpuType: string, providerName: string) bool {
+    want := join(ciGpuWords(gpuType), "")
+    if want == "" { return false }
+    var joined = ""
+    for w in ciGpuWords(providerName) {
+        joined = joined + w
+        if joined == want { return true }
+        if len(joined) >= len(want) { return false }
+    }
+    return false
+}
+
+func modelOf(typeName: string) string {
+    var stripped = typeName
+    m := findMatches("^gpu_\\d+x_", "", typeName).list()
+    if m.length > 0 {
+        prefix := m[0].list()[0].asText()
+        stripped = substring(typeName, len(prefix), len(typeName))
+    }
+    return replace(stripped, "_", " ")
+}
+
+func matchesGpu(item: Json, gpuType: string, count: number) bool {
+    t := item.get("instance_type")
+    if t.get("specs").num("gpus") != count { return false }
+    return ciGpuMatches(gpuType, modelOf(t.text("name"))) || ciGpuMatches(gpuType, t.text("gpu_description"))
+}
+
+export func placeJob(all: Json[], spec: Json) Json {
+    gpuRaw := spec.text("gpu")
+    var hasGpu = false
+    var gpuType = ""
+    var gpuCount = 0
+    if gpuRaw != "" {
+        parsed := parseCiGpu(gpuRaw)
+        if !parsed.flag("ok") { return parsed }
+        hasGpu = true
+        gpuType = parsed.text("type")
+        gpuCount = parsed.num("count")
+    }
+    specMachine := spec.text("machine")
+    specRegion := spec.text("region")
+    named := specMachine != "" && specMachine != ciDefaultMachine() ? specMachine : ""
+    if !hasGpu && specRegion != "" {
+        return Json { ok: true, machine: specMachine != "" ? specMachine : ciDefaultMachine(), region: specRegion }
+    }
+    var candidates: Json[] = []
+    if hasGpu && named == "" {
+        for item in all {
+            if matchesGpu(item, gpuType, gpuCount) { candidates.push(item) }
+        }
+        if candidates.length == 0 {
+            var offered: string[] = []
+            for i in all {
+                d := i.get("instance_type").text("gpu_description")
+                if d != "" && !includes(offered, d) { offered.push(d) }
+            }
+            sortedOffered := sorted(offered, compareText)
+            plural := gpuCount == 1 ? "" : "s"
+            listStr := sortedOffered.length > 0 ? join(sortedOffered, ", ") : "none right now"
+            return Json {
+                ok: false,
+                error: "Lambda Cloud has no instance type with " + gpuCount + " " + gpuType + " GPU" + plural + ". It offers " + listStr + "."
+            }
+        }
+    } else {
+        machine := specMachine != "" ? specMachine : ciDefaultMachine()
+        for item in all {
+            if item.get("instance_type").text("name") == machine { candidates.push(item) }
+        }
+        if candidates.length == 0 {
+            return Json { ok: false, error: "Lambda Cloud has no instance type `" + machine + "`." }
+        }
+        if hasGpu {
+            var anyMatch = false
+            for item in candidates {
+                if matchesGpu(item, gpuType, gpuCount) { anyMatch = true }
+            }
+            if !anyMatch {
+                plural := gpuCount == 1 ? "" : "s"
+                return Json {
+                    ok: false,
+                    error: "`" + machine + "` does not have " + gpuCount + " " + gpuType + " GPU" + plural + "; leave `cloud.machine` out to pick by `cloud.gpu`."
+                }
+            }
+        }
+    }
+
+    var withRoom: Json[] = []
+    for item in candidates {
+        var matchingRegions: string[] = []
+        for r in item.rows("regions_with_capacity_available") {
+            rname := r.text("name")
+            if rname != "" && (specRegion == "" || rname == specRegion) {
+                matchingRegions.push(rname)
+            }
+        }
+        if matchingRegions.length > 0 {
+            withRoom.push(Json {
+                machine: item.get("instance_type").text("name"),
+                price: item.get("instance_type").num("price_cents_per_hour"),
+                region: matchingRegions[0]
+            })
+        }
+    }
+    if withRoom.length == 0 {
+        var names: string[] = []
+        for c in candidates { names.push(c.get("instance_type").text("name")) }
+        regionSuffix := specRegion != "" ? " in " + specRegion : ""
+        return Json {
+            ok: false,
+            error: "Lambda Cloud has no capacity for " + join(names, ", ") + regionSuffix + " right now. Try again later, or another region or GPU."
+        }
+    }
+    ranked := sorted(withRoom, (a: Json, b: Json) => a.num("price") - b.num("price"))
+    best := ranked[0]
+    return Json { ok: true, machine: best.text("machine"), region: best.text("region") }
+}
+
+func imageOf(image: string) Json {
+    if image == "" || image == ciDefaultImage() { return jsonValue(null) }
+    if testPattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "i", image) {
+        return Json { id: image }
+    }
+    return Json { family: image }
+}
+
+export func ciLaunchBody(spec: Json, placed: Json, keyName: string) Json {
+    name := ciMachineName(spec)
+    var body = Json {
+        region_name: placed.text("region"),
+        instance_type_name: placed.text("machine"),
+        ssh_key_names: [keyName],
+        name,
+        hostname: name,
+        user_data: lambdaUserData(spec.text("bootstrap"), spec.num("maxSeconds")),
+        tags: lambdaTags(spec.get("tags"))
+    }
+    img := imageOf(spec.text("image"))
+    if img.present() && img.kind() == "object" {
+        body = body.set("image", img)
+    }
+    return body
+}
+
+export func ciHandleOf(instance: Json) Json {
+    id := instance.text("id")
+    region := instance.get("region").text("name")
+    shortId := len(id) > 12 ? substring(id, 0, 12) : id
+    return Json {
+        id,
+        region,
+        label: "lambda-cloud instance " + shortId + " (" + region + ")"
+    }
+}
+
+export func generateThrowawaySshKey(comment: string) string {
+    rawBytes := randomBytes(32)
+    keyBytes := rawBytes.present() && rawBytes.size() == 32
+        ? rawBytes
+        : fromBase64("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    blob := concatBytes([
+        fromBase64("AAAACw=="),
+        utf8("ssh-ed25519"),
+        fromBase64("AAAAIA=="),
+        keyBytes
+    ])
+    return "ssh-ed25519 " + blob.base64() + " " + comment
+}
+
+export func ciPermissions() Json {
+    return Json {
+        readInstances: Json { permission: "Instance: Read", label: "Follow the job's instance" },
+        terminate: Json { permission: "Instance: Terminate", label: "Remove it when the job ends" },
+        readKeys: Json { permission: "SSH Key: Read", label: "Find the job's SSH key" },
+        deleteKey: Json { permission: "SSH Key: Delete", label: "Remove the throwaway SSH key the launch needs" }
+    }
+}
+
+export func ciNoSuchId() string { return noSuchId() }
+export func ciJobTagName() string { return ciJobTag() }

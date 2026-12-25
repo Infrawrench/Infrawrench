@@ -1,0 +1,261 @@
+import { jsonValue, readJson } from "std/json"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { joinSubtitle, labeledFieldItems } from "@infrawrench/ship-plugin-base"
+
+export func rolesStashKey() string { return "__roles__" }
+export func cmdCloneConfig() string { return "clone-config" }
+export func cmdSetRole() string { return "set-role" }
+func dashboardUrl() string { return "https://dashboard.doppler.com" }
+
+func pluginActionNode(label: string, actionId: string, successMessage: string, confirmMessage: string) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMessage != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMessage))
+    }
+    return Json {
+        kind: "action",
+        label,
+        action: act
+    }
+}
+
+func openUrlNode(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func tokenStatus(r: Json) Json {
+    fields := r.get("fields")
+    expMs := isoMillis(fields.text("expiresAt"))
+    if finite(expMs) && expMs < now() {
+        return Json { status: "error", label: "Expired" }
+    }
+    if fields.flag("neverExpires") {
+        return Json { status: "degraded", label: "Never expires" }
+    }
+    return Json { status: "healthy", label: "Valid" }
+}
+
+func typeDisplayName(resourceTypes: Json[], typeId: string) string {
+    for t in resourceTypes {
+        if t.text("id") == typeId {
+            dn := t.text("displayName")
+            if dn != "" { return dn }
+        }
+    }
+    return "Doppler"
+}
+
+export func renderDopplerDetail(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    items := labeledFieldItems(fields, resourceTypes, rtId)
+    sections := [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [Json { kind: "key-value-list", items }]
+        }
+    ]
+    title := r.text("displayName")
+
+    if rtId == "doppler-workplace" {
+        return Json {
+            title,
+            sections,
+            subtitle: "Workplace",
+            status: Json { kind: "status-dot", status: "healthy", label: "Connected" },
+            headerActions: [openUrlNode("Open in Doppler", dashboardUrl())],
+            logs: Json { defaultTailLines: 100 }
+        }
+    }
+
+    if rtId == "doppler-project" {
+        return Json {
+            title,
+            sections,
+            subtitle: joinSubtitle(["Project", fields.text("slug")]),
+            headerActions: [openUrlNode("Open in Doppler", dashboardUrl())]
+        }
+    }
+
+    if rtId == "doppler-config" {
+        locked := fields.flag("locked")
+        isRoot := fields.flag("root")
+        statusLabel := locked ? "Locked" : (isRoot ? "Root config" : "Branch config")
+        envSlug := fields.text("environment") != "" ? fields.text("environment") : "dev"
+        var lockAction = pluginActionNode("Lock", "lock", "Config locked", "Lock this config? It can't be renamed or deleted until unlocked.")
+        if locked {
+            lockAction = pluginActionNode("Unlock", "unlock", "Config unlocked", "")
+        }
+        return Json {
+            title,
+            sections,
+            subtitle: joinSubtitle(["Config", fields.text("project"), fields.text("environment")]),
+            status: Json {
+                kind: "status-dot",
+                status: locked ? "info" : "healthy",
+                label: statusLabel
+            },
+            kvBrowser: Json {
+                namespaceLabel: fields.text("project") + " / " + fields.text("name"),
+                helpText: "Values are shown raw, with ${REFERENCES} unexpanded. Restricted secrets can't be read back. Saving a key writes it to this config immediately."
+            },
+            logs: Json { defaultTailLines: 100 },
+            headerActions: [
+                lockAction,
+                Json {
+                    kind: "action",
+                    label: "Clone",
+                    action: Json {
+                        "type": "prompt-nosql-command",
+                        command: cmdCloneConfig(),
+                        title: "Clone " + fields.text("name"),
+                        description: "Creates a branch config in the same environment with a copy of every secret.",
+                        submitLabel: "Clone",
+                        fields: [
+                            Json {
+                                key: "name",
+                                label: "New config name",
+                                kind: "text",
+                                required: true,
+                                placeholder: envSlug + "_copy",
+                                description: "Must start with the environment slug and an underscore."
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    }
+
+    if rtId == "doppler-secret" {
+        return Json {
+            title,
+            sections,
+            subtitle: joinSubtitle(["Secret", fields.text("project") + "/" + fields.text("config"), fields.text("visibility")])
+        }
+    }
+
+    if rtId == "doppler-service-token" || rtId == "doppler-service-account-token" {
+        st := tokenStatus(r)
+        return Json {
+            title,
+            sections,
+            subtitle: rtId == "doppler-service-token" ? "Service token" : "Service account token",
+            status: Json { kind: "status-dot", status: st.text("status"), label: st.text("label") }
+        }
+    }
+
+    if rtId == "doppler-webhook" {
+        enVal := fields.get("enabled")
+        enabled := enVal.kind() == "boolean" ? enVal.asBool() : true
+        var toggleAction = pluginActionNode("Enable", "enable", "Webhook enabled", "")
+        if enabled {
+            toggleAction = pluginActionNode("Disable", "disable", "Webhook disabled", "")
+        }
+        return Json {
+            title,
+            sections,
+            subtitle: joinSubtitle(["Webhook", fields.text("project")]),
+            status: Json {
+                kind: "status-dot",
+                status: enabled ? "healthy" : "degraded",
+                label: enabled ? "Enabled" : "Disabled"
+            },
+            headerActions: [toggleAction]
+        }
+    }
+
+    if rtId == "doppler-sync" {
+        enVal := fields.get("enabled")
+        enabled := enVal.kind() == "boolean" ? enVal.asBool() : true
+        return Json {
+            title,
+            sections,
+            subtitle: joinSubtitle(["Secrets sync", fields.text("integrationType")]),
+            status: Json {
+                kind: "status-dot",
+                status: !enabled ? "degraded" : "healthy",
+                label: !enabled ? "Disabled" : "Syncing"
+            }
+        }
+    }
+
+    if rtId == "doppler-user" {
+        rawRoles := r.get("resolvedOutputs").text(rolesStashKey())
+        parsedRoles := rawRoles != "" ? readJson(rawRoles) : jsonValue([])
+        roles := parsedRoles.list()
+        var headerActions: Json[] = []
+        if roles.length > 0 {
+            var options: Json[] = []
+            for roleItem in roles {
+                ident := roleItem.text("identifier")
+                if ident == "" { continue }
+                lbl := roleItem.text("name") != "" ? roleItem.text("name") : ident
+                options.push(Json { id: ident, label: lbl })
+            }
+            headerActions.push(Json {
+                kind: "action",
+                label: "Change role",
+                action: Json {
+                    "type": "prompt-nosql-command",
+                    command: cmdSetRole(),
+                    title: "Change " + title + "'s workplace role",
+                    submitLabel: "Save",
+                    fields: [
+                        Json {
+                            key: "role",
+                            label: "Workplace role",
+                            kind: "select",
+                            required: true,
+                            defaultValue: fields.text("access"),
+                            options
+                        }
+                    ]
+                }
+            })
+        }
+        return Json {
+            title,
+            sections,
+            subtitle: joinSubtitle(["User", fields.text("access")]),
+            headerActions
+        }
+    }
+
+    return Json {
+        title,
+        sections,
+        subtitle: typeDisplayName(resourceTypes, rtId)
+    }
+}
+
+export func renderDopplerSidebar(r: Json) Json {
+    rtId := r.text("resourceTypeId")
+    fields := r.get("fields")
+    var status = ""
+    if rtId == "doppler-service-token" || rtId == "doppler-service-account-token" {
+        status = tokenStatus(r).text("status")
+    }
+    if rtId == "doppler-config" && fields.flag("locked") {
+        status = "info"
+    }
+    label := r.text("displayName") != "" ? r.text("displayName") : (r.text("externalId") != "" ? r.text("externalId") : r.text("id"))
+    var item = Json {
+        id: r.text("id"),
+        label
+    }
+    if status != "" {
+        item = item.set("status", Json { kind: "status-dot", status })
+    }
+    return item
+}

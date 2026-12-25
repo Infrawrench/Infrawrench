@@ -1,0 +1,369 @@
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, join, startsWith, toLower, trim } from "std/str"
+import { round, pow, floor, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { includes } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+
+export func pluginId() string {
+    return "newrelic"
+}
+
+export func entityQueryFor(typeId: string) string {
+    if typeId == "apm-application" { return "domain = 'APM' AND type = 'APPLICATION'" }
+    if typeId == "browser-application" { return "domain = 'BROWSER' AND type = 'APPLICATION'" }
+    if typeId == "host" { return "domain = 'INFRA' AND type = 'HOST'" }
+    if typeId == "synthetic-monitor" { return "domain = 'SYNTH' AND type = 'MONITOR'" }
+    if typeId == "dashboard" { return "domain = 'VIZ' AND type = 'DASHBOARD'" }
+    if typeId == "workload" { return "domain = 'NR1' AND type = 'WORKLOAD'" }
+    return ""
+}
+
+export func entityFieldsGql() string {
+    return "guid name accountId domain type entityType reporting alertSeverity permalink account { id name } tags { key values } ... on ApmApplicationEntityOutline { language applicationId apmSummary { apdexScore errorRate hostCount instanceCount responseTimeAverage throughput } runningAgentVersions { maxVersion minVersion } } ... on BrowserApplicationEntityOutline { agentInstallType applicationId browserSummary { jsErrorRate pageLoadThroughput pageLoadTimeAverage } } ... on InfrastructureHostEntityOutline { hostSummary { cpuUtilizationPercent diskUsedPercent memoryUsedPercent servicesCount } } ... on SyntheticMonitorEntityOutline { monitorId monitorType monitoredUrl period monitorSummary { locationsFailing locationsRunning status successRate } } ... on DashboardEntityOutline { createdAt updatedAt permissions owner { email } } ... on WorkloadEntityOutline { createdAt updatedAt createdByUser { email name } workloadStatus { statusSource statusValue summary } }"
+}
+
+export func conditionFieldsGql() string {
+    return "id name description runbookUrl enabled policyId type nrql { query dataAccountId } terms { operator priority threshold thresholdDuration thresholdOccurrences }"
+}
+
+func cleanFields(fields: Json) Json {
+    var out = Json {}
+    if fields.kind() != "object" { return out }
+    for k in fields.keys() {
+        v := fields.get(k)
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        out = out.set(k, v)
+    }
+    return out
+}
+
+func cleanOutputs(outputs: Json) Json {
+    var out = Json {}
+    if outputs.kind() != "object" { return out }
+    for k in outputs.keys() {
+        s := outputs.text(k)
+        if s != "" { out = out.set(k, jsonValue(s)) }
+    }
+    return out
+}
+
+export func makeNrInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json
+) Json {
+    nowIso := isoFromMillis(now())
+    return Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: cleanFields(fields),
+        resolvedOutputs: cleanOutputs(outputs),
+        secretStates: [],
+        externalId,
+        createdAt: nowIso,
+        updatedAt: nowIso
+    }
+}
+
+func roundOpt(val: Json, digits: number) Json {
+    if val.kind() != "number" { return jsonValue(null) }
+    n := val.asNum()
+    if !finite(n) { return jsonValue(null) }
+    f := pow(10, digits)
+    return jsonValue(round(n * f) / f)
+}
+
+export func isoTime(v: Json) string {
+    if !v.present() || v.kind() == "null" { return "" }
+    if v.kind() == "number" {
+        return isoFromMillis(v.asNum())
+    }
+    if v.kind() == "string" && v.asText() != "" {
+        ms := isoMillis(v.asText())
+        return finite(ms) ? isoFromMillis(ms) : ""
+    }
+    return ""
+}
+
+func describeTags(tagsVal: Json) string {
+    hidden := ["account", "accountId", "trustedAccountId", "guid"]
+    var parts: string[] = []
+    for t in tagsVal.list() {
+        k := t.text("key")
+        if k == "" || includes(hidden, k) { continue }
+        var vals: string[] = []
+        for v in t.rows("values") { vals.push(v.asText()) }
+        parts.push(k + ":" + join(vals, "|"))
+    }
+    return join(parts, ", ")
+}
+
+export func periodEnum(period: Json) string {
+    if !period.present() || period.kind() == "null" { return "" }
+    if period.kind() == "string" {
+        s := period.asText()
+        if s == "" { return "" }
+        if startsWith(s, "EVERY_") { return s }
+        n := parseNumber(s)
+        if !finite(n) { return "" }
+        return periodFromMinutes(n)
+    }
+    if period.kind() == "number" {
+        return periodFromMinutes(period.asNum())
+    }
+    return ""
+}
+
+func periodFromMinutes(minutes: number) string {
+    if minutes == 1 { return "EVERY_MINUTE" }
+    if minutes == 5 { return "EVERY_5_MINUTES" }
+    if minutes == 10 { return "EVERY_10_MINUTES" }
+    if minutes == 15 { return "EVERY_15_MINUTES" }
+    if minutes == 30 { return "EVERY_30_MINUTES" }
+    if minutes == 60 { return "EVERY_HOUR" }
+    if minutes == 360 { return "EVERY_6_HOURS" }
+    if minutes == 720 { return "EVERY_12_HOURS" }
+    if minutes == 1440 { return "EVERY_DAY" }
+    return ""
+}
+
+export func mapEntity(accountId: string, typeId: string, region: Json, e: Json) Json {
+    guid := e.text("guid")
+    accObj := e.get("account")
+    nrAccVal := e.get("accountId").present() && e.get("accountId").kind() != "null"
+        ? e.get("accountId")
+        : (accObj.kind() == "object" ? accObj.get("id") : jsonValue(null))
+    nrAccStr := nrAccVal.present() && nrAccVal.kind() != "null" ? nrAccVal.asText() : ""
+
+    var fields = Json {
+        name: e.text("name"),
+        guid,
+        tags: describeTags(e.get("tags")),
+        accountName: accObj.kind() == "object" ? accObj.text("name") : "",
+        nrAccountId: nrAccStr
+    }
+    if e.get("reporting").kind() == "boolean" {
+        fields = fields.set("reporting", e.get("reporting"))
+    }
+    if e.text("alertSeverity") != "" {
+        fields = fields.set("alertSeverity", jsonValue(e.text("alertSeverity")))
+    }
+
+    url := e.text("permalink") != ""
+        ? e.text("permalink")
+        : region.text("appUrl") + "/redirect/entity/" + pathEncode(guid)
+    var outputs = Json { guid, url }
+
+    if typeId == "apm-application" {
+        s := e.get("apmSummary")
+        fields = fields.set("language", jsonValue(e.text("language")))
+        if s.kind() == "object" {
+            fields = fields.set("apdex", roundOpt(s.get("apdexScore"), 2))
+            if s.get("responseTimeAverage").kind() == "number" {
+                fields = fields.set("responseTimeMs", roundOpt(jsonValue(s.num("responseTimeAverage") * 1000), 1))
+            }
+            fields = fields.set("throughput", roundOpt(s.get("throughput"), 1))
+            fields = fields.set("errorRate", roundOpt(s.get("errorRate"), 2))
+            if s.get("hostCount").kind() == "number" { fields = fields.set("hostCount", s.get("hostCount")) }
+            if s.get("instanceCount").kind() == "number" { fields = fields.set("instanceCount", s.get("instanceCount")) }
+        }
+        rv := e.get("runningAgentVersions")
+        if rv.kind() == "object" && rv.text("maxVersion") != "" {
+            fields = fields.set("agentVersion", jsonValue(rv.text("maxVersion")))
+        }
+        if e.get("applicationId").present() && e.get("applicationId").kind() != "null" {
+            fields = fields.set("applicationId", jsonValue(e.get("applicationId").asText()))
+        }
+    } else if typeId == "browser-application" {
+        s := e.get("browserSummary")
+        if s.kind() == "object" {
+            fields = fields.set("pageLoadTime", roundOpt(s.get("pageLoadTimeAverage"), 2))
+            fields = fields.set("pageViews", roundOpt(s.get("pageLoadThroughput"), 1))
+            fields = fields.set("jsErrorRate", roundOpt(s.get("jsErrorRate"), 2))
+        }
+        fields = fields.set("agentInstallType", jsonValue(e.text("agentInstallType")))
+        if e.get("applicationId").present() && e.get("applicationId").kind() != "null" {
+            fields = fields.set("applicationId", jsonValue(e.get("applicationId").asText()))
+        }
+    } else if typeId == "host" {
+        s := e.get("hostSummary")
+        if s.kind() == "object" {
+            fields = fields.set("cpuPercent", roundOpt(s.get("cpuUtilizationPercent"), 1))
+            fields = fields.set("memoryPercent", roundOpt(s.get("memoryUsedPercent"), 1))
+            fields = fields.set("diskPercent", roundOpt(s.get("diskUsedPercent"), 1))
+            if s.get("servicesCount").kind() == "number" { fields = fields.set("servicesCount", s.get("servicesCount")) }
+        }
+    } else if typeId == "synthetic-monitor" {
+        s := e.get("monitorSummary")
+        fields = fields.set("monitorType", jsonValue(e.text("monitorType")))
+        fields = fields.set("monitoredUrl", jsonValue(e.text("monitoredUrl")))
+        fields = fields.set("period", jsonValue(periodEnum(e.get("period"))))
+        fields = fields.set("monitorId", jsonValue(e.text("monitorId")))
+        if s.kind() == "object" {
+            fields = fields.set("status", jsonValue(s.text("status")))
+            fields = fields.set("successRate", roundOpt(s.get("successRate"), 1))
+            if s.get("locationsRunning").kind() == "number" { fields = fields.set("locationsRunning", s.get("locationsRunning")) }
+            if s.get("locationsFailing").kind() == "number" { fields = fields.set("locationsFailing", s.get("locationsFailing")) }
+        }
+        if e.text("monitorId") != "" {
+            outputs = outputs.set("monitorId", jsonValue(e.text("monitorId")))
+        }
+    } else if typeId == "dashboard" {
+        owner := e.get("owner")
+        fields = fields.set("owner", jsonValue(owner.kind() == "object" ? owner.text("email") : ""))
+        fields = fields.set("permissions", jsonValue(e.text("permissions")))
+        fields = fields.set("createdAt", jsonValue(isoTime(e.get("createdAt"))))
+        fields = fields.set("updatedAt", jsonValue(isoTime(e.get("updatedAt"))))
+    } else if typeId == "workload" {
+        ws := e.get("workloadStatus")
+        if ws.kind() == "object" {
+            fields = fields.set("status", jsonValue(ws.text("statusValue")))
+            fields = fields.set("statusSource", jsonValue(ws.text("statusSource")))
+            fields = fields.set("statusSummary", jsonValue(ws.text("summary")))
+        }
+        cb := e.get("createdByUser")
+        if cb.kind() == "object" {
+            byStr := cb.text("email") != "" ? cb.text("email") : cb.text("name")
+            fields = fields.set("createdBy", jsonValue(byStr))
+        }
+        fields = fields.set("createdAt", jsonValue(isoTime(e.get("createdAt"))))
+        fields = fields.set("updatedAt", jsonValue(isoTime(e.get("updatedAt"))))
+    }
+
+    displayName := e.text("name") != "" ? e.text("name") : guid
+    return makeNrInstance(accountId, typeId, guid, displayName, fields, outputs)
+}
+
+export func scopedId(nrAccountId: number, id: string) string {
+    return "" + nrAccountId + ":" + id
+}
+
+export func parseScopedId(externalId: string) Json {
+    at := indexOf(externalId, ":")
+    if at <= 0 {
+        return Json { ok: false, nrAccountId: 0, id: "", error: "New Relic plugin: malformed id \"" + externalId + "\"" }
+    }
+    rawAcc := substring(externalId, 0, at)
+    id := substring(externalId, at + 1, len(externalId))
+    accNum := parseNumber(rawAcc)
+    if !finite(accNum) || floor(accNum) != accNum || id == "" {
+        return Json { ok: false, nrAccountId: 0, id: "", error: "New Relic plugin: malformed id \"" + externalId + "\"" }
+    }
+    return Json { ok: true, nrAccountId: accNum, id }
+}
+
+export func mapPolicy(accountId: string, account: Json, p: Json) Json {
+    pid := p.text("id")
+    pName := p.text("name")
+    accId := account.num("id")
+    return makeNrInstance(
+        accountId,
+        "alert-policy",
+        scopedId(accId, pid),
+        pName != "" ? pName : pid,
+        Json {
+            name: pName,
+            incidentPreference: p.text("incidentPreference"),
+            policyId: pid,
+            accountName: account.text("name"),
+            nrAccountId: "" + accId
+        },
+        Json { policyId: pid }
+    )
+}
+
+func operatorSymbol(op: string) string {
+    if op == "ABOVE" { return ">" }
+    if op == "ABOVE_OR_EQUALS" { return ">=" }
+    if op == "BELOW" { return "<" }
+    if op == "BELOW_OR_EQUALS" { return "<=" }
+    if op == "EQUALS" { return "=" }
+    if op == "NOT_EQUALS" { return "!=" }
+    return op
+}
+
+export func describeTerms(termsVal: Json) string {
+    var parts: string[] = []
+    for t in termsVal.list() {
+        op := operatorSymbol(t.text("operator"))
+        dur := t.get("thresholdDuration").kind() == "number"
+            ? " for " + round(t.num("thresholdDuration") / 60) + "m"
+            : ""
+        thresh := t.get("threshold").present() && t.get("threshold").kind() != "null"
+            ? t.get("threshold").asText()
+            : ""
+        prio := toLower(t.text("priority"))
+        parts.push(trim(prio + " " + op + " " + thresh + dur))
+    }
+    return join(parts, "; ")
+}
+
+export func mapCondition(accountId: string, account: Json, c: Json, policyNames: Json) Json {
+    cid := c.text("id")
+    cName := c.text("name")
+    accId := account.num("id")
+    policyId := c.get("policyId").present() && c.get("policyId").kind() != "null" ? c.get("policyId").asText() : ""
+    nrqlObj := c.get("nrql")
+    queryStr := nrqlObj.kind() == "object" ? nrqlObj.text("query") : ""
+    dataAccStr := nrqlObj.kind() == "object" && nrqlObj.get("dataAccountId").present() && nrqlObj.get("dataAccountId").kind() != "null"
+        ? nrqlObj.get("dataAccountId").asText()
+        : ""
+    policyName := policyNames.kind() == "object" && policyId != "" ? policyNames.text(policyId) : ""
+
+    var fields = Json {
+        name: cName,
+        description: c.text("description"),
+        runbookUrl: c.text("runbookUrl"),
+        conditionType: c.text("type"),
+        query: queryStr,
+        dataAccountId: dataAccStr,
+        thresholds: describeTerms(c.get("terms")),
+        policyName,
+        policyId,
+        conditionId: cid,
+        accountName: account.text("name"),
+        nrAccountId: "" + accId
+    }
+    if c.get("enabled").kind() == "boolean" {
+        fields = fields.set("enabled", c.get("enabled"))
+    }
+    return makeNrInstance(
+        accountId,
+        "alert-condition",
+        scopedId(accId, cid),
+        cName != "" ? cName : cid,
+        fields,
+        Json { conditionId: cid }
+    )
+}
+
+export func mapAccount(accountId: string, region: Json, account: Json, usageAccountId: Json, monthToDate: Json) Json {
+    aid := account.num("id")
+    aidStr := "" + aid
+    isUsage := usageAccountId.kind() == "number" && usageAccountId.asNum() == aid
+    var fields = Json {
+        name: account.text("name"),
+        nrAccountId: aidStr,
+        region: region.text("label"),
+        usageAccount: isUsage
+    }
+    if monthToDate.kind() == "number" {
+        fields = fields.set("monthToDate", monthToDate)
+    }
+    return makeNrInstance(
+        accountId,
+        "account",
+        aidStr,
+        account.text("name"),
+        fields,
+        Json { nrAccountId: aidStr }
+    )
+}

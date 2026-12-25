@@ -1,0 +1,192 @@
+import { jsonField, jsonArrayItems } from "std/json"
+import { splitOrEmpty, containsText, trim } from "std/str"
+import { uuid } from "std/crypto"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+import { DeliveryEditor } from "./DeliveryEditor"
+import { changeDelivery, deliveryResult, deliveryTargets, deliveryTone, scheduleField, scheduleStatus, scheduleTitle } from "./model"
+
+func deliveryById(rows: string[], id: string) string {
+    for row in rows { if jsonField(row,"id") == id { return row } }
+    return ""
+}
+
+export func DeliveryDialog(instance: string, org: string, token: string, path: string, name: string,
+    canManage: bool, detail: string, setDetail: (value: string) => void, onClose: () => void) {
+    var selected = ""
+    var editor = ""
+    var refresh = 0
+    return (
+        <div class="absolute inset-0 bg-black/60 flex items-center justify-center p-6" role="dialog" ariaModal ariaLabel="Scheduled delivery">
+            <div class="absolute inset-0" onClick={() => { if detail == "" { onClose() } }} />
+            <div class="relative w-full max-w-140 max-h-174 overflow-y-auto bg-surface-raised border border-border-strong rounded-xl shadow-2xl">
+                <div class="p-6 flex flex-col gap-2 shrink-0">
+                    <div class="flex items-start justify-between gap-3">
+                        <div class="min-w-0 flex flex-col">
+                            <h2 class="text-base font-semibold text-on-surface">Scheduled delivery</h2>
+                            <p class="truncate text-xs text-on-surface-faint">{name}</p>
+                        </div>
+                        <button class="shrink-0 rounded-lg border border-border px-3 py-1.5 text-sm text-on-surface hover:border-border-strong" onClick={() => { onClose() }}>Close</button>
+                    </div>
+                    <DeliverySection org={org} token={token} instance={instance + "/" + refresh} path={path} dashboard={true} canManage={canManage}
+                        choose={(mode: string, row: string) => {
+                            editor = uuid()
+                            selected = row
+                            setDetail(mode)
+                        }} />
+                </div>
+            </div>
+            {canManage && detail != "" ? (
+                <DeliveryForm org={org} token={token} path={path} instance={editor} row={selected} dashboard={true} deleting={detail == "confirm"}
+                    cancel={() => { setDetail("") }} changeBusy={(value: bool) => {}}
+                    saved={() => { setDetail(""); refresh = refresh + 1 }} />
+            ) : null}
+        </div>
+    )
+}
+
+export func DeliverySection(instance: string, org: string, token: string, path: string, dashboard: bool, canManage: bool, choose: (mode: string, row: string) => void) {
+    var current = ""
+    var rows: string[] = []
+    var loading = false
+    var issue = ""
+    var feedback = ""
+    var busy = ""
+    var operation = ""
+    var selected = ""
+    var refresh = 0
+    var request = ""
+    if instance != current {
+        current = instance
+        request = ""
+        rows = []
+        busy = ""
+        issue = ""
+        feedback = ""
+        selected = ""
+        operation = ""
+    }
+    loadKey := instance + ":" + refresh
+    if request != loadKey {
+        request = loadKey
+        loading = true
+        issue = ""
+        spawn (() => {
+            data := loadSettingsRawJson(org,token,path)
+            if request == loadKey {
+                loading = false
+                if splitOrEmpty(trim(data),"[")[0] == "" && trim(data) != "" {
+                    rows = jsonArrayItems(data)
+                } else {
+                    issue = scheduleField(data,"error","Could not load schedules.")
+                }
+            }
+        })()
+    }
+    if operation != "" && busy == "" && canManage {
+        action := operation
+        record := deliveryById(rows,selected)
+        id := jsonField(record,"id")
+        operation = ""
+        issue = ""
+        feedback = ""
+        if id != "" {
+            busy = id
+            spawn (() => {
+                result := changeDelivery(org,token,path,id,action)
+                if current != instance { return }
+                busy = ""
+                if action == "send" && jsonField(result,"attempted") != "" && jsonField(result,"succeeded") != "" {
+                    feedback = deliveryResult(record,result)
+                    refresh = refresh + 1
+                } else {
+                    issue = scheduleField(result,"error","Could not send this delivery.")
+                }
+            })()
+        }
+    }
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <div class="flex items-center justify-between gap-3">
+                <div class="flex flex-col flex-1 min-w-0">
+                    {!dashboard ? (<span role="heading" class="text-sm font-semibold text-on-surface">Delivery</span>) : null}
+                    <p class="text-xs text-on-surface-faint mt-0.5 whitespace-normal">{dashboard ? "Send this dashboard on a schedule to Slack, Microsoft Teams or email as a PDF. Microsoft Teams gets a summary and a link." : containsText(path,"/cost-canvases/") ? "Send this canvas's headline figures and a PDF to Slack, Microsoft Teams or email on a schedule." : "Send this report's numbers and a link to Slack, Microsoft Teams or email on a schedule."}</p>
+                </div>
+                {canManage ? (
+                    <button class="shrink-0 rounded-lg border border-border bg-surface-raised shadow-card px-3 py-1.5 text-sm text-on-surface hover:border-border-strong"
+                        disabled={busy != ""} onClick={() => { feedback = ""; choose("edit","") }}>New schedule</button>
+                ) : <div class="hidden" />}
+            </div>
+            {issue != "" ? (
+                <div role="alert" class="flex gap-2 text-sm text-danger">
+                    <span class="flex-1 whitespace-normal">{issue}</span>
+                    <button class="underline" onClick={() => { refresh = refresh + 1 }}>Retry</button>
+                </div>
+            ) : <div class="hidden" />}
+            {feedback != "" ? <p role="status" class="text-xs text-success whitespace-normal">{feedback}</p> : <div class="hidden" />}
+            {loading && rows.length == 0 ? (
+                <p role="status" class="text-sm text-on-surface-faint">Loading schedules…</p>
+            ) : rows.length == 0 && issue == "" ? (
+                <p class="text-sm text-on-surface-faint whitespace-normal">No scheduled delivery. Nothing goes anywhere until you add one.</p>
+            ) : <div class="hidden" />}
+            <div class="flex flex-col gap-2">
+                {rows.map((row) => (
+                    <div class="rounded-xl border border-border bg-surface-raised shadow-card px-4 py-3 flex items-start justify-between gap-3">
+                        <div class="flex-1 min-w-0 flex flex-col gap-0.5">
+                            <div class="flex flex-wrap gap-2 items-center">
+                                <span class="text-sm font-medium text-on-surface whitespace-normal">{scheduleTitle(row)}</span>
+                                {jsonField(row,"enabled") == "false" ? <span class="text-xs text-on-surface-faint">paused</span> : <div class="hidden" />}
+                            </div>
+                            <span class="truncate text-xs text-on-surface-faint">{deliveryTargets(row,dashboard || containsText(path,"/cost-canvases/"))}</span>
+                            <span class={deliveryTone(row)}>{scheduleStatus(row)}</span>
+                            {scheduleField(row,"lastError","") != "" ? <span role="alert" class="text-xs text-danger whitespace-normal">{jsonField(row,"lastError")}</span> : <div class="hidden" />}
+                        </div>
+                        {canManage ? (
+                            <div class="flex shrink-0 items-center gap-2 text-xs text-on-surface-faint">
+                                <button class="hover:text-on-surface-secondary underline" disabled={busy != ""}
+                                    onClick={() => { selected = jsonField(row,"id"); operation = "send" }}>Send now</button>
+                                <button class="hover:text-on-surface-secondary underline" disabled={busy != ""}
+                                    onClick={() => { feedback = ""; choose("edit",row) }}>Edit</button>
+                                <button class="hover:text-danger underline" disabled={busy != ""}
+                                    onClick={() => { choose("confirm",row) }}>Delete</button>
+                            </div>
+                        ) : <div class="hidden" />}
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func DeliveryForm(org: string, token: string, path: string, instance: string, row: string, dashboard: bool, deleting: bool,
+    cancel: () => void, saved: () => void, changeBusy: (busy: bool) => void) {
+    var loaded = ""
+    var busy = false
+    var issue = ""
+    if loaded != instance { loaded = instance; busy = false; issue = "" }
+    if !deleting {
+        return <DeliveryEditor org={org} token={token} path={path} instance={instance} row={row} dashboard={dashboard} changeBusy={changeBusy} cancel={cancel} saved={saved} />
+    }
+    return (
+        <div role="alertdialog" ariaModal ariaLabel="Delete this delivery schedule?" class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="relative bg-surface-raised border border-border-strong rounded-xl shadow-2xl p-6 w-90 flex flex-col gap-4">
+                <h2 class="text-base font-semibold text-on-surface">Delete this delivery schedule?</h2>
+                {issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{issue}</span>) : null}
+                <div class="flex justify-end gap-2">
+                    <button class="rounded-lg border border-border px-3 py-1.5 text-sm text-on-surface" disabled={busy} onClick={cancel}>Cancel</button>
+                    <button class="rounded-lg bg-danger px-3 py-1.5 text-sm font-medium text-white" disabled={busy} onClick={() => {
+                        if busy { return }
+                        busy = true
+                        changeBusy(true)
+                        spawn (() => {
+                            reply := changeDelivery(org,token,path,jsonField(row,"id"),"delete")
+                            if loaded != instance { return }
+                            busy = false
+                            changeBusy(false)
+                            if jsonField(reply,"ok") == "true" { saved() } else { issue = scheduleField(reply,"error","Could not delete this schedule.") }
+                        })()
+                    }}>Delete</button>
+                </div>
+            </div>
+        </div>
+    )
+}

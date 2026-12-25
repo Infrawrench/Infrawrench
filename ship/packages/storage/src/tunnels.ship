@@ -1,0 +1,34 @@
+import { jsonValue } from "std/json"
+import { column, primaryKey, table } from "std/orm"
+import { records } from "std/sqlite"
+
+// Which SSH host a local account's service is behind. Only the key's name is
+// kept here.
+
+[table("local_ssh_tunnels")]
+struct SavedTunnel {
+    [primaryKey] [column("accountId")] accountId: string
+    [column("sshHost")] sshHost: string
+    [column("sshPort")] sshPort: number
+    [column("sshUser")] sshUser: string
+    [column("sshKeyId")] sshKeyId: string
+    [column("remoteHost")] remoteHost: string
+    [column("remotePort")] remotePort: number
+}
+
+export func localTunnel(path: string, accountId: string) Json {
+    return match records<SavedTunnel>(path).first({ accountId }) {
+        ok(row) => Json { sshHost: row.sshHost, sshPort: row.sshPort, sshUser: row.sshUser, sshKeyId: row.sshKeyId, remoteHost: row.remoteHost, remotePort: row.remotePort }
+        err(_) => jsonValue(null)
+    }
+}
+
+export func saveTunnel(path: string, accountId: string, tunnel: Json) bool {
+    rows := records<SavedTunnel>(path)
+    return rows.ensure() && rows.insert({
+        accountId, sshHost: tunnel.text("sshHost"), sshPort: tunnel.num("sshPort"), sshUser: tunnel.text("sshUser"), sshKeyId: tunnel.text("sshKeyId"),
+        remoteHost: tunnel.text("remoteHost"), remotePort: tunnel.num("remotePort")
+    })
+}
+
+export func forgetTunnel(path: string, accountId: string) { _gone := records<SavedTunnel>(path).delete({ accountId }) }

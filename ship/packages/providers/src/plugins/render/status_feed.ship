@@ -1,0 +1,91 @@
+import { jsonValue, readJson } from "std/json"
+import { findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+func statusPageUrl() string { return "https://status.render.com" }
+
+func regionForGroup(groupId: string) string {
+    if groupId == "4r7rv784cclm" { return "oregon" }
+    if groupId == "wtb4wdj1f07v" { return "frankfurt" }
+    if groupId == "kvx5yy599tcf" { return "ohio" }
+    if groupId == "p33qq70rxmjr" { return "singapore" }
+    if groupId == "zzg2x8rs797p" { return "virginia" }
+    return ""
+}
+
+func regionalTypes(component: string) string[] {
+    if component == "Web Services" { return ["service"] }
+    if component == "Web Services - Free Tier" { return ["service"] }
+    if component == "Cron Jobs" { return ["service"] }
+    if component == "Background Workers" { return ["service"] }
+    if component == "Builds and Deploys" { return ["service", "deploy"] }
+    if component == "Autoscaling" { return ["service"] }
+    if component == "PostgreSQL" { return ["postgres"] }
+    if component == "Redis" { return ["key-value"] }
+    if component == "Key Value" { return ["key-value"] }
+    return []
+}
+
+func globalTypes(component: string) string[] {
+    if component == "Static Sites" { return ["service"] }
+    if component == "Custom Domains" { return ["custom-domain"] }
+    if component == "One-Off Jobs" { return ["job"] }
+    return []
+}
+
+export func mapComponent(name: string) Json {
+    matches := findMatches("^([a-z]+): (.+)$", "", name).list()
+    if matches.length > 0 && matches[0].list().length >= 3 {
+        region := matches[0].list()[1].asText()
+        component := matches[0].list()[2].asText()
+        types := regionalTypes(component)
+        var out = Json {
+            regions: [region],
+            services: [component]
+        }
+        if types.length > 0 { out = out.set("resourceTypes", jsonValue(types)) }
+        return out
+    }
+    if includes(["Render Dashboard", "Render Platform API", "Render REST API"], name) {
+        return Json { services: [name], providerWide: true }
+    }
+    gTypes := globalTypes(name)
+    if gTypes.length > 0 {
+        return Json { services: [name], resourceTypes: gTypes }
+    }
+    if name == "Render Website" {
+        return jsonValue(null)
+    }
+    return Json { services: [name] }
+}
+
+export func regionalizeBody(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() != "object" { return body }
+    if parsed.get("incidents").kind() != "array" { return parsed.encode() }
+    var newIncidents: Json[] = []
+    for inc in parsed.rows("incidents") {
+        if inc.kind() != "object" || inc.get("components").kind() != "array" {
+            newIncidents.push(inc)
+            continue
+        }
+        var newComps: Json[] = []
+        for c in inc.rows("components") {
+            gid := c.text("group_id")
+            region := gid != "" ? regionForGroup(gid) : ""
+            cName := c.text("name")
+            if region != "" && cName != "" {
+                newComps.push(c.set("name", jsonValue(region + ": " + cName)))
+            } else {
+                newComps.push(c)
+            }
+        }
+        newIncidents.push(inc.set("components", jsonValue(newComps)))
+    }
+    return parsed.set("incidents", jsonValue(newIncidents)).encode()
+}
+
+export func parseRenderStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(regionalizeBody(body), statusPageUrl(), mapComponent)
+}

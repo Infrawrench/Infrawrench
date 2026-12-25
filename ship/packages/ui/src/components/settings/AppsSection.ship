@@ -1,0 +1,52 @@
+import { configurableProducts, isProductDisabled } from "@infrawrench/ship-ui-core/products"
+import { SettingsHost, readSettings } from "./operations"
+import { missingConnections, missingNotice } from "./appPolicy"
+
+export func AppsSection(host: SettingsHost, disabledProducts: string[], canEdit: bool, saving: bool, issue: string,
+    onToggleProduct: (productId: string) => void) {
+    var current = ""
+    var missing = Json {}
+    scope := host.scope
+    if current != scope {
+        current = scope; missing = Json {}
+        spawn (() => {
+            accounts := readSettings(host,"/accounts")
+            if current != scope || accounts.kind() != "array" || accounts.list().length == 0 { return }
+            plugins := readSettings(host,"/accounts/plugins")
+            if current == scope && plugins.kind() == "array" { missing = missingConnections(accounts,plugins) }
+        })()
+    }
+    products := configurableProducts()
+    return (
+        <div class="flex flex-col">
+            {issue != "" ? <div role="alert" class="mb-4 px-3 py-2 text-sm text-danger border border-red-900/50 bg-red-950/20 rounded-lg whitespace-normal">{issue}</div> : null}
+            {!canEdit ? <p class="mb-4 text-xs text-on-surface-muted">Only owners and admins can change which apps are on.</p> : null}
+            <div class="border border-border rounded-xl bg-surface-raised/50 overflow-hidden flex flex-col">
+                {products.map((prod,index) => (
+                    <div class={"flex items-center justify-between gap-3 px-4 py-3 " + (index + 1 == products.length ? "" : "border-b border-border")}>
+                        <div class="flex items-center gap-3 min-w-0 flex-1">
+                            <div class="size-9 shrink-0 rounded-lg bg-surface-overlay flex items-center justify-center">
+                                <icon name={prod.id} class={"size-4.5 " + prod.tintClass} />
+                            </div>
+                            <div class="flex flex-col min-w-0 flex-1">
+                                <span class="text-sm font-medium text-on-surface">{prod.name}</span>
+                                <span class="mt-0.5 text-xs text-on-surface-muted whitespace-normal">{prod.tagline}</span>
+                                {!isProductDisabled(disabledProducts,prod.id) && missing.num(prod.id) > 0 ? (
+                                    <p class="mt-1 text-xs text-warning whitespace-normal">{missingNotice(missing.num(prod.id))}</p>
+                                ) : null}
+                            </div>
+                        </div>
+                        <button id={"app-toggle-" + prod.id} role="switch" ariaLabel={prod.name} ariaChecked={!isProductDisabled(disabledProducts,prod.id)}
+                            disabled={!canEdit || saving}
+                            class={!isProductDisabled(disabledProducts,prod.id)
+                                ? "w-9 h-5 rounded-full bg-accent px-1.5 flex items-center justify-end shrink-0 disabled:opacity-50"
+                                : "w-9 h-5 rounded-full bg-surface-sunken border border-border-strong px-1 flex items-center justify-start shrink-0 disabled:opacity-50"}
+                            onClick={() => { if canEdit && !saving { onToggleProduct(prod.id) } }}>
+                            <span class={isProductDisabled(disabledProducts,prod.id) ? "size-3.5 rounded-full bg-on-surface-muted" : "size-3.5 rounded-full bg-on-accent"} />
+                        </button>
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}

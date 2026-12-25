@@ -1,0 +1,437 @@
+import { Bytes, fromBase64, noBytes } from "std/bytes"
+import { dict, includes, sorted, compareText } from "std/collections"
+import { eprintln } from "std/io"
+import { HttpReply, HttpRequest, httpSocket } from "std/http"
+import { jsonValue, readJson } from "std/json"
+import { TcpConn, TcpListener, classifyIp, isIpv4, isIpv6, listenTcp, tcpRead, tcpWrite } from "std/net"
+import { testPattern } from "std/regex"
+import { endsWith, indexOf, len, split, startsWith, stripPrefix, stripSuffix, substring, toLower, trim } from "std/str"
+import { Oneshot, awaitOneshotTimeout, createTickLoop, oneshot } from "std/sync"
+import { now, sleep } from "std/time"
+import { WebSocket } from "std/ws"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { installedPlugin } from "@infrawrench/ship-providers/registry"
+import { buildAad } from "std/crypto"
+import { currentUnixSec, isoAt, keyedHash } from "./auth"
+import { endpointOf } from "@infrawrench/ship-providers/drivers/endpoints"
+import { findRow, openSecret, rowsOrLog } from "./found"
+import { ApiServices } from "./types"
+
+// A bastion is a small program on a customer's machine that connects to this
+// server and opens connections for it, so that a provider sees the customer's
+// address. It carries streams over one WebSocket. TLS is between this server
+// and the provider: the bastion only passes bytes on.
+//
+// The program holds one connection, to one instance of this server. Another
+// instance cannot use it.
+
+const PROTOCOL = 1
+const HEARTBEAT = 25000
+const FULL = 1048576
+const ROOM = 262144
+const OPEN_MS = 30000
+const HASHED_FOR = "bastion-agent"
+const PUBLIC_ONLY = "public:"
+
+struct Stream {
+    conn: TcpConn
+    // Pieces still being passed on, and whether more will come.
+    passing: number
+    ended: bool
+}
+
+struct Door {
+    listener: TcpListener
+    host: string
+    // Why the last connection through it could not be opened.
+    problem: string
+}
+
+struct Agent {
+    bastionId: string
+    socket: WebSocket
+    allow: string[]
+    next: number
+    waiting: Dict<Oneshot>
+    streams: Dict<Stream>
+    doors: Dict<Door>
+    seen: number
+    over: bool
+}
+
+const agents = dict<Agent | null>()
+
+export func bastionConnected(bastionId: string) bool { return agents.has(bastionId) }
+
+// ------------------------------------------------------------- what it may reach
+
+func isAddress(host: string) bool { return isIpv4(host) || isIpv6(host) || testPattern("^[0-9.]+$", "", host) }
+
+// The host in something written as an address, or "" when it is not one that
+// may be reached over the internet.
+func hostWritten(written: string) string {
+    mark := indexOf(written, "://")
+    if mark > 0 && toLower(substring(written, 0, mark)) == "unix" { return "" }
+    to := endpointOf("https://" + (mark > 0 ? substring(written, mark + 3, len(written)) : written), ["https"], 443)
+    if to.problem != "" { return "" }
+    host := toLower(to.host)
+    if isAddress(host) { return classifyIp(host) == "public" ? host : "" }
+    named := testPattern("^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)+\\.?$", "", host)
+    return named && !endsWith(host, ".localhost") ? host : ""
+}
+
+// The hosts an account's own fields name, for a provider the customer runs.
+func ownHosts(manifest: Json, credentials: Json) string[] {
+    var out: string[] = []
+    for field in manifest.rows("credentialFields") {
+        if !field.flag("providerHost") || field.flag("sensitive") { continue }
+        for written in split(credentials.text(field.text("key")), ",") {
+            host := trim(written) != "" ? hostWritten(trim(written)) : ""
+            if host == "" { continue }
+            if !includes(out, host) { out.push(host) }
+            wide := "*." + host
+            if field.flag("providerHostSubdomains") && !isAddress(host) && split(stripSuffix(host, "."), ".").length >= 3 && !includes(out, wide) { out.push(wide) }
+        }
+    }
+    return out
+}
+
+// Everything one account may reach through a bastion.
+export func accountHosts(manifest: Json, credentials: Json) string[] {
+    var out: string[] = []
+    for host in manifest.rows("egressHosts") { out.push(host.asText()) }
+    for host in ownHosts(manifest, credentials) { out.push(PUBLIC_ONLY + host) }
+    return out
+}
+
+// An entry a customer wrote only covers public names.
+func publicEntryMatches(host: string, entry: string) bool {
+    if !startsWith(entry, "*.") { return host == entry }
+    base := substring(entry, 2, len(entry))
+    labels := split(stripSuffix(base, "."), ".")
+    if labels.length < 3 || testPattern("^([0-9]+|0x[0-9a-f]*)$", "", labels[labels.length - 1]) { return false }
+    for label in labels { if !testPattern("^[a-z0-9_-]+$", "", label) { return false } }
+    if isAddress(host) || !endsWith(host, "." + base) { return false }
+    return testPattern("^[a-z0-9_-]+$", "", substring(host, 0, len(host) - len(base) - 1))
+}
+
+export func hostAllowed(host: string, entries: string[]) bool {
+    name := toLower(host)
+    for written in entries {
+        entry := toLower(written)
+        if startsWith(entry, PUBLIC_ONLY) {
+            if publicEntryMatches(name, stripPrefix(entry, PUBLIC_ONLY)) && (!isAddress(name) || classifyIp(name) == "public") { return true }
+        } else if startsWith(entry, "*.") {
+            if endsWith(name, substring(entry, 1, len(entry))) { return true }
+        } else if name == entry { return true }
+    }
+    return false
+}
+
+// What any account on a bastion may reach.
+func allowed(services: ApiServices, bastionId: string) string[] {
+    var out: string[] = []
+    for row in rowsOrLog(services.db, "[bastion] accounts", "SELECT id, plugin_id, encrypted_credentials, credentials_iv FROM accounts WHERE bastion_id = $1 AND deleted_at IS NULL", [jsonValue(bastionId)]) {
+        manifest := manifestOf(services, row.text("plugin_id"))
+        var credentials = Json {}
+        for field in manifest.rows("credentialFields") {
+            if !field.flag("providerHost") { continue }
+            opened := openSecret(row.text("encrypted_credentials"), row.text("credentials_iv"), services.encryptionKey, buildAad("account", row.text("id"), "credentials"))
+            if opened.problem != "" { eprintln("[bastion] reading the configured host of account " + row.text("id") + " failed: " + opened.problem) }
+            credentials = opened.problem == "" ? readJson(opened.text) : credentials
+            break
+        }
+        for host in accountHosts(manifest, credentials) { if !includes(out, host) { out.push(host) } }
+    }
+    return sorted(out, compareText)
+}
+
+func manifestOf(services: ApiServices, pluginId: string) Json {
+    if services.plugins != null {
+        given := services.plugins
+        if given.has(pluginId) {
+            return match given.getOr(pluginId, null) {
+                plugin: Plugin => plugin.manifest,
+                _ => Json {},
+            }
+        }
+    }
+    return match installedPlugin(pluginId) {
+        plugin: Plugin => plugin.manifest,
+        _ => Json {},
+    }
+}
+
+// After an account joined, left or changed. The program learns of it when it
+// next connects, so it is asked to do that at once.
+export func bastionChanged(services: ApiServices, bastionId: string) void {
+    match agents.getOr(bastionId, null) {
+        agent: Agent => {
+            agent.allow = allowed(services, bastionId)
+            greet(agent)
+        },
+        _ => {},
+    }
+}
+
+// ------------------------------------------------------------- the connection
+
+func tell(agent: Agent, message: Json) void { _sent := agent.socket.send(message.encode()) }
+
+func greet(agent: Agent) void {
+    tell(agent, Json { op: "hello", protocolVersion: PROTOCOL, allowlist: agent.allow, heartbeatMs: HEARTBEAT })
+}
+
+// Which bastion a request comes from, or {}.
+func bastionAsking(services: ApiServices, req: HttpRequest) Json {
+    header := req.header("authorization")
+    token := startsWith(header, "Bearer ") ? trim(stripPrefix(header, "Bearer ")) : ""
+    if token == "" { return Json {} }
+    row := findRow(services.db, "SELECT id, organization_id FROM bastion_vms WHERE hashed_token = $1 AND revoked_at IS NULL", [jsonValue(keyedHash(token, HASHED_FOR, services))]).row
+    return row.present() ? row : Json {}
+}
+
+func dropped(agent: Agent) void {
+    if agent.over { return }
+    agent.over = true
+    match agents.getOr(agent.bastionId, null) {
+        held: Agent => { if held.over { agents.remove(agent.bastionId) } },
+        _ => {},
+    }
+    for key in agent.doors.keys() {
+        match agent.doors.getOr(key, null) {
+            door: Door => door.listener.close(),
+            _ => {},
+        }
+    }
+    for id in agent.waiting.keys() { settle(agent, id, "agent disconnected") }
+    for id in agent.streams.keys() { finished(agent, id) }
+    agent.socket.close()
+}
+
+export func dropBastion(bastionId: string) void {
+    match agents.getOr(bastionId, null) {
+        agent: Agent => dropped(agent),
+        _ => {},
+    }
+}
+
+func watch(agent: Agent) void {
+    for !agent.over {
+        sleep(HEARTBEAT)
+        if agent.over { return }
+        if now() - agent.seen > HEARTBEAT * 2 { return dropped(agent) }
+        tell(agent, Json { op: "ping" })
+    }
+}
+
+func settle(agent: Agent, id: string, problem: string) void {
+    match agent.waiting.getOr(id, null) {
+        asked: Oneshot => {
+            agent.waiting.remove(id)
+            _told := asked.resolve(Json { problem })
+        },
+        _ => {},
+    }
+}
+
+// Close a stream's own end once everything that came for it has been passed on.
+func finished(agent: Agent, id: string) void {
+    match agent.streams.getOr(id, null) {
+        stream: Stream => {
+            stream.ended = true
+            agent.streams.remove(id)
+            if stream.passing == 0 { stream.conn.close() }
+        },
+        _ => {},
+    }
+}
+
+func passIn(agent: Agent, id: string, data: Bytes) void {
+    match agent.streams.getOr(id, null) {
+        stream: Stream => {
+            stream.passing = stream.passing + 1
+            sent := match tcpWrite(stream.conn, data) {
+                ok(_) => true,
+                err(_) => false,
+            }
+            stream.passing = stream.passing - 1
+            if !sent || (stream.ended && stream.passing == 0) { stream.conn.close() }
+        },
+        _ => {},
+    }
+}
+
+func heard(services: ApiServices, agent: Agent, message: Json) void {
+    agent.seen = now()
+    op := message.text("op")
+    id := "" + message.num("streamId")
+    if op == "data" { return passIn(agent, id, fromBase64(message.text("data"))) }
+    if op == "opened" { return settle(agent, id, "") }
+    if op == "open-failed" {
+        settle(agent, id, message.text("reason") != "" ? message.text("reason") : "refused")
+        return finished(agent, id)
+    }
+    if op == "close" { return finished(agent, id) }
+    if op == "ping" { return tell(agent, Json { op: "pong" }) }
+    if op == "agent-info" {
+        _noted := rowsOrLog(services.db, "[bastion] agent-info", "UPDATE bastion_vms SET agent_version = $1, last_seen_at = $2 WHERE id = $3 RETURNING id", [jsonValue(message.text("agentVersion")), jsonValue(isoAt(currentUnixSec(services))), jsonValue(agent.bastionId)])
+    }
+}
+
+export func bastionConnection(services: ApiServices, req: HttpRequest) HttpReply | null {
+    asking := bastionAsking(services, req)
+    bastionId := asking.text("id")
+    if bastionId == "" { return null }
+    var held: Agent[] = []
+    return httpSocket(
+        (socket: WebSocket) => {
+            // Held before anything is looked up: the agent speaks first.
+            var none: string[] = []
+            agent := Agent { bastionId, socket, allow: none, next: 1, waiting: dict<Oneshot | null>(), streams: dict<Stream | null>(), doors: dict<Door | null>(), seen: now(), over: false }
+            held.push(agent)
+            dropBastion(bastionId)
+            agents.put(bastionId, agent)
+            agent.allow = allowed(services, bastionId)
+            _active := rowsOrLog(services.db, "[bastion] active", "UPDATE bastion_vms SET status = 'active', last_seen_at = $1 WHERE id = $2 RETURNING id", [jsonValue(isoAt(currentUnixSec(services))), jsonValue(bastionId)])
+            greet(agent)
+            _watching := spawn watch(agent)
+        },
+        (socket: WebSocket, data: Bytes, _isText: bool) => {
+            for agent in held { heard(services, agent, readJson(data.text())) }
+        },
+        (_socket: WebSocket) => {
+            for agent in held { dropped(agent) }
+        }
+    )
+}
+
+// ------------------------------------------------------------- going through it
+
+func untold(agent: Agent, id: string) bool { return !agent.over && agent.streams.has(id) }
+
+func carry(agent: Agent, door: Door, conn: TcpConn, port: number) void {
+    number_ := agent.next
+    agent.next = number_ + 1
+    id := "" + number_
+    asked := oneshot()
+    agent.waiting.put(id, asked)
+    agent.streams.put(id, Stream { conn, passing: 0, ended: false })
+    tell(agent, Json { op: "open", streamId: number_, host: door.host, port })
+    answer := awaitOneshotTimeout(asked, OPEN_MS)
+    agent.waiting.remove(id)
+    door.problem = answer.present() ? answer.text("problem") : "the bastion did not answer"
+    if door.problem != "" {
+        if untold(agent, id) { tell(agent, Json { op: "close", streamId: number_ }) }
+        agent.streams.remove(id)
+        return
+    }
+    for untold(agent, id) {
+        var more = noBytes()
+        var idle = false
+        match tcpRead(conn, 65536) {
+            ok(part) => { more = part },
+            err(e) => { idle = e.code == "TIMEOUT" },
+        }
+        if idle { continue }
+        if !more.present() || more.size() == 0 { break }
+        if agent.socket.bufferedAmount() > FULL {
+            for !agent.over && agent.socket.bufferedAmount() > ROOM { sleep(50) }
+        }
+        tell(agent, Json { op: "data", streamId: number_, "data": more.base64() })
+    }
+    if untold(agent, id) {
+        agent.streams.remove(id)
+        tell(agent, Json { op: "close", streamId: number_ })
+    }
+}
+
+export struct Through {
+    // A port of this machine that leads to the host, and is only good now.
+    port: number
+    problem: string
+}
+
+func through(port: number, problem: string) Through { return Through { port, problem } }
+
+func refusal(bastionId: string, reason: string) string { return "Bastion " + bastionId + " refused to open stream: " + reason }
+
+export func throughBastion(bastionId: string, host: string, port: number, entries: string[]) Through {
+    if !hostAllowed(host, entries) { return through(0, refusal(bastionId, host + " is not allowed for this account: it is neither one of the plugin's hosts nor the account's own")) }
+    return match agents.getOr(bastionId, null) {
+        agent: Agent => doorOf(agent, host, port),
+        _ => through(0, "Bastion " + bastionId + " is offline. Start the agent to restore connectivity."),
+    }
+}
+
+func doorOf(agent: Agent, host: string, port: number) Through {
+    if !hostAllowed(host, agent.allow) { return through(0, refusal(agent.bastionId, "destination not allowlisted: " + host + ":" + port)) }
+    key := toLower(host) + ":" + port
+    return match agent.doors.getOr(key, null) {
+        door: Door => through(door.listener.port(), ""),
+        _ => newDoor(agent, key, host, port),
+    }
+}
+
+func newDoor(agent: Agent, key: string, host: string, port: number) Through {
+    var held: Door[] = []
+    return match listenTcp("127.0.0.1", 0, Json { timeoutMs: 60000 }, (conn: TcpConn) => {
+        for door in held { carry(agent, door, conn, port) }
+    }) {
+        err(e) => through(0, e.message),
+        ok(listener) => {
+            door := Door { listener, host, problem: "" }
+            held.push(door)
+            // Two asking at once both get one; the later one is kept.
+            agent.doors.put(key, door)
+            if agent.over { listener.close() }
+            return through(listener.port(), "")
+        },
+    }
+}
+
+// Why the last connection to a host failed, in words for the customer.
+export func bastionProblem(bastionId: string, host: string, port: number) string {
+    return match agents.getOr(bastionId, null) {
+        agent: Agent => match agent.doors.getOr(toLower(host) + ":" + port, null) {
+            door: Door => door.problem != "" ? refusal(bastionId, explained(agent, host, door.problem)) : "",
+            _ => "",
+        },
+        _ => "Bastion " + bastionId + " is offline. Start the agent to restore connectivity.",
+    }
+}
+
+func explained(agent: Agent, host: string, problem: string) string {
+    own := includes(agent.allow, PUBLIC_ONLY + toLower(host))
+    return own && startsWith(problem, "destination not allowlisted") ? "the agent refused " + host + ", a host this account configured. Update the bastion agent to the latest image, which can reach it" : problem
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func an_account_reaches_its_providers_hosts_and_its_own() {
+        manifest := Json { egressHosts: ["api.example.com", "*.amazonaws.com"], credentialFields: [
+            Json { key: "url", providerHost: true, providerHostSubdomains: true }, Json { key: "secret", providerHost: true, sensitive: true }
+        ] }
+        hosts := accountHosts(manifest, Json { url: "https://user:pw@Grafana.Corp.example.org:8443/x, 10.0.0.5, unix:///run/x, localhost", secret: "leak.example.net" })
+        assertEq(hosts.length, 4)
+        for host in ["API.example.com", "s3.eu-west-1.amazonaws.com", "grafana.corp.example.org", "a.grafana.corp.example.org"] { assert(hostAllowed(host, hosts), host) }
+        for host in ["example.com", "amazonaws.com", "evil-amazonaws.com", "10.0.0.5", "localhost", "leak.example.net", "a.b.grafana.corp.example.org", "corp.example.org", ""] { assert(!hostAllowed(host, hosts), host) }
+    }
+
+    [test]
+    func a_host_a_customer_wrote_has_to_be_public() {
+        for entry in ["public:10.0.0.1", "public:127.0.0.1", "public:169.254.169.254", "public:::1"] { assert(!hostAllowed(stripPrefix(entry, "public:"), [entry]), entry) }
+        assert(hostAllowed("8.8.8.8", ["public:8.8.8.8"]), "public")
+        assert(!hostAllowed("a.example.com", ["public:*.example.com"]), "too wide")
+        assert(!hostAllowed("a.1.2.3", ["public:*.1.2.3"]), "an address")
+    }
+
+    [test]
+    func nothing_goes_through_a_bastion_that_is_not_there() {
+        assertEq(throughBastion("none", "api.example.com", 443, ["api.example.com"]).problem, "Bastion none is offline. Start the agent to restore connectivity.")
+        assert(throughBastion("none", "other.example.com", 443, ["api.example.com"]).port == 0, "refused")
+    }
+}

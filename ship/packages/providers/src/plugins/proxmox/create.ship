@@ -1,0 +1,887 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    trim, split, join, len, substring, toLower, toUpper, replace
+} from "std/str"
+import { finite, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { Dict, dict, includes, sorted, compareText } from "std/collections"
+import { findMatches } from "std/regex"
+import { pveGet, pvePost, pvePut, pveWaitForTask } from "./api"
+import { truthy } from "./mappers"
+import {
+    rtVm,
+    rtCt,
+    rtBackupJob,
+    rtPool,
+    rtHaResource,
+    rtHaRule,
+    rtFwRule,
+    rtSecurityGroup,
+    rtFwAlias,
+    rtIpset,
+    seg
+} from "./constants"
+import {
+    clusterResources,
+    invalidateCache,
+    locateGuest,
+    guestPath,
+    storagesWithContent,
+    storageContent,
+    makePveInstance
+} from "./helpers"
+import { firewallRuleFields } from "./render"
+
+func opt(id: string, label: string, description: string) Json {
+    var o = Json { id, label: label != "" ? label : id }
+    if description != "" { o = o.set("description", jsonValue(description)) }
+    return o
+}
+
+func yesNoField(key: string, label: string, defVal: string, description: string, showWhen: Json) Json {
+    var field = Json {
+        key,
+        label,
+        kind: "select",
+        required: false,
+        defaultValue: defVal,
+        options: [opt("true", "Yes", ""), opt("false", "No", "")]
+    }
+    if description != "" { field = field.set("description", jsonValue(description)) }
+    if showWhen.kind() == "object" { field = field.set("showWhen", showWhen) }
+    return field
+}
+
+func loadBridges(cfg: Json, http: HttpHostServices, nodes: string[]) string[] {
+    var found: string[] = []
+    for n in nodes {
+        res := pveGet(cfg, http, "/nodes/" + seg(n) + "/network", Json { "type": "any_bridge" })
+        if !res.flag("ok") || res.get("data").kind() != "array" { continue }
+        for b in res.get("data").list() {
+            iface := b.text("iface")
+            if iface != "" && !includes(found, iface) { found.push(iface) }
+        }
+    }
+    return sorted(found, (a: string, b: string) => compareText(a, b))
+}
+
+func loadMediaVolumes(cfg: Json, cache: Dict<Json>, http: HttpHostServices, content: string) Json[] {
+    stRes := storagesWithContent(cfg, cache, http, content)
+    if !stRes.flag("ok") { return [] }
+    seen := dict<bool>()
+    var out: Json[] = []
+    for s in stRes.rows("stores") {
+        cRes := storageContent(cfg, http, s.text("node"), s.text("storage"), content)
+        if !cRes.flag("ok") { continue }
+        for item in cRes.rows("items") {
+            volid := item.text("volid")
+            if volid == "" || seen.has(volid) { continue }
+            seen.put(volid, true)
+            slashParts := split(volid, "/")
+            file := slashParts.length > 0 ? slashParts[slashParts.length - 1] : volid
+            famMatch := findMatches("^([a-z]+)", "i", file).list()
+            family := (famMatch.length > 0 && famMatch[0].list().length > 1) ? toLower(famMatch[0].list()[1].asText()) : "other"
+            cat := toUpper(substring(family, 0, 1)) + substring(family, 1, len(family))
+            out.push(Json {
+                id: volid,
+                label: file,
+                description: volid,
+                family,
+                category: cat
+            })
+        }
+    }
+    return sorted(out, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+}
+
+func storagesForContent(cfg: Json, cache: Dict<Json>, http: HttpHostServices, content: string) string[] {
+    stRes := storagesWithContent(cfg, cache, http, content)
+    if !stRes.flag("ok") { return [] }
+    var out: string[] = []
+    for s in stRes.rows("stores") {
+        st := s.text("storage")
+        if st != "" && !includes(out, st) { out.push(st) }
+    }
+    return out
+}
+
+export func proxmoxCreateConfig(cfg: Json, cache: Dict<Json>, http: HttpHostServices, typeId: string) Json {
+    if typeId == rtVm() || typeId == rtCt() {
+        isVm := typeId == rtVm()
+        allRes := clusterResources(cfg, cache, http)
+        all := allRes.flag("ok") ? allRes.rows("items") : []
+        nextRes := pveGet(cfg, http, "/cluster/nextid", Json {})
+        nextid := nextRes.flag("ok") ? nextRes.get("data").asText() : ""
+        poolsRes := pveGet(cfg, http, "/pools", Json {})
+        pools := (poolsRes.flag("ok") && poolsRes.get("data").kind() == "array") ? poolsRes.get("data").list() : []
+
+        var nodes: string[] = []
+        var templates: Json[] = []
+        guestKind := isVm ? "qemu" : "lxc"
+        for r in all {
+            if r.text("type") == "node" && r.text("status") == "online" && r.text("node") != "" {
+                nodes.push(r.text("node"))
+            }
+            if r.text("type") == guestKind && truthy(r.get("template")) {
+                vid := r.text("vmid")
+                tname := r.text("name") != "" ? r.text("name") : vid
+                templates.push(opt(vid, tname + " (" + vid + ")", "on " + r.text("node")))
+            }
+        }
+        nodes = sorted(nodes, (a: string, b: string) => compareText(a, b))
+        bridgeList := loadBridges(cfg, http, nodes)
+        media := loadMediaVolumes(cfg, cache, http, isVm ? "iso" : "vztmpl")
+        diskStores := storagesForContent(cfg, cache, http, isVm ? "images" : "rootdir")
+
+        var poolOpts: Json[] = [opt("", "None", "")]
+        for p in pools { poolOpts.push(opt(p.text("poolid"), p.text("poolid"), "")) }
+
+        var nodeOpts: Json[] = []
+        for n in nodes { nodeOpts.push(opt(n, n, "")) }
+        var storeOpts: Json[] = []
+        for s in diskStores { storeOpts.push(opt(s, s, "")) }
+        var bridgeOpts: Json[] = []
+        for b in bridgeList { bridgeOpts.push(opt(b, b, "")) }
+
+        sourceKey := isVm ? "iso" : "ostemplate"
+        whenTmpl := Json { fieldKey: "source", fieldValue: "template" }
+        whenSrc := Json { fieldKey: "source", fieldValue: sourceKey }
+
+        var nodeField = Json {
+            key: "node",
+            label: "Node",
+            kind: "select",
+            required: true,
+            options: nodeOpts,
+            description: "Clones from a template on local storage must stay on the template's node"
+        }
+        if nodes.length > 0 { nodeField = nodeField.set("defaultValue", jsonValue(nodes[0])) }
+
+        var vmidField = Json {
+            key: "vmid",
+            label: "VMID",
+            kind: "number",
+            required: true,
+            minValue: 100,
+            description: "Next free ID, prefilled"
+        }
+        if nextid != "" { vmidField = vmidField.set("defaultValue", jsonValue(nextid)) }
+
+        var diskStoreField = Json {
+            key: "diskStorage",
+            label: "Disk Storage",
+            kind: "select",
+            required: false,
+            options: storeOpts,
+            description: "For a template clone, only used by a full clone"
+        }
+        if diskStores.length > 0 { diskStoreField = diskStoreField.set("defaultValue", jsonValue(diskStores[0])) }
+
+        var bridgeField = Json {
+            key: "bridge",
+            label: "Network Bridge",
+            kind: "select",
+            required: true,
+            options: bridgeOpts,
+            showWhen: whenSrc
+        }
+        if includes(bridgeList, "vmbr0") {
+            bridgeField = bridgeField.set("defaultValue", jsonValue("vmbr0"))
+        } else if bridgeList.length > 0 {
+            bridgeField = bridgeField.set("defaultValue", jsonValue(bridgeList[0]))
+        }
+
+        var fields: Json[] = [
+            Json {
+                key: "source",
+                label: "Create from",
+                kind: "select",
+                required: true,
+                defaultValue: templates.length > 0 ? "template" : sourceKey,
+                options: [
+                    opt("template", isVm ? "Clone a VM template" : "Clone a container template", ""),
+                    opt(sourceKey, isVm ? "Blank VM booting an ISO" : "OS template (vztmpl)", "")
+                ]
+            },
+            Json {
+                key: "template",
+                label: "Template",
+                kind: "select",
+                required: true,
+                options: templates,
+                showWhen: whenTmpl,
+                description: templates.length > 0 ? "" : "No templates in this cluster yet. Convert a stopped guest to a template first."
+            },
+            Json {
+                key: "full",
+                label: "Clone Mode",
+                kind: "select",
+                required: true,
+                defaultValue: "false",
+                options: [
+                    opt("false", "Linked clone", "Fast; shares the template's base disks"),
+                    opt("true", "Full clone", "Independent copy of every disk")
+                ],
+                showWhen: whenTmpl
+            },
+            nodeField,
+            vmidField,
+            Json {
+                key: "name",
+                label: isVm ? "Name" : "Hostname",
+                kind: "text",
+                required: true,
+                placeholder: isVm ? "web01" : "ct01"
+            },
+            Json {
+                key: sourceKey,
+                label: isVm ? "ISO Image" : "OS Template",
+                kind: "image-picker",
+                required: true,
+                images: media,
+                showWhen: whenSrc,
+                description: media.length > 0 ? "" : "No " + (isVm ? "ISO images" : "container templates") + " found. Use \"Download from URL\" on a storage first."
+            },
+            diskStoreField,
+            Json {
+                key: "diskGb",
+                label: isVm ? "Disk Size" : "Root Disk Size",
+                kind: "disk-slider",
+                required: true,
+                minGb: isVm ? 4 : 2,
+                maxGb: 2048,
+                defaultGb: isVm ? 32 : 8,
+                stepGb: 1,
+                showWhen: whenSrc
+            },
+            Json { key: "cores", label: "CPU Cores", kind: "number", required: true, defaultValue: "2", minValue: 1, maxValue: 512 },
+            Json { key: "memoryMb", label: "Memory (MiB)", kind: "number", required: true, defaultValue: isVm ? "2048" : "1024", minValue: 16, stepValue: 256 }
+        ]
+
+        if !isVm {
+            fields.push(Json { key: "swapMb", label: "Swap (MiB)", kind: "number", required: false, defaultValue: "512", minValue: 0 })
+        }
+        fields.push(bridgeField)
+        fields.push(Json { key: "vlan", label: "VLAN Tag", kind: "number", required: false, minValue: 1, maxValue: 4094, showWhen: whenSrc })
+
+        if isVm {
+            fields.push(Json {
+                key: "ostype",
+                label: "Guest OS",
+                kind: "select",
+                required: true,
+                defaultValue: "l26",
+                options: [
+                    opt("l26", "Linux 6.x/2.6 kernel", ""),
+                    opt("win11", "Windows 11/2022/2025", ""),
+                    opt("win10", "Windows 10/2016/2019", ""),
+                    opt("other", "Other", "")
+                ],
+                showWhen: whenSrc
+            })
+            fields.push(Json {
+                key: "ciuser",
+                label: "Cloud-init User",
+                kind: "text",
+                required: false,
+                placeholder: "ubuntu",
+                showWhen: whenTmpl,
+                description: "Only for templates with a cloud-init drive"
+            })
+        } else {
+            fields.push(Json { key: "password", label: "Root Password", kind: "password", required: false, showWhen: whenSrc })
+            fields.push(yesNoField("unprivileged", "Unprivileged", "true", "", whenSrc))
+            fields.push(yesNoField("nesting", "Nesting", "true", "Needed by systemd in recent distributions", whenSrc))
+        }
+
+        var sshField = Json {
+            key: "sshPublicKey",
+            label: "SSH Key",
+            kind: "ssh-key-picker",
+            required: false,
+            description: isVm ? "Injected by cloud-init (template clones)" : "Added to root's authorized_keys"
+        }
+        if isVm { sshField = sshField.set("showWhen", whenTmpl) }
+        fields.push(sshField)
+
+        var ipModeField = Json {
+            key: "ipMode",
+            label: "IPv4",
+            kind: "select",
+            required: false,
+            defaultValue: "dhcp",
+            options: [opt("dhcp", "DHCP", ""), opt("static", "Static", "")]
+        }
+        if isVm { ipModeField = ipModeField.set("showWhen", whenTmpl) }
+        fields.push(ipModeField)
+        fields.push(Json {
+            key: "ipCidr",
+            label: "IPv4 Address (CIDR)",
+            kind: "text",
+            required: false,
+            placeholder: "192.0.2.10/24",
+            showWhen: Json { fieldKey: "ipMode", fieldValue: "static" }
+        })
+        fields.push(Json {
+            key: "gateway",
+            label: "Gateway",
+            kind: "text",
+            required: false,
+            placeholder: "192.0.2.1",
+            showWhen: Json { fieldKey: "ipMode", fieldValue: "static" }
+        })
+        fields.push(Json { key: "pool", label: "Pool", kind: "select", required: false, defaultValue: "", options: poolOpts })
+        fields.push(yesNoField("onboot", "Start at Boot", "false", "", jsonValue(null)))
+        fields.push(yesNoField("start", "Start after creation", "true", "", jsonValue(null)))
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == rtBackupJob() {
+        stores := storagesForContent(cfg, cache, http, "backup")
+        poolsRes := pveGet(cfg, http, "/pools", Json {})
+        pools := (poolsRes.flag("ok") && poolsRes.get("data").kind() == "array") ? poolsRes.get("data").list() : []
+        allRes := clusterResources(cfg, cache, http)
+        all := allRes.flag("ok") ? allRes.rows("items") : []
+        var nodes: string[] = []
+        for r in all {
+            if r.text("type") == "node" && r.text("node") != "" { nodes.push(r.text("node")) }
+        }
+        nodes = sorted(nodes, (a: string, b: string) => compareText(a, b))
+        var storeOpts: Json[] = []
+        for s in stores { storeOpts.push(opt(s, s, "")) }
+        var poolOpts: Json[] = []
+        for p in pools { poolOpts.push(opt(p.text("poolid"), p.text("poolid"), "")) }
+        var nodeOpts: Json[] = [opt("", "Any node", "")]
+        for n in nodes { nodeOpts.push(opt(n, n, "")) }
+
+        var storageField = Json { key: "storage", label: "Storage", kind: "select", required: true, options: storeOpts }
+        if stores.length > 0 { storageField = storageField.set("defaultValue", jsonValue(stores[0])) }
+
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "schedule",
+                        label: "Schedule",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "21:00",
+                        options: [
+                            opt("21:00", "Every day 21:00", ""),
+                            opt("2,22:30", "Every day 02:30 and 22:30", ""),
+                            opt("mon..fri 00:00", "Weekdays at midnight", ""),
+                            opt("sat 02:00", "Saturdays 02:00", ""),
+                            opt("sun 01:00", "Sundays 01:00", ""),
+                            opt("*/3:00", "Every three hours", ""),
+                            opt("monthly", "First of the month", "")
+                        ],
+                        description: "Edit the job afterwards for any systemd calendar event"
+                    },
+                    storageField,
+                    Json {
+                        key: "scope",
+                        label: "Guests",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "all",
+                        options: [
+                            opt("all", "All guests", ""),
+                            opt("selection", "Selected VMIDs", ""),
+                            opt("pool", "A pool", "")
+                        ]
+                    },
+                    Json { key: "selection", label: "VMIDs", kind: "string-list", required: false, showWhen: Json { fieldKey: "scope", fieldValue: "selection" } },
+                    Json { key: "exclude", label: "Exclude VMIDs", kind: "string-list", required: false, showWhen: Json { fieldKey: "scope", fieldValue: "all" } },
+                    Json { key: "pool", label: "Pool", kind: "select", required: false, options: poolOpts, showWhen: Json { fieldKey: "scope", fieldValue: "pool" } },
+                    Json { key: "node", label: "Only on Node", kind: "select", required: false, defaultValue: "", options: nodeOpts },
+                    Json {
+                        key: "mode",
+                        label: "Mode",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "snapshot",
+                        options: [opt("snapshot", "Snapshot", ""), opt("suspend", "Suspend", ""), opt("stop", "Stop", "")]
+                    },
+                    Json {
+                        key: "compress",
+                        label: "Compression",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "zstd",
+                        options: [opt("zstd", "ZSTD", ""), opt("lzo", "LZO", ""), opt("gzip", "GZIP", ""), opt("0", "None", "")]
+                    },
+                    Json { key: "pruneBackups", label: "Retention", kind: "text", required: false, placeholder: "keep-daily=7,keep-weekly=4", description: "Empty uses the storage's retention" },
+                    Json { key: "notesTemplate", label: "Notes Template", kind: "text", required: false, defaultValue: "{{guestname}}" },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false },
+                    yesNoField("enabled", "Enabled", "true", "", jsonValue(null))
+                ]
+            }
+        }
+    }
+
+    if typeId == rtPool() {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "poolid", label: "Pool ID", kind: "text", required: true, placeholder: "production" },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtHaResource() {
+        allRes := clusterResources(cfg, cache, http)
+        all := allRes.flag("ok") ? allRes.rows("items") : []
+        exRes := pveGet(cfg, http, "/cluster/ha/resources", Json {})
+        var taken: string[] = []
+        if exRes.flag("ok") && exRes.get("data").kind() == "array" {
+            for e in exRes.get("data").list() { taken.push(e.text("sid")) }
+        }
+        var guests: Json[] = []
+        for r in all {
+            rt := r.text("type")
+            if (rt != "qemu" && rt != "lxc") || truthy(r.get("template")) { continue }
+            sid := (rt == "qemu" ? "vm:" : "ct:") + r.text("vmid")
+            if includes(taken, sid) { continue }
+            gname := r.text("name") != "" ? r.text("name") : r.text("vmid")
+            guests.push(opt(sid, gname + " (" + r.text("vmid") + ")", (rt == "qemu" ? "VM" : "Container") + " on " + r.text("node")))
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "sid", label: "Guest", kind: "select", required: true, options: guests },
+                    Json {
+                        key: "state",
+                        label: "Requested State",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "started",
+                        options: [
+                            opt("started", "Started", ""),
+                            opt("stopped", "Stopped", ""),
+                            opt("disabled", "Disabled", ""),
+                            opt("ignored", "Ignored", "")
+                        ]
+                    },
+                    Json { key: "maxRestart", label: "Max Restarts", kind: "number", required: false, defaultValue: "1", minValue: 0 },
+                    Json { key: "maxRelocate", label: "Max Relocations", kind: "number", required: false, defaultValue: "1", minValue: 0 },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtHaRule() {
+        allRes := clusterResources(cfg, cache, http)
+        all := allRes.flag("ok") ? allRes.rows("items") : []
+        var nodes: string[] = []
+        for r in all {
+            if r.text("type") == "node" && r.text("node") != "" { nodes.push(r.text("node")) }
+        }
+        nodes = sorted(nodes, (a: string, b: string) => compareText(a, b))
+        haRes := pveGet(cfg, http, "/cluster/ha/resources", Json {})
+        var sampleSids: string[] = []
+        if haRes.flag("ok") && haRes.get("data").kind() == "array" {
+            for h in haRes.get("data").list() {
+                if sampleSids.length < 3 { sampleSids.push(h.text("sid")) }
+            }
+        }
+        resDesc := sampleSids.length > 0 ? "HA resource IDs, e.g. " + join(sampleSids, ", ") : "HA resource IDs like vm:100"
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "rule", label: "Rule ID", kind: "text", required: true, placeholder: "web-on-fast-nodes" },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "node-affinity",
+                        options: [
+                            opt("node-affinity", "Node affinity", "Prefer or require specific nodes"),
+                            opt("resource-affinity", "Resource affinity", "Keep resources together or apart")
+                        ]
+                    },
+                    Json { key: "resources", label: "HA Resources", kind: "string-list", required: true, description: resDesc },
+                    Json {
+                        key: "nodes",
+                        label: "Nodes",
+                        kind: "string-list",
+                        required: false,
+                        description: "node or node:priority. Nodes: " + join(nodes, ", "),
+                        showWhen: Json { fieldKey: "type", fieldValue: "node-affinity" }
+                    },
+                    Json {
+                        key: "affinity",
+                        label: "Affinity",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "positive",
+                        options: [
+                            opt("positive", "Positive (together / on these nodes)", ""),
+                            opt("negative", "Negative (apart / not on these nodes)", "")
+                        ]
+                    },
+                    yesNoField("strict", "Strict", "false", "", Json { fieldKey: "type", fieldValue: "node-affinity" }),
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtFwRule() {
+        return Json { ok: true, config: Json { fields: firewallRuleFields() } }
+    }
+
+    if typeId == rtSecurityGroup() {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "group", label: "Name", kind: "text", required: true, placeholder: "webserver", description: "Letters, digits, - and _; must start with a letter" },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtFwAlias() {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "office" },
+                    Json { key: "cidr", label: "Address / CIDR", kind: "text", required: true, placeholder: "198.51.100.0/24" },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    if typeId == rtIpset() {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "trusted" },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+
+    return Json { ok: false, error: "Proxmox plugin: " + typeId + " cannot be created" }
+}
+
+func csvList(raw: string) string {
+    var parts: string[] = []
+    for p in split(replace(raw, ",", " "), " ") {
+        t := trim(p)
+        if t != "" { parts.push(t) }
+    }
+    return join(parts, ",")
+}
+
+func ipConfig(fields: Json) string {
+    if fields.text("ipMode") == "static" && fields.text("ipCidr") != "" {
+        gw := fields.text("gateway") != "" ? ",gw=" + fields.text("gateway") : ""
+        return "ip=" + fields.text("ipCidr") + gw
+    }
+    return "ip=dhcp"
+}
+
+export func proxmoxCreateResource(
+    cfg: Json,
+    cache: Dict<Json>,
+    http: HttpHostServices,
+    typeId: string,
+    acctId: string,
+    fields: Json,
+    getResourceFn: (t: string, rid: string, a: string) => Json,
+    listResourcesFn: (t: string, a: string) => Json
+) Json {
+    var warnings: Json[] = []
+    finishCreate := (externalId: string) => {
+        invalidateCache(cache)
+        gRes := getResourceFn(typeId, acctId + ":" + typeId + ":" + externalId, acctId)
+        var resource = makePveInstance(acctId, typeId, externalId, fields.text("name") != "" ? fields.text("name") : externalId, Json {}, "", Json {})
+        if gRes.flag("ok") { resource = gRes.get("resource") }
+        return Json { ok: true, result: Json { resource, warnings } }
+    }
+
+    if typeId == rtVm() || typeId == rtCt() {
+        isVm := typeId == rtVm()
+        kind := isVm ? "qemu" : "lxc"
+        var vmid = 0
+        if fields.text("vmid") != "" {
+            vmid = parseNumber(fields.text("vmid"))
+        } else {
+            idRes := pveGet(cfg, http, "/cluster/nextid", Json {})
+            if !idRes.flag("ok") { return idRes }
+            vmid = idRes.get("data").kind() == "number" ? idRes.get("data").asNum() : parseNumber(idRes.get("data").asText())
+        }
+        node := fields.text("node")
+        name := fields.text("name")
+        start := fields.text("start") != "false"
+        sshKey := trim(fields.text("sshPublicKey"))
+
+        if fields.text("source") == "template" {
+            tmplRes := locateGuest(cfg, cache, http, fields.text("template"))
+            if !tmplRes.flag("ok") { return tmplRes }
+            tmpl := tmplRes.get("loc")
+            full := fields.text("full") == "true"
+            var cloneParams = Json { newid: vmid, full }
+            if name != "" { cloneParams = cloneParams.set(isVm ? "name" : "hostname", jsonValue(name)) }
+            if full && fields.text("diskStorage") != "" { cloneParams = cloneParams.set("storage", jsonValue(fields.text("diskStorage"))) }
+            if node != "" && node != tmpl.text("node") { cloneParams = cloneParams.set("target", jsonValue(node)) }
+            if fields.text("pool") != "" { cloneParams = cloneParams.set("pool", jsonValue(fields.text("pool"))) }
+
+            cRes := pvePost(cfg, http, guestPath(tmpl) + "/clone", cloneParams)
+            if !cRes.flag("ok") { return cRes }
+            upid := cRes.get("data").asText()
+            wRes := pveWaitForTask(cfg, http, tmpl.text("node"), upid, 170000, 2000)
+            if !wRes.flag("ok") { return wRes }
+            targetNode := node != "" ? node : tmpl.text("node")
+
+            var config = Json {}
+            if fields.text("cores") != "" { config = config.set("cores", jsonValue(fields.text("cores"))) }
+            if fields.text("memoryMb") != "" { config = config.set("memory", jsonValue(fields.text("memoryMb"))) }
+            if fields.text("onboot") == "true" { config = config.set("onboot", jsonValue(true)) }
+            if isVm {
+                if fields.text("ciuser") != "" { config = config.set("ciuser", jsonValue(fields.text("ciuser"))) }
+                if sshKey != "" { config = config.set("sshkeys", jsonValue(encodeUrlComponent(sshKey))) }
+                if fields.text("ipMode") == "static" || fields.text("ciuser") != "" || sshKey != "" {
+                    config = config.set("ipconfig0", jsonValue(ipConfig(fields)))
+                }
+            } else if fields.text("ipMode") == "static" {
+                warnings.push(Json {
+                    code: "ct-ip",
+                    message: "Static addressing is not applied to a container clone; edit its network in Proxmox VE."
+                })
+            }
+
+            if !wRes.flag("finished") {
+                warnings.push(Json {
+                    code: "clone-running",
+                    message: "The clone is still running in Proxmox VE. CPU, memory and cloud-init settings were not applied and it was not started; edit it once the clone task finishes."
+                })
+                return finishCreate("" + vmid)
+            }
+            path := "/nodes/" + seg(targetNode) + "/" + kind + "/" + vmid
+            if config.keys().length > 0 {
+                putRes := pvePut(cfg, http, path + "/config", config)
+                if !putRes.flag("ok") {
+                    warnings.push(Json { code: "post-clone", message: "Cloned, but configuring it failed: " + putRes.text("error") })
+                    return finishCreate("" + vmid)
+                }
+            }
+            if start {
+                stRes := pvePost(cfg, http, path + "/status/start", Json {})
+                if !stRes.flag("ok") {
+                    warnings.push(Json { code: "post-clone", message: "Cloned, but configuring it failed: " + stRes.text("error") })
+                }
+            }
+            return finishCreate("" + vmid)
+        }
+
+        if node == "" { return Json { ok: false, status: 400, error: "Pick a node." } }
+        storage := fields.text("diskStorage")
+        if storage == "" { return Json { ok: false, status: 400, error: "Pick a storage for the disk." } }
+        rawDisk := parseNumber(fields.text("diskGb"))
+        diskSize := finite(rawDisk) && rawDisk > 0 ? rawDisk : (isVm ? 32 : 8)
+        vlan := fields.text("vlan") != "" ? ",tag=" + fields.text("vlan") : ""
+        bridge := fields.text("bridge") != "" ? fields.text("bridge") : "vmbr0"
+        var upid = ""
+        if isVm {
+            iso := fields.text("iso")
+            var params = Json {
+                vmid,
+                cores: fields.text("cores") != "" ? fields.text("cores") : "2",
+                sockets: 1,
+                memory: fields.text("memoryMb") != "" ? fields.text("memoryMb") : "2048",
+                ostype: fields.text("ostype") != "" ? fields.text("ostype") : "l26",
+                scsihw: "virtio-scsi-single",
+                scsi0: storage + ":" + diskSize + ",iothread=1",
+                net0: "virtio,bridge=" + bridge + vlan,
+                boot: "order=scsi0" + (iso != "" ? ";ide2" : "") + ";net0",
+                agent: "1",
+                start
+            }
+            if name != "" { params = params.set("name", jsonValue(name)) }
+            if iso != "" { params = params.set("ide2", jsonValue(iso + ",media=cdrom")) }
+            if fields.text("pool") != "" { params = params.set("pool", jsonValue(fields.text("pool"))) }
+            if fields.text("onboot") == "true" { params = params.set("onboot", jsonValue(true)) }
+            cRes := pvePost(cfg, http, "/nodes/" + seg(node) + "/qemu", params)
+            if !cRes.flag("ok") { return cRes }
+            upid = cRes.get("data").asText()
+        } else {
+            if fields.text("ostemplate") == "" { return Json { ok: false, status: 400, error: "Pick an OS template." } }
+            net := "name=eth0,bridge=" + bridge + vlan + "," + ipConfig(fields)
+            var params = Json {
+                vmid,
+                ostemplate: fields.text("ostemplate"),
+                rootfs: storage + ":" + diskSize,
+                memory: fields.text("memoryMb") != "" ? fields.text("memoryMb") : "512",
+                swap: fields.text("swapMb") != "" ? fields.text("swapMb") : "512",
+                net0: net,
+                unprivileged: fields.text("unprivileged") != "false",
+                start
+            }
+            if name != "" { params = params.set("hostname", jsonValue(name)) }
+            if fields.text("cores") != "" { params = params.set("cores", jsonValue(fields.text("cores"))) }
+            if fields.text("password") != "" { params = params.set("password", jsonValue(fields.text("password"))) }
+            if sshKey != "" { params = params.set("ssh-public-keys", jsonValue(sshKey)) }
+            if fields.text("nesting") != "false" { params = params.set("features", jsonValue("nesting=1")) }
+            if fields.text("pool") != "" { params = params.set("pool", jsonValue(fields.text("pool"))) }
+            if fields.text("onboot") == "true" { params = params.set("onboot", jsonValue(true)) }
+            cRes := pvePost(cfg, http, "/nodes/" + seg(node) + "/lxc", params)
+            if !cRes.flag("ok") { return cRes }
+            upid = cRes.get("data").asText()
+        }
+        wRes := pveWaitForTask(cfg, http, node, upid, 170000, 2000)
+        if !wRes.flag("ok") { return wRes }
+        if !wRes.flag("finished") {
+            warnings.push(Json {
+                code: "create-running",
+                message: "Proxmox VE is still creating the guest; it will appear once the task finishes."
+            })
+        }
+        return finishCreate("" + vmid)
+    }
+
+    if typeId == rtBackupJob() {
+        scope := fields.text("scope") != "" ? fields.text("scope") : "all"
+        schedule := fields.text("schedule") != "" ? fields.text("schedule") : "21:00"
+        var params = Json {
+            schedule,
+            storage: fields.text("storage"),
+            mode: fields.text("mode") != "" ? fields.text("mode") : "snapshot",
+            compress: fields.text("compress") != "" ? fields.text("compress") : "zstd",
+            enabled: fields.text("enabled") != "false"
+        }
+        if scope == "all" {
+            params = params.set("all", jsonValue(true))
+            ex := csvList(fields.text("exclude"))
+            if ex != "" { params = params.set("exclude", jsonValue(ex)) }
+        } else if scope == "selection" {
+            params = params.set("vmid", jsonValue(csvList(fields.text("selection"))))
+        } else if scope == "pool" {
+            params = params.set("pool", jsonValue(fields.text("pool")))
+        }
+        if fields.text("node") != "" { params = params.set("node", jsonValue(fields.text("node"))) }
+        if fields.text("pruneBackups") != "" { params = params.set("prune-backups", jsonValue(fields.text("pruneBackups"))) }
+        if fields.text("notesTemplate") != "" { params = params.set("notes-template", jsonValue(fields.text("notesTemplate"))) }
+        if fields.text("comment") != "" { params = params.set("comment", jsonValue(fields.text("comment"))) }
+
+        cRes := pvePost(cfg, http, "/cluster/backup", params)
+        if !cRes.flag("ok") { return cRes }
+        invalidateCache(cache)
+        jobsRes := listResourcesFn(rtBackupJob(), acctId)
+        if !jobsRes.flag("ok") { return jobsRes }
+        jobs := jobsRes.rows("items")
+        var idx = jobs.length - 1
+        for idx >= 0 {
+            j := jobs[idx]
+            jf := j.get("fields")
+            if jf.text("schedule") == schedule && jf.text("storage") == fields.text("storage") && (fields.text("comment") == "" || jf.text("comment") == fields.text("comment")) {
+                return Json { ok: true, result: Json { resource: j, warnings } }
+            }
+            idx = idx - 1
+        }
+        return Json { ok: false, status: 500, error: "Backup job was created but could not be read back." }
+    }
+
+    if typeId == rtPool() {
+        if fields.text("poolid") == "" { return Json { ok: false, status: 400, error: "A pool ID is required." } }
+        var params = Json { poolid: fields.text("poolid") }
+        if fields.text("comment") != "" { params = params.set("comment", jsonValue(fields.text("comment"))) }
+        cRes := pvePost(cfg, http, "/pools", params)
+        if !cRes.flag("ok") { return cRes }
+        return finishCreate(fields.text("poolid"))
+    }
+
+    if typeId == rtHaResource() {
+        if fields.text("sid") == "" { return Json { ok: false, status: 400, error: "Pick a guest." } }
+        var params = Json {
+            sid: fields.text("sid"),
+            state: fields.text("state") != "" ? fields.text("state") : "started"
+        }
+        if fields.text("maxRestart") != "" { params = params.set("max_restart", jsonValue(fields.text("maxRestart"))) }
+        if fields.text("maxRelocate") != "" { params = params.set("max_relocate", jsonValue(fields.text("maxRelocate"))) }
+        if fields.text("comment") != "" { params = params.set("comment", jsonValue(fields.text("comment"))) }
+        cRes := pvePost(cfg, http, "/cluster/ha/resources", params)
+        if !cRes.flag("ok") { return cRes }
+        return finishCreate(fields.text("sid"))
+    }
+
+    if typeId == rtHaRule() {
+        if fields.text("rule") == "" { return Json { ok: false, status: 400, error: "A rule ID is required." } }
+        ruleType := fields.text("type") != "" ? fields.text("type") : "node-affinity"
+        var params = Json {
+            rule: fields.text("rule"),
+            "type": ruleType,
+            resources: csvList(fields.text("resources")),
+            affinity: fields.text("affinity") != "" ? fields.text("affinity") : "positive"
+        }
+        if ruleType == "node-affinity" {
+            params = params.set("nodes", jsonValue(csvList(fields.text("nodes"))))
+            if fields.text("strict") == "true" { params = params.set("strict", jsonValue(true)) }
+        }
+        if fields.text("comment") != "" { params = params.set("comment", jsonValue(fields.text("comment"))) }
+        cRes := pvePost(cfg, http, "/cluster/ha/rules", params)
+        if !cRes.flag("ok") { return cRes }
+        return finishCreate(fields.text("rule"))
+    }
+
+    if typeId == rtFwRule() {
+        var params = Json {
+            "type": fields.text("type") != "" ? fields.text("type") : "in",
+            action: fields.text("action") != "" ? fields.text("action") : "ACCEPT",
+            enable: 1,
+            pos: 0
+        }
+        for k in ["macro", "proto", "dport", "source", "comment"] {
+            if fields.text(k) != "" { params = params.set(k, jsonValue(fields.text(k))) }
+        }
+        cRes := pvePost(cfg, http, "/cluster/firewall/rules", params)
+        if !cRes.flag("ok") { return cRes }
+        return finishCreate("0")
+    }
+
+    if typeId == rtSecurityGroup() {
+        if fields.text("group") == "" { return Json { ok: false, status: 400, error: "A name is required." } }
+        var params = Json { group: fields.text("group") }
+        if fields.text("comment") != "" { params = params.set("comment", jsonValue(fields.text("comment"))) }
+        cRes := pvePost(cfg, http, "/cluster/firewall/groups", params)
+        if !cRes.flag("ok") { return cRes }
+        return finishCreate(fields.text("group"))
+    }
+
+    if typeId == rtFwAlias() {
+        if fields.text("name") == "" || fields.text("cidr") == "" {
+            return Json { ok: false, status: 400, error: "A name and an address are required." }
+        }
+        var params = Json { name: fields.text("name"), cidr: fields.text("cidr") }
+        if fields.text("comment") != "" { params = params.set("comment", jsonValue(fields.text("comment"))) }
+        cRes := pvePost(cfg, http, "/cluster/firewall/aliases", params)
+        if !cRes.flag("ok") { return cRes }
+        return finishCreate(fields.text("name"))
+    }
+
+    if typeId == rtIpset() {
+        if fields.text("name") == "" { return Json { ok: false, status: 400, error: "A name is required." } }
+        var params = Json { name: fields.text("name") }
+        if fields.text("comment") != "" { params = params.set("comment", jsonValue(fields.text("comment"))) }
+        cRes := pvePost(cfg, http, "/cluster/firewall/ipset", params)
+        if !cRes.flag("ok") { return cRes }
+        return finishCreate(fields.text("name"))
+    }
+
+    return Json { ok: false, error: "Proxmox plugin: " + typeId + " cannot be created" }
+}

@@ -1,0 +1,453 @@
+import { jsonValue } from "std/json"
+import { trim, join, replace, substring } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { includes } from "std/collections"
+import { requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { cloudApi, chQueryAt } from "./api"
+
+func maxListPages() number { return 1000 }
+func nowIsoStr() string { return isoFromMillis(now()) }
+
+export func makeResourceId(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+export func listAll(ctx: Json, httpService: HttpHostServices, path: string) Json {
+    var out: Json[] = []
+    var cursor = ""
+    var page = 0
+    for page < maxListPages() {
+        reqPath := cursor != "" ? path + "?cursor=" + encodeUrlComponent(cursor) : path
+        res := cloudApi(ctx, httpService, "GET", reqPath, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        pageRes := requireListPage(body, "ClickHouse Cloud", path, "result")
+        if !pageRes.flag("ok") {
+            return Json { ok: false, status: 0, items: [], error: pageRes.text("error") }
+        }
+        for item in pageRes.rows("items") {
+            out.push(item)
+        }
+        nextCur := body.get("nextCursor")
+        cursor = nextCur.kind() == "string" ? nextCur.asText() : ""
+        if cursor == "" {
+            return Json { ok: true, status: 200, items: out, error: "" }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError("ClickHouse Cloud", path, out.length, maxListPages(), 0)
+    return Json { ok: false, status: 0, items: [], error: truncErr.errorMessage() }
+}
+
+export func listServices(ctx: Json, httpService: HttpHostServices, accountId: string) Json {
+    orgId := ctx.text("organizationId")
+    res := listAll(ctx, httpService, "/v1/organizations/" + orgId + "/services")
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+    }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for s in res.rows("items") {
+        sid := s.text("id")
+        var httpsHost = ""
+        var httpsPort = "8443"
+        var nativePort = "9440"
+        var mysqlHost = ""
+        for ep in s.rows("endpoints") {
+            proto := ep.text("protocol")
+            if proto == "https" && httpsHost == "" {
+                httpsHost = ep.text("host")
+                if ep.get("port").present() { httpsPort = ep.text("port") }
+            }
+            if (proto == "native" || proto == "nativesecure") && nativePort == "9440" {
+                if ep.get("port").present() { nativePort = ep.text("port") }
+            }
+            if proto == "mysql" && mysqlHost == "" {
+                mysqlHost = ep.text("host") + ":" + ep.text("port")
+            }
+        }
+        var ipSources: string[] = []
+        for entry in s.rows("ipAccessList") {
+            src := trim(entry.text("source"))
+            if src != "" { ipSources.push(src) }
+        }
+        openToInternet := includes(ipSources, "0.0.0.0/0") || includes(ipSources, "::/0")
+        sName := s.text("name")
+        createdAt := s.text("createdAt") != "" ? s.text("createdAt") : nowStr
+
+        out.push(Json {
+            id: makeResourceId(accountId, "ch-service", sid),
+            pluginId: "clickhouse",
+            resourceTypeId: "ch-service",
+            accountId,
+            displayName: sName != "" ? sName : sid,
+            fields: Json {
+                serviceId: sid,
+                name: sName,
+                state: s.text("state"),
+                provider: s.text("provider"),
+                region: s.text("region"),
+                clickhouseVersion: s.text("clickhouseVersion"),
+                tier: s.text("tier"),
+                minReplicaMemoryGb: s.num("minReplicaMemoryGb"),
+                maxReplicaMemoryGb: s.num("maxReplicaMemoryGb"),
+                numReplicas: s.num("numReplicas"),
+                idleScaling: s.flag("idleScaling"),
+                idleTimeoutMinutes: s.num("idleTimeoutMinutes"),
+                isPrimary: s.flag("isPrimary"),
+                isReadonly: s.flag("isReadonly"),
+                autoscalingMode: s.text("autoscalingMode"),
+                minReplicas: s.num("minReplicas"),
+                maxReplicas: s.num("maxReplicas"),
+                releaseChannel: s.text("releaseChannel"),
+                ipAccessList: join(ipSources, ", "),
+                openToInternet,
+                dataWarehouseId: s.text("dataWarehouseId"),
+                complianceType: s.text("complianceType"),
+                profile: s.text("profile")
+            },
+            resolvedOutputs: Json {
+                serviceId: sid,
+                host: httpsHost,
+                port: httpsPort,
+                nativePort,
+                httpUrl: httpsHost != "" ? "https://" + httpsHost + ":" + httpsPort : "",
+                connectionString: httpsHost != "" ? "clickhouse://" + httpsHost + ":" + nativePort : "",
+                mysqlHost
+            },
+            secretStates: [],
+            externalId: sid,
+            createdAt,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, status: 200, items: out, error: "" }
+}
+
+export func listDatabases(ctx: Json, httpService: HttpHostServices, accountId: string, parentServiceId: string) Json {
+    res := chQueryAt(
+        ctx,
+        httpService,
+        ctx.text("chHost"),
+        "SELECT name, engine, comment FROM system.databases ORDER BY name"
+    )
+    if !res.flag("ok") {
+        return Json { ok: false, code: res.text("code"), items: [], error: res.text("error") }
+    }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for row in res.rows("rows") {
+        name := row.text("name")
+        extId := parentServiceId + "/" + name
+        out.push(Json {
+            id: makeResourceId(accountId, "ch-database", extId),
+            pluginId: "clickhouse",
+            resourceTypeId: "ch-database",
+            accountId,
+            displayName: name,
+            parentResourceId: makeResourceId(accountId, "ch-service", parentServiceId),
+            fields: Json {
+                name,
+                engine: row.text("engine"),
+                comment: row.text("comment")
+            },
+            resolvedOutputs: Json { databaseName: name },
+            secretStates: [],
+            externalId: extId,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, code: "", items: out, error: "" }
+}
+
+export func listBackups(ctx: Json, httpService: HttpHostServices, accountId: string, serviceId: string) Json {
+    orgId := ctx.text("organizationId")
+    res := listAll(ctx, httpService, "/v1/organizations/" + orgId + "/services/" + serviceId + "/backups")
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+    }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for b in res.rows("items") {
+        bid := b.text("id")
+        startedAt := b.text("startedAt")
+        disp := startedAt != "" ? "Backup " + replace(substring(startedAt, 0, 16), "T", " ") : bid
+        sid := b.text("serviceId") != "" ? b.text("serviceId") : serviceId
+        out.push(Json {
+            id: makeResourceId(accountId, "ch-backup", bid),
+            pluginId: "clickhouse",
+            resourceTypeId: "ch-backup",
+            accountId,
+            displayName: disp,
+            parentResourceId: makeResourceId(accountId, "ch-service", serviceId),
+            fields: Json {
+                backupId: bid,
+                serviceId: sid,
+                status: b.text("status"),
+                "type": b.text("type"),
+                startedAt,
+                finishedAt: b.text("finishedAt"),
+                sizeInBytes: b.num("sizeInBytes"),
+                durationInSeconds: b.num("durationInSeconds"),
+                backupName: b.text("backupName")
+            },
+            resolvedOutputs: Json { backupId: bid },
+            secretStates: [],
+            externalId: bid,
+            createdAt: startedAt != "" ? startedAt : nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, status: 200, items: out, error: "" }
+}
+
+export func clickPipeSourceType(source: Json) string {
+    if source.kind() != "object" { return "" }
+    for k in source.keys() {
+        v := source.get(k)
+        if v.present() && v.kind() != "null" { return k }
+    }
+    return ""
+}
+
+export func clickPipeToResource(accountId: string, serviceId: string, p: Json) Json {
+    pid := p.text("id")
+    sid := p.text("serviceId") != "" ? p.text("serviceId") : serviceId
+    pName := p.text("name")
+    state := p.text("state") != "" ? p.text("state") : "Unknown"
+    dest := p.get("destination")
+    scaling := p.get("scaling")
+    nowStr := nowIsoStr()
+    createdAt := p.text("createdAt")
+    extId := sid + "/" + pid
+    return Json {
+        id: makeResourceId(accountId, "ch-clickpipe", extId),
+        pluginId: "clickhouse",
+        resourceTypeId: "ch-clickpipe",
+        accountId,
+        displayName: pName != "" ? pName : pid,
+        parentResourceId: makeResourceId(accountId, "ch-service", sid),
+        fields: Json {
+            clickPipeId: pid,
+            serviceId: sid,
+            name: pName,
+            state,
+            sourceType: clickPipeSourceType(p.get("source")),
+            destinationDatabase: dest.text("database"),
+            destinationTable: dest.text("table"),
+            replicas: scaling.num("replicas"),
+            concurrency: scaling.num("concurrency"),
+            createdAt,
+            updatedAt: p.text("updatedAt")
+        },
+        resolvedOutputs: Json { clickPipeId: pid },
+        secretStates: [],
+        externalId: extId,
+        createdAt: createdAt != "" ? createdAt : nowStr,
+        updatedAt: nowStr
+    }
+}
+
+export func listClickPipes(ctx: Json, httpService: HttpHostServices, accountId: string, serviceId: string) Json {
+    orgId := ctx.text("organizationId")
+    res := listAll(ctx, httpService, "/v1/organizations/" + orgId + "/services/" + serviceId + "/clickpipes")
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+    }
+    var out: Json[] = []
+    for p in res.rows("items") {
+        out.push(clickPipeToResource(accountId, serviceId, p))
+    }
+    return Json { ok: true, status: 200, items: out, error: "" }
+}
+
+func roleNames(assignedVal: Json, legacyRoles: string[]) string[] {
+    var names: string[] = []
+    for r in assignedVal.list() {
+        rn := r.text("roleName")
+        if rn != "" { names.push(rn) }
+    }
+    if names.length > 0 { return names }
+    var out: string[] = []
+    for lr in legacyRoles {
+        if lr != "" { out.push(lr) }
+    }
+    return out
+}
+
+func hasAdminRole(names: string[]) bool {
+    for n in names {
+        if testPattern("\\badmin\\b", "i", n) { return true }
+    }
+    return false
+}
+
+export func apiKeyToResource(accountId: string, k: Json) Json {
+    kid := k.text("id")
+    kName := k.text("name")
+    var legacy: string[] = []
+    for lr in k.rows("roles") {
+        if lr.asText() != "" { legacy.push(lr.asText()) }
+    }
+    roles := roleNames(k.get("assignedRoles"), legacy)
+    var ips: string[] = []
+    for entry in k.rows("ipAccessList") {
+        src := entry.text("source")
+        if src != "" { ips.push(src) }
+    }
+    nowStr := nowIsoStr()
+    createdAt := k.text("createdAt")
+    return Json {
+        id: makeResourceId(accountId, "ch-api-key", kid),
+        pluginId: "clickhouse",
+        resourceTypeId: "ch-api-key",
+        accountId,
+        displayName: kName != "" ? kName : kid,
+        fields: Json {
+            keyId: kid,
+            name: kName,
+            state: k.text("state"),
+            keySuffix: k.text("keySuffix"),
+            roles: join(roles, ", "),
+            isAdmin: hasAdminRole(roles),
+            createdAt,
+            expireAt: k.text("expireAt"),
+            lastUsedAt: k.text("usedAt"),
+            ipAccessList: join(ips, ", ")
+        },
+        resolvedOutputs: Json { keyId: kid },
+        secretStates: [],
+        externalId: kid,
+        createdAt: createdAt != "" ? createdAt : nowStr,
+        updatedAt: nowStr
+    }
+}
+
+export func listApiKeys(ctx: Json, httpService: HttpHostServices, accountId: string) Json {
+    orgId := ctx.text("organizationId")
+    res := listAll(ctx, httpService, "/v1/organizations/" + orgId + "/keys")
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+    }
+    var out: Json[] = []
+    for k in res.rows("items") {
+        out.push(apiKeyToResource(accountId, k))
+    }
+    return Json { ok: true, status: 200, items: out, error: "" }
+}
+
+export func listMembers(ctx: Json, httpService: HttpHostServices, accountId: string) Json {
+    orgId := ctx.text("organizationId")
+    res := listAll(ctx, httpService, "/v1/organizations/" + orgId + "/members")
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+    }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for m in res.rows("items") {
+        uid := m.text("userId")
+        mName := m.text("name")
+        email := m.text("email")
+        legacy := m.text("role") != "" ? [m.text("role")] : []
+        roles := roleNames(m.get("assignedRoles"), legacy)
+        joinedAt := m.text("joinedAt")
+        disp := mName != "" ? mName : (email != "" ? email : uid)
+        out.push(Json {
+            id: makeResourceId(accountId, "ch-member", uid),
+            pluginId: "clickhouse",
+            resourceTypeId: "ch-member",
+            accountId,
+            displayName: disp,
+            fields: Json {
+                userId: uid,
+                name: mName,
+                email,
+                roles: join(roles, ", "),
+                isAdmin: hasAdminRole(roles),
+                joinedAt
+            },
+            resolvedOutputs: Json { userId: uid, email },
+            secretStates: [],
+            externalId: uid,
+            createdAt: joinedAt != "" ? joinedAt : nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, status: 200, items: out, error: "" }
+}
+
+export func postgresToResource(accountId: string, pg: Json) Json {
+    pgId := pg.text("id")
+    pName := pg.text("name")
+    isPrimNode := pg.get("isPrimary")
+    isPrimary := isPrimNode.kind() == "boolean" ? isPrimNode.asBool() : true
+    nowStr := nowIsoStr()
+    createdAt := pg.text("createdAt")
+    var outputs = Json {
+        postgresId: pgId,
+        hostname: pg.text("hostname"),
+        username: pg.text("username")
+    }
+    connStr := pg.text("connectionString")
+    if connStr != "" { outputs = outputs.set("connectionString", jsonValue(connStr)) }
+    return Json {
+        id: makeResourceId(accountId, "ch-postgres", pgId),
+        pluginId: "clickhouse",
+        resourceTypeId: "ch-postgres",
+        accountId,
+        displayName: pName != "" ? pName : pgId,
+        fields: Json {
+            postgresId: pgId,
+            name: pName,
+            state: pg.text("state"),
+            provider: pg.text("provider"),
+            region: pg.text("region"),
+            postgresVersion: pg.text("postgresVersion"),
+            size: pg.text("size"),
+            storageSize: pg.num("storageSize"),
+            haType: pg.text("haType"),
+            isPrimary,
+            hostname: pg.text("hostname"),
+            username: pg.text("username"),
+            createdAt
+        },
+        resolvedOutputs: outputs,
+        secretStates: [],
+        externalId: pgId,
+        createdAt: createdAt != "" ? createdAt : nowStr,
+        updatedAt: nowStr
+    }
+}
+
+func withoutDetailOnlyKeys(row: Json) Json {
+    f := row.get("fields").dropKey("hostname").dropKey("username").dropKey("storageSize")
+    ro := row.get("resolvedOutputs").dropKey("hostname").dropKey("username").dropKey("storageSize")
+    return row.set("fields", f).set("resolvedOutputs", ro)
+}
+
+export func listPostgres(ctx: Json, httpService: HttpHostServices, accountId: string) Json {
+    orgId := ctx.text("organizationId")
+    base := "/v1/organizations/" + orgId + "/postgres"
+    res := listAll(ctx, httpService, base)
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+    }
+    var out: Json[] = []
+    for pg in res.rows("items") {
+        pgId := pg.text("id")
+        detailRes := cloudApi(ctx, httpService, "GET", base + "/" + pgId, jsonValue(null))
+        if detailRes.flag("ok") && detailRes.get("body").get("result").kind() == "object" {
+            merged := pg.merge(detailRes.get("body").get("result"))
+            out.push(postgresToResource(accountId, merged))
+        } else {
+            out.push(withoutDetailOnlyKeys(postgresToResource(accountId, pg)))
+        }
+    }
+    return Json { ok: true, status: 200, items: out, error: "" }
+}

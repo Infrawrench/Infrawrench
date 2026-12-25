@@ -1,0 +1,143 @@
+import { readJson, jsonValue } from "std/json"
+import { finite, floor, max, min, parseNumber } from "std/math"
+import { includes } from "std/collections"
+
+// Keep a single progress row per tool. Inputs can include a partial secret
+// or an incomplete JSON document and never belong in the live preview.
+export func liveTools(items: string, event: string) string {
+    data := readJson(event)
+    id := data.text("toolUseId")
+    name := data.text("name")
+    starting := data.text("type") == "tool_use_start"
+    if id == "" || (!starting && data.text("type") != "tool_executed") { return items }
+    if starting && (name == "" || includes(["sleep","ask_question"],name)) { return items }
+    var found = false
+    var tools: Json[] = []
+    for item in readJson(items).list() {
+        if item.text("id") != id {
+            tools.push(item)
+        } else {
+            found = true
+            tools.push(starting ? item : item.set("done",true))
+        }
+    }
+    if starting && !found { tools.push(Json { id, name }) }
+    return jsonValue(tools).encode()
+}
+
+// An auto-executed tool can be followed by a second assistant message in
+// the same stream. Preserve the two Markdown documents separately while
+// the server's tool results and canonical history are being fetched.
+export func stageReply(current: string, user: string, text: string, tools: string) string {
+    view := readJson(current)
+    rows := view.rows("rows")
+    if user != "" { rows.push(Json { user: true, text: user }) }
+    var parts: Json[] = []
+    if text != "" { parts.push(Json { kind: "text", text, key: "reply-" + rows.length }) }
+    for item in readJson(tools).list() {
+        parts.push(Json { kind: "progress", name: item.text("name"), done: item.flag("done") })
+    }
+    if parts.length > 0 { rows.push(Json { parts }) }
+    return view.merge(Json { rows, empty: false, count: rows.length }).encode()
+}
+
+export func delaySeconds(current: number, data: string) number {
+    seconds := parseNumber(readJson(data).text("seconds"))
+    return finite(seconds) ? max(current,min(3600,floor(seconds))) : current
+}
+
+export func sleepMarkers(ids: string[], id: string) string[] {
+    if id == "" || includes(ids,id) { return ids }
+    var result: string[] = []
+    for key in ids { result.push(key) }
+    result.push(id)
+    return result
+}
+
+[cfg(test)]
+mod tests {
+    import { historyView } from "./history"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func multiple_streamed_turns_retain_separate_markdown_and_deduplicated_tool_progress() {
+        event := Json { "type": "tool_use_start", name: "list_accounts", toolUseId: "tool" }
+        start := event.encode()
+        running := liveTools("[]", start)
+        assertEq(liveTools(running, start), running)
+
+        for hidden in ["sleep", "ask_question"] {
+            assertEq(liveTools("[]", event.set("name", hidden).encode()), "[]")
+        }
+
+        secretEvent := event.set("name", "write_workflow_secret").set("input", "private")
+        secretTools := readJson(liveTools("[]", secretEvent.encode())).list()
+        assertEq(secretTools.length, 1)
+        assertEq(secretTools[0].text("id"), "tool")
+        assertEq(secretTools[0].text("name"), "write_workflow_secret")
+        assert(!secretTools[0].get("input").exists())
+
+        inputEvent := event.set("type", "tool_use_input").set("partialJson", "private").encode()
+        assertEq(liveTools(running, inputEvent), running)
+
+        completed := liveTools(
+            running,
+            Json { "type": "tool_executed", toolUseId: "tool" }.encode()
+        )
+        first := "## One\n\n**bold**\n\n```sh\necho hello\n```"
+        second := "> Two\n\n- [read](https://example.invalid)"
+        initial := historyView(Json {
+            conversation: Json {
+                id: "abc",
+                model: "claude-sonnet-5-5",
+                title: "Questions",
+                updatedAt: "2026-01-11T10:00:00Z"
+            },
+            messages: []
+        }.encode(), "abc")
+        staged := stageReply(initial, "Question", first, completed)
+        result := readJson(stageReply(staged, "", second, "[]"))
+
+        assertEq(result.num("count"), 3)
+        assertEq(result.flag("empty"), false)
+        rows := result.rows("rows")
+        assertEq(rows.length, 3)
+
+        assertEq(rows[0].flag("user"), true)
+        assertEq(rows[0].text("text"), "Question")
+
+        firstParts := rows[1].rows("parts")
+        assertEq(firstParts.length, 2)
+        assertEq(firstParts[0].text("kind"), "text")
+        assertEq(firstParts[0].text("text"), first)
+        assertEq(firstParts[1].text("kind"), "progress")
+        assertEq(firstParts[1].text("name"), "list_accounts")
+        assertEq(firstParts[1].flag("done"), true)
+
+        secondParts := rows[2].rows("parts")
+        assertEq(secondParts.length, 1)
+        assertEq(secondParts[0].text("kind"), "text")
+        assertEq(secondParts[0].text("text"), second)
+    }
+
+    [test]
+    func sleep_batches_use_longest_valid_wait_and_hide_every_active_marker() {
+        var ids: string[] = []
+        var delay = 0
+        ids = sleepMarkers(ids, "s1")
+        delay = delaySeconds(delay, Json { seconds: 3 }.encode())
+        ids = sleepMarkers(ids, "s2")
+        delay = delaySeconds(delay, Json { seconds: 7 }.encode())
+        ids = sleepMarkers(ids, "s1")
+        delay = delaySeconds(delay, Json { seconds: 2 }.encode())
+        ids = sleepMarkers(ids, "")
+        delay = delaySeconds(delay, Json { seconds: "invalid" }.encode())
+
+        assertEq(delay, 7)
+        assertEq(ids.length, 2)
+        assertEq(ids[0], "s1")
+        assertEq(ids[1], "s2")
+        assertEq(delaySeconds(delay, "{\"seconds\":-6}"), delay)
+        assertEq(delaySeconds(delay, "{\"seconds\":86400}"), 3600)
+    }
+}

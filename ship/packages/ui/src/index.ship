@@ -1,0 +1,27 @@
+import { configureApp } from "std/app"
+import { WorkspaceView } from "./WorkspaceView"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { DesktopLogin, createLogin, restoreDesktop } from "@infrawrench/ship-ui-core/auth/desktop"
+import { watch } from "std/signal"
+
+func configure() DesktopLogin {
+    configureApp("Infrawrench", "infrawrench", cloudBaseUrl())
+    return createLogin()
+}
+
+export func InfrawrenchApp(isDesktop: bool) {
+    var login: DesktopLogin = configure()
+    watch(() => {
+        if isDesktop && !login.started {
+            login.started = true
+            spawn (() => {
+                login.handle = restoreDesktop(login)
+                login.ready = true
+            })()
+        }
+    })
+    if isDesktop && !login.ready {
+        return <div class="size-full bg-surface" />
+    }
+    return <WorkspaceView isDesktop={isDesktop} login={login} />
+}

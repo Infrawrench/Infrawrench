@@ -27,6 +27,7 @@
 import type { CostReportFolder } from "./cost-reports";
 import type { CostBasis, CostDateRange } from "./costs";
 import type { CloudFetch } from "./fetch";
+import { isValidIsoDay } from "./iso-day";
 
 /* ------------------------------------------------------------------ *
  * Limits
@@ -299,8 +300,6 @@ export interface ResourceReport {
   updatedAt: string;
 }
 
-const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
-
 /** The virtual tag keys a config reads (columns and conditions together). */
 export function resourceReportVirtualTagKeys(config: ResourceReportConfig): string[] {
   const keys = new Set<string>();
@@ -364,10 +363,16 @@ export function resourceReportConfigError(config: ResourceReportConfig): string 
   if (resourceReportVirtualTagKeys(config).length > L.maxVirtualTagKeys) {
     return `At most ${L.maxVirtualTagKeys} virtual tags per report.`;
   }
-  if (f.createdFrom !== null && !ISO_DAY.test(f.createdFrom)) return "Created from is not a date.";
-  if (f.createdTo !== null && !ISO_DAY.test(f.createdTo)) return "Created to is not a date.";
+  if (f.createdFrom !== null && !isValidIsoDay(f.createdFrom)) return "Created from is not a date.";
+  if (f.createdTo !== null && !isValidIsoDay(f.createdTo)) return "Created to is not a date.";
   if (f.createdFrom !== null && f.createdTo !== null && f.createdFrom > f.createdTo) {
     return "Created from is after created to.";
+  }
+  if (
+    config.costRange.kind === "absolute" &&
+    (!isValidIsoDay(config.costRange.from) || !isValidIsoDay(config.costRange.to))
+  ) {
+    return "The cost range needs valid dates.";
   }
   if (config.costRange.kind === "absolute" && config.costRange.from > config.costRange.to) {
     return "The cost range starts after it ends.";
@@ -659,25 +664,30 @@ const moneyFormatters = new Map<string, Intl.NumberFormat>();
  * decimals, unlike the graphs' compact `formatMoney`: a column of per-resource
  * figures reads by its cents.
  */
-export function formatResourceReportMoney(cell: readonly ResourceReportMoney[]): string {
+export function formatResourceReportMoney(
+  cell: readonly ResourceReportMoney[],
+  locale?: string,
+): string {
   return cell
     .map((m) => {
-      let fmt = moneyFormatters.get(m.currency);
+      const key = JSON.stringify([locale, m.currency]);
+      let fmt = moneyFormatters.get(key);
       if (!fmt) {
         try {
-          fmt = new Intl.NumberFormat(undefined, {
+          fmt = new Intl.NumberFormat(locale, {
             style: "currency",
             currency: m.currency || "USD",
             minimumFractionDigits: 2,
             maximumFractionDigits: 2,
           });
         } catch {
-          fmt = new Intl.NumberFormat(undefined, {
+          fmt = new Intl.NumberFormat(locale, {
             minimumFractionDigits: 2,
             maximumFractionDigits: 2,
           });
         }
-        moneyFormatters.set(m.currency, fmt);
+        if (moneyFormatters.size >= 256) moneyFormatters.clear();
+        moneyFormatters.set(key, fmt);
       }
       return fmt.format(m.amount);
     })

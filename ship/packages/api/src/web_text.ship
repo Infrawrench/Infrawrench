@@ -1,0 +1,165 @@
+import { includes } from "std/collections"
+import { readJson } from "std/json"
+import { floor, parseNumber } from "std/math"
+import { findMatches, testPattern } from "std/regex"
+import { indexOf, join, len, split, startsWith, substring, toLower, trim } from "std/str"
+import { resolveUrl } from "std/url"
+import { uuid } from "std/crypto"
+
+// Web pages as plain text that a model can read.
+
+// Replaces every match, in order, with what `change` makes of its groups.
+func rewrite(text: string, pattern: string, change: (groups: string[]) => string) string {
+    var out: string[] = []
+    var rest = text
+    for found in findMatches(pattern, "i", text).list() {
+        var groups: string[] = []
+        for group in found.list() { groups.push(group.asText()) }
+        if groups.length == 0 || groups[0] == "" { continue }
+        at := indexOf(rest, groups[0])
+        if at < 0 { continue }
+        out.push(substring(rest, 0, at))
+        out.push(change(groups))
+        rest = substring(rest, at + len(groups[0]), len(rest))
+    }
+    out.push(rest)
+    return join(out, "")
+}
+
+func swap(text: string, pattern: string, next: string) string { return rewrite(text, pattern, (_groups: string[]) => next) }
+
+func hexDigits(value: number) string {
+    digits := "0123456789abcdef"
+    var left = value
+    var out = ""
+    for len(out) < 4 {
+        next := floor(left / 16)
+        at := left - next * 16
+        out = substring(digits, at, at + 1) + out
+        left = next
+    }
+    return out
+}
+
+export func characterAt(code: number) string {
+    if code < 65536 { return readJson("\"\\u" + hexDigits(code) + "\"").asText() }
+    over := code - 65536
+    high := floor(over / 1024)
+    return readJson("\"\\u" + hexDigits(55296 + high) + "\\u" + hexDigits(56320 + over - high * 1024) + "\"").asText()
+}
+
+func namedEntities() Json {
+    return Json {
+        amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: " ", mdash: "—", ndash: "–", hellip: "…", laquo: "«", raquo: "»",
+        ldquo: "“", rdquo: "”", lsquo: "‘", rsquo: "’", middot: "·", bull: "•", copy: "©", reg: "®", trade: "™", deg: "°", times: "×",
+        minus: "−", euro: "€", pound: "£", yen: "¥", sect: "§", para: "¶", dagger: "†", larr: "←", rarr: "→", harr: "↔", hArr: "⇔",
+        ne: "≠", le: "≤", ge: "≥"
+    }
+}
+
+func codeOf(body: string) number {
+    if toLower(substring(body, 1, 2)) != "x" { return testPattern("^#[0-9]+$", "", body) ? parseNumber(substring(body, 1, len(body))) : 0 }
+    var total = 0
+    for digit in split(toLower(substring(body, 2, len(body))), "") {
+        if total > 1114111 { return 0 }
+        total = total * 16 + indexOf("0123456789abcdef", digit)
+    }
+    return total
+}
+
+export func decodeEntities(text: string) string {
+    names := namedEntities()
+    return rewrite(text, "&(#x?[0-9a-f]+|[a-z][a-z0-9]*);", (groups: string[]) => {
+        body := groups[1]
+        if !startsWith(body, "#") { return names.get(body).exists() ? names.text(body) : groups[0] }
+        code := codeOf(body)
+        return code > 0 && code <= 1114111 ? characterAt(code) : groups[0]
+    })
+}
+
+func oneLine(text: string) string { return trim(swap(text, "\\s+", " ")) }
+
+func withoutTags(text: string, put: string) string { return swap(text, "<[^>]+>", put) }
+
+func firstGroup(text: string, pattern: string) string {
+    for found in findMatches(pattern, "i", text).list() { return found.at(1).asText() }
+    return ""
+}
+
+export func titleOf(html: string) string {
+    title := trim(decodeEntities(swap(firstGroup(html, "<title[^>]*>([\\s\\S]*?)</title>"), "\\s+", " ")))
+    if title != "" { return title }
+    before := firstGroup(html, "<meta[^>]+property=[\"']og:title[\"'][^>]+content=[\"']([^\"']*)[\"']")
+    return trim(decodeEntities(before != "" ? before : firstGroup(html, "<meta[^>]+content=[\"']([^\"']*)[\"'][^>]+property=[\"']og:title[\"']")))
+}
+
+func linkTo(href: string, base: string) string {
+    target := resolveUrl(decodeEntities(href), base).text("href")
+    return testPattern("^https?:", "i", target) ? target : ""
+}
+
+export func markdownOf(html: string, base: string) string {
+    var out = swap(html, "<!--[\\s\\S]*?-->", " ")
+    for tag in ["script", "style", "noscript", "svg", "head", "iframe", "template", "form", "nav", "footer"] {
+        out = swap(out, "<" + tag + "\\b[^>]*>[\\s\\S]*?</" + tag + "\\s*>", " ")
+    }
+    // One that is never closed swallows the rest of the page.
+    out = swap(out, "<(script|style)\\b[^>]*>[\\s\\S]*$", " ")
+    mark := "fence" + uuid() + "n"
+    var fences: string[] = []
+    out = rewrite(out, "<pre\\b[^>]*>([\\s\\S]*?)</pre\\s*>", (groups: string[]) => {
+        fences.push(swap(decodeEntities(withoutTags(groups[1], "")), "\\s+$", ""))
+        return "\n\n" + mark + (fences.length - 1) + ";\n\n"
+    })
+    out = rewrite(out, "<code\\b[^>]*>([\\s\\S]*?)</code\\s*>", (groups: string[]) => {
+        code := oneLine(decodeEntities(withoutTags(groups[1], "")))
+        return code != "" ? "`" + code + "`" : ""
+    })
+    for level in ["#", "##", "###", "####", "#####", "######"] {
+        tag := "h" + len(level)
+        out = rewrite(out, "<" + tag + "\\b[^>]*>([\\s\\S]*?)</" + tag + "\\s*>", (groups: string[]) => {
+            text := oneLine(withoutTags(groups[1], ""))
+            return text != "" ? "\n\n" + level + " " + text + "\n\n" : "\n\n"
+        })
+    }
+    out = rewrite(out, "<a\\b[^>]*\\bhref=[\"']([^\"']*)[\"'][^>]*>([\\s\\S]*?)</a\\s*>", (groups: string[]) => {
+        text := oneLine(withoutTags(groups[2], ""))
+        if text == "" || startsWith(trim(groups[1]), "#") { return text }
+        target := linkTo(groups[1], base)
+        return target != "" ? "[" + text + "](" + target + ")" : text
+    })
+    for tag in ["strong", "b", "em", "i"] {
+        around := includes(["strong", "b"], tag) ? "**" : "*"
+        out = rewrite(out, "<" + tag + "\\b[^>]*>([\\s\\S]*?)</" + tag + "\\s*>", (groups: string[]) => {
+            text := trim(withoutTags(groups[1], ""))
+            return text != "" ? around + text + around : ""
+        })
+    }
+    out = swap(out, "<li\\b[^>]*>", "\n- ")
+    out = swap(out, "</li\\s*>", "")
+    out = swap(out, "<hr\\b[^>]*/?>", "\n\n---\n\n")
+    out = swap(out, "<br\\b[^>]*/?>", "\n")
+    out = swap(out, "</(td|th)\\s*>", " | ")
+    out = swap(out, "</(p|div|section|article|blockquote|tr|ul|ol|dl|dd|dt|table|main)\\s*>", "\n\n")
+    out = decodeEntities(withoutTags(out, " "))
+    var lines: string[] = []
+    for line in split(out, "\n") { lines.push(trim(swap(swap(line, "\\s+", " "), " \\|\\s*$", ""))) }
+    out = trim(swap(join(lines, "\n"), "\\n{3,}", "\n\n"))
+    out = rewrite(out, mark + "([0-9]+);", (groups: string[]) => {
+        code := fences[parseNumber(groups[1])]
+        return code != "" ? "```\n" + code + "\n```" : ""
+    })
+    return trim(swap(out, "\\n{3,}", "\n\n"))
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_page_reads_as_markdown() {
+        page := "<html><head><title>A &amp; B</title><style>x{}</style></head><body><nav>menu</nav><h2>Prices <i>now</i></h2><p>See <a href=\"/x?a=1&amp;b=2\">the list</a> and <a href='#top'>top</a>, <b>5&#x20AC;</b> &#128512;</p><ul><li>One<li>Two</ul><pre>a &lt; b\n  c</pre><script>evil()"
+        assertEq(titleOf(page), "A & B")
+        assertEq(markdownOf(page, "https://e.test/d/"), "## Prices now\n\nSee [the list](https://e.test/x?a=1&b=2) and top, **5€** 😀\n\n- One\n- Two\n\n```\na < b\n  c\n```")
+    }
+}

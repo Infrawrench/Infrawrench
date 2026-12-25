@@ -1,0 +1,120 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { trim, join } from "std/str"
+import { ClientReply, HostServices, Plugin, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { sendgridGetAllOffset } from "./api"
+import { createSendGridClient, resolveRegion } from "./client"
+import { parseSendGridStatusFeed } from "./status_feed"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func listSendGridCredentialOptions(fieldKey: string, creds: Json, services: HostServices) ClientReply {
+    if fieldKey != "onBehalfOf" { return ClientReply.Ok(jsonValue([])) }
+    apiKey := trim(creds.text("apiKey"))
+    if apiKey == "" { return ClientReply.Err("Enter the API key first.", 0) }
+    ctx := Json {
+        apiKey,
+        region: resolveRegion(creds.text("region")),
+        onBehalfOf: "",
+        caCert: creds.text("caCert")
+    }
+    http := httpOf(services)
+    res := sendgridGetAllOffset(ctx, http, false, "/v3/subusers", Json {}, 50, true)
+    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+    var out: Json[] = []
+    for s in res.rows("items") {
+        uname := s.text("username")
+        if uname == "" { continue }
+        var descParts: string[] = []
+        if s.text("email") != "" { descParts.push(s.text("email")) }
+        if s.flag("disabled") { descParts.push("disabled") }
+        out.push(Json {
+            id: uname,
+            label: uname,
+            description: join(descParts, ", ")
+        })
+    }
+    return ClientReply.Ok(jsonValue(out))
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createSendGridClient(creds, services, types),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => feedRows(parseSendGridStatusFeed(body)),
+        listCredentialOptions: (fieldKey: string, creds: Json) => listSendGridCredentialOptions(fieldKey, creds, HostServices {})
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { feedProblem } from "@infrawrench/ship-plugin-base"
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "sendgrid")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected sendgrid resource types")
+        check := validateManifest(p.manifest)
+        assert(check.flag("success"), "manifest should be valid")
+        assertEq(check.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"result\":[],\"results\":[]}"
+        })
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                listed := unwrapReply(client.listResources("sendgrid-api-key", "acc_1"))
+                assertEq(listed.kind(), "array")
+                assertEq(listed.list().length, 0)
+                assert(mock.calls.length > 0, "expected HTTP call during listResources")
+
+                detail := unwrapReply(client.renderDetail(Json {
+                    id: "acc_1:sendgrid-api-key:key_1",
+                    resourceTypeId: "sendgrid-api-key",
+                    displayName: "Sample API Key",
+                    status: "healthy",
+                    fields: Json {}
+                }))
+                assertEq(detail.kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+    }
+
+    [test]
+    func status_feed_handles_empty_payloads() {
+        p := plugin()
+        parseFn := p.parseStatusFeed
+        assert(parseFn != null, "expected parseStatusFeed")
+        if parseFn != null {
+            assert(feedProblem(parseFn("")) != "")
+            assertEq(parseFn("{\"incidents\":[]}").length, 0)
+        }
+    }
+}

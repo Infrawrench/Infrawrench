@@ -1,0 +1,117 @@
+import { uuid } from "std/crypto"
+import { includes } from "std/collections"
+import { readJson } from "std/json"
+import { findAccount } from "@infrawrench/ship-ui-core/accounts"
+import { ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { resourceDetail } from "../components/resources/model"
+import { connectionTarget } from "../components/resources/connectionModel"
+import { attach, planDrop } from "./attachDrop"
+import { sidebarResourcePath } from "./sidebarAccounts"
+import { Workspace } from "./Workspace"
+
+// Dropping an account or a resource on another one in the sidebar attaches the
+// first to the second where the provider can, and otherwise sends its credentials.
+
+// Providers whose service can be reached through an SSH host.
+const SERVICES = ["docker", "memcached", "mysql", "postgres", "redis"]
+
+// What was dropped, as the connection dialog knows it, or null.
+export func droppedSource(raw: string, org: string, pluginOf: (accountId: string) => string) Json {
+    item := readJson(raw)
+    none := readJson("null")
+    if !item.get("org").present() || item.text("org") != org || item.text("id") == "" { return none }
+    if item.text("kind") == "account" {
+        plugin := pluginOf(item.text("id"))
+        return plugin == "" ? none : Json { id: item.get("id"), accountId: item.get("id"), pluginId: plugin, resourceTypeId: "__account__", displayName: item.get("title") }
+    }
+    if item.text("kind") != "resource" || item.text("accountId") == "" { return none }
+    return Json { id: item.get("id"), accountId: item.get("accountId"), pluginId: item.get("pluginId"), resourceTypeId: item.get("resourceTypeId"), displayName: item.get("title") }
+}
+
+func show(app: Workspace, kind: string, payload: string) {
+    app.dialog.kind = kind
+    app.dialog.payload = payload
+    app.dialog.instance = uuid()
+}
+
+func sourceOf(app: Workspace, raw: string) Json {
+    if app.dialog.kind != "" { return readJson("null") }
+    return droppedSource(raw, app.session.orgId, (id: string) => findAccount(app.account.rows, id).pluginId)
+}
+
+export func dropOnAccount(app: Workspace, accountId: string, raw: string) {
+    source := sourceOf(app, raw)
+    account := findAccount(app.account.rows, accountId)
+    // The only provider that takes other people's secrets.
+    if !source.present() || account.pluginId != "kubernetes" || source.text("accountId") == accountId { return }
+    app.tools.resourceSource = source.encode()
+    show(app, "connection", Json { accountId, resourceId: "", resourceTypeId: "", pluginId: account.pluginId, name: account.displayName, sshHost: "", defaultSshUsername: "" }.encode())
+}
+
+export func dropOnResource(app: Workspace, resource: ResourceRow, raw: string) {
+    source := sourceOf(app, raw)
+    if !source.present() || source.text("id") == resource.id { return }
+    org := app.session.orgId
+    token := app.session.token
+    epoch := app.session.revision
+    app.nav.toast = "Connecting to " + resource.displayName + "…"
+    spawn (() => {
+        plan := planDrop(org, token, source, resource)
+        if app.session.revision != epoch { return }
+        if plan.text("kind") == "apart" { app.nav.toast = source.text("displayName") + " and " + resource.displayName + " must share the same " + plan.text("field") + "."; return }
+        if plan.text("kind") == "attach" {
+            app.nav.toast = plan.text("verb") + ": " + source.text("displayName") + " → " + resource.displayName + "…"
+            problem := attach(org, token, source, plan.text("externalId"), resource)
+            if app.session.revision != epoch { return }
+            app.nav.toast = problem == "" ? "" : "Attach failed: " + problem
+            if problem == "" { app.tools.resourceRevision = app.tools.resourceRevision + 1 }
+            return
+        }
+        if plan.text("kind") == "expose" {
+            app.nav.toast = ""
+            if app.dialog.kind != "" { return }
+            username := readJson(resource.fieldsJson).text("sshUsername")
+            show(app, "tunnel-expose", Json {
+                tunnel: Json { accountId: source.get("accountId"), pluginId: source.get("pluginId"), resourceId: source.get("id") },
+                host: Json { accountId: resource.accountId, pluginId: resource.pluginId, resourceTypeId: resource.resourceTypeId, resourceId: resource.id },
+                tunnelName: source.get("displayName"), hostName: resource.displayName, username: username == "" ? "root" : username
+            }.encode())
+            return
+        }
+        view := readJson(resourceDetail(org, token, sidebarResourcePath(resource, org), resource, app.desktop))
+        if app.session.revision != epoch { return }
+        app.nav.toast = ""
+        if app.dialog.kind != "" { return }
+        var cluster = false
+        for stub in view.rows("peerIntegrationStubs") { if stub.text("peerPluginId") == "kubernetes" { cluster = true } }
+        host := view.text("sshHost")
+        if host != "" && !cluster && includes(SERVICES, source.text("pluginId")) {
+            show(app, "ssh-tunnel", Json { host, username: view.text("defaultSshUsername"), service: source.get("pluginId") }.encode())
+            return
+        }
+        // In the cloud, a cluster takes secrets as an account of its own.
+        if host == "" && !(cluster && org == "") {
+            app.nav.toast = cluster ? "Add this cluster as a Kubernetes account to send credentials to it." : view.text("error") != "" ? view.text("error") : resource.displayName + " can't take credentials."
+            return
+        }
+        app.tools.resourceSource = source.encode()
+        show(app, "connection", connectionTarget(view.encode()))
+    })()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func only_this_workspaces_accounts_and_resources_can_be_dropped() {
+        plugin := (id: string) => id == "a" ? "aws" : ""
+        account := droppedSource(Json { kind: "account", org: "o", id: "a", title: "Prod" }.encode(), "o", plugin)
+        assertEq(account.text("resourceTypeId") + account.text("pluginId") + account.text("displayName"), "__account__awsProd")
+        assert(!droppedSource(Json { kind: "account", org: "other", id: "a" }.encode(), "o", plugin).present())
+        assert(!droppedSource(Json { kind: "account", org: "o", id: "gone" }.encode(), "o", plugin).present())
+        assert(!droppedSource(Json { kind: "dashboard", org: "o", id: "a" }.encode(), "o", plugin).present())
+        assert(!droppedSource("/Users/x/file.txt", "o", plugin).present())
+        assertEq(droppedSource(Json { kind: "resource", org: "", id: "r", accountId: "a", pluginId: "aws", resourceTypeId: "rds", title: "db" }.encode(), "", plugin).text("resourceTypeId"), "rds")
+    }
+}

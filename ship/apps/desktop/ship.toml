@@ -1,0 +1,11 @@
+[package]
+name = "@infrawrench/ship-desktop"
+version = "0.1.0"
+kind = "app"
+entry = "src/main.ship"
+target = "rust"
+
+[dependencies]
+"@infrawrench/ship-ui" = { workspace = true }
+"@infrawrench/ship-ui-core" = { workspace = true }
+"@infrawrench/ship-plugins" = { workspace = true }

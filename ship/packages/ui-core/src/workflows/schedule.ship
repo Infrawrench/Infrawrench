@@ -1,0 +1,146 @@
+import { words, trim, containsOnly, startsWith, substring, len, padStart, join } from "std/str"
+import { wallMillis } from "std/time"
+import { dateText } from "std/intl"
+import { finite, parseNumber } from "std/math"
+import { readJson } from "std/json"
+import { occurrences, parseSchedule } from "../cron"
+
+export func workflowZone(trigger: Json) string {
+    zone := trim(trigger.text("timezone"))
+    return zone == "" ? "UTC" : zone
+}
+
+export func scheduleDates(trigger: Json, after: number, count: number) Json {
+    if trigger.text("kind") == "manual" { return Json { dates: [] } }
+    if trigger.text("kind") != "cron" { return Json { "error": "Only manual and cron triggers are available locally." } }
+    spec := parseSchedule(trigger.text("expression"))
+    if spec.text("problem") != "" { return Json { "error": spec.text("problem") } }
+    zone := workflowZone(trigger)
+    if !finite(wallMillis(after,zone)) { return Json { "error": "Unknown timezone \"" + zone + "\"" } }
+    dates := occurrences(spec,zone,after,count)
+    if dates.length == 0 { return Json { "error": "No upcoming occurrences. Check the day and month." } }
+    return Json { dates }
+}
+
+func digits(s: string) bool {
+    return s != "" && containsOnly(s,"0123456789")
+}
+
+func interval(s: string) string {
+    if !startsWith(s,"*/") { return "" }
+    n := substring(s,2,len(s))
+    return digits(n) ? n : ""
+}
+
+func describe(expression: string) string {
+    schedule := trim(expression)
+    if schedule == "0 0 * * *" { return "Runs daily at midnight." }
+    if schedule == "0 9 * * *" { return "Runs daily at 9am." }
+    if schedule == "0 9 * * 1" { return "Runs weekly (mon 9am)." }
+    if schedule == "0 0 1 * *" { return "Runs monthly (1st)." }
+    fields := words(schedule)
+    minute := fields[0]
+    hour := fields[1]
+    weekday := fields[4]
+    if fields[2] == "*" && fields[3] == "*" {
+        if weekday == "*" {
+            if hour == "*" && minute == "*" { return "Runs every minute." }
+            if hour == "*" && interval(minute) != "" { return "Runs every " + interval(minute) + " minutes." }
+            if hour == "*" && minute == "0" { return "Runs hourly." }
+            if hour == "*" && digits(minute) { return "Runs hourly at :" + padStart("" + parseNumber(minute),2,"0") + "." }
+            if minute == "0" && interval(hour) != "" { return "Runs every " + interval(hour) + " hours." }
+        }
+        if digits(minute) && digits(hour) {
+            clock := padStart(hour,2,"0") + ":" + padStart(minute,2,"0")
+            if weekday == "*" { return "Runs daily at " + clock + "." }
+            if len(weekday) == 1 && digits(weekday) {
+                days := ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"]
+                return "Runs weekly on " + days[parseNumber(weekday)%7] + " at " + clock + "."
+            }
+        }
+    }
+    return "Runs on a custom schedule."
+}
+
+export func previewSchedule(raw: string, after: number) Json {
+    trigger := readJson(raw)
+    result := scheduleDates(trigger,after,3)
+    if result.text("error") != "" || result.rows("dates").length == 0 { return result }
+    zone := workflowZone(trigger)
+    var labels: string[] = []
+    for date in result.rows("dates") {
+        day := dateText(date.asNum(),"month-day","en-GB",zone)
+        time := dateText(date.asNum(),"time-24","en-GB",zone)
+        labels.push(day + ", " + time)
+    }
+    summary := describe(trigger.text("expression")) + " Next: " + join(labels," · ") + " (" + zone + ")"
+    return result.set("preview",summary)
+}
+
+[cfg(test)]
+mod tests {
+    import { split } from "std/str"
+    import { isoFromMillis, isoMillis } from "std/time"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func schedule_previews_follow_timezone_across_dst_clock_change() {
+        trigger := Json { kind: "cron", expression: "0 9 * * 1-5", timezone: "Europe/London" }
+        before := isoMillis("2026-03-27T08:00:00Z")
+        res := previewSchedule(trigger.encode(), before)
+        dates := res.rows("dates")
+        assertEq(dates.length, 3)
+        assertEq(isoFromMillis(dates[0].asNum()), "2026-03-27T09:00:00.000Z")
+        assertEq(isoFromMillis(dates[1].asNum()), "2026-03-30T08:00:00.000Z")
+        assertEq(isoFromMillis(dates[2].asNum()), "2026-03-31T08:00:00.000Z")
+
+        preview := res.text("preview")
+        assertEq(split(preview, "09:00").length - 1, 3)
+
+        hourly := previewSchedule(Json { kind: "cron", expression: "0 * * * *", timezone: "Europe/London" }.encode(), before)
+        assert(startsWith(hourly.text("preview"), "Runs hourly."))
+
+        badZone := previewSchedule(Json { kind: "cron", expression: "0 9 * * 1-5", timezone: "Unknown/Zone" }.encode(), before)
+        assertEq(badZone.text("error"), "Unknown timezone \"Unknown/Zone\"")
+    }
+
+    [test]
+    func schedule_summaries_match_presets_and_electron_preview() {
+        start := isoMillis("2026-03-27T08:00:00Z")
+        dailyMidnight := previewSchedule(Json { kind: "cron", expression: "0 0 * * *" }.encode(), start)
+        assert(startsWith(dailyMidnight.text("preview"), "Runs daily at midnight."))
+
+        dailyNine := previewSchedule(Json { kind: "cron", expression: "0 9 * * *" }.encode(), start)
+        assert(startsWith(dailyNine.text("preview"), "Runs daily at 9am."))
+
+        weekly := previewSchedule(Json { kind: "cron", expression: "0 9 * * 1" }.encode(), start)
+        assert(startsWith(weekly.text("preview"), "Runs weekly (mon 9am)."))
+
+        monthly := previewSchedule(Json { kind: "cron", expression: "0 0 1 * *" }.encode(), start)
+        assert(startsWith(monthly.text("preview"), "Runs monthly (1st)."))
+
+        hourlyAtFive := previewSchedule(Json { kind: "cron", expression: "5 * * * *" }.encode(), start)
+        assertEq(
+            hourlyAtFive.text("preview"),
+            "Runs hourly at :05. Next: 27 Mar, 08:05 · 27 Mar, 09:05 · 27 Mar, 10:05 (UTC)"
+        )
+    }
+
+    [test]
+    func schedule_dates_handles_manual_and_invalid_triggers() {
+        assertEq(workflowZone(Json {}), "UTC")
+        assertEq(workflowZone(Json { timezone: "   " }), "UTC")
+        assertEq(workflowZone(Json { timezone: " Europe/London " }), "Europe/London")
+
+        start := isoMillis("2026-03-27T08:00:00Z")
+        manual := scheduleDates(Json { kind: "manual" }, start, 3)
+        assertEq(manual.text("error"), "")
+        assertEq(manual.rows("dates").length, 0)
+
+        unsupported := scheduleDates(Json { kind: "webhook" }, start, 3)
+        assert(unsupported.text("error") != "")
+
+        invalidExpr := scheduleDates(Json { kind: "cron", expression: "bad" }, start, 3)
+        assert(invalidExpr.text("error") != "")
+    }
+}

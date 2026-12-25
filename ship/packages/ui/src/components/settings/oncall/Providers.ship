@@ -1,0 +1,67 @@
+import { indexBy } from "std/json"
+import { toUpper } from "std/str"
+import { SettingsHost, readSettings } from "../operations"
+import { eventSummary } from "./providerData"
+import { PagingAccountCard } from "./ProviderCard"
+
+export func PagingProvidersPanel(host: SettingsHost) {
+    var owner = ""
+    var requested = ""
+    var refresh = 0
+    var accounts: Json[] = []
+    var sources = Json {}
+    var events: Json[] = []
+    scope := host.scope
+    if owner != scope {
+        owner = scope
+        accounts = []; events = []; sources = Json {}; requested = ""
+    }
+    key := scope + "/" + refresh
+    if requested != key {
+        requested = key
+        ticket := key
+        spawn (() => {
+            result := readSettings(host,"/paging-providers")
+            if requested != ticket { return }
+            accounts = result.rows("accounts")
+            if accounts.length == 0 { return }
+            // Provider setup still works if the optional picker or event log fails.
+            spawn (() => {
+                data := readSettings(host,"/paging-providers/destinations")
+                if requested == ticket && data.get("accounts").present() { sources = indexBy(data.rows("accounts"),"accountId") }
+            })()
+            spawn (() => {
+                data := readSettings(host,"/paging-providers/events?limit=10")
+                if requested == ticket && data.get("events").present() { events = data.rows("events") }
+            })()
+        })()
+    }
+    if accounts.length == 0 { return <div class="hidden" /> }
+    byId := indexBy(accounts,"accountId")
+    return (
+        <div class="border border-border rounded-xl p-5 flex flex-col gap-4 shrink-0">
+            <div class="flex flex-col">
+                <h3 class="text-sm font-semibold text-on-surface-secondary">Paging providers</h3>
+                <p class="text-xs text-on-surface-muted mt-1 whitespace-normal">Alert routing rules can open incidents in these accounts and push whoever is on call there. Mirror their incidents here to acknowledge and resolve them from Infrawrench.</p>
+            </div>
+            {accounts.map((account) => (
+                <PagingAccountCard host={host} account={account} sources={sources.get(account.text("accountId")).rows("onCallSources")}
+                    changed={() => { if owner == scope { refresh = refresh + 1 } }} />
+            ))}
+            {events.length > 0 ? (
+                <div class="pt-3 border-t border-border/50 flex flex-col gap-2">
+                    <h4 class="text-xs font-semibold text-on-surface-tertiary tracking-wide">{toUpper("Recently sent to paging providers")}</h4>
+                    <div class="flex flex-col">
+                        {events.map((row,i) => (
+                            <div class={"py-2 text-sm flex flex-col " + (i == 0 ? "" : "border-t border-border/50")}>
+                                <p class="text-on-surface-secondary truncate">{row.text("title")}</p>
+                                <p class="text-xs text-on-surface-tertiary">{eventSummary(row,byId)}</p>
+                                {row.text("lastError") != "" ? (<p class="text-xs text-danger whitespace-normal">{row.text("lastError")}</p>) : null}
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            ) : null}
+        </div>
+    )
+}

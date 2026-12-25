@@ -1,0 +1,82 @@
+import { pushPath } from "std/router"
+import { jsonField } from "std/json"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { ShareDialog } from "../components/ShareDialog"
+import { EstimateDialog } from "../components/migration/Dialog"
+import { NewEstimate } from "../components/migration/New"
+import { ReportDialog } from "../components/reports/Dialog"
+import { reportLocation } from "../components/reports/model"
+import { Workspace } from "../state/Workspace"
+
+export func ReportsDialogHost(app: Workspace, kind: string, dialogId: string) {
+    if (kind == "report-columns" || kind == "report-filters" || kind == "report-details" || kind == "report-delete") && app.session.orgId != "" {
+        return (
+            <ReportDialog org={app.session.orgId} token={app.session.token} instance={dialogId} mode={app.dialog.kind} payload={app.dialog.payload} busy={app.dialog.busy}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(action: string, value: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if action == "apply" { app.tools.reportUpdate = value }
+                    if action == "saved" || action == "deleted" {
+                        dest := reportLocation(action == "deleted" ? "" : value)
+                        if dest == app.nav.route { app.tools.reload = app.tools.reload + 1 } else {
+                            app.nav.route = pushPath(dest)
+                            app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"Resource reports")
+                        }
+                    }
+                }} />
+        )
+    }
+    if kind == "report-share" && app.session.orgId != "" {
+        return (
+            <ShareDialog instance={dialogId} org={app.session.orgId} token={app.session.token} kind="resource_report" objectId={jsonField(app.dialog.payload,"id")}
+                name={jsonField(app.dialog.payload,"name")} onClose={() => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                }} />
+        )
+    }
+    if (kind == "estimate-scenario" || kind == "estimate-delete" || kind == "estimate-rename" || kind == "estimate-terraform") && app.session.orgId != "" {
+        return (
+            <EstimateDialog org={app.session.orgId} token={app.session.token} instance={dialogId} mode={app.dialog.kind} payload={app.dialog.payload}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(changed: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    deleted := app.dialog.kind == "estimate-delete"
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if changed && deleted {
+                        app.nav.route = pushPath("/migration-estimates")
+                        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,"/migration-estimates","Migration estimates")
+                    } else if changed {
+                        app.tools.reload = app.tools.reload + 1
+                    }
+                }} />
+        )
+    }
+    if kind == "migration" && app.session.orgId != "" {
+        return (
+            <NewEstimate org={app.session.orgId} token={app.session.token} instance={dialogId} origin={app.dialog.payload}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                close={(dest: string, title: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if dest != "" {
+                        app.nav.route = pushPath(dest)
+                        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,title)
+                    }
+                }} />
+        )
+    }
+    return <div class="hidden" />
+}

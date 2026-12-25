@@ -1,0 +1,1314 @@
+import { join } from "std/str"
+import { floor, round, finite, fixed } from "std/math"
+import { now, isoMillis, formatLocalDateTime } from "std/time"
+import { sorted, compareText } from "std/collections"
+import { jsonValue } from "std/json"
+import { mapPeerStatus, mapJobStatus } from "./kubeconfig_policy"
+import { formatDailyCost, formatEfficiency, formatMoney } from "./cost_model"
+import {
+    controlPlaneBucketLabel,
+    gpuIdleBucketLabel,
+    idleBucketLabel,
+    systemReservedBucketLabel,
+    unattachedStorageBucketLabel,
+    podEntry,
+    workloadEntry
+} from "./cost_surface"
+import {
+    buildEfficiencyReport,
+    formatDaily,
+    formatEfficiencyCell,
+    formatGpuCell,
+    formatGpuUtilizationCell,
+    totalWaste,
+    formatEfficiencyReportText,
+    formatCapacityType,
+    formatPair,
+    rightsizingNote
+} from "./efficiency_report"
+import { formatCores, formatMemory, compactFixed } from "./quantity"
+import { describeRateSource } from "./node_rates"
+import { describeNodeGpus, formatGpus } from "./gpu"
+import { describeGpuMetricsSource } from "./gpu_metrics"
+
+func isNum(j: Json) bool {
+    return j.kind() == "number" && finite(j.asNum())
+}
+
+func gpuText(gpus: number, utilVal: Json, unknown: bool) string {
+    if !(gpus > 0) { return "—" }
+    busy := isNum(utilVal) ? "" + round(utilVal.asNum() * 100) + "% busy" : (unknown ? "unknown" : "")
+    return busy != "" ? formatGpus(gpus) + " · " + busy : formatGpus(gpus)
+}
+
+export func describeGpuPriceBasis(basis: string) string {
+    if basis == "per-gpu-price" { return "per-GPU price" }
+    if basis == "reference" { return "published per-GPU reference ratio" }
+    if basis == "remainder" { return "node price less CPU and memory at reference rates" }
+    return "no node price"
+}
+
+func k8sManifestEditor(resourceKind: string) Json {
+    return Json { language: "yaml", resourceKind }
+}
+
+func k8sDescribe() Json {
+    return Json { language: "text" }
+}
+
+func k8sLogs() Json {
+    return Json { defaultTailLines: 500, supportsPrevious: true }
+}
+
+func k8sCostMetrics() Json {
+    return Json { defaultTimeRangeMs: 86400000 }
+}
+
+func refreshActions() Json[] {
+    return [Json { kind: "action", label: "Refresh", action: Json { type: "refresh-resource" } }]
+}
+
+func pairText(pair: Json) string {
+    return formatCores(pair.num("cpuCores")) + " CPU · " + formatMemory(pair.num("memoryBytes"))
+}
+
+func gibText(gib: number) string {
+    if gib <= 0 { return "—" }
+    if gib >= 10 { return "" + round(gib) + "Gi" }
+    return compactFixed(gib, 2) + "Gi"
+}
+
+func extrasText(storageGib: number, lbCount: number) string {
+    var parts: string[] = []
+    if storageGib > 0 { parts.push(gibText(storageGib)) }
+    if lbCount > 0 { parts.push("" + lbCount + " LB" + (lbCount == 1 ? "" : "s")) }
+    return parts.length > 0 ? join(parts, " · ") : "—"
+}
+
+func moneyCell(amount: Json, currency: string) string {
+    if !isNum(amount) { return "—" }
+    return formatMoney(amount.asNum(), currency) + "/day"
+}
+
+func costSection(entry: Json, costs: Json) Json[] {
+    if !entry.present() || entry.kind() != "object" || !costs.present() || costs.kind() != "object" {
+        return []
+    }
+    currency := costs.text("currency")
+    eff := formatEfficiency(entry.get("efficiency"))
+    money := formatDailyCost(entry.get("dailyCost"), currency)
+    var items: Json[] = []
+    if money != "" { items.push(Json { key: "Derived cost", value: money }) }
+    items.push(Json { key: "Requests", value: pairText(entry.get("requests")) })
+    if entry.get("usage").kind() == "object" {
+        items.push(Json { key: "Actual usage", value: pairText(entry.get("usage")) })
+    }
+    if eff != "" { items.push(Json { key: "Efficiency (used ÷ requested)", value: eff }) }
+    if entry.num("gpus") > 0 {
+        gUtil := entry.get("gpuUtilization")
+        items.push(Json { key: "GPUs", value: gpuText(entry.num("gpus"), gUtil, !isNum(gUtil)) })
+        if isNum(entry.get("gpuDailyCost")) {
+            items.push(Json { key: "GPU cost", value: moneyCell(entry.get("gpuDailyCost"), currency) })
+        }
+        if isNum(entry.get("gpuWastedDailyCost")) {
+            items.push(Json { key: "Requested GPU idle", value: moneyCell(entry.get("gpuWastedDailyCost"), currency) })
+        }
+    }
+    basisText := money != "" ?
+        "Apportioned from node prices (" + describeRateSource(costs.text("rateSource")) + "). A derived estimate, not a billed amount." :
+        "No hourly rate is available for this cluster's nodes, so capacity is shown without cost."
+    items.push(Json { key: "Basis", value: basisText })
+    return [Json {
+        kind: "section",
+        title: "Cost & efficiency",
+        children: [Json { kind: "key-value-list", items }]
+    }]
+}
+
+func namespaceCostTable(namespace: string, costs: Json) Json[] {
+    if !costs.present() || costs.kind() != "object" { return [] }
+    cluster := costs.get("cluster")
+    var workloads: Json[] = []
+    for w in cluster.rows("workloads") {
+        if w.text("namespace") == namespace { workloads.push(w) }
+    }
+    if workloads.length == 0 { return [] }
+
+    currency := costs.text("currency")
+    showGpu := cluster.get("gpu").num("nodeCount") > 0
+    var rows: Json[] = []
+    for w in workloads {
+        effStr := w.flag("usageUnknown") ? "unknown" : (formatEfficiency(w.get("efficiency")) != "" ? formatEfficiency(w.get("efficiency")) : "—")
+        var cells = Json {
+            workload: w.text("workload"),
+            kind: w.text("workloadKind"),
+            pods: "" + w.num("podCount"),
+            requests: pairText(w.get("requests")),
+            extras: extrasText(w.num("storageGib"), w.num("loadBalancerCount")),
+            efficiency: effStr,
+            cost: moneyCell(w.get("dailyCost"), currency)
+        }
+        if showGpu {
+            cells = cells.set("gpu", jsonValue(gpuText(w.num("gpus"), w.get("gpuUtilization"), w.flag("gpuUsageUnknown"))))
+        }
+        rows.push(Json { cells })
+    }
+
+    var columns: Json[] = [
+        Json { key: "workload", label: "Workload", width: "wide" },
+        Json { key: "kind", label: "Kind", width: "narrow" },
+        Json { key: "pods", label: "Pods", width: "narrow" },
+        Json { key: "requests", label: "Requests", mono: true }
+    ]
+    if showGpu { columns.push(Json { key: "gpu", label: "GPU", mono: true }) }
+    columns.push(Json { key: "extras", label: "Storage / LB", width: "narrow", mono: true })
+    columns.push(Json { key: "efficiency", label: "Efficiency" })
+    columns.push(Json { key: "cost", label: "Derived cost", width: "narrow" })
+
+    return [Json {
+        kind: "section",
+        title: "Cost by workload",
+        children: [Json { kind: "table", emphasizeFirstColumn: true, columns, rows }]
+    }]
+}
+
+func clusterComponentSection(costs: Json) Json[] {
+    cluster := costs.get("cluster")
+    currency := costs.text("currency")
+    gpu := cluster.get("gpu")
+    storage := cluster.get("storage")
+    lbs := cluster.get("loadBalancers")
+
+    var items: Json[] = []
+    if isNum(cluster.get("dailyNodeCost")) {
+        items.push(Json { key: "Nodes", value: formatMoney(cluster.num("dailyNodeCost"), currency) + "/day" })
+    }
+    if isNum(gpu.get("dailyCost")) {
+        nCnt := gpu.num("nodeCount")
+        suf := gpu.num("physical") > 0 ? " (" + formatGpus(gpu.num("physical")) + " on " + nCnt + " node" + (nCnt == 1 ? "" : "s") + ")" : ""
+        items.push(Json { key: "of which GPUs", value: formatMoney(gpu.num("dailyCost"), currency) + "/day" + suf })
+    }
+    if isNum(cluster.get("dailyControlPlaneCost")) {
+        items.push(Json { key: "Control plane", value: formatMoney(cluster.num("dailyControlPlaneCost"), currency) + "/day" })
+    }
+    if isNum(storage.get("dailyAttributedCost")) {
+        suf := storage.num("gib") > 0 ? " (" + gibText(storage.num("gib")) + " provisioned)" : ""
+        items.push(Json { key: "Persistent volumes", value: formatMoney(storage.num("dailyAttributedCost"), currency) + "/day" + suf })
+    }
+    if isNum(storage.get("dailyUnattachedCost")) {
+        uc := storage.num("unattachedCount")
+        items.push(Json {
+            key: "Unattached volumes",
+            value: formatMoney(storage.num("dailyUnattachedCost"), currency) + "/day (" + uc + " claim" + (uc == 1 ? "" : "s") + " nothing mounts)"
+        })
+    }
+    if isNum(lbs.get("dailyCost")) {
+        items.push(Json {
+            key: "Load balancers",
+            value: formatMoney(lbs.num("dailyCost"), currency) + "/day (" + lbs.num("provisionedCount") + " provisioned)"
+        })
+    }
+    if isNum(cluster.get("dailyTotalCost")) {
+        items.push(Json { key: "Total", value: formatMoney(cluster.num("dailyTotalCost"), currency) + "/day" })
+    }
+
+    if !isNum(storage.get("dailyAttributedCost")) && storage.num("gib") > 0 {
+        var unp: string[] = []
+        for c in storage.rows("unpricedClasses") { unp.push(c.asText()) }
+        clsStr := unp.length > 0 ? join(unp, ", ") : "these storage classes"
+        items.push(Json {
+            key: "Persistent volumes",
+            value: gibText(storage.num("gib")) + " across " + storage.num("count") + " claims. No price for " + clsStr + "."
+        })
+    }
+    if !isNum(lbs.get("dailyCost")) && lbs.num("count") > 0 {
+        cnt := lbs.num("count")
+        items.push(Json {
+            key: "Load balancers",
+            value: "" + cnt + " LoadBalancer Service" + (cnt == 1 ? "" : "s") + ". No per-load-balancer price is configured."
+        })
+    }
+    if storage.num("unboundCount") > 0 {
+        ubc := storage.num("unboundCount")
+        items.push(Json {
+            key: "Unbound claims",
+            value: "" + ubc + " claim" + (ubc == 1 ? "" : "s") + " never bound to a volume (" + gibText(storage.num("unboundGib")) + " requested). Not priced, nothing was provisioned."
+        })
+    }
+
+    if items.length == 0 { return [] }
+    return [Json {
+        kind: "section",
+        title: "What the cluster costs",
+        children: [Json { kind: "key-value-list", items }]
+    }]
+}
+
+func clusterCostTable(costs: Json) Json[] {
+    if !costs.present() || costs.kind() != "object" { return [] }
+    cluster := costs.get("cluster")
+    namespaces := cluster.rows("namespaces")
+    if namespaces.length == 0 && cluster.num("nodeCount") == 0 { return [] }
+
+    currency := costs.text("currency")
+    showGpu := cluster.get("gpu").num("nodeCount") > 0
+    var rows: Json[] = []
+    for ns in namespaces {
+        effStr := ns.flag("usageUnknown") ? "unknown" : (formatEfficiency(ns.get("efficiency")) != "" ? formatEfficiency(ns.get("efficiency")) : "—")
+        var cells = Json {
+            namespace: ns.text("namespace"),
+            pods: "" + ns.num("podCount"),
+            requests: pairText(ns.get("requests")),
+            extras: extrasText(ns.num("storageGib"), ns.num("loadBalancerCount")),
+            efficiency: effStr,
+            cost: moneyCell(ns.get("dailyCost"), currency)
+        }
+        if showGpu {
+            cells = cells.set("gpu", jsonValue(gpuText(ns.num("gpus"), ns.get("gpuUtilization"), ns.flag("gpuUsageUnknown"))))
+        }
+        rows.push(Json { cells })
+    }
+
+    var idleCpu = 0
+    var idleMem = 0
+    var resCpu = 0
+    var resMem = 0
+    for n in cluster.rows("nodes") {
+        idleCpu = idleCpu + n.get("idle").num("cpuCores")
+        idleMem = idleMem + n.get("idle").num("memoryBytes")
+        resCpu = resCpu + n.get("systemReserved").num("cpuCores")
+        resMem = resMem + n.get("systemReserved").num("memoryBytes")
+    }
+
+    idleCells := Json {
+        namespace: idleBucketLabel(),
+        pods: "—",
+        requests: pairText(Json { cpuCores: idleCpu, memoryBytes: idleMem }),
+        extras: "—",
+        efficiency: "—",
+        cost: moneyCell(cluster.get("dailyIdleCost"), currency)
+    }
+    rows.push(Json { cells: showGpu ? idleCells.set("gpu", jsonValue("—")) : idleCells })
+
+    resCells := Json {
+        namespace: systemReservedBucketLabel(),
+        pods: "—",
+        requests: pairText(Json { cpuCores: resCpu, memoryBytes: resMem }),
+        extras: "—",
+        efficiency: "—",
+        cost: moneyCell(cluster.get("dailySystemReservedCost"), currency)
+    }
+    rows.push(Json { cells: showGpu ? resCells.set("gpu", jsonValue("—")) : resCells })
+
+    if showGpu {
+        gpu := cluster.get("gpu")
+        rows.push(Json {
+            cells: Json {
+                namespace: gpuIdleBucketLabel(),
+                pods: "—",
+                requests: "—",
+                gpu: formatGpus(gpu.num("idle")),
+                extras: "—",
+                efficiency: "—",
+                cost: moneyCell(gpu.get("dailyIdleCost"), currency)
+            }
+        })
+    }
+    if isNum(cluster.get("hourlyControlPlaneCost")) {
+        cpCells := Json {
+            namespace: controlPlaneBucketLabel(),
+            pods: "—",
+            requests: "—",
+            extras: "—",
+            efficiency: "—",
+            cost: moneyCell(cluster.get("dailyControlPlaneCost"), currency)
+        }
+        rows.push(Json { cells: showGpu ? cpCells.set("gpu", jsonValue("—")) : cpCells })
+    }
+    storage := cluster.get("storage")
+    if storage.num("unattachedCount") > 0 {
+        stCells := Json {
+            namespace: unattachedStorageBucketLabel(),
+            pods: "—",
+            requests: "—",
+            extras: gibText(storage.num("unattachedGib")),
+            efficiency: "—",
+            cost: moneyCell(storage.get("dailyUnattachedCost"), currency)
+        }
+        rows.push(Json { cells: showGpu ? stCells.set("gpu", jsonValue("—")) : stCells })
+    }
+
+    var columns: Json[] = [
+        Json { key: "namespace", label: "Namespace", width: "wide" },
+        Json { key: "pods", label: "Pods", width: "narrow" },
+        Json { key: "requests", label: "Requests", mono: true }
+    ]
+    if showGpu { columns.push(Json { key: "gpu", label: "GPU", mono: true }) }
+    columns.push(Json { key: "extras", label: "Storage / LB", width: "narrow", mono: true })
+    columns.push(Json { key: "efficiency", label: "Efficiency" })
+    columns.push(Json { key: "cost", label: "Derived cost", width: "narrow" })
+
+    var out: Json[] = [Json {
+        kind: "section",
+        title: "Cost by namespace",
+        children: [Json { kind: "table", emphasizeFirstColumn: true, columns, rows }]
+    }]
+    for s in clusterComponentSection(costs) { out.push(s) }
+    return out
+}
+
+func storageTable(costs: Json) Json[] {
+    volumes := costs.get("cluster").get("storage").rows("volumes")
+    if volumes.length == 0 { return [] }
+    currency := costs.text("currency")
+    var rows: Json[] = []
+    for v in volumes {
+        attr := v.flag("unbound") ?
+            "Unbound (" + v.text("phase") + ")" :
+            (v.flag("unattached") ? "Mounted by nothing" :
+                (v.flag("shared") ? "Shared, charged to the namespace" : v.text("workloadKind") + " " + v.text("workload")))
+        rows.push(Json {
+            cells: Json {
+                claim: v.text("namespace") + "/" + v.text("name"),
+                size: gibText(v.num("gib")) + (v.text("capacityBasis") == "requested" ? " (requested)" : ""),
+                class: v.text("storageClass") != "" ? v.text("storageClass") : "(default)",
+                attribution: attr,
+                cost: moneyCell(v.get("dailyCost"), currency)
+            }
+        })
+    }
+    return [Json {
+        kind: "section",
+        title: "Persistent volumes",
+        children: [Json {
+            kind: "table",
+            emphasizeFirstColumn: true,
+            columns: [
+                Json { key: "claim", label: "Claim", width: "wide" },
+                Json { key: "size", label: "Size", width: "narrow", mono: true },
+                Json { key: "class", label: "Storage class" },
+                Json { key: "attribution", label: "Attributed to", width: "wide" },
+                Json { key: "cost", label: "Derived cost", width: "narrow" }
+            ],
+            rows
+        }]
+    }]
+}
+
+func loadBalancerTable(costs: Json) Json[] {
+    lbs := costs.get("cluster").get("loadBalancers").rows("loadBalancers")
+    if lbs.length == 0 { return [] }
+    currency := costs.text("currency")
+    var rows: Json[] = []
+    for lb in lbs {
+        wName := lb.text("workload")
+        rows.push(Json {
+            cells: Json {
+                service: lb.text("namespace") + "/" + lb.text("name"),
+                address: lb.flag("pending") ? "(not provisioned)" : lb.text("address"),
+                class: lb.text("loadBalancerClass") != "" ? lb.text("loadBalancerClass") : "(provider default)",
+                attribution: wName != "" ? lb.text("workloadKind") + " " + wName : "No single workload, charged to the namespace",
+                cost: moneyCell(lb.get("dailyCost"), currency)
+            }
+        })
+    }
+    return [Json {
+        kind: "section",
+        title: "Load balancers",
+        children: [Json {
+            kind: "table",
+            emphasizeFirstColumn: true,
+            columns: [
+                Json { key: "service", label: "Service", width: "wide" },
+                Json { key: "address", label: "Address", mono: true },
+                Json { key: "class", label: "Class" },
+                Json { key: "attribution", label: "Attributed to", width: "wide" },
+                Json { key: "cost", label: "Derived cost", width: "narrow" }
+            ],
+            rows
+        }]
+    }]
+}
+
+func gpuSections(costs: Json) Json[] {
+    cluster := costs.get("cluster")
+    gpu := cluster.get("gpu")
+    if gpu.num("nodeCount") == 0 { return [] }
+    currency := costs.text("currency")
+    nCnt := gpu.num("nodeCount")
+
+    var summary: Json[] = [Json {
+        key: "GPUs",
+        value: formatGpus(gpu.num("physical")) + " on " + nCnt + " node" + (nCnt == 1 ? "" : "s") + ", " + formatGpus(gpu.num("allocated")) + " requested"
+    }]
+    if isNum(gpu.get("dailyCost")) {
+        summary.push(Json { key: "GPU cost", value: moneyCell(gpu.get("dailyCost"), currency) })
+    }
+    if isNum(gpu.get("dailyIdleCost")) {
+        summary.push(Json {
+            key: "Unrequested GPUs",
+            value: moneyCell(gpu.get("dailyIdleCost"), currency) + " (" + formatGpus(gpu.num("idle")) + "): allocatable GPUs no pod asked for"
+        })
+    }
+    if isNum(gpu.get("utilization")) {
+        summary.push(Json {
+            key: "GPU utilization",
+            value: "" + round(gpu.num("utilization") * 100) + "% busy (GPU-weighted)"
+        })
+    }
+    if isNum(gpu.get("wastedDailyCost")) {
+        summary.push(Json {
+            key: "Requested but idle",
+            value: moneyCell(gpu.get("wastedDailyCost"), currency) + ": GPU time workloads hold and do not use"
+        })
+    }
+    if costs.get("gpuMetrics").kind() == "object" {
+        summary.push(Json { key: "Utilization source", value: describeGpuMetricsSource(costs.get("gpuMetrics")) })
+    }
+
+    var nodeRows: Json[] = []
+    for n in cluster.rows("nodes") {
+        ng := n.get("gpu")
+        if ng.kind() != "object" { continue }
+        hp := ng.get("hourlyPool")
+        hi := ng.get("hourlyIdleCost")
+        nodeRows.push(Json {
+            cells: Json {
+                node: n.text("name"),
+                gpus: describeNodeGpus(ng.get("inventory")),
+                requested: formatGpus(ng.num("allocated")),
+                idle: formatGpus(ng.num("idle")),
+                basis: describeGpuPriceBasis(ng.text("priceBasis")),
+                cost: moneyCell(isNum(hp) ? jsonValue(hp.asNum() * 24) : jsonValue(null), currency),
+                idleCost: moneyCell(isNum(hi) ? jsonValue(hi.asNum() * 24) : jsonValue(null), currency)
+            }
+        })
+    }
+
+    var gpuWorkloads: Json[] = []
+    for w in cluster.rows("workloads") {
+        if w.num("gpus") > 0 { gpuWorkloads.push(w) }
+    }
+    orderedGw := sorted(gpuWorkloads, (a: Json, b: Json) => {
+        da := isNum(a.get("gpuDailyCost")) ? a.num("gpuDailyCost") : -1
+        db := isNum(b.get("gpuDailyCost")) ? b.num("gpuDailyCost") : -1
+        if db != da { return db - da }
+        return compareText(a.text("key"), b.text("key"))
+    })
+    var workloadRows: Json[] = []
+    for w in orderedGw {
+        util := w.get("gpuUtilization")
+        workloadRows.push(Json {
+            cells: Json {
+                workload: w.text("namespace") + "/" + w.text("workload"),
+                kind: w.text("workloadKind"),
+                gpus: formatGpus(w.num("gpus")),
+                busy: isNum(util) ? "" + round(util.asNum() * 100) + "%" : "unknown",
+                idle: moneyCell(w.get("gpuWastedDailyCost"), currency),
+                cost: moneyCell(w.get("gpuDailyCost"), currency)
+            }
+        })
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "GPU summary",
+            children: [Json { kind: "key-value-list", items: summary }]
+        },
+        Json {
+            kind: "section",
+            title: "GPU nodes",
+            children: [Json {
+                kind: "table",
+                emphasizeFirstColumn: true,
+                columns: [
+                    Json { key: "node", label: "Node", width: "wide" },
+                    Json { key: "gpus", label: "GPUs", width: "wide" },
+                    Json { key: "requested", label: "Requested", width: "narrow", mono: true },
+                    Json { key: "idle", label: "Unrequested", width: "narrow", mono: true },
+                    Json { key: "basis", label: "GPU share priced by" },
+                    Json { key: "cost", label: "GPU cost", width: "narrow" },
+                    Json { key: "idleCost", label: "Idle cost", width: "narrow" }
+                ],
+                rows: nodeRows
+            }]
+        }
+    ]
+    if workloadRows.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "GPU workloads",
+            children: [Json {
+                kind: "table",
+                emphasizeFirstColumn: true,
+                columns: [
+                    Json { key: "workload", label: "Workload", width: "wide" },
+                    Json { key: "kind", label: "Kind", width: "narrow" },
+                    Json { key: "gpus", label: "GPUs", width: "narrow", mono: true },
+                    Json { key: "busy", label: "Busy", width: "narrow" },
+                    Json { key: "idle", label: "Requested idle", width: "narrow" },
+                    Json { key: "cost", label: "GPU cost", width: "narrow" }
+                ],
+                rows: workloadRows
+            }]
+        })
+    }
+    sections.push(Json {
+        kind: "section",
+        title: "How GPU cost is worked out",
+        children: [Json {
+            kind: "text",
+            variant: "muted",
+            content: join([
+                "• A GPU node's price is split into a GPU share and a CPU/memory share before anyone is charged. The GPU share is charged by GPU requests; a CPU-only pod on a GPU node pays only for CPU and memory.",
+                "• A MIG slice pays its fraction of the card (compute slices out of 7), and a time-sliced or MPS replica pays 1/replicas.",
+                "• Unrequested GPUs are their own line, never spread across tenants. Requested-but-idle GPU time is the workload's waste, measured from DCGM or AMD exporter metrics.",
+                "• Derived from node prices, not billed amounts."
+            ], "\n")
+        }]
+    })
+    return sections
+}
+
+func gpuRightsizingSection(report: Json) Json[] {
+    findings := report.rows("gpuRightsizing")
+    if findings.length == 0 { return [] }
+    currency := report.text("currency")
+    var rows: Json[] = []
+    for f in findings {
+        gpp := f.num("gpusPerPod")
+        sug := (f.text("suggestion") == "mig" && f.get("profile").kind() == "object") ?
+            "MIG " + f.get("profile").text("name") + (gpp > 1 ? " ×" + gpp : "") :
+            "Share the GPU (time-slicing or MPS)"
+        rows.push(Json {
+            cells: Json {
+                workload: f.text("namespace") + "/" + f.text("workload"),
+                model: f.text("model"),
+                p95: "" + round(f.num("p95Utilization") * 100) + "%",
+                memory: fixed(f.num("peakMemoryMiB") / 1024, 1) + " GiB",
+                suggestion: sug,
+                saving: formatDaily(f.get("savingDailyCost"), currency)
+            }
+        })
+    }
+    return [Json {
+        kind: "section",
+        title: "GPU right-sizing",
+        children: [
+            Json {
+                kind: "table",
+                emphasizeFirstColumn: true,
+                columns: [
+                    Json { key: "workload", label: "Workload", width: "wide" },
+                    Json { key: "model", label: "GPU", width: "narrow" },
+                    Json { key: "p95", label: "p95 busy", width: "narrow" },
+                    Json { key: "memory", label: "Peak memory", width: "narrow" },
+                    Json { key: "suggestion", label: "Suggestion", width: "wide" },
+                    Json { key: "saving", label: "Saving", width: "narrow" }
+                ],
+                rows
+            },
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "Whole GPUs whose p95 utilization and peak memory, over the metrics history, fit a smaller MIG profile with 25% headroom. Moving to MIG means repartitioning the node (the GPU operator's mig.config label) and changing the workload's request to the profile's resource. A workload is only listed when every one of its GPU pods fits and has a day of history."
+            }
+        ]
+    }]
+}
+
+func typeIdForWorkloadKind(kind: string) string {
+    if kind == "Deployment" { return "k8s-deployment" }
+    if kind == "StatefulSet" { return "k8s-statefulset" }
+    if kind == "DaemonSet" { return "k8s-daemonset" }
+    return ""
+}
+
+func nodeGroupTable(rows: Json[], currency: string) Json {
+    var tableRows: Json[] = []
+    for row in rows {
+        shareVal := row.get("idleShare")
+        tableRows.push(Json {
+            cells: Json {
+                name: row.text("label"),
+                capacity: formatCapacityType(row.text("capacityType")),
+                types: row.text("instanceTypes"),
+                nodes: "" + row.num("nodeCount"),
+                idleShare: isNum(shareVal) ? "" + round(shareVal.asNum() * 100) + "%" : "—",
+                idle: formatDaily(row.get("dailyIdleCost"), currency),
+                wasted: formatDaily(row.get("wastedDailyCost"), currency),
+                cost: formatDaily(row.get("dailyNodeCost"), currency)
+            }
+        })
+    }
+    return Json {
+        kind: "table",
+        emphasizeFirstColumn: true,
+        columns: [
+            Json { key: "name", label: "Node group" },
+            Json { key: "capacity", label: "Capacity", width: "narrow" },
+            Json { key: "types", label: "Instance type", width: "narrow" },
+            Json { key: "nodes", label: "Nodes", width: "narrow" },
+            Json { key: "idleShare", label: "Idle", width: "narrow" },
+            Json { key: "idle", label: "Idle cost", width: "narrow" },
+            Json { key: "wasted", label: "Unused requests", width: "narrow" },
+            Json { key: "cost", label: "Node cost", width: "narrow" }
+        ],
+        rows: tableRows
+    }
+}
+
+func efficiencyTable(rows: Json[], currency: string, accountId: string, showKind: bool, showGpu: bool) Json {
+    var tableRows: Json[] = []
+    for row in rows {
+        typeId := showKind ? typeIdForWorkloadKind(row.text("workloadKind")) : ""
+        var cells = Json {
+            name: showKind ? row.text("namespace") + "/" + row.text("label") : row.text("label"),
+            requested: formatPair(row.get("requests"), false),
+            used: formatPair(row.get("usage"), row.flag("unknown")),
+            cpu: formatEfficiencyCell(row, "cpu"),
+            memory: formatEfficiencyCell(row, "memory"),
+            wasted: formatDaily(totalWaste(row), currency),
+            cost: formatDaily(row.get("dailyCost"), currency)
+        }
+        if showKind {
+            cells = cells.set("kind", jsonValue(row.text("workloadKind")))
+        }
+        if showGpu {
+            cells = cells.set("gpu", jsonValue(formatGpuCell(row)))
+            cells = cells.set("gpuBusy", jsonValue(formatGpuUtilizationCell(row)))
+        }
+        if typeId != "" && accountId != "" {
+            cells = cells.set("open", Json {
+                kind: "action",
+                label: "Open",
+                variant: "ghost",
+                action: Json {
+                    type: "navigate-to-resource",
+                    pluginId: "kubernetes",
+                    resourceTypeId: typeId,
+                    resourceId: accountId + ":" + typeId + ":" + row.text("namespace") + ":" + row.text("label")
+                }
+            })
+        }
+        tableRows.push(Json { cells })
+    }
+
+    var columns: Json[] = [Json { key: "name", label: showKind ? "Workload" : "Namespace", width: "wide" }]
+    if showKind { columns.push(Json { key: "kind", label: "Kind", width: "narrow" }) }
+    columns.push(Json { key: "requested", label: "Requested", mono: true })
+    columns.push(Json { key: "used", label: "Used", mono: true })
+    columns.push(Json { key: "cpu", label: "CPU", width: "narrow" })
+    columns.push(Json { key: "memory", label: "Mem", width: "narrow" })
+    if showGpu {
+        columns.push(Json { key: "gpu", label: "GPU", width: "narrow", mono: true })
+        columns.push(Json { key: "gpuBusy", label: "GPU busy", width: "narrow" })
+    }
+    columns.push(Json { key: "wasted", label: "Wasted", width: "narrow" })
+    columns.push(Json { key: "cost", label: "Cost", width: "narrow" })
+    if showKind { columns.push(Json { key: "open", label: "", width: "narrow" }) }
+
+    return Json {
+        kind: "table",
+        emphasizeFirstColumn: true,
+        columns,
+        rows: tableRows
+    }
+}
+
+func efficiencyTab(costs: Json, accountId: string, generatedAt: string, namespaceFilter: string) Json[] {
+    report := buildEfficiencyReport(costs.get("cluster"), generatedAt, namespaceFilter, costs.get("nodeAttributes"))
+    if report.rows("namespaces").length == 0 && report.rows("workloads").length == 0 { return [] }
+
+    currency := report.text("currency")
+    totals := report.get("totals")
+    measured := report.flag("measured")
+    hasGpus := report.flag("hasGpus")
+    title := namespaceFilter != "" ? "Kubernetes efficiency: namespace " + namespaceFilter : "Kubernetes efficiency report"
+
+    var summary: Json[] = [
+        Json { key: "Requested", value: formatPair(totals.get("requests"), false) },
+        Json { key: "Actually used", value: formatPair(totals.get("usage"), !measured) },
+        Json { key: "Requested but unused", value: formatPair(totals.get("wasted"), !measured) },
+        Json { key: "Cost of the unused", value: formatDaily(totals.get("wastedDailyCost"), currency) },
+        Json { key: "Attributed cost", value: formatDaily(totals.get("dailyCost"), currency) }
+    ]
+    if isNum(totals.get("dailyIdleCost")) {
+        summary.push(Json {
+            key: "Idle node capacity",
+            value: formatDaily(totals.get("dailyIdleCost"), currency) + ", capacity nobody requested"
+        })
+    }
+    if isNum(totals.get("dailyUnattachedStorageCost")) {
+        summary.push(Json {
+            key: "Unattached storage",
+            value: formatDaily(totals.get("dailyUnattachedStorageCost"), currency) + ", volumes no running pod mounts"
+        })
+    }
+    if hasGpus {
+        util := totals.get("gpuUtilization")
+        utilSuf := isNum(util) ? ", " + round(util.asNum() * 100) + "% busy" : ""
+        summary.push(Json {
+            key: "GPU cost",
+            value: formatDaily(totals.get("gpuDailyCost"), currency) + " for " + formatGpus(totals.num("gpus")) + " requested" + utilSuf
+        })
+        summary.push(Json {
+            key: "Requested GPU idle",
+            value: formatDaily(totals.get("gpuWastedDailyCost"), currency) + ": GPU time held and not used"
+        })
+        if isNum(totals.get("dailyIdleGpuCost")) {
+            idleG := isNum(totals.get("idleGpus")) ? totals.num("idleGpus") : 0
+            summary.push(Json {
+                key: "Unrequested GPUs",
+                value: formatDaily(totals.get("dailyIdleGpuCost"), currency) + " (" + formatGpus(idleG) + "): GPUs nobody asked for"
+            })
+        }
+    }
+
+    var caveats: string[] = []
+    if !measured {
+        caveats.push("metrics-server is not reporting, so nothing here is measured and efficiency figures read “unknown”. Install it and the report fills in on the next refresh.")
+    } else if report.num("unknownWorkloads") > 0 {
+        caveats.push("" + report.num("unknownWorkloads") + " of " + report.num("totalWorkloads") + " workloads reported no usage and read “unknown”. They are sorted last: an unmeasured workload is neither efficient nor wasteful.")
+    }
+    if report.flag("partiallyPriced") {
+        caveats.push("Some nodes have no hourly rate, so their workloads show a waste figure in CPU and memory but not in money.")
+    }
+    if hasGpus {
+        if costs.get("gpuMetrics").kind() == "object" {
+            caveats.push(describeGpuMetricsSource(costs.get("gpuMetrics")))
+        } else {
+            caveats.push("No pod in scope requests a GPU, so no GPU metrics were read.")
+        }
+        caveats.push("Wasted includes requested-but-idle GPU time wherever GPU utilization was measured. Time-sliced and MPS GPUs read “unknown”: no exporter can say which sharer is busy.")
+    }
+    caveats.push(rightsizingNote())
+
+    var bulletLines: string[] = []
+    for c in caveats { bulletLines.push("• " + c) }
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Summary", children: [Json { kind: "key-value-list", items: summary }] },
+        Json {
+            kind: "section",
+            title: "By namespace, worst first",
+            children: [efficiencyTable(report.rows("namespaces"), currency, "", false, hasGpus)]
+        },
+        Json {
+            kind: "section",
+            title: "By workload, worst first",
+            children: [efficiencyTable(report.rows("workloads"), currency, accountId, true, hasGpus)]
+        }
+    ]
+    for rsSec in gpuRightsizingSection(report) { sections.push(rsSec) }
+    nodeGroups := report.rows("nodeGroups")
+    if nodeGroups.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "By node group, most idle first",
+            children: [nodeGroupTable(nodeGroups, currency)]
+        })
+    }
+    sections.push(Json {
+        kind: "section",
+        title: "How to read this",
+        children: [Json { kind: "text", content: join(bulletLines, "\n"), variant: "muted" }]
+    })
+    sections.push(Json {
+        kind: "section",
+        title: "Share",
+        children: [Json { kind: "text", content: formatEfficiencyReportText(report, title), variant: "mono", copyable: true }]
+    })
+
+    return [Json { id: "efficiency", label: "Efficiency", sections }]
+}
+
+export func renderGenericDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    var items: Json[] = []
+    if fields.kind() == "object" {
+        for key in fields.keys() {
+            items.push(Json { key, value: fields.text(key) })
+        }
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.text("resourceTypeId"),
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [Json {
+            kind: "section",
+            title: "Details",
+            children: [Json { kind: "key-value-list", items }]
+        }],
+        headerActions: refreshActions()
+    }
+}
+
+export func renderClusterDetail(resource: Json, costs: Json) Json {
+    generic := renderGenericDetail(resource)
+    if !costs.present() || costs.kind() != "object" {
+        return generic.set("metricsCapability", k8sCostMetrics())
+    }
+    storage := storageTable(costs)
+    lbs := loadBalancerTable(costs)
+    gpu := gpuSections(costs)
+
+    var sections: Json[] = []
+    for s in clusterCostTable(costs) { sections.push(s) }
+    for s in generic.rows("sections") { sections.push(s) }
+
+    var customTabs: Json[] = []
+    for t in efficiencyTab(costs, resource.text("accountId"), costs.text("generatedAt"), "") {
+        customTabs.push(t)
+    }
+    if gpu.length > 0 {
+        customTabs.push(Json { id: "gpus", label: "GPUs", sections: gpu })
+    }
+    if storage.length > 0 || lbs.length > 0 {
+        var snSecs: Json[] = []
+        for s in storage { snSecs.push(s) }
+        for s in lbs { snSecs.push(s) }
+        customTabs.push(Json { id: "storage-and-network", label: "Storage & load balancers", sections: snSecs })
+    }
+
+    return generic.merge(Json {
+        subtitle: "Kubernetes cluster",
+        sections,
+        customTabs,
+        metricsCapability: k8sCostMetrics()
+    })
+}
+
+export func renderNamespaceDetail(resource: Json, costs: Json) Json {
+    fields := resource.get("fields")
+    name := fields.text("name") != "" ? fields.text("name") : resource.text("displayName")
+    generic := renderGenericDetail(resource)
+    if !costs.present() || costs.kind() != "object" {
+        return generic.set("metricsCapability", k8sCostMetrics())
+    }
+    entry := costs.get("namespaces").get(name)
+    var sections: Json[] = []
+    for s in costSection(entry, costs) { sections.push(s) }
+    for s in namespaceCostTable(name, costs) { sections.push(s) }
+    for s in generic.rows("sections") { sections.push(s) }
+    return generic.merge(Json {
+        subtitle: "Namespace",
+        sections,
+        customTabs: efficiencyTab(costs, resource.text("accountId"), costs.text("generatedAt"), name),
+        metricsCapability: k8sCostMetrics()
+    })
+}
+
+func formatTimeRemaining(expiresAt: string) string {
+    expMs := isoMillis(expiresAt)
+    if !finite(expMs) { return "Expired" }
+    remaining := expMs - now()
+    if remaining <= 0 { return "Expired" }
+    hours := floor(remaining / 3600000)
+    minutes := floor((remaining % 3600000) / 60000)
+    if hours > 0 { return "" + hours + "h " + minutes + "m remaining" }
+    if minutes > 0 { return "" + minutes + "m remaining" }
+    return "< 1m remaining"
+}
+
+func formatTtl(seconds: number) string {
+    if seconds >= 86400 { return "" + (seconds / 86400) + "d" }
+    if seconds >= 3600 { return "" + (seconds / 3600) + "h" }
+    if seconds >= 60 { return "" + (seconds / 60) + "m" }
+    return "" + seconds + "s"
+}
+
+export func renderPodDetail(resource: Json, costs: Json) Json {
+    fields := resource.get("fields")
+    statusStr := fields.text("status") != "" ? fields.text("status") : "Unknown"
+    ns := fields.text("namespace") != "" ? fields.text("namespace") : "default"
+    name := fields.text("name") != "" ? fields.text("name") : resource.text("displayName")
+    costEntry := podEntry(costs, ns, name)
+    isEphemeral := fields.text("ephemeral") == "true"
+    expiresAt := fields.text("expiresAt")
+    ttlSeconds := fields.num("ttlSeconds")
+
+    subtitle := isEphemeral ? "Scratch pod in " + ns : "Pod in " + ns
+    var sections: Json[] = []
+    if isEphemeral {
+        var ephItems: Json[] = [
+            Json { key: "Type", value: "Ephemeral (auto-destroys after TTL)" },
+            Json { key: "TTL", value: formatTtl(ttlSeconds) }
+        ]
+        if expiresAt != "" {
+            ephItems.push(Json { key: "Time Remaining", value: formatTimeRemaining(expiresAt) })
+            ephItems.push(Json { key: "Expires At", value: formatLocalDateTime(expiresAt) })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Scratch Pod",
+            children: [Json { kind: "key-value-list", items: ephItems }]
+        })
+    }
+
+    var podItems: Json[] = [
+        Json { key: "Namespace", value: fields.text("namespace") },
+        Json { key: "Image", value: fields.text("image") },
+        Json { key: "Status", value: statusStr }
+    ]
+    if fields.get("restarts").present() {
+        podItems.push(Json { key: "Restarts", value: fields.text("restarts") })
+    }
+    if fields.text("containerName") != "" {
+        podItems.push(Json { key: "Container", value: fields.text("containerName") })
+    }
+    if fields.text("nodeName") != "" {
+        podItems.push(Json { key: "Node", value: fields.text("nodeName") })
+    }
+    if fields.text("requestCpu") != "" {
+        podItems.push(Json {
+            key: "Requests",
+            value: fields.text("requestCpu") + " CPU · " + fields.text("requestMemory")
+        })
+    }
+    sections.push(Json {
+        kind: "section",
+        title: "Pod Info",
+        children: [Json { kind: "key-value-list", items: podItems }]
+    })
+    for s in costSection(costEntry, costs) { sections.push(s) }
+
+    return Json {
+        execConsole: true,
+        title: resource.text("displayName"),
+        subtitle,
+        status: Json { kind: "status-dot", status: mapPeerStatus(statusStr), label: statusStr },
+        sections,
+        headerActions: refreshActions(),
+        manifestEditor: k8sManifestEditor("Pod"),
+        describe: k8sDescribe(),
+        logs: k8sLogs(),
+        metricsCapability: k8sCostMetrics()
+    }
+}
+
+export func renderDeploymentDetail(resource: Json, costs: Json) Json {
+    fields := resource.get("fields")
+    ready := fields.num("readyReplicas")
+    desired := fields.num("replicas")
+    allReady := ready == desired && desired > 0
+    ns := fields.text("namespace") != "" ? fields.text("namespace") : "default"
+    name := fields.text("name") != "" ? fields.text("name") : resource.text("displayName")
+    costEntry := workloadEntry(costs, ns, "Deployment", name)
+
+    var items: Json[] = [
+        Json { key: "Namespace", value: fields.text("namespace") },
+        Json { key: "Replicas", value: "" + ready + "/" + desired }
+    ]
+    if fields.text("image") != "" { items.push(Json { key: "Image", value: fields.text("image") }) }
+    if fields.text("strategy") != "" { items.push(Json { key: "Strategy", value: fields.text("strategy") }) }
+    if fields.text("requestCpu") != "" {
+        items.push(Json {
+            key: "Requests (per pod)",
+            value: fields.text("requestCpu") + " CPU · " + fields.text("requestMemory")
+        })
+    }
+    var sections: Json[] = [Json {
+        kind: "section",
+        title: "Deployment Info",
+        children: [Json { kind: "key-value-list", items }]
+    }]
+    for s in costSection(costEntry, costs) { sections.push(s) }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Deployment in " + ns,
+        status: Json {
+            kind: "status-dot",
+            status: allReady ? "healthy" : (ready > 0 ? "degraded" : "error"),
+            label: "" + ready + "/" + desired + " ready"
+        },
+        sections,
+        headerActions: refreshActions(),
+        manifestEditor: k8sManifestEditor("Deployment"),
+        describe: k8sDescribe(),
+        logs: k8sLogs(),
+        metricsCapability: k8sCostMetrics()
+    }
+}
+
+export func renderServiceDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    ns := fields.text("namespace") != "" ? fields.text("namespace") : "default"
+    var items: Json[] = [
+        Json { key: "Namespace", value: fields.text("namespace") },
+        Json { key: "Type", value: fields.text("type") != "" ? fields.text("type") : "ClusterIP" }
+    ]
+    if fields.text("clusterIP") != "" { items.push(Json { key: "Cluster IP", value: fields.text("clusterIP") }) }
+    if fields.text("ports") != "" { items.push(Json { key: "Ports", value: fields.text("ports") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Service in " + ns,
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [Json {
+            kind: "section",
+            title: "Service Info",
+            children: [Json { kind: "key-value-list", items }]
+        }],
+        headerActions: refreshActions(),
+        manifestEditor: k8sManifestEditor("Service"),
+        describe: k8sDescribe(),
+        logs: k8sLogs()
+    }
+}
+
+export func renderStatefulSetDetail(resource: Json, costs: Json) Json {
+    fields := resource.get("fields")
+    ready := fields.num("readyReplicas")
+    desired := fields.num("replicas")
+    allReady := ready == desired && desired > 0
+    ns := fields.text("namespace") != "" ? fields.text("namespace") : "default"
+    name := fields.text("name") != "" ? fields.text("name") : resource.text("displayName")
+    costEntry := workloadEntry(costs, ns, "StatefulSet", name)
+
+    var items: Json[] = [
+        Json { key: "Namespace", value: fields.text("namespace") },
+        Json { key: "Replicas", value: "" + ready + "/" + desired }
+    ]
+    if fields.text("image") != "" { items.push(Json { key: "Image", value: fields.text("image") }) }
+    var sections: Json[] = [Json {
+        kind: "section",
+        title: "StatefulSet Info",
+        children: [Json { kind: "key-value-list", items }]
+    }]
+    for s in costSection(costEntry, costs) { sections.push(s) }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "StatefulSet in " + ns,
+        status: Json {
+            kind: "status-dot",
+            status: allReady ? "healthy" : (ready > 0 ? "degraded" : "error"),
+            label: "" + ready + "/" + desired + " ready"
+        },
+        sections,
+        headerActions: refreshActions(),
+        manifestEditor: k8sManifestEditor("StatefulSet"),
+        describe: k8sDescribe(),
+        logs: k8sLogs(),
+        metricsCapability: k8sCostMetrics()
+    }
+}
+
+export func renderDaemonSetDetail(resource: Json, costs: Json) Json {
+    fields := resource.get("fields")
+    ready := fields.num("numberReady")
+    desired := fields.num("desiredNumberScheduled")
+    allReady := ready == desired && desired > 0
+    ns := fields.text("namespace") != "" ? fields.text("namespace") : "default"
+    name := fields.text("name") != "" ? fields.text("name") : resource.text("displayName")
+    costEntry := workloadEntry(costs, ns, "DaemonSet", name)
+
+    var items: Json[] = [
+        Json { key: "Namespace", value: fields.text("namespace") },
+        Json { key: "Desired", value: "" + desired },
+        Json { key: "Ready", value: "" + ready }
+    ]
+    if fields.text("image") != "" { items.push(Json { key: "Image", value: fields.text("image") }) }
+    var sections: Json[] = [Json {
+        kind: "section",
+        title: "DaemonSet Info",
+        children: [Json { kind: "key-value-list", items }]
+    }]
+    for s in costSection(costEntry, costs) { sections.push(s) }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "DaemonSet in " + ns,
+        status: Json {
+            kind: "status-dot",
+            status: allReady ? "healthy" : (ready > 0 ? "degraded" : "error"),
+            label: "" + ready + "/" + desired + " ready"
+        },
+        sections,
+        headerActions: refreshActions(),
+        manifestEditor: k8sManifestEditor("DaemonSet"),
+        describe: k8sDescribe(),
+        logs: k8sLogs(),
+        metricsCapability: k8sCostMetrics()
+    }
+}
+
+export func renderJobDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    ns := fields.text("namespace") != "" ? fields.text("namespace") : "default"
+    statusStr := fields.text("status") != "" ? fields.text("status") : "Unknown"
+    var items: Json[] = [
+        Json { key: "Namespace", value: fields.text("namespace") },
+        Json { key: "Completions", value: fields.text("completions") },
+        Json { key: "Status", value: statusStr }
+    ]
+    if fields.text("image") != "" { items.push(Json { key: "Image", value: fields.text("image") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Job in " + ns,
+        status: Json { kind: "status-dot", status: mapJobStatus(statusStr), label: statusStr },
+        sections: [Json {
+            kind: "section",
+            title: "Job Info",
+            children: [Json { kind: "key-value-list", items }]
+        }],
+        headerActions: refreshActions(),
+        manifestEditor: k8sManifestEditor("Job"),
+        describe: k8sDescribe(),
+        logs: k8sLogs()
+    }
+}
+
+export func renderCronJobDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    ns := fields.text("namespace") != "" ? fields.text("namespace") : "default"
+    suspended := fields.text("suspended") == "true"
+    var items: Json[] = [
+        Json { key: "Namespace", value: fields.text("namespace") },
+        Json { key: "Schedule", value: fields.text("schedule") },
+        Json { key: "Suspended", value: suspended ? "Yes" : "No" }
+    ]
+    if fields.text("lastSchedule") != "" {
+        items.push(Json { key: "Last Schedule", value: fields.text("lastSchedule") })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "CronJob in " + ns,
+        status: Json {
+            kind: "status-dot",
+            status: suspended ? "degraded" : "healthy",
+            label: suspended ? "Suspended" : "Active"
+        },
+        sections: [Json {
+            kind: "section",
+            title: "CronJob Info",
+            children: [Json { kind: "key-value-list", items }]
+        }],
+        headerActions: refreshActions(),
+        manifestEditor: k8sManifestEditor("CronJob"),
+        describe: k8sDescribe()
+    }
+}
+
+export func renderIngressDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    ns := fields.text("namespace") != "" ? fields.text("namespace") : "default"
+    var items: Json[] = [Json { key: "Namespace", value: fields.text("namespace") }]
+    if fields.text("ingressClassName") != "" { items.push(Json { key: "Ingress Class", value: fields.text("ingressClassName") }) }
+    if fields.text("hosts") != "" { items.push(Json { key: "Hosts", value: fields.text("hosts") }) }
+    if fields.text("address") != "" { items.push(Json { key: "Address", value: fields.text("address") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Ingress in " + ns,
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [Json {
+            kind: "section",
+            title: "Ingress Info",
+            children: [Json { kind: "key-value-list", items }]
+        }],
+        headerActions: refreshActions(),
+        manifestEditor: k8sManifestEditor("Ingress"),
+        describe: k8sDescribe()
+    }
+}
+
+export func renderConfigMapDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    ns := fields.text("namespace") != "" ? fields.text("namespace") : "default"
+    var items: Json[] = [
+        Json { key: "Namespace", value: fields.text("namespace") },
+        Json { key: "Data Entries", value: "" + fields.num("dataCount") }
+    ]
+    if fields.text("keys") != "" { items.push(Json { key: "Keys", value: fields.text("keys") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "ConfigMap in " + ns,
+        sections: [Json {
+            kind: "section",
+            title: "ConfigMap Info",
+            children: [Json { kind: "key-value-list", items }]
+        }],
+        headerActions: refreshActions(),
+        manifestEditor: k8sManifestEditor("ConfigMap"),
+        describe: k8sDescribe()
+    }
+}
+
+export func renderSecretDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    ns := fields.text("namespace") != "" ? fields.text("namespace") : "default"
+    var items: Json[] = [
+        Json { key: "Namespace", value: fields.text("namespace") },
+        Json { key: "Type", value: fields.text("type") != "" ? fields.text("type") : "Opaque" },
+        Json { key: "Data Entries", value: "" + fields.num("dataCount") }
+    ]
+    if fields.text("keys") != "" { items.push(Json { key: "Keys", value: fields.text("keys") }) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Secret in " + ns,
+        sections: [Json {
+            kind: "section",
+            title: "Secret Info",
+            children: [Json { kind: "key-value-list", items }]
+        }],
+        headerActions: refreshActions(),
+        manifestEditor: k8sManifestEditor("Secret"),
+        describe: k8sDescribe()
+    }
+}
+
+func addRowIfPresent(items: Json[], label: string, fields: Json, fieldKey: string) void {
+    v := fields.text(fieldKey)
+    if v != "" {
+        items.push(Json { key: label, value: v })
+    }
+}
+
+export func renderCertificateDetail(resource: Json) Json {
+    fields := resource.get("fields")
+    ns := fields.text("namespace") != "" ? fields.text("namespace") : "default"
+    ready := fields.text("ready") != "" ? fields.text("ready") : "Unknown"
+    var infoItems: Json[] = [
+        Json { key: "Namespace", value: fields.text("namespace") },
+        Json { key: "Ready", value: ready }
+    ]
+    addRowIfPresent(infoItems, "Status", fields, "readyMessage")
+    addRowIfPresent(infoItems, "Common Name", fields, "commonName")
+    addRowIfPresent(infoItems, "DNS Names", fields, "dnsNames")
+    addRowIfPresent(infoItems, "Issuer", fields, "issuer")
+    addRowIfPresent(infoItems, "Secret", fields, "secret")
+    addRowIfPresent(infoItems, "Expires", fields, "notAfter")
+    addRowIfPresent(infoItems, "Renewal Time", fields, "renewalTime")
+    addRowIfPresent(infoItems, "Duration", fields, "duration")
+    addRowIfPresent(infoItems, "Renew Before", fields, "renewBefore")
+
+    var keyItems: Json[] = []
+    addRowIfPresent(keyItems, "Algorithm", fields, "keyAlgorithm")
+    addRowIfPresent(keyItems, "Rotation Policy", fields, "rotationPolicy")
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Certificate in " + ns,
+        status: Json {
+            kind: "status-dot",
+            status: ready == "True" ? "healthy" : (ready == "False" ? "error" : "info")
+        },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Certificate Info",
+                children: [Json { kind: "key-value-list", items: infoItems }]
+            },
+            Json {
+                kind: "section",
+                title: "Private Key",
+                children: [Json { kind: "key-value-list", items: keyItems }]
+            }
+        ],
+        headerActions: refreshActions(),
+        manifestEditor: k8sManifestEditor("Certificate"),
+        describe: k8sDescribe()
+    }
+}

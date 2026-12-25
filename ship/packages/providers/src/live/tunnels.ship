@@ -1,0 +1,123 @@
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { floor } from "std/math"
+import { SshClient, sshForward } from "std/ssh"
+import { Session, askWithin } from "std/session"
+import { trim } from "std/str"
+import { sleep } from "std/time"
+import { ClientReply, DockerHostServices, HostServices, Plugin, PluginClient, dockerOf } from "@infrawrench/ship-plugin-base/types"
+import { accountCredentials, listLocalAccounts, manageAccount } from "@infrawrench/ship-storage"
+import { localTunnel, saveTunnel } from "@infrawrench/ship-storage/tunnels"
+import { installedPlugin, installedPlugins } from "../registry"
+import { withConnection } from "../ssh/connection"
+import { privatePart } from "../ssh/keys"
+import { sshDirectory } from "../ssh/systemKeys"
+import { HostReview, validEndpoint } from "../ssh/trust"
+import { Way, localServices, tunnelable } from "./services"
+
+// Local accounts whose service only listens on the far side of an SSH host.
+// Only the key's name is kept with the account, and every use of the account
+// connects again.
+
+// How an account's client is made here, by way of its tunnel when it has one.
+export func accountServices(path: string, accountId: string, manifest: Json, credentials: Json) HostServices {
+    tunnel := tunnelable(manifest) ? localTunnel(path, accountId) : jsonValue(null)
+    if !tunnel.present() { return localServices(manifest, credentials, Way {}) }
+    // Nobody is there to accept a host key that changed.
+    review := HostReview { ask: (_question: Json) => "" }
+    return localServices(manifest, credentials, Way { open: (timeout: number, run: async (port: number) => Json) => throughHost(path, tunnel, review, timeout, run) })
+}
+
+func isPort(port: number) bool { return floor(port) == port && port >= 1 && port <= 65535 }
+
+// One request to a port as the SSH host sees it.
+export func throughHost(path: string, tunnel: Json, review: HostReview, timeout: number, run: async (port: number) => Json) Json {
+    config := Json { host: tunnel.text("sshHost"), port: tunnel.num("sshPort"), username: tunnel.text("sshUser"), privateKey: privatePart(path, tunnel.text("sshKeyId"), sshDirectory(), false) }
+    if config.text("privateKey") == "" { return Json { "error": "The selected SSH key is unavailable." } }
+    if !validEndpoint(config) || !isPort(tunnel.num("remotePort")) { return Json { "error": "Enter an SSH username and a port from 1 to 65535" } }
+    return withConnection(path, config, review, timeout, (client: SshClient) => {
+        return match sshForward(client, tunnel.text("remoteHost"), tunnel.num("remotePort")) {
+            ok(listener) => {
+                answer := run(listener.port())
+                listener.close()
+                // Its channels close a moment later, and one that outlives the SSH connection
+                // brings the whole process down.
+                sleep(50)
+                return answer
+            },
+            err(e) => Json { "error": e.message },
+        }
+    })
+}
+
+[host]
+export func localTunnelServices(_input: Json) Json {
+    var found: Json[] = []
+    for plugin in installedPlugins().values() {
+        if tunnelable(plugin.manifest) { found.push(Json { id: plugin.manifest.get("id"), sshTunnel: plugin.manifest.get("sshTunnel") }) }
+    }
+    return jsonValue(found)
+}
+
+// One look at the service over the tunnel: what went wrong, or nothing.
+func reach(plugin: Plugin | null, input: Json, way: Way) Json {
+    return match plugin {
+        known: Plugin => {
+            if !tunnelable(known.manifest) { return Json { "error": "This service can't be reached over SSH from here." } }
+            return match known.createClient(input.get("credentials"), localServices(known.manifest, input.get("credentials"), way)) {
+                client: PluginClient => {
+                    if client.verifyCredentials == null { return Json {} }
+                    verify := client.verifyCredentials
+                    return match verify() { ClientReply.Err(message, _) => Json { "error": message }, _ => Json {}, }
+                },
+                _ => Json { "error": "This service can't be reached with those details." },
+            }
+        },
+        _ => Json { "error": "Unknown plugin: " + input.text("pluginId") },
+    }
+}
+
+func openAccount(input: Json, port: Session) Json {
+    path := input.text("path")
+    plugin := installedPlugin(input.text("pluginId"))
+    review := HostReview { ask: (question: Json) => askWithin(port, Json { question }, 89000) }
+    tunnel := Json {
+        sshHost: input.text("sshHost"), sshPort: input.num("sshPort"), sshUser: trim(input.text("sshUser")), sshKeyId: input.text("sshKeyId"),
+        remoteHost: "127.0.0.1", remotePort: input.num("remotePort")
+    }
+    way := Way { open: (timeout: number, run: async (port: number) => Json) => throughHost(path, tunnel, review, timeout, run) }
+    // Reached once before anything is saved, which also settles the host key.
+    reached := reach(plugin, input, way)
+    if reached.text("error") != "" { return Json { "error": "SSH tunnel failed: " + reached.text("error") } }
+    id := manageAccount(path, "create", Json { pluginId: input.get("pluginId"), displayName: input.get("displayName"), credentials: input.get("credentials") }.encode())
+    if id == "" { return Json { "error": "Failed to save the account" } }
+    if saveTunnel(path, id, tunnel) { return Json { accountId: id } }
+    _undone := manageAccount(path, "delete", Json { id }.encode())
+    return Json { "error": "Failed to save the account" }
+}
+
+[channel]
+export func createTunnelAccount(input: Json, port: Session) string { return openAccount(input, port).encode() }
+
+// Start, stop or restart a container of a local account.
+[host]
+export func localContainer(input: Json) Json {
+    path := input.text("path")
+    accountId := input.text("accountId")
+    op := input.text("op")
+    if !includes(["startContainer", "stopContainer", "restartContainer"], op) || input.text("containerId") == "" { return Json { "error": "That is not something a container can do." } }
+    for account in listLocalAccounts(path) {
+        if account.text("id") != accountId { continue }
+        return match installedPlugin(account.text("pluginId")) {
+            plugin: Plugin => asked(dockerOf(accountServices(path, accountId, plugin.manifest, accountCredentials(path, account))), op, input.text("containerId")),
+            _ => Json { "error": "Account not found" },
+        }
+    }
+    return Json { "error": "Account not found" }
+}
+
+func asked(docker: DockerHostServices, op: string, id: string) Json {
+    if docker.command == null { return Json { "error": "This account has no containers." } }
+    call := docker.command
+    return match call(op, Json { id }) { ClientReply.Err(message, _) => Json { "error": message }, _ => Json { ok: true }, }
+}

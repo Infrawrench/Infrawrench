@@ -1,0 +1,309 @@
+import { jsonValue, readJson } from "std/json"
+import { endsWith, replace, substring, len } from "std/str"
+import { finite } from "std/math"
+import { now, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { includes, slice } from "std/collections"
+import {
+    joinSubtitle,
+    resourceTypeDisplayName,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { aplDataset } from "./apl"
+import { axiomAppUrl } from "./mappers"
+import { defaultMetricsWindowMs, usageMetricsWindowMs } from "./metrics"
+
+export func monitorHistoryKey() string { return "__monitorHistory__" }
+
+func kvList(items: Json[]) Json {
+    return Json { kind: "key-value-list", items }
+}
+
+func makeSection(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func makeAction(label: string, actionId: string, confirmMsg: string, successMsg: string, destructive: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    return Json { kind: "action", label, action: act }
+}
+
+func openAction(url: string) Json {
+    return Json {
+        kind: "action",
+        label: "Open in Axiom",
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func isSnoozed(until: string) bool {
+    if until == "" { return false }
+    t := isoMillis(until)
+    return finite(t) && t > now()
+}
+
+export func axiomStatus(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    if rtId == "monitor" {
+        if f.get("disabled").kind() == "boolean" && f.flag("disabled") {
+            return Json { kind: "status-dot", status: "unknown", label: "Disabled" }
+        }
+        if isSnoozed(f.text("disabledUntil")) {
+            return Json { kind: "status-dot", status: "unknown", label: "Snoozed" }
+        }
+        if f.text("state") == "open" {
+            return Json { kind: "status-dot", status: "error", label: "Alerting" }
+        }
+        return Json { kind: "status-dot", status: "healthy", label: "Enabled" }
+    }
+    if rtId == "notifier" {
+        if isSnoozed(f.text("disabledUntil")) {
+            return Json { kind: "status-dot", status: "unknown", label: "Snoozed" }
+        }
+        return Json { kind: "status-dot", status: "healthy", label: "Active" }
+    }
+    if rtId == "api-token" {
+        exp := f.text("expiresAt")
+        if exp != "" {
+            t := isoMillis(exp)
+            if finite(t) && t < now() {
+                return Json { kind: "status-dot", status: "error", label: "Expired" }
+            }
+        }
+        return Json { kind: "status-dot", status: "healthy", label: "Active" }
+    }
+    return jsonValue(null)
+}
+
+func findResourceType(resourceTypes: Json[], rtId: string) Json {
+    for rt in resourceTypes {
+        if rt.text("id") == rtId { return rt }
+    }
+    return jsonValue(null)
+}
+
+func genericSection(r: Json, resourceTypes: Json[], title: string, skip: string[]) Json {
+    typeDef := findResourceType(resourceTypes, r.text("resourceTypeId"))
+    fields := r.get("fields")
+    var items: Json[] = []
+    if typeDef.kind() == "object" {
+        for fieldDef in typeDef.rows("fields") {
+            fKey := fieldDef.text("key")
+            if fieldDef.text("kind") == "password" || includes(skip, fKey) { continue }
+            val := fields.get(fKey)
+            if !val.present() { continue }
+            text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+            if text == "" { continue }
+            var item = Json { key: fieldDef.text("label"), value: text }
+            if endsWith(fKey, "Id") || fKey == "uid" {
+                item = item.set("copyable", jsonValue(true))
+            }
+            items.push(item)
+        }
+    }
+    return makeSection(title, [kvList(items)])
+}
+
+func renderBody(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    status := axiomStatus(r)
+    typeLabel := resourceTypeDisplayName(resourceTypes, rtId)
+    var base = Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([typeLabel, f.text("dataset")])
+    }
+    if status.present() { base = base.set("status", status) }
+
+    if rtId == "organization" {
+        var actions: Json[] = []
+        orgUrl := axiomAppUrl() + "/" + encodeUrlComponent(f.text("orgId")) + "/settings"
+        actions.push(openAction(orgUrl))
+        actions.push(refreshAction())
+        return base.merge(Json {
+            subtitle: joinSubtitle(["Organization", f.text("plan"), f.text("defaultEdgeDeployment")]),
+            sections: [genericSection(r, resourceTypes, "Organization", [])],
+            headerActions: actions
+        })
+    }
+
+    if rtId == "dataset" {
+        name := f.text("name") != "" ? f.text("name") : r.text("displayName")
+        quoted := aplDataset(name)
+        return base.merge(Json {
+            subtitle: joinSubtitle(["Dataset", f.text("kind"), f.text("edgeDeployment")]),
+            sections: [genericSection(r, resourceTypes, "Dataset", [])],
+            headerActions: [
+                makeAction("Trim to 30 days", "trim-30d", "Delete every event older than 30 days from this dataset? This cannot be undone.", "Trim started.", true),
+                makeAction("Trim to 7 days", "trim-7d", "Delete every event older than 7 days from this dataset? This cannot be undone.", "Trim started.", true),
+                makeAction("Vacuum fields", "vacuum", "Remove fields that no longer hold any data from this dataset's schema?", "Vacuum started.", false),
+                refreshAction()
+            ],
+            sqlEditor: Json {
+                connectionStringOutputKey: "name",
+                defaultQuery: quoted + "\n| sort by _time desc\n| take 100",
+                tables: [Json { name: quoted, columns: [] }],
+                queryLanguage: "APL",
+                tableQuery: "{table}\n| sort by _time desc\n| take 100"
+            },
+            logs: Json { defaultTailLines: 200 }
+        })
+    }
+
+    if rtId == "monitor" {
+        rawHistory := r.get("resolvedOutputs").text(monitorHistoryKey())
+        parsedHistory := rawHistory != "" ? readJson(rawHistory) : jsonValue([])
+        history := parsedHistory.kind() == "array" ? parsedHistory.list() : []
+        disabled := f.get("disabled").kind() == "boolean" && f.flag("disabled")
+
+        var sections: Json[] = [
+            genericSection(r, resourceTypes, "Monitor", ["aplQuery"]),
+            makeSection("Query", [
+                Json { kind: "text", variant: "mono", content: f.text("aplQuery"), copyable: true }
+            ])
+        ]
+        if history.length > 0 {
+            capped := history.length > 50 ? slice(history, 0, 50) : history
+            var rows: Json[] = []
+            for h in capped {
+                tRaw := replace(h.text("timestamp"), "T", " ")
+                tShort := len(tRaw) >= 19 ? substring(tRaw, 0, 19) : tRaw
+                rows.push(Json {
+                    cells: Json {
+                        time: tShort,
+                        state: h.text("state"),
+                        name: h.text("name")
+                    }
+                })
+            }
+            sections.push(makeSection("Recent alerts", [
+                Json {
+                    kind: "table",
+                    columns: [
+                        Json { key: "time", label: "Time" },
+                        Json { key: "state", label: "State" },
+                        Json { key: "name", label: "Alert", width: "wide" }
+                    ],
+                    rows
+                }
+            ]))
+        }
+
+        var actions: Json[] = []
+        if disabled {
+            actions.push(makeAction("Enable", "enable", "", "Monitor enabled.", false))
+        } else {
+            actions.push(makeAction("Disable", "disable", "", "Monitor disabled.", false))
+        }
+        if isSnoozed(f.text("disabledUntil")) {
+            actions.push(makeAction("Unsnooze", "unsnooze", "", "Monitor unsnoozed.", false))
+        } else {
+            actions.push(makeAction("Snooze 1 hour", "snooze-1h", "", "Monitor snoozed for an hour.", false))
+            actions.push(makeAction("Snooze 1 day", "snooze-1d", "", "Monitor snoozed for a day.", false))
+        }
+        actions.push(openAction(axiomAppUrl() + "/monitors/" + encodeUrlComponent(r.text("externalId"))))
+        actions.push(refreshAction())
+
+        return base.merge(Json {
+            subtitle: joinSubtitle(["Monitor", f.text("type")]),
+            sections,
+            headerActions: actions
+        })
+    }
+
+    if rtId == "notifier" {
+        var actions: Json[] = []
+        if isSnoozed(f.text("disabledUntil")) {
+            actions.push(makeAction("Unsnooze", "unsnooze", "", "Notifier unsnoozed.", false))
+        } else {
+            actions.push(makeAction("Snooze 1 hour", "snooze-1h", "", "Notifier snoozed for an hour.", false))
+            actions.push(makeAction("Snooze 1 day", "snooze-1d", "", "Notifier snoozed for a day.", false))
+        }
+        actions.push(refreshAction())
+        return base.merge(Json {
+            subtitle: joinSubtitle(["Notifier", f.text("channel")]),
+            sections: [genericSection(r, resourceTypes, "Notifier", [])],
+            headerActions: actions
+        })
+    }
+
+    if rtId == "dashboard" {
+        var actions: Json[] = []
+        if f.text("url") != "" { actions.push(openAction(f.text("url"))) }
+        actions.push(refreshAction())
+        return base.merge(Json {
+            sections: [genericSection(r, resourceTypes, "Dashboard", [])],
+            headerActions: actions
+        })
+    }
+
+    if rtId == "view" {
+        return base.merge(Json {
+            sections: [
+                genericSection(r, resourceTypes, "View", ["aplQuery"]),
+                makeSection("Query", [
+                    Json { kind: "text", variant: "mono", content: f.text("aplQuery"), copyable: true }
+                ])
+            ],
+            headerActions: [refreshAction()]
+        })
+    }
+
+    if rtId == "starred-query" {
+        return base.merge(Json {
+            sections: [
+                genericSection(r, resourceTypes, "Saved query", ["apl"]),
+                makeSection("APL", [
+                    Json { kind: "text", variant: "mono", content: f.text("apl"), copyable: true }
+                ])
+            ],
+            headerActions: [refreshAction()]
+        })
+    }
+
+    if rtId == "api-token" {
+        return base.merge(Json {
+            sections: [genericSection(r, resourceTypes, "API token", [])],
+            headerActions: [
+                makeAction(
+                    "Regenerate",
+                    "regenerate",
+                    "Regenerate this token? The current value stops working in an hour; the new one is shown as the Token output.",
+                    "Token regenerated. Read the new value from the Token output.",
+                    false
+                ),
+                refreshAction()
+            ]
+        })
+    }
+
+    return base.merge(Json {
+        sections: [genericSection(r, resourceTypes, typeLabel != "" ? typeLabel : "Details", [])],
+        headerActions: [refreshAction()]
+    })
+}
+
+export func renderAxiomDetail(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    window := rtId == "organization" ? usageMetricsWindowMs() : defaultMetricsWindowMs()
+    return withDetailMetricsCapability(renderBody(r, resourceTypes), resourceTypes, rtId, window)
+}
+
+export func renderAxiomSidebar(r: Json) Json {
+    status := axiomStatus(r)
+    var item = Json { id: r.text("id"), label: r.text("displayName") }
+    if status.present() { item = item.set("status", status) }
+    return item
+}

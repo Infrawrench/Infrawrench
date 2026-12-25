@@ -833,7 +833,10 @@ export function DashboardView({
                       <WorkflowDashboardCard
                         data={toCardData(card.workflowPin)}
                         onOpen={() =>
-                          void navigate({ to: "/org/$orgId/workflows", params: { orgId } })
+                          void navigate({
+                            to: "/org/$orgId/workflows/$workflowId",
+                            params: { orgId, workflowId: card.workflowPin.workflowId },
+                          })
                         }
                         onUnpin={() => void handleUnpinWorkflow(card.workflowPin.workflowId)}
                         onRun={() => handleRunWorkflow(card.workflowPin.workflowId)}

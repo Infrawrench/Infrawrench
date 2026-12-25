@@ -1,0 +1,125 @@
+import { jsonField, jsonSubArray, jsonStrings, jsonSet } from "std/json"
+import { trim } from "std/str"
+import { chooseDirectory } from "std/dialog"
+import { setText, itemBy } from "../services/form"
+import { surface } from "./model"
+import { Scopes } from "./Scopes"
+
+func repoValue(options: string[], repo: string, custom: bool) string {
+    for row in options {
+        name := jsonField(row,"fullName")
+        if repo == "https://github.com/" + name + ".git" { return name }
+    }
+    return repo != "" || custom ? "custom" : ""
+}
+
+func sourceStyle(active: bool) string {
+    return "rounded px-3 py-1.5 text-xs font-medium disabled:opacity-40 " + (active ? "bg-accent-muted text-accent-on-muted" : "text-on-surface-muted hover:text-on-surface")
+}
+
+func Repository(instance: string, repos: string, repo: string, local: bool, wide: bool, change: (next: string) => void, connect: () => void) {
+    var current = ""
+    var folder = false
+    var custom = false
+    if current != instance { current = instance; folder = false; custom = false }
+    options := jsonSubArray(repos,"repos")
+    configured := jsonField(repos,"configured") == "true"
+    picker := !folder && configured && options.length > 0
+    selected := repoValue(options,repo,custom)
+    prompt := folder ? "Local repository path" : "Repository Git URL"
+    button := "shrink-0 rounded border border-border-strong px-3 py-1.5 text-sm text-on-surface-secondary hover:bg-surface-sunken"
+    input := "min-w-0 rounded border border-border bg-surface px-2 py-1.5 text-sm "
+    browse := () => {
+        if local {
+            started := instance
+            spawn (() => {
+                path := chooseDirectory()
+                if path != "" && current == started && folder { change(path) }
+            })()
+        }
+    }
+    return (
+        <div class={wide ? "flex gap-2" : "flex flex-col gap-2"}>
+            <div class="flex shrink-0 rounded-md border border-border-strong bg-surface p-0.5">
+                <button ariaPressed={!folder} class={sourceStyle(!folder)} onClick={() => { folder = false }}>Git URL</button>
+                <button ariaPressed={folder} class={sourceStyle(folder)} disabled={!local} onClick={() => {
+                    if local { folder = true; if repo == "" { browse() } }
+                }}>Local folder</button>
+            </div>
+            {picker ? (
+                <select id="agent-repo-select" ariaLabel="Repository" value={selected}
+                    class={input + (wide && selected == "custom" ? "w-56 shrink-0" : wide ? "flex-1" : "w-full")}
+                    onChange={(v: string) => {
+                        custom = v == "custom"
+                        change(itemBy(options,"fullName",v) == "" ? "" : "https://github.com/" + v + ".git")
+                    }}>
+                    <option value="">Select a repository…</option>
+                    {options.map((option) => (
+                        <option value={jsonField(option,"fullName")}>{jsonField(option,"fullName") + (jsonField(option,"private") == "true" ? " (private)" : "")}</option>
+                    ))}
+                    <option value="custom">Custom Git URL…</option>
+                </select>
+            ) : null}
+            {!picker || selected == "custom" ? (
+                <input id="agent-repo" ariaLabel={prompt} placeholder={folder ? "/path/to/local/repo" : "https://github.com/org/repo.git"}
+                    class={input + "placeholder:text-on-surface-faint " + (wide ? "flex-1" : "w-full")} value={repo} onInput={change} />
+            ) : null}
+            {folder ? (<button class={button} onClick={browse}>Browse</button>) : configured ? (
+                <button class={button} title={picker ? "Add or remove repositories on GitHub" : ""} onClick={connect}>{picker ? "+ repos" : jsonField(repos,"loading") == "true" ? "Loading repos…" : "Connect GitHub"}</button>
+            ) : null}
+        </div>
+    )
+}
+
+export func Create(instance: string, version: number, local: bool, width: number, data: string, repos: string, settings: string, busy: bool,
+    create: (payload: string) => void, connect: () => void) {
+    var current = ""
+    var name = ""
+    var repo = ""
+    var last = 0
+    var linked = true
+    var scopes = "[]"
+    if current != instance {
+        current = instance; linked = true; scopes = jsonField(data,"scopes")
+        name = ""; repo = ""; last = version
+    }
+    if last != version { last = version; name = ""; repo = "" }
+    kind := surface(settings)
+    checkout := kind == "terminal"
+    linkable := jsonField(data,"linkable") == "true"
+    grant := kind == "nibblets" && linkable && linked
+    prompt := checkout ? "Agent name" : "Server name"
+    disabled := busy || settings == "" || trim(name) == "" || (checkout && trim(repo) == "") || (grant && jsonStrings(scopes).length == 0)
+    submit := () => {
+        if !disabled {
+            var payload = jsonSet(setText(setText("{}","name",name),"repo",repo),"settings",settings)
+            if grant { payload = jsonSet(jsonSet(payload,"scopes",scopes),"groups",jsonField(data,"groups")) }
+            create(payload)
+        }
+    }
+    return (
+        <div class="shrink-0 border border-border rounded-lg bg-surface-overlay p-3 flex flex-col gap-2">
+            <div class="flex gap-2">
+                <input id="agent-name" value={name} onInput={(v: string) => { name = v }} placeholder={prompt} ariaLabel={prompt} class="min-w-0 flex-1 rounded border border-border bg-surface px-2 py-1.5 text-sm placeholder:text-on-surface-faint" />
+                <button disabled={disabled} onClick={submit} class={"rounded px-3 py-1.5 text-sm text-on-accent " + (disabled ? "bg-accent/50" : "bg-accent")}>Create</button>
+            </div>
+            {kind == "nibblets" && !linkable ? (
+                <span class="text-xs text-on-surface-muted whitespace-normal">{local ? "Local agents belong to no organization, so this server starts unlinked. Link apps from Nibblets' Settings." : "You need permission to invite people to link this server to the organization, so it starts unlinked."}</span>
+            ) : kind == "nibblets" ? (
+                <label htmlFor="agent-link" class="flex items-center gap-2 text-xs">
+                    <input id="agent-link" ariaLabel="Link to this organization" type="checkbox" checked={linked} onChange={(on: bool) => { linked = on }} disabled={busy} />
+                    <span>Link to this organization</span>
+                </label>
+            ) : null}
+            {grant ? (
+                <div class="flex flex-col gap-2">
+                    <span class="text-xs text-on-surface-muted whitespace-normal">{"The most this server may ever give its nibblets. You choose each nibblet's own permissions in Nibblets."}</span>
+                    <Scopes groups={jsonSubArray(data,"groups")} choices={scopes} columns={width >= 640 ? 2 : 1} disabled={busy} change={(v: string) => { scopes = v }} />
+                </div>
+            ) : null}
+            {checkout ? (
+                <Repository instance={instance} local={local} wide={width >= 768} repos={repos} repo={repo} change={(v: string) => { repo = v }} connect={connect} />
+            ) : null}
+        </div>
+    )
+}

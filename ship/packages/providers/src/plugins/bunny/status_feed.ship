@@ -1,0 +1,37 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func mapBunnyStatusComponent(name: string) Json {
+    trimmed := trim(name)
+    if testPattern("^CDN Logging$", "i", trimmed) {
+        return Json { services: [name], resourceTypes: ["pull-zone"] }
+    }
+    if testPattern("^(CDN|Origin Shield|Optimizer|Bunny Shield)$", "i", trimmed) {
+        return Json { services: [name], resourceTypes: ["pull-zone", "hostname", "edge-rule"] }
+    }
+    if testPattern("^DNS$", "i", trimmed) {
+        return Json { services: [name], resourceTypes: ["dns-zone", "dns-record"] }
+    }
+    if testPattern("^Edge Storage$", "i", trimmed) {
+        return Json { services: [name], resourceTypes: ["storage-zone"] }
+    }
+    if testPattern("^(Stream|Stream Service|Stream - Transcoding Service|Live Stream)$", "i", trimmed) {
+        return Json { services: [name], resourceTypes: ["video-library"] }
+    }
+    if testPattern("^Edge Scripting$", "i", trimmed) {
+        return Json { services: [name], resourceTypes: ["edge-script"] }
+    }
+    if testPattern("^Magic Containers$", "i", trimmed) {
+        return Json { services: [name], resourceTypes: ["container-app"] }
+    }
+    if testPattern("^(API|Dashboard)$", "i", trimmed) {
+        return Json { services: [name], providerWide: true }
+    }
+    return jsonValue(null)
+}
+
+export func parseBunnyStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, "https://status.bunny.net", mapBunnyStatusComponent)
+}

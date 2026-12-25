@@ -1,0 +1,136 @@
+import { jsonValue } from "std/json"
+import {
+    fieldBool,
+    fieldNumber,
+    fieldString,
+    tfStr,
+    tfNum,
+    tfRef,
+    tfList,
+    tfMap
+} from "@infrawrench/ship-plugin-base"
+
+export func mapNetlifyTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if rtId == "netlify-dns-zone" {
+        var name = fieldString(fields, "name")
+        if name == "" { name = fieldString(fields, "domain") }
+        if name == "" { name = resource.text("displayName") }
+        if name == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "netlify_dns_zone",
+                name,
+                attributes: Json { name: tfStr(name) },
+                importId: resource.text("externalId")
+            }
+        }
+    }
+
+    if rtId == "netlify-dns-record" {
+        zoneId := fieldString(fields, "zoneId")
+        recType := fieldString(fields, "type")
+        var hostname = fieldString(fields, "name")
+        if hostname == "" { hostname = resource.text("displayName") }
+        val := fieldString(fields, "content")
+        if zoneId == "" || recType == "" || hostname == "" || val == "" {
+            return jsonValue(null)
+        }
+        var attributes = Json {
+            zone_id: tfStr(zoneId),
+            "type": tfStr(recType),
+            hostname: tfStr(hostname),
+            value: tfStr(val)
+        }
+        ttlVal := fieldNumber(fields, "ttl")
+        if ttlVal.kind() == "number" {
+            attributes = attributes.set("ttl", tfNum(ttlVal.asNum()))
+        }
+        priorityVal := fieldNumber(fields, "priority")
+        if priorityVal.kind() == "number" && recType == "MX" {
+            attributes = attributes.set("priority", tfNum(priorityVal.asNum()))
+        }
+        flagVal := fieldNumber(fields, "flag")
+        if flagVal.kind() == "number" && recType == "CAA" {
+            attributes = attributes.set("flag", tfNum(flagVal.asNum()))
+        }
+        tag := fieldString(fields, "tag")
+        if tag != "" && recType == "CAA" {
+            attributes = attributes.set("tag", tfStr(tag))
+        }
+        var resObj = Json {
+            "type": "netlify_dns_record",
+            name: recType + " " + hostname,
+            attributes
+        }
+        extId := resource.text("externalId")
+        if extId != "" {
+            resObj = resObj.set("importId", jsonValue(zoneId + ":" + extId))
+        }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "netlify-env-var" {
+        envKey := fieldString(fields, "key")
+        siteId := fieldString(fields, "siteId")
+        if envKey == "" || siteId == "" { return jsonValue(null) }
+        var attributes = Json {
+            site_id: tfStr(siteId),
+            key: tfStr(envKey)
+        }
+        valEntry := tfList([
+            tfMap(Json {
+                context: tfStr("all"),
+                value: tfRef("var.netlify_env_value")
+            })
+        ])
+        if fieldBool(fields, "isSecret") {
+            attributes = attributes.set("secret_values", valEntry)
+        } else {
+            attributes = attributes.set("values", valEntry)
+        }
+        return Json {
+            resource: Json {
+                "type": "netlify_environment_variable",
+                name: envKey,
+                attributes,
+                comments: [
+                    "Set var.netlify_env_value before apply; secret values are never inlined.",
+                    "Import id: team_id:site_id:key (team_id from Netlify dashboard)."
+                ]
+            },
+            variables: [
+                Json {
+                    name: "netlify_env_value",
+                    description: "Value for Netlify env var " + envKey,
+                    sensitive: true
+                }
+            ]
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func netlifyTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "netlify",
+            source: "netlify/netlify",
+            version: "~> 0.4"
+        },
+        providerConfig: Json {
+            token: tfRef("var.netlify_api_token")
+        },
+        variables: [
+            Json {
+                name: "netlify_api_token",
+                description: "Netlify personal access token",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: ["netlify-dns-zone", "netlify-dns-record", "netlify-env-var"]
+    }
+}

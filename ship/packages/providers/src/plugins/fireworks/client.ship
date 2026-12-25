@@ -1,0 +1,1632 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, padStart, substring, len, toLower, contains } from "std/str"
+import { trunc, finite, fixed, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { includes, sorted, reversed, slice } from "std/collections"
+import {
+    externalIdOf,
+    pathEncode,
+    requireListPage,
+    listTruncatedError,
+    withAiCostTags
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    fireworksHost,
+    fireworksPageSize,
+    fireworksMaxPages,
+    fireworksPickerMaxPages,
+    fireworksApiConfig,
+    fireworksGet,
+    fireworksAuditGet,
+    fireworksUsageGet,
+    fireworksPost,
+    fireworksPatch,
+    fireworksDelete,
+    fireworksGetAll,
+    fireworksFetchText
+} from "./api"
+import {
+    parsePromText,
+    liveDeploymentMetrics,
+    formatAuditLogEntry
+} from "./observability"
+import {
+    lastSegment,
+    toNumber,
+    moneyToNumber,
+    formatNumber,
+    prettyEnum,
+    mapDeploymentState,
+    mapJobState,
+    mapReadyState,
+    renderFireworksDetail,
+    renderFireworksSidebarItem
+} from "./render"
+
+func maxUsageWindowDays() number { return 31 }
+func dayMs() number { return 86400000 }
+
+func nowIso() string {
+    return isoFromMillis(now())
+}
+
+func isoDate(value: string) string {
+    if value == "" { return "" }
+    return len(value) >= 10 ? substring(value, 0, 10) : value
+}
+
+func addDays(isoDay: string, days: number) string {
+    ms := isoMillis(isoDay + "T00:00:00Z") + days * dayMs()
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : iso
+}
+
+func minDate(a: string, b: string) string {
+    return a < b ? a : b
+}
+
+func maxDate(a: string, b: string) string {
+    return a > b ? a : b
+}
+
+func setOptStr(obj: Json, key: string, val: string) Json {
+    return val != "" ? obj.set(key, jsonValue(val)) : obj
+}
+
+func setOptVal(obj: Json, key: string, val: Json) Json {
+    return val.present() && val.kind() != "null" ? obj.set(key, val) : obj
+}
+
+func joinJsonStrings(rows: Json[], sep: string) string {
+    var out: string[] = []
+    for r in rows {
+        s := r.asText()
+        if s != "" { out.push(s) }
+    }
+    return join(out, sep)
+}
+
+func strategyBody(strategy: string) Json {
+    return strategy == "evenLoad" ? Json { evenLoad: Json {} } : Json { weightedRandom: Json {} }
+}
+
+func parseIdList(raw: string) string[] {
+    trimmed := trim(raw)
+    if trimmed == "" { return [] }
+    parsed := readJson(trimmed)
+    if parsed.kind() == "array" {
+        var out: string[] = []
+        for item in parsed.list() {
+            s := item.asText()
+            if s != "" { out.push(s) }
+        }
+        return out
+    }
+    var out: string[] = []
+    for chunk in split(trimmed, ",") {
+        c := trim(chunk)
+        if c != "" { out.push(c) }
+    }
+    return out
+}
+
+export func secretIdFor(keyName: string) string {
+    lower := toLower(keyName)
+    n := len(lower)
+    allowed := "abcdefghijklmnopqrstuvwxyz0123456789-"
+    var collapsed = ""
+    var inInvalid = false
+    var i = 0
+    for i < n {
+        ch := substring(lower, i, i + 1)
+        if contains(allowed, ch) {
+            collapsed = collapsed + ch
+            inInvalid = false
+        } else if !inInvalid {
+            collapsed = collapsed + "-"
+            inInvalid = true
+        }
+        i = i + 1
+    }
+    var start = 0
+    for start < len(collapsed) && substring(collapsed, start, start + 1) == "-" {
+        start = start + 1
+    }
+    var stop = len(collapsed)
+    for stop > start && substring(collapsed, stop - 1, stop) == "-" {
+        stop = stop - 1
+    }
+    trimmed := substring(collapsed, start, stop)
+    clipped := len(trimmed) > 63 ? substring(trimmed, 0, 63) : trimmed
+    return clipped != "" ? clipped : "secret"
+}
+
+func parseNonNegativeInt(raw: string) Json {
+    trimmed := trim(raw)
+    if trimmed == "" { return jsonValue(null) }
+    parsed := parseNumber(trimmed)
+    if !finite(parsed) || trunc(parsed) != parsed || parsed < 0 {
+        return jsonValue(null)
+    }
+    return jsonValue(parsed)
+}
+
+func mapDeployment(deployment: Json, accountId: string) Json {
+    id := lastSegment(deployment.text("name"))
+    displayName := deployment.text("displayName") != "" ? deployment.text("displayName") : id
+    createdAt := deployment.text("createTime") != "" ? deployment.text("createTime") : nowIso()
+    stats := deployment.get("replicaStats")
+
+    var fields = Json { displayName, deploymentId: id }
+    fields = setOptStr(fields, "baseModel", deployment.text("baseModel"))
+    fields = setOptStr(fields, "state", deployment.text("state"))
+    fields = setOptStr(fields, "statusMessage", deployment.get("status").text("message"))
+    fields = setOptStr(fields, "acceleratorType", deployment.text("acceleratorType"))
+    fields = setOptVal(fields, "acceleratorCount", deployment.get("acceleratorCount"))
+    fields = setOptVal(fields, "replicaCount", deployment.get("replicaCount"))
+    fields = setOptVal(fields, "desiredReplicaCount", deployment.get("desiredReplicaCount"))
+    fields = setOptVal(fields, "minReplicaCount", deployment.get("minReplicaCount"))
+    fields = setOptVal(fields, "maxReplicaCount", deployment.get("maxReplicaCount"))
+    fields = setOptVal(fields, "readyReplicaCount", stats.get("readyReplicaCount"))
+    fields = setOptStr(fields, "region", deployment.text("region"))
+    fields = setOptStr(fields, "precision", deployment.text("precision"))
+    fields = setOptStr(fields, "scaleToZeroWindow", deployment.get("autoscalingPolicy").text("scaleToZeroWindow"))
+    fields = fields.set("createTime", jsonValue(createdAt))
+
+    return Json {
+        id: accountId + ":deployment:" + id,
+        pluginId: "fireworks",
+        resourceTypeId: "deployment",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json {
+            deploymentName: deployment.text("name"),
+            deploymentId: id,
+            baseModel: deployment.text("baseModel")
+        },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapModel(model: Json, accountId: string) Json {
+    id := lastSegment(model.text("name"))
+    displayName := model.text("displayName") != "" ? model.text("displayName") : id
+    createdAt := model.text("createTime") != "" ? model.text("createTime") : nowIso()
+    params := toNumber(model.get("baseModelDetails").get("parameterCount"))
+    dep := model.get("deprecationDate")
+
+    var fields = Json { displayName, modelId: id }
+    fields = setOptStr(fields, "kind", model.text("kind"))
+    fields = setOptStr(fields, "state", model.text("state"))
+    fields = setOptStr(fields, "description", model.text("description"))
+    fields = setOptVal(fields, "contextLength", model.get("contextLength"))
+    if params.kind() == "number" {
+        fields = fields.set("parameterCount", jsonValue(formatNumber(params.asNum())))
+    }
+    fields = setOptVal(fields, "public", model.get("public"))
+    fields = setOptVal(fields, "supportsServerless", model.get("supportsServerless"))
+    fields = setOptVal(fields, "supportsLora", model.get("supportsLora"))
+    fields = setOptVal(fields, "supportsImageInput", model.get("supportsImageInput"))
+    fields = setOptVal(fields, "supportsTools", model.get("supportsTools"))
+    fields = setOptStr(fields, "huggingFaceUrl", model.text("huggingFaceUrl"))
+    fields = setOptStr(fields, "githubUrl", model.text("githubUrl"))
+    if dep.kind() == "object" && dep.num("year") > 0 {
+        m := dep.num("month") > 0 ? dep.num("month") : 1
+        d := dep.num("day") > 0 ? dep.num("day") : 1
+        depStr := "" + dep.num("year") + "-" + padStart("" + m, 2, "0") + "-" + padStart("" + d, 2, "0")
+        fields = fields.set("deprecationDate", jsonValue(depStr))
+    }
+    fields = fields.set("createTime", jsonValue(createdAt))
+
+    return Json {
+        id: accountId + ":model:" + id,
+        pluginId: "fireworks",
+        resourceTypeId: "model",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json {
+            modelName: model.text("name"),
+            modelId: id
+        },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapDataset(dataset: Json, accountId: string) Json {
+    id := lastSegment(dataset.text("name"))
+    displayName := dataset.text("displayName") != "" ? dataset.text("displayName") : id
+    createdAt := dataset.text("createTime") != "" ? dataset.text("createTime") : nowIso()
+
+    var source = ""
+    if dataset.get("userUploaded").present() && dataset.get("userUploaded").kind() != "null" {
+        source = "User uploaded"
+    } else if dataset.get("transformed").present() && dataset.get("transformed").kind() != "null" {
+        source = "Transformed"
+    } else if dataset.get("splitted").present() && dataset.get("splitted").kind() != "null" {
+        source = "Split"
+    } else if dataset.get("evaluationResult").present() && dataset.get("evaluationResult").kind() != "null" {
+        source = "Evaluation result"
+    }
+
+    examples := toNumber(dataset.get("exampleCount"))
+    tokens := toNumber(dataset.get("estimatedTokenCount"))
+
+    var fields = Json { displayName, datasetId: id }
+    fields = setOptStr(fields, "state", dataset.text("state"))
+    fields = setOptStr(fields, "statusMessage", dataset.get("status").text("message"))
+    fields = setOptVal(fields, "exampleCount", examples)
+    fields = setOptVal(fields, "estimatedTokenCount", tokens)
+    fields = setOptVal(fields, "averageTurnCount", dataset.get("averageTurnCount"))
+    fields = setOptStr(fields, "format", dataset.text("format"))
+    fields = setOptStr(fields, "source", source)
+    fields = setOptStr(fields, "createdBy", dataset.text("createdBy"))
+    fields = fields.set("createTime", jsonValue(createdAt))
+
+    return Json {
+        id: accountId + ":dataset:" + id,
+        pluginId: "fireworks",
+        resourceTypeId: "dataset",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json { datasetName: dataset.text("name"), datasetId: id },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapDeployedModel(deployed: Json, accountId: string) Json {
+    id := lastSegment(deployed.text("name"))
+    displayName := deployed.text("displayName") != "" ? deployed.text("displayName") : id
+    createdAt := deployed.text("createTime") != "" ? deployed.text("createTime") : nowIso()
+
+    var fields = Json { displayName, deployedModelId: id }
+    fields = setOptStr(fields, "model", deployed.text("model"))
+    fields = setOptStr(fields, "deployment", deployed.text("deployment"))
+    fields = setOptStr(fields, "state", deployed.text("state"))
+    fields = setOptVal(fields, "isDefault", deployed.get("default"))
+    fields = setOptVal(fields, "public", deployed.get("public"))
+    fields = setOptVal(fields, "serverless", deployed.get("serverless"))
+    fields = fields.set("createTime", jsonValue(createdAt))
+
+    return Json {
+        id: accountId + ":deployed-model:" + id,
+        pluginId: "fireworks",
+        resourceTypeId: "deployed-model",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json { deployedModelName: deployed.text("name"), model: deployed.text("model") },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapBatchJob(job: Json, accountId: string) Json {
+    id := lastSegment(job.text("name"))
+    displayName := job.text("displayName") != "" ? job.text("displayName") : id
+    createdAt := job.text("createTime") != "" ? job.text("createTime") : nowIso()
+    progress := job.get("jobProgress")
+    lifecycle := job.get("lifecycle")
+    endTime := lifecycle.text("endTime")
+
+    var fields = Json { displayName, jobId: id }
+    fields = setOptStr(fields, "state", job.text("state"))
+    fields = setOptStr(fields, "statusMessage", job.get("status").text("message"))
+    fields = setOptStr(fields, "model", job.text("model"))
+    fields = setOptStr(fields, "inputDatasetId", job.text("inputDatasetId"))
+    fields = setOptStr(fields, "outputDatasetId", job.text("outputDatasetId"))
+    fields = setOptVal(fields, "progressPercent", progress.get("percent"))
+    fields = setOptVal(fields, "totalInputRequests", progress.get("totalInputRequests"))
+    fields = setOptVal(fields, "successfullyProcessedRequests", progress.get("successfullyProcessedRequests"))
+    fields = setOptVal(fields, "failedRequests", progress.get("failedRequests"))
+    fields = setOptStr(fields, "createdBy", job.text("createdBy"))
+    fields = fields.set("createTime", jsonValue(createdAt))
+    fields = setOptStr(fields, "runStartTime", lifecycle.text("runStartTime"))
+    fields = setOptStr(fields, "endTime", endTime)
+    fields = setOptStr(fields, "expireTime", job.text("expireTime"))
+
+    return Json {
+        id: accountId + ":batch-inference-job:" + id,
+        pluginId: "fireworks",
+        resourceTypeId: "batch-inference-job",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json { jobName: job.text("name"), outputDatasetId: job.text("outputDatasetId") },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: endTime != "" ? endTime : createdAt
+    }
+}
+
+func mapFineTuningJob(job: Json, accountId: string) Json {
+    id := lastSegment(job.text("name"))
+    outputModel := job.text("outputModel")
+    displayName := job.text("displayName") != "" ? job.text("displayName") : (outputModel != "" ? outputModel : id)
+    createdAt := job.text("createTime") != "" ? job.text("createTime") : nowIso()
+    progress := job.get("jobProgress")
+    cost := moneyToNumber(job.get("estimatedCost"))
+    completedTime := job.text("completedTime")
+
+    var fields = Json { displayName, jobId: id }
+    fields = setOptStr(fields, "state", job.text("state"))
+    fields = setOptStr(fields, "statusMessage", job.get("status").text("message"))
+    fields = setOptStr(fields, "baseModel", job.text("baseModel"))
+    fields = setOptStr(fields, "dataset", job.text("dataset"))
+    fields = setOptStr(fields, "evaluationDataset", job.text("evaluationDataset"))
+    fields = setOptStr(fields, "outputModel", outputModel)
+    fields = setOptVal(fields, "epochs", job.get("epochs"))
+    fields = setOptVal(fields, "learningRate", job.get("learningRate"))
+    fields = setOptVal(fields, "loraRank", job.get("loraRank"))
+    fields = setOptVal(fields, "batchSizeSamples", job.get("batchSizeSamples"))
+    fields = setOptVal(fields, "progressPercent", progress.get("percent"))
+    if cost != 0 { fields = fields.set("estimatedCost", jsonValue(cost)) }
+    fields = setOptStr(fields, "createdBy", job.text("createdBy"))
+    fields = fields.set("createTime", jsonValue(createdAt))
+    fields = setOptStr(fields, "completedTime", completedTime)
+
+    return Json {
+        id: accountId + ":supervised-fine-tuning-job:" + id,
+        pluginId: "fireworks",
+        resourceTypeId: "supervised-fine-tuning-job",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json { jobName: job.text("name"), outputModel },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: completedTime != "" ? completedTime : createdAt
+    }
+}
+
+func mapApiKey(key: Json, accountId: string, userId: string) Json {
+    id := key.text("keyId")
+    displayName := key.text("displayName") != "" ? key.text("displayName") : id
+    createdAt := key.text("createTime") != "" ? key.text("createTime") : nowIso()
+
+    var fields = Json { displayName, keyId: id, userId }
+    fields = setOptStr(fields, "email", key.text("email"))
+    fields = setOptStr(fields, "prefix", key.text("prefix"))
+    fields = setOptVal(fields, "secure", key.get("secure"))
+    fields = setOptStr(fields, "expireTime", key.text("expireTime"))
+    fields = fields.set("createTime", jsonValue(createdAt))
+
+    return Json {
+        id: accountId + ":api-key:" + id,
+        pluginId: "fireworks",
+        resourceTypeId: "api-key",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json { keyId: id, prefix: key.text("prefix") },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapSecret(secret: Json, accountId: string) Json {
+    id := lastSegment(secret.text("name"))
+    createdAt := nowIso()
+    keyName := secret.text("keyName") != "" ? secret.text("keyName") : id
+    return Json {
+        id: accountId + ":secret:" + id,
+        pluginId: "fireworks",
+        resourceTypeId: "secret",
+        accountId,
+        displayName: keyName,
+        fields: Json { keyName, secretId: id },
+        resolvedOutputs: Json { secretName: secret.text("name"), keyName: secret.text("keyName") },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapQuota(quota: Json, accountId: string) Json {
+    id := lastSegment(quota.text("name"))
+    createdAt := quota.text("updateTime") != "" ? quota.text("updateTime") : nowIso()
+    val := toNumber(quota.get("value"))
+    maxVal := toNumber(quota.get("maxValue"))
+
+    var fields = Json { quotaId: id }
+    fields = setOptVal(fields, "value", val)
+    fields = setOptVal(fields, "maxValue", maxVal)
+    fields = setOptVal(fields, "usage", quota.get("usage"))
+    fields = setOptStr(fields, "updateTime", quota.text("updateTime"))
+
+    return Json {
+        id: accountId + ":quota:" + id,
+        pluginId: "fireworks",
+        resourceTypeId: "quota",
+        accountId,
+        displayName: id,
+        fields,
+        resolvedOutputs: Json { quotaId: id, quotaName: quota.text("name") },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapRouter(router: Json, accountId: string) Json {
+    id := lastSegment(router.text("name"))
+    displayName := router.text("displayName") != "" ? router.text("displayName") : id
+    createdAt := router.text("createTime") != "" ? router.text("createTime") : nowIso()
+    strategy := router.get("evenLoad").present() && router.get("evenLoad").kind() != "null" ? "evenLoad" :
+        (router.get("weightedRandom").present() && router.get("weightedRandom").kind() != "null" ? "weightedRandom" : "")
+
+    var fields = Json { displayName, routerId: id }
+    fields = setOptStr(fields, "state", router.text("state"))
+    fields = setOptStr(fields, "statusMessage", router.get("status").text("message"))
+    fields = setOptStr(fields, "model", router.text("model"))
+    deps := joinJsonStrings(router.rows("deployments"), ", ")
+    fields = setOptStr(fields, "deployments", deps)
+    fields = setOptStr(fields, "strategy", strategy)
+    fields = setOptVal(fields, "public", router.get("public"))
+    aliases := joinJsonStrings(router.rows("aliases"), ", ")
+    fields = setOptStr(fields, "aliases", aliases)
+    fields = setOptVal(fields, "autoGenerated", router.get("autoGenerated"))
+    fields = setOptStr(fields, "createdBy", router.text("createdBy"))
+    fields = fields.set("createTime", jsonValue(createdAt))
+
+    return Json {
+        id: accountId + ":router:" + id,
+        pluginId: "fireworks",
+        resourceTypeId: "router",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json { routerName: router.text("name"), routerId: id },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: createdAt
+    }
+}
+
+func mapDpoJob(job: Json, accountId: string) Json {
+    id := lastSegment(job.text("name"))
+    config := job.get("trainingConfig")
+    loss := job.get("lossConfig")
+    outputModel := config.text("outputModel")
+    displayName := job.text("displayName") != "" ? job.text("displayName") : (outputModel != "" ? outputModel : id)
+    createdAt := job.text("createTime") != "" ? job.text("createTime") : nowIso()
+    completedTime := job.text("completedTime")
+
+    var fields = Json { displayName, jobId: id }
+    fields = setOptStr(fields, "state", job.text("state"))
+    fields = setOptStr(fields, "statusMessage", job.get("status").text("message"))
+    fields = setOptStr(fields, "baseModel", config.text("baseModel"))
+    fields = setOptStr(fields, "dataset", job.text("dataset"))
+    fields = setOptStr(fields, "outputModel", outputModel)
+    lossMethod := loss.text("method")
+    if lossMethod != "" && lossMethod != "METHOD_UNSPECIFIED" {
+        fields = fields.set("lossMethod", jsonValue(lossMethod))
+    }
+    fields = setOptVal(fields, "epochs", config.get("epochs"))
+    fields = setOptVal(fields, "learningRate", config.get("learningRate"))
+    fields = setOptVal(fields, "loraRank", config.get("loraRank"))
+    fields = setOptVal(fields, "batchSizeSamples", config.get("batchSizeSamples"))
+    fields = setOptStr(fields, "wandbUrl", job.get("wandbConfig").text("url"))
+    fields = setOptStr(fields, "createdBy", job.text("createdBy"))
+    fields = setOptStr(fields, "completedTime", completedTime)
+    fields = setOptVal(fields, "klBeta", loss.get("klBeta"))
+    fields = fields.set("createTime", jsonValue(createdAt))
+
+    return Json {
+        id: accountId + ":dpo-job:" + id,
+        pluginId: "fireworks",
+        resourceTypeId: "dpo-job",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json { jobName: job.text("name"), outputModel },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: completedTime != "" ? completedTime : createdAt
+    }
+}
+
+func mapUser(user: Json, accountId: string) Json {
+    id := lastSegment(user.text("name"))
+    email := user.text("email")
+    displayName := user.text("displayName") != "" ? user.text("displayName") : (email != "" ? email : id)
+    createdAt := user.text("createTime") != "" ? user.text("createTime") : nowIso()
+    updateTime := user.text("updateTime")
+
+    var fields = Json { displayName, userId: id }
+    fields = setOptStr(fields, "email", email)
+    fields = setOptStr(fields, "role", user.text("role"))
+    fields = setOptStr(fields, "permissionPreset", user.text("permissionPreset"))
+    fields = setOptVal(fields, "serviceAccount", user.get("serviceAccount"))
+    fields = setOptStr(fields, "state", user.text("state"))
+    fields = fields.set("createTime", jsonValue(createdAt))
+    fields = setOptStr(fields, "updateTime", updateTime)
+
+    return Json {
+        id: accountId + ":user:" + id,
+        pluginId: "fireworks",
+        resourceTypeId: "user",
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: Json { userName: user.text("name"), email },
+        secretStates: [],
+        externalId: id,
+        createdAt,
+        updatedAt: updateTime != "" ? updateTime : createdAt
+    }
+}
+
+func getUserCreateConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "kind",
+                label: "Kind",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "member", label: "Member (invite by email)" },
+                    Json { id: "service-account", label: "Service account" }
+                ],
+                defaultValue: "member"
+            },
+            Json {
+                key: "email",
+                label: "Email",
+                kind: "text",
+                required: false,
+                placeholder: "teammate@example.com",
+                showWhen: Json { fieldKey: "kind", fieldValue: "member" }
+            },
+            Json { key: "displayName", label: "Display Name", kind: "text", required: false },
+            Json {
+                key: "role",
+                label: "Role",
+                kind: "select",
+                required: true,
+                options: [
+                    Json { id: "admin", label: "Admin" },
+                    Json { id: "user", label: "User" },
+                    Json { id: "contributor", label: "Contributor" },
+                    Json { id: "inference-user", label: "Inference user" },
+                    Json { id: "custom", label: "Custom (permission preset)" }
+                ],
+                defaultValue: "user"
+            },
+            Json {
+                key: "permissionPreset",
+                label: "Permission Preset",
+                kind: "text",
+                required: false,
+                showWhen: Json { fieldKey: "role", fieldValue: "custom" },
+                description: "The Fireworks permission preset that governs a custom role."
+            }
+        ]
+    }
+}
+
+func getSecretCreateConfig() Json {
+    return Json {
+        fields: [
+            Json {
+                key: "keyName",
+                label: "Key Name",
+                kind: "text",
+                required: true,
+                placeholder: "WANDB_API_KEY",
+                description: "The name jobs reference the secret by."
+            },
+            Json {
+                key: "value",
+                label: "Value",
+                kind: "password",
+                required: true,
+                description: "Write-only: Fireworks never returns it again."
+            }
+        ]
+    }
+}
+
+export func createFireworksClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := credentials.text("apiKey")
+    if apiKey == "" {
+        return null
+    }
+    fwAccountId := credentials.text("accountId")
+    if fwAccountId == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    cfg := fireworksApiConfig(apiKey, fwAccountId, caCert)
+
+    listApiKeysInternal := (accountId: string) => {
+        path := "/users/-/apiKeys"
+        var keys: Json[] = []
+        var pageToken = ""
+        var page = 0
+        for page < fireworksMaxPages() {
+            var q = Json { pageSize: fireworksPageSize() }
+            if pageToken != "" { q = q.set("pageToken", jsonValue(pageToken)) }
+            res := fireworksGet(cfg, http, "/users/" + pathEncode("-") + "/apiKeys", q)
+            if !res.flag("ok") {
+                return Json { ok: false, items: [], error: res.text("error") }
+            }
+            data := res.get("body")
+            var pageItems: Json[] = []
+            if data.kind() == "object" && !data.get("apiKeys").exists() {
+                pageItems = []
+            } else {
+                checked := requireListPage(data, "Fireworks", path, "apiKeys")
+                if !checked.flag("ok") {
+                    return Json { ok: false, items: [], error: checked.text("error") }
+                }
+                pageItems = checked.rows("items")
+            }
+            for k in pageItems { keys.push(k) }
+            nextToken := data.kind() == "object" ? data.text("nextPageToken") : ""
+            if nextToken == "" {
+                totalVal := toNumber(data.get("totalSize"))
+                totalSize := totalVal.kind() == "number" ? totalVal.asNum() : 0
+                if totalSize > keys.length {
+                    truncErr := listTruncatedError("Fireworks", path, keys.length, 0, keys.length)
+                    return Json { ok: false, items: [], error: truncErr.errorMessage() }
+                }
+                var out: Json[] = []
+                for k in keys { out.push(mapApiKey(k, accountId, "-")) }
+                return Json { ok: true, items: out }
+            }
+            pageToken = nextToken
+            page = page + 1
+        }
+        truncErr := listTruncatedError("Fireworks", path, keys.length, fireworksMaxPages(), 0)
+        return Json { ok: false, items: [], error: truncErr.errorMessage() }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "deployment" {
+            res := fireworksGetAll(cfg, http, "/deployments", "deployments", 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapDeployment(item, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "model" {
+            res := fireworksGetAll(cfg, http, "/models", "models", 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapModel(item, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "dataset" {
+            res := fireworksGetAll(cfg, http, "/datasets", "datasets", 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapDataset(item, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "deployed-model" {
+            res := fireworksGetAll(cfg, http, "/deployedModels", "deployedModels", 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapDeployedModel(item, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "batch-inference-job" {
+            res := fireworksGetAll(cfg, http, "/batchInferenceJobs", "batchInferenceJobs", 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapBatchJob(item, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "supervised-fine-tuning-job" {
+            res := fireworksGetAll(cfg, http, "/supervisedFineTuningJobs", "supervisedFineTuningJobs", 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapFineTuningJob(item, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "secret" {
+            res := fireworksGetAll(cfg, http, "/secrets", "secrets", 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapSecret(item, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "quota" {
+            res := fireworksGetAll(cfg, http, "/quotas", "quotas", 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapQuota(item, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "api-key" {
+            return listApiKeysInternal(accountId)
+        }
+        if typeId == "router" {
+            res := fireworksGetAll(cfg, http, "/routers", "routers", 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapRouter(item, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "dpo-job" {
+            res := fireworksGetAll(cfg, http, "/dpoJobs", "dpoJobs", 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapDpoJob(item, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "user" {
+            res := fireworksGetAll(cfg, http, "/users", "users", 0, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for item in res.rows("items") { out.push(mapUser(item, accountId)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, items: [], error: "Fireworks plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        externalId := externalIdOf(resourceId)
+        encoded := pathEncode(externalId)
+        if typeId == "deployment" {
+            res := fireworksGet(cfg, http, "/deployments/" + encoded, Json {})
+            return res.flag("ok") ? Json { ok: true, resource: mapDeployment(res.get("body"), accountId) } : Json { ok: false, error: res.text("error") }
+        }
+        if typeId == "model" {
+            res := fireworksGet(cfg, http, "/models/" + encoded, Json {})
+            return res.flag("ok") ? Json { ok: true, resource: mapModel(res.get("body"), accountId) } : Json { ok: false, error: res.text("error") }
+        }
+        if typeId == "dataset" {
+            res := fireworksGet(cfg, http, "/datasets/" + encoded, Json {})
+            return res.flag("ok") ? Json { ok: true, resource: mapDataset(res.get("body"), accountId) } : Json { ok: false, error: res.text("error") }
+        }
+        if typeId == "deployed-model" {
+            res := fireworksGet(cfg, http, "/deployedModels/" + encoded, Json {})
+            return res.flag("ok") ? Json { ok: true, resource: mapDeployedModel(res.get("body"), accountId) } : Json { ok: false, error: res.text("error") }
+        }
+        if typeId == "batch-inference-job" {
+            res := fireworksGet(cfg, http, "/batchInferenceJobs/" + encoded, Json {})
+            return res.flag("ok") ? Json { ok: true, resource: mapBatchJob(res.get("body"), accountId) } : Json { ok: false, error: res.text("error") }
+        }
+        if typeId == "supervised-fine-tuning-job" {
+            res := fireworksGet(cfg, http, "/supervisedFineTuningJobs/" + encoded, Json {})
+            return res.flag("ok") ? Json { ok: true, resource: mapFineTuningJob(res.get("body"), accountId) } : Json { ok: false, error: res.text("error") }
+        }
+        if typeId == "secret" {
+            res := fireworksGet(cfg, http, "/secrets/" + encoded, Json {})
+            return res.flag("ok") ? Json { ok: true, resource: mapSecret(res.get("body"), accountId) } : Json { ok: false, error: res.text("error") }
+        }
+        if typeId == "quota" {
+            res := fireworksGet(cfg, http, "/quotas/" + encoded, Json {})
+            return res.flag("ok") ? Json { ok: true, resource: mapQuota(res.get("body"), accountId) } : Json { ok: false, error: res.text("error") }
+        }
+        if typeId == "router" {
+            res := fireworksGet(cfg, http, "/routers/" + encoded, Json {})
+            return res.flag("ok") ? Json { ok: true, resource: mapRouter(res.get("body"), accountId) } : Json { ok: false, error: res.text("error") }
+        }
+        if typeId == "dpo-job" {
+            res := fireworksGet(cfg, http, "/dpoJobs/" + encoded, Json {})
+            return res.flag("ok") ? Json { ok: true, resource: mapDpoJob(res.get("body"), accountId) } : Json { ok: false, error: res.text("error") }
+        }
+        if typeId == "user" {
+            res := fireworksGet(cfg, http, "/users/" + encoded, Json {})
+            return res.flag("ok") ? Json { ok: true, resource: mapUser(res.get("body"), accountId) } : Json { ok: false, error: res.text("error") }
+        }
+        listRes := listResourcesInternal(typeId, accountId)
+        if !listRes.flag("ok") { return Json { ok: false, error: listRes.text("error") } }
+        for item in listRes.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json { ok: false, error: "Fireworks plugin: resource " + typeId + "/" + externalId + " not found" }
+    }
+
+    auditLogLines := (filterExpr: string, want: number) => {
+        var entries: Json[] = []
+        var pageToken = ""
+        var page = 0
+        for page < 10 && entries.length < want {
+            var q = Json { pageSize: 200, filter: filterExpr }
+            if pageToken != "" { q = q.set("pageToken", jsonValue(pageToken)) }
+            res := fireworksAuditGet(cfg, http, "/auditLogs", q)
+            if !res.flag("ok") {
+                if res.num("status") == 403 {
+                    return Json {
+                        ok: true,
+                        lines: ["Fireworks refused the audit log request. Audit logs are only available on Enterprise accounts."]
+                    }
+                }
+                return Json { ok: false, lines: [], error: res.text("error") }
+            }
+            data := res.get("body")
+            for entry in data.rows("auditLogs") {
+                entries.push(entry)
+            }
+            nextToken := data.kind() == "object" ? data.text("nextPageToken") : ""
+            if nextToken == "" { break }
+            pageToken = nextToken
+            page = page + 1
+        }
+        if entries.length == 0 {
+            return Json { ok: true, lines: ["No audit log entries in the last 30 days."] }
+        }
+        clipped := entries.length > want ? slice(entries, 0, want) : entries
+        ordered := reversed(clipped)
+        var lines: string[] = []
+        for e in ordered {
+            lines.push(formatAuditLogEntry(e))
+        }
+        return Json { ok: true, lines }
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            got := getResourceInternal(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            outputs := got.get("resource").get("resolvedOutputs")
+            val := outputs.get(outputKey)
+            if val.exists() && val.kind() != "null" {
+                return ClientReply.Ok(jsonValue(val.asText()))
+            }
+            return ClientReply.Err("Fireworks plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "api-key" {
+                usersRes := fireworksGetAll(cfg, http, "/users", "users", fireworksPickerMaxPages(), true)
+                var opts: Json[] = []
+                if usersRes.flag("ok") {
+                    for u in usersRes.rows("items") {
+                        uname := u.text("name")
+                        if uname == "" { continue }
+                        uid := lastSegment(uname)
+                        dname := u.text("displayName") != "" ? u.text("displayName") : uid
+                        email := u.text("email")
+                        opts.push(Json {
+                            id: uid,
+                            label: email != "" ? dname + " (" + email + ")" : dname
+                        })
+                    }
+                }
+                var ownerField = Json {
+                    key: "userId",
+                    label: "Owner",
+                    kind: "select",
+                    required: true,
+                    description: "The user (or service account) the new key belongs to.",
+                    options: opts
+                }
+                if opts.length > 0 {
+                    ownerField = ownerField.set("defaultValue", jsonValue(opts[0].text("id")))
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        ownerField,
+                        Json {
+                            key: "displayName",
+                            label: "Display Name",
+                            kind: "text",
+                            required: true,
+                            description: "How the key is labelled in the Fireworks dashboard.",
+                            placeholder: "ci-pipeline",
+                            defaultValue: "default"
+                        },
+                        Json {
+                            key: "expireTime",
+                            label: "Expires",
+                            kind: "datetime",
+                            required: false,
+                            description: "Leave blank for a key that never expires."
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "router" {
+                depsRes := fireworksGetAll(cfg, http, "/deployments", "deployments", fireworksPickerMaxPages(), true)
+                var depOpts: Json[] = []
+                var modelsSeen: string[] = []
+                var modelOpts: Json[] = [Json { id: "", label: "None (required for multi-region routers)" }]
+                if depsRes.flag("ok") {
+                    for d in depsRes.rows("items") {
+                        bm := d.text("baseModel")
+                        if bm != "" && !includes(modelsSeen, bm) {
+                            modelsSeen.push(bm)
+                            modelOpts.push(Json { id: bm, label: bm })
+                        }
+                        dname := d.text("name")
+                        if dname == "" || d.text("state") == "DELETED" { continue }
+                        var opt = Json {
+                            id: dname,
+                            label: d.text("displayName") != "" ? d.text("displayName") : lastSegment(dname)
+                        }
+                        if bm != "" { opt = opt.set("description", jsonValue(bm)) }
+                        if d.text("region") != "" {
+                            opt = opt.set("category", jsonValue(prettyEnum(d.text("region"), "REGION_")))
+                        }
+                        depOpts.push(opt)
+                    }
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "routerId",
+                            label: "Router ID",
+                            kind: "text",
+                            required: true,
+                            placeholder: "my-router",
+                            description: "Lowercase letters, digits and hyphens. Becomes `accounts/<account>/routers/<id>`, the model string you call."
+                        },
+                        Json { key: "displayName", label: "Display Name", kind: "text", required: false },
+                        Json {
+                            key: "deployments",
+                            label: "Deployments",
+                            kind: "policy-picker",
+                            required: true,
+                            policies: depOpts,
+                            description: depOpts.length > 0 ? "The deployments this router spreads traffic across." : "No deployments found in this account: create one first."
+                        },
+                        Json {
+                            key: "model",
+                            label: "Model",
+                            kind: "select",
+                            required: false,
+                            options: modelOpts,
+                            defaultValue: "",
+                            description: "Only for routers whose deployments all sit in one region. Leave empty when they span regions."
+                        },
+                        Json {
+                            key: "strategy",
+                            label: "Routing Strategy",
+                            kind: "select",
+                            required: true,
+                            options: [
+                                Json { id: "weightedRandom", label: "Weighted random (by replica count)" },
+                                Json { id: "evenLoad", label: "Even load per replica" }
+                            ],
+                            defaultValue: "weightedRandom"
+                        },
+                        Json {
+                            key: "public",
+                            label: "Visibility",
+                            kind: "select",
+                            required: true,
+                            options: [
+                                Json { id: "false", label: "Private (this account only)" },
+                                Json { id: "true", label: "Public (any account can query it)" }
+                            ],
+                            defaultValue: "false"
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "user" {
+                return ClientReply.Ok(getUserCreateConfig())
+            }
+            if typeId == "secret" {
+                return ClientReply.Ok(getSecretCreateConfig())
+            }
+            return ClientReply.Err("Fireworks plugin: createResource not supported for type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "api-key" {
+                userId := fields.text("userId")
+                if userId == "" {
+                    return ClientReply.Err("Fireworks plugin: an owner is required to create an API key", 0)
+                }
+                var keyBody = Json {
+                    displayName: fields.text("displayName") != "" ? fields.text("displayName") : "default"
+                }
+                if fields.text("expireTime") != "" {
+                    keyBody = keyBody.set("expireTime", jsonValue(fields.text("expireTime")))
+                }
+                res := fireworksPost(cfg, http, "/users/" + pathEncode(userId) + "/apiKeys", Json {}, Json { apiKey: keyBody })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                created := res.get("body")
+                resource := mapApiKey(created, accountId, userId)
+                var warnings: Json[] = []
+                plaintext := created.text("key")
+                if plaintext != "" {
+                    warnings.push(Json {
+                        code: "plaintext-key-shown-once",
+                        message: "Copy this key now. Fireworks never shows it again: " + plaintext
+                    })
+                }
+                return ClientReply.Ok(Json { resource, warnings })
+            }
+
+            if typeId == "router" {
+                routerId := trim(fields.text("routerId"))
+                if routerId == "" {
+                    return ClientReply.Err("Fireworks plugin: a router id is required", 0)
+                }
+                deployments := parseIdList(fields.text("deployments"))
+                if deployments.length == 0 {
+                    return ClientReply.Err("Fireworks plugin: pick at least one deployment for the router", 0)
+                }
+                var body = strategyBody(fields.text("strategy"))
+                body = body.set("deployments", jsonValue(deployments))
+                body = body.set("public", jsonValue(fields.text("public") == "true"))
+                if fields.text("displayName") != "" { body = body.set("displayName", jsonValue(fields.text("displayName"))) }
+                if fields.text("model") != "" { body = body.set("model", jsonValue(fields.text("model"))) }
+                res := fireworksPost(cfg, http, "/routers", Json { routerId }, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { resource: mapRouter(res.get("body"), accountId), warnings: [] })
+            }
+
+            if typeId == "user" {
+                role := fields.text("role")
+                if role == "" {
+                    return ClientReply.Err("Fireworks plugin: a role is required to create a user", 0)
+                }
+                serviceAccount := fields.text("kind") == "service-account"
+                email := trim(fields.text("email"))
+                if !serviceAccount && email == "" {
+                    return ClientReply.Err("Fireworks plugin: an email is required to invite a user", 0)
+                }
+                var body = Json { role }
+                if email != "" { body = body.set("email", jsonValue(email)) }
+                if fields.text("displayName") != "" { body = body.set("displayName", jsonValue(fields.text("displayName"))) }
+                if serviceAccount { body = body.set("serviceAccount", jsonValue(true)) }
+                if role == "custom" && fields.text("permissionPreset") != "" {
+                    body = body.set("permissionPreset", jsonValue(fields.text("permissionPreset")))
+                }
+                res := fireworksPost(cfg, http, "/users", Json {}, body)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Ok(Json { resource: mapUser(res.get("body"), accountId), warnings: [] })
+            }
+
+            if typeId == "secret" {
+                keyName := trim(fields.text("keyName"))
+                value := fields.text("value")
+                if keyName == "" { return ClientReply.Err("Fireworks plugin: a key name is required", 0) }
+                if value == "" { return ClientReply.Err("Fireworks plugin: a secret value is required", 0) }
+                secretId := secretIdFor(keyName)
+                fullName := "accounts/" + fwAccountId + "/secrets/" + secretId
+                res := fireworksPost(cfg, http, "/secrets", Json {}, Json {
+                    name: fullName,
+                    keyName,
+                    value
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                createdName := res.get("body").text("name")
+                mapped := mapSecret(Json {
+                    name: createdName != "" ? createdName : fullName,
+                    keyName
+                }, accountId)
+                return ClientReply.Ok(Json { resource: mapped, warnings: [] })
+            }
+
+            return ClientReply.Err("Fireworks plugin: createResource not supported for type \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            externalId := externalIdOf(resourceId)
+            encoded := pathEncode(externalId)
+
+            if typeId == "deployment" {
+                if fields.get("replicaCount").exists() {
+                    rc := parseNonNegativeInt(fields.text("replicaCount"))
+                    if rc.kind() != "number" {
+                        return ClientReply.Err("Fireworks plugin: replicaCount must be a non-negative integer", 0)
+                    }
+                    scaleRes := fireworksPatch(cfg, http, "/deployments/" + encoded + ":scale", Json {}, Json {
+                        replicaCount: rc.asNum()
+                    })
+                    if !scaleRes.flag("ok") { return ClientReply.Err(scaleRes.text("error"), scaleRes.num("status")) }
+                }
+
+                var patch = Json {}
+                if fields.text("displayName") != "" {
+                    patch = patch.set("displayName", jsonValue(fields.text("displayName")))
+                }
+                if fields.get("minReplicaCount").exists() {
+                    minRc := parseNumber(trim(fields.text("minReplicaCount")))
+                    if finite(minRc) { patch = patch.set("minReplicaCount", jsonValue(trunc(minRc))) }
+                }
+                if fields.get("maxReplicaCount").exists() {
+                    maxRc := parseNumber(trim(fields.text("maxReplicaCount")))
+                    if finite(maxRc) { patch = patch.set("maxReplicaCount", jsonValue(trunc(maxRc))) }
+                }
+                if patch.keys().length > 0 {
+                    patchRes := fireworksPatch(cfg, http, "/deployments/" + encoded, Json {}, patch)
+                    if !patchRes.flag("ok") {
+                        if patchRes.num("status") == 400 {
+                            cur := fireworksGet(cfg, http, "/deployments/" + encoded, Json {})
+                            baseModel := cur.flag("ok") ? cur.get("body").text("baseModel") : ""
+                            if baseModel != "" {
+                                retry := fireworksPatch(cfg, http, "/deployments/" + encoded, Json {}, patch.set("baseModel", jsonValue(baseModel)))
+                                if !retry.flag("ok") { return ClientReply.Err(retry.text("error"), retry.num("status")) }
+                            } else {
+                                return ClientReply.Err(patchRes.text("error"), patchRes.num("status"))
+                            }
+                        } else {
+                            return ClientReply.Err(patchRes.text("error"), patchRes.num("status"))
+                        }
+                    }
+                }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "router" {
+                cur := getResourceInternal(typeId, resourceId, accountId)
+                if !cur.flag("ok") { return ClientReply.Err(cur.text("error"), cur.num("status")) }
+                if cur.get("resource").get("fields").flag("autoGenerated") {
+                    return ClientReply.Err("Fireworks plugin: this router was generated by Fireworks for a deployment and cannot be edited", 0)
+                }
+                hasDisplay := fields.get("displayName").exists()
+                hasPublic := fields.get("public").exists()
+                hasStrategy := fields.text("strategy") != ""
+                if hasDisplay || hasPublic || hasStrategy {
+                    var body = Json { name: "accounts/" + fwAccountId + "/routers/" + externalId }
+                    if hasDisplay { body = body.set("displayName", jsonValue(fields.text("displayName"))) }
+                    if hasPublic { body = body.set("public", jsonValue(fields.text("public") == "true")) }
+                    if hasStrategy { body = body.merge(strategyBody(fields.text("strategy"))) }
+                    res := fireworksPatch(cfg, http, "/routers/" + encoded, Json {}, body)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "user" {
+                var patch = Json {}
+                if fields.get("displayName").exists() { patch = patch.set("displayName", jsonValue(fields.text("displayName"))) }
+                if fields.text("role") != "" { patch = patch.set("role", jsonValue(fields.text("role"))) }
+                if fields.get("permissionPreset").exists() { patch = patch.set("permissionPreset", jsonValue(fields.text("permissionPreset"))) }
+                if patch.keys().length > 0 {
+                    res := fireworksPatch(cfg, http, "/users/" + encoded, Json {}, patch)
+                    if !res.flag("ok") {
+                        if !patch.get("role").exists() && res.num("status") == 400 {
+                            cur := fireworksGet(cfg, http, "/users/" + encoded, Json {})
+                            role := cur.flag("ok") ? cur.get("body").text("role") : ""
+                            if role != "" {
+                                retry := fireworksPatch(cfg, http, "/users/" + encoded, Json {}, patch.set("role", jsonValue(role)))
+                                if !retry.flag("ok") { return ClientReply.Err(retry.text("error"), retry.num("status")) }
+                            } else {
+                                return ClientReply.Err(res.text("error"), res.num("status"))
+                            }
+                        } else {
+                            return ClientReply.Err(res.text("error"), res.num("status"))
+                        }
+                    }
+                }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            if typeId == "quota" {
+                if fields.get("value").exists() {
+                    val := parseNonNegativeInt(fields.text("value"))
+                    if val.kind() != "number" {
+                        return ClientReply.Err("Fireworks plugin: the enforced limit must be a non-negative integer", 0)
+                    }
+                    res := fireworksPatch(cfg, http, "/quotas/" + encoded, Json {}, Json {
+                        value: "" + trunc(val.asNum())
+                    })
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                }
+                got := getResourceInternal(typeId, resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+
+            return ClientReply.Err("Fireworks plugin: updateResource not supported for type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => {
+            externalId := externalIdOf(resourceId)
+            if externalId == "" {
+                return ClientReply.Err("Fireworks plugin: cannot parse resource id \"" + resourceId + "\"", 0)
+            }
+            encoded := pathEncode(externalId)
+
+            if typeId == "deployment" {
+                res := fireworksDelete(cfg, http, "/deployments/" + encoded, Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "model" {
+                res := fireworksDelete(cfg, http, "/models/" + encoded, Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "dataset" {
+                res := fireworksDelete(cfg, http, "/datasets/" + encoded, Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "deployed-model" {
+                res := fireworksDelete(cfg, http, "/deployedModels/" + encoded, Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "secret" {
+                res := fireworksDelete(cfg, http, "/secrets/" + encoded, Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "batch-inference-job" {
+                res := fireworksDelete(cfg, http, "/batchInferenceJobs/" + encoded, Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "supervised-fine-tuning-job" {
+                res := fireworksDelete(cfg, http, "/supervisedFineTuningJobs/" + encoded, Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "router" {
+                cur := getResourceInternal(typeId, resourceId, accountId)
+                if cur.flag("ok") && cur.get("resource").get("fields").flag("autoGenerated") {
+                    return ClientReply.Err("Fireworks plugin: this router was generated by Fireworks for a deployment and is removed with it", 0)
+                }
+                res := fireworksDelete(cfg, http, "/routers/" + encoded, Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "dpo-job" {
+                res := fireworksDelete(cfg, http, "/dpoJobs/" + encoded, Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "api-key" {
+                cur := getResourceInternal(typeId, resourceId, accountId)
+                userId := cur.flag("ok") && cur.get("resource").get("fields").text("userId") != "" ? cur.get("resource").get("fields").text("userId") : "-"
+                res := fireworksPost(cfg, http, "/users/" + pathEncode(userId) + "/apiKeys:delete", Json {}, Json { keyId: externalId })
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Err("Fireworks plugin: deleteResource not supported for type \"" + typeId + "\"", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            encoded := pathEncode(externalIdOf(resourceId))
+
+            if typeId == "supervised-fine-tuning-job" && (actionId == "cancel" || actionId == "resume") {
+                res := fireworksPost(cfg, http, "/supervisedFineTuningJobs/" + encoded + ":" + actionId, Json {}, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "dpo-job" && actionId == "resume" {
+                res := fireworksPost(cfg, http, "/dpoJobs/" + encoded + ":resume", Json {}, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            if typeId == "deployment" && actionId == "undelete" {
+                res := fireworksPost(cfg, http, "/deployments/" + encoded + ":undelete", Json {}, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            return ClientReply.Err("Fireworks plugin: unknown action \"" + actionId + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("dateRange").kind() == "object"
+                    ? opts.get("dateRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            fromDate := costRange.text("fromDate")
+            toDate := costRange.text("toDate")
+            if fromDate == "" || toDate == "" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+
+            var rows: Json[] = []
+            var scope = "ACCOUNT"
+            var attempted = false
+            var windowStart = fromDate
+
+            for windowStart <= toDate {
+                windowEndExclusive := minDate(addDays(windowStart, maxUsageWindowDays()), addDays(toDate, 1))
+                var pageToken = ""
+                var page = 0
+                var finishedWindow = false
+
+                for page < fireworksMaxPages() {
+                    var body = Json {
+                        startTime: windowStart + "T00:00:00Z",
+                        endTime: windowEndExclusive + "T00:00:00Z",
+                        scope,
+                        groupBy: ["DAY", "MODEL"],
+                        pageSize: 1000
+                    }
+                    if pageToken != "" { body = body.set("pageToken", jsonValue(pageToken)) }
+
+                    res := fireworksPost(cfg, http, "/usageCosts:query", Json {}, body)
+                    if !res.flag("ok") {
+                        status := res.num("status")
+                        refused := status == 401 || status == 403
+                        if !attempted && scope == "ACCOUNT" && refused {
+                            scope = "SELF"
+                            attempted = true
+                            continue
+                        }
+                        if refused {
+                            return ClientReply.Err("Fireworks refused the usage-cost query for this API key. Querying account-wide costs requires an account-administrator key; a plain inference key can only read its own usage.", status)
+                        }
+                        return ClientReply.Err(res.text("error"), status)
+                    }
+                    attempted = true
+
+                    data := res.get("body")
+                    var costRows: Json[] = []
+                    if data.kind() == "object" && !data.get("rows").exists() {
+                        costRows = []
+                    } else {
+                        checked := requireListPage(data, "Fireworks", "/usageCosts:query", "rows")
+                        if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 200) }
+                        costRows = checked.rows("items")
+                    }
+
+                    for r in costRows {
+                        dims := r.get("dimensions")
+                        rawDate := isoDate(dims.text("startTime"))
+                        date := rawDate != "" ? rawDate : windowStart
+                        subtotal := r.get("subtotal")
+                        amount := moneyToNumber(subtotal)
+                        if amount == 0 { continue }
+                        model := dims.text("model")
+                        currency := subtotal.text("currencyCode") != "" ? subtotal.text("currencyCode") : "USD"
+                        var row = Json { date, currency, amount }
+                        var service = ""
+                        if model != "" {
+                            service = lastSegment(model) != "" ? lastSegment(model) : model
+                            row = row.set("service", jsonValue(service))
+                        }
+                        var tags = Json { provider: "fireworks" }
+                        if service != "" { tags = tags.set("model", jsonValue(service)) }
+                        rows.push(withAiCostTags(row, tags))
+                    }
+
+                    nextToken := data.kind() == "object" ? data.text("nextPageToken") : ""
+                    if nextToken == "" {
+                        finishedWindow = true
+                        break
+                    }
+                    pageToken = nextToken
+                    page = page + 1
+                }
+
+                if !finishedWindow {
+                    truncErr := listTruncatedError("Fireworks", "/usageCosts:query", rows.length, fireworksMaxPages(), 0)
+                    return ClientReply.Err(truncErr.errorMessage(), 0)
+                }
+                nextWindow := addDays(windowStart, maxUsageWindowDays())
+                if nextWindow <= windowStart { break }
+                windowStart = nextWindow
+            }
+
+            return ClientReply.Ok(jsonValue(rows))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            externalId := externalIdOf(resourceId)
+
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - 14 * dayMs()
+            startDay := isoDate(isoFromMillis(startMs))
+            endDay := isoDate(isoFromMillis(endMs))
+            clampedStart := maxDate(startDay, addDays(endDay, -maxUsageWindowDays() + 1))
+
+            usageType := resourceTypeId == "deployment" ? "DEDICATED_DEPLOYMENT" : "SERVERLESS"
+            groupBy := resourceTypeId == "deployment" ? "deployment_name" : "model_name"
+
+            res := fireworksUsageGet(cfg, http, "/billingUsage", Json {
+                startTime: clampedStart + "T00:00:00Z",
+                endTime: addDays(endDay, 1) + "T00:00:00Z",
+                usageType,
+                groupBy: [groupBy]
+            })
+            data := res.flag("ok") ? res.get("body") : Json {}
+
+            if resourceTypeId == "deployment" {
+                var pts: Json[] = []
+                for row in data.rows("dedicatedCosts") {
+                    depId := row.text("deploymentId")
+                    if depId != "" && depId != externalId && lastSegment(depId) != externalId { continue }
+                    parsedTime := isoMillis(row.text("startTime"))
+                    timestamp := finite(parsedTime) ? parsedTime : startMs
+                    if !finite(timestamp) { continue }
+                    accVal := toNumber(row.get("acceleratorSeconds"))
+                    pts.push(Json {
+                        timestamp,
+                        value: accVal.kind() == "number" ? accVal.asNum() : 0
+                    })
+                }
+                ordered := sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+                if ordered.length == 0 { return ClientReply.Ok(jsonValue([])) }
+                return ClientReply.Ok(jsonValue([Json { label: "Accelerator Seconds", unit: "seconds", points: ordered }]))
+            }
+
+            var promptPts: Json[] = []
+            var compPts: Json[] = []
+            for row in data.rows("serverlessCosts") {
+                model := row.text("modelName") != "" ? row.text("modelName") : row.get("group").text("model_name")
+                if model != "" && lastSegment(model) != externalId && model != externalId { continue }
+                parsedTime := isoMillis(row.text("startTime"))
+                timestamp := finite(parsedTime) ? parsedTime : startMs
+                if !finite(timestamp) { continue }
+                pVal := toNumber(row.get("promptTokens"))
+                cVal := toNumber(row.get("completionTokens"))
+                promptPts.push(Json { timestamp, value: pVal.kind() == "number" ? pVal.asNum() : 0 })
+                compPts.push(Json { timestamp, value: cVal.kind() == "number" ? cVal.asNum() : 0 })
+            }
+
+            orderedPrompt := sorted(promptPts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+            orderedComp := sorted(compPts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+            var series: Json[] = []
+            if orderedPrompt.length > 0 {
+                series.push(Json { label: "Prompt Tokens", unit: "tokens", points: orderedPrompt })
+            }
+            if orderedComp.length > 0 {
+                series.push(Json { label: "Completion Tokens", unit: "tokens", points: orderedComp })
+            }
+            return ClientReply.Ok(jsonValue(series))
+        },
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => {
+            tail := options.num("tailLines") > 0 ? options.num("tailLines") : 500
+
+            var lines: string[] = []
+            if typeId == "deployment" {
+                res := auditLogLines("resource:\"deployments/" + externalIdOf(resourceId) + "\"", tail)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                for ln in res.rows("lines") { lines.push(ln.asText()) }
+            } else if typeId == "user" {
+                got := getResourceInternal("user", resourceId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+                email := got.get("resource").get("fields").text("email")
+                if email != "" {
+                    res := auditLogLines("email=" + jsonValue(email).encode(), tail)
+                    if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                    for ln in res.rows("lines") { lines.push(ln.asText()) }
+                } else {
+                    lines.push("This user has no email address, which is what the audit log is keyed by.")
+                }
+            } else {
+                return ClientReply.Err("Fireworks plugin: logs not supported for type \"" + typeId + "\"", 0)
+            }
+
+            startIdx := lines.length > tail ? lines.length - tail : 0
+            kept := slice(lines, startIdx, lines.length)
+            var text = ""
+            for ln in kept {
+                text = text + ln + "\n"
+            }
+            return ClientReply.Ok(Json {
+                text,
+                containers: [],
+                activeContainer: ""
+            })
+        },
+        enrichDetail: (resource: Json) => {
+            if resource.text("resourceTypeId") != "deployment" {
+                return ClientReply.Ok(resource)
+            }
+            deploymentId := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resource.text("id"))
+            res := fireworksFetchText(apiKey, caCert, http, fireworksHost() + "/v1/accounts/" + pathEncode(fwAccountId) + "/metrics")
+            if !res.flag("ok") { return ClientReply.Ok(resource) }
+            allSamples := parsePromText(res.text("body"))
+            var matched: Json[] = []
+            for s in allSamples {
+                if s.get("labels").text("deployment_id") == deploymentId {
+                    matched.push(s)
+                }
+            }
+            live := liveDeploymentMetrics(matched)
+            if live.kind() != "object" { return ClientReply.Ok(resource) }
+            var outputs = resource.get("resolvedOutputs")
+            if outputs.kind() != "object" { outputs = Json {} }
+            outputs = outputs.set("__live__", jsonValue(live.encode()))
+            return ClientReply.Ok(resource.set("resolvedOutputs", outputs))
+        },
+        fetchDashboardStats: (opts: Json) => {
+            typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+
+            got := getResourceInternal(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+            fields := got.get("resource").get("fields")
+            var stats: Json[] = []
+
+            if typeId == "deployment" {
+                mapped := mapDeploymentState(fields.text("state"))
+                st := mapped.text("status")
+                variant := st == "healthy" ? "status-healthy" : (st == "error" ? "status-error" : "default")
+                stats.push(Json { label: "State", value: mapped.text("label"), variant })
+                repStr := fields.get("replicaCount").present() ? fields.text("replicaCount") : "0"
+                maxStr := fields.get("maxReplicaCount").present() ? fields.text("maxReplicaCount") : "—"
+                stats.push(Json { label: "Replicas", value: repStr + " / " + maxStr })
+                if fields.text("acceleratorType") != "" {
+                    stats.push(Json { label: "Accelerator", value: prettyEnum(fields.text("acceleratorType"), "ACCELERATOR_TYPE_") })
+                }
+            } else if typeId == "model" {
+                if fields.get("contextLength").present() {
+                    stats.push(Json { label: "Context", value: formatNumber(fields.num("contextLength")) + " tokens" })
+                }
+                if fields.text("kind") != "" {
+                    stats.push(Json { label: "Kind", value: prettyEnum(fields.text("kind"), "KIND_") })
+                }
+                if fields.text("parameterCount") != "" {
+                    stats.push(Json { label: "Parameters", value: fields.text("parameterCount") })
+                }
+            } else if typeId == "dataset" {
+                if fields.get("exampleCount").present() {
+                    stats.push(Json { label: "Examples", value: formatNumber(fields.num("exampleCount")) })
+                }
+                if fields.text("state") != "" {
+                    mapped := mapReadyState(fields.text("state"))
+                    stats.push(Json {
+                        label: "State",
+                        value: mapped.text("label"),
+                        variant: mapped.text("status") == "healthy" ? "status-healthy" : "default"
+                    })
+                }
+            } else if typeId == "batch-inference-job" || typeId == "supervised-fine-tuning-job" || typeId == "dpo-job" {
+                mapped := mapJobState(fields.text("state"))
+                st := mapped.text("status")
+                variant := st == "healthy" ? "status-healthy" : (st == "error" ? "status-error" : "default")
+                stats.push(Json { label: "State", value: mapped.text("label"), variant })
+                if fields.get("progressPercent").present() {
+                    stats.push(Json { label: "Progress", value: fixed(fields.num("progressPercent"), 0) + "%" })
+                }
+                if fields.get("estimatedCost").present() {
+                    stats.push(Json { label: "Estimated Cost", value: "$" + fixed(fields.num("estimatedCost"), 2) })
+                }
+            } else if typeId == "router" {
+                mapped := mapDeploymentState(fields.text("state"))
+                stats.push(Json { label: "State", value: mapped.text("label") })
+                var depCount = 0
+                for c in split(fields.text("deployments"), ",") {
+                    if trim(c) != "" { depCount = depCount + 1 }
+                }
+                stats.push(Json { label: "Deployments", value: "" + depCount })
+            } else if typeId == "user" {
+                if fields.text("role") != "" {
+                    stats.push(Json { label: "Role", value: fields.text("role") })
+                }
+            } else if typeId == "quota" {
+                used := fields.num("usage")
+                limit := fields.num("value")
+                stats.push(Json {
+                    label: "In Use",
+                    value: "" + used + " / " + limit,
+                    variant: limit > 0 && used / limit >= 0.9 ? "status-degraded" : "default"
+                })
+            }
+
+            return ClientReply.Ok(jsonValue(stats))
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderFireworksDetail(resource)),
+        renderSidebarItem: (resource: Json) => renderFireworksSidebarItem(resource)
+    }
+}

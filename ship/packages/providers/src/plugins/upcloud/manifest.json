@@ -1,0 +1,134 @@
+{
+  "id": "upcloud",
+  "egressHosts": ["api.upcloud.com"],
+  "displayName": "UpCloud",
+  "description": "UpCloud: billed spend per resource from the monthly billing summary, prepaid credits, account limits, and servers, storage and backups, templates, private networks and routers, floating IPs, Managed Kubernetes, Managed Databases, Managed Load Balancers and Managed Object Storage.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n  <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#7B00FF\"/>\n  <g transform=\"translate(14,14) scale(3)\" fill=\"white\">\n    <path d=\"M22.1155 12.9964a1.8845 1.8845 0 110 3.769H8.6643V11.87h.888v4.0072h12.5849a1.0078 1.0078 0 00.9964-.9964 1.0317 1.0317 0 00-1.0397-.9964H10.397v-.888zm-8.6859-5.7617H8.6643v1.9927h.888V8.1011h3.899a1.0078 1.0078 0 01.9964.9964 1.0653 1.0653 0 01-1.018 1.0397H1.8845a1.8845 1.8845 0 100 3.769h5.8917v-.8881H1.8845a.9964.9964 0 010-1.9928h11.5668a1.8999 1.8999 0 001.8844-1.8845 1.9375 1.9375 0 00-1.9061-1.9061z\"/>\n  </g>\n</svg>",
+  "credentialFields": [
+    {
+      "key": "apiToken",
+      "label": "API Token",
+      "description": "Create a token in the UpCloud Control Panel under Account, API Tokens (it is shown once and lasts up to 365 days). Leave empty to sign in with an API user below instead.",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "ucat_…",
+      "helpLink": {
+        "label": "How to create an API token",
+        "url": "https://upcloud.com/docs/guides/managing-api-tokens/"
+      }
+    },
+    {
+      "key": "username",
+      "label": "API Username",
+      "description": "A user with API access, created in the Hub under People (tick Allow API connections). Give it the Billing role for costs. Not needed with a token.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "api-infrawrench"
+    },
+    {
+      "key": "password",
+      "label": "API Password",
+      "description": "The API user's password. Not needed with a token.",
+      "sensitive": true,
+      "optional": true
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "dimensions": ["service", "region", "resource", "tag"],
+    "maxHistoryDays": 365,
+    "restatementDays": 62,
+    "periodNative": true
+  },
+  "credits": {
+    "label": "Prepaid credits",
+    "topUpUrl": "https://hub.upcloud.com/billing"
+  },
+  "quotas": {
+    "label": "Account limits",
+    "increaseUrl": "https://hub.upcloud.com/support",
+    "partial": true
+  },
+  "preflight": {
+    "capabilities": [
+      {
+        "id": "servers",
+        "label": "Servers, storage and networking",
+        "requiredPermissions": [
+          {
+            "id": "servers",
+            "label": "Server and storage access"
+          }
+        ],
+        "essential": true
+      },
+      {
+        "id": "managed",
+        "label": "Kubernetes, databases and load balancers",
+        "requiredPermissions": [
+          {
+            "id": "managed",
+            "label": "Managed service access"
+          }
+        ]
+      },
+      {
+        "id": "costs",
+        "label": "Billing summary and credits",
+        "requiredPermissions": [
+          {
+            "id": "costs",
+            "label": "Billing role"
+          }
+        ]
+      }
+    ]
+  },
+  "statusFeed": {
+    "url": "https://status.upcloud.com/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.upcloud.com"
+  },
+  "rateLimit": {
+    "capacity": 20,
+    "refillPerSecond": 5
+  },
+  "ciExecutor": {
+    "kinds": [
+      {
+        "kind": "vm",
+        "label": "Cloud Server",
+        "defaults": {
+          "machine": "CLOUDNATIVE-2xCPU-4GB",
+          "image": "Ubuntu Server 24.04 LTS",
+          "region": "de-fra1"
+        },
+        "typicalStartSeconds": 60,
+        "minimumBillingSeconds": 3600,
+        "machineSuggestions": [
+          "CLOUDNATIVE-1xCPU-4GB",
+          "CLOUDNATIVE-2xCPU-4GB",
+          "CLOUDNATIVE-2xCPU-8GB",
+          "CLOUDNATIVE-4xCPU-8GB",
+          "CLOUDNATIVE-4xCPU-16GB",
+          "STARTER-2xCPU-4GB",
+          "PREMIUM-2xCPU-4GB",
+          "PREMIUM-4xCPU-8GB"
+        ]
+      }
+    ],
+    "helpLink": {
+      "label": "Check the API user's permissions",
+      "url": "https://hub.upcloud.com/people"
+    }
+  }
+}

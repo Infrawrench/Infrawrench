@@ -1,0 +1,84 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { upcloudGet, splitPair, trailingId, unwrap, strVal } from "./api"
+import { planSizeOptions, serverIpOptions } from "./create"
+
+func stash(resource: Json, values: Json) Json {
+    existing := resource.get("resolvedOutputs")
+    var outputs = existing.kind() == "object" ? existing : Json {}
+    for k in values.keys() {
+        v := values.get(k)
+        if v.present() {
+            outputs = outputs.set("__" + k + "__", jsonValue(v.encode()))
+        }
+    }
+    return resource.set("resolvedOutputs", outputs)
+}
+
+export func enrichDetail(cfg: Json, http: HttpHostServices, getCatalog: () => Json, resource: Json) Json {
+    id := trailingId(resource.text("id"))
+    fields := resource.get("fields")
+    zone := fields.text("region")
+    rtId := resource.text("resourceTypeId")
+
+    if rtId == "server" {
+        rRes := upcloudGet(cfg, http, "/server/" + id + "/firewall_rule")
+        rules := rRes.flag("ok") ? jsonValue(unwrap(rRes.get("body"), "firewall_rules", "firewall_rule")) : jsonValue(null)
+
+        cat := getCatalog()
+        allSizes := planSizeOptions(cat, zone)
+        curPlan := fields.text("plan")
+        var plans: Json[] = []
+        for s in allSizes {
+            if s.text("id") != curPlan { plans.push(s) }
+        }
+
+        stRes := upcloudGet(cfg, http, "/storage/private")
+        var storages: Json[] = []
+        if stRes.flag("ok") {
+            for st in unwrap(stRes.get("body"), "storages", "storage") {
+                if strVal(st.get("type")) == "normal" && strVal(st.get("zone")) == zone && strVal(st.get("state")) == "online" {
+                    storages.push(Json {
+                        id: strVal(st.get("uuid")),
+                        label: strVal(st.get("title")) + " (" + strVal(st.get("size")) + " GB)"
+                    })
+                }
+            }
+        }
+        return stash(resource, Json { rules, plans, storages })
+    }
+
+    if rtId == "kubernetes-cluster" {
+        uRes := upcloudGet(cfg, http, "/kubernetes/" + id + "/available-upgrades")
+        upgrades := uRes.flag("ok") && uRes.get("body").get("versions").kind() == "array" ?
+            uRes.get("body").get("versions") : jsonValue([])
+        return stash(resource, Json { upgrades })
+    }
+
+    if rtId == "node-group" {
+        pair := splitPair(id)
+        gRes := upcloudGet(cfg, http, "/kubernetes/" + pair[0] + "/node-groups/" + encodeUrlComponent(pair[1]))
+        nodes := gRes.flag("ok") && gRes.get("body").get("nodes").kind() == "array" ?
+            gRes.get("body").get("nodes") : jsonValue(null)
+        return stash(resource, Json { nodes })
+    }
+
+    if rtId == "database" {
+        vRes := upcloudGet(cfg, http, "/database/" + id + "/versions")
+        versions := vRes.flag("ok") && vRes.get("body").kind() == "array" ? vRes.get("body") : jsonValue(null)
+        dRes := upcloudGet(cfg, http, "/database/" + id)
+        backups := dRes.flag("ok") && dRes.get("body").get("backups").kind() == "array" ?
+            dRes.get("body").get("backups") : jsonValue(null)
+        return stash(resource, Json { versions, backups })
+    }
+
+    if rtId == "load-balancer" {
+        lbRes := upcloudGet(cfg, http, "/load-balancer/" + id)
+        lb := lbRes.flag("ok") ? lbRes.get("body") : jsonValue(null)
+        ips := serverIpOptions(cfg, http)
+        return stash(resource, Json { lb, ips })
+    }
+
+    return resource
+}

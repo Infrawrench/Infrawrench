@@ -1,0 +1,55 @@
+import { dateLabel, textOr } from "../../records"
+import { contains, replace } from "std/str"
+
+export func personLabel(person: Json) string {
+    return textOr(person.text("name"),textOr(person.text("displayName"),textOr(person.text("email"),"—")))
+}
+
+// The rotation UI uses a numeric hour. Paging event timestamps keep two digits.
+export func pagingTime(iso: string) string {
+    return replace(dateLabel(iso,"short-time")," at ",", ")
+}
+
+func shiftTime(iso: string) string {
+    text := pagingTime(iso)
+    return contains(text,", 00") ? text : replace(text,", 0",", ")
+}
+
+export func shiftWindow(row: Json) string {
+    return shiftTime(row.text("startsAt")) + " → " + shiftTime(row.text("endsAt"))
+}
+
+export func rotationSummary(row: Json) string {
+    return "" + row.rows("participants").length + " people · " + row.text("rotationDays") + "-day shifts · handover " + row.text("handoffTime") + " " + row.text("timezone")
+}
+
+export func onCallSaveStyle() string {
+    return "rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-on-accent disabled:opacity-50"
+}
+
+export func onCallFieldStyle() string {
+    return "flex flex-col gap-1 text-xs text-on-surface-tertiary"
+}
+
+[cfg(test)]
+mod tests {
+    import { dateText, systemLocale } from "std/intl"
+    import { isoMillis } from "std/time"
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    [test]
+    func shift_previews_and_paging_events_use_respective_hour_formats() {
+        startIso := "2027-01-10T08:30:00Z"
+        endIso := "2027-01-10T13:30:00Z"
+        shift := Json { startsAt: startIso, endsAt: endIso }
+
+        expectedStart := replace(dateText(isoMillis(startIso), "short-time", systemLocale(), ""), " at ", ", ")
+        expectedEnd := replace(dateText(isoMillis(endIso), "short-time", systemLocale(), ""), " at ", ", ")
+        assertEq(pagingTime(startIso), expectedStart)
+        assertEq(shiftWindow(shift), replace(expectedStart, ", 0", ", ") + " → " + replace(expectedEnd, ", 0", ", "))
+        assert(!contains(pagingTime(startIso), " at "))
+        assertContains(shiftWindow(shift), " → ")
+        assert(!contains(shiftWindow(shift), ", 0"))
+        assertEq(pagingTime(""), "")
+    }
+}

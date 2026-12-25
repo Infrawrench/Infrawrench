@@ -1,0 +1,33 @@
+import { trim, contains } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { shellQuote } from "@infrawrench/ship-plugin-base"
+
+func curlCommand(url: string, description: string) Json {
+    return Json {
+        tool: "curl",
+        command: "curl -sS -X POST " + shellQuote(url) + " -H \"Authorization: Bearer $SUPABASE_ACCESS_TOKEN\"",
+        description,
+        destructive: false,
+        placeholders: [
+            Json {
+                name: "SUPABASE_ACCESS_TOKEN",
+                description: "A Supabase personal access token with access to this project"
+            }
+        ]
+    }
+}
+
+export func supabaseRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" || resource.text("resourceTypeId") != "supabase-project" {
+        return []
+    }
+    ref := trim(resource.text("externalId"))
+    if ref == "" || contains(ref, "/") { return [] }
+    base := "https://api.supabase.com/v1/projects/" + encodeUrlComponent(ref)
+    return [
+        curlCommand(base + "/pause", "Pause the project; its database and services stop until it is restored."),
+        curlCommand(base + "/restore", "Restore the paused project.")
+    ]
+}

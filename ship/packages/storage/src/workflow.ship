@@ -1,0 +1,216 @@
+import { primaryKey, unique, table } from "std/orm"
+import { records, schema, sql, readRows, writeRows, transact } from "std/sqlite"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { uuid } from "std/crypto"
+import { vaultRead, vaultWrite, vaultRemove } from "./vault"
+
+// Only references to Keychain entries are stored in the workflow database.
+[table("ship_workflow_secrets")]
+export struct LocalSecret {
+    [primaryKey] id: string
+    [unique] name: string
+}
+
+[table("ship_workflow_assignments")]
+export struct SecretAssignment {
+    [primaryKey] workflowId: string
+    [primaryKey] secretId: string
+}
+
+export func secretTables() Json[] {
+    return schema<LocalSecret, SecretAssignment>()
+}
+
+func assignments(workflow: string) Json {
+    return sql`SELECT a.secret_id AS id, s.name FROM ${SecretAssignment} a
+        LEFT JOIN ${LocalSecret} s ON s.id = a.secret_id
+        WHERE a.workflow_id = ${workflow} ORDER BY s.name`
+}
+
+func validName(name: string) bool {
+    return testPattern("^[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)*$","",name)
+}
+
+// Only the run host needs these values. A partial read must never start a run.
+export func snapshotSecrets(path: string, workflow: string) Json {
+    table := readRows(path, sql`SELECT 1 FROM sqlite_master
+        WHERE type = 'table' AND name = 'ship_workflow_assignments'`)
+    if table.text("error") != "" { return jsonValue(null) }
+    var snapshot = Json {}
+    if table.rows("rows").length == 0 { return snapshot }
+    result := readRows(path, assignments(workflow))
+    if result.text("error") != "" { return jsonValue(null) }
+    for item in result.rows("rows") {
+        name := item.text("name")
+        if !validName(name) || snapshot.get(name).exists() { return jsonValue(null) }
+        entry := vaultRead("workflow secrets",item.text("id"))
+        if !entry.flag("ok") || entry.text("value") == "" { return jsonValue(null) }
+        snapshot = snapshot.set(name,entry.text("value"))
+    }
+    return snapshot
+}
+
+func createSecret(path: string, name: string, value: string) string {
+    if !validName(name) || value == "" { return "" }
+    id := uuid()
+    if !vaultWrite("workflow secrets",id,value) { return "" }
+    // Check both directions in the INSERT itself. A name cannot be both a
+    // value and an ancestor, even if two dialogs save at the same time.
+    insert := sql`INSERT INTO ${LocalSecret}(id, name)
+        SELECT ${id}, ${name} WHERE NOT EXISTS (
+            SELECT 1 FROM ${LocalSecret}
+            WHERE instr(name || '.', ${name} || '.') = 1 OR instr(${name} || '.', name || '.') = 1
+        )`
+    if writeRows(path, insert).num("changes") == 1 { return id }
+    vaultRemove("workflow secrets",id)
+    return ""
+}
+
+func updateSecret(path: string, action: string, id: string, name: string, value: string) bool {
+    secrets := records<LocalSecret>(path)
+    if action == "rotate" {
+        if value == "" || !secrets.exists({ id, name }) { return false }
+        return vaultWrite("workflow secrets", id, value)
+    }
+    if action != "delete" || !secrets.exists({ id }) || !vaultRemove("workflow secrets", id) { return false }
+    result := transact(path, "write", [
+        sql`DELETE FROM ${SecretAssignment} WHERE secret_id = ${id}`,
+        sql`DELETE FROM ${LocalSecret} WHERE id = ${id}`.set("minChanges", 1)
+    ])
+    return result.text("error") == ""
+}
+
+export func manageSecrets(path: string, workflow: string, action: string, id: string, name: string, value: string) string {
+    if transact(path,"write",secretTables()).text("error") != "" { return "" }
+    var changed = id
+    if action == "create" {
+        changed = createSecret(path,name,value)
+        if changed == "" { return "" }
+    } else if action != "list" {
+        if !updateSecret(path,action,id,name,value) { return "" }
+    }
+    result := transact(path,"read",[
+        sql`SELECT id, name FROM ${LocalSecret} ORDER BY name`,
+        assignments(workflow)
+    ])
+    if result.text("error") != "" { return "" }
+    rows := result.get("results")
+    var secrets: Json[] = []
+    var secretIds: string[] = []
+    for row in rows.at(0).rows("rows") { secrets.push(row.set("hasValue",true)) }
+    for item in rows.at(1).rows("rows") { secretIds.push(item.text("id")) }
+    return Json { id: changed, secrets, secretIds }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+    import { tempFolder, readBytes } from "std/fs"
+    import { utf8Decoder } from "std/bytes"
+    import { readJson } from "std/json"
+    import { contains } from "std/str"
+    import { testVaultReset, testVaultDeny, testVaultClearDeny, testVaultEntries } from "./vault"
+
+    [test]
+    func workflow_editor_only_sees_metadata_and_host_reads_assigned_keys_for_one_workflow() {
+        testVaultReset()
+        dir := tempFolder("ship-wf-vault-")
+        path := dir.path() + "/data.db"
+        init := transact(path, "create", secretTables())
+        assertEq(init.text("error"), "")
+
+        wfA := "workflow-a"
+        wfB := "workflow-b"
+        first := "fixture-one"
+        second := "fixture-two"
+
+        testVaultDeny("set", true)
+        assertEq(manageSecrets(path, wfA, "create", "", "api.key", first), "")
+        testVaultClearDeny()
+
+        initialList := readJson(manageSecrets(path, wfA, "list", "", "", ""))
+        assertEq(initialList.rows("secrets").length, 0)
+
+        raw := manageSecrets(path, wfA, "create", "", "api.key", first)
+        assert(raw != "")
+        assert(!contains(raw, first))
+        parsed := readJson(raw)
+        id := parsed.text("id")
+        assert(id != "")
+        secretRows := parsed.rows("secrets")
+        assertEq(secretRows.length, 1)
+        assertJsonEq(secretRows[0], Json { id, name: "api.key", hasValue: true })
+
+        badNames := ["api", "api.key", "api.key.name", "bad-name", "api..key"]
+        for badName in badNames {
+            assertEq(manageSecrets(path, wfA, "create", "", badName, second), "")
+        }
+        assertEq(testVaultEntries("workflow secrets").keys().length, 1)
+
+        assigned := writeRows(
+            path,
+            sql`INSERT INTO ${SecretAssignment}(workflow_id, secret_id) VALUES (${wfA}, ${id})`
+        )
+        assertEq(assigned.text("error"), "")
+
+        listedAfter := readJson(manageSecrets(path, wfA, "list", "", "", ""))
+        assignedIds := listedAfter.rows("secretIds")
+        assertEq(assignedIds.length, 1)
+        assertEq(assignedIds[0].asText(), id)
+
+        assertEq(snapshotSecrets(path, wfA).text("api.key"), first)
+        assertEq(snapshotSecrets(path, wfB).keys().length, 0)
+
+        assertEq(manageSecrets(path, wfA, "rotate", id, "stale", second), "")
+        rotated := manageSecrets(path, wfA, "rotate", id, "api.key", second)
+        assert(rotated != "")
+        assert(!contains(rotated, second))
+        assertEq(snapshotSecrets(path, wfA).text("api.key"), second)
+
+        rawBytes := readBytes(path, 10000000)
+        assert(rawBytes.present() && rawBytes.size() > 0)
+        dec := utf8Decoder()
+        dbText := dec.decode(rawBytes) + dec.finish()
+        assert(contains(dbText, "SQLite format 3"))
+        assert(!contains(dbText, first))
+        assert(!contains(dbText, second))
+
+        testVaultDeny("get", true)
+        assert(!snapshotSecrets(path, wfA).present())
+        testVaultDeny("delete", true)
+        assertEq(manageSecrets(path, wfA, "delete", id, "", ""), "")
+        assertEq(testVaultEntries("workflow secrets").keys().length, 1)
+
+        testVaultClearDeny()
+        deletedRaw := manageSecrets(path, wfA, "delete", id, "", "")
+        assertJsonEq(readJson(deletedRaw), Json { id, secrets: [], secretIds: [] })
+        assertEq(testVaultEntries("workflow secrets").keys().length, 0)
+        assertEq(snapshotSecrets(path, wfA).keys().length, 0)
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func snapshot_handles_missing_tables_and_rejects_empty_secret_values() {
+        testVaultReset()
+        dir := tempFolder("ship-wf-empty-")
+        path := dir.path() + "/data.db"
+        init := transact(path, "create", [sql`CREATE TABLE placeholder (id TEXT PRIMARY KEY)`])
+        assertEq(init.text("error"), "")
+
+        snap := snapshotSecrets(path, "workflow-a")
+        assert(snap.present())
+        assertEq(snap.keys().length, 0)
+
+        assertEq(manageSecrets(path, "workflow-a", "create", "", "token", ""), "")
+        created := readJson(manageSecrets(path, "workflow-a", "create", "", "token", "initial"))
+        id := created.text("id")
+        assert(id != "")
+        assertEq(manageSecrets(path, "workflow-a", "rotate", id, "token", ""), "")
+
+        dir.close()
+        testVaultReset()
+    }
+}

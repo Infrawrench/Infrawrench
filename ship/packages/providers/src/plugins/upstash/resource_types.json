@@ -1,0 +1,1061 @@
+[
+  {
+    "id": "upstash-account",
+    "description": "The Upstash account the Developer API key belongs to, with its audit log",
+    "iconKey": "account",
+    "supportsDelete": false,
+    "displayName": "Account",
+    "pluralDisplayName": "Accounts",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "redisCount",
+        "label": "Redis Databases",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "vectorCount",
+        "label": "Vector Indexes",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "searchCount",
+        "label": "Search Indexes",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "teamCount",
+        "label": "Teams",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "upstash-redis",
+    "apiDocsUrl": "https://upstash.com/docs/devops/developer-api/redis/create_database_global",
+    "description": "A serverless Upstash Redis database, with its read regions, plan, budget and backups",
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Connections",
+        "limit": {
+          "field": "maxClients"
+        },
+        "unit": "connections"
+      }
+    ],
+    "peerIntegrations": [
+      {
+        "pluginId": "redis",
+        "credentialMappings": [
+          {
+            "outputKey": "connectionString",
+            "credentialKey": "connectionString"
+          }
+        ],
+        "tabLabel": "Redis",
+        "exposeMetricsToParent": true
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "upstash-redis-rest",
+        "displayName": "Upstash Redis REST",
+        "description": "UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN for @upstash/redis",
+        "entries": [
+          {
+            "envKey": "UPSTASH_REDIS_REST_URL",
+            "outputKey": "restUrl"
+          },
+          {
+            "envKey": "UPSTASH_REDIS_REST_TOKEN",
+            "outputKey": "restToken"
+          }
+        ]
+      },
+      {
+        "id": "upstash-redis-url",
+        "displayName": "Redis URL",
+        "description": "A single REDIS_URL for any Redis client",
+        "entries": [
+          {
+            "envKey": "REDIS_URL",
+            "outputKey": "connectionString"
+          }
+        ]
+      }
+    ],
+    "postureChecks": [
+      {
+        "id": "upstash-redis-no-tls",
+        "title": "TLS not enabled",
+        "severity": "high",
+        "category": "encryption",
+        "conditions": [
+          {
+            "fieldKey": "tls",
+            "when": "falsy"
+          }
+        ],
+        "reason": "Clients can connect without TLS, so the password and data cross the network in clear text. Enable TLS (it cannot be turned off again)."
+      },
+      {
+        "id": "upstash-redis-no-backup",
+        "title": "Daily backup disabled",
+        "severity": "low",
+        "category": "data-protection",
+        "conditions": [
+          {
+            "fieldKey": "dailyBackup",
+            "when": "falsy"
+          }
+        ],
+        "reason": "No daily backup is taken; a bad write or FLUSHALL cannot be undone."
+      }
+    ],
+    "iconKey": "cache",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "displayName": "Redis Database",
+    "pluralDisplayName": "Redis Databases",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Renames the database."
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "platform",
+        "label": "Cloud",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "region",
+        "label": "Primary Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "readRegions",
+        "label": "Read Regions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "budget",
+        "label": "Monthly Budget (USD)",
+        "kind": "number",
+        "required": false,
+        "description": "Pay-as-you-go spending cap; the database is throttled when it is reached."
+      },
+      {
+        "key": "eviction",
+        "label": "Eviction",
+        "kind": "boolean",
+        "required": false,
+        "description": "Evict keys instead of rejecting writes when the database is full."
+      },
+      {
+        "key": "autoUpgrade",
+        "label": "Auto Upgrade",
+        "kind": "boolean",
+        "required": false,
+        "description": "Move to the next plan automatically when a limit is reached."
+      },
+      {
+        "key": "dailyBackup",
+        "label": "Daily Backup",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "tls",
+        "label": "TLS",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "prodPack",
+        "label": "Production Pack",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "diskLimitGb",
+        "label": "Storage Limit (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxCommandsPerSecond",
+        "label": "Max Commands/s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxClients",
+        "label": "Max Connections",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "host",
+        "label": "Host",
+        "sensitive": false
+      },
+      {
+        "key": "port",
+        "label": "Port",
+        "sensitive": false
+      },
+      {
+        "key": "password",
+        "label": "Password",
+        "sensitive": true
+      },
+      {
+        "key": "connectionString",
+        "label": "Connection String",
+        "sensitive": true,
+        "description": "rediss:// (or redis://) URL for the default user"
+      },
+      {
+        "key": "restUrl",
+        "label": "REST URL",
+        "sensitive": false,
+        "description": "https:// endpoint for @upstash/redis"
+      },
+      {
+        "key": "restToken",
+        "label": "REST Token",
+        "sensitive": true
+      },
+      {
+        "key": "readOnlyRestToken",
+        "label": "Read-only REST Token",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "upstash-vector",
+    "apiDocsUrl": "https://upstash.com/docs/devops/developer-api/vector/create_index",
+    "description": "An Upstash Vector index (dense, sparse or hybrid) with its REST endpoint and tokens",
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Vectors",
+        "limit": {
+          "field": "maxVectors"
+        },
+        "unit": "vectors"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "upstash-vector",
+        "displayName": "Upstash Vector",
+        "description": "UPSTASH_VECTOR_REST_URL and UPSTASH_VECTOR_REST_TOKEN",
+        "entries": [
+          {
+            "envKey": "UPSTASH_VECTOR_REST_URL",
+            "outputKey": "restUrl"
+          },
+          {
+            "envKey": "UPSTASH_VECTOR_REST_TOKEN",
+            "outputKey": "token"
+          }
+        ]
+      }
+    ],
+    "iconKey": "database",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "displayName": "Vector Index",
+    "pluralDisplayName": "Vector Indexs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Renames the index."
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "indexType",
+        "label": "Index Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "similarity",
+        "label": "Similarity",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "dimensions",
+        "label": "Dimensions",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "embeddingModel",
+        "label": "Embedding Model",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sparseEmbeddingModel",
+        "label": "Sparse Embedding Model",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "maxVectors",
+        "label": "Max Vectors",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxDailyQueries",
+        "label": "Max Daily Queries",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "restUrl",
+        "label": "REST URL",
+        "sensitive": false
+      },
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true
+      },
+      {
+        "key": "readOnlyToken",
+        "label": "Read-only Token",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "upstash-search",
+    "apiDocsUrl": "https://upstash.com/docs/api-reference/search/create-search-index",
+    "description": "An Upstash Search index with its REST endpoint and tokens",
+    "capacityMetrics": [
+      {
+        "seriesLabel": "Documents",
+        "limit": {
+          "field": "maxDocuments"
+        },
+        "unit": "documents"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "upstash-search",
+        "displayName": "Upstash Search",
+        "description": "UPSTASH_SEARCH_REST_URL and UPSTASH_SEARCH_REST_TOKEN",
+        "entries": [
+          {
+            "envKey": "UPSTASH_SEARCH_REST_URL",
+            "outputKey": "restUrl"
+          },
+          {
+            "envKey": "UPSTASH_SEARCH_REST_TOKEN",
+            "outputKey": "token"
+          }
+        ]
+      }
+    ],
+    "iconKey": "search",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "displayName": "Search Index",
+    "pluralDisplayName": "Search Indexs",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Renames the index."
+      },
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "endpoint",
+        "label": "Endpoint",
+        "kind": "string",
+        "required": false,
+        "editable": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      },
+      {
+        "key": "maxDocuments",
+        "label": "Max Documents",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxDailyQueries",
+        "label": "Max Daily Queries",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inputEnrichment",
+        "label": "Input Enrichment",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "restUrl",
+        "label": "REST URL",
+        "sensitive": false
+      },
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true
+      },
+      {
+        "key": "readOnlyToken",
+        "label": "Read-only Token",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "upstash-qstash",
+    "description": "A regional QStash account: plan, budget and limits, signing keys, the dead letter queue and message logs",
+    "secretExportTemplates": [
+      {
+        "id": "upstash-qstash",
+        "displayName": "QStash",
+        "description": "QStash token and signing keys for the SDK and receivers",
+        "entries": [
+          {
+            "envKey": "QSTASH_URL",
+            "outputKey": "url"
+          },
+          {
+            "envKey": "QSTASH_TOKEN",
+            "outputKey": "token"
+          },
+          {
+            "envKey": "QSTASH_CURRENT_SIGNING_KEY",
+            "outputKey": "currentSigningKey"
+          },
+          {
+            "envKey": "QSTASH_NEXT_SIGNING_KEY",
+            "outputKey": "nextSigningKey"
+          }
+        ]
+      }
+    ],
+    "iconKey": "queue",
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "displayName": "QStash",
+    "pluralDisplayName": "QStash Accounts",
+    "fields": [
+      {
+        "key": "region",
+        "label": "Region",
+        "kind": "string",
+        "required": true,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "state",
+        "label": "State",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "plan",
+        "label": "Plan",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "reservedPlan",
+        "label": "Fixed Plan",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "budget",
+        "label": "Monthly Budget (USD)",
+        "kind": "number",
+        "required": false,
+        "description": "20 to 10000, or 0 for no limit."
+      },
+      {
+        "key": "prodPack",
+        "label": "Production Pack",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxRequestsPerDay",
+        "label": "Max Messages/Day",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxRequestsPerSecond",
+        "label": "Max Messages/s",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxSchedules",
+        "label": "Max Schedules",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxQueues",
+        "label": "Max Queues",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxTopics",
+        "label": "Max URL Groups",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxRetries",
+        "label": "Max Retries",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "owner",
+        "label": "Owner",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "QStash URL",
+        "sensitive": false
+      },
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true
+      },
+      {
+        "key": "readOnlyToken",
+        "label": "Read-only Token",
+        "sensitive": true
+      },
+      {
+        "key": "currentSigningKey",
+        "label": "Current Signing Key",
+        "sensitive": true
+      },
+      {
+        "key": "nextSigningKey",
+        "label": "Next Signing Key",
+        "sensitive": true
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "upstash-qstash-schedule",
+    "description": "A QStash schedule: a message published to a URL, URL group or queue on a cron",
+    "parentTypeId": "upstash-qstash",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "qstashId",
+        "targetTypeId": "upstash-qstash",
+        "label": "in"
+      },
+      {
+        "fieldKey": "destination",
+        "targetTypeId": "upstash-qstash-url-group",
+        "matchTemplate": "{qstashId}/{destination}",
+        "label": "publishes to"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "pause",
+      "statusFieldKey": "paused",
+      "runningValues": ["false"],
+      "stoppedValues": ["true"]
+    },
+    "iconKey": "clock",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Schedule",
+    "pluralDisplayName": "Schedules",
+    "fields": [
+      {
+        "key": "cron",
+        "label": "Cron",
+        "kind": "string",
+        "required": true,
+        "editable": false,
+        "schedule": "cron"
+      },
+      {
+        "key": "destination",
+        "label": "Destination",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "method",
+        "label": "Method",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "retries",
+        "label": "Retries",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "delay",
+        "label": "Delay (s)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "callback",
+        "label": "Callback",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "labels",
+        "label": "Labels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRun",
+        "label": "Last Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "nextRun",
+        "label": "Next Run",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "qstashId",
+        "label": "QStash Account",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "upstash-qstash-queue",
+    "description": "A QStash queue: ordered delivery with a fixed number of parallel consumers",
+    "parentTypeId": "upstash-qstash",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "qstashId",
+        "targetTypeId": "upstash-qstash",
+        "label": "in"
+      }
+    ],
+    "lifecycle": {
+      "startActionId": "resume",
+      "stopActionId": "pause",
+      "statusFieldKey": "paused",
+      "runningValues": ["false"],
+      "stoppedValues": ["true"]
+    },
+    "iconKey": "queue",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "Queue",
+    "pluralDisplayName": "Queues",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "parallelism",
+        "label": "Parallelism",
+        "kind": "number",
+        "required": false,
+        "description": "How many messages are delivered at the same time."
+      },
+      {
+        "key": "lag",
+        "label": "Waiting Messages",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "paused",
+        "label": "Paused",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "qstashId",
+        "label": "QStash Account",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "upstash-qstash-url-group",
+    "description": "A QStash URL group (topic): one message fanned out to every endpoint in it",
+    "parentTypeId": "upstash-qstash",
+    "showInSidebar": true,
+    "dependsOn": [
+      {
+        "fieldKey": "qstashId",
+        "targetTypeId": "upstash-qstash",
+        "label": "in"
+      }
+    ],
+    "iconKey": "network",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "displayName": "URL Group",
+    "pluralDisplayName": "URL Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "endpoints",
+        "label": "Endpoints",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated endpoint URLs. Saving replaces the list."
+      },
+      {
+        "key": "endpointCount",
+        "label": "Endpoint Count",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "qstashId",
+        "label": "QStash Account",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "upstash-team",
+    "description": "An Upstash team and its members",
+    "iconKey": "users",
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "displayName": "Team",
+    "pluralDisplayName": "Teams",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "members",
+        "label": "Members",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Your Role",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": true
+  }
+]

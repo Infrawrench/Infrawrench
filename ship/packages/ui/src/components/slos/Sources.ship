@@ -1,0 +1,95 @@
+import { jsonField, jsonSubArray, jsonStrings } from "std/json"
+import { trim } from "std/str"
+import { itemBy, setText, serviceLimit } from "../services/form"
+
+export func sloInput() string {
+    return "w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+}
+
+export func sloLabel() string {
+    return "text-xs font-medium text-on-surface-secondary"
+}
+
+export func SloSources(fields: string, initial: string, sources: string, busy: bool, change: (next: string) => void) {
+    kind := jsonField(fields,"sliKind")
+    probes := jsonSubArray(sources,"probes")
+    resources := jsonSubArray(sources,"metricResources")
+    oldProbe := jsonField(initial,"probeId")
+    oldResource := jsonField(initial,"resourceId")
+    resourceId := jsonField(fields,"resourceId")
+    metric := jsonField(fields,"metricKey")
+    series := jsonSubArray(itemBy(resources,"resourceId",resourceId),"series")
+    selected := itemBy(series,"label",metric)
+    unit := jsonField(selected,"unit")
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="flex flex-col gap-1">
+                <span class={sloLabel()}>Measure</span>
+                <select id="slo-kind" ariaLabel="Measure" class={sloInput()} value={kind} disabled={busy} onChange={(v: string) => { change(setText(fields,"sliKind",v)) }}>
+                    <option value="probe_availability">Probe availability (checks that succeed)</option>
+                    <option value="probe_latency">Probe latency (checks under a threshold)</option>
+                    <option value="metric_threshold">Resource metric against a threshold</option>
+                </select>
+            </div>
+            {kind == "metric_threshold" ? (
+                <div class="flex flex-col gap-3">
+                    <div class="flex flex-col gap-1">
+                        <span class={sloLabel()}>Resource</span>
+                        <select id="slo-resource" ariaLabel="Resource" class={sloInput()} value={resourceId} disabled={busy}
+                            onChange={(v: string) => { change(setText(setText(fields,"resourceId",v),"metricKey","")) }}>
+                            <option value="" disabled>{sources == "" ? "Loading resources…" : resources.length == 0 ? "No resource has reported metrics in the last week" : "Pick a resource that reports metrics…"}</option>
+                            {oldResource != "" && itemBy(resources,"resourceId",oldResource) == "" ? (<option value={oldResource}>{jsonField(initial,"resourceName")}</option>) : null}
+                            {resources.map((r) => (<option value={jsonField(r,"resourceId")}>{jsonField(r,"displayName")}</option>))}
+                        </select>
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <span class={sloLabel()}>Metric</span>
+                        <select id="slo-metric" ariaLabel="Metric" class={sloInput()} disabled={busy || resourceId == ""} value={metric}
+                            onChange={(v: string) => { change(setText(fields,"metricKey",v)) }}>
+                            <option value="" disabled>Pick a metric…</option>
+                            {metric != "" && selected == "" ? (<option value={metric}>{metric}</option>) : null}
+                            {series.map((entry) => (<option value={jsonField(entry,"label")}>{jsonField(entry,"label") + (jsonField(entry,"unit") == "" ? "" : " (" + jsonField(entry,"unit") + ")")}</option>))}
+                        </select>
+                    </div>
+                    <div class="flex gap-3">
+                        <div class="flex flex-col flex-1 min-w-0 gap-1">
+                            <span class={sloLabel()}>A minute is good when the value is</span>
+                            <select id="slo-comparator" ariaLabel="A minute is good when the value is" disabled={busy} value={jsonField(fields,"comparator")} class={sloInput()}
+                                onChange={(v: string) => { change(setText(fields,"comparator",v)) }}>
+                                {jsonStrings(jsonField(fields,"comparators")).map((cmp) => (<option value={cmp}>{cmp}</option>))}
+                            </select>
+                        </div>
+                        <div class="flex flex-col flex-1 min-w-0 gap-1">
+                            <span class={sloLabel()}>{"Threshold" + (unit == "" ? "" : " (" + unit + ")")}</span>
+                            <input id="slo-threshold" type="number" step="any" ariaLabel="Threshold" class={sloInput()} disabled={busy}
+                                value={jsonField(fields,"threshold")} onInput={(v: string) => { change(setText(fields,"threshold",v)) }} />
+                        </div>
+                    </div>
+                </div>
+            ) : (
+                <div class="flex flex-col gap-3">
+                    <div class="flex flex-col gap-1">
+                        <span class={sloLabel()}>Probe</span>
+                        <select id="slo-probe" ariaLabel="Probe" class={sloInput()} disabled={busy} value={jsonField(fields,"probeId")} onChange={(v: string) => {
+                            next := setText(fields,"probeId",v)
+                            choice := itemBy(probes,"id",v)
+                            change(choice != "" && trim(jsonField(fields,"name")) == "" ? setText(next,"name",jsonField(choice,"name")) : next)
+                        }}>
+                            <option value="" disabled>{sources == "" ? "Loading probes…" : probes.length == 0 ? "No probes yet: create one on the Probes page first" : "Pick a probe…"}</option>
+                            {oldProbe != "" && itemBy(probes,"id",oldProbe) == "" ? (<option value={oldProbe}>{jsonField(initial,"probeName")}</option>) : null}
+                            {probes.map((p) => (<option value={jsonField(p,"id")}>{jsonField(p,"name") + " (" + jsonField(p,"url") + ")"}</option>))}
+                        </select>
+                    </div>
+                    {kind == "probe_latency" ? (
+                        <div class="flex flex-col gap-1">
+                            <span class={sloLabel()}>Good at or under (ms)</span>
+                            <input id="slo-latency" type="number" ariaLabel="Good at or under (ms)" class={sloInput()} disabled={busy}
+                                min={serviceLimit(fields,"minLatencyThresholdMs")} max={serviceLimit(fields,"maxLatencyThresholdMs")}
+                                value={jsonField(fields,"latency")} onInput={(v: string) => { change(setText(fields,"latency",v)) }} />
+                        </div>
+                    ) : null}
+                </div>
+            )}
+        </div>
+    )
+}

@@ -1,0 +1,104 @@
+import { jsonValue, indexBy } from "std/json"
+import { split, join, contains, toUpper, endsWith, stripSuffix } from "std/str"
+import { validKey } from "./syntax"
+import { escapedName } from "./templates"
+
+export func editorKind(value: Json) string {
+    kind := value.text("kind")
+    return kind == "named-resource" ? "resource" : kind
+}
+
+export func withKind(entry: Json, kind: string) Json {
+    old := editorKind(entry.get("value"))
+    if old == kind { return entry }
+    row := old == "resource" ? entry.dropKey("comment") : entry
+    if kind == "literal" { return row.set("value",Json { kind, value: "" }) }
+    if kind == "secret" { return row.set("value",Json { kind, name: "" }) }
+    target := Json { pluginId: "", resourceTypeId: "", name: "" }
+    return row.set("value",Json { kind: "named-resource", "match": target, output: "" })
+}
+
+export func withName(row: Json, name: string) Json {
+    v := row.get("value")
+    target := v.get("match")
+    suffix := " (" + v.text("output") + ")"
+    tail := ": " + target.text("name") + suffix
+    next := row.set("value",v.set("match",target.set("name",name)))
+    old := row.text("comment")
+    if target.text("name") == "" || !endsWith(old,tail) { return next }
+    return next.set("comment",stripSuffix(old,tail) + ": " + name + suffix)
+}
+
+func suggestedKey(output: Json) string {
+    if validKey(output.text("suggestedKey")) { return output.text("suggestedKey") }
+    upper := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    digit := "0123456789"
+    lower := "abcdefghijklmnopqrstuvwxyz" + digit
+    var parts: string[] = []
+    var boundary = false
+    var separate = false
+    for ch in split(output.text("key"),"") {
+        if !contains(lower + upper,ch) {
+            separate = true
+            continue
+        }
+        if parts.length == 0 {
+            if contains(digit,ch) { parts.push("_") }
+        } else if separate || (boundary && contains(upper,ch)) { parts.push("_") }
+        parts.push(toUpper(ch))
+        boundary = contains(lower,ch)
+        separate = false
+    }
+    return parts.length == 0 ? "VALUE" : join(parts,"")
+}
+
+func uniqueKey(entries: Json[], output: Json) string {
+    names := indexBy(entries,"key")
+    base := suggestedKey(output)
+    var key = base
+    var i = 2
+    for names.get(key).exists() {
+        key = base + "_" + i
+        i = i+1
+    }
+    return key
+}
+
+func named(source: Json, candidates: Json[]) Json {
+    pluginId := source.text("pluginId")
+    resourceTypeId := source.text("resourceTypeId")
+    name := source.text("displayName")
+    account := source.text("accountName")
+    var target = Json { pluginId, resourceTypeId, name: escapedName(name) }
+    for item in candidates {
+        if item.text("resourceId") == source.text("resourceId") || item.text("pluginId") != pluginId { continue }
+        if item.text("resourceTypeId") != resourceTypeId || item.text("displayName") != name { continue }
+        if account == "" || item.text("accountName") == account { return jsonValue(null) }
+        target = target.set("account",escapedName(account))
+    }
+    return target
+}
+
+func pinned(source: Json, output: string) Json {
+    return Json { kind: "resource", resourceId: escapedName(source.text("resourceId")), output }
+}
+
+export func pickResource(entries: Json[], current: Json, data: Json) Json {
+    source := data.get("source")
+    field := data.get("output")
+    output := field.text("key")
+    target := data.flag("pin") ? jsonValue(null) : named(source,data.rows("loaded"))
+    value := target.present() ? Json { kind: "named-resource", "match": target, output } : pinned(source,output)
+    comment := source.text("pluginName") + ": " + source.text("displayName") + " (" + output + ")"
+    key := current.text("key") != "" ? current.text("key") : uniqueKey(entries,field)
+    return Json { key, value, comment }
+}
+
+export func toggled(value: Json, hit: Json) Json {
+    if !hit.flag("found") { return jsonValue(null) }
+    output := value.text("output")
+    if value.text("kind") == "named-resource" && hit.text("resourceId") != "" { return pinned(hit,output) }
+    if value.text("kind") != "resource" || hit.text("pluginId") == "" || hit.text("resourceTypeId") == "" || hit.text("displayName") == "" { return jsonValue(null) }
+    target := Json { pluginId: hit.text("pluginId"), resourceTypeId: hit.text("resourceTypeId"), name: escapedName(hit.text("displayName")) }
+    return Json { kind: "named-resource", "match": target, output }
+}

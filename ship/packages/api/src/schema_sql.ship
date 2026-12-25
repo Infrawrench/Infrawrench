@@ -1,0 +1,21 @@
+import { embed } from "std/embed"
+import { eprintln } from "std/io"
+import { SqlDb, sqlExec } from "std/sql"
+
+// Production's tables for SQLite, for tests and trying the API out. A real
+// database gets its tables from production's migrations.
+export func initCoreSchema(db: SqlDb) bool {
+    var none: Json[] = []
+    for statement in embed<string[]>("./sqlite_schema.json") {
+        var failed = false
+        match sqlExec(db, statement, none) {
+            ok(_) => {},
+            err(e) => {
+                eprintln("Could not create the tables: " + e.message)
+                failed = true
+            },
+        }
+        if failed { return false }
+    }
+    return true
+}

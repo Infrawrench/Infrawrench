@@ -1,0 +1,78 @@
+{
+  "id": "planetscale",
+  "egressHosts": ["api.planetscale.com"],
+  "displayName": "PlanetScale",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\n    <rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#000000\"/>\n    <g transform=\"translate(14,14) scale(3)\" fill=\"#fff\">\n      <path d=\"M0 12C0 5.373 5.373 0 12 0c4.873 0 9.067 2.904 10.947 7.077l-15.87 15.87a11.981 11.981 0 0 1-1.935-1.099L14.99 12H12l-8.485 8.485A11.962 11.962 0 0 1 0 12Zm12.004 12L24 12.004C23.998 18.628 18.628 23.998 12.004 24Z\"/>\n    </g>\n  </svg>",
+  "tokenFormats": [
+    {
+      "id": "service-token",
+      "label": "PlanetScale service token",
+      "scannerTypes": ["planetscale_service_token", "Planetscale API token"],
+      "prefixes": ["pscale_tkn_"],
+      "credentialFields": ["serviceTokenSecret"]
+    }
+  ],
+  "credentialFields": [
+    {
+      "key": "serviceTokenId",
+      "label": "Service Token ID",
+      "description": "Your PlanetScale service token ID. Create one at Settings > Service tokens in the PlanetScale dashboard.",
+      "sensitive": false,
+      "placeholder": "psc_...",
+      "optional": true
+    },
+    {
+      "key": "serviceTokenSecret",
+      "label": "Service Token Secret",
+      "description": "The secret value for the service token.",
+      "sensitive": true,
+      "placeholder": "pscale_tkn_..."
+    },
+    {
+      "key": "organizationName",
+      "label": "Organization",
+      "description": "Your PlanetScale organization slug (shown in your dashboard URL).",
+      "sensitive": false,
+      "placeholder": "my-org"
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "costs": {
+    "focus": {
+      "default": {
+        "category": "Databases",
+        "subcategory": "Relational Databases"
+      }
+    },
+    "dimensions": ["service", "resource"],
+    "maxHistoryDays": 365,
+    "restatementDays": 5,
+    "periodNative": true
+  },
+  "statusFeed": {
+    "url": "https://www.planetscalestatus.com/api/v2/incidents.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://www.planetscalestatus.com"
+  },
+  "oauth": {
+    "authorizeUrl": "https://auth.planetscale.com/oauth/authorize",
+    "tokenUrl": "https://auth.planetscale.com/oauth/token",
+    "scopes": [],
+    "tokenField": "serviceTokenSecret",
+    "clients": {
+      "server": {}
+    },
+    "access": "read-write",
+    "refresh": "rotating",
+    "docsUrl": "https://planetscale.com/docs/api/reference/oauth"
+  }
+}

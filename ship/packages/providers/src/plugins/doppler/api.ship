@@ -1,0 +1,132 @@
+import { jsonValue, readJson } from "std/json"
+import { utf8, fromBase64 } from "std/bytes"
+import { startsWith, join, len, substring } from "std/str"
+import { fetchOnce } from "std/host"
+import { appendQuery, requireListPage, listTruncatedError } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+
+export func apiBaseUrl() string { return "https://api.doppler.com" }
+func vendorName() string { return "Doppler" }
+
+export func tokenKind(token: string) string {
+    if startsWith(token, "dp.pt.") { return "personal" }
+    if startsWith(token, "dp.sa.") { return "service-account" }
+    if startsWith(token, "dp.ct.") { return "cli" }
+    if startsWith(token, "dp.st.") { return "service" }
+    if startsWith(token, "dp.scim.") { return "scim" }
+    if startsWith(token, "dp.audit.") { return "audit" }
+    return "unknown"
+}
+
+export func errorDetail(body: string) string {
+    parsed := readJson(body)
+    if parsed.kind() == "object" {
+        var msgs: string[] = []
+        for m in parsed.rows("messages") {
+            s := m.asText()
+            if s != "" { msgs.push(s) }
+        }
+        if msgs.length > 0 { return join(msgs, "; ") }
+        if parsed.get("message").kind() == "string" {
+            return parsed.text("message")
+        }
+    }
+    return len(body) > 500 ? substring(body, 0, 500) : body
+}
+
+func cleanQuery(query: Json) Json {
+    if query.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in query.keys() {
+        v := query.get(k)
+        if !v.present() || v.kind() == "null" { continue }
+        if v.kind() == "string" && v.asText() == "" { continue }
+        out = out.set(k, v)
+    }
+    return out
+}
+
+export func dopplerFetch(ctx: Json, http: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    token := ctx.text("token")
+    url := apiBaseUrl() + appendQuery(path, cleanQuery(query))
+    hasBody := body.present() && body.kind() != "null"
+    encodedBody := hasBody ? body.encode() : ""
+    var headers = Json {
+        Accept: "application/json",
+        Authorization: "Bearer " + token
+    }
+    if hasBody {
+        headers = headers.set("Content-Type", jsonValue("application/json"))
+    }
+
+    var status = 0
+    var rawText = ""
+    if http.request != null {
+        var req = Json { url, method, headers }
+        if hasBody { req = req.set("body", jsonValue(encodedBody)) }
+        resVal := http.request(req)
+        if !resVal.present() {
+            return Json { ok: false, status: 0, error: "Doppler network error for " + path }
+        }
+        status = resVal.num("status")
+        rawText = resVal.text("body")
+    } else {
+        var reqInput = Json { url, method, headers, maxBytes: 16777216, timeoutMs: 60000 }
+        if hasBody {
+            reqInput = reqInput.set("bodyBase64", jsonValue(utf8(encodedBody).base64()))
+        }
+        res := fetchOnce(reqInput)
+        if !res.present() {
+            return Json { ok: false, status: 0, error: "Doppler network error for " + path }
+        }
+        status = res.num("status")
+        decoded := fromBase64(res.text("bodyBase64"))
+        rawText = decoded.present() ? decoded.text() : ""
+    }
+
+    if status < 200 || status >= 300 {
+        return Json {
+            ok: false,
+            status,
+            error: "Doppler API error " + status + " for " + path + ": " + errorDetail(rawText)
+        }
+    }
+    if rawText == "" {
+        return Json { ok: true, status, body: null }
+    }
+    return Json { ok: true, status, body: readJson(rawText) }
+}
+
+export func dopplerList(ctx: Json, http: HttpHostServices, path: string, key: string, query: Json) Json {
+    res := dopplerFetch(ctx, http, "GET", path, query, jsonValue(null))
+    if !res.flag("ok") { return res }
+    pageCheck := requireListPage(res.get("body"), vendorName(), path, key)
+    if !pageCheck.flag("ok") {
+        return Json { ok: false, status: 0, error: pageCheck.text("error") }
+    }
+    return Json { ok: true, items: pageCheck.get("items") }
+}
+
+export func dopplerPaged(ctx: Json, http: HttpHostServices, path: string, key: string, query: Json, maxPages: number, perPage: number) Json {
+    var out: Json[] = []
+    limit := maxPages > 0 ? maxPages : 100
+    var page = 1
+    for page <= limit {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("page", jsonValue(page))
+        if perPage > 0 {
+            q = q.set("per_page", jsonValue(perPage))
+        }
+        res := dopplerList(ctx, http, path, key, q)
+        if !res.flag("ok") { return res }
+        items := res.rows("items")
+        for item in items { out.push(item) }
+        done := perPage > 0 ? items.length < perPage : items.length == 0
+        if done {
+            return Json { ok: true, items: out }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError(vendorName(), path, out.length, limit, 0)
+    return Json { ok: false, status: 0, error: truncErr.errorMessage() }
+}

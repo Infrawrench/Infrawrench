@@ -1,0 +1,34 @@
+import { SqlDb } from "std/sql"
+import { Dict, dict } from "std/collections"
+import { jsonValue } from "std/json"
+import { jsonColumn } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+
+// Every dashboard with a card showing one of these, by what the card shows.
+export func cardPlacements(db: SqlDb, orgId: string, kind: string, key: string) Dict<Json[]> {
+    out := dict<Json[]>()
+    for w in rowsOrLog(db, "card placements", "SELECT w.id, w.config, w.dashboard_id, d.name FROM dashboard_widgets w JOIN dashboards d ON d.id = w.dashboard_id WHERE w.organization_id = $1 AND w.kind = $2 AND w.deleted_at IS NULL AND d.deleted_at IS NULL ORDER BY d.name", [jsonValue(orgId), jsonValue(kind)]) {
+        shown := jsonColumn(w, "config").text(key)
+        var none: Json[] = []
+        cards := out.getOr(shown, none)
+        cards.push(Json { widgetId: w.text("id"), dashboardId: w.text("dashboard_id"), dashboardName: w.text("name") })
+        out.put(shown, cards)
+    }
+    return out
+}
+
+export func placementsIn(cards: Dict<Json[]>, id: string) Json[] {
+    var none: Json[] = []
+    return cards.getOr(id, none)
+}
+
+// Takes away every dashboard card that shows something now deleted; left
+// behind, a card would only ever say that its subject is unavailable. `key` is
+// where the card's config keeps the id.
+export func dropCards(db: SqlDb, orgId: string, kind: string, key: string, id: string) void {
+    for w in rowsOrLog(db, "cards", "SELECT id, config FROM dashboard_widgets WHERE organization_id = $1 AND kind = $2 AND deleted_at IS NULL", [jsonValue(orgId), jsonValue(kind)]) {
+        if jsonColumn(w, "config").text(key) == id {
+            _gone := findRow(db, "UPDATE dashboard_widgets SET deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1 RETURNING id", [w.get("id")])
+        }
+    }
+}

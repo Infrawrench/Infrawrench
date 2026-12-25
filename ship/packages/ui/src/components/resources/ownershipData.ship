@@ -1,0 +1,73 @@
+import { filter, includes } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { isoMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { trim, len, split, toUpper } from "std/str"
+import { finite } from "std/math"
+import { testPattern } from "std/regex"
+import { nullable } from "../records"
+
+func ticketProblem(link: Json) string {
+    if !link.present() { return "The ticket link must be a full URL, e.g. https://linear.app/acme/issue/ENG-1." }
+    if !includes(["http","https"],link.text("scheme")) { return "Ticket links must be http or https." }
+    if link.flag("credentials") { return "Remove credentials from the ticket link." }
+    return ""
+}
+
+func ticketLabel(link: Json) string {
+    parts := filter(split(link.text("path"),"/"),(part: string) => part != "")
+    for i, part := range parts {
+        if part != "issues" && part != "pull" { continue }
+        if i >= 2 && i + 1 < parts.length { return parts[i-2] + "/" + parts[i-1] + "#" + parts[i+1] }
+        break
+    }
+    for part in parts {
+        if testPattern("^[A-Za-z][A-Za-z0-9]*-[0-9]+$","",part) { return toUpper(part) }
+    }
+    return link.text("hostname") + (parts.length == 0 ? "" : "/" + parts[parts.length-1])
+}
+
+export func ticketRef(url: string) Json {
+    link := resolveUrl(trim(url),"")
+    if ticketProblem(link) != "" { return Json {} }
+    return Json { href: link.get("href"), label: ticketLabel(link) }
+}
+
+export func ownershipPatch(raw: string) Json {
+    draft := readJson(raw)
+    resourceId := draft.text("resourceId")
+    ownerLabel := trim(draft.text("ownerLabel"))
+    purpose := trim(draft.text("purpose"))
+    ticketUrl := trim(draft.text("ticketUrl"))
+    if trim(resourceId) == "" { return Json { error: "A resource is required." } }
+    if len(ownerLabel) > 120 { return Json { error: "Owner names are limited to 120 characters." } }
+    if len(purpose) > 500 { return Json { error: "Purpose is limited to 500 characters." } }
+    if len(ticketUrl) > 500 { return Json { error: "Ticket links are limited to 500 characters." } }
+    if ticketUrl != "" {
+        problem := ticketProblem(resolveUrl(ticketUrl,""))
+        if problem != "" { return Json { error: problem } }
+    }
+    return Json { body: Json {
+        resourceId, ownerUserId: draft.text("ownerUserId") == "" ? jsonValue(null) : draft.get("ownerUserId"),
+        ownerLabel: nullable(ownerLabel), purpose: nullable(purpose), ticketUrl: nullable(ticketUrl)
+    } }
+}
+
+export func leaseBody(raw: string, time: number) Json {
+    draft := readJson(raw)
+    expiresAt := draft.text("expiresAt")
+    expiry := isoMillis(expiresAt)
+    if !finite(expiry) { return Json { error: "Expiry must be an ISO 8601 date-time." } }
+    if expiry <= time { return Json { error: "The lease must expire in the future." } }
+    if expiry > time + 365 * 86400000 { return Json { error: "Leases are limited to 365 days out." } }
+    if len(draft.text("note")) > 500 { return Json { error: "Notes are limited to 500 characters." } }
+    note := trim(draft.text("note"))
+    var body = Json { expiresAt, autoDelete: draft.flag("autoDelete") }
+    if draft.text("leaseId") != "" {
+        body = body.set("note",nullable(note))
+    } else {
+        body = body.merge(Json { resourceId: draft.get("resourceId"), accountId: draft.get("accountId") })
+        if note != "" { body = body.set("note",note) }
+    }
+    return Json { body }
+}

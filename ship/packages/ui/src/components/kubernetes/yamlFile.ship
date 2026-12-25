@@ -1,0 +1,42 @@
+import { fromBase64 } from "std/bytes"
+import { pickLocalFiles, readLocalFile } from "@infrawrench/ship-providers/live/localFiles"
+[cfg(target = "ts")]
+import { JsValue, call, jsCallback, jsDeferred, jsGlobal, jsUndefined, sync } from "std/js"
+
+// A file's text, chosen by the user. Both are empty when none was chosen.
+export struct Chosen {
+    text: string
+    problem: string
+}
+
+func fromDisk() Chosen {
+    picked := pickLocalFiles(Json {})
+    files := picked.rows("files")
+    if files.length == 0 { return Chosen { text: "", problem: picked.text("error") } }
+    held := readLocalFile(Json { path: files[0].text("path") })
+    body := fromBase64(held.text("data"))
+    if held.text("error") != "" || !body.present() { return Chosen { text: "", problem: held.text("error") == "" ? "Could not read the file." : held.text("error") } }
+    return Chosen { text: body.text(), problem: "" }
+}
+
+[cfg(target = "ts")]
+export func chooseYaml() Chosen {
+    if !jsGlobal("document").present() { return fromDisk() }
+    picker := sync(jsGlobal("document").createElement("input"))
+    done := jsDeferred()
+    sync(jsGlobal("Reflect").set(picker, "type", "file"))
+    sync(jsGlobal("Reflect").set(picker, "accept", ".yaml,.yml,text/yaml,application/x-yaml"))
+    finished := jsCallback((_args: JsValue[]) => { sync(done.resolve(true)); return jsUndefined() })
+    sync(picker.addEventListener("change", finished))
+    sync(picker.addEventListener("cancel", finished))
+    sync(picker.click())
+    call(done.wait())
+    for file in sync(jsGlobal("Array").from(picker.get("files"))).list() {
+        body := call(file.text())
+        return body.failed() ? Chosen { text: "", problem: "Could not read the file." } : Chosen { text: body.asText(), problem: "" }
+    }
+    return Chosen { text: "", problem: "" }
+}
+
+[cfg(not(target = "ts"))]
+export func chooseYaml() Chosen { return fromDisk() }

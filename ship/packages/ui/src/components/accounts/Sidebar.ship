@@ -1,0 +1,313 @@
+import { toUpper } from "std/str"
+import { findPlugin, pluginLogoSvg } from "@infrawrench/ship-plugins"
+import { accountsForPlugin, uniquePluginIds } from "@infrawrench/ship-ui-core/accounts"
+import { AccountRow, ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { accountResourceList } from "@infrawrench/ship-ui-core/resources"
+import { resourceDrag } from "../tabTargets"
+import { connectionState, providerCatalog } from "./oauth"
+
+func ReconnectBadge(account: AccountRow, available: bool, pending: bool, connect: () => void) {
+    style := "ml-1 flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none text-warning bg-amber-500/10 border border-amber-500/40 shrink-0"
+    return (
+        available ? (
+            <button disabled={pending} onClick={connect} ariaLabel={"Reconnect " + account.displayName}
+                class={style + " hover:bg-amber-500/20 disabled:opacity-60"}>
+                <icon name="triangle-alert" class="size-2.5" />
+                <span>{pending ? "Reconnecting…" : "Reconnect"}</span>
+            </button>
+        ) : (
+            <span class={style} title="Reconnect needed">
+                <icon name="triangle-alert" class="size-2.5" />
+                <span>Reconnect</span>
+            </span>
+        )
+    )
+}
+
+export func SidebarAccount(
+    account: AccountRow, org: string, token: string, desktop: bool, workspace: number,
+    revision: number, catalog: Json, reconnecting: string,
+    onOpenAccount: (id: string, displayName: string) => void,
+    onOpenResource: (resource: ResourceRow, rows: ResourceRow[]) => void,
+    onDeleteAccount: (target: AccountRow) => void,
+    onReconnectAccount: (target: AccountRow, catalog: Json) => void,
+    onConnect: (account: AccountRow, resource: ResourceRow | null, item: string) => void,
+) {
+    // A row slot may be reused when the active workspace or provider changes.
+    identity := Json { workspace, org, id: account.id, plugin: account.pluginId }.encode()
+    version := Json { revision, products: account.products, status: account.oauthStatus }.encode()
+    var owner = ""
+    var requested = ""
+    var generation = 0
+    var expanded = false
+    var loading = false
+    var failed = false
+    var rows: ResourceRow[] = []
+    if owner != identity {
+        owner = identity
+        requested = ""
+        generation = generation + 1
+        expanded = false
+        loading = false
+        failed = false
+        rows = []
+    }
+    if expanded && requested != version {
+        requested = version
+        generation = generation + 1
+        request := generation
+        loading = true
+        failed = false
+        id := account.id
+        spawn (() => {
+            result := accountResourceList(org, token, id, true)
+            if generation != request || owner != identity { return }
+            rows = result.rows
+            failed = result.failed
+            loading = false
+        })()
+    }
+    reason := rows.length == 0 ? "Error loading resources" : "Some resources could not be loaded"
+    return (
+        <div class="flex flex-col w-full">
+            <div onDrop={(item: string) => { if owner == identity { onConnect(account, null, item) } }} class="group w-full flex items-center px-4 py-1.5 text-sm text-on-surface-secondary hover:bg-surface-overlay hover:text-on-surface">
+                <button
+                    ariaExpanded={expanded} ariaLabel={(expanded ? "Collapse resources for " : "Expand resources for ") + account.displayName}
+                    class="size-4 mr-1 flex items-center justify-center shrink-0 text-sidebar-faint hover:text-sidebar-tertiary"
+                    onClick={() => {
+                        if owner != identity { return }
+                        if !expanded && failed { requested = "" }
+                        expanded = !expanded
+                    }}
+                >
+                    <icon name={expanded ? "chevron-down" : "chevron-right"} class="size-3 shrink-0" />
+                </button>
+                <button ariaLabel={account.displayName} dragId={Json { kind: "account", org, id: account.id, title: account.displayName }.encode()} dragLabel={account.displayName}
+                    class="flex-1 min-w-0 flex items-center gap-2 text-left" onClick={() => { if owner == identity { onOpenAccount(account.id, account.displayName) } }}>
+                    <span class="truncate">{account.displayName}</span>
+                    {failed ? <icon name="triangle-alert" title={reason} ariaLabel={reason} class="size-3 shrink-0 text-warning" /> : null}
+                </button>
+                {account.oauthStatus == "reconnect_required" ? (
+                    <ReconnectBadge account={account} pending={reconnecting == account.id}
+                        available={org != "" && connectionState(catalog,account.pluginId,account.oauthStatus,Json {}).flag("available")}
+                        connect={() => { if owner == identity && reconnecting == "" { onReconnectAccount(account,catalog) } }} />
+                ) : null}
+                {desktop && org == "" ? (
+                    <button title="Delete account" ariaLabel="Delete account"
+                        class="shrink-0 size-5 flex items-center justify-center rounded text-sidebar-faint opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 hover:text-danger hover:bg-red-500/10"
+                        onClick={() => { if owner == identity { onDeleteAccount(account) } }}>
+                        <icon name="close" class="size-3" />
+                    </button>
+                ) : null}
+            </div>
+            {expanded ? (
+                <div class="flex flex-col pl-8 pb-1">
+                    {loading ? (
+                        <span class="px-3 py-1 text-xs text-sidebar-faint">Loading…</span>
+                    ) : failed && rows.length == 0 ? (
+                        <span class="px-3 py-1 text-xs text-danger">Error loading resources</span>
+                    ) : rows.length == 0 ? (
+                        <span class="px-3 py-1 text-xs text-sidebar-faint">No resources</span>
+                    ) : (
+                        rows.map((resource) => (
+                            <button onDrop={(item: string) => { if owner == identity { onConnect(account, resource, item) } }} dragId={resourceDrag(org,resource.id,resource.displayName,resource.accountId,resource.pluginId,resource.resourceTypeId)}
+                                ariaLabel={resource.displayName} dragLabel={resource.displayName}
+                                class="flex w-full items-center gap-2 px-3 py-1 text-left text-xs rounded text-sidebar-tertiary hover:text-on-surface-secondary hover:bg-sidebar-overlay"
+                                onClick={() => {
+                                    if owner == identity && resource.accountId == account.id && !loading && expanded { onOpenResource(resource,rows) }
+                                }}>
+                                <span class="text-sidebar-faint">⠿</span>
+                                <span class="truncate">{resource.displayName}</span>
+                            </button>
+                        ))
+                    )}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func needsReconnect(accounts: AccountRow[]) bool {
+    for account in accounts {
+        if account.oauthStatus == "reconnect_required" { return true }
+    }
+    return false
+}
+
+export func SidebarAccounts(
+    accounts: AccountRow[], org: string, token: string, desktop: bool, workspace: number,
+    revision: number, reconnecting: string,
+    onOpenAccount: (id: string, displayName: string) => void,
+    onOpenResource: (resource: ResourceRow, rows: ResourceRow[]) => void,
+    onDeleteAccount: (target: AccountRow) => void,
+    onReconnectAccount: (target: AccountRow, catalog: Json) => void,
+    onConnect: (account: AccountRow, resource: ResourceRow | null, item: string) => void,
+) {
+    // Query configured clients once for the group, and only when needed.
+    key := org != "" && token != "" && needsReconnect(accounts) ? "" + workspace + "/" + org : ""
+    var scope = ""
+    var catalog: Json = Json {}
+    if scope != key {
+        scope = key
+        catalog = Json {}
+        if key != "" {
+            spawn (() => {
+                info := providerCatalog(org,token)
+                if scope == key { catalog = info }
+            })()
+        }
+    }
+    return (
+        <div class="py-1 flex flex-col">
+            {uniquePluginIds(accounts).map((pid) => (
+                <div class="mb-3 flex flex-col">
+                    <div class="flex items-center gap-2 px-3 py-1">
+                        <icon svg={pluginLogoSvg(pid)} class="size-4 shrink-0" />
+                        <span class="text-xs font-medium tracking-wide text-sidebar-muted truncate">
+                            {toUpper(findPlugin(pid).displayName)}
+                        </span>
+                    </div>
+                    {accountsForPlugin(accounts,pid).map((account) => (
+                        <SidebarAccount account={account} org={org} token={token} desktop={desktop} workspace={workspace}
+                            revision={revision} catalog={catalog} reconnecting={reconnecting}
+                            onOpenAccount={onOpenAccount} onOpenResource={onOpenResource}
+                            onDeleteAccount={onDeleteAccount} onReconnectAccount={onReconnectAccount} onConnect={onConnect} />
+                    ))}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains, renderHtml, hasControl, controlHtml, controlClick } from "std/testing"
+    import { contains } from "std/str"
+
+    func sampleAccount(oauthStatus: string) AccountRow {
+        return AccountRow {
+            id: "acme",
+            pluginId: "github",
+            displayName: "Engineering",
+            createdAt: "",
+            resourceCount: "",
+            products: "",
+            oauthStatus,
+        }
+    }
+
+    func sampleResource() ResourceRow {
+        return ResourceRow {
+            id: "repo/a",
+            pluginId: "github",
+            resourceTypeId: "repo",
+            accountId: "acme",
+            displayName: "Example repository",
+            externalId: "",
+            fieldsJson: "{\"private\":\"sensitive-field\"}",
+            outputsJson: "{\"private\":\"sensitive-output\"}",
+            lastSyncedAt: "",
+        }
+    }
+
+    [test]
+    func sidebar_account_actions_local_delete_and_drag_privacy() {
+        account := sampleAccount("")
+        resource := sampleResource()
+
+        var cloudEvents: string[] = []
+        cloudRow := SidebarAccount(
+            account, "fixture", "", true, 2, 0, Json {}, "",
+            (id: string, _name: string) => { cloudEvents.push("account " + id) },
+            (item: ResourceRow, _rows: ResourceRow[]) => { cloudEvents.push("resource " + item.id) },
+            (item: AccountRow) => { cloudEvents.push("delete " + item.id) },
+            (item: AccountRow, _cat: Json) => { cloudEvents.push("reconnect " + item.id) },
+            (_account: AccountRow, _resource: ResourceRow | null, _item: string) => {},
+        )
+        cloudHtml := renderHtml(cloudRow)
+        assert(!contains(cloudHtml, "Delete account"))
+        assertContains(cloudHtml, "Expand resources for Engineering")
+        assertContains(cloudHtml, "aria-expanded=\"false\"")
+        controlClick(cloudRow, "Engineering")
+        assertEq(cloudEvents, ["account acme"])
+
+        var localEvents: string[] = []
+        localRow := SidebarAccount(
+            account, "", "", true, 2, 0, Json {}, "",
+            (id: string, _name: string) => { localEvents.push("account " + id) },
+            (item: ResourceRow, _rows: ResourceRow[]) => { localEvents.push("resource " + item.id) },
+            (item: AccountRow) => { localEvents.push("delete " + item.id) },
+            (item: AccountRow, _cat: Json) => { localEvents.push("reconnect " + item.id) },
+            (_account: AccountRow, _resource: ResourceRow | null, _item: string) => {},
+        )
+        assertContains(renderHtml(localRow), "Delete account")
+        controlClick(localRow, "Delete account")
+        assertEq(localEvents, ["delete acme"])
+
+        dragPayload := resourceDrag(
+            "fixture", resource.id, resource.displayName,
+            resource.accountId, resource.pluginId, resource.resourceTypeId,
+        )
+        assert(!contains(dragPayload, "sensitive"))
+        assertContains(dragPayload, "repo/a")
+
+        groupTree := SidebarAccounts(
+            [account], "fixture", "", true, 2, 0, "",
+            (_id: string, _name: string) => {},
+            (_item: ResourceRow, _rows: ResourceRow[]) => {},
+            (_item: AccountRow) => {},
+            (_item: AccountRow, _cat: Json) => {},
+            (_account: AccountRow, _resource: ResourceRow | null, _item: string) => {},
+        )
+        assertContains(renderHtml(groupTree), "GITHUB")
+    }
+
+    [test]
+    func sidebar_reconnect_badge_requires_configured_client_and_blocks_duplicate_grants() {
+        lost := sampleAccount("reconnect_required")
+        oauthCatalog := Json {
+            github: Json { oauth: Json { access: "read-only", tokenField: "token" } }
+        }
+
+        missing := SidebarAccount(
+            lost, "fixture", "", true, 2, 0, Json {}, "",
+            (_id: string, _name: string) => {},
+            (_item: ResourceRow, _rows: ResourceRow[]) => {},
+            (_item: AccountRow) => {},
+            (_item: AccountRow, _cat: Json) => {},
+            (_account: AccountRow, _resource: ResourceRow | null, _item: string) => {},
+        )
+        missingHtml := renderHtml(missing)
+        assertContains(missingHtml, "Reconnect needed")
+        assert(!contains(missingHtml, "Reconnect Engineering"))
+        assert(!hasControl(missing, "Reconnect Engineering"))
+
+        var events: string[] = []
+        available := SidebarAccount(
+            lost, "fixture", "", true, 2, 0, oauthCatalog, "",
+            (_id: string, _name: string) => {},
+            (_item: ResourceRow, _rows: ResourceRow[]) => {},
+            (_item: AccountRow) => {},
+            (item: AccountRow, _cat: Json) => { events.push("reconnect " + item.id) },
+            (_account: AccountRow, _resource: ResourceRow | null, _item: string) => {},
+        )
+        assert(hasControl(available, "Reconnect Engineering"))
+        controlClick(available, "Reconnect Engineering")
+        assertEq(events, ["reconnect acme"])
+
+        var busyEvents: string[] = []
+        busy := SidebarAccount(
+            lost, "fixture", "", true, 2, 0, oauthCatalog, lost.id,
+            (_id: string, _name: string) => {},
+            (_item: ResourceRow, _rows: ResourceRow[]) => {},
+            (_item: AccountRow) => {},
+            (item: AccountRow, _cat: Json) => { busyEvents.push("reconnect " + item.id) },
+            (_account: AccountRow, _resource: ResourceRow | null, _item: string) => {},
+        )
+        badgeHtml := controlHtml(busy, "Reconnect Engineering")
+        assertContains(badgeHtml, "disabled")
+        assertContains(badgeHtml, "Reconnecting…")
+        controlClick(busy, "Reconnect Engineering")
+        assertEq(busyEvents.length, 0)
+    }
+}

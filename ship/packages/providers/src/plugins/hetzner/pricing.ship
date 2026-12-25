@@ -1,0 +1,227 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { trim, startsWith, substring, len, indexOf } from "std/str"
+import { finite, fixed, max, trunc, round } from "std/math"
+import { testPattern } from "std/regex"
+import { hetznerGet } from "./api"
+
+export func bytesPerTb() number {
+    return 1099511627776
+}
+
+func msPerHour() number {
+    return 3600000
+}
+
+export func toNumber(val: number) number {
+    if !finite(val) { return 0 }
+    s := fixed(val, 12)
+    if s == "" { return val }
+    parsed := readJson(s)
+    return parsed.kind() == "number" && finite(parsed.asNum()) ? parsed.asNum() : val
+}
+
+export func parseDecimal(val: Json, field: string) Json {
+    var raw = ""
+    if val.kind() == "number" {
+        n := val.asNum()
+        if !finite(n) {
+            return Json { ok: false, error: "Hetzner pricing: " + field + " is not a decimal number" }
+        }
+        raw = fixed(n, 12)
+    } else if val.kind() == "string" {
+        raw = trim(val.asText())
+    } else {
+        return Json { ok: false, error: "Hetzner pricing: " + field + " is not a decimal number" }
+    }
+    if !testPattern("^[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)$", "", raw) {
+        return Json { ok: false, error: "Hetzner pricing: " + field + " is not a decimal number (got " + raw + ")" }
+    }
+    var t = raw
+    if startsWith(t, "+") { t = substring(t, 1, len(t)) }
+    var neg = false
+    if startsWith(t, "-") {
+        neg = true
+        t = substring(t, 1, len(t))
+    }
+    if startsWith(t, ".") { t = "0" + t }
+    dot := indexOf(t, ".")
+    intPart := dot < 0 ? t : substring(t, 0, dot)
+    fracPart := dot < 0 ? "" : substring(t, dot, len(t))
+    var i = 0
+    for i < len(intPart) - 1 && substring(intPart, i, i + 1) == "0" {
+        i = i + 1
+    }
+    var trimmedFrac = fracPart
+    if trimmedFrac == "." { trimmedFrac = "" }
+    norm := (neg ? "-" : "") + substring(intPart, i, len(intPart)) + trimmedFrac
+    parsed := readJson(norm)
+    if parsed.kind() != "number" || !finite(parsed.asNum()) {
+        return Json { ok: false, error: "Hetzner pricing: " + field + " is not a decimal number (got " + raw + ")" }
+    }
+    return Json { ok: true, value: toNumber(parsed.asNum()) }
+}
+
+export func mulDiv(val: number, numerator: number, denominator: number) number {
+    if denominator == 0 { return 0 }
+    return toNumber((val * numerator) / denominator)
+}
+
+export func percentOf(val: number, percent: number) number {
+    return mulDiv(val, percent, 100)
+}
+
+func readNet(priceObj: Json, field: string) Json {
+    if priceObj.kind() != "object" || !priceObj.get("net").present() {
+        return Json { ok: false, error: "Hetzner pricing: missing net price for " + field }
+    }
+    return parseDecimal(priceObj.get("net"), field)
+}
+
+func readOptionalNet(priceObj: Json, field: string) Json {
+    if priceObj.kind() != "object" || !priceObj.get("net").present() {
+        return Json { ok: true, value: 0 }
+    }
+    return parseDecimal(priceObj.get("net"), field)
+}
+
+func parseCappedRates(entries: Json[], label: string) Json {
+    var out = Json {}
+    for entry in entries {
+        key := entry.text("name")
+        if key == "" { continue }
+        var byLoc = Json {}
+        for p in entry.rows("prices") {
+            loc := p.text("location")
+            if loc == "" { continue }
+            hRes := readNet(p.get("price_hourly"), label + " " + key + " hourly")
+            if !hRes.flag("ok") { return hRes }
+            mRes := readNet(p.get("price_monthly"), label + " " + key + " monthly")
+            if !mRes.flag("ok") { return mRes }
+            tRes := readOptionalNet(p.get("price_per_tb_traffic"), label + " " + key + " traffic")
+            if !tRes.flag("ok") { return tRes }
+            incTraffic := p.get("included_traffic").kind() == "number" ? max(0, trunc(p.num("included_traffic"))) : 0
+            byLoc = byLoc.set(loc, Json {
+                hourly: hRes.num("value"),
+                monthly: mRes.num("value"),
+                includedTraffic: incTraffic,
+                perTbTraffic: tRes.num("value")
+            })
+        }
+        out = out.set(key, byLoc)
+    }
+    return Json { ok: true, table: out }
+}
+
+export func parseRateCard(body: Json) Json {
+    pricing := body.kind() == "object" ? body.get("pricing") : jsonValue(null)
+    if pricing.kind() != "object" {
+        return Json { ok: false, error: "Hetzner pricing: /pricing returned no pricing object" }
+    }
+
+    stRes := parseCappedRates(pricing.rows("server_types"), "server type")
+    if !stRes.flag("ok") { return stRes }
+    lbRes := parseCappedRates(pricing.rows("load_balancer_types"), "load balancer type")
+    if !lbRes.flag("ok") { return lbRes }
+
+    var primaryIps = Json {}
+    for entry in pricing.rows("primary_ips") {
+        ipType := entry.text("type")
+        if ipType == "" { continue }
+        var byLoc = Json {}
+        for p in entry.rows("prices") {
+            loc := p.text("location")
+            if loc == "" { continue }
+            hRes := readOptionalNet(p.get("price_hourly"), "primary ip " + ipType + " hourly")
+            if !hRes.flag("ok") { return hRes }
+            mRes := readOptionalNet(p.get("price_monthly"), "primary ip " + ipType + " monthly")
+            if !mRes.flag("ok") { return mRes }
+            byLoc = byLoc.set(loc, Json { hourly: hRes.num("value"), monthly: mRes.num("value") })
+        }
+        primaryIps = primaryIps.set(ipType, byLoc)
+    }
+
+    var floatingIps = Json {}
+    for entry in pricing.rows("floating_ips") {
+        ipType := entry.text("type")
+        if ipType == "" { continue }
+        var byLoc = Json {}
+        for p in entry.rows("prices") {
+            loc := p.text("location")
+            if loc == "" { continue }
+            mRes := readOptionalNet(p.get("price_monthly"), "floating ip " + ipType)
+            if !mRes.flag("ok") { return mRes }
+            byLoc = byLoc.set(loc, jsonValue(mRes.num("value")))
+        }
+        floatingIps = floatingIps.set(ipType, byLoc)
+    }
+
+    var fipFallback = jsonValue(null)
+    fipSingle := pricing.get("floating_ip")
+    if fipSingle.kind() == "object" {
+        pm := fipSingle.get("price_monthly")
+        if pm.kind() == "object" && pm.get("net").present() {
+            fbRes := parseDecimal(pm.get("net"), "floating_ip (deprecated)")
+            if !fbRes.flag("ok") { return fbRes }
+            fipFallback = jsonValue(fbRes.num("value"))
+        }
+    }
+
+    volRes := readOptionalNet(pricing.get("volume").get("price_per_gb_month"), "volume per GB-month")
+    if !volRes.flag("ok") { return volRes }
+    imgRes := readOptionalNet(pricing.get("image").get("price_per_gb_month"), "image per GB-month")
+    if !imgRes.flag("ok") { return imgRes }
+
+    var vatRate = 0
+    if pricing.get("vat_rate").present() {
+        vr := parseDecimal(pricing.get("vat_rate"), "vat_rate")
+        if !vr.flag("ok") { return vr }
+        vatRate = vr.num("value")
+    }
+
+    var backupPct = 0
+    sb := pricing.get("server_backup")
+    if sb.kind() == "object" && sb.get("percentage").present() {
+        bp := parseDecimal(sb.get("percentage"), "server_backup.percentage")
+        if !bp.flag("ok") { return bp }
+        backupPct = bp.num("value")
+    }
+
+    curr := pricing.text("currency")
+    var card = Json {
+        currency: curr != "" ? curr : "EUR",
+        vatRatePercent: vatRate,
+        serverTypes: stRes.get("table"),
+        loadBalancerTypes: lbRes.get("table"),
+        primaryIps,
+        floatingIps,
+        volumePerGbMonth: volRes.num("value"),
+        imagePerGbMonth: imgRes.num("value"),
+        serverBackupPercent: backupPct
+    }
+    if fipFallback.present() {
+        card = card.set("floatingIpFallbackMonthly", fipFallback)
+    }
+    return Json { ok: true, card }
+}
+
+export func fetchRateCard(cloudCfg: Json, http: HttpHostServices) Json {
+    res := hetznerGet(cloudCfg, http, "/pricing", Json {})
+    if !res.flag("ok") { return res }
+    return parseRateCard(res.get("body"))
+}
+
+export func cappedCost(rate: Json, startMs: number, endMs: number) number {
+    elapsed := max(0, endMs - startMs)
+    hourly := rate.num("hourly")
+    monthly := rate.num("monthly")
+    uncapped := mulDiv(hourly, round(elapsed), msPerHour())
+    if monthly == 0 || uncapped < monthly { return uncapped }
+    return monthly
+}
+
+export func proratedDailyCost(monthly: number, coveredMs: number, daysInMonth: number) number {
+    if coveredMs <= 0 || daysInMonth <= 0 { return 0 }
+    monthMs := daysInMonth * 86400000
+    return mulDiv(monthly, round(coveredMs), monthMs)
+}

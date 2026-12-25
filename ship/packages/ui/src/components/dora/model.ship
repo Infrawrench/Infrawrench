@@ -1,0 +1,42 @@
+import { jsonField } from "std/json"
+import { now } from "std/time"
+import { orgRequest } from "../organization"
+import { setText } from "../services/form"
+import { reportView } from "./metrics"
+import { changes, recoveries } from "./activity"
+import { windowQuery, editSettings, settings } from "./filters"
+
+export func selectScope(filters: string, dimension: string, value: string) string {
+    return setText(setText(filters,"dimension",dimension),"value",value)
+}
+
+export func query(filters: string) string {
+    return windowQuery(filters,now())
+}
+
+export func read(org: string, token: string, op: string, params: string) string {
+    path := op == "report" ? "/dora" : "/dora/" + op
+    result := orgRequest(org,token,"GET",path + "?" + params,"")
+    if jsonField(result,"error") != "" { return result }
+    if op == "report" { return reportView(result) }
+    if op == "changes" { return changes(result) }
+    return recoveries(result)
+}
+
+export func readSettings(org: string, token: string) string {
+    return editSettings(orgRequest(org,token,"GET","/dora/settings",""))
+}
+
+export func updateSettings(org: string, token: string, fields: string) string {
+    input := settings(fields)
+    if jsonField(input,"error") != "" { return input }
+    return orgRequest(org,token,"PUT","/dora/settings",input)
+}
+
+export func secondary() string {
+    return "px-3 py-1.5 rounded-lg text-sm border border-border hover:bg-surface-sunken"
+}
+
+export func picker() string {
+    return "rounded-lg border border-border bg-surface px-2 text-sm text-on-surface"
+}

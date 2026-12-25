@@ -1,0 +1,207 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, trimEndChars, toLower, indexOf, substring, len } from "std/str"
+import { testPattern } from "std/regex"
+import { resolveUrl } from "std/url"
+import { includes } from "std/collections"
+import {
+    appendQuery,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func usCloudHost() string {
+    return "https://us.posthog.com"
+}
+
+export func euCloudHost() string {
+    return "https://eu.posthog.com"
+}
+
+export func resolveHost(region: string, host: string) Json {
+    custom := trimEndChars(trim(host), "/")
+    if custom != "" {
+        url := testPattern("^https?://", "i", custom) ? custom : "https://" + custom
+        parsed := resolveUrl(url, "")
+        hostname := parsed.kind() == "object" ? toLower(parsed.text("hostname")) : ""
+        if testPattern("^(us|app|us\\.i)\\.posthog\\.com$", "", hostname) {
+            return Json { baseUrl: usCloudHost(), region: "us" }
+        }
+        if testPattern("^eu(\\.i)?\\.posthog\\.com$", "", hostname) {
+            return Json { baseUrl: euCloudHost(), region: "eu" }
+        }
+        return Json { baseUrl: url, region: "self-hosted" }
+    }
+    r := toLower(trim(region))
+    if r == "eu" {
+        return Json { baseUrl: euCloudHost(), region: "eu" }
+    }
+    return Json { baseUrl: usCloudHost(), region: "us" }
+}
+
+export func makePostHogConfig(baseUrl: string, region: string, apiKey: string, caCert: string) Json {
+    return Json {
+        vendor: "PostHog",
+        baseUrl,
+        region,
+        apiKey,
+        caCert,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + apiKey
+        },
+        contentType: "with-body"
+    }
+}
+
+func formatDrfError(status: number, path: string, rawErr: string) string {
+    marker := " for " + path + ": "
+    idx := indexOf(rawErr, marker)
+    if idx < 0 { return rawErr }
+    bodyStr := substring(rawErr, idx + len(marker), len(rawErr))
+    parsed := readJson(bodyStr)
+    if parsed.kind() == "object" {
+        detail := parsed.text("detail")
+        if detail != "" {
+            attr := parsed.text("attr")
+            suffix := attr != "" ? " (" + attr + ")" : ""
+            return "PostHog API error " + status + ": " + detail + suffix
+        }
+    }
+    return rawErr
+}
+
+export func posthogRequest(cfg: Json, httpService: HttpHostServices, method: string, path: string, query: Json, body: Json) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    res := typedRestRequest(Json {
+        vendor: "PostHog",
+        url: cfg.text("baseUrl") + fullPath,
+        errorPath: path,
+        method,
+        headers: cfg.get("headers"),
+        body: encodedBody,
+        caCert: cfg.text("caCert"),
+        contentType: "with-body",
+        responseAs: "json"
+    }, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        msg := formatDrfError(status, path, res.text("error"))
+        return Json { ok: false, status, body: null, error: msg }
+    }
+    return res
+}
+
+export func posthogGet(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return posthogRequest(cfg, httpService, "GET", path, query, jsonValue(null))
+}
+
+export func posthogPost(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return posthogRequest(cfg, httpService, "POST", path, query, body)
+}
+
+export func posthogPatch(cfg: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return posthogRequest(cfg, httpService, "PATCH", path, query, body)
+}
+
+export func posthogDelete(cfg: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return posthogRequest(cfg, httpService, "DELETE", path, query, jsonValue(null))
+}
+
+export func posthogGetAll(cfg: Json, httpService: HttpHostServices, path: string, listKey: string, query: Json) Json {
+    pageSize := 200
+    maxPages := 250
+    var all: Json[] = []
+    var offset = 0
+    var pages = 0
+    for pages < maxPages {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set("offset", jsonValue(offset))
+        q = q.set("limit", jsonValue(pageSize))
+        res := posthogGet(cfg, httpService, path, q)
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                incompleteList: false,
+                status: res.num("status"),
+                items: [],
+                error: res.text("error")
+            }
+        }
+        body := res.get("body")
+        checked := requireListPage(body, "PostHog", path, listKey)
+        if !checked.flag("ok") {
+            return Json {
+                ok: false,
+                incompleteList: true,
+                status: 0,
+                items: [],
+                error: checked.text("error")
+            }
+        }
+        rows := checked.rows("items")
+        for row in rows {
+            all.push(row)
+        }
+        nextOffset := offset + rows.length
+        nextField := body.get("next")
+        if nextField.exists() {
+            hasNext := nextField.present() && nextField.asText() != ""
+            if !hasNext || rows.length == 0 {
+                return Json { ok: true, items: all }
+            }
+            offset = nextOffset
+        } else {
+            countField := body.get("count")
+            if countField.kind() == "number" && nextOffset >= countField.asNum() {
+                return Json { ok: true, items: all }
+            }
+            if rows.length == 0 {
+                return Json { ok: true, items: all }
+            }
+            offset = nextOffset
+        }
+        pages = pages + 1
+    }
+    truncErr := listTruncatedError("PostHog", path, all.length, maxPages, 0)
+    return Json {
+        ok: false,
+        incompleteList: true,
+        status: 0,
+        items: [],
+        error: truncErr.errorMessage()
+    }
+}
+
+export func isProjectObjectType(typeId: string) bool {
+    return includes([
+        "feature-flag",
+        "experiment",
+        "cohort",
+        "dashboard",
+        "insight",
+        "action",
+        "annotation",
+        "hog-function",
+        "batch-export"
+    ], typeId)
+}
+
+export func objectRouteSegment(typeId: string) string {
+    if typeId == "feature-flag" { return "feature_flags" }
+    if typeId == "experiment" { return "experiments" }
+    if typeId == "cohort" { return "cohorts" }
+    if typeId == "dashboard" { return "dashboards" }
+    if typeId == "insight" { return "insights" }
+    if typeId == "action" { return "actions" }
+    if typeId == "annotation" { return "annotations" }
+    if typeId == "hog-function" { return "hog_functions" }
+    if typeId == "batch-export" { return "batch_exports" }
+    return ""
+}
+
+export func isSoftDeletedType(typeId: string) bool {
+    return isProjectObjectType(typeId) && typeId != "batch-export"
+}

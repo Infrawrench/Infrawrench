@@ -1,0 +1,315 @@
+import { readJson, jsonValue, indexBy } from "std/json"
+import { map, filter, unique, sorted, includes } from "std/collections"
+import { finite, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { trim, len, split } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { nullable, textOr, strings, invalid } from "../records"
+import { checkTypes, scoreLimits, severities } from "./definitions"
+import { defaultParams, levelKey } from "./scoreDraft"
+
+func numeric(text: string) Json {
+    value := trim(text)
+    return value == "" ? jsonValue(null) : jsonValue(parseNumber(value))
+}
+
+func paramsOf(check: Json, definition: Json) Json {
+    var params = defaultParams(definition)
+    for spec in definition.rows("params") {
+        key := spec.text("key")
+        value := check.get("params").get(key)
+        if !value.exists() { continue }
+        kind := spec.text("kind")
+        listError := definition.text("label") + ": " + spec.text("label") + " must be a list."
+        if kind == "severity_list" {
+            if value.kind() != "array" { return Json { error: listError } }
+            for severity in value.list() {
+                if severity.kind() != "string" { return Json { error: listError } }
+                if !includes(severities(),severity.asText()) { return Json { error: definition.text("label") + ": unknown severity." } }
+            }
+            chosen := strings(value.list())
+            params = params.set(key,filter(severities(),(s: string) => includes(chosen,s)))
+        } else if kind == "string_list" {
+            if value.kind() != "string" { return Json { error: listError } }
+            tokens := map(split(value.asText(),","),(s: string) => trim(s))
+            params = params.set(key,filter(tokens,(s: string) => s != ""))
+        } else {
+            params = params.set(key,numeric(value.asText()))
+        }
+    }
+    return params
+}
+
+func paramProblem(check: Json, definition: Json) string {
+    if check.get("params").text("error") != "" { return check.get("params").text("error") }
+    for spec in definition.rows("params") {
+        if spec.text("kind") != "number" { continue }
+        value := check.get("params").get(spec.text("key"))
+        label := definition.text("label") + ": " + spec.text("label")
+        if value.kind() != "number" || !finite(value.asNum()) { return label + " must be a number." }
+        if (spec.get("min").present() && value.asNum() < spec.num("min")) || (spec.get("max").present() && value.asNum() > spec.num("max")) {
+            return label + " must be between " + textOr(spec.text("min"),"-") + " and " + textOr(spec.text("max"),"-") + "."
+        }
+    }
+    return ""
+}
+
+func checkProblem(checks: Json[], limits: Json, definitions: Json) string {
+    if checks.length == 0 { return "Add at least one check." }
+    if checks.length > limits.num("maxChecks") { return "A scorecard can have at most " + limits.text("maxChecks") + " checks." }
+    var seen: string[] = []
+    for check in checks {
+        kind := check.text("type")
+        definition := definitions.get(kind)
+        if !definition.present() { return "Unknown check type \"" + kind + "\"." }
+        id := check.text("id")
+        if id == "" || includes(seen,id) { return "Every check needs a unique id." }
+        seen.push(id)
+        weight := check.num("weight")
+        if weight % 1 != 0 || weight < limits.num("minWeight") || weight > limits.num("maxWeight") {
+            return "Weights are whole numbers from " + limits.text("minWeight") + " to " + limits.text("maxWeight") + "."
+        }
+        if len(check.text("name")) > limits.num("checkNameMaxLength") { return "A check name is too long." }
+        problem := paramProblem(check,definition)
+        if problem != "" { return problem }
+    }
+    return ""
+}
+
+func levelProblem(levels: Json[], limits: Json) string {
+    if levels.length == 0 { return "Add at least one level." }
+    if levels.length > limits.num("maxLevels") { return "A scorecard can have at most " + limits.text("maxLevels") + " levels." }
+    var keys: string[] = []
+    var scores: number[] = []
+    for level in levels {
+        key := level.text("key")
+        if !testPattern("^[a-z0-9][a-z0-9_-]*$","",key) { return "Level keys are lower-case letters, digits, dashes and underscores." }
+        if includes(keys,key) { return "Level keys must be unique." }
+        keys.push(key)
+        if level.text("name") == "" || len(level.text("name")) > limits.num("levelNameMaxLength") { return "Every level needs a short name." }
+        threshold := level.num("minScore")
+        if level.get("minScore").kind() != "number" || threshold < 0 || threshold > 100 { return "Level minimums are between 0 and 100." }
+        if includes(scores,threshold) { return "Two levels cannot share a minimum score." }
+        scores.push(threshold)
+        if level.get("color").present() && !testPattern("^#[0-9a-fA-F]{6}$","",level.text("color")) {
+            return "Level colours are six-digit hex values like #d4a72c."
+        }
+    }
+    return ""
+}
+
+func levelsOf(rows: Json[]) Json[] {
+    var taken = map(rows,(row: Json) => row.text("key"))
+    var levels: Json[] = []
+    for row in rows {
+        var key = row.text("key")
+        if key == "" {
+            key = levelKey(row.text("name"),taken)
+            taken.push(key)
+        }
+        levels.push(row.merge(Json {
+            key, name: trim(row.text("name")), minScore: numeric(row.text("minScore")),
+            color: row.text("color") == "" ? jsonValue(null) : row.get("color")
+        }))
+    }
+    return sorted(levels,(a: Json,b: Json) => a.num("minScore")-b.num("minScore"))
+}
+
+export func prepareScorecard(raw: string) string {
+    draft := readJson(raw)
+    limits := scoreLimits()
+    name := trim(draft.text("name"))
+    description := nullable(draft.text("description"))
+    if name == "" { return invalid("Give the scorecard a name.") }
+    if len(name) > limits.num("nameMaxLength") { return invalid("Names are at most " + limits.text("nameMaxLength") + " characters.") }
+    if len(description.asText()) > limits.num("descriptionMaxLength") {
+        return invalid("Descriptions are at most " + limits.text("descriptionMaxLength") + " characters.")
+    }
+    definitions := indexBy(checkTypes(),"type")
+    var checks: Json[] = []
+    for row in draft.rows("checks") {
+        checks.push(row.merge(Json {
+            name: nullable(row.text("name")), weight: numeric(row.text("weight")),
+            params: paramsOf(row,definitions.get(row.text("type")))
+        }))
+    }
+    checkError := checkProblem(checks,limits,definitions)
+    if checkError != "" { return invalid(checkError) }
+    levels := levelsOf(draft.rows("levels"))
+    levelError := levelProblem(levels,limits)
+    if levelError != "" { return invalid(levelError) }
+    tiers := map(draft.rows("applicableTiers"),(value: Json) => parseNumber(value.asText()))
+    for tier in tiers {
+        if !includes([1,2,3,4],tier) { return invalid("Tiers are 1, 2, 3 or 4.") }
+    }
+    return Json { input: Json {
+        name, description, enabled: draft.flag("enabled"), alertOnLevelDrop: draft.flag("alertOnLevelDrop"),
+        checks, levels, applicableTiers: sorted(unique(tiers),(a: number,b: number) => a-b)
+    } }.encode()
+}
+
+// A new card is the only dialog opened without an existing target. Invalid
+// edit/delete payloads must never turn into a request on the collection.
+export func scorecardRequest(target: string, draft: string, deleting: bool) Json {
+    existing := readJson(target == "" ? "{}" : target)
+    id := existing.text("id")
+    if (deleting || target != "") && (existing.get("id").kind() != "string" || trim(id) == "" || id == "." || id == "..") {
+        return Json { error: "Choose an existing scorecard." }
+    }
+    path := id == "" ? "/scorecards" : "/scorecards/" + encodeUrlComponent(id)
+    if deleting { return Json { method: "DELETE", path } }
+    prepared := readJson(prepareScorecard(draft))
+    if prepared.text("error") != "" { return prepared }
+    return Json { method: id == "" ? "POST" : "PATCH", path, body: prepared.get("input").encode() }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { defaultLevels } from "./definitions"
+    import { scorecardDraft } from "./scoreDraft"
+
+    func defaultScorecardInput() Json {
+        var checks: Json[] = []
+        for def in checkTypes() {
+            checks.push(Json {
+                id: def.get("type"),
+                "type": def.get("type"),
+                name: null,
+                weight: def.get("defaultWeight"),
+                params: defaultParams(def)
+            })
+        }
+        return Json {
+            name: "Production readiness",
+            description: "Ownership, reliability, recoverability, security and cost basics for every service.",
+            checks,
+            levels: defaultLevels(),
+            applicableTiers: [],
+            alertOnLevelDrop: true,
+            enabled: true
+        }
+    }
+
+    func updateCheckByType(checks: Json[], checkType: string, update: (c: Json) => Json) Json[] {
+        var next: Json[] = []
+        for item in checks {
+            if item.text("type") == checkType { next.push(update(item)) }
+            else { next.push(item) }
+        }
+        return next
+    }
+
+    func findCheckById(checks: Json[], checkId: string) Json {
+        for item in checks {
+            if item.text("id") == checkId { return item }
+        }
+        return Json {}
+    }
+
+    [test]
+    func invalid_parameters_are_reported_instead_of_silently_changing_stored_check() {
+        cases := [
+            Json {
+                checkType: "required_tags",
+                paramKey: "tags",
+                badValue: [3],
+                expected: "Required tags present: Required tag keys must be a list."
+            },
+            Json {
+                checkType: "required_tags",
+                paramKey: "tags",
+                badValue: "bad",
+                expected: "Required tags present: Required tag keys must be a list."
+            },
+            Json {
+                checkType: "no_critical_posture",
+                paramKey: "severities",
+                badValue: ["unknown"],
+                expected: "No serious posture findings: unknown severity."
+            },
+            Json {
+                checkType: "no_critical_posture",
+                paramKey: "severities",
+                badValue: null,
+                expected: "No serious posture findings: Severities that fail must be a list."
+            }
+        ]
+        for entry in cases {
+            base := defaultScorecardInput()
+            patchedChecks := updateCheckByType(
+                base.rows("checks"),
+                entry.text("checkType"),
+                (c: Json) => c.set("params", c.get("params").set(entry.text("paramKey"), entry.get("badValue")))
+            )
+            card := base.set("checks", patchedChecks)
+            raw := scorecardDraft(Json { card }.encode())
+            assert(scorecardRequest("", raw, false).equivalent(Json { error: entry.text("expected") }))
+        }
+    }
+
+    [test]
+    func all_scorecard_parameter_kinds_survive_editing_and_use_shared_bounds() {
+        input := defaultScorecardInput()
+        draft := readJson(scorecardDraft(Json { card: input }.encode()))
+        assert(readJson(prepareScorecard(draft.encode())).get("input").equivalent(input))
+
+        var checks = updateCheckByType(
+            draft.rows("checks"),
+            "required_tags",
+            (c: Json) => c.set("params", c.get("params").set("tags", " owner, ,env, cost team "))
+        )
+        checks = updateCheckByType(
+            checks,
+            "no_critical_posture",
+            (c: Json) => c.set("params", c.get("params").set("severities", ["medium", "critical"]))
+        )
+        edited := draft.set("checks", checks)
+        preparedChecks := readJson(prepareScorecard(edited.encode())).get("input").rows("checks")
+        assert(findCheckById(preparedChecks, "required_tags").get("params").get("tags").equivalent(readJson("[\"owner\",\"env\",\"cost team\"]")))
+        assert(findCheckById(preparedChecks, "no_critical_posture").get("params").get("severities").equivalent(readJson("[\"critical\",\"medium\"]")))
+
+        badWeightChecks := updateCheckByType(
+            checks,
+            "required_tags",
+            (c: Json) => c.set("weight", "0.25")
+        )
+        assertContains(readJson(prepareScorecard(draft.set("checks", badWeightChecks).encode())).text("error"), "Weights")
+
+        var badNumChecks = updateCheckByType(
+            checks,
+            "required_tags",
+            (c: Json) => c.set("weight", "1")
+        )
+        badNumChecks = updateCheckByType(
+            badNumChecks,
+            "slo_within_budget",
+            (c: Json) => c.set("params", c.get("params").set("minBudgetRemainingPercent", ""))
+        )
+        assertContains(readJson(prepareScorecard(draft.set("checks", badNumChecks).encode())).text("error"), "must be a number")
+    }
+
+    [test]
+    func new_keys_are_collision_free_and_renaming_level_preserves_identity() {
+        draft := readJson(scorecardDraft(Json { card: defaultScorecardInput() }.encode()))
+        existingLevels := draft.rows("levels")
+        var levels: Json[] = []
+        var i = 0
+        for level in existingLevels {
+            if i == 0 { levels.push(level.set("name", "Minimum")) }
+            else { levels.push(level) }
+            i = i + 1
+        }
+        levels.push(Json { key: "", name: "Bronze", minScore: "91", color: null })
+        levels.push(Json { key: "", name: "Bronze", minScore: "12", color: null })
+
+        prepared := readJson(prepareScorecard(draft.set("levels", levels).encode())).get("input")
+        var keys: string[] = []
+        for level in prepared.rows("levels") {
+            keys.push(level.text("key"))
+        }
+        assertEq(keys, ["bronze-3", "bronze", "silver", "gold", "bronze-2"])
+        assertEq(prepared.rows("levels")[1].text("name"), "Minimum")
+        assert(!prepared.get("definitions").exists())
+    }
+}

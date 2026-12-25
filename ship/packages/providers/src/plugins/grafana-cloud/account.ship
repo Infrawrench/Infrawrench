@@ -1,0 +1,113 @@
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { now } from "std/time"
+import { Dict, includes, sorted, compareText } from "std/collections"
+import { pathEncode, reportUnreadListPart } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { cloudGet, cloudItems, decodeCloudToken } from "./api"
+
+func orgTtlMs() number { return 1800000 }
+func stacksTtlMs() number { return 60000 }
+
+export func invalidateStacks(cache: Dict<Json>, token: string) void {
+    cache.remove("stacks:" + token)
+}
+
+export func orgKeyFor(ctx: Json, orgSlug: string) string {
+    trimmed := trim(orgSlug)
+    if trimmed != "" { return trimmed }
+    return decodeCloudToken(ctx.text("token")).text("orgId")
+}
+
+export func resolveOrg(ctx: Json, httpService: HttpHostServices, orgSlug: string, cache: Dict<Json>) Json {
+    key := orgKeyFor(ctx, orgSlug)
+    if key == "" {
+        return Json {
+            ok: false,
+            status: 0,
+            isSetupError: true,
+            error: "Could not tell which Grafana Cloud organization this token belongs to. Enter the organization slug on the account: it is the part after grafana.com/orgs/ in the address of your Grafana Cloud portal."
+        }
+    }
+    cacheKey := "org:" + ctx.text("token") + "|" + key
+    if cache.has(cacheKey) {
+        entry := cache.getOr(cacheKey, Json {})
+        if now() - entry.num("at") < orgTtlMs() {
+            return Json { ok: true, org: entry.get("value") }
+        }
+    }
+    res := cloudGet(ctx, httpService, "/orgs/" + pathEncode(key), Json {})
+    if !res.flag("ok") {
+        trimmedSlug := trim(orgSlug)
+        if res.num("status") == 403 && trimmedSlug != "" {
+            fallbackOrg := Json { slug: trimmedSlug }
+            cache.put(cacheKey, Json { at: now(), value: fallbackOrg })
+            return Json { ok: true, org: fallbackOrg }
+        }
+        return Json { ok: false, status: res.num("status"), error: res.text("error") }
+    }
+    org := res.get("body")
+    cache.put(cacheKey, Json { at: now(), value: org })
+    return Json { ok: true, org }
+}
+
+export func orgSlugOf(ctx: Json, httpService: HttpHostServices, orgSlug: string, cache: Dict<Json>) Json {
+    orgRes := resolveOrg(ctx, httpService, orgSlug, cache)
+    if !orgRes.flag("ok") { return orgRes }
+    org := orgRes.get("org")
+    slug := org.text("slug") != "" ? org.text("slug") : trim(orgSlug)
+    if slug == "" {
+        return Json { ok: false, status: 0, error: "Grafana Cloud plugin: the organization has no slug" }
+    }
+    return Json { ok: true, slug }
+}
+
+export func listStacks(ctx: Json, httpService: HttpHostServices, orgSlug: string, cache: Dict<Json>) Json {
+    cacheKey := "stacks:" + ctx.text("token")
+    if cache.has(cacheKey) {
+        entry := cache.getOr(cacheKey, Json {})
+        if now() - entry.num("at") < stacksTtlMs() {
+            return Json { ok: true, items: entry.get("value") }
+        }
+    }
+    slugRes := orgSlugOf(ctx, httpService, orgSlug, cache)
+    if !slugRes.flag("ok") { return slugRes }
+    path := "/orgs/" + pathEncode(slugRes.text("slug")) + "/instances"
+    res := cloudGet(ctx, httpService, path, Json {})
+    if !res.flag("ok") {
+        return Json { ok: false, status: res.num("status"), error: res.text("error") }
+    }
+    checked := cloudItems(res.get("body"), path)
+    if !checked.flag("ok") {
+        return Json { ok: false, status: 0, error: checked.text("error"), incompleteList: true }
+    }
+    items := checked.get("items")
+    cache.put(cacheKey, Json { at: now(), value: items })
+    return Json { ok: true, items }
+}
+
+export func policyRegions(ctx: Json, httpService: HttpHostServices, orgSlug: string, cache: Dict<Json>) Json {
+    var out: string[] = []
+    own := decodeCloudToken(ctx.text("token")).text("region")
+    if own != "" { out.push(own) }
+
+    stacksRes := listStacks(ctx, httpService, orgSlug, cache)
+    var stacks: Json[] = []
+    if !stacksRes.flag("ok") {
+        if stacksRes.num("status") != 403 {
+            return stacksRes
+        }
+        if !reportUnreadListPart(Json { idPrefixes: [""] }) {
+            return stacksRes
+        }
+    } else {
+        stacks = stacksRes.rows("items")
+    }
+    for s in stacks {
+        r := s.text("regionSlug")
+        if r != "" && !includes(out, r) {
+            out.push(r)
+        }
+    }
+    return Json { ok: true, regions: sorted(out, compareText) }
+}

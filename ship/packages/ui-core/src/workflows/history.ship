@@ -1,0 +1,121 @@
+import { WorkflowRun } from "@infrawrench/ship-storage/schema/workflows"
+import { readJson, formatJsonField, jsonArrayItems, jsonField, jsonSubArray } from "std/json"
+import { sql, readRows, transact } from "std/sqlite"
+import { encodeUrlComponent } from "std/url"
+import { httpGet } from "std/http"
+import { splitOrEmpty } from "std/str"
+import { now, isoMillis } from "std/time"
+import { localAccountDbPath } from "../accounts"
+import { cloudBaseUrl, infrawrenchDbPath } from "../index"
+import { WorkflowRunRow } from "../models"
+
+export func cloudWorkflowHistory(oid: string, token: string, id: string) WorkflowRunRow[] {
+    if oid == "" || token == "" || id == "" { return [] }
+    path := "/api/org/" + encodeUrlComponent(oid) + "/workflows/" + encodeUrlComponent(id) + "/runs"
+    return workflowRuns(id,jsonArrayItems(httpGet(cloudBaseUrl() + path,token)))
+}
+
+func workflowRuns(id: string, items: string[]) WorkflowRunRow[] {
+    var rows: WorkflowRunRow[] = []
+    for item in items {
+        started := jsonField(item,"startedAt")
+        finished := jsonField(item,"finishedAt")
+        var elapsed = ""
+        elapsed = jsonField(item,"durationMs")
+        if elapsed == "" && started != "" && finished != "" {
+            delta := isoMillis(finished) - isoMillis(started)
+            if delta == delta { elapsed = "" + (delta < 0 ? 0 : delta) }
+        }
+        row := WorkflowRunRow {
+            triggerSource: jsonField(item,"triggerSource"),
+            id: jsonField(item,"id"),
+            workflowId: id,
+            status: jsonField(item,"status"),
+            output: formatJsonField(item,"output"),
+            error: jsonField(item,"error"),
+            startedAt: started == "" ? jsonField(item,"createdAt") : started,
+            logs: jsonField(item,"logs"),
+            duration: elapsed,
+        }
+        rows = insertRunByStart(rows,row)
+    }
+    return rows
+}
+
+// Cloud results can arrive out of order. Keep equal timestamps stable.
+func insertRunByStart(rows: WorkflowRunRow[], row: WorkflowRunRow) WorkflowRunRow[] {
+    var ordered: WorkflowRunRow[] = []
+    var added = false
+    stamp := isoMillis(row.startedAt)
+    for entry in rows {
+        before := isoMillis(entry.startedAt)
+        if !added && stamp == stamp && (before != before || stamp > before) {
+            ordered.push(row)
+            added = true
+        }
+        if ordered.length < 50 { ordered.push(entry) }
+    }
+    if !added && ordered.length < 50 { ordered.push(row) }
+    return ordered
+}
+
+export func workflowDiagnostics(response: string) string {
+    if jsonField(response,"error") != "" { return jsonField(response,"error") }
+    var text = ""
+    if jsonField(response,"degraded") == "true" { text = "Syntax only. TypeScript libraries are unavailable.\n" }
+    for item in jsonSubArray(response,"diagnostics") {
+        text = text + jsonField(item,"line") + ":" + jsonField(item,"column") + "  TS" + jsonField(item,"code") + "  " + jsonField(item,"message") + "\n"
+    }
+    if text != "" { return text }
+    if jsonField(response,"diagnostics") == "" { return "Type check unavailable. " + jsonField(response,"message") }
+    return "No TypeScript diagnostics."
+}
+
+export func toggleWorkflowMark(marks: string, line: string) string {
+    var updated = ","
+    var removed = false
+    for mark in splitOrEmpty(marks,",") {
+        if mark == line { removed = true } else if mark != "" { updated = updated + mark + "," }
+    }
+    if !removed { updated = updated + line + "," }
+    return updated == "," ? "" : updated
+}
+
+// Pass the exact editor snapshot on stdin. The worker persists this same source.
+export func workflowRequest(id: string, runId: string, source: string, marks: string) Json {
+    return Json { path: infrawrenchDbPath(), accountsPath: localAccountDbPath(), id, runId, marks, source }
+}
+
+// A completed transaction wins a concurrent Stop request.
+export func interruptedWorkflow(id: string, runId: string, started: string, stopped: bool) string {
+    state := stopped ? "canceled" : "failure"
+    reason := stopped ? "Stopped." : "Local worker did not finish."
+    detail := Json { message: reason }.encode()
+    batch := transact(infrawrenchDbPath(), "write", [
+        sql`INSERT OR IGNORE INTO ${WorkflowRun}(id, workflow_id, status, trigger_source, logs, error,
+                started_at, finished_at, created_at)
+            VALUES (${runId}, ${id}, ${state}, 'manual', '[]', ${detail}, ${started}, datetime('now'), ${started})`,
+        sql`SELECT status FROM ${WorkflowRun} WHERE id = ${runId}`
+    ])
+    status := batch.get("results").at(1).get("rows").at(0).text("status")
+    return status == "" ? state : status
+}
+
+export func loadWorkflowRuns(workflowId: string) WorkflowRunRow[] {
+    query := sql`SELECT id,status,trigger_source AS triggerSource,duration_ms AS durationMs,
+        strftime('%Y-%m-%dT%H:%M:%fZ',started_at) AS startedAt,strftime('%Y-%m-%dT%H:%M:%fZ',created_at) AS createdAt,
+        strftime('%Y-%m-%dT%H:%M:%fZ',finished_at) AS finishedAt,logs,error,output
+        FROM ${WorkflowRun} WHERE workflow_id = ${workflowId}
+        ORDER BY COALESCE(julianday(started_at),julianday(created_at)) DESC,rowid DESC LIMIT 50`
+    result := readRows(infrawrenchDbPath(), query)
+    var items: string[] = []
+    for row in result.rows("rows") {
+        var item = row
+        for key in ["logs","error","output"] {
+            value := readJson(row.text(key))
+            if value.exists() { item = item.set(key,value) }
+        }
+        items.push(item.encode())
+    }
+    return workflowRuns(workflowId,items)
+}

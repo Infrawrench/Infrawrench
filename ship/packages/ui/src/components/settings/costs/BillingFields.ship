@@ -1,0 +1,122 @@
+import { compactInput } from "./controls"
+
+func description(kind: string) string {
+    return Json {
+        percentage: "Multiply matched spend by a percentage. Positive marks up, negative discounts. Every matching percentage rule applies, so two 10% markups compound to 21%.",
+        fixed: "Add a flat amount per day or per month over the reported period. Nothing matches it to a cost row, so it is pro-rated across the range and always reported as its own figure.",
+        reallocation: "Move matched spend to a different cost centre or account. The first matching reallocation rule wins, so a row moves exactly once and the organisation's total never changes.",
+        tiered: "Mark up or discount a customer's matched spend by rate tiers on their monthly volume, for example +8% up to 10,000, +5% to 50,000 and +3% above. Applies to invoices only.",
+        expression: "Compute a line's new cost with a small, safe expression such as " + "`if service == \"AmazonEC2\" and tag.env == \"prod\" then cost * 1.1`. Applies to invoices only."
+    }.text(kind)
+}
+
+export func Adjustment(draft: Json, page: Json, change: (next: Json) => void) {
+    kind := draft.text("kind")
+    field := compactInput()
+    return (
+        <div class="flex flex-col gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+                <input ariaLabel="Rule name" id="billing-name" placeholder="Rule name" class={field + " w-[178px]"} value={draft.text("name")}
+                    onInput={(v) => { change(draft.set("name",v)) }} />
+                <select ariaLabel="Adjustment" id="billing-adjustment" value={kind} class={field + " w-[168px]"} onChange={(v) => { change(draft.set("kind",v)) }}>
+                    <option value="percentage">Markup or discount</option>
+                    <option value="fixed">Fixed amount</option>
+                    <option value="reallocation">Reallocation</option>
+                    <option value="tiered">Tiered rate</option>
+                    <option value="expression">Custom expression</option>
+                </select>
+                {kind == "percentage" ? (
+                    <input ariaLabel="Percent" id="billing-percent" type="number" class={field + " w-24"} value={draft.text("percent")}
+                        onInput={(v) => { change(draft.set("percent",v)) }} />
+                ) : null}
+                {kind == "fixed" ? (
+                    <input ariaLabel="Amount" type="number" class={field + " w-28"} value={draft.text("amount")}
+                        onInput={(v) => { change(draft.set("amount",v)) }} />
+                ) : null}
+                {kind == "fixed" || kind == "tiered" ? (
+                    <input ariaLabel={kind == "fixed" ? "Currency" : "Currency the tiers are stated in"} class={field + " w-20"}
+                        value={draft.text("currency")} onInput={(v) => { change(draft.set("currency",v)) }} />
+                ) : null}
+                {kind == "fixed" ? (
+                    <select ariaLabel="Period" value={draft.text("period")} class={field + " w-28"} onChange={(v) => { change(draft.set("period",v)) }}>
+                        <option value="daily">per day</option>
+                        <option value="monthly">per month</option>
+                    </select>
+                ) : null}
+                {kind == "fixed" || kind == "reallocation" ? (
+                    <select ariaLabel="Target kind" value={draft.text("targetKind")} class={field + " w-36"}
+                        onChange={(v) => { change(draft.set("targetKind",v).set("targetId","")) }}>
+                        <option value="cost_centre">to cost centre</option>
+                        <option value="account">to account</option>
+                    </select>
+                ) : null}
+                {kind == "fixed" || kind == "reallocation" ? (
+                    <select ariaLabel="Target" value={draft.text("targetId")} class={field + " w-56"} onChange={(v) => { change(draft.set("targetId",v)) }}>
+                        <option value="">{kind == "fixed" ? "unallocated (org-level)" : "pick a target…"}</option>
+                        {draft.text("targetKind") == "account" ? page.rows("account").map((row) => (
+                            <option value={row.text("value")}>{row.text("label")}</option>
+                        )) : page.rows("centres").map((row) => (
+                            <option value={row.text("id")}>{row.text("path")}</option>
+                        ))}
+                    </select>
+                ) : null}
+                {kind == "tiered" ? (
+                    <select ariaLabel="Tier mode" value={draft.text("tierMode")} class={field + " w-[368px]"} onChange={(v) => { change(draft.set("tierMode",v)) }}>
+                        <option value="marginal">Marginal (each slice at its own rate)</option>
+                        <option value="volume">Whole volume (all spend at the reached tier's rate)</option>
+                    </select>
+                ) : null}
+                {kind == "tiered" ? (
+                    <select ariaLabel="Tier volume" value={draft.text("tierScope")} class={field + " w-[235px]"} onChange={(v) => { change(draft.set("tierScope",v)) }}>
+                        <option value="overall">Overall monthly spend</option>
+                        <option value="per_service">Each service's monthly spend</option>
+                    </select>
+                ) : null}
+            </div>
+            <p class="text-xs text-on-surface-muted whitespace-normal">{description(kind)}</p>
+        </div>
+    )
+}
+
+func Dimension(label: string, width: string, value: string, empty: string, options: Json[], change: (v: string) => void) {
+    return (
+        <select ariaLabel={label} class={compactInput() + " " + width} value={value} onChange={change}>
+            <option value="">{empty}</option>
+            {options.map((item) => <option value={item.text("value")}>{item.text("label")}</option>)}
+        </select>
+    )
+}
+
+export func AppliesTo(criteria: Json, page: Json, change: (next: Json) => void) {
+    return (
+        <div class="flex flex-wrap items-center gap-2">
+            <span class="text-xs text-on-surface-secondary">applies to</span>
+            <Dimension label="Tag key" empty="Any tag" width="w-[92px]" options={page.rows("tag-keys")} value={criteria.text("tagKey")}
+                change={(v: string) => { change(criteria.set("tagKey",v).set("tagValue","")) }} />
+            {criteria.text("tagKey") != "" ? (
+                <input ariaLabel="Tag value" placeholder="value (blank = any)" class={compactInput() + " w-40"} value={criteria.text("tagValue")}
+                    onInput={(v) => { change(criteria.set("tagValue",v)) }} />
+            ) : null}
+            <Dimension label="Account" empty="Any account" width="w-[122px]" options={page.rows("account")} value={criteria.text("accountId")}
+                change={(v: string) => { change(criteria.set("accountId",v)) }} />
+            <Dimension label="Provider" empty="Any provider" width="w-[124px]" options={page.rows("provider")} value={criteria.text("pluginId")}
+                change={(v: string) => { change(criteria.set("pluginId",v)) }} />
+            <Dimension label="Service" empty="Any service" width="w-[117px]" options={page.rows("service")} value={criteria.text("service")}
+                change={(v: string) => { change(criteria.set("service",v)) }} />
+            <select class={compactInput() + " w-[226px]"} value={criteria.text("chargeType")} ariaLabel="Charge type"
+                    onChange={(v) => { change(criteria.set("chargeType",v)) }}>
+                <option value="">Any charge type</option>
+                <option value="usage">Usage</option>
+                <option value="commitment_covered_usage">Commitment-covered usage</option>
+                <option value="commitment_fee">Commitment fee</option>
+                <option value="commitment_discount">Commitment discount</option>
+                <option value="credit">Credit</option>
+                <option value="tax">Tax</option>
+                <option value="refund">Refund</option>
+                <option value="adjustment">Adjustment</option>
+                <option value="support">Support</option>
+                <option value="other">Other</option>
+            </select>
+        </div>
+    )
+}

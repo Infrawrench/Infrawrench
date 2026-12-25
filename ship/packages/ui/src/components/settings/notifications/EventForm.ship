@@ -1,0 +1,172 @@
+import { includes, concat } from "std/collections"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { nullable, strings } from "../../records"
+import { primary, secondary, inputStyle, labelStyle } from "../styles"
+import { toggleItem } from "../costs/form"
+import { Notice } from "./Common"
+import { RuleToggle, RuleSelect } from "./RuleControls"
+import { sinkValue, sinkChoice, eventGroups, permittedTypes, subscriptionProblem, subscriptionPath } from "./eventModel"
+
+func EventDestination(destination: Json, sinks: Json[], editing: bool, busy: bool, change: (next: Json) => void) {
+    kind := destination.text("kind")
+    return (
+        <div class="flex flex-col gap-2">
+            <h4 class={labelStyle()}>Destination</h4>
+            <div class="flex flex-wrap gap-4 text-sm">
+                {["webhook","publish"].map((choice) => (
+                    <label htmlFor={"event-" + choice} class="flex items-center gap-2">
+                        <input type="radio" id={"event-" + choice} name="event-destination-kind" class="size-[13px] shrink-0"
+                            ariaLabel={choice == "webhook" ? "HTTPS webhook" : "Event bus or topic in a connected account"}
+                            checked={kind == choice} disabled={busy || (editing && kind != choice)} onChange={(v: bool) => {
+                                if v && !editing && !busy && kind != choice {
+                                    change(choice == "webhook" ? Json { kind: "webhook", url: "" } : sinkChoice(sinks,""))
+                                }
+                            }} />
+                        <span>{choice == "webhook" ? "HTTPS webhook" : "Event bus or topic in a connected account"}</span>
+                    </label>
+                ))}
+            </div>
+            {kind == "webhook" ? (
+                <div class="flex flex-col gap-1">
+                    <label htmlFor="event-url" class={labelStyle()}>Webhook URL</label>
+                    <input id="event-url" ariaLabel="Webhook URL" autoComplete="off" value={destination.text("url")} disabled={busy} inputMode="url"
+                        class={inputStyle()} placeholder="https://hooks.example.com/infrawrench" onInput={(v: string) => { change(destination.set("url",v)) }} />
+                    <p class="text-xs text-on-surface-faint whitespace-normal">Must be https. Every request is signed; the secret is shown once after you save.</p>
+                </div>
+            ) : (
+                <div class="flex flex-col gap-1">
+                    <label htmlFor="event-sink" class={labelStyle()}>Publish to</label>
+                    <select id="event-sink" ariaLabel="Publish to" value={sinkValue(destination)} class={inputStyle()} disabled={busy}
+                        onChange={(v: string) => { change(sinkChoice(sinks,v)) }}>
+                        <option value="">Pick a destination…</option>
+                        {sinks.map((sink) => (
+                            <option value={sinkValue(sink)}>{sink.text("pluginName") + " · " + sink.text("accountName") + " · " + sink.text("resourceTypeName") + ": " + sink.text("resourceName")}</option>
+                        ))}
+                    </select>
+                    <p class="text-xs text-on-surface-faint whitespace-normal">{sinks.length == 0 ? "No EventBridge rules or Pub/Sub topics in your connected accounts yet. Connect an AWS or GCP account, or create one, and it appears here after the next sync." : "EventBridge receives each event on the rule's bus with source infrawrench and the event type as detail-type. Pub/Sub messages carry eventType and eventId attributes."}</p>
+                </div>
+            )}
+        </div>
+    )
+}
+
+func EventTypes(values: string[], catalog: Json[], allowCosts: bool, busy: bool, change: (next: string[]) => void) {
+    every := values.length == 0
+    return (
+        <div class="flex flex-col gap-2">
+            <h4 class={labelStyle()}>Events</h4>
+            <RuleToggle field="event-all" label="Every event, including types added later" value={every} busy={busy} change={(v: bool) => {
+                var all: string[] = []
+                change(v ? all : permittedTypes(catalog,allowCosts))
+            }} />
+            {!every ? (
+                <div class="grid grid-cols-2 gap-4">
+                    {eventGroups(catalog).map((group) => (
+                        <div class="flex flex-col gap-1">
+                            <p class="text-xs font-medium text-on-surface-tertiary">{group.text("label")}</p>
+                            {group.rows("events").map((item) => (
+                                <label class="flex items-start gap-2 text-sm" htmlFor={"event-type-" + item.text("type")} title={item.text("description")}>
+                                    <input class="size-[13px] mt-1 shrink-0" type="checkbox" id={"event-type-" + item.text("type")} ariaLabel={item.text("label")}
+                                        disabled={busy || (!allowCosts && item.flag("carriesCost"))} checked={includes(values,item.text("type"))}
+                                        onChange={(v: bool) => { if !busy && (allowCosts || !item.flag("carriesCost")) { change(toggleItem(values,item.text("type"))) } }} />
+                                    <div class="flex flex-col gap-0.5 min-w-0">
+                                        <span>{item.text("label")}</span>
+                                        <code class="text-xs text-on-surface-faint">{item.text("type")}</code>
+                                        {!allowCosts && item.flag("carriesCost") ? <span class="text-xs text-on-surface-faint">Needs costs:read</span> : null}
+                                    </div>
+                                </label>
+                            ))}
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func EventEnvironments(values: string[], options: string[], busy: bool, change: (next: string[]) => void) {
+    var all: string[] = []
+    for name in concat(options,values) { if !includes(all,name) { all.push(name) } }
+    var draft = ""
+    add := () => {
+        name := trim(draft)
+        if name == "" || busy { return }
+        if !includes(values,name) { change(concat(values,[name])) }
+        draft = ""
+    }
+    return (
+        <div class="flex flex-col gap-2">
+            <h4 class={labelStyle()}>Environments</h4>
+            <p class="text-xs text-on-surface-faint whitespace-normal">Matched against the env, environment or stage tag of the resource an event is about. Leave all unticked for every environment.</p>
+            <div class="flex flex-wrap gap-3">
+                {all.map((name) => (
+                    <RuleToggle field={"event-env-" + name} label={name} value={includes(values,name)} busy={busy}
+                        change={(v: bool) => { change(toggleItem(values,name)) }} />
+                ))}
+            </div>
+            <div class="flex gap-2 max-w-sm">
+                <input id="event-environment" ariaLabel="Another environment name" placeholder="Another environment name" disabled={busy}
+                    class={inputStyle()} value={draft} onInput={(v: string) => { draft = v }} onSubmit={add} />
+                <button class={secondary()} disabled={busy || trim(draft) == ""} onClick={add}>Add</button>
+            </div>
+        </div>
+    )
+}
+
+export func EventForm(id: string, input: Json, catalog: Json[], options: Json, feedback: Json, update: (patch: Json) => void,
+    onAction: (method: string, path: string, body: string, msg: string) => void) {
+    editing := id != ""
+    busy := feedback.text("pending") != ""
+    accounts := strings(input.rows("accountIds"))
+    allowCosts := options.flag("canSubscribeToCost")
+    var problem = ""
+    patch := (next: Json) => { problem = ""; update(Json { input: input.merge(next) }) }
+    close := () => { if !busy { update(Json { target: "", input: jsonValue(null) }) } }
+    submit := () => {
+        if busy { return }
+        problem = subscriptionProblem(input,catalog,allowCosts)
+        if problem == "" { onAction(editing ? "PUT" : "POST",editing ? subscriptionPath(id) : "/event-subscriptions",input.encode(),id) }
+    }
+    return (
+        <div class="flex flex-col gap-5 border border-border rounded-xl p-5" onKeyDown={(key: string) => { if key == "escape" { close() } }}>
+            <h3 class="text-sm font-semibold text-on-surface-secondary">{editing ? "Edit subscription" : "New subscription"}</h3>
+            <div class="flex flex-col gap-1">
+                <label class={labelStyle()} htmlFor="event-name">Name</label>
+                <input id="event-name" ariaLabel="Name" value={input.text("name")} disabled={busy} maxLength={120} placeholder="e.g. Ops event bus"
+                    class={inputStyle()} onInput={(v: string) => { patch(Json { name: v }) }} onSubmit={submit} />
+            </div>
+            <EventDestination destination={input.get("destination")} sinks={options.rows("sinks")} editing={editing} busy={busy}
+                change={(v: Json) => { patch(Json { destination: v }) }} />
+            <EventTypes values={strings(input.rows("eventTypes"))} catalog={catalog} allowCosts={allowCosts} busy={busy}
+                change={(values: string[]) => { patch(Json { eventTypes: values }) }} />
+            <div class="flex flex-col gap-1">
+                <label class={labelStyle()} htmlFor="event-severity">Minimum severity</label>
+                <RuleSelect field="event-severity" label="Minimum severity" busy={busy} value={input.text("minSeverity")}
+                    options={["|Any severity","info|Info","warning|Warning","critical|Critical"]}
+                    change={(v: string) => { patch(Json { minSeverity: nullable(v) }) }} />
+                <p class="text-xs text-on-surface-faint">Events below this severity are not sent.</p>
+            </div>
+            <div class="flex flex-col gap-2">
+                <h4 class={labelStyle()}>Accounts</h4>
+                <p class="text-xs text-on-surface-faint whitespace-normal">Leave all unticked for every account. When any are ticked, events that are not about a single account (a drift window across several, a declared incident) are not sent.</p>
+                <div class="grid grid-cols-2 gap-1 max-h-48 overflow-y-auto">
+                    {options.rows("accounts").map((row) => (
+                        <RuleToggle field={"event-account-" + row.text("id")} label={row.text("name")} value={includes(accounts,row.text("id"))} busy={busy}
+                            change={(v: bool) => { patch(Json { accountIds: toggleItem(accounts,row.text("id")) }) }} />
+                    ))}
+                </div>
+            </div>
+            <EventEnvironments options={strings(options.rows("environments"))} values={strings(input.rows("environments"))} busy={busy}
+                change={(values: string[]) => { patch(Json { environments: values }) }} />
+            <RuleToggle field="event-enabled" label="Enabled" value={input.flag("enabled")} busy={busy}
+                change={(v: bool) => { patch(Json { enabled: v }) }} />
+            {problem != "" ? <p role="alert" class="text-sm text-danger whitespace-normal">{problem}</p> : null}
+            {feedback.text("error") != "" ? <Notice result={feedback} /> : null}
+            <div class="flex gap-2">
+                <button class={primary()} disabled={busy} onClick={submit}>{busy ? "Saving…" : editing ? "Save" : "Create subscription"}</button>
+                <button class={secondary()} disabled={busy} onClick={close}>Cancel</button>
+            </div>
+        </div>
+    )
+}

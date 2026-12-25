@@ -1,0 +1,109 @@
+import { dateDaysAgo } from "std/time"
+import { trim } from "std/str"
+import { IssueButton } from "../issues/Button"
+import { anomalyJob } from "./alerts"
+import { anomalyDelta, anomalyIssue } from "./anomalyModel"
+import { feedbackDraft, feedbackPattern, feedbackRequest } from "./anomalyFeedback"
+import { reasons } from "./alertSettings"
+import { SuppressionScope, UpcomingDays } from "./Suppressions"
+import { field, primary, secondary } from "./Labels"
+
+export func ExplanationEditor(item: Json, save: (job: Json) => void, close: () => void) {
+    var owner = ""
+    var note = ""
+    known := item.get("acknowledgement").text("explanation")
+    delta := anomalyDelta(item)
+    prefix := item.text("dimensionKey") + (delta == "" ? " started spending: " : " spend " + delta + ": ")
+    if owner != item.text("id") {
+        owner = item.text("id")
+        note = known != "" ? known : prefix
+    }
+    job := anomalyJob(item.text("id"),"explain",note)
+    return (
+        <div class="flex flex-col gap-2 rounded-xl bg-surface-sunken p-4 text-sm">
+            <h3 class="font-semibold">{known == "" ? "Explain this anomaly" : "Edit explanation"}</h3>
+            <textarea ariaLabel="Explanation" class={field()} rows={3} maxLength={500} value={note} onInput={(v) => { note = v }} />
+            {item.rows("hints").map((hint) => (
+                <button class="self-start text-left underline text-xs whitespace-normal" onClick={() => { note = prefix + hint.asText() }}>{hint.asText()}</button>
+            ))}
+            <p class="text-xs text-on-surface-faint whitespace-normal">The explanation appears on cost charts for this day. Detection still flags repeat spikes.</p>
+            {job.text("error") != "" ? <span role="alert" class="text-danger text-xs">{job.text("error")}</span> : null}
+            <div class="flex justify-end gap-2">
+                <button class={secondary()} onClick={close}>Cancel</button>
+                <button class={primary()} disabled={job.text("error") != ""} onClick={() => { save(job) }}>{known == "" ? "Explain" : "Save"}</button>
+            </div>
+        </div>
+    )
+}
+
+export func FeedbackEditor(org: string, token: string, trackers: Json, item: Json, verdict: string, save: (job: Json) => void, close: () => void) {
+    var owner = ""
+    var draft = Json {}
+    key := item.text("id") + "/" + verdict
+    if owner != key { owner = key; draft = feedbackDraft(item,verdict) }
+    labels := reasons()
+    repeats := Json { one_off: "One-off", weekly: "Recurring weekly", monthly: "Recurring monthly", seasonal: "Seasonal (yearly)" }
+    today := dateDaysAgo(0)
+    expected := draft.text("verdict") == "expected"
+    pattern := feedbackPattern(item,draft,today)
+    job := feedbackRequest(item,draft,today)
+    return (
+        <div class="flex flex-col gap-3 rounded-xl bg-surface-sunken p-4 text-sm">
+            <h3 class="font-semibold">Anomaly feedback</h3>
+            <div class="flex gap-2">
+                <button ariaPressed={expected} class={secondary() + " flex-1 " + (expected ? "text-success" : "")}
+                    onClick={() => { draft = draft.set("verdict","expected") }}>Expected</button>
+                <button ariaPressed={!expected} class={secondary() + " flex-1 " + (!expected ? "text-danger" : "")}
+                    onClick={() => { draft = draft.set("verdict","unexpected") }}>Unexpected</button>
+            </div>
+            <div class="flex flex-col gap-1 text-xs">
+                <span>Reason</span>
+                <select ariaLabel="Reason" class={field()} value={draft.text("reason")} onChange={(v: string) => { draft = draft.set("reason",v) }}>
+                    <option value="">None</option>
+                    {labels.keys().map((id) => (<option value={id}>{labels.text(id)}</option>))}
+                </select>
+            </div>
+            <textarea ariaLabel="Note" placeholder="Note (optional)" rows={3} maxLength={500} class={field()} value={draft.text("note")}
+                onInput={(next) => { draft = draft.set("note",next) }} />
+            {trim(draft.text("note")) != "" && !item.get("acknowledgement").present() ? (
+                <div class="flex items-center gap-2 text-xs">
+                    <input type="checkbox" ariaLabel="Explain the anomaly" checked={draft.flag("explain")} onChange={(v: bool) => { draft = draft.set("explain",v) }} />
+                    <span>Also put this note on every cost chart for this day (explain the anomaly)</span>
+                </div>
+            ) : null}
+            {expected ? (
+                <div class="flex flex-col gap-2 text-xs">
+                    <span>Suppress future alerts</span>
+                    <select ariaLabel="Suppress future alerts" class={field()} value={draft.text("recurrence")}
+                        onChange={(v: string) => { draft = draft.set("recurrence",v).set("expiresOn","") }}>
+                        <option value="">Don't suppress future alerts</option>
+                        {repeats.keys().map((id) => (<option value={id}>{repeats.text(id)}</option>))}
+                    </select>
+                    {draft.text("recurrence") != "" ? (
+                        <div class="flex flex-col gap-2">
+                            <SuppressionScope org={org} token={token} draft={draft} change={(next: Json) => { draft = next }} />
+                            <span>Expires</span>
+                            <input ariaLabel="Expires" type="date" class={field()} value={pattern.text("expiresOn")}
+                                onInput={(next) => { draft = draft.set("expiresOn",next) }} />
+                            <UpcomingDays pattern={pattern} />
+                        </div>
+                    ) : null}
+                    <p class="text-on-surface-faint whitespace-normal">Repeated expected verdicts on the same provider or service make its spike threshold slightly less sensitive, within limits shown in Tune detection.</p>
+                </div>
+            ) : (
+                <div class="flex flex-col gap-2">
+                    <p class="text-xs text-on-surface-faint whitespace-normal">Unexpected keeps detection as sensitive as it is. If an earlier expected verdict on this anomaly created a suppression, it is removed.</p>
+                    <IssueButton state={trackers} finding={anomalyIssue(item)} open={(finding: Json) => { save(Json { action: "issue", finding }) }} />
+                </div>
+            )}
+            {job.text("error") != "" ? <span role="alert" class="text-danger text-xs">{job.text("error")}</span> : null}
+            <div class="flex justify-end gap-2">
+                {item.get("feedback").text("verdict") != "" ? (
+                    <button class="text-xs underline mr-auto" onClick={() => { save(anomalyJob(item.text("id"),"clear","")) }}>Clear feedback</button>
+                ) : null}
+                <button class={secondary()} onClick={close}>Cancel</button>
+                <button class={primary()} disabled={job.text("error") != ""} onClick={() => { save(job) }}>Save feedback</button>
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,588 @@
+import { jsonValue } from "std/json"
+import { split, trim } from "std/str"
+import {
+    joinSubtitle,
+    renderDnsRecordDetail,
+    renderDnsRecordSidebar
+} from "@infrawrench/ship-plugin-base"
+import { frameworkLabel } from "./catalog"
+
+export func webAnalyticsDefaultRangeMs() number {
+    return 7 * 86400000
+}
+
+export func deploymentStatus(state: string) string {
+    if state == "READY" { return "healthy" }
+    if state == "BUILDING" || state == "INITIALIZING" || state == "QUEUED" { return "provisioning" }
+    if state == "ERROR" || state == "CANCELED" || state == "DELETED" { return "error" }
+    return "info"
+}
+
+func domainVerificationStatus(verified: bool) string {
+    return verified ? "healthy" : "degraded"
+}
+
+func isTruthyField(fields: Json, key: string) bool {
+    v := fields.get(key)
+    if v.kind() == "boolean" { return v.asBool() }
+    if v.kind() == "string" { return v.asText() == "true" }
+    return false
+}
+
+func fieldOrDash(fields: Json, key: string) string {
+    v := fields.get(key)
+    if !v.present() || v.kind() == "null" { return "—" }
+    s := v.asText()
+    return s != "" ? s : "—"
+}
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func renderProjectDetail(resource: Json, teamId: string) Json {
+    f := resource.get("fields")
+    rawFw := f.text("framework")
+    framework := rawFw != "" ? frameworkLabel(rawFw) : "—"
+    productionUrl := f.text("productionUrl")
+    paused := f.flag("paused")
+    attackMode := f.flag("attackModeEnabled")
+    isLive := isTruthyField(f, "live")
+    dotStatus := paused ? "error" : isLive ? "healthy" : "degraded"
+    subtitle := "Vercel Project" + (framework != "—" ? " · " + framework : "")
+
+    var headerActions: Json[] = [refreshAction()]
+    if paused {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Resume",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "unpause",
+                successMessage: "Project resumed."
+            }
+        })
+    } else {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Pause",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "pause",
+                confirmMessage: "Pause this project? Every request to its deployments returns a 503 until you resume it.",
+                successMessage: "Project paused."
+            }
+        })
+    }
+    if attackMode {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Disable Attack Mode",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "attack-mode-off",
+                successMessage: "Attack Challenge Mode disabled."
+            }
+        })
+    } else {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Enable Attack Mode",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "attack-mode-on",
+                confirmMessage: "Enable Attack Challenge Mode? Every visitor will have to pass a browser challenge, which also blocks API clients and bots you rely on.",
+                successMessage: "Attack Challenge Mode enabled."
+            }
+        })
+    }
+    teamPrefix := teamId != "" ? teamId + "/" : ""
+    headerActions.push(Json {
+        kind: "action",
+        label: "Open in Vercel",
+        action: Json {
+            "type": "open-url",
+            url: "https://vercel.com/" + teamPrefix + f.text("name")
+        }
+    })
+    if productionUrl != "" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Visit Site",
+            action: Json { "type": "open-url", url: productionUrl }
+        })
+    }
+
+    extId := resource.text("externalId")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle,
+        metricsCapability: Json { defaultTimeRangeMs: webAnalyticsDefaultRangeMs() },
+        status: Json { kind: "status-dot", status: dotStatus },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Project Info",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Project ID", value: extId != "" ? extId : "—", copyable: true },
+                            Json { key: "Name", value: fieldOrDash(f, "name") },
+                            Json { key: "Framework", value: framework },
+                            Json { key: "Node.js", value: fieldOrDash(f, "nodeVersion") },
+                            Json { key: "Region", value: fieldOrDash(f, "serverlessFunctionRegion") },
+                            Json { key: "Paused", value: paused ? "Yes (serving 503s)" : "No" },
+                            Json { key: "Attack Challenge Mode", value: attackMode ? "On" : "Off" }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Build Configuration",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Build Command", value: fieldOrDash(f, "buildCommand") },
+                            Json { key: "Install Command", value: fieldOrDash(f, "installCommand") },
+                            Json { key: "Development Command", value: fieldOrDash(f, "devCommand") },
+                            Json { key: "Output Directory", value: fieldOrDash(f, "outputDirectory") },
+                            Json { key: "Root Directory", value: fieldOrDash(f, "rootDirectory") }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Git & URLs",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Git Repository", value: fieldOrDash(f, "gitRepo") },
+                            Json { key: "Production URL", value: productionUrl != "" ? productionUrl : "—", copyable: productionUrl != "" },
+                            Json { key: "Created", value: fieldOrDash(f, "createdAt") },
+                            Json { key: "Updated", value: fieldOrDash(f, "updatedAt") }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions
+    }
+}
+
+func renderDeploymentDetail(resource: Json) Json {
+    f := resource.get("fields")
+    state := f.text("state") != "" ? f.text("state") : "UNKNOWN"
+    url := f.text("url")
+    inspectorUrl := f.text("inspectorUrl")
+    inProgress := state == "BUILDING" || state == "QUEUED" || state == "INITIALIZING"
+    var actions: Json[] = []
+    if inProgress {
+        actions.push(Json {
+            kind: "action",
+            label: "Cancel",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel this deployment's build?",
+                successMessage: "Deployment canceled."
+            }
+        })
+    } else {
+        actions.push(Json {
+            kind: "action",
+            label: "Redeploy",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "redeploy",
+                confirmMessage: "Start a new build from this deployment's source and settings?",
+                successMessage: "Redeploy started."
+            }
+        })
+    }
+    if state == "READY" && f.text("projectId") != "" {
+        if f.text("target") == "production" && f.flag("rollbackCandidate") {
+            actions.push(Json {
+                kind: "action",
+                label: "Instant Rollback",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "rollback",
+                    confirmMessage: "Point production traffic back to this deployment? Automatic production promotion stays off until you promote a deployment again.",
+                    successMessage: "Production rolled back."
+                }
+            })
+        } else {
+            actions.push(Json {
+                kind: "action",
+                label: "Promote to Production",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "promote",
+                    confirmMessage: "Point the project's production domains at this deployment?",
+                    successMessage: "Promotion started."
+                }
+            })
+        }
+    }
+
+    errorMessage := f.text("errorMessage")
+    extId := resource.text("externalId")
+    var infoItems: Json[] = [
+        Json { key: "Deployment ID", value: extId != "" ? extId : "—", copyable: true },
+        Json { key: "State", value: state },
+        Json { key: "Target", value: fieldOrDash(f, "target") },
+        Json { key: "Source", value: fieldOrDash(f, "source") },
+        Json { key: "URL", value: url != "" ? url : "—", copyable: url != "" },
+        Json { key: "Creator", value: fieldOrDash(f, "creatorEmail") },
+        Json { key: "Framework", value: fieldOrDash(f, "framework") }
+    ]
+    if errorMessage != "" {
+        infoItems.push(Json { key: "Error", value: errorMessage })
+    }
+
+    var headerActions: Json[] = []
+    for a in actions { headerActions.push(a) }
+    headerActions.push(refreshAction())
+    if inspectorUrl != "" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Open Inspector",
+            action: Json { "type": "open-url", url: inspectorUrl }
+        })
+    }
+    if url != "" {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Visit Deployment",
+            action: Json { "type": "open-url", url }
+        })
+    }
+
+    targetVal := f.text("target")
+    subtitle := "Deployment · " + state + (targetVal != "" ? " · " + targetVal : "")
+    hasSha := f.get("gitCommitSha").present() && f.get("gitCommitSha").kind() != "null"
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle,
+        status: Json { kind: "status-dot", status: deploymentStatus(state) },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Deployment Info",
+                children: [Json { kind: "key-value-list", items: infoItems }]
+            },
+            Json {
+                kind: "section",
+                title: "Git Info",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Branch", value: fieldOrDash(f, "gitBranch") },
+                            Json { key: "Commit SHA", value: fieldOrDash(f, "gitCommitSha"), copyable: hasSha },
+                            Json { key: "Commit Message", value: fieldOrDash(f, "gitCommitMessage") }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Timing",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Created", value: fieldOrDash(f, "createdAt") },
+                            Json { key: "Ready", value: fieldOrDash(f, "readyAt") }
+                        ]
+                    }
+                ]
+            }
+        ],
+        logs: Json { defaultTailLines: 500 },
+        headerActions
+    }
+}
+
+func renderDomainDetail(resource: Json) Json {
+    f := resource.get("fields")
+    verified := isTruthyField(f, "verified")
+    var infoItems: Json[] = [
+        Json { key: "Domain", value: fieldOrDash(f, "name"), copyable: true },
+        Json { key: "Verified", value: verified ? "Yes" : "No" },
+        Json { key: "Service Type", value: fieldOrDash(f, "serviceType") },
+        Json { key: "Auto-Renew", value: fieldOrDash(f, "renew") }
+    ]
+    if f.get("__misconfigured__").exists() {
+        misconf := f.flag("__misconfigured__")
+        cfgBy := f.text("__configuredBy__")
+        var dnsVal = "OK" + (cfgBy != "" ? " (via " + cfgBy + ")" : "")
+        if misconf {
+            dnsVal = "Misconfigured: records do not point at Vercel"
+        }
+        infoItems.push(Json { key: "DNS Configuration", value: dnsVal })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "Domain · " + (verified ? "Verified" : "Unverified"),
+        status: Json { kind: "status-dot", status: domainVerificationStatus(verified) },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Domain Info",
+                children: [Json { kind: "key-value-list", items: infoItems }]
+            },
+            Json {
+                kind: "section",
+                title: "DNS",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Nameservers", value: fieldOrDash(f, "nameservers"), copyable: true },
+                            Json { key: "Intended Nameservers", value: fieldOrDash(f, "intendedNameservers") }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Dates",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Created", value: fieldOrDash(f, "createdAt") },
+                            Json { key: "Expires", value: fieldOrDash(f, "expiresAt") },
+                            Json { key: "Bought", value: fieldOrDash(f, "boughtAt") }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderEnvVarDetail(resource: Json) Json {
+    f := resource.get("fields")
+    valStr := f.get("value").present() && f.get("value").kind() != "null" ? f.text("value") : "(encrypted)"
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Env Variable", f.text("type")]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Variable Info",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Key", value: fieldOrDash(f, "key"), copyable: true },
+                            Json { key: "Type", value: fieldOrDash(f, "type") },
+                            Json { key: "Target", value: fieldOrDash(f, "target") },
+                            Json { key: "Project", value: fieldOrDash(f, "projectName") },
+                            Json { key: "Git Branch", value: fieldOrDash(f, "gitBranch") }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Value",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Value", value: valStr, sensitive: true }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Dates",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Created", value: fieldOrDash(f, "createdAt") },
+                            Json { key: "Updated", value: fieldOrDash(f, "updatedAt") }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderTeamDetail(resource: Json) Json {
+    f := resource.get("fields")
+    extId := resource.text("externalId")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Team", f.text("slug")]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Team Info",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Team ID", value: extId != "" ? extId : "—", copyable: true },
+                            Json { key: "Name", value: fieldOrDash(f, "name") },
+                            Json { key: "Slug", value: fieldOrDash(f, "slug"), copyable: true },
+                            Json { key: "Created", value: fieldOrDash(f, "createdAt") },
+                            Json { key: "Updated", value: fieldOrDash(f, "updatedAt") }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            refreshAction(),
+            Json {
+                kind: "action",
+                label: "Open in Vercel",
+                action: Json { "type": "open-url", url: "https://vercel.com/" + f.text("slug") }
+            }
+        ]
+    }
+}
+
+func renderWebhookDetail(resource: Json) Json {
+    f := resource.get("fields")
+    var events: string[] = []
+    for part in split(f.text("events"), ",") {
+        t := trim(part)
+        if t != "" { events.push(t) }
+    }
+    extId := resource.text("externalId")
+    projs := f.text("projects")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Webhook",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Webhook ID", value: extId != "" ? extId : "—", copyable: true },
+                        Json { key: "URL", value: fieldOrDash(f, "url"), copyable: true },
+                        Json { key: "Projects", value: projs != "" ? projs : "All projects" },
+                        Json { key: "Created", value: fieldOrDash(f, "createdAt") }
+                    ]
+                }
+            ]
+        }
+    ]
+    if events.length > 0 {
+        var rows: Json[] = []
+        for ev in events {
+            rows.push(Json { cells: Json { event: ev } })
+        }
+        sections.push(Json {
+            kind: "section",
+            title: "Events",
+            children: [
+                Json {
+                    kind: "table",
+                    columns: [Json { key: "event", label: "Event", mono: true }],
+                    rows
+                }
+            ]
+        })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["Webhook", "" + events.length + " events"]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections,
+        headerActions: [refreshAction()]
+    }
+}
+
+func renderGenericDetail(resource: Json) Json {
+    f := resource.get("fields")
+    var items: Json[] = []
+    if f.kind() == "object" {
+        for key in f.keys() {
+            items.push(Json { key, value: f.get(key).asText() })
+        }
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: resource.text("resourceTypeId"),
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Details",
+                children: [Json { kind: "key-value-list", items }]
+            }
+        ],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderVercelDetail(resource: Json, teamId: string) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "vercel-project" { return renderProjectDetail(resource, teamId) }
+    if typeId == "vercel-deployment" { return renderDeploymentDetail(resource) }
+    if typeId == "vercel-domain" { return renderDomainDetail(resource) }
+    if typeId == "vercel-env-var" { return renderEnvVarDetail(resource) }
+    if typeId == "vercel-team" { return renderTeamDetail(resource) }
+    if typeId == "vercel-dns-record" {
+        return renderDnsRecordDetail(resource, Json {
+            extraInfoItems: [Json { key: "Domain", value: resource.get("fields").text("domain") }]
+        })
+    }
+    if typeId == "vercel-webhook" { return renderWebhookDetail(resource) }
+    return renderGenericDetail(resource)
+}
+
+export func renderVercelSidebar(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "vercel-dns-record" {
+        return renderDnsRecordSidebar(resource)
+    }
+    f := resource.get("fields")
+    var status = "info"
+    if typeId == "vercel-deployment" {
+        status = deploymentStatus(f.text("state"))
+    } else if typeId == "vercel-domain" {
+        status = domainVerificationStatus(isTruthyField(f, "verified"))
+    } else if typeId == "vercel-project" {
+        if f.flag("paused") {
+            status = "error"
+        } else if isTruthyField(f, "live") {
+            status = "healthy"
+        } else {
+            status = "degraded"
+        }
+    } else if typeId == "vercel-team" || typeId == "vercel-env-var" || typeId == "vercel-webhook" {
+        status = "healthy"
+    }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status }
+    }
+}

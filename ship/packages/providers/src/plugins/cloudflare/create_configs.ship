@@ -1,0 +1,1175 @@
+import { jsonValue } from "std/json"
+import { substring } from "std/str"
+import { Dict } from "std/collections"
+import { dnsContentField } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { getZoneOptions, getAccessAppOptions, sliceAfterSecondColon, nowIso } from "./api"
+import { getSecretStoreOptions, secretScopesList } from "./clients_ai_compute"
+import {
+    getUncatalogedBucketOptions,
+    getCatalogBucketOptions,
+    getR2BucketOptions,
+    getStreamAndSinkOptions
+} from "./clients_data_platform"
+
+func resolveZoneSuffix(state: Dict<Json>, httpService: HttpHostServices, parentResourceId: string) string {
+    if parentResourceId == "" { return "" }
+    zoneId := sliceAfterSecondColon(parentResourceId)
+    if zoneId == "" { return "" }
+    optsRes := getZoneOptions(state, httpService)
+    if !optsRes.flag("ok") { return "" }
+    for z in optsRes.rows("options") {
+        if z.text("id") == zoneId { return z.text("label") }
+    }
+    return ""
+}
+
+func zoneSelectField(state: Dict<Json>, httpService: HttpHostServices) Json {
+    optsRes := getZoneOptions(state, httpService)
+    if !optsRes.flag("ok") { return optsRes }
+    return Json {
+        ok: true,
+        field: Json {
+            key: "zoneId",
+            label: "Zone",
+            kind: "select",
+            required: true,
+            options: optsRes.get("options")
+        }
+    }
+}
+
+func maintenanceFields() Json[] {
+    whenComp := Json { fieldKey: "compaction", fieldValue: "enabled" }
+    whenSnap := Json { fieldKey: "snapshotExpiration", fieldValue: "enabled" }
+    return [
+        Json {
+            key: "compaction",
+            label: "Compaction",
+            kind: "select",
+            required: false,
+            defaultValue: "enabled",
+            description: "Merge small data files into larger ones so queries read fewer files",
+            options: [
+                Json { id: "enabled", label: "Enabled" },
+                Json { id: "disabled", label: "Disabled" }
+            ]
+        },
+        Json {
+            key: "targetSizeMb",
+            label: "Target File Size",
+            kind: "select",
+            required: false,
+            defaultValue: "128",
+            showWhen: whenComp,
+            options: [
+                Json { id: "64", label: "64 MB" },
+                Json { id: "128", label: "128 MB" },
+                Json { id: "256", label: "256 MB" },
+                Json { id: "512", label: "512 MB" }
+            ]
+        },
+        Json {
+            key: "snapshotExpiration",
+            label: "Snapshot Expiration",
+            kind: "select",
+            required: false,
+            defaultValue: "disabled",
+            description: "Remove old table snapshots and the data files only they reference",
+            options: [
+                Json { id: "enabled", label: "Enabled" },
+                Json { id: "disabled", label: "Disabled" }
+            ]
+        },
+        Json {
+            key: "maxSnapshotAge",
+            label: "Max Snapshot Age (days)",
+            kind: "number",
+            required: false,
+            defaultValue: "30",
+            minValue: 1,
+            showWhen: whenSnap
+        },
+        Json {
+            key: "minSnapshotsToKeep",
+            label: "Min Snapshots to Keep",
+            kind: "number",
+            required: false,
+            defaultValue: "5",
+            minValue: 1,
+            showWhen: whenSnap
+        },
+        Json {
+            key: "maintenanceToken",
+            label: "Maintenance Token",
+            kind: "password",
+            required: false,
+            description: "API token the maintenance jobs run with (needs R2 Storage and Data Catalog write). Leave blank to use this account's token.",
+            showWhen: Json { anyOf: [whenComp, whenSnap] }
+        }
+    ]
+}
+
+func onOffOptions() Json[] {
+    return [
+        Json { id: "true", label: "Enabled" },
+        Json { id: "false", label: "Disabled" }
+    ]
+}
+
+func dataPlatformCreateConfig(state: Dict<Json>, httpService: HttpHostServices, typeId: string) Json {
+    if typeId == "basin-catalog" {
+        buckets := getUncatalogedBucketOptions(state, httpService)
+        var fields: Json[] = [
+            Json {
+                key: "bucket",
+                label: "R2 Bucket",
+                kind: "select",
+                required: true,
+                description: "Turns on the Iceberg REST catalog for this bucket. Create the bucket under R2 Buckets first if you need a new one.",
+                options: buckets
+            }
+        ]
+        for mf in maintenanceFields() { fields.push(mf) }
+        return Json { ok: true, found: true, config: Json { fields } }
+    }
+    if typeId == "basin-stream" {
+        return Json {
+            ok: true,
+            found: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "events",
+                        description: "Used as the table name in pipeline SQL (letters, digits, underscores)"
+                    },
+                    Json {
+                        key: "httpEnabled",
+                        label: "HTTP Ingest",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "true",
+                        description: "Accept events by POST to the stream's ingest endpoint",
+                        options: onOffOptions()
+                    },
+                    Json {
+                        key: "httpAuthentication",
+                        label: "Require Token on HTTP Ingest",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "true",
+                        description: "Callers must send a Cloudflare API token with Pipelines Send",
+                        showWhen: Json { fieldKey: "httpEnabled", fieldValue: "true" },
+                        options: onOffOptions()
+                    },
+                    Json {
+                        key: "corsOrigins",
+                        label: "CORS Origins",
+                        kind: "string-list",
+                        required: false,
+                        placeholder: "https://app.example.com",
+                        description: "Browser origins allowed to send events directly",
+                        showWhen: Json { fieldKey: "httpEnabled", fieldValue: "true" }
+                    },
+                    Json {
+                        key: "workerBinding",
+                        label: "Worker Binding",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "true",
+                        description: "Allow Workers to send events through a `[[pipelines]]` binding",
+                        options: onOffOptions()
+                    },
+                    Json {
+                        key: "schema",
+                        label: "Schema",
+                        kind: "code",
+                        codeLanguage: "json",
+                        required: false,
+                        placeholder: "{ \"fields\": [{ \"name\": \"user_id\", \"type\": \"string\", \"required\": true }] }",
+                        description: "Optional. Typed fields (string, int32, int64, float32, float64, bool, timestamp, json, binary, list, struct) are validated on ingest. Leave blank for an unstructured stream. Can't be changed later."
+                    }
+                ]
+            }
+        }
+    }
+    if typeId == "basin-sink" {
+        catBuckets := getCatalogBucketOptions(state, httpService)
+        buckets := getR2BucketOptions(state, httpService)
+        whenCatalog := Json { fieldKey: "type", fieldValue: "r2_data_catalog" }
+        whenR2 := Json { fieldKey: "type", fieldValue: "r2" }
+        whenParquet := Json { anyOf: [whenCatalog, Json { fieldKey: "format", fieldValue: "parquet" }] }
+        return Json {
+            ok: true,
+            found: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "events_sink" },
+                    Json {
+                        key: "type",
+                        label: "Destination",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "r2_data_catalog",
+                        options: [
+                            Json { id: "r2_data_catalog", label: "Basin Catalog table (Iceberg)" },
+                            Json { id: "r2", label: "Files in an R2 bucket" }
+                        ]
+                    },
+                    Json {
+                        key: "catalogBucket",
+                        label: "Catalog",
+                        kind: "select",
+                        required: false,
+                        description: catBuckets.length > 0 ? "A bucket with Basin Catalog enabled" : "No catalogs yet: create a Basin Catalog first",
+                        showWhen: whenCatalog,
+                        options: catBuckets
+                    },
+                    Json {
+                        key: "namespace",
+                        label: "Namespace",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "default",
+                        description: "Created if it doesn't exist",
+                        showWhen: whenCatalog
+                    },
+                    Json {
+                        key: "tableName",
+                        label: "Table",
+                        kind: "text",
+                        required: false,
+                        description: "A new table name; a sink can't write into an existing table",
+                        showWhen: whenCatalog
+                    },
+                    Json {
+                        key: "catalogToken",
+                        label: "Catalog Token",
+                        kind: "password",
+                        required: false,
+                        description: "API token the sink writes with (needs R2 Storage and Data Catalog write). Leave blank to use this account's token.",
+                        showWhen: whenCatalog
+                    },
+                    Json {
+                        key: "bucket",
+                        label: "R2 Bucket",
+                        kind: "select",
+                        required: false,
+                        showWhen: whenR2,
+                        options: buckets
+                    },
+                    Json {
+                        key: "path",
+                        label: "Path Prefix",
+                        kind: "text",
+                        required: false,
+                        placeholder: "analytics/events",
+                        showWhen: whenR2
+                    },
+                    Json {
+                        key: "partitioning",
+                        label: "Partitioning",
+                        kind: "text",
+                        required: false,
+                        defaultValue: "year=%Y/month=%m/day=%d",
+                        description: "strftime pattern for the directory each file lands in",
+                        showWhen: whenR2
+                    },
+                    Json {
+                        key: "format",
+                        label: "File Format",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "parquet",
+                        showWhen: whenR2,
+                        options: [
+                            Json { id: "parquet", label: "Parquet" },
+                            Json { id: "json", label: "JSON (newline-delimited)" }
+                        ]
+                    },
+                    Json {
+                        key: "accessKeyId",
+                        label: "R2 Access Key ID",
+                        kind: "text",
+                        required: false,
+                        description: "Leave both R2 credentials blank to derive them from this account's API token (it needs R2 Storage write).",
+                        showWhen: whenR2
+                    },
+                    Json {
+                        key: "secretAccessKey",
+                        label: "R2 Secret Access Key",
+                        kind: "password",
+                        required: false,
+                        showWhen: whenR2
+                    },
+                    Json {
+                        key: "compression",
+                        label: "Compression",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "zstd",
+                        showWhen: whenParquet,
+                        options: [
+                            Json { id: "zstd", label: "zstd" },
+                            Json { id: "snappy", label: "Snappy" },
+                            Json { id: "gzip", label: "gzip" },
+                            Json { id: "lz4", label: "LZ4" },
+                            Json { id: "uncompressed", label: "Uncompressed" }
+                        ]
+                    },
+                    Json {
+                        key: "rollIntervalSeconds",
+                        label: "Roll Interval (seconds)",
+                        kind: "number",
+                        required: false,
+                        defaultValue: "300",
+                        minValue: 10,
+                        description: "How often a new file is written. Catalog sinks need at least 60 so writes don't conflict with compaction."
+                    },
+                    Json {
+                        key: "rollSizeMb",
+                        label: "Roll Size (MB)",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        description: "Start a new file once the current one reaches this size"
+                    }
+                ]
+            }
+        }
+    }
+    if typeId == "basin-pipeline" {
+        opts := getStreamAndSinkOptions(state, httpService)
+        var sOpts: Json[] = []
+        for s in opts.rows("streams") { sOpts.push(Json { id: s.asText(), label: s.asText() }) }
+        var kOpts: Json[] = []
+        for s in opts.rows("sinks") { kOpts.push(Json { id: s.asText(), label: s.asText() }) }
+        return Json {
+            ok: true,
+            found: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "events_pipeline" },
+                    Json {
+                        key: "stream",
+                        label: "Source Stream",
+                        kind: "select",
+                        required: false,
+                        description: sOpts.length > 0 ? "Where events come from" : "No streams yet: create a Basin Stream first",
+                        options: sOpts
+                    },
+                    Json {
+                        key: "sink",
+                        label: "Destination Sink",
+                        kind: "select",
+                        required: false,
+                        description: kOpts.length > 0 ? "Where results are written" : "No sinks yet: create a Basin Sink first",
+                        options: kOpts
+                    },
+                    Json {
+                        key: "sql",
+                        label: "SQL",
+                        kind: "code",
+                        codeLanguage: "sql",
+                        required: false,
+                        placeholder: "INSERT INTO my_sink SELECT * FROM my_stream WHERE event_type = 'purchase'",
+                        description: "Optional. Leave blank to copy every event from the stream to the sink unchanged. Can't be edited after creation."
+                    }
+                ]
+            }
+        }
+    }
+    return Json { ok: true, found: false }
+}
+
+export func getCloudflareCreateConfig(state: Dict<Json>, httpService: HttpHostServices, typeId: string, parentResourceId: string) Json {
+    dp := dataPlatformCreateConfig(state, httpService, typeId)
+    if dp.flag("found") { return Json { ok: true, config: dp.get("config") } }
+
+    if typeId == "zone" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Domain Name",
+                        kind: "text",
+                        required: true,
+                        description: "The domain name to add to Cloudflare (e.g. example.com)"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "dns-record" {
+        var fields: Json[] = []
+        zoneSuffix := resolveZoneSuffix(state, httpService, parentResourceId)
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        fields.push(Json {
+            key: "type",
+            label: "Record Type",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "A", label: "A" },
+                Json { id: "AAAA", label: "AAAA" },
+                Json { id: "CNAME", label: "CNAME" },
+                Json { id: "MX", label: "MX" },
+                Json { id: "TXT", label: "TXT" },
+                Json { id: "NS", label: "NS" },
+                Json { id: "SRV", label: "SRV" },
+                Json { id: "CAA", label: "CAA" }
+            ]
+        })
+        if zoneSuffix != "" {
+            fields.push(Json {
+                key: "name",
+                label: "Name",
+                required: true,
+                kind: "hostname",
+                hostnameSuffix: zoneSuffix,
+                description: "Subdomain. Leave blank for the root domain."
+            })
+        } else {
+            fields.push(Json {
+                key: "name",
+                label: "Name",
+                required: true,
+                kind: "text",
+                description: "Record name (e.g. \"@\" for root, \"www\" for subdomain)"
+            })
+        }
+        for cf in dnsContentField(Json { key: "content", label: "Content", placeholder: "IP address, hostname, or text value" }) {
+            fields.push(cf)
+        }
+        fields.push(Json {
+            key: "ttl",
+            label: "TTL",
+            kind: "select",
+            required: false,
+            defaultValue: "1",
+            options: [
+                Json { id: "1", label: "Auto" },
+                Json { id: "60", label: "1 minute" },
+                Json { id: "300", label: "5 minutes" },
+                Json { id: "600", label: "10 minutes" },
+                Json { id: "3600", label: "1 hour" },
+                Json { id: "86400", label: "1 day" }
+            ]
+        })
+        fields.push(Json {
+            key: "proxied",
+            label: "Proxied",
+            kind: "select",
+            required: false,
+            defaultValue: "false",
+            options: [
+                Json { id: "true", label: "Proxied (orange cloud)" },
+                Json { id: "false", label: "DNS Only (gray cloud)" }
+            ]
+        })
+        fields.push(Json {
+            key: "priority",
+            label: "Priority",
+            kind: "number",
+            required: false,
+            description: "Required for MX and SRV records",
+            showWhen: Json { fieldKey: "type", fieldValue: "MX" },
+            minValue: 0,
+            maxValue: 65535
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    if typeId == "r2-bucket" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Bucket Name",
+                        kind: "text",
+                        required: true,
+                        description: "Globally unique bucket name (lowercase, hyphens, 3-63 chars)"
+                    },
+                    Json {
+                        key: "locationHint",
+                        label: "Location Hint",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "", label: "Automatic" },
+                            Json { id: "wnam", label: "Western North America" },
+                            Json { id: "enam", label: "Eastern North America" },
+                            Json { id: "weur", label: "Western Europe" },
+                            Json { id: "eeur", label: "Eastern Europe" },
+                            Json { id: "apac", label: "Asia-Pacific" },
+                            Json { id: "oc", label: "Oceania" }
+                        ]
+                    },
+                    Json {
+                        key: "storageClass",
+                        label: "Default Storage Class",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "Standard",
+                        description: "Infrequent Access costs less to store but bills per-GB retrieval and has a 30-day minimum storage duration. You can change this later.",
+                        options: [
+                            Json { id: "Standard", label: "Standard" },
+                            Json { id: "InfrequentAccess", label: "Infrequent Access" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "kv-namespace" {
+        return Json { ok: true, config: Json { fields: [Json { key: "title", label: "Namespace Title", kind: "text", required: true }] } }
+    }
+    if typeId == "d1-database" {
+        return Json { ok: true, config: Json { fields: [Json { key: "name", label: "Database Name", kind: "text", required: true }] } }
+    }
+    if typeId == "queue" {
+        return Json { ok: true, config: Json { fields: [Json { key: "queue_name", label: "Queue Name", kind: "text", required: true }] } }
+    }
+    if typeId == "hyperdrive" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "host", label: "Origin Host", kind: "text", required: true, description: "Hostname of the database server" },
+                    Json { key: "port", label: "Origin Port", kind: "number", required: true, defaultValue: "5432", minValue: 1, maxValue: 65535 },
+                    Json {
+                        key: "scheme",
+                        label: "Protocol",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "postgres",
+                        options: [
+                            Json { id: "postgres", label: "PostgreSQL" },
+                            Json { id: "mysql", label: "MySQL" }
+                        ]
+                    },
+                    Json { key: "database", label: "Database Name", kind: "text", required: true },
+                    Json { key: "user", label: "Username", kind: "text", required: true },
+                    Json { key: "password", label: "Password", kind: "password", required: true }
+                ]
+            }
+        }
+    }
+    if typeId == "tunnel" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [Json { key: "name", label: "Tunnel Name", kind: "text", required: true, description: "A descriptive name for the tunnel" }]
+            }
+        }
+    }
+    if typeId == "worker-route" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        zoneSuffix := resolveZoneSuffix(state, httpService, parentResourceId)
+        if zoneSuffix != "" {
+            fields.push(Json { key: "pattern", label: "Route Pattern", required: true, description: "URL pattern (e.g. example.com/path/*)", kind: "hostname", hostnameSuffix: zoneSuffix, hostnamePath: true })
+        } else {
+            fields.push(Json { key: "pattern", label: "Route Pattern", required: true, description: "URL pattern (e.g. example.com/path/*)", kind: "text" })
+        }
+        fields.push(Json {
+            key: "scriptName",
+            label: "Worker Script",
+            kind: "resource-picker",
+            required: true,
+            description: "Worker script to route to",
+            associationSources: [Json { pluginId: "cloudflare", resourceTypeId: "worker", outputKey: "workerName" }]
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "page-rule" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        fields.push(Json { key: "urlPattern", label: "URL Pattern", kind: "text", required: true, description: "URL pattern to match (e.g. *example.com/images/*)" })
+        fields.push(Json {
+            key: "action",
+            label: "Action",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "forwarding_url", label: "Forwarding URL" },
+                Json { id: "always_use_https", label: "Always Use HTTPS" },
+                Json { id: "cache_level", label: "Cache Level" },
+                Json { id: "ssl", label: "SSL" },
+                Json { id: "browser_cache_ttl", label: "Browser Cache TTL" },
+                Json { id: "security_level", label: "Security Level" }
+            ]
+        })
+        fields.push(Json { key: "actionValue", label: "Action Value", kind: "text", required: false, description: "Value for the action (e.g. URL for forwarding, cache level)" })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "firewall-rule" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        fields.push(Json { key: "description", label: "Description", kind: "text", required: false, description: "A human-readable description for this rule" })
+        fields.push(Json { key: "expression", label: "Expression", kind: "text", required: true, description: "Firewall expression (e.g. ip.src eq 1.2.3.4)" })
+        fields.push(Json {
+            key: "action",
+            label: "Action",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "block", label: "Block" },
+                Json { id: "challenge", label: "Challenge" },
+                Json { id: "js_challenge", label: "JS Challenge" },
+                Json { id: "managed_challenge", label: "Managed Challenge" },
+                Json { id: "allow", label: "Allow" },
+                Json { id: "log", label: "Log" },
+                Json { id: "skip", label: "Skip" }
+            ]
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "custom-hostname" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        fields.push(Json { key: "hostname", label: "Hostname", kind: "text", required: true, description: "The custom hostname to add (e.g. app.customer.com)" })
+        fields.push(Json {
+            key: "sslMethod",
+            label: "SSL Validation Method",
+            kind: "select",
+            required: true,
+            defaultValue: "http",
+            options: [
+                Json { id: "http", label: "HTTP" },
+                Json { id: "txt", label: "TXT (DNS)" },
+                Json { id: "email", label: "Email" }
+            ]
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "email-routing-rule" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        fields.push(Json { key: "name", label: "Rule Name", kind: "text", required: false, description: "A descriptive name for the rule" })
+        fields.push(Json {
+            key: "matcherField",
+            label: "Match Field",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "to", label: "Recipient (To)" },
+                Json { id: "from", label: "Sender (From)" }
+            ]
+        })
+        fields.push(Json { key: "matcherValue", label: "Match Value", kind: "text", required: true, description: "Email address to match" })
+        fields.push(Json {
+            key: "actionType",
+            label: "Action",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "forward", label: "Forward to" },
+                Json { id: "worker", label: "Send to Worker" },
+                Json { id: "drop", label: "Drop" }
+            ]
+        })
+        fields.push(Json { key: "actionValue", label: "Action Value", kind: "text", required: false, description: "Destination email address (for forward) or Worker name" })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "waiting-room" {
+        var fields: Json[] = []
+        zoneSuffix := resolveZoneSuffix(state, httpService, parentResourceId)
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        fields.push(Json { key: "name", label: "Name", kind: "text", required: true, description: "Unique name for the waiting room" })
+        if zoneSuffix != "" {
+            fields.push(Json { key: "host", label: "Host", required: true, description: "Hostname to apply the waiting room to", kind: "hostname", hostnameSuffix: zoneSuffix })
+        } else {
+            fields.push(Json { key: "host", label: "Host", required: true, description: "Hostname to apply the waiting room to", kind: "text" })
+        }
+        fields.push(Json { key: "totalActiveUsers", label: "Total Active Users", kind: "number", required: true, description: "Maximum number of active users allowed", minValue: 200, maxValue: 2147483647 })
+        fields.push(Json { key: "newUsersPerMinute", label: "New Users Per Minute", kind: "number", required: true, description: "Rate of new users admitted per minute", minValue: 200, maxValue: 2147483647 })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "ssl-certificate" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        fields.push(Json { key: "certificate", label: "Certificate (PEM)", kind: "text", required: true, description: "The PEM-encoded SSL certificate" })
+        fields.push(Json { key: "privateKey", label: "Private Key (PEM)", kind: "text", required: true, description: "The PEM-encoded private key" })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "logpush-job" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        fields.push(Json { key: "destinationConf", label: "Destination", kind: "text", required: true, description: "Destination URL (e.g. s3://bucket/path?region=us-east-1)" })
+        fields.push(Json {
+            key: "dataset",
+            label: "Dataset",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "http_requests", label: "HTTP Requests" },
+                Json { id: "firewall_events", label: "Firewall Events" },
+                Json { id: "spectrum_events", label: "Spectrum Events" },
+                Json { id: "nel_reports", label: "NEL Reports" },
+                Json { id: "dns_logs", label: "DNS Logs" }
+            ]
+        })
+        fields.push(Json { key: "name", label: "Job Name", kind: "text", required: false, description: "Optional name for the logpush job" })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "access-application" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Application Name", kind: "text", required: true, description: "Name for the Access application" },
+                    Json { key: "domain", label: "Application Domain", kind: "text", required: true, description: "Domain the application is available on (e.g. app.example.com)" },
+                    Json {
+                        key: "type",
+                        label: "Application Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "self_hosted",
+                        options: [
+                            Json { id: "self_hosted", label: "Self-Hosted" },
+                            Json { id: "saas", label: "SaaS" },
+                            Json { id: "ssh", label: "SSH" },
+                            Json { id: "vnc", label: "VNC" },
+                            Json { id: "bookmark", label: "Bookmark" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+    if typeId == "access-policy" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            appOptsRes := getAccessAppOptions(state, httpService)
+            if !appOptsRes.flag("ok") { return appOptsRes }
+            fields.push(Json { key: "appId", label: "Access Application", kind: "select", required: true, options: appOptsRes.get("options") })
+        }
+        fields.push(Json { key: "name", label: "Policy Name", kind: "text", required: true, description: "Name for the policy" })
+        fields.push(Json {
+            key: "decision",
+            label: "Decision",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "allow", label: "Allow" },
+                Json { id: "deny", label: "Deny" },
+                Json { id: "non_identity", label: "Non-Identity" },
+                Json { id: "bypass", label: "Bypass" }
+            ]
+        })
+        fields.push(Json {
+            key: "includeEmail",
+            label: "Include Emails",
+            kind: "string-list",
+            required: true,
+            placeholder: "user@example.com or @example.com",
+            addLabel: "+ Add email or domain",
+            description: "A bare address (user@example.com) matches that user; a leading @ (@example.com) matches everyone at that domain."
+        })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "load-balancer" {
+        var fields: Json[] = []
+        zoneSuffix := resolveZoneSuffix(state, httpService, parentResourceId)
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        if zoneSuffix != "" {
+            fields.push(Json { key: "name", label: "Name", required: true, description: "DNS name for the load balancer", kind: "hostname", hostnameSuffix: zoneSuffix })
+        } else {
+            fields.push(Json { key: "name", label: "Name", required: true, description: "DNS name for the load balancer", kind: "text" })
+        }
+        fields.push(Json { key: "fallbackPool", label: "Fallback Pool ID", kind: "text", required: true, description: "Pool ID to use when all other pools are unhealthy" })
+        fields.push(Json { key: "defaultPools", label: "Default Pool IDs", kind: "string-list", required: true, placeholder: "pool ID", addLabel: "+ Add pool", description: "Pool IDs to use for default traffic" })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "spectrum-application" {
+        var fields: Json[] = []
+        zoneSuffix := resolveZoneSuffix(state, httpService, parentResourceId)
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        fields.push(Json {
+            key: "protocol",
+            label: "Protocol",
+            kind: "select",
+            required: true,
+            options: [
+                Json { id: "tcp/22", label: "TCP/22 (SSH)" },
+                Json { id: "tcp/80", label: "TCP/80 (HTTP)" },
+                Json { id: "tcp/443", label: "TCP/443 (HTTPS)" },
+                Json { id: "tcp/3389", label: "TCP/3389 (RDP)" },
+                Json { id: "tcp/8080", label: "TCP/8080" },
+                Json { id: "udp/53", label: "UDP/53 (DNS)" }
+            ]
+        })
+        if zoneSuffix != "" {
+            fields.push(Json { key: "dns", label: "DNS Name", required: true, description: "Subdomain for the Spectrum app", kind: "hostname", hostnameSuffix: zoneSuffix })
+        } else {
+            fields.push(Json { key: "dns", label: "DNS Name", required: true, description: "Subdomain for the Spectrum app", kind: "text" })
+        }
+        fields.push(Json { key: "originDirect", label: "Origin Direct", kind: "string-list", required: true, placeholder: "203.0.113.1:22", addLabel: "+ Add origin", description: "Origin addresses in IP:port format (e.g. 203.0.113.1:22)" })
+        fields.push(Json { key: "ipFirewall", label: "IP Firewall", kind: "select", required: false, options: onOffOptions(), defaultValue: "false" })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "ip-access-rule" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        fields.push(Json {
+            key: "mode",
+            label: "Action",
+            kind: "select",
+            required: true,
+            defaultValue: "block",
+            options: [
+                Json { id: "block", label: "Block" },
+                Json { id: "challenge", label: "Interactive Challenge" },
+                Json { id: "js_challenge", label: "JS Challenge" },
+                Json { id: "managed_challenge", label: "Managed Challenge" },
+                Json { id: "whitelist", label: "Allow (whitelist)" }
+            ]
+        })
+        fields.push(Json {
+            key: "target",
+            label: "Match Type",
+            kind: "select",
+            required: true,
+            defaultValue: "ip",
+            options: [
+                Json { id: "ip", label: "IP address" },
+                Json { id: "ip_range", label: "IP range (CIDR)" },
+                Json { id: "asn", label: "ASN" },
+                Json { id: "country", label: "Country" }
+            ]
+        })
+        fields.push(Json { key: "value", label: "Value", kind: "text", required: true, description: "e.g. 203.0.113.1, 203.0.113.0/24, AS13335, or a 2-letter country code" })
+        fields.push(Json { key: "notes", label: "Notes", kind: "text", required: false, description: "Optional description for this rule" })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "rate-limit-rule" || typeId == "redirect-rule" || typeId == "cache-rule" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        fields.push(Json { key: "description", label: "Description", kind: "text", required: false, description: "A human-readable name for this rule" })
+        fields.push(Json { key: "expression", label: "Expression", kind: "text", required: true, description: "Rules-language match expression (e.g. http.request.uri.path eq \"/old\")" })
+        if typeId == "rate-limit-rule" {
+            fields.push(Json { key: "requestsPerPeriod", label: "Requests", kind: "number", required: true, defaultValue: "100", minValue: 1, description: "Max requests allowed per period before the action fires" })
+            fields.push(Json {
+                key: "period",
+                label: "Period",
+                kind: "select",
+                required: true,
+                defaultValue: "60",
+                options: [
+                    Json { id: "10", label: "10 seconds" },
+                    Json { id: "60", label: "1 minute" },
+                    Json { id: "120", label: "2 minutes" },
+                    Json { id: "300", label: "5 minutes" },
+                    Json { id: "600", label: "10 minutes" },
+                    Json { id: "3600", label: "1 hour" }
+                ]
+            })
+            fields.push(Json { key: "characteristics", label: "Counting characteristics", kind: "string-list", required: false, defaultValue: "ip.src", placeholder: "ip.src", addLabel: "+ Add characteristic", description: "Counting keys (e.g. ip.src, http.request.headers)" })
+            fields.push(Json {
+                key: "action",
+                label: "Action",
+                kind: "select",
+                required: true,
+                defaultValue: "block",
+                options: [
+                    Json { id: "block", label: "Block" },
+                    Json { id: "managed_challenge", label: "Managed Challenge" },
+                    Json { id: "js_challenge", label: "JS Challenge" },
+                    Json { id: "challenge", label: "Interactive Challenge" },
+                    Json { id: "log", label: "Log" }
+                ]
+            })
+        } else if typeId == "redirect-rule" {
+            fields.push(Json { key: "target", label: "Target URL", kind: "text", required: true, description: "Destination URL to redirect to (e.g. https://example.com/new)" })
+            fields.push(Json {
+                key: "statusCode",
+                label: "Status Code",
+                kind: "select",
+                required: true,
+                defaultValue: "301",
+                options: [
+                    Json { id: "301", label: "301 Moved Permanently" },
+                    Json { id: "302", label: "302 Found" },
+                    Json { id: "307", label: "307 Temporary Redirect" },
+                    Json { id: "308", label: "308 Permanent Redirect" }
+                ]
+            })
+            fields.push(Json {
+                key: "preserveQuery",
+                label: "Preserve Query String",
+                kind: "select",
+                required: false,
+                defaultValue: "true",
+                options: [
+                    Json { id: "true", label: "Yes" },
+                    Json { id: "false", label: "No" }
+                ]
+            })
+        } else {
+            fields.push(Json {
+                key: "cache",
+                label: "Cache Eligibility",
+                kind: "select",
+                required: true,
+                defaultValue: "true",
+                options: [
+                    Json { id: "true", label: "Eligible for cache" },
+                    Json { id: "false", label: "Bypass cache" }
+                ]
+            })
+            fields.push(Json {
+                key: "edgeTtl",
+                label: "Edge TTL (seconds)",
+                kind: "number",
+                required: false,
+                minValue: 0,
+                description: "Override edge cache TTL (leave blank to respect origin headers)",
+                showWhen: Json { fieldKey: "cache", fieldValue: "true" }
+            })
+        }
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "worker" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Worker Name", kind: "text", required: true, description: "Script name for the worker" },
+                    Json {
+                        key: "script",
+                        label: "Script Content",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "export default {\n  async fetch(request) {\n    return new Response(\"Hello World!\");\n  }\n};",
+                        description: "Worker script (ES module format)"
+                    },
+                    Json {
+                        key: "compatibilityDate",
+                        label: "Compatibility Date",
+                        kind: "datetime",
+                        datetimeMode: "date",
+                        required: false,
+                        defaultValue: substring(nowIso(), 0, 10)
+                    }
+                ]
+            }
+        }
+    }
+    if typeId == "turnstile-widget" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, description: "A human-readable label for this widget" },
+                    Json { key: "domains", label: "Domains", kind: "string-list", required: false, placeholder: "example.com", addLabel: "+ Add domain", description: "Hostnames allowed to use this widget" },
+                    Json {
+                        key: "mode",
+                        label: "Widget Mode",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "managed",
+                        options: [
+                            Json { id: "managed", label: "Managed (recommended)" },
+                            Json { id: "non-interactive", label: "Non-interactive" },
+                            Json { id: "invisible", label: "Invisible" }
+                        ]
+                    }
+                ]
+            }
+        }
+    }
+    if typeId == "healthcheck" {
+        var fields: Json[] = []
+        if parentResourceId == "" {
+            zf := zoneSelectField(state, httpService)
+            if !zf.flag("ok") { return zf }
+            fields.push(zf.get("field"))
+        }
+        fields.push(Json { key: "name", label: "Name", kind: "text", required: true, description: "A name for this health check" })
+        fields.push(Json { key: "address", label: "Address", kind: "text", required: true, description: "Hostname or IP address to monitor (e.g. origin.example.com)" })
+        fields.push(Json {
+            key: "type",
+            label: "Protocol",
+            kind: "select",
+            required: false,
+            defaultValue: "HTTPS",
+            options: [
+                Json { id: "HTTPS", label: "HTTPS" },
+                Json { id: "HTTP", label: "HTTP" },
+                Json { id: "TCP", label: "TCP" }
+            ]
+        })
+        fields.push(Json { key: "path", label: "Path", kind: "text", required: false, defaultValue: "/", description: "Request path (HTTP/HTTPS only)", showWhen: Json { fieldKey: "type", fieldValue: "HTTPS" } })
+        fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+        return Json { ok: true, config: Json { fields } }
+    }
+    if typeId == "notification-policy" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, description: "A name for this notification policy" },
+                    Json {
+                        key: "alertType",
+                        label: "Alert Type",
+                        kind: "select",
+                        required: true,
+                        defaultValue: "universal_ssl_event_type",
+                        options: [
+                            Json { id: "universal_ssl_event_type", label: "Universal SSL event" },
+                            Json { id: "dedicated_ssl_certificate_event_type", label: "Advanced certificate event" },
+                            Json { id: "health_check_status_notification", label: "Health check status change" },
+                            Json { id: "load_balancing_health_alert", label: "Load balancing health alert" },
+                            Json { id: "http_alert_origin_error", label: "Origin error rate alert" },
+                            Json { id: "http_alert_edge_error", label: "Edge error rate alert" },
+                            Json { id: "dos_attack_l7", label: "HTTP DDoS attack" },
+                            Json { id: "billing_usage_alert", label: "Billing usage alert" },
+                            Json { id: "expiring_service_token_alert", label: "Expiring service token" },
+                            Json { id: "failing_logpush_job_disabled_alert", label: "Failing Logpush job disabled" }
+                        ]
+                    },
+                    Json { key: "email", label: "Notify Emails", kind: "string-list", required: true, placeholder: "ops@example.com", addLabel: "+ Add email", description: "Email addresses to notify" },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+    if typeId == "vectorize-index" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, description: "Index name (lowercase letters, numbers, hyphens)" },
+                    Json { key: "dimensions", label: "Dimensions", kind: "number", required: true, defaultValue: "768", description: "Vector dimensionality (must match your embedding model)", minValue: 1, maxValue: 1536 },
+                    Json {
+                        key: "metric",
+                        label: "Distance Metric",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "cosine",
+                        options: [
+                            Json { id: "cosine", label: "Cosine" },
+                            Json { id: "euclidean", label: "Euclidean" },
+                            Json { id: "dot-product", label: "Dot product" }
+                        ]
+                    },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+    if typeId == "secrets-store-secret" {
+        storeOptsRes := getSecretStoreOptions(state, httpService)
+        if !storeOptsRes.flag("ok") { return storeOptsRes }
+        var policies: Json[] = []
+        for sc in secretScopesList() {
+            policies.push(Json { id: sc.text("id"), label: sc.text("label") })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "storeId", label: "Store", kind: "select", required: true, options: storeOptsRes.get("options"), description: "The account's Secrets Store. If the account has none yet, Infrawrench creates one." },
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "OPENAI_API_KEY", description: "Secret name, referenced from Worker bindings" },
+                    Json { key: "value", label: "Value", kind: "password", required: true, description: "Up to 64 KiB. Cloudflare never shows it again after it is saved." },
+                    Json { key: "scopes", label: "Usable By", kind: "policy-picker", required: true, description: "Services allowed to read this secret", policies },
+                    Json { key: "comment", label: "Comment", kind: "text", required: false }
+                ]
+            }
+        }
+    }
+    if typeId == "ai-gateway" {
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "id", label: "Gateway ID", kind: "text", required: true, description: "Gateway slug (lowercase letters, numbers, hyphens), used in the gateway URL" },
+                    Json { key: "collectLogs", label: "Collect Logs", kind: "select", required: false, defaultValue: "true", description: "Store request/response logs for analytics and debugging", options: onOffOptions() },
+                    Json { key: "cacheTtl", label: "Cache TTL (seconds)", kind: "number", required: false, description: "How long to cache identical requests. Leave blank to disable caching.", minValue: 0 },
+                    Json { key: "cacheInvalidateOnUpdate", label: "Invalidate Cache on Update", kind: "select", required: false, defaultValue: "false", options: onOffOptions() },
+                    Json { key: "rateLimitingLimit", label: "Rate Limit (requests)", kind: "number", required: false, description: "Max requests per window. Leave blank for no rate limit.", minValue: 0 },
+                    Json { key: "rateLimitingInterval", label: "Rate Limit Window (seconds)", kind: "number", required: false, minValue: 0 },
+                    Json {
+                        key: "rateLimitingTechnique",
+                        label: "Rate Limit Technique",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "fixed",
+                        showWhen: Json { fieldKey: "rateLimitingLimit", fieldValuesNot: [""] },
+                        options: [
+                            Json { id: "fixed", label: "Fixed window" },
+                            Json { id: "sliding", label: "Sliding window" }
+                        ]
+                    },
+                    Json { key: "authentication", label: "Authenticated Gateway", kind: "select", required: false, defaultValue: "false", description: "Require a Cloudflare token on every request to the gateway", options: onOffOptions() },
+                    Json { key: "logpush", label: "Logpush", kind: "select", required: false, defaultValue: "false", description: "Forward gateway logs to a Logpush destination", options: onOffOptions() }
+                ]
+            }
+        }
+    }
+    return Json { ok: false, error: "Cloudflare plugin: getCreateConfig not supported for type \"" + typeId + "\"" }
+}

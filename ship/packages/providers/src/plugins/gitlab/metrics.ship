@@ -1,0 +1,270 @@
+import { jsonValue } from "std/json"
+import { floor, ceil, round, min, max, finite } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { environmentFilter, glGetAll, glGetJobPages, glGraphql } from "./api"
+
+const DAY_MS = 24 * 60 * 60 * 1000
+const HOUR_MS = 60 * 60 * 1000
+const MAX_JOB_PAGES = 10
+
+export func defaultMetricsWindowMs() number {
+    return 30 * DAY_MS
+}
+
+export func rangeOrDefault(timeRange: Json, windowMs: number) Json {
+    if timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    win := windowMs > 0 ? windowMs : defaultMetricsWindowMs()
+    return Json { startMs: endMs - win, endMs }
+}
+
+export func bucketSize(timeRange: Json) number {
+    return timeRange.num("endMs") - timeRange.num("startMs") <= 2 * DAY_MS ? HOUR_MS : DAY_MS
+}
+
+export func percentile(values: number[], p: number) Json {
+    if values.length == 0 { return jsonValue(null) }
+    ordered := sorted(values, (a: number, b: number) => a - b)
+    rank := min(ordered.length - 1, max(0, ceil((p / 100) * ordered.length) - 1))
+    return jsonValue(ordered[rank])
+}
+
+func groupByBucket(items: Json[], atKey: string, fallbackKey: string, size: number, timeRange: Json) Json[] {
+    startMs := timeRange.num("startMs")
+    endMs := timeRange.num("endMs")
+    buckets := dict<Json[]>()
+    var keys: number[] = []
+    for item in items {
+        var raw = item.text(atKey)
+        if raw == "" && fallbackKey != "" {
+            raw = item.text(fallbackKey)
+        }
+        if raw == "" { continue }
+        t := isoMillis(raw)
+        if !finite(t) || t < startMs || t > endMs { continue }
+        b := floor(t / size) * size
+        bKey := "" + b
+        if !buckets.has(bKey) {
+            keys.push(b)
+            buckets.put(bKey, [item])
+        } else {
+            arr := buckets.getOr(bKey, [])
+            arr.push(item)
+            buckets.put(bKey, arr)
+        }
+    }
+    orderedKeys := sorted(keys, (a: number, b: number) => a - b)
+    var out: Json[] = []
+    for k in orderedKeys {
+        out.push(Json { timestamp: k, items: buckets.getOr("" + k, []) })
+    }
+    return out
+}
+
+export func pipelineSeries(pipelines: Json[], timeRange: Json) Json[] {
+    size := bucketSize(timeRange)
+    var runPts: Json[] = []
+    var failPts: Json[] = []
+    var succPts: Json[] = []
+    for entry in groupByBucket(pipelines, "created_at", "", size, timeRange) {
+        bucketTs := entry.num("timestamp")
+        items := entry.rows("items")
+        runPts.push(Json { timestamp: bucketTs, value: items.length })
+        var failCount = 0
+        var doneCount = 0
+        var okCount = 0
+        for p in items {
+            st := p.text("status")
+            if st == "failed" {
+                failCount = failCount + 1
+                doneCount = doneCount + 1
+            } else if st == "success" {
+                doneCount = doneCount + 1
+                okCount = okCount + 1
+            }
+        }
+        failPts.push(Json { timestamp: bucketTs, value: failCount })
+        if doneCount > 0 {
+            succPts.push(Json { timestamp: bucketTs, value: round((okCount / doneCount) * 1000) / 10 })
+        }
+    }
+    var out: Json[] = []
+    if runPts.length > 0 { out.push(Json { label: "Pipelines", unit: "pipelines", points: runPts }) }
+    if failPts.length > 0 { out.push(Json { label: "Failed pipelines", unit: "pipelines", points: failPts }) }
+    if succPts.length > 0 { out.push(Json { label: "Pipeline success rate", unit: "%", points: succPts }) }
+    return out
+}
+
+export func jobSeries(jobs: Json[], timeRange: Json, prefix: string) Json[] {
+    size := bucketSize(timeRange)
+    var countPts: Json[] = []
+    var failPts: Json[] = []
+    var p50Pts: Json[] = []
+    var p95Pts: Json[] = []
+    var q50Pts: Json[] = []
+    var q95Pts: Json[] = []
+    for entry in groupByBucket(jobs, "created_at", "", size, timeRange) {
+        bucketTs := entry.num("timestamp")
+        items := entry.rows("items")
+        countPts.push(Json { timestamp: bucketTs, value: items.length })
+        var failCount = 0
+        var durations: number[] = []
+        var queues: number[] = []
+        for j in items {
+            if j.text("status") == "failed" && !j.flag("allow_failure") {
+                failCount = failCount + 1
+            }
+            durVal := j.get("duration")
+            if durVal.kind() == "number" && finite(durVal.asNum()) {
+                durations.push(durVal.asNum())
+            }
+            qVal := j.get("queued_duration")
+            if qVal.kind() == "number" && finite(qVal.asNum()) {
+                queues.push(qVal.asNum())
+            }
+        }
+        failPts.push(Json { timestamp: bucketTs, value: failCount })
+        a := percentile(durations, 50)
+        b := percentile(durations, 95)
+        c := percentile(queues, 50)
+        d := percentile(queues, 95)
+        if a.kind() == "number" { p50Pts.push(Json { timestamp: bucketTs, value: round(a.asNum() * 10) / 10 }) }
+        if b.kind() == "number" { p95Pts.push(Json { timestamp: bucketTs, value: round(b.asNum() * 10) / 10 }) }
+        if c.kind() == "number" { q50Pts.push(Json { timestamp: bucketTs, value: round(c.asNum() * 10) / 10 }) }
+        if d.kind() == "number" { q95Pts.push(Json { timestamp: bucketTs, value: round(d.asNum() * 10) / 10 }) }
+    }
+    var out: Json[] = []
+    if countPts.length > 0 { out.push(Json { label: prefix + "Jobs", unit: "jobs", points: countPts }) }
+    if failPts.length > 0 { out.push(Json { label: prefix + "Failed jobs", unit: "jobs", points: failPts }) }
+    if p50Pts.length > 0 { out.push(Json { label: prefix + "Job duration p50", unit: "s", points: p50Pts }) }
+    if p95Pts.length > 0 { out.push(Json { label: prefix + "Job duration p95", unit: "s", points: p95Pts }) }
+    if q50Pts.length > 0 { out.push(Json { label: prefix + "Queue time p50", unit: "s", points: q50Pts }) }
+    if q95Pts.length > 0 { out.push(Json { label: prefix + "Queue time p95", unit: "s", points: q95Pts }) }
+    return out
+}
+
+export func deploymentSeries(deployments: Json[], timeRange: Json) Json[] {
+    size := bucketSize(timeRange)
+    var okPts: Json[] = []
+    var badPts: Json[] = []
+    var hasOk = false
+    var hasBad = false
+    for entry in groupByBucket(deployments, "finished_at", "created_at", size, timeRange) {
+        bucketTs := entry.num("timestamp")
+        items := entry.rows("items")
+        var okCount = 0
+        var badCount = 0
+        for d in items {
+            st := d.text("status")
+            if st == "success" { okCount = okCount + 1 }
+            if st == "failed" { badCount = badCount + 1 }
+        }
+        if okCount > 0 { hasOk = true }
+        if badCount > 0 { hasBad = true }
+        okPts.push(Json { timestamp: bucketTs, value: okCount })
+        badPts.push(Json { timestamp: bucketTs, value: badCount })
+    }
+    var out: Json[] = []
+    if hasOk { out.push(Json { label: "Successful deployments", unit: "deployments", points: okPts }) }
+    if hasBad { out.push(Json { label: "Failed deployments", unit: "deployments", points: badPts }) }
+    return out
+}
+
+export func computeMinutesSeries(nodes: Json[], timeRange: Json) Json[] {
+    startMs := timeRange.num("startMs")
+    endMs := timeRange.num("endMs")
+    var minPts: Json[] = []
+    var sharedPts: Json[] = []
+    for n in nodes {
+        monthIso := n.text("monthIso8601")
+        if monthIso == "" { continue }
+        t := isoMillis(monthIso)
+        if !finite(t) { continue }
+        if t > endMs || t + 31 * DAY_MS < startMs { continue }
+        if n.get("minutes").kind() == "number" {
+            minPts.push(Json { timestamp: t, value: n.num("minutes") })
+        }
+        if n.get("sharedRunnersDuration").kind() == "number" {
+            sharedPts.push(Json { timestamp: t, value: round(n.num("sharedRunnersDuration") / 60) })
+        }
+    }
+    sortedMin := sorted(minPts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    sortedShared := sorted(sharedPts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    var out: Json[] = []
+    if sortedMin.length > 0 { out.push(Json { label: "Compute minutes", unit: "min", points: sortedMin }) }
+    if sortedShared.length > 0 { out.push(Json { label: "Instance runner time", unit: "min", points: sortedShared }) }
+    return out
+}
+
+export func projectSeries(ctx: Json, httpService: HttpHostServices, projectId: string, timeRange: Json) Json {
+    pipeRes := glGetAll(
+        ctx,
+        httpService,
+        "/projects/" + projectId + "/pipelines",
+        Json {
+            created_after: isoFromMillis(timeRange.num("startMs")),
+            created_before: isoFromMillis(timeRange.num("endMs"))
+        },
+        MAX_JOB_PAGES,
+        true
+    )
+    if !pipeRes.flag("ok") { return pipeRes }
+    jobRes := glGetJobPages(
+        ctx,
+        httpService,
+        "/projects/" + projectId + "/jobs",
+        Json {},
+        MAX_JOB_PAGES,
+        timeRange.num("startMs")
+    )
+    jobs := jobRes.flag("ok") ? jobRes.rows("items") : []
+    var out: Json[] = []
+    for s in pipelineSeries(pipeRes.rows("items"), timeRange) { out.push(s) }
+    for s in jobSeries(jobs, timeRange, "") { out.push(s) }
+    return Json { ok: true, series: out }
+}
+
+export func runnerSeries(ctx: Json, httpService: HttpHostServices, runnerId: string, timeRange: Json) Json {
+    jobRes := glGetJobPages(
+        ctx,
+        httpService,
+        "/runners/" + runnerId + "/jobs",
+        Json { order_by: "id", sort: "desc" },
+        MAX_JOB_PAGES,
+        timeRange.num("startMs")
+    )
+    if !jobRes.flag("ok") { return jobRes }
+    return Json { ok: true, series: jobSeries(jobRes.rows("items"), timeRange, "") }
+}
+
+export func environmentSeries(ctx: Json, httpService: HttpHostServices, projectId: string, environment: string, timeRange: Json) Json {
+    q := environmentFilter(environment).merge(Json {
+        updated_after: isoFromMillis(timeRange.num("startMs")),
+        updated_before: isoFromMillis(timeRange.num("endMs")),
+        order_by: "updated_at",
+        sort: "desc"
+    })
+    depRes := glGetAll(ctx, httpService, "/projects/" + projectId + "/deployments", q, MAX_JOB_PAGES, true)
+    if !depRes.flag("ok") { return depRes }
+    return Json { ok: true, series: deploymentSeries(depRes.rows("items"), timeRange) }
+}
+
+export func groupSeries(ctx: Json, httpService: HttpHostServices, groupId: string, timeRange: Json) Json {
+    res := glGraphql(
+        ctx,
+        httpService,
+        "query($ns: NamespaceID) { ciMinutesUsage(namespaceId: $ns, first: 24) { nodes { monthIso8601 minutes sharedRunnersDuration } } }",
+        Json { ns: "gid://gitlab/Group/" + groupId }
+    )
+    if !res.flag("ok") { return res }
+    data := res.get("body").get("data")
+    usage := data.kind() == "object" ? data.get("ciMinutesUsage") : jsonValue(null)
+    nodes := usage.kind() == "object" ? usage.rows("nodes") : []
+    return Json { ok: true, series: computeMinutesSeries(nodes, timeRange) }
+}

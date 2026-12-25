@@ -1,0 +1,114 @@
+import { trim, toLower, contains, startsWith } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+
+export func defaultRegion() string {
+    return "us-ashburn-1"
+}
+
+export func ociRegions() Json[] {
+    return [
+        Json { id: "us-ashburn-1", label: "US East (Ashburn)", location: "Ashburn, VA, USA", flag: "🇺🇸" },
+        Json { id: "us-chicago-1", label: "US Midwest (Chicago)", location: "Chicago, IL, USA", flag: "🇺🇸" },
+        Json { id: "us-phoenix-1", label: "US West (Phoenix)", location: "Phoenix, AZ, USA", flag: "🇺🇸" },
+        Json { id: "us-sanjose-1", label: "US West (San Jose)", location: "San Jose, CA, USA", flag: "🇺🇸" },
+        Json { id: "us-boardman-1", label: "US West (Boardman)", location: "Boardman, OR, USA", flag: "🇺🇸" },
+        Json { id: "us-columbus-1", label: "US Central (Columbus)", location: "Columbus, OH, USA", flag: "🇺🇸" },
+        Json { id: "us-shawnee-1", label: "US Mid West (Shawnee)", location: "Shawnee, KS, USA", flag: "🇺🇸" },
+        Json { id: "ca-montreal-1", label: "Canada Southeast (Montreal)", location: "Montreal, Canada", flag: "🇨🇦" },
+        Json { id: "ca-toronto-1", label: "Canada Southeast (Toronto)", location: "Toronto, Canada", flag: "🇨🇦" },
+        Json { id: "mx-queretaro-1", label: "Mexico Central (Queretaro)", location: "Queretaro, Mexico", flag: "🇲🇽" },
+        Json { id: "mx-monterrey-1", label: "Mexico Northeast (Monterrey)", location: "Monterrey, Mexico", flag: "🇲🇽" },
+        Json { id: "sa-saopaulo-1", label: "Brazil East (Sao Paulo)", location: "Sao Paulo, Brazil", flag: "🇧🇷" },
+        Json { id: "sa-vinhedo-1", label: "Brazil Southeast (Vinhedo)", location: "Vinhedo, Brazil", flag: "🇧🇷" },
+        Json { id: "sa-riodejaneiro-2", label: "Brazil East (Rio de Janeiro)", location: "Rio de Janeiro, Brazil", flag: "🇧🇷" },
+        Json { id: "sa-santiago-1", label: "Chile Central (Santiago)", location: "Santiago, Chile", flag: "🇨🇱" },
+        Json { id: "sa-valparaiso-1", label: "Chile West (Valparaiso)", location: "Valparaiso, Chile", flag: "🇨🇱" },
+        Json { id: "sa-bogota-1", label: "Colombia Central (Bogota)", location: "Bogota, Colombia", flag: "🇨🇴" },
+        Json { id: "uk-london-1", label: "UK South (London)", location: "London, United Kingdom", flag: "🇬🇧" },
+        Json { id: "uk-cardiff-1", label: "UK West (Newport)", location: "Newport, United Kingdom", flag: "🇬🇧" },
+        Json { id: "eu-dublin-3", label: "Ireland East (Dublin)", location: "Dublin, Ireland", flag: "🇮🇪" },
+        Json { id: "eu-amsterdam-1", label: "Netherlands Northwest (Amsterdam)", location: "Amsterdam, Netherlands", flag: "🇳🇱" },
+        Json { id: "eu-frankfurt-1", label: "Germany Central (Frankfurt)", location: "Frankfurt, Germany", flag: "🇩🇪" },
+        Json { id: "eu-frankfurt-2", label: "EU Sovereign Central (Frankfurt)", location: "Frankfurt, Germany", flag: "🇪🇺" },
+        Json { id: "eu-paris-1", label: "France Central (Paris)", location: "Paris, France", flag: "🇫🇷" },
+        Json { id: "eu-marseille-1", label: "France South (Marseille)", location: "Marseille, France", flag: "🇫🇷" },
+        Json { id: "eu-madrid-1", label: "Spain Central (Madrid)", location: "Madrid, Spain", flag: "🇪🇸" },
+        Json { id: "eu-madrid-3", label: "Spain Central (Madrid 3)", location: "Madrid, Spain", flag: "🇪🇸" },
+        Json { id: "eu-madrid-2", label: "EU Sovereign South (Madrid)", location: "Madrid, Spain", flag: "🇪🇺" },
+        Json { id: "eu-milan-1", label: "Italy Northwest (Milan)", location: "Milan, Italy", flag: "🇮🇹" },
+        Json { id: "eu-turin-1", label: "Italy North (Turin)", location: "Turin, Italy", flag: "🇮🇹" },
+        Json { id: "eu-stockholm-1", label: "Sweden Central (Stockholm)", location: "Stockholm, Sweden", flag: "🇸🇪" },
+        Json { id: "eu-zurich-1", label: "Switzerland North (Zurich)", location: "Zurich, Switzerland", flag: "🇨🇭" },
+        Json { id: "eu-jovanovac-1", label: "Serbia Central (Jovanovac)", location: "Jovanovac, Serbia", flag: "🇷🇸" },
+        Json { id: "il-jerusalem-1", label: "Israel Central (Jerusalem)", location: "Jerusalem, Israel", flag: "🇮🇱" },
+        Json { id: "me-abudhabi-1", label: "UAE Central (Abu Dhabi)", location: "Abu Dhabi, UAE", flag: "🇦🇪" },
+        Json { id: "me-dubai-1", label: "UAE East (Dubai)", location: "Dubai, UAE", flag: "🇦🇪" },
+        Json { id: "me-jeddah-1", label: "Saudi Arabia West (Jeddah)", location: "Jeddah, Saudi Arabia", flag: "🇸🇦" },
+        Json { id: "me-riyadh-1", label: "Saudi Arabia Central (Riyadh)", location: "Riyadh, Saudi Arabia", flag: "🇸🇦" },
+        Json { id: "af-johannesburg-1", label: "South Africa Central (Johannesburg)", location: "Johannesburg, South Africa", flag: "🇿🇦" },
+        Json { id: "af-casablanca-1", label: "Morocco West (Casablanca)", location: "Casablanca, Morocco", flag: "🇲🇦" },
+        Json { id: "ap-mumbai-1", label: "India West (Mumbai)", location: "Mumbai, India", flag: "🇮🇳" },
+        Json { id: "ap-hyderabad-1", label: "India South (Hyderabad)", location: "Hyderabad, India", flag: "🇮🇳" },
+        Json { id: "ap-singapore-1", label: "Singapore (Singapore)", location: "Singapore", flag: "🇸🇬" },
+        Json { id: "ap-singapore-2", label: "Singapore West (Singapore)", location: "Singapore", flag: "🇸🇬" },
+        Json { id: "ap-batam-1", label: "Indonesia North (Batam)", location: "Batam, Indonesia", flag: "🇮🇩" },
+        Json { id: "ap-kulai-2", label: "Malaysia West 2 (Kulai)", location: "Kulai, Malaysia", flag: "🇲🇾" },
+        Json { id: "ap-tokyo-1", label: "Japan East (Tokyo)", location: "Tokyo, Japan", flag: "🇯🇵" },
+        Json { id: "ap-osaka-1", label: "Japan Central (Osaka)", location: "Osaka, Japan", flag: "🇯🇵" },
+        Json { id: "ap-seoul-1", label: "South Korea Central (Seoul)", location: "Seoul, South Korea", flag: "🇰🇷" },
+        Json { id: "ap-chuncheon-1", label: "South Korea North (Chuncheon)", location: "Chuncheon, South Korea", flag: "🇰🇷" },
+        Json { id: "ap-sydney-1", label: "Australia East (Sydney)", location: "Sydney, Australia", flag: "🇦🇺" },
+        Json { id: "ap-melbourne-1", label: "Australia Southeast (Melbourne)", location: "Melbourne, Australia", flag: "🇦🇺" }
+    ]
+}
+
+export func regionInfo(id: string) Json {
+    for r in ociRegions() {
+        if r.text("id") == id { return r }
+    }
+    return jsonValue(null)
+}
+
+export func regionIdForLabel(label: string) string {
+    target := toLower(trim(label))
+    if target == "" { return "" }
+    for r in ociRegions() {
+        if toLower(r.text("label")) == target {
+            return r.text("id")
+        }
+    }
+    return ""
+}
+
+export func realmDomain(region: string) string {
+    if region == "us-langley-1" || region == "us-luke-1" { return "oraclegovcloud.com" }
+    if startsWith(region, "us-gov-") { return "oraclegovcloud.com" }
+    if startsWith(region, "uk-gov-") { return "oraclegovcloud.uk" }
+    if region == "eu-frankfurt-2" || region == "eu-madrid-2" { return "oraclecloud.eu" }
+    if region == "eu-jovanovac-1" { return "oraclecloud20.com" }
+    return "oraclecloud.com"
+}
+
+export func serviceHost(service: string, region: string) string {
+    domain := realmDomain(region)
+    underOci := [
+        "identity",
+        "containerengine",
+        "usageapi",
+        "usage",
+        "limits",
+        "query",
+        "compute-containers"
+    ]
+    if includes(underOci, service) {
+        return service + "." + region + ".oci." + domain
+    }
+    return service + "." + region + "." + domain
+}
+
+export func consoleUrl(path: string, region: string) string {
+    sep := contains(path, "?") ? "&" : "?"
+    return "https://cloud.oracle.com" + path + sep + "region=" + encodeUrlComponent(region)
+}

@@ -1,0 +1,201 @@
+import { jsonValue } from "std/json"
+import { startsWith, substring } from "std/str"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, includes } from "std/collections"
+import { listTruncatedError, pathEncode, requireListPage } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import {
+    isSettledRefusal,
+    listAllProjects,
+    makeBudgetWaiters,
+    makeUnboundedBudgetNums,
+    neonRawRequest
+} from "./api"
+
+func bytesPerGb() number {
+    return 1073741824
+}
+
+func consumptionPath() string {
+    return "/consumption_history/v2/projects"
+}
+
+func consumptionMetrics() string[] {
+    return [
+        "compute_unit_seconds",
+        "root_branch_bytes_month",
+        "child_branch_bytes_month",
+        "instant_restore_bytes_month",
+        "snapshot_storage_bytes_month",
+        "extra_branches_month",
+        "public_network_transfer_bytes",
+        "private_network_transfer_bytes"
+    ]
+}
+
+func metricDollars(metricName: string, value: number, cuHourRate: number) number {
+    gb := bytesPerGb()
+    if metricName == "compute_unit_seconds" { return (value / 3600) * cuHourRate }
+    if metricName == "root_branch_bytes_month" || metricName == "child_branch_bytes_month" {
+        return (value / gb) * 0.35
+    }
+    if metricName == "instant_restore_bytes_month" { return (value / gb) * 0.2 }
+    if metricName == "snapshot_storage_bytes_month" { return (value / gb) * 0.09 }
+    if metricName == "extra_branches_month" { return value * 1.5 }
+    if metricName == "public_network_transfer_bytes" { return (value / gb) * 0.1 }
+    if metricName == "private_network_transfer_bytes" { return (value / gb) * 0.01 }
+    return 0
+}
+
+func metricService(metricName: string) string {
+    if metricName == "compute_unit_seconds" { return "Compute" }
+    if metricName == "extra_branches_month" { return "Branches" }
+    if metricName == "public_network_transfer_bytes" || metricName == "private_network_transfer_bytes" {
+        return "Network"
+    }
+    return "Storage"
+}
+
+func oldestQueryableDay() string {
+    return substring(isoFromMillis(now() - 59 * 86400000), 0, 10)
+}
+
+func dayAfter(date: string) string {
+    ms := isoMillis(date + "T00:00:00Z")
+    return substring(isoFromMillis(ms + 86400000), 0, 10)
+}
+
+func resolveOrganizations(apiKey: string, httpService: HttpHostServices) Json {
+    res := neonRawRequest(apiKey, httpService, "GET", "/users/me/organizations", Json {}, jsonValue(null))
+    if res.flag("ok") {
+        orgs := res.get("body").rows("organizations")
+        if orgs.length > 0 { return Json { ok: true, items: orgs } }
+    } else if !isSettledRefusal(res) {
+        return res
+    }
+
+    nums := makeUnboundedBudgetNums()
+    waiters := makeBudgetWaiters()
+    projRes := listAllProjects(apiKey, httpService, nums, waiters, true, [])
+    if !projRes.flag("ok") { return projRes }
+
+    var orgIds: string[] = []
+    for p in projRes.rows("items") {
+        oid := p.text("org_id")
+        if oid != "" && !includes(orgIds, oid) { orgIds.push(oid) }
+    }
+
+    var orgs: Json[] = []
+    for oid in orgIds {
+        oRes := neonRawRequest(apiKey, httpService, "GET", "/organizations/" + pathEncode(oid), Json {}, jsonValue(null))
+        if !oRes.flag("ok") { return oRes }
+        orgs.push(oRes.get("body"))
+    }
+    return Json { ok: true, items: orgs }
+}
+
+export func fetchNeonCostData(apiKey: string, httpService: HttpHostServices, rangeVal: Json) Json {
+    rangeFrom := rangeVal.text("fromDate")
+    rangeTo := rangeVal.text("toDate")
+    floorDay := oldestQueryableDay()
+    if rangeTo < floorDay {
+        return Json { ok: true, rows: [] }
+    }
+    fromDate := rangeFrom < floorDay ? floorDay : rangeFrom
+
+    orgRes := resolveOrganizations(apiKey, httpService)
+    if !orgRes.flag("ok") { return orgRes }
+    organizations := orgRes.rows("items")
+    if organizations.length == 0 {
+        return Json {
+            ok: false,
+            error: "Neon plugin: couldn't resolve an organization for this API key, so consumption history can't be queried."
+        }
+    }
+
+    buckets := dict<Json>()
+    var bucketKeys: string[] = []
+    metricsList := consumptionMetrics()
+    toBoundary := dayAfter(rangeTo) + "T00:00:00Z"
+    fromBoundary := fromDate + "T00:00:00Z"
+
+    for org in organizations {
+        plan := org.text("plan")
+        if plan == "free" || startsWith(plan, "free_") { continue }
+        cuHourRate := plan == "scale" ? 0.222 : 0.106
+        orgId := org.text("id")
+
+        var cursor = ""
+        var page = 0
+        for page < 1000 {
+            var q = Json {
+                org_id: orgId,
+                "from": fromBoundary,
+                to: toBoundary,
+                granularity: "daily",
+                metrics: metricsList,
+                limit: 100
+            }
+            if cursor != "" { q = q.set("cursor", jsonValue(cursor)) }
+
+            res := neonRawRequest(apiKey, httpService, "GET", consumptionPath(), q, jsonValue(null))
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            checked := requireListPage(body, "Neon", consumptionPath(), "projects")
+            if !checked.flag("ok") { return checked }
+            projects := checked.rows("items")
+
+            for project in projects {
+                projectId := project.text("project_id")
+                for period in project.rows("periods") {
+                    for tf in period.rows("consumption") {
+                        tfStart := tf.text("timeframe_start")
+                        date := substring(tfStart, 0, 10)
+                        if date == "" || date < rangeFrom || date > rangeTo { continue }
+                        for metric in tf.rows("metrics") {
+                            mName := metric.text("metric_name")
+                            mVal := metric.num("value")
+                            amount := metricDollars(mName, mVal, cuHourRate)
+                            if amount == 0 { continue }
+                            service := metricService(mName)
+                            bKey := date + "|" + service + "|" + projectId
+                            if buckets.has(bKey) {
+                                existing := buckets.getOr(bKey, Json {})
+                                updated := existing.set("amount", jsonValue(existing.num("amount") + amount))
+                                buckets.put(bKey, updated)
+                            } else {
+                                bucketKeys.push(bKey)
+                                buckets.put(bKey, Json {
+                                    date,
+                                    service,
+                                    resourceId: projectId,
+                                    currency: "USD",
+                                    amount
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+
+            nextCursor := body.get("pagination").text("cursor")
+            if nextCursor == "" || projects.length == 0 { break }
+            cursor = nextCursor
+            page = page + 1
+        }
+
+        if page == 1000 {
+            errVal := listTruncatedError("Neon", consumptionPath(), page * 100, 1000, 0)
+            return Json { ok: false, error: errVal.errorMessage() }
+        }
+    }
+
+    var out: Json[] = []
+    for k in bucketKeys {
+        row := buckets.getOr(k, Json {})
+        if row.num("amount") != 0 {
+            out.push(row)
+        }
+    }
+    return Json { ok: true, rows: out }
+}

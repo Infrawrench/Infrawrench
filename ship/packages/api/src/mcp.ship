@@ -1,0 +1,295 @@
+import { embed } from "std/embed"
+import { jsonValue, readJson } from "std/json"
+import { HttpReply, httpJson, httpReply } from "std/http"
+import { includes } from "std/collections"
+import { floor } from "std/math"
+import { contains, join, startsWith, toUpper } from "std/str"
+import { authenticateBearer, claimedOrg, currentUnixSec, memberAccess, secondsOf } from "./auth"
+import { rowsOrLog } from "./found"
+import { problemsWith } from "./tool_schema"
+import { Caller, ToolAnswer, wrong } from "./tool_call"
+import { annotationsOf, deniedCall, offeredTools, runTool, usableWith } from "./tools"
+import { createTools, runCreate } from "./tool_create"
+import { AuthOutcome, Principal, Route, RouteContext } from "./types"
+
+// The MCP endpoint: one JSON-RPC request in, one JSON answer out, no session.
+
+const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"]
+const VIEW_TYPE = "text/html;profile=mcp-app"
+
+func answered(id: Json, result: Json) Json { return Json { result, jsonrpc: "2.0" }.set("id", id) }
+
+func failed(id: Json, code: number, message: string) Json {
+    return Json { jsonrpc: "2.0" }.set("id", id).set("error", Json { code, message })
+}
+
+func textResult(text: string, isError: bool) Json { return Json { content: [Json { type: "text", text }], isError } }
+
+func baseOf(ctx: RouteContext) string {
+    return ctx.services.baseUrl != "" ? ctx.services.baseUrl : "https://app.infrawrench.com"
+}
+
+func unauthorized(ctx: RouteContext) HttpReply {
+    return httpJson(401, Json { "error": "Unauthorized" }, Json { "www-authenticate": "Bearer resource_metadata=\"" + baseOf(ctx) + "/.well-known/oauth-protected-resource/api/mcp\"" })
+}
+
+func organizationsOf(ctx: RouteContext, userId: string) Json[] {
+    return rowsOrLog(
+        ctx.db,
+        "MCP organizations",
+        "SELECT o.id, o.display_name, m.role FROM organization_members m JOIN organizations o ON o.id = m.organization_id WHERE m.user_id = $1 ORDER BY m.created_at",
+        [jsonValue(userId)]
+    )
+}
+
+// This person acting in one organization.
+func actingIn(ctx: RouteContext, who: Principal, orgId: string) Principal | null {
+    access := memberAccess(ctx.services, orgId, who.userId, true)
+    if !access.member { return null }
+    var scopes: string[] = []
+    return Principal {
+        authenticated: true, kind: who.kind, userId: who.userId, email: who.email, sessionId: who.sessionId, orgId, role: access.role,
+        permissions: access.permissions, apiKeyId: "", agentId: "", scopes, refreshedSessionCookie: ""
+    }
+}
+
+func callerOf(ctx: RouteContext) Principal | null {
+    // API keys belong to the REST API.
+    if startsWith(ctx.req.header("authorization"), "Bearer iwk_") { return null }
+    return match authenticateBearer(ctx.req, ctx.services) {
+        AuthOutcome.Refused(_status, _message) => null,
+        AuthOutcome.Allowed(who) => {
+            if who.agentId != "" { return who }
+            named := claimedOrg(ctx.req, ctx.services)
+            if named != "" { return actingIn(ctx, who, named) }
+            for org in organizationsOf(ctx, who.userId) { return actingIn(ctx, who, org.text("id")) }
+            return null
+        },
+    }
+}
+
+func ownTool(name: string, title: string, description: string) Json {
+    return Json {
+        name, title, description,
+        inputSchema: Json { type: "object", properties: Json {} },
+        annotations: Json { title, readOnlyHint: true, openWorldHint: false }
+    }
+}
+
+func trialOf(ctx: RouteContext, who: Principal) Json {
+    if who.agentId == "" { return Json {} }
+    for row in rowsOrLog(
+        ctx.db,
+        "MCP trial",
+        "SELECT r.link_id, r.claimed_at, r.hashed_claim_code, r.claim_code_expires_at, o.trial_expires_at FROM agent_auth_registrations r LEFT JOIN organizations o ON o.id = r.organization_id WHERE r.id = $1",
+        [jsonValue(who.agentId)]
+    ) {
+        if row.text("link_id") == "" { return row }
+    }
+    return Json {}
+}
+
+func trialStatus(ctx: RouteContext, row: Json) Json {
+    stamp := currentUnixSec(ctx.services)
+    claimed := secondsOf(row, "claimed_at") > 0
+    ends := secondsOf(row, "trial_expires_at")
+    left := ends > stamp ? (ends - stamp) * 1000 : 0
+    var out = Json { claimed, claim_pending: !claimed && row.text("hashed_claim_code") != "" && secondsOf(row, "claim_code_expires_at") > stamp }
+    out = out.set("expires_in_ms", ends > 0 ? jsonValue(left) : jsonValue(null)).set("expires_in_hours", ends > 0 ? jsonValue(floor(left / 3600000)) : jsonValue(null))
+    how := "Call POST /api/agent/identity/claim to get a code, then give the user the code and the verification URL together in one message."
+    return out.set("claim_instructions", claimed ? jsonValue(null) : jsonValue(how))
+}
+
+func viewOfTool(name: string) string {
+    if name == "query_costs" { return "costs" }
+    if name == "get_resource_metrics" { return "metrics" }
+    return name == "list_resources" || name == "search_resources" ? "resources" : ""
+}
+
+func listed(tool: Json) Json {
+    schema := tool.get("schema")
+    choice := Json {
+        type: "string",
+        description: "Organization to run this call against. Defaults to your oldest membership. Call list_organizations to see the options and which one is the default."
+    }
+    var out = Json {
+        name: tool.text("name"), title: tool.text("title"), description: tool.text("description"),
+        inputSchema: schema.set("properties", schema.get("properties").merge(Json { org_id: choice })),
+        annotations: annotationsOf(tool)
+    }
+    view := viewOfTool(tool.text("name"))
+    return view != "" ? out.set("_meta", Json { ui: Json { resourceUri: "ui://infrawrench/" + view + ".html" } }) : out
+}
+
+func toolList(ctx: RouteContext, who: Principal) Json {
+    var tools: Json[] = [ownTool(
+        "list_organizations",
+        "List organizations",
+        "Lists the organizations you belong to, with the id to pass as `org_id` on any other tool. The entry marked `default: true` is used when `org_id` is omitted."
+    )]
+    if trialOf(ctx, who).keys().length > 0 {
+        tools.push(ownTool(
+            "trial_workspace_status",
+            "Trial workspace status",
+            "How long this trial workspace has left before it is deleted, and whether a person has claimed it yet. Check this before doing substantial work, and tell the user what you find; an unclaimed workspace is deleted along with everything in it."
+        ))
+    }
+    for tool in offeredTools(ctx, who.orgId) {
+        if who.agentId == "" || usableWith(tool, who.permissions) { tools.push(listed(tool)) }
+    }
+    for tool in createTools() { if who.agentId == "" || usableWith(tool, who.permissions) { tools.push(listed(tool)) } }
+    return Json { tools }
+}
+
+func runChosen(call: Caller, tool: Json, input: Json) ToolAnswer {
+    if !tool.get("creates").exists() { return runTool(call, tool, input) }
+    denied := deniedCall(call, tool, input)
+    return denied != "" ? wrong(denied) : runCreate(call, tool, input)
+}
+
+func callTool(ctx: RouteContext, who: Principal, params: Json) Json {
+    name := params.text("name")
+    input := params.get("arguments").kind() == "object" ? params.get("arguments") : Json {}
+    if name == "list_organizations" {
+        var out: Json[] = []
+        for org in organizationsOf(ctx, who.userId) {
+            out.push(Json { org_id: org.text("id"), name: org.text("display_name"), role: org.text("role"), default: org.text("id") == who.orgId })
+        }
+        return textResult(jsonValue(out).pretty(), false)
+    }
+    if name == "trial_workspace_status" {
+        trial := trialOf(ctx, who)
+        if trial.keys().length > 0 { return textResult(trialStatus(ctx, trial).pretty(), false) }
+    }
+    var chosen = Json {}
+    for tool in offeredTools(ctx, who.orgId) {
+        if tool.text("name") == name && (who.agentId == "" || usableWith(tool, who.permissions)) { chosen = tool }
+    }
+    for tool in createTools() {
+        if tool.text("name") == name && (who.agentId == "" || usableWith(tool, who.permissions)) { chosen = tool }
+    }
+    if chosen.text("name") == "" { return Json { unknown: true } }
+    wanted := input.text("org_id")
+    var acting: Principal | null = who
+    if wanted != "" && wanted != who.orgId {
+        if who.agentId != "" { return textResult("An agent credential can only act in the organization it was issued for.", true) }
+        acting = actingIn(ctx, who, wanted)
+    }
+    return match acting {
+        person: Principal => {
+            problems := problemsWith(chosen.get("schema"), input, "data")
+            if problems.length > 0 { return textResult("Input validation error: Invalid arguments for tool " + name + ": " + join(problems, ", "), true) }
+            answer := runChosen(Caller { ctx, who: person, source: "mcp", conversationId: "", messageId: "" }, chosen, input.dropKey("org_id"))
+            var content: Json[] = [Json { type: "text", text: answer.text }]
+            for image in answer.images { content.push(Json { type: "image", data: image.text("data"), mimeType: image.text("mimeType") }) }
+            return Json { content, isError: answer.failed }
+        },
+        _ => textResult("You are not a member of organization " + wanted + ".", true),
+    }
+}
+
+const VIEWS = ["costs", "metrics", "resources"]
+
+func viewTitle(id: string) string { return toUpper(id.slice(0, 1)) + id.slice(1) }
+
+func viewList() Json {
+    var resources: Json[] = []
+    for id in VIEWS {
+        resources.push(Json { uri: "ui://infrawrench/" + id + ".html", name: "view-" + id, title: viewTitle(id) + " view", description: "The MCP Apps view for " + id + ".", mimeType: VIEW_TYPE })
+    }
+    return Json { resources }
+}
+
+func readView(uri: string) Json {
+    for id in VIEWS {
+        if uri == "ui://infrawrench/" + id + ".html" {
+            text := embed<Json>("./mcp_views.json").text(id)
+            return Json { contents: [Json { uri, mimeType: VIEW_TYPE, text, _meta: Json { ui: Json { prefersBorder: true } } }] }
+        }
+    }
+    return Json {}
+}
+
+func started(params: Json) Json {
+    wanted := params.text("protocolVersion")
+    return Json {
+        protocolVersion: includes(VERSIONS, wanted) ? wanted : VERSIONS[0],
+        capabilities: Json { tools: Json { listChanged: true }, resources: Json { listChanged: true } },
+        serverInfo: Json { name: "infrawrench", version: "0.1.0" }
+    }
+}
+
+func respond(ctx: RouteContext, who: Principal, message: Json) Json {
+    id := message.get("id")
+    method := message.text("method")
+    params := message.get("params")
+    if method == "initialize" { return answered(id, started(params)) }
+    if method == "ping" { return answered(id, Json {}) }
+    if method == "tools/list" { return answered(id, toolList(ctx, who)) }
+    if method == "tools/call" {
+        result := callTool(ctx, who, params)
+        return result.flag("unknown") ? failed(id, -32602, "Tool " + params.text("name") + " not found") : answered(id, result)
+    }
+    if method == "resources/list" { return answered(id, viewList()) }
+    if method == "resources/templates/list" { return answered(id, Json { resourceTemplates: [] }) }
+    if method == "resources/read" {
+        view := readView(params.text("uri"))
+        if view.keys().length > 0 { return answered(id, view) }
+        return Json { jsonrpc: "2.0" }.set("id", id).set("error", Json { code: -32602, message: "Resource not found: " + params.text("uri"), data: Json { uri: params.text("uri") } })
+    }
+    return failed(id, -32601, "Method not found")
+}
+
+func serve(ctx: RouteContext) HttpReply {
+    return match callerOf(ctx) {
+        who: Principal => {
+            if ctx.req.method() != "POST" { return httpJson(405, failed(jsonValue(null), -32000, "Method not allowed."), Json {}) }
+            accepts := ctx.req.header("accept")
+            body := readJson(ctx.req.text())
+            if !body.exists() { return httpJson(400, Json { "error": "Invalid JSON body" }, Json {}) }
+            if !contains(accepts, "application/json") || !contains(accepts, "text/event-stream") {
+                return httpJson(406, failed(jsonValue(null), -32000, "Not Acceptable: Client must accept both application/json and text/event-stream"), Json {})
+            }
+            if !contains(ctx.req.header("content-type"), "application/json") {
+                return httpJson(415, failed(jsonValue(null), -32000, "Unsupported Media Type: Content-Type must be application/json"), Json {})
+            }
+            batch := body.kind() == "array"
+            var messages: Json[] = [body]
+            if batch { messages = body.list() }
+            var out: Json[] = []
+            for message in messages {
+                if message.text("jsonrpc") != "2.0" { return httpJson(400, failed(jsonValue(null), -32600, "Bad Request: the request body is not a valid JSON-RPC message"), Json {}) }
+                // Only a request is answered; a notification has no id.
+                if message.text("method") != "" && message.get("id").present() { out.push(respond(ctx, who, message)) }
+            }
+            if out.length == 0 { return httpReply(202, Json {}, "") }
+            return httpJson(200, batch ? jsonValue(out) : out[0], Json {})
+        },
+        _ => unauthorized(ctx),
+    }
+}
+
+export func mcpRoutes() Route[] {
+    return [
+        Route { method: "*", pattern: "/api/mcp", auth: "public", permission: "", handler: (ctx: RouteContext) => serve(ctx) }
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_client_gets_a_version_it_knows() {
+        assertEq(started(Json { protocolVersion: "2025-06-18" }).text("protocolVersion"), "2025-06-18")
+        assertEq(started(Json { protocolVersion: "1999-01-01" }).text("protocolVersion"), VERSIONS[0])
+    }
+
+    [test]
+    func each_view_can_be_read() {
+        for view in viewList().rows("resources") {
+            assert(readView(view.text("uri")).rows("contents")[0].text("text").length > 1000, view.text("uri"))
+        }
+        assertEq(readView("ui://nope").keys().length, 0)
+    }
+}

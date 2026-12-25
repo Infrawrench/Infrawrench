@@ -1,0 +1,104 @@
+import { join } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { ask, checkSignedIn, openOrg } from "./cloud"
+import { SharedConsole } from "./SharedConsole"
+
+func Session(share: Json) {
+    owner := share.text("ownerName") != "" ? share.text("ownerName") : "a colleague"
+    port := share.num("port") != 22 ? ":" + share.num("port") : ""
+    return (
+        <div class="border border-border rounded-lg p-3 flex flex-col gap-1 text-sm">
+            <div class="font-mono text-on-surface">{share.text("username") + "@" + share.text("host") + port}</div>
+            <div class="text-xs text-on-surface-tertiary">{"shared by " + owner}</div>
+            {!share.flag("allowHandover") ? <div class="text-xs text-on-surface-tertiary">read-only share</div> : null}
+        </div>
+    )
+}
+
+// Says what joining would do before anyone joins.
+export func SharePage(token: string) {
+    var started = false
+    var phase = "resolving"
+    var orgId = ""
+    var found = Json {}
+    var joined = Json {}
+    var ticket = ""
+    var problem = ""
+    if !started {
+        started = true
+        spawn (() => { checkSignedIn() })()
+        spawn (() => {
+            // A link does not say which organization it is for, so each of the
+            // visitor's own is asked. A refusal for another reason than "not
+            // this one" comes back as a session that cannot be joined.
+            orgs := ask("GET", "/api/auth/orgs", Json {})
+            for org in orgs.data.list() {
+                preview := ask("GET", "/api/org/" + encodeUrlComponent(org.text("id")) + "/shared-consoles/invites/" + encodeUrlComponent(token), Json {})
+                if preview.problem != "" { continue }
+                orgId = org.text("id")
+                found = preview.data
+                phase = "preview"
+                return
+            }
+            problem = orgs.problem != "" ? orgs.problem : "That link is not valid, or the session it points at has ended."
+            phase = "error"
+        })()
+    }
+    enter := () => {
+        phase = "joining"
+        problem = ""
+        base := "/api/org/" + encodeUrlComponent(orgId)
+        spawn (() => {
+            entered := ask("POST", base + "/shared-consoles/" + encodeUrlComponent(found.get("share").text("id")) + "/join", Json { token })
+            pass := entered.problem == "" ? ask("POST", base + "/ws-token", Json {}) : entered
+            if pass.problem != "" {
+                problem = pass.problem
+                phase = "preview"
+                return
+            }
+            joined = entered.data
+            ticket = pass.data.text("token")
+            phase = "joined"
+        })()
+    }
+    if phase == "joined" { return <SharedConsole orgId={orgId} joined={joined} ticket={ticket} leave={() => { openOrg(orgId) }} /> }
+    share := found.get("share")
+    warning := join([
+        " (the server drops your keystrokes) ",
+        share.flag("allowHandover") ? "and the person sharing can hand you the keyboard." : "and this session was shared read-only, so the keyboard cannot move.",
+        " Your join, and anything you do afterwards, is written to this organization's audit log",
+        share.text("recordingId") != "" ? " and to the session recording." : "."
+    ], "")
+    return (
+        <div class="flex h-screen items-center justify-center bg-surface px-4">
+            <div class="w-full max-w-md border border-border rounded-xl p-6">
+                {phase == "resolving" ? (
+                    <p class="text-sm text-on-surface-tertiary animate-pulse">Checking that link…</p>
+                ) : phase == "error" ? (
+                    <div class="flex flex-col gap-4">
+                        <h1 class="text-base font-semibold text-on-surface">Link not valid</h1>
+                        <p class="text-sm text-on-surface-tertiary">{problem}</p>
+                    </div>
+                ) : (
+                    <div class="flex flex-col gap-4">
+                        <h1 class="text-base font-semibold text-on-surface">Join a shared terminal</h1>
+                        <Session share={share} />
+                        <p class="text-xs text-on-surface-tertiary leading-relaxed">
+                            {"You will see this session live. You start as an "}<strong>observer</strong>
+                            {warning}
+                        </p>
+                        {problem != "" ? <p role="alert" class="text-xs text-danger border border-red-500/30 bg-red-500/10 rounded-lg p-2">{problem}</p> : null}
+                        {found.flag("joinable") ? (
+                            <button type="button" disabled={phase == "joining"} onClick={() => { enter() }}
+                                class="w-full px-3 py-2 text-sm font-medium bg-accent hover:bg-accent-hover disabled:opacity-50 text-on-accent rounded-lg transition-colors">
+                                {phase == "joining" ? "Joining…" : found.flag("rejoin") ? "Rejoin this session" : "Join as observer"}
+                            </button>
+                        ) : (
+                            <p class="text-sm text-warning border border-amber-500/30 bg-amber-500/10 rounded-lg p-3">{found.text("error") != "" ? found.text("error") : "You cannot join this session."}</p>
+                        )}
+                    </div>
+                )}
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,285 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { hasChoice, serviceInput } from "./form"
+import { TierFilter, ScoreBadge } from "./Common"
+import { serviceRoute } from "./api"
+
+func visibleColumns(cards: string[], selected: string) string[] {
+    var columns: string[] = []
+    for card in cards {
+        if selected == "" || selected == jsonField(card,"id") { columns.push(card) }
+    }
+    return columns
+}
+
+func levelOptions(columns: string[]) string[] {
+    // A shared key keeps its first position but takes the last column's label.
+    var levels: string[] = []
+    for card in columns {
+        for level in jsonSubArray(card,"levels") {
+            key := jsonField(level,"key")
+            var i = 0
+            for i < levels.length && jsonField(levels[i],"key") != key { i = i + 1 }
+            if i == levels.length { levels.push(level) }
+            else { levels[i] = level }
+        }
+    }
+    return levels
+}
+
+func matchingServices(items: string[], tier: string, team: string, card: string, level: string, failure: string) string[] {
+    var rows: string[] = []
+    for item in items {
+        if (tier == "" || jsonField(item,"tier") == tier) && (team == "" || jsonField(item,"ownerTeam") == team) {
+            var hasLevel = level == ""
+            var hasFailure = failure == ""
+            for cell in jsonSubArray(item,"cells") {
+                if card == "" || jsonField(cell,"id") == card {
+                    if jsonField(cell,"level") == level { hasLevel = true }
+                    if failure != "" && hasChoice(jsonSubArray(cell,"failing"),failure) { hasFailure = true }
+                }
+            }
+            if hasLevel && hasFailure { rows.push(item) }
+        }
+    }
+    return rows
+}
+
+func MatrixRow(item: string, selected: string, open: (path: string, title: string) => void) {
+    name := jsonField(item,"name")
+    path := serviceRoute(jsonField(item,"id"))
+    cells := visibleColumns(jsonSubArray(item,"cells"),selected)
+    return (
+        <div role="row" class="flex items-center border-t border-border hover:bg-surface-sunken">
+            <div class={cells.length == 1 ? "px-3 py-2 flex flex-col min-w-[172px] w-7/16 shrink-0" : "px-3 py-2 flex flex-col min-w-[172px] flex-1"}>
+                <button class="text-left text-on-surface hover:underline self-start" onClick={() => { open(path,"Services") }}>{name}</button>
+                <span class="text-[11px] leading-[15.714px] text-on-surface-faint">{jsonField(item,"subtitle")}</span>
+            </div>
+            {cells.map((cell) => (
+                <div role="cell" class="px-3 py-2 flex items-center min-w-[180px] flex-1">
+                    {jsonField(cell,"status") == "" ? (
+                        <button ariaLabel={"Open " + name + " (" + jsonField(cell,"name") + ")"} onClick={() => { open(path,"Services") }}>
+                            <ScoreBadge item={cell} />
+                        </button>
+                    ) : (<span class="text-xs text-on-surface-faint">{jsonField(cell,"status")}</span>)}
+                </div>
+            ))}
+        </div>
+    )
+}
+
+func MatrixChoice(id: string, label: string, value: string, prompt: string, valueKey: string, labelKey: string,
+    choices: string[], change: (value: string) => void) {
+    return (
+        <div class="flex flex-col min-w-0 flex-1">
+            <label htmlFor={id} class="text-xs font-medium text-on-surface-secondary mb-1">{label}</label>
+            <select id={id} ariaLabel={label} value={value} class={serviceInput()} onChange={change}>
+                <option value="">{prompt}</option>
+                {choices.map((option) => (<option value={jsonField(option,valueKey)}>{jsonField(option,labelKey)}</option>))}
+                {id == "score-level" ? (<option value="__none__">No level reached</option>) : null}
+            </select>
+        </div>
+    )
+}
+
+export func ScoreMatrix(scope: string, data: string, loading: bool, open: (path: string, title: string) => void) {
+    var loaded = ""
+    var selected = ""
+    var tier = ""
+    var level = ""
+    var team = ""
+    var failure = ""
+    var narrow = false
+    if loaded != scope {
+        loaded = scope
+        selected = ""
+        tier = ""
+        level = ""
+        team = ""
+        failure = ""
+    }
+    cards := jsonSubArray(data,"cards")
+    columns := visibleColumns(cards,selected)
+    options := levelOptions(columns)
+    services := jsonSubArray(data,"services")
+    rows := matchingServices(services,tier,team,selected,level,failure)
+    return (
+        <div class="w-full max-w-5xl mx-auto flex flex-col shrink-0 px-6 pt-1" id="scorecard-matrix" onResize={(w: number, h: number) => { if w > 0 { narrow = w < 660 } }}>
+            <span class="text-base font-semibold text-on-surface">Scorecard overview</span>
+            <span class="text-xs text-on-surface-faint mb-3 whitespace-normal">Every service against every scorecard that applies to it. Open a service to see which checks it fails and why.</span>
+            <div class={narrow ? "flex flex-col gap-2 mb-3" : "flex gap-2 mb-3"}>
+                <MatrixChoice id="score-filter" label="Scorecard" value={selected} prompt="All scorecards" choices={cards}
+                    valueKey="id" labelKey="name" change={(v: string) => { selected = v; level = "" }} />
+                <div class="flex flex-col flex-1 min-w-0">
+                    <TierFilter id="score-tier" value={tier} change={(v: string) => { tier = v }} />
+                </div>
+                <MatrixChoice id="score-level" label="Level" value={level} prompt="Any level" choices={options}
+                    valueKey="key" labelKey="name" change={(v: string) => { level = v }} />
+                <MatrixChoice id="score-team" label="Owning team" value={team} prompt="Any team" choices={jsonSubArray(data,"teams")}
+                    valueKey="name" labelKey="name" change={(v: string) => { team = v }} />
+                <MatrixChoice id="score-failing" label="Failing check" value={failure} prompt="Any" choices={jsonSubArray(data,"types")}
+                    valueKey="type" labelKey="label" change={(v: string) => { failure = v }} />
+            </div>
+            {loading ? (
+                <span role="status" class="text-sm text-on-surface-faint">Loading scorecards…</span>
+            ) : data == "" ? null : services.length == 0 ? (
+                <span class="text-sm text-on-surface-faint">No services yet. Create a service to see how it scores.</span>
+            ) : columns.length == 0 ? (
+                <span class="text-sm text-on-surface-faint">No scorecards yet.</span>
+            ) : (
+                <div class="flex flex-col overflow-x-auto rounded-xl border border-border text-sm" role="table" ariaLabel="Scores by service and scorecard">
+                    <div role="row" class="flex bg-surface-raised text-xs text-on-surface-secondary font-medium">
+                        <span class={columns.length == 1 ? "px-3 py-2 min-w-[172px] w-7/16 shrink-0" : "px-3 py-2 min-w-[172px] flex-1"}>Service</span>
+                        {columns.map((card) => (
+                            <span class="px-3 py-2 min-w-[180px] flex-1">{jsonField(card,"name") + (jsonField(card,"enabled") == "true" ? "" : " (disabled)")}</span>
+                        ))}
+                    </div>
+                    {rows.length == 0 ? (<span class="px-3 py-3 text-on-surface-faint">No service matches these filters.</span>) : null}
+                    {rows.map((item) => (<MatrixRow item={item} selected={selected} open={open} />))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains, split } from "std/str"
+    import { jsonValue } from "std/json"
+    import { signal } from "std/signal"
+    import {
+        assert,
+        assertEq,
+        assertContains,
+        renderHtml,
+        controlHtml,
+        controlClick,
+        controlChange
+    } from "std/testing"
+    import { scoreOverview } from "./scoreData"
+
+    func sampleOverview() Json {
+        card := Json {
+            id: "readiness",
+            name: "Production readiness",
+            description: "Ownership, reliability, recoverability, security and cost basics for every service.",
+            checks: [
+                Json { id: "has_owner", "type": "has_owner", name: null, weight: 2, params: Json {} },
+                Json { id: "has_on_call", "type": "has_on_call", name: null, weight: 2, params: Json {} },
+                Json {
+                    id: "slo_within_budget",
+                    "type": "slo_within_budget",
+                    name: null,
+                    weight: 2,
+                    params: Json { minBudgetRemainingPercent: 0 }
+                }
+            ],
+            levels: [
+                Json { key: "bronze", name: "Bronze", minScore: 50, color: "#b0793e" },
+                Json { key: "silver", name: "Silver", minScore: 75, color: "#9aa4ad" },
+                Json { key: "gold", name: "Gold", minScore: 90, color: "#d4a72c" }
+            ],
+            applicableTiers: [],
+            alertOnLevelDrop: true,
+            enabled: true,
+            createdAt: "2026-12-15T10:00:00Z",
+            updatedAt: "2026-12-15T10:00:00Z",
+            lastEvaluatedAt: "2026-12-15T10:00:00Z",
+            isDefault: true
+        }
+        return Json {
+            scorecards: [card],
+            services: [
+                Json { id: "payments", name: "Checkout API", slug: "checkout-api", tier: 1, ownerTeam: "Payments" },
+                Json { id: "archive", name: "Archive", slug: "cold-store", tier: null, ownerTeam: null }
+            ],
+            results: [
+                Json {
+                    scorecardId: "readiness",
+                    scorecardName: "Production readiness",
+                    score: 67,
+                    level: "bronze",
+                    levelName: "Bronze",
+                    serviceId: "payments",
+                    evaluatedAt: "2026-12-15T10:00:00Z",
+                    checks: [
+                        Json { checkId: "has_owner", "type": "has_owner", name: "Has an owner", weight: 2, status: "pass", detail: null },
+                        Json { checkId: "has_on_call", "type": "has_on_call", name: "Has an on-call schedule", weight: 2, status: "pass", detail: null },
+                        Json { checkId: "slo_within_budget", "type": "slo_within_budget", name: "SLO within budget", weight: 2, status: "fail", detail: "Budget exhausted." }
+                    ]
+                }
+            ]
+        }
+    }
+
+    [test]
+    func matrix_stops_loading_after_error_and_distinguishes_empty_overview() {
+        ignoreOpen := (path: string, title: string) => {}
+        assertContains(renderHtml(ScoreMatrix("fixture", "", true, ignoreOpen)), "Loading scorecards…")
+
+        failedHtml := renderHtml(ScoreMatrix("fixture", "", false, ignoreOpen))
+        assert(!contains(failedHtml, "Loading scorecards…"))
+        assert(!contains(failedHtml, "No services yet."))
+
+        emptyData := scoreOverview(Json { services: [], scorecards: [], results: [] }.encode())
+        assertContains(renderHtml(ScoreMatrix("fixture", emptyData, false, ignoreOpen)), "No services yet.")
+    }
+
+    [test]
+    func matrix_filters_service_links_and_score_buttons_use_selected_columns_and_rows() {
+        base := sampleOverview()
+        firstCard := base.rows("scorecards")[0]
+        levels := firstCard.rows("levels")
+        secondCard := firstCard
+            .set("id", "second")
+            .set("levels", [levels[0].set("name", "Foundation"), levels[1], levels[2]])
+
+        firstResult := base.rows("results")[0]
+        checks := firstResult.rows("checks")
+        secondResult := firstResult
+            .set("scorecardId", "second")
+            .set("level", jsonValue(null))
+            .set("checks", [checks[0].set("status", "error"), checks[1], checks[2]])
+
+        data := base
+            .set("scorecards", [firstCard, secondCard])
+            .set("results", [firstResult, secondResult])
+
+        var initOpened: string[] = []
+        opened := signal(initOpened)
+        view := ScoreMatrix(
+            "fixture",
+            scoreOverview(data.encode()),
+            false,
+            (path: string, title: string) => { opened.push(path) }
+        )
+
+        assertContains(controlHtml(view, "score-level"), "Foundation")
+        assert(!contains(controlHtml(view, "score-level"), "Bronze"))
+
+        controlChange(view, "score-tier", "none")
+        assertContains(renderHtml(view), "Archive")
+        assert(!contains(renderHtml(view), "Checkout API"))
+
+        controlChange(view, "score-team", "Payments")
+        assertContains(renderHtml(view), "No service matches these filters.")
+
+        controlChange(view, "score-tier", "1")
+        controlChange(view, "score-level", "__none__")
+        controlChange(view, "score-failing", "has_owner")
+        assertContains(renderHtml(view), "Checkout API")
+        assert(!contains(renderHtml(view), "Archive"))
+
+        controlChange(view, "score-filter", "readiness")
+        levelSelectHtml := controlHtml(view, "score-level")
+        openingTag := split(levelSelectHtml, ">")[0]
+        assert(!contains(openingTag, "value=\""))
+        assertContains(levelSelectHtml, "Bronze")
+        assertContains(renderHtml(view), "No service matches these filters.")
+
+        controlChange(view, "score-failing", "slo_within_budget")
+        controlChange(view, "score-level", "bronze")
+        controlClick(view, "Checkout API")
+        controlClick(view, "Open Checkout API (Production readiness)")
+        assertEq(opened, ["/services?service=payments", "/services?service=payments"])
+    }
+}

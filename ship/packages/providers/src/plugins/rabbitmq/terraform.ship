@@ -1,0 +1,432 @@
+import { jsonValue, readJson } from "std/json"
+import { len, substring, contains, startsWith, join } from "std/str"
+import {
+    fieldString,
+    fieldNumber,
+    fieldBool,
+    pathEncode,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfRef,
+    tfList,
+    tfMap,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+import { tagList } from "./mappers"
+
+func ident(s: string) string {
+    var out = ""
+    n := len(s)
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        if contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", ch) {
+            out = out + ch
+        } else {
+            out = out + "_"
+        }
+        i = i + 1
+    }
+    if out == "" { return "_" }
+    first := substring(out, 0, 1)
+    if !contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_", first) {
+        return "_" + out
+    }
+    return out
+}
+
+func parseObject(raw: string) Json {
+    if raw == "" { return Json {} }
+    parsed := readJson(raw)
+    return parsed.kind() == "object" ? parsed : Json {}
+}
+
+func definitionMap(defObj: Json) Json {
+    var entries = Json {}
+    for k in defObj.keys() {
+        v := defObj.get(k)
+        vk := v.kind()
+        if vk == "number" {
+            entries = entries.set(k, tfNum(v.asNum()))
+        } else if vk == "boolean" {
+            entries = entries.set(k, tfBool(v.asBool()))
+        } else if vk == "string" {
+            entries = entries.set(k, tfStr(v.asText()))
+        } else {
+            entries = entries.set(k, tfStr(v.encode()))
+        }
+    }
+    return tfMap(entries)
+}
+
+func boolFieldOr(fields: Json, key: string, defaultVal: bool) bool {
+    v := fields.get(key)
+    if !v.present() { return defaultVal }
+    return fieldBool(fields, key)
+}
+
+func policyResult(fields: Json, tfType: string) Json {
+    name := fieldString(fields, "name")
+    if name == "" { return Json {} }
+    vhost := fieldString(fields, "vhost")
+    prioVal := fieldNumber(fields, "priority")
+    prio := prioVal.kind() == "number" ? prioVal.asNum() : 0
+    applyTo := fieldString(fields, "applyTo")
+    return Json {
+        resource: Json {
+            "type": tfType,
+            name: vhost + "_" + name,
+            attributes: Json {
+                name: tfStr(name),
+                vhost: tfStr(vhost),
+                policy: tfBlock(Json {
+                    pattern: tfStr(fieldString(fields, "pattern")),
+                    priority: tfNum(prio),
+                    apply_to: tfStr(applyTo != "" ? applyTo : "all"),
+                    definition: definitionMap(parseObject(fieldString(fields, "definition")))
+                })
+            },
+            importId: name + "@" + vhost
+        }
+    }
+}
+
+export func mapRabbitTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    vhost := fieldString(fields, "vhost")
+
+    if rtId == "rabbitmq-vhost" {
+        vName := fieldString(fields, "name")
+        var attrs = Json { name: tfStr(vName) }
+        if fieldString(fields, "description") != "" {
+            attrs = attrs.set("description", tfStr(fieldString(fields, "description")))
+        }
+        if fieldString(fields, "defaultQueueType") != "" {
+            attrs = attrs.set("default_queue_type", tfStr(fieldString(fields, "defaultQueueType")))
+        }
+        mc := fieldNumber(fields, "maxConnections")
+        if mc.kind() == "number" && mc.asNum() >= 0 {
+            attrs = attrs.set("max_connections", tfStr(mc.asText()))
+        }
+        mq := fieldNumber(fields, "maxQueues")
+        if mq.kind() == "number" && mq.asNum() >= 0 {
+            attrs = attrs.set("max_queues", tfStr(mq.asText()))
+        }
+        return Json {
+            resource: Json {
+                "type": "rabbitmq_vhost",
+                name: vName != "" ? vName : "default",
+                attributes: attrs,
+                importId: vName
+            }
+        }
+    }
+
+    if rtId == "rabbitmq-exchange" {
+        name := fieldString(fields, "name")
+        if name == "" || startsWith(name, "amq.") { return jsonValue(null) }
+        exType := fieldString(fields, "type")
+        var settings = Json {
+            "type": tfStr(exType != "" ? exType : "direct"),
+            durable: tfBool(boolFieldOr(fields, "durable", true)),
+            auto_delete: tfBool(boolFieldOr(fields, "autoDelete", false))
+        }
+        exArgs := parseObject(fieldString(fields, "arguments"))
+        if exArgs.keys().length > 0 {
+            settings = settings.set("arguments", definitionMap(exArgs))
+        }
+        return Json {
+            resource: Json {
+                "type": "rabbitmq_exchange",
+                name: vhost + "_" + name,
+                attributes: Json {
+                    name: tfStr(name),
+                    vhost: tfStr(vhost),
+                    settings: tfBlock(settings)
+                },
+                importId: name + "@" + vhost
+            }
+        }
+    }
+
+    if rtId == "rabbitmq-queue" {
+        name := fieldString(fields, "name")
+        if name == "" || startsWith(name, "amq.") { return jsonValue(null) }
+        var settings = Json {
+            durable: tfBool(boolFieldOr(fields, "durable", true)),
+            auto_delete: tfBool(boolFieldOr(fields, "autoDelete", false))
+        }
+        qArgs := parseObject(fieldString(fields, "arguments"))
+        if qArgs.keys().length > 0 {
+            settings = settings.set("arguments_json", tfStr(qArgs.encode()))
+        }
+        return Json {
+            resource: Json {
+                "type": "rabbitmq_queue",
+                name: vhost + "_" + name,
+                attributes: Json {
+                    name: tfStr(name),
+                    vhost: tfStr(vhost),
+                    settings: tfBlock(settings)
+                },
+                importId: name + "@" + vhost
+            }
+        }
+    }
+
+    if rtId == "rabbitmq-binding" {
+        src := fieldString(fields, "source")
+        dest := fieldString(fields, "destination")
+        destType := fieldString(fields, "destinationType") != "" ? fieldString(fields, "destinationType") : "queue"
+        var attrs = Json {
+            source: tfStr(src),
+            vhost: tfStr(vhost),
+            destination: tfStr(dest),
+            destination_type: tfStr(destType),
+            routing_key: tfStr(fieldString(fields, "routingKey"))
+        }
+        bArgs := parseObject(fieldString(fields, "arguments"))
+        if bArgs.keys().length > 0 {
+            attrs = attrs.set("arguments_json", tfStr(bArgs.encode()))
+        }
+        props := fieldString(fields, "propertiesKey")
+        importParts := [
+            pathEncode(vhost),
+            pathEncode(src),
+            pathEncode(dest),
+            pathEncode(destType),
+            pathEncode(props)
+        ]
+        return Json {
+            resource: Json {
+                "type": "rabbitmq_binding",
+                name: src + "_" + dest,
+                attributes: attrs,
+                importId: join(importParts, "/")
+            }
+        }
+    }
+
+    if rtId == "rabbitmq-policy" {
+        res := policyResult(fields, "rabbitmq_policy")
+        return res.keys().length == 0 ? jsonValue(null) : res
+    }
+
+    if rtId == "rabbitmq-operator-policy" {
+        res := policyResult(fields, "rabbitmq_operator_policy")
+        return res.keys().length == 0 ? jsonValue(null) : res
+    }
+
+    if rtId == "rabbitmq-user" {
+        name := fieldString(fields, "name")
+        if name == "" { return jsonValue(null) }
+        varName := "rabbitmq_user_" + ident(name) + "_password"
+        tags := tagList(fields.get("tags"))
+        var attrs = Json {
+            name: tfStr(name),
+            password: tfRef("var." + varName)
+        }
+        if tags.length > 0 {
+            var tfTags: Json[] = []
+            for t in tags { tfTags.push(tfStr(t)) }
+            attrs = attrs.set("tags", tfList(tfTags))
+        }
+        return Json {
+            resource: Json {
+                "type": "rabbitmq_user",
+                name,
+                attributes: attrs,
+                importId: name,
+                comments: [
+                    "The current password cannot be read back; set the variable to keep or rotate it."
+                ]
+            },
+            variables: [
+                Json {
+                    name: varName,
+                    description: "Password for RabbitMQ user " + name,
+                    sensitive: true
+                }
+            ]
+        }
+    }
+
+    if rtId == "rabbitmq-permission" {
+        user := fieldString(fields, "user")
+        return Json {
+            resource: Json {
+                "type": "rabbitmq_permissions",
+                name: user + "_" + vhost,
+                attributes: Json {
+                    user: tfStr(user),
+                    vhost: tfStr(vhost),
+                    permissions: tfBlock(Json {
+                        configure: tfStr(fieldString(fields, "configure")),
+                        write: tfStr(fieldString(fields, "write")),
+                        read: tfStr(fieldString(fields, "read"))
+                    })
+                },
+                importId: user + "@" + vhost
+            }
+        }
+    }
+
+    if rtId == "rabbitmq-topic-permission" {
+        user := fieldString(fields, "user")
+        exchange := fieldString(fields, "exchange")
+        return Json {
+            resource: Json {
+                "type": "rabbitmq_topic_permissions",
+                name: user + "_" + vhost + "_" + exchange,
+                attributes: Json {
+                    user: tfStr(user),
+                    vhost: tfStr(vhost),
+                    permissions: tfBlock(Json {
+                        exchange: tfStr(exchange),
+                        write: tfStr(fieldString(fields, "write")),
+                        read: tfStr(fieldString(fields, "read"))
+                    })
+                },
+                importId: user + "@" + vhost,
+                comments: [
+                    "The provider manages all of a user's topic permissions in a vhost as one resource."
+                ]
+            }
+        }
+    }
+
+    if rtId == "rabbitmq-federation-upstream" {
+        name := fieldString(fields, "name")
+        varName := "rabbitmq_upstream_" + ident(vhost + "_" + name) + "_uri"
+        var defAttrs = Json { uri: tfRef("var." + varName) }
+        numFields := [
+            ["prefetchCount", "prefetch_count"],
+            ["reconnectDelay", "reconnect_delay"],
+            ["maxHops", "max_hops"],
+            ["expires", "expires"],
+            ["messageTtl", "message_ttl"]
+        ]
+        for pair in numFields {
+            v := fieldNumber(fields, pair[0])
+            if v.kind() == "number" {
+                defAttrs = defAttrs.set(pair[1], tfNum(v.asNum()))
+            }
+        }
+        if fieldString(fields, "ackMode") != "" {
+            defAttrs = defAttrs.set("ack_mode", tfStr(fieldString(fields, "ackMode")))
+        }
+        if fieldString(fields, "exchange") != "" {
+            defAttrs = defAttrs.set("exchange", tfStr(fieldString(fields, "exchange")))
+        }
+        if fieldString(fields, "queue") != "" {
+            defAttrs = defAttrs.set("queue", tfStr(fieldString(fields, "queue")))
+        }
+        if fields.get("trustUserId").present() {
+            defAttrs = defAttrs.set("trust_user_id", tfBool(fieldBool(fields, "trustUserId")))
+        }
+        return Json {
+            resource: Json {
+                "type": "rabbitmq_federation_upstream",
+                name: vhost + "_" + name,
+                attributes: Json {
+                    name: tfStr(name),
+                    vhost: tfStr(vhost),
+                    definition: tfBlock(defAttrs)
+                },
+                importId: name + "@" + vhost
+            },
+            variables: [
+                Json {
+                    name: varName,
+                    description: "AMQP URI (with credentials) of federation upstream " + name,
+                    sensitive: true
+                }
+            ]
+        }
+    }
+
+    if rtId == "rabbitmq-shovel" {
+        name := fieldString(fields, "name")
+        srcVar := "rabbitmq_shovel_" + ident(vhost + "_" + name) + "_source_uri"
+        dstVar := "rabbitmq_shovel_" + ident(vhost + "_" + name) + "_destination_uri"
+        var infoAttrs = Json {
+            source_uri: tfRef("var." + srcVar),
+            destination_uri: tfRef("var." + dstVar)
+        }
+        optFields := [
+            ["srcProtocol", "source_protocol"],
+            ["srcQueue", "source_queue"],
+            ["srcExchange", "source_exchange"],
+            ["srcExchangeKey", "source_exchange_key"],
+            ["destProtocol", "destination_protocol"],
+            ["destQueue", "destination_queue"],
+            ["destExchange", "destination_exchange"],
+            ["ackMode", "ack_mode"]
+        ]
+        for pair in optFields {
+            val := fieldString(fields, pair[0])
+            if val != "" {
+                infoAttrs = infoAttrs.set(pair[1], tfStr(val))
+            }
+        }
+        return Json {
+            resource: Json {
+                "type": "rabbitmq_shovel",
+                name: vhost + "_" + name,
+                attributes: Json {
+                    name: tfStr(name),
+                    vhost: tfStr(vhost),
+                    info: tfBlock(infoAttrs)
+                },
+                importId: name + "@" + vhost
+            },
+            variables: [
+                Json { name: srcVar, description: "Source URI of shovel " + name, sensitive: true },
+                Json { name: dstVar, description: "Destination URI of shovel " + name, sensitive: true }
+            ]
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func rabbitTerraformExport() Json {
+    return Json {
+        provider: Json { name: "rabbitmq", source: "cyrilgdn/rabbitmq", version: "~> 1.10" },
+        providerConfig: Json {
+            endpoint: tfRef("var.rabbitmq_endpoint"),
+            username: tfRef("var.rabbitmq_username"),
+            password: tfRef("var.rabbitmq_password")
+        },
+        variables: [
+            Json {
+                name: "rabbitmq_endpoint",
+                description: "Management API URL, e.g. https://mq.example.com:15671"
+            },
+            Json {
+                name: "rabbitmq_username",
+                description: "Management user with the administrator tag"
+            },
+            Json {
+                name: "rabbitmq_password",
+                description: "Password for that user",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "rabbitmq-vhost",
+            "rabbitmq-exchange",
+            "rabbitmq-queue",
+            "rabbitmq-binding",
+            "rabbitmq-policy",
+            "rabbitmq-operator-policy",
+            "rabbitmq-user",
+            "rabbitmq-permission",
+            "rabbitmq-topic-permission",
+            "rabbitmq-federation-upstream",
+            "rabbitmq-shovel"
+        ]
+    }
+}

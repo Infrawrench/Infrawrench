@@ -1,0 +1,173 @@
+import { jsonField } from "std/json"
+import { systemLocale } from "std/intl"
+import { split } from "std/str"
+import { fixed } from "std/math"
+import { textOr } from "../records"
+import { money } from "../charts/values"
+import { ratioMetric } from "./reportCsv"
+import { networkScope } from "./Network"
+
+export func reportAmount(value: number, currency: string) string {
+    return money(value,currency,systemLocale())
+}
+
+export func commitmentHint(metric: string) string {
+    if metric == "coverage" { return "Usage covered by commitments, as a share of all usage. The lower bound." }
+    if metric == "eligibleCoverage" {
+        return "Covered usage as a share of usage in services and regions a commitment covered at some point in the window. The upper bound."
+    }
+    if metric == "utilization" { return "Used commitment as a share of everything committed." }
+    if metric == "effectiveSavingsRate" { return "Net savings as a share of what all this usage would have cost on demand." }
+    if metric == "netSavings" { return "What covered usage would have cost on demand, minus what it cost, minus unused commitment." }
+    if metric == "onDemandRemainder" { return "Usage no commitment covered, billed on demand." }
+    if metric == "commitmentCost" { return "Used plus unused commitment, amortized." }
+    if metric == "usedCommitmentCost" { return "Commitment that paid for usage." }
+    if metric == "unusedCommitmentCost" { return "Commitment no usage absorbed: money that bought nothing." }
+    return ""
+}
+
+export func commitmentValue(metrics: Json, key: string, currency: string) string {
+    value := metrics.get(key)
+    if value.kind() != "number" { return "—" }
+    return ratioMetric(key) ? fixed(value.asNum()*100,1)+"%" : reportAmount(value.asNum(),currency)
+}
+
+export func reportEndpoint(ref: string, label: string) string {
+    if ref == "infrawrench:truncated" { return "Flows outside the stored top pairs" }
+    if ref == "infrawrench:unattributed" { return "Unidentified peer" }
+    if ref == "internet" { return "Internet" }
+    return textOr(label,ref)
+}
+
+export func trafficClass(key: string) string {
+    if key == "cross_zone" { return "Cross-zone (incl. intra-region peering)" }
+    if key == "private_interconnect" { return "Transit, VPN & interconnect" }
+    return networkScope(key)
+}
+
+func flowGroup(key: string, label: string, group: string) string {
+    if key == "__other__" { return "Everything else" }
+    if group == "none" { return "All traffic" }
+    if group == "traffic_class" { return trafficClass(key) }
+    if group == "source" || group == "destination" { return reportEndpoint(key,label) }
+    if group == "pair" || group == "zone_pair" || group == "region_pair" {
+        // The API separates stable endpoint keys with the ASCII unit separator.
+        parts := split(key,jsonField("{\"separator\":\"\\u001f\"}","separator"))
+        a := parts[0]
+        b := parts.length > 1 ? parts[1] : ""
+        if group != "pair" { return textOr(a,"Not set")+" → "+textOr(b,"Not set") }
+        if a == "infrawrench:truncated" { return reportEndpoint(a,"") }
+        names := split(label," → ")
+        return reportEndpoint(a,names[0])+" → "+reportEndpoint(b,names.length > 1 ? names[1] : "")
+    }
+    return key == "" ? "Not set" : textOr(label,key)
+}
+
+func commitmentGroup(key: string, label: string, group: string) string {
+    if key == "__on_demand__" { return "On demand (not covered)" }
+    if key == "__unattributed__" { return "Covered, commitment not reported" }
+    if key == "__unknown_kind__" { return "Commitment not in inventory" }
+    if group == "none" { return "All commitments" }
+    if key == "" { return group == "region" ? "No region" : "Not set" }
+    if group == "commitment_type" {
+        kinds := Json { reservation: "Reservations", savings_plan: "Savings plans", committed_use: "Committed-use discounts" }
+        if kinds.text(key) != "" { return kinds.text(key) }
+    }
+    return textOr(label,key)
+}
+
+export func reportSeries(row: Json, group: string, network: bool, mixed: bool) string {
+    key := row.text("groupKey")
+    label := row.text("label")
+    name := network ? flowGroup(key,label,group) : commitmentGroup(key,label,group)
+    return name + (mixed ? " ("+row.text("currency")+")" : "")
+}
+
+export func reportNotice(entry: Json) string {
+    if entry.text("message") != "" { return entry.text("message") }
+    key := entry.kind() == "string" ? entry.asText() : entry.text("kind")
+    notices := Json {
+        collection_disabled: "Flow collection is off for this organization, so nothing new is being recorded. An admin turns it on under Network.",
+        no_flow_accounts: "None of the accounts you can see has a provider that reports network flows.",
+        beyond_retention: "The window starts more than 90 days ago. Flows are kept for 90 days, so the earliest buckets are empty.",
+        sampled_sources: "Some figures come from a flow source that samples traffic. Those bytes are the provider’s scaled-up estimate and are marked as sampled.",
+        recut_excluded: "Kubernetes cluster traffic is left out because it also crosses the node interfaces a cloud flow log counts. Filter to a cluster’s account to report on it.",
+        unattributed_traffic: "Some bytes could not be tied to a workload at one end. They are counted in the totals and never spread across the named pairs.",
+        truncated_traffic: "Some days had more pairs than are stored. The remainder is counted as flows outside the stored top pairs.",
+        multiple_currencies: "Rate cards in more than one currency are in scope, so totals are per currency.",
+        unused_lumped_monthly: "AWS reports a month’s unused commitment on the first day of the month (or the purchase day), so daily and weekly utilization dip there. Use monthly granularity for AWS utilization.",
+        unattributed_commitment_usage: "Some covered usage is not tied to a specific commitment. AWS billing data cannot say which reservation or savings plan covered an hour, so it is grouped as “Covered, commitment not reported”.",
+        partial_savings_measurement: "Some covered usage has no reported on-demand price, so savings count it as saving nothing. Savings here are a lower bound.",
+        no_measurable_accounts: "No account in scope reports covered usage separately, so coverage, utilization and savings cannot be measured."
+    }
+    return textOr(notices.text(key),key)
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { len } from "std/str"
+    import { assert, assertContains, assertEq } from "std/testing"
+
+    [test]
+    func money_labels_use_chart_precision_above_and_below_ten() {
+        amounts := [0, 3.25, 9.99, 10, 17.25, -42.75]
+        usdExpected := ["$0.00", "$3.25", "$9.99", "$10", "$17", "-$43"]
+        eurExpected := ["€0.00", "€3.25", "€9.99", "€10", "€17", "-€43"]
+        jpyExpected := ["¥0", "¥3.25", "¥9.99", "¥10", "¥17", "-¥43"]
+        var i = 0
+        for i < amounts.length {
+            amount := amounts[i]
+            assertEq(money(amount, "USD", "en-US"), usdExpected[i])
+            assertEq(money(amount, "EUR", "en-US"), eurExpected[i])
+            assertEq(money(amount, "JPY", "en-US"), jpyExpected[i])
+            for code in ["USD", "EUR", "JPY"] {
+                assertEq(
+                    commitmentValue(Json { netSavings: amount }, "netSavings", code),
+                    money(amount, code, systemLocale())
+                )
+            }
+            i = i + 1
+        }
+    }
+
+    [test]
+    func commitment_hints_and_sentinels_explain_measurements_and_notices() {
+        keys := [
+            "coverage", "eligibleCoverage", "utilization", "effectiveSavingsRate",
+            "netSavings", "onDemandRemainder", "commitmentCost",
+            "usedCommitmentCost", "unusedCommitmentCost"
+        ]
+        for key in keys {
+            assert(len(commitmentHint(key)) > 20)
+        }
+        assertContains(commitmentHint("coverage"), "lower bound")
+        assertContains(commitmentHint("eligibleCoverage"), "upper bound")
+        assertContains(commitmentHint("netSavings"), "minus unused commitment")
+        assertEq(commitmentHint("bytes"), "")
+
+        sep := jsonField("{\"separator\":\"\\u001f\"}", "separator")
+        assertEq(
+            reportSeries(Json { groupKey: "infrawrench:unattributed" + sep + "internet", label: "" }, "pair", true, false),
+            "Unidentified peer → Internet"
+        )
+        assertEq(
+            reportSeries(Json { groupKey: "infrawrench:truncated" + sep, label: "" }, "pair", true, false),
+            "Flows outside the stored top pairs"
+        )
+        assertEq(
+            reportSeries(Json { groupKey: sep + "west", label: "" }, "zone_pair", true, false),
+            "Not set → west"
+        )
+        assertEq(
+            reportSeries(Json { groupKey: "__unknown_kind__", label: "" }, "commitment", false, false),
+            "Commitment not in inventory"
+        )
+        assertEq(
+            reportSeries(Json { groupKey: "__on_demand__", label: "" }, "commitment", false, false),
+            "On demand (not covered)"
+        )
+        assertEq(reportNotice(jsonValue("future_notice")), "future_notice")
+        assertEq(reportNotice(Json { message: "Temporary maintenance" }), "Temporary maintenance")
+    }
+}

@@ -1,0 +1,25 @@
+import { trim } from "std/str"
+import { pathEncode, shellQuote } from "@infrawrench/ship-plugin-base"
+
+export func nomadRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "orphan" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    if resource.text("resourceTypeId") != "nomad-node" { return [] }
+    id := trim(resource.text("externalId"))
+    if id == "" { return [] }
+    return [
+        Json {
+            tool: "nomad",
+            command: "nomad node status " + shellQuote(id),
+            description: "Confirm the node is still down before removing it.",
+            destructive: false
+        },
+        Json {
+            tool: "nomad",
+            command: "nomad operator api -X POST " + shellQuote("/v1/node/" + pathEncode(id) + "/purge"),
+            description: "Purge the down node from the cluster state; its allocations are marked lost and rescheduled. A node that comes back re-registers.",
+            destructive: true
+        }
+    ]
+}

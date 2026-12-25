@@ -1,0 +1,153 @@
+import { jsonValue } from "std/json"
+import { substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { postmarkFetch } from "./api"
+
+export func metricsWindowMs() number {
+    return 2592000000
+}
+
+export func rangeOrDefault(timeRange: Json) Json {
+    if timeRange.kind() == "object" &&
+        timeRange.get("startMs").kind() == "number" &&
+        timeRange.get("endMs").kind() == "number" {
+        return timeRange
+    }
+    endMs := now()
+    return Json {
+        startMs: endMs - metricsWindowMs(),
+        endMs
+    }
+}
+
+func dayStr(ms: number) string {
+    iso := isoFromMillis(ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : iso
+}
+
+func toNumVal(v: Json) number {
+    if v.kind() == "number" {
+        n := v.asNum()
+        return finite(n) ? n : 0
+    }
+    if v.kind() == "string" && v.asText() != "" {
+        n := parseNumber(v.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+export func seriesFromDays(days: Json[], label: string, fieldKeys: string[], unit: string) Json {
+    var points: Json[] = []
+    for d in days {
+        if d.kind() != "object" || d.get("Date").kind() != "string" { continue }
+        rawDate := d.text("Date")
+        dayPart := len(rawDate) >= 10 ? substring(rawDate, 0, 10) : rawDate
+        timestamp := isoMillis(dayPart + "T00:00:00Z")
+        if !finite(timestamp) { continue }
+        var sum = 0
+        for k in fieldKeys {
+            sum = sum + toNumVal(d.get(k))
+        }
+        points.push(Json { timestamp, value: sum })
+    }
+    if points.length == 0 { return jsonValue(null) }
+    ordered := sorted(points, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+    return Json { label, unit, points: ordered }
+}
+
+func metricSpecs() Json[] {
+    return [
+        Json {
+            path: "/stats/outbound/sends",
+            series: [Json { label: "Sent", fields: ["Sent"], unit: "emails" }]
+        },
+        Json {
+            path: "/stats/outbound/bounces",
+            series: [
+                Json { label: "Hard bounces", fields: ["HardBounce"], unit: "emails" },
+                Json { label: "Soft bounces", fields: ["SoftBounce", "Transient"], unit: "emails" },
+                Json { label: "SMTP API errors", fields: ["SMTPApiError"], unit: "emails" }
+            ]
+        },
+        Json {
+            path: "/stats/outbound/spam",
+            series: [Json { label: "Spam complaints", fields: ["SpamComplaint"], unit: "emails" }]
+        },
+        Json {
+            path: "/stats/outbound/opens",
+            series: [
+                Json { label: "Opens", fields: ["Opens"], unit: "opens" },
+                Json { label: "Unique opens", fields: ["Unique"], unit: "opens" }
+            ]
+        },
+        Json {
+            path: "/stats/outbound/clicks",
+            series: [
+                Json { label: "Clicks", fields: ["Clicks"], unit: "clicks" },
+                Json { label: "Unique clicks", fields: ["Unique"], unit: "clicks" }
+            ]
+        }
+    ]
+}
+
+export func statsSeries(
+    transport: Json,
+    http: HttpHostServices,
+    serverToken: string,
+    timeRange: Json,
+    messageStream: string
+) Json {
+    var query = Json {
+        fromdate: dayStr(timeRange.num("startMs")),
+        todate: dayStr(timeRange.num("endMs"))
+    }
+    if messageStream != "" {
+        query = query.set("messagestream", jsonValue(messageStream))
+    }
+
+    specs := metricSpecs()
+    var anyOk = false
+    var out: Json[] = []
+    for spec in specs {
+        res := postmarkFetch(transport, http, "server", serverToken, spec.text("path"), "GET", query, jsonValue(null))
+        if !res.flag("ok") { continue }
+        anyOk = true
+        days := res.get("body").rows("Days")
+        for s in spec.rows("series") {
+            var keys: string[] = []
+            for f in s.rows("fields") { keys.push(f.asText()) }
+            built := seriesFromDays(days, s.text("label"), keys, s.text("unit"))
+            if built.present() { out.push(built) }
+        }
+    }
+
+    if !anyOk {
+        return Json {
+            ok: false,
+            items: [],
+            error: "Postmark plugin: the Stats API answered none of the metric requests"
+        }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func outboundOverview(
+    transport: Json,
+    http: HttpHostServices,
+    serverToken: string,
+    messageStream: string
+) Json {
+    endMs := now()
+    var query = Json {
+        fromdate: dayStr(endMs - metricsWindowMs()),
+        todate: dayStr(endMs)
+    }
+    if messageStream != "" {
+        query = query.set("messagestream", jsonValue(messageStream))
+    }
+    return postmarkFetch(transport, http, "server", serverToken, "/stats/outbound", "GET", query, jsonValue(null))
+}

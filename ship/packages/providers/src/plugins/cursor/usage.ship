@@ -1,0 +1,302 @@
+import { jsonValue } from "std/json"
+import { trim, toLower, substring, len } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, sorted, compareText } from "std/collections"
+import { eventCents, eventDay, isUsageBased } from "./cost_data"
+
+export func numVal(v: Json) number {
+    if v.kind() == "number" {
+        n := v.asNum()
+        return finite(n) ? n : 0
+    }
+    if v.kind() == "string" && trim(v.asText()) != "" {
+        n := parseNumber(v.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+export func dailyRequests(row: Json) number {
+    return numVal(row.get("composerRequests")) +
+        numVal(row.get("chatRequests")) +
+        numVal(row.get("agentRequests")) +
+        numVal(row.get("cmdkUsages")) +
+        numVal(row.get("bugbotUsages"))
+}
+
+func dayOfRow(row: Json) string {
+    if row.text("day") != "" { return row.text("day") }
+    d := row.get("date")
+    if d.kind() == "number" && finite(d.asNum()) {
+        iso := isoFromMillis(d.asNum())
+        if len(iso) >= 10 { return substring(iso, 0, 10) }
+    }
+    return ""
+}
+
+export func memberActivity(rows: Json[]) Json {
+    out := dict<Json>()
+    latestDay := dict<string>()
+    modelCounts := dict<Json>()
+    for row in rows {
+        email := toLower(row.text("email"))
+        day := dayOfRow(row)
+        if email == "" || day == "" { continue }
+        if row.get("isActive").kind() == "boolean" && !row.flag("isActive") { continue }
+        cur := out.getOr(email, Json {
+            lastActiveDay: "",
+            activeDays: 0,
+            requests: 0,
+            usageBasedRequests: 0,
+            acceptedLines: 0,
+            tabsAccepted: 0,
+            mostUsedModel: "",
+            clientVersion: ""
+        })
+        lastDay := day > cur.text("lastActiveDay") ? day : cur.text("lastActiveDay")
+        var clientVer = cur.text("clientVersion")
+        if row.text("clientVersion") != "" && day >= latestDay.getOr(email, "") {
+            clientVer = row.text("clientVersion")
+            latestDay.put(email, day)
+        }
+        updated := Json {
+            lastActiveDay: lastDay,
+            activeDays: cur.num("activeDays") + 1,
+            requests: cur.num("requests") + dailyRequests(row),
+            usageBasedRequests: cur.num("usageBasedRequests") + numVal(row.get("usageBasedReqs")),
+            acceptedLines: cur.num("acceptedLines") + numVal(row.get("acceptedLinesAdded")),
+            tabsAccepted: cur.num("tabsAccepted") + numVal(row.get("totalTabsAccepted")),
+            mostUsedModel: cur.text("mostUsedModel"),
+            clientVersion: clientVer
+        }
+        out.put(email, updated)
+        modelName := row.text("mostUsedModel")
+        if modelName != "" {
+            counts := modelCounts.getOr(email, Json {})
+            prev := counts.get(modelName).kind() == "number" ? counts.num(modelName) : 0
+            modelCounts.put(email, counts.set(modelName, jsonValue(prev + 1)))
+        }
+    }
+    for email in modelCounts.keys() {
+        counts := modelCounts.getOr(email, Json {})
+        var bestModel = ""
+        var bestCount = -1
+        for mName in counts.keys() {
+            c := counts.num(mName)
+            if c > bestCount {
+                bestCount = c
+                bestModel = mName
+            }
+        }
+        if bestModel != "" && out.has(email) {
+            cur := out.getOr(email, Json {})
+            out.put(email, cur.set("mostUsedModel", jsonValue(bestModel)))
+        }
+    }
+    var result = Json {}
+    for email in out.keys() {
+        result = result.set(email, out.getOr(email, Json {}))
+    }
+    return result
+}
+
+export func modelUsage(events: Json[]) Json[] {
+    byModel := dict<Json>()
+    usersByModel := dict<Json>()
+    for ev in events {
+        model := trim(ev.text("model"))
+        if model == "" { continue }
+        cur := byModel.getOr(model, Json {
+            model,
+            requests: 0,
+            usageBasedRequests: 0,
+            includedRequests: 0,
+            usageBasedCents: 0,
+            tokenCostCents: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            maxModeRequests: 0,
+            users: 0,
+            lastUsedMs: 0
+        })
+        var usageReqs = cur.num("usageBasedRequests")
+        var usageCents = cur.num("usageBasedCents")
+        var includedReqs = cur.num("includedRequests")
+        if isUsageBased(ev) {
+            usageReqs = usageReqs + 1
+            usageCents = usageCents + eventCents(ev)
+        } else if testPattern("included", "i", ev.text("kind")) {
+            includedReqs = includedReqs + 1
+        }
+        tu := ev.get("tokenUsage")
+        tokCost := tu.kind() == "object" ? numVal(tu.get("totalCents")) : 0
+        inTok := tu.kind() == "object" ? numVal(tu.get("inputTokens")) : 0
+        outTok := tu.kind() == "object" ? numVal(tu.get("outputTokens")) : 0
+        crTok := tu.kind() == "object" ? numVal(tu.get("cacheReadTokens")) : 0
+        cwTok := tu.kind() == "object" ? numVal(tu.get("cacheWriteTokens")) : 0
+        maxModeAdd := ev.flag("maxMode") ? 1 : 0
+        evTs := numVal(ev.get("timestamp"))
+        lastMs := evTs > cur.num("lastUsedMs") ? evTs : cur.num("lastUsedMs")
+
+        if ev.text("userEmail") != "" {
+            uSet := usersByModel.getOr(model, Json {})
+            usersByModel.put(model, uSet.set(toLower(ev.text("userEmail")), jsonValue(true)))
+        }
+
+        byModel.put(model, Json {
+            model,
+            requests: cur.num("requests") + 1,
+            usageBasedRequests: usageReqs,
+            includedRequests: includedReqs,
+            usageBasedCents: usageCents,
+            tokenCostCents: cur.num("tokenCostCents") + tokCost,
+            inputTokens: cur.num("inputTokens") + inTok,
+            outputTokens: cur.num("outputTokens") + outTok,
+            cacheReadTokens: cur.num("cacheReadTokens") + crTok,
+            cacheWriteTokens: cur.num("cacheWriteTokens") + cwTok,
+            maxModeRequests: cur.num("maxModeRequests") + maxModeAdd,
+            users: 0,
+            lastUsedMs: lastMs
+        })
+    }
+
+    var items: Json[] = []
+    for mName in byModel.keys() {
+        entry := byModel.getOr(mName, Json {})
+        uSet := usersByModel.getOr(mName, Json {})
+        items.push(entry.set("users", jsonValue(uSet.keys().length)))
+    }
+    return sorted(items, (a: Json, b: Json) => b.num("requests") - a.num("requests"))
+}
+
+func buildSeries(label: string, unit: string, byDay: Json) Json {
+    days := sorted(byDay.keys(), (a: string, b: string) => compareText(a, b))
+    var points: Json[] = []
+    for day in days {
+        val := byDay.num(day)
+        points.push(Json {
+            timestamp: isoMillis(day + "T00:00:00Z"),
+            value: round(val * 100) / 100
+        })
+    }
+    return Json { label, unit, points }
+}
+
+func bumpDay(byDay: Json, day: string, delta: number) Json {
+    prev := byDay.get(day).kind() == "number" ? byDay.num(day) : 0
+    return byDay.set(day, jsonValue(prev + delta))
+}
+
+export func dailyUsageSeries(rows: Json[], perMember: bool) Json[] {
+    var active = Json {}
+    var agent = Json {}
+    var chat = Json {}
+    var composer = Json {}
+    var cmdk = Json {}
+    var bugbot = Json {}
+    var included = Json {}
+    var usageBased = Json {}
+    var apiKey = Json {}
+    var linesAccepted = Json {}
+    var linesSuggested = Json {}
+    var tabsShown = Json {}
+    var tabsAccepted = Json {}
+
+    for row in rows {
+        day := dayOfRow(row)
+        if day == "" { continue }
+        if !(row.get("isActive").kind() == "boolean" && !row.flag("isActive")) {
+            active = bumpDay(active, day, 1)
+        }
+        agent = bumpDay(agent, day, numVal(row.get("agentRequests")))
+        chat = bumpDay(chat, day, numVal(row.get("chatRequests")))
+        composer = bumpDay(composer, day, numVal(row.get("composerRequests")))
+        cmdk = bumpDay(cmdk, day, numVal(row.get("cmdkUsages")))
+        bugbot = bumpDay(bugbot, day, numVal(row.get("bugbotUsages")))
+        included = bumpDay(included, day, numVal(row.get("subscriptionIncludedReqs")))
+        usageBased = bumpDay(usageBased, day, numVal(row.get("usageBasedReqs")))
+        apiKey = bumpDay(apiKey, day, numVal(row.get("apiKeyReqs")))
+        linesAccepted = bumpDay(linesAccepted, day, numVal(row.get("acceptedLinesAdded")))
+        linesSuggested = bumpDay(linesSuggested, day, numVal(row.get("totalLinesAdded")))
+        tabsShown = bumpDay(tabsShown, day, numVal(row.get("totalTabsShown")))
+        tabsAccepted = bumpDay(tabsAccepted, day, numVal(row.get("totalTabsAccepted")))
+    }
+
+    var tabRate = Json {}
+    for day in tabsShown.keys() {
+        shown := tabsShown.num(day)
+        if shown > 0 {
+            acc := tabsAccepted.get(day).kind() == "number" ? tabsAccepted.num(day) : 0
+            tabRate = tabRate.set(day, jsonValue((acc / shown) * 100))
+        }
+    }
+
+    var out: Json[] = []
+    if !perMember { out.push(buildSeries("Active users", "users", active)) }
+    out.push(buildSeries("Agent requests", "requests", agent))
+    out.push(buildSeries("Chat requests", "requests", chat))
+    out.push(buildSeries("Composer requests", "requests", composer))
+    out.push(buildSeries("Cmd+K uses", "uses", cmdk))
+    out.push(buildSeries("Bugbot runs", "runs", bugbot))
+    out.push(buildSeries("Included requests", "requests", included))
+    out.push(buildSeries("Usage-based requests", "requests", usageBased))
+    out.push(buildSeries("Own API key requests", "requests", apiKey))
+    out.push(buildSeries("Lines suggested", "lines", linesSuggested))
+    out.push(buildSeries("Lines accepted", "lines", linesAccepted))
+    out.push(buildSeries("Tab suggestions accepted", "suggestions", tabsAccepted))
+    out.push(buildSeries("Tab acceptance rate", "%", tabRate))
+    return out
+}
+
+export func eventSeries(events: Json[]) Json[] {
+    var requests = Json {}
+    var usageRequests = Json {}
+    var spend = Json {}
+    var input = Json {}
+    var output = Json {}
+    var cacheRead = Json {}
+    var cacheWrite = Json {}
+
+    for ev in events {
+        day := eventDay(ev)
+        if day == "" { continue }
+        requests = bumpDay(requests, day, 1)
+        if isUsageBased(ev) {
+            usageRequests = bumpDay(usageRequests, day, 1)
+            spend = bumpDay(spend, day, eventCents(ev) / 100)
+        }
+        tu := ev.get("tokenUsage")
+        if tu.kind() == "object" {
+            input = bumpDay(input, day, numVal(tu.get("inputTokens")))
+            output = bumpDay(output, day, numVal(tu.get("outputTokens")))
+            cacheRead = bumpDay(cacheRead, day, numVal(tu.get("cacheReadTokens")))
+            cacheWrite = bumpDay(cacheWrite, day, numVal(tu.get("cacheWriteTokens")))
+        }
+    }
+
+    return [
+        buildSeries("Requests", "requests", requests),
+        buildSeries("Usage-based requests", "requests", usageRequests),
+        buildSeries("Usage-based spend", "USD", spend),
+        buildSeries("Input tokens", "tokens", input),
+        buildSeries("Output tokens", "tokens", output),
+        buildSeries("Cache read tokens", "tokens", cacheRead),
+        buildSeries("Cache write tokens", "tokens", cacheWrite)
+    ]
+}
+
+export func analyticsSeries(rows: Json[], label: string, unit: string, dayFn: (row: Json) => string, valueFn: (row: Json) => number) Json {
+    var byDay = Json {}
+    for row in rows {
+        rawDay := dayFn(row)
+        day := len(rawDay) >= 10 ? substring(rawDay, 0, 10) : rawDay
+        if day != "" {
+            byDay = bumpDay(byDay, day, valueFn(row))
+        }
+    }
+    return buildSeries(label, unit, byDay)
+}

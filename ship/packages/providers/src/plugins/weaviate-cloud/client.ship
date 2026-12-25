@@ -1,0 +1,1843 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, stripPrefix, toUpper } from "std/str"
+import { floor, finite } from "std/math"
+import { now } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import {
+    pathEncode,
+    requireListPage,
+    reportUnreadListPart
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { canKeep, keepValue, readKept, secretsOf } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    normalizeEndpoint,
+    clusterKeyOf,
+    endpointHost,
+    isWeaviateCloudHost,
+    weaviateRequest
+} from "./api"
+import {
+    parseRefreshToken,
+    cloudRequest,
+    cloudList,
+    cloudCreateCluster
+} from "./cloud"
+import {
+    clusterResourceId,
+    collectionStats,
+    externalOf,
+    mapAlias,
+    mapBackup,
+    mapCluster,
+    mapCollection,
+    mapRole,
+    mapTenant,
+    mapUser,
+    partsOf,
+    splitScoped
+} from "./mappers"
+import {
+    enrichCollectionsKey,
+    enrichNodesKey,
+    enrichPermissionsKey,
+    enrichPropertiesKey,
+    enrichShardsKey,
+    renderWeaviateDetail,
+    renderWeaviateSidebarItem
+} from "./render"
+
+export func userKeyField() string { return "apiKey" }
+export func clusterKeyField() string { return "apiKey" }
+export func pendingKeyField() string { return "pendingKey" }
+
+func nodesTtlMs() number { return 30000 }
+func metaTtlMs() number { return 300000 }
+func cloudTtlMs() number { return 60000 }
+func regionsTtlMs() number { return 600000 }
+func tenantCollectionsPerPoll() number { return 200 }
+func notConnectedMsg() string {
+    return "is not connected. Open the cluster and use Connect, or add its endpoint and key under More clusters in the account settings."
+}
+
+export func dataTypes() string[] {
+    return [
+        "text", "text[]", "int", "int[]", "number", "number[]",
+        "boolean", "boolean[]", "date", "date[]", "uuid", "uuid[]",
+        "geoCoordinates", "phoneNumber", "blob", "object", "object[]"
+    ]
+}
+
+export func tenantStatuses() string[] {
+    return ["ACTIVE", "INACTIVE", "OFFLOADED", "OFFLOADING", "ONLOADING"]
+}
+
+func trimField(fields: Json, key: string) string {
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+func parseIntField(fields: Json, key: string, label: string, minVal: number) Json {
+    if fields.kind() != "object" || !fields.get(key).exists() {
+        return Json { ok: true, hasValue: false, value: 0, error: "" }
+    }
+    raw := trim(fields.text(key))
+    if raw == "" {
+        return Json { ok: true, hasValue: false, value: 0, error: "" }
+    }
+    parsed := readJson(raw)
+    if parsed.kind() != "number" {
+        return Json { ok: false, hasValue: false, value: 0, error: label + " must be a whole number of at least " + minVal + "." }
+    }
+    n := parsed.asNum()
+    if !finite(n) || floor(n) != n || n < minVal {
+        return Json { ok: false, hasValue: false, value: 0, error: label + " must be a whole number of at least " + minVal + "." }
+    }
+    return Json { ok: true, hasValue: true, value: n, error: "" }
+}
+
+func parseFormArg(raw: Json) Json {
+    if raw.kind() != "string" { return Json {} }
+    parsed := readJson(raw.asText())
+    if parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in parsed.keys() {
+        v := parsed.get(k)
+        out = out.set(k, jsonValue(v.kind() == "string" ? v.asText() : v.encode()))
+    }
+    return out
+}
+
+func parseList(raw: string) string[] {
+    t := trim(raw)
+    if t == "" { return [] }
+    if startsWith(t, "[") {
+        parsed := readJson(t)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := trim(item.asText())
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+        return []
+    }
+    matches := findMatches("[^,\\n]+", "", t).list()
+    var out: string[] = []
+    for m in matches {
+        caps := m.list()
+        if caps.length > 0 {
+            s := trim(caps[0].asText())
+            if s != "" { out.push(s) }
+        }
+    }
+    return out
+}
+
+export func checkCollectionName(name: string) Json {
+    if !testPattern("^[A-Z][_0-9A-Za-z]*$", "", name) {
+        return Json {
+            ok: false,
+            error: "Collection names start with a capital letter and use letters, digits and underscores."
+        }
+    }
+    return Json { ok: true, error: "" }
+}
+
+export func parseProperties(raw: string) Json {
+    t := trim(raw)
+    if t == "" { return Json { ok: true, properties: [], error: "" } }
+    parsed := readJson(t)
+    if parsed.kind() != "array" {
+        return Json { ok: false, properties: [], error: "Properties could not be read." }
+    }
+    allowed := dataTypes()
+    var out: Json[] = []
+    for row in parsed.list() {
+        name := trim(row.text("name"))
+        if name == "" { continue }
+        dt := trim(row.text("dataType"))
+        dtFinal := dt != "" ? dt : "text"
+        if !testPattern("^[_A-Za-z][_0-9A-Za-z]*$", "", name) {
+            return Json {
+                ok: false,
+                properties: [],
+                error: "Property \"" + name + "\" must start with a letter or underscore and use letters, digits and underscores."
+            }
+        }
+        if !includes(allowed, dtFinal) {
+            return Json {
+                ok: false,
+                properties: [],
+                error: "Unknown data type " + dtFinal + " for " + name + "."
+            }
+        }
+        out.push(Json { name, dataType: [dtFinal] })
+    }
+    return Json { ok: true, properties: out, error: "" }
+}
+
+export func backupBackends(meta: Json) string[] {
+    if meta.kind() != "object" || meta.get("modules").kind() != "object" { return [] }
+    var out: string[] = []
+    for m in meta.get("modules").keys() {
+        if startsWith(m, "backup-") {
+            out.push(stripPrefix(m, "backup-"))
+        }
+    }
+    return out
+}
+
+export func vectorizerModules(meta: Json) string[] {
+    if meta.kind() != "object" || meta.get("modules").kind() != "object" { return [] }
+    var out: string[] = []
+    for m in meta.get("modules").keys() {
+        if testPattern("^(text2vec|multi2vec|img2vec|ref2vec)-", "", m) {
+            out.push(m)
+        }
+    }
+    return sorted(out, (a: string, b: string) => compareText(a, b))
+}
+
+export func fanOutWindow(parents: Json[], idKey: string, budget: number) Json {
+    if parents.length <= budget {
+        return Json { now: parents, later: [] }
+    }
+    ordered := sorted(parents, (a: Json, b: Json) => compareText(a.text(idKey), b.text(idKey)))
+    minute := floor(now() / 60000)
+    frac := (minute * 0.61803398875) - floor(minute * 0.61803398875)
+    start := floor(frac * ordered.length)
+    var rotated: Json[] = []
+    var i = start
+    for i < ordered.length {
+        rotated.push(ordered[i])
+        i = i + 1
+    }
+    var j = 0
+    for j < start {
+        rotated.push(ordered[j])
+        j = j + 1
+    }
+    var nowList: Json[] = []
+    var laterList: Json[] = []
+    var k = 0
+    for k < rotated.length {
+        if k < budget {
+            nowList.push(rotated[k])
+        } else {
+            laterList.push(rotated[k])
+        }
+        k = k + 1
+    }
+    return Json { now: nowList, later: laterList }
+}
+
+export func parseClusterLines(raw: string) Json[] {
+    var out: Json[] = []
+    if raw == "" { return out }
+    for line in split(raw, "\n") {
+        t := trim(line)
+        if t == "" || startsWith(t, "#") { continue }
+        tokens := findMatches("[^\\s,]+", "", t).list()
+        if tokens.length == 0 { continue }
+        ep := tokens[0].list()[0].asText()
+        keyVal := tokens.length > 1 ? trim(tokens[1].list()[0].asText()) : ""
+        norm := normalizeEndpoint(ep)
+        if norm != "" {
+            out.push(Json { endpoint: norm, apiKey: keyVal })
+        }
+    }
+    return out
+}
+
+export func clusterHostOptions(credentials: Json) Json[] {
+    primary := endpointHost(credentials.text("endpoint"))
+    byHost := dict<string[]>()
+    for entry in parseClusterLines(credentials.text("clusters")) {
+        ep := entry.text("endpoint")
+        host := endpointHost(ep)
+        if host == "" || host == primary || isWeaviateCloudHost(host) { continue }
+        seen := byHost.getOr(host, [])
+        if !includes(seen, ep) {
+            byHost.append(host, ep)
+        }
+    }
+    hosts := sorted(byHost.keys(), (a: string, b: string) => compareText(a, b))
+    var out: Json[] = []
+    for host in hosts {
+        eps := byHost.getOr(host, [])
+        out.push(Json { id: host, label: host, description: join(eps, ", ") })
+    }
+    return out
+}
+
+func keyForCloud(c: Json) string {
+    ep := c.text("endpoint")
+    return ep != "" ? clusterKeyOf(ep) : "wcd-" + c.text("id")
+}
+
+func keyedList(resBody: Json, key: string, path: string) Json {
+    if resBody.kind() != "object" {
+        page := requireListPage(resBody, "Weaviate", path, key)
+        return Json { ok: false, items: [], error: page.text("error") }
+    }
+    if !resBody.get(key).exists() {
+        return Json { ok: true, items: [], error: "" }
+    }
+    return requireListPage(resBody, "Weaviate", path, key)
+}
+
+func isStatusIn(status: number, codes: number[]) bool {
+    return includes(codes, status)
+}
+
+export func createWeaviateClient(credentials: Json, types: Json[], services: HostServices) PluginClient | null {
+    httpService := httpOf(services)
+    secrets := secretsOf(services)
+
+    caCert := credentials.text("caCert")
+    rawClusters := credentials.text("clusters")
+    primary := trim(credentials.text("endpoint"))
+
+    credentialConns := dict<Json>()
+    storedConns := dict<Json>()
+    metaCache := dict<Json>()
+    nodesCache := dict<Json>()
+
+    var entries: Json[] = []
+    if primary != "" {
+        entries.push(Json { endpoint: normalizeEndpoint(primary), apiKey: trim(credentials.text("apiKey")) })
+    }
+    for line in parseClusterLines(rawClusters) {
+        entries.push(line)
+    }
+    for e in entries {
+        ep := e.text("endpoint")
+        key := clusterKeyOf(ep)
+        if key == "" || credentialConns.has(key) { continue }
+        credentialConns.put(key, Json {
+            key,
+            endpoint: ep,
+            apiKey: e.text("apiKey"),
+            connection: "credentials"
+        })
+    }
+
+    tokenRaw := trim(credentials.text("cloudToken"))
+    var hasCloud = false
+    var cloudState = Json {}
+    if tokenRaw != "" {
+        seed := parseRefreshToken(tokenRaw)
+        if seed == "" {
+            return null
+        }
+        hasCloud = true
+        cloudState = Json { seed, accessToken: "", expiresAt: 0 }
+    }
+
+    if !hasCloud && credentialConns.size() == 0 {
+        return null
+    }
+
+    var cloudCacheAt = 0
+    var cloudCacheVal: Json[] = []
+    var regionsCacheAt = 0
+    var regionsCacheVal: Json[] = []
+    var lastAccountId = ""
+
+    loadCloudClusters := (accountId: string) => {
+        if !hasCloud { return Json { ok: true, items: [], error: "" } }
+        if accountId != "" { lastAccountId = accountId }
+        if cloudCacheAt > 0 && (now() - cloudCacheAt) < cloudTtlMs() {
+            return Json { ok: true, items: cloudCacheVal, error: "" }
+        }
+        res := cloudList(cloudState, accountId, "/clusters", httpService, secrets)
+        cloudState = res.get("state")
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        cloudCacheVal = res.rows("items")
+        cloudCacheAt = now()
+        return Json { ok: true, items: cloudCacheVal, error: "" }
+    }
+
+    loadRegions := (accountId: string) => {
+        if !hasCloud { return Json { ok: true, items: [], error: "" } }
+        if regionsCacheAt > 0 && (now() - regionsCacheAt) < regionsTtlMs() {
+            return Json { ok: true, items: regionsCacheVal, error: "" }
+        }
+        res := cloudList(cloudState, accountId, "/regions", httpService, secrets)
+        cloudState = res.get("state")
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        regionsCacheVal = res.rows("items")
+        regionsCacheAt = now()
+        return Json { ok: true, items: regionsCacheVal, error: "" }
+    }
+
+    readStoredSecret := (resourceId: string, field: string) => {
+        kept := readKept(secrets, resourceId, field)
+        return kept.set("value", jsonValue(trim(kept.text("value"))))
+    }
+
+    writeStoredSecret := (resourceId: string, field: string, value: string) => canKeep(secrets)
+        ? keepValue(secrets, resourceId, field, value)
+        : Json { ok: false, error: "This Infrawrench host cannot store keys. Update the app and try again." }
+
+    getConn := (accountId: string, key: string) => {
+        if credentialConns.has(key) {
+            return Json { ok: true, found: true, conn: credentialConns.getOr(key, Json {}), error: "" }
+        }
+        if storedConns.has(key) {
+            return Json { ok: true, found: true, conn: storedConns.getOr(key, Json {}), error: "" }
+        }
+        if startsWith(key, "wcd-") {
+            return Json { ok: true, found: false, conn: null, error: "" }
+        }
+        sec := readStoredSecret(clusterResourceId(accountId, key), clusterKeyField())
+        if !sec.flag("ok") {
+            return Json { ok: false, found: false, conn: null, error: sec.text("error") }
+        }
+        apiKey := sec.text("value")
+        if apiKey == "" {
+            return Json { ok: true, found: false, conn: null, error: "" }
+        }
+        conn := Json { key, endpoint: "https://" + key, apiKey, connection: "stored" }
+        storedConns.put(key, conn)
+        return Json { ok: true, found: true, conn, error: "" }
+    }
+
+    connFor := (resourceId: string) => {
+        scoped := splitScoped(resourceId)
+        if !scoped.flag("ok") {
+            return Json { ok: false, error: scoped.text("error") }
+        }
+        scope := scoped.get("scope")
+        connRes := getConn(scope.text("accountId"), scope.text("key"))
+        if !connRes.flag("ok") {
+            return Json { ok: false, error: connRes.text("error") }
+        }
+        if !connRes.flag("found") {
+            return Json { ok: false, error: "Weaviate cluster " + scope.text("key") + " " + notConnectedMsg() }
+        }
+        return Json { ok: true, conn: connRes.get("conn"), scope, error: "" }
+    }
+
+    claimPendingKey := (accountId: string, c: Json) => {
+        if !hasCloud || c.text("status") != "READY" || c.text("endpoint") == "" { return Json { ok: true } }
+        marker := accountId + ":cluster:wcd-" + c.text("id")
+        sec := readStoredSecret(marker, pendingKeyField())
+        if !sec.flag("ok") || sec.text("value") != "1" { return sec }
+        fullRes := cloudRequest(cloudState, accountId, "/clusters/" + pathEncode(c.text("id")), "GET", jsonValue(null), Json {}, httpService, secrets)
+        cloudState = fullRes.get("state")
+        if !fullRes.flag("ok") { return Json { ok: true } }
+        full := fullRes.get("data")
+        apiKeyObj := full.get("api_key")
+        val := apiKeyObj.kind() == "object" ? apiKeyObj.text("value") : ""
+        if val != "" {
+            kept := writeStoredSecret(clusterResourceId(accountId, clusterKeyOf(c.text("endpoint"))), clusterKeyField(), val)
+            if !kept.flag("ok") { return kept }
+        }
+        // Either way it will not be shown again.
+        return val != "" || apiKeyObj.kind() == "object" ? writeStoredSecret(marker, pendingKeyField(), "") : Json { ok: true }
+    }
+
+    connReq := (conn: Json, path: string, method: string, query: Json, body: Json) => {
+        return weaviateRequest(conn.text("endpoint"), conn.text("apiKey"), caCert, httpService, path, method, query, body)
+    }
+
+    loadMeta := (conn: Json) => {
+        key := conn.text("key")
+        if metaCache.has(key) {
+            entry := metaCache.getOr(key, Json {})
+            if (now() - entry.num("at")) < metaTtlMs() {
+                return Json { ok: true, body: entry.get("value"), error: "" }
+            }
+        }
+        res := connReq(conn, "/meta", "GET", Json {}, jsonValue(null))
+        if !res.flag("ok") { return res }
+        metaCache.put(key, Json { at: now(), value: res.get("body") })
+        return Json { ok: true, body: res.get("body"), error: "" }
+    }
+
+    loadNodes := (conn: Json) => {
+        key := conn.text("key")
+        if nodesCache.has(key) {
+            entry := nodesCache.getOr(key, Json {})
+            if (now() - entry.num("at")) < nodesTtlMs() {
+                return Json { ok: true, items: entry.get("value"), error: "" }
+            }
+        }
+        res := connReq(conn, "/nodes", "GET", Json { output: "verbose" }, jsonValue(null))
+        if !res.flag("ok") { return res }
+        nodesVal := res.get("body").kind() == "object" && res.get("body").get("nodes").kind() == "array" ? res.get("body").get("nodes") : jsonValue([])
+        nodesCache.put(key, Json { at: now(), value: nodesVal })
+        return Json { ok: true, items: nodesVal, error: "" }
+    }
+
+    loadSchema := (conn: Json) => {
+        res := connReq(conn, "/schema", "GET", Json {}, jsonValue(null))
+        if !res.flag("ok") { return res }
+        kl := keyedList(res.get("body"), "classes", "/schema")
+        if !kl.flag("ok") { return Json { ok: false, status: 0, items: [], error: kl.text("error") } }
+        return Json { ok: true, status: 200, items: kl.get("items"), error: "" }
+    }
+
+    loadTenants := (conn: Json, collection: string) => {
+        path := "/schema/" + pathEncode(collection) + "/tenants"
+        res := connReq(conn, path, "GET", Json {}, jsonValue(null))
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        if body.kind() == "array" {
+            return Json { ok: true, status: 200, items: body, error: "" }
+        }
+        if body.kind() == "object" {
+            keys := body.keys()
+            if keys.length > 0 {
+                var vals: Json[] = []
+                var allValid = true
+                for k in keys {
+                    v := body.get(k)
+                    if v.kind() != "object" || v.get("name").kind() != "string" {
+                        allValid = false
+                        break
+                    }
+                    vals.push(v)
+                }
+                if allValid {
+                    return Json { ok: true, status: 200, items: vals, error: "" }
+                }
+            }
+        }
+        page := requireListPage(body, "Weaviate", path, "")
+        return Json { ok: false, status: 0, items: [], error: page.text("error") }
+    }
+
+    connectedConns := (accountId: string) => {
+        out := dict<Json>()
+        for k in credentialConns.keys() {
+            out.put(k, credentialConns.getOr(k, Json {}))
+        }
+        var notReady: string[] = []
+        cloudRes := loadCloudClusters(accountId)
+        if !cloudRes.flag("ok") {
+            return Json { ok: false, conns: [], notReady: [], error: cloudRes.text("error") }
+        }
+        for c in cloudRes.rows("items") {
+            key := keyForCloud(c)
+            if out.has(key) { continue }
+            connRes := getConn(accountId, key)
+            if !connRes.flag("ok") {
+                return Json { ok: false, conns: [], notReady: [], error: connRes.text("error") }
+            }
+            if !connRes.flag("found") { continue }
+            st := c.text("status")
+            if st != "" && st != "READY" {
+                notReady.push(key)
+            } else {
+                out.put(key, connRes.get("conn"))
+            }
+        }
+        return Json { ok: true, conns: out.values(), notReady, error: "" }
+    }
+
+    loadClusterViews := (accountId: string) => {
+        cloudRes := loadCloudClusters(accountId)
+        if !cloudRes.flag("ok") {
+            return Json { ok: false, views: [], error: cloudRes.text("error") }
+        }
+        regRes := loadRegions(accountId)
+        var regionClouds = Json {}
+        if regRes.flag("ok") {
+            for r in regRes.rows("items") {
+                cp := r.text("cloud_provider")
+                if cp != "" {
+                    regionClouds = regionClouds.set(r.text("id"), jsonValue(cp))
+                }
+            }
+        }
+
+        views := dict<Json>()
+        for c in cloudRes.rows("items") {
+            claimed := claimPendingKey(accountId, c)
+            if !claimed.flag("ok") { return claimed }
+            key := keyForCloud(c)
+            ep := c.text("endpoint") != "" ? normalizeEndpoint(c.text("endpoint")) : ""
+            views.put(key, Json {
+                scope: Json { accountId, key },
+                endpoint: ep,
+                cloud: c,
+                regionClouds,
+                connection: "none"
+            })
+        }
+        for k in credentialConns.keys() {
+            conn := credentialConns.getOr(k, Json {})
+            var existing = views.has(k) ? views.getOr(k, Json {}) : Json {
+                scope: Json { accountId, key: k },
+                regionClouds
+            }
+            existing = existing.set("endpoint", jsonValue(conn.text("endpoint"))).set("connection", jsonValue("credentials"))
+            views.put(k, existing)
+        }
+
+        var resultViews: Json[] = []
+        for k in views.keys() {
+            var view = views.getOr(k, Json {})
+            connRes := getConn(accountId, k)
+            if !connRes.flag("ok") {
+                return Json { ok: false, views: [], error: connRes.text("error") }
+            }
+            if connRes.flag("found") {
+                conn := connRes.get("conn")
+                view = view.set("connection", jsonValue(conn.text("connection")))
+                if view.text("endpoint") == "" {
+                    view = view.set("endpoint", jsonValue(conn.text("endpoint")))
+                }
+                cloudObj := view.get("cloud")
+                cloudStatus := cloudObj.kind() == "object" ? cloudObj.text("status") : ""
+                if cloudStatus == "" || cloudStatus == "READY" {
+                    mRes := loadMeta(conn)
+                    if !mRes.flag("ok") {
+                        view = view.set("error", jsonValue(mRes.text("error")))
+                    } else {
+                        nRes := loadNodes(conn)
+                        if !nRes.flag("ok") {
+                            view = view.set("error", jsonValue(nRes.text("error")))
+                        } else {
+                            view = view.set("meta", mRes.get("body")).set("nodes", nRes.get("items"))
+                        }
+                    }
+                }
+            }
+            resultViews.push(view)
+        }
+        return Json { ok: true, views: resultViews, error: "" }
+    }
+
+    listForCluster := (typeId: string, accountId: string, conn: Json, key: string) => {
+        if typeId == "collection" {
+            sRes := loadSchema(conn)
+            if !sRes.flag("ok") { return sRes }
+            nRes := loadNodes(conn)
+            statsMap := nRes.flag("ok") ? collectionStats(nRes.rows("items")) : Json {}
+            var items: Json[] = []
+            for c in sRes.rows("items") {
+                items.push(mapCollection(c, statsMap.get(c.text("class")), accountId, key))
+            }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "tenant" {
+            sRes := loadSchema(conn)
+            if !sRes.flag("ok") { return sRes }
+            var allMt: Json[] = []
+            for c in sRes.rows("items") {
+                if c.get("multiTenancyConfig").flag("enabled") { allMt.push(c) }
+            }
+            win := fanOutWindow(allMt, "class", tenantCollectionsPerPoll())
+            later := win.rows("later")
+            var classes = win.rows("now")
+            if later.length > 0 {
+                var laterIds: string[] = []
+                for c in later {
+                    laterIds.push(accountId + ":collection:" + key + "/" + c.text("class"))
+                }
+                if !reportUnreadListPart(Json { parentResourceIds: laterIds }) {
+                    classes = allMt
+                }
+            }
+            var items: Json[] = []
+            for c in classes {
+                cls := c.text("class")
+                tRes := loadTenants(conn, cls)
+                if !tRes.flag("ok") { return tRes }
+                for t in tRes.rows("items") {
+                    items.push(mapTenant(cls, t, accountId, key))
+                }
+            }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "alias" {
+            r := connReq(conn, "/aliases", "GET", Json {}, jsonValue(null))
+            if !r.flag("ok") {
+                if isStatusIn(r.num("status"), [404, 405]) {
+                    return Json { ok: true, status: 200, items: [], error: "" }
+                }
+                return r
+            }
+            kl := keyedList(r.get("body"), "aliases", "/aliases")
+            if !kl.flag("ok") { return Json { ok: false, status: 0, items: [], error: kl.text("error") } }
+            var items: Json[] = []
+            for a in kl.rows("items") { items.push(mapAlias(a, accountId, key)) }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "backup" {
+            mRes := loadMeta(conn)
+            if !mRes.flag("ok") { return mRes }
+            backs := backupBackends(mRes.get("body"))
+            var items: Json[] = []
+            for backend in backs {
+                path := "/backups/" + pathEncode(backend)
+                r := connReq(conn, path, "GET", Json {}, jsonValue(null))
+                if !r.flag("ok") {
+                    if isStatusIn(r.num("status"), [404, 405, 422, 501]) { continue }
+                    return r
+                }
+                page := requireListPage(r.get("body"), "Weaviate", path, "")
+                if !page.flag("ok") { return Json { ok: false, status: 0, items: [], error: page.text("error") } }
+                for b in page.rows("items") {
+                    items.push(mapBackup(b, backend, accountId, key))
+                }
+            }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "db-user" {
+            r := connReq(conn, "/users/db", "GET", Json { includeLastUsedTime: true }, jsonValue(null))
+            if !r.flag("ok") {
+                if isStatusIn(r.num("status"), [404, 405]) {
+                    return Json { ok: true, status: 200, items: [], error: "" }
+                }
+                return r
+            }
+            page := requireListPage(r.get("body"), "Weaviate", "/users/db", "")
+            if !page.flag("ok") { return Json { ok: false, status: 0, items: [], error: page.text("error") } }
+            var items: Json[] = []
+            for u in page.rows("items") { items.push(mapUser(u, accountId, key)) }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        if typeId == "role" {
+            r := connReq(conn, "/authz/roles", "GET", Json {}, jsonValue(null))
+            if !r.flag("ok") {
+                if isStatusIn(r.num("status"), [404, 405]) {
+                    return Json { ok: true, status: 200, items: [], error: "" }
+                }
+                return r
+            }
+            page := requireListPage(r.get("body"), "Weaviate", "/authz/roles", "")
+            if !page.flag("ok") { return Json { ok: false, status: 0, items: [], error: page.text("error") } }
+            var items: Json[] = []
+            for role in page.rows("items") { items.push(mapRole(role, accountId, key)) }
+            return Json { ok: true, status: 200, items, error: "" }
+        }
+        return Json { ok: false, status: 0, items: [], error: "Weaviate plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    perCluster := (typeId: string, accountId: string) => {
+        cc := connectedConns(accountId)
+        if !cc.flag("ok") { return Json { ok: false, items: [], error: cc.text("error") } }
+        notReady := cc.rows("notReady")
+        if notReady.length > 0 {
+            var parentIds: string[] = []
+            for k in notReady { parentIds.push(clusterResourceId(accountId, k.asText())) }
+            reportUnreadListPart(Json { parentResourceIds: parentIds })
+        }
+        var all: Json[] = []
+        for conn in cc.rows("conns") {
+            key := conn.text("key")
+            res := listForCluster(typeId, accountId, conn, key)
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 401 || st == 403 {
+                    if reportUnreadListPart(Json { parentResourceIds: [clusterResourceId(accountId, key)] }) {
+                        continue
+                    }
+                    return Json { ok: false, items: [], error: "Weaviate cluster " + key + " refused its API key: " + res.text("error") }
+                }
+                return Json { ok: false, items: [], error: res.text("error") }
+            }
+            for item in res.rows("items") {
+                all.push(item)
+            }
+        }
+        return Json { ok: true, items: all, error: "" }
+    }
+
+    doGetResource := (typeId: string, resourceId: string, accountId: string) => {
+        if typeId == "cluster" {
+            key := externalOf(resourceId)
+            viewsRes := loadClusterViews(accountId)
+            if !viewsRes.flag("ok") { return Json { ok: false, resource: null, error: viewsRes.text("error") } }
+            for v in viewsRes.rows("views") {
+                if v.get("scope").text("key") == key {
+                    return Json { ok: true, resource: mapCluster(v), error: "" }
+                }
+            }
+            return Json { ok: false, resource: null, error: "Weaviate plugin: cluster " + key + " not found" }
+        }
+        cf := connFor(resourceId)
+        if !cf.flag("ok") { return Json { ok: false, resource: null, error: cf.text("error") } }
+        conn := cf.get("conn")
+        scope := cf.get("scope")
+        acct := scope.text("accountId")
+        key := scope.text("key")
+        if typeId == "collection" {
+            pRes := partsOf(resourceId, 1)
+            if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+            name := pRes.rows("parts")[0].asText()
+            cRes := connReq(conn, "/schema/" + pathEncode(name), "GET", Json {}, jsonValue(null))
+            if !cRes.flag("ok") { return Json { ok: false, resource: null, error: cRes.text("error") } }
+            nRes := loadNodes(conn)
+            stats := nRes.flag("ok") ? collectionStats(nRes.rows("items")).get(cRes.get("body").text("class")) : jsonValue(null)
+            return Json { ok: true, resource: mapCollection(cRes.get("body"), stats, acct, key), error: "" }
+        }
+        if typeId == "tenant" {
+            pRes := partsOf(resourceId, 2)
+            if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+            parts := pRes.rows("parts")
+            col := parts[0].asText()
+            name := parts[1].asText()
+            tRes := connReq(conn, "/schema/" + pathEncode(col) + "/tenants/" + pathEncode(name), "GET", Json {}, jsonValue(null))
+            if !tRes.flag("ok") { return Json { ok: false, resource: null, error: tRes.text("error") } }
+            return Json { ok: true, resource: mapTenant(col, tRes.get("body"), acct, key), error: "" }
+        }
+        if typeId == "alias" {
+            pRes := partsOf(resourceId, 1)
+            if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+            name := pRes.rows("parts")[0].asText()
+            aRes := connReq(conn, "/aliases/" + pathEncode(name), "GET", Json {}, jsonValue(null))
+            if !aRes.flag("ok") { return Json { ok: false, resource: null, error: aRes.text("error") } }
+            return Json { ok: true, resource: mapAlias(aRes.get("body"), acct, key), error: "" }
+        }
+        if typeId == "backup" {
+            pRes := partsOf(resourceId, 2)
+            if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+            parts := pRes.rows("parts")
+            backend := parts[0].asText()
+            name := parts[1].asText()
+            bRes := connReq(conn, "/backups/" + pathEncode(backend) + "/" + pathEncode(name), "GET", Json {}, jsonValue(null))
+            if !bRes.flag("ok") { return Json { ok: false, resource: null, error: bRes.text("error") } }
+            return Json { ok: true, resource: mapBackup(bRes.get("body"), backend, acct, key), error: "" }
+        }
+        if typeId == "db-user" {
+            pRes := partsOf(resourceId, 1)
+            if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+            name := pRes.rows("parts")[0].asText()
+            uRes := connReq(conn, "/users/db/" + pathEncode(name), "GET", Json {}, jsonValue(null))
+            if !uRes.flag("ok") { return Json { ok: false, resource: null, error: uRes.text("error") } }
+            return Json { ok: true, resource: mapUser(uRes.get("body"), acct, key), error: "" }
+        }
+        if typeId == "role" {
+            pRes := partsOf(resourceId, 1)
+            if !pRes.flag("ok") { return Json { ok: false, resource: null, error: pRes.text("error") } }
+            name := pRes.rows("parts")[0].asText()
+            rRes := connReq(conn, "/authz/roles/" + pathEncode(name), "GET", Json {}, jsonValue(null))
+            if !rRes.flag("ok") { return Json { ok: false, resource: null, error: rRes.text("error") } }
+            return Json { ok: true, resource: mapRole(rRes.get("body"), acct, key), error: "" }
+        }
+        return Json { ok: false, resource: null, error: "Weaviate plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    formConn := (parentResourceId: string) => {
+        if parentResourceId != "" { return connFor(parentResourceId) }
+        if credentialConns.size() == 1 {
+            c := credentialConns.values()[0]
+            return Json { ok: true, conn: c, scope: Json { accountId: lastAccountId, key: c.text("key") }, error: "" }
+        }
+        return Json { ok: false, error: "Open the cluster this belongs in and create it from there." }
+    }
+
+    collectionOptions := (conn: Json, multiTenantOnly: bool) => {
+        sRes := loadSchema(conn)
+        var out: Json[] = []
+        if !sRes.flag("ok") { return out }
+        for c in sRes.rows("items") {
+            if multiTenantOnly && !c.get("multiTenancyConfig").flag("enabled") { continue }
+            cls := c.text("class")
+            out.push(Json { id: cls, label: cls })
+        }
+        return out
+    }
+
+    probeCluster := (endpoint: string, apiKey: string) => {
+        key := clusterKeyOf(endpoint)
+        if key == "" {
+            return Json { ok: false, conn: null, error: "Enter the cluster's REST endpoint." }
+        }
+        conn := Json { key, endpoint: normalizeEndpoint(endpoint), apiKey, connection: "stored" }
+        res := connReq(conn, "/schema", "GET", Json {}, jsonValue(null))
+        if !res.flag("ok") {
+            if res.num("status") == 401 || res.num("status") == 403 {
+                return Json { ok: false, conn: null, error: "The cluster refused that API key. Copy an Admin key from its details panel." }
+            }
+            return Json { ok: false, conn: null, error: res.text("error") }
+        }
+        return Json { ok: true, conn, error: "" }
+    }
+
+    startBackup := (conn: Json, fields: Json) => {
+        id := trimField(fields, "id")
+        if !testPattern("^[a-z0-9_-]+$", "", id) {
+            return Json { ok: false, backup: null, error: "Backup IDs use lowercase letters, digits, hyphens and underscores." }
+        }
+        var backend = trimField(fields, "backend")
+        if backend == "" {
+            mRes := loadMeta(conn)
+            if !mRes.flag("ok") { return Json { ok: false, backup: null, error: mRes.text("error") } }
+            backs := backupBackends(mRes.get("body"))
+            if backs.length > 0 { backend = backs[0] }
+        }
+        if backend == "" {
+            return Json { ok: false, backup: null, error: "This cluster has no backup module enabled." }
+        }
+        includeList := parseList(fields.text("include"))
+        var body = Json { id }
+        if includeList.length > 0 {
+            body = body.set("include", jsonValue(includeList))
+        }
+        res := connReq(conn, "/backups/" + pathEncode(backend), "POST", Json {}, body)
+        if !res.flag("ok") { return Json { ok: false, backup: null, error: res.text("error") } }
+        var b = res.get("body").kind() == "object" ? res.get("body") : Json { id }
+        if b.text("id") == "" { b = b.set("id", jsonValue(id)) }
+        b = b.set("backend", jsonValue(backend))
+        if b.text("status") == "" { b = b.set("status", jsonValue("STARTED")) }
+        return Json { ok: true, backup: b, error: "" }
+    }
+
+    setTenantStatus := (conn: Json, resourceId: string, status: string) => {
+        pRes := partsOf(resourceId, 2)
+        if !pRes.flag("ok") { return Json { ok: false, error: pRes.text("error") } }
+        parts := pRes.rows("parts")
+        col := parts[0].asText()
+        name := parts[1].asText()
+        res := connReq(conn, "/schema/" + pathEncode(col) + "/tenants", "PUT", Json {}, jsonValue([Json { name, activityStatus: status }]))
+        if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+        return Json { ok: true, error: "" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        if typeId == "cluster" {
+            vRes := loadClusterViews(accountId)
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), 0) }
+            var out: Json[] = []
+            for v in vRes.rows("views") { out.push(mapCluster(v)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if includes(["collection", "tenant", "alias", "backup", "db-user", "role"], typeId) {
+            res := perCluster(typeId, accountId)
+            return res.flag("ok") ? ClientReply.Ok(res.get("items")) : ClientReply.Err(res.text("error"), 0)
+        }
+        return ClientReply.Err("Weaviate plugin: unknown resource type \"" + typeId + "\"", 0)
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := doGetResource(typeId, resourceId, accountId)
+        return res.flag("ok") ? ClientReply.Ok(res.get("resource")) : ClientReply.Err(res.text("error"), 0)
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "cluster" && outputKey == "apiKey" {
+            scoped := splitScoped(resourceId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            scope := scoped.get("scope")
+            acct := accountId != "" ? accountId : scope.text("accountId")
+            connRes := getConn(acct, scope.text("key"))
+            if !connRes.flag("ok") { return ClientReply.Err(connRes.text("error"), 0) }
+            if !connRes.flag("found") {
+                return ClientReply.Err("Weaviate cluster " + scope.text("key") + " " + notConnectedMsg(), 0)
+            }
+            return ClientReply.Ok(jsonValue(connRes.get("conn").text("apiKey")))
+        }
+        if typeId == "db-user" && outputKey == "apiKey" {
+            sec := readStoredSecret(resourceId, userKeyField())
+            if !sec.flag("ok") { return ClientReply.Err(sec.text("error"), 0) }
+            if sec.text("value") == "" {
+                return ClientReply.Err("Weaviate shows a user's key once. Rotate the key from Infrawrench to keep it here.", 0)
+            }
+            return ClientReply.Ok(jsonValue(sec.text("value")))
+        }
+        res := doGetResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(jsonValue(res.get("resource").get("resolvedOutputs").text(outputKey)))
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        scoped := splitScoped(resource.text("id"))
+        if !scoped.flag("ok") { return ClientReply.Ok(resource) }
+        scope := scoped.get("scope")
+        acct := resource.text("accountId") != "" ? resource.text("accountId") : scope.text("accountId")
+        connRes := getConn(acct, scope.text("key"))
+        if !connRes.flag("ok") || !connRes.flag("found") { return ClientReply.Ok(resource) }
+        conn := connRes.get("conn")
+        var fields = resource.get("fields")
+        rtId := resource.text("resourceTypeId")
+        var partsStrs: string[] = []
+        for p in scoped.rows("parts") { partsStrs.push(p.asText()) }
+        joinedId := join(partsStrs, "/")
+
+        if rtId == "cluster" {
+            nRes := loadNodes(conn)
+            sRes := loadSchema(conn)
+            var nodeRows: Json[] = []
+            if nRes.flag("ok") {
+                for n in nRes.rows("items") {
+                    stats := n.get("stats")
+                    objStr := stats.kind() == "object" && stats.get("objectCount").present() ? stats.text("objectCount") : ""
+                    shardStr := ""
+                    if stats.kind() == "object" && stats.get("shardCount").present() {
+                        shardStr = stats.text("shardCount")
+                    } else if n.get("shards").kind() == "array" {
+                        shardStr = "" + n.rows("shards").length
+                    }
+                    nodeRows.push(Json {
+                        name: n.text("name"),
+                        status: n.text("status"),
+                        version: n.text("version"),
+                        objects: objStr,
+                        shards: shardStr,
+                        mode: n.text("operationalMode")
+                    })
+                }
+            }
+            var colNames: string[] = []
+            if sRes.flag("ok") {
+                for c in sRes.rows("items") { colNames.push(c.text("class")) }
+            }
+            fields = fields.set(enrichNodesKey(), jsonValue(jsonValue(nodeRows).encode()))
+            fields = fields.set(enrichCollectionsKey(), jsonValue(jsonValue(colNames).encode()))
+        } else if rtId == "collection" {
+            cRes := connReq(conn, "/schema/" + pathEncode(joinedId), "GET", Json {}, jsonValue(null))
+            nRes := loadNodes(conn)
+            if cRes.flag("ok") && cRes.get("body").kind() == "object" {
+                props := cRes.get("body").rows("properties")
+                if props.length > 0 {
+                    var propRows: Json[] = []
+                    for p in props {
+                        var dts: string[] = []
+                        var hasTextDt = false
+                        for dt in p.rows("dataType") {
+                            t := dt.asText()
+                            dts.push(t)
+                            if startsWith(t, "text") { hasTextDt = true }
+                        }
+                        var idxParts: string[] = []
+                        if p.get("indexFilterable").kind() != "boolean" || p.flag("indexFilterable") {
+                            idxParts.push("filterable")
+                        }
+                        if (p.get("indexSearchable").kind() != "boolean" || p.flag("indexSearchable")) && hasTextDt {
+                            idxParts.push("searchable")
+                        }
+                        if p.flag("indexRangeFilters") {
+                            idxParts.push("range")
+                        }
+                        propRows.push(Json {
+                            name: p.text("name"),
+                            "type": join(dts, " | "),
+                            tokenization: p.text("tokenization"),
+                            indexes: join(idxParts, ", ")
+                        })
+                    }
+                    fields = fields.set(enrichPropertiesKey(), jsonValue(jsonValue(propRows).encode()))
+                }
+            }
+            if nRes.flag("ok") {
+                var shardRows: Json[] = []
+                for n in nRes.rows("items") {
+                    for s in n.rows("shards") {
+                        if s.text("class") != joinedId { continue }
+                        if shardRows.length >= 200 { break }
+                        shardRows.push(Json {
+                            node: n.text("name"),
+                            name: s.text("name"),
+                            objects: "" + s.num("objectCount"),
+                            indexing: s.text("vectorIndexingStatus"),
+                            queue: "" + s.num("vectorQueueLength")
+                        })
+                    }
+                }
+                if shardRows.length > 0 {
+                    fields = fields.set(enrichShardsKey(), jsonValue(jsonValue(shardRows).encode()))
+                }
+            }
+        } else if rtId == "role" {
+            rRes := connReq(conn, "/authz/roles/" + pathEncode(joinedId), "GET", Json {}, jsonValue(null))
+            if rRes.flag("ok") && rRes.get("body").kind() == "object" {
+                perms := rRes.get("body").rows("permissions")
+                if perms.length > 0 {
+                    var permRows: Json[] = []
+                    for p in perms {
+                        var scopeParts: string[] = []
+                        for pk in p.keys() {
+                            if pk == "action" { continue }
+                            pv := p.get(pk)
+                            if pv.kind() != "object" { continue }
+                            var subParts: string[] = []
+                            for sk in pv.keys() {
+                                subParts.push(sk + "=" + pv.get(sk).asText())
+                            }
+                            scopeParts.push(pk + ": " + join(subParts, " "))
+                        }
+                        permRows.push(Json {
+                            action: p.text("action"),
+                            scope: join(scopeParts, "; ")
+                        })
+                    }
+                    fields = fields.set(enrichPermissionsKey(), jsonValue(jsonValue(permRows).encode()))
+                }
+            }
+        }
+        return ClientReply.Ok(resource.set("fields", fields))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+        if typeId == "cluster" {
+            connectFields := [
+                Json {
+                    key: "endpoint",
+                    label: "REST endpoint",
+                    kind: "text",
+                    required: true,
+                    placeholder: "https://<cluster-id>.c0.<region>.gcp.weaviate.cloud",
+                    description: "From the cluster's details panel in the Weaviate Cloud console, or a self-hosted cluster's base URL"
+                },
+                Json {
+                    key: "apiKey",
+                    label: "API key",
+                    kind: "password",
+                    required: false,
+                    description: "An Admin key (or a key whose user has the admin role). Leave empty only for anonymous self-hosted access."
+                }
+            ]
+            if !hasCloud {
+                return ClientReply.Ok(Json { fields: connectFields })
+            }
+            regRes := loadRegions(lastAccountId)
+            var live: Json[] = []
+            var defaultRegion = ""
+            if regRes.flag("ok") {
+                for r in regRes.rows("items") {
+                    if r.text("status") == "unavailable" { continue }
+                    live.push(r)
+                    if defaultRegion == "" && r.flag("is_default") {
+                        defaultRegion = r.text("id")
+                    }
+                }
+            }
+            if defaultRegion == "" && live.length > 0 {
+                defaultRegion = live[0].text("id")
+            }
+            var regionOptions: Json[] = []
+            if live.length > 0 {
+                for r in live {
+                    rId := r.text("id")
+                    rName := r.text("name")
+                    var opt = Json {
+                        id: rId,
+                        label: rName != "" ? rName + " (" + rId + ")" : rId
+                    }
+                    cp := r.text("cloud_provider")
+                    if cp != "" { opt = opt.set("description", jsonValue(toUpper(cp))) }
+                    regionOptions.push(opt)
+                }
+            } else {
+                regionOptions.push(Json { id: "", label: "The organization's default region" })
+            }
+            showCreate := Json { fieldKey: "mode", fieldValue: "create" }
+            showConnect := Json { fieldKey: "mode", fieldValue: "connect" }
+            var fields: Json[] = [
+                Json {
+                    key: "mode",
+                    label: "Cluster",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "create",
+                    options: [
+                        Json { id: "create", label: "Create a new Weaviate Cloud cluster" },
+                        Json { id: "connect", label: "Connect an existing cluster by endpoint" }
+                    ]
+                },
+                Json {
+                    key: "name",
+                    label: "Name",
+                    kind: "text",
+                    required: false,
+                    description: "Leave empty and Weaviate Cloud picks one",
+                    showWhen: showCreate
+                },
+                Json {
+                    key: "region",
+                    label: "Region",
+                    kind: "select",
+                    required: false,
+                    defaultValue: defaultRegion,
+                    options: regionOptions,
+                    showWhen: showCreate
+                },
+                Json {
+                    key: "tier",
+                    label: "Tier",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "free",
+                    options: [
+                        Json {
+                            id: "free",
+                            label: "Free sandbox",
+                            description: "1 collection, 100,000 objects, no backups or replication"
+                        }
+                    ],
+                    description: "Weaviate Cloud's provisioning API only creates free clusters. Paid clusters are created in the console, then appear here to connect.",
+                    showWhen: showCreate
+                }
+            ]
+            for cf in connectFields {
+                fields.push(cf.set("showWhen", showConnect))
+            }
+            return ClientReply.Ok(Json { fields })
+        }
+
+        fc := formConn(parentResourceId)
+        if !fc.flag("ok") { return ClientReply.Err(fc.text("error"), 0) }
+        conn := fc.get("conn")
+
+        if typeId == "collection" {
+            mRes := loadMeta(conn)
+            vecs := mRes.flag("ok") ? vectorizerModules(mRes.get("body")) : []
+            var vecOpts: Json[] = [Json { id: "none", label: "None (bring your own vectors)" }]
+            for v in vecs { vecOpts.push(Json { id: v, label: v }) }
+            var dtOpts: Json[] = []
+            for d in dataTypes() { dtOpts.push(Json { id: d, label: d }) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Article", description: "Starts with a capital letter" },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json { key: "vectorizer", label: "Vectorizer", kind: "select", required: true, defaultValue: "none", options: vecOpts, description: "Modules the cluster has loaded" },
+                    Json {
+                        key: "vectorIndexType",
+                        label: "Vector index",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "hnsw",
+                        options: [
+                            Json { id: "hnsw", label: "HNSW", description: "Graph index, best for large collections" },
+                            Json { id: "flat", label: "Flat", description: "Brute force, small or per-tenant data" },
+                            Json { id: "dynamic", label: "Dynamic", description: "Flat until it grows, then HNSW" }
+                        ]
+                    },
+                    Json {
+                        key: "properties",
+                        label: "Properties",
+                        kind: "key-value-list",
+                        required: false,
+                        entryKeyLabel: "Property",
+                        entryKeyPlaceholder: "title",
+                        entryKeyName: "name",
+                        entryValueLabel: "Type",
+                        entryValueName: "dataType",
+                        entryValueOptions: dtOpts,
+                        entryValueDefault: "text",
+                        addLabel: "Add property"
+                    },
+                    Json { key: "replicationFactor", label: "Replication factor", kind: "number", required: false, minValue: 1, defaultValue: "1" },
+                    Json {
+                        key: "multiTenancy",
+                        label: "Multi-tenancy",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "Off" },
+                            Json { id: "true", label: "On (one shard per tenant)" }
+                        ],
+                        description: "Cannot be changed after the collection is created"
+                    }
+                ]
+            })
+        }
+        if typeId == "tenant" {
+            pParts := split(parentResourceId, ":")
+            fromCollection := pParts.length > 1 && pParts[1] == "collection"
+            var fields: Json[] = []
+            if !fromCollection {
+                fields.push(Json {
+                    key: "collection",
+                    label: "Collection",
+                    kind: "select",
+                    required: true,
+                    description: "Only multi-tenant collections",
+                    options: collectionOptions(conn, true)
+                })
+            }
+            fields.push(Json { key: "names", label: "Tenant names", kind: "string-list", required: true, addLabel: "Add tenant" })
+            fields.push(Json {
+                key: "activityStatus",
+                label: "Start as",
+                kind: "select",
+                required: false,
+                defaultValue: "ACTIVE",
+                options: [
+                    Json { id: "ACTIVE", label: "Active" },
+                    Json { id: "INACTIVE", label: "Inactive" }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+        if typeId == "alias" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "alias", label: "Alias", kind: "text", required: true, placeholder: "ArticleLive" },
+                    Json { key: "collection", label: "Collection", kind: "select", required: true, options: collectionOptions(conn, false) }
+                ]
+            })
+        }
+        if typeId == "backup" {
+            mRes := loadMeta(conn)
+            backs := mRes.flag("ok") ? backupBackends(mRes.get("body")) : []
+            if backs.length == 0 {
+                return ClientReply.Err("This cluster has no backup module enabled, so it cannot take backups through the API.", 0)
+            }
+            var backOpts: Json[] = []
+            for b in backs { backOpts.push(Json { id: b, label: b }) }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "id", label: "Backup ID", kind: "text", required: true, description: "Lowercase letters, digits, hyphens and underscores" },
+                    Json { key: "backend", label: "Backend", kind: "select", required: true, defaultValue: backs[0], options: backOpts },
+                    Json { key: "include", label: "Collections", kind: "policy-picker", required: false, description: "Leave empty to back up every collection", policies: collectionOptions(conn, false) }
+                ]
+            })
+        }
+        if typeId == "db-user" {
+            rRes := connReq(conn, "/authz/roles", "GET", Json {}, jsonValue(null))
+            var policies: Json[] = []
+            if rRes.flag("ok") && rRes.get("body").kind() == "array" {
+                for r in rRes.get("body").list() {
+                    rName := r.text("name")
+                    policies.push(Json { id: rName, label: rName })
+                }
+            }
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "userId", label: "User ID", kind: "text", required: true, placeholder: "ingest-service" },
+                    Json { key: "roles", label: "Roles", kind: "policy-picker", required: false, policies }
+                ]
+            })
+        }
+        return ClientReply.Err("Weaviate plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+        if accountId != "" { lastAccountId = accountId }
+
+        if typeId == "cluster" {
+            modeRaw := trimField(fields, "mode")
+            mode := modeRaw != "" ? modeRaw : (hasCloud ? "create" : "connect")
+            if mode == "connect" {
+                endpoint := normalizeEndpoint(trimField(fields, "endpoint"))
+                apiKey := trimField(fields, "apiKey")
+                key := clusterKeyOf(endpoint)
+                if credentialConns.has(key) {
+                    return ClientReply.Err("Cluster " + key + " is already connected.", 0)
+                }
+                pRes := probeCluster(endpoint, apiKey)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+                conn := pRes.get("conn")
+                var isListed = false
+                cRes := loadCloudClusters(accountId)
+                if cRes.flag("ok") {
+                    for c in cRes.rows("items") {
+                        if keyForCloud(c) == key {
+                            isListed = true
+                            break
+                        }
+                    }
+                }
+                if isListed {
+                    wRes := writeStoredSecret(clusterResourceId(accountId, key), clusterKeyField(), apiKey)
+                    if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+                    storedConns.put(key, conn)
+                    gRes := doGetResource("cluster", clusterResourceId(accountId, key), accountId)
+                    return gRes.flag("ok") ? ClientReply.Ok(gRes.get("resource")) : ClientReply.Err(gRes.text("error"), 0)
+                }
+                line := apiKey != "" ? endpoint + " " + apiKey : endpoint
+                prevTrim := trim(rawClusters)
+                nextClusters := prevTrim != "" ? prevTrim + "\n" + line : line
+                credConn := conn.set("connection", jsonValue("credentials"))
+                credentialConns.put(key, credConn)
+                mRes := loadMeta(credConn)
+                nRes := loadNodes(credConn)
+                var view = Json {
+                    scope: Json { accountId, key },
+                    endpoint,
+                    connection: "credentials"
+                }
+                if mRes.flag("ok") { view = view.set("meta", mRes.get("body")) }
+                if nRes.flag("ok") { view = view.set("nodes", nRes.get("items")) }
+                return ClientReply.Ok(Json {
+                    resource: mapCluster(view),
+                    warnings: [],
+                    credentialUpdates: Json { clusters: nextClusters }
+                })
+            }
+            if !hasCloud {
+                return ClientReply.Err("Creating clusters needs a Weaviate Cloud sign-in on this account (wcloud refresh token).", 0)
+            }
+            name := trimField(fields, "name")
+            if name != "" && !testPattern("^[a-z0-9][a-z0-9-]{0,62}$", "i", name) {
+                return ClientReply.Err("Cluster names use letters, digits and hyphens.", 0)
+            }
+            region := trimField(fields, "region")
+            tier := trimField(fields, "tier") != "" ? trimField(fields, "tier") : "free"
+            var body = Json { tier }
+            if name != "" { body = body.set("name", jsonValue(name)) }
+            if region != "" { body = body.set("region", jsonValue(region)) }
+            crRes := cloudCreateCluster(cloudState, accountId, body, httpService, secrets)
+            cloudState = crRes.get("state")
+            if !crRes.flag("ok") { return ClientReply.Err(crRes.text("error"), 0) }
+            cloudCacheAt = 0
+            created := crRes.get("data")
+            key := keyForCloud(created)
+            apiKeyVal := created.get("api_key").kind() == "object" ? created.get("api_key").text("value") : ""
+            if apiKeyVal != "" && created.text("endpoint") != "" {
+                wRes := writeStoredSecret(clusterResourceId(accountId, key), clusterKeyField(), apiKeyVal)
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            } else {
+                wRes := writeStoredSecret(accountId + ":cluster:wcd-" + created.text("id"), pendingKeyField(), "1")
+                if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            }
+            ep := created.text("endpoint") != "" ? normalizeEndpoint(created.text("endpoint")) : ""
+            return ClientReply.Ok(mapCluster(Json {
+                scope: Json { accountId, key },
+                endpoint: ep,
+                cloud: created,
+                connection: apiKeyVal != "" ? "stored" : "none"
+            }))
+        }
+
+        fc := formConn(parentResourceId)
+        if !fc.flag("ok") { return ClientReply.Err(fc.text("error"), 0) }
+        conn := fc.get("conn")
+        key := conn.text("key")
+
+        if typeId == "collection" {
+            name := trimField(fields, "name")
+            chk := checkCollectionName(name)
+            if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), 0) }
+            vectorizer := trimField(fields, "vectorizer") != "" ? trimField(fields, "vectorizer") : "none"
+            rfRes := parseIntField(fields, "replicationFactor", "Replication factor", 1)
+            if !rfRes.flag("ok") { return ClientReply.Err(rfRes.text("error"), 0) }
+            propRes := parseProperties(fields.text("properties"))
+            if !propRes.flag("ok") { return ClientReply.Err(propRes.text("error"), 0) }
+            idxType := trimField(fields, "vectorIndexType") != "" ? trimField(fields, "vectorIndexType") : "hnsw"
+            var body = Json {
+                "class": name,
+                vectorizer,
+                vectorIndexType: idxType,
+                properties: propRes.get("properties")
+            }
+            desc := trimField(fields, "description")
+            if desc != "" { body = body.set("description", jsonValue(desc)) }
+            if rfRes.flag("hasValue") {
+                body = body.set("replicationConfig", Json { factor: rfRes.num("value") })
+            }
+            if fields.text("multiTenancy") == "true" {
+                body = body.set("multiTenancyConfig", Json { enabled: true })
+            }
+            res := connReq(conn, "/schema", "POST", Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            created := res.get("body").kind() == "object" ? res.get("body") : body
+            return ClientReply.Ok(mapCollection(created, jsonValue(null), accountId, key))
+        }
+        if typeId == "tenant" {
+            pParts := split(parentResourceId, ":")
+            var col = trimField(fields, "collection")
+            if pParts.length > 1 && pParts[1] == "collection" {
+                pr := partsOf(parentResourceId, 1)
+                if !pr.flag("ok") { return ClientReply.Err(pr.text("error"), 0) }
+                col = pr.rows("parts")[0].asText()
+            }
+            if col == "" { return ClientReply.Err("Choose a multi-tenant collection.", 0) }
+            names := parseList(fields.text("names"))
+            if names.length == 0 { return ClientReply.Err("Enter at least one tenant name.", 0) }
+            status := trimField(fields, "activityStatus") != "" ? trimField(fields, "activityStatus") : "ACTIVE"
+            var payload: Json[] = []
+            for n in names { payload.push(Json { name: n, activityStatus: status }) }
+            res := connReq(conn, "/schema/" + pathEncode(col) + "/tenants", "POST", Json {}, jsonValue(payload))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            createdList := res.get("body").kind() == "array" ? res.get("body").list() : []
+            first := createdList.length > 0 ? createdList[0] : Json { name: names[0], activityStatus: status }
+            return ClientReply.Ok(mapTenant(col, first, accountId, key))
+        }
+        if typeId == "alias" {
+            alias := trimField(fields, "alias")
+            chk := checkCollectionName(alias)
+            if !chk.flag("ok") { return ClientReply.Err(chk.text("error"), 0) }
+            col := trimField(fields, "collection")
+            if col == "" { return ClientReply.Err("Choose the collection the alias points to.", 0) }
+            res := connReq(conn, "/aliases", "POST", Json {}, Json { alias, "class": col })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            return ClientReply.Ok(mapAlias(Json { alias, "class": col }, accountId, key))
+        }
+        if typeId == "backup" {
+            bRes := startBackup(conn, fields)
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+            b := bRes.get("backup")
+            backend := trimField(fields, "backend") != "" ? trimField(fields, "backend") : b.text("backend")
+            return ClientReply.Ok(mapBackup(b, backend, accountId, key))
+        }
+        if typeId == "db-user" {
+            userId := trimField(fields, "userId")
+            if !testPattern("^[A-Za-z0-9_.@-]{1,128}$", "", userId) {
+                return ClientReply.Err("User IDs use letters, digits, dots, @, underscores and hyphens.", 0)
+            }
+            res := connReq(conn, "/users/db/" + pathEncode(userId), "POST", Json {}, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+            roles := parseList(fields.text("roles"))
+            if roles.length > 0 {
+                aRes := connReq(conn, "/authz/users/" + pathEncode(userId) + "/assign", "POST", Json {}, Json { roles, userType: "db" })
+                if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), 0) }
+            }
+            inst := mapUser(Json { userId, roles, active: true, dbUserType: "db_user" }, accountId, key)
+            apikey := res.get("body").kind() == "object" ? res.get("body").text("apikey") : ""
+            if apikey != "" {
+                kept := writeStoredSecret(inst.text("id"), userKeyField(), apikey)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            }
+            return ClientReply.Ok(inst)
+        }
+        return ClientReply.Err("Weaviate plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        cf := connFor(resourceId)
+        if !cf.flag("ok") { return ClientReply.Err(cf.text("error"), 0) }
+        conn := cf.get("conn")
+
+        if typeId == "collection" {
+            pRes := partsOf(resourceId, 1)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            id := pRes.rows("parts")[0].asText()
+            curRes := connReq(conn, "/schema/" + pathEncode(id), "GET", Json {}, jsonValue(null))
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+            var next = curRes.get("body")
+            var changed = false
+            if fields.get("description").exists() {
+                next = next.set("description", jsonValue(fields.text("description")))
+                changed = true
+            }
+            rfRes := parseIntField(fields, "replicationFactor", "Replication factor", 1)
+            if !rfRes.flag("ok") { return ClientReply.Err(rfRes.text("error"), 0) }
+            if rfRes.flag("hasValue") {
+                repCfg := next.get("replicationConfig").kind() == "object" ? next.get("replicationConfig") : Json {}
+                next = next.set("replicationConfig", repCfg.set("factor", jsonValue(rfRes.num("value"))))
+                changed = true
+            }
+            for mtKey in ["autoTenantCreation", "autoTenantActivation"] {
+                if fields.get(mtKey).exists() && fields.text(mtKey) != "" {
+                    mtCfg := next.get("multiTenancyConfig")
+                    if mtCfg.kind() != "object" || !mtCfg.flag("enabled") {
+                        return ClientReply.Err("Tenant settings only apply to multi-tenant collections.", 0)
+                    }
+                    next = next.set("multiTenancyConfig", mtCfg.set(mtKey, jsonValue(fields.text(mtKey) == "true")))
+                    changed = true
+                }
+            }
+            if changed {
+                putRes := connReq(conn, "/schema/" + pathEncode(id), "PUT", Json {}, next)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), 0) }
+            }
+            gRes := doGetResource(typeId, resourceId, accountId)
+            return gRes.flag("ok") ? ClientReply.Ok(gRes.get("resource")) : ClientReply.Err(gRes.text("error"), 0)
+        }
+        if typeId == "tenant" {
+            status := trimField(fields, "activityStatus")
+            if status != "" {
+                if !includes(["ACTIVE", "INACTIVE", "OFFLOADED"], status) {
+                    return ClientReply.Err("A tenant can be set to ACTIVE, INACTIVE, OFFLOADED.", 0)
+                }
+                sRes := setTenantStatus(conn, resourceId, status)
+                if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            }
+            gRes := doGetResource(typeId, resourceId, accountId)
+            return gRes.flag("ok") ? ClientReply.Ok(gRes.get("resource")) : ClientReply.Err(gRes.text("error"), 0)
+        }
+        if typeId == "alias" {
+            pRes := partsOf(resourceId, 1)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            id := pRes.rows("parts")[0].asText()
+            col := trimField(fields, "collection")
+            if col != "" {
+                putRes := connReq(conn, "/aliases/" + pathEncode(id), "PUT", Json {}, Json { "class": col })
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), 0) }
+            }
+            gRes := doGetResource(typeId, resourceId, accountId)
+            return gRes.flag("ok") ? ClientReply.Ok(gRes.get("resource")) : ClientReply.Err(gRes.text("error"), 0)
+        }
+        if typeId == "db-user" {
+            pRes := partsOf(resourceId, 1)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            id := pRes.rows("parts")[0].asText()
+            if fields.get("roles").exists() {
+                curRes := connReq(conn, "/users/db/" + pathEncode(id), "GET", Json {}, jsonValue(null))
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), 0) }
+                var have: string[] = []
+                for r in curRes.get("body").rows("roles") {
+                    if !includes(have, r.asText()) { have.push(r.asText()) }
+                }
+                var want: string[] = []
+                for r in parseList(fields.text("roles")) {
+                    if !includes(want, r) { want.push(r) }
+                }
+                var toAdd: string[] = []
+                for r in want {
+                    if !includes(have, r) { toAdd.push(r) }
+                }
+                var toRemove: string[] = []
+                for r in have {
+                    if !includes(want, r) { toRemove.push(r) }
+                }
+                if toAdd.length > 0 {
+                    aRes := connReq(conn, "/authz/users/" + pathEncode(id) + "/assign", "POST", Json {}, Json { roles: toAdd, userType: "db" })
+                    if !aRes.flag("ok") { return ClientReply.Err(aRes.text("error"), 0) }
+                }
+                if toRemove.length > 0 {
+                    rRes := connReq(conn, "/authz/users/" + pathEncode(id) + "/revoke", "POST", Json {}, Json { roles: toRemove, userType: "db" })
+                    if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                }
+            }
+            gRes := doGetResource(typeId, resourceId, accountId)
+            return gRes.flag("ok") ? ClientReply.Ok(gRes.get("resource")) : ClientReply.Err(gRes.text("error"), 0)
+        }
+        return ClientReply.Err("Weaviate plugin: cannot update \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        cf := connFor(resourceId)
+        if !cf.flag("ok") { return ClientReply.Err(cf.text("error"), 0) }
+        conn := cf.get("conn")
+
+        if typeId == "collection" {
+            pRes := partsOf(resourceId, 1)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            res := connReq(conn, "/schema/" + pathEncode(pRes.rows("parts")[0].asText()), "DELETE", Json {}, jsonValue(null))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if typeId == "tenant" {
+            pRes := partsOf(resourceId, 2)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            parts := pRes.rows("parts")
+            res := connReq(conn, "/schema/" + pathEncode(parts[0].asText()) + "/tenants", "DELETE", Json {}, jsonValue([parts[1].asText()]))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if typeId == "alias" {
+            pRes := partsOf(resourceId, 1)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            res := connReq(conn, "/aliases/" + pathEncode(pRes.rows("parts")[0].asText()), "DELETE", Json {}, jsonValue(null))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if typeId == "db-user" {
+            pRes := partsOf(resourceId, 1)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            res := connReq(conn, "/users/db/" + pathEncode(pRes.rows("parts")[0].asText()), "DELETE", Json {}, jsonValue(null))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        if typeId == "role" {
+            pRes := partsOf(resourceId, 1)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            res := connReq(conn, "/authz/roles/" + pathEncode(pRes.rows("parts")[0].asText()), "DELETE", Json {}, jsonValue(null))
+            return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+        }
+        return ClientReply.Err("Weaviate plugin: cannot delete \"" + typeId + "\"", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        var typeId = resource.text("resourceTypeId")
+        if typeId == "" { typeId = resource.text("typeId") }
+        var resourceId = resource.text("id")
+        if resourceId == "" { resourceId = resource.text("resourceId") }
+        accountId := resource.text("accountId")
+
+        if typeId == "cluster" && actionId == "disconnect" {
+            scoped := splitScoped(resourceId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            scope := scoped.get("scope")
+            key := scope.text("key")
+            if credentialConns.has(key) {
+                return ClientReply.Err("This cluster comes from the account's credentials; remove it from More clusters in the account settings.", 0)
+            }
+            acct := accountId != "" ? accountId : scope.text("accountId")
+            wRes := writeStoredSecret(clusterResourceId(acct, key), clusterKeyField(), "")
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            storedConns.remove(key)
+            return ClientReply.Void
+        }
+
+        cf := connFor(resourceId)
+        if !cf.flag("ok") { return ClientReply.Err(cf.text("error"), 0) }
+        conn := cf.get("conn")
+
+        if typeId == "db-user" {
+            pRes := partsOf(resourceId, 1)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            id := pRes.rows("parts")[0].asText()
+            if actionId == "rotate-key" {
+                res := connReq(conn, "/users/db/" + pathEncode(id) + "/rotate-key", "POST", Json {}, jsonValue(null))
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+                apikey := res.get("body").kind() == "object" ? res.get("body").text("apikey") : ""
+                if apikey != "" {
+                    kept := writeStoredSecret(resourceId, userKeyField(), apikey)
+                    if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                }
+                return ClientReply.Void
+            }
+            if actionId == "activate" || actionId == "deactivate" {
+                res := connReq(conn, "/users/db/" + pathEncode(id) + "/" + actionId, "POST", Json {}, Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+            }
+        }
+        if typeId == "tenant" && (actionId == "activate" || actionId == "deactivate") {
+            sRes := setTenantStatus(conn, resourceId, actionId == "activate" ? "ACTIVE" : "INACTIVE")
+            return sRes.flag("ok") ? ClientReply.Void : ClientReply.Err(sRes.text("error"), 0)
+        }
+        if typeId == "backup" {
+            pRes := partsOf(resourceId, 2)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            parts := pRes.rows("parts")
+            backend := parts[0].asText()
+            name := parts[1].asText()
+            if actionId == "restore" {
+                res := connReq(conn, "/backups/" + pathEncode(backend) + "/" + pathEncode(name) + "/restore", "POST", Json {}, Json {})
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+            }
+            if actionId == "cancel" {
+                res := connReq(conn, "/backups/" + pathEncode(backend) + "/" + pathEncode(name), "DELETE", Json {}, jsonValue(null))
+                return res.flag("ok") ? ClientReply.Void : ClientReply.Err(res.text("error"), 0)
+            }
+        }
+        return ClientReply.Err("Weaviate plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        var rtId = opts.text("resourceTypeId")
+        if rtId == "" { rtId = opts.text("typeId") }
+        var resourceId = opts.text("resourceId")
+        if resourceId == "" { resourceId = opts.text("id") }
+        scoped := splitScoped(resourceId)
+        if !scoped.flag("ok") { return ClientReply.Ok(jsonValue([])) }
+        scope := scoped.get("scope")
+        connRes := getConn(scope.text("accountId"), scope.text("key"))
+        if !connRes.flag("ok") { return ClientReply.Err(connRes.text("error"), 0) }
+        if !connRes.flag("found") { return ClientReply.Ok(jsonValue([])) }
+        nRes := loadNodes(connRes.get("conn"))
+        if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), 0) }
+        nodes := nRes.rows("items")
+        timestamp := now()
+
+        if rtId == "cluster" {
+            var objects = 0
+            var shards = 0
+            var healthy = 0
+            var queue = 0
+            for n in nodes {
+                if n.text("status") == "HEALTHY" { healthy = healthy + 1 }
+                stats := n.get("stats")
+                if stats.kind() == "object" {
+                    objects = objects + stats.num("objectCount")
+                    shards = shards + stats.num("shardCount")
+                }
+                for sh in n.rows("shards") {
+                    queue = queue + sh.num("vectorQueueLength")
+                }
+            }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Objects", unit: "objects", points: [Json { timestamp, value: objects }] },
+                Json { label: "Shards", unit: "shards", points: [Json { timestamp, value: shards }] },
+                Json { label: "Healthy Nodes", unit: "nodes", points: [Json { timestamp, value: healthy }] },
+                Json { label: "Vector Queue", unit: "vectors", points: [Json { timestamp, value: queue }] }
+            ]))
+        }
+        if rtId == "collection" {
+            var partsStrs: string[] = []
+            for p in scoped.rows("parts") { partsStrs.push(p.asText()) }
+            stats := collectionStats(nodes).get(join(partsStrs, "/"))
+            if stats.kind() != "object" { return ClientReply.Ok(jsonValue([])) }
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Objects", unit: "objects", points: [Json { timestamp, value: stats.num("objects") }] },
+                Json { label: "Shards", unit: "shards", points: [Json { timestamp, value: stats.num("shards") }] },
+                Json { label: "Vector Queue", unit: "vectors", points: [Json { timestamp, value: stats.num("queue") }] }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        firstArg := cmdArgs.kind() == "array" ? cmdArgs.at(0) : jsonValue(null)
+        parsedArgs := parseFormArg(firstArg)
+
+        if typeId == "cluster" && command == "connect" {
+            scoped := splitScoped(resourceId)
+            if !scoped.flag("ok") { return ClientReply.Err(scoped.text("error"), 0) }
+            scope := scoped.get("scope")
+            key := scope.text("key")
+            acct := accountId != "" ? accountId : scope.text("accountId")
+            if credentialConns.has(key) {
+                return ClientReply.Err("This cluster's key comes from the account's credentials; edit it in the account settings.", 0)
+            }
+            var apiKey = trimField(parsedArgs, "apiKey")
+            if apiKey == "" {
+                cRes := loadCloudClusters(acct)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+                var listedId = ""
+                for c in cRes.rows("items") {
+                    if keyForCloud(c) == key {
+                        listedId = c.text("id")
+                        break
+                    }
+                }
+                if listedId == "" || !hasCloud {
+                    return ClientReply.Err("Paste an API key for this cluster.", 0)
+                }
+                fullRes := cloudRequest(cloudState, acct, "/clusters/" + pathEncode(listedId), "GET", jsonValue(null), Json {}, httpService, secrets)
+                cloudState = fullRes.get("state")
+                if !fullRes.flag("ok") { return ClientReply.Err(fullRes.text("error"), 0) }
+                full := fullRes.get("data")
+                apiKey = full.get("api_key").kind() == "object" ? full.get("api_key").text("value") : ""
+                if apiKey == "" {
+                    return ClientReply.Err("Weaviate Cloud has already shown this cluster's key once and will not again. Create a key in the cluster's API Keys panel in the console and paste it here.", 0)
+                }
+            }
+            pRes := probeCluster("https://" + key, apiKey)
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+            wRes := writeStoredSecret(clusterResourceId(acct, key), clusterKeyField(), apiKey)
+            if !wRes.flag("ok") { return ClientReply.Err(wRes.text("error"), 0) }
+            storedConns.put(key, pRes.get("conn"))
+            return ClientReply.Ok(Json { connected: true })
+        }
+        if typeId == "cluster" && command == "createBackup" {
+            cf := connFor(resourceId)
+            if !cf.flag("ok") { return ClientReply.Err(cf.text("error"), 0) }
+            bRes := startBackup(cf.get("conn"), parsedArgs)
+            return bRes.flag("ok") ? ClientReply.Ok(bRes.get("backup")) : ClientReply.Err(bRes.text("error"), 0)
+        }
+        return ClientReply.Err("Weaviate plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderWeaviateDetail(resource, types, hasCloud)),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderSidebarItem: (resource: Json) => renderWeaviateSidebarItem(resource),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        capabilities
+    }
+}

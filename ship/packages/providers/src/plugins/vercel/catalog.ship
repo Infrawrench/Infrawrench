@@ -1,0 +1,195 @@
+export func frameworkIds() string[] {
+    return [
+        "nextjs",
+        "react-router",
+        "remix",
+        "astro",
+        "sveltekit",
+        "sveltekit-1",
+        "nuxtjs",
+        "vite",
+        "tanstack-start",
+        "vue",
+        "svelte",
+        "angular",
+        "solidstart-1",
+        "solidstart",
+        "gatsby",
+        "hydrogen",
+        "create-react-app",
+        "preact",
+        "ember",
+        "docusaurus-2",
+        "docusaurus",
+        "vitepress",
+        "vuepress",
+        "eleventy",
+        "hugo",
+        "jekyll",
+        "zola",
+        "hexo",
+        "gridsome",
+        "redwoodjs",
+        "blitzjs",
+        "storybook",
+        "sanity",
+        "sanity-v2",
+        "nitro",
+        "hono",
+        "express",
+        "h3",
+        "koa",
+        "nestjs",
+        "elysia",
+        "fastify",
+        "fastapi",
+        "flask",
+        "fasthtml",
+        "django",
+        "mastra",
+        "xmcp",
+        "python",
+        "ruby",
+        "rust",
+        "axum",
+        "actix-web",
+        "bun",
+        "node",
+        "go",
+        "container",
+        "services",
+        "ionic-angular",
+        "ionic-react",
+        "dojo",
+        "scully",
+        "polymer",
+        "umijs",
+        "sapper",
+        "saber",
+        "stencil",
+        "brunch",
+        "middleman",
+        "parcel",
+        "ash",
+        "eve",
+        "factory-eve",
+        "tanstack-start-lovable"
+    ]
+}
+
+export func frameworkLabel(id: string) string {
+    if id == "nextjs" { return "Next.js" }
+    if id == "react-router" { return "React Router" }
+    if id == "remix" { return "Remix" }
+    if id == "astro" { return "Astro" }
+    if id == "sveltekit" { return "SvelteKit" }
+    if id == "sveltekit-1" { return "SvelteKit (v1)" }
+    if id == "nuxtjs" { return "Nuxt" }
+    if id == "vite" { return "Vite" }
+    if id == "tanstack-start" { return "TanStack Start" }
+    if id == "vue" { return "Vue" }
+    if id == "svelte" { return "Svelte" }
+    if id == "angular" { return "Angular" }
+    if id == "solidstart-1" { return "SolidStart (v1)" }
+    if id == "solidstart" { return "SolidStart" }
+    if id == "gatsby" { return "Gatsby" }
+    if id == "hydrogen" { return "Hydrogen" }
+    if id == "create-react-app" { return "Create React App" }
+    if id == "preact" { return "Preact" }
+    if id == "docusaurus-2" { return "Docusaurus 2" }
+    if id == "vitepress" { return "VitePress" }
+    if id == "vuepress" { return "VuePress" }
+    if id == "eleventy" { return "Eleventy" }
+    if id == "hugo" { return "Hugo" }
+    if id == "jekyll" { return "Jekyll" }
+    if id == "redwoodjs" { return "RedwoodJS" }
+    if id == "nitro" { return "Nitro" }
+    if id == "hono" { return "Hono" }
+    if id == "express" { return "Express" }
+    if id == "nestjs" { return "NestJS" }
+    if id == "fastify" { return "Fastify" }
+    if id == "fastapi" { return "FastAPI" }
+    if id == "flask" { return "Flask" }
+    if id == "django" { return "Django" }
+    if id == "python" { return "Python" }
+    if id == "node" { return "Node.js" }
+    if id == "go" { return "Go" }
+    if id == "rust" { return "Rust" }
+    if id == "bun" { return "Bun" }
+    return id
+}
+
+export func frameworkOptions() Json[] {
+    var out: Json[] = []
+    for id in frameworkIds() {
+        out.push(Json { id, label: frameworkLabel(id) })
+    }
+    return out
+}
+
+export func nodeVersions() string[] {
+    return ["24.x", "22.x", "20.x"]
+}
+
+export func functionRegions() Json[] {
+    return [
+        Json { id: "iad1", label: "iad1", location: "Washington, D.C., USA", flag: "🇺🇸" },
+        Json { id: "cle1", label: "cle1", location: "Cleveland, USA", flag: "🇺🇸" },
+        Json { id: "pdx1", label: "pdx1", location: "Portland, USA", flag: "🇺🇸" },
+        Json { id: "sfo1", label: "sfo1", location: "San Francisco, USA", flag: "🇺🇸" },
+        Json { id: "yul1", label: "yul1", location: "Montréal, Canada", flag: "🇨🇦" },
+        Json { id: "gru1", label: "gru1", location: "São Paulo, Brazil", flag: "🇧🇷" },
+        Json { id: "dub1", label: "dub1", location: "Dublin, Ireland", flag: "🇮🇪" },
+        Json { id: "lhr1", label: "lhr1", location: "London, United Kingdom", flag: "🇬🇧" },
+        Json { id: "cdg1", label: "cdg1", location: "Paris, France", flag: "🇫🇷" },
+        Json { id: "fra1", label: "fra1", location: "Frankfurt, Germany", flag: "🇩🇪" },
+        Json { id: "arn1", label: "arn1", location: "Stockholm, Sweden", flag: "🇸🇪" },
+        Json { id: "cpt1", label: "cpt1", location: "Cape Town, South Africa", flag: "🇿🇦" },
+        Json { id: "bom1", label: "bom1", location: "Mumbai, India", flag: "🇮🇳" },
+        Json { id: "sin1", label: "sin1", location: "Singapore", flag: "🇸🇬" },
+        Json { id: "hkg1", label: "hkg1", location: "Hong Kong", flag: "🇭🇰" },
+        Json { id: "icn1", label: "icn1", location: "Seoul, South Korea", flag: "🇰🇷" },
+        Json { id: "hnd1", label: "hnd1", location: "Tokyo, Japan", flag: "🇯🇵" },
+        Json { id: "kix1", label: "kix1", location: "Osaka, Japan", flag: "🇯🇵" },
+        Json { id: "syd1", label: "syd1", location: "Sydney, Australia", flag: "🇦🇺" }
+    ]
+}
+
+export func dnsRecordTypes() string[] {
+    return ["A", "AAAA", "ALIAS", "CAA", "CNAME", "MX", "TXT", "NS"]
+}
+
+export func webhookEvents() Json[] {
+    return [
+        Json { id: "deployment.created", label: "Deployment created", description: "deployment.created", category: "Deployments" },
+        Json { id: "deployment.succeeded", label: "Deployment succeeded", description: "deployment.succeeded", category: "Deployments" },
+        Json { id: "deployment.ready", label: "Deployment ready", description: "deployment.ready", category: "Deployments" },
+        Json { id: "deployment.error", label: "Deployment failed", description: "deployment.error", category: "Deployments" },
+        Json { id: "deployment.canceled", label: "Deployment canceled", description: "deployment.canceled", category: "Deployments" },
+        Json { id: "deployment.promoted", label: "Deployment promoted", description: "deployment.promoted", category: "Deployments" },
+        Json { id: "deployment.rollback", label: "Deployment rolled back", description: "deployment.rollback", category: "Deployments" },
+        Json { id: "deployment.checks.failed", label: "Deployment checks failed", description: "deployment.checks.failed", category: "Deployments" },
+        Json { id: "deployment.checks.succeeded", label: "Deployment checks succeeded", description: "deployment.checks.succeeded", category: "Deployments" },
+        Json { id: "project.created", label: "Project created", description: "project.created", category: "Projects" },
+        Json { id: "project.removed", label: "Project removed", description: "project.removed", category: "Projects" },
+        Json { id: "project.renamed", label: "Project renamed", description: "project.renamed", category: "Projects" },
+        Json { id: "project.env-variable.created", label: "Env var created", description: "project.env-variable.created", category: "Projects" },
+        Json { id: "project.env-variable.updated", label: "Env var updated", description: "project.env-variable.updated", category: "Projects" },
+        Json { id: "project.env-variable.deleted", label: "Env var deleted", description: "project.env-variable.deleted", category: "Projects" },
+        Json { id: "project.domain.created", label: "Project domain added", description: "project.domain.created", category: "Projects" },
+        Json { id: "project.domain.verified", label: "Project domain verified", description: "project.domain.verified", category: "Projects" },
+        Json { id: "project.domain.deleted", label: "Project domain removed", description: "project.domain.deleted", category: "Projects" },
+        Json { id: "project.rolling-release.started", label: "Rolling release started", description: "project.rolling-release.started", category: "Projects" },
+        Json { id: "project.rolling-release.completed", label: "Rolling release completed", description: "project.rolling-release.completed", category: "Projects" },
+        Json { id: "domain.created", label: "Domain created", description: "domain.created", category: "Domains" },
+        Json { id: "domain.dns.records.changed", label: "DNS records changed", description: "domain.dns.records.changed", category: "Domains" },
+        Json { id: "domain.certificate.add", label: "Certificate added", description: "domain.certificate.add", category: "Domains" },
+        Json { id: "domain.certificate.renew", label: "Certificate renewed", description: "domain.certificate.renew", category: "Domains" },
+        Json { id: "domain.certificate.renew.failed", label: "Certificate renewal failed", description: "domain.certificate.renew.failed", category: "Domains" },
+        Json { id: "domain.renewal", label: "Domain renewed", description: "domain.renewal", category: "Domains" },
+        Json { id: "domain.renewal.failed", label: "Domain renewal failed", description: "domain.renewal.failed", category: "Domains" },
+        Json { id: "firewall.attack", label: "Attack detected", description: "firewall.attack", category: "Security" },
+        Json { id: "alerts.triggered", label: "Alert triggered", description: "alerts.triggered", category: "Observability" },
+        Json { id: "budget.reached", label: "Budget reached", description: "budget.reached", category: "Billing" }
+    ]
+}

@@ -1,0 +1,155 @@
+import { jsonValue } from "std/json"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    labeledOutputItems,
+    resourceTypeDisplayName
+} from "@infrawrench/ship-plugin-base"
+
+export func resourceStatus(resource: Json) string {
+    f := resource.get("fields")
+    rt := resource.text("resourceTypeId")
+    if rt == "instance" {
+        status := f.text("status")
+        if status == "running" { return "healthy" }
+        if status == "loading" || status == "created" { return "provisioning" }
+        if status == "stopped" { return "info" }
+        if status == "exited" || status == "offline" { return "error" }
+        return "unknown"
+    }
+    if rt == "volume" {
+        return f.text("instanceIds") != "" ? "healthy" : "info"
+    }
+    if rt == "serverless-endpoint" {
+        return f.text("state") == "active" ? "healthy" : "info"
+    }
+    return "info"
+}
+
+func actionNode(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage: successMsg
+    }
+    if confirmMsg != "" {
+        act = act.set("confirmMessage", jsonValue(confirmMsg))
+    }
+    var node = Json {
+        kind: "action",
+        label,
+        action: act
+    }
+    if danger {
+        node = node.set("variant", jsonValue("danger"))
+    }
+    return node
+}
+
+func headerActions(resource: Json) Json[] {
+    f := resource.get("fields")
+    rt := resource.text("resourceTypeId")
+    var actions: Json[] = []
+
+    if rt == "instance" {
+        status := f.text("status")
+        if status == "running" || status == "loading" {
+            actions.push(actionNode(
+                "Stop",
+                "stop",
+                "Stop this instance? GPU billing stops and disk billing continues. Another renter can take the GPU while it is stopped, so it may not start again right away.",
+                "Stop requested.",
+                true
+            ))
+            actions.push(actionNode(
+                "Reboot",
+                "reboot",
+                "Restart the container? The GPU stays reserved; running processes are killed.",
+                "Reboot requested.",
+                false
+            ))
+            actions.push(actionNode(
+                "Recycle",
+                "recycle",
+                "Recreate the container from a freshly pulled image? The GPU stays reserved, but everything on the container disk is lost.",
+                "Recycle requested.",
+                true
+            ))
+        } else if status == "stopped" || status == "exited" || status == "created" {
+            actions.push(actionNode("Start", "start", "", "Start requested.", false))
+        }
+    }
+
+    if rt == "serverless-endpoint" {
+        if f.text("state") == "active" {
+            actions.push(actionNode(
+                "Stop Endpoint",
+                "stop",
+                "Stop this endpoint? Its workers are released until you start it again.",
+                "Endpoint stopping.",
+                true
+            ))
+        } else {
+            actions.push(actionNode("Start Endpoint", "start", "", "Endpoint starting.", false))
+        }
+    }
+
+    actions.push(Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } })
+    return actions
+}
+
+export func renderVastDetail(resource: Json, resourceTypes: Json[]) Json {
+    f := resource.get("fields")
+    rt := resource.text("resourceTypeId")
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Details",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: labeledFieldItems(f, resourceTypes, rt)
+                }
+            ]
+        }
+    ]
+    rawOutputs := labeledOutputItems(resource.get("resolvedOutputs"), resourceTypes, rt)
+    var outputs: Json[] = []
+    for item in rawOutputs {
+        if item.text("value") != "" {
+            outputs.push(item.set("copyable", jsonValue(true)))
+        }
+    }
+    if outputs.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Connect",
+            children: [Json { kind: "key-value-list", items: outputs }]
+        })
+    }
+    var gpu = ""
+    if rt == "instance" && f.text("gpuName") != "" {
+        numGpus := f.get("numGpus").kind() == "number" ? f.num("numGpus") : 1
+        gpu = "" + numGpus + "x " + f.text("gpuName")
+    }
+    subtitle := joinSubtitle([
+        resourceTypeDisplayName(resourceTypes, rt),
+        gpu,
+        f.text("location")
+    ])
+    return Json {
+        title: resource.text("displayName"),
+        subtitle,
+        status: Json { kind: "status-dot", status: resourceStatus(resource) },
+        sections,
+        headerActions: headerActions(resource)
+    }
+}
+
+export func renderVastSidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: resourceStatus(resource) }
+    }
+}

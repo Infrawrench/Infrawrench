@@ -1,0 +1,84 @@
+import { embed } from "std/embed"
+import { HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createSshClient } from "./client"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func plugin() Plugin {
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: resourceTypes(),
+        createClient: (creds: Json, services: HostServices) => createSshClient(creds, services),
+        testCredentials: embed<Json>("./test_credentials.json")
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "ssh")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected ssh resource types")
+        check := validateManifest(p.manifest)
+        assert(check.flag("success"), "manifest should be valid")
+        assertEq(check.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                listed := unwrapReply(client.listResources(firstTypeId, "acc_1"))
+                assertEq(listed.kind(), "array")
+                assertEq(listed.list().length, 1)
+
+                detail := unwrapReply(client.renderDetail(listed.list()[0]))
+                assertEq(detail.kind(), "object")
+            },
+            _ => fail("expected PluginClient"),
+        }
+    }
+
+    [test]
+    func resolves_outputs_and_ssh_config() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json { status: 200, body: "{}" })
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                resolveFn := client.resolveOutput
+                assert(resolveFn != null, "expected resolveOutput")
+                if resolveFn != null {
+                    hostOut := unwrapReply(resolveFn("ssh-target", "acc_1:ssh-target:host", "host", "acc_1"))
+                    assertEq(hostOut.asText(), "192.168.1.1")
+                }
+
+                cfgFn := client.getSshConfig
+                assert(cfgFn != null, "expected getSshConfig")
+                if cfgFn != null {
+                    cfg := unwrapReply(cfgFn())
+                    assertEq(cfg.text("host"), "192.168.1.1")
+                    assertEq(cfg.num("port"), 22)
+                    assertEq(cfg.text("username"), "root")
+                }
+            },
+            _ => fail("expected PluginClient"),
+        }
+    }
+}

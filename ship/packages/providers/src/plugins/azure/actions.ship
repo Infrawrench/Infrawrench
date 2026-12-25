@@ -1,0 +1,293 @@
+import { jsonValue } from "std/json"
+import { split, toLower } from "std/str"
+import { includes } from "std/collections"
+import { armBase, azureArmSpecs } from "./http"
+
+func fieldLower(fields: Json, key: string) string {
+    return toLower(fields.text(key))
+}
+
+func actionEntry(
+    actionId: string,
+    path: string,
+    label: string,
+    confirmMessage: string,
+    successMessage: string,
+    variant: string,
+    body: Json,
+    visible: bool
+) Json {
+    return Json {
+        actionId,
+        path,
+        label,
+        confirmMessage,
+        successMessage,
+        variant,
+        body,
+        visible
+    }
+}
+
+func startStopRestartEntries(
+    fields: Json,
+    fieldKey: string,
+    running: string[],
+    stopped: string[],
+    noun: string,
+    stopConfirm: string,
+    restartBody: Json
+) Json[] {
+    val := fieldLower(fields, fieldKey)
+    isRunning := includes(running, val)
+    isStopped := includes(stopped, val)
+    return [
+        actionEntry("start", "start", "Start", "", "Start requested.", "", Json {}, isStopped),
+        actionEntry("stop", "stop", "Stop", stopConfirm, "Stop requested.", "danger", Json {}, isRunning),
+        actionEntry(
+            "restart",
+            "restart",
+            "Restart",
+            "Restart this " + noun + "? It is briefly unavailable while it restarts.",
+            "Restart requested.",
+            "",
+            restartBody,
+            isRunning
+        )
+    ]
+}
+
+func actionsForType(typeId: string, fields: Json) Json[] {
+    if typeId == "azure-vm" {
+        ps := fieldLower(fields, "powerState")
+        return [
+            actionEntry(
+                "deallocate",
+                "deallocate",
+                "Stop",
+                "Stop this VM? Deallocating releases the compute so VM billing stops; disks and public IPs keep billing.",
+                "Deallocate requested.",
+                "danger",
+                Json {},
+                ps == "vm running"
+            ),
+            actionEntry(
+                "start",
+                "start",
+                "Start",
+                "",
+                "Start requested.",
+                "",
+                Json {},
+                ps == "vm deallocated" || ps == "vm stopped"
+            ),
+            actionEntry(
+                "restart",
+                "restart",
+                "Restart",
+                "Restart this VM? The guest OS reboots and the VM is briefly unavailable.",
+                "Restart requested.",
+                "",
+                Json {},
+                ps == "vm running"
+            )
+        ]
+    }
+    if typeId == "azure-aks-cluster" {
+        ps := fieldLower(fields, "powerState")
+        return [
+            actionEntry(
+                "start",
+                "start",
+                "Start",
+                "",
+                "Cluster start requested. Nodes take a few minutes to come back.",
+                "",
+                Json {},
+                ps == "stopped"
+            ),
+            actionEntry(
+                "stop",
+                "stop",
+                "Stop",
+                "Stop this cluster? AKS deallocates the control plane and every node pool, so workloads go down and compute billing stops. Cluster state is kept for up to 12 months.",
+                "Cluster stop requested.",
+                "danger",
+                Json {},
+                ps == "running"
+            )
+        ]
+    }
+    if typeId == "azure-app-service" || typeId == "azure-function-app" {
+        return startStopRestartEntries(
+            fields,
+            "state",
+            ["running"],
+            ["stopped"],
+            "app",
+            "Stop this app? It stops serving requests; the App Service plan it runs on keeps billing.",
+            Json {}
+        )
+    }
+    if typeId == "azure-container-instance" {
+        return [
+            actionEntry("start", "start", "Start", "", "Start requested.", "", Json {}, true),
+            actionEntry(
+                "stop",
+                "stop",
+                "Stop",
+                "Stop this container group? Its containers are terminated and compute billing stops.",
+                "Stop requested.",
+                "danger",
+                Json {},
+                true
+            ),
+            actionEntry(
+                "restart",
+                "restart",
+                "Restart",
+                "Restart every container in this group in place?",
+                "Restart requested.",
+                "",
+                Json {},
+                true
+            )
+        ]
+    }
+    if typeId == "azure-postgres-flexible" {
+        return startStopRestartEntries(
+            fields,
+            "state",
+            ["ready"],
+            ["stopped"],
+            "server",
+            "Stop this server? Compute billing stops (storage keeps billing). Azure starts a stopped server again automatically after 7 days.",
+            Json {}
+        )
+    }
+    if typeId == "azure-mysql-flexible" {
+        return startStopRestartEntries(
+            fields,
+            "state",
+            ["ready"],
+            ["stopped"],
+            "server",
+            "Stop this server? Compute billing stops (storage keeps billing). Azure starts a stopped server again automatically after 30 days.",
+            Json { restartWithFailover: "Disabled" }
+        )
+    }
+    if typeId == "azure-app-gateway" {
+        st := fieldLower(fields, "operationalState")
+        return [
+            actionEntry("start", "start", "Start", "", "Start requested.", "", Json {}, st == "stopped"),
+            actionEntry(
+                "stop",
+                "stop",
+                "Stop",
+                "Stop this application gateway? It stops serving traffic and instance billing stops; its public IP keeps billing.",
+                "Stop requested.",
+                "danger",
+                Json {},
+                st == "running"
+            )
+        ]
+    }
+    if typeId == "azure-container-app" {
+        st := fieldLower(fields, "runningStatus")
+        return [
+            actionEntry("start", "start", "Start", "", "Start requested.", "", Json {}, st == "stopped"),
+            actionEntry(
+                "stop",
+                "stop",
+                "Stop",
+                "Stop this container app? It scales to zero and stops serving requests.",
+                "Stop requested.",
+                "danger",
+                Json {},
+                st == "running"
+            )
+        ]
+    }
+    if typeId == "azure-container-app-job" {
+        return [
+            actionEntry(
+                "run",
+                "start",
+                "Run now",
+                "Start an execution of this job now?",
+                "Job execution started.",
+                "",
+                Json {},
+                true
+            )
+        ]
+    }
+    return []
+}
+
+export func azureActionButtons(resource: Json) Json[] {
+    entries := actionsForType(resource.text("resourceTypeId"), resource.get("fields"))
+    var out: Json[] = []
+    for entry in entries {
+        if !entry.flag("visible") { continue }
+        var actionPayload = Json {
+            "type": "plugin-action",
+            actionId: entry.text("actionId"),
+            successMessage: entry.text("successMessage")
+        }
+        if entry.text("confirmMessage") != "" {
+            actionPayload = actionPayload.set("confirmMessage", jsonValue(entry.text("confirmMessage")))
+        }
+        var btn = Json {
+            kind: "action",
+            label: entry.text("label"),
+            action: actionPayload
+        }
+        if entry.text("variant") != "" {
+            btn = btn.set("variant", jsonValue(entry.text("variant")))
+        }
+        out.push(btn)
+    }
+    return out
+}
+
+export func supportsAzureAction(typeId: string, actionId: string) bool {
+    for entry in actionsForType(typeId, Json {}) {
+        if entry.text("actionId") == actionId { return true }
+    }
+    return false
+}
+
+export func invokeAzureAction(
+    armPostFn: (url: string, body: Json) => Json,
+    subscriptionId: string,
+    resource: Json,
+    actionId: string
+) Json {
+    typeId := resource.text("resourceTypeId")
+    var chosen = Json {}
+    for entry in actionsForType(typeId, resource.get("fields")) {
+        if entry.text("actionId") == actionId {
+            chosen = entry
+            break
+        }
+    }
+    spec := azureArmSpecs().get(typeId)
+    if chosen.text("actionId") == "" || spec.kind() != "object" || spec.text("provider") == "" {
+        return Json {
+            ok: false,
+            error: "Azure plugin: invokeAction \"" + actionId + "\" not supported for type \"" + typeId + "\""
+        }
+    }
+    parts := split(resource.text("externalId"), "/")
+    rg := parts.length > 0 ? parts[0] : ""
+    name := parts.length > 1 ? parts[1] : ""
+    if rg == "" || name == "" {
+        return Json { ok: false, error: "Cannot determine resource group/name for " + typeId }
+    }
+    url := armBase() + "/subscriptions/" + subscriptionId +
+        "/resourceGroups/" + rg +
+        "/providers/" + spec.text("provider") + "/" + name +
+        "/" + chosen.text("path") + "?api-version=" + spec.text("apiVersion")
+    return armPostFn(url, chosen.get("body"))
+}

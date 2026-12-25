@@ -1,0 +1,196 @@
+[cfg(not(test))]
+import { readSecret, writeSecret, removeSecret } from "std/secrets"
+[cfg(test)]
+import { get as envGet, set as envSet } from "std/env"
+[cfg(test)]
+import { jsonValue, readJson } from "std/json"
+import { testPattern } from "std/regex"
+
+// SQLite stores generated handles. Never let a renamed row select a service
+// or point outside this application's generated key space.
+export func vaultKey(key: string) bool {
+    return testPattern("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$","",key)
+}
+
+[cfg(not(test))]
+export func vaultRead(service: string, key: string) Json {
+    if !vaultKey(key) { return Json { ok: false } }
+    return readSecret("Infrawrench Ship " + service,key)
+}
+
+[cfg(not(test))]
+export func vaultWrite(service: string, key: string, value: string) bool {
+    if !vaultKey(key) { return false }
+    return writeSecret("Infrawrench Ship " + service,key,value)
+}
+
+[cfg(not(test))]
+export func vaultRemove(service: string, key: string) bool {
+    if !vaultKey(key) { return false }
+    return removeSecret("Infrawrench Ship " + service,key)
+}
+
+[cfg(test)]
+func testVaultStore() Json {
+    raw := envGet("__SHIP_TEST_VAULT_STORE__", "{}")
+    parsed := readJson(raw)
+    return parsed.kind() == "object" ? parsed : Json {}
+}
+
+[cfg(test)]
+func testVaultSave(store: Json) void {
+    envSet("__SHIP_TEST_VAULT_STORE__", store.encode())
+}
+
+[cfg(test)]
+func testVaultDenied(op: string) bool {
+    raw := envGet("__SHIP_TEST_VAULT_DENY__", "{}")
+    parsed := readJson(raw)
+    return parsed.kind() == "object" && parsed.flag(op)
+}
+
+[cfg(test)]
+export func testVaultReset() void {
+    envSet("__SHIP_TEST_VAULT_STORE__", "{}")
+    envSet("__SHIP_TEST_VAULT_DENY__", "{}")
+}
+
+[cfg(test)]
+export func testVaultDeny(op: string, blocked: bool) void {
+    raw := envGet("__SHIP_TEST_VAULT_DENY__", "{}")
+    parsed := readJson(raw)
+    base := parsed.kind() == "object" ? parsed : Json {}
+    envSet("__SHIP_TEST_VAULT_DENY__", base.set(op, jsonValue(blocked)).encode())
+}
+
+[cfg(test)]
+export func testVaultClearDeny() void {
+    envSet("__SHIP_TEST_VAULT_DENY__", "{}")
+}
+
+[cfg(test)]
+export func testVaultEntries(service: string) Json {
+    fullService := "Infrawrench Ship " + service
+    bucket := testVaultStore().get(fullService)
+    return bucket.kind() == "object" ? bucket : Json {}
+}
+
+[cfg(test)]
+export func vaultRead(service: string, key: string) Json {
+    if !vaultKey(key) || testVaultDenied("get") { return Json { ok: false } }
+    bucket := testVaultEntries(service)
+    if !bucket.get(key).exists() { return Json { ok: true, value: null } }
+    return Json { ok: true, value: bucket.text(key) }
+}
+
+[cfg(test)]
+export func vaultWrite(service: string, key: string, value: string) bool {
+    if !vaultKey(key) || value == "" || testVaultDenied("set") { return false }
+    fullService := "Infrawrench Ship " + service
+    store := testVaultStore()
+    existing := store.get(fullService)
+    bucket := existing.kind() == "object" ? existing : Json {}
+    testVaultSave(store.set(fullService, bucket.set(key, jsonValue(value))))
+    return true
+}
+
+[cfg(test)]
+export func vaultRemove(service: string, key: string) bool {
+    if !vaultKey(key) || testVaultDenied("delete") { return false }
+    fullService := "Infrawrench Ship " + service
+    store := testVaultStore()
+    existing := store.get(fullService)
+    if existing.kind() == "object" {
+        testVaultSave(store.set(fullService, existing.dropKey(key)))
+    }
+    return true
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { uuid } from "std/crypto"
+
+    [test]
+    func vault_key_validates_uuid_v4_only() {
+        assert(vaultKey(uuid()))
+        assert(vaultKey("12345678-1234-4abc-8def-1234567890ab"))
+        assert(vaultKey("12345678-1234-4abc-9def-1234567890ab"))
+        assert(vaultKey("12345678-1234-4abc-adef-1234567890ab"))
+        assert(vaultKey("12345678-1234-4abc-bdef-1234567890ab"))
+
+        assert(!vaultKey(""))
+        assert(!vaultKey("not-a-uuid"))
+        assert(!vaultKey("12345678-1234-4ABC-8DEF-1234567890AB"))
+        assert(!vaultKey("12345678-1234-1abc-8def-1234567890ab"))
+        assert(!vaultKey("12345678-1234-4abc-7def-1234567890ab"))
+        assert(!vaultKey("12345678-1234-4abc-cdef-1234567890ab"))
+        assert(!vaultKey(" 12345678-1234-4abc-8def-1234567890ab"))
+        assert(!vaultKey("12345678-1234-4abc-8def-1234567890ab\n"))
+        assert(!vaultKey("../12345678-1234-4abc-8def-1234567890ab"))
+    }
+
+    [test]
+    func vault_roundtrip_write_read_overwrite_and_remove() {
+        testVaultReset()
+        key := uuid()
+
+        missing := vaultRead("local accounts", key)
+        assert(missing.flag("ok"))
+        assertEq(missing.get("value").kind(), "null")
+
+        assert(vaultWrite("local accounts", key, "secret-1"))
+        loaded := vaultRead("local accounts", key)
+        assert(loaded.flag("ok"))
+        assertEq(loaded.text("value"), "secret-1")
+
+        // Service buckets are isolated from each other.
+        other := vaultRead("workflow secrets", key)
+        assert(other.flag("ok"))
+        assertEq(other.get("value").kind(), "null")
+
+        // Overwriting updates the stored secret; empty value is refused.
+        assert(vaultWrite("local accounts", key, "secret-2"))
+        assertEq(vaultRead("local accounts", key).text("value"), "secret-2")
+        assert(!vaultWrite("local accounts", key, ""))
+        assertEq(vaultRead("local accounts", key).text("value"), "secret-2")
+
+        assert(vaultRemove("local accounts", key))
+        afterRemove := vaultRead("local accounts", key)
+        assert(afterRemove.flag("ok"))
+        assertEq(afterRemove.get("value").kind(), "null")
+
+        // Removing a missing valid key succeeds idempotently.
+        assert(vaultRemove("local accounts", key))
+        testVaultReset()
+    }
+
+    [test]
+    func vault_rejects_invalid_keys_and_honors_deny_rules() {
+        testVaultReset()
+        badKey := "not-a-valid-uuid"
+        assert(!vaultWrite("local accounts", badKey, "secret"))
+        assert(!vaultRead("local accounts", badKey).flag("ok"))
+        assert(!vaultRemove("local accounts", badKey))
+
+        key := uuid()
+        testVaultDeny("set", true)
+        assert(!vaultWrite("local accounts", key, "secret"))
+        assertEq(testVaultEntries("local accounts").keys().length, 0)
+
+        testVaultClearDeny()
+        assert(vaultWrite("local accounts", key, "secret"))
+
+        testVaultDeny("get", true)
+        assert(!vaultRead("local accounts", key).flag("ok"))
+
+        testVaultDeny("delete", true)
+        assert(!vaultRemove("local accounts", key))
+
+        testVaultClearDeny()
+        assertEq(vaultRead("local accounts", key).text("value"), "secret")
+        assert(vaultRemove("local accounts", key))
+        assertEq(testVaultEntries("local accounts").keys().length, 0)
+        testVaultReset()
+    }
+}

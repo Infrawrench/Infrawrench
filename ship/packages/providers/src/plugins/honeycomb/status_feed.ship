@@ -1,0 +1,30 @@
+import { jsonValue } from "std/json"
+import { trim, toLower } from "std/str"
+import { findMatches, testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func statusPageUrl() string {
+    return "https://status.honeycomb.io"
+}
+
+export func mapHoneycombComponent(name: string) Json {
+    trimmed := trim(name)
+    matches := findMatches("^\\S+\\s+-\\s+(US1|EU1)\\s+(.+)$", "i", trimmed).list()
+    if matches.length == 0 {
+        if testPattern("^www\\.honeycomb\\.io$", "i", trimmed) || testPattern("sandbox", "i", trimmed) {
+            return jsonValue(null)
+        }
+        return Json { services: [name] }
+    }
+    parts := matches[0].list()
+    region := parts.length > 1 ? toLower(parts[1].asText()) : ""
+    service := parts.length > 2 ? trim(parts[2].asText()) : ""
+    return Json {
+        regions: [region],
+        services: [service]
+    }
+}
+
+export func parseHoneycombStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, statusPageUrl(), mapHoneycombComponent)
+}

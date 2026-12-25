@@ -1,0 +1,170 @@
+import { utf8 } from "std/bytes"
+import { eprintln } from "std/io"
+import { jsonValue, readJson } from "std/json"
+import { join, split, startsWith, substring, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { uuid } from "std/crypto"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt, jsonColumn } from "./auth"
+import { Group, groupKey, groupState } from "./ci_jobs"
+import { appUrl } from "./deliver"
+import { followCheck } from "./git_checks"
+import { findRow } from "./found"
+import { githubRaw } from "./github"
+import { reportTerraformRun } from "./terraform_run"
+
+// What a run says where its code lives: check runs on GitHub, commit statuses
+// on the organization's own Git hosting. A failure here never stops a run.
+
+const MOST_JOBS = 50
+const TEXT_BYTES = 60000
+
+export struct Check {
+    // "queued", "in_progress" or "completed".
+    status: string
+    // Only when completed.
+    conclusion: string
+    title: string
+    summary: string
+}
+
+export func completed(conclusion: string, title: string, summary: string) Check { return Check { status: "completed", conclusion, title, summary } }
+
+func eventLabel(event: string) string { return event == "pull-request" ? "pull request" : event }
+
+func runUrl(services: ApiServices, run: Json) string { return appUrl(services, "/org/" + run.text("organization_id") + "/ci/" + run.text("id")) }
+
+func fitted(text: string) string {
+    if utf8(text).size() <= TEXT_BYTES { return text }
+    lines := split(text, "\n")
+    var kept: string[] = []
+    var left = TEXT_BYTES - 200
+    for line in lines {
+        left = left - utf8(line).size() - 1
+        if left < 0 { break }
+        kept.push(line)
+    }
+    return join(kept, "\n") + "\n\n_…and " + (lines.length - kept.length) + " more line(s), cut to fit GitHub's limit: the whole run is on Infrawrench._"
+}
+
+func checksPath(run: Json) string {
+    var parts: string[] = []
+    for part in split(run.text("repo_full_name"), "/") { parts.push(encodeUrlComponent(part)) }
+    return "/repos/" + join(parts, "/") + "/check-runs"
+}
+
+// Sends one check, new when `id` is 0. The id it has, or 0 when GitHub refused.
+func sendCheck(services: ApiServices, run: Json, id: number, name: string, externalId: string, check: Check, started: bool) number {
+    now := isoAt(currentUnixSec(services))
+    var body = Json { status: check.status, output: Json { title: substring(check.title, 0, 255), summary: fitted(check.summary) } }
+    url := runUrl(services, run)
+    if url != "" { body = body.set("details_url", jsonValue(url)) }
+    if started && check.status == "in_progress" { body = body.set("started_at", jsonValue(now)) }
+    if check.status == "completed" { body = body.merge(Json { conclusion: check.conclusion != "" ? check.conclusion : "neutral", completed_at: now }) }
+    installation := run.num("installation_id")
+    reply := id == 0
+        ? githubRaw(services, installation, "POST", checksPath(run), Json { name, head_sha: run.text("sha"), external_id: externalId }.merge(body))
+        : githubRaw(services, installation, "PATCH", checksPath(run) + "/" + id, body)
+    status := reply.num("status")
+    if status < 200 || status >= 300 {
+        eprintln("[ci] could not update a GitHub check for run " + run.text("id") + ": " + (status > 0 ? "GitHub answered " + status + ": " + substring(reply.text("body"), 0, 500) : reply.text("error")))
+        return 0
+    }
+    return id != 0 ? id : readJson(reply.text("body")).num("id")
+}
+
+func described(text: string) string {
+    var words: string[] = []
+    for line in split(text, "\n") { for word in split(line, " ") { if trim(word) != "" { words.push(trim(word)) } } }
+    line := join(words, " ")
+    return line.length <= 140 ? line : substring(line, 0, 139) + "…"
+}
+
+func commitState(check: Check) string {
+    if check.status != "completed" || check.conclusion == "action_required" { return "pending" }
+    return check.conclusion == "success" || check.conclusion == "skipped" || check.conclusion == "failure" ? check.conclusion : "error"
+}
+
+// A late "pending" from the same run never replaces its result.
+func sendStatus(services: ApiServices, run: Json, context: string, check: Check) bool {
+    url := runUrl(services, run)
+    now := isoAt(currentUnixSec(services))
+    wrote := findRow(services.db, "INSERT INTO git_commit_statuses (id, repository_id, sha, context, state, description, target_url, ci_run_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (repository_id, sha, context) DO UPDATE SET state = excluded.state, description = excluded.description, target_url = excluded.target_url, ci_run_id = excluded.ci_run_id, updated_at = $9 WHERE excluded.state <> 'pending' OR excluded.ci_run_id IS NULL OR git_commit_statuses.state = 'pending' OR git_commit_statuses.ci_run_id IS DISTINCT FROM excluded.ci_run_id", [
+        jsonValue(uuid()), jsonValue(run.text("git_repository_id")), jsonValue(run.text("sha")), jsonValue(context), jsonValue(commitState(check)), jsonValue(described(check.title)),
+        url != "" ? jsonValue(url) : jsonValue(null), jsonValue(run.text("id")), jsonValue(now)
+    ])
+    if wrote.problem != "" { eprintln("[ci] could not write a commit status of run " + run.text("id") + ": " + wrote.problem) } else { followCheck(services, run.text("git_repository_id"), run.text("sha"), commitState(check)) }
+    return wrote.problem == ""
+}
+
+func onGit(run: Json) bool { return run.text("git_repository_id") != "" }
+
+// The run's own check, made the first time and changed after that.
+export func upsertCheck(services: ApiServices, run: Json, check: Check) void {
+    name := "Infrawrench CI / " + eventLabel(run.text("event"))
+    if onGit(run) {
+        if run.text("terraform_run_id") == "" { _sent := sendStatus(services, run, name, check) } else { reportTerraformRun(services, run, check.status, check.conclusion, check.title, check.summary) }
+        return
+    }
+    known := findRow(services.db, "SELECT CAST(check_run_id AS double precision) AS check_run_id FROM ci_runs WHERE id = $1", [jsonValue(run.text("id"))])
+    if known.problem != "" { return }
+    before := known.row.num("check_run_id")
+    id := sendCheck(services, run, before, name, run.text("id"), check, true)
+    if before == 0 && id != 0 {
+        kept := findRow(services.db, "UPDATE ci_runs SET check_run_id = $1 WHERE id = $2", [jsonValue(id), jsonValue(run.text("id"))])
+        if kept.problem != "" { eprintln("[ci] could not keep the check of run " + run.text("id") + ": " + kept.problem) }
+    }
+}
+
+func checksHeld(services: ApiServices, run: Json) Json {
+    found := findRow(services.db, "SELECT job_checks FROM ci_runs WHERE id = $1", [jsonValue(run.text("id"))])
+    held := jsonColumn(found.row, "job_checks")
+    return held.kind() == "object" ? held : Json {}
+}
+
+// One check for each job, sent again only when it says something new.
+export func syncJobChecks(services: ApiServices, run: Json, groups: Group[], force: bool) void {
+    if run.text("terraform_run_id") != "" && onGit(run) { return }
+    var held = checksHeld(services, run)
+    var changed = false
+    for i, g := range groups {
+        if i >= MOST_JOBS { break }
+        key := groupKey(g)
+        known := held.get(key)
+        state := groupState(g)
+        if force || known.text("sent") != state.text("sent") {
+            check := Check { status: state.text("status"), conclusion: state.text("conclusion"), title: state.text("title"), summary: state.text("summary") }
+            name := g.pipeline + " / " + g.name + " (" + eventLabel(run.text("event")) + ")"
+            if onGit(run) {
+                if sendStatus(services, run, name, check) {
+                    held = held.set(key, Json { id: 0, sent: state.text("sent"), context: name })
+                    changed = true
+                }
+            } else {
+                id := sendCheck(services, run, known.num("id"), name, substring(run.text("id") + ":" + g.pipeline + ":" + g.key, 0, 255), check, !startsWith(known.text("sent"), "in_progress"))
+                if id != 0 {
+                    held = held.set(key, Json { id, sent: state.text("sent") })
+                    changed = true
+                }
+            }
+        }
+    }
+    if !changed { return }
+    kept := findRow(services.db, "UPDATE ci_runs SET job_checks = $1 WHERE id = $2", [jsonValue(held.encode()), jsonValue(run.text("id"))])
+    if kept.problem != "" { eprintln("[ci] could not keep the job checks of run " + run.text("id") + ": " + kept.problem) }
+}
+
+// Closes the job checks a lost run left open.
+export func abandonJobChecks(services: ApiServices, run: Json, reason: string) void {
+    held := checksHeld(services, run)
+    for key in held.keys() {
+        known := held.get(key)
+        if !startsWith(known.text("sent"), "completed") {
+            if onGit(run) {
+                if known.text("context") != "" { _sent := sendStatus(services, run, known.text("context"), completed("cancelled", reason, reason)) }
+            } else {
+                _id := sendCheck(services, run, known.num("id"), "", "", completed("cancelled", "Lost", reason), false)
+            }
+        }
+    }
+}

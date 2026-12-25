@@ -1,0 +1,109 @@
+import { embed } from "std/embed"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createUpCloudClient } from "./client"
+import { upcloudRemediationCommands } from "./remediation"
+import { parseStatusFeed as parseUpCloudStatusFeed } from "./status_feed"
+import { upcloudTerraformExport, mapUpCloudTerraformResource } from "./terraform"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func remediationCommands(finding: Json) Json[] {
+    return upcloudRemediationCommands(finding)
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    return parseUpCloudStatusFeed(body)
+}
+
+export func terraformExport() Json {
+    return upcloudTerraformExport()
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(upcloudTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapUpCloudTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createUpCloudClient(creds, types, services),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseUpCloudStatusFeed(body),
+        remediationCommands: (finding: Json) => upcloudRemediationCommands(finding),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "upcloud")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected upcloud resource types")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"servers\":{\"server\":[]},\"storages\":{\"storage\":[]},\"networks\":{\"network\":[]}}"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "missing credentials should return null")
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                detail := unwrapReply(client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":srv-1",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    name: "sample-upcloud",
+                    displayName: "sample-upcloud",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }))
+                assertEq(detail.kind(), "object")
+            },
+            _ => { fail("expected PluginClient for upcloud") },
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "expected parseStatusFeed")
+        if parseFeed != null {
+            assertEq(parseFeed("{\"incidents\":[]}").length, 0)
+            assertEq(parseFeed("").length, 0)
+        }
+    }
+}

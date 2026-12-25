@@ -1,0 +1,2049 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, len, substring, toLower, toUpper, replace, endsWith } from "std/str"
+import { floor, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { compareLabels } from "std/intl"
+import { dict, sorted, slice, reversed, includes, concat } from "std/collections"
+import {
+    externalIdOf,
+    reportUnreadListPart,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    normaliseEndpoint,
+    webBase,
+    accountName,
+    gqlRequest,
+    stripAnsi,
+    downloadStateText
+} from "./api"
+import {
+    stackFieldsGql,
+    runFieldsGql,
+    makeInstance,
+    labelList,
+    mapConfig,
+    mapContext,
+    mapModule,
+    mapPolicy,
+    mapRun,
+    mapSpace,
+    mapStack,
+    mapWorkerPool,
+    splitFirst,
+    unixIso
+} from "./mappers"
+import { defaultMetricsWindowMs, rangeOrDefault, runSeries } from "./metrics"
+import {
+    detailKeyRuns,
+    detailKeyContexts,
+    detailKeyDrift,
+    detailKeyScheduled,
+    detailKeyStacks,
+    detailKeyWorkers,
+    detailKeyAttachments,
+    triggerFields,
+    renderSpaceliftDetail,
+    renderSpaceliftSidebar
+} from "./render"
+
+func runLimit() number { return 50 }
+func runsPerStack() number { return 5 }
+func runStackBudget() number { return 15 }
+func maxLogPages() number { return 30 }
+
+func minimalStackFields() string {
+    return "id name description space repository branch projectRoot administrative autodeploy labels"
+}
+
+func hookFieldsList() string[] {
+    return [
+        "afterApply", "afterDestroy", "afterInit", "afterPerform", "afterPlan", "afterRun",
+        "beforeApply", "beforeDestroy", "beforeInit", "beforePerform", "beforePlan"
+    ]
+}
+
+func stackUpdateFields() string {
+    hooksStr := join(hookFieldsList(), " ")
+    return "name description space repository branch projectRoot provider namespace repositoryURL " +
+        "administrative autodeploy autoretry labels protectFromDeletion runnerImage " +
+        "githubActionDeploy localPreviewEnabled enableWellKnownSecretMasking enableSensitiveOutputUpload " +
+        "additionalProjectGlobs gitSparseCheckoutPaths " +
+        "hooks { " + hooksStr + " } " +
+        "vcsIntegration { id } " +
+        "workerPool { id } " +
+        "vendorConfig { " +
+        "__typename " +
+        "... on StackConfigVendorAnsible { playbook } " +
+        "... on StackConfigVendorCloudFormation { entryTemplateFile region stackName templateBucket } " +
+        "... on StackConfigVendorKubernetes { namespace kubectlVersion kubernetesWorkflowTool } " +
+        "... on StackConfigVendorOpenTofu { concise externalStateAccessEnabled useSmartSanitization version workspace openTofuWorkflowTool: workflowTool } " +
+        "... on StackConfigVendorPulumi { loginURL stackName } " +
+        "... on StackConfigVendorTerraform { useSmartSanitization version workflowTool workspace externalStateAccessEnabled } " +
+        "... on StackConfigVendorTerragrunt { terraformVersion terragruntVersion useRunAll useSmartSanitization useStateManagement prefixResourceNamesWithModuleName skipReplanWhenRunAll skipReplan tool } " +
+        "}"
+}
+
+func isRefusedStatus(status: number) bool {
+    return status == 400 || status == 403 || status == 404
+}
+
+func parseBoolField(v: string) bool {
+    return v == "true" || v == "1"
+}
+
+func stash(resource: Json, extraData: Json) Json {
+    if extraData.kind() != "object" { return resource }
+    var outputs = resource.get("resolvedOutputs")
+    if outputs.kind() != "object" { outputs = Json {} }
+    for k in extraData.keys() {
+        v := extraData.get(k)
+        if v.exists() && v.kind() != "null" {
+            outputs = outputs.set(k, jsonValue(v.encode()))
+        }
+    }
+    return resource.set("resolvedOutputs", outputs)
+}
+
+export func tailLines(text: string, n: number) string {
+    lines := split(text, "\n")
+    var endIdx = lines.length
+    for endIdx > 0 && lines[endIdx - 1] == "" {
+        endIdx = endIdx - 1
+    }
+    trimmed := slice(lines, 0, endIdx)
+    if trimmed.length == 0 { return "" }
+    startIdx := max(0, trimmed.length - n)
+    return join(slice(trimmed, startIdx, trimmed.length), "\n") + "\n"
+}
+
+func pickPresent(obj: Json, keys: string[]) Json {
+    var out = Json {}
+    if obj.kind() != "object" { return out }
+    for k in keys {
+        v := obj.get(k)
+        if v.present() {
+            out = out.set(k, v)
+        }
+    }
+    return out
+}
+
+export func vendorInput(vc: Json) Json {
+    if vc.kind() != "object" { return jsonValue(null) }
+    t := vc.text("__typename")
+    if t == "StackConfigVendorTerraform" {
+        return Json {
+            terraform: pickPresent(vc, [
+                "useSmartSanitization", "version", "workflowTool", "workspace", "externalStateAccessEnabled"
+            ])
+        }
+    }
+    if t == "StackConfigVendorOpenTofu" {
+        var inner = pickPresent(vc, [
+            "concise", "externalStateAccessEnabled", "useSmartSanitization", "version", "workspace"
+        ])
+        if vc.get("openTofuWorkflowTool").present() {
+            inner = inner.set("workflowTool", vc.get("openTofuWorkflowTool"))
+        }
+        return Json { opentofu: inner }
+    }
+    if t == "StackConfigVendorPulumi" {
+        return Json { pulumi: pickPresent(vc, ["loginURL", "stackName"]) }
+    }
+    if t == "StackConfigVendorKubernetes" {
+        return Json { kubernetes: pickPresent(vc, ["namespace", "kubectlVersion", "kubernetesWorkflowTool"]) }
+    }
+    if t == "StackConfigVendorAnsible" {
+        return Json { ansible: pickPresent(vc, ["playbook"]) }
+    }
+    if t == "StackConfigVendorCloudFormation" {
+        return Json { cloudFormation: pickPresent(vc, ["entryTemplateFile", "region", "stackName", "templateBucket"]) }
+    }
+    if t == "StackConfigVendorTerragrunt" {
+        return Json {
+            terragrunt: pickPresent(vc, [
+                "terraformVersion", "terragruntVersion", "useRunAll", "useSmartSanitization",
+                "useStateManagement", "prefixResourceNamesWithModuleName",
+                "skipReplanWhenRunAll", "skipReplan", "tool"
+            ])
+        }
+    }
+    return jsonValue(null)
+}
+
+export func stackUpdateInput(current: Json, changes: Json) Json {
+    hooks := current.get("hooks").kind() == "object" ? current.get("hooks") : Json {}
+    vcsInt := current.get("vcsIntegration")
+    wp := current.get("workerPool")
+
+    descVal := changes.get("description").exists() ? jsonValue(trim(changes.text("description"))) : (current.get("description").present() ? current.get("description") : jsonValue(null))
+    branchVal := changes.get("branch").exists() ? jsonValue(trim(changes.text("branch"))) : current.get("branch")
+    rootVal := changes.get("projectRoot").exists() ? jsonValue(trim(changes.text("projectRoot"))) : (current.get("projectRoot").present() ? current.get("projectRoot") : jsonValue(null))
+    autoDeployVal := changes.get("autodeploy").exists() ? parseBoolField(changes.text("autodeploy")) : current.flag("autodeploy")
+    autoRetryVal := changes.get("autoretry").exists() ? parseBoolField(changes.text("autoretry")) : current.flag("autoretry")
+    labelsVal := changes.get("labels").exists() ? jsonValue(labelList(changes.text("labels"))) : (current.get("labels").kind() == "array" ? current.get("labels") : jsonValue([]))
+    protectVal := changes.get("protectFromDeletion").exists() ? parseBoolField(changes.text("protectFromDeletion")) : current.flag("protectFromDeletion")
+    var runnerImgVal = current.get("runnerImage").present() ? current.get("runnerImage") : jsonValue(null)
+    if changes.get("runnerImage").exists() {
+        trimmedImg := trim(changes.text("runnerImage"))
+        runnerImgVal = trimmedImg != "" ? jsonValue(trimmedImg) : jsonValue(null)
+    }
+
+    ghActionDeploy := current.get("githubActionDeploy").kind() == "boolean" ? current.flag("githubActionDeploy") : true
+
+    var input = Json {
+        name: current.get("name"),
+        description: descVal,
+        space: current.get("space"),
+        repository: current.get("repository"),
+        branch: branchVal,
+        projectRoot: rootVal,
+        provider: current.get("provider").present() ? current.get("provider") : jsonValue(null),
+        namespace: current.get("namespace").present() ? current.get("namespace") : jsonValue(null),
+        repositoryURL: current.get("repositoryURL").present() ? current.get("repositoryURL") : jsonValue(null),
+        administrative: current.flag("administrative"),
+        autodeploy: autoDeployVal,
+        autoretry: autoRetryVal,
+        labels: labelsVal,
+        protectFromDeletion: protectVal,
+        runnerImage: runnerImgVal,
+        githubActionDeploy: ghActionDeploy,
+        localPreviewEnabled: current.flag("localPreviewEnabled"),
+        enableWellKnownSecretMasking: current.flag("enableWellKnownSecretMasking"),
+        enableSensitiveOutputUpload: current.flag("enableSensitiveOutputUpload"),
+        additionalProjectGlobs: current.get("additionalProjectGlobs").kind() == "array" ? current.get("additionalProjectGlobs") : jsonValue([]),
+        gitSparseCheckoutPaths: current.get("gitSparseCheckoutPaths").kind() == "array" ? current.get("gitSparseCheckoutPaths") : jsonValue([]),
+        vcsIntegrationId: vcsInt.kind() == "object" && vcsInt.get("id").present() ? vcsInt.get("id") : jsonValue(null),
+        workerPool: wp.kind() == "object" && wp.get("id").present() ? wp.get("id") : jsonValue(null)
+    }
+    for h in hookFieldsList() {
+        hv := hooks.get(h)
+        input = input.set(h, hv.kind() == "array" ? hv : jsonValue([]))
+    }
+    vendor := vendorInput(current.get("vendorConfig"))
+    if vendor.present() {
+        input = input.set("vendorConfig", vendor)
+    }
+    return input
+}
+
+func stackWindow(sortedStacks: Json[]) Json {
+    if sortedStacks.length <= runStackBudget() {
+        return Json { now: sortedStacks, later: [] }
+    }
+    minute := floor(now() / 60000)
+    prod := minute * 0.61803398875
+    frac := prod - floor(prod)
+    start := floor(frac * sortedStacks.length)
+    rotated := concat(slice(sortedStacks, start, sortedStacks.length), slice(sortedStacks, 0, start))
+    return Json {
+        now: slice(rotated, 0, runStackBudget()),
+        later: slice(rotated, runStackBudget(), rotated.length)
+    }
+}
+
+func firstLine(s: string) string {
+    if s == "" { return "" }
+    parts := split(s, "\n")
+    return parts.length > 0 ? parts[0] : ""
+}
+
+func toUnixSeconds(val: Json) Json {
+    if val.kind() == "number" && finite(val.asNum()) {
+        return val
+    }
+    if val.kind() == "string" && val.asText() != "" {
+        ms := isoMillis(val.asText())
+        if finite(ms) {
+            return jsonValue(floor(ms / 1000))
+        }
+    }
+    return jsonValue(null)
+}
+
+func toIsoValue(val: Json) Json {
+    if val.kind() == "number" {
+        return jsonValue(unixIso(val))
+    }
+    if val.kind() == "string" {
+        return val
+    }
+    return jsonValue(null)
+}
+
+export func createSpaceliftClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    keyId := trim(credentials.text("apiKeyId"))
+    keySecret := trim(credentials.text("apiKeySecret"))
+    if keyId == "" || keySecret == "" {
+        return null
+    }
+    norm := normaliseEndpoint(credentials.text("endpoint"))
+    if !norm.flag("ok") {
+        return null
+    }
+    endpoint := norm.text("value")
+    web := webBase(endpoint)
+    caCert := trim(credentials.text("caCert"))
+    httpService := httpOf(services)
+
+    jwtCache := dict<Json>()
+    var hasStacksCache = false
+    var stacksCacheVal: Json[] = []
+
+    q := (name: string, query: string, variables: Json) => {
+        return gqlRequest(endpoint, keyId, keySecret, caCert, jwtCache, httpService, name, query, variables)
+    }
+
+    soft := (name: string, query: string, variables: Json) => {
+        res := q(name, query, variables)
+        return res.flag("ok") ? res.get("data") : jsonValue(null)
+    }
+
+    stackUrl := (id: string) => {
+        return web + "/stack/" + encodeUrlComponent(id)
+    }
+
+    runUrl := (stackId: string, runId: string) => {
+        return stackUrl(stackId) + "/run/" + encodeUrlComponent(runId)
+    }
+
+    getStacks := () => {
+        if hasStacksCache { return Json { ok: true, items: stacksCacheVal } }
+        res := q("stacks", "{ stacks { " + stackFieldsGql() + " } }", Json {})
+        if res.flag("ok") {
+            stacksCacheVal = res.get("data").rows("stacks")
+            hasStacksCache = true
+            return Json { ok: true, items: stacksCacheVal }
+        }
+        st := res.num("status")
+        if st == 401 || st == 403 {
+            return res
+        }
+        fallback := q("stacks", "{ stacks { " + minimalStackFields() + " } }", Json {})
+        if !fallback.flag("ok") { return fallback }
+        stacksCacheVal = fallback.get("data").rows("stacks")
+        hasStacksCache = true
+        return Json { ok: true, items: stacksCacheVal }
+    }
+
+    stackOptions := () => {
+        var opts: Json[] = []
+        res := getStacks()
+        if !res.flag("ok") { return opts }
+        for s in res.rows("items") {
+            opts.push(Json { id: s.text("id"), name: s.text("name") })
+        }
+        return sorted(opts, (a: Json, b: Json) => compareLabels(a.text("name"), b.text("name")))
+    }
+
+    spaceOptions := () => {
+        var opts: Json[] = []
+        data := soft("spaces", "{ spaces { id name } }", Json {})
+        if data.kind() != "object" { return opts }
+        for s in data.rows("spaces") {
+            opts.push(Json { id: s.text("id"), name: s.text("name") })
+        }
+        return opts
+    }
+
+    outputDoc := (accountId: string, s: Json, o: Json) => {
+        sid := s.text("id")
+        sName := s.text("name")
+        oid := o.text("id")
+        sensitive := o.flag("sensitive")
+        valStr := o.get("value").kind() == "string" ? o.text("value") : ""
+        preview := len(valStr) > 500 ? substring(valStr, 0, 500) : valStr
+        var outputs = Json { name: oid }
+        if !sensitive && o.get("value").kind() == "string" {
+            outputs = outputs.set("value", jsonValue(valStr))
+        }
+        return makeInstance(
+            accountId,
+            "stack-output",
+            sid + "/" + oid,
+            sName + "." + oid,
+            Json {
+                name: oid,
+                sensitive,
+                preview: sensitive ? jsonValue(null) : jsonValue(preview),
+                description: o.get("description").present() ? o.text("description") : "",
+                stackName: sName,
+                stackId: sid
+            },
+            outputs,
+            "stack",
+            sid,
+            ""
+        )
+    }
+
+    accountResource := (accountId: string) => {
+        countsRes := q("account", "{ stacks { id } spaces { id } workerPools { id } }", Json {})
+        if !countsRes.flag("ok") { return countsRes }
+        counts := countsRes.get("data")
+
+        usageData := soft(
+            "usage",
+            "{ usage { allowedMinutes allowedSeats billingPeriodStart billingPeriodEnd pricePerSeat pricePerWorker } }",
+            Json {}
+        )
+        usage := usageData.kind() == "object" ? usageData.get("usage") : Json {}
+
+        startUnixVal := usage.kind() == "object" ? toUnixSeconds(usage.get("billingPeriodStart")) : jsonValue(null)
+        var startSec = 0
+        if startUnixVal.kind() == "number" {
+            startSec = startUnixVal.asNum()
+        } else {
+            nowStr := isoFromMillis(now())
+            monthPrefix := len(nowStr) >= 7 ? substring(nowStr, 0, 7) : "1970-01"
+            startSec = floor(isoMillis(monthPrefix + "-01T00:00:00Z") / 1000)
+        }
+        endSec := floor(now() / 1000)
+
+        minData := soft(
+            "runMinutesUsage",
+            "query($input: RunMinutesUsageInput!) { runMinutesUsage(input: $input) { totals { publicMinutes privateMinutes } } }",
+            Json { input: Json { startTime: startSec, endTime: endSec } }
+        )
+        totals := minData.kind() == "object" ? minData.get("runMinutesUsage").get("totals") : Json {}
+
+        pubData := soft(
+            "publicWorkerPool",
+            "{ publicWorkerPool { parallelism busyWorkers pendingRuns } }",
+            Json {}
+        )
+        pub := pubData.kind() == "object" ? pubData.get("publicWorkerPool") : Json {}
+
+        acctName := accountName(endpoint)
+        return Json {
+            ok: true,
+            value: makeInstance(
+                accountId,
+                "account",
+                acctName,
+                acctName,
+                Json {
+                    name: acctName,
+                    stackCount: counts.get("stacks").kind() == "array" ? jsonValue(counts.rows("stacks").length) : jsonValue(null),
+                    spaceCount: counts.get("spaces").kind() == "array" ? jsonValue(counts.rows("spaces").length) : jsonValue(null),
+                    workerPoolCount: counts.get("workerPools").kind() == "array" ? jsonValue(counts.rows("workerPools").length) : jsonValue(null),
+                    billingPeriodStart: usage.kind() == "object" ? toIsoValue(usage.get("billingPeriodStart")) : jsonValue(null),
+                    billingPeriodEnd: usage.kind() == "object" ? toIsoValue(usage.get("billingPeriodEnd")) : jsonValue(null),
+                    allowedSeats: usage.kind() == "object" ? usage.get("allowedSeats") : jsonValue(null),
+                    allowedMinutes: usage.kind() == "object" ? usage.get("allowedMinutes") : jsonValue(null),
+                    pricePerSeat: usage.kind() == "object" ? usage.get("pricePerSeat") : jsonValue(null),
+                    pricePerWorker: usage.kind() == "object" ? usage.get("pricePerWorker") : jsonValue(null),
+                    publicMinutes: totals.kind() == "object" ? totals.get("publicMinutes") : jsonValue(null),
+                    privateMinutes: totals.kind() == "object" ? totals.get("privateMinutes") : jsonValue(null),
+                    publicParallelism: pub.kind() == "object" ? pub.get("parallelism") : jsonValue(null),
+                    publicBusyWorkers: pub.kind() == "object" ? pub.get("busyWorkers") : jsonValue(null),
+                    publicPendingRuns: pub.kind() == "object" ? pub.get("pendingRuns") : jsonValue(null)
+                },
+                Json { name: acctName, url: web },
+                "",
+                "",
+                ""
+            )
+        }
+    }
+
+    recentRuns := (accountId: string) => {
+        query := "query($input: SearchInput!) { searchRuns(input: $input) { edges { node { run { " + runFieldsGql() + " } stack { id name } isModule } } } }"
+        attempts := [true, false]
+        for withOrder in attempts {
+            var input = Json { first: runLimit() }
+            if withOrder {
+                input = input.set("orderBy", Json { field: "createdAt", direction: "DESC" })
+            }
+            res := q("searchRuns", query, Json { input })
+            if !res.flag("ok") {
+                if !isRefusedStatus(res.num("status")) { return res }
+                continue
+            }
+            edges := res.get("data").get("searchRuns").get("edges")
+            if edges.kind() == "array" {
+                var out: Json[] = []
+                for edge in edges.list() {
+                    node := edge.get("node")
+                    if node.kind() != "object" { continue }
+                    if node.flag("isModule") { continue }
+                    runObj := node.get("run")
+                    stackObj := node.get("stack")
+                    if runObj.kind() != "object" || stackObj.kind() != "object" { continue }
+                    sid := stackObj.text("id")
+                    out.push(mapRun(accountId, sid, stackObj.text("name"), runObj, runUrl(sid, runObj.text("id"))))
+                }
+                return Json { ok: true, items: out }
+            }
+        }
+
+        stRes := getStacks()
+        if !stRes.flag("ok") { return stRes }
+        orderedStacks := sorted(stRes.rows("items"), (a: Json, b: Json) => compareLabels(a.text("id"), b.text("id")))
+        win := stackWindow(orderedStacks)
+        nowStacks := win.rows("now")
+        laterStacks := win.rows("later")
+
+        var unread: string[] = []
+        for s in laterStacks {
+            unread.push(accountId + ":stack:" + s.text("id"))
+        }
+        var refusalError = ""
+        var out: Json[] = []
+
+        readStackRuns := (s: Json) => {
+            sid := s.text("id")
+            sName := s.text("name")
+            res := q(
+                "stack runs",
+                "query($id: ID!) { stack(id: $id) { runs(before: null) { " + runFieldsGql() + " } } }",
+                Json { id: sid }
+            )
+            if !res.flag("ok") {
+                st := res.num("status")
+                if st == 404 { return Json { ok: true } }
+                if st != 403 { return res }
+                unread.push(accountId + ":stack:" + sid)
+                if refusalError == "" { refusalError = res.text("error") }
+                return Json { ok: true }
+            }
+            runs := res.get("data").get("stack").rows("runs")
+            capped := runs.length > runsPerStack() ? slice(runs, 0, runsPerStack()) : runs
+            for r in capped {
+                out.push(mapRun(accountId, sid, sName, r, runUrl(sid, r.text("id"))))
+            }
+            return Json { ok: true }
+        }
+
+        for s in nowStacks {
+            rr := readStackRuns(s)
+            if !rr.flag("ok") { return rr }
+        }
+
+        if unread.length > 0 && !reportUnreadListPart(Json { parentResourceIds: unread }) {
+            if refusalError != "" {
+                return Json { ok: false, status: 403, error: refusalError }
+            }
+            for s in laterStacks {
+                rr := readStackRuns(s)
+                if !rr.flag("ok") { return rr }
+            }
+            if refusalError != "" {
+                return Json { ok: false, status: 403, error: refusalError }
+            }
+        }
+
+        sortedOut := sorted(out, (a: Json, b: Json) =>
+            compareLabels(b.get("fields").text("createdAt"), a.get("fields").text("createdAt"))
+        )
+        return Json { ok: true, items: sortedOut }
+    }
+
+    stackDetail := (accountId: string, id: string) => {
+        res := q("stack", "query($id: ID!) { stack(id: $id) { " + stackFieldsGql() + " } }", Json { id })
+        if !res.flag("ok") { return res }
+        st := res.get("data").get("stack")
+        if st.kind() != "object" {
+            return Json { ok: false, status: 404, error: "Spacelift plugin: stack " + id + " not found" }
+        }
+
+        extraData := soft(
+            "stack details",
+            "query($id: ID!) { stack(id: $id) { integrations { driftDetection { schedule timezone reconcile ignoreState } } attachedContexts { contextId contextName priority isAutoattached } } }",
+            Json { id }
+        )
+        runsData := soft(
+            "stack runs",
+            "query($id: ID!) { stack(id: $id) { runs(before: null) { " + runFieldsGql() + " } } }",
+            Json { id }
+        )
+        schedData := soft(
+            "scheduled runs",
+            "query($id: ID!) { stack(id: $id) { scheduledRuns { id name cronSchedule nextSchedule } } }",
+            Json { id }
+        )
+
+        var drift = jsonValue(null)
+        if extraData.kind() == "object" {
+            dd := extraData.get("stack").get("integrations").get("driftDetection")
+            if dd.kind() == "object" { drift = dd }
+        }
+
+        var mapped = mapStack(accountId, st, stackUrl(id))
+        if drift.kind() == "object" {
+            var schedParts: string[] = []
+            for s in drift.rows("schedule") { schedParts.push(s.asText()) }
+            mapped = mapped.set("fields", mapped.get("fields").set("driftSchedule", jsonValue(join(schedParts, ", "))))
+        }
+
+        var runRows: Json[] = []
+        if runsData.kind() == "object" {
+            allRuns := runsData.get("stack").rows("runs")
+            capped := allRuns.length > 15 ? slice(allRuns, 0, 15) : allRuns
+            for x in capped {
+                rawTitle := x.text("title") != "" ? x.text("title") : x.get("commit").text("message")
+                var row = Json {
+                    id: x.text("id"),
+                    title: firstLine(rawTitle),
+                    createdAt: unixIso(x.get("createdAt"))
+                }
+                if x.text("state") != "" { row = row.set("state", jsonValue(x.text("state"))) }
+                if x.text("type") != "" { row = row.set("type", jsonValue(x.text("type"))) }
+                d := x.get("delta")
+                if d.kind() == "object" {
+                    row = row.set("delta", jsonValue("" + d.num("addCount") + " / " + d.num("changeCount") + " / " + d.num("deleteCount")))
+                }
+                runRows.push(row)
+            }
+        }
+
+        var stashed = Json {}
+        stashed = stashed.set(detailKeyRuns(), jsonValue(runRows))
+        if drift.kind() == "object" {
+            stashed = stashed.set(detailKeyDrift(), drift)
+        }
+        if extraData.kind() == "object" && extraData.get("stack").get("attachedContexts").kind() == "array" {
+            var ctxs: Json[] = []
+            for c in extraData.get("stack").rows("attachedContexts") {
+                var row = Json {
+                    id: c.text("contextId"),
+                    name: c.text("contextName") != "" ? c.text("contextName") : c.text("contextId"),
+                    auto: c.flag("isAutoattached")
+                }
+                if c.get("priority").kind() == "number" {
+                    row = row.set("priority", c.get("priority"))
+                }
+                ctxs.push(row)
+            }
+            stashed = stashed.set(detailKeyContexts(), jsonValue(ctxs))
+        }
+        if schedData.kind() == "object" && schedData.get("stack").get("scheduledRuns").kind() == "array" {
+            var scheds: Json[] = []
+            for s in schedData.get("stack").rows("scheduledRuns") {
+                var cronParts: string[] = []
+                for c in s.rows("cronSchedule") { cronParts.push(c.asText()) }
+                scheds.push(Json {
+                    id: s.text("id"),
+                    name: s.text("name"),
+                    cron: join(cronParts, ", "),
+                    next: unixIso(s.get("nextSchedule"))
+                })
+            }
+            stashed = stashed.set(detailKeyScheduled(), jsonValue(scheds))
+        }
+
+        return Json { ok: true, value: stash(mapped, stashed) }
+    }
+
+    fetchSingleResource := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "account" {
+            return accountResource(accountId)
+        }
+        if typeId == "space" {
+            res := q("space", "query($id: ID!) { space(id: $id) { id name description parentSpace inheritEntities labels } }", Json { id })
+            if !res.flag("ok") { return res }
+            sp := res.get("data").get("space")
+            if sp.kind() != "object" {
+                return Json { ok: false, status: 404, error: "Spacelift plugin: space " + id + " not found" }
+            }
+            return Json { ok: true, value: mapSpace(accountId, sp) }
+        }
+        if typeId == "stack" {
+            return stackDetail(accountId, id)
+        }
+        if typeId == "stack-output" {
+            parts := splitFirst(id)
+            stackId := parts[0]
+            outName := parts[1]
+            res := q("stack outputs", "query($id: ID!) { stack(id: $id) { id name outputs { id value sensitive description } } }", Json { id: stackId })
+            if !res.flag("ok") { return res }
+            st := res.get("data").get("stack")
+            if st.kind() == "object" {
+                for o in st.rows("outputs") {
+                    if o.text("id") == outName {
+                        return Json { ok: true, value: outputDoc(accountId, st, o) }
+                    }
+                }
+            }
+            return Json { ok: false, status: 404, error: "Spacelift plugin: output " + outName + " not found" }
+        }
+        if typeId == "run" {
+            parts := splitFirst(id)
+            stackId := parts[0]
+            runId := parts[1]
+            res := q("run", "query($stack: ID!, $run: ID!) { stack(id: $stack) { id name run(id: $run) { " + runFieldsGql() + " } } }", Json { stack: stackId, run: runId })
+            if !res.flag("ok") { return res }
+            st := res.get("data").get("stack")
+            runObj := st.kind() == "object" ? st.get("run") : jsonValue(null)
+            if runObj.kind() != "object" {
+                return Json { ok: false, status: 404, error: "Spacelift plugin: run " + runId + " not found" }
+            }
+            return Json { ok: true, value: mapRun(accountId, stackId, st.text("name"), runObj, runUrl(stackId, runId)) }
+        }
+        if typeId == "context" {
+            res := q("context", "query($id: ID!) { context(id: $id) { id name description labels space createdAt updatedAt config { id } } }", Json { id })
+            if !res.flag("ok") { return res }
+            c := res.get("data").get("context")
+            if c.kind() != "object" {
+                return Json { ok: false, status: 404, error: "Spacelift plugin: context " + id + " not found" }
+            }
+            attData := soft("context attachments", "query($id: ID!) { context(id: $id) { attachedStacks { id stackId stackName isModule } } }", Json { id })
+            attList := attData.kind() == "object" ? attData.get("context").get("attachedStacks") : jsonValue(null)
+            var extra = Json { variableCount: c.rows("config").length }
+            if attList.kind() == "array" {
+                var names: string[] = []
+                for a in attList.list() {
+                    names.push(a.text("stackName") != "" ? a.text("stackName") : a.text("stackId"))
+                }
+                extra = extra.set("attachedStacks", jsonValue(join(names, ", ")))
+            }
+            var stashed = Json {}
+            if attList.kind() == "array" { stashed = stashed.set(detailKeyAttachments(), attList) }
+            stashed = stashed.set(detailKeyStacks(), jsonValue(stackOptions()))
+            return Json { ok: true, value: stash(mapContext(accountId, c, extra), stashed) }
+        }
+        if typeId == "context-variable" {
+            parts := splitFirst(id)
+            contextId := parts[0]
+            varName := parts[1]
+            res := q("context variable", "query($id: ID!) { context(id: $id) { id name config { id type value writeOnly description checksum } } }", Json { id: contextId })
+            if !res.flag("ok") { return res }
+            c := res.get("data").get("context")
+            if c.kind() == "object" {
+                for e in c.rows("config") {
+                    if e.text("id") == varName {
+                        return Json { ok: true, value: mapConfig(accountId, contextId, c.text("name"), e) }
+                    }
+                }
+            }
+            return Json { ok: false, status: 404, error: "Spacelift plugin: " + varName + " not found in context " + contextId }
+        }
+        if typeId == "policy" {
+            res := q("policy", "query($id: ID!) { policy(id: $id) { id name body type description labels space createdAt updatedAt } }", Json { id })
+            if !res.flag("ok") { return res }
+            p := res.get("data").get("policy")
+            if p.kind() != "object" {
+                return Json { ok: false, status: 404, error: "Spacelift plugin: policy " + id + " not found" }
+            }
+            attData := soft("policy attachments", "query($id: ID!) { policy(id: $id) { attachedStacks { id stackId stackName isModule } } }", Json { id })
+            attList := attData.kind() == "object" ? attData.get("policy").get("attachedStacks") : jsonValue(null)
+            var r = mapPolicy(accountId, p)
+            if attList.kind() == "array" {
+                var names: string[] = []
+                for a in attList.list() {
+                    names.push(a.text("stackName") != "" ? a.text("stackName") : a.text("stackId"))
+                }
+                r = r.set("fields", r.get("fields").set("attachedStacks", jsonValue(join(names, ", "))))
+            }
+            var stashed = Json {}
+            if attList.kind() == "array" { stashed = stashed.set(detailKeyAttachments(), attList) }
+            stashed = stashed.set(detailKeyStacks(), jsonValue(stackOptions()))
+            return Json { ok: true, value: stash(r, stashed) }
+        }
+        if typeId == "module" {
+            res := q("module", "query($id: ID!) { module(id: $id) { id name namespace repository provider terraformProvider space description labels administrative branch createdAt } }", Json { id })
+            if !res.flag("ok") { return res }
+            m := res.get("data").get("module")
+            if m.kind() != "object" {
+                return Json { ok: false, status: 404, error: "Spacelift plugin: module " + id + " not found" }
+            }
+            return Json { ok: true, value: mapModule(accountId, m) }
+        }
+        if typeId == "worker-pool" {
+            res := q("worker pool", "query($id: ID!) { workerPool(id: $id) { id name description labels space createdAt } }", Json { id })
+            if !res.flag("ok") { return res }
+            wp := res.get("data").get("workerPool")
+            if wp.kind() != "object" {
+                return Json { ok: false, status: 404, error: "Spacelift plugin: worker pool " + id + " not found" }
+            }
+            wData := soft("workers", "query($id: ID!) { workerPool(id: $id) { workers { id busy drained status } } }", Json { id })
+            workersVal := wData.kind() == "object" ? wData.get("workerPool").get("workers") : jsonValue(null)
+            var extra = Json {}
+            var stashed = Json {}
+            if workersVal.kind() == "array" {
+                wList := workersVal.list()
+                var busyCount = 0
+                for w in wList {
+                    if w.flag("busy") { busyCount = busyCount + 1 }
+                }
+                extra = Json { workers: wList.length, busy: busyCount }
+                stashed = stashed.set(detailKeyWorkers(), workersVal)
+            }
+            return Json { ok: true, value: stash(mapWorkerPool(accountId, wp, extra), stashed) }
+        }
+
+        return Json { ok: false, error: "Spacelift plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        if typeId == "account" {
+            res := accountResource(accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue([res.get("value")]))
+        }
+        if typeId == "space" {
+            res := q("spaces", "{ spaces { id name description parentSpace inheritEntities labels } }", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for s in res.get("data").rows("spaces") { out.push(mapSpace(accountId, s)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "stack" {
+            hasStacksCache = false
+            res := getStacks()
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapStack(accountId, s, stackUrl(s.text("id")))) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "stack-output" {
+            stRes := getStacks()
+            if !stRes.flag("ok") { return ClientReply.Err(stRes.text("error"), stRes.num("status")) }
+            var out: Json[] = []
+            var unread: string[] = []
+            var refusalError = ""
+            for s in stRes.rows("items") {
+                sid := s.text("id")
+                res := q("stack outputs", "query($id: ID!) { stack(id: $id) { outputs { id value sensitive description } } }", Json { id: sid })
+                if !res.flag("ok") {
+                    st := res.num("status")
+                    if st == 404 { continue }
+                    if st != 403 { return ClientReply.Err(res.text("error"), st) }
+                    unread.push(accountId + ":stack:" + sid)
+                    if refusalError == "" { refusalError = res.text("error") }
+                    continue
+                }
+                for o in res.get("data").get("stack").rows("outputs") {
+                    out.push(outputDoc(accountId, s, o))
+                }
+            }
+            if unread.length > 0 && !reportUnreadListPart(Json { parentResourceIds: unread }) {
+                return ClientReply.Err(refusalError, 403)
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "run" {
+            res := recentRuns(accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        }
+        if typeId == "context" {
+            res := q("contexts", "{ contexts { id name description labels space createdAt updatedAt } }", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for c in res.get("data").rows("contexts") { out.push(mapContext(accountId, c, Json {})) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "context-variable" {
+            res := q("context variables", "{ contexts { id name config { id type value writeOnly description checksum } } }", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for c in res.get("data").rows("contexts") {
+                cid := c.text("id")
+                cName := c.text("name")
+                for e in c.rows("config") {
+                    out.push(mapConfig(accountId, cid, cName, e))
+                }
+            }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "policy" {
+            res := q("policies", "{ policies { id name body type description labels space createdAt updatedAt } }", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for p in res.get("data").rows("policies") { out.push(mapPolicy(accountId, p)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "module" {
+            res := q("modules", "{ modules { id name namespace repository provider terraformProvider space description labels administrative branch createdAt } }", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for m in res.get("data").rows("modules") { out.push(mapModule(accountId, m)) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        if typeId == "worker-pool" {
+            res := q("worker pools", "{ workerPools { id name description labels space createdAt } }", Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var out: Json[] = []
+            for w in res.get("data").rows("workerPools") { out.push(mapWorkerPool(accountId, w, Json {})) }
+            return ClientReply.Ok(jsonValue(out))
+        }
+        return ClientReply.Err("Spacelift plugin: unknown resource type \"" + typeId + "\"", 0)
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := fetchSingleResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("value"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        res := fetchSingleResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("value")
+        outVal := r.get("resolvedOutputs").get(outputKey)
+        if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+        fVal := r.get("fields").get(outputKey)
+        if fVal.present() { return ClientReply.Ok(jsonValue(fVal.asText())) }
+        if typeId == "stack-output" && outputKey == "value" {
+            return ClientReply.Err("Spacelift does not return this sensitive output. Turn on uploading sensitive outputs for the stack to reference it.", 0)
+        }
+        return ClientReply.Err("Spacelift plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        if typeId != "stack" { return ClientReply.Ok(jsonValue([])) }
+        res := fetchSingleResource(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        fields := res.get("value").get("fields")
+        state := fields.text("state") != "" ? fields.text("state") : "—"
+        variant := state == "FAILED" ? "status-error" : state == "FINISHED" ? "status-healthy" : "default"
+        vendor := fields.text("vendor") != "" ? fields.text("vendor") : "—"
+        return ClientReply.Ok(jsonValue([
+            Json { label: "State", value: state, variant },
+            Json { label: "Tool", value: vendor }
+        ]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        if typeId != "stack" { return ClientReply.Ok(jsonValue([])) }
+        metricRange := rangeOrDefault(timeRange, defaultMetricsWindowMs())
+        id := externalIdOf(resourceId)
+        var runs: Json[] = []
+        var beforeVal = jsonValue(null)
+        var page = 0
+        for page < 10 {
+            res := q(
+                "stack runs",
+                "query($id: ID!, $before: ID) { stack(id: $id) { runs(before: $before) { " + runFieldsGql() + " } } }",
+                Json { id, before: beforeVal }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            batch := res.get("data").get("stack").rows("runs")
+            for r in batch { runs.push(r) }
+            if batch.length == 0 { break }
+            last := batch[batch.length - 1]
+            if last.num("createdAt") * 1000 < metricRange.num("startMs") { break }
+            beforeVal = jsonValue(last.text("id"))
+            page = page + 1
+        }
+        return ClientReply.Ok(jsonValue(runSeries(runs, metricRange.num("startMs"), metricRange.num("endMs"))))
+    }
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        if typeId != "run" {
+            return ClientReply.Err("Spacelift plugin: no logs for \"" + typeId + "\"", 0)
+        }
+        parts := splitFirst(externalIdOf(resourceId))
+        stackId := parts[0]
+        runId := parts[1]
+        histRes := q(
+            "run history",
+            "query($stack: ID!, $run: ID!) { stack(id: $stack) { run(id: $run) { history { state stateVersion hasLogs terminal timestamp } } } }",
+            Json { stack: stackId, run: runId }
+        )
+        if !histRes.flag("ok") { return ClientReply.Err(histRes.text("error"), histRes.num("status")) }
+
+        rawHistory := reversed(histRes.get("data").get("stack").get("run").rows("history"))
+        var phases: Json[] = []
+        stateCounts := dict<number>()
+        for h in rawHistory {
+            if !h.flag("hasLogs") { continue }
+            phases.push(h)
+            st := h.text("state")
+            stateCounts.put(st, stateCounts.getOr(st, 0) + 1)
+        }
+
+        var names: string[] = []
+        var containers: string[] = ["all"]
+        for p in phases {
+            st := p.text("state")
+            nm := stateCounts.getOr(st, 0) > 1 ? toLower(st) + " " + p.num("stateVersion") : toLower(st)
+            names.push(nm)
+            containers.push(nm)
+        }
+
+        reqContainer := params.text("container")
+        active := reqContainer != "" && includes(containers, reqContainer) ? reqContainer : "all"
+        var wanted: Json[] = []
+        var idx = 0
+        for idx < phases.length {
+            if active == "all" || names[idx] == active {
+                wanted.push(phases[idx])
+            }
+            idx = idx + 1
+        }
+
+        var lines: string[] = []
+        for p in wanted {
+            if active == "all" {
+                lines.push("== " + p.text("state"))
+            }
+            var tokenVar = jsonValue(null)
+            var prevTok = ""
+            var i = 0
+            for i < maxLogPages() {
+                res := q(
+                    "run logs",
+                    "query($stack: ID!, $run: ID!, $state: RunState!, $token: String, $stateVersion: Int) { stack(id: $stack) { run(id: $run) { logs(state: $state, token: $token, stateVersion: $stateVersion) { exists finished hasMore messages { message } nextToken } } } }",
+                    Json {
+                        stack: stackId,
+                        run: runId,
+                        state: p.text("state"),
+                        token: tokenVar,
+                        stateVersion: p.num("stateVersion")
+                    }
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                logs := res.get("data").get("stack").get("run").get("logs")
+                for m in logs.rows("messages") {
+                    cleaned := stripAnsi(m.text("message"))
+                    line := endsWith(cleaned, "\n") ? substring(cleaned, 0, len(cleaned) - 1) : cleaned
+                    lines.push(line)
+                }
+                nextTok := logs.text("nextToken")
+                if !logs.flag("hasMore") || nextTok == "" || nextTok == prevTok { break }
+                prevTok = nextTok
+                tokenVar = jsonValue(nextTok)
+                i = i + 1
+            }
+        }
+
+        tailN := params.get("tailLines").kind() == "number" ? max(1, params.num("tailLines")) : 500
+        return ClientReply.Ok(Json {
+            text: tailLines(join(lines, "\n"), tailN),
+            containers,
+            activeContainer: active
+        })
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        usageData := soft("usage", "{ usage { allowedMinutes billingPeriodStart } }", Json {})
+        usage := usageData.kind() == "object" ? usageData.get("usage") : Json {}
+        allowedVal := usage.get("allowedMinutes")
+        if allowedVal.kind() != "number" || allowedVal.asNum() <= 0 {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        startVal := toUnixSeconds(usage.get("billingPeriodStart"))
+        if startVal.kind() != "number" {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        minRes := q(
+            "runMinutesUsage",
+            "query($input: RunMinutesUsageInput!) { runMinutesUsage(input: $input) { totals { publicMinutes privateMinutes } } }",
+            Json { input: Json { startTime: startVal.asNum(), endTime: floor(now() / 1000) } }
+        )
+        if !minRes.flag("ok") { return ClientReply.Err(minRes.text("error"), minRes.num("status")) }
+        totals := minRes.get("data").get("runMinutesUsage").get("totals")
+        if totals.kind() != "object" {
+            return ClientReply.Ok(jsonValue([]))
+        }
+        return ClientReply.Ok(jsonValue([
+            Json {
+                id: "run-minutes",
+                service: "Spacelift",
+                name: "Run minutes this billing period",
+                limit: allowedVal.asNum(),
+                used: totals.num("publicMinutes") + totals.num("privateMinutes"),
+                unit: "minutes"
+            }
+        ]))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("getManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        accountId := args.length > 1 ? args[1].asText() : ""
+        idParts := split(resourceId, ":")
+        if idParts.length < 2 || idParts[1] != "policy" {
+            return ClientReply.Err("Spacelift plugin: only policies have an editable body", 0)
+        }
+        res := fetchSingleResource("policy", resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(res.get("value").get("fields").text("body")))
+    })
+
+    capabilities.put("applyManifest", (args: Json[]) => {
+        resourceId := args.length > 0 ? args[0].asText() : ""
+        manifestText := args.length > 2 ? args[2].asText() : (args.length > 1 ? args[1].asText() : "")
+        idParts := split(resourceId, ":")
+        if idParts.length < 2 || idParts[1] != "policy" {
+            return ClientReply.Err("Spacelift plugin: only policies have an editable body", 0)
+        }
+        id := externalIdOf(resourceId)
+        polRes := q("policy", "query($id: ID!) { policy(id: $id) { id name description labels space } }", Json { id })
+        if !polRes.flag("ok") { return ClientReply.Err(polRes.text("error"), polRes.num("status")) }
+        p := polRes.get("data").get("policy")
+        if p.kind() != "object" {
+            return ClientReply.Err("Spacelift plugin: policy " + id + " not found", 404)
+        }
+        updRes := q(
+            "policyUpdatev2",
+            "mutation($id: ID!, $input: PolicyUpdateInput!) { policyUpdatev2(id: $id, input: $input) { id } }",
+            Json {
+                id,
+                input: Json {
+                    name: p.text("name"),
+                    body: manifestText,
+                    description: p.get("description").present() ? p.text("description") : "",
+                    labels: p.get("labels").kind() == "array" ? p.get("labels") : jsonValue([]),
+                    space: p.get("space")
+                }
+            }
+        )
+        if !updRes.flag("ok") { return ClientReply.Err(updRes.text("error"), updRes.num("status")) }
+        return ClientReply.Void
+    })
+
+    spaceFieldConfig := (key: string, label: string, skipForStackParent: bool) => {
+        var empty: Json[] = []
+        if skipForStackParent { return empty }
+        spaces := spaceOptions()
+        var defaultSpace = "root"
+        var hasRoot = false
+        var opts: Json[] = []
+        for s in spaces {
+            sid := s.text("id")
+            if sid == "root" { hasRoot = true }
+            opts.push(Json { id: sid, label: s.text("name"), description: sid })
+        }
+        if !hasRoot && spaces.length > 0 {
+            defaultSpace = spaces[0].text("id")
+        }
+        return [Json {
+            key,
+            label,
+            kind: "select",
+            required: true,
+            defaultValue: defaultSpace,
+            options: opts
+        }]
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceId: Json) => {
+        parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        labelsField := Json {
+            key: "labels",
+            label: "Labels",
+            kind: "text",
+            required: false,
+            placeholder: "team:platform, autoattach:aws"
+        }
+
+        if typeId == "space" {
+            var fields: Json[] = [
+                Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "production" }
+            ]
+            for f in spaceFieldConfig("parentSpace", "Parent space", false) { fields.push(f) }
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(Json {
+                key: "inheritEntities",
+                label: "Inherit entities",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [
+                    Json { id: "false", label: "No" },
+                    Json { id: "true", label: "Yes: read access to the parent's contexts, policies and integrations" }
+                ]
+            })
+            fields.push(labelsField)
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "stack" {
+            var fields: Json[] = [
+                Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "networking-prod" }
+            ]
+            for f in spaceFieldConfig("space", "Space", parentStr != "") { fields.push(f) }
+            fields.push(Json {
+                key: "provider",
+                label: "VCS",
+                kind: "select",
+                required: true,
+                defaultValue: "GITHUB",
+                options: [
+                    Json { id: "GITHUB", label: "GitHub" },
+                    Json { id: "GITHUB_ENTERPRISE", label: "GitHub (custom app)" },
+                    Json { id: "GITLAB", label: "GitLab" },
+                    Json { id: "BITBUCKET_CLOUD", label: "Bitbucket Cloud" },
+                    Json { id: "BITBUCKET_DATACENTER", label: "Bitbucket Data Center" },
+                    Json { id: "AZURE_DEVOPS", label: "Azure DevOps" }
+                ]
+            })
+            fields.push(Json { key: "namespace", label: "Owner / namespace", kind: "text", required: false, placeholder: "acme" })
+            fields.push(Json {
+                key: "repository",
+                label: "Repository",
+                kind: "text",
+                required: true,
+                placeholder: "infrastructure",
+                description: "The repository name, without the owner."
+            })
+            fields.push(Json { key: "branch", label: "Branch", kind: "text", required: true, defaultValue: "main" })
+            fields.push(Json { key: "projectRoot", label: "Project root", kind: "text", required: false, placeholder: "envs/prod" })
+            fields.push(Json {
+                key: "tool",
+                label: "Tool",
+                kind: "select",
+                required: true,
+                defaultValue: "opentofu",
+                options: [
+                    Json { id: "opentofu", label: "OpenTofu" },
+                    Json { id: "terraform", label: "Terraform" },
+                    Json { id: "pulumi", label: "Pulumi" },
+                    Json { id: "kubernetes", label: "Kubernetes" },
+                    Json { id: "ansible", label: "Ansible" }
+                ]
+            })
+            fields.push(Json {
+                key: "version",
+                label: "Version",
+                kind: "text",
+                required: false,
+                placeholder: "1.9.0",
+                showWhen: Json { fieldKey: "tool", fieldValues: ["opentofu", "terraform"] },
+                description: "Leave empty for the latest."
+            })
+            fields.push(Json {
+                key: "pulumiStack",
+                label: "Pulumi stack name",
+                kind: "text",
+                required: true,
+                showWhen: Json { fieldKey: "tool", fieldValue: "pulumi" }
+            })
+            fields.push(Json {
+                key: "pulumiLogin",
+                label: "Pulumi state backend",
+                kind: "text",
+                required: true,
+                placeholder: "s3://my-pulumi-state",
+                showWhen: Json { fieldKey: "tool", fieldValue: "pulumi" }
+            })
+            fields.push(Json {
+                key: "k8sNamespace",
+                label: "Kubernetes namespace",
+                kind: "text",
+                required: false,
+                showWhen: Json { fieldKey: "tool", fieldValue: "kubernetes" }
+            })
+            fields.push(Json {
+                key: "playbook",
+                label: "Playbook",
+                kind: "text",
+                required: true,
+                placeholder: "site.yml",
+                showWhen: Json { fieldKey: "tool", fieldValue: "ansible" }
+            })
+            fields.push(Json {
+                key: "manageState",
+                label: "State",
+                kind: "select",
+                required: true,
+                defaultValue: "true",
+                showWhen: Json { fieldKey: "tool", fieldValues: ["opentofu", "terraform"] },
+                options: [
+                    Json { id: "true", label: "Spacelift manages state" },
+                    Json { id: "false", label: "My own backend" }
+                ]
+            })
+            fields.push(Json {
+                key: "autodeploy",
+                label: "Apply",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [
+                    Json { id: "false", label: "After confirmation" },
+                    Json { id: "true", label: "Automatically" }
+                ]
+            })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(labelsField)
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "run" {
+            var fields: Json[] = []
+            if parentStr == "" {
+                var opts: Json[] = []
+                for s in stackOptions() {
+                    opts.push(Json { id: s.text("id"), label: s.text("name") })
+                }
+                fields.push(Json {
+                    key: "stack",
+                    label: "Stack",
+                    kind: "select",
+                    required: true,
+                    options: opts
+                })
+            }
+            for tf in triggerFields() { fields.push(tf) }
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "context" {
+            var fields: Json[] = [
+                Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "aws-prod" }
+            ]
+            for f in spaceFieldConfig("space", "Space", false) { fields.push(f) }
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(labelsField)
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "context-variable" {
+            var fields: Json[] = []
+            if parentStr == "" {
+                cData := soft("contexts", "{ contexts { id name } }", Json {})
+                var opts: Json[] = []
+                if cData.kind() == "object" {
+                    for c in cData.rows("contexts") {
+                        opts.push(Json { id: c.text("id"), label: c.text("name") })
+                    }
+                }
+                fields.push(Json {
+                    key: "context",
+                    label: "Context",
+                    kind: "select",
+                    required: true,
+                    options: opts
+                })
+            }
+            fields.push(Json {
+                key: "type",
+                label: "Type",
+                kind: "select",
+                required: true,
+                defaultValue: "ENVIRONMENT_VARIABLE",
+                options: [
+                    Json { id: "ENVIRONMENT_VARIABLE", label: "Environment variable" },
+                    Json {
+                        id: "FILE_MOUNT",
+                        label: "Mounted file",
+                        description: "The value is the file's content, base64-encoded."
+                    }
+                ]
+            })
+            fields.push(Json { key: "name", label: "Name or path", kind: "text", required: true, placeholder: "AWS_REGION" })
+            fields.push(Json { key: "value", label: "Value", kind: "text", required: false, multiline: true })
+            fields.push(Json {
+                key: "writeOnly",
+                label: "Secret",
+                kind: "select",
+                required: true,
+                defaultValue: "true",
+                options: [
+                    Json { id: "true", label: "Yes: write-only" },
+                    Json { id: "false", label: "No: readable" }
+                ]
+            })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "policy" {
+            policyTypes := ["PLAN", "APPROVAL", "TRIGGER", "GIT_PUSH", "INITIALIZATION", "LOGIN", "ACCESS", "TASK", "NOTIFICATION"]
+            var typeOpts: Json[] = []
+            for pt in policyTypes {
+                lbl := toUpper(substring(pt, 0, 1)) + replace(toLower(substring(pt, 1, len(pt))), "_", " ")
+                typeOpts.push(Json { id: pt, label: lbl })
+            }
+            var fields: Json[] = [
+                Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "no-weekend-deploys" },
+                Json {
+                    key: "type",
+                    label: "Type",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "PLAN",
+                    options: typeOpts
+                }
+            ]
+            for f in spaceFieldConfig("space", "Space", false) { fields.push(f) }
+            fields.push(Json {
+                key: "body",
+                label: "Rego",
+                kind: "code",
+                codeLanguage: "plaintext",
+                required: true,
+                defaultValue: "package spacelift\n\n# deny contains msg if { ... }\n"
+            })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(labelsField)
+            return ClientReply.Ok(Json { fields })
+        }
+
+        return ClientReply.Err("Spacelift plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => {
+        parentStr := parentResourceId.present() && parentResourceId.kind() == "string" ? parentResourceId.asText() : ""
+        parent := parentStr != "" ? externalIdOf(parentStr) : ""
+
+        if typeId == "space" {
+            name := trim(fields.text("name"))
+            if name == "" { return ClientReply.Err("Spacelift plugin: \"Name\" is required", 0) }
+            res := q(
+                "spaceCreate",
+                "mutation($input: SpaceInput!) { spaceCreate(input: $input) { id name description parentSpace inheritEntities labels } }",
+                Json {
+                    input: Json {
+                        name,
+                        description: trim(fields.text("description")),
+                        parentSpace: trim(fields.text("parentSpace")) != "" ? trim(fields.text("parentSpace")) : "root",
+                        inheritEntities: parseBoolField(fields.text("inheritEntities")),
+                        labels: labelList(fields.text("labels"))
+                    }
+                }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapSpace(accountId, res.get("data").get("spaceCreate")))
+        }
+
+        if typeId == "stack" {
+            name := trim(fields.text("name"))
+            if name == "" { return ClientReply.Err("Spacelift plugin: \"Name\" is required", 0) }
+            repository := trim(fields.text("repository"))
+            if repository == "" { return ClientReply.Err("Spacelift plugin: \"Repository\" is required", 0) }
+            branch := trim(fields.text("branch"))
+            if branch == "" { return ClientReply.Err("Spacelift plugin: \"Branch\" is required", 0) }
+
+            tool := trim(fields.text("tool")) != "" ? trim(fields.text("tool")) : "opentofu"
+            version := trim(fields.text("version"))
+            var vendorCfg = Json {}
+            if tool == "terraform" {
+                var tf = Json { workflowTool: "TERRAFORM_FOSS" }
+                if version != "" { tf = tf.set("version", jsonValue(version)) }
+                vendorCfg = Json { terraform: tf }
+            } else if tool == "pulumi" {
+                pStack := trim(fields.text("pulumiStack"))
+                if pStack == "" { return ClientReply.Err("Spacelift plugin: \"Pulumi stack name\" is required", 0) }
+                pLogin := trim(fields.text("pulumiLogin"))
+                if pLogin == "" { return ClientReply.Err("Spacelift plugin: \"Pulumi state backend\" is required", 0) }
+                vendorCfg = Json { pulumi: Json { stackName: pStack, loginURL: pLogin } }
+            } else if tool == "kubernetes" {
+                vendorCfg = Json { kubernetes: Json { namespace: trim(fields.text("k8sNamespace")) } }
+            } else if tool == "ansible" {
+                pb := trim(fields.text("playbook"))
+                if pb == "" { return ClientReply.Err("Spacelift plugin: \"Playbook\" is required", 0) }
+                vendorCfg = Json { ansible: Json { playbook: pb } }
+            } else {
+                var ot = Json { workflowTool: "OPEN_TOFU" }
+                if version != "" { ot = ot.set("version", jsonValue(version)) }
+                vendorCfg = Json { opentofu: ot }
+            }
+
+            spaceVal := trim(fields.text("space")) != "" ? trim(fields.text("space")) : (parent != "" ? parent : "root")
+            providerVal := trim(fields.text("provider")) != "" ? trim(fields.text("provider")) : "GITHUB"
+            var input = Json {
+                name,
+                space: spaceVal,
+                provider: providerVal,
+                repository,
+                branch,
+                administrative: false,
+                autodeploy: parseBoolField(fields.text("autodeploy")),
+                labels: labelList(fields.text("labels")),
+                vendorConfig: vendorCfg
+            }
+            if trim(fields.text("namespace")) != "" { input = input.set("namespace", jsonValue(trim(fields.text("namespace")))) }
+            if trim(fields.text("projectRoot")) != "" { input = input.set("projectRoot", jsonValue(trim(fields.text("projectRoot")))) }
+            if trim(fields.text("description")) != "" { input = input.set("description", jsonValue(trim(fields.text("description")))) }
+
+            manageState := (tool == "terraform" || tool == "opentofu") && fields.text("manageState") != "false"
+            res := q(
+                "stackCreate",
+                "mutation($input: StackInput!, $manageState: Boolean!) { stackCreate(input: $input, manageState: $manageState) { " + minimalStackFields() + " } }",
+                Json { input, manageState }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasStacksCache = false
+            created := res.get("data").get("stackCreate")
+            return ClientReply.Ok(mapStack(accountId, created, stackUrl(created.text("id"))))
+        }
+
+        if typeId == "run" {
+            stack := trim(fields.text("stack")) != "" ? trim(fields.text("stack")) : parent
+            if stack == "" { return ClientReply.Err("Spacelift plugin: \"Stack\" is required", 0) }
+            commitSha := trim(fields.text("commitSha"))
+            runType := trim(fields.text("runType")) != "" ? trim(fields.text("runType")) : "TRACKED"
+            res := q(
+                "runTrigger",
+                "mutation($stack: ID!, $commitSha: String, $runType: RunType) { runTrigger(stack: $stack, commitSha: $commitSha, runType: $runType) { " + runFieldsGql() + " } }",
+                Json {
+                    stack,
+                    commitSha: commitSha != "" ? jsonValue(commitSha) : jsonValue(null),
+                    runType
+                }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var stackName = stack
+            stRes := getStacks()
+            if stRes.flag("ok") {
+                for s in stRes.rows("items") {
+                    if s.text("id") == stack {
+                        stackName = s.text("name")
+                        break
+                    }
+                }
+            }
+            triggered := res.get("data").get("runTrigger")
+            return ClientReply.Ok(mapRun(accountId, stack, stackName, triggered, runUrl(stack, triggered.text("id"))))
+        }
+
+        if typeId == "context" {
+            name := trim(fields.text("name"))
+            if name == "" { return ClientReply.Err("Spacelift plugin: \"Name\" is required", 0) }
+            res := q(
+                "contextCreateV2",
+                "mutation($input: ContextInput!) { contextCreateV2(input: $input) { id name description labels space } }",
+                Json {
+                    input: Json {
+                        name,
+                        description: trim(fields.text("description")),
+                        labels: labelList(fields.text("labels")),
+                        space: trim(fields.text("space")) != "" ? trim(fields.text("space")) : "root"
+                    }
+                }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapContext(accountId, res.get("data").get("contextCreateV2"), Json { variableCount: 0 }))
+        }
+
+        if typeId == "context-variable" {
+            ctxId := trim(fields.text("context")) != "" ? trim(fields.text("context")) : parent
+            if ctxId == "" { return ClientReply.Err("Spacelift plugin: \"Context\" is required", 0) }
+            vName := trim(fields.text("name"))
+            if vName == "" { return ClientReply.Err("Spacelift plugin: \"Name\" is required", 0) }
+            desc := trim(fields.text("description"))
+            res := q(
+                "contextConfigAdd",
+                "mutation($context: ID!, $config: ConfigInput!) { contextConfigAdd(context: $context, config: $config) { id type value writeOnly description checksum } }",
+                Json {
+                    context: ctxId,
+                    config: Json {
+                        id: vName,
+                        "type": trim(fields.text("type")) != "" ? trim(fields.text("type")) : "ENVIRONMENT_VARIABLE",
+                        value: fields.text("value"),
+                        writeOnly: fields.text("writeOnly") != "false",
+                        description: desc != "" ? jsonValue(desc) : jsonValue(null)
+                    }
+                }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapConfig(accountId, ctxId, ctxId, res.get("data").get("contextConfigAdd")))
+        }
+
+        if typeId == "policy" {
+            name := trim(fields.text("name"))
+            if name == "" { return ClientReply.Err("Spacelift plugin: \"Name\" is required", 0) }
+            body := trim(fields.text("body"))
+            if body == "" { return ClientReply.Err("Spacelift plugin: \"Rego\" is required", 0) }
+            res := q(
+                "policyCreatev2",
+                "mutation($input: PolicyCreateInput!) { policyCreatev2(input: $input) { id name body type description labels space } }",
+                Json {
+                    input: Json {
+                        name,
+                        body,
+                        "type": trim(fields.text("type")) != "" ? trim(fields.text("type")) : "PLAN",
+                        description: trim(fields.text("description")),
+                        labels: labelList(fields.text("labels")),
+                        space: trim(fields.text("space")) != "" ? trim(fields.text("space")) : "root"
+                    }
+                }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapPolicy(accountId, res.get("data").get("policyCreatev2")))
+        }
+
+        return ClientReply.Err("Spacelift plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "space" {
+            curRes := fetchSingleResource(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cf := curRes.get("value").get("fields")
+            upd := q(
+                "spaceUpdate",
+                "mutation($space: ID!, $input: SpaceInput!) { spaceUpdate(space: $space, input: $input) { id } }",
+                Json {
+                    space: id,
+                    input: Json {
+                        name: fields.get("name").exists() ? trim(fields.text("name")) : cf.text("name"),
+                        description: fields.get("description").exists() ? trim(fields.text("description")) : cf.text("description"),
+                        parentSpace: cf.text("parentSpace") != "" ? cf.text("parentSpace") : "root",
+                        inheritEntities: fields.get("inheritEntities").exists() ? parseBoolField(fields.text("inheritEntities")) : cf.flag("inheritEntities"),
+                        labels: labelList(fields.get("labels").exists() ? fields.text("labels") : cf.text("labels"))
+                    }
+                }
+            )
+            if !upd.flag("ok") { return ClientReply.Err(upd.text("error"), upd.num("status")) }
+            got := fetchSingleResource(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        if typeId == "stack" {
+            curRes := q("stack", "query($id: ID!) { stack(id: $id) { " + stackUpdateFields() + " } }", Json { id })
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            st := curRes.get("data").get("stack")
+            if st.kind() != "object" {
+                return ClientReply.Err("Spacelift plugin: stack " + id + " not found", 404)
+            }
+            upd := q(
+                "stackUpdate",
+                "mutation($id: ID!, $input: StackInput!) { stackUpdate(id: $id, input: $input) { id } }",
+                Json { id, input: stackUpdateInput(st, fields) }
+            )
+            if !upd.flag("ok") { return ClientReply.Err(upd.text("error"), upd.num("status")) }
+            hasStacksCache = false
+            got := fetchSingleResource(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        if typeId == "context" {
+            hooksStr := join(hookFieldsList(), " ")
+            curRes := q("context", "query($id: ID!) { context(id: $id) { id name description labels space hooks { " + hooksStr + " } } }", Json { id })
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            c := curRes.get("data").get("context")
+            if c.kind() != "object" {
+                return ClientReply.Err("Spacelift plugin: context " + id + " not found", 404)
+            }
+            var input = Json {
+                name: fields.get("name").exists() ? trim(fields.text("name")) : c.text("name"),
+                description: fields.get("description").exists() ? trim(fields.text("description")) : (c.get("description").present() ? c.text("description") : ""),
+                labels: fields.get("labels").exists() ? jsonValue(labelList(fields.text("labels"))) : (c.get("labels").kind() == "array" ? c.get("labels") : jsonValue([])),
+                space: c.get("space")
+            }
+            if c.get("hooks").kind() == "object" {
+                input = input.set("hooks", c.get("hooks"))
+            }
+            upd := q("contextUpdateV2", "mutation($id: ID!, $input: ContextInput!) { contextUpdateV2(id: $id, input: $input) { id } }", Json { id, input })
+            if !upd.flag("ok") { return ClientReply.Err(upd.text("error"), upd.num("status")) }
+            got := fetchSingleResource(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        if typeId == "context-variable" {
+            parts := splitFirst(id)
+            contextId := parts[0]
+            varName := parts[1]
+            curRes := fetchSingleResource(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cur := curRes.get("value")
+            cf := cur.get("fields")
+            secret := cf.flag("writeOnly")
+            hasVal := fields.text("value") != ""
+            hasDesc := fields.get("description").exists()
+            if secret && !hasVal && !hasDesc {
+                return ClientReply.Ok(cur)
+            }
+            if secret && !hasVal {
+                return ClientReply.Err("Spacelift plugin: a secret's value cannot be read back, so type the value again to change its description", 0)
+            }
+            newVal := fields.get("value").exists() && (hasVal || !secret) ? fields.text("value") : cf.text("value")
+            var newDesc = cf.text("description") != "" ? jsonValue(cf.text("description")) : jsonValue(null)
+            if hasDesc {
+                td := trim(fields.text("description"))
+                newDesc = td != "" ? jsonValue(td) : jsonValue(null)
+            }
+            upd := q(
+                "contextConfigAdd",
+                "mutation($context: ID!, $config: ConfigInput!) { contextConfigAdd(context: $context, config: $config) { id } }",
+                Json {
+                    context: contextId,
+                    config: Json {
+                        id: varName,
+                        "type": cf.text("type") == "file" ? "FILE_MOUNT" : "ENVIRONMENT_VARIABLE",
+                        value: newVal,
+                        writeOnly: secret,
+                        description: newDesc
+                    }
+                }
+            )
+            if !upd.flag("ok") { return ClientReply.Err(upd.text("error"), upd.num("status")) }
+            got := fetchSingleResource(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        if typeId == "policy" {
+            curRes := q("policy", "query($id: ID!) { policy(id: $id) { id name body description labels space } }", Json { id })
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            p := curRes.get("data").get("policy")
+            if p.kind() != "object" {
+                return ClientReply.Err("Spacelift plugin: policy " + id + " not found", 404)
+            }
+            upd := q(
+                "policyUpdatev2",
+                "mutation($id: ID!, $input: PolicyUpdateInput!) { policyUpdatev2(id: $id, input: $input) { id } }",
+                Json {
+                    id,
+                    input: Json {
+                        name: fields.get("name").exists() ? trim(fields.text("name")) : p.text("name"),
+                        body: p.get("body").present() ? p.text("body") : "",
+                        description: fields.get("description").exists() ? trim(fields.text("description")) : (p.get("description").present() ? p.text("description") : ""),
+                        labels: fields.get("labels").exists() ? jsonValue(labelList(fields.text("labels"))) : (p.get("labels").kind() == "array" ? p.get("labels") : jsonValue([])),
+                        space: p.get("space")
+                    }
+                }
+            )
+            if !upd.flag("ok") { return ClientReply.Err(upd.text("error"), upd.num("status")) }
+            got := fetchSingleResource(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        if typeId == "module" {
+            curRes := q("module", "query($id: ID!) { module(id: $id) { id administrative branch description labels space workerPool { id } } }", Json { id })
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            m := curRes.get("data").get("module")
+            if m.kind() != "object" {
+                return ClientReply.Err("Spacelift plugin: module " + id + " not found", 404)
+            }
+            wp := m.get("workerPool")
+            upd := q(
+                "moduleUpdate",
+                "mutation($id: ID!, $input: ModuleUpdateInput!) { moduleUpdate(id: $id, input: $input) { id } }",
+                Json {
+                    id,
+                    input: Json {
+                        administrative: m.flag("administrative"),
+                        branch: fields.get("branch").exists() ? trim(fields.text("branch")) : m.text("branch"),
+                        description: fields.get("description").exists() ? trim(fields.text("description")) : (m.get("description").present() ? m.text("description") : ""),
+                        labels: fields.get("labels").exists() ? jsonValue(labelList(fields.text("labels"))) : (m.get("labels").kind() == "array" ? m.get("labels") : jsonValue([])),
+                        space: m.get("space"),
+                        workerPool: wp.kind() == "object" && wp.get("id").present() ? wp.get("id") : jsonValue(null)
+                    }
+                }
+            )
+            if !upd.flag("ok") { return ClientReply.Err(upd.text("error"), upd.num("status")) }
+            got := fetchSingleResource(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        if typeId == "worker-pool" {
+            curRes := fetchSingleResource(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            cf := curRes.get("value").get("fields")
+            upd := q(
+                "workerPoolUpdate",
+                "mutation($id: ID!, $name: String!, $description: String, $labels: [String!], $space: ID) { workerPoolUpdate(id: $id, name: $name, description: $description, labels: $labels, space: $space) { id } }",
+                Json {
+                    id,
+                    name: fields.get("name").exists() ? trim(fields.text("name")) : cf.text("name"),
+                    description: fields.get("description").exists() ? trim(fields.text("description")) : cf.text("description"),
+                    labels: labelList(fields.get("labels").exists() ? fields.text("labels") : cf.text("labels")),
+                    space: cf.get("space").present() ? cf.get("space") : jsonValue(null)
+                }
+            )
+            if !upd.flag("ok") { return ClientReply.Err(upd.text("error"), upd.num("status")) }
+            got := fetchSingleResource(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+            return ClientReply.Ok(got.get("value"))
+        }
+
+        return ClientReply.Err("Spacelift plugin: cannot edit \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "space" {
+            res := q("spaceDelete", "mutation($space: ID!) { spaceDelete(space: $space) { id } }", Json { space: id })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "stack" {
+            res := q("stackDelete", "mutation($id: ID!) { stackDelete(id: $id) { id } }", Json { id })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            hasStacksCache = false
+            return ClientReply.Void
+        }
+        if typeId == "context" {
+            res := q("contextDelete", "mutation($id: ID!) { contextDelete(id: $id) { id } }", Json { id })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "context-variable" {
+            parts := splitFirst(id)
+            res := q("contextConfigDelete", "mutation($context: ID!, $id: ID!) { contextConfigDelete(context: $context, id: $id) { id } }", Json { context: parts[0], id: parts[1] })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "policy" {
+            res := q("policyDelete", "mutation($id: ID!) { policyDelete(id: $id) { id } }", Json { id })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "module" {
+            res := q("moduleDelete", "mutation($id: ID!) { moduleDelete(id: $id) { id } }", Json { id })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "worker-pool" {
+            res := q("workerPoolDelete", "mutation($id: ID!) { workerPoolDelete(id: $id) { id } }", Json { id })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Spacelift plugin: cannot delete \"" + typeId + "\" from Infrawrench", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        id := externalIdOf(resourceId)
+        parts := split(actionId, ":")
+        verb := parts.length > 0 ? parts[0] : ""
+        arg := parts.length > 1 ? parts[1] : ""
+
+        if typeId == "stack" {
+            if verb == "unlock" {
+                res := q("stackUnlock", "mutation($id: ID!) { stackUnlock(id: $id) { id } }", Json { id })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if verb == "enable" || verb == "disable" {
+                mut := verb == "enable" ? "stackEnable" : "stackDisable"
+                res := q(mut, "mutation($id: ID!) { " + mut + "(id: $id) { id } }", Json { id })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if verb == "drift-off" {
+                res := q("stackIntegrationDriftDetectionDelete", "mutation($stack: ID!) { stackIntegrationDriftDetectionDelete(stack: $stack) { deleted } }", Json { stack: id })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if verb == "scheduled-delete" {
+                res := q("stackScheduledRunDelete", "mutation($stack: ID!, $scheduledRun: ID!) { stackScheduledRunDelete(stack: $stack, scheduledRun: $scheduledRun) { id } }", Json { stack: id, scheduledRun: arg })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+
+        if typeId == "run" {
+            rParts := splitFirst(id)
+            stack := rParts[0]
+            run := rParts[1]
+            var mut = ""
+            if actionId == "confirm" { mut = "runConfirm" }
+            else if actionId == "discard" { mut = "runDiscard" }
+            else if actionId == "cancel" { mut = "runCancel" }
+            else if actionId == "retry" { mut = "runRetry" }
+            if mut != "" {
+                res := q(mut, "mutation($stack: ID!, $run: ID!) { " + mut + "(stack: $stack, run: $run) { id } }", Json { stack, run })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "stop" {
+                res := q("runStop", "mutation($stack: ID!, $run: ID!, $note: String) { runStop(stack: $stack, run: $run, note: $note) { id } }", Json { stack, run, note: "Stopped from Infrawrench" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+
+        if (typeId == "context" || typeId == "policy") && verb == "detach" && arg != "" {
+            mut := typeId == "context" ? "contextDetach" : "policyDetach"
+            res := q(mut, "mutation($id: ID!) { " + mut + "(id: $id) { id } }", Json { id: arg })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        if typeId == "module" && (actionId == "enable" || actionId == "disable") {
+            mut := actionId == "enable" ? "moduleEnable" : "moduleDisable"
+            res := q(mut, "mutation($id: ID!) { " + mut + "(id: $id) { id } }", Json { id })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        if typeId == "worker-pool" {
+            if actionId == "cycle" {
+                res := q("workerPoolCycle", "mutation($id: ID!) { workerPoolCycle(id: $id) }", Json { id })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if (verb == "drain" || verb == "undrain") && arg != "" {
+                res := q("workerDrainSet", "mutation($workerPool: ID!, $id: ID!, $drain: Boolean!) { workerDrainSet(workerPool: $workerPool, id: $id, drain: $drain) { id } }", Json { workerPool: id, id: arg, drain: verb == "drain" })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+
+        return ClientReply.Err("Spacelift plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawArgs := args.length > 4 && args[4].present() ? args[4] : Json {}
+        id := externalIdOf(resourceId)
+        vals := decodePromptArgs(rawArgs)
+
+        if command == "trigger" && typeId == "stack" {
+            sha := trim(vals.text("commitSha"))
+            rType := vals.text("runType") != "" ? vals.text("runType") : "TRACKED"
+            res := q(
+                "runTrigger",
+                "mutation($stack: ID!, $commitSha: String, $runType: RunType) { runTrigger(stack: $stack, commitSha: $commitSha, runType: $runType) { id } }",
+                Json {
+                    stack: id,
+                    commitSha: sha != "" ? jsonValue(sha) : jsonValue(null),
+                    runType: rType
+                }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        if command == "lock" && typeId == "stack" {
+            note := trim(vals.text("note"))
+            res := q(
+                "stackLock",
+                "mutation($id: ID!, $note: String) { stackLock(id: $id, note: $note) { id } }",
+                Json { id, note: note != "" ? jsonValue(note) : jsonValue(null) }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        if command == "drift" && typeId == "stack" {
+            schedule := labelList(vals.text("schedule"))
+            if schedule.length == 0 {
+                return ClientReply.Err("Spacelift plugin: give at least one cron schedule", 0)
+            }
+            tz := trim(vals.text("timezone")) != "" ? trim(vals.text("timezone")) : "UTC"
+            input := Json {
+                schedule,
+                timezone: tz,
+                reconcile: vals.text("reconcile") == "true",
+                ignoreState: vals.text("ignoreState") == "true"
+            }
+            upd := q(
+                "stackIntegrationDriftDetectionUpdate",
+                "mutation($stack: ID!, $input: DriftDetectionIntegrationInput!) { stackIntegrationDriftDetectionUpdate(stack: $stack, input: $input) { reconcile } }",
+                Json { stack: id, input }
+            )
+            if !upd.flag("ok") {
+                crt := q(
+                    "stackIntegrationDriftDetectionCreate",
+                    "mutation($stack: ID!, $input: DriftDetectionIntegrationInput!) { stackIntegrationDriftDetectionCreate(stack: $stack, input: $input) { reconcile } }",
+                    Json { stack: id, input }
+                )
+                if !crt.flag("ok") { return ClientReply.Err(crt.text("error"), crt.num("status")) }
+            }
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        if command == "scheduleRun" && typeId == "stack" {
+            nm := trim(vals.text("name")) != "" ? trim(vals.text("name")) : "Scheduled run"
+            tz := trim(vals.text("timezone")) != "" ? trim(vals.text("timezone")) : "UTC"
+            res := q(
+                "stackScheduledRunCreate",
+                "mutation($stack: ID!, $input: ScheduledRunInput!) { stackScheduledRunCreate(stack: $stack, input: $input) { id } }",
+                Json {
+                    stack: id,
+                    input: Json {
+                        name: nm,
+                        cronSchedule: labelList(vals.text("cron")),
+                        timezone: tz
+                    }
+                }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        if command == "attach" && (typeId == "context" || typeId == "policy") {
+            stack := vals.text("stack")
+            if stack == "" { return ClientReply.Err("Spacelift plugin: choose a stack", 0) }
+            if typeId == "context" {
+                rawPrio := vals.text("priority")
+                parsedPrio := rawPrio != "" ? parseNumber(rawPrio) : 0
+                prio := finite(parsedPrio) ? parsedPrio : 0
+                res := q(
+                    "contextAttach",
+                    "mutation($id: ID!, $stack: ID!, $priority: Int!) { contextAttach(id: $id, stack: $stack, priority: $priority) { id } }",
+                    Json { id, stack, priority: prio }
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            } else {
+                res := q(
+                    "policyAttach",
+                    "mutation($id: ID!, $stack: ID!) { policyAttach(id: $id, stack: $stack) { id } }",
+                    Json { id, stack }
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        return ClientReply.Err("Spacelift plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+        if typeId != "stack" || formatId != "state" {
+            return ClientReply.Err("Spacelift plugin: cannot export \"" + formatId + "\" for \"" + typeId + "\"", 0)
+        }
+        id := externalIdOf(resourceId)
+        res := q(
+            "stateDownloadUrl",
+            "mutation($input: StateDownloadUrlInput!) { stateDownloadUrl(input: $input) { url } }",
+            Json { input: Json { stackId: id } }
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        url := res.get("data").get("stateDownloadUrl").text("url")
+        if url == "" {
+            return ClientReply.Err("Spacelift did not return a state download URL. Only stacks whose state Spacelift manages have one.", 0)
+        }
+        dlRes := downloadStateText(httpService, url)
+        if !dlRes.flag("ok") { return ClientReply.Err(dlRes.text("error"), dlRes.num("status")) }
+        return ClientReply.Ok(Json {
+            content: dlRes.text("body"),
+            filename: id + ".tfstate",
+            mimeType: "application/json",
+            warning: "State files can contain secrets in plain text. Store this file as carefully as the credentials it may hold."
+        })
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        fetchQuotas: (opts: Json) => fetchQuotasFn(opts),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderDetail: (resource: Json) => ClientReply.Ok(renderSpaceliftDetail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderSpaceliftSidebar(resource),
+        capabilities
+    }
+}

@@ -1,0 +1,229 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { includes } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { v1Get, v2Get } from "./api"
+
+func perm(id: string, label: string) Json {
+    return Json { id, label }
+}
+
+func configCapabilities() Json[] {
+    return [
+        Json {
+            id: "resources",
+            requiredPermissions: [perm("Manage Queries and Columns", "Manage Queries and Columns")],
+            flags: [["columns"]]
+        },
+        Json {
+            id: "metrics",
+            requiredPermissions: [
+                perm("Run Queries", "Run Queries"),
+                perm("Manage Queries and Columns", "Manage Queries and Columns")
+            ],
+            flags: [["queries"], ["columns"]]
+        },
+        Json {
+            id: "triggers",
+            requiredPermissions: [perm("Manage Triggers", "Manage Triggers")],
+            flags: [["triggers"]]
+        },
+        Json {
+            id: "slos",
+            requiredPermissions: [perm("Manage SLOs", "Manage SLOs")],
+            flags: [["slos"]]
+        },
+        Json {
+            id: "boards",
+            requiredPermissions: [perm("Manage Public Boards", "Manage Public Boards")],
+            flags: [["boards"]]
+        },
+        Json {
+            id: "markers",
+            requiredPermissions: [perm("Manage Markers", "Manage Markers")],
+            flags: [["markers"]]
+        },
+        Json {
+            id: "recipients",
+            requiredPermissions: [perm("Manage Recipients", "Manage Recipients")],
+            flags: [["recipients"]]
+        }
+    ]
+}
+
+func managementCapabilities() Json[] {
+    return [
+        Json {
+            id: "environments",
+            requiredPermissions: [
+                perm("environments:read", "Environments: read"),
+                perm("environments:write", "Environments: write")
+            ],
+            scopes: ["environments:read", "environments:write"]
+        },
+        Json {
+            id: "api-keys",
+            requiredPermissions: [
+                perm("api-keys:read", "API keys: read"),
+                perm("api-keys:write", "API keys: write")
+            ],
+            scopes: ["api-keys:read", "api-keys:write"]
+        }
+    ]
+}
+
+export func verifyHoneycombCredentials(ctx: Json, configurationKey: string, httpService: HttpHostServices) Json {
+    var checks: Json[] = []
+    var identity: string[] = []
+
+    if configurationKey != "" {
+        authRes := v1Get(ctx, configurationKey, httpService, "/1/auth", Json {})
+        if authRes.flag("ok") {
+            auth := authRes.get("body")
+            if auth.text("type") == "ingest" {
+                for cap in configCapabilities() {
+                    checks.push(Json {
+                        capabilityId: cap.text("id"),
+                        status: "missing",
+                        missingPermissions: cap.get("requiredPermissions"),
+                        message: "This is an ingest key, which can only send events. Use a configuration key from Environment Settings, API Keys."
+                    })
+                }
+            } else {
+                access := auth.get("api_key_access")
+                for cap in configCapabilities() {
+                    reqPerms := cap.rows("requiredPermissions")
+                    flagGroups := cap.rows("flags")
+                    var missing: Json[] = []
+                    var idx = 0
+                    for idx < flagGroups.length {
+                        alts := flagGroups[idx].list()
+                        var hasAny = false
+                        for alt in alts {
+                            fKey := alt.asText()
+                            if access.kind() == "object" && access.get(fKey).kind() == "boolean" && access.flag(fKey) {
+                                hasAny = true
+                            }
+                        }
+                        if !hasAny && idx < reqPerms.length {
+                            missing.push(reqPerms[idx])
+                        }
+                        idx = idx + 1
+                    }
+                    if missing.length == 0 {
+                        checks.push(Json { capabilityId: cap.text("id"), status: "ok" })
+                    } else {
+                        checks.push(Json {
+                            capabilityId: cap.text("id"),
+                            status: "missing",
+                            missingPermissions: missing
+                        })
+                    }
+                }
+            }
+            envObj := auth.get("environment")
+            envName := envObj.kind() == "object" && envObj.text("name") != "" ? envObj.text("name") : "Classic"
+            teamObj := auth.get("team")
+            teamName := teamObj.kind() == "object" && teamObj.text("name") != ""
+                ? teamObj.text("name")
+                : (teamObj.kind() == "object" && teamObj.text("slug") != "" ? teamObj.text("slug") : "team")
+            identity.push(teamName + " / " + envName)
+        } else {
+            st := authRes.num("status")
+            for cap in configCapabilities() {
+                if st == 401 {
+                    checks.push(Json {
+                        capabilityId: cap.text("id"),
+                        status: "missing",
+                        missingPermissions: cap.get("requiredPermissions"),
+                        message: "Honeycomb rejected the configuration key. Check it and the region."
+                    })
+                } else {
+                    checks.push(Json {
+                        capabilityId: cap.text("id"),
+                        status: "unknown",
+                        message: authRes.text("error")
+                    })
+                }
+            }
+        }
+    } else {
+        for cap in configCapabilities() {
+            checks.push(Json {
+                capabilityId: cap.text("id"),
+                status: "unknown",
+                message: "No configuration key on the account. Connect each environment to check its permissions."
+            })
+        }
+    }
+
+    if ctx.text("managementToken") != "" {
+        authRes := v2Get(ctx, httpService, "/2/auth", Json {})
+        if authRes.flag("ok") {
+            auth := authRes.get("body")
+            attrs := auth.get("data").get("attributes")
+            var scopes: string[] = []
+            for s in attrs.rows("scopes") {
+                scopes.push(s.asText())
+            }
+            for cap in managementCapabilities() {
+                reqPerms := cap.rows("requiredPermissions")
+                needed := cap.rows("scopes")
+                var missing: Json[] = []
+                var idx = 0
+                for idx < needed.length {
+                    sc := needed[idx].asText()
+                    if !includes(scopes, sc) && idx < reqPerms.length {
+                        missing.push(reqPerms[idx])
+                    }
+                    idx = idx + 1
+                }
+                if missing.length == 0 {
+                    checks.push(Json { capabilityId: cap.text("id"), status: "ok" })
+                } else {
+                    checks.push(Json {
+                        capabilityId: cap.text("id"),
+                        status: "missing",
+                        missingPermissions: missing
+                    })
+                }
+            }
+            if attrs.kind() == "object" && attrs.text("name") != "" {
+                identity.push("management key " + attrs.text("name"))
+            }
+        } else {
+            st := authRes.num("status")
+            for cap in managementCapabilities() {
+                if st == 401 {
+                    checks.push(Json {
+                        capabilityId: cap.text("id"),
+                        status: "missing",
+                        missingPermissions: cap.get("requiredPermissions"),
+                        message: "Honeycomb rejected the management key. Check its ID, secret and region."
+                    })
+                } else {
+                    checks.push(Json {
+                        capabilityId: cap.text("id"),
+                        status: "unknown",
+                        message: authRes.text("error")
+                    })
+                }
+            }
+        }
+    } else {
+        for cap in managementCapabilities() {
+            checks.push(Json {
+                capabilityId: cap.text("id"),
+                status: "missing",
+                missingPermissions: cap.get("requiredPermissions"),
+                message: "Add a management key (Team Settings, API Keys) to manage environments and API keys."
+            })
+        }
+    }
+
+    var out = Json { checks }
+    if identity.length > 0 {
+        out = out.set("identity", jsonValue(join(identity, ", ")))
+    }
+    return out
+}

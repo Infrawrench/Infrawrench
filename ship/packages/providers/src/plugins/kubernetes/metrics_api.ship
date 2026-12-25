@@ -1,0 +1,83 @@
+import { HostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { k8sFetch } from "./shared"
+import { parseResourceMap } from "./quantity"
+
+export func podUtilizationKey(namespace: string, name: string) string {
+    return namespace + "/" + name
+}
+
+func classifyMetricsError(message: string) Json {
+    if testPattern("\\b404\\b", "", message) || testPattern("NotFound", "i", message) {
+        return Json { available: false, reason: "not-installed" }
+    }
+    if testPattern("\\b503\\b", "", message) || testPattern("service unavailable", "i", message) {
+        return Json { available: false, reason: "unhealthy" }
+    }
+    if testPattern("\\b40[13]\\b", "", message) || testPattern("Forbidden", "i", message) {
+        return Json { available: false, reason: "forbidden" }
+    }
+    return Json { available: false, reason: "error" }
+}
+
+export func fetchClusterUtilization(parsed: Json, services: HostServices) Json {
+    nodeRes := k8sFetch(parsed, services, "/apis/metrics.k8s.io/v1beta1/nodes", Json {})
+    podRes := k8sFetch(parsed, services, "/apis/metrics.k8s.io/v1beta1/pods", Json {})
+
+    if !nodeRes.flag("ok") && !podRes.flag("ok") {
+        return Json {
+            status: classifyMetricsError(nodeRes.text("error")),
+            nodes: Json {},
+            pods: Json {}
+        }
+    }
+
+    var nodes = Json {}
+    if nodeRes.flag("ok") {
+        for item in nodeRes.get("data").rows("items") {
+            nName := item.get("metadata").text("name")
+            if nName == "" { continue }
+            nodes = nodes.set(nName, parseResourceMap(item.get("usage")))
+        }
+    }
+
+    var pods = Json {}
+    if podRes.flag("ok") {
+        for item in podRes.get("data").rows("items") {
+            meta := item.get("metadata")
+            pName := meta.text("name")
+            if pName == "" { continue }
+            ns := meta.text("namespace") != "" ? meta.text("namespace") : "default"
+            var cpuCores = 0
+            var memoryBytes = 0
+            for container in item.rows("containers") {
+                u := parseResourceMap(container.get("usage"))
+                cpuCores = cpuCores + u.num("cpuCores")
+                memoryBytes = memoryBytes + u.num("memoryBytes")
+            }
+            pods = pods.set(podUtilizationKey(ns, pName), Json { cpuCores, memoryBytes })
+        }
+    }
+
+    return Json {
+        status: Json { available: true },
+        nodes,
+        pods
+    }
+}
+
+export func describeUtilizationGap(statusObj: Json) string {
+    if statusObj.flag("available") { return "" }
+    reason := statusObj.text("reason")
+    if reason == "not-installed" {
+        return "metrics-server is not installed on this cluster, so live CPU and memory usage is unavailable. Allocation falls back to what workloads request."
+    }
+    if reason == "unhealthy" {
+        return "The metrics.k8s.io API is registered but unreachable (metrics-server may be crash-looping or blocked). Allocation falls back to workload requests."
+    }
+    if reason == "forbidden" {
+        return "This kubeconfig is not allowed to read metrics.k8s.io. Allocation falls back to what workloads request."
+    }
+    return "Live CPU and memory usage could not be read. Allocation falls back to what workloads request."
+}

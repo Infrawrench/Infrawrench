@@ -1,0 +1,277 @@
+import { jsonValue } from "std/json"
+import { trim, split, join, replace, substring } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { round } from "std/math"
+import { includes } from "std/collections"
+import { keyFingerprint } from "./api"
+
+export func algoliaPluginId() string {
+    return "algolia"
+}
+
+export func applicationExternalId() string {
+    return "application"
+}
+
+export func splitList(raw: string) string[] {
+    normalized := replace(raw, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func joinJsonStrings(items: Json[]) string {
+    var out: string[] = []
+    for item in items {
+        s := item.asText()
+        if s != "" { out.push(s) }
+    }
+    return join(out, ", ")
+}
+
+export func makeAlgoliaInstance(accountId: string, typeId: string, extId: string, displayName: string, fields: Json, outputs: Json, parentResourceId: string, createdAt: string) Json {
+    nowIso := isoFromMillis(now())
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + extId,
+        pluginId: algoliaPluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: outputs.kind() == "object" ? outputs : Json {},
+        secretStates: [],
+        externalId: extId,
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso,
+        lastSyncedAt: nowIso
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func settingsFields(s: Json) Json {
+    if s.kind() != "object" { return Json {} }
+    var fields = Json {
+        searchableAttributes: joinJsonStrings(s.rows("searchableAttributes")),
+        attributesForFaceting: joinJsonStrings(s.rows("attributesForFaceting")),
+        attributesToRetrieve: joinJsonStrings(s.rows("attributesToRetrieve")),
+        unretrievableAttributes: joinJsonStrings(s.rows("unretrievableAttributes")),
+        customRanking: joinJsonStrings(s.rows("customRanking")),
+        queryLanguages: joinJsonStrings(s.rows("queryLanguages")),
+        indexLanguages: joinJsonStrings(s.rows("indexLanguages")),
+        replicas: joinJsonStrings(s.rows("replicas"))
+    }
+    if s.get("hitsPerPage").kind() == "number" {
+        fields = fields.set("hitsPerPage", s.get("hitsPerPage"))
+    }
+    if s.get("paginationLimitedTo").kind() == "number" {
+        fields = fields.set("paginationLimitedTo", s.get("paginationLimitedTo"))
+    }
+    typo := s.get("typoTolerance")
+    if typo.present() && typo.kind() != "null" {
+        fields = fields.set("typoTolerance", jsonValue(typo.asText()))
+    }
+    distinctVal := s.get("distinct")
+    if distinctVal.kind() == "boolean" {
+        fields = fields.set("distinct", jsonValue(distinctVal.asBool() ? 1 : 0))
+    } else if distinctVal.kind() == "number" {
+        fields = fields.set("distinct", distinctVal)
+    }
+    if s.text("attributeForDistinct") != "" {
+        fields = fields.set("attributeForDistinct", jsonValue(s.text("attributeForDistinct")))
+    }
+    igPlurals := s.get("ignorePlurals")
+    if igPlurals.exists() && igPlurals.kind() != "null" {
+        fields = fields.set("ignorePlurals", jsonValue(!(igPlurals.kind() == "boolean" && !igPlurals.asBool())))
+    }
+    rmStop := s.get("removeStopWords")
+    if rmStop.exists() && rmStop.kind() != "null" {
+        fields = fields.set("removeStopWords", jsonValue(!(rmStop.kind() == "boolean" && !rmStop.asBool())))
+    }
+    if s.get("enableRules").kind() == "boolean" {
+        fields = fields.set("enableRules", s.get("enableRules"))
+    }
+    if s.get("enablePersonalization").kind() == "boolean" {
+        fields = fields.set("enablePersonalization", s.get("enablePersonalization"))
+    }
+    if s.text("queryType") != "" {
+        fields = fields.set("queryType", jsonValue(s.text("queryType")))
+    }
+    if s.text("removeWordsIfNoResults") != "" {
+        fields = fields.set("removeWordsIfNoResults", jsonValue(s.text("removeWordsIfNoResults")))
+    }
+    if s.text("mode") != "" {
+        fields = fields.set("mode", jsonValue(s.text("mode")))
+    }
+    return fields
+}
+
+export func mapIndex(i: Json, settings: Json, accountId: string) Json {
+    name := i.text("name")
+    abObj := i.get("abTest")
+    var abTestStr = ""
+    if abObj.kind() == "object" {
+        if abObj.get("id").present() {
+            abTestStr = abObj.text("id")
+        } else if abObj.get("abTestId").present() {
+            abTestStr = abObj.text("abTestId")
+        }
+    }
+    primary := i.text("primary")
+    role := primary != "" ? (i.flag("virtual") ? "virtual replica" : "replica") : "primary"
+    var fields = Json {
+        name,
+        entries: i.get("entries").kind() == "number" ? i.num("entries") : 0,
+        dataSize: i.get("dataSize").kind() == "number" ? i.num("dataSize") : 0,
+        fileSize: i.get("fileSize").kind() == "number" ? i.num("fileSize") : 0,
+        lastBuildTimeS: i.get("lastBuildTimeS").kind() == "number" ? i.num("lastBuildTimeS") : 0,
+        primary,
+        role,
+        abTest: abTestStr
+    }
+    if settings.kind() == "object" {
+        fields = fields.merge(settingsFields(settings))
+    } else if i.rows("replicas").length > 0 {
+        fields = fields.set("replicas", jsonValue(joinJsonStrings(i.rows("replicas"))))
+    }
+    createdAt := i.text("createdAt")
+    if createdAt != "" { fields = fields.set("createdAt", jsonValue(createdAt)) }
+    if i.text("updatedAt") != "" { fields = fields.set("updatedAt", jsonValue(i.text("updatedAt"))) }
+    return makeAlgoliaInstance(accountId, "index", name, name, fields, Json { indexName: name }, "", createdAt)
+}
+
+export func mapApiKey(k: Json, accountId: string) Json {
+    val := k.text("value")
+    createdMs := k.get("createdAt").kind() == "number" ? k.num("createdAt") : 0
+    created := createdMs > 0 ? isoFromMillis(createdMs) : ""
+    validity := k.get("validity").kind() == "number" ? k.num("validity") : 0
+    aclJoined := joinJsonStrings(k.rows("acl"))
+    prefix := substring(val, 0, 4) + "…"
+    var fields = Json {
+        description: k.text("description"),
+        acl: aclJoined,
+        indexes: joinJsonStrings(k.rows("indexes")),
+        referers: joinJsonStrings(k.rows("referers")),
+        queryParameters: k.text("queryParameters"),
+        maxHitsPerQuery: k.get("maxHitsPerQuery").kind() == "number" ? k.num("maxHitsPerQuery") : 0,
+        maxQueriesPerIPPerHour: k.get("maxQueriesPerIPPerHour").kind() == "number" ? k.num("maxQueriesPerIPPerHour") : 0,
+        validity,
+        keyPrefix: prefix,
+        expiresAt: ""
+    }
+    if created != "" {
+        fields = fields.set("createdAt", jsonValue(created))
+        if validity > 0 {
+            fields = fields.set("expiresAt", jsonValue(isoFromMillis(createdMs + validity * 1000)))
+        }
+    }
+    fp := keyFingerprint(val)
+    desc := k.text("description")
+    display := desc != "" ? desc : "Key " + prefix + " (" + (aclJoined != "" ? aclJoined : "no ACL") + ")"
+    return makeAlgoliaInstance(accountId, "api-key", fp, display, fields, Json {}, "", created)
+}
+
+func findMetric(variant: Json, names: string[]) Json {
+    if variant.kind() != "object" { return jsonValue(null) }
+    for m in variant.rows("metrics") {
+        if includes(names, m.text("name")) {
+            return m
+        }
+    }
+    return jsonValue(null)
+}
+
+func significanceOf(variant: Json, names: string[]) Json {
+    m := findMetric(variant, names)
+    if !m.present() { return jsonValue(null) }
+    if m.get("pValue").kind() == "number" {
+        return jsonValue(round((1 - m.num("pValue")) * 10000) / 10000)
+    }
+    bayesian := m.get("bayesian")
+    if bayesian.kind() == "object" && bayesian.get("probabilityToBeBetter").kind() == "number" {
+        return bayesian.get("probabilityToBeBetter")
+    }
+    return jsonValue(null)
+}
+
+func clickRateOf(variant: Json) Json {
+    if variant.kind() != "object" { return jsonValue(null) }
+    if variant.get("clickThroughRate").kind() == "number" {
+        return variant.get("clickThroughRate")
+    }
+    m := findMetric(variant, ["clickThroughRate", "click_through_rate"])
+    if m.present() && m.get("value").kind() == "number" {
+        return m.get("value")
+    }
+    return jsonValue(null)
+}
+
+export func mapAbTest(t: Json, accountId: string) Json {
+    variants := t.rows("variants")
+    v0 := variants.length > 0 ? variants[0] : Json {}
+    v1 := variants.length > 1 ? variants[1] : Json {}
+    abTestId := t.num("abTestID")
+    var fields = Json {
+        name: t.text("name"),
+        abTestId,
+        status: t.text("status"),
+        indexA: v0.text("index"),
+        indexB: v1.text("index"),
+        trafficB: v1.get("trafficPercentage").kind() == "number" ? v1.num("trafficPercentage") : 0,
+        endAt: t.text("endAt")
+    }
+    clickSig := t.get("clickSignificance").kind() == "number" ? t.get("clickSignificance") : significanceOf(v1, ["clickThroughRate", "click_through_rate"])
+    if clickSig.kind() == "number" {
+        fields = fields.set("clickSignificance", clickSig)
+    }
+    convSig := t.get("conversionSignificance").kind() == "number" ? t.get("conversionSignificance") : significanceOf(v1, ["conversionRate", "conversion_rate"])
+    if convSig.kind() == "number" {
+        fields = fields.set("conversionSignificance", convSig)
+    }
+    ctrA := clickRateOf(v0)
+    if ctrA.kind() == "number" {
+        fields = fields.set("ctrA", jsonValue(round(ctrA.asNum() * 10000) / 100))
+    }
+    ctrB := clickRateOf(v1)
+    if ctrB.kind() == "number" {
+        fields = fields.set("ctrB", jsonValue(round(ctrB.asNum() * 10000) / 100))
+    }
+    createdAt := t.text("createdAt")
+    if createdAt != "" { fields = fields.set("createdAt", jsonValue(createdAt)) }
+    if t.text("stoppedAt") != "" { fields = fields.set("stoppedAt", jsonValue(t.text("stoppedAt"))) }
+    name := t.text("name")
+    display := name != "" ? name : "A/B test " + abTestId
+    return makeAlgoliaInstance(accountId, "ab-test", "" + abTestId, display, fields, Json {}, "", createdAt)
+}
+
+export func crawlerStatus(c: Json) string {
+    if c.flag("blocked") { return "blocked" }
+    if c.flag("reindexing") { return "reindexing" }
+    if c.flag("running") { return "running" }
+    return "paused"
+}
+
+export func mapCrawler(id: string, c: Json, accountId: string) Json {
+    cfg := c.get("config")
+    startAt := c.text("lastReindexStartAt") != "" ? c.text("lastReindexStartAt") : c.text("lastReindexStartedAt")
+    name := c.text("name") != "" ? c.text("name") : id
+    var fields = Json {
+        name,
+        crawlerId: id,
+        status: crawlerStatus(c),
+        blockingError: c.text("blockingError"),
+        indexPrefix: cfg.kind() == "object" ? cfg.text("indexPrefix") : "",
+        schedule: cfg.kind() == "object" ? cfg.text("schedule") : "",
+        startUrls: cfg.kind() == "object" ? joinJsonStrings(cfg.rows("startUrls")) : "",
+        lastReindexStartedAt: startAt,
+        lastReindexEndedAt: c.text("lastReindexEndedAt")
+    }
+    createdAt := c.text("createdAt")
+    if createdAt != "" { fields = fields.set("createdAt", jsonValue(createdAt)) }
+    return makeAlgoliaInstance(accountId, "crawler", id, name, fields, Json {}, "", createdAt)
+}

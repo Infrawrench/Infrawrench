@@ -1,0 +1,488 @@
+import {
+    split, join, toLower, startsWith, trim, replace, len, substring, indexOf
+} from "std/str"
+import { max, min, floor, ceil, round, finite, parseNumber } from "std/math"
+import { testPattern, findMatches } from "std/regex"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { compactFixed } from "./quantity"
+
+func wholeDeviceResources() string[] {
+    return [
+        "nvidia.com/gpu",
+        "nvidia.com/gpu.shared",
+        "amd.com/gpu",
+        "gpu.intel.com/i915",
+        "gpu.intel.com/xe",
+        "habana.ai/gaudi",
+        "aws.amazon.com/neuron",
+        "aws.amazon.com/neurondevice",
+        "aws.amazon.com/neuroncore",
+        "google.com/tpu"
+    ]
+}
+
+func migResourcePattern() string {
+    return "^nvidia\\.com/mig-(\\d+)g\\.(\\d+)gb(?:[.+-][a-z.]+)?$"
+}
+
+export func isAcceleratorResource(name: string) bool {
+    return includes(wholeDeviceResources(), name) || testPattern(migResourcePattern(), "", name)
+}
+
+func vendorOf(name: string) string {
+    parts := split(name, "/")
+    domain := parts.length > 0 ? parts[0] : ""
+    if startsWith(domain, "nvidia.com") { return "NVIDIA" }
+    if domain == "amd.com" { return "AMD" }
+    if domain == "gpu.intel.com" { return "Intel" }
+    if domain == "habana.ai" { return "Habana" }
+    if domain == "aws.amazon.com" { return "AWS Neuron" }
+    if domain == "google.com" { return "Google TPU" }
+    return domain
+}
+
+export func parseMigProfile(text: string) Json {
+    if text == "" { return jsonValue(null) }
+    matches := findMatches("(\\d+)g\\.(\\d+)gb", "i", text).list()
+    if matches.length == 0 { return jsonValue(null) }
+    groups := matches[0].list()
+    if groups.length < 3 { return jsonValue(null) }
+    computeSlices := parseNumber(groups[1].asText())
+    memoryGb := parseNumber(groups[2].asText())
+    if !(computeSlices > 0) || !(memoryGb > 0) { return jsonValue(null) }
+    return Json {
+        name: "" + computeSlices + "g." + memoryGb + "gb",
+        computeSlices,
+        memoryGb
+    }
+}
+
+func parseNumOpt(text: string) Json {
+    if text == "" { return Json { ok: false, value: 0 } }
+    n := parseNumber(text)
+    if !finite(n) { return Json { ok: false, value: 0 } }
+    return Json { ok: true, value: n }
+}
+
+func slugFallback(text: string) string {
+    var base = text
+    migIdx := indexOf(base, "-mig-")
+    if migIdx >= 0 {
+        base = substring(base, 0, migIdx)
+    }
+    if len(base) >= 7 && substring(base, len(base) - 7, len(base)) == "-shared" {
+        base = substring(base, 0, len(base) - 7)
+    }
+    matches := findMatches("[a-z0-9]+", "", base).list()
+    var tokens: string[] = []
+    for m in matches {
+        g := m.list()
+        if g.length > 0 && g[0].asText() != "" {
+            tokens.push(g[0].asText())
+        }
+    }
+    return join(tokens, "-")
+}
+
+export func canonicalGpuModel(raw: string, memoryMiB: number) string {
+    text := toLower(raw)
+    if testPattern("\\bgb300\\b", "", text) { return "gb300" }
+    if testPattern("\\bgb200\\b", "", text) { return "gb200" }
+    if testPattern("\\bgh200\\b", "", text) { return "gh200" }
+    if testPattern("\\bb300\\b", "", text) { return "b300" }
+    if testPattern("\\bb200\\b", "", text) { return "b200" }
+    if testPattern("\\bh200\\b", "", text) { return "h200" }
+    if testPattern("\\bh100\\b", "", text) {
+        return (testPattern("\\b94gb\\b|nvl", "", text) || memoryMiB > 90000) ? "h100-94gb" : "h100-80gb"
+    }
+    if testPattern("\\bh800\\b", "", text) { return "h800" }
+    if testPattern("\\ba100\\b", "", text) {
+        return (testPattern("\\b80gb\\b", "", text) || memoryMiB > 60000) ? "a100-80gb" : "a100-40gb"
+    }
+    if testPattern("\\ba30\\b", "", text) { return "a30" }
+    if testPattern("\\ba10g\\b", "", text) { return "a10g" }
+    if testPattern("\\ba10\\b", "", text) { return "a10" }
+    if testPattern("\\bl40s\\b", "", text) { return "l40s" }
+    if testPattern("\\bl40\\b", "", text) { return "l40" }
+    if testPattern("\\bl4\\b", "", text) { return "l4" }
+    if testPattern("\\bt4g?\\b", "", text) { return "t4" }
+    if testPattern("\\bv100\\b", "", text) { return "v100" }
+    if testPattern("\\bp100\\b", "", text) { return "p100" }
+    if testPattern("\\bp4\\b", "", text) { return "p4" }
+    if testPattern("\\bk80\\b", "", text) { return "k80" }
+    if testPattern("\\bmi300x\\b", "", text) { return "mi300x" }
+    if testPattern("\\bmi250x?\\b", "", text) { return "mi250" }
+    return slugFallback(text)
+}
+
+export func modelFromInstanceType(instanceType: string) string {
+    t := trim(instanceType)
+    if t == "" { return "" }
+    // AWS
+    if testPattern("^p6-b200\\.", "", t) { return "b200" }
+    if testPattern("^p5en?\\.", "", t) { return "h200" }
+    if testPattern("^p5\\.", "", t) { return "h100-80gb" }
+    if testPattern("^p4de\\.", "", t) { return "a100-80gb" }
+    if testPattern("^p4d\\.", "", t) { return "a100-40gb" }
+    if testPattern("^p3(dn)?\\.", "", t) { return "v100" }
+    if testPattern("^g6e\\.", "", t) { return "l40s" }
+    if testPattern("^g6\\.", "", t) { return "l4" }
+    if testPattern("^g5\\.", "", t) { return "a10g" }
+    if testPattern("^g4dn\\.", "", t) { return "t4" }
+    // Google Cloud
+    if testPattern("^a4-highgpu-", "", t) { return "b200" }
+    if testPattern("^a3-ultragpu-", "", t) { return "h200" }
+    if testPattern("^a3-(high|mega|edge)gpu-", "", t) { return "h100-80gb" }
+    if testPattern("^a2-ultragpu-", "", t) { return "a100-80gb" }
+    if testPattern("^a2-(high|mega)gpu-", "", t) { return "a100-40gb" }
+    if testPattern("^g2-standard-", "", t) { return "l4" }
+    // Azure
+    if testPattern("^standard_nc\\d+as_t4_v3$", "i", t) { return "t4" }
+    if testPattern("^standard_nc\\d+s_v3$", "i", t) { return "v100" }
+    if testPattern("^standard_nd\\d+asr_v4$", "i", t) { return "a100-40gb" }
+    if testPattern("^standard_nd\\d+amsr_a100_v4$", "i", t) { return "a100-80gb" }
+    if testPattern("^standard_nc\\d+ads_a100_v4$", "i", t) { return "a100-80gb" }
+    if testPattern("^standard_nd\\d+isr_h100_v5$", "i", t) { return "h100-80gb" }
+    if testPattern("^standard_nc\\d+ads_h100_v5$", "i", t) { return "h100-94gb" }
+    if testPattern("^standard_nd\\d+isr_h200_v5$", "i", t) { return "h200" }
+    if testPattern("^standard_nv\\d+ads_a10_v5$", "i", t) { return "a10" }
+    // CoreWeave
+    if testPattern("^gd-\\d+xh200", "i", t) { return "h200" }
+    if testPattern("^gd-\\d+xh100", "i", t) { return "h100-80gb" }
+    if testPattern("^gd-\\d+xgh200", "i", t) { return "gh200" }
+    if testPattern("^gd-\\d+xl40s", "i", t) { return "l40s" }
+    if testPattern("^gd-\\d+xl40-", "i", t) { return "l40" }
+    if testPattern("^gd-\\d+xa100", "i", t) { return "a100-80gb" }
+    if testPattern("^gb300-", "i", t) { return "gb300" }
+    if testPattern("^gb200-", "i", t) { return "gb200" }
+    if testPattern("^b300-", "i", t) { return "b300" }
+    if testPattern("^b200-", "i", t) { return "b200" }
+    // DigitalOcean
+    if testPattern("^gpu-h200x", "i", t) { return "h200" }
+    if testPattern("^gpu-h100x", "i", t) { return "h100-80gb" }
+    if testPattern("^gpu-l40sx", "i", t) { return "l40s" }
+    if testPattern("^gpu-mi300x", "i", t) { return "mi300x" }
+    return ""
+}
+
+export func computeSlicesFor(model: string) number {
+    return model == "a30" ? 4 : 7
+}
+
+export func readNodeGpus(labels: Json, capacity: Json, allocatable: Json, instanceType: string) Json {
+    if capacity.kind() != "object" { return jsonValue(null) }
+    var advertised: string[] = []
+    for name in capacity.keys() {
+        if isAcceleratorResource(name) {
+            capN := parseNumOpt(capacity.text(name))
+            if capN.flag("ok") && capN.num("value") > 0 {
+                advertised.push(name)
+            }
+        }
+    }
+    if advertised.length == 0 { return jsonValue(null) }
+
+    memoryLabels := [
+        "nvidia.com/gpu.memory",
+        "karpenter.k8s.aws/instance-gpu-memory",
+        "eks.amazonaws.com/instance-gpu-memory"
+    ]
+    var hasMemoryMiB = false
+    var memoryMiB = 0
+    for mk in memoryLabels {
+        mv := parseNumOpt(labels.text(mk))
+        if mv.flag("ok") {
+            hasMemoryMiB = true
+            memoryMiB = mv.num("value")
+            break
+        }
+    }
+
+    modelLabels := [
+        "nvidia.com/gpu.product",
+        "cloud.google.com/gke-accelerator",
+        "karpenter.k8s.aws/instance-gpu-name",
+        "eks.amazonaws.com/instance-gpu-name",
+        "amd.com/gpu.product-name",
+        "beta.amd.com/gpu.product-name"
+    ]
+    var modelLabelVal = ""
+    for mlk in modelLabels {
+        v := labels.text(mlk)
+        if v != "" {
+            modelLabelVal = v
+            break
+        }
+    }
+    fromInstance := modelLabelVal == "" ? modelFromInstanceType(instanceType) : ""
+    modelLabel := modelLabelVal != "" ? modelLabelVal : (fromInstance != "" ? instanceType : "")
+    model := modelLabelVal != "" ? canonicalGpuModel(modelLabelVal, memoryMiB) : fromInstance
+    vendor := vendorOf(advertised[0])
+    slices := computeSlicesFor(model)
+
+    strategy := toLower(labels.text("nvidia.com/gpu.sharing-strategy"))
+    gkeStrategy := toLower(labels.text("cloud.google.com/gke-gpu-sharing-strategy"))
+    repA := parseNumOpt(labels.text("nvidia.com/gpu.replicas"))
+    repB := parseNumOpt(labels.text("cloud.google.com/gke-max-shared-clients-per-gpu"))
+    repRaw := repA.flag("ok") ? repA.num("value") : (repB.flag("ok") ? repB.num("value") : 1)
+    replicas := max(1, floor(repRaw))
+
+    migSingle := labels.text("nvidia.com/mig.strategy") == "single" ||
+        labels.text("cloud.google.com/gke-gpu-partition-size") != ""
+    var migProfile = jsonValue(null)
+    if migSingle {
+        gkePart := parseMigProfile(labels.text("cloud.google.com/gke-gpu-partition-size"))
+        if gkePart.present() {
+            migProfile = gkePart
+        } else {
+            prodMatches := findMatches("-MIG-(.+)$", "i", labels.text("nvidia.com/gpu.product")).list()
+            if prodMatches.length > 0 && prodMatches[0].list().length > 1 {
+                migProfile = parseMigProfile(prodMatches[0].list()[1].asText())
+            }
+        }
+    }
+
+    var anyMigResource = false
+    var anySharedResource = false
+    for name in advertised {
+        if testPattern(migResourcePattern(), "", name) { anyMigResource = true }
+        if name == "nvidia.com/gpu.shared" { anySharedResource = true }
+    }
+
+    var sharing = "exclusive"
+    if anyMigResource {
+        sharing = "mig-mixed"
+    } else if migProfile.present() {
+        sharing = "mig-single"
+    } else if replicas > 1 || anySharedResource {
+        sharing = (strategy == "mps" || gkeStrategy == "mps") ? "mps" : "time-slicing"
+    }
+
+    var unitFraction = Json {}
+    for name in advertised {
+        migMatches := findMatches(migResourcePattern(), "", name).list()
+        if migMatches.length > 0 && migMatches[0].list().length > 1 {
+            cSlices := parseNumber(migMatches[0].list()[1].asText())
+            unitFraction = unitFraction.set(name, jsonValue(min(1, cSlices / slices)))
+        } else if name == "nvidia.com/gpu" || name == "nvidia.com/gpu.shared" {
+            frac := migProfile.present() ? min(1, migProfile.num("computeSlices") / slices) : (1 / replicas)
+            unitFraction = unitFraction.set(name, jsonValue(frac))
+        } else {
+            unitFraction = unitFraction.set(name, jsonValue(1))
+        }
+    }
+
+    var capEquiv = 0
+    var allocEquiv = 0
+    for name in advertised {
+        capV := parseNumOpt(capacity.text(name))
+        capQty := capV.flag("ok") ? capV.num("value") : 0
+        allocV := allocatable.kind() == "object" ? parseNumOpt(allocatable.text(name)) : Json { ok: false, value: 0 }
+        allocQty := allocV.flag("ok") ? allocV.num("value") : capQty
+        frac := unitFraction.get(name).kind() == "number" ? unitFraction.num(name) : 1
+        capEquiv = capEquiv + capQty * frac
+        allocEquiv = allocEquiv + allocQty * frac
+    }
+
+    countLabels := [
+        "nvidia.com/gpu.count",
+        "cloud.google.com/gke-accelerator-count",
+        "karpenter.k8s.aws/instance-gpu-count",
+        "eks.amazonaws.com/instance-gpu-count"
+    ]
+    var labelledCount = 0
+    for ck in countLabels {
+        cv := parseNumOpt(labels.text(ck))
+        if cv.flag("ok") && cv.num("value") > 0 {
+            labelledCount = cv.num("value")
+            break
+        }
+    }
+    physicalCount := labelledCount > 0 ? labelledCount : max(1, ceil(capEquiv - 0.000000001))
+    allocatableEquivalents := min(physicalCount, allocEquiv)
+
+    return Json {
+        model,
+        modelLabel,
+        vendor,
+        sharing,
+        physicalCount,
+        allocatable: allocatableEquivalents,
+        unitFraction,
+        replicas,
+        migProfile,
+        memoryMiBPerDevice: hasMemoryMiB && memoryMiB > 0 ? jsonValue(memoryMiB) : jsonValue(null),
+        computeSlicesPerDevice: slices
+    }
+}
+
+func containerAccelReqs(container: Json) Json {
+    res := container.get("resources")
+    reqs := res.get("requests")
+    lims := res.get("limits")
+    var names: string[] = []
+    if reqs.kind() == "object" {
+        for k in reqs.keys() { names.push(k) }
+    }
+    if lims.kind() == "object" {
+        for k in lims.keys() {
+            if !includes(names, k) { names.push(k) }
+        }
+    }
+    var out = Json {}
+    for name in names {
+        if !isAcceleratorResource(name) { continue }
+        rv := reqs.kind() == "object" ? parseNumOpt(reqs.text(name)) : Json { ok: false, value: 0 }
+        lv := lims.kind() == "object" ? parseNumOpt(lims.text(name)) : Json { ok: false, value: 0 }
+        val := rv.flag("ok") ? rv.num("value") : (lv.flag("ok") ? lv.num("value") : 0)
+        if val > 0 {
+            out = out.set(name, jsonValue(val))
+        }
+    }
+    return out
+}
+
+func addAccelMap(a: Json, b: Json) Json {
+    var out = a
+    for k in b.keys() {
+        prev := out.get(k).kind() == "number" ? out.num(k) : 0
+        out = out.set(k, jsonValue(prev + b.num(k)))
+    }
+    return out
+}
+
+func maxAccelMap(a: Json, b: Json) Json {
+    var out = a
+    for k in b.keys() {
+        prev := out.get(k).kind() == "number" ? out.num(k) : 0
+        out = out.set(k, jsonValue(max(prev, b.num(k))))
+    }
+    return out
+}
+
+export func podAcceleratorRequests(spec: Json) Json {
+    if !spec.present() || spec.kind() != "object" { return Json {} }
+    var steady = Json {}
+    for c in spec.rows("containers") {
+        steady = addAccelMap(steady, containerAccelReqs(c))
+    }
+    var sidecars = Json {}
+    var initPeak = Json {}
+    for c in spec.rows("initContainers") {
+        mine := containerAccelReqs(c)
+        if c.text("restartPolicy") == "Always" {
+            sidecars = addAccelMap(sidecars, mine)
+            steady = addAccelMap(steady, mine)
+            initPeak = maxAccelMap(initPeak, sidecars)
+        } else {
+            initPeak = maxAccelMap(initPeak, addAccelMap(sidecars, mine))
+        }
+    }
+    return maxAccelMap(initPeak, steady)
+}
+
+export func gpuEquivalents(requests: Json, nodeGpu: Json) number {
+    if !requests.present() || requests.kind() != "object" { return 0 }
+    if !nodeGpu.present() || nodeGpu.kind() != "object" { return 0 }
+    unitFraction := nodeGpu.get("unitFraction")
+    var total = 0
+    for name in requests.keys() {
+        fracVal := unitFraction.get(name)
+        if fracVal.kind() == "number" {
+            total = total + requests.num(name) * fracVal.asNum()
+        }
+    }
+    return total
+}
+
+func gpuReferenceHourlyUsd(model: string) Json {
+    if model == "t4" { return Json { found: true, rate: 0.35 } }
+    if model == "p4" { return Json { found: true, rate: 0.6 } }
+    if model == "p100" { return Json { found: true, rate: 1.46 } }
+    if model == "v100" { return Json { found: true, rate: 2.48 } }
+    if model == "l4" { return Json { found: true, rate: 0.512596 } }
+    if model == "a100-40gb" { return Json { found: true, rate: 2.933908 } }
+    if model == "a100-80gb" { return Json { found: true, rate: 3.969176 } }
+    if model == "h100-80gb" { return Json { found: true, rate: 9.248436 } }
+    if model == "h200" { return Json { found: true, rate: 8.152303 } }
+    return Json { found: false, rate: 0 }
+}
+
+export func splitGpuNodeRate(
+    nodeRate: number,
+    gpus: Json,
+    cpuCores: number,
+    memoryGiB: number,
+    hasPerGpu: bool,
+    perGpuHourly: number
+) Json {
+    physCount := gpus.num("physicalCount")
+    if hasPerGpu && finite(perGpuHourly) && perGpuHourly >= 0 {
+        return Json {
+            gpuPool: min(nodeRate, perGpuHourly * physCount),
+            basis: "per-gpu-price"
+        }
+    }
+    rest := cpuCores * 0.031611 + memoryGiB * 0.004237
+    known := gpuReferenceHourlyUsd(gpus.text("model"))
+    if !known.flag("found") {
+        return Json {
+            gpuPool: max(0, nodeRate - rest),
+            basis: "remainder"
+        }
+    }
+    gpuRef := known.num("rate") * physCount
+    share := gpuRef + rest > 0 ? gpuRef / (gpuRef + rest) : 0
+    return Json { gpuPool: nodeRate * share, basis: "reference" }
+}
+
+export func migProfilesFor(model: string) string[] {
+    if model == "a30" { return ["1g.6gb", "2g.12gb", "4g.24gb"] }
+    if model == "a100-40gb" { return ["1g.5gb", "1g.10gb", "2g.10gb", "3g.20gb", "4g.20gb", "7g.40gb"] }
+    if model == "a100-80gb" { return ["1g.10gb", "1g.20gb", "2g.20gb", "3g.40gb", "4g.40gb", "7g.80gb"] }
+    if model == "h100-80gb" { return ["1g.10gb", "1g.20gb", "2g.20gb", "3g.40gb", "4g.40gb", "7g.80gb"] }
+    if model == "h100-94gb" { return ["1g.12gb", "1g.24gb", "2g.24gb", "3g.47gb", "4g.47gb", "7g.94gb"] }
+    if model == "h200" { return ["1g.18gb", "1g.35gb", "2g.35gb", "3g.71gb", "4g.71gb", "7g.141gb"] }
+    if model == "b200" { return ["1g.23gb", "1g.45gb", "2g.45gb", "3g.90gb", "4g.90gb", "7g.180gb"] }
+    return []
+}
+
+export func suggestMigProfile(model: string, p95Utilization: number, peakMemoryMiB: number) Json {
+    names := migProfilesFor(model)
+    if names.length == 0 { return jsonValue(null) }
+    slices := computeSlicesFor(model)
+    needCompute := p95Utilization * 1.25
+    needMemoryGb := (peakMemoryMiB / 1024) * 1.25
+    for name in names {
+        profile := parseMigProfile(name)
+        if !profile.present() { continue }
+        if profile.num("computeSlices") >= slices { return jsonValue(null) }
+        if profile.num("computeSlices") / slices >= needCompute && profile.num("memoryGb") >= needMemoryGb {
+            return profile
+        }
+    }
+    return jsonValue(null)
+}
+
+export func describeNodeGpus(gpus: Json) string {
+    label := gpus.text("modelLabel")
+    vendor := gpus.text("vendor")
+    name := label != "" ? label : (vendor != "" ? vendor : "GPU")
+    base := "" + gpus.num("physicalCount") + " × " + name
+    sharing := gpus.text("sharing")
+    if sharing == "mig-mixed" { return base + " (MIG, mixed)" }
+    if sharing == "mig-single" {
+        migName := gpus.get("migProfile").text("name")
+        return replace(base + " (MIG " + migName + ")", " )", ")")
+    }
+    if sharing == "time-slicing" { return base + " (time-sliced ×" + gpus.num("replicas") + ")" }
+    if sharing == "mps" { return base + " (MPS ×" + gpus.num("replicas") + ")" }
+    return base
+}
+
+export func formatGpus(equivalents: number) string {
+    if equivalents == 0 { return "0" }
+    if equivalents >= 10 { return "" + round(equivalents) + " GPU" }
+    return compactFixed(equivalents, 2) + " GPU"
+}

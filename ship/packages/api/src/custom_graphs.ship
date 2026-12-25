@@ -1,0 +1,386 @@
+import { dict } from "std/collections"
+import { HttpReply, httpJson, httpText } from "std/http"
+import { jsonValue, readJson } from "std/json"
+import { len, replace, trim } from "std/str"
+import { uuid } from "std/crypto"
+import { isoFromMillis } from "std/time"
+import { ClientReply, Plugin, PluginClient, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { currentMillis, jsonColumn, memberAccess, timeOrNull } from "./auth"
+import { orgCarbon } from "./carbon"
+import { CostView, viewOf } from "./cost_rows"
+import { findRow, rowsOrLog } from "./found"
+import { seriesBetween } from "./metrics"
+import { grants } from "./permissions"
+import { withResource } from "./provider_call"
+import { Answer, Outcome, answered, newStopper, refusedAnswer, runSandbox } from "./sandbox"
+import { planOf } from "./team"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { fetchFor } from "./workflow_ai"
+import { Run, answerRun } from "./workflow_host"
+import { closeStreams, newStreams } from "./workflow_ssh"
+import { checkSource, orgPlugins, typingsInput, writeTypings } from "./workflow_types"
+import { runCostQueryEngine } from "./domains/wave3_costs_core"
+
+// Graphs that customers write as code. The code runs in the same sandbox as
+// workflows, but may only read, and does so as whoever last saved it.
+
+const LONGEST_NAME = 120
+const LONGEST_DESCRIPTION = 500
+const LONGEST_SOURCE = 131072
+const MOST_RESOURCES = 500
+const MOST_KEYS = 200
+const MOST_FETCHES = 250
+const RENDER_MS = 120000
+
+func nothing() Json { return jsonValue(null) }
+
+// Why this organization may not use a paid feature, or "".
+export func needsPlan(services: ApiServices, orgId: string, feature: string) string {
+    plan := planOf(services, orgId)
+    if plan.paid { return "" }
+    return plan.reason == "inactive" ? feature + " needs an active plan. This organization's subscription is " + plan.status + ". Reactivate it under Settings → Billing." : feature + " is available on the paid plan. Upgrade under Settings → Billing."
+}
+
+export func graphOf(services: ApiServices, orgId: string, id: string) Json {
+    return findRow(services.db, "SELECT * FROM custom_graphs WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(id), jsonValue(orgId)]).row
+}
+
+func orNull(value: Json) Json { return value.present() ? value : nothing() }
+
+func whole(row: Json) Json {
+    return Json {
+        id: row.get("id"), organizationId: row.get("organization_id"), name: row.get("name"), description: orNull(row.get("description")), source: row.get("source"),
+        createdByUserId: orNull(row.get("created_by_user_id")), sourceAuthorUserId: orNull(row.get("source_author_user_id")),
+        deletedAt: timeOrNull(row, "deleted_at"), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at")
+    }
+}
+
+func brief(row: Json) Json {
+    return Json { id: row.get("id"), name: row.get("name"), description: orNull(row.get("description")), createdAt: timeOrNull(row, "created_at"), updatedAt: timeOrNull(row, "updated_at") }
+}
+
+// What is wrong with the kinds of value given, or "".
+func wrongKind(body: Json) string {
+    if body.get("name").exists() && body.get("name").kind() != "string" { return "name must be a string." }
+    if body.get("description").present() && body.get("description").kind() != "string" { return "description must be a string or null." }
+    return body.get("source").exists() && body.get("source").kind() != "string" ? "source must be a string." : ""
+}
+
+func wrongSize(body: Json) string {
+    if body.get("name").exists() && (trim(body.text("name")) == "" || len(body.text("name")) > LONGEST_NAME) { return "name must be 1–" + LONGEST_NAME + " characters." }
+    if len(body.text("description")) > LONGEST_DESCRIPTION { return "description is limited to " + LONGEST_DESCRIPTION + " characters." }
+    return len(body.text("source")) > LONGEST_SOURCE ? "source is limited to " + LONGEST_SOURCE + " bytes." : ""
+}
+
+func described(body: Json) Json { return trim(body.text("description")) != "" ? jsonValue(trim(body.text("description"))) : nothing() }
+
+// ---------------------------------------------------------------------------
+// What the code may ask for
+// ---------------------------------------------------------------------------
+
+func costsFor(view: CostView, services: ApiServices, query: Json) Answer {
+    out := runCostQueryEngine(view, query.merge(Json { comparePreviousPeriod: false, forecast: false }), currentMillis(services) / 1000)
+    if !out.valid { return refusedAnswer(out.errorMessage != "" ? out.errorMessage : "The cost query could not be run.") }
+    said := out.response
+    mixed := said.rows("currencies").length > 1
+    var series: Json[] = []
+    for s in said.rows("series") {
+        tail := mixed ? " (" + s.text("currency") + ")" : ""
+        key := s.text("key") != "" ? s.text("key") : s.text("label")
+        label := s.text("label") != "" ? s.text("label") : s.text("key")
+        var points: Json[] = []
+        for p in s.rows("points") { points.push(Json { x: p.get("bucket"), y: p.get("amount") }) }
+        series.push(Json { key: (key != "" ? key : "total") + tail, label: (label != "" ? label : "Total") + tail, currency: s.get("currency"), points })
+    }
+    return answered(Json { series, totals: said.get("totals"), currencies: said.get("currencies") })
+}
+
+func resourcesFor(services: ApiServices, orgId: string, filter: Json) Answer {
+    var where = "r.organization_id = $1 AND r.deleted_at IS NULL"
+    var args: Json[] = [jsonValue(orgId)]
+    for one in [["pluginId", "plugin_id"], ["resourceTypeId", "resource_type_id"], ["accountId", "account_id"]] {
+        if filter.text(one[0]) == "" { continue }
+        args.push(filter.get(one[0]))
+        where = where + " AND r." + one[1] + " = $" + args.length
+    }
+    if filter.text("search") != "" {
+        args.push(jsonValue("%" + replace(replace(replace(filter.text("search"), "\\", "\\\\"), "%", "\\%"), "_", "\\_") + "%"))
+        where = where + " AND LOWER(r.display_name) LIKE LOWER($" + args.length + ") ESCAPE '\\'"
+    }
+    var out: Json[] = []
+    for row in rowsOrLog(services.db, "[graphs] resources", "SELECT r.id, r.display_name, r.plugin_id, r.resource_type_id, r.account_id, a.display_name AS account_name FROM resources r JOIN accounts a ON a.id = r.account_id WHERE " + where + " ORDER BY r.display_name LIMIT " + MOST_RESOURCES, args) {
+        out.push(Json { id: row.get("id"), displayName: row.get("display_name"), pluginId: row.get("plugin_id"), resourceTypeId: row.get("resource_type_id"), accountId: row.get("account_id"), accountName: row.get("account_name").present() ? row.get("account_name") : row.get("account_id") })
+    }
+    return answered(jsonValue(out))
+}
+
+func readingsFor(services: ApiServices, orgId: string, id: string, range: Json) Answer {
+    row := findRow(services.db, "SELECT id, plugin_id, resource_type_id, account_id, parent_resource_id FROM resources WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(id), jsonValue(orgId)]).row
+    if !row.present() { return refusedAnswer("Resource not found: " + id) }
+    kept := seriesBetween(services.db, orgId, id, range.num("startMs"), range.num("endMs"))
+    if kept.length > 0 { return answered(jsonValue(kept)) }
+    said := withResource(services, orgId, row.text("account_id"), row.text("plugin_id"), row.text("parent_resource_id"), (_plugin: Plugin, client: PluginClient) => {
+        if client.fetchMetricSeries == null { return ClientReply.Void }
+        ask := client.fetchMetricSeries
+        return ask(Json { resourceTypeId: row.get("resource_type_id"), resourceId: id, accountId: row.get("account_id"), startMs: range.get("startMs"), endMs: range.get("endMs") })
+    })
+    var out: Json[] = []
+    if replyOk(said) {
+        value := replyJson(said)
+        for s in value.kind() == "array" ? value.list() : value.rows("series") {
+            var points: Json[] = []
+            for p in s.rows("points") { points.push(Json { timestamp: p.get("timestamp"), value: p.get("value") }) }
+            one := Json { label: s.get("label"), points }
+            out.push(s.get("unit").present() ? one.set("unit", s.get("unit")) : one)
+        }
+    }
+    return answered(jsonValue(out))
+}
+
+func dataFor(services: ApiServices, orgId: string, graphId: string, method: string, key: string, value: Json) Answer {
+    db := services.db
+    mine := [jsonValue(orgId), jsonValue(graphId)]
+    one := [jsonValue(orgId), jsonValue(graphId), jsonValue(key)]
+    if method == "dataList" {
+        var keys: Json[] = []
+        for row in rowsOrLog(db, "[graphs] data", "SELECT key FROM custom_graph_data WHERE organization_id = $1 AND graph_id = $2 ORDER BY key", mine) { keys.push(row.get("key")) }
+        return answered(jsonValue(keys))
+    }
+    if method == "dataGet" {
+        row := findRow(db, "SELECT value FROM custom_graph_data WHERE organization_id = $1 AND graph_id = $2 AND key = $3", one).row
+        return answered(row.present() ? jsonColumn(row, "value") : nothing())
+    }
+    if method == "dataDelete" {
+        _gone := findRow(db, "DELETE FROM custom_graph_data WHERE organization_id = $1 AND graph_id = $2 AND key = $3 RETURNING id", one)
+        return answered(nothing())
+    }
+    held := findRow(db, "SELECT COUNT(*) AS n, COUNT(CASE WHEN key = $3 THEN 1 END) AS same FROM custom_graph_data WHERE organization_id = $1 AND graph_id = $2", one).row
+    if held.num("same") == 0 && held.num("n") >= MOST_KEYS { return refusedAnswer("graph.data: a graph may store at most " + MOST_KEYS + " keys.") }
+    at := jsonValue(isoFromMillis(currentMillis(services)))
+    kept := findRow(
+        db, "INSERT INTO custom_graph_data (id, organization_id, graph_id, key, value, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6) ON CONFLICT (graph_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at RETURNING id",
+        [jsonValue(uuid()), jsonValue(orgId), jsonValue(graphId), jsonValue(key), jsonValue(value.encode()), at]
+    )
+    return kept.problem != "" ? refusedAnswer("graph.data: the value could not be saved.") : answered(nothing())
+}
+
+// The infrastructure calls a graph may make, and which of its three rights
+// each one needs. Everything else is refused, whatever the sandbox says.
+func actionOf(method: string) string {
+    return match method {
+        "listPlugins" => "read",
+        "listResources" => "read",
+        "getResource" => "read",
+        "resolveOutput" => "read",
+        "getLogs" => "read",
+        "describe" => "read",
+        "getManifest" => "read",
+        "metricSeries" => "read",
+        "listStorageObjects" => "storage",
+        "readStorageObject" => "storage",
+        "query" => "execute",
+        "kvList" => "execute",
+        "kvGet" => "execute",
+        "nosql" => "execute",
+        "sshExec" => "execute",
+        "sshProbe" => "execute",
+        "sshStreamStart" => "execute",
+        "sshStreamRead" => "execute",
+        "sshStreamClose" => "execute",
+        _ => "",
+    }
+}
+
+func refusedAction(permissions: string[], action: string) string {
+    needed := action == "read" ? "resources:read" : (action == "storage" ? "storage:read" : "resources:execute")
+    if grants(permissions, needed) { return "" }
+    return "infra.* denied: the author of this graph does not hold the \"" + needed + "\" permission (infrastructure access runs with the author's role, not the viewer's). Someone with the permission can re-save the graph to become its author."
+}
+
+export func drawGraph(services: ApiServices, view: CostView, orgId: string, row: Json, asked: Json) Json {
+    graphId := row.text("id")
+    author := row.text("source_author_user_id")
+    var permissions: string[] = []
+    if author != "" { permissions = memberAccess(services, orgId, author, false).permissions }
+    // Already checked against the author by the time anything reaches this.
+    run := Run {
+        services, orgId, workflowId: graphId, runId: "", name: row.text("name"), source: "graph",
+        permissions: ["accounts:read", "resources:read", "secrets:read", "storage:read", "resources:execute"], stopper: newStopper(), streams: newStreams(),
+        fetches: 0, asks: 0, costRows: 0, metricValues: 0, interactive: false, prompt: (_spec: Json) => refusedAnswer("infra.prompt() is not available in a custom graph."), line: (_line: number) => {}
+    }
+    answer := (target: string, method: string, a: Json[]) => {
+        first := a.length > 0 ? a[0] : nothing()
+        if target == "infra" {
+            action := actionOf(method)
+            if author == "" || action == "" { return refusedAnswer("infra.* denied: \"" + method + "\" is not available in a custom graph.") }
+            no := refusedAction(permissions, action)
+            if no != "" { return refusedAnswer(no) }
+            if method == "readStorageObject" { return refusedAnswer("storage.get() is not available in a custom graph yet; list with storage.list() or fetch the object over HTTP.") }
+            return answerRun(run, method, a)
+        }
+        if method == "queryCosts" { return costsFor(view, services, first) }
+        if method == "carbonEstimate" { return answered(orgCarbon(services, orgId, first.asNum())) }
+        if method == "listResources" { return resourcesFor(services, orgId, first) }
+        if method == "metricSeries" { return readingsFor(services, orgId, first.asText(), a.length > 1 ? a[1] : Json {}) }
+        if method == "dataGet" || method == "dataSet" || method == "dataDelete" || method == "dataList" { return dataFor(services, orgId, graphId, method, first.asText(), a.length > 1 ? a[1] : nothing()) }
+        if method == "fetch" {
+            run.fetches = run.fetches + 1
+            return run.fetches > MOST_FETCHES ? refusedAnswer("This graph has made its maximum of " + MOST_FETCHES + " fetch() calls.") : fetchFor(services, first)
+        }
+        return refusedAnswer("The operation \"" + method + "\" is not available in a custom graph.")
+    }
+    var job = Json { source: row.get("source"), refused: Json { read: refusedAction(permissions, "read"), storage: refusedAction(permissions, "storage"), execute: refusedAction(permissions, "execute") } }.set("do", jsonValue("graph"))
+    if author != "" { job = job.set("accountsTree", jsonValue(orgPlugins(services, orgId))) }
+    for key in ["controls", "button", "trigger"] { if asked.get(key).present() { job = job.set(key, asked.get(key)) } }
+    began := currentMillis(services)
+    out := runSandbox(job, run.stopper, RENDER_MS, answer, (_entry: Json) => {})
+    closeStreams(run.streams)
+    ended := currentMillis(services)
+    var logs: Json[] = []
+    if out.problem != "" { return Json { ok: false, spec: nothing(), logs, renderedAt: isoFromMillis(ended), durationMs: ended - began }.set("error", jsonValue(out.problem)) }
+    for l in out.value.rows("logs") { logs.push(Json { level: l.text("level") == "warn" || l.text("level") == "error" ? l.text("level") : "info", message: l.get("message") }) }
+    said := out.value.get("error").get("message")
+    return Json { ok: out.value.text("status") == "success", spec: orNull(out.value.get("spec")), logs, renderedAt: isoFromMillis(out.value.num("finishedAt")), durationMs: out.value.get("durationMs") }.set("error", orNull(said))
+}
+
+func infraFor(services: ApiServices, orgId: string) Json {
+    var none: Json[] = []
+    return typingsInput(services, orgId, false).merge(Json { metrics: none, interactive: false, costs: false, readOnly: true })
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+func missing(id: string) HttpReply { return jsonError(404, "Custom graph not found: " + id) }
+
+func create(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    body := ctx.bodyJson
+    kind := wrongKind(body)
+    if kind != "" { return jsonError(400, kind) }
+    unpaid := needsPlan(ctx.services, orgId, "Custom graphs")
+    if unpaid != "" { return jsonError(402, unpaid) }
+    size := wrongSize(body)
+    if size != "" { return jsonError(400, size) }
+    if trim(body.text("name")) == "" { return jsonError(400, "name is required.") }
+    at := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    author := ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : nothing()
+    made := findRow(
+        ctx.db, "INSERT INTO custom_graphs (id, organization_id, name, description, source, created_by_user_id, source_author_user_id, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $7) RETURNING *",
+        [jsonValue(uuid()), jsonValue(orgId), jsonValue(trim(body.text("name"))), described(body), jsonValue(body.text("source")), author, at]
+    )
+    if !made.row.present() { return jsonError(500, "The custom graph could not be saved") }
+    return httpJson(201, whole(made.row), Json {})
+}
+
+func update(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "id")
+    body := ctx.bodyJson
+    kind := wrongKind(body)
+    if kind != "" { return jsonError(400, kind) }
+    unpaid := needsPlan(ctx.services, orgId, "Custom graphs")
+    if unpaid != "" { return jsonError(402, unpaid) }
+    size := wrongSize(body)
+    if size != "" { return jsonError(400, size) }
+    row := graphOf(ctx.services, orgId, id)
+    if !row.present() { return missing(id) }
+    newSource := body.get("source").exists()
+    saved := findRow(
+        ctx.db, "UPDATE custom_graphs SET name = $1, description = $2, source = $3, source_author_user_id = $4, updated_at = $5 WHERE id = $6 RETURNING *",
+        [
+            body.get("name").exists() ? jsonValue(trim(body.text("name"))) : row.get("name"),
+            body.get("description").exists() ? described(body) : orNull(row.get("description")),
+            newSource ? body.get("source") : row.get("source"),
+            newSource ? (ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : nothing()) : orNull(row.get("source_author_user_id")),
+            jsonValue(isoFromMillis(currentMillis(ctx.services))), jsonValue(id)
+        ]
+    )
+    if !saved.row.present() { return jsonError(500, "The custom graph could not be saved") }
+    return httpJson(200, whole(saved.row), Json {})
+}
+
+func remove(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    id := paramOf(ctx, "id")
+    row := graphOf(ctx.services, orgId, id)
+    if !row.present() { return missing(id) }
+    at := jsonValue(isoFromMillis(currentMillis(ctx.services)))
+    gone := findRow(ctx.db, "UPDATE custom_graphs SET deleted_at = $1 WHERE id = $2 RETURNING id", [at, jsonValue(id)])
+    if gone.problem != "" { return jsonError(500, "The custom graph could not be deleted") }
+    for widget in rowsOrLog(ctx.db, "[graphs] widgets", "SELECT id, config FROM dashboard_widgets WHERE organization_id = $1 AND kind = 'custom_graph' AND deleted_at IS NULL", [jsonValue(orgId)]) {
+        if jsonColumn(widget, "config").text("graphId") == id { _w := findRow(ctx.db, "UPDATE dashboard_widgets SET deleted_at = $1 WHERE id = $2 RETURNING id", [at, widget.get("id")]) }
+    }
+    _data := rowsOrLog(ctx.db, "[graphs] data", "DELETE FROM custom_graph_data WHERE organization_id = $1 AND graph_id = $2 RETURNING id", [jsonValue(orgId), jsonValue(id)])
+    return httpJson(200, Json { ok: true }, Json {})
+}
+
+func route(method: string, tail: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) Route {
+    return Route { method, pattern: "/api/org/:orgId/custom-graphs" + tail, auth: "org", permission, handler }
+}
+
+export func customGraphRoutes() Route[] {
+    return [
+        route("GET", "", "dashboards:read", (ctx: RouteContext) => {
+            var out: Json[] = []
+            for row in rowsOrLog(ctx.db, "[graphs] list", "SELECT * FROM custom_graphs WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY name", [jsonValue(paramOf(ctx, "orgId"))]) { out.push(brief(row)) }
+            return httpJson(200, jsonValue(out), Json {})
+        }),
+        route("POST", "", "dashboards:write", (ctx: RouteContext) => create(ctx)),
+        route("POST", "/check", "dashboards:read", (ctx: RouteContext) => {
+            if ctx.bodyJson.get("source").kind() != "string" { return jsonError(400, "source is required") }
+            out := checkSource(ctx.bodyJson.text("source"), infraFor(ctx.services, paramOf(ctx, "orgId")), true)
+            return out.problem != "" ? jsonError(503, out.problem) : httpJson(200, out.value, Json {})
+        }),
+        route("GET", "/typings", "dashboards:read", (ctx: RouteContext) => {
+            out := writeTypings(infraFor(ctx.services, paramOf(ctx, "orgId")), true)
+            return out.problem != "" ? jsonError(503, out.problem) : httpText(200, out.value.asText(), Json { "content-type": "text/plain; charset=UTF-8" })
+        }),
+        route("GET", "/:id", "dashboards:read", (ctx: RouteContext) => {
+            row := graphOf(ctx.services, paramOf(ctx, "orgId"), paramOf(ctx, "id"))
+            return row.present() ? httpJson(200, whole(row), Json {}) : jsonError(404, "Not found")
+        }),
+        route("PUT", "/:id", "dashboards:write", (ctx: RouteContext) => update(ctx)),
+        route("DELETE", "/:id", "dashboards:write", (ctx: RouteContext) => remove(ctx)),
+        route("POST", "/:id/render", "dashboards:read", (ctx: RouteContext) => {
+            orgId := paramOf(ctx, "orgId")
+            unpaid := needsPlan(ctx.services, orgId, "Custom graphs")
+            if unpaid != "" { return jsonError(402, unpaid) }
+            row := graphOf(ctx.services, orgId, paramOf(ctx, "id"))
+            if !row.present() { return missing(paramOf(ctx, "id")) }
+            return httpJson(200, drawGraph(ctx.services, viewOf(ctx, orgId), orgId, row, ctx.bodyJson.kind() == "object" ? ctx.bodyJson : Json {}), Json {})
+        })
+    ]
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func a_graph_remembers_what_it_stored() {
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        services := ApiServices { db, production: false, encryptionKey: "", sessionSecret: "", adminEmails: [], baseUrl: "https://app.test", hostServices: HostServices {}, nowSec: () => 1768550400 }
+        assertEq(dataFor(services, "o", "g", "dataSet", "k", Json { n: 1 }).problem, "")
+        assertEq(dataFor(services, "o", "g", "dataSet", "k", Json { n: 2 }).problem, "")
+        assertEq(dataFor(services, "o", "g", "dataGet", "k", jsonValue(null)).value.num("n"), 2)
+        // Another graph's data is not this one's.
+        assertEq(dataFor(services, "o", "h", "dataGet", "k", jsonValue(null)).value.present(), false)
+        assertEq(dataFor(services, "o", "g", "dataList", "", jsonValue(null)).value.encode(), "[\"k\"]")
+        assertEq(dataFor(services, "o", "g", "dataDelete", "k", jsonValue(null)).problem, "")
+        assertEq(dataFor(services, "o", "g", "dataList", "", jsonValue(null)).value.encode(), "[]")
+    }
+
+    [test]
+    func a_graph_may_only_read() {
+        for method in ["createResource", "updateResource", "deleteResource", "applyManifest", "kvPut", "kvDelete", "sftpPut", "sftpDelete", "writeCosts", "publish", "ai", "page"] { assertEq(actionOf(method), "") }
+        assert(refusedAction(["resources:read"], "execute") != "")
+        assertEq(refusedAction(["resources:read"], "read"), "")
+    }
+}

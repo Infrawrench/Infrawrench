@@ -1,0 +1,106 @@
+import { embed } from "std/embed"
+import { dict } from "std/collections"
+import { ClientReply, HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createHoneycombClient } from "./client"
+import { parseHoneycombStatusFeed } from "./status_feed"
+import { honeycombTerraformExport, mapHoneycombTerraformResource } from "./terraform"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    extra := dict<async (args: Json[]) => ClientReply>()
+    extra.put("terraformExport", (_args: Json[]) => ClientReply.Ok(honeycombTerraformExport()))
+    extra.put("mapResource", (args: Json[]) => {
+        resource := args.length > 0 ? args[0] : Json {}
+        return ClientReply.Ok(mapHoneycombTerraformResource(resource))
+    })
+
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createHoneycombClient(creds, services, types),
+        testCredentials: testCredentials(),
+        parseStatusFeed: (body: string) => parseHoneycombStatusFeed(body),
+        extra
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, replyOk, replyJson, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+    import { makeMockHttp } from "../../test_helpers"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "honeycomb")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected at least one resource type")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "honeycomb manifest should be valid")
+        assertEq(manifestCheck.rows("errors").length, 0)
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "{\"id\":\"env_1\",\"team\":{\"slug\":\"test-team\",\"name\":\"Test Team\"},\"environment\":{\"slug\":\"prod\",\"name\":\"Production\"},\"data\":[],\"links\":{}}"
+        })
+        match p.createClient(Json {}, mock.services) {
+            null => assert(true),
+            _ => fail("expected null client for empty credentials")
+        }
+        match p.createClient(p.testCredentials ?? Json {}, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                sample := Json {
+                    id: "acc_1:" + firstTypeId + ":env_1",
+                    pluginId: "honeycomb",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    externalId: "env_1",
+                    displayName: "Production",
+                    name: "Production",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }
+                detailReply := client.renderDetail(sample)
+                assert(replyOk(detailReply), "renderDetail should succeed")
+                assertEq(replyJson(detailReply).kind(), "object")
+
+                listReply := client.listResources(firstTypeId, "acc_1")
+                assert(replyOk(listReply), "listResources(environment) should succeed")
+                assertEq(replyJson(listReply).kind(), "array")
+            },
+            _ => fail("expected PluginClient")
+        }
+    }
+
+    [test]
+    func status_feed_parsing() {
+        p := plugin()
+        parseFeed := p.parseStatusFeed
+        assert(parseFeed != null, "honeycomb should define parseStatusFeed")
+        if parseFeed != null {
+            emptyIncidents := parseFeed("{\"incidents\":[]}")
+            assertEq(emptyIncidents.length, 0)
+        }
+    }
+}

@@ -1,0 +1,786 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    split, join, len, substring, lastIndexOf, endsWith, stripSuffix, toUpper, toBase64
+} from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { dict } from "std/collections"
+import {
+    joinSubtitle,
+    labeledFieldItems,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+
+export func metricsDefaultRangeMs() number {
+    return 30 * 24 * 60 * 60 * 1000
+}
+
+func stashedList(resource: Json, key: string) Json[] {
+    raw := resource.get("resolvedOutputs").text(key)
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func refreshAction() Json {
+    return Json {
+        kind: "action",
+        label: "Refresh",
+        action: Json { "type": "refresh-resource" }
+    }
+}
+
+func overviewSection(resource: Json, resourceTypes: Json[], title: string) Json {
+    rawItems := labeledFieldItems(resource.get("fields"), resourceTypes, resource.text("resourceTypeId"))
+    var items: Json[] = []
+    for item in rawItems {
+        if endsWith(item.text("key"), " ID") {
+            items.push(item.set("copyable", jsonValue(true)))
+        } else {
+            items.push(item)
+        }
+    }
+    return Json {
+        kind: "section",
+        title,
+        children: [Json { kind: "key-value-list", items }]
+    }
+}
+
+func pluginAction(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func promptAction(label: string, command: string, title: string, fields: Json[], danger: bool, description: string) Json {
+    submitLabel := stripSuffix(label, "…")
+    var act = Json {
+        "type": "prompt-nosql-command",
+        command,
+        title,
+        fields,
+        submitLabel
+    }
+    if description != "" { act = act.set("description", jsonValue(description)) }
+    if danger { act = act.set("danger", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func pickerField(key: string, label: string, options: Json[]) Json {
+    var policies: Json[] = []
+    for o in options {
+        var p = Json { id: o.text("id"), label: o.text("label") }
+        if o.text("description") != "" { p = p.set("description", jsonValue(o.text("description"))) }
+        if o.text("category") != "" { p = p.set("category", jsonValue(o.text("category"))) }
+        policies.push(p)
+    }
+    return Json {
+        key,
+        label,
+        kind: "policy-picker",
+        required: true,
+        policies
+    }
+}
+
+func listTableSection(title: string, columnLabel: string, rows: string[]) Json {
+    var tableRows: Json[] = []
+    for v in rows {
+        tableRows.push(Json { cells: Json { v } })
+    }
+    return Json {
+        kind: "section",
+        title: title + " (" + rows.length + ")",
+        children: [
+            Json {
+                kind: "table",
+                columns: [Json { key: "v", label: columnLabel }],
+                rows: tableRows
+            }
+        ]
+    }
+}
+
+export func statusOf(resource: Json) Json {
+    f := resource.get("fields")
+    typeId := resource.text("resourceTypeId")
+    if typeId == "user" {
+        if f.flag("blocked") { return Json { status: "error", label: "Blocked" } }
+        if !f.flag("emailVerified") { return Json { status: "degraded", label: "Email unverified" } }
+        return Json { status: "healthy" }
+    }
+    if typeId == "action" {
+        s := f.text("status")
+        if s == "failed" { return Json { status: "error", label: "Build failed" } }
+        if s == "building" || s == "pending" || s == "retrying" {
+            return Json { status: "provisioning", label: s }
+        }
+        if !f.flag("deployed") { return Json { status: "degraded", label: "Not deployed" } }
+        if !f.flag("allChangesDeployed") { return Json { status: "degraded", label: "Undeployed changes" } }
+        return Json { status: "healthy" }
+    }
+    if typeId == "log-stream" {
+        s := f.text("status")
+        if s == "suspended" { return Json { status: "error", label: "Suspended" } }
+        if s == "paused" { return Json { status: "degraded", label: "Paused" } }
+        return Json { status: "healthy" }
+    }
+    if typeId == "custom-domain" {
+        s := f.text("status")
+        if s == "ready" { return Json { status: "healthy" } }
+        if s == "failed" { return Json { status: "error", label: "Failed" } }
+        return Json { status: "provisioning", label: "Pending verification" }
+    }
+    return Json { status: "healthy" }
+}
+
+func makeStatusDot(st: Json) Json {
+    var dot = Json { kind: "status-dot", status: st.text("status") }
+    if st.text("label") != "" { dot = dot.set("label", jsonValue(st.text("label"))) }
+    return dot
+}
+
+export func renderAuth0SidebarItem(resource: Json) Json {
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: makeStatusDot(statusOf(resource))
+    }
+}
+
+func dashboardAction(domain: string, path: string) Json {
+    parts := split(domain, ".")
+    tenant := parts.length > 0 ? parts[0] : ""
+    region := parts.length > 1 ? parts[1] : "us"
+    regionPart := testPattern("^[a-z]{2}$", "", region) ? region : "us"
+    return Json {
+        kind: "action",
+        label: "Open in Auth0",
+        action: Json {
+            "type": "open-url",
+            url: "https://manage.auth0.com/dashboard/" + regionPart + "/" + tenant + path
+        }
+    }
+}
+
+func formatPermissionLabel(gid: string) string {
+    bar := lastIndexOf(gid, "|")
+    if bar < 0 { return gid + " ()" }
+    return substring(gid, bar + 1, len(gid)) + " (" + substring(gid, 0, bar) + ")"
+}
+
+func buildDetail(resource: Json, domain: string, resourceTypes: Json[]) Json {
+    f := resource.get("fields")
+    outputs := resource.get("resolvedOutputs")
+    id := resource.text("externalId")
+    typeId := resource.text("resourceTypeId")
+    title := resource.text("displayName")
+    statusDot := makeStatusDot(statusOf(resource))
+
+    if typeId == "tenant" {
+        return Json {
+            title,
+            status: statusDot,
+            subtitle: joinSubtitle(["Auth0 tenant", f.text("domain"), toUpper(f.text("region"))]),
+            sections: [overviewSection(resource, resourceTypes, "Tenant")],
+            logs: Json { defaultTailLines: 100 },
+            settingsEditor: Json {
+                tabLabel: "Security",
+                description: "Attack protection and tenant flags. Changes apply immediately to every application."
+            },
+            headerActions: [refreshAction(), dashboardAction(domain, "/")]
+        }
+    }
+
+    if typeId == "application" {
+        return Json {
+            title,
+            status: statusDot,
+            subtitle: joinSubtitle(["Application", f.text("appType")]),
+            sections: [overviewSection(resource, resourceTypes, "Application")],
+            logs: Json { defaultTailLines: 100 },
+            headerActions: [
+                refreshAction(),
+                pluginAction(
+                    "Rotate secret",
+                    "rotate-secret",
+                    "Issue a new client secret? The current one stops working immediately.",
+                    "Client secret rotated.",
+                    true
+                ),
+                dashboardAction(domain, "/applications/" + id + "/settings")
+            ]
+        }
+    }
+
+    if typeId == "api" {
+        scopes := stashedList(resource, "__scopes__")
+        var scopeRows: Json[] = []
+        var scopeValues: string[] = []
+        for s in scopes {
+            val := s.text("value")
+            scopeValues.push(val)
+            scopeRows.push(Json {
+                cells: Json {
+                    value: val,
+                    description: s.text("description")
+                }
+            })
+        }
+        var headerActions: Json[] = [refreshAction()]
+        if !f.flag("isSystem") {
+            headerActions.push(promptAction(
+                "Edit permissions…",
+                "set-scopes",
+                "Permissions (scopes)",
+                [
+                    Json {
+                        key: "scopes",
+                        label: "Permissions",
+                        kind: "string-list",
+                        required: false,
+                        addLabel: "+ Add permission",
+                        defaultValue: join(scopeValues, ",")
+                    }
+                ],
+                false,
+                "Replaces the API's permission list. Removing one also removes it from every role."
+            ))
+        }
+        return Json {
+            title,
+            status: statusDot,
+            subtitle: joinSubtitle(["API", f.text("identifier")]),
+            sections: [
+                overviewSection(resource, resourceTypes, "API"),
+                Json {
+                    kind: "section",
+                    title: "Permissions (" + scopes.length + ")",
+                    children: [
+                        Json {
+                            kind: "table",
+                            columns: [
+                                Json { key: "value", label: "Permission", mono: true },
+                                Json { key: "description", label: "Description" }
+                            ],
+                            rows: scopeRows
+                        }
+                    ]
+                }
+            ],
+            headerActions
+        }
+    }
+
+    if typeId == "connection" {
+        enabledJson := stashedList(resource, "__enabledClients__")
+        clients := stashedList(resource, "__clientOptions__")
+        names := dict<string>()
+        for c in clients {
+            names.put(c.text("id"), c.text("label"))
+        }
+        onSet := dict<bool>()
+        var enabledIds: string[] = []
+        for e in enabledJson {
+            eid := e.asText()
+            enabledIds.push(eid)
+            onSet.put(eid, true)
+        }
+        var offClients: Json[] = []
+        for c in clients {
+            if !onSet.has(c.text("id")) {
+                offClients.push(c)
+            }
+        }
+        var actions: Json[] = [refreshAction()]
+        if offClients.length > 0 {
+            actions.push(promptAction(
+                "Enable for apps…",
+                "enable-clients",
+                "Enable this connection for applications",
+                [pickerField("clients", "Applications", offClients)],
+                false,
+                ""
+            ))
+        }
+        if enabledIds.length > 0 {
+            var enabledOpts: Json[] = []
+            for eid in enabledIds {
+                enabledOpts.push(Json { id: eid, label: names.getOr(eid, eid) })
+            }
+            actions.push(promptAction(
+                "Disable for apps…",
+                "disable-clients",
+                "Disable this connection for applications",
+                [pickerField("clients", "Applications", enabledOpts)],
+                true,
+                ""
+            ))
+        }
+        var enabledNames: string[] = []
+        for eid in enabledIds {
+            enabledNames.push(names.getOr(eid, eid))
+        }
+        connStatus := outputs.text("__status__")
+        finalStatus := connStatus == "offline"
+            ? Json { kind: "status-dot", status: "error", label: "Offline" }
+            : statusDot
+        return Json {
+            title,
+            status: finalStatus,
+            subtitle: joinSubtitle(["Connection", f.text("strategy")]),
+            sections: [
+                overviewSection(resource, resourceTypes, "Connection"),
+                listTableSection("Enabled applications", "Application", enabledNames)
+            ],
+            logs: Json { defaultTailLines: 100 },
+            headerActions: actions
+        }
+    }
+
+    if typeId == "user" {
+        roles := stashedList(resource, "__roles__")
+        options := stashedList(resource, "__roleOptions__")
+        hasRole := dict<bool>()
+        var roleLabels: string[] = []
+        for r in roles {
+            hasRole.put(r.text("id"), true)
+            roleLabels.push(r.text("label"))
+        }
+        blocked := f.flag("blocked")
+        var actions: Json[] = [
+            refreshAction(),
+            blocked
+                ? pluginAction("Unblock", "unblock", "", "User unblocked.", false)
+                : pluginAction(
+                    "Block",
+                    "block",
+                    "Block this user? They cannot sign in until unblocked.",
+                    "User blocked.",
+                    true
+                )
+        ]
+        if !f.flag("emailVerified") {
+            actions.push(pluginAction(
+                "Send verification email",
+                "send-verification",
+                "",
+                "Verification email queued.",
+                false
+            ))
+        }
+        actions.push(pluginAction(
+            "Reset MFA",
+            "reset-mfa",
+            "Delete every authentication method this user enrolled?",
+            "MFA reset.",
+            true
+        ))
+        var addable: Json[] = []
+        for o in options {
+            if !hasRole.has(o.text("id")) {
+                addable.push(o)
+            }
+        }
+        if addable.length > 0 {
+            actions.push(promptAction(
+                "Assign roles…",
+                "assign-roles",
+                "Assign roles",
+                [pickerField("roles", "Roles", addable)],
+                false,
+                ""
+            ))
+        }
+        if roles.length > 0 {
+            actions.push(promptAction(
+                "Remove roles…",
+                "remove-roles",
+                "Remove roles",
+                [pickerField("roles", "Roles", roles)],
+                true,
+                ""
+            ))
+        }
+        actions.push(dashboardAction(domain, "/users/" + encodeUrlComponent(toBase64(id))))
+        return Json {
+            title,
+            status: statusDot,
+            subtitle: joinSubtitle(["User", f.text("connection")]),
+            sections: [
+                overviewSection(resource, resourceTypes, "User"),
+                listTableSection("Roles", "Role", roleLabels)
+            ],
+            logs: Json { defaultTailLines: 100 },
+            headerActions: actions
+        }
+    }
+
+    if typeId == "role" {
+        grantedJson := stashedList(resource, "__granted__")
+        options := stashedList(resource, "__permissionOptions__")
+        hasPerm := dict<bool>()
+        var grantedIds: string[] = []
+        var grantedLabels: string[] = []
+        for g in grantedJson {
+            gid := g.asText()
+            grantedIds.push(gid)
+            hasPerm.put(gid, true)
+            grantedLabels.push(formatPermissionLabel(gid))
+        }
+        var addable: Json[] = []
+        for o in options {
+            if !hasPerm.has(o.text("id")) {
+                addable.push(o)
+            }
+        }
+        var actions: Json[] = [refreshAction()]
+        if addable.length > 0 {
+            actions.push(promptAction(
+                "Add permissions…",
+                "add-permissions",
+                "Add API permissions",
+                [pickerField("permissions", "Permissions", addable)],
+                false,
+                ""
+            ))
+        }
+        if grantedIds.length > 0 {
+            var removeOpts: Json[] = []
+            for gid in grantedIds {
+                removeOpts.push(Json { id: gid, label: formatPermissionLabel(gid) })
+            }
+            actions.push(promptAction(
+                "Remove permissions…",
+                "remove-permissions",
+                "Remove API permissions",
+                [pickerField("permissions", "Permissions", removeOpts)],
+                true,
+                ""
+            ))
+        }
+        return Json {
+            title,
+            status: statusDot,
+            subtitle: "Role",
+            sections: [
+                overviewSection(resource, resourceTypes, "Role"),
+                listTableSection("Permissions", "Permission", grantedLabels)
+            ],
+            headerActions: actions
+        }
+    }
+
+    if typeId == "organization" {
+        members := stashedList(resource, "__members__")
+        users := stashedList(resource, "__userOptions__")
+        connections := stashedList(resource, "__connectionOptions__")
+        enabled := stashedList(resource, "__enabledConnections__")
+        clients := stashedList(resource, "__clientOptions__")
+
+        memberIds := dict<bool>()
+        var memberLabels: string[] = []
+        for m in members {
+            memberIds.put(m.text("id"), true)
+            memberLabels.push(m.text("label"))
+        }
+        enabledIds := dict<bool>()
+        var enabledLabels: string[] = []
+        for c in enabled {
+            enabledIds.put(c.text("id"), true)
+            enabledLabels.push(c.text("label"))
+        }
+
+        var actions: Json[] = [refreshAction()]
+        var addable: Json[] = []
+        for u in users {
+            if !memberIds.has(u.text("id")) { addable.push(u) }
+        }
+        if addable.length > 0 {
+            actions.push(promptAction(
+                "Add members…",
+                "add-members",
+                "Add members",
+                [pickerField("users", "Users", addable)],
+                false,
+                ""
+            ))
+        }
+        if members.length > 0 {
+            actions.push(promptAction(
+                "Remove members…",
+                "remove-members",
+                "Remove members",
+                [pickerField("users", "Members", members)],
+                true,
+                ""
+            ))
+        }
+        if clients.length > 0 {
+            var clientField = Json {
+                key: "clientId",
+                label: "Application",
+                kind: "select",
+                required: true,
+                options: clients,
+                defaultValue: clients[0].text("id")
+            }
+            actions.push(promptAction(
+                "Invite…",
+                "invite",
+                "Invite someone to this organization",
+                [
+                    Json { key: "email", label: "Email", kind: "text", required: true },
+                    clientField,
+                    Json {
+                        key: "inviter",
+                        label: "Invited by",
+                        kind: "text",
+                        required: false,
+                        placeholder: "Your name"
+                    }
+                ],
+                false,
+                ""
+            ))
+        }
+        var offConns: Json[] = []
+        for c in connections {
+            if !enabledIds.has(c.text("id")) { offConns.push(c) }
+        }
+        if offConns.length > 0 {
+            actions.push(promptAction(
+                "Enable connection…",
+                "enable-connection",
+                "Enable a connection for this organization",
+                [
+                    Json {
+                        key: "connectionId",
+                        label: "Connection",
+                        kind: "select",
+                        required: true,
+                        options: offConns,
+                        defaultValue: offConns[0].text("id")
+                    },
+                    Json {
+                        key: "autoMembership",
+                        label: "Add users as members on first login",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "false",
+                        options: [
+                            Json { id: "false", label: "No" },
+                            Json { id: "true", label: "Yes" }
+                        ]
+                    }
+                ],
+                false,
+                ""
+            ))
+        }
+        if enabled.length > 0 {
+            actions.push(promptAction(
+                "Disable connection…",
+                "disable-connection",
+                "Disable a connection",
+                [
+                    Json {
+                        key: "connectionId",
+                        label: "Connection",
+                        kind: "select",
+                        required: true,
+                        options: enabled,
+                        defaultValue: enabled[0].text("id")
+                    }
+                ],
+                true,
+                ""
+            ))
+        }
+        return Json {
+            title,
+            status: statusDot,
+            subtitle: joinSubtitle(["Organization", f.text("name")]),
+            sections: [
+                overviewSection(resource, resourceTypes, "Organization"),
+                listTableSection("Members", "Member", memberLabels),
+                listTableSection("Enabled connections", "Connection", enabledLabels)
+            ],
+            logs: Json { defaultTailLines: 100 },
+            headerActions: actions
+        }
+    }
+
+    if typeId == "action" {
+        code := outputs.text("__code__")
+        bound := f.flag("bound")
+        return Json {
+            title,
+            status: statusDot,
+            subtitle: joinSubtitle(["Action", f.text("trigger")]),
+            sections: [
+                overviewSection(resource, resourceTypes, "Action"),
+                Json {
+                    kind: "section",
+                    title: "Code",
+                    children: [
+                        Json {
+                            kind: "text",
+                            variant: "mono",
+                            content: code != "" ? code : "(empty)",
+                            copyable: true
+                        }
+                    ]
+                }
+            ],
+            headerActions: [
+                refreshAction(),
+                promptAction(
+                    "Edit code…",
+                    "edit-code",
+                    "Edit action code",
+                    [
+                        Json {
+                            key: "code",
+                            label: "Code",
+                            kind: "code",
+                            codeLanguage: "javascript",
+                            required: true,
+                            defaultValue: code
+                        },
+                        Json {
+                            key: "deploy",
+                            label: "After saving",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "true",
+                            options: [
+                                Json { id: "true", label: "Deploy the new version" },
+                                Json { id: "false", label: "Save as a draft" }
+                            ]
+                        }
+                    ],
+                    false,
+                    ""
+                ),
+                pluginAction("Deploy", "deploy", "", "Deploy started.", false),
+                bound
+                    ? pluginAction(
+                        "Remove from flow",
+                        "unbind",
+                        "Remove this action from its trigger's flow?",
+                        "Removed from flow.",
+                        true
+                    )
+                    : pluginAction(
+                        "Add to flow",
+                        "bind",
+                        "Add this action to the end of its trigger's flow? Deploy it first.",
+                        "Added to flow.",
+                        false
+                    )
+            ]
+        }
+    }
+
+    if typeId == "log-stream" {
+        s := f.text("status")
+        return Json {
+            title,
+            status: statusDot,
+            subtitle: joinSubtitle(["Log stream", f.text("type")]),
+            sections: [overviewSection(resource, resourceTypes, "Log stream")],
+            headerActions: [
+                refreshAction(),
+                s == "active"
+                    ? pluginAction("Pause", "pause", "", "Stream paused.", false)
+                    : pluginAction(
+                        s == "suspended" ? "Resume (clear suspension)" : "Resume",
+                        "resume",
+                        "",
+                        "Stream resumed.",
+                        false
+                    )
+            ]
+        }
+    }
+
+    if typeId == "custom-domain" {
+        methods := stashedList(resource, "__verification__")
+        errText := outputs.text("__verificationError__")
+        var rows: Json[] = []
+        for m in methods {
+            recName := m.text("domain") != "" ? m.text("domain") : f.text("domain")
+            rows.push(Json {
+                cells: Json {
+                    "type": toUpper(m.text("name")),
+                    name: recName,
+                    value: m.text("record")
+                }
+            })
+        }
+        if f.text("originDomainName") != "" {
+            rows.push(Json {
+                cells: Json {
+                    "type": "CNAME",
+                    name: f.text("domain"),
+                    value: f.text("originDomainName")
+                }
+            })
+        }
+        var dnsChildren: Json[] = [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "type", label: "Type", width: "narrow" },
+                    Json { key: "name", label: "Name", mono: true },
+                    Json { key: "value", label: "Value", mono: true }
+                ],
+                rows
+            }
+        ]
+        if errText != "" {
+            dnsChildren.push(Json { kind: "text", variant: "muted", content: errText })
+        }
+        var actions: Json[] = [refreshAction()]
+        if f.text("status") != "ready" {
+            actions.push(pluginAction("Verify", "verify", "", "Verification requested.", false))
+        }
+        return Json {
+            title,
+            status: statusDot,
+            subtitle: joinSubtitle(["Custom domain", f.text("type")]),
+            sections: [
+                overviewSection(resource, resourceTypes, "Custom domain"),
+                Json {
+                    kind: "section",
+                    title: "DNS records to publish",
+                    children: dnsChildren
+                }
+            ],
+            headerActions: actions
+        }
+    }
+
+    return Json {
+        title,
+        status: statusDot,
+        sections: [overviewSection(resource, resourceTypes, "Resource")],
+        headerActions: [refreshAction()]
+    }
+}
+
+export func renderAuth0Detail(resource: Json, domain: string, resourceTypes: Json[]) Json {
+    return withDetailMetricsCapability(
+        buildDetail(resource, domain, resourceTypes),
+        resourceTypes,
+        resource.text("resourceTypeId"),
+        metricsDefaultRangeMs()
+    )
+}

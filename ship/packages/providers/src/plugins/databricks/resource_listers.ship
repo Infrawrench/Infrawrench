@@ -1,0 +1,1194 @@
+import { jsonValue } from "std/json"
+import {
+    split, contains, stripPrefix, startsWith
+} from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches } from "std/regex"
+import { Dict, slice, concat } from "std/collections"
+import {
+    reportUnreadListPart, requireListPage, listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { dbApi, isAccessRefusal, isForeignCatalogFault, isGone } from "./api"
+
+const VENDOR = "Databricks"
+const MAX_LIST_PAGES = 1000
+const MAX_FAN_OUT_READS = 1000
+const MAX_FAN_OUT_MS = 200000
+
+export func makeResourceId(accountId: string, typeId: string, externalId: string) string {
+    return accountId + ":" + typeId + ":" + externalId
+}
+
+func nowIsoStr() string {
+    return isoFromMillis(now())
+}
+
+func formatTimestamp(val: Json, fallback: string) string {
+    if !val.present() || val.kind() == "null" { return fallback }
+    if val.kind() == "string" {
+        s := val.asText()
+        if s == "" { return fallback }
+        n := parseNumber(s)
+        if !finite(n) { return s }
+        return isoFromMillis(n)
+    }
+    if val.kind() == "number" {
+        return finite(val.asNum()) ? isoFromMillis(val.asNum()) : fallback
+    }
+    return fallback
+}
+
+func hostWithoutScheme(ctx: Json) string {
+    h := ctx.text("host")
+    if startsWith(h, "https://") { return stripPrefix(h, "https://") }
+    if startsWith(h, "http://") { return stripPrefix(h, "http://") }
+    return h
+}
+
+func lastPathSegment(path: string) string {
+    var nonEmpty: string[] = []
+    for p in split(path, "/") {
+        if p != "" { nonEmpty.push(p) }
+    }
+    if nonEmpty.length == 0 { return path }
+    return nonEmpty[nonEmpty.length - 1]
+}
+
+func durationSeconds(val: Json) number {
+    matches := findMatches("^(\\d+(?:\\.\\d+)?)s$", "", val.asText()).list()
+    if matches.length > 0 && matches[0].list().length > 1 {
+        n := parseNumber(matches[0].list()[1].asText())
+        if finite(n) { return n }
+    }
+    return 0
+}
+
+func resourceNameId(val: Json) string {
+    return lastPathSegment(val.asText())
+}
+
+func budgetedApi(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, method: string, path: string, body: Json) Json {
+    budget.put("reads", budget.getOr("reads", 0) + 1)
+    return dbApi(ctx, httpService, method, path, body)
+}
+
+func budgetSpent(budget: Dict<number>, startedAt: number, unbounded: bool) bool {
+    if unbounded { return false }
+    reads := budget.getOr("reads", 0)
+    return reads >= MAX_FAN_OUT_READS || now() - startedAt >= MAX_FAN_OUT_MS
+}
+
+export func isForeignCatalog(catalog: Json) bool {
+    return catalog.get("fields").text("catalogType") == "FOREIGN_CATALOG"
+}
+
+export func readEachParent(
+    parents: Json[],
+    budget: Dict<number>,
+    startedAt: number,
+    unbounded: bool,
+    readFn: (parent: Json) => Json,
+    isForeignFn: (parent: Json) => bool
+) Json {
+    if parents.length == 0 {
+        return Json { ok: true, items: [], error: "", status: 200, errorCode: "" }
+    }
+    start := now() % parents.length
+    ordered := concat(slice(parents, start, parents.length), slice(parents, 0, start))
+    var results: Json[] = []
+    var tracked = true
+    var idx = 0
+    for idx < ordered.length {
+        if tracked && budgetSpent(budget, startedAt, unbounded) {
+            var remainingIds: string[] = []
+            var j = idx
+            for j < ordered.length {
+                remainingIds.push(ordered[j].text("id"))
+                j = j + 1
+            }
+            tracked = reportUnreadListPart(Json { parentResourceIds: remainingIds })
+            if tracked { break }
+        }
+        parent := ordered[idx]
+        res := readFn(parent)
+        if res.flag("ok") {
+            for item in res.rows("items") {
+                results.push(item)
+            }
+        } else {
+            underForeign := isForeignFn(parent)
+            if !(underForeign && isForeignCatalogFault(res)) {
+                if isGone(res) {
+                    idx = idx + 1
+                    continue
+                }
+                if !isAccessRefusal(res) {
+                    return res
+                }
+            }
+            if !reportUnreadListPart(Json { parentResourceIds: [parent.text("id")] }) {
+                return res
+            }
+        }
+        idx = idx + 1
+    }
+    return Json { ok: true, items: results, error: "", status: 200, errorCode: "" }
+}
+
+func listPaginated(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, path: string, resultKey: string, tokenParam: string) Json {
+    var all: Json[] = []
+    var token = ""
+    var page = 0
+    for page < MAX_LIST_PAGES {
+        sep := contains(path, "?") ? "&" : "?"
+        reqPath := token != "" ? path + sep + tokenParam + "=" + encodeUrlComponent(token) : path
+        res := budgetedApi(ctx, httpService, budget, "GET", reqPath, jsonValue(null))
+        if !res.flag("ok") {
+            return Json {
+                ok: false,
+                status: res.num("status"),
+                errorCode: res.text("errorCode"),
+                errorMessage: res.text("errorMessage"),
+                items: [],
+                error: res.text("error")
+            }
+        }
+        data := res.get("data")
+        var pageObj = data
+        if data.kind() == "object" && !data.get(resultKey).exists() {
+            pageObj = data.set(resultKey, jsonValue([]))
+        }
+        checked := requireListPage(pageObj, VENDOR, path, resultKey)
+        if !checked.flag("ok") {
+            return Json { ok: false, status: 200, errorCode: "", errorMessage: "", items: [], error: checked.text("error") }
+        }
+        for row in checked.rows("items") {
+            all.push(row)
+        }
+        token = data.text("next_page_token")
+        if token == "" {
+            return Json { ok: true, status: 200, errorCode: "", errorMessage: "", items: all, error: "" }
+        }
+        page = page + 1
+    }
+    truncErr := listTruncatedError(VENDOR, path, all.length, MAX_LIST_PAGES, 0)
+    return Json { ok: false, status: 200, errorCode: "", errorMessage: "", items: [], error: truncErr.errorMessage() }
+}
+
+export func listClusters(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := listPaginated(ctx, httpService, budget, "/api/2.1/clusters/list?page_size=100", "clusters", "page_token")
+    if !res.flag("ok") { return res }
+    host := hostWithoutScheme(ctx)
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for c in res.rows("items") {
+        clusterId := c.text("cluster_id")
+        clusterName := c.text("cluster_name")
+        state := c.text("state") != "" ? c.text("state") : "UNKNOWN"
+        nodeTypeId := c.text("node_type_id")
+        driverNode := c.text("driver_node_type_id") != "" ? c.text("driver_node_type_id") : nodeTypeId
+        autoscale := c.get("autoscale")
+        hasAuto := autoscale.kind() == "object"
+        numWorkers := hasAuto ? autoscale.num("max_workers") : c.num("num_workers")
+        minWorkers := hasAuto ? autoscale.num("min_workers") : 0
+        maxWorkers := hasAuto ? autoscale.num("max_workers") : 0
+        jdbcUrl := "jdbc:databricks://" + host + ":443/default;transportMode=http;ssl=1;httpPath=sql/protocolv1/o/0/" + clusterId
+        createdAt := c.get("start_time").kind() == "number" && c.num("start_time") > 0 ? isoFromMillis(c.num("start_time")) : nowStr
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-cluster", clusterId),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-cluster",
+            accountId,
+            displayName: clusterName != "" ? clusterName : clusterId,
+            fields: Json {
+                clusterId,
+                clusterName,
+                state,
+                sparkVersion: c.text("spark_version"),
+                nodeTypeId,
+                driverNodeTypeId: driverNode,
+                numWorkers,
+                minWorkers,
+                maxWorkers,
+                autoterminationMinutes: c.num("autotermination_minutes"),
+                dataSecurityMode: c.text("data_security_mode"),
+                clusterSource: c.text("cluster_source"),
+                creatorUserName: c.text("creator_user_name"),
+                stateMessage: c.text("state_message")
+            },
+            resolvedOutputs: Json {
+                clusterId,
+                sparkContextId: c.text("spark_context_id"),
+                jdbcUrl
+            },
+            secretStates: [],
+            externalId: clusterId,
+            createdAt,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listSqlWarehouses(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := budgetedApi(ctx, httpService, budget, "GET", "/api/2.0/sql/warehouses", jsonValue(null))
+    if !res.flag("ok") { return res.set("items", jsonValue([])) }
+    host := hostWithoutScheme(ctx)
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for w in res.get("data").rows("warehouses") {
+        warehouseId := w.text("id")
+        name := w.text("name")
+        state := w.text("state") != "" ? w.text("state") : "STOPPED"
+        httpPath := "/sql/1.0/warehouses/" + warehouseId
+        chObj := w.get("channel")
+        healthObj := w.get("health")
+        minClusters := w.get("min_num_clusters").kind() == "number" ? w.num("min_num_clusters") : 1
+        maxClusters := w.get("max_num_clusters").kind() == "number" ? w.num("max_num_clusters") : 1
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-sql-warehouse", warehouseId),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-sql-warehouse",
+            accountId,
+            displayName: name != "" ? name : warehouseId,
+            fields: Json {
+                warehouseId,
+                name,
+                state,
+                clusterSize: w.text("cluster_size"),
+                minNumClusters: minClusters,
+                maxNumClusters: maxClusters,
+                autoStopMinutes: w.num("auto_stop_mins"),
+                warehouseType: w.text("warehouse_type") != "" ? w.text("warehouse_type") : "PRO",
+                enableServerlessCompute: w.flag("enable_serverless_compute"),
+                enablePhoton: w.flag("enable_photon"),
+                spotInstancePolicy: w.text("spot_instance_policy"),
+                channel: chObj.kind() == "object" ? chObj.text("name") : "",
+                health: healthObj.kind() == "object" ? healthObj.text("status") : "",
+                numActiveSessions: w.num("num_active_sessions"),
+                numClusters: w.num("num_clusters"),
+                creatorName: w.text("creator_name")
+            },
+            resolvedOutputs: Json {
+                warehouseId,
+                jdbcUrl: "jdbc:databricks://" + host + ":443/default;transportMode=http;ssl=1;httpPath=" + httpPath,
+                odbcUrl: "Driver=Simba Spark;Host=" + host + ";Port=443;SSL=1;ThriftTransport=2;HTTPPath=" + httpPath
+            },
+            secretStates: [],
+            externalId: warehouseId,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listServingEndpoints(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := budgetedApi(ctx, httpService, budget, "GET", "/api/2.0/serving-endpoints", jsonValue(null))
+    if !res.flag("ok") { return res.set("items", jsonValue([])) }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for e in res.get("data").rows("endpoints") {
+        name := e.text("name")
+        stateObj := e.get("state")
+        ready := stateObj.kind() == "object" ? stateObj.text("ready") : ""
+        state := ready == "READY" ? "READY" : ready == "NOT_READY" ? "NOT_READY" : "UNKNOWN"
+        createdAt := e.get("creation_timestamp").kind() == "number" && e.num("creation_timestamp") > 0 ? isoFromMillis(e.num("creation_timestamp")) : nowStr
+        updatedAt := e.get("last_updated_timestamp").kind() == "number" && e.num("last_updated_timestamp") > 0 ? isoFromMillis(e.num("last_updated_timestamp")) : nowStr
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-serving-endpoint", name),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-serving-endpoint",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                state,
+                task: e.text("task"),
+                creator: e.text("creator")
+            },
+            resolvedOutputs: Json {},
+            secretStates: [],
+            externalId: name,
+            createdAt,
+            updatedAt
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listJobs(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := listPaginated(ctx, httpService, budget, "/api/2.2/jobs/list?limit=100&expand_tasks=false", "jobs", "page_token")
+    if !res.flag("ok") { return res }
+    host := hostWithoutScheme(ctx)
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for j in res.rows("items") {
+        jobId := j.num("job_id")
+        jobIdStr := "" + jobId
+        settings := j.get("settings")
+        name := settings.kind() == "object" && settings.text("name") != "" ? settings.text("name") : "Job " + jobIdStr
+        sched := settings.kind() == "object" ? settings.get("schedule") : Json {}
+        hasSched := sched.kind() == "object"
+        scheduleStr := hasSched ? sched.text("quartz_cron_expression") : ""
+        scheduleStatus := hasSched ? (sched.text("pause_status") != "" ? sched.text("pause_status") : "UNPAUSED") : ""
+        timezoneId := hasSched ? sched.text("timezone_id") : ""
+        tasks := settings.kind() == "object" ? settings.rows("tasks") : []
+        lastRun := j.get("last_run")
+        lrStateObj := lastRun.kind() == "object" ? lastRun.get("state") : Json {}
+        lastRunState := lrStateObj.kind() == "object" ? lrStateObj.text("life_cycle_state") : ""
+        lastRunResult := lrStateObj.kind() == "object" ? lrStateObj.text("result_state") : ""
+        maxConc := settings.kind() == "object" && settings.get("max_concurrent_runs").kind() == "number" ? settings.num("max_concurrent_runs") : 1
+        fmtVal := settings.kind() == "object" && settings.text("format") != "" ? settings.text("format") : "MULTI_TASK"
+        createdAt := j.get("created_time").kind() == "number" && j.num("created_time") > 0 ? isoFromMillis(j.num("created_time")) : nowStr
+
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-job", jobIdStr),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-job",
+            accountId,
+            displayName: name,
+            fields: Json {
+                jobId,
+                name,
+                creatorUserName: j.text("creator_user_name"),
+                format: fmtVal,
+                lastRunState,
+                lastRunResult,
+                schedule: scheduleStr,
+                timezoneId,
+                scheduleStatus,
+                taskCount: tasks.length,
+                maxConcurrentRuns: maxConc
+            },
+            resolvedOutputs: Json {
+                jobId: jobIdStr,
+                jobUrl: "https://" + host + "/jobs/" + jobIdStr
+            },
+            secretStates: [],
+            externalId: jobIdStr,
+            createdAt,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listPipelines(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := budgetedApi(ctx, httpService, budget, "GET", "/api/2.0/pipelines?max_results=100", jsonValue(null))
+    if !res.flag("ok") { return res.set("items", jsonValue([])) }
+    host := hostWithoutScheme(ctx)
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for p in res.get("data").rows("statuses") {
+        pipelineId := p.text("pipeline_id")
+        name := p.text("name") != "" ? p.text("name") : pipelineId
+        state := p.text("state") != "" ? p.text("state") : "IDLE"
+        spec := p.get("spec")
+        updates := p.rows("latest_updates")
+        lastUpdateState := updates.length > 0 ? updates[0].text("state") : ""
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-pipeline", pipelineId),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-pipeline",
+            accountId,
+            displayName: name,
+            fields: Json {
+                pipelineId,
+                name,
+                state,
+                creatorUserName: p.text("creator_user_name"),
+                target: spec.kind() == "object" ? spec.text("target") : "",
+                schema: spec.kind() == "object" ? spec.text("schema") : "",
+                catalog: spec.kind() == "object" ? spec.text("catalog") : "",
+                channel: spec.kind() == "object" && spec.text("channel") != "" ? spec.text("channel") : "CURRENT",
+                continuous: spec.kind() == "object" && spec.flag("continuous"),
+                photon: spec.kind() == "object" && spec.flag("photon"),
+                lastUpdateState
+            },
+            resolvedOutputs: Json {
+                pipelineId,
+                pipelineUrl: "https://" + host + "/pipelines/" + pipelineId
+            },
+            secretStates: [],
+            externalId: pipelineId,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listCatalogs(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := listPaginated(ctx, httpService, budget, "/api/2.1/unity-catalog/catalogs?max_results=0", "catalogs", "page_token")
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for c in res.rows("items") {
+        name := c.text("name")
+        createdAt := c.get("created_at").kind() == "number" && c.num("created_at") > 0 ? isoFromMillis(c.num("created_at")) : nowStr
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-catalog", name),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-catalog",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                owner: c.text("owner"),
+                comment: c.text("comment"),
+                catalogType: c.text("catalog_type") != "" ? c.text("catalog_type") : "MANAGED_CATALOG",
+                isolationMode: c.text("isolation_mode") != "" ? c.text("isolation_mode") : "OPEN",
+                securable_kind: c.text("securable_kind") != "" ? c.text("securable_kind") : "CATALOG_STANDARD",
+                schemaCount: 0
+            },
+            resolvedOutputs: Json {
+                catalogName: name,
+                metastoreId: c.text("metastore_id")
+            },
+            secretStates: [],
+            externalId: name,
+            createdAt,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listSchemas(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string, catalogName: string) Json {
+    res := listPaginated(
+        ctx,
+        httpService,
+        budget,
+        "/api/2.1/unity-catalog/schemas?catalog_name=" + encodeUrlComponent(catalogName) + "&max_results=0",
+        "schemas",
+        "page_token"
+    )
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for s in res.rows("items") {
+        name := s.text("name")
+        fullName := catalogName + "." + name
+        createdAt := s.get("created_at").kind() == "number" && s.num("created_at") > 0 ? isoFromMillis(s.num("created_at")) : nowStr
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-schema", fullName),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-schema",
+            accountId,
+            displayName: name,
+            parentResourceId: makeResourceId(accountId, "databricks-catalog", catalogName),
+            fields: Json {
+                name,
+                catalogName,
+                owner: s.text("owner"),
+                comment: s.text("comment"),
+                tableCount: 0
+            },
+            resolvedOutputs: Json { fullName },
+            secretStates: [],
+            externalId: fullName,
+            createdAt,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listTables(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string, catalogName: string, schemaName: string) Json {
+    res := listPaginated(
+        ctx,
+        httpService,
+        budget,
+        "/api/2.1/unity-catalog/tables?catalog_name=" + encodeUrlComponent(catalogName) + "&schema_name=" + encodeUrlComponent(schemaName) + "&max_results=0",
+        "tables",
+        "page_token"
+    )
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for t in res.rows("items") {
+        name := t.text("name")
+        fullName := catalogName + "." + schemaName + "." + name
+        cols := t.rows("columns")
+        createdAt := t.get("created_at").kind() == "number" && t.num("created_at") > 0 ? isoFromMillis(t.num("created_at")) : nowStr
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-table", fullName),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-table",
+            accountId,
+            displayName: name,
+            parentResourceId: makeResourceId(accountId, "databricks-schema", catalogName + "." + schemaName),
+            fields: Json {
+                name,
+                catalogName,
+                schemaName,
+                tableType: t.text("table_type") != "" ? t.text("table_type") : "MANAGED",
+                dataSourceFormat: t.text("data_source_format"),
+                owner: t.text("owner"),
+                comment: t.text("comment"),
+                storageLocation: t.text("storage_location"),
+                columnCount: cols.length
+            },
+            resolvedOutputs: Json {
+                fullName,
+                storageLocation: t.text("storage_location")
+            },
+            secretStates: [],
+            externalId: fullName,
+            createdAt,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listClusterPolicies(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := listPaginated(ctx, httpService, budget, "/api/2.0/policies/clusters/list", "policies", "page_token")
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for p in res.rows("items") {
+        policyId := p.text("policy_id")
+        name := p.text("name") != "" ? p.text("name") : policyId
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-cluster-policy", policyId),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-cluster-policy",
+            accountId,
+            displayName: name,
+            fields: Json {
+                policyId,
+                name,
+                description: p.text("description"),
+                creatorUserName: p.text("creator_user_name"),
+                policyFamilyId: p.text("policy_family_id"),
+                isDefault: p.flag("is_default"),
+                maxClustersPerUser: p.num("max_clusters_per_user")
+            },
+            resolvedOutputs: Json { policyId },
+            secretStates: [],
+            externalId: policyId,
+            createdAt: formatTimestamp(p.get("created_at_timestamp"), nowStr),
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listNodeTypes(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := budgetedApi(ctx, httpService, budget, "GET", "/api/2.1/clusters/list-node-types", jsonValue(null))
+    if !res.flag("ok") { return res.set("items", jsonValue([])) }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for n in res.get("data").rows("node_types") {
+        nodeTypeId := n.text("node_type_id")
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-node-type", nodeTypeId),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-node-type",
+            accountId,
+            displayName: nodeTypeId,
+            fields: Json {
+                nodeTypeId,
+                category: n.text("category"),
+                description: n.text("description"),
+                instanceTypeId: n.text("instance_type_id"),
+                memoryMb: n.num("memory_mb"),
+                numCores: n.num("num_cores"),
+                numGpus: n.num("num_gpus"),
+                isDeprecated: n.flag("is_deprecated"),
+                isHidden: n.flag("is_hidden"),
+                photonWorkerCapable: n.flag("photon_worker_capable")
+            },
+            resolvedOutputs: Json { nodeTypeId },
+            secretStates: [],
+            externalId: nodeTypeId,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listWorkspaceObjects(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    roots := ["/Workspace", "/Users", "/Repos"]
+    var objects: Json[] = []
+    for root in roots {
+        res := budgetedApi(ctx, httpService, budget, "GET", "/api/2.0/workspace/list?path=" + encodeUrlComponent(root), jsonValue(null))
+        if res.flag("ok") {
+            for obj in res.get("data").rows("objects") {
+                objects.push(obj)
+            }
+        } else {
+            if isGone(res) { continue }
+            if !isAccessRefusal(res) { return res.set("items", jsonValue([])) }
+            if !reportUnreadListPart(Json { idPrefixes: [""] }) {
+                return res.set("items", jsonValue([]))
+            }
+        }
+    }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for o in objects {
+        path := o.text("path")
+        resourceId := o.text("resource_id")
+        extId := resourceId != "" ? resourceId : path
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-workspace-object", extId),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-workspace-object",
+            accountId,
+            displayName: lastPathSegment(path),
+            fields: Json {
+                objectId: o.num("object_id"),
+                path,
+                objectType: o.text("object_type"),
+                language: o.text("language"),
+                resourceId,
+                size: o.num("size")
+            },
+            resolvedOutputs: Json { path, resourceId },
+            secretStates: [],
+            externalId: extId,
+            createdAt: formatTimestamp(o.get("created_at"), nowStr),
+            updatedAt: formatTimestamp(o.get("modified_at"), nowStr)
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listRepos(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := listPaginated(ctx, httpService, budget, "/api/2.0/repos", "repos", "next_page_token")
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for r in res.rows("items") {
+        repoId := r.num("id")
+        path := r.text("path")
+        extId := repoId != 0 ? "" + repoId : path
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-repo", extId),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-repo",
+            accountId,
+            displayName: lastPathSegment(path),
+            fields: Json {
+                repoId,
+                path,
+                url: r.text("url"),
+                provider: r.text("provider"),
+                branch: r.text("branch"),
+                headCommitId: r.text("head_commit_id")
+            },
+            resolvedOutputs: Json { repoId: "" + repoId, path, url: r.text("url") },
+            secretStates: [],
+            externalId: extId,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listDashboards(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := listPaginated(ctx, httpService, budget, "/api/2.0/lakeview/dashboards?page_size=1000", "dashboards", "page_token")
+    if !res.flag("ok") { return res }
+    host := hostWithoutScheme(ctx)
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for d in res.rows("items") {
+        dashboardId := d.text("dashboard_id")
+        displayName := d.text("display_name") != "" ? d.text("display_name") : dashboardId
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-dashboard", dashboardId),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-dashboard",
+            accountId,
+            displayName,
+            fields: Json {
+                dashboardId,
+                displayName,
+                lifecycleState: d.text("lifecycle_state"),
+                warehouseId: d.text("warehouse_id"),
+                path: d.text("path")
+            },
+            resolvedOutputs: Json {
+                dashboardId,
+                dashboardUrl: "https://" + host + "/dashboardsv3/" + dashboardId
+            },
+            secretStates: [],
+            externalId: dashboardId,
+            createdAt: formatTimestamp(d.get("create_time"), nowStr),
+            updatedAt: formatTimestamp(d.get("update_time"), nowStr)
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listSqlQueries(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := listPaginated(ctx, httpService, budget, "/api/2.0/sql/queries?page_size=100", "results", "page_token")
+    if !res.flag("ok") { return res }
+    host := hostWithoutScheme(ctx)
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for q in res.rows("items") {
+        queryId := q.text("id")
+        name := q.text("display_name") != "" ? q.text("display_name") : (q.text("name") != "" ? q.text("name") : queryId)
+        opts := q.get("options")
+        userObj := q.get("user")
+        catalog := q.text("catalog") != "" ? q.text("catalog") : (opts.kind() == "object" ? opts.text("catalog") : "")
+        schema := q.text("schema") != "" ? q.text("schema") : (opts.kind() == "object" ? opts.text("schema") : "")
+        owner := userObj.kind() == "object" ? (userObj.text("email") != "" ? userObj.text("email") : userObj.text("name")) : ""
+        cVal := q.get("create_time").present() ? q.get("create_time") : q.get("created_at")
+        uVal := q.get("update_time").present() ? q.get("update_time") : q.get("updated_at")
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-sql-query", queryId),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-sql-query",
+            accountId,
+            displayName: name,
+            fields: Json {
+                queryId,
+                name,
+                catalog,
+                schema,
+                warehouseId: q.text("warehouse_id"),
+                owner,
+                isFavorite: q.flag("is_favorite")
+            },
+            resolvedOutputs: Json {
+                queryId,
+                queryUrl: "https://" + host + "/sql/editor/queries/" + queryId
+            },
+            secretStates: [],
+            externalId: queryId,
+            createdAt: formatTimestamp(cVal, nowStr),
+            updatedAt: formatTimestamp(uVal, nowStr)
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listVolumes(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string, catalogName: string, schemaName: string) Json {
+    res := listPaginated(
+        ctx,
+        httpService,
+        budget,
+        "/api/2.1/unity-catalog/volumes?catalog_name=" + encodeUrlComponent(catalogName) + "&schema_name=" + encodeUrlComponent(schemaName) + "&max_results=0",
+        "volumes",
+        "page_token"
+    )
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for v in res.rows("items") {
+        name := v.text("name")
+        fullName := v.text("full_name") != "" ? v.text("full_name") : catalogName + "." + schemaName + "." + name
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-volume", fullName),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-volume",
+            accountId,
+            displayName: name,
+            parentResourceId: makeResourceId(accountId, "databricks-schema", catalogName + "." + schemaName),
+            fields: Json {
+                name,
+                catalogName,
+                schemaName,
+                volumeType: v.text("volume_type"),
+                owner: v.text("owner"),
+                storageLocation: v.text("storage_location"),
+                comment: v.text("comment")
+            },
+            resolvedOutputs: Json {
+                fullName,
+                volumePath: "/Volumes/" + catalogName + "/" + schemaName + "/" + name,
+                storageLocation: v.text("storage_location")
+            },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: formatTimestamp(v.get("created_at"), nowStr),
+            updatedAt: formatTimestamp(v.get("updated_at"), nowStr)
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listFunctions(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string, catalogName: string, schemaName: string) Json {
+    res := listPaginated(
+        ctx,
+        httpService,
+        budget,
+        "/api/2.1/unity-catalog/functions?catalog_name=" + encodeUrlComponent(catalogName) + "&schema_name=" + encodeUrlComponent(schemaName) + "&max_results=0",
+        "functions",
+        "page_token"
+    )
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for f in res.rows("items") {
+        name := f.text("name")
+        fullName := f.text("full_name") != "" ? f.text("full_name") : catalogName + "." + schemaName + "." + name
+        dataType := f.text("data_type") != "" ? f.text("data_type") : f.text("full_data_type")
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-function", fullName),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-function",
+            accountId,
+            displayName: name,
+            parentResourceId: makeResourceId(accountId, "databricks-schema", catalogName + "." + schemaName),
+            fields: Json {
+                name,
+                catalogName,
+                schemaName,
+                dataType,
+                routineBody: f.text("routine_body"),
+                owner: f.text("owner"),
+                comment: f.text("comment")
+            },
+            resolvedOutputs: Json { fullName },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: formatTimestamp(f.get("created_at"), nowStr),
+            updatedAt: formatTimestamp(f.get("updated_at"), nowStr)
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listRegisteredModels(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := listPaginated(ctx, httpService, budget, "/api/2.1/unity-catalog/models?max_results=0", "registered_models", "page_token")
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for m in res.rows("items") {
+        fullName := m.text("full_name") != "" ? m.text("full_name") : m.text("name")
+        name := m.text("name") != "" ? m.text("name") : fullName
+        catalogName := m.text("catalog_name")
+        schemaName := m.text("schema_name")
+        var item = Json {
+            id: makeResourceId(accountId, "databricks-registered-model", fullName),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-registered-model",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                catalogName,
+                schemaName,
+                owner: m.text("owner"),
+                aliasCount: m.rows("aliases").length,
+                storageLocation: m.text("storage_location"),
+                comment: m.text("comment")
+            },
+            resolvedOutputs: Json {
+                fullName,
+                storageLocation: m.text("storage_location")
+            },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: formatTimestamp(m.get("created_at"), nowStr),
+            updatedAt: formatTimestamp(m.get("updated_at"), nowStr)
+        }
+        if catalogName != "" && schemaName != "" {
+            item = item.set("parentResourceId", jsonValue(makeResourceId(accountId, "databricks-schema", catalogName + "." + schemaName)))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listModelVersions(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string, modelFullName: string) Json {
+    res := listPaginated(
+        ctx,
+        httpService,
+        budget,
+        "/api/2.1/unity-catalog/models/" + encodeUrlComponent(modelFullName) + "/versions?max_results=100",
+        "model_versions",
+        "page_token"
+    )
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    nameParts := split(modelFullName, ".")
+    fallbackModelName := nameParts.length > 0 ? nameParts[nameParts.length - 1] : modelFullName
+    var out: Json[] = []
+    for v in res.rows("items") {
+        version := v.num("version")
+        versionStr := "" + version
+        fullName := modelFullName + "@" + versionStr
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-model-version", fullName),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-model-version",
+            accountId,
+            displayName: fullName,
+            parentResourceId: makeResourceId(accountId, "databricks-registered-model", modelFullName),
+            fields: Json {
+                id: v.text("id"),
+                modelName: v.text("model_name") != "" ? v.text("model_name") : fallbackModelName,
+                fullName: modelFullName,
+                version,
+                status: v.text("status"),
+                createdBy: v.text("created_by"),
+                runId: v.text("run_id"),
+                source: v.text("source")
+            },
+            resolvedOutputs: Json {
+                fullName: modelFullName,
+                version: versionStr
+            },
+            secretStates: [],
+            externalId: fullName,
+            createdAt: formatTimestamp(v.get("created_at"), nowStr),
+            updatedAt: formatTimestamp(v.get("updated_at"), nowStr)
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listVectorSearchEndpoints(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := listPaginated(ctx, httpService, budget, "/api/2.0/vector-search/endpoints", "endpoints", "page_token")
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for e in res.rows("items") {
+        name := e.text("name")
+        statusObj := e.get("endpoint_status")
+        state := statusObj.kind() == "object" && statusObj.text("state") != "" ? statusObj.text("state") : e.text("state")
+        cVal := e.get("creation_timestamp").present() ? e.get("creation_timestamp") : e.get("created_at")
+        uVal := e.get("last_updated_timestamp").present() ? e.get("last_updated_timestamp") : e.get("updated_at")
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-vector-search-endpoint", name),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-vector-search-endpoint",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                endpointType: e.text("endpoint_type"),
+                state,
+                creator: e.text("creator")
+            },
+            resolvedOutputs: Json { endpointName: name },
+            secretStates: [],
+            externalId: name,
+            createdAt: formatTimestamp(cVal, nowStr),
+            updatedAt: formatTimestamp(uVal, nowStr)
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listVectorSearchIndexes(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string, endpointName: string) Json {
+    res := listPaginated(
+        ctx,
+        httpService,
+        budget,
+        "/api/2.0/vector-search/indexes?endpoint_name=" + encodeUrlComponent(endpointName),
+        "vector_indexes",
+        "page_token"
+    )
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for i in res.rows("items") {
+        name := i.text("name")
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-vector-search-index", endpointName + ":" + name),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-vector-search-index",
+            accountId,
+            displayName: name,
+            parentResourceId: makeResourceId(accountId, "databricks-vector-search-endpoint", endpointName),
+            fields: Json {
+                name,
+                endpointName,
+                indexType: i.text("index_type"),
+                indexSubtype: i.text("index_subtype"),
+                primaryKey: i.text("primary_key"),
+                creator: i.text("creator")
+            },
+            resolvedOutputs: Json { fullName: name },
+            secretStates: [],
+            externalId: name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listApps(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := listPaginated(ctx, httpService, budget, "/api/2.0/apps?page_size=100", "apps", "page_token")
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for a in res.rows("items") {
+        name := a.text("name")
+        appSt := a.get("app_status")
+        compSt := a.get("compute_status")
+        appStatus := appSt.kind() == "object" && appSt.text("state") != "" ? appSt.text("state") : a.text("status")
+        computeStatus := compSt.kind() == "object" ? compSt.text("state") : ""
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-app", name),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-app",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                description: a.text("description"),
+                computeSize: a.text("compute_size"),
+                appStatus,
+                computeStatus,
+                url: a.text("url"),
+                budgetPolicyId: a.text("budget_policy_id")
+            },
+            resolvedOutputs: Json { appName: name, appUrl: a.text("url") },
+            secretStates: [],
+            externalId: name,
+            createdAt: formatTimestamp(a.get("create_time"), nowStr),
+            updatedAt: formatTimestamp(a.get("update_time"), nowStr)
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listSecretScopes(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := budgetedApi(ctx, httpService, budget, "GET", "/api/2.0/secrets/scopes/list", jsonValue(null))
+    if !res.flag("ok") { return res.set("items", jsonValue([])) }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for s in res.get("data").rows("scopes") {
+        name := s.text("name")
+        kv := s.get("keyvault_metadata")
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-secret-scope", name),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-secret-scope",
+            accountId,
+            displayName: name,
+            fields: Json {
+                name,
+                backendType: s.text("backend_type"),
+                keyVaultDnsName: kv.kind() == "object" ? kv.text("dns_name") : "",
+                keyVaultResourceId: kv.kind() == "object" ? kv.text("resource_id") : ""
+            },
+            resolvedOutputs: Json { scopeName: name },
+            secretStates: [],
+            externalId: name,
+            createdAt: nowStr,
+            updatedAt: nowStr
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func lakebaseProjectToResource(accountId: string, p: Json) Json {
+    nowStr := nowIsoStr()
+    status := p.get("status")
+    settings := status.kind() == "object" ? status.get("default_endpoint_settings") : Json {}
+    projectName := p.text("name")
+    var projectId = p.text("project_id")
+    if projectId == "" {
+        projectId = status.kind() == "object" && status.text("project_id") != "" ? status.text("project_id") : resourceNameId(p.get("name"))
+    }
+    displayName := status.kind() == "object" && status.text("display_name") != "" ? status.text("display_name") : projectId
+    noSuspend := settings.kind() == "object" && settings.flag("no_suspension")
+    suspendSecs := noSuspend ? 0 : (settings.kind() == "object" ? durationSeconds(settings.get("suspend_timeout_duration")) : 0)
+    histHours := status.kind() == "object" ? round(durationSeconds(status.get("history_retention_duration")) / 3600) : 0
+
+    return Json {
+        id: makeResourceId(accountId, "databricks-lakebase-project", projectId),
+        pluginId: "databricks",
+        resourceTypeId: "databricks-lakebase-project",
+        accountId,
+        displayName: displayName != "" ? displayName : projectId,
+        fields: Json {
+            projectId,
+            displayName,
+            pgVersion: status.kind() == "object" ? status.num("pg_version") : 0,
+            owner: status.kind() == "object" ? status.text("owner") : "",
+            minCu: settings.kind() == "object" ? settings.num("autoscaling_limit_min_cu") : 0,
+            maxCu: settings.kind() == "object" ? settings.num("autoscaling_limit_max_cu") : 0,
+            suspendTimeoutSeconds: suspendSecs,
+            historyRetentionHours: histHours,
+            defaultBranch: status.kind() == "object" ? resourceNameId(status.get("default_branch")) : "",
+            storageBytes: status.kind() == "object" ? status.num("synthetic_storage_size_bytes") : 0,
+            lastActive: status.kind() == "object" ? status.text("compute_last_active_time") : "",
+            budgetPolicyId: status.kind() == "object" ? status.text("budget_policy_id") : ""
+        },
+        resolvedOutputs: Json {
+            projectId,
+            projectName: projectName != "" ? projectName : "projects/" + projectId
+        },
+        secretStates: [],
+        externalId: projectId,
+        createdAt: formatTimestamp(p.get("create_time"), nowStr),
+        updatedAt: formatTimestamp(p.get("update_time"), nowStr)
+    }
+}
+
+export func listLakebaseProjects(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string) Json {
+    res := listPaginated(ctx, httpService, budget, "/api/2.0/postgres/projects?page_size=100", "projects", "page_token")
+    if !res.flag("ok") { return res }
+    var out: Json[] = []
+    for p in res.rows("items") {
+        out.push(lakebaseProjectToResource(accountId, p))
+    }
+    return Json { ok: true, items: out, error: "" }
+}
+
+export func listLakebaseBranches(ctx: Json, httpService: HttpHostServices, budget: Dict<number>, accountId: string, projectId: string) Json {
+    res := listPaginated(
+        ctx,
+        httpService,
+        budget,
+        "/api/2.0/postgres/projects/" + encodeUrlComponent(projectId) + "/branches?page_size=100",
+        "branches",
+        "page_token"
+    )
+    if !res.flag("ok") { return res }
+    nowStr := nowIsoStr()
+    var out: Json[] = []
+    for b in res.rows("items") {
+        status := b.get("status")
+        name := b.text("name")
+        var branchId = b.text("branch_id")
+        if branchId == "" {
+            branchId = status.kind() == "object" && status.text("branch_id") != "" ? status.text("branch_id") : resourceNameId(b.get("name"))
+        }
+        externalId := projectId + "/" + branchId
+        out.push(Json {
+            id: makeResourceId(accountId, "databricks-lakebase-branch", externalId),
+            pluginId: "databricks",
+            resourceTypeId: "databricks-lakebase-branch",
+            accountId,
+            displayName: branchId,
+            parentResourceId: makeResourceId(accountId, "databricks-lakebase-project", projectId),
+            fields: Json {
+                branchId,
+                projectId,
+                state: status.kind() == "object" ? status.text("current_state") : "",
+                isDefault: status.kind() == "object" && status.flag("default"),
+                isProtected: status.kind() == "object" && status.flag("is_protected"),
+                sourceBranch: status.kind() == "object" ? resourceNameId(status.get("source_branch")) : "",
+                logicalSizeBytes: status.kind() == "object" ? status.num("logical_size_bytes") : 0,
+                expireTime: status.kind() == "object" ? status.text("expire_time") : "",
+                createdAt: b.text("create_time")
+            },
+            resolvedOutputs: Json {
+                branchName: name != "" ? name : "projects/" + projectId + "/branches/" + branchId
+            },
+            secretStates: [],
+            externalId,
+            createdAt: formatTimestamp(b.get("create_time"), nowStr),
+            updatedAt: formatTimestamp(b.get("update_time"), nowStr)
+        })
+    }
+    return Json { ok: true, items: out, error: "" }
+}

@@ -1,0 +1,267 @@
+import { dateLabel } from "../../records"
+import { readJson } from "std/json"
+import { contains, toLower, toUpper, substring, len, replace, startsWith, trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { httpResponse } from "std/http"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+
+export func device(agent: string) string {
+    if agent == "" { return "Unknown device" }
+    var browser = ""
+    if contains(agent,"Edg/") { browser = "Edge" }
+    else if contains(agent,"OPR/") { browser = "Opera" }
+    else if contains(agent,"Firefox/") { browser = "Firefox" }
+    else if contains(agent,"Chrome/") { browser = "Chrome" }
+    else if contains(agent,"Safari/") { browser = "Safari" }
+    else if contains(toLower(agent),"infrawrench") { browser = "Infrawrench app" }
+    var platform = ""
+    if contains(agent,"iPhone") || contains(agent,"iOS") || contains(agent,"iPad") { platform = "iOS" }
+    else if contains(agent,"Android") { platform = "Android" }
+    else if contains(agent,"Macintosh") || contains(agent,"Mac OS X") { platform = "macOS" }
+    else if contains(agent,"Windows") { platform = "Windows" }
+    else if contains(agent,"Linux") { platform = "Linux" }
+    if browser != "" && platform != "" { return browser + " on " + platform }
+    if browser != "" || platform != "" { return browser + platform }
+    return substring(agent,0,40)
+}
+
+export func sessionDetails(row: Json) string {
+    method := replace(row.text("authMethod"),"_"," ")
+    label := toUpper(substring(method,0,1)) + substring(method,1,len(method))
+    address := row.text("ipAddress")
+    return (address == "" ? "Unknown IP" : address) + " · " + label + " · started " + dateLabel(row.text("createdAt"),"instant")
+}
+
+export func digits(value: string) string {
+    var result = ""
+    for i := 0; i < len(value) && len(result) < 6; i++ {
+        digit := substring(value,i,i+1)
+        if digit != "" && contains("0123456789",digit) { result = result + digit }
+    }
+    return result
+}
+
+export func safeEnrollmentImage(value: string) string {
+    if startsWith(value,"data:image/png;base64,") || startsWith(value,"data:image/svg+xml;base64,") { return value }
+    return ""
+}
+
+export func interpret(response: Json) Json {
+    status := response.num("status")
+    result := readJson(response.text("body"))
+    if status >= 200 && status < 300 && result.text("error") == "" {
+        if status == 204 || response.text("body") == "" { return Json { done: true } }
+        if result.present() { return result }
+    }
+    if status == 403 && result.text("code") == "reauthentication_required" {
+        return Json { error: "Please sign in again to continue.", reauthenticate: true }
+    }
+    if result.text("error") != "" { return Json { error: result.text("error") } }
+    if result.text("message") != "" { return Json { error: result.text("message") } }
+    return Json { error: "Could not complete the account request." }
+}
+
+func request(token: string, method: string, path: string, body: string) Json {
+    if token == "" { return Json { error: "Sign in to continue." } }
+    response := httpResponse(method,cloudBaseUrl() + "/api/profile" + path,token,body,"{}",20)
+    return interpret(readJson(response))
+}
+
+export func checkedProfile(result: Json) Json {
+    if result.text("error") != "" { return Json { error: result.text("error") } }
+    if trim(result.text("id")) == "" || trim(result.text("email")) == "" {
+        return Json { error: "Failed to load your profile." }
+    }
+    return result
+}
+
+export func readProfile(token: string) Json {
+    return checkedProfile(request(token,"GET","",""))
+}
+
+export func emailCode(value: string) string {
+    var result = ""
+    for i := 0; i < len(value); i++ {
+        result = result + trim(substring(value,i,i+1))
+    }
+    return result
+}
+
+export func profileRequest(token: string, action: string, value: string) Json {
+    if action == "email" && trim(value) != "" {
+        return request(token,"POST","/email-change",Json { newEmail: trim(value) }.encode())
+    }
+    if action == "confirm" && trim(value) != "" {
+        return request(token,"POST","/email-change/confirm",Json { code: emailCode(value) }.encode())
+    }
+    if action == "password" { return request(token,"POST","/password-reset","{}") }
+    if action == "resend" { return request(token,"POST","/send-verification-email","{}") }
+    return Json { error: "This account action is unavailable." }
+}
+
+export func saveUserProfile(token: string, firstName: string, lastName: string) Json {
+    return request(token,"PATCH","",Json { firstName, lastName }.encode())
+}
+
+export func deletionAllowed(preview: Json) bool {
+    return preview.text("error") == "" && preview.get("blockers").kind() == "array" &&
+        preview.rows("blockers").length == 0 && preview.get("organizationsToDelete").kind() == "array"
+}
+
+func rows(response: Json, problem: string) Json {
+    if response.kind() == "array" || response.text("error") != "" { return response }
+    return Json { error: problem }
+}
+
+export func accountOverview(token: string) Json {
+    factors := spawn request(token,"GET","/mfa","")
+    sessions := spawn request(token,"GET","/sessions","")
+    preview := request(token,"GET","/deletion-preview","")
+    return Json {
+        factors: rows(factors.result(),"Failed to load two-factor settings"),
+        sessions: rows(sessions.result(),"Failed to load sessions"),
+        preview,
+    }
+}
+
+func pathPart(id: string) string {
+    if id == "" || id == "." || id == ".." { return "" }
+    return encodeUrlComponent(id)
+}
+
+export func removeFactor(token: string, id: string) Json {
+    part := pathPart(id)
+    if part == "" { return Json { error: "Invalid authenticator." } }
+    return request(token,"DELETE","/mfa/" + part,"")
+}
+
+export func beginEnrollment(token: string) Json {
+    result := request(token,"POST","/mfa","{}")
+    if result.text("error") != "" { return result }
+    if pathPart(result.text("factorId")) == "" || result.text("challengeId") == "" ||
+        (result.text("secret") == "" && safeEnrollmentImage(result.text("qrCode")) == "") {
+        if pathPart(result.text("factorId")) != "" { removeFactor(token,result.text("factorId")) }
+        return Json { error: "Failed to start enrolment" }
+    }
+    return result
+}
+
+export func verifyEnrollment(token: string, enrollment: Json, code: string) Json {
+    part := pathPart(enrollment.text("factorId"))
+    challenge := enrollment.text("challengeId")
+    if part == "" || challenge == "" || len(code) != 6 || digits(code) != code {
+        return Json { error: "Enter a six-digit code." }
+    }
+    path := "/mfa/" + part
+    result := request(token,"POST",path + "/verify",Json { challengeId: challenge, code }.encode())
+    if result.text("error") == "" { return Json { verified: true } }
+    // Each attempt consumes its challenge. Keep the same unverified factor.
+    next := request(token,"POST",path + "/challenge","{}")
+    if next.text("challengeId") == "" { return Json { error: "Close the dialog and start enrolment again.", expired: true } }
+    return Json { error: result.text("error"), challengeId: next.text("challengeId") }
+}
+
+export func canRevoke(data: Json, id: string) bool {
+    for row in data.rows("sessions") {
+        if !row.flag("current") && pathPart(row.text("id")) != "" && (id == "" || row.text("id") == id) { return true }
+    }
+    return false
+}
+
+export func changeAccount(token: string, data: Json, email: string, action: Json) Json {
+    kind := action.text("kind")
+    id := action.text("id")
+    if kind == "delete" && email != "" && action.text("typed") == email && deletionAllowed(data.get("preview")) {
+        result := request(token,"DELETE","","")
+        if result.text("error") != "" { return result }
+        return Json { deleted: true }
+    }
+    if kind == "revoke" && id != "" && canRevoke(data,id) {
+        return request(token,"DELETE","/sessions/" + pathPart(id),"")
+    }
+    if kind == "others" && canRevoke(data,"") { return request(token,"POST","/sessions/revoke-others","{}") }
+    if kind == "remove" {
+        for factor in data.rows("factors") {
+            if factor.text("id") == id { return removeFactor(token,id) }
+        }
+    }
+    return Json { error: "This account action is unavailable." }
+}
+
+[cfg(test)]
+mod tests {
+    import { dateText, systemLocale } from "std/intl"
+    import { jsonValue } from "std/json"
+    import { isoMillis } from "std/time"
+    import { assert, assertEq, assertNe, assertContains } from "std/testing"
+
+    func profileHttpResp(status: number, body: Json) Json {
+        return Json { status, body: body.encode() }
+    }
+
+    [test]
+    func email_codes_remove_whitespace_without_six_digit_limit() {
+        assertEq(emailCode(" 01 2\t345\n67 "), "01234567")
+        assertEq(digits(" 01 2\t345\n67 "), "012345")
+    }
+
+    [test]
+    func profile_reads_distinguish_failures_incomplete_rows_and_loaded_identity() {
+        unavailable := checkedProfile(interpret(profileHttpResp(503, Json { message: "Temporarily unavailable" })))
+        assert(unavailable.equivalent(Json { "error": "Temporarily unavailable" }))
+
+        invalidRows := [
+            jsonValue(null),
+            readJson("[]"),
+            Json {},
+            Json { id: "a" },
+            Json { email: "sample@example.test" },
+            Json { id: " ", email: "x" },
+        ]
+        for row in invalidRows {
+            assertEq(checkedProfile(row).text("error"), "Failed to load your profile.")
+        }
+
+        profile := Json { id: "a", email: "sample@example.test", lastName: "Example" }
+        assert(checkedProfile(profile).equivalent(profile))
+    }
+
+    [test]
+    func typed_account_responses_preserve_errors_and_empty_successes() {
+        assert(interpret(Json { status: 204, body: "" }).equivalent(Json { done: true }))
+        assert(interpret(profileHttpResp(400, Json { message: "Incorrect code" })).equivalent(Json { "error": "Incorrect code" }))
+        assertEq(interpret(profileHttpResp(403, Json { code: "reauthentication_required" })).flag("reauthenticate"), true)
+        assertNe(interpret(Json { status: 500, body: "" }).text("error"), "")
+    }
+
+    [test]
+    func session_and_account_actions_require_eligible_target() {
+        var emptyRows: Json[] = []
+        preview := Json { organizationsToDelete: emptyRows, blockers: emptyRows }
+        assertEq(deletionAllowed(preview), true)
+        assertEq(deletionAllowed(Json { blockers: emptyRows }), false)
+        assertEq(deletionAllowed(preview.set("blockers", [Json { id: "org" }])), false)
+
+        sessions := Json {
+            sessions: [
+                Json { id: "self", current: true },
+                Json { id: "other", current: false },
+            ],
+        }
+        assertEq(canRevoke(sessions, "self"), false)
+        assertEq(canRevoke(sessions, "other"), true)
+        assertEq(canRevoke(sessions, ""), true)
+    }
+
+    [test]
+    func profile_sessions_format_created_at_in_local_date_and_time() {
+        for stampIso in ["2026-12-21T08:30:00.000Z", "2027-06-01T23:30:00.000Z"] {
+            expected := dateText(isoMillis(stampIso), "instant", systemLocale(), "")
+            assertNe(expected, "")
+            assertContains(
+                sessionDetails(Json { authMethod: "password", createdAt: stampIso }),
+                "started " + expected,
+            )
+        }
+    }
+}

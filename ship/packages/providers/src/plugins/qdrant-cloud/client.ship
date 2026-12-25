@@ -1,0 +1,2016 @@
+import { jsonValue } from "std/json"
+import { trim, join, words, contains, indexOf, substring, len, toUpper, replace } from "std/str"
+import { floor, round, min, max, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, includes, sorted, compareText } from "std/collections"
+import {
+    pathEncode,
+    requireListPage,
+    withinListCap,
+    withDetailMetricsCapability,
+    decodePromptArgs
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf, SecretHostServices } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepIfAble, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    vendor,
+    cloudRequest,
+    databaseRequest,
+    cloudGetAll,
+    listItems,
+    daysToDuration
+} from "./api"
+import { fetchQdrantCostData } from "./cost_data"
+import {
+    storageTiers,
+    restartPolicies,
+    rebalanceStrategies,
+    schedulePresets,
+    clusterPhase,
+    clusterResourceId,
+    clusterRestUrl,
+    externalOf,
+    mapBackup,
+    mapBackupSchedule,
+    mapCluster,
+    mapCollection,
+    mapDatabaseKey,
+    mapHybridEnvironment,
+    mapRestore,
+    parseCollectionId,
+    parseLabels,
+    parseQuantity
+} from "./mappers"
+import {
+    enrichAlerts,
+    enrichCollections,
+    enrichHasDbKey,
+    enrichNodes,
+    enrichPackages,
+    enrichReleases,
+    renderQdrantDetail,
+    renderQdrantSidebarItem
+} from "./render"
+
+export func dbKeyField() string { return "databaseApiKey" }
+export func bootstrapField() string { return "bootstrapCommands" }
+export func diskMaxNodeSeries() string { return "Disk used (max node)" }
+export func ramRssMaxNodeSeries() string { return "RAM RSS (max node)" }
+
+func clusterTtlMs() number { return 30000 }
+func catalogTtlMs() number { return 600000 }
+func maxCollectionsPerCluster() number { return 1000 }
+func detailViewCollections() number { return 100 }
+
+func trimField(fields: Json, key: string) string {
+    if fields.kind() != "object" { return "" }
+    val := fields.get(key)
+    if !val.present() { return "" }
+    return trim(val.asText())
+}
+
+func intField(fields: Json, key: string, label: string, minVal: number, hasMax: bool, maxVal: number) Json {
+    if fields.kind() != "object" { return Json { ok: true, present: false, value: 0, error: "" } }
+    val := fields.get(key)
+    if !val.present() { return Json { ok: true, present: false, value: 0, error: "" } }
+    raw := trim(val.asText())
+    if raw == "" { return Json { ok: true, present: false, value: 0, error: "" } }
+    n := parseNumber(raw)
+    if !finite(n) || floor(n) != n || n < minVal || (hasMax && n > maxVal) {
+        msg := hasMax
+            ? label + " must be a whole number from " + minVal + " to " + maxVal + "."
+            : label + " must be a whole number of at least " + minVal + "."
+        return Json { ok: false, present: false, value: 0, error: msg }
+    }
+    return Json { ok: true, present: true, value: n, error: "" }
+}
+
+export func checkCron(cron: string) string {
+    parts := words(trim(cron))
+    if parts.length != 5 {
+        return "Schedules are standard 5-field crontab, e.g. 0 2 * * * for 02:00 UTC daily."
+    }
+    for p in parts {
+        if !testPattern("^[0-9*,/\\-A-Za-z?]+$", "", p) {
+            return "Schedules are standard 5-field crontab, e.g. 0 2 * * * for 02:00 UTC daily."
+        }
+    }
+    return ""
+}
+
+export func parseIpRanges(raw: string) Json {
+    var ranges: string[] = []
+    matches := findMatches("[^,\\s]+", "", raw).list()
+    for m in matches {
+        caps := m.list()
+        if caps.length == 0 { continue }
+        r := trim(caps[0].asText())
+        if r == "" { continue }
+        if !testPattern("^\\d{1,3}(\\.\\d{1,3}){3}/\\d{1,2}$", "", r) {
+            return Json { ok: false, ranges: [], error: "\"" + r + "\" is not an IPv4 CIDR range such as 203.0.113.0/24." }
+        }
+        ranges.push(r)
+    }
+    if ranges.length > 40 {
+        return Json { ok: false, ranges: [], error: "Qdrant allows at most 40 IP ranges per cluster." }
+    }
+    return Json { ok: true, ranges, error: "" }
+}
+
+func withoutKey(obj: Json, omitKey: string) Json {
+    if obj.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in obj.keys() {
+        if k == omitKey { continue }
+        out = out.set(k, obj.get(k))
+    }
+    return out
+}
+
+export func buildClusterUpdate(current: Json, fields: Json, releases: Json[]) Json {
+    var next = withoutKey(current, "state")
+    var conf = next.get("configuration").kind() == "object" ? next.get("configuration") : Json {}
+    var changed = false
+
+    nodesRes := intField(fields, "nodes", "Nodes", 1, false, 0)
+    if !nodesRes.flag("ok") { return Json { ok: false, changed: false, cluster: null, error: nodesRes.text("error") } }
+    if nodesRes.flag("present") && (conf.get("numberOfNodes").kind() != "number" || nodesRes.num("value") != conf.num("numberOfNodes")) {
+        conf = conf.set("numberOfNodes", jsonValue(nodesRes.num("value")))
+        changed = true
+    }
+
+    version := trimField(fields, "version")
+    if version != "" && version != conf.text("version") {
+        var known: string[] = []
+        for r in releases {
+            if !r.flag("unavailable") && r.text("version") != "" {
+                known.push(r.text("version"))
+            }
+        }
+        if known.length > 0 && !includes(known, version) {
+            return Json {
+                ok: false,
+                changed: false,
+                cluster: null,
+                error: "Qdrant version " + version + " is not available. Choose one of: " + join(known, ", ") + "."
+            }
+        }
+        conf = conf.set("version", jsonValue(version))
+        changed = true
+    }
+
+    pkgId := trimField(fields, "packageId")
+    if pkgId != "" {
+        conf = conf.set("packageId", jsonValue(pkgId))
+        changed = true
+    }
+
+    diskRes := intField(fields, "additionalDiskGib", "Extra disk", 0, false, 0)
+    if !diskRes.flag("ok") { return Json { ok: false, changed: false, cluster: null, error: diskRes.text("error") } }
+    curAdd := conf.get("additionalResources").kind() == "object" ? conf.get("additionalResources") : Json {}
+    curDisk := curAdd.get("disk").kind() == "number" ? curAdd.num("disk") : 0
+    if diskRes.flag("present") && diskRes.num("value") != curDisk {
+        if diskRes.num("value") < curDisk {
+            return Json { ok: false, changed: false, cluster: null, error: "Disks can only grow; extra disk cannot be reduced." }
+        }
+        conf = conf.set("additionalResources", curAdd.set("disk", jsonValue(diskRes.num("value"))))
+        changed = true
+    }
+
+    tier := trimField(fields, "storageTier")
+    if tier != "" {
+        if !includes(storageTiers(), tier) {
+            return Json { ok: false, changed: false, cluster: null, error: "Storage tier must be one of " + join(storageTiers(), ", ") + "." }
+        }
+        curStorage := conf.get("clusterStorageConfiguration").kind() == "object" ? conf.get("clusterStorageConfiguration") : Json {}
+        conf = conf.set("clusterStorageConfiguration", curStorage.set("storageTierType", jsonValue("STORAGE_TIER_TYPE_" + tier)))
+        changed = true
+    }
+
+    if fields.get("allowedIpSourceRanges").present() {
+        ipRes := parseIpRanges(fields.text("allowedIpSourceRanges"))
+        if !ipRes.flag("ok") { return Json { ok: false, changed: false, cluster: null, error: ipRes.text("error") } }
+        conf = conf.set("allowedIpSourceRanges", ipRes.get("ranges"))
+        changed = true
+    }
+
+    if fields.get("labels").present() {
+        lblRes := parseLabels(fields.text("labels"))
+        if !lblRes.flag("ok") { return Json { ok: false, changed: false, cluster: null, error: lblRes.text("error") } }
+        next = next.set("labels", lblRes.get("labels"))
+        changed = true
+    }
+
+    rp := trimField(fields, "restartPolicy")
+    if rp != "" {
+        if !includes(restartPolicies(), rp) {
+            return Json { ok: false, changed: false, cluster: null, error: "Restart policy must be one of " + join(restartPolicies(), ", ") + "." }
+        }
+        conf = conf.set("restartPolicy", jsonValue("CLUSTER_CONFIGURATION_RESTART_POLICY_" + rp))
+        changed = true
+    }
+
+    rs := trimField(fields, "rebalanceStrategy")
+    if rs != "" {
+        if !includes(rebalanceStrategies(), rs) {
+            return Json { ok: false, changed: false, cluster: null, error: "Shard rebalancing must be one of " + join(rebalanceStrategies(), ", ") + "." }
+        }
+        conf = conf.set("rebalanceStrategy", jsonValue("CLUSTER_CONFIGURATION_REBALANCE_STRATEGY_" + rs))
+        changed = true
+    }
+
+    var db = conf.get("databaseConfiguration").kind() == "object" ? conf.get("databaseConfiguration") : Json {}
+    rfRes := intField(fields, "replicationFactor", "Replication factor", 1, false, 0)
+    if !rfRes.flag("ok") { return Json { ok: false, changed: false, cluster: null, error: rfRes.text("error") } }
+    wcRes := intField(fields, "writeConsistencyFactor", "Write consistency", 1, false, 0)
+    if !wcRes.flag("ok") { return Json { ok: false, changed: false, cluster: null, error: wcRes.text("error") } }
+
+    if rfRes.flag("present") || wcRes.flag("present") || fields.get("vectorsOnDisk").present() {
+        var col = db.get("collection").kind() == "object" ? db.get("collection") : Json {}
+        if rfRes.flag("present") { col = col.set("replicationFactor", jsonValue(rfRes.num("value"))) }
+        if wcRes.flag("present") { col = col.set("writeConsistencyFactor", jsonValue(wcRes.num("value"))) }
+        vod := fields.get("vectorsOnDisk")
+        if vod.present() && vod.asText() != "" {
+            vecs := col.get("vectors").kind() == "object" ? col.get("vectors") : Json {}
+            col = col.set("vectors", vecs.set("onDisk", jsonValue(vod.asText() == "true")))
+        }
+        db = db.set("collection", col)
+        changed = true
+    }
+
+    infVal := fields.get("inferenceEnabled")
+    if infVal.present() && infVal.asText() != "" {
+        db = db.set("inference", Json { enabled: infVal.asText() == "true" })
+        changed = true
+    }
+
+    audVal := fields.get("auditLogging")
+    if audVal.present() && audVal.asText() != "" {
+        curAud := db.get("auditLogging").kind() == "object" ? db.get("auditLogging") : Json {}
+        db = db.set("auditLogging", curAud.set("enabled", jsonValue(audVal.asText() == "true")))
+        changed = true
+    }
+
+    if changed {
+        conf = conf.set("databaseConfiguration", db)
+        next = next.set("configuration", conf)
+        return Json { ok: true, changed: true, cluster: next, error: "" }
+    }
+    return Json { ok: true, changed: false, cluster: null, error: "" }
+}
+
+func packageLabel(p: Json) string {
+    rc := p.get("resourceConfiguration").kind() == "object" ? p.get("resourceConfiguration") : Json {}
+    var specParts: string[] = []
+    if rc.text("cpu") != "" {
+        q := parseQuantity(rc.text("cpu"))
+        if q.kind() == "number" { specParts.push("" + q.asNum() + " vCPU") }
+    }
+    if rc.text("ram") != "" { specParts.push(rc.text("ram")) }
+    if rc.text("disk") != "" { specParts.push(rc.text("disk")) }
+
+    var parts: string[] = []
+    pName := p.text("name") != "" ? p.text("name") : p.text("id")
+    if pName != "" { parts.push(pName) }
+    specStr := join(specParts, " / ")
+    if specStr != "" { parts.push(specStr) }
+    if p.flag("multiAz") { parts.push("multi-AZ") }
+    return join(parts, ", ")
+}
+
+func metricPoint(m: Json) Json {
+    tsStr := m.text("timestamp")
+    if tsStr == "" { return jsonValue(null) }
+    tsMs := isoMillis(tsStr)
+    if !finite(tsMs) { return jsonValue(null) }
+    v := m.get("value")
+    var numVal = 0
+    if v.kind() == "number" {
+        numVal = v.asNum()
+    } else if v.kind() == "string" {
+        numVal = parseNumber(v.asText())
+    } else {
+        return jsonValue(null)
+    }
+    if !finite(numVal) { return jsonValue(null) }
+    return Json { timestamp: tsMs, value: numVal }
+}
+
+func maxAcrossNodes(nodes: Json[], key: string) Json[] {
+    byTs := dict<number>()
+    tsNums := dict<number>()
+    var keys: string[] = []
+    for node in nodes {
+        for m in node.rows(key) {
+            pt := metricPoint(m)
+            if !pt.present() { continue }
+            tsMs := pt.num("timestamp")
+            val := pt.num("value")
+            tk := "" + tsMs
+            if byTs.has(tk) {
+                byTs.put(tk, max(byTs.getOr(tk, val), val))
+            } else {
+                keys.push(tk)
+                tsNums.put(tk, tsMs)
+                byTs.put(tk, val)
+            }
+        }
+    }
+    var pts: Json[] = []
+    for tk in keys {
+        pts.push(Json { timestamp: tsNums.getOr(tk, 0), value: byTs.getOr(tk, 0) })
+    }
+    return sorted(pts, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+}
+
+export func usageSeries(res: Json) Json[] {
+    if res.kind() != "object" { return [] }
+    specs := [
+        Json { key: "cpu", label: "CPU", unit: "" },
+        Json { key: "ram", label: "RAM", unit: "" },
+        Json { key: "ramCache", label: "RAM Cache", unit: "" },
+        Json { key: "ramRss", label: "RAM RSS", unit: "" },
+        Json { key: "ramQdrantRss", label: "Qdrant RSS", unit: "" },
+        Json { key: "disk", label: "Disk", unit: "" },
+        Json { key: "rps", label: "Requests per Second", unit: "req/s" },
+        Json { key: "latency", label: "Request Latency", unit: "" },
+        Json { key: "gpu", label: "GPU", unit: "" },
+        Json { key: "gpuRam", label: "GPU RAM", unit: "" }
+    ]
+    var out: Json[] = []
+    for sp in specs {
+        var pts: Json[] = []
+        for m in res.rows(sp.text("key")) {
+            pt := metricPoint(m)
+            if pt.present() { pts.push(pt) }
+        }
+        if pts.length == 0 { continue }
+        var entry = Json { label: sp.text("label"), points: pts }
+        if sp.text("unit") != "" { entry = entry.set("unit", jsonValue(sp.text("unit"))) }
+        out.push(entry)
+    }
+    nodes := res.rows("nodes")
+    diskPts := maxAcrossNodes(nodes, "disk")
+    if diskPts.length > 0 {
+        out.push(Json { label: diskMaxNodeSeries(), unit: "bytes", points: diskPts })
+    }
+    rssPts := maxAcrossNodes(nodes, "ramRss")
+    if rssPts.length > 0 {
+        out.push(Json { label: ramRssMaxNodeSeries(), unit: "bytes", points: rssPts })
+    }
+    return out
+}
+
+export func createQdrantCloudClient(rawCreds: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    return createQdrantCloudClientWithServices(rawCreds, resourceTypes, services, secretsOf(services))
+}
+
+export func createQdrantCloudClientWithServices(
+    rawCreds: Json,
+    resourceTypes: Json[],
+    services: HostServices,
+    secretsService: SecretHostServices
+) PluginClient | null {
+    apiKey := trimField(rawCreds, "apiKey")
+    if apiKey == "" {
+        return null
+    }
+    qdrantAccountId := trimField(rawCreds, "accountId")
+    if qdrantAccountId == "" {
+        return null
+    }
+    acct := pathEncode(qdrantAccountId)
+    caCert := rawCreds.text("caCert")
+    http := httpOf(services)
+
+    clusterCache := dict<Json>()
+    regionCache := dict<Json>()
+    releaseCache := dict<Json>()
+
+    invalidateClusters := () => {
+        clusterCache.remove("list")
+    }
+
+    fetchClusters := () => {
+        if clusterCache.has("list") {
+            entry := clusterCache.getOr("list", Json {})
+            if now() - entry.num("at") < clusterTtlMs() {
+                return Json { ok: true, items: entry.rows("items"), error: "" }
+            }
+        }
+        res := cloudGetAll(apiKey, caCert, http, "/api/cluster/v1/accounts/" + acct + "/clusters", "items")
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") }
+        }
+        var active: Json[] = []
+        for c in res.rows("items") {
+            if c.text("deletedAt") == "" { active.push(c) }
+        }
+        clusterCache.put("list", Json { at: now(), items: active })
+        return Json { ok: true, status: 200, items: active, error: "" }
+    }
+
+    clusterNameOf := (id: string) => {
+        cRes := fetchClusters()
+        if !cRes.flag("ok") { return "" }
+        for c in cRes.rows("items") {
+            if c.text("id") == id { return c.text("name") }
+        }
+        return ""
+    }
+
+    getClusterById := (id: string) => {
+        res := cloudRequest(apiKey, caCert, http, "GET", "/api/cluster/v1/accounts/" + acct + "/clusters/" + pathEncode(id), Json {}, jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), cluster: null, error: res.text("error") } }
+        return Json { ok: true, status: 200, cluster: res.get("body").get("cluster"), error: "" }
+    }
+
+    fetchReleases := () => {
+        if releaseCache.has("list") {
+            entry := releaseCache.getOr("list", Json {})
+            if now() - entry.num("at") < catalogTtlMs() {
+                return Json { ok: true, items: entry.rows("items"), error: "" }
+            }
+        }
+        res := cloudRequest(apiKey, caCert, http, "GET", "/api/cluster/v1/accounts/" + acct + "/releases", Json {}, jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+        items := res.get("body").kind() == "object" ? res.get("body").rows("items") : []
+        releaseCache.put("list", Json { at: now(), items })
+        return Json { ok: true, items, error: "" }
+    }
+
+    fetchRegions := () => {
+        if regionCache.has("list") {
+            entry := regionCache.getOr("list", Json {})
+            if now() - entry.num("at") < catalogTtlMs() {
+                return Json { ok: true, items: entry.rows("items"), error: "" }
+            }
+        }
+        pRes := cloudRequest(apiKey, caCert, http, "GET", "/api/platform/v1/accounts/" + acct + "/cloud-providers", Json {}, jsonValue(null))
+        if !pRes.flag("ok") { return Json { ok: false, items: [], error: pRes.text("error") } }
+        providers := pRes.get("body").kind() == "object" ? pRes.get("body").rows("items") : []
+        var choices: Json[] = []
+        for p in providers {
+            if p.get("available").kind() == "boolean" && !p.flag("available") { continue }
+            pid := p.text("id")
+            rRes := cloudRequest(apiKey, caCert, http, "GET", "/api/platform/v1/accounts/" + acct + "/cloud-providers/" + pathEncode(pid) + "/regions", Json {}, jsonValue(null))
+            if !rRes.flag("ok") { continue }
+            regs := rRes.get("body").kind() == "object" ? rRes.get("body").rows("items") : []
+            for r in regs {
+                if r.get("available").kind() == "boolean" && !r.flag("available") { continue }
+                rid := r.text("id")
+                rname := r.text("name")
+                lbl := pid == "hybrid"
+                    ? "Hybrid: " + (rname != "" ? rname : rid)
+                    : toUpper(pid) + " " + rid + (rname != "" ? " (" + rname + ")" : "")
+                choices.push(Json {
+                    key: pid + "/" + rid,
+                    provider: pid,
+                    region: rid,
+                    label: lbl
+                })
+            }
+        }
+        regionCache.put("list", Json { at: now(), items: choices })
+        return Json { ok: true, items: choices, error: "" }
+    }
+
+    packagesFor := (provider: string, region: string) => {
+        var out: Json[] = []
+        res := cloudRequest(
+            apiKey,
+            caCert,
+            http,
+            "GET",
+            "/api/booking/v1/accounts/" + acct + "/packages",
+            Json { cloudProviderId: provider, cloudProviderRegionId: region },
+            jsonValue(null)
+        )
+        if !res.flag("ok") { return out }
+        items := res.get("body").kind() == "object" ? res.get("body").rows("items") : []
+        for p in items {
+            st := p.text("status")
+            if st == "" || st == "PACKAGE_STATUS_ACTIVE" { out.push(p) }
+        }
+        return out
+    }
+
+    getDbKey := (accountId: string, clusterId: string) => {
+        return readKept(secretsService, clusterResourceId(accountId, clusterId), dbKeyField())
+    }
+
+    listDatabaseKeys := (clusterId: string) => {
+        q := clusterId != "" ? Json { clusterId } : Json {}
+        res := cloudRequest(apiKey, caCert, http, "GET", "/api/cluster/auth/v2/accounts/" + acct + "/database-api-keys", q, jsonValue(null))
+        if !res.flag("ok") { return Json { ok: false, status: res.num("status"), items: [], error: res.text("error") } }
+        checked := listItems(res.get("body"), "/api/cluster/auth/v2/accounts/{accountId}/database-api-keys")
+        if !checked.flag("ok") { return Json { ok: false, status: 0, items: [], error: checked.text("error") } }
+        return Json { ok: true, status: 200, items: checked.rows("items"), error: "" }
+    }
+
+    databaseKeyCluster := (id: string) => {
+        kRes := listDatabaseKeys("")
+        if !kRes.flag("ok") { return Json { ok: false, clusterId: "", error: kRes.text("error") } }
+        for k in kRes.rows("items") {
+            if k.text("id") == id {
+                cid := k.text("clusterId")
+                if cid == "" {
+                    return Json { ok: false, clusterId: "", error: "Qdrant Cloud did not say which cluster key " + id + " is on." }
+                }
+                return Json { ok: true, clusterId: cid, error: "" }
+            }
+        }
+        return Json { ok: false, clusterId: "", error: "Qdrant Cloud API error 404 for database-api-keys: Database API key " + id + " was not found." }
+    }
+
+    listBackupSchedules := () => {
+        return cloudGetAll(apiKey, caCert, http, "/api/cluster/backup/v1/accounts/" + acct + "/backup_schedules", "items")
+    }
+
+    getBackupScheduleById := (id: string) => {
+        sRes := listBackupSchedules()
+        if !sRes.flag("ok") { return Json { ok: false, schedule: null, error: sRes.text("error") } }
+        var cid = ""
+        var found = false
+        for s in sRes.rows("items") {
+            if s.text("id") == id {
+                found = true
+                cid = s.text("clusterId")
+                break
+            }
+        }
+        if !found {
+            return Json { ok: false, schedule: null, error: "Qdrant Cloud API error 404 for backup_schedules: Backup schedule " + id + " was not found." }
+        }
+        if cid == "" {
+            return Json { ok: false, schedule: null, error: "Qdrant Cloud did not say which cluster backup schedule " + id + " is on." }
+        }
+        res := cloudRequest(
+            apiKey,
+            caCert,
+            http,
+            "GET",
+            "/api/cluster/backup/v1/accounts/" + acct + "/backup_schedules/" + pathEncode(id),
+            Json { clusterId: cid },
+            jsonValue(null)
+        )
+        if !res.flag("ok") { return Json { ok: false, schedule: null, error: res.text("error") } }
+        return Json { ok: true, schedule: res.get("body").get("backupSchedule"), error: "" }
+    }
+
+    listCollectionsForCluster := (c: Json, accountId: string, maxLimit: number, capMode: bool) => {
+        cid := c.text("id")
+        cName := c.text("name")
+        kept := getDbKey(accountId, cid)
+        if !kept.flag("ok") { return kept }
+        key := kept.text("value")
+        if key == "" { return Json { ok: true, items: [], error: "" } }
+        url := clusterRestUrl(c)
+        if url == "" {
+            return Json { ok: false, items: [], error: "Qdrant Cloud cluster " + cName + " has no endpoint to read from." }
+        }
+        if clusterPhase(c) == "SUSPENDED" {
+            return Json { ok: false, items: [], error: "Qdrant Cloud cluster " + cName + " is suspended, so its collections cannot be read." }
+        }
+        res := databaseRequest(url, key, caCert, http, "GET", "/collections", Json {}, jsonValue(null))
+        if !res.flag("ok") {
+            return Json { ok: false, items: [], error: res.text("error") }
+        }
+        body := res.get("body")
+        resultObj := body.kind() == "object" ? body.get("result") : jsonValue(null)
+        checked := requireListPage(resultObj, vendor(), "/collections", "collections")
+        if !checked.flag("ok") {
+            return Json { ok: false, items: [], error: checked.text("error") }
+        }
+        rawCols := checked.rows("items")
+        var picked: Json[] = rawCols
+        if capMode {
+            capRes := withinListCap(rawCols, maxLimit, vendor(), "/collections")
+            if !capRes.flag("ok") {
+                return Json { ok: false, items: [], error: capRes.text("error") }
+            }
+            picked = capRes.rows("items")
+        } else if rawCols.length > maxLimit {
+            var sliced: Json[] = []
+            var si = 0
+            for si < maxLimit {
+                sliced.push(rawCols[si])
+                si = si + 1
+            }
+            picked = sliced
+        }
+        var out: Json[] = []
+        for col in picked {
+            colName := col.text("name")
+            infoRes := databaseRequest(url, key, caCert, http, "GET", "/collections/" + pathEncode(colName), Json {}, jsonValue(null))
+            info := infoRes.flag("ok") && infoRes.get("body").kind() == "object"
+                ? infoRes.get("body").get("result")
+                : jsonValue(null)
+            out.push(mapCollection(cid, cName, colName, info, accountId))
+        }
+        return Json { ok: true, items: out, error: "" }
+    }
+
+    databaseAccess := (accountId: string, clusterId: string) => {
+        cRes := getClusterById(clusterId)
+        if !cRes.flag("ok") { return Json { ok: false, cluster: null, url: "", key: "", error: cRes.text("error") } }
+        cluster := cRes.get("cluster")
+        url := clusterRestUrl(cluster)
+        kept := getDbKey(accountId, clusterId)
+        if !kept.flag("ok") { return kept }
+        key := kept.text("value")
+        if url == "" { return Json { ok: false, cluster: null, url: "", key: "", error: "This cluster has no endpoint yet." } }
+        if key == "" {
+            return Json { ok: false, cluster: null, url: "", key: "", error: "Run Connect Infrawrench on the cluster first so Infrawrench has a database key." }
+        }
+        return Json { ok: true, cluster, url, key, error: "" }
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if typeId == "cluster" {
+            cRes := fetchClusters()
+            if !cRes.flag("ok") { return Json { ok: false, items: [], error: cRes.text("error") } }
+            var out: Json[] = []
+            for c in cRes.rows("items") { out.push(mapCluster(c, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "database-api-key" {
+            kRes := listDatabaseKeys("")
+            if !kRes.flag("ok") { return Json { ok: false, items: [], error: kRes.text("error") } }
+            cRes := fetchClusters()
+            if !cRes.flag("ok") { return Json { ok: false, items: [], error: cRes.text("error") } }
+            names := dict<string>()
+            for c in cRes.rows("items") { names.put(c.text("id"), c.text("name")) }
+            var out: Json[] = []
+            for k in kRes.rows("items") {
+                out.push(mapDatabaseKey(k, names.getOr(k.text("clusterId"), ""), accountId))
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "backup" {
+            bRes := cloudGetAll(apiKey, caCert, http, "/api/cluster/backup/v1/accounts/" + acct + "/backups", "items")
+            if !bRes.flag("ok") { return Json { ok: false, items: [], error: bRes.text("error") } }
+            var out: Json[] = []
+            for b in bRes.rows("items") {
+                if b.text("deletedAt") == "" { out.push(mapBackup(b, accountId)) }
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "backup-schedule" {
+            sRes := listBackupSchedules()
+            if !sRes.flag("ok") { return Json { ok: false, items: [], error: sRes.text("error") } }
+            cRes := fetchClusters()
+            if !cRes.flag("ok") { return Json { ok: false, items: [], error: cRes.text("error") } }
+            names := dict<string>()
+            for c in cRes.rows("items") { names.put(c.text("id"), c.text("name")) }
+            var out: Json[] = []
+            for s in sRes.rows("items") {
+                if s.text("deletedAt") == "" {
+                    out.push(mapBackupSchedule(s, names.getOr(s.text("clusterId"), ""), accountId))
+                }
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "backup-restore" {
+            rRes := cloudGetAll(apiKey, caCert, http, "/api/cluster/backup/v1/accounts/" + acct + "/backup_restores", "items")
+            if !rRes.flag("ok") { return Json { ok: false, items: [], error: rRes.text("error") } }
+            cRes := fetchClusters()
+            if !cRes.flag("ok") { return Json { ok: false, items: [], error: cRes.text("error") } }
+            names := dict<string>()
+            for c in cRes.rows("items") { names.put(c.text("id"), c.text("name")) }
+            var out: Json[] = []
+            for r in rRes.rows("items") {
+                out.push(mapRestore(r, names.getOr(r.text("clusterId"), ""), accountId))
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "hybrid-environment" {
+            res := cloudRequest(apiKey, caCert, http, "GET", "/api/hybrid/v1/accounts/" + acct + "/hybrid-cloud-environments", Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            checked := listItems(res.get("body"), "/api/hybrid/v1/accounts/{accountId}/hybrid-cloud-environments")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            var out: Json[] = []
+            for h in checked.rows("items") { out.push(mapHybridEnvironment(h, accountId)) }
+            return Json { ok: true, items: out, error: "" }
+        }
+        if typeId == "collection" {
+            cRes := fetchClusters()
+            if !cRes.flag("ok") { return Json { ok: false, items: [], error: cRes.text("error") } }
+            var out: Json[] = []
+            for c in cRes.rows("items") {
+                if clusterPhase(c) == "DELETING" { continue }
+                colsRes := listCollectionsForCluster(c, accountId, maxCollectionsPerCluster(), true)
+                if !colsRes.flag("ok") { return Json { ok: false, items: [], error: colsRes.text("error") } }
+                for item in colsRes.rows("items") { out.push(item) }
+            }
+            return Json { ok: true, items: out, error: "" }
+        }
+        return Json { ok: false, items: [], error: "Qdrant Cloud plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalOf(resourceId)
+        if typeId == "cluster" {
+            cRes := getClusterById(id)
+            if !cRes.flag("ok") { return Json { ok: false, item: null, error: cRes.text("error") } }
+            return Json { ok: true, item: mapCluster(cRes.get("cluster"), accountId), error: "" }
+        }
+        if typeId == "backup" {
+            res := cloudRequest(apiKey, caCert, http, "GET", "/api/cluster/backup/v1/accounts/" + acct + "/backups/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapBackup(res.get("body").get("backup"), accountId), error: "" }
+        }
+        if typeId == "backup-schedule" {
+            sRes := getBackupScheduleById(id)
+            if !sRes.flag("ok") { return Json { ok: false, item: null, error: sRes.text("error") } }
+            sched := sRes.get("schedule")
+            return Json { ok: true, item: mapBackupSchedule(sched, clusterNameOf(sched.text("clusterId")), accountId), error: "" }
+        }
+        if typeId == "hybrid-environment" {
+            res := cloudRequest(apiKey, caCert, http, "GET", "/api/hybrid/v1/accounts/" + acct + "/hybrid-cloud-environments/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return Json { ok: false, item: null, error: res.text("error") } }
+            return Json { ok: true, item: mapHybridEnvironment(res.get("body").get("hybridCloudEnvironment"), accountId), error: "" }
+        }
+        if typeId == "collection" {
+            parsed := parseCollectionId(resourceId)
+            if !parsed.flag("ok") { return Json { ok: false, item: null, error: parsed.text("error") } }
+            cid := parsed.text("clusterId")
+            colName := parsed.text("name")
+            cRes := getClusterById(cid)
+            if !cRes.flag("ok") { return Json { ok: false, item: null, error: cRes.text("error") } }
+            cluster := cRes.get("cluster")
+            kept := getDbKey(accountId, cid)
+            if !kept.flag("ok") { return kept }
+            key := kept.text("value")
+            var info = jsonValue(null)
+            if key != "" {
+                url := clusterRestUrl(cluster)
+                if url != "" {
+                    infoRes := databaseRequest(url, key, caCert, http, "GET", "/collections/" + pathEncode(colName), Json {}, jsonValue(null))
+                    if !infoRes.flag("ok") { return Json { ok: false, item: null, error: infoRes.text("error") } }
+                    info = infoRes.get("body").get("result")
+                }
+            }
+            return Json { ok: true, item: mapCollection(cid, cluster.text("name"), colName, info, accountId), error: "" }
+        }
+        allRes := listResourcesImpl(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, item: null, error: allRes.text("error") } }
+        for item in allRes.rows("items") {
+            if item.text("id") == resourceId || item.text("externalId") == id {
+                return Json { ok: true, item, error: "" }
+            }
+        }
+        return Json { ok: false, item: null, error: "Qdrant Cloud plugin: " + typeId + " " + id + " not found" }
+    }
+
+    createDatabaseKeyImpl := (clusterId: string, name: string, accessRules: Json[], expiresAt: string) => {
+        var keyBody = Json {
+            accountId: qdrantAccountId,
+            clusterId,
+            name,
+            accessRules
+        }
+        if expiresAt != "" {
+            ms := isoMillis(expiresAt)
+            isoStr := finite(ms) ? isoFromMillis(ms) : expiresAt
+            keyBody = keyBody.set("expiresAt", jsonValue(isoStr))
+        }
+        res := cloudRequest(
+            apiKey,
+            caCert,
+            http,
+            "POST",
+            "/api/cluster/auth/v2/accounts/" + acct + "/database-api-keys",
+            Json {},
+            Json { databaseApiKey: keyBody }
+        )
+        if !res.flag("ok") { return Json { ok: false, key: null, error: res.text("error") } }
+        return Json { ok: true, key: res.get("body").get("databaseApiKey"), error: "" }
+    }
+
+    createBackupImpl := (clusterId: string, fields: Json) => {
+        daysRes := intField(fields, "retentionDays", "Retention", 1, true, 365)
+        if !daysRes.flag("ok") { return Json { ok: false, backup: null, error: daysRes.text("error") } }
+        days := daysRes.flag("present") ? daysRes.num("value") : 7
+        name := trimField(fields, "name")
+        var bBody = Json {
+            accountId: qdrantAccountId,
+            clusterId,
+            retentionPeriod: daysToDuration(days)
+        }
+        if name != "" { bBody = bBody.set("displayName", jsonValue(name)) }
+        res := cloudRequest(
+            apiKey,
+            caCert,
+            http,
+            "POST",
+            "/api/cluster/backup/v1/accounts/" + acct + "/backups",
+            Json {},
+            Json { backup: bBody }
+        )
+        if !res.flag("ok") { return Json { ok: false, backup: null, error: res.text("error") } }
+        return Json { ok: true, backup: res.get("body").get("backup"), error: "" }
+    }
+
+    clusterOptions := (onlyHealthy: bool) => {
+        var opts: Json[] = []
+        cRes := fetchClusters()
+        if !cRes.flag("ok") { return opts }
+        for c in cRes.rows("items") {
+            if onlyHealthy && clusterPhase(c) != "HEALTHY" { continue }
+            opts.push(Json {
+                id: c.text("id"),
+                label: c.text("name"),
+                description: trim(c.text("cloudProviderId") + " " + c.text("cloudProviderRegionId"))
+            })
+        }
+        return opts
+    }
+
+    // ── Listing / Get / Outputs ──────────────────────────────────────────
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesImpl(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(jsonValue(res.rows("items")))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        if typeId == "cluster" && outputKey == "apiKey" {
+            kept := readKept(secretsService, resourceId, dbKeyField())
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            v := kept.text("value")
+            if v == "" {
+                return ClientReply.Err("No database key is stored yet. Run Connect Infrawrench on the cluster.", 0)
+            }
+            return ClientReply.Ok(jsonValue(v))
+        }
+        if typeId == "database-api-key" && outputKey == "apiKey" {
+            kept := readKept(secretsService, resourceId, dbKeyField())
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            v := kept.text("value")
+            if v == "" {
+                return ClientReply.Err("Qdrant shows a key once. Only keys created from Infrawrench keep their value here.", 0)
+            }
+            return ClientReply.Ok(jsonValue(v))
+        }
+        if typeId == "hybrid-environment" && outputKey == "bootstrapCommands" {
+            kept := readKept(secretsService, resourceId, bootstrapField())
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            v := kept.text("value")
+            if v == "" {
+                return ClientReply.Err("Run Generate bootstrap commands first.", 0)
+            }
+            return ClientReply.Ok(jsonValue(v))
+        }
+        res := getResourceImpl(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(jsonValue(res.get("item").get("resolvedOutputs").text(outputKey)))
+    }
+
+    // ── Detail ───────────────────────────────────────────────────────────
+
+    enrichDetailFn := (resource: Json) => {
+        if resource.text("resourceTypeId") != "cluster" { return ClientReply.Ok(resource) }
+        var fields = resource.get("fields").kind() == "object" ? resource.get("fields") : Json {}
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalOf(resource.text("id"))
+        acctId := resource.text("accountId")
+
+        cRes := getClusterById(id)
+        alertRes := cloudRequest(
+            apiKey,
+            caCert,
+            http,
+            "GET",
+            "/api/monitoring/v1/accounts/" + acct + "/cluster/" + pathEncode(id) + "/alerts",
+            Json { state: "CLUSTER_ALERT_STATE_FIRING" },
+            jsonValue(null)
+        )
+        relRes := cloudRequest(
+            apiKey,
+            caCert,
+            http,
+            "GET",
+            "/api/cluster/v1/accounts/" + acct + "/releases",
+            Json { clusterId: id },
+            jsonValue(null)
+        )
+        key := getDbKey(acctId, id).text("value")
+        if key != "" { fields = fields.set(enrichHasDbKey(), jsonValue("1")) }
+
+        if cRes.flag("ok") && cRes.get("cluster").kind() == "object" {
+            cluster := cRes.get("cluster")
+            st := cluster.get("state")
+            nodes := st.kind() == "object" ? st.rows("nodes") : []
+            if nodes.length > 0 {
+                var nRows: Json[] = []
+                for n in nodes {
+                    nr := n.get("notReadyInfo")
+                    note := nr.kind() == "object"
+                        ? (nr.text("reasonMessage") != "" ? nr.text("reasonMessage") : nr.text("conditionMessage"))
+                        : ""
+                    nRows.push(Json {
+                        name: n.text("name"),
+                        state: replace(n.text("state"), "CLUSTER_NODE_STATE_", ""),
+                        zone: n.text("availabilityZone"),
+                        version: n.text("version"),
+                        note
+                    })
+                }
+                fields = fields.set(enrichNodes(), jsonValue(jsonValue(nRows).encode()))
+            }
+
+            pkgs := packagesFor(cluster.text("cloudProviderId"), cluster.text("cloudProviderRegionId"))
+            if pkgs.length > 0 {
+                var pOpts: Json[] = []
+                for p in pkgs {
+                    var opt = Json { id: p.text("id"), label: packageLabel(p) }
+                    if p.get("unitIntPricePerHour").kind() == "number" {
+                        curr := p.text("currency") != "" ? p.text("currency") : "USD"
+                        monthly := (p.num("unitIntPricePerHour") / 100000) * 730
+                        opt = opt.set("description", jsonValue(curr + " " + fixed(monthly, 2) + " per node per month"))
+                    }
+                    pOpts.push(opt)
+                }
+                fields = fields.set(enrichPackages(), jsonValue(jsonValue(pOpts).encode()))
+            }
+
+            if key != "" && clusterRestUrl(cluster) != "" {
+                colsRes := listCollectionsForCluster(cluster, acctId, detailViewCollections(), false)
+                if colsRes.flag("ok") && colsRes.rows("items").length > 0 {
+                    var cRows: Json[] = []
+                    for col in colsRes.rows("items") {
+                        cf := col.get("fields")
+                        cRows.push(Json {
+                            name: col.text("displayName"),
+                            status: cf.text("status"),
+                            points: cf.get("pointsCount").present() ? cf.get("pointsCount").asText() : ""
+                        })
+                    }
+                    fields = fields.set(enrichCollections(), jsonValue(jsonValue(cRows).encode()))
+                }
+            }
+        }
+
+        if alertRes.flag("ok") && alertRes.get("body").kind() == "object" {
+            alerts := alertRes.get("body").rows("alerts")
+            if alerts.length > 0 {
+                var aRows: Json[] = []
+                for a in alerts {
+                    aRows.push(Json {
+                        severity: replace(a.text("severity"), "CLUSTER_ALERT_SEVERITY_", ""),
+                        title: a.text("title"),
+                        description: a.text("description"),
+                        at: a.text("lastFiringAt")
+                    })
+                }
+                fields = fields.set(enrichAlerts(), jsonValue(jsonValue(aRows).encode()))
+            }
+        }
+
+        if relRes.flag("ok") && relRes.get("body").kind() == "object" {
+            curVer := fields.text("version")
+            var newer: string[] = []
+            for r in relRes.get("body").rows("items") {
+                if !r.flag("unavailable") && !r.flag("endOfLife") && r.text("version") != curVer && r.text("version") != "" {
+                    newer.push(r.text("version"))
+                }
+            }
+            if newer.length > 0 {
+                fields = fields.set(enrichReleases(), jsonValue(jsonValue(newer).encode()))
+            }
+        }
+
+        return ClientReply.Ok(resource.set("fields", fields))
+    }
+
+    renderDetailFn := (resource: Json) => {
+        schema := renderQdrantDetail(resource, resourceTypes)
+        return ClientReply.Ok(withDetailMetricsCapability(schema, resourceTypes, resource.text("resourceTypeId"), 0))
+    }
+
+    renderSidebarItemFn := (resource: Json) => {
+        return renderQdrantSidebarItem(resource)
+    }
+
+    // ── Create config ────────────────────────────────────────────────────
+
+    getCreateConfigFn := (typeId: string, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() ? parentResourceIdJson.asText() : ""
+        fromCluster := contains(parentResourceId, ":cluster:")
+
+        if typeId == "cluster" {
+            rRes := fetchRegions()
+            regions := rRes.flag("ok") ? rRes.rows("items") : []
+            sizeMap := dict<Json>()
+            var sizeOrder: string[] = []
+            for r in regions {
+                rKey := r.text("key")
+                pkgs := packagesFor(r.text("provider"), r.text("region"))
+                for p in pkgs {
+                    pid := p.text("id")
+                    if sizeMap.has(pid) {
+                        ex := sizeMap.getOr(pid, Json {})
+                        var avail: string[] = []
+                        for a in ex.rows("availableFor") { avail.push(a.asText()) }
+                        avail.push(rKey)
+                        sizeMap.put(pid, ex.set("availableFor", jsonValue(avail)))
+                    } else {
+                        rc := p.get("resourceConfiguration").kind() == "object" ? p.get("resourceConfiguration") : Json {}
+                        cpuQ := parseQuantity(rc.text("cpu"))
+                        ramQ := parseQuantity(rc.text("ram"))
+                        diskQ := parseQuantity(rc.text("disk"))
+                        vcpus := cpuQ.kind() == "number" ? cpuQ.asNum() : 0
+                        memMb := ramQ.kind() == "number" ? round(ramQ.asNum() * 1024) : 0
+                        var opt = Json {
+                            id: pid,
+                            label: packageLabel(p),
+                            vcpus,
+                            memoryMb: memMb,
+                            availableFor: [rKey]
+                        }
+                        if diskQ.kind() == "number" { opt = opt.set("diskGb", diskQ) }
+                        if p.get("unitIntPricePerHour").kind() == "number" {
+                            monthly := round((p.num("unitIntPricePerHour") / 100000) * 730 * 100) / 100
+                            opt = opt.set("priceMonthly", jsonValue(monthly))
+                        }
+                        pType := p.text("type")
+                        if pType != "" {
+                            cat := pType == "free"
+                                ? "Free"
+                                : (contains(p.text("tier"), "PREMIUM") ? "Premium" : "Standard")
+                            opt = opt.set("category", jsonValue(cat))
+                        }
+                        sizeOrder.push(pid)
+                        sizeMap.put(pid, opt)
+                    }
+                }
+            }
+
+            var sizes: Json[] = []
+            for pid in sizeOrder { sizes.push(sizeMap.getOr(pid, Json {})) }
+
+            var regionOpts: Json[] = []
+            var firstRegionKey = ""
+            for r in regions {
+                regionOpts.push(Json { id: r.text("key"), label: r.text("label") })
+                if firstRegionKey == "" && r.text("provider") != "hybrid" {
+                    firstRegionKey = r.text("key")
+                }
+            }
+            if firstRegionKey == "" && regions.length > 0 {
+                firstRegionKey = regions[0].text("key")
+            }
+
+            var regionField = Json {
+                key: "region",
+                label: "Region",
+                kind: "region-picker",
+                required: true,
+                regions: regionOpts
+            }
+            if firstRegionKey != "" {
+                regionField = regionField.set("defaultValue", jsonValue(firstRegionKey))
+            }
+
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "search-prod",
+                        description: "Letters, digits, underscores and hyphens"
+                    },
+                    regionField,
+                    Json {
+                        key: "packageId",
+                        label: "Package (per node)",
+                        kind: "size-picker",
+                        required: true,
+                        filterByFieldKey: "region",
+                        sizes,
+                        description: "Prices are per node per month at the list rate, before discounts"
+                    },
+                    Json { key: "nodes", label: "Nodes", kind: "number", required: true, minValue: 1, defaultValue: "1" },
+                    Json { key: "additionalDiskGib", label: "Extra disk per node (GiB)", kind: "number", required: false, minValue: 0, defaultValue: "0" },
+                    Json {
+                        key: "storageTier",
+                        label: "Storage tier",
+                        kind: "select",
+                        required: false,
+                        defaultValue: "COST_OPTIMISED",
+                        options: [
+                            Json { id: "COST_OPTIMISED", label: "Cost optimised" },
+                            Json { id: "BALANCED", label: "Balanced (more IOPS)" },
+                            Json { id: "PERFORMANCE", label: "Performance (most IOPS)" }
+                        ]
+                    },
+                    Json {
+                        key: "allowedIpSourceRanges",
+                        label: "Allowed IP ranges",
+                        kind: "string-list",
+                        required: false,
+                        placeholder: "203.0.113.0/24",
+                        description: "Leave empty to allow all addresses"
+                    },
+                    Json {
+                        key: "labels",
+                        label: "Labels",
+                        kind: "text",
+                        required: false,
+                        placeholder: "env=prod, team=search"
+                    }
+                ]
+            })
+        }
+
+        if typeId == "database-api-key" {
+            var fields: Json[] = []
+            if !fromCluster {
+                fields.push(Json {
+                    key: "clusterId",
+                    label: "Cluster",
+                    kind: "select",
+                    required: true,
+                    options: clusterOptions(false)
+                })
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            fields.push(Json {
+                key: "access",
+                label: "Access",
+                kind: "select",
+                required: true,
+                defaultValue: "MANAGE",
+                options: [
+                    Json { id: "MANAGE", label: "Manage (read, write and administer everything)" },
+                    Json { id: "READ_ONLY", label: "Read-only (every collection)" },
+                    Json { id: "COLLECTION", label: "One collection only" }
+                ]
+            })
+            fields.push(Json {
+                key: "collectionName",
+                label: "Collection",
+                kind: "text",
+                required: true,
+                showWhen: Json { fieldKey: "access", fieldValue: "COLLECTION" },
+                description: "Collection-scoped keys need JWT RBAC enabled on the cluster"
+            })
+            fields.push(Json {
+                key: "collectionAccess",
+                label: "Collection access",
+                kind: "select",
+                required: true,
+                defaultValue: "READ_ONLY",
+                showWhen: Json { fieldKey: "access", fieldValue: "COLLECTION" },
+                options: [
+                    Json { id: "READ_ONLY", label: "Read-only" },
+                    Json { id: "READ_WRITE", label: "Read and write" }
+                ]
+            })
+            fields.push(Json {
+                key: "expiresAt",
+                label: "Expires",
+                kind: "datetime",
+                datetimeMode: "datetime",
+                required: false,
+                description: "Leave empty for a key that never expires"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "backup" {
+            var fields: Json[] = []
+            if !fromCluster {
+                fields.push(Json {
+                    key: "clusterId",
+                    label: "Cluster",
+                    kind: "select",
+                    required: true,
+                    options: clusterOptions(false)
+                })
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: false })
+            fields.push(Json {
+                key: "retentionDays",
+                label: "Keep for (days)",
+                kind: "number",
+                required: true,
+                minValue: 1,
+                maxValue: 365,
+                defaultValue: "7"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "backup-schedule" {
+            var fields: Json[] = []
+            if !fromCluster {
+                fields.push(Json {
+                    key: "clusterId",
+                    label: "Cluster",
+                    kind: "select",
+                    required: true,
+                    options: clusterOptions(false)
+                })
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: false })
+            var presetOpts: Json[] = []
+            for p in schedulePresets() { presetOpts.push(p) }
+            presetOpts.push(Json { id: "custom", label: "Custom cron expression" })
+            fields.push(Json {
+                key: "preset",
+                label: "Frequency",
+                kind: "select",
+                required: true,
+                defaultValue: "0 2 * * *",
+                options: presetOpts
+            })
+            fields.push(Json {
+                key: "schedule",
+                label: "Cron expression (UTC)",
+                kind: "text",
+                required: true,
+                placeholder: "30 1 * * 1-5",
+                showWhen: Json { fieldKey: "preset", fieldValue: "custom" }
+            })
+            fields.push(Json {
+                key: "retentionDays",
+                label: "Keep each backup for (days)",
+                kind: "number",
+                required: true,
+                minValue: 1,
+                maxValue: 365,
+                defaultValue: "7"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "hybrid-environment" {
+            return ClientReply.Ok(Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "namespace",
+                        label: "Kubernetes namespace",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "qdrant",
+                        description: "Where the Qdrant operator and clusters are installed; fixed after bootstrap"
+                    }
+                ]
+            })
+        }
+
+        if typeId == "collection" {
+            var fields: Json[] = []
+            if !fromCluster {
+                fields.push(Json {
+                    key: "clusterId",
+                    label: "Cluster",
+                    kind: "select",
+                    required: true,
+                    description: "Clusters Infrawrench has a database key for (Connect Infrawrench)",
+                    options: clusterOptions(true)
+                })
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            fields.push(Json {
+                key: "vectorSize",
+                label: "Vector size",
+                kind: "number",
+                required: true,
+                minValue: 1,
+                maxValue: 65536,
+                defaultValue: "1536",
+                description: "Dimensions of the embeddings you will store"
+            })
+            fields.push(Json {
+                key: "distance",
+                label: "Distance",
+                kind: "select",
+                required: true,
+                defaultValue: "Cosine",
+                options: [
+                    Json { id: "Cosine", label: "Cosine" },
+                    Json { id: "Dot", label: "Dot product" },
+                    Json { id: "Euclid", label: "Euclidean" },
+                    Json { id: "Manhattan", label: "Manhattan" }
+                ]
+            })
+            fields.push(Json { key: "shardNumber", label: "Shards", kind: "number", required: false, minValue: 1 })
+            fields.push(Json { key: "replicationFactor", label: "Replication factor", kind: "number", required: false, minValue: 1 })
+            fields.push(Json {
+                key: "onDisk",
+                label: "Store vectors on disk",
+                kind: "select",
+                required: false,
+                defaultValue: "false",
+                options: [
+                    Json { id: "false", label: "No, keep them in RAM" },
+                    Json { id: "true", label: "Yes, memory-map from disk" }
+                ]
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        return ClientReply.Err("Qdrant Cloud plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    // ── Create ───────────────────────────────────────────────────────────
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+        parentResourceId := parentResourceIdJson.present() ? parentResourceIdJson.asText() : ""
+        clusterId := contains(parentResourceId, ":cluster:") ? externalOf(parentResourceId) : trimField(fields, "clusterId")
+
+        if typeId == "cluster" {
+            name := trimField(fields, "name")
+            if !testPattern("^[A-Za-z0-9_-]{2,64}$", "", name) {
+                return ClientReply.Err("Cluster names are 2 to 64 letters, digits, underscores or hyphens.", 0)
+            }
+            regRaw := trimField(fields, "region")
+            slash := indexOf(regRaw, "/")
+            if slash <= 0 || slash >= len(regRaw) - 1 { return ClientReply.Err("Choose a region.", 0) }
+            provider := substring(regRaw, 0, slash)
+            region := substring(regRaw, slash + 1, len(regRaw))
+            packageId := trimField(fields, "packageId")
+            if packageId == "" { return ClientReply.Err("Choose a package.", 0) }
+            nodesRes := intField(fields, "nodes", "Nodes", 1, false, 0)
+            if !nodesRes.flag("ok") { return ClientReply.Err(nodesRes.text("error"), 0) }
+            diskRes := intField(fields, "additionalDiskGib", "Extra disk", 0, false, 0)
+            if !diskRes.flag("ok") { return ClientReply.Err(diskRes.text("error"), 0) }
+            ipRes := parseIpRanges(fields.text("allowedIpSourceRanges"))
+            if !ipRes.flag("ok") { return ClientReply.Err(ipRes.text("error"), 0) }
+            lblRes := parseLabels(fields.text("labels"))
+            if !lblRes.flag("ok") { return ClientReply.Err(lblRes.text("error"), 0) }
+
+            var conf = Json {
+                numberOfNodes: nodesRes.flag("present") ? nodesRes.num("value") : 1,
+                packageId
+            }
+            if diskRes.flag("present") && diskRes.num("value") > 0 {
+                conf = conf.set("additionalResources", Json { disk: diskRes.num("value") })
+            }
+            tier := trimField(fields, "storageTier")
+            if tier != "" && tier != "COST_OPTIMISED" {
+                conf = conf.set("clusterStorageConfiguration", Json { storageTierType: "STORAGE_TIER_TYPE_" + tier })
+            }
+            if ipRes.rows("ranges").length > 0 {
+                conf = conf.set("allowedIpSourceRanges", ipRes.get("ranges"))
+            }
+
+            var clusterObj = Json {
+                accountId: qdrantAccountId,
+                name,
+                cloudProviderId: provider,
+                cloudProviderRegionId: region,
+                configuration: conf
+            }
+            if lblRes.rows("labels").length > 0 {
+                clusterObj = clusterObj.set("labels", lblRes.get("labels"))
+            }
+            res := cloudRequest(apiKey, caCert, http, "POST", "/api/cluster/v1/accounts/" + acct + "/clusters", Json {}, Json { cluster: clusterObj })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidateClusters()
+            return ClientReply.Ok(mapCluster(res.get("body").get("cluster"), accountId))
+        }
+
+        if typeId == "database-api-key" {
+            if clusterId == "" { return ClientReply.Err("Choose a cluster.", 0) }
+            name := trimField(fields, "name")
+            if !testPattern("^[A-Za-z0-9 _-]{1,64}$", "", name) {
+                return ClientReply.Err("Key names use letters, digits, spaces, underscores and hyphens.", 0)
+            }
+            access := trimField(fields, "access")
+            if access == "" { access = "MANAGE" }
+            var rules: Json[] = []
+            if access == "COLLECTION" {
+                colName := trimField(fields, "collectionName")
+                if colName == "" { return ClientReply.Err("Enter the collection the key may access.", 0) }
+                colAcc := trimField(fields, "collectionAccess")
+                if colAcc == "" { colAcc = "READ_ONLY" }
+                rules = [Json {
+                    collectionAccess: Json {
+                        collectionName: colName,
+                        accessType: "COLLECTION_ACCESS_RULE_ACCESS_TYPE_" + colAcc
+                    }
+                }]
+            } else {
+                rules = [Json { globalAccess: Json { accessType: "GLOBAL_ACCESS_RULE_ACCESS_TYPE_" + access } }]
+            }
+            kRes := createDatabaseKeyImpl(clusterId, name, rules, trimField(fields, "expiresAt"))
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+            created := kRes.get("key")
+            inst := mapDatabaseKey(created, clusterNameOf(clusterId), accountId)
+            if created.text("key") != "" {
+                kept := keepIfAble(secretsService, inst.text("id"), dbKeyField(), created.text("key"))
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            }
+            return ClientReply.Ok(inst)
+        }
+
+        if typeId == "backup" {
+            if clusterId == "" { return ClientReply.Err("Choose a cluster.", 0) }
+            bRes := createBackupImpl(clusterId, fields)
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+            return ClientReply.Ok(mapBackup(bRes.get("backup"), accountId))
+        }
+
+        if typeId == "backup-schedule" {
+            if clusterId == "" { return ClientReply.Err("Choose a cluster.", 0) }
+            preset := trimField(fields, "preset")
+            sched := (preset != "" && preset != "custom") ? preset : trimField(fields, "schedule")
+            cronErr := checkCron(sched)
+            if cronErr != "" { return ClientReply.Err(cronErr, 0) }
+            daysRes := intField(fields, "retentionDays", "Retention", 1, true, 365)
+            if !daysRes.flag("ok") { return ClientReply.Err(daysRes.text("error"), 0) }
+            days := daysRes.flag("present") ? daysRes.num("value") : 7
+            name := trimField(fields, "name")
+            var sObj = Json {
+                accountId: qdrantAccountId,
+                clusterId,
+                schedule: sched,
+                retentionPeriod: daysToDuration(days)
+            }
+            if name != "" { sObj = sObj.set("displayName", jsonValue(name)) }
+            res := cloudRequest(
+                apiKey,
+                caCert,
+                http,
+                "POST",
+                "/api/cluster/backup/v1/accounts/" + acct + "/backup_schedules",
+                Json {},
+                Json { backupSchedule: sObj }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapBackupSchedule(res.get("body").get("backupSchedule"), clusterNameOf(clusterId), accountId))
+        }
+
+        if typeId == "hybrid-environment" {
+            name := trimField(fields, "name")
+            if !testPattern("^[A-Za-z0-9_-]{2,64}$", "", name) {
+                return ClientReply.Err("Environment names are letters, digits, underscores or hyphens.", 0)
+            }
+            ns := trimField(fields, "namespace")
+            if ns == "" { ns = "qdrant" }
+            res := cloudRequest(
+                apiKey,
+                caCert,
+                http,
+                "POST",
+                "/api/hybrid/v1/accounts/" + acct + "/hybrid-cloud-environments",
+                Json {},
+                Json {
+                    hybridCloudEnvironment: Json {
+                        accountId: qdrantAccountId,
+                        name,
+                        configuration: Json { namespace: ns }
+                    }
+                }
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapHybridEnvironment(res.get("body").get("hybridCloudEnvironment"), accountId))
+        }
+
+        if typeId == "collection" {
+            if clusterId == "" { return ClientReply.Err("Choose a cluster.", 0) }
+            name := trimField(fields, "name")
+            if name == "" || testPattern("[/\\\\\\s]", "", name) {
+                return ClientReply.Err("Collection names cannot contain spaces or slashes.", 0)
+            }
+            acc := databaseAccess(accountId, clusterId)
+            if !acc.flag("ok") { return ClientReply.Err(acc.text("error"), 0) }
+            vecRes := intField(fields, "vectorSize", "Vector size", 1, false, 0)
+            if !vecRes.flag("ok") { return ClientReply.Err(vecRes.text("error"), 0) }
+            shRes := intField(fields, "shardNumber", "Shards", 1, false, 0)
+            if !shRes.flag("ok") { return ClientReply.Err(shRes.text("error"), 0) }
+            rfRes := intField(fields, "replicationFactor", "Replication factor", 1, false, 0)
+            if !rfRes.flag("ok") { return ClientReply.Err(rfRes.text("error"), 0) }
+
+            dist := trimField(fields, "distance")
+            if dist == "" { dist = "Cosine" }
+            var vectors = Json {
+                size: vecRes.flag("present") ? vecRes.num("value") : 1536,
+                distance: dist
+            }
+            if fields.text("onDisk") == "true" { vectors = vectors.set("on_disk", jsonValue(true)) }
+            var body = Json { vectors }
+            if shRes.flag("present") && shRes.num("value") > 0 { body = body.set("shard_number", jsonValue(shRes.num("value"))) }
+            if rfRes.flag("present") && rfRes.num("value") > 0 { body = body.set("replication_factor", jsonValue(rfRes.num("value"))) }
+
+            url := acc.text("url")
+            key := acc.text("key")
+            putRes := databaseRequest(url, key, caCert, http, "PUT", "/collections/" + pathEncode(name), Json {}, body)
+            if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+            infoRes := databaseRequest(url, key, caCert, http, "GET", "/collections/" + pathEncode(name), Json {}, jsonValue(null))
+            info := infoRes.flag("ok") && infoRes.get("body").kind() == "object"
+                ? infoRes.get("body").get("result")
+                : jsonValue(null)
+            return ClientReply.Ok(mapCollection(clusterId, acc.get("cluster").text("name"), name, info, accountId))
+        }
+
+        return ClientReply.Err("Qdrant Cloud plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    // ── Update ───────────────────────────────────────────────────────────
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalOf(resourceId)
+
+        if typeId == "cluster" {
+            cRes := getClusterById(id)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            var rels: Json[] = []
+            if trimField(fields, "version") != "" {
+                rRes := fetchReleases()
+                if rRes.flag("ok") { rels = rRes.rows("items") }
+            }
+            upd := buildClusterUpdate(cRes.get("cluster"), fields, rels)
+            if !upd.flag("ok") { return ClientReply.Err(upd.text("error"), 0) }
+            if upd.flag("changed") {
+                pRes := cloudRequest(
+                    apiKey,
+                    caCert,
+                    http,
+                    "PUT",
+                    "/api/cluster/v1/accounts/" + acct + "/clusters/" + pathEncode(id),
+                    Json {},
+                    Json { cluster: upd.get("cluster") }
+                )
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                invalidateClusters()
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "backup" {
+            name := trimField(fields, "name")
+            if name != "" {
+                pRes := cloudRequest(
+                    apiKey,
+                    caCert,
+                    http,
+                    "PATCH",
+                    "/api/cluster/backup/v1/accounts/" + acct + "/backups/" + pathEncode(id),
+                    Json {},
+                    Json { backup: Json { id, accountId: qdrantAccountId, displayName: name } }
+                )
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "backup-schedule" {
+            sRes := getBackupScheduleById(id)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), 0) }
+            var sched = withoutKey(sRes.get("schedule"), "status")
+            if trimField(fields, "schedule") != "" {
+                cronErr := checkCron(fields.text("schedule"))
+                if cronErr != "" { return ClientReply.Err(cronErr, 0) }
+                sched = sched.set("schedule", jsonValue(trimField(fields, "schedule")))
+            }
+            daysRes := intField(fields, "retentionDays", "Retention", 1, true, 365)
+            if !daysRes.flag("ok") { return ClientReply.Err(daysRes.text("error"), 0) }
+            if daysRes.flag("present") {
+                sched = sched.set("retentionPeriod", jsonValue(daysToDuration(daysRes.num("value"))))
+            }
+            if fields.get("name").present() {
+                sched = sched.set("displayName", jsonValue(trimField(fields, "name")))
+            }
+            pRes := cloudRequest(
+                apiKey,
+                caCert,
+                http,
+                "PUT",
+                "/api/cluster/backup/v1/accounts/" + acct + "/backup_schedules/" + pathEncode(id),
+                Json {},
+                Json { backupSchedule: sched }
+            )
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "hybrid-environment" {
+            name := trimField(fields, "name")
+            if name != "" {
+                gRes := cloudRequest(apiKey, caCert, http, "GET", "/api/hybrid/v1/accounts/" + acct + "/hybrid-cloud-environments/" + pathEncode(id), Json {}, jsonValue(null))
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                env := withoutKey(gRes.get("body").get("hybridCloudEnvironment"), "status").set("name", jsonValue(name))
+                pRes := cloudRequest(
+                    apiKey,
+                    caCert,
+                    http,
+                    "PUT",
+                    "/api/hybrid/v1/accounts/" + acct + "/hybrid-cloud-environments/" + pathEncode(id),
+                    Json {},
+                    Json { hybridCloudEnvironment: env }
+                )
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        if typeId == "collection" {
+            parsed := parseCollectionId(resourceId)
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            rfRes := intField(fields, "replicationFactor", "Replication factor", 1, false, 0)
+            if !rfRes.flag("ok") { return ClientReply.Err(rfRes.text("error"), 0) }
+            wcRes := intField(fields, "writeConsistencyFactor", "Write consistency", 1, false, 0)
+            if !wcRes.flag("ok") { return ClientReply.Err(wcRes.text("error"), 0) }
+            var params = Json {}
+            if rfRes.flag("present") { params = params.set("replication_factor", jsonValue(rfRes.num("value"))) }
+            if wcRes.flag("present") { params = params.set("write_consistency_factor", jsonValue(wcRes.num("value"))) }
+            if params.keys().length > 0 {
+                acc := databaseAccess(accountId, parsed.text("clusterId"))
+                if !acc.flag("ok") { return ClientReply.Err(acc.text("error"), 0) }
+                pRes := databaseRequest(
+                    acc.text("url"),
+                    acc.text("key"),
+                    caCert,
+                    http,
+                    "PATCH",
+                    "/collections/" + pathEncode(parsed.text("name")),
+                    Json {},
+                    Json { params }
+                )
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            }
+            got := getResourceImpl(typeId, resourceId, accountId)
+            if !got.flag("ok") { return ClientReply.Err(got.text("error"), 0) }
+            return ClientReply.Ok(got.get("item"))
+        }
+
+        return ClientReply.Err("Qdrant Cloud plugin: cannot update \"" + typeId + "\"", 0)
+    }
+
+    // ── Delete ───────────────────────────────────────────────────────────
+
+    deleteResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalOf(resourceId)
+        if id == "" { return ClientReply.Err("Qdrant Cloud plugin: " + typeId + " delete with no id.", 0) }
+
+        if typeId == "cluster" {
+            res := cloudRequest(apiKey, caCert, http, "DELETE", "/api/cluster/v1/accounts/" + acct + "/clusters/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidateClusters()
+            return ClientReply.Void
+        }
+        if typeId == "database-api-key" {
+            cRes := databaseKeyCluster(id)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), 0) }
+            res := cloudRequest(
+                apiKey,
+                caCert,
+                http,
+                "DELETE",
+                "/api/cluster/auth/v2/accounts/" + acct + "/database-api-keys/" + pathEncode(id),
+                Json { clusterId: cRes.text("clusterId") },
+                jsonValue(null)
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "backup" {
+            res := cloudRequest(apiKey, caCert, http, "DELETE", "/api/cluster/backup/v1/accounts/" + acct + "/backups/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "backup-schedule" {
+            res := cloudRequest(apiKey, caCert, http, "DELETE", "/api/cluster/backup/v1/accounts/" + acct + "/backup_schedules/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "hybrid-environment" {
+            res := cloudRequest(apiKey, caCert, http, "DELETE", "/api/hybrid/v1/accounts/" + acct + "/hybrid-cloud-environments/" + pathEncode(id), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "collection" {
+            parsed := parseCollectionId(resourceId)
+            if !parsed.flag("ok") { return ClientReply.Err(parsed.text("error"), 0) }
+            acc := databaseAccess(accountId, parsed.text("clusterId"))
+            if !acc.flag("ok") { return ClientReply.Err(acc.text("error"), 0) }
+            res := databaseRequest(acc.text("url"), acc.text("key"), caCert, http, "DELETE", "/collections/" + pathEncode(parsed.text("name")), Json {}, jsonValue(null))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Qdrant Cloud plugin: cannot delete \"" + typeId + "\"", 0)
+    }
+
+    // ── Actions & commands ───────────────────────────────────────────────
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalOf(resourceId)
+        encId := pathEncode(id)
+
+        if typeId == "cluster" {
+            if actionId == "restart" || actionId == "suspend" || actionId == "unsuspend" || actionId == "enable-jwt" {
+                res := cloudRequest(apiKey, caCert, http, "POST", "/api/cluster/v1/accounts/" + acct + "/clusters/" + encId + "/" + actionId, Json {}, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invalidateClusters()
+                return ClientReply.Void
+            }
+            if actionId == "mint-db-key" {
+                if !canKeep(secretsService) { return ClientReply.Err("This host cannot store credentials, so the key could not be kept.", 0) }
+                kRes := createDatabaseKeyImpl(id, "infrawrench", [
+                    Json { globalAccess: Json { accessType: "GLOBAL_ACCESS_RULE_ACCESS_TYPE_MANAGE" } }
+                ], "")
+                if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), 0) }
+                keyVal := kRes.get("key").text("key")
+                if keyVal == "" { return ClientReply.Err("Qdrant Cloud did not return the new key's value.", 0) }
+                kept := keepIfAble(secretsService, resourceId, dbKeyField(), keyVal)
+                if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                return ClientReply.Void
+            }
+        }
+        if typeId == "backup" && actionId == "restore" {
+            res := cloudRequest(apiKey, caCert, http, "POST", "/api/cluster/backup/v1/accounts/" + acct + "/backups/" + encId + "/restore", Json {}, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "hybrid-environment" && actionId == "bootstrap" {
+            res := cloudRequest(apiKey, caCert, http, "POST", "/api/hybrid/v1/accounts/" + acct + "/hybrid-cloud-environments/" + encId + "/bootstrap-commands", Json {}, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            var cmdLines: string[] = []
+            for c in res.get("body").rows("commands") { cmdLines.push(c.asText()) }
+            commands := join(cmdLines, "\n")
+            if commands == "" { return ClientReply.Err("Qdrant Cloud returned no bootstrap commands.", 0) }
+            kept := keepIfAble(secretsService, resourceId, bootstrapField(), commands)
+            if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Qdrant Cloud plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+    }
+
+    // ── Logs and metrics ─────────────────────────────────────────────────
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        if typeId != "cluster" { return ClientReply.Err("Only clusters have logs.", 0) }
+        tail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+        limit := min(max(tail, 1), 10000)
+        since := isoFromMillis(now() - 86400000)
+        res := cloudRequest(
+            apiKey,
+            caCert,
+            http,
+            "GET",
+            "/api/monitoring/v1/accounts/" + acct + "/cluster/" + pathEncode(externalOf(resourceId)) + "/logs",
+            Json { limit, since },
+            jsonValue(null)
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        items := res.get("body").kind() == "object" ? res.get("body").rows("items") : []
+        ordered := sorted(items, (a: Json, b: Json) => compareText(a.text("timestamp"), b.text("timestamp")))
+        var lines: string[] = []
+        for l in ordered {
+            lines.push(l.text("timestamp") + " " + l.text("message") + "\n")
+        }
+        return ClientReply.Ok(Json {
+            text: join(lines, ""),
+            containers: ["cluster"],
+            activeContainer: "cluster"
+        })
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : Json {}
+        if resourceTypeId != "cluster" { return ClientReply.Ok(jsonValue([])) }
+        endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+        startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : (endMs - 6 * 3600000)
+        res := cloudRequest(
+            apiKey,
+            caCert,
+            http,
+            "GET",
+            "/api/monitoring/v1/accounts/" + acct + "/cluster/" + pathEncode(externalOf(resourceId)) + "/usage-metrics",
+            Json {
+                since: isoFromMillis(startMs),
+                until: isoFromMillis(endMs),
+                aggregator: "AGGREGATOR_AVG"
+            },
+            jsonValue(null)
+        )
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(jsonValue(usageSeries(res.get("body"))))
+    }
+
+    // ── Cost, credits, quotas ────────────────────────────────────────────
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("dateRange").kind() == "object"
+            ? opts.get("dateRange")
+            : (opts.get("costRange").kind() == "object"
+                ? opts.get("costRange")
+                : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+        res := fetchQdrantCostData(apiKey, caCert, http, qdrantAccountId, costRange)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), 0) }
+        return ClientReply.Ok(jsonValue(res.rows("rows")))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        res := cloudRequest(apiKey, caCert, http, "GET", "/api/billing/v1/accounts/" + acct + "/credit-contracts", Json {}, jsonValue(null))
+        if !res.flag("ok") {
+            st := res.num("status")
+            if st == 401 || st == 403 {
+                return ClientReply.Err("The management key cannot read billing (needs read:payment_information).", st)
+            }
+            return ClientReply.Err(res.text("error"), st)
+        }
+        checked := listItems(res.get("body"), "/api/billing/v1/accounts/{accountId}/credit-contracts")
+        if !checked.flag("ok") { return ClientReply.Err(checked.text("error"), 0) }
+        nowMs := now()
+        var out: Json[] = []
+        for c in checked.rows("items") {
+            activeTo := c.text("activeTo")
+            if activeTo != "" {
+                toMs := isoMillis(activeTo)
+                if finite(toMs) && toMs <= nowMs { continue }
+            }
+            activeFrom := c.text("activeFrom")
+            if activeFrom != "" {
+                fromMs := isoMillis(activeFrom)
+                if finite(fromMs) && fromMs > nowMs { continue }
+            }
+            var entry = Json {
+                key: c.text("id"),
+                label: "Qdrant Cloud credits",
+                remaining: c.get("remainingAmount").kind() == "number" ? c.num("remainingAmount") : 0,
+                currency: c.text("currency") != "" ? c.text("currency") : "USD"
+            }
+            if c.get("totalAmount").kind() == "number" {
+                entry = entry.set("granted", c.get("totalAmount"))
+            }
+            if activeTo != "" {
+                entry = entry.set("expiresAt", jsonValue(activeTo))
+            }
+            out.push(entry)
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        qRes := cloudRequest(apiKey, caCert, http, "GET", "/api/quota/v1/accounts/" + acct + "/quotas", Json {}, jsonValue(null))
+        if !qRes.flag("ok") {
+            st := qRes.num("status")
+            if st == 401 || st == 403 {
+                return ClientReply.Err("Qdrant Cloud refused the quota read: " + qRes.text("error"), st)
+            }
+            return ClientReply.Err(qRes.text("error"), st)
+        }
+        q := qRes.get("body")
+        cRes := fetchClusters()
+        if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+        clusters := cRes.rows("items")
+        var out: Json[] = []
+        maxClusters := q.num("maxClusters")
+        if maxClusters > 0 {
+            out.push(Json {
+                id: "clusters",
+                service: "Clusters",
+                name: "Clusters in account",
+                limit: maxClusters,
+                used: clusters.length,
+                unit: "clusters",
+                adjustable: true
+            })
+        }
+        maxNodes := q.num("maxClusterNodes")
+        if maxNodes > 0 {
+            for c in clusters {
+                conf := c.get("configuration")
+                usedNodes := conf.kind() == "object" ? conf.num("numberOfNodes") : 0
+                out.push(Json {
+                    id: "nodes/" + c.text("id"),
+                    service: "Clusters",
+                    name: "Nodes in " + c.text("name"),
+                    limit: maxNodes,
+                    used: usedNodes,
+                    unit: "nodes",
+                    adjustable: true
+                })
+            }
+        }
+        maxKeys := q.num("maxClusterDatabaseApiKeys")
+        if maxKeys > 0 {
+            kRes := listDatabaseKeys("")
+            if !kRes.flag("ok") { return ClientReply.Err(kRes.text("error"), kRes.num("status")) }
+            perCluster := dict<number>()
+            for k in kRes.rows("items") {
+                cid := k.text("clusterId")
+                perCluster.put(cid, perCluster.getOr(cid, 0) + 1)
+            }
+            for c in clusters {
+                cid := c.text("id")
+                out.push(Json {
+                    id: "database-api-keys/" + cid,
+                    service: "Database API keys",
+                    name: "Database API keys on " + c.text("name"),
+                    limit: maxKeys,
+                    used: perCluster.getOr(cid, 0),
+                    unit: "keys",
+                    adjustable: true
+                })
+            }
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        rawCmdArgs := args.length > 4 ? args[4] : Json {}
+        vals := decodePromptArgs(rawCmdArgs)
+        id := externalOf(resourceId)
+
+        if typeId == "cluster" && command == "resize" {
+            cRes := getClusterById(id)
+            if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+            upd := buildClusterUpdate(cRes.get("cluster"), Json {
+                packageId: vals.text("packageId"),
+                nodes: vals.text("nodes")
+            }, [])
+            if !upd.flag("ok") { return ClientReply.Err(upd.text("error"), 0) }
+            if upd.flag("changed") {
+                pRes := cloudRequest(
+                    apiKey,
+                    caCert,
+                    http,
+                    "PUT",
+                    "/api/cluster/v1/accounts/" + acct + "/clusters/" + pathEncode(id),
+                    Json {},
+                    Json { cluster: upd.get("cluster") }
+                )
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                invalidateClusters()
+            }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if typeId == "cluster" && command == "createBackup" {
+            bRes := createBackupImpl(id, vals)
+            if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+            return ClientReply.Ok(jsonValue(null))
+        }
+        if typeId == "backup" && command == "createClusterFromBackup" {
+            name := trimField(vals, "name")
+            if !testPattern("^[A-Za-z0-9_-]{2,64}$", "", name) {
+                return ClientReply.Err("Cluster names are 2 to 64 letters, digits, underscores or hyphens.", 0)
+            }
+            res := cloudRequest(
+                apiKey,
+                caCert,
+                http,
+                "POST",
+                "/api/cluster/backup/v1/accounts/" + acct + "/backups/" + pathEncode(id) + "/clusters",
+                Json { clusterName: name },
+                Json {}
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidateClusters()
+            return ClientReply.Ok(jsonValue(null))
+        }
+        return ClientReply.Err("Qdrant Cloud plugin: unknown command \"" + command + "\"", 0)
+    })
+
+    return PluginClient {
+        listResources: listResourcesFn,
+        getResource: getResourceFn,
+        resolveOutput: resolveOutputFn,
+        enrichDetail: enrichDetailFn,
+        renderDetail: renderDetailFn,
+        renderSidebarItem: renderSidebarItemFn,
+        getCreateConfig: getCreateConfigFn,
+        createResource: createResourceFn,
+        updateResource: updateResourceFn,
+        deleteResource: deleteResourceFn,
+        invokeAction: invokeActionFn,
+        getLogs: getLogsFn,
+        fetchMetricSeries: fetchMetricSeriesFn,
+        fetchCostData: fetchCostDataFn,
+        fetchCreditBalance: fetchCreditBalanceFn,
+        fetchQuotas: fetchQuotasFn,
+        capabilities
+    }
+}

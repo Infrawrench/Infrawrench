@@ -1,0 +1,138 @@
+import { indexBy, jsonValue } from "std/json"
+import { len, join } from "std/str"
+import { max, ceil, round, clamp } from "std/math"
+import { map } from "std/collections"
+import { money } from "../charts/values"
+import { bucketLabel } from "../dashboard/periods"
+import { strings, textOr } from "../records"
+import { categoryNames, choices, usageStates, groups, granularities } from "./options"
+
+func percentage(value: Json) string {
+    return value.present() ? "" + round(value.asNum()*100) + "%" : "n/a"
+}
+
+func figures(values: Json, currency: string, locale: string) Json {
+    var fields = Json { efficiency: percentage(values.get("efficiency")) }
+    for key in ["total","used","unused","unmeasured","idle","overhead"] {
+        fields = fields.set(key,money(values.num(key),currency,locale))
+    }
+    return fields
+}
+
+func amountWidth(row: Json) number {
+    var size = 0
+    for key in ["total","used","unused","unmeasured","idle","overhead"] {
+        size = max(size,len(row.text(key)))
+    }
+    return size
+}
+
+func summary(total: Json, share: Json) Json[] {
+    hint := share.present() && share.asNum() < 0.999 ? "" + round(share.asNum()*100) + "% of the cost was measured" : ""
+    return [
+        Json { label: "Total cost", value: total.get("total") },
+        Json { label: "Efficiency", value: total.get("efficiency"), hint },
+        Json { label: "Used", value: total.get("used") }, Json { label: "Requested, unused", value: total.get("unused") },
+        Json { label: "Idle", value: total.get("idle") }, Json { label: "Overhead", value: total.get("overhead") },
+        Json { label: "Unmeasured", value: total.get("unmeasured") }
+    ]
+}
+
+func stackedBars(result: Json, block: Json, usage: Json[], locale: string) Json {
+    bins := Json { day: "daily", week: "weekly", month: "monthly" }
+    bin := bins.text(result.text("granularity"))
+    dates := strings(result.rows("buckets"))
+    byDate := indexBy(block.rows("points"),"bucket")
+    var series: Json[] = []
+    for state in usage {
+        key := state.text("id")
+        var points: Json[] = []
+        for day in dates {
+            points.push(Json { x: day, y: byDate.get(day).num(key) })
+        }
+        series.push(Json { key, label: state.get("label"), color: state.get("color"), points })
+    }
+    var labels: string[] = []
+    var values: Json[] = []
+    for day in dates {
+        labels.push(bucketLabel(day,bin,locale))
+        ratio := byDate.get(day).get("efficiency")
+        // An unmeasured bucket breaks the line. A measured zero still plots.
+        values.push(ratio.present() ? jsonValue(round(ratio.asNum()*1000)/10) : jsonValue(null))
+    }
+    cost := Json {
+        currency: block.get("currency"), measure: "cost", dimension: false, drills: [], rowDrills: [], markers: [],
+        labels, externalLegend: true, percentLine: Json { label: "Efficiency", values }
+    }
+    return Json { type: "stacked_bar", series, cost }
+}
+
+func denominator(total: number) number {
+    return total == 0 ? 1 : total
+}
+
+func breakdown(block: Json, usage: Json[], names: Json, locale: string) Json[] {
+    sum := denominator(block.get("totals").num("total"))
+    var items: Json[] = []
+    for row in block.rows("categories") {
+        data := row.get("figures")
+        total := data.num("total")
+        var parts: Json[] = []
+        for state in usage {
+            amount := data.num(state.text("id"))
+            if amount > 0 { parts.push(state.set("width",amount/denominator(total)*100)) }
+        }
+        items.push(Json {
+            label: names.get(row.text("category")), total: money(total,block.text("currency"),locale),
+            efficiency: percentage(data.get("efficiency")), width: clamp(total/sum,0,1)*100, parts
+        })
+    }
+    return items
+}
+
+export func efficiencyView(result: Json, selection: string, locale: string) Json {
+    blocks := result.rows("currencies")
+    var block = result.get("currencies").at(0)
+    for entry in blocks {
+        if entry.text("currency") == selection { block = entry; break }
+    }
+    currency := block.text("currency")
+    grouping := result.text("groupBy")
+    group := grouping == "label" ? textOr(result.text("groupByLabelKey"),"Label") : groups().text(grouping)
+    subtitle := join([
+        result.text("from") + " to " + result.text("to"), granularities().text(result.text("granularity")), "by " + group,
+        result.text("idle") == "spread" ? "idle spread" : "idle as its own rows",
+        result.text("basis") == "allocated" ? "efficiency of allocated cost" : "efficiency of total cost"
+    ]," · ")
+    names := categoryNames()
+    usage := usageStates()
+    header := Json {
+        categories: choices(names), usage, group, subtitle, currency,
+        currencies: map(blocks,(item: Json) => Json { id: item.get("currency") })
+    }
+    if !block.present() { return header }
+    kinds := Json { idle: "Idle capacity", overhead: "Cluster overhead", unattributed: "(no value)" }
+    totals := block.get("totals")
+    total := figures(totals,currency,locale)
+    var width = amountWidth(total)
+    var rows: Json[] = []
+    for row in block.rows("rows") {
+        var children: Json[] = []
+        for category in row.rows("categories") {
+            detail := figures(category.get("figures"),currency,locale)
+            width = max(width,amountWidth(detail))
+            children.push(detail.set("label",names.get(category.text("category"))))
+        }
+        formatted := figures(row.get("figures"),currency,locale)
+        width = max(width,amountWidth(formatted))
+        kind := row.text("kind")
+        label := textOr(kinds.text(kind),row.text("label"))
+        rows.push(formatted.merge(Json { key: row.get("key"), label, kind, children }))
+    }
+    // The smallest numeric column occupies 12% after the row heading.
+    minimum := max(844,160+ceil((24+8*width)/0.12))
+    return header.merge(Json {
+        total, minimum, rows, chart: stackedBars(result,block,usage,locale),
+        tiles: summary(total,totals.get("measuredShare")), breakdown: breakdown(block,usage,names,locale)
+    })
+}

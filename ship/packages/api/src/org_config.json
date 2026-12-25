@@ -1,0 +1,2323 @@
+{
+  "defs": [
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["version", 1, 1, ""],
+        ["exportedAt", 3, 1, ""],
+        ["exportedFrom", 4, 1, ""],
+        ["budgets", 7, 1, ""],
+        ["customGraphs", 70, 1, ""],
+        ["workflows", 76, 1, ""],
+        ["dashboards", 112, 1, ""],
+        ["metricAlerts", 150, 1, ""],
+        ["probes", 183, 1, ""],
+        ["slos", 195, 1, ""],
+        ["costCentres", 227, 1, ""],
+        ["tagPolicy", 242, 1, ""],
+        ["alertSettings", 249, 1, ""],
+        ["savingsViews", 282, 1, ""]
+      ]
+    },
+    {
+      "from": 2,
+      "ways": [],
+      "d": 1,
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["min", "", "a value greater than or equal to 1", 0, 1]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["min", "", "a value greater than or equal to 1", 0, 1]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 64", 0, 64]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["organizationId", 5, 0, ""],
+        ["organizationName", 6, 0, ""]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 200", 0, 200]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 300", 0, 300]]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 8,
+      "c": [["most", "", "a value with a length of at most 500", 0, 500]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["key", 9, 0, ""],
+        ["name", 10, 0, ""],
+        ["amountCents", 12, 0, ""],
+        ["currency", 13, 1, ""],
+        ["filters", 15, 1, ""],
+        ["thresholds", 41, 0, ""],
+        ["measure", 47, 1, ""],
+        ["usageUnit", 48, 1, ""],
+        ["usageAmount", 50, 1, ""],
+        ["period", 51, 1, ""],
+        ["parentKey", 69, 1, ""]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["most", "", "a value with a length of at most 80", 0, 80],
+        [
+          "pattern",
+          "keys are lowercase alphanumerics separated by single hyphens",
+          "a string matching the RegExp ^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          0,
+          "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        ]
+      ]
+    },
+    {
+      "from": 11,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["min", "", "a value greater than or equal to 0", 0, 0]
+      ]
+    },
+    {
+      "from": 14,
+      "ways": [],
+      "d": "USD",
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 3", 0, 3],
+        ["most", "", "a value with a length of at most 3", 0, 3]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 3", 0, 3],
+        ["most", "", "a value with a length of at most 3", 0, 3]
+      ]
+    },
+    { "from": 16, "ways": [], "d": [], "t": "array", "x": "array", "e": [], "r": 40 },
+    { "t": "array", "x": "array", "e": [], "r": 17 },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["dimension", 18, 0, ""],
+        ["op", 28, 0, ""],
+        ["values", 37, 0, ""],
+        ["tagKey", 39, 1, ""]
+      ],
+      "c": [["costFilter", "", "", 0]]
+    },
+    { "t": "union", "x": "CostDimension", "u": [19, 20, 21, 22, 23, 24, 25, 26, 27] },
+    { "t": "literal", "x": "\"provider\"", "v": "provider" },
+    { "t": "literal", "x": "\"account\"", "v": "account" },
+    { "t": "literal", "x": "\"service\"", "v": "service" },
+    { "t": "literal", "x": "\"region\"", "v": "region" },
+    { "t": "literal", "x": "\"resource\"", "v": "resource" },
+    { "t": "literal", "x": "\"tag\"", "v": "tag" },
+    { "t": "literal", "x": "\"charge_type\"", "v": "charge_type" },
+    { "t": "literal", "x": "\"commitment\"", "v": "commitment" },
+    { "t": "literal", "x": "\"virtual_tag\"", "v": "virtual_tag" },
+    { "t": "union", "x": "CostFilterOperator", "u": [29, 30, 31, 32, 33, 34, 35, 36] },
+    { "t": "literal", "x": "\"in\"", "v": "in" },
+    { "t": "literal", "x": "\"not_in\"", "v": "not_in" },
+    { "t": "literal", "x": "\"flexible_match\"", "v": "flexible_match" },
+    { "t": "literal", "x": "\"contains\"", "v": "contains" },
+    { "t": "literal", "x": "\"not_contains\"", "v": "not_contains" },
+    { "t": "literal", "x": "\"starts_with\"", "v": "starts_with" },
+    { "t": "literal", "x": "\"is_set\"", "v": "is_set" },
+    { "t": "literal", "x": "\"is_not_set\"", "v": "is_not_set" },
+    { "t": "array", "x": "array", "e": [], "r": 38 },
+    { "t": "string", "x": "string" },
+    { "t": "string", "x": "string" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["dimension", 18, 0, ""],
+        ["op", 28, 0, ""],
+        ["values", 37, 0, ""],
+        ["tagKey", 39, 1, ""]
+      ],
+      "c": [["costFilter", "", "", 0]]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 42,
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 10", 0, 10]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "BudgetThreshold",
+      "p": [
+        ["type", 43, 0, ""],
+        ["percent", 46, 0, ""]
+      ]
+    },
+    { "t": "union", "x": "\"actual\" | \"forecast\"", "u": [44, 45] },
+    { "t": "literal", "x": "\"actual\"", "v": "actual" },
+    { "t": "literal", "x": "\"forecast\"", "v": "forecast" },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 1000", 0, 1, 1000]
+      ]
+    },
+    { "t": "literal", "x": "\"usage\"", "v": "usage" },
+    {
+      "from": 49,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["finite", "", "a finite number", 0],
+        ["over", "", "a value greater than 0", 0, 0],
+        ["max", "", "a value less than or equal to 1000000000000000", 0, 1000000000000000]
+      ]
+    },
+    { "t": "union", "x": "BudgetPeriod", "u": [52, 62] },
+    {
+      "t": "object",
+      "x": "BudgetRecurringPeriod",
+      "p": [
+        ["kind", 53, 0, ""],
+        ["unit", 54, 0, ""],
+        ["interval", 60, 0, ""],
+        ["startDate", 61, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"recurring\"", "v": "recurring" },
+    {
+      "t": "union",
+      "x": "\"day\" | \"week\" | \"month\" | \"quarter\" | \"year\"",
+      "u": [55, 56, 57, 58, 59]
+    },
+    { "t": "literal", "x": "\"day\"", "v": "day" },
+    { "t": "literal", "x": "\"week\"", "v": "week" },
+    { "t": "literal", "x": "\"month\"", "v": "month" },
+    { "t": "literal", "x": "\"quarter\"", "v": "quarter" },
+    { "t": "literal", "x": "\"year\"", "v": "year" },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 365", 0, 1, 365]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        [
+          "pattern",
+          "expected YYYY-MM-DD",
+          "a string matching the RegExp ^\\d{4}-\\d{2}-\\d{2}$",
+          0,
+          "^\\d{4}-\\d{2}-\\d{2}$"
+        ]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "BudgetExplicitPeriods",
+      "p": [
+        ["kind", 63, 0, ""],
+        ["periods", 64, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"explicit\"", "v": "explicit" },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 65,
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 60", 0, 60]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["start", 66, 0, ""],
+        ["end", 66, 0, ""],
+        ["amountCents", 67, 1, ""],
+        ["usageAmount", 68, 1, ""]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        [
+          "pattern",
+          "expected YYYY-MM-DD",
+          "a string matching the RegExp ^\\d{4}-\\d{2}-\\d{2}$",
+          0,
+          "^\\d{4}-\\d{2}-\\d{2}$"
+        ]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["over", "", "a value greater than 0", 0, 0]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["finite", "", "a finite number", 0],
+        ["over", "", "a value greater than 0", 0, 0],
+        ["max", "", "a value less than or equal to 1000000000000000", 0, 1000000000000000]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["most", "", "a value with a length of at most 80", 0, 80],
+        [
+          "pattern",
+          "keys are lowercase alphanumerics separated by single hyphens",
+          "a string matching the RegExp ^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          0,
+          "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        ]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 71,
+      "c": [["most", "", "a value with a length of at most 500", 0, 500]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["key", 9, 0, ""],
+        ["name", 10, 0, ""],
+        ["description", 72, 1, ""],
+        ["source", 75, 0, ""]
+      ]
+    },
+    { "t": "union", "x": "string | null", "u": [73, 74] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 2000", 0, 2000]]
+    },
+    { "t": "null", "x": "null" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 131072", 0, 131072]]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 77,
+      "c": [["most", "", "a value with a length of at most 500", 0, 500]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["key", 9, 0, ""],
+        ["name", 10, 0, ""],
+        ["description", 72, 1, ""],
+        ["source", 75, 0, ""],
+        ["trigger", 78, 1, ""],
+        ["metrics", 102, 1, ""],
+        ["enabled", 110, 1, ""]
+      ]
+    },
+    {
+      "from": 79,
+      "ways": [],
+      "d": { "kind": "manual" },
+      "t": "union",
+      "x": "{ readonly \"kind\": \"manual\", ... } | { readonly \"kind\": \"cron\", ... } | { readonly \"kind\": \"git\", ... } | { readonly \"kind\": \"budget\", ... }",
+      "u": [80, 82, 100, 94]
+    },
+    {
+      "t": "union",
+      "x": "{ readonly \"kind\": \"manual\", ... } | { readonly \"kind\": \"cron\", ... } | { readonly \"kind\": \"git\", ... } | { readonly \"kind\": \"budget\", ... }",
+      "u": [80, 82, 86, 94]
+    },
+    { "t": "object", "x": "object", "p": [["kind", 81, 0, ""]] },
+    { "t": "literal", "x": "\"manual\"", "v": "manual" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 83, 0, ""],
+        ["expression", 84, 0, ""],
+        ["timezone", 85, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"cron\"", "v": "cron" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 100", 0, 100]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 87, 0, ""],
+        ["provider", 88, 1, ""],
+        ["repo", 89, 1, ""],
+        ["branch", 90, 1, ""],
+        ["events", 91, 1, ""],
+        ["installationId", 93, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"git\"", "v": "git" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 50", 0, 50]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 300", 0, 300]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 300", 0, 300]]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 92,
+      "c": [["most", "", "a value with a length of at most 20", 0, 20]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 50", 0, 50]]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["over", "", "a value greater than 0", 0, 0]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 95, 0, ""],
+        ["budgetKey", 9, 0, ""],
+        ["percent", 96, 1, ""],
+        ["metric", 97, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"budget\"", "v": "budget" },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["finite", "", "a finite number", 0],
+        ["over", "", "a value greater than 0", 0, 0]
+      ]
+    },
+    { "t": "union", "x": "\"actual\" | \"forecast\"", "u": [98, 99] },
+    { "t": "literal", "x": "\"actual\"", "v": "actual" },
+    { "t": "literal", "x": "\"forecast\"", "v": "forecast" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 87, 0, ""],
+        ["provider", 88, 1, ""],
+        ["repo", 89, 1, ""],
+        ["branch", 90, 1, ""],
+        ["events", 101, 1, ""],
+        ["installationId", 93, 1, ""]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 92,
+      "c": [["most", "", "a value with a length of at most 20", 0, 20]]
+    },
+    {
+      "from": 103,
+      "ways": [],
+      "d": [],
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 104,
+      "c": [["most", "", "a value with a length of at most 50", 0, 50]]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 104,
+      "c": [["most", "", "a value with a length of at most 50", 0, 50]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["key", 105, 0, ""],
+        ["label", 106, 0, ""],
+        ["unit", 107, 1, ""],
+        ["type", 109, 1, ""]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 100", 0, 100]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    { "t": "union", "x": "string | null", "u": [108, 74] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 50", 0, 50]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 50", 0, 50]]
+    },
+    { "from": 111, "ways": [], "d": true, "t": "boolean", "x": "boolean" },
+    { "t": "boolean", "x": "boolean" },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 113,
+      "c": [["most", "", "a value with a length of at most 500", 0, 500]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["key", 9, 0, ""],
+        ["name", 10, 0, ""],
+        ["isDefault", 114, 1, ""],
+        ["defaultForRoles", 115, 1, ""],
+        ["cards", 118, 1, ""]
+      ]
+    },
+    { "from": 111, "ways": [], "d": false, "t": "boolean", "x": "boolean" },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 116,
+      "c": [["most", "", "a value with a length of at most 100", 0, 100]]
+    },
+    {
+      "from": 117,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "from": 119,
+      "ways": [],
+      "d": [],
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 144,
+      "c": [["most", "", "a value with a length of at most 200", 0, 200]]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 120,
+      "c": [["most", "", "a value with a length of at most 200", 0, 200]]
+    },
+    {
+      "t": "union",
+      "x": "{ readonly \"kind\": \"widget\", ... } | { readonly \"kind\": \"workflow\", ... } | { readonly \"kind\": \"resource\", ... }",
+      "u": [121, 136, 138]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 122, 0, ""],
+        ["widgetKind", 123, 0, ""],
+        ["title", 132, 1, ""],
+        ["config", 133, 1, ""],
+        ["budgetKey", 69, 1, ""],
+        ["graphKey", 69, 1, ""],
+        ["width", 135, 1, ""],
+        ["height", 135, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"widget\"", "v": "widget" },
+    {
+      "t": "union",
+      "x": "\"cost_graph\" | \"cost_report\" | \"budget\" | \"custom_graph\" | \"cost_canvas\" | \"realized_savings\" | \"kpi\" | \"text\"",
+      "u": [124, 125, 126, 127, 128, 129, 130, 131]
+    },
+    { "t": "literal", "x": "\"cost_graph\"", "v": "cost_graph" },
+    { "t": "literal", "x": "\"cost_report\"", "v": "cost_report" },
+    { "t": "literal", "x": "\"budget\"", "v": "budget" },
+    { "t": "literal", "x": "\"custom_graph\"", "v": "custom_graph" },
+    { "t": "literal", "x": "\"cost_canvas\"", "v": "cost_canvas" },
+    { "t": "literal", "x": "\"realized_savings\"", "v": "realized_savings" },
+    { "t": "literal", "x": "\"kpi\"", "v": "kpi" },
+    { "t": "literal", "x": "\"text\"", "v": "text" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 200", 0, 200]]
+    },
+    { "t": "object", "x": "object", "p": [], "i": [[38, 134]] },
+    { "t": "any" },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 12", 0, 1, 12]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 137, 0, ""],
+        ["workflowKey", 9, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"workflow\"", "v": "workflow" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 139, 0, ""],
+        ["pluginId", 140, 0, ""],
+        ["resourceTypeId", 141, 0, ""],
+        ["externalId", 142, 0, ""],
+        ["account", 143, 0, ""],
+        ["width", 135, 1, ""],
+        ["height", 135, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"resource\"", "v": "resource" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 100", 0, 100]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 100", 0, 100]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 1000", 0, 1000]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "union",
+      "x": "{ readonly \"kind\": \"widget\", ... } | { readonly \"kind\": \"workflow\", ... } | { readonly \"kind\": \"resource\", ... }",
+      "u": [145, 136, 138]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 122, 0, ""],
+        ["widgetKind", 123, 0, ""],
+        ["title", 146, 1, ""],
+        ["config", 148, 1, ""],
+        ["budgetKey", 69, 1, ""],
+        ["graphKey", 69, 1, ""],
+        ["width", 135, 1, ""],
+        ["height", 135, 1, ""]
+      ]
+    },
+    {
+      "from": 147,
+      "ways": [],
+      "d": "",
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 200", 0, 200]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 200", 0, 200]]
+    },
+    { "from": 149, "ways": [], "d": {}, "t": "object", "x": "object", "p": [], "i": [[38, 134]] },
+    { "t": "object", "x": "object", "p": [], "i": [[38, 134]] },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 151,
+      "c": [["most", "", "a value with a length of at most 500", 0, 500]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["key", 9, 0, ""],
+        ["name", 152, 0, ""],
+        ["pluginId", 154, 1, ""],
+        ["resourceTypeId", 158, 1, ""],
+        ["tagKey", 162, 1, ""],
+        ["tagValue", 166, 1, ""],
+        ["metricKey", 170, 0, ""],
+        ["comparator", 172, 0, ""],
+        ["threshold", 177, 0, ""],
+        ["forMinutes", 178, 1, ""],
+        ["cooldownMinutes", 180, 1, ""],
+        ["enabled", 182, 1, ""]
+      ]
+    },
+    {
+      "from": 153,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 120", 0, 120]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 120", 0, 120]
+      ]
+    },
+    { "from": 155, "ways": [], "d": null, "t": "union", "x": "string | null", "u": [157, 74] },
+    { "t": "union", "x": "string | null", "u": [156, 74] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 100", 0, 100]
+      ]
+    },
+    {
+      "from": 156,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 100", 0, 100]
+      ]
+    },
+    { "from": 159, "ways": [], "d": null, "t": "union", "x": "string | null", "u": [161, 74] },
+    { "t": "union", "x": "string | null", "u": [160, 74] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 100", 0, 100]
+      ]
+    },
+    {
+      "from": 160,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 100", 0, 100]
+      ]
+    },
+    { "from": 163, "ways": [], "d": null, "t": "union", "x": "string | null", "u": [165, 74] },
+    { "t": "union", "x": "string | null", "u": [164, 74] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "from": 164,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    { "from": 167, "ways": [], "d": null, "t": "union", "x": "string | null", "u": [169, 74] },
+    { "t": "union", "x": "string | null", "u": [168, 74] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "from": 168,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "from": 171,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    { "t": "union", "x": "\">\" | \">=\" | \"<\" | \"<=\"", "u": [173, 174, 175, 176] },
+    { "t": "literal", "x": "\">\"", "v": ">" },
+    { "t": "literal", "x": "\">=\"", "v": ">=" },
+    { "t": "literal", "x": "\"<\"", "v": "<" },
+    { "t": "literal", "x": "\"<=\"", "v": "<=" },
+    { "t": "number", "x": "number", "c": [["finite", "", "a finite number", 0]] },
+    {
+      "from": 179,
+      "ways": [],
+      "d": 15,
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 5 and 1440", 0, 5, 1440]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 5 and 1440", 0, 5, 1440]
+      ]
+    },
+    {
+      "from": 181,
+      "ways": [],
+      "d": 60,
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 0 and 10080", 0, 0, 10080]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 0 and 10080", 0, 0, 10080]
+      ]
+    },
+    { "from": 111, "ways": [], "d": true, "t": "boolean", "x": "boolean" },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 184,
+      "c": [["most", "", "a value with a length of at most 500", 0, 500]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["key", 9, 0, ""],
+        ["name", 10, 0, ""],
+        ["url", 185, 0, ""],
+        ["method", 186, 1, ""],
+        ["intervalSeconds", 188, 1, ""],
+        ["timeoutMs", 190, 1, ""],
+        ["failureThreshold", 192, 1, ""],
+        ["enabled", 194, 1, ""]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 2000", 0, 2000]
+      ]
+    },
+    {
+      "from": 187,
+      "ways": [],
+      "d": "GET",
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 10", 0, 10]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 10", 0, 10]
+      ]
+    },
+    {
+      "from": 189,
+      "ways": [],
+      "d": 60,
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 60 and 86400", 0, 60, 86400]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 60 and 86400", 0, 60, 86400]
+      ]
+    },
+    {
+      "from": 191,
+      "ways": [],
+      "d": 10000,
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1000 and 60000", 0, 1000, 60000]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1000 and 60000", 0, 1000, 60000]
+      ]
+    },
+    {
+      "from": 193,
+      "ways": [],
+      "d": 3,
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 20", 0, 1, 20]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 20", 0, 1, 20]
+      ]
+    },
+    { "from": 111, "ways": [], "d": true, "t": "boolean", "x": "boolean" },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 196,
+      "c": [["most", "", "a value with a length of at most 500", 0, 500]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["key", 9, 0, ""],
+        ["name", 10, 0, ""],
+        ["description", 197, 1, ""],
+        ["sliKind", 200, 0, ""],
+        ["probeKey", 69, 1, ""],
+        ["latencyThresholdMs", 204, 1, ""],
+        ["resource", 205, 1, ""],
+        ["metricKey", 210, 1, ""],
+        ["comparator", 212, 1, ""],
+        ["threshold", 217, 1, ""],
+        ["targetPercent", 218, 0, ""],
+        ["windowDays", 219, 1, ""],
+        ["alertsEnabled", 224, 1, ""],
+        ["suggestFreeze", 225, 1, ""],
+        ["enabled", 226, 1, ""]
+      ]
+    },
+    { "from": 198, "ways": [], "d": null, "t": "union", "x": "string | null", "u": [199, 74] },
+    { "t": "union", "x": "string | null", "u": [199, 74] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 500", 0, 500]]
+    },
+    {
+      "t": "union",
+      "x": "\"probe_availability\" | \"probe_latency\" | \"metric_threshold\"",
+      "u": [201, 202, 203]
+    },
+    { "t": "literal", "x": "\"probe_availability\"", "v": "probe_availability" },
+    { "t": "literal", "x": "\"probe_latency\"", "v": "probe_latency" },
+    { "t": "literal", "x": "\"metric_threshold\"", "v": "metric_threshold" },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 60000", 0, 1, 60000]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["pluginId", 206, 0, ""],
+        ["resourceTypeId", 207, 0, ""],
+        ["externalId", 208, 0, ""],
+        ["account", 209, 0, ""]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 100", 0, 100]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 100", 0, 100]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 1000", 0, 1000]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "from": 211,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    { "t": "union", "x": "\"<\" | \"<=\" | \">\" | \">=\"", "u": [213, 214, 215, 216] },
+    { "t": "literal", "x": "\"<\"", "v": "<" },
+    { "t": "literal", "x": "\"<=\"", "v": "<=" },
+    { "t": "literal", "x": "\">\"", "v": ">" },
+    { "t": "literal", "x": "\">=\"", "v": ">=" },
+    { "t": "number", "x": "number", "c": [["finite", "", "a finite number", 0]] },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["finite", "", "a finite number", 0],
+        ["between", "", "a value between 50 and 99.999", 0, 50, 99.999]
+      ]
+    },
+    { "from": 220, "ways": [], "d": 30, "t": "union", "x": "7 | 28 | 30", "u": [221, 222, 223] },
+    { "t": "union", "x": "7 | 28 | 30", "u": [221, 222, 223] },
+    { "t": "literal", "x": "7", "v": 7 },
+    { "t": "literal", "x": "28", "v": 28 },
+    { "t": "literal", "x": "30", "v": 30 },
+    { "from": 111, "ways": [], "d": true, "t": "boolean", "x": "boolean" },
+    { "from": 111, "ways": [], "d": true, "t": "boolean", "x": "boolean" },
+    { "from": 111, "ways": [], "d": true, "t": "boolean", "x": "boolean" },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 228,
+      "c": [["most", "", "a value with a length of at most 500", 0, 500]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["key", 9, 0, ""],
+        ["name", 10, 0, ""],
+        ["description", 72, 1, ""],
+        ["rules", 229, 1, ""]
+      ]
+    },
+    {
+      "from": 230,
+      "ways": [],
+      "d": [],
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 239,
+      "c": [["most", "", "a value with a length of at most 200", 0, 200]]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 231,
+      "c": [["most", "", "a value with a length of at most 200", 0, 200]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["priority", 232, 0, ""],
+        ["match", 233, 1, ""]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 0 and 100000", 0, 0, 100000]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["tagKey", 234, 1, ""],
+        ["tagValue", 235, 1, ""],
+        ["account", 236, 1, ""],
+        ["pluginId", 237, 1, ""],
+        ["service", 238, 1, ""]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 128", 0, 128]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 256", 0, 256]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 100", 0, 100]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 300", 0, 300]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["priority", 232, 0, ""],
+        ["match", 240, 1, ""]
+      ]
+    },
+    {
+      "from": 241,
+      "ways": [],
+      "d": {},
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["tagKey", 234, 1, ""],
+        ["tagValue", 235, 1, ""],
+        ["account", 236, 1, ""],
+        ["pluginId", 237, 1, ""],
+        ["service", 238, 1, ""]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["tagKey", 234, 1, ""],
+        ["tagValue", 235, 1, ""],
+        ["account", 236, 1, ""],
+        ["pluginId", 237, 1, ""],
+        ["service", 238, 1, ""]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["requiredTags", 243, 0, ""],
+        ["enforceOnCreate", 248, 0, ""]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 244,
+      "c": [["most", "", "a value with a length of at most 32", 0, 32]]
+    },
+    {
+      "t": "object",
+      "x": "RequiredTag",
+      "p": [
+        ["key", 245, 0, ""],
+        ["allowedValues", 246, 1, ""]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 128", 0, 128]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 247,
+      "c": [["most", "", "a value with a length of at most 64", 0, 64]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 256", 0, 256]
+      ]
+    },
+    { "t": "boolean", "x": "boolean" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["costAnomaly", 250, 1, ""],
+        ["drift", 258, 1, ""],
+        ["expiry", 263, 1, ""],
+        ["posture", 265, 1, ""],
+        ["extendedSupport", 266, 1, ""],
+        ["idleFindings", 268, 1, ""],
+        ["digest", 276, 1, ""]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["sigmas", 251, 0, ""],
+        ["minDeltaCents", 252, 0, ""],
+        ["newSourceMinCents", 253, 0, ""],
+        ["smsAlerts", 254, 0, ""],
+        ["feedbackTuning", 111, 1, ""]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["finite", "", "a finite number", 0],
+        ["between", "", "a value between 1 and 10", 0, 1, 10]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 100 and 10000000", 0, 100, 10000000]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 100 and 10000000", 0, 100, 10000000]
+      ]
+    },
+    { "t": "union", "x": "\"off\" | \"new_source\" | \"all\"", "u": [255, 256, 257] },
+    { "t": "literal", "x": "\"off\"", "v": "off" },
+    { "t": "literal", "x": "\"new_source\"", "v": "new_source" },
+    { "t": "literal", "x": "\"all\"", "v": "all" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["notifyCreated", 248, 0, ""],
+        ["notifyUpdated", 248, 0, ""],
+        ["notifyDeleted", 248, 0, ""],
+        ["cooldownMinutes", 259, 0, ""],
+        ["minChanges", 260, 0, ""],
+        ["accounts", 261, 0, ""]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 5 and 1440", 0, 5, 1440]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 1000", 0, 1, 1000]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 262,
+      "c": [["most", "", "a value with a length of at most 200", 0, 200]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["enabled", 248, 0, ""],
+        ["leadDays", 264, 0, ""]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 365", 0, 1, 365]
+      ]
+    },
+    { "t": "object", "x": "object", "p": [["enabled", 248, 0, ""]] },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["enabled", 248, 0, ""],
+        ["leadDays", 267, 0, ""]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 365", 0, 1, 365]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["enabled", 248, 0, ""],
+        ["lookbackDays", 269, 0, ""],
+        ["rules", 270, 1, ""]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 7 and 42", 0, 7, 42]
+      ]
+    },
+    { "from": 271, "ways": [], "d": {}, "t": "object", "x": "object", "p": [], "i": [[272, 273]] },
+    { "t": "object", "x": "object", "p": [], "i": [[272, 273]] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 3", 0, 3],
+        ["most", "", "a value with a length of at most 130", 0, 130]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["enabled", 111, 1, ""],
+        ["thresholds", 274, 1, ""]
+      ]
+    },
+    { "t": "object", "x": "object", "p": [], "i": [[275, 177]] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["enabled", 248, 0, ""],
+        ["timezone", 277, 0, ""],
+        ["sendDay", 278, 0, ""],
+        ["sendHour", 279, 0, ""],
+        ["narrativeEnabled", 248, 0, ""],
+        ["recipients", 280, 0, ""]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 100", 0, 100]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 7", 0, 1, 7]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 0 and 23", 0, 0, 23]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 281,
+      "c": [["most", "", "a value with a length of at most 100", 0, 100]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 3", 0, 3],
+        ["most", "", "a value with a length of at most 320", 0, 320]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 283,
+      "c": [["most", "", "a value with a length of at most 500", 0, 500]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["key", 9, 0, ""],
+        ["name", 284, 0, ""],
+        ["description", 286, 0, ""],
+        ["status", 288, 0, ""],
+        ["filter", 295, 0, ""],
+        ["sort", 312, 0, ""]
+      ]
+    },
+    {
+      "from": 285,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 120", 0, 120]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 120", 0, 120]
+      ]
+    },
+    { "t": "union", "x": "string | null", "u": [287, 74] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 2000", 0, 2000]]
+    },
+    {
+      "t": "union",
+      "x": "\"open\" | \"ready\" | \"in_progress\" | \"completed\" | \"archived\" | \"all\"",
+      "u": [289, 290, 291, 292, 293, 294]
+    },
+    { "t": "literal", "x": "\"open\"", "v": "open" },
+    { "t": "literal", "x": "\"ready\"", "v": "ready" },
+    { "t": "literal", "x": "\"in_progress\"", "v": "in_progress" },
+    { "t": "literal", "x": "\"completed\"", "v": "completed" },
+    { "t": "literal", "x": "\"archived\"", "v": "archived" },
+    { "t": "literal", "x": "\"all\"", "v": "all" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kinds", 296, 1, ""],
+        ["pluginIds", 302, 1, ""],
+        ["accounts", 302, 1, ""],
+        ["regions", 302, 1, ""],
+        ["tags", 305, 1, ""],
+        ["minMonthlySavings", 309, 1, ""],
+        ["detectedFrom", 310, 1, ""],
+        ["detectedTo", 310, 1, ""],
+        ["search", 311, 1, ""]
+      ]
+    },
+    { "t": "array", "x": "array", "e": [], "r": 297 },
+    {
+      "t": "union",
+      "x": "\"orphan\" | \"oversized\" | \"extended_support\" | \"seat\"",
+      "u": [298, 299, 300, 301]
+    },
+    { "t": "literal", "x": "\"orphan\"", "v": "orphan" },
+    { "t": "literal", "x": "\"oversized\"", "v": "oversized" },
+    { "t": "literal", "x": "\"extended_support\"", "v": "extended_support" },
+    { "t": "literal", "x": "\"seat\"", "v": "seat" },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 303,
+      "c": [["most", "", "a value with a length of at most 200", 0, 200]]
+    },
+    {
+      "from": 304,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 306,
+      "c": [["most", "", "a value with a length of at most 20", 0, 20]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["key", 307, 0, ""],
+        ["values", 302, 1, ""]
+      ]
+    },
+    {
+      "from": 308,
+      "ways": ["trim"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["finite", "", "a finite number", 0],
+        ["min", "", "a value greater than or equal to 0", 0, 0]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        [
+          "pattern",
+          "dates are YYYY-MM-DD",
+          "a string matching the RegExp ^\\d{4}-\\d{2}-\\d{2}$",
+          0,
+          "^\\d{4}-\\d{2}-\\d{2}$"
+        ]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 200", 0, 200]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["field", 313, 0, ""],
+        ["direction", 318, 0, ""]
+      ]
+    },
+    {
+      "t": "union",
+      "x": "\"savings\" | \"detected\" | \"name\" | \"status_changed\"",
+      "u": [314, 315, 316, 317]
+    },
+    { "t": "literal", "x": "\"savings\"", "v": "savings" },
+    { "t": "literal", "x": "\"detected\"", "v": "detected" },
+    { "t": "literal", "x": "\"name\"", "v": "name" },
+    { "t": "literal", "x": "\"status_changed\"", "v": "status_changed" },
+    { "t": "union", "x": "\"asc\" | \"desc\"", "u": [319, 320] },
+    { "t": "literal", "x": "\"asc\"", "v": "asc" },
+    { "t": "literal", "x": "\"desc\"", "v": "desc" },
+    {
+      "t": "object",
+      "x": "CostGraphConfig",
+      "p": [
+        ["version", 322, 0, ""],
+        ["chartType", 323, 0, ""],
+        ["binning", 331, 0, ""],
+        ["dateRange", 338, 0, ""],
+        ["groupBy", 354, 0, ""],
+        ["groupByTagKey", 39, 1, ""],
+        ["filters", 365, 1, ""],
+        ["savedFilterId", 369, 1, ""],
+        ["topN", 370, 1, ""],
+        ["comparePreviousPeriod", 372, 1, ""],
+        ["showForecast", 373, 1, ""],
+        ["scenarioModelId", 374, 1, ""],
+        ["costBasis", 375, 1, ""],
+        ["unitCostMetricId", 379, 1, ""],
+        ["unitCostMode", 380, 1, ""],
+        ["unitCostScale", 385, 1, ""],
+        ["unitCostUsageUnit", 391, 1, ""],
+        ["unitCostLabelFilters", 392, 1, ""],
+        ["unitCostGroupByLabel", 401, 1, ""],
+        ["adjusted", 403, 1, ""],
+        ["measure", 404, 1, ""],
+        ["usageUnit", 408, 1, ""],
+        ["cumulative", 409, 1, ""],
+        ["xAxis", 410, 1, ""],
+        ["xAxisTagKey", 411, 1, ""],
+        ["segmentByDate", 412, 1, ""],
+        ["comparisonStyle", 413, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "1", "v": 1 },
+    {
+      "t": "union",
+      "x": "\"stacked_bar\" | \"multi_bar\" | \"line\" | \"area\" | \"pie\" | \"donut\" | \"table\"",
+      "u": [324, 325, 326, 327, 328, 329, 330]
+    },
+    { "t": "literal", "x": "\"stacked_bar\"", "v": "stacked_bar" },
+    { "t": "literal", "x": "\"multi_bar\"", "v": "multi_bar" },
+    { "t": "literal", "x": "\"line\"", "v": "line" },
+    { "t": "literal", "x": "\"area\"", "v": "area" },
+    { "t": "literal", "x": "\"pie\"", "v": "pie" },
+    { "t": "literal", "x": "\"donut\"", "v": "donut" },
+    { "t": "literal", "x": "\"table\"", "v": "table" },
+    { "t": "union", "x": "CostBinning", "u": [332, 333, 334, 335, 336, 337] },
+    { "t": "literal", "x": "\"hourly\"", "v": "hourly" },
+    { "t": "literal", "x": "\"daily\"", "v": "daily" },
+    { "t": "literal", "x": "\"weekly\"", "v": "weekly" },
+    { "t": "literal", "x": "\"monthly\"", "v": "monthly" },
+    { "t": "literal", "x": "\"quarterly\"", "v": "quarterly" },
+    { "t": "literal", "x": "\"cumulative\"", "v": "cumulative" },
+    { "t": "union", "x": "CostDateRange", "u": [339, 351] },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 340, 0, ""],
+        ["preset", 341, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"relative\"", "v": "relative" },
+    {
+      "t": "union",
+      "x": "\"7d\" | \"30d\" | \"90d\" | \"mtd\" | \"last_month\" | \"qtd\" | \"ytd\" | \"6m\" | \"12m\"",
+      "u": [342, 343, 344, 345, 346, 347, 348, 349, 350]
+    },
+    { "t": "literal", "x": "\"7d\"", "v": "7d" },
+    { "t": "literal", "x": "\"30d\"", "v": "30d" },
+    { "t": "literal", "x": "\"90d\"", "v": "90d" },
+    { "t": "literal", "x": "\"mtd\"", "v": "mtd" },
+    { "t": "literal", "x": "\"last_month\"", "v": "last_month" },
+    { "t": "literal", "x": "\"qtd\"", "v": "qtd" },
+    { "t": "literal", "x": "\"ytd\"", "v": "ytd" },
+    { "t": "literal", "x": "\"6m\"", "v": "6m" },
+    { "t": "literal", "x": "\"12m\"", "v": "12m" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 352, 0, ""],
+        ["from", 353, 0, ""],
+        ["to", 353, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"absolute\"", "v": "absolute" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        [
+          "pattern",
+          "expected YYYY-MM-DD",
+          "a string matching the RegExp ^\\d{4}-\\d{2}-\\d{2}$",
+          0,
+          "^\\d{4}-\\d{2}-\\d{2}$"
+        ]
+      ]
+    },
+    {
+      "t": "union",
+      "x": "\"none\" | \"provider\" | \"account\" | \"service\" | \"region\" | \"resource\" | \"tag\" | \"charge_type\" | \"commitment\" | \"virtual_tag\"",
+      "u": [355, 356, 357, 358, 359, 360, 361, 362, 363, 364]
+    },
+    { "t": "literal", "x": "\"none\"", "v": "none" },
+    { "t": "literal", "x": "\"provider\"", "v": "provider" },
+    { "t": "literal", "x": "\"account\"", "v": "account" },
+    { "t": "literal", "x": "\"service\"", "v": "service" },
+    { "t": "literal", "x": "\"region\"", "v": "region" },
+    { "t": "literal", "x": "\"resource\"", "v": "resource" },
+    { "t": "literal", "x": "\"tag\"", "v": "tag" },
+    { "t": "literal", "x": "\"charge_type\"", "v": "charge_type" },
+    { "t": "literal", "x": "\"commitment\"", "v": "commitment" },
+    { "t": "literal", "x": "\"virtual_tag\"", "v": "virtual_tag" },
+    { "from": 366, "ways": [], "d": [], "t": "array", "x": "array", "e": [], "r": 368 },
+    { "t": "array", "x": "array", "e": [], "r": 367 },
+    {
+      "t": "object",
+      "x": "CostReportFilter",
+      "p": [
+        ["dimension", 18, 0, ""],
+        ["op", 28, 0, ""],
+        ["values", 37, 0, ""],
+        ["tagKey", 39, 1, ""]
+      ],
+      "c": [["costFilter", "", "", 0]]
+    },
+    {
+      "t": "object",
+      "x": "CostReportFilter",
+      "p": [
+        ["dimension", 18, 0, ""],
+        ["op", 28, 0, ""],
+        ["values", 37, 0, ""],
+        ["tagKey", 39, 1, ""]
+      ],
+      "c": [["costFilter", "", "", 0]]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["least", "", "a value with a length of at least 1", 0, 1]]
+    },
+    {
+      "from": 371,
+      "ways": [],
+      "d": 5,
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 15", 0, 1, 15]
+      ]
+    },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 15", 0, 1, 15]
+      ]
+    },
+    { "from": 111, "ways": [], "d": false, "t": "boolean", "x": "boolean" },
+    { "from": 111, "ways": [], "d": false, "t": "boolean", "x": "boolean" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["least", "", "a value with a length of at least 1", 0, 1]]
+    },
+    { "t": "union", "x": "\"cash\" | \"amortized\" | \"blended\"", "u": [376, 377, 378] },
+    { "t": "literal", "x": "\"cash\"", "v": "cash" },
+    { "t": "literal", "x": "\"amortized\"", "v": "amortized" },
+    { "t": "literal", "x": "\"blended\"", "v": "blended" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["least", "", "a value with a length of at least 1", 0, 1]]
+    },
+    { "t": "union", "x": "UnitCostMode", "u": [381, 382, 383, 384] },
+    { "t": "literal", "x": "\"unit_cost\"", "v": "unit_cost" },
+    { "t": "literal", "x": "\"margin\"", "v": "margin" },
+    { "t": "literal", "x": "\"usage_unit_cost\"", "v": "usage_unit_cost" },
+    { "t": "literal", "x": "\"raw_metric\"", "v": "raw_metric" },
+    { "t": "union", "x": "1 | 100 | 1000 | 1000000 | 1000000000", "u": [386, 387, 388, 389, 390] },
+    { "t": "literal", "x": "1", "v": 1 },
+    { "t": "literal", "x": "100", "v": 100 },
+    { "t": "literal", "x": "1000", "v": 1000 },
+    { "t": "literal", "x": "1000000", "v": 1000000 },
+    { "t": "literal", "x": "1000000000", "v": 1000000000 },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 120", 0, 120]
+      ]
+    },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 393,
+      "c": [["most", "", "a value with a length of at most 10", 0, 10]]
+    },
+    {
+      "t": "object",
+      "x": "UnitCostLabelFilter",
+      "p": [
+        ["key", 394, 0, ""],
+        ["op", 396, 0, ""],
+        ["values", 399, 0, ""]
+      ]
+    },
+    {
+      "from": 395,
+      "ways": ["trimLower"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64],
+        [
+          "pattern",
+          "expected a lowercase slug, e.g. customer",
+          "a string matching the RegExp ^[a-z0-9][a-z0-9_.-]*$",
+          0,
+          "^[a-z0-9][a-z0-9_.-]*$"
+        ]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64],
+        [
+          "pattern",
+          "expected a lowercase slug, e.g. customer",
+          "a string matching the RegExp ^[a-z0-9][a-z0-9_.-]*$",
+          0,
+          "^[a-z0-9][a-z0-9_.-]*$"
+        ]
+      ]
+    },
+    { "t": "union", "x": "\"in\" | \"not_in\"", "u": [397, 398] },
+    { "t": "literal", "x": "\"in\"", "v": "in" },
+    { "t": "literal", "x": "\"not_in\"", "v": "not_in" },
+    {
+      "t": "array",
+      "x": "array",
+      "e": [],
+      "r": 400,
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 200", 0, 200]
+      ]
+    },
+    {
+      "from": 402,
+      "ways": ["trimLower"],
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64],
+        [
+          "pattern",
+          "expected a lowercase slug, e.g. customer",
+          "a string matching the RegExp ^[a-z0-9][a-z0-9_.-]*$",
+          0,
+          "^[a-z0-9][a-z0-9_.-]*$"
+        ]
+      ]
+    },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64],
+        [
+          "pattern",
+          "expected a lowercase slug, e.g. customer",
+          "a string matching the RegExp ^[a-z0-9][a-z0-9_.-]*$",
+          0,
+          "^[a-z0-9][a-z0-9_.-]*$"
+        ]
+      ]
+    },
+    { "t": "boolean", "x": "boolean" },
+    { "t": "union", "x": "CostMeasure", "u": [405, 406, 407] },
+    { "t": "literal", "x": "\"cost\"", "v": "cost" },
+    { "t": "literal", "x": "\"usage\"", "v": "usage" },
+    { "t": "literal", "x": "\"count\"", "v": "count" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64]
+      ]
+    },
+    { "t": "boolean", "x": "boolean" },
+    { "t": "union", "x": "CostDimension", "u": [19, 20, 21, 22, 23, 24, 25, 26, 27] },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 256", 0, 256]
+      ]
+    },
+    { "t": "boolean", "x": "boolean" },
+    { "t": "union", "x": "\"line\" | \"bars\"", "u": [414, 415] },
+    { "t": "literal", "x": "\"line\"", "v": "line" },
+    { "t": "literal", "x": "\"bars\"", "v": "bars" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["version", 417, 0, ""],
+        ["reportId", 418, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "1", "v": 1 },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["least", "", "a value with a length of at least 1", 0, 1]]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["version", 420, 0, ""],
+        ["budgetId", 418, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "1", "v": 1 },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["version", 422, 0, ""],
+        ["graphId", 418, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "1", "v": 1 },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["version", 424, 0, ""],
+        ["canvasId", 418, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "1", "v": 1 },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["version", 426, 0, ""],
+        ["grouping", 427, 0, ""],
+        ["months", 432, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "1", "v": 1 },
+    {
+      "t": "union",
+      "x": "\"month\" | \"kind\" | \"costCentre\" | \"account\"",
+      "u": [428, 429, 430, 431]
+    },
+    { "t": "literal", "x": "\"month\"", "v": "month" },
+    { "t": "literal", "x": "\"kind\"", "v": "kind" },
+    { "t": "literal", "x": "\"costCentre\"", "v": "costCentre" },
+    { "t": "literal", "x": "\"account\"", "v": "account" },
+    {
+      "t": "number",
+      "x": "number",
+      "c": [
+        ["int", "", "an integer", 0],
+        ["between", "", "a value between 1 and 36", 0, 1, 36]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "KpiWidgetConfig",
+      "p": [
+        ["version", 434, 0, ""],
+        ["source", 435, 0, ""],
+        ["dateRange", 470, 1, ""],
+        ["comparePreviousPeriod", 248, 0, ""],
+        ["upIsGood", 471, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "1", "v": 1 },
+    { "t": "union", "x": "KpiWidgetSource", "u": [436, 448, 455, 461] },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 437, 0, ""],
+        ["reportId", 418, 0, ""],
+        ["measure", 438, 0, ""],
+        ["aggregation", 444, 0, ""],
+        ["usageUnit", 447, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"cost_report\"", "v": "cost_report" },
+    {
+      "t": "union",
+      "x": "\"cost\" | \"usage\" | \"count\" | \"unit_cost\" | \"business_metric\"",
+      "u": [439, 440, 441, 442, 443]
+    },
+    { "t": "literal", "x": "\"cost\"", "v": "cost" },
+    { "t": "literal", "x": "\"usage\"", "v": "usage" },
+    { "t": "literal", "x": "\"count\"", "v": "count" },
+    { "t": "literal", "x": "\"unit_cost\"", "v": "unit_cost" },
+    { "t": "literal", "x": "\"business_metric\"", "v": "business_metric" },
+    { "t": "union", "x": "\"sum\" | \"daily_average\"", "u": [445, 446] },
+    { "t": "literal", "x": "\"sum\"", "v": "sum" },
+    { "t": "literal", "x": "\"daily_average\"", "v": "daily_average" },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [
+        ["least", "", "a value with a length of at least 1", 0, 1],
+        ["most", "", "a value with a length of at most 64", 0, 64]
+      ]
+    },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 449, 0, ""],
+        ["budgetId", 418, 0, ""],
+        ["measure", 450, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"budget\"", "v": "budget" },
+    {
+      "t": "union",
+      "x": "\"actual\" | \"forecast\" | \"remaining\" | \"percent_used\"",
+      "u": [451, 452, 453, 454]
+    },
+    { "t": "literal", "x": "\"actual\"", "v": "actual" },
+    { "t": "literal", "x": "\"forecast\"", "v": "forecast" },
+    { "t": "literal", "x": "\"remaining\"", "v": "remaining" },
+    { "t": "literal", "x": "\"percent_used\"", "v": "percent_used" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 456, 0, ""],
+        ["measure", 457, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"commitments\"", "v": "commitments" },
+    { "t": "union", "x": "\"coverage\" | \"utilization\" | \"savings\"", "u": [458, 459, 460] },
+    { "t": "literal", "x": "\"coverage\"", "v": "coverage" },
+    { "t": "literal", "x": "\"utilization\"", "v": "utilization" },
+    { "t": "literal", "x": "\"savings\"", "v": "savings" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["kind", 462, 0, ""],
+        ["eventKind", 463, 1, ""]
+      ]
+    },
+    { "t": "literal", "x": "\"realized_savings\"", "v": "realized_savings" },
+    {
+      "t": "union",
+      "x": "\"rightsizing\" | \"orphan_deletion\" | \"sleep_schedule\" | \"commitment\" | \"saas_seat\" | \"manual\"",
+      "u": [464, 465, 466, 467, 468, 469]
+    },
+    { "t": "literal", "x": "\"rightsizing\"", "v": "rightsizing" },
+    { "t": "literal", "x": "\"orphan_deletion\"", "v": "orphan_deletion" },
+    { "t": "literal", "x": "\"sleep_schedule\"", "v": "sleep_schedule" },
+    { "t": "literal", "x": "\"commitment\"", "v": "commitment" },
+    { "t": "literal", "x": "\"saas_seat\"", "v": "saas_seat" },
+    { "t": "literal", "x": "\"manual\"", "v": "manual" },
+    { "t": "union", "x": "CostDateRange", "u": [339, 351] },
+    { "t": "boolean", "x": "boolean" },
+    {
+      "t": "object",
+      "x": "object",
+      "p": [
+        ["version", 473, 0, ""],
+        ["markdown", 474, 0, ""]
+      ]
+    },
+    { "t": "literal", "x": "1", "v": 1 },
+    {
+      "t": "string",
+      "x": "string",
+      "c": [["most", "", "a value with a length of at most 20000", 0, 20000]]
+    }
+  ],
+  "document": 0,
+  "widgets": {
+    "cost_graph": 321,
+    "cost_report": 416,
+    "budget": 419,
+    "custom_graph": 421,
+    "cost_canvas": 423,
+    "realized_savings": 425,
+    "kpi": 433,
+    "text": 472
+  }
+}

@@ -1,0 +1,257 @@
+import { jsonValue } from "std/json"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { split, substring, len, padStart, indexOf } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { resolveUrl } from "std/url"
+import { Dict } from "std/collections"
+import {
+    pathEncode,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { ibmGet, accountIdOf, isPermissionGapStatus } from "./api"
+import { billingBase, crnService } from "./regions"
+
+func maxUsagePages() number { return 500 }
+
+func queryParam(rawUrl: string, base: string, key: string) string {
+    resolved := resolveUrl(rawUrl, base)
+    if resolved.kind() != "object" { return "" }
+    q := resolved.text("query")
+    if q == "" { return "" }
+    for pair in split(q, "&") {
+        eq := indexOf(pair, "=")
+        if eq < 0 { continue }
+        if substring(pair, 0, eq) == key {
+            return substring(pair, eq + 1, len(pair))
+        }
+    }
+    return ""
+}
+
+export func monthsIn(timeRange: Json) string[] {
+    var out: string[] = []
+    fromDate := timeRange.text("fromDate")
+    toDate := timeRange.text("toDate")
+    if len(fromDate) < 7 || len(toDate) < 7 { return out }
+    fromParts := split(substring(fromDate, 0, 7), "-")
+    toParts := split(substring(toDate, 0, 7), "-")
+    if fromParts.length < 2 || toParts.length < 2 { return out }
+    var y = parseNumber(fromParts[0])
+    var m = parseNumber(fromParts[1])
+    ey := parseNumber(toParts[0])
+    em := parseNumber(toParts[1])
+    if !finite(y) || !finite(m) || !finite(ey) || !finite(em) { return out }
+    for y < ey || (y == ey && m <= em) {
+        out.push("" + y + "-" + padStart("" + m, 2, "0"))
+        m = m + 1
+        if m > 12 {
+            m = 1
+            y = y + 1
+        }
+    }
+    return out
+}
+
+export func resourceIdFor(crn: string, region: string) string {
+    service := crnService(crn)
+    parts := split(crn, ":")
+    if service == "is" {
+        id := parts.length > 0 ? parts[parts.length - 1] : ""
+        return id != "" && region != "" ? region + "/" + id : crn
+    }
+    if service == "containers-kubernetes" {
+        return parts.length > 7 && parts[7] != "" ? parts[7] : crn
+    }
+    return crn
+}
+
+export func usageToRows(month: string, records: Json[]) Json[] {
+    date := month + "-01"
+    var rows: Json[] = []
+    for r in records {
+        crn := r.text("resource_instance_id")
+        billableFlag := !(r.get("billable").kind() == "boolean" && !r.flag("billable"))
+        region := r.text("region")
+        for m in r.rows("usage") {
+            nonChargeable := m.get("non_chargeable").kind() == "boolean" && m.flag("non_chargeable")
+            charged := billableFlag && !nonChargeable
+            costVal := m.get("cost")
+            rawCost := costVal.kind() == "number" ? costVal.asNum() : parseNumber(costVal.asText())
+            amount := charged ? (finite(rawCost) ? rawCost : 0) : 0
+            ratedVal := m.get("rated_cost")
+            rawGross := ratedVal.present() ? (ratedVal.kind() == "number" ? ratedVal.asNum() : parseNumber(ratedVal.asText())) : amount
+            gross := charged ? (finite(rawGross) ? rawGross : amount) : 0
+            qtyVal := m.get("quantity")
+            hasQty := qtyVal.kind() == "number" && finite(qtyVal.asNum())
+            qty := hasQty ? qtyVal.asNum() : 0
+            if !finite(amount) || (amount == 0 && qty == 0) { continue }
+
+            var tags = Json {}
+            if r.text("plan_name") != "" { tags = tags.set("plan", jsonValue(r.text("plan_name"))) }
+            if r.text("resource_group_name") != "" { tags = tags.set("resourceGroup", jsonValue(r.text("resource_group_name"))) }
+            metric := m.text("metric_name") != "" ? m.text("metric_name") : m.text("metric")
+            if metric != "" { tags = tags.set("metric", jsonValue(metric)) }
+            if r.text("resource_instance_name") != "" { tags = tags.set("instance", jsonValue(r.text("resource_instance_name"))) }
+
+            service := r.text("resource_name") != "" ? r.text("resource_name") : (r.text("resource_id") != "" ? r.text("resource_id") : "Other")
+            currency := r.text("currency_code") != "" ? r.text("currency_code") : "USD"
+            unit := m.text("unit_name") != "" ? m.text("unit_name") : m.text("unit")
+
+            var row = Json {
+                date,
+                service,
+                tags,
+                currency,
+                amount
+            }
+            if region != "" { row = row.set("region", jsonValue(region)) }
+            if crn != "" { row = row.set("resourceId", jsonValue(resourceIdFor(crn, region))) }
+            if finite(gross) { row = row.set("listAmount", jsonValue(gross)) }
+            if hasQty { row = row.set("usageAmount", jsonValue(qty)) }
+            if unit != "" { row = row.set("usageUnit", jsonValue(unit)) }
+            rows.push(row)
+        }
+    }
+    return rows
+}
+
+func nextUsageStart(nextObj: Json) string {
+    if nextObj.kind() != "object" { return "" }
+    if nextObj.text("offset") != "" { return nextObj.text("offset") }
+    href := nextObj.text("href")
+    if href == "" { return "" }
+    return queryParam(href, billingBase(), "_start")
+}
+
+func usageOfMonth(state: Dict<Json>, http: HttpHostServices, acctId: string, month: string) Json {
+    usagePath := "/v4/accounts/{account_id}/resource_instances/usage/{billingmonth}"
+    var rows: Json[] = []
+    var start = ""
+    var page = 0
+    for page < maxUsagePages() {
+        var q = Json { _names: true, _limit: 200 }
+        if start != "" { q = q.set("_start", jsonValue(start)) }
+        res := ibmGet(
+            state,
+            http,
+            billingBase(),
+            "/v4/accounts/" + pathEncode(acctId) + "/resource_instances/usage/" + pathEncode(month),
+            q
+        )
+        if !res.flag("ok") {
+            if isPermissionGapStatus(res.num("status")) {
+                return Json {
+                    ok: false,
+                    error: "This API key cannot read usage reports. Give its user or service ID the Viewer role on the Billing account management service."
+                }
+            }
+            return Json { ok: false, error: res.text("error") }
+        }
+        body := res.get("body")
+        var pageBody = body
+        if body.kind() == "object" && !body.get("resources").exists() && body.get("count").kind() == "number" && body.num("count") == 0 {
+            pageBody = body.set("resources", jsonValue([]))
+        }
+        checked := requireListPage(pageBody, "IBM Cloud", usagePath, "resources")
+        if !checked.flag("ok") { return checked }
+        for row in usageToRows(month, checked.rows("items")) {
+            rows.push(row)
+        }
+        start = nextUsageStart(body.get("next"))
+        if start == "" {
+            return Json { ok: true, rows }
+        }
+        page = page + 1
+    }
+    errVal := listTruncatedError("IBM Cloud", usagePath, rows.length, maxUsagePages(), 0)
+    return Json { ok: false, error: errVal.errorMessage() }
+}
+
+export func fetchCostData(state: Dict<Json>, http: HttpHostServices, timeRange: Json) Json {
+    acctRes := accountIdOf(state, http)
+    if !acctRes.flag("ok") { return acctRes }
+    acctId := acctRes.text("accountId")
+    var allRows: Json[] = []
+    for month in monthsIn(timeRange) {
+        mRes := usageOfMonth(state, http, acctId, month)
+        if !mRes.flag("ok") { return mRes }
+        for row in mRes.rows("rows") {
+            allRows.push(row)
+        }
+    }
+    return Json { ok: true, rows: allRows }
+}
+
+func fetchSummary(state: Dict<Json>, http: HttpHostServices, month: string) Json {
+    acctRes := accountIdOf(state, http)
+    if !acctRes.flag("ok") { return acctRes }
+    acctId := acctRes.text("accountId")
+    return ibmGet(
+        state,
+        http,
+        billingBase(),
+        "/v4/accounts/" + pathEncode(acctId) + "/summary/" + pathEncode(month),
+        Json {}
+    )
+}
+
+export func fetchCredits(state: Dict<Json>, http: HttpHostServices) Json {
+    month := substring(isoFromMillis(now()), 0, 7)
+    res := fetchSummary(state, http, month)
+    if !res.flag("ok") {
+        if isPermissionGapStatus(res.num("status")) {
+            return Json {
+                ok: false,
+                error: "This API key cannot read the account summary. Give it the Viewer role on Billing."
+            }
+        }
+        return Json { ok: false, error: res.text("error") }
+    }
+    s := res.get("body")
+    currency := s.text("billing_currency_code") != "" ? s.text("billing_currency_code") : "USD"
+    var out: Json[] = []
+    for offer in s.rows("offers") {
+        credits := offer.get("credits")
+        if credits.kind() != "object" || !credits.get("balance").exists() { continue }
+        key := offer.text("offer_id") != "" ? offer.text("offer_id") : (offer.text("offer_template") != "" ? offer.text("offer_template") : "offer")
+        tmpl := offer.text("offer_template")
+        label := tmpl != "" ? "Promotion " + tmpl : "Promotional credit"
+        bal := credits.get("balance")
+        rem := bal.kind() == "number" ? bal.asNum() : parseNumber(bal.asText())
+        var item = Json {
+            key,
+            label,
+            remaining: finite(rem) ? rem : 0,
+            currency
+        }
+        startBal := credits.get("starting_balance")
+        if startBal.present() {
+            granted := startBal.kind() == "number" ? startBal.asNum() : parseNumber(startBal.asText())
+            if finite(granted) { item = item.set("granted", jsonValue(granted)) }
+        }
+        if offer.text("expires_on") != "" {
+            item = item.set("expiresAt", jsonValue(offer.text("expires_on")))
+        }
+        out.push(item)
+    }
+    return Json { ok: true, credits: out }
+}
+
+export func monthToDate(state: Dict<Json>, http: HttpHostServices) Json {
+    month := substring(isoFromMillis(now()), 0, 7)
+    res := fetchSummary(state, http, month)
+    if !res.flag("ok") { return res }
+    s := res.get("body")
+    resources := s.get("resources")
+    currency := s.text("billing_currency_code") != "" ? s.text("billing_currency_code") : "USD"
+    return Json {
+        ok: true,
+        mtd: Json {
+            currency,
+            billable: resources.num("billable_cost"),
+            nonBillable: resources.num("non_billable_cost")
+        }
+    }
+}

@@ -1,0 +1,106 @@
+import { jsonValue, readJson } from "std/json"
+import { textOr } from "../../records"
+import { blankRow, propertyTypes, putText, rowsOf, rowsText, withoutRow, withRow } from "./rows"
+
+func box() string { return "flex-1 min-w-0 rounded-lg border border-border-strong bg-surface-overlay px-3 py-2 text-sm text-on-surface focus:border-accent-subtle" }
+
+func Remove(label: string, disabled: bool, remove: () => void) {
+    return (
+        <button ariaLabel={label} title={label} disabled={disabled} onClick={remove}
+            class="shrink-0 size-5 flex items-center justify-center text-on-surface-faint hover:text-danger disabled:opacity-30"><icon name="close" class="size-3" /></button>
+    )
+}
+
+func Property(row: Json, locked: bool, change: (key: string, value: Json) => void, remove: () => void) {
+    return (
+        <div class="flex flex-col gap-1.5">
+            <div class="flex items-center gap-2">
+                <input ariaLabel="Property name" placeholder="property name" spellCheck={false} disabled={locked} class={box()} value={row.text("name")} onInput={(v: string) => { change("name", jsonValue(v)) }} />
+                <select ariaLabel="Property type" disabled={locked} value={row.text("type")} class="w-24 rounded-lg border border-border-strong bg-surface-overlay px-2 py-2 text-sm text-on-surface" onChange={(v: string) => { change("type", jsonValue(v)) }}>
+                    {propertyTypes().map((one) => (<option value={one}>{one}</option>))}
+                </select>
+                <div class="w-16 flex justify-center">
+                    <input type="checkbox" ariaLabel="Required" disabled={locked} checked={row.flag("required")} onChange={(on: bool) => { change("required", jsonValue(on)) }} />
+                </div>
+                <Remove label="Remove property" disabled={locked} remove={remove} />
+            </div>
+            <input ariaLabel="Property description" placeholder="description (optional)" spellCheck={false} disabled={locked} value={row.text("description")}
+                class="w-full rounded-lg border border-border bg-surface-overlay/60 px-3 py-1 text-xs text-on-surface-tertiary focus:border-accent-subtle" onInput={(v: string) => { change("description", jsonValue(v)) }} />
+        </div>
+    )
+}
+
+// The editor of a field whose value is a list: words, pairs or the properties
+// of a JSON schema. A row that says nothing yet is kept here and not in the value.
+export func RowsField(owner: string, raw: string, value: string, locked: bool, edit: (value: string) => void) {
+    var held = ""
+    var seen = ""
+    var told = ""
+    var rows: Json[] = []
+    field := readJson(raw)
+    kind := field.text("kind")
+    if held != owner {
+        held = owner
+        seen = value
+        told = value
+        rows = rowsOf(field, value)
+    }
+    if seen != value {
+        seen = value
+        if value != told { told = value; rows = rowsOf(field, value) }
+    }
+    put := (next: Json[]) => {
+        rows = next
+        told = rowsText(field, next)
+        edit(told)
+    }
+    least := field.num("minEntries")
+    most := field.num("maxEntries")
+    full := kind == "key-value-list" && most > 0 && rows.length >= most
+    label := field.text("label")
+    addLabel := kind == "json-schema" ? "+ Add property" : textOr(field.text("addLabel"), "+ Add")
+    return (
+        <div class={kind == "json-schema" ? "flex flex-col gap-2 rounded-lg border border-border-strong bg-surface-overlay/40 p-3" : "flex flex-col gap-2"} role="group" ariaLabel={label}>
+            {kind == "json-schema" && rows.length == 0 ? <span class="text-xs text-on-surface-faint">No properties yet. Add one to describe the function's fields.</span> : null}
+            {kind == "json-schema" && rows.length > 0 ? (
+                <div class="flex items-center gap-2 text-[10px] uppercase tracking-wide text-on-surface-faint">
+                    <span class="flex-1">Property</span><span class="w-24">Type</span><span class="w-16 text-center">Required</span><span class="w-5"> </span>
+                </div>
+            ) : null}
+            {kind == "key-value-list" && (field.text("entryKeyLabel") != "" || field.text("entryValueLabel") != "") ? (
+                <div class="flex items-center justify-between gap-2 text-[10px] uppercase tracking-wide text-on-surface-faint">
+                    <span>{field.text("entryKeyLabel")}</span><span class="pr-7">{field.text("entryValueLabel")}</span>
+                </div>
+            ) : null}
+            {rows.map((row, i) => (
+                kind == "json-schema" ? (
+                    <Property row={row} locked={locked} change={(key: string, next: Json) => { put(withRow(rows, i, key, next)) }} remove={() => { put(withoutRow(rows, i)) }} />
+                ) : kind == "key-value-list" ? (
+                    <div class="flex items-center gap-2">
+                        <input ariaLabel={textOr(field.text("entryKeyLabel"), textOr(field.text("entryKeyPlaceholder"), "key"))} placeholder={field.text("entryKeyPlaceholder")} disabled={locked} class={box()} value={row.text("key")}
+                            onInput={(v: string) => { put(withRow(rows, i, "key", jsonValue(v))) }} />
+                        <div class="flex gap-1 shrink-0" role="group" ariaLabel={textOr(field.text("entryValueLabel"), "value")}>
+                            {field.rows("entryValueOptions").map((option) => (
+                                <button ariaPressed={row.text("value") == option.text("id")} disabled={locked} onClick={() => { put(withRow(rows, i, "value", option.get("id"))) }}
+                                    class={"px-3 py-2 rounded-lg border text-xs " + (row.text("value") == option.text("id") ? "border-accent bg-accent-muted text-accent-on-muted" : "border-border-strong bg-surface-overlay/50 text-on-surface-tertiary hover:border-border-strong")}>{option.text("label")}</button>
+                            ))}
+                        </div>
+                        <Remove label="Remove row" disabled={locked || rows.length <= least} remove={() => { put(withoutRow(rows, i)) }} />
+                    </div>
+                ) : (
+                    <div class="flex items-center gap-2">
+                        <input ariaLabel={textOr(field.text("placeholder"), "Value")} placeholder={field.text("placeholder")} disabled={locked} class={box()} value={row.text("value")}
+                            onInput={(v: string) => { put(putText(rows, i, v)) }} />
+                        <Remove label="Remove" disabled={locked} remove={() => { put(rows.length > 1 ? withoutRow(rows, i) : [blankRow(field)]) }} />
+                    </div>
+                )
+            ))}
+            <button class="self-start text-xs text-on-surface-faint hover:text-accent disabled:opacity-30" disabled={locked || full} onClick={() => {
+                var next: Json[] = []
+                for row in rows { next.push(row) }
+                next.push(blankRow(field))
+                rows = next
+            }}>{addLabel}</button>
+        </div>
+    )
+}

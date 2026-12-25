@@ -1,0 +1,105 @@
+import { jsonValue } from "std/json"
+import { finite, max, round, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { dict, sorted } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { koyebRequest } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 24 * 3600000
+}
+
+func serviceMetricDefs() Json[] {
+    return [
+        Json { name: "CPU_TOTAL_PERCENT", label: "CPU", unit: "%", scale: 1, web: false, isSum: false },
+        Json { name: "MEM_RSS", label: "Memory", unit: "MiB", scale: 1 / 1048576, web: false, isSum: false },
+        Json { name: "HTTP_THROUGHPUT", label: "HTTP Requests", unit: "req/s", scale: 1, web: true, isSum: true },
+        Json { name: "HTTP_RESPONSE_TIME_50P", label: "Response Time p50", unit: "ms", scale: 1, web: true, isSum: false },
+        Json { name: "HTTP_RESPONSE_TIME_90P", label: "Response Time p90", unit: "ms", scale: 1, web: true, isSum: false },
+        Json { name: "HTTP_RESPONSE_TIME_99P", label: "Response Time p99", unit: "ms", scale: 1, web: true, isSum: false },
+        Json { name: "PUBLIC_DATA_TRANSFER_IN", label: "Data In", unit: "bytes/s", scale: 1, web: true, isSum: true },
+        Json { name: "PUBLIC_DATA_TRANSFER_OUT", label: "Data Out", unit: "bytes/s", scale: 1, web: true, isSum: true }
+    ]
+}
+
+export func combineMetricSamples(raw: Json, isSum: bool, scale: number) Json[] {
+    var totals = dict<number>()
+    var counts = dict<number>()
+    var stampOrder: number[] = []
+    if raw.kind() == "object" {
+        for m in raw.rows("metrics") {
+            for s in m.rows("samples") {
+                t := isoMillis(s.text("timestamp"))
+                valJson := s.get("value")
+                v := valJson.kind() == "number" ? valJson.asNum() : parseNumber(valJson.asText())
+                if !finite(t) || !finite(v) { continue }
+                key := "" + t
+                if !totals.has(key) {
+                    stampOrder.push(t)
+                    totals.put(key, v)
+                    counts.put(key, 1)
+                } else {
+                    totals.put(key, totals.getOr(key, 0) + v)
+                    counts.put(key, counts.getOr(key, 0) + 1)
+                }
+            }
+        }
+    }
+    ordered := sorted(stampOrder, (a: number, b: number) => a - b)
+    var points: Json[] = []
+    for stamp in ordered {
+        key := "" + stamp
+        total := totals.getOr(key, 0)
+        cnt := counts.getOr(key, 1)
+        val := (isSum ? total : total / cnt) * scale
+        points.push(Json { timestamp: stamp, value: val })
+    }
+    return points
+}
+
+export func fetchKoyebMetrics(
+    token: string,
+    caCert: string,
+    http: HttpHostServices,
+    serviceId: string,
+    isWeb: bool,
+    timeRange: Json
+) Json[] {
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ?
+        timeRange.num("endMs") :
+        now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ?
+        timeRange.num("startMs") :
+        endMs - defaultMetricsWindowMs()
+    stepMin := max(1, round((endMs - startMs) / 60000 / 300))
+
+    var out: Json[] = []
+    for defItem in serviceMetricDefs() {
+        if defItem.flag("web") && !isWeb { continue }
+        res := koyebRequest(
+            token,
+            caCert,
+            http,
+            "GET",
+            "/v1/streams/metrics",
+            Json {
+                service_id: serviceId,
+                name: defItem.text("name"),
+                start: isoFromMillis(startMs),
+                end: isoFromMillis(endMs),
+                step: "" + stepMin + "m"
+            },
+            jsonValue(null)
+        )
+        if !res.flag("ok") { continue }
+        points := combineMetricSamples(res.get("body"), defItem.flag("isSum"), defItem.num("scale"))
+        if points.length > 0 {
+            out.push(Json {
+                label: defItem.text("label"),
+                unit: defItem.text("unit"),
+                points
+            })
+        }
+    }
+    return out
+}

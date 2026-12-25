@@ -1,0 +1,858 @@
+import { jsonValue } from "std/json"
+import { now, isoFromMillis } from "std/time"
+import { parseNumber } from "std/math"
+import { trim, split } from "std/str"
+import { dict, includes, sorted } from "std/collections"
+import { compareLabels, numberText } from "std/intl"
+import { externalIdOf, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { resolveSite } from "./sites"
+import {
+    makeDatadogConfig, ddGet, ddPost, ddPut, ddPatch, ddDelete,
+    isRefusalStatus, ddRequireListPage, readPages, readJsonApiPages, ddPaged
+} from "./api"
+import { fetchCostAttribution } from "./attribution"
+import {
+    listDatadogMetricSourceOptions, runDatadogMetricSource
+} from "./business_metric_source"
+import { fetchDatadogCostData, fetchDatadogCostSummary } from "./cost_data"
+import {
+    includedRoles, includedUsers, mapApiKey, mapApplicationKey, mapDashboard,
+    mapDowntime, mapHost, mapMonitor, mapOrganization, mapSlo, mapSyntheticsTest, mapUser
+} from "./mappers"
+import {
+    DEFAULT_METRICS_WINDOW_MS, USAGE_METRICS_WINDOW_MS,
+    hostSeries, monitorSeries, rangeOrDefault, sloSeries, syntheticsSeries, usageSeries
+} from "./metrics"
+import { verifyDatadogCredentials } from "./preflight"
+import { fetchDatadogIdleFindings } from "./idle_findings"
+import {
+    ATTRIBUTION_KEY, COST_SUMMARY_KEY, renderDatadogDetail, renderDatadogSidebar
+} from "./render"
+
+func MONITOR_PAGE() number { return 1000 }
+func MAX_MONITOR_PAGES() number { return 50 }
+func HOST_PAGE() number { return 1000 }
+func MAX_HOST_PAGES() number { return 50 }
+func DASHBOARD_PAGE() number { return 100 }
+func MAX_DASHBOARD_PAGES() number { return 500 }
+func SLO_PAGE() number { return 1000 }
+func MAX_SLO_PAGES() number { return 50 }
+func SYNTHETICS_PAGE() number { return 100 }
+func MAX_SYNTHETICS_PAGES() number { return 500 }
+func DOWNTIME_PAGE() number { return 30 }
+func MAX_DOWNTIME_PAGES() number { return 334 }
+
+export func createDatadogClient(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    appKey := trim(credentials.text("appKey"))
+    if apiKey == "" { return null }
+    if appKey == "" { return null }
+    siteRes := resolveSite(credentials.text("site"))
+    if !siteRes.flag("ok") { return null }
+    site := siteRes.get("site")
+    caCert := credentials.text("caCert")
+    httpService := httpOf(services)
+    cfg := makeDatadogConfig(apiKey, appKey, site, caCert)
+
+    fetchMonitors := (partial: bool) => {
+        return readPages("/api/v1/monitor", "", MONITOR_PAGE(), MAX_MONITOR_PAGES(), partial, (page: number) => {
+            return ddGet(cfg, httpService, "/api/v1/monitor", Json {
+                page,
+                page_size: MONITOR_PAGE(),
+                with_downtimes: true
+            })
+        })
+    }
+
+    fetchCurrentDowntimes := (includeMonitor: bool) => {
+        return readJsonApiPages("/api/v2/downtime", DOWNTIME_PAGE(), MAX_DOWNTIME_PAGES(), false, (page: number) => {
+            var q = Json {
+                current_only: true,
+                "page[limit]": DOWNTIME_PAGE(),
+                "page[offset]": page * DOWNTIME_PAGE()
+            }
+            if includeMonitor { q = q.set("include", jsonValue("monitor")) }
+            return ddGet(cfg, httpService, "/api/v2/downtime", q)
+        })
+    }
+
+    fetchDashboards := () => {
+        return readPages("/api/v1/dashboard", "dashboards", DASHBOARD_PAGE(), MAX_DASHBOARD_PAGES(), false, (page: number) => {
+            return ddGet(cfg, httpService, "/api/v1/dashboard", Json {
+                count: DASHBOARD_PAGE(),
+                start: page * DASHBOARD_PAGE()
+            })
+        })
+    }
+
+    fetchSlos := () => {
+        return readPages("/api/v1/slo", "data", SLO_PAGE(), MAX_SLO_PAGES(), false, (page: number) => {
+            return ddGet(cfg, httpService, "/api/v1/slo", Json {
+                limit: SLO_PAGE(),
+                offset: page * SLO_PAGE()
+            })
+        })
+    }
+
+    fetchSyntheticsTests := () => {
+        return readPages("/api/v1/synthetics/tests", "tests", SYNTHETICS_PAGE(), MAX_SYNTHETICS_PAGES(), false, (page: number) => {
+            return ddGet(cfg, httpService, "/api/v1/synthetics/tests", Json {
+                page_size: SYNTHETICS_PAGE(),
+                page_number: page
+            })
+        })
+    }
+
+    fetchHosts := (filterStr: string) => {
+        return readPages("/api/v1/hosts", "host_list", HOST_PAGE(), MAX_HOST_PAGES(), false, (page: number) => {
+            var q = Json {
+                count: HOST_PAGE(),
+                start: page * HOST_PAGE(),
+                include_muted_hosts_data: true,
+                include_hosts_metadata: true
+            }
+            if filterStr != "" { q = q.set("filter", jsonValue(filterStr)) }
+            return ddGet(cfg, httpService, "/api/v1/hosts", q)
+        })
+    }
+
+    listOrganizationsInternal := (accountId: string) => {
+        sumRes := fetchDatadogCostSummary(cfg, httpService)
+        if !sumRes.flag("ok") { return sumRes }
+        summary := sumRes.rows("summaries")
+
+        orgRes := ddGet(cfg, httpService, "/api/v1/org", Json {})
+        var orgs: Json[] = []
+        if orgRes.flag("ok") {
+            pRes := ddRequireListPage(orgRes.get("body"), "/api/v1/org", "orgs")
+            if !pRes.flag("ok") { return pRes }
+            orgs = pRes.rows("items")
+        } else if !isRefusalStatus(orgRes.num("status")) {
+            return orgRes
+        }
+
+        rowsMap := dict<Json>()
+        var order: string[] = []
+        for o in orgs {
+            pid := o.text("public_id")
+            name := o.text("name")
+            id := pid != "" ? pid : name
+            if id == "" { continue }
+            var row = Json { publicId: pid, name: name != "" ? name : id }
+            subType := o.get("subscription").text("type")
+            if subType != "" { row = row.set("plan", jsonValue(subType)) }
+            if o.text("created") != "" { row = row.set("createdAt", jsonValue(o.text("created"))) }
+            if !rowsMap.has(id) { order.push(id) }
+            rowsMap.put(id, row)
+        }
+        for s in summary {
+            pid := s.text("publicId")
+            oname := s.text("orgName")
+            id := pid != "" ? pid : oname
+            if id == "" { continue }
+            var row = rowsMap.has(id)
+                ? rowsMap.getOr(id, Json {})
+                : Json { publicId: pid, name: oname != "" ? oname : id }
+            if s.text("region") != "" { row = row.set("region", jsonValue(s.text("region"))) }
+            if s.get("monthToDate").present() { row = row.set("monthToDate", s.get("monthToDate")) }
+            if s.get("projected").present() { row = row.set("projected", s.get("projected")) }
+            if !rowsMap.has(id) { order.push(id) }
+            rowsMap.put(id, row)
+        }
+        if order.length == 0 {
+            order.push("current")
+            rowsMap.put("current", Json {
+                publicId: "",
+                name: "Datadog (" + site.text("label") + ")"
+            })
+        }
+        var out: Json[] = []
+        for id in order {
+            out.push(mapOrganization(accountId, rowsMap.getOr(id, Json {})))
+        }
+        return Json { ok: true, items: out }
+    }
+
+    scopedResult := (res: Json) => {
+        if !res.flag("ok") && res.num("status") == 403 {
+            return Json { ok: true, items: [] }
+        }
+        return res
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        if typeId == "organization" {
+            return listOrganizationsInternal(accountId)
+        }
+        if typeId == "monitor" {
+            res := fetchMonitors(false)
+            if !res.flag("ok") { return scopedResult(res) }
+            var out: Json[] = []
+            for m in res.rows("items") { out.push(mapMonitor(accountId, site, m)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "downtime" {
+            res := fetchCurrentDowntimes(true)
+            if !res.flag("ok") { return scopedResult(res) }
+            names := dict<string>()
+            for inc in res.rows("included") {
+                if inc.text("type") == "monitors" && inc.get("id").present() {
+                    mn := inc.get("attributes").text("name")
+                    if mn != "" { names.put(inc.get("id").asText(), mn) }
+                }
+            }
+            var out: Json[] = []
+            for d in res.rows("data") { out.push(mapDowntime(accountId, d, names)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "dashboard" {
+            res := fetchDashboards()
+            if !res.flag("ok") { return scopedResult(res) }
+            var out: Json[] = []
+            for d in res.rows("items") { out.push(mapDashboard(accountId, site, d)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "slo" {
+            res := fetchSlos()
+            if !res.flag("ok") { return scopedResult(res) }
+            var out: Json[] = []
+            for s in res.rows("items") { out.push(mapSlo(accountId, site, s)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "synthetics-test" {
+            res := fetchSyntheticsTests()
+            if !res.flag("ok") { return scopedResult(res) }
+            var out: Json[] = []
+            for t in res.rows("items") { out.push(mapSyntheticsTest(accountId, site, t)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "host" {
+            res := fetchHosts("")
+            if !res.flag("ok") { return scopedResult(res) }
+            var out: Json[] = []
+            for h in res.rows("items") { out.push(mapHost(accountId, h)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "user" {
+            res := ddPaged(cfg, httpService, "/api/v2/users", Json { include: "roles" })
+            if !res.flag("ok") { return scopedResult(res) }
+            roles := includedRoles(res.rows("included"))
+            var out: Json[] = []
+            for u in res.rows("data") { out.push(mapUser(accountId, u, roles)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "api-key" {
+            res := ddPaged(cfg, httpService, "/api/v2/api_keys", Json { include: "created_by" })
+            if !res.flag("ok") { return scopedResult(res) }
+            users := includedUsers(res.rows("included"))
+            var out: Json[] = []
+            for k in res.rows("data") { out.push(mapApiKey(accountId, k, users)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "application-key" {
+            res := ddPaged(cfg, httpService, "/api/v2/application_keys", Json { include: "owned_by" })
+            if !res.flag("ok") { return scopedResult(res) }
+            users := includedUsers(res.rows("included"))
+            var out: Json[] = []
+            for k in res.rows("data") { out.push(mapApplicationKey(accountId, k, users)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, error: "Datadog plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalIdOf(resourceId)
+        if typeId == "monitor" {
+            res := ddGet(cfg, httpService, "/api/v1/monitor/" + pathEncode(id), Json { with_downtimes: true })
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapMonitor(accountId, site, res.get("body")) }
+        }
+        if typeId == "slo" {
+            res := ddGet(cfg, httpService, "/api/v1/slo/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            if res.get("body").get("data").kind() == "object" {
+                return Json { ok: true, resource: mapSlo(accountId, site, res.get("body").get("data")) }
+            }
+        }
+        if typeId == "synthetics-test" {
+            res := ddGet(cfg, httpService, "/api/v1/synthetics/tests/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            return Json { ok: true, resource: mapSyntheticsTest(accountId, site, res.get("body")) }
+        }
+        if typeId == "downtime" {
+            res := ddGet(cfg, httpService, "/api/v2/downtime/" + pathEncode(id), Json { include: "monitor" })
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            if body.get("data").kind() == "object" {
+                names := dict<string>()
+                for inc in body.rows("included") {
+                    if inc.text("type") == "monitors" && inc.get("id").present() {
+                        mn := inc.get("attributes").text("name")
+                        if mn != "" { names.put(inc.get("id").asText(), mn) }
+                    }
+                }
+                return Json { ok: true, resource: mapDowntime(accountId, body.get("data"), names) }
+            }
+        }
+        if typeId == "user" {
+            res := ddGet(cfg, httpService, "/api/v2/users/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return res }
+            body := res.get("body")
+            if body.get("data").kind() == "object" {
+                return Json { ok: true, resource: mapUser(accountId, body.get("data"), includedRoles(body.rows("included"))) }
+            }
+        }
+        if typeId == "host" {
+            res := fetchHosts("host:" + id)
+            if !res.flag("ok") { return res }
+            for h in res.rows("items") {
+                hn := h.text("host_name") != "" ? h.text("host_name") : h.text("name")
+                if hn == id {
+                    return Json { ok: true, resource: mapHost(accountId, h) }
+                }
+            }
+        }
+        if typeId == "organization" {
+            allRes := listOrganizationsInternal(accountId)
+            if !allRes.flag("ok") { return allRes }
+            all := allRes.rows("items")
+            var found = jsonValue(null)
+            for item in all {
+                if item.text("id") == resourceId {
+                    found = item
+                    break
+                }
+            }
+            if !found.present() && all.length > 0 { found = all[0] }
+            if found.present() {
+                sumRes := fetchDatadogCostSummary(cfg, httpService)
+                summaries := sumRes.flag("ok") ? sumRes.rows("summaries") : []
+                var own = jsonValue(null)
+                foundExt := found.text("externalId")
+                for s in summaries {
+                    sid := s.text("publicId") != "" ? s.text("publicId") : s.text("orgName")
+                    if sid == foundExt || summaries.length == 1 {
+                        own = s
+                        break
+                    }
+                }
+                var outputs = found.get("resolvedOutputs")
+                if outputs.kind() != "object" { outputs = Json {} }
+                if own.present() {
+                    outputs = outputs.set(COST_SUMMARY_KEY(), jsonValue(own.encode()))
+                }
+                if !site.flag("government") {
+                    attrRes := fetchCostAttribution(cfg, httpService, 0)
+                    if attrRes.flag("ok") {
+                        report := attrRes.get("report")
+                        attrRows := report.rows("rows")
+                        foundName := found.get("fields").text("name")
+                        var hasAnyOrgName = false
+                        for ar in attrRows {
+                            if ar.text("orgName") != "" { hasAnyOrgName = true }
+                        }
+                        var filteredRows = attrRows
+                        if foundName != "" && hasAnyOrgName {
+                            var kept: Json[] = []
+                            for ar in attrRows {
+                                on := ar.text("orgName")
+                                if on == "" || on == foundName { kept.push(ar) }
+                            }
+                            filteredRows = kept
+                        }
+                        orgReport := report.set("rows", jsonValue(filteredRows))
+                        outputs = outputs.set(ATTRIBUTION_KEY(), jsonValue(orgReport.encode()))
+                    }
+                }
+                return Json { ok: true, resource: found.set("resolvedOutputs", outputs) }
+            }
+        }
+
+        allRes := listResourcesInternal(typeId, accountId)
+        if !allRes.flag("ok") { return allRes }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, resource: r }
+            }
+        }
+        return Json { ok: false, error: "Datadog plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    // -------------------------------------------------------------------------
+    // Client callbacks
+    // -------------------------------------------------------------------------
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listResourcesInternal(typeId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("resource"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        r := res.get("resource")
+        outVal := r.get("resolvedOutputs").get(outputKey)
+        if outVal.present() { return ClientReply.Ok(jsonValue(outVal.asText())) }
+        fVal := r.get("fields").get(outputKey)
+        if fVal.present() { return ClientReply.Ok(jsonValue(fVal.asText())) }
+        return ClientReply.Err("Datadog plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+    }
+
+    fetchDashboardStatsFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        f := res.get("resource").get("fields")
+
+        usdWhole := (v: Json) => v.kind() == "number"
+            ? "$" + numberText(v.asNum(), "en-US", "", 0, 0)
+            : "—"
+
+        if typeId == "organization" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Month to Date", value: usdWhole(f.get("monthToDate")) },
+                Json { label: "Projected", value: usdWhole(f.get("projectedCost")) }
+            ]))
+        }
+        if typeId == "monitor" {
+            st := f.text("overallState")
+            variant := st == "OK"
+                ? "status-healthy"
+                : st == "Alert"
+                    ? "status-error"
+                    : st == "Warn"
+                        ? "status-degraded"
+                        : "default"
+            muted := f.get("muted").kind() == "boolean" && f.flag("muted")
+            return ClientReply.Ok(jsonValue([
+                Json { label: "State", value: st != "" ? st : "—", variant },
+                Json { label: "Muted", value: muted ? "Yes" : "No" }
+            ]))
+        }
+        if typeId == "host" {
+            down := f.get("up").kind() == "boolean" && !f.flag("up")
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    label: "Status",
+                    value: down ? "Not reporting" : "Up",
+                    variant: down ? "status-error" : "status-healthy"
+                },
+                Json { label: "CPU", value: f.get("cpu").present() ? f.text("cpu") + "%" : "—" },
+                Json { label: "Load (15m)", value: f.get("load").present() ? f.text("load") : "—" }
+            ]))
+        }
+        if typeId == "slo" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Target", value: f.get("target").present() ? f.text("target") + "%" : "—" },
+                Json { label: "Timeframe", value: f.get("timeframe").present() ? f.text("timeframe") : "—" }
+            ]))
+        }
+        if typeId == "synthetics-test" {
+            return ClientReply.Ok(jsonValue([
+                Json { label: "Status", value: f.get("status").present() ? f.text("status") : "—" },
+                Json { label: "Type", value: f.get("type").present() ? f.text("type") : "—" }
+            ]))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+        accountId := opts.text("accountId")
+        rawRange := opts.get("timeRange").kind() == "object"
+            ? opts.get("timeRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        id := externalIdOf(resourceId)
+
+        if typeId == "organization" {
+            rangeObj := rangeOrDefault(rawRange, USAGE_METRICS_WINDOW_MS())
+            orgRes := getResourceInternal("organization", resourceId, accountId)
+            pubId := orgRes.flag("ok") ? orgRes.get("resource").get("fields").text("publicId") : ""
+            res := usageSeries(cfg, httpService, pubId, rangeObj)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        if typeId == "host" {
+            res := hostSeries(cfg, httpService, id, rangeOrDefault(rawRange, DEFAULT_METRICS_WINDOW_MS()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        if typeId == "monitor" {
+            mRes := getResourceInternal("monitor", resourceId, accountId)
+            if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), mRes.num("status")) }
+            mf := mRes.get("resource").get("fields")
+            res := monitorSeries(
+                cfg,
+                httpService,
+                mf.text("type"),
+                mf.text("query"),
+                mf.text("thresholdsJson"),
+                rangeOrDefault(rawRange, DEFAULT_METRICS_WINDOW_MS())
+            )
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        if typeId == "slo" {
+            res := sloSeries(cfg, httpService, id, rangeOrDefault(rawRange, USAGE_METRICS_WINDOW_MS()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        if typeId == "synthetics-test" {
+            tRes := getResourceInternal("synthetics-test", resourceId, accountId)
+            if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+            tType := tRes.get("resource").get("fields").text("type")
+            res := syntheticsSeries(cfg, httpService, id, tType, rangeOrDefault(rawRange, DEFAULT_METRICS_WINDOW_MS()))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        rangeObj := opts.get("costRange").kind() == "object"
+            ? opts.get("costRange")
+            : (opts.get("range").kind() == "object" ? opts.get("range") : opts)
+        nowMs := opts.get("nowMs").kind() == "number" ? opts.num("nowMs") : 0
+        res := fetchDatadogCostData(cfg, httpService, rangeObj, nowMs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    verifyCredentialsFn := () => {
+        return ClientReply.Ok(verifyDatadogCredentials(cfg, site, httpService))
+    }
+
+    getCreateConfigFn := (typeId: string, _parentResourceId: Json) => {
+        if typeId != "downtime" {
+            return ClientReply.Err("Datadog plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        }
+        mRes := fetchMonitors(true)
+        monitors := mRes.flag("ok") ? mRes.rows("items") : []
+        var withId: Json[] = []
+        for m in monitors {
+            if m.get("id").present() { withId.push(m) }
+        }
+        ordered := sorted(withId, (a: Json, b: Json) => compareLabels(a.text("name"), b.text("name")))
+        var opts: Json[] = [Json { id: "", label: "All monitors" }]
+        for m in ordered {
+            mid := m.get("id").asText()
+            mName := m.text("name") != "" ? m.text("name") : mid
+            var opt = Json { id: mid, label: mName }
+            if m.text("type") != "" { opt = opt.set("description", jsonValue(m.text("type"))) }
+            opts.push(opt)
+        }
+        return ClientReply.Ok(Json {
+            fields: [
+                Json {
+                    key: "monitorId",
+                    label: "Monitor",
+                    kind: "select",
+                    required: false,
+                    description: "The monitor to silence. Leave on All monitors to silence every monitor that matches the scope.",
+                    defaultValue: "",
+                    options: opts
+                },
+                Json {
+                    key: "scope",
+                    label: "Scope",
+                    kind: "text",
+                    required: true,
+                    defaultValue: "*",
+                    placeholder: "env:prod",
+                    description: "Which groups to silence: * for all of them, or tags such as env:prod or host:web-1."
+                },
+                Json {
+                    key: "start",
+                    label: "Start",
+                    kind: "datetime",
+                    required: false,
+                    description: "Leave empty to start now."
+                },
+                Json {
+                    key: "end",
+                    label: "End",
+                    kind: "datetime",
+                    required: false,
+                    description: "Leave empty to keep the downtime until it is canceled."
+                },
+                Json {
+                    key: "message",
+                    label: "Message",
+                    kind: "text",
+                    required: false,
+                    multiline: true,
+                    description: "Included with the notifications the downtime sends, if any."
+                }
+            ]
+        })
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+        if typeId != "downtime" {
+            return ClientReply.Err("Datadog plugin: cannot create \"" + typeId + "\" from Infrawrench", 0)
+        }
+        monitorId := trim(fields.text("monitorId"))
+        start := trim(fields.text("start"))
+        end := trim(fields.text("end"))
+        scope := trim(fields.text("scope")) != "" ? trim(fields.text("scope")) : "*"
+        var attrs = Json {
+            scope,
+            monitor_identifier: monitorId != ""
+                ? Json { monitor_id: parseNumber(monitorId) }
+                : Json { monitor_tags: ["*"] }
+        }
+        if fields.text("message") != "" { attrs = attrs.set("message", jsonValue(fields.text("message"))) }
+        if start != "" || end != "" {
+            var sched = Json {}
+            if start != "" { sched = sched.set("start", jsonValue(start)) }
+            if end != "" { sched = sched.set("end", jsonValue(end)) }
+            attrs = attrs.set("schedule", sched)
+        }
+        res := ddPost(cfg, httpService, "/api/v2/downtime", Json {}, Json {
+            data: Json { "type": "downtime", attributes: attrs }
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        dtData := res.get("body").get("data")
+        if dtData.kind() != "object" {
+            return ClientReply.Err("Datadog plugin: downtime create returned no data", 0)
+        }
+        names := dict<string>()
+        if monitorId != "" {
+            mRes := ddGet(cfg, httpService, "/api/v1/monitor/" + pathEncode(monitorId), Json {})
+            if mRes.flag("ok") && mRes.get("body").text("name") != "" {
+                names.put(monitorId, mRes.get("body").text("name"))
+            }
+        }
+        return ClientReply.Ok(mapDowntime(accountId, dtData, names))
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalIdOf(resourceId)
+
+        if typeId == "monitor" {
+            var body = Json {}
+            if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+            if fields.get("message").exists() { body = body.set("message", jsonValue(fields.text("message"))) }
+            if fields.get("priority").exists() {
+                p := fields.text("priority")
+                body = body.set("priority", p != "" ? jsonValue(parseNumber(p)) : jsonValue(null))
+            }
+            if fields.get("tags").exists() {
+                var tags: string[] = []
+                for t in split(fields.text("tags"), ",") {
+                    tt := trim(t)
+                    if tt != "" { tags.push(tt) }
+                }
+                body = body.set("tags", jsonValue(tags))
+            }
+            res := ddPut(cfg, httpService, "/api/v1/monitor/" + pathEncode(id), Json {}, body)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapMonitor(accountId, site, res.get("body")))
+        }
+        if typeId == "downtime" {
+            var attrs = Json {}
+            if fields.get("scope").exists() {
+                sc := trim(fields.text("scope"))
+                attrs = attrs.set("scope", jsonValue(sc != "" ? sc : "*"))
+            }
+            if fields.get("message").exists() {
+                attrs = attrs.set("message", jsonValue(fields.text("message")))
+            }
+            res := ddPatch(cfg, httpService, "/api/v2/downtime/" + pathEncode(id), Json {}, Json {
+                data: Json { id, "type": "downtime", attributes: attrs }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            gRes := getResourceInternal("downtime", resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            return ClientReply.Ok(gRes.get("resource"))
+        }
+        return ClientReply.Err("Datadog plugin: \"" + typeId + "\" cannot be edited from Infrawrench", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        rawId := externalIdOf(resourceId)
+        id := pathEncode(rawId)
+        if typeId == "monitor" {
+            res := ddDelete(cfg, httpService, "/api/v1/monitor/" + id, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "downtime" {
+            res := ddDelete(cfg, httpService, "/api/v2/downtime/" + id, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "dashboard" {
+            res := ddDelete(cfg, httpService, "/api/v1/dashboard/" + id, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "slo" {
+            res := ddDelete(cfg, httpService, "/api/v1/slo/" + id, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "synthetics-test" {
+            res := ddPost(cfg, httpService, "/api/v1/synthetics/tests/delete", Json {}, Json {
+                public_ids: [rawId]
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "api-key" {
+            res := ddDelete(cfg, httpService, "/api/v2/api_keys/" + id, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "application-key" {
+            res := ddDelete(cfg, httpService, "/api/v2/application_keys/" + id, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        return ClientReply.Err("Datadog plugin: \"" + typeId + "\" cannot be deleted from Infrawrench", 0)
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+        id := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resourceId)
+
+        if typeId == "monitor" && includes(["mute", "mute-1h", "mute-1d", "unmute"], actionId) {
+            if actionId == "unmute" {
+                dtRes := fetchCurrentDowntimes(false)
+                if !dtRes.flag("ok") { return ClientReply.Err(dtRes.text("error"), dtRes.num("status")) }
+                var targets: Json[] = []
+                for d in dtRes.rows("data") {
+                    mid := d.get("attributes").get("monitor_identifier").get("monitor_id")
+                    if mid.present() && mid.asText() == id {
+                        targets.push(d)
+                    }
+                }
+                if targets.length == 0 {
+                    return ClientReply.Err("This monitor is not muted by a downtime Infrawrench can cancel. It may be silenced by a downtime on its tags; cancel that downtime instead.", 0)
+                }
+                for d in targets {
+                    did := d.text("id")
+                    if did == "" { continue }
+                    delRes := ddDelete(cfg, httpService, "/api/v2/downtime/" + pathEncode(did), Json {})
+                    if !delRes.flag("ok") { return ClientReply.Err(delRes.text("error"), delRes.num("status")) }
+                }
+                return ClientReply.Void
+            }
+            hours := actionId == "mute-1h" ? 1 : (actionId == "mute-1d" ? 24 : 0)
+            var attrs = Json {
+                scope: "*",
+                monitor_identifier: Json { monitor_id: parseNumber(id) },
+                message: "Muted from Infrawrench."
+            }
+            if hours > 0 {
+                attrs = attrs.set("schedule", Json { end: isoFromMillis(now() + hours * 3600000) })
+            }
+            res := ddPost(cfg, httpService, "/api/v2/downtime", Json {}, Json {
+                data: Json { "type": "downtime", attributes: attrs }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        if typeId == "synthetics-test" {
+            if actionId == "pause" || actionId == "resume" {
+                res := ddPut(cfg, httpService, "/api/v1/synthetics/tests/" + pathEncode(id) + "/status", Json {}, Json {
+                    new_status: actionId == "pause" ? "paused" : "live"
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if actionId == "run" {
+                res := ddPost(cfg, httpService, "/api/v1/synthetics/tests/trigger", Json {}, Json {
+                    tests: [Json { public_id: id }]
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+        }
+
+        if typeId == "host" && actionId == "mute" {
+            res := ddPost(cfg, httpService, "/api/v1/host/" + pathEncode(id) + "/mute", Json {}, Json {
+                message: "Muted from Infrawrench."
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "host" && actionId == "unmute" {
+            res := ddPost(cfg, httpService, "/api/v1/host/" + pathEncode(id) + "/unmute", Json {}, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+        if typeId == "user" && actionId == "disable" {
+            res := ddDelete(cfg, httpService, "/api/v2/users/" + pathEncode(id), Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("Datadog plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+    }
+
+    renderDetailFn := (resource: Json) => {
+        return ClientReply.Ok(renderDatadogDetail(resource, site.text("appUrl"), resourceTypes))
+    }
+
+    renderSidebarItemFn := (resource: Json) => renderDatadogSidebar(resource)
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("fetchIdleFindings", (args: Json[]) => {
+        request := args.length > 1 ? args[1] : (args.length > 0 ? args[0] : Json {})
+        res := fetchDatadogIdleFindings(cfg, httpService, site.text("apiUrl"), request)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("findings"))
+    })
+
+    capabilities.put("listBusinessMetricSourceOptions", (args: Json[]) => {
+        fieldKey := args.length > 1 ? args[1].asText() : (args.length > 0 ? args[0].asText() : "")
+        params := args.length > 2 && args[2].present() ? args[2] : Json {}
+        nowMs := args.length > 3 && args[3].present() ? args[3].asNum() : 0
+        res := listDatadogMetricSourceOptions(cfg, httpService, fieldKey, params, nowMs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("options"))
+    })
+
+    capabilities.put("runBusinessMetricSource", (args: Json[]) => {
+        params := args.length > 1 && args[1].present() ? args[1] : Json {}
+        rangeObj := args.length > 2 && args[2].present() ? args[2] : Json {}
+        signal := rangeObj.get("signal")
+        nowMs := args.length > 3 && args[3].present() ? args[3].asNum() : 0
+        res := runDatadogMetricSource(cfg, httpService, params, rangeObj, signal, nowMs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        verifyCredentials: () => verifyCredentialsFn(),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        renderSidebarItem: (resource: Json) => renderSidebarItemFn(resource),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchDashboardStats: (opts: Json) => fetchDashboardStatsFn(opts),
+        capabilities
+    }
+}

@@ -1,0 +1,133 @@
+import { fanoutTargets } from "@infrawrench/ship-providers/ssh/fanout"
+import { fanoutView } from "./groups"
+import { toLower, containsText, trim } from "std/str"
+import { jsonField, jsonQuote, jsonSubArray } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { httpResponse } from "std/http"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { loadSettingsRawJson } from "@infrawrench/ship-ui-core/settings-api"
+
+export func hostValue(entry: string) string {
+    return jsonField("{\"v\":" + entry + "}","v")
+}
+
+export func includesHost(keys: string[], key: string) bool {
+    for entry in keys { if entry == key { return true } }
+    return false
+}
+
+func matchesTag(target: string, tag: string) bool {
+    if tag == "" { return true }
+    for entry in jsonSubArray(target,"tags") { if hostValue(entry) == tag { return true } }
+    return false
+}
+
+export func filterHosts(targets: string[], text: string, plugin: string, kind: string, tag: string) string[] {
+    q := toLower(trim(text))
+    var result: string[] = []
+    for host in targets {
+        if (plugin == "" || plugin == jsonField(host,"pluginId")) && (kind == "" || kind == jsonField(host,"resourceTypeId")) && matchesTag(host,tag) {
+            if q == "" || containsText(toLower(jsonField(host,"label")),q) || containsText(toLower(jsonField(host,"host")),q) || containsText(toLower(jsonField(host,"tagsLine")),q) {
+                result.push(host)
+            }
+        }
+    }
+    return result
+}
+
+export func selectedHosts(targets: string[], selected: string[]) string[] {
+    var result: string[] = []
+    for host in targets {
+        if jsonField(host,"running") == "true" && includesHost(selected,jsonField(host,"key")) { result.push(host) }
+    }
+    return result
+}
+
+export func toggleHosts(selected: string[], shown: string[]) string[] {
+    var keys: string[] = []
+    var remove = true
+    for host in shown {
+        if jsonField(host,"running") == "true" {
+            key := jsonField(host,"key")
+            keys.push(key)
+            if !includesHost(selected,key) { remove = false }
+        }
+    }
+    var result: string[] = []
+    for key in selected {
+        if !remove || !includesHost(keys,key) { result.push(key) }
+    }
+    if !remove {
+        for key in keys { if !includesHost(selected,key) { result.push(key) } }
+    }
+    return result
+}
+
+export func requiresKey(hosts: string[]) bool {
+    for host in hosts { if jsonField(host,"needsKey") == "true" { return true } }
+    return false
+}
+
+export func hostCount(total: number) string {
+    return "" + total + (total == 1 ? " host" : " hosts")
+}
+
+export func hostSummary(hosts: string[]) string {
+    var line = ""
+    var count = 0
+    for host in hosts {
+        if count < 8 { line = line + (count == 0 ? "" : ", ") + jsonField(host,"label") }
+        count = count + 1
+    }
+    return line + (count > 8 ? " and " + (count - 8) + " more" : "")
+}
+
+export func fanoutPayload(local: bool, hosts: string[], command: string, key: string, username: string) string {
+    if hosts.length == 0 || hosts.length > 100 || trim(command) == "" || (requiresKey(hosts) && key == "") { return "" }
+    var rows = ""
+    for item in hosts {
+        rows = rows + (rows == "" ? "" : ",") + "{\"kind\":" + jsonQuote(jsonField(item,"kind")) + ",\"id\":" + jsonQuote(jsonField(item,"id"))
+        if local { rows = rows + ",\"label\":" + jsonQuote(jsonField(item,"label")) + ",\"pluginId\":" + jsonQuote(jsonField(item,"pluginId")) }
+        rows = rows + "}"
+    }
+    var body = "{\"command\":" + jsonQuote(trim(command)) + ",\"targets\":[" + rows + "]"
+    if local { return body + ",\"action\":\"run\",\"path\":" + jsonQuote(localAccountDbPath()) + "}" }
+    if requiresKey(hosts) { body = body + ",\"sshKeyId\":" + jsonQuote(key) }
+    if trim(username) != "" { body = body + ",\"username\":" + jsonQuote(trim(username)) }
+    return body + "}"
+}
+
+export func processFanout(data: string) string {
+    task := spawn fanoutView(data)
+    return task.result()
+}
+
+export func loadFanout(org: string, token: string, desktop: bool) string {
+    if org == "" {
+        if !desktop { return "{\"targets\":[]}" }
+        result := fanoutTargets(Json { path: localAccountDbPath() })
+        if result.get("targets").kind() != "array" { return Json { error: "Cannot load the local SSH accounts." }.encode() }
+        return processFanout(result.encode())
+    }
+    data := loadSettingsRawJson(org,token,"/ssh-fanout/targets")
+    if jsonField(data,"targets") == "" { return data }
+    return processFanout(data)
+}
+
+export func cloudFanout(org: string, token: string, body: string, overrideFreeze: bool) string {
+    if org == "" || token == "" || body == "" { return "" }
+    url := cloudBaseUrl() + "/api/org/" + encodeUrlComponent(org) + "/ssh-fanout/run"
+    headers := overrideFreeze ? "{\"x-change-freeze-override\":\"true\"}" : "{}"
+    response := httpResponse("POST",url,token,body,headers,120)
+    status := jsonField(response,"status")
+    data := jsonField(response,"body")
+    if status == "200" && jsonField(data,"results") != "" { return processFanout(data) }
+    var message = jsonField(data,"error")
+    if message == "" { message = jsonField(data,"message") }
+    if status == "423" {
+        return "{\"freeze\":" + jsonQuote(message == "" ? "Blocked by an active change freeze" : message) + "}"
+    }
+    if message == "" { message = jsonField(response,"error") }
+    return "{\"error\":" + jsonQuote(message == "" ? "Fan-out run failed" : message) + "}"
+}

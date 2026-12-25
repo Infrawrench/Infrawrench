@@ -1,0 +1,112 @@
+import { trim, toUpper, toLower, replace, startsWith, contains, substring, len } from "std/str"
+import { finite, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { jsonValue } from "std/json"
+
+export func warehouseSizes() Json[] {
+    return [
+        Json { sql: "XSMALL", show: "X-Small", credits: 1 },
+        Json { sql: "SMALL", show: "Small", credits: 2 },
+        Json { sql: "MEDIUM", show: "Medium", credits: 4 },
+        Json { sql: "LARGE", show: "Large", credits: 8 },
+        Json { sql: "XLARGE", show: "X-Large", credits: 16 },
+        Json { sql: "XXLARGE", show: "2X-Large", credits: 32 },
+        Json { sql: "XXXLARGE", show: "3X-Large", credits: 64 },
+        Json { sql: "X4LARGE", show: "4X-Large", credits: 128 },
+        Json { sql: "X5LARGE", show: "5X-Large", credits: 256 },
+        Json { sql: "X6LARGE", show: "6X-Large", credits: 512 }
+    ]
+}
+
+func normalizeSizeKey(value: string) string {
+    var v = toUpper(trim(value))
+    v = replace(v, "-", "")
+    v = replace(v, " ", "")
+    return v
+}
+
+export func findSize(value: string) Json {
+    if trim(value) == "" { return jsonValue(null) }
+    key := normalizeSizeKey(value)
+    for s in warehouseSizes() {
+        if s.text("sql") == key || normalizeSizeKey(s.text("show")) == key {
+            return s
+        }
+    }
+    return jsonValue(null)
+}
+
+export func sizeIndex(value: string) number {
+    if trim(value) == "" { return -1 }
+    key := normalizeSizeKey(value)
+    sizes := warehouseSizes()
+    var i = 0
+    for i < sizes.length {
+        s := sizes[i]
+        if s.text("sql") == key || normalizeSizeKey(s.text("show")) == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+export func serviceWarehouse() string { return "Warehouse compute" }
+export func serviceCloudServices() string { return "Cloud services" }
+export func serviceServerless() string { return "Serverless features" }
+export func serviceStorage() string { return "Storage" }
+export func serviceDataTransfer() string { return "Data transfer" }
+export func serviceAi() string { return "AI services" }
+export func serviceSupport() string { return "Support" }
+export func serviceOther() string { return "Other" }
+
+export func serviceGroup(serviceType: string, ratingType: string) string {
+    t := toUpper(serviceType)
+    r := toLower(ratingType)
+    if r == "storage" || t == "STORAGE" { return serviceStorage() }
+    if r == "data_transfer" || contains(t, "DATA_TRANSFER") { return serviceDataTransfer() }
+    if t == "WAREHOUSE_METERING" || t == "WAREHOUSE_METERING_READER" { return serviceWarehouse() }
+    if t == "CLOUD_SERVICES" { return serviceCloudServices() }
+    if startsWith(t, "AI_") || startsWith(t, "CORTEX") { return serviceAi() }
+    if contains(t, "SUPPORT") { return serviceSupport() }
+    if t == "" { return serviceOther() }
+    return serviceServerless()
+}
+
+export func humanServiceType(serviceType: string) string {
+    s := trim(replace(toLower(serviceType), "_", " "))
+    if s == "" { return "Unknown" }
+    return toUpper(substring(s, 0, 1)) + substring(s, 1, len(s))
+}
+
+func parseRate(raw: string, fallback: string) Json {
+    trimmed := trim(raw)
+    val := trimmed != "" ? trimmed : fallback
+    if val == "" { return jsonValue(null) }
+    var cleaned = replace(val, "$", "")
+    cleaned = replace(cleaned, ",", "")
+    cleaned = replace(cleaned, " ", "")
+    cleaned = replace(cleaned, "\t", "")
+    n := parseNumber(cleaned)
+    if finite(n) && n >= 0 {
+        return jsonValue(n)
+    }
+    return jsonValue(null)
+}
+
+export func parseRates(credentials: Json) Json {
+    curRaw := toUpper(trim(credentials.text("priceCurrency")))
+    currency := testPattern("^[A-Z]{3}$", "", curRaw) ? curRaw : "USD"
+    cp := parseRate(credentials.text("creditPrice"), "3.00")
+    sp := parseRate(credentials.text("storagePricePerTb"), "23.00")
+    tp := parseRate(credentials.text("dataTransferPricePerTb"), "")
+    var out = Json {
+        creditPrice: cp.kind() == "number" ? cp.asNum() : 3,
+        storagePerTbMonth: sp.kind() == "number" ? sp.asNum() : 23,
+        currency
+    }
+    if tp.kind() == "number" {
+        out = out.set("transferPerTb", tp)
+    }
+    return out
+}

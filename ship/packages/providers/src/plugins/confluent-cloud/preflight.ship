@@ -1,0 +1,152 @@
+import { jsonValue } from "std/json"
+import { join, substring } from "std/str"
+import { now, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+import { pathEncode } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { ccGet, telemetryPost } from "./api"
+
+func rbacHelp() Json {
+    return Json {
+        label: "Predefined RBAC roles",
+        url: "https://docs.confluent.io/cloud/current/security/access-control/rbac/predefined-rbac-roles.html"
+    }
+}
+
+func dayOffset(offsetDays: number) string {
+    iso := isoFromMillis(now() + offsetDays * 86400000)
+    return substring(iso, 0, 10)
+}
+
+func probeSpecs() Json[] {
+    return [
+        Json {
+            id: "inventory",
+            role: "Operator",
+            requiredPermissions: [Json { id: "Operator", label: "Operator (organization)" }]
+        },
+        Json {
+            id: "costs",
+            role: "BillingAdmin",
+            requiredPermissions: [Json { id: "BillingAdmin", label: "BillingAdmin (organization)" }]
+        },
+        Json {
+            id: "metrics",
+            role: "MetricsViewer",
+            requiredPermissions: [Json { id: "MetricsViewer", label: "MetricsViewer (organization)" }]
+        },
+        Json {
+            id: "service-accounts",
+            role: "AccountAdmin",
+            requiredPermissions: [Json { id: "AccountAdmin", label: "AccountAdmin (organization)" }]
+        },
+        Json {
+            id: "encryption-keys",
+            role: "OrganizationAdmin",
+            requiredPermissions: [Json { id: "OrganizationAdmin", label: "OrganizationAdmin (organization)" }]
+        }
+    ]
+}
+
+func runProbe(ctx: Json, httpService: HttpHostServices, probeId: string) Json {
+    if probeId == "inventory" {
+        return ccGet(ctx, httpService, "/org/v2/environments", Json { page_size: 1 })
+    }
+    if probeId == "costs" {
+        return ccGet(ctx, httpService, "/billing/v1/costs", Json {
+            start_date: dayOffset(-5),
+            end_date: dayOffset(-4),
+            page_size: 1
+        })
+    }
+    if probeId == "metrics" {
+        return telemetryPost(ctx, httpService, "/v2/metrics/" + pathEncode("cloud") + "/query", Json {}, Json {
+            aggregations: [Json { metric: "io.confluent.kafka.server/received_bytes" }],
+            filter: Json { op: "EQ", field: "resource.kafka.id", value: "lkc-preflight" },
+            granularity: "PT1H",
+            intervals: ["now-2h|h/now|h"]
+        })
+    }
+    if probeId == "service-accounts" {
+        return ccGet(ctx, httpService, "/iam/v2/service-accounts", Json { page_size: 1 })
+    }
+    return ccGet(ctx, httpService, "/byok/v1/keys", Json { page_size: 1 })
+}
+
+export func verifyConfluentCredentials(ctx: Json, httpService: HttpHostServices) Json {
+    probes := probeSpecs()
+    var identity = ""
+    orgRes := ccGet(ctx, httpService, "/org/v2/organizations", Json {})
+    if !orgRes.flag("ok") && orgRes.num("status") == 401 {
+        var checks: Json[] = []
+        for p in probes {
+            checks.push(Json {
+                capabilityId: p.text("id"),
+                status: "unknown",
+                message: "Confluent Cloud rejected the key. Use a Cloud API key (Administration, Cloud API keys), not a key scoped to one cluster."
+            })
+        }
+        return Json { checks }
+    }
+    if orgRes.flag("ok") && orgRes.get("body").kind() == "object" {
+        orgs := orgRes.get("body").rows("data")
+        if orgs.length > 0 {
+            identity = orgs[0].text("display_name") != "" ? orgs[0].text("display_name") : orgs[0].text("id")
+        }
+    }
+
+    var checks: Json[] = []
+    for p in probes {
+        pId := p.text("id")
+        res := runProbe(ctx, httpService, pId)
+        if res.flag("ok") {
+            checks.push(Json { capabilityId: pId, status: "ok" })
+        } else if res.num("status") == 403 {
+            checks.push(Json {
+                capabilityId: pId,
+                status: "missing",
+                missingPermissions: p.get("requiredPermissions"),
+                message: "The Cloud API key's owner has no role binding that allows this.",
+                helpLink: rbacHelp()
+            })
+        } else {
+            checks.push(Json {
+                capabilityId: pId,
+                status: "unknown",
+                message: res.text("error")
+            })
+        }
+    }
+
+    var out = Json { checks }
+    if identity != "" {
+        out = out.set("identity", jsonValue(identity))
+    }
+    return out
+}
+
+export func confluentPolicyTemplate(capabilityIds: string[]) Json {
+    var roles: string[] = []
+    for p in probeSpecs() {
+        pId := p.text("id")
+        if capabilityIds.length == 0 || includes(capabilityIds, pId) {
+            role := p.text("role")
+            if !includes(roles, role) {
+                roles.push(role)
+            }
+        }
+    }
+    var lines: string[] = [
+        "# Replace sa-123456 with the service account that owns the Cloud API key."
+    ]
+    for role in roles {
+        lines.push("confluent iam rbac role-binding create --principal User:sa-123456 --role " + role)
+    }
+    return Json {
+        formatLabel: "Confluent CLI role bindings",
+        language: "text",
+        document: join(lines, "\n"),
+        instructions: "Create a service account for Infrawrench (Administration, Accounts and access, Service accounts), bind these organization-level roles to it with the Confluent CLI or the Accounts and access page, then create a Cloud API key owned by it. Resizing clusters, pausing connectors, managing Flink compute pools and creating environments additionally need EnvironmentAdmin (or OrganizationAdmin to create environments); leave them out for a read-only account.",
+        helpLink: rbacHelp()
+    }
+}

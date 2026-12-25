@@ -1,0 +1,213 @@
+import { jsonField, jsonQuote, jsonSet, jsonSubArray, jsonArrayItems } from "std/json"
+import { parseNumber } from "std/math"
+import { orgRequest } from "../organization"
+import { addItem, replaceItem } from "../services/form"
+import { reportButtonStyle, reportLinkStyle, costReportsModel } from "./model"
+import { changeForecast } from "./Forecasts"
+
+func scenarioOrder(list: string, index: number, step: number) string {
+    ids := jsonArrayItems(list)
+    next := index + step
+    if index < 0 || next < 0 || index >= ids.length || next >= ids.length { return list }
+    if step == 0 { return replaceItem(list,index,"") }
+    return replaceItem(replaceItem(list,index,ids[next]),next,ids[index])
+}
+
+func forecastSources(org: string, token: string) string {
+    scenarios := orgRequest(org,token,"GET","/cost-scenarios","")
+    if jsonField(scenarios,"error") != "" { return scenarios }
+    metrics := orgRequest(org,token,"GET","/business-metrics","")
+    if jsonField(metrics,"error") != "" { return metrics }
+    return jsonSet(scenarios,"metrics",jsonField(metrics,"metrics"))
+}
+
+func ScenarioOrder(options: string, field: string, change: (index: number, step: number) => void, add: (id: string) => void) {
+    var adding = ""
+    var owner = ""
+    if owner != options { owner = options; adding = "" }
+    selected := jsonSubArray(options,"selected")
+    available := jsonSubArray(options,"available")
+    button := "rounded text-xs text-on-surface-secondary hover:bg-surface-sunken disabled:opacity-40 px-1"
+    return (
+        <div class="flex flex-col gap-1 shrink-0">
+            <span class="text-xs font-medium text-on-surface-secondary">Scenario models, in order</span>
+            {selected.length == 0 ? (<span class="text-xs text-on-surface-faint">None yet.</span>) : null}
+            {selected.map((model) => (
+                <div class="flex items-center gap-2 px-2 py-1.5 rounded-lg bg-surface-sunken">
+                    <span class="text-sm text-on-surface truncate flex-1">{jsonField(model,"name")}</span>
+                    <button class={button} ariaLabel={"Move " + jsonField(model,"name") + " up"} disabled={jsonField(model,"first") == "true"}
+                        onClick={() => { change(parseNumber(jsonField(model,"index")),-1) }}>↑</button>
+                    <button class={button} ariaLabel={"Move " + jsonField(model,"name") + " down"} disabled={jsonField(model,"last") == "true"}
+                        onClick={() => { change(parseNumber(jsonField(model,"index")),1) }}>↓</button>
+                    <button class={reportLinkStyle()} onClick={() => { change(parseNumber(jsonField(model,"index")),0) }}>Remove</button>
+                </div>
+            ))}
+            {available.length > 0 ? (
+                <div class="flex gap-2 items-center mt-1">
+                    <select id="forecast-scenario" ariaLabel="Scenario model to add" class={field + " flex-1"} value={adding} onChange={(v: string) => { adding = v }}>
+                        <option value="">Add a scenario model…</option>
+                        {available.map((model) => (<option value={jsonField(model,"id")}>{jsonField(model,"name")}</option>))}
+                    </select>
+                    <button class={reportButtonStyle() + " disabled:opacity-50"} disabled={adding == "" || jsonField(options,"limit") == "true"}
+                        onClick={() => { add(adding); adding = "" }}>Add</button>
+                </div>
+            ) : selected.length == 0 && options != "" ? (
+                <span class="text-[11px] text-on-surface-faint whitespace-normal">No scenario models yet. Create them under Costs, Scenario models.</span>
+            ) : null}
+            <span class="text-[11px] text-on-surface-faint whitespace-normal">Each model adjusts the line the ones above it produced, so an org-wide percentage further down also scales amounts added earlier.</span>
+        </div>
+    )
+}
+
+func ForecastBaseline(options: string, driver: string, field: string, change: (value: string) => void) {
+    return (
+        <label class="flex flex-col gap-1">
+            <span class="text-xs font-medium text-on-surface-secondary">Baseline</span>
+            <select id="forecast-driver" ariaLabel="Baseline" class={field} value={driver} disabled={options == ""}
+                onChange={(v: string) => { if options != "" { change(v) } }}>
+                <option value="">Automatic trend</option>
+                {jsonSubArray(options,"metrics").map((metric) => (<option value={jsonField(metric,"id")}>{jsonField(metric,"name")}</option>))}
+            </select>
+            <span class="text-[11px] text-on-surface-faint whitespace-normal">{driver == "" ? "Extends the trend of the last 30 days of this report's spend." : "Projects this report's spend per unit forward and multiplies it by the metric's forecasted values. Add those under Costs, Unit costs, Values."}</span>
+        </label>
+    )
+}
+
+export func ForecastEditor(org: string, token: string, instance: string, reportId: string, target: string, deleting: bool,
+    changeBusy: (value: bool) => void, finish: (action: string, value: string) => void) {
+    var current = ""
+    var name = ""
+    var description = ""
+    var driver = ""
+    var models = "[]"
+    var preferred = false
+    var busy = false
+    var issue = ""
+    var sources = ""
+    var options = ""
+    var rendered = ""
+    id := jsonField(target,"id")
+    if current != instance {
+        current = instance
+        name = jsonField(target,"name")
+        description = jsonField(target,"description")
+        driver = jsonField(target,"driverMetricId")
+        models = id == "" ? "[]" : jsonField(target,"scenarioModelIds")
+        preferred = jsonField(target,"isDefault") == "true"
+        busy = false
+        issue = ""
+        sources = ""
+        options = ""
+        rendered = ""
+        if !deleting {
+            spawn (() => {
+                data := forecastSources(org,token)
+                if current != instance { return }
+                if jsonField(data,"error") != "" { issue = jsonField(data,"error") } else { sources = data }
+            })()
+        }
+    }
+    key := instance + "/" + models
+    if rendered != key && sources != "" {
+        query := key
+        rendered = query
+        params := jsonSet(sources,"ids",models)
+        spawn (() => {
+            view := costReportsModel("forecast-options",params)
+            if rendered != query { return }
+            if jsonField(view,"error") != "" { issue = jsonField(view,"error") } else { options = view }
+        })()
+    }
+    title := deleting ? "Delete the forecast “" + name + "”?" : id == "" ? "New forecast" : "Edit forecast"
+    field := "rounded-lg border border-border bg-surface-overlay px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { if !busy { finish("cancel","") } }} />
+            <div class="relative w-[520px] max-h-174 overflow-y-auto bg-surface-raised border border-border-strong rounded-xl shadow-2xl">
+                <div class="p-6 flex flex-col shrink-0">
+                    <span role="heading" class="text-base font-semibold text-on-surface mb-1 whitespace-normal">{title}</span>
+                    {!deleting ? (
+                        <div class="flex flex-col gap-3">
+                            <span class="text-xs text-on-surface-faint whitespace-normal mb-1">{"Start from the automatic trend, or from a business metric's planned values, then stack scenario models on top. Models apply in the order listed."}</span>
+                            <label class="flex flex-col gap-1">
+                                <span class="text-xs font-medium text-on-surface-secondary">Name</span>
+                                <input id="forecast-name" autoFocus ariaLabel="Name" class={field} value={name} placeholder="e.g. Plan with EU launch" onInput={(v) => { name = v }} />
+                            </label>
+                            <label class="flex flex-col gap-1">
+                                <span class="text-xs font-medium text-on-surface-secondary">Description (optional)</span>
+                                <input id="forecast-description" ariaLabel="Description (optional)" class={field} value={description} onInput={(v) => { description = v }} />
+                            </label>
+                            <ForecastBaseline options={options} driver={driver} field={field} change={(v: string) => { driver = v }} />
+                            <ScenarioOrder options={options} field={field} change={(at: number, step: number) => { models = scenarioOrder(models,at,step) }}
+                                add={(model: string) => { models = addItem(models,jsonQuote(model)) }} />
+                            <label class="flex items-center gap-2 text-sm text-on-surface">
+                                <input type="checkbox" class="size-3.5" id="forecast-preferred" ariaLabel="Show this forecast by default on the report" checked={preferred} onChange={(v: bool) => { preferred = v }} />
+                                <span>Show this forecast by default on the report</span>
+                            </label>
+                        </div>
+                    ) : null}
+                    {issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal mt-3">{issue}</span>) : null}
+                    <div class="flex justify-end gap-2 mt-5">
+                        <button class={reportButtonStyle()} disabled={busy} onClick={() => { finish("cancel","") }}>Cancel</button>
+                        <button class={deleting ? "rounded-lg bg-red-600 px-3 py-1.5 text-sm text-white" : "rounded-lg bg-accent text-on-accent px-3 py-1.5 text-sm font-medium hover:bg-accent-hover"}
+                            disabled={busy} onClick={() => {
+                                if busy { return }
+                                draft := "{\"name\":" + jsonQuote(name) + ",\"description\":" + jsonQuote(description) + ",\"driverMetricId\":" + jsonQuote(driver) + ",\"scenarioModelIds\":" + models + ",\"isDefault\":" + (preferred ? "true" : "false") + "}"
+                                busy = true
+                                changeBusy(true)
+                                spawn (() => {
+                                    result := changeForecast(org,token,reportId,id,draft,deleting ? "delete" : "save")
+                                    if current != instance { return }
+                                    busy = false
+                                    changeBusy(false)
+                                    issue = jsonField(result,"error")
+                                    if issue == "" { finish("refresh","") }
+                                })()
+                            }}>{deleting ? "Delete" : busy ? "Saving…" : "Save"}</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertContains, assertEq, controlChange, controlHtml } from "std/testing"
+
+    [test]
+    func forecast_baseline_cannot_accept_change_until_metric_options_have_loaded() {
+        var driver = "stored"
+
+        unloaded := ForecastBaseline("", driver, "field", (v: string) => { driver = v })
+        assertContains(controlHtml(unloaded, "forecast-driver"), " disabled")
+        // A browser coerces an unavailable option value to an empty string.
+        controlChange(unloaded, "forecast-driver", "")
+        assertEq(driver, "stored")
+
+        loadedJson := Json {
+            metrics: [Json { id: "requests", name: "Driven by Requests" }]
+        }.encode()
+        loaded := ForecastBaseline(loadedJson, driver, "field", (v: string) => { driver = v })
+        loadedHtml := controlHtml(loaded, "forecast-driver")
+        assert(!contains(loadedHtml, " disabled>") && !contains(loadedHtml, " disabled "))
+        assertContains(loadedHtml, "value=\"requests\"")
+        controlChange(loaded, "forecast-driver", "requests")
+        assertEq(driver, "requests")
+
+        withSelectedJson := Json {
+            selected: [Json { name: "Plan A" }],
+            metrics: [Json { id: "requests", name: "Driven by Requests" }]
+        }.encode()
+        withSelected := ForecastBaseline(withSelectedJson, driver, "field", (v: string) => { driver = v })
+        assertEq(driver, "requests")
+        controlChange(withSelected, "forecast-driver", "")
+        assertEq(driver, "")
+
+        emptyJson := Json { metrics: [] }.encode()
+        empty := ForecastBaseline(emptyJson, driver, "field", (v: string) => { driver = v })
+        emptyHtml := controlHtml(empty, "forecast-driver")
+        assert(!contains(emptyHtml, " disabled>") && !contains(emptyHtml, " disabled "))
+    }
+}

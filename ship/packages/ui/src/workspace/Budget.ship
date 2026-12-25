@@ -1,0 +1,15 @@
+import { watch } from "std/signal"
+import { uuid } from "std/crypto"
+import { Workspace } from "../state/Workspace"
+
+export func watchBudget(app: Workspace) {
+    watch(() => {
+        if app.costs.requestBudget {
+            app.costs.requestBudget = false
+            app.widgets.editModalKind = "budget"
+            app.widgets.editModalDashId = ""
+            app.costs.budgetRecord = ""
+            app.costs.budgetSession = uuid()
+        }
+    })
+}

@@ -1,0 +1,1734 @@
+import { jsonValue } from "std/json"
+import { fromBase64, utf8 } from "std/bytes"
+import {
+    trim, join, len, substring, endsWith, toLower
+} from "std/str"
+import { floor, min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, sorted, compareText } from "std/collections"
+import {
+    externalIdOf,
+    reportUnreadListPart,
+    requireListPage,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { secretsOf, canKeep, keepValue, readKept } from "@infrawrench/ship-plugin-base/secrets"
+import {
+    allBucketTypes,
+    vendorName,
+    isCapabilityRefusal,
+    s3RegionOf,
+    coarseRegionOf,
+    b2GetSession,
+    b2Call
+} from "./api"
+import {
+    makeInstance,
+    bucketInstance,
+    corsInstance,
+    keyInstance,
+    lifecycleInstance,
+    notificationInstance,
+    parseHeaders,
+    parsePicked,
+    replicationInstance,
+    splitChildId,
+    splitList
+} from "./mappers"
+import { verifyB2Credentials } from "./preflight"
+import { renderB2Detail, renderB2Sidebar } from "./render"
+import {
+    storageList,
+    storageUpload,
+    storageMakeFolder,
+    storageDelete
+} from "./storage"
+import {
+    corsOperations,
+    eventTypes,
+    keyCapabilities,
+    unwrapReplication,
+    replicationBody
+} from "./types"
+import {
+    defaultMetricsWindowMs,
+    fetchB2CostData,
+    loadUsageRange,
+    reportsBucketName,
+    usageSeries
+} from "./usage"
+
+const BUCKET_CACHE_MS = 30000
+const KEY_PAGE_SIZE = 10000
+const MAX_KEY_PAGES = 10
+const APPLICATION_KEY_FIELD = "applicationKey"
+
+func rwCapabilities() string[] {
+    return ["listBuckets", "listFiles", "readFiles", "writeFiles", "deleteFiles", "shareFiles"]
+}
+
+func roCapabilities() string[] {
+    return ["listBuckets", "listFiles", "readFiles", "shareFiles"]
+}
+
+func toBase36(n: number) string {
+    digits := "0123456789abcdefghijklmnopqrstuvwxyz"
+    var v = floor(n)
+    if !finite(v) || v <= 0 { return "0" }
+    var out = ""
+    for v > 0 {
+        rem := v % 36
+        out = substring(digits, rem, rem + 1) + out
+        v = floor(v / 36)
+    }
+    return out
+}
+
+func numOrNull(fields: Json, key: string) Json {
+    if !fields.get(key).exists() { return Json { ok: true, hasValue: false, value: 0 } }
+    raw := trim(fields.text(key))
+    if raw == "" { return Json { ok: true, hasValue: false, value: 0 } }
+    n := parseNumber(raw)
+    if !finite(n) || n < 0 {
+        return Json { ok: false, hasValue: false, value: 0, error: "\"" + fields.text(key) + "\" is not a number of days." }
+    }
+    return Json { ok: true, hasValue: true, value: floor(n) }
+}
+
+func parseBoolField(fields: Json, key: string) Json {
+    if !fields.get(key).exists() { return Json { hasValue: false, value: false } }
+    val := fields.get(key)
+    if val.kind() == "boolean" { return Json { hasValue: true, value: val.asBool() } }
+    raw := val.asText()
+    if raw == "" { return Json { hasValue: false, value: false } }
+    return Json {
+        hasValue: true,
+        value: raw == "true" || raw == "on" || raw == "yes" || raw == "1"
+    }
+}
+
+export func keyNameFor(base: string) string {
+    tokens := findMatches("[A-Za-z0-9]+", "", base).list()
+    var parts: string[] = []
+    for tok in tokens {
+        items := tok.list()
+        if items.length > 0 && items[0].asText() != "" {
+            parts.push(items[0].asText())
+        }
+    }
+    cleaned := join(parts, "-")
+    if cleaned == "" { return "infrawrench" }
+    return len(cleaned) > 100 ? substring(cleaned, 0, 100) : cleaned
+}
+
+export func validateBucketName(name: string) string {
+    if !testPattern("^[a-z0-9-]{6,50}$", "i", name) {
+        return "Bucket names are 6 to 50 characters of letters, digits and hyphens."
+    }
+    if testPattern("^b2-", "i", name) {
+        return "Bucket names starting with b2- are reserved by Backblaze."
+    }
+    return ""
+}
+
+func parentExternal(parentResourceId: string) string {
+    return parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+}
+
+export func lifecycleFromFields(fields: Json) Json {
+    hideRes := numOrNull(fields, "daysFromUploadingToHiding")
+    if !hideRes.flag("ok") { return hideRes }
+    delRes := numOrNull(fields, "daysFromHidingToDeleting")
+    if !delRes.flag("ok") { return delRes }
+    cancelRes := numOrNull(fields, "daysFromStartingToCancelingUnfinishedLargeFiles")
+    if !cancelRes.flag("ok") { return cancelRes }
+
+    hasHide := hideRes.flag("hasValue") && hideRes.num("value") > 0
+    hasDel := delRes.flag("hasValue") && delRes.num("value") > 0
+    hasCancel := cancelRes.flag("hasValue") && cancelRes.num("value") > 0
+    if !hasHide && !hasDel && !hasCancel {
+        return Json {
+            ok: false,
+            error: "Set at least one of the day counts; a rule with none does nothing."
+        }
+    }
+    var rule = Json {
+        fileNamePrefix: fields.text("fileNamePrefix"),
+        daysFromUploadingToHiding: hideRes.flag("hasValue") ? jsonValue(hideRes.num("value")) : jsonValue(null),
+        daysFromHidingToDeleting: delRes.flag("hasValue") ? jsonValue(delRes.num("value")) : jsonValue(null)
+    }
+    if hasCancel {
+        rule = rule.set("daysFromStartingToCancelingUnfinishedLargeFiles", jsonValue(cancelRes.num("value")))
+    }
+    return Json { ok: true, rule }
+}
+
+export func mergeLifecycle(cur: Json, fields: Json) Json {
+    var base = Json {
+        fileNamePrefix: cur.text("fileNamePrefix"),
+        daysFromUploadingToHiding: cur.get("daysFromUploadingToHiding").kind() == "number" ? cur.get("daysFromUploadingToHiding").asText() : "",
+        daysFromHidingToDeleting: cur.get("daysFromHidingToDeleting").kind() == "number" ? cur.get("daysFromHidingToDeleting").asText() : "",
+        daysFromStartingToCancelingUnfinishedLargeFiles: cur.get("daysFromStartingToCancelingUnfinishedLargeFiles").kind() == "number" ? cur.get("daysFromStartingToCancelingUnfinishedLargeFiles").asText() : ""
+    }
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            base = base.set(k, fields.get(k))
+        }
+    }
+    return lifecycleFromFields(base)
+}
+
+export func corsFromFields(fields: Json) Json {
+    name := trim(fields.text("corsRuleName"))
+    if !testPattern("^[A-Za-z0-9-]{6,63}$", "", name) || testPattern("^b2-", "i", name) {
+        return Json {
+            ok: false,
+            error: "CORS rule names are 6 to 63 letters, digits and hyphens, not starting with b2-."
+        }
+    }
+    allowedOrigins := splitList(fields.text("allowedOrigins"))
+    allowedOperations := parsePicked(fields.text("allowedOperations"))
+    if allowedOrigins.length == 0 {
+        return Json { ok: false, error: "Add at least one allowed origin." }
+    }
+    if allowedOperations.length == 0 {
+        return Json { ok: false, error: "Pick at least one allowed operation." }
+    }
+    rawAge := fields.get("maxAgeSeconds").exists() ? fields.text("maxAgeSeconds") : "3600"
+    ageNum := parseNumber(rawAge)
+    maxAge := finite(ageNum) ? min(86400, max(0, floor(ageNum))) : 3600
+    return Json {
+        ok: true,
+        rule: Json {
+            corsRuleName: name,
+            allowedOrigins,
+            allowedOperations,
+            allowedHeaders: splitList(fields.text("allowedHeaders")),
+            exposeHeaders: splitList(fields.text("exposeHeaders")),
+            maxAgeSeconds: maxAge
+        }
+    }
+}
+
+func joinArr(arr: Json, sep: string) string {
+    if arr.kind() != "array" { return "" }
+    var out: string[] = []
+    for item in arr.list() { out.push(item.asText()) }
+    return join(out, sep)
+}
+
+export func mergeCors(cur: Json, fields: Json) Json {
+    var base = Json {
+        corsRuleName: cur.text("corsRuleName"),
+        allowedOrigins: joinArr(cur.get("allowedOrigins"), ","),
+        allowedOperations: joinArr(cur.get("allowedOperations"), ","),
+        allowedHeaders: joinArr(cur.get("allowedHeaders"), ","),
+        exposeHeaders: joinArr(cur.get("exposeHeaders"), ","),
+        maxAgeSeconds: "" + (cur.get("maxAgeSeconds").kind() == "number" ? cur.num("maxAgeSeconds") : 0)
+    }
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            base = base.set(k, fields.get(k))
+        }
+    }
+    return corsFromFields(base)
+}
+
+export func notificationFromFields(fields: Json) Json {
+    name := trim(fields.text("name"))
+    if !testPattern("^[A-Za-z0-9-]{1,63}$", "", name) {
+        return Json { ok: false, error: "Names are letters, digits and hyphens." }
+    }
+    url := trim(fields.text("url"))
+    if !testPattern("^https://", "i", url) {
+        return Json { ok: false, error: "The webhook URL must use HTTPS." }
+    }
+    evTypes := parsePicked(fields.text("eventTypes"))
+    if evTypes.length == 0 {
+        return Json { ok: false, error: "Pick at least one event type." }
+    }
+    rawBatch := fields.text("maxEventsPerBatch") != "" ? fields.text("maxEventsPerBatch") : "1"
+    batchNum := parseNumber(rawBatch)
+    maxBatch := finite(batchNum) ? min(50, max(1, floor(batchNum))) : 1
+    hRes := parseHeaders(fields.text("customHeaders"))
+    if !hRes.flag("ok") { return hRes }
+    headers := hRes.rows("headers")
+    if headers.length > 10 {
+        return Json { ok: false, error: "At most 10 custom headers." }
+    }
+    enabledFlag := parseBoolField(fields, "isEnabled")
+    isEnabled := !enabledFlag.flag("hasValue") || enabledFlag.flag("value")
+
+    var targetCfg = Json {
+        targetType: "webhook",
+        url
+    }
+    if headers.length > 0 {
+        targetCfg = targetCfg.set("customHeaders", jsonValue(headers))
+    }
+    return Json {
+        ok: true,
+        rule: Json {
+            name,
+            eventTypes: evTypes,
+            isEnabled,
+            objectNamePrefix: fields.text("objectNamePrefix"),
+            maxEventsPerBatch: maxBatch,
+            targetConfiguration: targetCfg
+        }
+    }
+}
+
+export func mergeNotification(cur: Json, fields: Json) Json {
+    curTarget := cur.get("targetConfiguration")
+    var hdrPairs: string[] = []
+    if curTarget.kind() == "object" {
+        for h in curTarget.rows("customHeaders") {
+            hdrPairs.push(h.text("name") + "=" + h.text("value"))
+        }
+    }
+    curEnabled := cur.get("isEnabled").kind() != "boolean" || cur.flag("isEnabled")
+    curBatch := cur.get("maxEventsPerBatch").kind() == "number" ? cur.num("maxEventsPerBatch") : 1
+    var base = Json {
+        name: cur.text("name"),
+        url: curTarget.kind() == "object" ? curTarget.text("url") : "",
+        eventTypes: joinArr(cur.get("eventTypes"), ","),
+        objectNamePrefix: cur.text("objectNamePrefix"),
+        isEnabled: curEnabled ? "true" : "false",
+        maxEventsPerBatch: "" + curBatch,
+        customHeaders: join(hdrPairs, ",")
+    }
+    if fields.kind() == "object" {
+        for k in fields.keys() {
+            base = base.set(k, fields.get(k))
+        }
+    }
+    nRes := notificationFromFields(base)
+    if !nRes.flag("ok") { return nRes }
+    var nextRule = nRes.get("rule")
+    secret := curTarget.kind() == "object" ? curTarget.text("hmacSha256SigningSecret") : ""
+    if secret != "" {
+        nextTarget := nextRule.get("targetConfiguration").set("hmacSha256SigningSecret", jsonValue(secret))
+        nextRule = nextRule.set("targetConfiguration", nextTarget)
+    }
+    return Json { ok: true, rule: nextRule }
+}
+
+export func createBackblazeB2Client(credentials: Json, services: HostServices, resourceTypes: Json[]) PluginClient | null {
+    keyId := trim(credentials.text("applicationKeyId"))
+    key := trim(credentials.text("applicationKey"))
+    if keyId == "" || key == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    secrets := secretsOf(services)
+
+    ctx := Json { keyId, key, caCert }
+    apiState := dict<Json>()
+    bucketsCache := dict<Json>()
+    bucketIdCache := dict<string>()
+    usageCache := dict<Json>()
+
+    invalidateBuckets := () => {
+        bucketsCache.remove("buckets")
+    }
+
+    bucketCtx := (session: Json) => {
+        s3Reg := s3RegionOf(session.text("s3ApiUrl"))
+        return Json { s3Region: s3Reg, region: coarseRegionOf(s3Reg) }
+    }
+
+    listBuckets := () => {
+        if bucketsCache.has("buckets") {
+            hit := bucketsCache.getOr("buckets", Json {})
+            if hit.kind() == "object" && now() - hit.num("at") < BUCKET_CACHE_MS {
+                return Json { ok: true, buckets: hit.rows("buckets") }
+            }
+        }
+        sRes := b2GetSession(apiState, ctx, http)
+        if !sRes.flag("ok") { return sRes }
+        s := sRes.get("session")
+        allowedVal := s.get("allowedBuckets")
+        var asks: Json[] = []
+        if allowedVal.kind() == "array" && allowedVal.list().length > 0 {
+            for ab in allowedVal.list() {
+                asks.push(Json { bucketId: ab.text("id") })
+            }
+        } else {
+            asks.push(Json {})
+        }
+        var out: Json[] = []
+        for ask in asks {
+            var body = Json {
+                accountId: s.text("accountId"),
+                bucketTypes: allBucketTypes()
+            }
+            if ask.text("bucketId") != "" {
+                body = body.set("bucketId", jsonValue(ask.text("bucketId")))
+            }
+            res := b2Call(apiState, ctx, "b2_list_buckets", "POST", body, Json {}, http)
+            if !res.flag("ok") { return res }
+            checked := requireListPage(res.get("data"), vendorName(), "b2_list_buckets", "buckets")
+            if !checked.flag("ok") {
+                return Json { ok: false, error: checked.text("error") }
+            }
+            for b in checked.rows("items") {
+                out.push(b)
+            }
+        }
+        ordered := sorted(out, (a: Json, b: Json) => compareText(a.text("bucketName"), b.text("bucketName")))
+        bucketsCache.put("buckets", Json { at: now(), buckets: ordered })
+        return Json { ok: true, buckets: ordered }
+    }
+
+    getBucket := (bucketId: string) => {
+        sRes := b2GetSession(apiState, ctx, http)
+        if !sRes.flag("ok") { return sRes }
+        s := sRes.get("session")
+        res := b2Call(apiState, ctx, "b2_list_buckets", "POST", Json {
+            accountId: s.text("accountId"),
+            bucketTypes: allBucketTypes(),
+            bucketId
+        }, Json {}, http)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        buckets := data.kind() == "object" ? data.rows("buckets") : []
+        for b in buckets {
+            if b.text("bucketId") == bucketId {
+                return Json { ok: true, bucket: b }
+            }
+        }
+        return Json {
+            ok: false,
+            status: 404,
+            code: "not_found",
+            error: "Backblaze B2: bucket " + bucketId + " not found"
+        }
+    }
+
+    updateBucketWith := (bucketId: string, changes: Json, current: Json) => {
+        sRes := b2GetSession(apiState, ctx, http)
+        if !sRes.flag("ok") { return sRes }
+        s := sRes.get("session")
+        var body = Json {
+            accountId: s.text("accountId"),
+            bucketId
+        }
+        if changes.kind() == "object" {
+            for k in changes.keys() {
+                body = body.set(k, changes.get(k))
+            }
+        }
+        revVal := current.get("revision")
+        if revVal.present() {
+            revNum := revVal.kind() == "number" ? revVal.asNum() : parseNumber(revVal.asText())
+            if finite(revNum) {
+                body = body.set("ifRevisionIs", jsonValue(revNum))
+            }
+        }
+        res := b2Call(apiState, ctx, "b2_update_bucket", "POST", body, Json {}, http)
+        if !res.flag("ok") { return res }
+        invalidateBuckets()
+        return Json { ok: true, bucket: res.get("data") }
+    }
+
+    listKeys := () => {
+        sRes := b2GetSession(apiState, ctx, http)
+        if !sRes.flag("ok") { return sRes }
+        s := sRes.get("session")
+        var out: Json[] = []
+        var start = ""
+        var page = 0
+        for page < MAX_KEY_PAGES {
+            var q = Json {
+                accountId: s.text("accountId"),
+                maxKeyCount: KEY_PAGE_SIZE
+            }
+            if start != "" { q = q.set("startApplicationKeyId", jsonValue(start)) }
+            res := b2Call(apiState, ctx, "b2_list_keys", "GET", Json {}, q, http)
+            if !res.flag("ok") { return res }
+            data := res.get("data")
+            checked := requireListPage(data, vendorName(), "b2_list_keys", "keys")
+            if !checked.flag("ok") {
+                return Json { ok: false, error: checked.text("error") }
+            }
+            for kItem in checked.rows("items") { out.push(kItem) }
+            nextId := data.kind() == "object" ? data.text("nextApplicationKeyId") : ""
+            if nextId == "" { return Json { ok: true, keys: out } }
+            start = nextId
+            page = page + 1
+        }
+        truncErr := listTruncatedError(vendorName(), "b2_list_keys", out.length, MAX_KEY_PAGES, 0)
+        return Json { ok: false, error: truncErr.errorMessage() }
+    }
+
+    getNotificationRules := (bucketId: string) => {
+        res := b2Call(apiState, ctx, "b2_get_bucket_notification_rules", "GET", Json {}, Json { bucketId }, http)
+        if !res.flag("ok") { return res }
+        checked := requireListPage(res.get("data"), vendorName(), "b2_get_bucket_notification_rules", "eventNotificationRules")
+        if !checked.flag("ok") {
+            return Json { ok: false, error: checked.text("error") }
+        }
+        return Json { ok: true, rules: checked.rows("items") }
+    }
+
+    setNotificationRules := (bucketId: string, rules: Json[]) => {
+        var wireRules: Json[] = []
+        for r in rules {
+            tCfg := r.get("targetConfiguration")
+            var wireTarget = Json {
+                targetType: "webhook",
+                url: tCfg.kind() == "object" ? tCfg.text("url") : ""
+            }
+            secret := tCfg.kind() == "object" ? tCfg.text("hmacSha256SigningSecret") : ""
+            if secret != "" {
+                wireTarget = wireTarget.set("hmacSha256SigningSecret", jsonValue(secret))
+            }
+            cHeaders := tCfg.kind() == "object" ? tCfg.rows("customHeaders") : []
+            if cHeaders.length > 0 {
+                wireTarget = wireTarget.set("customHeaders", jsonValue(cHeaders))
+            }
+            var wireRule = Json {
+                name: r.text("name"),
+                eventTypes: r.get("eventTypes"),
+                isEnabled: r.get("isEnabled").kind() != "boolean" || r.flag("isEnabled"),
+                objectNamePrefix: r.text("objectNamePrefix"),
+                targetConfiguration: wireTarget
+            }
+            maxBatch := r.get("maxEventsPerBatch")
+            if maxBatch.kind() == "number" && maxBatch.asNum() > 0 {
+                wireRule = wireRule.set("maxEventsPerBatch", maxBatch)
+            }
+            wireRules.push(wireRule)
+        }
+        return b2Call(apiState, ctx, "b2_set_bucket_notification_rules", "POST", Json {
+            bucketId,
+            eventNotificationRules: wireRules
+        }, Json {}, http)
+    }
+
+    mintKey := (body: Json) => {
+        sRes := b2GetSession(apiState, ctx, http)
+        if !sRes.flag("ok") { return sRes }
+        s := sRes.get("session")
+        var reqBody = Json { accountId: s.text("accountId") }
+        if body.kind() == "object" {
+            for k in body.keys() {
+                reqBody = reqBody.set(k, body.get(k))
+            }
+        }
+        res := b2Call(apiState, ctx, "b2_create_key", "POST", reqBody, Json {}, http)
+        if !res.flag("ok") { return res }
+        return Json { ok: true, key: res.get("data") }
+    }
+
+    bucketNameDict := (buckets: Json[]) => {
+        names := dict<string>()
+        for b in buckets {
+            names.put(b.text("bucketId"), b.text("bucketName"))
+        }
+        return names
+    }
+
+    accountInstance := (accountId: string) => {
+        sRes := b2GetSession(apiState, ctx, http)
+        if !sRes.flag("ok") { return sRes }
+        s := sRes.get("session")
+        bCtx := bucketCtx(s)
+        var buckets: Json[] = []
+        bRes := listBuckets()
+        if bRes.flag("ok") {
+            buckets = bRes.rows("buckets")
+        } else if !isCapabilityRefusal(bRes) {
+            return bRes
+        }
+        reportsName := reportsBucketName(s.text("accountId"))
+        var hasReports = false
+        var nonReportCount = 0
+        for b in buckets {
+            if b.text("bucketName") == reportsName {
+                hasReports = true
+            } else {
+                nonReportCount = nonReportCount + 1
+            }
+        }
+        var capStrings: string[] = []
+        for c in s.rows("capabilities") { capStrings.push(c.asText()) }
+        var restrictedList: string[] = []
+        allowedVal := s.get("allowedBuckets")
+        if allowedVal.kind() == "array" {
+            for ab in allowedVal.list() {
+                lbl := ab.text("name") != "" ? ab.text("name") : ab.text("id")
+                if lbl != "" { restrictedList.push(lbl) }
+            }
+        }
+        expVal := s.get("keyExpiresAt")
+        expIso := expVal.kind() == "number" && expVal.asNum() > 0 ? isoFromMillis(expVal.asNum()) : ""
+        b2AcctId := s.text("accountId")
+        inst := makeInstance(accountId, "account", b2AcctId, "B2 account " + b2AcctId, Json {
+            accountId: b2AcctId,
+            region: bCtx.text("region"),
+            s3Region: bCtx.text("s3Region"),
+            s3Endpoint: s.text("s3ApiUrl"),
+            capabilities: join(capStrings, ", "),
+            keyRestrictedTo: join(restrictedList, ", "),
+            namePrefix: s.text("namePrefix"),
+            keyExpiresAt: expIso,
+            bucketCount: nonReportCount,
+            usageReports: hasReports ? "Enabled" : "Not enabled (ask Backblaze support)"
+        }, "", "")
+        return Json { ok: true, instance: inst }
+    }
+
+    readType := (typeId: string, accountId: string) => {
+        if typeId == "account" {
+            aRes := accountInstance(accountId)
+            if !aRes.flag("ok") { return aRes }
+            return Json { ok: true, items: [aRes.get("instance")] }
+        }
+        if typeId == "bucket" {
+            sRes := b2GetSession(apiState, ctx, http)
+            if !sRes.flag("ok") { return sRes }
+            bCtx := bucketCtx(sRes.get("session"))
+            bRes := listBuckets()
+            if !bRes.flag("ok") { return bRes }
+            var out: Json[] = []
+            for b in bRes.rows("buckets") {
+                out.push(bucketInstance(accountId, b, bCtx))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "lifecycle-rule" {
+            bRes := listBuckets()
+            if !bRes.flag("ok") { return bRes }
+            var out: Json[] = []
+            for b in bRes.rows("buckets") {
+                for r in b.rows("lifecycleRules") {
+                    out.push(lifecycleInstance(accountId, b, r))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "cors-rule" {
+            bRes := listBuckets()
+            if !bRes.flag("ok") { return bRes }
+            var out: Json[] = []
+            for b in bRes.rows("buckets") {
+                for r in b.rows("corsRules") {
+                    out.push(corsInstance(accountId, b, r))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "replication-rule" {
+            bRes := listBuckets()
+            if !bRes.flag("ok") { return bRes }
+            buckets := bRes.rows("buckets")
+            names := bucketNameDict(buckets)
+            var out: Json[] = []
+            for b in buckets {
+                repl := unwrapReplication(b.get("replicationConfiguration"))
+                src := repl.get("asReplicationSource")
+                rules := src.kind() == "object" ? src.rows("replicationRules") : []
+                for r in rules {
+                    out.push(replicationInstance(accountId, b, r, names))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "notification-rule" {
+            bRes := listBuckets()
+            if !bRes.flag("ok") { return bRes }
+            var out: Json[] = []
+            for b in bRes.rows("buckets") {
+                bId := b.text("bucketId")
+                bName := b.text("bucketName")
+                nRes := getNotificationRules(bId)
+                if !nRes.flag("ok") {
+                    if !isCapabilityRefusal(nRes) { return nRes }
+                    parent := accountId + ":bucket:" + bId
+                    if !reportUnreadListPart(Json { parentResourceIds: [parent] }) {
+                        return nRes
+                    }
+                    continue
+                }
+                for r in nRes.rows("rules") {
+                    out.push(notificationInstance(accountId, bId, bName, r))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "application-key" {
+            kRes := listKeys()
+            if !kRes.flag("ok") { return kRes }
+            bRes := listBuckets()
+            if !bRes.flag("ok") { return bRes }
+            names := bucketNameDict(bRes.rows("buckets"))
+            var out: Json[] = []
+            for kItem in kRes.rows("keys") {
+                out.push(keyInstance(accountId, kItem, names))
+            }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: true, items: [] }
+    }
+
+    listResourcesInternal := (typeId: string, accountId: string) => {
+        res := readType(typeId, accountId)
+        if !res.flag("ok") {
+            if isCapabilityRefusal(res) {
+                if reportUnreadListPart(Json { idPrefixes: [""] }) {
+                    return Json { ok: true, items: [] }
+                }
+            }
+            return res
+        }
+        return res
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        if typeId == "bucket" {
+            sRes := b2GetSession(apiState, ctx, http)
+            if !sRes.flag("ok") { return sRes }
+            bRes := getBucket(extId)
+            if !bRes.flag("ok") { return bRes }
+            return Json { ok: true, item: bucketInstance(accountId, bRes.get("bucket"), bucketCtx(sRes.get("session"))) }
+        }
+        lRes := listResourcesInternal(typeId, accountId)
+        if !lRes.flag("ok") { return lRes }
+        for r in lRes.rows("items") {
+            if r.text("externalId") == extId || r.text("id") == resourceId {
+                return Json { ok: true, item: r }
+            }
+        }
+        return Json {
+            ok: false,
+            status: 404,
+            code: "not_found",
+            error: "Backblaze B2 plugin: " + typeId + " " + extId + " not found"
+        }
+    }
+
+    bucketOptions := () => {
+        sRes := b2GetSession(apiState, ctx, http)
+        if !sRes.flag("ok") { return sRes }
+        reportsName := reportsBucketName(sRes.get("session").text("accountId"))
+        bRes := listBuckets()
+        if !bRes.flag("ok") { return bRes }
+        var opts: Json[] = []
+        for b in bRes.rows("buckets") {
+            if b.text("bucketName") == reportsName { continue }
+            opts.push(Json { id: b.text("bucketId"), label: b.text("bucketName") })
+        }
+        return Json { ok: true, options: opts }
+    }
+
+    bucketFor := (fields: Json, parentResourceId: string) => {
+        bId := fields.text("bucketId") != "" ? fields.text("bucketId") : parentExternal(parentResourceId)
+        return bId
+    }
+
+    // ── Exported client capabilities & PluginClient ─────────────────────────
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("exportCredential", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        formatId := args.length > 3 ? args[3].asText() : ""
+
+        sRes := b2GetSession(apiState, ctx, http)
+        if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+        s := sRes.get("session")
+        readOnly := endsWith(formatId, "-ro")
+
+        var hasBucketScope = false
+        var scopedBucketId = ""
+        var label = "all-buckets"
+        if typeId == "bucket" && (formatId == "bucket-rw" || formatId == "bucket-ro") {
+            gRes := getResourceInternal(typeId, resourceId, accountId)
+            if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+            scopedBucketId = externalIdOf(resourceId)
+            hasBucketScope = true
+            bName := gRes.get("item").get("fields").text("name")
+            label = bName != "" ? bName : scopedBucketId
+        } else if !(typeId == "account" && (formatId == "all-buckets-rw" || formatId == "all-buckets-ro")) {
+            return ClientReply.Err("Backblaze B2 plugin: unknown credential format " + formatId, 0)
+        }
+
+        var kBody = Json {
+            keyName: keyNameFor("infrawrench-" + label + "-" + (readOnly ? "ro" : "rw") + "-" + toBase36(now())),
+            capabilities: readOnly ? roCapabilities() : rwCapabilities()
+        }
+        if hasBucketScope {
+            kBody = kBody.set("bucketIds", jsonValue([scopedBucketId]))
+        }
+        mkRes := mintKey(kBody)
+        if !mkRes.flag("ok") { return ClientReply.Err(mkRes.text("error"), mkRes.num("status")) }
+        minted := mkRes.get("key")
+        invalidateBuckets()
+
+        akId := minted.text("applicationKeyId")
+        akSecret := minted.text("applicationKey")
+        region := s3RegionOf(s.text("s3ApiUrl"))
+        endpoint := s.text("s3ApiUrl")
+        content := join([
+            "[default]",
+            "aws_access_key_id = " + akId,
+            "aws_secret_access_key = " + akSecret,
+            "region = " + region,
+            "endpoint_url = " + endpoint,
+            "",
+            "# Backblaze B2 command-line tool",
+            "# B2_APPLICATION_KEY_ID=" + akId,
+            "# B2_APPLICATION_KEY=" + akSecret,
+            ""
+        ], "\n")
+
+        return ClientReply.Ok(Json {
+            content,
+            filename: "b2-" + label + ".ini",
+            mimeType: "text/plain",
+            fields: [
+                Json { label: "Key ID (S3 access key)", value: akId },
+                Json { label: "Application key (S3 secret key)", value: akSecret, sensitive: true, hint: "Only shown once" },
+                Json { label: "S3 endpoint", value: endpoint },
+                Json { label: "Region", value: region }
+            ],
+            warning: "Save the application key now: Backblaze never shows it again."
+        })
+    })
+
+    capabilities.put("uploadStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        keyVal := args.length > 1 ? args[1].asText() : ""
+        file := args.length > 2 ? args[2] : Json {}
+        var bodyBase64 = ""
+        var bodyText = ""
+        var hasBase64 = false
+        var ct = "b2/x-auto"
+        if file.kind() == "object" {
+            if file.text("contentType") != "" {
+                ct = file.text("contentType")
+            } else if file.text("type") != "" {
+                ct = file.text("type")
+            }
+            if file.text("bodyBase64") != "" {
+                bodyBase64 = file.text("bodyBase64")
+                hasBase64 = true
+            } else if file.text("contentBase64") != "" {
+                bodyBase64 = file.text("contentBase64")
+                hasBase64 = true
+            } else if file.get("body").kind() == "string" {
+                bodyText = file.text("body")
+            }
+        } else if file.kind() == "string" {
+            bodyBase64 = file.asText()
+            hasBase64 = bodyBase64 != ""
+        }
+        var bodyBytes = utf8(bodyText)
+        if hasBase64 {
+            decoded := fromBase64(bodyBase64)
+            if !decoded.present() {
+                return ClientReply.Err("Backblaze B2 plugin: could not read file bytes", 0)
+            }
+            bodyBytes = decoded
+        }
+        res := storageUpload(apiState, ctx, bucketIdCache, bucket, keyVal, bodyBytes, ct, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("makeStorageFolder", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        keyVal := args.length > 1 ? args[1].asText() : ""
+        res := storageMakeFolder(apiState, ctx, bucketIdCache, bucket, keyVal, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("deleteStorageObject", (args: Json[]) => {
+        bucket := args.length > 0 ? args[0].asText() : ""
+        keyVal := args.length > 1 ? args[1].asText() : ""
+        res := storageDelete(apiState, ctx, bucketIdCache, bucket, keyVal, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.rows("items")))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceInternal(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("item"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            sRes := b2GetSession(apiState, ctx, http)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("session")
+            extId := externalIdOf(resourceId)
+
+            if typeId == "account" {
+                if outputKey == "accountId" { return ClientReply.Ok(jsonValue(s.text("accountId"))) }
+                if outputKey == "s3Endpoint" { return ClientReply.Ok(jsonValue(s.text("s3ApiUrl"))) }
+                if outputKey == "s3Region" { return ClientReply.Ok(jsonValue(s3RegionOf(s.text("s3ApiUrl")))) }
+                if outputKey == "downloadUrl" { return ClientReply.Ok(jsonValue(s.text("downloadUrl"))) }
+            }
+            if typeId == "bucket" {
+                gRes := getResourceInternal(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                name := gRes.get("item").get("fields").text("name")
+                region := s3RegionOf(s.text("s3ApiUrl"))
+                if outputKey == "bucketName" { return ClientReply.Ok(jsonValue(name)) }
+                if outputKey == "bucketId" { return ClientReply.Ok(jsonValue(extId)) }
+                if outputKey == "s3Endpoint" { return ClientReply.Ok(jsonValue(s.text("s3ApiUrl"))) }
+                if outputKey == "s3Region" { return ClientReply.Ok(jsonValue(region)) }
+                if outputKey == "friendlyUrl" { return ClientReply.Ok(jsonValue(s.text("downloadUrl") + "/file/" + name)) }
+                if outputKey == "s3Url" { return ClientReply.Ok(jsonValue("https://" + name + ".s3." + region + ".backblazeb2.com")) }
+            }
+            if typeId == "application-key" {
+                if outputKey == "applicationKeyId" { return ClientReply.Ok(jsonValue(extId)) }
+                if outputKey == APPLICATION_KEY_FIELD {
+                    kept := readKept(secrets, resourceId, APPLICATION_KEY_FIELD)
+                    if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                    secret := kept.text("value")
+                    if secret == "" {
+                        return ClientReply.Err("B2 only shows an application key's secret when it is created, and this key was not created from Infrawrench. Create a new key to get one.", 0)
+                    }
+                    return ClientReply.Ok(jsonValue(secret))
+                }
+            }
+            if typeId == "notification-rule" && outputKey == "signingSecret" {
+                parts := splitChildId(extId)
+                nRes := getNotificationRules(parts.text("bucketId"))
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+                for r in nRes.rows("rules") {
+                    if r.text("name") == parts.text("key") {
+                        tCfg := r.get("targetConfiguration")
+                        return ClientReply.Ok(jsonValue(tCfg.kind() == "object" ? tCfg.text("hmacSha256SigningSecret") : ""))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(""))
+            }
+            return ClientReply.Err("Backblaze B2 plugin: unknown output " + outputKey + " on " + typeId, 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderB2Detail(resource, resourceTypes)),
+        renderSidebarItem: (resource: Json) => renderB2Sidebar(resource),
+        verifyCredentials: () => ClientReply.Ok(verifyB2Credentials(apiState, ctx, http)),
+        getCreateConfig: (typeId: string, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+            if typeId == "bucket" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json {
+                            key: "name",
+                            label: "Bucket name",
+                            kind: "text",
+                            required: true,
+                            placeholder: "my-backups",
+                            description: "Globally unique across B2. 6 to 50 letters, digits and hyphens."
+                        },
+                        Json {
+                            key: "bucketType",
+                            label: "Files in bucket are",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "allPrivate",
+                            options: [
+                                Json { id: "allPrivate", label: "Private", description: "Downloads need authorization" },
+                                Json { id: "allPublic", label: "Public", description: "Anyone with the URL can download" }
+                            ]
+                        },
+                        Json {
+                            key: "encryption",
+                            label: "Default encryption",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "SSE-B2",
+                            options: [
+                                Json { id: "SSE-B2", label: "Enable (SSE-B2)", description: "AES-256, keys managed by Backblaze" },
+                                Json { id: "none", label: "Disable" }
+                            ]
+                        },
+                        Json {
+                            key: "versions",
+                            label: "Keep file versions",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "all",
+                            options: [
+                                Json { id: "all", label: "Keep all versions" },
+                                Json { id: "latest", label: "Keep only the last version" },
+                                Json { id: "30", label: "Keep prior versions for 30 days" },
+                                Json { id: "90", label: "Keep prior versions for 90 days" }
+                            ],
+                            description: "Adds a lifecycle rule for every file. You can change it later."
+                        },
+                        Json {
+                            key: "objectLock",
+                            label: "Object Lock",
+                            kind: "select",
+                            required: true,
+                            defaultValue: "off",
+                            options: [
+                                Json { id: "off", label: "Disabled" },
+                                Json { id: "on", label: "Enabled", description: "Cannot be turned off later" }
+                            ]
+                        },
+                        Json {
+                            key: "retentionMode",
+                            label: "Default retention",
+                            kind: "select",
+                            required: false,
+                            defaultValue: "none",
+                            showWhen: Json { fieldKey: "objectLock", fieldValue: "on" },
+                            options: [
+                                Json { id: "none", label: "None" },
+                                Json { id: "governance", label: "Governance", description: "Keys with bypassGovernance can override" },
+                                Json { id: "compliance", label: "Compliance", description: "Nobody can shorten or remove it" }
+                            ]
+                        },
+                        Json {
+                            key: "retentionDays",
+                            label: "Retention period (days)",
+                            kind: "number",
+                            required: false,
+                            defaultValue: "30",
+                            minValue: 1,
+                            showWhen: Json {
+                                allOf: [
+                                    Json { fieldKey: "objectLock", fieldValue: "on" },
+                                    Json { fieldKey: "retentionMode", fieldValuesNot: ["none"] }
+                                ]
+                            }
+                        }
+                    ]
+                })
+            }
+
+            if typeId == "lifecycle-rule" {
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    oRes := bucketOptions()
+                    if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+                    fields.push(Json { key: "bucketId", label: "Bucket", kind: "select", required: true, options: oRes.rows("options") })
+                }
+                fields.push(Json { key: "fileNamePrefix", label: "File name prefix", kind: "text", required: false, placeholder: "logs/", description: "Leave empty to apply to every file. One rule per prefix." })
+                fields.push(Json { key: "daysFromUploadingToHiding", label: "Hide files after (days since upload)", kind: "number", required: false, minValue: 1 })
+                fields.push(Json { key: "daysFromHidingToDeleting", label: "Delete hidden versions after (days)", kind: "number", required: false, minValue: 1, description: "1 keeps only the newest version of each file." })
+                fields.push(Json { key: "daysFromStartingToCancelingUnfinishedLargeFiles", label: "Cancel unfinished large-file uploads after (days)", kind: "number", required: false, minValue: 1 })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "cors-rule" {
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    oRes := bucketOptions()
+                    if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+                    fields.push(Json { key: "bucketId", label: "Bucket", kind: "select", required: true, options: oRes.rows("options") })
+                }
+                fields.push(Json { key: "corsRuleName", label: "Name", kind: "text", required: true, placeholder: "allow-my-app", description: "6 to 63 letters, digits and hyphens." })
+                fields.push(Json { key: "allowedOrigins", label: "Allowed origins", kind: "string-list", required: true, placeholder: "https://app.example.com" })
+                fields.push(Json { key: "allowedOperations", label: "Allowed operations", kind: "policy-picker", required: true, policies: corsOperations() })
+                fields.push(Json { key: "allowedHeaders", label: "Allowed headers", kind: "string-list", required: false, placeholder: "authorization" })
+                fields.push(Json { key: "exposeHeaders", label: "Exposed headers", kind: "string-list", required: false, placeholder: "x-bz-content-sha1" })
+                fields.push(Json { key: "maxAgeSeconds", label: "Preflight cache (seconds)", kind: "number", required: true, defaultValue: "3600", minValue: 0, maxValue: 86400 })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "replication-rule" {
+                oRes := bucketOptions()
+                if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+                allOpts := oRes.rows("options")
+                source := parentExternal(parentResourceId)
+                var destOpts: Json[] = []
+                for opt in allOpts {
+                    if opt.text("id") != source { destOpts.push(opt) }
+                }
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    fields.push(Json { key: "bucketId", label: "Source bucket", kind: "select", required: true, options: allOpts })
+                }
+                fields.push(Json { key: "replicationRuleName", label: "Name", kind: "text", required: true, placeholder: "to-backup-bucket" })
+                fields.push(Json { key: "destinationBucketId", label: "Destination bucket", kind: "select", required: true, options: destOpts })
+                fields.push(Json { key: "fileNamePrefix", label: "Only files starting with", kind: "text", required: false })
+                fields.push(Json { key: "priority", label: "Priority", kind: "number", required: false, defaultValue: "1", minValue: 1 })
+                fields.push(Json {
+                    key: "includeExistingFiles",
+                    label: "Existing files",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "false",
+                    options: [
+                        Json { id: "false", label: "Only replicate new files" },
+                        Json { id: "true", label: "Also replicate existing files" }
+                    ]
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "notification-rule" {
+                var fields: Json[] = []
+                if parentResourceId == "" {
+                    oRes := bucketOptions()
+                    if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+                    fields.push(Json { key: "bucketId", label: "Bucket", kind: "select", required: true, options: oRes.rows("options") })
+                }
+                fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "on-upload" })
+                fields.push(Json { key: "url", label: "Webhook URL", kind: "text", required: true, placeholder: "https://hooks.example.com/b2" })
+                fields.push(Json { key: "eventTypes", label: "Events", kind: "policy-picker", required: true, policies: eventTypes() })
+                fields.push(Json { key: "objectNamePrefix", label: "Only objects starting with", kind: "text", required: false })
+                fields.push(Json { key: "maxEventsPerBatch", label: "Events per webhook call", kind: "number", required: false, defaultValue: "1", minValue: 1, maxValue: 50 })
+                fields.push(Json { key: "customHeaders", label: "Custom headers", kind: "string-list", required: false, placeholder: "X-Api-Key=secret", description: "Name=Value, at most 10." })
+                return ClientReply.Ok(Json { fields })
+            }
+
+            if typeId == "application-key" {
+                oRes := bucketOptions()
+                if !oRes.flag("ok") { return ClientReply.Err(oRes.text("error"), oRes.num("status")) }
+                var bPolicies: Json[] = []
+                for b in oRes.rows("options") {
+                    bPolicies.push(Json { id: b.text("id"), label: b.text("label"), category: "Buckets" })
+                }
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "keyName", label: "Name", kind: "text", required: true, placeholder: "ci-uploads", description: "Letters, digits and hyphens." },
+                        Json { key: "capabilities", label: "Capabilities", kind: "policy-picker", required: true, policies: keyCapabilities() },
+                        Json { key: "bucketIds", label: "Limit to buckets", kind: "policy-picker", required: false, policies: bPolicies, description: "Leave empty for every bucket." },
+                        Json { key: "namePrefix", label: "Limit to files starting with", kind: "text", required: false },
+                        Json { key: "validDays", label: "Expires after (days)", kind: "number", required: false, minValue: 1, maxValue: 1000, description: "Leave empty for a key that never expires." }
+                    ]
+                })
+            }
+
+            return ClientReply.Ok(Json { fields: [] })
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceIdJson: Json) => {
+            parentResourceId := parentResourceIdJson.present() && parentResourceIdJson.kind() == "string" ? parentResourceIdJson.asText() : ""
+
+            sRes := b2GetSession(apiState, ctx, http)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("session")
+
+            if typeId == "bucket" {
+                name := trim(fields.text("name"))
+                invalid := validateBucketName(name)
+                if invalid != "" { return ClientReply.Err(invalid, 0) }
+                versions := fields.text("versions") != "" ? fields.text("versions") : "all"
+                var lcRules: Json[] = []
+                if versions != "all" {
+                    delDays := versions == "latest" ? 1 : parseNumber(versions)
+                    lcRules.push(Json {
+                        fileNamePrefix: "",
+                        daysFromHidingToDeleting: delDays,
+                        daysFromUploadingToHiding: null
+                    })
+                }
+                lock := fields.text("objectLock") == "on"
+                mode := fields.text("retentionMode") != "" ? fields.text("retentionMode") : "none"
+                daysRes := numOrNull(fields, "retentionDays")
+                if !daysRes.flag("ok") { return ClientReply.Err(daysRes.text("error"), 0) }
+
+                var body = Json {
+                    accountId: s.text("accountId"),
+                    bucketName: name,
+                    bucketType: fields.text("bucketType") == "allPublic" ? "allPublic" : "allPrivate",
+                    lifecycleRules: lcRules
+                }
+                if fields.text("encryption") == "SSE-B2" {
+                    body = body.set("defaultServerSideEncryption", Json { mode: "SSE-B2", algorithm: "AES256" })
+                }
+                if lock {
+                    body = body.set("fileLockEnabled", jsonValue(true))
+                }
+                cRes := b2Call(apiState, ctx, "b2_create_bucket", "POST", body, Json {}, http)
+                if !cRes.flag("ok") { return ClientReply.Err(cRes.text("error"), cRes.num("status")) }
+                var bucket = cRes.get("data")
+                if lock && mode != "none" && daysRes.flag("hasValue") && daysRes.num("value") > 0 {
+                    uRes := updateBucketWith(bucket.text("bucketId"), Json {
+                        defaultRetention: Json {
+                            mode,
+                            period: Json { duration: daysRes.num("value"), unit: "days" }
+                        }
+                    }, bucket)
+                    if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                    bucket = uRes.get("bucket")
+                }
+                invalidateBuckets()
+                return ClientReply.Ok(bucketInstance(accountId, bucket, bucketCtx(s)))
+            }
+
+            if typeId == "lifecycle-rule" {
+                bucketId := bucketFor(fields, parentResourceId)
+                if bucketId == "" { return ClientReply.Err("Pick a bucket.", 0) }
+                rRes := lifecycleFromFields(fields)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                rule := rRes.get("rule")
+                curRes := getBucket(bucketId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                curBucket := curRes.get("bucket")
+                var rules = curBucket.rows("lifecycleRules")
+                for existing in rules {
+                    if existing.text("fileNamePrefix") == rule.text("fileNamePrefix") {
+                        return ClientReply.Err("This bucket already has a lifecycle rule for \"" + rule.text("fileNamePrefix") + "\". Edit that one instead.", 0)
+                    }
+                }
+                rules.push(rule)
+                uRes := updateBucketWith(bucketId, Json { lifecycleRules: rules }, curBucket)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Ok(lifecycleInstance(accountId, uRes.get("bucket"), rule))
+            }
+
+            if typeId == "cors-rule" {
+                bucketId := bucketFor(fields, parentResourceId)
+                if bucketId == "" { return ClientReply.Err("Pick a bucket.", 0) }
+                rRes := corsFromFields(fields)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                rule := rRes.get("rule")
+                curRes := getBucket(bucketId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                curBucket := curRes.get("bucket")
+                var rules = curBucket.rows("corsRules")
+                for existing in rules {
+                    if existing.text("corsRuleName") == rule.text("corsRuleName") {
+                        return ClientReply.Err("A CORS rule named " + rule.text("corsRuleName") + " already exists on this bucket.", 0)
+                    }
+                }
+                rules.push(rule)
+                uRes := updateBucketWith(bucketId, Json { corsRules: rules }, curBucket)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Ok(corsInstance(accountId, uRes.get("bucket"), rule))
+            }
+
+            if typeId == "replication-rule" {
+                sourceId := bucketFor(fields, parentResourceId)
+                if sourceId == "" { return ClientReply.Err("Pick a bucket.", 0) }
+                destId := fields.text("destinationBucketId")
+                if destId == "" { return ClientReply.Err("Pick a destination bucket.", 0) }
+                if destId == sourceId { return ClientReply.Err("A bucket cannot replicate to itself.", 0) }
+                name := trim(fields.text("replicationRuleName"))
+                if !testPattern("^[A-Za-z0-9-]{1,64}$", "", name) {
+                    return ClientReply.Err("Rule names are letters, digits and hyphens.", 0)
+                }
+                srcRes := getBucket(sourceId)
+                if !srcRes.flag("ok") { return ClientReply.Err(srcRes.text("error"), srcRes.num("status")) }
+                dstRes := getBucket(destId)
+                if !dstRes.flag("ok") { return ClientReply.Err(dstRes.text("error"), dstRes.num("status")) }
+                source := srcRes.get("bucket")
+                dest := dstRes.get("bucket")
+                sourceRepl := unwrapReplication(source.get("replicationConfiguration"))
+                replSrc := sourceRepl.get("asReplicationSource")
+                existingRules := replSrc.kind() == "object" ? replSrc.rows("replicationRules") : []
+                for r in existingRules {
+                    if r.text("replicationRuleName") == name {
+                        return ClientReply.Err("A replication rule named " + name + " already exists on this bucket.", 0)
+                    }
+                }
+                if existingRules.length >= 2 {
+                    return ClientReply.Err("B2 allows at most two replication rules per source bucket.", 0)
+                }
+
+                var sourceKeyId = replSrc.kind() == "object" ? replSrc.text("sourceApplicationKeyId") : ""
+                if sourceKeyId == "" {
+                    mkRes := mintKey(Json {
+                        keyName: keyNameFor("replication-src-" + source.text("bucketName")),
+                        capabilities: ["readFiles", "readFileLegalHolds", "readFileRetentions"],
+                        bucketIds: [sourceId]
+                    })
+                    if !mkRes.flag("ok") { return ClientReply.Err(mkRes.text("error"), mkRes.num("status")) }
+                    sourceKeyId = mkRes.get("key").text("applicationKeyId")
+                }
+
+                destRepl := unwrapReplication(dest.get("replicationConfiguration"))
+                destDst := destRepl.get("asReplicationDestination")
+                rawMapping := destDst.kind() == "object" ? destDst.get("sourceToDestinationKeyMapping") : Json {}
+                var mapping = rawMapping.kind() == "object" ? rawMapping : Json {}
+                if mapping.text(sourceKeyId) == "" {
+                    dkRes := mintKey(Json {
+                        keyName: keyNameFor("replication-dst-" + dest.text("bucketName")),
+                        capabilities: ["writeFiles", "writeFileLegalHolds", "writeFileRetentions"],
+                        bucketIds: [destId]
+                    })
+                    if !dkRes.flag("ok") { return ClientReply.Err(dkRes.text("error"), dkRes.num("status")) }
+                    mapping = mapping.set(sourceKeyId, jsonValue(dkRes.get("key").text("applicationKeyId")))
+                    dstCfg := replicationBody(destRepl).set("asReplicationDestination", Json { sourceToDestinationKeyMapping: mapping })
+                    duRes := updateBucketWith(destId, Json { replicationConfiguration: dstCfg }, dest)
+                    if !duRes.flag("ok") { return ClientReply.Err(duRes.text("error"), duRes.num("status")) }
+                }
+
+                prioRes := numOrNull(fields, "priority")
+                if !prioRes.flag("ok") { return ClientReply.Err(prioRes.text("error"), 0) }
+                prio := prioRes.flag("hasValue") ? prioRes.num("value") : 1
+                rule := Json {
+                    replicationRuleName: name,
+                    destinationBucketId: destId,
+                    fileNamePrefix: fields.text("fileNamePrefix"),
+                    priority: prio,
+                    isEnabled: true,
+                    includeExistingFiles: fields.text("includeExistingFiles") == "true"
+                }
+
+                freshSrcRes := getBucket(sourceId)
+                if !freshSrcRes.flag("ok") { return ClientReply.Err(freshSrcRes.text("error"), freshSrcRes.num("status")) }
+                freshSrc := freshSrcRes.get("bucket")
+                freshRepl := unwrapReplication(freshSrc.get("replicationConfiguration"))
+                freshReplSrc := freshRepl.get("asReplicationSource")
+                var nextRules = freshReplSrc.kind() == "object" ? freshReplSrc.rows("replicationRules") : []
+                nextRules.push(rule)
+                srcCfg := replicationBody(freshRepl).set("asReplicationSource", Json {
+                    sourceApplicationKeyId: sourceKeyId,
+                    replicationRules: nextRules
+                })
+                suRes := updateBucketWith(sourceId, Json { replicationConfiguration: srcCfg }, freshSrc)
+                if !suRes.flag("ok") { return ClientReply.Err(suRes.text("error"), suRes.num("status")) }
+                names := dict<string>()
+                names.put(destId, dest.text("bucketName"))
+                return ClientReply.Ok(replicationInstance(accountId, suRes.get("bucket"), rule, names))
+            }
+
+            if typeId == "notification-rule" {
+                bucketId := bucketFor(fields, parentResourceId)
+                if bucketId == "" { return ClientReply.Err("Pick a bucket.", 0) }
+                bRes := getBucket(bucketId)
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+                bucket := bRes.get("bucket")
+                rRes := notificationFromFields(fields)
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), 0) }
+                rule := rRes.get("rule")
+                nRes := getNotificationRules(bucketId)
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+                var rules = nRes.rows("rules")
+                for existing in rules {
+                    if existing.text("name") == rule.text("name") {
+                        return ClientReply.Err("An event notification named " + rule.text("name") + " already exists on this bucket.", 0)
+                    }
+                }
+                rules.push(rule)
+                sSet := setNotificationRules(bucketId, rules)
+                if !sSet.flag("ok") { return ClientReply.Err(sSet.text("error"), sSet.num("status")) }
+                return ClientReply.Ok(notificationInstance(accountId, bucketId, bucket.text("bucketName"), rule))
+            }
+
+            if typeId == "application-key" {
+                keyName := keyNameFor(trim(fields.text("keyName")))
+                caps := parsePicked(fields.text("capabilities"))
+                if caps.length == 0 { return ClientReply.Err("Pick at least one capability.", 0) }
+                bIds := parsePicked(fields.text("bucketIds"))
+                daysRes := numOrNull(fields, "validDays")
+                if !daysRes.flag("ok") { return ClientReply.Err(daysRes.text("error"), 0) }
+                var kBody = Json { keyName, capabilities: caps }
+                if bIds.length > 0 { kBody = kBody.set("bucketIds", jsonValue(bIds)) }
+                if fields.text("namePrefix") != "" { kBody = kBody.set("namePrefix", jsonValue(fields.text("namePrefix"))) }
+                if daysRes.flag("hasValue") && daysRes.num("value") > 0 {
+                    kBody = kBody.set("validDurationInSeconds", jsonValue(daysRes.num("value") * 86400))
+                }
+                mkRes := mintKey(kBody)
+                if !mkRes.flag("ok") { return ClientReply.Err(mkRes.text("error"), mkRes.num("status")) }
+                created := mkRes.get("key")
+                bRes := listBuckets()
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+                names := bucketNameDict(bRes.rows("buckets"))
+                resource := keyInstance(accountId, created, names)
+                secretVal := created.text("applicationKey")
+                if secretVal != "" {
+                    kept := keepValue(secrets, resource.text("id"), APPLICATION_KEY_FIELD, secretVal)
+                    if !kept.flag("ok") { return ClientReply.Err(kept.text("error"), 0) }
+                }
+                return ClientReply.Ok(resource)
+            }
+
+            return ClientReply.Err("Backblaze B2 plugin: cannot create " + typeId, 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            extId := externalIdOf(resourceId)
+            sRes := b2GetSession(apiState, ctx, http)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("session")
+
+            if typeId == "bucket" {
+                curRes := getBucket(extId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                b := curRes.get("bucket")
+                var changes = Json {}
+                if fields.text("bucketType") != "" && fields.text("bucketType") != b.text("bucketType") {
+                    changes = changes.set("bucketType", jsonValue(fields.text("bucketType")))
+                }
+                if fields.get("encryption").exists() {
+                    if fields.text("encryption") == "SSE-B2" {
+                        changes = changes.set("defaultServerSideEncryption", Json { mode: "SSE-B2", algorithm: "AES256" })
+                    } else {
+                        changes = changes.set("defaultServerSideEncryption", Json { mode: null })
+                    }
+                }
+                lockWrap := b.get("fileLockConfiguration")
+                lockVal := lockWrap.kind() == "object" ? lockWrap.get("value") : Json {}
+                lockOn := lockVal.kind() == "object" ? lockVal.get("isFileLockEnabled") : jsonValue(false)
+                locked := (lockOn.kind() == "boolean" && lockOn.asBool()) || (lockOn.kind() == "string" && lockOn.asText() == "true")
+                if fields.get("objectLock").exists() {
+                    wantObj := parseBoolField(fields, "objectLock")
+                    if wantObj.flag("hasValue") {
+                        if !wantObj.flag("value") && locked {
+                            return ClientReply.Err("Object Lock cannot be turned off once it is enabled.", 0)
+                        }
+                        if wantObj.flag("value") && !locked {
+                            changes = changes.set("fileLockEnabled", jsonValue(true))
+                        }
+                    }
+                }
+                if fields.get("retentionMode").exists() || fields.get("retentionDays").exists() {
+                    curRet := lockVal.kind() == "object" ? lockVal.get("defaultRetention") : Json {}
+                    mode := fields.get("retentionMode").exists()
+                        ? fields.text("retentionMode")
+                        : (curRet.kind() == "object" && curRet.text("mode") != "" ? curRet.text("mode") : "none")
+                    daysRes := numOrNull(fields, "retentionDays")
+                    if !daysRes.flag("ok") { return ClientReply.Err(daysRes.text("error"), 0) }
+                    var days = 1
+                    if daysRes.flag("hasValue") {
+                        days = daysRes.num("value")
+                    } else if curRet.kind() == "object" && curRet.get("period").kind() == "object" {
+                        p := curRet.get("period")
+                        dur := p.num("duration")
+                        days = p.text("unit") == "years" ? dur * 365 : (dur > 0 ? dur : 1)
+                    }
+                    if mode == "none" || mode == "" {
+                        changes = changes.set("defaultRetention", Json { mode: null })
+                    } else {
+                        changes = changes.set("defaultRetention", Json {
+                            mode,
+                            period: Json { duration: days, unit: "days" }
+                        })
+                    }
+                }
+                if fields.get("cacheControl").exists() {
+                    rawInfo := b.get("bucketInfo")
+                    var info = Json {}
+                    if rawInfo.kind() == "object" {
+                        for k in rawInfo.keys() {
+                            if toLower(k) != "cache-control" {
+                                info = info.set(k, rawInfo.get(k))
+                            }
+                        }
+                    }
+                    cc := trim(fields.text("cacheControl"))
+                    if cc != "" { info = info.set("Cache-Control", jsonValue(cc)) }
+                    changes = changes.set("bucketInfo", info)
+                }
+                uRes := updateBucketWith(extId, changes, b)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Ok(bucketInstance(accountId, uRes.get("bucket"), bucketCtx(s)))
+            }
+
+            if typeId == "lifecycle-rule" {
+                parts := splitChildId(extId)
+                bucketId := parts.text("bucketId")
+                keyVal := parts.text("key")
+                curRes := getBucket(bucketId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                b := curRes.get("bucket")
+                rules := b.rows("lifecycleRules")
+                var foundIdx = -1
+                var i = 0
+                for i < rules.length {
+                    if rules[i].text("fileNamePrefix") == keyVal { foundIdx = i; break }
+                    i = i + 1
+                }
+                if foundIdx < 0 { return ClientReply.Err("That lifecycle rule no longer exists.", 0) }
+                mRes := mergeLifecycle(rules[foundIdx], fields)
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+                nextRule := mRes.get("rule")
+                var nextRules: Json[] = []
+                var j = 0
+                for j < rules.length {
+                    nextRules.push(j == foundIdx ? nextRule : rules[j])
+                    j = j + 1
+                }
+                uRes := updateBucketWith(bucketId, Json { lifecycleRules: nextRules }, b)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Ok(lifecycleInstance(accountId, uRes.get("bucket"), nextRule))
+            }
+
+            if typeId == "cors-rule" {
+                parts := splitChildId(extId)
+                bucketId := parts.text("bucketId")
+                keyVal := parts.text("key")
+                curRes := getBucket(bucketId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                b := curRes.get("bucket")
+                rules := b.rows("corsRules")
+                var foundIdx = -1
+                var i = 0
+                for i < rules.length {
+                    if rules[i].text("corsRuleName") == keyVal { foundIdx = i; break }
+                    i = i + 1
+                }
+                if foundIdx < 0 { return ClientReply.Err("That CORS rule no longer exists.", 0) }
+                mRes := mergeCors(rules[foundIdx], fields)
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+                nextRule := mRes.get("rule")
+                var nextRules: Json[] = []
+                var j = 0
+                for j < rules.length {
+                    nextRules.push(j == foundIdx ? nextRule : rules[j])
+                    j = j + 1
+                }
+                uRes := updateBucketWith(bucketId, Json { corsRules: nextRules }, b)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Ok(corsInstance(accountId, uRes.get("bucket"), nextRule))
+            }
+
+            if typeId == "replication-rule" {
+                parts := splitChildId(extId)
+                bucketId := parts.text("bucketId")
+                keyVal := parts.text("key")
+                curRes := getBucket(bucketId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                b := curRes.get("bucket")
+                repl := unwrapReplication(b.get("replicationConfiguration"))
+                src := repl.get("asReplicationSource")
+                rules := src.kind() == "object" ? src.rows("replicationRules") : []
+                var foundIdx = -1
+                var i = 0
+                for i < rules.length {
+                    if rules[i].text("replicationRuleName") == keyVal { foundIdx = i; break }
+                    i = i + 1
+                }
+                if foundIdx < 0 { return ClientReply.Err("That replication rule no longer exists.", 0) }
+                var nextRule = rules[foundIdx]
+                if fields.get("fileNamePrefix").exists() {
+                    nextRule = nextRule.set("fileNamePrefix", jsonValue(fields.text("fileNamePrefix")))
+                }
+                if fields.get("priority").exists() {
+                    pRes := numOrNull(fields, "priority")
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), 0) }
+                    nextRule = nextRule.set("priority", jsonValue(pRes.flag("hasValue") ? pRes.num("value") : 1))
+                }
+                if fields.get("isEnabled").exists() {
+                    en := parseBoolField(fields, "isEnabled")
+                    nextRule = nextRule.set("isEnabled", jsonValue(!en.flag("hasValue") || en.flag("value")))
+                }
+                var nextRules: Json[] = []
+                var j = 0
+                for j < rules.length {
+                    nextRules.push(j == foundIdx ? nextRule : rules[j])
+                    j = j + 1
+                }
+                nextSrc := src.set("replicationRules", jsonValue(nextRules))
+                nextRepl := replicationBody(repl).set("asReplicationSource", nextSrc)
+                uRes := updateBucketWith(bucketId, Json { replicationConfiguration: nextRepl }, b)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                allRes := listBuckets()
+                if !allRes.flag("ok") { return ClientReply.Err(allRes.text("error"), allRes.num("status")) }
+                return ClientReply.Ok(replicationInstance(accountId, uRes.get("bucket"), nextRule, bucketNameDict(allRes.rows("buckets"))))
+            }
+
+            if typeId == "notification-rule" {
+                parts := splitChildId(extId)
+                bucketId := parts.text("bucketId")
+                keyVal := parts.text("key")
+                bRes := getBucket(bucketId)
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), bRes.num("status")) }
+                nRes := getNotificationRules(bucketId)
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+                rules := nRes.rows("rules")
+                var foundIdx = -1
+                var i = 0
+                for i < rules.length {
+                    if rules[i].text("name") == keyVal { foundIdx = i; break }
+                    i = i + 1
+                }
+                if foundIdx < 0 { return ClientReply.Err("That event notification no longer exists.", 0) }
+                mRes := mergeNotification(rules[foundIdx], fields)
+                if !mRes.flag("ok") { return ClientReply.Err(mRes.text("error"), 0) }
+                nextRule := mRes.get("rule")
+                var nextRules: Json[] = []
+                var j = 0
+                for j < rules.length {
+                    nextRules.push(j == foundIdx ? nextRule : rules[j])
+                    j = j + 1
+                }
+                sSet := setNotificationRules(bucketId, nextRules)
+                if !sSet.flag("ok") { return ClientReply.Err(sSet.text("error"), sSet.num("status")) }
+                return ClientReply.Ok(notificationInstance(accountId, bucketId, bRes.get("bucket").text("bucketName"), nextRule))
+            }
+
+            return ClientReply.Err("Backblaze B2 plugin: " + typeId + " cannot be edited", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extId := externalIdOf(resourceId)
+            sRes := b2GetSession(apiState, ctx, http)
+            if !sRes.flag("ok") { return ClientReply.Err(sRes.text("error"), sRes.num("status")) }
+            s := sRes.get("session")
+
+            if typeId == "bucket" {
+                dRes := b2Call(apiState, ctx, "b2_delete_bucket", "POST", Json {
+                    accountId: s.text("accountId"),
+                    bucketId: extId
+                }, Json {}, http)
+                if !dRes.flag("ok") {
+                    if dRes.text("code") == "cannot_delete_non_empty_bucket" {
+                        return ClientReply.Err("B2 only deletes empty buckets. Delete every file version first (the file browser deletes all versions of what you select), or add a lifecycle rule that deletes them.", dRes.num("status"))
+                    }
+                    return ClientReply.Err(dRes.text("error"), dRes.num("status"))
+                }
+                invalidateBuckets()
+                return ClientReply.Void
+            }
+
+            if typeId == "lifecycle-rule" {
+                parts := splitChildId(extId)
+                bucketId := parts.text("bucketId")
+                keyVal := parts.text("key")
+                curRes := getBucket(bucketId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                b := curRes.get("bucket")
+                var kept: Json[] = []
+                for r in b.rows("lifecycleRules") {
+                    if r.text("fileNamePrefix") != keyVal { kept.push(r) }
+                }
+                uRes := updateBucketWith(bucketId, Json { lifecycleRules: kept }, b)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "cors-rule" {
+                parts := splitChildId(extId)
+                bucketId := parts.text("bucketId")
+                keyVal := parts.text("key")
+                curRes := getBucket(bucketId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                b := curRes.get("bucket")
+                var kept: Json[] = []
+                for r in b.rows("corsRules") {
+                    if r.text("corsRuleName") != keyVal { kept.push(r) }
+                }
+                uRes := updateBucketWith(bucketId, Json { corsRules: kept }, b)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "replication-rule" {
+                parts := splitChildId(extId)
+                bucketId := parts.text("bucketId")
+                keyVal := parts.text("key")
+                curRes := getBucket(bucketId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                b := curRes.get("bucket")
+                repl := unwrapReplication(b.get("replicationConfiguration"))
+                src := repl.get("asReplicationSource")
+                var kept: Json[] = []
+                if src.kind() == "object" {
+                    for r in src.rows("replicationRules") {
+                        if r.text("replicationRuleName") != keyVal { kept.push(r) }
+                    }
+                }
+                nextSrc := kept.length > 0 ? src.set("replicationRules", jsonValue(kept)) : jsonValue(null)
+                nextRepl := replicationBody(repl).set("asReplicationSource", nextSrc)
+                uRes := updateBucketWith(bucketId, Json { replicationConfiguration: nextRepl }, b)
+                if !uRes.flag("ok") { return ClientReply.Err(uRes.text("error"), uRes.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "notification-rule" {
+                parts := splitChildId(extId)
+                bucketId := parts.text("bucketId")
+                keyVal := parts.text("key")
+                nRes := getNotificationRules(bucketId)
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+                var kept: Json[] = []
+                for r in nRes.rows("rules") {
+                    if r.text("name") != keyVal { kept.push(r) }
+                }
+                sSet := setNotificationRules(bucketId, kept)
+                if !sSet.flag("ok") { return ClientReply.Err(sSet.text("error"), sSet.num("status")) }
+                return ClientReply.Void
+            }
+
+            if typeId == "application-key" {
+                dRes := b2Call(apiState, ctx, "b2_delete_key", "POST", Json { applicationKeyId: extId }, Json {}, http)
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                return ClientReply.Void
+            }
+
+            return ClientReply.Err("Backblaze B2 plugin: " + typeId + " cannot be deleted", 0)
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            var typeId = resource.text("resourceTypeId")
+            if typeId == "" { typeId = resource.text("typeId") }
+            var resourceId = resource.text("id")
+            if resourceId == "" { resourceId = resource.text("resourceId") }
+            if resourceId == "" { resourceId = resource.text("externalId") }
+            if typeId == "notification-rule" && actionId == "resume-notification" {
+                parts := splitChildId(externalIdOf(resourceId))
+                bucketId := parts.text("bucketId")
+                keyVal := parts.text("key")
+                nRes := getNotificationRules(bucketId)
+                if !nRes.flag("ok") { return ClientReply.Err(nRes.text("error"), nRes.num("status")) }
+                var nextRules: Json[] = []
+                for r in nRes.rows("rules") {
+                    if r.text("name") == keyVal {
+                        nextRules.push(r.set("isEnabled", jsonValue(true)))
+                    } else {
+                        nextRules.push(r)
+                    }
+                }
+                sSet := setNotificationRules(bucketId, nextRules)
+                if !sSet.flag("ok") { return ClientReply.Err(sSet.text("error"), sSet.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("Backblaze B2 plugin: unknown action " + actionId + " on " + typeId, 0)
+        },
+        listStorageObjects: (bucket: string, prefix: Json) => {
+            prefixStr := prefix.present() && prefix.kind() == "string" ? prefix.asText() : ""
+            res := storageList(apiState, ctx, bucketIdCache, bucket, prefixStr, http)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.rows("objects")))
+        },
+        fetchCostData: (opts: Json) => {
+            dateRange := opts.get("dateRange").kind() == "object"
+                ? opts.get("dateRange")
+                : (opts.get("costRange").kind() == "object"
+                    ? opts.get("costRange")
+                    : (opts.get("range").kind() == "object" ? opts.get("range") : opts))
+            res := fetchB2CostData(apiState, ctx, usageCache, dateRange.text("fromDate"), dateRange.text("toDate"), http)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(jsonValue(res.rows("rows")))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resObj := opts.get("resource")
+            var resourceTypeId = opts.text("resourceTypeId")
+            if resourceTypeId == "" { resourceTypeId = opts.text("typeId") }
+            if resourceTypeId == "" { resourceTypeId = resObj.text("resourceTypeId") }
+            var resourceId = opts.text("resourceId")
+            if resourceId == "" { resourceId = opts.text("id") }
+            if resourceId == "" { resourceId = resObj.text("id") }
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            if resourceTypeId != "bucket" && resourceTypeId != "account" {
+                return ClientReply.Ok(jsonValue([]))
+            }
+            endMs := timeRange.kind() == "object" && timeRange.num("endMs") > 0 ? timeRange.num("endMs") : now()
+            startMs := timeRange.kind() == "object" && timeRange.num("startMs") > 0 ? timeRange.num("startMs") : endMs - defaultMetricsWindowMs()
+            fromDate := substring(isoFromMillis(startMs), 0, 10)
+            toDate := substring(isoFromMillis(endMs), 0, 10)
+            rRes := loadUsageRange(apiState, ctx, usageCache, fromDate, toDate, http)
+            if !rRes.flag("ok") {
+                if rRes.flag("isSetupError") || isCapabilityRefusal(rRes) {
+                    return ClientReply.Ok(jsonValue([]))
+                }
+                return ClientReply.Err(rRes.text("error"), rRes.num("status"))
+            }
+            isBucket := resourceTypeId == "bucket"
+            return ClientReply.Ok(jsonValue(usageSeries(rRes.rows("rows"), isBucket ? externalIdOf(resourceId) : "", isBucket)))
+        },
+        capabilities
+    }
+}

@@ -1,0 +1,965 @@
+
+
+import { priceCatalogRoutes } from "../price_catalog"
+import { migrationRoutes } from "../migration"
+import { momentRoutes } from "../moment"
+import { orgCarbon, resizeCarbon } from "../carbon"
+import { withTerraformHints } from "../terraform"
+import { readSoon } from "../account_poll"
+import { instancePricingRoutes } from "../pricing_warehouse"
+import { HttpReply, httpJson } from "std/http"
+import { SqlDb, sqlQuery } from "std/sql"
+import { dict, Dict, includes, compareText, sorted } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, len, substring } from "std/str"
+import { compareLabels } from "std/intl"
+import { finite, trunc, min, max, parseNumber } from "std/math"
+import { isoFromMillis, now } from "std/time"
+import { testPattern } from "std/regex"
+import { uuid } from "std/crypto"
+import { ApiServices, Domain, Route, RouteContext, jsonError, paramOf } from "../types"
+import { nowUnix, createdIso, updatedIso, listDomainRecords, getDomainRecord, upsertDomainRecord, deleteDomainRecord, appendRoutes } from "../store"
+import { currentMillis, currentUnixSec, hasPermission, recordAuditEvent, recordBareEvent, stringsOf, timeOrNull } from "../auth"
+import { Outcome, refusal, rowsOrLog } from "../found"
+import { supportWithBills } from "../support_bills"
+import { commitmentReport, commitmentReportOptions, commitmentsFeed } from "../commitments"
+import { creditBurndown } from "../credits"
+import { inventory } from "../inventory"
+import { supportFindings } from "../support_ends"
+import { installedPlugins } from "@infrawrench/ship-providers/registry"
+import { CostView, readOnly, seesWhole, viewOf, wholeOrg } from "../cost_rows"
+import { record, recorded, sightings } from "../savings_findings"
+import { savingsEventRoutes } from "../savings_events"
+import { savingsViewRoutes } from "../savings_views"
+import { scenarioRoutes } from "../scenarios"
+import { computeSeatList } from "../seats"
+import { appUrl } from "../deliver"
+import { Plugin } from "@infrawrench/ship-plugin-base/types"
+import { accountPlugin } from "../provider_call"
+import { byAccount, fixFor, orphanReason, oversized, simpleFields, typeOf } from "../savings"
+
+// ---------------------------------------------------------------------------
+// Domain Keys & Constants
+// ---------------------------------------------------------------------------
+
+const DOMAIN_EXTENDED_SUPPORT_SETTINGS = "extended_support_settings"
+const DOMAIN_IDLE_SETTINGS = "idle_findings_settings"
+const DOMAIN_IDLE_FINDINGS = "idle_findings"
+const DOMAIN_COMMITMENT_REPORTS = "commitment_reports"
+const DOMAIN_COST_REPORT_FOLDERS = "cost_report_folders"
+
+const SECS_PER_DAY = 86400
+
+// ---------------------------------------------------------------------------
+// Shared Pure Helpers
+// ---------------------------------------------------------------------------
+
+func isoFromSec(sec: number) string {
+    return isoFromMillis(sec * 1000)
+}
+
+func dayFromSec(sec: number) string {
+    iso := isoFromMillis(sec * 1000)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+}
+
+func parseStrictInt(raw: string) number {
+    cleaned := trim(raw)
+    if !testPattern("^-?[0-9]+$", "", cleaned) { return -999999999 }
+    n := parseNumber(cleaned)
+    if !finite(n) || trunc(n) != n { return -999999999 }
+    return n
+}
+
+func sortJsonByText(items: Json[], field: string, asc: bool) Json[] {
+    var out: Json[] = []
+    for item in items { out.push(item) }
+    var i = 1
+    for i < out.length {
+        cur := out[i]
+        curVal := toLower(cur.text(field))
+        var j = i - 1
+        for j >= 0 {
+            cmp := compareText(toLower(out[j].text(field)), curVal)
+            shouldShift := asc ? (cmp > 0) : (cmp < 0)
+            if !shouldShift { break }
+            out[j + 1] = out[j]
+            j = j - 1
+        }
+        out[j + 1] = cur
+        i = i + 1
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Shared DB Loaders
+// ---------------------------------------------------------------------------
+
+func loadOrgAccounts(db: SqlDb, orgId: string) Json[] {
+    var empty: Json[] = []
+    return match sqlQuery(
+        db,
+        "SELECT id, plugin_id, display_name, 'active' AS status, created_at, updated_at FROM accounts WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY display_name ASC",
+        [jsonValue(orgId)]
+    ) {
+        err(_) => empty,
+        ok(rows) => rows,
+    }
+}
+
+func loadOrgAccountMap(db: SqlDb, orgId: string) Dict<Json> {
+    accMap := dict<Json>()
+    for row in loadOrgAccounts(db, orgId) {
+        accMap.put(row.text("id"), row)
+    }
+    return accMap
+}
+
+func loadOrgResources(db: SqlDb, orgId: string) Json[] {
+    var empty: Json[] = []
+    return match sqlQuery(
+        db,
+        "SELECT id, account_id, plugin_id, resource_type_id, external_id, display_name, COALESCE(fields_json->>'region', '') AS region, COALESCE(fields_json->>'status', '') AS status, CAST(fields_json AS TEXT) AS fields_json, CAST(outputs_json AS TEXT) AS outputs_json, last_synced_at FROM resources WHERE organization_id = $1 AND deleted_at IS NULL ORDER BY display_name ASC",
+        [jsonValue(orgId)]
+    ) {
+        err(_) => empty,
+        ok(rows) => rows,
+    }
+}
+
+func parseJsonField(raw: string) Json {
+    if trim(raw) == "" { return Json {} }
+    parsed := readJson(raw)
+    return parsed.kind() == "object" ? parsed : Json {}
+}
+
+export func loadOrgOwnershipMap(db: SqlDb, orgId: string) Dict<Json> {
+    out := dict<Json>()
+    for row in rowsOrLog(db, "Owners", "SELECT o.resource_id, o.owner_user_id, o.owner_label, o.purpose, o.ticket_url, u.display_name AS owner_name, u.email AS owner_email FROM resource_ownership o LEFT JOIN users u ON u.id = o.owner_user_id WHERE o.organization_id = $1", [jsonValue(orgId)]) { out.put(row.text("resource_id"), row) }
+    return out
+}
+
+// A person first; a label only when there is nobody.
+export func ownerAnnotationOf(ownMap: Dict<Json>, resourceId: string) Json {
+    row := ownMap.getOr(resourceId, Json {})
+    person := row.text("owner_name") != "" ? row.text("owner_name") : row.text("owner_email")
+    isLabel := row.text("owner_user_id") == "" || person == ""
+    displayName := isLabel ? trim(row.text("owner_label")) : person
+    if displayName == "" { return jsonValue(null) }
+    return Json { userId: isLabel ? jsonValue(null) : row.get("owner_user_id"), displayName, isLabel, ticketUrl: nullableText(row.text("ticket_url")), purpose: nullableText(row.text("purpose")) }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Multi-Cloud Price Catalog, Regions & Carbon Grid Reference Data
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 1. Orphans — Extended Support (3 routes)
+// ---------------------------------------------------------------------------
+
+func defaultExtendedSupportSettings() Json {
+    return Json {
+        enabled: true,
+        leadDays: 90,
+        lastNotifiedAt: jsonValue(null)
+    }
+}
+
+func loadExtendedSupportSettings(db: SqlDb, orgId: string) Json {
+    rec := getDomainRecord(db, DOMAIN_EXTENDED_SUPPORT_SETTINGS, orgId, "settings")
+    if rec.text("id") == "" {
+        return defaultExtendedSupportSettings()
+    }
+    return Json {
+        enabled: rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true,
+        leadDays: rec.get("leadDays").kind() == "number" ? trunc(rec.num("leadDays")) : 90,
+        lastNotifiedAt: rec.get("lastNotifiedAt").kind() == "string" && rec.text("lastNotifiedAt") != "" ? jsonValue(rec.text("lastNotifiedAt")) : jsonValue(null)
+    }
+}
+
+export func computeExtendedSupportList(services: ApiServices, orgId: string) Json {
+    leadDays := loadExtendedSupportSettings(services.db, orgId).num("leadDays")
+    return supportFindings(inventory(services, orgId), currentMillis(services), leadDays)
+}
+
+// The same with what was really billed for it, as one person may see it.
+func supportFor(ctx: RouteContext, orgId: string) Json {
+    leadDays := loadExtendedSupportSettings(ctx.db, orgId).num("leadDays")
+    return supportWithBills(ctx, orgId, leadDays, ctx.req.queryParam("refresh") == "true")
+}
+
+func extendedSupportRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/extended-support/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, loadExtendedSupportSettings(ctx.db, orgId), Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/extended-support/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                cur := loadExtendedSupportSettings(ctx.db, orgId)
+                var nextEnabled = cur.flag("enabled")
+                var nextLeadDays = cur.num("leadDays")
+                var supplied = 0
+
+                if body.get("enabled").present() {
+                    if body.get("enabled").kind() != "boolean" {
+                        return jsonError(400, "enabled must be a boolean")
+                    }
+                    nextEnabled = body.flag("enabled")
+                    supplied = supplied + 1
+                }
+                if body.get("leadDays").present() {
+                    if body.get("leadDays").kind() != "number" {
+                        return jsonError(400, "leadDays must be a number")
+                    }
+                    ld := body.num("leadDays")
+                    if !finite(ld) || trunc(ld) != ld || ld < 1 || ld > 365 {
+                        return jsonError(400, "leadDays must be a whole number from 1 to 365")
+                    }
+                    nextLeadDays = ld
+                    supplied = supplied + 1
+                }
+                if supplied == 0 {
+                    return jsonError(400, "No settings supplied")
+                }
+                stamp := nowUnix(ctx)
+                nextObj := Json {
+                    enabled: nextEnabled,
+                    leadDays: nextLeadDays,
+                    lastNotifiedAt: cur.get("lastNotifiedAt")
+                }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_EXTENDED_SUPPORT_SETTINGS, orgId, "settings", nextObj, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "extended_support.settings_update", "organization", orgId, nextObj)
+                return httpJson(200, nextObj, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/extended-support",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, supportFor(ctx, orgId), Json {})
+            }
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 2. Orphans — Idle Findings (4 routes)
+// ---------------------------------------------------------------------------
+
+func idleRuleCatalog(services: ApiServices) Json[] {
+    plugins := services.plugins ?? installedPlugins()
+    var out: Json[] = []
+    for plugin in plugins.values() {
+        pluginId := plugin.manifest.text("id")
+        for rule in plugin.manifest.get("idleFindings").rows("rules") {
+            var names: string[] = []
+            for id in stringsOf(rule.get("resourceTypeIds")) {
+                var name = id
+                for t in plugin.resourceTypes { if t.text("id") == id && t.text("displayName") != "" { name = t.text("displayName") } }
+                names.push(name)
+            }
+            var thresholds: Json[] = []
+            for t in rule.rows("thresholds") {
+                thresholds.push(Json {
+                    key: t.text("key"), label: t.text("label"), description: t.text("description") != "" ? t.get("description") : jsonValue(null),
+                    unit: t.text("unit"), default: t.get("default"), min: t.get("min"), max: t.get("max")
+                })
+            }
+            out.push(Json {
+                ruleKey: pluginId + ":" + rule.text("id"), pluginId, pluginName: plugin.manifest.text("displayName"), ruleId: rule.text("id"),
+                label: rule.text("label"), description: rule.text("description"), action: rule.text("action"), resourceTypeNames: names, thresholds
+            })
+        }
+    }
+    return sorted(out, (a: Json, b: Json) => a.text("pluginName") != b.text("pluginName") ? compareLabels(a.text("pluginName"), b.text("pluginName")) : compareLabels(a.text("label"), b.text("label")))
+}
+
+// What is wrong with a set of overrides, or "".
+export func idleRulesProblem(services: ApiServices, rules: Json) string {
+    for key in rules.keys() {
+        at := "rules[\"" + key + "\"]"
+        entry := rules.get(key)
+        if entry.kind() != "object" { return at + " must be an object" }
+        for name in entry.keys() { if name != "enabled" && name != "thresholds" { return at + "." + name + " is not a setting" } }
+        if entry.get("enabled").exists() && entry.get("enabled").kind() != "boolean" { return at + ".enabled must be a boolean" }
+        if entry.get("thresholds").exists() && entry.get("thresholds").kind() != "object" { return at + ".thresholds must be an object" }
+        for name in entry.get("thresholds").keys() { if entry.get("thresholds").get(name).kind() != "number" { return at + ".thresholds." + name + " must be a number" } }
+    }
+    if rules.keys().length > 200 { return "At most 200 rule overrides" }
+    declared := dict<Json>()
+    for rule in idleRuleCatalog(services) { declared.put(rule.text("ruleKey"), rule) }
+    for key in rules.keys() {
+        if !declared.has(key) { return "Unknown idle rule \"" + key + "\"" }
+        thresholds := rules.get(key).get("thresholds")
+        for name in thresholds.keys() {
+            var limits = Json {}
+            for t in declared.getOr(key, Json {}).rows("thresholds") { if t.text("key") == name { limits = t } }
+            if limits.text("key") == "" { return "Unknown threshold \"" + name + "\" on rule \"" + key + "\"" }
+            if thresholds.num(name) < limits.num("min") || thresholds.num(name) > limits.num("max") { return "rules[\"" + key + "\"].thresholds." + name + " must be a number from " + limits.num("min") + " to " + limits.num("max") }
+        }
+    }
+    return ""
+}
+
+export func loadIdleSettings(db: SqlDb, orgId: string) Json {
+    rec := getDomainRecord(db, DOMAIN_IDLE_SETTINGS, orgId, "settings")
+    if rec.text("id") == "" {
+        return Json {
+            enabled: true,
+            lookbackDays: 14,
+            rules: Json {}
+        }
+    }
+    return Json {
+        enabled: rec.get("enabled").kind() == "boolean" ? rec.flag("enabled") : true,
+        lookbackDays: rec.get("lookbackDays").kind() == "number" ? trunc(rec.num("lookbackDays")) : 14,
+        rules: rec.get("rules").kind() == "object" ? rec.get("rules") : Json {}
+    }
+}
+
+func idleFindingsRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/idle-findings/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, loadIdleSettings(ctx.db, orgId), Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/idle-findings/settings",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" {
+                    return jsonError(400, "Request body must be an object")
+                }
+                for key in body.keys() {
+                    if key != "enabled" && key != "lookbackDays" && key != "rules" {
+                        return jsonError(400, key + " is not a setting")
+                    }
+                }
+                cur := loadIdleSettings(ctx.db, orgId)
+                var nextEnabled = cur.flag("enabled")
+                var nextLookback = cur.num("lookbackDays")
+                var nextRules = cur.get("rules")
+                var supplied = 0
+
+                if body.get("enabled").present() {
+                    if body.get("enabled").kind() != "boolean" {
+                        return jsonError(400, "enabled must be a boolean")
+                    }
+                    nextEnabled = body.flag("enabled")
+                    supplied = supplied + 1
+                }
+                if body.get("lookbackDays").present() {
+                    if body.get("lookbackDays").kind() != "number" {
+                        return jsonError(400, "lookbackDays must be a number")
+                    }
+                    lb := body.num("lookbackDays")
+                    if !finite(lb) || trunc(lb) != lb || lb < 7 || lb > 42 {
+                        return jsonError(400, "lookbackDays must be a whole number from 7 to 42")
+                    }
+                    nextLookback = lb
+                    supplied = supplied + 1
+                }
+                if body.get("rules").present() {
+                    rawRules := body.get("rules")
+                    if rawRules.kind() != "object" {
+                        return jsonError(400, "rules must be an object")
+                    }
+                    problem := idleRulesProblem(ctx.services, rawRules)
+                    if problem != "" { return jsonError(400, problem) }
+                    nextRules = Json {}
+                    for rKey in rawRules.keys() {
+                        var kept = Json {}
+                        entry := rawRules.get(rKey)
+                        if entry.get("enabled").present() { kept = kept.set("enabled", entry.get("enabled")) }
+                        if entry.get("thresholds").keys().length > 0 { kept = kept.set("thresholds", entry.get("thresholds")) }
+                        if kept.keys().length > 0 { nextRules = nextRules.set(rKey, kept) }
+                    }
+                    supplied = supplied + 1
+                }
+                if supplied == 0 {
+                    return jsonError(400, "No settings supplied")
+                }
+
+                stamp := nowUnix(ctx)
+                savedObj := Json {
+                    enabled: nextEnabled,
+                    lookbackDays: nextLookback,
+                    rules: nextRules
+                }
+                saved := upsertDomainRecord(ctx.db, DOMAIN_IDLE_SETTINGS, orgId, "settings", savedObj.merge(Json { updatedByUserId: ctx.principal.userId }), stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                _soon := readSoon(ctx.services, orgId, "account_idle_polls")
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "idle_findings.settings_update", "organization", orgId, Json {
+                    enabled: nextEnabled,
+                    lookbackDays: nextLookback,
+                    ruleOverrides: nextRules.keys().length
+                })
+                return httpJson(200, savedObj, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/idle-findings/rescan",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                stamp := nowUnix(ctx)
+                _soon := readSoon(ctx.services, orgId, "account_idle_polls")
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "idle_findings.rescan", "organization", orgId, Json {})
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/idle-findings",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                settings := loadIdleSettings(ctx.db, orgId)
+                overrides := settings.get("rules")
+
+                var rulesOut: Json[] = []
+                for rule in idleRuleCatalog(ctx.services) {
+                    rKey := rule.text("ruleKey")
+                    ov := overrides.get(rKey)
+                    effEnabled := ov.kind() == "object" && ov.get("enabled").kind() == "boolean" ? ov.flag("enabled") : true
+                    ovTh := ov.kind() == "object" && ov.get("thresholds").kind() == "object" ? ov.get("thresholds") : Json {}
+                    var thOut: Json[] = []
+                    for th in rule.rows("thresholds") {
+                        tk := th.text("key")
+                        effVal := ovTh.get(tk).kind() == "number" ? ovTh.num(tk) : th.num("default")
+                        thOut.push(th.set("value", jsonValue(effVal)))
+                    }
+                    rulesOut.push(Json {
+                        ruleKey: rKey,
+                        pluginId: rule.text("pluginId"),
+                        pluginName: rule.text("pluginName"),
+                        ruleId: rule.text("ruleId"),
+                        label: rule.text("label"),
+                        description: rule.text("description"),
+                        action: rule.text("action"),
+                        resourceTypeNames: rule.get("resourceTypeNames"),
+                        enabled: effEnabled,
+                        thresholds: jsonValue(thOut)
+                    })
+                }
+
+                // Count persisted idle findings per account
+                findingCounts := dict<number>()
+                for fRec in listDomainRecords(ctx.db, DOMAIN_IDLE_FINDINGS, orgId) {
+                    aid := fRec.text("accountId")
+                    if aid != "" {
+                        findingCounts.put(aid, findingCounts.getOr(aid, 0) + 1)
+                    }
+                }
+
+                var accountsOut: Json[] = []
+                polls := dict<Json>()
+                for poll in rowsOrLog(ctx.db, "Idle polls", "SELECT * FROM account_idle_polls WHERE organization_id = $1", [jsonValue(orgId)]) { polls.put(poll.text("account_id"), poll) }
+                var capable: string[] = []
+                for rule in rulesOut { if !includes(capable, rule.text("pluginId")) { capable.push(rule.text("pluginId")) } }
+                for acc in loadOrgAccounts(ctx.db, orgId) {
+                    accId := acc.text("id")
+                    if !includes(capable, acc.text("plugin_id")) { continue }
+                    poll := polls.getOr(accId, Json {})
+                    accountsOut.push(Json {
+                        accountId: accId,
+                        accountName: acc.text("display_name"),
+                        pluginId: acc.text("plugin_id"),
+                        pluginName: pluginTitle(ctx.services, acc.text("plugin_id")),
+                        lastPolledAt: timeOrNull(poll, "last_polled_at"),
+                        nextPollAt: timeOrNull(poll, "next_poll_at"),
+                        lastError: poll.text("last_error") != "" ? poll.get("last_error") : jsonValue(null),
+                        helpLabel: poll.text("last_error_help_label") != "" ? poll.get("last_error_help_label") : jsonValue(null),
+                        helpUrl: poll.text("last_error_help_url") != "" ? poll.get("last_error_help_url") : jsonValue(null),
+                        findingCount: findingCounts.getOr(accId, 0)
+                    })
+                }
+
+                return httpJson(200, Json {
+                    settings,
+                    rules: jsonValue(rulesOut),
+                    accounts: jsonValue(accountsOut)
+                }, Json {})
+            }
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 3. Orphans & Rightsizing (2 routes)
+// ---------------------------------------------------------------------------
+
+// What each resource cost, by account and the provider's own id. One billed in
+// two currencies has no single amount, so it has none here.
+func spendByResource(view: CostView, since: string) Dict<Json> {
+    out := dict<Json>()
+    for row in readOnly(view, ["account_id", "resource_id", "currency"], since, "", "", []).rows {
+        if row.text("resourceId") == "" { continue }
+        key := row.text("accountId") + "\n" + row.text("resourceId")
+        held := out.getOr(key, Json { amount: 0, currency: row.text("currency") })
+        same := held.text("currency") == row.text("currency")
+        out.put(key, Json { amount: held.num("amount") + row.num("amount"), currency: same ? row.text("currency") : "" })
+    }
+    return out
+}
+
+export func computeOrphansList(services: ApiServices, orgId: string, spend: Dict<Json>) Json {
+    stamp := currentUnixSec(services)
+    accMap := loadOrgAccountMap(services.db, orgId)
+    ownMap := loadOrgOwnershipMap(services.db, orgId)
+    idleSettings := loadIdleSettings(services.db, orgId)
+    var flagged: Json[] = []
+    known := dict<bool>()
+    byId := dict<Json>()
+    kinds := dict<Json>()
+    var unownedCount = 0
+
+    keep := (accountId: string, plugin: Plugin, typeName: string, row: Json, fields: Json, idleRule: string) => {
+        cost := spend.getOr(accountId + "\n" + row.text("externalId"), Json {})
+        owner := ownerAnnotationOf(ownMap, row.text("id"))
+        if owner.kind() != "object" { unownedCount = unownedCount + 1 }
+        finding := Json {
+            kind: "orphan",
+            reason: row.text("reason"),
+            resource: Json { resourceTypeId: row.text("resourceTypeId"), displayName: row.text("displayName"), externalId: row.get("externalId"), fields: simpleFields(fields) }
+        }
+        flagged.push(Json {
+            accountId,
+            resourceTypeName: typeName,
+            cost: row.text("externalId") != "" && cost.text("currency") != "" ? cost : jsonValue(null),
+            owner,
+            remediation: fixFor(plugin, idleRule != "" ? finding.set("idleRuleId", idleRule) : finding)
+        }.merge(row))
+        known.put(row.text("id"), true)
+    }
+
+    for row in loadOrgResources(services.db, orgId) {
+        byId.put(row.text("id"), row)
+        if !accMap.has(row.text("account_id")) { continue }
+        fields := parseJsonField(row.text("fields_json"))
+        _seen := match accountPlugin(services, row.text("plugin_id")) {
+            plugin: Plugin => {
+                key := row.text("plugin_id") + "/" + row.text("resource_type_id")
+                if !kinds.has(key) { kinds.put(key, typeOf(plugin, row.text("resource_type_id"))) }
+                kind := kinds.getOr(key, Json {})
+                reason := orphanReason(kind.get("orphanRule"), fields)
+                if reason != "" {
+                    keep(row.text("account_id"), plugin, kind.text("displayName"), Json {
+                        id: row.text("id"),
+                        pluginId: row.text("plugin_id"),
+                        resourceTypeId: row.text("resource_type_id"),
+                        displayName: row.text("display_name"),
+                        externalId: nullableText(row.text("external_id")),
+                        reason,
+                        lastSyncedAt: timeOrNull(row, "last_synced_at")
+                    }, fields, "")
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+
+    // What the provider's measurements called idle, judged earlier.
+    if idleSettings.flag("enabled") {
+        for f in listDomainRecords(services.db, DOMAIN_IDLE_FINDINGS, orgId) {
+            ruleKey := f.text("pluginId") + ":" + f.text("ruleId")
+            chosen := idleSettings.get("rules").get(ruleKey).get("enabled")
+            held := f.text("resourceId")
+            resource := byId.getOr(held, Json {})
+            if (chosen.kind() == "boolean" && !chosen.asBool()) || !accMap.has(f.text("accountId")) || (held != "" && (resource.text("id") == "" || known.has(held))) { continue }
+            _seen := match accountPlugin(services, f.text("pluginId")) {
+                plugin: Plugin => {
+                    var rule = Json {}
+                    for r in plugin.manifest.get("idleFindings").rows("rules") { if r.text("id") == f.text("ruleId") { rule = r } }
+                    if rule.text("id") != "" {
+                        kindName := typeOf(plugin, f.text("resourceTypeId")).text("displayName")
+                        fallback := f.text("subjectLabel") != "" ? f.text("subjectLabel") : rule.text("label")
+                        keep(f.text("accountId"), plugin, kindName != "" ? kindName : fallback, Json {
+                            id: held != "" ? held : "idle:" + f.text("id"),
+                            pluginId: f.text("pluginId"),
+                            resourceTypeId: f.text("resourceTypeId"),
+                            displayName: held != "" ? resource.text("display_name") : f.text("displayName"),
+                            externalId: nullableText(held != "" ? resource.text("external_id") : f.text("subjectKey")),
+                            reason: f.text("reason"),
+                            lastSyncedAt: held != "" ? timeOrNull(resource, "last_synced_at") : f.get("evaluatedAt"),
+                            idle: Json {
+                                ruleId: f.text("ruleId"),
+                                ruleKey,
+                                ruleLabel: rule.text("label"),
+                                action: rule.text("action"),
+                                lookbackDays: f.num("lookbackDays"),
+                                evidence: jsonValue(f.rows("evidence")),
+                                detectedAt: f.get("firstDetectedAt"),
+                                evaluatedAt: f.get("evaluatedAt"),
+                                hasResource: held != ""
+                            },
+                            estimate: f.get("estimate").kind() == "object" ? f.get("estimate") : jsonValue(null)
+                        }, parseJsonField(resource.text("fields_json")).merge(f.get("fields").kind() == "object" ? f.get("fields") : Json {}), f.text("ruleId"))
+                    }
+                    true
+                },
+                _ => false,
+            }
+        }
+    }
+    return Json {
+        accounts: byAccount(accMap, withTerraformHints(services, orgId, flagged), (id: string) => pluginTitle(services, id)),
+        totalCount: flagged.length,
+        unownedCount,
+        costWindowDays: 30,
+        generatedAt: isoFromSec(stamp)
+    }
+}
+
+// What each resource cost over the last 30 days, for whoever is asking.
+export func recentSpend(ctx: RouteContext, orgId: string) Dict<Json> { return spendByResource(viewOf(ctx, orgId), dayFromSec(nowUnix(ctx) - 29 * SECS_PER_DAY)) }
+
+// The same for the whole organization, when nobody is asking.
+export func orgSpend(services: ApiServices, orgId: string) Dict<Json> { return spendByResource(wholeOrg(services.db, orgId), dayFromSec(currentUnixSec(services) - 29 * SECS_PER_DAY)) }
+
+func nullableText(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func pluginTitle(services: ApiServices, pluginId: string) string {
+    return match accountPlugin(services, pluginId) {
+        p: Plugin => p.manifest.text("displayName"),
+        _ => pluginId,
+    }
+}
+
+export func computeRightsizingList(services: ApiServices, orgId: string) Json {
+    found := withTerraformHints(services, orgId, oversized(services, orgId, resizeCarbon))
+    accounts := byAccount(loadOrgAccountMap(services.db, orgId), found, (id: string) => pluginTitle(services, id))
+    return Json { accounts, totalCount: found.length, windowDays: 14, generatedAt: isoFromSec(currentUnixSec(services)) }
+}
+
+func orphansAndRightsizingRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/orphans",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                includeCosts := hasPermission(ctx.principal, "costs:read")
+                return httpJson(200, computeOrphansList(ctx.services, orgId, includeCosts ? recentSpend(ctx, orgId) : dict<Json>()), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/rightsizing",
+            auth: "org",
+            permission: "resources:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                return httpJson(200, computeRightsizingList(ctx.services, orgId), Json {})
+            }
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 4. Savings findings
+// ---------------------------------------------------------------------------
+
+func visibleTo(ctx: RouteContext, orgId: string) (accountId: string) => bool {
+    view := viewOf(ctx, orgId)
+    return (accountId: string) => seesWhole(view, accountId)
+}
+
+// Looks at what is wasteful now, stores it, and answers with every finding on
+// record. A page shows part of it, so it never concludes that one is gone.
+func collectAllSavingsFindings(ctx: RouteContext, orgId: string, canReadCosts: bool) Json[] {
+    found := sightings(
+        ctx.services, orgId, computeOrphansList(ctx.services, orgId, canReadCosts ? recentSpend(ctx, orgId) : dict<Json>()),
+        computeRightsizingList(ctx.services, orgId), supportFor(ctx, orgId), computeSeatList(ctx.services, orgId)
+    )
+    // Whoever may not see costs must not blank the stored ones.
+    refresh := canReadCosts && viewOf(ctx, orgId).layers.length == 0
+    _kept := record(ctx.services, orgId, found, false, refresh, appUrl(ctx.services, "/org/" + orgId + "/costs"))
+    var out: Json[] = []
+    for f in recorded(ctx.services, orgId, visibleTo(ctx, orgId)) { out.push(!canReadCosts && f.text("kind") == "orphan" ? f.set("monthlySavings", jsonValue(null)) : f) }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// 6. Commitments & Commitment Reports (9 routes)
+// ---------------------------------------------------------------------------
+
+func formatCommitmentReportWire(rec: Json) Json {
+    text := (key: string) => rec.text(key) != "" ? rec.get(key) : jsonValue(null)
+    return Json {
+        id: rec.text("id"),
+        name: rec.text("name"),
+        description: rec.get("description").kind() == "string" ? rec.get("description") : jsonValue(null),
+        config: rec.get("config"),
+        folderId: text("folderId"),
+        createdByUserId: text("createdByUserId"),
+        createdAt: createdIso(rec),
+        updatedAt: updatedIso(rec)
+    }
+}
+
+func answered(outcome: Outcome) HttpReply { return outcome.problem == "" ? httpJson(200, outcome.value, Json {}) : refusal(outcome) }
+
+func commitmentsRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/commitments/report-options",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => answered(commitmentReportOptions(viewOf(ctx, paramOf(ctx, "orgId")), nowUnix(ctx)))
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/commitments/report-query",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => answered(commitmentReport(viewOf(ctx, paramOf(ctx, "orgId")), ctx.bodyJson, nowUnix(ctx)))
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/commitments/reports",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                var out: Json[] = []
+                for rec in listDomainRecords(ctx.db, DOMAIN_COMMITMENT_REPORTS, orgId) {
+                    out.push(formatCommitmentReportWire(rec))
+                }
+                ordered := sortJsonByText(out, "name", true)
+                return httpJson(200, jsonValue(ordered), Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/commitments/reports",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                body := ctx.bodyJson
+                if body.kind() != "object" { return jsonError(400, "Invalid commitment report") }
+                rawName := body.text("name")
+                if rawName == "" || rawName != trim(rawName) || len(rawName) > 120 {
+                    return jsonError(400, "name must be 1..120 chars and not start or end with whitespace")
+                }
+                stamp := nowUnix(ctx)
+                var folderVal = jsonValue(null)
+                if body.get("folderId").present() && body.get("folderId").kind() != "null" {
+                    fid := trim(body.text("folderId"))
+                    if fid == "" { return jsonError(400, "folderId must be a non-empty string or null") }
+                    fRec := getDomainRecord(ctx.db, DOMAIN_COST_REPORT_FOLDERS, orgId, fid)
+                    if fRec.text("id") == "" {
+                        return jsonError(400, "Unknown folder.")
+                    }
+                    folderVal = jsonValue(fid)
+                }
+                descVal := body.get("description").kind() == "string" ? jsonValue(body.text("description")) : jsonValue(null)
+                repId := uuid()
+                saved := upsertDomainRecord(ctx.db, DOMAIN_COMMITMENT_REPORTS, orgId, repId, Json {
+                    name: rawName,
+                    description: descVal,
+                    config: body.get("config"),
+                    folderId: folderVal,
+                    createdByUserId: ctx.principal.userId != "" ? jsonValue(ctx.principal.userId) : jsonValue(null)
+                }, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "commitment_report.create", "commitment_report", repId, Json {
+                    name: rawName
+                })
+                return httpJson(200, formatCommitmentReportWire(saved), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/commitments/reports/:id",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                rec := getDomainRecord(ctx.db, DOMAIN_COMMITMENT_REPORTS, orgId, id)
+                if rec.text("id") == "" { return jsonError(404, "Not found") }
+                return httpJson(200, formatCommitmentReportWire(rec), Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/commitments/reports/:id",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                existing := getDomainRecord(ctx.db, DOMAIN_COMMITMENT_REPORTS, orgId, id)
+                if existing.text("id") == "" { return jsonError(404, "Not found") }
+                body := ctx.bodyJson
+                if body.kind() != "object" { return jsonError(400, "Invalid commitment report") }
+                rawName := body.text("name")
+                if rawName == "" || rawName != trim(rawName) || len(rawName) > 120 {
+                    return jsonError(400, "name must be 1..120 chars and not start or end with whitespace")
+                }
+                stamp := nowUnix(ctx)
+                var folderVal = jsonValue(null)
+                if body.get("folderId").present() && body.get("folderId").kind() != "null" {
+                    fid := trim(body.text("folderId"))
+                    if fid == "" { return jsonError(400, "folderId must be a non-empty string or null") }
+                    fRec := getDomainRecord(ctx.db, DOMAIN_COST_REPORT_FOLDERS, orgId, fid)
+                    if fRec.text("id") == "" {
+                        return jsonError(400, "Unknown folder.")
+                    }
+                    folderVal = jsonValue(fid)
+                }
+                descVal := body.get("description").kind() == "string" ? jsonValue(body.text("description")) : jsonValue(null)
+                saved := upsertDomainRecord(ctx.db, DOMAIN_COMMITMENT_REPORTS, orgId, id, Json {
+                    name: rawName,
+                    description: descVal,
+                    config: body.get("config"),
+                    folderId: folderVal,
+                    createdByUserId: existing.get("createdByUserId")
+                }, stamp)
+                if saved.text("id") == "" { return jsonError(500, "Could not save this change") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "commitment_report.update", "commitment_report", id, Json {
+                    name: rawName
+                })
+                return httpJson(200, formatCommitmentReportWire(saved), Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/commitments/reports/:id",
+            auth: "org",
+            permission: "costs:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                deleted := deleteDomainRecord(ctx.db, DOMAIN_COMMITMENT_REPORTS, orgId, id)
+                if !deleted { return jsonError(404, "Not found") }
+                recordBareEvent(ctx.services, orgId, ctx.principal, "commitment_report.delete", "commitment_report", id)
+                return httpJson(200, Json { ok: true }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/commitments/reports/:id/run",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                id := paramOf(ctx, "id")
+                rec := getDomainRecord(ctx.db, DOMAIN_COMMITMENT_REPORTS, orgId, id)
+                if rec.text("id") == "" { return jsonError(404, "Not found") }
+                ran := commitmentReport(viewOf(ctx, orgId), rec.get("config"), nowUnix(ctx))
+                return ran.problem == "" ? httpJson(200, ran.value.merge(Json { reportId: id, name: rec.text("name") }), Json {}) : refusal(ran)
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/commitments",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => answered(commitmentsFeed(viewOf(ctx, paramOf(ctx, "orgId")), nowUnix(ctx)))
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 7. Credit Burndown (1 route)
+// ---------------------------------------------------------------------------
+
+func creditsRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/credits",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => httpJson(200, creditBurndown(viewOf(ctx, paramOf(ctx, "orgId")), currentMillis(ctx.services)), Json {})
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 12. Carbon Estimate (1 route)
+// ---------------------------------------------------------------------------
+
+func carbonRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/carbon",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                asked := trim(ctx.req.queryParam("windowDays"))
+                days := asked != "" ? parseStrictInt(asked) : 0
+                if asked != "" && (days < 1 || days > 365) { return jsonError(400, "windowDays must be a whole number between 1 and 365") }
+                return httpJson(200, orgCarbon(ctx.services, paramOf(ctx, "orgId"), days), Json {})
+            }
+        }
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 13. Moment View (1 route)
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Exported Domain Entry Point (58 routes total)
+// ---------------------------------------------------------------------------
+
+export func wave3_finops_optimizationDomain() Domain {
+    var routes: Route[] = []
+    routes = appendRoutes(routes, extendedSupportRoutes())
+    routes = appendRoutes(routes, idleFindingsRoutes())
+    routes = appendRoutes(routes, orphansAndRightsizingRoutes())
+    routes = appendRoutes(routes, savingsEventRoutes())
+    routes = appendRoutes(routes, savingsViewRoutes((ctx: RouteContext, orgId: string, seesCosts: bool) => collectAllSavingsFindings(ctx, orgId, seesCosts)))
+    routes = appendRoutes(routes, commitmentsRoutes())
+    routes = appendRoutes(routes, creditsRoutes())
+    routes = appendRoutes(routes, scenarioRoutes())
+    routes = appendRoutes(routes, migrationRoutes())
+    routes = appendRoutes(routes, priceCatalogRoutes())
+    routes = appendRoutes(routes, instancePricingRoutes())
+    routes = appendRoutes(routes, carbonRoutes())
+    routes = appendRoutes(routes, momentRoutes())
+    return Domain { name: "wave3_finops_optimization", routes }
+}

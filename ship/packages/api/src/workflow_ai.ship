@@ -1,0 +1,80 @@
+import { get as envGet } from "std/env"
+import { jsonValue, readJson } from "std/json"
+import { ceil, max } from "std/math"
+import { len, trim, trimEndChars } from "std/str"
+import { uuid } from "std/crypto"
+import { ApiServices } from "./types"
+import { aiConfigured, askOnce, billUsage, costOf, holdSpend, releaseSpend } from "./claude"
+import { currentUnixSec, isoAt } from "./auth"
+import { findRow } from "./found"
+import { ask } from "./outbound"
+import { Answer, Stopper, answered, refusedAnswer } from "./sandbox"
+
+// Claude and outbound requests, for workflow code.
+
+const AI_TIMEOUT_MS = 120000
+const PROXY_EXTRA_MS = 10000
+
+export func askClaude(services: ApiServices, orgId: string, workflowId: string, runId: string, spec: Json, stopper: Stopper) Answer {
+    if !aiConfigured() { return refusedAnswer("infra.ai() is not available: Claude is not configured for this deployment.") }
+    model := spec.text("model")
+    guess := max(1, ceil((len(spec.text("prompt")) + len(spec.text("system"))) / 4))
+    held := holdSpend(services, orgId, costOf(model, guess, spec.num("maxTokens"), 0, 0))
+    if held.blocked { return refusedAnswer("infra.ai() is unavailable: this organization has reached its monthly AI spend cap. An admin can raise it under Settings → AI Chat, or it resets when the month rolls over.") }
+    if held.problem != "" { return refusedAnswer("infra.ai() is unavailable: this organization's AI spend could not be checked.") }
+    var body = Json { model, max_tokens: spec.get("maxTokens"), messages: [Json { role: "user", content: spec.get("prompt") }] }
+    if spec.text("system") != "" { body = body.set("system", spec.get("system")) }
+    said := askOnce(services, body, AI_TIMEOUT_MS, 2)
+    if said.problem != "" {
+        releaseSpend(services, held.id)
+        return refusedAnswer("infra.ai(): " + said.problem)
+    }
+    reply := said.message
+    used := reply.get("usage")
+    by := reply.text("model") != "" ? reply.text("model") : model
+    micros := costOf(by, used.num("input_tokens"), used.num("output_tokens"), used.num("cache_read_input_tokens"), used.num("cache_creation_input_tokens"))
+    id := uuid()
+    saved := findRow(
+        services.db,
+        "INSERT INTO workflow_ai_usage (id, organization_id, workflow_id, run_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_micros, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id",
+        [jsonValue(id), jsonValue(orgId), jsonValue(workflowId), runId != "" ? jsonValue(runId) : jsonValue(null), jsonValue(by), jsonValue(used.num("input_tokens")), jsonValue(used.num("output_tokens")), jsonValue(used.num("cache_read_input_tokens")), jsonValue(used.num("cache_creation_input_tokens")), jsonValue(micros), jsonValue(isoAt(currentUnixSec(services)))]
+    )
+    releaseSpend(services, held.id)
+    if saved.problem != "" { return refusedAnswer("infra.ai(): the usage could not be recorded.") }
+    _billing := spawn billUsage(services, "workflow_ai_usage", orgId, id, micros)
+    if stopper.stopped { return refusedAnswer("Workflow stopped") }
+    if reply.text("stop_reason") == "refusal" { return refusedAnswer("infra.ai(): the model declined to answer this prompt.") }
+    var text = ""
+    for block in reply.rows("content") { if block.text("type") == "text" { text = text + block.text("text") } }
+    return answered(Json {
+        text: trim(text),
+        model: by,
+        stopReason: reply.text("stop_reason") == "max_tokens" ? "max_tokens" : "end",
+        inputTokens: used.num("input_tokens"),
+        outputTokens: used.num("output_tokens"),
+        costMicros: micros
+    })
+}
+
+// Requests leave through a proxy of their own, never from this server.
+export func fetchFor(services: ApiServices, wanted: Json) Answer {
+    base := trimEndChars(trim(envGet("WORKFLOW_FETCH_PROXY_URL")), "/")
+    token := trim(envGet("WORKFLOW_FETCH_PROXY_TOKEN"))
+    if base == "" || token == "" { return refusedAnswer("Outbound fetch() is not available: this deployment has no workflow egress proxy configured (WORKFLOW_FETCH_PROXY_URL / WORKFLOW_FETCH_PROXY_TOKEN).") }
+    said := ask(services, Json {
+        method: "POST",
+        url: base + "/fetch",
+        headers: Json { "content-type": "application/json", authorization: "Bearer " + token },
+        body: wanted.encode(),
+        timeoutMs: wanted.num("timeoutMs") + PROXY_EXTRA_MS,
+        own: true
+    })
+    if said.num("status") == 0 { return refusedAnswer("fetch() could not reach the egress proxy: " + said.text("body")) }
+    envelope := readJson(said.text("body"))
+    if envelope.kind() != "object" { return refusedAnswer("fetch() got a malformed reply from the egress proxy (HTTP " + said.num("status") + ").") }
+    if envelope.get("error").present() || !envelope.get("response").present() {
+        why := envelope.get("error").text("message")
+        return refusedAnswer("fetch() failed: " + (why != "" ? why : "egress proxy returned HTTP " + said.num("status")))
+    }
+    return answered(envelope.get("response"))
+}

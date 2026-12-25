@@ -1,0 +1,84 @@
+import { feedRows } from "@infrawrench/ship-plugin-base"
+import { readJson, jsonValue } from "std/json"
+import { toUpper } from "std/str"
+import { finite } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+
+func statusPageUrl() string { return "https://status.fal.ai" }
+
+export func statusFeedDeclaration() Json {
+    return Json {
+        url: statusPageUrl() + "/summary.json",
+        format: "custom-json",
+        statusPageUrl: statusPageUrl()
+    }
+}
+
+func normalizeState(status: string) string {
+    upper := toUpper(status)
+    if upper == "IDENTIFIED" { return "identified" }
+    if upper == "MONITORING" { return "monitoring" }
+    if upper == "RESOLVED" || upper == "COMPLETED" { return "resolved" }
+    return "investigating"
+}
+
+func normalizeImpact(value: string) string {
+    upper := toUpper(value)
+    if upper == "MAJOROUTAGE" { return "critical" }
+    if upper == "PARTIALOUTAGE" { return "major" }
+    if upper == "UNDERMAINTENANCE" { return "maintenance" }
+    return "minor"
+}
+
+func mapEntry(entry: Json, maintenance: bool) Json {
+    id := entry.text("id")
+    if id == "" { return jsonValue(null) }
+    st := normalizeState(entry.text("status"))
+    if st == "resolved" { return jsonValue(null) }
+    rawStarted := entry.text("started")
+    if rawStarted == "" { rawStarted = entry.text("start") }
+    parsedMs := rawStarted != "" ? isoMillis(rawStarted) : 0
+    startedAt := rawStarted != "" && finite(parsedMs) ? isoFromMillis(parsedMs) : "1970-01-01T00:00:00.000Z"
+    title := entry.text("name")
+    if title == "" { title = "fal incident" }
+    url := entry.text("url")
+    if url == "" { url = statusPageUrl() + "/incident/" + encodeUrlComponent(id) }
+    var item = Json {
+        externalId: id,
+        title,
+        state: st,
+        impact: maintenance ? "maintenance" : normalizeImpact(entry.text("impact")),
+        url,
+        startedAt,
+        regions: [],
+        services: [],
+        providerWide: true
+    }
+    updatedAt := entry.text("updatedAt")
+    if updatedAt != "" { item = item.set("lastUpdateAt", jsonValue(updatedAt)) }
+    return item
+}
+
+export func parseStatusFeedResult(body: string) Json {
+    doc := readJson(body)
+    if doc.kind() != "object" || !doc.get("page").exists() {
+        return Json { ok: false, error: "fal status feed: not an Instatus summary" }
+    }
+    var out: Json[] = []
+    for entry in doc.rows("activeIncidents") {
+        mapped := mapEntry(entry, false)
+        if mapped.present() { out.push(mapped) }
+    }
+    for entry in doc.rows("activeMaintenances") {
+        if toUpper(entry.text("status")) == "NOTSTARTEDYET" { continue }
+        mapped := mapEntry(entry, true)
+        if mapped.present() { out.push(mapped) }
+    }
+    return Json { ok: true, incidents: out }
+}
+
+export func parseStatusFeed(body: string) Json[] {
+    res := parseStatusFeedResult(body)
+    return feedRows(res)
+}

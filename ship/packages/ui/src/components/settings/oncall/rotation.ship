@@ -1,0 +1,295 @@
+import { strings, textOr, nullable } from "../../records"
+import { utcDate, validDay } from "../../dates"
+import { now, isoMillis, localDateTimeIso, localTimeZone, wallMillis } from "std/time"
+import { finite, parseNumber } from "std/math"
+import { len, trim } from "std/str"
+import { includes, map } from "std/collections"
+import { testPattern } from "std/regex"
+import { encodeUrlComponent } from "std/url"
+
+export struct ScheduleUpdate {
+    method: string = ""
+    path: string = ""
+    body: string = ""
+    problem: string = ""
+}
+
+export func rotationDraft(row: Json) Json {
+    if row.text("id") == "" {
+        return Json {
+            name: "", timezone: textOr(localTimeZone(),"UTC"), rotationDays: "7",
+            handoffTime: "09:00", startDate: utcDate(now()), participantUserIds: [], enabled: true
+        }
+    }
+    ids := map(row.rows("participants"),(person: Json) => person.text("userId"))
+    return Json {
+        name: row.text("name"), timezone: row.text("timezone"), rotationDays: row.text("rotationDays"),
+        handoffTime: row.text("handoffTime"), startDate: row.text("startDate"), participantUserIds: ids, enabled: row.flag("enabled")
+    }
+}
+
+export func rotationPosition(ids: string[], userId: string) number {
+    for i, id := range ids { if id == userId { return i + 1 } }
+    return 0
+}
+
+// Keep the validation order and limits in client-core/on-call.ts. Shift preview,
+// DST transitions and cover precedence are always resolved by the server.
+export func rotationProblem(draft: Json) string {
+    name := trim(draft.text("name"))
+    if name == "" { return "A name is required." }
+    if len(name) > 80 { return "Name must be 80 characters or fewer." }
+    zone := draft.text("timezone")
+    if trim(zone) == "" || !finite(wallMillis(0,zone)) { return "Choose a valid time zone." }
+    if !testPattern("^([01][0-9]|2[0-3]):[0-5][0-9]$","",draft.text("handoffTime")) { return "The handover time must be HH:MM." }
+    if !validDay(draft.text("startDate")) { return "The start date must be a calendar date (YYYY-MM-DD)." }
+    days := parseNumber(draft.text("rotationDays"))
+    if !finite(days) || days % 1 != 0 || days < 1 || days > 31 { return "A shift must be between 1 and 31 days." }
+    ids := strings(draft.rows("participantUserIds"))
+    if ids.length == 0 { return "Add at least one person to the rotation." }
+    if ids.length > 60 { return "A rotation may have at most 60 people." }
+    var seen: string[] = []
+    for id in ids {
+        if includes(seen,id) { return "Each person may appear in the rotation once." }
+        seen.push(id)
+    }
+    return ""
+}
+
+export func saveRotation(id: string, draft: Json) ScheduleUpdate {
+    problem := rotationProblem(draft)
+    if problem != "" { return ScheduleUpdate { problem } }
+    path := "/on-call/schedules" + (id == "" ? "" : "/" + encodeUrlComponent(id))
+    payload := Json {
+        name: draft.text("name"), timezone: draft.text("timezone"), rotationDays: parseNumber(draft.text("rotationDays")),
+        handoffTime: draft.text("handoffTime"), startDate: draft.text("startDate"),
+        participantUserIds: strings(draft.rows("participantUserIds")), enabled: draft.flag("enabled")
+    }
+    return ScheduleUpdate { method: id == "" ? "POST" : "PATCH", path, body: payload.encode() }
+}
+
+export func saveCover(scheduleId: string, draft: Json) ScheduleUpdate {
+    userId := draft.text("userId")
+    if userId == "" { return ScheduleUpdate { problem: "Choose who is covering." } }
+    startsAt := localDateTimeIso(draft.text("startsAt"))
+    endsAt := localDateTimeIso(draft.text("endsAt"))
+    start := isoMillis(startsAt)
+    end := isoMillis(endsAt)
+    if startsAt == "" || endsAt == "" || !finite(start) || !finite(end) { return ScheduleUpdate { problem: "The cover needs a start and an end." } }
+    if end <= start { return ScheduleUpdate { problem: "The cover must end after it starts." } }
+    if end - start > 90 * 86400000 {
+        return ScheduleUpdate { problem: "A cover may run for at most 90 days. For anything longer, change the rotation." }
+    }
+    reason := nullable(draft.text("reason"))
+    if len(reason.asText()) > 200 { return ScheduleUpdate { problem: "The reason must be 200 characters or fewer." } }
+    body := Json { scheduleId, userId, startsAt, endsAt, reason }
+    return ScheduleUpdate { method: "POST", path: "/on-call/overrides", body: body.encode() }
+}
+
+export func deleteRotation(id: string) ScheduleUpdate {
+    return ScheduleUpdate { method: "DELETE", path: "/on-call/schedules/" + encodeUrlComponent(id) }
+}
+
+export func cancelCover(id: string) ScheduleUpdate {
+    return ScheduleUpdate { method: "DELETE", path: "/on-call/overrides/" + encodeUrlComponent(id) }
+}
+
+// Arranging or cancelling cover is available to members. Only administrators
+// may change the underlying rotation. Validate both paths before dispatch.
+export func scheduleAction(operation: string, id: string, fields: Json, write: bool) ScheduleUpdate {
+    if operation == "save" && write { return saveRotation(id,fields) }
+    if id != "" {
+        if operation == "cover" { return saveCover(id,fields) }
+        if operation == "cancel" { return cancelCover(id) }
+        if operation == "delete" && write { return deleteRotation(id) }
+    }
+    return ScheduleUpdate { problem: "You cannot perform this action." }
+}
+
+[cfg(test)]
+mod tests {
+    import { readJson } from "std/json"
+    import { assert, assertEq } from "std/testing"
+
+    func baseScheduleFixture() Json {
+        return Json {
+            name: "Ops \"primary\"",
+            timezone: "Europe/London",
+            rotationDays: 7,
+            handoffTime: "09:00",
+            startDate: "2027-04-10",
+            participantUserIds: ["ada", "lee"],
+            enabled: false,
+        }
+    }
+
+    func repeatChars(ch: string, count: number) string {
+        var out = ""
+        for i := 0; i < count; i++ {
+            out = out + ch
+        }
+        return out
+    }
+
+    [test]
+    func rotation_updates_retain_order_coerce_numeric_control_and_exclude_server_fields() {
+        sched := baseScheduleFixture()
+        id := "ops/primary"
+        row := sched.merge(Json {
+            id,
+            participants: [Json { userId: "ada" }, Json { userId: "lee" }],
+            createdAt: "2027-04-08",
+        })
+        draft := rotationDraft(row)
+        req := saveRotation(id, draft)
+        assertEq(req.method, "PATCH")
+        assertEq(req.path, "/on-call/schedules/ops%2Fprimary")
+        assert(readJson(req.body).equivalent(sched))
+
+        assertEq(rotationPosition(["ada", "lee"], "lee"), 2)
+        assertEq(rotationPosition(["ada", "lee"], "sam"), 0)
+        assertEq(saveRotation("", draft).method, "POST")
+        assertEq(deleteRotation(id).path, req.path)
+        assertEq(cancelCover("cover #2").path, "/on-call/overrides/cover%20%232")
+
+        emptyDraft := rotationDraft(Json {})
+        assertEq(emptyDraft.flag("enabled"), true)
+        assertEq(emptyDraft.text("rotationDays"), "7")
+        assertEq(emptyDraft.text("handoffTime"), "09:00")
+        assertEq(emptyDraft.rows("participantUserIds").length, 0)
+    }
+
+    [test]
+    func members_can_arrange_and_cancel_cover_without_rotation_write_permission() {
+        draft := baseScheduleFixture()
+        cover := Json { userId: "ada", startsAt: "2027-02-01T09:00", endsAt: "2027-02-03T09:00" }
+        assertEq(scheduleAction("save", "id", draft, false).path, "")
+        assertEq(scheduleAction("delete", "id", draft, false).path, "")
+        assertEq(scheduleAction("save", "id", draft, true).method, "PATCH")
+        assertEq(scheduleAction("delete", "id", draft, true).method, "DELETE")
+        assertEq(scheduleAction("cover", "id", cover, false).path, "/on-call/overrides")
+        assertEq(scheduleAction("cancel", "id", cover, false).path, "/on-call/overrides/id")
+        assertEq(scheduleAction("cancel", "", cover, true).path, "")
+        assertEq(scheduleAction("unknown", "id", cover, true).path, "")
+    }
+
+    [test]
+    func paired_settings_fixtures_match_oncall_schedule_and_cover_contracts() {
+        createdRow := Json {
+            name: "Staging primary",
+            timezone: "UTC",
+            rotationDays: 2,
+            handoffTime: "08:30",
+            startDate: "2027-01-10",
+            enabled: false,
+            id: "rotation",
+            participants: [Json { userId: "other" }, Json { userId: "test-profile" }],
+        }
+        createdReq := saveRotation("", rotationDraft(createdRow))
+        assertEq(createdReq.method, "POST")
+        assertEq(createdReq.path, "/on-call/schedules")
+        assert(readJson(createdReq.body).equivalent(Json {
+            name: "Staging primary",
+            timezone: "UTC",
+            rotationDays: 2,
+            handoffTime: "08:30",
+            startDate: "2027-01-10",
+            participantUserIds: ["other", "test-profile"],
+            enabled: false,
+        }))
+
+        editedRow := Json {
+            name: "Weekend primary",
+            timezone: "UTC",
+            rotationDays: 2,
+            handoffTime: "08:30",
+            startDate: "2027-01-10",
+            enabled: true,
+            id: "rotation",
+            participants: [Json { userId: "other" }, Json { userId: "test-profile" }],
+        }
+        editedReq := saveRotation("rotation", rotationDraft(editedRow))
+        assertEq(editedReq.method, "PATCH")
+        assertEq(editedReq.path, "/on-call/schedules/rotation")
+        assert(readJson(editedReq.body).equivalent(Json {
+            name: "Weekend primary",
+            timezone: "UTC",
+            rotationDays: 2,
+            handoffTime: "08:30",
+            startDate: "2027-01-10",
+            participantUserIds: ["other", "test-profile"],
+            enabled: true,
+        }))
+
+        coverInput := Json {
+            scheduleId: "rotation",
+            userId: "test-profile",
+            startsAt: "2027-01-10T09:00",
+            endsAt: "2027-01-10T13:30",
+            reason: null,
+        }
+        coverReq := saveCover("rotation", coverInput)
+        assertEq(coverReq.path, "/on-call/overrides")
+        expectedCover := coverInput.merge(Json {
+            startsAt: localDateTimeIso("2027-01-10T09:00"),
+            endsAt: localDateTimeIso("2027-01-10T13:30"),
+        })
+        assert(readJson(coverReq.body).equivalent(expectedCover))
+    }
+
+    [test]
+    func rotation_errors_agree_with_shared_editor_and_never_produce_write() {
+        sched := baseScheduleFixture()
+        var sixtyOne: string[] = []
+        for i := 0; i < 61; i++ {
+            sixtyOne.push("" + i)
+        }
+        var emptyIds: string[] = []
+        cases := [
+            Json { patch: Json { name: " " }, expected: "A name is required." },
+            Json { patch: Json { name: repeatChars("x", 81) }, expected: "Name must be 80 characters or fewer." },
+            Json { patch: Json { timezone: "Bad/Clock" }, expected: "Choose a valid time zone." },
+            Json { patch: Json { handoffTime: "24:01" }, expected: "The handover time must be HH:MM." },
+            Json { patch: Json { startDate: "not-a-day" }, expected: "The start date must be a calendar date (YYYY-MM-DD)." },
+            Json { patch: Json { rotationDays: 1.5 }, expected: "A shift must be between 1 and 31 days." },
+            Json { patch: Json { rotationDays: 0 }, expected: "A shift must be between 1 and 31 days." },
+            Json { patch: Json { rotationDays: 32 }, expected: "A shift must be between 1 and 31 days." },
+            Json { patch: Json { participantUserIds: emptyIds }, expected: "Add at least one person to the rotation." },
+            Json { patch: Json { participantUserIds: ["x", "x"] }, expected: "Each person may appear in the rotation once." },
+            Json { patch: Json { participantUserIds: sixtyOne }, expected: "A rotation may have at most 60 people." },
+        ]
+        for entry in cases {
+            draft := sched.merge(entry.get("patch"))
+            res := saveRotation("", draft)
+            assertEq(res.problem, entry.text("expected"))
+            assertEq(res.path, "")
+            assertEq(res.body, "")
+        }
+    }
+
+    [test]
+    func cover_windows_convert_local_times_reject_invalid_intervals_and_round_trip_reasons() {
+        draft := Json { userId: "lee", startsAt: "2027-03-27T09:00", endsAt: "2027-03-30T09:00" }
+        req := saveCover("ops", draft)
+        assertEq(req.path, "/on-call/overrides")
+        assert(readJson(req.body).equivalent(Json {
+            scheduleId: "ops",
+            userId: "lee",
+            startsAt: localDateTimeIso("2027-03-27T09:00"),
+            endsAt: localDateTimeIso("2027-03-30T09:00"),
+            reason: null,
+        }))
+
+        cases := [
+            Json { patch: Json { userId: "" }, expected: "Choose who is covering." },
+            Json { patch: Json { startsAt: "" }, expected: "The cover needs a start and an end." },
+            Json { patch: Json { endsAt: "2027-03-27T09:00" }, expected: "The cover must end after it starts." },
+            Json { patch: Json { endsAt: "2027-08-05T09:00" }, expected: "A cover may run for at most 90 days. For anything longer, change the rotation." },
+            Json { patch: Json { reason: repeatChars("a", 201) }, expected: "The reason must be 200 characters or fewer." },
+        ]
+        for entry in cases {
+            res := saveCover("ops", draft.merge(entry.get("patch")))
+            assertEq(res.problem, entry.text("expected"))
+        }
+    }
+}

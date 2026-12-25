@@ -1,0 +1,276 @@
+import { jsonValue } from "std/json"
+import { trim, split } from "std/str"
+import { testPattern } from "std/regex"
+import {
+    fieldString, fieldNumber, fieldBool,
+    tfStr, tfNum, tfBool, tfRef, tfList, tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+func makeTf(tfType: string, name: string, attributes: Json, importId: string, comments: string[]) Json {
+    var r = Json {
+        "type": tfType,
+        name,
+        attributes
+    }
+    if importId != "" { r = r.set("importId", jsonValue(importId)) }
+    if comments.length > 0 { r = r.set("comments", jsonValue(comments)) }
+    return Json { resource: r }
+}
+
+export func mapGcpTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    disp := resource.text("displayName")
+    extId := resource.text("externalId")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+
+    if rtId == "gcs-bucket" {
+        location := fieldString(fields, "location")
+        if name == "" || location == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name), location: tfStr(location) }
+        sc := fieldString(fields, "storageClass")
+        if sc != "" { attrs = attrs.set("storage_class", tfStr(sc)) }
+        pap := fieldString(fields, "publicAccessPrevention")
+        if pap != "" { attrs = attrs.set("public_access_prevention", tfStr(pap)) }
+        return makeTf("google_storage_bucket", name, attrs, extId != "" ? extId : name, [])
+    }
+
+    if rtId == "vpc-network" {
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        if fieldBool(fields, "autoCreateSubnetworks") {
+            attrs = attrs.set("auto_create_subnetworks", tfBool(true))
+        }
+        mtu := fieldNumber(fields, "mtu")
+        if mtu.kind() == "number" { attrs = attrs.set("mtu", tfNum(mtu.asNum())) }
+        return makeTf("google_compute_network", name, attrs, extId, [])
+    }
+
+    if rtId == "subnet" {
+        region := fieldString(fields, "region")
+        network := fieldString(fields, "network")
+        cidr := fieldString(fields, "ipCidrRange")
+        if name == "" || region == "" || network == "" || cidr == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            region: tfStr(region),
+            network: tfStr(network),
+            ip_cidr_range: tfStr(cidr)
+        }
+        if fieldBool(fields, "privateIpGoogleAccess") {
+            attrs = attrs.set("private_ip_google_access", tfBool(true))
+        }
+        purpose := fieldString(fields, "purpose")
+        if purpose != "" { attrs = attrs.set("purpose", tfStr(purpose)) }
+        stackType := fieldString(fields, "stackType")
+        if stackType != "" { attrs = attrs.set("stack_type", tfStr(stackType)) }
+        return makeTf("google_compute_subnetwork", name, attrs, extId, [])
+    }
+
+    if rtId == "gke-cluster" {
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name) }
+        loc := fieldString(fields, "location")
+        if loc != "" { attrs = attrs.set("location", tfStr(loc)) }
+        ver := fieldString(fields, "version")
+        if ver != "" { attrs = attrs.set("min_master_version", tfStr(ver)) }
+        net := fieldString(fields, "networkName")
+        if net != "" { attrs = attrs.set("network", tfStr(net)) }
+        sub := fieldString(fields, "subnetwork")
+        if sub != "" { attrs = attrs.set("subnetwork", tfStr(sub)) }
+        return makeTf("google_container_cluster", name, attrs, extId, [
+            "Node pool details are incomplete; import first and review the generated plan."
+        ])
+    }
+
+    if rtId == "pubsub-topic" {
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name) }
+        kms := fieldString(fields, "kmsKeyName")
+        if kms != "" { attrs = attrs.set("kms_key_name", tfStr(kms)) }
+        ret := fieldString(fields, "messageRetentionDuration")
+        if ret != "" { attrs = attrs.set("message_retention_duration", tfStr(ret)) }
+        return makeTf("google_pubsub_topic", name, attrs, extId, [])
+    }
+
+    if rtId == "cloud-dns-zone" {
+        dnsName := fieldString(fields, "dnsName")
+        if name == "" || dnsName == "" { return jsonValue(null) }
+        var attrs = Json { name: tfStr(name), dns_name: tfStr(dnsName) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        vis := fieldString(fields, "visibility")
+        if vis != "" { attrs = attrs.set("visibility", tfStr(vis)) }
+        return makeTf("google_dns_managed_zone", name, attrs, extId, [])
+    }
+
+    if rtId == "bigquery-dataset" {
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { dataset_id: tfStr(name) }
+        fn := fieldString(fields, "friendlyName")
+        if fn != "" { attrs = attrs.set("friendly_name", tfStr(fn)) }
+        loc := fieldString(fields, "location")
+        if loc != "" { attrs = attrs.set("location", tfStr(loc)) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        exp := fieldNumber(fields, "defaultTableExpirationMs")
+        if exp.kind() == "number" { attrs = attrs.set("default_table_expiration_ms", tfNum(exp.asNum())) }
+        return makeTf("google_bigquery_dataset", name, attrs, extId, [])
+    }
+
+    if rtId == "artifact-registry-repo" {
+        loc := fieldString(fields, "location")
+        fmtVal := fieldString(fields, "format")
+        if name == "" || loc == "" || fmtVal == "" { return jsonValue(null) }
+        var attrs = Json {
+            repository_id: tfStr(name),
+            location: tfStr(loc),
+            format: tfStr(fmtVal)
+        }
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        return makeTf("google_artifact_registry_repository", name, attrs, extId, [])
+    }
+
+    if rtId == "gcp-service-account" {
+        if name == "" { return jsonValue(null) }
+        var attrs = Json { account_id: tfStr(name) }
+        dn := fieldString(fields, "displayName")
+        if dn != "" { attrs = attrs.set("display_name", tfStr(dn)) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        impId := extId != "" ? extId : fieldString(fields, "email")
+        return makeTf("google_service_account", name, attrs, impId, [])
+    }
+
+    if rtId == "cloud-run-job" {
+        loc := fieldString(fields, "region")
+        image := fieldString(fields, "image")
+        if name == "" || loc == "" || image == "" { return jsonValue(null) }
+        var task = Json { containers: tfBlock(Json { image: tfStr(image) }) }
+        maxRet := fieldNumber(fields, "maxRetries")
+        if maxRet.kind() == "number" { task = task.set("max_retries", tfNum(maxRet.asNum())) }
+        timeoutSec := fieldNumber(fields, "timeoutSeconds")
+        if timeoutSec.kind() == "number" && timeoutSec.asNum() != 0 {
+            task = task.set("timeout", tfStr("" + timeoutSec.asNum() + "s"))
+        }
+        sa := fieldString(fields, "serviceAccount")
+        if sa != "" { task = task.set("service_account", tfStr(sa)) }
+        var execution = Json { template: tfBlock(task) }
+        tc := fieldNumber(fields, "taskCount")
+        if tc.kind() == "number" { execution = execution.set("task_count", tfNum(tc.asNum())) }
+        par := fieldNumber(fields, "parallelism")
+        if par.kind() == "number" && par.asNum() != 0 { execution = execution.set("parallelism", tfNum(par.asNum())) }
+        return makeTf(
+            "google_cloud_run_v2_job",
+            name,
+            Json {
+                name: tfStr(name),
+                location: tfStr(loc),
+                template: tfBlock(execution)
+            },
+            extId,
+            ["Only the first container's image is exported; env, secrets and resource limits are not."]
+        )
+    }
+
+    if rtId == "memorystore-valkey" {
+        loc := fieldString(fields, "region")
+        sc := fieldNumber(fields, "shardCount")
+        if name == "" || loc == "" || sc.kind() != "number" || sc.asNum() == 0 { return jsonValue(null) }
+        var attrs = Json {
+            instance_id: tfStr(name),
+            location: tfStr(loc),
+            shard_count: tfNum(sc.asNum())
+        }
+        rc := fieldNumber(fields, "replicaCount")
+        if rc.kind() == "number" { attrs = attrs.set("replica_count", tfNum(rc.asNum())) }
+        mode := fieldString(fields, "mode")
+        if mode != "" { attrs = attrs.set("mode", tfStr(mode)) }
+        nt := fieldString(fields, "nodeType")
+        if nt != "" { attrs = attrs.set("node_type", tfStr(nt)) }
+        ev := fieldString(fields, "engineVersion")
+        if ev != "" { attrs = attrs.set("engine_version", tfStr(ev)) }
+        am := fieldString(fields, "authorizationMode")
+        if am != "" { attrs = attrs.set("authorization_mode", tfStr(am)) }
+        te := fieldString(fields, "transitEncryptionMode")
+        if te != "" { attrs = attrs.set("transit_encryption_mode", tfStr(te)) }
+        attrs = attrs.set("deletion_protection_enabled", tfBool(fieldBool(fields, "deletionProtectionEnabled")))
+        net := fieldString(fields, "network")
+        if net != "" {
+            attrs = attrs.set("desired_auto_created_endpoints", tfBlock(Json {
+                network: tfRef("\"projects/${var.gcp_project}/global/networks/" + net + "\""),
+                project_id: tfRef("var.gcp_project")
+            }))
+        }
+        return makeTf("google_memorystore_instance", name, attrs, extId, [])
+    }
+
+    if rtId == "ssl-policy" {
+        if name == "" { return jsonValue(null) }
+        scope := fieldString(fields, "scope")
+        region := testPattern("^[a-z]+(-[a-z]+)+\\d+$", "", scope) ? scope : ""
+        var attrs = Json { name: tfStr(name) }
+        if region != "" { attrs = attrs.set("region", tfStr(region)) }
+        desc := fieldString(fields, "description")
+        if desc != "" { attrs = attrs.set("description", tfStr(desc)) }
+        prof := fieldString(fields, "profile")
+        if prof != "" { attrs = attrs.set("profile", tfStr(prof)) }
+        mtv := fieldString(fields, "minTlsVersion")
+        if mtv != "" { attrs = attrs.set("min_tls_version", tfStr(mtv)) }
+        pq := fieldString(fields, "postQuantumKeyExchange")
+        if pq != "" && pq != "DEFAULT" {
+            attrs = attrs.set("post_quantum_key_exchange", tfStr(pq))
+        }
+        var cfList: Json[] = []
+        for part in split(fieldString(fields, "customFeatures"), ",") {
+            t := trim(part)
+            if t != "" { cfList.push(tfStr(t)) }
+        }
+        if prof == "CUSTOM" && cfList.length > 0 {
+            attrs = attrs.set("custom_features", tfList(cfList))
+        }
+        tfType := region != "" ? "google_compute_region_ssl_policy" : "google_compute_ssl_policy"
+        impId := region != "" ? region + "/" + name : name
+        return makeTf(tfType, name, attrs, impId, [])
+    }
+
+    return jsonValue(null)
+}
+
+export func gcpTerraformExport() Json {
+    return Json {
+        provider: Json { name: "google", source: "hashicorp/google", version: "~> 7.0" },
+        providerConfig: Json {
+            credentials: tfRef("var.gcp_credentials"),
+            project: tfRef("var.gcp_project")
+        },
+        variables: [
+            Json {
+                name: "gcp_credentials",
+                description: "Google service account JSON credentials",
+                sensitive: true
+            },
+            Json {
+                name: "gcp_project",
+                description: "Google Cloud project ID"
+            }
+        ],
+        supportedResourceTypeIds: [
+            "gcs-bucket",
+            "vpc-network",
+            "subnet",
+            "gke-cluster",
+            "pubsub-topic",
+            "cloud-dns-zone",
+            "bigquery-dataset",
+            "artifact-registry-repo",
+            "gcp-service-account",
+            "cloud-run-job",
+            "memorystore-valkey",
+            "ssl-policy"
+        ]
+    }
+}

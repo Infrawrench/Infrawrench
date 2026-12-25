@@ -1,0 +1,25 @@
+import { finite, round } from "std/math"
+
+export func vcenterType() string { return "vsphere-vcenter" }
+export func datacenterType() string { return "vsphere-datacenter" }
+export func clusterType() string { return "vsphere-cluster" }
+export func hostType() string { return "vsphere-host" }
+export func vmType() string { return "vsphere-vm" }
+export func datastoreType() string { return "vsphere-datastore" }
+export func networkType() string { return "vsphere-network" }
+export func resourcePoolType() string { return "vsphere-resource-pool" }
+export func folderType() string { return "vsphere-folder" }
+export func libraryType() string { return "vsphere-content-library" }
+export func libraryItemType() string { return "vsphere-library-item" }
+export func tagCategoryType() string { return "vsphere-tag-category" }
+export func tagType() string { return "vsphere-tag" }
+export func customizationSpecType() string { return "vsphere-customization-spec" }
+
+export func gibBytes() number { return 1073741824 }
+
+export func toGib(bytesVal: Json) number {
+    if bytesVal.kind() != "number" { return 0 }
+    b := bytesVal.asNum()
+    if !finite(b) || b <= 0 { return 0 }
+    return round((b / gibBytes()) * 10) / 10
+}

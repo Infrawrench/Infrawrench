@@ -1,0 +1,144 @@
+import { jsonField, jsonSubArray, jsonSet } from "std/json"
+import { indexed, serviceLimit, setText, withItem } from "../services/form"
+import { pageButton, availableProbes, addComponent, reorderComponents, updatePage } from "./model"
+
+func ComponentRow(item: string, target: string, first: bool, last: bool, busy: bool, shift: (direction: number) => void, edit: (entry: string) => void) {
+    name := jsonField(item,"probeName")
+    id := jsonField(item,"probeId")
+    arrow := "rounded px-2 py-0.5 text-xs text-on-surface-secondary hover:text-on-surface disabled:opacity-30"
+    input := "w-full rounded-lg border border-border bg-surface-raised px-3 py-1.5 text-sm text-on-surface"
+    return (
+        <div class="flex flex-col gap-2 rounded-xl border border-border p-3">
+            <div class="flex items-center justify-between gap-2">
+                <span class="text-xs text-on-surface-tertiary">{name}</span>
+                <div class="flex items-center gap-1">
+                    <button ariaLabel={"Move " + name + " up"} disabled={busy || first} class={arrow} onClick={() => { shift(-1) }}><icon name="arrow-up" class="size-3" /></button>
+                    <button ariaLabel={"Move " + name + " down"} disabled={busy || last} class={arrow} onClick={() => { shift(1) }}><icon name="arrow-down" class="size-3" /></button>
+                    <button ariaLabel={"Remove " + name} disabled={busy} class="rounded px-2 py-0.5 text-xs text-on-surface-tertiary hover:text-danger" onClick={() => { shift(0) }}>Remove</button>
+                </div>
+            </div>
+            <div class="flex gap-2">
+                <div class="flex flex-col gap-1 min-w-0 flex-1">
+                    <span class="text-xs text-on-surface-tertiary">Public name</span>
+                    <input ariaLabel={"Public name for " + name} id={"status-label-" + id} disabled={busy} maxLength={serviceLimit(target,"maxLabelLength")} class={input}
+                        value={jsonField(item,"label")} placeholder={"Public name (default: " + name + ")"} onInput={(v: string) => { edit(setText(item,"label",v)) }} />
+                </div>
+                <div class="flex flex-col gap-1 min-w-0 flex-1">
+                    <span class="text-xs text-on-surface-tertiary">Group</span>
+                    <input ariaLabel={"Group for " + name} id={"status-group-" + id} disabled={busy} maxLength={serviceLimit(target,"maxGroupNameLength")} class={input}
+                        value={jsonField(item,"groupName")} placeholder="Group (optional)" onInput={(v: string) => { edit(setText(item,"groupName",v)) }} />
+                </div>
+            </div>
+        </div>
+    )
+}
+
+func PageFields(fields: string, target: string, busy: bool, change: (value: string) => void) {
+    input := "rounded-lg border border-border bg-surface-raised px-3 py-2 text-sm text-on-surface"
+    label := "text-xs font-medium text-on-surface-secondary"
+    rows := jsonSubArray(fields,"components")
+    available := availableProbes(jsonSubArray(target,"probes"),rows)
+    history := "Show " + jsonField(jsonField(target,"limits"),"historyDays") + "-day uptime history"
+    return (
+        <div class="flex flex-col gap-4">
+            <div class="flex flex-col gap-1">
+                <span class={label}>Title</span>
+                <input ariaLabel="Title" id="status-title" class={input} value={jsonField(fields,"title")} maxLength={serviceLimit(target,"maxTitleLength")}
+                    placeholder="Acme API status" disabled={busy} onInput={(v: string) => { change(setText(fields,"title",v)) }} />
+            </div>
+            <div class="flex flex-col gap-1">
+                <span class={label}>Description</span>
+                <textarea ariaLabel="Description" id="status-description" class={input + " h-[58px]"} rows={2} value={jsonField(fields,"description")} maxLength={serviceLimit(target,"maxDescriptionLength")}
+                    placeholder="Live status of the Acme public API and dashboard." disabled={busy} onInput={(v: string) => { change(setText(fields,"description",v)) }} />
+            </div>
+            <div class="flex flex-col gap-1">
+                <span class={label}>Support link</span>
+                <input ariaLabel="Support link" id="status-support" class={input} type="url" value={jsonField(fields,"supportUrl")}
+                    placeholder="https://acme.com/support" disabled={busy} onInput={(v: string) => { change(setText(fields,"supportUrl",v)) }} />
+            </div>
+            <div class="flex flex-col" role="group" ariaLabel="What to show">
+                <span class={label}>What to show</span>
+                <label class="flex items-center gap-2 text-sm text-on-surface">
+                    <input type="checkbox" class="size-[13px]" id="status-uptime" ariaLabel="Show 24-hour uptime percentages" disabled={busy} checked={jsonField(fields,"showUptime") == "true"}
+                        onChange={(v: bool) => { change(jsonSet(fields,"showUptime",v ? "true" : "false")) }} />
+                    <span>Show 24-hour uptime percentages</span>
+                </label>
+                <label class="mt-2 flex items-center gap-2 text-sm text-on-surface">
+                    <input type="checkbox" class="size-[13px]" id="status-history" ariaLabel={history} disabled={busy} checked={jsonField(fields,"showHistory") == "true"}
+                        onChange={(v: bool) => { change(jsonSet(fields,"showHistory",v ? "true" : "false")) }} />
+                    <span>{history}</span>
+                </label>
+            </div>
+            <div class="flex flex-col gap-2">
+                <div class="flex items-center justify-between gap-3">
+                    <span class={label}>Components</span>
+                    <select id="status-component" ariaLabel="Add a probe" class="rounded-lg border border-border bg-surface-raised px-2 py-1 text-xs text-on-surface disabled:opacity-50"
+                        disabled={busy || available.length == 0} value="" onChange={(id: string) => { change(addComponent(fields,available,id)) }}>
+                        <option value="">{available.length == 0 ? "All probes added" : "Add a probe…"}</option>
+                        {available.map((probe) => (<option value={jsonField(probe,"probeId")}>{jsonField(probe,"probeName")}</option>))}
+                    </select>
+                </div>
+                {rows.length == 0 ? (
+                    <span class="text-xs text-on-surface-faint whitespace-normal">A page with no components publishes nothing. Add the probes whose state you want visitors to see.</span>
+                ) : (
+                    <div class="flex flex-col gap-2">
+                        {indexed(rows).map((entry) => (
+                            <ComponentRow item={entry.data} first={entry.index == 0} last={entry.index == rows.length - 1} busy={busy} target={target}
+                                shift={(direction: number) => { change(reorderComponents(fields,entry.index,direction)) }}
+                                edit={(next: string) => { change(withItem(fields,"components",entry.index,next)) }} />
+                        ))}
+                    </div>
+                )}
+                <span class="text-xs text-on-surface-faint whitespace-normal">Visitors see the public name and the current state. Probe URLs, accounts and error detail are never published.</span>
+            </div>
+        </div>
+    )
+}
+
+export func StatusPageEditor(org: string, token: string, instance: string, target: string, write: bool, changeBusy: (busy: bool) => void, finish: (refresh: bool) => void) {
+    var current = ""
+    var fields = ""
+    var issue = ""
+    var saving = false
+    action := jsonField(target,"action")
+    form := action == "edit" || action == "new"
+    title := action == "edit" ? "Edit status page" : action == "new" ? "New status page" : action == "delete" ? "Delete status page" : action == "publish" ? "Publish status page" : "New link"
+    submit := action == "edit" ? "Save changes" : action == "new" ? "Create page" : action == "delete" ? "Delete" : action == "publish" ? "Publish" : "New link"
+    if current != instance {
+        current = instance
+        fields = jsonField(target,"fields")
+        issue = ""
+        saving = false
+    }
+    return (
+        <div role="dialog" ariaLabel={title} ariaModal class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center">
+            <div class="absolute inset-0" onClick={() => { if !saving { finish(false) } }} />
+            <div class={(form ? "w-[672px]" : "w-[448px]") + " max-h-85/100 max-w-90/100 flex flex-col gap-4 overflow-y-auto rounded-2xl border border-border bg-surface p-5 shadow-xl"}>
+                <h2 class="text-sm font-semibold text-on-surface">{title}</h2>
+                {form ? (
+                    <PageFields fields={fields} target={target} busy={saving} change={(value: string) => { fields = value; issue = "" }} />
+                ) : (<span class="text-sm text-on-surface-secondary whitespace-normal">{jsonField(target,"message")}</span>)}
+                {issue != "" ? (<span class="text-sm text-danger whitespace-normal" role="alert">{issue}</span>) : null}
+                <div class="flex justify-end gap-2">
+                    <button disabled={saving} class="rounded-lg px-3 py-1.5 text-sm text-on-surface-secondary hover:text-on-surface" onClick={() => { finish(false) }}>Cancel</button>
+                    <button class={form ? pageButton() : "rounded-lg bg-red-600 px-3 py-1.5 text-sm text-white disabled:opacity-50"} disabled={!write || saving}
+                        onClick={() => {
+                            if !write || saving { return }
+                            saved := fields
+                            saving = true
+                            issue = ""
+                            changeBusy(true)
+                            spawn (() => {
+                                response := updatePage(org,token,target,saved)
+                                if instance != current { return }
+                                saving = false
+                                changeBusy(false)
+                                issue = jsonField(response,"error")
+                                if issue == "" { finish(true) }
+                            })()
+                        }}>{saving ? "Saving…" : submit}</button>
+                </div>
+            </div>
+        </div>
+    )
+}

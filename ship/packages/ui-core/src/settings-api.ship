@@ -1,0 +1,122 @@
+import { encodeUrlComponent } from "std/url"
+import { httpDelete, httpResponse, httpGet, httpPatch, httpPost, httpPut } from "std/http"
+import { parseNumber } from "std/math"
+import { cloudBaseUrl } from "./index"
+import { readJson, jsonField, jsonQuote } from "std/json"
+import { startsWith, containsText, splitOrEmpty, trim } from "std/str"
+
+export func jsonEscape(s: string) string {
+    var escaped = ""
+    for ch in splitOrEmpty(trim(s), "") {
+        if ch == "\\" { escaped = escaped + "\\\\" } else if ch == "\"" { escaped = escaped + "\\\"" } else if ch == "\n" { escaped = escaped + "\\n" } else if ch == "\r" { escaped = escaped + "\\r" } else if ch == "\t" { escaped = escaped + "\\t" } else { escaped = escaped + ch }
+    }
+    return escaped
+}
+
+export func loadVisibilityOptions(oid: string, tok: string) string {
+    scopes := loadSettingsRawJson(oid,tok,"/cost-visibility")
+    if jsonField(scopes,"scopes") == "" { return "" }
+    var payload = "{\"scopes\":" + jsonField(scopes,"scopes")
+    for path in ["/team/roles","/team/members","/api-keys","/cost-centres","/accounts","/saved-cost-filters"] {
+        rows := trim(loadSettingsRawJson(oid,tok,path))
+        if rows != "" && splitOrEmpty(rows,"[")[0] == "" {
+            payload = payload + ",\"" + path + "\":" + rows
+        }
+    }
+    return payload + "}"
+}
+
+// Mobile devices belong to the signed-in user. All other notification
+// endpoints are scoped to the current organization.
+export func notificationRequest(oid: string, tok: string, method: string, path: string, body: string) string {
+    if oid == "" || tok == "" { return Json { "error": "Sign in and pick an organization to continue." }.encode() }
+    device := path == "/api/push/devices" || startsWith(path,"/api/push/devices/")
+    base := device ? cloudBaseUrl() : cloudBaseUrl() + "/api/org/" + encodeUrlComponent(oid)
+    response := httpResponse(method,base + path,tok,body,"{}",60)
+    status := parseNumber(jsonField(response,"status"))
+    data := jsonField(response,"body")
+    if status >= 200 && status < 300 {
+        if data == "" && method != "GET" { return Json { ok: true }.encode() }
+        if data != "" && readJson(data).present() { return data }
+    }
+    var problem = jsonField(data,"error")
+    if problem == "" { problem = jsonField(data,"message") }
+    if problem == "" { problem = jsonField(response,"error") }
+    if problem == "" { problem = method == "GET" ? "Failed to load notification settings." : "Couldn’t confirm the notification change." }
+    return Json { "error": problem }.encode()
+}
+
+export func loadNotificationData(oid: string, tok: string, view: string) string {
+    var paths = ["/slack/status"]
+    if view == "Microsoft Teams" { paths = ["/msteams/status"] }
+    if view == "Email" { paths = ["/alert-email/settings"] }
+    if view == "Mobile app" { paths = ["/push/preferences", "/api/push/devices", "/push/recipients"] }
+    if view == "SMS & voice" { paths = ["/twilio", "/twilio/recipients"] }
+    if view == "Routing" { paths = ["/alert-rules","/alert-rules/deliveries?limit=20","/paging-providers/destinations"] }
+    if view == "Event subscriptions" { paths = ["/event-subscriptions", "/event-subscriptions/catalog", "/event-subscriptions/options"] }
+    if view == "Alerts & digest" { paths = ["/changes/alert-settings", "/expiring/settings", "/extended-support/settings", "/quotas/settings", "/digest", "/digest/recipients", "/accounts"] }
+    var payload = Json {}
+    for path in paths {
+        item := readJson(notificationRequest(oid,tok,"GET",path,""))
+        if item.text("error") != "" {
+            // Members can configure their own push preferences without roster access.
+            // Each alert category has independent read permissions.
+            if view == "Routing" && path == "/alert-rules" { return item.encode() }
+            if path != "/push/recipients" && view != "Alerts & digest" && view != "Routing" { return item.encode() }
+        } else {
+            payload = payload.set(path,item)
+        }
+    }
+    return payload.encode()
+}
+
+export func loadAllocationOptions(oid: string, tok: string, edit: bool) string {
+    var data = "{"
+    for key in ["account", "provider", "service", "tag-keys", "virtual-tag-keys"] {
+        if edit || key == "account" || key == "provider" {
+            response := loadSettingsRawJson(oid,tok,"/costs/dimensions?dimension=" + key)
+            values := jsonField(response,"values")
+            data = data + (data == "{" ? "" : ",") + jsonQuote(key) + ":" + (values == "" ? "[]" : values)
+        }
+    }
+    return data + "}"
+}
+
+export func loadSettingsRawJson(activeOrgId: string, bearerToken: string, apiPath: string) string {
+    if activeOrgId == "" || bearerToken == "" {
+        return ""
+    }
+    url := containsText(apiPath, "/api/") ? (cloudBaseUrl() + apiPath) : (cloudBaseUrl() + "/api/org/" + activeOrgId + apiPath)
+    return httpGet(url, bearerToken)
+}
+
+export func settingsApiPost(activeOrgId: string, bearerToken: string, apiPath: string, bodyJson: string) string {
+    if activeOrgId == "" || bearerToken == "" {
+        return ""
+    }
+    return httpPost(cloudBaseUrl() + "/api/org/" + activeOrgId + apiPath, bearerToken, bodyJson)
+}
+
+export func settingsApiPut(activeOrgId: string, bearerToken: string, apiPath: string, bodyJson: string) string {
+    if activeOrgId == "" || bearerToken == "" {
+        return ""
+    }
+    return httpPut(cloudBaseUrl() + "/api/org/" + activeOrgId + apiPath, bearerToken, bodyJson)
+}
+
+export func settingsApiPatch(activeOrgId: string, bearerToken: string, apiPath: string, bodyJson: string) string {
+    if activeOrgId == "" || bearerToken == "" {
+        return ""
+    }
+    return httpPatch(cloudBaseUrl() + "/api/org/" + activeOrgId + apiPath, bearerToken, bodyJson)
+}
+
+export func settingsApiDelete(activeOrgId: string, bearerToken: string, apiPath: string) string {
+    if activeOrgId == "" || bearerToken == "" {
+        return ""
+    }
+    if splitOrEmpty(apiPath,"/api/push/devices/").length == 2 && splitOrEmpty(apiPath,"/api/push/devices/")[0] == "" {
+        return httpDelete(cloudBaseUrl() + apiPath,bearerToken)
+    }
+    return httpDelete(cloudBaseUrl() + "/api/org/" + activeOrgId + apiPath, bearerToken)
+}

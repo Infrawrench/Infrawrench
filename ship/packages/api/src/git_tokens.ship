@@ -1,0 +1,150 @@
+import { get as envGet } from "std/env"
+import { hmacSha256Raw } from "std/crypto"
+import { utf8 } from "std/bytes"
+import { floor, parseNumber } from "std/math"
+import { testPattern } from "std/regex"
+import { encodeUrlComponent } from "std/url"
+import { indexOf, join, len, replace, split, startsWith, stripPrefix, substring, toLower } from "std/str"
+import { jsonValue } from "std/json"
+import { BranchWork } from "@infrawrench/ship-providers/agents/commands/branch"
+import { ApiServices } from "./types"
+import { currentUnixSec, isoAt } from "./auth"
+import { findRow, rowsOrLog } from "./found"
+import { gitForgeBase } from "./git_forge"
+
+// Short-lived credentials for the organization's own Git hosting, and the
+// branch pages an agent can work on.
+
+const LONGEST_SEC = 21600
+
+export struct JobToken {
+    token: string
+    problem: string
+}
+
+func urlText(base64: string) string { return replace(replace(replace(base64, "+", "-"), "/", "_"), "=", "") }
+
+func refFits(ref: string) bool {
+    return len(ref) <= 200 && testPattern("^refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]*$", "", ref) && !testPattern("[.][.]|/[.]|//|[.]lock$|[/.]$", "", ref)
+}
+
+func refused(problem: string) JobToken { return JobToken { token: "", problem } }
+
+func signed(services: ApiServices, repositoryId: string, purpose: string, access: string, only: Json, lastsSec: number) JobToken {
+    given := envGet("GIT_JOB_TOKEN_KEY")
+    key := given != null ? given : ""
+    if len(key) < 32 { return refused("This server cannot read ombud.io repositories for CI: GIT_JOB_TOKEN_KEY is not set.") }
+    if repositoryId == "" || len(repositoryId) > 200 || purpose == "" || len(purpose) > 200 { return refused("A git job token names a repository and what it is for.") }
+    if lastsSec <= 0 || lastsSec > LONGEST_SEC { return refused("A git job token expires within the next six hours.") }
+    claims := Json { v: 1, repo: repositoryId, access, run: purpose, exp: floor(currentUnixSec(services)) + lastsSec }.merge(only)
+    payload := urlText(utf8(claims.encode()).base64())
+    return JobToken { token: "iwj_" + payload + "." + urlText(hmacSha256Raw(utf8(key), utf8("infrawrench git job token v1\n" + payload)).base64()), problem: "" }
+}
+
+// A token that pushes one branch of one repository. `purpose` says what for.
+export func branchToken(services: ApiServices, repositoryId: string, purpose: string, ref: string, lastsSec: number) JobToken {
+    return refFits(ref) ? signed(services, repositoryId, purpose, "write", Json { ref }, lastsSec) : refused("A git job token's ref is a branch's full ref name.")
+}
+
+// A token that only reads one repository, for a clone.
+export func readToken(services: ApiServices, repositoryId: string, purpose: string, lastsSec: number) JobToken {
+    return signed(services, repositoryId, purpose, "read", Json {}, lastsSec)
+}
+
+// A token for one Terraform workspace's state and plans: "read" locks and
+// reads, "write" also writes. It opens nothing of the repository.
+export func workspaceToken(services: ApiServices, repositoryId: string, purpose: string, workspaceId: string, access: string, lastsSec: number) JobToken {
+    return workspaceId != "" && len(workspaceId) <= 200 ? signed(services, repositoryId, purpose, access, Json { ws: workspaceId }, lastsSec) : refused("A git job token's workspace is a workspace id.")
+}
+
+export func isCommit(sha: string) bool { return testPattern("^[0-9a-f]{40}$", "", sha) }
+
+// A token that reads one commit's secret files and nothing else.
+export func secretFilesToken(services: ApiServices, repositoryId: string, purpose: string, sha: string, lastsSec: number) JobToken {
+    return isCommit(sha) ? signed(services, repositoryId, purpose, "read", Json { sf: sha }, lastsSec) : refused("A git job token's secret files claim is a full commit id.")
+}
+
+// A link to one commit's source archive, good for ten minutes: {url} or
+// {problem}. Whoever follows it sends nothing of its own, so the token is in
+// the link and reads nothing else.
+export func archiveLink(services: ApiServices, repositoryId: string, repo: string, sha: string, purpose: string) Json {
+    if !isCommit(sha) { return Json { problem: "That is not a commit." } }
+    given := signed(services, repositoryId, purpose, "read", Json { sha }, 600)
+    return given.problem != "" ? Json { problem: given.problem } : Json { url: gitForgeBase() + "/" + repoPath(repo) + "/archive/" + sha + ".tar.gz?token=" + encodeUrlComponent(given.token) }
+}
+
+export func repoPath(repo: string) string {
+    var parts: string[] = []
+    for part in split(repo, "/") { parts.push(encodeUrlComponent(part)) }
+    return join(parts, "/")
+}
+
+// Whether an address is on the organization's own Git hosting.
+export func onForge(url: string) bool {
+    return startsWith(url, gitForgeBase() + "/") || startsWith(toLower(url), "https://git.infrawrench.com/")
+}
+
+export struct Work {
+    repositoryId: string
+    pageId: string
+    ref: string
+    cloneUrl: string
+    page: BranchWork
+}
+
+const COLUMNS = "SELECT r.id AS repository_id, r.name AS repository_name, r.archived, n.slug, p.issue_id, p.head_repository_id, p.head_ref, i.title, i.body, i.state, i.is_pull_request"
+
+func isOn(row: Json, column: string) bool { return row.flag(column) || row.num(column) == 1 }
+
+func workOf(row: Json) Work | null {
+    if !row.present() || !isOn(row, "is_pull_request") || row.text("state") != "open" || isOn(row, "archived") { return null }
+    if row.text("head_repository_id") != row.text("repository_id") { return null }
+    branch := stripPrefix(row.text("head_ref"), "refs/heads/")
+    owner := row.text("slug")
+    repo := row.text("repository_name")
+    var parts: string[] = []
+    for part in split(branch, "/") { parts.push(encodeUrlComponent(part)) }
+    base := gitForgeBase() + "/" + encodeUrlComponent(owner) + "/" + encodeUrlComponent(repo)
+    return Work {
+        repositoryId: row.text("repository_id"),
+        pageId: row.text("issue_id"),
+        ref: "refs/heads/" + branch,
+        cloneUrl: base + ".git",
+        page: BranchWork { owner, repo, key: branch, branch, title: row.text("title"), body: row.text("body"), pageUrl: base + "/branches/" + join(parts, "/"), forgeOrigin: gitForgeBase() }
+    }
+}
+
+// The open page of a branch: "branch", or "branch~2" for its second page.
+export func branchWork(services: ApiServices, orgId: string, owner: string, repo: string, key: string) Work | null {
+    if !testPattern("^[A-Za-z0-9._-]{1,100}$", "", owner) || !testPattern("^[A-Za-z0-9._-]{1,100}$", "", repo) || key == "" || len(key) > 512 { return null }
+    numbered := testPattern("~[1-9][0-9]{0,8}$", "", key)
+    at := indexOf(key, "~")
+    branch := numbered ? substring(key, 0, at) : key
+    if branch == "" || testPattern("[:~]", "", branch) || (numbered && testPattern("~", "", substring(key, at + 1, len(key)))) { return null }
+    pages := rowsOrLog(services.db, "agents", COLUMNS + " FROM git_repositories r JOIN git_namespaces n ON n.id = r.namespace_id JOIN git_pull_requests p ON p.repository_id = r.id JOIN git_issues i ON i.id = p.issue_id WHERE n.slug_lower = $1 AND n.kind = 'org' AND n.organization_id = $2 AND r.name_lower = $3 AND p.head_repository_id = r.id AND p.head_ref = $4 ORDER BY i.number", [
+        jsonValue(toLower(owner)), jsonValue(orgId), jsonValue(toLower(repo)), jsonValue(branch)
+    ])
+    if pages.length == 0 { return null }
+    if numbered {
+        wanted := parseNumber(substring(key, at + 1, len(key)))
+        return wanted <= pages.length ? workOf(pages[wanted - 1]) : null
+    }
+    var pick = pages[pages.length - 1]
+    for page in pages { if page.text("state") == "open" { pick = page } }
+    return workOf(pick)
+}
+
+export func recordWork(services: ApiServices, work: Work, orgId: string, sessionId: string, userId: string) bool {
+    now := jsonValue(isoAt(currentUnixSec(services)))
+    kept := findRow(services.db, "INSERT INTO git_agent_links (pull_request_id, repository_id, kind, display_name, external_refs, connected_by_user_id, created_at, updated_at) VALUES ($1, $2, 'infrawrench', 'Infrawrench agent', $3, $4, $5, $6) ON CONFLICT (pull_request_id) DO UPDATE SET kind = excluded.kind, display_name = excluded.display_name, external_refs = excluded.external_refs, t3_environment_id = NULL, connected_by_user_id = excluded.connected_by_user_id, updated_at = excluded.updated_at RETURNING pull_request_id", [
+        jsonValue(work.pageId), jsonValue(work.repositoryId), jsonValue(Json { sessionId, organizationId: orgId }.encode()), userId != "" ? jsonValue(userId) : jsonValue(null), now, now
+    ])
+    return kept.row.text("pull_request_id") != ""
+}
+
+export func sessionWork(services: ApiServices, orgId: string, sessionId: string) Work | null {
+    found := findRow(services.db, COLUMNS + " FROM git_agent_links l JOIN git_pull_requests p ON p.issue_id = l.pull_request_id JOIN git_issues i ON i.id = p.issue_id JOIN git_repositories r ON r.id = p.repository_id JOIN git_namespaces n ON n.id = r.namespace_id WHERE l.kind = 'infrawrench' AND l.external_refs ->> 'sessionId' = $1 AND l.external_refs ->> 'organizationId' = $2 AND n.kind = 'org' AND n.organization_id = $3 LIMIT 1", [
+        jsonValue(sessionId), jsonValue(orgId), jsonValue(orgId)
+    ])
+    return workOf(found.row)
+}

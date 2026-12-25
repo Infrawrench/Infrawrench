@@ -1,0 +1,276 @@
+import { includes } from "std/collections"
+import { uuid } from "std/crypto"
+import { HttpReply, httpJson } from "std/http"
+import { jsonValue } from "std/json"
+import { join, trim } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { Ask, askForApproval, cameFrom, closeAsk, expiryText } from "./approvals"
+import { currentMillis, hasPermission, jsonColumn, recordAuditEvent, stringsOf, timeOrNull } from "./auth"
+import { broken, findRow, findRows, refusal } from "./found"
+import { firstOf, listIssue, objectIssue, textIssue, wholeIssue } from "./first_issue"
+import { allPermissions, grants } from "./permissions"
+
+// Break-glass: asking for more Infrawrench permissions than your role has, for
+// a while. Somebody else has to agree, and can only give what they hold.
+
+const TIMEOUT_MINUTES = 60
+const LEAST_MINUTES = 5
+const MOST_MINUTES = 480
+const DECIDED = "This request has already been decided or has expired."
+
+func none() Json { return jsonValue(null) }
+
+func nowOf(ctx: RouteContext) string { return isoFromMillis(currentMillis(ctx.services)) }
+
+func millisIn(row: Json, column: string) number { return isoMillis(timeOrNull(row, column).asText()) }
+
+func isLive(row: Json, now: number) bool {
+    if row.text("status") != "approved" || row.text("revoked_at") != "" || row.text("granted_at") == "" || row.text("grant_expires_at") == "" { return false }
+    return millisIn(row, "granted_at") <= now && now < millisIn(row, "grant_expires_at")
+}
+
+func wire(row: Json, now: number) Json {
+    return Json {
+        id: row.text("id"), userId: row.text("user_id"), userName: row.get("user_name"), permissions: stringsOf(jsonColumn(row, "permissions")), reason: row.text("reason"), durationMinutes: row.num("duration_minutes"),
+        status: row.text("status"), expiresAt: timeOrNull(row, "expires_at"), decidedAt: timeOrNull(row, "decided_at"), decidedByUserId: row.get("decided_by_user_id"), decidedByName: row.get("decided_by_name"),
+        decisionNote: row.get("decision_note"), grantedAt: timeOrNull(row, "granted_at"), grantExpiresAt: timeOrNull(row, "grant_expires_at"), revokedAt: timeOrNull(row, "revoked_at"), revokedByName: row.get("revoked_by_name"),
+        active: isLive(row, now), createdAt: timeOrNull(row, "created_at")
+    }
+}
+
+export func callerName(ctx: RouteContext) string {
+    row := findRow(ctx.db, "SELECT display_name, email FROM users WHERE id = $1", [jsonValue(ctx.principal.userId)]).row
+    return row.get("display_name").present() ? row.text("display_name") : row.text("email")
+}
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : none() }
+
+func titleOf(name: string) string { return (name != "" ? name : "A member") + " is requesting elevated access" }
+
+struct Known {
+    row: Json
+    reply: HttpReply | null
+}
+
+func requestOf(ctx: RouteContext) Known {
+    if ctx.principal.userId == "" { return Known { row: Json {}, reply: jsonError(401, "Unauthorized") } }
+    found := findRow(ctx.db, "SELECT * FROM access_requests WHERE organization_id = $1 AND id = $2", [jsonValue(paramOf(ctx, "orgId")), jsonValue(paramOf(ctx, "requestId"))])
+    if found.problem != "" { return Known { row: Json {}, reply: refusal(broken("[break-glass]", found.problem)) } }
+    return Known { row: found.row, reply: found.row.present() ? null : jsonError(404, "Not found") }
+}
+
+func audited(ctx: RouteContext, action: string, id: string, details: Json) void {
+    recordAuditEvent(ctx.services, paramOf(ctx, "orgId"), ctx.principal, "access_request." + action, "access-request", id, details)
+}
+
+func listAll(ctx: RouteContext) HttpReply {
+    status := ctx.req.queryParam("status")
+    if status != "" && !includes(["pending", "approved", "denied", "expired"], status) { return jsonError(400, "status must be one of: pending, approved, denied, expired") }
+    var where = "organization_id = $1"
+    var args = [jsonValue(paramOf(ctx, "orgId"))]
+    if status != "" {
+        args.push(jsonValue(status))
+        where = where + " AND status = $" + args.length
+    }
+    if ctx.req.queryParam("mine") == "1" && ctx.principal.userId != "" {
+        args.push(jsonValue(ctx.principal.userId))
+        where = where + " AND user_id = $" + args.length
+    }
+    rows := findRows(ctx.db, "SELECT * FROM access_requests WHERE " + where + " ORDER BY created_at DESC LIMIT 50", args)
+    if rows.problem != "" { return refusal(broken("[break-glass]", rows.problem)) }
+    now := currentMillis(ctx.services)
+    var out: Json[] = []
+    for row in rows.rows {
+        if status == "pending" && millisIn(row, "expires_at") <= now { continue }
+        if ctx.req.queryParam("active") == "1" && !isLive(row, now) { continue }
+        out.push(wire(row, now))
+    }
+    return httpJson(200, jsonValue(out), Json {})
+}
+
+func create(ctx: RouteContext) HttpReply {
+    orgId := paramOf(ctx, "orgId")
+    if ctx.principal.userId == "" { return jsonError(401, "Unauthorized") }
+    body := ctx.bodyJson.exists() ? ctx.bodyJson : none()
+    asked := body.get("permissions")
+    var issues = [objectIssue(body, ["permissions", "reason", "durationMinutes"])]
+    if issues[0] == "" {
+        issues.push(listIssue(asked, 0))
+        for one in asked.kind() == "array" ? asked.list() : [] { issues.push(textIssue(one, true, 1, 0)) }
+        issues.push(listIssue(asked, 1))
+        if asked.kind() == "array" && asked.list().length > 50 { issues.push("Array must contain at most 50 element(s)") }
+        issues.push(textIssue(body.get("reason"), true, 10, 2000))
+        issues.push(body.get("durationMinutes").exists() ? wholeIssue(body.get("durationMinutes"), LEAST_MINUTES, MOST_MINUTES) : "Required")
+    }
+    wrong := firstOf(issues)
+    if wrong != "" { return jsonError(400, wrong) }
+    var permissions: string[] = []
+    for one in stringsOf(asked) { if trim(one) != "" && !includes(permissions, trim(one)) { permissions.push(trim(one)) } }
+    if permissions.length == 0 { return jsonError(400, "Ask for at least one permission.") }
+    reason := trim(body.text("reason"))
+    if reason.length < 10 { return jsonError(400, "Give a reason of at least 10 characters; an unexplained elevation is not auditable.") }
+    var held = true
+    for one in permissions { if !grants(ctx.principal.permissions, one) { held = false } }
+    if held { return jsonError(400, "Your role already grants every permission in this request.") }
+    minutes := body.num("durationMinutes")
+    now := currentMillis(ctx.services)
+    id := uuid()
+    name := callerName(ctx)
+    expiresAt := isoFromMillis(now + TIMEOUT_MINUTES * 60000)
+    saved := findRow(
+        ctx.db,
+        "INSERT INTO access_requests (id, organization_id, user_id, user_name, permissions, reason, duration_minutes, status, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8, $9) RETURNING *",
+        [jsonValue(id), jsonValue(orgId), jsonValue(ctx.principal.userId), orNull(name), jsonValue(jsonValue(permissions).encode()), jsonValue(reason), jsonValue(minutes), jsonValue(expiresAt), jsonValue(isoFromMillis(now))]
+    )
+    if saved.problem != "" { return refusal(broken("[break-glass]", saved.problem)) }
+    who := name != "" ? name : "A member"
+    expiry := expiryText(expiresAt, TIMEOUT_MINUTES)
+    askForApproval(ctx.services, Ask {
+        orgId, kind: "access", id, title: titleOf(name), message: reason,
+        lines: ["Permissions: " + join(permissions, ", "), "Duration if granted: " + minutes + " minutes", "Timeout: " + expiry + "; no decision counts as a denial."],
+        context: permissions.length + (permissions.length == 1 ? " permission" : " permissions") + " · " + minutes + "m · " + expiry, page: "/settings/access-requests",
+        push: Json { type: "access_request", orgId, requestId: id, requestedByName: who, durationMinutes: minutes },
+        slackLead: "*" + who + "* is asking for `" + join(permissions, "`, `") + "` for " + minutes + " minutes.", teamsLead: who + " is asking for " + join(permissions, ", ") + " for " + minutes + " minutes."
+    })
+    audited(ctx, "create", id, Json { permissions, durationMinutes: minutes, reason })
+    return httpJson(201, wire(saved.row, now), Json {})
+}
+
+func decide(ctx: RouteContext, decision: string) HttpReply {
+    if ctx.principal.userId == "" { return jsonError(401, "Unauthorized") }
+    body := ctx.bodyJson.present() ? ctx.bodyJson : Json {}
+    wrong := firstOf([objectIssue(body, ["note"]), textIssue(body.get("note"), false, 0, 1000)])
+    if wrong != "" { return jsonError(400, wrong) }
+    known := requestOf(ctx)
+    if known.reply != null { return known.reply }
+    row := known.row
+    if row.text("user_id") == ctx.principal.userId { return httpJson(403, Json { error: "You cannot decide your own access request; that is the whole point of the approval.", code: "self_approval" }, Json {}) }
+    permissions := stringsOf(jsonColumn(row, "permissions"))
+    if decision == "approved" {
+        var missing: string[] = []
+        for one in permissions { if !grants(ctx.principal.permissions, one) { missing.push(one) } }
+        if missing.length > 0 { return httpJson(403, Json { error: "You cannot grant permissions you do not hold yourself: " + join(missing, ", ") + ".", code: "exceeds_approver", missing }, Json {}) }
+    }
+    orgId := paramOf(ctx, "orgId")
+    now := currentMillis(ctx.services)
+    stamp := jsonValue(isoFromMillis(now))
+    name := callerName(ctx)
+    via := cameFrom(ctx) == "Slack" ? "Slack" : "the web app"
+    if millisIn(row, "expires_at") <= now {
+        late := findRow(ctx.db, "UPDATE access_requests SET status = 'expired', decided_at = $2 WHERE id = $1 AND status = 'pending' RETURNING *", [row.get("id"), stamp])
+        if late.row.present() { _closed := spawn closeAsk(ctx.services, orgId, "access", row.text("id"), titleOf(row.text("user_name")), row.text("reason"), "expired", name, via) }
+        return jsonError(409, DECIDED)
+    }
+    approved := decision == "approved"
+    // Only the first decision counts, and none after the time is up.
+    saved := findRow(
+        ctx.db,
+        "UPDATE access_requests SET status = $2, decided_at = $3, decided_by_user_id = $4, decided_by_name = $5, decision_note = $6, granted_at = $7, grant_expires_at = $8 WHERE id = $1 AND status = 'pending' AND expires_at > $3 RETURNING *",
+        [row.get("id"), jsonValue(decision), stamp, jsonValue(ctx.principal.userId), orNull(name), orNull(trim(body.text("note"))), approved ? stamp : none(), approved ? jsonValue(isoFromMillis(now + row.num("duration_minutes") * 60000)) : none()]
+    )
+    if saved.problem != "" { return refusal(broken("[break-glass]", saved.problem)) }
+    if !saved.row.present() { return jsonError(409, DECIDED) }
+    _closed := spawn closeAsk(ctx.services, orgId, "access", row.text("id"), titleOf(row.text("user_name")), row.text("reason"), decision, name, via)
+    out := wire(saved.row, now)
+    var details = Json { requesterUserId: out.get("userId"), permissions, durationMinutes: out.get("durationMinutes"), grantExpiresAt: out.get("grantExpiresAt") }
+    if out.text("decisionNote") != "" { details = details.set("note", out.get("decisionNote")) }
+    audited(ctx, approved ? "approve" : "deny", row.text("id"), details)
+    return httpJson(200, out, Json {})
+}
+
+func revoke(ctx: RouteContext) HttpReply {
+    known := requestOf(ctx)
+    if known.reply != null { return known.reply }
+    row := known.row
+    mine := row.text("user_id") == ctx.principal.userId
+    if !mine && !hasPermission(ctx.principal, "access:approve") { return jsonError(403, "Missing permission: access:approve") }
+    now := currentMillis(ctx.services)
+    if !isLive(row, now) { return jsonError(409, "This grant is not active.") }
+    saved := findRow(
+        ctx.db,
+        "UPDATE access_requests SET revoked_at = $2, revoked_by_user_id = $3, revoked_by_name = $4 WHERE id = $1 AND revoked_at IS NULL RETURNING *",
+        [row.get("id"), jsonValue(isoFromMillis(now)), jsonValue(ctx.principal.userId), orNull(callerName(ctx))]
+    )
+    if saved.problem != "" { return refusal(broken("[break-glass]", saved.problem)) }
+    if !saved.row.present() { return jsonError(409, "This grant is not active.") }
+    audited(ctx, "revoke", row.text("id"), Json { holderUserId: row.text("user_id"), permissions: stringsOf(jsonColumn(row, "permissions")), selfRevoked: mine })
+    return httpJson(200, wire(saved.row, now), Json {})
+}
+
+func withdraw(ctx: RouteContext) HttpReply {
+    known := requestOf(ctx)
+    if known.reply != null { return known.reply }
+    row := known.row
+    if row.text("user_id") != ctx.principal.userId { return jsonError(404, "Not found") }
+    saved := findRow(ctx.db, "UPDATE access_requests SET status = 'expired', decided_at = $2, decision_note = 'Withdrawn by the requester.' WHERE id = $1 AND status = 'pending' RETURNING id", [row.get("id"), jsonValue(nowOf(ctx))])
+    if saved.problem != "" { return refusal(broken("[break-glass]", saved.problem)) }
+    if !saved.row.present() { return jsonError(409, DECIDED) }
+    _closed := spawn closeAsk(ctx.services, paramOf(ctx, "orgId"), "access", row.text("id"), "elevated access", "The requester withdrew this request.", "expired", "", "")
+    audited(ctx, "withdraw", row.text("id"), Json {})
+    return httpJson(200, Json { ok: true }, Json {})
+}
+
+func catalog(ctx: RouteContext) HttpReply {
+    var held: string[] = []
+    for one in allPermissions() { if hasPermission(ctx.principal, one) { held.push(one) } }
+    return httpJson(200, Json { permissions: allPermissions(), held, minGrantMinutes: LEAST_MINUTES, maxGrantMinutes: MOST_MINUTES }, Json {})
+}
+
+export func breakGlassRoutes() Route[] {
+    route := (method: string, path: string, permission: string, handler: async (ctx: RouteContext) => HttpReply) => Route { method, pattern: "/api/org/:orgId/access-requests" + path, auth: "org", permission, handler }
+    return [
+        route("GET", "", "access:read", listAll),
+        route("POST", "", "access:request", create),
+        route("GET", "/catalog", "access:read", catalog),
+        route("POST", "/:requestId/approve", "access:approve", (ctx: RouteContext) => decide(ctx, "approved")),
+        route("POST", "/:requestId/deny", "access:approve", (ctx: RouteContext) => decide(ctx, "denied")),
+        route("POST", "/:requestId/revoke", "", revoke),
+        route("POST", "/:requestId/withdraw", "access:request", withdraw)
+    ]
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { generateKey, jwtSignHs256 } from "std/crypto"
+    import { makeHttpRequest } from "std/http"
+    import { readJson } from "std/json"
+    import { HostServices } from "@infrawrench/ship-plugin-base/types"
+    import { Domain } from "./types"
+    import { addMember, addOrganization, addUser } from "./identity"
+    import { makeApiRouter } from "./router"
+    import { initCoreSchema } from "./schema_sql"
+
+    [test]
+    func somebody_else_agrees_once_and_only_to_what_they_hold() {
+        db := openSql("sqlite::memory:", Json {})
+        assertEq(initCoreSchema(db), true)
+        services := ApiServices { db, baseUrl: "https://app.test", production: false, sessionSecret: "s", adminEmails: [], encryptionKey: generateKey(), hostServices: HostServices {}, nowSec: () => 1750000000 }
+        _org := addOrganization(services, "o", "O", 1990000000)
+        for role in ["owner", "admin", "member"] {
+            _user := addUser(services, "u_" + role, role + "@app.test", role)
+            _member := addMember(services, "o", "u_" + role, role)
+        }
+        router := makeApiRouter([Domain { name: "break-glass", routes: breakGlassRoutes() }], services)
+        send := (who: string, path: string, body: Json) => {
+            token := jwtSignHs256(Json { sub: "u_" + who, email: who + "@app.test", exp: 1750003600 }, "s", Json {})
+            reply := router.handle(makeHttpRequest("POST", "https://app.test/api/org/o/access-requests" + path, Json { authorization: "Bearer " + token, "content-type": "application/json" }, body.encode()))
+            return Json { status: reply.status(), body: readJson(reply.bodyText()) }
+        }
+        ask := Json { permissions: ["org:settings:write"], reason: "Fixing the outage", durationMinutes: 30 }
+        asked := send("member", "", ask)
+        assertEq(asked.num("status"), 201)
+        path := "/" + asked.get("body").text("id")
+        assertEq(send("member", path + "/approve", Json {}).num("status"), 403)
+        agreed := send("owner", path + "/approve", Json {})
+        assertEq(agreed.get("body").flag("active"), true)
+        assertEq(send("admin", path + "/deny", Json {}).num("status"), 409)
+        assertEq(send("member", path + "/revoke", Json {}).num("status"), 200)
+        assertEq(send("member", path + "/revoke", Json {}).num("status"), 409)
+
+        more := send("member", "", ask.set("permissions", jsonValue(["org:delete"])))
+        assertEq(send("admin", "/" + more.get("body").text("id") + "/approve", Json {}).get("body").text("code"), "exceeds_approver")
+        sqlClose(db)
+    }
+}

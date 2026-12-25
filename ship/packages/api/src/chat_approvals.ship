@@ -1,0 +1,211 @@
+import { compareText, dict, includes, sorted } from "std/collections"
+import { eprintln } from "std/io"
+import { jsonValue } from "std/json"
+import { findMatches } from "std/regex"
+import { join, len, split, substring, trim } from "std/str"
+import { uuid } from "std/crypto"
+import { currentUnixSec, isoAt, jsonColumn } from "./auth"
+import { readingMayWrite } from "./databases"
+import { Alert, appUrl, nobodyElse, routeAlert, settleSlackMessages } from "./deliver"
+import { findRow } from "./found"
+import { Caller } from "./tool_call"
+import { outputsNeedApproval } from "./tool_resources"
+import { whereOf } from "./tool_connections"
+import { ApiServices } from "./types"
+import { fetchNeedsApproval } from "./web_tools"
+import { buttonsFor, outcomeLine } from "./workflow_pages"
+
+// Which calls wait for a person, and what that person is shown.
+
+func given(input: Json, key: string) bool { return input.get(key).exists() }
+
+func canvasOf(call: Caller, input: Json) Json {
+    id := input.get("canvasId").kind() == "string" ? trim(input.text("canvasId")) : ""
+    if id == "" { return Json {} }
+    return findRow(call.ctx.db, "SELECT name, spec FROM cost_canvases WHERE id = $1 AND organization_id = $2", [jsonValue(input.text("canvasId")), jsonValue(call.who.orgId)]).row
+}
+
+// `messages` is the conversation so far, as stored.
+export func waitsForApproval(call: Caller, tool: Json, input: Json, messages: Json[]) bool {
+    if tool.text("risk") == "destructive" { return true }
+    name := tool.text("name")
+    if name == "web_fetch" { return fetchNeedsApproval(input.text("url"), messages) }
+    if name == "get_resource_outputs" { return outputsNeedApproval(call, input) }
+    if name == "sql_query" { return readingMayWrite(call.ctx.services, whereOf(call, input)) }
+    if name == "write_workflow" { return given(input, "source") || given(input, "trigger") || given(input, "secretIds") || input.flag("enabled") }
+    if name == "write_custom_graph" { return given(input, "source") }
+    if name == "launch_app" { return input.get("exec").kind() == "string" && trim(input.text("exec")) != "" }
+    if name == "write_cost_canvas" {
+        if input.get("canvasId").kind() != "string" || trim(input.text("canvasId")) == "" { return false }
+        stored := canvasOf(call, input)
+        return !stored.present() || jsonColumn(stored, "spec").rows("blocks").length > 0
+    }
+    // Anything else that asks, asks every time.
+    return tool.flag("asks")
+}
+
+// ---- What an edit to a cost canvas changes ----
+
+func labelOf(block: Json) string {
+    kind := block.text("kind")
+    if kind == "text" {
+        for line in split(block.text("text"), "\n") {
+            var plain = line
+            for mark in findMatches("^#+\\s*", "", line).list() { plain = substring(line, len(mark.at(0).asText()), len(line)) }
+            plain = trim(plain)
+            if plain != "" { return len(plain) > 48 ? substring(plain, 0, 47) + "…" : plain }
+        }
+        return "Text"
+    }
+    if block.text("title") != "" { return block.text("title") }
+    return kind == "cost_report" ? "Saved report" : (kind == "custom_graph" ? "Custom graph" : kind)
+}
+
+func whatOf(block: Json) string {
+    kind := block.text("kind")
+    at := split(kind, "_")
+    shown := at.length > 1 ? at[0] + " " + substring(kind, len(at[0]) + 1, len(kind)) : kind
+    return shown + " \"" + labelOf(block) + "\""
+}
+
+func changedFields(before: Json, after: Json) string[] {
+    if before.text("kind") != after.text("kind") { return ["kind"] }
+    var fields: string[] = []
+    for key in before.keys() { if key != "id" && !before.get(key).equivalent(after.get(key)) { fields.push(key) } }
+    for key in after.keys() { if key != "id" && !before.get(key).exists() { fields.push(key) } }
+    return sorted(fields, compareText)
+}
+
+// The longest run of blocks that kept their order; the others moved.
+func stayed(places: number[]) number[] {
+    var best: number[] = []
+    var before: number[] = []
+    var last = -1
+    for i, place := range places {
+        var length = 1
+        var earlier = -1
+        for j, other := range places {
+            if j < i && other < place && best[j] + 1 > length {
+                length = best[j] + 1
+                earlier = j
+            }
+        }
+        best.push(length)
+        before.push(earlier)
+        if last < 0 || length > best[last] { last = i }
+    }
+    var out: number[] = []
+    for last >= 0 {
+        out.push(last)
+        last = before[last]
+    }
+    return out
+}
+
+export func canvasChanges(nameBefore: string, nameAfter: string, before: Json[], after: Json[]) string[] {
+    var lines: string[] = []
+    if nameBefore != nameAfter { lines.push("~ Renamed \"" + nameBefore + "\" to \"" + nameAfter + "\"") }
+    old := dict<Json>()
+    placeOf := dict<number>()
+    kept := dict<bool>()
+    for block in before { old.put(block.text("id"), block) }
+    for block in after {
+        id := block.text("id")
+        kept.put(id, true)
+        if !old.has(id) {
+            lines.push("+ Add " + whatOf(block))
+            continue
+        }
+        fields := changedFields(old.getOr(id, Json {}), block)
+        if fields.length > 0 { lines.push("~ Change " + whatOf(block) + ": " + join(fields, ", ")) }
+    }
+    var place = 0
+    for block in before {
+        if !kept.has(block.text("id")) {
+            lines.push("- Remove " + whatOf(block))
+            continue
+        }
+        placeOf.put(block.text("id"), place)
+        place = place + 1
+    }
+    var both: Json[] = []
+    var places: number[] = []
+    for block in after {
+        if !old.has(block.text("id")) { continue }
+        both.push(block)
+        places.push(placeOf.getOr(block.text("id"), 0))
+    }
+    still := stayed(places)
+    for i, block := range both { if !includes(still, i) { lines.push("↕ Move " + whatOf(block)) } }
+    return lines.length > 0 ? lines : ["No changes to the canvas."]
+}
+
+// What the approval card says beside the input. "" when there is nothing to add.
+export func approvalSummary(call: Caller, tool: Json, input: Json) string {
+    if tool.text("name") != "write_cost_canvas" { return "" }
+    stored := canvasOf(call, input)
+    if !stored.present() || input.get("spec").get("blocks").kind() != "array" { return "" }
+    text := join(canvasChanges(stored.text("name"), trim(input.text("name")), jsonColumn(stored, "spec").rows("blocks"), input.get("spec").rows("blocks")), "\n")
+    return substring(text, 0, 4000)
+}
+
+// ---- Slack ----
+
+func inputSummary(input: Json) string {
+    keys := input.keys()
+    if keys.length == 0 { return "no input" }
+    var shown: string[] = []
+    for i, key := range keys { if i < 8 { shown.push("`" + key + "`") } }
+    return keys.length + (keys.length == 1 ? " field (" : " fields (") + join(shown, ", ") + (keys.length > 8 ? ", …" : "") + ")"
+}
+
+func titleFor(toolName: string) string { return "Approval needed: " + toolName }
+
+func bodyFor(toolName: string, input: Json) string {
+    return "The chat agent wants to run `" + toolName + "` and is waiting for approval.\n\nInput: " + inputSummary(input) + "; review the full input in Infrawrench before deciding."
+}
+
+export func tellSlack(call: Caller, slackReady: bool, id: string, toolName: string, input: Json) void {
+    if !slackReady { return }
+    services := call.ctx.services
+    orgId := call.who.orgId
+    owner := call.who.email != "" ? call.who.email : "the conversation owner"
+    alert := Alert {
+        orgId, trigger: "workflowPages", severity: "critical", title: titleFor(toolName), body: bodyFor(toolName, input),
+        context: "chat agent · requested in " + owner + "'s conversation · only they can decide",
+        url: appUrl(services, "/org/" + orgId + "/chat/" + call.conversationId),
+        pushData: Json {}, facts: Json { slackButtons: buttonsFor("chat", id, orgId) }
+    }
+    routed := routeAlert(services, alert, nobodyElse(), "", true)
+    for m in routed.slackMessages {
+        kept := findRow(
+            services.db,
+            "INSERT INTO slack_approval_messages (id, organization_id, kind, approval_id, installation_id, channel_id, message_ts, created_at) VALUES ($1, $2, 'chat', $3, $4, $5, $6, $7) RETURNING id",
+            [jsonValue(uuid()), jsonValue(orgId), jsonValue(id), m.get("installationId"), m.get("channelId"), m.get("ts"), jsonValue(isoAt(currentUnixSec(services)))]
+        )
+        if kept.problem != "" { eprintln("[chat] Slack message: " + kept.problem) }
+    }
+    // Somebody may have decided before the messages were noted down.
+    row := findRow(services.db, "SELECT status FROM chat_pending_actions WHERE id = $1", [jsonValue(id)]).row
+    if row.present() && row.text("status") != "pending" { settleSlack(services, orgId, id, toolName, input, row.text("status") != "rejected", "", "") }
+}
+
+export func settleSlack(services: ApiServices, orgId: string, id: string, toolName: string, input: Json, approved: bool, name: string, via: string) void {
+    settleSlackMessages(services, orgId, "chat", id, titleFor(toolName), bodyFor(toolName, input), outcomeLine(approved ? "approved" : "denied", name, via))
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func block(id: string, title: string) Json { return Json { id, kind: "cost_report", title } }
+
+    [test]
+    func a_canvas_edit_reads_as_what_changed() {
+        before := [block("a", "A"), block("b", "B"), block("c", "C"), Json { id: "d", kind: "text", text: "# Hello\nthere" }]
+        after := [block("c", "C"), block("a", "A2"), block("b", "B"), block("e", "")]
+        assertEq(join(canvasChanges("Old", "New", before, after), "\n"), "~ Renamed \"Old\" to \"New\"\n~ Change cost report \"A2\": title\n+ Add cost report \"Saved report\"\n- Remove text \"Hello\"\n↕ Move cost report \"C\"")
+        assertEq(canvasChanges("A", "A", before, before)[0], "No changes to the canvas.")
+        assertEq(inputSummary(Json { a: 1 }), "1 field (`a`)")
+    }
+}

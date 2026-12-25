@@ -1,0 +1,31 @@
+import { readInventory } from "@infrawrench/ship-ui-core/desktop/inventory"
+import { indexBy } from "std/json"
+import { inventoryDefinitions } from "@infrawrench/ship-plugins/catalog"
+
+export func localInventory(path: string, withDismissals: bool) Json {
+    return readInventory(path, inventoryDefinitions(), withDismissals)
+}
+
+export func typeKey(row: Json) string {
+    return row.text("pluginId") + ":" + row.text("resourceTypeId")
+}
+
+export func typeIndex(input: Json) Json {
+    var items: Json[] = []
+    for plugin in input.rows("plugins") {
+        for kind in plugin.rows("resourceTypes") {
+            key := plugin.text("id") + ":" + kind.text("id")
+            items.push(kind.merge(Json { key, pluginName: plugin.text("displayName") }))
+        }
+    }
+    return indexBy(items,"key")
+}
+
+export func identity(resource: Json, kind: Json, account: Json) Json {
+    return Json {
+        resourceId: resource.text("id"), pluginId: resource.text("pluginId"), pluginName: kind.text("pluginName"),
+        resourceTypeId: resource.text("resourceTypeId"), resourceTypeName: kind.text("displayName"),
+        accountId: resource.text("accountId"), accountName: account.text("displayName"),
+        displayName: resource.text("displayName"), externalId: resource.get("externalId")
+    }
+}

@@ -1,0 +1,274 @@
+import { readJson, jsonValue } from "std/json"
+import { resolveUrl } from "std/url"
+import { isoMillis } from "std/time"
+import { endsWith, stripSuffix, replace, join } from "std/str"
+import { includes, sorted } from "std/collections"
+import { finite, round, floor, fixed } from "std/math"
+import { dateLabel } from "../records"
+import { heartbeatFields } from "./heartbeatFields"
+
+func ping(url: string) string {
+    return "curl -gfsS -m 10 --retry 3 -o /dev/null --proto '=http,https' -- '" + replace(url,"'","'\\''") + "'"
+}
+
+func instructions(target: string, base: string) Json {
+    if target == "" { return jsonValue(null) }
+    parsed := resolveUrl(target,base)
+    local := parsed.text("scheme") == "http" && includes(["localhost","127.0.0.1","[::1]"],parsed.text("hostname"))
+    if parsed.flag("credentials") || (!local && parsed.text("scheme") != "https") { return jsonValue(null) }
+    var url = parsed.text("href")
+    for endsWith(url,"/") { url = stripSuffix(url,"/") }
+    snippet := join([ping(url + "/start"),"if ./your-job.sh; then","  " + ping(url),"else","  " + ping(url + "/fail"),"fi"],"\n")
+    return Json { url, snippet }
+}
+
+func label(schedule: Json) string {
+    if !schedule.present() { return "" }
+    if schedule.text("kind") == "cron" { return "Cron " + schedule.text("cronExpression") + " (" + schedule.text("timezone") + ")" }
+    n := schedule.num("intervalMinutes")
+    if n%1440 == 0 { return n == 1440 ? "Every day" : "Every " + (n/1440) + " days" }
+    if n%60 == 0 { return n == 60 ? "Every hour" : "Every " + (n/60) + " hours" }
+    return n == 1 ? "Every minute" : "Every " + n + " minutes"
+}
+
+func status(row: Json) string {
+    if !row.flag("enabled") { return "Paused" }
+    if row.text("status") == "up" { return "Up" }
+    if row.text("status") == "down" { return row.text("downReason") == "failed" ? "Failed" : "Missed" }
+    return "Waiting for first ping"
+}
+
+func duration(ms: number) string {
+    if ms < 1000 { return "" + ms + "ms" }
+    seconds := ms/1000
+    if seconds < 60 { return fixed(seconds,1) + "s" }
+    minutes := floor(seconds/60)
+    if minutes < 60 { return "" + minutes + "m " + round(seconds%60) + "s" }
+    return "" + floor(minutes/60) + "h " + (minutes%60) + "m"
+}
+
+func incident(row: Json) Json {
+    title := row.text("name") + (row.text("downReason") == "failed" ? " failed" : " stopped running")
+    var seed = Json { title }
+    if row.text("resourceId") != "" { seed = seed.set("resourceIds",[row.get("resourceId")]) }
+    if row.text("lastStateChangeAt") != "" { seed = seed.set("startedAt",row.get("lastStateChangeAt")) }
+    return seed
+}
+
+func scheduleOf(row: Json) Json {
+    if row.text("scheduleKind") == "cron" {
+        if row.text("cronExpression") == "" { return jsonValue(null) }
+        return Json { kind: "cron", cronExpression: row.get("cronExpression"), timezone: row.get("timezone") }
+    }
+    if !row.get("intervalMinutes").present() { return jsonValue(null) }
+    return Json { kind: "interval", intervalMinutes: row.get("intervalMinutes") }
+}
+
+func heartbeat(row: Json, base: string) Json {
+    schedule := scheduleOf(row)
+    cadence := label(schedule)
+    last := row.text("lastPingAt") == "" ? " · never pinged" : " · last ping " + dateLabel(row.text("lastPingAt"),"short-time")
+    down := row.flag("enabled") && row.text("status") == "down"
+    up := row.flag("enabled") && row.text("status") == "up"
+    var headline = cadence + " · grace " + row.text("graceMinutes") + " min" + last
+    if row.text("nextExpectedAt") != "" { headline = headline + " · next due " + dateLabel(row.text("nextExpectedAt"),"short-time") }
+    if row.get("lastDurationMs").present() { headline = headline + " · last run " + duration(row.num("lastDurationMs")) }
+    return Json {
+        id: row.get("id"), name: row.get("name"), enabled: row.flag("enabled"), down, up, status: status(row), headline,
+        watch: cadence + last, instructions: instructions(row.text("pingUrl"),base), incident: down ? incident(row) : jsonValue(null),
+        fields: heartbeatFields(schedule,row.text("name"),row.text("graceMinutes"))
+    }
+}
+
+export func heartbeatList(raw: string, base: string, resourceId: string) string {
+    var rows: Json[] = []
+    for item in readJson(raw).rows("heartbeats") {
+        if resourceId == "" || item.text("resourceId") == resourceId { rows.push(heartbeat(item,base)) }
+    }
+    return Json { rows }.encode()
+}
+
+export func heartbeatOptions(raw: string, resource: string) string {
+    var options: Json[] = []
+    for s in readJson(raw).rows("suggestions") {
+        resourceId := s.text("resourceId")
+        if resource != "" && resourceId != resource { continue }
+        fieldKey := s.text("fieldKey")
+        name := s.text("displayName")
+        rawSchedule := s.text("rawSchedule")
+        schedule := s.get("schedule")
+        unreadable := !schedule.present()
+        var fields = heartbeatFields(schedule,name,"")
+        if unreadable { fields = fields.merge(Json { kind: "cron", cron: rawSchedule }) }
+        options.push(Json {
+            key: resourceId + "::" + fieldKey, resourceId, fieldKey, fields, unreadable, watched: s.rows("watchedBy").length > 0,
+            label: name + " (" + rawSchedule + ")", schedule: unreadable ? rawSchedule : label(schedule)
+        })
+    }
+    return Json { options }.encode()
+}
+
+export func pingHistory(raw: string) string {
+    var samples: Json[] = []
+    var rows: Json[] = []
+    pings := readJson(raw).rows("pings")
+    for p in pings {
+        timestamp := isoMillis(p.text("receivedAt"))
+        ms := p.get("durationMs")
+        if ms.kind() == "number" && finite(timestamp) { samples.push(Json { timestamp, value: ms.asNum()/1000 }) }
+        if rows.length >= 25 { continue }
+        kind := p.text("kind")
+        rows.push(Json {
+            kind, label: kind == "start" ? "Start" : kind == "fail" ? "Failure" : "Success",
+            when: dateLabel(p.text("receivedAt"),"short-time"), duration: ms.present() ? duration(ms.asNum()) : "", body: p.text("body")
+        })
+    }
+    points := sorted(samples,(a: Json,b: Json) => a.num("timestamp")-b.num("timestamp"))
+    series := [Json { label: "Duration", unit: "s", points }]
+    chart := Json { kind: "metric-chart", title: "Run duration", series, timeRangeLabel: "Runs opened with /start" }
+    return Json { chart: points.length > 1 ? chart : jsonValue(null), rows }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { startsWith } from "std/str"
+    import { now } from "std/time"
+    import { heartbeatDraft, validateHeartbeat } from "./heartbeatFields"
+
+    func sampleHeartbeat() Json {
+        return Json {
+            id: "rollup",
+            name: "Usage rollup",
+            scheduleKind: "interval",
+            cronExpression: jsonValue(null),
+            timezone: "UTC",
+            intervalMinutes: 60,
+            graceMinutes: 10,
+            enabled: true,
+            status: "down",
+            downReason: "failed",
+            pingUrl: "https://app.example.test/api/ping/synthetic",
+            lastPingAt: "2026-12-01T09:42:00.000Z",
+            lastStartAt: "2026-12-01T09:42:00.000Z",
+            lastFailAt: "2026-12-01T09:42:00.000Z",
+            lastDurationMs: 4300,
+            nextExpectedAt: jsonValue(null),
+            deadlineAt: jsonValue(null),
+            lastStateChangeAt: "2026-12-01T09:42:00.000Z",
+            accountId: jsonValue(null),
+            resourceId: jsonValue(null),
+            pluginId: jsonValue(null),
+            resourceTypeId: jsonValue(null),
+            fieldKey: jsonValue(null),
+            createdAt: "2026-12-01T09:42:00.000Z",
+            updatedAt: "2026-12-01T09:42:00.000Z"
+        }
+    }
+
+    func heartbeatView(row: Json, base: string) Json {
+        return readJson(heartbeatList(Json { heartbeats: [row] }.encode(), base, "")).rows("rows")[0]
+    }
+
+    func validateFields(fields: Json, picked: Json) Json {
+        return readJson(validateHeartbeat(fields.encode(), picked.encode(), now()))
+    }
+
+    [test]
+    func paused_and_unsafe_targets_are_never_treated_as_actionable_failures() {
+        sample := sampleHeartbeat()
+        paused := heartbeatView(sample.set("enabled", false).set("pingUrl", "javascript:alert(1)"), "https://example.test/")
+        assert(!paused.get("incident").present())
+        assertEq(paused.text("status"), "Paused")
+        assert(!paused.get("instructions").present())
+
+        for pingUrl in ["http://example.test/ping", "https://user:secret@example.test/ping", ""] {
+            assert(!heartbeatView(sample.set("pingUrl", pingUrl), "https://example.test/").get("instructions").present())
+        }
+
+        down := heartbeatView(sample.set("pingUrl", "/ping/ok/").set("resourceId", "job"), "https://example.test/")
+        expectedIncident := Json {
+            title: "Usage rollup failed",
+            resourceIds: ["job"],
+            startedAt: "2026-12-01T09:42:00.000Z"
+        }
+        assert(down.get("incident").equivalent(expectedIncident))
+        assertEq(down.get("instructions").text("url"), "https://example.test/ping/ok")
+        assertContains(down.get("instructions").text("snippet"), "/ping/ok/start'")
+    }
+
+    [test]
+    func partial_schedules_can_be_corrected_before_submission() {
+        fields := readJson(heartbeatDraft("{}")).get("fields")
+        assert(!validateFields(fields, Json {}).get("body").present())
+
+        named := fields.set("name", " backup ")
+        expectedInterval := Json { name: "backup", scheduleKind: "interval", intervalMinutes: 60, graceMinutes: 10 }
+        assert(validateFields(named, Json {}).get("body").equivalent(expectedInterval))
+
+        for interval in ["", "2.1", "-2", "0", "44641"] {
+            assert(!validateFields(named.set("interval", interval), Json {}).get("body").present())
+        }
+        for grace in ["", "0", "0.5", "10081"] {
+            assert(!validateFields(named.set("grace", grace), Json {}).get("body").present())
+        }
+
+        var emptyWatched: Json[] = []
+        raw := Json {
+            resourceId: "backup",
+            resourceTypeId: "k8s-cronjob",
+            accountId: "cluster",
+            pluginId: "kubernetes",
+            displayName: "nightly-backup",
+            fieldKey: "schedule",
+            rawSchedule: "bad",
+            schedule: jsonValue(null),
+            watchedBy: emptyWatched
+        }
+        suggestion := readJson(heartbeatOptions(Json { suggestions: [raw] }.encode(), "")).rows("options")[0]
+        assertEq(suggestion.flag("unreadable"), true)
+        assert(!validateFields(suggestion.get("fields"), suggestion).get("body").present())
+
+        fixed := validateFields(suggestion.get("fields").set("cron", " 0 1 * * * "), suggestion)
+        assert(startsWith(fixed.text("preview"), "Next runs:"))
+        expectedCron := Json {
+            name: "nightly-backup",
+            scheduleKind: "cron",
+            cronExpression: "0 1 * * *",
+            timezone: "UTC",
+            graceMinutes: 10,
+            resourceId: "backup",
+            fieldKey: "schedule"
+        }
+        assert(fixed.get("body").equivalent(expectedCron))
+        assertEq(readJson(heartbeatOptions(Json { suggestions: [raw] }.encode(), "other")).rows("options").length, 0)
+    }
+
+    [test]
+    func display_only_recent_pings_but_chart_all_durations_in_time_order() {
+        pings := [
+            Json { id: "p0", kind: "fail", receivedAt: "2026-12-01T09:42:00.000Z", durationMs: 4300, method: "POST", userAgent: "fixture agent", body: "No rows available" },
+            Json { id: "p1", kind: "success", receivedAt: "2026-12-01T08:42:00.000Z", durationMs: 3100, method: "POST", userAgent: "fixture agent", body: "168 rows" },
+            Json { id: "p2", kind: "success", receivedAt: "2026-12-01T07:42:00.000Z", durationMs: 3800, method: "POST", userAgent: "fixture agent", body: jsonValue(null) },
+            Json { id: "p3", kind: "start", receivedAt: "2026-12-01T06:42:00.000Z", durationMs: jsonValue(null), method: "POST", userAgent: "fixture agent", body: jsonValue(null) }
+        ]
+        single := readJson(pingHistory(Json { pings: [pings[0]] }.encode()))
+        assert(!single.get("chart").present())
+
+        var repeated: Json[] = []
+        var roundIdx = 0
+        for roundIdx < 8 {
+            for item in pings { repeated.push(item) }
+            roundIdx = roundIdx + 1
+        }
+        history := readJson(pingHistory(Json { pings: repeated }.encode()))
+        rows := history.rows("rows")
+        assertEq(rows.length, 25)
+        assertEq(rows[0].text("duration"), "4.3s")
+
+        points := history.get("chart").rows("series")[0].rows("points")
+        assertEq(points.length, 24)
+        assert(points[0].num("timestamp") < points[points.length - 1].num("timestamp"))
+        assertEq(points[points.length - 1].num("value"), 4.3)
+    }
+}

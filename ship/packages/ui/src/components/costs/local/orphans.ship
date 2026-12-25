@@ -1,0 +1,252 @@
+import { indexBy } from "std/json"
+import { dict, sorted } from "std/collections"
+import { toLower } from "std/str"
+import { compareLabels } from "std/intl"
+import { isoFromMillis } from "std/time"
+import { typeIndex, typeKey } from "../../inventory/local/records"
+
+func flagged(rule: Json, fields: Json) bool {
+    conditions := rule.rows("conditions")
+    if conditions.length == 0 { return false }
+    for condition in conditions {
+        value := fields.get(condition.text("fieldKey"))
+        mode := condition.text("when")
+        if mode == "empty" {
+            if value.present() && (value.kind() != "string" || value.asText() != "") { return false }
+            continue
+        }
+        if !value.present() || (mode != "equals" && mode != "notEquals") { return false }
+        equal := toLower(value.asText()) == toLower(condition.text("value"))
+        if equal != (mode == "equals") { return false }
+    }
+    return true
+}
+
+func resourceOrder(a: Json, b: Json) number {
+    order := compareLabels(a.text("resourceTypeName"),b.text("resourceTypeName"))
+    return order != 0 ? order : compareLabels(a.text("displayName"),b.text("displayName"))
+}
+
+export func localOrphans(input: Json, time: number) Json {
+    if input.text("error") != "" { return input }
+    accounts := indexBy(input.rows("accounts"),"id")
+    types := typeIndex(input)
+    groups := dict<Json[]>()
+    providers := dict<string>()
+    var count = 0
+    for row in input.rows("resources") {
+        owner := row.text("accountId")
+        account := accounts.get(owner)
+        kind := types.get(typeKey(row))
+        if !account.present() || account.text("pluginId") != row.text("pluginId") { continue }
+        rule := kind.get("orphanRule")
+        if !flagged(rule,row.get("fields")) { continue }
+        count = count + 1
+        providers.put(owner,kind.text("pluginName"))
+        // The metadata-only scan has no billing, ownership or Terraform
+        // state. Do not run provider code to construct command suggestions.
+        groups.append(owner,Json {
+            id: row.text("id"), pluginId: row.text("pluginId"),
+            resourceTypeId: row.text("resourceTypeId"), resourceTypeName: kind.text("displayName"),
+            displayName: row.text("displayName"), externalId: row.get("externalId"),
+            lastSyncedAt: row.get("lastSyncedAt"), reason: rule.text("reason"), cost: null, owner: null,
+            remediation: Json { commands: [], placeholders: [], iac: null }
+        })
+    }
+    var rows: Json[] = []
+    for key in groups.keys() {
+        account := accounts.get(key)
+        rows.push(Json {
+            accountId: key, accountName: account.text("displayName"),
+            pluginId: account.text("pluginId"), pluginName: providers.getOr(key,""),
+            resources: sorted(groups.getOr(key,[]),(a: Json,b: Json) => resourceOrder(a,b))
+        })
+    }
+    return Json {
+        accounts: sorted(rows,(a: Json,b: Json) => compareLabels(a.text("accountName"),b.text("accountName"))),
+        totalCount: count, unownedCount: count, costWindowDays: 0, costBasis: "unavailable", generatedAt: isoFromMillis(time)
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { readJson, jsonValue } from "std/json"
+    import { includes } from "std/collections"
+    import { contains, toUpper } from "std/str"
+    import { tempFolder } from "std/fs"
+    import { sql, transact } from "std/sqlite"
+    import { isoMillis } from "std/time"
+    import { inventoryDefinitions } from "@infrawrench/ship-plugins/catalog"
+    import { readLocalSavings } from "@infrawrench/ship-ui-core/desktop/savings"
+    import { strings } from "../../records"
+    import { localSupport } from "./support"
+
+    func makeResource(pluginId: string, resourceTypeId: string, id: string, fields: Json) Json {
+        return Json {
+            id,
+            pluginId,
+            resourceTypeId,
+            accountId: pluginId,
+            displayName: id,
+            externalId: null,
+            fields,
+            lastSyncedAt: "2026-12-01T00:00:00.000Z"
+        }
+    }
+
+    [test]
+    func local_orphan_list_follows_every_published_rule_without_inventing_owners_or_costs() {
+        nowMs := isoMillis("2026-12-22T12:06:00Z")
+        plugins := inventoryDefinitions().list()
+        var accounts: Json[] = []
+        var resources: Json[] = []
+        var expectedMatchedIds = dict<bool>()
+        var expectedEmptyFlagged = dict<bool>()
+
+        for plugin in plugins {
+            pid := plugin.text("id")
+            accounts.push(Json {
+                id: pid,
+                displayName: plugin.text("displayName") + " test",
+                pluginId: pid
+            })
+            for rt in plugin.rows("resourceTypes") {
+                rule := rt.get("orphanRule")
+                if !rule.present() { continue }
+                tid := rt.text("id")
+                orphanKeys := strings(rt.rows("orphanFields"))
+                var fields = Json {}
+                var allEmpty = true
+                for cond in rule.rows("conditions") {
+                    fkey := cond.text("fieldKey")
+                    assert(includes(orphanKeys, fkey))
+                    mode := cond.text("when")
+                    expected := cond.text("value")
+                    if mode != "empty" { allEmpty = false }
+                    if mode == "notEquals" {
+                        fields = fields.set(fkey, "different")
+                    } else if mode == "empty" {
+                        fields = fields.set(fkey, null)
+                    } else if expected == "false" {
+                        fields = fields.set(fkey, false)
+                    } else if expected == "0" {
+                        fields = fields.set(fkey, 0)
+                    } else {
+                        fields = fields.set(fkey, toUpper(expected))
+                    }
+                }
+                id0 := pid + "-" + tid + "-0"
+                expectedMatchedIds.put(id0, true)
+                expectedEmptyFlagged.put(pid + "-" + tid, allEmpty)
+                bags := [
+                    fields,
+                    Json {},
+                    readJson("null"),
+                    readJson("[]"),
+                    fields.set(orphanKeys[0], " ")
+                ]
+                for i, bag := range bags {
+                    resources.push(makeResource(pid, tid, pid + "-" + tid + "-" + i, bag))
+                }
+            }
+        }
+
+        assert(resources.length > 500)
+        resources.push(resources[0].set("accountId", "missing"))
+        out := localOrphans(Json { plugins, accounts, resources }, nowMs)
+
+        total := out.num("totalCount")
+        assert(total > 100)
+        assertEq(out.num("unownedCount"), total)
+        assertEq(out.num("costWindowDays"), 0)
+        assertEq(out.text("costBasis"), "unavailable")
+        assertEq(out.text("generatedAt"), "2026-12-22T12:06:00.000Z")
+
+        emptyRem := Json { commands: [], placeholders: [], iac: null }
+        foundIds := dict<bool>()
+        var counted = 0
+        var prevAccount = ""
+        for group in out.rows("accounts") {
+            accName := group.text("accountName")
+            if prevAccount != "" { assert(compareLabels(prevAccount, accName) <= 0) }
+            prevAccount = accName
+            assert(group.text("accountId") != "missing")
+            var prevRes = jsonValue(null)
+            for res in group.rows("resources") {
+                counted = counted + 1
+                foundIds.put(res.text("id"), true)
+                assertEq(res.get("cost").kind(), "null")
+                assertEq(res.get("owner").kind(), "null")
+                assert(res.get("remediation").equivalent(emptyRem))
+                assert(res.text("reason") != "")
+                if prevRes.present() { assert(resourceOrder(prevRes, res) <= 0) }
+                prevRes = res
+            }
+        }
+        assertEq(counted, total)
+        for mustId in expectedMatchedIds.keys() {
+            assertEq(foundIds.getOr(mustId, false), true)
+        }
+        for pair in expectedEmptyFlagged.keys() {
+            shouldFlag := expectedEmptyFlagged.getOr(pair, false)
+            assertEq(foundIds.getOr(pair + "-1", false), shouldFlag)
+            assertEq(foundIds.getOr(pair + "-2", false), shouldFlag)
+            assertEq(foundIds.getOr(pair + "-3", false), shouldFlag)
+        }
+    }
+
+    [test]
+    func sqlite_projection_restricts_orphan_and_support_scans_to_live_rows_and_public_fields() {
+        nowMs := isoMillis("2026-12-22T12:06:00Z")
+        folder := tempFolder("ship-savings-ui-")
+        path := folder.path() + "/local.db"
+        available := Json {
+            state: "available",
+            "private": "omitted-private",
+            region: "omitted-private"
+        }.encode()
+        nested := Json { state: Json { key: "omitted-private" } }.encode()
+        reservedIp := Json { locked: false, dropletId: "", token: "omitted-private" }.encode()
+        cluster := Json { version: "1.25.1", region: "test", credentials: "omitted-private" }.encode()
+
+        created := transact(path, "create", [
+            sql`CREATE TABLE accounts(id, display_name, plugin_id, deleted_at, credentials)`,
+            sql`CREATE TABLE resources(id, plugin_id, resource_type_id, account_id, display_name, external_id, fields_json, last_synced_at, deleted_at, outputs_json)`,
+            sql`INSERT INTO accounts VALUES ('aws','Lab','aws',null,'omitted-private'), ('other','Unrelated','gcp',null,null), ('gone','Deleted','aws',1,null), ('do','DO','digitalocean',null,null)`,
+            sql`INSERT INTO resources VALUES ('disk', 'aws', 'ebs-volume', 'aws', 'disk', null, ${available}, '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('bad', 'aws', 'ebs-volume', 'aws', 'bad', null, '{', '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('nested', 'aws', 'ebs-volume', 'aws', 'nested', null, ${nested}, '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('retired', 'aws', 'ebs-volume', 'aws', 'retired', null, ${available}, '2026-12-01', 1, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('other', 'aws', 'ebs-volume', 'other', 'other', null, ${available}, '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('gone', 'aws', 'ebs-volume', 'gone', 'gone', null, ${available}, '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('missing', 'aws', 'ebs-volume', 'missing', 'missing', null, ${available}, '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('ip', 'digitalocean', 'reserved-ip', 'do', 'ip', null, ${reservedIp}, '2026-12-01', null, 'omitted-private')`,
+            sql`INSERT INTO resources VALUES ('cluster', 'aws', 'eks-cluster', 'aws', 'cluster', null, ${cluster}, '2026-12-01', null, 'omitted-private')`
+        ])
+        assertEq(created.text("error"), "")
+
+        raw := readLocalSavings(path, "orphans")
+        assert(!contains(raw.encode(), "omitted-private"))
+        assertEq(raw.text("error"), "")
+        assertEq(raw.rows("resources").length, 4)
+
+        results := localOrphans(raw, nowMs)
+        assertEq(results.num("totalCount"), 2)
+        assertEq(results.rows("accounts")[0].rows("resources")[0].text("id"), "ip")
+        assertEq(results.rows("accounts")[1].rows("resources")[0].text("lastSyncedAt"), "2026-12-01")
+
+        support := readLocalSavings(path, "support")
+        assert(!contains(support.encode(), "omitted-private"))
+        report := localSupport(support, nowMs, 90)
+        first := report.rows("findings")[0]
+        assertEq(first.text("resourceId"), "cluster")
+        assertEq(first.text("status"), "end-of-life")
+        assertEq(first.text("region"), "test")
+        assert(!report.get("billing").exists())
+
+        assert(readLocalSavings(path, "unsupported").text("error") != "")
+        assert(readLocalSavings(folder.path() + "/missing.db", "support").text("error") != "")
+        folder.close()
+    }
+}

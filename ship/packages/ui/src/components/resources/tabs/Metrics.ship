@@ -1,0 +1,107 @@
+import { readJson } from "std/json"
+import { max, min, round } from "std/math"
+import { isoFromMillis, now } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { Target } from "../../consoles/model"
+import { orgRequest } from "../../organization"
+import { dateLabel } from "../../records"
+import { MetricChart } from "../MetricChart"
+import { askResource } from "./ask"
+import { Trouble, Waiting, quiet } from "./look"
+import { runwayCaption, runwayDrawing, usedOf } from "./runway"
+import { rangeLabel } from "./tail"
+
+func RunwayChart(row: Json, at: number) {
+    var width = 0
+    drawn := width > 0 ? runwayDrawing(row, at, width) : Json {}
+    caption := runwayCaption(row)
+    return (
+        <div class="flex flex-col w-full min-w-0">
+            <div class="flex items-baseline justify-between gap-3 mb-2">
+                <h3 class="text-sm font-medium text-on-surface-secondary">{row.text("label")}</h3>
+                <span class="text-xs text-on-surface-faint">{usedOf(row)}</span>
+            </div>
+            <div class="relative w-full h-56" role="img" ariaLabel={row.text("label") + " runway chart: " + usedOf(row)} onResize={(w: number, h: number) => { if w > 0 && width != round(w) { width = round(w) } }}>
+                {width > 0 ? (
+                    <div class="relative size-full">
+                        <icon svg={drawn.text("svg")} class="w-full h-56" />
+                        {drawn.rows("ticks").map((tick) => (
+                            <div class="absolute left-0 flex justify-end" pixelTop={tick.num("y") - 7} pixelWidth={drawn.num("left") - 8}><span class="text-[11px] text-on-surface-tertiary">{tick.text("text")}</span></div>
+                        ))}
+                        {drawn.rows("dates").map((tick) => (
+                            <div class="absolute flex justify-center" pixelTop={204} pixelLeft={max(0, min(width - 80, tick.num("x") - 40))} pixelWidth={80}><span class="text-[11px] text-on-surface-tertiary whitespace-nowrap">{dateLabel(isoFromMillis(tick.num("t")), "date")}</span></div>
+                        ))}
+                        <div class="absolute flex justify-end" pixelTop={max(0, drawn.num("limitY") - 16)} pixelLeft={width - 58} pixelWidth={50}><span class="text-[11px] text-on-surface-tertiary">Limit</span></div>
+                    </div>
+                ) : null}
+            </div>
+            <p class={"text-xs mt-1 " + caption.text("tone")}>{caption.text("text")}</p>
+        </div>
+    )
+}
+
+// What the provider measures of a resource, under how soon it runs out.
+export func Metrics(target: Target, scope: string, capability: Json, runway: bool) {
+    var current = ""
+    var turn = 0
+    var series: Json[] = []
+    var loading = false
+    var problem = ""
+    var usages: Json[] = []
+    var usageProblem = ""
+    var at = 0
+    declared := capability.present()
+    load := () => {
+        turn = turn + 1
+        ticket := turn
+        at = now()
+        problem = ""
+        usageProblem = ""
+        if declared {
+            loading = true
+            // Without a range the server reads the last hour, whatever the caption says.
+            window := capability.num("defaultTimeRangeMs")
+            body := window > 0 ? Json { startMs: at - window, endMs: at } : Json {}
+            spawn (() => {
+                answer := askResource(target, "metrics", body)
+                if ticket != turn { return }
+                loading = false
+                problem = answer.problem
+                series = answer.value.rows("series")
+            })()
+        }
+        if runway && target.org != "" {
+            spawn (() => {
+                reply := readJson(orgRequest(target.org, target.token, "GET", "/quotas/runway/resource?resourceId=" + encodeUrlComponent(target.resourceId), ""))
+                if ticket != turn { return }
+                usageProblem = reply.text("error")
+                usages = reply.rows("rows")
+            })()
+        }
+    }
+    if current != scope {
+        current = scope
+        series = []
+        usages = []
+        load()
+    }
+    return (
+        <div class="flex flex-col gap-6 p-6">
+            {declared ? <div class="flex justify-end"><button class={quiet()} disabled={loading} onClick={() => { load() }}>Reload</button></div> : null}
+            {usageProblem != "" ? <p role="alert" class="text-xs text-danger">{"Couldn't load the capacity runway: " + usageProblem}</p> : null}
+            {usages.length > 0 ? (
+                <div role="region" ariaLabel="Capacity runway" class="flex flex-col gap-6">{usages.map((row) => (<RunwayChart row={row} at={at} />))}</div>
+            ) : null}
+            {!declared ? null : problem != "" ? <Trouble text={problem} /> : loading && series.length == 0 ? <Waiting text="Loading metrics…" /> : series.length == 0 ? (
+                <div class="flex flex-col items-center justify-center gap-2 py-16 text-sm text-on-surface-muted">
+                    <p>No metric data yet.</p>
+                    <p class="text-xs text-on-surface-faint max-w-md text-center whitespace-normal">New resources take a few minutes to appear. Some series (memory, disk, load, filesystem on Droplets) need the provider's metrics agent on the host.</p>
+                </div>
+            ) : (
+                <div class="flex flex-col gap-6">
+                    {series.map((one) => (<MetricChart node={Json { kind: "metric-chart", title: one.get("label"), series: [one], timeRangeLabel: rangeLabel(capability.num("defaultTimeRangeMs")) }.encode()} />))}
+                </div>
+            )}
+        </div>
+    )
+}

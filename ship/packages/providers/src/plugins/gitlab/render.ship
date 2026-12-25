@@ -1,0 +1,949 @@
+import { jsonValue, readJson } from "std/json"
+import { floor, round, finite } from "std/math"
+import { numberText } from "std/intl"
+import { includes, sorted } from "std/collections"
+import {
+    formatBytes,
+    joinSubtitle,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { defaultMetricsWindowMs } from "./metrics"
+
+export func detailKeyStorage() string { return "__storage__" }
+export func detailKeySubgroups() string { return "__subgroups__" }
+export func detailKeyPipelines() string { return "__pipelines__" }
+export func detailKeyStatistics() string { return "__statistics__" }
+export func detailKeyJobs() string { return "__jobs__" }
+export func detailKeyDeployments() string { return "__deployments__" }
+export func detailKeyFiles() string { return "__files__" }
+export func detailKeyHookEvents() string { return "__hookEvents__" }
+
+func parseJsonStr(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    return readJson(raw)
+}
+
+export func duration(secsVal: Json) string {
+    if secsVal.kind() != "number" || !finite(secsVal.asNum()) { return "" }
+    s := round(secsVal.asNum())
+    h := floor(s / 3600)
+    m := floor((s % 3600) / 60)
+    rest := s % 60
+    if h > 0 { return "" + h + "h " + m + "m" }
+    if m > 0 { return "" + m + "m " + rest + "s" }
+    return "" + rest + "s"
+}
+
+func fmtBytes(v: Json) string {
+    if v.kind() != "number" { return "" }
+    return formatBytes(v.asNum())
+}
+
+func fmtNum(v: Json) string {
+    if v.kind() != "number" { return "" }
+    return numberText(v.asNum(), "en-US", "", -1, -1)
+}
+
+func kvEntry(key: string, val: Json, copyable: bool) Json {
+    var text = ""
+    if val.kind() == "boolean" {
+        text = val.asBool() ? "Yes" : "No"
+    } else if val.present() && val.kind() != "null" {
+        text = val.asText()
+    }
+    if text == "" { return jsonValue(null) }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvStr(key: string, value: string, copyable: bool) Json {
+    if value == "" { return jsonValue(null) }
+    var item = Json { key, value }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvList(entries: Json[]) Json {
+    var items: Json[] = []
+    for e in entries {
+        if e.kind() == "object" { items.push(e) }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func actionNode(label: string, actionId: string, successMessage: string, confirmMsg: string, destructive: bool, variant: string) Json {
+    var act = Json {
+        "type": "plugin-action",
+        actionId,
+        successMessage
+    }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if destructive { act = act.set("destructive", jsonValue(true)) }
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+func openInActions(url: string) Json[] {
+    if url == "" { return [] }
+    return [Json { kind: "action", label: "Open in GitLab", action: Json { "type": "open-url", url } }]
+}
+
+export func runStatus(status: string) string {
+    if status == "success" || status == "online" || status == "available" {
+        return "healthy"
+    }
+    if includes([
+        "created", "pending", "running", "preparing",
+        "waiting_for_resource", "waiting_for_callback",
+        "scheduled", "canceling", "stopping"
+    ], status) {
+        return "provisioning"
+    }
+    if includes([
+        "manual", "skipped", "canceled", "blocked",
+        "stopped", "offline", "never_contacted"
+    ], status) {
+        return "info"
+    }
+    if status == "failed" || status == "stale" {
+        return "error"
+    }
+    return "unknown"
+}
+
+func isRetryable(st: string) bool {
+    return st == "failed" || st == "canceled" || st == "success" || st == "skipped"
+}
+
+func isCancellable(st: string) bool {
+    return includes([
+        "created", "pending", "running", "preparing",
+        "waiting_for_resource", "scheduled", "manual"
+    ], st)
+}
+
+func projectLink(baseUrl: string, path: string, suffix: string) string {
+    if path == "" { return "" }
+    return baseUrl + "/" + path + "/-/" + suffix
+}
+
+func jobTable(jobs: Json[], withActions: bool, showProject: bool) Json {
+    var columns: Json[] = []
+    if showProject { columns.push(Json { key: "project", label: "Project" }) }
+    columns.push(Json { key: "stage", label: "Stage" })
+    columns.push(Json { key: "name", label: "Job", width: "wide" })
+    columns.push(Json { key: "status", label: "Status" })
+    columns.push(Json { key: "duration", label: "Duration" })
+    columns.push(Json { key: "queued", label: "Queued" })
+    if withActions { columns.push(Json { key: "action", label: "" }) }
+
+    var rows: Json[] = []
+    for j in jobs {
+        st := j.text("status")
+        var statusText = st
+        if j.flag("allowFailure") && st == "failed" {
+            statusText = statusText + " (allowed)"
+        }
+        if j.text("failureReason") != "" && st == "failed" {
+            statusText = statusText + ": " + j.text("failureReason")
+        }
+        var cells = Json {
+            stage: j.text("stage"),
+            name: j.text("name"),
+            status: statusText,
+            duration: duration(j.get("duration")),
+            queued: duration(j.get("queued"))
+        }
+        if showProject { cells = cells.set("project", jsonValue(j.text("project"))) }
+        if withActions {
+            jId := j.text("id")
+            if st == "manual" {
+                cells = cells.set("action", actionNode("Run", "play-job:" + jId, "Job started.", "", false, ""))
+            } else if isCancellable(st) {
+                cells = cells.set("action", actionNode("Cancel", "cancel-job:" + jId, "Job cancelled.", "", false, ""))
+            } else if isRetryable(st) {
+                cells = cells.set("action", actionNode("Retry", "retry-job:" + jId, "Job retried.", "", false, ""))
+            } else {
+                cells = cells.set("action", jsonValue(""))
+            }
+        }
+        rows.push(Json { cells })
+    }
+    return Json { kind: "table", columns, rows }
+}
+
+func simpleDetail(
+    r: Json,
+    subtitle: string,
+    items: Json[],
+    extraNodes: Json[],
+    statusStr: string,
+    statusLabel: string,
+    headerActions: Json[],
+    extraSections: Json[]
+) Json {
+    var mainChildren: Json[] = [kvList(items)]
+    for node in extraNodes { mainChildren.push(node) }
+    var sections: Json[] = [sectionNode(subtitle, mainChildren)]
+    for sec in extraSections { sections.push(sec) }
+    var out = Json {
+        title: r.text("displayName"),
+        subtitle,
+        status: Json {
+            kind: "status-dot",
+            status: statusStr != "" ? statusStr : "healthy",
+            label: statusLabel != "" ? statusLabel : subtitle
+        },
+        sections
+    }
+    if headerActions.length > 0 {
+        out = out.set("headerActions", jsonValue(headerActions))
+    }
+    return out
+}
+
+func renderGroup(r: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    storage := parseJsonStr(outs.text(detailKeyStorage()))
+    subgroups := parseJsonStr(outs.text(detailKeySubgroups()))
+    used := f.get("computeMinutesUsed")
+    limit := f.get("computeMinutesLimit")
+    var usedText = ""
+    if used.kind() == "number" {
+        usedText = fmtNum(used) + (limit.kind() == "number" ? " of " + fmtNum(limit) : "")
+    }
+
+    var planChildren: Json[] = [
+        kvList([
+            kvEntry("Plan", f.get("plan"), false),
+            kvStr("Seats in use", fmtNum(f.get("seatsInUse")), false),
+            kvStr("Billable members", fmtNum(f.get("billableMembers")), false),
+            kvStr("Projects", fmtNum(f.get("projectsCount")), false),
+            kvStr("Compute minutes used", usedText, false),
+            kvStr("Repository storage", fmtBytes(f.get("repositorySizeBytes")), false),
+            kvEntry("Trial ends", f.get("trialEndsOn"), false),
+            kvEntry("Subscription ends", f.get("subscriptionEnds"), false)
+        ])
+    ]
+    if f.text("parentId") != "" {
+        planChildren.push(mutedNode("Plan, seats and compute minutes belong to the top-level group."))
+    } else if limit.kind() != "number" {
+        planChildren.push(mutedNode("GitLab only shows the compute minutes quota to instance administrators; see Usage Quotas in GitLab for yours."))
+    }
+
+    var sections: Json[] = [
+        sectionNode("Plan and usage", planChildren),
+        sectionNode("Group", [
+            kvList([
+                kvEntry("Full path", f.get("fullPath"), true),
+                kvEntry("Visibility", f.get("visibility"), false),
+                kvEntry("Description", f.get("description"), false),
+                kvStr("Group ID", outs.text("groupId"), true),
+                kvEntry("Created", f.get("createdAt"), false)
+            ])
+        ])
+    ]
+
+    stats := storage.kind() == "object" ? storage.get("rootStorageStatistics") : jsonValue(null)
+    if stats.kind() == "object" {
+        var stoItems: Json[] = [kvStr("Total", fmtBytes(stats.get("storageSize")), false)]
+        if storage.get("storageSizeLimit").kind() == "number" && storage.num("storageSizeLimit") > 0 {
+            stoItems.push(kvStr("Limit", fmtBytes(storage.get("storageSizeLimit")), false))
+        }
+        stoItems.push(kvStr("Repositories", fmtBytes(stats.get("repositorySize")), false))
+        stoItems.push(kvStr("LFS objects", fmtBytes(stats.get("lfsObjectsSize")), false))
+        stoItems.push(kvStr("Job artifacts", fmtBytes(stats.get("buildArtifactsSize")), false))
+        stoItems.push(kvStr("Pipeline artifacts", fmtBytes(stats.get("pipelineArtifactsSize")), false))
+        stoItems.push(kvStr("Packages", fmtBytes(stats.get("packagesSize")), false))
+        stoItems.push(kvStr("Container registry", fmtBytes(stats.get("containerRegistrySize")), false))
+        stoItems.push(kvStr("Wikis", fmtBytes(stats.get("wikiSize")), false))
+        stoItems.push(kvStr("Snippets", fmtBytes(stats.get("snippetsSize")), false))
+        stoItems.push(kvStr("Uploads", fmtBytes(stats.get("uploadsSize")), false))
+        sections.push(sectionNode("Storage", [kvList(stoItems)]))
+    }
+
+    subList := subgroups.kind() == "array" ? subgroups.list() : []
+    if subList.length > 0 {
+        var rows: Json[] = []
+        for s in subList {
+            rows.push(Json { cells: Json { name: s.text("name"), path: s.text("path") } })
+        }
+        sections.push(sectionNode("Subgroups", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Name" },
+                    Json { key: "path", label: "Path", width: "wide", mono: true }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    vis := f.text("visibility")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Group", f.text("plan")]),
+        status: Json { kind: "status-dot", status: "healthy", label: vis != "" ? vis : "Group" },
+        sections,
+        headerActions: openInActions(outs.text("webUrl"))
+    }
+}
+
+func renderProject(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    pipelines := parseJsonStr(outs.text(detailKeyPipelines()))
+    stats := parseJsonStr(outs.text(detailKeyStatistics()))
+    pipeList := pipelines.kind() == "array" ? pipelines.list() : []
+    hasLatest := pipeList.length > 0
+    latest := hasLatest ? pipeList[0] : jsonValue(null)
+
+    var sections: Json[] = [
+        sectionNode("Project", [
+            kvList([
+                kvEntry("Path", f.get("pathWithNamespace"), true),
+                kvEntry("Default branch", f.get("defaultBranch"), false),
+                kvEntry("Visibility", f.get("visibility"), false),
+                kvStr("Open merge requests", fmtNum(f.get("openMergeRequests")), false),
+                kvStr("Open issues", fmtNum(f.get("openIssues")), false),
+                kvStr("Stars", fmtNum(f.get("stars")), false),
+                kvStr("Forks", fmtNum(f.get("forks")), false),
+                kvEntry("CI/CD config", f.get("ciConfigPath"), false),
+                kvEntry("Last activity", f.get("lastActivityAt"), false),
+                kvEntry("Archived", f.get("archived"), false),
+                kvEntry("Project ID", f.get("projectId"), true)
+            ])
+        ]),
+        sectionNode("Clone", [
+            kvList([
+                kvStr("HTTPS", outs.text("httpCloneUrl"), true),
+                kvStr("SSH", outs.text("sshCloneUrl"), true)
+            ])
+        ])
+    ]
+
+    if stats.kind() == "object" {
+        sections.push(sectionNode("Storage", [
+            kvList([
+                kvStr("Total", fmtBytes(stats.get("storage_size")), false),
+                kvStr("Repository", fmtBytes(stats.get("repository_size")), false),
+                kvStr("Job artifacts", fmtBytes(stats.get("job_artifacts_size")), false),
+                kvStr("Packages", fmtBytes(stats.get("packages_size")), false),
+                kvStr("Container registry", fmtBytes(stats.get("container_registry_size")), false),
+                kvStr("LFS objects", fmtBytes(stats.get("lfs_objects_size")), false),
+                kvStr("Commits", fmtNum(stats.get("commit_count")), false)
+            ])
+        ]))
+    }
+
+    if pipeList.length > 0 {
+        var rows: Json[] = []
+        for p in pipeList {
+            iid := p.get("iid").present() ? p.text("iid") : p.text("id")
+            rows.push(Json {
+                cells: Json {
+                    iid,
+                    ref: p.text("ref"),
+                    status: p.text("status"),
+                    source: p.text("source"),
+                    created: p.text("created_at")
+                }
+            })
+        }
+        sections.push(sectionNode("Recent pipelines", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "iid", label: "#" },
+                    Json { key: "ref", label: "Ref", width: "wide" },
+                    Json { key: "status", label: "Status" },
+                    Json { key: "source", label: "Source" },
+                    Json { key: "created", label: "Created" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    archived := f.flag("archived")
+    var statusDot = Json { kind: "status-dot", status: "healthy", label: "Project" }
+    if archived {
+        statusDot = Json { kind: "status-dot", status: "info", label: "Archived" }
+    } else if hasLatest {
+        lSt := latest.text("status")
+        statusDot = Json { kind: "status-dot", status: runStatus(lSt), label: "Latest pipeline " + lSt }
+    }
+
+    var headerActions: Json[] = []
+    for a in openInActions(outs.text("webUrl")) { headerActions.push(a) }
+    if archived {
+        headerActions.push(actionNode("Unarchive", "unarchive", "Project unarchived.", "", false, ""))
+    } else {
+        headerActions.push(actionNode("Archive", "archive", "Project archived.", "Archive this project? It becomes read-only until unarchived.", false, "ghost"))
+    }
+
+    schema := Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Project", f.text("visibility")]),
+        status: statusDot,
+        sections,
+        headerActions
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, r.text("resourceTypeId"), defaultMetricsWindowMs())
+}
+
+func renderPipeline(r: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    jobsJson := parseJsonStr(outs.text(detailKeyJobs()))
+    jobsList := jobsJson.kind() == "array" ? jobsJson.list() : []
+    status := f.text("status")
+    covText := f.get("coverage").present() ? f.text("coverage") + "%" : ""
+
+    var sections: Json[] = [
+        sectionNode("Pipeline", [
+            kvList([
+                kvEntry("Project", f.get("project"), true),
+                kvStr("Status", status, false),
+                kvEntry("Ref", f.get("ref"), false),
+                kvEntry("Commit", f.get("sha"), true),
+                kvEntry("Source", f.get("source"), false),
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Triggered by", f.get("user"), false),
+                kvStr("Duration", duration(f.get("durationSecs")), false),
+                kvStr("Queued", duration(f.get("queuedSecs")), false),
+                kvStr("Coverage", covText, false),
+                kvEntry("Created", f.get("createdAt"), false),
+                kvEntry("Finished", f.get("finishedAt"), false)
+            ])
+        ])
+    ]
+    if jobsList.length > 0 {
+        ordered := sorted(jobsList, (a: Json, b: Json) => a.num("id") - b.num("id"))
+        sections.push(sectionNode("Jobs", [jobTable(ordered, true, false)]))
+    }
+
+    var headerActions: Json[] = []
+    for a in openInActions(outs.text("webUrl")) { headerActions.push(a) }
+    if isCancellable(status) || status == "running" {
+        headerActions.push(actionNode("Cancel", "cancel", "Pipeline cancelled.", "Cancel every running job?", false, ""))
+    }
+    if status == "failed" || status == "canceled" {
+        headerActions.push(actionNode("Retry failed jobs", "retry", "Failed jobs retried.", "", false, ""))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Pipeline", f.text("ref")]),
+        status: Json { kind: "status-dot", status: runStatus(status), label: status != "" ? status : "Pipeline" },
+        sections,
+        logs: Json { defaultTailLines: 500 },
+        headerActions
+    }
+}
+
+func renderEnvironment(r: Json, baseUrl: string, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    depsJson := parseJsonStr(outs.text(detailKeyDeployments()))
+    depsList := depsJson.kind() == "array" ? depsJson.list() : []
+    state := f.text("state")
+
+    var sections: Json[] = [
+        sectionNode("Environment", [
+            kvList([
+                kvEntry("External URL", f.get("externalUrl"), true),
+                kvEntry("Tier", f.get("tier"), false),
+                kvStr("State", state, false),
+                kvEntry("Description", f.get("description"), false),
+                kvEntry("Last deployment", f.get("lastDeploymentStatus"), false),
+                kvEntry("Last deployed ref", f.get("lastDeploymentRef"), false),
+                kvEntry("Last deployed", f.get("lastDeployedAt"), false),
+                kvEntry("Last deployed by", f.get("lastDeployedBy"), false),
+                kvEntry("Auto-stops", f.get("autoStopAt"), false),
+                kvEntry("Kubernetes namespace", f.get("kubernetesNamespace"), false),
+                kvEntry("Project", f.get("project"), true)
+            ])
+        ])
+    ]
+
+    if depsList.length > 0 {
+        var rows: Json[] = []
+        for d in depsList {
+            blocked := d.text("status") == "blocked"
+            iid := d.get("iid").present() ? d.text("iid") : d.text("id")
+            userObj := d.get("user")
+            at := d.text("finished_at") != "" ? d.text("finished_at") : d.text("created_at")
+            dId := d.text("id")
+            var cells = Json {
+                iid,
+                ref: d.text("ref"),
+                status: d.text("status"),
+                by: userObj.kind() == "object" ? userObj.text("username") : "",
+                at
+            }
+            if blocked {
+                cells = cells.set("approve", actionNode("Approve", "approve-deployment:" + dId, "Deployment approved.", "", false, ""))
+                cells = cells.set("reject", actionNode("Reject", "reject-deployment:" + dId, "Deployment rejected.", "", false, "danger"))
+            } else {
+                cells = cells.set("approve", jsonValue("")).set("reject", jsonValue(""))
+            }
+            rows.push(Json { cells })
+        }
+        sections.push(sectionNode("Recent deployments", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "iid", label: "#" },
+                    Json { key: "ref", label: "Ref", width: "wide" },
+                    Json { key: "status", label: "Status" },
+                    Json { key: "by", label: "By" },
+                    Json { key: "at", label: "When" },
+                    Json { key: "approve", label: "" },
+                    Json { key: "reject", label: "" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    var headerActions: Json[] = []
+    extUrl := f.text("externalUrl")
+    if extUrl != "" {
+        headerActions.push(Json { kind: "action", label: "Open URL", action: Json { "type": "open-url", url: extUrl } })
+    }
+    for a in openInActions(projectLink(baseUrl, f.text("project"), "environments")) { headerActions.push(a) }
+    if state == "available" {
+        headerActions.push(actionNode("Stop", "stop", "Environment stopping.", "Stop this environment? GitLab runs its on_stop job, if it has one.", false, ""))
+    }
+
+    schema := Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Environment", f.text("tier")]),
+        status: Json { kind: "status-dot", status: runStatus(state), label: state != "" ? state : "Environment" },
+        sections,
+        headerActions
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, r.text("resourceTypeId"), defaultMetricsWindowMs())
+}
+
+func renderRunner(r: Json, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    jobsJson := parseJsonStr(outs.text(detailKeyJobs()))
+    jobsList := jobsJson.kind() == "array" ? jobsJson.list() : []
+    paused := f.flag("paused")
+    status := f.text("status")
+
+    var statusDot = Json {
+        kind: "status-dot",
+        status: runStatus(status),
+        label: f.flag("busy") ? "Running jobs" : (status != "" ? status : "Runner")
+    }
+    if paused {
+        statusDot = Json { kind: "status-dot", status: "info", label: "Paused" }
+    }
+
+    var sections: Json[] = [
+        sectionNode("Runner", [
+            kvList([
+                kvStr("Status", status, false),
+                kvEntry("Paused", f.get("paused"), false),
+                kvEntry("Running jobs", f.get("busy"), false),
+                kvEntry("Tags", f.get("tagList"), false),
+                kvEntry("Runs untagged jobs", f.get("runUntagged"), false),
+                kvEntry("Locked", f.get("locked"), false),
+                kvEntry("Protected refs only", jsonValue(f.text("accessLevel") == "ref_protected"), false),
+                kvStr("Maximum timeout", duration(f.get("maximumTimeout")), false),
+                kvEntry("Version", f.get("version"), false),
+                kvEntry("Platform", f.get("platform"), false),
+                kvEntry("Last contact", f.get("contactedAt"), false),
+                kvEntry("Registered to", f.get("owner"), false),
+                kvEntry("Maintenance note", f.get("maintenanceNote"), false),
+                kvEntry("Runner ID", f.get("runnerId"), true)
+            ]),
+            mutedNode("Get credentials resets the runner's authentication token; the old token stops working.")
+        ])
+    ]
+    if jobsList.length > 0 {
+        sections.push(sectionNode("Recent jobs", [jobTable(jobsList, false, true)]))
+    }
+
+    var headerActions: Json[] = []
+    if paused {
+        headerActions.push(actionNode("Resume", "resume", "Runner resumed.", "", false, ""))
+    } else {
+        headerActions.push(actionNode("Pause", "pause", "Runner paused.", "Pause this runner? It stops picking up new jobs.", false, ""))
+    }
+
+    schema := Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Runner", f.text("runnerType")]),
+        status: statusDot,
+        sections,
+        headerActions
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, r.text("resourceTypeId"), defaultMetricsWindowMs())
+}
+
+func renderHook(r: Json) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    evJson := parseJsonStr(outs.text(detailKeyHookEvents()))
+    evList := evJson.kind() == "array" ? evJson.list() : []
+    alert := f.text("alertStatus")
+    failing := alert == "disabled" || alert == "temporarily_disabled"
+
+    var extraSections: Json[] = []
+    if evList.length > 0 {
+        var rows: Json[] = []
+        for e in evList {
+            durVal := e.get("executionDuration")
+            timeText := durVal.kind() == "number" ? "" + round(durVal.asNum() * 1000) + " ms" : ""
+            rows.push(Json {
+                cells: Json {
+                    at: e.text("at"),
+                    trigger: e.text("trigger"),
+                    status: e.text("status"),
+                    time: timeText
+                }
+            })
+        }
+        extraSections.push(sectionNode("Recent deliveries (7 days)", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "at", label: "When", width: "wide" },
+                    Json { key: "trigger", label: "Event" },
+                    Json { key: "status", label: "Response" },
+                    Json { key: "time", label: "Took" }
+                ],
+                rows
+            }
+        ]))
+    }
+
+    return simpleDetail(
+        r,
+        r.text("resourceTypeId") == "group-webhook" ? "Group Webhook" : "Project Webhook",
+        [
+            kvEntry("URL", f.get("url"), true),
+            kvEntry("Name", f.get("name"), false),
+            kvEntry("Description", f.get("description"), false),
+            kvEntry("Events", f.get("events"), false),
+            kvEntry("Push branch filter", f.get("pushEventsBranchFilter"), false),
+            kvEntry("Verify TLS", f.get("enableSslVerification"), false),
+            kvEntry("Secret token set", f.get("tokenSet"), false),
+            kvStr("Delivery status", alert, false),
+            kvEntry("Disabled until", f.get("disabledUntil"), false),
+            kvEntry("Created", f.get("createdAt"), false)
+        ],
+        [],
+        failing ? "error" : "healthy",
+        failing ? "Disabled after failures" : "Active",
+        [actionNode("Send test push", "test", "Test push event sent.", "", false, "")],
+        extraSections
+    )
+}
+
+export func renderGitLabDetail(r: Json, baseUrl: string, resourceTypes: Json[]) Json {
+    f := r.get("fields")
+    outs := r.get("resolvedOutputs")
+    rtId := r.text("resourceTypeId")
+
+    if rtId == "group" {
+        return withDetailMetricsCapability(renderGroup(r), resourceTypes, rtId, 365 * 24 * 60 * 60 * 1000)
+    }
+    if rtId == "project" { return renderProject(r, resourceTypes) }
+    if rtId == "pipeline" { return renderPipeline(r) }
+    if rtId == "environment" { return renderEnvironment(r, baseUrl, resourceTypes) }
+    if rtId == "runner" { return renderRunner(r, resourceTypes) }
+    if rtId == "project-webhook" || rtId == "group-webhook" { return renderHook(r) }
+
+    if rtId == "protected-branch" {
+        force := f.flag("allowForcePush")
+        return simpleDetail(
+            r,
+            "Protected Branch",
+            [
+                kvEntry("Branch", f.get("name"), true),
+                kvEntry("Allowed to push", f.get("pushAccess"), false),
+                kvEntry("Allowed to merge", f.get("mergeAccess"), false),
+                kvEntry("Force push allowed", f.get("allowForcePush"), false),
+                kvEntry("Code owner approval required", f.get("codeOwnerApprovalRequired"), false),
+                kvEntry("Inherited from group", f.get("inherited"), false),
+                kvEntry("Project", f.get("project"), true)
+            ],
+            [mutedNode("Changing who may push or merge re-protects the branch with the new levels (GitLab only edits levels in place on Premium). Rules for specific users, groups or deploy keys are kept only on Premium and Ultimate.")],
+            force ? "degraded" : "healthy",
+            force ? "Force push allowed" : "Protected",
+            openInActions(projectLink(baseUrl, f.text("project"), "settings/repository")),
+            []
+        )
+    }
+
+    if rtId == "project-variable" || rtId == "group-variable" {
+        isGroup := rtId == "group-variable"
+        isProtected := f.flag("protected")
+        isMasked := f.flag("masked")
+        isHidden := f.flag("hidden")
+        ownerVal := f.get("group").present() ? f.get("group") : f.get("project")
+        return simpleDetail(
+            r,
+            isGroup ? "Group Variable" : "Project Variable",
+            [
+                kvEntry("Key", f.get("key"), true),
+                kvEntry("Environment scope", f.get("environmentScope"), false),
+                kvStr("Type", f.text("variableType") == "file" ? "File" : "Variable", false),
+                kvEntry("Protected", f.get("protected"), false),
+                kvEntry("Masked", f.get("masked"), false),
+                kvEntry("Hidden", f.get("hidden"), false),
+                kvEntry("Raw", f.get("raw"), false),
+                kvEntry("Description", f.get("description"), false),
+                kvEntry(isGroup ? "Group" : "Project", ownerVal, true)
+            ],
+            [mutedNode(isHidden
+                ? "Hidden: GitLab never returns the value. Type a new value under Edit to change any setting."
+                : "The value is never stored in Infrawrench. Edit replaces it, or keeps it when left empty.")],
+            isProtected || isMasked ? "healthy" : "degraded",
+            isMasked ? "Masked" : (isProtected ? "Protected" : "Visible"),
+            [],
+            []
+        )
+    }
+
+    if rtId == "pipeline-schedule" {
+        active := f.get("active").kind() != "boolean" || f.flag("active")
+        lastSt := f.text("lastPipelineStatus")
+        st := !active ? "info" : (lastSt != "" ? runStatus(lastSt) : "healthy")
+        var actions: Json[] = [
+            actionNode("Run now", "play", "Scheduled pipeline started.", "", false, "")
+        ]
+        if active {
+            actions.push(actionNode("Deactivate", "deactivate", "Schedule deactivated.", "", false, "ghost"))
+        } else {
+            actions.push(actionNode("Activate", "activate", "Schedule activated.", "", false, ""))
+        }
+        actions.push(actionNode("Take ownership", "take-ownership", "You now own this schedule.", "Take ownership? Scheduled pipelines then run as you, with your permissions.", false, "ghost"))
+        return simpleDetail(
+            r,
+            "Pipeline Schedule",
+            [
+                kvEntry("Cron", f.get("cron"), true),
+                kvEntry("Time zone", f.get("cronTimezone"), false),
+                kvEntry("Ref", f.get("ref"), false),
+                kvEntry("Active", f.get("active"), false),
+                kvEntry("Next run", f.get("nextRunAt"), false),
+                kvEntry("Owner", f.get("owner"), false),
+                kvEntry("Last pipeline", f.get("lastPipelineStatus"), false),
+                kvEntry("Variables", f.get("variables"), false),
+                kvEntry("Project", f.get("project"), true)
+            ],
+            [],
+            st,
+            active ? "Active" : "Inactive",
+            actions,
+            []
+        )
+    }
+
+    if rtId == "container-repository" {
+        base := simpleDetail(
+            r,
+            "Container Repository",
+            [
+                kvEntry("Location", f.get("location"), true),
+                kvStr("Tags", fmtNum(f.get("tagsCount")), false),
+                kvStr("Size", fmtBytes(f.get("sizeBytes")), false),
+                kvEntry("Last cleanup", f.get("cleanupPolicyStartedAt"), false),
+                kvEntry("Status", f.get("status"), false),
+                kvEntry("Project", f.get("project"), true),
+                kvEntry("Created", f.get("createdAt"), false)
+            ],
+            [mutedNode("Every tag's digest and size are under Artifacts.")],
+            "healthy",
+            "Container Repository",
+            [actionNode("Clean up old tags", "cleanup", "Tag cleanup started.", "Delete every tag older than 30 days except the newest 10? GitLab runs this in the background.", true, "danger")],
+            []
+        )
+        return base.set("artifactRegistry", Json { format: "docker", supportsTags: true })
+    }
+
+    if rtId == "package" {
+        filesJson := parseJsonStr(outs.text(detailKeyFiles()))
+        hasFiles := filesJson.kind() == "array"
+        filesList := hasFiles ? filesJson.list() : []
+        var total = 0
+        for fileItem in filesList {
+            if fileItem.get("size").kind() == "number" {
+                total = total + fileItem.num("size")
+            }
+        }
+        pkgType := f.text("packageType")
+        base := simpleDetail(
+            r,
+            "Package",
+            [
+                kvEntry("Name", f.get("name"), true),
+                kvEntry("Version", f.get("version"), false),
+                kvEntry("Type", f.get("packageType"), false),
+                kvEntry("Status", f.get("status"), false),
+                kvStr("Files", hasFiles ? "" + filesList.length : "", false),
+                kvStr("Total size", hasFiles ? formatBytes(total) : "", false),
+                kvEntry("Built by pipeline", f.get("pipelineStatus"), false),
+                kvEntry("Last downloaded", f.get("lastDownloadedAt"), false),
+                kvEntry("Project", f.get("project"), true),
+                kvEntry("Published", f.get("createdAt"), false)
+            ],
+            [],
+            "healthy",
+            "Package",
+            openInActions(projectLink(baseUrl, f.text("project"), "packages")),
+            []
+        )
+        return base.set("artifactRegistry", Json { format: pkgType != "" ? pkgType : "generic", supportsTags: false })
+    }
+
+    if rtId == "deploy-key" {
+        canPush := f.flag("canPush")
+        return simpleDetail(
+            r,
+            "Deploy Key",
+            [
+                kvEntry("Title", f.get("title"), false),
+                kvEntry("Fingerprint", f.get("fingerprint"), true),
+                kvEntry("Write access", f.get("canPush"), false),
+                kvEntry("Expires", f.get("expiresAt"), false),
+                kvEntry("Project", f.get("project"), true),
+                kvEntry("Created", f.get("createdAt"), false)
+            ],
+            [],
+            canPush ? "degraded" : "healthy",
+            canPush ? "Read-write" : "Read-only",
+            [],
+            []
+        )
+    }
+
+    if rtId == "deploy-token" || rtId == "group-deploy-token" {
+        isGroup := rtId == "group-deploy-token"
+        revoked := f.flag("revoked")
+        expired := f.flag("expired")
+        dead := revoked || expired
+        ownerVal := f.get("group").present() ? f.get("group") : f.get("project")
+        return simpleDetail(
+            r,
+            isGroup ? "Group Deploy Token" : "Deploy Token",
+            [
+                kvEntry("Username", f.get("username"), true),
+                kvEntry("Scopes", f.get("scopes"), false),
+                kvEntry("Expires", f.get("expiresAt"), false),
+                kvEntry("Revoked", f.get("revoked"), false),
+                kvEntry("Expired", f.get("expired"), false),
+                kvEntry(isGroup ? "Group" : "Project", ownerVal, true)
+            ],
+            [mutedNode("GitLab shows a token once. Tokens created from Infrawrench are kept as the sensitive Token output; others cannot be recovered.")],
+            dead ? "error" : "healthy",
+            revoked ? "Revoked" : (expired ? "Expired" : "Active"),
+            [],
+            []
+        )
+    }
+
+    if rtId == "release" {
+        desc := f.text("description")
+        var extra: Json[] = []
+        if desc != "" {
+            extra.push(Json { kind: "text", variant: "body", content: desc })
+        }
+        return simpleDetail(
+            r,
+            "Release",
+            [
+                kvEntry("Tag", f.get("tagName"), true),
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Released", f.get("releasedAt"), false),
+                kvEntry("Upcoming", f.get("upcoming"), false),
+                kvEntry("Author", f.get("author"), false),
+                kvEntry("Commit", f.get("commit"), true),
+                kvEntry("Milestones", f.get("milestones"), false),
+                kvStr("Assets", fmtNum(f.get("assetCount")), false),
+                kvEntry("Project", f.get("project"), true)
+            ],
+            extra,
+            "healthy",
+            "Release",
+            openInActions(outs.text("webUrl")),
+            []
+        )
+    }
+
+    if rtId == "project-member" || rtId == "group-member" {
+        isGroup := rtId == "group-member"
+        ownerVal := f.get("group").present() ? f.get("group") : f.get("project")
+        role := f.text("accessLevel")
+        return simpleDetail(
+            r,
+            isGroup ? "Group Member" : "Project Member",
+            [
+                kvEntry("Username", f.get("username"), true),
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Role", f.get("accessLevel"), false),
+                kvEntry("Custom role", f.get("customRole"), false),
+                kvEntry("Access expires", f.get("expiresAt"), false),
+                kvEntry("State", f.get("state"), false),
+                kvEntry("Added", f.get("createdAt"), false),
+                kvEntry(isGroup ? "Group" : "Project", ownerVal, true)
+            ],
+            [],
+            "healthy",
+            role != "" ? role : "Member",
+            [],
+            []
+        )
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        sections: [sectionNode("Details", [mutedNode("No details.")])]
+    }
+}
+
+export func renderGitLabSidebar(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    base := Json { id: r.text("id"), label: r.text("displayName") }
+    if rtId == "pipeline" {
+        return base.set("status", Json { kind: "status-dot", status: runStatus(f.text("status")) })
+    }
+    if rtId == "environment" {
+        return base.set("status", Json { kind: "status-dot", status: runStatus(f.text("state")) })
+    }
+    if rtId == "runner" {
+        st := f.flag("paused") ? "info" : runStatus(f.text("status"))
+        return base.set("status", Json { kind: "status-dot", status: st })
+    }
+    if rtId == "pipeline-schedule" {
+        st := f.get("active").kind() == "boolean" && !f.flag("active") ? "info" : "healthy"
+        return base.set("status", Json { kind: "status-dot", status: st })
+    }
+    if rtId == "project" {
+        if f.flag("archived") {
+            return base.set("status", Json { kind: "status-dot", status: "info" })
+        }
+        return base
+    }
+    return base
+}

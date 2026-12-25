@@ -1,0 +1,103 @@
+import { jsonValue, readJson } from "std/json"
+import { trim } from "std/str"
+import { isoFromMillis } from "std/time"
+import { sorted } from "std/collections"
+
+export func algoliaStatusPageUrl() string {
+    return "https://status.algolia.com"
+}
+
+func resolvedWindowMs() number {
+    return 3 * 86400000
+}
+
+func impactOf(status: string) string {
+    if status == "major_outage" { return "major" }
+    return "minor"
+}
+
+func entryStatus(entry: Json) string {
+    v := entry.get("v")
+    return v.kind() == "object" ? v.text("status") : ""
+}
+
+func entryTitle(entry: Json) string {
+    v := entry.get("v")
+    return v.kind() == "object" ? v.text("title") : ""
+}
+
+func buildIncident(cluster: string, startEntry: Json, lastEntry: Json, resolvedEntry: Json, nowMs: number) Json {
+    resolved := resolvedEntry.present()
+    if resolved {
+        endT := resolvedEntry.num("t")
+        if nowMs - endT > resolvedWindowMs() {
+            return jsonValue(null)
+        }
+    }
+    startStatus := entryStatus(startEntry)
+    lastStatus := entryStatus(lastEntry)
+    worst := startStatus == "major_outage" || lastStatus == "major_outage" ? "major_outage" : lastStatus
+    startT := startEntry.num("t")
+    startTitle := entryTitle(startEntry)
+    title := trim(startTitle != "" ? startTitle : "Incident on cluster " + cluster)
+    refEntry := resolved ? resolvedEntry : lastEntry
+    var item = Json {
+        externalId: cluster + "-" + startT,
+        title,
+        state: resolved ? "resolved" : "investigating",
+        impact: impactOf(worst),
+        url: algoliaStatusPageUrl(),
+        startedAt: isoFromMillis(startT),
+        lastUpdateAt: isoFromMillis(refEntry.num("t")),
+        lastUpdateText: trim(entryTitle(refEntry)),
+        regions: [cluster],
+        services: ["Search API"]
+    }
+    if resolved {
+        item = item.set("resolvedAt", jsonValue(isoFromMillis(resolvedEntry.num("t"))))
+    }
+    return item
+}
+
+export func parseAlgoliaStatusFeed(body: string, nowMs: number) Json {
+    doc := readJson(body)
+    if doc.kind() != "object" || doc.get("incidents").kind() != "object" {
+        return Json {
+            ok: false,
+            incidents: [],
+            error: "Algolia status feed: no `incidents` object"
+        }
+    }
+    incidentsObj := doc.get("incidents")
+    var out: Json[] = []
+    for cluster in incidentsObj.keys() {
+        var numericEntries: Json[] = []
+        for rawEntry in incidentsObj.rows(cluster) {
+            if rawEntry.kind() == "object" && rawEntry.get("t").kind() == "number" {
+                numericEntries.push(rawEntry)
+            }
+        }
+        if numericEntries.length == 0 { continue }
+        entries := sorted(numericEntries, (a: Json, b: Json) => a.num("t") - b.num("t"))
+
+        var startEntry = jsonValue(null)
+        var lastEntry = jsonValue(null)
+        for e in entries {
+            st := entryStatus(e)
+            if st != "" && st != "operational" {
+                if !startEntry.present() { startEntry = e }
+                lastEntry = e
+            } else if startEntry.present() {
+                inc := buildIncident(cluster, startEntry, lastEntry, e, nowMs)
+                if inc.present() { out.push(inc) }
+                startEntry = jsonValue(null)
+                lastEntry = jsonValue(null)
+            }
+        }
+        if startEntry.present() {
+            inc := buildIncident(cluster, startEntry, lastEntry, jsonValue(null), nowMs)
+            if inc.present() { out.push(inc) }
+        }
+    }
+    return Json { ok: true, incidents: out, error: "" }
+}

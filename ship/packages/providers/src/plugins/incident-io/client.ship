@@ -1,0 +1,881 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, startsWith, stripPrefix, join, substring, len } from "std/str"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { finite, parseNumber } from "std/math"
+import { randomBytesHex } from "std/crypto"
+import { dict, sorted } from "std/collections"
+import { externalIdOf, pathEncode } from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, HttpHostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { ioGet, ioPost, ioPut, ioDelete, ioGetAll, readAllMaxPages, requireIoList } from "./api"
+import {
+    openCategories,
+    endedEscalationStatuses,
+    mapIncident,
+    mapSchedule,
+    mapEscalationPath,
+    mapEscalation,
+    mapAlertSource,
+    mapAlertRoute,
+    mapSeverity,
+    mapIncidentStatus,
+    mapCatalogType,
+    mapWorkflow,
+    mapStatusPage,
+    mapMaintenanceWindow,
+    mapUser,
+    mapTeam
+} from "./mappers"
+import {
+    alertSources,
+    listTargets,
+    sendPagingEvent,
+    listOnCallSources,
+    scheduleEntries,
+    resolveOnCall,
+    listIncidents,
+    getIncident,
+    incidentStatuses,
+    updateIncident,
+    dateMs
+} from "./paging"
+import {
+    shiftsKey,
+    overridesKey,
+    layersKey,
+    usersKey,
+    statusesKey,
+    severitiesKey,
+    eventsKey,
+    alertsKey,
+    durationsKey,
+    respondersKey,
+    cmdPostUpdate,
+    cmdAddOverride,
+    actAcknowledge,
+    actCancel,
+    actEndMaintenance,
+    actDeleteOverridePrefix,
+    renderIncidentIoDetail,
+    renderIncidentIoSidebar
+} from "./render"
+
+func recentWindowMs() number { return 7 * 24 * 3600000 }
+func escalationWindowMs() number { return 90 * 24 * 3600000 }
+
+func daysAgoDate(ms: number) string {
+    iso := isoFromMillis(now() - ms)
+    return len(iso) >= 10 ? substring(iso, 0, 10) : ""
+}
+
+func trimmedField(fields: Json, key: string) string {
+    return trim(fields.text(key))
+}
+
+export func parsePromptValues(args: Json) Json {
+    if args.kind() != "array" || args.list().length == 0 { return Json {} }
+    first := args.at(0)
+    if first.kind() != "string" || first.asText() == "" { return Json {} }
+    parsed := readJson(first.asText())
+    if parsed.kind() != "object" { return Json {} }
+    var out = Json {}
+    for k in parsed.keys() {
+        v := parsed.get(k)
+        out = out.set(k, jsonValue(v.present() ? v.asText() : ""))
+    }
+    return out
+}
+
+func userOption(u: Json) Json {
+    id := u.text("id")
+    name := u.text("name") != "" ? u.text("name") : (u.text("email") != "" ? u.text("email") : id)
+    var opt = Json { id, name }
+    if u.text("email") != "" {
+        opt = opt.set("description", jsonValue(u.text("email")))
+    }
+    return opt
+}
+
+func shiftRow(s: Json) Json {
+    userObj := s.get("user")
+    name := userObj.text("name") != "" ? userObj.text("name") : userObj.text("email")
+    return Json {
+        name,
+        start: s.text("start_at"),
+        end: s.text("end_at")
+    }
+}
+
+func requiredId(typeId: string, resId: string) Json {
+    ext := externalIdOf(resId)
+    if trim(ext) == "" {
+        return Json { ok: false, error: "incident.io plugin: " + typeId + " \"" + resId + "\" has no id" }
+    }
+    return Json { ok: true, id: ext }
+}
+
+func fetchSeverities(ctx: Json, http: HttpHostServices) Json {
+    path := "/v1/severities"
+    res := ioGet(ctx, http, path, Json {})
+    if !res.flag("ok") { return res }
+    checked := requireIoList(res.get("body"), path, "severities")
+    if !checked.flag("ok") { return checked }
+    rows := sorted(checked.rows("items"), (a: Json, b: Json) => a.num("rank") - b.num("rank"))
+    return Json { ok: true, items: rows }
+}
+
+func fetchUsers(ctx: Json, http: HttpHostServices, partial: bool) Json {
+    return ioGetAll(ctx, http, "/v2/users", "users", Json {}, 250, readAllMaxPages(250), partial)
+}
+
+func listResourcesInternal(ctx: Json, http: HttpHostServices, typeId: string, accountId: string) Json {
+    if typeId == "incident-io-incident" {
+        openRes := ioGetAll(
+            ctx, http, "/v2/incidents", "incidents",
+            Json { status_category: Json { one_of: openCategories() } },
+            250, readAllMaxPages(250), false
+        )
+        if !openRes.flag("ok") { return openRes }
+        recentRes := ioGetAll(
+            ctx, http, "/v2/incidents", "incidents",
+            Json { updated_at: Json { gte: [daysAgoDate(recentWindowMs())] } },
+            250, readAllMaxPages(250), false
+        )
+        if !recentRes.flag("ok") { return recentRes }
+        byId := dict<Json>()
+        var order: string[] = []
+        for inc in recentRes.rows("items") {
+            id := inc.text("id")
+            if id != "" {
+                if !byId.has(id) { order.push(id) }
+                byId.put(id, inc)
+            }
+        }
+        for inc in openRes.rows("items") {
+            id := inc.text("id")
+            if id != "" {
+                if !byId.has(id) { order.push(id) }
+                byId.put(id, inc)
+            }
+        }
+        var out: Json[] = []
+        for id in order {
+            out.push(mapIncident(accountId, byId.getOr(id, Json {})))
+        }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-escalation" {
+        openRes := ioGetAll(
+            ctx, http, "/v2/escalations", "escalations",
+            Json { status: Json { not_in: endedEscalationStatuses() } },
+            50, readAllMaxPages(50), false
+        )
+        if !openRes.flag("ok") { return openRes }
+        recentRes := ioGetAll(
+            ctx, http, "/v2/escalations", "escalations",
+            Json { updated_at: Json { gte: [daysAgoDate(escalationWindowMs())] } },
+            50, readAllMaxPages(50), false
+        )
+        if !recentRes.flag("ok") { return recentRes }
+        byId := dict<Json>()
+        var order: string[] = []
+        for esc in recentRes.rows("items") {
+            id := esc.text("id")
+            if id != "" {
+                if !byId.has(id) { order.push(id) }
+                byId.put(id, esc)
+            }
+        }
+        for esc in openRes.rows("items") {
+            id := esc.text("id")
+            if id != "" {
+                if !byId.has(id) { order.push(id) }
+                byId.put(id, esc)
+            }
+        }
+        var out: Json[] = []
+        for id in order {
+            out.push(mapEscalation(accountId, byId.getOr(id, Json {})))
+        }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-alert-source" {
+        res := alertSources(ctx, http)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for s in res.rows("items") { out.push(mapAlertSource(accountId, s)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-alert-route" {
+        res := ioGetAll(ctx, http, "/v2/alert_routes", "alert_routes", Json {}, 50, readAllMaxPages(50), false)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for r in res.rows("items") { out.push(mapAlertRoute(accountId, r)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-schedule" {
+        res := ioGetAll(ctx, http, "/v2/schedules", "schedules", Json {}, 25, readAllMaxPages(25), false)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for s in res.rows("items") { out.push(mapSchedule(accountId, s)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-escalation-path" {
+        res := ioGetAll(ctx, http, "/v2/escalation_paths", "escalation_paths", Json {}, 25, readAllMaxPages(25), false)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for p in res.rows("items") { out.push(mapEscalationPath(accountId, p)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-severity" {
+        res := fetchSeverities(ctx, http)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for s in res.rows("items") { out.push(mapSeverity(accountId, s)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-status" {
+        res := incidentStatuses(ctx, http)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for s in res.rows("items") { out.push(mapIncidentStatus(accountId, s)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-catalog-type" {
+        path := "/v3/catalog_types"
+        res := ioGet(ctx, http, path, Json {})
+        if !res.flag("ok") { return res }
+        checked := requireIoList(res.get("body"), path, "catalog_types")
+        if !checked.flag("ok") { return checked }
+        var out: Json[] = []
+        for t in checked.rows("items") { out.push(mapCatalogType(accountId, t)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-workflow" {
+        path := "/v2/workflows"
+        res := ioGet(ctx, http, path, Json {})
+        if !res.flag("ok") { return res }
+        checked := requireIoList(res.get("body"), path, "workflows")
+        if !checked.flag("ok") { return checked }
+        var out: Json[] = []
+        for w in checked.rows("items") { out.push(mapWorkflow(accountId, w)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-status-page" {
+        res := ioGetAll(ctx, http, "/v2/status_pages", "status_pages", Json {}, 250, readAllMaxPages(250), false)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for p in res.rows("items") { out.push(mapStatusPage(accountId, p)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-maintenance-window" {
+        res := ioGetAll(ctx, http, "/v1/maintenance_windows", "maintenance_windows", Json {}, 50, readAllMaxPages(50), false)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for w in res.rows("items") {
+            if w.text("archived_at") != "" { continue }
+            out.push(mapMaintenanceWindow(accountId, w))
+        }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-user" {
+        res := fetchUsers(ctx, http, false)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for u in res.rows("items") { out.push(mapUser(accountId, u)) }
+        return Json { ok: true, items: out }
+    }
+    if typeId == "incident-io-team" {
+        res := ioGetAll(ctx, http, "/v3/teams", "teams", Json {}, 250, readAllMaxPages(250), false)
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for t in res.rows("items") { out.push(mapTeam(accountId, t)) }
+        return Json { ok: true, items: out }
+    }
+    return Json { ok: false, error: "incident.io plugin: unknown resource type \"" + typeId + "\"" }
+}
+
+func getResourceInternal(ctx: Json, http: HttpHostServices, typeId: string, resId: string, accountId: string) Json {
+    ext := externalIdOf(resId)
+    id := pathEncode(ext)
+    if typeId == "incident-io-incident" {
+        res := ioGet(ctx, http, "/v2/incidents/" + id, Json {})
+        if !res.flag("ok") { return res }
+        inc := res.get("body").get("incident")
+        if inc.kind() != "object" {
+            return Json { ok: false, status: 404, error: "incident.io incident not found" }
+        }
+        r := mapIncident(accountId, inc)
+        stRes := incidentStatuses(ctx, http)
+        sevRes := fetchSeverities(ctx, http)
+        var statusOpts: Json[] = []
+        if stRes.flag("ok") {
+            for s in stRes.rows("items") {
+                statusOpts.push(Json { id: s.text("id"), name: s.text("name"), description: s.text("category") })
+            }
+        }
+        var sevOpts: Json[] = []
+        if sevRes.flag("ok") {
+            for s in sevRes.rows("items") {
+                sevOpts.push(Json { id: s.text("id"), name: s.text("name") })
+            }
+        }
+        var durations: Json[] = []
+        for d in inc.rows("duration_metrics") {
+            if d.get("value_seconds").kind() == "number" {
+                durations.push(Json {
+                    name: d.get("duration_metric").text("name"),
+                    seconds: d.num("value_seconds")
+                })
+            }
+        }
+        var f = r.get("fields")
+        f = f.set(statusesKey(), jsonValue(jsonValue(statusOpts).encode()))
+        f = f.set(severitiesKey(), jsonValue(jsonValue(sevOpts).encode()))
+        f = f.set(durationsKey(), jsonValue(jsonValue(durations).encode()))
+        return Json { ok: true, resource: r.set("fields", f) }
+    }
+    if typeId == "incident-io-escalation" {
+        res := ioGet(ctx, http, "/v2/escalations/" + id, Json {})
+        if !res.flag("ok") { return res }
+        esc := res.get("body").get("escalation")
+        if esc.kind() != "object" {
+            return Json { ok: false, status: 404, error: "incident.io escalation not found" }
+        }
+        r := mapEscalation(accountId, esc)
+        var events: Json[] = []
+        for ev in esc.rows("events") {
+            var uNames: string[] = []
+            for u in ev.rows("users") {
+                un := u.text("name") != "" ? u.text("name") : u.text("email")
+                uNames.push(un)
+            }
+            events.push(Json {
+                event: ev.text("event"),
+                at: ev.text("occurred_at"),
+                users: join(uNames, ", ")
+            })
+        }
+        f := r.get("fields").set(eventsKey(), jsonValue(jsonValue(events).encode()))
+        return Json { ok: true, resource: r.set("fields", f) }
+    }
+    if typeId == "incident-io-alert-source" {
+        res := ioGet(ctx, http, "/v2/alert_sources/" + id, Json {})
+        if !res.flag("ok") { return res }
+        src := res.get("body").get("alert_source")
+        if src.kind() != "object" {
+            return Json { ok: false, status: 404, error: "incident.io alert source not found" }
+        }
+        r := mapAlertSource(accountId, src)
+        alertsRes := ioGetAll(
+            ctx, http, "/v2/alerts", "alerts",
+            Json { alert_source: Json { one_of: [ext] } },
+            25, 1, true
+        )
+        var alertRows: Json[] = []
+        if alertsRes.flag("ok") {
+            for a in alertsRes.rows("items") {
+                alertRows.push(Json {
+                    title: a.text("title"),
+                    status: a.text("status"),
+                    key: a.text("deduplication_key"),
+                    at: a.text("created_at")
+                })
+            }
+        }
+        f := r.get("fields").set(alertsKey(), jsonValue(jsonValue(alertRows).encode()))
+        return Json { ok: true, resource: r.set("fields", f) }
+    }
+    if typeId == "incident-io-schedule" {
+        res := ioGet(ctx, http, "/v2/schedules/" + id, Json {})
+        if !res.flag("ok") { return res }
+        sched := res.get("body").get("schedule")
+        if sched.kind() != "object" {
+            return Json { ok: false, status: 404, error: "incident.io schedule not found" }
+        }
+        r := mapSchedule(accountId, sched)
+        nowMs := now()
+        entriesRes := scheduleEntries(ctx, http, ext, nowMs, nowMs + 7 * 24 * 3600000)
+        if !entriesRes.flag("ok") && entriesRes.flag("incomplete") {
+            return entriesRes
+        }
+        overridesRes := ioGetAll(
+            ctx, http, "/v2/schedule_overrides", "overrides",
+            Json { schedule_id: ext },
+            250, readAllMaxPages(250), false
+        )
+        if !overridesRes.flag("ok") && overridesRes.flag("incomplete") {
+            return overridesRes
+        }
+        usersRes := fetchUsers(ctx, http, true)
+        var layers: Json[] = []
+        for rot in sched.get("config").rows("rotations") {
+            rotLayers := rot.rows("layers")
+            rotName := rot.text("name") != "" ? rot.text("name") : rot.text("id")
+            for layer in rotLayers {
+                layerName := layer.text("name") != "" ? layer.text("name") : layer.text("id")
+                fullName := rotLayers.length > 1 ? rotName + " / " + layerName : rotName
+                layers.push(Json {
+                    id: rot.text("id") + ":" + layer.text("id"),
+                    name: fullName
+                })
+            }
+        }
+        var shiftRows: Json[] = []
+        if entriesRes.flag("ok") {
+            for entry in entriesRes.rows("items") {
+                shiftRows.push(shiftRow(entry))
+            }
+        }
+        var upcoming: Json[] = []
+        if overridesRes.flag("ok") {
+            for ov in overridesRes.rows("items") {
+                endStr := ov.text("end_at")
+                if endStr != "" {
+                    eMs := isoMillis(endStr)
+                    if finite(eMs) && eMs <= nowMs { continue }
+                }
+                sr := shiftRow(ov)
+                upcoming.push(Json {
+                    id: ov.text("id"),
+                    name: sr.text("name"),
+                    start: sr.text("start"),
+                    end: sr.text("end")
+                })
+            }
+        }
+        var userOpts: Json[] = []
+        if usersRes.flag("ok") {
+            for u in usersRes.rows("items") {
+                userOpts.push(userOption(u))
+            }
+        }
+        var f = r.get("fields")
+        f = f.set(shiftsKey(), jsonValue(jsonValue(shiftRows).encode()))
+        f = f.set(overridesKey(), jsonValue(jsonValue(upcoming).encode()))
+        f = f.set(usersKey(), jsonValue(jsonValue(userOpts).encode()))
+        f = f.set(layersKey(), jsonValue(jsonValue(layers).encode()))
+        return Json { ok: true, resource: r.set("fields", f) }
+    }
+    if typeId == "incident-io-escalation-path" {
+        res := ioGet(ctx, http, "/v2/escalation_paths/" + id, Json {})
+        if !res.flag("ok") { return res }
+        ep := res.get("body").get("escalation_path")
+        if ep.kind() != "object" {
+            return Json { ok: false, status: 404, error: "incident.io escalation path not found" }
+        }
+        r := mapEscalationPath(accountId, ep)
+        var responders: Json[] = []
+        for u in ep.rows("current_responders") {
+            responders.push(userOption(u))
+        }
+        f := r.get("fields").set(respondersKey(), jsonValue(jsonValue(responders).encode()))
+        return Json { ok: true, resource: r.set("fields", f) }
+    }
+    if typeId == "incident-io-severity" {
+        res := ioGet(ctx, http, "/v1/severities/" + id, Json {})
+        if !res.flag("ok") { return res }
+        sev := res.get("body").get("severity")
+        if sev.kind() != "object" {
+            return Json { ok: false, status: 404, error: "incident.io severity not found" }
+        }
+        return Json { ok: true, resource: mapSeverity(accountId, sev) }
+    }
+    if typeId == "incident-io-maintenance-window" {
+        res := ioGet(ctx, http, "/v1/maintenance_windows/" + id, Json {})
+        if !res.flag("ok") { return res }
+        mw := res.get("body").get("maintenance_window")
+        if mw.kind() != "object" {
+            return Json { ok: false, status: 404, error: "incident.io maintenance window not found" }
+        }
+        return Json { ok: true, resource: mapMaintenanceWindow(accountId, mw) }
+    }
+    listRes := listResourcesInternal(ctx, http, typeId, accountId)
+    if !listRes.flag("ok") { return listRes }
+    for item in listRes.rows("items") {
+        if item.text("externalId") == ext {
+            return Json { ok: true, resource: item }
+        }
+    }
+    return Json { ok: false, status: 404, error: "incident.io " + typeId + " not found" }
+}
+
+export func createIncidentIoClient(credentials: Json, services: HostServices) PluginClient | null {
+    apiKey := trim(credentials.text("apiKey"))
+    if apiKey == "" {
+        return null
+    }
+    caCert := credentials.text("caCert")
+    ctx := Json { apiKey, caCert }
+    http := httpOf(services)
+    sourceCache := dict<Json>()
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resId := args.length > 1 ? args[1].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4] : jsonValue([])
+        values := parsePromptValues(cmdArgs)
+        idCheck := requiredId(typeId, resId)
+        if !idCheck.flag("ok") { return ClientReply.Err(idCheck.text("error"), 0) }
+        ext := idCheck.text("id")
+        if typeId == "incident-io-incident" && command == cmdPostUpdate() {
+            message := trim(values.text("message"))
+            if message == "" { return ClientReply.Err("Write the update.", 0) }
+            var body = Json {
+                incident_id: ext,
+                message,
+                idempotency_key: "infrawrench-" + ext + "-" + now()
+            }
+            if values.text("statusId") != "" {
+                body = body.set("to_incident_status_id", jsonValue(values.text("statusId")))
+            }
+            if values.text("severityId") != "" {
+                body = body.set("to_severity_id", jsonValue(values.text("severityId")))
+            }
+            res := ioPost(ctx, http, "/v2/incident_updates", Json {}, body, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        if typeId == "incident-io-schedule" && command == cmdAddOverride() {
+            layerParts := split(values.text("layer"), ":")
+            rotationId := layerParts.length > 0 ? layerParts[0] : ""
+            layerId := layerParts.length > 1 ? layerParts[1] : ""
+            user := trim(values.text("userId"))
+            start := trim(values.text("start"))
+            end := trim(values.text("end"))
+            if rotationId == "" || layerId == "" || user == "" || start == "" || end == "" {
+                return ClientReply.Err("Pick who, the rotation, from and to.", 0)
+            }
+            if isoMillis(end) <= isoMillis(start) {
+                return ClientReply.Err("The override must end after it starts.", 0)
+            }
+            res := ioPost(ctx, http, "/v2/schedule_overrides", Json {}, Json {
+                schedule_id: ext,
+                rotation_id: rotationId,
+                layer_id: layerId,
+                user: Json { id: user },
+                start_at: start,
+                end_at: end
+            }, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("body"))
+        }
+        return ClientReply.Err("incident.io plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("listPagingTargets", (_args: Json[]) => {
+        res := listTargets(ctx, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("sendPagingEvent", (args: Json[]) => {
+        targetId := args.length > 0 ? args[0].asText() : ""
+        event := args.length > 1 ? args[1] : Json {}
+        res := sendPagingEvent(ctx, http, sourceCache, targetId, event)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("listPagingOnCallSources", (_args: Json[]) => {
+        res := listOnCallSources(ctx, http)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("resolvePagingOnCall", (args: Json[]) => {
+        sourceId := args.length > 0 ? args[0].asText() : ""
+        atVal := args.length > 1 ? args[1] : jsonValue(null)
+        atMs := dateMs(atVal, now())
+        res := resolveOnCall(ctx, http, sourceId, atMs)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("listPagingIncidents", (args: Json[]) => {
+        query := args.length > 0 ? args[0] : Json {}
+        res := listIncidents(ctx, http, query)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    capabilities.put("getPagingIncident", (args: Json[]) => {
+        incidentId := args.length > 0 ? args[0].asText() : ""
+        res := getIncident(ctx, http, incidentId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("incident"))
+    })
+
+    capabilities.put("updatePagingIncident", (args: Json[]) => {
+        incidentId := args.length > 0 ? args[0].asText() : ""
+        update := args.length > 1 ? args[1] : Json {}
+        res := updateIncident(ctx, http, incidentId, update)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("incident"))
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesInternal(ctx, http, typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resId: string, accountId: string) => {
+            res := getResourceInternal(ctx, http, typeId, resId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resId: string, outputKey: string, _accountId: string) => {
+            ext := externalIdOf(resId)
+            if typeId == "incident-io-alert-source" {
+                res := ioGet(ctx, http, "/v2/alert_sources/" + pathEncode(ext), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                src := res.get("body").get("alert_source")
+                if outputKey == "secretToken" {
+                    return ClientReply.Ok(jsonValue(src.text("secret_token")))
+                }
+                if outputKey == "alertEventsUrl" {
+                    url := src.text("alert_events_url")
+                    return ClientReply.Ok(jsonValue(url != "" ? url : "https://api.incident.io/v2/alert_events/http/" + ext))
+                }
+            }
+            if typeId == "incident-io-schedule" && outputKey == "scheduleId" {
+                return ClientReply.Ok(jsonValue(ext))
+            }
+            if typeId == "incident-io-status-page" && outputKey == "publicUrl" {
+                pagesRes := listResourcesInternal(ctx, http, typeId, "")
+                if !pagesRes.flag("ok") { return ClientReply.Err(pagesRes.text("error"), pagesRes.num("status")) }
+                for p in pagesRes.rows("items") {
+                    if p.text("externalId") == ext {
+                        return ClientReply.Ok(jsonValue(p.get("fields").text("publicUrl")))
+                    }
+                }
+                return ClientReply.Ok(jsonValue(""))
+            }
+            return ClientReply.Err("incident.io plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "incident-io-incident" {
+                sevRes := fetchSeverities(ctx, http)
+                typesRes := ioGet(ctx, http, "/v1/incident_types", Json {})
+                var fields: Json[] = [
+                    Json {
+                        key: "name",
+                        label: "Name",
+                        kind: "text",
+                        required: true,
+                        placeholder: "Checkout is returning 500s"
+                    },
+                    Json { key: "summary", label: "Summary", kind: "text", required: false, multiline: true }
+                ]
+                if sevRes.flag("ok") && sevRes.rows("items").length > 0 {
+                    var sevOpts: Json[] = []
+                    for s in sevRes.rows("items") {
+                        sevOpts.push(Json { id: s.text("id"), label: s.text("name") })
+                    }
+                    fields.push(Json {
+                        key: "severityId",
+                        label: "Severity",
+                        kind: "select",
+                        required: false,
+                        options: sevOpts
+                    })
+                }
+                if typesRes.flag("ok") && typesRes.get("body").rows("incident_types").length > 0 {
+                    var typeOpts: Json[] = []
+                    for t in typesRes.get("body").rows("incident_types") {
+                        typeOpts.push(Json { id: t.text("id"), label: t.text("name") })
+                    }
+                    fields.push(Json {
+                        key: "incidentTypeId",
+                        label: "Type",
+                        kind: "select",
+                        required: false,
+                        options: typeOpts
+                    })
+                }
+                fields.push(Json {
+                    key: "visibility",
+                    label: "Visibility",
+                    kind: "select",
+                    required: true,
+                    defaultValue: "public",
+                    options: [
+                        Json { id: "public", label: "Public", description: "Anyone in the Slack workspace can join" },
+                        Json { id: "private", label: "Private", description: "Invite only" }
+                    ]
+                })
+                fields.push(Json {
+                    key: "mode",
+                    label: "Mode",
+                    kind: "select",
+                    required: false,
+                    defaultValue: "standard",
+                    options: [
+                        Json { id: "standard", label: "Real incident" },
+                        Json { id: "test", label: "Test" }
+                    ]
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+            if typeId == "incident-io-severity" {
+                return ClientReply.Ok(Json {
+                    fields: [
+                        Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "Critical" },
+                        Json { key: "description", label: "Description", kind: "text", required: true },
+                        Json {
+                            key: "rank",
+                            label: "Rank",
+                            kind: "number",
+                            required: false,
+                            description: "Higher is more severe."
+                        }
+                    ]
+                })
+            }
+            return ClientReply.Err("incident.io plugin: creating \"" + typeId + "\" is not supported", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "incident-io-incident" {
+                name := trimmedField(fields, "name")
+                if name == "" { return ClientReply.Err("Give the incident a name.", 0) }
+                vis := trimmedField(fields, "visibility")
+                mode := trimmedField(fields, "mode")
+                var body = Json {
+                    idempotency_key: "infrawrench-" + now() + "-" + randomBytesHex(6),
+                    name,
+                    visibility: vis != "" ? vis : "public",
+                    mode: mode != "" ? mode : "standard"
+                }
+                if trimmedField(fields, "summary") != "" {
+                    body = body.set("summary", jsonValue(trimmedField(fields, "summary")))
+                }
+                if trimmedField(fields, "severityId") != "" {
+                    body = body.set("severity_id", jsonValue(trimmedField(fields, "severityId")))
+                }
+                if trimmedField(fields, "incidentTypeId") != "" {
+                    body = body.set("incident_type_id", jsonValue(trimmedField(fields, "incidentTypeId")))
+                }
+                res := ioPost(ctx, http, "/v2/incidents", Json {}, body, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                inc := res.get("body").get("incident")
+                if inc.kind() != "object" { return ClientReply.Err("incident.io did not return the new incident.", 0) }
+                return ClientReply.Ok(mapIncident(accountId, inc))
+            }
+            if typeId == "incident-io-severity" {
+                rankStr := trimmedField(fields, "rank")
+                var body = Json {
+                    name: trimmedField(fields, "name"),
+                    description: trimmedField(fields, "description")
+                }
+                if rankStr != "" {
+                    body = body.set("rank", jsonValue(parseNumber(rankStr)))
+                }
+                res := ioPost(ctx, http, "/v1/severities", Json {}, body, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                sev := res.get("body").get("severity")
+                if sev.kind() != "object" { return ClientReply.Err("incident.io did not return the new severity.", 0) }
+                return ClientReply.Ok(mapSeverity(accountId, sev))
+            }
+            return ClientReply.Err("incident.io plugin: creating \"" + typeId + "\" is not supported", 0)
+        },
+        updateResource: (typeId: string, resId: string, accountId: string, fields: Json) => {
+            idCheck := requiredId(typeId, resId)
+            if !idCheck.flag("ok") { return ClientReply.Err(idCheck.text("error"), 0) }
+            id := pathEncode(idCheck.text("id"))
+            if typeId == "incident-io-incident" {
+                var incidentPatch = Json {}
+                if fields.get("name").exists() {
+                    incidentPatch = incidentPatch.set("name", jsonValue(trimmedField(fields, "name")))
+                }
+                if fields.get("summary").exists() {
+                    incidentPatch = incidentPatch.set("summary", jsonValue(trimmedField(fields, "summary")))
+                }
+                res := ioPost(
+                    ctx, http, "/v2/incidents/" + id + "/actions/edit", Json {},
+                    Json { incident: incidentPatch, notify_incident_channel: true },
+                    Json {}
+                )
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                got := getResourceInternal(ctx, http, typeId, resId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+            if typeId == "incident-io-severity" {
+                curRes := ioGet(ctx, http, "/v1/severities/" + id, Json {})
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                s := curRes.get("body").get("severity")
+                if s.kind() != "object" { return ClientReply.Err("incident.io severity not found", 404) }
+                typedRank := trimmedField(fields, "rank")
+                var body = Json {
+                    name: fields.get("name").exists() ? trimmedField(fields, "name") : s.text("name"),
+                    description: fields.get("description").exists() ? trimmedField(fields, "description") : s.text("description")
+                }
+                if typedRank != "" {
+                    rNum := parseNumber(typedRank)
+                    if finite(rNum) { body = body.set("rank", jsonValue(rNum)) }
+                } else if s.get("rank").kind() == "number" {
+                    body = body.set("rank", s.get("rank"))
+                }
+                putRes := ioPut(ctx, http, "/v1/severities/" + id, Json {}, body)
+                if !putRes.flag("ok") { return ClientReply.Err(putRes.text("error"), putRes.num("status")) }
+                got := getResourceInternal(ctx, http, typeId, resId, accountId)
+                if !got.flag("ok") { return ClientReply.Err(got.text("error"), got.num("status")) }
+                return ClientReply.Ok(got.get("resource"))
+            }
+            return ClientReply.Err("incident.io plugin: editing \"" + typeId + "\" is not supported", 0)
+        },
+        deleteResource: (typeId: string, resId: string, _accountId: string) => {
+            idCheck := requiredId(typeId, resId)
+            if !idCheck.flag("ok") { return ClientReply.Err(idCheck.text("error"), 0) }
+            id := pathEncode(idCheck.text("id"))
+            var delPath = ""
+            if typeId == "incident-io-alert-source" { delPath = "/v2/alert_sources/" + id }
+            else if typeId == "incident-io-schedule" { delPath = "/v2/schedules/" + id }
+            else if typeId == "incident-io-escalation-path" { delPath = "/v2/escalation_paths/" + id }
+            else if typeId == "incident-io-severity" { delPath = "/v1/severities/" + id }
+            else if typeId == "incident-io-maintenance-window" { delPath = "/v1/maintenance_windows/" + id }
+            else { return ClientReply.Err("incident.io plugin: deleting \"" + typeId + "\" is not supported", 0) }
+            res := ioDelete(ctx, http, delPath, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+        invokeAction: (actionId: string, resource: Json, _args: Json) => {
+            typeId := resource.text("resourceTypeId") != "" ? resource.text("resourceTypeId") : resource.text("typeId")
+            resId := resource.text("id") != "" ? resource.text("id") : resource.text("resourceId")
+            extId := resource.text("externalId") != "" ? resource.text("externalId") : externalIdOf(resId)
+            if trim(extId) == "" {
+                return ClientReply.Err("incident.io plugin: " + typeId + " \"" + resId + "\" has no id", 0)
+            }
+            id := pathEncode(extId)
+            if typeId == "incident-io-escalation" && actionId == actAcknowledge() {
+                res := ioPost(ctx, http, "/v2/escalations/" + id + "/actions/respond", Json {}, Json { response: "ack" }, Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "incident-io-escalation" && actionId == actCancel() {
+                res := ioPost(ctx, http, "/v2/escalations/" + id + "/actions/cancel", Json {}, jsonValue(null), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "incident-io-maintenance-window" && actionId == actEndMaintenance() {
+                res := ioDelete(ctx, http, "/v1/maintenance_windows/" + id, Json { force: true })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            if typeId == "incident-io-schedule" && startsWith(actionId, actDeleteOverridePrefix()) {
+                overrideId := stripPrefix(actionId, actDeleteOverridePrefix())
+                if trim(overrideId) == "" { return ClientReply.Err("incident.io plugin: that override has no id", 0) }
+                res := ioDelete(ctx, http, "/v2/schedule_overrides/" + pathEncode(overrideId), Json {})
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return ClientReply.Void
+            }
+            return ClientReply.Err("incident.io plugin: unknown action \"" + actionId + "\" for \"" + typeId + "\"", 0)
+        },
+        renderDetail: (resource: Json) => ClientReply.Ok(renderIncidentIoDetail(resource)),
+        renderSidebarItem: (resource: Json) => renderIncidentIoSidebar(resource),
+        capabilities
+    }
+}

@@ -1,0 +1,84 @@
+import { dateLabel, textOr } from "../../records"
+import { isOwner, roleForMember, validTeamId } from "./model"
+
+export func Members(data: Json, canChangeRoles: bool, canRemove: bool, busy: bool, removing: string,
+    confirm: (id: string) => void, run: (kind: string, id: string, roleId: string) => void) {
+    members := data.rows("members")
+    choices := data.rows("assignable")
+    return (
+        <div class="flex flex-col gap-3">
+            <h2 class="text-sm font-medium text-on-surface-secondary">Members ({members.length})</h2>
+            <div role="table" ariaLabel="Members" class="border border-border rounded-xl overflow-hidden flex flex-col">
+                <div role="row" class="flex items-center px-4 py-2 text-xs font-medium text-on-surface-muted">
+                    <span role="columnheader" percentWidth={21.25}>Name</span>
+                    <span role="columnheader" percentWidth={27.75}>Email</span>
+                    <span role="columnheader" class="flex-1">Role</span>
+                    <span role="columnheader" class="text-right">Actions</span>
+                </div>
+                {members.map((m) => (
+                    <div class="flex flex-col border-t border-border/50">
+                        <div role="row" class="flex items-center px-4 py-2 min-h-[41px] hover:bg-surface-raised/50">
+                            <span role="cell" percentWidth={21.25} class="pr-2 text-sm text-on-surface-secondary truncate">{textOr(m.text("displayName"),"-")}</span>
+                            <span role="cell" percentWidth={27.75} class="pr-2 text-sm text-on-surface-tertiary truncate">{m.text("email")}</span>
+                            <div role="cell" class="flex-1 min-w-0 flex items-center">
+                                {canChangeRoles && !isOwner(data,m) && validTeamId(m.text("id")) && choices.length > 0 ? (
+                                    <select id={"team-role-" + m.text("id")} ariaLabel={"Role for " + m.text("email")}
+                                        class="w-[90px] h-[26px] bg-surface-overlay border border-border-strong rounded px-2 text-xs text-on-surface-secondary"
+                                        value={roleForMember(data,m)} disabled={busy}
+                                        onChange={(id: string) => { run("role",m.text("id"),id) }}>
+                                        {choices.map((r) => (<option value={r.text("id")}>{r.text("name")}</option>))}
+                                    </select>
+                                ) : (
+                                    <span class="text-xs text-on-surface-tertiary">{textOr(m.text("roleName"),m.text("role"))}</span>
+                                )}
+                            </div>
+                            <div role="cell" class="flex items-center justify-end shrink-0">
+                                {canRemove && validTeamId(m.text("id")) ? (
+                                    <button class="mr-3 text-xs text-on-surface-tertiary hover:text-on-surface-secondary" disabled={busy || m.text("email") == ""}
+                                        onClick={() => { run("offboard",m.text("id"),"") }}>Start offboarding</button>
+                                ) : null}
+                                {canRemove && !isOwner(data,m) && validTeamId(m.text("id")) ? (
+                                    <button class="text-xs text-danger hover:text-danger-strong" disabled={busy}
+                                        onClick={() => { confirm(m.text("id")) }}>Remove</button>
+                                ) : null}
+                            </div>
+                        </div>
+                        {removing != "" && removing == m.text("id") && canRemove && !isOwner(data,m) ? (
+                            <div class="flex gap-3 items-center justify-end p-3 text-xs">
+                                <span>Remove {m.text("email")} from the organization?</span>
+                                <button onClick={() => { confirm("") }}>Cancel</button>
+                                <button class="text-danger" onClick={() => { run("remove",m.text("id"),"") }}>Remove member</button>
+                            </div>
+                        ) : null}
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func Invitations(rows: Json[], canInvite: bool, busy: bool, revoke: (id: string) => void) {
+    return (
+        <div class="flex flex-col gap-3">
+            <h2 class="text-sm font-medium text-on-surface-secondary">Pending invitations ({rows.length})</h2>
+            <div role="table" ariaLabel="Pending invitations" class="border border-border rounded-xl flex flex-col overflow-hidden">
+                <div role="row" class="flex items-center px-4 py-2 text-xs font-medium text-on-surface-muted">
+                    <span role="columnheader" percentWidth={40}>Email</span>
+                    <span role="columnheader" percentWidth={22}>Role</span>
+                    <span role="columnheader" class="flex-1">Expires</span>
+                    <span role="columnheader">Actions</span>
+                </div>
+                {rows.map((inv) => (
+                    <div role="row" class="flex items-center px-4 py-2 min-h-10 text-xs border-t border-border/50 hover:bg-surface-raised/50">
+                        <span role="cell" percentWidth={40} class="text-sm text-on-surface-secondary truncate">{inv.text("email")}</span>
+                        <span role="cell" percentWidth={22} class="text-on-surface-tertiary truncate">{textOr(inv.text("roleName"),inv.text("role"))}</span>
+                        <span role="cell" class="flex-1 text-on-surface-muted">{dateLabel(inv.text("expiresAt"),"date")}</span>
+                        {canInvite && validTeamId(inv.text("id")) ? (
+                            <button class="text-danger hover:text-danger-strong" disabled={busy} onClick={() => { revoke(inv.text("id")) }}>Revoke</button>
+                        ) : null}
+                    </div>
+                ))}
+            </div>
+        </div>
+    )
+}

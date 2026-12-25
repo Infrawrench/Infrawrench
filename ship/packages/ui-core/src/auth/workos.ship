@@ -1,0 +1,127 @@
+import { readJson } from "std/json"
+import { testPattern } from "std/regex"
+import { queryParam } from "std/router"
+import { encodeUrlComponent } from "std/url"
+import { httpResponse } from "std/http"
+import { uuid } from "std/crypto"
+import { awaitLoopback, pkceChallenge } from "std/web_auth"
+import { workosApiUrl, workosClientId } from "../index"
+
+export func credential(data: Json, field: string) string {
+    if data.get(field).kind() != "string" { return "" }
+    value := data.text(field)
+    return value != "null" && testPattern("^[!-~]+$","",value) ? value : ""
+}
+
+func authenticate(fields: Json) Json {
+    payload := fields.set("client_id",workosClientId())
+    response := readJson(httpResponse("POST",workosApiUrl() + "/user_management/authenticate","",payload.encode(),"{}",20))
+    status := response.num("status")
+    data := readJson(response.text("body"))
+    if status >= 400 && status < 500 && data.text("error") == "invalid_grant" {
+        return Json { revoked: true }
+    }
+    if status < 200 || status >= 300 || data.get("error").present() { return Json {} }
+    return Json {
+        access_token: credential(data,"access_token"),
+        refresh_token: credential(data,"refresh_token"),
+        email: data.get("user").text("email")
+    }
+}
+
+export func refreshGrant(refresh: string) Json {
+    return authenticate(Json { grant_type: "refresh_token", refresh_token: refresh })
+}
+
+export func authorizationUrl(redirect: string, state: string, challenge: string) string {
+    return workosApiUrl() + "/user_management/authorize?response_type=code&client_id=" +
+        encodeUrlComponent(workosClientId()) + "&redirect_uri=" + encodeUrlComponent(redirect) +
+        "&provider=authkit&code_challenge=" + encodeUrlComponent(challenge) +
+        "&code_challenge_method=S256&state=" + encodeUrlComponent(state)
+}
+
+export func requestGrant(id: string) Json {
+    redirect := "http://127.0.0.1:43117/callback"
+    verifier := uuid() + uuid()
+    state := uuid()
+    challenge := pkceChallenge(verifier)
+    if challenge == "" { return Json {} }
+    url := authorizationUrl(redirect,state,challenge)
+    response := awaitLoopback(id,url,redirect,state,180)
+    callback := response.text("url")
+    return exchangeCallback(callback,state,verifier)
+}
+
+export func exchangeCallback(callback: string, state: string, verifier: string) Json {
+    code := queryParam(callback,"code")
+    if queryParam(callback,"state") != state || code == "" || queryParam(callback,"error") != "" { return Json {} }
+    return authenticate(Json { grant_type: "authorization_code", code, code_verifier: verifier })
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { startsWith, contains, len } from "std/str"
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+
+    [test]
+    func credential_rejects_invalid_and_accepts_printable_ascii() {
+        invalidInputs := [
+            Json { token: jsonValue(null) },
+            Json { token: false },
+            Json { token: "null" },
+            Json { token: "a b" },
+            Json { token: "bad\nvalue" },
+            Json { token: [] },
+            Json { token: Json {} },
+            Json { token: "" },
+            Json {}
+        ]
+        for item in invalidInputs {
+            assertEq(credential(item, "token"), "")
+        }
+
+        assertEq(credential(Json { token: "old" }, "token"), "old")
+        assertEq(credential(Json { token: "tok_abc-123.XYZ+/_=" }, "token"), "tok_abc-123.XYZ+/_=")
+    }
+
+    [test]
+    func authorization_url_builds_expected_pkce_request() {
+        redirect := "http://127.0.0.1:43117/callback"
+        url := authorizationUrl(redirect, "expected", "challenge")
+        assert(startsWith(url, workosApiUrl() + "/user_management/authorize?"))
+        assertEq(queryParam(url, "client_id"), workosClientId())
+        assertEq(queryParam(url, "redirect_uri"), redirect)
+        assertEq(queryParam(url, "provider"), "authkit")
+        assertEq(queryParam(url, "response_type"), "code")
+        assertEq(queryParam(url, "code_challenge_method"), "S256")
+        assertEq(queryParam(url, "code_challenge"), "challenge")
+        assertEq(queryParam(url, "state"), "expected")
+    }
+
+    [test]
+    func exchange_callback_rejects_mismatched_state_error_and_missing_code() {
+        redirect := "http://127.0.0.1:43117/callback"
+        rejectedQueries := [
+            "state=other&code=secret",
+            "state=expected&error=denied&code=secret",
+            "state=expected"
+        ]
+        for query in rejectedQueries {
+            res := exchangeCallback(redirect + "?" + query, "expected", "v")
+            assertJsonEq(res, Json {})
+        }
+        assertJsonEq(exchangeCallback("", "expected", "v"), Json {})
+    }
+
+    [test]
+    func pkce_challenge_validates_verifier_and_hashes() {
+        assertEq(pkceChallenge("too-short"), "")
+        verifier := "abcdefghijklmnopqrstuvwxyz0123456789._~-ABCDEFG"
+        challenge := pkceChallenge(verifier)
+        assertEq(len(challenge), 43)
+        assert(!contains(challenge, "+"))
+        assert(!contains(challenge, "/"))
+        assert(!contains(challenge, "="))
+    }
+}

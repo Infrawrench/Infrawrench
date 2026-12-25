@@ -1,0 +1,357 @@
+import { jsonValue } from "std/json"
+import { join, startsWith } from "std/str"
+import { round } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+
+export func pluginId() string {
+    return "paperspace"
+}
+
+export func externalOf(resourceId: string) string {
+    return externalIdOf(resourceId)
+}
+
+export func bytesToGb(bytesVal: Json) number {
+    if bytesVal.kind() != "number" { return 0 }
+    b := bytesVal.asNum()
+    if b <= 0 { return 0 }
+    return round((b / 1073741824) * 10) / 10
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    outputs: Json,
+    parentResourceId: string,
+    createdAt: string
+) Json {
+    nowStr := isoFromMillis(now())
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: pluginId(),
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields,
+        resolvedOutputs: outputs.kind() == "object" ? outputs : Json {},
+        secretStates: [],
+        externalId,
+        createdAt: createdAt != "" ? createdAt : nowStr,
+        updatedAt: nowStr,
+        lastSyncedAt: nowStr
+    }
+    if parentResourceId != "" {
+        inst = inst.set("parentResourceId", jsonValue(parentResourceId))
+    }
+    return inst
+}
+
+export func mapProject(p: Json, accountId: string) Json {
+    id := p.text("id")
+    name := p.text("name")
+    dtCreated := p.text("dtCreated")
+    return makeInstance(
+        accountId,
+        "project",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            repoName: p.text("repoName"),
+            createdAt: dtCreated
+        },
+        Json {},
+        "",
+        dtCreated
+    )
+}
+
+export func mapMachine(m: Json, accountId: string) Json {
+    id := m.text("id")
+    name := m.text("name")
+    dtCreated := m.text("dtCreated")
+    accels := m.rows("accelerators")
+    hasGpu := accels.length > 0
+    gpuName := hasGpu ? accels[0].text("name") : ""
+    gpuCount := hasGpu ? accels[0].num("count") : 0
+    ip := m.text("publicIp")
+    resObj := m.get("reservation")
+    var reservation = ""
+    if resObj.kind() == "object" && resObj.flag("isActive") {
+        reservation = resObj.text("name") != "" ? resObj.text("name") : resObj.text("id")
+    }
+    return makeInstance(
+        accountId,
+        "machine",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            state: m.text("state"),
+            machineType: m.text("machineType"),
+            region: m.text("region"),
+            os: m.text("os"),
+            gpu: gpuName,
+            gpuCount,
+            cpus: m.num("cpus"),
+            ramGb: bytesToGb(m.get("ram")),
+            storageTotalGb: bytesToGb(m.get("storageTotal")),
+            storageUsedGb: bytesToGb(m.get("storageUsed")),
+            usageRate: m.num("usageRate"),
+            storageRate: m.num("storageRate"),
+            publicIpType: m.text("publicIpType"),
+            networkId: m.text("networkId"),
+            autoShutdownEnabled: m.flag("autoShutdownEnabled"),
+            autoShutdownTimeout: m.num("autoShutdownTimeout"),
+            autoShutdownForce: m.flag("autoShutdownForce"),
+            autoSnapshotEnabled: m.flag("autoSnapshotEnabled"),
+            autoSnapshotFrequency: m.text("autoSnapshotFrequency"),
+            autoSnapshotSaveCount: m.num("autoSnapshotSaveCount"),
+            updatesPending: m.flag("updatesPending"),
+            reservation,
+            createdAt: dtCreated
+        },
+        Json {
+            publicIp: ip,
+            privateIp: m.text("privateIp"),
+            sshCommand: ip != "" ? "ssh paperspace@" + ip : ""
+        },
+        "",
+        dtCreated
+    )
+}
+
+export func mapSharedDrive(d: Json, accountId: string) Json {
+    id := d.text("id")
+    name := d.text("name")
+    dtCreated := d.text("dtCreated")
+    rawSize := d.num("size")
+    sizeGb := rawSize > 10000 ? bytesToGb(d.get("size")) : rawSize
+    return makeInstance(
+        accountId,
+        "shared-drive",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            sizeGb,
+            region: d.text("region"),
+            networkId: d.text("networkId"),
+            createdAt: dtCreated
+        },
+        Json {
+            mountPoint: d.text("mountPoint"),
+            username: d.text("username")
+        },
+        "",
+        dtCreated
+    )
+}
+
+export func mapSnapshot(s: Json, accountId: string, eventDate: string) Json {
+    id := s.text("id")
+    name := s.text("name")
+    when := s.text("dtCreated") != "" ? s.text("dtCreated") : eventDate
+    var fields = Json {
+        name,
+        machineId: s.text("machineId"),
+        automatic: s.flag("isAutoSnapshot")
+    }
+    if when != "" {
+        fields = fields.set("createdAt", jsonValue(when))
+    }
+    return makeInstance(
+        accountId,
+        "snapshot",
+        id,
+        name != "" ? name : id,
+        fields,
+        Json {},
+        "",
+        when
+    )
+}
+
+export func mapCustomTemplate(t: Json, accountId: string) Json {
+    id := t.text("id")
+    name := t.text("name")
+    dtCreated := t.text("dtCreated")
+    var availTypes: string[] = []
+    for mt in t.rows("availableMachineTypes") {
+        availFlag := mt.get("isAvailable")
+        if availFlag.kind() == "boolean" && !availFlag.asBool() { continue }
+        lbl := mt.text("machineTypeLabel")
+        if lbl != "" { availTypes.push(lbl) }
+    }
+    return makeInstance(
+        accountId,
+        "custom-template",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            os: t.text("operatingSystemLabel"),
+            region: t.text("region"),
+            defaultSizeGb: t.num("defaultSizeGb"),
+            machineTypes: join(availTypes, ", "),
+            parentMachineId: t.text("parentMachineId"),
+            createdAt: dtCreated
+        },
+        Json {},
+        "",
+        dtCreated
+    )
+}
+
+export func mapNetwork(n: Json, accountId: string) Json {
+    id := n.text("id")
+    name := n.text("name")
+    dtCreated := n.text("dtCreated")
+    net := n.text("network")
+    mask := n.text("netmask")
+    cidr := net != "" ? (mask != "" ? net + " / " + mask : net) : ""
+    return makeInstance(
+        accountId,
+        "private-network",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            region: n.text("region"),
+            cidr,
+            createdAt: dtCreated
+        },
+        Json {},
+        "",
+        dtCreated
+    )
+}
+
+export func mapPublicIp(p: Json, accountId: string) Json {
+    ip := p.text("ip")
+    dtCreated := p.text("dtCreated")
+    return makeInstance(
+        accountId,
+        "public-ip",
+        ip,
+        ip,
+        Json {
+            ip,
+            region: p.text("region"),
+            machineId: p.text("assignedMachineId"),
+            createdAt: dtCreated
+        },
+        Json {},
+        "",
+        dtCreated
+    )
+}
+
+export func mapStartupScript(s: Json, accountId: string) Json {
+    id := s.text("id")
+    name := s.text("name")
+    dtCreated := s.text("dtCreated")
+    isEnabledVal := s.get("isEnabled")
+    enabled := isEnabledVal.kind() == "boolean" ? isEnabledVal.asBool() : true
+    var mIds: string[] = []
+    for mid in s.rows("assignedMachineIds") {
+        v := mid.asText()
+        if v != "" { mIds.push(v) }
+    }
+    return makeInstance(
+        accountId,
+        "startup-script",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            script: "",
+            enabled,
+            runOnce: s.flag("isRunOnce"),
+            machineIds: join(mIds, ", "),
+            createdAt: dtCreated
+        },
+        Json {},
+        "",
+        dtCreated
+    )
+}
+
+func deploymentPort(spec: Json) number {
+    if spec.kind() != "object" { return 0 }
+    ports := spec.get("resources").rows("ports")
+    if ports.length > 0 && ports[0].kind() == "number" {
+        return ports[0].asNum()
+    }
+    if spec.get("port").kind() == "number" {
+        return spec.num("port")
+    }
+    if spec.text("apiVersion") == "v0alpha0" {
+        return 80
+    }
+    return 0
+}
+
+export func mapDeployment(d: Json, accountId: string) Json {
+    id := d.text("id")
+    name := d.text("name")
+    dtCreated := d.text("dtCreated")
+    projectId := d.text("projectId")
+    spec := d.get("latestSpec").get("data")
+    enabledVal := spec.get("enabled")
+    enabled := enabledVal.kind() == "boolean" ? enabledVal.asBool() : true
+    resources := spec.get("resources")
+    machineType := resources.text("machineType") != "" ? resources.text("machineType") : resources.text("instanceType")
+    endpoint := d.text("endpoint")
+    endpointUrl := endpoint != "" ? (startsWith(endpoint, "http") ? endpoint : "https://" + endpoint) : ""
+    parentId := projectId != "" ? accountId + ":project:" + projectId : ""
+    return makeInstance(
+        accountId,
+        "deployment",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            projectId,
+            image: spec.text("image"),
+            enabled,
+            machineType,
+            replicas: resources.num("replicas"),
+            region: spec.text("region"),
+            port: deploymentPort(spec),
+            createdAt: dtCreated
+        },
+        Json {
+            endpointUrl
+        },
+        parentId,
+        dtCreated
+    )
+}
+
+export func mapRegistry(r: Json, accountId: string) Json {
+    id := r.text("id")
+    name := r.text("name")
+    dtCreated := r.text("dtCreated")
+    return makeInstance(
+        accountId,
+        "container-registry",
+        id,
+        name != "" ? name : id,
+        Json {
+            name,
+            kind: r.text("kind"),
+            url: r.text("url"),
+            namespace: r.text("namespace"),
+            username: r.text("username"),
+            createdAt: dtCreated
+        },
+        Json {},
+        "",
+        dtCreated
+    )
+}

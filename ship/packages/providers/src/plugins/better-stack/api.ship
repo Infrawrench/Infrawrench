@@ -1,0 +1,231 @@
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, join, len, substring, indexOf, startsWith
+} from "std/str"
+import { ceil, min } from "std/math"
+import { resolveUrl } from "std/url"
+import { testPattern } from "std/regex"
+import {
+    appendQuery,
+    requireListPage,
+    followableLink,
+    listTruncatedError
+} from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { typedRestRequest } from "@infrawrench/ship-plugin-base/typed_http"
+
+export func uptimeUrl() string { return "https://uptime.betterstack.com" }
+export func telemetryUrl() string { return "https://telemetry.betterstack.com" }
+export func mainUrl() string { return "https://betterstack.com" }
+export func betterStackVendor() string { return "Better Stack" }
+
+export func baseOf(host: string) string {
+    if host == "uptime" { return uptimeUrl() }
+    if host == "telemetry" { return telemetryUrl() }
+    return mainUrl()
+}
+
+export func makeBetterStackCtx(token: string, telemetryToken: string, caCert: string) Json {
+    var ctx = Json { token }
+    if telemetryToken != "" { ctx = ctx.set("telemetryToken", jsonValue(telemetryToken)) }
+    if caCert != "" { ctx = ctx.set("caCert", jsonValue(caCert)) }
+    return ctx
+}
+
+func bsMessage(raw: string, pathLabel: string) string {
+    prefix := "for " + pathLabel + ": "
+    idx := indexOf(raw, prefix)
+    body := idx >= 0 ? substring(raw, idx + len(prefix), len(raw)) : raw
+    parsed := readJson(body)
+    if parsed.kind() != "object" { return body }
+    errorsVal := parsed.get("errors")
+    if errorsVal.kind() == "string" { return errorsVal.asText() }
+    if errorsVal.kind() == "array" {
+        var parts: string[] = []
+        for item in errorsVal.list() {
+            if item.kind() == "string" {
+                parts.push(item.asText())
+            } else {
+                parts.push(item.encode())
+            }
+        }
+        return join(parts, "; ")
+    }
+    if errorsVal.kind() == "object" {
+        var parts: string[] = []
+        for k in errorsVal.keys() {
+            v := errorsVal.get(k)
+            if v.kind() == "array" {
+                var sub: string[] = []
+                for sItem in v.list() { sub.push(sItem.asText()) }
+                parts.push(k + " " + join(sub, ", "))
+            } else {
+                parts.push(k + " " + v.asText())
+            }
+        }
+        return join(parts, "; ")
+    }
+    if parsed.get("error").kind() == "string" { return parsed.text("error") }
+    if parsed.get("message").kind() == "string" { return parsed.text("message") }
+    return body
+}
+
+// Low-level Better Stack JSON:API fetch.
+// Returns Json { ok, status, body, error }
+export func bsFetch(
+    ctx: Json,
+    httpService: HttpHostServices,
+    host: string,
+    path: string,
+    method: string,
+    query: Json,
+    bodyStr: string
+) Json {
+    isAbs := testPattern("^https?://", "", path)
+    base := isAbs ? path : baseOf(host) + path
+    fullUrl := appendQuery(base, query)
+    parsedUrl := resolveUrl(fullUrl, "")
+    label := parsedUrl.kind() == "object" && parsedUrl.text("path") != "" ? parsedUrl.text("path") : path
+
+    tok := host == "telemetry" && ctx.text("telemetryToken") != "" ? ctx.text("telemetryToken") : ctx.text("token")
+    reqMethod := method != "" ? method : "GET"
+
+    var opts = Json {
+        vendor: betterStackVendor(),
+        url: fullUrl,
+        errorPath: label,
+        method: reqMethod,
+        headers: Json {
+            Accept: "application/json",
+            Authorization: "Bearer " + tok
+        },
+        contentType: "with-body"
+    }
+    if bodyStr != "" {
+        opts = opts.set("body", jsonValue(bodyStr))
+    }
+    if ctx.text("caCert") != "" {
+        opts = opts.set("caCert", jsonValue(ctx.text("caCert")))
+    }
+
+    res := typedRestRequest(opts, httpService)
+    if !res.flag("ok") {
+        status := res.num("status")
+        rawErr := res.text("error")
+        if status > 0 {
+            detail := bsMessage(rawErr, label)
+            return Json {
+                ok: false,
+                status,
+                error: "Better Stack API error " + status + " for " + label + ": " + detail
+            }
+        }
+        return Json { ok: false, status: 0, error: rawErr }
+    }
+    return res
+}
+
+func onChosenHost(link: string, pageUrl: string, path: string) Json {
+    chk := followableLink(link, pageUrl, betterStackVendor(), path, ["betterstack.com"])
+    if !chk.flag("ok") { return chk }
+    parsed := resolveUrl(chk.text("url"), "")
+    if parsed.kind() != "object" {
+        return Json { ok: false, error: "Better Stack: invalid next link URL" }
+    }
+    q := parsed.text("query")
+    nextPath := q != "" ? parsed.text("path") + "?" + q : parsed.text("path")
+    return Json {
+        ok: true,
+        next: nextPath
+    }
+}
+
+// Follow `pagination.next` to the end (or up to maxPages if partial).
+// Returns Json { ok, data, included, status, error }
+export func bsPaged(
+    ctx: Json,
+    httpService: HttpHostServices,
+    host: string,
+    path: string,
+    query: Json,
+    paging: Json
+) Json {
+    perPage := paging.num("perPage") > 0 ? paging.num("perPage") : 250
+    maxRows := 100000
+    maxRequests := 1000
+    defaultMax := min(maxRequests, ceil(maxRows / perPage))
+    maxPages := paging.num("maxPages") > 0 ? paging.num("maxPages") : defaultMax
+    isPartial := paging.flag("partial")
+
+    var allData: Json[] = []
+    var allIncluded: Json[] = []
+    var nextPath = path
+    var page = 0
+    for page < maxPages {
+        var pageQuery = Json {}
+        if page == 0 {
+            pageQuery = Json { per_page: perPage }
+            if query.kind() == "object" {
+                for k in query.keys() {
+                    v := query.get(k)
+                    if v.present() && v.kind() != "null" && !(v.kind() == "string" && v.asText() == "") {
+                        pageQuery = pageQuery.set(k, v)
+                    }
+                }
+            }
+        }
+        res := bsFetch(ctx, httpService, host, nextPath, "GET", pageQuery, "")
+        if !res.flag("ok") {
+            return Json { ok: false, status: res.num("status"), error: res.text("error"), data: [], included: [] }
+        }
+        body := res.get("body")
+        pageCheck := requireListPage(body, betterStackVendor(), path, "data")
+        if !pageCheck.flag("ok") {
+            return Json { ok: false, status: 0, error: pageCheck.text("error"), data: [], included: [] }
+        }
+        for item in pageCheck.rows("items") {
+            allData.push(item)
+        }
+        if body.get("included").kind() == "array" {
+            for inc in body.rows("included") {
+                allIncluded.push(inc)
+            }
+        }
+        pagination := body.get("pagination")
+        nextLink := pagination.kind() == "object" && pagination.get("next").kind() == "string" ? trim(pagination.text("next")) : ""
+        if nextLink == "" {
+            return Json { ok: true, data: allData, included: allIncluded }
+        }
+        pageUrl := startsWith(nextPath, "http://") || startsWith(nextPath, "https://") ? nextPath : baseOf(host) + nextPath
+        linkRes := onChosenHost(nextLink, pageUrl, path)
+        if !linkRes.flag("ok") {
+            return Json { ok: false, status: 0, error: linkRes.text("error"), data: [], included: [] }
+        }
+        nextPath = linkRes.text("next")
+        page = page + 1
+    }
+    if isPartial {
+        return Json { ok: true, data: allData, included: allIncluded }
+    }
+    truncErr := listTruncatedError(betterStackVendor(), path, allData.length, maxPages, 0)
+    return Json { ok: false, status: 0, error: truncErr.errorMessage(), data: [], included: [] }
+}
+
+// Check whether ctx.token itself is accepted on a host other than `host`.
+export func tokenWorksBeyond(ctx: Json, httpService: HttpHostServices, host: string) bool {
+    ownCtx := makeBetterStackCtx(ctx.text("token"), "", ctx.text("caCert"))
+    probes := [
+        Json { host: "uptime", path: "/api/v2/monitors" },
+        Json { host: "telemetry", path: "/api/v2/sources" }
+    ]
+    for probe in probes {
+        pHost := probe.text("host")
+        if pHost == host { continue }
+        res := bsFetch(ownCtx, httpService, pHost, probe.text("path"), "GET", Json { per_page: 1 }, "")
+        if res.flag("ok") { return true }
+        status := res.num("status")
+        if status == 403 { return true }
+        if status != 401 { return false }
+    }
+    return false
+}

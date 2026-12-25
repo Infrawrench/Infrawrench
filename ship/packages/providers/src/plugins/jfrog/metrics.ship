@@ -1,0 +1,36 @@
+import { parsePercent, parseSize } from "./mappers"
+
+func pushPoint(out: Json[], label: string, unit: string, val: Json, nowMs: number) void {
+    if val.kind() != "number" { return }
+    out.push(Json {
+        label,
+        unit,
+        points: [Json { timestamp: nowMs, value: val.asNum() }]
+    })
+}
+
+export func platformSeries(storage: Json, nowMs: number) Json[] {
+    b := storage.get("binariesSummary")
+    fs := storage.get("fileStoreSummary")
+    var out: Json[] = []
+    pushPoint(out, "Binaries size", "bytes", parseSize(b.get("binariesSize")), nowMs)
+    pushPoint(out, "Artifacts size", "bytes", parseSize(b.get("artifactsSize")), nowMs)
+    pushPoint(out, "Artifacts", "count", parseSize(b.get("artifactsCount")), nowMs)
+    pushPoint(out, "Binaries", "count", parseSize(b.get("binariesCount")), nowMs)
+    pushPoint(out, "Items", "count", parseSize(b.get("itemsCount")), nowMs)
+    pushPoint(out, "File store used", "bytes", parseSize(fs.get("usedSpace")), nowMs)
+    pushPoint(out, "File store used", "%", parsePercent(fs.text("usedSpace")), nowMs)
+    pushPoint(out, "Deduplication savings", "%", parsePercent(b.text("optimization")), nowMs)
+    return out
+}
+
+export func repositorySeries(row: Json, nowMs: number) Json[] {
+    var out: Json[] = []
+    used := row.get("usedSpaceInBytes").kind() == "number" ? row.get("usedSpaceInBytes") : parseSize(row.get("usedSpace"))
+    pushPoint(out, "Used space", "bytes", used, nowMs)
+    pushPoint(out, "Files", "count", row.get("filesCount"), nowMs)
+    pushPoint(out, "Folders", "count", row.get("foldersCount"), nowMs)
+    pushPoint(out, "Items", "count", row.get("itemsCount"), nowMs)
+    pushPoint(out, "Share of storage", "%", parsePercent(row.text("percentage")), nowMs)
+    return out
+}

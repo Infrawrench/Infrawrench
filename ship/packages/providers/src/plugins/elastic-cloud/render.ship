@@ -1,0 +1,844 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, len, substring } from "std/str"
+import { round, finite, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { numberText } from "std/intl"
+import { dict, sorted, includes } from "std/collections"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import { instanceTypeLabel, lineItemCategory } from "./cost_data"
+import { consoleUrl } from "./mappers"
+import { costMetricsWindowMs } from "./metrics"
+
+export func overviewKey() string {
+    return "__overview__"
+}
+
+export func instanceCostsKey() string {
+    return "__instanceCosts__"
+}
+
+export func tiersKey() string {
+    return "__tiers__"
+}
+
+export func regionFiltersKey() string {
+    return "__regionFilters__"
+}
+
+export func deploymentNamesKey() string {
+    return "__deploymentNames__"
+}
+
+export func usd(val: Json) string {
+    if !val.present() { return "" }
+    k := val.kind()
+    var n = 0.0 / 0.0
+    if k == "number" {
+        n = val.asNum()
+    } else if k == "string" {
+        raw := trim(val.asText())
+        if raw == "" { return "" }
+        n = parseNumber(raw)
+    } else {
+        return ""
+    }
+    if !finite(n) { return "" }
+    return numberText(n, "en-US", "USD", 2, 2)
+}
+
+export func parseJson(raw: Json) Json {
+    if raw.kind() != "string" { return jsonValue(null) }
+    text := raw.asText()
+    if text == "" { return jsonValue(null) }
+    parsed := readJson(text)
+    return parsed.present() ? parsed : jsonValue(null)
+}
+
+func fieldStr(val: Json) string {
+    if !val.present() { return "" }
+    return val.asText()
+}
+
+func csvList(val: Json) string[] {
+    text := fieldStr(val)
+    if text == "" { return [] }
+    var out: string[] = []
+    for part in split(text, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func kvList(entries: Json[]) Json {
+    var items: Json[] = []
+    for entry in entries {
+        key := entry.text("key")
+        val := entry.get("value")
+        copyable := entry.flag("copyable")
+        if !val.present() { continue }
+        text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+        if text == "" { continue }
+        var item = Json { key, value: text }
+        if copyable { item = item.set("copyable", jsonValue(true)) }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func kvEntry(key: string, val: Json, copyable: bool) Json {
+    return Json { key, value: val, copyable }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func openUrlAction(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json { "type": "open-url", url }
+    }
+}
+
+func pluginActionNode(label: string, actionId: string, confirmMsg: string, successMsg: string, variant: string) Json {
+    var act = Json { "type": "plugin-action", actionId }
+    if confirmMsg != "" { act = act.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { act = act.set("successMessage", jsonValue(successMsg)) }
+    var node = Json { kind: "action", label, action: act }
+    if variant != "" { node = node.set("variant", jsonValue(variant)) }
+    return node
+}
+
+export func deploymentStatusDot(status: string, healthyVal: Json) string {
+    if status == "started" {
+        return healthyVal.kind() == "boolean" && !healthyVal.asBool() ? "degraded" : "healthy"
+    }
+    if status == "initializing" { return "provisioning" }
+    if status == "reconfiguring" || status == "restarting" || status == "rebooting" || status == "stopping" {
+        return "degraded"
+    }
+    if status == "stopped" { return "unknown" }
+    if healthyVal.kind() == "boolean" {
+        return healthyVal.asBool() ? "healthy" : "error"
+    }
+    return "unknown"
+}
+
+export func projectStatusDot(phase: string) string {
+    if phase == "initialized" { return "healthy" }
+    if phase == "initializing" { return "provisioning" }
+    if phase == "suspended" || phase == "deleting" { return "degraded" }
+    if phase == "" { return "info" }
+    return "unknown"
+}
+
+func gbText(mbVal: Json) string {
+    if mbVal.kind() != "number" { return "" }
+    mb := mbVal.asNum()
+    rounded := round((mb / 1024) * 100) / 100
+    return "" + rounded + " GB"
+}
+
+func renderOrganization(r: Json) Json {
+    f := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    overview := parseJson(outputs.get(overviewKey()))
+    costs := parseJson(outputs.get(instanceCostsKey()))
+
+    mtdVal := overview.get("costs").get("total").present()
+        ? overview.get("costs").get("total")
+        : f.get("monthToDate")
+    hourlyVal := overview.get("hourly_rate").present()
+        ? overview.get("hourly_rate")
+        : f.get("hourlyRate")
+    trialVal := overview.get("trials")
+    trialStr := trialVal.present() && trialVal.kind() == "number" && trialVal.asNum() != 0 ? usd(trialVal) : ""
+
+    var thisMonthChildren: Json[] = [
+        kvList([
+            kvEntry("Month to date", jsonValue(usd(mtdVal)), false),
+            kvEntry("Current hourly rate", jsonValue(usd(hourlyVal)), false),
+            kvEntry("Covered by trial", jsonValue(trialStr), false)
+        ]),
+        mutedNode("Elastic Cloud bills in Elastic Consumption Units (ECU); one ECU has a nominal value of $1.00, so amounts are shown in US dollars.")
+    ]
+    dims := overview.get("costs").rows("dimensions")
+    if dims.length > 0 {
+        var dimRows: Json[] = []
+        for d in dims {
+            c := d.get("cost").kind() == "number" ? d.num("cost") : 0
+            if c == 0 { continue }
+            dimRows.push(Json {
+                cells: Json {
+                    category: lineItemCategory(d.text("type")),
+                    cost: usd(d.get("cost"))
+                }
+            })
+        }
+        thisMonthChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "category", label: "Category", width: "wide" },
+                Json { key: "cost", label: "Month to date" }
+            ],
+            rows: dimRows
+        })
+    }
+
+    var sections: Json[] = [
+        sectionNode("Organization", [
+            kvList([
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Organization ID", f.get("organizationId"), true),
+                kvEntry("Billing contacts", f.get("billingContacts"), false)
+            ])
+        ]),
+        sectionNode("This month", thisMonthChildren)
+    ]
+
+    rawInstances := costs.rows("instances")
+    if rawInstances.length > 0 {
+        ordered := sorted(rawInstances, (a: Json, b: Json) => {
+            av := a.get("total_ecu").kind() == "number" ? a.num("total_ecu") : 0
+            bv := b.get("total_ecu").kind() == "number" ? b.num("total_ecu") : 0
+            return bv - av
+        })
+        var instRows: Json[] = []
+        var idx = 0
+        for item in ordered {
+            if idx >= 100 { break }
+            nm := item.text("name") != "" ? item.text("name") : item.text("id")
+            instRows.push(Json {
+                cells: Json {
+                    name: nm,
+                    "type": instanceTypeLabel(item.text("type")),
+                    cost: usd(item.get("total_ecu"))
+                }
+            })
+            idx = idx + 1
+        }
+        sections.push(sectionNode("Spend by deployment and project (month to date)", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Name", width: "wide" },
+                    Json { key: "type", label: "Type" },
+                    Json { key: "cost", label: "Cost" }
+                ],
+                rows: instRows
+            }
+        ]))
+    }
+
+    balance := overview.get("balance")
+    if balance.kind() == "object" {
+        var balChildren: Json[] = [
+            kvList([
+                kvEntry("Remaining (ECU)", balance.get("remaining"), false),
+                kvEntry("Available (ECU)", balance.get("available"), false)
+            ])
+        ]
+        lineItems := balance.rows("line_items")
+        if lineItems.length > 0 {
+            var balRows: Json[] = []
+            for l in lineItems {
+                sStr := l.text("start")
+                eStr := l.text("end")
+                balRows.push(Json {
+                    cells: Json {
+                        id: l.text("id"),
+                        balance: l.text("ecu_balance"),
+                        quantity: l.text("ecu_quantity"),
+                        start: len(sStr) >= 10 ? substring(sStr, 0, 10) : sStr,
+                        end: len(eStr) >= 10 ? substring(eStr, 0, 10) : eStr
+                    }
+                })
+            }
+            balChildren.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "id", label: "Order line", mono: true },
+                    Json { key: "balance", label: "Remaining (ECU)" },
+                    Json { key: "quantity", label: "Purchased (ECU)" },
+                    Json { key: "start", label: "Starts" },
+                    Json { key: "end", label: "Expires" }
+                ],
+                rows: balRows
+            })
+        }
+        sections.push(sectionNode("Prepaid balance", balChildren))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: "Organization",
+        status: Json { kind: "status-dot", status: "healthy", label: "Organization" },
+        sections,
+        headerActions: [openUrlAction("Open billing in Elastic Cloud", consoleUrl() + "/billing/usage")]
+    }
+}
+
+func renderDeployment(r: Json) Json {
+    f := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    id := r.text("externalId")
+    status := f.text("status")
+    topology := parseJson(f.get("topologyJson")).list()
+    instances := parseJson(f.get("instancesJson")).list()
+    tiers := parseJson(outputs.get(tiersKey()))
+    regionFilters := parseJson(outputs.get(regionFiltersKey())).list()
+    attached := csvList(f.get("trafficFilterIds"))
+
+    filterNames := dict<string>()
+    for rf in regionFilters {
+        fid := rf.text("id")
+        if fid != "" {
+            filterNames.put(fid, rf.text("name") != "" ? rf.text("name") : fid)
+        }
+    }
+
+    totalMemText := f.get("totalMemoryGb").present() ? f.text("totalMemoryGb") + " GB" : ""
+    var sections: Json[] = [
+        sectionNode("Deployment", [
+            kvList([
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Status", jsonValue(status), false),
+                kvEntry("Healthy", f.get("healthy"), false),
+                kvEntry("Version", f.get("version"), false),
+                kvEntry("Region", f.get("region"), false),
+                kvEntry("Hardware profile", f.get("template"), false),
+                kvEntry("Solution", f.get("solution"), false),
+                kvEntry("Total memory", jsonValue(totalMemText), false),
+                kvEntry("Autoscaling", f.get("autoscaling"), false),
+                kvEntry("Tags", f.get("tags"), false),
+                kvEntry("Alias", f.get("alias"), false),
+                kvEntry("Deployment ID", jsonValue(id), true)
+            ])
+        ]),
+        sectionNode("Endpoints", [
+            kvList([
+                kvEntry("Elasticsearch", f.get("esEndpoint"), true),
+                kvEntry("Kibana", f.get("kibanaUrl"), true),
+                kvEntry("Cloud ID", f.get("cloudId"), true)
+            ])
+        ])
+    ]
+
+    if topology.length > 0 {
+        var topoRows: Json[] = []
+        for t in topology {
+            sizeStr := t.text("resource") == "memory"
+                ? gbText(t.get("size"))
+                : t.text("size") + " " + t.text("resource")
+            topoRows.push(Json {
+                cells: Json {
+                    tier: t.text("id"),
+                    size: sizeStr,
+                    zones: t.text("zones"),
+                    max: gbText(t.get("autoscalingMax"))
+                }
+            })
+        }
+        var topoChildren: Json[] = [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "tier", label: "Tier", width: "wide" },
+                    Json { key: "size", label: "Size per zone" },
+                    Json { key: "zones", label: "Zones" },
+                    Json { key: "max", label: "Autoscaling max" }
+                ],
+                rows: topoRows
+            }
+        ]
+        availSizes := tiers.get("hot_content").rows("available_sizes")
+        if availSizes.length > 0 {
+            var sizeLabels: string[] = []
+            for s in availSizes {
+                if s.kind() == "number" {
+                    gb := round((s.asNum() / 1024) * 100) / 100
+                    sizeLabels.push("" + gb)
+                }
+            }
+            if sizeLabels.length > 0 {
+                topoChildren.push(mutedNode("Hot tier sizes you can pick with Edit (GB RAM per zone): " + join(sizeLabels, ", ") + "."))
+            }
+        }
+        sections.push(sectionNode("Topology", topoChildren))
+    }
+
+    if instances.length > 0 {
+        var instRows: Json[] = []
+        for inst in instances {
+            healthLabel := inst.get("healthy").kind() == "boolean" && !inst.flag("healthy") ? "Unhealthy" : "Healthy"
+            pressStr := inst.get("memoryPressure").kind() == "number" ? inst.text("memoryPressure") + "%" : ""
+            var diskStr = ""
+            if inst.get("diskUsedMb").kind() == "number" {
+                diskStr = gbText(inst.get("diskUsedMb"))
+                if inst.get("diskAvailableMb").kind() == "number" && inst.num("diskAvailableMb") > 0 {
+                    diskStr = diskStr + " of " + gbText(inst.get("diskAvailableMb"))
+                }
+            }
+            instRows.push(Json {
+                cells: Json {
+                    name: inst.text("name"),
+                    zone: inst.text("zone"),
+                    health: healthLabel,
+                    memory: gbText(inst.get("capacityMb")),
+                    pressure: pressStr,
+                    disk: diskStr
+                }
+            })
+        }
+        sections.push(sectionNode("Elasticsearch instances", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Instance", mono: true },
+                    Json { key: "zone", label: "Zone" },
+                    Json { key: "health", label: "Health" },
+                    Json { key: "memory", label: "Memory" },
+                    Json { key: "pressure", label: "JVM memory pressure" },
+                    Json { key: "disk", label: "Disk used" }
+                ],
+                rows: instRows
+            }
+        ]))
+    }
+
+    var filterRows: Json[] = []
+    for fid in attached {
+        filterRows.push(Json {
+            cells: Json {
+                name: filterNames.getOr(fid, fid),
+                state: "Applied",
+                action: pluginActionNode(
+                    "Remove",
+                    "detach-filter:" + fid,
+                    "Remove this traffic filter from the deployment?",
+                    "Traffic filter removed.",
+                    "ghost"
+                )
+            }
+        })
+    }
+    for rf in regionFilters {
+        rfId := rf.text("id")
+        if rfId == "" || includes(attached, rfId) { continue }
+        filterRows.push(Json {
+            cells: Json {
+                name: rf.text("name") != "" ? rf.text("name") : rfId,
+                state: "Not applied",
+                action: pluginActionNode(
+                    "Apply",
+                    "attach-filter:" + rfId,
+                    "",
+                    "Traffic filter applied.",
+                    "ghost"
+                )
+            }
+        })
+    }
+    if filterRows.length > 0 {
+        sections.push(sectionNode("Traffic filters", [
+            Json {
+                kind: "table",
+                columns: [
+                    Json { key: "name", label: "Filter", width: "wide" },
+                    Json { key: "state", label: "State" },
+                    Json { key: "action", label: "" }
+                ],
+                rows: filterRows
+            }
+        ]))
+    } else {
+        sections.push(sectionNode("Traffic filters", [
+            mutedNode("No traffic filters exist in this deployment's region. Create one under Traffic Filters.")
+        ]))
+    }
+
+    var headerActions: Json[] = []
+    kbUrl := f.text("kibanaUrl")
+    if kbUrl != "" {
+        headerActions.push(openUrlAction("Open Kibana", kbUrl))
+    }
+    headerActions.push(openUrlAction("Open in Elastic Cloud", consoleUrl() + "/deployments/" + encodeUrlComponent(id)))
+    if f.text("esRefId") != "" {
+        headerActions.push(pluginActionNode(
+            "Restart Elasticsearch",
+            "restart-elasticsearch",
+            "Restart Elasticsearch? Nodes restart one availability zone at a time; a single-zone deployment is unavailable while it restarts.",
+            "Elasticsearch restart started.",
+            ""
+        ))
+    }
+    if f.text("kibanaRefId") != "" {
+        headerActions.push(pluginActionNode(
+            "Restart Kibana",
+            "restart-kibana",
+            "Restart Kibana? It is unavailable for a minute or two.",
+            "Kibana restart started.",
+            ""
+        ))
+    }
+
+    statusLabel := status != ""
+        ? status
+        : (f.get("healthy").kind() == "boolean" && !f.flag("healthy") ? "Unhealthy" : "Deployment")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Hosted deployment", f.text("version"), f.text("region")]),
+        status: Json {
+            kind: "status-dot",
+            status: deploymentStatusDot(status, f.get("healthy")),
+            label: statusLabel
+        },
+        sections,
+        headerActions
+    }
+}
+
+func renderProject(r: Json) Json {
+    f := r.get("fields")
+    phase := f.text("phase")
+    pType := f.text("typeId")
+    id := f.text("projectId")
+    suspended := phase == "suspended" || f.text("suspendedReason") != ""
+
+    var headerActions: Json[] = []
+    if f.text("kibanaUrl") != "" {
+        headerActions.push(openUrlAction("Open Kibana", f.text("kibanaUrl")))
+    }
+    if pType != "" && id != "" {
+        headerActions.push(openUrlAction("Open in Elastic Cloud", consoleUrl() + "/projects/" + pType + "/" + encodeUrlComponent(id)))
+    }
+    if suspended {
+        headerActions.push(pluginActionNode("Resume", "resume", "", "Project resume started.", ""))
+    }
+    headerActions.push(pluginActionNode(
+        "Reset credentials",
+        "reset-credentials",
+        "Reset the admin credentials? The current admin password stops working immediately.",
+        "Credentials reset. The new password is in the Admin Password output.",
+        ""
+    ))
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([f.text("projectType") + " project", f.text("region")]),
+        status: Json {
+            kind: "status-dot",
+            status: suspended ? "degraded" : projectStatusDot(phase),
+            label: suspended ? "Suspended" : (phase != "" ? phase : "Project")
+        },
+        sections: [
+            sectionNode("Project", [
+                kvList([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Type", f.get("projectType"), false),
+                    kvEntry("Status", jsonValue(phase), false),
+                    kvEntry("Region", f.get("region"), false),
+                    kvEntry("Optimized for", f.get("optimizedFor"), false),
+                    kvEntry("Product tier", f.get("productTier"), false),
+                    kvEntry("Search power", f.get("searchPower"), false),
+                    kvEntry("Boost window (days)", f.get("boostWindow"), false),
+                    kvEntry("Tags", f.get("tags"), false),
+                    kvEntry("Alias", f.get("alias"), false),
+                    kvEntry("Suspended reason", f.get("suspendedReason"), false),
+                    kvEntry("Created", f.get("createdAt"), false),
+                    kvEntry("Project ID", jsonValue(id), true)
+                ])
+            ]),
+            sectionNode("Endpoints", [
+                kvList([
+                    kvEntry("Elasticsearch", f.get("esEndpoint"), true),
+                    kvEntry("Kibana", f.get("kibanaUrl"), true),
+                    kvEntry("APM", f.get("apmEndpoint"), true),
+                    kvEntry("Managed OTLP", f.get("ingestEndpoint"), true),
+                    kvEntry("Cloud ID", f.get("cloudId"), true)
+                ]),
+                mutedNode("The admin password is only shown when a project is created or its credentials are reset. Reset credentials stores the new password as this resource's Admin Password output.")
+            ])
+        ],
+        headerActions
+    }
+}
+
+func rulesTable(rules: Json[]) Json {
+    var rows: Json[] = []
+    for rule in rules {
+        var src = rule.text("source")
+        if src == "" {
+            if rule.text("azure_endpoint_name") != "" {
+                src = rule.text("azure_endpoint_name") + " (" + rule.text("azure_endpoint_guid") + ")"
+            } else if rule.get("egress_rule").text("target") != "" {
+                src = "egress " + rule.get("egress_rule").text("target") + " " + rule.get("egress_rule").text("protocol")
+            } else {
+                src = rule.text("remote_cluster_id")
+            }
+        }
+        rows.push(Json {
+            cells: Json {
+                source: src,
+                description: rule.text("description")
+            }
+        })
+    }
+    return Json {
+        kind: "table",
+        columns: [
+            Json { key: "source", label: "Source", mono: true, width: "wide" },
+            Json { key: "description", label: "Description" }
+        ],
+        rows
+    }
+}
+
+func renderTrafficFilter(r: Json) Json {
+    f := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    rules := parseJson(f.get("rulesJson")).list()
+    names := parseJson(outputs.get(deploymentNamesKey()))
+    deployments := csvList(f.get("deploymentIds"))
+
+    var depChildren: Json[] = []
+    if deployments.length > 0 {
+        var depRows: Json[] = []
+        for d in deployments {
+            label := names.kind() == "object" && names.text(d) != "" ? names.text(d) : d
+            depRows.push(Json {
+                cells: Json {
+                    name: label,
+                    action: pluginActionNode(
+                        "Remove",
+                        "detach-deployment:" + d,
+                        "Remove this traffic filter from the deployment?",
+                        "Traffic filter removed from the deployment.",
+                        "ghost"
+                    )
+                }
+            })
+        }
+        depChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Deployment", width: "wide" },
+                Json { key: "action", label: "" }
+            ],
+            rows: depRows
+        })
+    }
+    depChildren.push(mutedNode("Apply this filter to another deployment from that deployment's page."))
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Traffic filter", f.text("filterType"), f.text("region")]),
+        status: Json {
+            kind: "status-dot",
+            status: "info",
+            label: f.text("filterType") != "" ? f.text("filterType") : "Filter"
+        },
+        sections: [
+            sectionNode("Traffic filter", [
+                kvList([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Description", f.get("description"), false),
+                    kvEntry("Type", f.get("filterType"), false),
+                    kvEntry("Region", f.get("region"), false),
+                    kvEntry("Applied to new deployments", f.get("includeByDefault"), false),
+                    kvEntry("Ruleset ID", r.get("externalId"), true)
+                ])
+            ]),
+            sectionNode("Rules", rules.length > 0 ? [rulesTable(rules)] : [mutedNode("No rules.")]),
+            sectionNode("Deployments", depChildren)
+        ],
+        headerActions: [openUrlAction("Open in Elastic Cloud", consoleUrl() + "/deployment-features/traffic-filters")]
+    }
+}
+
+func renderServerlessTrafficFilter(r: Json) Json {
+    f := r.get("fields")
+    rules := parseJson(f.get("rulesJson")).list()
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Serverless traffic filter", f.text("filterType"), f.text("region")]),
+        status: Json {
+            kind: "status-dot",
+            status: "info",
+            label: f.text("filterType") != "" ? f.text("filterType") : "Filter"
+        },
+        sections: [
+            sectionNode("Traffic filter", [
+                kvList([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Description", f.get("description"), false),
+                    kvEntry("Type", f.get("filterType"), false),
+                    kvEntry("Region", f.get("region"), false),
+                    kvEntry("Applied to new projects", f.get("includeByDefault"), false),
+                    kvEntry("Filter ID", r.get("externalId"), true)
+                ])
+            ]),
+            sectionNode("Rules", rules.length > 0 ? [rulesTable(rules)] : [mutedNode("No rules.")])
+        ]
+    }
+}
+
+func renderExtension(r: Json) Json {
+    f := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    sizeText := f.get("sizeBytes").present() ? f.text("sizeBytes") + " bytes" : ""
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Extension", f.text("extensionType"), f.text("version")]),
+        status: Json {
+            kind: "status-dot",
+            status: "info",
+            label: f.text("extensionType") != "" ? f.text("extensionType") : "Extension"
+        },
+        sections: [
+            sectionNode("Extension", [
+                kvList([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Description", f.get("description"), false),
+                    kvEntry("Type", f.get("extensionType"), false),
+                    kvEntry("Elasticsearch version", f.get("version"), false),
+                    kvEntry("Download URL", f.get("downloadUrl"), true),
+                    kvEntry("Plan URL", outputs.get("url"), true),
+                    kvEntry("Size", jsonValue(sizeText), false),
+                    kvEntry("Last modified", f.get("lastModified"), false),
+                    kvEntry("Used by", f.get("deploymentIds"), false),
+                    kvEntry("Extension ID", r.get("externalId"), true)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderBudget(r: Json) Json {
+    f := r.get("fields")
+    alerts := parseJson(f.get("alertsJson")).list()
+    active := !(f.get("active").kind() == "boolean" && !f.flag("active"))
+    amtText := f.get("amount").present() ? f.text("amount") + " ECU" : ""
+
+    var alertChildren: Json[] = []
+    if alerts.length > 0 {
+        var alertRows: Json[] = []
+        for a in alerts {
+            op := a.text("operator") == "lte" ? "≤" : "≥"
+            thresh := a.text("threshold_type") == "percentage"
+                ? op + " " + a.text("threshold") + "%"
+                : op + " " + a.text("threshold") + " ECU"
+            alertRows.push(Json {
+                cells: Json {
+                    threshold: thresh,
+                    exceeded: a.text("last_exceeded_at")
+                }
+            })
+        }
+        alertChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "threshold", label: "Threshold" },
+                Json { key: "exceeded", label: "Last exceeded" }
+            ],
+            rows: alertRows
+        })
+    } else {
+        alertChildren.push(mutedNode("No alert thresholds."))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Budget", f.text("scope")]),
+        status: Json {
+            kind: "status-dot",
+            status: active ? "healthy" : "unknown",
+            label: active ? "Active" : "Paused"
+        },
+        sections: [
+            sectionNode("Budget", [
+                kvList([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Monthly amount", jsonValue(amtText), false),
+                    kvEntry("Active", jsonValue(active), false),
+                    kvEntry("Scope", f.get("scope"), false),
+                    kvEntry("Scoped to", f.get("scopeIds"), false),
+                    kvEntry("Recipients", f.get("recipients"), false),
+                    kvEntry("Last exceeded", f.get("lastExceededAt"), false),
+                    kvEntry("Created", f.get("createdAt"), false)
+                ])
+            ]),
+            sectionNode("Alerts", alertChildren)
+        ],
+        headerActions: [openUrlAction("Open billing in Elastic Cloud", consoleUrl() + "/billing/usage")]
+    }
+}
+
+export func renderElasticDetail(r: Json, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var schema = Json { title: r.text("displayName"), sections: [] }
+    if rtId == "organization" {
+        schema = renderOrganization(r)
+    } else if rtId == "deployment" {
+        schema = renderDeployment(r)
+    } else if rtId == "project" {
+        schema = renderProject(r)
+    } else if rtId == "traffic-filter" {
+        schema = renderTrafficFilter(r)
+    } else if rtId == "serverless-traffic-filter" {
+        schema = renderServerlessTrafficFilter(r)
+    } else if rtId == "extension" {
+        schema = renderExtension(r)
+    } else if rtId == "budget" {
+        schema = renderBudget(r)
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, costMetricsWindowMs())
+}
+
+func sidebarItem(r: Json, status: string, label: string) Json {
+    disp := r.text("displayName") != "" ? r.text("displayName") : r.text("id")
+    return Json {
+        id: r.text("id"),
+        label: disp,
+        status: Json { kind: "status-dot", status, label }
+    }
+}
+
+export func renderElasticSidebar(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    if rtId == "organization" {
+        lbl := f.get("monthToDate").present() ? usd(f.get("monthToDate")) : "Organization"
+        return sidebarItem(r, "healthy", lbl)
+    }
+    if rtId == "deployment" {
+        st := f.text("status")
+        lbl := f.text("version") != "" ? f.text("version") : (st != "" ? st : "Deployment")
+        return sidebarItem(r, deploymentStatusDot(st, f.get("healthy")), lbl)
+    }
+    if rtId == "project" {
+        phase := f.text("phase")
+        lbl := f.text("projectType") != "" ? f.text("projectType") : "Project"
+        return sidebarItem(r, projectStatusDot(phase), lbl)
+    }
+    if rtId == "budget" {
+        active := !(f.get("active").kind() == "boolean" && !f.flag("active"))
+        lbl := f.get("amount").present() ? f.text("amount") + " ECU" : "Budget"
+        return sidebarItem(r, active ? "healthy" : "unknown", lbl)
+    }
+    if rtId == "traffic-filter" || rtId == "serverless-traffic-filter" {
+        lbl := f.text("region") != "" ? f.text("region") : "Filter"
+        return sidebarItem(r, "info", lbl)
+    }
+    if rtId == "extension" {
+        lbl := f.text("extensionType") != "" ? f.text("extensionType") : "Extension"
+        return sidebarItem(r, "info", lbl)
+    }
+    return sidebarItem(r, "info", rtId)
+}

@@ -1,0 +1,227 @@
+import { readJson } from "std/json"
+import { dateText } from "std/intl"
+import { now, isoMillis } from "std/time"
+import { invalid, textOr } from "../../records"
+import { grantName } from "../../pipelineNames"
+import { apiKeyScopes } from "./permissions"
+
+func date(iso: string, locale: string) string {
+    return textOr(dateText(isoMillis(iso),"date",locale,""),"—")
+}
+
+func sshRow(key: Json, viewer: string, grants: Json, locale: string) Json {
+    imported := key.flag("isImported")
+    canLend := viewer != "" && viewer == key.text("userId") && !imported
+    item := Json {
+        id: key.text("id"), name: key.text("name"), keyType: key.text("keyType"),
+        fingerprint: textOr(key.text("fingerprint"),"—"), source: imported ? "Imported" : "Generated",
+        owner: key.text("ownerName"), added: date(key.text("createdAt"),locale),
+        publicKey: key.text("publicKey"), canLend, preferredName: grantName(key.text("name"))
+    }
+    if canLend { return item.set("ciName",grants.get(key.text("id"))) }
+    return item
+}
+
+func apiRow(key: Json, locale: string, time: number) Json {
+    used := key.text("lastUsedAt")
+    n := key.rows("scopes").length
+    expired := isoMillis(key.text("expiresAt")) < time
+    return Json {
+        id: key.text("id"), name: key.text("name"), prefix: key.text("prefix") + "...",
+        scopes: "" + n + (n == 1 ? " scope" : " scopes"),
+        used: used == "" ? "Never" : date(used,locale),
+        status: key.text("revokedAt") != "" ? "Revoked" : expired ? "Expired" : "Active"
+    }
+}
+
+export func keyTable(section: string, raw: string, access: string, locale: string) string {
+    keys := readJson(raw)
+    if keys.kind() != "array" { return invalid("Could not load keys.") }
+    var rows: Json[] = []
+    if section == "api-keys" {
+        time := now()
+        for key in keys.list() { rows.push(apiRow(key,locale,time)) }
+        return Json { rows, groups: apiKeyScopes() }.encode()
+    }
+    if section != "ssh-keys" { return invalid("Could not load keys.") }
+    ci := readJson(access)
+    viewer := ci.text("viewerUserId")
+    var grants = Json {}
+    for grant in ci.rows("sshKeys") { grants = grants.set(grant.text("sshKeyId"),grant.get("ciName")) }
+    for key in keys.list() { rows.push(sshRow(key,viewer,grants,locale)) }
+    return Json { rows }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+
+    [test]
+    func only_owners_generated_key_may_be_offered_to_ci() {
+        createdAt := "2026-11-01T12:00:00Z"
+        sampleKey := Json {
+            id: "k",
+            name: "Build host",
+            keyType: "ssh-ed25519",
+            isImported: false,
+            fingerprint: jsonValue(null),
+            publicKey: "public",
+            userId: "mine",
+            ownerName: "Lee",
+            createdAt: createdAt
+        }
+        ci := Json {
+            viewerUserId: "mine",
+            connections: [],
+            grants: [],
+            sshKeys: [
+                Json {
+                    sshKeyId: "k",
+                    keyName: "Build host",
+                    ownerUserId: "mine",
+                    ownerName: "Lee",
+                    ciName: "RELEASE",
+                    mine: true,
+                    repos: jsonValue(null),
+                    branchPattern: jsonValue(null),
+                    createdAt: createdAt
+                }
+            ]
+        }
+        keysJson := jsonValue([
+            sampleKey,
+            sampleKey.set("isImported", true),
+            sampleKey.set("userId", "other")
+        ]).encode()
+        rows := readJson(keyTable("ssh-keys", keysJson, ci.encode(), "en-GB")).rows("rows")
+        assertEq(rows.length, 3)
+        assertEq(rows[0].flag("canLend"), true)
+        assertEq(rows[0].text("ciName"), "RELEASE")
+        assertEq(rows[0].text("source"), "Generated")
+        assertEq(rows[0].text("fingerprint"), "—")
+        assertEq(rows[0].text("added"), dateText(isoMillis(createdAt), "date", "en-GB", ""))
+        assertEq(rows[1].flag("canLend"), false)
+        assertEq(rows[1].text("source"), "Imported")
+        assertEq(rows[2].flag("canLend"), false)
+        assert(!rows[2].get("ciName").exists())
+
+        noCiRows := readJson(keyTable("ssh-keys", jsonValue([sampleKey]).encode(), "{}", "")).rows("rows")
+        assertEq(noCiRows.length, 1)
+        assertEq(noCiRows[0].flag("canLend"), false)
+    }
+
+    [test]
+    func revocation_wins_over_expiry_and_no_secret_is_passed_back_to_table() {
+        createdAt := "2026-11-01T12:00:00Z"
+        sample := Json {
+            id: "id",
+            name: "key",
+            prefix: "iw_test",
+            key: "hidden",
+            scopes: ["costs:read"],
+            lastUsedAt: jsonValue(null),
+            revokedAt: jsonValue(null),
+            expiresAt: jsonValue(null)
+        }
+        expired := sample.set("expiresAt", "2000-01-01T00:00:00Z")
+        revoked := expired.set("lastUsedAt", createdAt).set("revokedAt", createdAt)
+        table := keyTable("api-keys", jsonValue([sample, expired, revoked]).encode(), "", "en-AU")
+        parsed := readJson(table)
+
+        expectedGroups := jsonValue([
+            Json { title: "Infrastructure", scopes: [
+                Json { value: "accounts:read", label: "Accounts (read)" },
+                Json { value: "accounts:write", label: "Accounts (connect and edit)" },
+                Json { value: "accounts:delete", label: "Accounts (disconnect)" },
+                Json { value: "resources:read", label: "Resources (read)" },
+                Json { value: "resources:write", label: "Resources (write)" },
+                Json { value: "resources:delete", label: "Resources (delete)" },
+                Json { value: "resources:execute", label: "Resources (run commands, SSH, SQL)" },
+                Json { value: "secrets:read", label: "Secrets (read)" },
+                Json { value: "secrets:write", label: "Secrets (write)" },
+                Json { value: "storage:read", label: "Object storage (read)" },
+                Json { value: "storage:write", label: "Object storage (write)" }
+            ] },
+            Json { title: "Cost and billing", scopes: [
+                Json { value: "costs:read", label: "Costs (read)" },
+                Json { value: "costs:write", label: "Costs (write)" },
+                Json { value: "budgets:read", label: "Budgets (read)" },
+                Json { value: "budgets:write", label: "Budgets (write)" },
+                Json { value: "invoices:read", label: "Managed invoices (read)" },
+                Json { value: "invoices:write", label: "Managed invoices (prepare)" },
+                Json { value: "invoices:issue", label: "Managed invoices (approve and send)" }
+            ] },
+            Json { title: "Dashboards and alerting", scopes: [
+                Json { value: "dashboards:read", label: "Dashboards (read)" },
+                Json { value: "dashboards:write", label: "Dashboards (write)" },
+                Json { value: "metric-alerts:read", label: "Metric alerts (read)" },
+                Json { value: "metric-alerts:write", label: "Metric alerts (write)" },
+                Json { value: "incidents:read", label: "Incidents (read)" },
+                Json { value: "incidents:write", label: "Incidents (declare and update)" },
+                Json { value: "pages:write", label: "On-call pages (raise)" },
+                Json { value: "audit:read", label: "Audit log (read)" }
+            ] },
+            Json { title: "Automation and deployment", scopes: [
+                Json { value: "workflows:read", label: "Workflows (read)" },
+                Json { value: "workflows:write", label: "Workflows (write and run)" },
+                Json { value: "workflows:approve", label: "Workflows (approve a step)" },
+                Json { value: "deployments:read", label: "Deployments (read)" },
+                Json { value: "deployments:write", label: "Deployments (record)" },
+                Json { value: "config:read", label: "Org config as code (export)" },
+                Json { value: "config:write", label: "Org config as code (apply)" },
+                Json { value: "iac:read", label: "Terraform reconciliation (read)" },
+                Json { value: "iac:write", label: "Terraform reconciliation (upload state)" },
+                Json { value: "freezes:read", label: "Change freezes (read)" },
+                Json { value: "freezes:write", label: "Change freezes (write)" },
+                Json { value: "freezes:override", label: "Change freezes (override)" },
+                Json { value: "ci:read", label: "CI (read)" },
+                Json { value: "ci:write", label: "CI (GitHub accounts, secrets, variables, caches)" },
+                Json { value: "ci:approve", label: "CI (approve forks' pull requests)" },
+                Json { value: "git:read", label: "Git repositories (read and clone)" },
+                Json { value: "git:write", label: "Git repositories (push and create)" },
+                Json { value: "git:admin", label: "Git repositories (settings and namespace)" },
+                Json { value: "tag-policy:override", label: "Tag policy (override)" },
+                Json { value: "sharing:override", label: "Sharing (override)" }
+            ] },
+            Json { title: "Access and credentials", scopes: [
+                Json { value: "team:read", label: "Team (read)" },
+                Json { value: "ssh-keys:read", label: "SSH keys (read)" },
+                Json { value: "ssh-keys:write", label: "SSH keys (write)" },
+                Json { value: "bastions:read", label: "Bastions (read)" },
+                Json { value: "bastions:write", label: "Bastions (write)" },
+                Json { value: "session-recordings:read", label: "Session recordings (watch)" },
+                Json { value: "session-recordings:write", label: "Session recordings (policy and deletion)" },
+                Json { value: "access:read", label: "Break-glass access (read the queue)" }
+            ] },
+            Json { title: "Integrations", scopes: [
+                Json { value: "chat:read", label: "AI chat (read conversations)" },
+                Json { value: "chat:write", label: "AI chat (send messages)" },
+                Json { value: "jira:read", label: "Jira (read)" },
+                Json { value: "jira:write", label: "Jira (configure and file)" },
+                Json { value: "linear:read", label: "Linear (read)" },
+                Json { value: "linear:write", label: "Linear (configure and file)" },
+                Json { value: "github-issues:read", label: "GitHub issues (read)" },
+                Json { value: "github-issues:write", label: "GitHub issues (file and open pull requests)" }
+            ] },
+            Json { title: "Organization", scopes: [
+                Json { value: "org:apps:write", label: "Apps (turn on and off)" },
+                Json { value: "org:settings:write", label: "Organization settings (write)" }
+            ] }
+        ])
+        assertJsonEq(parsed.get("groups"), expectedGroups)
+
+        rows := parsed.rows("rows")
+        assertEq(rows.length, 3)
+        assertEq(rows[0].text("status"), "Active")
+        assertEq(rows[1].text("status"), "Expired")
+        assertEq(rows[2].text("status"), "Revoked")
+        assertEq(rows[0].text("prefix"), "iw_test...")
+        assertEq(rows[0].text("used"), "Never")
+        assertEq(rows[0].text("scopes"), "1 scope")
+        assertEq(rows[2].text("used"), dateText(isoMillis(createdAt), "date", "en-AU", ""))
+        assert(!contains(table, "hidden"))
+        assert(readJson(keyTable("api-keys", "invalid", "", "")).text("error") != "")
+    }
+}

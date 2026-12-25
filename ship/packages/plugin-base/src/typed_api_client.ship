@@ -1,0 +1,181 @@
+import { jsonValue } from "std/json"
+import { split } from "std/str"
+import { HttpHostServices } from "./types"
+import { typedRestRequest } from "./typed_http"
+import { appendQuery } from "./api_client"
+
+export func typedApiCall(config: Json, httpService: HttpHostServices, method: string, path: string, query: Json, body: Json, responseAs: string) Json {
+    fullPath := appendQuery(path, query)
+    encodedBody := body.present() && body.kind() != "null" ? body.encode() : ""
+    return typedRestRequest(Json {
+        vendor: config.text("vendor"),
+        url: config.text("baseUrl") + fullPath,
+        errorPath: path,
+        method,
+        headers: config.get("headers"),
+        body: encodedBody,
+        caCert: config.text("caCert"),
+        contentType: config.text("contentType") != "" ? config.text("contentType") : "with-body",
+        responseAs
+    }, httpService)
+}
+
+export func typedApiGet(config: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return typedApiCall(config, httpService, "GET", path, query, jsonValue(null), "json")
+}
+
+export func typedApiPost(config: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiCall(config, httpService, "POST", path, query, body, "json")
+}
+
+export func typedApiPut(config: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiCall(config, httpService, "PUT", path, query, body, "json")
+}
+
+export func typedApiPatch(config: Json, httpService: HttpHostServices, path: string, query: Json, body: Json) Json {
+    return typedApiCall(config, httpService, "PATCH", path, query, body, "json")
+}
+
+export func typedApiDelete(config: Json, httpService: HttpHostServices, path: string, query: Json) Json {
+    return typedApiCall(config, httpService, "DELETE", path, query, jsonValue(null), "json")
+}
+
+func readDotPath(obj: Json, dotPath: string) Json {
+    if dotPath == "" { return obj }
+    var current = obj
+    for part in split(dotPath, ".") {
+        if current.kind() != "object" { return jsonValue(null) }
+        current = current.get(part)
+    }
+    return current
+}
+
+export func typedApiGetAllPaged(config: Json, httpService: HttpHostServices, path: string, listKey: string, query: Json, pageParam: string, sizeParam: string, pageSize: number, maxPages: number) Json {
+    var all: Json[] = []
+    var page = 1
+    limit := maxPages > 0 ? maxPages : 50
+    for page <= limit {
+        var q = query.kind() == "object" ? query : Json {}
+        q = q.set(pageParam, jsonValue(page))
+        if sizeParam != "" && pageSize > 0 { q = q.set(sizeParam, jsonValue(pageSize)) }
+        res := typedApiGet(config, httpService, path, q)
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error"), status: res.num("status") } }
+        body := res.get("body")
+        rows := listKey == "" ? body.list() : readDotPath(body, listKey).list()
+        for row in rows { all.push(row) }
+        if rows.length == 0 || (pageSize > 0 && rows.length < pageSize) {
+            return Json { ok: true, items: all }
+        }
+        page = page + 1
+    }
+    return Json { ok: true, items: all, truncated: true }
+}
+
+export func typedApiGetAllCursor(config: Json, httpService: HttpHostServices, path: string, listKey: string, query: Json, cursorParam: string, sizeParam: string, pageSize: number, nextPath: string, maxPages: number) Json {
+    var all: Json[] = []
+    var cursor = ""
+    var pages = 0
+    limit := maxPages > 0 ? maxPages : 50
+    for pages < limit {
+        var q = query.kind() == "object" ? query : Json {}
+        if cursor != "" { q = q.set(cursorParam, jsonValue(cursor)) }
+        if sizeParam != "" && pageSize > 0 { q = q.set(sizeParam, jsonValue(pageSize)) }
+        res := typedApiGet(config, httpService, path, q)
+        if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error"), status: res.num("status") } }
+        body := res.get("body")
+        rows := listKey == "" ? body.list() : readDotPath(body, listKey).list()
+        for row in rows { all.push(row) }
+        nextVal := readDotPath(body, nextPath)
+        nextCursor := nextVal.present() && nextVal.kind() == "string" ? nextVal.asText() : ""
+        if nextCursor == "" || nextCursor == cursor {
+            return Json { ok: true, items: all }
+        }
+        cursor = nextCursor
+        pages = pages + 1
+    }
+    return Json { ok: true, items: all, truncated: true }
+}
+
+[cfg(test)]
+mod tests {
+    import { contains } from "std/str"
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func typed_api_get_all_paged_paginates_cleanly() {
+        pagedHttp := HttpHostServices {
+            request: (req: Json) => {
+                if contains(req.text("url"), "page=1") {
+                    return Json {
+                        status: 200,
+                        headers: Json {},
+                        body: "{\"items\":[{\"id\":1},{\"id\":2}]}"
+                    }
+                }
+                return Json {
+                    status: 200,
+                    headers: Json {},
+                    body: "{\"items\":[{\"id\":3}]}"
+                }
+            }
+        }
+        cfg := Json { vendor: "Test", baseUrl: "https://api.test", headers: Json {} }
+        paged := typedApiGetAllPaged(cfg, pagedHttp, "/things", "items", Json {}, "page", "per_page", 2, 10)
+        assert(paged.flag("ok"), "paged request should succeed")
+        assertEq(paged.rows("items").length, 3)
+        assertEq(paged.rows("items")[2].num("id"), 3)
+    }
+
+    [test]
+    func typed_api_get_all_cursor_paginates_cleanly() {
+        cursorHttp := HttpHostServices {
+            request: (req: Json) => {
+                if !contains(req.text("url"), "after=") {
+                    return Json {
+                        status: 200,
+                        headers: Json {},
+                        body: "{\"data\":[{\"id\":\"a\"}],\"meta\":{\"next\":\"c2\"}}"
+                    }
+                }
+                return Json {
+                    status: 200,
+                    headers: Json {},
+                    body: "{\"data\":[{\"id\":\"b\"}],\"meta\":{\"next\":null}}"
+                }
+            }
+        }
+        cfg := Json { vendor: "Test", baseUrl: "https://api.test", headers: Json {} }
+        cursored := typedApiGetAllCursor(cfg, cursorHttp, "/things", "data", Json {}, "after", "limit", 10, "meta.next", 10)
+        assert(cursored.flag("ok"), "cursor request should succeed")
+        assertEq(cursored.rows("items").length, 2)
+        assertEq(cursored.rows("items")[0].text("id"), "a")
+        assertEq(cursored.rows("items")[1].text("id"), "b")
+    }
+
+    [test]
+    func typed_api_pagination_propagates_errors_and_truncation() {
+        failingHttp := HttpHostServices {
+            request: (_req: Json) => Json {
+                status: 500,
+                headers: Json {},
+                body: "boom"
+            }
+        }
+        cfg := Json { vendor: "Test", baseUrl: "https://api.test", headers: Json {} }
+        failed := typedApiGetAllPaged(cfg, failingHttp, "/things", "items", Json {}, "page", "per_page", 2, 5)
+        assert(!failed.flag("ok"), "500 response must fail pagination")
+        assertEq(failed.num("status"), 500)
+
+        fullPageHttp := HttpHostServices {
+            request: (_req: Json) => Json {
+                status: 200,
+                headers: Json {},
+                body: "{\"items\":[{\"id\":1},{\"id\":2}]}"
+            }
+        }
+        truncated := typedApiGetAllPaged(cfg, fullPageHttp, "/things", "items", Json {}, "page", "per_page", 2, 2)
+        assert(truncated.flag("ok"), "maxPages cap returns ok with truncated flag")
+        assert(truncated.flag("truncated"), "truncated flag must be true")
+        assertEq(truncated.rows("items").length, 4)
+    }
+}

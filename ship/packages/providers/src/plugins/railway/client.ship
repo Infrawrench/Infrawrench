@@ -1,0 +1,2011 @@
+import { jsonValue, readJson } from "std/json"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import { trim, split, contains } from "std/str"
+import { floor, round, fixed, finite, parseNumber } from "std/math"
+import { now } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, sorted, compareText } from "std/collections"
+import {
+    listPageError,
+    reportUnreadListPart,
+    requireListPage,
+    withDetailMetricsCapability
+} from "@infrawrench/ship-plugin-base"
+import { allNodes, asConn, nodes, railwayGql } from "./api"
+import {
+    railwayCiListTagged,
+    railwayCiPreflight,
+    railwayCiStart,
+    railwayCiStatus,
+    railwayCiTeardown
+} from "./ci_executor"
+import { fetchEstimatedBill, fetchRailwayCostData } from "./cost_data"
+import {
+    defaultRegions,
+    externalOf,
+    isStatus,
+    parseFormArg,
+    round2,
+    splitId,
+    strVal
+} from "./kit"
+import { fetchRailwayLogs } from "./logs"
+import {
+    mapDeployment,
+    mapDomain,
+    mapEnvironment,
+    mapProject,
+    mapServiceInstance,
+    mapSharedVariable,
+    mapTcpProxy,
+    mapVariable,
+    mapVolume,
+    mapWorkspace
+} from "./mappers"
+import { defaultMetricsWindowMs, fetchServiceMetrics, fetchVolumeMetrics } from "./metrics"
+import { credentialWorkspaces, isRailwayOAuth } from "./oauth"
+import {
+    mBackupCreate,
+    mBackupRestore,
+    mBackupSchedule,
+    mCustomDomainCreate,
+    mCustomDomainDelete,
+    mCustomDomainIssueCertificate,
+    mCustomDomainUpdate,
+    mDeploymentApprove,
+    mDeploymentCancel,
+    mDeploymentRedeploy,
+    mDeploymentRemove,
+    mDeploymentRestart,
+    mDeploymentRollback,
+    mDeploymentStop,
+    mEnvironmentCreate,
+    mEnvironmentDelete,
+    mEnvironmentRename,
+    mProjectCreate,
+    mProjectDelete,
+    mProjectUpdate,
+    mServiceCreate,
+    mServiceDelete,
+    mServiceDomainCreate,
+    mServiceDomainDelete,
+    mServiceDomainUpdate,
+    mServiceInstanceDeploy,
+    mServiceInstanceLimitsUpdate,
+    mServiceInstanceRedeploy,
+    mServiceInstanceUpdate,
+    mServiceUpdate,
+    mTcpProxyCreate,
+    mTcpProxyDelete,
+    mUsageLimitRemove,
+    mUsageLimitSet,
+    mVariableDelete,
+    mVariableUpsert,
+    mVolumeCreate,
+    mVolumeDelete,
+    mVolumeInstanceUpdate,
+    mVolumeUpdate,
+    qDeployment,
+    qDeployments,
+    qEnvironmentServiceInstances,
+    qEnvironmentVolumeInstances,
+    qLimits,
+    qProjectEnvironments,
+    qProjects,
+    qProjectServices,
+    qProjectTree,
+    qRegions,
+    qTcpProxies,
+    qVariables,
+    qVolumeBackups,
+    qWorkspace,
+    qWorkspaceBilling
+} from "./queries"
+import {
+    enrichBackups,
+    enrichEstimatedBill,
+    enrichLimits,
+    enrichMembers,
+    enrichSchedules,
+    renderRailwayDetail,
+    renderRailwaySidebarItem
+} from "./render"
+
+const TREE_TTL_MS = 60000
+const MAX_FANOUT_PARENTS = 50
+const DEPLOYMENTS_PER_SERVICE = 10
+const MAX_PROJECT_PAGES = 100
+const MAX_CHILD_PAGES = 50
+const MAX_ENVIRONMENT_PAGES = 200
+
+func hasField(fields: Json, key: string) bool {
+    return fields.kind() == "object" && fields.get(key).exists()
+}
+
+export func buildInstanceUpdate(fields: Json) Json {
+    var input = Json {}
+    for k in [
+        "buildCommand", "startCommand", "rootDirectory",
+        "dockerfilePath", "railwayConfigFile", "healthcheckPath", "cronSchedule"
+    ] {
+        if hasField(fields, k) {
+            v := strVal(fields.get(k))
+            input = input.set(k, v != "" ? jsonValue(v) : jsonValue(null))
+        }
+    }
+    if hasField(fields, "region") && strVal(fields.get("region")) != "" {
+        input = input.set("region", jsonValue(strVal(fields.get("region"))))
+    }
+    if hasField(fields, "builder") && strVal(fields.get("builder")) != "" {
+        input = input.set("builder", jsonValue(strVal(fields.get("builder"))))
+    }
+    if hasField(fields, "restartPolicyType") && strVal(fields.get("restartPolicyType")) != "" {
+        input = input.set("restartPolicyType", jsonValue(strVal(fields.get("restartPolicyType"))))
+    }
+    for k in ["numReplicas", "healthcheckTimeout", "restartPolicyMaxRetries"] {
+        if hasField(fields, k) && strVal(fields.get(k)) != "" {
+            n := parseNumber(strVal(fields.get(k)))
+            if finite(n) { input = input.set(k, jsonValue(n)) }
+        }
+    }
+    if hasField(fields, "sleepApplication") {
+        input = input.set("sleepApplication", jsonValue(fields.text("sleepApplication") == "true"))
+    }
+    if hasField(fields, "preDeployCommand") {
+        cmd := strVal(fields.get("preDeployCommand"))
+        input = input.set("preDeployCommand", cmd != "" ? jsonValue([cmd]) : jsonValue([]))
+    }
+    if hasField(fields, "repo") && strVal(fields.get("repo")) != "" {
+        input = input.set("source", Json { repo: strVal(fields.get("repo")) })
+    } else if hasField(fields, "image") && strVal(fields.get("image")) != "" {
+        input = input.set("source", Json { image: strVal(fields.get("image")) })
+    }
+    return input
+}
+
+func variableNames(v: Json, path: string) Json {
+    if v.kind() == "null" { return Json { ok: true, names: [] } }
+    if v.kind() != "object" {
+        errVal := listPageError("Railway", path, "variables", v, v)
+        return Json { ok: false, status: 0, error: errVal.errorMessage(), names: [] }
+    }
+    return Json { ok: true, names: v.keys() }
+}
+
+func fanOutWindow(parents: Json[], idOf: (p: Json) => string) Json {
+    if parents.length <= MAX_FANOUT_PARENTS {
+        return Json { nowItems: parents, laterItems: [] }
+    }
+    ordered := sorted(parents, (a: Json, b: Json) => compareText(idOf(a), idOf(b)))
+    minute := floor(now() / 60000)
+    frac := (minute * 0.61803398875) - floor(minute * 0.61803398875)
+    start := floor(frac * ordered.length)
+    var rotated: Json[] = []
+    var i = start
+    for i < ordered.length {
+        rotated.push(ordered[i])
+        i = i + 1
+    }
+    var j = 0
+    for j < start {
+        rotated.push(ordered[j])
+        j = j + 1
+    }
+    var nowItems: Json[] = []
+    var laterItems: Json[] = []
+    var k = 0
+    for k < rotated.length {
+        if k < MAX_FANOUT_PARENTS {
+            nowItems.push(rotated[k])
+        } else {
+            laterItems.push(rotated[k])
+        }
+        k = k + 1
+    }
+    return Json { nowItems, laterItems }
+}
+
+func fanOut(
+    parents: Json[],
+    idOf: (p: Json) => string,
+    whole: bool,
+    readFn: (p: Json) => Json
+) Json {
+    var nowItems = parents
+    if !whole {
+        win := fanOutWindow(parents, idOf)
+        later := win.rows("laterItems")
+        if later.length > 0 {
+            var laterIds: string[] = []
+            for p in later { laterIds.push(idOf(p)) }
+            if reportUnreadListPart(Json { parentResourceIds: laterIds }) {
+                nowItems = win.rows("nowItems")
+            }
+        }
+    }
+    var out: Json[] = []
+    for p in nowItems {
+        res := readFn(p)
+        if !res.flag("ok") {
+            if isStatus(res, [404]) { continue }
+            if isStatus(res, [403]) {
+                if reportUnreadListPart(Json { parentResourceIds: [idOf(p)] }) {
+                    continue
+                }
+            }
+            return res
+        }
+        for item in res.rows("items") { out.push(item) }
+    }
+    return Json { ok: true, items: out }
+}
+
+export func listRailwayCredentialOptions(fieldKey: string, credentials: Json, services: HostServices) ClientReply {
+    if fieldKey != "workspaceId" {
+        return ClientReply.Ok(jsonValue([]))
+    }
+    token := trim(credentials.text("apiToken"))
+    if token == "" {
+        return ClientReply.Err("Enter a Railway token first.", 0)
+    }
+    ctx := Json { token, caCert: credentials.text("caCert") }
+    http := httpOf(services)
+    res := credentialWorkspaces(ctx, http, isRailwayOAuth(credentials))
+    if !res.flag("ok") {
+        if isStatus(res, [401, 403]) {
+            return ClientReply.Err("Railway rejected the token. Use an account or workspace token, not a project token.", res.num("status"))
+        }
+        return ClientReply.Err(res.text("error"), res.num("status"))
+    }
+    var opts: Json[] = []
+    for w in res.rows("items") {
+        opts.push(Json {
+            id: w.text("id"),
+            label: w.text("name"),
+            description: w.text("id")
+        })
+    }
+    return ClientReply.Ok(jsonValue(opts))
+}
+
+export func createRailwayClient(credentials: Json, resourceTypes: Json[], services: HostServices) PluginClient | null {
+    token := strVal(credentials.get("apiToken"))
+    if token == "" {
+        return null
+    }
+    workspaceId := strVal(credentials.get("workspaceId"))
+    oauth := isRailwayOAuth(credentials)
+    caCert := credentials.text("caCert")
+    ctx := Json { token, caCert, workspaceId, oauth }
+    http := httpOf(services)
+
+    treeCache := dict<Json>()
+    treeCacheAt := dict<number>()
+
+    invalidate := () => {
+        treeCache.remove("t")
+        treeCacheAt.remove("t")
+    }
+
+    fetchWorkspaces := () => {
+        res := credentialWorkspaces(ctx, http, oauth)
+        if !res.flag("ok") { return res }
+        all := res.rows("items")
+        if workspaceId == "" { return Json { ok: true, items: all } }
+        var filtered: Json[] = []
+        for w in all {
+            if w.text("id") == workspaceId { filtered.push(w) }
+        }
+        if filtered.length > 0 { return Json { ok: true, items: filtered } }
+        return Json { ok: true, items: [Json { id: workspaceId, name: workspaceId }] }
+    }
+
+    fetchProjectIds := (wsId: string) => {
+        firstRes := railwayGql(ctx, http, qProjects(), Json { workspaceId: wsId, after: null })
+        if !firstRes.flag("ok") { return firstRes }
+        firstPage := firstRes.get("data").get("projects")
+        nodesRes := allNodes("projects", MAX_PROJECT_PAGES, firstPage, (after: string) => {
+            nextRes := railwayGql(ctx, http, qProjects(), Json { workspaceId: wsId, after })
+            if !nextRes.flag("ok") { return nextRes }
+            return Json { ok: true, page: nextRes.get("data").get("projects") }
+        })
+        if !nodesRes.flag("ok") { return nodesRes }
+        var ids: string[] = []
+        for p in nodesRes.rows("items") { ids.push(p.text("id")) }
+        return Json { ok: true, ids }
+    }
+
+    fetchEnvironmentInstances := (env: Json) => {
+        envId := env.text("id")
+        svcRes := allNodes("environment(" + envId + ").serviceInstances", MAX_CHILD_PAGES, env.get("serviceInstances"), (after: string) => {
+            r := railwayGql(ctx, http, qEnvironmentServiceInstances(), Json { id: envId, after })
+            if !r.flag("ok") { return r }
+            e := r.get("data").get("environment")
+            return Json { ok: true, page: e.kind() == "object" ? e.get("serviceInstances") : jsonValue(null) }
+        })
+        if !svcRes.flag("ok") {
+            if isStatus(svcRes, [404]) { return Json { ok: true, env: null } }
+            return svcRes
+        }
+        volRes := allNodes("environment(" + envId + ").volumeInstances", MAX_CHILD_PAGES, env.get("volumeInstances"), (after: string) => {
+            r := railwayGql(ctx, http, qEnvironmentVolumeInstances(), Json { id: envId, after })
+            if !r.flag("ok") { return r }
+            e := r.get("data").get("environment")
+            return Json { ok: true, page: e.kind() == "object" ? e.get("volumeInstances") : jsonValue(null) }
+        })
+        if !volRes.flag("ok") {
+            if isStatus(volRes, [404]) { return Json { ok: true, env: null } }
+            return volRes
+        }
+        updated := env.set("serviceInstances", asConn(svcRes.rows("items"))).set("volumeInstances", asConn(volRes.rows("items")))
+        return Json { ok: true, env: updated }
+    }
+
+    fetchProjectTree := (projId: string) => {
+        res := railwayGql(ctx, http, qProjectTree(), Json { id: projId })
+        if !res.flag("ok") {
+            if isStatus(res, [403, 404]) { return Json { ok: true, project: null } }
+            return res
+        }
+        project := res.get("data").get("project")
+        if project.kind() != "object" { return Json { ok: true, project: null } }
+
+        svcsRes := allNodes("project(" + projId + ").services", MAX_CHILD_PAGES, project.get("services"), (after: string) => {
+            r := railwayGql(ctx, http, qProjectServices(), Json { id: projId, after })
+            if !r.flag("ok") { return r }
+            p := r.get("data").get("project")
+            return Json { ok: true, page: p.kind() == "object" ? p.get("services") : jsonValue(null) }
+        })
+        if !svcsRes.flag("ok") {
+            if isStatus(svcsRes, [404]) { return Json { ok: true, project: null } }
+            return svcsRes
+        }
+
+        envsRes := allNodes("project(" + projId + ").environments", MAX_ENVIRONMENT_PAGES, project.get("environments"), (after: string) => {
+            r := railwayGql(ctx, http, qProjectEnvironments(), Json { id: projId, after })
+            if !r.flag("ok") { return r }
+            p := r.get("data").get("project")
+            return Json { ok: true, page: p.kind() == "object" ? p.get("environments") : jsonValue(null) }
+        })
+        if !envsRes.flag("ok") {
+            if isStatus(envsRes, [404]) { return Json { ok: true, project: null } }
+            return envsRes
+        }
+
+        var fullEnvs: Json[] = []
+        for env in envsRes.rows("items") {
+            eRes := fetchEnvironmentInstances(env)
+            if !eRes.flag("ok") { return eRes }
+            if eRes.get("env").kind() == "object" {
+                fullEnvs.push(eRes.get("env"))
+            }
+        }
+
+        fullProj := project.set("services", asConn(svcsRes.rows("items"))).set("environments", asConn(fullEnvs))
+        return Json { ok: true, project: fullProj }
+    }
+
+    fetchTree := () => {
+        if treeCache.has("t") && treeCacheAt.has("t") {
+            if now() - treeCacheAt.getOr("t", 0) < TREE_TTL_MS {
+                return Json { ok: true, tree: treeCache.getOr("t", Json {}) }
+            }
+        }
+        wsRes := fetchWorkspaces()
+        if !wsRes.flag("ok") { return wsRes }
+        workspaces := wsRes.rows("items")
+        var projects: Json[] = []
+        for w in workspaces {
+            idsRes := fetchProjectIds(w.text("id"))
+            if !idsRes.flag("ok") { return idsRes }
+            for pidItem in idsRes.rows("ids") {
+                pRes := fetchProjectTree(pidItem.asText())
+                if !pRes.flag("ok") { return pRes }
+                if pRes.get("project").kind() == "object" {
+                    projects.push(Json { project: pRes.get("project"), workspace: w })
+                }
+            }
+        }
+        tree := Json { workspaces, projects }
+        treeCache.put("t", tree)
+        treeCacheAt.put("t", now())
+        return Json { ok: true, tree }
+    }
+
+    fetchInstances := () => {
+        tRes := fetchTree()
+        if !tRes.flag("ok") { return tRes }
+        var out: Json[] = []
+        for entry in tRes.get("tree").rows("projects") {
+            project := entry.get("project")
+            for env in nodes(project.get("environments")) {
+                for si in nodes(env.get("serviceInstances")) {
+                    out.push(Json { project, env, si })
+                }
+            }
+        }
+        return Json { ok: true, items: out }
+    }
+
+    locateService := (environmentId: string, serviceId: string) => {
+        res := fetchInstances()
+        if !res.flag("ok") { return res }
+        for item in res.rows("items") {
+            if item.get("env").text("id") == environmentId && item.get("si").text("serviceId") == serviceId {
+                return Json { ok: true, located: item }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Railway plugin: service " + serviceId + " in environment " + environmentId + " not found" }
+    }
+
+    locateEnv := (environmentId: string) => {
+        tRes := fetchTree()
+        if !tRes.flag("ok") { return tRes }
+        for entry in tRes.get("tree").rows("projects") {
+            project := entry.get("project")
+            for env in nodes(project.get("environments")) {
+                if env.text("id") == environmentId {
+                    return Json { ok: true, project, env }
+                }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Railway plugin: environment " + environmentId + " not found" }
+    }
+
+    ctxOf := (located: Json) => {
+        si := located.get("si")
+        return Json {
+            serviceId: si.text("serviceId"),
+            serviceName: si.text("serviceName"),
+            environmentId: located.get("env").text("id"),
+            projectId: located.get("project").text("id")
+        }
+    }
+
+    fetchCustomer := (wsId: string) => {
+        res := railwayGql(ctx, http, qWorkspaceBilling(), Json { id: wsId })
+        if !res.flag("ok") { return res }
+        ws := res.get("data").get("workspace")
+        cust := ws.kind() == "object" ? ws.get("customer") : jsonValue(null)
+        return Json { ok: true, customer: cust }
+    }
+
+    listInternal := (typeId: string, accountId: string, whole: bool) => {
+        if typeId == "workspace" {
+            wsRes := fetchWorkspaces()
+            if !wsRes.flag("ok") { return wsRes }
+            var out: Json[] = []
+            for w in wsRes.rows("items") {
+                wsId := w.text("id")
+                fullRes := railwayGql(ctx, http, qWorkspace(), Json { id: wsId })
+                var full = w
+                if fullRes.flag("ok") && fullRes.get("data").get("workspace").kind() == "object" {
+                    full = fullRes.get("data").get("workspace")
+                }
+                custRes := fetchCustomer(wsId)
+                cust := custRes.flag("ok") ? custRes.get("customer") : jsonValue(null)
+                out.push(mapWorkspace(full, cust, accountId))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "project" {
+            tRes := fetchTree()
+            if !tRes.flag("ok") { return tRes }
+            var out: Json[] = []
+            for entry in tRes.get("tree").rows("projects") {
+                out.push(mapProject(entry.get("project"), entry.get("workspace"), accountId))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "environment" {
+            tRes := fetchTree()
+            if !tRes.flag("ok") { return tRes }
+            var out: Json[] = []
+            for entry in tRes.get("tree").rows("projects") {
+                project := entry.get("project")
+                for env in nodes(project.get("environments")) {
+                    out.push(mapEnvironment(env, project, accountId))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "service" {
+            iRes := fetchInstances()
+            if !iRes.flag("ok") { return iRes }
+            var out: Json[] = []
+            for item in iRes.rows("items") {
+                out.push(mapServiceInstance(item.get("si"), Json {
+                    projectId: item.get("project").text("id"),
+                    projectName: item.get("project").text("name"),
+                    environmentName: item.get("env").text("name")
+                }, accountId))
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "deployment" {
+            iRes := fetchInstances()
+            if !iRes.flag("ok") { return iRes }
+            return fanOut(
+                iRes.rows("items"),
+                (l: Json) => accountId + ":service:" + l.get("env").text("id") + "/" + l.get("si").text("serviceId"),
+                whole,
+                (l: Json) => {
+                    res := railwayGql(ctx, http, qDeployments(), Json {
+                        input: Json {
+                            projectId: l.get("project").text("id"),
+                            environmentId: l.get("env").text("id"),
+                            serviceId: l.get("si").text("serviceId")
+                        },
+                        first: DEPLOYMENTS_PER_SERVICE
+                    })
+                    if !res.flag("ok") { return res }
+                    var out: Json[] = []
+                    c := ctxOf(l)
+                    for d in nodes(res.get("data").get("deployments")) {
+                        out.push(mapDeployment(d, c, accountId))
+                    }
+                    return Json { ok: true, items: out }
+                }
+            )
+        }
+        if typeId == "variable" {
+            iRes := fetchInstances()
+            if !iRes.flag("ok") { return iRes }
+            return fanOut(
+                iRes.rows("items"),
+                (l: Json) => accountId + ":service:" + l.get("env").text("id") + "/" + l.get("si").text("serviceId"),
+                whole,
+                (l: Json) => {
+                    res := railwayGql(ctx, http, qVariables(), Json {
+                        projectId: l.get("project").text("id"),
+                        environmentId: l.get("env").text("id"),
+                        serviceId: l.get("si").text("serviceId")
+                    })
+                    if !res.flag("ok") { return res }
+                    namesRes := variableNames(res.get("data").get("variables"), "variables")
+                    if !namesRes.flag("ok") { return namesRes }
+                    var out: Json[] = []
+                    c := ctxOf(l)
+                    for k in namesRes.rows("names") {
+                        out.push(mapVariable(k.asText(), c, accountId))
+                    }
+                    return Json { ok: true, items: out }
+                }
+            )
+        }
+        if typeId == "shared-variable" {
+            tRes := fetchTree()
+            if !tRes.flag("ok") { return tRes }
+            var envs: Json[] = []
+            for entry in tRes.get("tree").rows("projects") {
+                project := entry.get("project")
+                for env in nodes(project.get("environments")) {
+                    envs.push(Json { project, env })
+                }
+            }
+            return fanOut(
+                envs,
+                (e: Json) => accountId + ":environment:" + e.get("env").text("id"),
+                whole,
+                (e: Json) => {
+                    project := e.get("project")
+                    env := e.get("env")
+                    res := railwayGql(ctx, http, qVariables(), Json {
+                        projectId: project.text("id"),
+                        environmentId: env.text("id"),
+                        serviceId: null
+                    })
+                    if !res.flag("ok") { return res }
+                    namesRes := variableNames(res.get("data").get("variables"), "variables")
+                    if !namesRes.flag("ok") { return namesRes }
+                    var out: Json[] = []
+                    for k in namesRes.rows("names") {
+                        out.push(mapSharedVariable(k.asText(), Json {
+                            environmentId: env.text("id"),
+                            environmentName: env.text("name"),
+                            projectId: project.text("id")
+                        }, accountId))
+                    }
+                    return Json { ok: true, items: out }
+                }
+            )
+        }
+        if typeId == "volume" {
+            tRes := fetchTree()
+            if !tRes.flag("ok") { return tRes }
+            var out: Json[] = []
+            for entry in tRes.get("tree").rows("projects") {
+                project := entry.get("project")
+                svcNames := dict<string>()
+                for s in nodes(project.get("services")) {
+                    svcNames.put(s.text("id"), s.text("name"))
+                }
+                for env in nodes(project.get("environments")) {
+                    for v in nodes(env.get("volumeInstances")) {
+                        sid := v.text("serviceId")
+                        out.push(mapVolume(v, Json {
+                            projectId: project.text("id"),
+                            projectName: project.text("name"),
+                            environmentName: env.text("name"),
+                            serviceName: sid != "" ? svcNames.getOr(sid, "") : ""
+                        }, accountId))
+                    }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "domain" {
+            iRes := fetchInstances()
+            if !iRes.flag("ok") { return iRes }
+            var out: Json[] = []
+            for l in iRes.rows("items") {
+                c := ctxOf(l)
+                domains := l.get("si").get("domains")
+                if domains.kind() == "object" {
+                    for d in domains.rows("serviceDomains") {
+                        out.push(mapDomain("railway", d, c, accountId))
+                    }
+                    for d in domains.rows("customDomains") {
+                        out.push(mapDomain("custom", d, c, accountId))
+                    }
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "tcp-proxy" {
+            iRes := fetchInstances()
+            if !iRes.flag("ok") { return iRes }
+            return fanOut(
+                iRes.rows("items"),
+                (l: Json) => accountId + ":service:" + l.get("env").text("id") + "/" + l.get("si").text("serviceId"),
+                whole,
+                (l: Json) => {
+                    res := railwayGql(ctx, http, qTcpProxies(), Json {
+                        environmentId: l.get("env").text("id"),
+                        serviceId: l.get("si").text("serviceId")
+                    })
+                    if !res.flag("ok") { return res }
+                    checked := requireListPage(res.get("data"), "Railway", "tcpProxies", "tcpProxies")
+                    if !checked.flag("ok") {
+                        return Json { ok: false, status: 0, error: checked.text("error"), items: [] }
+                    }
+                    var out: Json[] = []
+                    for t in checked.rows("items") {
+                        out.push(mapTcpProxy(t, l.get("project").text("id"), accountId))
+                    }
+                    return Json { ok: true, items: out }
+                }
+            )
+        }
+        return Json { ok: false, error: "Railway plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceInternal := (typeId: string, resourceId: string, accountId: string) => {
+        id := externalOf(resourceId)
+        if typeId == "deployment" {
+            res := railwayGql(ctx, http, qDeployment(), Json { id })
+            if !res.flag("ok") { return res }
+            d := res.get("data").get("deployment")
+            if d.kind() != "object" {
+                return Json { ok: false, status: 404, error: "Railway plugin: deployment " + id + " not found" }
+            }
+            locRes := locateService(d.text("environmentId"), d.text("serviceId"))
+            svcName := locRes.flag("ok") ? locRes.get("located").get("si").text("serviceName") : ""
+            return Json {
+                ok: true,
+                item: mapDeployment(d, Json {
+                    serviceId: d.text("serviceId"),
+                    serviceName: svcName,
+                    environmentId: d.text("environmentId"),
+                    projectId: d.text("projectId")
+                }, accountId)
+            }
+        }
+        allRes := listInternal(typeId, accountId, true)
+        if !allRes.flag("ok") { return allRes }
+        for r in allRes.rows("items") {
+            if r.text("id") == resourceId || r.text("externalId") == id {
+                return Json { ok: true, item: r }
+            }
+        }
+        return Json { ok: false, status: 404, error: "Railway plugin: " + typeId + " " + id + " not found" }
+    }
+
+    latestDeploymentId := (environmentId: string, serviceId: string) => {
+        invalidate()
+        locRes := locateService(environmentId, serviceId)
+        if !locRes.flag("ok") { return locRes }
+        dep := locRes.get("located").get("si").get("latestDeployment")
+        depId := dep.kind() == "object" ? dep.text("id") : ""
+        if depId == "" {
+            return Json { ok: false, error: "Railway plugin: this service has no deployment yet" }
+        }
+        return Json { ok: true, id: depId }
+    }
+
+    addTcpProxy := (environmentId: string, serviceId: string, appPort: number) => {
+        if !finite(appPort) || appPort != floor(appPort) || appPort < 1 || appPort > 65535 {
+            return Json { ok: false, error: "Railway plugin: enter a port between 1 and 65535" }
+        }
+        res := railwayGql(ctx, http, mTcpProxyCreate(), Json {
+            input: Json { environmentId, serviceId, applicationPort: appPort }
+        })
+        if !res.flag("ok") { return res }
+        redep := railwayGql(ctx, http, mServiceInstanceRedeploy(), Json { environmentId, serviceId })
+        if !redep.flag("ok") { return redep }
+        proxy := res.get("data").get("tcpProxyCreate").set("applicationPort", jsonValue(appPort)).set("environmentId", jsonValue(environmentId)).set("serviceId", jsonValue(serviceId))
+        return Json { ok: true, proxy }
+    }
+
+    regionOptions := () => {
+        fallback := defaultRegions()
+        res := railwayGql(ctx, http, qRegions(), Json { projectId: null })
+        if !res.flag("ok") { return fallback }
+        var live: Json[] = []
+        for r in res.get("data").rows("regions") {
+            rName := r.text("name")
+            if rName == "" { continue }
+            dc := r.get("deploymentConstraints")
+            depInfo := dc.kind() == "object" ? dc.get("deprecationInfo") : jsonValue(null)
+            if depInfo.kind() == "object" && depInfo.flag("isDeprecated") { continue }
+            var known = jsonValue(null)
+            for k in fallback {
+                if k.text("id") == rName { known = k; break }
+            }
+            lbl := known.kind() == "object" ? known.text("label") : (r.text("region") != "" ? r.text("region") : rName)
+            loc := r.text("location") != "" ? r.text("location") : (known.kind() == "object" ? known.text("location") : "")
+            var entry = Json { id: rName, label: lbl, location: loc }
+            if known.kind() == "object" && known.text("flag") != "" {
+                entry = entry.set("flag", jsonValue(known.text("flag")))
+            }
+            live.push(entry)
+        }
+        return live.length > 0 ? live : fallback
+    }
+
+    servicePicker := (parentResourceId: string) => {
+        if contains(parentResourceId, ":service:") { return [] }
+        var opts: Json[] = []
+        iRes := fetchInstances()
+        if iRes.flag("ok") {
+            for l in iRes.rows("items") {
+                opts.push(Json {
+                    id: l.get("env").text("id") + "/" + l.get("si").text("serviceId"),
+                    label: l.get("si").text("serviceName"),
+                    description: l.get("project").text("name") + " / " + l.get("env").text("name")
+                })
+            }
+        }
+        var field = Json {
+            key: "service",
+            label: "Service",
+            kind: "select",
+            required: true,
+            options: opts
+        }
+        if opts.length > 0 { field = field.set("defaultValue", jsonValue(opts[0].text("id"))) }
+        return [field]
+    }
+
+    environmentPicker := (parentResourceId: string) => {
+        if contains(parentResourceId, ":environment:") { return [] }
+        var opts: Json[] = []
+        tRes := fetchTree()
+        if tRes.flag("ok") {
+            for entry in tRes.get("tree").rows("projects") {
+                project := entry.get("project")
+                for e in nodes(project.get("environments")) {
+                    opts.push(Json { id: e.text("id"), label: project.text("name") + " / " + e.text("name") })
+                }
+            }
+        }
+        var field = Json {
+            key: "environmentId",
+            label: "Environment",
+            kind: "select",
+            required: true,
+            options: opts
+        }
+        if opts.length > 0 { field = field.set("defaultValue", jsonValue(opts[0].text("id"))) }
+        return [field]
+    }
+
+    serviceRef := (fields: Json, parentResourceId: string) => {
+        var raw = strVal(fields.get("service"))
+        if raw == "" && contains(parentResourceId, ":service:") {
+            raw = externalOf(parentResourceId)
+        }
+        if raw == "" { return Json { ok: false, error: "Railway plugin: choose a service" } }
+        return splitId(raw, 2)
+    }
+
+    // ── Capabilities ────────────────────────────────────────────────────────
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("ciPreflight", (args: Json[]) => {
+        kind := args.length > 0 ? args[0].asText() : ""
+        res := railwayCiPreflight(ctx, http, kind)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    })
+
+    capabilities.put("ciStart", (args: Json[]) => {
+        spec := args.length > 0 ? args[0] : Json {}
+        res := railwayCiStart(ctx, http, spec)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("handle"))
+    })
+
+    capabilities.put("ciStatus", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := railwayCiStatus(ctx, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("status"))
+    })
+
+    capabilities.put("ciTeardown", (args: Json[]) => {
+        handle := args.length > 0 ? args[0] : Json {}
+        res := railwayCiTeardown(ctx, http, handle)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Void
+    })
+
+    capabilities.put("ciListTagged", (args: Json[]) => {
+        tagKey := args.length > 0 ? args[0].asText() : ""
+        res := railwayCiListTagged(ctx, http, tagKey)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    })
+
+    // ── Core CRUD / Discovery functions ─────────────────────────────────────
+
+    listResourcesFn := (typeId: string, accountId: string) => {
+        res := listInternal(typeId, accountId, false)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("items"))
+    }
+
+    getResourceFn := (typeId: string, resourceId: string, accountId: string) => {
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("item"))
+    }
+
+    resolveOutputFn := (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+        id := externalOf(resourceId)
+
+        if outputKey == "value" && (typeId == "variable" || typeId == "shared-variable") {
+            var environmentId = ""
+            var serviceId = jsonValue(null)
+            var key = ""
+            if typeId == "variable" {
+                sp := splitId(id, 3)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                environmentId = parts[0].asText()
+                serviceId = jsonValue(parts[1].asText())
+                key = parts[2].asText()
+            } else {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                environmentId = parts[0].asText()
+                key = parts[1].asText()
+            }
+            locRes := locateEnv(environmentId)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            res := railwayGql(ctx, http, qVariables(), Json {
+                projectId: locRes.get("project").text("id"),
+                environmentId,
+                serviceId
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            vars := res.get("data").get("variables")
+            return ClientReply.Ok(jsonValue(vars.kind() == "object" ? vars.text(key) : ""))
+        }
+
+        res := getResourceInternal(typeId, resourceId, accountId)
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        item := res.get("item")
+        outputs := item.get("resolvedOutputs")
+        if outputs.kind() == "object" && outputs.get(outputKey).present() {
+            return ClientReply.Ok(jsonValue(outputs.text(outputKey)))
+        }
+        fields := item.get("fields")
+        if fields.kind() == "object" && fields.get(outputKey).present() {
+            return ClientReply.Ok(jsonValue(fields.get(outputKey).asText()))
+        }
+        return ClientReply.Ok(jsonValue(""))
+    }
+
+    enrichDetailFn := (resource: Json) => {
+        rtId := resource.text("resourceTypeId")
+        fields := resource.get("fields")
+        var updatedFields = fields
+
+        if rtId == "service" {
+            res := railwayGql(ctx, http, qLimits(), Json {
+                environmentId: fields.text("environmentId"),
+                serviceId: fields.text("serviceId")
+            })
+            if res.flag("ok") {
+                lim := res.get("data").get("serviceInstanceLimits")
+                if lim.present() && lim.kind() != "null" {
+                    updatedFields = updatedFields.set(enrichLimits(), jsonValue(lim.encode()))
+                }
+            }
+            return ClientReply.Ok(resource.set("fields", updatedFields))
+        }
+
+        if rtId == "volume" {
+            res := railwayGql(ctx, http, qVolumeBackups(), Json { id: fields.text("volumeInstanceId") })
+            if res.flag("ok") {
+                data := res.get("data")
+                updatedFields = updatedFields.set(enrichBackups(), jsonValue(jsonValue(data.rows("volumeInstanceBackupList")).encode())).set(enrichSchedules(), jsonValue(jsonValue(data.rows("volumeInstanceBackupScheduleList")).encode()))
+            }
+            return ClientReply.Ok(resource.set("fields", updatedFields))
+        }
+
+        if rtId == "workspace" {
+            wsId := resource.text("externalId") != "" ? resource.text("externalId") : externalOf(resource.text("id"))
+            wsRes := railwayGql(ctx, http, qWorkspace(), Json { id: wsId })
+            if wsRes.flag("ok") && wsRes.get("data").get("workspace").kind() == "object" {
+                members := wsRes.get("data").get("workspace").rows("members")
+                updatedFields = updatedFields.set(enrichMembers(), jsonValue(jsonValue(members).encode()))
+            }
+            billRes := fetchEstimatedBill(ctx, http, wsId)
+            if billRes.flag("ok") {
+                updatedFields = updatedFields.set(enrichEstimatedBill(), jsonValue(fixed(billRes.num("total"), 2)))
+            }
+            return ClientReply.Ok(resource.set("fields", updatedFields))
+        }
+
+        return ClientReply.Ok(resource)
+    }
+
+    renderDetailFn := (resource: Json) => {
+        detail := renderRailwayDetail(resource, resourceTypes)
+        return ClientReply.Ok(withDetailMetricsCapability(detail, resourceTypes, resource.text("resourceTypeId"), defaultMetricsWindowMs()))
+    }
+
+    getCreateConfigFn := (typeId: string, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() == "string" ? parentResourceIdVal.asText() : ""
+
+        if typeId == "project" {
+            var fields: Json[] = []
+            if workspaceId == "" {
+                wsRes := fetchWorkspaces()
+                ws := wsRes.flag("ok") ? wsRes.rows("items") : []
+                if ws.length > 1 {
+                    var wsOpts: Json[] = []
+                    for w in ws { wsOpts.push(Json { id: w.text("id"), label: w.text("name") }) }
+                    fields.push(Json {
+                        key: "workspaceId",
+                        label: "Workspace",
+                        kind: "select",
+                        required: true,
+                        defaultValue: ws[0].text("id"),
+                        options: wsOpts
+                    })
+                }
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true })
+            fields.push(Json { key: "description", label: "Description", kind: "text", required: false })
+            fields.push(Json {
+                key: "defaultEnvironmentName",
+                label: "First Environment",
+                kind: "text",
+                required: false,
+                defaultValue: "production"
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "environment" {
+            tRes := fetchTree()
+            projects := tRes.flag("ok") ? tRes.get("tree").rows("projects") : []
+            parentProj := contains(parentResourceId, ":project:") ? externalOf(parentResourceId) : ""
+            var sources: Json[] = [Json { id: "", label: "Start empty" }]
+            var projOpts: Json[] = []
+            for entry in projects {
+                proj := entry.get("project")
+                projOpts.push(Json { id: proj.text("id"), label: proj.text("name") })
+                if parentProj == "" || proj.text("id") == parentProj {
+                    for e in nodes(proj.get("environments")) {
+                        sources.push(Json { id: e.text("id"), label: proj.text("name") + " / " + e.text("name") })
+                    }
+                }
+            }
+            var fields: Json[] = []
+            if parentProj == "" {
+                var pf = Json { key: "projectId", label: "Project", kind: "select", required: true, options: projOpts }
+                if projOpts.length > 0 { pf = pf.set("defaultValue", jsonValue(projOpts[0].text("id"))) }
+                fields.push(pf)
+            }
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: true, placeholder: "staging" })
+            fields.push(Json {
+                key: "sourceEnvironmentId",
+                label: "Copy From",
+                kind: "select",
+                required: false,
+                defaultValue: "",
+                description: "Duplicate another environment's services and variables, or start empty.",
+                options: sources
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "service" {
+            var fields = environmentPicker(parentResourceId)
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: false })
+            fields.push(Json {
+                key: "sourceKind",
+                label: "Source",
+                kind: "select",
+                required: true,
+                defaultValue: "repo",
+                options: [
+                    Json { id: "repo", label: "GitHub repository" },
+                    Json { id: "image", label: "Docker image" },
+                    Json { id: "empty", label: "Empty service" }
+                ]
+            })
+            fields.push(Json {
+                key: "repo",
+                label: "Repository",
+                kind: "text",
+                required: false,
+                placeholder: "acme/api",
+                description: "owner/name of a repository the Railway GitHub app can read.",
+                showWhen: Json { fieldKey: "sourceKind", fieldValue: "repo" }
+            })
+            fields.push(Json {
+                key: "branch",
+                label: "Branch",
+                kind: "text",
+                required: false,
+                placeholder: "main",
+                showWhen: Json { fieldKey: "sourceKind", fieldValue: "repo" }
+            })
+            fields.push(Json {
+                key: "image",
+                label: "Image",
+                kind: "text",
+                required: false,
+                placeholder: "postgres:17",
+                showWhen: Json { fieldKey: "sourceKind", fieldValue: "image" }
+            })
+            fields.push(Json {
+                key: "region",
+                label: "Region",
+                kind: "region-picker",
+                required: false,
+                regions: regionOptions()
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "variable" {
+            var fields = servicePicker(parentResourceId)
+            fields.push(Json { key: "key", label: "Name", kind: "text", required: true, placeholder: "DATABASE_URL" })
+            fields.push(Json {
+                key: "value",
+                label: "Value",
+                kind: "password",
+                required: true,
+                description: "Reference other variables with ${{ Postgres.DATABASE_URL }}."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "shared-variable" {
+            var fields = environmentPicker(parentResourceId)
+            fields.push(Json { key: "key", label: "Name", kind: "text", required: true })
+            fields.push(Json { key: "value", label: "Value", kind: "password", required: true })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "volume" {
+            var fields = servicePicker("")
+            fields.push(Json { key: "name", label: "Name", kind: "text", required: false })
+            fields.push(Json { key: "mountPath", label: "Mount Path", kind: "text", required: true, placeholder: "/data" })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "domain" {
+            var fields = servicePicker(parentResourceId)
+            fields.push(Json {
+                key: "kind",
+                label: "Domain",
+                kind: "select",
+                required: true,
+                defaultValue: "railway",
+                options: [
+                    Json { id: "railway", label: "Generate a Railway domain (*.up.railway.app)" },
+                    Json { id: "custom", label: "Custom domain" }
+                ]
+            })
+            fields.push(Json {
+                key: "domain",
+                label: "Custom Domain",
+                kind: "text",
+                required: false,
+                placeholder: "api.example.com",
+                description: "Add the CNAME and TXT records shown afterwards at your DNS provider.",
+                showWhen: Json { fieldKey: "kind", fieldValue: "custom" }
+            })
+            fields.push(Json {
+                key: "targetPort",
+                label: "Target Port",
+                kind: "number",
+                required: false,
+                minValue: 1,
+                maxValue: 65535,
+                description: "Port inside the service. Blank uses the PORT variable."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        if typeId == "tcp-proxy" {
+            var fields = servicePicker(parentResourceId)
+            fields.push(Json {
+                key: "applicationPort",
+                label: "Service Port",
+                kind: "number",
+                required: true,
+                minValue: 1,
+                maxValue: 65535,
+                placeholder: "5432",
+                description: "The service is redeployed so the proxy takes effect."
+            })
+            return ClientReply.Ok(Json { fields })
+        }
+
+        return ClientReply.Err("Railway plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    createResourceFn := (typeId: string, accountId: string, fields: Json, parentResourceIdVal: Json) => {
+        parentResourceId := parentResourceIdVal.present() && parentResourceIdVal.kind() == "string" ? parentResourceIdVal.asText() : ""
+
+        refetch := (t: string, extId: string) => {
+            invalidate()
+            r := getResourceInternal(t, accountId + ":" + t + ":" + extId, accountId)
+            if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            return ClientReply.Ok(r.get("item"))
+        }
+
+        if typeId == "project" {
+            var wsId = strVal(fields.get("workspaceId"))
+            if wsId == "" { wsId = workspaceId }
+            if wsId == "" {
+                wsRes := fetchWorkspaces()
+                if wsRes.flag("ok") && wsRes.rows("items").length > 0 {
+                    wsId = wsRes.rows("items")[0].text("id")
+                }
+            }
+            var input = Json { name: strVal(fields.get("name")) }
+            if strVal(fields.get("description")) != "" { input = input.set("description", jsonValue(strVal(fields.get("description")))) }
+            if wsId != "" { input = input.set("workspaceId", jsonValue(wsId)) }
+            if strVal(fields.get("defaultEnvironmentName")) != "" {
+                input = input.set("defaultEnvironmentName", jsonValue(strVal(fields.get("defaultEnvironmentName"))))
+            }
+            res := railwayGql(ctx, http, mProjectCreate(), Json { input })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return refetch("project", res.get("data").get("projectCreate").text("id"))
+        }
+
+        if typeId == "environment" {
+            var projId = strVal(fields.get("projectId"))
+            if projId == "" && contains(parentResourceId, ":project:") {
+                projId = externalOf(parentResourceId)
+            }
+            if projId == "" { return ClientReply.Err("Railway plugin: choose a project", 0) }
+            var input = Json { name: strVal(fields.get("name")), projectId: projId }
+            if strVal(fields.get("sourceEnvironmentId")) != "" {
+                input = input.set("sourceEnvironmentId", jsonValue(strVal(fields.get("sourceEnvironmentId"))))
+            }
+            res := railwayGql(ctx, http, mEnvironmentCreate(), Json { input })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return refetch("environment", res.get("data").get("environmentCreate").text("id"))
+        }
+
+        if typeId == "service" {
+            var envId = strVal(fields.get("environmentId"))
+            if envId == "" && contains(parentResourceId, ":environment:") {
+                envId = externalOf(parentResourceId)
+            }
+            if envId == "" { return ClientReply.Err("Railway plugin: choose an environment", 0) }
+            locRes := locateEnv(envId)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            kind := strVal(fields.get("sourceKind")) != "" ? strVal(fields.get("sourceKind")) : "repo"
+            var source = jsonValue(null)
+            if kind == "repo" && strVal(fields.get("repo")) != "" {
+                source = Json { repo: strVal(fields.get("repo")) }
+            } else if kind == "image" && strVal(fields.get("image")) != "" {
+                source = Json { image: strVal(fields.get("image")) }
+            }
+            if kind != "empty" && source.kind() != "object" {
+                return ClientReply.Err("Railway plugin: enter the repository or image", 0)
+            }
+            var input = Json { projectId: locRes.get("project").text("id"), environmentId: envId }
+            if strVal(fields.get("name")) != "" { input = input.set("name", jsonValue(strVal(fields.get("name")))) }
+            if source.kind() == "object" { input = input.set("source", source) }
+            if kind == "repo" && strVal(fields.get("branch")) != "" {
+                input = input.set("branch", jsonValue(strVal(fields.get("branch"))))
+            }
+            res := railwayGql(ctx, http, mServiceCreate(), Json { input })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            svcId := res.get("data").get("serviceCreate").text("id")
+            if strVal(fields.get("region")) != "" {
+                rRes := railwayGql(ctx, http, mServiceInstanceUpdate(), Json {
+                    serviceId: svcId,
+                    environmentId: envId,
+                    input: Json { region: strVal(fields.get("region")) }
+                })
+                if !rRes.flag("ok") { return ClientReply.Err(rRes.text("error"), rRes.num("status")) }
+            }
+            return refetch("service", envId + "/" + svcId)
+        }
+
+        if typeId == "variable" {
+            ref := serviceRef(fields, parentResourceId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+            parts := ref.rows("parts")
+            envId := parts[0].asText()
+            svcId := parts[1].asText()
+            locRes := locateService(envId, svcId)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            loc := locRes.get("located")
+            key := strVal(fields.get("key"))
+            res := railwayGql(ctx, http, mVariableUpsert(), Json {
+                input: Json {
+                    projectId: loc.get("project").text("id"),
+                    environmentId: envId,
+                    serviceId: svcId,
+                    name: key,
+                    value: fields.text("value")
+                }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapVariable(key, ctxOf(loc), accountId))
+        }
+
+        if typeId == "shared-variable" {
+            var envId = strVal(fields.get("environmentId"))
+            if envId == "" && contains(parentResourceId, ":environment:") {
+                envId = externalOf(parentResourceId)
+            }
+            locRes := locateEnv(envId)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            proj := locRes.get("project")
+            env := locRes.get("env")
+            key := strVal(fields.get("key"))
+            res := railwayGql(ctx, http, mVariableUpsert(), Json {
+                input: Json {
+                    projectId: proj.text("id"),
+                    environmentId: envId,
+                    name: key,
+                    value: fields.text("value")
+                }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(mapSharedVariable(key, Json {
+                environmentId: envId,
+                environmentName: env.text("name"),
+                projectId: proj.text("id")
+            }, accountId))
+        }
+
+        if typeId == "volume" {
+            ref := serviceRef(fields, "")
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+            parts := ref.rows("parts")
+            envId := parts[0].asText()
+            svcId := parts[1].asText()
+            locRes := locateService(envId, svcId)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            projId := locRes.get("located").get("project").text("id")
+            res := railwayGql(ctx, http, mVolumeCreate(), Json {
+                input: Json {
+                    projectId: projId,
+                    environmentId: envId,
+                    serviceId: svcId,
+                    mountPath: strVal(fields.get("mountPath"))
+                }
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            volId := res.get("data").get("volumeCreate").text("id")
+            if strVal(fields.get("name")) != "" {
+                upd := railwayGql(ctx, http, mVolumeUpdate(), Json {
+                    volumeId: volId,
+                    input: Json { name: strVal(fields.get("name")) }
+                })
+                if !upd.flag("ok") { return ClientReply.Err(upd.text("error"), upd.num("status")) }
+            }
+            return refetch("volume", envId + "/" + volId)
+        }
+
+        if typeId == "domain" {
+            ref := serviceRef(fields, parentResourceId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+            parts := ref.rows("parts")
+            envId := parts[0].asText()
+            svcId := parts[1].asText()
+            locRes := locateService(envId, svcId)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            projId := locRes.get("located").get("project").text("id")
+            portRaw := strVal(fields.get("targetPort"))
+            portNum := portRaw != "" ? parseNumber(portRaw) : 0
+            if strVal(fields.get("kind")) == "custom" {
+                domain := strVal(fields.get("domain"))
+                if domain == "" { return ClientReply.Err("Railway plugin: enter the custom domain", 0) }
+                var input = Json { domain, environmentId: envId, projectId: projId, serviceId: svcId }
+                if finite(portNum) && portNum > 0 { input = input.set("targetPort", jsonValue(portNum)) }
+                res := railwayGql(ctx, http, mCustomDomainCreate(), Json { input })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                return refetch("domain", "custom/" + res.get("data").get("customDomainCreate").text("id"))
+            }
+            var input = Json { environmentId: envId, serviceId: svcId }
+            if finite(portNum) && portNum > 0 { input = input.set("targetPort", jsonValue(portNum)) }
+            res := railwayGql(ctx, http, mServiceDomainCreate(), Json { input })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return refetch("domain", "railway/" + res.get("data").get("serviceDomainCreate").text("id"))
+        }
+
+        if typeId == "tcp-proxy" {
+            ref := serviceRef(fields, parentResourceId)
+            if !ref.flag("ok") { return ClientReply.Err(ref.text("error"), 0) }
+            parts := ref.rows("parts")
+            envId := parts[0].asText()
+            svcId := parts[1].asText()
+            locRes := locateService(envId, svcId)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            projId := locRes.get("located").get("project").text("id")
+            pRes := addTcpProxy(envId, svcId, parseNumber(fields.text("applicationPort")))
+            if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+            return ClientReply.Ok(mapTcpProxy(pRes.get("proxy"), projId, accountId))
+        }
+
+        return ClientReply.Err("Railway plugin: cannot create \"" + typeId + "\"", 0)
+    }
+
+    updateResourceFn := (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+        id := externalOf(resourceId)
+
+        if typeId == "workspace" {
+            curRes := getResourceInternal(typeId, resourceId, accountId)
+            if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+            curFields := curRes.get("item").get("fields")
+            customerId := curFields.text("customerId")
+            if customerId == "" {
+                return ClientReply.Err("Railway plugin: this token cannot read the workspace's billing", 0)
+            }
+            if hasField(fields, "softLimit") || hasField(fields, "hardLimit") {
+                soft := hasField(fields, "softLimit") ? strVal(fields.get("softLimit")) : curFields.get("softLimit").asText()
+                hard := hasField(fields, "hardLimit") ? strVal(fields.get("hardLimit")) : curFields.get("hardLimit").asText()
+                if soft == "" && hard == "" {
+                    r := railwayGql(ctx, http, mUsageLimitRemove(), Json { input: Json { customerId } })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                } else {
+                    if soft == "" {
+                        return ClientReply.Err("Set a usage alert amount; Railway requires one with a hard limit.", 0)
+                    }
+                    var input = Json { customerId, softLimitDollars: round(parseNumber(soft)) }
+                    if hard != "" { input = input.set("hardLimitDollars", jsonValue(round(parseNumber(hard)))) }
+                    r := railwayGql(ctx, http, mUsageLimitSet(), Json { input })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            }
+            nextRes := getResourceInternal(typeId, resourceId, accountId)
+            if !nextRes.flag("ok") { return ClientReply.Err(nextRes.text("error"), nextRes.num("status")) }
+            return ClientReply.Ok(nextRes.get("item"))
+        }
+
+        if typeId == "project" {
+            var input = Json {}
+            if strVal(fields.get("name")) != "" { input = input.set("name", jsonValue(strVal(fields.get("name")))) }
+            if hasField(fields, "description") { input = input.set("description", jsonValue(strVal(fields.get("description")))) }
+            if hasField(fields, "prDeploys") { input = input.set("prDeploys", jsonValue(fields.text("prDeploys") == "true")) }
+            if hasField(fields, "isPublic") { input = input.set("isPublic", jsonValue(fields.text("isPublic") == "true")) }
+            if input.keys().length > 0 {
+                r := railwayGql(ctx, http, mProjectUpdate(), Json { id, input })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            invalidate()
+            nextRes := getResourceInternal(typeId, resourceId, accountId)
+            if !nextRes.flag("ok") { return ClientReply.Err(nextRes.text("error"), nextRes.num("status")) }
+            return ClientReply.Ok(nextRes.get("item"))
+        }
+
+        if typeId == "environment" {
+            if strVal(fields.get("name")) != "" {
+                r := railwayGql(ctx, http, mEnvironmentRename(), Json {
+                    id,
+                    input: Json { name: strVal(fields.get("name")) }
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            invalidate()
+            nextRes := getResourceInternal(typeId, resourceId, accountId)
+            if !nextRes.flag("ok") { return ClientReply.Err(nextRes.text("error"), nextRes.num("status")) }
+            return ClientReply.Ok(nextRes.get("item"))
+        }
+
+        if typeId == "service" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            envId := parts[0].asText()
+            svcId := parts[1].asText()
+            if strVal(fields.get("name")) != "" {
+                r := railwayGql(ctx, http, mServiceUpdate(), Json {
+                    id: svcId,
+                    input: Json { name: strVal(fields.get("name")) }
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            updInput := buildInstanceUpdate(fields)
+            if updInput.keys().length > 0 {
+                r := railwayGql(ctx, http, mServiceInstanceUpdate(), Json {
+                    serviceId: svcId,
+                    environmentId: envId,
+                    input: updInput
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            if strVal(fields.get("vcpuLimit")) != "" || strVal(fields.get("memoryLimitGb")) != "" {
+                var limInput = Json { environmentId: envId, serviceId: svcId }
+                if strVal(fields.get("vcpuLimit")) != "" {
+                    limInput = limInput.set("vCPUs", jsonValue(parseNumber(strVal(fields.get("vcpuLimit")))))
+                }
+                if strVal(fields.get("memoryLimitGb")) != "" {
+                    limInput = limInput.set("memoryGB", jsonValue(parseNumber(strVal(fields.get("memoryLimitGb")))))
+                }
+                r := railwayGql(ctx, http, mServiceInstanceLimitsUpdate(), Json { input: limInput })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            invalidate()
+            nextRes := getResourceInternal(typeId, resourceId, accountId)
+            if !nextRes.flag("ok") { return ClientReply.Err(nextRes.text("error"), nextRes.num("status")) }
+            return ClientReply.Ok(nextRes.get("item"))
+        }
+
+        if typeId == "variable" || typeId == "shared-variable" {
+            if fields.text("value") != "" {
+                var envId = ""
+                var svcId = ""
+                var key = ""
+                if typeId == "variable" {
+                    sp := splitId(id, 3)
+                    if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                    parts := sp.rows("parts")
+                    envId = parts[0].asText()
+                    svcId = parts[1].asText()
+                    key = parts[2].asText()
+                } else {
+                    sp := splitId(id, 2)
+                    if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                    parts := sp.rows("parts")
+                    envId = parts[0].asText()
+                    key = parts[1].asText()
+                }
+                locRes := locateEnv(envId)
+                if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+                var input = Json {
+                    projectId: locRes.get("project").text("id"),
+                    environmentId: envId,
+                    name: key,
+                    value: fields.text("value")
+                }
+                if svcId != "" { input = input.set("serviceId", jsonValue(svcId)) }
+                r := railwayGql(ctx, http, mVariableUpsert(), Json { input })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            nextRes := getResourceInternal(typeId, resourceId, accountId)
+            if !nextRes.flag("ok") { return ClientReply.Err(nextRes.text("error"), nextRes.num("status")) }
+            return ClientReply.Ok(nextRes.get("item"))
+        }
+
+        if typeId == "volume" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            envId := parts[0].asText()
+            volId := parts[1].asText()
+            if strVal(fields.get("name")) != "" {
+                r := railwayGql(ctx, http, mVolumeUpdate(), Json {
+                    volumeId: volId,
+                    input: Json { name: strVal(fields.get("name")) }
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            if strVal(fields.get("mountPath")) != "" {
+                r := railwayGql(ctx, http, mVolumeInstanceUpdate(), Json {
+                    volumeId: volId,
+                    environmentId: envId,
+                    input: Json { mountPath: strVal(fields.get("mountPath")) }
+                })
+                if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+            }
+            invalidate()
+            nextRes := getResourceInternal(typeId, resourceId, accountId)
+            if !nextRes.flag("ok") { return ClientReply.Err(nextRes.text("error"), nextRes.num("status")) }
+            return ClientReply.Ok(nextRes.get("item"))
+        }
+
+        if typeId == "domain" {
+            if hasField(fields, "targetPort") {
+                curRes := getResourceInternal(typeId, resourceId, accountId)
+                if !curRes.flag("ok") { return ClientReply.Err(curRes.text("error"), curRes.num("status")) }
+                curFields := curRes.get("item").get("fields")
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                kind := parts[0].asText()
+                domainId := parts[1].asText()
+                portRaw := strVal(fields.get("targetPort"))
+                portVal := portRaw != "" ? jsonValue(parseNumber(portRaw)) : jsonValue(null)
+                envId := curFields.text("environmentId")
+                if kind == "custom" {
+                    r := railwayGql(ctx, http, mCustomDomainUpdate(), Json {
+                        id: domainId,
+                        environmentId: envId,
+                        targetPort: portVal
+                    })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                } else {
+                    r := railwayGql(ctx, http, mServiceDomainUpdate(), Json {
+                        input: Json {
+                            domain: curFields.text("domain"),
+                            environmentId: envId,
+                            serviceDomainId: domainId,
+                            serviceId: curFields.text("serviceId"),
+                            targetPort: portVal
+                        }
+                    })
+                    if !r.flag("ok") { return ClientReply.Err(r.text("error"), r.num("status")) }
+                }
+            }
+            invalidate()
+            nextRes := getResourceInternal(typeId, resourceId, accountId)
+            if !nextRes.flag("ok") { return ClientReply.Err(nextRes.text("error"), nextRes.num("status")) }
+            return ClientReply.Ok(nextRes.get("item"))
+        }
+
+        return ClientReply.Err("Railway plugin: cannot update \"" + typeId + "\"", 0)
+    }
+
+    deleteResourceFn := (typeId: string, resourceId: string, _accountId: string) => {
+        id := externalOf(resourceId)
+
+        var res = Json { ok: false, error: "Railway plugin: cannot delete \"" + typeId + "\"" }
+        if typeId == "project" {
+            res = railwayGql(ctx, http, mProjectDelete(), Json { id })
+        } else if typeId == "environment" {
+            res = railwayGql(ctx, http, mEnvironmentDelete(), Json { id })
+        } else if typeId == "service" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            res = railwayGql(ctx, http, mServiceDelete(), Json { id: parts[1].asText(), environmentId: parts[0].asText() })
+        } else if typeId == "deployment" {
+            res = railwayGql(ctx, http, mDeploymentRemove(), Json { id })
+        } else if typeId == "variable" || typeId == "shared-variable" {
+            var envId = ""
+            var svcId = ""
+            var key = ""
+            if typeId == "variable" {
+                sp := splitId(id, 3)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                envId = parts[0].asText()
+                svcId = parts[1].asText()
+                key = parts[2].asText()
+            } else {
+                sp := splitId(id, 2)
+                if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+                parts := sp.rows("parts")
+                envId = parts[0].asText()
+                key = parts[1].asText()
+            }
+            locRes := locateEnv(envId)
+            if !locRes.flag("ok") { return ClientReply.Err(locRes.text("error"), locRes.num("status")) }
+            var input = Json { projectId: locRes.get("project").text("id"), environmentId: envId, name: key }
+            if svcId != "" { input = input.set("serviceId", jsonValue(svcId)) }
+            res = railwayGql(ctx, http, mVariableDelete(), Json { input })
+        } else if typeId == "volume" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res = railwayGql(ctx, http, mVolumeDelete(), Json { volumeId: sp.rows("parts")[1].asText() })
+        } else if typeId == "domain" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            mut := parts[0].asText() == "custom" ? mCustomDomainDelete() : mServiceDomainDelete()
+            res = railwayGql(ctx, http, mut, Json { id: parts[1].asText() })
+        } else if typeId == "tcp-proxy" {
+            res = railwayGql(ctx, http, mTcpProxyDelete(), Json { id })
+        } else {
+            return ClientReply.Err("Railway plugin: cannot delete \"" + typeId + "\"", 0)
+        }
+
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        invalidate()
+        return ClientReply.Void
+    }
+
+    invokeActionFn := (actionId: string, resource: Json, _args: Json) => {
+        typeId := resource.text("resourceTypeId")
+        resourceId := resource.text("id") != "" ? resource.text("id") : resource.text("externalId")
+        accountId := resource.text("accountId")
+        id := externalOf(resourceId)
+
+        if typeId == "service" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            envId := parts[0].asText()
+            svcId := parts[1].asText()
+            var res = Json { ok: false, error: "" }
+            if actionId == "deploy-latest" {
+                res = railwayGql(ctx, http, mServiceInstanceDeploy(), Json {
+                    serviceId: svcId,
+                    environmentId: envId,
+                    latestCommit: true
+                })
+            } else if actionId == "redeploy" {
+                res = railwayGql(ctx, http, mServiceInstanceRedeploy(), Json { serviceId: svcId, environmentId: envId })
+            } else if actionId == "restart" {
+                dRes := latestDeploymentId(envId, svcId)
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                res = railwayGql(ctx, http, mDeploymentRestart(), Json { id: dRes.text("id") })
+            } else if actionId == "stop" {
+                dRes := latestDeploymentId(envId, svcId)
+                if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+                res = railwayGql(ctx, http, mDeploymentStop(), Json { id: dRes.text("id") })
+            } else {
+                return ClientReply.Err("Railway plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+            }
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Void
+        }
+
+        if typeId == "deployment" {
+            var mut = ""
+            if actionId == "redeploy" {
+                mut = mDeploymentRedeploy()
+            } else if actionId == "rollback" {
+                mut = mDeploymentRollback()
+            } else if actionId == "restart" {
+                mut = mDeploymentRestart()
+            } else if actionId == "stop" {
+                mut = mDeploymentStop()
+            } else if actionId == "cancel" {
+                mut = mDeploymentCancel()
+            } else if actionId == "approve" {
+                mut = mDeploymentApprove()
+            }
+            if mut != "" {
+                res := railwayGql(ctx, http, mut, Json { id })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                invalidate()
+                return ClientReply.Void
+            }
+        }
+
+        if typeId == "domain" && actionId == "issue-certificate" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            res := railwayGql(ctx, http, mCustomDomainIssueCertificate(), Json { id: sp.rows("parts")[1].asText() })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        if typeId == "volume" && actionId == "backup" {
+            vRes := getResourceInternal(typeId, resourceId, accountId)
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            res := railwayGql(ctx, http, mBackupCreate(), Json {
+                id: vRes.get("item").get("fields").text("volumeInstanceId"),
+                name: null
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        }
+
+        return ClientReply.Err("Railway plugin: action \"" + actionId + "\" is not supported for \"" + typeId + "\"", 0)
+    }
+
+    capabilities.put("executeNoSqlCommand", (args: Json[]) => {
+        typeId := args.length > 0 ? args[0].asText() : ""
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        accountId := args.length > 2 ? args[2].asText() : ""
+        command := args.length > 3 ? args[3].asText() : ""
+        cmdArgs := args.length > 4 ? args[4].list() : []
+        firstArg := cmdArgs.length > 0 ? cmdArgs[0] : jsonValue("")
+        v := parseFormArg(firstArg)
+        id := externalOf(resourceId)
+        key := typeId + ":" + command
+
+        if key == "service:deployCommit" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            sha := strVal(v.get("commitSha"))
+            if !testPattern("^[0-9a-f]{7,40}$", "i", sha) {
+                return ClientReply.Err("Enter a commit SHA (7 to 40 hex characters).", 0)
+            }
+            res := railwayGql(ctx, http, mServiceInstanceDeploy(), Json {
+                serviceId: parts[1].asText(),
+                environmentId: parts[0].asText(),
+                commitSha: sha
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        if key == "service:scale" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            envId := parts[0].asText()
+            svcId := parts[1].asText()
+            if strVal(v.get("numReplicas")) != "" {
+                n := parseNumber(strVal(v.get("numReplicas")))
+                if !finite(n) || n != floor(n) || n < 1 {
+                    return ClientReply.Err("Enter a whole number of replicas.", 0)
+                }
+                res := railwayGql(ctx, http, mServiceInstanceUpdate(), Json {
+                    serviceId: svcId,
+                    environmentId: envId,
+                    input: Json { numReplicas: n }
+                })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            if strVal(v.get("vcpus")) != "" || strVal(v.get("memoryGB")) != "" {
+                var input = Json { environmentId: envId, serviceId: svcId }
+                if strVal(v.get("vcpus")) != "" { input = input.set("vCPUs", jsonValue(parseNumber(strVal(v.get("vcpus"))))) }
+                if strVal(v.get("memoryGB")) != "" { input = input.set("memoryGB", jsonValue(parseNumber(strVal(v.get("memoryGB"))))) }
+                res := railwayGql(ctx, http, mServiceInstanceLimitsUpdate(), Json { input })
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            }
+            invalidate()
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        if key == "service:addTcpProxy" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            res := addTcpProxy(parts[0].asText(), parts[1].asText(), parseNumber(v.text("applicationPort")))
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        if key == "volume:backupSchedule" {
+            vRes := getResourceInternal(typeId, resourceId, accountId)
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            rawKinds := v.text("kinds")
+            var kinds: string[] = []
+            parsed := rawKinds != "" ? readJson(rawKinds) : jsonValue(null)
+            if parsed.kind() == "array" {
+                for item in parsed.list() { kinds.push(item.asText()) }
+            } else if rawKinds != "" {
+                for part in split(rawKinds, ",") {
+                    t := trim(part)
+                    if t != "" { kinds.push(t) }
+                }
+            }
+            res := railwayGql(ctx, http, mBackupSchedule(), Json {
+                id: vRes.get("item").get("fields").text("volumeInstanceId"),
+                kinds
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        if key == "volume:restoreBackup" {
+            vRes := getResourceInternal(typeId, resourceId, accountId)
+            if !vRes.flag("ok") { return ClientReply.Err(vRes.text("error"), vRes.num("status")) }
+            res := railwayGql(ctx, http, mBackupRestore(), Json {
+                id: vRes.get("item").get("fields").text("volumeInstanceId"),
+                backupId: strVal(v.get("backupId"))
+            })
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            invalidate()
+            return ClientReply.Ok(jsonValue(null))
+        }
+
+        return ClientReply.Err("Railway plugin: unknown command \"" + command + "\" for \"" + typeId + "\"", 0)
+    })
+
+    capabilities.put("attachResource", (args: Json[]) => {
+        sourceTypeId := args.length > 0 ? args[0].asText() : ""
+        sourceResourceId := args.length > 1 ? args[1].asText() : ""
+        targetTypeId := args.length > 2 ? args[2].asText() : ""
+        targetResourceId := args.length > 3 ? args[3].asText() : ""
+
+        if sourceTypeId != "volume" || targetTypeId != "service" {
+            return ClientReply.Err("Railway plugin: cannot attach " + sourceTypeId + " to " + targetTypeId, 0)
+        }
+        vSp := splitId(externalOf(sourceResourceId), 2)
+        if !vSp.flag("ok") { return ClientReply.Err(vSp.text("error"), 0) }
+        sSp := splitId(externalOf(targetResourceId), 2)
+        if !sSp.flag("ok") { return ClientReply.Err(sSp.text("error"), 0) }
+        volEnv := vSp.rows("parts")[0].asText()
+        volId := vSp.rows("parts")[1].asText()
+        svcEnv := sSp.rows("parts")[0].asText()
+        svcId := sSp.rows("parts")[1].asText()
+        if volEnv != svcEnv {
+            return ClientReply.Err("A volume can only be mounted by a service in its own environment.", 0)
+        }
+        res := railwayGql(ctx, http, mVolumeInstanceUpdate(), Json {
+            volumeId: volId,
+            environmentId: volEnv,
+            input: Json { serviceId: svcId }
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        invalidate()
+        return ClientReply.Void
+    })
+
+    getLogsFn := (typeId: string, resourceId: string, _accountId: string, params: Json) => {
+        id := externalOf(resourceId)
+        var depId = id
+        if typeId == "service" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            dRes := latestDeploymentId(parts[0].asText(), parts[1].asText())
+            if !dRes.flag("ok") { return ClientReply.Err(dRes.text("error"), dRes.num("status")) }
+            depId = dRes.text("id")
+        } else if typeId != "deployment" {
+            return ClientReply.Err("Railway plugin: no logs for \"" + typeId + "\"", 0)
+        }
+        tail := params.get("tailLines").kind() == "number" ? params.num("tailLines") : 200
+        res := fetchRailwayLogs(ctx, http, depId, tail, params.text("container"))
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("result"))
+    }
+
+    fetchMetricSeriesFn := (opts: Json) => {
+        typeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+        resourceId := opts.text("resourceId")
+        timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+        id := externalOf(resourceId)
+
+        if typeId == "service" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            envId := parts[0].asText()
+            svcId := parts[1].asText()
+            locRes := locateService(envId, svcId)
+            var hasDomain = false
+            if locRes.flag("ok") {
+                domains := locRes.get("located").get("si").get("domains")
+                if domains.kind() == "object" {
+                    hasDomain = domains.rows("serviceDomains").length + domains.rows("customDomains").length > 0
+                }
+            }
+            return ClientReply.Ok(jsonValue(fetchServiceMetrics(ctx, http, envId, svcId, hasDomain, timeRange)))
+        }
+        if typeId == "volume" {
+            sp := splitId(id, 2)
+            if !sp.flag("ok") { return ClientReply.Err(sp.text("error"), 0) }
+            parts := sp.rows("parts")
+            res := fetchVolumeMetrics(ctx, http, parts[0].asText(), parts[1].asText(), timeRange)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("series"))
+        }
+        return ClientReply.Ok(jsonValue([]))
+    }
+
+    fetchCostDataFn := (opts: Json) => {
+        costRange := opts.get("range").kind() == "object" ? opts.get("range") : opts
+        tRes := fetchTree()
+        if !tRes.flag("ok") { return ClientReply.Err(tRes.text("error"), tRes.num("status")) }
+        tree := tRes.get("tree")
+        var projNames = Json {}
+        var envNames = Json {}
+        var svcNames = Json {}
+        for entry in tree.rows("projects") {
+            p := entry.get("project")
+            projNames = projNames.set(p.text("id"), jsonValue(p.text("name")))
+            for e in nodes(p.get("environments")) {
+                envNames = envNames.set(e.text("id"), jsonValue(e.text("name")))
+            }
+            for s in nodes(p.get("services")) {
+                svcNames = svcNames.set(s.text("id"), jsonValue(s.text("name")))
+            }
+        }
+        var wsIds: string[] = []
+        for w in tree.rows("workspaces") { wsIds.push(w.text("id")) }
+        res := fetchRailwayCostData(ctx, http, wsIds, costRange, Json {
+            projects: projNames,
+            environments: envNames,
+            services: svcNames
+        })
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        return ClientReply.Ok(res.get("rows"))
+    }
+
+    fetchCreditBalanceFn := (_opts: Json) => {
+        wsRes := fetchWorkspaces()
+        if !wsRes.flag("ok") { return ClientReply.Err(wsRes.text("error"), wsRes.num("status")) }
+        var out: Json[] = []
+        for w in wsRes.rows("items") {
+            cRes := fetchCustomer(w.text("id"))
+            if !cRes.flag("ok") {
+                if isStatus(cRes, [401, 403]) {
+                    return ClientReply.Err("Railway refused the workspace's billing details. Use a token from a workspace admin.", cRes.num("status"))
+                }
+                return ClientReply.Err(cRes.text("error"), cRes.num("status"))
+            }
+            c := cRes.get("customer")
+            if c.kind() != "object" || c.get("creditBalance").kind() != "number" { continue }
+            out.push(Json {
+                key: w.text("id"),
+                label: w.text("name") + " credits",
+                remaining: c.num("creditBalance"),
+                currency: "USD"
+            })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    fetchQuotasFn := (_opts: Json) => {
+        wsRes := fetchWorkspaces()
+        if !wsRes.flag("ok") { return ClientReply.Err(wsRes.text("error"), wsRes.num("status")) }
+        var out: Json[] = []
+        for w in wsRes.rows("items") {
+            cRes := fetchCustomer(w.text("id"))
+            if !cRes.flag("ok") {
+                if isStatus(cRes, [401, 403]) {
+                    return ClientReply.Err("Railway refused the workspace's billing details for this token.", cRes.num("status"))
+                }
+                return ClientReply.Err(cRes.text("error"), cRes.num("status"))
+            }
+            c := cRes.get("customer")
+            if c.kind() != "object" { continue }
+            ul := c.get("usageLimit")
+            if ul.kind() != "object" || ul.get("hardLimit").kind() != "number" { continue }
+            hard := ul.num("hardLimit")
+            if hard <= 0 || c.get("currentUsage").kind() != "number" { continue }
+            out.push(Json {
+                id: "usage-limit/" + w.text("id"),
+                service: "Billing",
+                name: w.text("name") + " hard usage limit",
+                limit: hard,
+                used: round2(c.num("currentUsage")),
+                unit: "USD",
+                adjustable: true
+            })
+        }
+        return ClientReply.Ok(jsonValue(out))
+    }
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => listResourcesFn(typeId, accountId),
+        getResource: (typeId: string, resourceId: string, accountId: string) => getResourceFn(typeId, resourceId, accountId),
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => resolveOutputFn(typeId, resourceId, outputKey, accountId),
+        enrichDetail: (resource: Json) => enrichDetailFn(resource),
+        renderDetail: (resource: Json) => renderDetailFn(resource),
+        renderSidebarItem: (resource: Json) => renderRailwaySidebarItem(resource),
+        getCreateConfig: (typeId: string, parentResourceId: Json) => getCreateConfigFn(typeId, parentResourceId),
+        createResource: (typeId: string, accountId: string, fields: Json, parentResourceId: Json) => createResourceFn(typeId, accountId, fields, parentResourceId),
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => updateResourceFn(typeId, resourceId, accountId, fields),
+        deleteResource: (typeId: string, resourceId: string, accountId: string) => deleteResourceFn(typeId, resourceId, accountId),
+        invokeAction: (actionId: string, resource: Json, args: Json) => invokeActionFn(actionId, resource, args),
+        getLogs: (typeId: string, resourceId: string, accountId: string, options: Json) => getLogsFn(typeId, resourceId, accountId, options),
+        fetchMetricSeries: (opts: Json) => fetchMetricSeriesFn(opts),
+        fetchCostData: (opts: Json) => fetchCostDataFn(opts),
+        fetchCreditBalance: (opts: Json) => fetchCreditBalanceFn(opts),
+        fetchQuotas: (opts: Json) => fetchQuotasFn(opts),
+        capabilities
+    }
+}

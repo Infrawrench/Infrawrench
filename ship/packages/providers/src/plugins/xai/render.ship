@@ -1,0 +1,645 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split } from "std/str"
+import { fixed } from "std/math"
+import { numberText } from "std/intl"
+import { testPattern } from "std/regex"
+import { formatBytes } from "@infrawrench/ship-plugin-base"
+import {
+    formatUsd,
+    invoiceStatusDot,
+    renderInvoiceDetail,
+    renderSpendingLimitDetail
+} from "./billing"
+import {
+    documentStatusDot,
+    renderCollectionDetail,
+    renderCollectionDocumentDetail
+} from "./collections"
+
+const DASH = "—"
+const PRICE_PER_MILLION = 10000
+const PRICE_PER_UNIT = 10000000000
+const TTS_MAX_CHARACTERS = 15000
+const STT_MAX_AUDIO_BYTES = 25 * 1024 * 1024
+const BATCH_REQUESTS_PREVIEW = 100
+
+export func ttsMaxCharacters() number { return TTS_MAX_CHARACTERS }
+export func sttMaxAudioBytes() number { return STT_MAX_AUDIO_BYTES }
+export func batchRequestsPreview() number { return BATCH_REQUESTS_PREVIEW }
+
+export func ttsLanguages() Json[] {
+    return [
+        Json { id: "auto", label: "Auto-detect" },
+        Json { id: "en", label: "English" },
+        Json { id: "ar-EG", label: "Arabic (Egypt)" },
+        Json { id: "ar-SA", label: "Arabic (Saudi Arabia)" },
+        Json { id: "ar-AE", label: "Arabic (UAE)" },
+        Json { id: "bn", label: "Bengali" },
+        Json { id: "zh", label: "Chinese" },
+        Json { id: "fr", label: "French" },
+        Json { id: "de", label: "German" },
+        Json { id: "hi", label: "Hindi" },
+        Json { id: "id", label: "Indonesian" },
+        Json { id: "it", label: "Italian" },
+        Json { id: "ja", label: "Japanese" },
+        Json { id: "ko", label: "Korean" },
+        Json { id: "pt-BR", label: "Portuguese (Brazil)" },
+        Json { id: "pt-PT", label: "Portuguese (Portugal)" },
+        Json { id: "ru", label: "Russian" },
+        Json { id: "es-MX", label: "Spanish (Mexico)" },
+        Json { id: "es-ES", label: "Spanish (Spain)" },
+        Json { id: "tr", label: "Turkish" },
+        Json { id: "vi", label: "Vietnamese" }
+    ]
+}
+
+export func fallbackBuiltinVoices() Json[] {
+    return [
+        Json { voice_id: "eve", name: "Eve" },
+        Json { voice_id: "ara", name: "Ara" },
+        Json { voice_id: "leo", name: "Leo" },
+        Json { voice_id: "rex", name: "Rex" },
+        Json { voice_id: "sal", name: "Sal" }
+    ]
+}
+
+export func isAudioModel(resource: Json) bool {
+    f := resource.get("fields")
+    modalities := f.text("inputModalities") + "," + f.text("outputModalities")
+    return testPattern("audio|speech", "i", modalities)
+}
+
+func parseJsonArray(raw: string) Json[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func limitLabel(val: Json) string {
+    if !val.present() { return "unlimited" }
+    if val.kind() == "number" && val.asNum() == 0 { return "unlimited" }
+    text := val.asText()
+    if text == "" || text == "0" { return "unlimited" }
+    return text
+}
+
+func buildSpeechPanel(resource: Json, defaultVoice: string) Json {
+    var voices: Json[] = []
+    for v in fallbackBuiltinVoices() {
+        voices.push(Json { id: v.text("voice_id"), label: v.text("name"), description: "Built-in" })
+    }
+    outs := resource.get("resolvedOutputs")
+    stashed := outs.kind() == "object" ? outs.text("__voices__") : ""
+    if stashed != "" {
+        parsed := readJson(stashed)
+        if parsed.kind() == "array" && parsed.list().length > 0 {
+            voices = parsed.list()
+        }
+    }
+    firstVoice := voices.length > 0 ? voices[0].text("id") : "eve"
+    defVoice := defaultVoice != "" ? defaultVoice : (firstVoice != "" ? firstVoice : "eve")
+    langs := ttsLanguages()
+    return Json {
+        modes: ["tts", "stt"],
+        subtitle: "xAI Voice API · TTS returns MP3, STT auto-detects the container format you record in",
+        helpText: "Text-to-speech supports inline tags like [pause], [laugh] and <whisper> for expressive output.",
+        voices,
+        defaultVoice: defVoice,
+        voiceLabel: "Voice",
+        maxCharacters: TTS_MAX_CHARACTERS,
+        maxAudioBytes: STT_MAX_AUDIO_BYTES,
+        acceptedAudioTypes: [
+            "audio/wav", "audio/mpeg", "audio/ogg", "audio/flac", "audio/aac", "audio/mp4", "audio/webm",
+            ".wav", ".mp3", ".ogg", ".opus", ".flac", ".aac", ".m4a", ".mp4", ".mkv"
+        ],
+        models: langs,
+        defaultModel: "en",
+        modelLabel: "Language",
+        languages: langs,
+        defaultLanguage: "auto",
+        languageLabel: "Transcription language"
+    }
+}
+
+func addPriceRow(rows: Json[], f: Json, label: string, key: string, unit: string, scale: number) Json[] {
+    raw := f.num(key)
+    if raw == 0 { return rows }
+    var next = rows
+    next.push(Json {
+        cells: Json {
+            meter: label,
+            price: "$" + fixed(raw / scale, 4),
+            unit
+        }
+    })
+    return next
+}
+
+func renderModelDetail(resource: Json) Json {
+    f := resource.get("fields")
+    kind := f.text("kind") != "" ? f.text("kind") : "language"
+
+    var priceRows: Json[] = []
+    priceRows = addPriceRow(priceRows, f, "Prompt text", "promptTextTokenPrice", "per 1M tokens", PRICE_PER_MILLION)
+    priceRows = addPriceRow(priceRows, f, "Cached prompt text", "cachedPromptTextTokenPrice", "per 1M tokens", PRICE_PER_MILLION)
+    priceRows = addPriceRow(priceRows, f, "Completion text", "completionTextTokenPrice", "per 1M tokens", PRICE_PER_MILLION)
+    priceRows = addPriceRow(priceRows, f, "Prompt text (long context)", "promptTextTokenPriceLongContext", "per 1M tokens", PRICE_PER_MILLION)
+    priceRows = addPriceRow(priceRows, f, "Cached prompt (long context)", "cachedPromptTextTokenPriceLongContext", "per 1M tokens", PRICE_PER_MILLION)
+    priceRows = addPriceRow(priceRows, f, "Completion text (long context)", "completionTextTokenPriceLongContext", "per 1M tokens", PRICE_PER_MILLION)
+    priceRows = addPriceRow(priceRows, f, "Prompt image", "promptImageTokenPrice", "per 1M tokens", PRICE_PER_MILLION)
+    priceRows = addPriceRow(priceRows, f, "Image", "imagePrice", "per image", PRICE_PER_UNIT)
+    priceRows = addPriceRow(priceRows, f, "Live search", "searchPrice", "per source", PRICE_PER_UNIT)
+    for tier in parseJsonArray(f.text("imagePricingTiers")) {
+        ppi := tier.num("price_per_image")
+        if ppi == 0 { continue }
+        q := tier.text("quality") != "" ? tier.text("quality") : "?"
+        res := tier.text("resolution") != "" ? tier.text("resolution") : "?"
+        priceRows.push(Json {
+            cells: Json {
+                meter: "Image (" + q + ", " + res + ")",
+                price: "$" + fixed(ppi / PRICE_PER_UNIT, 4),
+                unit: "per image"
+            }
+        })
+    }
+
+    identity := [
+        Json { key: "Model ID", value: f.text("modelId") != "" ? f.text("modelId") : resource.text("displayName"), copyable: true },
+        Json { key: "Kind", value: kind },
+        Json { key: "Owned By", value: f.text("ownedBy") != "" ? f.text("ownedBy") : DASH },
+        Json { key: "Version", value: f.text("version") != "" ? f.text("version") : DASH },
+        Json { key: "Fingerprint", value: f.text("fingerprint") != "" ? f.text("fingerprint") : DASH },
+        Json { key: "Aliases", value: f.text("aliases") != "" ? f.text("aliases") : DASH },
+        Json { key: "Created", value: f.text("created") != "" ? f.text("created") : DASH }
+    ]
+
+    var capability: Json[] = [
+        Json { key: "Input Modalities", value: f.text("inputModalities") != "" ? f.text("inputModalities") : DASH },
+        Json { key: "Output Modalities", value: f.text("outputModalities") != "" ? f.text("outputModalities") : DASH }
+    ]
+    if f.num("longContextThreshold") > 0 {
+        capability.push(Json {
+            key: "Long-Context Threshold",
+            value: numberText(f.num("longContextThreshold"), "en-US", "", -1, -1) + " tokens"
+        })
+    }
+    if f.text("reasoningEfforts") != "" {
+        capability.push(Json { key: "Reasoning Efforts", value: f.text("reasoningEfforts") })
+        if f.text("defaultReasoningEffort") != "" {
+            capability.push(Json { key: "Default Reasoning Effort", value: f.text("defaultReasoningEffort") })
+        }
+    }
+    if f.num("maxPromptLength") > 0 {
+        capability.push(Json {
+            key: "Max Prompt Length",
+            value: numberText(f.num("maxPromptLength"), "en-US", "", -1, -1) + " characters"
+        })
+    }
+
+    var sections: Json[] = [
+        Json { kind: "section", title: "Model", children: [Json { kind: "key-value-list", items: identity }] },
+        Json { kind: "section", title: "Capabilities", children: [Json { kind: "key-value-list", items: capability }] }
+    ]
+    if priceRows.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Pricing",
+            children: [
+                Json {
+                    kind: "table",
+                    emphasizeFirstColumn: true,
+                    columns: [
+                        Json { key: "meter", label: "Meter" },
+                        Json { key: "price", label: "Price", mono: true },
+                        Json { key: "unit", label: "Unit" }
+                    ],
+                    rows: priceRows
+                }
+            ]
+        })
+    }
+
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle: "xAI Model · " + kind,
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections,
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }],
+        metricsCapability: Json { defaultTimeRangeMs: 30 * 24 * 60 * 60 * 1000 }
+    }
+    if isAudioModel(resource) {
+        schema = schema.set("speechPanel", buildSpeechPanel(resource, ""))
+    }
+    return schema
+}
+
+func renderVoiceDetail(resource: Json) Json {
+    f := resource.get("fields")
+    builtIn := f.flag("builtIn")
+    voiceId := f.text("voiceId") != "" ? f.text("voiceId") : resource.text("externalId")
+
+    var items: Json[] = [
+        Json { key: "Voice ID", value: voiceId != "" ? voiceId : DASH, copyable: true },
+        Json { key: "Name", value: f.text("name") != "" ? f.text("name") : DASH },
+        Json { key: "Source", value: builtIn ? "Built-in (xAI)" : "Custom (cloned by this team)" },
+        Json { key: "Language", value: f.text("language") != "" ? f.text("language") : DASH }
+    ]
+    if !builtIn {
+        items.push(Json { key: "Description", value: f.text("description") != "" ? f.text("description") : DASH })
+        items.push(Json { key: "Gender", value: f.text("gender") != "" ? f.text("gender") : DASH })
+        items.push(Json { key: "Accent", value: f.text("accent") != "" ? f.text("accent") : DASH })
+        items.push(Json { key: "Age", value: f.text("age") != "" ? f.text("age") : DASH })
+        items.push(Json { key: "Use Case", value: f.text("useCase") != "" ? f.text("useCase") : DASH })
+        items.push(Json { key: "Tone", value: f.text("tone") != "" ? f.text("tone") : DASH })
+        items.push(Json { key: "Created", value: f.text("createdAt") != "" ? f.text("createdAt") : DASH })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: builtIn ? "xAI Voice · built-in" : "xAI Voice · custom",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json { kind: "section", title: "Voice", children: [Json { kind: "key-value-list", items }] }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }],
+        speechPanel: buildSpeechPanel(resource, voiceId)
+    }
+}
+
+func renderFileDetail(resource: Json) Json {
+    f := resource.get("fields")
+    bytes := f.num("bytes")
+    pubUrl := f.text("publicUrl")
+    var pubItem = Json { key: "Public URL", value: pubUrl != "" ? pubUrl : "none" }
+    if pubUrl != "" { pubItem = pubItem.set("copyable", jsonValue(true)) }
+
+    var items: Json[] = [
+        Json { key: "File ID", value: f.text("fileId") != "" ? f.text("fileId") : DASH, copyable: true },
+        Json { key: "Filename", value: f.text("filename") != "" ? f.text("filename") : DASH },
+        Json { key: "Size", value: bytes > 0 ? formatBytes(bytes) : DASH },
+        Json { key: "Purpose", value: f.text("purpose") != "" ? f.text("purpose") : DASH },
+        Json { key: "Created", value: f.text("createdAt") != "" ? f.text("createdAt") : DASH },
+        Json { key: "Expires", value: f.text("expiresAt") != "" ? f.text("expiresAt") : "never" },
+        pubItem
+    ]
+    if pubUrl != "" {
+        items.push(Json {
+            key: "Public URL Expires",
+            value: f.text("publicUrlExpiresAt") != "" ? f.text("publicUrlExpiresAt") : "never"
+        })
+    }
+
+    pubAction := pubUrl != ""
+        ? Json {
+            kind: "action",
+            label: "Revoke public URL",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "revoke-public-url",
+                confirmMessage: "Revoke this file's public URL? Anyone using the link loses access; the file itself is kept.",
+                successMessage: "Public URL revoked."
+            }
+        }
+        : Json {
+            kind: "action",
+            label: "Create public URL",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "create-public-url",
+                confirmMessage: "Create a permanent, unauthenticated URL for this file? Anyone with the link can download it until it is revoked or the file expires.",
+                successMessage: "Public URL created. Refresh to copy it."
+            }
+        }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "xAI File",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json { kind: "section", title: "File", children: [Json { kind: "key-value-list", items }] }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } },
+            pubAction
+        ]
+    }
+}
+
+func renderBatchDetail(resource: Json) Json {
+    f := resource.get("fields")
+    outs := resource.get("resolvedOutputs")
+    pending := f.num("numPending")
+    errored := f.num("numError")
+    cancelled := f.text("cancelTime") != ""
+    requests := parseJsonArray(outs.kind() == "object" ? outs.text("__requests__") : "")
+    status := cancelled ? "degraded"
+        : (errored > 0 ? "error" : (pending > 0 ? "provisioning" : "healthy"))
+
+    var reqChildren: Json[] = [
+        Json {
+            kind: "table",
+            emphasizeFirstColumn: true,
+            columns: [
+                Json { key: "state", label: "State" },
+                Json { key: "count", label: "Count", mono: true }
+            ],
+            rows: [
+                Json { cells: Json { state: "Total", count: "" + f.num("numRequests") } },
+                Json { cells: Json { state: "Pending", count: "" + pending } },
+                Json { cells: Json { state: "Succeeded", count: "" + f.num("numSuccess") } },
+                Json { cells: Json { state: "Errored", count: "" + errored } },
+                Json { cells: Json { state: "Cancelled", count: "" + f.num("numCancelled") } }
+            ]
+        }
+    ]
+    if requests.length > 0 {
+        var reqRows: Json[] = []
+        for r in requests {
+            reqRows.push(Json {
+                cells: Json {
+                    id: r.text("batch_request_id") != "" ? r.text("batch_request_id") : DASH,
+                    state: r.text("state") != "" ? r.text("state") : DASH,
+                    model: r.text("model") != "" ? r.text("model") : DASH,
+                    endpoint: r.text("endpoint") != "" ? r.text("endpoint") : DASH,
+                    created: r.text("create_time") != "" ? r.text("create_time") : DASH,
+                    finished: r.text("finish_time") != "" ? r.text("finish_time") : DASH
+                }
+            })
+        }
+        reqChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "id", label: "Request ID", mono: true },
+                Json { key: "state", label: "State" },
+                Json { key: "model", label: "Model" },
+                Json { key: "endpoint", label: "Endpoint" },
+                Json { key: "created", label: "Created" },
+                Json { key: "finished", label: "Finished" }
+            ],
+            rows: reqRows
+        })
+    }
+    if requests.length >= BATCH_REQUESTS_PREVIEW {
+        reqChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Showing the first " + BATCH_REQUESTS_PREVIEW + " requests."
+        })
+    }
+
+    var actions: Json[] = [
+        Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+    ]
+    if pending > 0 && !cancelled {
+        actions.push(Json {
+            kind: "action",
+            label: "Cancel batch",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "cancel",
+                confirmMessage: "Cancel every pending request in this batch? Requests already processed are still billed.",
+                successMessage: "Batch cancellation requested."
+            }
+        })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "xAI Batch",
+        status: Json { kind: "status-dot", status },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Batch",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Batch ID", value: f.text("batchId") != "" ? f.text("batchId") : DASH, copyable: true },
+                            Json { key: "Name", value: f.text("name") != "" ? f.text("name") : DASH },
+                            Json { key: "Created", value: f.text("createTime") != "" ? f.text("createTime") : DASH },
+                            Json { key: "Expires", value: f.text("expireTime") != "" ? f.text("expireTime") : DASH },
+                            Json { key: "Cancelled", value: f.text("cancelTime") != "" ? f.text("cancelTime") : DASH },
+                            Json { key: "Cancellation Reason", value: f.text("cancelMessage") != "" ? f.text("cancelMessage") : DASH },
+                            Json { key: "Created By API Key", value: f.text("createApiKeyId") != "" ? f.text("createApiKeyId") : DASH }
+                        ]
+                    }
+                ]
+            },
+            Json { kind: "section", title: "Requests", children: reqChildren }
+        ],
+        headerActions: actions
+    }
+}
+
+func renderSkillDetail(resource: Json) Json {
+    f := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "xAI Skill",
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Skill",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Skill ID", value: f.text("skillId") != "" ? f.text("skillId") : DASH, copyable: true },
+                            Json { key: "Name", value: f.text("name") != "" ? f.text("name") : DASH },
+                            Json { key: "Description", value: f.text("description") != "" ? f.text("description") : DASH },
+                            Json { key: "Default Version", value: f.text("defaultVersion") != "" ? f.text("defaultVersion") : DASH },
+                            Json { key: "Latest Version", value: f.text("latestVersion") != "" ? f.text("latestVersion") : DASH },
+                            Json { key: "Created", value: f.text("createdAt") != "" ? f.text("createdAt") : DASH }
+                        ]
+                    },
+                    Json {
+                        kind: "text",
+                        variant: "muted",
+                        content: "Name and description come from the bundle's SKILL.md frontmatter. To change them, upload a new bundle with POST /v1/skills."
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+func renderApiKeyDetail(resource: Json) Json {
+    f := resource.get("fields")
+    disabled := f.flag("disabled")
+    var aclRows: Json[] = []
+    for part in split(f.text("acls"), ",") {
+        a := trim(part)
+        if a != "" { aclRows.push(Json { cells: Json { acl: a } }) }
+    }
+    if aclRows.length == 0 {
+        aclRows.push(Json { cells: Json { acl: "(no ACLs; this key cannot call anything)" } })
+    }
+
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "xAI API Key · managed via management-api.x.ai",
+        status: Json { kind: "status-dot", status: disabled ? "degraded" : "healthy" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Key",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "API Key ID", value: f.text("apiKeyId") != "" ? f.text("apiKeyId") : DASH, copyable: true },
+                            Json { key: "Name", value: f.text("name") != "" ? f.text("name") : DASH },
+                            Json { key: "Redacted Key", value: f.text("redactedApiKey") != "" ? f.text("redactedApiKey") : DASH },
+                            Json { key: "Status", value: disabled ? "Disabled" : "Active" },
+                            Json { key: "Expires", value: f.text("expireTime") != "" ? f.text("expireTime") : "never" },
+                            Json { key: "Created", value: f.text("createTime") != "" ? f.text("createTime") : DASH },
+                            Json { key: "Modified", value: f.text("modifyTime") != "" ? f.text("modifyTime") : DASH },
+                            Json { key: "Created By", value: f.text("userId") != "" ? f.text("userId") : DASH },
+                            Json { key: "Team ID", value: f.text("teamId") != "" ? f.text("teamId") : DASH }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Rate Limits",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Queries / second", value: limitLabel(f.get("qps")) },
+                            Json { key: "Queries / minute", value: limitLabel(f.get("qpm")) },
+                            Json { key: "Tokens / minute", value: limitLabel(f.get("tpm")) }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Permissions",
+                children: [
+                    Json {
+                        kind: "table",
+                        columns: [Json { key: "acl", label: "ACL", mono: true }],
+                        rows: aclRows
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } },
+            Json {
+                kind: "action",
+                label: "Rotate secret",
+                variant: "danger",
+                action: Json {
+                    "type": "plugin-action",
+                    actionId: "rotate",
+                    confirmMessage: "Rotating mints a new secret and stops the old one being accepted after 24 hours. Continue?",
+                    successMessage: "Secret rotated. Grab the new key from the xAI console."
+                }
+            }
+        ]
+    }
+}
+
+func renderAuditEventDetail(resource: Json) Json {
+    f := resource.get("fields")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "xAI Audit Event",
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Event",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Event ID", value: f.text("eventId") != "" ? f.text("eventId") : DASH, copyable: true },
+                            Json { key: "Time", value: f.text("eventTime") != "" ? f.text("eventTime") : DASH },
+                            Json { key: "Description", value: f.text("description") != "" ? f.text("description") : DASH },
+                            Json { key: "User", value: f.text("userName") != "" ? f.text("userName") : DASH },
+                            Json { key: "Email", value: f.text("userEmail") != "" ? f.text("userEmail") : DASH },
+                            Json { key: "User ID", value: f.text("userId") != "" ? f.text("userId") : DASH }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }]
+    }
+}
+
+export func renderXaiDetail(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    if typeId == "model" { return renderModelDetail(resource) }
+    if typeId == "file" { return renderFileDetail(resource) }
+    if typeId == "batch" { return renderBatchDetail(resource) }
+    if typeId == "custom-voice" { return renderVoiceDetail(resource) }
+    if typeId == "api-key" { return renderApiKeyDetail(resource) }
+    if typeId == "audit-event" { return renderAuditEventDetail(resource) }
+    if typeId == "skill" { return renderSkillDetail(resource) }
+    if typeId == "collection" { return renderCollectionDetail(resource) }
+    if typeId == "collection-document" { return renderCollectionDocumentDetail(resource) }
+    if typeId == "invoice" { return renderInvoiceDetail(resource) }
+    if typeId == "spending-limit" { return renderSpendingLimitDetail(resource) }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: typeId,
+        status: Json { kind: "status-dot", status: "info" },
+        sections: [],
+        headerActions: []
+    }
+}
+
+export func renderXaiSidebar(resource: Json) Json {
+    typeId := resource.text("resourceTypeId")
+    f := resource.get("fields")
+    if typeId == "api-key" {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: f.flag("disabled") ? "degraded" : "healthy" }
+        }
+    }
+    if typeId == "batch" {
+        errored := f.num("numError")
+        pending := f.num("numPending")
+        st := errored > 0 ? "error" : (pending > 0 ? "provisioning" : "healthy")
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: st }
+        }
+    }
+    if typeId == "collection-document" {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json { kind: "status-dot", status: documentStatusDot(f.text("status")) }
+        }
+    }
+    if typeId == "invoice" {
+        return Json {
+            id: resource.text("id"),
+            label: resource.text("displayName"),
+            status: Json {
+                kind: "status-dot",
+                status: invoiceStatusDot(f.text("status")),
+                label: formatUsd(f.num("total"))
+            }
+        }
+    }
+    return Json {
+        id: resource.text("id"),
+        label: resource.text("displayName"),
+        status: Json { kind: "status-dot", status: "info" }
+    }
+}

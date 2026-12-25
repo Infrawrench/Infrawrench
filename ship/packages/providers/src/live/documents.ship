@@ -1,0 +1,57 @@
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { trim } from "std/str"
+import { ClientReply, emptyPlugin, kvOf, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { accountCredentials, listLocalAccounts } from "@infrawrench/ship-storage"
+import { peerCredentials } from "../clients"
+import { directory } from "../metadata"
+import { accountPlugins, installedPlugins } from "../registry"
+import { currentResource } from "../resource"
+import { accountServices } from "./tunnels"
+
+// The data consoles of accounts kept on this computer.
+
+func failed(problem: string) Json { return Json { "error": problem } }
+
+// Accounts whose provider opens collections of documents, as {id, name}.
+[host]
+export func localDocumentAccounts(input: Json) Json {
+    var ids: string[] = []
+    for plugin in installedPlugins().values() { if plugin.manifest.get("kvDriver").text("browser") == "documents" { ids.push(plugin.manifest.text("id")) } }
+    var found: Json[] = []
+    for account in listLocalAccounts(input.text("path")) {
+        if includes(ids, account.text("pluginId")) { found.push(Json { id: account.get("id"), name: account.get("displayName") }) }
+    }
+    return Json { accounts: found }
+}
+
+// One command to an account's store, or to the one a resource leads to.
+// {result} or {error}.
+[host]
+export func localKv(input: Json) Json {
+    path := input.text("path")
+    accountId := input.text("accountId")
+    catalog := directory(path, accountPlugins(path))
+    account := catalog.accounts.getOr(accountId, Json {})
+    if account.text("id") == "" { return failed("Account not found") }
+    owner := account.text("pluginId")
+    through := input.text("parentResourceId")
+    pluginId := through == "" ? owner : input.text("pluginId")
+    if !catalog.plugins.has(pluginId) { return failed("Provider unavailable.") }
+    manifest := catalog.plugins.getOr(pluginId, emptyPlugin()).manifest
+    if !manifest.get("kvDriver").present() { return failed("This account has no store to browse.") }
+    var credentials = jsonValue(null)
+    if through == "" { credentials = accountCredentials(path, account) } else {
+        parent := currentResource(catalog, Json { accountId, resourceId: through })
+        if parent.row.present() { credentials = peerCredentials(catalog, accountId, parent.client, parent.row, pluginId) }
+    }
+    if !credentials.present() { return failed("Could not read this account's credentials.") }
+    if trim(credentials.text(manifest.get("kvDriver").text("credentialKey"))) == "" { return failed("This account has no connection string set.") }
+    kv := kvOf(accountServices(path, through == "" ? accountId : "", manifest, credentials))
+    if kv.command == null { return failed("This account's data can only be browsed in Infrawrench Cloud.") }
+    send := kv.command
+    var words = [input.get("command")]
+    for one in input.rows("args") { words.push(one) }
+    reply: ClientReply = send(words)
+    return replyOk(reply) ? Json { result: replyJson(reply) } : failed(replyError(reply))
+}

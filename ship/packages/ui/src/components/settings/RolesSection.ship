@@ -1,0 +1,231 @@
+import { includes } from "std/collections"
+import { readJson, jsonArrayItems, jsonField } from "std/json"
+import { trim, toUpper } from "std/str"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { RoleSettingsData } from "@infrawrench/ship-ui-core/models"
+import { SettingsHost, writeSettings } from "./operations"
+import { validTeamId } from "./team/model"
+import { systemRole, dashboardName, dashboardForRole, visibleDashboard, defaultTarget, permissionList,
+    togglePermission, permissionGroups, permissionSubset, extras, rolePayload } from "./team/roles"
+
+func RoleCard(
+    role: string, dashboards: string[], selected: string, showDashboards: bool, busy: bool,
+    canEdit: bool, canSetDefaults: bool,
+    onDialog: (mode: string, role: string) => void,
+    onDefault: (id: string, next: string) => void,
+) {
+    id := jsonField(role, "id")
+    name := jsonField(role, "name")
+    description := jsonField(role, "description")
+    system := systemRole(role)
+    permissions := permissionList(role)
+    picker := "role-default-dashboard-" + id
+    return (
+        <div class="w-full flex items-start justify-between gap-4 rounded-xl border border-border p-4 shrink-0">
+            <div class="flex flex-col min-w-0 flex-1">
+                <div class="flex items-center gap-2">
+                    <span class="text-sm font-semibold text-on-surface">{name}</span>
+                    {system ? <span class="text-3xs tracking-wider px-2 py-0.5 rounded-md bg-surface-overlay text-on-surface-tertiary">SYSTEM</span> : <div />}
+                </div>
+                {description != "" ? <span class="mt-1 text-xs text-on-surface-tertiary whitespace-normal">{description}</span> : <div />}
+                <div class="mt-2 text-xs text-on-surface-muted">
+                    {permissions.length == 1 && permissions[0] == "*" ? (
+                        <span>All permissions</span>
+                    ) : (
+                        <span>{permissions.length} {permissions.length == 1 ? " permission" : " permissions"}</span>
+                    )}
+                </div>
+                {showDashboards && canSetDefaults && validTeamId(id) ? (
+                    <div class="mt-2 flex items-center gap-2 text-xs">
+                        <label for={picker} class="text-on-surface-muted">Default dashboard</label>
+                        <select id={picker} value={selected} ariaLabel={"Default dashboard for " + name} disabled={busy}
+                            class="w-[198px] h-[26px] rounded-md border border-border bg-surface-sunken px-2 text-xs text-on-surface"
+                            onChange={(next: string) => { if next != selected { onDefault(id,next) } }}>
+                            <option value="">{dashboardName(dashboards,"")}</option>
+                            {selected != "" && !visibleDashboard(dashboards,selected) ? <option value={selected}>A dashboard you cannot see</option> : null}
+                            {dashboards.map((d) => (<option value={jsonField(d,"id")}>{jsonField(d,"name")}</option>))}
+                        </select>
+                    </div>
+                ) : showDashboards ? (
+                    <span class="mt-1 text-xs text-on-surface-muted">Default dashboard: {dashboardName(dashboards,selected)}</span>
+                ) : null}
+            </div>
+            {canEdit && !system && validTeamId(id) ? (
+                <div class="flex gap-2 shrink-0">
+                    <button class="text-xs text-on-surface-tertiary hover:text-on-surface" onClick={() => { onDialog("edit", role) }}>Edit</button>
+                    <button class="text-xs text-danger" onClick={() => { onDialog("delete", role) }}>Delete</button>
+                </div>
+            ) : <div />}
+        </div>
+    )
+}
+
+export func RolesSettingsSection(
+    data: RoleSettingsData, host: SettingsHost, retry: () => void,
+    onDialog: (mode: string, role: string) => void,
+) {
+    loadError := jsonField(data.roles,"error")
+    if loadError != "" || readJson(data.roles).kind() != "array" {
+        return (
+            <div class="w-full flex flex-col gap-6">
+                <h1 class="text-xl font-semibold">Roles</h1>
+                <div class="flex items-center gap-3">
+                    <span role="alert" class="text-sm text-danger whitespace-normal">{loadError == "" ? "Couldn’t load roles." : loadError}</span>
+                    <button class="text-sm text-info hover:text-info-strong underline shrink-0" onClick={() => { retry() }}>Retry</button>
+                </div>
+            </div>
+        )
+    }
+    scope := host.scope
+    canEdit := hasOrgPermission(host.grants,"team:role:write")
+    canSetDefaults := hasOrgPermission(host.grants,"org:settings:write")
+    dashboards := jsonArrayItems(data.dashboards)
+    defaults := jsonArrayItems(data.defaults)
+    available := readJson(data.dashboards).kind() == "array" && readJson(data.defaults).kind() == "array"
+    var current = ""
+    var changed = Json {}
+    var busy = false
+    var problem = ""
+    if current != scope { current = scope; changed = Json {}; busy = false; problem = "" }
+    update := (id: string, next: string) => {
+        if busy || current != scope || !available { return }
+        target := defaultTarget(host.grants,id,next,dashboards)
+        if target.text("path") == "" { return }
+        busy = true; problem = ""
+        spawn (() => {
+            result := writeSettings(host,target.text("method"),target.text("path"),target.text("body"))
+            if current != scope { return }
+            busy = false
+            problem = result.text("error")
+            if problem == "" { changed = changed.set(id,next) }
+        })()
+    }
+    return (
+        <div class="w-full flex flex-col gap-6">
+            <div class="flex items-center justify-between">
+                <h1 class="text-xl font-semibold">Roles</h1>
+                {canEdit ? (
+                    <button class="px-3 py-1.5 rounded-lg bg-accent text-on-accent text-sm font-medium hover:bg-accent-hover" onClick={() => { onDialog("new", "") }}>New role</button>
+                ) : <div />}
+            </div>
+            {problem != "" ? <div role="alert" class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-danger whitespace-normal">{problem}</div> : null}
+            <div class="flex flex-col gap-3">
+                {jsonArrayItems(data.roles).map((role) => (
+                    <RoleCard role={role} dashboards={dashboards} showDashboards={available}
+                        selected={changed.get(jsonField(role,"id")).present() ? changed.text(jsonField(role,"id")) : dashboardForRole(defaults,jsonField(role,"id"))}
+                        busy={busy} canEdit={canEdit} canSetDefaults={canSetDefaults} onDialog={onDialog} onDefault={update} />
+                ))}
+            </div>
+        </div>
+    )
+}
+
+export func RoleDialog(
+    mode: string, role: string, permissionData: string, saving: bool, issue: string,
+    onClose: () => void,
+    onSave: (body: string) => void,
+) {
+    id := jsonField(role, "id")
+    title := jsonField(role, "name")
+    if mode != "new" && (id == "" || systemRole(role)) { return <div /> }
+    var name = title
+    var description = jsonField(role, "description")
+    var selected = permissionList(role)
+    var extra = ""
+    var invalid = false
+    catalog := permissionList(permissionData)
+    custom := extras(catalog,selected)
+    return (
+        <div role="dialog" ariaModal ariaLabel={mode == "delete" ? "Delete role" : (mode == "new" ? "New role" : "Edit role: " + title)} class="absolute inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { if !saving { onClose() } }} />
+            {mode == "delete" ? (
+                <div class="relative w-full max-w-md bg-surface rounded-xl border border-border p-6 flex flex-col gap-4">
+                    <span class="text-base font-semibold whitespace-normal">{"Delete the role \"" + title + "\"? This cannot be undone."}</span>
+                    {issue != "" ? <span role="alert" class="text-sm text-danger whitespace-normal">{issue}</span> : null}
+                    <div class="flex justify-end gap-2">
+                        <button autoFocus disabled={saving} class="px-3 py-1.5 text-sm border border-border-strong rounded-lg" onClick={() => { if !saving { onClose() } }}>Cancel</button>
+                        <button disabled={saving} class="px-3 py-1.5 text-sm text-danger border border-danger rounded-lg" onClick={() => {
+                            if !saving { onSave("") }
+                        }}>{saving ? "Deleting…" : "Delete"}</button>
+                    </div>
+                </div>
+            ) : (
+                <div class="relative w-full max-w-3xl max-h-180 overflow-y-auto bg-surface rounded-xl border border-border p-6 flex flex-col gap-4">
+                    <div class="flex items-center justify-between">
+                        <span class="text-base font-semibold">{mode == "new" ? "New role" : "Edit role: " + title}</span>
+                        <button disabled={saving} class="text-on-surface-tertiary hover:text-on-surface" onClick={() => { if !saving { onClose() } }}>Close</button>
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <label for="role-name" class="text-xs text-on-surface-tertiary">Name</label>
+                        <input disabled={saving} id="role-name" ariaLabel="Name" value={name} autoFocus
+                            onInput={(v) => { name = v; invalid = false }}
+                            class="w-full bg-surface-overlay border border-border-strong rounded-lg px-3 py-2 text-sm" />
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <label for="role-description" class="text-xs text-on-surface-tertiary">Description</label>
+                        <input disabled={saving} id="role-description" ariaLabel="Description" value={description} onInput={(v) => { description = v }}
+                            class="w-full bg-surface-overlay border border-border-strong rounded-lg px-3 py-2 text-sm" />
+                    </div>
+                    <div class="flex flex-col gap-2">
+                        <span class="text-xs text-on-surface-tertiary">Permissions</span>
+                        <div class="flex flex-col gap-3 max-h-80 overflow-y-auto pr-2">
+                            {permissionGroups(catalog).map((category) => (
+                                <div class="flex flex-col gap-1 shrink-0">
+                                    <span class="text-[11px] leading-[16.5px] tracking-wider text-on-surface-muted">{toUpper(category)}</span>
+                                    <div class="grid grid-cols-2 gap-1">
+                                        {permissionSubset(catalog, category).map((key) => (
+                                            <label class="flex items-center gap-2 text-xs text-on-surface-secondary">
+                                                <input type="checkbox" disabled={saving} id={"role-permission-" + key} ariaLabel={key} class="size-[13px]"
+                                                    checked={includes(selected,key)}
+                                                    onChange={(checked: bool) => {
+                                                        if includes(selected,key) != checked { selected = togglePermission(selected,key) }
+                                                    }} />
+                                                <span class="font-mono">{key}</span>
+                                            </label>
+                                        ))}
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                    <div class="flex flex-col gap-1">
+                        <label for="role-extra-permission" class="text-xs text-on-surface-tertiary">Wildcard or custom permission</label>
+                        <div class="flex gap-2">
+                            <input disabled={saving} id="role-extra-permission" ariaLabel="Wildcard or custom permission" value={extra} onInput={(v) => { extra = v }}
+                                placeholder="e.g. resources:*:read or *" class="flex-1 bg-surface-overlay border border-border-strong rounded-lg px-3 py-2 text-sm font-mono" />
+                            <button disabled={saving} class="px-3 py-1.5 text-xs bg-surface-overlay border border-border-strong rounded-lg" onClick={() => {
+                                key := trim(extra)
+                                if key != "" && !includes(selected, key) { selected = togglePermission(selected, key) }
+                                extra = ""
+                            }}>Add</button>
+                        </div>
+                        {custom.length > 0 ? (
+                            <div class="mt-1 flex flex-wrap gap-1">
+                                {custom.map((key) => (
+                                    <span class="flex items-center gap-1 px-2 py-0.5 rounded-md bg-surface-overlay text-xs font-mono">
+                                        {key}
+                                        <button ariaLabel={"Remove permission " + key} title={"Remove permission " + key}
+                                            disabled={saving} class="text-on-surface-tertiary hover:text-on-surface"
+                                            onClick={() => { selected = togglePermission(selected,key) }}><icon name="x" class="size-3" /></button>
+                                    </span>
+                                ))}
+                            </div>
+                        ) : null}
+                    </div>
+                    <div class="flex flex-col">
+                        {invalid || issue != "" ? <span role="alert" class="text-sm text-danger mb-4 whitespace-normal">{invalid ? "Name is required" : issue}</span> : <div />}
+                        <div class="flex justify-end gap-2 pt-2">
+                            <button disabled={saving} class="px-3 py-1.5 text-sm border border-border-strong rounded-lg text-on-surface-tertiary" onClick={() => { if !saving { onClose() } }}>Cancel</button>
+                            <button disabled={saving} class="px-3 py-1.5 text-sm bg-accent text-on-accent rounded-lg" onClick={() => {
+                                invalid = trim(name) == ""
+                                if !invalid && !saving {
+                                    onSave(rolePayload(name,description,selected))
+                                }
+                            }}>{saving ? "Saving..." : "Save"}</button>
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>
+    )
+}

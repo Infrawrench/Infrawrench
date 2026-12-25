@@ -1,0 +1,756 @@
+[
+  {
+    "id": "check",
+    "description": "A Checkly check or monitor of any type: API, browser, multistep, Playwright suite, URL, TCP, ICMP, DNS, SSL, gRPC, traceroute or heartbeat. Activate or deactivate it, mute it, run it now, edit its name, frequency, tags and response time limits, and chart response times and failures per location from its results.",
+    "dependsOn": [
+      {
+        "fieldKey": "groupId",
+        "targetTypeId": "check-group",
+        "label": "in"
+      },
+      {
+        "fieldKey": "privateLocations",
+        "targetTypeId": "private-location",
+        "targetKey": "slugName",
+        "label": "runs on"
+      }
+    ],
+    "expiryFields": [
+      {
+        "fieldKey": "sslExpiresAt",
+        "from": "expiry",
+        "kind": "tls-cert",
+        "label": "SSL certificate"
+      }
+    ],
+    "secretExportTemplates": [
+      {
+        "id": "heartbeat-ping-url",
+        "displayName": "Heartbeat ping URL",
+        "entries": [
+          {
+            "envKey": "CHECKLY_HEARTBEAT_URL",
+            "outputKey": "pingUrl"
+          }
+        ]
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "network",
+    "displayName": "Check",
+    "pluralDisplayName": "Checks",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "frequency",
+        "label": "Frequency (minutes)",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "0",
+          "1",
+          "2",
+          "5",
+          "10",
+          "15",
+          "30",
+          "60",
+          "120",
+          "180",
+          "360",
+          "720",
+          "1440"
+        ],
+        "description": "0 is high frequency (every 10 to 30 seconds, API and URL checks only)."
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "degradedResponseTime",
+        "label": "Degraded After (ms)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "maxResponseTime",
+        "label": "Failing After (ms)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "checkType",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "activated",
+        "label": "Activated",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "muted",
+        "label": "Muted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "locations",
+        "label": "Locations",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "privateLocations",
+        "label": "Private Locations",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastRunLocation",
+        "label": "Last Run Location",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sslDaysRemaining",
+        "label": "SSL Days Remaining",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sslExpiresAt",
+        "label": "SSL Certificate Expires",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "runtimeId",
+        "label": "Runtime",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "checkId",
+        "label": "Check ID",
+        "sensitive": false
+      },
+      {
+        "key": "pingUrl",
+        "label": "Heartbeat Ping URL",
+        "sensitive": true,
+        "description": "Heartbeat monitors only."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "check-group",
+    "description": "A group of checks sharing locations, defaults and alerting. Activate or deactivate every check in it, mute it, run all its checks now, and edit its name, tags and concurrency.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "folder",
+    "displayName": "Check Group",
+    "pluralDisplayName": "Check Groups",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated."
+      },
+      {
+        "key": "concurrency",
+        "label": "Concurrency",
+        "kind": "number",
+        "required": false,
+        "description": "How many of its checks run at once when the group is triggered from CI."
+      },
+      {
+        "key": "activated",
+        "label": "Activated",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "muted",
+        "label": "Muted",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "locations",
+        "label": "Locations",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "checkCount",
+        "label": "Checks",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "alert-channel",
+    "description": "Where Checkly sends alerts: email, Slack, a webhook, SMS, a phone call, PagerDuty or Opsgenie. Choose which events it receives (failure, recovery, degraded, SSL expiry).",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "bell",
+    "displayName": "Alert Channel",
+    "pluralDisplayName": "Alert Channels",
+    "fields": [
+      {
+        "key": "sendFailure",
+        "label": "Send Failures",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sendRecovery",
+        "label": "Send Recoveries",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sendDegraded",
+        "label": "Send Degraded",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sslExpiry",
+        "label": "Send SSL Expiry",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "sslExpiryThreshold",
+        "label": "SSL Expiry Warning (days)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "autoSubscribe",
+        "label": "Subscribe New Checks",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "type",
+        "label": "Type",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "target",
+        "label": "Target",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "subscriptionCount",
+        "label": "Subscribed Checks and Groups",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "channelId",
+        "label": "Alert Channel ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "maintenance-window",
+    "description": "A one-off or recurring window during which checks with its tags do not run. Rename it, change its tags and description, schedule a new one, or delete one.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "sliders",
+    "displayName": "Maintenance Window",
+    "pluralDisplayName": "Maintenance Windows",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated check and group tags it applies to."
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "startsAt",
+        "label": "Starts",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "endsAt",
+        "label": "Ends",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "repeatUnit",
+        "label": "Repeats",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "repeatInterval",
+        "label": "Every",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "repeatEndsAt",
+        "label": "Repeats Until",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "timezone",
+        "label": "Time Zone",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "active",
+        "label": "In Progress",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "private-location",
+    "description": "A private location: Checkly agents you run in your own network so checks can reach internal services. Rename it, set its proxy, see how many agents are connected and whether they are outdated, and generate an agent API key.",
+    "secretExportTemplates": [
+      {
+        "id": "checkly-agent",
+        "displayName": "Checkly agent",
+        "entries": [
+          {
+            "envKey": "API_KEY",
+            "outputKey": "agentKey"
+          }
+        ]
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "server",
+    "displayName": "Private Location",
+    "pluralDisplayName": "Private Locations",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "proxyUrl",
+        "label": "Proxy URL",
+        "kind": "string",
+        "required": false,
+        "description": "Proxy for outgoing API check HTTP calls."
+      },
+      {
+        "key": "slugName",
+        "label": "Slug",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "agentCount",
+        "label": "Agents",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "agentVersions",
+        "label": "Agent Versions",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "outdatedAgents",
+        "label": "Outdated Agents",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "lastSeen",
+        "label": "Last Seen",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "keyCount",
+        "label": "API Keys",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "slugName",
+        "label": "Slug",
+        "sensitive": false
+      },
+      {
+        "key": "agentKey",
+        "label": "Agent API Key",
+        "sensitive": true,
+        "description": "Only for a key generated from Infrawrench (Generate agent key)."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "dashboard",
+    "apiDocsUrl": "https://www.checklyhq.com/docs/api-reference/dashboards/create-a-dashboard",
+    "description": "A public or private Checkly dashboard showing the checks with its tags. Edit its header, description, subdomain, custom domain, tags and refresh rate.",
+    "dnsServiceHosts": [
+      {
+        "id": "dashboard-subdomain",
+        "label": "Checkly dashboard",
+        "hostPattern": "(?!(?:www|app|api)\\.)([a-z0-9-]+)\\.checklyhq\\.com",
+        "labelIs": "opaque",
+        "hostKeys": ["url"],
+        "reason": "Anyone can create a Checkly dashboard on an unused subdomain, so a record pointing at one that no longer exists can be taken over to serve their page on your domain."
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Dashboard",
+    "pluralDisplayName": "Dashboards",
+    "fields": [
+      {
+        "key": "header",
+        "label": "Header",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "customUrl",
+        "label": "Subdomain",
+        "kind": "string",
+        "required": false,
+        "description": "<subdomain>.checklyhq.com; unique across Checkly."
+      },
+      {
+        "key": "customDomain",
+        "label": "Custom Domain",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated: the checks it shows."
+      },
+      {
+        "key": "refreshRate",
+        "label": "Refresh Every (seconds)",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["60", "300", "600"]
+      },
+      {
+        "key": "isPrivate",
+        "label": "Private",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Dashboard URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "status-page",
+    "description": "A Checkly status page. Rename it or change its description, or delete it.",
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "dashboard",
+    "displayName": "Status Page",
+    "pluralDisplayName": "Status Pages",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "url",
+        "label": "URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "customDomain",
+        "label": "Custom Domain",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "isPrivate",
+        "label": "Private",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "url",
+        "label": "Status Page URL",
+        "sensitive": false,
+        "crypto": {
+          "role": "endpoint"
+        }
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "variable",
+    "description": "An account-level environment variable available to every check. Change its value; secret values are write-only and never shown.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "secret",
+    "displayName": "Environment Variable",
+    "pluralDisplayName": "Environment Variables",
+    "fields": [
+      {
+        "key": "key",
+        "label": "Key",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "value",
+        "label": "Value",
+        "kind": "password",
+        "required": false,
+        "description": "Leave blank to keep the current value."
+      },
+      {
+        "key": "locked",
+        "label": "Locked",
+        "kind": "boolean",
+        "required": false
+      },
+      {
+        "key": "secret",
+        "label": "Secret",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "visibleValue",
+        "label": "Current Value",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [],
+    "dashboardPinnable": false
+  }
+]

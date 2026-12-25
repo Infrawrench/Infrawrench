@@ -1,0 +1,92 @@
+import { embed } from "std/embed"
+import { jsonValue } from "std/json"
+import { ClientReply, HostServices, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { createS3CompatibleClient } from "./client"
+
+export func manifest() Json {
+    return embed<Json>("./manifest.json")
+}
+
+export func resourceTypes() Json[] {
+    return embed<Json[]>("./resource_types.json")
+}
+
+export func testCredentials() Json {
+    return embed<Json>("./test_credentials.json")
+}
+
+export func plugin() Plugin {
+    types := resourceTypes()
+    return Plugin {
+        manifest: manifest(),
+        resourceTypes: types,
+        createClient: (creds: Json, services: HostServices) => createS3CompatibleClient(creds, services, types),
+        testCredentials: testCredentials(),
+        listCredentialOptions: (fieldKey: string, _credentials: Json) => {
+            if fieldKey != "addressing" { return ClientReply.Ok(jsonValue([])) }
+            return ClientReply.Ok(jsonValue([
+                Json { id: "path", label: "Path-style", description: "https://host/bucket" },
+                Json { id: "virtual", label: "Virtual-hosted", description: "https://bucket.host" }
+            ]))
+        }
+    }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertNe, fail } from "std/testing"
+    import { makeMockHttp, unwrapReply } from "../../test_helpers"
+    import { validateManifest } from "@infrawrench/ship-plugin-base"
+    import { PluginClient, validateTypedPluginContract } from "@infrawrench/ship-plugin-base/types"
+
+    [test]
+    func manifest_and_contract_valid() {
+        p := plugin()
+        assertEq(p.manifest.text("id"), "s3-compatible")
+        assertNe(p.manifest.text("displayName"), "")
+        assert(p.resourceTypes.length > 0, "expected s3-compatible resource types")
+        manifestCheck := validateManifest(p.manifest)
+        assert(manifestCheck.flag("success"), "manifest should pass validation")
+        assertEq(validateTypedPluginContract(p).length, 0)
+    }
+
+    [test]
+    func client_creation_and_behavior() {
+        p := plugin()
+        mock := makeMockHttp((_req: Json) => Json {
+            status: 200,
+            body: "<ListAllMyBucketsResult><Buckets></Buckets></ListAllMyBucketsResult>"
+        })
+        assert(p.createClient(Json {}, mock.services) == null, "missing credentials should return null")
+        creds := p.testCredentials ?? Json {}
+        match p.createClient(creds, mock.services) {
+            client: PluginClient => {
+                firstTypeId := p.resourceTypes[0].text("id")
+                detail := unwrapReply(client.renderDetail(Json {
+                    id: "acc_1:" + firstTypeId + ":ep-1",
+                    resourceTypeId: firstTypeId,
+                    accountId: "acc_1",
+                    name: "sample-s3",
+                    displayName: "sample-s3",
+                    status: "active",
+                    fields: Json {},
+                    resolvedOutputs: Json {}
+                }))
+                assertEq(detail.kind(), "object")
+            },
+            _ => { fail("expected PluginClient for s3-compatible") },
+        }
+    }
+
+    [test]
+    func credential_options_returns_addressing_modes() {
+        p := plugin()
+        listOpts := p.listCredentialOptions
+        assert(listOpts != null, "expected listCredentialOptions")
+        if listOpts != null {
+            opts := unwrapReply(listOpts("addressing", Json {}))
+            assertEq(opts.kind(), "array")
+            assertEq(opts.list().length, 2)
+        }
+    }
+}

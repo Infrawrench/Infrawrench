@@ -1,0 +1,29 @@
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func isRelevant(title: string) bool {
+    return testPattern(
+        "\\b(hub|registry|pull|pulls|pulling|push|pushes|pushing|image|images|tag|tags|repositor(y|ies)|login|log in|sign[- ]?in|authenticat\\w*|docker\\.io|rate limit\\w*|organi[sz]ation|access token\\w*)\\b",
+        "i",
+        title
+    )
+}
+
+func mapComponent(name: string) Json {
+    return Json { services: [name] }
+}
+
+export func parseDockerHubStatusFeed(body: string) Json[] {
+    incidents := parseStatuspageIncidents(body, "https://www.dockerstatus.com", mapComponent)
+    var out: Json[] = []
+    for inc in incidents {
+        if !isRelevant(inc.text("title")) { continue }
+        if inc.rows("services").length == 0 {
+            out.push(inc.set("services", jsonValue(["Docker Hub"])))
+        } else {
+            out.push(inc)
+        }
+    }
+    return out
+}

@@ -1,0 +1,476 @@
+import { readJson, jsonValue } from "std/json"
+import { Session, sendEvent, readReply } from "std/session"
+import { WebSocket, connectWebSocket, emptyWebSocket } from "std/ws"
+import { resolveUrl, withQueryParam } from "std/url"
+import { uuid } from "std/crypto"
+import { len, contains, split, trim, replace } from "std/str"
+import { finite, floor, parseNumber } from "std/math"
+import { includes } from "std/collections"
+import { testPattern } from "std/regex"
+import { now } from "std/time"
+
+// One socket and one explicit run per session. Never retry a launch after a
+// disconnect. The server might have started the workflow before the fault.
+export struct CloudDebugger {
+    receive: (command: Json) => bool
+}
+
+export struct CloudSocketConnector {
+    connect: (url: string, onOpen: () => void, onMessage: (data: string, isText: bool) => void, onClose: () => void, onError: () => void) => WebSocket
+}
+
+func endpoint(input: Json) string {
+    origin := input.text("origin")
+    url := resolveUrl(origin,"")
+    ticket := input.text("ticket")
+    id := input.text("id")
+    if url.text("scheme") != "https" || url.flag("credentials") || origin != url.text("origin") { return "" }
+    if !testPattern("^[A-Za-z0-9_-]{1,200}$","",id) || trim(ticket) == "" || len(ticket) > 8192 { return "" }
+    return withQueryParam(replace(origin,"https:","wss:") + "/api/ws","token",ticket)
+}
+
+// A cloud program may ask for input. It cannot present itself as a local
+// host review or choose the token used to associate the response.
+func promptSpec(spec: Json) Json {
+    kind := spec.get("kind").present() ? spec.text("kind") : "text"
+    if !includes(["text","number","date","boolean","select","code","password"],kind) ||
+        spec.get("message").kind() != "string" || len(spec.text("message")) > 2048 || len(spec.encode()) > 32768 {
+        return jsonValue(null)
+    }
+    var prompt = Json { id: uuid(), kind, message: spec.text("message") }
+    if kind == "select" {
+        options := spec.rows("options")
+        if options.length == 0 || options.length > 100 { return jsonValue(null) }
+        for option in options {
+            if option.get("label").kind() != "string" || option.get("value").kind() != "string" { return jsonValue(null) }
+        }
+        prompt = prompt.set("options",options)
+    }
+    if kind != "password" && includes(["string","number"],spec.get("defaultValue").kind()) {
+        prompt = prompt.set("defaultValue",spec.get("defaultValue"))
+    }
+    return prompt
+}
+
+func promptValue(prompt: Json, value: Json) Json {
+    kind := prompt.text("kind")
+    if kind == "boolean" && value.kind() == "boolean" { return value }
+    if value.kind() != "string" || kind == "boolean" { return jsonValue(null) }
+    if kind == "number" {
+        text := trim(value.asText())
+        count := parseNumber(text)
+        return text != "" && finite(count) ? jsonValue(count) : jsonValue(null)
+    }
+    if kind == "select" {
+        for item in prompt.rows("options") {
+            if item.text("value") == value.asText() { return value }
+        }
+        return jsonValue(null)
+    }
+    return value
+}
+
+export func startCloudDebugger(input: Json, port: Session, connector: CloudSocketConnector) CloudDebugger {
+    address := endpoint(input)
+    failed := CloudDebugger { receive: (command: Json) => false }
+    if address == "" {
+        sendEvent(port,Json { type: "error", message: "Could not authorize the workflow." })
+        return failed
+    }
+    var socket = emptyWebSocket()
+    var opened = false
+    var launched = false
+    var stopping = false
+    var closed = false
+    var stepping = false
+    var paused = false
+    var lastLineAt = 0
+    var marks = split(input.text("marks"),",")
+    var prompt = jsonValue(null)
+    finish := (frame: Json) => {
+        if closed { return }
+        closed = true
+        if socket.present() { socket.close() }
+        sendEvent(port,frame)
+    }
+    lost := () => {
+        finish(Json { type: "error", message: launched ? "Workflow connection closed. Check run history before retrying." : "Could not open the workflow connection." })
+    }
+    send := (frame: Json) => {
+        if closed { return }
+        if !socket.isOpen() || socket.bufferedAmount() > 2097152 ||
+            !socket.send(frame.encode()) { lost() }
+    }
+    stop := () => {
+        if stopping || closed { return }
+        stopping = true
+        if !launched {
+            finish(Json { type: "canceled" })
+            return
+        }
+        send(Json { type: "workflow:stop" })
+        if prompt.present() {
+            // The server's abort handler rejects a paused line. A pending
+            // prompt has its own resolver and must also be dismissed.
+            send(Json { type: "workflow:prompt:response", value: null })
+            prompt = jsonValue(null)
+        }
+    }
+    open := () => {
+        if !closed && !opened {
+            opened = true
+            if !sendEvent(port,Json { type: "ready" }) { stop() }
+        }
+    }
+    message := (raw: string, isText: bool) => {
+        if closed || !launched { return }
+        if !isText || len(raw) > 1048576 || contains(raw,input.text("ticket")) {
+            stop()
+            lost()
+            return
+        }
+        event := readJson(raw)
+        kind := event.text("type")
+        if kind == "workflow:result" {
+            result := event.get("result")
+            if event.text("runId") == "" || result.text("status") == "" { lost() }
+            else { finish(Json { type: "result", runId: event.text("runId"), result }) }
+        } else if kind == "workflow:error" {
+            finish(Json { type: "error", message: event.text("message") == "" ? "Workflow run failed." : event.text("message") })
+        } else if kind == "workflow:prompt" {
+            if stopping {
+                send(Json { type: "workflow:prompt:response", value: null })
+            } else if prompt.present() || paused {
+                stop()
+            } else {
+                prompt = promptSpec(event.get("spec"))
+                if !prompt.present() {
+                    stop()
+                    send(Json { type: "workflow:prompt:response", value: null })
+                } else if !sendEvent(port,Json { type: "question", question: prompt }) { stop() }
+            }
+        } else if kind == "workflow:line" && !stopping {
+            line := event.num("line")
+            if paused || prompt.present() || line < 1 || !finite(line) || line != floor(line) {
+                stop()
+            } else if stepping || includes(marks,"" + line) {
+                stepping = false
+                paused = true
+                if !sendEvent(port,Json { type: "paused", line }) { stop() }
+            } else {
+                // The server waits for every line. Keep that handshake here
+                // and bound highlights sent to the UI during a tight loop.
+                current := now()
+                if current - lastLineAt >= 75 {
+                    lastLineAt = current
+                    if !sendEvent(port,Json { type: "line", line }) { stop() }
+                }
+                if !stopping { send(Json { type: "workflow:continue" }) }
+            }
+        } else if kind == "workflow:log" && !stopping {
+            entry := event.get("entry")
+            if !sendEvent(port,Json { type: "log", message: entry.text("message"), level: entry.text("level") }) { stop() }
+        }
+    }
+    fault := () => { lost() }
+    socket = connector.connect(address, open, message, fault, fault)
+    if !socket.present() {
+        sendEvent(port,Json { type: "error", message: "Could not open the workflow connection." })
+        return failed
+    }
+    if closed { return failed }
+    receive := (command: Json) => {
+        if closed { return false }
+        action := command.text("type")
+        if action == "close" || !command.present() {
+            stop()
+            lost()
+        } else if action == "stop" {
+            stop()
+        } else if !stopping && opened {
+            if action == "start" && !launched {
+                launched = true
+                send(Json { type: "workflow:run", workflowId: input.text("id") })
+            } else if paused && (action == "step" || action == "resume") {
+                paused = false
+                stepping = action == "step"
+                marks = split(command.text("marks"),",")
+                send(Json { type: "workflow:continue" })
+            } else if action == "answer" && prompt.present() && command.text("id") == prompt.text("id") {
+                value := promptValue(prompt,command.get("value"))
+                prompt = jsonValue(null)
+                send(Json { type: "workflow:prompt:response", value })
+            }
+        }
+        return !closed
+    }
+    return CloudDebugger { receive }
+}
+
+[worker]
+[channel]
+export func launchCloudDebugger(input: Json, port: Session) string {
+    connector := CloudSocketConnector {
+        connect: (url: string, onOpen: () => void, onMessage: (data: string, isText: bool) => void, onClose: () => void, onError: () => void) =>
+            connectWebSocket(url, onOpen, onMessage, onClose, onError)
+    }
+    channel := startCloudDebugger(input,port,connector)
+    for true {
+        if !channel.receive(readJson(readReply(port))) { return "" }
+    }
+    return ""
+}
+
+[cfg(test)]
+mod tests {
+    import { session } from "std/session"
+    import { createWebSocket } from "std/ws"
+    import { assert, assertEq, assertNe, assertContains } from "std/testing"
+
+    struct MockDebugSocket {
+        url: string
+        open: () => void
+        message: (kind: string, details: Json) => void
+        fault: () => void
+        close: () => void
+        isClosed: () => bool
+        sent: () => Json[]
+    }
+
+    struct DebugHarness {
+        channel: CloudDebugger
+        sockets: MockDebugSocket[]
+        replies: Json[]
+    }
+
+    struct PromptCase {
+        kind: string
+        answer: Json
+        expected: Json
+    }
+
+    func setupDebugger(changes: Json) DebugHarness {
+        var sockets: MockDebugSocket[] = []
+        var replies: Json[] = []
+        port := session(
+            (frame: string) => {
+                replies.push(readJson(frame))
+                return true
+            },
+            () => "",
+        )
+        connector := CloudSocketConnector {
+            connect: (
+                url: string,
+                onOpen: () => void,
+                onMessage: (data: string, isText: bool) => void,
+                onClose: () => void,
+                onError: () => void,
+            ) => {
+                var readyState = 0
+                var sentFrames: Json[] = []
+                doOpen := () => {
+                    readyState = 1
+                    onOpen()
+                }
+                doClose := () => {
+                    readyState = 3
+                    onClose()
+                }
+                doFault := () => {
+                    onError()
+                }
+                doMessage := (kind: string, details: Json) => {
+                    onMessage(details.set("type", "workflow:" + kind).encode(), true)
+                }
+                sockets.push(MockDebugSocket {
+                    url,
+                    open: doOpen,
+                    message: doMessage,
+                    fault: doFault,
+                    close: doClose,
+                    isClosed: () => readyState == 3,
+                    sent: () => sentFrames,
+                })
+                return createWebSocket(
+                    () => readyState == 1,
+                    () => 0,
+                    (payload: string) => {
+                        sentFrames.push(readJson(payload))
+                        return true
+                    },
+                    doClose,
+                )
+            },
+        }
+        base := Json {
+            origin: "https://fixture.invalid",
+            id: "one",
+            ticket: "short ticket",
+            marks: "4,14",
+        }
+        channel := startCloudDebugger(base.merge(changes), port, connector)
+        return DebugHarness { channel, sockets, replies }
+    }
+
+    func sendCommand(h: DebugHarness, kind: string, payload: Json) bool {
+        return h.channel.receive(payload.set("type", kind))
+    }
+
+    func runDebugger(h: DebugHarness) MockDebugSocket {
+        sock := h.sockets[0]
+        sock.open()
+        assert(sendCommand(h, "start", Json {}))
+        return sock
+    }
+
+    [test]
+    func workflow_socket_requires_valid_https_origin_ticket_id_and_explicit_start() {
+        badInputs := [
+            Json { origin: "http://fixture.invalid" },
+            Json { origin: "https://name@fixture.invalid" },
+            Json { origin: "https://fixture.invalid/another" },
+            Json { origin: "https://fixture.invalid?query" },
+            Json { ticket: "" },
+            Json { id: "" },
+            Json { id: "../other" },
+        ]
+        for bad in badInputs {
+            h := setupDebugger(bad)
+            assertEq(h.sockets.length, 0)
+            assertEq(sendCommand(h, "start", Json {}), false)
+            assertEq(h.replies[0].text("type"), "error")
+        }
+
+        h := setupDebugger(Json {})
+        sock := h.sockets[0]
+        assertEq(sock.url, "wss://fixture.invalid/api/ws?token=short+ticket")
+        sendCommand(h, "start", Json {})
+        sock.open()
+        sock.open()
+        assertEq(h.replies.length, 1)
+        assert(h.replies[0].equivalent(Json { type: "ready" }))
+        assertEq(sock.sent().length, 0)
+
+        sendCommand(h, "start", Json {})
+        sendCommand(h, "start", Json {})
+        sent := sock.sent()
+        assertEq(sent.length, 1)
+        assert(sent[0].equivalent(Json { type: "workflow:run", workflowId: "one" }))
+        assert(!contains(jsonValue(h.replies).encode(), "ticket"))
+    }
+
+    [test]
+    func workflow_socket_handles_pauses_step_changing_marks_logs_and_final_result_once() {
+        h := setupDebugger(Json {})
+        sock := runDebugger(h)
+
+        sock.message("line", Json { line: 1 })
+        sentAfterLine := sock.sent()
+        assert(sentAfterLine[sentAfterLine.length - 1].equivalent(Json { type: "workflow:continue" }))
+        assert(h.replies[h.replies.length - 1].equivalent(Json { type: "line", line: 1 }))
+
+        sock.message("line", Json { line: 4 })
+        assert(h.replies[h.replies.length - 1].equivalent(Json { type: "paused", line: 4 }))
+
+        sendCommand(h, "step", Json { marks: "7" })
+        sock.message("log", Json { entry: Json { level: "warn", message: "change" } })
+        assert(h.replies[h.replies.length - 1].equivalent(Json { type: "log", message: "change", level: "warn" }))
+
+        sock.message("line", Json { line: 5 })
+        assert(h.replies[h.replies.length - 1].equivalent(Json { type: "paused", line: 5 }))
+
+        sendCommand(h, "resume", Json { marks: "7" })
+        sendCommand(h, "resume", Json { marks: "9" })
+        sock.message("line", Json { line: 7 })
+        assert(h.replies[h.replies.length - 1].equivalent(Json { type: "paused", line: 7 }))
+
+        sendCommand(h, "resume", Json {})
+        assertEq(sock.sent().length, 5)
+
+        var emptyLogs: Json[] = []
+        outcome := Json { status: "success", logs: emptyLogs, output: 7 }
+        sock.message("result", Json { runId: "r", result: outcome })
+        sock.fault()
+        sock.message("log", Json { entry: Json { message: "late" } })
+        assert(h.replies[h.replies.length - 1].equivalent(Json { type: "result", runId: "r", result: outcome }))
+        assert(sock.isClosed())
+        assertEq(sendCommand(h, "start", Json {}), false)
+        assertEq(h.sockets.length, 1)
+    }
+
+    [test]
+    func prompt_responses_are_typed_single_use_and_bound_to_local_question_id() {
+        h := setupDebugger(Json {})
+        sock := runDebugger(h)
+
+        cases := [
+            PromptCase { kind: "number", answer: jsonValue("6"), expected: jsonValue(6) },
+            PromptCase { kind: "number", answer: jsonValue("  "), expected: jsonValue(null) },
+            PromptCase { kind: "boolean", answer: jsonValue(false), expected: jsonValue(false) },
+            PromptCase { kind: "date", answer: jsonValue(null), expected: jsonValue(null) },
+            PromptCase { kind: "select", answer: jsonValue("eu"), expected: jsonValue("eu") },
+            PromptCase { kind: "select", answer: jsonValue("Asia"), expected: jsonValue(null) },
+            PromptCase { kind: "code", answer: jsonValue("one\ntwo"), expected: jsonValue("one\ntwo") },
+        ]
+        for item in cases {
+            spec := Json {
+                id: "untrusted",
+                message: "Question",
+                kind: item.kind,
+                options: [Json { label: "Europe", value: "eu" }],
+            }
+            sock.message("prompt", Json { spec })
+            question := h.replies[h.replies.length - 1].get("question")
+            assertNe(question.text("id"), "untrusted")
+
+            beforeCount := sock.sent().length
+            sendCommand(h, "answer", Json { id: "untrusted", value: item.answer })
+            assertEq(sock.sent().length, beforeCount)
+
+            sendCommand(h, "answer", Json { id: question.text("id"), value: item.answer })
+            sendCommand(h, "answer", Json { id: question.text("id"), value: "late" })
+            sentNow := sock.sent()
+            assertEq(sentNow.length, beforeCount + 1)
+            assert(sentNow[sentNow.length - 1].equivalent(Json {
+                type: "workflow:prompt:response",
+                value: item.expected,
+            }))
+        }
+
+        sock.message("prompt", Json { spec: Json { kind: "provider-review", message: "not a review" } })
+        for frame in h.replies {
+            assertNe(frame.get("question").text("kind"), "provider-review")
+        }
+        sentEnd := sock.sent()
+        assert(sentEnd[sentEnd.length - 2].equivalent(Json { type: "workflow:stop" }))
+        assert(sentEnd[sentEnd.length - 1].equivalent(Json { type: "workflow:prompt:response", value: jsonValue(null) }))
+    }
+
+    [test]
+    func cancel_before_start_stop_during_prompt_and_connection_failures_never_replay() {
+        first := setupDebugger(Json {})
+        sendCommand(first, "stop", Json {})
+        first.sockets[0].open()
+        assertEq(first.sockets[0].sent().length, 0)
+        assertEq(first.replies[first.replies.length - 1].text("type"), "canceled")
+
+        second := setupDebugger(Json {})
+        sock := runDebugger(second)
+        sock.message("prompt", Json { spec: Json { kind: "text", message: "Question" } })
+        sendCommand(second, "stop", Json {})
+        sendCommand(second, "stop", Json {})
+        sent := sock.sent()
+        assert(sent[sent.length - 2].equivalent(Json { type: "workflow:stop" }))
+        assert(sent[sent.length - 1].equivalent(Json { type: "workflow:prompt:response", value: jsonValue(null) }))
+
+        sock.fault()
+        assertContains(second.replies[second.replies.length - 1].text("message"), "Check run history")
+        assertEq(sendCommand(second, "start", Json {}), false)
+
+        third := setupDebugger(Json {})
+        thirdSock := runDebugger(third)
+        thirdSock.message("error", Json { message: "short ticket" })
+        assert(!contains(jsonValue(third.replies).encode(), "short ticket"))
+    }
+}

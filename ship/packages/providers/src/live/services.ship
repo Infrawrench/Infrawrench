@@ -1,0 +1,83 @@
+import { utf8, fromBase64 } from "std/bytes"
+import { fetchOnce } from "std/host"
+import { jsonValue } from "std/json"
+import { floor, parseNumber } from "std/math"
+import { platform } from "std/fs"
+import { execFile } from "std/process"
+import { lastIndexOf, len, startsWith, stripPrefix, substring, toLower, trim } from "std/str"
+import { ClientReply, DockerHostServices, HostServices, KvHostServices } from "@infrawrench/ship-plugin-base/types"
+import { dockerAt, dockerOnSocket } from "../drivers/docker"
+import { mongoFrom } from "../drivers/mongodb"
+
+// What a provider's client may reach from this computer. Nothing here is off
+// limits: these are the user's own accounts, on the user's own machine.
+
+const MAX_BYTES = 16777216
+
+// How to get to an account's address, when it is not from here: `run` is given a
+// port of this computer that leads there.
+export struct Way {
+    open?: async (timeout: number, run: async (port: number) => Json) => Json
+}
+
+export func tunnelable(manifest: Json) bool { return manifest.get("sshTunnel").kind() == "object" && manifest.get("dockerDriver").text("driver") == "docker" }
+
+func unanswered(problem: string) Json { return Json { status: 0, body: "", "error": problem } }
+
+// `port` is a port of this computer that leads to the address, or 0.
+func request(req: Json, port: number) Json {
+    var input = Json { url: req.text("url"), method: req.text("method"), headers: req.get("headers"), maxBytes: MAX_BYTES, timeoutMs: req.num("timeoutMs") }
+    if port > 0 { input = input.set("address", jsonValue("127.0.0.1")).set("addressPort", jsonValue(port)) }
+    if req.get("body").kind() == "string" { input = input.set("bodyBase64", jsonValue(utf8(req.text("body")).base64())) }
+    reply := fetchOnce(input)
+    if !reply.present() { return unanswered("No answer") }
+    body := fromBase64(reply.text("bodyBase64"))
+    return Json { status: reply.num("status"), headers: reply.get("headers"), body: body.present() ? body.text() : "" }
+}
+
+export func socketPath(address: string) string {
+    raw := trim(address)
+    if startsWith(raw, "/") { return raw }
+    return startsWith(toLower(raw), "unix://") ? substring(raw, 7, len(raw)) : ""
+}
+
+// Std's HTTP client cannot use a socket file, and curl comes with the system.
+export func overSocket(socket: string, req: Json) Json {
+    var args = ["--silent", "--unix-socket", socket, "--request", req.text("method"), "--max-time", "" + floor(req.num("timeoutMs") / 1000), "--write-out", "\n%{http_code}"]
+    body := req.get("body").kind() == "string" ? req.text("body") : ""
+    if body != "" { for arg in ["--header", "content-type: application/json", "--data-binary", "@-"] { args.push(arg) } }
+    args.push(req.text("url"))
+    out := execFile("/usr/bin/curl", args, utf8(body), Json { "env": Json {}, timeout: req.num("timeoutMs") + 1000, maxBuffer: MAX_BYTES })
+    if !out.present() { return unanswered("Docker did not answer at " + socket + ". Check that it is running and that you may use its socket.") }
+    said := out.text()
+    at := lastIndexOf(said, "\n")
+    return Json { status: parseNumber(substring(said, at + 1, len(said))), body: substring(said, 0, at) }
+}
+
+func docker(address: string, way: Way) DockerHostServices {
+    raw := toLower(trim(address))
+    if startsWith(raw, "npipe:") || (platform() == "win32" && socketPath(address) != "") {
+        return DockerHostServices { command: (_op: string, _params: Json) => ClientReply.Err("Docker's named pipe can't be used here. Turn on its TCP address and use tcp://localhost:2375.", 400) }
+    }
+    socket := socketPath(address)
+    if socket != "" && way.open == null {
+        return DockerHostServices { command: (op: string, params: Json) => dockerOnSocket(op, params, (req: Json) => overSocket(socket, req)) }
+    }
+    return DockerHostServices { command: (op: string, params: Json) => dockerAt(address, op, params, (req: Json) => {
+        if way.open == null { return request(req, 0) }
+        through := way.open
+        reply := through(req.num("timeoutMs"), (port: number) => request(req, port))
+        return reply.get("status").kind() == "number" ? reply : unanswered(reply.text("error"))
+    }) }
+}
+
+export func localServices(manifest: Json, credentials: Json, way: Way) HostServices {
+    dockerKey := manifest.get("dockerDriver").text("credentialKey")
+    if dockerKey != "" { return HostServices { docker: docker(credentials.text(dockerKey), way) } }
+    kv := manifest.get("kvDriver")
+    if kv.text("driver") == "mongodb" {
+        address := credentials.text(kv.text("credentialKey"))
+        return HostServices { kv: KvHostServices { command: (args: Json[]) => mongoFrom(address, args, true) } }
+    }
+    return HostServices {}
+}

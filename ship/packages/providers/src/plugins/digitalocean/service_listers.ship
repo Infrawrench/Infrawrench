@@ -1,0 +1,565 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { join, replace, split, startsWith, trim } from "std/str"
+import { finite, round } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { includes } from "std/collections"
+import { doGetAll, orEmptyWhenAbsent } from "./api"
+
+export func serviceTypeIds() string[] {
+    return [
+        "load-balancer",
+        "firewall",
+        "certificate",
+        "cdn-endpoint",
+        "uptime-check",
+        "vpc-nat-gateway",
+        "vpc-peering",
+        "app",
+        "autoscale-pool"
+    ]
+}
+
+export func isServiceTypeId(typeId: string) bool {
+    return includes(serviceTypeIds(), typeId)
+}
+
+export func uptimeRegions() Json[] {
+    return [
+        Json { id: "us_east", label: "US East" },
+        Json { id: "us_west", label: "US West" },
+        Json { id: "eu_west", label: "EU West" },
+        Json { id: "se_asia", label: "Southeast Asia" }
+    ]
+}
+
+export func cdnTtlOptions() Json[] {
+    return [
+        Json { id: "60", label: "1 minute" },
+        Json { id: "600", label: "10 minutes" },
+        Json { id: "3600", label: "1 hour" },
+        Json { id: "86400", label: "1 day" },
+        Json { id: "604800", label: "1 week" }
+    ]
+}
+
+export func safeParseJson(raw: string) Json {
+    if raw == "" { return jsonValue("") }
+    parsed := readJson(raw)
+    return parsed.exists() ? parsed : jsonValue(raw)
+}
+
+export func parseJsonArray(raw: string) Json[] {
+    if raw == "" { return [] }
+    parsed := readJson(raw)
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+export func parseIdList(raw: string) string[] {
+    val := trim(raw)
+    if val == "" { return [] }
+    if startsWith(val, "[") {
+        parsed := readJson(val)
+        if parsed.kind() == "array" {
+            var out: string[] = []
+            for item in parsed.list() {
+                s := item.asText()
+                if s != "" { out.push(s) }
+            }
+            return out
+        }
+    }
+    normalized := replace(val, "\n", ",")
+    var out: string[] = []
+    for part in split(normalized, ",") {
+        t := trim(part)
+        if t != "" { out.push(t) }
+    }
+    return out
+}
+
+func makeInstance(
+    accountId: string,
+    typeId: string,
+    externalId: string,
+    displayName: string,
+    fields: Json,
+    resolvedOutputs: Json,
+    createdAtIn: string,
+    updatedAtIn: string,
+    projectId: string
+) Json {
+    nowStr := isoFromMillis(now())
+    createdAt := createdAtIn != "" ? createdAtIn : nowStr
+    updatedAt := updatedAtIn != "" ? updatedAtIn : createdAt
+    var cleanOutputs = Json {}
+    if resolvedOutputs.kind() == "object" {
+        for k in resolvedOutputs.keys() {
+            v := resolvedOutputs.text(k)
+            if v != "" {
+                cleanOutputs = cleanOutputs.set(k, jsonValue(v))
+            }
+        }
+    }
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "digitalocean",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields,
+        resolvedOutputs: cleanOutputs,
+        secretStates: [],
+        externalId,
+        createdAt,
+        updatedAt
+    }
+    if projectId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":project:" + projectId))
+    }
+    return inst
+}
+
+export func describeForwardingRule(rule: Json) string {
+    entry := rule.text("entry_protocol") + ":" + rule.text("entry_port")
+    target := rule.text("target_protocol") + ":" + rule.text("target_port")
+    extra := rule.flag("tls_passthrough") ? " (TLS passthrough)" : ""
+    return entry + " → " + target + extra
+}
+
+export func mapLoadBalancer(lb: Json, accountId: string) Json {
+    id := lb.text("id")
+    regObj := lb.get("region")
+    regionSlug := regObj.kind() == "object" ? regObj.text("slug") : lb.text("region")
+    rules := lb.rows("forwarding_rules")
+    var ruleDescs: string[] = []
+    for r in rules {
+        ruleDescs.push(describeForwardingRule(r))
+    }
+    var dropletIdStrs: string[] = []
+    for d in lb.rows("droplet_ids") {
+        s := d.asText()
+        if s != "" { dropletIdStrs.push(s) }
+    }
+    createdAt := lb.text("created_at")
+    hc := lb.get("health_check").kind() == "object" ? lb.get("health_check") : Json {}
+    sticky := lb.get("sticky_sessions").kind() == "object" ? lb.get("sticky_sessions") : Json {}
+    return makeInstance(
+        accountId,
+        "load-balancer",
+        id,
+        lb.text("name"),
+        Json {
+            name: lb.text("name"),
+            region: regionSlug,
+            lbType: lb.text("type") != "" ? lb.text("type") : "REGIONAL",
+            network: lb.text("network") != "" ? lb.text("network") : "EXTERNAL",
+            sizeUnit: lb.num("size_unit"),
+            redirectHttpToHttps: lb.flag("redirect_http_to_https"),
+            httpIdleTimeoutSeconds: lb.num("http_idle_timeout_seconds"),
+            enableProxyProtocol: lb.flag("enable_proxy_protocol"),
+            enableBackendKeepalive: lb.flag("enable_backend_keepalive"),
+            tlsCipherPolicy: lb.text("tls_cipher_policy") != "" ? lb.text("tls_cipher_policy") : "DEFAULT",
+            status: lb.text("status"),
+            dropletIds: join(dropletIdStrs, ","),
+            dropletTag: lb.text("tag"),
+            forwardingRules: join(ruleDescs, ", "),
+            vpcUuid: lb.text("vpc_uuid"),
+            createdAt
+        },
+        Json {
+            ip: lb.text("ip"),
+            ipv6: lb.text("ipv6"),
+            loadBalancerId: id,
+            __rules__: jsonValue(rules).encode(),
+            __healthCheck__: hc.encode(),
+            __stickySessions__: sticky.encode()
+        },
+        createdAt,
+        "",
+        lb.text("project_id")
+    )
+}
+
+export func describeFirewallRule(rule: Json, direction: string) string {
+    target := direction == "inbound" ? rule.get("sources") : rule.get("destinations")
+    var parts: string[] = []
+    if target.kind() == "object" {
+        for a in target.rows("addresses") { parts.push(a.asText()) }
+        for d in target.rows("droplet_ids") { parts.push("droplet " + d.asText()) }
+        for l in target.rows("load_balancer_uids") { parts.push("load balancer " + l.asText()) }
+        for k in target.rows("kubernetes_ids") { parts.push("cluster " + k.asText()) }
+        for t in target.rows("tags") { parts.push("tag:" + t.asText()) }
+    }
+    ports := rule.text("ports")
+    portText := ports == "" || ports == "0" ? "all ports" : ports
+    action := rule.text("action") != "" ? rule.text("action") : "allow"
+    prep := direction == "inbound" ? "from" : "to"
+    joined := parts.length > 0 ? join(parts, ", ") : "nowhere"
+    return action + " " + rule.text("protocol") + " " + portText + " " + prep + " " + joined
+}
+
+export func mapFirewall(fw: Json, accountId: string) Json {
+    id := fw.text("id")
+    inbound := fw.rows("inbound_rules")
+    outbound := fw.rows("outbound_rules")
+    pending := fw.rows("pending_changes")
+    createdAt := fw.text("created_at")
+    var dropletIdStrs: string[] = []
+    for d in fw.rows("droplet_ids") {
+        s := d.asText()
+        if s != "" { dropletIdStrs.push(s) }
+    }
+    var tagStrs: string[] = []
+    for t in fw.rows("tags") {
+        s := t.asText()
+        if s != "" { tagStrs.push(s) }
+    }
+    return makeInstance(
+        accountId,
+        "firewall",
+        id,
+        fw.text("name"),
+        Json {
+            name: fw.text("name"),
+            status: fw.text("status"),
+            dropletIds: join(dropletIdStrs, ","),
+            tags: join(tagStrs, ","),
+            inboundRuleCount: inbound.length,
+            outboundRuleCount: outbound.length,
+            createdAt
+        },
+        Json {
+            __inbound__: jsonValue(inbound).encode(),
+            __outbound__: jsonValue(outbound).encode(),
+            __pending__: jsonValue(pending).encode()
+        },
+        createdAt,
+        "",
+        ""
+    )
+}
+
+export func mapCertificate(c: Json, accountId: string) Json {
+    id := c.text("id")
+    createdAt := c.text("created_at")
+    var names: string[] = []
+    for d in c.rows("dns_names") {
+        s := d.asText()
+        if s != "" { names.push(s) }
+    }
+    return makeInstance(
+        accountId,
+        "certificate",
+        id,
+        c.text("name"),
+        Json {
+            name: c.text("name"),
+            "type": c.text("type"),
+            state: c.text("state"),
+            dnsNames: join(names, ","),
+            notAfter: c.text("not_after"),
+            sha1Fingerprint: c.text("sha1_fingerprint"),
+            createdAt
+        },
+        Json { certificateId: id },
+        createdAt,
+        "",
+        ""
+    )
+}
+
+export func mapCdnEndpoint(e: Json, accountId: string) Json {
+    id := e.text("id")
+    createdAt := e.text("created_at")
+    endpoint := e.text("endpoint")
+    customDomain := e.text("custom_domain")
+    ttlVal := e.get("ttl")
+    ttlStr := ttlVal.present() ? ttlVal.asText() : "3600"
+    disp := customDomain != "" ? customDomain : (endpoint != "" ? endpoint : e.text("origin"))
+    urlHost := customDomain != "" ? customDomain : endpoint
+    return makeInstance(
+        accountId,
+        "cdn-endpoint",
+        id,
+        disp,
+        Json {
+            origin: e.text("origin"),
+            endpoint,
+            ttl: ttlStr,
+            customDomain,
+            certificateId: e.text("certificate_id"),
+            createdAt
+        },
+        Json {
+            endpoint,
+            url: endpoint != "" ? "https://" + urlHost : ""
+        },
+        createdAt,
+        "",
+        ""
+    )
+}
+
+export func mapUptimeCheck(c: Json, accountId: string) Json {
+    id := c.text("id")
+    var regs: string[] = []
+    for r in c.rows("regions") {
+        s := r.asText()
+        if s != "" { regs.push(s) }
+    }
+    enabledVal := c.get("enabled")
+    enabled := enabledVal.kind() == "boolean" ? enabledVal.asBool() : true
+    return makeInstance(
+        accountId,
+        "uptime-check",
+        id,
+        c.text("name"),
+        Json {
+            name: c.text("name"),
+            "type": c.text("type"),
+            target: c.text("target"),
+            regions: join(regs, ","),
+            enabled
+        },
+        Json {},
+        "",
+        "",
+        ""
+    )
+}
+
+export func mapVpcNatGateway(g: Json, accountId: string) Json {
+    id := g.text("id")
+    vpcs := g.rows("vpcs")
+    egresses := g.get("egresses")
+    pubGws := egresses.kind() == "object" ? egresses.rows("public_gateways") : []
+    createdAt := g.text("created_at")
+    var vpcUuids: string[] = []
+    for v in vpcs {
+        u := v.text("vpc_uuid")
+        if u != "" { vpcUuids.push(u) }
+    }
+    var egressIps: string[] = []
+    for p in pubGws {
+        ip := p.text("ipv4")
+        if ip != "" { egressIps.push(ip) }
+    }
+    firstEgress := egressIps.length > 0 ? egressIps[0] : ""
+    return makeInstance(
+        accountId,
+        "vpc-nat-gateway",
+        id,
+        g.text("name"),
+        Json {
+            name: g.text("name"),
+            region: g.text("region"),
+            state: g.text("state"),
+            size: g.num("size"),
+            vpcUuids: join(vpcUuids, ","),
+            egressIp: join(egressIps, ","),
+            udpTimeoutSeconds: g.num("udp_timeout_seconds"),
+            tcpTimeoutSeconds: g.num("tcp_timeout_seconds"),
+            icmpTimeoutSeconds: g.num("icmp_timeout_seconds"),
+            createdAt
+        },
+        Json {
+            egressIp: firstEgress,
+            __vpcs__: jsonValue(vpcs).encode()
+        },
+        createdAt,
+        g.text("updated_at"),
+        ""
+    )
+}
+
+export func mapVpcPeering(p: Json, accountId: string) Json {
+    id := p.text("id")
+    createdAt := p.text("created_at")
+    var vpcIds: string[] = []
+    for v in p.rows("vpc_ids") {
+        s := v.asText()
+        if s != "" { vpcIds.push(s) }
+    }
+    return makeInstance(
+        accountId,
+        "vpc-peering",
+        id,
+        p.text("name"),
+        Json {
+            name: p.text("name"),
+            status: p.text("status"),
+            vpcIds: join(vpcIds, ","),
+            createdAt
+        },
+        Json {},
+        createdAt,
+        "",
+        ""
+    )
+}
+
+export func appComponentNames(spec: Json) string[] {
+    if spec.kind() != "object" { return [] }
+    kinds := ["services", "workers", "jobs", "static_sites", "functions"]
+    var names: string[] = []
+    for k in kinds {
+        for c in spec.rows(k) {
+            n := c.text("name")
+            if n != "" { names.push(n) }
+        }
+    }
+    return names
+}
+
+export func mapApp(a: Json, accountId: string) Json {
+    id := a.text("id")
+    spec := a.get("spec").kind() == "object" ? a.get("spec") : Json {}
+    active := a.get("active_deployment").kind() == "object" ? a.get("active_deployment") : Json {}
+    inProgress := a.get("in_progress_deployment").kind() == "object" ? a.get("in_progress_deployment") : Json {}
+    regObj := a.get("region")
+    regionSlug := regObj.kind() == "object" && regObj.text("slug") != "" ? regObj.text("slug") : spec.text("region")
+    phase := inProgress.text("phase") != "" ? inProgress.text("phase") : active.text("phase")
+    createdAt := a.text("created_at")
+    liveUrl := a.text("live_url")
+    return makeInstance(
+        accountId,
+        "app",
+        id,
+        spec.text("name"),
+        Json {
+            name: spec.text("name"),
+            region: regionSlug,
+            phase,
+            liveUrl,
+            components: join(appComponentNames(spec), ","),
+            activeDeploymentId: active.text("id"),
+            lastDeployedAt: a.text("last_deployment_created_at"),
+            tierSlug: a.text("tier_slug"),
+            createdAt
+        },
+        Json {
+            liveUrl,
+            defaultIngress: a.text("default_ingress"),
+            __inProgressDeploymentId__: inProgress.text("id")
+        },
+        createdAt,
+        a.text("updated_at"),
+        a.text("project_id")
+    )
+}
+
+func fractionToPercent(val: Json) Json {
+    if val.kind() != "number" { return jsonValue("") }
+    n := val.asNum()
+    return finite(n) && n > 0 ? jsonValue(round(n * 100)) : jsonValue("")
+}
+
+export func mapAutoscalePool(p: Json, accountId: string) Json {
+    id := p.text("id")
+    config := p.get("config").kind() == "object" ? p.get("config") : Json {}
+    template := p.get("droplet_template").kind() == "object" ? p.get("droplet_template") : Json {}
+    util := p.get("current_utilization").kind() == "object" ? p.get("current_utilization") : Json {}
+    isStatic := config.get("target_number_instances").present()
+    createdAt := p.text("created_at")
+    cooldown := config.num("cooldown_minutes")
+    activeVal := p.get("active_resources_count")
+    var fields = Json {
+        name: p.text("name"),
+        status: p.text("status"),
+        region: template.text("region"),
+        size: template.text("size"),
+        image: template.text("image"),
+        mode: isStatic ? "static" : "dynamic",
+        targetNumberInstances: isStatic ? jsonValue(config.num("target_number_instances")) : jsonValue(""),
+        minInstances: isStatic ? jsonValue("") : jsonValue(config.num("min_instances")),
+        maxInstances: isStatic ? jsonValue("") : jsonValue(config.num("max_instances")),
+        targetCpuUtilization: fractionToPercent(config.get("target_cpu_utilization")),
+        targetMemoryUtilization: fractionToPercent(config.get("target_memory_utilization")),
+        cooldownMinutes: isStatic ? jsonValue("") : (cooldown > 0 ? jsonValue(cooldown) : jsonValue("")),
+        activeResourcesCount: activeVal.kind() == "number" ? activeVal : jsonValue(""),
+        vpcUuid: template.text("vpc_uuid"),
+        createdAt
+    }
+    return makeInstance(
+        accountId,
+        "autoscale-pool",
+        id,
+        p.text("name"),
+        fields,
+        Json {
+            __template__: template.encode(),
+            __utilization__: util.encode()
+        },
+        createdAt,
+        p.text("updated_at"),
+        ""
+    )
+}
+
+export func listDoServiceResources(cfg: Json, http: HttpHostServices, typeId: string, accountId: string) Json {
+    if typeId == "load-balancer" {
+        res := doGetAll(cfg, http, "/load_balancers", "load_balancers", Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for lb in res.rows("items") { out.push(mapLoadBalancer(lb, accountId)) }
+        return Json { ok: true, handled: true, items: out }
+    }
+    if typeId == "firewall" {
+        res := doGetAll(cfg, http, "/firewalls", "firewalls", Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for fw in res.rows("items") { out.push(mapFirewall(fw, accountId)) }
+        return Json { ok: true, handled: true, items: out }
+    }
+    if typeId == "certificate" {
+        res := doGetAll(cfg, http, "/certificates", "certificates", Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for c in res.rows("items") { out.push(mapCertificate(c, accountId)) }
+        return Json { ok: true, handled: true, items: out }
+    }
+    if typeId == "cdn-endpoint" {
+        res := doGetAll(cfg, http, "/cdn/endpoints", "endpoints", Json {})
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for e in res.rows("items") { out.push(mapCdnEndpoint(e, accountId)) }
+        return Json { ok: true, handled: true, items: out }
+    }
+    if typeId == "uptime-check" {
+        res := orEmptyWhenAbsent(doGetAll(cfg, http, "/uptime/checks", "checks", Json {}))
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for c in res.rows("items") { out.push(mapUptimeCheck(c, accountId)) }
+        return Json { ok: true, handled: true, items: out }
+    }
+    if typeId == "vpc-nat-gateway" {
+        res := orEmptyWhenAbsent(doGetAll(cfg, http, "/vpc_nat_gateways", "vpc_nat_gateways", Json {}))
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for g in res.rows("items") { out.push(mapVpcNatGateway(g, accountId)) }
+        return Json { ok: true, handled: true, items: out }
+    }
+    if typeId == "vpc-peering" {
+        res := orEmptyWhenAbsent(doGetAll(cfg, http, "/vpc_peerings", "vpc_peerings", Json {}))
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for p in res.rows("items") { out.push(mapVpcPeering(p, accountId)) }
+        return Json { ok: true, handled: true, items: out }
+    }
+    if typeId == "app" {
+        res := doGetAll(cfg, http, "/apps", "apps", Json { query: Json { with_projects: true } })
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for a in res.rows("items") { out.push(mapApp(a, accountId)) }
+        return Json { ok: true, handled: true, items: out }
+    }
+    if typeId == "autoscale-pool" {
+        res := orEmptyWhenAbsent(doGetAll(cfg, http, "/droplets/autoscale", "autoscale_pools", Json {}))
+        if !res.flag("ok") { return res }
+        var out: Json[] = []
+        for p in res.rows("items") { out.push(mapAutoscalePool(p, accountId)) }
+        return Json { ok: true, handled: true, items: out }
+    }
+    return Json { ok: true, handled: false, items: [] }
+}

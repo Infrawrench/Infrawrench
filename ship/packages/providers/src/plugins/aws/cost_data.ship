@@ -1,0 +1,906 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import {
+    trim, join, len, substring, contains, startsWith, endsWith, toLower
+} from "std/str"
+import { max, finite, parseNumber } from "std/math"
+import { utcMillis, isoFromMillis } from "std/time"
+import { testPattern, findMatches } from "std/regex"
+import { dict, Dict, includes } from "std/collections"
+import { credsFor, jsonCall } from "./transport"
+
+// ---------------------------------------------------------------------------
+// Cost Explorer constants & record-type mapping (from cost-data.ts)
+// ---------------------------------------------------------------------------
+
+const CE_METRICS = ["UnblendedCost", "AmortizedCost"]
+
+export const AWS_ON_DEMAND_RECORD_TYPES = ["Usage"]
+export const AWS_COVERED_RECORD_TYPES = ["DiscountedUsage", "SavingsPlanCoveredUsage"]
+export const AWS_SAVINGS_PLAN_COVERED_RECORD_TYPES = ["SavingsPlanCoveredUsage"]
+export const AWS_USAGE_RECORD_TYPES = ["Usage", "DiscountedUsage", "SavingsPlanCoveredUsage"]
+
+export const AWS_RI_UTILIZATION_SERVICES = [
+    "Amazon Elastic Compute Cloud - Compute",
+    "Amazon Relational Database Service",
+    "Amazon ElastiCache",
+    "Amazon Redshift",
+    "Amazon Elasticsearch Service",
+    "Amazon OpenSearch Service"
+]
+
+const RI_RATIO_MIN = 1
+const RI_RATIO_MAX = 20
+
+func recordTypeKey(raw: string) string {
+    matches := findMatches("[a-z0-9]+", "", toLower(raw)).list()
+    var parts: string[] = []
+    for m in matches {
+        items := m.list()
+        if items.length > 0 && items[0].asText() != "" {
+            parts.push(items[0].asText())
+        }
+    }
+    return join(parts, "")
+}
+
+export func mapAwsRecordType(raw: string) string {
+    k := recordTypeKey(raw)
+    if k == "usage" { return "usage" }
+    if k == "discountedusage" || k == "reservationappliedusage" || k == "savingsplancoveredusage" {
+        return "commitment_covered_usage"
+    }
+    if k == "rifee" || k == "recurringreservationfee" || k == "fee" ||
+        k == "upfrontreservationfee" || k == "savingsplanupfrontfee" || k == "savingsplanrecurringfee" {
+        return "commitment_fee"
+    }
+    if k == "savingsplannegation" { return "commitment_discount" }
+    if k == "credit" { return "credit" }
+    if k == "refund" { return "refund" }
+    if k == "tax" { return "tax" }
+    if k == "support" || k == "supportfee" { return "support" }
+    return "other"
+}
+
+func normalizeCeRegion(raw: string) string {
+    if raw == "" || raw == "NoRegion" || raw == "global" { return "" }
+    return raw
+}
+
+func metricAmount(metric: Json) number {
+    if metric.kind() != "object" { return 0 }
+    raw := trim(metric.text("Amount"))
+    if raw == "" { return 0 }
+    n := parseNumber(raw)
+    return finite(n) ? n : 0
+}
+
+func metricReported(metric: Json) bool {
+    if metric.kind() != "object" { return false }
+    amtVal := metric.get("Amount")
+    if !amtVal.exists() || !amtVal.present() { return false }
+    if amtVal.kind() == "number" { return finite(amtVal.asNum()) }
+    raw := trim(amtVal.asText())
+    if raw == "" { return false }
+    return finite(parseNumber(raw))
+}
+
+func addDay(day: string) string {
+    if len(day) < 10 { return day }
+    y := parseNumber(substring(day, 0, 4))
+    m := parseNumber(substring(day, 5, 7))
+    d := parseNumber(substring(day, 8, 10))
+    if !finite(y) || !finite(m) || !finite(d) { return day }
+    return substring(isoFromMillis(utcMillis(y, m, d) + 86400000), 0, 10)
+}
+
+// ---------------------------------------------------------------------------
+// Cost Explorer RPC helpers
+// ---------------------------------------------------------------------------
+
+func ceCall(creds: Json, http: HttpHostServices, action: string, body: Json) Json {
+    return jsonCall(
+        credsFor(creds, "us-east-1"),
+        http,
+        "ce",
+        "AWSInsightsIndexService." + action,
+        body
+    )
+}
+
+func collectCeGroups(
+    creds: Json,
+    http: HttpHostServices,
+    timePeriod: Json,
+    groupBy: Json[],
+    filterObj: Json
+) Json {
+    var groups: Json[] = []
+    var nextPageToken = ""
+    for true {
+        var body = Json {
+            TimePeriod: timePeriod,
+            Granularity: "DAILY",
+            Metrics: jsonValue(CE_METRICS),
+            GroupBy: jsonValue(groupBy)
+        }
+        if filterObj.kind() == "object" {
+            body = body.set("Filter", filterObj)
+        }
+        if nextPageToken != "" {
+            body = body.set("NextPageToken", jsonValue(nextPageToken))
+        }
+        res := ceCall(creds, http, "GetCostAndUsage", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        for result in data.rows("ResultsByTime") {
+            day := result.get("TimePeriod").text("Start")
+            if day == "" { continue }
+            for grp in result.rows("Groups") {
+                metrics := grp.get("Metrics")
+                unblendedMetric := metrics.get("UnblendedCost")
+                amortizedMetric := metrics.get("AmortizedCost")
+                var curr = unblendedMetric.text("Unit")
+                if curr == "" { curr = amortizedMetric.text("Unit") }
+                if curr == "" { curr = "USD" }
+                groups.push(Json {
+                    date: day,
+                    keys: grp.get("Keys"),
+                    unblended: metricAmount(unblendedMetric),
+                    amortized: metricAmount(amortizedMetric),
+                    amortizedReported: metricReported(amortizedMetric),
+                    currency: curr
+                })
+            }
+        }
+        nextPageToken = data.text("NextPageToken")
+        if nextPageToken == "" { break }
+    }
+    return Json { ok: true, groups: jsonValue(groups) }
+}
+
+func riOnDemandCostByDay(creds: Json, http: HttpHostServices, timePeriod: Json, service: string) Json {
+    byDay := dict<number>()
+    var nextPageToken = ""
+    for true {
+        var body = Json {
+            TimePeriod: timePeriod,
+            Granularity: "DAILY",
+            Filter: Json {
+                Dimensions: Json { Key: "SERVICE", Values: jsonValue([service]) }
+            }
+        }
+        if nextPageToken != "" {
+            body = body.set("NextPageToken", jsonValue(nextPageToken))
+        }
+        res := ceCall(creds, http, "GetReservationUtilization", body)
+        if !res.flag("ok") { return res }
+        data := res.get("data")
+        for u in data.rows("UtilizationsByTime") {
+            day := u.get("TimePeriod").text("Start")
+            totalObj := u.get("Total")
+            rawCost := trim(totalObj.text("OnDemandCostOfRIHoursUsed"))
+            if day == "" || rawCost == "" { continue }
+            n := parseNumber(rawCost)
+            if finite(n) {
+                byDay.put(day, byDay.getOr(day, 0) + n)
+            }
+        }
+        nextPageToken = data.text("NextPageToken")
+        if nextPageToken == "" { break }
+    }
+    var out = Json {}
+    for k in byDay.keys() {
+        out = out.set(k, jsonValue(byDay.getOr(k, 0)))
+    }
+    return Json { ok: true, data: out }
+}
+
+// ---------------------------------------------------------------------------
+// Bucket accumulation & commitment blending
+// ---------------------------------------------------------------------------
+
+func bucketKey(date: string, service: string, region: string, chargeType: string, currency: string) string {
+    return date + "\u0000" + service + "\u0000" + region + "\u0000" + chargeType + "\u0000" + currency
+}
+
+func awsCellKey(date: string, service: string, region: string, currency: string) string {
+    return date + "\u0000" + service + "\u0000" + region + "\u0000" + currency
+}
+
+func awsServiceDayKey(service: string, date: string) string {
+    return service + "\u0000" + date
+}
+
+func addBucket(bucketMap: Dict<Json>, keyOrder: string[], bucket: Json) void {
+    key := bucketKey(
+        bucket.text("date"),
+        bucket.text("service"),
+        bucket.text("region"),
+        bucket.text("chargeType"),
+        bucket.text("currency")
+    )
+    if bucketMap.has(key) {
+        existing := bucketMap.getOr(key, Json {})
+        var next = existing.set("amount", jsonValue(existing.num("amount") + bucket.num("amount")))
+        next = next.set("amortizedAmount", jsonValue(existing.num("amortizedAmount") + bucket.num("amortizedAmount")))
+        next = next.set("amortizedReported", jsonValue(existing.flag("amortizedReported") || bucket.flag("amortizedReported")))
+        bucketMap.put(key, next)
+        return
+    }
+    bucketMap.put(key, bucket)
+    keyOrder.push(key)
+}
+
+func effectiveAmount(bucket: Json) number {
+    return bucket.flag("amortizedReported") ? bucket.num("amortizedAmount") : bucket.num("amount")
+}
+
+func allocateProportionally(total: number, weights: number[]) Json {
+    if !finite(total) { return jsonValue(null) }
+    var totalWeight = 0
+    var lastIdx = -1
+    var i = 0
+    for i < weights.length {
+        w := weights[i]
+        if !finite(w) || w < 0 { return jsonValue(null) }
+        totalWeight = totalWeight + w
+        if w > 0 { lastIdx = i }
+        i = i + 1
+    }
+    if lastIdx < 0 || totalWeight <= 0 { return jsonValue(null) }
+    var shares: Json[] = []
+    var j = 0
+    for j < weights.length {
+        shares.push(jsonValue(0))
+        j = j + 1
+    }
+    var assigned = 0
+    var k = 0
+    for k < weights.length {
+        if k != lastIdx {
+            share := (weights[k] / totalWeight) * total
+            shares[k] = jsonValue(share)
+            assigned = assigned + share
+        }
+        k = k + 1
+    }
+    shares[lastIdx] = jsonValue(total - assigned)
+    return jsonValue(shares)
+}
+
+export func blendCommitmentPools(members: Json[]) Json[] {
+    pools := dict<Json>()
+    var poolOrder: string[] = []
+    var i = 0
+    for i < members.length {
+        m := members[i]
+        if m.kind() == "object" {
+            poolKey := m.text("pool")
+            if !pools.has(poolKey) {
+                pools.put(poolKey, jsonValue([jsonValue(i)]))
+                poolOrder.push(poolKey)
+            } else {
+                var idxList = pools.getOr(poolKey, jsonValue([])).list()
+                idxList.push(jsonValue(i))
+                pools.put(poolKey, jsonValue(idxList))
+            }
+        }
+        i = i + 1
+    }
+
+    var out: Json[] = []
+    var z = 0
+    for z < members.length {
+        out.push(jsonValue(null))
+        z = z + 1
+    }
+
+    for poolKey in poolOrder {
+        idxList := pools.getOr(poolKey, jsonValue([])).list()
+        var hasCovered = false
+        var validPool = true
+        var totalEff = 0
+        var weights: number[] = []
+        for idxVal in idxList {
+            m := members[idxVal.asNum()]
+            if m.flag("covered") { hasCovered = true }
+            wVal := m.get("weight")
+            effVal := m.get("effective")
+            if wVal.kind() != "number" || effVal.kind() != "number" || !finite(effVal.asNum()) || effVal.asNum() < 0 {
+                validPool = false
+                break
+            }
+            totalEff = totalEff + effVal.asNum()
+            weights.push(wVal.asNum())
+        }
+        if !hasCovered || !validPool { continue }
+        sharesVal := allocateProportionally(totalEff, weights)
+        if sharesVal.kind() != "array" { continue }
+        shares := sharesVal.list()
+        var j = 0
+        for j < idxList.length {
+            memberIdx := idxList[j].asNum()
+            out[memberIdx] = shares[j]
+            j = j + 1
+        }
+    }
+    return out
+}
+
+func computeCommitmentPricing(
+    creds: Json,
+    http: HttpHostServices,
+    timePeriod: Json,
+    buckets: Json[]
+) Json {
+    var hasCovered = false
+    for b in buckets {
+        if b.text("chargeType") == "commitment_covered_usage" {
+            hasCovered = true
+            break
+        }
+    }
+    if !hasCovered { return jsonValue(null) }
+
+    spRes := collectCeGroups(
+        creds,
+        http,
+        timePeriod,
+        [
+            Json { Type: "DIMENSION", Key: "SERVICE" },
+            Json { Type: "DIMENSION", Key: "REGION" }
+        ],
+        Json {
+            Dimensions: Json {
+                Key: "RECORD_TYPE",
+                Values: jsonValue(AWS_SAVINGS_PLAN_COVERED_RECORD_TYPES)
+            }
+        }
+    )
+    if !spRes.flag("ok") { return jsonValue(null) }
+
+    spCells := dict<Json>()
+    for grp in spRes.rows("groups") {
+        keys := grp.rows("keys")
+        svc := keys.length > 0 ? keys[0].asText() : ""
+        reg := keys.length > 1 ? normalizeCeRegion(keys[1].asText()) : ""
+        cellKey := awsCellKey(grp.text("date"), svc, reg, grp.text("currency"))
+        cur := spCells.getOr(cellKey, Json { onDemand: 0, effective: 0 })
+        effAdd := grp.flag("amortizedReported") ? grp.num("amortized") : grp.num("unblended")
+        spCells.put(cellKey, Json {
+            onDemand: cur.num("onDemand") + grp.num("unblended"),
+            effective: cur.num("effective") + effAdd
+        })
+    }
+
+    riServices := dict<bool>()
+    for b in buckets {
+        if b.text("chargeType") != "commitment_covered_usage" { continue }
+        cellKey := awsCellKey(b.text("date"), b.text("service"), b.text("region"), b.text("currency"))
+        spEff := spCells.has(cellKey) ? spCells.getOr(cellKey, Json {}).num("effective") : 0
+        if effectiveAmount(b) - spEff > 0.000000001 {
+            riServices.put(b.text("service"), true)
+        }
+    }
+
+    riOnDemand := dict<number>()
+    for svc in riServices.keys() {
+        if !includes(AWS_RI_UTILIZATION_SERVICES, svc) { continue }
+        utilRes := riOnDemandCostByDay(creds, http, timePeriod, svc)
+        if !utilRes.flag("ok") { continue }
+        dayObj := utilRes.get("data")
+        for day in dayObj.keys() {
+            riOnDemand.put(awsServiceDayKey(svc, day), dayObj.num(day))
+        }
+    }
+
+    // RI effective cost per service-day
+    riEffective := dict<number>()
+    for b in buckets {
+        if b.text("chargeType") != "commitment_covered_usage" { continue }
+        cellKey := awsCellKey(b.text("date"), b.text("service"), b.text("region"), b.text("currency"))
+        spEff := spCells.has(cellKey) ? spCells.getOr(cellKey, Json {}).num("effective") : 0
+        riPart := max(0, effectiveAmount(b) - spEff)
+        sdKey := awsServiceDayKey(b.text("service"), b.text("date"))
+        riEffective.put(sdKey, riEffective.getOr(sdKey, 0) + riPart)
+    }
+
+    var coveredWeights: Json[] = []
+    var blendMembers: Json[] = []
+    var i = 0
+    for i < buckets.length {
+        b := buckets[i]
+        ct := b.text("chargeType")
+        pool := b.text("date") + "\u0000" + b.text("currency") + "\u0000" + b.text("service")
+        if ct == "usage" {
+            coveredWeights.push(jsonValue(null))
+            blendMembers.push(Json {
+                pool,
+                effective: effectiveAmount(b),
+                weight: b.num("amount"),
+                covered: false
+            })
+        } else if ct == "commitment_covered_usage" {
+            cellKey := awsCellKey(b.text("date"), b.text("service"), b.text("region"), b.text("currency"))
+            spCell := spCells.getOr(cellKey, Json { onDemand: 0, effective: 0 })
+            riPart := max(0, effectiveAmount(b) - spCell.num("effective"))
+            var weightVal = jsonValue(spCell.num("onDemand"))
+            if riPart > 0.000000001 {
+                sdKey := awsServiceDayKey(b.text("service"), b.text("date"))
+                if riOnDemand.has(sdKey) {
+                    od := riOnDemand.getOr(sdKey, 0)
+                    eff := riEffective.getOr(sdKey, 0)
+                    if eff > 0 {
+                        ratio := od / eff
+                        if finite(ratio) && ratio >= RI_RATIO_MIN && ratio <= RI_RATIO_MAX {
+                            weightVal = jsonValue(spCell.num("onDemand") + riPart * ratio)
+                        } else {
+                            weightVal = jsonValue(null)
+                        }
+                    } else {
+                        weightVal = jsonValue(null)
+                    }
+                } else {
+                    weightVal = jsonValue(null)
+                }
+            }
+            coveredWeights.push(weightVal)
+            blendMembers.push(Json {
+                pool,
+                effective: effectiveAmount(b),
+                weight: weightVal,
+                covered: true
+            })
+        } else {
+            coveredWeights.push(jsonValue(null))
+            blendMembers.push(jsonValue(null))
+        }
+        i = i + 1
+    }
+
+    blended := blendCommitmentPools(blendMembers)
+    return Json {
+        blended: jsonValue(blended),
+        onDemand: jsonValue(coveredWeights)
+    }
+}
+
+func bucketsToRows(buckets: Json[], pricing: Json) Json[] {
+    hasPricing := pricing.kind() == "object"
+    blendedList := hasPricing ? pricing.rows("blended") : []
+    onDemandList := hasPricing ? pricing.rows("onDemand") : []
+    var rows: Json[] = []
+    var i = 0
+    for i < buckets.length {
+        b := buckets[i]
+        var row = Json {
+            date: b.text("date"),
+            service: b.text("service"),
+            region: b.text("region"),
+            currency: b.text("currency"),
+            amount: b.num("amount"),
+            chargeType: b.text("chargeType")
+        }
+        if b.flag("amortizedReported") {
+            row = row.set("amortizedAmount", jsonValue(b.num("amortizedAmount")))
+        }
+        if b.flag("onDemand") {
+            row = row.set("listAmount", jsonValue(b.num("amount")))
+        }
+        if hasPricing && i < blendedList.length && blendedList[i].kind() == "number" {
+            row = row.set("blendedAmount", blendedList[i])
+        }
+        if hasPricing && i < onDemandList.length && onDemandList[i].kind() == "number" {
+            row = row.set("onDemandAmount", onDemandList[i])
+        }
+        rows.push(row)
+        i = i + 1
+    }
+    return rows
+}
+
+func isValidationError(errRes: Json) bool {
+    msg := errRes.text("code") + " " + errRes.text("error")
+    return testPattern("ValidationException", "i", msg)
+}
+
+func fetchUnattributed(creds: Json, http: HttpHostServices, timePeriod: Json) Json {
+    res := collectCeGroups(
+        creds,
+        http,
+        timePeriod,
+        [
+            Json { Type: "DIMENSION", Key: "SERVICE" },
+            Json { Type: "DIMENSION", Key: "REGION" }
+        ],
+        jsonValue(null)
+    )
+    if !res.flag("ok") { return res }
+    bucketMap := dict<Json>()
+    var keyOrder: string[] = []
+    for grp in res.rows("groups") {
+        if grp.num("unblended") == 0 && grp.num("amortized") == 0 { continue }
+        keys := grp.rows("keys")
+        svc := keys.length > 0 ? keys[0].asText() : ""
+        reg := keys.length > 1 ? normalizeCeRegion(keys[1].asText()) : ""
+        addBucket(bucketMap, keyOrder, Json {
+            date: grp.text("date"),
+            service: svc,
+            region: reg,
+            chargeType: "usage",
+            currency: grp.text("currency"),
+            amount: grp.num("unblended"),
+            amortizedAmount: grp.num("amortized"),
+            amortizedReported: grp.flag("amortizedReported"),
+            onDemand: false
+        })
+    }
+    var buckets: Json[] = []
+    for k in keyOrder {
+        buckets.push(bucketMap.getOr(k, Json {}))
+    }
+    rows := bucketsToRows(buckets, jsonValue(null))
+    return Json {
+        ok: true,
+        rows: jsonValue(rows),
+        degraded: true,
+        result: Json { rows: jsonValue(rows), degraded: true }
+    }
+}
+
+export func fetchAwsCostData(creds: Json, http: HttpHostServices, timeRange: Json) Json {
+    fromDate := timeRange.text("fromDate")
+    toDate := timeRange.text("toDate")
+    timePeriod := Json {
+        Start: fromDate,
+        End: addDay(toDate)
+    }
+    consumptionGroupBy := [
+        Json { Type: "DIMENSION", Key: "SERVICE" },
+        Json { Type: "DIMENSION", Key: "REGION" }
+    ]
+    usageFilter := Json {
+        Dimensions: Json {
+            Key: "RECORD_TYPE",
+            Values: jsonValue(AWS_USAGE_RECORD_TYPES)
+        }
+    }
+
+    bucketMap := dict<Json>()
+    var keyOrder: string[] = []
+    nonUsageServices := dict<Json>()
+
+    // Pass 1a: on-demand consumption
+    pass1a := collectCeGroups(
+        creds,
+        http,
+        timePeriod,
+        consumptionGroupBy,
+        Json {
+            Dimensions: Json {
+                Key: "RECORD_TYPE",
+                Values: jsonValue(AWS_ON_DEMAND_RECORD_TYPES)
+            }
+        }
+    )
+    if !pass1a.flag("ok") {
+        if isValidationError(pass1a) { return fetchUnattributed(creds, http, timePeriod) }
+        return pass1a
+    }
+    for grp in pass1a.rows("groups") {
+        keys := grp.rows("keys")
+        svc := keys.length > 0 ? keys[0].asText() : ""
+        reg := keys.length > 1 ? normalizeCeRegion(keys[1].asText()) : ""
+        addBucket(bucketMap, keyOrder, Json {
+            date: grp.text("date"),
+            service: svc,
+            region: reg,
+            chargeType: "usage",
+            currency: grp.text("currency"),
+            amount: grp.num("unblended"),
+            amortizedAmount: grp.num("amortized"),
+            amortizedReported: grp.flag("amortizedReported"),
+            onDemand: true
+        })
+    }
+
+    // Pass 1b: commitment-covered consumption
+    pass1b := collectCeGroups(
+        creds,
+        http,
+        timePeriod,
+        consumptionGroupBy,
+        Json {
+            Dimensions: Json {
+                Key: "RECORD_TYPE",
+                Values: jsonValue(AWS_COVERED_RECORD_TYPES)
+            }
+        }
+    )
+    if !pass1b.flag("ok") {
+        if isValidationError(pass1b) { return fetchUnattributed(creds, http, timePeriod) }
+        return pass1b
+    }
+    for grp in pass1b.rows("groups") {
+        keys := grp.rows("keys")
+        svc := keys.length > 0 ? keys[0].asText() : ""
+        reg := keys.length > 1 ? normalizeCeRegion(keys[1].asText()) : ""
+        addBucket(bucketMap, keyOrder, Json {
+            date: grp.text("date"),
+            service: svc,
+            region: reg,
+            chargeType: "commitment_covered_usage",
+            currency: grp.text("currency"),
+            amount: grp.num("unblended"),
+            amortizedAmount: grp.num("amortized"),
+            amortizedReported: grp.flag("amortizedReported"),
+            onDemand: false
+        })
+    }
+
+    // Pass 2: everything else (exact complement of 1a U 1b)
+    pass2 := collectCeGroups(
+        creds,
+        http,
+        timePeriod,
+        [
+            Json { Type: "DIMENSION", Key: "SERVICE" },
+            Json { Type: "DIMENSION", Key: "RECORD_TYPE" }
+        ],
+        Json { Not: usageFilter }
+    )
+    if !pass2.flag("ok") {
+        if isValidationError(pass2) { return fetchUnattributed(creds, http, timePeriod) }
+        return pass2
+    }
+    for grp in pass2.rows("groups") {
+        keys := grp.rows("keys")
+        svc := keys.length > 0 ? keys[0].asText() : ""
+        recType := keys.length > 1 ? keys[1].asText() : ""
+        curr := grp.text("currency")
+        day := grp.text("date")
+        addBucket(bucketMap, keyOrder, Json {
+            date: day,
+            service: svc,
+            region: "",
+            chargeType: mapAwsRecordType(recType),
+            currency: curr,
+            amount: grp.num("unblended"),
+            amortizedAmount: grp.num("amortized"),
+            amortizedReported: grp.flag("amortizedReported"),
+            onDemand: false
+        })
+        nuKey := day + "\u0000" + svc + "\u0000" + curr
+        if !nonUsageServices.has(nuKey) {
+            nonUsageServices.put(nuKey, Json { date: day, service: svc, currency: curr })
+        }
+    }
+
+    // Zero-amount tombstones for non-usage services with no no-region usage row
+    for nuKey in nonUsageServices.keys() {
+        nu := nonUsageServices.getOr(nuKey, Json {})
+        idKey := bucketKey(nu.text("date"), nu.text("service"), "", "usage", nu.text("currency"))
+        if bucketMap.has(idKey) { continue }
+        addBucket(bucketMap, keyOrder, Json {
+            date: nu.text("date"),
+            service: nu.text("service"),
+            region: "",
+            chargeType: "usage",
+            currency: nu.text("currency"),
+            amount: 0,
+            amortizedAmount: 0,
+            amortizedReported: false,
+            onDemand: false
+        })
+    }
+
+    var buckets: Json[] = []
+    for k in keyOrder {
+        buckets.push(bucketMap.getOr(k, Json {}))
+    }
+
+    pricing := computeCommitmentPricing(creds, http, timePeriod, buckets)
+    rows := bucketsToRows(buckets, pricing)
+    return Json {
+        ok: true,
+        rows: jsonValue(rows),
+        degraded: false,
+        result: Json { rows: jsonValue(rows) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended support helpers & billed charges (from extended-support.ts)
+// ---------------------------------------------------------------------------
+
+export func rdsInstanceClassVcpus(instanceClass: string) Json {
+    m := findMatches("^db\\.([a-z0-9-]+)\\.([a-z0-9]+)$", "i", trim(instanceClass)).list()
+    if m.length == 0 || m[0].list().length < 3 { return jsonValue(null) }
+    family := toLower(m[0].list()[1].asText())
+    size := toLower(m[0].list()[2].asText())
+    if size == "micro" || size == "small" {
+        return jsonValue(startsWith(family, "t2") ? 1 : 2)
+    }
+    if size == "medium" {
+        return jsonValue(startsWith(family, "t") ? 2 : 1)
+    }
+    if size == "large" { return jsonValue(2) }
+    if size == "xlarge" { return jsonValue(4) }
+    mult := findMatches("^(\\d+)xlarge$", "", size).list()
+    if mult.length > 0 && mult[0].list().length >= 2 {
+        n := parseNumber(mult[0].list()[1].asText())
+        if finite(n) { return jsonValue(n * 4) }
+    }
+    return jsonValue(null)
+}
+
+export func openSearchNormalizedUnits(instanceType: string, count: number) Json {
+    if !(count > 0) { return jsonValue(null) }
+    m := findMatches("^[a-z0-9-]+\\.([a-z0-9]+)\\.(search|elasticsearch)$", "i", trim(instanceType)).list()
+    if m.length == 0 || m[0].list().length < 2 { return jsonValue(null) }
+    size := toLower(m[0].list()[1].asText())
+    mult := findMatches("^(\\d+)xlarge$", "", size).list()
+    if mult.length > 0 && mult[0].list().length >= 2 {
+        n := parseNumber(mult[0].list()[1].asText())
+        if finite(n) { return jsonValue(n * 8 * count) }
+    }
+    if size == "nano" { return jsonValue(0.25 * count) }
+    if size == "micro" { return jsonValue(0.5 * count) }
+    if size == "small" { return jsonValue(1 * count) }
+    if size == "medium" { return jsonValue(2 * count) }
+    if size == "large" { return jsonValue(4 * count) }
+    if size == "xlarge" { return jsonValue(8 * count) }
+    return jsonValue(null)
+}
+
+export func classifyExtendedSupportUsageType(usageType: string) Json {
+    if testPattern("AmazonEKS-Hours:extendedSupport$", "i", usageType) {
+        return Json { resourceTypeId: "eks-cluster" }
+    }
+    rds := findMatches("ExtendedSupport:(?:Yr1-Yr2|Yr3):(ASv2:)?([A-Za-z]+)([0-9.]+)$", "", usageType).list()
+    if rds.length == 0 || rds[0].list().length < 4 {
+        return Json {}
+    }
+    engineToken := toLower(rds[0].list()[2].asText())
+    version := rds[0].list()[3].asText()
+    major := endsWith(version, ".0") ? substring(version, 0, len(version) - 2) : version
+    if engineToken == "mysql" {
+        relVer := contains(version, ".") ? version : version + ".0"
+        return Json {
+            resourceTypeId: "rds-instance",
+            engine: "mysql",
+            releaseId: "mysql-" + relVer
+        }
+    }
+    if engineToken == "postgresql" {
+        return Json {
+            resourceTypeId: "rds-instance",
+            engine: "postgres",
+            releaseId: "postgres-" + major
+        }
+    }
+    if engineToken == "auroramysql" {
+        return Json {
+            resourceTypeId: "rds-instance",
+            engine: "aurora-mysql",
+            releaseId: "aurora-mysql-" + major
+        }
+    }
+    if engineToken == "aurorapostgresql" {
+        return Json {
+            resourceTypeId: "rds-instance",
+            engine: "aurora-postgresql",
+            releaseId: "aurora-postgresql-" + major
+        }
+    }
+    return Json {}
+}
+
+export func fetchAwsExtendedSupportCharges(creds: Json, http: HttpHostServices, timeRange: Json) Json {
+    startDay := timeRange.text("start") != "" ? timeRange.text("start") : timeRange.text("fromDate")
+    endDay := timeRange.text("end") != "" ? timeRange.text("end") : timeRange.text("toDate")
+    timePeriod := Json { Start: startDay, End: endDay }
+
+    usageTypeMap := dict<bool>()
+    var usageTypes: string[] = []
+    for searchStr in ["ExtendedSupport", "extendedSupport"] {
+        var token = ""
+        for true {
+            var body = Json {
+                TimePeriod: timePeriod,
+                Dimension: "USAGE_TYPE",
+                Context: "COST_AND_USAGE",
+                SearchString: searchStr
+            }
+            if token != "" {
+                body = body.set("NextPageToken", jsonValue(token))
+            }
+            pageRes := ceCall(creds, http, "GetDimensionValues", body)
+            if !pageRes.flag("ok") { return pageRes }
+            data := pageRes.get("data")
+            for v in data.rows("DimensionValues") {
+                val := v.text("Value")
+                if val != "" && testPattern("extendedsupport", "i", val) && !usageTypeMap.has(val) {
+                    usageTypeMap.put(val, true)
+                    usageTypes.push(val)
+                }
+            }
+            token = data.text("NextPageToken")
+            if token == "" { break }
+        }
+    }
+    if usageTypes.length == 0 {
+        return Json { ok: true, items: [] }
+    }
+
+    totals := dict<Json>()
+    var order: string[] = []
+    var token = ""
+    for true {
+        var body = Json {
+            TimePeriod: timePeriod,
+            Granularity: "MONTHLY",
+            Metrics: jsonValue(["UnblendedCost"]),
+            Filter: Json {
+                Dimensions: Json { Key: "USAGE_TYPE", Values: jsonValue(usageTypes) }
+            },
+            GroupBy: jsonValue([
+                Json { Type: "DIMENSION", Key: "REGION" },
+                Json { Type: "DIMENSION", Key: "USAGE_TYPE" }
+            ])
+        }
+        if token != "" {
+            body = body.set("NextPageToken", jsonValue(token))
+        }
+        pageRes := ceCall(creds, http, "GetCostAndUsage", body)
+        if !pageRes.flag("ok") { return pageRes }
+        data := pageRes.get("data")
+        for result in data.rows("ResultsByTime") {
+            for grp in result.rows("Groups") {
+                var keys = grp.rows("Keys")
+                if keys.length == 0 { keys = grp.rows("keys") }
+                region := keys.length > 0 ? keys[0].asText() : ""
+                usageType := keys.length > 1 ? keys[1].asText() : ""
+                metric := grp.get("Metrics").get("UnblendedCost")
+                amt := metricAmount(metric)
+                if usageType == "" || !finite(amt) || amt <= 0 { continue }
+                key := region + "\u0000" + usageType
+                if totals.has(key) {
+                    existing := totals.getOr(key, Json {})
+                    totals.put(key, existing.set("amount", jsonValue(existing.num("amount") + amt)))
+                    continue
+                }
+                classified := classifyExtendedSupportUsageType(usageType)
+                curr := metric.text("Unit") != "" ? metric.text("Unit") : "USD"
+                var charge = Json {
+                    lineItem: usageType,
+                    amount: amt,
+                    currency: curr
+                }
+                if classified.text("resourceTypeId") != "" {
+                    charge = charge.set("resourceTypeId", jsonValue(classified.text("resourceTypeId")))
+                }
+                if classified.text("releaseId") != "" {
+                    charge = charge.set("releaseId", jsonValue(classified.text("releaseId")))
+                }
+                if classified.text("engine") != "" {
+                    charge = charge.set("engine", jsonValue(classified.text("engine")))
+                }
+                if region != "" && region != "global" && region != "NoRegion" {
+                    charge = charge.set("region", jsonValue(region))
+                }
+                totals.put(key, charge)
+                order.push(key)
+            }
+        }
+        token = data.text("NextPageToken")
+        if token == "" { break }
+    }
+
+    var items: Json[] = []
+    for k in order {
+        items.push(totals.getOr(k, Json {}))
+    }
+    return Json { ok: true, items: jsonValue(items) }
+}

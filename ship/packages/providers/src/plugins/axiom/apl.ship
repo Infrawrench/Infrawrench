@@ -1,0 +1,185 @@
+import { jsonValue } from "std/json"
+import { startsWith, endsWith, replace, join, toLower } from "std/str"
+import { abs, max, finite } from "std/math"
+import { resolveUrl } from "std/url"
+import { isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { dict, sorted, slice } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { edgeQueryPost, isPersonalToken, legacyQueryPost } from "./api"
+
+export func queryBase(edgeUrl: string) string {
+    if edgeUrl == "" { return "" }
+    raw := startsWith(edgeUrl, "http") ? edgeUrl : "https://" + edgeUrl
+    parsed := resolveUrl(raw, "")
+    if parsed.kind() != "object" { return "" }
+    hostname := parsed.text("hostname")
+    if !endsWith(toLower(hostname), ".axiom.co") { return "" }
+    return "https://" + hostname
+}
+
+export func runApl(cfg: Json, httpService: HttpHostServices, apl: string, opts: Json) Json {
+    var body = Json { apl }
+    if opts.text("startTime") != "" {
+        body = body.set("startTime", jsonValue(opts.text("startTime")))
+    }
+    if opts.text("endTime") != "" {
+        body = body.set("endTime", jsonValue(opts.text("endTime")))
+    }
+    query := Json { format: "tabular" }
+    base := queryBase(opts.text("edgeUrl"))
+    if base != "" && !isPersonalToken(cfg.text("token")) {
+        return edgeQueryPost(cfg, httpService, base, "/query/_apl", query, body)
+    }
+    return legacyQueryPost(cfg, httpService, "/datasets/_apl", query, body)
+}
+
+export func tableRows(table: Json) Json[] {
+    if table.kind() != "object" { return [] }
+    fields := table.rows("fields")
+    cols := table.rows("columns")
+    var names: string[] = []
+    var fi = 0
+    for f in fields {
+        n := f.text("name")
+        names.push(n != "" ? n : "col" + fi)
+        fi = fi + 1
+    }
+    var rowCount = 0
+    for c in cols {
+        if c.kind() == "array" {
+            cLen := c.list().length
+            if cLen > rowCount { rowCount = cLen }
+        }
+    }
+    var rows: Json[] = []
+    var r = 0
+    for r < rowCount {
+        var row = Json {}
+        var ci = 0
+        for name in names {
+            if ci < cols.length && cols[ci].kind() == "array" {
+                cell := cols[ci].at(r)
+                if cell.exists() {
+                    row = row.set(name, cell)
+                }
+            }
+            ci = ci + 1
+        }
+        rows.push(row)
+        r = r + 1
+    }
+    return rows
+}
+
+export func firstRows(result: Json) Json[] {
+    if result.kind() != "object" { return [] }
+    for t in result.rows("tables") {
+        rows := tableRows(t)
+        if rows.length > 0 { return rows }
+    }
+    return []
+}
+
+func isTimeKey(k: string) bool {
+    if k == "_time" || k == "bin_auto__time" || k == "time" { return true }
+    return testPattern("time", "i", k)
+}
+
+export func rowsToSeries(rows: Json[], opts: Json) Json[] {
+    if rows.length == 0 { return [] }
+    sample := rows[0]
+    if sample.kind() != "object" { return [] }
+    keys := sample.keys()
+    var timeKey = ""
+    for k in keys {
+        if isTimeKey(k) {
+            timeKey = k
+            break
+        }
+    }
+    if timeKey == "" { return [] }
+
+    var numeric: string[] = []
+    var groupKeys: string[] = []
+    for k in keys {
+        if k == timeKey { continue }
+        var hasNum = false
+        for row in rows {
+            if row.get(k).kind() == "number" {
+                hasNum = true
+                break
+            }
+        }
+        if hasNum {
+            numeric.push(k)
+        } else {
+            groupKeys.push(k)
+        }
+    }
+
+    labelsOpt := opts.kind() == "object" ? opts.get("labels") : Json {}
+    unitsOpt := opts.kind() == "object" ? opts.get("units") : Json {}
+    maxGroups := opts.kind() == "object" && opts.get("maxGroups").kind() == "number" ? opts.num("maxGroups") : 8
+
+    seriesMap := dict<Json>()
+    for row in rows {
+        tMs := isoMillis(row.text(timeKey))
+        if !finite(tMs) { continue }
+        var gParts: string[] = []
+        for gk in groupKeys {
+            gv := row.get(gk)
+            if gv.present() && gv.asText() != "" {
+                gParts.push(gv.asText())
+            }
+        }
+        groupStr := join(gParts, ", ")
+        for nk in numeric {
+            nv := row.get(nk)
+            if nv.kind() != "number" { continue }
+            val := nv.asNum()
+            if !finite(val) { continue }
+            baseLabel := labelsOpt.kind() == "object" && labelsOpt.text(nk) != "" ? labelsOpt.text(nk) : nk
+            label := groupStr != "" ? baseLabel + " (" + groupStr + ")" : baseLabel
+            unit := unitsOpt.kind() == "object" ? unitsOpt.text(nk) : ""
+            cur := seriesMap.getOr(label, Json { label, total: 0, unit, points: [] })
+            var pts = cur.rows("points")
+            pts.push(Json { timestamp: tMs, value: val })
+            seriesMap.put(label, Json {
+                label,
+                total: cur.num("total") + abs(val),
+                unit: cur.text("unit"),
+                points: pts
+            })
+        }
+    }
+
+    var entries: Json[] = []
+    for k in seriesMap.keys() {
+        entries.push(seriesMap.getOr(k, Json {}))
+    }
+    sortedEntries := sorted(entries, (a: Json, b: Json) => b.num("total") - a.num("total"))
+    maxCount := maxGroups * max(1, numeric.length)
+    limited := sortedEntries.length > maxCount ? slice(sortedEntries, 0, maxCount) : sortedEntries
+
+    var out: Json[] = []
+    for e in limited {
+        sortedPts := sorted(e.rows("points"), (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+        var item = Json { label: e.text("label"), points: sortedPts }
+        if e.text("unit") != "" {
+            item = item.set("unit", jsonValue(e.text("unit")))
+        }
+        out.push(item)
+    }
+    return out
+}
+
+export func aplDataset(name: string) string {
+    escaped := replace(replace(name, "\\", "\\\\"), "'", "\\'")
+    return "['" + escaped + "']"
+}
+
+export func aplString(value: string) string {
+    escaped := replace(replace(value, "\\", "\\\\"), "\"", "\\\"")
+    return "\"" + escaped + "\""
+}

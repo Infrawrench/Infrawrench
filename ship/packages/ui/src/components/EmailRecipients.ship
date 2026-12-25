@@ -1,0 +1,182 @@
+import { testPattern } from "std/regex"
+import { jsonField, jsonSubArray, jsonQuote } from "std/json"
+import { trim, splitOrEmpty, toLower } from "std/str"
+
+func addRecipient(entries: string[], id: string, label: string, kind: string) string[] {
+    var result: string[] = []
+    for item in entries { result.push(item) }
+    result.push("{\"id\":" + jsonQuote(id) + ",\"label\":" + jsonQuote(label) + ",\"kind\":" + jsonQuote(kind) + "}")
+    return result
+}
+
+func removeRecipient(entries: string[], target: string) string[] {
+    var result: string[] = []
+    for item in entries { if item != target { result.push(item) } }
+    return result
+}
+
+export func recipientList(entries: string[], members: bool) string[] {
+    var result: string[] = []
+    for item in entries {
+        if (jsonField(item,"kind") == "member") == members { result.push(jsonQuote(jsonField(item,"id"))) }
+    }
+    return result
+}
+
+func availableRecipients(options: string, entries: string[]) string[] {
+    var available: string[] = []
+    for member in jsonSubArray(options,"members") {
+        var present = false
+        for item in entries {
+            if jsonField(item,"id") == jsonField(member,"userId") { present = true }
+        }
+        if !present { available.push(member) }
+    }
+    return available
+}
+
+func addressIssue(options: string, address: string) string {
+    if address.length > 320 || !testPattern("^[^\\s@,;<>\"]+@[^\\s@,;<>\".]+(\\.[^\\s@,;<>\".]+)+$","",address) {
+        return "That doesn't look like an email address."
+    }
+    parts := splitOrEmpty(address,"@")
+    settings := jsonField(options,"settings")
+    if jsonField(settings,"externalPolicy") == "any" { return "" }
+    for domain in jsonSubArray(options,"memberDomains") { if domain == jsonQuote(parts[1]) { return "" } }
+    for domain in jsonSubArray(settings,"allowedDomains") { if domain == jsonQuote(parts[1]) { return "" } }
+    return "This organization only allows alert email to its own domains. An admin can allow another domain in Settings → Notifications → Email."
+}
+
+func recipientDomains(options: string) string {
+    settings := jsonField(options,"settings")
+    if jsonField(settings,"externalPolicy") != "member-domains" { return "" }
+    var result = ""
+    var seen: string[] = []
+    for group in [options,settings] {
+        for raw in jsonSubArray(group,group == options ? "memberDomains" : "allowedDomains") {
+            domain := jsonField("{\"domain\":" + raw + "}","domain")
+            var present = false
+            for previous in seen { if previous == domain { present = true } }
+            if !present && domain != "" {
+                seen.push(domain)
+                result = result + (result == "" ? "" : ", ") + domain
+            }
+        }
+    }
+    return result
+}
+
+func RecipientChip(entry: string, options: string, remove: () => void) {
+    id := jsonField(entry,"id")
+    member := jsonField(entry,"kind") == "member"
+    var label = member ? "Former member" : id
+    var title = ""
+    if member {
+        for person in jsonSubArray(options,"members") {
+            if jsonField(person,"userId") == id {
+                title = jsonField(person,"email")
+                label = jsonField(person,"name") == "" ? title : jsonField(person,"name")
+            }
+        }
+    }
+    missing := member && title == ""
+    blocked := !member && addressIssue(options,id) != ""
+    return (
+        <div role="listitem" class="flex items-center gap-1 rounded-md border border-border bg-surface-sunken px-2 py-0.5 text-xs text-on-surface">
+            <span class={blocked ? "text-danger line-through" : missing ? "text-danger" : "text-on-surface"}
+                title={blocked ? "Outside the domains this organization allows. Nothing is sent here." : title}>{label}</span>
+            <button ariaLabel={"Remove " + (missing ? "former member" : label)} class="text-on-surface-faint hover:text-on-surface" onClick={remove}>
+                <icon name="x" class="size-3" />
+            </button>
+        </div>
+    )
+}
+
+func RecipientAddress(prefix: string, draft: string, full: bool, edit: (value: string) => void, add: () => void) {
+    return (
+        <div class="flex-1 min-w-0 flex gap-1.5">
+            <input id={prefix + "-address"} type="email" ariaLabel="Add an email address" placeholder="Another address" value={draft}
+                disabled={full} onInput={edit} onSubmit={add} class="flex-1 min-w-0 rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle" />
+            <button disabled={full || trim(draft) == ""} class="shrink-0 border border-border rounded-lg text-xs text-on-surface-secondary px-2.5 hover:bg-surface-sunken disabled:opacity-50"
+                onClick={() => { if !full && trim(draft) != "" { add() } }}>Add</button>
+        </div>
+    )
+}
+
+export func EmailRecipients(instance: string, prefix: string, description: string, options: string, entries: string[], change: (next: string[]) => void) {
+    var draft = ""
+    var problem = ""
+    var loaded = ""
+    if loaded != instance { loaded = instance; draft = ""; problem = "" }
+    available := availableRecipients(options,entries)
+    domains := recipientDomains(options)
+    full := recipientList(entries,false).length >= 20
+    canPick := available.length > 0 && recipientList(entries,true).length < 50
+    if options == "" { return <span class="text-xs text-on-surface-faint">Loading email recipients…</span> }
+    if jsonField(options,"settings") == "" {
+        issue := jsonField(options,"error")
+        return <span role="alert" class="text-xs text-danger whitespace-normal">{issue == "" ? "Couldn't load email recipients." : "Couldn't load email recipients: " + issue}</span>
+    }
+    return (
+        <div class="flex flex-col gap-2">
+            <div class="flex flex-col">
+                <span class="text-xs font-medium text-on-surface-secondary">Email recipients</span>
+                {description != "" ? <p class="mt-0.5 text-xs text-on-surface-faint whitespace-normal">{description}</p> : null}
+                {jsonField(options,"emailAvailable") != "true" ? <span class="mt-1 text-xs text-warning whitespace-normal">{"Email isn't configured on this deployment, so recipients are saved but nothing is sent yet."}</span> : <div />}
+            </div>
+            {entries.length == 0 ? <span class="text-xs text-on-surface-faint">Nobody is emailed.</span> : (
+                <div class="flex flex-wrap gap-1.5" role="list" ariaLabel="Email recipients">
+                    {entries.map((entry) => (
+                        <RecipientChip entry={entry} options={options} remove={() => { change(removeRecipient(entries,entry)) }} />
+                    ))}
+                </div>
+            )}
+            <div class="grid grid-cols-2 gap-2">
+                <select ariaLabel="Add a member" id={prefix + "-member"} value="" disabled={!canPick}
+                    class="w-full min-w-0 rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+                    onChange={(id: string) => {
+                        if id == "" || !canPick { return }
+                        for member in available {
+                            if id == jsonField(member,"userId") {
+                                name := jsonField(member,"name")
+                                change(addRecipient(entries,id,name == "" ? jsonField(member,"email") : name,"member"))
+                                return
+                            }
+                        }
+                    }}>
+                    <option value="">{available.length == 0 ? "Every member is added" : "Add a member…"}</option>
+                    {available.map((member) => (
+                        <option value={jsonField(member,"userId")}>{jsonField(member,"name") == "" ? jsonField(member,"email") : jsonField(member,"name") + " (" + jsonField(member,"email") + ")"}</option>
+                    ))}
+                </select>
+                <RecipientAddress prefix={prefix} draft={draft} full={full} edit={(v: string) => { draft = v; problem = "" }} add={() => {
+                    if full { return }
+                    address := toLower(trim(draft))
+                    problem = addressIssue(options,address)
+                    if problem != "" { return }
+                    var id = address
+                    var kind = "address"
+                    var label = address
+                    for member in jsonSubArray(options,"members") {
+                        if toLower(jsonField(member,"email")) == address {
+                            id = jsonField(member,"userId")
+                            kind = "member"
+                            if jsonField(member,"name") != "" { label = jsonField(member,"name") }
+                        }
+                    }
+                    for entry in entries {
+                        if jsonField(entry,"id") == id && jsonField(entry,"kind") == kind { draft = ""; return }
+                    }
+                    if kind == "member" && recipientList(entries,true).length >= 50 {
+                        problem = "Recipient limit reached."
+                        return
+                    }
+                    change(addRecipient(entries,id,label,kind))
+                    draft = ""
+                }} />
+            </div>
+            {problem != "" ? <p role="alert" class="text-xs text-danger whitespace-normal">{problem}</p> : null}
+            {domains != "" ? <p class="text-xs text-on-surface-faint whitespace-normal">{"Extra addresses must be on " + domains + "."}</p> : null}
+        </div>
+    )
+}

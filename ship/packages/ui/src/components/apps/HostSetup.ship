@@ -1,0 +1,88 @@
+import { copyText } from "std/app"
+import { join } from "std/str"
+import { sleep } from "std/time"
+import { primary, secondary } from "../services/form"
+import { missingNeeds, needCopy, needTitle, textsOf } from "./model"
+
+func markLook(need: Json) string {
+    base := "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-xs "
+    if need.flag("ok") { return base + "bg-success/10 text-success" }
+    return base + (need.text("severity") == "required" ? "bg-danger/10 text-danger" : "bg-warning/10 text-warning")
+}
+
+// What a host lacks before it can run applications, and what would be run there
+// as root to change that: anyone can read it first, or run it by hand instead.
+export func HostSetup(preflight: Json, plan: Json, log: string[], installing: bool, problem: string, install: (needs: string[]) => void, recheck: () => void, dismiss: () => void) {
+    var copied = false
+    var optional = true
+    commands := join(textsOf(plan.rows("commands")), "\n")
+    required := missingNeeds(preflight, false).length
+    missing := missingNeeds(preflight, true).length
+    return (
+        <div class="flex flex-col flex-1 min-h-0 gap-4 overflow-y-auto p-6" id="host-setup">
+            <div class="flex flex-col gap-1 shrink-0">
+                <span class="text-base font-semibold text-on-surface">{required > 0 ? "This host is missing what applications need" : "This host is ready, with one thing worth adding"}</span>
+                <span class="text-sm text-on-surface-muted whitespace-normal">Infrawrench brings the display and uploads the app server itself. The host provides the few pieces the applications themselves rely on.</span>
+                <span class="text-xs text-on-surface-faint">{preflight.text("osName") + " · " + preflight.text("arch")}</span>
+            </div>
+            <div class="flex flex-col gap-2 shrink-0" role="list">
+                {preflight.rows("requirements").map((need) => (
+                    <div role="listitem" class="flex items-start gap-3 rounded-lg border border-border bg-surface p-3">
+                        <span class={markLook(need)} ariaLabel={need.flag("ok") ? "installed" : "missing"}>{need.flag("ok") ? "✓" : "!"}</span>
+                        <div class="flex flex-col min-w-0 flex-1">
+                            <div class="flex items-center gap-2">
+                                <span class="text-sm font-medium text-on-surface">{needTitle(need.text("id"))}</span>
+                                {!need.flag("ok") && need.text("severity") == "recommended" ? <span class="rounded border border-warning/40 px-1 text-[10px] text-warning">OPTIONAL</span> : null}
+                            </div>
+                            {need.flag("ok") ? null : <span class="mt-0.5 text-xs text-on-surface-muted whitespace-normal">{needCopy(need.text("id"))}</span>}
+                        </div>
+                    </div>
+                ))}
+            </div>
+            {preflight.get("staging").present() ? null : (
+                <span class="shrink-0 rounded-lg border border-danger/40 bg-danger/10 p-3 text-sm text-danger whitespace-normal">Applications can't run on this host: /tmp and /dev/shm are unwritable or mounted noexec. One of them must allow execution.</span>
+            )}
+            {commands != "" ? (
+                <div class="flex flex-col gap-2 shrink-0">
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="text-xs font-semibold text-on-surface-faint">WHAT WILL RUN ON THE HOST</span>
+                        <button class={secondary()} onClick={() => {
+                            if !copyText(commands) { return }
+                            copied = true
+                            spawn (() => {
+                                sleep(2000)
+                                copied = false
+                            })()
+                        }}>{copied ? "Copied" : "Copy"}</button>
+                    </div>
+                    <span class="rounded-md border border-border bg-surface-sunken p-3 font-mono text-xs text-on-surface-secondary whitespace-pre-wrap">{commands}</span>
+                </div>
+            ) : null}
+            {plan.present() && !plan.flag("canInstall") ? (
+                <span role="status" class="shrink-0 text-sm text-warning whitespace-normal">{plan.get("blockedReason").present() ? "Infrawrench can't install these here. Run the commands above over SSH, then check again." : "These packages have to be installed on the host by hand."}</span>
+            ) : null}
+            {problem != "" ? <span role="alert" class="shrink-0 text-sm text-danger whitespace-normal">{problem}</span> : null}
+            {log.length > 0 ? (
+                <div class="flex flex-col gap-2 shrink-0">
+                    <span class="text-xs font-semibold text-on-surface-faint">OUTPUT</span>
+                    <div id="host-setup-log" class="max-h-64 overflow-y-auto rounded-md border border-border bg-surface-sunken p-3" scrollEndKey={"" + log.length} scrollEndThreshold={40}>
+                        <span class="font-mono text-xs text-on-surface-secondary whitespace-pre-wrap">{join(log, "\n")}</span>
+                    </div>
+                </div>
+            ) : null}
+            <div class="flex flex-col gap-3 shrink-0 border-t border-border pt-4">
+                {required > 0 && missing > required ? (
+                    <div class="flex items-center gap-2">
+                        <input type="checkbox" id="host-setup-optional" ariaLabel="Also install the optional pieces" checked={optional} onChange={(on: bool) => { optional = on }} />
+                        <label htmlFor="host-setup-optional" class="text-xs text-on-surface-muted">Also install the optional pieces</label>
+                    </div>
+                ) : null}
+                <div class="flex items-center gap-2">
+                    {plan.flag("canInstall") ? <button class={primary()} disabled={installing || missingNeeds(preflight, optional).length == 0} onClick={() => { install(missingNeeds(preflight, optional)) }}>{installing ? "Installing…" : "Install what's missing"}</button> : null}
+                    <button class={secondary()} disabled={installing} onClick={() => { recheck() }}>Check again</button>
+                    <button class="px-3 py-1.5 text-sm text-on-surface-faint hover:text-on-surface" disabled={installing} onClick={() => { dismiss() }}>Open anyway</button>
+                </div>
+            </div>
+        </div>
+    )
+}

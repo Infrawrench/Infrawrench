@@ -1,0 +1,2150 @@
+import { jsonValue, readJson } from "std/json"
+import { fetchOnce } from "std/host"
+import { utf8, fromBase64 } from "std/bytes"
+import {
+    trim, split, join, len, substring, indexOf, contains, toLower
+} from "std/str"
+import { floor, round, fixed, finite, parseNumber } from "std/math"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { numberText } from "std/intl"
+import { dict, includes, sorted } from "std/collections"
+import { testPattern } from "std/regex"
+import {
+    externalIdOf,
+    joinSubtitle,
+    pathEncode,
+    requireListPage,
+    withinListCap,
+    withAiCostTags
+} from "@infrawrench/ship-plugin-base"
+import { ClientReply, HostServices, PluginClient, httpOf } from "@infrawrench/ship-plugin-base/types"
+import {
+    openRouterBaseUrl,
+    openRouterConfig,
+    managementPageSize,
+    managementMaxPages,
+    keyMaxPages,
+    modelsPageSize,
+    modelsMaxPages,
+    orGet,
+    orPost,
+    orPut,
+    orPatch,
+    orDelete,
+    orGetAllOffset
+} from "./api"
+import {
+    byokBody,
+    byokCreateConfig,
+    guardrailBody,
+    guardrailCreateConfig,
+    mapByok,
+    mapGuardrail,
+    mapWorkspace,
+    parseList,
+    renderByokDetail,
+    renderGuardrailDetail,
+    renderWorkspaceDetail,
+    workspaceBody,
+    workspaceBudgetChanges,
+    workspaceCreateConfig
+} from "./management"
+
+const ENDPOINT_FANOUT_MODELS = 25
+const MAX_WORKSPACES = 1000
+const ACTIVITY_WINDOW_DAYS = 30
+const HOUR_MS = 60 * 60 * 1000
+const ANALYTICS_LATENCY_MAX_DAYS = 31
+const STT_MAX_AUDIO_BYTES = 25 * 1024 * 1024
+const FALLBACK_TTS_MODEL = "mistralai/voxtral-mini-tts-2603"
+const FALLBACK_TTS_VOICE = "en_paul_neutral"
+const FALLBACK_STT_MODEL = "openai/whisper-large-v3"
+const DASH = "—"
+
+func isManagementOnlyType(typeId: string) bool {
+    return typeId == "api-key" || typeId == "guardrail" || typeId == "workspace" || typeId == "byok-credential"
+}
+
+func analyticsUsageMetrics() Json[] {
+    return [
+        Json { name: "request_count", label: "Requests", unit: "requests", scale: 1 },
+        Json { name: "total_usage", label: "Spend", unit: "USD", scale: 1 },
+        Json { name: "byok_usage", label: "BYOK spend", unit: "USD", scale: 1 },
+        Json { name: "tokens_prompt", label: "Prompt tokens", unit: "tokens", scale: 1 },
+        Json { name: "tokens_completion", label: "Completion tokens", unit: "tokens", scale: 1 },
+        Json { name: "reasoning_tokens", label: "Reasoning tokens", unit: "tokens", scale: 1 },
+        Json { name: "cache_hit_rate", label: "Cache hit rate", unit: "%", scale: 100 }
+    ]
+}
+
+func analyticsPerformanceMetrics() Json[] {
+    return [
+        Json { name: "p50_latency", label: "Time to first token p50", unit: "ms", scale: 1 },
+        Json { name: "p90_latency", label: "Time to first token p90", unit: "ms", scale: 1 },
+        Json { name: "p50_throughput", label: "Throughput p50", unit: "tokens/s", scale: 1 }
+    ]
+}
+
+func metricNames(metrics: Json[]) string[] {
+    var out: string[] = []
+    for m in metrics {
+        out.push(m.text("name"))
+    }
+    return out
+}
+
+func comparePoints(a: Json, b: Json) number {
+    ta := a.num("timestamp")
+    tb := b.num("timestamp")
+    if ta < tb { return -1 }
+    if ta > tb { return 1 }
+    return 0
+}
+
+func parseMetricNumber(val: Json) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    if val.kind() == "number" {
+        n := val.asNum()
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    if val.kind() == "string" {
+        s := trim(val.asText())
+        if s == "" { return jsonValue(null) }
+        n := parseNumber(s)
+        return finite(n) ? jsonValue(n) : jsonValue(null)
+    }
+    return jsonValue(null)
+}
+
+func analyticsSeries(response: Json, metrics: Json[], granularity: string) Json[] {
+    dataWrap := response.get("data")
+    rows := dataWrap.kind() == "object" ? dataWrap.rows("data") : []
+    var series: Json[] = []
+    dateKey := "date__" + granularity
+    createdKey := "created_at__" + granularity
+
+    for metric in metrics {
+        mName := metric.text("name")
+        scale := metric.num("scale")
+        var points: Json[] = []
+        for row in rows {
+            var bucket = row.get(dateKey)
+            if !bucket.present() || bucket.kind() != "string" {
+                bucket = row.get(createdKey)
+            }
+            if bucket.kind() != "string" || bucket.asText() == "" { continue }
+            timestamp := isoMillis(bucket.asText())
+            if !finite(timestamp) { continue }
+            rawNum := parseMetricNumber(row.get(mName))
+            if rawNum.kind() != "number" { continue }
+            scaledVal := rawNum.asNum() * scale
+            if finite(scaledVal) {
+                points.push(Json { timestamp, value: scaledVal })
+            }
+        }
+        if points.length == 0 { continue }
+        ordered := sorted(points, (a: Json, b: Json) => comparePoints(a, b))
+        series.push(Json {
+            label: metric.text("label"),
+            unit: metric.text("unit"),
+            points: ordered
+        })
+    }
+    return series
+}
+
+func joinJsonStrings(arr: Json) string {
+    if arr.kind() != "array" { return "" }
+    var out: string[] = []
+    for item in arr.list() {
+        out.push(item.asText())
+    }
+    return join(out, ", ")
+}
+
+func perMillion(val: Json) number {
+    if !val.present() || val.kind() == "null" { return 0 }
+    var n = 0
+    if val.kind() == "number" {
+        n = val.asNum()
+    } else if val.kind() == "string" && trim(val.asText()) != "" {
+        n = parseNumber(val.asText())
+    }
+    return finite(n) ? n * 1000000 : 0
+}
+
+func numericField(val: Json) number {
+    if !val.present() || val.kind() == "null" { return 0 }
+    var n = 0
+    if val.kind() == "number" {
+        n = val.asNum()
+    } else if val.kind() == "string" && trim(val.asText()) != "" {
+        n = parseNumber(val.asText())
+    }
+    return finite(n) ? n : 0
+}
+
+func percentileVal(stats: Json, key: string) number {
+    if stats.kind() != "object" { return 0 }
+    val := stats.get(key)
+    return val.kind() == "number" ? val.asNum() : 0
+}
+
+func endpointStatusLabel(statusVal: Json) string {
+    if !statusVal.present() || statusVal.kind() != "number" || statusVal.asNum() == 0 {
+        return "healthy"
+    }
+    return "deprioritised (" + statusVal.asNum() + ")"
+}
+
+func formatUptime(val: Json) string {
+    n := numericField(val)
+    if !finite(n) || n == 0 { return DASH }
+    return fixed(n * 100, 2) + "%"
+}
+
+func formatMs(val: Json) string {
+    n := numericField(val)
+    if !finite(n) || n == 0 { return DASH }
+    return "" + round(n) + " ms"
+}
+
+func formatThroughput(val: Json) string {
+    n := numericField(val)
+    if !finite(n) || n == 0 { return DASH }
+    return fixed(n, 1) + " tok/s"
+}
+
+func formatLocaleNum(n: number) string {
+    formatted := numberText(n, "", "", -1, -1)
+    return formatted != "" ? formatted : "" + n
+}
+
+func splitEndpointExternalId(externalId: string) Json {
+    idx := indexOf(externalId, "|")
+    if idx < 0 {
+        return Json { modelId: externalId, endpointName: "" }
+    }
+    return Json {
+        modelId: substring(externalId, 0, idx),
+        endpointName: substring(externalId, idx + 1, len(externalId))
+    }
+}
+
+func splitAuthorSlug(modelId: string) Json {
+    idx := indexOf(modelId, "/")
+    if idx <= 0 || idx >= len(modelId) - 1 {
+        return Json { author: "", slug: "" }
+    }
+    return Json {
+        author: substring(modelId, 0, idx),
+        slug: substring(modelId, idx + 1, len(modelId))
+    }
+}
+
+func isRefusedStatus(status: number, errMsg: string) bool {
+    if status == 403 || status == 404 { return true }
+    return testPattern("API error 40[34]\\b", "", errMsg)
+}
+
+func isAuthStatus(status: number, errMsg: string) bool {
+    if status == 401 || status == 403 { return true }
+    return testPattern("40[13]", "", errMsg)
+}
+
+func isNotFoundStatus(status: number, errMsg: string) bool {
+    if status == 404 { return true }
+    return testPattern("API error 404\\b", "", errMsg)
+}
+
+func isAudioModel(m: Json) bool {
+    arch := m.get("architecture")
+    if arch.kind() != "object" { return false }
+    for item in arch.rows("output_modalities") {
+        s := item.asText()
+        if s == "speech" || s == "transcription" { return true }
+    }
+    return false
+}
+
+func keyStatus(fields: Json) string {
+    if fields.flag("disabled") { return "Disabled" }
+    expiresStr := fields.text("expiresAt")
+    if expiresStr != "" {
+        expiresMs := isoMillis(expiresStr)
+        if finite(expiresMs) && expiresMs <= now() { return "Expired" }
+    }
+    return "Active"
+}
+
+func audioFormatForMime(mimeType: string) string {
+    parts := split(mimeType, ";")
+    base := parts.length > 0 ? toLower(trim(parts[0])) : ""
+    if base == "audio/webm" { return "webm" }
+    if base == "audio/ogg" { return "ogg" }
+    if base == "audio/opus" { return "opus" }
+    if base == "audio/mp4" { return "mp4" }
+    if base == "audio/m4a" || base == "audio/x-m4a" { return "m4a" }
+    if base == "audio/mpeg" || base == "audio/mp3" { return "mp3" }
+    if base == "audio/wav" || base == "audio/x-wav" || base == "audio/wave" { return "wav" }
+    if base == "audio/flac" { return "flac" }
+    if base == "audio/aac" { return "aac" }
+    return "wav"
+}
+
+func lowerHeaderLookup(headers: Json, target: string) string {
+    if headers.kind() != "object" { return "" }
+    want := toLower(target)
+    for k in headers.keys() {
+        if toLower(k) == want { return headers.text(k) }
+    }
+    return ""
+}
+
+func requireExternalId(resourceId: string) string {
+    ext := externalIdOf(resourceId)
+    if ext == resourceId && !contains(resourceId, ":") { return "" }
+    return ext
+}
+
+func mapModel(accountId: string, nowStr: string, m: Json) Json {
+    id := m.text("id")
+    arch := m.get("architecture")
+    pricing := m.get("pricing")
+    topProv := m.get("top_provider")
+    author := ""
+    slashIdx := indexOf(id, "/")
+    if slashIdx > 0 { author = substring(id, 0, slashIdx) }
+    createdSec := m.get("created").kind() == "number" ? m.num("created") : 0
+    createdIso := createdSec > 0 ? isoFromMillis(createdSec * 1000) : ""
+    desc := m.text("description")
+    shortDesc := len(desc) > 500 ? substring(desc, 0, 500) : desc
+    name := m.text("name")
+
+    return Json {
+        id: accountId + ":model:" + id,
+        pluginId: "openrouter",
+        resourceTypeId: "model",
+        accountId,
+        displayName: name != "" ? name : id,
+        externalId: id,
+        fields: Json {
+            modelId: id,
+            name,
+            canonicalSlug: m.text("canonical_slug"),
+            author,
+            contextLength: m.get("context_length").kind() == "number" ? m.num("context_length") : 0,
+            modality: arch.kind() == "object" ? arch.text("modality") : "",
+            inputModalities: arch.kind() == "object" ? joinJsonStrings(arch.get("input_modalities")) : "",
+            outputModalities: arch.kind() == "object" ? joinJsonStrings(arch.get("output_modalities")) : "",
+            tokenizer: arch.kind() == "object" ? arch.text("tokenizer") : "",
+            created: createdIso,
+            knowledgeCutoff: m.text("knowledge_cutoff"),
+            expirationDate: m.text("expiration_date"),
+            huggingFaceId: m.text("hugging_face_id"),
+            description: shortDesc,
+            promptPricePerMillion: pricing.kind() == "object" ? perMillion(pricing.get("prompt")) : 0,
+            completionPricePerMillion: pricing.kind() == "object" ? perMillion(pricing.get("completion")) : 0,
+            imagePrice: pricing.kind() == "object" ? numericField(pricing.get("image")) : 0,
+            requestPrice: pricing.kind() == "object" ? numericField(pricing.get("request")) : 0,
+            webSearchPrice: pricing.kind() == "object" ? numericField(pricing.get("web_search")) : 0,
+            supportedParameters: joinJsonStrings(m.get("supported_parameters")),
+            supportedVoices: joinJsonStrings(m.get("supported_voices")),
+            topProviderContextLength: topProv.kind() == "object" && topProv.get("context_length").kind() == "number" ? topProv.num("context_length") : 0,
+            topProviderMaxCompletionTokens: topProv.kind() == "object" && topProv.get("max_completion_tokens").kind() == "number" ? topProv.num("max_completion_tokens") : 0,
+            isModerated: topProv.kind() == "object" && topProv.flag("is_moderated")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+}
+
+func mapEndpoint(accountId: string, nowStr: string, modelId: string, ep: Json) Json {
+    epName := ep.text("name")
+    extId := modelId + "|" + epName
+    latency := ep.get("latency_last_30m")
+    throughput := ep.get("throughput_last_30m")
+    pricing := ep.get("pricing")
+    epModelId := ep.text("model_id") != "" ? ep.text("model_id") : modelId
+    return Json {
+        id: accountId + ":model-endpoint:" + extId,
+        pluginId: "openrouter",
+        resourceTypeId: "model-endpoint",
+        accountId,
+        displayName: epName,
+        externalId: extId,
+        parentResourceId: accountId + ":model:" + modelId,
+        fields: Json {
+            endpointName: epName,
+            modelId: epModelId,
+            providerName: ep.text("provider_name"),
+            tag: ep.text("tag"),
+            contextLength: ep.get("context_length").kind() == "number" ? ep.num("context_length") : 0,
+            maxPromptTokens: ep.get("max_prompt_tokens").kind() == "number" ? ep.num("max_prompt_tokens") : 0,
+            maxCompletionTokens: ep.get("max_completion_tokens").kind() == "number" ? ep.num("max_completion_tokens") : 0,
+            quantization: ep.text("quantization"),
+            status: endpointStatusLabel(ep.get("status")),
+            promptPricePerMillion: pricing.kind() == "object" ? perMillion(pricing.get("prompt")) : 0,
+            completionPricePerMillion: pricing.kind() == "object" ? perMillion(pricing.get("completion")) : 0,
+            uptimeLast5m: ep.get("uptime_last_5m").kind() == "number" ? ep.num("uptime_last_5m") : 0,
+            uptimeLast30m: ep.get("uptime_last_30m").kind() == "number" ? ep.num("uptime_last_30m") : 0,
+            uptimeLast1d: ep.get("uptime_last_1d").kind() == "number" ? ep.num("uptime_last_1d") : 0,
+            latencyP50: percentileVal(latency, "p50"),
+            latencyP75: percentileVal(latency, "p75"),
+            latencyP90: percentileVal(latency, "p90"),
+            latencyP99: percentileVal(latency, "p99"),
+            throughputP50: percentileVal(throughput, "p50"),
+            throughputP90: percentileVal(throughput, "p90"),
+            supportsImplicitCaching: ep.flag("supports_implicit_caching"),
+            supportedParameters: joinJsonStrings(ep.get("supported_parameters"))
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+}
+
+func mapKey(accountId: string, nowStr: string, k: Json) Json {
+    hash := k.text("hash")
+    name := k.text("name")
+    label := k.text("label")
+    var display = name
+    if display == "" { display = label }
+    if display == "" { display = substring(hash, 0, len(hash) < 12 ? len(hash) : 12) }
+    return Json {
+        id: accountId + ":api-key:" + hash,
+        pluginId: "openrouter",
+        resourceTypeId: "api-key",
+        accountId,
+        displayName: display,
+        externalId: hash,
+        fields: Json {
+            hash,
+            name,
+            label,
+            disabled: k.flag("disabled"),
+            limit: k.get("limit").kind() == "number" ? k.num("limit") : 0,
+            limitRemaining: k.get("limit_remaining").kind() == "number" ? k.num("limit_remaining") : 0,
+            limitReset: k.text("limit_reset"),
+            usage: k.get("usage").kind() == "number" ? k.num("usage") : 0,
+            usageDaily: k.get("usage_daily").kind() == "number" ? k.num("usage_daily") : 0,
+            usageWeekly: k.get("usage_weekly").kind() == "number" ? k.num("usage_weekly") : 0,
+            usageMonthly: k.get("usage_monthly").kind() == "number" ? k.num("usage_monthly") : 0,
+            byokUsage: k.get("byok_usage").kind() == "number" ? k.num("byok_usage") : 0,
+            includeByokInLimit: k.flag("include_byok_in_limit"),
+            expiresAt: k.text("expires_at"),
+            createdAt: k.text("created_at"),
+            updatedAt: k.text("updated_at"),
+            workspaceId: k.text("workspace_id"),
+            creatorUserId: k.text("creator_user_id")
+        },
+        resolvedOutputs: Json {},
+        secretStates: [],
+        createdAt: nowStr,
+        updatedAt: nowStr
+    }
+}
+
+func speechLanguages() Json[] {
+    return [
+        Json { id: "auto", label: "Auto-detect" },
+        Json { id: "en", label: "English" },
+        Json { id: "es", label: "Spanish" },
+        Json { id: "fr", label: "French" },
+        Json { id: "de", label: "German" },
+        Json { id: "it", label: "Italian" },
+        Json { id: "pt", label: "Portuguese" },
+        Json { id: "nl", label: "Dutch" },
+        Json { id: "pl", label: "Polish" },
+        Json { id: "ru", label: "Russian" },
+        Json { id: "tr", label: "Turkish" },
+        Json { id: "ar", label: "Arabic" },
+        Json { id: "hi", label: "Hindi" },
+        Json { id: "zh", label: "Chinese" },
+        Json { id: "ja", label: "Japanese" },
+        Json { id: "ko", label: "Korean" }
+    ]
+}
+
+func renderSpeechPanel(resource: Json, hasInferenceKey: bool) Json {
+    rawSpeech := resource.get("resolvedOutputs").text("__speech__")
+    var ttsList: Json[] = []
+    var sttList: Json[] = []
+    if rawSpeech != "" {
+        parsed := readJson(rawSpeech)
+        if parsed.kind() == "object" {
+            ttsList = parsed.rows("tts")
+            sttList = parsed.rows("stt")
+        }
+    }
+    f := resource.get("fields")
+    modelId := f.text("modelId")
+    isTts := contains(f.text("outputModalities"), "speech")
+
+    var models: Json[] = []
+    for m in ttsList {
+        id := m.text("id")
+        label := m.text("name") != "" ? m.text("name") : id
+        pricing := m.get("pricing")
+        ppm := pricing.kind() == "object" ? perMillion(pricing.get("prompt")) : 0
+        models.push(Json {
+            id,
+            label,
+            description: "Text-to-speech · $" + fixed(ppm, 2) + " per 1M"
+        })
+    }
+    for m in sttList {
+        id := m.text("id")
+        label := m.text("name") != "" ? m.text("name") : id
+        models.push(Json {
+            id,
+            label,
+            description: "Transcription"
+        })
+    }
+    if models.length == 0 {
+        models.push(Json { id: FALLBACK_TTS_MODEL, label: FALLBACK_TTS_MODEL, description: "Text-to-speech" })
+        models.push(Json { id: FALLBACK_STT_MODEL, label: FALLBACK_STT_MODEL, description: "Transcription" })
+    }
+
+    // Put the model being viewed first so its voices appear at the top.
+    var orderedTts: Json[] = []
+    for m in ttsList {
+        if m.text("id") == modelId { orderedTts.push(m) }
+    }
+    for m in ttsList {
+        if m.text("id") != modelId { orderedTts.push(m) }
+    }
+
+    var voices: Json[] = []
+    seenVoices := dict<bool>()
+    for m in orderedTts {
+        mId := m.text("id")
+        mLabel := m.text("name") != "" ? m.text("name") : mId
+        for vItem in m.rows("supported_voices") {
+            voice := vItem.asText()
+            if voice == "" { continue }
+            dedupKey := mId + "::" + voice
+            if seenVoices.has(dedupKey) { continue }
+            seenVoices.put(dedupKey, true)
+            voices.push(Json { id: voice, label: voice, description: "for " + mLabel })
+        }
+    }
+    if voices.length == 0 {
+        voices.push(Json { id: FALLBACK_TTS_VOICE, label: FALLBACK_TTS_VOICE })
+    }
+
+    var defaultModel = models.length > 0 ? models[0].text("id") : ""
+    for m in models {
+        if m.text("id") == modelId {
+            defaultModel = modelId
+            break
+        }
+    }
+
+    var subtitle = "Transcription runs on " + modelId + "; pick any speech model for the other half"
+    if isTts {
+        subtitle = "Synthesis runs on " + modelId + "; pick any transcription model for the other half"
+    }
+
+    var panel = Json {
+        modes: ["tts", "stt"],
+        subtitle,
+        helpText: "Audio comes back as MP3. Transcription posts the clip as base64 JSON, so nothing is re-encoded on the way out.",
+        voices,
+        voiceLabel: "Voice",
+        models,
+        defaultModel,
+        modelLabel: "Model",
+        maxAudioBytes: STT_MAX_AUDIO_BYTES,
+        acceptedAudioTypes: [
+            "audio/wav",
+            "audio/mpeg",
+            "audio/ogg",
+            "audio/flac",
+            "audio/mp4",
+            "audio/webm",
+            ".wav",
+            ".mp3",
+            ".ogg",
+            ".flac",
+            ".m4a",
+            ".mp4",
+            ".webm"
+        ],
+        languages: speechLanguages(),
+        defaultLanguage: "auto",
+        languageLabel: "Transcription language"
+    }
+    if voices.length > 0 {
+        panel = panel.set("defaultVoice", jsonValue(voices[0].text("id")))
+    }
+    if !hasInferenceKey {
+        panel = panel.set(
+            "disabledReason",
+            jsonValue("OpenRouter rejects management keys on the completion endpoints. Add an inference API key to this account to use the Speech tab.")
+        )
+    }
+    return panel
+}
+
+func renderModelDetail(resource: Json, hasInferenceKey: bool) Json {
+    f := resource.get("fields")
+    modelId := f.text("modelId") != "" ? f.text("modelId") : resource.text("displayName")
+    ctxLen := f.num("contextLength")
+    ctxStr := ctxLen > 0 ? formatLocaleNum(ctxLen) + " tokens" : DASH
+
+    identity := [
+        Json { key: "Model ID", value: modelId, copyable: true },
+        Json { key: "Canonical Slug", value: f.text("canonicalSlug") != "" ? f.text("canonicalSlug") : DASH },
+        Json { key: "Author", value: f.text("author") != "" ? f.text("author") : DASH },
+        Json { key: "Modality", value: f.text("modality") != "" ? f.text("modality") : DASH },
+        Json { key: "Input Modalities", value: f.text("inputModalities") != "" ? f.text("inputModalities") : DASH },
+        Json { key: "Output Modalities", value: f.text("outputModalities") != "" ? f.text("outputModalities") : DASH },
+        Json { key: "Tokenizer", value: f.text("tokenizer") != "" ? f.text("tokenizer") : DASH },
+        Json { key: "Context Length", value: ctxStr },
+        Json { key: "Knowledge Cutoff", value: f.text("knowledgeCutoff") != "" ? f.text("knowledgeCutoff") : DASH },
+        Json { key: "Created", value: f.text("created") != "" ? f.text("created") : DASH },
+        Json { key: "Expires", value: f.text("expirationDate") != "" ? f.text("expirationDate") : "never" },
+        Json { key: "Moderated", value: f.flag("isModerated") ? "Yes" : "No" }
+    ]
+
+    var priceRows: Json[] = []
+    priceDefs := [
+        Json { label: "Prompt", key: "promptPricePerMillion", unit: "per 1M tokens" },
+        Json { label: "Completion", key: "completionPricePerMillion", unit: "per 1M tokens" },
+        Json { label: "Image", key: "imagePrice", unit: "per image" },
+        Json { label: "Request", key: "requestPrice", unit: "per request" },
+        Json { label: "Web search", key: "webSearchPrice", unit: "per search" }
+    ]
+    for pd in priceDefs {
+        val := f.num(pd.text("key"))
+        if val != 0 {
+            priceRows.push(Json {
+                cells: Json {
+                    meter: pd.text("label"),
+                    price: "$" + fixed(val, 4),
+                    unit: pd.text("unit")
+                }
+            })
+        }
+    }
+
+    rawEps := resource.get("resolvedOutputs").text("__endpoints__")
+    var endpointRows: Json[] = []
+    if rawEps != "" {
+        parsedEps := readJson(rawEps)
+        if parsedEps.kind() == "array" {
+            for ep in parsedEps.list() {
+                prov := ep.text("provider_name") != "" ? ep.text("provider_name") : ep.text("name")
+                pricing := ep.get("pricing")
+                promptPpm := pricing.kind() == "object" ? perMillion(pricing.get("prompt")) : 0
+                compPpm := pricing.kind() == "object" ? perMillion(pricing.get("completion")) : 0
+                epCtx := ep.get("context_length").kind() == "number" ? ep.num("context_length") : 0
+                lat := ep.get("latency_last_30m")
+                tp := ep.get("throughput_last_30m")
+                endpointRows.push(Json {
+                    cells: Json {
+                        provider: prov,
+                        prompt: "$" + fixed(promptPpm, 3),
+                        completion: "$" + fixed(compPpm, 3),
+                        context: formatLocaleNum(epCtx),
+                        uptime: formatUptime(ep.get("uptime_last_1d")),
+                        p50: formatMs(jsonValue(percentileVal(lat, "p50"))),
+                        p99: formatMs(jsonValue(percentileVal(lat, "p99"))),
+                        throughput: formatThroughput(jsonValue(percentileVal(tp, "p50")))
+                    }
+                })
+            }
+        }
+    }
+
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Model",
+            children: [Json { kind: "key-value-list", items: identity }]
+        }
+    ]
+    if f.text("description") != "" {
+        sections.push(Json {
+            kind: "section",
+            title: "Description",
+            children: [Json { kind: "text", content: f.text("description") }]
+        })
+    }
+    if priceRows.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Pricing",
+            children: [
+                Json {
+                    kind: "table",
+                    emphasizeFirstColumn: true,
+                    columns: [
+                        Json { key: "meter", label: "Meter" },
+                        Json { key: "price", label: "Price", mono: true },
+                        Json { key: "unit", label: "Unit" }
+                    ],
+                    rows: priceRows
+                }
+            ]
+        })
+    }
+    if endpointRows.length > 0 {
+        sections.push(Json {
+            kind: "section",
+            title: "Provider endpoints (" + endpointRows.length + ")",
+            children: [
+                Json {
+                    kind: "table",
+                    emphasizeFirstColumn: true,
+                    columns: [
+                        Json { key: "provider", label: "Provider" },
+                        Json { key: "prompt", label: "Prompt /1M", mono: true },
+                        Json { key: "completion", label: "Completion /1M", mono: true },
+                        Json { key: "context", label: "Context", mono: true },
+                        Json { key: "uptime", label: "Uptime 1d", mono: true },
+                        Json { key: "p50", label: "p50", mono: true },
+                        Json { key: "p99", label: "p99", mono: true },
+                        Json { key: "throughput", label: "Throughput", mono: true }
+                    ],
+                    rows: endpointRows
+                }
+            ]
+        })
+    }
+
+    var schema = Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["OpenRouter Model", f.text("author")]),
+        status: Json { kind: "status-dot", status: "healthy" },
+        sections,
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ],
+        metricsCapability: Json { defaultTimeRangeMs: ACTIVITY_WINDOW_DAYS * 24 * 60 * 60 * 1000 }
+    }
+    if testPattern("speech|transcription", "", f.text("outputModalities")) {
+        schema = schema.set("speechPanel", renderSpeechPanel(resource, hasInferenceKey))
+    }
+    return schema
+}
+
+func renderEndpointDetail(resource: Json) Json {
+    f := resource.get("fields")
+    uptime1d := f.num("uptimeLast1d")
+    var dotStatus = "error"
+    if uptime1d >= 0.99 {
+        dotStatus = "healthy"
+    } else if uptime1d >= 0.9 {
+        dotStatus = "degraded"
+    }
+    ctxLen := f.num("contextLength")
+    maxComp := f.num("maxCompletionTokens")
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: joinSubtitle(["OpenRouter Endpoint", f.text("modelId")]),
+        status: Json { kind: "status-dot", status: dotStatus },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Endpoint",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Provider", value: f.text("providerName") != "" ? f.text("providerName") : DASH },
+                            Json { key: "Model", value: f.text("modelId") != "" ? f.text("modelId") : DASH, copyable: true },
+                            Json { key: "Tag", value: f.text("tag") != "" ? f.text("tag") : DASH },
+                            Json { key: "Status", value: f.text("status") != "" ? f.text("status") : DASH },
+                            Json { key: "Quantization", value: f.text("quantization") != "" ? f.text("quantization") : DASH },
+                            Json { key: "Context Length", value: ctxLen > 0 ? formatLocaleNum(ctxLen) : DASH },
+                            Json { key: "Max Completion Tokens", value: maxComp > 0 ? formatLocaleNum(maxComp) : DASH },
+                            Json { key: "Implicit Caching", value: f.flag("supportsImplicitCaching") ? "Yes" : "No" }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Pricing",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Prompt", value: "$" + fixed(f.num("promptPricePerMillion"), 4) + " per 1M tokens" },
+                            Json { key: "Completion", value: "$" + fixed(f.num("completionPricePerMillion"), 4) + " per 1M tokens" }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Reliability & speed (last 30m unless noted)",
+                children: [
+                    Json {
+                        kind: "table",
+                        emphasizeFirstColumn: true,
+                        columns: [
+                            Json { key: "metric", label: "Metric" },
+                            Json { key: "value", label: "Value", mono: true }
+                        ],
+                        rows: [
+                            Json { cells: Json { metric: "Uptime 5m", value: formatUptime(f.get("uptimeLast5m")) } },
+                            Json { cells: Json { metric: "Uptime 30m", value: formatUptime(f.get("uptimeLast30m")) } },
+                            Json { cells: Json { metric: "Uptime 1d", value: formatUptime(f.get("uptimeLast1d")) } },
+                            Json { cells: Json { metric: "Latency p50", value: formatMs(f.get("latencyP50")) } },
+                            Json { cells: Json { metric: "Latency p75", value: formatMs(f.get("latencyP75")) } },
+                            Json { cells: Json { metric: "Latency p90", value: formatMs(f.get("latencyP90")) } },
+                            Json { cells: Json { metric: "Latency p99", value: formatMs(f.get("latencyP99")) } },
+                            Json { cells: Json { metric: "Throughput p50", value: formatThroughput(f.get("throughputP50")) } },
+                            Json { cells: Json { metric: "Throughput p90", value: formatThroughput(f.get("throughputP90")) } }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+func renderProviderDetail(resource: Json) Json {
+    f := resource.get("fields")
+    var links: Json[] = []
+    if f.text("privacyPolicyUrl") != "" {
+        links.push(Json { kind: "link", label: "Privacy policy", url: f.text("privacyPolicyUrl") })
+    }
+    if f.text("termsOfServiceUrl") != "" {
+        links.push(Json { kind: "link", label: "Terms of service", url: f.text("termsOfServiceUrl") })
+    }
+    if f.text("statusPageUrl") != "" {
+        links.push(Json { kind: "link", label: "Status page", url: f.text("statusPageUrl") })
+    }
+    var sections: Json[] = [
+        Json {
+            kind: "section",
+            title: "Provider",
+            children: [
+                Json {
+                    kind: "key-value-list",
+                    items: [
+                        Json { key: "Slug", value: f.text("slug") != "" ? f.text("slug") : DASH, copyable: true },
+                        Json { key: "Name", value: f.text("name") != "" ? f.text("name") : DASH },
+                        Json { key: "Headquarters", value: f.text("headquarters") != "" ? f.text("headquarters") : DASH },
+                        Json { key: "Datacenters", value: f.text("datacenters") != "" ? f.text("datacenters") : DASH }
+                    ]
+                }
+            ]
+        }
+    ]
+    if links.length > 0 {
+        sections.push(Json { kind: "section", title: "Links", children: links })
+    }
+    return Json {
+        title: resource.text("displayName"),
+        subtitle: "OpenRouter Provider",
+        status: Json { kind: "status-dot", status: "info" },
+        sections,
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+func renderApiKeyDetail(resource: Json) Json {
+    f := resource.get("fields")
+    status := keyStatus(f)
+    limit := f.num("limit")
+    remaining := f.num("limitRemaining")
+    byokSuffix := f.flag("includeByokInLimit") ? " (counts toward limit)" : ""
+    return Json {
+        metricsCapability: Json { defaultTimeRangeMs: ACTIVITY_WINDOW_DAYS * 24 * 60 * 60 * 1000 },
+        title: resource.text("displayName"),
+        subtitle: "OpenRouter API Key",
+        status: Json { kind: "status-dot", status: status == "Active" ? "healthy" : "degraded" },
+        sections: [
+            Json {
+                kind: "section",
+                title: "Key",
+                children: [
+                    Json {
+                        kind: "key-value-list",
+                        items: [
+                            Json { key: "Hash", value: f.text("hash") != "" ? f.text("hash") : DASH, copyable: true },
+                            Json { key: "Name", value: f.text("name") != "" ? f.text("name") : DASH },
+                            Json { key: "Label", value: f.text("label") != "" ? f.text("label") : DASH },
+                            Json { key: "Status", value: status },
+                            Json { key: "Expires", value: f.text("expiresAt") != "" ? f.text("expiresAt") : "never" },
+                            Json { key: "Created", value: f.text("createdAt") != "" ? f.text("createdAt") : DASH },
+                            Json { key: "Updated", value: f.text("updatedAt") != "" ? f.text("updatedAt") : DASH },
+                            Json { key: "Workspace", value: f.text("workspaceId") != "" ? f.text("workspaceId") : DASH },
+                            Json { key: "Created By", value: f.text("creatorUserId") != "" ? f.text("creatorUserId") : DASH }
+                        ]
+                    }
+                ]
+            },
+            Json {
+                kind: "section",
+                title: "Spend",
+                children: [
+                    Json {
+                        kind: "table",
+                        emphasizeFirstColumn: true,
+                        columns: [
+                            Json { key: "meter", label: "Meter" },
+                            Json { key: "value", label: "USD", mono: true }
+                        ],
+                        rows: [
+                            Json { cells: Json { meter: "Limit", value: limit > 0 ? "$" + fixed(limit, 2) : "none" } },
+                            Json { cells: Json { meter: "Remaining", value: limit > 0 ? "$" + fixed(remaining, 4) : DASH } },
+                            Json { cells: Json { meter: "Reset", value: f.text("limitReset") != "" ? f.text("limitReset") : "never" } },
+                            Json { cells: Json { meter: "Total usage", value: "$" + fixed(f.num("usage"), 4) } },
+                            Json { cells: Json { meter: "Today", value: "$" + fixed(f.num("usageDaily"), 4) } },
+                            Json { cells: Json { meter: "This week", value: "$" + fixed(f.num("usageWeekly"), 4) } },
+                            Json { cells: Json { meter: "This month", value: "$" + fixed(f.num("usageMonthly"), 4) } },
+                            Json { cells: Json { meter: "BYOK" + byokSuffix, value: "$" + fixed(f.num("byokUsage"), 4) } }
+                        ]
+                    }
+                ]
+            }
+        ],
+        headerActions: [
+            Json { kind: "action", label: "Refresh", action: Json { "type": "refresh-resource" } }
+        ]
+    }
+}
+
+export func createOpenRouterClient(credentials: Json, services: HostServices) PluginClient | null {
+    mgmtCred := credentials.text("managementKey")
+    apiCred := credentials.text("apiKey")
+    managementKey := mgmtCred != "" ? mgmtCred : apiCred
+    if managementKey == "" {
+        return null
+    }
+    hasManagementKey := mgmtCred != ""
+    inferenceKey := apiCred
+    caCert := credentials.text("caCert")
+    http := httpOf(services)
+    apiCfg := openRouterConfig(managementKey, caCert)
+
+    var cachedSpeechLoaded = false
+    var cachedSpeech = Json { tts: [], stt: [] }
+    var cachedSlugsLoaded = false
+    cachedSlugs := dict<string>()
+
+    fetchAllModels := () => {
+        return orGetAllOffset(
+            apiCfg,
+            http,
+            "/models",
+            "data",
+            Json { output_modalities: "all" },
+            modelsPageSize(),
+            modelsMaxPages(),
+            true,
+            true,
+            false
+        )
+    }
+
+    fetchModelEndpoints := (modelId: string) => {
+        sp := splitAuthorSlug(modelId)
+        author := sp.text("author")
+        slug := sp.text("slug")
+        if author == "" || slug == "" {
+            return Json { ok: true, endpoints: [] }
+        }
+        epPath := "/models/" + pathEncode(author) + "/" + pathEncode(slug) + "/endpoints"
+        res := orGet(apiCfg, http, epPath, Json {})
+        if !res.flag("ok") {
+            if isNotFoundStatus(res.num("status"), res.text("error")) {
+                return Json { ok: true, endpoints: [] }
+            }
+            return Json { ok: false, endpoints: [], status: res.num("status"), error: res.text("error") }
+        }
+        dataObj := res.get("body").get("data")
+        targetObj := dataObj.kind() == "object" ? dataObj : Json {}
+        checked := requireListPage(targetObj, "OpenRouter", epPath, "endpoints")
+        if !checked.flag("ok") {
+            return Json { ok: false, endpoints: [], error: checked.text("error") }
+        }
+        return Json { ok: true, endpoints: checked.rows("items") }
+    }
+
+    fetchSpeechCatalogue := () => {
+        if cachedSpeechLoaded {
+            return Json { ok: true, catalogue: cachedSpeech }
+        }
+        ttsRes := orGet(apiCfg, http, "/models", Json { output_modalities: "speech" })
+        if !ttsRes.flag("ok") {
+            return Json { ok: false, catalogue: Json { tts: [], stt: [] }, error: ttsRes.text("error") }
+        }
+        sttRes := orGet(apiCfg, http, "/models", Json { output_modalities: "transcription" })
+        if !sttRes.flag("ok") {
+            return Json { ok: false, catalogue: Json { tts: [], stt: [] }, error: sttRes.text("error") }
+        }
+        ttsRows := ttsRes.get("body").rows("data")
+        sttRows := sttRes.get("body").rows("data")
+        cachedSpeech = Json { tts: ttsRows, stt: sttRows }
+        cachedSpeechLoaded = true
+        return Json { ok: true, catalogue: cachedSpeech }
+    }
+
+    canonicalSlugOf := (modelId: string) => {
+        if !cachedSlugsLoaded {
+            res := fetchAllModels()
+            if !res.flag("ok") { return "" }
+            for m in res.rows("items") {
+                cachedSlugs.put(m.text("id"), m.text("canonical_slug"))
+            }
+            cachedSlugsLoaded = true
+        }
+        return cachedSlugs.getOr(modelId, "")
+    }
+
+    acrossWorkspaces := (
+        path: string,
+        idField: string,
+        extraQuery: Json,
+        isKeysRoute: bool,
+        partial: bool
+    ) => {
+        var firstRes = Json {}
+        if isKeysRoute {
+            firstRes = orGetAllOffset(apiCfg, http, path, "data", extraQuery, 0, keyMaxPages(), false, false, partial)
+        } else {
+            firstRes = orGetAllOffset(apiCfg, http, path, "data", extraQuery, managementPageSize(), managementMaxPages(), true, true, partial)
+        }
+        if !firstRes.flag("ok") { return firstRes }
+
+        var rows: Json[] = []
+        seen := dict<bool>()
+        for r in firstRes.rows("items") {
+            rid := r.text(idField)
+            if !seen.has(rid) {
+                seen.put(rid, true)
+                rows.push(r)
+            }
+        }
+
+        wsRes := orGetAllOffset(apiCfg, http, "/workspaces", "data", Json {}, managementPageSize(), managementMaxPages(), true, true, partial)
+        var workspaces: Json[] = []
+        if !wsRes.flag("ok") {
+            if !isRefusedStatus(wsRes.num("status"), wsRes.text("error")) {
+                return wsRes
+            }
+        } else {
+            workspaces = wsRes.rows("items")
+        }
+
+        capCheck := withinListCap(workspaces, MAX_WORKSPACES, "OpenRouter", "/workspaces")
+        if !capCheck.flag("ok") {
+            return Json { ok: false, items: [], error: capCheck.text("error") }
+        }
+
+        for ws in capCheck.rows("items") {
+            wsId := ws.text("id")
+            q := extraQuery.kind() == "object" ? extraQuery.set("workspace_id", jsonValue(wsId)) : Json { workspace_id: wsId }
+            var nextRes = Json {}
+            if isKeysRoute {
+                nextRes = orGetAllOffset(apiCfg, http, path, "data", q, 0, keyMaxPages(), false, false, partial)
+            } else {
+                nextRes = orGetAllOffset(apiCfg, http, path, "data", q, managementPageSize(), managementMaxPages(), true, true, partial)
+            }
+            if !nextRes.flag("ok") {
+                if !isRefusedStatus(nextRes.num("status"), nextRes.text("error")) {
+                    return nextRes
+                }
+                continue
+            }
+            for r in nextRes.rows("items") {
+                rid := r.text(idField)
+                if !seen.has(rid) {
+                    seen.put(rid, true)
+                    rows.push(r)
+                }
+            }
+        }
+        return Json { ok: true, items: rows }
+    }
+
+    fetchActivity := () => {
+        res := orGet(apiCfg, http, "/activity", Json {})
+        if !res.flag("ok") {
+            if isAuthStatus(res.num("status"), res.text("error")) {
+                return Json {
+                    ok: false,
+                    isSetupError: true,
+                    items: [],
+                    error: "OpenRouter's /activity endpoint only accepts a management key. Replace this account's credential with a management key to collect spend."
+                }
+            }
+            return Json { ok: false, items: [], status: res.num("status"), error: res.text("error") }
+        }
+        checked := requireListPage(res.get("body"), "OpenRouter", "/activity", "data")
+        if !checked.flag("ok") {
+            return Json { ok: false, items: [], error: checked.text("error") }
+        }
+        return Json { ok: true, items: checked.rows("items") }
+    }
+
+    listResourcesImpl := (typeId: string, accountId: string) => {
+        if !hasManagementKey && isManagementOnlyType(typeId) {
+            return Json { ok: true, items: [] }
+        }
+        nowStr := isoFromMillis(now())
+
+        if typeId == "model" {
+            res := fetchAllModels()
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for m in res.rows("items") { out.push(mapModel(accountId, nowStr, m)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "model-endpoint" {
+            listing := orGet(apiCfg, http, "/models", Json {
+                limit: ENDPOINT_FANOUT_MODELS,
+                sort: "most-popular",
+                output_modalities: "all"
+            })
+            if !listing.flag("ok") { return Json { ok: false, items: [], error: listing.text("error") } }
+            checked := requireListPage(listing.get("body"), "OpenRouter", "/models", "data")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            var out: Json[] = []
+            for m in checked.rows("items") {
+                mId := m.text("id")
+                epRes := fetchModelEndpoints(mId)
+                if !epRes.flag("ok") { return Json { ok: false, items: [], error: epRes.text("error") } }
+                for ep in epRes.rows("endpoints") {
+                    out.push(mapEndpoint(accountId, nowStr, mId, ep))
+                }
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "provider" {
+            res := orGet(apiCfg, http, "/providers", Json {})
+            if !res.flag("ok") { return Json { ok: false, items: [], error: res.text("error") } }
+            checked := requireListPage(res.get("body"), "OpenRouter", "/providers", "data")
+            if !checked.flag("ok") { return Json { ok: false, items: [], error: checked.text("error") } }
+            var out: Json[] = []
+            for p in checked.rows("items") {
+                slug := p.text("slug")
+                pName := p.text("name")
+                out.push(Json {
+                    id: accountId + ":provider:" + slug,
+                    pluginId: "openrouter",
+                    resourceTypeId: "provider",
+                    accountId,
+                    displayName: pName != "" ? pName : slug,
+                    externalId: slug,
+                    fields: Json {
+                        slug,
+                        name: pName,
+                        headquarters: p.text("headquarters"),
+                        datacenters: joinJsonStrings(p.get("datacenters")),
+                        privacyPolicyUrl: p.text("privacy_policy_url"),
+                        termsOfServiceUrl: p.text("terms_of_service_url"),
+                        statusPageUrl: p.text("status_page_url")
+                    },
+                    resolvedOutputs: Json {},
+                    secretStates: [],
+                    createdAt: nowStr,
+                    updatedAt: nowStr
+                })
+            }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "api-key" {
+            res := acrossWorkspaces("/keys", "hash", Json { include_disabled: true, include_expired: true }, true, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for k in res.rows("items") { out.push(mapKey(accountId, nowStr, k)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "guardrail" {
+            res := acrossWorkspaces("/guardrails", "id", Json {}, false, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for g in res.rows("items") { out.push(mapGuardrail(accountId, g, [], false)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "workspace" {
+            res := orGetAllOffset(apiCfg, http, "/workspaces", "data", Json {}, managementPageSize(), managementMaxPages(), true, true, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for w in res.rows("items") { out.push(mapWorkspace(accountId, w, jsonValue(null), false, 0, false)) }
+            return Json { ok: true, items: out }
+        }
+        if typeId == "byok-credential" {
+            res := acrossWorkspaces("/byok", "id", Json {}, false, false)
+            if !res.flag("ok") { return res }
+            var out: Json[] = []
+            for b in res.rows("items") { out.push(mapByok(accountId, b)) }
+            return Json { ok: true, items: out }
+        }
+        return Json { ok: false, items: [], error: "OpenRouter plugin: unknown resource type \"" + typeId + "\"" }
+    }
+
+    getResourceImpl := (typeId: string, resourceId: string, accountId: string) => {
+        extId := externalIdOf(resourceId)
+        nowStr := isoFromMillis(now())
+
+        if typeId == "api-key" {
+            res := orGet(apiCfg, http, "/keys/" + pathEncode(extId), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            return Json { ok: true, resource: mapKey(accountId, nowStr, res.get("body").get("data")) }
+        }
+        if typeId == "guardrail" {
+            encId := pathEncode(extId)
+            res := orGet(apiCfg, http, "/guardrails/" + encId, Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            assignRes := orGetAllOffset(
+                apiCfg,
+                http,
+                "/guardrails/" + encId + "/assignments/keys",
+                "data",
+                Json {},
+                managementPageSize(),
+                managementMaxPages(),
+                true,
+                true,
+                true
+            )
+            hasAssign := assignRes.flag("ok")
+            assignments := hasAssign ? assignRes.rows("items") : []
+            return Json { ok: true, resource: mapGuardrail(accountId, res.get("body").get("data"), assignments, hasAssign) }
+        }
+        if typeId == "workspace" {
+            encId := pathEncode(extId)
+            res := orGet(apiCfg, http, "/workspaces/" + encId, Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            budgetsRes := orGet(apiCfg, http, "/workspaces/" + encId + "/budgets", Json {})
+            membersRes := orGet(apiCfg, http, "/workspaces/" + encId + "/members", Json { limit: 1 })
+            hasBudgets := budgetsRes.flag("ok")
+            budgets := hasBudgets ? budgetsRes.get("body") : jsonValue(null)
+            var hasMembers = false
+            var memberCount = 0
+            if membersRes.flag("ok") {
+                mBody := membersRes.get("body")
+                if mBody.get("total_count").kind() == "number" {
+                    hasMembers = true
+                    memberCount = mBody.num("total_count")
+                } else if mBody.get("data").kind() == "array" {
+                    hasMembers = true
+                    memberCount = mBody.rows("data").length
+                }
+            }
+            return Json { ok: true, resource: mapWorkspace(accountId, res.get("body").get("data"), budgets, hasBudgets, memberCount, hasMembers) }
+        }
+        if typeId == "byok-credential" {
+            res := orGet(apiCfg, http, "/byok/" + pathEncode(extId), Json {})
+            if !res.flag("ok") { return Json { ok: false, error: res.text("error") } }
+            return Json { ok: true, resource: mapByok(accountId, res.get("body").get("data")) }
+        }
+        if typeId == "model-endpoint" {
+            sp := splitEndpointExternalId(extId)
+            mId := sp.text("modelId")
+            epName := sp.text("endpointName")
+            epRes := fetchModelEndpoints(mId)
+            if !epRes.flag("ok") { return Json { ok: false, error: epRes.text("error") } }
+            for ep in epRes.rows("endpoints") {
+                if ep.text("name") == epName {
+                    return Json { ok: true, resource: mapEndpoint(accountId, nowStr, mId, ep) }
+                }
+            }
+            return Json { ok: false, error: "OpenRouter plugin: endpoint " + extId + " not found" }
+        }
+        if typeId == "model" {
+            sp := splitAuthorSlug(extId)
+            author := sp.text("author")
+            slug := sp.text("slug")
+            if author != "" && slug != "" {
+                epRes := orGet(apiCfg, http, "/models/" + pathEncode(author) + "/" + pathEncode(slug) + "/endpoints", Json {})
+                if !epRes.flag("ok") { return Json { ok: false, error: epRes.text("error") } }
+                catRes := fetchAllModels()
+                if !catRes.flag("ok") { return Json { ok: false, error: catRes.text("error") } }
+                detailData := epRes.get("body").get("data")
+                if detailData.kind() == "object" {
+                    var modelObj = detailData
+                    for cRow in catRes.rows("items") {
+                        if cRow.text("id") == extId {
+                            modelObj = cRow
+                            break
+                        }
+                    }
+                    resource := mapModel(accountId, nowStr, modelObj)
+                    epsVal := detailData.get("endpoints")
+                    epsEncoded := epsVal.kind() == "array" ? epsVal.encode() : "[]"
+                    var stash = Json { __endpoints__: epsEncoded }
+                    if isAudioModel(modelObj) {
+                        spRes := fetchSpeechCatalogue()
+                        if spRes.flag("ok") {
+                            stash = stash.set("__speech__", jsonValue(spRes.get("catalogue").encode()))
+                        }
+                    }
+                    return Json { ok: true, resource: resource.set("resolvedOutputs", stash) }
+                }
+            }
+        }
+
+        allRes := listResourcesImpl(typeId, accountId)
+        if !allRes.flag("ok") { return Json { ok: false, error: allRes.text("error") } }
+        for item in allRes.rows("items") {
+            if item.text("id") == resourceId {
+                return Json { ok: true, resource: item }
+            }
+        }
+        return Json { ok: false, error: "OpenRouter plugin: resource " + typeId + "/" + resourceId + " not found" }
+    }
+
+    pickerSources := (needProviders: bool, needModels: bool, needKeys: bool, needWorkspaces: bool) => {
+        var providers: Json[] = []
+        if needProviders {
+            pRes := orGet(apiCfg, http, "/providers", Json {})
+            if pRes.flag("ok") {
+                for p in pRes.get("body").rows("data") {
+                    var entry = Json { slug: p.text("slug") }
+                    if p.text("name") != "" { entry = entry.set("name", jsonValue(p.text("name"))) }
+                    providers.push(entry)
+                }
+            }
+        }
+        var models: Json[] = []
+        if needModels {
+            mRes := fetchAllModels()
+            if mRes.flag("ok") {
+                for m in mRes.rows("items") {
+                    var entry = Json { id: m.text("id") }
+                    if m.text("name") != "" { entry = entry.set("name", jsonValue(m.text("name"))) }
+                    models.push(entry)
+                }
+            }
+        }
+        var keys: Json[] = []
+        if needKeys {
+            kRes := acrossWorkspaces("/keys", "hash", Json {}, true, true)
+            if kRes.flag("ok") {
+                for k in kRes.rows("items") {
+                    var entry = Json { hash: k.text("hash") }
+                    if k.text("name") != "" { entry = entry.set("name", jsonValue(k.text("name"))) }
+                    if k.text("label") != "" { entry = entry.set("label", jsonValue(k.text("label"))) }
+                    keys.push(entry)
+                }
+            }
+        }
+        var workspaces: Json[] = []
+        if needWorkspaces {
+            wRes := orGetAllOffset(apiCfg, http, "/workspaces", "data", Json {}, managementPageSize(), managementMaxPages(), true, true, true)
+            if wRes.flag("ok") {
+                for w in wRes.rows("items") {
+                    var entry = Json { id: w.text("id"), name: w.text("name") }
+                    if w.text("slug") != "" { entry = entry.set("slug", jsonValue(w.text("slug"))) }
+                    workspaces.push(entry)
+                }
+            }
+        }
+        return Json { providers, models, keys, workspaces }
+    }
+
+    applyWorkspaceBudgets := (workspaceId: string, fields: Json) => {
+        chRes := workspaceBudgetChanges(fields)
+        if !chRes.flag("ok") { return chRes }
+        ref := pathEncode(workspaceId)
+        hasByok := fields.get("includeByokInBudgets").exists()
+        includeByok := fields.text("includeByokInBudgets") == "true"
+
+        for change in chRes.rows("changes") {
+            interval := pathEncode(change.text("interval"))
+            limitVal := change.get("limitUsd")
+            if !limitVal.present() || limitVal.kind() == "null" {
+                delRes := orDelete(apiCfg, http, "/workspaces/" + ref + "/budgets/" + interval, Json {})
+                if !delRes.flag("ok") && !isNotFoundStatus(delRes.num("status"), delRes.text("error")) {
+                    return Json { ok: false, error: delRes.text("error") }
+                }
+            } else {
+                var putBody = Json { limit_usd: limitVal }
+                if hasByok {
+                    putBody = putBody.set("include_byok_in_budgets", jsonValue(includeByok))
+                }
+                putRes := orPut(apiCfg, http, "/workspaces/" + ref + "/budgets/" + interval, Json {}, putBody)
+                if !putRes.flag("ok") {
+                    return Json { ok: false, error: putRes.text("error") }
+                }
+            }
+        }
+        return Json { ok: true }
+    }
+
+    resolveSpeechModel := (picked: string, resourceId: string, half: string) => {
+        resourceModel := externalIdOf(resourceId)
+        spRes := fetchSpeechCatalogue()
+        var list: Json[] = []
+        if spRes.flag("ok") {
+            list = spRes.get("catalogue").rows(half)
+        }
+        valid := dict<bool>()
+        for m in list { valid.put(m.text("id"), true) }
+
+        if picked != "" && (list.length == 0 || valid.has(picked)) { return picked }
+        if resourceModel != "" && valid.has(resourceModel) { return resourceModel }
+        if list.length > 0 { return list[0].text("id") }
+        return half == "tts" ? FALLBACK_TTS_MODEL : FALLBACK_STT_MODEL
+    }
+
+    resolveVoice := (picked: string, model: string) => {
+        spRes := fetchSpeechCatalogue()
+        var supported: string[] = []
+        if spRes.flag("ok") {
+            for m in spRes.get("catalogue").rows("tts") {
+                if m.text("id") == model {
+                    for v in m.rows("supported_voices") { supported.push(v.asText()) }
+                    break
+                }
+            }
+        }
+        if picked != "" && (supported.length == 0 || includes(supported, picked)) { return picked }
+        if supported.length > 0 { return supported[0] }
+        if picked != "" { return picked }
+        return FALLBACK_TTS_VOICE
+    }
+
+    queryAnalyticsSeries := (filterObj: Json, startMs: number, endMs: number) => {
+        span := endMs - startMs
+        var granularity = "day"
+        if span <= 6 * HOUR_MS {
+            granularity = "minute"
+        } else if span <= 7 * 24 * HOUR_MS {
+            granularity = "hour"
+        }
+        timeRange := Json {
+            start: isoFromMillis(startMs),
+            end: isoFromMillis(endMs)
+        }
+        usageMetrics := analyticsUsageMetrics()
+        usageRes := orPost(apiCfg, http, "/analytics/query", Json {}, Json {
+            metrics: metricNames(usageMetrics),
+            filters: [filterObj],
+            granularity,
+            limit: 1000,
+            time_range: timeRange
+        })
+        if !usageRes.flag("ok") {
+            return Json { ok: false, status: usageRes.num("status"), error: usageRes.text("error"), series: [] }
+        }
+        var outSeries: Json[] = analyticsSeries(usageRes.get("body"), usageMetrics, granularity)
+        if span <= ANALYTICS_LATENCY_MAX_DAYS * 24 * HOUR_MS {
+            perfMetrics := analyticsPerformanceMetrics()
+            perfRes := orPost(apiCfg, http, "/analytics/query", Json {}, Json {
+                metrics: metricNames(perfMetrics),
+                filters: [filterObj],
+                granularity,
+                limit: 1000,
+                time_range: timeRange
+            })
+            if perfRes.flag("ok") {
+                for s in analyticsSeries(perfRes.get("body"), perfMetrics, granularity) {
+                    outSeries.push(s)
+                }
+            }
+        }
+        return Json { ok: true, series: outSeries }
+    }
+
+    activitySeries := (modelId: string, startMs: number, endMs: number) => {
+        var outSeries: Json[] = []
+        actRes := fetchActivity()
+        if !actRes.flag("ok") { return outSeries }
+        items := actRes.rows("items")
+
+        specs := [
+            Json { label: "Spend", unit: "USD", field: "usage" },
+            Json { label: "Requests", unit: "requests", field: "requests" },
+            Json { label: "Prompt tokens", unit: "tokens", field: "prompt_tokens" },
+            Json { label: "Completion tokens", unit: "tokens", field: "completion_tokens" },
+            Json { label: "Reasoning tokens", unit: "tokens", field: "reasoning_tokens" }
+        ]
+        for spec in specs {
+            fieldName := spec.text("field")
+            sums := dict<number>()
+            var tsKeys: string[] = []
+            for item in items {
+                if item.text("model") != modelId && item.text("model_permaslug") != modelId { continue }
+                dateStr := item.text("date")
+                timestamp := isoMillis(dateStr + "T00:00:00Z")
+                if !finite(timestamp) || timestamp < startMs || timestamp > endMs { continue }
+                val := item.get(fieldName)
+                if val.kind() != "number" { continue }
+                tsKey := "" + timestamp
+                if !sums.has(tsKey) { tsKeys.push(tsKey) }
+                sums.put(tsKey, sums.getOr(tsKey, 0) + val.asNum())
+            }
+            if tsKeys.length == 0 { continue }
+            var pts: Json[] = []
+            for k in tsKeys {
+                pts.push(Json { timestamp: parseNumber(k), value: sums.getOr(k, 0) })
+            }
+            ordered := sorted(pts, (a: Json, b: Json) => comparePoints(a, b))
+            outSeries.push(Json {
+                label: spec.text("label"),
+                unit: spec.text("unit"),
+                points: ordered
+            })
+        }
+        return outSeries
+    }
+
+    capabilities := dict<async (args: Json[]) => ClientReply>()
+
+    capabilities.put("synthesizeSpeech", (args: Json[]) => {
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        if inferenceKey == "" {
+            return ClientReply.Err("OpenRouter plugin: this needs an inference API key. Management keys are rejected by completion endpoints. Add one under the account's credentials (openrouter.ai/settings/keys).", 0)
+        }
+        model := resolveSpeechModel(payload.text("modelId"), resourceId, "tts")
+        voice := resolveVoice(payload.text("voiceId"), model)
+        text := payload.text("text")
+        started := now()
+
+        reqBody := Json {
+            model,
+            input: text,
+            voice,
+            response_format: "mp3"
+        }.encode()
+        reqHeaders := Json {
+            Authorization: "Bearer " + inferenceKey,
+            "Content-Type": "application/json",
+            Accept: "audio/mpeg"
+        }
+        url := openRouterBaseUrl() + "/audio/speech"
+
+        var status = 0
+        var audioBase64 = ""
+        var byteLen = 0
+        var mimeType = "audio/mpeg"
+        var errText = ""
+
+        if http.request != null {
+            var reqObj = Json { url, method: "POST", headers: reqHeaders, body: reqBody, responseEncoding: "binary" }
+            if caCert != "" { reqObj = reqObj.set("caCert", jsonValue(caCert)) }
+            resVal := http.request(reqObj)
+            if !resVal.present() { return ClientReply.Err("OpenRouter network error for /audio/speech", 0) }
+            status = resVal.num("status")
+            ct := lowerHeaderLookup(resVal.get("headers"), "content-type")
+            if ct != "" { mimeType = ct }
+            if status < 200 || status >= 300 {
+                errText = resVal.text("body")
+                if errText == "" && resVal.text("bodyBase64") != "" {
+                    decodedErr := fromBase64(resVal.text("bodyBase64"))
+                    errText = decodedErr.present() && decodedErr.validUtf8() ? decodedErr.text() : ""
+                }
+            } else {
+                if resVal.text("bodyBase64") != "" {
+                    audioBase64 = resVal.text("bodyBase64")
+                    decoded := fromBase64(audioBase64)
+                    byteLen = decoded.present() ? decoded.size() : floor((len(audioBase64) * 3) / 4)
+                } else {
+                    rawStr := resVal.text("body")
+                    rawBytes := utf8(rawStr)
+                    audioBase64 = rawBytes.base64()
+                    byteLen = rawBytes.size()
+                }
+            }
+        } else {
+            res := fetchOnce(Json {
+                url,
+                method: "POST",
+                headers: reqHeaders,
+                bodyBase64: utf8(reqBody).base64(),
+                maxBytes: 16777216,
+                timeoutMs: 60000
+            })
+            if !res.present() { return ClientReply.Err("OpenRouter network error for /audio/speech", 0) }
+            status = res.num("status")
+            ct := lowerHeaderLookup(res.get("headers"), "content-type")
+            if ct != "" { mimeType = ct }
+            b64 := res.text("bodyBase64")
+            decoded := fromBase64(b64)
+            if status < 200 || status >= 300 {
+                errText = decoded.present() && decoded.validUtf8() ? decoded.text() : ""
+            } else {
+                audioBase64 = b64
+                byteLen = decoded.present() ? decoded.size() : floor((len(b64) * 3) / 4)
+            }
+        }
+
+        if status < 200 || status >= 300 {
+            return ClientReply.Err("OpenRouter API error " + status + " for /audio/speech: " + errText, status)
+        }
+        elapsed := now() - started
+        charCount := len(text)
+        return ClientReply.Ok(Json {
+            audioBase64,
+            mimeType,
+            fileName: "openrouter-" + voice + ".mp3",
+            summary: formatLocaleNum(charCount) + " characters · " + model + " · voice " + voice + " · " + fixed(byteLen / 1024, 0) + " KB · " + elapsed + " ms",
+            characters: charCount
+        })
+    })
+
+    capabilities.put("transcribeAudio", (args: Json[]) => {
+        resourceId := args.length > 1 ? args[1].asText() : ""
+        payload := args.length > 3 ? args[3] : (args.length > 0 && args[0].kind() == "object" ? args[0] : Json {})
+        if inferenceKey == "" {
+            return ClientReply.Err("OpenRouter plugin: this needs an inference API key. Management keys are rejected by completion endpoints. Add one under the account's credentials (openrouter.ai/settings/keys).", 0)
+        }
+        infCfg := openRouterConfig(inferenceKey, caCert)
+        audioB64 := payload.text("audioBase64")
+        sizeBytes := floor((len(audioB64) * 3) / 4)
+        if sizeBytes > STT_MAX_AUDIO_BYTES {
+            return ClientReply.Err("OpenRouter plugin: clip is " + fixed(sizeBytes / 1024 / 1024, 1) + " MB, over the " + (STT_MAX_AUDIO_BYTES / 1024 / 1024) + " MB limit", 0)
+        }
+
+        model := resolveSpeechModel(payload.text("modelId"), resourceId, "stt")
+        var baseBody = Json {
+            model,
+            input_audio: Json {
+                data: audioB64,
+                format: audioFormatForMime(payload.text("mimeType"))
+            }
+        }
+        lang := payload.text("language")
+        if lang != "" && lang != "auto" {
+            baseBody = baseBody.set("language", jsonValue(lang))
+        }
+
+        started := now()
+        var verboseBody = baseBody.set("response_format", jsonValue("verbose_json"))
+        verboseBody = verboseBody.set("timestamp_granularities", jsonValue(["segment", "word"]))
+        var res = orPost(infCfg, http, "/audio/transcriptions", Json {}, verboseBody)
+        if !res.flag("ok") {
+            res = orPost(infCfg, http, "/audio/transcriptions", Json {}, baseBody)
+        }
+        if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+        elapsed := now() - started
+
+        body := res.get("body")
+        var words: Json[] = []
+        for w in body.rows("words") {
+            var item = Json {
+                text: w.text("word"),
+                start: w.num("start"),
+                end: w.num("end")
+            }
+            if w.get("speaker").kind() == "number" {
+                item = item.set("speaker", jsonValue("Speaker " + (w.num("speaker") + 1)))
+            }
+            words.push(item)
+        }
+        var segments: Json[] = []
+        for s in body.rows("segments") {
+            var item = Json {
+                text: s.text("text"),
+                start: s.num("start"),
+                end: s.num("end")
+            }
+            if s.get("speaker").kind() == "number" {
+                item = item.set("speaker", jsonValue("Speaker " + (s.num("speaker") + 1)))
+            }
+            segments.push(item)
+        }
+        timings := words.length > 0 ? words : segments
+
+        usageObj := body.get("usage")
+        var hasDuration = false
+        var durationVal = 0
+        if body.get("duration").kind() == "number" {
+            hasDuration = true
+            durationVal = body.num("duration")
+        } else if usageObj.kind() == "object" && usageObj.get("seconds").kind() == "number" {
+            hasDuration = true
+            durationVal = usageObj.num("seconds")
+        }
+
+        var sumParts: string[] = [model]
+        if hasDuration {
+            sumParts.push(fixed(durationVal, 2) + "s audio")
+        }
+        if usageObj.kind() == "object" && usageObj.get("cost").kind() == "number" {
+            sumParts.push("$" + fixed(usageObj.num("cost"), 6))
+        }
+        sumParts.push(fixed(sizeBytes / 1024, 0) + " KB uploaded")
+        sumParts.push("" + elapsed + " ms")
+
+        var out = Json {
+            text: body.text("text"),
+            summary: join(sumParts, " · ")
+        }
+        if body.text("language") != "" {
+            out = out.set("language", jsonValue(body.text("language")))
+        }
+        if hasDuration {
+            out = out.set("durationSeconds", jsonValue(durationVal))
+        }
+        if timings.length > 0 {
+            out = out.set("words", jsonValue(timings))
+        }
+        return ClientReply.Ok(out)
+    })
+
+    return PluginClient {
+        listResources: (typeId: string, accountId: string) => {
+            res := listResourcesImpl(typeId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("items"))
+        },
+        getResource: (typeId: string, resourceId: string, accountId: string) => {
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Ok(res.get("resource"))
+        },
+        resolveOutput: (typeId: string, resourceId: string, outputKey: string, accountId: string) => {
+            res := getResourceImpl(typeId, resourceId, accountId)
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            resource := res.get("resource")
+            stored := resource.get("resolvedOutputs").get(outputKey)
+            if stored.present() { return ClientReply.Ok(jsonValue(stored.asText())) }
+            direct := resource.get("fields").get(outputKey)
+            if direct.present() { return ClientReply.Ok(jsonValue(direct.asText())) }
+            return ClientReply.Err("OpenRouter plugin: cannot resolve output \"" + outputKey + "\" for type \"" + typeId + "\"", 0)
+        },
+        fetchCreditBalance: (_opts: Json) => {
+            res := orGet(apiCfg, http, "/credits", Json {})
+            if !res.flag("ok") {
+                if isAuthStatus(res.num("status"), res.text("error")) {
+                    return ClientReply.Err("OpenRouter only exposes the account credit balance to a provisioning key. Add one to this account to track credits.", res.num("status"))
+                }
+                return ClientReply.Err(res.text("error"), res.num("status"))
+            }
+            dataObj := res.get("body").get("data")
+            granted := dataObj.kind() == "object" && dataObj.get("total_credits").kind() == "number" ? dataObj.num("total_credits") : 0
+            used := dataObj.kind() == "object" && dataObj.get("total_usage").kind() == "number" ? dataObj.num("total_usage") : 0
+            return ClientReply.Ok(jsonValue([
+                Json {
+                    key: "default",
+                    label: "Account credits",
+                    remaining: granted - used,
+                    currency: "USD",
+                    granted
+                }
+            ]))
+        },
+        fetchDashboardStats: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            accountId := opts.text("accountId")
+            if resourceTypeId == "api-key" {
+                res := getResourceImpl(resourceTypeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                f := res.get("resource").get("fields")
+                st := keyStatus(f)
+                limitVal := f.num("limit")
+                var stats: Json[] = [
+                    Json { label: "Usage", value: "$" + fixed(f.num("usage"), 4) },
+                    Json { label: "Limit", value: limitVal > 0 ? "$" + fixed(limitVal, 2) : "unlimited" },
+                    Json {
+                        label: "Status",
+                        value: toLower(st),
+                        variant: st == "Active" ? "status-healthy" : "status-degraded"
+                    }
+                ]
+                credRes := orGet(apiCfg, http, "/credits", Json {})
+                if credRes.flag("ok") {
+                    cData := credRes.get("body").get("data")
+                    total := cData.kind() == "object" ? cData.num("total_credits") : 0
+                    used := cData.kind() == "object" ? cData.num("total_usage") : 0
+                    stats.push(Json { label: "Account credits left", value: "$" + fixed(total - used, 2) })
+                }
+                return ClientReply.Ok(jsonValue(stats))
+            }
+            if resourceTypeId == "model" {
+                res := getResourceImpl(resourceTypeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                f := res.get("resource").get("fields")
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Context", value: formatLocaleNum(f.num("contextLength")) },
+                    Json { label: "Prompt", value: "$" + fixed(f.num("promptPricePerMillion"), 2) + "/M" },
+                    Json { label: "Completion", value: "$" + fixed(f.num("completionPricePerMillion"), 2) + "/M" }
+                ]))
+            }
+            if resourceTypeId == "model-endpoint" {
+                res := getResourceImpl(resourceTypeId, resourceId, accountId)
+                if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+                f := res.get("resource").get("fields")
+                uptime := f.num("uptimeLast1d")
+                var variant = "status-degraded"
+                if uptime >= 0.99 {
+                    variant = "status-healthy"
+                } else if uptime >= 0.9 {
+                    variant = "default"
+                }
+                return ClientReply.Ok(jsonValue([
+                    Json { label: "Provider", value: f.text("providerName") },
+                    Json { label: "Uptime (1d)", value: fixed(uptime * 100, 1) + "%", variant },
+                    Json { label: "p50 latency", value: "" + round(f.num("latencyP50")) + " ms" }
+                ]))
+            }
+            return ClientReply.Ok(jsonValue([]))
+        },
+        fetchCostData: (opts: Json) => {
+            costRange := opts.get("range").kind() == "object" ? opts.get("range") : opts
+            fromDate := costRange.text("fromDate")
+            toDate := costRange.text("toDate")
+            actRes := fetchActivity()
+            if !actRes.flag("ok") { return ClientReply.Err(actRes.text("error"), actRes.num("status")) }
+            var rows: Json[] = []
+            for item in actRes.rows("items") {
+                d := item.text("date")
+                if d < fromDate || d > toDate { continue }
+                provName := item.text("provider_name") != "" ? item.text("provider_name") : "OpenRouter"
+                resId := item.text("model") != "" ? item.text("model") : item.text("model_permaslug")
+                usageVal := item.get("usage").kind() == "number" ? item.num("usage") : 0
+                byokVal := item.get("byok_usage_inference").kind() == "number" ? item.num("byok_usage_inference") : 0
+                var row = Json {
+                    date: d,
+                    service: provName,
+                    resourceId: resId,
+                    currency: "USD",
+                    amount: usageVal + byokVal
+                }
+                if item.get("requests").kind() == "number" {
+                    row = row.set("usageAmount", jsonValue(item.num("requests")))
+                    row = row.set("usageUnit", jsonValue("Requests"))
+                }
+                var tagInput = Json { provider: "openrouter" }
+                if resId != "" {
+                    tagInput = tagInput.set("model", jsonValue(resId))
+                }
+                rows.push(withAiCostTags(row, tagInput))
+            }
+            return ClientReply.Ok(jsonValue(rows))
+        },
+        fetchMetricSeries: (opts: Json) => {
+            resourceTypeId := opts.text("resourceTypeId") != "" ? opts.text("resourceTypeId") : opts.text("typeId")
+            resourceId := opts.text("resourceId") != "" ? opts.text("resourceId") : opts.text("id")
+            timeRange := opts.get("timeRange").kind() == "object" ? opts.get("timeRange") : opts
+            id := externalIdOf(resourceId)
+            if id == "" { return ClientReply.Ok(jsonValue([])) }
+
+            endMs := timeRange.get("endMs").kind() == "number" ? timeRange.num("endMs") : now()
+            startMs := timeRange.get("startMs").kind() == "number" ? timeRange.num("startMs") : endMs - ACTIVITY_WINDOW_DAYS * 24 * 60 * 60 * 1000
+
+            var filterObj = Json {}
+            if resourceTypeId == "model" {
+                canonical := canonicalSlugOf(id)
+                var vals: string[] = [id]
+                if canonical != "" && canonical != id { vals.push(canonical) }
+                filterObj = Json { field: "model", operator: "in", value: vals }
+            } else if resourceTypeId == "api-key" {
+                filterObj = Json { field: "api_key_id", operator: "eq", value: id }
+            } else if resourceTypeId == "workspace" {
+                filterObj = Json { field: "workspace", operator: "eq", value: id }
+            } else {
+                return ClientReply.Ok(jsonValue([]))
+            }
+
+            qRes := queryAnalyticsSeries(filterObj, startMs, endMs)
+            if qRes.flag("ok") {
+                return ClientReply.Ok(qRes.get("series"))
+            }
+            st := qRes.num("status")
+            errMsg := qRes.text("error")
+            if st == 401 || st == 403 || st == 404 || testPattern("\\b(401|403|404)\\b", "", errMsg) {
+                if resourceTypeId == "model" {
+                    return ClientReply.Ok(jsonValue(activitySeries(id, startMs, endMs)))
+                }
+                return ClientReply.Ok(jsonValue([]))
+            }
+            return ClientReply.Err(errMsg, st)
+        },
+        getCreateConfig: (typeId: string, _parentResourceId: Json) => {
+            if typeId == "guardrail" {
+                return ClientReply.Ok(guardrailCreateConfig(pickerSources(true, true, true, true)))
+            }
+            if typeId == "workspace" {
+                return ClientReply.Ok(workspaceCreateConfig(pickerSources(false, true, false, false)))
+            }
+            if typeId == "byok-credential" {
+                return ClientReply.Ok(byokCreateConfig(pickerSources(true, false, false, true)))
+            }
+            if typeId == "api-key" {
+                sources := pickerSources(false, false, false, true)
+                wsRows := sources.rows("workspaces")
+                var fields: Json[] = [
+                    Json { key: "name", label: "Name", kind: "text", required: true }
+                ]
+                if wsRows.length > 0 {
+                    var wsOpts: Json[] = [Json { id: "", label: "Default workspace" }]
+                    for w in wsRows {
+                        wId := w.text("id")
+                        var wLabel = w.text("name")
+                        if wLabel == "" { wLabel = w.text("slug") }
+                        if wLabel == "" { wLabel = wId }
+                        wsOpts.push(Json { id: wId, label: wLabel })
+                    }
+                    fields.push(Json {
+                        key: "workspaceId",
+                        label: "Workspace",
+                        kind: "select",
+                        required: false,
+                        options: wsOpts,
+                        defaultValue: ""
+                    })
+                }
+                fields.push(Json {
+                    key: "limit",
+                    label: "Credit limit (USD)",
+                    kind: "number",
+                    required: false,
+                    description: "Leave blank for no limit."
+                })
+                fields.push(Json {
+                    key: "limitReset",
+                    label: "Limit resets",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "", label: "Never (lifetime limit)" },
+                        Json { id: "daily", label: "Daily" },
+                        Json { id: "weekly", label: "Weekly" },
+                        Json { id: "monthly", label: "Monthly" }
+                    ],
+                    defaultValue: ""
+                })
+                fields.push(Json {
+                    key: "expiresAt",
+                    label: "Expires at",
+                    kind: "datetime",
+                    required: false,
+                    description: "Leave blank for a key that never expires."
+                })
+                fields.push(Json {
+                    key: "includeByokInLimit",
+                    label: "Count BYOK usage toward the limit",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "false", label: "No" },
+                        Json { id: "true", label: "Yes" }
+                    ],
+                    defaultValue: "false"
+                })
+                return ClientReply.Ok(Json { fields })
+            }
+            return ClientReply.Err("OpenRouter plugin: no create config for type \"" + typeId + "\"", 0)
+        },
+        createResource: (typeId: string, accountId: string, fields: Json, _parentResourceId: Json) => {
+            if typeId == "api-key" {
+                name := fields.text("name")
+                if name == "" { return ClientReply.Err("OpenRouter plugin: missing API key name", 0) }
+                var body = Json { name }
+                if fields.text("workspaceId") != "" { body = body.set("workspace_id", jsonValue(fields.text("workspaceId"))) }
+                if fields.text("limit") != "" { body = body.set("limit", jsonValue(parseNumber(fields.text("limit")))) }
+                if fields.text("limitReset") != "" { body = body.set("limit_reset", jsonValue(fields.text("limitReset"))) }
+                if fields.text("expiresAt") != "" { body = body.set("expires_at", jsonValue(fields.text("expiresAt"))) }
+                if fields.text("includeByokInLimit") == "true" { body = body.set("include_byok_in_limit", jsonValue(true)) }
+                created := orPost(apiCfg, http, "/keys", Json {}, body)
+                if !created.flag("ok") { return ClientReply.Err(created.text("error"), created.num("status")) }
+                cBody := created.get("body")
+                var resource = mapKey(accountId, isoFromMillis(now()), cBody.get("data"))
+                if cBody.text("key") != "" {
+                    resource = resource.set("resolvedOutputs", Json { apiKey: cBody.text("key") })
+                }
+                return ClientReply.Ok(resource)
+            }
+            if typeId == "guardrail" {
+                name := fields.text("name")
+                if name == "" { return ClientReply.Err("OpenRouter plugin: missing guardrail name", 0) }
+                rest := fields.dropKey("assignedKeys").dropKey("workspaceId")
+                gbRes := guardrailBody(rest)
+                if !gbRes.flag("ok") { return ClientReply.Err(gbRes.text("error"), 0) }
+                var body = gbRes.get("body").set("name", jsonValue(name))
+                if fields.text("workspaceId") != "" {
+                    body = body.set("workspace_id", jsonValue(fields.text("workspaceId")))
+                }
+                created := orPost(apiCfg, http, "/guardrails", Json {}, body)
+                if !created.flag("ok") { return ClientReply.Err(created.text("error"), created.num("status")) }
+                gData := created.get("body").get("data")
+                keyHashes := parseList(fields.text("assignedKeys"))
+                if keyHashes.length > 0 {
+                    assignRes := orPost(apiCfg, http, "/guardrails/" + pathEncode(gData.text("id")) + "/assignments/keys", Json {}, Json {
+                        key_hashes: keyHashes
+                    })
+                    if !assignRes.flag("ok") { return ClientReply.Err(assignRes.text("error"), assignRes.num("status")) }
+                }
+                return ClientReply.Ok(mapGuardrail(accountId, gData, [], false))
+            }
+            if typeId == "workspace" {
+                name := fields.text("name")
+                slug := fields.text("slug")
+                if name == "" { return ClientReply.Err("OpenRouter plugin: missing workspace name", 0) }
+                if slug == "" { return ClientReply.Err("OpenRouter plugin: missing workspace slug", 0) }
+                wbRes := workspaceBody(fields)
+                if !wbRes.flag("ok") { return ClientReply.Err(wbRes.text("error"), 0) }
+                body := wbRes.get("body").set("name", jsonValue(name)).set("slug", jsonValue(slug))
+                created := orPost(apiCfg, http, "/workspaces", Json {}, body)
+                if !created.flag("ok") { return ClientReply.Err(created.text("error"), created.num("status")) }
+                wData := created.get("body").get("data")
+                bRes := applyWorkspaceBudgets(wData.text("id"), fields)
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+                return ClientReply.Ok(mapWorkspace(accountId, wData, jsonValue(null), false, 0, false))
+            }
+            if typeId == "byok-credential" {
+                provider := fields.text("provider")
+                keyVal := fields.text("key")
+                if provider == "" { return ClientReply.Err("OpenRouter plugin: pick a provider", 0) }
+                if keyVal == "" { return ClientReply.Err("OpenRouter plugin: the provider API key is required", 0) }
+                var body = byokBody(fields).set("provider", jsonValue(provider)).set("key", jsonValue(keyVal))
+                if fields.text("workspaceId") != "" {
+                    body = body.set("workspace_id", jsonValue(fields.text("workspaceId")))
+                }
+                created := orPost(apiCfg, http, "/byok", Json {}, body)
+                if !created.flag("ok") { return ClientReply.Err(created.text("error"), created.num("status")) }
+                return ClientReply.Ok(mapByok(accountId, created.get("body").get("data")))
+            }
+            return ClientReply.Err("OpenRouter plugin: cannot create type \"" + typeId + "\"", 0)
+        },
+        updateResource: (typeId: string, resourceId: string, accountId: string, fields: Json) => {
+            extId := requireExternalId(resourceId)
+            if extId == "" { return ClientReply.Err("OpenRouter plugin: resource \"" + resourceId + "\" has no id", 0) }
+
+            if typeId == "guardrail" {
+                gbRes := guardrailBody(fields)
+                if !gbRes.flag("ok") { return ClientReply.Err(gbRes.text("error"), 0) }
+                body := gbRes.get("body")
+                if body.keys().length > 0 {
+                    pRes := orPatch(apiCfg, http, "/guardrails/" + pathEncode(extId), Json {}, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                gRes := getResourceImpl(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+            if typeId == "workspace" {
+                wbRes := workspaceBody(fields)
+                if !wbRes.flag("ok") { return ClientReply.Err(wbRes.text("error"), 0) }
+                body := wbRes.get("body")
+                if body.keys().length > 0 {
+                    pRes := orPatch(apiCfg, http, "/workspaces/" + pathEncode(extId), Json {}, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                bRes := applyWorkspaceBudgets(extId, fields)
+                if !bRes.flag("ok") { return ClientReply.Err(bRes.text("error"), 0) }
+                gRes := getResourceImpl(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+            if typeId == "byok-credential" {
+                body := byokBody(fields)
+                if body.keys().length > 0 {
+                    pRes := orPatch(apiCfg, http, "/byok/" + pathEncode(extId), Json {}, body)
+                    if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                }
+                gRes := getResourceImpl(typeId, resourceId, accountId)
+                if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                return ClientReply.Ok(gRes.get("resource"))
+            }
+            if typeId == "api-key" {
+                var body = Json {}
+                if fields.get("name").exists() { body = body.set("name", jsonValue(fields.text("name"))) }
+                if fields.get("disabled").exists() { body = body.set("disabled", jsonValue(fields.text("disabled") == "true")) }
+                if fields.get("limit").exists() {
+                    limStr := fields.text("limit")
+                    body = body.set("limit", limStr == "" ? jsonValue(null) : jsonValue(parseNumber(limStr)))
+                }
+                if fields.get("limitReset").exists() {
+                    lrStr := fields.text("limitReset")
+                    body = body.set("limit_reset", lrStr == "" ? jsonValue(null) : jsonValue(lrStr))
+                }
+                if fields.get("includeByokInLimit").exists() {
+                    body = body.set("include_byok_in_limit", jsonValue(fields.text("includeByokInLimit") == "true"))
+                }
+                if body.keys().length == 0 {
+                    gRes := getResourceImpl(typeId, resourceId, accountId)
+                    if !gRes.flag("ok") { return ClientReply.Err(gRes.text("error"), gRes.num("status")) }
+                    return ClientReply.Ok(gRes.get("resource"))
+                }
+                pRes := orPatch(apiCfg, http, "/keys/" + pathEncode(extId), Json {}, body)
+                if !pRes.flag("ok") { return ClientReply.Err(pRes.text("error"), pRes.num("status")) }
+                return ClientReply.Ok(mapKey(accountId, isoFromMillis(now()), pRes.get("body").get("data")))
+            }
+            return ClientReply.Err("OpenRouter plugin: cannot update type \"" + typeId + "\"", 0)
+        },
+        deleteResource: (typeId: string, resourceId: string, _accountId: string) => {
+            extId := requireExternalId(resourceId)
+            if extId == "" { return ClientReply.Err("OpenRouter plugin: resource \"" + resourceId + "\" has no id", 0) }
+            enc := pathEncode(extId)
+
+            var delPath = ""
+            if typeId == "api-key" {
+                delPath = "/keys/" + enc
+            } else if typeId == "guardrail" {
+                delPath = "/guardrails/" + enc
+            } else if typeId == "workspace" {
+                delPath = "/workspaces/" + enc
+            } else if typeId == "byok-credential" {
+                delPath = "/byok/" + enc
+            } else {
+                return ClientReply.Err("OpenRouter plugin: cannot delete type \"" + typeId + "\"", 0)
+            }
+            res := orDelete(apiCfg, http, delPath, Json {})
+            if !res.flag("ok") { return ClientReply.Err(res.text("error"), res.num("status")) }
+            return ClientReply.Void
+        },
+        renderDetail: (resource: Json) => {
+            rtId := resource.text("resourceTypeId")
+            if rtId == "model" { return ClientReply.Ok(renderModelDetail(resource, inferenceKey != "")) }
+            if rtId == "model-endpoint" { return ClientReply.Ok(renderEndpointDetail(resource)) }
+            if rtId == "provider" { return ClientReply.Ok(renderProviderDetail(resource)) }
+            if rtId == "api-key" { return ClientReply.Ok(renderApiKeyDetail(resource)) }
+            if rtId == "guardrail" { return ClientReply.Ok(renderGuardrailDetail(resource)) }
+            if rtId == "workspace" { return ClientReply.Ok(renderWorkspaceDetail(resource)) }
+            if rtId == "byok-credential" { return ClientReply.Ok(renderByokDetail(resource)) }
+            return ClientReply.Ok(Json {
+                title: resource.text("displayName"),
+                subtitle: rtId,
+                status: Json { kind: "status-dot", status: "info" },
+                sections: [],
+                headerActions: []
+            })
+        },
+        renderSidebarItem: (resource: Json) => {
+            rtId := resource.text("resourceTypeId")
+            if rtId == "api-key" || rtId == "byok-credential" {
+                st := keyStatus(resource.get("fields")) == "Active" ? "healthy" : "degraded"
+                return Json {
+                    id: resource.text("id"),
+                    label: resource.text("displayName"),
+                    status: Json { kind: "status-dot", status: st }
+                }
+            }
+            if rtId == "model-endpoint" {
+                uptime := resource.get("fields").num("uptimeLast1d")
+                var st = "error"
+                if uptime >= 0.99 {
+                    st = "healthy"
+                } else if uptime >= 0.9 {
+                    st = "degraded"
+                }
+                return Json {
+                    id: resource.text("id"),
+                    label: resource.text("displayName"),
+                    status: Json { kind: "status-dot", status: st }
+                }
+            }
+            return Json {
+                id: resource.text("id"),
+                label: resource.text("displayName"),
+                status: Json { kind: "status-dot", status: "info" }
+            }
+        },
+        capabilities
+    }
+}

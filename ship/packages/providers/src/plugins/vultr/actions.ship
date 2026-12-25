@@ -1,0 +1,351 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { indexOf, substring, len, trim, toLower, contains, replace } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { decodePromptArgs } from "@infrawrench/ship-plugin-base"
+import {
+    vultrGet,
+    vultrSend,
+    trailingId,
+    intOrDefault,
+    listValue
+} from "./api"
+import { bootSource, splitCidr } from "./create"
+
+func splitSlash(id: string) Json {
+    i := indexOf(id, "/")
+    if i < 0 { return Json { a: id, b: "" } }
+    return Json { a: substring(id, 0, i), b: substring(id, i + 1, len(id)) }
+}
+
+export func deleteResource(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string) Json {
+    id := trailingId(resourceId)
+    parts := splitSlash(id)
+    a := parts.text("a")
+    b := parts.text("b")
+
+    if typeId == "instance" { return vultrSend(cfg, http, "DELETE", "/instances/" + id, jsonValue(null), false) }
+    if typeId == "bare-metal" { return vultrSend(cfg, http, "DELETE", "/bare-metals/" + id, jsonValue(null), false) }
+    if typeId == "block-storage" {
+        blkRes := vultrGet(cfg, http, "/blocks/" + id, Json {})
+        if !blkRes.flag("ok") { return blkRes }
+        blk := blkRes.get("body").get("block")
+        if blk.kind() == "object" && blk.text("attached_to_instance") != "" {
+            return Json { ok: false, error: "Detach the volume from its instance before deleting it." }
+        }
+        return vultrSend(cfg, http, "DELETE", "/blocks/" + id, jsonValue(null), false)
+    }
+    if typeId == "snapshot" { return vultrSend(cfg, http, "DELETE", "/snapshots/" + id, jsonValue(null), false) }
+    if typeId == "kubernetes-cluster" { return vultrSend(cfg, http, "DELETE", "/kubernetes/clusters/" + id, jsonValue(null), false) }
+    if typeId == "node-pool" { return vultrSend(cfg, http, "DELETE", "/kubernetes/clusters/" + a + "/node-pools/" + b, jsonValue(null), false) }
+    if typeId == "database" { return vultrSend(cfg, http, "DELETE", "/databases/" + id, jsonValue(null), false) }
+    if typeId == "database-user" { return vultrSend(cfg, http, "DELETE", "/databases/" + a + "/users/" + encodeUrlComponent(b), jsonValue(null), false) }
+    if typeId == "database-db" { return vultrSend(cfg, http, "DELETE", "/databases/" + a + "/dbs/" + encodeUrlComponent(b), jsonValue(null), false) }
+    if typeId == "load-balancer" { return vultrSend(cfg, http, "DELETE", "/load-balancers/" + id, jsonValue(null), false) }
+    if typeId == "firewall-group" { return vultrSend(cfg, http, "DELETE", "/firewalls/" + id, jsonValue(null), false) }
+    if typeId == "vpc" { return vultrSend(cfg, http, "DELETE", "/vpcs/" + id, jsonValue(null), false) }
+    if typeId == "reserved-ip" { return vultrSend(cfg, http, "DELETE", "/reserved-ips/" + id, jsonValue(null), false) }
+    if typeId == "domain" { return vultrSend(cfg, http, "DELETE", "/domains/" + encodeUrlComponent(id), jsonValue(null), false) }
+    if typeId == "dns-record" { return vultrSend(cfg, http, "DELETE", "/domains/" + encodeUrlComponent(a) + "/records/" + b, jsonValue(null), false) }
+    if typeId == "object-storage" { return vultrSend(cfg, http, "DELETE", "/object-storage/" + id, jsonValue(null), false) }
+    if typeId == "bucket" { return vultrSend(cfg, http, "DELETE", "/object-storage/" + a + "/bucket/" + encodeUrlComponent(b), jsonValue(null), false) }
+    if typeId == "ssh-key" { return vultrSend(cfg, http, "DELETE", "/ssh-keys/" + id, jsonValue(null), false) }
+    if typeId == "startup-script" { return vultrSend(cfg, http, "DELETE", "/startup-scripts/" + id, jsonValue(null), false) }
+    return Json { ok: false, error: "Vultr plugin: \"" + typeId + "\" cannot be deleted here" }
+}
+
+export func attachResource(
+    cfg: Json,
+    http: HttpHostServices,
+    sourceTypeId: string,
+    sourceResourceId: string,
+    targetTypeId: string,
+    targetResourceId: string
+) Json {
+    source := trailingId(sourceResourceId)
+    target := trailingId(targetResourceId)
+    if targetTypeId != "instance" {
+        return Json { ok: false, error: "Vultr plugin: cannot attach " + sourceTypeId + " to " + targetTypeId }
+    }
+    if sourceTypeId == "block-storage" {
+        return vultrSend(cfg, http, "POST", "/blocks/" + source + "/attach", Json { instance_id: target, live: true }, true)
+    }
+    if sourceTypeId == "reserved-ip" {
+        return vultrSend(cfg, http, "POST", "/reserved-ips/" + source + "/attach", Json { instance_id: target }, true)
+    }
+    if sourceTypeId == "firewall-group" {
+        return vultrSend(cfg, http, "PATCH", "/instances/" + target, Json { firewall_group_id: source }, true)
+    }
+    if sourceTypeId == "vpc" {
+        return vultrSend(cfg, http, "POST", "/instances/" + target + "/vpcs/attach", Json { vpc_id: source }, true)
+    }
+    return Json { ok: false, error: "Vultr plugin: cannot attach " + sourceTypeId + " to an instance" }
+}
+
+export func invokeAction(cfg: Json, http: HttpHostServices, typeId: string, resourceId: string, actionId: string) Json {
+    id := trailingId(resourceId)
+    if typeId == "instance" || typeId == "bare-metal" {
+        base := typeId == "instance" ? "/instances/" + id : "/bare-metals/" + id
+        if actionId == "start" || actionId == "halt" || actionId == "reboot" || actionId == "reinstall" {
+            return vultrSend(cfg, http, "POST", base + "/" + actionId, Json {}, true)
+        }
+        if actionId == "enable-backups" {
+            return vultrSend(cfg, http, "PATCH", base, Json { backups: "enabled" }, true)
+        }
+        if actionId == "disable-backups" {
+            return vultrSend(cfg, http, "PATCH", base, Json { backups: "disabled" }, true)
+        }
+    }
+    if typeId == "block-storage" && actionId == "detach" {
+        return vultrSend(cfg, http, "POST", "/blocks/" + id + "/detach", Json { live: true }, true)
+    }
+    if typeId == "reserved-ip" && actionId == "detach" {
+        return vultrSend(cfg, http, "POST", "/reserved-ips/" + id + "/detach", Json {}, true)
+    }
+    if typeId == "object-storage" && actionId == "regenerate-keys" {
+        return vultrSend(cfg, http, "POST", "/object-storage/" + id + "/regenerate-keys", Json {}, true)
+    }
+    if typeId == "database" && actionId == "maintenance" {
+        return vultrSend(cfg, http, "POST", "/databases/" + id + "/maintenance", Json {}, true)
+    }
+    if typeId == "load-balancer" && actionId == "remove-ssl" {
+        return vultrSend(cfg, http, "DELETE", "/load-balancers/" + id + "/ssl", jsonValue(null), false)
+    }
+    return Json { ok: false, error: "Vultr plugin: unknown action \"" + actionId + "\" for " + typeId }
+}
+
+export func firewallRuleBody(v: Json) Json {
+    ipType := v.text("ipType") == "v6" ? "v6" : "v4"
+    protocol := toLower(v.text("protocol") != "" ? v.text("protocol") : "tcp")
+    var subnet = ipType == "v6" ? "::" : "0.0.0.0"
+    var size = 0
+    var source = ""
+    if v.text("source") == "cloudflare" {
+        source = "cloudflare"
+    } else if v.text("source") == "cidr" {
+        raw := trim(v.text("cidr"))
+        withMask := contains(raw, "/") ? raw : raw + "/" + (ipType == "v6" ? "128" : "32")
+        parsed := splitCidr(withMask)
+        if !parsed.flag("ok") {
+            return Json { ok: false, error: "Enter an address or CIDR range, e.g. 203.0.113.0/24." }
+        }
+        subnet = parsed.text("subnet")
+        size = parsed.num("size")
+    }
+    var body = Json {
+        ip_type: ipType,
+        protocol,
+        subnet,
+        subnet_size: size
+    }
+    if (protocol == "tcp" || protocol == "udp") && v.text("port") != "" {
+        body = body.set("port", jsonValue(trim(v.text("port"))))
+    }
+    if source != "" { body = body.set("source", jsonValue(source)) }
+    if v.text("notes") != "" { body = body.set("notes", jsonValue(v.text("notes"))) }
+    return Json { ok: true, body }
+}
+
+export func executeCommand(
+    cfg: Json,
+    http: HttpHostServices,
+    typeId: string,
+    resourceId: string,
+    command: string,
+    cmdArgs: Json
+) Json {
+    id := trailingId(resourceId)
+    v := decodePromptArgs(cmdArgs)
+    key := typeId + ":" + command
+
+    // --- instances
+    if key == "instance:resize" {
+        if v.text("plan") == "" { return Json { ok: false, error: "Pick the new plan." } }
+        return vultrSend(cfg, http, "PATCH", "/instances/" + id, Json { plan: v.text("plan") }, true)
+    }
+    if key == "instance:set-firewall" {
+        return vultrSend(cfg, http, "PATCH", "/instances/" + id, Json { firewall_group_id: v.text("firewallGroupId") }, true)
+    }
+    if key == "instance:snapshot" {
+        var body = Json { instance_id: id }
+        if v.text("description") != "" { body = body.set("description", jsonValue(v.text("description"))) }
+        return vultrSend(cfg, http, "POST", "/snapshots", body, true)
+    }
+    if key == "instance:restore" {
+        norm := replace(v.text("source"), ":", "/")
+        sp := splitSlash(norm)
+        kind := sp.text("a")
+        sourceId := sp.text("b")
+        if sourceId == "" { return Json { ok: false, error: "Pick a backup or snapshot." } }
+        body := kind == "backup" ? Json { backup_id: sourceId } : Json { snapshot_id: sourceId }
+        return vultrSend(cfg, http, "POST", "/instances/" + id + "/restore", body, true)
+    }
+    if key == "instance:rebuild" {
+        bootRes := bootSource(v.text("image"))
+        if !bootRes.flag("ok") { return bootRes }
+        return vultrSend(cfg, http, "PATCH", "/instances/" + id, bootRes.get("fields"), true)
+    }
+    if key == "instance:reinstall" {
+        body := v.text("hostname") != "" ? Json { hostname: v.text("hostname") } : Json {}
+        return vultrSend(cfg, http, "POST", "/instances/" + id + "/reinstall", body, true)
+    }
+    if key == "instance:backup-schedule" {
+        schedType := v.text("type") != "" ? v.text("type") : "daily"
+        var body = Json {
+            "type": schedType,
+            hour: intOrDefault(v.text("hour"), 0)
+        }
+        if schedType == "weekly" { body = body.set("dow", jsonValue(intOrDefault(v.text("dow"), 1))) }
+        if schedType == "monthly" { body = body.set("dom", jsonValue(intOrDefault(v.text("dom"), 1))) }
+        return vultrSend(cfg, http, "POST", "/instances/" + id + "/backup-schedule", body, true)
+    }
+    if key == "instance:attach-vpc" {
+        if v.text("vpcId") == "" { return Json { ok: false, error: "Pick a VPC." } }
+        return vultrSend(cfg, http, "POST", "/instances/" + id + "/vpcs/attach", Json { vpc_id: v.text("vpcId") }, true)
+    }
+    if key == "instance:detach-vpc" {
+        return vultrSend(cfg, http, "POST", "/instances/" + id + "/vpcs/detach", Json { vpc_id: v.text("vpcId") }, true)
+    }
+
+    // --- block storage and reserved IPs
+    if key == "block-storage:attach" {
+        if v.text("instanceId") == "" { return Json { ok: false, error: "Pick the instance to attach to." } }
+        return vultrSend(cfg, http, "POST", "/blocks/" + id + "/attach", Json {
+            instance_id: v.text("instanceId"),
+            live: v.text("live") != "false"
+        }, true)
+    }
+    if key == "reserved-ip:attach" {
+        if v.text("instanceId") == "" { return Json { ok: false, error: "Pick the instance to attach to." } }
+        return vultrSend(cfg, http, "POST", "/reserved-ips/" + id + "/attach", Json { instance_id: v.text("instanceId") }, true)
+    }
+
+    // --- firewall groups
+    if key == "firewall-group:add-rule" {
+        ruleRes := firewallRuleBody(v)
+        if !ruleRes.flag("ok") { return ruleRes }
+        return vultrSend(cfg, http, "POST", "/firewalls/" + id + "/rules", ruleRes.get("body"), true)
+    }
+    if key == "firewall-group:remove-rule" {
+        return vultrSend(cfg, http, "DELETE", "/firewalls/" + id + "/rules/" + v.text("ruleId"), jsonValue(null), false)
+    }
+
+    // --- load balancers
+    if key == "load-balancer:add-forwarding-rule" {
+        return vultrSend(cfg, http, "POST", "/load-balancers/" + id + "/forwarding-rules", Json {
+            frontend_protocol: v.text("frontendProtocol") != "" ? v.text("frontendProtocol") : "http",
+            frontend_port: intOrDefault(v.text("frontendPort"), 80),
+            backend_protocol: v.text("backendProtocol") != "" ? v.text("backendProtocol") : "http",
+            backend_port: intOrDefault(v.text("backendPort"), 80)
+        }, true)
+    }
+    if key == "load-balancer:remove-forwarding-rule" {
+        return vultrSend(cfg, http, "DELETE", "/load-balancers/" + id + "/forwarding-rules/" + v.text("ruleId"), jsonValue(null), false)
+    }
+    if key == "load-balancer:set-backends" {
+        return vultrSend(cfg, http, "PATCH", "/load-balancers/" + id, Json {
+            instances: listValue(v.text("instances"))
+        }, true)
+    }
+    if key == "load-balancer:health-check" {
+        proto := v.text("protocol") != "" ? v.text("protocol") : "http"
+        var hc = Json {
+            protocol: proto,
+            port: intOrDefault(v.text("port"), 80),
+            check_interval: intOrDefault(v.text("checkInterval"), 15),
+            response_timeout: intOrDefault(v.text("responseTimeout"), 5),
+            unhealthy_threshold: intOrDefault(v.text("unhealthyThreshold"), 5),
+            healthy_threshold: intOrDefault(v.text("healthyThreshold"), 5)
+        }
+        if proto != "tcp" {
+            hc = hc.set("path", jsonValue(v.text("path") != "" ? v.text("path") : "/"))
+        }
+        return vultrSend(cfg, http, "PATCH", "/load-balancers/" + id, Json { health_check: hc }, true)
+    }
+    if key == "load-balancer:add-lb-firewall-rule" {
+        lbRes := vultrGet(cfg, http, "/load-balancers/" + id, Json {})
+        if !lbRes.flag("ok") { return lbRes }
+        lb := lbRes.get("body").get("load_balancer")
+        var rules: Json[] = []
+        if lb.kind() == "object" {
+            for r in lb.rows("firewall_rules") {
+                rules.push(Json {
+                    port: r.num("port"),
+                    ip_type: r.text("ip_type"),
+                    source: r.text("source")
+                })
+            }
+        }
+        rules.push(Json {
+            port: intOrDefault(v.text("port"), 443),
+            ip_type: v.text("ipType") != "" ? v.text("ipType") : "v4",
+            source: trim(v.text("source"))
+        })
+        return vultrSend(cfg, http, "PATCH", "/load-balancers/" + id, Json { firewall_rules: rules }, true)
+    }
+    if key == "load-balancer:remove-lb-firewall-rule" {
+        return vultrSend(cfg, http, "DELETE", "/load-balancers/" + id + "/firewall-rules/" + v.text("ruleId"), jsonValue(null), false)
+    }
+    if key == "load-balancer:set-ssl" {
+        var ssl = Json {
+            certificate: v.text("certificate"),
+            private_key: v.text("privateKey")
+        }
+        if v.text("chain") != "" { ssl = ssl.set("chain", jsonValue(v.text("chain"))) }
+        return vultrSend(cfg, http, "PATCH", "/load-balancers/" + id, Json { ssl }, true)
+    }
+
+    // --- Kubernetes
+    if key == "kubernetes-cluster:upgrade" {
+        if v.text("version") == "" { return Json { ok: false, error: "Pick the version to upgrade to." } }
+        return vultrSend(cfg, http, "POST", "/kubernetes/clusters/" + id + "/upgrades", Json { upgrade_version: v.text("version") }, true)
+    }
+    if key == "kubernetes-cluster:delete-with-linked" {
+        return vultrSend(cfg, http, "DELETE", "/kubernetes/clusters/" + id + "/delete-with-linked-resources", jsonValue(null), false)
+    }
+    if key == "node-pool:recycle-node" {
+        sp := splitSlash(id)
+        return vultrSend(cfg, http, "POST", "/kubernetes/clusters/" + sp.text("a") + "/node-pools/" + sp.text("b") + "/nodes/" + v.text("nodeId") + "/recycle", Json {}, true)
+    }
+    if key == "node-pool:delete-node" {
+        sp := splitSlash(id)
+        return vultrSend(cfg, http, "DELETE", "/kubernetes/clusters/" + sp.text("a") + "/node-pools/" + sp.text("b") + "/nodes/" + v.text("nodeId"), jsonValue(null), false)
+    }
+
+    // --- databases
+    if key == "database:upgrade-version" {
+        if v.text("version") == "" { return Json { ok: false, error: "Pick the version to upgrade to." } }
+        return vultrSend(cfg, http, "POST", "/databases/" + id + "/version-upgrade", Json { version: v.text("version") }, true)
+    }
+    if key == "database:restore" || key == "database:fork" {
+        pitr := v.text("type") == "pitr"
+        if pitr && (v.text("date") == "" || v.text("time") == "") {
+            return Json { ok: false, error: "Enter the date and time to restore to." }
+        }
+        var body = Json {
+            label: v.text("label"),
+            "type": pitr ? "pitr" : "basebackup"
+        }
+        if pitr {
+            body = body.set("date", jsonValue(v.text("date")))
+            body = body.set("time", jsonValue(v.text("time")))
+        }
+        if command == "fork" && v.text("plan") != "" { body = body.set("plan", jsonValue(v.text("plan"))) }
+        if command == "fork" && v.text("region") != "" { body = body.set("region", jsonValue(v.text("region"))) }
+        return vultrSend(cfg, http, "POST", "/databases/" + id + "/" + command, body, true)
+    }
+    if key == "database:read-replica" {
+        return vultrSend(cfg, http, "POST", "/databases/" + id + "/read-replica", Json { label: v.text("label") }, true)
+    }
+    if key == "database:change-plan" {
+        return vultrSend(cfg, http, "PUT", "/databases/" + id, Json { plan: v.text("plan") }, true)
+    }
+    if key == "database:maintenance-window" {
+        return vultrSend(cfg, http, "PUT", "/databases/" + id, Json {
+            maintenance_dow: v.text("maintenanceDow"),
+            maintenance_time: v.text("maintenanceTime")
+        }, true)
+    }
+
+    return Json { ok: false, error: "Vultr plugin: unknown command \"" + command + "\" for " + typeId }
+}

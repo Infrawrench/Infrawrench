@@ -1,0 +1,263 @@
+import { readJson } from "std/json"
+import { join } from "std/str"
+import { map, concat } from "std/collections"
+import { externalLink, strings } from "../records"
+import { defaults, catalogPath, moreProducts } from "./search"
+import { product, catalogCompare } from "./products"
+
+func coverage(providers: Json[]) Json {
+    var noAccount: string[] = []
+    var loading: string[] = []
+    var truncated: string[] = []
+    var errors: Json[] = []
+    var warnings: Json[] = []
+    var sources: Json[] = []
+    for provider in providers {
+        state := provider.text("state")
+        name := provider.text("pluginName")
+        issue := provider.text("error")
+        if state == "no-account" { noAccount.push(name) }
+        if state == "loading" { loading.push(name) }
+        if state == "error" {
+            permission := provider.text("permission")
+            text := name + " prices could not be read: " + issue + (permission == "" ? "" : " (needs " + permission + ")")
+            errors.push(Json { tone: "error", text })
+        }
+        if state == "ready" && issue != "" {
+            warnings.push(Json { tone: "warning", text: name + " could not refresh, showing the last price list fetched: " + issue })
+        }
+        if state == "ready" && provider.flag("truncated") { truncated.push(name) }
+        source := provider.get("source")
+        url := externalLink(source.text("url"))
+        if url != "" { sources.push(Json { url, name: source.get("name") }) }
+    }
+    var messages: Json[] = []
+    if noAccount.length > 0 {
+        messages.push(Json { tone: "faint", text: "Not searched (their price APIs need a connected account): " + join(noAccount,", ") + "." })
+    }
+    if loading.length > 0 {
+        messages.push(Json { tone: "status", text: "Still fetching price lists from " + join(loading,", ") + ". Refresh in a moment." })
+    }
+    if truncated.length > 0 {
+        warnings.push(Json { tone: "warning", text: join(truncated,", ") + " returned more products than one fetch reads; the list for them is incomplete." })
+    }
+    return Json { messages: concat(messages,concat(errors,warnings)), sources }
+}
+
+func catalogSearch(data: Json, accounts: Json[]) Json {
+    providers := data.rows("providers")
+    var choices: Json[] = []
+    for row in providers {
+        choices.push(Json { id: row.get("pluginId"), name: row.get("pluginName"), region: row.get("region"), regions: row.get("regions") })
+    }
+    rows := map(data.rows("rows"),(row: Json) => product(row,accounts))
+    count := "" + rows.length + " of " + data.text("total") + " instance types"
+    currencies := join(strings(data.rows("currencies")),", ")
+    warning := data.flag("mixedCurrencies") ? "Prices are in several currencies (" + currencies +
+        ") and sort by face value. Set a display currency in Settings to compare them." : ""
+    return coverage(providers).merge(Json { providers: choices, models: data.get("gpuModels"), rows, count, more: moreProducts(data), warning })
+}
+
+export func catalogData(kind: string, raw: string) string {
+    input := readJson(raw)
+    if input.kind() != "object" { return Json { error: "Couldn’t load pricing." }.encode() }
+    if kind == "init" { return defaults().encode() }
+    if kind == "query" { return Json { path: catalogPath(input.get("draft")) }.encode() }
+    if kind == "search" { return catalogSearch(input.get("result"),input.rows("accounts")).encode() }
+    if kind == "compare" { return catalogCompare(input.get("result"),input.rows("accounts")).encode() }
+    return Json { error: "Unknown price catalog action." }.encode()
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { jsonValue } from "std/json"
+    import { contains } from "std/str"
+    import { queryParam } from "std/router"
+
+    func sampleRowM5() Json {
+        return Json {
+            pluginId: "aws",
+            pluginName: "Amazon Web Services",
+            serviceId: "ec2",
+            serviceLabel: "Compute",
+            sku: "m5.xlarge/Linux",
+            name: "m5.xlarge",
+            family: "compute",
+            series: "m5",
+            specs: Json { vcpus: 4, memoryGb: 16 },
+            region: "us-east-1",
+            regionLabel: "N. Virginia",
+            price: Json { region: "us-east-1", rateType: "on-demand", unit: "hour", amount: 0.192, currency: "USD" },
+            monthlyAmount: 140.16,
+            comparable: Json { amount: 110.72, currency: "GBP" },
+            otherPrices: [Json { region: "us-east-1", rateType: "spot", unit: "hour", amount: 0.06, currency: "USD" }],
+            estimate: Json { resourceTypeId: "ec2-instance", fields: Json { instanceType: "m5.xlarge", region: "us-east-1" } },
+        }
+    }
+
+    func sampleRowG6() Json {
+        return Json {
+            pluginId: "aws",
+            pluginName: "Amazon Web Services",
+            serviceId: "ec2",
+            serviceLabel: "Compute",
+            sku: "g6.xlarge",
+            name: "g6.xlarge",
+            family: "compute",
+            series: "g6",
+            specs: Json { vcpus: 4, memoryGb: 16, gpuCount: 1, gpuModel: "NVIDIA L4" },
+            region: "us-east-1",
+            regionLabel: "N. Virginia",
+            price: Json { region: "us-east-1", rateType: "on-demand", unit: "hour", amount: 0.804, currency: "USD" },
+            monthlyAmount: 586.92,
+            comparable: null,
+            otherPrices: [],
+            estimate: null,
+        }
+    }
+
+    func sampleSearchFixture() Json {
+        regions := [
+            Json { id: "us-east-1", label: "N. Virginia", area: "north-america" },
+            Json { id: "eu-west-2", label: "London", area: "europe" },
+        ]
+        services := [Json { id: "ec2", label: "Compute", family: "compute" }]
+        return Json {
+            rows: [sampleRowM5(), sampleRowG6()],
+            total: 2,
+            offset: 0,
+            limit: 100,
+            area: "north-america",
+            rateType: "on-demand",
+            providers: [
+                Json {
+                    pluginId: "aws",
+                    pluginName: "Amazon Web Services",
+                    requiresCredentials: true,
+                    permission: "pricing:GetProducts",
+                    source: Json { name: "Public pricing", url: "https://example.invalid/prices" },
+                    refreshHours: 24,
+                    services,
+                    regions,
+                    state: "ready",
+                    region: "us-east-1",
+                    "error": null,
+                    fetchedAt: "2026-12-15T10:00:00Z",
+                    truncated: false,
+                },
+                Json {
+                    pluginId: "gcp",
+                    pluginName: "Google Cloud",
+                    requiresCredentials: true,
+                    permission: null,
+                    source: Json { name: "Compute prices", url: "https://example.invalid/google" },
+                    refreshHours: 24,
+                    services,
+                    regions,
+                    state: "no-account",
+                    region: null,
+                    "error": null,
+                    fetchedAt: null,
+                    truncated: false,
+                },
+            ],
+            displayCurrency: "GBP",
+            currencies: ["USD"],
+            mixedCurrencies: false,
+            gpuModels: ["NVIDIA L4"],
+            generatedAt: "2026-12-15T10:00:00Z",
+        }
+    }
+
+    func sampleCompareFixture() Json {
+        return Json {
+            target: Json { vcpus: 4, memoryGb: 16, gpuCount: null, gpuModel: null },
+            reference: null,
+            area: "north-america",
+            rateType: "on-demand",
+            providers: [
+                Json {
+                    pluginId: "aws",
+                    pluginName: "Amazon Web Services",
+                    region: "us-east-1",
+                    regionLabel: "N. Virginia",
+                    state: "ready",
+                    "error": null,
+                    best: sampleRowM5(),
+                    alternatives: [sampleRowG6()],
+                },
+                Json {
+                    pluginId: "gcp",
+                    pluginName: "Google Cloud",
+                    region: null,
+                    regionLabel: null,
+                    state: "no-account",
+                    "error": null,
+                    best: null,
+                    alternatives: [],
+                },
+            ],
+            displayCurrency: "GBP",
+            mixedCurrencies: false,
+            generatedAt: "2026-12-15T10:00:00Z",
+        }
+    }
+
+    [test]
+    func switching_modes_never_sends_hidden_search_attributes() {
+        draft := readJson(catalogData("init", "{}")).get("draft")
+        queryPath := (updates: Json) => readJson(catalogData("query", Json { draft: draft.merge(updates) }.encode())).text("path")
+
+        searchPath := queryPath(Json {
+            q: "  m5 & GPU  ",
+            region: "leftover",
+            minVcpus: "0",
+            maxVcpus: "bad",
+            gpu: "none",
+            gpuModel: "NVIDIA L4",
+        })
+        assertEq(queryParam(searchPath, "q"), "m5 & GPU")
+        assertEq(queryParam(searchPath, "minVcpus"), "0")
+        for hidden in ["region=", "maxVcpus=", "gpuModel="] {
+            assert(!contains(searchPath, hidden))
+        }
+
+        refRow := sampleRowM5()
+        refPath := queryPath(Json { mode: "compare", reference: refRow, q: "hidden", model: "L4" })
+        assertEq(queryParam(refPath, "referenceSku"), "m5.xlarge/Linux")
+        for hidden in ["q=", "gpuModel=", "vcpus="] {
+            assert(!contains(refPath, hidden))
+        }
+
+        memPath := queryPath(Json { mode: "compare", memoryGb: "32" })
+        assertEq(queryParam(memPath, "memoryGb"), "32")
+    }
+
+    [test]
+    func only_matching_accounts_open_provider_estimates_and_unsafe_sources_stay_hidden() {
+        search := sampleSearchFixture()
+        compare := sampleCompareFixture()
+        accounts := [
+            Json { id: "a", displayName: "Test", pluginId: "aws" },
+            Json { id: "b", displayName: "Other", pluginId: "gcp" },
+        ]
+        view := readJson(catalogData("search", Json { result: search, accounts }.encode()))
+        expectedAccounts := jsonValue([Json { id: "a", name: "Test" }])
+        assert(view.rows("rows")[0].get("accounts").equivalent(expectedAccounts))
+        assertEq(view.rows("rows")[1].rows("accounts").length, 0)
+
+        compared := readJson(catalogData("compare", Json { result: compare, accounts }.encode()))
+        assert(compared.rows("rows")[0].get("best").get("accounts").equivalent(expectedAccounts))
+
+        unsafeProvider := search.rows("providers")[0].set(
+            "source",
+            Json { name: "unsafe", url: "javascript:alert(1)" },
+        )
+        unsafeSearch := search.set("providers", jsonValue([unsafeProvider]))
+        unsafeView := readJson(catalogData("search", Json { result: unsafeSearch, accounts }.encode()))
+        assertEq(unsafeView.rows("sources").length, 0)
+
+        assert(readJson(catalogData("query", "bad")).text("error") != "")
+    }
+}

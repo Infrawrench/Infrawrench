@@ -1,0 +1,17 @@
+import { watch } from "std/signal"
+import { Workspace } from "../state/Workspace"
+
+export func watchAccountDraft(app: Workspace) {
+    watch(() => {
+        if app.account.scope != app.session.orgId || (!app.account.add && (app.account.pluginId != "" || app.account.saving)) {
+            app.account.revision = app.account.revision + 1
+            app.account.scope = app.session.orgId
+            app.account.add = false
+            app.account.pluginId = ""
+            app.account.draft = []
+            app.account.name = ""
+            app.account.issue = ""
+            app.account.saving = false
+        }
+    })
+}

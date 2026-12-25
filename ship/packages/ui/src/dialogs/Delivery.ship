@@ -1,0 +1,123 @@
+import { pushPath } from "std/router"
+import { downloadText } from "std/dialog"
+import { encodeUrlComponent } from "std/url"
+import { jsonField, jsonQuote, jsonSet } from "std/json"
+import { uuid } from "std/crypto"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { navigateActiveTab } from "@infrawrench/ship-ui-core/navigation"
+import { AgentEditor } from "../components/agents/Editor"
+import { CiEditor } from "../components/ci/Editor"
+import { DeliverySettings } from "../components/dora/Editor"
+import { EnvFileEditor } from "../components/envFiles/Editor"
+import { EnvironmentEditor } from "../components/environments/Editor"
+import { KeyEditor } from "../components/settings/keys/Editor"
+import { Workspace } from "../state/Workspace"
+
+export func DeliveryDialogHost(app: Workspace, kind: string, dialogId: string) {
+    if kind == "dora-settings" && app.session.orgId != "" {
+        return (
+            <DeliverySettings org={app.session.orgId} token={app.session.token} instance={dialogId}
+                 changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(refresh: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.panelRevision = app.tools.panelRevision + 1 }
+                }} />
+        )
+    }
+    if kind == "environments" && app.session.orgId != "" {
+        return (
+            <EnvironmentEditor org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload}
+                edit={hasOrgPermission(app.session.grants,"resources:write")} destroy={hasOrgPermission(app.session.grants,"resources:delete")} changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(refresh: bool) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if refresh { app.tools.panelRevision = app.tools.panelRevision + 1 }
+                }} />
+        )
+    }
+    if kind == "env-files" && app.session.orgId != "" {
+        return (
+            <EnvFileEditor org={app.session.orgId} token={app.session.token} instance={dialogId} payload={app.dialog.payload} commit={hasOrgPermission(app.session.grants,"github-issues:write")} resolve={hasOrgPermission(app.session.grants,"secrets:read")} create={hasOrgPermission(app.session.grants,"secrets:write")}
+                secret={app.tools.fileSecret} change={(value: string) => { if app.dialog.instance == dialogId { app.tools.fileSecret = value } }}
+                busy={app.dialog.busy} changeBusy={(value: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = value } }}
+                writeFile={(data: string) => app.dialog.instance == dialogId && downloadText(".env",data)}
+                committed={() => {
+                    if app.dialog.instance == dialogId { app.tools.fileReply = "{\"op\":\"committed\",\"id\":" + jsonQuote(uuid()) + "}" }
+                }}
+                finish={(command: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    if command != "" { app.tools.fileReply = jsonSet(command,"requestId",jsonQuote(uuid())) }
+                    app.tools.fileSecret = ""
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                }} />
+        )
+    }
+    if kind == "access-key" {
+        return (
+            <KeyEditor org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload} data={app.settings.rawJson} reveal={app.dialog.keyReveal}
+                saving={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                show={(value: string) => {
+                    if app.dialog.instance == dialogId { app.dialog.keyReveal = value; app.settings.loaded = "" }
+                }}
+                finish={(refresh: bool, message: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.busy = false
+                    app.dialog.payload = ""
+                    if refresh && app.dialog.keyReveal == "" { app.settings.loaded = "" }
+                    if message != "" { app.nav.toast = message }
+                }} />
+        )
+    }
+    if kind == "agents" {
+        return (
+            <AgentEditor org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload} busy={app.dialog.busy}
+                changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(result: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if result != "" { app.tools.agentReply = result }
+                }} />
+        )
+    }
+    if kind == "ci" && app.session.orgId != "" {
+        return (
+            <CiEditor org={app.session.orgId} token={app.session.token} instance={dialogId} target={app.dialog.payload} busy={app.dialog.busy}
+                write={hasOrgPermission(app.session.grants,"ci:write")} manage={hasOrgPermission(app.session.grants,"ci-access:write")} approve={hasOrgPermission(app.session.grants,"ci:approve")} changeBusy={(busy: bool) => { if app.dialog.instance == dialogId { app.dialog.busy = busy } }}
+                finish={(result: string) => {
+                    if app.dialog.instance != dialogId { return }
+                    if jsonField(result,"toggle") != "" {
+                        app.tools.ciResult = result
+                        return
+                    }
+                    app.dialog.kind = ""
+                    app.dialog.instance = ""
+                    app.dialog.payload = ""
+                    app.dialog.busy = false
+                    if jsonField(result,"run") != "" {
+                        dest := "/ci?run=" + encodeUrlComponent(jsonField(result,"run"))
+                        app.nav.route = pushPath(dest)
+                        app.nav.tabs = navigateActiveTab(app.nav.tabs,app.nav.activeTab,dest,"CI")
+                    } else {
+                        if jsonField(result,"notice") != "" || jsonField(result,"pick") != "" { app.tools.ciResult = result }
+                        if jsonField(result,"refresh") == "true" { app.tools.panelRevision = app.tools.panelRevision + 1 }
+                    }
+                }} />
+        )
+    }
+    return <div class="hidden" />
+}

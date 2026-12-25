@@ -1,0 +1,833 @@
+import { WorkflowHost, WorkflowOptions, runWorkflow } from "./runtime"
+import { now } from "std/time"
+import { len } from "std/str"
+import { jsonValue } from "std/json"
+import { Session, sendEvent } from "std/session"
+import { dict, Dict, includes } from "std/collections"
+import { snapshotSecrets } from "@infrawrench/ship-storage/workflow"
+import { accountPlugins } from "../registry"
+import { Directory, directory, workflowPlugins } from "../metadata"
+import { prepare, setMetric, recordRun } from "./history"
+import { HostReply, interaction, Interaction, prompt, debuggerFor } from "./interaction"
+import { providerDispatcher } from "./provider"
+import { PageNotifier, pageHandler, clearPage } from "./pages"
+import { HttpTransport, reviewedFetch } from "./http"
+
+export struct WorkflowServices {
+    transport?: async (req: Json) => Json
+    notify?: async (title: string, message: string) => bool
+}
+
+func authorize(method: string, interactive: bool, debug: bool) string | null {
+    if method == "line" && debug { return null }
+    if includes(["prompt","fetch"],method) && interactive { return null }
+    if includes(["accounts.list","resource.list","resource.get","resource.resolveOutput","resource.regions",
+        "resource.create","resource.update","resource.delete","storage.list","storage.get"],method) {
+        if !interactive { return "Provider operations require an interactive editor run." }
+        return null
+    }
+    if !includes(["log","output","metric.get","metric.set","page","page.clear"],method) {
+        return method + " is unavailable in local runs."
+    }
+    return null
+}
+
+func buildHost(ui: Interaction, input: Json, workflow: Json, catalog: Directory, writes: Dict<Json>, services: WorkflowServices) WorkflowHost {
+    providers := providerDispatcher(ui,catalog)
+    tree := jsonValue(workflowPlugins(catalog))
+    snapshot := workflow.get("metrics")
+    transport := services.transport != null ? HttpTransport { send: services.transport } : HttpTransport {}
+    notifier := services.notify != null ? PageNotifier { send: services.notify } : PageNotifier {}
+    fetchFn := reviewedFetch(ui, transport)
+    pageFn := pageHandler(input.text("path"),workflow.text("id"),workflow.text("name"),ui.secrets,notifier)
+    var base = WorkflowHost {
+        listPlugins: () => HostReply.Ok(tree),
+        listResources: (accountId: string, typeId: string, sidecar: Json) =>
+            providers.call("listResources", [jsonValue(accountId), jsonValue(typeId), sidecar]),
+        getResource: (accountId: string, typeId: string, externalId: string, sidecar: Json) =>
+            providers.call("getResource", [jsonValue(accountId), jsonValue(typeId), jsonValue(externalId), sidecar]),
+        getRegions: (accountId: string, typeId: string) =>
+            providers.call("getRegions", [jsonValue(accountId), jsonValue(typeId)]),
+        resolveOutput: (accountId: string, typeId: string, resourceId: string, outputKey: string, sidecar: Json) =>
+            providers.call("resolveOutput", [jsonValue(accountId), jsonValue(typeId), jsonValue(resourceId), jsonValue(outputKey), sidecar]),
+        createResource: (accountId: string, typeId: string, fields: Json, parent: Json, sidecar: Json) =>
+            providers.call("createResource", [jsonValue(accountId), jsonValue(typeId), fields, parent, sidecar]),
+        updateResource: (accountId: string, typeId: string, resourceId: string, fields: Json, sidecar: Json) =>
+            providers.call("updateResource", [jsonValue(accountId), jsonValue(typeId), jsonValue(resourceId), fields, sidecar]),
+        deleteResource: (accountId: string, typeId: string, resourceId: string, sidecar: Json) =>
+            providers.call("deleteResource", [jsonValue(accountId), jsonValue(typeId), jsonValue(resourceId), sidecar]),
+        listStorageObjects: (accountId: string, bucket: string, prefix: Json) =>
+            providers.call("listStorageObjects", [jsonValue(accountId), jsonValue(bucket), prefix]),
+        readStorageObject: (accountId: string, bucket: string, key: string) =>
+            providers.call("readStorageObject", [jsonValue(accountId), jsonValue(bucket), jsonValue(key)]),
+        prompt: (spec: Json) => prompt(ui, spec),
+        listMetrics: () => HostReply.Ok(snapshot),
+        getMetric: (key: string) => {
+            value := snapshot.get(key)
+            return HostReply.Ok(value.exists() ? value : jsonValue(null))
+        },
+        setMetric: (key: string, value: Json) => {
+            return match setMetric(writes,workflow.get("definitions"),ui.secrets,key,value) {
+                msg: string => HostReply.Err(msg),
+                null => HostReply.Void,
+            }
+        },
+        fetch: (req: Json) => fetchFn(req),
+        page: (spec: Json) => pageFn(spec),
+        clearPage: (key: string) => clearPage(input.text("path"),workflow.text("id"),key,ui.secrets)
+    }
+    if ui.interactive && input.text("marks") != "" {
+        dbg := debuggerFor(ui.port,input.text("marks"))
+        base = WorkflowHost {
+            listPlugins: base.listPlugins,
+            listResources: base.listResources,
+            getResource: base.getResource,
+            getRegions: base.getRegions,
+            resolveOutput: base.resolveOutput,
+            createResource: base.createResource,
+            updateResource: base.updateResource,
+            deleteResource: base.deleteResource,
+            listStorageObjects: base.listStorageObjects,
+            readStorageObject: base.readStorageObject,
+            prompt: base.prompt,
+            listMetrics: base.listMetrics,
+            getMetric: base.getMetric,
+            setMetric: base.setMetric,
+            fetch: base.fetch,
+            page: base.page,
+            clearPage: base.clearPage,
+            line: (line: number) => dbg(line)
+        }
+    }
+    return base
+}
+
+func failure(message: string) Json {
+    time := now()
+    var logs: Json[] = []
+    return Json { status: "failure", logs, startedAt: time, finishedAt: time, durationMs: 0, "error": Json { message } }
+}
+
+// The SDK runs guest source in QuickJS. Only this allowlist of host callbacks
+// crosses the isolation boundary. No database path or SDK client enters it.
+func evaluate(ui: Interaction, input: Json, workflow: Json, trigger: string, secrets: Json, api: WorkflowHost) Json {
+    if !secrets.present() { return failure("Could not load assigned secrets. Check Keychain access.") }
+    debug := ui.interactive && input.text("marks") != ""
+    var logSize = 0
+    options := WorkflowOptions {
+        secrets,
+        source: workflow.text("source"),
+        host: api,
+        event: Json { kind: trigger },
+        interactive: ui.interactive,
+        debug,
+        limits: Json { timeoutMs: 30000, memoryBytes: 67108864 },
+        authorize: (method: string) => authorize(method,ui.interactive,debug),
+        onLog: (entry: Json) => {
+            logSize += len(entry.text("message")) + 64
+            if logSize > 65536 { return "Log limit reached." }
+            if !sendEvent(ui.port,Json { log: entry.text("message"), level: entry.text("level") }) {
+                return "Workflow session closed."
+            }
+            return null
+        }
+    }
+    result := runWorkflow(options)
+    if !includes(["success","failure"],result.text("status")) { return failure("Workflow runtime failed.") }
+    if logSize > 65536 || len(result.get("output").encode()) > 65536 {
+        return failure("Run output exceeded 64 KiB.").merge(Json { startedAt: result.get("startedAt"),
+            finishedAt: result.get("finishedAt"), durationMs: result.get("durationMs") })
+    }
+    return result
+}
+
+export func execute(input: Json, port: Session, catalog: Directory, services: WorkflowServices) Json {
+    trigger := input.text("trigger") == "cron" ? "cron" : "manual"
+    interactive := trigger == "manual" && input.get("source").kind() == "string"
+    workflow := prepare(input,interactive)
+    if workflow.text("error") != "" { return failure(workflow.text("error")) }
+    secrets := snapshotSecrets(input.text("path"),workflow.text("id"))
+    ui := interaction(port,interactive,secrets)
+    writes := dict<Json>()
+    api := buildHost(ui,input,workflow,catalog,writes,services)
+    result := evaluate(ui,input,workflow,trigger,secrets,api)
+    problem := recordRun(input,trigger,result,writes)
+    if problem != "" { return failure(problem) }
+    return result
+}
+
+[session]
+export func launchWorkflow(input: Json, port: Session) string {
+    path := input.text("accountsPath")
+    plugins := accountPlugins(path)
+    catalog := directory(path,plugins)
+    result := execute(input,port,catalog,WorkflowServices {})
+    output := result.get("output")
+    if !sendEvent(port,Json { status: result.text("status"), "error": result.get("error").get("message"),
+        output: output.exists() ? output.pretty() : "", duration: result.num("durationMs") }) {
+        return "Workflow session closed."
+    }
+    return ""
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+    import { tempFolder } from "std/fs"
+    import { utf8 } from "std/bytes"
+    import { readJson } from "std/json"
+    import { session } from "std/session"
+    import { sql, readRows, writeRows, transact } from "std/sqlite"
+    import { contains, endsWith, startsWith } from "std/str"
+    import { manageAccount } from "@infrawrench/ship-storage"
+    import { Workflow, WorkflowRun, workflowTables } from "@infrawrench/ship-storage/schema/workflows"
+    import { SecretAssignment, secretTables, manageSecrets } from "@infrawrench/ship-storage/workflow"
+    import { testVaultReset, testVaultDeny, testVaultClearDeny } from "@infrawrench/ship-storage/vault"
+    import { ClientReply, HostServices, Plugin, PluginClient } from "@infrawrench/ship-plugin-base/types"
+    import { check } from "./check"
+
+    func initWorkflowFixtureDb(path: string) {
+        var steps = workflowTables()
+        steps.push(sql`INSERT INTO ${Workflow}(id, name) VALUES ('one', 'test'), ('two', 'other')`)
+        res := transact(path, "create", steps)
+        assertEq(res.text("error"), "")
+    }
+
+    func emptyCatalog() Directory {
+        return directory("", dict<Plugin>())
+    }
+
+    func makePort(answer: (frame: Json) => string, onEvent: (frame: Json) => void) Session {
+        var pending = jsonValue(null)
+        return session(
+            (line: string) => {
+                frame := readJson(line)
+                onEvent(frame)
+                if frame.get("paused").present() || frame.get("question").present() {
+                    pending = frame
+                }
+                return true
+            },
+            () => {
+                frame := pending
+                pending = jsonValue(null)
+                return answer(frame)
+            }
+        )
+    }
+
+    func quietPort() Session {
+        return makePort((_frame: Json) => "null", (_frame: Json) => {})
+    }
+
+    func reviewPort(allow: bool, reviews: Json[], trace: string[]) Session {
+        return makePort(
+            (frame: Json) => {
+                question := frame.get("question")
+                if question.text("kind") == "provider-review" {
+                    trace.push("review")
+                    reviews.push(question)
+                    return allow ? jsonValue(question.text("id")).encode() : "null"
+                }
+                return "null"
+            },
+            (_frame: Json) => {}
+        )
+    }
+
+    func makeProviderFixturePlugin(accountId: string, token: string, trace: string[]) Plugin {
+        rid := accountId + ":machine:one"
+        item := Json {
+            id: rid,
+            displayName: "Example",
+            accountId,
+            pluginId: "fixture",
+            resourceTypeId: "machine",
+            externalId: "one",
+            fields: Json { region: "uk", password: "secret input", unknown: "private" },
+            resolvedOutputs: Json { url: "https://example.org", key: "secret output", extra: "unexpected" }
+        }
+        return Plugin {
+            manifest: Json {
+                id: "fixture",
+                displayName: "Example provider",
+                credentialFields: [Json { key: "token", sensitive: true }]
+            },
+            resourceTypes: [
+                Json {
+                    id: "machine",
+                    displayName: "Machine",
+                    pluralDisplayName: "Machines",
+                    fields: [
+                        Json { key: "region", kind: "string" },
+                        Json { key: "password", kind: "password" }
+                    ],
+                    outputs: [
+                        Json { key: "url", label: "URL", sensitive: false },
+                        Json { key: "key", label: "Key", sensitive: true }
+                    ],
+                    supportsCreate: true,
+                    supportsDelete: true,
+                    supportsUpdate: true
+                }
+            ],
+            createClient: (credentials: Json, _services: HostServices) => {
+                if credentials.text("token") != token { return null }
+                trace.push("client")
+                return PluginClient {
+                    listResources: (_t: string, _a: string) => {
+                        trace.push("list")
+                        return ClientReply.Ok(jsonValue([item]))
+                    },
+                    getResource: (resType: string, key: string, _a: string) => {
+                        trace.push("get")
+                        if resType != "machine" || key != rid {
+                            return ClientReply.Err("SDK returned " + token, 404)
+                        }
+                        return ClientReply.Ok(item)
+                    },
+                    renderDetail: (_r: Json) => ClientReply.Ok(Json {}),
+                    resolveOutput: (_t: string, _r: string, _k: string, _a: string) => {
+                        trace.push("resolve")
+                        return ClientReply.Ok(jsonValue("https://example.org"))
+                    },
+                    getCreateConfig: (_t: string, _p: Json) =>
+                        ClientReply.Ok(Json { fields: [Json { regions: [Json { id: "uk", label: "UK" }] }] }),
+                    createResource: (_t: string, _a: string, _f: Json, _p: Json) => {
+                        trace.push("create")
+                        return ClientReply.Ok(Json { resource: item })
+                    },
+                    updateResource: (_t: string, _r: string, _a: string, _f: Json) => {
+                        trace.push("update")
+                        return ClientReply.Ok(item)
+                    },
+                    deleteResource: (_t: string, _r: string, _a: string) => {
+                        trace.push("delete")
+                        return ClientReply.Void
+                    }
+                }
+            }
+        }
+    }
+
+    [test]
+    func quickjs_fetch_reviews_each_destination_and_strips_cross_origin_headers() {
+        dir := tempFolder("ship-wf-http-ok-")
+        path := dir.path() + "/fixture.db"
+        initWorkflowFixtureDb(path)
+
+        var reviews: Json[] = []
+        var trace: string[] = []
+        var sent: Json[] = []
+        services := WorkflowServices {
+            transport: (req: Json) => {
+                sent.push(req)
+                isRedir := endsWith(req.text("url"), "/redirect")
+                hdrs := isRedir ? Json { location: "https://cdn.example.org/content" } : Json {}
+                return Json {
+                    status: isRedir ? 302 : 200,
+                    statusText: "ok",
+                    url: req.text("url"),
+                    redirected: false,
+                    headers: hdrs,
+                    bodyBase64: utf8("synthetic response").base64()
+                }
+            }
+        }
+        source := "const reply=await fetch(\"https://api.example.org/redirect\",{headers:{\"Authorization\":\"Bearer fixture\",\"X-Trace\":\"internal\"}});\n" +
+            "await infra.output([reply.status,reply.redirected,await reply.text()]);"
+
+        result := execute(
+            Json { path, id: "one", source },
+            reviewPort(true, reviews, trace),
+            emptyCatalog(),
+            services
+        )
+        assert(!result.get("error").present())
+        assertEq(result.text("status"), "success")
+        out := result.get("output")
+        assertEq(out.at(0).asNum(), 200)
+        assertEq(out.at(1).asBool(), true)
+        assertEq(out.at(2).asText(), "synthetic response")
+
+        assertEq(reviews.length, 2)
+        assertEq(reviews[0].text("account"), "https://api.example.org")
+        assertEq(reviews[1].text("account"), "https://cdn.example.org")
+        assert(!contains(reviews[0].encode(), "Bearer fixture"))
+        assert(!contains(reviews[1].encode(), "Bearer fixture"))
+
+        assertEq(sent.length, 2)
+        assertEq(sent[0].text("redirect"), "manual")
+        assertEq(sent[1].text("redirect"), "manual")
+        assertEq(sent[1].get("headers").keys().length, 0)
+
+        dir.close()
+    }
+
+    [test]
+    func quickjs_fetch_denied_unreviewable_and_unattended_never_touch_transport() {
+        dir := tempFolder("ship-wf-http-deny-")
+        path := dir.path() + "/fixture.db"
+        initWorkflowFixtureDb(path)
+
+        var reviews: Json[] = []
+        var trace: string[] = []
+        var sent: Json[] = []
+        services := WorkflowServices {
+            transport: (req: Json) => {
+                sent.push(req)
+                return Json {
+                    status: 200,
+                    statusText: "ok",
+                    url: req.text("url"),
+                    redirected: false,
+                    headers: Json {},
+                    bodyBase64: utf8("synthetic response").base64()
+                }
+            }
+        }
+
+        cases := [
+            Json { url: "https://example.org", trigger: "manual" },
+            Json { url: "file:///tmp/foo", trigger: "manual" },
+            Json { url: "https://example.org", trigger: "cron" }
+        ]
+        for entry in cases {
+            source := "await fetch(" + jsonValue(entry.text("url")).encode() + ")"
+            res := execute(
+                Json { path, id: "one", source, trigger: entry.text("trigger") },
+                reviewPort(false, reviews, trace),
+                emptyCatalog(),
+                services
+            )
+            assertEq(res.text("status"), "failure")
+        }
+        assertEq(reviews.length, 1)
+        assertEq(sent.length, 0)
+
+        dir.close()
+    }
+
+    [test]
+    func quickjs_page_uses_workflow_title_survives_restarts_and_clears_by_key() {
+        dir := tempFolder("ship-wf-page-e2e-")
+        path := dir.path() + "/fixture.db"
+        initWorkflowFixtureDb(path)
+
+        var titles: string[] = []
+        var bodies: string[] = []
+        services := WorkflowServices {
+            notify: (title: string, body: string) => {
+                titles.push(title)
+                bodies.push(body)
+                return true
+            }
+        }
+        source := "await infra.output(await infra.page(\"disk full\", {key:\"disk\"}));"
+
+        r1 := execute(Json { path, id: "one", source, trigger: "cron" }, quietPort(), emptyCatalog(), services)
+        assertEq(r1.get("output").flag("delivered"), true)
+        assertEq(r1.get("output").flag("suppressed"), false)
+
+        r2 := execute(Json { path, id: "one", source, trigger: "cron" }, quietPort(), emptyCatalog(), services)
+        assertEq(r2.get("output").flag("delivered"), false)
+        assertEq(r2.get("output").flag("suppressed"), true)
+        assert(r2.get("output").text("retryAt") != "")
+
+        r3 := execute(Json { path, id: "two", source, trigger: "cron" }, quietPort(), emptyCatalog(), services)
+        assertEq(r3.get("output").flag("delivered"), true)
+
+        clearSource := "await infra.page.clear(\"disk\"); await infra.page({key:\"disk\",title:\"Storage\",message:\"try again\"});"
+        cleared := execute(Json { path, id: "one", source: clearSource, trigger: "cron" }, quietPort(), emptyCatalog(), services)
+        assert(!cleared.get("error").present())
+        assertEq(cleared.text("status"), "success")
+
+        assertEq(titles, ["test", "other", "Storage"])
+        assertEq(bodies, ["disk full", "disk full", "try again"])
+
+        dir.close()
+    }
+
+    [test]
+    func quickjs_provider_shared_declarations_metadata_discovery_and_approved_reads() {
+        testVaultReset()
+        dir := tempFolder("ship-wf-prov-read-")
+        wfPath := dir.path() + "/workflow.db"
+        accPath := dir.path() + "/accounts.db"
+        initWorkflowFixtureDb(wfPath)
+
+        token := "fake-sensitive-key"
+        accountId := manageAccount(
+            accPath,
+            "create",
+            Json { displayName: "Test lab", pluginId: "fixture", credentials: Json { token } }.encode()
+        )
+        assert(startsWith(accountId, "ship-local-"))
+        assertEq(
+            readRows(wfPath, sql`SELECT name FROM sqlite_master WHERE name='local_accounts'`).rows("rows").length,
+            0
+        )
+
+        var trace: string[] = []
+        var reviews: Json[] = []
+        plugins := dict<Plugin>()
+        plugins.put("fixture", makeProviderFixturePlugin(accountId, token, trace))
+        catalog := directory(accPath, plugins)
+
+        // Metadata-only discovery and typechecking never read the vault or instantiate clients.
+        testVaultDeny("get", true)
+        wfPlugins := workflowPlugins(catalog)
+        accountPrefix := "const a = infra.accounts.fixture.getByName(\"Test lab\");\n"
+        source := accountPrefix +
+            "const [machine]=await a.machines.list();\n" +
+            "const same=await a.machines.get(\"one\");\n" +
+            "const regions=await a.machines.regions();\n" +
+            "const url=await a.resolveOutput(\"machine\",same.id,\"url\");\n" +
+            "await infra.output({fields:machine.fields,outputs:same.resolvedOutputs,url,region:regions[0].id});"
+
+        assertEq(check(Json { source }, wfPlugins).rows("diagnostics").length, 0)
+        assertEq(check(Json { source: accountPrefix + "a.unknown.list()" }, wfPlugins).flag("hasErrors"), true)
+        assertEq(trace.length, 0)
+
+        testVaultClearDeny()
+        result := execute(
+            Json { path: wfPath, accountsPath: accPath, id: "one", source },
+            reviewPort(true, reviews, trace),
+            catalog,
+            WorkflowServices {}
+        )
+        assert(!result.get("error").present())
+        assertEq(result.text("status"), "success")
+        out := result.get("output")
+        assertEq(out.get("fields").keys(), ["region"])
+        assertEq(out.get("fields").text("region"), "uk")
+        assertEq(out.get("outputs").keys(), ["url"])
+        assertEq(out.get("outputs").text("url"), "https://example.org")
+        assertEq(out.text("url"), "https://example.org")
+        assertEq(out.text("region"), "uk")
+
+        assertEq(trace[0], "review")
+        assertEq(trace[1], "client")
+        assertEq(trace[2], "list")
+
+        var ops: string[] = []
+        for rev in reviews {
+            ops.push(rev.text("operation"))
+            assertEq(rev.flag("writing"), false)
+        }
+        assertEq(ops, ["List resources", "Read resource", "List regions", "Resolve public output"])
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func quickjs_provider_denial_private_outputs_invalid_targets_and_cron_never_unlock() {
+        testVaultReset()
+        dir := tempFolder("ship-wf-prov-deny-")
+        wfPath := dir.path() + "/workflow.db"
+        accPath := dir.path() + "/accounts.db"
+        initWorkflowFixtureDb(wfPath)
+
+        token := "fake-sensitive-key"
+        accountId := manageAccount(
+            accPath,
+            "create",
+            Json { displayName: "Test lab", pluginId: "fixture", credentials: Json { token } }.encode()
+        )
+        rid := accountId + ":machine:one"
+
+        var trace: string[] = []
+        var reviews: Json[] = []
+        plugins := dict<Plugin>()
+        plugins.put("fixture", makeProviderFixturePlugin(accountId, token, trace))
+        catalog := directory(accPath, plugins)
+
+        // Deny vault reads to prove none of these calls ever touch the vault.
+        testVaultDeny("get", true)
+        accountPrefix := "const a = infra.accounts.fixture.getByName(\"Test lab\");\n"
+        manualCases := [
+            "await a.machines.list()",
+            "await a.resolveOutput(\"machine\"," + jsonValue(rid).encode() + ",\"key\")",
+            "await a.machines.update(\"other:machine:one\",{region:\"us\"})",
+            "await a.machines.create({password:\"private\"})",
+            "await a.machines.delete(\"other:machine:one\")",
+            "await a.machines.get(\"one\")"
+        ]
+        for snippet in manualCases {
+            res := execute(
+                Json { path: wfPath, accountsPath: accPath, id: "one", source: accountPrefix + snippet, trigger: "manual" },
+                reviewPort(false, reviews, trace),
+                catalog,
+                WorkflowServices {}
+            )
+            assertEq(res.text("status"), "failure")
+        }
+
+        cronRes := execute(
+            Json { path: wfPath, accountsPath: accPath, id: "one", source: accountPrefix + "await a.machines.list()", trigger: "cron" },
+            reviewPort(true, reviews, trace),
+            catalog,
+            WorkflowServices {}
+        )
+        assertEq(cronRes.text("status"), "failure")
+        assertEq(trace, ["review", "review"])
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func quickjs_provider_mutations_require_fresh_exact_review_and_redact_sdk_errors() {
+        testVaultReset()
+        dir := tempFolder("ship-wf-prov-mut-")
+        wfPath := dir.path() + "/workflow.db"
+        accPath := dir.path() + "/accounts.db"
+        initWorkflowFixtureDb(wfPath)
+
+        token := "fake-sensitive-key"
+        accountId := manageAccount(
+            accPath,
+            "create",
+            Json { displayName: "Test lab", pluginId: "fixture", credentials: Json { token } }.encode()
+        )
+        rid := accountId + ":machine:one"
+
+        var trace: string[] = []
+        var reviews: Json[] = []
+        plugins := dict<Plugin>()
+        plugins.put("fixture", makeProviderFixturePlugin(accountId, token, trace))
+        catalog := directory(accPath, plugins)
+
+        accountPrefix := "const a = infra.accounts.fixture.getByName(\"Test lab\");\n"
+        mutationSource := accountPrefix +
+            "const row=await a.machines.create({region:\"eu\"});\n" +
+            "await a.machines.update(row.id,{region:\"uk\"});\n" +
+            "await row.delete();"
+
+        result := execute(
+            Json { path: wfPath, accountsPath: accPath, id: "one", source: mutationSource },
+            reviewPort(true, reviews, trace),
+            catalog,
+            WorkflowServices {}
+        )
+        assert(!result.get("error").present())
+        assertEq(result.text("status"), "success")
+
+        var ops: string[] = []
+        for rev in reviews {
+            ops.push(rev.text("operation"))
+            assertEq(rev.flag("writing"), true)
+        }
+        assertEq(ops, ["Create resource", "Update resource", "Delete resource"])
+        updateDetails := readJson(reviews[1].text("details"))
+        assertEq(updateDetails.text("resourceId"), rid)
+        assertEq(updateDetails.get("fields").text("region"), "uk")
+
+        assertEq(trace, [
+            "review", "client", "create",
+            "review", "client", "update",
+            "review", "client", "delete"
+        ])
+
+        missingRun := execute(
+            Json { path: wfPath, accountsPath: accPath, id: "one", source: accountPrefix + "await a.machines.get(\"missing\")" },
+            reviewPort(true, reviews, trace),
+            catalog,
+            WorkflowServices {}
+        )
+        assertEq(missingRun.text("status"), "failure")
+        assert(!contains(missingRun.encode(), token))
+
+        savedRuns := readRows(wfPath, sql`SELECT error, logs FROM ${WorkflowRun}`)
+        assert(!contains(savedRuns.encode(), token))
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func workflow_relays_typed_prompt_results_and_handles_errors_cleanly() {
+        dir := tempFolder("ship-wf-prompt-")
+        path := dir.path() + "/fixture.db"
+        initWorkflowFixtureDb(path)
+
+        thrown := execute(
+            Json { path, id: "one", source: "throw new Error('must not evaluate')" },
+            quietPort(),
+            emptyCatalog(),
+            WorkflowServices {}
+        )
+        assertEq(thrown.text("status"), "failure")
+        assertContains(thrown.get("error").text("message"), "must not evaluate")
+
+        var asked: Json[] = []
+        promptPort := makePort(
+            (frame: Json) => {
+                question := frame.get("question")
+                asked.push(question)
+                return jsonValue("6").encode()
+            },
+            (_frame: Json) => {}
+        )
+        promptSource := "const n=await infra.prompt({kind:'number',message:'How many replicas?'}); await infra.output(n+1);"
+        completed := execute(
+            Json { path, id: "one", source: promptSource },
+            promptPort,
+            emptyCatalog(),
+            WorkflowServices {}
+        )
+        assertEq(completed.text("status"), "success")
+        assertEq(completed.num("output"), 7)
+        assertEq(asked.length, 1)
+        assertEq(asked[0].text("kind"), "number")
+        assertEq(asked[0].text("message"), "How many replicas?")
+
+        runs := readRows(
+            path,
+            sql`SELECT status, trigger_source, output FROM ${WorkflowRun} WHERE workflow_id = 'one' ORDER BY rowid DESC`
+        ).rows("rows")
+        assertEq(runs.length, 2)
+        assertEq(runs[0].text("trigger_source"), "manual")
+        assertEq(runs[0].text("status"), "success")
+        assertEq(readJson(runs[0].text("output")).asNum(), 7)
+
+        dir.close()
+    }
+
+    [test]
+    func workflow_keeps_secret_values_out_of_metadata_logs_and_history() {
+        testVaultReset()
+        dir := tempFolder("ship-wf-secrets-")
+        path := dir.path() + "/fixture.db"
+        initWorkflowFixtureDb(path)
+        assertEq(transact(path, "write", secretTables()).text("error"), "")
+
+        createdRaw := manageSecrets(path, "one", "create", "", "stripe.apiKey", "first-test-value")
+        assert(createdRaw != "")
+        assert(!contains(createdRaw, "test-value"))
+        secretId := readJson(createdRaw).text("id")
+        assert(secretId != "")
+
+        // Duplicate or colliding secret names are refused.
+        assertEq(manageSecrets(path, "one", "create", "", "stripe.apiKey", "other"), "")
+        assertEq(manageSecrets(path, "one", "create", "", "stripe", "other"), "")
+
+        source := "infra.log(infra.secrets.stripe.apiKey); await infra.output(infra.secrets.stripe.apiKey.length);"
+        unassigned := execute(Json { path, id: "one", source }, quietPort(), emptyCatalog(), WorkflowServices {})
+        assertEq(unassigned.text("status"), "failure")
+
+        assigned := writeRows(
+            path,
+            sql`INSERT INTO ${SecretAssignment}(workflow_id, secret_id) VALUES ('one', ${secretId})`
+        )
+        assertEq(assigned.text("error"), "")
+
+        before := execute(Json { path, id: "one", source }, quietPort(), emptyCatalog(), WorkflowServices {})
+        assertEq(before.text("status"), "success")
+        assertEq(before.rows("logs")[0].text("message"), "[REDACTED]")
+        assertEq(before.num("output"), len("first-test-value"))
+
+        rotatedRaw := manageSecrets(path, "one", "rotate", secretId, "stripe.apiKey", "replacement-test-value")
+        assert(rotatedRaw != "")
+        assert(!contains(rotatedRaw, "test-value"))
+
+        after := execute(Json { path, id: "one", source }, quietPort(), emptyCatalog(), WorkflowServices {})
+        assertEq(after.text("status"), "success")
+        assertEq(after.num("output"), len("replacement-test-value"))
+
+        listedRaw := manageSecrets(path, "one", "list", "", "", "")
+        runHistory := readRows(path, sql`SELECT * FROM ${WorkflowRun}`)
+        assert(!contains(listedRaw, "test-value"))
+        assert(!contains(before.encode(), "test-value"))
+        assert(!contains(after.encode(), "test-value"))
+        assert(!contains(runHistory.encode(), "test-value"))
+
+        deletedRaw := manageSecrets(path, "one", "delete", secretId, "", "")
+        assertEq(readJson(deletedRaw).rows("secrets").length, 0)
+        assertEq(readJson(deletedRaw).rows("secretIds").length, 0)
+
+        afterDelete := execute(Json { path, id: "one", source }, quietPort(), emptyCatalog(), WorkflowServices {})
+        assertEq(afterDelete.text("status"), "failure")
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func workflow_debugger_pauses_steps_resumes_cancels_and_isolates_cron_runs() {
+        dir := tempFolder("ship-wf-debug-")
+        path := dir.path() + "/fixture.db"
+        initWorkflowFixtureDb(path)
+
+        var events: string[] = []
+        stepPort := makePort(
+            (frame: Json) => {
+                line := frame.num("paused")
+                if line == 4 {
+                    events.push("resume")
+                    return "step"
+                }
+                events.push("resume")
+                return "resume"
+            },
+            (frame: Json) => {
+                if frame.get("paused").present() {
+                    events.push("pause " + frame.num("paused"))
+                } else if frame.get("log").present() {
+                    events.push(frame.text("log"))
+                }
+            }
+        )
+        debugSource := "const a = 3;\nconst b = 4;\n\ninfra.log(a);\nawait infra.output(a+b);"
+        stepped := execute(
+            Json { path, id: "one", source: debugSource, marks: "4" },
+            stepPort,
+            emptyCatalog(),
+            WorkflowServices {}
+        )
+        assertEq(stepped.text("status"), "success")
+        assertEq(stepped.num("output"), 7)
+        assertEq(events.length, 5)
+        assertEq(events[0], "pause 4")
+        assertEq(events[1], "resume")
+        assert(events[2] == "3" || events[4] == "3")
+        assert(events[2] == "pause 5" || events[3] == "pause 5")
+
+        var stopEvents: string[] = []
+        stopPort := makePort(
+            (_frame: Json) => "stop",
+            (frame: Json) => {
+                if frame.get("log").present() {
+                    stopEvents.push(frame.text("log"))
+                }
+            }
+        )
+        stopSource := "infra.log('working');\nconst done = 1;\nawait infra.output(done);"
+        stopped := execute(
+            Json { path, id: "one", source: stopSource, marks: "2" },
+            stopPort,
+            emptyCatalog(),
+            WorkflowServices {}
+        )
+        assertEq(stopped.text("status"), "failure")
+        assertContains(stopped.get("error").text("message"), "Debug session ended")
+        assertEq(stopEvents, ["working"])
+        assert(!stopped.get("output").present())
+
+        // Cron (non-interactive) runs do not overwrite saved workflow source and reject interactive prompts.
+        savedBefore := readRows(path, sql`SELECT source FROM ${Workflow} WHERE id = 'one'`).rows("rows")[0].text("source")
+        assertEq(savedBefore, stopSource)
+        cronPrompt := execute(
+            Json { path, id: "one", source: "await infra.prompt({kind:'text',message:'nope'});", trigger: "cron" },
+            quietPort(),
+            emptyCatalog(),
+            WorkflowServices {}
+        )
+        assertEq(cronPrompt.text("status"), "failure")
+        savedAfter := readRows(path, sql`SELECT source FROM ${Workflow} WHERE id = 'one'`).rows("rows")[0].text("source")
+        assertEq(savedAfter, stopSource)
+
+        dir.close()
+    }
+}

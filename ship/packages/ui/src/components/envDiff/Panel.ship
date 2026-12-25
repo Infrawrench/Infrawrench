@@ -1,0 +1,119 @@
+import { jsonField, jsonSubArray } from "std/json"
+import { queryParam } from "std/router"
+import { itemBy } from "../services/form"
+import { options, accountList, pair, compare } from "./model"
+import { Results } from "./Results"
+
+func Picker(label: string, id: string, value: string, rows: string[], disabled: bool, change: (id: string) => void) {
+    return (
+        <div class="flex flex-col gap-1 text-xs">
+            <label class="text-on-surface-faint" htmlFor={id}>{label}</label>
+            <select disabled={disabled} class="rounded-lg border border-border bg-surface-raised shadow-card px-2.5 py-1.5 text-sm min-w-48 disabled:opacity-50"
+                id={id} ariaLabel={label} value={value} onChange={change}>
+                <option value="">Choose an account…</option>
+                {rows.map((row) => (<option value={jsonField(row,"id")}>{jsonField(row,"displayName")}</option>))}
+            </select>
+        </div>
+    )
+}
+
+export func EnvDiffPanel(org: string, token: string, workspace: number, revision: number, desktop: bool, route: string,
+    navigate: (path: string) => void, open: (row: string) => void) {
+    var scope = ""
+    var loaded = ""
+    var requested = ""
+    var currentPair = ""
+    var include = false
+    var accounts = ""
+    var view = ""
+    var issue = ""
+    var retry = 0
+    var sequence = 0
+    context := org + "/" + workspace
+    if scope != context {
+        scope = context
+        loaded = ""
+        requested = ""
+        include = false
+        view = ""
+        accounts = ""
+        issue = ""
+    }
+    listKey := context + "/" + revision
+    if loaded != listKey {
+        loaded = listKey
+        accounts = ""
+        spawn (() => {
+            result := accountList(org,token,desktop)
+            if loaded != listKey || scope != context { return }
+            accounts = result
+        })()
+    }
+    a := queryParam(route,"a")
+    b := queryParam(route,"b")
+    rows := jsonSubArray(accounts,"accounts")
+    other := options(rows,a)
+    accountError := jsonField(accounts,"error")
+    valid := itemBy(rows,"id",a) != "" && itemBy(other,"id",b) != ""
+    current := listKey + "/" + pair(a,b)
+    ready := accounts != "" && accountError == ""
+    key := current + "/" + retry + (include ? "/all" : "/settings") + (!ready ? "/pending" : valid ? "/ready" : "/invalid")
+    if requested != key {
+        requested = key
+        sequence = sequence + 1
+        // Keep the current rows and scroll position during an identity toggle.
+        // Never show a result under a different account pair or after a failure.
+        if currentPair != current || !valid { view = "" }
+        currentPair = current
+        issue = ""
+        if a != "" && b != "" && ready {
+            if !valid {
+                issue = "Choose two accounts of the same provider."
+            } else {
+                requestId := sequence
+                identity := include
+                provider := jsonField(itemBy(rows,"id",a),"pluginId")
+                spawn (() => {
+                    result := compare(org,token,desktop,a,b,provider,identity)
+                    if scope != context || sequence != requestId { return }
+                    issue = jsonField(result,"error")
+                    view = issue == "" ? result : ""
+                })()
+            }
+        }
+    }
+    return (
+        <div class="flex flex-col flex-1 min-w-0 min-h-0 overflow-y-auto p-6">
+            <h1 class="text-xl font-semibold mb-1">Environment diff</h1>
+            <p class="text-sm text-on-surface-muted mb-6 whitespace-normal">{"Compare two accounts of the same provider: what exists in only one, how counts differ, and where matching resources disagree on a setting."}</p>
+            <div class="flex flex-wrap items-end gap-3 mb-6 shrink-0">
+                <Picker label="Baseline (A)" id="environment-a" value={a} rows={rows} disabled={false} change={(next: string) => {
+                    keep := next != "" && itemBy(options(rows,next),"id",b) != ""
+                    navigate(pair(next,keep ? b : ""))
+                }} />
+                <span class="pb-2 text-on-surface-faint text-sm">vs</span>
+                <Picker label="Compared (B)" id="environment-b" value={b} rows={other} disabled={a == ""} change={(next: string) => { navigate(pair(a,next)) }} />
+                <div class="flex items-center gap-2 pb-2 text-xs text-on-surface-tertiary">
+                    <input type="checkbox" id="environment-identity" class="size-[13px]" ariaLabel="Show ids, addresses & timestamps" checked={include}
+                        onChange={(next: bool) => { include = next }} />
+                    <label htmlFor="environment-identity">{"Show ids, addresses & timestamps"}</label>
+                </div>
+            </div>
+            {accountError != "" ? (
+                <div role="alert" class="flex gap-1 text-sm text-danger mb-4">
+                    <span>{"Couldn't load the accounts: " + accountError}</span>
+                    <button class="underline" onClick={() => { loaded = "" }}>Retry</button>
+                </div>
+            ) : a == "" || b == "" ? (
+                <p class="text-sm text-on-surface-faint whitespace-normal">{accounts != "" && rows.length < 2 ? "An environment diff needs two accounts of the same provider. Add a second account to compare." : "Pick two accounts of the same provider to compare."}</p>
+            ) : issue != "" ? (
+                <div role="alert" class="flex gap-1 text-sm text-danger">
+                    <span>{issue}</span>
+                    <button class="underline" onClick={() => { retry = retry + 1 }}>Retry</button>
+                </div>
+            ) : view == "" ? (
+                <p role="status" class="text-sm text-on-surface-faint">Comparing…</p>
+            ) : (<Results view={view} open={open} />)}
+        </div>
+    )
+}

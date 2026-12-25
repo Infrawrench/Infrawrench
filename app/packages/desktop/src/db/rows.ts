@@ -1,4 +1,4 @@
-import type { DbClient } from "./client";
+import type { DbClient } from "./types";
 /**
  * Shared row shapes for common queries against the desktop SQLite database.
  *

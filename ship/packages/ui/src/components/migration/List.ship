@@ -1,0 +1,82 @@
+import { estimateList } from "./inputs"
+import { jsonField, jsonSubArray } from "std/json"
+import { ToolIcon } from "../ToolIcon"
+import { itemBy } from "../services/form"
+import { orgRequest } from "../organization"
+import { estimateLocation, estimateTargets } from "./model"
+import { EstimateError, primary, secondary } from "./Common"
+
+func targetName(row: string, providers: string[]) string {
+    id := jsonField(row,"provider")
+    name := jsonField(itemBy(providers,"pluginId",id),"pluginName")
+    region := jsonField(row,"region")
+    return (name == "" ? id : name) + (region == "" ? "" : " · " + region)
+}
+
+func ListRow(item: string, providers: string[], open: (path: string, title: string) => void) {
+    return (
+        <div role="row" class="flex items-center border-t border-border hover:bg-surface-sunken/60 text-sm text-on-surface-secondary">
+            <div class="flex py-1.5 px-3" percentWidth={32.5}>
+                <button class="text-left text-sm font-medium text-on-surface hover:underline whitespace-normal" onClick={() => { open(estimateLocation(jsonField(item,"id")),"Migration estimates") }}>{jsonField(item,"name")}</button>
+            </div>
+            <span role="cell" percentWidth={23.25} class="py-1.5 px-3 whitespace-normal">{jsonField(item,"source")}</span>
+            <span role="cell" percentWidth={24.25} class="py-1.5 px-3 whitespace-normal">{targetName(item,providers)}</span>
+            <span role="cell" percentWidth={20} class="py-1.5 px-3 text-on-surface-faint">{jsonField(item,"updated")}</span>
+        </div>
+    )
+}
+
+export func EstimateList(org: string, token: string, scope: string, open: (path: string, title: string) => void, create: () => void) {
+    var loaded = ""
+    var view = ""
+    var choices = ""
+    if loaded != scope {
+        loaded = scope
+        view = ""
+        choices = ""
+        oid := org
+        tok := token
+        current := scope
+        spawn (() => {
+            answer := estimateList(orgRequest(oid,tok,"GET","/migration-estimates",""))
+            if loaded == current { view = answer }
+        })()
+        spawn (() => {
+            options := estimateTargets(oid,tok)
+            if loaded == current { choices = options }
+        })()
+    }
+    estimates := jsonSubArray(view,"estimates")
+    providers := jsonSubArray(choices,"providers")
+    issue := jsonField(view,"error")
+    return (
+        <div class="flex flex-col shrink-0">
+            <div class="mb-4 flex flex-wrap items-center gap-2">
+                <ToolIcon tool="migration-estimates" fallback="arrow-left-right" classes="size-[18px] text-on-surface-secondary" />
+                <span role="heading" class="flex-1 text-lg font-semibold text-on-surface">Migration estimates</span>
+                <button class={primary()} onClick={create}>New estimate</button>
+            </div>
+            {issue != "" ? (<EstimateError text={issue} />) : view == "" ? (
+                <span role="status" class="text-sm text-on-surface-faint">Loading…</span>
+            ) : estimates.length == 0 ? (
+                <div class="rounded-xl border border-border p-6 flex flex-col text-sm text-on-surface-faint">
+                    <span class="whitespace-normal">No estimates yet. Start one from a service, from resources selected in a resource report, or with New estimate.</span>
+                    <div class="mt-3 flex flex-wrap gap-2">
+                        <button class={secondary()} onClick={() => { open("/services","Services") }}>Open services</button>
+                        <button class={secondary()} onClick={() => { open("/resource-reports","Resource reports") }}>Open resource reports</button>
+                    </div>
+                </div>
+            ) : (
+                <div role="table" ariaLabel="Migration estimates" class="flex flex-col rounded-xl overflow-hidden border border-border">
+                    <div role="row" class="flex bg-surface-sunken text-sm font-medium text-on-surface-secondary">
+                        <span role="columnheader" class="py-2 px-3" percentWidth={32.5}>Name</span>
+                        <span role="columnheader" class="py-2 px-3" percentWidth={23.25}>Source</span>
+                        <span role="columnheader" class="py-2 px-3" percentWidth={24.25}>Target</span>
+                        <span role="columnheader" class="py-2 px-3" percentWidth={20}>Updated</span>
+                    </div>
+                    {estimates.map((item) => (<ListRow item={item} providers={providers} open={open} />))}
+                </div>
+            )}
+        </div>
+    )
+}

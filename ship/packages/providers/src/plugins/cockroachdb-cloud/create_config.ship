@@ -1,0 +1,571 @@
+import { jsonValue } from "std/json"
+import { replace, toLower } from "std/str"
+import { externalIdOf } from "@infrawrench/ship-plugin-base"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { crdbGetAll } from "./api"
+
+export func crdbRoles() string[] {
+    return [
+        "ORG_ADMIN",
+        "ORG_MEMBER",
+        "BILLING_COORDINATOR",
+        "BILLING_VIEWER",
+        "CLUSTER_ADMIN",
+        "CLUSTER_OPERATOR_WRITER",
+        "CLUSTER_DEVELOPER",
+        "CLUSTER_CREATOR",
+        "CLUSTER_MONITOR",
+        "CLUSTER_DATA_ACCESSOR",
+        "FOLDER_ADMIN",
+        "FOLDER_MOVER",
+        "METRICS_VIEWER",
+        "AUDITOR"
+    ]
+}
+
+func clusterPickerFields(ctx: Json, http: HttpHostServices, parent: string) Json {
+    if parent != "" {
+        return Json { ok: true, fields: [] }
+    }
+    res := crdbGetAll(ctx, http, "/api/v1/clusters", "clusters", Json {}, false)
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    var options: Json[] = []
+    for c in res.rows("items") {
+        if c.text("state") == "DELETED" { continue }
+        regions := c.rows("regions")
+        firstRegion := regions.length > 0 ? regions[0].text("name") : ""
+        options.push(Json {
+            id: c.text("id"),
+            label: c.text("name"),
+            description: c.text("plan") + " · " + firstRegion
+        })
+    }
+    var picker = Json {
+        key: "clusterId",
+        label: "Cluster",
+        kind: "select",
+        required: true,
+        options
+    }
+    if options.length > 0 {
+        picker = picker.set("defaultValue", jsonValue(options[0].text("id")))
+    }
+    return Json { ok: true, fields: [picker] }
+}
+
+func concatFields(prefix: Json[], rest: Json[]) Json[] {
+    var out: Json[] = []
+    for item in prefix { out.push(item) }
+    for item in rest { out.push(item) }
+    return out
+}
+
+export func getCrdbCreateConfig(ctx: Json, http: HttpHostServices, typeId: string, parentResourceId: string) Json {
+    parent := parentResourceId != "" ? externalIdOf(parentResourceId) : ""
+
+    if typeId == "crdb-folder" {
+        foldersRes := crdbGetAll(ctx, http, "/api/v1/folders", "folders", Json {}, false)
+        if !foldersRes.flag("ok") {
+            return Json { ok: false, error: foldersRes.text("error") }
+        }
+        var options: Json[] = [Json { id: "root", label: "Top level" }]
+        for fo in foldersRes.rows("items") {
+            options.push(Json { id: fo.text("resource_id"), label: fo.text("name") })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Folder Name", kind: "text", required: true },
+                    Json {
+                        key: "parentId",
+                        label: "Inside",
+                        kind: "select",
+                        required: false,
+                        options,
+                        defaultValue: "root"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "crdb-cluster" {
+        regionsRes := crdbGetAll(ctx, http, "/api/v1/clusters/available-regions", "regions", Json {}, false)
+        if !regionsRes.flag("ok") {
+            return Json { ok: false, error: regionsRes.text("error") }
+        }
+        foldersRes := crdbGetAll(ctx, http, "/api/v1/folders", "folders", Json {}, false)
+        folders := foldersRes.flag("ok") ? foldersRes.rows("items") : []
+
+        var policies: Json[] = []
+        for r in regionsRes.rows("items") {
+            var pol = Json {
+                id: r.text("name"),
+                label: r.text("name") + " (" + r.text("location") + ")",
+                category: r.text("provider")
+            }
+            if !r.flag("serverless") {
+                pol = pol.set("badge", jsonValue("Advanced"))
+            }
+            policies.push(pol)
+        }
+
+        var vcpuOpts: Json[] = []
+        for v in ["2", "4", "8", "16", "32"] {
+            vcpuOpts.push(Json { id: v, label: v + " vCPUs" })
+        }
+
+        var folderOpts: Json[] = [Json { id: "", label: "Top level" }]
+        for fo in folders {
+            folderOpts.push(Json { id: fo.text("resource_id"), label: fo.text("name") })
+        }
+
+        advanced := Json { fieldKey: "plan", fieldValue: "ADVANCED" }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json {
+                        key: "name",
+                        label: "Cluster Name",
+                        kind: "text",
+                        required: true,
+                        description: "6-20 characters: lowercase letters, numbers and dashes."
+                    },
+                    Json {
+                        key: "plan",
+                        label: "Plan",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "BASIC", label: "Basic (pay per use, scales to zero)" },
+                            Json { id: "STANDARD", label: "Standard (provisioned vCPUs, multi-tenant)" },
+                            Json { id: "ADVANCED", label: "Advanced (dedicated nodes)" }
+                        ],
+                        defaultValue: "BASIC"
+                    },
+                    Json {
+                        key: "provider",
+                        label: "Cloud",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "AWS", label: "AWS" },
+                            Json { id: "GCP", label: "Google Cloud" },
+                            Json { id: "AZURE", label: "Azure" }
+                        ],
+                        defaultValue: "AWS"
+                    },
+                    Json {
+                        key: "regions",
+                        label: "Regions",
+                        kind: "policy-picker",
+                        required: true,
+                        description: "The first region is the primary for multi-region Basic/Standard clusters.",
+                        policies
+                    },
+                    Json {
+                        key: "provisionedVcpus",
+                        label: "Provisioned vCPUs",
+                        kind: "number",
+                        required: false,
+                        minValue: 2,
+                        defaultValue: "2",
+                        showWhen: Json { fieldKey: "plan", fieldValue: "STANDARD" }
+                    },
+                    Json {
+                        key: "vcpus",
+                        label: "vCPUs per Node",
+                        kind: "select",
+                        required: false,
+                        options: vcpuOpts,
+                        defaultValue: "4",
+                        showWhen: advanced
+                    },
+                    Json {
+                        key: "nodeCount",
+                        label: "Nodes per Region",
+                        kind: "number",
+                        required: false,
+                        minValue: 1,
+                        defaultValue: "3",
+                        showWhen: advanced
+                    },
+                    Json {
+                        key: "storageGib",
+                        label: "Storage per Node (GiB)",
+                        kind: "number",
+                        required: false,
+                        description: "Empty picks the smallest size for the machine.",
+                        showWhen: advanced
+                    },
+                    Json {
+                        key: "closedAllowlist",
+                        label: "Network Access",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "true", label: "Closed: add allowlist entries later" },
+                            Json { id: "false", label: "Open to any address" }
+                        ],
+                        defaultValue: "true",
+                        showWhen: Json { fieldKey: "plan", fieldValues: ["BASIC", "STANDARD"] }
+                    },
+                    Json {
+                        key: "folderId",
+                        label: "Folder",
+                        kind: "select",
+                        required: false,
+                        options: folderOpts,
+                        defaultValue: ""
+                    },
+                    Json {
+                        key: "deleteProtection",
+                        label: "Delete Protection",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "true", label: "On" },
+                            Json { id: "false", label: "Off" }
+                        ],
+                        defaultValue: "true"
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "crdb-database" {
+        picker := clusterPickerFields(ctx, http, parent)
+        if !picker.flag("ok") { return picker }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: concatFields(picker.rows("fields"), [
+                    Json { key: "name", label: "Database Name", kind: "text", required: true }
+                ])
+            }
+        }
+    }
+
+    if typeId == "crdb-sql-user" {
+        picker := clusterPickerFields(ctx, http, parent)
+        if !picker.flag("ok") { return picker }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: concatFields(picker.rows("fields"), [
+                    Json { key: "name", label: "Username", kind: "text", required: true },
+                    Json {
+                        key: "password",
+                        label: "Password",
+                        kind: "password",
+                        required: false,
+                        description: "Leave blank to generate one. It is stored encrypted for the connection string output."
+                    }
+                ])
+            }
+        }
+    }
+
+    if typeId == "crdb-allowlist-entry" {
+        picker := clusterPickerFields(ctx, http, parent)
+        if !picker.flag("ok") { return picker }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: concatFields(picker.rows("fields"), [
+                    Json {
+                        key: "cidr",
+                        label: "IPv4 CIDR",
+                        kind: "text",
+                        required: true,
+                        placeholder: "203.0.113.0/24"
+                    },
+                    Json { key: "name", label: "Name", kind: "text", required: false },
+                    Json {
+                        key: "sql",
+                        label: "SQL Access",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "true", label: "Yes" },
+                            Json { id: "false", label: "No" }
+                        ],
+                        defaultValue: "true"
+                    },
+                    Json {
+                        key: "ui",
+                        label: "DB Console Access",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "false", label: "No" },
+                            Json { id: "true", label: "Yes" }
+                        ],
+                        defaultValue: "false"
+                    }
+                ])
+            }
+        }
+    }
+
+    if typeId == "crdb-log-export" {
+        picker := clusterPickerFields(ctx, http, parent)
+        if !picker.flag("ok") { return picker }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: concatFields(picker.rows("fields"), [
+                    Json {
+                        key: "type",
+                        label: "Destination",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "AWS_CLOUDWATCH", label: "AWS CloudWatch" },
+                            Json { id: "GCP_CLOUD_LOGGING", label: "Google Cloud Logging" },
+                            Json { id: "OTLP_HTTP", label: "OpenTelemetry (OTLP/HTTP)" }
+                        ],
+                        defaultValue: "AWS_CLOUDWATCH"
+                    },
+                    Json {
+                        key: "logName",
+                        label: "Log Name",
+                        kind: "text",
+                        required: true,
+                        defaultValue: "cockroachdb"
+                    },
+                    Json {
+                        key: "authPrincipal",
+                        label: "IAM Role ARN or GCP Project ID",
+                        kind: "text",
+                        required: false,
+                        description: "CloudWatch: the role CockroachDB Cloud assumes. Cloud Logging: the destination project ID.",
+                        showWhen: Json { fieldKey: "type", fieldValues: ["AWS_CLOUDWATCH", "GCP_CLOUD_LOGGING"] }
+                    },
+                    Json {
+                        key: "otlpEndpoint",
+                        label: "OTLP Endpoint",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValues: ["OTLP_HTTP"] }
+                    },
+                    Json {
+                        key: "otlpAuthorization",
+                        label: "Authorization Header",
+                        kind: "password",
+                        required: false,
+                        showWhen: Json { fieldKey: "type", fieldValues: ["OTLP_HTTP"] }
+                    },
+                    Json {
+                        key: "region",
+                        label: "Destination Region",
+                        kind: "text",
+                        required: false,
+                        description: "Optional override."
+                    },
+                    Json {
+                        key: "redact",
+                        label: "Redact Sensitive Data",
+                        kind: "select",
+                        required: false,
+                        options: [
+                            Json { id: "false", label: "No" },
+                            Json { id: "true", label: "Yes" }
+                        ],
+                        defaultValue: "false"
+                    }
+                ])
+            }
+        }
+    }
+
+    if typeId == "crdb-metric-export" {
+        picker := clusterPickerFields(ctx, http, parent)
+        if !picker.flag("ok") { return picker }
+        var ddSites: Json[] = []
+        for s in ["US1", "US3", "US5", "US1_GOV", "EU1"] {
+            ddSites.push(Json { id: s, label: s })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: concatFields(picker.rows("fields"), [
+                    Json {
+                        key: "kind",
+                        label: "Destination",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "datadog", label: "Datadog" },
+                            Json { id: "cloudwatch", label: "AWS CloudWatch" },
+                            Json { id: "prometheus", label: "Prometheus scrape endpoint" }
+                        ],
+                        defaultValue: "datadog"
+                    },
+                    Json {
+                        key: "datadogApiKey",
+                        label: "Datadog API Key",
+                        kind: "password",
+                        required: false,
+                        showWhen: Json { fieldKey: "kind", fieldValue: "datadog" }
+                    },
+                    Json {
+                        key: "datadogSite",
+                        label: "Datadog Site",
+                        kind: "select",
+                        required: false,
+                        options: ddSites,
+                        defaultValue: "US1",
+                        showWhen: Json { fieldKey: "kind", fieldValue: "datadog" }
+                    },
+                    Json {
+                        key: "roleArn",
+                        label: "IAM Role ARN",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "kind", fieldValue: "cloudwatch" }
+                    },
+                    Json {
+                        key: "targetRegion",
+                        label: "AWS Region",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "kind", fieldValue: "cloudwatch" }
+                    },
+                    Json {
+                        key: "logGroupName",
+                        label: "Log Group",
+                        kind: "text",
+                        required: false,
+                        showWhen: Json { fieldKey: "kind", fieldValue: "cloudwatch" }
+                    }
+                ])
+            }
+        }
+    }
+
+    if typeId == "crdb-blackout-window" {
+        picker := clusterPickerFields(ctx, http, parent)
+        if !picker.flag("ok") { return picker }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: concatFields(picker.rows("fields"), [
+                    Json {
+                        key: "startTime",
+                        label: "Starts",
+                        kind: "datetime",
+                        required: true,
+                        description: "At least 7 days from now."
+                    },
+                    Json {
+                        key: "endTime",
+                        label: "Ends",
+                        kind: "datetime",
+                        required: true,
+                        description: "Up to 14 days after the start."
+                    }
+                ])
+            }
+        }
+    }
+
+    if typeId == "crdb-egress-rule" {
+        picker := clusterPickerFields(ctx, http, parent)
+        if !picker.flag("ok") { return picker }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: concatFields(picker.rows("fields"), [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json {
+                        key: "type",
+                        label: "Type",
+                        kind: "select",
+                        required: true,
+                        options: [
+                            Json { id: "FQDN", label: "Domain name" },
+                            Json { id: "CIDR", label: "IP range" }
+                        ],
+                        defaultValue: "FQDN"
+                    },
+                    Json {
+                        key: "destination",
+                        label: "Destination",
+                        kind: "text",
+                        required: true,
+                        placeholder: "api.example.com"
+                    },
+                    Json {
+                        key: "ports",
+                        label: "Ports",
+                        kind: "string-list",
+                        required: false,
+                        addLabel: "Add port"
+                    },
+                    Json { key: "description", label: "Description", kind: "text", required: false }
+                ])
+            }
+        }
+    }
+
+    if typeId == "crdb-service-account" {
+        var policies: Json[] = []
+        for r in crdbRoles() {
+            policies.push(Json { id: r, label: toLower(replace(r, "_", " ")) })
+        }
+        return Json {
+            ok: true,
+            config: Json {
+                fields: [
+                    Json { key: "name", label: "Name", kind: "text", required: true },
+                    Json { key: "description", label: "Description", kind: "text", required: false },
+                    Json {
+                        key: "roles",
+                        label: "Organization Roles",
+                        kind: "policy-picker",
+                        required: false,
+                        policies
+                    }
+                ]
+            }
+        }
+    }
+
+    if typeId == "crdb-api-key" {
+        var fields: Json[] = []
+        if parent == "" {
+            sasRes := crdbGetAll(ctx, http, "/api/v1/service-accounts", "service_accounts", Json {}, false)
+            if !sasRes.flag("ok") {
+                return Json { ok: false, error: sasRes.text("error") }
+            }
+            var options: Json[] = []
+            for s in sasRes.rows("items") {
+                options.push(Json { id: s.text("id"), label: s.text("name") })
+            }
+            var saField = Json {
+                key: "serviceAccountId",
+                label: "Service Account",
+                kind: "select",
+                required: true,
+                options
+            }
+            if options.length > 0 {
+                saField = saField.set("defaultValue", jsonValue(options[0].text("id")))
+            }
+            fields.push(saField)
+        }
+        fields.push(Json { key: "name", label: "Key Name", kind: "text", required: true })
+        return Json { ok: true, config: Json { fields } }
+    }
+
+    return Json {
+        ok: false,
+        error: "CockroachDB Cloud plugin: no create form for \"" + typeId + "\"."
+    }
+}

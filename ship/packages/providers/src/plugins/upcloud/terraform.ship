@@ -1,0 +1,287 @@
+import { jsonValue } from "std/json"
+import { trim, split, indexOf, substring, len, toLower, join } from "std/str"
+import { findMatches } from "std/regex"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfBool,
+    tfList,
+    tfMap,
+    tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+func labelMap(fields: Json) Json {
+    raw := fieldString(fields, "labels")
+    if raw == "" { return jsonValue(null) }
+    var entries = Json {}
+    var count = 0
+    for part in split(raw, ",") {
+        pair := trim(part)
+        if pair == "" { continue }
+        i := indexOf(pair, "=")
+        if i < 0 {
+            entries = entries.set(pair, tfStr(""))
+        } else {
+            entries = entries.set(substring(pair, 0, i), tfStr(substring(pair, i + 1, len(pair))))
+        }
+        count = count + 1
+    }
+    return count > 0 ? tfMap(entries) : jsonValue(null)
+}
+
+func makeBlock(tfType: string, r: Json, attrs: Json, comments: string[], importId: string, includeImport: bool) Json {
+    var finalAttrs = attrs
+    labels := labelMap(r.get("fields"))
+    if labels.present() {
+        finalAttrs = finalAttrs.set("labels", labels)
+    }
+    disp := r.text("displayName")
+    extId := r.text("externalId")
+    name := disp != "" ? disp : (extId != "" ? extId : tfType)
+    var res = Json {
+        "type": tfType,
+        name,
+        attributes: finalAttrs
+    }
+    if includeImport && importId != "" {
+        res = res.set("importId", jsonValue(importId))
+    }
+    if comments.length > 0 {
+        res = res.set("comments", jsonValue(comments))
+    }
+    return Json { resource: res }
+}
+
+func dbTerraformType(engine: string) string {
+    if engine == "pg" { return "upcloud_managed_database_postgresql" }
+    if engine == "mysql" { return "upcloud_managed_database_mysql" }
+    if engine == "valkey" { return "upcloud_managed_database_valkey" }
+    if engine == "opensearch" { return "upcloud_managed_database_opensearch" }
+    return ""
+}
+
+func sanitizeDbName(raw: string) string {
+    lower := toLower(raw)
+    matches := findMatches("[a-z0-9-]+", "", lower).list()
+    var parts: string[] = []
+    for m in matches {
+        items := m.list()
+        if items.length > 0 && items[0].asText() != "" {
+            parts.push(items[0].asText())
+        }
+    }
+    return join(parts, "-")
+}
+
+export func mapUpCloudTerraformResource(r: Json) Json {
+    fields := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    extId := r.text("externalId")
+    zone := fieldString(fields, "region")
+    disp := r.text("displayName")
+
+    if rtId == "server" {
+        plan := fieldString(fields, "plan")
+        if zone == "" || plan == "" { return jsonValue(null) }
+        hostname := fieldString(fields, "hostname") != "" ? fieldString(fields, "hostname") : disp
+        title := fieldString(fields, "title") != "" ? fieldString(fields, "title") : disp
+        return makeBlock(
+            "upcloud_server",
+            r,
+            Json {
+                hostname: tfStr(hostname),
+                title: tfStr(title),
+                zone: tfStr(zone),
+                plan: tfStr(plan),
+                firewall: tfBool(fields.flag("firewall")),
+                metadata: tfBool(fields.flag("metadata")),
+                network_interface: tfBlock(Json { "type": tfStr("public") })
+            },
+            ["Add a template block for the boot disk and the other network_interface blocks before applying."],
+            extId,
+            true
+        )
+    }
+
+    if rtId == "storage" {
+        sizeVal := fieldNumber(fields, "sizeGb")
+        if zone == "" || sizeVal.kind() != "number" { return jsonValue(null) }
+        title := fieldString(fields, "title") != "" ? fieldString(fields, "title") : disp
+        tier := fieldString(fields, "tier") != "" ? fieldString(fields, "tier") : "maxiops"
+        return makeBlock(
+            "upcloud_storage",
+            r,
+            Json {
+                title: tfStr(title),
+                size: tfNum(sizeVal.asNum()),
+                zone: tfStr(zone),
+                tier: tfStr(tier),
+                encrypt: tfBool(fields.flag("encrypted"))
+            },
+            [],
+            extId,
+            true
+        )
+    }
+
+    if rtId == "network" {
+        cidr := fieldString(fields, "cidr")
+        if zone == "" || cidr == "" { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        var attrs = Json {
+            name: tfStr(name),
+            zone: tfStr(zone),
+            ip_network: tfBlock(Json {
+                address: tfStr(cidr),
+                dhcp: tfBool(fields.flag("dhcp")),
+                family: tfStr("IPv4")
+            })
+        }
+        router := fieldString(fields, "router")
+        if router != "" { attrs = attrs.set("router", tfStr(router)) }
+        return makeBlock("upcloud_network", r, attrs, [], extId, true)
+    }
+
+    if rtId == "router" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        return makeBlock("upcloud_router", r, Json { name: tfStr(name) }, [], extId, true)
+    }
+
+    if rtId == "floating-ip" {
+        return makeBlock(
+            "upcloud_floating_ip_address",
+            r,
+            Json { zone: tfStr(zone) },
+            ["Set mac_address to attach it to a server interface."],
+            fieldString(fields, "address"),
+            true
+        )
+    }
+
+    if rtId == "kubernetes-cluster" {
+        network := fieldString(fields, "network")
+        if zone == "" || network == "" { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        rawFilter := fieldString(fields, "controlPlaneIpFilter")
+        var filterItems: Json[] = []
+        for part in split(rawFilter, ",") {
+            p := trim(part)
+            if p != "" { filterItems.push(tfStr(p)) }
+        }
+        if filterItems.length == 0 { filterItems.push(tfStr("0.0.0.0/0")) }
+        var attrs = Json {
+            name: tfStr(name),
+            zone: tfStr(zone),
+            network: tfStr(network),
+            control_plane_ip_filter: tfList(filterItems)
+        }
+        plan := fieldString(fields, "plan")
+        if plan != "" { attrs = attrs.set("plan", tfStr(plan)) }
+        return makeBlock("upcloud_kubernetes_cluster", r, attrs, [], extId, true)
+    }
+
+    if rtId == "node-group" {
+        slash := indexOf(extId, "/")
+        clusterId := slash < 0 ? extId : substring(extId, 0, slash)
+        if clusterId == "" { return jsonValue(null) }
+        cntVal := fieldNumber(fields, "count")
+        nodeCount := cntVal.kind() == "number" ? cntVal.asNum() : 1
+        return makeBlock(
+            "upcloud_kubernetes_node_group",
+            r,
+            Json {
+                cluster: tfStr(clusterId),
+                name: tfStr(fieldString(fields, "name")),
+                plan: tfStr(fieldString(fields, "plan")),
+                node_count: tfNum(nodeCount)
+            },
+            [],
+            "",
+            false
+        )
+    }
+
+    if rtId == "database" {
+        tfType := dbTerraformType(fieldString(fields, "type"))
+        plan := fieldString(fields, "plan")
+        if tfType == "" || zone == "" || plan == "" { return jsonValue(null) }
+        title := fieldString(fields, "title") != "" ? fieldString(fields, "title") : disp
+        poweredVal := fields.get("powered")
+        powered := !(poweredVal.kind() == "boolean" && !poweredVal.asBool())
+        return makeBlock(
+            tfType,
+            r,
+            Json {
+                name: tfStr(sanitizeDbName(disp)),
+                title: tfStr(title),
+                plan: tfStr(plan),
+                zone: tfStr(zone),
+                powered: tfBool(powered),
+                termination_protection: tfBool(fields.flag("terminationProtection"))
+            },
+            [],
+            extId,
+            true
+        )
+    }
+
+    if rtId == "load-balancer" {
+        plan := fieldString(fields, "plan")
+        if zone == "" || plan == "" { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        return makeBlock(
+            "upcloud_loadbalancer",
+            r,
+            Json {
+                name: tfStr(name),
+                plan: tfStr(plan),
+                zone: tfStr(zone)
+            },
+            ["Frontends, backends and members are separate upcloud_loadbalancer_* resources; add a networks block for the private network."],
+            extId,
+            true
+        )
+    }
+
+    if rtId == "object-storage" {
+        if zone == "" { return jsonValue(null) }
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        status := fieldString(fields, "configuredStatus") != "" ? fieldString(fields, "configuredStatus") : "started"
+        return makeBlock(
+            "upcloud_managed_object_storage",
+            r,
+            Json {
+                name: tfStr(name),
+                region: tfStr(zone),
+                configured_status: tfStr(status)
+            },
+            [],
+            extId,
+            true
+        )
+    }
+
+    return jsonValue(null)
+}
+
+export func upcloudTerraformExport() Json {
+    return Json {
+        provider: Json { name: "upcloud", source: "UpCloudLtd/upcloud", version: "~> 5.0" },
+        providerConfig: Json {},
+        variables: [],
+        supportedResourceTypeIds: [
+            "server",
+            "storage",
+            "network",
+            "router",
+            "floating-ip",
+            "kubernetes-cluster",
+            "node-group",
+            "database",
+            "load-balancer",
+            "object-storage"
+        ]
+    }
+}

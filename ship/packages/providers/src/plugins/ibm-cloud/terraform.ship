@@ -1,0 +1,192 @@
+import { jsonValue } from "std/json"
+import { split, trim, lastIndexOf, substring, len } from "std/str"
+import {
+    fieldString, fieldNumber, tfStr, tfNum, tfRef, tfList, tfBlock
+} from "@infrawrench/ship-plugin-base"
+
+func bareId(resource: Json) string {
+    ext := resource.text("externalId")
+    slash := lastIndexOf(ext, "/")
+    return slash >= 0 ? substring(ext, slash + 1, len(ext)) : ext
+}
+
+func makeBlock(
+    tfType: string,
+    name: string,
+    attributes: Json,
+    importId: string,
+    rg: string,
+    baseComments: string[],
+    extraComments: string[]
+) Json {
+    var attrs = attributes
+    if rg != "" && tfType == "ibm_code_engine_project" {
+        attrs = attrs.set("resource_group_id", tfStr(rg))
+    } else if rg != "" && tfType != "ibm_resource_group" && tfType != "ibm_code_engine_app" {
+        attrs = attrs.set("resource_group", tfStr(rg))
+    }
+    var comments: string[] = []
+    for c in baseComments { comments.push(c) }
+    for c in extraComments { comments.push(c) }
+    var res = Json {
+        "type": tfType,
+        name: name != "" ? name : importId,
+        attributes: attrs,
+        importId
+    }
+    if comments.length > 0 {
+        res = res.set("comments", jsonValue(comments))
+    }
+    return Json { resource: res }
+}
+
+export func mapIbmTerraformResource(resource: Json) Json {
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+    name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : resource.text("displayName")
+    region := fieldString(fields, "region")
+    rg := fieldString(fields, "resourceGroupId")
+    var comments: string[] = []
+    if region != "" {
+        comments.push("Lives in " + region + ": use a provider alias for that region if it differs.")
+    }
+    bid := bareId(resource)
+
+    if rtId == "resource-group" {
+        return makeBlock("ibm_resource_group", name, Json { name: tfStr(name) }, resource.text("externalId"), rg, comments, [])
+    }
+    if rtId == "instance" {
+        image := fieldString(fields, "imageId")
+        profile := fieldString(fields, "profile")
+        vpc := fieldString(fields, "vpcId")
+        zone := fieldString(fields, "zone")
+        subnet := fieldString(fields, "subnetId")
+        if image == "" || profile == "" || vpc == "" || zone == "" || subnet == "" {
+            return jsonValue(null)
+        }
+        attrs := Json {
+            name: tfStr(name),
+            image: tfStr(image),
+            profile: tfStr(profile),
+            vpc: tfStr(vpc),
+            zone: tfStr(zone),
+            primary_network_interface: tfBlock(Json { subnet: tfStr(subnet) }),
+            keys: tfList([])
+        }
+        return makeBlock("ibm_is_instance", name, attrs, bid, rg, comments, [
+            "Fill `keys` with the SSH key ids the server was created with; changing `image` forces replacement."
+        ])
+    }
+    if rtId == "volume" {
+        zone := fieldString(fields, "zone")
+        if zone == "" { return jsonValue(null) }
+        profile := fieldString(fields, "profile") != "" ? fieldString(fields, "profile") : "general-purpose"
+        var attrs = Json {
+            name: tfStr(name),
+            zone: tfStr(zone),
+            profile: tfStr(profile)
+        }
+        cap := fieldNumber(fields, "capacityGb")
+        if cap.kind() == "number" { attrs = attrs.set("capacity", tfNum(cap.asNum())) }
+        return makeBlock("ibm_is_volume", name, attrs, bid, rg, comments, [])
+    }
+    if rtId == "vpc" {
+        return makeBlock("ibm_is_vpc", name, Json { name: tfStr(name) }, bid, rg, comments, [])
+    }
+    if rtId == "subnet" {
+        vpc := fieldString(fields, "vpcId")
+        zone := fieldString(fields, "zone")
+        cidr := fieldString(fields, "cidrBlock")
+        if vpc == "" || zone == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            vpc: tfStr(vpc),
+            zone: tfStr(zone)
+        }
+        if cidr != "" { attrs = attrs.set("ipv4_cidr_block", tfStr(cidr)) }
+        return makeBlock("ibm_is_subnet", name, attrs, bid, rg, comments, [])
+    }
+    if rtId == "security-group" {
+        vpc := fieldString(fields, "vpcId")
+        if vpc == "" { return jsonValue(null) }
+        attrs := Json { name: tfStr(name), vpc: tfStr(vpc) }
+        return makeBlock("ibm_is_security_group", name, attrs, bid, rg, comments, [
+            "Rules are separate ibm_is_security_group_rule resources."
+        ])
+    }
+    if rtId == "floating-ip" {
+        zone := fieldString(fields, "zone")
+        var attrs = Json { name: tfStr(name) }
+        if zone != "" { attrs = attrs.set("zone", tfStr(zone)) }
+        return makeBlock("ibm_is_floating_ip", name, attrs, bid, rg, comments, [])
+    }
+    if rtId == "load-balancer" {
+        rawSubnets := fieldString(fields, "subnetIds")
+        var subnets: Json[] = []
+        for part in split(rawSubnets, ",") {
+            s := trim(part)
+            if s != "" { subnets.push(tfStr(s)) }
+        }
+        if subnets.length == 0 { return jsonValue(null) }
+        lbType := fields.get("isPublic").kind() == "boolean" && !fields.flag("isPublic") ? "private" : "public"
+        attrs := Json {
+            name: tfStr(name),
+            subnets: tfList(subnets),
+            "type": tfStr(lbType)
+        }
+        return makeBlock("ibm_is_lb", name, attrs, bid, rg, comments, [
+            "Listeners and pools are separate ibm_is_lb_listener and ibm_is_lb_pool resources."
+        ])
+    }
+    if rtId == "code-engine-project" {
+        return makeBlock("ibm_code_engine_project", name, Json { name: tfStr(name) }, bid, rg, comments, [])
+    }
+    if rtId == "code-engine-app" {
+        project := fieldString(fields, "projectId")
+        image := fieldString(fields, "image")
+        if project == "" || image == "" { return jsonValue(null) }
+        var attrs = Json {
+            project_id: tfStr(project),
+            name: tfStr(name),
+            image_reference: tfStr(image)
+        }
+        port := fieldNumber(fields, "port")
+        if port.kind() == "number" { attrs = attrs.set("image_port", tfNum(port.asNum())) }
+        minInst := fieldNumber(fields, "minInstances")
+        if minInst.kind() == "number" { attrs = attrs.set("scale_min_instances", tfNum(minInst.asNum())) }
+        maxInst := fieldNumber(fields, "maxInstances")
+        if maxInst.kind() == "number" { attrs = attrs.set("scale_max_instances", tfNum(maxInst.asNum())) }
+        cpu := fieldString(fields, "cpu")
+        if cpu != "" { attrs = attrs.set("scale_cpu_limit", tfStr(cpu)) }
+        memory := fieldString(fields, "memory")
+        if memory != "" { attrs = attrs.set("scale_memory_limit", tfStr(memory)) }
+        return makeBlock("ibm_code_engine_app", name, attrs, project + "/" + name, rg, comments, [])
+    }
+    return jsonValue(null)
+}
+
+export func ibmTerraformExport() Json {
+    return Json {
+        provider: Json { name: "ibm", source: "IBM-Cloud/ibm", version: "~> 2.6" },
+        providerConfig: Json {
+            ibmcloud_api_key: tfRef("var.ibmcloud_api_key"),
+            region: tfRef("var.ibmcloud_region")
+        },
+        variables: [
+            Json { name: "ibmcloud_api_key", description: "IBM Cloud API key", sensitive: true },
+            Json { name: "ibmcloud_region", description: "Region for the provider, e.g. us-south" }
+        ],
+        supportedResourceTypeIds: [
+            "resource-group",
+            "instance",
+            "volume",
+            "vpc",
+            "subnet",
+            "security-group",
+            "floating-ip",
+            "load-balancer",
+            "code-engine-project",
+            "code-engine-app"
+        ]
+    }
+}

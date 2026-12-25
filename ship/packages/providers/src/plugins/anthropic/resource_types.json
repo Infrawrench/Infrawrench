@@ -1,0 +1,957 @@
+[
+  {
+    "id": "model",
+    "description": "A Claude model available to this API key, with its context window, output cap and full capability matrix (vision, PDF, batch, citations, code execution, structured outputs, thinking).",
+    "supportsCreate": false,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "model",
+    "displayName": "Model",
+    "pluralDisplayName": "Models",
+    "fields": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "releasedAt",
+        "label": "Released",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxInputTokens",
+        "label": "Context Window (tokens)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "maxTokens",
+        "label": "Max Output Tokens",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "vision",
+        "label": "Image Input",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "pdfInput",
+        "label": "PDF Input",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "batch",
+        "label": "Batch API",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "citations",
+        "label": "Citations",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "codeExecution",
+        "label": "Code Execution",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "structuredOutputs",
+        "label": "Structured Outputs",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "thinking",
+        "label": "Extended Thinking",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "contextManagement",
+        "label": "Context Management",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "thinkingTypes",
+        "label": "Thinking Modes",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "effortLevels",
+        "label": "Effort Levels",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "modelId",
+        "label": "Model ID",
+        "sensitive": false,
+        "description": "Value to pass as the `model` parameter on /v1/messages, e.g. \"claude-opus-4-6\"."
+      },
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "sensitive": false
+      },
+      {
+        "key": "maxInputTokens",
+        "label": "Context Window",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "message-batch",
+    "description": "An asynchronous Message Batches job. Results are a JSONL file at `results_url` in arbitrary order; match rows by `custom_id`.",
+    "supportsCreate": false,
+    "supportsDelete": true,
+    "iconKey": "queue",
+    "displayName": "Message Batch",
+    "pluralDisplayName": "Message Batches",
+    "fields": [
+      {
+        "key": "processingStatus",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "editable": false,
+        "enumValues": ["in_progress", "canceling", "ended"]
+      },
+      {
+        "key": "processing",
+        "label": "Processing",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "succeeded",
+        "label": "Succeeded",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "errored",
+        "label": "Errored",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "canceled",
+        "label": "Canceled",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expired",
+        "label": "Expired",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "totalRequests",
+        "label": "Total Requests",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "endedAt",
+        "label": "Ended",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "archivedAt",
+        "label": "Archived",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "cancelInitiatedAt",
+        "label": "Cancellation Started",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "resultsUrl",
+        "label": "Results URL",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "batchId",
+        "label": "Batch ID",
+        "sensitive": false
+      },
+      {
+        "key": "resultsUrl",
+        "label": "Results URL",
+        "sensitive": false,
+        "description": "JSONL download of every request's result. Empty until processing ends."
+      },
+      {
+        "key": "processingStatus",
+        "label": "Processing Status",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "file",
+    "description": "A file uploaded through the Files API, referenced from message content blocks by its file_id. Scoped to the workspace that owns the API key.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "other",
+        "label": "File expires"
+      }
+    ],
+    "supportsCreate": false,
+    "supportsDelete": true,
+    "iconKey": "storage",
+    "displayName": "File",
+    "pluralDisplayName": "Files",
+    "fields": [
+      {
+        "key": "filename",
+        "label": "Filename",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "mimeType",
+        "label": "MIME Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "downloadable",
+        "label": "Downloadable",
+        "kind": "boolean",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "fileId",
+        "label": "File ID",
+        "sensitive": false,
+        "description": "Value to use in a content block as `{\"type\":\"document\",\"source\":{\"file_id\":…}}`."
+      },
+      {
+        "key": "filename",
+        "label": "Filename",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "skill",
+    "description": "An Agent Skill: a packaged folder of instructions and scripts Claude loads on demand. Lists custom Skills and Anthropic's pre-built ones; custom Skills can be deleted along with all their versions.",
+    "supportsCreate": false,
+    "supportsDelete": true,
+    "iconKey": "function",
+    "displayName": "Skill",
+    "pluralDisplayName": "Skills",
+    "fields": [
+      {
+        "key": "displayName",
+        "label": "Display Name",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "source",
+        "label": "Source",
+        "kind": "enum",
+        "required": true,
+        "editable": false,
+        "enumValues": ["custom", "anthropic", "anthropic_example", "plugin"]
+      },
+      {
+        "key": "latestVersionId",
+        "label": "Latest Version",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "updatedAt",
+        "label": "Updated",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "skillId",
+        "label": "Skill ID",
+        "sensitive": false,
+        "description": "Value to pass as `skill_id` in a Messages request's `container.skills`, e.g. `{\"type\":\"custom\",\"skill_id\":…,\"version\":\"latest\"}`."
+      },
+      {
+        "key": "latestVersionId",
+        "label": "Latest Version ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "workspace",
+    "description": "A Console workspace that scopes API keys, files, batches and rate limits. Requires an Admin API key. Archiving is irreversible and revokes every key in the workspace.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "project",
+    "displayName": "Workspace",
+    "pluralDisplayName": "Workspaces",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true,
+        "description": "Up to 40 characters."
+      },
+      {
+        "key": "displayColor",
+        "label": "Display Color",
+        "kind": "string",
+        "required": false,
+        "description": "Hex colour shown in the Console workspace switcher, e.g. #6C5BB9."
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "archivedAt",
+        "label": "Archived",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceGeo",
+        "label": "Workspace Geo",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "defaultInferenceGeo",
+        "label": "Default Inference Geo",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["global", "us"],
+        "description": "Where requests that omit `inference_geo` run. Must be one of the allowed geos unless those are unrestricted."
+      },
+      {
+        "key": "allowedInferenceGeos",
+        "label": "Allowed Inference Geos",
+        "kind": "enum",
+        "required": false,
+        "enumValues": ["unrestricted", "global, us", "global", "us"]
+      },
+      {
+        "key": "externalKeyId",
+        "label": "CMEK Key ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "tags",
+        "label": "Tags",
+        "kind": "string",
+        "required": false,
+        "description": "Comma-separated key=value pairs. Keys may not begin with anthropic."
+      }
+    ],
+    "outputs": [
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "sensitive": false
+      },
+      {
+        "key": "workspaceName",
+        "label": "Workspace Name",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "workspace-member",
+    "description": "A member of a Console workspace and their workspace role (admin, developer, restricted developer, user or billing). Requires an Admin API key.",
+    "dependsOn": [
+      {
+        "fieldKey": "userId",
+        "targetTypeId": "organization-user",
+        "label": "member"
+      }
+    ],
+    "principalRole": {
+      "role": "binding",
+      "parentKey": "userId",
+      "adminIndicatorKey": "workspaceRole",
+      "adminValues": ["workspace_admin"],
+      "offboardByDelete": true
+    },
+    "parentTypeId": "workspace",
+    "showInSidebar": true,
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "user",
+    "displayName": "Workspace Member",
+    "pluralDisplayName": "Workspace Members",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "userId",
+        "label": "User ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "workspaceName",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceRole",
+        "label": "Workspace Role",
+        "kind": "enum",
+        "required": true,
+        "enumValues": [
+          "workspace_user",
+          "workspace_restricted_developer",
+          "workspace_developer",
+          "workspace_admin",
+          "workspace_billing"
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "organization-user",
+    "description": "A member of the Console organization. Requires an Admin API key. Assignable roles: user, developer, billing, claude_code_user and (Enterprise) managed. Admins and owners are changed in the Console.",
+    "principalRole": {
+      "role": "user",
+      "createdKey": "addedAt",
+      "adminIndicatorKey": "role",
+      "adminValues": ["admin", "membership_admin", "owner", "primary_owner"],
+      "offboardByDelete": true
+    },
+    "supportsCreate": false,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "user",
+    "displayName": "Organization Member",
+    "pluralDisplayName": "Organization Members",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": [
+          "user",
+          "developer",
+          "billing",
+          "claude_code_user",
+          "managed",
+          "admin",
+          "membership_admin",
+          "owner",
+          "primary_owner"
+        ]
+      },
+      {
+        "key": "addedAt",
+        "label": "Joined",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "userId",
+        "label": "User ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "invite",
+    "description": "A pending invitation to the Console organization. Requires an Admin API key. Invites expire 21 days after creation and consume a seat on seat-based plans.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "other",
+        "label": "Invite expires"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "email",
+    "displayName": "Invite",
+    "pluralDisplayName": "Invites",
+    "fields": [
+      {
+        "key": "email",
+        "label": "Email",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "role",
+        "label": "Role",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "editable": false,
+        "enumValues": [
+          "user",
+          "developer",
+          "billing",
+          "claude_code_user",
+          "managed",
+          "admin",
+          "membership_admin",
+          "owner",
+          "primary_owner"
+        ]
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": false,
+        "showcase": true,
+        "editable": false,
+        "enumValues": ["pending", "accepted", "expired", "deleted"]
+      },
+      {
+        "key": "invitedAt",
+        "label": "Invited",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "acceptedAt",
+        "label": "Accepted",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "inviteId",
+        "label": "Invite ID",
+        "sensitive": false
+      },
+      {
+        "key": "email",
+        "label": "Email",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "api-key",
+    "description": "An organization API key. Requires an Admin API key. Keys can only be renamed and moved between active, inactive and archived; create them in the Console.",
+    "expiryFields": [
+      {
+        "fieldKey": "expiresAt",
+        "from": "expiry",
+        "kind": "api-token",
+        "label": "Key expires"
+      }
+    ],
+    "principalRole": {
+      "role": "key",
+      "createdKey": "createdAt",
+      "parentKey": "principalId",
+      "revokeActionId": "deactivate-key"
+    },
+    "parentTypeId": "workspace",
+    "showInSidebar": true,
+    "supportsCreate": false,
+    "supportsUpdate": true,
+    "supportsDelete": false,
+    "supportsMetrics": true,
+    "iconKey": "key",
+    "displayName": "API Key",
+    "pluralDisplayName": "API Keys",
+    "fields": [
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["active", "inactive", "archived", "expired"]
+      },
+      {
+        "key": "partialKeyHint",
+        "label": "Key Hint",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "workspaceId",
+        "label": "Workspace",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "scopeType",
+        "label": "Scope",
+        "kind": "enum",
+        "required": false,
+        "editable": false,
+        "enumValues": ["workspace", "organization"]
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "expiresAt",
+        "label": "Expires",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "createdById",
+        "label": "Created By",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdByType",
+        "label": "Created By Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "principalType",
+        "label": "Principal Type",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "principalId",
+        "label": "Principal ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "apiKeyId",
+        "label": "API Key ID",
+        "sensitive": false
+      },
+      {
+        "key": "keyName",
+        "label": "Key Name",
+        "sensitive": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "rate-limit",
+    "description": "An organization rate-limit group (a model family or an API surface) and its configured limits, such as requests, input tokens and output tokens per minute. Requires an Admin API key. Read-only.",
+    "supportsCreate": false,
+    "supportsDelete": false,
+    "iconKey": "sliders",
+    "displayName": "Rate Limit",
+    "pluralDisplayName": "Rate Limits",
+    "fields": [
+      {
+        "key": "groupName",
+        "label": "Group",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "groupType",
+        "label": "Group Type",
+        "kind": "enum",
+        "required": true,
+        "editable": false,
+        "enumValues": ["model_group", "batch", "files", "skills", "token_count", "web_search"]
+      },
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "models",
+        "label": "Models",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "requestsPerMinute",
+        "label": "Requests / min",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "inputTokensPerMinute",
+        "label": "Input tokens / min",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "outputTokensPerMinute",
+        "label": "Output tokens / min",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "limits",
+        "label": "All Limits",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "groupId",
+        "label": "Group ID",
+        "sensitive": false
+      },
+      {
+        "key": "groupName",
+        "label": "Group",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

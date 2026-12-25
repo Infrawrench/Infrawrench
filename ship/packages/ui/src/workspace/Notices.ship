@@ -1,0 +1,113 @@
+import { concat, filter } from "std/collections"
+import { loadPref, savePref } from "std/app"
+import { readJson } from "std/json"
+import { watch } from "std/signal"
+import { nowIso, sleep } from "std/time"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { localAccountDbPath } from "@infrawrench/ship-ui-core/accounts"
+import { appVersion, callsToActionUrl } from "@infrawrench/ship-ui-core"
+import { pendingCalls } from "@infrawrench/ship-providers/live/calls"
+import { checkMetricPings } from "@infrawrench/ship-providers/live/pings"
+import { orgRequest } from "../components/organization"
+import { Wait, refreshDue } from "../components/live/watch"
+import { Workspace } from "../state/Workspace"
+
+const CALLS = "calls_to_action"
+const MINUTE = 60000
+const SIX_HOURS = 21600000
+
+export func finishCall(app: Workspace, id: string) {
+    kept := readJson(loadPref(CALLS))
+    savePref(CALLS, kept.set("completed", kept.get("completed").set(id, nowIso())).encode())
+    app.notices.calls = filter(app.notices.calls, (one: Json) => one.text("id") != id)
+}
+
+export func watchNotices(app: Workspace) {
+    watch(() => {
+        scope := app.session.orgId == "" ? "" : app.session.orgId + "/" + app.session.token
+        if app.notices.incidentScope != scope {
+            app.notices.incidentScope = scope
+            app.notices.incidents = []
+            app.notices.dismissed = []
+            if scope != "" {
+                oid := app.session.orgId
+                tok := app.session.token
+                spawn (() => {
+                    for app.notices.incidentScope == scope {
+                        // A provider's status is extra: when it can't be read, nothing is said.
+                        found := readJson(orgRequest(oid, tok, "GET", "/status-incidents", "")).rows("incidents")
+                        if app.notices.incidentScope == scope { app.notices.incidents = found }
+                        sleep(MINUTE)
+                    }
+                })()
+            }
+        }
+    })
+    watch(() => {
+        // Freezes are declared and ended in the web app, which also shows them.
+        scope := app.desktop || app.session.orgId == "" || !hasOrgPermission(app.session.grants, "freezes:read") ? "" : app.session.orgId + "/" + app.session.token
+        if app.notices.freezeScope != scope {
+            app.notices.freezeScope = scope
+            app.notices.freeze = Json {}
+            if scope != "" {
+                oid := app.session.orgId
+                tok := app.session.token
+                spawn (() => {
+                    wait := Wait {}
+                    for app.notices.freezeScope == scope {
+                        changed := app.notices.freezeChanged
+                        found := readJson(orgRequest(oid, tok, "GET", "/change-freezes/status", ""))
+                        if app.notices.freezeScope != scope { return }
+                        // One that couldn't be read says nothing about the freeze.
+                        if found.get("freeze").exists() { app.notices.freeze = found.get("freeze") }
+                        for app.notices.freezeScope == scope && app.notices.freezeChanged == changed && !refreshDue(wait, oid, tok, "change-freezes", Json {}, MINUTE, MINUTE) { sleep(500) }
+                    }
+                })()
+            }
+        }
+    })
+    watch(() => {
+        if app.desktop && !app.notices.pingsStarted {
+            app.notices.pingsStarted = true
+            spawn (() => {
+                for app.desktop {
+                    app.notices.pingsChanged = app.notices.pingsChanged + 1
+                    sleep(MINUTE)
+                }
+            })()
+        }
+    })
+    watch(() => {
+        // A change while one check runs is looked at when it is done.
+        if app.notices.pingsChecked != app.notices.pingsChanged && !app.notices.checkingPings {
+            app.notices.pingsChecked = app.notices.pingsChanged
+            app.notices.checkingPings = true
+            spawn (() => {
+                _checked := checkMetricPings(Json { path: localAccountDbPath() })
+                app.notices.checkingPings = false
+            })()
+        }
+    })
+    watch(() => {
+        scope := (app.session.token != "" ? "cloud/" : "local/") + app.session.locale
+        if app.desktop && app.notices.callScope != scope {
+            app.notices.callScope = scope
+            signedIn := app.session.token != ""
+            locale := app.session.locale
+            spawn (() => {
+                for app.notices.callScope == scope {
+                    found := pendingCalls(Json { url: callsToActionUrl(), version: appVersion(), signedIn, locale, kept: readJson(loadPref(CALLS)) })
+                    if app.notices.callScope != scope { return }
+                    if found.get("fresh").present() { savePref(CALLS, found.get("fresh").encode()) }
+                    // The one on screen stays where it is, with what is new behind it.
+                    fresh := filter(found.rows("calls"), (one: Json) => {
+                        for shown in app.notices.calls { if shown.text("id") == one.text("id") { return false } }
+                        return !readJson(loadPref(CALLS)).get("completed").get(one.text("id")).present()
+                    })
+                    app.notices.calls = concat(app.notices.calls, fresh)
+                    sleep(SIX_HOURS)
+                }
+            })()
+        }
+    })
+}

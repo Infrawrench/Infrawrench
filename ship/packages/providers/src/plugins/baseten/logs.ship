@@ -1,0 +1,88 @@
+import { jsonValue } from "std/json"
+import { join, trimStart } from "std/str"
+import { floor, min, max, finite, parseNumber } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { includes, reversed } from "std/collections"
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { basetenGet } from "./api"
+
+func logsWindowMs() number {
+    return 24 * 3600000
+}
+
+export func logFilters() string[] {
+    return ["All levels", "Warnings and errors", "Errors only"]
+}
+
+func minLevelFor(filterName: string) string {
+    if filterName == "Warnings and errors" { return "WARNING" }
+    if filterName == "Errors only" { return "ERROR" }
+    return ""
+}
+
+export func formatLogLine(line: Json) string {
+    tsVal := line.get("timestamp")
+    var iso = ""
+    if tsVal.kind() == "number" && finite(tsVal.asNum()) {
+        iso = isoFromMillis(floor(tsVal.asNum() / 1000000))
+    } else if tsVal.kind() == "string" && tsVal.asText() != "" {
+        ns := parseNumber(tsVal.asText())
+        if finite(ns) {
+            iso = isoFromMillis(floor(ns / 1000000))
+        }
+    }
+    var parts: string[] = []
+    if iso != "" { parts.push(iso) }
+    lvl := line.text("level")
+    if lvl != "" { parts.push(lvl) }
+    rep := line.text("replica")
+    if rep != "" { parts.push("[" + rep + "]") }
+    prefix := join(parts, " ")
+    msg := line.text("message")
+    return trimStart(prefix + " " + msg)
+}
+
+export func fetchBasetenLogs(
+    cfg: Json,
+    httpService: HttpHostServices,
+    path: string,
+    tailLines: number,
+    filterName: string
+) Json {
+    filters := logFilters()
+    active := filterName != "" && includes(filters, filterName) ? filterName : filters[0]
+    endMs := now()
+    effTail := tailLines > 0 ? tailLines : 200
+    limit := min(1000, max(1, effTail))
+    var query = Json {
+        start_epoch_millis: endMs - logsWindowMs(),
+        end_epoch_millis: endMs,
+        direction: "desc",
+        limit
+    }
+    minLvl := minLevelFor(active)
+    if minLvl != "" {
+        query = query.set("min_level", jsonValue(minLvl))
+    }
+    res := basetenGet(cfg, httpService, path, query)
+    if !res.flag("ok") {
+        return Json { ok: false, error: res.text("error") }
+    }
+    var formatted: string[] = []
+    for line in res.get("body").rows("logs") {
+        formatted.push(formatLogLine(line))
+    }
+    ordered := reversed(formatted)
+    var outText = ""
+    for lineText in ordered {
+        outText = outText + lineText + "\n"
+    }
+    return Json {
+        ok: true,
+        result: Json {
+            text: outText,
+            containers: filters,
+            activeContainer: active
+        }
+    }
+}

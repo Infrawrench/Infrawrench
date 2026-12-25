@@ -1,0 +1,28 @@
+import { encodeUrlComponent } from "std/url"
+import { jsonQuote, jsonField, jsonSet } from "std/json"
+import { orgRequest } from "../organization"
+
+export func widgetResult(result: string) string {
+    issue := jsonField(result,"error")
+    if issue != "" { return issue }
+    if jsonField(result,"id") == "" { return "Could not confirm the dashboard change." }
+    return ""
+}
+
+// An update preserves the current position and size. A new widget gets
+// its default span from the same server contract as the desktop client.
+export func saveWidget(org: string, token: string, dashboard: string, id: string, kind: string, title: string, config: string) string {
+    if dashboard == "" || config == "" { return "Select a dashboard and configure the widget." }
+    var body = "{\"title\":" + jsonQuote(title) + ",\"config\":" + config + "}"
+    if id == "" {
+        body = jsonSet(body,"dashboardId",jsonQuote(dashboard))
+        body = jsonSet(body,"kind",jsonQuote(kind))
+        return widgetResult(orgRequest(org,token,"POST","/dashboards/widgets",body))
+    }
+    return widgetResult(orgRequest(org,token,"PATCH","/dashboards/widgets/" + encodeUrlComponent(id),body))
+}
+
+export func duplicateWidget(org: string, token: string, id: string) string {
+    if id == "" { return "Select a dashboard card." }
+    return widgetResult(orgRequest(org,token,"POST","/dashboards/widgets/" + encodeUrlComponent(id) + "/duplicate","{}"))
+}

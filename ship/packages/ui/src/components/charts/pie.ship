@@ -1,0 +1,50 @@
+import { min, max, clamp, PI, sin, cos } from "std/math"
+import { num } from "./geometry"
+import { color, byLabel, svg } from "./paint"
+import { valueLabel } from "./values"
+
+func dot(cx: number, cy: number, r: number, degrees: number) string {
+    radians := degrees*PI/180
+    return "" + num(cx+r*cos(radians)) + " " + num(cy-r*sin(radians))
+}
+
+func ringPart(cx: number, cy: number, r: number, start: number, end: number, clockwise: bool) string {
+    arc := "A" + r + " " + r + " 0 0 " + (clockwise ? "1 " : "0 ")
+    // A full circle needs two arcs even with a single nonzero value.
+    return dot(cx,cy,r,start) + arc + dot(cx,cy,r,(start+end)/2) + arc + dot(cx,cy,r,end)
+}
+
+export func pie(chart: Json, cost: Json, w: number, h: number, locale: string) Json {
+    slices := chart.rows("slices")
+    var total = 0
+    var count = 0
+    for part in slices {
+        total = total + max(0,part.num("value"))
+        if part.num("value") > 0 { count = count+1 }
+    }
+    gap := count <= 1 ? 0 : min(2,180/count)
+    radius := (min(w,h-17)-8)/2
+    cx := w/2
+    cy := (h-17)/2
+    outer := num(radius*0.8)
+    inner := num(radius*clamp(cost.get("inner").present() ? cost.num("inner") : 0.45,0,0.8))
+    var legend: Json[] = []
+    var points: Json[] = []
+    var paths: string[] = []
+    var start = 0
+    for i, part := range slices {
+        label := part.text("label")
+        fill := color(i,part.text("color"))
+        pick := cost.get("drills").at(i)
+        legend.push(Json { label, color: fill, pick })
+        value := part.num("value")
+        if value <= 0 || total <= 0 { continue }
+        end := start+(360-count*gap)*value/total
+        d := "M" + ringPart(cx,cy,outer,start,end,false) + "L" + ringPart(cx,cy,inner,end,start,true) + "Z"
+        paths.push("<path fill=\"" + fill + "\" d=\"" + d + "\"/>")
+        x := num(cx+(inner+outer)/2*cos((start+end)/2*PI/180))
+        points.push(Json { start, end, pick, x, values: [Json { label, value: valueLabel(value,chart,cost,locale), color: fill }] })
+        start = end+gap
+    }
+    return Json { svg: svg(w,h,paths), points, legend: byLabel(legend), cx, cy, inner, outer, center: cost.get("center") }
+}

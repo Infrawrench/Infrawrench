@@ -1,0 +1,233 @@
+import { copyText } from "std/app"
+import { sleep } from "std/time"
+import { orderedRemediationCommands, remediationScript, remediationToolLabel } from "../remediation"
+
+export func RemediateToggle(info: Json, open: bool, toggle: () => void) {
+    if orderedRemediationCommands(info).length == 0 { return <div class="hidden" /> }
+    return (
+        <button ariaExpanded={open} class="whitespace-nowrap text-xs font-medium text-info hover:text-info-strong"
+            onClick={toggle}>{open ? "Hide commands" : "Remediate"}</button>
+    )
+}
+
+func CopyCommand(value: string, step: number, copy: (value: string) => bool) {
+    var feedback = ""
+    var current = ""
+    var ticket = 0
+    if current != value {
+        current = value
+        feedback = ""
+        ticket = ticket + 1
+    }
+    style := feedback == "Copied" ? "border-success text-success" : feedback != "" ? "border-danger text-danger" :
+        "border-border text-on-surface-secondary hover:border-border-strong hover:text-on-surface"
+    return (
+        <button class={"shrink-0 rounded-md border px-2 py-0.5 text-xs " + style}
+            ariaLabel={step == 0 ? "Copy all" : "Copy command " + step} onClick={() => {
+                feedback = copy(value) ? "Copied" : "Copy failed"
+                ticket = ticket + 1
+                attempt := ticket
+                spawn (() => {
+                    sleep(1200)
+                    if ticket == attempt { feedback = "" }
+                })()
+            }}>{feedback != "" ? feedback : step == 0 ? "Copy all" : "Copy"}</button>
+    )
+}
+
+func TerraformHint(iac: Json) {
+    return (
+        <div role="note" class="flex flex-col rounded-md border border-warning/40 bg-warning/10 px-3 py-2">
+            <p class="whitespace-normal break-words text-on-surface">{"Managed by Terraform at " + iac.text("address") +
+                ". Change the configuration instead: the next apply reverts a CLI change."}</p>
+            {iac.text("stateLabel") != "" ? <p class="mt-0.5 whitespace-normal text-on-surface-faint">{"From the state document " + iac.text("stateLabel")}</p> : null}
+            {iac.rows("attributeChanges").length > 0 ? (
+                <div class="mt-1.5 flex flex-col gap-0.5 font-mono text-on-surface-secondary">
+                    {iac.rows("attributeChanges").map((change) => (
+                        <div class="flex flex-wrap gap-2">
+                            <span class="whitespace-normal break-words">{change.text("attribute") + " = " +
+                                (change.get("to").present() ? change.text("to") : "(remove)")}</span>
+                            {change.get("from").present() ? <span class="whitespace-normal break-words text-on-surface-faint">{"was " + change.text("from")}</span> : null}
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+        </div>
+    )
+}
+
+func CommandStep(item: Json, step: number, copy: (value: string) => bool) {
+    return (
+        <div class="flex flex-col gap-1">
+            <div class="flex flex-wrap items-center gap-2">
+                <span class="text-on-surface-faint">{"" + step + "."}</span>
+                <span class="rounded-md border border-border px-2 py-0.5 text-on-surface-tertiary">{remediationToolLabel(item.text("tool"))}</span>
+                {item.flag("destructive") ? <span class="rounded-md border border-danger/40 px-2 py-0.5 font-medium text-danger">Destructive</span> : null}
+                <span class="whitespace-normal break-words text-on-surface-secondary">{item.text("description")}</span>
+            </div>
+            <div class="flex items-start gap-2">
+                <pre class="min-w-0 flex-1 whitespace-pre-wrap break-all select-text rounded-md border border-border bg-surface px-2.5 py-1.5 font-mono text-on-surface">{item.text("command")}</pre>
+                <CopyCommand value={item.text("command")} step={step} copy={copy} />
+            </div>
+        </div>
+    )
+}
+
+export func RemediationPanel(info: Json, oneClickLabel: string, copy: (value: string) => bool) {
+    commands := orderedRemediationCommands(info)
+    if commands.length == 0 { return <div class="hidden" /> }
+    return (
+        <div class="flex flex-col gap-3 rounded-lg border border-border bg-surface-sunken p-3 text-xs">
+            <div class="flex items-start justify-between gap-3">
+                <p class="flex-1 min-w-0 whitespace-normal text-on-surface-secondary">{oneClickLabel == "" ?
+                    "Ready-to-run commands, filled in for this resource. Run them in order." :
+                    "Prefer the terminal? These commands do the same as " + oneClickLabel + ". Run them in order."}</p>
+                <CopyCommand value={remediationScript(info)} step={0} copy={copy} />
+            </div>
+            {info.get("iac").present() ? <TerraformHint iac={info.get("iac")} /> : null}
+            {info.rows("placeholders").length > 0 ? (
+                <div class="flex flex-col gap-0.5 text-on-surface-secondary">
+                    <p class="mb-0.5 font-medium text-on-surface">Set these first</p>
+                    {info.rows("placeholders").map((field) => (
+                        <div class="flex gap-2">
+                            <span class="font-mono text-on-surface">{"$" + field.text("name")}</span>
+                            <span class="flex-1 min-w-0 whitespace-normal break-words">{field.text("description")}</span>
+                        </div>
+                    ))}
+                </div>
+            ) : null}
+            <div class="flex flex-col gap-2.5">
+                {commands.map((item,i) => (<CommandStep item={item} step={i + 1} copy={copy} />))}
+            </div>
+        </div>
+    )
+}
+
+export func Remediation(info: Json, oneClickLabel: string) {
+    return <RemediationPanel info={info} oneClickLabel={oneClickLabel} copy={(value: string) => copyText(value)} />
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { contains, indexOf, split } from "std/str"
+    import { assert, assertEq, assertContains, fail, renderHtml, controlClick } from "std/testing"
+
+    func suppliedRemediation() Json {
+        return Json {
+            iac: Json {
+                address: "example_machine.small",
+                stateLabel: "Example state",
+                commands: [
+                    Json {
+                        tool: "terraform",
+                        command: "fixture:review",
+                        description: "Review state",
+                        destructive: false
+                    }
+                ],
+                attributeChanges: [
+                    Json { attribute: "old", from: "true", to: jsonValue(null) },
+                    Json { attribute: "size", from: jsonValue(null), to: "small" }
+                ]
+            },
+            placeholders: [Json { name: "PROFILE", description: "Choose a profile" }],
+            commands: [
+                Json {
+                    tool: "aws-cli",
+                    command: "fixture:save '$PROFILE'",
+                    description: "Back up",
+                    destructive: false
+                },
+                Json {
+                    tool: "example",
+                    command: "fixture:change '<test>'",
+                    description: "Remove <test>",
+                    destructive: true
+                }
+            ]
+        }
+    }
+
+    [test]
+    func toggle_and_panel_follow_disclosure_rules_for_all_variants() {
+        supplied := suppliedRemediation()
+        variants := [
+            supplied,
+            supplied.set("iac", jsonValue(null)),
+            supplied.set("commands", []),
+            supplied.set("commands", []).set("iac", supplied.get("iac").set("commands", [])),
+            Json { commands: [], placeholders: [], iac: jsonValue(null) },
+            jsonValue(null)
+        ]
+        expected := [true, true, true, false, false, false]
+        var i = 0
+        for i < variants.length {
+            info := variants[i]
+            toggle := RemediateToggle(info, false, () => { fail("Unexpected toggle") })
+            panel := RemediationPanel(info, "", (_value: string) => {
+                fail("Unexpected copy")
+                return false
+            })
+            assertEq(contains(renderHtml(toggle), ">Remediate<"), expected[i])
+            assertEq(contains(renderHtml(panel), ">Copy all<"), expected[i])
+            i = i + 1
+        }
+    }
+
+    [test]
+    func managed_finding_renders_warnings_ordered_steps_escaped_text_and_copy_feedback() {
+        supplied := suppliedRemediation()
+        var copied: string[] = []
+        copyRecorder := (value: string) => {
+            copied.push(value)
+            return copied.length != 3
+        }
+        panel := RemediationPanel(supplied, "", copyRecorder)
+        html := renderHtml(panel)
+        for expectedText in [
+            "Ready-to-run commands",
+            "role=\"note\"",
+            "Managed by Terraform at example_machine.small",
+            "the next apply reverts a CLI change",
+            "From the state document Example state",
+            "old = (remove)",
+            "was true",
+            "size = small",
+            "Set these first",
+            "$PROFILE",
+            "Choose a profile",
+            "AWS CLI",
+            "Remove &lt;test&gt;"
+        ] {
+            assertContains(html, expectedText)
+        }
+        assert(!contains(html, "<test>"))
+        assertEq(split(html, ">Destructive<").length - 1, 1)
+        assert(indexOf(html, "Review state") < indexOf(html, "Back up"))
+        assert(indexOf(html, "Back up") < indexOf(html, "Destructive"))
+        assertEq(copied.length, 0)
+
+        steps := orderedRemediationCommands(supplied)
+        btnAll := CopyCommand(remediationScript(supplied), 0, copyRecorder)
+        btn1 := CopyCommand(steps[0].text("command"), 1, copyRecorder)
+        btn2 := CopyCommand(steps[1].text("command"), 2, copyRecorder)
+        btn3 := CopyCommand(steps[2].text("command"), 3, copyRecorder)
+
+        controlClick(btnAll, "Copy all")
+        controlClick(btn1, "Copy command 1")
+        controlClick(btn2, "Copy command 2")
+        controlClick(btn3, "Copy command 3")
+
+        assertEq(copied, [
+            remediationScript(supplied),
+            steps[0].text("command"),
+            steps[1].text("command"),
+            steps[2].text("command")
+        ])
+        assertContains(renderHtml(btnAll), ">Copied<")
+        assertContains(renderHtml(btn1), ">Copied<")
+        assertContains(renderHtml(btn2), ">Copy failed<")
+        assertContains(renderHtml(btn3), ">Copied<")
+    }
+}

@@ -1,0 +1,962 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import { trim, split, toLower, toUpper } from "std/str"
+import { trunc } from "std/math"
+import { Dict, dict } from "std/collections"
+import { credsFor, queryPostCall, jsonCall, restJsonCall } from "./transport"
+import {
+    fieldOr, fieldNonEmpty, parseNumberOr, nowIsoStr, regionField,
+    configOk, resourceOk, createNotHandled, createErr, wrapCallErr, makeCreatedResource
+} from "./create_shared"
+
+// ---------------------------------------------------------------------------
+// DynamoDB Secondary Index helpers
+// ---------------------------------------------------------------------------
+
+func parseSecondaryIndexesJson(raw: string) Json {
+    trimmed := trim(raw)
+    if trimmed == "" {
+        return Json { ok: true, gsis: [], lsis: [] }
+    }
+    parsed := readJson(trimmed)
+    if !parsed.exists() {
+        return createErr("Secondary indexes JSON is not valid JSON. Expected shape: { \"gsis\": [...], \"lsis\": [...] }")
+    }
+    if parsed.kind() != "object" {
+        return createErr("Secondary indexes must be an object with \"gsis\" and/or \"lsis\" arrays.")
+    }
+    gsisVal := parsed.get("gsis")
+    lsisVal := parsed.get("lsis")
+    gsis := gsisVal.kind() == "array" ? gsisVal.list() : []
+    lsis := lsisVal.kind() == "array" ? lsisVal.list() : []
+    return Json { ok: true, gsis: jsonValue(gsis), lsis: jsonValue(lsis) }
+}
+
+func buildProjection(input: Json, indexLabel: string) Json {
+    projType := toUpper(input.text("projection") != "" ? input.text("projection") : "ALL")
+    if projType != "ALL" && projType != "KEYS_ONLY" && projType != "INCLUDE" {
+        return createErr(indexLabel + ": projection must be ALL, KEYS_ONLY, or INCLUDE.")
+    }
+    var out = Json { ProjectionType: projType }
+    if projType == "INCLUDE" {
+        rawInc := input.get("projectionInclude")
+        var cols: string[] = []
+        if rawInc.kind() == "array" {
+            for item in rawInc.list() {
+                s := trim(item.asText())
+                if s != "" { cols.push(s) }
+            }
+        } else if rawInc.kind() == "string" {
+            for part in split(rawInc.asText(), ",") {
+                s := trim(part)
+                if s != "" { cols.push(s) }
+            }
+        }
+        if cols.length == 0 {
+            return createErr(indexLabel + ": INCLUDE projection needs projectionInclude attributes.")
+        }
+        out = out.set("NonKeyAttributes", jsonValue(cols))
+    }
+    return Json { ok: true, projection: out }
+}
+
+func buildGsiPayloads(inputs: Json[], attrMap: Dict<string>, isProvisioned: bool) Json {
+    var out: Json[] = []
+    var idx = 0
+    for g in inputs {
+        label := "GSI #" + (idx + 1)
+        name := trim(g.text("name"))
+        pk := trim(g.text("partitionKey"))
+        if name == "" { return createErr(label + ": missing \"name\".") }
+        if pk == "" { return createErr(label + " (" + name + "): missing \"partitionKey\".") }
+        pkType := toUpper(g.text("partitionKeyType") != "" ? g.text("partitionKeyType") : "S")
+        attrMap.put(pk, pkType)
+        var keySchema: Json[] = [
+            Json { AttributeName: pk, KeyType: "HASH" }
+        ]
+        sk := trim(g.text("sortKey"))
+        if sk != "" {
+            skType := toUpper(g.text("sortKeyType") != "" ? g.text("sortKeyType") : "S")
+            attrMap.put(sk, skType)
+            keySchema.push(Json { AttributeName: sk, KeyType: "RANGE" })
+        }
+        projRes := buildProjection(g, label + " (" + name + ")")
+        if !projRes.flag("ok") { return projRes }
+        var payload = Json {
+            IndexName: name,
+            KeySchema: keySchema,
+            Projection: projRes.get("projection")
+        }
+        if isProvisioned {
+            payload = payload.set("ProvisionedThroughput", Json {
+                ReadCapacityUnits: 5,
+                WriteCapacityUnits: 5
+            })
+        }
+        out.push(payload)
+        idx = idx + 1
+    }
+    return Json { ok: true, items: jsonValue(out) }
+}
+
+func buildLsiPayloads(inputs: Json[], attrMap: Dict<string>, tablePartitionKey: string) Json {
+    var out: Json[] = []
+    var idx = 0
+    for l in inputs {
+        label := "LSI #" + (idx + 1)
+        name := trim(l.text("name"))
+        sk := trim(l.text("sortKey"))
+        if name == "" { return createErr(label + ": missing \"name\".") }
+        if sk == "" { return createErr(label + " (" + name + "): missing \"sortKey\".") }
+        skType := toUpper(l.text("sortKeyType") != "" ? l.text("sortKeyType") : "S")
+        attrMap.put(sk, skType)
+        projRes := buildProjection(l, label + " (" + name + ")")
+        if !projRes.flag("ok") { return projRes }
+        out.push(Json {
+            IndexName: name,
+            KeySchema: [
+                Json { AttributeName: tablePartitionKey, KeyType: "HASH" },
+                Json { AttributeName: sk, KeyType: "RANGE" }
+            ],
+            Projection: projRes.get("projection")
+        })
+        idx = idx + 1
+    }
+    return Json { ok: true, items: jsonValue(out) }
+}
+
+// ---------------------------------------------------------------------------
+// databaseGetCreateConfig
+// ---------------------------------------------------------------------------
+
+export func databaseGetCreateConfig(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    parentResourceId: string
+) Json {
+    defaultRegion := creds.text("region")
+
+    if typeId == "dynamodb-table" {
+        return configOk(Json {
+            fields: [
+                Json { key: "tableName", label: "Table Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "partitionKey",
+                    label: "Partition Key",
+                    kind: "text",
+                    required: true,
+                    description: "Primary key attribute name"
+                },
+                Json {
+                    key: "partitionKeyType",
+                    label: "Partition Key Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "S", label: "String" },
+                        Json { id: "N", label: "Number" },
+                        Json { id: "B", label: "Binary" }
+                    ],
+                    defaultValue: "S"
+                },
+                Json {
+                    key: "sortKey",
+                    label: "Sort Key",
+                    kind: "text",
+                    required: false,
+                    description: "Optional sort key attribute name"
+                },
+                Json {
+                    key: "sortKeyType",
+                    label: "Sort Key Type",
+                    kind: "select",
+                    required: false,
+                    options: [
+                        Json { id: "S", label: "String" },
+                        Json { id: "N", label: "Number" },
+                        Json { id: "B", label: "Binary" }
+                    ],
+                    defaultValue: "S"
+                },
+                Json {
+                    key: "billingMode",
+                    label: "Billing Mode",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "PAY_PER_REQUEST", label: "On-demand" },
+                        Json { id: "PROVISIONED", label: "Provisioned" }
+                    ],
+                    defaultValue: "PAY_PER_REQUEST"
+                },
+                Json {
+                    key: "secondaryIndexesJson",
+                    label: "Secondary indexes (optional)",
+                    kind: "text",
+                    required: false,
+                    multiline: true,
+                    description: "Optional JSON for GSIs/LSIs. Leave blank to skip. Schema: { \"gsis\": [{ \"name\": \"byEmail\", \"partitionKey\": \"email\", \"partitionKeyType\": \"S\", \"sortKey\": \"createdAt\", \"sortKeyType\": \"S\", \"projection\": \"ALL\" }], \"lsis\": [{ \"name\": \"bySortAttr\", \"sortKey\": \"score\", \"sortKeyType\": \"N\", \"projection\": \"KEYS_ONLY\" }] }. LSIs can only be set at creation.",
+                    placeholder: "{ \"gsis\": [], \"lsis\": [] }"
+                }
+            ]
+        })
+    }
+
+    if typeId == "rds-instance" {
+        return configOk(Json {
+            fields: [
+                Json { key: "dbInstanceId", label: "DB Instance Identifier", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "engine",
+                    label: "Engine",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "postgres", label: "PostgreSQL" },
+                        Json { id: "mysql", label: "MySQL" },
+                        Json { id: "mariadb", label: "MariaDB" },
+                        Json { id: "aurora-postgresql", label: "Aurora PostgreSQL" },
+                        Json { id: "aurora-mysql", label: "Aurora MySQL" }
+                    ],
+                    defaultValue: "postgres"
+                },
+                Json {
+                    key: "instanceClass",
+                    label: "Instance Class",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "db.t4g.micro", label: "db.t4g.micro (2 vCPU, 1 GB, Graviton)" },
+                        Json { id: "db.t4g.small", label: "db.t4g.small (2 vCPU, 2 GB, Graviton)" },
+                        Json { id: "db.t4g.medium", label: "db.t4g.medium (2 vCPU, 4 GB, Graviton)" },
+                        Json { id: "db.t4g.large", label: "db.t4g.large (2 vCPU, 8 GB, Graviton)" },
+                        Json { id: "db.t3.micro", label: "db.t3.micro (2 vCPU, 1 GB)" },
+                        Json { id: "db.t3.small", label: "db.t3.small (2 vCPU, 2 GB)" },
+                        Json { id: "db.t3.medium", label: "db.t3.medium (2 vCPU, 4 GB)" },
+                        Json { id: "db.t3.large", label: "db.t3.large (2 vCPU, 8 GB)" },
+                        Json { id: "db.m8g.large", label: "db.m8g.large (2 vCPU, 8 GB, Graviton4)" },
+                        Json { id: "db.m8g.xlarge", label: "db.m8g.xlarge (4 vCPU, 16 GB, Graviton4)" },
+                        Json { id: "db.m8g.2xlarge", label: "db.m8g.2xlarge (8 vCPU, 32 GB, Graviton4)" },
+                        Json { id: "db.r8g.large", label: "db.r8g.large (2 vCPU, 16 GB, Graviton4)" },
+                        Json { id: "db.r8g.xlarge", label: "db.r8g.xlarge (4 vCPU, 32 GB, Graviton4)" },
+                        Json { id: "db.r8g.2xlarge", label: "db.r8g.2xlarge (8 vCPU, 64 GB, Graviton4)" },
+                        Json { id: "db.m7g.large", label: "db.m7g.large (2 vCPU, 8 GB, Graviton3)" },
+                        Json { id: "db.r7g.large", label: "db.r7g.large (2 vCPU, 16 GB, Graviton3)" },
+                        Json { id: "db.r6g.large", label: "db.r6g.large (2 vCPU, 16 GB)" },
+                        Json { id: "db.r6g.xlarge", label: "db.r6g.xlarge (4 vCPU, 32 GB)" }
+                    ],
+                    defaultValue: "db.t4g.micro",
+                    description: "Graviton4 (m8g/r8g) classes need PostgreSQL 13.8+, MySQL 8.0.32+ or MariaDB 10.4.29+, and are not offered in every region yet"
+                },
+                Json {
+                    key: "allocatedStorage",
+                    label: "Storage (GB)",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "20",
+                    minValue: 20,
+                    maxValue: 65536
+                },
+                Json { key: "masterUsername", label: "Master Username", kind: "text", required: true, defaultValue: "admin" },
+                Json { key: "masterPassword", label: "Master Password", kind: "text", required: true },
+                Json {
+                    key: "network",
+                    label: "VPC Network",
+                    kind: "resource-picker",
+                    required: false,
+                    description: "VPC network for the RDS instance",
+                    associationSources: [
+                        Json { pluginId: "aws", resourceTypeId: "vpc", outputKey: "vpcId" }
+                    ]
+                }
+            ]
+        })
+    }
+
+    if typeId == "elasticache-cluster" {
+        return configOk(Json {
+            fields: [
+                Json { key: "cacheClusterId", label: "Cluster ID", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "engine",
+                    label: "Engine",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "redis", label: "Redis OSS" },
+                        Json { id: "memcached", label: "Memcached" }
+                    ],
+                    defaultValue: "redis",
+                    description: "For Valkey, create an ElastiCache Serverless Cache instead: single-node CreateCacheCluster only accepts Redis OSS and Memcached"
+                },
+                Json {
+                    key: "cacheNodeType",
+                    label: "Node Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "cache.t4g.micro", label: "cache.t4g.micro (Graviton)" },
+                        Json { id: "cache.t4g.small", label: "cache.t4g.small (Graviton)" },
+                        Json { id: "cache.t4g.medium", label: "cache.t4g.medium (Graviton)" },
+                        Json { id: "cache.t3.micro", label: "cache.t3.micro" },
+                        Json { id: "cache.t3.small", label: "cache.t3.small" },
+                        Json { id: "cache.t3.medium", label: "cache.t3.medium" },
+                        Json { id: "cache.m7g.large", label: "cache.m7g.large (Graviton3)" },
+                        Json { id: "cache.m7g.xlarge", label: "cache.m7g.xlarge (Graviton3)" },
+                        Json { id: "cache.r7g.large", label: "cache.r7g.large (Graviton3)" },
+                        Json { id: "cache.r7g.xlarge", label: "cache.r7g.xlarge (Graviton3)" },
+                        Json { id: "cache.r6g.large", label: "cache.r6g.large" },
+                        Json { id: "cache.r6g.xlarge", label: "cache.r6g.xlarge" }
+                    ],
+                    defaultValue: "cache.t4g.micro"
+                },
+                Json {
+                    key: "numCacheNodes",
+                    label: "Number of Nodes",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "1",
+                    minValue: 1,
+                    maxValue: 40
+                }
+            ]
+        })
+    }
+
+    if typeId == "elasticache-serverless-cache" {
+        return configOk(Json {
+            fields: [
+                Json {
+                    key: "name",
+                    label: "Cache Name",
+                    kind: "text",
+                    required: true,
+                    description: "Stored in lowercase. Letters, digits and hyphens, starting with a letter"
+                },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "engine",
+                    label: "Engine",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "valkey", label: "Valkey" },
+                        Json { id: "redis", label: "Redis OSS" },
+                        Json { id: "memcached", label: "Memcached" }
+                    ],
+                    defaultValue: "valkey",
+                    description: "Valkey is the lowest-priced serverless engine and is Redis OSS compatible"
+                },
+                Json {
+                    key: "maxDataStorageGb",
+                    label: "Max Data Storage (GB)",
+                    kind: "number",
+                    required: false,
+                    minValue: 1,
+                    description: "Optional ceiling on stored data. Leave blank for no limit"
+                },
+                Json {
+                    key: "maxEcpuPerSecond",
+                    label: "Max ECPU per Second",
+                    kind: "number",
+                    required: false,
+                    minValue: 1,
+                    description: "Optional ceiling on ElastiCache Processing Units per second"
+                },
+                Json {
+                    key: "securityGroup",
+                    label: "Security Group",
+                    kind: "resource-picker",
+                    required: false,
+                    description: "Security group for the cache's VPC endpoint. Defaults to the VPC's default group; the cache is placed in the default VPC's subnets",
+                    associationSources: [
+                        Json { pluginId: "aws", resourceTypeId: "security-group", outputKey: "groupId" }
+                    ],
+                    scopeFromFieldKey: "region"
+                }
+            ]
+        })
+    }
+
+    if typeId == "rds-cluster" {
+        return configOk(Json {
+            fields: [
+                Json { key: "dbClusterIdentifier", label: "Cluster Identifier", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "engine",
+                    label: "Engine",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "aurora-postgresql", label: "Aurora PostgreSQL" },
+                        Json { id: "aurora-mysql", label: "Aurora MySQL" }
+                    ],
+                    defaultValue: "aurora-postgresql"
+                },
+                Json { key: "masterUsername", label: "Master Username", kind: "text", required: true, defaultValue: "admin" },
+                Json { key: "masterPassword", label: "Master Password", kind: "text", required: true }
+            ]
+        })
+    }
+
+    if typeId == "redshift-cluster" {
+        return configOk(Json {
+            fields: [
+                Json { key: "clusterIdentifier", label: "Cluster Identifier", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "nodeType",
+                    label: "Node Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "ra3.large", label: "ra3.large (2 vCPU, 16 GB)" },
+                        Json { id: "ra3.xlplus", label: "ra3.xlplus (4 vCPU, 32 GB)" },
+                        Json { id: "ra3.4xlarge", label: "ra3.4xlarge (12 vCPU, 96 GB, 2+ nodes)" },
+                        Json { id: "ra3.16xlarge", label: "ra3.16xlarge (48 vCPU, 384 GB, 2+ nodes)" },
+                        Json { id: "rg.large", label: "rg.large (2 vCPU, 16 GB, Graviton)" },
+                        Json { id: "rg.xlarge", label: "rg.xlarge (4 vCPU, 32 GB, Graviton, 2+ nodes)" },
+                        Json { id: "rg.4xlarge", label: "rg.4xlarge (16 vCPU, 128 GB, Graviton, 2+ nodes)" },
+                        Json { id: "rg.12xlarge", label: "rg.12xlarge (48 vCPU, 384 GB, Graviton, 2+ nodes)" }
+                    ],
+                    defaultValue: "ra3.large",
+                    description: "DC2 nodes are retired and can no longer be created. RG (Graviton) nodes are not offered in every region yet"
+                },
+                Json { key: "masterUsername", label: "Master Username", kind: "text", required: true, defaultValue: "admin" },
+                Json { key: "masterPassword", label: "Master Password", kind: "text", required: true },
+                Json {
+                    key: "numberOfNodes",
+                    label: "Number of Nodes",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "1",
+                    minValue: 1,
+                    maxValue: 128
+                }
+            ]
+        })
+    }
+
+    if typeId == "opensearch-domain" {
+        return configOk(Json {
+            fields: [
+                Json { key: "domainName", label: "Domain Name", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json {
+                    key: "engineVersion",
+                    label: "Engine Version",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "OpenSearch_3.5", label: "OpenSearch 3.5" },
+                        Json { id: "OpenSearch_3.3", label: "OpenSearch 3.3" },
+                        Json { id: "OpenSearch_3.1", label: "OpenSearch 3.1" },
+                        Json { id: "OpenSearch_2.19", label: "OpenSearch 2.19" },
+                        Json { id: "OpenSearch_2.17", label: "OpenSearch 2.17" },
+                        Json { id: "Elasticsearch_7.10", label: "Elasticsearch 7.10 (legacy)" }
+                    ],
+                    defaultValue: "OpenSearch_3.5"
+                },
+                Json {
+                    key: "instanceType",
+                    label: "Instance Type",
+                    kind: "select",
+                    required: true,
+                    options: [
+                        Json { id: "t3.small.search", label: "t3.small.search" },
+                        Json { id: "t3.medium.search", label: "t3.medium.search" },
+                        Json { id: "m8g.medium.search", label: "m8g.medium.search (Graviton4)" },
+                        Json { id: "m8g.large.search", label: "m8g.large.search (Graviton4)" },
+                        Json { id: "r8g.medium.search", label: "r8g.medium.search (Graviton4)" },
+                        Json { id: "r8g.large.search", label: "r8g.large.search (Graviton4)" },
+                        Json { id: "m7g.medium.search", label: "m7g.medium.search (Graviton3)" },
+                        Json { id: "m7g.large.search", label: "m7g.large.search (Graviton3)" },
+                        Json { id: "r7g.medium.search", label: "r7g.medium.search (Graviton3)" },
+                        Json { id: "r7g.large.search", label: "r7g.large.search (Graviton3)" }
+                    ],
+                    description: "Graviton3 and Graviton4 types support gp3 storage, which is what this form provisions. T3 domains are limited to 10 nodes and no standby",
+                    defaultValue: "t3.small.search"
+                },
+                Json {
+                    key: "instanceCount",
+                    label: "Instance Count",
+                    kind: "number",
+                    required: true,
+                    defaultValue: "1",
+                    minValue: 1,
+                    maxValue: 80
+                }
+            ]
+        })
+    }
+
+    if typeId == "neptune-cluster" {
+        return configOk(Json {
+            fields: [
+                Json { key: "dbClusterIdentifier", label: "Cluster Identifier", kind: "text", required: true },
+                regionField(defaultRegion, "")
+            ]
+        })
+    }
+
+    if typeId == "documentdb-cluster" {
+        return configOk(Json {
+            fields: [
+                Json { key: "dbClusterIdentifier", label: "Cluster Identifier", kind: "text", required: true },
+                regionField(defaultRegion, ""),
+                Json { key: "masterUsername", label: "Master Username", kind: "text", required: true, defaultValue: "admin" },
+                Json { key: "masterPassword", label: "Master Password", kind: "text", required: true }
+            ]
+        })
+    }
+
+    return createNotHandled()
+}
+
+// ---------------------------------------------------------------------------
+// databaseCreateResource
+// ---------------------------------------------------------------------------
+
+export func databaseCreateResource(
+    creds: Json,
+    http: HttpHostServices,
+    typeId: string,
+    accountId: string,
+    fields: Json,
+    parentResourceId: string
+) Json {
+    if typeId == "dynamodb-table" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        partitionKey := fieldNonEmpty(fields, "partitionKey", "id")
+        partitionKeyType := fieldNonEmpty(fields, "partitionKeyType", "S")
+        sortKey := fieldOr(fields, "sortKey", "")
+        sortKeyType := fieldNonEmpty(fields, "sortKeyType", "S")
+        billingMode := fieldNonEmpty(fields, "billingMode", "PAY_PER_REQUEST")
+
+        var keySchema: Json[] = [
+            Json { AttributeName: partitionKey, KeyType: "HASH" }
+        ]
+        var attrMap: Dict<string> = dict<string>()
+        attrMap.put(partitionKey, partitionKeyType)
+        if sortKey != "" {
+            keySchema.push(Json { AttributeName: sortKey, KeyType: "RANGE" })
+            attrMap.put(sortKey, sortKeyType)
+        }
+
+        isProvisioned := billingMode == "PROVISIONED"
+        idxRes := parseSecondaryIndexesJson(fieldOr(fields, "secondaryIndexesJson", ""))
+        if !idxRes.flag("ok") { return idxRes }
+        gsiRes := buildGsiPayloads(idxRes.rows("gsis"), attrMap, isProvisioned)
+        if !gsiRes.flag("ok") { return gsiRes }
+        lsiRes := buildLsiPayloads(idxRes.rows("lsis"), attrMap, partitionKey)
+        if !lsiRes.flag("ok") { return lsiRes }
+
+        var attrDefs: Json[] = []
+        for attrName in attrMap.keys() {
+            attrDefs.push(Json {
+                AttributeName: attrName,
+                AttributeType: attrMap.getOr(attrName, "S")
+            })
+        }
+
+        var body = Json {
+            TableName: fieldOr(fields, "tableName", ""),
+            KeySchema: keySchema,
+            AttributeDefinitions: attrDefs,
+            BillingMode: billingMode
+        }
+        gsis := gsiRes.rows("items")
+        if gsis.length > 0 {
+            body = body.set("GlobalSecondaryIndexes", jsonValue(gsis))
+        }
+        lsis := lsiRes.rows("items")
+        if lsis.length > 0 {
+            body = body.set("LocalSecondaryIndexes", jsonValue(lsis))
+        }
+        if isProvisioned {
+            body = body.set("ProvisionedThroughput", Json {
+                ReadCapacityUnits: 5,
+                WriteCapacityUnits: 5
+            })
+        }
+
+        res := jsonCall(rCreds, http, "dynamodb", "DynamoDB_20120810.CreateTable", body)
+        if !res.flag("ok") { return wrapCallErr(res) }
+        t := res.get("data").get("TableDescription")
+        tableName := t.text("TableName") != "" ? t.text("TableName") : fieldOr(fields, "tableName", "")
+        var resFields = Json {
+            tableName,
+            region,
+            status: t.text("TableStatus") != "" ? t.text("TableStatus") : "CREATING",
+            itemCount: 0,
+            sizeBytes: 0,
+            billingMode,
+            partitionKey
+        }
+        if sortKey != "" {
+            resFields = resFields.set("sortKey", jsonValue(sortKey))
+        }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "dynamodb-table",
+            tableName,
+            tableName,
+            resFields,
+            Json { tableArn: t.text("TableArn") },
+            nowIso
+        ))
+    }
+
+    if typeId == "rds-instance" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        dbId := fieldOr(fields, "dbInstanceId", "")
+        engine := fieldNonEmpty(fields, "engine", "postgres")
+        instanceClass := fieldNonEmpty(fields, "instanceClass", "db.t4g.micro")
+        storageStr := fieldNonEmpty(fields, "allocatedStorage", "20")
+        masterUsername := fieldNonEmpty(fields, "masterUsername", "admin")
+        masterPassword := fieldOr(fields, "masterPassword", "")
+        res := queryPostCall(rCreds, http, "rds", "CreateDBInstance", "2014-10-31", Json {
+            DBInstanceIdentifier: dbId,
+            Engine: engine,
+            DBInstanceClass: instanceClass,
+            AllocatedStorage: storageStr,
+            MasterUsername: masterUsername,
+            MasterUserPassword: masterPassword
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        inst := res.get("data").get("CreateDBInstanceResult").get("DBInstance")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "rds-instance",
+            dbId,
+            dbId,
+            Json {
+                dbInstanceId: dbId,
+                region,
+                engine,
+                engineVersion: "",
+                instanceClass,
+                status: inst.text("DBInstanceStatus") != "" ? inst.text("DBInstanceStatus") : "creating",
+                allocatedStorage: parseNumberOr(storageStr, 20),
+                availabilityZone: inst.text("AvailabilityZone"),
+                multiAZ: false
+            },
+            Json {
+                endpoint: "",
+                port: "",
+                masterUsername
+            },
+            nowIso
+        ))
+    }
+
+    if typeId == "elasticache-cluster" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        clusterId := fieldOr(fields, "cacheClusterId", "")
+        engine := fieldNonEmpty(fields, "engine", "redis")
+        nodeType := fieldNonEmpty(fields, "cacheNodeType", "cache.t4g.micro")
+        numNodesStr := fieldNonEmpty(fields, "numCacheNodes", "1")
+        res := queryPostCall(rCreds, http, "elasticache", "CreateCacheCluster", "2015-02-02", Json {
+            CacheClusterId: clusterId,
+            Engine: engine,
+            CacheNodeType: nodeType,
+            NumCacheNodes: numNodesStr
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "elasticache-cluster",
+            clusterId,
+            clusterId,
+            Json {
+                clusterId,
+                region,
+                engine,
+                engineVersion: "",
+                nodeType,
+                numNodes: parseNumberOr(numNodesStr, 1),
+                status: "creating",
+                availabilityZone: ""
+            },
+            Json { endpoint: "", port: "" },
+            nowIso
+        ))
+    }
+
+    if typeId == "rds-cluster" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        clusterId := fieldOr(fields, "dbClusterIdentifier", "")
+        engine := fieldNonEmpty(fields, "engine", "aurora-postgresql")
+        masterUsername := fieldNonEmpty(fields, "masterUsername", "admin")
+        masterPassword := fieldOr(fields, "masterPassword", "")
+        res := queryPostCall(rCreds, http, "rds", "CreateDBCluster", "2014-10-31", Json {
+            DBClusterIdentifier: clusterId,
+            Engine: engine,
+            MasterUsername: masterUsername,
+            MasterUserPassword: masterPassword
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        c := res.get("data").get("CreateDBClusterResult").get("DBCluster")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "rds-cluster",
+            clusterId,
+            clusterId,
+            Json {
+                clusterIdentifier: clusterId,
+                region,
+                engine,
+                engineVersion: "",
+                status: c.text("Status") != "" ? c.text("Status") : "creating",
+                multiAZ: false,
+                storageEncrypted: false,
+                allocatedStorage: 0,
+                dbClusterMembers: 0
+            },
+            Json {
+                endpoint: c.text("Endpoint"),
+                readerEndpoint: c.text("ReaderEndpoint"),
+                port: c.text("Port"),
+                masterUsername,
+                clusterArn: c.text("DBClusterArn")
+            },
+            nowIso
+        ))
+    }
+
+    if typeId == "elasticache-serverless-cache" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        name := toLower(fieldOr(fields, "name", ""))
+        engine := fieldNonEmpty(fields, "engine", "valkey")
+        var params = Json {
+            ServerlessCacheName: name,
+            Engine: engine
+        }
+        storageRaw := fieldOr(fields, "maxDataStorageGb", "")
+        storageVal := parseNumberOr(storageRaw, 0)
+        if storageRaw != "" && storageVal > 0 {
+            params = params.set("CacheUsageLimits.DataStorage.Maximum", jsonValue("" + trunc(storageVal)))
+            params = params.set("CacheUsageLimits.DataStorage.Unit", jsonValue("GB"))
+        }
+        ecpuRaw := fieldOr(fields, "maxEcpuPerSecond", "")
+        ecpuVal := parseNumberOr(ecpuRaw, 0)
+        if ecpuRaw != "" && ecpuVal > 0 {
+            params = params.set("CacheUsageLimits.ECPUPerSecond.Maximum", jsonValue("" + trunc(ecpuVal)))
+        }
+        sg := fieldOr(fields, "securityGroup", "")
+        if sg != "" {
+            params = params.set("SecurityGroupIds.SecurityGroupId.1", jsonValue(sg))
+        }
+        res := queryPostCall(rCreds, http, "elasticache", "CreateServerlessCache", "2015-02-02", params)
+        if !res.flag("ok") { return wrapCallErr(res) }
+        cache := res.get("data").get("CreateServerlessCacheResult").get("ServerlessCache")
+        engVer := cache.text("FullEngineVersion") != "" ? cache.text("FullEngineVersion") : cache.text("MajorEngineVersion")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "elasticache-serverless-cache",
+            name,
+            name,
+            Json {
+                name,
+                region,
+                engine,
+                engineVersion: engVer,
+                status: cache.text("Status") != "" ? cache.text("Status") : "creating",
+                maxDataStorageGb: storageVal > 0 ? trunc(storageVal) : 0,
+                maxEcpuPerSecond: ecpuVal > 0 ? trunc(ecpuVal) : 0,
+                connectionType: "vpc",
+                securityGroupIds: sg
+            },
+            Json { arn: cache.text("ARN") },
+            nowIso
+        ))
+    }
+
+    if typeId == "redshift-cluster" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        clusterId := fieldOr(fields, "clusterIdentifier", "")
+        nodeType := fieldNonEmpty(fields, "nodeType", "ra3.large")
+        masterUsername := fieldNonEmpty(fields, "masterUsername", "admin")
+        masterPassword := fieldOr(fields, "masterPassword", "")
+        numNodes := parseNumberOr(fieldNonEmpty(fields, "numberOfNodes", "1"), 1)
+        res := jsonCall(rCreds, http, "redshift", "RedshiftServiceVersion20121201.CreateCluster", Json {
+            ClusterIdentifier: clusterId,
+            NodeType: nodeType,
+            MasterUsername: masterUsername,
+            MasterUserPassword: masterPassword,
+            NumberOfNodes: numNodes,
+            ClusterType: numNodes == 1 ? "single-node" : "multi-node"
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        c := res.get("data").get("Cluster")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "redshift-cluster",
+            clusterId,
+            clusterId,
+            Json {
+                clusterIdentifier: clusterId,
+                region,
+                nodeType,
+                status: c.text("ClusterStatus") != "" ? c.text("ClusterStatus") : "creating",
+                numberOfNodes: numNodes,
+                dbName: c.text("DBName") != "" ? c.text("DBName") : "dev",
+                availabilityZone: c.text("AvailabilityZone"),
+                encrypted: false,
+                publiclyAccessible: false
+            },
+            Json {
+                endpoint: "",
+                port: "",
+                masterUsername,
+                clusterArn: "arn:aws:redshift:" + region + ":" + accountId + ":cluster:" + clusterId
+            },
+            nowIso
+        ))
+    }
+
+    if typeId == "opensearch-domain" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        domainName := fieldOr(fields, "domainName", "")
+        engineVersion := fieldNonEmpty(fields, "engineVersion", "OpenSearch_3.5")
+        instanceType := fieldNonEmpty(fields, "instanceType", "t3.small.search")
+        instanceCount := parseNumberOr(fieldNonEmpty(fields, "instanceCount", "1"), 1)
+        bodyObj := Json {
+            DomainName: domainName,
+            EngineVersion: engineVersion,
+            ClusterConfig: Json {
+                InstanceType: instanceType,
+                InstanceCount: instanceCount
+            },
+            EBSOptions: Json {
+                EBSEnabled: true,
+                VolumeType: "gp3",
+                VolumeSize: 10
+            }
+        }
+        res := restJsonCall(rCreds, http, "es", "/2021-01-01/opensearch/domain", bodyObj, "POST")
+        if !res.flag("ok") { return wrapCallErr(res) }
+        ds := res.get("data").get("DomainStatus")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "opensearch-domain",
+            domainName,
+            domainName,
+            Json {
+                domainName,
+                region,
+                engineVersion,
+                instanceType,
+                instanceCount,
+                status: true,
+                volumeType: "gp3",
+                volumeSize: 10,
+                encryptionEnabled: false
+            },
+            Json {
+                endpoint: ds.text("Endpoint"),
+                dashboardEndpoint: "",
+                domainArn: ds.text("ARN")
+            },
+            nowIso
+        ))
+    }
+
+    if typeId == "neptune-cluster" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        clusterId := fieldOr(fields, "dbClusterIdentifier", "")
+        res := queryPostCall(rCreds, http, "rds", "CreateDBCluster", "2014-10-31", Json {
+            DBClusterIdentifier: clusterId,
+            Engine: "neptune"
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        c := res.get("data").get("CreateDBClusterResult").get("DBCluster")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "neptune-cluster",
+            clusterId,
+            clusterId,
+            Json {
+                clusterIdentifier: clusterId,
+                region,
+                engine: "neptune",
+                engineVersion: "",
+                status: c.text("Status") != "" ? c.text("Status") : "creating",
+                storageEncrypted: false,
+                multiAZ: false,
+                dbClusterMembers: 0
+            },
+            Json {
+                endpoint: c.text("Endpoint"),
+                readerEndpoint: c.text("ReaderEndpoint"),
+                port: c.text("Port") != "" ? c.text("Port") : "8182",
+                clusterArn: c.text("DBClusterArn")
+            },
+            nowIso
+        ))
+    }
+
+    if typeId == "documentdb-cluster" {
+        region := fieldNonEmpty(fields, "region", creds.text("region"))
+        rCreds := credsFor(creds, region)
+        clusterId := fieldOr(fields, "dbClusterIdentifier", "")
+        masterUsername := fieldNonEmpty(fields, "masterUsername", "admin")
+        masterPassword := fieldOr(fields, "masterPassword", "")
+        res := queryPostCall(rCreds, http, "rds", "CreateDBCluster", "2014-10-31", Json {
+            DBClusterIdentifier: clusterId,
+            Engine: "docdb",
+            MasterUsername: masterUsername,
+            MasterUserPassword: masterPassword
+        })
+        if !res.flag("ok") { return wrapCallErr(res) }
+        c := res.get("data").get("CreateDBClusterResult").get("DBCluster")
+        nowIso := nowIsoStr()
+        return resourceOk(makeCreatedResource(
+            accountId,
+            "documentdb-cluster",
+            clusterId,
+            clusterId,
+            Json {
+                clusterIdentifier: clusterId,
+                region,
+                engine: "docdb",
+                engineVersion: "",
+                status: c.text("Status") != "" ? c.text("Status") : "creating",
+                storageEncrypted: false,
+                multiAZ: false,
+                dbClusterMembers: 0
+            },
+            Json {
+                endpoint: c.text("Endpoint"),
+                readerEndpoint: c.text("ReaderEndpoint"),
+                port: c.text("Port") != "" ? c.text("Port") : "27017",
+                masterUsername,
+                clusterArn: c.text("DBClusterArn")
+            },
+            nowIso
+        ))
+    }
+
+    return createNotHandled()
+}

@@ -1,0 +1,141 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { now, isoFromMillis, isoMillis } from "std/time"
+import { max, finite } from "std/math"
+import { len, substring, endsWith } from "std/str"
+import { testPattern } from "std/regex"
+import { upcloudGet, numVal, parseNumberText } from "./api"
+
+export func defaultMetricsWindowMs() number {
+    return 24 * 60 * 60 * 1000
+}
+
+export func periodFor(startMs: number, endMs: number) string {
+    span := endMs - startMs
+    if span <= 2 * 3600000 { return "hour" }
+    if span <= 2 * 86400000 { return "day" }
+    if span <= 10 * 86400000 { return "week" }
+    if span <= 40 * 86400000 { return "month" }
+    return "year"
+}
+
+func chartDefs() Json[] {
+    return [
+        Json { key: "cpu_usage", label: "CPU Utilization", unit: "%" },
+        Json { key: "mem_usage", label: "Memory Used", unit: "%" },
+        Json { key: "disk_usage", label: "Disk Used", unit: "%" },
+        Json { key: "load_average", label: "Load Average", unit: "" },
+        Json { key: "diskio_reads", label: "Disk Reads", unit: "IOPS" },
+        Json { key: "diskio_writes", label: "Disk Writes", unit: "IOPS" },
+        Json { key: "net_receive", label: "Network In", unit: "bytes/s" },
+        Json { key: "net_send", label: "Network Out", unit: "bytes/s" }
+    ]
+}
+
+export func databaseSeries(body: Json) Json[] {
+    if body.kind() != "object" { return [] }
+    var out: Json[] = []
+    for def in chartDefs() {
+        key := def.text("key")
+        label := def.text("label")
+        unit := def.text("unit")
+        chart := body.get(key)
+        if chart.kind() != "object" { continue }
+        data := chart.get("data")
+        if data.kind() != "object" { continue }
+        cols := data.rows("cols")
+        rows := data.rows("rows")
+        if rows.length == 0 || cols.length < 2 { continue }
+
+        var idx = -1
+        var ci = 1
+        for ci < cols.length {
+            if testPattern("master|primary", "i", cols[ci].text("label")) {
+                idx = ci
+                break
+            }
+            ci = ci + 1
+        }
+        if idx < 1 { idx = 1 }
+
+        var points: Json[] = []
+        for row in rows {
+            cells := row.list()
+            if idx >= cells.length { continue }
+            valCell := cells[idx]
+            if !valCell.present() { continue }
+            tMs := isoMillis(cells[0].asText())
+            if !finite(tMs) { continue }
+            var numCell = jsonValue(null)
+            if valCell.kind() == "number" {
+                numCell = valCell
+            } else if valCell.kind() == "string" {
+                numCell = parseNumberText(valCell.asText())
+            }
+            if numCell.kind() != "number" || !finite(numCell.asNum()) { continue }
+            points.push(Json { timestamp: tMs, value: numCell.asNum() })
+        }
+        if points.length > 0 {
+            var series = Json { label, points }
+            if unit != "" { series = series.set("unit", jsonValue(unit)) }
+            out.push(series)
+        }
+    }
+    return out
+}
+
+export func fetchDatabaseMetrics(cfg: Json, http: HttpHostServices, id: string, timeRange: Json) Json[] {
+    nowMs := now()
+    startMs := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ?
+        timeRange.num("startMs") : nowMs - defaultMetricsWindowMs()
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ?
+        timeRange.num("endMs") : nowMs
+    res := upcloudGet(cfg, http, "/database/" + id + "/metrics?period=" + periodFor(startMs, endMs))
+    if !res.flag("ok") { return [] }
+    return databaseSeries(res.get("body"))
+}
+
+func stripMillisIso(ms: number) string {
+    iso := isoFromMillis(ms)
+    if len(iso) >= 24 && endsWith(iso, "Z") {
+        return substring(iso, 0, 19) + "Z"
+    }
+    return iso
+}
+
+export func fetchServerTransfer(cfg: Json, http: HttpHostServices, id: string, timeRange: Json) Json[] {
+    nowMs := now()
+    endMs := timeRange.kind() == "object" && timeRange.get("endMs").kind() == "number" ?
+        timeRange.num("endMs") : nowMs
+    rawStart := timeRange.kind() == "object" && timeRange.get("startMs").kind() == "number" ?
+        timeRange.num("startMs") : endMs - 30 * 86400000
+    startMs := max(rawStart, endMs - 31 * 86400000 + 3600000)
+    accumulate := endMs - startMs <= 2 * 86400000 ? "hour" : "day"
+    path := "/account/resource_network_usage/?from=" + stripMillisIso(startMs) +
+        "&to=" + stripMillisIso(endMs) +
+        "&accumulate=" + accumulate +
+        "&resource_id=" + id
+    res := upcloudGet(cfg, http, path)
+    if !res.flag("ok") { return [] }
+    statsObj := res.get("body").get("stats")
+    stats := statsObj.kind() == "object" ? statsObj.rows("stat") : []
+    var points: Json[] = []
+    for st in stats {
+        tMs := isoMillis(st.text("start_time"))
+        if !finite(tMs) { continue }
+        points.push(Json { timestamp: tMs, value: numVal(st.get("sent_bytes")) / 1000000000 })
+    }
+    if points.length == 0 { return [] }
+    return [Json { label: "Outbound Public Transfer", unit: "GB", points }]
+}
+
+export func fetchObjectStorageMetrics(cfg: Json, http: HttpHostServices, id: string) Json[] {
+    res := upcloudGet(cfg, http, "/object-storage-2/" + id + "/metrics")
+    if !res.flag("ok") { return [] }
+    m := res.get("body")
+    nowMs := now()
+    return [
+        Json { label: "Objects", points: [Json { timestamp: nowMs, value: numVal(m.get("total_objects")) }] },
+        Json { label: "Stored", unit: "GB", points: [Json { timestamp: nowMs, value: numVal(m.get("total_size_bytes")) / 1000000000 }] }
+    ]
+}

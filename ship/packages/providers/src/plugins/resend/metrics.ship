@@ -1,0 +1,126 @@
+import { jsonValue } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { sorted } from "std/collections"
+import { HttpHostServices, OAuthHostServices } from "@infrawrench/ship-plugin-base/types"
+import { resendGet } from "./api"
+
+func countMetrics() Json[] {
+    return [
+        Json { key: "sent", label: "Sent" },
+        Json { key: "delivered", label: "Delivered" },
+        Json { key: "delivery_delayed", label: "Delivery delayed" },
+        Json { key: "bounced_permanent", label: "Hard bounces" },
+        Json { key: "bounced_transient", label: "Soft bounces" },
+        Json { key: "complained", label: "Spam complaints" },
+        Json { key: "failed", label: "Failed" },
+        Json { key: "suppressed", label: "Suppressed" },
+        Json { key: "unique_opened", label: "Unique opens" },
+        Json { key: "unique_clicked", label: "Unique clicks" },
+        Json { key: "unsubscribed", label: "Unsubscribes" }
+    ]
+}
+
+func rateMetrics() Json[] {
+    return [
+        Json { key: "delivery_rate", label: "Delivery rate" },
+        Json { key: "bounce_rate", label: "Bounce rate" },
+        Json { key: "complaint_rate", label: "Complaint rate" },
+        Json { key: "open_rate", label: "Open rate" },
+        Json { key: "click_rate", label: "Click rate" }
+    ]
+}
+
+func readMetricNum(row: Json, key: string) number {
+    val := row.get(key)
+    if val.kind() == "number" {
+        return finite(val.asNum()) ? val.asNum() : 0
+    }
+    if val.kind() == "string" && val.asText() != "" {
+        n := parseNumber(val.asText())
+        return finite(n) ? n : 0
+    }
+    return 0
+}
+
+export func emailMetrics(
+    cfg: Json,
+    httpService: HttpHostServices,
+    oauthService: OAuthHostServices,
+    startMs: number,
+    endMs: number,
+    scope: Json
+) Json {
+    hourly := endMs - startMs <= 2 * 86400000
+    counts := countMetrics()
+    rates := rateMetrics()
+    var metricKeys: string[] = []
+    for c in counts { metricKeys.push(c.text("key")) }
+    for r in rates { metricKeys.push(r.text("key")) }
+
+    var query = Json {
+        start_date: isoFromMillis(startMs),
+        end_date: isoFromMillis(endMs),
+        granularity: hourly ? "hourly" : "daily",
+        dimensions: ["period"],
+        metrics: metricKeys,
+        timezone: "UTC"
+    }
+    if scope.kind() == "object" {
+        if scope.text("domainId") != "" {
+            query = query.set("domain_id", jsonValue([scope.text("domainId")]))
+        }
+        if scope.text("broadcastId") != "" {
+            query = query.set("broadcast_id", jsonValue([scope.text("broadcastId")]))
+        }
+    }
+
+    res := resendGet(cfg, httpService, oauthService, "/emails/metrics", query)
+    if !res.flag("ok") {
+        return Json { ok: false, series: [], error: res.text("error") }
+    }
+
+    var dated: Json[] = []
+    for row in res.get("body").rows("data") {
+        pMs := isoMillis(row.text("period"))
+        if finite(pMs) {
+            dated.push(Json { row, timestamp: pMs })
+        }
+    }
+    if dated.length == 0 {
+        return Json { ok: true, series: [], error: "" }
+    }
+
+    ordered := sorted(dated, (a: Json, b: Json) => a.num("timestamp") - b.num("timestamp"))
+
+    var hasPercentValues = false
+    for entry in ordered {
+        row := entry.get("row")
+        for r in rates {
+            if readMetricNum(row, r.text("key")) > 1 {
+                hasPercentValues = true
+                break
+            }
+        }
+        if hasPercentValues { break }
+    }
+    rateScale := hasPercentValues ? 1 : 100
+
+    buildSeries := (key: string, label: string, unit: string, scale: number) => {
+        var pts: Json[] = []
+        for entry in ordered {
+            v := readMetricNum(entry.get("row"), key)
+            pts.push(Json { timestamp: entry.num("timestamp"), value: v * scale })
+        }
+        return Json { label, unit, points: pts }
+    }
+
+    var series: Json[] = []
+    for c in counts {
+        series.push(buildSeries(c.text("key"), c.text("label"), "emails", 1))
+    }
+    for r in rates {
+        series.push(buildSeries(r.text("key"), r.text("label"), "%", rateScale))
+    }
+    return Json { ok: true, series, error: "" }
+}

@@ -1,0 +1,676 @@
+import { jsonValue, readJson } from "std/json"
+import { toUpper, join } from "std/str"
+import { finite, min, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { numberText } from "std/intl"
+import { slice } from "std/collections"
+import { joinSubtitle, withDetailMetricsCapability } from "@infrawrench/ship-plugin-base"
+import {
+    DEFAULT_METRICS_WINDOW_MS, USAGE_METRICS_WINDOW_MS, chartableMonitorQuery
+} from "./metrics"
+
+export func COST_SUMMARY_KEY() string { return "__costSummary__" }
+export func ATTRIBUTION_KEY() string { return "__attribution__" }
+
+func fmtUsd(val: Json) string {
+    if !val.present() { return "" }
+    var n = parseNumber("")
+    if val.kind() == "number" {
+        n = val.asNum()
+    } else if val.kind() == "string" && val.asText() != "" {
+        n = parseNumber(val.asText())
+    }
+    if !finite(n) { return "" }
+    return "$" + numberText(n, "en-US", "", 2, 2)
+}
+
+func kvEntry(key: string, value: Json, copyable: bool) Json {
+    return Json { key, value, copyable }
+}
+
+func kvStr(key: string, value: string, copyable: bool) Json {
+    return Json { key, value, copyable }
+}
+
+func kvList(entries: Json[]) Json {
+    var items: Json[] = []
+    for e in entries {
+        v := e.get("value")
+        if !v.present() { continue }
+        text := v.kind() == "boolean" ? (v.asBool() ? "Yes" : "No") : v.asText()
+        if text == "" { continue }
+        var item = Json { key: e.text("key"), value: text }
+        if e.flag("copyable") { item = item.set("copyable", jsonValue(true)) }
+        items.push(item)
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func openInDatadog(url: string) Json[] {
+    if url == "" { return [] }
+    return [Json { kind: "action", label: "Open in Datadog", action: Json { "type": "open-url", url } }]
+}
+
+func parseJsonStr(raw: string) Json {
+    if raw == "" { return jsonValue(null) }
+    parsed := readJson(raw)
+    return parsed.present() ? parsed : jsonValue(null)
+}
+
+export func monitorStatus(state: string) string {
+    if state == "OK" { return "healthy" }
+    if state == "Warn" { return "degraded" }
+    if state == "Alert" { return "error" }
+    if state == "No Data" || state == "Unknown" || state == "Skipped" || state == "Ignored" {
+        return "unknown"
+    }
+    return "info"
+}
+
+func renderOrganization(r: Json, appUrl: string) Json {
+    f := r.get("fields")
+    outputs := r.get("resolvedOutputs")
+    summary := parseJsonStr(outputs.text(COST_SUMMARY_KEY()))
+    attribution := parseJsonStr(outputs.text(ATTRIBUTION_KEY()))
+    hasSummary := summary.kind() == "object"
+
+    mtdNode := hasSummary && summary.get("monthToDate").present() ? summary.get("monthToDate") : f.get("monthToDate")
+    projNode := hasSummary && summary.get("projected").present() ? summary.get("projected") : f.get("projectedCost")
+
+    var costChildren: Json[] = [
+        kvList([
+            kvStr("Month to date", fmtUsd(mtdNode), false),
+            kvStr("Projected month end", fmtUsd(projNode), false)
+        ])
+    ]
+    if !projNode.present() {
+        costChildren.push(Json {
+            kind: "text",
+            variant: "muted",
+            content: "Datadog publishes the month-end projection from around the 12th of the month, and estimated cost lags by up to 72 hours."
+        })
+    }
+    if hasSummary && summary.rows("products").length > 0 {
+        var prodRows: Json[] = []
+        for p in summary.rows("products") {
+            prodRows.push(Json {
+                cells: Json {
+                    product: p.text("product"),
+                    mtd: fmtUsd(p.get("monthToDate")),
+                    projected: fmtUsd(p.get("projected"))
+                }
+            })
+        }
+        costChildren.push(Json {
+            kind: "table",
+            columns: [
+                Json { key: "product", label: "Product", width: "wide" },
+                Json { key: "mtd", label: "Month to date" },
+                Json { key: "projected", label: "Projected" }
+            ],
+            rows: prodRows
+        })
+    }
+
+    orgName := f.text("name") != "" ? f.text("name") : r.text("displayName")
+    var sections: Json[] = [
+        sectionNode("Organization", [
+            kvList([
+                kvStr("Name", orgName, false),
+                kvEntry("Public ID", f.get("publicId"), true),
+                kvEntry("Region", f.get("region"), false),
+                kvEntry("Plan", f.get("plan"), false),
+                kvEntry("Created", f.get("createdAt"), false)
+            ])
+        ]),
+        sectionNode("Cost this month", costChildren)
+    ]
+
+    if attribution.kind() == "object" {
+        partial := attribution.flag("truncated")
+            ? " Showing the first pages only; open Datadog for the full report."
+            : ""
+        var tagKeys: string[] = []
+        for tk in attribution.rows("tagKeys") {
+            s := tk.asText()
+            if s != "" { tagKeys.push(s) }
+        }
+        var attrChildren: Json[] = []
+        if tagKeys.length == 0 {
+            attrChildren.push(Json {
+                kind: "text",
+                variant: "muted",
+                content: "No tag keys are configured for usage attribution, so cost is not broken down by tag. Choose up to three tag keys in Datadog under Plan & Usage, Usage Attribution; the breakdown appears here from the next finalised month." + partial
+            })
+        } else {
+            attrChildren.push(Json {
+                kind: "text",
+                variant: "muted",
+                content: "Broken down by " + join(tagKeys, ", ") + ", as configured for usage attribution in Datadog." + partial
+            })
+        }
+        allAttrRows := attribution.rows("rows")
+        if allAttrRows.length > 0 {
+            capped := slice(allAttrRows, 0, min(50, allAttrRows.length))
+            var tblRows: Json[] = []
+            for row in capped {
+                tblRows.push(Json {
+                    cells: Json {
+                        tags: row.text("tags"),
+                        org: row.text("orgName"),
+                        cost: fmtUsd(row.get("totalCost")),
+                        top: row.text("topProduct")
+                    }
+                })
+            }
+            attrChildren.push(Json {
+                kind: "table",
+                columns: [
+                    Json { key: "tags", label: "Tags", width: "wide" },
+                    Json { key: "org", label: "Organization" },
+                    Json { key: "cost", label: "Cost" },
+                    Json { key: "top", label: "Largest product" }
+                ],
+                rows: tblRows
+            })
+        }
+        sections.push(sectionNode("Cost attribution by tag (" + attribution.text("month") + ")", attrChildren))
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Organization", toUpper(f.text("region"))]),
+        status: Json { kind: "status-dot", status: "healthy", label: "Organization" },
+        sections,
+        headerActions: openInDatadog(appUrl + "/billing/usage")
+    }
+}
+
+func renderMonitor(r: Json) Json {
+    f := r.get("fields")
+    muted := f.get("muted").kind() == "boolean" && f.flag("muted")
+    state := f.text("overallState")
+    query := f.text("query")
+    chartable := chartableMonitorQuery(f.text("type"), query)
+    prio := f.text("priority")
+
+    var sections: Json[] = [
+        sectionNode("Monitor", [
+            kvList([
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Type", f.get("type"), false),
+                kvStr("State", state, false),
+                kvEntry("Muted", jsonValue(muted), false),
+                kvStr("Priority", prio != "" ? "P" + prio : "", false),
+                kvEntry("Thresholds", f.get("thresholds"), false),
+                kvEntry("Tags", f.get("tags"), false),
+                kvEntry("Created by", f.get("creator"), false),
+                kvEntry("Created", f.get("createdAt"), false),
+                kvEntry("Modified", f.get("modifiedAt"), false),
+                kvEntry("Monitor ID", f.get("monitorId"), true)
+            ])
+        ]),
+        sectionNode("Query", [
+            Json { kind: "text", variant: "mono", content: query, copyable: true }
+        ])
+    ]
+    if f.text("message") != "" {
+        sections.push(sectionNode("Notification message", [
+            Json { kind: "text", content: f.text("message") }
+        ]))
+    }
+    if chartable == "" && query != "" {
+        sections.push(sectionNode("Metrics", [
+            Json {
+                kind: "text",
+                variant: "muted",
+                content: "The Metrics tab charts metric and query alert monitors; this monitor type has no metric query to plot."
+            }
+        ]))
+    }
+
+    var actions: Json[] = []
+    if muted {
+        actions.push(Json {
+            kind: "action",
+            label: "Unmute",
+            action: Json { "type": "plugin-action", actionId: "unmute", successMessage: "Monitor unmuted." }
+        })
+    } else {
+        actions.push(Json {
+            kind: "action",
+            label: "Mute 1 hour",
+            action: Json { "type": "plugin-action", actionId: "mute-1h", successMessage: "Monitor muted for an hour." }
+        })
+        actions.push(Json {
+            kind: "action",
+            label: "Mute 1 day",
+            action: Json { "type": "plugin-action", actionId: "mute-1d", successMessage: "Monitor muted for a day." }
+        })
+        actions.push(Json {
+            kind: "action",
+            label: "Mute until unmuted",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "mute",
+                confirmMessage: "Mute this monitor with no end time? It stays silent until someone unmutes it.",
+                successMessage: "Monitor muted."
+            }
+        })
+    }
+    for a in openInDatadog(r.get("resolvedOutputs").text("url")) {
+        actions.push(a)
+    }
+
+    statusLabel := muted
+        ? (state != "" ? state : "Muted") + " (muted)"
+        : (state != "" ? state : "Monitor")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Monitor", f.text("type")]),
+        status: Json {
+            kind: "status-dot",
+            status: muted ? "unknown" : monitorStatus(state),
+            label: statusLabel
+        },
+        sections,
+        headerActions: actions
+    }
+}
+
+func renderDowntime(r: Json) Json {
+    f := r.get("fields")
+    status := f.text("status")
+    dotStatus := status == "active" ? "degraded" : (status == "scheduled" ? "provisioning" : "info")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Downtime", status]),
+        status: Json { kind: "status-dot", status: dotStatus, label: status != "" ? status : "Downtime" },
+        sections: [
+            sectionNode("Downtime", [
+                kvList([
+                    kvStr("Monitor", f.text("monitorName") != "" ? f.text("monitorName") : "All monitors in scope", false),
+                    kvEntry("Scope", f.get("scope"), false),
+                    kvStr("Status", status, false),
+                    kvEntry("Starts", f.get("start"), false),
+                    kvStr("Ends", f.text("end") != "" ? f.text("end") : "No end (until canceled)", false),
+                    kvEntry("Message", f.get("message"), false),
+                    kvEntry("Created", f.get("createdAt"), false),
+                    kvStr("Downtime ID", r.text("externalId"), true)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderDashboard(r: Json) Json {
+    f := r.get("fields")
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Dashboard", f.text("layoutType")]),
+        status: Json { kind: "status-dot", status: "info", label: "Dashboard" },
+        sections: [
+            sectionNode("Dashboard", [
+                kvList([
+                    kvEntry("Title", f.get("title"), false),
+                    kvEntry("Description", f.get("description"), false),
+                    kvEntry("Layout", f.get("layoutType"), false),
+                    kvEntry("Author", f.get("author"), false),
+                    kvEntry("Read-only", f.get("readOnly"), false),
+                    kvEntry("Created", f.get("createdAt"), false),
+                    kvEntry("Modified", f.get("modifiedAt"), false),
+                    kvStr("Dashboard ID", r.text("externalId"), true)
+                ])
+            ])
+        ],
+        headerActions: openInDatadog(f.text("url"))
+    }
+}
+
+func renderSlo(r: Json) Json {
+    f := r.get("fields")
+    var sections: Json[] = [
+        sectionNode("Objective", [
+            kvList([
+                kvEntry("Name", f.get("name"), false),
+                kvEntry("Type", f.get("type"), false),
+                kvStr("Target", f.get("target").present() ? f.text("target") + "%" : "", false),
+                kvStr("Warning", f.get("warning").present() ? f.text("warning") + "%" : "", false),
+                kvEntry("Timeframe", f.get("timeframe"), false),
+                kvEntry("Monitors", f.get("monitorIds"), false),
+                kvEntry("Tags", f.get("tags"), false),
+                kvEntry("Created by", f.get("creator"), false),
+                kvEntry("Created", f.get("createdAt"), false),
+                kvStr("SLO ID", r.text("externalId"), true)
+            ])
+        ])
+    ]
+    if f.text("description") != "" {
+        sections.push(sectionNode("Description", [
+            Json { kind: "text", content: f.text("description") }
+        ]))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["SLO", f.text("type"), f.text("timeframe")]),
+        status: Json { kind: "status-dot", status: "info", label: "SLO" },
+        sections,
+        headerActions: openInDatadog(r.get("resolvedOutputs").text("url"))
+    }
+}
+
+func renderSyntheticsTest(r: Json) Json {
+    f := r.get("fields")
+    paused := f.text("status") == "paused"
+    var actions: Json[] = [
+        Json {
+            kind: "action",
+            label: "Run now",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "run",
+                successMessage: "Test triggered from every configured location."
+            }
+        }
+    ]
+    if paused {
+        actions.push(Json {
+            kind: "action",
+            label: "Resume",
+            action: Json { "type": "plugin-action", actionId: "resume", successMessage: "Test resumed." }
+        })
+    } else {
+        actions.push(Json {
+            kind: "action",
+            label: "Pause",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "pause",
+                confirmMessage: "Pause this test? It stops running and alerting until resumed.",
+                successMessage: "Test paused."
+            }
+        })
+    }
+    for a in openInDatadog(r.get("resolvedOutputs").text("url")) {
+        actions.push(a)
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Synthetic test", f.text("type"), f.text("subtype")]),
+        status: Json {
+            kind: "status-dot",
+            status: paused ? "unknown" : "healthy",
+            label: paused ? "Paused" : "Live"
+        },
+        sections: [
+            sectionNode("Test", [
+                kvList([
+                    kvEntry("Name", f.get("name"), false),
+                    kvStr("Type", joinSubtitle([f.text("type"), f.text("subtype")]), false),
+                    kvEntry("Status", f.get("status"), false),
+                    kvEntry("Target", f.get("target"), true),
+                    kvEntry("Locations", f.get("locations"), false),
+                    kvEntry("Tags", f.get("tags"), false),
+                    kvEntry("Monitor ID", f.get("monitorId"), false),
+                    kvEntry("Created by", f.get("creator"), false),
+                    kvStr("Public ID", r.text("externalId"), true)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderHost(r: Json, appUrl: string) Json {
+    f := r.get("fields")
+    up := !(f.get("up").kind() == "boolean" && !f.flag("up"))
+    muted := f.get("muted").kind() == "boolean" && f.flag("muted")
+    av := f.text("agentVersion")
+
+    var actions: Json[] = []
+    if muted {
+        actions.push(Json {
+            kind: "action",
+            label: "Unmute",
+            action: Json { "type": "plugin-action", actionId: "unmute", successMessage: "Host unmuted." }
+        })
+    } else {
+        actions.push(Json {
+            kind: "action",
+            label: "Mute",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "mute",
+                confirmMessage: "Mute every monitor notification for this host until it is unmuted?",
+                successMessage: "Host muted."
+            }
+        })
+    }
+    for a in openInDatadog(appUrl + "/infrastructure?host=" + encodeUrlComponent(f.text("hostName"))) {
+        actions.push(a)
+    }
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["Host", f.text("platform"), av != "" ? "Agent " + av : ""]),
+        status: Json {
+            kind: "status-dot",
+            status: up ? (muted ? "unknown" : "healthy") : "error",
+            label: up ? (muted ? "Up (muted)" : "Up") : "Not reporting"
+        },
+        sections: [
+            sectionNode("Host", [
+                kvList([
+                    kvEntry("Host name", f.get("hostName"), true),
+                    kvEntry("Reporting", jsonValue(up), false),
+                    kvEntry("Muted", jsonValue(muted), false),
+                    kvEntry("Agent version", f.get("agentVersion"), false),
+                    kvEntry("Platform", f.get("platform"), false),
+                    kvEntry("CPU cores", f.get("cpuCores"), false),
+                    kvStr("CPU", f.get("cpu").present() ? f.text("cpu") + "%" : "", false),
+                    kvStr("I/O wait", f.get("iowait").present() ? f.text("iowait") + "%" : "", false),
+                    kvEntry("Load (15m)", f.get("load"), false),
+                    kvEntry("Last reported", f.get("lastReportedAt"), false)
+                ])
+            ]),
+            sectionNode("Integrations and sources", [
+                kvList([
+                    kvEntry("Integrations", f.get("apps"), false),
+                    kvEntry("Sources", f.get("sources"), false),
+                    kvEntry("Aliases", f.get("aliases"), false)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderUser(r: Json) Json {
+    f := r.get("fields")
+    disabled := f.get("disabled").kind() == "boolean" && f.flag("disabled")
+    isSvc := f.get("serviceAccount").kind() == "boolean" && f.flag("serviceAccount")
+    st := f.text("status")
+    var actions: Json[] = []
+    if !disabled {
+        actions.push(Json {
+            kind: "action",
+            label: "Disable",
+            variant: "danger",
+            action: Json {
+                "type": "plugin-action",
+                actionId: "disable",
+                confirmMessage: "Disable this user? They lose access to Datadog immediately; an admin can re-enable them in Datadog.",
+                successMessage: "User disabled."
+            }
+        })
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([isSvc ? "Service account" : "User", st]),
+        status: Json {
+            kind: "status-dot",
+            status: disabled ? "unknown" : (st == "Pending" ? "provisioning" : "healthy"),
+            label: st != "" ? st : (disabled ? "Disabled" : "Active")
+        },
+        sections: [
+            sectionNode("User", [
+                kvList([
+                    kvEntry("Name", f.get("name"), false),
+                    kvEntry("Email", f.get("email"), true),
+                    kvEntry("Handle", f.get("handle"), false),
+                    kvEntry("Title", f.get("title"), false),
+                    kvStr("Status", st, false),
+                    kvEntry("Roles", f.get("roles"), false),
+                    kvEntry("MFA", f.get("mfaEnabled"), false),
+                    kvEntry("Service account", f.get("serviceAccount"), false),
+                    kvEntry("Last login", f.get("lastLoginAt"), false),
+                    kvEntry("Created", f.get("createdAt"), false),
+                    kvStr("User ID", r.text("externalId"), true)
+                ])
+            ])
+        ],
+        headerActions: actions
+    }
+}
+
+func renderKey(r: Json) Json {
+    f := r.get("fields")
+    isApp := r.text("resourceTypeId") == "application-key"
+    last4 := f.text("last4")
+    hasLastUsed := f.text("lastUsedAt") != ""
+
+    var entries: Json[] = [
+        kvEntry("Name", f.get("name"), false),
+        kvStr("Last 4", last4, false)
+    ]
+    if isApp {
+        entries.push(kvEntry("Owner", f.get("owner"), false))
+        entries.push(kvEntry("Scopes", f.get("scopes"), false))
+    } else {
+        entries.push(kvEntry("Category", f.get("category"), false))
+        entries.push(kvEntry("Remote Configuration", f.get("remoteConfig"), false))
+        entries.push(kvEntry("Created by", f.get("createdBy"), false))
+    }
+    entries.push(kvEntry("Created", f.get("createdAt"), false))
+    entries.push(kvEntry("Last used", f.get("lastUsedAt"), false))
+    entries.push(kvStr("Key ID", r.text("externalId"), true))
+
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle([isApp ? "Application key" : "API key", last4 != "" ? "…" + last4 : ""]),
+        status: Json {
+            kind: "status-dot",
+            status: hasLastUsed ? "healthy" : "info",
+            label: hasLastUsed ? "In use" : "No recorded use"
+        },
+        sections: [
+            sectionNode(isApp ? "Application key" : "API key", [
+                kvList(entries),
+                Json {
+                    kind: "text",
+                    variant: "muted",
+                    content: "Datadog shows a key's secret only when it is created. Deleting a key revokes it at once for everything that uses it."
+                }
+            ])
+        ]
+    }
+}
+
+export func renderDatadogDetail(r: Json, appUrl: string, resourceTypes: Json[]) Json {
+    rtId := r.text("resourceTypeId")
+    var windowMs = DEFAULT_METRICS_WINDOW_MS()
+    var schema = Json {}
+    if rtId == "organization" {
+        schema = renderOrganization(r, appUrl)
+        windowMs = USAGE_METRICS_WINDOW_MS()
+    } else if rtId == "monitor" {
+        schema = renderMonitor(r)
+    } else if rtId == "downtime" {
+        schema = renderDowntime(r)
+    } else if rtId == "dashboard" {
+        schema = renderDashboard(r)
+    } else if rtId == "slo" {
+        schema = renderSlo(r)
+        windowMs = USAGE_METRICS_WINDOW_MS()
+    } else if rtId == "synthetics-test" {
+        schema = renderSyntheticsTest(r)
+    } else if rtId == "host" {
+        schema = renderHost(r, appUrl)
+    } else if rtId == "user" {
+        schema = renderUser(r)
+    } else if rtId == "api-key" || rtId == "application-key" {
+        schema = renderKey(r)
+    } else {
+        f := r.get("fields")
+        var entries: Json[] = []
+        if f.kind() == "object" {
+            for k in f.keys() {
+                entries.push(kvEntry(k, f.get(k), false))
+            }
+        }
+        schema = Json {
+            title: r.text("displayName"),
+            sections: [sectionNode("Details", [kvList(entries)])]
+        }
+    }
+    return withDetailMetricsCapability(schema, resourceTypes, rtId, windowMs)
+}
+
+export func renderDatadogSidebar(r: Json) Json {
+    f := r.get("fields")
+    rtId := r.text("resourceTypeId")
+    id := r.text("id")
+    label := r.text("displayName") != "" ? r.text("displayName") : id
+
+    makeItem := (st: string, stLabel: string) => Json {
+        id,
+        label,
+        status: Json { kind: "status-dot", status: st, label: stLabel }
+    }
+
+    if rtId == "organization" {
+        mtd := f.get("monthToDate")
+        return makeItem("healthy", mtd.present() ? fmtUsd(mtd) : "Organization")
+    }
+    if rtId == "monitor" {
+        if f.get("muted").kind() == "boolean" && f.flag("muted") {
+            return makeItem("unknown", "Muted")
+        }
+        st := f.text("overallState")
+        return makeItem(monitorStatus(st), st != "" ? st : "Monitor")
+    }
+    if rtId == "downtime" {
+        st := f.text("status")
+        return makeItem(st == "active" ? "degraded" : "info", st != "" ? st : "Downtime")
+    }
+    if rtId == "synthetics-test" {
+        return f.text("status") == "paused" ? makeItem("unknown", "Paused") : makeItem("healthy", "Live")
+    }
+    if rtId == "host" {
+        if f.get("up").kind() == "boolean" && !f.flag("up") {
+            return makeItem("error", "Not reporting")
+        }
+        plat := f.text("platform")
+        return makeItem("healthy", plat != "" ? plat : "Up")
+    }
+    if rtId == "user" {
+        if f.get("disabled").kind() == "boolean" && f.flag("disabled") {
+            return makeItem("unknown", "Disabled")
+        }
+        st := f.text("status")
+        return makeItem("healthy", st != "" ? st : "User")
+    }
+    if rtId == "api-key" || rtId == "application-key" {
+        last4 := f.text("last4")
+        return makeItem(f.text("lastUsedAt") != "" ? "healthy" : "info", last4 != "" ? "…" + last4 : "Key")
+    }
+    if rtId == "slo" {
+        return makeItem("info", f.get("target").present() ? f.text("target") + "%" : "SLO")
+    }
+    return makeItem("info", rtId)
+}

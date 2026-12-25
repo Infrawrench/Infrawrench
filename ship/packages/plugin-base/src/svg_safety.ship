@@ -1,0 +1,253 @@
+import { includes } from "std/collections"
+import { trim, toLower, startsWith, indexOf, substring, len, replace } from "std/str"
+import { testPattern, findMatches } from "std/regex"
+
+func allowedElement(name: string) bool {
+    return includes([
+        "svg", "g", "defs", "symbol", "use", "switch",
+        "title", "desc",
+        "path", "rect", "circle", "ellipse", "line", "polyline", "polygon",
+        "text", "tspan",
+        "lineargradient", "radialgradient", "stop", "pattern", "clippath", "mask", "marker",
+        "filter", "feblend", "fecolormatrix", "fecomponenttransfer", "fecomposite",
+        "feconvolvematrix", "fediffuselighting", "fedisplacementmap", "fedropshadow",
+        "feflood", "fefunca", "fefuncb", "fefuncg", "fefuncr", "fegaussianblur",
+        "femerge", "femergenode", "femorphology", "feoffset", "fespecularlighting",
+        "fetile", "feturbulence"
+    ], name)
+}
+
+func fetchingAttribute(name: string) bool {
+    return includes([
+        "src", "srcset", "data", "poster", "background", "action", "formaction",
+        "ping", "xml:base", "xlink:base", "xlink:actuate", "xlink:show"
+    ], name)
+}
+
+func fragmentOnlyAttribute(name: string) bool {
+    return name == "href" || name == "xlink:href"
+}
+
+func decodeCommonEntities(value: string) string {
+    var out = value
+    out = replace(out, "&amp;", "&")
+    out = replace(out, "&lt;", "<")
+    out = replace(out, "&gt;", ">")
+    out = replace(out, "&quot;", "\"")
+    out = replace(out, "&apos;", "'")
+    out = replace(out, "&colon;", ":")
+    out = replace(out, "&tab;", "\t")
+    out = replace(out, "&newline;", "\n")
+    out = replace(out, "&sol;", "/")
+    out = replace(out, "&lpar;", "(")
+    out = replace(out, "&rpar;", ")")
+    // Reject numeric character references in URL-bearing attributes conservatively
+    // if they could smuggle schemes (handled in checkAttribute via regex too).
+    return out
+}
+
+func normalizeUrlish(value: string) string {
+    decoded := decodeCommonEntities(value)
+    var out = ""
+    i := 0
+    n := len(decoded)
+    for i < n {
+        ch := substring(decoded, i, i + 1)
+        if !testPattern("[\\x00-\\x20\\x7f-\\xa0]", "", ch) {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return toLower(out)
+}
+
+func checkAttribute(element: string, rawName: string, rawValue: string, out: string[]) {
+    name := toLower(rawName)
+    if startsWith(name, "on") {
+        out.push("<" + element + "> carries the event handler attribute \"" + rawName + "\"")
+        return
+    }
+    if fetchingAttribute(name) {
+        out.push("<" + element + "> carries the fetching attribute \"" + rawName + "\"")
+        return
+    }
+    // Reject numeric entities inside URL/style contexts that could smuggle schemes
+    if testPattern("&#[xX]?[0-9a-fA-F]+;?", "", rawValue) && (fragmentOnlyAttribute(name) || name == "style" || testPattern("url\\s*\\(", "i", rawValue)) {
+        out.push("<" + element + "> has " + rawName + " containing a numeric entity in a URL or style attribute")
+        return
+    }
+    normalized := normalizeUrlish(rawValue)
+    if fragmentOnlyAttribute(name) {
+        if !startsWith(normalized, "#") {
+            out.push("<" + element + "> has " + rawName + "=\"" + rawValue + "\"; only same-document fragment references (#id) are allowed")
+            return
+        }
+    } else if testPattern("(^|[(,;'\"])(javascript|vbscript|livescript|mocha|data|blob|filesystem|about|view-source):", "", normalized) {
+        out.push("<" + element + "> has " + rawName + "=\"" + rawValue + "\", which carries an executable URL scheme")
+        return
+    }
+    urlMatches := findMatches("url\\s*\\(\\s*(?:\"([^\"]*)\"|'([^']*)'|([^)]*))\\)?", "i", decodeCommonEntities(rawValue))
+    for entry in urlMatches.list() {
+        parts := entry.list()
+        var target = ""
+        if parts.length > 1 && parts[1].kind() == "string" { target = parts[1].asText() }
+        else if parts.length > 2 && parts[2].kind() == "string" { target = parts[2].asText() }
+        else if parts.length > 3 && parts[3].kind() == "string" { target = parts[3].asText() }
+        target = trim(target)
+        if !startsWith(target, "#") {
+            out.push("<" + element + "> has " + rawName + " referencing url(" + target + "); only same-document fragments (#id) are allowed")
+            return
+        }
+    }
+    if name == "style" && testPattern("(expression\\s*\\(|@import|-moz-binding|behaviou?r\\s*:)", "i", decodeCommonEntities(rawValue)) {
+        out.push("<" + element + "> has a style attribute containing a fetching or executing CSS construct")
+    }
+}
+
+func checkTagAttributes(element: string, chunk: string, out: string[]) {
+    attrs := findMatches("([^\\s=/>\"']+)(?:\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]*)))?", "", chunk)
+    for entry in attrs.list() {
+        parts := entry.list()
+        if parts.length < 2 || parts[1].kind() != "string" { continue }
+        rawName := parts[1].asText()
+        if trim(rawName) == "" { continue }
+        var rawValue = ""
+        if parts.length > 2 && parts[2].kind() == "string" { rawValue = parts[2].asText() }
+        else if parts.length > 3 && parts[3].kind() == "string" { rawValue = parts[3].asText() }
+        else if parts.length > 4 && parts[4].kind() == "string" { rawValue = parts[4].asText() }
+        checkAttribute(element, rawName, rawValue, out)
+    }
+}
+
+export func findUnsafeSvgConstructs(svg: string) string[] {
+    var problems: string[] = []
+    source := trim(svg)
+    if source == "" {
+        problems.push("the logo is empty")
+        return problems
+    }
+    if !testPattern("^<svg[\\s/>]", "i", source) {
+        problems.push("the logo does not start with an <svg> element")
+        return problems
+    }
+    var stack: string[] = []
+    var index = 0
+    var sawRoot = false
+    total := len(source)
+    for index < total {
+        restFrom := substring(source, index, total)
+        ltRel := indexOf(restFrom, "<")
+        if ltRel < 0 { break }
+        lt := index + ltRel
+        rest := substring(source, lt, total)
+        if startsWith(rest, "<!--") {
+            endRel := indexOf(rest, "-->")
+            if endRel < 0 {
+                problems.push("the logo contains an unterminated comment")
+                return problems
+            }
+            index = lt + endRel + 3
+            continue
+        }
+        if startsWith(rest, "<![") {
+            problems.push("the logo contains a CDATA or conditional section")
+            return problems
+        }
+        if startsWith(rest, "<!") {
+            problems.push("the logo contains a markup declaration (DOCTYPE or ENTITY)")
+            return problems
+        }
+        if startsWith(rest, "<?") {
+            problems.push("the logo contains a processing instruction")
+            return problems
+        }
+        matches := findMatches("^<(/?)([a-zA-Z][^\\s/>]*)((?:\"[^\"]*\"|'[^']*'|[^>\"'])*?)(/?)>", "", rest)
+        list := matches.list()
+        if list.length == 0 {
+            problems.push("the logo contains malformed markup (a `<` that does not open a tag)")
+            return problems
+        }
+        parts := list[0].list()
+        fullTag := parts[0].asText()
+        closing := parts[1].asText() == "/"
+        rawName := parts[2].asText()
+        name := toLower(rawName)
+        chunk := parts[3].asText()
+        selfClosing := parts[4].asText() == "/"
+        if !allowedElement(name) {
+            problems.push("<" + rawName + "> is not an element a logo may contain")
+        } else if closing {
+            if stack.length == 0 || stack[stack.length - 1] != name {
+                problems.push("</" + rawName + "> closes an element that is not open")
+                return problems
+            }
+            var next: string[] = []
+            k := 0
+            for k < stack.length - 1 {
+                next.push(stack[k])
+                k = k + 1
+            }
+            stack = next
+        } else {
+            if name == "svg" {
+                if sawRoot && stack.length == 0 {
+                    problems.push("the logo contains more than one root <svg> element")
+                    return problems
+                }
+                sawRoot = true
+            } else if stack.length == 0 {
+                problems.push("<" + rawName + "> appears outside the root <svg> element")
+                return problems
+            }
+            checkTagAttributes(rawName, chunk, problems)
+            if !selfClosing {
+                stack.push(name)
+            }
+        }
+        index = lt + len(fullTag)
+    }
+    if stack.length > 0 {
+        problems.push("the logo leaves <" + stack[stack.length - 1] + "> unclosed")
+    }
+    return problems
+}
+
+export func isInertSvg(svg: string) bool {
+    return findUnsafeSvgConstructs(svg).length == 0
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func accepts_inert_logos_and_local_fragments() {
+        assert(isInertSvg("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path d=\"M0 0h24v24H0z\"/></svg>"), "basic SVG path logo should be inert")
+        assertEq(findUnsafeSvgConstructs("<svg><use href=\"#local-symbol\"/></svg>").length, 0)
+        assertEq(findUnsafeSvgConstructs("<svg><defs><linearGradient id=\"g1\"/></defs><rect fill=\"url(#g1)\" width=\"10\" height=\"10\"/></svg>").length, 0)
+        assertEq(findUnsafeSvgConstructs("<svg><!-- safe comment --><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>").length, 0)
+    }
+
+    [test]
+    func rejects_xss_vectors_and_external_references() {
+        assert(findUnsafeSvgConstructs("<svg><script>alert(1)</script></svg>").length > 0, "script element must be rejected")
+        assert(findUnsafeSvgConstructs("<svg><path onclick=\"alert(1)\" d=\"M0 0\"/></svg>").length > 0, "event handler must be rejected")
+        assert(findUnsafeSvgConstructs("<svg><use href=\"https://evil.test/x.svg#a\"/></svg>").length > 0, "external href must be rejected")
+        assert(findUnsafeSvgConstructs("<svg><path fill=\"url(https://evil.test/p)\"/></svg>").length > 0, "external url() must be rejected")
+        assert(findUnsafeSvgConstructs("<svg><g><path d=\"M0 0\"/></svg>").length > 0, "unclosed g element must be rejected")
+        assert(!isInertSvg("<svg><foreignObject/></svg>"), "foreignObject must be rejected")
+        assert(findUnsafeSvgConstructs("<svg><path style=\"background: expression(alert(1))\"/></svg>").length > 0, "CSS expression must be rejected")
+        assert(findUnsafeSvgConstructs("<svg><use href=\"&#x68;ttps://evil.test/x.svg#a\"/></svg>").length > 0, "numeric entity in href must be rejected")
+    }
+
+    [test]
+    func rejects_empty_malformed_and_disallowed_markup() {
+        assert(findUnsafeSvgConstructs("").length > 0, "empty logo must be rejected")
+        assert(findUnsafeSvgConstructs("<div>not svg</div>").length > 0, "non-svg root must be rejected")
+        assert(findUnsafeSvgConstructs("<svg><!DOCTYPE svg></svg>").length > 0, "DOCTYPE must be rejected")
+        assert(findUnsafeSvgConstructs("<svg><![CDATA[data]]></svg>").length > 0, "CDATA must be rejected")
+        assert(findUnsafeSvgConstructs("<svg><?xml-stylesheet href=\"x.css\"?></svg>").length > 0, "processing instruction must be rejected")
+        assert(findUnsafeSvgConstructs("<svg><!-- unterminated</svg>").length > 0, "unterminated comment must be rejected")
+        assert(findUnsafeSvgConstructs("<svg/><svg/>").length > 0, "multiple root svg elements must be rejected")
+    }
+}

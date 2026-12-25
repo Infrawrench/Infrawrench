@@ -1,0 +1,126 @@
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { setText } from "../services/form"
+import { resourceInputs, ResourceInput } from "../resources/form"
+import { ProviderField } from "../resources/ProviderField"
+import { account, surface, toolName, summary } from "./model"
+import { Services } from "./Services"
+
+func Selector(instance: string, field: string, value: string, change: (key: string, value: string) => void) {
+    input := ResourceInput {key: jsonField(field,"key"), value: value, initial: value, field: field}
+    return (
+        <ProviderField instance={instance} org="" token="" account="" input={input} region="" prices="" filter="" locked={false} edit={change} />
+    )
+}
+
+func PolicySummary(settings: string, info: string, edit: () => void) {
+    policy := jsonField(settings,"t3Policy")
+    counts := jsonField(info,"policyCounts")
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <span class="text-xs font-medium text-on-surface-tertiary">T3 Code policy</span>
+            <div class="flex items-center gap-2 rounded-lg border border-border-strong px-3 py-2">
+                <div class="flex flex-col min-w-0 flex-1 text-xs">
+                    {policy == "" ? (
+                        <span class="text-on-surface-muted">None. Users configure T3 Code themselves.</span>
+                    ) : (
+                        <div class="flex flex-col">
+                            <span class="truncate font-medium text-on-surface">{"Managed by " + jsonField(policy,"organization")}</span>
+                            <span class="truncate text-on-surface-muted">{jsonField(counts,"lockedSettings") + " locked · " + jsonField(counts,"defaultSettings") + " defaults · " + jsonField(counts,"limits") + " limits"}</span>
+                        </div>
+                    )}
+                </div>
+                <button class="shrink-0 rounded border border-border px-2 py-1 text-xs text-on-surface-secondary hover:bg-surface-sunken" onClick={edit}>{policy == "" ? "Add policy" : "Edit"}</button>
+            </div>
+            {jsonField(info,"conflict") == "true" ? (
+                <span class="text-xs text-warning whitespace-normal">The policy does not fit these defaults, so new T3 Code servers cannot be created. Open it to see why.</span>
+            ) : null}
+        </div>
+    )
+}
+
+func Configuration(instance: string, org: string, token: string, data: string, selected: string, settings: string, info: string, busy: bool, height: number,
+    change: (key: string, value: string) => void, fields: (value: string) => void, edit: () => void, save: () => void) {
+    selectors := jsonField(data,"selectors")
+    kind := surface(settings)
+    values := jsonField(settings,"fields")
+    inputs := resourceInputs(jsonSubArray(selected,"fields"),values)
+    services := jsonSubArray(data,"services")
+    editField := (key: string, value: string) => { fields(setText(values,key,value)) }
+    return (
+        <div class="flex w-full shrink-0 flex-col overflow-hidden rounded-lg border border-border-strong bg-surface-raised shadow-xl"
+            pixelHeight={height >= 672 ? 512 : height < 360 ? 200 : height - 160}>
+            <div id="agent-defaults" class="min-h-0 flex-1 overflow-y-auto flex flex-col p-3 gap-3">
+                <Selector instance={instance} field={jsonField(selectors,"account")} value={jsonField(selected,"id")} change={change} />
+                {kind != "nibblets" ? (<Selector instance={instance} field={jsonField(selectors,"tool")} value={jsonField(settings,"tool")} change={change} />) : null}
+                <Selector instance={instance} field={jsonField(selectors,"surface")} value={kind} change={change} />
+                {kind == "t3-code" ? (
+                    <span class="text-xs text-on-surface-muted shrink-0 whitespace-normal">{"T3 Code runs as a server on the VM and drives " + toolName(settings) + ". Open runs one-off authorization over SSH, then you work from T3 Code and add projects there."}</span>
+                ) : kind == "nibblets" ? (
+                    <span class="text-xs text-on-surface-muted shrink-0 whitespace-normal">Nibblets runs as a server on the VM and hosts your nibblets. Authorize server signs in their agents and links Nibblets Connect, where you then use it.</span>
+                ) : null}
+                {services.length > 0 ? (<Services instance={instance} services={services} settings={settings} toggle={change} />) : null}
+                {kind == "t3-code" && jsonField(info,"tailscale") == "true" ? (
+                    <Selector instance={instance} field={jsonField(selectors,"access")} value={jsonField(info,"access")} change={change} />
+                ) : null}
+                {kind == "t3-code" && jsonField(info,"access") == "tailscale" ? (
+                    <span class="text-xs text-on-surface-muted shrink-0 whitespace-normal">{"Published on your tailnet with Tailscale Serve, so no T3 account is needed. Authorize server prints a pairing link for T3 Code's Add environment. Requires MagicDNS and HTTPS certificates."}</span>
+                ) : null}
+                {kind == "t3-code" ? (<PolicySummary settings={settings} info={info} edit={edit} />) : null}
+                {inputs.map((item) => (
+                    <ProviderField instance={instance + jsonField(selected,"id")} org={org} token={token} account={jsonField(settings,"accountId")} input={item}
+                        region={jsonField(values,"region")} prices="" filter="" locked={false} edit={editField} />
+                ))}
+            </div>
+            <div class="flex shrink-0 border-t border-border bg-surface-raised p-3">
+                <button disabled={busy || settings == ""} onClick={save} class="w-full rounded bg-accent px-3 py-2 text-sm font-medium text-on-accent hover:bg-accent-hover disabled:opacity-50">Save defaults</button>
+            </div>
+        </div>
+    )
+}
+
+func AccountTrigger(data: string, settings: string, open: bool, toggle: () => void) {
+    selected := account(settings,data)
+    logo := jsonField(selected,"logo")
+    enabled := selected != "" && settings != ""
+    return (
+            <button type="button" disabled={!enabled} ariaExpanded={open}
+                onClick={toggle}
+                class="flex h-14 shrink-0 w-full items-center gap-3 rounded-lg border border-border bg-surface-overlay px-3 py-2 text-left hover:bg-surface-sunken disabled:opacity-50">
+                <span class="flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-md border border-border-strong bg-surface text-xs font-semibold text-on-surface-secondary">
+                    {logo != "" ? (<icon svg={logo} class="size-[22px]" />) : (<span>{enabled ? jsonField(selected,"mark") : "--"}</span>)}
+                </span>
+                <div class="flex flex-col min-w-0 flex-1">
+                    <span class="truncate text-sm font-medium text-on-surface">{enabled ? jsonField(selected,"label") : "No VM-capable account"}</span>
+                    <span class="truncate text-xs text-on-surface-muted">{summary(settings,selected,jsonSubArray(data,"services"))}</span>
+                </div>
+                <icon name={open ? "chevron-up" : "chevron-down"} class="size-3 shrink-0 text-on-surface-faint" />
+            </button>
+    )
+}
+
+export func Defaults(instance: string, org: string, token: string, data: string, settings: string, info: string, wide: bool, height: number, busy: bool, saved: bool,
+    change: (key: string, value: string) => void, fields: (value: string) => void, edit: () => void, save: () => void) {
+    var open = false
+    var version = 0
+    var current = ""
+    var notice = false
+    if current != instance || (saved && !notice) { current = instance; open = false }
+    if notice != saved { notice = saved }
+    selected := account(settings,data)
+    return (
+        <div class={wide ? "relative w-[420px] h-14 shrink-0" : "relative w-full h-14 shrink-0"}>
+            {open && selected != "" && settings != "" ? (
+                <div class="absolute top-0 right-0 z-50 w-full flex flex-col gap-2" onClickOutside={() => { open = false }}>
+                    <AccountTrigger data={data} settings={settings} open={true} toggle={() => { open = false }} />
+                    <Configuration instance={instance + "/" + version} org={org} token={token} data={data} selected={selected} settings={settings} info={info} height={height} busy={busy}
+                        change={change} fields={fields} edit={() => { open = false; edit() }} save={save} />
+                </div>
+            ) : (
+                <AccountTrigger data={data} settings={settings} open={false} toggle={() => { version = version + 1; open = true }} />
+            )}
+            {saved && !open ? (
+                <div class="absolute right-0 top-16 z-50 rounded-md border border-green-500/30 bg-green-500/10 px-3 py-2 text-xs font-medium text-success shadow-lg">Agent defaults saved</div>
+            ) : null}
+        </div>
+    )
+}

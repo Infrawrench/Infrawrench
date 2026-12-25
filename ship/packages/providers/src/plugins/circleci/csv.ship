@@ -1,0 +1,88 @@
+import { len, substring, trim, toUpper, startsWith } from "std/str"
+import { jsonValue } from "std/json"
+
+// RFC 4180 CSV parser: quoted fields, doubled quotes, embedded commas and newlines,
+// CRLF or LF endings, optional UTF-8 BOM. Returns objects keyed by upper-cased headers.
+export func parseCsv(text: string) Json[] {
+    src := startsWith(text, "\uFEFF") ? substring(text, 1, len(text)) : text
+    total := len(src)
+    var rows: string[][] = []
+    var row: string[] = []
+    var field = ""
+    var quoted = false
+    var i = 0
+
+    for i < total {
+        ch := substring(src, i, i + 1)
+        if quoted {
+            if ch == "\"" {
+                if i + 1 < total && substring(src, i + 1, i + 2) == "\"" {
+                    field = field + "\""
+                    i = i + 2
+                    continue
+                }
+                quoted = false
+                i = i + 1
+                continue
+            }
+            field = field + ch
+            i = i + 1
+            continue
+        }
+        if ch == "\"" {
+            quoted = true
+            i = i + 1
+        } else if ch == "," {
+            row.push(field)
+            field = ""
+            i = i + 1
+        } else if ch == "\n" || ch == "\r" {
+            row.push(field)
+            field = ""
+            rows.push(row)
+            row = []
+            if ch == "\r" && i + 1 < total && substring(src, i + 1, i + 2) == "\n" {
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+        } else {
+            field = field + ch
+            i = i + 1
+        }
+    }
+
+    if field != "" || row.length > 0 {
+        row.push(field)
+        rows.push(row)
+    }
+
+    var nonEmpty: string[][] = []
+    for r in rows {
+        if r.length == 1 && r[0] == "" { continue }
+        nonEmpty.push(r)
+    }
+    if nonEmpty.length == 0 { return [] }
+
+    header := nonEmpty[0]
+    var keys: string[] = []
+    for h in header {
+        keys.push(toUpper(trim(h)))
+    }
+
+    var out: Json[] = []
+    var idx = 1
+    for idx < nonEmpty.length {
+        r := nonEmpty[idx]
+        var obj = Json {}
+        var col = 0
+        for col < keys.length {
+            cell := col < r.length ? trim(r[col]) : ""
+            obj = obj.set(keys[col], jsonValue(cell))
+            col = col + 1
+        }
+        out.push(obj)
+        idx = idx + 1
+    }
+    return out
+}

@@ -1,0 +1,234 @@
+import { join, substring } from "std/str"
+import { round, abs, floor, finite } from "std/math"
+import { map } from "std/collections"
+import { isoMillis } from "std/time"
+import { textOr } from "../records"
+import { credit } from "./Credits"
+
+func charge(item: Json) string {
+    code := item.text("currency")
+    if code != "" && item.get("hourlyCommitmentAmount").present() { return credit(item.num("hourlyCommitmentAmount"),code) + "/hour committed" }
+    if code != "" && item.get("upfrontAmount").present() { return credit(item.num("upfrontAmount"),code) + " upfront" }
+    units := map(item.rows("unitCommitments"),(unit: Json) => unit.text("amount") + " " + unit.text("unit"))
+    return textOr(join(units,", "),"price not reported")
+}
+
+func term(days: number) string {
+    years := round(days/365)
+    if years > 0 && abs(days/365-years) < 0.02 { return "" + years + "-year term" }
+    return "" + days + "-day term"
+}
+
+func contract(item: Json) string {
+    var details: string[] = []
+    if item.num("termDays") > 0 { details.push(term(item.num("termDays"))) }
+    payments := Json { all_upfront: "all upfront", partial_upfront: "partial upfront", no_upfront: "no upfront", monthly: "monthly" }
+    payment := payments.text(item.text("paymentOption"))
+    if payment != "" { details.push(payment) }
+    if item.text("startDate") != "" { details.push("started " + substring(item.text("startDate"),0,10)) }
+    currency := item.text("currency")
+    if currency != "" && item.get("hourlyCommitmentAmount").present() && item.get("upfrontAmount").present() {
+        details.push(credit(item.num("upfrontAmount"),currency) + " upfront")
+    }
+    if currency != "" && item.get("recurringAmount").present() {
+        details.push(credit(item.num("recurringAmount"),currency) + (item.text("recurringPeriod") == "month" ? "/month" : "/hour") + " recurring")
+    }
+    if item.text("scope") != "" { details.push(item.text("scope")) }
+    return join(details," · ")
+}
+
+func utilization(item: Json) string {
+    usage := item.get("utilization")
+    var details: string[] = []
+    if usage.get("utilization").present() {
+        days := usage.num("measuredDays")
+        details.push("" + round(usage.num("utilization")*100) + "% utilized over " + days + (days == 1 ? " measured day" : " measured days"))
+        if usage.num("missingDays") > 0 { details.push(usage.text("missingDays") + " days without cost data") }
+    } else {
+        reasons := Json { unit_denominated: "not measurable from spend (unit-denominated)", no_active_days: "not active in the window",
+            no_data_days: "no cost data collected on active days", unattributed_rows: "provider rows carry no commitment attribution" }
+        details.push("Utilization: " + textOr(reasons.text(usage.text("reason")),"not measurable"))
+    }
+    reported := map(item.rows("providerUtilization"),(row: Json) => row.text("percentage")+"% / "+row.text("grainDays")+"d")
+    if reported.length > 0 { details.push("provider-reported: " + join(reported,", ")) }
+    return join(details," · ")
+}
+
+export func expiryNotice(item: Json, current: number) string {
+    if item.text("state") != "active" || item.text("endDate") == "" { return "" }
+    end := isoMillis(item.text("endDate"))
+    if !finite(end) { return "" }
+    left := floor((end-current)/86400000)
+    if left < 0 || left > 60 { return "" }
+    return left == 0 ? "Expires today" : left == 1 ? "Expires in 1 day" : "Expires in " + left + " days"
+}
+
+export func CommitmentHolding(item: Json, current: number) {
+    details := contract(item)
+    notice := expiryNotice(item,current)
+    state := item.text("state")
+    color := state == "active" ? "text-success bg-emerald-500/10" : state == "queued" ?
+        "text-info bg-accent/10" : "text-on-surface-tertiary bg-surface-overlay"
+    return (
+        <div class="p-3 flex items-center gap-3 flex-wrap">
+            <div class="flex flex-col flex-1 min-w-0 gap-0.5">
+                <p class="text-sm text-on-surface-secondary font-medium whitespace-normal">{textOr(item.text("description"),item.text("kind"))}</p>
+                <p class="text-xs text-on-surface-muted whitespace-normal">{item.text("accountName")+" · "+textOr(item.text("region"),"All regions")+" · "+charge(item)+
+                    (item.text("endDate") == "" ? "" : " · ends "+substring(item.text("endDate"),0,10))}</p>
+                {details != "" ? <p class="text-xs text-on-surface-muted whitespace-normal">{details}</p> : null}
+                <p class="text-xs text-on-surface-muted whitespace-normal">{utilization(item)}</p>
+            </div>
+            {notice != "" ? <span class="text-xs px-2 py-0.5 rounded-md whitespace-nowrap text-warning bg-amber-500/10">{notice}</span> : null}
+            <span class={"text-xs px-2 py-0.5 rounded-md whitespace-nowrap "+color}>{state}</span>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { contains, split } from "std/str"
+    import { assert, assertEq, assertContains, renderHtml } from "std/testing"
+
+    func baseHolding() Json {
+        return Json {
+            accountName: "Demo",
+            state: "active",
+            description: "Shared capacity",
+            region: null,
+            currency: "USD",
+            utilization: Json { utilization: null, reason: "no_data_days" },
+        }
+    }
+
+    func renderHolding(extra: Json) string {
+        current := isoMillis("2026-01-09T07:18:00.000Z")
+        return renderHtml(CommitmentHolding(baseHolding().merge(extra), current))
+    }
+
+    [test]
+    func expiry_notice_follows_whole_utc_days_invalid_dates_and_sixty_day_cutoff() {
+        current := isoMillis("2026-01-09T07:18:00.000Z")
+        dates := [
+            jsonValue(null),
+            jsonValue(""),
+            jsonValue("unknown"),
+            jsonValue("2026-01-08T07:18:00.000Z"),
+            jsonValue("2026-01-09T04:54:00.000Z"),
+            jsonValue("2026-01-09T07:18:00.000Z"),
+            jsonValue("2026-01-10T04:54:00.000Z"),
+            jsonValue("2026-01-10T07:18:00.000Z"),
+            jsonValue("2026-01-11T19:18:00.000Z"),
+            jsonValue("2026-03-10T07:18:00.000Z"),
+            jsonValue("2026-03-11T07:03:36.000Z"),
+            jsonValue("2026-03-11T07:18:00.000Z"),
+            jsonValue("2026-04-19T07:18:00.000Z"),
+        ]
+        activeExpected := [
+            "",
+            "",
+            "",
+            "",
+            "",
+            "Expires today",
+            "Expires today",
+            "Expires in 1 day",
+            "Expires in 2 days",
+            "Expires in 60 days",
+            "Expires in 60 days",
+            "",
+            "",
+        ]
+        for state in ["active", "queued", "expired"] {
+            var i = 0
+            for i < dates.length {
+                record := Json { state, endDate: dates[i] }
+                expected := state == "active" ? activeExpected[i] : ""
+                assertEq(expiryNotice(record, current), expected)
+                i = i + 1
+            }
+        }
+        assertContains(renderHolding(Json { endDate: "2026-01-10T12:00:00Z" }), "Expires in 1 day")
+    }
+
+    [test]
+    func holding_distinguishes_missing_prices_missing_measurements_and_zero() {
+        unknown := renderHolding(Json {})
+        for label in [
+            "All regions",
+            "price not reported",
+            "Utilization: no cost data collected on active days",
+        ] {
+            assertContains(unknown, label)
+        }
+        assert(!contains(unknown, "0% utilized"))
+        assert(!contains(unknown, "term"))
+
+        zero := renderHolding(Json {
+            hourlyCommitmentAmount: 0,
+            utilization: Json { utilization: 0, measuredDays: 1, missingDays: 4 },
+            providerUtilization: [
+                Json { grainDays: 7, percentage: 9.5 },
+                Json { grainDays: 30, percentage: 19 },
+            ],
+        })
+        assertContains(zero, credit(0, "USD") + "/hour committed")
+        assertContains(zero, "0% utilized over 1 measured day · 4 days without cost data")
+        assertContains(zero, "provider-reported: 9.5% / 7d, 19% / 30d")
+    }
+
+    [test]
+    func holding_keeps_provider_terms_payment_options_initial_and_recurring_amounts_separate() {
+        plan := renderHolding(Json {
+            region: "us-west-2",
+            termDays: 1096,
+            paymentOption: "partial_upfront",
+            startDate: "2023-05-01T01:02:00Z",
+            scope: "Shared",
+            upfrontAmount: 240,
+            recurringAmount: 18,
+            recurringPeriod: "month",
+            hourlyCommitmentAmount: 3.5,
+        })
+        for detail in [
+            "us-west-2",
+            "3-year term · partial upfront · started 2023-05-01",
+            credit(240, "USD") + " upfront",
+            credit(18, "USD") + "/month recurring · Shared",
+            credit(3.5, "USD") + "/hour committed",
+        ] {
+            assertContains(plan, detail)
+        }
+
+        upfront := renderHolding(Json { termDays: 90, upfrontAmount: 40 })
+        assertContains(upfront, "90-day term")
+        assertEq(split(upfront, " upfront").length - 1, 1)
+        assertContains(renderHolding(Json { termDays: 366 }), "1-year term")
+        assert(!contains(renderHolding(Json { termDays: 0 }), "term"))
+    }
+
+    [test]
+    func holding_retains_unit_commitments_and_unmeasured_utilization_reasons() {
+        reasons := ["unit_denominated", "unattributed_rows", "no_active_days", "unknown"]
+        phrases := [
+            "not measurable from spend (unit-denominated)",
+            "provider rows carry no commitment attribution",
+            "not active in the window",
+            "not measurable",
+        ]
+        var i = 0
+        for i < reasons.length {
+            html := renderHolding(Json {
+                currency: null,
+                unitCommitments: [
+                    Json { unit: "cores", amount: 4 },
+                    Json { unit: "GB", amount: 12.5 },
+                ],
+                utilization: Json { utilization: null, reason: reasons[i] },
+            })
+            assertContains(html, "4 cores, 12.5 GB")
+            assertContains(html, "Utilization: " + phrases[i])
+            i = i + 1
+        }
+    }
+}

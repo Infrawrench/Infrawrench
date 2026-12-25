@@ -1,0 +1,139 @@
+import { readJson, jsonArrayItems, jsonField, jsonQuote } from "std/json"
+import { trim } from "std/str"
+import { uuid } from "std/crypto"
+import { now } from "std/time"
+import { previewSchedule } from "./schedule"
+
+export struct CronPreset {
+    label: string
+    expression: string
+}
+
+export func cronPresets() CronPreset[] {
+    return [
+        CronPreset { label: "Every minute", expression: "* * * * *" },
+        CronPreset { label: "Every 5 minutes", expression: "*/5 * * * *" },
+        CronPreset { label: "Every 15 minutes", expression: "*/15 * * * *" },
+        CronPreset { label: "Every 30 minutes", expression: "*/30 * * * *" },
+        CronPreset { label: "Hourly", expression: "0 * * * *" },
+        CronPreset { label: "Every 6 hours", expression: "0 */6 * * *" },
+        CronPreset { label: "Daily at midnight", expression: "0 0 * * *" },
+        CronPreset { label: "Daily at 9am", expression: "0 9 * * *" },
+        CronPreset { label: "Weekly (Mon 9am)", expression: "0 9 * * 1" },
+        CronPreset { label: "Monthly (1st)", expression: "0 0 1 * *" },
+    ]
+}
+
+export struct WorkflowMetricDraft {
+    slot: string
+    key: string
+    label: string
+    kind: string
+    unit: string
+    description: string
+}
+
+export func workflowMetricDrafts(raw: string) WorkflowMetricDraft[] {
+    var defs: WorkflowMetricDraft[] = []
+    for item in jsonArrayItems(raw) {
+        defs.push(WorkflowMetricDraft {
+            slot: "m" + defs.length,
+            key: jsonField(item,"key"),
+            label: jsonField(item,"label"),
+            kind: jsonField(item,"type"),
+            unit: jsonField(item,"unit"),
+            description: jsonField(item,"description"),
+        })
+    }
+    return defs
+}
+
+export func editWorkflowMetrics(defs: WorkflowMetricDraft[], slot: string, field: string, value: string) WorkflowMetricDraft[] {
+    var updated: WorkflowMetricDraft[] = []
+    var key = "metric" + (defs.length + 1)
+    for def in defs {
+        if def.slot != slot {
+            updated.push(def)
+        } else if field != "remove" {
+            updated.push(WorkflowMetricDraft {
+                slot: def.slot,
+                key: field == "key" ? value : def.key,
+                label: field == "label" ? value : def.label,
+                kind: field == "kind" ? value : def.kind,
+                unit: field == "unit" ? value : def.unit,
+                description: def.description,
+            })
+        }
+    }
+    if field == "add" {
+        var taken = true
+        var n = defs.length + 1
+        for taken {
+            taken = false
+            for def in defs {
+                if def.key == key {
+                    taken = true
+                    n = n + 1
+                    key = "metric" + n
+                }
+            }
+        }
+        updated.push(WorkflowMetricDraft { slot: uuid(), key: key, label: "Metric", kind: "number", unit: "", description: "" })
+    }
+    return updated
+}
+
+export func workflowMetricValue(values: string, key: string) string {
+    for item in readJson(values).list() {
+        if item.text("key") == key && item.get("value").present() { return item.text("value") }
+    }
+    return "—"
+}
+
+export func workflowMetricJson(defs: WorkflowMetricDraft[]) string {
+    var raw = "["
+    for def in defs {
+        if raw != "[" { raw = raw + "," }
+        raw = raw + "{\"key\":" + jsonQuote(def.key) + ",\"label\":" + jsonQuote(def.label) + ",\"type\":" + jsonQuote(def.kind)
+        if def.unit != "" { raw = raw + ",\"unit\":" + jsonQuote(def.unit) }
+        if def.description != "" { raw = raw + ",\"description\":" + jsonQuote(def.description) }
+        raw = raw + "}"
+    }
+    return raw + "]"
+}
+
+export func workflowTrigger(kind: string, expression: string, zone: string) string {
+    if kind == "manual" { return "{\"kind\":\"manual\"}" }
+    if kind != "cron" { return "" }
+    timezone := trim(zone) == "" ? "" : ",\"timezone\":" + jsonQuote(trim(zone))
+    return "{\"kind\":\"cron\",\"expression\":" + jsonQuote(trim(expression)) + timezone + "}"
+}
+
+export func cronPresetValue(expression: string) string {
+    for item in cronPresets() {
+        if item.expression == trim(expression) { return item.expression }
+    }
+    return "custom"
+}
+
+export func workflowPreview(trigger: string) string {
+    return previewSchedule(trigger,now()).encode()
+}
+
+export func editWorkflowAssignments(ids: string, id: string, action: string) string {
+    var result = "["
+    var present = false
+    for item in jsonArrayItems(ids) {
+        if item == jsonQuote(id) {
+            present = true
+        } else {
+            if result != "[" { result = result + "," }
+            result = result + item
+        }
+    }
+    if action == "create" || (action == "toggle" && !present) {
+        if result != "[" { result = result + "," }
+        result = result + jsonQuote(id)
+    }
+    return result + "]"
+}

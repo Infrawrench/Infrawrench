@@ -1,0 +1,71 @@
+import { compareText } from "std/collections"
+import { readJson } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { accountResourceList, resolveResource } from "@infrawrench/ship-ui-core/resources"
+import { ResourceRow } from "@infrawrench/ship-ui-core/models"
+import { orgRequest } from "../components/organization"
+
+// Dropping a resource on one it can be attached to: a volume on its server, or
+// a Cloudflare tunnel on a host with SSH.
+
+func typeOf(org: string, token: string, row: ResourceRow) Json {
+    account := readJson(orgRequest(org, token, "GET", "/accounts/" + encodeUrlComponent(row.accountId) + "/detail", ""))
+    for one in account.rows("resourceTypes") { if one.text("id") == row.resourceTypeId { return one } }
+    return Json {}
+}
+
+// {kind: "attach", verb} or {kind: "expose"}, or {} when the two don't fit.
+func dropPlan(kind: Json, targetKind: Json, source: ResourceRow, target: ResourceRow) Json {
+    if source.accountId == target.accountId {
+        for spot in kind.rows("attachTargets") {
+            if spot.text("pluginId") != target.pluginId || spot.text("resourceTypeId") != target.resourceTypeId { continue }
+            field := spot.text("matchField")
+            if field == "" || compareText(readJson(source.fieldsJson).text(field), readJson(target.fieldsJson).text(field)) == 0 {
+                return Json { kind: "attach", verb: spot.text("verb") == "" ? "Attach" : spot.text("verb") }
+            }
+            return Json { kind: "apart", field }
+        }
+    }
+    if kind.flag("sshTunnelAttachSource") && targetKind.flag("isSshHost") { return Json { kind: "expose" } }
+    return Json {}
+}
+
+export func planDrop(org: string, token: string, source: Json, target: ResourceRow) Json {
+    if org == "" || token == "" || source.text("resourceTypeId") == "__account__" { return Json {} }
+    held := accountResourceList(org, token, source.text("accountId"), false)
+    row := resolveResource(held.rows, source.text("accountId"), source.text("id"))
+    if row.accountId == "" { return Json {} }
+    plan := dropPlan(typeOf(org, token, row), typeOf(org, token, target), row, target)
+    return plan.present() ? plan.set("externalId", row.externalId == "" ? row.id : row.externalId) : plan
+}
+
+export func attach(org: string, token: string, source: Json, externalId: string, target: ResourceRow) string {
+    return readJson(orgRequest(org, token, "POST", "/resources/attach", Json {
+        pluginId: source.get("pluginId"), accountId: source.get("accountId"),
+        sourceTypeId: source.get("resourceTypeId"), sourceResourceId: externalId,
+        targetTypeId: target.resourceTypeId, targetResourceId: target.externalId == "" ? target.id : target.externalId,
+    }.encode())).text("error")
+}
+
+[cfg(test)]
+mod tests {
+    import { assertEq } from "std/testing"
+
+    func row(plugin: string, account: string, kind: string, region: string) ResourceRow {
+        return ResourceRow { id: kind, pluginId: plugin, resourceTypeId: kind, accountId: account, displayName: kind, externalId: "", fieldsJson: Json { region }.encode(), outputsJson: "{}", lastSyncedAt: "" }
+    }
+
+    [test]
+    func only_resources_that_fit_together_are_attached() {
+        block := readJson("{\"attachTargets\":[{\"pluginId\":\"do\",\"resourceTypeId\":\"droplet\",\"matchField\":\"region\",\"verb\":\"Attach\"}]}")
+        host := Json { isSshHost: true }
+        edge := Json { sshTunnelAttachSource: true }
+        volume := row("do", "a", "volume", "ams")
+        tunnel := row("cf", "c", "tunnel", "")
+        assertEq(dropPlan(block, host, volume, row("do", "a", "droplet", "ams")).text("verb"), "Attach")
+        assertEq(dropPlan(block, host, volume, row("do", "a", "droplet", "nyc")).text("kind"), "apart")
+        assertEq(dropPlan(block, host, volume, row("do", "b", "droplet", "ams")).text("kind"), "")
+        assertEq(dropPlan(edge, host, tunnel, row("do", "a", "droplet", "ams")).text("kind"), "expose")
+        assertEq(dropPlan(edge, block, tunnel, volume).text("kind"), "")
+    }
+}

@@ -1,0 +1,257 @@
+import { concat } from "std/collections"
+import { jsonValue, readJson } from "std/json"
+import { table, primaryKey, unique, column } from "std/orm"
+import { testPattern } from "std/regex"
+import { Records, records } from "std/sqlite"
+import { generateEd25519, publicKeyOf } from "std/ssh"
+import { trim, startsWith, substring, len } from "std/str"
+import { uuid } from "std/crypto"
+import { vaultWrite, vaultRead, vaultRemove } from "@infrawrench/ship-storage/vault"
+import { sshDirectory, systemKey, systemKeys } from "./systemKeys"
+
+[table("local_ssh_keys")]
+struct StoredKey {
+    [primaryKey] id: string
+    [unique] name: string
+    [column("publicKey")] publicKey: string
+    managed: bool = false
+}
+
+func save(keys: Records<StoredKey>, name: string, key: string, managed: bool) Json {
+    failed := jsonValue(null)
+    if name == "" || len(name) > 128 || testPattern("[\\x00-\\x1f]", "", name) { return failed }
+    if !managed && name == "infrawrench-agent" { return failed }
+    if key == "" || len(key) > 65536 { return failed }
+    publicKey := publicKeyOf(key)
+    if publicKey == "" { return failed }
+
+    id := uuid()
+    entry := Json { id, name, managed, privateKey: key }
+    if !vaultWrite("SSH keys", id, entry.encode()) { return failed }
+    if !keys.insert({ id, name, publicKey, managed }) {
+        vaultRemove("SSH keys", id)
+        return failed
+    }
+    return Json { id, name, publicKey: publicKey + " " + name }
+}
+
+// Recheck the stored identity and public key after the Keychain prompt.
+// Possession of the database alone must never authorize a private key.
+func unlock(keys: Records<StoredKey>, row: StoredKey) string {
+    item := vaultRead("SSH keys", row.id)
+    if !item.flag("ok") { return "" }
+    saved := readJson(item.text("value"))
+    if saved.text("id") != row.id || saved.text("name") != row.name { return "" }
+    if !saved.get("managed").equivalent(jsonValue(row.managed)) { return "" }
+    key := saved.text("privateKey")
+    if row.publicKey == "" || publicKeyOf(key) != row.publicKey { return "" }
+    return match keys.first({ id: row.id, name: row.name, publicKey: row.publicKey, managed: row.managed }) {
+        ok(_) => key
+        err(_) => ""
+    }
+}
+
+export func privatePart(path: string, id: string, directory: string, managed: bool) string {
+    if !managed && startsWith(id, "system:") {
+        key := systemKey(directory, substring(id, 7, len(id)), true)
+        return publicKeyOf(key) == "" ? "" : key
+    }
+    keys := records<StoredKey>(path)
+    return match keys.first({ id, managed }) {
+        ok(row) => unlock(keys, row)
+        err(_) => ""
+    }
+}
+
+func readyAgent(keys: Records<StoredKey>, row: StoredKey) Json {
+    if unlock(keys, row) == "" { return jsonValue(null) }
+    return Json { id: row.id, name: row.name, publicKey: row.publicKey + " " + row.name }
+}
+
+export func ensureAgentKey(path: string) Json {
+    keys := records<StoredKey>(path)
+    if !keys.ensure() { return jsonValue(null) }
+    name := "infrawrench-agent"
+    return match keys.first({ name, managed: true }) {
+        ok(row) => readyAgent(keys, row)
+        err(e) => e.code == "NOT_FOUND" ? createAgentKey(keys, name) : jsonValue(null)
+    }
+}
+
+func createAgentKey(keys: Records<StoredKey>, name: string) Json {
+    added := match generateEd25519(name) {
+        ok(pair) => save(keys, name, pair.privateKey, true)
+        err(_) => jsonValue(null)
+    }
+    if added.present() { return added }
+    // A concurrent session can win the unique-name insert.
+    return match keys.first({ name, managed: true }) {
+        ok(row) => readyAgent(keys, row)
+        err(_) => jsonValue(null)
+    }
+}
+
+func listKeys(directory: string, rows: StoredKey[]) Json {
+    var saved: Json[] = []
+    for row in rows { saved.push(Json { id: row.id, name: row.name }) }
+    return jsonValue(concat(systemKeys(directory), saved))
+}
+
+export func keyRegistry(path: string, input: Json, directory: string) Json {
+    keys := records<StoredKey>(path)
+    failed := jsonValue(null)
+    if !keys.ensure() { return failed }
+    action := input.text("action")
+    if action == "save" {
+        return save(keys, trim(input.text("name")), trim(input.text("privateKey")) + "\n", false)
+    }
+    if action == "remove" {
+        id := input.text("id")
+        if !keys.exists({ id, managed: false }) || !vaultRemove("SSH keys", id) { return failed }
+        if keys.delete({ id, managed: false }) { return Json { ok: true } }
+    }
+    if action == "list" {
+        return match keys.all({ managed: false }, "name") {
+            ok(rows) => listKeys(directory, rows)
+            err(_) => failed
+        }
+    }
+    return failed
+}
+
+[host]
+export func sshKeys(input: Json) Json {
+    result := keyRegistry(input.text("path"), input, sshDirectory())
+    if result.present() { return result }
+    return Json { error: "Couldn’t update SSH keys. Check the name, private key format and Keychain access." }
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+    import { utf8 } from "std/bytes"
+    import { tempFolder, createFile, fileInfo } from "std/fs"
+    import { execFile } from "std/process"
+    import { get as envGet } from "std/env"
+    import { sql, readRows, writeRows, transact } from "std/sqlite"
+    import { contains } from "std/str"
+    import { testVaultReset, testVaultDeny, testVaultClearDeny, testVaultEntries } from "@infrawrench/ship-storage/vault"
+
+    [test]
+    func private_keys_stay_in_vault_pin_public_metadata_and_never_cross_into_managed_sessions() {
+        testVaultReset()
+        dir := tempFolder("ship-ssh-keys-")
+        folder := dir.path()
+        path := folder + "/data.db"
+        transact(path, "create", [sql`SELECT 1`])
+
+        privateKey := match generateEd25519("test") {
+            ok(pair) => pair.privateKey,
+            err(_) => ""
+        }
+        assert(privateKey != "")
+
+        assert(createFile(folder + "/fixture", utf8(privateKey), false))
+        linkOut := execFile(
+            "ln",
+            ["-s", folder + "/fixture", folder + "/outside"],
+            utf8(""),
+            Json { env: Json { PATH: envGet("PATH", "/usr/bin:/bin") }, timeout: 5000, maxBuffer: 4096 }
+        )
+        assert(linkOut.present())
+        assertEq(fileInfo(folder + "/outside").kind, "link")
+        assert(createFile(folder + "/fixture.pub", utf8(privateKey), false))
+        assert(createFile(folder + "/.ignored", utf8(privateKey), false))
+
+        saved := keyRegistry(path, Json { action: "save", name: "work", privateKey }, folder)
+        assert(saved.present())
+        savedId := saved.text("id")
+        assert(savedId != "")
+
+        assert(!keyRegistry(path, Json { action: "save", name: "work", privateKey }, folder).present())
+        assert(!keyRegistry(path, Json { action: "save", name: "invalid", privateKey: "bad" }, folder).present())
+        assert(!keyRegistry(path, Json { action: "save", name: "infrawrench-agent", privateKey }, folder).present())
+        assertEq(testVaultEntries("SSH keys").keys().length, 1)
+
+        taskA := spawn ensureAgentKey(path)
+        taskB := spawn ensureAgentKey(path)
+        agent := taskA.result()
+        agentB := taskB.result()
+        assert(agent.present())
+        agentId := agent.text("id")
+        assert(agentId != "")
+        assertJsonEq(agentB, agent)
+        assertJsonEq(ensureAgentKey(path), agent)
+        assertEq(testVaultEntries("SSH keys").keys().length, 2)
+
+        listed := keyRegistry(path, Json { action: "list" }, folder)
+        items := listed.list()
+        assertEq(items.length, 2)
+        assertEq(items[0].text("name"), "fixture")
+        assertEq(items[0].text("id"), "system:fixture")
+        assertEq(items[0].flag("system"), true)
+        assertEq(items[1].text("id"), savedId)
+        assertEq(items[1].text("name"), "work")
+
+        dbRows := readRows(path, sql`SELECT * FROM local_ssh_keys`)
+        assert(!contains(dbRows.encode(), "PRIVATE KEY"))
+
+        assertEq(privatePart(path, "system:fixture", folder, false), privateKey)
+        blockedIds := [
+            "system:outside",
+            "system:../fixture",
+            "system:.ignored",
+            "system:fixture.pub",
+            agentId
+        ]
+        for blockedId in blockedIds {
+            assertEq(privatePart(path, blockedId, folder, false), "")
+        }
+
+        assertEq(privatePart(path, savedId, folder, true), "")
+        assert(!keyRegistry(path, Json { action: "remove", id: agentId }, folder).present())
+        assertEq(privatePart(path, savedId, folder, false), privateKey)
+
+        tampered := writeRows(path, sql`UPDATE local_ssh_keys SET name = 'altered' WHERE id = ${savedId}`)
+        assertEq(tampered.text("error"), "")
+        assertEq(privatePart(path, savedId, folder, false), "")
+
+        testVaultDeny("delete", true)
+        assert(!keyRegistry(path, Json { action: "remove", id: savedId }, folder).present())
+        assert(testVaultEntries("SSH keys").get(savedId).exists())
+
+        testVaultClearDeny()
+        removed := keyRegistry(path, Json { action: "remove", id: savedId }, folder)
+        assertEq(removed.flag("ok"), true)
+        assert(!testVaultEntries("SSH keys").get(savedId).exists())
+
+        dir.close()
+        testVaultReset()
+    }
+
+    [test]
+    func key_registry_rejects_control_chars_empty_names_and_unknown_actions() {
+        testVaultReset()
+        dir := tempFolder("ship-ssh-keys-bad-")
+        folder := dir.path()
+        path := folder + "/data.db"
+        transact(path, "create", [sql`SELECT 1`])
+
+        privateKey := match generateEd25519("test") {
+            ok(pair) => pair.privateKey,
+            err(_) => ""
+        }
+        assert(privateKey != "")
+
+        badNames := ["", "   ", "bad\u0001name", "bad\nname"]
+        for badName in badNames {
+            res := keyRegistry(path, Json { action: "save", name: badName, privateKey }, folder)
+            assert(!res.present())
+        }
+        assert(!keyRegistry(path, Json { action: "unknown" }, folder).present())
+        assertEq(testVaultEntries("SSH keys").keys().length, 0)
+
+        dir.close()
+        testVaultReset()
+    }
+}

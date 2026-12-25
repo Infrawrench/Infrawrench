@@ -1,0 +1,64 @@
+import { jsonValue } from "std/json"
+import { parseNumber } from "std/math"
+import { fieldString, tfStr, tfNum, tfRef } from "@infrawrench/ship-plugin-base"
+
+export func mapNewRelicTerraformResource(resource: Json) Json {
+    if resource.text("resourceTypeId") != "alert-policy" {
+        return jsonValue(null)
+    }
+    fields := resource.get("fields")
+    fName := fieldString(fields, "name")
+    name := fName != "" ? fName : resource.text("displayName")
+    policyId := fieldString(fields, "policyId")
+    nrAccountId := fieldString(fields, "nrAccountId")
+    if name == "" || policyId == "" || nrAccountId == "" {
+        return jsonValue(null)
+    }
+    var attributes = Json {
+        name: tfStr(name),
+        account_id: tfNum(parseNumber(nrAccountId))
+    }
+    preference := fieldString(fields, "incidentPreference")
+    if preference != "" {
+        attributes = attributes.set("incident_preference", tfStr(preference))
+    }
+    return Json {
+        resource: Json {
+            "type": "newrelic_alert_policy",
+            name,
+            attributes,
+            importId: policyId + ":" + nrAccountId
+        }
+    }
+}
+
+export func newRelicTerraformExport() Json {
+    return Json {
+        provider: Json {
+            name: "newrelic",
+            source: "newrelic/newrelic",
+            version: "~> 3.0"
+        },
+        providerConfig: Json {
+            account_id: tfRef("var.newrelic_account_id"),
+            api_key: tfRef("var.newrelic_api_key"),
+            region: tfRef("var.newrelic_region")
+        },
+        variables: [
+            Json {
+                name: "newrelic_account_id",
+                description: "Default New Relic account ID"
+            },
+            Json {
+                name: "newrelic_api_key",
+                description: "New Relic user key (NRAK-...)",
+                sensitive: true
+            },
+            Json {
+                name: "newrelic_region",
+                description: "New Relic region: US, EU or JP"
+            }
+        ],
+        supportedResourceTypeIds: ["alert-policy"]
+    }
+}

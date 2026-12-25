@@ -1,0 +1,90 @@
+import { trim, len, contains, startsWith, toLower } from "std/str"
+import { findMatches, patternError, matchingIndices } from "std/regex"
+import { parseNumber } from "std/math"
+import { map, slice } from "std/collections"
+
+export func limits() Json {
+    return Json {
+        maxPerOrg: 100, maxResourcesPerQuery: 8, maxNameLength: 120, maxSearchLength: 500,
+        alertTailLines: 400, alertMatchCap: 25, alertCooldownMs: 1800000, alertEvalIntervalMs: 300000
+    }
+}
+
+// Saved expressions must also satisfy the server's restrictions on repeated
+// groups. Treat escaped characters, character classes and group names as units.
+export func repeatedGroup(pattern: string) bool {
+    tokens := findMatches("\\\\.|\\[(?:\\\\.|[^\\]\\\\])*\\]|\\(\\?(?:[:=!]|<[=!]|<[^>]*>)|\\(|(\\))?([?*+]|\\{([0-9]+)(?:,([0-9]*))?\\})\\??|\\)|\\|","",pattern)
+    var parents: bool[] = []
+    var complex = false
+    for token in tokens.list() {
+        text := token.at(0).asText()
+        if startsWith(text,"(") {
+            parents.push(complex)
+            complex = false
+        } else if startsWith(text,")") {
+            suffix := token.at(2).asText()
+            bound := token.at(4).present() ? token.at(4).asText() : token.at(3).asText()
+            repeats := suffix == "*" || suffix == "+" || (startsWith(suffix,"{") && (bound == "" || parseNumber(bound) > 1))
+            if complex && repeats { return true }
+            if parents.length > 0 {
+                complex = complex || parents[parents.length - 1]
+                parents = slice(parents,0,parents.length - 1)
+            }
+            if suffix != "" { complex = true }
+        } else if text == "|" || token.at(2).present() {
+            complex = true
+        }
+    }
+    return false
+}
+
+export func logSearch(query: string) Json {
+    expr := trim(query)
+    if expr == "" { return Json {} }
+    regex := findMatches("^/(.+)/(i?)$","",expr).at(0)
+    if regex.present() {
+        pattern := regex.at(1).asText()
+        flags := regex.at(2).asText()
+        maxLength := limits().num("maxSearchLength")
+        if len(pattern) > maxLength { return Json { error: "Invalid regex: pattern must be at most " + maxLength + " characters" } }
+        if repeatedGroup(pattern) {
+            return Json { error: "Invalid regex: a repeated group containing a quantifier or alternation (e.g. `(a+)+`, `(a?){20}`, `(a|aa)*`) can backtrack catastrophically and is not supported" }
+        }
+        issue := patternError(pattern,flags)
+        if issue != "" { return Json { error: "Invalid regex: " + issue } }
+        return Json { pattern, flags }
+    }
+    var terms: Json[] = []
+    for token in findMatches("(-)?\"([^\"]*)\"|(-)?(\\S+)","",expr).list() {
+        quoted := token.at(2).present()
+        value := quoted ? token.at(2).asText() : token.at(4).asText()
+        negated := quoted ? token.at(1).present() : token.at(3).present()
+        if value != "" { terms.push(Json { value: toLower(value), negated }) }
+    }
+    return terms.length == 0 ? Json {} : Json { terms }
+}
+
+func testTerms(terms: Json[], text: string) bool {
+    line := toLower(text)
+    for term in terms {
+        if term.flag("negated") == contains(line,term.text("value")) { return false }
+    }
+    return true
+}
+
+export func visibleLines(search: Json, lines: Json[]) Json[] {
+    var visible: Json[] = []
+    if search.get("pattern").present() {
+        contents := map(lines,(line: Json) => line.text("text"))
+        for i in matchingIndices(search.text("pattern"),search.text("flags"),contents) {
+            visible.push(lines[i])
+        }
+        return visible
+    }
+    terms := search.rows("terms")
+    if terms.length == 0 { return lines }
+    for line in lines {
+        if testTerms(terms,line.text("text")) { visible.push(line) }
+    }
+    return visible
+}

@@ -1,0 +1,463 @@
+[
+  {
+    "id": "depot-project",
+    "description": "A Depot project: container builds run on its builders, in its region, against its layer cache.",
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "supportsMetrics": true,
+    "iconKey": "build",
+    "secretExportTemplates": [
+      {
+        "id": "depot-project",
+        "displayName": "Depot project",
+        "description": "DEPOT_PROJECT_ID for depot build and depot bake",
+        "entries": [
+          {
+            "envKey": "DEPOT_PROJECT_ID",
+            "outputKey": "projectId"
+          }
+        ]
+      }
+    ],
+    "displayName": "Project",
+    "pluralDisplayName": "Projects",
+    "fields": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "name",
+        "label": "Name",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "regionId",
+        "label": "Region",
+        "kind": "enum",
+        "required": true,
+        "enumValues": ["us-east-1", "eu-central-1"],
+        "description": "Where the project's builders and cache live. Changing it starts a cold cache."
+      },
+      {
+        "key": "hardware",
+        "label": "Builder Size",
+        "kind": "enum",
+        "required": false,
+        "enumValues": [
+          "default",
+          "4x4",
+          "4x8",
+          "8x8",
+          "8x16",
+          "16x32",
+          "32x64",
+          "64x128",
+          "96x192",
+          "192x384",
+          "384x768"
+        ],
+        "description": "vCPUs x GB of memory for each builder. default leaves Depot's choice."
+      },
+      {
+        "key": "cacheKeepGb",
+        "label": "Cache Size Limit (GB)",
+        "kind": "number",
+        "required": false,
+        "description": "Layer cache kept per architecture before the oldest entries are evicted."
+      },
+      {
+        "key": "cacheKeepDays",
+        "label": "Cache Retention (days)",
+        "kind": "number",
+        "required": false,
+        "description": "Cache entries unused for this many days are evicted. 0 keeps them."
+      },
+      {
+        "key": "organizationId",
+        "label": "Organization ID",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true,
+        "editable": false
+      },
+      {
+        "key": "builds30d",
+        "label": "Builds (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "buildMinutes30d",
+        "label": "Build Minutes (30 days)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      },
+      {
+        "key": "layerCacheGb",
+        "label": "Layer Cache Used (GB)",
+        "kind": "number",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "projectId",
+        "label": "Project ID",
+        "sensitive": false,
+        "description": "Pass as --project or DEPOT_PROJECT_ID to the depot CLI."
+      },
+      {
+        "key": "projectName",
+        "label": "Project Name",
+        "sensitive": false
+      },
+      {
+        "key": "registryRepository",
+        "label": "Registry Repository",
+        "sensitive": false,
+        "description": "Where depot build --save stores this project's images (registry.depot.dev/<project-id>), tagged by build ID."
+      }
+    ],
+    "dashboardPinnable": true
+  },
+  {
+    "id": "depot-build",
+    "description": "A recent container build, with its duration, outcome and how much of it Depot's cache served.",
+    "parentTypeId": "depot-project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "depot-project",
+        "label": "built in"
+      }
+    ],
+    "iconKey": "deployment",
+    "displayName": "Build",
+    "pluralDisplayName": "Builds",
+    "fields": [
+      {
+        "key": "buildId",
+        "label": "Build ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "status",
+        "label": "Status",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["running", "success", "failed", "error", "canceled", "unknown"]
+      },
+      {
+        "key": "createdAt",
+        "label": "Created",
+        "kind": "string",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "startedAt",
+        "label": "Started",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "finishedAt",
+        "label": "Finished",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "durationSeconds",
+        "label": "Duration (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "savedSeconds",
+        "label": "Time Saved by Cache (s)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "cachedSteps",
+        "label": "Cached Steps",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "totalSteps",
+        "label": "Total Steps",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "cacheHitRate",
+        "label": "Cache Hit Rate (%)",
+        "kind": "number",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "buildId",
+        "label": "Build ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "depot-token",
+    "description": "A token scoped to one project, for CI systems that cannot use an OIDC trust relationship. Its secret is only shown when it is created.",
+    "parentTypeId": "depot-project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "depot-project",
+        "label": "grants access to"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsUpdate": true,
+    "supportsDelete": true,
+    "iconKey": "key",
+    "secretExportTemplates": [
+      {
+        "id": "depot-token",
+        "displayName": "Depot token",
+        "description": "DEPOT_TOKEN for CI",
+        "entries": [
+          {
+            "envKey": "DEPOT_TOKEN",
+            "outputKey": "token"
+          }
+        ]
+      }
+    ],
+    "displayName": "Project Token",
+    "pluralDisplayName": "Project Tokens",
+    "fields": [
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "kind": "string",
+        "required": true,
+        "editable": false
+      },
+      {
+        "key": "description",
+        "label": "Description",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false,
+        "editable": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "tokenId",
+        "label": "Token ID",
+        "sensitive": false
+      },
+      {
+        "key": "token",
+        "label": "Token",
+        "sensitive": true,
+        "description": "Only available right after creation; Depot never returns it again."
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "depot-trust-policy",
+    "description": "An OIDC trust relationship that lets one CI repository or pipeline build in the project without a stored token.",
+    "parentTypeId": "depot-project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "depot-project",
+        "label": "trusted by"
+      }
+    ],
+    "supportsCreate": true,
+    "supportsDelete": true,
+    "iconKey": "shield",
+    "displayName": "Trust Relationship",
+    "pluralDisplayName": "Trust Relationships",
+    "fields": [
+      {
+        "key": "trustPolicyId",
+        "label": "Trust Policy ID",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "provider",
+        "label": "CI Provider",
+        "kind": "enum",
+        "required": true,
+        "showcase": true,
+        "enumValues": ["github", "circleci", "buildkite", "gitlab"]
+      },
+      {
+        "key": "subject",
+        "label": "Trusted Source",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "trustPolicyId",
+        "label": "Trust Policy ID",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "depot-registry-image",
+    "description": "An image tag stored in the project's Depot registry, counted against storage.",
+    "parentTypeId": "depot-project",
+    "dependsOn": [
+      {
+        "fieldKey": "projectId",
+        "targetTypeId": "depot-project",
+        "label": "stored in"
+      }
+    ],
+    "supportsDelete": true,
+    "iconKey": "image",
+    "displayName": "Registry Image",
+    "pluralDisplayName": "Registry Images",
+    "fields": [
+      {
+        "key": "tag",
+        "label": "Tag",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "digest",
+        "label": "Digest",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "pushedAt",
+        "label": "Pushed",
+        "kind": "string",
+        "required": false
+      },
+      {
+        "key": "sizeBytes",
+        "label": "Size (bytes)",
+        "kind": "number",
+        "required": false,
+        "showcase": true
+      },
+      {
+        "key": "projectId",
+        "label": "Project",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "imageRef",
+        "label": "Image Reference",
+        "sensitive": false
+      },
+      {
+        "key": "digest",
+        "label": "Digest",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": false
+  },
+  {
+    "id": "depot-actions-repo",
+    "description": "A repository whose GitHub Actions jobs ran on Depot runners this billing cycle, with minutes by workflow and runner.",
+    "supportsMetrics": true,
+    "iconKey": "git-branch",
+    "displayName": "GitHub Actions Repository",
+    "pluralDisplayName": "GitHub Actions Repositories",
+    "fields": [
+      {
+        "key": "repo",
+        "label": "Repository",
+        "kind": "string",
+        "required": true
+      },
+      {
+        "key": "jobs",
+        "label": "Jobs (cycle)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "minutesElapsed",
+        "label": "Elapsed Minutes (cycle)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "minutesBilled",
+        "label": "Billed Minutes (cycle)",
+        "kind": "number",
+        "required": false
+      },
+      {
+        "key": "cycleStart",
+        "label": "Cycle Start",
+        "kind": "string",
+        "required": false
+      }
+    ],
+    "outputs": [
+      {
+        "key": "repo",
+        "label": "Repository",
+        "sensitive": false
+      }
+    ],
+    "dashboardPinnable": true
+  }
+]

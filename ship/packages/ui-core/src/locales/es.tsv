@@ -1,0 +1,1839 @@
+(optional)	(opcional)
+> actions	> acciones
+API Keys	Claves de API
+APPS & TOOLS	APLICACIONES Y HERRAMIENTAS
+Access review	Revisión de acceso
+Account name	Nombre de la cuenta
+Accounts, resources and how they connect.	Cuentas, recursos y cómo se conectan.
+Across every app	En todas las aplicaciones
+Active	Activo
+Add	Agregar
+Add account	Añadir cuenta
+Add resource	Agregar recurso
+Add {provider} account	Añadir cuenta de {provider}
+Advanced options	Opciones avanzadas
+Agent Credentials	Credenciales de agente
+Agents	Agentes
+Agents and workflows.	Agentes y flujos de trabajo.
+Alerts	Alertas
+Alerts when a scheduled job stops checking in.	Alerta cuando una tarea programada deja de reportarse.
+Apps	Aplicaciones
+Ask one assistant that can use the tools of every app.	Consultar a un único asistente que puede usar las herramientas de todas las aplicaciones.
+Audit Log	Registro de auditoría
+Automation	Automatización
+Backups	Copias de seguridad
+Bastions	Bastiones
+Billing	Facturación
+Budget	Presupuesto
+CI	CI
+CI, environments and delivery metrics.	CI, entornos y métricas de entrega.
+Calendar	Calendario
+Cancel	Cancelar
+Canvases	Lienzos
+Certificates, domains, tokens and passwords that are running out.	Certificados, dominios, tokens y contraseñas a punto de caducar.
+Changes	Cambios
+Chat	Chat
+Checklists you run step by step.	Listas de verificación que se ejecutan paso a paso.
+Click to add a resource	Haz clic para agregar un recurso
+Click to add to this dashboard	Haz clic para agregar a este panel
+Coding agents running on cloud machines.	Agentes de programación que se ejecutan en máquinas en la nube.
+Comes from {provider}, where you sign in.	Proviene de {provider}, donde inicias sesión.
+Compliance	Cumplimiento
+Config as Code	Configuración como código
+Configure	Configurar
+Connected	Conectado
+Connected accounts	Cuentas conectadas
+Controls, the evidence for them and the gaps.	Controles, sus evidencias y las brechas.
+Copy	Copiar
+Cost graph	Gráfico de costos
+Cost graphs saved by name.	Gráficos de costos guardados por nombre.
+Cost reports the assistant builds from a description.	Informes de costos que el asistente genera a partir de una descripción.
+Costs	Costos
+Create dashboard	Crear panel
+Create organization	Crear organización
+Custom graph	Gráfico personalizado
+DNS only	Solo DNS
+Dashboard	Panel
+Dashboard name…	Nombre del panel…
+Dashboards	Paneles
+Declare an incident, follow its timeline and write the postmortem.	Declarar un incidente, seguir su cronología y redactar el análisis posterior.
+Default	Predeterminado
+Delete	Eliminar
+Delete account	Eliminar cuenta
+Delivery	Entrega
+Disabled	Deshabilitado
+Domains	Dominios
+Download PDF	Descargar PDF
+Each project's environment variables, committed as references.	Las variables de entorno de cada proyecto, confirmadas como referencias.
+Edit	Editar
+Email	Correo electrónico
+Enabled	Habilitado
+Engine	Motor
+Env diff	Diferencia de entorno
+Environment files	Archivos de entorno
+Environments	Entornos
+Every DNS zone and record, with takeover risks flagged.	Cada zona y registro DNS, con riesgos de adquisición indebida señalados.
+Every resource that appeared, changed or disappeared.	Cada recurso que apareció, cambió o desapareció.
+Everything that is wrong right now, readable from across the room.	Todo lo que falla en este momento, legible desde el otro lado de la sala.
+Everything tied to someone who is leaving, with a way to revoke each.	Todo lo vinculado a alguien que se va, con una forma de revocar cada cosa.
+Expiring	Por vencer
+External ID	ID externo
+Fan-out	Fan-out
+First name	Nombre
+Forecast	Previsión
+Freezes, expiries, scheduled runs and incidents on one calendar.	Congelaciones, vencimientos, ejecuciones programadas e incidentes en un solo calendario.
+General	General
+Graph	Gráfico
+Graphs, budgets and savings for your cloud spend.	Gráficos, presupuestos y ahorros del gasto en la nube.
+Heartbeats	Heartbeats
+Home	Inicio
+How close each account is to its provider limits.	Qué tan cerca está cada cuenta de los límites de su proveedor.
+How much of your clusters' cost bought capacity you used.	Qué parte del costo de los clústeres compró capacidad que se usó.
+How often, how fast and how safely you ship.	Con qué frecuencia, qué tan rápido y qué tan seguro se publica.
+How your resources are wired together, and what depends on what.	Cómo se conectan los recursos y qué depende de qué.
+ID	ID
+IaC	IaC
+Incident response	Respuesta a incidentes
+Incidents	Incidentes
+Incidents, status pages, runbooks and the calendar.	Incidentes, páginas de estado, runbooks y el calendario.
+Infrastructure	Infraestructura
+Install shell command	Instalar comando de shell
+Instance types and list prices compared across providers.	Tipos de instancia y precios de lista comparados entre proveedores.
+Invoices	Facturas
+Invoices for the cloud spend you bill on to customers.	Facturas del gasto en la nube que se traslada a los clientes.
+Just-in-time access	Acceso just-in-time
+Known vulnerabilities, next to what is running them.	Vulnerabilidades conocidas, junto a lo que las ejecuta.
+Kubernetes efficiency	Eficiencia de Kubernetes
+Language	Idioma
+Last 30 days	Últimos 30 días
+Last name	Apellido
+Last sign-in	Último inicio de sesión
+Last synced	Última sincronización
+Loading…	Cargando…
+Local	Local
+Local resources	Recursos locales
+Logs	Registros
+Logs from several resources in one searchable pane.	Registros de varios recursos en un único panel de búsqueda.
+Logs, alerts, probes and SLOs.	Registros, alertas, sondas y SLOs.
+Manage accounts	Gestionar cuentas
+Manual	Manual
+Member since	Miembro desde
+Migration estimates	Estimaciones de migración
+Needs a cloud organization	Requiere una organización en la nube
+No accounts connected yet.	Aún no hay cuentas conectadas.
+No cost data for this period	No hay datos de costos para este período
+No resources synced yet.	Aún no hay recursos sincronizados.
+Notifications	Notificaciones
+Objectives, error budgets and burn-rate alerts.	Objetivos, presupuestos de error y alertas de tasa de consumo.
+Observability	Observabilidad
+Offboarding	Baja de personal
+One command across many hosts, with the odd one out diffed.	Un comando en muchos hosts, mostrando las diferencias del que se desvía.
+Organization	Organización
+Organization ID	ID de organización
+Overview	Resumen
+Permanently delete your personal user account and revoke all active sessions.	Elimina permanentemente tu cuenta de usuario personal y revoca todas las sesiones activas.
+Pin resources, cost graphs, budgets and notes from any app to one grid.	Fijar recursos, gráficos de costos, presupuestos y notas de cualquier aplicación en una sola cuadrícula.
+Pinned	Fijado
+Pinned resource	Recurso fijado
+Pipelines on every push and pull request.	Pipelines en cada push y pull request.
+Posture	Postura
+Posture, vulnerabilities, compliance and access.	Postura, vulnerabilidades, cumplimiento y acceso.
+Price catalog	Catálogo de precios
+Probes	Sondas
+Profile	Perfil
+Protect your account with TOTP or passkey verification.	Protege tu cuenta con verificación TOTP o clave de acceso.
+Proxied	Con proxy
+Public pages that show the state of your probes.	Páginas públicas que muestran el estado de las sondas.
+Quantum readiness	Preparación cuántica
+Query monitors	Monitores de consulta
+Quotas	Cuotas
+Region	Región
+Reports	Informes
+Resource ID	ID del recurso
+Resource reports	Informes de recursos
+Resources grouped into the services you run, graded against your own bar.	Recursos agrupados en los servicios que se ejecutan, evaluados según un estándar propio.
+Resources will appear after the first sync.	Los recursos aparecerán después de la primera sincronización.
+Roles	Roles
+Roles granted for a set time, with an approver.	Roles concedidos por un tiempo determinado, con un aprobador.
+Run	Ejecutar
+Runbooks	Runbooks
+Running graph…	Ejecutando gráfico…
+SLOs	SLOs
+SSH Keys	Claves SSH
+Save	Guardar
+Save changes	Guardar cambios
+Saved tables of resources with the columns you choose.	Tablas guardadas de recursos con las columnas elegidas.
+Schedule delivery	Programar envío
+Scheduled SQL queries with a threshold and an alert.	Consultas SQL programadas con un umbral y una alerta.
+Scripts that act across all your accounts.	Scripts que actúan en todas las cuentas.
+Search apps and tools...	Buscar aplicaciones y herramientas…
+Search apps and tools…	Buscar aplicaciones y herramientas…
+Search plugins...	Buscar complementos…
+Search plugins…	Buscar complementos...
+Search sections or resources...	Buscar secciones o recursos...
+Security	Seguridad
+Security checks across your accounts, ranked by severity.	Comprobaciones de seguridad en todas las cuentas, ordenadas por gravedad.
+Select a cloud organization	Selecciona una organización en la nube
+Services	Servicios
+Set as organization default	Establecer como predeterminado de la organización
+Set as personal default	Establecer como predeterminado personal
+Settings	Configuración
+Share	Compartir
+Short-lived copies of an environment, made from a template.	Copias efímeras de un entorno, creadas a partir de una plantilla.
+Show	Mostrar
+Sign in to a cloud organization to use this app.	Iniciar sesión en una organización en la nube para usar esta aplicación.
+Sign in to a cloud organization to use this tool.	Inicia sesión en una organización en la nube para usar esta herramienta.
+Sign in to cloud	Iniciar sesión en la nube
+Sign out	Cerrar sesión
+Spend, budgets, reports and invoices.	Gasto, presupuestos, informes y facturas.
+Status pages	Páginas de estado
+Synced	Sincronizado
+Tag Policy	Política de etiquetas
+Team	Equipo
+The address you sign in with.	La dirección con la que inicias sesión.
+Threshold rules on the metrics we collect.	Reglas de umbral sobre las métricas recopiladas.
+Total	Total
+Trusted SSH Hosts	Hosts SSH de confianza
+Two accounts compared side by side.	Dos cuentas comparadas lado a lado.
+Two-factor authentication	Autenticación de dos factores
+Uptime and latency checks from outside your infrastructure.	Comprobaciones de disponibilidad y latencia desde fuera de la infraestructura.
+Usage	Uso
+Verified	Verificado
+Vulnerabilities	Vulnerabilidades
+Wallboard	Panel de pared
+What Terraform manages, what drifted and what it does not know about.	Lo que Terraform administra, lo que se desvió y lo que no conoce.
+What is recoverable, and how old the newest backup is.	Qué es recuperable y qué antigüedad tiene la copia de seguridad más reciente.
+What your services would cost on another provider.	Lo que costarían tus servicios en otro proveedor.
+Where RSA and elliptic-curve cryptography is used, most urgent first.	Dónde se usa criptografía RSA y de curva elíptica, lo más urgente primero.
+Who has access to what, with stale and unowned access flagged.	Quién tiene acceso a qué, con accesos obsoletos y sin propietario señalados.
+Workflows	Flujos de trabajo
+Your personal account. These settings follow you across every organization you belong to.	Tu cuenta personal. Esta configuración te acompaña en todas las organizaciones a las que perteneces.
+account	cuenta
+apps	aplicaciones
+changes	cambios
+down	baja
+failed	fallido
+members	miembros
+name	nombre
+of	de
+or enter credentials manually	o introduzca las credenciales manualmente
+pending	pendiente
+range	rango
+resource	recurso
+settings	ajustes
+team	equipo
+up	sube
+usage	uso
+used	usado
+↑↓ navigate	↑↓ navegar
+↵ open	↵ abrir
+⚠ Alert	⚠ Alerta
+The language of the app on this device. Anything not translated yet falls back to English.	El idioma de la app en este dispositivo. Todo lo que aún no esté traducido se mostrará en inglés.
+Search sections or resources...	Buscar secciones o recursos...
+Update credentials	Actualizar credenciales
+Export to Terraform	Exportar a Terraform
+Rename	Renombrar
+No resources synced yet.	Aún no hay recursos sincronizados.
+Resources will appear after the first sync.	Los recursos aparecerán después de la primera sincronización.
+EC2 Instance	Instancia de EC2
+EC2 Instances	Instancias de EC2
+Lambda Function	Función Lambda
+Lambda Functions	Funciones Lambda
+ECS Service	Servicio de ECS
+ECS Services	Servicios de ECS
+EKS Cluster	Clúster de EKS
+EKS Clusters	Clústeres de EKS
+App Runner Service	Servicio de App Runner
+App Runner Services	Servicios de App Runner
+Auto Scaling Group	Grupo de Auto Scaling
+Auto Scaling Groups	Grupos de Auto Scaling
+Batch Job Queue	Cola de trabajos por lotes
+Batch Job Queues	Colas de trabajos por lotes
+S3 Bucket	Bucket de S3
+S3 Buckets	Buckets de S3
+EBS Volume	Volumen de EBS
+EBS Volumes	Volúmenes de EBS
+EFS File System	Sistema de archivos EFS
+EFS File Systems	Sistemas de archivos EFS
+RDS Instance	Instancia de RDS
+RDS Instances	Instancias de RDS
+Aurora Cluster	Cluster de Aurora
+Aurora Clusters	Clusters de Aurora
+DynamoDB Table	Tabla de DynamoDB
+DynamoDB Tables	Tablas de DynamoDB
+ElastiCache Cluster	Clúster de ElastiCache
+ElastiCache Clusters	Clústeres de ElastiCache
+Redshift Cluster	Clúster de Redshift
+Redshift Clusters	Clústeres de Redshift
+OpenSearch Domain	Dominio de OpenSearch
+OpenSearch Domains	Dominios de OpenSearch
+Neptune Cluster	Cluster de Neptune
+Neptune Clusters	Clusters de Neptune
+DocumentDB Cluster	Clúster de DocumentDB
+DocumentDB Clusters	Clústeres de DocumentDB
+DB Subnet Group	Grupo de subredes de la base de datos
+DB Subnet Groups	Grupos de subredes de la base de datos
+Subnet	Subred
+Subnets	Subredes
+Route Table	Tabla de rutas
+Route Tables	Tablas de rutas
+Security Group	Grupo de seguridad
+Security Groups	Grupos de seguridad
+Load Balancer	Balanceador de carga
+Load Balancers	Balanceadores de carga
+Target Group	Grupo de destino
+Target Groups	Grupos de destino
+Route 53 Hosted Zone	Zona alojada de Route 53
+Route 53 Hosted Zones	Zonas alojadas de Route 53
+Route 53 Record	Registro de Route 53
+Route 53 Records	Registros de Route 53
+CloudFront Distribution	Distribución de CloudFront
+CloudFront Distributions	Distribuciones de CloudFront
+Internet Gateway	Puerta de enlace de Internet
+Internet Gateways	Puertas de enlace de Internet
+SQS Queue	Cola de SQS
+SQS Queues	Colas de SQS
+SNS Topic	Tema de SNS
+SNS Topics	Temas de SNS
+EventBridge Rule	Regla de EventBridge
+EventBridge Rules	Reglas de EventBridge
+Kinesis Stream	Stream de Kinesis
+Kinesis Streams	Streams de Kinesis
+MSK Cluster	Cluster de MSK
+MSK Clusters	Clusters de MSK
+MQ Broker	Broker de MQ
+MQ Brokers	Brokers de MQ
+ECR Repository	Repositorio de ECR
+ECR Repositories	Repositorios de ECR
+IAM User	Usuario de IAM
+IAM Users	Usuarios de IAM
+IAM Role	Rol de IAM
+IAM Roles	Roles de IAM
+Secret	Secreto
+Secrets	Secretos
+SSM Parameter	Parámetro de SSM
+SSM Parameters	Parámetros de SSM
+ACM Certificate	Certificado ACM
+ACM Certificates	Certificados ACM
+WAF Web ACL	ACL web de WAF
+WAF Web ACLs	ACLs web de WAF
+CodeBuild Project	Proyecto de CodeBuild
+CodeBuild Projects	Proyectos de CodeBuild
+CloudFormation Stack	Stack de CloudFormation
+CloudFormation Stacks	Stacks de CloudFormation
+CloudWatch Alarm	Alarma de CloudWatch
+CloudWatch Alarms	Alarmas de CloudWatch
+CloudWatch Log Group	Grupo de registros de CloudWatch
+CloudWatch Log Groups	Grupos de registros de CloudWatch
+Glue Database	Base de datos de Glue
+Glue Databases	Bases de datos de Glue
+CloudTrail Trail	Trail de CloudTrail
+CloudTrail Trails	Trails de CloudTrail
+SageMaker Endpoint	Endpoint de SageMaker
+SageMaker Endpoints	Endpoints de SageMaker
+Bedrock Model	Modelo de Bedrock
+Bedrock Models	Modelos de Bedrock
+Route 53 Health Check	Comprobación de estado de Route 53
+Route 53 Health Checks	Comprobaciones de estado de Route 53
+Cognito User Pool	Grupo de usuarios de Cognito
+Cognito User Pools	Grupos de usuarios de Cognito
+Backup Vault	Bóveda de copias de seguridad
+Backup Vaults	Bóvedas de copias de seguridad
+KMS Key	Clave de KMS
+KMS Keys	Claves de KMS
+EC2 Key Pair	Par de claves de EC2
+EC2 Key Pairs	Pares de claves de EC2
+IAM Server Certificate	Certificado de servidor de IAM
+IAM Server Certificates	Certificados de servidor de IAM
+Transfer Family Server	Servidor de Transfer Family
+Transfer Family Servers	Servidores de Transfer Family
+API Gateway Custom Domain	Dominio personalizado de API Gateway
+API Gateway Custom Domains	Dominios personalizados de API Gateway
+Zone	Zona
+Zones	Zonas
+DNS Record	Registro DNS
+DNS Records	Registros DNS
+R2 Bucket	Bucket de R2
+R2 Buckets	Buckets de R2
+KV Namespace	Namespace de KV
+KV Namespaces	Namespaces de KV
+D1 Database	Base de datos D1
+D1 Databases	Bases de datos D1
+Queue	Cola
+Queues	Colas
+Tunnel	Túnel
+Tunnels	Túneles
+SSL Certificate	Certificado SSL
+SSL Certificates	Certificados SSL
+Page Rule	Regla de página
+Page Rules	Reglas de página
+WAF Custom Rule	Regla personalizada de WAF
+WAF Custom Rules	Reglas personalizadas de WAF
+Access Application	Aplicación de acceso
+Access Applications	Aplicaciones de acceso
+Access Policy	Política de acceso
+Access Policies	Políticas de acceso
+Worker Route	Ruta del Worker
+Worker Routes	Rutas del Worker
+Custom Hostname	Nombre de host personalizado
+Custom Hostnames	Nombres de host personalizados
+Hyperdrive Configs	Configuraciones de Hyperdrive
+Email Routing Rule	Regla de enrutamiento de correo electrónico
+Email Routing Rules	Reglas de enrutamiento de correo electrónico
+Waiting Room	Sala de espera
+Waiting Rooms	Salas de espera
+Spectrum Application	Aplicación de Spectrum
+Spectrum Applications	Aplicaciones de Spectrum
+Logpush Job	Job de Logpush
+Logpush Jobs	Jobs de Logpush
+Workers AI Model	Modelo de Workers AI
+Workers AI Models	Modelos de Workers AI
+Rate Limiting Rule	Regla de limitación de tasa
+Rate Limiting Rules	Reglas de limitación de tasa
+Redirect Rule	Regla de redirección
+Redirect Rules	Reglas de redirección
+Cache Rule	Regla de caché
+Cache Rules	Reglas de caché
+IP Access Rule	Regla de acceso IP
+IP Access Rules	Reglas de acceso IP
+Turnstile Widget	Widget de Turnstile
+Turnstile Widgets	Widgets de Turnstile
+Health Check	Verificación de estado
+Health Checks	Verificaciones de estado
+Notification Policy	Política de notificación
+Notification Policies	Políticas de notificación
+Vectorize Index	Índice de Vectorize
+Vectorize Indexes	Índices de Vectorize
+Durable Object Namespace	Espacio de nombres de Durable Object
+Durable Object Namespaces	Espacios de nombres de Durable Object
+Workflow	Flujo de trabajo
+Workflows	Flujos de trabajo
+Secrets Store Secret	Secreto de Secrets Store
+Secrets Store Secrets	Secretos de Secrets Store
+Analytics Engine Dataset	Conjunto de datos de Analytics Engine
+Analytics Engine Datasets	Conjuntos de datos de Analytics Engine
+Project	Proyecto
+Projects	Proyectos
+DOKS Cluster	Clúster de DOKS
+DOKS Clusters	Clústeres de DOKS
+Managed Database	Base de datos administrada
+Managed Databases	Bases de datos administradas
+Database user	Usuario de la base de datos
+DB Users	Usuarios de la base de datos
+Spaces Bucket	Bucket de Spaces
+Spaces Buckets	Buckets de Spaces
+Container Registry	Registro de contenedores
+Container Registries	Registros de contenedores
+Domain	Dominio
+Domains	Dominios
+Volume	Volumen
+Volumes	Volúmenes
+Reserved IP	IP reservada
+Reserved IPs	IPs reservadas
+Certificate	Certificado
+Certificates	Certificados
+CDN Endpoint	Endpoint CDN
+CDN Endpoints	Endpoints CDN
+App	Aplicación
+Apps	Aplicaciones
+Autoscale Pool	Grupo de autoescalado
+Autoscale Pools	Grupos de autoescalado
+Uptime Check	Comprobación de disponibilidad
+Uptime Checks	Comprobaciones de disponibilidad
+Snapshot	Instantánea
+Snapshots	Instantáneas
+Image	Imagen
+Images	Imágenes
+NFS Share	Recurso compartido NFS
+NFS Shares	Recursos compartidos NFS
+Agent	Agente
+Agents	Agentes
+Knowledge Base	Base de conocimiento
+Knowledge Bases	Bases de conocimiento
+Inference Router	Enrutador de inferencia
+Inference Routers	Enrutadores de inferencia
+Dedicated Inference	Inferencia dedicada
+Dedicated Inferences	Inferencias dedicadas
+Batch Inference Job	Trabajo de inferencia por lotes
+Batch Inference Jobs	Trabajos de inferencia por lotes
+Model API Key	Clave de API del modelo
+Model API Keys	Claves de API del modelo
+Endpoint Access Key	Clave de acceso del endpoint
+Endpoint Access Keys	Claves de acceso del endpoint
+Container	Contenedor
+Containers	Contenedores
+Network	Red
+Networks	Redes
+VM Instance	Instancia de VM
+VM Instances	Instancias de VM
+Persistent Disk	Disco persistente
+Persistent Disks	Discos persistentes
+Instance Template	Plantilla de instancia
+Instance Templates	Plantillas de instancia
+Instance Group	Grupo de instancias
+Instance Groups	Grupos de instancias
+GKE Cluster	Clúster de GKE
+GKE Clusters	Clústeres de GKE
+Cloud SQL Instance	Instancia de Cloud SQL
+Cloud SQL Instances	Instancias de Cloud SQL
+Spanner Instance	Instancia de Spanner
+Spanner Instances	Instancias de Spanner
+Spanner Database	Base de datos de Spanner
+Databases	Bases de datos
+Spanner Backup	Copia de seguridad de Spanner
+Backups	Copias de seguridad
+Bigtable Instance	Instancia de Bigtable
+Bigtable Instances	Instancias de Bigtable
+Firestore Database	Base de datos Firestore
+Firestore Databases	Bases de datos Firestore
+Memorystore Redis Instances	Instancias de Memorystore Redis
+Memorystore Valkey Instances	Instancias de Memorystore Valkey
+AlloyDB Cluster	Clúster de AlloyDB
+AlloyDB Clusters	Clústeres de AlloyDB
+AlloyDB Instance	Instancia de AlloyDB
+AlloyDB Instances	Instancias de AlloyDB
+Cloud Storage Bucket	Bucket de Cloud Storage
+Cloud Storage Buckets	Buckets de Cloud Storage
+Filestore Instance	Instancia de Filestore
+Filestore Instances	Instancias de Filestore
+Pub/Sub Topic	Tema de Pub/Sub
+Pub/Sub Topics	Temas de Pub/Sub
+Pub/Sub Subscription	Suscripción de Pub/Sub
+Pub/Sub Subscriptions	Suscripciones de Pub/Sub
+Cloud Run Service	Servicio de Cloud Run
+Cloud Run Services	Servicios de Cloud Run
+App Engine Service	Servicio de App Engine
+App Engine Services	Servicios de App Engine
+VPC Network	Red VPC
+VPC Networks	Redes VPC
+Static IP	IP estática
+Static IPs	IPs estáticas
+Cloud Armor Policy	Política de Cloud Armor
+Cloud Armor Policies	Políticas de Cloud Armor
+Backend Service	Servicio de backend
+Backend Services	Servicios de backend
+Forwarding Rule	Regla de reenvío
+Forwarding Rules	Reglas de reenvío
+SSL Policy	Política SSL
+SSL Policies	Políticas SSL
+Certificate Manager Certificate	Certificado de Certificate Manager
+Certificate Manager Certificates	Certificados de Certificate Manager
+CA Pool	Pool de CA
+CA Pools	Pools de CA
+Certificate Authority	Entidad de certificación
+Certificate Authorities	Autoridades de certificación
+Cloud DNS Zone	Zona de Cloud DNS
+Cloud DNS Zones	Zonas de Cloud DNS
+DNS Record Set	Conjunto de registros DNS
+DNS Record Sets	Conjuntos de registros DNS
+BigQuery Dataset	Dataset de BigQuery
+BigQuery Datasets	Datasets de BigQuery
+BigQuery Table	Tabla de BigQuery
+Tables	Tablas
+Dataflow Job	Trabajo de Dataflow
+Dataflow Jobs	Trabajos de Dataflow
+Cloud Build Trigger	Activador de Cloud Build
+Cloud Build Triggers	Activadores de Cloud Build
+Cloud Deploy Pipeline	Pipeline de Cloud Deploy
+Cloud Deploy Pipelines	Pipelines de Cloud Deploy
+Cloud Scheduler Job	Trabajo de Cloud Scheduler
+Cloud Scheduler Jobs	Trabajos de Cloud Scheduler
+Cloud Tasks Queue	Cola de Cloud Tasks
+Cloud Tasks Queues	Colas de Cloud Tasks
+Composer Environment	Entorno de Composer
+Composer Environments	Entornos de Composer
+Vertex AI Endpoint	Endpoint de Vertex AI
+Vertex AI Endpoints	Endpoints de Vertex AI
+Gemini Model	Modelo Gemini
+Gemini Models	Modelos Gemini
+Artifact Registry Repository	Repositorio de Artifact Registry
+Artifact Registry Repositories	Repositorios de Artifact Registry
+Service Account	Cuenta de servicio
+Service Accounts	Cuentas de servicio
+Secret Manager Secret	Secreto de Secret Manager
+Secret Manager Secrets	Secretos de Secret Manager
+KMS Key Ring	Anillo de claves de KMS
+KMS Key Rings	Anillos de claves de KMS
+Log Sink	Receptor de registros
+Log Sinks	Receptores de registros
+Alert Policy	Política de alertas
+Alert Policies	Políticas de alertas
+Server	Servidor
+Servers	Servidores
+Floating IP	IP flotante
+Floating IPs	IP flotantes
+Primary IP	IP principal
+Primary IPs	IPs principales
+SSH Key	Clave SSH
+SSH Keys	Claves SSH
+Placement Group	Grupo de ubicación
+Placement Groups	Grupos de ubicación
+DNS Zone	Zona DNS
+DNS Zones	Zonas DNS
+Storage Boxs	Storage Boxes
+Kafka Cluster	Clúster de Kafka
+Kafka Clusters	Clústeres de Kafka
+Topic	Tema
+Topics	Temas
+Consumer Group	Grupo de consumidores
+Consumer Groups	Grupos de consumidores
+Kubernetes Cluster	Clúster de Kubernetes
+Kubernetes Clusters	Clústeres de Kubernetes
+Node	Nodo
+Nodes	Nodos
+Deployment	Despliegue
+Deployments	Despliegues
+Service	Servicio
+Services	Servicios
+Job	Trabajo
+Jobs	Trabajos
+Node Pool	Grupo de nodos
+Node Pools	Pools de nodos
+Billing Account	Cuenta de facturación
+Billing Accounts	Cuentas de facturación
+Invoice	Factura
+Invoices	Facturas
+Memcached Instance	Instancia de Memcached
+Memcached Instances	Instancias de Memcached
+MongoDB Database	Base de datos de MongoDB
+MongoDB Databases	Bases de datos de MongoDB
+Organization	Organización
+Organizations	Organizaciones
+Flex Cluster	Clúster Flex
+Flex Clusters	Clústeres Flex
+Database User	Usuario de base de datos
+Database Users	Usuarios de base de datos
+IP Access List Entry	Entrada de la lista de acceso IP
+IP Access List	Lista de acceso por IP
+Backup Snapshot	Instantánea de copia de seguridad
+Backup Snapshots	Instantáneas de copia de seguridad
+Backup Policy	Política de copias de seguridad
+Backup Policies	Políticas de copia de seguridad
+Alert	Alerta
+Alerts	Alertas
+Alert Configuration	Configuración de alerta
+Alert Configurations	Configuraciones de alerta
+Search Index	Índice de búsqueda
+Search Indexes	Índices de búsqueda
+Online Archive	Archivo en línea
+Online Archives	Archivos en línea
+Private Endpoint Service	Servicio de endpoint privado
+Private Endpoint Services	Servicios de endpoint privado
+MySQL Database	Base de datos de MySQL
+MySQL Databases	Bases de datos de MySQL
+SQL Server Database	Base de datos de SQL Server
+SQL Server Databases	Bases de datos de SQL Server
+Branch	Rama
+Branches	Ramas
+Database	Base de datos
+Role	Rol
+Data API	API de datos
+Data APIs	APIs de datos
+Credential	Credencial
+Credentials	Credenciales
+Function	Función
+Functions	Funciones
+Auth	Autenticación
+OAuth Provider	Proveedor de OAuth
+OAuth Providers	Proveedores de OAuth
+Trusted Domain	Dominio de confianza
+Trusted Domains	Dominios de confianza
+APM Application	Aplicación APM
+APM Applications	Aplicaciones APM
+Browser Application	Aplicación de navegador
+Browser Applications	Aplicaciones de navegador
+Synthetic Monitor	Monitor synthetic
+Synthetic Monitors	Monitores synthetic
+Dashboard	Panel
+Dashboards	Paneles
+Workload	Carga de trabajo
+Alert Condition	Condición de alerta
+Alert Conditions	Condiciones de alerta
+Customer	Cliente
+Customers	Clientes
+Billable Metric	Métrica facturable
+Billable Metrics	Métricas facturables
+Tenancy	Tenencia
+Compartment	Compartimento
+Compartments	Compartimentos
+Compute Instance	Instancia de Compute
+Compute Instances	Instancias de Compute
+Boot Volume	Volumen de arranque
+Boot Volumes	Volúmenes de arranque
+Block Volume	Volumen en bloque
+Block Volumes	Volúmenes en bloque
+Security List	Lista de seguridad
+Security Lists	Listas de seguridad
+OKE Cluster	Clúster de OKE
+OKE Clusters	Clústeres de OKE
+Budget	Presupuesto
+Budgets	Presupuestos
+Budget Alert Rule	Regla de alerta de presupuesto
+Budget Alert Rules	Reglas de alerta de presupuesto
+Managed Kubernetes	Kubernetes administrado
+Object Storage Bucket	Bucket de almacenamiento de objetos
+Object Storage Buckets	Buckets de almacenamiento de objetos
+Private Network	Red privada
+Private Networks	Redes privadas
+Gateway	Puerta de enlace
+Gateways	Puertas de enlace
+Public Cloud Load Balancer	Balanceador de carga de Public Cloud
+Public Cloud Load Balancers	Balanceadores de carga de Public Cloud
+Volume Snapshot	Instantánea de volumen
+Volume Snapshots	Instantáneas de volumen
+PostgreSQL Database	Base de datos de PostgreSQL
+PostgreSQL Databases	Bases de datos de PostgreSQL
+Schema	Esquema
+Schemas	Esquemas
+Redis Instance	Instancia de Redis
+Redis Instances	Instancias de Redis
+Kapsule Cluster	Clúster Kapsule
+Kapsule Clusters	Clústeres Kapsule
+Flexible IP	IP flexible
+Flexible IPs	IP flexibles
+Serverless Container	Contenedor sin servidor
+Serverless Containers	Contenedores sin servidor
+Serverless Function	Función sin servidor
+Serverless Functions	Funciones sin servidor
+Registry Namespace	Namespace del registro
+Registry Namespaces	Namespaces del registro
+Team	Equipo
+Teams	Equipos
+Release	Lanzamiento
+Releases	Versiones
+Client Key (DSN)	Clave de cliente (DSN)
+Client Keys (DSN)	Claves de cliente (DSN)
+Monitors	Monitores
+Cron Monitor	Monitor cron
+Cron Monitors	Monitores cron
+Uptime Monitor	Monitor de disponibilidad
+Uptime Monitors	Monitores de disponibilidad
+SSH Server	Servidor SSH
+SSH Servers	Servidores SSH
+Device	Dispositivo
+Devices	Dispositivos
+User	Usuario
+Users	Usuarios
+User invite	Invitación de usuario
+User invites	Invitaciones de usuario
+Key	Clave
+Keys	Claves
+Posture integration	Integración de postura
+Posture integrations	Integraciones de postura
+Cluster Policy	Política del cluster
+Cluster Policies	Políticas del cluster
+Node Type	Tipo de nodo
+Node Types	Tipos de nodo
+Workspace Object	Objeto del espacio de trabajo
+Workspace Objects	Objetos del espacio de trabajo
+Git Folder	Carpeta de Git
+Git Folders	Carpetas de Git
+AI/BI Dashboard	Panel AI/BI
+AI/BI Dashboards	Paneles AI/BI
+SQL Query	Consulta SQL
+SQL Queries	Consultas SQL
+Catalog	Catálogo
+Catalogs	Catálogos
+Table	Tabla
+Registered Model	Modelo registrado
+Registered Models	Modelos registrados
+Model Version	Versión del modelo
+Model Versions	Versiones del modelo
+Model Serving Endpoint	Endpoint de Model Serving
+Model Serving Endpoints	Endpoints de Model Serving
+Vector Search Endpoint	Endpoint de Vector Search
+Vector Search Endpoints	Endpoints de Vector Search
+Vector Search Index	Índice de Vector Search
+Vector Search Indexes	Índices de Vector Search
+Secret Scope	Ámbito del secreto
+Secret Scopes	Ámbitos del secreto
+Lakebase Project	Proyecto de Lakebase
+Lakebase Projects	Proyectos de Lakebase
+Lakebase Branch	Rama de Lakebase
+Lakebase Branches	Ramas de Lakebase
+Account	Cuenta
+Accounts	Cuentas
+Resource Monitor	Monitor de recursos
+Resource Monitors	Monitores de recursos
+Task	Tarea
+Tasks	Tareas
+Dynamic Table	Tabla dinámica
+Dynamic Tables	Tablas dinámicas
+Project Token	Token de proyecto
+Project Tokens	Tokens de proyecto
+Trust Relationship	Relación de confianza
+Trust Relationships	Relaciones de confianza
+Registry Image	Imagen del registro
+Registry Images	Imágenes del registro
+GitHub Actions Repository	Repositorio de GitHub Actions
+GitHub Actions Repositories	Repositorios de GitHub Actions
+CKS Cluster	Clúster CKS
+CKS Clusters	Clústeres CKS
+Instance Type	Tipo de instancia
+Instance Types	Tipos de instancia
+Object Storage Access Key	Clave de acceso de Object Storage
+Object Storage Access Keys	Claves de acceso de Object Storage
+Group	Grupo
+Groups	Grupos
+Database Instance	Instancia de base de datos
+Database Instances	Instancias de base de datos
+Location	Ubicación
+Locations	Ubicaciones
+API Token	Token de API
+API Tokens	Tokens de API
+Organization Member	Miembro de la organización
+Organization Members	Miembros de la organización
+Organization Invite	Invitación de organización
+Organization Invites	Invitaciones de organización
+Password	Contraseña
+Passwords	Contraseñas
+Postgres Role	Rol de Postgres
+Postgres Roles	Roles de Postgres
+Deploy Request	Solicitud de despliegue
+Deploy Requests	Solicitudes de despliegue
+Backup	Copia de seguridad
+Subscription	Suscripción
+Subscriptions	Suscripciones
+Private Service Connect Endpoint	Endpoint de Private Service Connect
+Private Service Connect Endpoints	Endpoints de Private Service Connect
+ACL Rule	Regla ACL
+ACL Rules	Reglas ACL
+ACL Role	Rol ACL
+ACL Roles	Roles ACL
+ACL User	Usuario ACL
+ACL Users	Usuarios ACL
+Cloud Account	Cuenta en la nube
+Cloud Accounts	Cuentas en la nube
+Resource Group	Grupo de recursos
+Resource Groups	Grupos de recursos
+Virtual Machine	Máquina virtual
+Virtual Machines	Máquinas virtuales
+Managed Disk	Disco administrado
+Managed Disks	Discos administrados
+Virtual Network	Red virtual
+Virtual Networks	Redes virtuales
+AKS Cluster	Clúster de AKS
+AKS Clusters	Clústeres de AKS
+SQL Database	Base de datos SQL
+SQL Databases	Bases de datos SQL
+Cosmos DB Account	Cuenta de Cosmos DB
+Cosmos DB Accounts	Cuentas de Cosmos DB
+Storage Account	Cuenta de almacenamiento
+Storage Accounts	Cuentas de almacenamiento
+App Service Plan	Plan de App Service
+App Service Plans	Planes de App Service
+Container Instance	Instancia de contenedor
+Container Instances	Instancias de contenedor
+Redis Cache	Caché de Redis
+Redis Caches	Cachés de Redis
+Service Bus Namespace	Espacio de nombres de Service Bus
+Service Bus Namespaces	Espacios de nombres de Service Bus
+Private DNS Zone	Zona DNS privada
+Private DNS Zones	Zonas DNS privadas
+Network Security Group	Grupo de seguridad de red
+Network Security Groups	Grupos de seguridad de red
+Public IP Address	Dirección IP pública
+Public IP Addresses	Direcciones IP públicas
+Event Hub Namespace	Espacio de nombres de Event Hub
+Event Hub Namespaces	Espacios de nombres de Event Hub
+Managed Identity	Identidad administrada
+Managed Identities	Identidades administradas
+App Registration	Registro de aplicaciones
+App Registrations	Registros de aplicaciones
+Container Apps Environment	Entorno de Container Apps
+Container Apps Environments	Entornos de Container Apps
+Container Apps Job	Job de Container Apps
+Container Apps Jobs	Jobs de Container Apps
+AI Services Account	Cuenta de AI Services
+AI Services Accounts	Cuentas de AI Services
+Key Vault Key	Clave de Key Vault
+Key Vault Keys	Claves de Key Vault
+Front Door Profile	Perfil de Front Door
+Front Door Profiles	Perfiles de Front Door
+Front Door Endpoint	Endpoint de Front Door
+Front Door Endpoints	Endpoints de Front Door
+Front Door Custom Domain	Dominio personalizado de Front Door
+Front Door Custom Domains	Dominios personalizados de Front Door
+Machine	Máquina
+Machines	Máquinas
+IP Allocation	Asignación de IP
+IP Allocations	Asignaciones de IP
+Copilot Seat	Puesto de Copilot
+Copilot Seats	Puestos de Copilot
+Larger Runner	Runner más grande
+Larger Runners	Runners más grandes
+Self-Hosted Runner	Runner autoalojado
+Self-Hosted Runners	Runners autoalojados
+Actions Cache	Caché de Actions
+Actions Caches	Cachés de Actions
+Cost Center	Centro de costes
+Cost Centers	Centros de costes
+Deploy Key	Deploy key
+Deploy Keys	Deploy keys
+Member SSH Key	Clave SSH de miembro
+Member SSH Keys	Claves SSH de miembros
+Environment Variable	Variable de entorno
+Environment Variables	Variables de entorno
+Site	Sitio
+Sites	Sitios
+Deploy	Despliegue
+Deploys	Despliegues
+Form	Formulario
+Forms	Formularios
+Build Hook	Hook de compilación
+Build Hooks	Hooks de compilación
+Deploy Notification	Notificación de despliegue
+Deploy Notifications	Notificaciones de despliegue
+Product Environment	Entorno de producto
+Product Environments	Entornos de producto
+Folder	Carpeta
+Folders	Carpetas
+Media Asset	Recurso multimedia
+Media Assets	Recursos multimedia
+Upload Preset	Preset de carga
+Upload Presets	Presets de carga
+Transformation	Transformación
+Transformations	Transformaciones
+Upload Mapping	Cargar mapeo
+Upload Mappings	Cargar mapeos
+Webhook Notification	Notificación por webhook
+Webhook Notifications	Notificaciones por webhook
+Context	Contexto
+Contexts	Contextos
+Context Variable	Variable de contexto
+Context Variables	Variables de contexto
+Project Variable	Variable de proyecto
+Project Variables	Variables de proyecto
+Schedule	Programación
+Schedules	Programaciones
+Runner Resource Class	Clase de recurso de runner
+Runner Resource Classes	Clases de recurso de runner
+API Key	Clave de API
+API Keys	Claves de API
+Member	Miembro
+Members	Miembros
+Disk	Disco
+Disks	Discos
+VPC Subnet	Subred de VPC
+VPC Subnets	Subredes de VPC
+Reservation	Reserva
+Reservations	Reservas
+Model	Modelo
+Models	Modelos
+Environment	Entorno
+Environments	Entornos
+Training Project	Proyecto de entrenamiento
+Training Projects	Proyectos de entrenamiento
+Training Job	Trabajo de entrenamiento
+Training Jobs	Trabajos de entrenamiento
+OpenSearch Cluster	Cluster de OpenSearch
+OpenSearch Clusters	Clusters de OpenSearch
+Traffic Filter	Filtro de tráfico
+Traffic Filters	Filtros de tráfico
+Serverless Traffic Filter	Filtro de tráfico serverless
+Serverless Traffic Filters	Filtros de tráfico serverless
+Extension	Extensión
+Extensions	Extensiones
+Message Batch	Lote de mensajes
+Message Batches	Lotes de mensajes
+File	Archivo
+Files	Archivos
+Workspace	Espacio de trabajo
+Workspaces	Espacios de trabajo
+Workspace Member	Miembro del espacio de trabajo
+Workspace Members	Miembros del espacio de trabajo
+Invite	Invitar
+Invites	Invitaciones
+Rate Limit	Límite de tasa
+Rate Limits	Límites de tasa
+Clouds	Nubes
+Compute Config	Configuración de cómputo
+Compute Configs	Configuraciones de cómputo
+Transcript	Transcripción
+Transcripts	Transcripciones
+Agent Session	Sesión del agente
+Agent Sessions	Sesiones del agente
+Webhook Subscription	Suscripción a webhook
+Webhook Subscriptions	Suscripciones a webhook
+LLM Gateway Model	Modelo de LLM Gateway
+LLM Gateway Models	Modelos de LLM Gateway
+Voice	Voz
+Voices	Voces
+Pronunciation Dictionary	Diccionario de pronunciación
+Pronunciation Dictionaries	Diccionarios de pronunciación
+Phone Number	Número de teléfono
+Phone Numbers	Números de teléfono
+Dataset	Conjunto de datos
+Datasets	Conjuntos de datos
+Fine-tuned Model	Modelo ajustado
+Fine-tuned Models	Modelos ajustados
+Embed Job	Trabajo de embedding
+Embed Jobs	Trabajos de embedding
+Batch	Lote
+Batches	Lotes
+TCO Policy	Política de TCO
+TCO Policies	Políticas de TCO
+Parsing Rule Group	Grupo de reglas de análisis
+Parsing Rule Groups	Grupos de reglas de análisis
+Enrichment	Enriquecimiento
+Enrichments	Enriquecimientos
+Custom Enrichment	Enriquecimiento personalizado
+Custom Enrichments	Enriquecimientos personalizados
+Outbound Webhook	Webhook saliente
+Outbound Webhooks	Webhooks salientes
+Quota Rule	Regla de cuota
+Quota Rules	Reglas de cuota
+Events2Metrics Rule	Regla de Events2Metrics
+Events2Metrics Rules	Reglas de Events2Metrics
+Team Member	Miembro del equipo
+Team Members	Miembros del equipo
+Billing Group	Grupo de facturación
+Billing Groups	Grupos de facturación
+Member Group	Grupo de miembros
+Member Groups	Grupos de miembros
+Repository Blocklist	Lista de bloqueo de repositorios
+Repository Blocklists	Listas de bloqueo de repositorios
+Downtime	Inactividad programada
+Downtimes	Inactividades programadas
+Synthetic Test	Test Synthetic
+Synthetic Tests	Tests Synthetic
+Application Key	Clave de aplicación
+Application Keys	Claves de aplicación
+Balance	Saldo
+Balances	Saldos
+Agent Configuration	Configuración del agente
+Agent Configurations	Configuraciones del agente
+Agent Variable	Variable del agente
+Agent Variables	Variables del agente
+Purchase	Compra
+Purchases	Compras
+Distribution Credential	Credencial de distribución
+Distribution Credentials	Credenciales de distribución
+Session	Sesión
+Sessions	Sesiones
+Knowledge Note	Nota de conocimiento
+Knowledge Notes	Notas de conocimiento
+Automation	Automatización
+Automations	Automatizaciones
+History Item	Elemento del historial
+History Items	Elementos del historial
+Knowledge Base Document	Documento de la base de conocimiento
+Knowledge Base Documents	Documentos de la base de conocimiento
+Service Version	Versión del servicio
+Service Versions	Versiones del servicio
+Logging Endpoint	Endpoint de logging
+Logging Endpoints	Endpoints de logging
+TLS Certificate	Certificado TLS
+TLS Certificates	Certificados TLS
+TLS Subscription	Suscripción TLS
+TLS Subscriptions	Suscripciones TLS
+Router	Enrutador
+Deployed Model	Modelo desplegado
+Deployed Models	Modelos desplegados
+Fine-Tuning Job	Trabajo de ajuste fino
+Fine-Tuning Jobs	Trabajos de ajuste fino
+DPO Job	Job de DPO
+DPO Jobs	Jobs de DPO
+Quota	Cuota
+Quotas	Cuotas
+Connector	Conector
+Connectors	Conectores
+Flink Compute Pool	Pool de cómputo de Flink
+Flink Compute Pools	Pools de cómputo de Flink
+ksqlDB Cluster	Clúster de ksqlDB
+ksqlDB Clusters	Clústeres de ksqlDB
+Private Network Connection	Conexión de red privada
+Private Network Connections	Conexiones de red privada
+Encryption Key	Clave de cifrado
+Encryption Keys	Claves de cifrado
+Tuned Model	Modelo ajustado
+Tuned Models	Modelos ajustados
+Cached Content	Contenido en caché
+Cached Contents	Contenidos en caché
+File Search Store	Almacén de búsqueda de archivos
+File Search Stores	Almacenes de búsqueda de archivos
+File Search Document	Documento de búsqueda de archivos
+File Search Documents	Documentos de búsqueda de archivos
+Transcription	Transcripción
+Transcriptions	Transcripciones
+Live Session	Sesión en vivo
+Live Sessions	Sesiones en vivo
+Installed Plugin	Plugin instalado
+Installed Plugins	Plugins instalados
+Access Policy Token	Token de política de acceso
+Access Policy Tokens	Tokens de política de acceso
+Alert Rule	Regla de alerta
+Alert Rules	Reglas de alerta
+Contact Point	Punto de contacto
+Contact Points	Puntos de contacto
+Data Source	Fuente de datos
+Data Sources	Fuentes de datos
+Synthetic Check	Comprobación sintética
+Synthetic Checks	Comprobaciones sintéticas
+Fine-Tuning	Ajuste fino
+Fine-Tunings	Ajustes finos
+Library	Biblioteca
+Libraries	Bibliotecas
+Batch Job	Trabajo por lotes
+Batch Jobs	Trabajos por lotes
+Scheduled Function	Función programada
+Scheduled Functions	Funciones programadas
+Fine-tuning Job	Trabajo de ajuste fino
+Fine-tuning Jobs	Trabajos de ajuste fino
+Vector Store	Almacén de vectores
+Vector Stores	Almacenes de vectores
+Eval	Evaluación
+Evals	Evaluaciones
+Project API Key	Clave de API del proyecto
+Project API Keys	Claves de API del proyecto
+Project Member	Miembro del proyecto
+Project Members	Miembros del proyecto
+Project Service Account	Cuenta de servicio del proyecto
+Project Service Accounts	Cuentas de servicio del proyecto
+Project Rate Limit	Límite de tasa del proyecto
+Project Rate Limits	Límites de tasa del proyecto
+Spend Limit	Límite de gasto
+Spend Limits	Límites de gasto
+Spend Alert	Alerta de gasto
+Spend Alerts	Alertas de gasto
+Admin API Key	Clave de API de Admin
+Admin API Keys	Claves de API de Admin
+Model Endpoint	Endpoint del modelo
+Model Endpoints	Endpoints del modelo
+Provider	Proveedor
+Providers	Proveedores
+BYOK Credential	Credencial BYOK
+BYOK Credentials	Credenciales BYOK
+Prediction	Predicción
+Predictions	Predicciones
+Training	Entrenamiento
+Trainings	Entrenamientos
+Collection	Colección
+Collections	Colecciones
+Custom Vocabulary	Vocabulario personalizado
+Custom Vocabularies	Vocabularios personalizados
+Language Identification Job	Trabajo de identificación de idioma
+Language Identification Jobs	Trabajos de identificación de idioma
+Sentiment Analysis Job	Trabajo de análisis de sentimiento
+Sentiment Analysis Jobs	Trabajos de análisis de sentimiento
+Topic Extraction Job	Trabajo de extracción de temas
+Topic Extraction Jobs	Trabajos de extracción de temas
+Forced Alignment Job	Trabajo de alineación forzada
+Forced Alignment Jobs	Trabajos de alineación forzada
+Export Sink	Destino de exportación
+Export Sinks	Destinos de exportación
+Nexus Endpoint	Endpoint de Nexus
+Nexus Endpoints	Endpoints de Nexus
+Connectivity Rule	Regla de conectividad
+Connectivity Rules	Reglas de conectividad
+Dedicated Endpoint	Endpoint dedicado
+Dedicated Endpoints	Endpoints dedicados
+Managed Endpoint	Endpoint administrado
+Managed Endpoints	Endpoints administrados
+Fine-Tune	Ajuste fino
+Fine-Tunes	Ajustes finos
+Evaluation	Evaluación
+Evaluations	Evaluaciones
+GPU Cluster	Clúster de GPU
+GPU Clusters	Clústeres de GPU
+Shared Volume	Volumen compartido
+Shared Volumes	Volúmenes compartidos
+Collection Document	Documento de la colección
+Collection Documents	Documentos de la colección
+Audit Event	Evento de auditoría
+Audit Events	Eventos de auditoría
+Spending Limit	Límite de gasto
+Spending Limits	Límites de gasto
+Membership	Membresía
+Memberships	Membresías
+Invitation	Invitación
+Invitations	Invitaciones
+SSO Connection	Conexión SSO
+SSO Connections	Conexiones SSO
+Directory	Directorio
+Directories	Directorios
+Directory User	Usuario del directorio
+Directory Users	Usuarios del directorio
+Webhook Endpoint	Endpoint de webhook
+Webhook Endpoints	Endpoints de webhook
+Organization Domain	Dominio de la organización
+Organization Domains	Dominios de la organización
+Organization Role	Rol de la organización
+Organization Roles	Roles de la organización
+Permission	Permiso
+Permissions	Permisos
+Organization API Key	Clave de API de la organización
+Organization API Keys	Claves de API de la organización
+Feature Flag	Feature flag
+Feature Flags	Feature flags
+Subaccount	Subcuenta
+Subaccounts	Subcuentas
+Messaging Service	Servicio de mensajería
+Messaging Services	Servicios de mensajería
+Verify Service	Servicio Verify
+Verify Services	Servicios Verify
+TwiML App	Aplicación TwiML
+TwiML Apps	Aplicaciones TwiML
+Usage Trigger	Activador de uso
+Usage Triggers	Activadores de uso
+Message Stream	Flujo de mensajes
+Message Streams	Flujos de mensajes
+Sending Domain	Dominio de envío
+Sending Domains	Dominios de envío
+Required DNS Record	Registro DNS requerido
+Required DNS Records	Registros DNS requeridos
+Sender Signature	Firma de remitente
+Sender Signatures	Firmas de remitente
+Template	Plantilla
+Templates	Plantillas
+Inbound Rule	Regla de entrada
+Inbound Rules	Reglas de entrada
+Serverless Endpoint	Endpoint Serverless
+Serverless Endpoints	Endpoints Serverless
+Network Volume	Volumen de red
+Network Volumes	Volúmenes de red
+Container Registry Credential	Credencial del registro de contenedores
+Container Registry Credentials	Credenciales del registro de contenedores
+Custom Domain	Dominio personalizado
+Custom Domains	Dominios personalizados
+Postgres Databases	Bases de datos Postgres
+Key Value	Valor de la clave
+Key Value Instances	Instancias de Key Value
+Environment Group	Grupo de entornos
+Environment Groups	Grupos de entornos
+Group Variable	Variable de grupo
+Group Variables	Variables de grupo
+Maintenance Run	Ejecución de mantenimiento
+Maintenance Runs	Ejecuciones de mantenimiento
+Connected Account	Cuenta conectada
+Connected Accounts	Cuentas conectadas
+Event Destination	Destino de eventos
+Event Destinations	Destinos de eventos
+Product	Producto
+Products	Productos
+Price	Precio
+Prices	Precios
+Billing Meter	Medidor de facturación
+Billing Meters	Medidores de facturación
+Payout	Pago
+Payouts	Pagos
+Report Run	Ejecución de informe
+Report Runs	Ejecuciones de informes
+Sigma Query Run	Ejecución de consulta de Sigma
+Sigma Query Runs	Ejecuciones de consultas de Sigma
+Edge Function Secret	Secreto de Edge Function
+Edge Function Secrets	Secretos de Edge Function
+Storage Bucket	Bucket de almacenamiento
+Storage Buckets	Buckets de almacenamiento
+Read Replica	Réplica de lectura
+Read Replicas	Réplicas de lectura
+SSO Provider	Proveedor SSO
+SSO Providers	Proveedores SSO
+Third-Party Auth	Autenticación de terceros
+Third-Party Auth Integrations	Integraciones de autenticación de terceros
+JWT Signing Key	Clave de firma JWT
+JWT Signing Keys	Claves de firma JWT
+Bare Metal Server	Servidor bare metal
+Bare Metal Servers	Servidores bare metal
+Block Storage Volumes	Volúmenes de Block Storage
+Logical Database	Base de datos lógica
+Logical Databases	Bases de datos lógicas
+Firewall Group	Grupo de firewall
+Firewall Groups	Grupos de firewall
+Object Storage Subscriptions	Suscripciones de Object Storage
+Startup Script	Script de inicio
+Startup Scripts	Scripts de inicio
+Email	Correo electrónico
+Emails	Correos
+Segment	Segmento
+Segments	Segmentos
+Contact	Contacto
+Contacts	Contactos
+Contact Property	Propiedad del contacto
+Contact Properties	Propiedades del contacto
+Suppression	Supresión
+Suppressions	Supresiones
+OAuth Grant	Grant de OAuth
+OAuth Grants	Grants de OAuth
+Default Environment Variable	Variable de entorno predeterminada
+Default Environment Variables	Variables de entorno predeterminadas
+Preview Deploy Key	Deploy key de preview
+Preview Deploy Keys	Deploy keys de preview
+Log Stream	Flujo de logs
+Log Streams	Flujos de logs
+Usage Limit	Límite de uso
+Usage Limits	Límites de uso
+Custom Role	Rol personalizado
+Custom Roles	Roles personalizados
+Team Access Token	Token de acceso de equipo
+Team Access Tokens	Tokens de acceso de equipo
+Shared Variable	Variable compartida
+Shared Variables	Variables compartidas
+TCP Proxy	Proxy TCP
+TCP Proxys	Proxies TCP
+Protected Branch	Rama protegida
+Protected Branches	Ramas protegidas
+Pipeline Schedule	Programación de pipeline
+Pipeline Schedules	Programaciones de pipelines
+Container Repository	Repositorio de contenedores
+Container Repositories	Repositorios de contenedores
+Package	Paquete
+Packages	Paquetes
+Deploy Token	Deploy token
+Deploy Tokens	Deploy tokens
+Group Deploy Token	Deploy token de grupo
+Group Deploy Tokens	Deploy tokens de grupo
+Project Webhook	Webhook de proyecto
+Project Webhooks	Webhooks de proyecto
+Group Webhook	Webhook de grupo
+Group Webhooks	Webhooks de grupo
+Group Member	Miembro del grupo
+Group Members	Miembros del grupo
+Instance Snapshot	Instantánea de instancia
+Instance Snapshots	Instantáneas de instancia
+Database Backup	Copia de seguridad de la base de datos
+Database Backups	Copias de seguridad de la base de datos
+Object Store Credential	Credencial del Object Store
+Object Store Credentials	Credenciales del Object Store
+Process Type	Tipo de proceso
+Process Types	Tipos de proceso
+Config Var	Variable de configuración
+Config Vars	Variables de configuración
+Add-on	Complemento
+Add-ons	Complementos
+Log Drain	Log drain
+Log Drains	Log drains
+Pipeline App	App de pipeline
+Pipeline Apps	Apps de pipeline
+Review App	Review app
+Review Apps	Review apps
+Escalation Policy	Política de escalado
+Escalation Policies	Políticas de escalado
+Incident	Incidente
+Incidents	Incidentes
+Maintenance Window	Ventana de mantenimiento
+Maintenance Windows	Ventanas de mantenimiento
+Business Service	Servicio de negocio
+Business Services	Servicios de negocio
+Repository	Repositorio
+Repositories	Repositorios
+Repository Variable	Variable de repositorio
+Repository Variables	Variables de repositorio
+Workspace Variable	Variable de workspace
+Workspace Variables	Variables de workspace
+Deployment Variable	Variable de implementación
+Deployment Variables	Variables de implementación
+Branch Restriction	Restricción de rama
+Branch Restrictions	Restricciones de rama
+Repository Webhook	Webhook de repositorio
+Repository Webhooks	Webhooks de repositorio
+Workspace Webhook	Webhook de workspace
+Workspace Webhooks	Webhooks de workspace
+Project Deploy Key	Deploy key del proyecto
+Project Deploy Keys	Deploy keys del proyecto
+Pipeline Cache	Caché de pipeline
+Pipeline Caches	Cachés de pipeline
+SQL User	Usuario SQL
+SQL Users	Usuarios SQL
+Allowlist Entry	Entrada de la lista de permitidos
+IP Allowlist	Lista de IP permitidas
+Restore Job	Job de restauración
+Restore Jobs	Jobs de restauración
+Log Export	Exportación de logs
+Log Exports	Exportaciones de logs
+Metric Export	Exportación de métricas
+Metric Exports	Exportaciones de métricas
+Blackout Window	Ventana de blackout
+Blackout Windows	Ventanas de blackout
+Egress Rule	Regla de salida
+Egress Rules	Reglas de salida
+Secret Group	Grupo de secretos
+Secret Groups	Grupos de secretos
+Subdomain	Subdominio
+Subdomains	Subdominios
+BYOC Cluster	Clúster BYOC
+BYOC Clusters	Clústeres BYOC
+Storage	Almacenamiento
+Storages	Almacenamientos
+Node Group	Grupo de nodos
+Node Groups	Grupos de nodos
+Object Storage User	Usuario de Object Storage
+Object Storage Users	Usuarios de Object Storage
+Escalation	Escalado
+Escalations	Escalados
+Alert Source	Origen de alertas
+Alert Sources	Orígenes de alertas
+Alert Route	Ruta de alertas
+Alert Routes	Rutas de alertas
+Escalation Path	Ruta de escalado
+Escalation Paths	Rutas de escalado
+Severity	Gravedad
+Severities	Gravedades
+Incident Status	Estado del incidente
+Incident Statuses	Estados de incidente
+Catalog Type	Tipo de catálogo
+Catalog Types	Tipos de catálogo
+Status Page	Página de estado
+Status Pages	Páginas de estado
+Authenticated Domain	Dominio autenticado
+Authenticated Domains	Dominios autenticados
+Link Branding	Marca de enlaces
+Link Brandings	Marcas de enlaces
+Reverse DNS	DNS inverso
+Reverse DNSs	DNS inversos
+Dedicated IP	IP dedicada
+Dedicated IPs	IP dedicadas
+IP Pool	Pool de IP
+IP Pools	Pools de IP
+Subuser	Subusuario
+Subusers	Subusuarios
+Event Webhook	Webhook de eventos
+Event Webhooks	Webhooks de eventos
+Unsubscribe Group	Grupo de bajas
+Unsubscribe Groups	Grupos de bajas
+Verified Sender	Remitente verificado
+Verified Senders	Remitentes verificados
+Filesystem	Sistema de archivos
+Filesystems	Sistemas de archivos
+Firewall Ruleset	Ruleset de firewall
+Firewall Rulesets	Rulesets de firewall
+Global Firewall Rules	Reglas de firewall globales
+Redis Database	Base de datos Redis
+Redis Databases	Bases de datos Redis
+Vector Index	Índice vectorial
+Vector Indexs	Índices vectoriales
+Search Indexs	Índices de búsqueda
+QStash Accounts	Cuentas de QStash
+URL Group	Grupo de URL
+URL Groups	Grupos de URL
+Domain Webhook	Webhook de dominio
+Domain Webhooks	Webhooks de dominio
+Account Webhook	Webhook de la cuenta
+Account Webhooks	Webhooks de la cuenta
+Route	Ruta
+Routes	Rutas
+Mailing List	Lista de correo
+Mailing Lists	Listas de correo
+SMTP Credential	Credencial SMTP
+SMTP Credentials	Credenciales SMTP
+IP Address	Dirección IP
+IP Addresss	Dirección IP
+Tag	Etiqueta
+Tags	Etiquetas
+Read Replica Set	Conjunto de réplicas de lectura
+Read Replica Sets	Conjuntos de réplicas de lectura
+Exporter	Exportador
+Exporters	Exportadores
+IP Allow List	Lista de IP permitidas
+IP Allow Lists	Listas de IP permitidas
+SKS Cluster	Clúster SKS
+SKS Clusters	Clústeres SKS
+SKS Node Pool	Node pool de SKS
+SKS Node Pools	Node pools de SKS
+Instance Pool	Instance pool
+Instance Pools	Instance pools
+DNS Domain	Dominio DNS
+DNS Domains	Dominios DNS
+Anti-Affinity Group	Grupo de antiafinidad
+Anti-Affinity Groups	Grupos de antiafinidad
+ECS Instance	Instancia de ECS
+ECS Instances	Instancias de ECS
+vSwitchs	vSwitches
+OSS Bucket	Bucket de OSS
+OSS Buckets	Buckets de OSS
+ACK Cluster	Clúster de ACK
+ACK Clusters	Clústeres de ACK
+RAM User	Usuario de RAM
+RAM Users	Usuarios de RAM
+Index	Índice
+Indexes	Índices
+Backup Schedule	Programación de copias de seguridad
+Backup Schedules	Programaciones de copias de seguridad
+Assistant	Asistente
+Assistants	Asistentes
+Service User	Usuario del servicio
+Service Users	Usuarios del servicio
+Connection Pool	Pool de conexiones
+Connection Pools	Pools de conexiones
+Kafka Topic	Topic de Kafka
+Kafka Topics	Topics de Kafka
+Kafka ACL	ACL de Kafka
+Kafka ACLs	ACL de Kafka
+Kafka Connector	Conector de Kafka
+Kafka Connectors	Conectores de Kafka
+Schema Subject	Subject del esquema
+Schema Subjects	Subjects de esquemas
+Service Integration	Integración de servicio
+Service Integrations	Integraciones de servicio
+Project VPC	VPC del proyecto
+Project VPCs	VPC de proyecto
+Lifecycle Rule	Regla de ciclo de vida
+Lifecycle Rules	Reglas de ciclo de vida
+CORS Rule	Regla de CORS
+CORS Rules	Reglas de CORS
+Replication Rule	Regla de replicación
+Replication Rules	Reglas de replicación
+Event Notification	Notificación de evento
+Event Notifications	Notificaciones de eventos
+Shared Drive	Unidad compartida
+Shared Drives	Unidades compartidas
+Custom Template	Plantilla personalizada
+Custom Templates	Plantillas personalizadas
+Public IP	IP pública
+Public IPs	IPs públicas
+Region	Región
+Regions	Regiones
+Access List Entry	Entrada de la lista de acceso
+Access List Entries	Entradas de la lista de acceso
+CDC Table	Tabla CDC
+CDC Tables	Tablas CDC
+Private Endpoint	Endpoint privado
+Private Endpoints	Endpoints privados
+PCU Group	Grupo PCU
+PCU Groups	Grupos PCU
+Streaming Tenant	Tenant de streaming
+Streaming Tenants	Tenants de streaming
+Application Token	Token de aplicación
+Application Tokens	Tokens de aplicación
+Database API Key	Clave de API de la base de datos
+Database API Keys	Claves de API de la base de datos
+Backup Restore	Restauración de copia de seguridad
+Backup Restores	Restauraciones de copias de seguridad
+Hybrid Cloud Environment	Entorno de Hybrid Cloud
+Hybrid Cloud Environments	Entornos de Hybrid Cloud
+Column	Columna
+Columns	Columnas
+Derived Column	Columna derivada
+Derived Columns	Columnas derivadas
+Burn Alert	Burn alert
+Burn Alerts	Burn alerts
+Board	Tablero
+Boards	Tableros
+Board View	Vista de tablero
+Board Views	Vistas de tablero
+Marker	Marcador
+Markers	Marcadores
+Marker Setting	Ajuste de marcadores
+Marker Settings	Ajustes de marcadores
+Saved Query	Consulta guardada
+Saved Queries	Consultas guardadas
+Recipient	Destinatario
+Recipients	Destinatarios
+Signal	Señal
+Signals	Señales
+Worker Pool	Pool de workers
+Worker Pools	Pools de workers
+Code Engine Project	Proyecto de Code Engine
+Code Engine Projects	Proyectos de Code Engine
+Code Engine App	App de Code Engine
+Code Engine Apps	Apps de Code Engine
+Service Instance	Instancia de servicio
+Service Instances	Instancias de servicio
+Process Group	Grupo de procesos
+Process Groups	Grupos de procesos
+Web Application	Aplicación web
+Web Applications	Aplicaciones web
+Problem	Problema
+Problems	Problemas
+Alerting Profile	Perfil de alertas
+Alerting Profiles	Perfiles de alertas
+Sub-Account	Subcuenta
+Sub-Accounts	Subcuentas
+Aliases	Alias
+MinIO Server	Servidor de MinIO
+MinIO Servers	Servidores de MinIO
+Scope	Ámbito
+Scopes	Ámbitos
+Database Credential	Credencial de la base de datos
+Database Credentials	Credenciales de la base de datos
+Allowed CIDR	CIDR permitido
+Allowed CIDRs	CIDR permitidos
+XDCR Replication	Replicación XDCR
+XDCR Replications	Replicaciones XDCR
+Network Peer	Peer de red
+Network Peers	Peers de red
+Field	Campo
+Fields	Campos
+Virtual Field	Campo virtual
+Virtual Fields	Campos virtuales
+Notifier	Notificador
+Notifiers	Notificadores
+View	Ver
+Views	Vistas
+Annotation	Anotación
+Annotations	Anotaciones
+A/B Test	Prueba A/B
+A/B Tests	Pruebas A/B
+Detectors	Detectores
+Muting Rule	Regla de silenciamiento
+Muting Rules	Reglas de silenciamiento
+Dashboard Group	Grupo de paneles
+Dashboard Groups	Grupos de paneles
+Chart	Gráfico
+Charts	Gráficos
+Integration	Integración
+Integrations	Integraciones
+Access Token	Token de acceso
+Access Tokens	Tokens de acceso
+Agent Token	Token de agente
+Agent Tokens	Tokens de agente
+Cluster Secret	Secreto del clúster
+Cluster Secrets	Secretos del clúster
+Pipeline Template	Plantilla de pipeline
+Pipeline Templates	Plantillas de pipeline
+Test Suite	Suite de tests
+Test Suites	Suites de tests
+Flaky Test	Test inestable
+Flaky Tests	Tests inestables
+Check	Verificar
+Checks	Comprobaciones
+Notification Rule	Regla de notificación
+Notification Rules	Reglas de notificación
+Notification Endpoint	Endpoint de notificación
+Notification Endpoints	Endpoints de notificación
+Telegraf Configuration	Configuración de Telegraf
+Telegraf Configurations	Configuraciones de Telegraf
+Dedicated Database	Base de datos dedicada
+Dedicated Databases	Bases de datos dedicadas
+Dedicated Database Token	Token de base de datos dedicada
+Dedicated Database Tokens	Tokens de base de datos dedicada
+Pull Zone	Pull zone
+Pull Zones	Pull zones
+Hostname	Nombre de host
+Hostnames	Nombres de host
+Edge Rule	Regla de borde
+Edge Rules	Reglas de borde
+Storage Zone	Storage zone
+Storage Zones	Storage zones
+Stream Library	Biblioteca de Stream
+Stream Librarys	Bibliotecas de Stream
+Magic Containers App	App de Magic Containers
+Magic Containers Apps	Apps de Magic Containers
+Platform	Plataforma
+Platforms	Plataformas
+Build Run	Ejecución de compilación
+Build Runs	Ejecuciones de compilación
+Xray Watch	Watch de Xray
+Xray Watchs	Watches de Xray
+Xray Policy	Política de Xray
+Xray Policies	Políticas de Xray
+Xray Violation	Violación de Xray
+Xray Violations	Violaciones de Xray
+Dynamic Secret	Secreto dinámico
+Dynamic Secrets	Secretos dinámicos
+Secret Sync	Sincronización de secretos
+Secret Syncs	Sincronizaciones de secretos
+Machine Identity	Identidad de máquina
+Machine Identities	Identidades de máquina
+Monitor Group	Grupo de monitores
+Monitor Groups	Grupos de monitores
+Heartbeat Group	Grupo de heartbeats
+Heartbeat Groups	Grupos de heartbeats
+Status Page Section	Sección de página de estado
+Status Page Sections	Secciones de página de estado
+Status Page Resource	Recurso de página de estado
+Status Page Resources	Recursos de página de estado
+Status Report	Informe de estado
+Status Reports	Informes de estado
+On-Call Calendar	Calendario de guardias
+On-Call Calendars	Calendarios de guardias
+Escalation Policys	Políticas de escalado
+Source	Origen
+Sources	Orígenes
+Source Group	Grupo de origen
+Source Groups	Grupos de origen
+Telemetry Alert	Alerta de Telemetry
+Telemetry Alerts	Alertas de Telemetry
+Rollup Rule	Regla de rollup
+Rollup Rules	Reglas de rollup
+Drop Rule	Regla drop
+Drop Rules	Reglas drop
+Recording Rule	Regla de grabación
+Recording Rules	Reglas de grabación
+Personal Access Token	Token de acceso personal
+Personal Access Tokens	Tokens de acceso personales
+Organization Access Token	Token de acceso de organización
+Organization Access Tokens	Tokens de acceso de organización
+Experiment	Experimento
+Experiments	Experimentos
+Cohort	Cohorte
+Cohorts	Cohortes
+Action	Acción
+Actions	Acciones
+Destination	Destino
+Destinations	Destinos
+Batch Export	Exportación por lotes
+Batch Exports	Exportaciones por lotes
+Run	Ejecutar
+Runs	Ejecuciones
+State Output	Salida del estado
+State Outputs	Salidas del estado
+Variable Set	Conjunto de variables
+Variable Sets	Conjuntos de variables
+Variable Set Variable	Variable del conjunto de variables
+Variable Set Variables	Variables del conjunto de variables
+Agent Pool	Pool de agentes
+Agent Pools	Pools de agentes
+Policy Set	Conjunto de políticas
+Policy Sets	Conjuntos de políticas
+Run Task	Run task
+Run Tasks	Run tasks
+Registry Module	Módulo del registro
+Registry Modules	Módulos del registro
+Registry Provider	Proveedor del registro
+Registry Providers	Proveedores del registro
+Okta Org	Organización de Okta
+Okta Orgs	Organizaciones de Okta
+Authorization Server	Servidor de autorización
+Authorization Servers	Servidores de autorización
+Policy	Política
+Policies	Políticas
+Network Zone	Zona de red
+Network Zones	Zonas de red
+Event Hook	Event hook
+Event Hooks	Event hooks
+Trusted Origin	Origen de confianza
+Trusted Origins	Orígenes de confianza
+Check Group	Grupo de comprobaciones
+Check Groups	Grupos de comprobaciones
+Alert Channel	Canal de alertas
+Alert Channels	Canales de alertas
+Private Location	Ubicación privada
+Private Locations	Ubicaciones privadas
+Scheduled Job	Job programado
+Scheduled Jobs	Jobs programados
+Inference Provider Model	Modelo de Inference Provider
+Inference Provider Models	Modelos de Inference Provider
+Member Access Token	Token de acceso de miembro
+Member Access Tokens	Tokens de acceso de miembros
+Backup Job	Job de copia de seguridad
+Backup Jobs	Jobs de copia de seguridad
+HA Resource	Recurso de HA
+HA Resources	Recursos de HA
+HA Rule	Regla de HA
+HA Rules	Reglas de HA
+Firewall Rule	Regla de firewall
+Firewall Rules	Reglas de firewall
+Firewall Alias	Alias de firewall
+Firewall Aliases	Alias de firewall
+IP Set	Conjunto de IP
+IP Sets	Conjuntos de IP
+Secrets Engine	Secrets engine
+Secrets Engines	Secrets engines
+KV Secret	Secreto KV
+KV Secrets	Secretos KV
+Auth Method	Método de autenticación
+Auth Methods	Métodos de autenticación
+PKI Role	Rol de PKI
+PKI Roles	Roles de PKI
+PKI Certificate	Certificado PKI
+PKI Certificates	Certificados PKI
+Transit Key	Clave Transit
+Transit Keys	Claves Transit
+Audit Device	Dispositivo de auditoría
+Audit Devices	Dispositivos de auditoría
+Stack Output	Salida del stack
+Stack Outputs	Salidas del stack
+Organization Token	Token de organización
+Organization Tokens	Tokens de organización
+Policy Pack	Policy pack
+Policy Packs	Policy packs
+Policy Group	Grupo de políticas
+Policy Groups	Grupos de políticas
+Datacenter	Centro de datos
+Datacenters	Centros de datos
+ESXi Host	Host ESXi
+ESXi Hosts	Hosts ESXi
+Resource Pool	Resource pool
+Resource Pools	Resource pools
+Content Library	Biblioteca de contenido
+Content Libraries	Bibliotecas de contenido
+Library Item	Elemento de biblioteca
+Library Items	Elementos de biblioteca
+Tag Category	Categoría de etiquetas
+Tag Categories	Categorías de etiquetas
+Customization Spec	Especificación de personalización
+Customization Specs	Especificaciones de personalización
+JWT Template	Plantilla JWT
+JWT Templates	Plantillas JWT
+OAuth Application	Aplicación OAuth
+OAuth Applications	Aplicaciones OAuth
+Enterprise Connection	Conexión empresarial
+Enterprise Connections	Conexiones empresariales
+Allowlist	Lista de permitidos
+Blocklist Entry	Entrada de la lista de bloqueo
+Blocklist	Lista de bloqueo
+Redirect URL	URL de redirección
+Redirect URLs	URL de redirección
+Sonar Model	Modelo Sonar
+Sonar Models	Modelos Sonar
+Agent API Model	Modelo de la Agent API
+Agent API Models	Modelos de la Agent API
+Router Model	Modelo del router
+Router Models	Modelos del router
+Service Token	Service token
+Service Tokens	Service tokens
+Secrets Sync	Sincronización de secretos
+Secrets Syncs	Sincronizaciones de secretos
+Service Account Token	Token de cuenta de servicio
+Service Account Tokens	Tokens de la cuenta de servicio
+Serverless App	App Serverless
+Serverless Apps	Apps Serverless
+Module	Módulo
+Modules	Módulos
+Key Pair	Par de claves
+Key Pairs	Pares de claves
+Volume Backup	Copia de seguridad de volumen
+Volume Backups	Copias de seguridad de volumen
+Security Group Rule	Regla de grupo de seguridad
+Security Group Rules	Reglas de grupo de seguridad
+Record Set	Conjunto de registros
+Record Sets	Conjuntos de registros
+Virtual Host	Host virtual
+Virtual Hosts	Virtual hosts
+Operator Policy	Política de operador
+Operator Policies	Políticas de operador
+Topic Permission	Permiso de topic
+Topic Permissions	Permisos de topic
+Connection	Conexión
+Connections	Conexiones
+Channel	Canal
+Channels	Canales
+Federation Upstream	Upstream de federación
+Federation Upstreams	Upstreams de federación
+Scrape Pool	Scrape pool
+Scrape Pools	Scrape pools
+Target	Destino
+Targets	Destinos
+Rule Group	Grupo de reglas
+Rule Groups	Grupos de reglas
+Rule	Regla
+Rules	Reglas
+Silence	Silencio
+Silences	Silencios
+Notified Alert	Alerta notificada
+Notified Alerts	Alertas notificadas
+Receiver	Receptor
+Receivers	Receptores
+Allocation	Asignación
+ACL Policy	Política de ACL
+ACL Policies	Políticas de ACL
+ACL Token	Token de ACL
+ACL Tokens	Tokens de ACL
+CSI Plugin	Plugin CSI
+CSI Plugins	Plugins CSI
+Config Entry	Entrada de configuración
+Config Entries	Entradas de configuración
+Admin Partition	Partición de administración
+Admin Partitions	Particiones de administración
+Consumers	Consumidores
+Key-Value Bucket	Bucket clave-valor
+Key-Value Buckets	Buckets clave-valor
+Saved Snapshot	Instantánea guardada
+Saved Snapshots	Instantáneas guardadas
+Member since {value}	Miembro desde {value}
+Last sign-in {value}	Último inicio de sesión {value}
+of {value}	de {value}
+range {value}	rango {value}
+Forecast {value}	Previsión {value}
+{value} used	{value} usado

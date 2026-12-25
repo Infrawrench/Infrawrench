@@ -1,0 +1,126 @@
+import { f, o, rt } from "@infrawrench/ship-plugin-base"
+
+export func groqModelResourceType() Json {
+    return rt(Json {
+        name: "Model",
+        id: "groq-model",
+        description: "A model served by GroqCloud: chat, transcription or speech synthesis",
+        fields: [
+            f("modelId", "Model ID", Json {}),
+            f("ownedBy", "Owned By", Json { required: false }),
+            f("modality", "Modality", Json { required: false }),
+            f("contextWindow", "Context Window", Json { kind: "number", required: false }),
+            f("maxCompletionTokens", "Max Completion Tokens", Json { kind: "number", required: false }),
+            f("active", "Active", Json { kind: "boolean", required: false }),
+            f("created", "Created", Json { showcase: true, required: false })
+        ],
+        outputs: [
+            o("modelId", "Model ID", Json {}),
+            o("baseUrl", "OpenAI-Compatible Base URL", Json {})
+        ],
+        supportsDelete: false,
+        supportsMetrics: true,
+        iconKey: "cpu"
+    })
+}
+
+export func groqFineTuningResourceType() Json {
+    return rt(Json {
+        name: "Fine-Tuning",
+        id: "groq-fine-tuning",
+        description: "A LoRA adapter registered on GroqCloud for inference against a supported base model",
+        plural: "Fine-Tunings",
+        fields: [
+            f("fineTuningId", "Fine-Tuning ID", Json {}),
+            f("name", "Name", Json { required: false }),
+            f("type", "Type", Json { showcase: true, required: false }),
+            f("baseModel", "Base Model", Json { required: false }),
+            f("fineTunedModel", "Fine-Tuned Model", Json { required: false }),
+            f("status", "Status", Json { showcase: true, required: false }),
+            f("inputFileId", "Input File", Json { required: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false })
+        ],
+        outputs: [
+            o("fineTunedModel", "Fine-Tuned Model ID", Json {}),
+            o("fineTuningId", "Fine-Tuning ID", Json {}),
+            o("baseUrl", "OpenAI-Compatible Base URL", Json {})
+        ],
+        dependsOn: [
+            Json { fieldKey: "baseModel", targetTypeId: "groq-model", label: "adapts" },
+            Json { fieldKey: "inputFileId", targetTypeId: "groq-file", label: "built from" }
+        ],
+        supportsCreate: true,
+        supportsDelete: true,
+        iconKey: "sliders"
+    })
+}
+
+export func groqBatchResourceType() Json {
+    return rt(Json {
+        name: "Batch",
+        id: "groq-batch",
+        apiDocsUrl: "https://console.groq.com/docs/api-reference#batches-create",
+        description: "An asynchronous batch inference job on GroqCloud",
+        plural: "Batches",
+        fields: [
+            f("batchId", "Batch ID", Json {}),
+            f("status", "Status", Json { showcase: true, required: false }),
+            f("endpoint", "Endpoint", Json { required: false }),
+            f("completionWindow", "Completion Window", Json { required: false }),
+            f("inputFileId", "Input File", Json { required: false }),
+            f("outputFileId", "Output File", Json { required: false }),
+            f("errorFileId", "Error File", Json { required: false }),
+            f("totalRequests", "Total Requests", Json { kind: "number", required: false }),
+            f("completedRequests", "Completed Requests", Json { kind: "number", required: false }),
+            f("failedRequests", "Failed Requests", Json { kind: "number", required: false }),
+            f("errors", "Validation Errors", Json { required: false }),
+            f("metadata", "Metadata", Json { required: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false }),
+            f("expiresAt", "Expires", Json { showcase: true, required: false }),
+            f("completedAt", "Completed", Json { required: false })
+        ],
+        outputs: [
+            o("batchId", "Batch ID", Json {}),
+            o("outputFileId", "Output File ID", Json {}),
+            o("errorFileId", "Error File ID", Json {})
+        ],
+        dependsOn: [
+            Json { fieldKey: "inputFileId", targetTypeId: "groq-file", label: "reads" },
+            Json { fieldKey: "outputFileId", targetTypeId: "groq-file", label: "writes" },
+            Json { fieldKey: "errorFileId", targetTypeId: "groq-file", label: "errors to" }
+        ],
+        supportsCreate: true,
+        supportsDelete: false,
+        iconKey: "layers"
+    })
+}
+
+export func groqFileResourceType() Json {
+    return rt(Json {
+        name: "File",
+        id: "groq-file",
+        description: "A file uploaded to GroqCloud for batch inference or LoRA registration",
+        fields: [
+            f("fileId", "File ID", Json {}),
+            f("filename", "Filename", Json { required: false }),
+            f("purpose", "Purpose", Json { required: false }),
+            f("bytes", "Size (bytes)", Json { showcase: true, kind: "number", required: false }),
+            f("createdAt", "Created", Json { showcase: true, required: false })
+        ],
+        outputs: [
+            o("fileId", "File ID", Json {}),
+            o("filename", "Filename", Json {})
+        ],
+        supportsDelete: true,
+        iconKey: "file"
+    })
+}
+
+export func groqResourceTypes() Json[] {
+    return [
+        groqModelResourceType(),
+        groqFineTuningResourceType(),
+        groqBatchResourceType(),
+        groqFileResourceType()
+    ]
+}

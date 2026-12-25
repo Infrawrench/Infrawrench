@@ -1,0 +1,175 @@
+import { filter, sorted, includes, compareText } from "std/collections"
+import { toLower, contains, trim, substring, split } from "std/str"
+import { strings } from "../records"
+
+export func findingOrder(id: string) Json {
+    parts := split(id,":")
+    if parts.length < 2 { return Json { field: "savings", direction: "desc" } }
+    return Json { field: parts[0], direction: parts[1] }
+}
+
+export func findingOptions(rows: Json[], field: string, tag: string) Json {
+    if field == "kinds" {
+        return Json { orphan: "Orphaned or idle", oversized: "Oversized", extended_support: "Extended support", seat: "Unused seat" }
+    }
+    var options = Json {}
+    for entry in rows {
+        if field == "tags" {
+            for key in entry.get("tags").keys() { options = options.set(key,key) }
+            continue
+        }
+        value := field == "values" ? entry.get("tags").text(tag) :
+            entry.text(field == "accountIds" ? "accountId" : field == "pluginIds" ? "pluginId" : "region")
+        label := field == "accountIds" ? entry.text("accountName") : field == "pluginIds" ? entry.text("pluginName") : ""
+        if value != "" { options = options.set(value,label == "" ? value : label) }
+    }
+    return options
+}
+
+func accepted(item: Json, terms: Json, key: string) bool {
+    values := strings(terms.rows(key+"s"))
+    return values.length == 0 || includes(values,item.text(key))
+}
+
+func matches(item: Json, terms: Json) bool {
+    for key in ["kind","accountId","pluginId","region"] {
+        if !accepted(item,terms,key) { return false }
+    }
+    for tag in terms.rows("tags") {
+        values := strings(tag.rows("values"))
+        var matched = false
+        for key in item.get("tags").keys() {
+            if toLower(key) == toLower(tag.text("key")) && (values.length == 0 || includes(values,item.get("tags").text(key))) { matched = true }
+        }
+        if !matched { return false }
+    }
+    minimum := terms.num("minMonthlySavings")
+    if minimum > 0 && item.get("monthlySavings").num("amount") < minimum { return false }
+    day := substring(item.text("detectedAt"),0,10)
+    if terms.text("detectedFrom") != "" && compareText(day,terms.text("detectedFrom")) < 0 { return false }
+    if terms.text("detectedTo") != "" && compareText(day,terms.text("detectedTo")) > 0 { return false }
+    query := toLower(trim(terms.text("search")))
+    if query == "" { return true }
+    for key in ["title","detail","resourceName","accountName"] {
+        if contains(toLower(item.text(key)),query) { return true }
+    }
+    return false
+}
+
+func compareFinding(a: Json, b: Json, order: Json) number {
+    direction := order.text("direction") == "asc" ? 1 : -1
+    key := order.text("field")
+    var delta = compareText(a.text("resourceName"),b.text("resourceName"))
+    if delta == 0 { delta = compareText(a.text("key"),b.text("key")) }
+    if key == "name" { return direction*delta }
+    if key == "savings" {
+        left := a.get("monthlySavings")
+        right := b.get("monthlySavings")
+        if left.present() != right.present() { return left.present() ? -1 : 1 }
+        diff := left.num("amount") - right.num("amount")
+        return diff == 0 ? delta : direction*diff
+    }
+    field := key == "status_changed" ? "statusChangedAt" : "detectedAt"
+    if a.text(field) == b.text(field) { return delta }
+    if a.text(field) == "" || b.text(field) == "" { return a.text(field) == "" ? 1 : -1 }
+    return direction*compareText(a.text(field),b.text(field))
+}
+
+export func visibleFindings(rows: Json[], terms: Json, order: Json) Json[] {
+    kept := filter(rows,(item: Json) => matches(item,terms))
+    return sorted(kept,(a: Json,b: Json) => compareFinding(a,b,order))
+}
+
+export func selectedStatus(rows: Json[], status: string) Json[] {
+    if status == "all" { return rows }
+    return filter(rows,(entry: Json) => status == "open" ? includes(["ready","in_progress"],entry.text("status")) : entry.text("status") == status)
+}
+
+export func potential(rows: Json[]) Json {
+    var amounts = Json {}
+    var unpriced = 0
+    for item in selectedStatus(rows,"open") {
+        cost := item.get("monthlySavings")
+        if !cost.present() { unpriced = unpriced+1; continue }
+        code := cost.text("currency")
+        amounts = amounts.set(code,amounts.num(code) + cost.num("amount"))
+    }
+    var totals: Json[] = []
+    for code in amounts.keys() { totals.push(Json { currency: code, amount: amounts.num(code) }) }
+    ordered := sorted(totals,(left: Json,right: Json) => left.num("amount") == right.num("amount") ?
+        compareText(left.text("currency"),right.text("currency")) : right.num("amount")-left.num("amount"))
+    return Json { potentialMonthly: ordered, unpricedOpenCount: unpriced }
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assert, assertEq } from "std/testing"
+
+    func keysOf(rows: Json[]) string[] {
+        var keys: string[] = []
+        for row in rows { keys.push(row.text("key")) }
+        return keys
+    }
+
+    [test]
+    func savings_filters_status_tabs_and_sorting_handle_mixed_currencies_statuses_and_unpriced() {
+        statuses := ["ready", "in_progress", "archived", "completed", "ready"]
+        var items: Json[] = []
+        var i = 0
+        for i < statuses.length {
+            odd := i % 2 == 1
+            savings := i == 4 ? jsonValue(null) : Json { currency: odd ? "GBP" : "USD", amount: (2 - (i % 2)) * 15 }
+            items.push(Json {
+                key: "" + i,
+                title: "Disk " + i,
+                resourceName: "disk-" + i,
+                accountName: odd ? "QA" : "Production",
+                detail: "Unused disk",
+                status: statuses[i],
+                kind: odd ? "orphan" : "oversized",
+                region: odd ? "eu-west-1" : "eu-central-1",
+                accountId: odd ? "qa" : "prod",
+                pluginId: "aws",
+                tags: Json { Owner: odd ? "ops" : "admin" },
+                detectedAt: "2026-12-0" + (i + 1) + "T09:00:00Z",
+                statusChangedAt: odd ? jsonValue(null) : jsonValue("2026-12-17T09:00:00Z"),
+                monthlySavings: savings
+            })
+            i = i + 1
+        }
+
+        // Sorting orders with unpriced items placed last
+        assertEq(keysOf(selectedStatus(visibleFindings(items, Json {}, findingOrder("savings:desc")), "open")), ["0", "1", "4"])
+        assertEq(keysOf(visibleFindings(items, Json {}, findingOrder("savings:asc"))), ["1", "3", "0", "2", "4"])
+        assertEq(keysOf(visibleFindings(items, Json {}, findingOrder("detected:desc"))), ["4", "3", "2", "1", "0"])
+        assertEq(keysOf(visibleFindings(items, Json {}, findingOrder("status_changed:asc"))), ["0", "2", "4", "1", "3"])
+        assertEq(keysOf(visibleFindings(items, Json {}, findingOrder("name:desc"))), ["4", "3", "2", "1", "0"])
+
+        // Filter predicates across all dimensions
+        desc := findingOrder("savings:desc")
+        assertEq(keysOf(visibleFindings(items, Json {}, desc)), ["0", "2", "1", "3", "4"])
+        assertEq(keysOf(visibleFindings(items, Json { search: " QA " }, desc)), ["1", "3"])
+        assertEq(keysOf(visibleFindings(items, Json { tags: [Json { key: "owner", values: ["ops"] }] }, desc)), ["1", "3"])
+        assertEq(keysOf(visibleFindings(items, Json { detectedFrom: "2026-12-02", detectedTo: "2026-12-04" }, desc)), ["2", "1", "3"])
+        assertEq(keysOf(visibleFindings(items, Json { regions: ["eu-west-1"] }, desc)), ["1", "3"])
+        assertEq(keysOf(visibleFindings(items, Json { accountIds: ["prod"], pluginIds: ["aws"] }, desc)), ["0", "2", "4"])
+        assertEq(keysOf(visibleFindings(items, Json { kinds: ["orphan"] }, desc)), ["1", "3"])
+        assertEq(keysOf(visibleFindings(items, Json { minMonthlySavings: 16 }, desc)), ["0", "2"])
+
+        // Status tabs partition open/ready/in_progress/completed/archived cleanly
+        allRows := visibleFindings(items, Json {}, desc)
+        assertEq(keysOf(selectedStatus(allRows, "ready")), ["0", "4"])
+        assertEq(keysOf(selectedStatus(allRows, "in_progress")), ["1"])
+        assertEq(keysOf(selectedStatus(allRows, "completed")), ["3"])
+        assertEq(keysOf(selectedStatus(allRows, "archived")), ["2"])
+
+        // Potential summary matches mixed currencies + unpriced open count
+        summary := potential(items)
+        assert(summary.get("potentialMonthly").equivalent(jsonValue([
+            Json { currency: "USD", amount: 30 },
+            Json { currency: "GBP", amount: 15 }
+        ])))
+        assertEq(summary.num("unpricedOpenCount"), 1)
+    }
+}

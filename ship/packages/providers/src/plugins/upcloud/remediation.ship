@@ -1,0 +1,103 @@
+import { trim } from "std/str"
+import {
+    remediationDateStamp,
+    remediationField,
+    shellQuote
+} from "@infrawrench/ship-plugin-base"
+
+func cmd(command: string, description: string, destructive: bool) Json {
+    return Json {
+        tool: "upctl",
+        command,
+        description,
+        destructive
+    }
+}
+
+func extractResourceId(resource: Json, fieldKey: string) string {
+    if fieldKey != "" {
+        fromField := remediationField(resource.get("fields"), fieldKey)
+        if fromField != "" { return fromField }
+    }
+    return trim(resource.text("externalId"))
+}
+
+export func upcloudRemediationCommands(finding: Json) Json[] {
+    kind := finding.text("kind")
+    if kind != "orphan" && kind != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.kind() != "object" { return [] }
+    rtId := resource.text("resourceTypeId")
+    fields := resource.get("fields")
+
+    if kind == "sleep-schedule" {
+        group := rtId == "server" ? "server" : (rtId == "database" ? "database" : "")
+        id := extractResourceId(resource, "")
+        if group == "" || id == "" { return [] }
+        stopDesc := group == "server" ?
+            "Stop the server (soft shutdown). Its storage and IP addresses are still billed while stopped." :
+            "Power off the managed database; its compute stops billing."
+        return [
+            cmd("upctl " + group + " stop " + shellQuote(id), stopDesc, false),
+            cmd("upctl " + group + " start " + shellQuote(id), "Start the " + group + " again.", false)
+        ]
+    }
+
+    if rtId == "server" {
+        id := extractResourceId(resource, "serverId")
+        if id == "" { return [] }
+        return [
+            cmd(
+                "upctl server delete " + shellQuote(id),
+                "Delete the stopped server. Its storages are kept, detached; back them up and delete them separately once nothing needs them.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "storage" {
+        id := extractResourceId(resource, "")
+        if id == "" { return [] }
+        rawTitle := remediationField(fields, "title")
+        title := (rawTitle != "" ? rawTitle : "storage") + "-before-delete-" + remediationDateStamp()
+        return [
+            cmd(
+                "upctl storage backup create " + shellQuote(id) + " --title " + shellQuote(title),
+                "Back up the storage before deleting it.",
+                false
+            ),
+            cmd(
+                "upctl storage delete " + shellQuote(id) + " --backups keep_latest",
+                "Delete the detached storage, keeping its latest backup (backups are billed per GB until deleted).",
+                true
+            )
+        ]
+    }
+
+    if rtId == "floating-ip" {
+        addr := remediationField(fields, "address")
+        address := addr != "" ? addr : extractResourceId(resource, "")
+        if address == "" { return [] }
+        return [
+            cmd(
+                "upctl ip-address remove " + shellQuote(address),
+                "Release the unassigned floating IP; the address cannot be got back.",
+                true
+            )
+        ]
+    }
+
+    if rtId == "load-balancer" {
+        id := extractResourceId(resource, "")
+        if id == "" { return [] }
+        return [
+            cmd(
+                "upctl load-balancer delete " + shellQuote(id),
+                "Delete the load balancer, which has no backend members to serve.",
+                true
+            )
+        ]
+    }
+
+    return []
+}

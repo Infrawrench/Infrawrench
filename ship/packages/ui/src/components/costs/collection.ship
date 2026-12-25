@@ -1,0 +1,114 @@
+import { includes } from "std/collections"
+import { externalLink } from "../records"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+
+export func needsCostStatus(cards: DashboardCardItem[]) bool {
+    for card in cards {
+        if includes(["cost_graph","cost_report","cost_canvas","budget","kpi"],card.kind) { return true }
+    }
+    return false
+}
+
+export func collectionMessages(statuses: Json[]) Json {
+    var failing: Json[] = []
+    var empty: Json[] = []
+    var estimated: Json[] = []
+    for account in statuses {
+        if !account.flag("supportsCosts") { continue }
+        name := account.text("displayName")
+        problem := account.get("costPollError")
+        if problem.present() {
+            help := problem.get("helpLink")
+            url := help.text("url")
+            failing.push(Json { name, message: problem.text("message"), url: externalLink(url), label: help.text("label") })
+        } else if account.get("costLastPolledAt").present() && !account.get("coverage").present() {
+            empty.push(account)
+        }
+        if account.flag("estimated") { estimated.push(account) }
+    }
+    return Json { failing, empty, estimated }
+}
+
+export func accountNames(accounts: Json[]) string {
+    if accounts.length != 1 { return "" + accounts.length + " accounts" }
+    return accounts[0].text("displayName")
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func makeCard(kind: string) DashboardCardItem {
+        return DashboardCardItem {
+            id: "",
+            kind,
+            title: "",
+            subtitle: "",
+            detail: "",
+            accountId: "",
+            resourceId: "",
+            gridX: 0,
+            gridW: 0,
+            gridH: 0,
+            config: "",
+            pluginId: "",
+            graphId: ""
+        }
+    }
+
+    [test]
+    func shows_advisory_on_every_spend_card_and_skips_unrelated_dashboards() {
+        var empty: DashboardCardItem[] = []
+        assertEq(needsCostStatus(empty), false)
+        assertEq(
+            needsCostStatus([
+                makeCard("resource"),
+                makeCard("workflow"),
+                makeCard("custom_graph")
+            ]),
+            false
+        )
+        for kind in ["kpi", "cost_graph", "cost_report", "budget", "cost_canvas"] {
+            assertEq(needsCostStatus([makeCard("resource"), makeCard(kind)]), true)
+        }
+    }
+
+    [test]
+    func separates_failures_empty_polls_and_estimates_while_ignoring_unsupported_accounts() {
+        polled := Json {
+            supportsCosts: true,
+            coverage: null,
+            costLastPolledAt: "2026-12-15T09:00:00Z"
+        }
+        problem := Json {
+            message: "Missing export",
+            helpLink: Json { url: "https://example.org/setup", label: "Set up" }
+        }
+        healthy := polled.merge(Json { displayName: "Healthy", coverage: Json {} })
+        notStarted := polled.merge(Json { displayName: "Not started", costLastPolledAt: null })
+        emptyRow := polled.merge(Json { displayName: "Empty", costPollError: null })
+        estimateRow := polled.merge(Json { displayName: "Estimate", estimated: true, coverage: Json {} })
+        misconfigured := polled.merge(Json { displayName: "Misconfigured", costPollError: problem })
+        ignored := polled.merge(Json { displayName: "Ignored", supportsCosts: false, estimated: true, costPollError: problem })
+
+        messages := collectionMessages([healthy, notStarted, emptyRow, estimateRow, misconfigured, ignored])
+        failing := messages.rows("failing")
+        assertEq(failing.length, 1)
+        assertEq(failing[0].text("name"), "Misconfigured")
+        assertEq(failing[0].text("message"), "Missing export")
+        assertEq(failing[0].text("url"), "https://example.org/setup")
+        assertEq(failing[0].text("label"), "Set up")
+
+        emptyList := messages.rows("empty")
+        assertEq(emptyList.length, 1)
+        assert(emptyList[0].equivalent(emptyRow))
+
+        estimatedList := messages.rows("estimated")
+        assertEq(estimatedList.length, 1)
+        assert(estimatedList[0].equivalent(estimateRow))
+
+        unsafeProblem := problem.set("helpLink", Json { url: "file:///private", label: "Set up" })
+        unsafeMessages := collectionMessages([misconfigured.set("costPollError", unsafeProblem)])
+        assertEq(unsafeMessages.rows("failing")[0].text("url"), "")
+    }
+}

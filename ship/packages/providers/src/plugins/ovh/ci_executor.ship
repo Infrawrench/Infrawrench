@@ -1,0 +1,323 @@
+import { jsonValue } from "std/json"
+import { split, join, len, substring, startsWith, contains, toUpper } from "std/str"
+import { max, ceil } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { testPattern, findMatches } from "std/regex"
+import { includes, slice } from "std/collections"
+import { ciComputeKey, ciTagStrings, ciTagsFromStrings } from "@infrawrench/ship-plugin-base"
+
+export func ciDefaultMachine() string { return "b3-8" }
+export func ciDefaultImage() string { return "Ubuntu 24.04" }
+export func ciDefaultRegion() string { return "GRA11" }
+
+func escapeRegexChars(s: string) string {
+    var out = ""
+    n := len(s)
+    var i = 0
+    for i < n {
+        ch := substring(s, i, i + 1)
+        if contains(".+?^${}()|[]\\", ch) {
+            out = out + "\\" + ch
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+export func ruleCovers(pattern: string, path: string) bool {
+    parts := split(pattern, "*")
+    var escaped: string[] = []
+    for p in parts { escaped.push(escapeRegexChars(p)) }
+    re := "^" + join(escaped, ".*") + "$"
+    return testPattern(re, "", path)
+}
+
+export func ciCloudInitScript(bootstrap: string, maxSeconds: number) string {
+    minutes := max(1, ceil(maxSeconds / 60))
+    var body = bootstrap
+    if startsWith(body, "#!") {
+        matches := findMatches("^#![^\\n]*\\n", "", body).list()
+        if matches.length > 0 && matches[0].list().length > 0 {
+            head := matches[0].list()[0].asText()
+            body = substring(body, len(head), len(body))
+        }
+    }
+    return join([
+        "#!/bin/bash",
+        "shutdown -h +" + minutes + " >/dev/null 2>&1 || true",
+        "(",
+        body,
+        ")",
+        "shutdown -h now",
+        ""
+    ], "\n")
+}
+
+export func ovhCiMachineName(spec: Json) string {
+    return "iwci-" + ciComputeKey(spec)
+}
+
+export func ovhInstanceName(spec: Json) string {
+    var parts: string[] = [ovhCiMachineName(spec)]
+    for t in ciTagStrings(spec.get("tags")) {
+        if contains(t, ":") { parts.push(t) }
+    }
+    return join(parts, " ")
+}
+
+func tagsOfName(name: string) Json {
+    parts := split(name, " ")
+    if parts.length <= 1 { return Json {} }
+    return ciTagsFromStrings(slice(parts, 1, parts.length))
+}
+
+func handleOf(inst: Json, region: string) Json {
+    id := inst.text("id")
+    return Json { id, region, label: "ovh instance " + id + " (" + region + ")" }
+}
+
+export func ovhInstanceBody(spec: Json, flavorId: string, imageId: string) Json {
+    region := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    return Json {
+        name: ovhInstanceName(spec),
+        flavorId,
+        imageId,
+        region,
+        userData: ciCloudInitScript(spec.text("bootstrap"), spec.num("maxSeconds")),
+        monthlyBilling: false
+    }
+}
+
+func isUuid(s: string) bool {
+    return testPattern("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", "i", s)
+}
+
+func idByName(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    suffix: string,
+    name: string
+) Json {
+    if isUuid(name) { return Json { ok: true, id: name } }
+    res := ovhFetch(cloudPath(suffix), "GET", "")
+    if !res.flag("ok") { return Json { ok: false, id: "", error: res.text("error") } }
+    rows := res.get("body").kind() == "array" ? res.get("body").list() : []
+    var fallback = ""
+    for r in rows {
+        if r.text("name") != name { continue }
+        rid := r.text("id")
+        if fallback == "" { fallback = rid }
+        osType := r.text("osType") != "" ? r.text("osType") : "linux"
+        if osType == "linux" {
+            return Json { ok: true, id: rid }
+        }
+    }
+    return Json { ok: true, id: fallback }
+}
+
+export func ovhCiPreflight(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    listUpRegions: () => Json,
+    kind: string,
+    region: string
+) Json {
+    if kind != "vm" {
+        return Json { ok: false, error: "OVHcloud runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    where := region != "" ? region : ciDefaultRegion()
+    var missing: Json[] = []
+    var problems: string[] = []
+    project := cloudPath("")
+    needed := [
+        Json { method: "POST", path: project + "/instance", label: "Create the job's instance" },
+        Json { method: "GET", path: project + "/instance", label: "Find it and leftovers" },
+        Json { method: "GET", path: project + "/instance/{instanceId}", label: "Follow it" },
+        Json { method: "DELETE", path: project + "/instance/{instanceId}", label: "Delete it when the job ends" },
+        Json { method: "GET", path: project + "/flavor", label: "Find the flavor" },
+        Json { method: "GET", path: project + "/image", label: "Find the Ubuntu image" }
+    ]
+
+    credRes := ovhFetch("/auth/currentCredential", "GET", "")
+    if !credRes.flag("ok") {
+        problems.push("OVH would not describe the consumer key: " + credRes.text("error"))
+    } else {
+        cred := credRes.get("body")
+        st := cred.text("status")
+        if st != "" && st != "validated" {
+            problems.push("The consumer key is " + st + "; validate it or make a new one.")
+        }
+        rules := cred.rows("rules")
+        for req in needed {
+            m := req.text("method")
+            p := req.text("path")
+            var allowed = false
+            for rule in rules {
+                if rule.text("method") == m && rule.text("path") != "" && ruleCovers(rule.text("path"), p) {
+                    allowed = true
+                    break
+                }
+            }
+            if !allowed {
+                missing.push(Json { permission: m + " " + p, label: req.text("label") })
+            }
+        }
+    }
+
+    rRes := listUpRegions()
+    if rRes.flag("ok") {
+        var regions: string[] = []
+        for r in rRes.rows("items") { regions.push(r.asText()) }
+        if regions.length > 0 && !includes(regions, where) {
+            shown := regions.length > 8 ? slice(regions, 0, 8) : regions
+            problems.push("The project has no region " + where + " up. Name one of " + join(shown, ", ") + ".")
+        }
+    }
+
+    return Json {
+        ok: true,
+        result: Json {
+            ok: missing.length == 0 && problems.length == 0,
+            missing,
+            problems,
+            region: where
+        }
+    }
+}
+
+export func ovhCiStart(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    spec: Json
+) Json {
+    kind := spec.text("kind")
+    if kind != "vm" {
+        return Json { ok: false, error: "OVHcloud runs CI jobs of kind `vm`, not `" + kind + "`." }
+    }
+    if spec.text("gpu") != "" {
+        return Json {
+            ok: false,
+            error: "On OVHcloud a GPU comes with the flavor: name a GPU flavor in `cloud.machine` and leave `cloud.gpu` out."
+        }
+    }
+    region := spec.text("region") != "" ? spec.text("region") : ciDefaultRegion()
+    prefix := ovhCiMachineName(spec)
+    rEnc := encodeUrlComponent(region)
+
+    listRes := ovhFetch(cloudPath("/instance?region=" + rEnc), "GET", "")
+    if !listRes.flag("ok") { return listRes }
+    existing := listRes.get("body").kind() == "array" ? listRes.get("body").list() : []
+    for inst in existing {
+        parts := split(inst.text("name"), " ")
+        st := inst.text("status")
+        if parts.length > 0 && parts[0] == prefix && st != "DELETED" && st != "DELETING" && inst.text("id") != "" {
+            return Json { ok: true, handle: handleOf(inst, region) }
+        }
+    }
+
+    machine := spec.text("machine") != "" ? spec.text("machine") : ciDefaultMachine()
+    fRes := idByName(ovhFetch, cloudPath, "/flavor?region=" + rEnc, machine)
+    if !fRes.flag("ok") { return fRes }
+    flavorId := fRes.text("id")
+    if flavorId == "" {
+        return Json { ok: false, error: "OVHcloud has no flavor `" + machine + "` in " + region + "." }
+    }
+
+    image := spec.text("image") != "" ? spec.text("image") : ciDefaultImage()
+    iRes := idByName(ovhFetch, cloudPath, "/image?osType=linux&region=" + rEnc, image)
+    if !iRes.flag("ok") { return iRes }
+    imageId := iRes.text("id")
+    if imageId == "" {
+        return Json { ok: false, error: "OVHcloud has no image `" + image + "` in " + region + "." }
+    }
+
+    cRes := ovhFetch(cloudPath("/instance"), "POST", ovhInstanceBody(spec, flavorId, imageId).encode())
+    if !cRes.flag("ok") { return cRes }
+    created := cRes.get("body")
+    if created.text("id") == "" {
+        return Json { ok: false, error: "OVHcloud started no instance" }
+    }
+    outRegion := created.text("region") != "" ? created.text("region") : region
+    return Json { ok: true, handle: handleOf(created, outRegion) }
+}
+
+export func ovhCiStatus(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    handle: Json
+) Json {
+    res := ovhFetch(cloudPath("/instance/" + encodeUrlComponent(handle.text("id"))), "GET", "")
+    if !res.flag("ok") {
+        if res.num("status") == 404 {
+            return Json { ok: true, status: Json { state: "gone" } }
+        }
+        return res
+    }
+    st := toUpper(res.get("body").text("status"))
+    var state = "stopped"
+    if st == "BUILD" || st == "BUILDING" {
+        state = "starting"
+    } else if st == "DELETED" || st == "DELETING" || st == "SOFT_DELETED" {
+        state = "gone"
+    } else if includes(["ACTIVE", "REBOOT", "HARD_REBOOT", "MIGRATING", "PASSWORD"], st) {
+        state = "running"
+    }
+    return Json { ok: true, status: Json { state, detail: st } }
+}
+
+export func ovhCiTeardown(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    handle: Json
+) Json {
+    res := ovhFetch(cloudPath("/instance/" + encodeUrlComponent(handle.text("id"))), "DELETE", "")
+    if !res.flag("ok") && res.num("status") != 404 {
+        return res
+    }
+    return Json { ok: true }
+}
+
+export func ovhCiListTagged(
+    ovhFetch: (path: string, method: string, body: string) => Json,
+    cloudPath: (suffix: string) => string,
+    tagKey: string,
+    regions: string[]
+) Json {
+    var uniqueRegions: string[] = []
+    if regions.length == 0 {
+        uniqueRegions.push(ciDefaultRegion())
+    } else {
+        for r in regions {
+            if r != "" && !includes(uniqueRegions, r) { uniqueRegions.push(r) }
+        }
+        if uniqueRegions.length == 0 { uniqueRegions.push(ciDefaultRegion()) }
+    }
+
+    var out: Json[] = []
+    for region in uniqueRegions {
+        res := ovhFetch(cloudPath("/instance?region=" + encodeUrlComponent(region)), "GET", "")
+        if !res.flag("ok") { return res }
+        rows := res.get("body").kind() == "array" ? res.get("body").list() : []
+        for inst in rows {
+            name := inst.text("name")
+            if inst.text("id") == "" || !startsWith(name, "iwci-") { continue }
+            tags := tagsOfName(name)
+            if !tags.get(tagKey).exists() { continue }
+            st := toUpper(inst.text("status"))
+            if st == "DELETED" || st == "DELETING" { continue }
+            reg := inst.text("region") != "" ? inst.text("region") : region
+            var item = Json {
+                handle: handleOf(inst, reg),
+                tags,
+                live: st == "ACTIVE" || st == "BUILD" || st == "BUILDING"
+            }
+            if inst.text("created") != "" {
+                item = item.set("createdAt", jsonValue(inst.text("created")))
+            }
+            out.push(item)
+        }
+    }
+    return Json { ok: true, items: out }
+}

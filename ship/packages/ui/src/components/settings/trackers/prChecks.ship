@@ -1,0 +1,245 @@
+import { includes, map, filter } from "std/collections"
+import { jsonValue, indexBy, readJson } from "std/json"
+import { trim, join, split, stripPrefix, stripSuffix, startsWith, endsWith, toLower, len } from "std/str"
+import { testPattern } from "std/regex"
+import { finite, abs, parseNumber } from "std/math"
+import { encodeUrlComponent } from "std/url"
+import { orgRequest } from "../../organization"
+import { estimate, strings } from "../../records"
+
+export func prDrafts(status: Json) Json {
+    var drafts = Json {}
+    for item in status.rows("repositories") {
+        drafts = drafts.set(item.text("id"),Json {
+            enabled: item.flag("enabled"), commentEnabled: item.flag("commentEnabled"),
+            threshold: item.text("costThreshold"), thresholdConclusion: item.text("thresholdConclusion"),
+            directories: join(strings(item.rows("directories")),", ")
+        })
+    }
+    return drafts
+}
+
+export func withComments(status: Json) bool {
+    for row in status.rows("repositories") { if row.flag("commentEnabled") { return true } }
+    return false
+}
+
+export func availableRepos(catalog: Json, status: Json) Json {
+    if !catalog.get("rows").present() { return catalog }
+    configured := map(status.rows("repositories"),(item: Json) => toLower(item.text("repo")))
+    rows := filter(catalog.rows("rows"),(item: Json) => !includes(configured,toLower(item.text("fullName"))))
+    return Json { rows, byId: indexBy(rows,"id") }
+}
+
+func directories(text: string) string[] {
+    var result: string[] = []
+    for item in split(text,",") {
+        var path = trim(item)
+        for startsWith(path,"/") { path = stripPrefix(path,"/") }
+        for endsWith(path,"/") { path = stripSuffix(path,"/") }
+        if path != "" { result.push(path) }
+    }
+    return result
+}
+
+// These are the same limits and normalization as client-core/pr-checks.ts.
+// Preserve 0 as a threshold, not an absent threshold.
+export func prInput(row: Json, draft: Json) Json {
+    installationId := row.num("installationId")
+    repo := row.text("repo")
+    if installationId <= 0 || installationId % 1 != 0 || !testPattern("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$","",repo) {
+        return Json { "error": "Pick a repository." }
+    }
+    text := trim(draft.text("threshold"))
+    var costThreshold = jsonValue(null)
+    if text != "" {
+        value := parseNumber(text)
+        if !finite(value) { return Json { "error": "The cost threshold must be a number." } }
+        if value < 0 { return Json { "error": "The cost threshold must be zero or more." } }
+        if value > 10000000 { return Json { "error": "The cost threshold is too large." } }
+        costThreshold = jsonValue(value)
+    }
+    paths := directories(draft.text("directories"))
+    if paths.length > 20 { return Json { "error": "At most 20 directories." } }
+    for path in paths {
+        if len(path) > 255 { return Json { "error": "A directory is too long." } }
+        if includes(split(path,"/"),"..") { return Json { "error": "Directories cannot contain '..'." } }
+    }
+    return Json {
+        installationId, repo, enabled: draft.flag("enabled"), commentEnabled: draft.flag("commentEnabled"),
+        costThreshold, thresholdConclusion: draft.text("thresholdConclusion") == "failure" ? "failure" : "neutral", directories: paths
+    }
+}
+
+export func addInput(repo: Json) Json {
+    return prInput(repo.set("repo",repo.text("fullName")),Json { enabled: true })
+}
+
+export func previewInput(id: string, text: string) Json {
+    pull := parseNumber(trim(text))
+    if id == "" || trim(text) == "" || !finite(pull) || pull % 1 != 0 || pull <= 0 {
+        return Json { "error": "Pick a repository and enter a pull request number." }
+    }
+    return Json { repositoryId: id, pullNumber: pull }
+}
+
+export func performCheckAction(org: string, token: string, action: string, id: string, data: Json) Json {
+    if action == "preview" {
+        result := readJson(orgRequest(org,token,"POST","/pr-checks/preview",data.encode()))
+        if result.text("error") != "" { return result }
+        if !result.get("report").present() { return Json { "error": "Preview failed" } }
+        return result
+    }
+    if action != "add" && (id == "" || id == "." || id == "..") { return Json { "error": "Pick a repository." } }
+    path := "/pr-checks/repositories" + (action == "add" ? "" : "/" + encodeUrlComponent(id))
+    method := action == "add" ? "POST" : action == "remove" ? "DELETE" : "PUT"
+    result := readJson(orgRequest(org,token,method,path,action == "remove" ? "" : data.encode()))
+    if result.text("error") != "" { return result }
+    if action != "remove" && result.text("id") == "" { return Json { "error": "Could not confirm the repository change." } }
+    return readJson(orgRequest(org,token,"GET","/pr-checks",""))
+}
+
+export func costLine(row: Json, total: bool) string {
+    if !row.get("monthlyDelta").present() || row.text("currency") == "" { return total ? "cost not priced" : "not priced" }
+    delta := row.num("monthlyDelta")
+    amount := delta == 0 ? "no change" : (delta > 0 ? "+" : "−") + estimate(abs(delta),row.text("currency"))
+    if !total { return amount }
+    return (row.flag("partial") && delta > 0 ? "at least " : "") + amount + "/month"
+}
+
+export func runLabel(row: Json) string {
+    if row.text("status") == "running" { return "Running" }
+    if row.text("status") == "failed" { return "Failed" }
+    if row.text("conclusion") == "failure" { return "Over threshold (failed)" }
+    if row.text("conclusion") == "neutral" { return "Over threshold (neutral)" }
+    return "Passed"
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq, assertContains } from "std/testing"
+
+    func repeatPrChar(ch: string, count: number) string {
+        var out = ""
+        for i := 0; i < count; i++ {
+            out = out + ch
+        }
+        return out
+    }
+
+    func repeatPrCsv(val: string, count: number) string {
+        var items: string[] = []
+        for i := 0; i < count; i++ {
+            items.push(val)
+        }
+        return join(items, ",")
+    }
+
+    [test]
+    func new_repositories_enabled_without_threshold_and_duplicates_hidden_case_insensitively() {
+        repo := Json { installationId: 17, fullName: "example/checkout" }
+        repos := Json {
+            rows: [
+                repo.set("id", "example"),
+                Json { installationId: 18, id: "review", fullName: "review/catalog" },
+            ],
+        }
+        var emptyDirs: string[] = []
+        created := addInput(repo)
+        assert(created.equivalent(Json {
+            installationId: 17,
+            repo: "example/checkout",
+            enabled: true,
+            commentEnabled: false,
+            costThreshold: null,
+            thresholdConclusion: "neutral",
+            directories: emptyDirs,
+        }))
+
+        status := Json {
+            repositories: [created.merge(Json { repo: "Example/Checkout", id: "first" })],
+        }
+        avail := availableRepos(repos, status).rows("rows")
+        assertEq(avail.length, 1)
+        assertEq(avail[0].text("id"), "review")
+
+        row := status.get("repositories").at(0)
+        assert(prInput(row, prDrafts(status).get("first")).equivalent(created.set("repo", "Example/Checkout")))
+    }
+
+    [test]
+    func pr_input_normalization_and_threshold_bounds_reject_invalid_values() {
+        row := Json { installationId: 17, repo: "example/checkout" }
+        var emptyDirs: string[] = []
+        thresholdCases := [
+            Json { raw: "", problem: "" },
+            Json { raw: "0", problem: "" },
+            Json { raw: "0.25", problem: "" },
+            Json { raw: "-5", problem: "The cost threshold must be zero or more." },
+            Json { raw: "10000000", problem: "" },
+            Json { raw: "10000001", problem: "The cost threshold is too large." },
+        ]
+        dirCases := [
+            Json { raw: "", dirs: emptyDirs, problem: "" },
+            Json { raw: " ///infra///, terraform , ,,", dirs: ["infra", "terraform"], problem: "" },
+            Json { raw: "a/../b", dirs: emptyDirs, problem: "Directories cannot contain '..'." },
+            Json { raw: repeatPrChar("x", 256), dirs: emptyDirs, problem: "A directory is too long." },
+            Json { raw: repeatPrCsv("a", 21), dirs: emptyDirs, problem: "At most 20 directories." },
+        ]
+        for tCase in thresholdCases {
+            for dCase in dirCases {
+                tRaw := tCase.text("raw")
+                dRaw := dCase.text("raw")
+                res := prInput(row, Json {
+                    enabled: true,
+                    commentEnabled: true,
+                    threshold: tRaw,
+                    thresholdConclusion: "failure",
+                    directories: dRaw,
+                })
+                problem := tCase.text("problem") != "" ? tCase.text("problem") : dCase.text("problem")
+                if problem != "" {
+                    assert(res.equivalent(Json { "error": problem }))
+                } else {
+                    expected := Json {
+                        installationId: 17,
+                        repo: "example/checkout",
+                        enabled: true,
+                        commentEnabled: true,
+                        costThreshold: tRaw == "" ? jsonValue(null) : jsonValue(parseNumber(tRaw)),
+                        thresholdConclusion: "failure",
+                        directories: dCase.get("dirs"),
+                    }
+                    assert(res.equivalent(expected))
+                }
+            }
+        }
+
+        assertEq(prInput(row, Json { threshold: "invalid" }).text("error"), "The cost threshold must be a number.")
+        for badPull in ["", "0", "-2", "1.5", "21abc", "Infinity"] {
+            assertContains(previewInput("id", badPull).text("error"), "pull request number")
+        }
+        assert(previewInput("id", " 21 ").equivalent(Json { repositoryId: "id", pullNumber: 21 }))
+    }
+
+    [test]
+    func cost_lines_and_run_labels_keep_partial_negative_zero_and_unpriced_distinct() {
+        cases := [
+            Json { delta: null, totalText: "cost not priced", itemText: "not priced" },
+            Json { delta: -12.5, totalText: "−$12.50/month", itemText: "−$12.50" },
+            Json { delta: 0, totalText: "no change/month", itemText: "no change" },
+            Json { delta: 13.12, totalText: "at least +$13.12/month", itemText: "+$13.12" },
+        ]
+        for entry in cases {
+            totals := Json { monthlyDelta: entry.get("delta"), currency: "USD", partial: true }
+            assertEq(costLine(totals, true), entry.text("totalText"))
+            assertEq(costLine(totals, false), entry.text("itemText"))
+        }
+
+        assertEq(runLabel(Json { status: "running" }), "Running")
+        assertEq(runLabel(Json { status: "failed" }), "Failed")
+        assertEq(runLabel(Json { conclusion: "failure" }), "Over threshold (failed)")
+        assertEq(runLabel(Json { conclusion: "neutral" }), "Over threshold (neutral)")
+        assertEq(runLabel(Json { conclusion: "success" }), "Passed")
+    }
+}

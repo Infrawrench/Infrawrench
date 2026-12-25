@@ -1,0 +1,31 @@
+import { trim } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { shellQuote } from "@infrawrench/ship-plugin-base"
+
+func requestCommand(url: string, description: string) Json {
+    return Json {
+        tool: "curl",
+        command: "curl -sS -X POST " + shellQuote(url) + " -H \"AccessKey: $BUNNY_API_KEY\"",
+        description,
+        destructive: false,
+        placeholders: [
+            Json {
+                name: "BUNNY_API_KEY",
+                description: "The bunny.net account API key"
+            }
+        ]
+    }
+}
+
+export func bunnyRemediationCommands(finding: Json) Json[] {
+    if finding.text("kind") != "sleep-schedule" { return [] }
+    resource := finding.get("resource")
+    if resource.text("resourceTypeId") != "container-app" { return [] }
+    id := trim(resource.text("externalId"))
+    if id == "" { return [] }
+    base := "https://api.bunny.net/mc/apps/" + encodeUrlComponent(id)
+    return [
+        requestCommand(base + "/undeploy", "Undeploy the app; all running instances stop."),
+        requestCommand(base + "/deploy", "Deploy the app again.")
+    ]
+}

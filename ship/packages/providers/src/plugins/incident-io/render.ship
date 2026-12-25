@@ -1,0 +1,577 @@
+import { jsonValue, readJson } from "std/json"
+import { replace, substring, len } from "std/str"
+import { isoFromMillis, isoMillis } from "std/time"
+import { round, floor, finite } from "std/math"
+import { includes } from "std/collections"
+import { joinSubtitle } from "@infrawrench/ship-plugin-base"
+
+export func shiftsKey() string { return "__shifts__" }
+export func overridesKey() string { return "__overrides__" }
+export func layersKey() string { return "__layers__" }
+export func usersKey() string { return "__users__" }
+export func statusesKey() string { return "__statuses__" }
+export func severitiesKey() string { return "__severities__" }
+export func eventsKey() string { return "__events__" }
+export func alertsKey() string { return "__alerts__" }
+export func durationsKey() string { return "__durations__" }
+export func respondersKey() string { return "__responders__" }
+
+export func cmdPostUpdate() string { return "post-update" }
+export func cmdAddOverride() string { return "add-override" }
+
+export func actAcknowledge() string { return "acknowledge" }
+export func actCancel() string { return "cancel" }
+export func actEndMaintenance() string { return "end-now" }
+export func actDeleteOverridePrefix() string { return "delete-override:" }
+
+func parseJsonList(fields: Json, key: string) Json[] {
+    raw := fields.get(key)
+    if raw.kind() != "string" || raw.asText() == "" { return [] }
+    parsed := readJson(raw.asText())
+    return parsed.kind() == "array" ? parsed.list() : []
+}
+
+func kvEntry(key: string, val: Json, copyable: bool) Json {
+    if !val.present() || val.kind() == "null" { return jsonValue(null) }
+    text := val.kind() == "boolean" ? (val.asBool() ? "Yes" : "No") : val.asText()
+    if text == "" { return jsonValue(null) }
+    var item = Json { key, value: text }
+    if copyable { item = item.set("copyable", jsonValue(true)) }
+    return item
+}
+
+func kvNode(entries: Json[]) Json {
+    var items: Json[] = []
+    for e in entries {
+        if e.kind() == "object" { items.push(e) }
+    }
+    return Json { kind: "key-value-list", items }
+}
+
+func sectionNode(title: string, children: Json[]) Json {
+    return Json { kind: "section", title, children }
+}
+
+func mutedNode(content: string) Json {
+    return Json { kind: "text", variant: "muted", content }
+}
+
+func pluginActionNode(label: string, actionId: string, confirmMsg: string, successMsg: string, danger: bool) Json {
+    var action = Json {
+        type: "plugin-action",
+        actionId
+    }
+    if confirmMsg != "" { action = action.set("confirmMessage", jsonValue(confirmMsg)) }
+    if successMsg != "" { action = action.set("successMessage", jsonValue(successMsg)) }
+    var node = Json {
+        kind: "action",
+        label,
+        action
+    }
+    if danger { node = node.set("variant", jsonValue("danger")) }
+    return node
+}
+
+func openUrlNode(label: string, url: string) Json {
+    return Json {
+        kind: "action",
+        label,
+        action: Json { type: "open-url", url }
+    }
+}
+
+func selectField(key: string, label: string, options: Json[], required: bool) Json {
+    var opts: Json[] = []
+    for o in options {
+        var opt = Json {
+            id: o.text("id"),
+            label: o.text("name")
+        }
+        if o.text("description") != "" {
+            opt = opt.set("description", jsonValue(o.text("description")))
+        }
+        opts.push(opt)
+    }
+    return Json {
+        key,
+        label,
+        kind: "select",
+        required,
+        options: opts
+    }
+}
+
+func formatWhen(iso: string) string {
+    if iso == "" { return "" }
+    t := isoMillis(iso)
+    if !finite(t) { return iso }
+    full := isoFromMillis(t)
+    if len(full) < 16 { return iso }
+    return replace(substring(full, 0, 16), "T", " ") + " UTC"
+}
+
+func formatDuration(seconds: number) string {
+    m := round(seconds / 60)
+    if m < 60 { return "" + m + " min" }
+    h := floor(m / 60)
+    return "" + h + " h " + (m % 60) + " min"
+}
+
+func shiftsTable(rows: Json[], withDelete: bool) Json {
+    var columns: Json[] = [
+        Json { key: "name", label: "Who", width: "wide" },
+        Json { key: "start", label: "From" },
+        Json { key: "end", label: "To" }
+    ]
+    if withDelete {
+        columns.push(Json { key: "remove", label: "" })
+    }
+    var tableRows: Json[] = []
+    for s in rows {
+        var cells = Json {
+            name: s.text("name"),
+            start: formatWhen(s.text("start")),
+            end: formatWhen(s.text("end"))
+        }
+        if withDelete && s.get("id").exists() {
+            cells = cells.set(
+                "remove",
+                pluginActionNode("Remove", actDeleteOverridePrefix() + s.text("id"), "Remove this override?", "", true)
+            )
+        }
+        tableRows.push(Json { cells })
+    }
+    return Json {
+        kind: "table",
+        columns,
+        rows: tableRows
+    }
+}
+
+func renderIncident(r: Json) Json {
+    f := r.get("fields")
+    statuses := parseJsonList(f, statusesKey())
+    severities := parseJsonList(f, severitiesKey())
+    durations := parseJsonList(f, durationsKey())
+    category := f.text("statusCategory")
+    var incidentChildren: Json[] = [
+        kvNode([
+            kvEntry("Status", f.get("status"), false),
+            kvEntry("Severity", f.get("severity"), false),
+            kvEntry("Type", f.get("incidentType"), false),
+            kvEntry("Incident lead", f.get("lead"), false),
+            kvEntry("Mode", f.get("mode"), false),
+            kvEntry("Visibility", f.get("visibility"), false),
+            kvEntry("Declared", jsonValue(formatWhen(f.text("createdAt"))), false),
+            kvEntry("Reference", f.get("reference"), true)
+        ])
+    ]
+    if f.text("summary") != "" {
+        incidentChildren.push(mutedNode(f.text("summary")))
+    }
+    var sections: Json[] = [sectionNode("Incident", incidentChildren)]
+    if durations.length > 0 {
+        var durEntries: Json[] = []
+        for d in durations {
+            durEntries.push(kvEntry(d.text("name"), jsonValue(formatDuration(d.num("seconds"))), false))
+        }
+        sections.push(sectionNode("Durations", [kvNode(durEntries)]))
+    }
+    var promptFields: Json[] = [
+        Json { key: "message", label: "Update", kind: "text", required: true, multiline: true }
+    ]
+    if statuses.length > 0 {
+        promptFields.push(selectField("statusId", "Move to status", statuses, false))
+    }
+    if severities.length > 0 {
+        promptFields.push(selectField("severityId", "Change severity", severities, false))
+    }
+    var headerActions: Json[] = [
+        Json {
+            kind: "action",
+            label: "Post update",
+            action: Json {
+                type: "prompt-nosql-command",
+                command: cmdPostUpdate(),
+                title: "Post an update",
+                description: "Shared in the incident channel and on the incident's timeline. Moving status or severity here records why.",
+                fields: promptFields,
+                submitLabel: "Post update"
+            }
+        }
+    ]
+    if f.text("slackChannelUrl") != "" {
+        headerActions.push(openUrlNode("Open Slack channel", f.text("slackChannelUrl")))
+    }
+    if f.text("callUrl") != "" {
+        headerActions.push(openUrlNode("Join call", f.text("callUrl")))
+    }
+    if f.text("permalink") != "" {
+        headerActions.push(openUrlNode("Open in incident.io", f.text("permalink")))
+    }
+    dot := category == "triage"
+        ? "error"
+        : (category == "live" || category == "paused")
+            ? "degraded"
+            : "healthy"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["incident.io incident", f.text("severity")]),
+        status: Json { kind: "status-dot", status: dot, label: f.text("status") },
+        headerActions,
+        sections
+    }
+}
+
+func renderEscalation(r: Json) Json {
+    f := r.get("fields")
+    status := f.text("status")
+    events := parseJsonList(f, eventsKey())
+    isOpen := includes(["pending", "triggered", "snoozed", "delayed", "pending_repeat"], status)
+    var headerActions: Json[] = []
+    if isOpen {
+        headerActions.push(pluginActionNode("Acknowledge", actAcknowledge(), "", "Acknowledged", false))
+        headerActions.push(pluginActionNode(
+            "Cancel",
+            actCancel(),
+            "Cancel this escalation? Nobody else on the path is paged.",
+            "Escalation cancelled",
+            true
+        ))
+    }
+    var historyChild = mutedNode("No events yet.")
+    if events.length > 0 {
+        var rows: Json[] = []
+        for e in events {
+            rows.push(Json {
+                cells: Json {
+                    at: formatWhen(e.text("at")),
+                    event: replace(e.text("event"), "_", " "),
+                    users: e.text("users")
+                }
+            })
+        }
+        historyChild = Json {
+            kind: "table",
+            columns: [
+                Json { key: "at", label: "When" },
+                Json { key: "event", label: "What" },
+                Json { key: "users", label: "Who", width: "wide" }
+            ],
+            rows
+        }
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["incident.io escalation", f.text("priority")]),
+        status: Json {
+            kind: "status-dot",
+            status: isOpen ? "error" : status == "acked" ? "degraded" : "healthy",
+            label: status
+        },
+        headerActions,
+        sections: [
+            sectionNode("Escalation", [
+                kvNode([
+                    kvEntry("Status", jsonValue(status), false),
+                    kvEntry("Priority", f.get("priority"), false),
+                    kvEntry("Alerts", f.get("alerts"), false),
+                    kvEntry("Incidents", f.get("incidents"), false),
+                    kvEntry("Created", jsonValue(formatWhen(f.text("createdAt"))), false)
+                ])
+            ]),
+            sectionNode("History", [historyChild])
+        ]
+    }
+}
+
+func renderSchedule(r: Json) Json {
+    f := r.get("fields")
+    shifts := parseJsonList(f, shiftsKey())
+    overrides := parseJsonList(f, overridesKey())
+    users := parseJsonList(f, usersKey())
+    layers := parseJsonList(f, layersKey())
+    var headerActions: Json[] = []
+    if users.length > 0 && layers.length > 0 {
+        headerActions.push(Json {
+            kind: "action",
+            label: "Add override",
+            action: Json {
+                type: "prompt-nosql-command",
+                command: cmdAddOverride(),
+                title: "Put someone on call for a while",
+                description: "The override replaces whoever the rotation has on call for that window.",
+                fields: [
+                    selectField("userId", "Who", users, true),
+                    selectField("layer", "Rotation", layers, true),
+                    Json { key: "start", label: "From", kind: "datetime", required: true },
+                    Json { key: "end", label: "To", kind: "datetime", required: true }
+                ],
+                submitLabel: "Add override"
+            }
+        })
+    }
+    if f.text("permalink") != "" {
+        headerActions.push(openUrlNode("Edit in incident.io", f.text("permalink")))
+    }
+    onCallNow := f.text("onCallNow")
+    var out = Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["incident.io schedule", f.text("timezone")]),
+        headerActions,
+        sections: [
+            sectionNode("On call now", [
+                onCallNow != ""
+                    ? kvNode([kvEntry("On call", jsonValue(onCallNow), false)])
+                    : mutedNode("Nobody is on call right now.")
+            ]),
+            sectionNode("Next 7 days", [
+                shifts.length == 0 ? mutedNode("No shifts.") : shiftsTable(shifts, false)
+            ]),
+            sectionNode("Overrides", [
+                overrides.length == 0 ? mutedNode("No upcoming overrides.") : shiftsTable(overrides, true)
+            ])
+        ]
+    }
+    if onCallNow != "" {
+        out = out.set("status", Json { kind: "status-dot", status: "healthy", label: onCallNow })
+    }
+    return out
+}
+
+func renderAlertSource(r: Json) Json {
+    f := r.get("fields")
+    alerts := parseJsonList(f, alertsKey())
+    sendable := f.get("hasToken").kind() == "boolean" && f.flag("hasToken")
+    autoRes := f.get("autoResolveMinutes")
+    autoResText := autoRes.present() && autoRes.asNum() != 0 ? (autoRes.asText() + " min") : ""
+    var alertsChild = mutedNode("No recent alerts.")
+    if alerts.length > 0 {
+        var rows: Json[] = []
+        for a in alerts {
+            rows.push(Json {
+                cells: Json {
+                    title: a.text("title"),
+                    status: a.text("status"),
+                    key: a.text("key"),
+                    at: formatWhen(a.text("at"))
+                }
+            })
+        }
+        alertsChild = Json {
+            kind: "table",
+            columns: [
+                Json { key: "title", label: "Alert", width: "wide" },
+                Json { key: "status", label: "Status" },
+                Json { key: "key", label: "Dedup key", mono: true },
+                Json { key: "at", label: "At" }
+            ],
+            rows
+        }
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["incident.io alert source", f.text("sourceType")]),
+        sections: [
+            sectionNode("Source", [
+                kvNode([
+                    kvEntry("Type", f.get("sourceType"), false),
+                    kvEntry("Auto-resolve after", jsonValue(autoResText), false),
+                    kvEntry("Alert source ID", r.get("externalId"), true)
+                ]),
+                mutedNode(
+                    sendable
+                        ? "Alert routing rules in Infrawrench can send alerts to this source."
+                        : "Only HTTP sources can receive alerts from Infrawrench."
+                )
+            ]),
+            sectionNode("Recent alerts", [alertsChild])
+        ]
+    }
+}
+
+func renderPath(r: Json) Json {
+    f := r.get("fields")
+    responders := parseJsonList(f, respondersKey())
+    var respondersChild = mutedNode("Nobody would be paged right now.")
+    if responders.length > 0 {
+        var rows: Json[] = []
+        for u in responders {
+            rows.push(Json {
+                cells: Json {
+                    name: u.text("name"),
+                    email: u.text("description")
+                }
+            })
+        }
+        respondersChild = Json {
+            kind: "table",
+            columns: [
+                Json { key: "name", label: "Who", width: "wide" },
+                Json { key: "email", label: "Email" }
+            ],
+            rows
+        }
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["incident.io escalation path", f.text("kind")]),
+        sections: [
+            sectionNode("Would page now", [respondersChild]),
+            sectionNode("Path", [
+                kvNode([
+                    kvEntry("Levels", f.get("levels"), false),
+                    kvEntry("Escalation path ID", r.get("externalId"), true)
+                ])
+            ])
+        ]
+    }
+}
+
+func renderMaintenance(r: Json) Json {
+    f := r.get("fields")
+    state := f.text("state")
+    var headerActions: Json[] = []
+    if state == "active" {
+        headerActions.push(pluginActionNode(
+            "End now",
+            actEndMaintenance(),
+            "End this maintenance window now? Matching alerts start paging again.",
+            "Maintenance ended",
+            false
+        ))
+    }
+    var children: Json[] = [
+        kvNode([
+            kvEntry("Starts", jsonValue(formatWhen(f.text("startAt"))), false),
+            kvEntry("Ends", jsonValue(formatWhen(f.text("endAt"))), false)
+        ])
+    ]
+    if f.text("message") != "" {
+        children.push(mutedNode(f.text("message")))
+    }
+    dot := state == "active" ? "info" : state == "upcoming" ? "provisioning" : "unknown"
+    return Json {
+        title: r.text("displayName"),
+        subtitle: joinSubtitle(["incident.io maintenance window", state]),
+        status: Json { kind: "status-dot", status: dot, label: state },
+        headerActions,
+        sections: [sectionNode("Window", children)]
+    }
+}
+
+func renderSimple(r: Json, subtitle: string, entries: Json[]) Json {
+    f := r.get("fields")
+    var headerActions: Json[] = []
+    if f.text("publicUrl") != "" {
+        headerActions.push(openUrlNode("Open status page", f.text("publicUrl")))
+    }
+    var children: Json[] = [kvNode(entries)]
+    if f.text("description") != "" {
+        children.push(mutedNode(f.text("description")))
+    }
+    return Json {
+        title: r.text("displayName"),
+        subtitle,
+        headerActions,
+        sections: [sectionNode("Details", children)]
+    }
+}
+
+export func renderIncidentIoDetail(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    f := r.get("fields")
+    if typeId == "incident-io-incident" { return renderIncident(r) }
+    if typeId == "incident-io-escalation" { return renderEscalation(r) }
+    if typeId == "incident-io-schedule" { return renderSchedule(r) }
+    if typeId == "incident-io-alert-source" { return renderAlertSource(r) }
+    if typeId == "incident-io-escalation-path" { return renderPath(r) }
+    if typeId == "incident-io-maintenance-window" { return renderMaintenance(r) }
+    if typeId == "incident-io-alert-route" {
+        return renderSimple(r, "incident.io alert route", [kvEntry("Enabled", f.get("enabled"), false)])
+    }
+    if typeId == "incident-io-severity" {
+        return renderSimple(r, "incident.io severity", [kvEntry("Rank", f.get("rank"), false)])
+    }
+    if typeId == "incident-io-status" {
+        return renderSimple(r, "incident.io incident status", [
+            kvEntry("Category", f.get("category"), false),
+            kvEntry("Rank", f.get("rank"), false)
+        ])
+    }
+    if typeId == "incident-io-catalog-type" {
+        return renderSimple(r, "incident.io catalog type", [
+            kvEntry("Type name", f.get("typeName"), true),
+            kvEntry("Entries", f.get("entries"), false),
+            kvEntry("Synced from", f.get("syncedFrom"), false),
+            kvEntry("Last synced", jsonValue(formatWhen(f.text("lastSyncedAt"))), false),
+            kvEntry("Editable", f.get("editable"), false)
+        ])
+    }
+    if typeId == "incident-io-workflow" {
+        return renderSimple(r, joinSubtitle(["incident.io workflow", f.text("state")]), [
+            kvEntry("State", f.get("state"), false),
+            kvEntry("Trigger", f.get("trigger"), false),
+            kvEntry("Folder", f.get("folder"), false),
+            kvEntry("Steps", f.get("steps"), false)
+        ])
+    }
+    if typeId == "incident-io-status-page" {
+        return renderSimple(r, "incident.io status page", [kvEntry("Public URL", f.get("publicUrl"), true)])
+    }
+    if typeId == "incident-io-user" {
+        return renderSimple(r, joinSubtitle(["incident.io user", f.text("role")]), [
+            kvEntry("Email", f.get("email"), true),
+            kvEntry("Role", f.get("role"), false),
+            kvEntry("On-call seat", f.get("onCallSeat"), false),
+            kvEntry("Response seat", f.get("responseSeat"), false),
+            kvEntry("Active", f.get("active"), false)
+        ])
+    }
+    if typeId == "incident-io-team" {
+        return renderSimple(r, "incident.io team", [kvEntry("Members", f.get("members"), false)])
+    }
+    var fallbackEntries: Json[] = []
+    for k in f.keys() {
+        fallbackEntries.push(kvEntry(k, f.get(k), false))
+    }
+    return Json {
+        title: r.text("displayName"),
+        sections: [sectionNode("Details", [kvNode(fallbackEntries)])]
+    }
+}
+
+func sidebarItem(r: Json, status: string, label: string) Json {
+    lbl := r.text("displayName") != "" ? r.text("displayName") : r.text("id")
+    return Json {
+        id: r.text("id"),
+        label: lbl,
+        status: Json { kind: "status-dot", status, label }
+    }
+}
+
+export func renderIncidentIoSidebar(r: Json) Json {
+    typeId := r.text("resourceTypeId")
+    f := r.get("fields")
+    if typeId == "incident-io-incident" {
+        c := f.text("statusCategory")
+        st := c == "triage" ? "error" : (c == "live" || c == "paused") ? "degraded" : "healthy"
+        lbl := f.text("status") != "" ? f.text("status") : c
+        return sidebarItem(r, st, lbl)
+    }
+    if typeId == "incident-io-escalation" {
+        s := f.text("status")
+        st := s == "triggered" ? "error" : s == "acked" ? "degraded" : "healthy"
+        return sidebarItem(r, st, s)
+    }
+    if typeId == "incident-io-workflow" {
+        state := f.text("state")
+        st := state == "active" ? "healthy" : state == "error" ? "error" : "info"
+        return sidebarItem(r, st, state)
+    }
+    if typeId == "incident-io-alert-route" {
+        disabled := f.get("enabled").kind() == "boolean" && !f.flag("enabled")
+        return sidebarItem(r, disabled ? "info" : "healthy", disabled ? "Disabled" : "Enabled")
+    }
+    return sidebarItem(r, "info", replace(replace(typeId, "incident-io-", ""), "-", " "))
+}

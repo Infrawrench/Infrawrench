@@ -1,0 +1,201 @@
+import { trim, len } from "std/str"
+import { isoMillis } from "std/time"
+import { finite, floor, parseNumber } from "std/math"
+import { includes } from "std/collections"
+import { validDay } from "../dates"
+import { textOr, nullable } from "../records"
+import { saveRecord } from "./feeds"
+
+export func reportRoot(network: bool) string {
+    return network ? "/network-flows" : "/commitments"
+}
+
+export func reportConfig(network: bool) Json {
+    return Json { version: 1, dateRange: Json { kind: "relative", preset: network ? "30d" : "90d" },
+        granularity: network ? "daily" : "weekly", groupBy: network ? "traffic_class" : "none",
+        filters: Json {}, metric: network ? "both" : "coverage" }
+}
+
+export func reportMetrics(network: bool) Json {
+    if network { return Json { cost: "Estimated cost", bytes: "Bytes", both: "Bytes and estimated cost" } }
+    return Json { coverage: "Coverage", eligibleCoverage: "Coverage of eligible usage", utilization: "Utilization",
+        effectiveSavingsRate: "Effective savings rate", netSavings: "Net savings vs on-demand", onDemandRemainder: "On-demand remainder",
+        commitmentCost: "Commitment cost", usedCommitmentCost: "Used commitment cost", unusedCommitmentCost: "Unused commitment cost" }
+}
+
+export func reportGroups(network: bool) Json {
+    if network {
+        return Json { none: "No grouping", pair: "Flow pair", source: "Source", destination: "Destination",
+            traffic_class: "Traffic class", service: "Peer service", zone_pair: "Zone pair", region_pair: "Region pair",
+            account: "Account", network: "VPC / network" }
+    }
+    return Json { none: "No grouping", provider: "Provider", commitment_type: "Commitment type", commitment: "Commitment",
+        service: "Service", account: "Account", region: "Region" }
+}
+
+export func granularities(network: bool) Json {
+    bins := Json { daily: "Daily", weekly: "Weekly", monthly: "Monthly" }
+    return network ? bins : bins.set("quarterly","Quarterly")
+}
+
+export func windows() Json {
+    return Json { "7d": "Last 7 days", "30d": "Last 30 days", "90d": "Last 90 days", mtd: "Month to date",
+        last_month: "Last month", qtd: "Quarter to date", ytd: "Year to date", "6m": "Last 6 months", "12m": "Last 12 months", custom: "Custom dates" }
+}
+
+func normalizeFilters(network: bool, filters: Json) Json {
+    allowed := filterLabels(network)
+    var result = Json {}
+    for key in filters.keys() {
+        if !allowed.get(key).present() || filters.get(key).kind() != "array" { return Json { error: "Invalid report filter." } }
+        if network && filters.rows(key).length > 200 { return Json { error: "Choose at most 200 values for "+allowed.text(key)+"." } }
+        var cleaned: string[] = []
+        for value in filters.rows(key) {
+            entry := value.asText()
+            if value.kind() != "string" || (network && trim(entry) == "") || (!network && len(entry) > 500) {
+                return Json { error: "Invalid value for "+allowed.text(key)+"." }
+            }
+            if trim(entry) == "" || includes(cleaned,entry) { continue }
+            if key == "directions" && !includes(["ingress","egress"],entry) { return Json { error: "Choose Ingress or Egress." } }
+            if key == "trafficClasses" && !includes(trafficClasses(),entry) { return Json { error: "Choose an available traffic class." } }
+            if key == "commitmentTypes" && !includes(["reservation","savings_plan","committed_use"],entry) {
+                return Json { error: "Choose an available commitment type." }
+            }
+            cleaned.push(entry)
+        }
+        if cleaned.length > 200 { return Json { error: "Choose at most 200 values for "+allowed.text(key)+"." } }
+        if cleaned.length > 0 { result = result.set(key,cleaned) }
+    }
+    return result
+}
+
+func trafficClasses() string[] {
+    return ["intra_zone","cross_zone","cross_region","internet_egress","internet_ingress","provider_service","nat_gateway","private_interconnect","unknown"]
+}
+
+export func reportInput(network: bool, item: Json, config: Json, limit: string) Json {
+    name := trim(item.text("name"))
+    description := trim(item.text("description"))
+    if name == "" || len(name) > 120 { return Json { error: "Enter a report name of up to 120 characters." } }
+    if len(description) > 2000 { return Json { error: "Keep the description under 2,000 characters." } }
+    if !granularities(network).get(config.text("granularity")).present() { return Json { error: "Choose a valid granularity." } }
+    if !reportGroups(network).get(config.text("groupBy")).present() { return Json { error: "Choose a valid grouping." } }
+    if !reportMetrics(network).get(config.text("metric")).present() { return Json { error: "Choose a valid metric." } }
+    dates := config.get("dateRange")
+    if dates.text("kind") == "absolute" {
+        start := dates.text("from")
+        end := dates.text("to")
+        if !validDay(start) || !validDay(end) { return Json { error: "Choose a valid date range." } }
+        days := (isoMillis(end)-isoMillis(start))/86400000+1
+        maxDays := network ? 366 : config.text("granularity") == "daily" ? 367 : 1096
+        if days < 1 || days > maxDays { return Json { error: "Choose a date range between 1 and " + maxDays + " days." } }
+    } else if dates.text("kind") != "relative" || !windows().get(dates.text("preset")).present() || dates.text("preset") == "custom" {
+        return Json { error: "Choose a valid date range." }
+    }
+    filters := normalizeFilters(network,config.get("filters"))
+    if filters.text("error") != "" { return filters }
+    var output = config.set("filters",filters)
+    if network {
+        n := parseNumber(limit)
+        if !finite(n) || n != floor(n) || n < 1 || n > 200 { return Json { error: "Choose between 1 and 200 groups." } }
+        output = n == 25 ? output.dropKey("topN") : output.set("topN",n)
+    }
+    body := Json { name, description: nullable(description), folderId: nullable(item.text("folderId")), config: output }
+    return saveRecord(reportRoot(network)+"/reports",item.text("id"),body)
+}
+
+export func filterLabels(network: bool) Json {
+    if network {
+        return Json { accountIds: "Accounts", trafficClasses: "Traffic classes", directions: "Direction", networks: "VPCs / networks",
+            regions: "Regions", zones: "Availability zones", sourceRefs: "Sources", destinationRefs: "Destinations", services: "Peer services", resourceTypes: "Peer resource types" }
+    }
+    return Json { providers: "Providers", commitmentTypes: "Commitment types", accountIds: "Accounts", services: "Services", regions: "Regions", commitmentIds: "Commitments" }
+}
+
+export func reportOptions(options: Json, key: string) Json {
+    if key == "directions" { return Json { egress: "Egress", ingress: "Ingress" } }
+    if key == "trafficClasses" && !options.get("trafficClasses").present() {
+        var classes = Json {}
+        for id in trafficClasses() { classes = classes.set(id,id) }
+        return classes
+    }
+    if key == "commitmentTypes" { return Json { reservation: "Reservations", savings_plan: "Savings plans", committed_use: "Committed-use discounts" } }
+    endpoint := key == "destinationRefs" || key == "sourceRefs"
+    group := endpoint ? "endpoints" : key == "accountIds" ? "accounts" : key == "commitmentIds" ? "commitments" : key
+    var values = Json {}
+    for option in options.rows(group) {
+        if key == "sourceRefs" && option.text("side") == "destination" { continue }
+        if key == "destinationRefs" && option.text("side") == "source" { continue }
+        if option.kind() == "string" { values = values.set(option.asText(),option); continue }
+        id := option.text(endpoint ? "ref" : key == "accountIds" ? "id" : key == "providers" ? "pluginId" : "commitmentId")
+        label := textOr(option.text("label"),textOr(option.text("name"),textOr(option.text("displayName"),option.text("description"))))
+        if id != "" { values = values.set(id,textOr(label,id)) }
+    }
+    return values
+}
+
+export func setReportFilter(config: Json, key: string, values: string[]) Json {
+    filters := config.get("filters")
+    return config.set("filters",values.length == 0 ? filters.dropKey(key) : filters.set(key,values))
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func report_editors_preserve_scope_folder_and_filter_values_when_changing_date_windows() {
+        expectedNet := Json {
+            version: 1,
+            dateRange: Json { kind: "relative", preset: "30d" },
+            granularity: "daily",
+            groupBy: "traffic_class",
+            filters: Json {},
+            metric: "both"
+        }
+        expectedCommit := Json {
+            version: 1,
+            dateRange: Json { kind: "relative", preset: "90d" },
+            granularity: "weekly",
+            groupBy: "none",
+            filters: Json {},
+            metric: "coverage"
+        }
+        var emptyVals: string[] = []
+        for network in [true, false] {
+            cfg := reportConfig(network)
+            assert(cfg.equivalent(network ? expectedNet : expectedCommit))
+            tagged := setReportFilter(cfg, "accountIds", ["a"])
+            assert(tagged.get("filters").equivalent(Json { accountIds: ["a"] }))
+            assert(setReportFilter(tagged, "accountIds", emptyVals).equivalent(cfg))
+
+            item := Json {
+                id: "id/one",
+                name: "  Transfer  ",
+                description: "Scoped",
+                folderId: "folder"
+            }
+            saved := reportInput(network, item, tagged, "25")
+            assertEq(saved.text("path"), (network ? "/network-flows" : "/commitments") + "/reports/id%2Fone")
+            assertEq(saved.text("method"), "PUT")
+            assert(saved.get("body").equivalent(Json {
+                name: "Transfer",
+                description: "Scoped",
+                folderId: "folder",
+                config: tagged
+            }))
+            absolute := tagged.set("dateRange", Json { kind: "absolute", from: "2020-01-01", to: "2026-01-01" })
+            assert(reportInput(network, item, absolute, "25").text("error") != "")
+            assert(reportInput(network, Json { name: "" }, cfg, "25").text("error") != "")
+        }
+
+        endpoints := Json {
+            endpoints: [
+                Json { side: "source", ref: "a", label: "Web" },
+                Json { side: "destination", ref: "b", label: "DB" }
+            ]
+        }
+        assert(reportOptions(endpoints, "sourceRefs").equivalent(Json { a: "Web" }))
+        assert(reportOptions(endpoints, "destinationRefs").equivalent(Json { b: "DB" }))
+    }
+}

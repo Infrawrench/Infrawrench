@@ -1,0 +1,132 @@
+import { copyText } from "std/app"
+import { encodeUrlComponent } from "std/url"
+import { readJson, jsonField } from "std/json"
+import { now, sleep } from "std/time"
+import { cloudBaseUrl } from "@infrawrench/ship-ui-core"
+import { orgRequest } from "../organization"
+import { primary, secondary, serviceInput } from "../services/form"
+import { rowWith } from "./tunnels"
+import { currentDriver, inviteExpiry, joinedPeople, personCalled } from "./share"
+
+export func RoleBadge(role: string) {
+    if role == "driver" { return <span class="text-[10px] px-1.5 py-0.5 rounded bg-green-500/15 text-success" title="Holds the keyboard. Everyone else's keystrokes are dropped by the server.">driver</span> }
+    return <span class="text-[10px] px-1.5 py-0.5 rounded bg-surface-overlay text-on-surface-tertiary" title="Watching. Their keystrokes never reach the host.">observer</span>
+}
+
+// `live` is {liveConsoleId, routingKey} once the shell is open, and `state` the
+// last console:state the server sent.
+export func ShareBar(live: string, state: string, open: () => void) {
+    share := jsonField(state, "share")
+    people := joinedPeople(readJson(state).rows("participants"))
+    driver := currentDriver(people)
+    return (
+        <div class="h-12 shrink-0 flex items-center justify-end gap-3 px-3 border-b border-border bg-surface">
+            {share != "" ? <span class="text-[11px] text-on-surface-tertiary truncate">{"Live with " + people.length + (people.length == 1 ? " person" : " people") + (driver.present() ? " · " + personCalled(driver) + " is driving" : "")}</span> : null}
+            <button class={(share != "" ? primary() : secondary()) + " shrink-0"} disabled={live == ""} title={live != "" ? "Share this live session with a colleague" : "Available once the terminal is connected"} onClick={() => { open() }}>
+                {share != "" ? "Shared · " + people.length : "Share"}
+            </button>
+        </div>
+    )
+}
+
+export func SharePanel(org: string, token: string, live: string, state: string, close: () => void) {
+    var allow = true
+    var busy = false
+    var problem = ""
+    // Shown once: only its digest is stored.
+    var invite = ""
+    var copied = false
+    var clock = now()
+    info := readJson(state)
+    share := info.get("share")
+    people := joinedPeople(info.rows("participants"))
+    you := info.text("youParticipantId")
+    owner := share.present() && you != "" && share.text("ownerUserId") == rowWith(people, "id", you).text("userId")
+    driving := currentDriver(people).text("id") == you && you != ""
+    base := "/shared-consoles/" + encodeUrlComponent(share.text("id"))
+    run := (method: string, path: string, body: Json, done: (answer: Json) => void) => {
+        if busy { return }
+        busy = true
+        problem = ""
+        spawn (() => {
+            answer := readJson(orgRequest(org, token, method, path, method == "DELETE" ? "" : body.encode()))
+            busy = false
+            if answer.text("error") != "" { problem = answer.text("error"); return }
+            done(answer)
+        })()
+    }
+    link := invite == "" ? "" : cloudBaseUrl() + "/share/" + invite
+    small := "text-[11px] disabled:opacity-50"
+    return (
+        <div role="dialog" ariaModal ariaLabel="Share this console" class="absolute inset-0 z-30 bg-black/60 flex items-center justify-center p-6" onKeyDown={(key: string) => { if key == "escape" { close() } }} onTick={() => { clock = now() }} intervalMs={1000}>
+            <div class="w-full max-w-lg max-h-full overflow-y-auto rounded-xl bg-surface-raised border border-border p-5 flex flex-col gap-4">
+                <div class="flex flex-col gap-1">
+                    <h2 class="text-base font-semibold text-on-surface">Share this console</h2>
+                    <span class="text-xs text-on-surface-tertiary whitespace-normal">{share.present() ? share.text("username") + "@" + share.text("host") + ": everyone here sees this terminal live." : "Invite a colleague to watch this session, and optionally hand them the keyboard."}</span>
+                </div>
+                <span class="text-xs text-on-surface-tertiary border border-border rounded-lg p-3 whitespace-normal">Guests must be members of this organization with terminal access to this resource; the link alone grants nothing. Joins, handovers and departures are audit-logged, and recordings name everyone on the console.</span>
+                {problem != "" ? <span class="text-xs text-danger whitespace-normal" role="alert">{problem}</span> : null}
+                {!share.present() ? (
+                    <div class="flex flex-col gap-3 items-start">
+                        <div class="flex items-start gap-2 text-xs text-on-surface-secondary">
+                            <input id="share-handover" type="checkbox" checked={allow} onChange={(on: bool) => { allow = on }} />
+                            <label htmlFor="share-handover" class="flex flex-col"><span>Allow handing over the keyboard.</span><span class="text-on-surface-tertiary whitespace-normal">Leave off for a read-only share: only you can type, enforced by the server.</span></label>
+                        </div>
+                        <button class={primary()} disabled={busy || live == ""} onClick={() => {
+                            run("POST", "/shared-consoles", Json { liveConsoleId: jsonField(live, "liveConsoleId"), routingKey: jsonField(live, "routingKey"), allowHandover: allow }, (answer: Json) => { invite = answer.text("inviteToken") })
+                        }}>{busy ? "Sharing…" : "Start sharing"}</button>
+                    </div>
+                ) : (
+                    <div class="flex flex-col gap-4">
+                        <div class="flex flex-col gap-2">
+                            <h3 class="text-xs font-medium uppercase text-on-surface-tertiary">Invite link</h3>
+                            {invite != "" ? (
+                                <div class="flex flex-col gap-1">
+                                    <div class="flex gap-2">
+                                        <input ariaLabel="Invite link" readOnly={true} value={link} class={serviceInput() + " font-mono text-xs"} />
+                                        <button class={secondary()} onClick={() => {
+                                            if copyText(link) { copied = true; spawn (() => { sleep(2000); copied = false })() } else { problem = "Couldn't reach the clipboard. Select the link and copy it manually." }
+                                        }}>{copied ? "Copied" : "Copy"}</button>
+                                    </div>
+                                    <span class="text-[11px] text-on-surface-tertiary whitespace-normal">{"Shown once, single use (" + inviteExpiry(share.text("inviteExpiresAt"), clock) + "). Create another for a second guest."}</span>
+                                </div>
+                            ) : (<span class="text-xs text-on-surface-tertiary whitespace-normal">{share.text("inviteConsumedAt") != "" ? "The last invite has been used." : share.text("inviteExpiresAt") != "" ? "An invite is outstanding (…" + share.text("inviteTokenPrefix") + ", " + inviteExpiry(share.text("inviteExpiresAt"), clock) + "). The link itself cannot be shown again." : "No open invite."}</span>)}
+                            {owner ? (
+                                <div class="flex gap-2">
+                                    <button class={secondary()} disabled={busy} onClick={() => { run("POST", base + "/invites", Json {}, (answer: Json) => { invite = answer.text("inviteToken"); copied = false }) }}>New invite link</button>
+                                    {share.text("inviteExpiresAt") != "" ? <button class={secondary()} disabled={busy} onClick={() => { run("DELETE", base + "/invites", Json {}, (_answer: Json) => { invite = "" }) }}>Withdraw</button> : null}
+                                </div>
+                            ) : null}
+                        </div>
+                        <div class="flex flex-col gap-2">
+                            <h3 class="text-xs font-medium uppercase text-on-surface-tertiary">On this console</h3>
+                            <div class="flex flex-col border border-border rounded-lg">
+                                {people.map((person) => (
+                                    <div class="flex items-center gap-2 px-3 py-2 border-b border-border">
+                                        <span class="flex-1 truncate text-sm text-on-surface">{personCalled(person) + (person.text("id") == you ? " (you)" : "") + (person.text("userId") == share.text("ownerUserId") ? " · sharer" : "")}</span>
+                                        <RoleBadge role={person.text("role")} />
+                                        {person.text("driverRequestedAt") != "" && person.text("role") != "driver" ? <span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-warning" title="They have asked for the keyboard">asked</span> : null}
+                                        {(driving || owner) && person.text("role") != "driver" && share.flag("allowHandover") ? (
+                                            <button class={small + " text-info"} disabled={busy} ariaLabel={"Give the keyboard to " + personCalled(person)} onClick={() => { run("POST", base + "/handover", Json { participantId: person.text("id") }, (_answer: Json) => {}) }}>give keyboard</button>
+                                        ) : null}
+                                        {owner && person.text("userId") != share.text("ownerUserId") ? (
+                                            <button class={small + " text-danger"} disabled={busy} ariaLabel={"Remove " + personCalled(person)} onClick={() => { run("DELETE", base + "/participants/" + encodeUrlComponent(person.text("id")), Json {}, (_answer: Json) => {}) }}>remove</button>
+                                        ) : null}
+                                    </div>
+                                ))}
+                            </div>
+                            {!share.flag("allowHandover") ? <span class="text-[11px] text-on-surface-tertiary">Read-only share: the keyboard cannot be handed over.</span> : null}
+                        </div>
+                        {owner ? (
+                            <div class="flex items-center justify-between gap-3">
+                                <span class="text-[11px] text-on-surface-tertiary whitespace-normal">Revoking disconnects everyone. Your own session keeps running.</span>
+                                <button class="px-3 py-1.5 text-sm border border-border text-danger rounded-lg shrink-0 disabled:opacity-50" disabled={busy} onClick={() => { run("DELETE", base, Json {}, (_answer: Json) => { close() }) }}>Revoke share</button>
+                            </div>
+                        ) : null}
+                    </div>
+                )}
+                <div class="flex justify-end"><button class={secondary()} onClick={() => { close() }}>Close</button></div>
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,133 @@
+import { containsText } from "std/str"
+import { jsonField, jsonSubArray } from "std/json"
+import { formatNumericDateTime } from "std/time"
+
+func contact(person: string) string {
+    if jsonField(person,"name") != "" { return jsonField(person,"name") }
+    return jsonField(person,"email") != "" ? jsonField(person,"email") : jsonField(person,"userId")
+}
+
+func enabledName(item: string, key: string) string {
+    return jsonField(item,key) + (jsonField(item,"enabled") == "true" ? "" : " (disabled)")
+}
+
+func CardTitle(text: string) {
+    return (<span class="text-xs font-semibold tracking-wide text-on-surface-faint mb-2">{text}</span>)
+}
+
+func Findings(data: string) {
+    feeds := jsonField(data,"unavailable")
+    findings := jsonField(data,"findings")
+    posture := jsonField(findings,"posture")
+    counts := jsonField(posture,"counts")
+    orphans := jsonSubArray(findings,"orphans")
+    backups := jsonSubArray(data,"backups")
+    return (
+        <div class="flex flex-col gap-2 text-sm">
+            {!containsText(feeds,"posture") ? (
+                <div class="flex flex-col gap-0.5">
+                    <span class="text-on-surface whitespace-normal">{"Posture: " + jsonField(counts,"critical") + " critical, " + jsonField(counts,"high") + " high, " + jsonField(counts,"medium") + " medium, " + jsonField(counts,"low") + " low"}</span>
+                    {jsonSubArray(data,"issues").map((issue) => (
+                        <div class="flex gap-1 text-xs text-on-surface-secondary">
+                            <span class={jsonField(issue,"severity") == "critical" ? "text-danger" : (jsonField(issue,"severity") == "high" ? "text-severe" : "text-on-surface-faint")}>{jsonField(issue,"severityLabel")}</span>
+                            <span class="whitespace-normal">{jsonField(issue,"title") + " on " + jsonField(issue,"displayName")}</span>
+                        </div>
+                    ))}
+                    {jsonField(data,"extra") != "0" ? (<span class="text-xs text-on-surface-faint">{"and " + jsonField(data,"extra") + " more"}</span>) : null}
+                </div>
+            ) : null}
+            {!containsText(feeds,"orphaned") ? (
+                <div class="flex flex-col gap-0.5">
+                    <span class="text-on-surface">{"Orphaned resources: " + orphans.length}</span>
+                    {orphans.map((item) => (<span class="text-xs text-on-surface-secondary whitespace-normal">{jsonField(item,"resourceName") + ": " + jsonField(item,"reason")}</span>))}
+                </div>
+            ) : null}
+            {!containsText(feeds,"backup") ? (
+                <div class="flex flex-col gap-0.5">
+                    <span class="text-on-surface">{"Backup and restore-drill issues: " + backups.length}</span>
+                    {backups.map((item) => (<span title={jsonField(item,"detail")} class="text-xs text-on-surface-secondary whitespace-normal">{jsonField(item,"resourceName") + ": " + jsonField(item,"label")}</span>))}
+                </div>
+            ) : null}
+            {feeds != "" ? (<span class="text-xs text-warning whitespace-normal">{"Could not load: " + feeds + ". Those counts are left out, not zero."}</span>) : null}
+        </div>
+    )
+}
+
+export func ServiceSummary(data: string) {
+    cost := jsonField(data,"cost")
+    rota := jsonField(data,"onCall")
+    current := jsonField(rota,"current")
+    next := jsonField(rota,"next")
+    slos := jsonSubArray(data,"slos")
+    books := jsonSubArray(data,"runbooks")
+    changes := jsonSubArray(data,"changes")
+    return (
+        <div class="flex flex-col gap-3 shrink-0">
+            <div class="flex gap-3">
+                <section class="flex flex-col flex-1 min-w-0 rounded-xl border border-border bg-surface-raised shadow-card px-4 py-3">
+                    <CardTitle text={"COST, LAST " + jsonField(cost,"windowDays") + " DAYS"} />
+                    {jsonField(cost,"available") == "true" ? (
+                        <div class="flex flex-col">
+                            <span class="text-lg font-semibold text-on-surface tabular-nums">{jsonField(data,"total")}</span>
+                            <span class="text-xs text-on-surface-faint">{jsonField(cost,"costedMembers") + " of " + jsonField(data,"memberCount") + " members have per-resource cost rows"}</span>
+                            {jsonField(data,"budget") != "" ? (<span class="text-xs text-on-surface-secondary mt-1">{"Monthly budget: " + jsonField(data,"budget")}</span>) : null}
+                        </div>
+                    ) : (<span class="text-sm text-warning whitespace-normal">Unavailable: the cost data could not be read right now.</span>)}
+                </section>
+                <section class="flex flex-col flex-1 min-w-0 rounded-xl border border-border bg-surface-raised shadow-card px-4 py-3">
+                    <CardTitle text="ON CALL" />
+                    {rota == "" ? (
+                        <span class="text-sm text-on-surface-faint">No on-call schedule linked.</span>
+                    ) : (
+                        <div class="flex flex-col gap-0.5 text-sm">
+                            <span class="text-on-surface-secondary">{enabledName(rota,"scheduleName")}</span>
+                            {current != "" ? (
+                                <span class="text-on-surface whitespace-normal">{contact(current) + ", until " + formatNumericDateTime(jsonField(current,"endsAt"))}</span>
+                            ) : (<span class="text-warning">Nobody is on call right now.</span>)}
+                            {next != "" ? (<span class="text-xs text-on-surface-faint">{"Next: " + contact(next)}</span>) : null}
+                        </div>
+                    )}
+                </section>
+            </div>
+            <div class="flex gap-3">
+                <section class="flex flex-col flex-1 min-w-0 rounded-xl border border-border bg-surface-raised shadow-card px-4 py-3">
+                    <CardTitle text="SLOS" />
+                    {slos.length == 0 ? (<span class="text-sm text-on-surface-faint">No SLOs linked.</span>) : null}
+                    {slos.map((slo) => (
+                        <div class="flex items-center gap-1.5 text-sm">
+                            {jsonField(slo,"status") == "exhausted" || containsText(jsonField(slo,"status"),"burn") ? (
+                                <icon name="incidents" title={jsonField(slo,"state")} class={jsonField(slo,"status") == "slow_burn" ? "size-3.5 text-warning" : "size-3.5 text-danger"} />
+                            ) : null}
+                            <span class="flex-1 min-w-0 truncate text-on-surface">{jsonField(slo,"name")}</span>
+                            <span class="text-xs text-on-surface-secondary">{jsonField(slo,"state") + (jsonField(slo,"budget") == "" ? "" : " · " + jsonField(slo,"budget"))}</span>
+                        </div>
+                    ))}
+                </section>
+                <section class="flex flex-col flex-1 min-w-0 rounded-xl border border-border bg-surface-raised shadow-card px-4 py-3">
+                    <CardTitle text="RUNBOOKS" />
+                    {books.length == 0 ? (<span class="text-sm text-on-surface-faint">No runbooks linked.</span>) : null}
+                    {books.map((book) => (<span class="text-sm text-on-surface">{enabledName(book,"name")}</span>))}
+                </section>
+            </div>
+            <div class="flex gap-3">
+                <section class="flex flex-col flex-1 min-w-0 rounded-xl border border-border bg-surface-raised shadow-card px-4 py-3">
+                    <CardTitle text="FINDINGS" />
+                    <Findings data={data} />
+                </section>
+                <section class="flex flex-col flex-1 min-w-0 rounded-xl border border-border bg-surface-raised shadow-card px-4 py-3">
+                    <CardTitle text="RECENT CHANGES" />
+                    {changes.length == 0 ? (<span class="text-sm text-on-surface-faint">No recorded changes to members.</span>) : null}
+                    <div class="flex flex-col gap-1 text-sm">
+                        {changes.map((change) => (
+                            <div class="flex items-center gap-2">
+                                <span class="text-xs text-on-surface-faint shrink-0">{formatNumericDateTime(jsonField(change,"at"))}</span>
+                                <span class="text-on-surface-secondary min-w-0 truncate">{jsonField(change,"caption")}</span>
+                                {jsonField(change,"changed") != "" ? (<span class="text-xs text-on-surface-faint truncate">{"(" + jsonField(change,"changed") + ")"}</span>) : null}
+                            </div>
+                        ))}
+                    </div>
+                </section>
+            </div>
+        </div>
+    )
+}

@@ -1,0 +1,374 @@
+import { jsonValue } from "std/json"
+import { join } from "std/str"
+import { max, finite } from "std/math"
+import { isoMillis } from "std/time"
+import { Dict } from "std/collections"
+import { destinationOf, loggingTypeLabel } from "./logging"
+import { productLabel } from "./products"
+
+func epochIso() string { return "1970-01-01T00:00:00.000Z" }
+
+func baseInstance(accountId: string, typeId: string, externalId: string, displayName: string, fields: Json, extra: Json) Json {
+    var clean = Json {}
+    if fields.kind() == "object" {
+        for key in fields.keys() {
+            val := fields.get(key)
+            if !val.present() || val.kind() == "null" { continue }
+            if val.kind() == "string" && val.asText() == "" { continue }
+            clean = clean.set(key, val)
+        }
+    }
+    createdAt := extra.text("createdAt") != "" ? extra.text("createdAt") : epochIso()
+    updatedAt := extra.text("updatedAt") != "" ? extra.text("updatedAt") : createdAt
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + externalId,
+        pluginId: "fastly",
+        resourceTypeId: typeId,
+        accountId,
+        displayName: displayName != "" ? displayName : externalId,
+        fields: clean,
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId,
+        createdAt,
+        updatedAt
+    }
+    if extra.text("parentResourceId") != "" {
+        inst = inst.set("parentResourceId", jsonValue(extra.text("parentResourceId")))
+    }
+    return inst
+}
+
+export func serviceResourceId(accountId: string, serviceId: string) string {
+    return accountId + ":service:" + serviceId
+}
+
+// The version a service's children are read from: active, else the newest. Returns 0 when none.
+export func liveVersionOf(svc: Json) number {
+    versions := svc.rows("versions")
+    for v in versions {
+        if v.flag("active") && v.get("number").kind() == "number" {
+            return v.num("number")
+        }
+    }
+    verVal := svc.get("version")
+    if verVal.kind() == "number" && verVal.asNum() > 0 {
+        return verVal.asNum()
+    }
+    if verVal.kind() == "object" && verVal.num("number") > 0 {
+        return verVal.num("number")
+    }
+    var highest = 0
+    for v in versions {
+        n := v.num("number")
+        if n > highest { highest = n }
+    }
+    return highest
+}
+
+export func mapService(accountId: string, svc: Json, products: string[]) Json {
+    versions := svc.rows("versions")
+    activeVerObj := svc.get("active_version")
+    var activeVersion = 0
+    if activeVerObj.kind() == "object" && activeVerObj.get("number").kind() == "number" {
+        activeVersion = activeVerObj.num("number")
+    } else {
+        for v in versions {
+            if v.flag("active") && v.get("number").kind() == "number" {
+                activeVersion = v.num("number")
+                break
+            }
+        }
+    }
+    var latest = 0
+    for v in versions {
+        latest = max(latest, v.num("number"))
+    }
+    var domains: string[] = []
+    if activeVerObj.kind() == "object" {
+        for d in activeVerObj.rows("domains") {
+            dn := d.text("name")
+            if dn != "" { domains.push(dn) }
+        }
+    }
+    var prodLabels: string[] = []
+    for p in products { prodLabels.push(productLabel(p)) }
+
+    sid := svc.text("id")
+    var fields = Json {
+        name: svc.text("name"),
+        comment: svc.text("comment"),
+        "type": svc.text("type"),
+        domains: join(domains, ", "),
+        products: join(prodLabels, ", "),
+        serviceId: sid,
+        createdAt: svc.text("created_at"),
+        updatedAt: svc.text("updated_at")
+    }
+    if activeVersion > 0 { fields = fields.set("activeVersion", jsonValue(activeVersion)) }
+    if latest > 0 { fields = fields.set("latestVersion", jsonValue(latest)) }
+    if versions.length > 0 { fields = fields.set("versionCount", jsonValue(versions.length)) }
+    if activeVerObj.kind() == "object" {
+        fields = fields.set("backendCount", jsonValue(activeVerObj.rows("backends").length))
+    }
+    if svc.get("paused").kind() == "boolean" {
+        fields = fields.set("paused", svc.get("paused"))
+    }
+
+    var inst = baseInstance(accountId, "service", sid, svc.text("name"), fields, Json {
+        createdAt: svc.text("created_at"),
+        updatedAt: svc.text("updated_at")
+    })
+    var outputs = Json { serviceId: sid }
+    if domains.length > 0 { outputs = outputs.set("domain", jsonValue(domains[0])) }
+    return inst.set("resolvedOutputs", outputs)
+}
+
+export func mapVersion(accountId: string, svc: Json, v: Json) Json {
+    sid := svc.text("id")
+    sname := svc.text("name")
+    num := v.num("number")
+    label := (sname != "" ? sname : sid) + " v" + num
+    return baseInstance(accountId, "service-version", sid + "/" + num, label, Json {
+        comment: v.text("comment"),
+        number: num,
+        active: v.flag("active"),
+        locked: v.flag("locked"),
+        serviceName: sname,
+        serviceId: sid,
+        createdAt: v.text("created_at"),
+        updatedAt: v.text("updated_at")
+    }, Json {
+        createdAt: v.text("created_at"),
+        updatedAt: v.text("updated_at"),
+        parentResourceId: serviceResourceId(accountId, sid)
+    })
+}
+
+export func mapDomain(accountId: string, svc: Json, d: Json) Json {
+    sid := svc.text("id")
+    dname := d.text("name")
+    var fields = Json {
+        name: dname,
+        comment: d.text("comment"),
+        serviceName: svc.text("name"),
+        serviceId: sid
+    }
+    if d.get("version").kind() == "number" {
+        fields = fields.set("version", d.get("version"))
+    }
+    inst := baseInstance(accountId, "domain", sid + "/" + dname, dname, fields, Json {
+        parentResourceId: serviceResourceId(accountId, sid)
+    })
+    return inst.set("resolvedOutputs", Json { name: dname })
+}
+
+export func backendAddress(b: Json) string {
+    if b.text("address") != "" { return b.text("address") }
+    if b.text("hostname") != "" { return b.text("hostname") }
+    if b.text("ipv4") != "" { return b.text("ipv4") }
+    return b.text("ipv6")
+}
+
+export func mapBackend(accountId: string, svc: Json, b: Json) Json {
+    sid := svc.text("id")
+    bname := b.text("name")
+    address := backendAddress(b)
+    useSsl := b.flag("use_ssl")
+    var fields = Json {
+        name: bname,
+        address,
+        useSsl,
+        sslCertHostname: b.text("ssl_cert_hostname"),
+        sslSniHostname: b.text("ssl_sni_hostname"),
+        overrideHost: b.text("override_host"),
+        shield: b.text("shield"),
+        healthcheck: b.text("healthcheck"),
+        minTlsVersion: b.text("min_tls_version"),
+        serviceName: svc.text("name"),
+        serviceId: sid
+    }
+    if useSsl {
+        checkCert := b.get("ssl_check_cert").kind() == "boolean" ? b.flag("ssl_check_cert") : true
+        fields = fields.set("sslCheckCert", jsonValue(checkCert))
+    }
+    if b.get("port").kind() == "number" { fields = fields.set("port", b.get("port")) }
+    if b.get("connect_timeout").kind() == "number" { fields = fields.set("connectTimeout", b.get("connect_timeout")) }
+    if b.get("first_byte_timeout").kind() == "number" { fields = fields.set("firstByteTimeout", b.get("first_byte_timeout")) }
+    if b.get("between_bytes_timeout").kind() == "number" { fields = fields.set("betweenBytesTimeout", b.get("between_bytes_timeout")) }
+    if b.get("max_conn").kind() == "number" { fields = fields.set("maxConn", b.get("max_conn")) }
+    if b.get("weight").kind() == "number" { fields = fields.set("weight", b.get("weight")) }
+    if b.get("auto_loadbalance").kind() == "boolean" { fields = fields.set("autoLoadbalance", b.get("auto_loadbalance")) }
+    if b.get("version").kind() == "number" { fields = fields.set("version", b.get("version")) }
+
+    inst := baseInstance(accountId, "backend", sid + "/" + bname, bname, fields, Json {
+        parentResourceId: serviceResourceId(accountId, sid)
+    })
+    outputs := address != "" ? Json { address } : Json {}
+    return inst.set("resolvedOutputs", outputs)
+}
+
+export func mapLoggingEndpoint(accountId: string, svc: Json, version: number, logType: string, e: Json) Json {
+    sid := svc.text("id")
+    ename := e.text("name")
+    return baseInstance(accountId, "logging-endpoint", sid + "/" + logType + "/" + ename, ename, Json {
+        name: ename,
+        kind: loggingTypeLabel(logType),
+        destination: destinationOf(logType, e),
+        format: e.text("format"),
+        formatVersion: e.text("format_version"),
+        placement: e.text("placement"),
+        responseCondition: e.text("response_condition"),
+        serviceName: svc.text("name"),
+        serviceId: sid,
+        version
+    }, Json {
+        createdAt: e.text("created_at"),
+        updatedAt: e.text("updated_at"),
+        parentResourceId: serviceResourceId(accountId, sid)
+    })
+}
+
+export func mapDictionary(accountId: string, svc: Json, d: Json, hasItemCount: bool, itemCount: number) Json {
+    sid := svc.text("id")
+    did := d.text("id")
+    var fields = Json {
+        name: d.text("name"),
+        writeOnly: d.flag("write_only"),
+        serviceName: svc.text("name"),
+        serviceId: sid,
+        dictionaryId: did,
+        updatedAt: d.text("updated_at")
+    }
+    if hasItemCount { fields = fields.set("itemCount", jsonValue(itemCount)) }
+    if d.get("version").kind() == "number" { fields = fields.set("version", d.get("version")) }
+    inst := baseInstance(accountId, "dictionary", sid + "/" + did, d.text("name"), fields, Json {
+        updatedAt: d.text("updated_at"),
+        parentResourceId: serviceResourceId(accountId, sid)
+    })
+    return inst.set("resolvedOutputs", Json { dictionaryId: did })
+}
+
+export func mapStore(accountId: string, typeId: string, st: Json, extra: Json) Json {
+    stid := st.text("id")
+    var fields = Json {
+        name: st.text("name"),
+        storeId: stid,
+        createdAt: st.text("created_at")
+    }
+    if typeId != "secret-store" {
+        fields = fields.set("updatedAt", jsonValue(st.text("updated_at")))
+    }
+    if typeId == "config-store" {
+        if extra.get("itemCount").kind() == "number" {
+            fields = fields.set("itemCount", extra.get("itemCount"))
+        }
+        if extra.text("services") != "" {
+            fields = fields.set("services", jsonValue(extra.text("services")))
+        }
+    }
+    inst := baseInstance(accountId, typeId, stid, st.text("name"), fields, Json {
+        createdAt: st.text("created_at"),
+        updatedAt: st.text("updated_at")
+    })
+    return inst.set("resolvedOutputs", Json { storeId: stid })
+}
+
+func relIds(rels: Json, key: string) string[] {
+    if rels.kind() != "object" { return [] }
+    data := rels.get(key).get("data")
+    var out: string[] = []
+    if data.kind() == "array" {
+        for item in data.list() {
+            id := item.text("id")
+            if id != "" { out.push(id) }
+        }
+    } else if data.kind() == "object" {
+        id := data.text("id")
+        if id != "" { out.push(id) }
+    }
+    return out
+}
+
+export func mapTlsCertificate(accountId: string, c: Json) Json {
+    cid := c.text("id")
+    a := c.get("attributes")
+    domains := relIds(c.get("relationships"), "tls_domains")
+    display := a.text("name") != "" ? a.text("name") : (a.text("issued_to") != "" ? a.text("issued_to") : cid)
+    inst := baseInstance(accountId, "tls-certificate", cid, display, Json {
+        name: a.text("name"),
+        issuedTo: a.text("issued_to"),
+        issuer: a.text("issuer"),
+        domains: join(domains, ", "),
+        notBefore: a.text("not_before"),
+        notAfter: a.text("not_after"),
+        serialNumber: a.text("serial_number"),
+        signatureAlgorithm: a.text("signature_algorithm"),
+        replace: a.flag("replace"),
+        createdAt: a.text("created_at")
+    }, Json {
+        createdAt: a.text("created_at")
+    })
+    return inst.set("resolvedOutputs", Json { certificateId: cid })
+}
+
+export func mapTlsSubscription(accountId: string, sub: Json, certsById: Dict<Json>) Json {
+    subId := sub.text("id")
+    a := sub.get("attributes")
+    rels := sub.get("relationships")
+    domains := relIds(rels, "tls_domains")
+    cnList := relIds(rels, "common_name")
+    commonName := cnList.length > 0 ? cnList[0] : (domains.length > 0 ? domains[0] : "")
+    var notAfter = ""
+    for certId in relIds(rels, "tls_certificates") {
+        certAttrs := certsById.getOr(certId, Json {})
+        na := certAttrs.text("not_after")
+        if na == "" { continue }
+        if notAfter == "" {
+            notAfter = na
+        } else {
+            tNew := isoMillis(na)
+            tOld := isoMillis(notAfter)
+            if finite(tNew) && (!finite(tOld) || tNew > tOld) {
+                notAfter = na
+            }
+        }
+    }
+    inst := baseInstance(accountId, "tls-subscription", subId, commonName != "" ? commonName : subId, Json {
+        commonName,
+        domains: join(domains, ", "),
+        certificateAuthority: a.text("certificate_authority"),
+        state: a.text("state"),
+        hasActiveOrder: a.flag("has_active_order"),
+        notAfter,
+        createdAt: a.text("created_at"),
+        updatedAt: a.text("updated_at")
+    }, Json {
+        createdAt: a.text("created_at"),
+        updatedAt: a.text("updated_at")
+    })
+    return inst.set("resolvedOutputs", Json { subscriptionId: subId })
+}
+
+export func mapToken(accountId: string, t: Json, currentTokenId: string, serviceNames: Dict<string>) Json {
+    tid := t.text("id")
+    var svcLabels: string[] = []
+    for sv in t.rows("services") {
+        sid := sv.asText()
+        if sid != "" { svcLabels.push(serviceNames.getOr(sid, sid)) }
+    }
+    display := t.text("name") != "" ? t.text("name") : tid
+    inst := baseInstance(accountId, "api-token", tid, display, Json {
+        name: t.text("name"),
+        scope: t.text("scope"),
+        services: join(svcLabels, ", "),
+        createdAt: t.text("created_at"),
+        lastUsedAt: t.text("last_used_at"),
+        expiresAt: t.text("expires_at"),
+        lastIp: t.text("ip"),
+        current: currentTokenId != "" && tid == currentTokenId
+    }, Json {
+        createdAt: t.text("created_at")
+    })
+    return inst.set("resolvedOutputs", Json { tokenId: tid })
+}

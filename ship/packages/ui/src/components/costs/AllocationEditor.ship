@@ -1,0 +1,160 @@
+import { readJson } from "std/json"
+import { toUpper } from "std/str"
+import { allocationDraft, allocationInfo, allocationSave, adjustmentDraft, changeAdjustment } from "./allocationModel"
+import { CostTerms } from "./Filters"
+import { metricRules } from "./metricRuleModel"
+import { MetricRules } from "./MetricRules"
+import { dependentsWarning, loadDependents } from "./dependents"
+import { field, primary, secondary } from "./Labels"
+
+func Adjustment(org: string, token: string, item: Json, change: (item: Json) => void, remove: () => void) {
+    kind := item.text("kind")
+    return (
+        <div class="border border-border rounded-xl p-3 flex flex-col gap-2">
+            <div class="flex gap-2">
+                <input ariaLabel="Adjustment label" placeholder="Label" class={field()+" flex-1"} maxLength={120}
+                    value={item.text("label")} onInput={(v) => { change(item.set("label",v)) }} />
+                <select ariaLabel="Adjustment type" class={field()} value={kind} onChange={(v: string) => { change(item.set("kind",v)) }}>
+                    <option value="one_off">One-off amount</option><option value="recurring">Recurring amount</option><option value="rate_change">Step change in rate</option>
+                </select>
+                <button class="text-xs underline hover:text-danger" onClick={remove}>Remove</button>
+            </div>
+            <div class="flex gap-2 items-center">
+                <input type="date" ariaLabel="Start date" class={field()} value={item.text("startDate")} onInput={(v) => { change(item.set("startDate",v)) }} />
+                {kind != "one_off" ? <input type="date" ariaLabel="End date" class={field()} value={item.text("endDate")} onInput={(v) => { change(item.set("endDate",v)) }} /> : null}
+                <input type="number" ariaLabel={kind == "rate_change" ? "Percent" : "Amount"} class={field()+" flex-1"} step="any"
+                    value={item.text("value")} placeholder={kind == "rate_change" ? "Percent" : "Amount"} onInput={(v) => { change(item.set("value",v)) }} />
+                {kind == "recurring" ? (
+                    <select class={field()} ariaLabel="Period" value={item.text("period") == "daily" ? "daily" : "monthly"} onChange={(v: string) => { change(item.set("period",v)) }}>
+                        <option value="monthly">Monthly</option><option value="daily">Daily</option>
+                    </select>
+                ) : null}
+            </div>
+            <CostTerms org={org} token={token} instance={"scope-" + item.text("id")} rows={item.get("scope").encode()} label="Scope"
+                change={(rows: string, invalid: bool) => { change(item.set("scope",readJson(rows)).set("invalid",invalid)) }} />
+        </div>
+    )
+}
+
+export func AllocationEditor(org: string, token: string, topic: string, item: Json, save: (job: Json) => void, cancel: () => void) {
+    var draft = Json {}
+    var owner = ""
+    var dependents: Json[] = []
+    key := org + "/" + topic + "/" + item.text("id")
+    if owner != key {
+        owner = key
+        draft = allocationDraft(topic,item)
+        dependents = []
+        if topic != "metrics" && item.text("id") != "" {
+            spawn (() => {
+                found := loadDependents(org,token,allocationInfo(topic).text("root"),item.text("id"))
+                if owner == key { dependents = found }
+            })()
+        }
+    }
+    warning := dependentsWarning(topic,dependents)
+    noun := allocationInfo(topic).text("noun")
+    scope := topic == "metrics" ? "costScope" : "filters"
+    ruleProblem := topic == "metrics" ? metricRules(draft).text("error") : ""
+    return (
+        <div class="rounded-xl bg-surface-raised border border-border p-4 flex flex-col gap-3">
+            <h3 class="text-base font-semibold">{(item.text("id") == "" ? "New " : "Edit ") + noun}</h3>
+            {warning != "" ? <p class="text-xs text-warning whitespace-normal">{warning}</p> : null}
+            <input ariaLabel="Name" placeholder="Name" class={field()} autoFocus maxLength={120} value={draft.text("name")} onInput={(v) => { draft = draft.set("name",v) }} />
+            <textarea ariaLabel="Description" placeholder="Description" class={field()} rows={2} maxLength={2000} value={draft.text("description")} onInput={(v) => { draft = draft.set("description",v) }} />
+            {topic == "metrics" ? (
+                <div class="flex gap-2">
+                    <input ariaLabel="Key" placeholder="Key" class={field()+" flex-1"} maxLength={64} value={draft.text("key")} onInput={(v) => { draft = draft.set("key",v) }} />
+                    <input ariaLabel="Unit" placeholder="Unit" class={field()+" flex-1"} maxLength={32} value={draft.text("unit")} onInput={(v) => { draft = draft.set("unit",v) }} />
+                    <select ariaLabel="Kind" class={field()} value={draft.text("kind")} onChange={(v: string) => {
+                        draft = draft.set("kind",v)
+                        if v == "currency" && draft.text("currency") == "" { draft = draft.set("currency","USD") }
+                    }}>
+                        <option value="count">Count</option><option value="currency">Currency</option>
+                    </select>
+                </div>
+            ) : null}
+            {topic == "scenarios" || (topic == "metrics" && draft.text("kind") == "currency") ? (
+                <input ariaLabel="Currency" class={field()+" w-24"} placeholder="USD" maxLength={3} value={draft.text("currency")} onInput={(v) => { draft = draft.set("currency",toUpper(v)) }} />
+            ) : null}
+            {topic == "scenarios" ? (
+                <div class="flex flex-col gap-2">
+                    {draft.rows("adjustments").map((entry) => (
+                        <Adjustment org={org} token={token} item={entry}
+                            change={(next: Json) => { draft = changeAdjustment(draft,next,"update") }}
+                            remove={() => { draft = changeAdjustment(draft,entry,"remove") }} />
+                    ))}
+                    <button class="self-start text-xs text-info" disabled={draft.rows("adjustments").length >= 50}
+                        onClick={() => { draft = changeAdjustment(draft,adjustmentDraft(),"add") }}>+ Add adjustment</button>
+                </div>
+            ) : (
+                <CostTerms org={org} token={token} instance={key} rows={draft.get(scope).encode()} label={topic == "filters" ? "Filters" : "Cost scope"}
+                    change={(rows: string, invalid: bool) => { draft = draft.set(scope,readJson(rows)).set("invalid",invalid) }} />
+            )}
+            {topic == "metrics" ? <MetricRules org={org} token={token} draft={draft} change={(next: Json) => { draft = next }} /> : null}
+            {ruleProblem != "" ? <span role="alert" class="text-danger text-sm whitespace-normal">{ruleProblem}</span> : null}
+            <div class="flex justify-end gap-2">
+                <button class={secondary()} onClick={cancel}>Cancel</button>
+                <button class={primary()} disabled={draft.flag("invalid") || ruleProblem != ""} onClick={() => { save(allocationSave(topic,draft)) }}>Save</button>
+            </div>
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { assertContains, assertEq, fail, renderHtml } from "std/testing"
+    import { importerSummary, metricCoverage, metricSummary } from "./metricRuleModel"
+
+    [test]
+    func metric_details_include_coverage_gaps_importer_failures_and_offline_rule_editing() {
+        metric := Json { id: "org/metric", name: "Active users", key: "active", unit: "user" }
+        item := metric.merge(Json {
+            kind: "count",
+            costScope: [],
+            savedFilterId: "stored",
+            labelMappings: [Json {
+                label: "Team",
+                target: Json { kind: "dimension", dimension: "tag", tagKey: "env:team" }
+            }],
+            coverage: Json { firstDay: "2024-02-28", lastDay: "2024-03-01", reportedDays: 2 },
+            thresholds: [Json { mode: "unit_cost", direction: "above", value: 1, groupByLabel: "team" }],
+            importer: Json {
+                enabled: true,
+                sourceLabel: "Metrics",
+                accountName: "QA",
+                lastStatus: "error",
+                lastError: "Missing data"
+            }
+        })
+        assertEq(metricCoverage(item), "2 days reported, 2024-02-28 → 2024-03-01 (1 missing)")
+        assertContains(metricCoverage(metric), "No values reported")
+        assertContains(metricSummary(item), "per team · 1 alert thresholds")
+        assertEq(
+            importerSummary(item.get("importer")),
+            "Imported from Metrics · QA · last run failed: Missing data"
+        )
+
+        html := renderHtml(AllocationEditor(
+            "",
+            "",
+            "metrics",
+            item,
+            (_job: Json) => { fail("Unexpected save") },
+            () => {}
+        ))
+        for text in [
+            "Label mappings",
+            "Maps to",
+            "env:team",
+            "Add a mapping",
+            "Alert thresholds",
+            "Add a threshold",
+            "Window in days",
+            "Per label",
+            "Per thousand"
+        ] {
+            assertContains(html, text)
+        }
+    }
+}

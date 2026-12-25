@@ -1,0 +1,226 @@
+import { CanvasCard } from "../costCanvases/Card"
+import { NotesCard, KpiCard, SavingsCard } from "./InfoCards"
+import { floor } from "std/math"
+import { dashboardColumns, gridSpan } from "./reorder"
+import { jsonField } from "std/json"
+import { encodeUrlComponent } from "std/url"
+import { pluginLogoSvg } from "@infrawrench/ship-plugins"
+import { DashboardCardItem } from "@infrawrench/ship-ui-core/models"
+import { orgRequest } from "../organization"
+import { WorkflowPinCard } from "./WorkflowPinCard"
+import { BudgetCard } from "./BudgetCard"
+import { CostGraphCard } from "./CostGraphCard"
+import { CustomGraphCard } from "./CustomGraphCard"
+
+func saveCardSize(org: string, token: string, id: string, w: number, h: number) string {
+    body := "{\"gridW\":" + w + ",\"gridH\":" + h + "}"
+    saved := orgRequest(org,token,"PATCH","/dashboards/widgets/" + encodeUrlComponent(id),body)
+    if jsonField(saved,"error") != "" { return jsonField(saved,"error") }
+    if jsonField(saved,"id") != id { return "Could not resize this card." }
+    return ""
+}
+
+export func GridCard(
+    trackers: Json, onFile: (finding: Json) => void,
+    card: DashboardCardItem, org: string, token: string, scope: string, boardWidth: number, dashboardId: string,
+    onOpenWorkflow: (id: string) => void, runningPin: string,
+    onRunWorkflow: (dashboardId: string, id: string) => void,
+    onOpenResource: (accountId: string, resourceId: string, title: string) => void,
+    onEditCard: (card: DashboardCardItem) => void,
+    onAnnotate: (date: string, annotation: string) => void,
+    onDuplicateCard: (dashboardId: string, widgetId: string) => void,
+    onRemoveCard: (dashboardId: string, cardKind: string, resourceOrWidgetId: string) => void,
+    onReorderCards: (dashboardId: string, draggedId: string, targetId: string) => void,
+    navigate: (state: Json, key: string) => Json,
+    onStatusToast: (msg: string) => void,
+) {
+    var loaded = ""
+    // Keep keyboard travel on the focused card. Replacing the whole grid
+    // between arrow keys would drop focus and reload its chart queries.
+    var sorting = Json {}
+    var hovered = false
+    var dragging = false
+    var startW = 1
+    var startH = 1
+    var lastW = 1
+    var lastH = 1
+    var w = 1
+    var h = 1
+    var saving = false
+    var commit = false
+    columns := dashboardColumns(boardWidth)
+    widget := card.kind != "workflow" && card.kind != "resource" && org != ""
+    key := org + "/" + dashboardId + "/" + card.id + "/" + card.gridW + "/" + card.gridH
+    if loaded != key {
+        loaded = key
+        sorting = Json {}
+        startW = gridSpan(card.gridW,12)
+        startH = gridSpan(card.gridH,12)
+        lastW = startW
+        lastH = startH
+        w = lastW
+        h = lastH
+        dragging = false
+        saving = false
+        commit = false
+    }
+    if commit && !saving {
+        commit = false
+        if w != lastW || h != lastH {
+            saving = true
+            nextW := w
+            nextH := h
+            oid := org
+            tok := token
+            id := card.resourceId
+            spawn (() => {
+                issue := saveCardSize(oid,tok,id,nextW,nextH)
+                if key != loaded { return }
+                if issue != "" {
+                    if !commit && !dragging { w = lastW; h = lastH }
+                    onStatusToast(issue)
+                } else {
+                    lastW = nextW
+                    lastH = nextH
+                }
+                saving = false
+            })()
+        }
+    }
+    width := gridSpan(w,columns)
+    height := gridSpan(h,12)
+    active := sorting.text("active") == card.id
+    label := "Resize " + card.title + ", now " + width + " columns wide, " + height + " rows tall. Use the arrow keys to change it."
+    buttonClass := "size-6 rounded-md flex items-center justify-center text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-sunken" + (hovered || dragging ? "" : " opacity-0 focus-visible:opacity-100")
+    return (
+        <div id={"dashboard-card-" + card.id} dragId={card.id} role="button" tabIndex={0}
+            ariaLabel={card.title} ariaPressed={active} title="Space or Enter to move this card. Arrow keys to choose a position. Escape to cancel."
+            class="relative flex flex-col min-w-0 cursor-grab" columnSpan={width} rowSpan={height} pixelMinHeight={height * 166 - 16}
+            onKeyDown={(pressed: string) => {
+                next := navigate(sorting,pressed)
+                if next.flag("drop") {
+                    sorting = Json {}
+                    onReorderCards(dashboardId,card.id,next.text("over"))
+                } else { sorting = next }
+            }}
+            onBlur={() => { if active { sorting = Json {} } }}
+            onHover={(inside: bool) => { hovered = inside }}
+            onDrop={(draggedId: string) => { sorting = Json {}; onReorderCards(dashboardId,draggedId,card.id) }}>
+            {card.kind == "workflow" ? (
+                <WorkflowPinCard card={card}
+                    running={runningPin == card.resourceId}
+                    onOpen={() => { onOpenWorkflow(card.resourceId) }}
+                    onRun={() => { onRunWorkflow(dashboardId,card.resourceId) }}
+                    onUnpin={() => { onRemoveCard(dashboardId,card.kind,card.resourceId) }}
+                />
+            ) : card.kind == "budget" ? (
+                <BudgetCard card={card} trackers={trackers} onFile={onFile}
+                    onEdit={() => { onEditCard(card) }}
+                    onRemove={() => { onRemoveCard(dashboardId, card.kind, card.resourceId) }}
+                />
+            ) : card.kind == "text" ? (
+                <NotesCard card={card} edit={() => { onEditCard(card) }} remove={() => { onRemoveCard(dashboardId,card.kind,card.resourceId) }} />
+            ) : card.kind == "kpi" ? (
+                <KpiCard org={org} token={token} scope={scope} title={card.title} config={card.config} preview={false}
+                    edit={() => { onEditCard(card) }} remove={() => { onRemoveCard(dashboardId,card.kind,card.resourceId) }} />
+            ) : card.kind == "realized_savings" ? (
+                <SavingsCard org={org} token={token} scope={scope} card={card}
+                    edit={() => { onEditCard(card) }} remove={() => { onRemoveCard(dashboardId,card.kind,card.resourceId) }} />
+            ) : card.kind == "cost_canvas" ? (
+                <CanvasCard trackers={trackers} onFile={onFile} org={org} token={token} scope={scope} id={jsonField(card.config,"canvasId")} annotate={onAnnotate}
+                    open={() => { onEditCard(card) }} remove={() => { onRemoveCard(dashboardId,card.kind,card.resourceId) }} />
+            ) : card.kind == "cost_report" && card.detail == "" ? (
+                <div class="relative flex-1 rounded-2xl border border-border bg-surface-raised shadow-card flex flex-col min-h-72">
+                    <button class={buttonClass + " absolute top-2 right-2 z-10"} ariaLabel="Remove from dashboard" onClick={() => { onRemoveCard(dashboardId,card.kind,card.resourceId) }}><icon name="close" class="size-3" /></button>
+                    <div class="flex-1 flex items-center justify-center px-6 text-center text-sm text-on-surface-faint whitespace-normal">This report is unavailable. It may still be loading, or it was removed.</div>
+                </div>
+            ) : card.kind == "cost_graph" || card.kind == "cost_report" ? (
+                <CostGraphCard onRates={(_rates: string) => {}} onSaveDrill={(steps: string, config: string) => {}} onAnnotate={onAnnotate} org={org} token={token} scope={scope} card={card}
+                    onEdit={() => { onEditCard(card) }}
+                    onRemove={() => { onRemoveCard(dashboardId, card.kind, card.resourceId) }}
+                />
+            ) : card.kind == "custom_graph" ? (
+                <CustomGraphCard
+                    card={card}
+                    org={org} token={token} scope={scope}
+                    onEdit={() => { onEditCard(card) }}
+                    onRemove={() => { onRemoveCard(dashboardId, card.kind, card.resourceId) }}
+                />
+            ) : (
+                <div
+                    class="relative rounded-2xl border border-border bg-surface-raised shadow-card hover:border-border-strong min-h-35 flex flex-col overflow-hidden cursor-pointer"
+                    onClick={() => {
+                        if card.accountId != "" {
+                            onOpenResource(card.accountId, card.resourceId, card.title)
+                        }
+                    }}
+                >
+                    <div class="absolute top-2 right-2 z-10">
+                        <button
+                            class="size-5 rounded-full text-on-surface-faint hover:text-on-surface-secondary hover:bg-surface-sunken flex items-center justify-center"
+                            onClick={() => { onRemoveCard(dashboardId, card.kind, card.resourceId) }}
+                        >
+                            <icon name="close" class="size-3" />
+                        </button>
+                    </div>
+                    <div class="p-5 flex flex-col gap-2 flex-1">
+                        <div class="flex items-center gap-2 pr-8 min-w-0">
+                            {card.kind == "resource" && card.pluginId != "" ? (
+                                <icon svg={pluginLogoSvg(card.pluginId)} class="size-6 shrink-0" />
+                            ) : <div />}
+                            <span class="text-base font-semibold text-on-surface truncate">{card.title}</span>
+                        </div>
+                        <span class="text-xs text-on-surface-muted truncate">{card.subtitle}</span>
+                        {card.detail != "" ? (
+                            <span class="text-xs font-mono text-on-surface-faint truncate">{card.detail}</span>
+                        ) : <div />}
+                    </div>
+                    <div class="px-5 py-2.5 border-t border-border text-2xs text-on-surface-faint flex items-center justify-between">
+                        <span>{card.kind == "resource" ? "Pinned resource" : card.kind}</span>
+                    </div>
+                </div>
+            )}
+            {dragging || active ? (<div class="absolute inset-0 pointer-events-none rounded-2xl border-2 border-dashed border-info" />) : null}
+            {active ? (
+                <span role="status" class="absolute top-2 left-2 right-2 z-10 pointer-events-none bg-surface-overlay text-on-surface-secondary text-xs px-2 py-1 rounded-lg whitespace-normal">
+                    {"Moving " + card.title + " to position " + sorting.num("position") + " of " + sorting.num("count") + (sorting.text("over") == card.id ? "" : " (" + sorting.text("title") + ")") + ". Enter to drop, Esc to cancel."}
+                </span>
+            ) : null}
+            {widget ? (
+                <div class="absolute bottom-1.5 right-1.5 z-10 flex items-center gap-0.5">
+                    <button title={"Duplicate " + card.title} ariaLabel={"Duplicate " + card.title} class={buttonClass} onClick={() => { onDuplicateCard(dashboardId,card.resourceId) }}>
+                        <icon name="copy" class="size-3" />
+                    </button>
+                    <button title="Drag to resize" ariaLabel={label} class={buttonClass + " cursor-nwse-resize"}
+                        onKeyDown={(key: string) => {
+                            if key == "left" || key == "right" || key == "up" || key == "down" {
+                                w = gridSpan(width + (key == "left" ? -1 : key == "right" ? 1 : 0),columns)
+                                h = gridSpan(height + (key == "up" ? -1 : key == "down" ? 1 : 0),12)
+                                commit = true
+                            }
+                        }}
+                        onDragDelta={(dx: number, dy: number, phase: string) => {
+                            if phase == "start" {
+                                startW = width
+                                startH = height
+                                dragging = true
+                            } else if phase == "cancel" {
+                                w = startW
+                                h = startH
+                                dragging = false
+                            } else if dragging {
+                                w = gridSpan(startW + floor(dx * columns / (boardWidth + 16) + 0.5),columns)
+                                h = gridSpan(startH + floor(dy / 166 + 0.5),12)
+                                if phase == "end" {
+                                    dragging = false
+                                    commit = true
+                                }
+                            }
+                        }}>
+                        <icon name="resize" class="size-3" />
+                    </button>
+                </div>
+            ) : null}
+        </div>
+    )
+}

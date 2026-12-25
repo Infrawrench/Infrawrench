@@ -1,0 +1,185 @@
+import { jsonField, jsonSet, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { trim } from "std/str"
+import { chooseImageFile } from "std/dialog"
+import { sleep } from "std/time"
+import { setText, indexed, addItem, withItem } from "../services/form"
+import { invoiceModel, invoiceField, invoiceButton, invoiceLabel } from "./model"
+import { TextField, Tick, SubmitRow } from "./Fields"
+
+func heading() string {
+    return "text-xs font-semibold tracking-wide text-on-surface-secondary"
+}
+
+func Taxes(draft: string, maximum: number, update: (v: string) => void) {
+    rows := indexed(jsonSubArray(draft,"taxRates"))
+    return (
+        <div class="flex flex-col gap-1">
+            <span class={invoiceLabel()}>Taxes, each charged on the subtotal as its own line</span>
+            {rows.map((row) => (
+                <div class="flex items-center gap-2">
+                    <input class={invoiceField() + " flex-1"} ariaLabel="Tax name" placeholder="Tax name, such as VAT" value={jsonField(row.data,"name")}
+                        onInput={(v: string) => { update(withItem(draft,"taxRates",row.index,setText(row.data,"name",v))) }} />
+                    <input type="number" min={0} max={100} step={0.01} ariaLabel="Rate in percent" class={invoiceField() + " w-24"} value={jsonField(row.data,"rate")}
+                        onInput={(v: string) => { update(withItem(draft,"taxRates",row.index,setText(row.data,"rate",v))) }} />
+                    <span class={invoiceLabel()}>%</span>
+                    <button class={invoiceButton()} onClick={() => { update(withItem(draft,"taxRates",row.index,"")) }}>Remove</button>
+                </div>
+            ))}
+            {rows.length < maximum ? (
+                <button class={invoiceButton() + " self-start"} onClick={() => {
+                    update(jsonSet(draft,"taxRates",addItem(jsonField(draft,"taxRates"),"{\"name\":\"\",\"rate\":\"\"}")))
+                }}>Add tax</button>
+            ) : null}
+        </div>
+    )
+}
+
+func BankFields(data: string, update: (v: string) => void) {
+    return (
+        <div class="flex flex-col gap-2">
+            <span class={heading()}>BANK DETAILS</span>
+            <div class="flex flex-col gap-3">
+                <div class="flex gap-3">
+                    <TextField label="Account name" field="accountName" draft={data} kind="text" hint="" update={update} />
+                    <TextField label="Bank name" field="bankName" draft={data} kind="text" hint="" update={update} />
+                </div>
+                <div class="flex gap-3">
+                    <TextField label="IBAN" field="iban" draft={data} kind="text" hint="" update={update} />
+                    <TextField label="SWIFT / BIC" field="bic" draft={data} kind="text" hint="" update={update} />
+                </div>
+                <div class="flex gap-3">
+                    <TextField label="Account number (where there is no IBAN)" field="accountNumber" draft={data} kind="text" hint="" update={update} />
+                    <TextField label="Sort code or routing number" field="routingNumber" draft={data} kind="text" hint="" update={update} />
+                </div>
+            </div>
+            <TextField label="Remittance instructions" field="instructions" draft={data} kind="short" hint="" update={update} />
+        </div>
+    )
+}
+
+func readLogo(limit: number, size: string) string {
+    file := chooseImageFile(limit)
+    if file.length == 0 { return "{}" }
+    if file[0] != "ok" || file.length < 2 {
+        reason := file[0] == "size" ? "The logo must be " + size + " KB or smaller" : file[0] == "format" ? "Choose a PNG or JPEG logo." : "Couldn’t read the image."
+        return setText("{}","error",reason)
+    }
+    result := invoiceModel("logo",setText("{}","data",file[1]))
+    if jsonField(result,"error") != "" { return result }
+    return setText("{}","logo",file[1])
+}
+
+export func ProfileForm(instance: string, view: string, draft: string, busy: bool, failure: string,
+    update: (v: string) => void, cancel: () => void, submit: () => void) {
+    var owner = ""
+    var revision = 0
+    var checked = ""
+    var validating = false
+    var problem = ""
+    var example = ""
+    var choose = false
+    var picking = false
+    var uploadError = ""
+    var picked = ""
+    limits := jsonField(view,"choices")
+    size := jsonField(limits,"maxLogoKB")
+    logo := jsonField(draft,"logo")
+    if owner != instance {
+        owner = instance
+        checked = ""
+        uploadError = ""
+        picked = ""
+        picking = false
+        choose = false
+    }
+    if choose && !picking {
+        choose = false
+        picking = true
+        uploadError = ""
+        spawn (() => {
+            result := readLogo(parseNumber(jsonField(limits,"maxLogoBytes")),size)
+            if owner != instance { return }
+            picking = false
+            uploadError = jsonField(result,"error")
+            picked = jsonField(result,"logo")
+        })()
+    }
+    if picked != "" {
+        update(setText(draft,"logo",picked))
+        picked = ""
+    }
+    if checked != draft {
+        checked = draft
+        revision = revision + 1
+        validating = true
+        problem = ""
+        ticket := revision
+        spawn (() => {
+            sleep(140)
+            if ticket != revision { return }
+            result := invoiceModel("profile",jsonSet("{}","draft",draft))
+            if ticket != revision { return }
+            validating = false
+            problem = jsonField(result,"error")
+            example = jsonField(result,"example")
+        })()
+    }
+    named := trim(jsonField(draft,"name")) != ""
+    return (
+        <div class="flex flex-col gap-4">
+            <TextField label="Profile name (only shown to you)" field="name" draft={draft} kind="text" hint="" update={update} />
+            <div class="flex flex-col gap-2">
+                <span class={heading()}>BILL TO</span>
+                <span class={invoiceLabel()}>{"Leave a field blank to use each customer's own details instead."}</span>
+                <div class="flex gap-3">
+                    <TextField label="Legal entity name" field="legalName" draft={draft} kind="text" hint="" update={update} />
+                    <TextField label="Tax ID / VAT number" field="taxId" draft={draft} kind="text" hint="" update={update} />
+                </div>
+                <TextField label="Address" field="address" draft={draft} kind="area" hint="" update={update} />
+                <TextField label="PO number" field="poNumber" draft={draft} kind="text" hint="" update={update} />
+            </div>
+            <div class="flex flex-col gap-2">
+                <span class={heading()}>RECIPIENTS</span>
+                <span class={invoiceLabel()}>{"Sent in addition to each customer's contact email. Separate addresses with commas."}</span>
+                <div class="flex gap-3">
+                    <TextField label="To" field="toEmails" draft={draft} kind="short" hint="" update={update} />
+                    <TextField label="Cc" field="ccEmails" draft={draft} kind="short" hint="" update={update} />
+                </div>
+            </div>
+            <div class="flex flex-col gap-2">
+                <span class={heading()}>CURRENCY, TERMS AND TAX</span>
+                <div class="flex gap-3">
+                    <TextField label="Invoice currency (blank: each customer's own)" field="currency" draft={draft} kind="text" hint="" update={update} />
+                    <TextField label="Payment terms, days (blank: no due date, 0: due on receipt)" field="terms" draft={draft} kind="number" hint="" update={update} />
+                </div>
+                <Taxes draft={draft} maximum={parseNumber(jsonField(limits,"maxTaxRates"))} update={update} />
+            </div>
+            <BankFields data={jsonField(draft,"bank")} update={(v: string) => { update(jsonSet(draft,"bank",v)) }} />
+            <div class="flex flex-col gap-2">
+                <span class={heading()}>NUMBERING AND LAYOUT</span>
+                <div class="flex gap-3">
+                    <TextField label="Number prefix" field="prefix" draft={draft} kind="text" hint="" update={update} />
+                    <TextField label="First number" field="start" draft={draft} kind="number" hint="" update={update} />
+                    <div class="flex-1 self-end pb-2"><Tick emphasis={false} label="Include the year" field="includeYear" draft={draft} update={update} /></div>
+                </div>
+                {example != "" ? (<span class={invoiceLabel()}>{"Numbers look like " + example + ". Profiles with the same prefix share a sequence."}</span>) : null}
+                <TextField label="Footer, printed on every page" field="footer" draft={draft} kind="short" hint="" update={update} />
+                <div class="flex flex-wrap items-center gap-3">
+                    {logo == "" ? (<span class={invoiceLabel()}>No logo</span>) : (
+                        <img class="h-12 w-28 rounded border border-border object-contain" src={logo} alt="Logo preview" />
+                    )}
+                    <button class={invoiceButton()} disabled={busy || picking} onClick={() => { choose = true }}>
+                        {logo == "" ? "Upload logo" : "Replace logo"}
+                    </button>
+                    {logo != "" ? (
+                        <button class={invoiceButton()} disabled={busy || picking} onClick={() => { uploadError = ""; update(setText(draft,"logo","")) }}>Remove logo</button>
+                    ) : null}
+                    <span class={invoiceLabel()}>{"PNG or JPEG, up to " + size + " KB"}</span>
+                </div>
+            </div>
+            <SubmitRow label="Save" pending="Saving…" busy={busy} disabled={picking || validating || !named || problem != ""}
+                failure={failure != "" ? failure : uploadError != "" ? uploadError : named ? problem : ""} cancel={cancel} submit={submit} />
+        </div>
+    )
+}

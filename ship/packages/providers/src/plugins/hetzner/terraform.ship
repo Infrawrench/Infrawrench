@@ -1,0 +1,165 @@
+import { jsonValue } from "std/json"
+import {
+    fieldString,
+    fieldNumber,
+    tfStr,
+    tfNum,
+    tfRef
+} from "@infrawrench/ship-plugin-base"
+
+export func mapHetznerTerraformResource(resource: Json) Json {
+    fields := resource.get("fields")
+    rtId := resource.text("resourceTypeId")
+    extId := resource.text("externalId")
+    disp := resource.text("displayName")
+
+    if rtId == "server" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        serverType := fieldString(fields, "serverType")
+        image := fieldString(fields, "image")
+        if name == "" || serverType == "" || image == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            server_type: tfStr(serverType),
+            image: tfStr(image)
+        }
+        loc := fieldString(fields, "location")
+        if loc != "" { attrs = attrs.set("location", tfStr(loc)) }
+        return Json {
+            resource: Json {
+                "type": "hcloud_server",
+                name,
+                attributes: attrs,
+                importId: extId,
+                comments: [
+                    "`image` is the image the server was created from; rebuilding from Terraform",
+                    "recreates the server from that image, not from its current disk contents."
+                ]
+            }
+        }
+    }
+
+    if rtId == "volume" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        sizeVal := fieldNumber(fields, "sizeGb")
+        if name == "" || sizeVal.kind() != "number" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            size: tfNum(sizeVal.asNum())
+        }
+        loc := fieldString(fields, "location")
+        if loc != "" { attrs = attrs.set("location", tfStr(loc)) }
+        fmt := fieldString(fields, "format")
+        if fmt != "" { attrs = attrs.set("format", tfStr(fmt)) }
+        var comments: string[] = []
+        serverId := fieldString(fields, "serverId")
+        if serverId != "" {
+            comments.push("Currently attached to server " + serverId + "; model the attachment with a")
+            comments.push("separate hcloud_volume_attachment resource (server_id conflicts with location).")
+        }
+        var resObj = Json {
+            "type": "hcloud_volume",
+            name,
+            attributes: attrs,
+            importId: extId
+        }
+        if comments.length > 0 { resObj = resObj.set("comments", jsonValue(comments)) }
+        return Json { resource: resObj }
+    }
+
+    if rtId == "network" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        ipRange := fieldString(fields, "ipRange")
+        if name == "" || ipRange == "" { return jsonValue(null) }
+        return Json {
+            resource: Json {
+                "type": "hcloud_network",
+                name,
+                attributes: Json { name: tfStr(name), ip_range: tfStr(ipRange) },
+                importId: extId,
+                comments: ["Subnets and routes are separate hcloud_network_subnet / _route resources."]
+            }
+        }
+    }
+
+    if rtId == "load-balancer" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        lbType := fieldString(fields, "type")
+        if name == "" || lbType == "" { return jsonValue(null) }
+        var attrs = Json {
+            name: tfStr(name),
+            load_balancer_type: tfStr(lbType)
+        }
+        loc := fieldString(fields, "location")
+        if loc != "" { attrs = attrs.set("location", tfStr(loc)) }
+        return Json {
+            resource: Json {
+                "type": "hcloud_load_balancer",
+                name,
+                attributes: attrs,
+                importId: extId,
+                comments: ["Services, targets and network attachments are separate hcloud_load_balancer_* resources."]
+            }
+        }
+    }
+
+    if rtId == "floating-ip" {
+        fipType := fieldString(fields, "type")
+        loc := fieldString(fields, "location")
+        if fipType == "" || loc == "" { return jsonValue(null) }
+        fName := fieldString(fields, "name")
+        name := fName != "" ? fName : fieldString(fields, "ip")
+        var attrs = Json {
+            "type": tfStr(fipType),
+            home_location: tfStr(loc)
+        }
+        if fName != "" { attrs = attrs.set("name", tfStr(fName)) }
+        resName := name != "" ? name : (extId != "" ? extId : "floating_ip")
+        return Json {
+            resource: Json {
+                "type": "hcloud_floating_ip",
+                name: resName,
+                attributes: attrs,
+                importId: extId
+            }
+        }
+    }
+
+    if rtId == "placement-group" {
+        name := fieldString(fields, "name") != "" ? fieldString(fields, "name") : disp
+        if name == "" { return jsonValue(null) }
+        pgType := fieldString(fields, "type") != "" ? fieldString(fields, "type") : "spread"
+        return Json {
+            resource: Json {
+                "type": "hcloud_placement_group",
+                name,
+                attributes: Json { name: tfStr(name), "type": tfStr(pgType) },
+                importId: extId
+            }
+        }
+    }
+
+    return jsonValue(null)
+}
+
+export func hetznerTerraformExport() Json {
+    return Json {
+        provider: Json { name: "hcloud", source: "hetznercloud/hcloud", version: "~> 1.45" },
+        providerConfig: Json { token: tfRef("var.hcloud_token") },
+        variables: [
+            Json {
+                name: "hcloud_token",
+                description: "Hetzner Cloud API token (Security → API Tokens)",
+                sensitive: true
+            }
+        ],
+        supportedResourceTypeIds: [
+            "server",
+            "volume",
+            "network",
+            "load-balancer",
+            "floating-ip",
+            "placement-group"
+        ]
+    }
+}

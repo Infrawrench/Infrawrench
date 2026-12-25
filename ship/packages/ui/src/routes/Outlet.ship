@@ -1,0 +1,106 @@
+import { matchPath, queryParam } from "std/router"
+import { Workspace } from "../state/Workspace"
+import { AppWindowRoute, AppsRoute } from "./Apps"
+import { ChatRoute, LocalChatRoute } from "./Chat"
+import { FilesRoute, SharedConsoleRoute } from "./Connections"
+import { CostCanvasesRoute, CostReportsRoute, EfficiencyRoute, InvoicesRoute, PriceCatalogRoute } from "./Costs"
+import { DashboardRoute } from "./Dashboard"
+import { AgentsRoute, CiRoute, DeliveryRoute, EnvFilesRoute, EnvironmentDiffRoute, EnvironmentsRoute } from "./Delivery"
+import { HomeRoute, MissingRoute, ProductRoute } from "./Home"
+import { ChangesRoute, DnsRoute, IacRoute, QuotasRoute } from "./Infrastructure"
+import { AccountRoute, ResourceRoute } from "./Inventory"
+import {
+    CalendarRoute,
+    IncidentsRoute,
+    LogsRoute,
+    MetricAlertsRoute,
+    MonitorsRoute,
+    QueryMonitorsRoute,
+    RunbooksRoute,
+    SlosRoute,
+    StatusPagesRoute,
+    WallboardRoute,
+} from "./Observability"
+import { CostsRoute } from "./Overview"
+import {
+    GraphRoute,
+    LocalMomentRoute,
+    MigrationRoute,
+    MomentRoute,
+    ResourceReportsRoute,
+    ServicesRoute,
+    SshFanoutRoute,
+} from "./Reports"
+import {
+    AccessReviewRoute,
+    BackupsRoute,
+    ComplianceRoute,
+    ReadinessRoute,
+    ExpiryRoute,
+    JitRoute,
+    OffboardingRoute,
+    PostureRoute,
+    VulnerabilitiesRoute,
+} from "./Security"
+import { isAppWindow, isApps } from "../components/apps/model"
+import { SettingsPanel } from "../components/SettingsPanel"
+import { WorkflowsRoute } from "./Workflows"
+
+export func RouteOutlet(app: Workspace, path: string, dialogScopeKey: string) {
+    if matchPath("/home", path) && queryParam(path, "product") == "" { return <HomeRoute app={app} /> }
+    if matchPath("/home", path) { return <ProductRoute app={app} /> }
+    if matchPath("/dashboard/:dashboardId", path) { return <DashboardRoute app={app} /> }
+    if matchPath("/accounts/:accountId", path) { return <AccountRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/resource/:accountId/:resourceId", path) && queryParam(path, "view") == "sftp" { return <FilesRoute app={app} /> }
+    if isApps(path) { return <AppsRoute app={app} /> }
+    if isAppWindow(path) { return <AppWindowRoute app={app} /> }
+    if matchPath("/share/:token", path) { return <SharedConsoleRoute app={app} /> }
+    if matchPath("/resource/:accountId/:resourceId", path) { return <ResourceRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/workflows", path) { return <WorkflowsRoute app={app} /> }
+    if matchPath("/heartbeats", path) || matchPath("/probes", path) { return <MonitorsRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/incidents", path) { return <IncidentsRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/status-pages", path) { return <StatusPagesRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/metric-alerts", path) { return <MetricAlertsRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/slos", path) { return <SlosRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/query-monitors", path) { return <QueryMonitorsRoute app={app} /> }
+    if matchPath("/wallboard", path) { return <WallboardRoute app={app} /> }
+    if matchPath("/logs", path) { return <LogsRoute app={app} /> }
+    if matchPath("/runbooks", path) { return <RunbooksRoute app={app} /> }
+    if matchPath("/calendar", path) { return <CalendarRoute app={app} /> }
+    if matchPath("/changes", path) { return <ChangesRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/iac", path) { return <IacRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/quotas", path) { return <QuotasRoute app={app} /> }
+    if matchPath("/dns", path) { return <DnsRoute app={app} /> }
+    if matchPath("/posture", path) { return <PostureRoute app={app} /> }
+    if matchPath("/expiring", path) { return <ExpiryRoute app={app} /> }
+    if matchPath("/vulnerabilities", path) { return <VulnerabilitiesRoute app={app} /> }
+    if matchPath("/compliance", path) { return <ComplianceRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/access-review", path) { return <AccessReviewRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/jit-access", path) { return <JitRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/offboarding", path) { return <OffboardingRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/backups", path) { return <BackupsRoute app={app} /> }
+    if matchPath("/delivery", path) { return <DeliveryRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/environment-diff", path) { return <EnvironmentDiffRoute app={app} /> }
+    if matchPath("/environments", path) { return <EnvironmentsRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/env-files", path) { return <EnvFilesRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/ci", path) { return <CiRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/agents", path) { return <AgentsRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/price-catalog", path) { return <PriceCatalogRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/invoices", path) { return <InvoicesRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/k8s-efficiency", path) { return <EfficiencyRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/cost-canvases", path) { return <CostCanvasesRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/cost-reports", path) { return <CostReportsRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/resource-reports", path) { return <ResourceReportsRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/migration-estimates", path) { return <MigrationRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/services", path) { return <ServicesRoute app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/ssh-fanout", path) { return <SshFanoutRoute app={app} /> }
+    if matchPath("/graph", path) { return <GraphRoute app={app} /> }
+    if matchPath("/moment", path) && app.session.orgId != "" { return <MomentRoute app={app} /> }
+    if matchPath("/moment", path) && app.session.orgId == "" { return <LocalMomentRoute app={app} /> }
+    if matchPath("/settings", path) { return <SettingsPanel app={app} dialogScopeKey={dialogScopeKey} /> }
+    if matchPath("/chat", path) && app.session.orgId == "" { return <LocalChatRoute app={app} /> }
+    if matchPath("/chat", path) { return <ChatRoute app={app} /> }
+    if (matchPath("/costs", path)) { return <CostsRoute app={app} /> }
+    if matchPath("/crypto", path) { return <ReadinessRoute app={app} /> }
+    return <MissingRoute app={app} />
+}

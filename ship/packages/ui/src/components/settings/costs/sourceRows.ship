@@ -1,0 +1,293 @@
+import { jsonValue } from "std/json"
+import { groupBy, sorted, compareText, includes } from "std/collections"
+import { trim, len, toUpper, toLower, startsWith, substring } from "std/str"
+import { round } from "std/math"
+import { textOr, strings, nullable } from "../../records"
+import { dateOrder, costDate, costNumber, costCurrency, costTags } from "./costValues"
+
+func cell(cells: Json, column: Json) string {
+    return column.present() ? trim(cells.at(column.asNum()).asText()) : ""
+}
+
+func csvRow(cells: Json, headers: string[], mapping: Json, dateFormat: string, defaultCurrency: string) Json {
+    if !mapping.get("date").present() { return Json { error: "No column is mapped to the date." } }
+    if !mapping.get("cost").present() { return Json { error: "No column is mapped to the cost." } }
+    get := (key: string) => cell(cells,mapping.get(key))
+    date := costDate(get("date"),dateFormat)
+    if date == "" { return Json { error: "Unreadable date \"" + get("date") + "\"." } }
+    amount := costNumber(get("cost"))
+    if !amount.present() { return Json { error: "Unreadable cost \"" + get("cost") + "\"." } }
+    var currency = defaultCurrency
+    if get("currency") != "" {
+        currency = costCurrency(get("currency"))
+        if currency == "" { return Json { error: "Unreadable currency \"" + get("currency") + "\" (expected a 3-letter code)." } }
+    }
+    if currency == "" { return Json { error: "No currency: map a currency column or set the source's default currency." } }
+    var tags = costTags(get("tags"))
+    if !tags.present() { return Json { error: "Unreadable tags \"" + get("tags") + "\" (expected JSON or key=value pairs)." } }
+    for column in mapping.rows("tagColumns") {
+        index := column.asNum()
+        if index < 0 || index >= headers.length { continue }
+        key := trim(headers[index])
+        value := cell(cells,column)
+        if key != "" && value != "" { tags = tags.set(key,value) }
+    }
+    usage := get("usageQuantity")
+    usageAmount := costNumber(usage)
+    if usage != "" && !usageAmount.present() { return Json { error: "Unreadable usage quantity \"" + usage + "\"." } }
+    return Json { date, currency, amount, service: get("service"), region: get("region"), resourceId: get("resource"),
+        subAccount: get("account"), tags, usageAmount, usageUnit: get("usageUnit") }
+}
+
+func chargeType(category: string, id: string) string {
+    item := toLower(trim(category))
+    if item == "usage" && id != "" { return "commitment_covered_usage" }
+    if item == "purchase" { return id == "" ? "other" : "commitment_fee" }
+    if includes(["tax","credit","adjustment"],item) { return item }
+    return "usage"
+}
+
+func focusRow(cells: Json, index: Json) Json {
+    get := (key: string) => cell(cells,index.get(key))
+    date := costDate(get("ChargePeriodStart"),"auto")
+    if date == "" { return Json { error: "Unreadable ChargePeriodStart \"" + get("ChargePeriodStart") + "\"." } }
+    billed := get("BilledCost")
+    amount := billed == "" ? jsonValue(0) : costNumber(billed)
+    if !amount.present() { return Json { error: "Unreadable BilledCost \"" + billed + "\"." } }
+    currency := costCurrency(get("BillingCurrency"))
+    if currency == "" { return Json { error: "Unreadable BillingCurrency \"" + get("BillingCurrency") + "\"." } }
+    effective := get("EffectiveCost")
+    amortizedAmount := costNumber(effective)
+    if effective != "" && !amortizedAmount.present() { return Json { error: "Unreadable EffectiveCost \"" + effective + "\"." } }
+    consumed := get("ConsumedQuantity")
+    pricing := get("PricingQuantity")
+    usageAmount := costNumber(textOr(consumed,pricing))
+    usageUnit := consumed == "" && pricing != "" ? get("PricingUnit") : get("ConsumedUnit")
+    tags := costTags(get("Tags"))
+    if !tags.present() { return Json { error: "Unreadable Tags \"" + get("Tags") + "\" (FOCUS tags are a JSON object)." } }
+    if amount.asNum() == 0 && amortizedAmount.asNum() == 0 && usageAmount.asNum() == 0 { return jsonValue(null) }
+    commitmentId := get("CommitmentDiscountId")
+    account := textOr(get("SubAccountName"),textOr(get("SubAccountId"),textOr(get("BillingAccountName"),get("BillingAccountId"))))
+    return Json { date, currency, amount, amortizedAmount, tags, usageAmount, usageUnit, commitmentId, service: get("ServiceName"),
+        region: textOr(get("RegionId"),get("RegionName")), resourceId: textOr(get("ResourceId"),get("ResourceName")), subAccount: account,
+        chargeType: chargeType(get("ChargeCategory"),commitmentId) }
+}
+
+func problem(row: Json) string {
+    if row.text("error") != "" { return row.text("error") }
+    labels := Json { service: "service", region: "region", resourceId: "resource", subAccount: "account", usageUnit: "usage unit" }
+    for key in ["service","region","resourceId","subAccount","usageUnit"] {
+        if len(row.text(key)) > 256 { return "The " + labels.text(key) + " is longer than 256 characters." }
+    }
+    tags := row.get("tags")
+    if tags.keys().length > 32 { return "More than 32 tags." }
+    for key in tags.keys() {
+        if startsWith(key,"infrawrench:") { return "Tag key \"" + key + "\" uses the reserved \"infrawrench:\" prefix." }
+        if len(key) > 256 || len(tags.text(key)) > 256 { return "Tag \"" + substring(key,0,40) + "\" is longer than 256 characters." }
+    }
+    return ""
+}
+
+func identity(row: Json) string {
+    tags := row.get("tags")
+    var pairs: string[] = []
+    for key in sorted(tags.keys(),(a: string,b: string) => compareText(a,b)) {
+        pairs.push(key); pairs.push(tags.text(key))
+    }
+    return Json { account: row.text("subAccount"), date: row.text("date"), service: row.text("service"), region: row.text("region"),
+        resource: row.text("resourceId"), pairs, category: textOr(row.text("chargeType"),"usage"), commitment: row.text("commitmentId"), currency: row.text("currency") }.encode()
+}
+
+func add(a: number, b: number) number { return round((a+b)*10000000000)/10000000000 }
+
+// The server upserts one row per identity, so the client must aggregate before
+// splitting into requests. Quantities with different units cannot be added.
+func daily(group: Json[]) Json {
+    first := group[0]
+    var amount = first.num("amount")
+    var usageAmount = first.get("usageAmount")
+    var usageUnit = first.text("usageUnit")
+    var effective = first.get("amortizedAmount")
+    for i, row := range group {
+        if i == 0 { continue }
+        amount = add(amount,row.num("amount"))
+        if row.get("amortizedAmount").present() { effective = jsonValue(add(effective.asNum(),row.num("amortizedAmount"))) }
+        unit := row.text("usageUnit")
+        if row.get("usageAmount").present() && (usageUnit == "" || unit == "" || usageUnit == unit) {
+            usageAmount = jsonValue(add(usageAmount.asNum(),row.num("usageAmount")))
+            if usageUnit == "" { usageUnit = unit }
+        }
+    }
+    var result = Json { date: first.text("date"), currency: first.text("currency"), amount }
+    for key in ["service","region","resourceId","subAccount","commitmentId"] {
+        if first.text(key) != "" { result = result.set(key,first.text(key)) }
+    }
+    if first.get("tags").keys().length != 0 { result = result.set("tags",first.get("tags")) }
+    if usageAmount.present() { result = result.set("usageAmount",usageAmount) }
+    if usageUnit != "" { result = result.set("usageUnit",usageUnit) }
+    if effective.present() { result = result.set("amortizedAmount",effective) }
+    if textOr(first.text("chargeType"),"usage") != "usage" { result = result.set("chargeType",first.text("chargeType")) }
+    return result
+}
+
+export func buildSourceRows(table: Json, plan: Json) Json {
+    headers := strings(table.rows("headers"))
+    input := table.rows("rows")
+    focus := plan.text("format") == "focus"
+    mapping := plan.get("mapping")
+    var index = Json {}
+    if focus { for i, header := range headers { index = index.set(trim(header),i) } }
+    detected := !focus && mapping.get("date").present() ? dateOrder(input,mapping.num("date")) : Json { format: "ymd" }
+    dateFormat := textOr(plan.text("dateFormat"),"auto") == "auto" ? detected.text("format") : plan.text("dateFormat")
+    currency := toUpper(trim(plan.text("currency")))
+    var raw: Json[] = []
+    var errors: Json[] = []
+    var count = 0
+    for i, cells := range input {
+        row := focus ? focusRow(cells,index) : csvRow(cells,headers,mapping,dateFormat,currency)
+        if !row.present() { continue }
+        message := problem(row)
+        if message != "" {
+            count = count + 1
+            if errors.length < 200 { errors.push(Json { line: i+2, message }) }
+        } else { raw.push(row) }
+    }
+    var grouped: Json[] = []
+    for group in groupBy(raw,(row: Json) => identity(row)) { grouped.push(daily(group)) }
+    rows := sorted(grouped,(a: Json,b: Json) => compareText(a.text("date"),b.text("date")))
+    var totals = Json {}
+    for row in rows {
+        code := row.text("currency")
+        totals = totals.set(code,add(totals.num(code),row.num("amount")))
+    }
+    return Json { rows, errors, errorCount: count, lineCount: input.length, totals, ambiguousDates: detected.flag("ambiguous"),
+        fromDate: nullable(rows.length == 0 ? "" : rows[0].text("date")), toDate: nullable(rows.length == 0 ? "" : rows[rows.length-1].text("date")) }
+}
+
+[cfg(test)]
+mod tests {
+    import { join } from "std/str"
+    import { assert, assertEq, assertJsonEq } from "std/testing"
+    import { parseCostCsv, csvMapping, focusHeader, importPlan, replaceImportFile } from "./costCsv"
+
+    func buildFrom(text: string, currency: string, extraTags: number[], dateFormat: string) Json {
+        table := parseCostCsv(text)
+        headers := strings(table.rows("headers"))
+        plan := importPlan(headers, currency).set("dateFormat", dateFormat)
+        columns := plan.get("mapping").set("tagColumns", extraTags)
+        return buildSourceRows(table, plan.set("mapping", columns))
+    }
+
+    [test]
+    func csv_quoting_bom_crlf_multiline_cells_and_daily_aggregation() {
+        source := join([
+            "﻿Date;Amount;Currency;Service;Tags;Usage quantity;Usage unit;Team",
+            "2024-02-29;\"1.234,56\";€;\"Transfers; \"\"UK\"\"\";\"env=prod|owner=ops\";5;GiB;Payments",
+            "2024-02-29;(34,56);eur;\"Transfers; \"\"UK\"\"\";\"owner=ops,env=prod\";6;GiB;Payments",
+            "2024-02-29;1;EUR;\"Transfers; \"\"UK\"\"\";\"owner=ops,env=prod\";10;hours;Payments",
+            "2024-02-29;5;GBP;\"North\r\nregion\";team=ops;;;",
+            "",
+            "2024-01;1e-4;USD;Compute;env=test;;;Compute;extra",
+            "2024-02-30;2;GBP;Transfer",
+        ], "\r\n")
+        table := parseCostCsv(source)
+        assertEq(table.text("delimiter"), ";")
+        assertEq(focusHeader(strings(table.rows("headers"))), false)
+        result := buildFrom(source, "", [7], "auto")
+        rows := result.rows("rows")
+        assertEq(rows.length, 3)
+        assertEq(rows[0].text("date"), "2024-01-01")
+        assertEq(rows[0].num("amount"), 0.0001)
+        assertEq(rows[0].text("currency"), "USD")
+        assertEq(rows[1].text("date"), "2024-02-29")
+        assertEq(rows[1].num("amount"), 1201)
+        assertEq(rows[1].text("currency"), "EUR")
+        assertEq(rows[1].text("service"), "Transfers; \"UK\"")
+        assertEq(rows[1].num("usageAmount"), 11)
+        assertEq(rows[1].text("usageUnit"), "GiB")
+        assertEq(rows[1].get("tags").text("Team"), "Payments")
+        assertEq(rows[2].text("service"), "North\r\nregion")
+        assertEq(rows[2].num("amount"), 5)
+        assertEq(rows[2].text("currency"), "GBP")
+        assertEq(result.get("totals").num("EUR"), 1201)
+        assertEq(result.get("totals").num("GBP"), 5)
+        assertEq(result.get("totals").num("USD"), 0.0001)
+        assertEq(result.num("errorCount"), 1)
+    }
+
+    [test]
+    func focus_timestamps_commitments_effective_cost_fallback_dimensions_and_zero_rows() {
+        source := join([
+            "ChargePeriodStart,BilledCost,BillingCurrency,EffectiveCost,ChargeCategory,CommitmentDiscountId,ServiceName,RegionName,ResourceName,BillingAccountId,ConsumedQuantity,ConsumedUnit,PricingQuantity,PricingUnit,Tags",
+            "2025-07-01T00:00:00+02:00,8,GBP,3.25,Usage,commit,Compute,uk,one,acct,2,h,,,\"{\"\"env\"\":\"\"prod\"\"}\"",
+            "2025-06-30,4,GBP,2,Usage,commit,Compute,uk,one,acct,,,6,h,env=prod",
+            "2025-07-01,0,GBP,0,Usage",
+            "2025-07-01,,GBP,0,Usage,,,,,,,1,hours",
+            "2025-07-02,42,USD,,Purchase,commit",
+            "2025-07-02,-4,USD,,Credit",
+            "2025-07-03,1,USD,,Tax",
+            "2025-07-05,bad,USD,,Adjustment",
+            "2025-07-05,1,USD,invalid,Usage",
+        ], "\n")
+        table := parseCostCsv(source)
+        assertEq(focusHeader(strings(table.rows("headers"))), true)
+        var noTags: number[] = []
+        result := buildFrom(source, "", noTags, "auto")
+        rows := result.rows("rows")
+        assertEq(rows[0].text("date"), "2025-06-30")
+        assertEq(rows[0].num("amount"), 12)
+        assertEq(rows[0].num("amortizedAmount"), 5.25)
+        assertEq(rows[0].text("chargeType"), "commitment_covered_usage")
+        assertEq(rows[0].num("usageAmount"), 8)
+        assertEq(rows[0].text("usageUnit"), "h")
+        assertEq(rows[0].text("subAccount"), "acct")
+        assertEq(rows[0].text("region"), "uk")
+        assertEq(rows[0].text("resourceId"), "one")
+        assertEq(rows.length, 4)
+        assertEq(result.num("errorCount"), 2)
+    }
+
+    [test]
+    func mapping_precedence_explicit_date_order_default_currency_and_error_limits() {
+        var noTags: number[] = []
+        sheet := "UsageDate\tPrice\tAmount\tResourceId\n01/02/2026\t99\t2\tvm"
+        mapping := csvMapping(["UsageDate", "Price", "Amount", "ResourceId"])
+        assertEq(mapping.num("date"), 0)
+        assertEq(mapping.num("cost"), 2)
+        assertEq(mapping.num("resource"), 3)
+        assertEq(buildFrom(sheet, "gbp", noTags, "auto").flag("ambiguousDates"), true)
+        dmyRow := buildFrom(sheet, "gbp", noTags, "dmy").rows("rows")[0]
+        assertEq(dmyRow.text("date"), "2026-02-01")
+        assertEq(dmyRow.text("currency"), "GBP")
+        assertEq(dmyRow.num("amount"), 2)
+        assertEq(buildFrom(sheet + "\n19/02/2026\t40\t10\tvm", "USD", noTags, "auto").flag("ambiguousDates"), false)
+
+        for broken in [
+            "date|thing\n2024-12-12|12",
+            "cost,currency\n5,USD",
+            "Date,Cost\n2025-03-04,4",
+        ] {
+            assertEq(buildFrom(broken, "", noTags, "auto").num("errorCount"), 1)
+        }
+
+        var lines: string[] = ["Date,Cost,Tags,Currency"]
+        var count = 0
+        for count < 203 {
+            lines.push("20240229,4,\"{\"\"infrawrench:owner\"\":\"\"ops\"\"}\",USD")
+            count = count + 1
+        }
+        bad := buildFrom(join(lines, "\n"), "", noTags, "auto")
+        assertEq(bad.rows("errors").length, 200)
+        assertEq(bad.num("errorCount"), 203)
+        assert(!bad.get("fromDate").present())
+        assertJsonEq(bad.get("totals"), Json {})
+
+        initial := importPlan(["Date", "Cost", "Team"], "gbp").set("dateFormat", "dmy")
+        replacement := replaceImportFile(["Cost", "Date"], initial)
+        replacedRows := buildSourceRows(parseCostCsv("Cost,Date\n9,01/02/2026"), replacement).rows("rows")
+        assertEq(replacedRows.length, 1)
+        assertEq(replacedRows[0].num("amount"), 9)
+        assertEq(replacedRows[0].text("date"), "2026-02-01")
+        assertEq(replacedRows[0].text("currency"), "GBP")
+    }
+}

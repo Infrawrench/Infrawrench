@@ -1,0 +1,195 @@
+import { jsonValue } from "std/json"
+import { finite, min } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { sorted, slice } from "std/collections"
+import { requireListPage } from "@infrawrench/ship-plugin-base"
+import { cursorOf, workosPageSize } from "./api"
+
+func maxEventPages() number { return 20 }
+func maxWindowReads() number { return 3 }
+func hourMs() number { return 60 * 60 * 1000 }
+
+func eventMs(ev: Json) number {
+    return isoMillis(ev.text("created_at"))
+}
+
+func readEventPages(
+    getPage: (paging: Json) => Json,
+    hasStartMs: bool,
+    startMs: number,
+    hasWanted: bool,
+    wanted: number
+) Json {
+    var rows: Json[] = []
+    var hasFirst = false
+    var firstMs = 0
+    var hasLast = false
+    var lastMs = 0
+    var after = ""
+    var page = 0
+
+    for page < maxEventPages() {
+        var paging = Json { limit: workosPageSize() }
+        if after != "" {
+            paging = paging.set("after", jsonValue(after))
+        } else if hasStartMs {
+            paging = paging.set("range_start", jsonValue(isoFromMillis(startMs)))
+        }
+        res := getPage(paging)
+        if !res.flag("ok") { return res }
+        body := res.get("body")
+        batchRes := requireListPage(body, "WorkOS", "/events", "data")
+        if !batchRes.flag("ok") {
+            return Json { ok: false, error: batchRes.text("error"), incompleteList: true }
+        }
+        batch := batchRes.rows("items")
+        for ev in batch {
+            rows.push(ev)
+            at := eventMs(ev)
+            if finite(at) {
+                if !hasFirst {
+                    hasFirst = true
+                    firstMs = at
+                }
+                hasLast = true
+                lastMs = at
+            }
+        }
+        after = cursorOf(body)
+        oldestFirst := hasFirst && hasLast && firstMs < lastMs
+        if after == "" || batch.length == 0 {
+            return Json {
+                ok: true,
+                rows,
+                cut: false,
+                oldestFirst,
+                hasFirst,
+                firstMs,
+                hasLast,
+                lastMs
+            }
+        }
+        if !oldestFirst {
+            if hasWanted && rows.length >= wanted {
+                return Json {
+                    ok: true,
+                    rows,
+                    cut: false,
+                    oldestFirst: false,
+                    hasFirst,
+                    firstMs,
+                    hasLast,
+                    lastMs
+                }
+            }
+            if hasStartMs && hasLast && lastMs < startMs {
+                return Json {
+                    ok: true,
+                    rows,
+                    cut: false,
+                    oldestFirst: false,
+                    hasFirst,
+                    firstMs,
+                    hasLast,
+                    lastMs
+                }
+            }
+        }
+        page = page + 1
+    }
+    oldestFirst := hasFirst && hasLast && firstMs < lastMs
+    return Json {
+        ok: true,
+        rows,
+        cut: true,
+        oldestFirst,
+        hasFirst,
+        firstMs,
+        hasLast,
+        lastMs
+    }
+}
+
+export func readEventWindow(
+    getPage: (paging: Json) => Json,
+    startMs: number,
+    endMs: number
+) Json {
+    var fromMs = startMs
+    var attemptNum = 1
+    for attemptNum <= maxWindowReads() {
+        read := readEventPages(getPage, true, fromMs, false, 0)
+        if !read.flag("ok") { return read }
+        rows := read.rows("rows")
+        if !read.flag("cut") {
+            return Json {
+                ok: true,
+                events: rows,
+                fromMs,
+                hasToMs: false,
+                toMs: 0
+            }
+        }
+        if !read.flag("oldestFirst") {
+            var oldest = endMs
+            for ev in rows {
+                at := eventMs(ev)
+                if finite(at) { oldest = min(oldest, at) }
+            }
+            return Json {
+                ok: true,
+                events: rows,
+                fromMs: oldest,
+                hasToMs: false,
+                toMs: 0
+            }
+        }
+        lastM := read.flag("hasLast") ? read.num("lastMs") : endMs
+        firstM := read.flag("hasFirst") ? read.num("firstMs") : endMs
+        nextFrom := endMs - (lastM - firstM)
+        if attemptNum >= maxWindowReads() || nextFrom <= fromMs {
+            return Json {
+                ok: true,
+                events: rows,
+                fromMs,
+                hasToMs: true,
+                toMs: lastM
+            }
+        }
+        fromMs = nextFrom
+        attemptNum = attemptNum + 1
+    }
+    return Json { ok: true, events: [], fromMs, hasToMs: true, toMs: endMs }
+}
+
+export func readEventTail(
+    getPage: (paging: Json) => Json,
+    wanted: number,
+    nowMs: number
+) Json {
+    whole := readEventPages(getPage, false, 0, true, wanted)
+    if !whole.flag("ok") { return whole }
+    var chosen = whole
+    if whole.flag("cut") && whole.flag("oldestFirst") {
+        spans := [hourMs(), 24 * hourMs(), 7 * 24 * hourMs(), 30 * 24 * hourMs()]
+        for span in spans {
+            r := readEventPages(getPage, true, nowMs - span, true, wanted)
+            if !r.flag("ok") { return r }
+            chosen = r
+            if r.flag("cut") || r.rows("rows").length >= wanted {
+                break
+            }
+        }
+    }
+    chosenRows := chosen.rows("rows")
+    rows := chosenRows.length > 0 ? chosenRows : whole.rows("rows")
+    ordered := sorted(rows, (a: Json, b: Json) => {
+        ta := eventMs(a)
+        tb := eventMs(b)
+        va := finite(ta) ? ta : 0
+        vb := finite(tb) ? tb : 0
+        return va - vb
+    })
+    startIdx := ordered.length > wanted ? ordered.length - wanted : 0
+    return Json { ok: true, events: slice(ordered, startIdx, ordered.length) }
+}

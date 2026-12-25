@@ -1,0 +1,113 @@
+import { now, sleep } from "std/time"
+import { uuid } from "std/crypto"
+import { hasOrgPermission } from "@infrawrench/ship-ui-core/access"
+import { textOr } from "../records"
+import { SettingsHeader, SettingsHost, readSettings, writeSettings } from "./operations"
+import { primary } from "./styles"
+import { requestGroups, requestPath } from "./elevations/model"
+import { AccessForm } from "./elevations/Form"
+import { AccessRows } from "./elevations/Rows"
+
+export func AccessRequestsSettingsSection(host: SettingsHost) {
+    read := hasOrgPermission(host.grants,"access:read")
+    requestable := hasOrgPermission(host.grants,"access:request")
+    approver := hasOrgPermission(host.grants,"access:approve")
+    var owner = ""
+    var requested = ""
+    var refresh = 0
+    var generation = 0
+    var catalog = Json {}
+    var groups = Json {}
+    var issue = ""
+    var busy = ""
+    var form = ""
+    var current = now()
+    var armed = -1
+    scope := host.scope
+    if owner != scope {
+        owner = scope
+        current = now()
+        requested = ""; issue = ""; busy = ""; form = ""
+        groups = Json {}; catalog = Json {}
+        if read && requestable {
+            spawn (() => {
+                result := readSettings(host,"/access-requests/catalog")
+                if owner == scope { catalog = result }
+            })()
+        }
+    }
+    if !read {
+        return (
+            <div class="flex flex-col gap-6">
+                <SettingsHeader title="Break-glass access" description="Time-boxed permission elevation. Request specific permissions for a set number of minutes; someone else approves, and access lapses on its own." />
+                <p class="text-sm text-on-surface-muted whitespace-normal">Your role does not include access:read, so you cannot see the organization’s access requests.</p>
+            </div>
+        )
+    }
+    // Only the countdown changes on a tick. Fetch the queue on entry and after a write.
+    if armed != current {
+        armed = current
+        tickMillis := 30000
+        spawn (() => { sleep(tickMillis); if owner == scope { current = now() } })()
+    }
+    key := scope + "/" + refresh
+    if requested != key {
+        requested = key
+        ticket := key
+        before := generation
+        spawn (() => {
+            result := readSettings(host,"/access-requests")
+            if requested != ticket || generation != before { return }
+            busy = ""
+            if result.kind() != "array" { issue = textOr(result.text("error"),"Could not load access requests"); return }
+            groups = requestGroups(result.list())
+            issue = ""
+        })()
+    }
+    send := (path: string, body: string) => {
+        if owner != scope || busy != "" || path == "" { return }
+        generation = generation + 1
+        busy = path
+        issue = ""
+        spawn (() => {
+            reply := writeSettings(host,"POST",path,body)
+            if owner != scope || busy != path { return }
+            issue = reply.text("error")
+            if issue != "" { busy = ""; return }
+            if path == "/access-requests" { form = "" }
+            refresh = refresh + 1
+        })()
+    }
+    act := (row: Json, action: string) => {
+        send(requestPath(row,action,requestable,approver),"")
+    }
+    return (
+        <div class="flex flex-col gap-6 shrink-0">
+            <SettingsHeader title="Break-glass access" description="Time-boxed permission elevation. Request specific permissions for a set number of minutes; someone else approves, and access lapses on its own." />
+            {issue != "" ? (<p role="alert" class="text-sm text-danger whitespace-normal">{issue}</p>) : null}
+            {requestable ? (
+                <div class="border border-border rounded-xl p-5 flex flex-col shrink-0">
+                    {form == "" ? (
+                        <div class="flex items-center justify-between gap-4">
+                            <p class="text-sm text-on-surface-muted whitespace-normal">Need something your role does not grant? Ask for it for as long as you need it.</p>
+                            <button class={primary()} onClick={() => { form = uuid() }}>Request access</button>
+                        </div>
+                    ) : (
+                        <AccessForm instance={form} catalog={catalog} busy={busy == "/access-requests"}
+                            cancel={() => { form = "" }} submit={(body: string) => { send("/access-requests",body) }} />
+                    )}
+                </div>
+            ) : null}
+            {groups.rows("active").length > 0 ? (
+                <AccessRows kind="active" rows={groups.rows("active")} current={current} loading={false}
+                    approver={approver} requestable={requestable} busy={busy != ""} act={act} />
+            ) : null}
+            <AccessRows kind="pending" rows={groups.rows("pending")} current={current} loading={!groups.get("pending").present() && issue == ""}
+                approver={approver} requestable={requestable} busy={busy != ""} act={act} />
+            {groups.rows("history").length > 0 ? (
+                <AccessRows kind="history" rows={groups.rows("history")} current={current} loading={false}
+                    approver={approver} requestable={requestable} busy={busy != ""} act={act} />
+            ) : null}
+        </div>
+    )
+}

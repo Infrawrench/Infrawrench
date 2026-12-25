@@ -1,0 +1,299 @@
+import { readJson } from "std/json"
+import { finite, round, parseNumber } from "std/math"
+import { trim, len, substring, endsWith, containsOnly, contains, toUpper } from "std/str"
+import { encodeUrlComponent } from "std/url"
+import { validDay } from "../../dates"
+import { nullable } from "../../records"
+
+export func currencyDraft(text: string) string {
+    return substring(toUpper(text),0,3)
+}
+
+export func currencyCode(text: string) string {
+    code := toUpper(trim(text))
+    return len(code) == 3 && containsOnly(code,"ABCDEFGHIJKLMNOPQRSTUVWXYZ") ? code : ""
+}
+
+// Keep the original decimal text, including significant zeroes in whole rates.
+export func editAmount(text: string) string {
+    if !contains(text,".") { return text }
+    var value = text
+    for i := 0; i < len(text) && endsWith(value,"0"); i++ { value = substring(value,0,len(value)-1) }
+    return value
+}
+
+export func rateAmount(text: string) string {
+    value := trim(text)
+    return endsWith(value,".") ? substring(value,0,len(value)-1) : value
+}
+
+export func validEnd(start: string, until: string) bool {
+    return until == "" || (validDay(until) && until >= start)
+}
+
+export func rateInput(source: string, target: string, amount: string, start: string, until: string) string {
+    fromCode := currencyCode(source)
+    toCode := currencyCode(target)
+    value := parseNumber(trim(amount))
+    if fromCode == "" || toCode == "" || fromCode == toCode || !finite(value) || value <= 0 || !validDay(start) || !validEnd(start,until) { return "" }
+    return Json { fromCurrency: fromCode, toCurrency: toCode, rate: rateAmount(amount), effectiveFrom: start, effectiveTo: nullable(until) }.encode()
+}
+
+export func staleCount(display: string, rates: Json[]) number {
+    if display == "" { return 0 }
+    var count = 0
+    for rate in rates {
+        if rate.text("toCurrency") != display { count = count + 1 }
+    }
+    return count
+}
+
+export func ratePath(id: string) string {
+    if trim(id) == "" || id == "." || id == ".." { return "" }
+    return "/currency/rates/" + encodeUrlComponent(id)
+}
+
+export func sameRateKey(rate: Json, input: Json) bool {
+    return rate.text("fromCurrency") == input.text("fromCurrency") &&
+        rate.text("toCurrency") == input.text("toCurrency") &&
+        rate.text("effectiveFrom") == input.text("effectiveFrom")
+}
+
+export func confirmedRate(rate: Json, body: string) bool {
+    input := readJson(body)
+    // The rate column stores ten decimal places. Compare the stored precision
+    // without rewriting the decimal text the user sent or the server returned.
+    stored := parseNumber(rate.text("rate"))
+    sent := parseNumber(input.text("rate"))
+    return rate.text("error") == "" && rate.get("id").kind() == "string" && ratePath(rate.text("id")) != "" &&
+        sameRateKey(rate,input) && rate.text("effectiveTo") == input.text("effectiveTo") && stored > 0 &&
+        round(stored * 10000000000) == round(sent * 10000000000)
+}
+
+export func savedSettings(data: Json, saved: Json) string {
+    display := saved.text("displayCurrency")
+    basis := saved.text("rateBasis")
+    if !saved.get("displayCurrency").exists() || saved.text("error") != "" || saved.get("autoRates").kind() != "boolean" || (basis != "daily" && basis != "month_end") { return "" }
+    if saved.get("displayCurrency").kind() != "null" && (display == "" || currencyCode(display) != display) { return "" }
+    return data.merge(Json { displayCurrency: nullable(display), autoRates: saved.flag("autoRates"), rateBasis: basis }).encode()
+}
+
+export func validImport(reply: Json) bool {
+    if reply.text("error") != "" || reply.text("fileError") != "" || reply.get("applied").kind() != "boolean" || reply.get("rows").kind() != "array" { return false }
+    var counts = Json { create: 0, update: 0, unchanged: 0, error: 0 }
+    for row in reply.rows("rows") {
+        action := row.text("action")
+        if !counts.get(action).exists() { return false }
+        counts = counts.set(action,counts.num(action) + 1)
+    }
+    return counts.equivalent(reply.get("counts"))
+}
+
+export func canImport(reply: Json, skipInvalid: bool) bool {
+    counts := reply.get("counts")
+    return !reply.flag("applied") && validImport(reply) && counts.num("create") + counts.num("update") > 0 &&
+        (counts.num("error") == 0 || skipInvalid)
+}
+
+export func rateTemplate() string {
+    return "from,to,rate,effective_from,effective_to,billing_period\nEUR,USD,1.08,2026-01-01,,\nGBP,USD,1.27,2026-03-01,2026-03-31,\nJPY,USD,0.0067,,,2026-04\n"
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    func sampleRate() Json {
+        return Json {
+            id: "rate/1",
+            fromCurrency: "EUR",
+            toCurrency: "USD",
+            rate: "1.08",
+            effectiveFrom: "2026-01-01",
+            effectiveTo: null
+        }
+    }
+
+    func sampleConfig() Json {
+        return Json {
+            displayCurrency: "CAD",
+            autoRates: false,
+            rateBasis: "daily",
+            rates: [sampleRate()],
+            feed: Json {
+                currencies: ["USD", "JPY"],
+                latestRateDate: "2026-01-06",
+                earliestRateDate: "1999-01-01",
+                lastError: "Offline",
+                sourceUrl: "https://example.test/rates"
+            }
+        }
+    }
+
+    func samplePreview() Json {
+        return Json {
+            applied: false,
+            fileError: null,
+            counts: Json { create: 1, update: 0, unchanged: 0, error: 1 },
+            rows: [
+                Json {
+                    line: 2,
+                    action: "create",
+                    rate: Json {
+                        fromCurrency: "EUR",
+                        toCurrency: "USD",
+                        rate: "1.08",
+                        effectiveFrom: "2026-01-01",
+                        effectiveTo: null
+                    }
+                },
+                Json {
+                    line: 3,
+                    action: "error",
+                    error: "Rate must be positive."
+                }
+            ]
+        }
+    }
+
+    [test]
+    func display_and_pair_codes_normalize_manual_currencies() {
+        inputs := [" USD ", "eur", "JPY", "", "EUR1", "X1Z", "US", "€", "ÄBC", "ZAR"]
+        expected := ["USD", "EUR", "JPY", "", "", "", "", "", "", "ZAR"]
+        for i, code := range inputs {
+            assertEq(currencyCode(code), expected[i])
+        }
+        assertEq(currencyDraft("gbpx"), "GBP")
+        assertEq(currencyDraft(""), "")
+    }
+
+    [test]
+    func invalid_or_reversed_dates_non_positive_rates_and_identical_pairs_cannot_be_saved() {
+        for badVal in ["", " ", "0", "-1", "Infinity", "1.5oops", "1e99999", "1.2.3"] {
+            assertEq(rateInput("eur", "usd", badVal, "2024-02-29", ""), "")
+        }
+        for badDay in ["", "2026-02-29", "2024-04-31", "2024-01-0"] {
+            assertEq(rateInput("eur", "usd", "2", badDay, ""), "")
+        }
+        assertEq(rateInput("eur", "usd", "1", "2026-01-30", "2026-01-29"), "")
+        assertEq(rateInput("eur", "usd", "1", "2026-01-30", "2026-02-30"), "")
+        assertEq(rateInput("eur", "EUR", "1", "2026-01-30", ""), "")
+
+        trimmed := readJson(rateInput("eur", "usd", " 1. ", "2024-02-29", ""))
+        assert(trimmed.equivalent(Json {
+            fromCurrency: "EUR",
+            toCurrency: "USD",
+            rate: "1",
+            effectiveFrom: "2024-02-29",
+            effectiveTo: null
+        }))
+
+        precise := readJson(rateInput("eur", "usd", "0.0000395000", "2024-02-29", "2024-02-29"))
+        assertEq(precise.text("rate"), "0.0000395000")
+        assertEq(precise.text("effectiveTo"), "2024-02-29")
+    }
+
+    [test]
+    func edit_keeps_decimal_precision_and_only_matching_save_confirms_move() {
+        amounts := ["100", "1.0800000", "0.001000", "1.0000", "0.0101"]
+        edited := ["100", "1.08", "0.001", "1.", "0.0101"]
+        parsed := ["100", "1.08", "0.001", "1", "0.0101"]
+        for i, amount := range amounts {
+            assertEq(editAmount(amount), edited[i])
+            assertEq(rateAmount(editAmount(amount)), parsed[i])
+        }
+
+        rate := sampleRate()
+        assertEq(ratePath(rate.text("id")), "/currency/rates/rate%2F1")
+        for badId in ["", " ", ".", ".."] {
+            assertEq(ratePath(badId), "")
+        }
+
+        assertEq(sameRateKey(rate, rate.merge(Json { rate: "1.4", effectiveTo: "2026-08-01" })), true)
+        moved := rate.merge(Json { fromCurrency: "GBP", id: "next", rate: "1.2700000000" })
+        body := rateInput("GBP", "USD", "1.27", "2026-01-01", "")
+        assertEq(sameRateKey(rate, moved), false)
+        assertEq(confirmedRate(moved, body), true)
+        assertEq(confirmedRate(moved, rateInput("GBP", "USD", "1.26999999999", "2026-01-01", "")), true)
+
+        badPatches := [
+            Json { id: "" },
+            Json { error: "Rejected" },
+            Json { rate: "1" },
+            Json { toCurrency: "EUR" },
+            Json { effectiveFrom: "2026-01-02" },
+            Json { effectiveTo: "2026-01-31" }
+        ]
+        for patch in badPatches {
+            assertEq(confirmedRate(moved.merge(patch), body), false)
+        }
+    }
+
+    [test]
+    func settings_only_replies_preserve_rates_and_feed_while_clearing_conversion() {
+        cfg := sampleConfig()
+        patch := Json { displayCurrency: null, autoRates: true, rateBasis: "month_end" }
+        assert(readJson(savedSettings(cfg, patch)).equivalent(cfg.merge(patch)))
+
+        invalidReplies := [
+            Json { autoRates: true },
+            patch.set("displayCurrency", "BAD!"),
+            patch.set("rateBasis", "quarterly"),
+            patch.set("autoRates", "false"),
+            patch.set("error", "No access")
+        ]
+        for reply in invalidReplies {
+            assertEq(savedSettings(cfg, reply), "")
+        }
+
+        rate := sampleRate()
+        rates := [rate, rate.set("toCurrency", "CAD")]
+        codes := ["", "USD", "CAD", "GBP"]
+        expected := [0, 1, 1, 2]
+        for i, code := range codes {
+            assertEq(staleCount(code, rates), expected[i])
+        }
+    }
+
+    [test]
+    func csv_template_and_skip_invalid_gate_use_server_classification() {
+        assertEq(
+            rateTemplate(),
+            "from,to,rate,effective_from,effective_to,billing_period\n" +
+            "EUR,USD,1.08,2026-01-01,,\n" +
+            "GBP,USD,1.27,2026-03-01,2026-03-31,\n" +
+            "JPY,USD,0.0067,,,2026-04\n"
+        )
+
+        preview := samplePreview()
+        assertEq(validImport(preview), true)
+        assertEq(canImport(preview, false), false)
+        assertEq(canImport(preview, true), true)
+
+        baseCounts := preview.get("counts")
+        badPatches := [
+            Json { fileError: "invalid" },
+            Json { error: "failed" },
+            Json { applied: "false" },
+            Json { rows: [] },
+            Json { counts: baseCounts.set("create", "1") },
+            Json { counts: baseCounts.merge(Json { create: 2, error: 0 }) },
+            Json { counts: baseCounts.merge(Json { error: -1, create: 3 }) }
+        ]
+        for patch in badPatches {
+            assertEq(validImport(preview.merge(patch)), false)
+        }
+
+        assertEq(canImport(preview.set("applied", true), true), false)
+
+        var unchangedRows: Json[] = []
+        for row in preview.rows("rows") {
+            unchangedRows.push(row.set("action", "unchanged"))
+        }
+        unchanged := preview.merge(Json {
+            rows: unchangedRows,
+            counts: Json { create: 0, update: 0, unchanged: 2, error: 0 }
+        })
+        assertEq(canImport(unchanged, true), false)
+    }
+}

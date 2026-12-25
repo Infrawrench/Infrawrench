@@ -1,0 +1,209 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, toLower, contains, substring, len } from "std/str"
+import { finite, min } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { testPattern } from "std/regex"
+import { includes, dict } from "std/collections"
+import { stripStatusHtml } from "@infrawrench/ship-plugin-base"
+
+const STATUS_PAGE_URL = "https://status.gitlab.com"
+const EPOCH_ISO = "1970-01-01T00:00:00.000Z"
+
+func typesByService(service: string) string[] {
+    if service == "CI/CD" { return ["pipeline", "pipeline-schedule", "runner", "environment"] }
+    if service == "Container Registry" { return ["container-repository"] }
+    if service == "Package Registry" { return ["package"] }
+    if service == "Git Operations" { return ["project", "protected-branch", "deploy-key", "deploy-token"] }
+    return []
+}
+
+export func mapComponent(name: string) Json {
+    trimmed := trim(name)
+    if trimmed == "" { return jsonValue(null) }
+    if trimmed == "API" || trimmed == "Website" {
+        return Json { service: trimmed, providerWide: true, resourceTypes: [] }
+    }
+    service := testPattern("^CI/CD\\b", "i", trimmed) ? "CI/CD" : trimmed
+    return Json {
+        service,
+        providerWide: false,
+        resourceTypes: typesByService(service)
+    }
+}
+
+func impactOf(code: number) string {
+    if code >= 500 { return "critical" }
+    if code >= 400 { return "major" }
+    if code >= 300 { return "minor" }
+    return "maintenance"
+}
+
+func stateOf(rawVal: Json) string {
+    s := toLower(rawVal.asText())
+    if s == "200" || contains(s, "identified") { return "identified" }
+    if s == "300" || contains(s, "monitor") { return "monitoring" }
+    if s == "400" || contains(s, "resolved") { return "resolved" }
+    return "investigating"
+}
+
+func isoOrEmpty(raw: string) string {
+    if raw == "" { return "" }
+    ms := isoMillis(raw)
+    return finite(ms) ? isoFromMillis(ms) : ""
+}
+
+func fromIncident(raw: Json, maintenance: bool) Json {
+    if raw.kind() != "object" { return jsonValue(null) }
+    extId := raw.text("id") != "" ? raw.text("id") : (raw.text("_id") != "" ? raw.text("_id") : raw.text("name"))
+    if extId == "" { return jsonValue(null) }
+
+    var mapped: Json[] = []
+    for c in raw.rows("components_affected") {
+        n := c.text("name")
+        if n != "" {
+            m := mapComponent(n)
+            if m.kind() == "object" { mapped.push(m) }
+        }
+    }
+    for c in raw.rows("containers_affected") {
+        n := c.text("name")
+        if n != "" {
+            m := mapComponent(n)
+            if m.kind() == "object" { mapped.push(m) }
+        }
+    }
+
+    var latest = jsonValue(null)
+    var latestMs = 0
+    var hasLatest = false
+    for msg in raw.rows("messages") {
+        dt := msg.text("datetime")
+        if dt == "" { continue }
+        ms := isoMillis(dt)
+        if !finite(ms) { continue }
+        if !hasLatest || ms > latestMs {
+            latest = msg
+            latestMs = ms
+            hasLatest = true
+        }
+    }
+
+    state := stateOf(hasLatest ? latest.get("state") : jsonValue(null))
+    lastUpdateAt := hasLatest ? isoOrEmpty(latest.text("datetime")) : ""
+    rawName := raw.text("name")
+    titleText := rawName != "" ? stripStatusHtml(rawName) : "GitLab.com incident"
+    title := substring(titleText, 0, min(len(titleText), 300))
+
+    impactCode := hasLatest && latest.get("status").kind() == "number" ? latest.num("status") : 400
+    impact := maintenance ? "maintenance" : impactOf(impactCode)
+
+    startedAt := isoOrEmpty(raw.text("datetime_open"))
+    if startedAt == "" { startedAt = EPOCH_ISO }
+
+    var services: string[] = []
+    var resourceTypes: string[] = []
+    var anyWide = false
+    for m in mapped {
+        svc := m.text("service")
+        if svc != "" && !includes(services, svc) { services.push(svc) }
+        for rtId in m.rows("resourceTypes") {
+            s := rtId.asText()
+            if s != "" && !includes(resourceTypes, s) { resourceTypes.push(s) }
+        }
+        if m.flag("providerWide") { anyWide = true }
+    }
+
+    var incident = Json {
+        externalId: extId,
+        title,
+        state,
+        impact,
+        url: STATUS_PAGE_URL,
+        startedAt,
+        regions: [],
+        services,
+        resourceTypes
+    }
+    if hasLatest && latest.text("details") != "" {
+        cleanDetails := stripStatusHtml(latest.text("details"))
+        incident = incident.set("lastUpdateText", jsonValue(substring(cleanDetails, 0, min(len(cleanDetails), 500))))
+    }
+    if lastUpdateAt != "" {
+        incident = incident.set("lastUpdateAt", jsonValue(lastUpdateAt))
+    }
+    if mapped.length == 0 || anyWide {
+        incident = incident.set("providerWide", jsonValue(true))
+    }
+    return incident
+}
+
+export func parseGitLabStatusFeed(body: string) Json {
+    parsed := readJson(body)
+    if parsed.kind() != "object" {
+        return Json { ok: false, error: "GitLab status feed: invalid JSON" }
+    }
+    result := parsed.get("result")
+    if result.kind() != "object" || result.get("status").kind() != "array" {
+        return Json { ok: false, error: "GitLab status feed: missing result.status components" }
+    }
+
+    var out: Json[] = []
+    for raw in result.rows("incidents") {
+        inc := fromIncident(raw, false)
+        if inc.kind() == "object" && inc.text("state") != "resolved" {
+            out.push(inc)
+        }
+    }
+    maint := result.get("maintenance")
+    if maint.kind() == "object" {
+        for raw in maint.rows("active") {
+            inc := fromIncident(raw, true)
+            if inc.kind() == "object" {
+                out.push(inc)
+            }
+        }
+    }
+
+    covered := dict<bool>()
+    var anyProviderWide = false
+    for inc in out {
+        for s in inc.rows("services") {
+            covered.put(s.asText(), true)
+        }
+        if inc.flag("providerWide") { anyProviderWide = true }
+    }
+
+    for c in result.rows("status") {
+        if c.kind() != "object" { continue }
+        code := c.get("status_code").kind() == "number" ? c.num("status_code") : 100
+        name := trim(c.text("name"))
+        if name == "" || code < 300 || anyProviderWide { continue }
+        mapped := mapComponent(name)
+        if mapped.kind() != "object" { continue }
+        svc := mapped.text("service")
+        if covered.has(svc) { continue }
+        covered.put(svc, true)
+
+        cId := c.text("id") != "" ? c.text("id") : (c.text("_id") != "" ? c.text("_id") : name)
+        statusText := c.text("status") != "" ? c.text("status") : "degraded"
+        startedAt := isoOrEmpty(c.text("updated"))
+        if startedAt == "" { startedAt = EPOCH_ISO }
+        var synth = Json {
+            externalId: "component:" + cId,
+            title: name + ": " + statusText,
+            state: "investigating",
+            impact: impactOf(code),
+            url: STATUS_PAGE_URL,
+            startedAt,
+            regions: [],
+            services: [svc],
+            resourceTypes: mapped.get("resourceTypes")
+        }
+        if mapped.flag("providerWide") {
+            synth = synth.set("providerWide", jsonValue(true))
+        }
+        out.push(synth)
+    }
+
+    return Json { ok: true, incidents: out }
+}

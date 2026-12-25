@@ -1,0 +1,138 @@
+import { Bytes, bytesOf, concatBytes, utf8 } from "std/bytes"
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { finite, parseNumber } from "std/math"
+import { TcpConn, tcpReadExact, tcpReadLine, tcpWrite } from "std/net"
+import { contains, len, split, substring, toLower, toUpper, trim } from "std/str"
+import { ClientReply, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+import { Endpoint, endpointOf, onEndpoint } from "@infrawrench/ship-providers/drivers/endpoints"
+
+// One Redis command on a connection of its own, in RESP2.
+
+const LARGEST_LINE = 65536
+const LARGEST_VALUE = 67108864
+
+export func encodeCommand(parts: string[]) Bytes {
+    var out: Bytes[] = [utf8("*" + parts.length + "\r\n")]
+    for part in parts {
+        body := utf8(part)
+        out.push(utf8("$" + body.size() + "\r\n"))
+        out.push(body)
+        out.push(utf8("\r\n"))
+    }
+    return concatBytes(out)
+}
+
+func broken(message: string) ClientReply { return ClientReply.Err(message, 502) }
+
+// An error the server answered with, not one of the connection.
+func answered(message: string) ClientReply { return ClientReply.Err(message, 400) }
+
+func bulk(conn: TcpConn, size: number) ClientReply {
+    if size < 0 { return ClientReply.Ok(jsonValue(null)) }
+    if size > LARGEST_VALUE { return broken("Redis answered with more than 64 MB") }
+    return match tcpReadExact(conn, size + 2) {
+        ok(body) => ClientReply.Ok(jsonValue(readable(body.slice(0, size)))),
+        err(e) => broken(e.message),
+    }
+}
+
+func readable(body: Bytes) string { return body.validUtf8() ? body.text() : "(binary, " + body.size() + " bytes) " + body.base64() }
+
+export func readReply(conn: TcpConn, depth: number) ClientReply {
+    if depth > 32 { return broken("Redis answered with lists nested too deeply") }
+    line := match tcpReadLine(conn, LARGEST_LINE) { ok(b) => b.text(), err(e) => "!" + e.message, }
+    kind := substring(line, 0, 1)
+    rest := substring(line, 1, len(line))
+    if kind == "!" { return broken(rest) }
+    if kind == "+" { return ClientReply.Ok(jsonValue(rest)) }
+    if kind == "-" { return answered(rest) }
+    count := parseNumber(rest)
+    if !finite(count) { return broken("Redis answered with something unexpected. Is TLS needed? Use rediss://") }
+    // Larger than a number can hold exactly: keep every digit.
+    if kind == ":" { return ClientReply.Ok(count > 9007199254740991 || count < -9007199254740991 ? jsonValue(rest) : jsonValue(count)) }
+    if kind == "$" { return bulk(conn, count) }
+    if kind != "*" { return broken("Redis answered with something unexpected. Is TLS needed? Use rediss://") }
+    if count < 0 { return ClientReply.Ok(jsonValue(null)) }
+    var items: Json[] = []
+    var i = 0
+    for i < count {
+        item := readReply(conn, depth + 1)
+        lost := match item { ClientReply.Err(_, status) => status != 400, _ => false, }
+        if lost { return item }
+        // One failed command of a transaction is part of its answer.
+        items.push(match item { ClientReply.Err(message, _) => jsonValue(message), _ => replyJson(item), })
+        i = i + 1
+    }
+    return ClientReply.Ok(jsonValue(items))
+}
+
+func send(conn: TcpConn, parts: string[]) ClientReply {
+    return match tcpWrite(conn, encodeCommand(parts)) { ok(_) => readReply(conn, 0), err(e) => broken(e.message), }
+}
+
+func greet(conn: TcpConn, to: Endpoint) ClientReply {
+    if to.password != "" {
+        reply := send(conn, to.user != "" ? ["AUTH", to.user, to.password] : ["AUTH", to.password])
+        if !replyOk(reply) { return reply }
+    }
+    db := to.path != "" ? to.path : to.query.text("db")
+    return db != "" && db != "0" ? send(conn, ["SELECT", db]) : ClientReply.Void
+}
+
+func hint(message: string, to: Endpoint) string {
+    where := to.host + ":" + to.port
+    if contains(message, "Timed out connecting") { return "Timed out connecting to Redis at " + where + ". If the host is on a private network (e.g. GCP Memorystore, AWS ElastiCache), configure an SSH tunnel for this account." }
+    if contains(message, "ECONNREFUSED") { return "Connection refused by Redis at " + where + ". Verify the host is reachable and the port is correct." }
+    return message
+}
+
+// These never end, or change what the connection is.
+const ENDLESS = ["subscribe", "psubscribe", "ssubscribe", "monitor", "sync", "psync", "hello"]
+
+export func redisCommand(url: string, args: Json[]) ClientReply {
+    var parts: string[] = []
+    // What was typed may hold the arguments as well.
+    first := args.length > 0 ? args[0].asText() : ""
+    for word in split(trim(first), " ") { if word != "" { parts.push(word) } }
+    if parts.length == 0 { return ClientReply.Err("Redis command is required", 400) }
+    for i, arg := range args { if i > 0 { parts.push(arg.kind() == "string" ? arg.asText() : arg.encode()) } }
+    if includes(ENDLESS, toLower(parts[0])) { return ClientReply.Err(toUpper(parts[0]) + " is not available here: it needs a connection that stays open.", 400) }
+    to := endpointOf(url, ["redis", "rediss"], 6379)
+    if to.query.get("path").present() { return ClientReply.Err("Redis connection string rejected: it names a unix socket.", 400) }
+    opts := Json { tls: to.scheme == "rediss", connectTimeoutMs: 5000, timeoutMs: 30000 }
+    return onEndpoint("Redis host", to, opts, (message: string) => hint(message, to), (conn: TcpConn) => {
+        var reply = greet(conn, to)
+        if replyOk(reply) { reply = send(conn, parts) }
+        return replyOk(reply) && toLower(parts[0]) == "hgetall" ? ClientReply.Ok(paired(replyJson(reply))) : reply
+    })
+}
+
+// Fields and values in turn, as an object.
+func paired(value: Json) Json {
+    items := value.list()
+    var out = Json {}
+    var i = 0
+    for i + 1 < items.length {
+        out = out.set(items[i].asText(), items[i + 1])
+        i = i + 2
+    }
+    return out
+}
+
+mod tests {
+    import { assertEq } from "std/testing"
+
+    [test]
+    func a_command_counts_bytes_not_letters() {
+        assertEq(encodeCommand(["SET", "é", ""]).text(), "*3\r\n$3\r\nSET\r\n$2\r\né\r\n$0\r\n\r\n")
+        assertEq(paired(jsonValue([jsonValue("a"), jsonValue("1"), jsonValue("b"), jsonValue("2")])).encode(), "{\"a\":\"1\",\"b\":\"2\"}")
+    }
+
+    [test]
+    func what_cannot_work_is_refused() {
+        for bad in [["redis://127.0.0.1", "PING"], ["redis://h.example.com", "monitor"], ["redis://h.example.com", " "], ["redis://h?path=/tmp/x", "PING"], ["/tmp/redis.sock", "PING"]] {
+            assertEq(replyOk(redisCommand(bad[0], [jsonValue(bad[1])])), false)
+        }
+    }
+}

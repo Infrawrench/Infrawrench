@@ -1,0 +1,450 @@
+import { jsonValue } from "std/json"
+import { join, len, substring, trim } from "std/str"
+import { round } from "std/math"
+import { resolveUrl } from "std/url"
+import { Dict } from "std/collections"
+import { makeInstance } from "./kit"
+
+func mb(bytesVal: Json) Json {
+    if bytesVal.kind() != "number" { return jsonValue(null) }
+    return jsonValue(round((bytesVal.asNum() / 1000000) * 10) / 10)
+}
+
+export func hostOf(url: string) string {
+    if url == "" { return "" }
+    parsed := resolveUrl(url, "")
+    if parsed.kind() != "object" { return "" }
+    hostname := parsed.text("hostname")
+    port := parsed.text("port")
+    return port != "" ? hostname + ":" + port : hostname
+}
+
+func stringListJoined(items: Json[]) string {
+    var parts: string[] = []
+    for item in items {
+        s := item.asText()
+        if s != "" { parts.push(s) }
+    }
+    return join(parts, ", ")
+}
+
+export func mapTeam(t: Json, accountId: string) Json {
+    var fields = Json {
+        name: t.text("name"),
+        role: t.text("role"),
+        "type": t.text("type"),
+        enterpriseAccount: t.get("enterprise_account").text("name")
+    }
+    if t.get("default").kind() == "boolean" {
+        fields = fields.set("default", t.get("default"))
+    }
+    var opts = Json {
+        accountId,
+        typeId: "team",
+        externalId: t.text("id"),
+        displayName: t.text("name"),
+        fields,
+        outputs: Json { teamId: t.text("id") }
+    }
+    if t.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(t.text("created_at"))) }
+    return makeInstance(opts)
+}
+
+export func mapApp(a: Json, accountId: string) Json {
+    slug := mb(a.get("slug_size"))
+    repo := mb(a.get("repo_size"))
+    webUrl := a.text("web_url")
+    var fields = Json {
+        name: a.text("name"),
+        region: a.get("region").text("name"),
+        stack: a.get("stack").text("name"),
+        buildStack: a.get("build_stack").text("name"),
+        generation: a.get("generation").text("name"),
+        team: a.get("team").text("name"),
+        teamId: a.get("team").text("id"),
+        owner: a.get("owner").text("email"),
+        space: a.get("space").text("name"),
+        spaceId: a.get("space").text("id"),
+        webUrl,
+        gitUrl: a.text("git_url"),
+        buildpack: a.text("buildpack_provided_description"),
+        releasedAt: a.text("released_at"),
+        createdAt: a.text("created_at")
+    }
+    if a.get("maintenance").kind() == "boolean" {
+        fields = fields.set("maintenance", a.get("maintenance"))
+    }
+    if a.get("acm").kind() == "boolean" {
+        fields = fields.set("acm", a.get("acm"))
+    }
+    if a.get("internal_routing").kind() == "boolean" {
+        fields = fields.set("internalRouting", a.get("internal_routing"))
+    }
+    if slug.kind() == "number" { fields = fields.set("slugSizeMb", slug) }
+    if repo.kind() == "number" { fields = fields.set("repoSizeMb", repo) }
+
+    var opts = Json {
+        accountId,
+        typeId: "app",
+        externalId: a.text("id"),
+        displayName: a.text("name"),
+        fields,
+        outputs: Json {
+            appName: a.text("name"),
+            appId: a.text("id"),
+            webUrl,
+            hostname: hostOf(webUrl)
+        }
+    }
+    if a.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(a.text("created_at"))) }
+    if a.text("updated_at") != "" { opts = opts.set("updatedAt", jsonValue(a.text("updated_at"))) }
+    return makeInstance(opts)
+}
+
+export func mapFormation(fm: Json, app: Json, accountId: string) Json {
+    appId := app.text("id")
+    appName := app.text("name")
+    procType := fm.text("type")
+    qty := fm.num("quantity")
+    sizeName := fm.get("dyno_size").text("name") != "" ? fm.get("dyno_size").text("name") : fm.text("size")
+    var opts = Json {
+        accountId,
+        typeId: "formation",
+        externalId: appId + "/" + procType,
+        displayName: appName + " " + procType,
+        fields: Json {
+            "type": procType,
+            quantity: qty,
+            size: sizeName,
+            command: fm.text("command"),
+            running: qty > 0,
+            appId,
+            appName,
+            updatedAt: fm.text("updated_at")
+        },
+        parentTypeId: "app",
+        parentExternalId: appId
+    }
+    if fm.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(fm.text("created_at"))) }
+    if fm.text("updated_at") != "" { opts = opts.set("updatedAt", jsonValue(fm.text("updated_at"))) }
+    return makeInstance(opts)
+}
+
+export func mapDyno(d: Json, app: Json, accountId: string) Json {
+    appId := app.text("id")
+    appName := app.text("name")
+    var fields = Json {
+        name: d.text("name"),
+        state: d.text("state"),
+        "type": d.text("type"),
+        size: d.text("size"),
+        command: d.text("command"),
+        appId,
+        appName,
+        createdAt: d.text("created_at")
+    }
+    relObj := d.get("release")
+    if relObj.kind() == "object" && relObj.get("version").kind() == "number" {
+        fields = fields.set("releaseVersion", relObj.get("version"))
+    }
+    var opts = Json {
+        accountId,
+        typeId: "dyno",
+        externalId: appId + "/" + d.text("id"),
+        displayName: appName + " " + d.text("name"),
+        fields,
+        parentTypeId: "app",
+        parentExternalId: appId
+    }
+    if d.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(d.text("created_at"))) }
+    return makeInstance(opts)
+}
+
+export func mapRelease(r: Json, app: Json, accountId: string) Json {
+    appId := app.text("id")
+    appName := app.text("name")
+    ver := r.num("version")
+    var fields = Json {
+        version: ver,
+        status: r.text("status"),
+        description: r.text("description"),
+        user: r.get("user").text("email"),
+        addonPlans: stringListJoined(r.rows("addon_plan_names")),
+        appId,
+        appName,
+        createdAt: r.text("created_at")
+    }
+    if r.get("current").kind() == "boolean" {
+        fields = fields.set("current", r.get("current"))
+    }
+    if r.get("eligible_for_rollback").kind() == "boolean" {
+        fields = fields.set("eligibleForRollback", r.get("eligible_for_rollback"))
+    }
+    var opts = Json {
+        accountId,
+        typeId: "release",
+        externalId: appId + "/" + r.text("id"),
+        displayName: appName + " v" + ver,
+        fields,
+        outputs: Json { releaseId: r.text("id") },
+        parentTypeId: "app",
+        parentExternalId: appId
+    }
+    if r.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(r.text("created_at"))) }
+    return makeInstance(opts)
+}
+
+export func mapConfigVar(key: string, app: Json, addonVars: Dict<string>, accountId: string) Json {
+    appId := app.text("id")
+    appName := app.text("name")
+    return makeInstance(Json {
+        accountId,
+        typeId: "config-var",
+        externalId: appId + "/" + key,
+        displayName: key,
+        fields: Json {
+            key,
+            fromAddon: addonVars.getOr(key, ""),
+            appId,
+            appName
+        },
+        outputs: Json { key },
+        parentTypeId: "app",
+        parentExternalId: appId
+    })
+}
+
+export func mapAddon(a: Json, accountId: string) Json {
+    billedPrice := a.get("billed_price")
+    centsVal := billedPrice.get("cents")
+    cfgVars := stringListJoined(a.rows("config_vars"))
+    var fields = Json {
+        name: a.text("name"),
+        service: a.get("addon_service").text("name"),
+        plan: a.get("plan").text("name"),
+        state: a.text("state"),
+        billedTo: a.get("billing_entity").text("name"),
+        configVars: cfgVars,
+        appId: a.get("app").text("id"),
+        appName: a.get("app").text("name"),
+        webUrl: a.text("web_url"),
+        createdAt: a.text("created_at")
+    }
+    if centsVal.kind() == "number" {
+        fields = fields.set("priceMonthly", jsonValue(centsVal.asNum() / 100))
+    }
+    if billedPrice.get("contract").kind() == "boolean" {
+        fields = fields.set("contract", billedPrice.get("contract"))
+    }
+    var opts = Json {
+        accountId,
+        typeId: "add-on",
+        externalId: a.text("id"),
+        displayName: a.text("name"),
+        fields,
+        outputs: Json {
+            addonId: a.text("id"),
+            configVarNames: cfgVars
+        }
+    }
+    if a.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(a.text("created_at"))) }
+    if a.text("updated_at") != "" { opts = opts.set("updatedAt", jsonValue(a.text("updated_at"))) }
+    return makeInstance(opts)
+}
+
+export func mapDomain(d: Json, app: Json, accountId: string) Json {
+    appId := app.text("id")
+    appName := app.text("name")
+    hostname := d.text("hostname")
+    cname := d.text("cname")
+    var opts = Json {
+        accountId,
+        typeId: "domain",
+        externalId: appId + "/" + d.text("id"),
+        displayName: hostname,
+        fields: Json {
+            hostname,
+            kind: d.text("kind"),
+            cname,
+            status: d.text("status"),
+            acmStatus: d.text("acm_status"),
+            acmStatusReason: d.text("acm_status_reason"),
+            sniEndpointId: d.get("sni_endpoint").text("id"),
+            appId,
+            appName,
+            createdAt: d.text("created_at")
+        },
+        outputs: Json { hostname, cname },
+        parentTypeId: "app",
+        parentExternalId: appId
+    }
+    if d.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(d.text("created_at"))) }
+    return makeInstance(opts)
+}
+
+export func mapSniEndpoint(s: Json, app: Json, accountId: string) Json {
+    appId := app.text("id")
+    appName := app.text("name")
+    cert := s.get("ssl_cert")
+    var fields = Json {
+        name: s.text("name"),
+        subject: cert.text("subject"),
+        issuer: cert.text("issuer"),
+        certDomains: stringListJoined(cert.rows("cert_domains")),
+        domains: stringListJoined(s.rows("domains")),
+        expiresAt: cert.text("expires_at"),
+        startsAt: cert.text("starts_at"),
+        appId,
+        appName
+    }
+    if cert.get("self_signed").kind() == "boolean" {
+        fields = fields.set("selfSigned", cert.get("self_signed"))
+    }
+    displayName := s.text("display_name") != "" ? s.text("display_name") : s.text("name")
+    var opts = Json {
+        accountId,
+        typeId: "sni-endpoint",
+        externalId: appId + "/" + s.text("id"),
+        displayName,
+        fields,
+        parentTypeId: "app",
+        parentExternalId: appId
+    }
+    if s.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(s.text("created_at"))) }
+    return makeInstance(opts)
+}
+
+export func mapLogDrain(d: Json, app: Json, accountId: string) Json {
+    appId := app.text("id")
+    appName := app.text("name")
+    drainUrl := d.text("url")
+    addonName := d.get("addon").text("name")
+    host := hostOf(drainUrl)
+    shortUrl := len(drainUrl) > 60 ? substring(drainUrl, 0, 60) : drainUrl
+    displayName := addonName != "" ? addonName + " drain" : (host != "" ? host : shortUrl)
+    var opts = Json {
+        accountId,
+        typeId: "log-drain",
+        externalId: appId + "/" + d.text("id"),
+        displayName,
+        fields: Json {
+            url: drainUrl,
+            token: d.text("token"),
+            addon: addonName,
+            appId,
+            appName,
+            createdAt: d.text("created_at")
+        },
+        parentTypeId: "app",
+        parentExternalId: appId
+    }
+    if d.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(d.text("created_at"))) }
+    return makeInstance(opts)
+}
+
+export func mapPipeline(p: Json, appCount: number, hasReviewApps: bool, reviewApps: bool, accountId: string) Json {
+    var fields = Json {
+        name: p.text("name"),
+        ownerType: p.get("owner").text("type"),
+        ownerId: p.get("owner").text("id"),
+        appCount,
+        generation: p.get("generation").text("name"),
+        createdAt: p.text("created_at")
+    }
+    if hasReviewApps {
+        fields = fields.set("reviewApps", jsonValue(reviewApps))
+    }
+    var opts = Json {
+        accountId,
+        typeId: "pipeline",
+        externalId: p.text("id"),
+        displayName: p.text("name"),
+        fields,
+        outputs: Json { pipelineId: p.text("id") }
+    }
+    if p.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(p.text("created_at"))) }
+    return makeInstance(opts)
+}
+
+export func mapCoupling(c: Json, pipeline: Json, appNames: Dict<string>, accountId: string) Json {
+    appId := c.get("app").text("id")
+    appName := appNames.getOr(appId, appId)
+    stage := c.text("stage")
+    pipelineId := pipeline.text("id")
+    pipelineName := pipeline.text("name")
+    var opts = Json {
+        accountId,
+        typeId: "pipeline-coupling",
+        externalId: c.text("id"),
+        displayName: appName + " (" + stage + ")",
+        fields: Json {
+            appName,
+            stage,
+            appId,
+            pipelineId,
+            pipelineName,
+            createdAt: c.text("created_at")
+        },
+        parentTypeId: "pipeline",
+        parentExternalId: pipelineId
+    }
+    if c.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(c.text("created_at"))) }
+    return makeInstance(opts)
+}
+
+export func mapReviewApp(r: Json, pipelineId: string, accountId: string) Json {
+    branch := r.text("branch")
+    prVal := r.get("pr_number")
+    hasPr := prVal.kind() == "number" && prVal.asNum() != 0
+    displayName := hasPr ? trim("#" + prVal.asNum() + " " + branch) : (branch != "" ? branch : r.text("id"))
+    errMsg := r.text("error_status") != "" ? r.text("error_status") : r.text("message")
+    var fields = Json {
+        branch,
+        status: r.text("status"),
+        error: errMsg,
+        appId: r.get("app").text("id"),
+        pipelineId,
+        createdAt: r.text("created_at")
+    }
+    if prVal.kind() == "number" {
+        fields = fields.set("prNumber", prVal)
+    }
+    var opts = Json {
+        accountId,
+        typeId: "review-app",
+        externalId: r.text("id"),
+        displayName,
+        fields,
+        parentTypeId: "pipeline",
+        parentExternalId: pipelineId
+    }
+    if r.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(r.text("created_at"))) }
+    return makeInstance(opts)
+}
+
+export func mapSpace(s: Json, accountId: string) Json {
+    var fields = Json {
+        name: s.text("name"),
+        region: s.get("region").text("name"),
+        team: s.get("team").text("name"),
+        teamId: s.get("team").text("id"),
+        state: s.text("state"),
+        cidr: s.text("cidr"),
+        dataCidr: s.text("data_cidr"),
+        generation: s.get("generation").text("name"),
+        createdAt: s.text("created_at")
+    }
+    if s.get("shield").kind() == "boolean" {
+        fields = fields.set("shield", s.get("shield"))
+    }
+    var opts = Json {
+        accountId,
+        typeId: "space",
+        externalId: s.text("id"),
+        displayName: s.text("name"),
+        fields,
+        outputs: Json { spaceId: s.text("id") }
+    }
+    if s.text("created_at") != "" { opts = opts.set("createdAt", jsonValue(s.text("created_at"))) }
+    return makeInstance(opts)
+}

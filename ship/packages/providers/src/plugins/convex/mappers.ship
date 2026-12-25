@@ -1,0 +1,297 @@
+import { jsonValue } from "std/json"
+import { finite } from "std/math"
+import { now, isoFromMillis } from "std/time"
+import { endsWith, stripSuffix, indexOf, substring, len, join, stripPrefix } from "std/str"
+
+func cleanFields(raw: Json) Json {
+    var out = Json {}
+    if raw.kind() != "object" { return out }
+    for key in raw.keys() {
+        val := raw.get(key)
+        if !val.present() || val.kind() == "null" { continue }
+        out = out.set(key, val)
+    }
+    return out
+}
+
+export func makeInstance(accountId: string, typeId: string, extId: string, displayName: string, fields: Json, parentTypeId: string, parentExtId: string, createdAt: string) Json {
+    nowIso := isoFromMillis(now())
+    var inst = Json {
+        id: accountId + ":" + typeId + ":" + extId,
+        pluginId: "convex",
+        resourceTypeId: typeId,
+        accountId,
+        displayName,
+        fields: cleanFields(fields),
+        resolvedOutputs: Json {},
+        secretStates: [],
+        externalId: extId,
+        createdAt: createdAt != "" ? createdAt : nowIso,
+        updatedAt: nowIso
+    }
+    if parentTypeId != "" && parentExtId != "" {
+        inst = inst.set("parentResourceId", jsonValue(accountId + ":" + parentTypeId + ":" + parentExtId))
+    }
+    return inst
+}
+
+export func isoFromMs(val: Json) string {
+    if val.kind() != "number" { return "" }
+    ms := val.asNum()
+    if !finite(ms) || ms <= 0 { return "" }
+    return isoFromMillis(ms)
+}
+
+export func siteUrlOf(deploymentUrl: string) string {
+    if endsWith(deploymentUrl, ".convex.cloud") {
+        return stripSuffix(deploymentUrl, ".convex.cloud") + ".convex.site"
+    }
+    idx := indexOf(deploymentUrl, ".convex.cloud/")
+    if idx >= 0 {
+        return substring(deploymentUrl, 0, idx) + ".convex.site/" + substring(deploymentUrl, idx + 14, len(deploymentUrl))
+    }
+    return deploymentUrl
+}
+
+export func streamName(streamType: string) string {
+    if streamType == "datadog" { return "Datadog" }
+    if streamType == "webhook" { return "Webhook" }
+    if streamType == "axiom" { return "Axiom" }
+    if streamType == "sentry" { return "Sentry" }
+    if streamType == "postHogLogs" { return "PostHog Logs" }
+    if streamType == "postHogErrorTracking" { return "PostHog Error Tracking" }
+    if streamType == "s3Export" { return "S3 export" }
+    return streamType
+}
+
+export func toProject(p: Json, accountId: string) Json {
+    createdAt := isoFromMs(p.get("createTime"))
+    pid := p.num("id")
+    return makeInstance(
+        accountId,
+        "convex-project",
+        "" + pid,
+        p.text("name"),
+        Json {
+            name: p.text("name"),
+            slug: p.text("slug"),
+            projectId: pid,
+            teamSlug: p.text("teamSlug"),
+            prodDeploymentName: p.text("prodDeploymentName"),
+            createdAt
+        },
+        "",
+        "",
+        createdAt
+    )
+}
+
+export func toDeployment(d: Json, accountId: string, projectSlug: string) Json {
+    createdAt := isoFromMs(d.get("createTime"))
+    name := d.text("name")
+    url := d.text("deploymentUrl") != "" ? d.text("deploymentUrl") : "https://" + name + ".convex.cloud"
+    ref := d.text("reference")
+    label := ref != "" && ref != name ? name + " (" + ref + ")" : name
+    pid := d.num("projectId")
+
+    var fields = Json {
+        name,
+        projectId: pid,
+        projectSlug,
+        deploymentType: d.text("deploymentType"),
+        region: d.text("region"),
+        "class": d.text("class"),
+        reference: ref,
+        isDefault: d.get("isDefault").kind() == "boolean" ? d.flag("isDefault") : false,
+        expiresAt: isoFromMs(d.get("expiresAt")),
+        deploymentUrl: url,
+        siteUrl: siteUrlOf(url),
+        previewIdentifier: d.text("previewIdentifier"),
+        lastDeployAt: isoFromMs(d.get("lastDeployTime")),
+        createdAt
+    }
+    if d.get("dashboardEditConfirmation").kind() == "boolean" {
+        fields = fields.set("dashboardEditConfirmation", jsonValue(d.flag("dashboardEditConfirmation")))
+    }
+    if d.get("sendLogsToClient").kind() == "boolean" {
+        fields = fields.set("sendLogsToClient", jsonValue(d.flag("sendLogsToClient")))
+    }
+
+    return makeInstance(
+        accountId,
+        "convex-deployment",
+        name,
+        label,
+        fields,
+        "convex-project",
+        "" + pid,
+        createdAt
+    )
+}
+
+func isManaged(k: Json) bool {
+    m := k.get("managedBy")
+    return m.present() && m.kind() != "null"
+}
+
+export func toDeployKey(k: Json, deployment: string, accountId: string) Json {
+    createdAt := isoFromMs(k.get("creationTime"))
+    var actions: string[] = []
+    for a in k.rows("allowedActions") {
+        actions.push(stripPrefix(a.asText(), "deployment:"))
+    }
+    return makeInstance(
+        accountId,
+        "convex-deploy-key",
+        deployment + "/" + k.text("id"),
+        k.text("name"),
+        Json {
+            name: k.text("name"),
+            deploymentName: deployment,
+            allowedActions: join(actions, ", "),
+            managed: isManaged(k),
+            createdAt,
+            lastUsedAt: isoFromMs(k.get("lastUsedTime")),
+            expiresAt: isoFromMs(k.get("expiresAt"))
+        },
+        "convex-deployment",
+        deployment,
+        createdAt
+    )
+}
+
+export func toPreviewKey(k: Json, projectId: number, accountId: string) Json {
+    createdAt := isoFromMs(k.get("creationTime"))
+    return makeInstance(
+        accountId,
+        "convex-preview-deploy-key",
+        "" + projectId + "/" + k.text("id"),
+        k.text("name"),
+        Json {
+            name: k.text("name"),
+            projectId,
+            managed: isManaged(k),
+            createdAt,
+            lastUsedAt: isoFromMs(k.get("lastUsedTime")),
+            expiresAt: isoFromMs(k.get("expiresAt"))
+        },
+        "convex-project",
+        "" + projectId,
+        createdAt
+    )
+}
+
+export func toCustomDomain(cd: Json, accountId: string) Json {
+    depName := cd.text("deploymentName")
+    dest := cd.text("requestDestination")
+    domain := cd.text("domain")
+    verified := cd.get("verificationTime").kind() == "number"
+    return makeInstance(
+        accountId,
+        "convex-custom-domain",
+        depName + "/" + dest + "/" + domain,
+        domain,
+        Json {
+            domain,
+            deploymentName: depName,
+            requestDestination: dest,
+            verified,
+            verifiedAt: isoFromMs(cd.get("verificationTime")),
+            createdAt: isoFromMs(cd.get("creationTime"))
+        },
+        "convex-deployment",
+        depName,
+        ""
+    )
+}
+
+export func toLogStream(s: Json, deployment: string, accountId: string) Json {
+    url := s.get("url").kind() == "string" ? s.text("url") : ""
+    datasetName := s.get("datasetName").kind() == "string" ? s.text("datasetName") : ""
+    siteLocation := s.get("siteLocation").kind() == "string" ? s.text("siteLocation") : ""
+    bucket := s.get("bucket").kind() == "string" ? s.text("bucket") : ""
+    prefix := s.get("prefix").kind() == "string" ? s.text("prefix") : ""
+    host := s.get("host").kind() == "string" ? s.text("host") : ""
+    format := s.get("format").kind() == "string" ? s.text("format") : ""
+    service := s.get("service").kind() == "string" ? s.text("service") : ""
+
+    var target = url
+    if target == "" { target = datasetName }
+    if target == "" && siteLocation != "" { target = "Datadog " + siteLocation }
+    if target == "" && bucket != "" { target = "s3://" + bucket + "/" + prefix }
+    if target == "" { target = host }
+
+    var topicParts: string[] = []
+    if s.get("topics").kind() == "array" {
+        for t in s.rows("topics") {
+            topicParts.push(t.asText())
+        }
+    }
+    topics := join(topicParts, ", ")
+    streamType := s.text("logStreamType")
+    statusObj := s.get("status")
+    statusType := statusObj.kind() == "object" ? statusObj.text("type") : ""
+    failureReason := statusType == "failed" ? statusObj.text("reason") : ""
+    displayName := streamName(streamType) + (target != "" ? " → " + target : "")
+
+    return makeInstance(
+        accountId,
+        "convex-log-stream",
+        deployment + "/" + s.text("id"),
+        displayName,
+        Json {
+            streamType,
+            deploymentName: deployment,
+            status: statusType,
+            failureReason,
+            target,
+            url,
+            format,
+            service,
+            datasetName,
+            topics
+        },
+        "convex-deployment",
+        deployment,
+        ""
+    )
+}
+
+export func toUsageLimit(l: Json, deployment: string, accountId: string, usage: Json) Json {
+    metric := l.text("metric")
+    window := l.text("window")
+    limitVal := l.num("limit")
+    var fields = Json {
+        metric,
+        deploymentName: deployment,
+        window,
+        limitType: l.text("limitType"),
+        limit: limitVal,
+        enabled: l.flag("enabled")
+    }
+    if usage.kind() == "object" {
+        metricsObj := usage.get("metrics")
+        if metricsObj.kind() == "object" {
+            m := metricsObj.get(metric)
+            if m.kind() == "object" {
+                u := m.get("usage")
+                if u.kind() == "object" {
+                    cur := window == "day" ? u.get("current_day") : u.get("current_month")
+                    if cur.kind() == "number" {
+                        fields = fields.set("currentUsage", cur)
+                    }
+                }
+            }
+        }
+    }
+    return makeInstance(
+        accountId,
+        "convex-usage-limit",
+        deployment + "/" + l.text("id"),
+        metric + " ≤ " + limitVal + " per " + window,
+        fields,
+        "convex-deployment",
+        deployment,
+        ""
+    )
+}

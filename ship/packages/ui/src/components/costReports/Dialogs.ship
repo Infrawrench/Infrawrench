@@ -1,0 +1,151 @@
+import { ExportDialog } from "./ExportDialog"
+import { ForecastEditor } from "./ForecastEditor"
+import { DeliveryForm } from "../delivery/DeliveryDialog"
+import { jsonField, jsonSubArray, jsonStrings, jsonSet, jsonQuote } from "std/json"
+import { parseNumber } from "std/math"
+import { setText } from "../services/form"
+import { ShareDialog } from "../ShareDialog"
+import { CostGraphForm } from "../dashboard/CostGraphConfigModal"
+import { CostAnnotationModal } from "../dashboard/CostAnnotationModal"
+import { PlacementDialog } from "./Placement"
+import { costsPath, costReportsModel, commitCostReport, reportButtonStyle } from "./model"
+
+func submitGraph(org: string, token: string, command: string, title: string, config: string) string {
+    return commitCostReport(org,token,jsonSet(setText(command,"name",title),"config",config))
+}
+
+func actionLabel(mode: string, row: string, info: string) string {
+    if mode == "move" { return "Move “" + jsonField(info,"subject") + "”" }
+    if mode == "new-folder" { return jsonField(row,"name") == "" ? "New folder name" : "New folder inside “" + jsonField(row,"name") + "”" }
+    if mode == "rename" { return jsonField(row,"folder") != "" ? "Rename folder" : "Rename report" }
+    return jsonField(info,"title")
+}
+
+func ReportActionDialog(org: string, token: string, instance: string, mode: string, payload: string, row: string,
+    changeBusy: (value: bool) => void, finish: (action: string, value: string) => void) {
+    var loaded = ""
+    var busy = false
+    var issue = ""
+    var name = ""
+    var info = ""
+    var request = ""
+    if loaded != instance {
+        loaded = instance
+        busy = false
+        issue = ""
+        info = ""
+        request = ""
+        name = mode == "rename" ? jsonField(row,"name") : ""
+        if mode == "move" || mode == "delete" {
+            spawn (() => {
+                data := costReportsModel(mode == "move" ? "targets" : "delete",payload)
+                if loaded != instance { return }
+                info = data
+                issue = jsonField(data,"error")
+            })()
+        } else { info = "{}" }
+    }
+    if request != "" && !busy {
+        command := request
+        request = ""
+        busy = true
+        issue = ""
+        changeBusy(true)
+        spawn (() => {
+            result := commitCostReport(org,token,command)
+            if loaded != instance { return }
+            busy = false
+            changeBusy(false)
+            issue = jsonField(result,"error")
+            if issue == "" {
+                if mode == "delete" && jsonField(payload,"id") != "" { finish("open",""); return }
+                finish(jsonField(row,"key") == "" && mode != "new-folder" ? "cleared" : "refresh","")
+            }
+        })()
+    }
+    title := actionLabel(mode,row,info)
+    disabled := busy || info == "" || jsonField(info,"error") != ""
+    return (
+        <div role="dialog" ariaModal ariaLabel={title} class="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-6">
+            <div class="absolute inset-0" onClick={() => { if !busy { finish("cancel","") } }} />
+            <div class={"relative p-6 bg-surface-raised border border-border-strong rounded-xl shadow-2xl flex flex-col " + (mode == "delete" ? "w-[460px]" : "w-[420px]")}>
+                <span role="heading" class="text-base font-semibold text-on-surface mb-1 whitespace-normal">{title}</span>
+                {mode == "move" ? (
+                    <span class="text-xs text-on-surface-faint whitespace-normal mb-4">{"Folders only organize this list; moving doesn't change the report."}</span>
+                ) : null}
+                {issue != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal mb-3">{issue}</span>) : null}
+                {mode == "move" ? (
+                    <div class="flex flex-col gap-1 max-h-72 overflow-y-auto">
+                        {jsonSubArray(info,"choices").map((choice) => (
+                            <button class="flex items-center w-full rounded-lg px-2 py-1.5 text-left hover:bg-surface disabled:opacity-40 shrink-0"
+                                ariaLabel={jsonField(choice,"name")} title={jsonField(choice,"blocked")}
+                                disabled={disabled || jsonField(choice,"blocked") != ""}
+                                onClick={() => {
+                                    event := setText(jsonField(payload,"event"),"target",jsonField(choice,"id"))
+                                    request = jsonSet(payload,"event",event)
+                                }}>
+                                <div class="shrink-0" pixelWidth={16 * parseNumber(jsonField(choice,"depth"))} />
+                                <span class="text-sm text-on-surface truncate">{jsonField(choice,"name")}</span>
+                            </button>
+                        ))}
+                    </div>
+                ) : mode == "delete" ? (
+                    <div class="flex flex-col gap-1">
+                        <div class="flex flex-col overflow-y-auto max-h-32">
+                            {jsonStrings(jsonField(info,"names")).map((label) => (<span class="text-xs text-on-surface-secondary truncate">{"• " + label}</span>))}
+                        </div>
+                        {jsonStrings(jsonField(info,"consequences")).map((line) => (<span class="text-xs text-on-surface-faint whitespace-normal">{line}</span>))}
+                    </div>
+                ) : (
+                    <input id="report-name" ariaLabel={title} autoFocus value={name} disabled={busy} class="rounded-lg border border-border bg-surface-overlay px-3 py-2 text-sm mt-2"
+                        onInput={(value) => { name = value }} onSubmit={() => { if !disabled { request = setText(payload,"name",name) } }} />
+                )}
+                <div class="flex gap-2 justify-end mt-4">
+                    <button class={reportButtonStyle()} disabled={busy} onClick={() => { finish("cancel","") }}>Cancel</button>
+                    {mode != "move" ? (
+                        <button class={mode == "delete" ? "rounded-lg bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-500" : "rounded-lg bg-accent text-on-accent px-3 py-1.5 text-sm hover:bg-accent-hover"}
+                            disabled={disabled} onClick={() => { request = setText(payload,"name",name) }}>{mode == "delete" ? (busy ? "Deleting…" : "Delete") : (busy ? "Saving…" : "Save")}</button>
+                    ) : null}
+                </div>
+            </div>
+        </div>
+    )
+}
+
+export func CostReportDialog(tracked: string, org: string, token: string, instance: string, payload: string,
+    changeBusy: (value: bool) => void, finish: (action: string, value: string) => void) {
+    mode := jsonField(jsonField(payload,"event"),"action")
+    row := jsonField(payload,"row")
+    id := jsonField(row,"id")
+    name := jsonField(row,"name")
+    if mode == "export" {
+        return <ExportDialog org={org} token={token} instance={instance} row={row} tracked={tracked} changeBusy={changeBusy} finish={finish} />
+    }
+    if mode == "save" {
+        return (
+            <CostGraphForm org={org} token={token} instance={instance} initialTitle={name} initial={jsonField(row,"config")}
+                close={() => { finish("cancel","") }} changeBusy={changeBusy}
+                commit={(original: string, title: string, config: string) => submitGraph(org,token,payload,original,config)}
+                saved={(result: string) => { finish(jsonField(result,"open") != "" ? "open" : "refresh",jsonField(result,"open")) }} />
+        )
+    }
+    if mode == "share" || mode == "share-folder" {
+        return <ShareDialog org={org} token={token} instance={instance} kind={mode == "share" ? "cost_report" : "cost_report_folder"} objectId={id} name={name} onClose={() => { finish("cancel","") }} />
+    }
+    if mode == "place" {
+        return <PlacementDialog canvas={false} org={org} token={token} instance={instance} row={row} changeBusy={changeBusy} finish={finish} />
+    }
+    if mode == "schedule" || mode == "delete-schedule" {
+        return <DeliveryForm org={org} token={token} instance={instance} path={costsPath(id) + "/notifications"} dashboard={false} row={jsonField(row,"delivery")}
+            deleting={mode == "delete-schedule"} changeBusy={changeBusy} cancel={() => { finish("cancel","") }} saved={() => { finish("refresh","") }} />
+    }
+    if mode == "forecast" || mode == "delete-forecast" {
+        return <ForecastEditor org={org} token={token} reportId={id} instance={instance} target={jsonField(row,"forecast")}
+            deleting={mode == "delete-forecast"} changeBusy={changeBusy} finish={finish} />
+    }
+    if mode == "annotation" {
+        return <CostAnnotationModal org={org} token={token} session={instance} annotation={jsonField(row,"annotation")} date={jsonField(row,"date")}
+            reportId={id} reportName={name} close={() => { finish("cancel","") }} saved={() => { finish("refresh","") }} />
+    }
+    return <ReportActionDialog org={org} token={token} instance={instance} mode={mode} payload={payload} row={row} changeBusy={changeBusy} finish={finish} />
+}

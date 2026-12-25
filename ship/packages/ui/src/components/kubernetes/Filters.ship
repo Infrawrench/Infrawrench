@@ -1,0 +1,121 @@
+import { encodeUrlComponent } from "std/url"
+import { jsonArrayItems, jsonField, jsonSet, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { orgRequest } from "../organization"
+import { addItem, indexed, itemBy, replaceItem, setText, serviceInput } from "../services/form"
+import { MultiSelect } from "../MultiSelect"
+import { efficiencyPath, efficiencyModel, efficiencyAction } from "./model"
+
+export func LabelSelect(id: string, title: string, labels: string[], value: string, change: (key: string) => void) {
+    return (
+        <select id={id} ariaLabel={title} value={value} class={serviceInput()} onChange={change}>
+            <option value="">Choose a label…</option>
+            {value != "" && itemBy(labels,"id",value) == "" ? (<option value={value}>{value}</option>) : null}
+            {labels.map((label) => (
+                <option value={jsonField(label,"id")}>{jsonField(label,"group") + " · " + jsonField(label,"label")}</option>
+            ))}
+        </select>
+    )
+}
+
+func FilterLine(instance: string, org: string, token: string, index: number, row: string, options: string, expanded: bool,
+    expand: (value: bool) => void, change: (next: string) => void) {
+    kind := jsonField(row,"kind")
+    key := kind == "label" ? jsonField(row,"labelKey") : kind == "workload" ? "workload" : ""
+    var loaded = ""
+    var status = ""
+    var fetched = ""
+    path := instance + "/" + index + "/" + key
+    if loaded != path {
+        ticket := path
+        loaded = ticket
+        status = ""
+        fetched = ""
+        if key != "" {
+            status = "Loading…"
+            url := efficiencyPath("") + "/values?tagKey=" + encodeUrlComponent(key)
+            spawn (() => {
+                data := orgRequest(org,token,"GET",url,"")
+                if loaded != ticket { return }
+                if jsonField(data,"error") != "" {
+                    status = jsonField(data,"error")
+                    return
+                }
+                model := efficiencyModel("values",data)
+                if loaded != ticket { return }
+                fetched = model
+                status = jsonField(model,"error")
+                if status == "" && jsonSubArray(model,"items").length == 0 { status = "No values recorded yet." }
+            })()
+        }
+    }
+    id := "eff-filter-" + index
+    title := "Filter " + (index + 1)
+    values := key == "" ? jsonSubArray(options,kind) : jsonSubArray(fetched,"items")
+    return (
+        <div class="flex items-start gap-2 rounded-lg border border-border p-2 shrink-0">
+            <div class="w-36">
+                <select id={id + "-dimension"} ariaLabel={title + " dimension"} class={serviceInput()} value={kind} onChange={(value: string) => {
+                    expand(false)
+                    change(jsonSet(setText(row,"kind",value),"values","[]"))
+                }}>
+                    <option value="cluster">Cluster</option>
+                    <option value="region">Region</option>
+                    <option value="namespace">Namespace</option>
+                    <option value="workload">Workload</option>
+                    <option value="node_pool">Node pool</option>
+                    <option value="label">Label</option>
+                </select>
+            </div>
+            <div class="w-28">
+                <select id={id + "-operator"} ariaLabel={title + " operator"} class={serviceInput()} value={jsonField(row,"op")} onChange={(v: string) => { change(setText(row,"op",v)) }}>
+                    <option value="in">is</option>
+                    <option value="not_in">is not</option>
+                </select>
+            </div>
+            <div class="flex flex-col gap-2 min-w-0 flex-1">
+                {kind == "label" ? (
+                    <LabelSelect id={id + "-key"} title={title + " label"} labels={jsonSubArray(options,"labels")} value={key}
+                        change={(v: string) => { expand(false); change(jsonSet(setText(row,"labelKey",v),"values","[]")) }} />
+                ) : null}
+                <MultiSelect id={id + "-values"} label={title + " values"} hint="Choose values…" options={values} value={jsonField(row,"values")} status={status} expanded={expanded}
+                    expand={expand} change={(v: string) => { change(jsonSet(row,"values",v)) }} />
+            </div>
+            <button class="px-2 py-1.5 text-xs text-on-surface-faint hover:text-danger" ariaLabel={"Remove filter " + (index + 1)} onClick={() => { expand(false); change("") }}>Remove</button>
+        </div>
+    )
+}
+
+export func EfficiencyFilters(instance: string, org: string, token: string, filters: string, options: string, warning: string,
+    retry: () => void, change: (next: string) => void) {
+    var active = -1
+    var owner = ""
+    if owner != instance { owner = instance; active = -1 }
+    rows := indexed(jsonArrayItems(filters))
+    limit := parseNumber(jsonField(jsonField(options,"limits"),"maxFilters"))
+    return (
+        <div class="flex flex-col gap-2 shrink-0">
+            <span class="text-xs font-medium text-on-surface-secondary">Filters</span>
+            {warning != "" ? (
+                <div class="flex gap-1 text-xs text-danger" role="alert">
+                    <span class="whitespace-normal">{"Couldn’t load the filter options: " + warning}</span>
+                    <button class="underline" onClick={retry}>Retry</button>
+                </div>
+            ) : null}
+            {rows.length == 0 ? (<span class="text-xs text-on-surface-faint">Every Kubernetes cluster you can see, unfiltered.</span>) : null}
+            {rows.map((row) => (
+                <FilterLine instance={instance} org={org} token={token} options={options} index={row.index} row={row.data} expanded={active == row.index}
+                    expand={(open: bool) => { active = open ? row.index : -1 }}
+                    change={(next: string) => { change(replaceItem(filters,row.index,next)) }} />
+            ))}
+            {rows.length < limit ? (
+                <div class="flex items-center">
+                    <button class={efficiencyAction()} onClick={() => {
+                        active = -1
+                        change(addItem(filters,"{\"kind\":\"namespace\",\"labelKey\":\"\",\"op\":\"in\",\"values\":[]}"))
+                    }}>Add filter</button>
+                </div>
+            ) : null}
+        </div>
+    )
+}

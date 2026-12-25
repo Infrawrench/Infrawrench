@@ -1,0 +1,99 @@
+import { measureText } from "std/app"
+import { max, min } from "std/math"
+
+export func scoreStyle(score: Json) string {
+    if score.kind() != "number" { return "text-on-surface-muted" }
+    if score.asNum() >= 90 { return "text-success" }
+    if score.asNum() >= 50 { return "text-warning" }
+    return "text-danger"
+}
+
+export func scoreText(score: Json) string {
+    return score.kind() == "number" ? score.asNum() + "%" : "—"
+}
+
+func resourceTotal(row: Json) string {
+    return row.num("totalResources") > row.num("evaluated") ? "\u00a0of " + row.num("totalResources") : ""
+}
+
+// Like a full-width HTML table, divide the available space in proportion
+// to the widest padded cell in each column.
+func columnWidths(rows: Json[]) number[] {
+    var account = measureText("Account",12,500)
+    var resources = measureText("Resources",12,500)
+    var compliant = measureText("Compliant",12,500)
+    var score = measureText("Score",12,500)
+    for row in rows {
+        account = max(account,measureText(row.text("displayName"),14,400) + 8 + measureText(row.text("pluginId"),12,400))
+        resources = max(resources,measureText(row.num("evaluated") + resourceTotal(row),12,400))
+        compliant = max(compliant,measureText("" + row.num("compliant"),12,400))
+        score = max(score,measureText(scoreText(row.get("score")),12,400))
+    }
+    account = min(account,360)
+    unit := 100 / (account + resources + compliant + score + 128)
+    return [(account + 32) * unit,(resources + 32) * unit,(compliant + 32) * unit,(score + 32) * unit]
+}
+
+export func AccountCompliance(accounts: Json[]) {
+    widths := columnWidths(accounts)
+    return (
+        <div class="flex flex-col gap-3">
+            <span class="text-sm font-semibold">Compliance by account</span>
+            <p class="text-xs text-on-surface-muted whitespace-normal">Share of each account’s resources exposing a <code>tags</code>/<code>labels</code> field that carry every required tag. Resources whose types don’t surface tags are excluded from the score.</p>
+            {accounts.length == 0 ? <span class="text-sm text-on-surface-muted">No accounts connected.</span> : (
+                <div role="table" ariaLabel="Compliance by account" class="flex flex-col rounded-xl border border-border overflow-hidden">
+                    <div role="row" class="flex items-center text-xs text-on-surface-muted font-medium border-b border-border">
+                        <span role="columnheader" percentWidth={widths[0]} class="px-4 py-2">Account</span>
+                        <span role="columnheader" percentWidth={widths[1]} class="px-4 py-2 text-right">Resources</span>
+                        <span role="columnheader" percentWidth={widths[2]} class="px-4 py-2 text-right">Compliant</span>
+                        <span role="columnheader" percentWidth={widths[3]} class="px-4 py-2 text-right">Score</span>
+                    </div>
+                    {accounts.map((account) => (
+                        <div role="row" class="flex items-center text-xs border-b border-border/50 hover:bg-surface-raised/50">
+                            <div role="cell" percentWidth={widths[0]} class="flex items-center gap-2 min-w-0 px-4 py-2">
+                                <span class="text-sm text-on-surface-secondary truncate">{account.text("displayName")}</span>
+                                <span class="text-on-surface-muted">{account.text("pluginId")}</span>
+                            </div>
+                            <div role="cell" percentWidth={widths[1]} class="flex items-center justify-end px-4 py-2 text-on-surface-tertiary">
+                                <span>{account.num("evaluated")}</span>
+                                <span class="text-on-surface-muted">{resourceTotal(account)}</span>
+                            </div>
+                            <span role="cell" percentWidth={widths[2]} class="px-4 py-2 text-right text-on-surface-tertiary">{account.num("compliant")}</span>
+                            <div role="cell" percentWidth={widths[3]} class="flex justify-end px-4 py-2">
+                                <span class={scoreStyle(account.get("score"))}>{scoreText(account.get("score"))}</span>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { jsonValue } from "std/json"
+    import { assertEq } from "std/testing"
+
+    struct ScoreCase {
+        score: Json
+        text: string
+        style: string
+    }
+
+    [test]
+    func compliance_table_distinguishes_zero_from_missing_scores() {
+        cases := [
+            ScoreCase { score: jsonValue(null), text: "—", style: "text-on-surface-muted" },
+            ScoreCase { score: jsonValue(0), text: "0%", style: "text-danger" },
+            ScoreCase { score: jsonValue(49), text: "49%", style: "text-danger" },
+            ScoreCase { score: jsonValue(50), text: "50%", style: "text-warning" },
+            ScoreCase { score: jsonValue(89), text: "89%", style: "text-warning" },
+            ScoreCase { score: jsonValue(90), text: "90%", style: "text-success" },
+        ]
+        for item in cases {
+            assertEq(scoreText(item.score), item.text)
+            assertEq(scoreStyle(item.score), item.style)
+        }
+    }
+}

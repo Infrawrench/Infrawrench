@@ -1,0 +1,803 @@
+import { exportProblems, refusedBody } from "./cost_bodies"
+import { httpJson } from "std/http"
+import { sqlExec } from "std/sql"
+import { jsonValue, readJson } from "std/json"
+import { buildAad, encrypt, uuid } from "std/crypto"
+import { includes, sorted, compareText } from "std/collections"
+import { contains, endsWith, indexOf, join, len, replace, startsWith, substring, toLower, trim, trimEndChars } from "std/str"
+import { clamp, finite, floor } from "std/math"
+import { sleep, dayInZone, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { findMatches, testPattern } from "std/regex"
+import { eprintln } from "std/io"
+import { utf8 } from "std/bytes"
+import { ClientReply, Plugin } from "@infrawrench/ship-plugin-base/types"
+import { signAwsV4 } from "@infrawrench/ship-plugin-base"
+import { installedPlugin, installedPlugins } from "@infrawrench/ship-providers/registry"
+import { ApiServices, Route, RouteContext, jsonError, paramOf } from "./types"
+import { currentUnixSec, isoAt, recordAuditEvent, recordBareEvent, stringsOf } from "./auth"
+import { createdIso, getDomainRecord, listDomainRecords, nowUnix, updatedIso, upsertDomainRecord } from "./store"
+import { findRow, openSecret, rowsOrLog } from "./found"
+import { accepted, requestBytes } from "./outbound"
+import { callProvider } from "./provider_call"
+import { Stamp, focusFile, nativeColumns, nativeFile, nativeRows, typeOfFile, watermarkOf } from "./cost_files"
+import { costRows, rowMatchesAll, wholeOrg, withTags } from "./cost_rows"
+import { tagKeys as virtualTagsIn } from "./virtual_tags"
+import { dialAddress } from "@infrawrench/ship-providers/drivers/dial"
+import { nextSendIso } from "./parcels"
+import { dayMillis, dayPlus } from "./ranges"
+
+// Cost rows sent on a schedule to a bucket, an HTTPS address or a warehouse
+// table. A run counts as done only when the other side took every file.
+
+const EXPORTS = "cost_exports"
+const MAX_EXPORTS = 25
+const LEASE_SEC = 1800
+const PER_TICK = 2
+const IN_FLIGHT = "A delivery attempt started at "
+
+func orNull(text: string) Json { return text != "" ? jsonValue(text) : jsonValue(null) }
+
+func exportJson(row: Json) Json {
+    return Json {
+        id: row.text("id"),
+        name: row.text("name"),
+        format: row.text("format"),
+        schema: includes(["focus-1.4", "focus-1.3"], row.text("schema")) ? row.text("schema") : "native",
+        query: row.get("query"),
+        cadence: row.text("cadence"),
+        hour: row.num("hour"),
+        timezone: row.text("timezone"),
+        restatementDays: row.num("restatementDays"),
+        enabled: row.flag("enabled"),
+        destination: row.get("destination"),
+        hasCredentials: row.text("credCiphertext") != "" || row.get("destination").text("kind") == "warehouse",
+        credentialHint: orNull(row.text("credentialHint")),
+        lastRunAt: orNull(row.text("lastRunAt")),
+        lastStatus: row.text("lastStatus") != "" ? row.text("lastStatus") : "pending",
+        lastError: orNull(row.text("lastError")),
+        lastObjectCount: row.get("lastObjectCount").kind() == "number" ? row.get("lastObjectCount") : jsonValue(null),
+        lastRowCount: row.get("lastRowCount").kind() == "number" ? row.get("lastRowCount") : jsonValue(null),
+        nextRunAt: orNull(row.text("nextRunAt")),
+        createdByUserId: orNull(row.text("createdByUserId")),
+        createdAt: createdIso(row),
+        updatedAt: updatedIso(row)
+    }
+}
+
+func exportOf(ctx: RouteContext) Json {
+    row := getDomainRecord(ctx.db, EXPORTS, paramOf(ctx, "orgId"), paramOf(ctx, "id"))
+    return row.flag("deleted") ? Json {} : row
+}
+
+// ---------------------------------------------------------------------------
+// Where to
+// ---------------------------------------------------------------------------
+
+export struct Address {
+    host: string
+    origin: string
+    path: string
+    problem: string
+}
+
+// The host of an https:// URL that may be sent to, or nothing.
+export func hostOfUrl(raw: string) string { return addressOf(raw, "").host }
+
+export func addressOf(raw: string, what: string) Address {
+    bad := (problem: string) => Address { host: "", origin: "", path: "", problem: what + " " + problem }
+    if indexOf(raw, "://") <= 0 { return bad("must be an absolute https:// URL") }
+    if !startsWith(toLower(raw), "https://") { return bad("must use https") }
+    rest := substring(raw, 8, len(raw))
+    var end = len(rest)
+    for mark in ["/", "?", "#"] { if indexOf(rest, mark) >= 0 && indexOf(rest, mark) < end { end = indexOf(rest, mark) } }
+    authority := substring(rest, 0, end)
+    if contains(authority, "@") { return bad("must not contain a username or password") }
+    var host = toLower(authority)
+    if startsWith(host, "[") { host = substring(host, 1, indexOf(host, "]")) } else if indexOf(host, ":") >= 0 { host = substring(host, 0, indexOf(host, ":")) }
+    if host == "" { return bad("has no host") }
+    if host == "localhost" || endsWith(host, ".localhost") { return bad("points at a private or reserved address") }
+    return Address { host, origin: "https://" + toLower(authority), path: substring(rest, end, len(rest)), problem: "" }
+}
+
+func endpointOf(raw: string) Address {
+    text := trimEndChars(trim(raw), "/")
+    if text == "" { return Address { host: "", origin: "", path: "", problem: "" } }
+    found := addressOf(testPattern("^[a-z][a-z0-9+.-]*://", "i", text) ? text : "https://" + text, "destination.endpoint")
+    if found.problem == "" && found.path != "" { return Address { host: "", origin: "", path: "", problem: "destination.endpoint must be a host or https:// origin" } }
+    return found
+}
+
+struct Place {
+    destination: Json
+    problem: string
+}
+
+func badPlace(problem: string) Place { return Place { destination: Json {}, problem } }
+
+func sinkOf(pluginId: string) Json {
+    return match installedPlugin(pluginId) {
+        plugin: Plugin => plugin.manifest.get("warehouseSink"),
+        _ => jsonValue(null),
+    }
+}
+
+func warehousePlace(services: ApiServices, orgId: string, given: Json) Place {
+    pluginId := trim(given.text("pluginId"))
+    accountId := trim(given.text("accountId"))
+    if !testPattern("^[a-z0-9][a-z0-9-]{0,63}$", "", pluginId) { return badPlace("destination.pluginId is required") }
+    if accountId == "" || len(accountId) > 128 { return badPlace("destination.accountId is required") }
+    raw := given.get("target")
+    if raw.exists() && raw.kind() != "object" { return badPlace("destination.target must be an object of strings") }
+    sink := sinkOf(pluginId)
+    if sink.kind() != "object" { return badPlace("\"" + pluginId + "\" cannot be a warehouse destination. Choose Snowflake or Databricks.") }
+    account := findRow(services.db, "SELECT plugin_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [jsonValue(accountId), jsonValue(orgId)]).row
+    if account.text("plugin_id") != pluginId { return badPlace("destination.accountId is not a connected " + pluginId + " account in this organization") }
+    var known: string[] = []
+    for field in sink.rows("targetFields") { known.push(field.text("key")) }
+    for key in raw.keys() {
+        value := raw.get(key)
+        if !includes(known, key) { return badPlace("destination.target." + key + " is not a " + pluginId + " target field (expected " + join(known, ", ") + ")") }
+        if value.present() && value.kind() != "string" { return badPlace("destination.target." + key + " must be a string") }
+        if len(trim(value.asText())) > 255 { return badPlace("destination.target." + key + " must be 255 characters or fewer") }
+        if testPattern("[\\x00-\\x1f]", "", trim(value.asText())) { return badPlace("destination.target." + key + " contains control characters") }
+    }
+    var target = Json {}
+    for field in sink.rows("targetFields") {
+        value := trim(raw.text(field.text("key")))
+        if value != "" { target = target.set(field.text("key"), jsonValue(value)) }
+        else if !field.flag("optional") { return badPlace("Choose a " + toLower(field.text("label")) + " for this export") }
+    }
+    return Place { destination: Json { kind: "warehouse", pluginId, accountId, target }, problem: "" }
+}
+
+func hintOf(url: string) string { return addressOf(url, "url").host + "/…" + substring(url, max4(len(url)), len(url)) }
+
+func max4(n: number) number { return n > 4 ? n - 4 : 0 }
+
+func placeOf(services: ApiServices, orgId: string, body: Json) Place {
+    given := body.get("destination")
+    kind := given.text("kind")
+    if kind == "warehouse" { return warehousePlace(services, orgId, given) }
+    if kind == "s3" {
+        bucket := trim(given.text("bucket"))
+        if bucket == "" { return badPlace("destination.bucket is required") }
+        if !testPattern("^[a-z0-9][a-z0-9.\\-_]{1,254}$", "i", bucket) { return badPlace("destination.bucket is not a valid bucket name") }
+        endpoint := endpointOf(given.text("endpoint"))
+        if endpoint.problem != "" { return badPlace(endpoint.problem) }
+        region := trim(given.text("region")) != "" ? trim(given.text("region")) : "us-east-1"
+        if !testPattern("^[a-z0-9-]{1,32}$", "", region) { return badPlace("destination.region must be 1-32 lowercase letters, digits or hyphens") }
+        var prefix = replace(trim(given.text("prefix")), "\\", "/")
+        for contains(prefix, "//") { prefix = replace(prefix, "//", "/") }
+        if startsWith(prefix, "/") { prefix = substring(prefix, 1, len(prefix)) }
+        return Place { destination: Json { kind, bucket, prefix: trimEndChars(prefix, "/"), region, endpoint: trim(given.text("endpoint")), forcePathStyle: given.flag("forcePathStyle") }, problem: "" }
+    }
+    if kind != "http" { return badPlace("destination.kind must be one of: s3, http, warehouse") }
+    var urlHint = given.text("urlHint")
+    if body.get("url").exists() {
+        found := addressOf(body.text("url"), "url")
+        if found.problem != "" { return badPlace(found.problem) }
+        urlHint = hintOf(body.text("url"))
+    }
+    if urlHint == "" { return badPlace("url is required for an HTTPS destination") }
+    return Place { destination: Json { kind, method: given.text("method") == "PUT" ? "PUT" : "POST", urlHint }, problem: "" }
+}
+
+// ---------------------------------------------------------------------------
+// What someone asked for
+// ---------------------------------------------------------------------------
+
+const DIMENSIONS = "provider account service region resource charge_type commitment"
+
+func queryOf(raw: Json) Json {
+    var dimensions: string[] = []
+    for d in stringsOf(raw.get("dimensions")) { if includes(["provider", "account", "service", "region", "resource", "charge_type", "commitment", "tag", "virtual_tag"], d) && !includes(dimensions, d) { dimensions.push(d) } }
+    keys := (name: string) => {
+        var out: string[] = []
+        for k in stringsOf(raw.get(name)) { if k != "" && out.length < 25 && !includes(out, k) { out.push(k) } }
+        return out
+    }
+    var out = Json { version: 1, dimensions, tagKeys: keys("tagKeys"), filters: raw.get("filters").kind() == "array" ? raw.get("filters") : jsonValue([]) }
+    if keys("virtualTagKeys").length > 0 { out = out.set("virtualTagKeys", jsonValue(keys("virtualTagKeys"))) }
+    if stringsOf(raw.get("chargeTypes")).length > 0 { out = out.set("chargeTypes", raw.get("chargeTypes")) }
+    if includes(["amortized", "blended"], raw.text("costBasis")) { out = out.set("costBasis", raw.get("costBasis")) }
+    return out
+}
+
+func wholeNumber(value: Json, fallback: number) number { return value.present() ? floor(value.asNum()) : fallback }
+
+struct Wanted {
+    row: Json
+    problem: string
+}
+
+func wantedOf(services: ApiServices, orgId: string, body: Json, savedSchema: string) Wanted {
+    bad := (problem: string) => Wanted { row: Json {}, problem }
+    name := trim(body.text("name"))
+    zone := trim(body.text("timezone")) != "" ? trim(body.text("timezone")) : "UTC"
+    schema := body.text("schema") != "" ? body.text("schema") : savedSchema
+    hour := wholeNumber(body.get("hour"), 4)
+    restatementDays := wholeNumber(body.get("restatementDays"), 7)
+    if body.get("enabled").kind() != "boolean" { return bad("enabled must be a boolean") }
+    if name == "" { return bad("name is required") }
+    if len(name) > 120 { return bad("name must be 120 characters or fewer") }
+    if dayInZone(currentUnixSec(services) * 1000, zone) == "" { return bad("timezone \"" + zone + "\" is not a known IANA zone") }
+    if !includes(["csv", "ndjson"], body.text("format")) { return bad("format must be one of: csv, ndjson") }
+    if !includes(["native", "focus-1.4", "focus-1.3"], schema) { return bad("schema must be one of: native, focus-1.4, focus-1.3") }
+    if !includes(["daily", "weekly", "monthly"], body.text("cadence")) { return bad("cadence must be one of: daily, weekly, monthly") }
+    if !finite(hour) || hour < 0 || hour > 23 { return bad("hour must be an integer between 0 and 23") }
+    if !finite(restatementDays) || restatementDays < 0 || restatementDays > 90 { return bad("restatementDays must be an integer between 0 and 90") }
+    if schema != "native" && body.get("destination").text("kind") == "warehouse" { return bad("FOCUS columns can only be written as files (S3 or HTTPS). Use Infrawrench columns for a warehouse table.") }
+    place := placeOf(services, orgId, body)
+    if place.problem != "" { return bad(place.problem) }
+    enabled := body.flag("enabled")
+    row := Json {
+        name, format: body.text("format"), schema, query: queryOf(body.get("query")), cadence: body.text("cadence"), hour, timezone: zone, restatementDays, enabled,
+        destination: place.destination, destinationKind: place.destination.text("kind")
+    }
+    return Wanted { row: row.set("nextRunAt", jsonValue(nextRun(row, currentUnixSec(services)))), problem: "" }
+}
+
+func nextRun(row: Json, now: number) string {
+    return nextSendIso(Json { enabled: row.flag("enabled"), cadence: row.text("cadence"), sendDay: 1, sendDayOfMonth: 1, hour: row.num("hour"), timezone: row.text("timezone") }, now)
+}
+
+struct Keys {
+    // Nothing when none were sent.
+    fields: Json
+    problem: string
+}
+
+func credentialAad(id: string) string { return buildAad("costExport", id, "credentials") }
+
+func keysOf(services: ApiServices, id: string, body: Json) Keys {
+    none := (problem: string) => Keys { fields: Json {}, problem }
+    kind := body.get("destination").text("kind")
+    if kind == "warehouse" { return Keys { fields: Json { credCiphertext: jsonValue(null), credIv: jsonValue(null), credentialHint: jsonValue(null) }, problem: "" } }
+    var plain = Json { kind: "http", url: trim(body.text("url")) }
+    var hint = ""
+    if kind == "s3" {
+        accessKeyId := trim(body.text("accessKeyId"))
+        secretAccessKey := trim(body.text("secretAccessKey"))
+        if accessKeyId == "" && secretAccessKey == "" { return none("") }
+        if accessKeyId == "" || secretAccessKey == "" { return none("accessKeyId and secretAccessKey must be supplied together") }
+        plain = Json { kind: "s3", accessKeyId, secretAccessKey }
+        n := len(accessKeyId)
+        hint = (n > 8 ? substring(accessKeyId, 0, 4) : "") + "…" + substring(accessKeyId, max4(n), n)
+    } else {
+        if plain.text("url") == "" { return none("") }
+        hint = hintOf(plain.text("url"))
+    }
+    return match encrypt(plain.encode(), services.encryptionKey, credentialAad(id)) {
+        ok(sealed) => Keys { fields: Json { credCiphertext: sealed.ciphertext, credIv: sealed.iv, credentialHint: hint }, problem: "" },
+        err(_) => Keys { fields: Json {}, problem: "The credentials could not be encrypted" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------
+
+struct Period {
+    key: string
+    first: string
+    last: string
+}
+
+func periodStart(cadence: string, day: string) string {
+    if cadence == "monthly" { return substring(day, 0, 7) + "-01" }
+    // 1 January 1970 was a Thursday.
+    return cadence == "weekly" ? dayPlus(day, -((floor(dayMillis(day) / 86400000) + 3) % 7)) : day
+}
+
+export func periodsOf(cadence: string, zone: string, restatementDays: number, nowMs: number) Period[] {
+    yesterday := dayPlus(dayInZone(nowMs, zone), -1)
+    var start = periodStart(cadence, dayPlus(yesterday, -clamp(floor(restatementDays), 0, 90)))
+    var out: Period[] = []
+    for start <= yesterday {
+        next := cadence == "monthly" ? periodStart(cadence, dayPlus(start, 32)) : dayPlus(start, cadence == "weekly" ? 7 : 1)
+        last := dayPlus(next, -1)
+        out.push(Period { key: start, first: start, last: last < yesterday ? last : yesterday })
+        start = next
+    }
+    return out
+}
+
+func hintFor(status: number) string {
+    if status >= 300 && status < 400 { return ": redirects are not followed" }
+    if status == 401 || status == 403 { return ": access denied" }
+    if status == 404 { return ": not found" }
+    if status == 413 { return ": object too large for the destination" }
+    if status == 429 { return ": rate limited" }
+    return status >= 500 ? ": destination error" : ""
+}
+
+const S3_CODES = "AccessDenied AccountProblem AllAccessDisabled AuthorizationHeaderMalformed EntityTooLarge ExpiredToken InternalError InvalidAccessKeyId InvalidBucketName InvalidRequest InvalidToken KeyTooLongError NoSuchBucket PermanentRedirect QuotaExceeded RequestTimeTooSkewed ServiceUnavailable SignatureDoesNotMatch SlowDown"
+
+// Returns what went wrong, or nothing.
+func upload(services: ApiServices, destination: Json, keys: Json, key: string, format: string, period: Period, stamp: Stamp, content: string) string {
+    s3 := destination.text("kind") == "s3"
+    what := s3 ? "S3 PUT" : "HTTP " + destination.text("method")
+    prefix := s3 ? "x-amz-meta-infrawrench-" : "x-infrawrench-"
+    var headers = Json { "content-type": typeOfFile(format) }
+    headers = headers.set(prefix + "period-start", jsonValue(period.key)).set(prefix + "period-from", jsonValue(period.first)).set(prefix + "period-to", jsonValue(period.last))
+    headers = headers.set(prefix + "exported-at", jsonValue(stamp.exportedAt)).set(prefix + "collection-watermark", jsonValue(stamp.watermark))
+    body := utf8(content)
+    var url = keys.text("url")
+    var host = ""
+    if s3 {
+        given := endpointOf(destination.text("endpoint"))
+        if given.problem != "" { return given.problem }
+        origin := given.origin != "" ? given.origin : "https://s3." + destination.text("region") + ".amazonaws.com"
+        var path = ""
+        for part in splitOn(key, "/") { path = path + "/" + encodeUrlComponent(part) }
+        bucket := destination.text("bucket")
+        host = destination.flag("forcePathStyle") ? addressOf(origin, "destination").host : bucket + "." + addressOf(origin, "destination").host
+        url = destination.flag("forcePathStyle") ? origin + "/" + bucket + path : "https://" + bucket + "." + substring(origin, 8, len(origin)) + path
+        signed := signAwsV4(Json { accessKey: keys.text("accessKeyId"), secretKey: keys.text("secretAccessKey"), region: destination.text("region"), service: "s3", method: "PUT", url, headers, bodyBase64: body.base64(), nowMs: currentUnixSec(services) * 1000 })
+        if signed.text("error") != "" { return what + " could not be signed: " + signed.text("error") }
+        url = signed.text("url")
+        headers = signed.get("headers")
+    } else {
+        found := addressOf(url, "destination URL")
+        if found.problem != "" { return what + " refused: " + found.problem }
+        host = found.host
+        headers = headers.set("x-infrawrench-object-key", jsonValue(key))
+    }
+    dial := dialAddress("destination", host)
+    if dial.problem != "" { return what + " refused: " + dial.problem }
+    reply := requestBytes(services, s3 ? "PUT" : destination.text("method"), url, headers, body)
+    if accepted(reply) { return "" }
+    status := reply.num("status")
+    if status == 0 { return what + " could not connect to the destination" }
+    for code in splitOn(S3_CODES, " ") { if s3 && contains(reply.text("body"), "<Code>" + code + "</Code>") { return what + " failed (" + status + "): " + code } }
+    return what + " failed (" + status + ")" + hintFor(status)
+}
+
+
+func splitOn(text: string, mark: string) string[] {
+    var out: string[] = []
+    var rest = text
+    for contains(rest, mark) {
+        out.push(substring(rest, 0, indexOf(rest, mark)))
+        rest = substring(rest, indexOf(rest, mark) + 1, len(rest))
+    }
+    out.push(rest)
+    return out
+}
+
+func columnType(name: string) string {
+    if includes(["period_start", "day", "collection_watermark"], name) { return "date" }
+    if includes(["amount", "usage_amount"], name) { return "decimal" }
+    return name == "exported_at" ? "timestamp" : "string"
+}
+
+struct Loaded {
+    table: string
+    problem: string
+}
+
+func loadTable(services: ApiServices, orgId: string, exportId: string, destination: Json, columns: string[], period: Period, rows: Json[]) Loaded {
+    names := ["export_id", "period_start"]
+    for name in columns { names.push(name) }
+    var typed: Json[] = []
+    for name in names { typed.push(Json { name, type: columnType(name) }) }
+    var cells: Json[] = []
+    for row in rows {
+        full := row.merge(Json { export_id: exportId, period_start: period.key })
+        var line: Json[] = []
+        for name in names { line.push(full.text(name) == "" && columnType(name) != "string" ? jsonValue(null) : full.get(name)) }
+        cells.push(jsonValue(line))
+    }
+    request := Json {
+        target: destination.get("target"), columns: typed, rows: cells,
+        replace: Json { scopeColumn: "export_id", scopeValue: exportId, dayColumn: "day", "from": period.first, to: period.last }
+    }
+    account := destination.get("accountId")
+    return match callProvider(services, orgId, account.asText(), "loadWarehouseRows", [account, request]) {
+        ClientReply.Ok(done) => Loaded { table: done.text("table"), problem: "" },
+        ClientReply.Void => Loaded { table: "", problem: "" },
+        ClientReply.Err(message, _status) => Loaded { table: "", problem: message },
+    }
+}
+
+struct Run {
+    objects: Json[]
+    rowCount: number
+    watermark: string
+    problem: string
+}
+
+func deliver(services: ApiServices, orgId: string, row: Json) Run {
+    var objects: Json[] = []
+    var rowCount = 0
+    destination := row.get("destination")
+    query := row.get("query")
+    failed := (problem: string) => Run { objects: [], rowCount: 0, watermark: "", problem }
+    kind := destination.text("kind")
+    var keys = Json {}
+    if kind != "warehouse" {
+        opened := openSecret(row.text("credCiphertext"), row.text("credIv"), services.encryptionKey, credentialAad(row.text("id")))
+        keys = opened.problem == "" ? readJson(opened.text) : Json {}
+        if keys.text("kind") != kind { return failed("No destination credentials are stored (or they could not be decrypted). Re-enter them in Settings → Cost exports.") }
+    }
+    now := currentUnixSec(services)
+    stamp := Stamp { exportedAt: isoAt(now), watermark: watermarkOf(services.db, orgId) }
+    focus := startsWith(row.text("schema"), "focus-") ? substring(row.text("schema"), 6, len(row.text("schema"))) : ""
+    var dimensions: string[] = []
+    for d in stringsOf(query.get("dimensions")) { if includes(splitOn(DIMENSIONS, " "), d) { dimensions.push(d) } }
+    tagKeys := stringsOf(query.get("tagKeys"))
+    virtualKeys := stringsOf(query.get("virtualTagKeys"))
+    var needed: string[] = []
+    for key in virtualKeys { if !includes(needed, key) { needed.push(key) } }
+    for key in virtualTagsIn(query.rows("filters"), "", "") { if !includes(needed, key) { needed.push(key) } }
+    if focus != "" && needed.length > 0 { return failed("FOCUS exports cannot filter by a virtual tag yet. Use Infrawrench columns, or filter by the tags it is built from.") }
+    view := wholeOrg(services.db, orgId)
+    format := row.text("format") == "ndjson" ? "ndjson" : "csv"
+    var problem = ""
+    for period in periodsOf(row.text("cadence"), row.text("timezone"), row.num("restatementDays"), now * 1000) {
+        var rows: Json[] = []
+        ready := withTags(view, costRows(view, period.first, period.last), needed, period.first, period.last)
+        if ready.problem != "" { return failed(ready.problem) }
+        for cost in ready.rows { if rowMatchesAll(cost, query.rows("filters"), stringsOf(query.get("chargeTypes"))) { rows.push(cost) } }
+        shaped := focus == "" ? nativeRows(rows, dimensions, tagKeys, virtualKeys, query.text("costBasis"), stamp) : rows
+        var key = (destination.text("prefix") != "" ? destination.text("prefix") + "/" : "") + "cost-export/" + row.text("id") + "/" + row.text("cadence") + "/" + period.key + "." + format
+        var count = shaped.length
+        var byteCount = 0
+        if kind == "warehouse" {
+            loaded := loadTable(services, orgId, row.text("id"), destination, nativeColumns(dimensions, tagKeys, virtualKeys), period, shaped)
+            problem = loaded.problem
+            key = loaded.table + " (" + period.first + ".." + period.last + ")"
+        } else {
+            content := focus != "" ? focusFile(services, orgId, format, rows, stamp, focus) : nativeFile(format, rows, dimensions, tagKeys, virtualKeys, query.text("costBasis"), stamp)
+            if focus != "" { count = countLines(content) - (format == "csv" ? 1 : 0) }
+            byteCount = utf8(content).size()
+            problem = upload(services, destination, keys, key, format, period, stamp, content)
+        }
+        if problem != "" { break }
+        objects.push(Json { periodStart: period.key, "from": period.first, to: period.last, key, rowCount: count, byteCount })
+        rowCount = rowCount + count
+    }
+    return Run { objects, rowCount, watermark: stamp.watermark, problem }
+}
+
+// Line breaks inside a quoted cell are not rows.
+func countLines(content: string) number {
+    var n = 0
+    var quoted = false
+    for c in splitOn(content, "\n") {
+        if (splitOn(c, "\"").length - 1) % 2 == 1 { quoted = !quoted }
+        if !quoted { n = n + 1 }
+    }
+    return n - 1
+}
+
+func record(services: ApiServices, row: Json, run: Run) string {
+    var problem = ""
+    now := currentUnixSec(services)
+    none := jsonValue(null)
+    worked := run.problem == ""
+    next := nextRun(row, now)
+    for wait in [500, 2000, 5000, 0] {
+        problem = findRow(
+            services.db,
+            "UPDATE cost_exports SET last_run_at = $2, last_status = $3, last_error = $4, last_object_count = $5, last_row_count = $6, next_run_at = $7, updated_at = $2 WHERE id = $1 RETURNING id",
+            [row.get("id"), jsonValue(isoAt(now)), jsonValue(worked ? "succeeded" : "failed"), orNull(run.problem), worked ? jsonValue(run.objects.length) : none, worked ? jsonValue(run.rowCount) : none, orNull(next)]
+        ).problem
+        if problem == "" { return "" }
+        if wait > 0 { sleep(wait) }
+    }
+    eprintln("[cost-export] the outcome of " + row.text("id") + " could not be recorded: " + problem)
+    return problem
+}
+
+export func runExport(services: ApiServices, orgId: string, row: Json) Json {
+    // An HTTPS address may act on each file, so one is never sent twice by accident.
+    once := row.get("destination").text("kind") == "http"
+    unsure := once && startsWith(row.text("lastError"), IN_FLIGHT)
+    if once && !unsure {
+        _marked := sqlExec(services.db, "UPDATE cost_exports SET last_error = $2 WHERE id = $1", [row.get("id"), jsonValue(IN_FLIGHT + isoAt(currentUnixSec(services)) + " and has not recorded its outcome.")])
+    }
+    var none: Json[] = []
+    skipped := "A previous run of this export started delivering to the HTTPS destination and never recorded its outcome (" + row.text("lastError") + "). This run was skipped rather than risk sending the endpoint the same objects twice; an HTTPS delivery, unlike an S3 object, cannot be overwritten. Check whether the destination received the last export; the next scheduled run will proceed normally, or use \"Run now\" to force one."
+    run := unsure ? Run { objects: none, rowCount: 0, watermark: "", problem: skipped } : deliver(services, orgId, row)
+    if run.problem != "" { eprintln("[cost-export] " + row.text("id") + ": " + run.problem) }
+    unsaved := record(services, row, run)
+    return Json {
+        exportId: row.text("id"),
+        status: run.problem == "" ? "succeeded" : "failed",
+        objects: run.objects,
+        rowCount: run.rowCount,
+        collectionWatermark: orNull(run.watermark),
+        error: orNull(run.problem != "" ? run.problem : (unsaved != "" ? "Delivered " + run.objects.length + " object(s), but this run's outcome could not be recorded: " + unsaved : ""))
+    }
+}
+
+export func runDueExports(services: ApiServices) void {
+    now := currentUnixSec(services)
+    due := rowsOrLog(
+        services.db,
+        "[cost-export] due",
+        "UPDATE cost_exports SET next_run_at = $2, updated_at = $1 WHERE id IN (SELECT id FROM cost_exports WHERE enabled = TRUE AND deleted_at IS NULL AND next_run_at <= $1 ORDER BY next_run_at, id LIMIT " + PER_TICK + ") AND next_run_at <= $1 RETURNING id, organization_id",
+        [jsonValue(isoAt(now)), jsonValue(isoAt(now + LEASE_SEC))]
+    )
+    for row in due {
+        orgId := row.text("organization_id")
+        _done := runExport(services, orgId, getDomainRecord(services.db, EXPORTS, orgId, row.text("id")))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+func sinkAccountPlugin(ctx: RouteContext) string {
+    row := findRow(ctx.db, "SELECT plugin_id FROM accounts WHERE id = $1 AND organization_id = $2 AND deleted_at IS NULL", [ctx.bodyJson.get("accountId"), jsonValue(paramOf(ctx, "orgId"))]).row
+    return row.text("plugin_id")
+}
+
+func sinkProblem(pluginId: string) string {
+    if pluginId == "" { return "The connected account this export loads through no longer exists. Pick another account." }
+    return sinkOf(pluginId).kind() == "object" ? "" : "\"" + pluginId + "\" accounts cannot be a warehouse destination"
+}
+
+func cleanTarget(raw: Json) Json {
+    var out = Json {}
+    for key in raw.keys() { if testPattern("^[A-Za-z][A-Za-z0-9_]{0,63}$", "", key) && raw.get(key).kind() == "string" && trim(raw.text(key)) != "" { out = out.set(key, jsonValue(trim(raw.text(key)))) } }
+    return out
+}
+
+// Never the URL itself: it may hold a secret, and many people read the audit log.
+func whereTo(destination: Json) string {
+    if destination.text("kind") == "s3" { return destination.text("bucket") + "/" + destination.text("prefix") }
+    if destination.text("kind") == "http" { return destination.text("urlHint") }
+    var parts: string[] = []
+    for key in destination.get("target").keys() { parts.push(destination.get("target").text(key)) }
+    return destination.text("pluginId") + ":" + join(parts, ".")
+}
+
+export func costExportRoutes() Route[] {
+    return [
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/cost-exports",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                var out: Json[] = []
+                for row in listDomainRecords(ctx.db, EXPORTS, paramOf(ctx, "orgId")) { if !row.flag("deleted") { out.push(exportJson(row)) } }
+                return httpJson(200, jsonValue(out), Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/cost-exports",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                wrong := exportProblems(ctx.bodyJson)
+                if wrong.length > 0 { return refusedBody("Invalid cost export", wrong) }
+                wanted := wantedOf(ctx.services, orgId, ctx.bodyJson, "native")
+                if wanted.problem != "" { return jsonError(400, wanted.problem) }
+                id := uuid()
+                kind := wanted.row.text("destinationKind")
+                keys := keysOf(ctx.services, id, ctx.bodyJson)
+                if keys.problem != "" { return jsonError(400, keys.problem) }
+                if keys.fields.keys().length == 0 { return jsonError(400, kind == "s3" ? "accessKeyId and secretAccessKey are required to create an S3 export" : "url is required to create an HTTPS export") }
+                if findRow(ctx.db, "SELECT COUNT(*) AS n FROM cost_exports WHERE organization_id = $1 AND deleted_at IS NULL", [jsonValue(orgId)]).row.num("n") >= MAX_EXPORTS { return jsonError(400, "An organization may keep " + MAX_EXPORTS + " cost exports; delete one first") }
+                saved := upsertDomainRecord(ctx.db, EXPORTS, orgId, id, wanted.row.merge(keys.fields).merge(Json { lastStatus: "pending", createdByUserId: orNull(ctx.principal.userId) }), nowUnix(ctx))
+                if saved.text("id") == "" { return jsonError(500, "The export could not be saved") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_export.create", "cost_export", id, Json { name: saved.text("name"), format: saved.text("format"), schema: saved.text("schema"), cadence: saved.text("cadence"), destinationKind: kind, destination: whereTo(saved.get("destination")) })
+                return httpJson(200, exportJson(saved), Json {})
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/cost-exports/warehouse-sinks",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                plugins := installedPlugins()
+                var sinks: Json[] = []
+                for id in plugins.keys() {
+                    sink := sinkOf(id)
+                    if sink.kind() != "object" { continue }
+                    var fields: Json[] = []
+                    for f in sink.rows("targetFields") {
+                        fields.push(Json {
+                            key: f.text("key"), label: f.text("label"), description: orNull(f.text("description")), dependsOn: f.get("dependsOn").kind() == "array" ? f.get("dependsOn") : jsonValue([]),
+                            optional: f.flag("optional"), allowCustom: f.flag("allowCustom"), placeholder: orNull(f.text("placeholder")), emptyLabel: orNull(f.text("emptyLabel"))
+                        })
+                    }
+                    var accounts: Json[] = []
+                    for a in rowsOrLog(ctx.db, "Warehouse accounts", "SELECT id, display_name FROM accounts WHERE organization_id = $1 AND plugin_id = $2 AND deleted_at IS NULL ORDER BY display_name", [jsonValue(paramOf(ctx, "orgId")), jsonValue(id)]) { accounts.push(Json { id: a.text("id"), name: a.text("display_name") }) }
+                    name := match plugins.getOr(id, null) { plugin: Plugin => plugin.manifest.text("displayName"), _ => id, }
+                    sinks.push(Json { pluginId: id, displayName: name, label: sink.text("label"), description: orNull(sink.text("description")), targetFields: fields, accounts })
+                }
+                return httpJson(200, Json { sinks }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/cost-exports/warehouse-options",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                body := ctx.bodyJson
+                if body.text("accountId") == "" || body.text("field") == "" { return jsonError(400, "accountId and field are required") }
+                pluginId := sinkAccountPlugin(ctx)
+                if sinkProblem(pluginId) != "" { return jsonError(400, sinkProblem(pluginId)) }
+                var known = false
+                for f in sinkOf(pluginId).rows("targetFields") { if f.text("key") == body.text("field") { known = true } }
+                if !known { return jsonError(400, "Unknown target field \"" + body.text("field") + "\"") }
+                return match callProvider(ctx.services, paramOf(ctx, "orgId"), body.text("accountId"), "listWarehouseTargetOptions", [body.get("accountId"), body.get("field"), cleanTarget(body.get("target"))]) {
+                    ClientReply.Ok(options) => httpJson(200, Json { options }, Json {}),
+                    ClientReply.Void => httpJson(200, Json { options: jsonValue([]) }, Json {}),
+                    ClientReply.Err(message, _status) => jsonError(400, message),
+                }
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/cost-exports/warehouse-setup",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                body := ctx.bodyJson
+                if body.text("accountId") == "" { return jsonError(400, "accountId is required") }
+                pluginId := sinkAccountPlugin(ctx)
+                if sinkProblem(pluginId) != "" { return jsonError(400, sinkProblem(pluginId)) }
+                return match callProvider(ctx.services, paramOf(ctx, "orgId"), body.text("accountId"), "describeWarehouseSetup", [body.get("accountId"), cleanTarget(body.get("target"))]) {
+                    ClientReply.Ok(setup) => httpJson(200, setup, Json {}),
+                    ClientReply.Void => httpJson(200, Json { sql: "", notes: jsonValue([]) }, Json {}),
+                    ClientReply.Err(message, _status) => jsonError(400, message),
+                }
+            }
+        },
+        Route {
+            method: "GET",
+            pattern: "/api/org/:orgId/cost-exports/:id",
+            auth: "org",
+            permission: "costs:read",
+            handler: (ctx: RouteContext) => {
+                row := exportOf(ctx)
+                return row.text("id") == "" ? jsonError(404, "Not found") : httpJson(200, exportJson(row), Json {})
+            }
+        },
+        Route {
+            method: "PUT",
+            pattern: "/api/org/:orgId/cost-exports/:id",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                wrong := exportProblems(ctx.bodyJson)
+                if wrong.length > 0 { return refusedBody("Invalid cost export", wrong) }
+                existing := exportOf(ctx)
+                id := existing.text("id")
+                if id == "" { return jsonError(404, "Not found") }
+                wanted := wantedOf(ctx.services, orgId, ctx.bodyJson, exportJson(existing).text("schema"))
+                if wanted.problem != "" { return jsonError(400, wanted.problem) }
+                kind := wanted.row.text("destinationKind")
+                keys := keysOf(ctx.services, id, ctx.bodyJson)
+                if keys.problem != "" { return jsonError(400, keys.problem) }
+                if keys.fields.keys().length == 0 {
+                    if existing.text("credCiphertext") == "" { return jsonError(400, "This export has no stored credentials; supply them") }
+                    if existing.get("destination").text("kind") != kind { return jsonError(400, "Changing the destination type requires supplying new credentials") }
+                }
+                saved := upsertDomainRecord(ctx.db, EXPORTS, orgId, id, existing.merge(wanted.row).merge(keys.fields), nowUnix(ctx))
+                if saved.text("id") == "" { return jsonError(500, "The export could not be saved") }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_export.update", "cost_export", id, Json {
+                    name: saved.text("name"), schema: saved.text("schema"), cadence: saved.text("cadence"), enabled: saved.flag("enabled"), destinationKind: kind,
+                    credentialChanged: ctx.bodyJson.get("accessKeyId").exists() || ctx.bodyJson.get("url").exists()
+                })
+                return httpJson(200, exportJson(saved), Json {})
+            }
+        },
+        Route {
+            method: "DELETE",
+            pattern: "/api/org/:orgId/cost-exports/:id",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                now := jsonValue(isoAt(nowUnix(ctx)))
+                gone := findRow(ctx.db, "UPDATE cost_exports SET deleted_at = $3, next_run_at = NULL, updated_at = $3 WHERE organization_id = $1 AND id = $2 AND deleted_at IS NULL RETURNING id", [jsonValue(orgId), jsonValue(paramOf(ctx, "id")), now])
+                if gone.problem != "" { return jsonError(500, "The export could not be deleted") }
+                if gone.row.text("id") == "" { return jsonError(404, "Not found") }
+                recordBareEvent(ctx.services, orgId, ctx.principal, "cost_export.delete", "cost_export", paramOf(ctx, "id"))
+                return httpJson(200, Json { "ok": true }, Json {})
+            }
+        },
+        Route {
+            method: "POST",
+            pattern: "/api/org/:orgId/cost-exports/:id/run",
+            auth: "org",
+            permission: "org:settings:write",
+            handler: (ctx: RouteContext) => {
+                orgId := paramOf(ctx, "orgId")
+                row := exportOf(ctx)
+                if row.text("id") == "" { return jsonError(404, "Not found") }
+                result := runExport(ctx.services, orgId, row)
+                var details = Json { status: result.text("status"), objectCount: result.rows("objects").length, rowCount: result.num("rowCount") }
+                if result.text("error") != "" { details = details.set("error", result.get("error")) }
+                recordAuditEvent(ctx.services, orgId, ctx.principal, "cost_export.run", "cost_export", row.text("id"), details)
+                return httpJson(200, result, Json {})
+            }
+        }
+    ]
+}
+
+mod tests {
+    import { assert, assertEq } from "std/testing"
+    import { openSql, sqlClose } from "std/sql"
+    import { generateKey } from "std/crypto"
+    import { fromBase64 } from "std/bytes"
+    import { HostServices, HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+    import { initCoreSchema } from "./schema_sql"
+    import { writeCosts } from "./cost_rows"
+
+    [test]
+    func files_reach_the_bucket_or_the_run_fails() {
+        weeks := periodsOf("weekly", "UTC", 7, 1767654000000)
+        assertEq(weeks.length, 2)
+        assertEq(weeks[0].first, "2025-12-22")
+        assertEq(weeks[1].last, "2026-01-04")
+        assertEq(countLines("a\n\"b\nc\"\nd\n"), 3)
+        for bad in ["http://x.test/a", "https://u:p@x.test/", "https://localhost/", "nope"] { assert(addressOf(bad, "url").problem != "") }
+
+        db := openSql(":memory:", Json {})
+        defer sqlClose(db)
+        assert(initCoreSchema(db))
+        _org := sqlExec(db, "INSERT INTO organizations (id, display_name) VALUES ('o', 'Org')", [])
+        var sent: Json[] = []
+        answers := [200]
+        services := ApiServices {
+            db, production: false, encryptionKey: generateKey(), sessionSecret: "", adminEmails: [], baseUrl: "",
+            hostServices: HostServices { http: HttpHostServices { request: (req: Json) => {
+                sent.push(req)
+                return Json { status: answers[0], body: "<Code>AccessDenied</Code>" }
+            } } },
+            nowSec: () => 1767654000
+        }
+        assertEq(writeCosts(db, "o", [
+            Json { accountId: "a", pluginId: "aws", date: "2026-01-04", service: "S3, \"cold\"", currency: "USD", amount: 1.5, usageAmount: 2, usageUnit: "GB", resourceId: "r1" },
+            Json { accountId: "a", pluginId: "aws", date: "2026-01-04", service: "S3, \"cold\"", currency: "USD", amount: 2, usageAmount: 3, usageUnit: "GB", resourceId: "r2" }
+        ]), "")
+        // An address, so that the test needs no DNS.
+        body := Json {
+            name: "Daily", format: "csv", schema: "native", cadence: "daily", hour: 4, timezone: "UTC", restatementDays: 0, enabled: true, query: Json { dimensions: ["service"], tagKeys: [], filters: [] },
+            destination: Json { kind: "s3", bucket: "costs", prefix: "/fin//ops/", endpoint: "8.8.8.8", forcePathStyle: true }, accessKeyId: "AKIAEXAMPLE1234", secretAccessKey: "s"
+        }
+        wanted := wantedOf(services, "o", body, "native")
+        assertEq(wanted.problem, "")
+        keys := keysOf(services, "e", body)
+        assertEq(keys.fields.text("credentialHint"), "AKIA…1234")
+        row := upsertDomainRecord(db, EXPORTS, "o", "e", wanted.row.merge(keys.fields).merge(Json { lastStatus: "pending" }), 1767654000)
+        assertEq(row.text("nextRunAt"), "2026-01-06T04:00:00.000Z")
+
+        done := runExport(services, "o", row)
+        assertEq(done.text("error"), "")
+        assertEq(done.num("rowCount"), 1)
+        assertEq(sent[0].text("url"), "https://8.8.8.8/costs/fin/ops/cost-export/e/daily/2026-01-04.csv")
+        assert(startsWith(sent[0].get("headers").text("authorization") + sent[0].get("headers").text("Authorization"), "AWS4-HMAC-SHA256"))
+        content := fromBase64(sent[0].text("bodyBase64"))
+        assert(content.present())
+        assertEq(content.text(), "day,service,currency,amount,usage_amount,usage_unit,exported_at,collection_watermark\n2026-01-04,\"S3, \"\"cold\"\"\",USD,3.5,5,GB,2026-01-05T23:00:00.000Z,2026-01-04\n")
+
+        answers[0] = 403
+        refused := runExport(services, "o", row)
+        assertEq(refused.text("status"), "failed")
+        assertEq(refused.text("error"), "S3 PUT failed (403): AccessDenied")
+        assertEq(getDomainRecord(db, EXPORTS, "o", "e").text("lastStatus"), "failed")
+
+        answers[0] = 200
+        services.nowSec = () => 1767672000
+        count := sent.length
+        runDueExports(services)
+        assertEq(sent.length, count + 1)
+        runDueExports(services)
+        assertEq(sent.length, count + 1, "it only runs once a day")
+    }
+}

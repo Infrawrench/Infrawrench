@@ -1,0 +1,158 @@
+import { jsonField, jsonStrings, jsonSubArray, jsonArrayItems, jsonSet } from "std/json"
+import { parseNumber } from "std/math"
+import { indexed, itemBy, withItem, addItem, setText, serviceLimit, serviceInput } from "./form"
+
+func allowedAccounts(data: string, plugin: string) string[] {
+    var rows: string[] = []
+    for row in jsonArrayItems(data) {
+        if plugin == "" || jsonField(row,"pluginId") == plugin { rows.push(row) }
+    }
+    return rows
+}
+
+func uniqueProviders(data: string) string[] {
+    var rows: string[] = []
+    for row in jsonArrayItems(data) {
+        if itemBy(rows,"pluginId",jsonField(row,"pluginId")) == "" { rows.push(row) }
+    }
+    return rows
+}
+
+func visibleKeys(data: string) string[] {
+    var rows: string[] = []
+    for row in jsonSubArray(data,"keys") {
+        if jsonField(row,"hidden") != "true" { rows.push(row) }
+    }
+    return rows
+}
+
+func matchCount(detail: string, index: number, rule: string) number {
+    rules := jsonSubArray(jsonField(detail,"service"),"rules")
+    if index >= rules.length { return -1 }
+    keys := ["kind","key","value","nameMatch","pluginId","accountId"]
+    for key in keys {
+        if jsonField(rule,key) != jsonField(rules[index],key) { return -1 }
+    }
+    var count = 0
+    for member in jsonSubArray(detail,"members") {
+        if jsonField(member,"source") == "rule" && parseNumber(jsonField(member,"ruleIndex")) == index {
+            count = count + 1
+        }
+    }
+    return count
+}
+
+func Rule(index: number, rule: string, detail: string, accounts: string, tags: string, virtuals: string, limit: number, busy: bool, edit: (next: string) => void) {
+    n := index + 1
+    label := "Rule " + n
+    pickId := "service-rule-" + n
+    kind := jsonField(rule,"kind")
+    key := jsonField(rule,"key")
+    account := jsonField(rule,"accountId")
+    provider := jsonField(rule,"pluginId")
+    accountRows := allowedAccounts(accounts,provider)
+    providers := uniqueProviders(accounts)
+    tagKeys := visibleKeys(tags)
+    virtualKeys := jsonArrayItems(virtuals)
+    count := matchCount(detail,index,rule)
+    return (
+        <div class="flex flex-col gap-2 shrink-0 rounded-xl border border-border bg-surface-raised shadow-card p-3">
+            <div class="flex items-center gap-2">
+                <span class="flex size-6 items-center justify-center text-xs font-semibold text-on-surface-secondary rounded-md bg-surface-sunken">{n}</span>
+                <div class="flex flex-col w-[108px]">
+                    <select id={pickId + "-kind"} class={serviceInput()} ariaLabel={label + " kind"} value={kind} disabled={busy}
+                        onChange={(value: string) => { edit(setText("{}","kind",value)) }}>
+                        <option value="tag">Tag</option>
+                        <option value="virtual_tag">Virtual tag</option>
+                        <option value="name">Name</option>
+                    </select>
+                </div>
+                {count >= 0 ? (<span class="text-xs text-on-surface-faint">{"Matches " + count + " resources"}</span>) : null}
+                <button class="ml-auto rounded-md p-1 text-on-surface-faint hover:bg-surface-sunken hover:text-danger" disabled={busy}
+                    ariaLabel={"Remove rule " + n} title="Remove" onClick={() => { edit("") }}><icon name="x" class="size-3.5" /></button>
+            </div>
+            <div class="flex gap-2">
+                <div class="flex flex-col flex-1 min-w-0">
+                    {kind == "name" ? (
+                        <select id={pickId + "-match"} class={serviceInput()} ariaLabel={label + " name match"} disabled={busy}
+                            value={jsonField(rule,"nameMatch") == "" ? "contains" : jsonField(rule,"nameMatch")}
+                            onChange={(v: string) => { edit(setText(rule,"nameMatch",v)) }}>
+                            <option value="contains">contains</option>
+                            <option value="prefix">starts with</option>
+                            <option value="suffix">ends with</option>
+                            <option value="exact">is exactly</option>
+                        </select>
+                    ) : kind == "virtual_tag" ? (
+                        <select id={pickId + "-virtual"} class={serviceInput()} ariaLabel={label + " virtual tag"} disabled={busy}
+                            value={key} onChange={(v: string) => { edit(setText(setText(rule,"key",v),"value","")) }}>
+                            <option value="" disabled>{virtuals == "" ? "Loading virtual tags…" : (virtualKeys.length == 0 ? "No virtual tags yet: create one in Settings" : "Choose a virtual tag…")}</option>
+                            {key != "" && itemBy(virtualKeys,"key",key) == "" ? (<option value={key}>{key}</option>) : null}
+                            {virtualKeys.map((tag) => (<option value={jsonField(tag,"key")}>{jsonField(tag,"name")}</option>))}
+                        </select>
+                    ) : tagKeys.length > 0 ? (
+                        <select id={pickId + "-key"} class={serviceInput()} ariaLabel={label + " tag key"} disabled={busy}
+                            value={key} onChange={(v: string) => { edit(setText(rule,"key",v)) }}>
+                            <option value="">Choose a tag key…</option>
+                            {key != "" && itemBy(tagKeys,"key",key) == "" ? (<option value={key}>{key}</option>) : null}
+                            {tagKeys.map((tag) => (<option value={jsonField(tag,"key")}>{jsonField(tag,"key")}</option>))}
+                        </select>
+                    ) : (
+                        <input maxLength={limit} id={pickId + "-key"} ariaLabel={label + " tag key"} class={serviceInput()} readOnly={busy}
+                            placeholder={tags == "" ? "Loading tag keys…" : "Tag key"} value={key} onInput={(v: string) => { edit(setText(rule,"key",v)) }} />
+                    )}
+                </div>
+                <div class="flex flex-col flex-1 min-w-0">
+                    {kind == "virtual_tag" ? (
+                        <input id={pickId + "-value"} disabled={key == ""} class={serviceInput()} readOnly={busy}
+                            ariaLabel={label + " virtual tag value"} maxLength={limit} value={jsonField(rule,"value")} placeholder="Value"
+                            suggestions={jsonStrings(jsonField(itemBy(virtualKeys,"key",key),"values"))} onInput={(v: string) => { edit(setText(rule,"value",v)) }} />
+                    ) : (
+                        <input id={pickId + "-value"} class={serviceInput()} readOnly={busy} maxLength={limit}
+                            ariaLabel={label + (kind == "name" ? " name pattern" : " tag value")}
+                            value={jsonField(rule,"value")} placeholder={kind == "name" ? "checkout" : "Any value"}
+                            onInput={(v: string) => { edit(setText(rule,"value",v)) }} />
+                    )}
+                </div>
+            </div>
+            <div class="flex gap-2">
+                <div class="flex flex-col flex-1 min-w-0">
+                    <select id={pickId + "-provider"} class={serviceInput()} value={provider} ariaLabel={label + " provider"} disabled={busy}
+                        onChange={(v: string) => { edit(setText(setText(rule,"pluginId",v),"accountId","")) }}>
+                        <option value="">Any provider</option>
+                        {provider != "" && itemBy(providers,"pluginId",provider) == "" ? (<option value={provider}>{provider}</option>) : null}
+                        {providers.map((p) => (<option value={jsonField(p,"pluginId")}>{jsonField(p,"pluginId")}</option>))}
+                    </select>
+                </div>
+                <div class="flex flex-col flex-1 min-w-0">
+                    <select id={pickId + "-account"} class={serviceInput()} value={account} ariaLabel={label + " account"} disabled={busy}
+                        onChange={(v: string) => {
+                            plugin := jsonField(itemBy(accountRows,"id",v),"pluginId")
+                            edit(setText(setText(rule,"accountId",v),"pluginId",plugin == "" ? provider : plugin))
+                        }}>
+                        <option value="">Any account</option>
+                        {account != "" && itemBy(accountRows,"id",account) == "" ? (<option value={account}>Unknown account</option>) : null}
+                        {accountRows.map((a) => (<option value={jsonField(a,"id")}>{jsonField(a,"displayName")}</option>))}
+                    </select>
+                </div>
+            </div>
+        </div>
+    )
+}
+
+export func Rules(draft: string, detail: string, tags: string, virtuals: string, accounts: string, busy: bool, change: (next: string) => void) {
+    rows := indexed(jsonSubArray(draft,"rules"))
+    return (
+        <div id="service-rules" class="flex flex-col flex-1 min-h-0 overflow-y-auto gap-3">
+            <span class="text-xs text-on-surface-faint whitespace-normal shrink-0">Resources a rule matches join the service on their own, alongside the ones you add by hand. A virtual tag rule only matches resources with per-resource cost rows.</span>
+            {rows.map((row) => (
+                <Rule index={row.index} rule={row.data} detail={detail} tags={tags} virtuals={virtuals} limit={serviceLimit(draft,"ruleValueMaxLength")} accounts={accounts} busy={busy}
+                    edit={(value: string) => { change(withItem(draft,"rules",row.index,value)) }} />
+            ))}
+            <button class="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-border px-3 py-3 text-sm text-on-surface-secondary hover:border-border-strong hover:text-on-surface disabled:opacity-50 shrink-0"
+                disabled={busy || rows.length >= serviceLimit(draft,"maxRules")}
+                onClick={() => { change(jsonSet(draft,"rules",addItem(jsonField(draft,"rules"),"{\"kind\":\"tag\"}"))) }}>
+                <icon name="plus" class="size-3.5" /><span>Add rule</span>
+            </button>
+        </div>
+    )
+}

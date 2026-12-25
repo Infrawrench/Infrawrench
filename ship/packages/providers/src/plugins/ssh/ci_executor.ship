@@ -1,0 +1,454 @@
+import { jsonValue, readJson } from "std/json"
+import { trim, split, join, startsWith, replace, toLower, toBase64, substring, len, indexOf } from "std/str"
+import { testPattern } from "std/regex"
+import { utf8, fromBase64 } from "std/bytes"
+import { floor, ceil, max } from "std/math"
+import { ClientReply, SshHostServices, replyError, replyJson, replyOk } from "@infrawrench/ship-plugin-base/types"
+
+func ciTag() string { return "infrawrench-ci" }
+func ciRunTag() string { return "infrawrench-ci-run" }
+func ciJobTag() string { return "infrawrench-ci-job" }
+func ciRoot() string { return "\"${HOME:-/tmp}/.infrawrench-ci\"" }
+func noSshMsg() string {
+    return "This Infrawrench host cannot open SSH sessions for plugins yet, so it cannot run CI jobs on an SSH host."
+}
+
+export func ciShellQuote(value: string) string {
+    return "'" + replace(value, "'", "'\\''") + "'"
+}
+
+func b64Index(ch: string) number {
+    return indexOf("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", ch)
+}
+
+func base64ToBytes(b64: string) number[] {
+    var out: number[] = []
+    n := len(b64)
+    var i = 0
+    for i + 3 < n {
+        c0 := b64Index(substring(b64, i, i + 1))
+        c1 := b64Index(substring(b64, i + 1, i + 2))
+        s2 := substring(b64, i + 2, i + 3)
+        s3 := substring(b64, i + 3, i + 4)
+        c2 := s2 == "=" ? 0 : b64Index(s2)
+        c3 := s3 == "=" ? 0 : b64Index(s3)
+        triple := c0 * 262144 + c1 * 4096 + c2 * 64 + c3
+        out.push(floor(triple / 65536) % 256)
+        if s2 != "=" { out.push(floor(triple / 256) % 256) }
+        if s3 != "=" { out.push(triple % 256) }
+        i = i + 4
+    }
+    return out
+}
+
+func xorLowByte(a: number, b: number) number {
+    high := floor(a / 256) * 256
+    var lo = a - high
+    var bb = b
+    var res = 0
+    var bit = 1
+    var k = 0
+    for k < 8 {
+        la := lo % 2
+        lb := bb % 2
+        if la != lb { res = res + bit }
+        lo = floor(lo / 2)
+        bb = floor(bb / 2)
+        bit = bit * 2
+        k = k + 1
+    }
+    return high + res
+}
+
+func hex4(v: number) string {
+    digits := "0123456789abcdef"
+    d3 := floor(v / 4096) % 16
+    d2 := floor(v / 256) % 16
+    d1 := floor(v / 16) % 16
+    d0 := v % 16
+    return substring(digits, d3, d3 + 1) + substring(digits, d2, d2 + 1) + substring(digits, d1, d1 + 1) + substring(digits, d0, d0 + 1)
+}
+
+func fnv64(text: string) string {
+    // 0xcbf29ce484222325 in four 16-bit limbs
+    var h3 = 52210
+    var h2 = 40164
+    var h1 = 33826
+    var h0 = 8997
+    for b in base64ToBytes(utf8(text).base64()) {
+        h0 = xorLowByte(h0, b)
+        // Multiply by 0x00000100000001b3 (p0=435, p2=256) mod 2^64
+        r0 := h0 * 435
+        c0 := floor(r0 / 65536)
+        n0 := r0 - c0 * 65536
+
+        r1 := h1 * 435 + c0
+        c1 := floor(r1 / 65536)
+        n1 := r1 - c1 * 65536
+
+        r2 := h2 * 435 + h0 * 256 + c1
+        c2 := floor(r2 / 65536)
+        n2 := r2 - c2 * 65536
+
+        r3 := h3 * 435 + h1 * 256 + c2
+        n3 := r3 - floor(r3 / 65536) * 65536
+
+        h0 = n0
+        h1 = n1
+        h2 = n2
+        h3 = n3
+    }
+    return hex4(h3) + hex4(h2) + hex4(h1) + hex4(h0)
+}
+
+func onlyHex(text: string) string {
+    var out = ""
+    for ch in split(toLower(text), "") {
+        if indexOf("0123456789abcdef", ch) >= 0 {
+            out = out + ch
+        }
+    }
+    return out
+}
+
+export func ciComputeKey(spec: Json) string {
+    tags := spec.get("tags")
+    hasJob := tags.get(ciJobTag()).present() && tags.get(ciJobTag()).kind() == "string"
+    job := hasJob ? tags.text(ciJobTag()) : ""
+    plain := onlyHex(job)
+    noDashes := replace(job, "-", "")
+    if job != "" && len(plain) >= 24 && len(plain) == len(noDashes) {
+        var sliced = len(plain) > 32 ? substring(plain, 0, 32) : plain
+        for len(sliced) < 32 {
+            sliced = sliced + "0"
+        }
+        return sliced
+    }
+    source := hasJob ? job : tags.text(ciRunTag()) + "\u0000" + spec.text("name")
+    return fnv64("a\u0000" + source) + fnv64("b\u0000" + source)
+}
+
+export func workName(spec: Json) string {
+    return "job-" + ciComputeKey(spec)
+}
+
+func isValidWorkName(name: string) bool {
+    return testPattern("^job-[A-Za-z0-9._-]+$", "", name)
+}
+
+func prelude(name: string) string[] {
+    return [
+        "set -u",
+        "umask 077",
+        "R=" + ciRoot(),
+        "W=\"$R/" + name + "\"",
+        "ours() {",
+        "  if [ -r \"/proc/$1/environ\" ]; then tr \"\\000\" \"\\n\" < \"/proc/$1/environ\" 2>/dev/null | grep -qxF \"IWCI_WORK=$W\";",
+        "  else ps -o args= -p \"$1\" 2>/dev/null | grep -qF \"$W\"; fi",
+        "}"
+    ]
+}
+
+export func startScript(spec: Json) string {
+    name := workName(spec)
+    seconds := max(60, ceil(spec.num("maxSeconds")))
+    session := join([
+        "sh \"$IWCI_WORK/bootstrap.sh\" & job=$!",
+        "( sleep \"$1\"; echo timeout > \"$IWCI_WORK/exit\"; kill -KILL 0 ) &",
+        "wait \"$job\"; echo \"$?\" > \"$IWCI_WORK/exit\"",
+        "kill -KILL 0"
+    ], "\n")
+    tags := spec.get("tags")
+    jobVal := tags.get(ciJobTag()).present() && tags.get(ciJobTag()).kind() == "string"
+        ? tags.text(ciJobTag())
+        : spec.text("name")
+    tagsJson := tags.kind() == "object" ? tags.encode() : "{}"
+    var scriptLines: string[] = []
+    for line in prelude(name) { scriptLines.push(line) }
+    scriptLines.push("need=\"\"")
+    scriptLines.push("for t in setsid curl bash tar gzip base64 mkdir kill; do command -v \"$t\" >/dev/null 2>&1 || need=\"$need $t\"; done")
+    scriptLines.push("if [ -n \"$need\" ]; then echo \"IWCI_MISSING$need\"; exit 0; fi")
+    scriptLines.push("if [ -d \"$W\" ]; then")
+    scriptLines.push("  if [ \"$(cat \"$W/job\" 2>/dev/null)\" = " + ciShellQuote(jobVal) + " ]; then echo \"IWCI_STARTED $(cat \"$W/pid\" 2>/dev/null)\"; exit 0; fi")
+    scriptLines.push("  echo \"IWCI_TAKEN\"; exit 0")
+    scriptLines.push("fi")
+    scriptLines.push("mkdir -p \"$W/home\" \"$W/tmp\" || { echo \"IWCI_NODIR\"; exit 0; }")
+    scriptLines.push("printf %s " + ciShellQuote(toBase64(tagsJson)) + " | base64 -d > \"$W/tags\"")
+    scriptLines.push("printf %s " + ciShellQuote(jobVal) + " > \"$W/job\"")
+    scriptLines.push("date -u +%Y-%m-%dT%H:%M:%SZ > \"$W/created\"")
+    scriptLines.push("printf %s " + ciShellQuote(toBase64(spec.text("bootstrap"))) + " | base64 -d > \"$W/bootstrap.sh\"")
+    scriptLines.push("cd \"$W\"")
+    scriptLines.push("IWCI_WORK=\"$W\" HOME=\"$W/home\" TMPDIR=\"$W/tmp\" setsid sh -c " + ciShellQuote(session) + " iwci " + seconds + " \"$W\" > \"$W/log\" 2>&1 < /dev/null &")
+    scriptLines.push("echo \"$!\" > \"$W/pid\"")
+    scriptLines.push("echo \"IWCI_STARTED $!\"")
+    scriptLines.push("")
+    return join(scriptLines, "\n")
+}
+
+export func statusScript(name: string) string {
+    var scriptLines: string[] = []
+    for line in prelude(name) { scriptLines.push(line) }
+    scriptLines.push("if [ ! -d \"$W\" ]; then echo \"IWCI_STATE gone\"; exit 0; fi")
+    scriptLines.push("if [ -f \"$W/exit\" ]; then echo \"IWCI_STATE stopped $(cat \"$W/exit\")\"; exit 0; fi")
+    scriptLines.push("P=$(cat \"$W/pid\" 2>/dev/null || true)")
+    scriptLines.push("if [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null && ours \"$P\"; then echo \"IWCI_STATE running\"; else echo \"IWCI_STATE stopped\"; fi")
+    scriptLines.push("")
+    return join(scriptLines, "\n")
+}
+
+export func teardownScript(name: string) string {
+    var scriptLines: string[] = []
+    for line in prelude(name) { scriptLines.push(line) }
+    scriptLines.push("if [ ! -d \"$W\" ]; then echo \"IWCI_REMOVED\"; exit 0; fi")
+    scriptLines.push("P=$(cat \"$W/pid\" 2>/dev/null || true)")
+    scriptLines.push("kill_ours() {")
+    scriptLines.push("  if [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null && ours \"$P\"; then kill \"-$1\" -- \"-$P\" 2>/dev/null || true; fi")
+    scriptLines.push("  if [ -d /proc ]; then")
+    scriptLines.push("    for d in /proc/[0-9]*; do")
+    scriptLines.push("      p=${d#/proc/}; [ \"$p\" = \"$$\" ] && continue")
+    scriptLines.push("      ours \"$p\" && kill \"-$1\" \"$p\" 2>/dev/null")
+    scriptLines.push("    done")
+    scriptLines.push("  fi")
+    scriptLines.push("  return 0")
+    scriptLines.push("}")
+    scriptLines.push("kill_ours TERM")
+    scriptLines.push("sleep 3")
+    scriptLines.push("kill_ours KILL")
+    scriptLines.push("rm -rf -- \"$W\"")
+    scriptLines.push("echo \"IWCI_REMOVED\"")
+    scriptLines.push("")
+    return join(scriptLines, "\n")
+}
+
+export func listScript() string {
+    return join([
+        "set -u",
+        "R=" + ciRoot(),
+        "[ -d \"$R\" ] || exit 0",
+        "for W in \"$R\"/job-*; do",
+        "  [ -d \"$W\" ] || continue",
+        "  live=0",
+        "  P=$(cat \"$W/pid\" 2>/dev/null || true)",
+        "  if [ ! -f \"$W/exit\" ] && [ -n \"$P\" ] && kill -0 \"$P\" 2>/dev/null; then live=1; fi",
+        "  printf \"IWCI_JOB %s %s %s %s\\n\" \"${W##*/}\" \"$live\" \"$(cat \"$W/created\" 2>/dev/null || echo -)\" \"$(base64 < \"$W/tags\" 2>/dev/null | tr -d \"\\n\" || true)\"",
+        "done",
+        ""
+    ], "\n")
+}
+
+export func preflightScript() string {
+    return join([
+        "set -u",
+        "R=" + ciRoot(),
+        "echo \"IWCI_OS $(uname -s 2>/dev/null || echo unknown)\"",
+        "for t in setsid curl bash tar gzip base64 mkdir kill; do command -v \"$t\" >/dev/null 2>&1 || echo \"IWCI_NO $t\"; done",
+        "if mkdir -p \"$R\" 2>/dev/null && [ -w \"$R\" ]; then echo \"IWCI_WRITABLE\"; fi",
+        ""
+    ], "\n")
+}
+
+func installHint(tool: string) string {
+    if tool == "setsid" { return "util-linux (apt-get install util-linux, or apk add util-linux)" }
+    if tool == "base64" || tool == "mkdir" { return "coreutils" }
+    if tool == "kill" { return "procps or coreutils" }
+    return tool
+}
+
+func matchedLines(output: string, prefix: string) string[][] {
+    var out: string[][] = []
+    prefixSpace := prefix + " "
+    for line in split(output, "\n") {
+        if startsWith(line, prefixSpace) || line == prefix {
+            parts := split(line, " ")
+            var rest: string[] = []
+            var i = 1
+            for i < parts.length {
+                rest.push(parts[i])
+                i = i + 1
+            }
+            out.push(rest)
+        }
+    }
+    return out
+}
+
+func handleOf(name: string, host: string) Json {
+    return Json {
+        id: name,
+        label: "ssh " + host + " " + name,
+        data: Json { name }
+    }
+}
+
+func nameOfHandle(handle: Json) string {
+    dataName := handle.get("data").text("name")
+    return dataName != "" ? dataName : handle.text("id")
+}
+
+export func runCiPreflight(ssh: SshHostServices, kind: string) ClientReply {
+    if kind != "host" {
+        return ClientReply.Err("An SSH connection runs CI jobs of kind `host`, not `" + kind + "`.", 0)
+    }
+    execFn := ssh.exec
+    if execFn == null {
+        return ClientReply.Ok(Json { ok: false, missing: [], problems: [noSshMsg()] })
+    }
+    res := execFn(preflightScript(), Json { timeoutMs: 30000 })
+    if !replyOk(res) {
+        return ClientReply.Ok(Json {
+            ok: false,
+            missing: [],
+            problems: ["Infrawrench could not run a command on the host: " + replyError(res)]
+        })
+    }
+    output := replyJson(res).asText()
+    var problems: string[] = []
+    osLines := matchedLines(output, "IWCI_OS")
+    os := osLines.length > 0 && osLines[0].length > 0 ? osLines[0][0] : "unknown"
+    if os != "Linux" {
+        problems.push("The host runs " + os + "; CI jobs need a Linux host.")
+    }
+    for row in matchedLines(output, "IWCI_NO") {
+        tool := row.length > 0 ? row[0] : ""
+        problems.push("The host has no " + tool + ". Install " + installHint(tool) + ".")
+    }
+    if matchedLines(output, "IWCI_WRITABLE").length == 0 {
+        problems.push("The connection's user cannot write its home directory, where each job gets a work directory (~/.infrawrench-ci).")
+    }
+    return ClientReply.Ok(Json { ok: problems.length == 0, missing: [], problems })
+}
+
+export func runCiStart(ssh: SshHostServices, host: string, spec: Json) ClientReply {
+    kind := spec.text("kind")
+    if kind != "host" {
+        return ClientReply.Err("An SSH connection runs CI jobs of kind `host`, not `" + kind + "`.", 0)
+    }
+    execFn := ssh.exec
+    if execFn == null {
+        return ClientReply.Err(noSshMsg(), 0)
+    }
+    if spec.text("machine") != "" || spec.text("image") != "" || spec.text("gpu") != "" {
+        return ClientReply.Err("A job on an SSH host runs on the host as it is: leave `cloud.machine`, `cloud.image` and `cloud.gpu` out.", 0)
+    }
+    name := workName(spec)
+    res := execFn(startScript(spec), Json { timeoutMs: 60000 })
+    if !replyOk(res) {
+        return ClientReply.Err("The host refused the job: " + replyError(res), 0)
+    }
+    output := replyJson(res).asText()
+    missingLines := matchedLines(output, "IWCI_MISSING")
+    if missingLines.length > 0 {
+        return ClientReply.Err("The host has no " + join(missingLines[0], ", ") + ".", 0)
+    }
+    if matchedLines(output, "IWCI_TAKEN").length > 0 {
+        return ClientReply.Err("A work directory " + name + " on the host belongs to another job.", 0)
+    }
+    if matchedLines(output, "IWCI_STARTED").length == 0 {
+        trimmed := trim(output)
+        snippet := len(trimmed) > 500 ? substring(trimmed, 0, 500) : trimmed
+        return ClientReply.Err("The host did not start the job: " + snippet, 0)
+    }
+    return ClientReply.Ok(handleOf(name, host))
+}
+
+export func runCiStatus(ssh: SshHostServices, handle: Json) ClientReply {
+    execFn := ssh.exec
+    if execFn == null {
+        return ClientReply.Err(noSshMsg(), 0)
+    }
+    name := nameOfHandle(handle)
+    if !isValidWorkName(name) {
+        return ClientReply.Err("Not a CI work directory: " + name, 0)
+    }
+    res := execFn(statusScript(name), Json { timeoutMs: 30000 })
+    if !replyOk(res) {
+        return res
+    }
+    output := replyJson(res).asText()
+    stateLines := matchedLines(output, "IWCI_STATE")
+    state := stateLines.length > 0 && stateLines[0].length > 0 ? stateLines[0][0] : ""
+    detail := stateLines.length > 0 && stateLines[0].length > 1 ? stateLines[0][1] : ""
+    if state == "gone" { return ClientReply.Ok(Json { state: "gone" }) }
+    if state == "running" { return ClientReply.Ok(Json { state: "running" }) }
+    if state == "stopped" {
+        text := detail == "timeout" ? "timed out" : (detail != "" ? "exit code " + detail : "")
+        if text != "" { return ClientReply.Ok(Json { state: "stopped", detail: text }) }
+        return ClientReply.Ok(Json { state: "stopped" })
+    }
+    trimmed := trim(output)
+    snippet := len(trimmed) > 500 ? substring(trimmed, 0, 500) : trimmed
+    return ClientReply.Err("The host gave no state for the job: " + snippet, 0)
+}
+
+export func runCiTeardown(ssh: SshHostServices, handle: Json) ClientReply {
+    execFn := ssh.exec
+    if execFn == null {
+        return ClientReply.Err(noSshMsg(), 0)
+    }
+    name := nameOfHandle(handle)
+    if !isValidWorkName(name) {
+        return ClientReply.Err("Not a CI work directory: " + name, 0)
+    }
+    res := execFn(teardownScript(name), Json { timeoutMs: 60000 })
+    if !replyOk(res) {
+        return res
+    }
+    output := replyJson(res).asText()
+    if matchedLines(output, "IWCI_REMOVED").length == 0 {
+        trimmed := trim(output)
+        snippet := len(trimmed) > 500 ? substring(trimmed, 0, 500) : trimmed
+        return ClientReply.Err("The host did not confirm the job was removed: " + snippet, 0)
+    }
+    return ClientReply.Void
+}
+
+export func runCiListTagged(ssh: SshHostServices, host: string, tagKey: string) ClientReply {
+    execFn := ssh.exec
+    if execFn == null {
+        return ClientReply.Err(noSshMsg(), 0)
+    }
+    res := execFn(listScript(), Json { timeoutMs: 60000 })
+    if !replyOk(res) {
+        return res
+    }
+    output := replyJson(res).asText()
+    var out: Json[] = []
+    for row in matchedLines(output, "IWCI_JOB") {
+        name := row.length > 0 ? row[0] : ""
+        live := row.length > 1 ? row[1] : "0"
+        created := row.length > 2 ? row[2] : "-"
+        encoded := row.length > 3 ? row[3] : ""
+        if !isValidWorkName(name) { continue }
+
+        var tags = Json {}
+        var decodedOk = false
+        if encoded != "" {
+            decodedBytes := fromBase64(encoded)
+            if decodedBytes.present() {
+                parsed := readJson(decodedBytes.text())
+                if parsed.kind() == "object" {
+                    decodedOk = true
+                    for k in parsed.keys() {
+                        if parsed.get(k).kind() == "string" {
+                            tags = tags.set(k, jsonValue(parsed.text(k)))
+                        }
+                    }
+                }
+            }
+        }
+        if !decodedOk {
+            tags = Json { "infrawrench-ci": "" }
+        }
+        if tagKey != ciTag() && !tags.get(tagKey).present() { continue }
+        var entry = Json {
+            handle: handleOf(name, host),
+            tags,
+            live: live == "1"
+        }
+        if created != "-" && created != "" {
+            entry = entry.set("createdAt", jsonValue(created))
+        }
+        out.push(entry)
+    }
+    return ClientReply.Ok(jsonValue(out))
+}

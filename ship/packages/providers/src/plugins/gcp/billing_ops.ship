@@ -1,0 +1,679 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue, readJson } from "std/json"
+import {
+    trim, split, join, len, substring, indexOf,
+    startsWith, endsWith, contains, replace, toLower, stripPrefix
+} from "std/str"
+import { max, round, fixed, finite, parseNumber } from "std/math"
+import { isoFromMillis, isoMillis } from "std/time"
+import { encodeUrlComponent } from "std/url"
+import { testPattern } from "std/regex"
+import { includes, sorted } from "std/collections"
+import {
+    normalizeVulnerabilitySeverity, normalizeVulnerabilityFindings
+} from "@infrawrench/ship-plugin-base"
+import { gcpGet, lastSegment, parseNumOr } from "./api"
+
+// ===========================================================================
+// 1. Committed-Use Discounts
+// ===========================================================================
+
+export func normalizeGcpCommitmentStatus(raw: string) string {
+    if raw == "ACTIVE" { return "active" }
+    if raw == "NOT_YET_ACTIVE" { return "queued" }
+    return "expired"
+}
+
+func planTermDays(plan: string) number {
+    if plan == "TWELVE_MONTH" { return 365 }
+    if plan == "THIRTY_SIX_MONTH" { return 1095 }
+    return 0
+}
+
+func unitLabel(res: Json) string {
+    t := res.text("type")
+    if t == "ACCELERATOR" && res.text("acceleratorType") != "" {
+        return "ACCELERATOR (" + lastSegment(res.text("acceleratorType")) + ")"
+    }
+    if t == "MEMORY" { return "MEMORY_MB" }
+    if t == "LOCAL_SSD" { return "LOCAL_SSD_GB" }
+    return t != "" ? t : "UNIT"
+}
+
+export func mapGcpCommitment(commitment: Json, scopeRegion: string) Json {
+    id := commitment.text("name") != "" ? commitment.text("name") : commitment.text("id")
+    if id == "" { return jsonValue(null) }
+    regFromField := commitment.text("region") != "" ? lastSegment(commitment.text("region")) : ""
+    region := regFromField != "" ? regFromField : scopeRegion
+    termDays := planTermDays(commitment.text("plan"))
+
+    var units: Json[] = []
+    for r in commitment.rows("resources") {
+        amt := parseNumOr(r.text("amount"), r.get("amount").kind() == "number" ? r.num("amount") : 0)
+        if finite(amt) && amt > 0 {
+            units.push(Json { unit: unitLabel(r), amount: amt })
+        }
+    }
+
+    cType := commitment.text("type")
+    label := cType != "" ? "Committed use: " + cType : "Committed use discount"
+    desc := commitment.text("description") != "" ? label + " (" + commitment.text("description") + ")" : label
+    var rec = Json {
+        id,
+        kind: "committed_use",
+        description: desc,
+        startDate: commitment.text("startTimestamp"),
+        state: normalizeGcpCommitmentStatus(commitment.text("status"))
+    }
+    if region != "" { rec = rec.set("region", jsonValue(region)) }
+    if commitment.text("endTimestamp") != "" { rec = rec.set("endDate", jsonValue(commitment.text("endTimestamp"))) }
+    if termDays > 0 { rec = rec.set("termDays", jsonValue(termDays)) }
+    if units.length > 0 { rec = rec.set("unitCommitments", jsonValue(units)) }
+    return rec
+}
+
+export func fetchGcpCommitments(ctx: Json, httpService: HttpHostServices) Json {
+    project := ctx.text("project")
+    var records: Json[] = []
+    var pageToken = ""
+    for true {
+        var url = "https://compute.googleapis.com/compute/v1/projects/" + project + "/aggregated/commitments"
+        if pageToken != "" { url = url + "?pageToken=" + encodeUrlComponent(pageToken) }
+        res := gcpGet(ctx, httpService, url)
+        if !res.flag("ok") { return res }
+        page := res.get("data")
+        itemsObj := page.get("items")
+        if itemsObj.kind() == "object" {
+            for scope in itemsObj.keys() {
+                entry := itemsObj.get(scope)
+                if entry.get("warning").text("code") == "UNREACHABLE" {
+                    return Json { ok: false, status: 503, error: "Compute Engine could not reach " + scope + " to list its commitments." }
+                }
+                scopeRegion := startsWith(scope, "regions/") ? stripPrefix(scope, "regions/") : ""
+                for c in entry.rows("commitments") {
+                    rec := mapGcpCommitment(c, scopeRegion)
+                    if rec.kind() == "object" { records.push(rec) }
+                }
+            }
+        }
+        pageToken = page.text("nextPageToken")
+        if pageToken == "" { break }
+    }
+    return Json { ok: true, commitments: records }
+}
+
+// ===========================================================================
+// 2. Compute Engine Quotas
+// ===========================================================================
+
+const QUOTA_INCREASE_URL = "https://console.cloud.google.com/iam-admin/quotas"
+const MAX_REGION_PAGES = 10
+
+func quotaMetricLabels() Json {
+    return Json {
+        CPUS: "CPUs",
+        CPUS_ALL_REGIONS: "CPUs (all regions)",
+        DISKS_TOTAL_GB: "Persistent disk total",
+        SSD_TOTAL_GB: "SSD persistent disk total",
+        LOCAL_SSD_TOTAL_GB: "Local SSD total",
+        IN_USE_ADDRESSES: "In-use IP addresses",
+        STATIC_ADDRESSES: "Static IP addresses",
+        INSTANCES: "VM instances",
+        INSTANCE_GROUPS: "Instance groups",
+        INSTANCE_TEMPLATES: "Instance templates",
+        SUBNETWORKS: "Subnetworks",
+        NETWORKS: "VPC networks",
+        FIREWALLS: "Firewall rules",
+        ROUTES: "Routes",
+        IMAGES: "Images",
+        SNAPSHOTS: "Snapshots",
+        FORWARDING_RULES: "Forwarding rules",
+        BACKEND_SERVICES: "Backend services",
+        HEALTH_CHECKS: "Health checks",
+        URL_MAPS: "URL maps",
+        SSL_CERTIFICATES: "SSL certificates",
+        PREEMPTIBLE_CPUS: "Preemptible CPUs",
+        GPUS_ALL_REGIONS: "GPUs (all regions)"
+    }
+}
+
+export func quotaMetricLabel(metric: string) string {
+    labels := quotaMetricLabels()
+    if labels.get(metric).kind() == "string" {
+        return labels.text(metric)
+    }
+    return join(split(metric, "_"), " ")
+}
+
+func unitForQuotaMetric(metric: string) string {
+    if endsWith(metric, "_GB") { return "GB" }
+    if metric == "CPUS" || endsWith(metric, "_CPUS") { return "vCPUs" }
+    if endsWith(metric, "_GPUS") { return "GPUs" }
+    return ""
+}
+
+export func toQuotaReading(quota: Json, region: string) Json {
+    metric := quota.text("metric")
+    if metric == "" { return jsonValue(null) }
+    if quota.get("limit").kind() != "number" || quota.get("usage").kind() != "number" { return jsonValue(null) }
+    limit := quota.num("limit")
+    usage := quota.num("usage")
+    if !finite(limit) || limit <= 0 || usage <= 0 { return jsonValue(null) }
+    unit := unitForQuotaMetric(metric)
+    var out = Json {
+        id: region != "" ? "compute/" + metric + "/" + region : "compute/" + metric,
+        service: "compute",
+        name: quotaMetricLabel(metric),
+        limit,
+        used: usage,
+        adjustable: true,
+        docsUrl: QUOTA_INCREASE_URL
+    }
+    if region != "" { out = out.set("region", jsonValue(region)) }
+    if unit != "" { out = out.set("unit", jsonValue(unit)) }
+    return out
+}
+
+export func fetchGcpQuotas(ctx: Json, httpService: HttpHostServices) Json {
+    project := ctx.text("project")
+    base := "https://compute.googleapis.com/compute/v1/projects/" + project
+    projRes := gcpGet(ctx, httpService, base)
+    if !projRes.flag("ok") { return projRes }
+    projData := projRes.get("data")
+    projQuotas := projData.rows("quotas")
+
+    var readings: Json[] = []
+    for q in projQuotas {
+        r := toQuotaReading(q, "")
+        if r.kind() == "object" { readings.push(r) }
+    }
+
+    var pageToken = ""
+    var page = 0
+    for page < MAX_REGION_PAGES {
+        var url = base + "/regions?maxResults=100"
+        if pageToken != "" { url = url + "&pageToken=" + encodeUrlComponent(pageToken) }
+        regRes := gcpGet(ctx, httpService, url)
+        if !regRes.flag("ok") { return regRes }
+        data := regRes.get("data")
+        for reg in data.rows("items") {
+            rName := reg.text("name")
+            if rName == "" { continue }
+            st := reg.text("status")
+            if st != "" && st != "UP" { continue }
+            for q in reg.rows("quotas") {
+                r := toQuotaReading(q, rName)
+                if r.kind() == "object" { readings.push(r) }
+            }
+        }
+        pageToken = data.text("nextPageToken")
+        if pageToken == "" { break }
+        if page == MAX_REGION_PAGES - 1 {
+            return Json { ok: false, error: "Compute Engine regions quota list truncated after " + MAX_REGION_PAGES + " pages" }
+        }
+        page = page + 1
+    }
+
+    if readings.length == 0 && projQuotas.length == 0 {
+        return Json {
+            ok: false,
+            error: "The Compute Engine API returned no quotas for project \"" + project + "\". Enable compute.googleapis.com on the project and grant the service account roles/compute.viewer."
+        }
+    }
+
+    return Json { ok: true, quotas: readings }
+}
+
+// ===========================================================================
+// 3. Artifact Analysis Vulnerability Findings
+// ===========================================================================
+
+const MAX_OCCURRENCE_PAGES = 50
+const OCCURRENCE_PAGE_SIZE = 1000
+const SCANNING_SERVICE = "containerscanning.googleapis.com"
+const ANALYSIS_SERVICE = "containeranalysis.googleapis.com"
+
+export func versionString(v: Json) string {
+    if v.kind() != "object" { return "" }
+    kind := v.text("kind")
+    if kind != "" && kind != "NORMAL" { return "" }
+    if v.text("fullName") != "" { return v.text("fullName") }
+    name := v.text("name")
+    if name == "" { return "" }
+    epoch := v.get("epoch").kind() == "number" && v.num("epoch") != 0 ? "" + v.num("epoch") + ":" : ""
+    base := epoch + name
+    rev := v.text("revision")
+    return rev != "" ? base + "-" + rev : base
+}
+
+export func artifactFromResourceUri(uri: string) Json {
+    var bare = trim(uri)
+    if startsWith(bare, "https://") { bare = stripPrefix(bare, "https://") }
+    if startsWith(bare, "http://") { bare = stripPrefix(bare, "http://") }
+    if bare == "" { return jsonValue(null) }
+    at := indexOf(bare, "@sha256:")
+    if at > 0 {
+        return Json {
+            kind: "image",
+            name: substring(bare, 0, at),
+            digest: substring(bare, at + 1, len(bare))
+        }
+    }
+    return Json { kind: "package", name: bare }
+}
+
+func cleanSeverity(raw: string) string {
+    return raw != "" && raw != "SEVERITY_UNSPECIFIED" ? raw : ""
+}
+
+export func occurrenceToFindings(occ: Json) Json[] {
+    vuln := occ.get("vulnerability")
+    occName := occ.text("name")
+    resUri := occ.text("resourceUri")
+    if vuln.kind() != "object" || occName == "" || resUri == "" { return [] }
+    vexState := vuln.get("vexAssessment").text("state")
+    if vexState == "NOT_AFFECTED" || vexState == "FIXED" { return [] }
+    artifact := artifactFromResourceUri(resUri)
+    advisoryId := lastSegment(occ.text("noteName"))
+    if artifact.kind() != "object" || advisoryId == "" { return [] }
+
+    hasCvss := vuln.get("cvssScore").kind() == "number" && vuln.num("cvssScore") > 0
+    cvssScore := hasCvss ? vuln.num("cvssScore") : 0
+    var url = ""
+    for u in vuln.rows("relatedUrls") {
+        if u.text("url") != "" {
+            url = u.text("url")
+            break
+        }
+    }
+    exploited := vuln.get("risk").get("cisaKev").kind() == "object"
+
+    makeBase := (id: string, sevRaw: string) => {
+        var f = Json {
+            id,
+            advisoryId,
+            artifact,
+            severity: normalizeVulnerabilitySeverity(sevRaw)
+        }
+        if vuln.text("shortDescription") != "" { f = f.set("title", jsonValue(vuln.text("shortDescription"))) }
+        if hasCvss { f = f.set("cvssScore", jsonValue(cvssScore)) }
+        if exploited { f = f.set("exploitAvailable", jsonValue(true)) }
+        if occ.text("createTime") != "" { f = f.set("firstSeenAt", jsonValue(occ.text("createTime"))) }
+        if occ.text("updateTime") != "" { f = f.set("lastSeenAt", jsonValue(occ.text("updateTime"))) }
+        if url != "" { f = f.set("url", jsonValue(url)) }
+        return f
+    }
+
+    vulnSev := cleanSeverity(vuln.text("effectiveSeverity")) != ""
+        ? cleanSeverity(vuln.text("effectiveSeverity"))
+        : cleanSeverity(vuln.text("severity"))
+
+    issues := vuln.rows("packageIssue")
+    if issues.length == 0 {
+        var f = makeBase(occName, vulnSev)
+        if vuln.get("fixAvailable").kind() == "boolean" {
+            f = f.set("fixAvailable", jsonValue(vuln.flag("fixAvailable")))
+        }
+        return [f]
+    }
+
+    var out: Json[] = []
+    for issue in issues {
+        installed := versionString(issue.get("affectedVersion"))
+        fixedVer := versionString(issue.get("fixedVersion"))
+        pkg := issue.text("affectedPackage")
+        fId := issues.length == 1 ? occName : occName + "#" + pkg + "@" + installed
+        issSev := cleanSeverity(issue.text("effectiveSeverity")) != ""
+            ? cleanSeverity(issue.text("effectiveSeverity"))
+            : vulnSev
+        var f = makeBase(fId, issSev)
+        if pkg != "" { f = f.set("packageName", jsonValue(pkg)) }
+        if issue.text("packageType") != "" { f = f.set("packageEcosystem", jsonValue(toLower(issue.text("packageType")))) }
+        if installed != "" { f = f.set("installedVersion", jsonValue(installed)) }
+        if fixedVer != "" { f = f.set("fixedVersion", jsonValue(fixedVer)) }
+        if issue.get("fixAvailable").kind() == "boolean" {
+            f = f.set("fixAvailable", jsonValue(issue.flag("fixAvailable")))
+        } else if issue.get("fixedVersion").text("kind") == "MAXIMUM" {
+            f = f.set("fixAvailable", jsonValue(false))
+        } else if issues.length == 1 && vuln.get("fixAvailable").kind() == "boolean" {
+            f = f.set("fixAvailable", jsonValue(vuln.flag("fixAvailable")))
+        }
+        out.push(f)
+    }
+    return out
+}
+
+export func fetchGcpVulnerabilityFindings(ctx: Json, httpService: HttpHostServices) Json {
+    project := ctx.text("project")
+    encProj := encodeUrlComponent(project)
+    var findings: Json[] = []
+    var pageToken = ""
+    var page = 0
+    for page < MAX_OCCURRENCE_PAGES {
+        var url = "https://containeranalysis.googleapis.com/v1/projects/" + encProj + "/occurrences?filter=" +
+            encodeUrlComponent("kind=\"VULNERABILITY\"") + "&pageSize=" + OCCURRENCE_PAGE_SIZE
+        if pageToken != "" { url = url + "&pageToken=" + encodeUrlComponent(pageToken) }
+        res := gcpGet(ctx, httpService, url)
+        if !res.flag("ok") {
+            if res.num("status") == 403 {
+                msg := res.text("error")
+                if contains(msg, ANALYSIS_SERVICE) && contains(msg, "not enabled") {
+                    return Json {
+                        ok: false,
+                        error: "The Container Analysis API is not enabled for project \"" + project + "\". Enable " + ANALYSIS_SERVICE + " and " + SCANNING_SERVICE + " to read Artifact Analysis findings."
+                    }
+                }
+                return Json {
+                    ok: false,
+                    error: "The service account cannot list Artifact Analysis occurrences in project \"" + project + "\". Grant it roles/containeranalysis.occurrences.viewer."
+                }
+            }
+            return res
+        }
+        data := res.get("data")
+        for occ in data.rows("occurrences") {
+            kind := occ.text("kind")
+            if kind != "" && kind != "VULNERABILITY" { continue }
+            for f in occurrenceToFindings(occ) {
+                findings.push(f)
+            }
+        }
+        pageToken = data.text("nextPageToken")
+        if pageToken == "" { break }
+        if page == MAX_OCCURRENCE_PAGES - 1 {
+            return Json { ok: false, error: "Artifact Analysis occurrences list truncated after " + MAX_OCCURRENCE_PAGES + " pages" }
+        }
+        page = page + 1
+    }
+
+    if findings.length == 0 {
+        svcRes := gcpGet(ctx, httpService, "https://serviceusage.googleapis.com/v1/projects/" + encProj + "/services/" + SCANNING_SERVICE)
+        if svcRes.flag("ok") && svcRes.get("data").text("state") == "DISABLED" {
+            return Json {
+                ok: false,
+                error: "The Container Scanning API is not enabled for project \"" + project + "\", so Artifact Analysis is not scanning its images. Enable " + SCANNING_SERVICE + "."
+            }
+        }
+    }
+
+    return Json { ok: true, findings: normalizeVulnerabilityFindings(findings) }
+}
+
+// ===========================================================================
+// 4. Metric-based Idle Findings (GKE clusters + Cloud NAT gateways)
+// ===========================================================================
+
+const DAY_SECONDS = 86400
+const MAX_SERIES_PAGES = 20
+const ONE_MB = 1000000
+const GKE_MANAGEMENT_FEE_HOURLY_USD = 0.1
+const HOURS_PER_MONTH_IDLE = 730
+
+export func isSystemNamespace(ns: string) bool {
+    return ns == "kube-system" || ns == "kube-public" || ns == "kube-node-lease" ||
+        startsWith(ns, "gke-") || startsWith(ns, "gmp-")
+}
+
+export func requiredCoverage(lookbackDays: number) number {
+    return max(1, lookbackDays - 2)
+}
+
+func quoteFilter(value: string) string {
+    s1 := replace(value, "\\", "\\\\")
+    s2 := replace(s1, "\"", "\\\"")
+    return "\"" + s2 + "\""
+}
+
+func fmtIdleBytes(n: number) string {
+    if n < 1000 { return "" + round(n) + " B" }
+    if n < ONE_MB { return fixed(n / 1000, 1) + " KB" }
+    return fixed(n / ONE_MB, 1) + " MB"
+}
+
+func readDailySeries(
+    ctx: Json,
+    httpService: HttpHostServices,
+    metricType: string,
+    filters: string[],
+    aligner: string,
+    reducer: string,
+    groupBy: string[],
+    startIso: string,
+    endIso: string
+) Json {
+    project := ctx.text("project")
+    var out: Json[] = []
+    var pageToken = ""
+    var page = 0
+    for page < MAX_SERIES_PAGES {
+        var filterParts = ["metric.type=\"" + metricType + "\""]
+        for flt in filters { filterParts.push(flt) }
+        var url = "https://monitoring.googleapis.com/v3/projects/" + project + "/timeSeries?filter=" +
+            encodeUrlComponent(join(filterParts, " AND ")) +
+            "&interval.startTime=" + encodeUrlComponent(startIso) +
+            "&interval.endTime=" + encodeUrlComponent(endIso) +
+            "&aggregation.alignmentPeriod=" + DAY_SECONDS + "s" +
+            "&aggregation.perSeriesAligner=" + encodeUrlComponent(aligner) +
+            "&aggregation.crossSeriesReducer=" + encodeUrlComponent(reducer)
+        for gb in groupBy {
+            url = url + "&aggregation.groupByFields=" + encodeUrlComponent(gb)
+        }
+        if pageToken != "" { url = url + "&pageToken=" + encodeUrlComponent(pageToken) }
+        res := gcpGet(ctx, httpService, url)
+        if !res.flag("ok") {
+            msg := res.text("error")
+            if testPattern("\\b403\\b|PERMISSION_DENIED", "", msg) && !testPattern("SERVICE_DISABLED|has not been used", "", msg) {
+                return Json {
+                    ok: false,
+                    error: "Cloud Monitoring denied timeSeries.list in " + project + ": grant monitoring.timeSeries.list (roles/monitoring.viewer)."
+                }
+            }
+            return res
+        }
+        data := res.get("data")
+        for series in data.rows("timeSeries") {
+            var pts: Json[] = []
+            for p in series.rows("points") {
+                endT := p.get("interval").text("endTime")
+                tMs := isoMillis(endT)
+                valObj := p.get("value")
+                var v = 0
+                var hasV = false
+                if valObj.get("doubleValue").kind() == "number" {
+                    v = valObj.num("doubleValue")
+                    hasV = finite(v)
+                } else if valObj.get("int64Value").present() {
+                    v = parseNumber(valObj.text("int64Value"))
+                    hasV = finite(v)
+                }
+                if hasV { pts.push(Json { t: tMs, v }) }
+            }
+            sortedPts := sorted(pts, (a: Json, b: Json) => a.num("t") < b.num("t") ? -1 : (a.num("t") > b.num("t") ? 1 : 0))
+            var vals: number[] = []
+            for sp in sortedPts { vals.push(sp.num("v")) }
+
+            var labels = Json {}
+            resLbls := series.get("resource").get("labels")
+            if resLbls.kind() == "object" {
+                for k in resLbls.keys() { labels = labels.set(k, jsonValue(resLbls.text(k))) }
+            }
+            metLbls := series.get("metric").get("labels")
+            if metLbls.kind() == "object" {
+                for k in metLbls.keys() { labels = labels.set(k, jsonValue(metLbls.text(k))) }
+            }
+            out.push(Json { labels, values: vals })
+        }
+        pageToken = data.text("nextPageToken")
+        if pageToken == "" { return Json { ok: true, series: out } }
+        page = page + 1
+    }
+    return Json { ok: false, error: "Cloud Monitoring timeSeries list truncated after " + MAX_SERIES_PAGES + " pages" }
+}
+
+func makeEvidence(metric: string, label: string, statistic: string, value: number, unit: string, hasThreshold: bool, threshold: number) Json {
+    var out = Json { metric, label, statistic, value, unit }
+    if hasThreshold {
+        out = out.set("threshold", jsonValue(threshold))
+        out = out.set("comparison", jsonValue("atMost"))
+    }
+    return out
+}
+
+func roundTo(n: number, digits: number) number {
+    return readJson(fixed(n, digits)).asNum()
+}
+
+export func fetchGcpIdleFindings(
+    ctx: Json,
+    httpService: HttpHostServices,
+    request: Json,
+    estimateGkeMonthly: (fields: Json) => number
+) Json {
+    lookbackDays := request.num("lookbackDays")
+    endRaw := request.text("windowEnd")
+    endDay := len(endRaw) >= 10 ? substring(endRaw, 0, 10) : substring(isoFromMillis(0), 0, 10)
+    endMs := isoMillis(endDay + "T00:00:00Z")
+    startMs := endMs - lookbackDays * DAY_SECONDS * 1000
+    startIso := isoFromMillis(startMs)
+    endIso := isoFromMillis(endMs)
+    rules := request.get("rules")
+
+    var findings: Json[] = []
+    for resource in request.rows("resources") {
+        rtId := resource.text("resourceTypeId")
+        fields := resource.get("fields")
+        var verdict = jsonValue(null)
+        var ruleId = ""
+
+        if rtId == "gke-cluster" && rules.get("gke-cluster").kind() == "object" {
+            ruleId = "gke-cluster"
+            thresholds := rules.get("gke-cluster").get("thresholds")
+            name := fields.text("name") != "" ? fields.text("name") : resource.text("externalId")
+            location := fields.text("location")
+            status := fields.text("status") != "" ? fields.text("status") : "RUNNING"
+            if name != "" && status == "RUNNING" {
+                var scope = ["resource.labels.cluster_name=" + quoteFilter(name)]
+                if location != "" { scope.push("resource.labels.location=" + quoteFilter(location)) }
+                var nodeFilters = ["resource.type=\"k8s_node\""]
+                var contFilters = ["resource.type=\"k8s_container\""]
+                for s in scope {
+                    nodeFilters.push(s)
+                    contFilters.push(s)
+                }
+                nodesRes := readDailySeries(ctx, httpService, "kubernetes.io/node/cpu/allocatable_utilization", nodeFilters, "ALIGN_MEAN", "REDUCE_MEAN", [], startIso, endIso)
+                if !nodesRes.flag("ok") { return nodesRes }
+                nsRes := readDailySeries(ctx, httpService, "kubernetes.io/container/cpu/core_usage_time", contFilters, "ALIGN_RATE", "REDUCE_SUM", ["resource.labels.namespace_name"], startIso, endIso)
+                if !nsRes.flag("ok") { return nsRes }
+
+                nodesList := nodesRes.rows("series")
+                var nodeDays: Json[] = []
+                if nodesList.length > 0 { nodeDays = nodesList[0].rows("values") }
+                if nodeDays.length >= requiredCoverage(lookbackDays) {
+                    var nodeSum = 0
+                    for nd in nodeDays { nodeSum = nodeSum + nd.asNum() }
+                    nodeCpuPercent := (nodeSum / nodeDays.length) * 100
+
+                    var workloadCount = 0
+                    var workloadCores = 0
+                    for s in nsRes.rows("series") {
+                        vals := s.rows("values")
+                        nsName := s.get("labels").text("namespace_name")
+                        if vals.length > 0 && !isSystemNamespace(nsName) {
+                            workloadCount = workloadCount + 1
+                            for v in vals { workloadCores = workloadCores + v.asNum() }
+                        }
+                    }
+                    maxNs := thresholds.get("maxWorkloadNamespaces").kind() == "number" ? thresholds.num("maxWorkloadNamespaces") : 0
+                    maxCpu := thresholds.get("maxNodeCpuPercent").kind() == "number" ? thresholds.num("maxNodeCpuPercent") : 2
+                    noWorkloads := workloadCount <= maxNs
+                    quietNodes := nodeCpuPercent <= maxCpu
+                    if noWorkloads || quietNodes {
+                        cpuText := "" + roundTo(nodeCpuPercent, 2) + "%"
+                        reason := noWorkloads
+                            ? ((workloadCount == 0 ? "No workloads" : "Workloads in only " + workloadCount + " namespace(s)") +
+                                " outside GKE's own namespaces over " + lookbackDays + " days; nodes averaged " + cpuText + " CPU")
+                            : ("Nodes averaged " + cpuText + " CPU over " + lookbackDays + " days")
+                        verdict = Json {
+                            reason,
+                            evidence: [
+                                makeEvidence("kubernetes.io/container/cpu/core_usage_time", "Namespaces with workloads", "count", workloadCount, "count", true, maxNs),
+                                makeEvidence("kubernetes.io/node/cpu/allocatable_utilization", "Average node CPU", "average", roundTo(nodeCpuPercent, 3), "percent", true, maxCpu),
+                                makeEvidence("kubernetes.io/container/cpu/core_usage_time", "Workload CPU core-days", "sum", roundTo(workloadCores, 3), "count", false, 0)
+                            ]
+                        }
+                    }
+                }
+            }
+        } else if rtId == "cloud-nat" && rules.get("cloud-nat").kind() == "object" {
+            ruleId = "cloud-nat"
+            thresholds := rules.get("cloud-nat").get("thresholds")
+            name := fields.text("name")
+            region := fields.text("region")
+            if name != "" && region != "" {
+                scope := [
+                    "resource.type=\"nat_gateway\"",
+                    "resource.labels.gateway_name=" + quoteFilter(name),
+                    "resource.labels.region=" + quoteFilter(region)
+                ]
+                portsRes := readDailySeries(ctx, httpService, "router.googleapis.com/nat/allocated_ports", scope, "ALIGN_MAX", "REDUCE_SUM", [], startIso, endIso)
+                if !portsRes.flag("ok") { return portsRes }
+                sentRes := readDailySeries(ctx, httpService, "router.googleapis.com/nat/sent_bytes_count", scope, "ALIGN_SUM", "REDUCE_SUM", [], startIso, endIso)
+                if !sentRes.flag("ok") { return sentRes }
+
+                portsList := portsRes.rows("series")
+                var portDays: Json[] = []
+                if portsList.length > 0 { portDays = portsList[0].rows("values") }
+                if portDays.length >= requiredCoverage(lookbackDays) {
+                    sentList := sentRes.rows("series")
+                    var bytesSent = 0
+                    if sentList.length > 0 {
+                        for sv in sentList[0].rows("values") { bytesSent = bytesSent + sv.asNum() }
+                    }
+                    maxBytes := thresholds.get("maxSentBytes").kind() == "number" ? thresholds.num("maxSentBytes") : ONE_MB
+                    if bytesSent <= maxBytes {
+                        var peakPorts = 0
+                        for pv in portDays {
+                            if pv.asNum() > peakPorts { peakPorts = pv.asNum() }
+                        }
+                        verdict = Json {
+                            reason: "Sent " + fmtIdleBytes(bytesSent) + " over " + lookbackDays + " days while holding NAT ports for its VMs",
+                            evidence: [
+                                makeEvidence("router.googleapis.com/nat/sent_bytes_count", "Bytes sent", "sum", bytesSent, "bytes", true, maxBytes),
+                                makeEvidence("router.googleapis.com/nat/allocated_ports", "Peak ports allocated", "max", peakPorts, "count", false, 0)
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+
+        if verdict.kind() != "object" { continue }
+        var estimate = jsonValue(null)
+        if ruleId == "gke-cluster" {
+            fee := GKE_MANAGEMENT_FEE_HOURLY_USD * HOURS_PER_MONTH_IDLE
+            nodes := estimateGkeMonthly(fields)
+            note := nodes > 0
+                ? "Management fee plus the first node pool's nodes and boot disks. One zonal or Autopilot cluster per billing account is covered by the free-tier credit."
+                : "Management fee only; one zonal or Autopilot cluster per billing account is covered by the free-tier credit."
+            estimate = Json {
+                monthlyAmount: round((fee + nodes) * 100) / 100,
+                currency: "USD",
+                basis: "list-price",
+                note
+            }
+        }
+        subj := resource.text("externalId") != "" ? resource.text("externalId") : resource.text("id")
+        findings.push(Json {
+            ruleId,
+            subjectKey: subj,
+            resourceId: resource.text("id"),
+            resourceTypeId: rtId,
+            displayName: resource.text("displayName"),
+            reason: verdict.text("reason"),
+            evidence: verdict.rows("evidence"),
+            estimate
+        })
+    }
+
+    return Json { ok: true, findings }
+}

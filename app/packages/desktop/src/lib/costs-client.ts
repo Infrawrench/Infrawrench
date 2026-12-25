@@ -228,14 +228,16 @@ export function createDesktopCostsClient(): CostsClient {
     removeBudgetPlacement: (widgetId: string) => deleteCloudWidget(requireOrgId(), widgetId),
     // The tag governance section is read-only in the shared panel, so desktop
     // wires all three reads; policy and rule editing stays in web org settings.
-    getTagCompliance: () => loadCloudTagCompliance(requireOrgId()),
-    getUntaggedSpend: (from?: string, to?: string) =>
+    getTagCompliance: async () => loadCloudTagCompliance(requireOrgId()),
+    getUntaggedSpend: async (from?: string, to?: string) =>
       loadCloudUntaggedSpend(requireOrgId(), from, to),
-    getShowback: (from?: string, to?: string) => loadCloudShowback(requireOrgId(), from, to),
+    getShowback: async (from?: string, to?: string) => loadCloudShowback(requireOrgId(), from, to),
     // Read-only here for the same reason the tag rules are: the panel only
     // needs to know whether any rule is in force. Editing stays in Settings →
     // Billing Rules, behind `org:settings:write`.
-    listBillingRules: () => loadCloudBillingRules(requireOrgId()),
+    // The advisory effect handles a rejected promise. In local mode
+    // requireOrgId throws before a request can return that promise.
+    listBillingRules: async () => loadCloudBillingRules(requireOrgId()),
     getCreditBurndown: () => loadCloudCreditBurndown(requireOrgId()),
     getCommitments: () => loadCloudCommitments(requireOrgId()),
     // Network costs, mirroring web: the server enforces `org:settings:write`

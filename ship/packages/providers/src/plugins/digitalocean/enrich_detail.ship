@@ -1,0 +1,387 @@
+import { HttpHostServices } from "@infrawrench/ship-plugin-base/types"
+import { jsonValue } from "std/json"
+import { len, substring, trim } from "std/str"
+import { now } from "std/time"
+import { formatShortDate } from "std/intl"
+import { findMatches } from "std/regex"
+import { Dict, compareText, dict, sorted } from "std/collections"
+import { doGet, doGetAll, idSegment, pickerOpts, tailExternalId } from "./api"
+
+const CATALOG_TTL_MS = 30 * 60 * 1000
+
+func formatBackupDate(isoTimestamp: string) string {
+    if isoTimestamp == "" { return "unknown date" }
+    formatted := formatShortDate(isoTimestamp)
+    return formatted != "" ? formatted : isoTimestamp
+}
+
+func formatBackupLabel(name: string, isoTimestamp: string) string {
+    var trimmed = name
+    matches := findMatches("\\s+\\d{4}-\\d{2}-\\d{2}.*$", "", trimmed).list()
+    if matches.length > 0 && matches[0].list().length > 0 {
+        tail := matches[0].list()[0].asText()
+        if len(tail) > 0 && len(tail) <= len(trimmed) {
+            trimmed = substring(trimmed, 0, len(trimmed) - len(tail))
+        }
+    }
+    trimmed = trim(trimmed)
+    if trimmed == "" { return formatBackupDate(isoTimestamp) }
+    return trimmed + " • " + formatBackupDate(isoTimestamp)
+}
+
+func enrichReservedIp(cfg: Json, http: HttpHostServices, resource: Json) Json {
+    region := resource.get("fields").text("region")
+    dRes := doGetAll(cfg, http, "/droplets", "droplets", pickerOpts())
+    var opts: Json[] = []
+    if dRes.flag("ok") {
+        for d in dRes.rows("items") {
+            dReg := d.get("region").text("slug")
+            if region != "" && dReg != region { continue }
+            did := d.text("id")
+            if did == "" { continue }
+            lbl := d.text("name") != "" ? d.text("name") : did
+            opts.push(Json { id: did, label: lbl })
+        }
+    }
+    ordered := sorted(opts, (a: Json, b: Json) => compareText(a.text("label"), b.text("label")))
+    out := resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+    return resource.set("resolvedOutputs", out.set("__droplets__", jsonValue(jsonValue(ordered).encode())))
+}
+
+func enrichGenAiAgent(cfg: Json, http: HttpHostServices, resource: Json) Json {
+    agentUuid := resource.text("externalId") != "" ? resource.text("externalId") : tailExternalId(resource.text("id"))
+    if agentUuid == "" { return resource }
+    seg := idSegment(agentUuid)
+    if !seg.flag("ok") { return resource }
+
+    fullRes := doGet(cfg, http, "/gen-ai/agents/" + seg.text("value"), Json {})
+    allAgentsRes := doGetAll(cfg, http, "/gen-ai/agents", "agents", pickerOpts())
+    allKbsRes := doGetAll(cfg, http, "/gen-ai/knowledge_bases", "knowledge_bases", pickerOpts())
+    nsRes := doGet(cfg, http, "/functions/namespaces", Json {})
+
+    a := fullRes.flag("ok") && fullRes.get("body").get("agent").kind() == "object" ? fullRes.get("body").get("agent") : Json {}
+    var attachedKbs: Json[] = []
+    for k in a.rows("knowledge_bases") {
+        attachedKbs.push(Json { uuid: k.text("uuid"), name: k.text("name") })
+    }
+    var functions: Json[] = []
+    for f in a.rows("functions") {
+        fname := f.text("name") != "" ? f.text("name") : f.text("function_name")
+        functions.push(Json {
+            uuid: f.text("uuid"),
+            function_name: fname,
+            description: f.text("description"),
+            faas_name: f.text("faas_name"),
+            faas_namespace: f.text("faas_namespace")
+        })
+    }
+    var childAgents: Json[] = []
+    for c in a.rows("child_agents") {
+        childAgents.push(Json {
+            uuid: c.text("uuid"),
+            name: c.text("name"),
+            route_name: c.text("route_name"),
+            if_case: c.text("if_case")
+        })
+    }
+    var otherAgents: Json[] = []
+    if allAgentsRes.flag("ok") {
+        for other in allAgentsRes.rows("items") {
+            if other.text("uuid") != agentUuid { otherAgents.push(other) }
+        }
+    }
+    allKbs := allKbsRes.flag("ok") ? allKbsRes.rows("items") : []
+    var namespaces: Json[] = []
+    if nsRes.flag("ok") {
+        for n in nsRes.get("body").rows("namespaces") {
+            namespaces.push(Json {
+                namespace: n.text("namespace"),
+                label: n.text("label"),
+                region: n.text("region")
+            })
+        }
+    }
+
+    cIds := a.rows("chatbot_identifiers")
+    chatbotId := cIds.length > 0 ? cIds[0].text("agent_chatbot_identifier") : ""
+    chatbot := a.get("chatbot").kind() == "object" ? a.get("chatbot") : Json {}
+    chatbotOut := Json {
+        name: chatbot.text("name") != "" ? chatbot.text("name") : a.text("name"),
+        primary_color: chatbot.text("primary_color") != "" ? chatbot.text("primary_color") : "#031B4E",
+        secondary_color: chatbot.text("secondary_color") != "" ? chatbot.text("secondary_color") : "#E5E8ED",
+        button_background_color: chatbot.text("button_background_color") != "" ? chatbot.text("button_background_color") : "#0061EB",
+        starting_message: chatbot.text("starting_message"),
+        logo: chatbot.text("logo")
+    }
+
+    var out = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+    out = out.set("__attachedKbs__", jsonValue(jsonValue(attachedKbs).encode()))
+    out = out.set("__functions__", jsonValue(jsonValue(functions).encode()))
+    out = out.set("__childAgents__", jsonValue(jsonValue(childAgents).encode()))
+    out = out.set("__allAgents__", jsonValue(jsonValue(otherAgents).encode()))
+    out = out.set("__allKbs__", jsonValue(jsonValue(allKbs).encode()))
+    out = out.set("__functionNamespaces__", jsonValue(jsonValue(namespaces).encode()))
+    if chatbotId != "" { out = out.set("__chatbotId__", jsonValue(chatbotId)) }
+    out = out.set("__chatbot__", jsonValue(chatbotOut.encode()))
+    return resource.set("resolvedOutputs", out)
+}
+
+func enrichGenAiModelRouter(cfg: Json, http: HttpHostServices, resource: Json) Json {
+    taskRes := doGetAll(cfg, http, "/gen-ai/models/routers/tasks/presets", "tasks", pickerOpts())
+    modelsRes := doGetAll(cfg, http, "/gen-ai/models", "models", pickerOpts().set("query", Json { usecases: ["MODEL_USECASE_SERVERLESS"] }))
+
+    nameById := dict<string>()
+    if modelsRes.flag("ok") {
+        for m in modelsRes.rows("items") {
+            u := m.text("uuid")
+            if u != "" { nameById.put(u, m.text("name") != "" ? m.text("name") : u) }
+        }
+    }
+
+    var tasks: Json[] = []
+    seenModels := dict<bool>()
+    var modelOrder: string[] = []
+    if taskRes.flag("ok") {
+        for t in taskRes.rows("items") {
+            slug := t.text("task_slug")
+            if slug == "" { continue }
+            var ms: string[] = []
+            for m in t.rows("models") {
+                id := m.asText()
+                if id != "" {
+                    ms.push(id)
+                    if !seenModels.has(id) {
+                        seenModels.put(id, true)
+                        modelOrder.push(id)
+                    }
+                }
+            }
+            sel := t.get("selection_policy")
+            tasks.push(Json {
+                task_slug: slug,
+                name: t.text("name") != "" ? t.text("name") : slug,
+                models: ms,
+                prefer: sel.kind() == "object" ? sel.text("prefer") : ""
+            })
+        }
+    }
+
+    var routerModelOptions: Json[] = []
+    for id in modelOrder {
+        routerModelOptions.push(Json { id, label: nameById.getOr(id, id) })
+    }
+
+    var out = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+    out = out.set("__taskPresets__", jsonValue(jsonValue(tasks).encode()))
+    out = out.set("__routerModelOptions__", jsonValue(jsonValue(routerModelOptions).encode()))
+    return resource.set("resolvedOutputs", out)
+}
+
+func enrichGenAiKnowledgeBase(
+    cfg: Json,
+    http: HttpHostServices,
+    listSpaces: (accountId: string) => Json,
+    resource: Json
+) Json {
+    kbUuid := resource.text("externalId") != "" ? resource.text("externalId") : tailExternalId(resource.text("id"))
+    if kbUuid == "" { return resource }
+    seg := idSegment(kbUuid)
+    if !seg.flag("ok") { return resource }
+
+    dsRes := doGetAll(cfg, http, "/gen-ai/knowledge_bases/" + seg.text("value") + "/data_sources", "knowledge_base_data_sources", pickerOpts())
+    jobsRes := doGet(cfg, http, "/gen-ai/knowledge_bases/" + seg.text("value") + "/indexing_jobs", Json {})
+    bucketsRes := listSpaces(resource.text("accountId"))
+
+    var dataSources: Json[] = []
+    if dsRes.flag("ok") {
+        for d in dsRes.rows("items") {
+            spaces := d.get("spaces_data_source")
+            web := d.get("web_crawler_data_source")
+            file := d.get("file_upload_data_source")
+            lastJob := d.get("last_datasource_indexing_job")
+            var dsType = "Unknown"
+            var summary = ""
+            if web.kind() == "object" {
+                dsType = "Web crawler"
+                summary = web.text("base_url")
+            } else if spaces.kind() == "object" {
+                dsType = "Spaces bucket"
+                bucket := spaces.text("bucket_name")
+                itemPath := spaces.text("item_path")
+                summary = itemPath != "" ? bucket + "/" + itemPath : bucket
+            } else if file.kind() == "object" {
+                dsType = "File upload"
+                summary = file.text("original_file_name")
+            }
+            dataSources.push(Json {
+                uuid: d.text("uuid"),
+                "type": dsType,
+                summary,
+                status: lastJob.kind() == "object" ? lastJob.text("status") : "",
+                created_at: d.text("created_at")
+            })
+        }
+    }
+
+    var indexingJobs: Json[] = []
+    if jobsRes.flag("ok") {
+        for j in jobsRes.get("body").rows("jobs") {
+            toks := j.text("total_tokens") != "" ? j.text("total_tokens") : j.text("tokens")
+            indexingJobs.push(Json {
+                uuid: j.text("uuid"),
+                status: j.text("status"),
+                phase: j.text("phase"),
+                total_datasources: j.num("total_datasources"),
+                completed_datasources: j.num("completed_datasources"),
+                tokens: toks,
+                created_at: j.text("created_at"),
+                finished_at: j.text("finished_at")
+            })
+        }
+    }
+
+    var spacesBuckets: Json[] = []
+    if bucketsRes.flag("ok") {
+        for b in bucketsRes.rows("items") {
+            bName := b.text("externalId") != "" ? b.text("externalId") : b.get("fields").text("name")
+            spacesBuckets.push(Json { name: bName, region: b.get("fields").text("region") })
+        }
+    }
+
+    var out = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+    out = out.set("__dataSources__", jsonValue(jsonValue(dataSources).encode()))
+    out = out.set("__indexingJobs__", jsonValue(jsonValue(indexingJobs).encode()))
+    out = out.set("__spacesBuckets__", jsonValue(jsonValue(spacesBuckets).encode()))
+    return resource.set("resolvedOutputs", out)
+}
+
+export func enrichDoDetail(
+    cfg: Json,
+    http: HttpHostServices,
+    catalogCache: Dict<Json>,
+    listSpaces: (accountId: string) => Json,
+    resource: Json
+) Json {
+    rtId := resource.text("resourceTypeId")
+    if rtId == "gen-ai-agent" { return enrichGenAiAgent(cfg, http, resource) }
+    if rtId == "gen-ai-knowledge-base" { return enrichGenAiKnowledgeBase(cfg, http, listSpaces, resource) }
+    if rtId == "gen-ai-model-router" { return enrichGenAiModelRouter(cfg, http, resource) }
+    if rtId == "reserved-ip" { return enrichReservedIp(cfg, http, resource) }
+    if rtId != "droplet" { return resource }
+
+    nowMs := now()
+    sizesEntry := catalogCache.getOr("sizes", Json {})
+    distrosEntry := catalogCache.getOr("distributionImages", Json {})
+    needSizes := !sizesEntry.present() || sizesEntry.num("expiresAt") <= nowMs
+    needDistros := !distrosEntry.present() || distrosEntry.num("expiresAt") <= nowMs
+
+    externalId := resource.text("externalId") != "" ? resource.text("externalId") : tailExternalId(resource.text("id"))
+    fields := resource.get("fields")
+    hasBackups := fields.text("backupIds") != ""
+    hasSnapshots := fields.text("snapshotIds") != ""
+
+    if needSizes {
+        sRes := doGetAll(cfg, http, "/sizes", "sizes", pickerOpts())
+        if sRes.flag("ok") {
+            var szList: Json[] = []
+            for s in sRes.rows("items") {
+                if !s.flag("available") { continue }
+                szList.push(Json {
+                    id: s.text("slug"),
+                    label: s.text("slug"),
+                    vcpus: s.num("vcpus"),
+                    memoryMb: s.num("memory"),
+                    diskGb: s.num("disk"),
+                    priceMonthly: s.num("price_monthly"),
+                    category: s.text("description") != "" ? s.text("description") : "Standard"
+                })
+            }
+            catalogCache.put("sizes", Json { value: szList, expiresAt: nowMs + CATALOG_TTL_MS })
+        }
+    }
+
+    if needDistros {
+        dRes := doGetAll(cfg, http, "/images", "images", pickerOpts().set("query", Json { "type": "distribution" }))
+        if dRes.flag("ok") {
+            var dList: Json[] = []
+            for i in dRes.rows("items") {
+                if i.text("status") != "available" { continue }
+                dList.push(Json {
+                    id: i.text("slug") != "" ? i.text("slug") : i.text("id"),
+                    label: i.text("name"),
+                    category: i.text("distribution")
+                })
+            }
+            catalogCache.put("distributionImages", Json { value: dList, expiresAt: nowMs + CATALOG_TTL_MS })
+        }
+    }
+
+    privRes := doGetAll(cfg, http, "/images", "images", pickerOpts().set("query", Json { private: true }))
+    sizes := catalogCache.getOr("sizes", Json {}).rows("value")
+    distros := catalogCache.getOr("distributionImages", Json {}).rows("value")
+    var images: Json[] = []
+    for d in distros { images.push(d) }
+    if privRes.flag("ok") {
+        for i in privRes.rows("items") {
+            if i.text("status") != "available" { continue }
+            images.push(Json {
+                id: i.text("id"),
+                label: i.text("name"),
+                category: i.text("type") == "snapshot" ? "My Snapshots" : "My Images",
+                isOwned: true
+            })
+        }
+    }
+
+    var restoreOptions: Json[] = []
+    seg := externalId != "" ? idSegment(externalId) : Json { ok: false }
+    if hasBackups && seg.flag("ok") {
+        bRes := doGetAll(cfg, http, "/droplets/" + seg.text("value") + "/backups", "backups", pickerOpts())
+        if bRes.flag("ok") {
+            ordered := sorted(bRes.rows("items"), (a: Json, b: Json) => compareText(b.text("created_at"), a.text("created_at")))
+            for b in ordered {
+                restoreOptions.push(Json {
+                    id: b.text("id"),
+                    label: "[Backup] " + formatBackupLabel(b.text("name"), b.text("created_at")) + " (" + b.num("size_gigabytes") + " GB)",
+                    category: "Backups"
+                })
+            }
+        }
+    }
+    if hasSnapshots && seg.flag("ok") {
+        snRes := doGetAll(cfg, http, "/droplets/" + seg.text("value") + "/snapshots", "snapshots", pickerOpts())
+        if snRes.flag("ok") {
+            ordered := sorted(snRes.rows("items"), (a: Json, b: Json) => compareText(b.text("created_at"), a.text("created_at")))
+            for s in ordered {
+                sName := s.text("name") != "" ? s.text("name") : "Snapshot " + s.text("id")
+                restoreOptions.push(Json {
+                    id: s.text("id"),
+                    label: "[Snapshot] " + sName + ", " + formatBackupDate(s.text("created_at")) + ", " + s.num("size_gigabytes") + " GB",
+                    category: "Snapshots"
+                })
+            }
+        }
+    }
+
+    var nextFields = fields
+    if seg.flag("ok") {
+        polRes := doGet(cfg, http, "/droplets/" + seg.text("value") + "/backups/policy", Json {})
+        if polRes.flag("ok") {
+            pol := polRes.get("body").get("policy")
+            if pol.kind() == "object" && !(pol.get("backup_enabled").kind() == "boolean" && !pol.flag("backup_enabled")) {
+                sched := pol.get("backup_policy")
+                if sched.kind() == "object" {
+                    if sched.text("plan") != "" { nextFields = nextFields.set("backupPolicyPlan", jsonValue(sched.text("plan"))) }
+                    if sched.get("hour").present() { nextFields = nextFields.set("backupPolicyHour", jsonValue(sched.get("hour").asText())) }
+                    if sched.text("weekday") != "" { nextFields = nextFields.set("backupPolicyWeekday", jsonValue(sched.text("weekday"))) }
+                }
+            }
+        }
+    }
+
+    var out = resource.get("resolvedOutputs").kind() == "object" ? resource.get("resolvedOutputs") : Json {}
+    out = out.set("__sizes__", jsonValue(jsonValue(sizes).encode()))
+    out = out.set("__images__", jsonValue(jsonValue(images).encode()))
+    out = out.set("__restoreOptions__", jsonValue(jsonValue(restoreOptions).encode()))
+    return resource.set("fields", nextFields).set("resolvedOutputs", out)
+}

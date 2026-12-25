@@ -1,0 +1,210 @@
+import { clamp, finite, fixed, round } from "std/math"
+import { slice, filter } from "std/collections"
+import { amount, textOr } from "../records"
+import { Empty, Heading, Subheading, ExternalLink } from "./Labels"
+
+export func bytesLabel(bytes: number) string {
+    if !finite(bytes) || bytes <= 0 { return "0 B" }
+    units := ["B","kB","MB","GB","TB","PB"]
+    var value = bytes
+    var unit = 0
+    for value >= 1000 && unit < units.length-1 { value = value/1000; unit = unit+1 }
+    return (value >= 100 || unit == 0 ? "" + round(value) : fixed(value,1)) + " " + units[unit]
+}
+
+export func coverageRatio(totals: Json) number {
+    bytes := totals.num("bytes")
+    return bytes <= 0 ? 1 : clamp((bytes-totals.num("unattributedBytes")-totals.num("truncatedBytes"))/bytes,0,1)
+}
+
+export func networkScope(scope: string) string {
+    labels := Json { intra_zone: "Same zone", cross_zone: "Cross-zone", cross_region: "Cross-region",
+        internet_egress: "Internet egress", internet_ingress: "Internet ingress", provider_service: "Provider service",
+        nat_gateway: "NAT gateway", private_interconnect: "VPN / interconnect" }
+    return textOr(labels.text(scope),"Unclassified")
+}
+
+func endpoint(item: Json) string {
+    label := textOr(item.text("label"),textOr(item.text("ref"),"Unattributed"))
+    return label + (item.text("zone") == "" ? "" : " · " + item.text("zone"))
+}
+
+export func Boundary(scope: string) {
+    color := scope == "intra_zone" || scope == "internet_ingress" ? "bg-surface-overlay text-on-surface-muted" : "bg-amber-500/10 text-warning"
+    return <span class={"rounded-md px-1.5 py-0.5 font-medium text-xs " + color}>{networkScope(scope)}</span>
+}
+
+export func FlowPairs(rows: Json[], title: string) {
+    return (
+        <div class="flex flex-col gap-2">
+            <Subheading title={title} />
+            <div class="border border-border rounded-xl overflow-hidden flex flex-col">
+                {slice(rows,0,20).map((entry) => (
+                    <div class="flex justify-between gap-3 px-3 py-2 items-start">
+                        <div class="flex flex-col flex-1 min-w-0 gap-1">
+                            <span class="text-sm font-medium truncate">{endpoint(entry.get("source")) + " → " + endpoint(entry.get("destination"))}</span>
+                            <div class="flex gap-2 items-center text-xs text-on-surface-secondary">
+                                <Boundary scope={entry.text("scope")} />
+                                <span>{bytesLabel(entry.num("bytes")) + " over " + entry.text("days") + (entry.num("days") == 1 ? " day" : " days")}</span>
+                            </div>
+                        </div>
+                        <span class="text-sm font-medium">{amount(entry.num("estimatedCost"),entry.text("currency"))}</span>
+                    </div>
+                ))}
+            </div>
+            {rows.length > 20 ? <span class="text-xs text-on-surface-muted">{"" + (rows.length-20) + " more pairs not shown."}</span> : null}
+        </div>
+    )
+}
+
+func BoundaryTotals(data: Json) {
+    totals := data.get("totals")
+    dates := data.get("range")
+    priced := filter(data.rows("scopes"),(scope: Json) => scope.num("estimatedCost") > 0)
+    return (
+        <div class="flex flex-col gap-3">
+            <div class="border border-border rounded-xl p-3 flex flex-col gap-1">
+                <p class="text-sm text-on-surface-secondary whitespace-normal">{amount(totals.num("estimatedCost"),totals.text("currency")) + " estimated over " +
+                    bytesLabel(totals.num("bytes")) + " between " + dates.text("from") + " and " + dates.text("to") +
+                    (priced.length == 0 ? "." : ", mostly " + networkScope(priced[0].text("scope")) + " " + priced[0].text("direction") + ".")}</p>
+                <p class="text-xs text-on-surface-muted whitespace-normal">{"" + round(coverageRatio(totals)*100) + "% of those bytes are attributed to a pair." +
+                    (totals.num("unattributedBytes") > 0 ? " " + bytesLabel(totals.num("unattributedBytes")) + " could not be tied to a workload." : "") +
+                    (totals.num("truncatedBytes") > 0 ? " " + bytesLabel(totals.num("truncatedBytes")) + " fell below the stored top-pair cap." : "") +
+                    (totals.num("truncatedBytes")+totals.num("unattributedBytes") > 0 ? " Neither is spread across the rows below." : "")}</p>
+            </div>
+            <div class="flex flex-col gap-2">
+                <Subheading title="Where it goes, by boundary" />
+            <div class="border border-border rounded-xl overflow-hidden flex flex-col">
+                {data.rows("scopes").map((entry) => (
+                    <div class="flex px-3 py-2 items-center gap-3 text-xs text-on-surface-secondary">
+                        <Boundary scope={entry.text("scope")} />
+                        <span class="flex-1">{entry.text("direction")}</span>
+                        <span>{bytesLabel(entry.num("bytes"))}</span>
+                        <span class="text-sm font-medium text-on-surface">{amount(entry.num("estimatedCost"),entry.text("currency"))}</span>
+                    </div>
+                ))}
+            </div>
+            </div>
+            {data.rows("topFlows").length > 0 ? <FlowPairs rows={data.rows("topFlows")} title="Top flows by estimated cost" /> : null}
+        </div>
+    )
+}
+
+export func collectionChange(enabled: bool) Json {
+    return Json { method: "PUT", path: "/network-flows/settings", body: Json { enabled } }
+}
+
+export func NetworkFlows(data: Json, save: (job: Json) => void) {
+    capable := filter(data.rows("accounts"),(account: Json) => account.flag("supportsFlows"))
+    failures := filter(capable,(account: Json) => account.text("lastError") != "")
+    asOf := data.get("rateCards").at(0).text("asOf")
+    billable := filter(data.rows("rateCards"),(card: Json) => card.flag("queriesBillable")).length > 0
+    sampled := filter(data.rows("rateCards"),(card: Json) => card.flag("sampled"))
+    return (
+        <div class="flex flex-col gap-3">
+            <Heading title="Network costs" summary={"Egress and cross-zone traffic by source and destination. Estimated from flow logs" + (sampled.length > 0 ? " (which sample)" : "") +
+                " at list prices" + (asOf == "" ? "" : " as of " + asOf) + ", so it won’t match your invoice."} />
+            <div class="flex flex-col gap-1">
+                <div class="flex items-center gap-2 text-sm">
+                    <input id="network-flow-enabled" ariaLabel="Collect network flows" type="checkbox" checked={data.flag("enabled")}
+                        onChange={(enabled: bool) => { save(collectionChange(enabled)) }} />
+                    <label htmlFor="network-flow-enabled">Collect network flows</label>
+                </div>
+                <p class="text-xs text-on-surface-faint whitespace-normal">Queries your flow logs once a day. Your provider bills those queries to your cloud account per GB scanned.</p>
+            </div>
+            {data.rows("scopes").length > 0 ? <BoundaryTotals data={data} /> : !data.flag("enabled") ? <Empty text="Flow collection is off." /> :
+                capable.length == 0 ? <Empty text="None of your connected providers can report network flows." /> :
+                <Empty text="Nothing collected yet. Collection runs daily, so the first flows appear within about 24 hours." />}
+            {billable ? <span class="text-xs text-on-surface-muted">Collecting these flows runs queries your provider bills to your own cloud account.</span> : null}
+            {failures.map((account) => (
+                <div class="flex items-baseline gap-2 text-xs">
+                    <span role="alert" class="text-danger whitespace-normal">{account.text("displayName") + ": " + account.text("lastError")}</span>
+                    <ExternalLink label="How to fix" href={account.text("lastErrorHelpUrl")} />
+                </div>
+            ))}
+        </div>
+    )
+}
+
+[cfg(test)]
+mod tests {
+    import { parseNumber } from "std/math"
+    import { assert, assertContains, assertEq, renderHtml } from "std/testing"
+
+    [test]
+    func network_labels_use_decimal_bytes_and_exclude_unattributed_and_truncated_traffic() {
+        byteInputs := [0, 999, 1000, 1000000, 1250000000, 4500000000000000, parseNumber("not-a-number")]
+        byteExpected := ["0 B", "999 B", "1.0 kB", "1.0 MB", "1.3 GB", "4.5 PB", "0 B"]
+        var i = 0
+        for i < byteInputs.length {
+            assertEq(bytesLabel(byteInputs[i]), byteExpected[i])
+            i = i + 1
+        }
+
+        scopeKeys := [
+            "intra_zone", "cross_zone", "cross_region", "internet_egress",
+            "internet_ingress", "provider_service", "nat_gateway", "private_interconnect", "unknown"
+        ]
+        scopeLabels := [
+            "Same zone", "Cross-zone", "Cross-region", "Internet egress",
+            "Internet ingress", "Provider service", "NAT gateway", "VPN / interconnect", "Unclassified"
+        ]
+        var s = 0
+        for s < scopeKeys.length {
+            assertEq(networkScope(scopeKeys[s]), scopeLabels[s])
+            s = s + 1
+        }
+
+        assertEq(coverageRatio(Json { bytes: 0, unattributedBytes: 10, truncatedBytes: 7 }), 1)
+        assertEq(coverageRatio(Json { bytes: 10, unattributedBytes: 10, truncatedBytes: 7 }), 0)
+        assertEq(coverageRatio(Json { bytes: 100, unattributedBytes: 10, truncatedBytes: 7 }), 0.83)
+
+        assert(collectionChange(false).equivalent(Json {
+            method: "PUT",
+            path: "/network-flows/settings",
+            body: Json { enabled: false }
+        }))
+
+        payload := Json {
+            enabled: true,
+            range: Json { from: "2026-11-23", to: "2026-12-22" },
+            scopes: [Json {
+                scope: "cross_zone",
+                direction: "egress",
+                bytes: 80000000000,
+                estimatedCost: 0.8,
+                currency: "USD"
+            }],
+            topFlows: [Json {
+                source: Json { label: "API worker", ref: "worker", zone: "a" },
+                destination: Json { label: "Orders DB", ref: "db", zone: "b" },
+                scope: "cross_zone",
+                bytes: 76000000000,
+                estimatedCost: 0.76,
+                currency: "USD",
+                days: 3
+            }],
+            accounts: [],
+            rateCards: [Json { asOf: "2026-12-01", queriesBillable: true, sampled: false }],
+            totals: Json {
+                bytes: 80000000000,
+                estimatedCost: 0.8,
+                currency: "USD",
+                unattributedBytes: 4000000000,
+                truncatedBytes: 0
+            }
+        }
+        html := renderHtml(NetworkFlows(payload, (_job: Json) => {}))
+        for text in [
+            "Collect network flows",
+            "95%",
+            "80.0 GB",
+            "Cross-zone",
+            "Top flows by estimated cost",
+            "API worker",
+            "Orders DB"
+        ] {
+            assertContains(html, text)
+        }
+    }
+}

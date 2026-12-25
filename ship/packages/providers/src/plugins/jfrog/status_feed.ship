@@ -1,0 +1,34 @@
+import { trim, stripPrefix } from "std/str"
+import { jsonValue } from "std/json"
+import { testPattern } from "std/regex"
+import { parseStatuspageIncidents } from "@infrawrench/ship-plugin-base"
+
+export func jfrogStatusPageUrl() string {
+    return "https://status.jfrog.io"
+}
+
+export func mapJfrogComponent(name: string) Json {
+    n := trim(name)
+    if n == "Artifactory" {
+        return Json {
+            services: ["Artifactory"],
+            resourceTypes: ["jfrog-platform", "jfrog-repository", "jfrog-build", "jfrog-build-run"]
+        }
+    }
+    if n == "Security - Xray" {
+        return Json {
+            services: ["Xray"],
+            resourceTypes: ["jfrog-xray-watch", "jfrog-xray-policy", "jfrog-xray-violation"]
+        }
+    }
+    if testPattern("MyJFrog|Customer Portal|JFrog Connect", "i", n) {
+        return jsonValue(null)
+    }
+    return Json {
+        services: [stripPrefix(n, "Security - ")]
+    }
+}
+
+export func parseJfrogStatusFeed(body: string) Json[] {
+    return parseStatuspageIncidents(body, jfrogStatusPageUrl(), mapJfrogComponent)
+}

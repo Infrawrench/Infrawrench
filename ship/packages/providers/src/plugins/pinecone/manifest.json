@@ -1,0 +1,72 @@
+{
+  "id": "pinecone",
+  "egressHosts": ["api.pinecone.io", "login.pinecone.io", "*.pinecone.io"],
+  "displayName": "Pinecone",
+  "description": "Vector database. Manage serverless and pod-based indexes (read capacity, replicas, pod size, deletion protection, tags), backups, backup schedules and restores, collections, assistants with a chat playground, and, with a service account, projects, API keys and service accounts. Index stats and Prometheus counters as metrics.",
+  "logoSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><rect width=\"100\" height=\"100\" rx=\"12\" fill=\"#000000\"/><path transform=\"translate(19,18) scale(0.3)\" fill=\"#FFFFFF\" fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"m127 6.4c-2.1-2.5-5.6-3.1-8.4-1.5l-2.6 1.4-28.3 16.1 6.6 11.6 18.4-10.5-4.5 24.6 13.1 2.4 4.6-24.7 13.6 16.2 10.2-8.6-20.6-24.6h-.1zm-39.7 207.5c6.8 0 12.3-5.4 12.3-12s-5.5-12-12.3-12-12.3 5.4-12.3 12c-.1 6.6 5.5 12 12.3 12zm16.5-65.9-4.4 24.7-13.2-2.4 4.4-24.6-18.4 10.6-6.7-11.6 28.1-16.1 2.6-1.5c2.8-1.6 6.3-1 8.4 1.5l2 2.4 20.9 24.5-10.2 8.7zm10.7-59-4.4 24.7-13.2-2.4 4.4-24.5-18.3 10.5-6.6-11.6 28-16v-.2h.2l2.6-1.5c2.8-1.6 6.3-1 8.4 1.5l2 2.3 20.8 24.6-10.2 8.7zm-86.3 97.6h-.1l-2.7-.8c-2.9-.8-4.8-3.6-4.6-6.6l2.4-33.4 12.7.9-1.5 20.3 19.7-13.4 7.1 10.5-19.3 13.1 19.7 5.7-3.5 12.2zm130.7 13.8-.9 2.9c-.9 2.8-3.5 4.7-6.5 4.5l-2.8-.2-.2.1-.1-.1-31-2.1.8-12.7 20.6 1.4-13.5-18.9 10.3-7.4 13.8 19.4 6-19.6 12.1 3.7zm36.4-68.8 1.5 2.7c1.5 2.7.9 6.1-1.5 8.1l-2.2 1.9v.1h-.1l-24.1 20.4-8.4-9.9 15.8-13.4-23.7-4.2 2.3-12.8 23.9 4.2-10-18 11.3-6.3zm-24.5-55.8-21.4 11.5-6.2-11.4 21.1-11.3-19.3-7.9 4.9-12 29.4 11.9.1-.1.1.2 2.7 1.1c2.9 1.2 4.5 4.2 4 7.2l-.5 3-5.5 30.5-12.8-2.3zm-143.6 26.8 23.8 4-2.2 12.8-24-4.1 10.2 18-11.3 6.4-15.4-27.1-1.5-2.6c-1.5-2.7-.9-6.1 1.4-8.1l2.2-1.9v-.1h.1l23.8-20.5 8.5 9.9zm35.9-55.4 15.8 17.6-9.7 8.7-16.2-18-3.7 20.5-12.8-2.3 5.6-30.4.6-3.1c.5-3 3.1-5.2 6.1-5.3l2.8-.1.1-.1.1.1 31.8-1.3.5 13z\"/></svg>",
+  "credentialFields": [
+    {
+      "key": "apiKey",
+      "label": "API Key",
+      "description": "A project API key from the Pinecone console: open the project, then API keys, then Create API key. Give it the ProjectEditor role (the default) so indexes, backups and assistants can be managed; ProjectViewer is enough for read-only use. One account covers one project.",
+      "sensitive": true,
+      "placeholder": "pcsk_...",
+      "helpLink": {
+        "label": "Create a Pinecone API key",
+        "url": "https://app.pinecone.io/organizations/-/projects/-/keys"
+      }
+    },
+    {
+      "key": "clientId",
+      "label": "Service Account Client ID (optional)",
+      "description": "Adds the organization's projects, API keys and service accounts. In the console go to Organization settings, Access, Service accounts, create one with the Organization Owner or Organization Manager role, and copy its client ID.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "I1r8m4i6jX9JTFYk0t3q85HWzciEgcA5",
+      "helpLink": {
+        "label": "Create a service account",
+        "url": "https://app.pinecone.io/organizations/-/settings/access/service-accounts"
+      }
+    },
+    {
+      "key": "clientSecret",
+      "label": "Service Account Client Secret (optional)",
+      "description": "The client secret shown once when the service account is created (or rotated).",
+      "sensitive": true,
+      "optional": true,
+      "placeholder": "EriX...j2ci"
+    },
+    {
+      "key": "projectId",
+      "label": "Project (optional)",
+      "description": "The project the API key belongs to. Needed for Prometheus metrics (operation counts, read and write units) and the pod quota. Picked from the service account's projects, or copy the ID from the console URL after /projects/.",
+      "sensitive": false,
+      "optional": true,
+      "placeholder": "a2f7dddb-1597-4eff-9f71-535fde243f58",
+      "providerOptions": {
+        "dependsOn": ["clientId", "clientSecret"],
+        "emptyLabel": "Not set"
+      }
+    },
+    {
+      "key": "caCert",
+      "label": "CA Certificate (optional)",
+      "description": "PEM-encoded trust anchor for verifying the API endpoint. Use this for self-hosted vendor instances or corporate TLS-intercepting proxies. Leave blank to use the operating system's default trust store.",
+      "sensitive": false,
+      "optional": true,
+      "advanced": true,
+      "multiline": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----"
+    }
+  ],
+  "quotas": {
+    "label": "Project pod limit",
+    "increaseUrl": "https://app.pinecone.io/organizations/-/settings/projects",
+    "partial": true
+  },
+  "statusFeed": {
+    "url": "https://status.pinecone.io/api/v2/incidents/unresolved.json",
+    "format": "statuspage-v2",
+    "statusPageUrl": "https://status.pinecone.io"
+  }
+}

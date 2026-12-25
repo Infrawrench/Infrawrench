@@ -1,0 +1,471 @@
+// The language cost filters are written in: `service = 'AmazonEC2' AND tag['env'] IS SET`.
+import { includes } from "std/collections"
+import { jsonValue } from "std/json"
+import { abs, floor, max, min } from "std/math"
+import { asciiLower, contains, join, len, removeChars, replace, split, startsWith, substring, toLower, toUpper } from "std/str"
+
+export struct ParsedQuery {
+    filters: Json[]
+    // What is wrong, or "", and where.
+    problem: string
+    offset: number
+    length: number
+    expected: string[]
+}
+
+struct Token {
+    // ident, string, punct or eof
+    kind: string
+    text: string
+    value: string
+    start: number
+    end: number
+}
+
+struct Reader {
+    source: string
+    tokens: Token[]
+    at: number
+    out: ParsedQuery
+}
+
+struct Dimension {
+    name: string
+    tagKey: string
+}
+
+struct Condition {
+    op: string
+    values: string[]
+}
+
+const DIMENSIONS = ["provider", "account", "service", "region", "resource", "tag", "charge_type", "commitment", "virtual_tag"]
+// Kubernetes labels are tags with a prefix.
+const LABELS = ["k8s_node_label", "k8s_pvc_label", "k8s_pod_label"]
+const OPERATORS = ["=", "!=", "~=", "IN", "NOT IN", "CONTAINS", "NOT CONTAINS", "STARTS WITH", "IS SET", "IS NOT SET"]
+const OPERATOR_LIST = "=, !=, ~=, IN, NOT IN, CONTAINS, NOT CONTAINS, STARTS WITH, IS SET and IS NOT SET"
+
+func dimensionNames() string[] {
+    var out: string[] = []
+    for d in DIMENSIONS { out.push(d) }
+    for l in LABELS { out.push(l) }
+    return out
+}
+
+func keyed(dimension: string) bool { return dimension == "tag" || dimension == "virtual_tag" }
+
+// ---------------------------------------------------------------- matching
+
+export func flexible(value: string) string { return removeChars(asciiLower(value), "\t\n\r _-") }
+
+// Whether a value passes a filter. A missing tag is "".
+export func passes(actual: string, op: string, values: string[]) bool {
+    if op == "is_set" { return actual != "" }
+    if op == "is_not_set" { return actual == "" }
+    if op == "" || op == "in" || op == "eq" { return includes(values, actual) }
+    if op == "not_in" || op == "neq" { return !includes(values, actual) }
+    folded := op == "flexible_match" ? flexible(actual) : asciiLower(actual)
+    var hit = false
+    for v in values {
+        if op == "flexible_match" && flexible(v) == folded { hit = true }
+        if (op == "contains" || op == "not_contains") && contains(folded, asciiLower(v)) { hit = true }
+        if op == "starts_with" && startsWith(folded, asciiLower(v)) { hit = true }
+    }
+    return op == "not_contains" ? !hit : hit
+}
+
+// What a cost row holds for a dimension. Virtual tags have to be worked out first.
+export func valueOf(row: Json, dimension: string, tagKey: string) string {
+    if dimension == "provider" { return row.text("pluginId") }
+    if dimension == "account" { return row.text("accountId") }
+    if dimension == "resource" { return row.text("resourceId") }
+    if dimension == "charge_type" { return row.text("chargeType") }
+    if dimension == "commitment" { return row.text("commitmentId") }
+    if dimension == "tag" { return row.get("tags").text(tagKey) }
+    if dimension == "virtual_tag" { return row.get("virtualTags").text(tagKey) }
+    return row.text(dimension)
+}
+
+// Why these values don't suit the operator, or "".
+export func filterProblem(dimension: string, op: string, values: string[]) string {
+    if !includes(["in", "not_in", "flexible_match", "contains", "not_contains", "starts_with", "is_set", "is_not_set"], op) { return "Unknown filter operator \"" + op + "\"." }
+    if op == "is_set" || op == "is_not_set" {
+        if !keyed(dimension) { return "IS SET and IS NOT SET apply to tags and virtual tags only." }
+        return values.length > 0 ? "IS SET and IS NOT SET take no values." : ""
+    }
+    if values.length == 0 { return "A filter needs at least one value." }
+    if op == "in" || op == "not_in" { return "" }
+    for v in values { if v == "" { return "A text match needs a value to look for; an empty one matches everything." } }
+    if op == "flexible_match" {
+        for v in values { if flexible(v) == "" { return "A flexible match ignores spaces, underscores and hyphens, so a value made only of those matches nothing but empty values. Use IS NOT SET instead." } }
+    }
+    return ""
+}
+
+// ------------------------------------------------------------------- words
+
+func stop(r: Reader, message: string, start: number, length: number, expected: string[]) void {
+    if r.out.problem != "" { return }
+    r.out.problem = message
+    r.out.offset = max(0, min(start, len(r.source)))
+    r.out.length = max(1, length)
+    r.out.expected = expected
+}
+
+func letter(c: string) bool { return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_" }
+
+func digit(c: string) bool { return c >= "0" && c <= "9" }
+
+func escaped(c: string) string {
+    return match c {
+        "\\" => "\\",
+        "'" => "'",
+        "\"" => "\"",
+        "n" => "\n",
+        "t" => "\t",
+        _ => "",
+    }
+}
+
+func readWords(r: Reader) void {
+    source := r.source
+    chars := split(source, "")
+    at := (n: number) => n < chars.length ? chars[n] : ""
+    var i = 0
+    for i < chars.length && r.out.problem == "" {
+        c := at(i)
+        if c == " " || c == "\t" || c == "\r" || c == "\n" {
+            i = i + 1
+            continue
+        }
+        if c == "'" || c == "\"" {
+            var j = i + 1
+            var value = ""
+            var closed = false
+            for j < chars.length && !closed && r.out.problem == "" {
+                d := at(j)
+                if d == c {
+                    // Two in a row are one inside the value.
+                    if at(j + 1) == c {
+                        value = value + c
+                        j = j + 2
+                    } else {
+                        closed = true
+                        j = j + 1
+                    }
+                } else if d == "\\" {
+                    if j + 1 >= chars.length {
+                        stop(r, "Unterminated string; the query ends inside a quoted value.", i, chars.length - i, [])
+                    } else if escaped(at(j + 1)) == "" {
+                        stop(r, "Unknown escape sequence \\" + at(j + 1) + ". Valid escapes are \\\\ \\' \\\" \\n \\t, or double the quote (''), and a lone backslash must be written \\\\.", j, 2, [])
+                    } else {
+                        value = value + escaped(at(j + 1))
+                        j = j + 2
+                    }
+                } else {
+                    value = value + d
+                    j = j + 1
+                }
+            }
+            if !closed { stop(r, "Unterminated string; no closing " + c + " before the end of the query.", i, chars.length - i, []) }
+            r.tokens.push(Token { kind: "string", text: substring(source, i, j), value, start: i, end: j })
+            i = j
+            continue
+        }
+        if letter(c) {
+            var j = i + 1
+            for j < chars.length && (letter(at(j)) || digit(at(j))) { j = j + 1 }
+            word := substring(source, i, j)
+            r.tokens.push(Token { kind: "ident", text: word, value: word, start: i, end: j })
+            i = j
+            continue
+        }
+        if c == "~" || c == "!" {
+            if at(i + 1) != "=" {
+                stop(r, c == "~" ? "Expected \"~=\" (a flexible match); a lone \"~\" is not an operator." : "Expected \"!=\"; a lone \"!\" is not an operator.", i, 1, [c + "="])
+                continue
+            }
+            r.tokens.push(Token { kind: "punct", text: c + "=", value: c + "=", start: i, end: i + 2 })
+            i = i + 2
+            continue
+        }
+        if includes(["=", "(", ")", ",", "[", "]"], c) {
+            r.tokens.push(Token { kind: "punct", text: c, value: c, start: i, end: i + 1 })
+            i = i + 1
+            continue
+        }
+        if c == "<" || c == ">" || c == "%" { stop(r, "\"" + c + "\" is not supported. Cost filters compare text, not numbers: " + OPERATOR_LIST + ".", i, 1, OPERATORS) }
+        stop(r, "Unexpected character \"" + c + "\".", i, 1, [])
+    }
+    r.tokens.push(Token { kind: "eof", text: "", value: "", start: len(source), end: len(source) })
+}
+
+func peek(r: Reader) Token { return r.tokens[r.at] }
+
+func take(r: Reader) Token {
+    token := r.tokens[r.at]
+    if token.kind != "eof" { r.at = r.at + 1 }
+    return token
+}
+
+func fail(r: Reader, message: string, token: Token, expected: string[]) void { stop(r, message, token.start, max(1, token.end - token.start), expected) }
+
+func described(token: Token) string {
+    if token.kind == "eof" { return "the end of the query" }
+    return token.kind == "string" ? "the value " + token.text : "\"" + token.text + "\""
+}
+
+func says(token: Token, word: string) bool { return token.kind == "ident" && toLower(token.value) == word }
+
+func isPunct(token: Token, text: string) bool { return token.kind == "punct" && token.text == text }
+
+// How many letters have to change to turn one word into the other.
+func distance(a: string, b: string) number {
+    left := split(a, "")
+    right := split(b, "")
+    var before = [0]
+    for c, _r := range right { before.push(c + 1) }
+    for i, x := range left {
+        var row = [i + 1]
+        for j, y := range right { row.push(min(min(before[j + 1] + 1, row[j] + 1), before[j] + (x == y ? 0 : 1))) }
+        before = row
+    }
+    return before[right.length]
+}
+
+func nearest(name: string) string {
+    var best = ""
+    var least = 1000000
+    for d in dimensionNames() {
+        away := distance(name, d)
+        if away < least {
+            least = away
+            best = d
+        }
+    }
+    return least <= max(2, floor(len(name) / 2)) ? best : ""
+}
+
+// ----------------------------------------------------------------- grammar
+
+func readKey(r: Reader, name: string, token: Token) string {
+    alias := includes(LABELS, name)
+    label := name == "tag" ? "tag" : (name == "virtual_tag" ? "virtual tag" : "label")
+    example := name == "tag" ? "tag['owner'] = 'platform'" : name + "['team'] = 'payments'"
+    bracket := peek(r)
+    if !isPunct(bracket, "[") {
+        fail(r, alias ? name + " needs a label key: write " + example + "." : "The " + label + " dimension needs a key: write " + example + ".", bracket.kind == "eof" ? token : bracket, ["["])
+        return ""
+    }
+    _open := take(r)
+    key := take(r)
+    if key.kind != "string" { fail(r, "Expected a quoted " + label + " key, found " + described(key) + ". Write " + example + ".", key, []) }
+    if key.value == "" { fail(r, "A " + label + " key cannot be empty.", key, []) }
+    close := take(r)
+    if !isPunct(close, "]") { fail(r, "Expected \"]\" after the " + label + " key, found " + described(close) + ".", close, ["]"]) }
+    return (alias ? name + ":" : "") + key.value
+}
+
+func readDimension(r: Reader) Dimension {
+    token := take(r)
+    if token.kind != "ident" {
+        fail(r, "Expected a dimension name, found " + described(token) + ".", token, dimensionNames())
+        return Dimension { name: "", tagKey: "" }
+    }
+    name := toLower(token.value)
+    if keyed(name) || includes(LABELS, name) {
+        key := readKey(r, name, token)
+        return Dimension { name: name == "virtual_tag" ? name : "tag", tagKey: key }
+    }
+    if !includes(DIMENSIONS, name) {
+        guess := nearest(name)
+        hint := guess != "" ? " Did you mean \"" + guess + "\"?" : ""
+        fail(r, "Unknown dimension \"" + token.text + "\"." + hint + " Valid dimensions are " + join(dimensionNames(), ", ") + ".", token, dimensionNames())
+    }
+    return Dimension { name, tagKey: "" }
+}
+
+func readList(r: Reader, operator: string) string[] {
+    var values: string[] = []
+    open := take(r)
+    if !isPunct(open, "(") {
+        fail(r, "Expected \"(\" after " + operator + ", found " + described(open) + ". Write " + operator + " ('a', 'b').", open, ["("])
+        return values
+    }
+    if isPunct(peek(r), ")") {
+        fail(r, "An empty list matches nothing. Give " + operator + " at least one value, or drop the term.", peek(r), [])
+        return values
+    }
+    for r.out.problem == "" {
+        value := take(r)
+        if value.kind != "string" {
+            fail(r, "Expected a quoted value, found " + described(value) + ". Write IN ('a', 'b').", value, [])
+            break
+        }
+        values.push(value.value)
+        next := take(r)
+        if isPunct(next, ")") { break }
+        if !isPunct(next, ",") { fail(r, "Expected \",\" or \")\", found " + described(next) + ".", next, [",", ")"]) }
+    }
+    return values
+}
+
+func readValues(r: Reader, operator: string) string[] {
+    token := peek(r)
+    if token.kind == "string" {
+        _value := take(r)
+        return [token.value]
+    }
+    if isPunct(token, "(") { return readList(r, operator) }
+    fail(r, "Expected a quoted value or a list after " + operator + ", found " + described(token) + ". Write " + operator + " 'text' or " + operator + " ('a', 'b').", token, [])
+    var none: string[] = []
+    return none
+}
+
+func readCondition(r: Reader) Condition {
+    var none: string[] = []
+    token := take(r)
+    if isPunct(token, "=") || isPunct(token, "!=") {
+        value := take(r)
+        if value.kind != "string" { fail(r, "Expected a quoted value after \"" + token.text + "\", found " + described(value) + ". Values are quoted: service = 'AmazonEC2'.", value, []) }
+        return Condition { op: token.text == "=" ? "in" : "not_in", values: [value.value] }
+    }
+    if isPunct(token, "~=") { return Condition { op: "flexible_match", values: readValues(r, "~=") } }
+    if says(token, "in") { return Condition { op: "in", values: readList(r, "IN") } }
+    if says(token, "contains") { return Condition { op: "contains", values: readValues(r, "CONTAINS") } }
+    if says(token, "not") {
+        next := take(r)
+        if says(next, "in") { return Condition { op: "not_in", values: readList(r, "IN") } }
+        if says(next, "contains") { return Condition { op: "not_contains", values: readValues(r, "NOT CONTAINS") } }
+        fail(r, "Expected IN or CONTAINS after NOT, found " + described(next) + ".", next, ["IN", "CONTAINS"])
+        return Condition { op: "", values: none }
+    }
+    if says(token, "starts") {
+        next := take(r)
+        if !says(next, "with") {
+            fail(r, "Expected WITH after STARTS, found " + described(next) + ".", next, ["WITH"])
+            return Condition { op: "", values: none }
+        }
+        return Condition { op: "starts_with", values: readValues(r, "STARTS WITH") }
+    }
+    if says(token, "is") {
+        var next = take(r)
+        negated := says(next, "not")
+        if negated { next = take(r) }
+        if !says(next, "set") { fail(r, "Expected SET after IS" + (negated ? " NOT" : "") + ", found " + described(next) + ". Write tag['owner'] IS SET or tag['owner'] IS NOT SET.", next, ["SET"]) }
+        return Condition { op: negated ? "is_not_set" : "is_set", values: none }
+    }
+    if says(token, "like") || says(token, "matches") { fail(r, toUpper(token.text) + " is not supported. For text matching use ~= (equal ignoring case, spaces, underscores and hyphens), CONTAINS, NOT CONTAINS or STARTS WITH.", token, OPERATORS) }
+    fail(r, "Expected an operator (" + OPERATOR_LIST + "), found " + described(token) + ".", token, OPERATORS)
+    return Condition { op: "", values: none }
+}
+
+func readTerm(r: Reader) void {
+    dimension := readDimension(r)
+    if r.out.problem != "" { return }
+    first := peek(r)
+    condition := readCondition(r)
+    if r.out.problem != "" { return }
+    problem := filterProblem(dimension.name, condition.op, condition.values)
+    if problem != "" { stop(r, problem, first.start, r.tokens[r.at - 1].end - first.start, []) }
+    filter := Json { dimension: dimension.name, op: condition.op, values: condition.values }
+    r.out.filters.push(keyed(dimension.name) ? filter.set("tagKey", jsonValue(dimension.tagKey)) : filter)
+}
+
+export func parseQuery(source: string) ParsedQuery {
+    var filters: Json[] = []
+    var expected: string[] = []
+    var tokens: Token[] = []
+    r := Reader { source, tokens, at: 0, out: ParsedQuery { filters, problem: "", offset: 0, length: 0, expected } }
+    readWords(r)
+    if r.out.problem != "" || peek(r).kind == "eof" { return r.out }
+    for r.out.problem == "" {
+        readTerm(r)
+        if r.out.problem != "" || peek(r).kind == "eof" { break }
+        token := peek(r)
+        if says(token, "and") {
+            _and := take(r)
+            continue
+        }
+        if says(token, "or") { fail(r, "OR is not supported. A cost filter is a conjunction of terms, so several values of one dimension go in a list (write dimension IN ('a', 'b')), and unrelated alternatives need separate queries.", token, ["AND"]) }
+        fail(r, "Expected AND or the end of the query, found " + described(token) + ".", token, ["AND"])
+    }
+    if r.out.problem != "" { r.out.filters = [] }
+    return r.out
+}
+
+// ------------------------------------------------------------- and back
+
+func quoted(value: string) string { return "'" + replace(replace(replace(replace(value, "\\", "\\\\"), "'", "\\'"), "\n", "\\n"), "\t", "\\t") + "'" }
+
+func spelled(op: string) string {
+    return match op {
+        "flexible_match" => "~=",
+        "contains" => "CONTAINS",
+        "not_contains" => "NOT CONTAINS",
+        "starts_with" => "STARTS WITH",
+        _ => op,
+    }
+}
+
+func nameOf(f: Json) string {
+    dimension := f.text("dimension")
+    if !keyed(dimension) { return dimension }
+    key := f.text("tagKey")
+    if dimension == "tag" {
+        for label in LABELS { if startsWith(key, label + ":") && len(key) > len(label) + 1 { return label + "[" + quoted(substring(key, len(label) + 1, len(key))) + "]" } }
+    }
+    return dimension + "[" + quoted(key) + "]"
+}
+
+export func formatQuery(filters: Json[]) string {
+    var terms: string[] = []
+    for f in filters {
+        op := f.text("op") == "eq" ? "in" : (f.text("op") == "neq" ? "not_in" : f.text("op"))
+        var values: string[] = []
+        for v in f.rows("values") { values.push(quoted(v.asText())) }
+        if op == "is_set" || op == "is_not_set" {
+            terms.push(nameOf(f) + (op == "is_set" ? " IS SET" : " IS NOT SET"))
+            continue
+        }
+        if values.length == 0 { continue }
+        list := "(" + join(values, ", ") + ")"
+        plain := op == "in" || op == "not_in"
+        if plain && values.length == 1 { terms.push(nameOf(f) + (op == "in" ? " = " : " != ") + values[0]) }
+        else if plain { terms.push(nameOf(f) + (op == "in" ? " IN " : " NOT IN ") + list) }
+        else { terms.push(nameOf(f) + " " + spelled(op) + " " + (values.length == 1 ? values[0] : list)) }
+    }
+    return join(terms, " AND ")
+}
+
+[cfg(test)]
+mod tests {
+    import { assert, assertEq } from "std/testing"
+
+    [test]
+    func a_query_survives_being_written_out_again() {
+        for q in ["service = 'AmazonEC2'", "tag['env'] IS SET AND region != 'eu'", "account IN ('a', 'b') AND k8s_pod_label['app'] ~= 'x y'", "virtual_tag['team'] NOT CONTAINS 'it\\'s'"] {
+            parsed := parseQuery(q)
+            assertEq(parsed.problem, "")
+            assertEq(formatQuery(parsed.filters), q)
+        }
+    }
+
+    [test]
+    func a_mistake_says_where_it_is() {
+        wrong := parseQuery("service = 'a' OR region = 'b'")
+        assertEq(wrong.offset, 14)
+        assert(startsWith(wrong.problem, "OR is not supported."), wrong.problem)
+        assert(contains(parseQuery("servce = 'a'").problem, "Did you mean \"service\"?"), "suggests a name")
+        assertEq(parseQuery("tag['a'] = 'b").length, 4 - 2)
+        assertEq(parseQuery("service IS SET").problem, "IS SET and IS NOT SET apply to tags and virtual tags only.")
+    }
+
+    [test]
+    func values_match_the_way_the_operator_says() {
+        assert(passes("Prod_Env", "flexible_match", ["prod-env"]), "flexible")
+        assert(!passes("", "is_set", []), "not set")
+        assert(passes("Compute", "starts_with", ["comp"]), "starts")
+        assert(!passes("Support", "not_contains", ["port"]), "contains")
+    }
+}

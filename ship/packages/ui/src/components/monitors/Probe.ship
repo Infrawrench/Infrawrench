@@ -1,0 +1,80 @@
+import { jsonField, jsonFieldKind, jsonStrings, jsonSubArray } from "std/json"
+import { parseNumber } from "std/math"
+import { MetricChart } from "../resources/MetricChart"
+
+export func ProbeSpark(name: string, spark: string) {
+    return (
+        <div role="img" ariaLabel={name + " latency sparkline, latest value " + jsonField(spark,"latest")} class="shrink-0 w-20 h-[30px]">
+            <icon svg={jsonField(spark,"svg")} class="w-20 h-[30px]" />
+        </div>
+    )
+}
+
+export func ProbeHistory(history: string) {
+    if history == "" { return <span class="text-sm text-on-surface-faint">Loading history…</span> }
+    if jsonField(history,"error") != "" { return <span role="alert" class="text-sm text-on-surface-faint whitespace-normal">{"No history yet. The metric store is unreachable or the probe hasn't produced results."}</span> }
+    if jsonFieldKind(history,"chart") == "object" { return <MetricChart node={jsonField(history,"chart")} /> }
+    return <span class="text-sm text-on-surface-faint">No latency samples in the last 24 hours.</span>
+}
+
+func inputStyle() string {
+    return "w-full rounded-lg border border-border bg-surface-sunken px-2.5 py-1.5 text-sm text-on-surface focus:border-accent-subtle"
+}
+
+func NumberWidget(fields: string, busy: bool, key: string, label: string, edit: (key: string, value: string) => void) {
+    return (
+        <div class="flex-1 min-w-0 flex flex-col">
+            <span class="text-xs font-medium text-on-surface-secondary mb-1">{label}</span>
+            <input type="number" class={inputStyle()} id={"probe-" + key} ariaLabel={label} value={jsonField(fields,key)} disabled={busy} onInput={(v: string) => { edit(key,v) }} />
+        </div>
+    )
+}
+
+export func ProbeFields(fields: string, options: string, existing: bool, selection: string, suggestions: string, feedback: string, busy: bool, choose: (key: string) => void, edit: (key: string, value: string) => void) {
+    label := "text-xs font-medium text-on-surface-secondary mb-1"
+    endpoints := jsonSubArray(suggestions,"options")
+    methods := jsonStrings(jsonField(options,"methods"))
+    threshold := jsonField(fields,"threshold") == "" ? "3" : jsonField(fields,"threshold")
+    return (
+        <div class="flex flex-col">
+            <span class="mt-1 text-xs text-on-surface-secondary whitespace-normal">{"The endpoint is checked every interval from outside your infrastructure, so latency and reachability reflect what your users see. " + threshold + (parseNumber(threshold) == 1 ? " consecutive failure raises an alert." : " consecutive failures raise an alert.")}</span>
+            <div class="mt-4 flex flex-col gap-3">
+                {!existing ? (
+                    <div class="flex flex-col">
+                        <span class={label}>Endpoint</span>
+                        <select id="probe-endpoint" ariaLabel="Endpoint" value={selection} class={inputStyle()} disabled={busy} onChange={choose}>
+                            <option value="" disabled>{suggestions == "" ? "Loading endpoints…" : endpoints.length == 0 ? "No endpoints found in synced resources" : "Pick an endpoint from your resources…"}</option>
+                            {endpoints.map((item) => (<option value={jsonField(item,"key")}>{jsonField(item,"label")}</option>))}
+                            <option value="__custom__">Custom URL…</option>
+                        </select>
+                    </div>
+                ) : null}
+                {existing || selection != "" ? (
+                    <div class="flex flex-col">
+                        <span class={label}>URL</span>
+                        <input type="url" class={inputStyle()} id="probe-url" ariaLabel="URL" placeholder="https://api.example.com/health" value={jsonField(fields,"url")} disabled={busy} onInput={(v: string) => { edit("url",v) }} />
+                        {jsonField(feedback,"urlProblem") != "" ? (<span role="alert" class="mt-1 text-xs text-danger whitespace-normal">{jsonField(feedback,"urlProblem")}</span>) : null}
+                    </div>
+                ) : null}
+                <div class="flex flex-col">
+                    <span class={label}>Name</span>
+                    <input class={inputStyle()} id="probe-name" ariaLabel="Name" placeholder="API health" value={jsonField(fields,"name")} disabled={busy} onInput={(v: string) => { edit("name",v) }} />
+                </div>
+                <div class="flex gap-3">
+                    <div class="flex flex-col flex-1 min-w-0">
+                        <span class={label}>Method</span>
+                        <select class={inputStyle()} id="probe-method" ariaLabel="Method" value={jsonField(fields,"method")} disabled={busy} onChange={(v: string) => { edit("method",v) }}>
+                            {methods.map((method) => (<option value={method}>{method}</option>))}
+                        </select>
+                    </div>
+                    <NumberWidget label="Interval (seconds)" key="interval" busy={busy} fields={fields} edit={edit} />
+                </div>
+                <div class="flex gap-3">
+                    <NumberWidget label="Timeout (ms)" key="timeout" busy={busy} fields={fields} edit={edit} />
+                    <NumberWidget label="Failures before alert" key="threshold" busy={busy} fields={fields} edit={edit} />
+                </div>
+                {jsonField(feedback,"problem") != "" ? (<span role="alert" class="text-sm text-danger whitespace-normal">{jsonField(feedback,"problem")}</span>) : null}
+            </div>
+        </div>
+    )
+}
